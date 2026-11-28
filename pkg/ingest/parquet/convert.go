@@ -82,6 +82,9 @@ func conversionOf(e *format.SchemaElement, binaryAsString bool) (conversion, err
 		return conversion{op: opNull}, nil
 	case *format.StringType, *format.EnumType, *format.JsonType:
 		c.op = opString
+	case *format.BsonType, *format.GeometryType, *format.GeographyType:
+		// Binary of a known kind stays hex, read as text or not.
+		c.op = opHex
 	case *format.UUIDType:
 		c.op = opUUID
 	case *format.Float16Type:
@@ -126,6 +129,8 @@ func conversionOf(e *format.SchemaElement, binaryAsString bool) (conversion, err
 			c.op = opUint32
 		case deprecated.Uint64:
 			c.op = opUint64
+		case deprecated.Bson, deprecated.Interval:
+			c.op = opHex
 		}
 	}
 	if c.op == opNull {
