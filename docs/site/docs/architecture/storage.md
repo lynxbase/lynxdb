@@ -122,15 +122,15 @@ The store attempts to flush outstanding writes at graceful shutdown. A process k
 
 ## Parts
 
-The part format uses the `LXPT` magic and version 16. A part that may hold part dictionaries is version 17. The reader opens both and refuses any other version. An index writes version 17 when it was created with [`part_dictionary`](../configuration/storage.md#part-dictionary), and version 16 otherwise. A file puts chunks for consecutive blocks in order, with token-filter pages interleaved by group. The column directories are stored after the data, followed by the footer and trailer. In version 17, the part dictionaries lie before the directories and the footer records their locations.
+The part format uses the `LXPT` magic and version 18. A part that may hold part dictionaries is version 19. The reader opens both and refuses any other version, including versions 16 and 17 of earlier builds. An index writes version 19 when it was created with [`part_dictionary`](../configuration/storage.md#part-dictionary), and version 18 otherwise. A file puts chunks for consecutive blocks in order, with token-filter pages interleaved by group. The column directories are stored after the data, followed by the footer and trailer. In version 19, the part dictionaries lie before the directories and the footer records their locations.
 
 ```text
 [header]
   [block chunks ...] [token-filter pages for the group]
   [block chunks ...] [token-filter pages for the group]
-[part dictionaries, version 17]
+[part dictionaries, version 19]
 [column directories for all blocks]
-[footer: paths, block and filter offsets, key metadata, value and time counts; in version 17, part dictionaries]
+[footer: paths, block and filter offsets, key metadata, value and time counts; in version 19, part dictionaries]
 [trailer: footer location, length, checksum, version and magic]
 ```
 
@@ -143,7 +143,7 @@ A column directory entry identifies a path and kind, gives the number of present
 | Part dictionary codes | Codes for present rows that point into one sorted dictionary shared by all blocks of the part, in an index created with `part_dictionary` |
 | Flat | Values stored in row order, with the codec for the type |
 | Time reference | A numeric timestamp column that can reuse the block's canonical time values with an exact scale |
-| Timed strings | Numeric differences and packed digits for suitable strings, such as time-ordered IDs and timestamps in a consistent RFC 3339 layout |
+| Timed strings | Numeric differences and packed digits for suitable strings, such as time-ordered IDs, timestamps in a consistent RFC 3339 layout, and UTC timestamps written with only the fraction digits they need, as a Parquet load writes them |
 | Presence only | Row presence for a type with no payload, such as JSON null |
 
 Sparse chunks use a bitmap, a list of present rows or a list of holes. String and variant payloads can use Zstandard, LZ4 or uncompressed bytes. Some fixed-width strings use a packed alphabet. The writer chooses among available encodings based on the data and codec options. Timed strings can encode differences from the row timestamp or another column whose values provide a reference. The encoding keeps enough information to reconstruct the original strings, including exceptions. A reader may need to follow those column references within the block.

@@ -2,6 +2,8 @@ package part
 
 import (
 	"encoding/binary"
+	"math"
+	"math/bits"
 	"slices"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
@@ -16,6 +18,15 @@ const (
 	stampDate = len("2006-01-02T15:04:05")
 	// maxStampZone bounds the bytes of a zone.
 	maxStampZone = len("+00:00")
+	// stampCanonical plus p, from 0 to 9, stands for the fraction digits of
+	// the canonical layout of precision p: a UTC time as
+	// timestamp.AppendRFC3339 writes it, with at most p fraction digits,
+	// none of them trailing zeros, no point when there are none, and the
+	// zone Z. Its head number is the time in units of 10^-p seconds. A
+	// Parquet load writes its times so, and Go's RFC3339Nano does too.
+	stampCanonical = 10
+	// maxCanonical is the length of the longest canonical stamp.
+	maxCanonical = stampDate + 1 + 9 + 1
 )
 
 var pow10 = [...]int64{1, 10, 100, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9}
@@ -124,6 +135,9 @@ func digitsAt(v []byte, at, n int) (int64, bool) {
 // parseStamp returns the head number of v, a stamp of frac fraction digits
 // and the zone, and false when v is none or would not spell back as it is.
 func parseStamp(v []byte, frac int, zone []byte) (int64, bool) {
+	if p, ok := canonicalDigits(frac); ok {
+		return parseCanonical(v, p)
+	}
 	end := stampDate
 	if frac > 0 {
 		end += 1 + frac
@@ -155,6 +169,42 @@ func parseStamp(v []byte, frac int, zone []byte) (int64, bool) {
 	}
 
 	return secs*pow10[frac] + f, true
+}
+
+// canonicalDigits returns the precision of the canonical layout that the
+// fraction digits frac of a shape stand for, and false when they stand for
+// a fixed layout.
+func canonicalDigits(frac int) (int, bool) {
+	return frac - stampCanonical, frac >= stampCanonical && frac <= stampCanonical+9
+}
+
+// parseCanonical returns the time of v, a canonical stamp of at most p
+// fraction digits, in units of 10^-p seconds, and false when v is none or
+// would not spell back as it is.
+func parseCanonical(v []byte, p int) (int64, bool) {
+	frac, zone, ok := stampLayout(v)
+	if !ok || frac > p || len(zone) != 1 || zone[0] != 'Z' || frac > 0 && v[stampDate+frac] == '0' {
+		return 0, false
+	}
+	x, ok := parseStamp(v, frac, zone)
+	scale := pow10[p-frac]
+	if !ok || x > math.MaxInt64/scale || x < math.MinInt64/scale {
+		return 0, false
+	}
+
+	return x * scale, true
+}
+
+// canonicalFrac returns the fraction digits of v, a canonical stamp, and
+// false when it is none.
+func canonicalFrac(v []byte) (int, bool) {
+	frac, _, ok := stampLayout(v)
+	if !ok {
+		return 0, false
+	}
+	_, ok = parseCanonical(v, 9)
+
+	return frac, ok
 }
 
 // stampSpeller writes stamps of one layout, remembering the date it wrote
@@ -257,6 +307,73 @@ func (s *stampSpeller) spellSecond(secs int64) {
 	s.sec, s.known = secs, true
 }
 
+// putCanonical writes the canonical stamp of head number x, of s.frac
+// fraction digits at most and the zone Z, at the start of out, which has
+// the room of the longest one, and returns its length.
+func (s *stampSpeller) putCanonical(out []byte, x int64) int {
+	if s.frac == 9 {
+		secs := floorDiv(x, 1e9)
+		f := x - secs*1e9
+		if !s.known || secs != s.sec {
+			s.spellSecond(secs)
+		}
+		copy(out, s.head[:])
+		if f == 0 {
+			out[stampDate] = 'Z'
+
+			return stampDate + 1
+		}
+		first := f / 1e8
+		rest := digits8(uint64(f - first*1e8))
+		out[stampDate], out[stampDate+1] = '.', byte('0'+first)
+		binary.LittleEndian.PutUint64(out[stampDate+2:], rest|asciiDigits)
+		// The zero bytes at the top of rest are the trailing zeros.
+		n := stampDate + 10 - bits.LeadingZeros64(rest)/8
+		out[n] = 'Z'
+
+		return n + 1
+	}
+	s.put(out, x)
+	at := stampDate + 1 + s.frac
+	for at > stampDate+1 && out[at-1] == '0' {
+		at--
+	}
+	if at == stampDate+1 {
+		at = stampDate
+	}
+	out[at] = 'Z'
+
+	return at + 1
+}
+
+// canonicalLength returns the fraction digits of v when its length and its
+// last bytes are those of a canonical stamp, and false otherwise; it does
+// not read the digits.
+func canonicalLength(v []byte) (int, bool) {
+	n := len(v)
+	switch {
+	case n < stampDate+1 || n > maxCanonical || v[n-1] != 'Z':
+		return 0, false
+	case n == stampDate+1:
+		return 0, true
+	}
+
+	return n - stampDate - 2, n >= stampDate+3 && v[stampDate] == '.' && v[n-2] != '0'
+}
+
+// canonicalSample reports whether every value of an even sample of the
+// column is a canonical stamp.
+func canonicalSample(c *shred.Column) bool {
+	n := c.Count
+	for j := range timedSample {
+		if _, ok := canonicalFrac(c.Bytes(j * (n - 1) / (timedSample - 1))); !ok {
+			return false
+		}
+	}
+
+	return true
+}
+
 // sampleStamps is sampleShape for stamps: most of the sample must be stamps
 // of one layout, which becomes the shape.
 func (s *timedScratch) sampleStamps(c *shred.Column) (int, bool) {
@@ -290,6 +407,39 @@ func (s *timedScratch) sampleStamps(c *shred.Column) (int, bool) {
 			best, run = l, k
 		}
 	}
+	// Times written with the fraction they need, as a load writes them,
+	// are of several layouts and one canonical one, which takes them all.
+	canonical := 0
+	for _, i := range s.picked {
+		if _, ok := canonicalFrac(c.Bytes(i)); ok {
+			canonical++
+		}
+	}
+	if canonical >= timedSample-timedSample/maxIrregularShare {
+		// A sample does not tell fixed fractions from trimmed ones that
+		// happen to end in no zero; the whole column does. The fixed
+		// layout leaves to exceptions the values of another length, the
+		// canonical one those that end in a zero or in another zone.
+		fixed := stampDate + len(best.zone)
+		if best.frac > 0 {
+			fixed += 1 + best.frac
+		}
+		offFixed, offCanonical, digits := 0, 0, 0
+		for i := range n {
+			v := c.Bytes(i)
+			if len(v) != fixed {
+				offFixed++
+			}
+			if frac, ok := canonicalLength(v); ok {
+				digits = max(digits, frac)
+			} else {
+				offCanonical++
+			}
+		}
+		if offCanonical < offFixed {
+			best, run = layout{stampCanonical + digits, "Z"}, canonical
+		}
+	}
 	if run < timedSample-timedSample/maxIrregularShare {
 		s.reason = "times of several layouts in the sample"
 
@@ -297,7 +447,9 @@ func (s *timedScratch) sampleStamps(c *shred.Column) (int, bool) {
 	}
 	s.form, s.frac, s.zone = formStamp, best.frac, append(s.zone[:0], best.zone...)
 	s.stride = stampDate + len(best.zone)
-	if best.frac > 0 {
+	if _, ok := canonicalDigits(best.frac); ok {
+		s.stride = maxCanonical
+	} else if best.frac > 0 {
 		s.stride += 1 + best.frac
 	}
 	s.from, s.to, s.headDigits, s.radixBits = 0, s.stride, 0, 0
