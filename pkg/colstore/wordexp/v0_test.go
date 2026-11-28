@@ -27,3 +27,23 @@ func TestToday(t *testing.T) {
 		}
 	}
 }
+
+func TestOnePass(t *testing.T) {
+	s := testStore(t)
+	for _, q := range Workload {
+		f := q.Native
+		if f == nil {
+			f = q.Today
+		}
+		p, ok := CompileOnePass(f)
+		if !ok {
+			continue
+		}
+		start := time.Now()
+		got := Run(s, AllBlocks(s), runtime.GOMAXPROCS(0), (&OnePass{Plan: p}).Counter)
+		t.Logf("%s %-16s count %8d ref %8d first %v", q.ID, q.Class, got, q.Ref, time.Since(start))
+		if got != q.Ref {
+			t.Errorf("%s: count %d, want %d", q.ID, got, q.Ref)
+		}
+	}
+}

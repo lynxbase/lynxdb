@@ -2,6 +2,7 @@ package part
 
 import (
 	"encoding/binary"
+	"math/bits"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore/tokenfilter"
 	"github.com/lynxbase/lynxdb/pkg/vec"
@@ -89,3 +90,41 @@ func (p *Part) FilterEntries(i int, fn func(pathID uint32, kind vec.Kind, bytes 
 		fn(binary.LittleEndian.Uint32(e), vec.Kind(e[4]), p.filterBlocks(g, f)*tokenfilter.BlockBytes)
 	}
 }
+
+// DecodeCodes decodes the codes of a dictionary column of b into dst
+// without its entries, and returns the number of entries; a column of
+// another form, or a sparse one, reports false.
+func (b *Block) DecodeCodes(ref *ColumnRef, dst *vec.Column) (int, bool) {
+	if ref.enc != encDict || ref.flags&flagSparse != 0 {
+		return 0, false
+	}
+	chunk := b.data[ref.off : ref.off+ref.length]
+	size, n := binary.Uvarint(chunk)
+	if n <= 0 || size < 2 || size > maxDictSize {
+		return 0, false
+	}
+	rest, ok := skipInts(chunk[n:], int(size))
+	if ok {
+		rest, _, ok = skipBlob(rest)
+	}
+	if ok && ref.flags&flagCounts != 0 {
+		rest, ok = skipCounts(rest, int(size))
+	}
+	if !ok || len(rest) == 0 {
+		return 0, false
+	}
+	mode, codes := rest[0], rest[1:]
+	width := uint(bits.Len64(size - 1))
+	dst.Layout, dst.Rows = vec.Dict, b.Rows
+	if size <= 256 {
+		dst.Codes8, dst.Codes16 = grow(dst.Codes8, b.Rows), dst.Codes16[:0]
+
+		return int(size), readCodes(dst.Codes8, codes, mode, width, int(size), unpack8)
+	}
+	dst.Codes8, dst.Codes16 = dst.Codes8[:0], grow(dst.Codes16, b.Rows)
+
+	return int(size), readCodes(dst.Codes16, codes, mode, width, int(size), unpack16)
+}
+
+// Chunk returns the bytes of ref in b.
+func (b *Block) Chunk(ref *ColumnRef) []byte { return b.data[ref.off : ref.off+ref.length] }
