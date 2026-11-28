@@ -8,6 +8,7 @@ import (
 	"slices"
 	"sort"
 	"sync"
+	"sync/atomic"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
 	"github.com/lynxbase/lynxdb/pkg/vec"
@@ -23,7 +24,7 @@ type recentFields struct {
 	places []uint64
 	data   []byte
 	once   sync.Once
-	part   *Part
+	part   atomic.Pointer[Part]
 	err    error
 }
 
@@ -65,12 +66,16 @@ func (p *Part) RecentRow(place uint64) (*Part, int, error) {
 		return nil, 0, nil
 	}
 	f.once.Do(func() {
-		f.part, f.err = Open(f.data)
-		if f.err == nil && (f.part.NumBlocks() != 1 || f.part.Rows != uint64(len(f.places)) || f.part.recent != nil) {
-			f.part, f.err = nil, ErrCorrupt
+		small, err := Open(f.data)
+		if err == nil && (small.NumBlocks() != 1 || small.Rows != uint64(len(f.places)) || small.recent != nil) {
+			err = ErrCorrupt
 		}
+		if err == nil {
+			f.part.Store(small)
+		}
+		f.err = err
 	})
-	return f.part, i, f.err
+	return f.part.Load(), i, f.err
 }
 
 type recentRow struct {
@@ -136,6 +141,34 @@ func (p *Part) RecentSuffix() (int, []byte, error) {
 	if err != nil {
 		return 0, nil, err
 	}
+	payload, err := p.recentPayload(rows)
+	if err != nil || len(payload) == 0 {
+		return 0, nil, err
+	}
+	trailer := p.data[len(p.data)-trailerSize:]
+	start := int(binary.LittleEndian.Uint64(trailer))
+	sz := len(payload)
+	primaryFooter := p.data[start : len(p.data)-trailerSize]
+	footer := append(bytes.Clone(primaryFooter), recentMagic...)
+	footer = binary.AppendUvarint(footer, uint64(sz))
+	footer = binary.AppendUvarint(footer, uint64(len(rows)))
+	for _, r := range rows {
+		footer = binary.AppendUvarint(footer, r.place)
+	}
+	if sz+len(footer)-len(primaryFooter) > len(p.data)/1024 {
+		return 0, nil, nil
+	}
+	tail := append(payload, footer...)
+	t := bytes.Clone(trailer)
+	binary.LittleEndian.PutUint64(t, uint64(start+sz))
+	binary.LittleEndian.PutUint64(t[8:], uint64(len(footer)))
+	binary.LittleEndian.PutUint32(t[16:], crc32.Checksum(footer, castagnoli))
+	return start, append(tail, t...), nil
+}
+
+// recentPayload encodes the selected fields in physical row order. Bounding
+// the uncompressed strings also bounds the scratch retained for large events.
+func (p *Part) recentPayload(rows []recentRow) ([]byte, error) {
 	batch := shred.NewBatch(shred.Options{})
 	var block Block
 	var c vec.Column
@@ -145,7 +178,7 @@ func (p *Part) RecentSuffix() (int, []byte, error) {
 		num := rows[base].place >> 16
 		end := base + sort.Search(len(rows)-base, func(i int) bool { return rows[base+i].place>>16 != num })
 		if err := p.OpenBlock(int(num), &block); err != nil {
-			return 0, nil, err
+			return nil, err
 		}
 		selected = selected[:0]
 		for _, r := range rows[base:end] {
@@ -160,13 +193,13 @@ func (p *Part) RecentSuffix() (int, []byte, error) {
 				continue
 			}
 			if err := block.DecodePresence(ref, &c); err != nil {
-				return 0, nil, err
+				return nil, err
 			}
 			if !slices.ContainsFunc(selected, func(r uint32) bool { return c.IsValid(int(r)) }) {
 				continue
 			}
 			if err := block.DecodeRows(ref, selected, &c); err != nil {
-				return 0, nil, err
+				return nil, err
 			}
 			out := batch.Col(p.paths[ref.PathID], ref.Kind)
 			for i, row := range selected {
@@ -174,25 +207,13 @@ func (p *Part) RecentSuffix() (int, []byte, error) {
 				if !c.IsValid(r) {
 					continue
 				}
-				switch ref.Kind {
-				case vec.KindNull:
-					out.AppendNull(base + i)
-				case vec.KindBool:
-					out.AppendBool(base+i, c.Bool(r))
-				case vec.KindInt:
-					out.AppendInt(base+i, c.Int(r))
-				case vec.KindFloat:
-					out.AppendFloat(base+i, c.Float(r))
-				case vec.KindString, vec.KindVariant:
-					v := c.Bytes(r)
-					totalBytes += len(v)
+				if ref.Kind == vec.KindString || ref.Kind == vec.KindVariant {
+					totalBytes += len(c.Bytes(r))
 					if totalBytes > 1<<20 {
-						return 0, nil, nil
+						return nil, nil
 					}
-					out.AppendBytes(base+i, v)
-				default:
-					return 0, nil, ErrCorrupt
 				}
+				copyValue(out, &c, r, base+i)
 			}
 		}
 		base = end
@@ -201,28 +222,10 @@ func (p *Part) RecentSuffix() (int, []byte, error) {
 	var buf bytes.Buffer
 	w := NewWriter(&buf, Options{NoTokenFilter: true, Level: LevelFastest})
 	if err := w.WriteBatch(batch); err != nil {
-		return 0, nil, err
+		return nil, err
 	}
 	if err := w.Close(); err != nil {
-		return 0, nil, err
+		return nil, err
 	}
-	if buf.Len() > len(p.data)/1024 {
-		return 0, nil, nil
-	}
-	trailer := p.data[len(p.data)-trailerSize:]
-	start := int(binary.LittleEndian.Uint64(trailer))
-	sz := buf.Len()
-	footer := append(bytes.Clone(p.data[start:len(p.data)-trailerSize]), recentMagic...)
-	footer = binary.AppendUvarint(footer, uint64(sz))
-	footer = binary.AppendUvarint(footer, uint64(len(rows)))
-	for _, r := range rows {
-		footer = binary.AppendUvarint(footer, r.place)
-	}
-	buf.Write(footer)
-	t := bytes.Clone(trailer)
-	binary.LittleEndian.PutUint64(t, uint64(start+sz))
-	binary.LittleEndian.PutUint64(t[8:], uint64(len(footer)))
-	binary.LittleEndian.PutUint32(t[16:], crc32.Checksum(footer, castagnoli))
-	buf.Write(t)
-	return start, buf.Bytes(), nil
+	return buf.Bytes(), nil
 }

@@ -23,7 +23,7 @@ func TestRecentRowsKeepFieldsAndPhysicalTies(t *testing.T) {
 			tm := int64(0)
 			if row%32 == 0 {
 				tm = 1
-				if (row/32)%2 == block {
+				if (row/32)%2 == block || block == 1 && row == 0 {
 					tm = 2
 				}
 				batch.Col("name", vec.KindString).AppendBytes(row, []byte("row"))
@@ -63,7 +63,11 @@ func TestRecentRowsKeepFieldsAndPhysicalTies(t *testing.T) {
 		for i := range rows / 32 {
 			source := i * 32
 			small, row, err := p.RecentRow(uint64(block)<<16 | uint64(source))
-			want := i%2 == block
+			want := i%2 == block || block == 1 && i == 0
+			// One extra tie precedes the last of the 256 rows.
+			if block == 1 && i == rows/32-1 {
+				want = false
+			}
 			if err != nil || (small != nil) != want {
 				t.Fatalf("block %d row %d: %v, %v", block, source, small != nil, err)
 			}
@@ -86,6 +90,29 @@ func TestRecentRowsKeepFieldsAndPhysicalTies(t *testing.T) {
 			}
 		}
 	}
+	if _, again, err := p.RecentSuffix(); err != nil || len(again) != 0 {
+		t.Fatalf("indexing the same part twice: %d bytes, %v", len(again), err)
+	}
+	// Rechecking the parent also rechecks fields read from a secondary block.
+	small, _, err := p.RecentRow(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := small.OpenBlock(0, &b); err != nil {
+		t.Fatal(err)
+	}
+	id, _ := small.PathID("row")
+	ref, _ := b.Column(id, vec.KindInt)
+	var cell vec.Column
+	if err := b.Decode(ref, &cell); err != nil {
+		t.Fatal(err)
+	}
+	b.data[ref.off] ^= 1
+	p.Recheck()
+	if err := b.Decode(ref, &cell); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("damaged row: %v", err)
+	}
+	b.data[ref.off] ^= 1
 	// Corrupting the secondary part never redirects a row silently.
 	indexed[at] ^= 1
 	p, err = Open(indexed)

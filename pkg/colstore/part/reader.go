@@ -924,6 +924,11 @@ func (p *Part) ForgetReadAhead() {
 // change, and what a device returns for them later is checked by calling
 // this from time to time.
 func (p *Part) Recheck() {
+	if p.recent != nil {
+		if small := p.recent.part.Load(); small != nil {
+			small.Recheck()
+		}
+	}
 	for i := range p.sound {
 		p.sound[i].Store(0)
 		p.soundHead[i].Store(0)

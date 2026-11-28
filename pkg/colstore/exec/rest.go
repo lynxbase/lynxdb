@@ -182,7 +182,8 @@ func rest(snap *colstore.Snapshot, q *query, at *colVec, n, workers int) ([]stri
 	for r := 0; r < n; r++ {
 		if v := at.value(r); v.Kind == vec.KindInt {
 			loc := v.Int
-			if q.byTime < 0 {
+			// The upper 19 bits of a nonnegative location address its part.
+			if q.byTime < 0 && len(parts) < 1<<19 {
 				small, row, err := parts[loc>>44].RecentRow(uint64(loc) & (1<<44 - 1))
 				if err != nil {
 					return nil, nil, err
