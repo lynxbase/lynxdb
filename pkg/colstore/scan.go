@@ -311,13 +311,17 @@ var scanListsPool = sync.Pool{New: func() any { return new(scanLists) }}
 func (s *Snapshot) Scan(ctx context.Context, opts ScanOptions, fn BlockFunc) (ScanStats, error) {
 	parts := s.v.parts
 	if opts.ByTime >= 0 || opts.Bound == nil || len(parts) < 2 {
-		return s.scanParts(ctx, parts, opts, fn)
+		return s.scanParts(ctx, parts, opts, fn, false)
 	}
 	// Build block queues only for parts whose times can still reach the
 	// answer. Overlapping parts share a queue and a cutoff, including
 	// late writes and buffers that span several disk partitions.
 	parts = slices.Clone(parts)
 	slices.SortStableFunc(parts, func(a, b *Handle) int { return cmp.Compare(b.MaxTime, a.MaxTime) })
+	// If nearly all blocks miss a literal equality, checking disjoint parts
+	// separately leaves the scan workers idle. Grow the next queue while
+	// the page is still short. Blocks in that queue retain their time order.
+	partBatch := 1
 	var total ScanStats
 	for len(parts) > 0 {
 		if err := ctx.Err(); err != nil {
@@ -332,11 +336,11 @@ func (s *Snapshot) Scan(ctx context.Context, opts ScanOptions, fn BlockFunc) (Sc
 			break
 		}
 		lo, end := parts[0].MinTime, 1
-		for end < len(parts) && parts[end].MaxTime >= lo {
+		for end < len(parts) && (end < partBatch || parts[end].MaxTime >= lo) {
 			lo = min(lo, parts[end].MinTime)
 			end++
 		}
-		st, err := s.scanParts(ctx, parts[:end], opts, fn)
+		st, err := s.scanParts(ctx, parts[:end], opts, fn, partBatch > 1)
 		total.Blocks += st.Blocks
 		total.SkippedByTime += st.SkippedByTime
 		total.Limited += st.Limited
@@ -346,12 +350,20 @@ func (s *Snapshot) Scan(ctx context.Context, opts ScanOptions, fn BlockFunc) (Sc
 		if err != nil {
 			return total, err
 		}
+		nextBatch := 1
+		if opts.Kept != nil && st.SkippedByToken > st.Blocks*int64(max(opts.Workers, 1)) && len(parts) > end {
+			have, want := opts.Kept()
+			if have < want && slices.ContainsFunc(opts.ColumnTokens, func(set ColumnTokens) bool { return set.Value != nil }) {
+				nextBatch = min(2*partBatch, max(opts.Workers, 1))
+			}
+		}
+		partBatch = nextBatch
 		parts = parts[end:]
 	}
 	return total, nil
 }
 
-func (s *Snapshot) scanParts(ctx context.Context, parts []*Handle, opts ScanOptions, fn BlockFunc) (ScanStats, error) {
+func (s *Snapshot) scanParts(ctx context.Context, parts []*Handle, opts ScanOptions, fn BlockFunc, probeTokens bool) (ScanStats, error) {
 	minT, maxT := opts.MinTime, opts.MaxTime
 	if minT == 0 && maxT == 0 {
 		minT, maxT = math.MinInt64, math.MaxInt64
@@ -447,6 +459,34 @@ func (s *Snapshot) scanParts(ctx context.Context, parts []*Handle, opts ScanOpti
 	r := &scanRun{
 		ctx: ctx, cancel: cancel, opts: &opts, fn: fn, parts: parts, units: units, ids: ids, empties: empties,
 		minT: minT, maxT: maxT, workers: workers,
+	}
+	if probeTokens && len(units) > 0 {
+		// Check adjacent token pages together before ordering the few blocks
+		// that can hold the value. Decoding still follows the time bound.
+		if cap(lists.checked) < len(units) {
+			lists.checked = make([]bool, len(units))
+		}
+		kept := lists.checked[:len(units)]
+		stride := 1 + (len(units)-1)/workers
+		r.each(workers, 0, 1+(len(units)-1)/stride, func(_ int, _ *part.Block, group int) bool {
+			start := group * stride
+			for i := start; i < min(start+stride, len(units)); i++ {
+				if r.ctx.Err() != nil {
+					return false
+				}
+				kept[i] = r.admit(&units[i])
+			}
+			return true
+		})
+		if err := context.Cause(ctx); err != nil {
+			return stats, err
+		}
+		r.units = units[:0]
+		for i, ok := range kept {
+			if ok {
+				r.units = append(r.units, units[i])
+			}
+		}
 	}
 	one := func(worker int, b *part.Block, i int) bool { return r.one(worker, b, i, &units[i]) }
 	switch n := len(units); {
