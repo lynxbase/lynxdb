@@ -89,7 +89,7 @@ Alias `q`. Runs a PPL query. Arguments are joined with spaces.
 **Modes**
 
 - **Server** (default): `POST /api/v1/query` to `--server`, whatever stdin is. A query the server promotes to an asynchronous job (HTTP 202) is polled until it finishes or `--timeout` expires (default 6 minutes). When the server is unreachable and stdin is not a terminal, the connection error suggests `--file -`.
-- **Local** (`--file <path|glob>`, `--file -` for stdin): the query is compiled first, then the input is loaded into the index `main` of a database the CLI opens in a temporary directory, the query runs in process, and the directory is removed. Each line is one event. A JSON object line is stored as it is; any other line keeps its text in `_raw`, its timestamp as the event time and its `key=value` pairs as fields. The first 20 lines are checked for combined (Apache/Nginx), syslog and Docker JSON log formats, whose fields are extracted while loading; `--raw` disables that detection. The fields `source` and `sourcetype` of a text line are the file path, `stdin` or `--source`, and `--sourcetype`. A local query that names no source reads `main`: `| where x > 1` and `where x > 1` run as `source=main | where x > 1`, and leading search terms, as in `error | stats count()`, run as `search source=main error | stats count()`. In every mode a leading `|` must be followed by a command.
+- **Local** (`--file <path|glob>`, `--file -` for stdin): the query is compiled first, then the input is loaded into the index `main` of a database the CLI opens in a temporary directory, the query runs in process, and the directory is removed. Each line is one event. A JSON object line is stored as it is; any other line keeps its text in `_raw`, its timestamp as the event time and its `key=value` pairs as fields. The first 20 lines are checked for combined (Apache/Nginx), syslog and Docker JSON log formats, whose fields are extracted while loading; `--raw` disables that detection. The fields `source` and `sourcetype` of a text line are the file path, `stdin` or `--source`, and `--sourcetype`. A Parquet file, told by its first bytes, loads as `POST /api/v1/ingest` loads one, reading only the columns the query uses. A local query that names no source reads `main`: `| where x > 1` and `where x > 1` run as `source=main | where x > 1`, and leading search terms, as in `error | stats count()`, run as `search source=main error | stats count()`. In every mode a leading `|` must be followed by a command.
 - **Plan only** (`--explain`, or a local query that starts with `explain`): compiles in the CLI and prints the logical plan, optimized plan and optimizer rules. Reads no input, needs no server.
 
 | Flag | Short | Default | Description |
@@ -107,6 +107,7 @@ Alias `q`. Runs a PPL query. Arguments are joined with spaces.
 | `--copy` | | `false` | Copy results to the clipboard as TSV; server mode |
 | `--explain` | | `false` | Print the compiled plans without running the query |
 | `--raw` | | `false` | Disable log format detection; local mode |
+| `--binary-as-string` | | `false` | Read binary Parquet columns without a string annotation as text, not hex; local mode |
 
 Time flags select events in `[from, to)` and take `now`, an offset back from now (`-15m`, `-1h`, `-7d`, `-2w`), a snap to the start of a unit in UTC, after an offset or alone (`-1d@d`, `@d`, `@w` for Monday), or a date or time (`2026-01-15`, `2026-01-15 08:00`, `2026-01-15T08:00:00Z`; UTC without a zone). `--since` with `--from` or `--to`, a value in no such form, `--from` after `--to`, and a start after now (`--since`, `--from` alone or `default_since`) are usage errors (exit 2) raised before any input loads or any request is sent. Relative times go to the server as text and resolve on its clock; a local query resolves them after its input loads.
 
@@ -189,27 +190,29 @@ lynxdb fields --prefix st
 ## ingest
 
 ```
-lynxdb ingest [file] [flags]
+lynxdb ingest [file ...] [flags]
 ```
 
-Alias `i`. Sends a file, or stdin when the file is `-` or absent, to the server in batches. `--format` names the input:
+Alias `i`. Sends files, or stdin when the file is `-` or absent, to the server in batches. A file may be a glob pattern. With several files, one that fails does not stop the others; the command lists the failed files and exits 1. `--format` names the input:
 
 - `text`: log lines to `POST /api/v1/ingest/raw`; the server extracts each line's time and fields and keeps a JSON object line as it is. `--source`, `--sourcetype` and `--index` go as the `X-Source`, `X-Source-Type` and `X-Index` headers.
 - `ndjson`: JSON object lines, sent as they are to `POST /api/v1/ingest`; `--source` and `--sourcetype` are added to objects that lack them.
 - `csv`: a header row, then one JSON object per row to `POST /api/v1/ingest`, keyed by the header, with JSON-number values as numbers and empty values left out.
 - `esbulk`: an Elasticsearch bulk body to `POST /_bulk`, or `POST /{index}/_bulk` with `--index`. `--source` and `--sourcetype` are rejected.
-- `auto` (default): `.ndjson`/`.jsonl` NDJSON, `.csv` CSV, `.tsv` CSV with tabs; otherwise the first non-empty line: a bulk action line `esbulk`, a JSON object `ndjson`, else `text`.
+- `parquet`: a Parquet file in one request to `POST /api/v1/ingest` with `Content-Type: application/vnd.apache.parquet`; the server loads it whole or not at all. `--binary-as-string` sends `binary_as_string=true`; `--source` and `--sourcetype` are rejected.
+- `auto` (default): input that starts with `PAR1` is `parquet`; otherwise `.ndjson`/`.jsonl` NDJSON, `.csv` CSV, `.tsv` CSV with tabs; otherwise the first non-empty line: a bulk action line `esbulk`, a JSON object `ndjson`, else `text`.
 
 The server picks each event's time from `storage.time_fields`; the CLI parses no timestamps. When the server reports events that failed or expired (older than its retention, so not stored), a warning on stderr gives the counts.
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--format` | `auto` | `auto`, `text`, `ndjson`, `csv`, `esbulk` |
+| `--format` | `auto` | `auto`, `text`, `ndjson`, `csv`, `esbulk`, `parquet` |
 | `--source` | | Source of the events (server default `http` for text) |
 | `--sourcetype` | | Sourcetype of the events (server default `raw` for text) |
 | `--index` | | Target index (server default `main`) |
 | `--delimiter` | `,` | CSV delimiter, one character or `'\t'`; rejected for other formats |
 | `--batch-size` | `5000` | Lines, rows or bulk actions per batch, 1 to 1,000,000 |
+| `--binary-as-string` | `false` | Read binary Parquet columns without a string annotation as UTF-8 text, not hex |
 
 ```bash
 lynxdb ingest access.log --source web-01 --sourcetype nginx
@@ -217,6 +220,7 @@ cat app.log | lynxdb ingest --index production
 lynxdb ingest events.ndjson --index web
 lynxdb ingest export.csv --index orders
 lynxdb ingest dump.json --format esbulk
+lynxdb ingest 'otel/part_*.parquet' --index otel_logs
 ```
 
 ---
