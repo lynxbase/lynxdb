@@ -29,6 +29,14 @@ type wordRows struct {
 	deltas []byte
 }
 
+func (w *wordRowBuilder) retained() int {
+	n := cap(w.counts)*2 + cap(w.slots) + cap(w.keys)*2 + cap(w.hashes)*8
+	for i := range w.lists {
+		n += cap(w.lists[i].deltas)
+	}
+	return n
+}
+
 // sample chooses tokens common enough to occur in many blocks, but rare
 // enough that ruling out a row usually avoids reading its text.
 func (w *wordRowBuilder) sample(c *shred.Column) {

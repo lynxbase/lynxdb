@@ -255,7 +255,7 @@ var writerPool = mem.Pool[writerBuffers]{Reset: func(b *writerBuffers) bool {
 	b.dictw.w, b.dictw.l = nil, nil
 
 	return cap(b.block)+cap(b.e.tmp)+cap(b.e.zbuf)+cap(b.dictBytes)+cap(b.filterData)+cap(b.pages)+8*cap(b.tokenKeys)+
-		cap(b.dictw.pending)+cap(b.dictw.otherData) <= maxWriterBytes
+		cap(b.dictw.pending)+cap(b.dictw.otherData)+b.wordRows.retained() <= maxWriterBytes
 }}
 
 // errClosed reports a write to a writer after Close.
@@ -838,7 +838,6 @@ func (w *Writer) encodeColumn(c *shred.Column, rows int) {
 		w.column.Reset()
 		size := 0
 		if sp := w.sharedPlan(c.Path); sp == nil || c.Kind != vec.KindString || !w.encodeShared(&ent, c, sp) {
-			w.wordRows.used = 0
 			w.encodeBytes(&ent, c)
 			if ent.enc == encFlat && w.wordRows.used > 0 {
 				w.block = w.wordRows.appendTo(w.block, start, &ent)
@@ -996,6 +995,7 @@ func (w *Writer) tokenize(kind vec.Kind, val []byte) {
 }
 
 func (w *Writer) encodeBytes(ent *dirEntry, c *shred.Column) {
+	w.wordRows.used = 0
 	distinct, ok := w.dict.build(c, false)
 	if ok && distinct == 1 {
 		ent.enc = encConst
