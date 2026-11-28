@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -65,6 +66,52 @@ func partFiles(t testing.TB, dir string) []string {
 	}
 
 	return names
+}
+
+func TestDirRecoversPartOrder(t *testing.T) {
+	path := t.TempDir()
+	d, err := OpenDir(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := writePartFile(t, d, 0, 1, "a")
+	b := writePartFile(t, d, 0, 2, "b")
+	c := writePartFile(t, d, 0, 3, "c")
+	old, err := d.Commit([]*PartFile{b, c}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = d.Commit([]*PartFile{a}, old[:1]); err != nil {
+		t.Fatal(err)
+	}
+
+	// The surviving parts are c, a. Rewriting the log must retain that order.
+	for i := range 3 {
+		if err = d.Close(); err != nil {
+			t.Fatal(err)
+		}
+		d, err = OpenDir(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		snap := d.Table().Snapshot()
+		var names []string
+		for _, h := range snap.Parts() {
+			names = append(names, d.live[h].name)
+		}
+		snap.Release()
+		if !slices.Equal(names, []string{c.name, a.name}) {
+			t.Fatalf("reopen %d: got %v, want %s, %s", i, names, c.name, a.name)
+		}
+		if i == 0 {
+			if err = d.rewrite(); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err = d.Close(); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestDirKeepsCommittedPartsAcrossReopen(t *testing.T) {

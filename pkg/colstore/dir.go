@@ -2,11 +2,13 @@ package colstore
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"hash/crc32"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -169,7 +171,11 @@ func OpenDir(path string) (*Dir, error) {
 	}
 
 	handles := make([]*Handle, 0, len(names))
-	for name, meta := range names {
+	// Restore the same part positions used by the live table before the restart.
+	for _, name := range slices.SortedFunc(maps.Keys(names), func(a, b string) int {
+		return cmp.Compare(names[a].offset, names[b].offset)
+	}) {
+		meta := names[name].PartMeta
 		if meta.Run >= d.nextRun.Load() {
 			d.nextRun.Store(meta.Run + 1)
 		}
@@ -317,10 +323,15 @@ func partID(name string) (uint64, bool) {
 	return id, err == nil
 }
 
+type manifestPart struct {
+	PartMeta
+	offset int // position of its addition in the log
+}
+
 // parseManifest returns the live part names the records of data describe,
 // the number of records and their size; bytes behind them are a torn append.
-func parseManifest(data []byte) (names map[string]PartMeta, records, valid int, err error) {
-	names = map[string]PartMeta{}
+func parseManifest(data []byte) (names map[string]manifestPart, records, valid int, err error) {
+	names = map[string]manifestPart{}
 	for valid < len(data) {
 		payload, ok := wholeRecord(data[valid:])
 		if !ok {
@@ -330,7 +341,7 @@ func parseManifest(data []byte) (names map[string]PartMeta, records, valid int, 
 
 			break
 		}
-		if !applyRecord(names, payload) {
+		if !applyRecord(names, payload, valid+8+len(payload)) {
 			return nil, 0, 0, fmt.Errorf("%w: record %d is malformed", ErrManifest, records)
 		}
 		valid += 8 + len(payload)
@@ -382,7 +393,7 @@ func tornAppend(tail []byte) bool {
 
 // A manifest record lists the parts a change adds, each with its run, tier
 // and partition, and then the parts it removes.
-func applyRecord(names map[string]PartMeta, payload []byte) bool {
+func applyRecord(names map[string]manifestPart, payload []byte, end int) bool {
 	for pass := 0; pass < 2; pass++ {
 		n, used := binary.Uvarint(payload)
 		if used <= 0 {
@@ -414,7 +425,7 @@ func applyRecord(names map[string]PartMeta, payload []byte) bool {
 				return false
 			}
 			payload = payload[used+used2+used3:]
-			names[name] = PartMeta{Run: run, Tier: int(tier), Partition: partition}
+			names[name] = manifestPart{PartMeta: PartMeta{Run: run, Tier: int(tier), Partition: partition}, offset: end - len(payload)}
 		}
 	}
 
@@ -744,7 +755,10 @@ func (d *Dir) trim() {
 func (d *Dir) rewrite() error {
 	names := make([]string, 0, len(d.live))
 	metas := make([]PartMeta, 0, len(d.live))
-	for _, ref := range d.live {
+	snap := d.table.Snapshot()
+	defer snap.Release()
+	for _, h := range snap.Parts() {
+		ref := d.live[h]
 		names = append(names, ref.name)
 		metas = append(metas, ref.meta)
 	}
