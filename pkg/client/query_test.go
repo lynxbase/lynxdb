@@ -247,3 +247,60 @@ func TestQuery_InvalidQuery(t *testing.T) {
 		t.Errorf("Suggestion = %q", apiErr.Suggestion)
 	}
 }
+
+// TestUseNumberKeepsNumbersExact pins that WithUseNumber decodes the numbers
+// of events, aggregate rows and job results as their JSON text, and that a
+// client without it decodes them as float64.
+func TestUseNumberKeepsNumbersExact(t *testing.T) {
+	const (
+		events    = `{"type":"events","events":[{"ns":1714564800123456789,"f":1.5,"tags":[2]}],"total":1}`
+		aggregate = `{"type":"aggregate","columns":["ns","f"],"rows":[[1714564800123456789,1.5]]}`
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/api/v1/query/jobs/qry_1":
+			_, _ = w.Write([]byte(`{"data":{"type":"job","job_id":"qry_1","status":"done","results":` + aggregate + `}}`))
+		case r.URL.Query().Get("q") == "aggregate":
+			_, _ = w.Write([]byte(`{"data":` + aggregate + `}`))
+		default:
+			_, _ = w.Write([]byte(`{"data":` + events + `}`))
+		}
+	}))
+	defer srv.Close()
+	ctx := context.Background()
+
+	exact := NewClient(WithBaseURL(srv.URL), WithUseNumber())
+	res, err := exact.Query(ctx, QueryRequest{Q: "events"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev := res.Events.Events[0]
+	if ev["ns"] != json.Number("1714564800123456789") || ev["f"] != json.Number("1.5") {
+		t.Errorf("event = %#v, want ns and f as json.Number", ev)
+	}
+	if tags, _ := ev["tags"].([]interface{}); len(tags) != 1 || tags[0] != json.Number("2") {
+		t.Errorf("tags = %#v, want [json.Number(2)]", ev["tags"])
+	}
+	res, err = exact.QueryGet(ctx, "aggregate", "", "", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if row := res.Aggregate.Rows[0]; row[0] != json.Number("1714564800123456789") || row[1] != json.Number("1.5") {
+		t.Errorf("aggregate row = %#v, want json.Number values", row)
+	}
+	res, err = exact.PollJob(ctx, "qry_1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if row := res.Aggregate.Rows[0]; row[0] != json.Number("1714564800123456789") {
+		t.Errorf("job row = %#v, want json.Number values", row)
+	}
+
+	res, err = NewClient(WithBaseURL(srv.URL)).Query(ctx, QueryRequest{Q: "events"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ns, ok := res.Events.Events[0]["ns"].(float64); !ok || ns != 1714564800123456789 {
+		t.Errorf("ns = %#v, want a float64 without WithUseNumber", res.Events.Events[0]["ns"])
+	}
+}

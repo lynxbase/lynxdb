@@ -26,6 +26,7 @@ type Client struct {
 	authToken  string
 	userAgent  string
 	bufPool    sync.Pool
+	useNumber  bool
 }
 
 // Option configures a Client.
@@ -70,6 +71,13 @@ func WithInsecureSkipVerify() Option {
 			},
 		}
 	}
+}
+
+// WithUseNumber decodes the numbers of query results, in events and
+// aggregate rows, as json.Number instead of float64, so an integer keeps
+// every digit and can be told from a float.
+func WithUseNumber() Option {
+	return func(c *Client) { c.useNumber = true }
 }
 
 // NewClient creates a new LynxDB API client.
@@ -154,6 +162,17 @@ func (c *Client) doJSON(ctx context.Context, method, path string, reqBody, dst i
 	}
 
 	return meta, nil
+}
+
+// decodeResult decodes the data of a query result into dst.
+func (c *Client) decodeResult(data []byte, dst any) error {
+	if !c.useNumber {
+		return json.Unmarshal(data, dst)
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+
+	return dec.Decode(dst)
 }
 
 // doJSONWithStatus sends a JSON request and returns the raw status, data, and meta.
