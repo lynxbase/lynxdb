@@ -1627,7 +1627,13 @@ func (rm *rangeMerges) merge(r *mergeRange) error {
 		return err
 	}
 
-	return w.Close()
+	if err := w.Close(); err != nil {
+		return err
+	}
+	if len(rm.opts.SortKey) > 0 && pf.size >= 64<<20 {
+		return pf.writeRecentFields()
+	}
+	return nil
 }
 
 // steal returns the end of the rows left to the range merge that has the

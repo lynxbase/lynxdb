@@ -18,7 +18,8 @@ import (
 // Part is an opened, immutable part that reads only the bytes it was opened
 // on, which must stay valid and unchanged while it is in use.
 type Part struct {
-	data []byte
+	recent *recentFields
+	data   []byte
 	// blocks holds the bytes of data; the column chunks are read from it.
 	blocks []byte
 	paths  []string
@@ -274,7 +275,7 @@ func Open(data []byte) (*Part, error) {
 	p.MinTime = unzigzag(r.uvarint())
 	p.MaxTime = unzigzag(r.uvarint())
 	if r.bad || len(p.paths) == 0 || p.paths[0] != TimePath || !p.readCounts(&r) || !p.readTimeCounts(&r) ||
-		(version == formatVersion && !p.readDictionaries(&r, dirsOff)) {
+		(version == formatVersion && !p.readDictionaries(&r, dirsOff)) || !p.readRecent(&r, dirsOff+dirsLen, off) {
 		return nil, ErrCorrupt
 	}
 	// The filters of a group's blocks fill every stripe, those of one

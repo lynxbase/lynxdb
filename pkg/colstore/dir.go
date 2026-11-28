@@ -558,7 +558,7 @@ const writebackStep = 1 << 20
 func (d *Dir) Create() (*PartFile, error) {
 	name := fmt.Sprintf("%016x%s", d.nextID.Add(1)-1, partSuffix)
 	tmp := filepath.Join(d.path, name+tmpSuffix)
-	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	f, err := os.OpenFile(tmp, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o644)
 	if err != nil {
 		return nil, err
 	}
@@ -581,6 +581,30 @@ func (pf *PartFile) Write(p []byte) (int, error) {
 	}
 
 	return n, err
+}
+
+// writeRecentFields adds a bounded copy of recent fields before the part is
+// published. The source mapping is released before its footer is replaced.
+func (pf *PartFile) writeRecentFields() error {
+	data, err := mmap.Map(pf.f, mmap.RDONLY, 0)
+	if err != nil {
+		return err
+	}
+	var off int
+	var tail []byte
+	p, err := part.Open(data)
+	if err == nil {
+		off, tail, err = p.RecentSuffix()
+	}
+	if err = errors.Join(err, data.Unmap()); err != nil || len(tail) == 0 {
+		return err
+	}
+	if _, err = pf.f.Seek(int64(off), io.SeekStart); err != nil {
+		return err
+	}
+	pf.size = int64(off)
+	_, err = pf.Write(tail)
+	return err
 }
 
 // BeforeWrite makes fn run ahead of every write to the file, which lets a

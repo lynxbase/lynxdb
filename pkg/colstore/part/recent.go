@@ -1,0 +1,228 @@
+package part
+
+import (
+	"bytes"
+	"cmp"
+	"encoding/binary"
+	"hash/crc32"
+	"slices"
+	"sort"
+	"sync"
+
+	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
+	"github.com/lynxbase/lynxdb/pkg/vec"
+)
+
+// A compacted keyed part can hold the fields of its most recent rows together.
+// Their ordinary block and row numbers remain the identity used by the scan.
+const recentRows = 256
+
+var recentMagic = []byte("LXRF")
+
+type recentFields struct {
+	places []uint64
+	data   []byte
+	once   sync.Once
+	part   *Part
+	err    error
+}
+
+func (p *Part) readRecent(r *reader, dirsEnd, footer uint64) bool {
+	if !bytes.HasPrefix(r.buf, recentMagic) {
+		return true
+	}
+	r.bytes(uint64(len(recentMagic)))
+	size, count := r.uvarint(), r.uvarint()
+	if r.bad || size == 0 || size > footer-dirsEnd || count == 0 || count > recentRows {
+		return false
+	}
+	f := &recentFields{places: make([]uint64, count), data: p.data[footer-size : footer]}
+	for i := range f.places {
+		loc := r.uvarint()
+		if r.bad || loc>>16 >= uint64(p.NumBlocks()) || i > 0 && loc <= f.places[i-1] {
+			return false
+		}
+		rows, _, _ := p.BlockStats(int(loc >> 16))
+		if int(uint16(loc)) >= rows {
+			return false
+		}
+		f.places[i] = loc
+	}
+	p.recent = f
+	return true
+}
+
+// RecentRow returns the one-block part holding the same fields as the row at
+// place (block number followed by 16 row bits), and its row there. A nil part
+// means the fields must be read from their original block.
+func (p *Part) RecentRow(place uint64) (*Part, int, error) {
+	f := p.recent
+	if f == nil {
+		return nil, 0, nil
+	}
+	i, ok := slices.BinarySearch(f.places, place)
+	if !ok {
+		return nil, 0, nil
+	}
+	f.once.Do(func() {
+		f.part, f.err = Open(f.data)
+		if f.err == nil && (f.part.NumBlocks() != 1 || f.part.Rows != uint64(len(f.places)) || f.part.recent != nil) {
+			f.part, f.err = nil, ErrCorrupt
+		}
+	})
+	return f.part, i, f.err
+}
+
+type recentRow struct {
+	time  int64
+	place uint64
+}
+
+func (p *Part) recentRows() ([]recentRow, error) {
+	blocks := make([]int, p.NumBlocks())
+	for i := range blocks {
+		blocks[i] = i
+	}
+	slices.SortFunc(blocks, func(a, b int) int {
+		_, _, x := p.BlockStats(a)
+		_, _, y := p.BlockStats(b)
+		return cmp.Compare(y, x)
+	})
+	var rows []recentRow
+	var b Block
+	var times vec.Column
+	for _, block := range blocks {
+		_, _, newest := p.BlockStats(block)
+		if len(rows) == recentRows && newest < rows[len(rows)-1].time {
+			break
+		}
+		if err := p.OpenBlock(block, &b); err != nil {
+			return nil, err
+		}
+		ref, ok := b.Column(0, vec.KindInt)
+		if !ok || ref.Count != b.Rows {
+			return nil, ErrCorrupt
+		}
+		if err := b.Decode(ref, &times); err != nil {
+			return nil, err
+		}
+		prev := len(rows)
+		for i := 0; i < b.Rows; i++ {
+			ts := times.Int(i)
+			if prev == recentRows && ts < rows[prev-1].time {
+				continue
+			}
+			rows = append(rows, recentRow{ts, uint64(block)<<16 | uint64(i)})
+		}
+		if len(rows) != prev {
+			slices.SortFunc(rows, func(a, b recentRow) int {
+				return cmp.Or(cmp.Compare(b.time, a.time), cmp.Compare(a.place, b.place))
+			})
+			rows = rows[:min(len(rows), recentRows)]
+		}
+	}
+	slices.SortFunc(rows, func(a, b recentRow) int { return cmp.Compare(a.place, b.place) })
+	return rows, nil
+}
+
+// RecentSuffix builds the replacement tail of an unpublished keyed part. It
+// retains the original footer and trailer format so older readers see the
+// same primary rows. A nil suffix leaves the part untouched.
+func (p *Part) RecentSuffix() (int, []byte, error) {
+	if len(p.sortKey) == 0 || p.recent != nil || p.NumBlocks() < 2 || p.Rows <= recentRows {
+		return 0, nil, nil
+	}
+	rows, err := p.recentRows()
+	if err != nil {
+		return 0, nil, err
+	}
+	batch := shred.NewBatch(shred.Options{})
+	var block Block
+	var c vec.Column
+	var selected []uint32
+	totalBytes := 0
+	for base := 0; base < len(rows); {
+		num := rows[base].place >> 16
+		end := base + sort.Search(len(rows)-base, func(i int) bool { return rows[base+i].place>>16 != num })
+		if err := p.OpenBlock(int(num), &block); err != nil {
+			return 0, nil, err
+		}
+		selected = selected[:0]
+		for _, r := range rows[base:end] {
+			selected = append(selected, uint32(uint16(r.place)))
+			batch.Times = append(batch.Times, r.time)
+		}
+		refs := block.Columns()
+		timeRef, _ := block.Column(0, vec.KindInt)
+		for j := range refs {
+			ref := &refs[j]
+			if ref == timeRef {
+				continue
+			}
+			if err := block.DecodePresence(ref, &c); err != nil {
+				return 0, nil, err
+			}
+			if !slices.ContainsFunc(selected, func(r uint32) bool { return c.IsValid(int(r)) }) {
+				continue
+			}
+			if err := block.DecodeRows(ref, selected, &c); err != nil {
+				return 0, nil, err
+			}
+			out := batch.Col(p.paths[ref.PathID], ref.Kind)
+			for i, row := range selected {
+				r := int(row)
+				if !c.IsValid(r) {
+					continue
+				}
+				switch ref.Kind {
+				case vec.KindNull:
+					out.AppendNull(base + i)
+				case vec.KindBool:
+					out.AppendBool(base+i, c.Bool(r))
+				case vec.KindInt:
+					out.AppendInt(base+i, c.Int(r))
+				case vec.KindFloat:
+					out.AppendFloat(base+i, c.Float(r))
+				case vec.KindString, vec.KindVariant:
+					v := c.Bytes(r)
+					totalBytes += len(v)
+					if totalBytes > 1<<20 {
+						return 0, nil, nil
+					}
+					out.AppendBytes(base+i, v)
+				default:
+					return 0, nil, ErrCorrupt
+				}
+			}
+		}
+		base = end
+	}
+	batch.Rows, batch.Bytes = len(rows), totalBytes
+	var buf bytes.Buffer
+	w := NewWriter(&buf, Options{NoTokenFilter: true, Level: LevelFastest})
+	if err := w.WriteBatch(batch); err != nil {
+		return 0, nil, err
+	}
+	if err := w.Close(); err != nil {
+		return 0, nil, err
+	}
+	if buf.Len() > len(p.data)/1024 {
+		return 0, nil, nil
+	}
+	trailer := p.data[len(p.data)-trailerSize:]
+	start := int(binary.LittleEndian.Uint64(trailer))
+	sz := buf.Len()
+	footer := append(bytes.Clone(p.data[start:len(p.data)-trailerSize]), recentMagic...)
+	footer = binary.AppendUvarint(footer, uint64(sz))
+	footer = binary.AppendUvarint(footer, uint64(len(rows)))
+	for _, r := range rows {
+		footer = binary.AppendUvarint(footer, r.place)
+	}
+	buf.Write(footer)
+	t := bytes.Clone(trailer)
+	binary.LittleEndian.PutUint64(t, uint64(start+sz))
+	binary.LittleEndian.PutUint64(t[8:], uint64(len(footer)))
+	binary.LittleEndian.PutUint32(t[16:], crc32.Checksum(footer, castagnoli))
+	buf.Write(t)
+	return start, buf.Bytes(), nil
+}

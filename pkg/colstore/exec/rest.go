@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore"
+	"github.com/lynxbase/lynxdb/pkg/colstore/part"
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
 
@@ -177,9 +178,30 @@ func rest(snap *colstore.Snapshot, q *query, at *colVec, n, workers int) ([]stri
 	}
 	parts := snap.Parts()
 	picks := make([]placed, 0, n)
+	var recent map[*part.Part]int
 	for r := 0; r < n; r++ {
 		if v := at.value(r); v.Kind == vec.KindInt {
-			picks = append(picks, placed{v.Int, int32(r)})
+			loc := v.Int
+			if q.byTime < 0 {
+				small, row, err := parts[loc>>44].RecentRow(uint64(loc) & (1<<44 - 1))
+				if err != nil {
+					return nil, nil, err
+				}
+				if small != nil {
+					if recent == nil {
+						recent = make(map[*part.Part]int)
+						parts = slices.Clone(parts)
+					}
+					i, ok := recent[small]
+					if !ok {
+						i = len(parts)
+						recent[small] = i
+						parts = append(parts, colstore.NewHandle(small, nil))
+					}
+					loc = int64(i)<<44 | int64(row)
+				}
+			}
+			picks = append(picks, placed{loc, int32(r)})
 		}
 	}
 	if len(picks) == 0 {
