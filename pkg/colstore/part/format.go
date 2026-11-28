@@ -111,6 +111,8 @@ const (
 	// flagCounts marks a dictionary column that holds, after its entries,
 	// the number of rows of each.
 	flagCounts = 2
+	// flagWordRows marks a flat text column with token postings after its values.
+	flagWordRows = 4
 )
 
 // maxCounted is the most entries of a dictionary whose rows are counted.

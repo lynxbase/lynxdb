@@ -183,6 +183,7 @@ const (
 
 // writerBuffers holds what a writer reuses from block to block.
 type writerBuffers struct {
+	wordRows  wordRowBuilder
 	block     []byte
 	stats     []byte
 	ents      []dirEntry
@@ -837,7 +838,11 @@ func (w *Writer) encodeColumn(c *shred.Column, rows int) {
 		w.column.Reset()
 		size := 0
 		if sp := w.sharedPlan(c.Path); sp == nil || c.Kind != vec.KindString || !w.encodeShared(&ent, c, sp) {
+			w.wordRows.used = 0
 			w.encodeBytes(&ent, c)
+			if ent.enc == encFlat && w.wordRows.used > 0 {
+				w.block = w.wordRows.appendTo(w.block, start, &ent)
+			}
 		} else {
 			// A false answer of the filter costs the strings of the
 			// column, which lie all over the dictionary of the part, not
@@ -1058,8 +1063,14 @@ func (w *Writer) encodeBytes(ent *dirEntry, c *shred.Column) {
 	}
 	w.sumEach(ent.pathID, c)
 	ent.enc = encFlat
+	if !w.dry && !w.opts.NoTokenFilter && len(w.opts.SortKey) > 0 && c.Kind == vec.KindString && stride <= 0 && len(c.Data) >= 256<<10 {
+		w.wordRows.sample(c)
+	}
 	for i := 0; i < c.Count; i++ {
 		w.tokenize(c.Kind, c.Bytes(i))
+		if w.wordRows.used != 0 {
+			w.wordRows.add(c.Row(i), w.hashes)
+		}
 	}
 	if !lone {
 		stride = 0

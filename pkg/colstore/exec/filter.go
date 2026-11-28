@@ -618,6 +618,18 @@ func (w *worker) matchSelected(p *pred, s *selection) (bool, error) {
 	if d, _ := w.dictionary(p.path); d != nil {
 		return false, nil
 	}
+	if w.x.first != nil && w.shared == nil && len(p.tokens) > 0 {
+		if ref := w.ref(p.path, vec.KindString); ref != nil {
+			rows, err := w.b.FilterTokenRows(ref, p.tokens, s.list)
+			if err != nil {
+				return false, err
+			}
+			s.list = rows
+			if len(rows) == 0 {
+				return true, nil
+			}
+		}
+	}
 	c, err := w.column(p.path, vec.KindString)
 	if err != nil {
 		return false, err

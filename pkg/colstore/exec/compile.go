@@ -463,7 +463,7 @@ type pred struct {
 	lit  Value
 	pat  tokenfilter.Pattern
 	// tokens holds the hashes of the tokens that a string matching the
-	// pattern of a predAny has; numbered is set when the pattern is a word
+	// pattern has; numbered is set when the pattern is a word
 	// of digits, which the numbers of a row match as well, and number is
 	// what it spells.
 	tokens   []uint64
@@ -552,7 +552,7 @@ func (q *query) pred(e *Expr, depth int) (*pred, error) {
 			return &pred{kind: predConst}, nil
 		}
 
-		return &pred{kind: predStr, op: OpMatch, path: q.path(col.Path), pat: e.Pattern, cost: 16}, nil
+		return &pred{kind: predStr, op: OpMatch, path: q.path(col.Path), pat: e.Pattern, tokens: e.Pattern.Tokens(nil), cost: 16}, nil
 	case OpEq, OpNe, OpLt, OpLe, OpGt, OpGe:
 		if len(e.Args) != 2 || e.Args[0] == nil || e.Args[1] == nil {
 			return nil, unsupported("a comparison takes two arguments")
