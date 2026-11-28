@@ -19,7 +19,9 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/client"
 	"github.com/lynxbase/lynxdb/pkg/database"
 	"github.com/lynxbase/lynxdb/pkg/ingest/ndjson"
+	"github.com/lynxbase/lynxdb/pkg/ingest/parquet"
 	ingestpipeline "github.com/lynxbase/lynxdb/pkg/ingest/pipeline"
+	"github.com/lynxbase/lynxdb/pkg/ir"
 	"github.com/lynxbase/lynxdb/pkg/mem"
 	"github.com/lynxbase/lynxdb/pkg/ppl"
 	"github.com/lynxbase/lynxdb/pkg/query"
@@ -43,16 +45,17 @@ func init() {
 
 func newQueryCmd() *cobra.Command {
 	var (
-		file       string
-		sourcetype string
-		source     string
-		outputFile string
-		timeout    string
-		analyze    bool
-		failEmpty  bool
-		copyFlag   bool
-		explain    bool
-		rawMode    bool
+		file           string
+		sourcetype     string
+		source         string
+		outputFile     string
+		timeout        string
+		analyze        bool
+		failEmpty      bool
+		copyFlag       bool
+		explain        bool
+		rawMode        bool
+		binaryAsString bool
 	)
 
 	cmd := &cobra.Command{
@@ -109,15 +112,16 @@ main, and a local query that names no source reads main.`,
 				return runLocalExplain(query, localQueryOptions)
 			}
 			lq := localQuery{
-				query:      query,
-				earliest:   tr.from,
-				latest:     tr.to,
-				source:     source,
-				sourcetype: sourcetype,
-				outputFile: outputFile,
-				failEmpty:  failEmpty,
-				analyze:    analyze,
-				raw:        rawMode,
+				query:          query,
+				earliest:       tr.from,
+				latest:         tr.to,
+				source:         source,
+				sourcetype:     sourcetype,
+				outputFile:     outputFile,
+				failEmpty:      failEmpty,
+				analyze:        analyze,
+				raw:            rawMode,
+				binaryAsString: binaryAsString,
 			}
 			if file == "-" {
 				return runQueryStdin(lq)
@@ -140,6 +144,7 @@ main, and a local query that names no source reads main.`,
 	f.BoolVar(&copyFlag, "copy", false, "Copy results to clipboard as TSV")
 	f.BoolVar(&explain, "explain", false, "Show query plan without executing")
 	f.BoolVar(&rawMode, "raw", false, "Disable auto-format detection (treat input as plain text)")
+	f.BoolVar(&binaryAsString, "binary-as-string", false, "Read Parquet binary columns without a string annotation as UTF-8 text, not hex")
 
 	return cmd
 }
@@ -164,6 +169,8 @@ type localQuery struct {
 	analyze    bool
 	// raw loads lines as text without extracting fields.
 	raw bool
+	// binaryAsString reads binary Parquet columns as text.
+	binaryAsString bool
 }
 
 func runQueryFile(lq localQuery, file string) error {
@@ -186,11 +193,7 @@ func runQueryFile(lq localQuery, file string) error {
 	defer db.Close()
 	start := time.Now()
 
-	format := ""
-	if !lq.raw {
-		format = detectFileFormat(matches[0])
-	}
-
+	format, detected := "", false
 	for _, path := range matches {
 		src := lq.source
 		if src == "" {
@@ -200,7 +203,14 @@ func runQueryFile(lq localQuery, file string) error {
 		if err != nil {
 			return fmt.Errorf("open %s: %w", path, err)
 		}
-		err = loadLocal(db, f, src, lq.sourcetype, format)
+		if startsAsParquet(f) {
+			err = loadLocalParquet(db, f, lq)
+		} else {
+			if !lq.raw && !detected {
+				format, detected = detectFileFormat(path), true
+			}
+			err = loadLocal(db, f, src, lq.sourcetype, format)
+		}
 		if closeErr := f.Close(); closeErr != nil && err == nil {
 			err = closeErr
 		}
@@ -210,6 +220,60 @@ func runQueryFile(lq localQuery, file string) error {
 	}
 
 	return runLocalQuery(db, lq, start)
+}
+
+// startsAsParquet reports whether f starts as a Parquet file, and leaves it
+// at its start.
+func startsAsParquet(f *os.File) bool {
+	head := make([]byte, len(parquet.Magic))
+	n, _ := f.ReadAt(head, 0)
+
+	return parquet.IsParquet(head[:n])
+}
+
+// loadLocalParquet loads a Parquet file into the index main, reading only
+// the columns that the query of lq can use.
+func loadLocalParquet(db *database.DB, f *os.File, lq localQuery) error {
+	st, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	_, err = db.LoadParquet(context.Background(), database.DefaultSource, f, st.Size(), lq.parquetOptions())
+
+	return err
+}
+
+// parquetOptions returns how lq loads Parquet input: only the columns that
+// its scans read.
+func (lq localQuery) parquetOptions() database.ParquetOptions {
+	opts := database.ParquetOptions{BinaryAsString: lq.binaryAsString}
+	if c, err := query.CompileWith(lq.query, localQueryOptions); err == nil {
+		opts.Fields = scannedFields(c.Plan)
+	}
+
+	return opts
+}
+
+// scannedFields returns the fields that the scans of plan read, those of
+// subqueries included, or nil when one of them reads every field.
+func scannedFields(plan *ir.Plan) []string {
+	fields := []string{}
+	all := false
+	ir.WalkPlan(plan.Root, func(n ir.Node) bool {
+		if sc, ok := n.(*ir.Scan); ok {
+			if sc.Columns == nil {
+				all = true
+			}
+			fields = append(fields, sc.Columns...)
+		}
+
+		return !all
+	})
+	if all {
+		return nil
+	}
+
+	return fields
 }
 
 // garbageAllowance bounds the heap awaiting collection in a process that
@@ -248,10 +312,18 @@ func runQueryStdin(lq localQuery) error {
 		src = "stdin"
 	}
 
-	var reader io.Reader = os.Stdin
+	in := bufio.NewReaderSize(os.Stdin, 64*1024)
+	if head, _ := in.Peek(len(parquet.Magic)); parquet.IsParquet(head) {
+		if _, err := db.LoadParquetFrom(context.Background(), database.DefaultSource, in, lq.parquetOptions()); err != nil {
+			return fmt.Errorf("load stdin: %w", err)
+		}
+
+		return runLocalQuery(db, lq, start)
+	}
+	var reader io.Reader = in
 	format := ""
 	if !lq.raw {
-		format, reader = detectReaderFormat(os.Stdin)
+		format, reader = detectReaderFormat(in)
 	}
 
 	if err := loadLocal(db, reader, src, lq.sourcetype, format); err != nil {
