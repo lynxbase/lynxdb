@@ -90,6 +90,14 @@ main, and a local query that names no source reads main.`,
 			if err != nil {
 				return err
 			}
+			// An output file named *.parquet gets Parquet unless --format
+			// names another format.
+			if isParquetFile(outputFile) && (globalFormat == string(output.FormatAuto) || !cmd.Flags().Changed("format")) {
+				globalFormat = string(output.FormatParquet)
+			}
+			if err := checkParquetStdout(outputFile); err != nil {
+				return err
+			}
 
 			if file == "" {
 				if explain {
@@ -524,6 +532,7 @@ func printLocalResults(rows []map[string]interface{}, warnings []string, st *sta
 	if err := f.Format(w, rows); err != nil {
 		return fmt.Errorf("format output: %w", err)
 	}
+	printStringFields(f)
 
 	st.SerializeDuration = time.Since(serStart)
 	st.ResultRows = int64(len(rows))
@@ -574,7 +583,8 @@ func runQueryServer(query string, tr timeRange, timeout, outputFile string, fail
 func doQueryPlain(ctx context.Context, query, since, earliest, latest, outputFile string, failEmpty, analyze bool) error {
 	start := time.Now()
 
-	result, err := apiClient().Query(ctx, client.QueryRequest{
+	c := queryClient()
+	result, err := c.Query(ctx, client.QueryRequest{
 		Q:    query,
 		From: earliest,
 		To:   latest,
@@ -585,7 +595,7 @@ func doQueryPlain(ctx context.Context, query, since, earliest, latest, outputFil
 
 	// Handle async fallback (HTTP 202 → job).
 	if result.Type == client.ResultTypeJob && result.Job != nil {
-		return handleAsyncFallback(ctx, result.Job.JobID, outputFile, failEmpty, analyze)
+		return handleAsyncFallback(ctx, c, result.Job.JobID, outputFile, failEmpty, analyze)
 	}
 
 	rows := queryResultToRows(result)
@@ -637,8 +647,12 @@ func doQueryPlain(ctx context.Context, query, since, earliest, latest, outputFil
 func printFormattedRows(rows []map[string]interface{}, outputFile string) error {
 	if outputFile == "" {
 		f := output.DetectFormatWithOptions(output.Format(globalFormat), rows, humanOutputOptions(ui.Stdout))
+		if err := f.Format(os.Stdout, rows); err != nil {
+			return err
+		}
+		printStringFields(f)
 
-		return f.Format(os.Stdout, rows)
+		return nil
 	}
 	file, err := os.Create(outputFile)
 	if err != nil {
@@ -649,8 +663,43 @@ func printFormattedRows(rows []map[string]interface{}, outputFile string) error 
 		file.Close()
 		return fmt.Errorf("format output: %w", err)
 	}
+	printStringFields(f)
 
 	return file.Close()
+}
+
+// isParquetFile reports whether path is named *.parquet.
+func isParquetFile(path string) bool {
+	return strings.EqualFold(filepath.Ext(path), ".parquet")
+}
+
+// checkParquetStdout refuses to write Parquet, which is binary, to a
+// terminal.
+func checkParquetStdout(outputFile string) error {
+	if outputFile == "" && output.Format(globalFormat) == output.FormatParquet && isTTY() {
+		return usageError("parquet output is binary; write it to a file with -o results.parquet")
+	}
+
+	return nil
+}
+
+// printStringFields names, on stderr, the fields that Parquet output wrote
+// as strings although their values were not all strings.
+func printStringFields(f output.Formatter) {
+	if pf, ok := f.(*output.ParquetFormatter); ok && len(pf.StringFields) > 0 {
+		printWarning("fields written as strings: %s", strings.Join(pf.StringFields, ", "))
+	}
+}
+
+// queryClient returns the client that runs a server query. For Parquet it
+// decodes numbers as json.Number: a column needs to tell an integer from a
+// float, and a float64 does not hold every int64.
+func queryClient() *client.Client {
+	if output.Format(globalFormat) == output.FormatParquet {
+		return newAPIClient(client.WithUseNumber())
+	}
+
+	return apiClient()
 }
 
 func printQueryInsightFooter(st *stats.QueryStats) {
@@ -722,10 +771,10 @@ func buildQueryStatsFromMeta(meta client.Meta, rowsReturned int64, totalDuration
 	return st
 }
 
-func handleAsyncFallback(ctx context.Context, jobID, outputFile string, failEmpty, analyze bool) error {
+func handleAsyncFallback(ctx context.Context, c *client.Client, jobID, outputFile string, failEmpty, analyze bool) error {
 	start := time.Now()
 
-	result, err := apiClient().PollJob(ctx, jobID, nil)
+	result, err := c.PollJob(ctx, jobID, nil)
 	if err != nil {
 		var apiErr *client.APIError
 		if errors.As(err, &apiErr) {

@@ -62,11 +62,15 @@ var rootCmd = &cobra.Command{
 }
 
 // checkOutputFormat rejects an unknown --format, or default_format of
-// .lynxdbrc, before any command runs.
-func checkOutputFormat(_ *cobra.Command, _ []string) error {
+// .lynxdbrc, before any command runs, and parquet for a command other than
+// a query.
+func checkOutputFormat(cmd *cobra.Command, _ []string) error {
 	f, err := output.ParseFormat(globalFormat)
 	if err != nil {
 		return err
+	}
+	if f == output.FormatParquet && cmd.HasParent() && cmd.Name() != "query" {
+		return usageError(fmt.Sprintf("%s cannot write parquet; only lynxdb query writes it", cmd.CommandPath()))
 	}
 	globalFormat = string(f)
 
@@ -87,7 +91,7 @@ func init() {
 	pf.StringVar(&globalServer, "server", envOrDefault("LYNXDB_SERVER", "http://localhost:3100"), "LynxDB server address")
 	pf.StringVar(&globalToken, "token", envOrDefault("LYNXDB_TOKEN", ""), "API key for authentication")
 	pf.StringVarP(&globalProfile, "profile", "p", envOrDefault("LYNXDB_PROFILE", ""), "Connection profile name")
-	pf.StringVarP(&globalFormat, "format", "F", "auto", "Output format: auto, json, ndjson, table, markdown, csv, tsv, raw")
+	pf.StringVarP(&globalFormat, "format", "F", "auto", "Output format: auto, json, ndjson, table, markdown, csv, tsv, raw, parquet (query only)")
 	pf.BoolVarP(&globalQuiet, "quiet", "q", false, "Suppress non-data output")
 	pf.BoolVarP(&globalVerbose, "verbose", "v", false, "Show extra detail")
 	pf.BoolVar(&globalNoStats, "no-stats", false, "Suppress query statistics")
@@ -205,6 +209,9 @@ func runRootCommand(cmd *cobra.Command, args []string) error {
 	}
 	if isStdinTTY() {
 		return fmt.Errorf("bare query requires piped stdin. Use: cat file | lynxdb '%s'", args[0])
+	}
+	if err := checkParquetStdout(""); err != nil {
+		return err
 	}
 
 	return runQueryStdin(localQuery{query: args[0]})
