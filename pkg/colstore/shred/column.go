@@ -26,10 +26,6 @@ type Column struct {
 
 // place records that the next appended value belongs to row.
 func (c *Column) place(row int) {
-	if c.lastRow == int32(row) {
-		// A key repeated inside one document keeps its last value.
-		c.pop()
-	}
 	if c.Sparse {
 		c.RowIDs = append(c.RowIDs, uint32(row))
 	} else if c.Count != row {

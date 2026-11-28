@@ -9,11 +9,11 @@ import (
 // Col returns the column holding values of kind at path, creating it when
 // the batch has none.
 func (b *Batch) Col(path string, kind vec.Kind) *Column {
-	pc := b.pathCols(path)
-	c := pc.byKind[kind]
+	f := b.field(path)
+	c := f.byKind[kind]
 	if c == nil {
 		c = &Column{Path: path, Kind: kind, lastRow: -1}
-		pc.byKind[kind] = c
+		f.byKind[kind] = c
 		b.cols = append(b.cols, c)
 	}
 

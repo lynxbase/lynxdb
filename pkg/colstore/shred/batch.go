@@ -65,7 +65,7 @@ type Batch struct {
 
 	opts  Options
 	cols  []*Column
-	paths map[string]*pathCols
+	paths map[string]*Field
 	root  *node
 
 	src []byte
@@ -74,7 +74,7 @@ type Batch struct {
 	// timeCols holds the columns of the time paths that the batch has met,
 	// in the order they are tried, and timePaths the number of paths the
 	// batch had when the others were last looked for.
-	timeCols   []*pathCols
+	timeCols   []*Field
 	timePaths  int
 	sort       *sortScratch // held only while the batch is being sorted
 	interleave *interleaveScratch
@@ -82,13 +82,19 @@ type Batch struct {
 	rest       []byte
 	restMark   int
 	scratch    []byte
+	elem       []byte
 }
 
-type pathCols struct {
+// Field is a path of a batch with the columns of its values, one per kind.
+type Field struct {
+	path   string
 	byKind [vec.KindVariant + 1]*Column
-	// last is the column that received this path's value in document seq.
-	last *Column
-	seq  uint64
+	// last is the column that received this path's value in document seq,
+	// and gathered is set when that value is the array of every value the
+	// document held for the path.
+	last     *Column
+	seq      uint64
+	gathered bool
 }
 
 type node struct {
@@ -96,7 +102,7 @@ type node struct {
 	path     string
 	ord      int
 	plain    bool // key holds no quote and no backslash
-	cols     *pathCols
+	cols     *Field
 	children []*node
 	index    map[string]*node
 }
@@ -114,7 +120,7 @@ func NewBatch(opts Options) *Batch {
 
 func (b *Batch) init() {
 	b.cols = b.cols[:0]
-	b.paths = make(map[string]*pathCols, 64)
+	b.paths = make(map[string]*Field, 64)
 	b.root = &node{}
 	b.timeCols, b.timePaths = b.timeCols[:0], -1
 }
@@ -253,32 +259,95 @@ func Get(opts Options) *Batch {
 // Put returns b to the pool; the caller must not use it afterwards.
 func Put(b *Batch) { batchPool.Put(b) }
 
-// put returns the column for a value of kind at path, placed on the current
-// row, dropping an earlier value of the same path in this document.
-func (b *Batch) put(pc *pathCols, path string, kind vec.Kind) *Column {
-	c := pc.byKind[kind]
+// put returns the column for a value of kind at the field, placed on the
+// current row, which holds no value of the field yet: a value that follows
+// another of the same field goes through gather.
+func (b *Batch) put(f *Field, kind vec.Kind) *Column {
+	return b.putAt(f, kind, b.Rows)
+}
+
+func (b *Batch) putAt(f *Field, kind vec.Kind, row int) *Column {
+	c := f.byKind[kind]
 	if c == nil {
-		c = &Column{Path: path, Kind: kind, lastRow: -1}
-		pc.byKind[kind] = c
+		c = &Column{Path: f.path, Kind: kind, lastRow: -1}
+		f.byKind[kind] = c
 		b.cols = append(b.cols, c)
 	}
-	if pc.seq == b.seq && pc.last != c && pc.last.lastRow == int32(b.Rows) {
-		pc.last.pop()
-	}
-	pc.seq, pc.last = b.seq, c
-	c.place(b.Rows)
+	f.seq, f.last, f.gathered = b.seq, c, false
+	c.place(row)
 
 	return c
 }
 
-func (b *Batch) pathCols(path string) *pathCols {
-	pc := b.paths[path]
-	if pc == nil {
-		pc = &pathCols{}
-		b.paths[path] = pc
+// holds reports whether row holds a value of the field already.
+func (b *Batch) holds(f *Field, row int) bool {
+	return f.seq == b.seq && f.last.lastRow == int32(row)
+}
+
+// gather returns the variant column of the field with the array of the
+// values that row holds for it as its last value, open for one more: the
+// caller appends the element and calls closeArray. A dotted key and a
+// nested object that name one field, or a key repeated in an object, give a
+// row several values of the field, and the row keeps them all in the order
+// they came.
+func (b *Batch) gather(f *Field, row int) *Column {
+	vc := f.byKind[vec.KindVariant]
+	if f.gathered {
+		return vc
+	}
+	prev := f.last
+	b.elem = appendElement(b.elem[:0], prev, prev.Count-1)
+	prev.pop()
+	if vc == nil {
+		vc = &Column{Path: f.path, Kind: vec.KindVariant, lastRow: -1}
+		f.byKind[vec.KindVariant] = vc
+		b.cols = append(b.cols, vc)
+	}
+	vc.place(row)
+	vc.Data, _ = variant.BeginArray(vc.Data)
+	vc.Data = append(vc.Data, b.elem...)
+	vc.Ends = append(vc.Ends, uint32(len(vc.Data)))
+	f.last, f.gathered = vc, true
+
+	return vc
+}
+
+// closeArray ends the array that gather opened after its new element.
+func closeArray(vc *Column) {
+	last := vc.Count - 1
+	vc.Data = variant.End(vc.Data, int(vc.start(last))+arrayHeader)
+	vc.Ends[last] = uint32(len(vc.Data))
+}
+
+// arrayHeader is the bytes of an array's tag and length.
+const arrayHeader = 5
+
+// appendElement appends value i of c as an element of a variant array.
+func appendElement(dst []byte, c *Column, i int) []byte {
+	switch c.Kind {
+	case vec.KindNull:
+		return variant.AppendNull(dst)
+	case vec.KindBool:
+		return variant.AppendBool(dst, c.Bools[i] != 0)
+	case vec.KindInt:
+		return variant.AppendInt(dst, c.Ints[i])
+	case vec.KindFloat:
+		return variant.AppendFloat(dst, c.Floats[i])
+	case vec.KindString:
+		return variant.AppendString(dst, c.Bytes(i))
 	}
 
-	return pc
+	return append(dst, c.Bytes(i)...)
+}
+
+func (b *Batch) field(path string) *Field {
+	f := b.paths[path]
+	if f == nil {
+		f = &Field{path: path}
+		b.paths[path] = f
+	}
+
+	return f
 }
 
 // nextKey returns the child of n at the hint when the object key at the
@@ -337,7 +406,7 @@ func (b *Batch) child(n *node, key []byte, hint *int) *node {
 	} else {
 		c.path = n.path + "." + c.key
 	}
-	c.cols = b.pathCols(c.path)
+	c.cols = b.field(c.path)
 	n.children = append(n.children, c)
 	if n.index != nil {
 		n.index[c.key] = c
@@ -364,7 +433,7 @@ func (b *Batch) addText(text []byte, ts, since int64) bool {
 		return false
 	}
 	b.seq++
-	c := b.put(b.pathCols(RawPath), RawPath, vec.KindString)
+	c := b.put(b.field(RawPath), vec.KindString)
 	c.Data = append(c.Data, text...)
 	c.Ends = append(c.Ends, uint32(len(c.Data)))
 	b.Times = append(b.Times, ts)
@@ -427,7 +496,7 @@ func (b *Batch) endRow(ts, since int64, size int) bool {
 	}
 	if b.restMark != 0 {
 		b.rest = variant.End(b.rest, b.restMark)
-		c := b.put(b.pathCols(RestPath), RestPath, vec.KindVariant)
+		c := b.put(b.field(RestPath), vec.KindVariant)
 		c.Data = append(c.Data, b.rest...)
 		c.Ends = append(c.Ends, uint32(len(c.Data)))
 		b.rest, b.restMark = b.rest[:0], 0

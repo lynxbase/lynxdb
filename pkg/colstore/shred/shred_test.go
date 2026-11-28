@@ -98,20 +98,118 @@ func normalize(v any) any {
 	return v
 }
 
-// flatten is the reference shredding of a decoded document.
-func flatten(dst map[string]any, prefix string, v any, top bool) {
-	obj, ok := v.(map[string]any)
-	if !ok || (len(obj) == 0 && !top) {
-		dst[prefix] = v
+// member is a key of an object and its value, in the order of the document.
+type member struct {
+	key string
+	val any
+}
 
-		return
+// decodeMembers decodes doc keeping every member of its objects, repeated
+// keys included, in their order.
+func decodeMembers(t testing.TB, doc []byte) any {
+	t.Helper()
+	dec := json.NewDecoder(bytes.NewReader(doc))
+	dec.UseNumber()
+	v, err := decodeMembersValue(dec)
+	if err != nil {
+		t.Fatalf("oracle rejects %s: %v", doc, err)
 	}
-	for k, x := range obj {
-		p := k
-		if !top {
-			p = prefix + "." + k
+
+	return v
+}
+
+func decodeMembersValue(dec *json.Decoder) (any, error) {
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, err
+	}
+	switch tok {
+	case json.Delim('{'):
+		obj := []member{}
+		for dec.More() {
+			key, err := dec.Token()
+			if err != nil {
+				return nil, err
+			}
+			v, err := decodeMembersValue(dec)
+			if err != nil {
+				return nil, err
+			}
+			obj = append(obj, member{key.(string), v})
 		}
-		flatten(dst, p, x, false)
+		_, err = dec.Token()
+
+		return obj, err
+	case json.Delim('['):
+		arr := []any{}
+		for dec.More() {
+			v, err := decodeMembersValue(dec)
+			if err != nil {
+				return nil, err
+			}
+			arr = append(arr, v)
+		}
+		_, err = dec.Token()
+
+		return arr, err
+	}
+
+	return normalize(tok), nil
+}
+
+// plain turns the objects of a decoded value into maps, the last of
+// repeated keys winning, as decoding a variant's JSON text does.
+func plain(v any) any {
+	switch x := v.(type) {
+	case []member:
+		m := make(map[string]any, len(x))
+		for _, mb := range x {
+			m[mb.key] = plain(mb.val)
+		}
+
+		return m
+	case []any:
+		for i := range x {
+			x[i] = plain(x[i])
+		}
+	}
+
+	return v
+}
+
+// flatten is the reference shredding of a decoded document: the members of
+// nested objects become paths, and a path given several values, by a dotted
+// key and a nested object or by a repeated key, keeps them all in an array
+// in the order of the document.
+func flatten(dst map[string]any, prefix string, v any, top bool) {
+	values := map[string][]any{}
+	var order []string
+	var walk func(prefix string, v any, top bool)
+	walk = func(prefix string, v any, top bool) {
+		obj, ok := v.([]member)
+		if !ok || (len(obj) == 0 && !top) {
+			if _, seen := values[prefix]; !seen {
+				order = append(order, prefix)
+			}
+			values[prefix] = append(values[prefix], plain(v))
+
+			return
+		}
+		for _, mb := range obj {
+			p := mb.key
+			if !top {
+				p = prefix + "." + mb.key
+			}
+			walk(p, mb.val, false)
+		}
+	}
+	walk(prefix, v, top)
+	for _, p := range order {
+		if vs := values[p]; len(vs) == 1 {
+			dst[p] = vs[0]
+		} else {
+			dst[p] = vs
+		}
 	}
 }
 
@@ -126,7 +224,7 @@ func checkAgainstOracle(t *testing.T, docs ...string) {
 	got := rowsOf(t, b)
 	for i, d := range docs {
 		want := map[string]any{}
-		flatten(want, "", decodeOracle(t, []byte(d)), true)
+		flatten(want, "", decodeMembers(t, []byte(d)), true)
 		if !reflect.DeepEqual(got[i], want) {
 			t.Fatalf("doc %d %s\n got  %#v\n want %#v", i, d, got[i], want)
 		}
@@ -144,7 +242,11 @@ func TestShredMatchesReferenceDecoder(t *testing.T) {
 		`{"key\n":"escaped key"}`,
 		`{"big":9223372036854775807,"small":-9223372036854775808,"over":9223372036854775808,"huge":1e400}`,
 		`{"n":0.1,"m":-1E-3,"p":1e3,"q":12345678901234567890123}`,
-		`{"dup":1,"dup":"last wins","dup":2}`,
+		`{"dup":1,"dup":"every value","dup":2}`,
+		`{"a.b":"flat","a":{"b":"nested"}}`,
+		`{"a":{"b":"nested"},"a.b":"flat","a.b":[1,{"x":2}],"a":{"b":{}},"a":{"b":null}}`,
+		`{"x":{"a.b":1,"a":{"b":2}},"x.a":{"b":3},"x.a.b":true,"x.a.b.c":"apart"}`,
+		`{"s":"x","s":{"t":1},"s":{"t":2.5},"s":{}}`,
 		`{"long":"`+strings.Repeat("abcdefghij", 20)+`","longesc":"`+strings.Repeat("abcdefghij", 5)+`\n"}`,
 		`{"a":1}`,
 		`{"a":"now a string"}`,
@@ -341,12 +443,11 @@ func FuzzAddJSON(f *testing.F) {
 		err := b.AddJSON([]byte(doc), 0)
 		dec := json.NewDecoder(strings.NewReader(doc))
 		dec.UseNumber()
-		var ref any
-		refErr := dec.Decode(&ref)
+		ref, refErr := decodeMembersValue(dec)
 		if refErr == nil && !json.Valid([]byte(doc)) {
 			refErr = fmt.Errorf("trailing data")
 		}
-		if _, isObj := ref.(map[string]any); refErr != nil || !isObj {
+		if _, isObj := ref.([]member); refErr != nil || !isObj {
 			if err == nil {
 				// The shredder accepts a few inputs the reference rejects,
 				// such as leading zeros; they must still produce valid rows.
@@ -359,41 +460,18 @@ func FuzzAddJSON(f *testing.F) {
 			t.Fatalf("rejected valid document %q: %v", doc, err)
 		}
 		// Invalid UTF-8 is stored as received; the reference replaces it.
-		if hasAmbiguousPaths(ref, "", map[string]bool{}) || !utf8.ValidString(doc) {
+		if !utf8.ValidString(doc) {
 			rowsOf(t, b)
 
 			return
 		}
 		want := map[string]any{}
-		flatten(want, "", normalize(ref), true)
+		flatten(want, "", ref, true)
 		got := rowsOf(t, b)[0]
 		if !equalValues(got, want) {
 			t.Fatalf("doc %q\n got  %#v\n want %#v", doc, got, want)
 		}
 	})
-}
-
-// hasAmbiguousPaths reports documents where two members flatten to one path.
-func hasAmbiguousPaths(v any, prefix string, seen map[string]bool) bool {
-	obj, ok := v.(map[string]any)
-	if !ok {
-		return false
-	}
-	for k, x := range obj {
-		p := k
-		if prefix != "" || seen[""] {
-			p = prefix + "." + k
-		}
-		if strings.Contains(k, ".") || k == "" || seen[p] {
-			return true
-		}
-		seen[p] = true
-		if hasAmbiguousPaths(x, p, seen) {
-			return true
-		}
-	}
-
-	return false
 }
 
 func equalValues(a, b any) bool {
@@ -430,4 +508,27 @@ func equalValues(a, b any) bool {
 	}
 
 	return reflect.DeepEqual(a, b)
+}
+
+func TestGatheredValuesRollBackWithTheirRow(t *testing.T) {
+	b := NewBatch(Options{TimeField: "t"})
+	if err := b.AddJSON([]byte(`{"a.b":1,"a":{"b":"two"},"a.b":[3],"c":`), 0); err == nil {
+		t.Fatal("a cut document was taken")
+	}
+	if kept, err := b.addJSON([]byte(`{"t":5,"a.b":1,"a":{"b":2}}`), 0, 6e9); err != nil || kept {
+		t.Fatalf("a row before since was kept: %v %v", kept, err)
+	}
+	if err := b.AddJSON([]byte(`{"a":{"b":"x"},"a.b":"y","t":20}`), 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.AddJSON([]byte(`{"a.b":7}`), 0); err != nil {
+		t.Fatal(err)
+	}
+	want := []map[string]any{
+		{"a.b": []any{"x", "y"}, "t": int64(20)},
+		{"a.b": int64(7)},
+	}
+	if got := rowsOf(t, b); !reflect.DeepEqual(got, want) {
+		t.Fatalf("rows = %#v", got)
+	}
 }
