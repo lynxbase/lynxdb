@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 
@@ -219,6 +220,18 @@ func Run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options) 
 		n = max(1, min(cpus, 2*cpus/int(running.Add(1))))
 		defer running.Add(-1)
 	}
+	var recentSkipped int64
+	if q.byTime < 0 && q.filter == nil && len(q.order) == 2 && q.opts.MinTime == 0 && q.opts.MaxTime == 0 &&
+		q.rowExprs[q.timeCol].kind == vec.KindInt && !slices.ContainsFunc(q.rowExprs, func(e *sexpr) bool { return e.op != OpColumn && e.op != opPlace }) {
+		view, skipped, err := snap.Recent(ctx, q.limit)
+		if err != nil {
+			return nil, err
+		}
+		if view != nil {
+			defer view.Release()
+			snap, recentSkipped = view, skipped
+		}
+	}
 	var ords map[*part.Part]int
 	if q.located != nil || q.places {
 		ords = map[*part.Part]int{}
@@ -285,7 +298,7 @@ func Run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options) 
 			sinks = append(sinks, &w.sink)
 		}
 	}
-	res := &Result{MatchedAll: stats.Limited == 0 && err == nil}
+	res := &Result{MatchedAll: recentSkipped == 0 && stats.Limited == 0 && err == nil}
 	if res.Columns, res.Rows, err = x.finish(snap, sinks); err != nil {
 		return nil, err
 	}
@@ -293,7 +306,7 @@ func Run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options) 
 		Blocks:         stats.Blocks,
 		SkippedByKey:   stats.SkippedByKey,
 		SkippedByToken: stats.SkippedByToken,
-		SkippedByTime:  stats.SkippedByTime,
+		SkippedByTime:  stats.SkippedByTime + recentSkipped,
 		SkippedAsEmpty: stats.SkippedAsEmpty,
 		HeldBytes:      x.held(),
 		HashedFor:      hashedFor,

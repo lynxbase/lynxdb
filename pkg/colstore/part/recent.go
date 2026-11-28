@@ -55,6 +55,14 @@ func (p *Part) readRecent(r *reader, dirsEnd, footer uint64) bool {
 	return true
 }
 
+// RecentCount returns how many of the newest rows have their fields together.
+func (p *Part) RecentCount() int {
+	if p.recent == nil {
+		return 0
+	}
+	return len(p.recent.places)
+}
+
 // RecentPosition returns a row's position in the recent block, if present.
 // place is the primary block number followed by its 16 row bits.
 func (p *Part) RecentPosition(place uint64) (int, bool) {
