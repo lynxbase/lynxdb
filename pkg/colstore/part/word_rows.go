@@ -121,6 +121,25 @@ func (w *wordRowBuilder) appendTo(dst []byte, start int, ent *dirEntry) []byte {
 	return binary.LittleEndian.AppendUint32(dst, crc32.Checksum(dst[start:base], castagnoli))
 }
 
+// AheadWordRows requests the posting lists together before the worker
+// decodes timestamps. Keyed mappings use random-access advice, so faulting
+// the footer first would otherwise read the lists a page at a time.
+func (b *Block) AheadWordRows(ref *ColumnRef) {
+	if ref == nil || ref.flags&flagWordRows == 0 || b.part.readAhead == nil {
+		return
+	}
+	bit := uint64(1) << (ref.slot & 63)
+	p := b.part
+	asked := &p.advisedHead[ref.slot>>6]
+	if p.advised[ref.slot>>6].Load()&bit == 0 && asked.Load()&bit == 0 {
+		asked.Or(bit)
+		// A suffix of at most 1/24 of the preceding bytes occupies at
+		// most 1/25 of the stored chunk, including the suffix itself.
+		n := int(ref.length) / 25
+		p.readAhead(b.start+int(ref.off)+int(ref.length)-n, n)
+	}
+}
+
 // FilterTokenRows narrows the sorted rows in place using a required token
 // whose postings are available. A column without postings keeps all rows.
 func (b *Block) FilterTokenRows(ref *ColumnRef, tokens []uint64, rows []uint32) ([]uint32, error) {
@@ -142,8 +161,12 @@ func (b *Block) FilterTokenRows(ref *ColumnRef, tokens []uint64, rows []uint32) 
 	}
 	suffix := chunk[len(chunk)-size:]
 	prefixCRC := binary.LittleEndian.Uint32(footer[6:])
-	if crc32.Update(prefixCRC, castagnoli, suffix) != ref.crc {
-		return nil, ErrCorrupt
+	word, bit := &b.part.soundHead[ref.slot>>6], uint64(1)<<(ref.slot&63)
+	if word.Load()&bit == 0 {
+		if crc32.Update(prefixCRC, castagnoli, suffix) != ref.crc {
+			return nil, ErrCorrupt
+		}
+		word.Or(bit)
 	}
 	end := size - 10 - n*6
 	dir := suffix[end:]

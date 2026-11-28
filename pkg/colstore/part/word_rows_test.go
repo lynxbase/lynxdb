@@ -88,6 +88,7 @@ func TestWordRowsPruneSelectedText(t *testing.T) {
 		}
 		if keyed {
 			b.data[ref.off+ref.length-1] ^= 1
+			b.part.Recheck()
 			if _, err := b.FilterTokenRows(ref, tokens, selected); !errors.Is(err, ErrCorrupt) {
 				t.Fatalf("corrupt posting index: %v", err)
 			}

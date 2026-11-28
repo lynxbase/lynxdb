@@ -550,6 +550,17 @@ func (w *worker) evalBlock() (v verdict, floor int64, err error) {
 	p := w.q.filter
 	if w.decide(p) == some {
 		if w.q.byTime < 0 && w.x.first != nil && (p.kind == predAnd || p.kind == predStr && p.op == OpMatch) {
+			if w.shared == nil {
+				if p.kind == predAnd {
+					for _, a := range p.args {
+						if a.kind == predStr && len(a.tokens) > 0 {
+							w.b.AheadWordRows(w.ref(a.path, vec.KindString))
+						}
+					}
+				} else if len(p.tokens) > 0 {
+					w.b.AheadWordRows(w.ref(p.path, vec.KindString))
+				}
+			}
 			floor = w.x.first.bound.Load()
 			if floor > w.b.MinTime {
 				s := &w.sels[0]
