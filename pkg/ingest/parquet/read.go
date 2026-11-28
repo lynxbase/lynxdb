@@ -300,6 +300,8 @@ type keyCache struct {
 	dict   parquet.Dictionary
 	batch  *shred.Batch
 	fields []*shred.Field
+	// skip marks the keys whose fields Options.Fields does not ask for.
+	skip []bool
 }
 
 func newWorker(f *file, sink Sink) *worker {
@@ -718,13 +720,23 @@ func (w *worker) putMap(n *node, row int) error {
 				return err
 			}
 		} else if value.shape == leafShape && kc.idx != nil {
-			f, path := w.cachedField(cache, kc, ki, prefix)
-			if err := w.putLeaf(value, f, path, row); err != nil {
+			f, path, skip := w.cachedField(cache, kc, ki, prefix)
+			if skip {
+				_, _, err = w.cursors[value.column].next()
+			} else {
+				err = w.putLeaf(value, f, path, row)
+			}
+			if err != nil {
 				return err
 			}
 		} else {
 			w.path = appendKey(append(w.path[:prefix], '.'), kc.vals, ki)
-			if err := w.putNode(value, row); err != nil {
+			if w.f.wanted(w.path) {
+				err = w.putNode(value, row)
+			} else {
+				w.scratch, _, err = w.appendNode(w.scratch[:0], value)
+			}
+			if err != nil {
 				return err
 			}
 		}
@@ -742,20 +754,50 @@ func (w *worker) putMap(n *node, row int) error {
 // cachedField returns the field of the key at index ki of the key column's
 // dictionary under the map's path, which w.path holds to prefix, and the
 // path when the batch has no room for it.
-func (w *worker) cachedField(cache *keyCache, kc *cursor, ki, prefix int) (*shred.Field, []byte) {
+func (w *worker) cachedField(cache *keyCache, kc *cursor, ki, prefix int) (f *shred.Field, path []byte, skip bool) {
 	if cache.dict != kc.dict || cache.batch != w.batch {
 		cache.dict, cache.batch = kc.dict, w.batch
 		cache.fields = grow(cache.fields, kc.dictVals.n)
 		clear(cache.fields)
+		cache.skip = grow(cache.skip, kc.dictVals.n)
+		clear(cache.skip)
 	}
 	if f := cache.fields[ki]; f != nil {
-		return f, nil
+		return f, nil, false
+	}
+	if cache.skip[ki] {
+		return nil, nil, true
 	}
 	w.path = appendKey(append(w.path[:prefix], '.'), kc.vals, ki)
-	f := w.batch.FieldOf(w.path)
+	if !w.f.wanted(w.path) {
+		cache.skip[ki] = true
+
+		return nil, nil, true
+	}
+	f = w.batch.FieldOf(w.path)
 	cache.fields[ki] = f
 
-	return f, w.path
+	return f, w.path, false
+}
+
+// wanted reports whether a field under a map is one that Options.Fields
+// asks for, or is under or above one of them.
+func (f *file) wanted(path []byte) bool {
+	if f.opts.Fields == nil {
+		return true
+	}
+	for _, name := range f.opts.Fields {
+		switch {
+		case string(path) == name:
+			return true
+		case len(path) > len(name) && path[len(name)] == '.' && string(path[:len(name)]) == name:
+			return true
+		case len(name) > len(path) && name[len(path)] == '.' && name[:len(path)] == string(path):
+			return true
+		}
+	}
+
+	return false
 }
 
 // appendKey appends the text of a map key.

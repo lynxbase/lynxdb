@@ -218,7 +218,7 @@ func TestReadsOnlyTheFieldsAsked(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := event{"_time": int64(1714566896789000000), "id": int64(0), "st.a": int64(1), "st.b.c": "deep",
-		"m.host.name": "web-1", "m.k": "v", "host.name": []any{"flat", "nested"}}
+		"m.k": "v", "host.name": []any{"flat", "nested"}}
 	if !reflect.DeepEqual(got[0], want) {
 		t.Fatalf("got %v", got[0])
 	}
