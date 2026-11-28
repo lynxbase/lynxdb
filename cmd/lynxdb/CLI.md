@@ -199,7 +199,7 @@ Alias `i`. Sends files, or stdin when the file is `-` or absent, to the server i
 - `ndjson`: JSON object lines, sent as they are to `POST /api/v1/ingest`; `--source` and `--sourcetype` are added to objects that lack them.
 - `csv`: a header row, then one JSON object per row to `POST /api/v1/ingest`, keyed by the header, with JSON-number values as numbers and empty values left out.
 - `esbulk`: an Elasticsearch bulk body to `POST /_bulk`, or `POST /{index}/_bulk` with `--index`. `--source` and `--sourcetype` are rejected.
-- `parquet`: a Parquet file in one request to `POST /api/v1/ingest` with `Content-Type: application/vnd.apache.parquet`; the server loads it whole or not at all. `--binary-as-string` sends `binary_as_string=true`; `--source` and `--sourcetype` are rejected.
+- `parquet`: a Parquet file in one request to `POST /api/v1/ingest` with `Content-Type: application/vnd.apache.parquet`; the server loads it whole or not at all. `--binary-as-string` sends `binary_as_string=true` and `--cores N` sends `cores=N`; `--source` and `--sourcetype` are rejected.
 - `auto` (default): input that starts with `PAR1` is `parquet`; otherwise `.ndjson`/`.jsonl` NDJSON, `.csv` CSV, `.tsv` CSV with tabs; otherwise the first non-empty line: a bulk action line `esbulk`, a JSON object `ndjson`, else `text`.
 
 The server picks each event's time from `storage.time_fields`; the CLI parses no timestamps. When the server reports events that failed or expired (older than its retention, so not stored), a warning on stderr gives the counts.
@@ -213,6 +213,7 @@ The server picks each event's time from `storage.time_fields`; the CLI parses no
 | `--delimiter` | `,` | CSV delimiter, one character or `'\t'`; rejected for other formats |
 | `--batch-size` | `5000` | Lines, rows or bulk actions per batch, 1 to 1,000,000 |
 | `--binary-as-string` | `false` | Read binary Parquet columns without a string annotation as UTF-8 text, not hex |
+| `--cores` | `0` | The most cores the server keeps busy loading a Parquet file; `0` means all |
 
 ```bash
 lynxdb ingest access.log --source web-01 --sourcetype nginx

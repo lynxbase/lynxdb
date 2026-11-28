@@ -93,7 +93,7 @@ curl -s -X POST 'localhost:3100/api/v1/ingest?index=otel_logs' \
 {"data": {"accepted": 1000000, "failed": 0, "expired": 0, "combined_fields": ["ResourceAttributes.host.name"]}}
 ```
 
-`accepted`, `failed` and `expired` count what an NDJSON body's do; `failed` is always 0. `combined_fields` lists the fields for which some rows had values under a dotted name and a nested path, and kept them all as an array, as [JSON events do](#how-events-are-stored); it is absent when there are none. `binary_as_string=true` reads binary columns as text, see the table below.
+`accepted`, `failed` and `expired` count what an NDJSON body's do; `failed` is always 0. `combined_fields` lists the fields for which some rows had values under a dotted name and a nested path, and kept them all as an array, as [JSON events do](#how-events-are-stored); it is absent when there are none. `binary_as_string=true` reads binary columns as text, see the table below. `cores=N` bounds the cores that the load keeps busy at once, decoding and writing together, so that queries on a busy server keep the others; without it the load uses every core.
 
 The file loads whole or not at all:
 
@@ -318,7 +318,7 @@ With authentication on, listing requires `query` or `admin`. All three changes r
 
 | HTTP | Code | When |
 |---|---|---|
-| 400 | `VALIDATION_ERROR` | An invalid index name or index setting, an `X-Index`, `X-Source`, `X-Source-Type` or `X-Host` header longer than 256 characters, or `binary_as_string` other than `true` or `false` |
+| 400 | `VALIDATION_ERROR` | An invalid index name or index setting, an `X-Index`, `X-Source`, `X-Source-Type` or `X-Host` header longer than 256 characters, `binary_as_string` other than `true` or `false`, or `cores` other than a positive integer |
 | 400 | `INVALID_JSON` | The body of `PUT /indexes/{index}` is not a JSON object of the settings |
 | 400 | `INVALID_REQUEST` | The body could not be read, or a Parquet body is not a file that loads; nothing of it was stored |
 | 400 | | The `Content-Encoding` is not `gzip`, `zstd` or `snappy`: `{"error": {"type": "invalid_request", ...}, "status": 400}` |

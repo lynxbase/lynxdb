@@ -45,8 +45,9 @@ The server takes the time of an NDJSON, CSV or bulk event from the first of its 
 | `--delimiter` | `,` | CSV field delimiter, one character; `'\t'` for tab |
 | `--batch-size` | `5000` | Lines, rows or bulk actions per request, from 1 to 1,000,000; a Parquet file is one request |
 | `--binary-as-string` | `false` | Read binary Parquet columns without a string annotation as UTF-8 text instead of hex |
+| `--cores` | `0` | The most cores the server keeps busy loading a Parquet file, decoding and writing together; `0` means all of them |
 
-A flag that does not apply to the input fails the command: `--delimiter` on input that is not CSV, `--binary-as-string` on input that is not Parquet, and `--source` or `--sourcetype` on Elasticsearch bulk or Parquet input. On `ingest`, `--format` names the input format; the global output `--format` does not apply.
+A flag that does not apply to the input fails the command: `--delimiter` on input that is not CSV, `--binary-as-string` and `--cores` on input that is not Parquet, and `--source` or `--sourcetype` on Elasticsearch bulk or Parquet input. On `ingest`, `--format` names the input format; the global output `--format` does not apply.
 
 ## Text
 
@@ -122,8 +123,11 @@ lynxdb ingest dump.json --index archive
 
 A Parquet file goes to the server in one request, which answers once the file has loaded: its events become visible together, and a file that does not load stores none of them. Each row becomes an event and each column a field, with the types that [the Ingest API](../api/ingest.md#parquet-files) lists; the server takes each event's time from its time fields, or from the file's first timestamp column when it has none of them. The server's `ingest.max_body_size` must be at least the size of the file.
 
+On a server that answers queries while it loads, `--cores` leaves it the other cores: `--cores 8` on a 32-core server keeps at most 8 busy with the load.
+
 ```bash
 lynxdb ingest 'otel/part_*.parquet' --index otel_logs
+lynxdb ingest 'otel/part_*.parquet' --index otel_logs --cores 8
 lynxdb ingest traces.parquet --binary-as-string
 cat export.parquet | lynxdb ingest --index archive
 ```
