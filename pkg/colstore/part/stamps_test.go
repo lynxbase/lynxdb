@@ -1,6 +1,7 @@
 package part
 
 import (
+	"encoding/binary"
 	"fmt"
 	"math/rand"
 	"strings"
@@ -104,6 +105,16 @@ func TestStampsRoundTripAndFollowTheirKeys(t *testing.T) {
 		}
 		if _, ok := readTimedHead(chunk, ref.Count, &v, false); !ok || v.form != formStamp || v.refKind != refColumn {
 			t.Fatalf("block %d: stamps of form %d follow reference %d", i, v.form, v.refKind)
+		}
+	}
+}
+
+func TestDigits8SpellsEveryNumber(t *testing.T) {
+	var out [8]byte
+	for n := uint64(0); n < 1e8; n += 1 + n%7919 {
+		binary.LittleEndian.PutUint64(out[:], digits8(n)|asciiDigits)
+		if want := fmt.Sprintf("%08d", n); string(out[:]) != want {
+			t.Fatalf("%d: %s, want %s", n, out[:], want)
 		}
 	}
 }
