@@ -158,12 +158,12 @@ Poll [`GET /query/jobs/{id}`](#get-queryjobsid) for the result. A job keeps runn
 
 - `limit` defaults to `query.default_result_limit` (1000) and is capped at `query.max_result_limit` (50000). A `limit` of zero or less takes the default.
 - `offset` skips rows before `limit` applies. `has_more` is `true` when rows remain after the returned page.
-- Event searches retain up to `offset + limit + 1` rows. The extra row establishes `has_more`. A PPL `head` limits the query result itself. For example, `head 20` followed by an API limit of 20 returns `has_more: false`.
+- A bounded event search finds the first `offset + limit` rows and one additional match for `has_more`. A PPL `head` limits the query result itself. For example, `head 20` followed by an API limit of 20 returns `has_more: false`.
 - Equal sort keys on events retain their position in the snapshot. For equal timestamps this is source order, manifest publication order for disk parts in each pinned source, then block and row position. Wildcard source names expand alphabetically. Pages of the same snapshot use this rule at every offset. Separate requests acquire fresh snapshots, so writes and compaction between requests can change page boundaries.
 - `total` and `meta.rows` are exact when the executor counts all matches. An early stop reports a lower bound with `total_exact: false` and `meta.rows_exact: false`. Omitted flags mean exact. `has_more` is always exact. Request `exact_total: true` when displaying a page count. Aggregations compute all their groups, and `total_rows` counts the groups before pagination. Streams and retained background jobs count their complete query results.
 - A deep offset retains a longer prefix. Requests whose offset, effective limit and lookahead overflow an integer return `400 VALIDATION_ERROR`.
 
-For example, `{"q":"source=main level=ERROR","limit":20}` can return 20 events with `"total":21,"total_exact":false,"has_more":true`. At least 21 errors matched. A time-ordered scan leaves an older block unread once its latest possible match falls strictly before the last timestamp retained. `meta.stats.skipped_by_time` includes these blocks.
+For example, `{"q":"source=main level=ERROR","limit":20}` can return 20 events with `"total":21,"total_exact":false,"has_more":true`. At least 21 errors matched. Once a newest-first scan has found an additional match, it skips any block whose latest possible match falls strictly before the last event on the page. It can then read the selected fields of the visible events without reading them for the extra match. `meta.stats.skipped_by_time` includes these blocks.
 
 ```bash
 curl -s localhost:3100/api/v1/query \

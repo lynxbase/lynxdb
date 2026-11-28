@@ -302,6 +302,12 @@ func (x *execution) finish(snap *colstore.Snapshot, sinks []*sink) ([]Column, in
 	q := x.q
 	if !q.early {
 		out, n := gather(q, sinks)
+		if x.pageRows > 0 && n > x.pageRows {
+			n, x.hasMore = x.pageRows, true
+			for i := range out {
+				out[i].truncate(n)
+			}
+		}
 		if err := resolve(snap, q, q.final, out, n, len(x.workers)); err != nil {
 			return nil, 0, err
 		}

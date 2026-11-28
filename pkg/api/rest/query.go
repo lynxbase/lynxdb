@@ -158,7 +158,7 @@ func (s *Server) executeQuery(w http.ResponseWriter, r *http.Request, req QueryR
 			return
 		}
 		if !req.ExactTotal {
-			cq.opts.PageBound = offset + limit + 1
+			cq.opts.PageBound = offset + limit
 		}
 	}
 
@@ -294,7 +294,8 @@ func appendResultData(dst []byte, res *columnar.Result, rt ResultType, limit, of
 // with each event written straight from the result.
 func appendEventsData(dst []byte, res *columnar.Result, limit, offset int) []byte {
 	total, exact := res.Total()
-	start, end, hasMore := pageRange(res.Len(), limit, offset)
+	start, end, _ := pageRange(res.Len(), limit, offset)
+	hasMore := end < total
 	dst = append(dst, `{"type":"events","events":[`...)
 	for i := start; i < end; i++ {
 		if i > start {

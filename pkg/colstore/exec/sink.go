@@ -93,6 +93,8 @@ type firstTimes struct {
 	// before that the time that no row lies beyond.
 	bound atomic.Int64
 	mu    sync.Mutex
+	// The page cutoff is safe once a further matching row is known to exist.
+	waitExtra bool
 	// heap holds the times xored with flip, which orders the first of them
 	// least: as they came while they are fewer than limit, then as a heap
 	// whose root is the greatest.
@@ -121,14 +123,19 @@ func (f *firstTimes) offer(c *colVec, n int) {
 	flip, times := f.flip, c.ints[:n]
 	worst := f.bound.Load() ^ flip
 	i := 0
-	for i < n && times[i]^flip >= worst {
-		i++
-	}
-	if i == n {
-		return
+	if worst != math.MaxInt64 {
+		for i < n && times[i]^flip >= worst {
+			i++
+		}
+		if i == n {
+			return
+		}
 	}
 	f.mu.Lock()
 	h := f.heap
+	if f.waitExtra && n-i > f.limit-len(h) {
+		f.waitExtra = false
+	}
 	for ; i < n; i++ {
 		at := times[i] ^ flip
 		switch {
@@ -146,7 +153,7 @@ func (f *firstTimes) offer(c *colVec, n int) {
 		}
 	}
 	f.heap = h
-	if len(h) == f.limit {
+	if len(h) == f.limit && !f.waitExtra {
 		f.bound.Store(h[0] ^ flip)
 	}
 	f.mu.Unlock()

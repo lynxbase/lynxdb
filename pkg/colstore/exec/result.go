@@ -89,6 +89,8 @@ type Column struct {
 
 // Result is the rows a query produced.
 type Result struct {
+	// HasMore records the qualifying row beyond a requested event page.
+	HasMore bool
 	// MatchedAll reports that the scan counted every matching input row.
 	MatchedAll bool
 	Columns    []Column

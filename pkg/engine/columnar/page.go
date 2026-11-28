@@ -16,7 +16,10 @@ func (db *DB) QueryPage(ctx context.Context, plan *ir.Plan, opts Options, bound 
 	if opts.Now.IsZero() {
 		opts.Now = time.Now()
 	}
-	page, capRows := pagePlan(plan, bound)
+	if bound <= 0 || bound == math.MaxInt {
+		return db.Query(ctx, plan, opts)
+	}
+	page, capRows := pagePlan(plan, bound+1)
 	if page == nil {
 		return db.Query(ctx, plan, opts)
 	}
@@ -25,18 +28,28 @@ func (db *DB) QueryPage(ctx context.Context, plan *ir.Plan, opts Options, bound 
 	if err != nil {
 		return nil, err
 	}
-	res, err := Run(ctx, page, sources, opts)
-	if err != nil || res.Len() < bound {
+	paged := opts
+	paged.pageRows = bound
+	res, err := Run(ctx, page, sources, paged)
+	if err != nil || res.Len() <= bound && (res.table == nil || !res.table.HasMore) {
 		return res, err
 	}
-	res.partial = true
+	res.total, res.partial = bound+1, true
 	if res.table != nil && res.table.MatchedAll {
 		res.total = int(min(res.table.Stats.RowsMatched, capRows))
 		res.partial = false
 	}
-	if res.partial || res.total > res.Len() {
-		if accept != nil && !accept() {
-			return Run(ctx, plan, sources, opts)
+	if accept != nil && !accept() {
+		if !res.partial && res.total == res.Len() {
+			return res, nil
+		}
+		return Run(ctx, plan, sources, opts)
+	}
+	if res.Len() > bound {
+		if res.table != nil {
+			res.table.Rows = bound
+		} else {
+			res.rows = res.rows[:bound]
 		}
 	}
 	return res, nil

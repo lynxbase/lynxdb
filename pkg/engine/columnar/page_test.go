@@ -165,3 +165,44 @@ func TestEventPageBoundsSortBeforeHeadOffset(t *testing.T) {
 	}
 	t.Fatal("page has no bounded sort")
 }
+
+func TestTimePagePrunesAtTheLastVisibleEvent(t *testing.T) {
+	for _, extra := range []bool{false, true} {
+		makeTables := func() testTables {
+			docs := []string{
+				`{"ts":1700000100,"id":1,"msg":"hit"}`,
+				`{"ts":1700000090,"id":2,"msg":"hit"}`,
+			}
+			if extra {
+				docs = append(docs, `{"ts":1690000000,"id":99,"msg":"hit"}`)
+			}
+			tables := testTables{"a": tableOf(t, docs...)}
+			for i := range 20 {
+				tables[fmt.Sprintf("b%02d", i)] = tableOf(t,
+					fmt.Sprintf(`{"ts":%d,"id":%d,"msg":"hit"}`, 1700000080-i, i+3))
+			}
+			return tables
+		}
+		plan, err := query.Compile("source=* | where id>0 | sort - _time | head 3 | fields id, msg")
+		if err != nil {
+			t.Fatal(err)
+		}
+		all, err := Run(t.Context(), plan.Plan, makeTables(), Options{Workers: 1})
+		if err != nil || all.Len() != 3 {
+			t.Fatalf("unpaged result: %v, %v", all, err)
+		}
+		page, err := Run(t.Context(), plan.Plan, makeTables(), Options{Workers: 1, pageRows: 2})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if page.Len() != 2 || page.table == nil || !page.table.HasMore {
+			t.Fatalf("extra %t, page length %d, table %+v", extra, page.Len(), page.table)
+		}
+		if got, want := render(page.Maps()), render(all.Maps()[:2]); got != want {
+			t.Fatalf("page %s, want %s", got, want)
+		}
+		if extra && page.table.Stats.Blocks >= all.table.Stats.Blocks {
+			t.Fatalf("page read %d blocks, sorted lookahead read %d", page.table.Stats.Blocks, all.table.Stats.Blocks)
+		}
+	}
+}

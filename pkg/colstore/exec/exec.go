@@ -20,6 +20,9 @@ import (
 type Options struct {
 	// Workers is the number of goroutines; zero means one per CPU.
 	Workers int
+	// PageRows is the visible prefix when the final event sort requests one
+	// more row to establish whether the page continues.
+	PageRows int
 	// Forgetful makes the query open every block that its filter admits,
 	// whatever earlier queries with the same filter found there, and leave
 	// nothing for later ones to go by.
@@ -64,10 +67,12 @@ func (s *sharedGroups) release() {
 
 // execution is one run of a query.
 type execution struct {
-	q       *query
-	workers []*worker
-	mergers []merger
-	shared  *sharedGroups
+	pageRows int
+	hasMore  bool
+	q        *query
+	workers  []*worker
+	mergers  []merger
+	shared   *sharedGroups
 	// parts are the partitions that the groups of a hashed aggregation are
 	// merged into, 1<<partBits of them, made when a worker first has groups
 	// for one.
@@ -267,7 +272,12 @@ func Run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options) 
 	scan.Ramp = q.agg == nil && q.limit > 0 && len(q.order) == 0
 	scan.Kept = x.kept
 	if q.byTime != 0 {
-		x.first = newFirstTimes(q.limit, q.byTime < 0)
+		rank := q.limit
+		if opts.PageRows > 0 && opts.PageRows == q.limit-1 {
+			rank, x.pageRows = opts.PageRows, opts.PageRows
+		}
+		x.first = newFirstTimes(rank, q.byTime < 0)
+		x.first.waitExtra = x.pageRows > 0
 		scan.ByTime, scan.Bound = q.byTime, &x.first.bound
 	}
 	if q.least != nil {
@@ -302,6 +312,7 @@ func Run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options) 
 	if res.Columns, res.Rows, err = x.finish(snap, sinks); err != nil {
 		return nil, err
 	}
+	res.HasMore = x.hasMore || x.pageRows > 0 && !x.first.waitExtra
 	res.Stats = Stats{
 		Blocks:         stats.Blocks,
 		SkippedByKey:   stats.SkippedByKey,
