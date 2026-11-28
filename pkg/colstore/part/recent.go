@@ -21,11 +21,13 @@ const recentRows = 256
 var recentMagic = []byte("LXRF")
 
 type recentFields struct {
-	places []uint64
-	data   []byte
-	once   sync.Once
-	part   atomic.Pointer[Part]
-	err    error
+	off     int
+	advised atomic.Bool
+	places  []uint64
+	data    []byte
+	once    sync.Once
+	part    atomic.Pointer[Part]
+	err     error
 }
 
 func (p *Part) readRecent(r *reader, dirsEnd, footer uint64) bool {
@@ -37,7 +39,7 @@ func (p *Part) readRecent(r *reader, dirsEnd, footer uint64) bool {
 	if r.bad || size == 0 || size > footer-dirsEnd || count == 0 || count > recentRows {
 		return false
 	}
-	f := &recentFields{places: make([]uint64, count), data: p.data[footer-size : footer]}
+	f := &recentFields{off: int(footer - size), places: make([]uint64, count), data: p.data[footer-size : footer]}
 	for i := range f.places {
 		loc := r.uvarint()
 		if r.bad || loc>>16 >= uint64(p.NumBlocks()) || i > 0 && loc <= f.places[i-1] {
@@ -53,17 +55,28 @@ func (p *Part) readRecent(r *reader, dirsEnd, footer uint64) bool {
 	return true
 }
 
-// RecentRow returns the one-block part holding the same fields as the row at
-// place (block number followed by 16 row bits), and its row there. A nil part
-// means the fields must be read from their original block.
-func (p *Part) RecentRow(place uint64) (*Part, int, error) {
+// RecentPosition returns a row's position in the recent block, if present.
+// place is the primary block number followed by its 16 row bits.
+func (p *Part) RecentPosition(place uint64) (int, bool) {
+	if p.recent == nil {
+		return 0, false
+	}
+	return slices.BinarySearch(p.recent.places, place)
+}
+
+// AheadRecent asks the kernel for the fields of a part before other parts'
+// recent blocks are opened.
+func (p *Part) AheadRecent() {
+	if f := p.recent; f != nil && p.readAhead != nil && f.advised.CompareAndSwap(false, true) {
+		p.readAhead(f.off, len(f.data))
+	}
+}
+
+// RecentBlock opens the block containing the fields at RecentPosition.
+func (p *Part) RecentBlock() (*Part, error) {
 	f := p.recent
 	if f == nil {
-		return nil, 0, nil
-	}
-	i, ok := slices.BinarySearch(f.places, place)
-	if !ok {
-		return nil, 0, nil
+		return nil, nil
 	}
 	f.once.Do(func() {
 		small, err := Open(f.data)
@@ -75,7 +88,7 @@ func (p *Part) RecentRow(place uint64) (*Part, int, error) {
 		}
 		f.err = err
 	})
-	return f.part.Load(), i, f.err
+	return f.part.Load(), f.err
 }
 
 type recentRow struct {

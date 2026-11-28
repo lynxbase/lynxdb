@@ -898,6 +898,9 @@ func (p *Part) MayContainTokensIn(i int, pathID uint32, kind vec.Kind, hashes []
 // pages again, and every read check what it reads again, after the pages
 // of the part were let go of.
 func (p *Part) ForgetReadAhead() {
+	if p.recent != nil {
+		p.recent.advised.Store(false)
+	}
 	for i := range p.groups {
 		for j := range p.groups[i].advised {
 			p.groups[i].advised[j].Store(0)

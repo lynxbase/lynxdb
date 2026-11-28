@@ -62,14 +62,15 @@ func TestRecentRowsKeepFieldsAndPhysicalTies(t *testing.T) {
 	for block := range 2 {
 		for i := range rows / 32 {
 			source := i * 32
-			small, row, err := p.RecentRow(uint64(block)<<16 | uint64(source))
+			row, found := p.RecentPosition(uint64(block)<<16 | uint64(source))
+			small, err := p.RecentBlock()
 			want := i%2 == block || block == 1 && i == 0
 			// One extra tie precedes the last of the 256 rows.
 			if block == 1 && i == rows/32-1 {
 				want = false
 			}
-			if err != nil || (small != nil) != want {
-				t.Fatalf("block %d row %d: %v, %v", block, source, small != nil, err)
+			if err != nil || found != want {
+				t.Fatalf("block %d row %d: %v, %v", block, source, found, err)
 			}
 			if !want {
 				continue
@@ -94,7 +95,7 @@ func TestRecentRowsKeepFieldsAndPhysicalTies(t *testing.T) {
 		t.Fatalf("indexing the same part twice: %d bytes, %v", len(again), err)
 	}
 	// Rechecking the parent also rechecks fields read from a secondary block.
-	small, _, err := p.RecentRow(0)
+	small, err := p.RecentBlock()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -119,7 +120,7 @@ func TestRecentRowsKeepFieldsAndPhysicalTies(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := p.RecentRow(0); !errors.Is(err, ErrCorrupt) {
+	if _, err := p.RecentBlock(); !errors.Is(err, ErrCorrupt) {
 		t.Fatalf("corrupt recent fields: %v", err)
 	}
 }
