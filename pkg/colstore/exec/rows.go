@@ -113,6 +113,24 @@ func (w *worker) gather(e *sexpr, n int, idx []uint32, dst *colVec) error {
 		}
 		cols[kind] = c
 	}
+	// A dense integer column wins every row unless the same path also
+	// holds a lower kind. Time projections commonly take this path.
+	if c := cols[vec.KindInt]; c != nil && c.Valid == nil && cols[vec.KindNull] == nil && cols[vec.KindBool] == nil {
+		out := dst.bulkInts(n)
+		switch {
+		case c.Layout == vec.Const:
+			for i := range out {
+				out[i] = c.Ints[0]
+			}
+		case idx == nil:
+			copy(out, c.Ints[:n])
+		default:
+			for i, r := range idx[:n] {
+				out[i] = c.Ints[r]
+			}
+		}
+		return nil
+	}
 	for j := 0; j < n; j++ {
 		r := j
 		if idx != nil {
