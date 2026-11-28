@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -20,6 +21,7 @@ import (
 
 	"github.com/lynxbase/lynxdb/internal/ui"
 	"github.com/lynxbase/lynxdb/pkg/client"
+	"github.com/lynxbase/lynxdb/pkg/ingest/parquet"
 )
 
 func init() {
@@ -28,11 +30,12 @@ func init() {
 
 // Input formats of lynxdb ingest.
 const (
-	ingestFormatAuto   = "auto"
-	ingestFormatNDJSON = "ndjson"
-	ingestFormatCSV    = "csv"
-	ingestFormatESBulk = "esbulk"
-	ingestFormatText   = "text"
+	ingestFormatAuto    = "auto"
+	ingestFormatNDJSON  = "ndjson"
+	ingestFormatCSV     = "csv"
+	ingestFormatESBulk  = "esbulk"
+	ingestFormatText    = "text"
+	ingestFormatParquet = "parquet"
 )
 
 // maxIngestLine bounds a line of input.
@@ -46,6 +49,8 @@ type ingestOptions struct {
 	index      string
 	delimiter  string
 	batchSize  int
+	// binaryAsString reads binary Parquet columns as text.
+	binaryAsString bool
 	// delimiterSet reports that --delimiter was given.
 	delimiterSet bool
 }
@@ -54,11 +59,12 @@ func newIngestCmd() *cobra.Command {
 	var opts ingestOptions
 
 	cmd := &cobra.Command{
-		Use:     "ingest [file]",
+		Use:     "ingest [file ...]",
 		Aliases: []string{"i"},
-		Short:   "Ingest logs from a file or stdin",
-		Long: `Ingest data into a running LynxDB server, from a file, or from standard
-input when the file is - or absent.
+		Short:   "Ingest logs from files or stdin",
+		Long: `Ingest data into a running LynxDB server, from files, or from standard
+input when the file is - or absent. A file may be a glob pattern, such as
+'logs/*.parquet'.
 
 --format names the input format:
   text     log lines; the server extracts their time and fields (POST /api/v1/ingest/raw)
@@ -66,74 +72,161 @@ input when the file is - or absent.
   csv      a header row, then one event per row with the header names as keys
            and numbers as numbers (POST /api/v1/ingest)
   esbulk   an Elasticsearch bulk request body (POST /_bulk)
-  auto     by the file extension (.ndjson, .jsonl, .csv, .tsv), else by the first
-           non-empty line: a bulk action, a JSON object, or text (the default)
+  parquet  a Parquet file, loaded whole or not at all (POST /api/v1/ingest)
+  auto     a Parquet file by its content, else by the file extension (.ndjson,
+           .jsonl, .csv, .tsv), else by the first non-empty line: a bulk action,
+           a JSON object, or text (the default)
 
-The server takes each event's time from its configured time fields.`,
+The server takes each event's time from its configured time fields. With
+several files, a file that fails does not stop the others; the command lists
+the files that failed and exits with a non-zero code.`,
 		Example: `  lynxdb ingest access.log
   lynxdb ingest access.log --source web-01 --sourcetype nginx
   lynxdb ingest events.ndjson --index web
   lynxdb ingest export.csv --index orders
   lynxdb ingest export.tsv --format csv --delimiter '\t'
   lynxdb ingest dump.json --format esbulk
+  lynxdb ingest 'otel/part_*.parquet' --index otel_logs
   cat events.json | lynxdb ingest --format ndjson`,
-		Args: cobra.MaximumNArgs(1),
+		Args: cobra.ArbitraryArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if projectRC != nil && projectRC.DefaultSource != "" && !cmd.Flags().Changed("source") {
 				opts.source = projectRC.DefaultSource
 			}
 			opts.delimiterSet = cmd.Flags().Changed("delimiter")
-			path := ""
-			if len(args) > 0 && args[0] != "-" {
-				path = args[0]
+			paths, err := ingestPaths(args)
+			if err != nil {
+				return err
 			}
-			return runIngest(path, opts)
+			if len(paths) == 1 {
+				in, err := runIngest(paths[0], opts)
+				if err == nil {
+					in.summary(true)
+				}
+
+				return err
+			}
+
+			return runIngestFiles(paths, opts)
 		},
 	}
 
 	f := cmd.Flags()
-	f.StringVar(&opts.format, "format", ingestFormatAuto, "Input format: auto, ndjson, csv, esbulk, text")
+	f.StringVar(&opts.format, "format", ingestFormatAuto, "Input format: auto, ndjson, csv, esbulk, text, parquet")
 	f.StringVar(&opts.source, "source", "", "Source of the events; for ndjson and csv, set where an event has none")
 	f.StringVar(&opts.sourcetype, "sourcetype", "", "Sourcetype of the events; for ndjson and csv, set where an event has none")
 	f.StringVar(&opts.index, "index", "", "Target index name")
 	f.StringVar(&opts.delimiter, "delimiter", ",", `Field delimiter of CSV input, one character or \t`)
 	f.IntVar(&opts.batchSize, "batch-size", 5000, "Number of events per request")
+	f.BoolVar(&opts.binaryAsString, "binary-as-string", false, "Read Parquet binary columns without a string annotation as UTF-8 text, not hex")
 
 	return cmd
 }
 
+// ingestPaths returns the files that args name, each glob pattern expanded
+// to the files it matches, or one empty path for standard input.
+func ingestPaths(args []string) ([]string, error) {
+	if len(args) == 0 {
+		return []string{""}, nil
+	}
+	var paths []string
+	for _, arg := range args {
+		if arg == "-" {
+			paths = append(paths, "")
+
+			continue
+		}
+		if !strings.ContainsAny(arg, "*?[") {
+			paths = append(paths, arg)
+
+			continue
+		}
+		matches, err := filepath.Glob(arg)
+		if err != nil {
+			return nil, fmt.Errorf("invalid file pattern: %w", err)
+		}
+		if len(matches) == 0 {
+			return nil, noFilesMatchingError{pattern: arg}
+		}
+		paths = append(paths, matches...)
+	}
+
+	return paths, nil
+}
+
+// runIngestFiles ingests several files one after another. A file that fails
+// is reported and the rest are ingested; the error lists the files that
+// failed. A Parquet file loads whole or not at all, so loading the failed
+// files again stores no event twice.
+func runIngestFiles(paths []string, opts ingestOptions) error {
+	start := time.Now()
+	total := &ingester{opts: opts, start: start}
+	var failed []string
+	for _, path := range paths {
+		name := path
+		if name == "" {
+			name = "standard input"
+		}
+		in, err := runIngest(path, opts)
+		if err != nil {
+			printWarning("%s: %v", name, err)
+			failed = append(failed, name)
+
+			continue
+		}
+		in.summary(false)
+		total.add(in)
+	}
+	total.summary(true)
+	if len(failed) > 0 {
+		return fmt.Errorf("%d of %d files did not load: %s", len(failed), len(paths), strings.Join(failed, ", "))
+	}
+
+	return nil
+}
+
 // runIngest sends the input at path, or standard input when path is empty,
-// to the server.
-func runIngest(path string, opts ingestOptions) error {
+// to the server, and returns what it sent for the caller to sum up.
+func runIngest(path string, opts ingestOptions) (*ingester, error) {
 	if opts.batchSize <= 0 {
-		return fmt.Errorf("--batch-size must be a positive integer (got %d)", opts.batchSize)
+		return nil, fmt.Errorf("--batch-size must be a positive integer (got %d)", opts.batchSize)
 	}
 	if opts.batchSize > 1_000_000 {
-		return fmt.Errorf("--batch-size exceeds maximum (1,000,000)")
+		return nil, fmt.Errorf("--batch-size exceeds maximum (1,000,000)")
 	}
 
 	var input io.Reader = os.Stdin
-	var fileSize int64
+	fileSize := int64(-1)
 	if path != "" {
 		f, err := os.Open(path)
 		if err != nil {
-			return fmt.Errorf("open file: %w", err)
+			return nil, fmt.Errorf("open file: %w", err)
 		}
 		defer f.Close()
 		input = f
-		if fi, err := f.Stat(); err == nil {
+		if fi, err := f.Stat(); err == nil && fi.Mode().IsRegular() {
 			fileSize = fi.Size()
 		}
 	}
 	counted := &countingReader{r: input}
-	in := &ingester{opts: opts, read: counted, fileSize: fileSize, start: time.Now()}
+	in := &ingester{opts: opts, read: counted, fileSize: max(fileSize, 0), start: time.Now()}
 
-	r := io.Reader(counted)
+	// A Parquet file is told by its first bytes, whatever its name.
+	br := bufio.NewReaderSize(counted, 64*1024)
+	head, _ := br.Peek(len(parquet.Magic))
+	isParquet := parquet.IsParquet(head)
+	r := io.Reader(br)
 	format := opts.format
-	if format == ingestFormatAuto {
+	switch {
+	case format == ingestFormatParquet && !isParquet:
+		return nil, fmt.Errorf("the input is not a Parquet file: it does not start with %s", parquet.Magic)
+	case format == ingestFormatAuto && isParquet:
+		format = ingestFormatParquet
+		printHint("Detected format %s. Use --format to override.", format)
+	case format == ingestFormatAuto:
 		var err error
-		if format, r, err = detectIngestFormat(path, counted); err != nil {
-			return fmt.Errorf("read: %w", err)
+		if format, r, err = detectIngestFormat(path, br); err != nil {
+			return nil, fmt.Errorf("read: %w", err)
 		}
 		if format == ingestFormatCSV && strings.EqualFold(filepath.Ext(path), ".tsv") && !opts.delimiterSet {
 			in.opts.delimiter = `\t`
@@ -141,7 +234,7 @@ func runIngest(path string, opts ingestOptions) error {
 		printHint("Detected format %s. Use --format to override.", format)
 	}
 	if err := checkIngestFlags(format, in.opts); err != nil {
-		return err
+		return nil, err
 	}
 
 	var err error
@@ -154,22 +247,28 @@ func runIngest(path string, opts ingestOptions) error {
 		err = in.csv(r)
 	case ingestFormatESBulk:
 		err = in.bulk(r)
+	case ingestFormatParquet:
+		err = in.parquet(r, fileSize)
 	default:
-		return fmt.Errorf("unknown format %q; use auto, ndjson, csv, esbulk or text", format)
+		return nil, fmt.Errorf("unknown format %q; use auto, ndjson, csv, esbulk, text or parquet", format)
 	}
 	if err != nil {
-		return err
+		return nil, err
 	}
 
-	in.summary()
-
-	return nil
+	return in, nil
 }
 
 // checkIngestFlags rejects flags that do not apply to format.
 func checkIngestFlags(format string, opts ingestOptions) error {
 	if opts.delimiterSet && format != ingestFormatCSV {
 		return fmt.Errorf("--delimiter applies to CSV input; the input is %s", format)
+	}
+	if opts.binaryAsString && format != ingestFormatParquet {
+		return fmt.Errorf("--binary-as-string applies to Parquet input; the input is %s", format)
+	}
+	if format == ingestFormatParquet && (opts.source != "" || opts.sourcetype != "") {
+		return fmt.Errorf("--source and --sourcetype do not apply to Parquet input")
 	}
 	if format == ingestFormatESBulk && (opts.source != "" || opts.sourcetype != "") {
 		return fmt.Errorf("--source and --sourcetype do not apply to Elasticsearch bulk input")
@@ -255,6 +354,57 @@ type ingester struct {
 	start    time.Time
 
 	sent, accepted, failed, expired, dropped int
+	// combined lists the fields of Parquet input whose values some rows
+	// held under a dotted name and a nested path.
+	combined []string
+}
+
+// add sums up the totals of another input.
+func (in *ingester) add(o *ingester) {
+	in.sent += o.sent
+	in.accepted += o.accepted
+	in.failed += o.failed
+	in.expired += o.expired
+	in.dropped += o.dropped
+	for _, f := range o.combined {
+		if !slices.Contains(in.combined, f) {
+			in.combined = append(in.combined, f)
+		}
+	}
+}
+
+// parquet sends a Parquet file in one request, size bytes long or of a
+// length not known when size is negative; the server loads it whole or not
+// at all. The request has no timeout: the server answers once the file is
+// loaded.
+func (in *ingester) parquet(r io.Reader, size int64) error {
+	done := make(chan struct{})
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		tick := time.NewTicker(200 * time.Millisecond)
+		defer tick.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-tick.C:
+				in.uploadProgress(size)
+			}
+		}
+	}()
+	result, err := newAPIClient(client.WithTimeout(0)).IngestParquet(context.Background(), in.opts.index, r, size, in.opts.binaryAsString)
+	close(done)
+	<-stopped
+	if err != nil {
+		return fmt.Errorf("load: %w", err)
+	}
+	in.accepted, in.expired = result.Accepted, result.Expired
+	in.sent = result.Accepted + result.Failed + result.Expired
+	in.failed = result.Failed
+	in.combined = result.CombinedFields
+
+	return nil
 }
 
 // lines sends the non-empty lines of r in batches of --batch-size.
@@ -529,8 +679,29 @@ func (in *ingester) progress() {
 		ui.Stderr.Dim.Render("Ingesting..."), formatCount(int64(in.accepted)), formatCount(eps))
 }
 
-// summary prints the totals of the ingest.
-func (in *ingester) summary() {
+// uploadProgress renders, on stderr, how much of a file of size bytes, or
+// of unknown size when it is negative, was sent, and then that the server
+// is loading it.
+func (in *ingester) uploadProgress(size int64) {
+	if globalQuiet || !isTTY() {
+		return
+	}
+	sent := in.read.n
+	switch {
+	case size > 0 && sent >= size:
+		fmt.Fprintf(os.Stderr, "\r  %s%s", ui.Stderr.Dim.Render("Sent the file; the server is loading it..."), strings.Repeat(" ", 20))
+	case size > 0:
+		bar := progress.New(progress.WithDefaultBlend(), progress.WithWidth(30), progress.WithoutPercentage())
+		pct := float64(sent) / float64(size)
+		fmt.Fprintf(os.Stderr, "\r  Sending %s %3.0f%%  %s of %s", bar.ViewAs(pct), pct*100, formatBytes(sent), formatBytes(size))
+	default:
+		fmt.Fprintf(os.Stderr, "\r  %s %s", ui.Stderr.Dim.Render("Sending..."), formatBytes(sent))
+	}
+}
+
+// summary prints the totals of the ingest, and with next the commands to
+// run next.
+func (in *ingester) summary(next bool) {
 	if !globalQuiet && isTTY() {
 		fmt.Fprintf(os.Stderr, "\r%s\r", strings.Repeat(" ", 80))
 	}
@@ -556,10 +727,17 @@ func (in *ingester) summary() {
 			formatCount(int64(in.dropped)), formatCount(int64(in.sent)))
 	}
 
-	printNextSteps(
-		"lynxdb query 'source=main | stats count() by level'   Query your data",
-		"lynxdb fields                            Explore field names",
-	)
+	if next && len(in.combined) > 0 {
+		printWarning("Some rows held values of %s under a dotted name and a nested path; each such row keeps all of them as an array.",
+			strings.Join(in.combined, ", "))
+	}
+
+	if next {
+		printNextSteps(
+			"lynxdb query 'source=main | stats count() by level'   Query your data",
+			"lynxdb fields                            Explore field names",
+		)
+	}
 }
 
 // countingReader counts the bytes read through it.

@@ -29,6 +29,42 @@ func (c *Client) Ingest(ctx context.Context, index string, ndjson io.Reader) (*I
 	return decodeIngestResult(resp)
 }
 
+// IngestParquet sends a Parquet file to POST /api/v1/ingest, which loads
+// it into index whole or not at all. size is the length of the file, or -1
+// when it is not known. binaryAsString reads binary columns without a
+// string annotation as text instead of hex.
+func (c *Client) IngestParquet(ctx context.Context, index string, file io.Reader, size int64, binaryAsString bool) (*IngestResult, error) {
+	q := url.Values{}
+	if index != "" {
+		q.Set("index", index)
+	}
+	if binaryAsString {
+		q.Set("binary_as_string", "true")
+	}
+	path := "/ingest"
+	if len(q) > 0 {
+		path += "?" + q.Encode()
+	}
+	req, err := c.newRequest(ctx, http.MethodPost, c.url(path), file)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/vnd.apache.parquet")
+	if size >= 0 {
+		req.ContentLength = size
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("lynxdb: POST %s: %w", req.URL.Path, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		return nil, c.parseAPIError(resp)
+	}
+
+	return decodeIngestResult(resp)
+}
+
 // IngestEvents sends events as NDJSON, one request per index: each event
 // becomes an object with its text in _raw, its time in _time, its origin in
 // host, source and sourcetype, and its fields.
