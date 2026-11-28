@@ -23,6 +23,20 @@ import (
 // Magic is the four bytes that start and end a Parquet file.
 const Magic = "PAR1"
 
+// MediaType is the media type of a Parquet file.
+const MediaType = "application/vnd.apache.parquet"
+
+// ErrUnreadable reports a file whose footer does not read.
+var ErrUnreadable = errors.New("parquet: not a readable Parquet file")
+
+// IsFileError reports whether err is about the file read rather than about
+// where its rows went.
+func IsFileError(err error) bool {
+	var rg *RowGroupError
+
+	return errors.As(err, &rg) || errors.Is(err, ErrUnreadable) || errors.Is(err, ErrSchema)
+}
+
 // IsParquet reports whether head, the first bytes of a file, starts a
 // Parquet file.
 func IsParquet(head []byte) bool {
@@ -111,12 +125,12 @@ func Read(ctx context.Context, r io.ReaderAt, size int64, opts Options, sink Sin
 func open(r io.ReaderAt, size int64, opts Options) (f *file, err error) {
 	defer func() {
 		if p := recover(); p != nil {
-			f, err = nil, fmt.Errorf("parquet: not a readable Parquet file: %v", p)
+			f, err = nil, fmt.Errorf("%w: %v", ErrUnreadable, p)
 		}
 	}()
 	pf, err := parquet.OpenFile(r, size, parquet.SkipPageIndex(true), parquet.SkipBloomFilters(true))
 	if err != nil {
-		return nil, fmt.Errorf("parquet: not a readable Parquet file: %w", err)
+		return nil, fmt.Errorf("%w: %w", ErrUnreadable, err)
 	}
 	if err := useHadoopLZ4(pf); err != nil {
 		return nil, err
@@ -184,6 +198,7 @@ func (f *file) read(ctx context.Context, sink Sink) (Summary, error) {
 	var mu sync.Mutex
 	var failed *RowGroupError
 	var failedStopped bool
+	var putErr error
 	var sum Summary
 	gathered := map[string]bool{}
 	var wg sync.WaitGroup
@@ -199,6 +214,17 @@ func (f *file) read(ctx context.Context, sink Sink) (Summary, error) {
 				}
 				if err := w.rowGroup(ctx, rowGroups[g]); err != nil {
 					mu.Lock()
+					var se sinkError
+					if errors.As(err, &se) {
+						// Where the rows go failed, not the file.
+						if putErr == nil {
+							putErr = se.err
+						}
+						mu.Unlock()
+						cancel()
+
+						break
+					}
 					// The error of the first row group that failed, so that
 					// the report does not depend on the order workers stop,
 					// and not the stop of those that the failure cancelled.
@@ -226,12 +252,20 @@ func (f *file) read(ctx context.Context, sink Sink) (Summary, error) {
 		sum.Gathered = append(sum.Gathered, p)
 	}
 	sort.Strings(sum.Gathered)
-	if failed != nil {
+	switch {
+	case putErr != nil:
+		return sum, putErr
+	case failed != nil:
 		return sum, failed
 	}
 
 	return sum, nil
 }
+
+// sinkError is an error of Sink.Put.
+type sinkError struct{ err error }
+
+func (e sinkError) Error() string { return e.err.Error() }
 
 // worker reads row groups one at a time.
 type worker struct {
@@ -328,7 +362,7 @@ func (w *worker) rowGroup(ctx context.Context, rg parquet.RowGroup) (err error) 
 			w.gathered[p] = true
 		}
 		if err := w.sink.Put(b); err != nil {
-			return err
+			return sinkError{err}
 		}
 		done += n
 	}
