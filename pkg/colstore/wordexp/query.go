@@ -38,14 +38,14 @@ type Q struct {
 	Args  []*Q
 }
 
-func Term(w string) *Q        { return &Q{Op: OpTerm, Word: w} }
-func Prefix(w string) *Q      { return &Q{Op: OpPrefix, Word: w} }
-func Substr(w string) *Q      { return &Q{Op: OpSubstr, Word: w} }
-func Regex(re string) *Q      { return &Q{Op: OpRegex, Word: re} }
+func Term(w string) *Q         { return &Q{Op: OpTerm, Word: w} }
+func Prefix(w string) *Q       { return &Q{Op: OpPrefix, Word: w} }
+func Substr(w string) *Q       { return &Q{Op: OpSubstr, Word: w} }
+func Regex(re string) *Q       { return &Q{Op: OpRegex, Word: re} }
 func Fuzzy(w string, k int) *Q { return &Q{Op: OpFuzzy, Word: w, K: k} }
-func And(a ...*Q) *Q          { return &Q{Op: OpAnd, Args: a} }
-func Or(a ...*Q) *Q           { return &Q{Op: OpOr, Args: a} }
-func Not(a *Q) *Q             { return &Q{Op: OpNot, Args: []*Q{a}} }
+func And(a ...*Q) *Q           { return &Q{Op: OpAnd, Args: a} }
+func Or(a ...*Q) *Q            { return &Q{Op: OpOr, Args: a} }
+func Not(a *Q) *Q              { return &Q{Op: OpNot, Args: []*Q{a}} }
 func AtLeast(k int, a ...*Q) *Q {
 	return &Q{Op: OpAtLeast, K: k, Args: a}
 }
