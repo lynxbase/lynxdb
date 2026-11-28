@@ -11,6 +11,14 @@ func AppendRFC3339(dst []byte, nanos int64) []byte {
 	if frac < 0 {
 		secs, frac = secs-1, frac+1e9
 	}
+
+	return AppendUnixRFC3339(dst, secs, frac)
+}
+
+// AppendUnixRFC3339 is AppendRFC3339 for a time of secs seconds and frac
+// nanoseconds, from 0 to 999999999, since the Unix epoch, which reaches
+// beyond the years that nanoseconds in an int64 hold.
+func AppendUnixRFC3339(dst []byte, secs, frac int64) []byte {
 	days := secs / 86400
 	rem := secs - days*86400
 	if rem < 0 {
@@ -32,7 +40,7 @@ func AppendRFC3339(dst []byte, nanos int64) []byte {
 		month, year = mp-9, year+1
 	}
 	if year < 0 || year > 9999 {
-		return time.Unix(0, nanos).UTC().AppendFormat(dst, time.RFC3339Nano)
+		return time.Unix(secs, frac).UTC().AppendFormat(dst, time.RFC3339Nano)
 	}
 	two := func(dst []byte, v int64) []byte { return append(dst, byte('0'+v/10), byte('0'+v%10)) }
 	dst = two(two(dst, year/100), year%100)

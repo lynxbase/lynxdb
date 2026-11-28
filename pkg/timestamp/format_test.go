@@ -31,3 +31,14 @@ func BenchmarkAppendRFC3339(b *testing.B) {
 		buf = AppendRFC3339(buf[:0], 1_700_000_000_123_456_000+int64(i)*1_000_003)
 	}
 }
+
+func TestAppendUnixRFC3339ReachesPastNanoseconds(t *testing.T) {
+	for _, secs := range []int64{-62135596800, 253402300799, -1, 0, 1 << 40, -(1 << 40)} {
+		for _, frac := range []int64{0, 1, 999_999_999, 500_000_000} {
+			want := time.Unix(secs, frac).UTC().Format(time.RFC3339Nano)
+			if got := string(AppendUnixRFC3339(nil, secs, frac)); got != want {
+				t.Fatalf("%d.%09d: %s, want %s", secs, frac, got, want)
+			}
+		}
+	}
+}
