@@ -209,6 +209,21 @@ func (db *DB) AppendRows(index string, lines []byte, in colstore.Intake) (colsto
 	return s.AppendRows(lines, time.Now().UnixNano(), in)
 }
 
+// Load writes the rows that fill puts to an index, which it creates when
+// there is none, and makes them visible together once fill returns; see
+// colstore.Store.Load.
+func (db *DB) Load(ctx context.Context, index string, since int64, fill func(*colstore.Loader) error) error {
+	s, err := db.store(index, true)
+	if err != nil {
+		return err
+	}
+
+	return s.Load(ctx, since, fill)
+}
+
+// Dir returns the directory that holds the indexes.
+func (db *DB) Dir() string { return db.cfg.Dir }
+
 // Sync makes the events appended so far durable.
 func (db *DB) Sync() error {
 	var errs []error

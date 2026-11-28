@@ -1,0 +1,96 @@
+package database
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"reflect"
+	"testing"
+	"time"
+)
+
+func fixture(t *testing.T, name string) []byte {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join("..", "ingest", "parquet", "testdata", name))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return data
+}
+
+func TestLoadParquet(t *testing.T) {
+	db := openTest(t, Config{})
+	data := fixture(t, "duckdb.parquet")
+	done, err := db.LoadParquet(context.Background(), "pq", bytes.NewReader(data), int64(len(data)), ParquetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if done.Rows != 3 || done.Expired != 0 || !reflect.DeepEqual(done.Combined, []string{"host.name"}) {
+		t.Fatalf("loaded %+v", done)
+	}
+	got := run(t, db, "source=pq | where id = 0 | fields _time, i64, f64, b, s, ts, li, m.host.name, host.name", QueryOptions{})
+	want := []string{`{"_time":"2024-05-01T12:34:56.789Z","i64":-64,"f64":2.25,"b":true,"s":"hello",` +
+		`"ts":"2024-05-01T12:34:56.789Z","li":[1,2,3],"m.host.name":"web-1","host.name":["flat","nested"]}`}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got  %v\nwant %v", got, want)
+	}
+	if got := run(t, db, "source=pq nested | fields id", QueryOptions{}); !reflect.DeepEqual(got, []string{`{"id":0}`}) {
+		t.Fatalf("search in a combined field: %v", got)
+	}
+	if got := run(t, db, "source=pq | where u64 > 60 | stats count()", QueryOptions{}); !reflect.DeepEqual(got, []string{`{"count()":1}`}) {
+		t.Fatalf("typed comparison: %v", got)
+	}
+}
+
+func TestLoadParquetFromABody(t *testing.T) {
+	db := openTest(t, Config{Retention: 24 * time.Hour})
+	data := fixture(t, "pyarrow.parquet")
+	// Every row is years older than the retention.
+	done, err := db.LoadParquetFrom(context.Background(), "", bytes.NewReader(data), ParquetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if done.Rows != 0 || done.Expired != 3 || db.Expired() != 3 {
+		t.Fatalf("loaded %+v, expired %d", done, db.Expired())
+	}
+	entries, _ := os.ReadDir(filepath.Join(db.core.Dir(), spoolDir))
+	if len(entries) != 0 {
+		t.Fatalf("the body stayed: %v", entries)
+	}
+}
+
+func TestDamagedParquetStoresNothing(t *testing.T) {
+	db := openTest(t, Config{})
+	data := fixture(t, "duckdb.parquet")
+	cut := data[:len(data)-10]
+	if _, err := db.LoadParquet(context.Background(), "pq", bytes.NewReader(cut), int64(len(cut)), ParquetOptions{}); err == nil {
+		t.Fatal("a cut file loaded")
+	}
+	broken := errors.New("connection reset")
+	_, err := db.LoadParquetFrom(context.Background(), "pq", &failingReader{data[:100], broken}, ParquetOptions{})
+	if !errors.Is(err, ErrBody) || !errors.Is(err, broken) {
+		t.Fatalf("a body cut short: %v", err)
+	}
+	if st, ok := db.Index("pq"); ok && st.Rows != 0 {
+		t.Fatalf("%d rows of failed loads are stored", st.Rows)
+	}
+}
+
+// failingReader yields data, then fails with err.
+type failingReader struct {
+	data []byte
+	err  error
+}
+
+func (r *failingReader) Read(p []byte) (int, error) {
+	if len(r.data) == 0 {
+		return 0, r.err
+	}
+	n := copy(p, r.data)
+	r.data = r.data[n:]
+
+	return n, nil
+}

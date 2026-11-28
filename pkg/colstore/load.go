@@ -37,8 +37,16 @@ type Loader struct {
 	done       sync.WaitGroup
 }
 
-// Options returns the options that batches of the load are filled with.
-func (l *Loader) Options() shred.Options { return l.s.shredOptions() }
+// TimeFields returns the paths whose value becomes the time of a row, in
+// the order they are tried.
+func (l *Loader) TimeFields() []string {
+	o := l.s.shredOptions()
+	if o.TimeField == "" {
+		return o.TimeFields
+	}
+
+	return append([]string{o.TimeField}, o.TimeFields...)
+}
 
 // Batch returns an empty batch to fill.
 func (l *Loader) Batch() *shred.Batch { return l.s.spare.take(l.s.shredOptions()) }
