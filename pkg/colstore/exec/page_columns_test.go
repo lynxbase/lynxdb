@@ -30,7 +30,7 @@ func TestProjectedPagesKeepTheirStrings(t *testing.T) {
 	first := page(t, 1001, 32)
 	want := resultRows(first)
 	t.Run("read other pages", func(t *testing.T) {
-		for _, n := range []int{20, 256, 257, 521, 1001} {
+		for _, n := range []int{1, 2, 20, 256, 257, 521, 1001} {
 			t.Run(fmt.Sprint(n), func(t *testing.T) {
 				t.Parallel()
 				page(t, n, 32)

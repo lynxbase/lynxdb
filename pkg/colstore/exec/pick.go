@@ -33,6 +33,13 @@ type resolver struct {
 	rows []uint32
 }
 
+func (r *resolver) resetBytes() {
+	for j := range r.bufs {
+		r.bufs[j] = r.bufs[j][:0]
+	}
+	r.cur = 0
+}
+
 // decode reads the column values at the rows that survived selection.
 func (r *resolver) decode(ref *part.ColumnRef, picks []placed) error {
 	r.rows = r.rows[:0]
@@ -73,7 +80,7 @@ var resolvePool mem.Pool[resolveScratch]
 var pageDecoderPool mem.Pool[resolver]
 
 // A decoder can keep whole integer streams and dictionary buffers for a
-// single selected value. Share these decoders across large projected pages.
+// single selected value. Share decoders across projected pages as needed.
 const (
 	largePageRows = 256
 	pageDecoders  = 8
@@ -136,7 +143,7 @@ func resolve(snap *colstore.Snapshot, q *query, located []*sexpr, cols []colVec,
 	if located == nil || n == 0 {
 		return nil
 	}
-	if q.byTime < 0 && n <= 256 && workers >= 12 && len(located) > 1 {
+	if q.byTime < 0 && n <= largePageRows && workers >= 12 && len(located) > 1 {
 		var fields []int
 		for i, e := range located {
 			if e != nil {
@@ -169,25 +176,14 @@ func resolveColumns(snap *colstore.Snapshot, q *query, located []*sexpr, cols []
 	defer resolvePool.Put(s)
 	workers = max(workers, 1)
 	var shared [pageDecoders]*resolver
-	large := q.agg == nil && n > largePageRows
-	if large {
+	pooled := q.agg == nil && (n > largePageRows || q.byTime < 0)
+	if pooled {
 		workers = min(workers, len(shared))
-		for i := range workers {
-			shared[i] = pageDecoderPool.Get()
-		}
 		defer func() {
 			for _, r := range shared[:workers] {
 				pageDecoderPool.Put(r)
 			}
 		}()
-	} else {
-		s.rs = fit(s.rs, workers)
-	}
-	decoder := func(slot int) *resolver {
-		if large {
-			return shared[slot]
-		}
-		return &s.rs[slot]
 	}
 	s.vals = fit(s.vals, n)
 	picks, starts, vals := s.picks, s.starts, s.vals
@@ -201,13 +197,6 @@ func resolveColumns(snap *colstore.Snapshot, q *query, located []*sexpr, cols []
 			continue
 		}
 		picks, starts = picks[:0], starts[:0]
-		for i := range workers {
-			r := decoder(i)
-			for j := range r.bufs {
-				r.bufs[j] = r.bufs[j][:0]
-			}
-			r.cur = 0
-		}
 		for r := 0; r < n; r++ {
 			if v := cols[c].value(r); v.Kind == vec.KindInt {
 				picks = append(picks, placed{v.Int, int32(r)})
@@ -220,10 +209,36 @@ func resolveColumns(snap *colstore.Snapshot, q *query, located []*sexpr, cols []
 			}
 		}
 		starts = append(starts, len(picks))
+		slots := min(workers, len(starts)-1)
+		// Up to two blocks can reuse this column's scratch without passing
+		// decoders between workers. Larger selections share the decoders.
+		separate := pooled && (n > largePageRows || slots > 2)
+		if separate {
+			for _, r := range shared[:slots] {
+				if r != nil {
+					r.resetBytes()
+				}
+			}
+		} else {
+			s.rs = fit(s.rs, slots)
+			for i := range s.rs {
+				s.rs[i].resetBytes()
+			}
+		}
 		clear(vals)
 		var failed atomic.Pointer[error]
-		err := forEach(len(starts)-1, workers, func(slot, i int) {
-			if err := decoder(slot).read(parts, q, e, picks[starts[i]:starts[i+1]], vals); err != nil {
+		err := forEach(len(starts)-1, slots, func(slot, i int) {
+			var r *resolver
+			if separate {
+				if shared[slot] == nil {
+					shared[slot] = pageDecoderPool.Get()
+					shared[slot].resetBytes()
+				}
+				r = shared[slot]
+			} else {
+				r = &s.rs[slot]
+			}
+			if err := r.read(parts, q, e, picks[starts[i]:starts[i+1]], vals); err != nil {
 				failed.CompareAndSwap(nil, &err)
 			}
 		})
