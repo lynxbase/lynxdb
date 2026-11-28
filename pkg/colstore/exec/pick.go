@@ -136,6 +136,34 @@ func resolve(snap *colstore.Snapshot, q *query, located []*sexpr, cols []colVec,
 	if located == nil || n == 0 {
 		return nil
 	}
+	if q.byTime < 0 && n <= 256 && workers >= 12 && len(located) > 1 {
+		var fields []int
+		for i, e := range located {
+			if e != nil {
+				fields = append(fields, i)
+			}
+		}
+		if len(fields) > 1 && workers/len(fields) >= 6 {
+			// A small page may occupy fewer blocks than there are workers.
+			// Decode independent fields together within the scan's worker budget.
+			perField := workers / len(fields)
+			var failure atomic.Pointer[error]
+			err := forEach(len(fields), workers, func(_, i int) {
+				c := fields[i]
+				if err := resolveColumns(snap, q, located[c:c+1], cols[c:c+1], n, perField); err != nil {
+					failure.CompareAndSwap(nil, &err)
+				}
+			})
+			if e := failure.Load(); e != nil {
+				return *e
+			}
+			return err
+		}
+	}
+	return resolveColumns(snap, q, located, cols, n, workers)
+}
+
+func resolveColumns(snap *colstore.Snapshot, q *query, located []*sexpr, cols []colVec, n, workers int) error {
 	parts := snap.Parts()
 	s := resolvePool.Get()
 	defer resolvePool.Put(s)
