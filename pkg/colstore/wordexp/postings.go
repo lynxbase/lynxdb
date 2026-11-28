@@ -84,16 +84,21 @@ func appendBigrams(dst, scratch []uint64, text []byte) ([]uint64, []uint64) {
 }
 
 // Index is the postings of one block: for the tokens held by at least T of
-// its rows, sorted by hash, the values that hold them.
+// its rows, sorted by hash, the values that hold them. Dir, kept as it is,
+// holds the hashes and the sizes of the lists, so that a term is classified
+// without decoding; Lists is the zstd frame of the lists.
 type Index struct {
-	// Frame is the zstd frame of the section; Raw is its size before.
-	Frame []byte
-	Raw   int
-	// Keys is the number of tokens with a list.
-	Keys int
+	Dir      []byte
+	Lists    []byte
+	ListsRaw int
+	Keys     int
+	BiKeys   int
 	// RowLevel marks lists of rows in a dictionary block.
 	RowLevel bool
 }
+
+// Bytes returns the size of the index.
+func (ix *Index) Bytes() int { return len(ix.Dir) + len(ix.Lists) }
 
 // IndexOpts chooses what an index holds.
 type IndexOpts struct {
@@ -104,6 +109,9 @@ type IndexOpts struct {
 	// BigramT, when not zero, adds the pairs of adjacent tokens held by at
 	// least BigramT rows.
 	BigramT int
+	// PageFilters gives every page a token filter of the tokens without a
+	// list, in place of the block's filter.
+	PageFilters bool
 }
 
 // section appends the section of the lists of the tokens ks of tk:
@@ -122,6 +130,22 @@ func section(dst []byte, tk *Tokens, ks []int, n int, list func(k int) []uint32,
 	*scratch = lists
 
 	return append(dst, lists...)
+}
+
+// appendDir appends the directory of the tokens ks of tk to dir and their
+// lists to lists.
+func appendDir(dir, lists []byte, tk *Tokens, ks []int, n int, list func(k int) []uint32) ([]byte, []byte) {
+	dir = binary.AppendUvarint(dir, uint64(len(ks)))
+	for _, k := range ks {
+		dir = binary.LittleEndian.AppendUint64(dir, tk.Hashes[k])
+	}
+	for _, k := range ks {
+		before := len(lists)
+		lists = appendList(lists, list(k), n)
+		dir = binary.AppendUvarint(dir, uint64(len(lists)-before))
+	}
+
+	return dir, lists
 }
 
 // builder builds the indexes of blocks and reuses its memory.
@@ -169,86 +193,105 @@ func (bd *builder) build(b *Block, o IndexOpts) Index {
 			return tk.List(k)
 		}
 	}
+	ix := Index{RowLevel: rowLevel}
 	ks := bd.tk.sortedBy(func(k int) bool { return int(bd.tk.Rows[k]) >= o.T })
-	bd.raw = section(bd.raw[:0], &bd.tk, ks, n, list(&bd.tk), &bd.lists)
-	keys := len(ks)
+	ix.Keys = len(ks)
+	var dir []byte
+	dir, bd.lists = appendDir(dir, bd.lists[:0], &bd.tk, ks, n, list(&bd.tk))
 	if o.BigramT > 0 {
 		bd.tz.gather(b, &bd.bg, appendBigrams)
 		ks = bd.bg.sortedBy(func(k int) bool { return int(bd.bg.Rows[k]) >= o.BigramT })
-		bd.raw = section(bd.raw, &bd.bg, ks, n, list(&bd.bg), &bd.lists)
+		ix.BiKeys = len(ks)
+		dir, bd.lists = appendDir(dir, bd.lists, &bd.bg, ks, n, list(&bd.bg))
 	} else {
-		bd.raw = binary.AppendUvarint(bd.raw, 0)
+		dir = binary.AppendUvarint(dir, 0)
+	}
+	ix.Dir, ix.ListsRaw = dir, len(bd.lists)
+	if len(bd.lists) > 0 {
+		ix.Lists = compress(nil, bd.lists)
 	}
 
-	return Index{Frame: compress(nil, bd.raw), Raw: len(bd.raw), Keys: keys, RowLevel: rowLevel}
+	return ix
 }
 
-// Indexes is the postings of every block of a store.
-type Indexes struct {
-	Opts   IndexOpts
-	Blocks []Index
-	Bytes  int
-	// BuildNanos is the time of building them on one goroutine.
-	BuildNanos int64
+// pageFilter is the token filter of one page.
+type pageFilter struct {
+	cells int
+	data  []byte
 }
 
-// openIndex is a decoded index section.
-type openIndex struct {
-	raw    []byte
-	n      int // values the lists number
-	uni    dir
-	bi     dir
-	listAt []byte
+// pageFilters returns the filters of the pages of size values of the
+// block last built, each of the tokens of the page without a list.
+func (bd *builder) pageFilters(b *Block, o IndexOpts, size int) []pageFilter {
+	tk := &bd.tk
+	pages := (b.Values() + size - 1) / size
+	byPage := make([][]uint64, pages)
+	for k, h := range tk.Hashes {
+		if int(tk.Rows[k]) >= o.T {
+			continue
+		}
+		last := -1
+		for _, v := range tk.List(k) {
+			if pg := int(v) / size; pg != last {
+				byPage[pg] = append(byPage[pg], h)
+				last = pg
+			}
+		}
+	}
+	out := make([]pageFilter, pages)
+	var sc tokenfilter.Scratch
+	for pg, hs := range byPage {
+		if len(hs) == 0 {
+			continue
+		}
+		cells := tokenfilter.Cells(len(hs), 1)
+		blocks := tokenfilter.Blocks(len(hs), cells, tokenfilter.ColumnFalse)
+		out[pg] = pageFilter{cells: cells, data: tokenfilter.AppendFilter(nil, hs, cells, blocks, &sc)}
+	}
+
+	return out
 }
 
+// dir is the parsed directory of one kind of key of an index.
 type dir struct {
 	hashes []byte
 	starts []uint32
-	lists  []byte
 }
 
-func (d *dir) find(h uint64) ([]byte, bool) {
+// find returns the place of the list of h among the lists.
+func (d *dir) find(h uint64) (lo, hi uint32, ok bool) {
 	n := len(d.hashes) / 8
-	lo, hi := 0, n
-	for lo < hi {
-		mid := int(uint(lo+hi) >> 1)
+	a, b := 0, n
+	for a < b {
+		mid := int(uint(a+b) >> 1)
 		if binary.LittleEndian.Uint64(d.hashes[8*mid:]) < h {
-			lo = mid + 1
+			a = mid + 1
 		} else {
-			hi = mid
+			b = mid
 		}
 	}
-	if lo == n || binary.LittleEndian.Uint64(d.hashes[8*lo:]) != h {
-		return nil, false
+	if a == n || binary.LittleEndian.Uint64(d.hashes[8*a:]) != h {
+		return 0, 0, false
 	}
 
-	return d.lists[d.starts[lo]:d.starts[lo+1]], true
+	return d.starts[a], d.starts[a+1], true
 }
 
-func readDir(src []byte, d *dir) []byte {
+// readDir parses a directory whose lists start at base among the lists.
+func readDir(src []byte, d *dir, base uint32) ([]byte, uint32) {
 	count, k := binary.Uvarint(src)
 	src = src[k:]
 	d.hashes = src[:8*count]
 	src = src[8*count:]
 	d.starts = sized(d.starts, int(count)+1)
-	d.starts[0] = 0
+	d.starts[0] = base
 	for i := 0; i < int(count); i++ {
 		size, k := binary.Uvarint(src)
 		src = src[k:]
 		d.starts[i+1] = d.starts[i] + uint32(size)
 	}
-	end := d.starts[count]
-	d.lists = src[:end]
 
-	return src[end:]
-}
-
-// open decodes the section of the index.
-func (o *openIndex) open(ix *Index, values int) {
-	o.raw = decompress(o.raw[:0], ix.Frame)
-	o.n = values
-	rest := readDir(o.raw, &o.uni)
-	readDir(rest, &o.bi)
+	return src, d.starts[count]
 }
 
 // mayContain probes the Body token filter of the block for one hash.

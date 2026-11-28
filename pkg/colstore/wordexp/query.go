@@ -157,6 +157,10 @@ func (q *Q) Pattern() tokenfilter.Pattern {
 	panic("no pattern")
 }
 
+var opNames = [...]string{"term", "prefix", "substr", "regex", "phrase", "fuzzy", "and", "or", "not", "atleast"}
+
+func (o Op) String() string { return opNames[o] }
+
 // String writes the node in a compact form.
 func (q *Q) String() string {
 	switch q.Op {

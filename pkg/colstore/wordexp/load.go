@@ -17,8 +17,10 @@ const BodyPath = "Body"
 
 // Block is one block of a part with its Body column decoded once.
 type Block struct {
-	Part   *part.Part
+	Part *part.Part
+	// Index is the number of the block in its part, Seq in the store.
 	Index  int
+	Seq    int
 	Rows   int
 	PathID uint32
 	Layout part.ColumnLayout
@@ -85,7 +87,7 @@ func Load(dir string) (*Store, error) {
 				return nil, err
 			}
 			blk := &Block{
-				Part: p, Index: i, Rows: b.Rows, PathID: id,
+				Part: p, Index: i, Seq: len(s.Blocks), Rows: b.Rows, PathID: id,
 				Layout:      b.Layout(ref),
 				FilterBytes: p.ColumnFilterBytes(i, id, vec.KindString),
 			}
