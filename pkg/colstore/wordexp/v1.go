@@ -314,11 +314,12 @@ func b2u(b bool) uint8 {
 type OnePass struct {
 	Plan   *Plan1
 	Steady []int
+	ws     slots[worker1]
 }
 
 // Counter returns the counter of one goroutine.
-func (o *OnePass) Counter() Counter {
-	w := &worker1{}
+func (o *OnePass) Counter(slot int) Counter {
+	w := o.ws.get(slot, func() *worker1 { return &worker1{} })
 	probe := o.Steady == nil
 	t := &Plan0{sets: o.Plan.sets}
 

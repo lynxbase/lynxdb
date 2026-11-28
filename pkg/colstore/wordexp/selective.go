@@ -14,6 +14,13 @@ type Selective struct {
 	root   *node
 	sets   [][]uint64
 	Steady []int
+	ws     slots[selWorker]
+}
+
+type selWorker struct {
+	w0    worker0
+	vals  []uint32
+	table []uint8
 }
 
 // CompileSelective orders the arguments of every AND of q by the rows of
@@ -74,12 +81,13 @@ func holdsValue(n *node, v []byte) bool {
 }
 
 // Counter returns the counter of one goroutine.
-func (sv *Selective) Counter() Counter {
-	w := &worker0{}
+func (sv *Selective) Counter(slot int) Counter {
+	sw := sv.ws.get(slot, func() *selWorker { return &selWorker{} })
+	w := &sw.w0
 	plan := &Plan0{root: sv.root, sets: sv.sets}
 	probe := sv.Steady == nil
-	var vals []uint32
-	var table []uint8
+	vals, table := sw.vals, sw.table
+	defer func() { sw.vals, sw.table = vals, table }()
 
 	return func(b *Block) int {
 		if probe && !plan.mayHold(b) {

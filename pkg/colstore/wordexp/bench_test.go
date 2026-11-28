@@ -20,7 +20,6 @@ var pipeConfigs = []pipeConfig{
 	{"v2-t16-p1024-pf", IndexOpts{T: 16, PageFilters: true}, 1024, ScanHash},
 	{"v2-t4-p1024-pf", IndexOpts{T: 4, PageFilters: true}, 1024, ScanHash},
 	{"v2-t4-p1024-pf-starts", IndexOpts{T: 4, PageFilters: true}, 1024, ScanStarts},
-	{"v2-t4-p1024-pf-teddy", IndexOpts{T: 4, PageFilters: true}, 1024, ScanTeddy},
 	{"v2-t4-p2048-pf", IndexOpts{T: 4, PageFilters: true}, 2048, ScanHash},
 	{"v2-t2-p1024-pf-bi64", IndexOpts{T: 2, BigramT: 64, PageFilters: true}, 1024, ScanHash},
 }
@@ -75,7 +74,7 @@ func only(id string) bool {
 	return false
 }
 
-func benchRun(b *testing.B, s *Store, blocks []int, want int, counter func() Counter) {
+func benchRun(b *testing.B, s *Store, blocks []int, want int, counter Counters) {
 	b.Helper()
 	w := workers()
 	b.ResetTimer()
@@ -121,7 +120,7 @@ func BenchmarkQuery(b *testing.B) {
 			if want("v1b-") && q.Today.Op == OpAnd {
 				sv := CompileSelective(q.Today, wordCounts(s))
 				b.Run("v1b-first/"+q.ID, func(b *testing.B) { benchRun(b, s, AllBlocks(s), q.Ref, sv.Counter) })
-				sv2 := *sv
+				sv2 := CompileSelective(q.Today, wordCounts(s))
 				sv2.Steady = steady
 				b.Run("v1b-steady/"+q.ID, func(b *testing.B) { benchRun(b, s, steady, q.Ref, sv2.Counter) })
 			}
@@ -143,7 +142,17 @@ func BenchmarkQuery(b *testing.B) {
 				b.Run(c.name+"/"+q.ID, func(b *testing.B) { benchRun(b, s, AllBlocks(s), q.Ref, p.ScanCounter(q.Today)) })
 			}
 		}
-		if want("v3") {
+		if want("v3-decided") {
+			tmplOne.Do(func() { tmpl = BuildTemplates(s, RuleToken) })
+			// The decisions on templates made before, as a cache of them
+			// per part and query would keep them.
+			p3 := CompileTemplates(nativeOf(q), tmpl)
+			for i := range tmpl.Dicts {
+				p3.decisions(i)
+			}
+			b.Run("v3-decided/"+q.ID, func(b *testing.B) { benchRun(b, s, AllBlocks(s), q.Ref, p3.Counter) })
+		}
+		if want("v3/") || variants == "" {
 			tmplOne.Do(func() { tmpl = BuildTemplates(s, RuleToken) })
 			b.Run("v3/"+q.ID, func(b *testing.B) {
 				b.ResetTimer()

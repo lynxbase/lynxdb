@@ -34,11 +34,24 @@ type Pipe struct {
 	BuildNanos int64
 	PageNanos  int64
 	Stats      PipeStats
+	ws         slots[pworker]
+	scans      slots[scanWorker]
+}
+
+type scanWorker struct {
+	w    pworker
+	w0   worker0
+	page vec.Column
+	off  []uint32
+	data []byte
 }
 
 // PipeStats counts what the scans of a pipe did, for the queries that ask.
 type PipeStats struct {
 	Blocks, Skipped, Exact, Checked, Values, Pages, Decoded atomic.Int64
+	// Bytes is the stored bytes the scans read: directories, lists, pages
+	// or Body chunks, codes and page filters.
+	Bytes atomic.Int64
 }
 
 // IndexBytes returns the bytes of the indexes.
@@ -379,6 +392,9 @@ func (w *pworker) list(ix *Index, lo, hi uint32) []uint64 {
 	if !w.listed {
 		w.lists = decompress(w.lists[:0], ix.Lists)
 		w.listed = true
+		if w.stats {
+			w.p.Stats.Bytes.Add(int64(len(ix.Lists)))
+		}
 	}
 	b := w.alloc()
 	clear(b)
@@ -521,6 +537,7 @@ func (w *pworker) text(blk *Block, v int) []byte {
 			w.decoded = true
 			if w.stats {
 				w.p.Stats.Decoded.Add(1)
+				w.p.Stats.Bytes.Add(int64(blk.Layout.Size))
 			}
 		}
 
@@ -533,6 +550,7 @@ func (w *pworker) text(blk *Block, v int) []byte {
 		w.pageOK[pg] = true
 		if w.stats {
 			w.p.Stats.Pages.Add(1)
+			w.p.Stats.Bytes.Add(int64(len(w.p.Pages[blk.Seq].Frames[pg])))
 		}
 	}
 	off := w.pageOff[pg][v-pg*pv:]
@@ -580,6 +598,12 @@ func (w *pworker) count(pp *PipePlan, blk *Block) int {
 	ix := &p.Ix[blk.Seq]
 	if w.stats {
 		p.Stats.Blocks.Add(1)
+		p.Stats.Bytes.Add(int64(len(ix.Dir)))
+		if p.Filters != nil {
+			for _, f := range p.Filters[blk.Seq] {
+				p.Stats.Bytes.Add(int64(len(f.data)))
+			}
+		}
 	}
 	w.n = blk.Values()
 	w.words = (w.n + 63) / 64
@@ -753,6 +777,9 @@ func (w *pworker) rows(blk *Block, s set) int {
 			panic("pipe: no codes")
 		}
 		c = &w.codes
+		if w.stats {
+			w.p.Stats.Bytes.Add(int64(blk.Layout.Suffix))
+		}
 	}
 	n := 0
 	if len(c.Codes8) != 0 {
@@ -769,9 +796,10 @@ func (w *pworker) rows(blk *Block, s set) int {
 }
 
 // Counter returns the counter of one goroutine of the pipe's scan.
-func (p *Pipe) Counter(pp *PipePlan, stats bool) func() Counter {
-	return func() Counter {
-		w := &pworker{p: p, stats: stats}
+func (p *Pipe) Counter(pp *PipePlan, stats bool) Counters {
+	return func(slot int) Counter {
+		w := p.ws.get(slot, func() *pworker { return &pworker{} })
+		w.p, w.stats = p, stats
 
 		return func(b *Block) int { return w.count(pp, b) }
 	}
@@ -780,15 +808,13 @@ func (p *Pipe) Counter(pp *PipePlan, stats bool) func() Counter {
 // ScanCounter returns the counter of one goroutine of a scan of every page
 // for a filter that the lists cannot decide, such as a prefix: the scan of
 // today, page by page.
-func (p *Pipe) ScanCounter(q *Q) func() Counter {
+func (p *Pipe) ScanCounter(q *Q) Counters {
 	plan := CompileToday(q)
 
-	return func() Counter {
-		w := &pworker{p: p}
-		w0 := &worker0{}
-		var page vec.Column
-		var off []uint32
-		var data []byte
+	return func(slot int) Counter {
+		sw := p.scans.get(slot, func() *scanWorker { return &scanWorker{} })
+		w, w0, page := &sw.w, &sw.w0, &sw.page
+		w.p, w.stats = p, false
 
 		return func(blk *Block) int {
 			if !plan.mayHold(blk) {
@@ -807,10 +833,10 @@ func (p *Pipe) ScanCounter(q *Q) func() Counter {
 			}
 			pv := p.PageValues
 			for pg := range p.Pages[blk.Seq].Frames {
-				off, data = p.Pages[blk.Seq].page(pg, off, data)
-				page.Layout, page.Rows, page.Offsets, page.Data = vec.Flat, len(off)-1, off, data
+				sw.off, sw.data = p.Pages[blk.Seq].page(pg, sw.off, sw.data)
+				page.Layout, page.Rows, page.Offsets, page.Data = vec.Flat, len(sw.off)-1, sw.off, sw.data
 				w0.rows = page.Rows
-				switch w0.eval(plan.root, 0, &page) {
+				switch w0.eval(plan.root, 0, page) {
 				case none:
 					continue
 				case all:

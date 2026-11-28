@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"slices"
 	"testing"
+	"time"
 )
 
 // TestPostingSizes prints the size of per-block postings for several
@@ -205,4 +206,49 @@ func TestDigitTokens(t *testing.T) {
 	}
 	t.Logf("distinct tokens with a digit: %d, %d B = %.2f%%; their letter runs of 4 or more: %d, %d B = %.3f%%",
 		nAll, all, 100*float64(all)/base, nRuns, runs, 100*float64(runs)/base)
+}
+
+// TestBuildCost builds every structure on one goroutine and prints its
+// time per row and its size, as a share of the store.
+func TestBuildCost(t *testing.T) {
+	s := testStore(t)
+	base := float64(s.PartBytes)
+	rows := float64(s.Rows)
+	single := func() int {
+		n := 0
+		var scratch []byte
+		for _, b := range s.Blocks {
+			var p Pages
+			p, scratch = cutPages(b, 1<<16, scratch)
+			n += p.Bytes()
+		}
+
+		return n
+	}
+	start := time.Now()
+	one := single()
+	t.Logf("one zstd frame of text per block: %.0f ns/row, %d B", float64(time.Since(start).Nanoseconds())/rows, one)
+	for _, c := range []struct {
+		o     IndexOpts
+		pages int
+	}{
+		{IndexOpts{T: 16}, 0},
+		{IndexOpts{T: 4}, 0},
+		{IndexOpts{T: 2}, 0},
+		{IndexOpts{T: 2, BigramT: 64}, 0},
+		{IndexOpts{T: 16, PageFilters: true}, 1024},
+		{IndexOpts{T: 4, PageFilters: true}, 1024},
+		{IndexOpts{T: 4, PageFilters: true}, 2048},
+		{IndexOpts{T: 2, BigramT: 64, PageFilters: true}, 1024},
+	} {
+		p := BuildPipe(s, c.o, c.pages, 1)
+		dir, lists := p.IndexBytes()
+		t.Logf("T %d bigrams %d pages %d filters %v: index %.0f ns/row %d B = %.2f%% (dir %d lists %d); pages %.0f ns/row %d B (+%d B); page filters %d B = %.2f%%",
+			c.o.T, c.o.BigramT, c.pages, c.o.PageFilters, float64(p.BuildNanos)/rows, dir+lists, 100*float64(dir+lists)/base, dir, lists,
+			float64(p.PageNanos)/rows, p.PageBytes(), p.PageBytes()-one, p.FilterBytes(), 100*float64(p.FilterBytes())/base)
+	}
+	tm := BuildTemplates(s, RuleToken)
+	codes, hist, dicts, n := tm.Sizes()
+	t.Logf("templates: %d, %.0f ns/row; codes %d hist %d dictionaries and runs %d = %.2f%%", n, float64(tm.BuildNanos)/rows, codes, hist, dicts,
+		100*float64(codes+hist+dicts)/base)
 }

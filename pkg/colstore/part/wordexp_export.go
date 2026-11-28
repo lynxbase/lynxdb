@@ -16,7 +16,8 @@ type ColumnLayout struct {
 	Flags uint8
 	// Size is the bytes of the column's chunk; for a flat column Lengths,
 	// Values and Suffix split it into the value lengths, the section of the
-	// values and the word-row postings after them.
+	// values and the word-row postings after them, for a dictionary into
+	// the lengths and the section of the entries and their codes after.
 	Size, Lengths, Values, Suffix int
 	// Raw is the decoded size of the values section.
 	Raw int
@@ -31,11 +32,21 @@ func (l ColumnLayout) WordRows() bool { return l.Flags&flagWordRows != 0 }
 // Layout returns how ref is stored in b.
 func (b *Block) Layout(ref *ColumnRef) ColumnLayout {
 	l := ColumnLayout{Enc: ref.enc, Flags: ref.flags, Size: int(ref.length)}
-	if ref.enc != encFlat || ref.flags&flagSparse != 0 {
+	if ref.enc != encFlat && ref.enc != encDict || ref.flags&flagSparse != 0 {
 		return l
 	}
 	chunk := b.data[ref.off : ref.off+ref.length]
-	rest, ok := skipInts(chunk, ref.Count)
+	values := ref.Count
+	if ref.enc == encDict {
+		// The entries: their number, lengths and bytes; Suffix is then the
+		// counts and codes after them.
+		size, n := binary.Uvarint(chunk)
+		if n <= 0 {
+			return l
+		}
+		chunk, values = chunk[n:], int(size)
+	}
+	rest, ok := skipInts(chunk, values)
 	if !ok {
 		return l
 	}

@@ -330,11 +330,8 @@ func (p *Plan3) decisions(i int) []tri {
 		walk(p.q)
 		d := &p.t.Dicts[i]
 		out := make([]tri, d.Len())
-		var toks [][]byte
 		for c := range out {
-			t := d.At(c)
-			toks = templateTokens(toks[:0], t)
-			out[c] = p.decide(p.q, t, toks, i)
+			out[c] = p.decide(p.q, d.At(c), d.Tokens[c], i)
 		}
 		p.dec[i] = out
 	})
@@ -405,13 +402,11 @@ func appendLowerASCII(dst, text []byte) []byte {
 // Counter returns the counter of one goroutine of the template scan: the
 // filters rule blocks out, the histogram counts the rows of templates
 // that decide, and the text of the rows of the others is checked.
-func (p *Plan3) Counter() Counter {
-	var (
-		b      part.Block
-		col    vec.Column
-		codes  []byte
-		hashes []uint64
-	)
+func (p *Plan3) Counter(slot int) Counter {
+	tw := p.t.ws.get(slot, func() *templateWorker { return &templateWorker{} })
+	b, col := &tw.b, &tw.col
+	codes, hashes := tw.codes, tw.hashes
+	defer func() { tw.codes, tw.hashes = codes, hashes }()
 	partOf := map[*part.Part]int{}
 	for i, pp := range p.t.Parts {
 		partOf[pp] = i
@@ -443,11 +438,11 @@ func (p *Plan3) Counter() Counter {
 			return total
 		}
 		codes = decompress(codes[:0], p.t.Frames[blk.Seq])
-		if err := blk.Part.OpenBlock(blk.Index, &b); err != nil {
+		if err := blk.Part.OpenBlock(blk.Index, b); err != nil {
 			panic(err)
 		}
 		ref, _ := b.Column(blk.PathID, vec.KindString)
-		if err := b.Decode(ref, &col); err != nil {
+		if err := b.Decode(ref, col); err != nil {
 			panic(err)
 		}
 		n := len(codes) / 4

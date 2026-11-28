@@ -9,11 +9,35 @@ import (
 // goroutine.
 type Counter func(b *Block) int
 
+// Counters returns the counter of the goroutine numbered slot. A variant
+// keeps the memory of each slot between queries, as the executor's
+// workers keep theirs.
+type Counters func(slot int) Counter
+
+// slots keeps one worker of type T per goroutine number.
+type slots[T any] struct {
+	mu sync.Mutex
+	ws []*T
+}
+
+func (s *slots[T]) get(k int, make func() *T) *T {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for len(s.ws) <= k {
+		s.ws = append(s.ws, nil)
+	}
+	if s.ws[k] == nil {
+		s.ws[k] = make()
+	}
+
+	return s.ws[k]
+}
+
 // Run counts the rows the query selects in the blocks listed, on workers
 // goroutines that take blocks in turn, each with a counter of its own.
-func Run(s *Store, blocks []int, workers int, newCounter func() Counter) int {
+func Run(s *Store, blocks []int, workers int, newCounter Counters) int {
 	if workers <= 1 {
-		count := newCounter()
+		count := newCounter(0)
 		total := 0
 		for _, i := range blocks {
 			total += count(s.Blocks[i])
@@ -30,7 +54,7 @@ func Run(s *Store, blocks []int, workers int, newCounter func() Counter) int {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			count := newCounter()
+			count := newCounter(w)
 			sum := 0
 			for {
 				k := int(next.Add(1) - 1)
@@ -65,12 +89,13 @@ type Today struct {
 	Plan *Plan0
 	// Steady lists the blocks with a match; nil probes every block.
 	Steady []int
+	ws     slots[worker0]
 }
 
 // Counter returns the counter of one goroutine: probe the filters when the
 // scan is not steady, then decode and match.
-func (t *Today) Counter() Counter {
-	w := &worker0{}
+func (t *Today) Counter(slot int) Counter {
+	w := t.ws.get(slot, func() *worker0 { return &worker0{} })
 	probe := t.Steady == nil
 
 	return func(b *Block) int {
@@ -94,7 +119,7 @@ func (t *Today) Blocks(s *Store) []int {
 // MatchingBlocks returns the blocks in which the plan selects a row.
 func MatchingBlocks(s *Store, p *Plan0) []int {
 	t := &Today{Plan: p}
-	count := t.Counter()
+	count := t.Counter(0)
 	out := []int{}
 	for i, b := range s.Blocks {
 		if count(b) > 0 {

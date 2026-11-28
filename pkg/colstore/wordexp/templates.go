@@ -8,6 +8,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
+	"github.com/lynxbase/lynxdb/pkg/vec"
 )
 
 // hidden stands in a template for what the rule hides of a token with a
@@ -172,13 +173,23 @@ type Templates struct {
 	// # may hide that a pattern over letters can match.
 	Runs       [][]string
 	RunFrames  [][]byte
+	ws         slots[templateWorker]
 	BuildNanos int64
 }
 
-// TemplateDict is the templates of one part.
+type templateWorker struct {
+	b      part.Block
+	col    vec.Column
+	codes  []byte
+	hashes []uint64
+}
+
+// TemplateDict is the templates of one part, with the tokens of each,
+// split once when the dictionary is read.
 type TemplateDict struct {
 	Offsets []uint32
 	Data    []byte
+	Tokens  [][][]byte
 }
 
 // Len returns the number of templates.
@@ -247,6 +258,9 @@ func BuildTemplates(s *Store, rule int) *Templates {
 			for v := range codes {
 				codes[v] = rank[codes[v]]
 			}
+		}
+		for i := 0; i < d.Len(); i++ {
+			d.Tokens = append(d.Tokens, templateTokens(nil, d.At(i)))
 		}
 		t.Dicts = append(t.Dicts, d)
 		runs := letterRuns(blocks)
