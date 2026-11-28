@@ -90,10 +90,10 @@ curl -s -X POST 'localhost:3100/api/v1/ingest?index=otel_logs' \
 ```
 
 ```json
-{"data": {"accepted": 1000000, "failed": 0, "expired": 0, "combined_fields": ["ResourceAttributes.host.name"]}}
+{"data": {"accepted": 1000000, "failed": 0, "expired": 0, "combined_fields": ["ResourceAttributes.host.name"], "folded_into_time": ["Timestamp", "TimestampTime"]}}
 ```
 
-`accepted`, `failed` and `expired` count what an NDJSON body's do; `failed` is always 0. `combined_fields` lists the fields for which some rows had values under a dotted name and a nested path, and kept them all as an array, as [JSON events do](#how-events-are-stored); it is absent when there are none. `binary_as_string=true` reads binary columns as text, see the table below. `cores=N` bounds the cores that the load keeps busy at once, decoding and writing together, so that queries on a busy server keep the others; without it the load uses every core.
+`accepted`, `failed` and `expired` count what an NDJSON body's do; `failed` is always 0. `combined_fields` lists the fields for which some rows had values under a dotted name and a nested path, and kept them all as an array, as [JSON events do](#how-events-are-stored); it is absent when there are none. `folded_into_time` lists the timestamp and date columns whose every value is the event's time cut to one unit, such as the column that gives the time and a copy of it in whole seconds; it is absent when there are none. `binary_as_string=true` reads binary columns as text, see the table below. `cores=N` bounds the cores that the load keeps busy at once, decoding and writing together, so that queries on a busy server keep the others; without it the load uses every core.
 
 The file loads whole or not at all:
 
@@ -126,7 +126,7 @@ The server keeps the body in a file under its data directory while it loads it, 
 
 A map key that holds a dot, such as `host.name`, names the same field as a `host` struct with a `name` member; a row that has values for one field under both keeps them all as an array, in the order of the file's columns.
 
-An event's time is the value of the first of the index's time fields that is a column of the file, or a member of a struct in it. In a file that has none of them, its first timestamp column gives the time, so a file of OpenTelemetry logs takes its `Timestamp` without settings. A row without a value there gets the time the load began, and so does a timestamp outside the years 1677 to 2262, which a time in nanoseconds cannot hold. The column that gives the time stays a field of its own, except a column named `_time`.
+An event's time is the value of the first of the index's time fields that is a column of the file, or a member of a struct in it. In a file that has none of them, its first timestamp column gives the time, so a file of OpenTelemetry logs takes its `Timestamp` without settings. A row without a value there gets the time the load began, and so does a timestamp outside the years 1677 to 2262, which a time in nanoseconds cannot hold. The column that gives the time stays a field of its own, except a column named `_time`, and queries see its text as before. The store keeps the text of timestamp columns as numbers, and as differences from the event times where they follow them, so a column in `folded_into_time` takes next to no space beside the words that search finds in it.
 
 Files written by DuckDB, Apache Arrow and pyarrow, Polars, ClickHouse, Spark and parquet-mr load, uncompressed or compressed with snappy, gzip, zstd, LZ4 (both the Hadoop framing of the `LZ4` codec and `LZ4_RAW`) or brotli, in data pages of version 1 or 2.
 
