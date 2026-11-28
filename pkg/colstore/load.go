@@ -2,15 +2,20 @@ package colstore
 
 import (
 	"context"
+	"errors"
 	"math"
+	"runtime"
 	"sync"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
 )
 
-// loadSlots is the number of groups of a load that are written at once,
-// each on half of the cores, as two flushes are.
-const loadSlots = 2
+// loadSlots returns the number of groups of a load that are written at
+// once: a quarter of the cores, and at least two. A group writes as many
+// parts as its rows fill, each on a core of its own; on 32 cores two groups
+// at once kept 9 cores busy, on 12 cores three kept 8.5 busy where two kept
+// 6.
+func loadSlots() int { return max(2, runtime.GOMAXPROCS(0)/4) }
 
 // loadGroupBytes is the input that a run of a load is written from: a
 // quarter of BufferBytes. Measured on 20 million OpenTelemetry log rows on
@@ -33,14 +38,15 @@ type Loader struct {
 
 	mu   sync.Mutex
 	cond *sync.Cond
-	// group gathers the batches that the next run is written from, and
-	// writing counts the groups whose runs are being written.
+	// group gathers the batches that the next run is written from.
 	group      []*shred.Batch
 	groupBytes int
-	writing    int
-	files      []*PartFile
-	err        error
-	done       sync.WaitGroup
+	// writing counts the groups being written, at most slots.
+	writing int
+	slots   int
+	files   []*PartFile
+	err     error
+	done    sync.WaitGroup
 	// free holds the batches whose rows were written, emptied with the
 	// room they grew to, for Batch to give out again: a load fills batches
 	// of one shape over and over.
@@ -95,7 +101,7 @@ func (l *Loader) Put(b *shred.Batch) error {
 
 		return nil
 	}
-	for l.err == nil && l.writing >= loadSlots && l.groupBytes >= budget {
+	for l.err == nil && l.writing >= l.slots && l.groupBytes >= budget {
 		l.cond.Wait()
 	}
 	if err := l.failed(); err != nil {
@@ -105,7 +111,7 @@ func (l *Loader) Put(b *shred.Batch) error {
 	}
 	l.group = append(l.group, b)
 	l.groupBytes += b.Bytes
-	if l.groupBytes >= budget && l.writing < loadSlots {
+	if l.groupBytes >= budget && l.writing < l.slots {
 		l.write()
 	}
 
@@ -137,12 +143,12 @@ func (l *Loader) write() {
 		defer l.done.Done()
 		l.s.flushWrites.Add(1)
 		files, err := l.s.writeRuns(group, make(chan struct{}))
-		l.s.flushWrites.Add(-1)
-		for _, pf := range files {
-			if err == nil {
-				err = pf.park()
-			}
+		if err == nil {
+			parked := make([]error, len(files))
+			sideBySide(len(files), len(files), func(i int) { parked[i] = files[i].park() })
+			err = errors.Join(parked...)
 		}
+		l.s.flushWrites.Add(-1)
 		l.mu.Lock()
 		defer l.mu.Unlock()
 		l.release(group)
@@ -195,7 +201,7 @@ func (s *Store) Load(ctx context.Context, since int64, fill func(*Loader) error)
 	s.loads.Add(1)
 	s.appending.RUnlock()
 	defer s.loads.Done()
-	l := &Loader{s: s, ctx: ctx, Since: math.MinInt64, At: timeNow().UnixNano()}
+	l := &Loader{s: s, ctx: ctx, Since: math.MinInt64, At: timeNow().UnixNano(), slots: loadSlots()}
 	if since != 0 {
 		l.Since = s.partitionStart(since)
 	}

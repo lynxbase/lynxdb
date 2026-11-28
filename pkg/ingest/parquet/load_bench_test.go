@@ -31,9 +31,13 @@ func TestLoadFile(t *testing.T) {
 	}
 	defer f.Close()
 	st, _ := f.Stat()
+	var sortKey []string
+	if key := os.Getenv("LYNXDB_SORT_KEY"); key != "" {
+		sortKey = []string{key}
+	}
 	s, err := colstore.OpenStore(t.TempDir(), colstore.StoreOptions{
-		TimeFields: []string{"_time", "timestamp", "@timestamp", "time", "ts"}, Partition: 24 * time.Hour,
-		FlushLevel: part.LevelFastest, BufferBytes: buffer << 20, MergeFanIn: -1})
+		TimeFields: []string{"_time", "timestamp", "@timestamp", "time", "ts", "Timestamp"}, Partition: 24 * time.Hour,
+		FlushLevel: part.LevelFastest, BufferBytes: buffer << 20, MergeFanIn: -1, SortKey: sortKey})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -81,6 +85,16 @@ func TestLoadFile(t *testing.T) {
 	if runtime.GOOS != "darwin" {
 		rss *= 1024
 	}
-	t.Logf("%d rows in %v, %v CPU, peak live heap %d MB, max RSS %d MB, GOMAXPROCS %d",
-		sum.Rows, wall, cpu, peak.Load()>>20, rss>>20, runtime.GOMAXPROCS(0))
+	snap, err := s.ReadSnapshot(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	runs := map[uint64]bool{}
+	for _, h := range snap.Parts() {
+		runs[h.Run] = true
+	}
+	parts := len(snap.Parts())
+	snap.Release()
+	t.Logf("%d rows in %v, %v CPU (%.1f cores), peak live heap %d MB, max RSS %d MB, %d runs of %d parts, GOMAXPROCS %d",
+		sum.Rows, wall, cpu, cpu.Seconds()/wall.Seconds(), peak.Load()>>20, rss>>20, len(runs), parts, runtime.GOMAXPROCS(0))
 }
