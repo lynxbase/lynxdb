@@ -147,3 +147,43 @@ func TestIngestFormats(t *testing.T) {
 		}
 	}
 }
+
+func TestIngestParquetFilesGoOnPastOneThatFails(t *testing.T) {
+	baseURL := newTestServer(t)
+	data, err := os.ReadFile(filepath.Join("..", "..", "pkg", "ingest", "parquet", "testdata", "duckdb.parquet"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	for name, body := range map[string][]byte{"a.parquet": data, "b.parquet": data[:len(data)/2], "c.bin": data} {
+		if err := os.WriteFile(filepath.Join(dir, name), body, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// c.bin is Parquet by its content, and b.parquet is cut short.
+	_, _, err = runCmd(t, "--server", baseURL, "ingest", filepath.Join(dir, "*"), "--index", "pq")
+	if err == nil || !strings.Contains(err.Error(), "1 of 3 files did not load") || !strings.Contains(err.Error(), "b.parquet") {
+		t.Fatalf("ingest: %v", err)
+	}
+	stdout, _, err := runCmd(t, "--server", baseURL, "query", "--format", "json", "source=pq | stats count() as n by id | sort id")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := `{"id":0,"n":2}` + "\n" + `{"id":1,"n":2}` + "\n" + `{"id":2,"n":2}`; strings.TrimSpace(stdout) != want {
+		t.Fatalf("got %s", stdout)
+	}
+	if _, _, err := runCmd(t, "--server", baseURL, "ingest", filepath.Join(dir, "a.parquet"), "--source", "x"); err == nil {
+		t.Fatal("--source was taken for Parquet input")
+	}
+}
+
+func TestQueryParquetFileLocally(t *testing.T) {
+	path := filepath.Join("..", "..", "pkg", "ingest", "parquet", "testdata", "duckdb.parquet")
+	stdout, _, err := runCmd(t, "query", "--format", "json", "--file", path, "where i64 < 0 | fields id, m.host.name, host.name")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := `{"host.name":["flat","nested"],"id":0,"m.host.name":"web-1"}`; strings.TrimSpace(stdout) != want {
+		t.Fatalf("got %s", stdout)
+	}
+}
