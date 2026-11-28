@@ -46,7 +46,7 @@ Both modes use descending event time for a search. Use `sort` to select another 
 | `--raw` | | `false` | local | Do not detect a log format while loading |
 | `--source` | | file path or `stdin` | local | `source` field of the loaded text lines |
 | `--sourcetype` | | | local | `sourcetype` field of the loaded text lines |
-| `--output` | `-o` | | all | Write the result rows to a file instead of stdout |
+| `--output` | `-o` | | all | Write the result rows to a file instead of stdout; a name ending in `.parquet` writes [Parquet](./output-formats.md#parquet) unless `--format` names another format |
 | `--analyze` | | `false` | all | Print an execution profile instead of the statistics line |
 | `--fail-on-empty` | | `false` | all | Exit with code 6 when the query returns no rows |
 | `--explain` | | `false` | all | Print the compiled plans and exit without running the query |
@@ -229,9 +229,10 @@ A query can come back with warnings: what the query could not know to be an erro
 lynxdb query 'source=main | stats count() by host' --format csv > hosts.csv
 lynxdb query 'source=main level=ERROR | fields _time, host, path' --since 1h | jq -r .path
 lynxdb query 'source=main | stats count() as n by status | sort - n' --format table
+lynxdb query 'source=main level=ERROR' --since 1h -o errors.parquet
 ```
 
-[Output Formats](./output-formats.md) describes each format.
+[Output Formats](./output-formats.md) describes each format, and [Parquet](./output-formats.md#parquet) the column types of a Parquet file.
 
 ## Scripting
 

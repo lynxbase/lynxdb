@@ -35,7 +35,7 @@ Persistent flags on the root command (`root.go`):
 | `--token` | | | `LYNXDB_TOKEN` | API key for authentication |
 | `--profile` | `-p` | | `LYNXDB_PROFILE` | Connection profile name |
 | `--config` | | | | Config file path (`LYNXDB_CONFIG` when unset) |
-| `--format` | `-F` | `auto` | | `auto`, `json`, `ndjson`, `table`, `markdown`, `csv`, `tsv`, `raw` |
+| `--format` | `-F` | `auto` | | `auto`, `json`, `ndjson`, `table`, `markdown`, `csv`, `tsv`, `raw`, and `parquet` for `query` |
 | `--quiet` | `-q` | `false` | | Suppress non-data output, including error messages |
 | `--verbose` | `-v` | `false` | | Show extra detail |
 | `--no-stats` | | `false` | | Suppress query statistics |
