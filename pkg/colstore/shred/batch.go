@@ -83,6 +83,15 @@ type Batch struct {
 	restMark   int
 	scratch    []byte
 	elem       []byte
+
+	// epoch counts the resets of the batch, and gatheredPaths lists the
+	// paths for which a row of this epoch kept several values.
+	epoch         uint64
+	gatheredPaths []string
+	// restLater holds the members that PutRest takes for the rest objects
+	// of their rows, each ending where its entry says.
+	restLater   []byte
+	restEntries []restEntry
 }
 
 // Field is a path of a batch with the columns of its values, one per kind.
@@ -95,6 +104,9 @@ type Field struct {
 	last     *Column
 	seq      uint64
 	gathered bool
+	// gatheredIn is one more than the epoch of the batch whose
+	// gatheredPaths lists the path, so that zero lists it in none.
+	gatheredIn uint64
 }
 
 type node struct {
@@ -225,6 +237,9 @@ func (b *Batch) Reset() {
 	b.Times = b.Times[:0]
 	b.Bytes = 0
 	b.src = nil
+	b.epoch++
+	b.gatheredPaths = b.gatheredPaths[:0]
+	b.restLater, b.restEntries = b.restLater[:0], b.restEntries[:0]
 }
 
 const maxRetainedBytes = 256 << 20
@@ -302,6 +317,10 @@ func (b *Batch) gather(f *Field, row int) *Column {
 		vc = &Column{Path: f.path, Kind: vec.KindVariant, lastRow: -1}
 		f.byKind[vec.KindVariant] = vc
 		b.cols = append(b.cols, vc)
+	}
+	if f.gatheredIn != b.epoch+1 {
+		f.gatheredIn = b.epoch + 1
+		b.gatheredPaths = append(b.gatheredPaths, f.path)
 	}
 	vc.place(row)
 	vc.Data, _ = variant.BeginArray(vc.Data)
@@ -537,7 +556,7 @@ func (b *Batch) rowTime() (int64, bool) {
 			return EpochNanos(c.Ints[c.Count-1]), true
 		}
 		if c := pc.byKind[vec.KindFloat]; c != nil && c.lastRow == row {
-			if t, ok := epochFloat(c.Floats[c.Count-1]); ok {
+			if t, ok := EpochFloat(c.Floats[c.Count-1]); ok {
 				return t, true
 			}
 		}

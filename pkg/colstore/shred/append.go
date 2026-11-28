@@ -32,6 +32,7 @@ func (b *Batch) Lookup(path string, kind vec.Kind) *Column {
 // AppendRows completes the rows whose values were appended through columns,
 // one per timestamp, and accounts size bytes of input to them.
 func (b *Batch) AppendRows(times []int64, size int) {
+	b.placeRest()
 	b.Times = append(b.Times, times...)
 	b.Rows += len(times)
 	b.Bytes += size

@@ -8,10 +8,10 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/timestamp"
 )
 
-// epochFloat converts an epoch with a fraction, in the unit that its size
+// EpochFloat converts an epoch with a fraction, in the unit that its size
 // tells as EpochNanos does, to nanoseconds. A float holds about sixteen
 // digits, so the fraction is taken to the microsecond.
-func epochFloat(v float64) (int64, bool) {
+func EpochFloat(v float64) (int64, bool) {
 	abs := math.Abs(v)
 	if abs != abs || abs > 9e18 {
 		return 0, false
@@ -43,7 +43,7 @@ func ParseTime(s []byte) (int64, bool) {
 		return EpochNanos(n), true
 	}
 	if f, err := strconv.ParseFloat(text, 64); err == nil {
-		return epochFloat(f)
+		return EpochFloat(f)
 	}
 
 	return 0, false
