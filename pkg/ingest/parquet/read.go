@@ -91,6 +91,11 @@ type Summary struct {
 	// a dotted name and a nested path, or under one key repeated, and kept
 	// them all in an array.
 	Gathered []string
+	// Folded lists, sorted, the timestamp and date columns outside lists
+	// whose every value is the time of its row cut to one unit, the
+	// column's own or a coarser one up to a day: the column that gives
+	// the time, and copies of it at a coarser unit.
+	Folded []string
 }
 
 // RowGroupError reports the row group of a file where reading stopped.
@@ -209,6 +214,7 @@ func (f *file) read(ctx context.Context, sink Sink) (Summary, error) {
 	var putErr error
 	var sum Summary
 	gathered := map[string]bool{}
+	folds := make([]fold, len(f.schema.columns))
 	var wg sync.WaitGroup
 	for range workers {
 		wg.Add(1)
@@ -252,6 +258,9 @@ func (f *file) read(ctx context.Context, sink Sink) (Summary, error) {
 			for p := range w.gathered {
 				gathered[p] = true
 			}
+			for i := range w.folds {
+				folds[i].merge(&w.folds[i])
+			}
 			mu.Unlock()
 		}()
 	}
@@ -260,6 +269,12 @@ func (f *file) read(ctx context.Context, sink Sink) (Summary, error) {
 		sum.Gathered = append(sum.Gathered, p)
 	}
 	sort.Strings(sum.Gathered)
+	for _, leaf := range f.leaves {
+		if unit, ok := leaf.conv.timeUnit(); ok && folds[leaf.column].folds(unit) {
+			sum.Folded = append(sum.Folded, leaf.path)
+		}
+	}
+	sort.Strings(sum.Folded)
 	switch {
 	case putErr != nil:
 		return sum, putErr
@@ -299,6 +314,9 @@ type worker struct {
 	rows     int64
 	expired  int64
 	gathered map[string]bool
+	// folds tells, by column, whether the values of a time column outside
+	// lists repeat the row times.
+	folds []fold
 }
 
 // keyCache holds the field of each key of a map's dictionary, for a map of
@@ -317,6 +335,7 @@ func newWorker(f *file, sink Sink) *worker {
 		cursors:  make([]*cursor, len(f.schema.columns)),
 		caches:   make([]keyCache, f.schema.maps),
 		gathered: map[string]bool{},
+		folds:    make([]fold, len(f.schema.columns)),
 	}
 }
 
@@ -495,6 +514,10 @@ func (lc *leafCols) col(kind vec.Kind) *shred.Column {
 // rows, a page's run of values at a time where every row has one.
 func (w *worker) fillSimple(c *cursor, n int, dense bool) error {
 	lc := leafCols{b: w.batch, path: c.leaf.path}
+	var fd *fold
+	if _, ok := c.conv.timeUnit(); ok && !w.folds[c.leaf.column].off {
+		fd = &w.folds[c.leaf.column]
+	}
 	for r := 0; r < n; {
 		if c.pos == c.n {
 			if err := c.load(); err != nil {
@@ -506,6 +529,9 @@ func (w *worker) fillSimple(c *cursor, n int, dense bool) error {
 		}
 		k := min(n-r, c.n-c.pos)
 		if dense && c.full && c.idx == nil {
+			for j := 0; fd != nil && j < k && !fd.off; j++ {
+				fd.add(c.vals, c.vpos+j, w.times[r+j])
+			}
 			w.appendRun(&lc, w.base+r, c.vals, c.vpos, k)
 			c.vpos += k
 		} else {
@@ -516,6 +542,9 @@ func (w *worker) fillSimple(c *cursor, n int, dense bool) error {
 				vi := c.value(c.vpos)
 				c.vpos++
 				if row := w.rowOf[r+j]; row >= 0 {
+					if fd != nil && !fd.off {
+						fd.add(c.vals, vi, w.times[r+j])
+					}
 					w.appendOne(&lc, w.base+int(row), c.vals, vi)
 				}
 			}

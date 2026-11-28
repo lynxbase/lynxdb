@@ -338,6 +338,9 @@ func (c *conversion) convert(v *values, r *raw, n int) error {
 			v.data = c.appendText(v.data, r, i)
 			v.offs = append(v.offs, uint32(len(v.data)))
 		}
+		// The text of a time goes with its nanoseconds, which tell
+		// whether the column repeats the row times.
+		c.nanos(v, r, n)
 	}
 
 	return nil
@@ -398,6 +401,52 @@ func (c *conversion) appendText(dst []byte, r *raw, i int) []byte {
 	return dst
 }
 
+// nanos sets v.ints to the n timestamps or dates of r in unix nanoseconds
+// and v.bools[i] to 1 where value i has them, and reports false for the
+// other conversions.
+func (c *conversion) nanos(v *values, r *raw, n int) bool {
+	switch c.op {
+	case opTimestamp, opInt96, opDate:
+	default:
+		return false
+	}
+	v.ints, v.bools = grow(v.ints, n), grow(v.bools, n)
+	switch c.op {
+	case opTimestamp:
+		for i, x := range r.i64[:n] {
+			t, ok := scaled(x, c.unit)
+			v.ints[i], v.bools[i] = t, bit(ok)
+		}
+	case opInt96:
+		for i, x := range r.i96[:n] {
+			t, ok := int96Nanos(x)
+			v.ints[i], v.bools[i] = t, bit(ok)
+		}
+	case opDate:
+		for i, x := range r.i32[:n] {
+			t, ok := scaled(int64(x), 86400e9)
+			v.ints[i], v.bools[i] = t, bit(ok)
+		}
+	}
+
+	return true
+}
+
+// timeUnit returns the nanoseconds of the unit of a timestamp or date
+// column, and false for other columns.
+func (c *conversion) timeUnit() (int64, bool) {
+	switch c.op {
+	case opTimestamp:
+		return c.unit, true
+	case opInt96:
+		return 1, true
+	case opDate:
+		return 86400e9, true
+	}
+
+	return 0, false
+}
+
 // scaled returns v steps of unit nanoseconds, and false when that is
 // beyond the nanoseconds an int64 holds.
 func scaled(v, unit int64) (int64, bool) {
@@ -425,30 +474,10 @@ func floorDiv(a, b int64) (int64, int64) {
 // tells, or text in a form that raw ingest reads.
 func (c *conversion) convertTimes(v *values, r *raw, n int) error {
 	v.n, v.out = n, outInt
-	v.ints, v.bools = grow(v.ints, n), grow(v.bools, n)
-	switch c.op {
-	case opTimestamp:
-		for i, x := range r.i64[:n] {
-			t, ok := scaled(x, c.unit)
-			v.ints[i], v.bools[i] = t, bit(ok)
-		}
-
-		return nil
-	case opInt96:
-		for i, x := range r.i96[:n] {
-			t, ok := int96Nanos(x)
-			v.ints[i], v.bools[i] = t, bit(ok)
-		}
-
-		return nil
-	case opDate:
-		for i, x := range r.i32[:n] {
-			t, ok := scaled(int64(x), 86400e9)
-			v.ints[i], v.bools[i] = t, bit(ok)
-		}
-
+	if c.nanos(v, r, n) {
 		return nil
 	}
+	v.ints, v.bools = grow(v.ints, n), grow(v.bools, n)
 	var conv values
 	if err := c.convert(&conv, r, n); err != nil {
 		return err

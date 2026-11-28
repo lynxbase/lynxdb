@@ -54,7 +54,11 @@ func TestIngestTakesAParquetBody(t *testing.T) {
 	defer cleanup()
 	data := parquetFixture(t, "duckdb.parquet")
 	status, answer := postParquet(t, srv, "index=pq", "application/vnd.apache.parquet", data)
-	want := map[string]any{"accepted": 3.0, "failed": 0.0, "expired": 0.0, "combined_fields": []any{"host.name"}}
+	// ts, the first timestamp column, gives the time of the rows.
+	want := map[string]any{
+		"accepted": 3.0, "failed": 0.0, "expired": 0.0,
+		"combined_fields": []any{"host.name"}, "folded_into_time": []any{"ts"},
+	}
 	if status != http.StatusOK || !reflect.DeepEqual(answer["data"], want) {
 		t.Fatalf("%d %v", status, answer)
 	}

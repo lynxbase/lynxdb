@@ -32,6 +32,10 @@ type Loaded struct {
 	// Combined lists the fields for which a row had values under a dotted
 	// name and a nested path, kept together in an array.
 	Combined []string
+	// Folded lists the timestamp and date columns whose every value is
+	// the event time cut to one unit, which the store keeps at next to no
+	// cost.
+	Folded []string
 }
 
 // spoolDir holds the bodies of requests being loaded, under the directory
@@ -68,7 +72,7 @@ func (db *DB) LoadParquet(ctx context.Context, index string, r io.ReaderAt, size
 		db.expired.Add(sum.Expired)
 	}
 
-	return Loaded{Appended: colstore.Appended{Rows: sum.Rows, Expired: sum.Expired}, Combined: sum.Gathered}, nil
+	return Loaded{Appended: colstore.Appended{Rows: sum.Rows, Expired: sum.Expired}, Combined: sum.Gathered, Folded: sum.Folded}, nil
 }
 
 // LoadParquetFrom is LoadParquet for a file read from body, which it keeps

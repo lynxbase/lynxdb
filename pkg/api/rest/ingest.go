@@ -420,6 +420,9 @@ func (s *Server) handleIngestParquet(w http.ResponseWriter, r *http.Request, ind
 	if len(done.Combined) > 0 {
 		resp["combined_fields"] = done.Combined
 	}
+	if len(done.Folded) > 0 {
+		resp["folded_into_time"] = done.Folded
+	}
 	respondData(w, http.StatusOK, resp)
 }
 
