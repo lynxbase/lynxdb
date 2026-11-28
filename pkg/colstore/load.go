@@ -12,6 +12,12 @@ import (
 // each on half of the cores, as two flushes are.
 const loadSlots = 2
 
+// loadGroupBytes is the input that a run of a load is written from: a
+// quarter of BufferBytes. Measured on 20 million OpenTelemetry log rows on
+// 12 cores, half of it took 10% more CPU and 30% more memory for the same
+// time, as the parts of a run merge rows from more batches.
+func (s *Store) loadGroupBytes() int { return max(s.opts.BufferBytes/4, 1) }
+
 // Loader takes the rows of a load as batches: Batch gives one to fill and
 // Put takes it back. Both are safe for concurrent use.
 type Loader struct {
@@ -35,6 +41,10 @@ type Loader struct {
 	files      []*PartFile
 	err        error
 	done       sync.WaitGroup
+	// free holds the batches whose rows were written, emptied with the
+	// room they grew to, for Batch to give out again: a load fills batches
+	// of one shape over and over.
+	free []*shred.Batch
 }
 
 // TimeFields returns the paths whose value becomes the time of a row, in
@@ -49,27 +59,47 @@ func (l *Loader) TimeFields() []string {
 }
 
 // Batch returns an empty batch to fill.
-func (l *Loader) Batch() *shred.Batch { return l.s.spare.take(l.s.shredOptions()) }
+func (l *Loader) Batch() *shred.Batch {
+	l.mu.Lock()
+	if n := len(l.free); n > 0 {
+		b := l.free[n-1]
+		l.free[n-1] = nil
+		l.free = l.free[:n-1]
+		l.mu.Unlock()
+
+		return b
+	}
+	l.mu.Unlock()
+
+	return l.s.spare.take(l.s.shredOptions())
+}
+
+// release takes back batches whose rows were written; the caller holds l.mu.
+func (l *Loader) release(batches []*shred.Batch) {
+	for _, b := range batches {
+		b.Reset()
+		l.free = append(l.free, b)
+	}
+}
 
 // Put takes a filled batch, which the caller must not use afterwards. It
 // waits while the rows taken before it wait to be written, so that a load
-// holds about three times half the store's BufferBytes of rows, and returns
-// the error of a write that failed, of the context, or ErrClosed once the
-// store closes.
+// holds rows of about three times loadGroupBytes, and returns the error of a
+// write that failed, of the context, or ErrClosed once the store closes.
 func (l *Loader) Put(b *shred.Batch) error {
+	budget := l.s.loadGroupBytes()
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	if b.Rows == 0 {
-		l.s.spare.keep(b, len(l.s.shards))
+		l.release([]*shred.Batch{b})
 
 		return nil
 	}
-	budget := max(l.s.opts.BufferBytes/2, 1)
-	l.mu.Lock()
-	defer l.mu.Unlock()
 	for l.err == nil && l.writing >= loadSlots && l.groupBytes >= budget {
 		l.cond.Wait()
 	}
 	if err := l.failed(); err != nil {
-		l.s.spare.keep(b, len(l.s.shards))
+		l.release([]*shred.Batch{b})
 
 		return err
 	}
@@ -113,17 +143,15 @@ func (l *Loader) write() {
 				err = pf.park()
 			}
 		}
-		for _, b := range group {
-			l.s.spare.keep(b, len(l.s.shards))
-		}
 		l.mu.Lock()
 		defer l.mu.Unlock()
+		l.release(group)
 		l.writing--
 		l.files = append(l.files, files...)
 		if err != nil && l.err == nil {
 			l.err = err
 		}
-		budget := max(l.s.opts.BufferBytes/2, 1)
+		budget := l.s.loadGroupBytes()
 		if l.err == nil && l.groupBytes >= budget {
 			l.write()
 		}
@@ -141,10 +169,13 @@ func (l *Loader) finish() error {
 	l.done.Wait()
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	for _, b := range l.group {
-		l.s.spare.keep(b, len(l.s.shards))
-	}
+	l.release(l.group)
 	l.group = nil
+	for i, b := range l.free {
+		l.s.spare.keep(b, len(l.s.shards))
+		l.free[i] = nil
+	}
+	l.free = nil
 
 	return l.failed()
 }

@@ -286,7 +286,6 @@ type worker struct {
 	path     []byte
 	key      []byte
 	size     int
-	sizes    []shred.ColumnSize
 	batch    *shred.Batch
 	base     int
 	rows     int64
@@ -353,13 +352,11 @@ func (w *worker) rowGroup(ctx context.Context, rg parquet.RowGroup) (err error) 
 		}
 		n := min(rows-done, shred.MaxRows)
 		w.batch = w.sink.Batch()
-		w.batch.Reserve(w.sizes)
 		if err := w.window(n); err != nil {
 			return err
 		}
 		b := w.batch
 		w.batch = nil
-		w.sizes = b.Sizes(w.sizes[:0])
 		for _, p := range b.Gathered() {
 			w.gathered[p] = true
 		}
