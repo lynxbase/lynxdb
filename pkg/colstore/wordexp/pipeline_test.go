@@ -55,3 +55,22 @@ func TestPipeline(t *testing.T) {
 	}
 	_ = fmt.Sprint
 }
+
+func TestTemplatesCount(t *testing.T) {
+	s := testStore(t)
+	tm := BuildTemplates(s, RuleToken)
+	codes, hist, dicts, n := tm.Sizes()
+	t.Logf("%d templates; codes %d hist %d dicts+runs %d = %.2f%%", n, codes, hist, dicts, 100*float64(codes+hist+dicts)/float64(s.PartBytes))
+	for _, q := range Workload {
+		p := CompileTemplates(nativeOf(q), tm)
+		maybe := p.MaybeRows(s)
+		start := time.Now()
+		got := Run(s, AllBlocks(s), runtime.GOMAXPROCS(0), p.Counter)
+		t.Logf("%s %-16s count %8d ref %8d maybe rows %8d %v", q.ID, q.Class, got, q.Ref, maybe, time.Since(start))
+		if got != q.Ref {
+			t.Errorf("%s: count %d, want %d", q.ID, got, q.Ref)
+		}
+	}
+}
+
+func envString(name string) string { return os.Getenv(name) }

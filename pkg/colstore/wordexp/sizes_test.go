@@ -133,3 +133,76 @@ func TestPageSizes(t *testing.T) {
 			size, flat, dict, flat+dict, 100*float64(flat+dict)/base, actual)
 	}
 }
+
+// TestTemplateSizes prints the size of template columns under each rule.
+func TestTemplateSizes(t *testing.T) {
+	s := testStore(t)
+	base := float64(s.PartBytes)
+	for _, rule := range []int{RuleToken, RuleEnds, RuleRuns} {
+		tm := BuildTemplates(s, rule)
+		codes, hist, dicts, n := tm.Sizes()
+		t.Logf("rule %d: %d templates in %d parts; codes %d B = %.2f%%, histograms %d B = %.2f%%, dictionaries %d B = %.2f%%; build %.0f ns/row",
+			rule, n, len(s.Parts), codes, 100*float64(codes)/base, hist, 100*float64(hist)/base, dicts, 100*float64(dicts)/base,
+			float64(tm.BuildNanos)/float64(s.Rows))
+	}
+}
+
+// TestDigitTokens prints how many distinct tokens with a digit each part
+// holds, and the size of their sorted list, whole and as letter runs of
+// four letters or more.
+func TestDigitTokens(t *testing.T) {
+	s := testStore(t)
+	base := float64(s.PartBytes)
+	var all, runs int
+	var nAll, nRuns int
+	for _, p := range s.Parts {
+		seen := map[string]bool{}
+		letters := map[string]bool{}
+		for _, b := range s.Blocks {
+			if b.Part != p {
+				continue
+			}
+			for v := 0; v < b.Values(); v++ {
+				low := appendLowerASCII(nil, b.Data[b.Offsets[v]:b.Offsets[v+1]])
+				for _, tok := range templateTokens(nil, low) {
+					if !hasDigit(string(tok)) {
+						continue
+					}
+					seen[string(tok)] = true
+					start := -1
+					for i := 0; i <= len(tok); i++ {
+						letter := i < len(tok) && tok[i] >= 'a' && tok[i] <= 'z'
+						if letter && start < 0 {
+							start = i
+						}
+						if !letter && start >= 0 {
+							if i-start >= 4 {
+								letters[string(tok[start:i])] = true
+							}
+							start = -1
+						}
+					}
+				}
+			}
+		}
+		pack := func(m map[string]bool) int {
+			keys := make([]string, 0, len(m))
+			for k := range m {
+				keys = append(keys, k)
+			}
+			slices.Sort(keys)
+			var raw []byte
+			for _, k := range keys {
+				raw = append(append(raw, k...), '\n')
+			}
+
+			return len(compress(nil, raw))
+		}
+		all += pack(seen)
+		runs += pack(letters)
+		nAll += len(seen)
+		nRuns += len(letters)
+	}
+	t.Logf("distinct tokens with a digit: %d, %d B = %.2f%%; their letter runs of 4 or more: %d, %d B = %.3f%%",
+		nAll, all, 100*float64(all)/base, nRuns, runs, 100*float64(runs)/base)
+}

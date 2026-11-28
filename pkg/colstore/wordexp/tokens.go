@@ -156,3 +156,24 @@ func (t *Tokens) sortedBy(keep func(k int) bool) []int {
 
 	return ks
 }
+
+// WordRows returns the rows of the store that hold each word.
+func WordRows(s *Store, words []string) map[string]int {
+	hashes := make(map[uint64]string, len(words))
+	for _, w := range words {
+		hashes[tokenfilter.AppendHashes(nil, []byte(w))[0]] = w
+	}
+	out := make(map[string]int, len(words))
+	var tz tokenizer
+	var tk Tokens
+	for _, b := range s.Blocks {
+		tz.gather(b, &tk, nil)
+		for k, h := range tk.Hashes {
+			if w, ok := hashes[h]; ok {
+				out[w] += int(tk.Rows[k])
+			}
+		}
+	}
+
+	return out
+}

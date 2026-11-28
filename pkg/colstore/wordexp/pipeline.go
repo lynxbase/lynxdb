@@ -776,3 +776,61 @@ func (p *Pipe) Counter(pp *PipePlan, stats bool) func() Counter {
 		return func(b *Block) int { return w.count(pp, b) }
 	}
 }
+
+// ScanCounter returns the counter of one goroutine of a scan of every page
+// for a filter that the lists cannot decide, such as a prefix: the scan of
+// today, page by page.
+func (p *Pipe) ScanCounter(q *Q) func() Counter {
+	plan := CompileToday(q)
+
+	return func() Counter {
+		w := &pworker{p: p}
+		w0 := &worker0{}
+		var page vec.Column
+		var off []uint32
+		var data []byte
+
+		return func(blk *Block) int {
+			if !plan.mayHold(blk) {
+				return 0
+			}
+			if p.Pages == nil {
+				return w0.count(plan, blk)
+			}
+			w.n = blk.Values()
+			w.words = (w.n + 63) / 64
+			w.used, w.decoded = 0, false
+			out := w.alloc()
+			clear(out)
+			for len(w0.sels) < 32 {
+				w0.sels = append(w0.sels, selection{})
+			}
+			pv := p.PageValues
+			for pg := range p.Pages[blk.Seq].Frames {
+				off, data = p.Pages[blk.Seq].page(pg, off, data)
+				page.Layout, page.Rows, page.Offsets, page.Data = vec.Flat, len(off)-1, off, data
+				w0.rows = page.Rows
+				switch w0.eval(plan.root, 0, &page) {
+				case none:
+					continue
+				case all:
+					for v := pg * pv; v < pg*pv+page.Rows; v++ {
+						out[v>>6] |= 1 << (v & 63)
+					}
+
+					continue
+				}
+				s := &w0.sels[0]
+				if !s.listed {
+					s.list = vec.MaskIndexes(s.list[:0], s.mask)
+				}
+				for _, v := range s.list {
+					x := pg*pv + int(v)
+					out[x>>6] |= 1 << (x & 63)
+				}
+			}
+
+			return w.rows(blk, set{k: setBits, b: out})
+		}
+	}
+}

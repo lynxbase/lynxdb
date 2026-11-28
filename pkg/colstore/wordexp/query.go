@@ -31,8 +31,11 @@ const (
 
 // Q is a filter over Body.
 type Q struct {
-	Op    Op
-	Word  string
+	Op   Op
+	Word string
+	// Core, for a regular expression, is letters that every token it
+	// matches holds in a row.
+	Core  string
 	Words []string
 	K     int
 	Args  []*Q
@@ -129,9 +132,9 @@ var Workload = []Query{
 	{ID: "Q16", Class: "prefix hi", Today: Prefix("charg"), Ref: 639274},
 	{ID: "Q17", Class: "prefix hi", Today: Prefix("ord"), Ref: 894577},
 	{ID: "Q18", Class: "prefix mid", Today: Prefix("conn"), Ref: 276881},
-	{ID: "Q19", Class: "wildcard c.che", Today: Regex("(?i)" + rxStart + "c[a-z0-9]che" + rxEnd), Ref: 539170},
-	{ID: "Q22", Class: "fuzzy 1", Native: Fuzzy("connection", 1), Ref: -1},
-	{ID: "Q26", Class: "suffix %tion", Today: Regex("(?i)tion" + rxEnd), Ref: 1181664},
+	{ID: "Q19", Class: "wildcard c.che", Today: &Q{Op: OpRegex, Word: "(?i)" + rxStart + "c[a-z0-9]che" + rxEnd, Core: "che"}, Ref: 539170},
+	{ID: "Q22", Class: "fuzzy 1", Native: Fuzzy("connection", 1), Ref: 276256},
+	{ID: "Q26", Class: "suffix %tion", Today: &Q{Op: OpRegex, Word: "(?i)tion" + rxEnd, Core: "tion"}, Ref: 1181664},
 	{ID: "Q27", Class: "infix %nnec%", Today: Substr("nnec"), Ref: 276532},
 	{ID: "Q28", Class: "and not", Today: And(Term("error"), Not(Term("cache"))), Ref: 569883},
 	{ID: "Q29", Class: "or and not", Today: And(AnyOf("error failed"), Not(Term("charge"))), Ref: 1061011},
