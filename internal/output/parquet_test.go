@@ -259,3 +259,11 @@ func TestParquetRowGroups(t *testing.T) {
 		}
 	}
 }
+
+func TestParquetWithoutRowsKeepsAColumn(t *testing.T) {
+	b, _ := writeParquet(t, nil)
+	schema, n, _ := readParquet(t, b)
+	if n != 0 || !strings.Contains(schema, "_time") {
+		t.Fatalf("%d rows, schema %s", n, schema)
+	}
+}

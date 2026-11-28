@@ -45,6 +45,11 @@ type ParquetFormatter struct {
 
 func (f *ParquetFormatter) Format(w io.Writer, rows []map[string]interface{}) error {
 	names := collectColumns(rows)
+	if len(names) == 0 {
+		// A file needs a column for readers to open it; results without
+		// one have no rows, and the time column is the one events share.
+		names = []string{timeField}
+	}
 	cols := make([]parquetColumn, len(names))
 	group := make(parquet.Group, len(names))
 	position := make(map[string]int, len(names))
