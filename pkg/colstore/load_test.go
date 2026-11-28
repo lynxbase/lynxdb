@@ -58,7 +58,7 @@ func TestLoadPublishesItsRowsTogether(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	err = s.Load(context.Background(), 0, func(l *Loader) error { return loadDocs(t, s, l, 0, 40, 100) })
+	err = s.Load(context.Background(), 0, 0, func(l *Loader) error { return loadDocs(t, s, l, 0, 40, 100) })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -82,7 +82,7 @@ func TestLoadThatFailsKeepsNothing(t *testing.T) {
 	}
 	defer s.Close()
 	broken := errors.New("row group 3: cut short")
-	err = s.Load(context.Background(), 0, func(l *Loader) error {
+	err = s.Load(context.Background(), 0, 0, func(l *Loader) error {
 		if err := loadDocs(t, s, l, 0, 30, 100); err != nil {
 			return err
 		}
@@ -102,7 +102,7 @@ func TestLoadThatFailsKeepsNothing(t *testing.T) {
 		}
 	}
 	// A load after it stores its rows once.
-	if err := s.Load(context.Background(), 0, func(l *Loader) error { return loadDocs(t, s, l, 0, 3, 100) }); err != nil {
+	if err := s.Load(context.Background(), 0, 0, func(l *Loader) error { return loadDocs(t, s, l, 0, 3, 100) }); err != nil {
 		t.Fatal(err)
 	}
 	if n := storedRows(t, s); n != 300 {
@@ -117,7 +117,7 @@ func TestLoadStopsWhenTheStoreCloses(t *testing.T) {
 		t.Fatal(err)
 	}
 	closed := make(chan error, 1)
-	err = s.Load(context.Background(), 0, func(l *Loader) error {
+	err = s.Load(context.Background(), 0, 0, func(l *Loader) error {
 		if err := loadDocs(t, s, l, 0, 2, 100); err != nil {
 			return err
 		}
@@ -139,7 +139,40 @@ func TestLoadStopsWhenTheStoreCloses(t *testing.T) {
 	if err := <-closed; err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Load(context.Background(), 0, func(*Loader) error { return nil }); !errors.Is(err, ErrClosed) {
+	if err := s.Load(context.Background(), 0, 0, func(*Loader) error { return nil }); !errors.Is(err, ErrClosed) {
 		t.Fatalf("Load on a closed store = %v", err)
+	}
+}
+
+func TestLoadOnOneCore(t *testing.T) {
+	skipSyncs(t)
+	s, err := OpenStore(filepath.Join(t.TempDir(), "store"), StoreOptions{SortKey: []string{"svc"}, BlockRows: 64, BufferBytes: 8 << 10, MergeFanIn: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	// The producer and the writes of the runs take turns on the one core;
+	// the producer gives it back before Put, which may wait for a write.
+	err = s.Load(context.Background(), 0, 1, func(l *Loader) error {
+		for i := range 20 {
+			l.Enter()
+			b := l.Batch()
+			docs := storeDocs(i*100, 100)
+			for _, line := range strings.Split(strings.TrimSpace(string(docs)), "\n") {
+				if err := b.AddJSON([]byte(line), l.At); err != nil {
+					t.Fatal(err)
+				}
+			}
+			b.Bytes = len(docs)
+			l.Leave()
+			if err := l.Put(b); err != nil {
+				return err
+			}
+		}
+
+		return nil
+	})
+	if err != nil || storedRows(t, s) != 2000 {
+		t.Fatalf("Load = %v, %d rows", err, storedRows(t, s))
 	}
 }

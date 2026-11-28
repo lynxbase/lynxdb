@@ -10,12 +10,12 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
 )
 
-// loadSlots returns the number of groups of a load that are written at
-// once: a quarter of the cores, and at least two. A group writes as many
-// parts as its rows fill, each on a core of its own; on 32 cores two groups
-// at once kept 9 cores busy, on 12 cores three kept 8.5 busy where two kept
-// 6.
-func loadSlots() int { return max(2, runtime.GOMAXPROCS(0)/4) }
+// loadSlots returns the number of groups of a load on cores cores that are
+// written at once: a quarter of the cores, and at least two. A group writes
+// as many parts as its rows fill, each on a core of its own; on 32 cores two
+// groups at once kept 9 cores busy, on 12 cores three kept 8.5 busy where
+// two kept 6.
+func loadSlots(cores int) int { return max(2, cores/4) }
 
 // loadGroupBytes is the input that a run of a load is written from: a
 // quarter of BufferBytes. Measured on 20 million OpenTelemetry log rows on
@@ -44,14 +44,25 @@ type Loader struct {
 	// writing counts the groups being written, at most slots.
 	writing int
 	slots   int
-	files   []*PartFile
-	err     error
-	done    sync.WaitGroup
+	// cores holds a slot for each unit of work of the load that runs: the
+	// decoding of rows, the sorting of a batch, the writing of a part.
+	cores coreGate
+	files []*PartFile
+	err   error
+	done  sync.WaitGroup
 	// free holds the batches whose rows were written, emptied with the
 	// room they grew to, for Batch to give out again: a load fills batches
 	// of one shape over and over.
 	free []*shred.Batch
 }
+
+// Enter waits until the load has a core free for a unit of work, which
+// Leave gives back. A producer holds one while it fills a batch, not while
+// it waits in Put.
+func (l *Loader) Enter() { l.cores.enter() }
+
+// Leave gives back the core that Enter took.
+func (l *Loader) Leave() { l.cores.leave() }
 
 // TimeFields returns the paths whose value becomes the time of a row, in
 // the order they are tried.
@@ -142,7 +153,7 @@ func (l *Loader) write() {
 	go func() {
 		defer l.done.Done()
 		l.s.flushWrites.Add(1)
-		files, err := l.s.writeRuns(group, make(chan struct{}))
+		files, err := l.s.writeRuns(group, make(chan struct{}), l.cores)
 		if err == nil {
 			parked := make([]error, len(files))
 			sideBySide(len(files), len(files), func(i int) { parked[i] = files[i].park() })
@@ -190,8 +201,10 @@ func (l *Loader) finish() error {
 // visible together once fill returns without an error: a query sees all of
 // them or none, and a crash before the end leaves none. When fill or a write
 // fails, nothing is kept and Load returns the error. since is the least
-// time of a row the load keeps, as Intake.Since is for AppendRows.
-func (s *Store) Load(ctx context.Context, since int64, fill func(*Loader) error) error {
+// time of a row the load keeps, as Intake.Since is for AppendRows. The load
+// keeps at most cores cores busy, its producer's work counted through Enter;
+// zero or more than GOMAXPROCS means GOMAXPROCS.
+func (s *Store) Load(ctx context.Context, since int64, cores int, fill func(*Loader) error) error {
 	s.appending.RLock()
 	if s.closed.Load() {
 		s.appending.RUnlock()
@@ -201,7 +214,11 @@ func (s *Store) Load(ctx context.Context, since int64, fill func(*Loader) error)
 	s.loads.Add(1)
 	s.appending.RUnlock()
 	defer s.loads.Done()
-	l := &Loader{s: s, ctx: ctx, Since: math.MinInt64, At: timeNow().UnixNano(), slots: loadSlots()}
+	if procs := runtime.GOMAXPROCS(0); cores <= 0 || cores > procs {
+		cores = procs
+	}
+	l := &Loader{s: s, ctx: ctx, Since: math.MinInt64, At: timeNow().UnixNano(),
+		slots: loadSlots(cores), cores: make(coreGate, cores)}
 	if since != 0 {
 		l.Since = s.partitionStart(since)
 	}

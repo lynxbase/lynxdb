@@ -212,13 +212,13 @@ func (db *DB) AppendRows(index string, lines []byte, in colstore.Intake) (colsto
 // Load writes the rows that fill puts to an index, which it creates when
 // there is none, and makes them visible together once fill returns; see
 // colstore.Store.Load.
-func (db *DB) Load(ctx context.Context, index string, since int64, fill func(*colstore.Loader) error) error {
+func (db *DB) Load(ctx context.Context, index string, since int64, cores int, fill func(*colstore.Loader) error) error {
 	s, err := db.store(index, true)
 	if err != nil {
 		return err
 	}
 
-	return s.Load(ctx, since, fill)
+	return s.Load(ctx, since, cores, fill)
 }
 
 // Dir returns the directory that holds the indexes.

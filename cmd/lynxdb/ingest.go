@@ -49,8 +49,10 @@ type ingestOptions struct {
 	index      string
 	delimiter  string
 	batchSize  int
-	// binaryAsString reads binary Parquet columns as text.
+	// binaryAsString reads binary Parquet columns as text, and cores bounds
+	// the cores the server loads a Parquet file on.
 	binaryAsString bool
+	cores          int
 	// delimiterSet reports that --delimiter was given.
 	delimiterSet bool
 }
@@ -119,6 +121,7 @@ the files that failed and exits with a non-zero code.`,
 	f.StringVar(&opts.delimiter, "delimiter", ",", `Field delimiter of CSV input, one character or \t`)
 	f.IntVar(&opts.batchSize, "batch-size", 5000, "Number of events per request")
 	f.BoolVar(&opts.binaryAsString, "binary-as-string", false, "Read Parquet binary columns without a string annotation as UTF-8 text, not hex")
+	f.IntVar(&opts.cores, "cores", 0, "Cores the server may keep busy loading a Parquet file; 0 means all")
 
 	return cmd
 }
@@ -267,6 +270,12 @@ func checkIngestFlags(format string, opts ingestOptions) error {
 	if opts.binaryAsString && format != ingestFormatParquet {
 		return fmt.Errorf("--binary-as-string applies to Parquet input; the input is %s", format)
 	}
+	if opts.cores != 0 && format != ingestFormatParquet {
+		return fmt.Errorf("--cores applies to Parquet input; the input is %s", format)
+	}
+	if opts.cores < 0 {
+		return fmt.Errorf("--cores must not be negative (got %d)", opts.cores)
+	}
 	if format == ingestFormatParquet && (opts.source != "" || opts.sourcetype != "") {
 		return fmt.Errorf("--source and --sourcetype do not apply to Parquet input")
 	}
@@ -393,7 +402,9 @@ func (in *ingester) parquet(r io.Reader, size int64) error {
 			}
 		}
 	}()
-	result, err := newAPIClient(client.WithTimeout(0)).IngestParquet(context.Background(), in.opts.index, r, size, in.opts.binaryAsString)
+	result, err := newAPIClient(client.WithTimeout(0)).IngestParquet(context.Background(), in.opts.index, r, size, client.ParquetOpts{
+		BinaryAsString: in.opts.binaryAsString, Cores: in.opts.cores,
+	})
 	close(done)
 	<-stopped
 	if err != nil {

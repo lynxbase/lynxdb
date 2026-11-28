@@ -175,6 +175,12 @@ func TestIngestParquetFilesGoOnPastOneThatFails(t *testing.T) {
 	if _, _, err := runCmd(t, "--server", baseURL, "ingest", filepath.Join(dir, "a.parquet"), "--source", "x"); err == nil {
 		t.Fatal("--source was taken for Parquet input")
 	}
+	if _, _, err := runCmd(t, "--server", baseURL, "ingest", writeTemp(t, "x.ndjson", `{"a":1}`), "--cores", "2"); err == nil {
+		t.Fatal("--cores was taken for NDJSON input")
+	}
+	if _, _, err := runCmd(t, "--server", baseURL, "ingest", filepath.Join(dir, "a.parquet"), "--index", "two", "--cores", "2"); err != nil {
+		t.Fatalf("--cores 2: %v", err)
+	}
 }
 
 func TestQueryParquetFileLocally(t *testing.T) {

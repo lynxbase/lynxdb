@@ -68,14 +68,19 @@ func TestIngestTakesAParquetBody(t *testing.T) {
 	}
 }
 
-func TestIngestReadsBinaryAsStringOnRequest(t *testing.T) {
+func TestIngestTakesTheOptionsOfAParquetLoad(t *testing.T) {
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 	data := parquetFixture(t, "parquet-testing/alltypes_plain.parquet")
 	if status, answer := postParquet(t, srv, "index=a&binary_as_string=maybe", "", data); status != http.StatusBadRequest {
 		t.Fatalf("%d %v", status, answer)
 	}
-	if status, answer := postParquet(t, srv, "index=a&binary_as_string=true", "", data); status != http.StatusOK {
+	for _, q := range []string{"index=a&cores=0", "index=a&cores=two"} {
+		if status, answer := postParquet(t, srv, q, "", data); status != http.StatusBadRequest {
+			t.Fatalf("%s: %d %v", q, status, answer)
+		}
+	}
+	if status, answer := postParquet(t, srv, "index=a&binary_as_string=true&cores=1", "", data); status != http.StatusOK {
 		t.Fatalf("%d %v", status, answer)
 	}
 	rows := queryEvents(t, srv.Addr(), `{"q": "source=a | where id = 0 | fields string_col"}`)

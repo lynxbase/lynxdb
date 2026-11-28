@@ -74,6 +74,14 @@ type Sink interface {
 	Put(*shred.Batch) error
 }
 
+// Gate bounds the cores of a read: when a Sink is also a Gate, a goroutine
+// of Read holds a core of it from Enter to Leave while it decodes rows, and
+// never while it waits in Put.
+type Gate interface {
+	Enter()
+	Leave()
+}
+
 // Summary tells what Read did with the rows of a file.
 type Summary struct {
 	// Rows is the number of rows put and Expired those dropped for being
@@ -352,7 +360,7 @@ func (w *worker) rowGroup(ctx context.Context, rg parquet.RowGroup) (err error) 
 		}
 		n := min(rows-done, shred.MaxRows)
 		w.batch = w.sink.Batch()
-		if err := w.window(n); err != nil {
+		if err := w.gatedWindow(n); err != nil {
 			return err
 		}
 		b := w.batch
@@ -379,6 +387,16 @@ func (w *worker) rowGroup(ctx context.Context, rg parquet.RowGroup) (err error) 
 	}
 
 	return nil
+}
+
+// gatedWindow is window holding a core of the sink when it is a Gate.
+func (w *worker) gatedWindow(n int) error {
+	if g, ok := w.sink.(Gate); ok {
+		g.Enter()
+		defer g.Leave()
+	}
+
+	return w.window(n)
 }
 
 // window reads the next n rows of the row group into w.batch.

@@ -10,6 +10,7 @@ import (
 	"mime"
 	"net/http"
 	"slices"
+	"strconv"
 	"sync"
 
 	"github.com/lynxbase/lynxdb/pkg/auth"
@@ -374,6 +375,15 @@ func (s *Server) handleIngestParquet(w http.ResponseWriter, r *http.Request, ind
 		respondError(w, ErrCodeValidationError, http.StatusBadRequest,
 			fmt.Sprintf("binary_as_string must be true or false, not %q", v))
 		return
+	}
+	if v := r.URL.Query().Get("cores"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 {
+			respondError(w, ErrCodeValidationError, http.StatusBadRequest,
+				fmt.Sprintf("cores must be a positive integer, not %q", v))
+			return
+		}
+		opts.Cores = n
 	}
 	counted := &countingBody{r: body}
 	done, err := s.db.LoadParquetFrom(r.Context(), index, counted, opts)

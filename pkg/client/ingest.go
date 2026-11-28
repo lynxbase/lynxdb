@@ -9,6 +9,7 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"strconv"
 	"time"
 )
 
@@ -29,17 +30,28 @@ func (c *Client) Ingest(ctx context.Context, index string, ndjson io.Reader) (*I
 	return decodeIngestResult(resp)
 }
 
+// ParquetOpts says how the server loads a Parquet file.
+type ParquetOpts struct {
+	// BinaryAsString reads binary columns without a string annotation as
+	// text instead of hex.
+	BinaryAsString bool
+	// Cores bounds the cores that the load keeps busy; zero means all.
+	Cores int
+}
+
 // IngestParquet sends a Parquet file to POST /api/v1/ingest, which loads
 // it into index whole or not at all. size is the length of the file, or -1
-// when it is not known. binaryAsString reads binary columns without a
-// string annotation as text instead of hex.
-func (c *Client) IngestParquet(ctx context.Context, index string, file io.Reader, size int64, binaryAsString bool) (*IngestResult, error) {
+// when it is not known.
+func (c *Client) IngestParquet(ctx context.Context, index string, file io.Reader, size int64, opts ParquetOpts) (*IngestResult, error) {
 	q := url.Values{}
 	if index != "" {
 		q.Set("index", index)
 	}
-	if binaryAsString {
+	if opts.BinaryAsString {
 		q.Set("binary_as_string", "true")
+	}
+	if opts.Cores > 0 {
+		q.Set("cores", strconv.Itoa(opts.Cores))
 	}
 	path := "/ingest"
 	if len(q) > 0 {

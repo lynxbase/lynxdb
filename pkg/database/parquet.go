@@ -21,6 +21,9 @@ type ParquetOptions struct {
 	// Fields limits the columns read to those that can give these fields;
 	// nil reads every column.
 	Fields []string
+	// Cores bounds the cores that the load keeps busy, so that queries keep
+	// the others; zero means every core.
+	Cores int
 }
 
 // Loaded tells what became of the rows of a Parquet file.
@@ -49,11 +52,11 @@ func (db *DB) LoadParquet(ctx context.Context, index string, r io.ReaderAt, size
 		since = time.Now().Add(-db.cfg.Retention).UnixNano()
 	}
 	var sum parquet.Summary
-	err := db.core.Load(ctx, index, since, func(l *colstore.Loader) error {
+	err := db.core.Load(ctx, index, since, opts.Cores, func(l *colstore.Loader) error {
 		var err error
 		sum, err = parquet.Read(ctx, r, size, parquet.Options{
 			TimeFields: l.TimeFields(), Since: l.Since, At: l.At,
-			BinaryAsString: opts.BinaryAsString, Fields: opts.Fields,
+			BinaryAsString: opts.BinaryAsString, Fields: opts.Fields, Workers: opts.Cores,
 		}, l)
 
 		return err

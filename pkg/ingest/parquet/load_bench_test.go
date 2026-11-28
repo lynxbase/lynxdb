@@ -68,9 +68,10 @@ func TestLoadFile(t *testing.T) {
 	syscall.Getrusage(syscall.RUSAGE_SELF, &before)
 	start := time.Now()
 	var sum Summary
-	err = s.Load(context.Background(), 0, func(l *colstore.Loader) error {
+	cores, _ := strconv.Atoi(os.Getenv("LYNXDB_CORES"))
+	err = s.Load(context.Background(), 0, cores, func(l *colstore.Loader) error {
 		var err error
-		sum, err = Read(context.Background(), f, st.Size(), Options{TimeFields: l.TimeFields(), Since: l.Since, At: l.At}, l)
+		sum, err = Read(context.Background(), f, st.Size(), Options{TimeFields: l.TimeFields(), Since: l.Since, At: l.At, Workers: cores}, l)
 
 		return err
 	})

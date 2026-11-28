@@ -655,7 +655,7 @@ func (s *Store) writeBuffers(age time.Duration, full bool) error {
 	if len(taken) > 0 {
 		s.flushWrites.Add(1)
 		var files []*PartFile
-		if files, err = s.writeRuns(taken, rec.sorted); err == nil {
+		if files, err = s.writeRuns(taken, rec.sorted, nil); err == nil {
 			if err = s.publishFlush(rec, files); err == nil {
 				s.noteArrival(files)
 			}
