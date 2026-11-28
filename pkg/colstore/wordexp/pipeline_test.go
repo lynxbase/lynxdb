@@ -1,7 +1,6 @@
 package wordexp
 
 import (
-	"fmt"
 	"os"
 	"runtime"
 	"strconv"
@@ -53,7 +52,6 @@ func TestPipeline(t *testing.T) {
 			}
 		}
 	}
-	_ = fmt.Sprint
 }
 
 func TestTemplatesCount(t *testing.T) {

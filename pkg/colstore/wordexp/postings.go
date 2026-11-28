@@ -152,7 +152,6 @@ func appendDir(dir, lists []byte, tk *Tokens, ks []int, n int, list func(k int) 
 type builder struct {
 	tz      tokenizer
 	tk, bg  Tokens
-	raw     []byte
 	lists   []byte
 	rowList []uint32
 	mark    []bool

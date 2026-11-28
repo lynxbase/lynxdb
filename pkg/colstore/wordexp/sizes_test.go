@@ -21,8 +21,6 @@ func TestPostingSizes(t *testing.T) {
 	bi := make([]acc, len(ts))
 	var bd builder
 	var allPairs, allRowPairs, distinct, once int
-	partOf := map[int][]map[uint64]bool{}
-	_ = partOf
 	unions := make([][]map[uint64]bool, len(ts))
 	for i := range unions {
 		unions[i] = make([]map[uint64]bool, len(s.Parts))
@@ -107,7 +105,6 @@ func TestPostingSizes(t *testing.T) {
 		a := bi[i]
 		t.Logf("bigrams T %5d: keys/blk %.0f value-level %s row-level %s", T, float64(a.keys)/float64(len(s.Blocks)), pct(a.value), pct(a.row))
 	}
-	_ = slices.Sort[[]int]
 }
 
 // TestPageSizes prints what cutting Body into smaller zstd frames costs.
