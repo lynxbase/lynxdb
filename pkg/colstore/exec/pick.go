@@ -70,6 +70,14 @@ type resolveScratch struct {
 }
 
 var resolvePool mem.Pool[resolveScratch]
+var pageDecoderPool mem.Pool[resolver]
+
+// A decoder can keep whole integer streams and dictionary buffers for a
+// single selected value. Share these decoders across large projected pages.
+const (
+	largePageRows = 256
+	pageDecoders  = 8
+)
 
 // read stores in vals the values that column e holds in the rows of picks,
 // all of which are in one block.
@@ -131,8 +139,30 @@ func resolve(snap *colstore.Snapshot, q *query, located []*sexpr, cols []colVec,
 	parts := snap.Parts()
 	s := resolvePool.Get()
 	defer resolvePool.Put(s)
-	s.rs, s.vals = fit(s.rs, max(workers, 1)), fit(s.vals, n)
-	rs, picks, starts, vals := s.rs, s.picks, s.starts, s.vals
+	workers = max(workers, 1)
+	var shared [pageDecoders]*resolver
+	large := q.agg == nil && n > largePageRows
+	if large {
+		workers = min(workers, len(shared))
+		for i := range workers {
+			shared[i] = pageDecoderPool.Get()
+		}
+		defer func() {
+			for _, r := range shared[:workers] {
+				pageDecoderPool.Put(r)
+			}
+		}()
+	} else {
+		s.rs = fit(s.rs, workers)
+	}
+	decoder := func(slot int) *resolver {
+		if large {
+			return shared[slot]
+		}
+		return &s.rs[slot]
+	}
+	s.vals = fit(s.vals, n)
+	picks, starts, vals := s.picks, s.starts, s.vals
 	defer func() {
 		// The values point into the buffers, which serve the next query.
 		clear(vals)
@@ -143,11 +173,12 @@ func resolve(snap *colstore.Snapshot, q *query, located []*sexpr, cols []colVec,
 			continue
 		}
 		picks, starts = picks[:0], starts[:0]
-		for i := range rs {
-			for j := range rs[i].bufs {
-				rs[i].bufs[j] = rs[i].bufs[j][:0]
+		for i := range workers {
+			r := decoder(i)
+			for j := range r.bufs {
+				r.bufs[j] = r.bufs[j][:0]
 			}
-			rs[i].cur = 0
+			r.cur = 0
 		}
 		for r := 0; r < n; r++ {
 			if v := cols[c].value(r); v.Kind == vec.KindInt {
@@ -163,8 +194,8 @@ func resolve(snap *colstore.Snapshot, q *query, located []*sexpr, cols []colVec,
 		starts = append(starts, len(picks))
 		clear(vals)
 		var failed atomic.Pointer[error]
-		err := forEach(len(starts)-1, len(rs), func(slot, i int) {
-			if err := rs[slot].read(parts, q, e, picks[starts[i]:starts[i+1]], vals); err != nil {
+		err := forEach(len(starts)-1, workers, func(slot, i int) {
+			if err := decoder(slot).read(parts, q, e, picks[starts[i]:starts[i+1]], vals); err != nil {
 				failed.CompareAndSwap(nil, &err)
 			}
 		})
