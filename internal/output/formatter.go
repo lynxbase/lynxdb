@@ -30,10 +30,11 @@ const (
 	FormatTSV      Format = "tsv"
 	FormatRaw      Format = "raw"
 	FormatMarkdown Format = "markdown"
+	FormatParquet  Format = "parquet"
 )
 
 // Formats lists every output format.
-var Formats = []Format{FormatAuto, FormatJSON, FormatNDJSON, FormatTable, FormatMarkdown, FormatCSV, FormatTSV, FormatRaw}
+var Formats = []Format{FormatAuto, FormatJSON, FormatNDJSON, FormatTable, FormatMarkdown, FormatCSV, FormatTSV, FormatRaw, FormatParquet}
 
 // ParseFormat returns the output format named s, matched regardless of
 // case; an empty s is auto.
@@ -78,6 +79,9 @@ func isTTY(f *os.File) bool {
 func DetectFormatWithOptions(format Format, rows []map[string]interface{}, opts HumanTableOptions) Formatter {
 	t := opts.Theme
 	format = normalizeFormat(format)
+	if format == FormatParquet {
+		return &ParquetFormatter{}
+	}
 
 	// Detect glimpse output (has __glimpse_result column).
 	if isGlimpseResult(rows) {
