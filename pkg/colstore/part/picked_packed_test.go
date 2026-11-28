@@ -39,7 +39,7 @@ func packedPageColumn(t testing.TB) (*Block, *ColumnRef) {
 	if !ok || ref.enc != encFlat {
 		t.Fatal("expected a flat string column")
 	}
-	if _, _, _, ok := packedBody(b.data[ref.off:ref.off+ref.length], true); !ok {
+	if _, _, _, _, ok := packedBody(b.data[ref.off:ref.off+ref.length], true); !ok {
 		t.Fatal("expected packed identifiers")
 	}
 	return b, ref

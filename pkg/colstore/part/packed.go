@@ -357,7 +357,47 @@ func (r *packedReader) open(src []byte, rawLen int, s *packScratch) error {
 
 // decodePackedRows uses the bit offset of each selected identifier to
 // avoid spelling the other identifiers in its column.
-func (b *Block) decodePackedRows(ref *ColumnRef, rows []uint32, dst *vec.Column, body []byte, rawLen, stride int) error {
+// pickedDictionaryRows unpacks only the entries named by the selected row codes.
+// Both halves of the column are checksummed before any value is returned.
+func (b *Block) pickedDictionaryRows(ref *ColumnRef, rows []uint32, dst *vec.Column) (bool, error) {
+	whole := b.data[ref.off : ref.off+ref.length]
+	dict := whole[:ref.head]
+	if ref.flags&flagSparse != 0 {
+		if len(dict) == 0 {
+			return false, ErrCorrupt
+		}
+		var ok bool
+		if dict, _, ok = skipBlob(dict[1:]); !ok {
+			return false, ErrCorrupt
+		}
+	}
+	size, n := binary.Uvarint(dict)
+	if n <= 0 || size < 2 || size > maxDictSize {
+		return false, ErrCorrupt
+	}
+	body, rest, rawLen, stride, ok := packedBody(dict[n:], false)
+	if !ok {
+		return false, nil
+	}
+	if ref.flags&flagCounts != 0 {
+		rest, ok = skipCounts(rest, int(size))
+	}
+	codeData := whole[ref.head:]
+	if !ok || len(rest) != 0 || len(codeData) == 0 || !b.checked(ref, whole) {
+		return false, ErrCorrupt
+	}
+	width := uint(bits.Len64(size - 1))
+	if codeData[0] > codesRuns || codeData[0] == codesPacked && len(codeData)-1 != packedSize(ref.Count, width) {
+		return false, ErrCorrupt
+	}
+	b.d.codes16 = grow(b.d.codes16, ref.Count)
+	if !readCodes(b.d.codes16, codeData[1:], codeData[0], width, int(size), unpack16) {
+		return false, ErrCorrupt
+	}
+	return true, b.decodePackedRows(ref, rows, dst, body, rawLen, stride, int(size), b.d.codes16)
+}
+
+func (b *Block) decodePackedRows(ref *ColumnRef, rows []uint32, dst *vec.Column, body []byte, rawLen, stride, entries int, codes []uint16) error {
 	if err := b.DecodePresence(ref, dst); err != nil {
 		return err
 	}
@@ -367,10 +407,13 @@ func (b *Block) decodePackedRows(ref *ColumnRef, rows []uint32, dst *vec.Column,
 	if err := r.open(body, rawLen, scratch); err != nil {
 		return err
 	}
-	if r.count != ref.Count || r.stride != stride {
+	if r.count != entries || r.stride != stride {
 		return ErrCorrupt
 	}
 	b.selectedStrings(rows, dst, func(data []byte, i int) []byte {
+		if codes != nil {
+			i = int(codes[i])
+		}
 		off := len(data)
 		data = slices.Grow(data, stride)[:off+stride]
 		r.put(data[off:], i, i+1)

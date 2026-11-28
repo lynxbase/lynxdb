@@ -271,10 +271,14 @@ func (b *Block) DecodeRows(ref *ColumnRef, rows []uint32, dst *vec.Column) error
 		switch ref.enc {
 		case encTimed:
 			return b.decodeTimedRows(ref, rows, dst)
+		case encDict:
+			if used, err := b.pickedDictionaryRows(ref, rows, dst); used || err != nil {
+				return err
+			}
 		case encFlat:
-			body, rawLen, stride, ok := packedBody(b.data[ref.off:ref.off+ref.length], ref.flags&flagSparse != 0)
+			body, _, rawLen, stride, ok := packedBody(b.data[ref.off:ref.off+ref.length], ref.flags&flagSparse != 0)
 			if ok {
-				return b.decodePackedRows(ref, rows, dst, body, rawLen, stride)
+				return b.decodePackedRows(ref, rows, dst, body, rawLen, stride, ref.Count, nil)
 			}
 		}
 	}
