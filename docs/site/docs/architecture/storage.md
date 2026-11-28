@@ -122,7 +122,7 @@ The store attempts to flush outstanding writes at graceful shutdown. A process k
 
 ## Parts
 
-The part format uses the `LXPT` magic and version 16. A part that may hold part dictionaries is version 17. The reader opens both and refuses any other version. An index writes version 17 when it was created with [`part_dictionary`](../configuration/storage.md#part-dictionary), and version 16 otherwise. A file puts chunks for consecutive blocks in order, with token-filter pages interleaved by group. The column directories are stored after the data, followed by the footer and trailer. In version 17, the part dictionaries lie before the directories and the footer ends with their locations.
+The part format uses the `LXPT` magic and version 16. A part that may hold part dictionaries is version 17. The reader opens both and refuses any other version. An index writes version 17 when it was created with [`part_dictionary`](../configuration/storage.md#part-dictionary), and version 16 otherwise. A file puts chunks for consecutive blocks in order, with token-filter pages interleaved by group. The column directories are stored after the data, followed by the footer and trailer. In version 17, the part dictionaries lie before the directories and the footer records their locations.
 
 ```text
 [header]
@@ -147,6 +147,10 @@ A column directory entry identifies a path and kind, gives the number of present
 | Presence only | Row presence for a type with no payload, such as JSON null |
 
 Sparse chunks use a bitmap, a list of present rows or a list of holes. String and variant payloads can use Zstandard, LZ4 or uncompressed bytes. Some fixed-width strings use a packed alphabet. The writer chooses among available encodings based on the data and codec options. Timed strings can encode differences from the row timestamp or another column whose values provide a reference. The encoding keeps enough information to reconstruct the original strings, including exceptions. A reader may need to follow those column references within the block.
+
+In large flat text columns of keyed blocks, the writer can append row positions for frequently occurring tokens. The postings occupy at most one twenty-fourth of the encoded column bytes. A newest-first word search intersects them with rows in the time window, then verifies the remaining strings. The reader checks the postings against the column checksum before using them. Existing parts without postings use the same matcher on the original column. Newly encoded blocks can gain postings when data is flushed or rewritten.
+
+A compacted keyed part of at least 64 MiB can store the fields of its 256 newest rows together after the column directories. An unfiltered newest-first page that fits in this block can scan it together with the other parts in the snapshot. Each primary block with rows contributes a known match at its maximum time. Once enough such matches exist, parts ending strictly earlier can be skipped. A filtered query can read the full fields for a matching row from the smaller block after the primary time scan selects its position. Ties use the original row positions. The extra block and its footer entries together occupy at most one byte per 1,024 bytes of the original part. Older parts and rows outside this selection read their fields from the primary columns.
 
 Dictionaries and their row codes have separate checksums. A reader can load and verify the dictionary alone when a query only needs its distinct values or per-value counts.
 

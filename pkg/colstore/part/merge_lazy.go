@@ -29,7 +29,7 @@ func (c *mergeCursor) openLazy(j int) (bool, error) {
 		return false, nil
 	}
 	chunk := c.blk.data[ref.off : ref.off+ref.length]
-	body, rawLen, stride, ok := packedBody(chunk, ref.flags&flagSparse != 0)
+	body, _, rawLen, stride, ok := packedBody(chunk, ref.flags&flagSparse != 0)
 	if !ok {
 		return false, nil
 	}
@@ -57,33 +57,34 @@ func (c *mergeCursor) openLazy(j int) (bool, error) {
 // packedBody returns the packed section of a flat chunk of strings of one
 // length, its size once unpacked and that length, and false for a chunk of
 // any other strings.
-func packedBody(chunk []byte, sparse bool) (body []byte, rawLen, stride int, ok bool) {
+func packedBody(chunk []byte, sparse bool) (body, rest []byte, rawLen, stride int, ok bool) {
 	if sparse {
 		if len(chunk) == 0 {
-			return nil, 0, 0, false
+			return nil, nil, 0, 0, false
 		}
 		if chunk, _, ok = skipBlob(chunk[1:]); !ok {
-			return nil, 0, 0, false
+			return nil, nil, 0, 0, false
 		}
 	}
 	// The lengths of the values, one for them all.
 	if len(chunk) == 0 || chunk[0] != intConst {
-		return nil, 0, 0, false
+		return nil, nil, 0, 0, false
 	}
 	length, n := binary.Uvarint(chunk[1:])
 	if n <= 0 {
-		return nil, 0, 0, false
+		return nil, nil, 0, 0, false
 	}
 	chunk = chunk[1+n:]
 	head, n := binary.Uvarint(chunk)
 	if n <= 0 || head&3 != blobPacked {
-		return nil, 0, 0, false
+		return nil, nil, 0, 0, false
 	}
 	size := head >> 2
 	raw, m := binary.Uvarint(chunk[n:])
 	if m <= 0 || size > uint64(len(chunk)-n-m) || raw > maxSectionSize {
-		return nil, 0, 0, false
+		return nil, nil, 0, 0, false
 	}
 
-	return chunk[n+m : n+m+int(size)], int(raw), int(unzigzag(length)), true
+	end := n + m + int(size)
+	return chunk[n+m : end], chunk[end:], int(raw), int(unzigzag(length)), true
 }

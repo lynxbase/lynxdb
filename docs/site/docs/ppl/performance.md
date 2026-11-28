@@ -21,8 +21,18 @@ columnar executor takes.
 | free-text words and quoted phrases (`error`, `"connection refused"`) | blocks whose token filters rule the words out are not read; a word of digits and a single-word prefix (`conn*`) are checked on every row |
 | a field equal to a string (`level=ERROR`, `where host = 'web-01'`) | blocks whose token filter for that field rules the string out are not read |
 | the columns the plan uses | only those columns are decoded |
-| `head N` over a scan, `fields`, `eval` or `rename` | the scan stops after N rows |
+| `head N` on an event search | the scan keeps the newest N matches and skips blocks whose time bounds place every row before the current cutoff |
 | `sort ... \| head N` | a top-N keeps only N rows instead of sorting all of them |
+
+For example, `source=web level=ERROR | head 20` returns the 20 newest errors.
+Blocks whose time ranges overlap the twentieth error can still contain a newer
+match or one with the same timestamp. The scan checks them before returning
+the result. With an API page of 20, it also looks for a twenty-first match to
+set `has_more`. See [REST pagination](../api/query.md#limits-and-pagination).
+
+A query such as `source=web | stats count() as n by path | sort - n | head 10`
+counts every matching event before ranking the paths. Its final limit reduces
+the number of groups retained for the sort.
 
 When the columnar executor opens a block, it first settles the filter from
 the block's column directory where it can: constant columns, the bounds of

@@ -49,6 +49,8 @@ type Options struct {
 	// rows leaves every operator above the scans to the row operators, for
 	// the tests that require both ways of running a plan to agree.
 	rows bool
+	// pageRows is the visible prefix of a bounded event result.
+	pageRows int
 }
 
 // Result is the rows of a query. Maps gives them as maps and AppendJSON as
@@ -63,9 +65,11 @@ type Result struct {
 	// error, such as a field that none of the indexes it reads holds.
 	Warnings []string
 
-	rows   []map[string]event.Value
-	table  *exec.Result
-	schema ir.Schema
+	total   int
+	partial bool
+	rows    []map[string]event.Value
+	table   *exec.Result
+	schema  ir.Schema
 }
 
 // pushedSource starts the name of the source that stands for a part of a
@@ -102,6 +106,14 @@ func Run(ctx context.Context, plan *ir.Plan, tables Tables, opts Options) (*Resu
 		out.table, out.schema, out.Columnar = r.ran[scan.Sources[0].Name].table, plan.Root.Schema(), true
 
 		return out, nil
+	}
+	// A row sort breaks ties by input position. Read its source in snapshot
+	// order when the sort could not run in the columnar executor.
+	for at := root; len(at.Inputs()) == 1; at = at.Inputs()[0] {
+		switch at.(type) {
+		case *ir.Sort, *ir.TopN:
+			r.opts.Workers = 1
+		}
 	}
 	iter, err := physical.Build(&ir.Plan{Root: root}, physical.Options{
 		Source:    r.source,
@@ -230,7 +242,11 @@ func (r *run) columnar(n ir.Node, root bool) (*pushed, error) {
 
 		return &pushed{plan: plan, snap: snap, schema: n.Schema()}, nil
 	}
-	res, err := exec.Run(r.ctx, snap, plan, exec.Options{Workers: r.opts.Workers})
+	opts := exec.Options{Workers: r.opts.Workers}
+	if root {
+		opts.PageRows = r.opts.pageRows
+	}
+	res, err := exec.Run(r.ctx, snap, plan, opts)
 	switch {
 	case errors.Is(err, exec.ErrUnsupported):
 		return nil, nil

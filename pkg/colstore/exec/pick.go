@@ -33,14 +33,15 @@ type resolver struct {
 	rows []uint32
 }
 
-// decode reads the column of ref for the rows of picks into r.col: the
-// strings of those rows alone where the block stores codes of a part
-// dictionary, whose strings lie all over it, and the whole column
-// otherwise.
-func (r *resolver) decode(ref *part.ColumnRef, picks []placed) error {
-	if !ref.Shared() {
-		return r.b.Decode(ref, &r.col)
+func (r *resolver) resetBytes() {
+	for j := range r.bufs {
+		r.bufs[j] = r.bufs[j][:0]
 	}
+	r.cur = 0
+}
+
+// decode reads the column values at the rows that survived selection.
+func (r *resolver) decode(ref *part.ColumnRef, picks []placed) error {
 	r.rows = r.rows[:0]
 	for _, pk := range picks {
 		r.rows = append(r.rows, uint32(pk.loc&0xFFFF))
@@ -76,6 +77,14 @@ type resolveScratch struct {
 }
 
 var resolvePool mem.Pool[resolveScratch]
+var pageDecoderPool mem.Pool[resolver]
+
+// A decoder can keep whole integer streams and dictionary buffers for a
+// single selected value. Share decoders across projected pages as needed.
+const (
+	largePageRows = 256
+	pageDecoders  = 8
+)
 
 // read stores in vals the values that column e holds in the rows of picks,
 // all of which are in one block.
@@ -134,11 +143,50 @@ func resolve(snap *colstore.Snapshot, q *query, located []*sexpr, cols []colVec,
 	if located == nil || n == 0 {
 		return nil
 	}
+	if q.byTime < 0 && n <= largePageRows && workers >= 12 && len(located) > 1 {
+		var fields []int
+		for i, e := range located {
+			if e != nil {
+				fields = append(fields, i)
+			}
+		}
+		if len(fields) > 1 && workers/len(fields) >= 6 {
+			// A small page may occupy fewer blocks than there are workers.
+			// Decode independent fields together within the scan's worker budget.
+			perField := workers / len(fields)
+			var failure atomic.Pointer[error]
+			err := forEach(len(fields), workers, func(_, i int) {
+				c := fields[i]
+				if err := resolveColumns(snap, q, located[c:c+1], cols[c:c+1], n, perField); err != nil {
+					failure.CompareAndSwap(nil, &err)
+				}
+			})
+			if e := failure.Load(); e != nil {
+				return *e
+			}
+			return err
+		}
+	}
+	return resolveColumns(snap, q, located, cols, n, workers)
+}
+
+func resolveColumns(snap *colstore.Snapshot, q *query, located []*sexpr, cols []colVec, n, workers int) error {
 	parts := snap.Parts()
 	s := resolvePool.Get()
 	defer resolvePool.Put(s)
-	s.rs, s.vals = fit(s.rs, max(workers, 1)), fit(s.vals, n)
-	rs, picks, starts, vals := s.rs, s.picks, s.starts, s.vals
+	workers = max(workers, 1)
+	var shared [pageDecoders]*resolver
+	pooled := q.agg == nil && (n > largePageRows || q.byTime < 0)
+	if pooled {
+		workers = min(workers, len(shared))
+		defer func() {
+			for _, r := range shared[:workers] {
+				pageDecoderPool.Put(r)
+			}
+		}()
+	}
+	s.vals = fit(s.vals, n)
+	picks, starts, vals := s.picks, s.starts, s.vals
 	defer func() {
 		// The values point into the buffers, which serve the next query.
 		clear(vals)
@@ -149,12 +197,6 @@ func resolve(snap *colstore.Snapshot, q *query, located []*sexpr, cols []colVec,
 			continue
 		}
 		picks, starts = picks[:0], starts[:0]
-		for i := range rs {
-			for j := range rs[i].bufs {
-				rs[i].bufs[j] = rs[i].bufs[j][:0]
-			}
-			rs[i].cur = 0
-		}
 		for r := 0; r < n; r++ {
 			if v := cols[c].value(r); v.Kind == vec.KindInt {
 				picks = append(picks, placed{v.Int, int32(r)})
@@ -167,10 +209,36 @@ func resolve(snap *colstore.Snapshot, q *query, located []*sexpr, cols []colVec,
 			}
 		}
 		starts = append(starts, len(picks))
+		slots := min(workers, len(starts)-1)
+		// Up to two blocks can reuse this column's scratch without passing
+		// decoders between workers. Larger selections share the decoders.
+		separate := pooled && (n > largePageRows || slots > 2)
+		if separate {
+			for _, r := range shared[:slots] {
+				if r != nil {
+					r.resetBytes()
+				}
+			}
+		} else {
+			s.rs = fit(s.rs, slots)
+			for i := range s.rs {
+				s.rs[i].resetBytes()
+			}
+		}
 		clear(vals)
 		var failed atomic.Pointer[error]
-		err := forEach(len(starts)-1, len(rs), func(slot, i int) {
-			if err := rs[slot].read(parts, q, e, picks[starts[i]:starts[i+1]], vals); err != nil {
+		err := forEach(len(starts)-1, slots, func(slot, i int) {
+			var r *resolver
+			if separate {
+				if shared[slot] == nil {
+					shared[slot] = pageDecoderPool.Get()
+					shared[slot].resetBytes()
+				}
+				r = shared[slot]
+			} else {
+				r = &s.rs[slot]
+			}
+			if err := r.read(parts, q, e, picks[starts[i]:starts[i+1]], vals); err != nil {
 				failed.CompareAndSwap(nil, &err)
 			}
 		})
@@ -234,6 +302,12 @@ func (x *execution) finish(snap *colstore.Snapshot, sinks []*sink) ([]Column, in
 	q := x.q
 	if !q.early {
 		out, n := gather(q, sinks)
+		if x.pageRows > 0 && n > x.pageRows {
+			n, x.hasMore = x.pageRows, true
+			for i := range out {
+				out[i].truncate(n)
+			}
+		}
 		if err := resolve(snap, q, q.final, out, n, len(x.workers)); err != nil {
 			return nil, 0, err
 		}
@@ -294,7 +368,7 @@ func (x *execution) shown(snap *colstore.Snapshot, out []colVec, n int) ([]Colum
 	}
 	shown := make([]Column, 0, len(out))
 	for c, name := range names {
-		if slices.Contains(q.hide, name) {
+		if name == placeName || slices.Contains(q.hide, name) {
 			continue
 		}
 		col := out[c].column(name)

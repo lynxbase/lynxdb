@@ -54,7 +54,7 @@ func TestManifestRewriteNamesThePartsTheLogNamed(t *testing.T) {
 		if err := errors.Join(oldErr, nextErr, beforeErr, afterErr); err != nil {
 			msg := err.Error()
 			wrong.CompareAndSwap(nil, &msg)
-		} else if !maps.Equal(before, after) {
+		} else if !maps.EqualFunc(before, after, func(a, b manifestPart) bool { return a.PartMeta == b.PartMeta }) {
 			msg := fmt.Sprintf("a rewrite names %d parts, the log it replaces %d", len(after), len(before))
 			wrong.CompareAndSwap(nil, &msg)
 		}

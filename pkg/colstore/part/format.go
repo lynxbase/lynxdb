@@ -14,13 +14,15 @@ import (
 //	dicts    the dictionaries of the string columns that blocks store as
 //	         codes of them
 //	dirs     the column directory of every block
+//	recent   optional block holding fields of recent rows from a keyed part
 //	footer   path names, sort key, block index, filters, filter groups,
 //	         first keys, totals, the rows of the values of counted paths,
-//	         the rows of every block by bucket of time, the dictionaries
+//	         the rows of every block by bucket of time, the dictionaries,
+//	         and the source positions of rows in an optional recent block
 //	trailer  footer offset, footer length, footer checksum, version, magic
 //
 // A part whose writer may give it no dictionary is of plainVersion: it has
-// none, its footer ends before them and no block of it stores codes of one.
+// none, its footer omits them and no block of it stores codes of one.
 //
 // A token's probe reads one cell of a filter, and which n-th of the filter
 // holds it depends on the token alone when n divides the filter's cells. A
@@ -111,6 +113,8 @@ const (
 	// flagCounts marks a dictionary column that holds, after its entries,
 	// the number of rows of each.
 	flagCounts = 2
+	// flagWordRows marks a flat text column with token postings after its values.
+	flagWordRows = 4
 )
 
 // maxCounted is the most entries of a dictionary whose rows are counted.

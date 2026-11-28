@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 
@@ -19,6 +20,9 @@ import (
 type Options struct {
 	// Workers is the number of goroutines; zero means one per CPU.
 	Workers int
+	// PageRows is the visible prefix when the final event sort requests one
+	// more row to establish whether the page continues.
+	PageRows int
 	// Forgetful makes the query open every block that its filter admits,
 	// whatever earlier queries with the same filter found there, and leave
 	// nothing for later ones to go by.
@@ -63,10 +67,12 @@ func (s *sharedGroups) release() {
 
 // execution is one run of a query.
 type execution struct {
-	q       *query
-	workers []*worker
-	mergers []merger
-	shared  *sharedGroups
+	pageRows int
+	hasMore  bool
+	q        *query
+	workers  []*worker
+	mergers  []merger
+	shared   *sharedGroups
 	// parts are the partitions that the groups of a hashed aggregation are
 	// merged into, 1<<partBits of them, made when a worker first has groups
 	// for one.
@@ -219,6 +225,18 @@ func Run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options) 
 		n = max(1, min(cpus, 2*cpus/int(running.Add(1))))
 		defer running.Add(-1)
 	}
+	var recentSkipped int64
+	if q.byTime < 0 && q.filter == nil && len(q.order) == 2 && q.opts.MinTime == 0 && q.opts.MaxTime == 0 &&
+		q.rowExprs[q.timeCol].kind == vec.KindInt && !slices.ContainsFunc(q.rowExprs, func(e *sexpr) bool { return e.op != OpColumn && e.op != opPlace }) {
+		view, skipped, err := snap.Recent(ctx, q.limit)
+		if err != nil {
+			return nil, err
+		}
+		if view != nil {
+			defer view.Release()
+			snap, recentSkipped = view, skipped
+		}
+	}
 	var ords map[*part.Part]int
 	if q.located != nil || q.places {
 		ords = map[*part.Part]int{}
@@ -254,7 +272,12 @@ func Run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options) 
 	scan.Ramp = q.agg == nil && q.limit > 0 && len(q.order) == 0
 	scan.Kept = x.kept
 	if q.byTime != 0 {
-		x.first = newFirstTimes(q.limit, q.byTime < 0)
+		rank := q.limit
+		if opts.PageRows > 0 && opts.PageRows == q.limit-1 {
+			rank, x.pageRows = opts.PageRows, opts.PageRows
+		}
+		x.first = newFirstTimes(rank, q.byTime < 0)
+		x.first.waitExtra = x.pageRows > 0
 		scan.ByTime, scan.Bound = q.byTime, &x.first.bound
 	}
 	if q.least != nil {
@@ -285,15 +308,16 @@ func Run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options) 
 			sinks = append(sinks, &w.sink)
 		}
 	}
-	res := &Result{}
+	res := &Result{MatchedAll: recentSkipped == 0 && stats.Limited == 0 && err == nil}
 	if res.Columns, res.Rows, err = x.finish(snap, sinks); err != nil {
 		return nil, err
 	}
+	res.HasMore = x.hasMore || x.pageRows > 0 && !x.first.waitExtra
 	res.Stats = Stats{
 		Blocks:         stats.Blocks,
 		SkippedByKey:   stats.SkippedByKey,
 		SkippedByToken: stats.SkippedByToken,
-		SkippedByTime:  stats.SkippedByTime,
+		SkippedByTime:  stats.SkippedByTime + recentSkipped,
 		SkippedAsEmpty: stats.SkippedAsEmpty,
 		HeldBytes:      x.held(),
 		HashedFor:      hashedFor,
@@ -302,6 +326,7 @@ func Run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options) 
 		res.Stats.CountedByIndex = counted.blocks
 	}
 	for _, w := range active {
+		res.MatchedAll = res.MatchedAll && !w.partialCount
 		res.Stats.SkippedByStats += w.undecoded
 		res.Stats.ColumnsSearched += w.searched
 		res.Stats.ColumnsSkippedByToken += w.unsearched
@@ -411,14 +436,18 @@ func (x *execution) block(n int, p *part.Part, b *part.Block) error {
 	}
 	count, idx := w.rows, []uint32(nil)
 	if q.filter != nil {
-		// Columns are asked for only when the column directory leaves the
-		// filter undecided.
-		if w.decide(q.filter) == some {
-			b.Ahead(w.ahead[:w.filtered])
-		}
-		v, err := w.eval(q.filter, 0)
+		v, floor, err := w.evalBlock()
 		if err != nil {
 			return err
+		}
+		if floor != math.MinInt64 {
+			w.partialCount = true
+			if v == none {
+				if x.condition != "" {
+					p.Misses(x.condition).SetLatest(b.Index(), floor-1)
+				}
+				return nil
+			}
 		}
 		switch s := &w.sels[0]; {
 		case v == none:
@@ -456,6 +485,11 @@ func (x *execution) block(n int, p *part.Part, b *part.Block) error {
 			return nil
 		case w.rows:
 			idx = nil
+		default:
+			// A moving cutoff can exclude older matches from this visit.
+			if w.pageMisses != nil && floor == math.MinInt64 {
+				w.pageMisses.RememberRows(b.Index(), idx)
+			}
 		}
 	}
 	w.blocks++

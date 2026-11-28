@@ -183,6 +183,7 @@ const (
 
 // writerBuffers holds what a writer reuses from block to block.
 type writerBuffers struct {
+	wordRows  wordRowBuilder
 	block     []byte
 	stats     []byte
 	ents      []dirEntry
@@ -254,7 +255,7 @@ var writerPool = mem.Pool[writerBuffers]{Reset: func(b *writerBuffers) bool {
 	b.dictw.w, b.dictw.l = nil, nil
 
 	return cap(b.block)+cap(b.e.tmp)+cap(b.e.zbuf)+cap(b.dictBytes)+cap(b.filterData)+cap(b.pages)+8*cap(b.tokenKeys)+
-		cap(b.dictw.pending)+cap(b.dictw.otherData) <= maxWriterBytes
+		cap(b.dictw.pending)+cap(b.dictw.otherData)+b.wordRows.retained() <= maxWriterBytes
 }}
 
 // errClosed reports a write to a writer after Close.
@@ -838,6 +839,9 @@ func (w *Writer) encodeColumn(c *shred.Column, rows int) {
 		size := 0
 		if sp := w.sharedPlan(c.Path); sp == nil || c.Kind != vec.KindString || !w.encodeShared(&ent, c, sp) {
 			w.encodeBytes(&ent, c)
+			if ent.enc == encFlat && w.wordRows.used > 0 {
+				w.block = w.wordRows.appendTo(w.block, start, &ent)
+			}
 		} else {
 			// A false answer of the filter costs the strings of the
 			// column, which lie all over the dictionary of the part, not
@@ -991,6 +995,7 @@ func (w *Writer) tokenize(kind vec.Kind, val []byte) {
 }
 
 func (w *Writer) encodeBytes(ent *dirEntry, c *shred.Column) {
+	w.wordRows.used = 0
 	distinct, ok := w.dict.build(c, false)
 	if ok && distinct == 1 {
 		ent.enc = encConst
@@ -1058,8 +1063,14 @@ func (w *Writer) encodeBytes(ent *dirEntry, c *shred.Column) {
 	}
 	w.sumEach(ent.pathID, c)
 	ent.enc = encFlat
+	if !w.dry && !w.opts.NoTokenFilter && len(w.opts.SortKey) > 0 && c.Kind == vec.KindString && stride <= 0 && len(c.Data) >= 256<<10 {
+		w.wordRows.sample(c)
+	}
 	for i := 0; i < c.Count; i++ {
 		w.tokenize(c.Kind, c.Bytes(i))
+		if w.wordRows.used != 0 {
+			w.wordRows.add(c.Row(i), w.hashes)
+		}
 	}
 	if !lone {
 		stride = 0

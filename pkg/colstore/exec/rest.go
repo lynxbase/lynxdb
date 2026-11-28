@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore"
+	"github.com/lynxbase/lynxdb/pkg/colstore/part"
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
 
@@ -177,10 +178,38 @@ func rest(snap *colstore.Snapshot, q *query, at *colVec, n, workers int) ([]stri
 	}
 	parts := snap.Parts()
 	picks := make([]placed, 0, n)
+	var recent map[*part.Part]int
+	var parents []*part.Part
 	for r := 0; r < n; r++ {
 		if v := at.value(r); v.Kind == vec.KindInt {
-			picks = append(picks, placed{v.Int, int32(r)})
+			loc := v.Int
+			// The upper 19 bits of a nonnegative location address its part.
+			if q.byTime < 0 && len(parts)+len(parents) < 1<<19 {
+				parent := parts[loc>>44].Part
+				if row, ok := parent.RecentPosition(uint64(loc) & (1<<44 - 1)); ok {
+					if recent == nil {
+						recent = make(map[*part.Part]int)
+					}
+					i, found := recent[parent]
+					if !found {
+						i = len(parts) + len(parents)
+						recent[parent] = i
+						parents = append(parents, parent)
+						parent.AheadRecent()
+					}
+					loc = int64(i)<<44 | int64(row)
+				}
+			}
+			picks = append(picks, placed{loc, int32(r)})
 		}
+	}
+	parts = slices.Grow(parts[:len(parts):len(parts)], len(parents))
+	for _, parent := range parents {
+		small, err := parent.RecentBlock()
+		if err != nil {
+			return nil, nil, err
+		}
+		parts = append(parts, colstore.NewHandle(small, nil))
 	}
 	if len(picks) == 0 {
 		return nil, nil, nil

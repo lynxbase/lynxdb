@@ -347,6 +347,9 @@ func walkChunk(c *ColumnUsage, kind vec.Kind, enc, flags uint8, count int, chunk
 	case enc == encFlat:
 		s.ints("lengths", count, 0)
 		s.blob("values", count, 0)
+		if s.ok && flags&flagWordRows != 0 {
+			s.take("word.rows", len(s.src), count, 0)
+		}
 	case enc == encTimed:
 		s.timed(count)
 	case enc == encShared:

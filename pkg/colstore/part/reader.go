@@ -18,7 +18,8 @@ import (
 // Part is an opened, immutable part that reads only the bytes it was opened
 // on, which must stay valid and unchanged while it is in use.
 type Part struct {
-	data []byte
+	recent *recentFields
+	data   []byte
 	// blocks holds the bytes of data; the column chunks are read from it.
 	blocks []byte
 	paths  []string
@@ -50,7 +51,7 @@ type Part struct {
 	// that is set once the kernel was asked for the bytes ahead of a read,
 	// until the pages of the part are let go of. soundHead and advisedHead
 	// are the same for the dictionary of a dictionary column, which is read
-	// without its codes.
+	// without its codes, or the posting lists of a flat text column.
 	sound, soundHead     []atomic.Uint64
 	advised, advisedHead []atomic.Uint64
 	dirMu                sync.Mutex
@@ -274,7 +275,7 @@ func Open(data []byte) (*Part, error) {
 	p.MinTime = unzigzag(r.uvarint())
 	p.MaxTime = unzigzag(r.uvarint())
 	if r.bad || len(p.paths) == 0 || p.paths[0] != TimePath || !p.readCounts(&r) || !p.readTimeCounts(&r) ||
-		(version == formatVersion && !p.readDictionaries(&r, dirsOff)) {
+		(version == formatVersion && !p.readDictionaries(&r, dirsOff)) || !p.readRecent(&r, dirsOff+dirsLen, off) {
 		return nil, ErrCorrupt
 	}
 	// The filters of a group's blocks fill every stripe, those of one
@@ -897,6 +898,9 @@ func (p *Part) MayContainTokensIn(i int, pathID uint32, kind vec.Kind, hashes []
 // pages again, and every read check what it reads again, after the pages
 // of the part were let go of.
 func (p *Part) ForgetReadAhead() {
+	if p.recent != nil {
+		p.recent.advised.Store(false)
+	}
 	for i := range p.groups {
 		for j := range p.groups[i].advised {
 			p.groups[i].advised[j].Store(0)
@@ -923,6 +927,11 @@ func (p *Part) ForgetReadAhead() {
 // change, and what a device returns for them later is checked by calling
 // this from time to time.
 func (p *Part) Recheck() {
+	if p.recent != nil {
+		if small := p.recent.part.Load(); small != nil {
+			small.Recheck()
+		}
+	}
 	for i := range p.sound {
 		p.sound[i].Store(0)
 		p.soundHead[i].Store(0)
