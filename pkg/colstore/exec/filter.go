@@ -548,6 +548,13 @@ func (w *worker) evalAnd(p *pred, depth int, have bool) (verdict, error) {
 // rows near the bound. floor is set only if older matches went uncounted.
 func (w *worker) evalBlock() (v verdict, floor int64, err error) {
 	p := w.q.filter
+	if w.pageMisses != nil {
+		if rows := w.pageMisses.MatchingRows(w.b.Index()); len(rows) != 0 {
+			s := &w.sels[0]
+			s.list, s.listed = append(s.list[:0], rows...), true
+			return some, math.MinInt64, nil
+		}
+	}
 	if w.decide(p) == some {
 		if w.q.byTime < 0 && w.x.first != nil && (p.kind == predAnd || p.kind == predStr && p.op == OpMatch) {
 			if w.shared == nil {

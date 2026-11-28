@@ -102,9 +102,10 @@ type worker struct {
 	x     *execution
 	arena *mem.Arena
 
-	p    *part.Part
-	b    *part.Block
-	rows int
+	pageMisses *part.Misses
+	p          *part.Part
+	b          *part.Block
+	rows       int
 	// shared, when set, is the block of a range scan that columns come from
 	// instead of b: its rows from from on, or all of them when whole is set.
 	shared *colstore.SharedBlock
@@ -274,6 +275,9 @@ func (w *worker) held() int {
 func (w *worker) open(p *part.Part, b *part.Block) {
 	if p != w.p {
 		w.p = p
+		if w.x.condition != "" && w.q.byTime < 0 && len(w.q.opts.ColumnTokens) != 0 {
+			w.pageMisses = p.Misses(w.x.condition)
+		}
 		w.ahead, w.filtered = w.ahead[:0], 0
 		for i, name := range w.q.paths {
 			w.pathID[i], w.pathOK[i] = p.PathID(name)

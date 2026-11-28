@@ -474,6 +474,11 @@ func (x *execution) block(n int, p *part.Part, b *part.Block) error {
 			return nil
 		case w.rows:
 			idx = nil
+		default:
+			// A moving cutoff can exclude older matches from this visit.
+			if w.pageMisses != nil && floor == math.MinInt64 {
+				w.pageMisses.RememberRows(b.Index(), idx)
+			}
 		}
 	}
 	w.blocks++
