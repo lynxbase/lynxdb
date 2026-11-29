@@ -73,7 +73,7 @@ func TestMatchesReadTheColumnsThatMayHoldTheirTokens(t *testing.T) {
 		{"equality", exec.Eq(str("ref"), exec.Str(ref)), 1, 0, 0},
 		{"two named columns", exec.And(exec.Match(str("text"), tokenfilter.Word("needle")), exec.Match(str("ref"), tokenfilter.Word("thread"))), 1, 0, 0},
 		{"not any column", exec.Not(exec.MatchAny(tokenfilter.Word("needle"))), 6, 4, 20},
-		{"any column or named", exec.Or(exec.MatchAny(tokenfilter.Word("love")), exec.Match(str("ref"), tokenfilter.Word("needle"))), 6, -1, -1},
+		{"any column or named", exec.Or(exec.MatchAny(tokenfilter.Word("love")), exec.Match(str("ref"), tokenfilter.Word("needle"))), 4, -1, -1},
 		{"any column and named", exec.And(exec.MatchAny(tokenfilter.Word("needle")), exec.Match(str("note"), tokenfilter.Word("love"))), 2, -1, -1},
 	}
 	for _, l := range []layout{

@@ -85,10 +85,11 @@ func TestKeyListsNarrowTheScanToTheRowsTheyHold(t *testing.T) {
 		{"a list on the first key path of values that do not occur", `kind in ('none', 'nothing')`, true},
 		{"a list on the last key path", created + ` and commit.collection = 'app.bsky.feed.like' and did in ('did:plc:none', 'did:plc:untimed')`, true},
 		{"one value in a list", created + ` and commit.collection in ('app.bsky.feed.repost')`, true},
-		// Lists that do not follow the equalities, or are not lists, leave
-		// the scan as the equalities make it.
+		// Lists that do not follow the equalities, or are not lists, narrow
+		// the scan only through the token filters of their values, which are
+		// not probed for values that most blocks hold.
 		{"a list after a gap", `kind = 'commit' and commit.collection in ('app.bsky.feed.post', 'app.bsky.feed.like')`, false},
-		{"a list beside another path", created + ` and (commit.collection = 'app.bsky.feed.post' or did = 'did:plc:untimed')`, false},
+		{"a list beside another path", created + ` and (commit.collection = 'app.bsky.feed.post' or did = 'did:plc:untimed')`, true},
 		{"values left out", created + ` and commit.collection not in ('app.bsky.feed.post', 'app.bsky.feed.like')`, false},
 	}
 	run := func(t *testing.T, plan exec.Node) *exec.Result {

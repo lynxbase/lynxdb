@@ -890,6 +890,56 @@ func conjunctTokens(c *Expr, dst []colstore.ColumnTokens) []colstore.ColumnToken
 	return append(dst, set)
 }
 
+// maxTestLeaves bounds the token sets of one alternative test that a scan
+// probes per block. A probe reads a cell of a filter page that the scan
+// reads anyway, well under a microsecond warm, so 64 cost less than one
+// decode of a column chunk even in a block that every set admits.
+const maxTestLeaves = 64
+
+// tokenTest returns the test of the token filters that every block holding
+// a row for which e is true passes, and whether e has one. An And needs its
+// arguments that have a test, an Or needs one of its arguments and has no
+// test when one of them has none, and a leaf is what conjunctTokens finds.
+// Anything else, negations, regular expressions without a literal,
+// prefixes and numbers among them, passes every block.
+func tokenTest(e *Expr) (colstore.TokenTest, bool) {
+	if e == nil {
+		return colstore.TokenTest{}, false
+	}
+	switch e.Op {
+	case OpAnd, OpOr:
+		t := colstore.TokenTest{Or: e.Op == OpOr}
+		for _, a := range e.Args {
+			at, ok := tokenTest(a)
+			switch {
+			case !ok && t.Or:
+				return colstore.TokenTest{}, false
+			case !ok:
+				continue
+			case len(at.Args) != 0 && at.Or == t.Or:
+				// An Or of Ors, or an And of Ands, is one test.
+				t.Args = append(t.Args, at.Args...)
+			default:
+				t.Args = append(t.Args, at)
+			}
+		}
+		switch len(t.Args) {
+		case 0:
+			return colstore.TokenTest{}, false
+		case 1:
+			return t.Args[0], true
+		}
+
+		return t, true
+	}
+	sets := conjunctTokens(e, nil)
+	if len(sets) == 0 {
+		return colstore.TokenTest{}, false
+	}
+
+	return colstore.TokenTest{Set: sets[0]}, true
+}
+
 // timeBound returns the row times that a comparison with a time allows.
 func timeBound(op Op, t int64) (lo, hi int64) {
 	var p pred
@@ -927,7 +977,8 @@ func timeRange(filter *Expr) (minT, maxT int64, only bool) {
 // string equalities on the leading sort key paths of the snapshot's ordered
 // parts, and a list of strings on the path after them, become a key filter,
 // string equalities and text matches contribute the tokens a column of a
-// block must hold, and comparisons of the row time bound it.
+// block must hold, alternatives a test of the token filters that one of
+// them must pass, and comparisons of the row time bound it.
 func pushdown(snap *colstore.Snapshot, filter *Expr) colstore.ScanOptions {
 	var opts colstore.ScanOptions
 	minT, maxT := int64(math.MinInt64), int64(math.MaxInt64)
@@ -935,6 +986,11 @@ func pushdown(snap *colstore.Snapshot, filter *Expr) colstore.ScanOptions {
 	lists := map[string][][]byte{}
 	for _, c := range conjuncts(filter, nil) {
 		opts.ColumnTokens = conjunctTokens(c, opts.ColumnTokens)
+		if c.Op == OpOr {
+			if t, ok := tokenTest(c); ok && t.Leaves() <= maxTestLeaves {
+				opts.Either = append(opts.Either, t)
+			}
+		}
 		if path, values, ok := stringList(c); ok {
 			if _, dup := lists[path]; !dup {
 				lists[path] = values

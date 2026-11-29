@@ -275,7 +275,7 @@ func (w *worker) held() int {
 func (w *worker) open(p *part.Part, b *part.Block) {
 	if p != w.p {
 		w.p = p
-		if w.x.condition != "" && w.q.byTime < 0 && len(w.q.opts.ColumnTokens) != 0 {
+		if w.x.condition != "" && w.q.byTime < 0 && (len(w.q.opts.ColumnTokens) != 0 || len(w.q.opts.Either) != 0) {
 			w.pageMisses = p.Misses(w.x.condition)
 		}
 		w.ahead, w.filtered = w.ahead[:0], 0
