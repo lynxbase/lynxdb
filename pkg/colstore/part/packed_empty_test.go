@@ -317,3 +317,39 @@ func TestMergesKeepEmptyIdentifiersPacked(t *testing.T) {
 		}
 	}
 }
+
+// TestDictionaryEntriesTakeTheSmallerForm requires the entries of a block
+// dictionary to go to the general codec when it shrinks them well below
+// their packed size, as it does time-based UUIDs that repeat their node and
+// clock, and to stay packed when it does not, as for random identifiers,
+// with every value read as it was given.
+func TestDictionaryEntriesTakeTheSmallerForm(t *testing.T) {
+	const rows = 4 * 4096
+	rng := rand.New(rand.NewPCG(11, 12))
+	ids := hexIDs(rng, 1000, 32)
+	times := hexIDs(rng, 1000, 16)
+	nodes := []string{"8cb0-ca9da35a6fe9", "9abb-624c7c844f2f", "b8a0-3a118dcda722"}
+	uuids := make([]string, len(times))
+	for i, h := range times {
+		uuids[i] = h[:8] + "-" + h[8:12] + "-11f0-" + nodes[i%len(nodes)]
+	}
+	docs := make([]string, rows)
+	want := make([][2]string, rows)
+	for row := range docs {
+		want[row] = [2]string{ids[rng.IntN(len(ids))], uuids[rng.IntN(len(uuids))]}
+		docs[row] = fmt.Sprintf(`{"id":%q,"uuid":%q}`, want[row][0], want[row][1])
+	}
+	p := buildPart(t, docs, 4096, Options{})
+	for _, c := range []struct{ path, section string }{{"id", "dict.entries.packed"}, {"uuid", "dict.entries.zstd"}} {
+		sections := sectionsOf(t, p, c.path)
+		if a := sections[c.section]; a == nil || a.Blocks != p.NumBlocks() {
+			t.Fatalf("the entries of %s are not %s in every block: %v", c.path, c.section, a)
+		}
+	}
+	got, _ := readAll(t, p)
+	for row := range docs {
+		if !sameJSON(t, got[row], docs[row]) {
+			t.Fatalf("row %d is %s, want %s", row, got[row], docs[row])
+		}
+	}
+}

@@ -168,6 +168,11 @@ type trial struct {
 	timedLeft uint8
 	untimed   bool
 	flatSize  uint16
+	// entriesLeft counts the blocks until the dictionary entries that pack
+	// are compared again with the general codec, and general tells that
+	// the general codec took them at the last comparison.
+	entriesLeft uint8
+	general     bool
 }
 
 // The ways the values of a flat column are encoded.
@@ -189,6 +194,14 @@ const (
 	// wideDictShare bounds what a dictionary of identifiers may cost over
 	// the general codec: one part in this many of its size.
 	wideDictShare = 16
+	// generalShare is the share of the packed size of dictionary entries,
+	// one part in this many, that the general codec must save to take them:
+	// packing reads a value without the others and finds one by its codes,
+	// but it cannot see bytes that repeat across entries, as time-based
+	// UUIDs repeat their node and clock. On 10m OTel log events the general
+	// codec took the UUIDs of one column in 1.78 MB where packing took
+	// 3.00 MB, and random trace ids, which pack to its size, stay packed.
+	generalShare = 8
 )
 
 // writerBuffers holds what a writer reuses from block to block.
@@ -1325,9 +1338,9 @@ func (w *Writer) encodeDict(c *shred.Column, distinct int) bool {
 		w.dictBytes = append(w.dictBytes, val...)
 	}
 	w.block = appendInts(w.block, w.ints, &w.blobs, &w.e)
-	out, packed := w.block, false
+	out, packed, coded := w.block, false, false
 	if w.packs(c.Kind) {
-		out, packed = w.blobs.appendPackedBlob(w.block, w.dictBytes, stride, &w.e.zbuf)
+		out, packed, coded = w.appendEntries(c, stride)
 	}
 	if !packed {
 		if distinct > c.Count/2 {
@@ -1335,7 +1348,9 @@ func (w *Writer) encodeDict(c *shred.Column, distinct int) bool {
 
 			return false
 		}
-		out = w.blobs.appendBlob(w.block, w.dictBytes, &w.e.zbuf)
+		if !coded {
+			out = w.blobs.appendBlob(w.block, w.dictBytes, &w.e.zbuf)
+		}
 	}
 	w.block = out
 	// A dictionary of few entries says how many rows hold each, which
@@ -1374,6 +1389,47 @@ func (w *Writer) encodeDict(c *shred.Column, distinct int) bool {
 	w.block = appendPacked(append(w.block, codesPacked), d.codes, d.rank, width)
 
 	return true
+}
+
+// appendEntries appends the entries of the dictionary being written, of
+// the strings of c, packed when they are stride long or empty and packing
+// them takes more than a few parts in generalShare over the general codec,
+// and reports whether it packed them, and coded when it appended them
+// through the general codec. The forms are compared every trialEvery blocks
+// of the column, and in between the one that won is taken; entries of fewer
+// than trialMinSize bytes pack whenever they can.
+func (w *Writer) appendEntries(c *shred.Column, stride int) (out []byte, packed, coded bool) {
+	if len(w.dictBytes) < trialMinSize {
+		out, packed = w.blobs.appendPackedBlob(w.block, w.dictBytes, stride, &w.e.zbuf)
+
+		return out, packed, false
+	}
+	slot := int(w.pathID(c.Path))*kindSlots + int(c.Kind)
+	for len(w.trials) <= slot {
+		w.trials = append(w.trials, trial{})
+	}
+	tr := &w.trials[slot]
+	if tr.entriesLeft > 0 {
+		tr.entriesLeft--
+		if !tr.general {
+			out, packed = w.blobs.appendPackedBlob(w.block, w.dictBytes, stride, &w.e.zbuf)
+		}
+
+		return out, packed, false
+	}
+	tr.entriesLeft, tr.general = trialEvery, false
+	out, packed = w.blobs.appendPackedBlob(w.block, w.dictBytes, stride, &w.e.zbuf)
+	if !packed {
+		return out, false, false
+	}
+	start, at := len(w.block), len(out)
+	out = w.blobs.appendBlob(out, w.dictBytes, &w.e.zbuf)
+	if general := len(out) - at; general*generalShare > (at-start)*(generalShare-1) {
+		return out[:at], true, false
+	}
+	tr.general = true
+
+	return out[:start+copy(out[start:], out[at:])], false, true
 }
 
 // packs reports whether strings of kind may be stored as packed sections.
