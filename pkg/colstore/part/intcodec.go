@@ -49,6 +49,7 @@ type decodeScratch struct {
 	// whose values TextOf reads.
 	page    []byte
 	valid   vec.Column
+	vals    []uint32
 	ints    []int64
 	codes8  []uint8
 	codes16 []uint16

@@ -1,9 +1,11 @@
 package part
 
 import (
+	"cmp"
 	"encoding/binary"
 	"hash/crc32"
 	"math/bits"
+	"slices"
 	"sync/atomic"
 
 	"github.com/lynxbase/lynxdb/pkg/vec"
@@ -301,6 +303,10 @@ func (b *Block) TextOf(ref *ColumnRef, ids []uint32, dst *vec.Column) (read, pag
 	if ref.bad || ref.flags&flagPaged == 0 || ref.Kind != vec.KindString {
 		return 0, 0, ErrCorrupt
 	}
+	if b.part.readAhead != nil {
+		b.spans = b.frontSpans(b.spans[:0], ref)
+		b.advise(b.spans)
+	}
 	chunk := b.data[ref.off : ref.off+ref.length]
 	if !b.checkedFront(ref, chunk) {
 		return 0, 0, ErrCorrupt
@@ -331,36 +337,55 @@ func (b *Block) TextOf(ref *ColumnRef, ids []uint32, dst *vec.Column) (read, pag
 	if err != nil || !stored || !parsePages(payload, t) {
 		return 0, 0, ErrCorrupt
 	}
+	// The value of each id: its row among the rows that hold one, for a
+	// sparse flat chunk.
+	vals := d.vals[:0]
+	v, row := 0, 0
+	for k, id := range ids {
+		if k > 0 && id <= ids[k-1] {
+			return 0, len(t.values), ErrCorrupt
+		}
+		if valid != nil {
+			v += bitsBetween(valid, row, int(id))
+			row = int(id)
+			vals = append(vals, uint32(v))
+		} else {
+			vals = append(vals, id)
+		}
+	}
+	d.vals = vals
+	// The pages that hold them are asked for together before the first is
+	// read.
+	if b.part.readAhead != nil {
+		spans, first, k := b.spans[:0], 0, 0
+		at := uint32(cap(b.data) - cap(t.body))
+		for pg, n := range t.values {
+			end := first + int(n)
+			if k < len(vals) && int(vals[k]) < end {
+				spans = append(spans, [2]uint32{at, at + t.sizes[pg]})
+				for k < len(vals) && int(vals[k]) < end {
+					k++
+				}
+			}
+			first, at = end, at+t.sizes[pg]
+		}
+		b.spans = spans
+		b.advise(spans)
+	}
 	dst.Kind, dst.Rows, dst.Layout, dst.Valid = ref.Kind, len(ids), vec.Flat, nil
 	dst.Data, dst.Offsets = dst.Data[:0], append(dst.Offsets[:0], 0)
 	word, sound := &b.part.soundPages[ref.slot], b.part.sound[ref.slot>>6].Load()&(1<<(ref.slot&63)) != 0
 	body, first, k := t.body, 0, 0
-	// v numbers the value of ids[k]: its row among the rows that hold
-	// one, for a sparse flat chunk.
-	v, row := 0, 0
-	value := func(id uint32) int {
-		if valid == nil {
-			return int(id)
-		}
-		v += bitsBetween(valid, row, int(id))
-		row = int(id)
-
-		return v
-	}
-	at := -1
-	if len(ids) > 0 {
-		at = value(ids[0])
-	}
 	for pg, n := range t.values {
 		section := body[:t.sizes[pg]]
 		body = body[t.sizes[pg]:]
 		end := first + int(n)
-		if k == len(ids) || at >= end {
+		if k == len(vals) || int(vals[k]) >= end {
 			first = end
 
 			continue
 		}
-		if at < first || end > values {
+		if int(vals[k]) < first || end > values {
 			return read, len(t.values), ErrCorrupt
 		}
 		if bit := uint64(1) << pg; !sound && word.Load()&bit == 0 {
@@ -381,22 +406,17 @@ func (b *Block) TextOf(ref *ColumnRef, ids []uint32, dst *vec.Column) (read, pag
 			return read, len(t.values), ErrCorrupt
 		}
 		off, from := int64(0), first
-		for k < len(ids) && at < end {
+		for ; k < len(vals) && int(vals[k]) < end; k++ {
+			at := int(vals[k])
 			for ; from < at; from++ {
 				off += lens[from]
 			}
 			dst.Data = append(dst.Data, d.page[off:off+lens[at]]...)
 			dst.Offsets = append(dst.Offsets, uint32(len(dst.Data)))
-			if k++; k < len(ids) {
-				if ids[k] <= ids[k-1] {
-					return read, len(t.values), ErrCorrupt
-				}
-				at = value(ids[k])
-			}
 		}
 		first = end
 	}
-	if k != len(ids) {
+	if k != len(vals) {
 		return read, len(t.values), ErrCorrupt
 	}
 
@@ -417,4 +437,62 @@ func bitsBetween(b vec.Bitmap, lo, hi int) int {
 	}
 
 	return n
+}
+
+// indexSpans appends to spans, once until the pages of the part are let go
+// of, what the lists of the column of ref answer from in one range: its
+// index and, for a dictionary, the codes before it and the front of the
+// chunk.
+func (b *Block) indexSpans(spans [][2]uint32, ref *ColumnRef) [][2]uint32 {
+	p := b.part
+	word, bit := soundBit(p.advisedIndex, ref.slot)
+	if word.Load()&bit != 0 || p.advised[ref.slot>>6].Load()&bit != 0 {
+		return spans
+	}
+	word.Or(bit)
+	from := ref.off + ref.length
+	if ref.enc == encDict {
+		from = ref.off + ref.head
+		spans = b.frontSpans(spans, ref)
+	}
+
+	return append(spans, [2]uint32{from, ref.off + ref.length + ref.index})
+}
+
+// frontSpans appends to spans, once, the front of the chunk of ref.
+func (b *Block) frontSpans(spans [][2]uint32, ref *ColumnRef) [][2]uint32 {
+	p := b.part
+	word, bit := soundBit(p.advisedFront, ref.slot)
+	if word.Load()&bit != 0 || p.advised[ref.slot>>6].Load()&bit != 0 {
+		return spans
+	}
+	word.Or(bit)
+
+	return append(spans, [2]uint32{ref.off, ref.off + ref.front})
+}
+
+// advise asks for the spans of the block, sorted and joined across small
+// gaps, each as one read.
+func (b *Block) advise(spans [][2]uint32) {
+	p := b.part
+	if p.readAhead == nil || len(spans) == 0 {
+		return
+	}
+	slices.SortFunc(spans, func(x, y [2]uint32) int { return cmp.Compare(x[0], y[0]) })
+	for i := 0; i < len(spans); {
+		from, to := spans[i][0], spans[i][1]
+		for i++; i < len(spans) && spans[i][0] <= to+aheadGap; i++ {
+			to = max(to, spans[i][1])
+		}
+		p.readAhead(b.start+int(from), int(to-from))
+	}
+}
+
+// aheadIndex asks for what the lists of the column of ref answer from,
+// before it is first read.
+func (b *Block) aheadIndex(ref *ColumnRef) {
+	if b.part.readAhead != nil {
+		b.spans = b.indexSpans(b.spans[:0], ref)
+		b.advise(b.spans)
+	}
 }

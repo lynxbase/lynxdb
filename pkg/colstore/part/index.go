@@ -707,6 +707,7 @@ func (b *Block) WordIndex(ref *ColumnRef, x *WordIndex) (bool, error) {
 	if ref.index == 0 {
 		return false, nil
 	}
+	b.aheadIndex(ref)
 	ixb := b.data[ref.off+ref.length : ref.off+ref.length+ref.index]
 	words, lists, ok := ref.indexShape(ixb)
 	if !ok {

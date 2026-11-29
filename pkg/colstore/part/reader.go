@@ -57,6 +57,10 @@ type Part struct {
 	// without its codes, or the posting lists of a flat text column.
 	sound, soundHead     []atomic.Uint64
 	advised, advisedHead []atomic.Uint64
+	// advisedIndex and advisedFront mark the columns whose index, with the
+	// codes of a dictionary, and whose front were asked for apart from
+	// their text.
+	advisedIndex, advisedFront []atomic.Uint64
 	// soundFront and soundCodes mark the fronts of paged chunks and the
 	// codes of dictionaries checked on their own, and soundIndex and
 	// soundLists the directories and lists of the indexes of words.
@@ -264,6 +268,8 @@ func Open(data []byte) (*Part, error) {
 	p.soundPages = make([]atomic.Uint64, 64*len(p.sound))
 	p.advised = make([]atomic.Uint64, len(p.sound))
 	p.advisedHead = make([]atomic.Uint64, len(p.sound))
+	p.advisedIndex = make([]atomic.Uint64, len(p.sound))
+	p.advisedFront = make([]atomic.Uint64, len(p.sound))
 	p.groups = make([]filterGroup, nGroups)
 	for g, end := 0, uint64(headerSize); g < len(p.groups); g++ {
 		e := groups[g*groupEntrySize:]
@@ -985,6 +991,8 @@ func (p *Part) ForgetReadAhead() {
 	for i := range p.advised {
 		p.advised[i].Store(0)
 		p.advisedHead[i].Store(0)
+		p.advisedIndex[i].Store(0)
+		p.advisedFront[i].Store(0)
 	}
 	for _, d := range p.dicts {
 		if d != nil {
@@ -1108,6 +1116,13 @@ func (b *Block) Ahead(ids []uint32) {
 			if ref.bad || ref.length == 0 {
 				continue
 			}
+			// A column with an index answers its words from it: its text is
+			// asked for when it is read.
+			if ref.index > 0 {
+				b.spans = b.indexSpans(b.spans, ref)
+
+				continue
+			}
 			word, bit := &p.advised[ref.slot>>6], uint64(1)<<(ref.slot&63)
 			if word.Load()&bit != 0 {
 				continue
@@ -1116,14 +1131,7 @@ func (b *Block) Ahead(ids []uint32) {
 			b.spans = append(b.spans, [2]uint32{ref.off, ref.off + ref.length})
 		}
 	}
-	slices.SortFunc(b.spans, func(x, y [2]uint32) int { return cmp.Compare(x[0], y[0]) })
-	for i := 0; i < len(b.spans); {
-		from, to := b.spans[i][0], b.spans[i][1]
-		for i++; i < len(b.spans) && b.spans[i][0] <= to+aheadGap; i++ {
-			to = max(to, b.spans[i][1])
-		}
-		p.readAhead(b.start+int(from), int(to-from))
-	}
+	b.advise(b.spans)
 }
 
 // aheadColumn asks for the pages that lookups of hash in the filters of one
@@ -1407,6 +1415,10 @@ func (b *Block) DecodePresence(ref *ColumnRef, dst *vec.Column) error {
 	}
 	// The front of a paged chunk, which holds its presence, has a checksum
 	// of its own.
+	if ref.flags&flagPaged != 0 && b.part.readAhead != nil {
+		b.spans = b.frontSpans(b.spans[:0], ref)
+		b.advise(b.spans)
+	}
 	chunk := b.data[ref.off : ref.off+ref.length]
 	if ref.flags&flagPaged != 0 && !b.checkedFront(ref, chunk) || ref.flags&flagPaged == 0 && !b.checked(ref, chunk) {
 		return ErrCorrupt
@@ -1432,6 +1444,7 @@ func (b *Block) DecodeCodes(ref *ColumnRef, dst *vec.Column) (int, bool, error) 
 	if ref.enc != encDict || ref.flags&flagPaged == 0 {
 		return 0, false, nil
 	}
+	b.aheadIndex(ref)
 	chunk := b.data[ref.off : ref.off+ref.length]
 	if !b.checkedFront(ref, chunk) || !b.checkedCodes(ref, chunk) {
 		return 0, true, ErrCorrupt
