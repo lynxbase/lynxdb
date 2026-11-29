@@ -114,8 +114,6 @@ const (
 	// flagCounts marks a dictionary column that holds, after its entries,
 	// the number of rows of each.
 	flagCounts = 2
-	// flagWordRows marks a flat text column with token postings after its values.
-	flagWordRows = 4
 	// flagPaged marks a string or variant column whose values, or the
 	// entries of its dictionary, are a paged section (pages.go).
 	flagPaged = 8

@@ -711,17 +711,6 @@ func (w *worker) evalBlock() (v verdict, floor int64, err error) {
 	}
 	if w.decide(p) == some {
 		if w.q.byTime < 0 && w.x.first != nil && (p.kind == predAnd || p.kind == predStr && p.op == OpMatch) {
-			if w.shared == nil {
-				if p.kind == predAnd {
-					for _, a := range p.args {
-						if a.kind == predStr && len(a.tokens) > 0 {
-							w.b.AheadWordRows(w.ref(a.path, vec.KindString))
-						}
-					}
-				} else if len(p.tokens) > 0 {
-					w.b.AheadWordRows(w.ref(p.path, vec.KindString))
-				}
-			}
 			floor = w.x.first.bound.Load()
 			if floor > w.b.MinTime {
 				s := &w.sels[0]
@@ -841,18 +830,6 @@ func (w *worker) matchSelected(p *pred, s *selection, share int) (bool, error) {
 			s.list = append(s.list[:0], w.cands...)
 
 			return true, nil
-		}
-	}
-	if w.x.first != nil && w.shared == nil && len(p.tokens) > 0 && !w.x.scanText {
-		if ref := w.ref(p.path, vec.KindString); ref != nil {
-			rows, err := w.b.FilterTokenRows(ref, p.tokens, s.list)
-			if err != nil {
-				return false, err
-			}
-			s.list = rows
-			if len(rows) == 0 {
-				return true, nil
-			}
 		}
 	}
 	c, err := w.column(p.path, vec.KindString)
