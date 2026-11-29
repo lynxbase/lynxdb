@@ -29,6 +29,10 @@ func Regexp(expr string) (Pattern, error) {
 	return p, nil
 }
 
+// IsRegexp reports whether the pattern is a regular expression, whose test
+// of one text costs more than a search of a byte string.
+func (p Pattern) IsRegexp() bool { return p.re != nil }
+
 // states returns the automaton states of the calling goroutine, nil when
 // the expression has no automaton.
 func (p Pattern) states() *states {

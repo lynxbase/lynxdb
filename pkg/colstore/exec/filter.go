@@ -650,7 +650,7 @@ func (w *worker) evalAnd(p *pred, depth int, have bool) (verdict, error) {
 		// Once the arguments before leave a few rows, the strings of those
 		// rows are searched one by one: cheaper than a pass over all of them.
 		if have && a.kind == predStr && a.op == OpMatch {
-			used, err := w.matchSelected(a, acc)
+			used, err := w.matchSelected(a, acc, w.selectedShare(a))
 			if err != nil || used && len(acc.list) == 0 {
 				return none, err
 			}
@@ -719,7 +719,7 @@ func (w *worker) evalBlock() (v verdict, floor int64, err error) {
 					v, err = w.evalAnd(p, 0, true)
 					return v, floor, err
 				case ok:
-					if used, err := w.matchSelected(p, s); used || err != nil {
+					if used, err := w.matchSelected(p, s, 8); used || err != nil {
 						if len(s.list) == 0 {
 							return none, floor, err
 						}
@@ -769,17 +769,32 @@ func (w *worker) timeCandidates(floor int64, s *selection) (bool, error) {
 	return true, nil
 }
 
+// selectedShare returns the most rows, one in this many of the block, from
+// which a selection is searched one row at a time for p. A regular
+// expression tests each text at a cost that a pass over the block shares
+// out. On SearchBench over 10M rows, selections of about 10% of a block's
+// rows (Q10) took 17.0 ms row by row against 16.2 ms in a pass, and of 4.4%
+// (Q12) and 1.9% (Q15) 4.5 and 11.5 ms against 5.5 and 18.3 ms. The rows of
+// a narrow time range are searched one by one at any share.
+func (w *worker) selectedShare(p *pred) int {
+	if p.pat.IsRegexp() && w.q.byTime >= 0 {
+		return 16
+	}
+
+	return 8
+}
+
 // matchSelected refines a sparse selection in place, of at most one row in
-// eight. Dense input and shared dictionaries use the block matcher.
-func (w *worker) matchSelected(p *pred, s *selection) (bool, error) {
+// share. Dense input and shared dictionaries use the block matcher.
+func (w *worker) matchSelected(p *pred, s *selection, share int) (bool, error) {
 	if !s.listed {
-		if vec.MaskCount(s.mask) > w.rows/8 {
+		if vec.MaskCount(s.mask) > w.rows/share {
 			return false, nil
 		}
 		s.list = vec.MaskIndexes(s.list[:0], s.mask)
 		s.listed = true
 	}
-	if len(s.list) > w.rows/8 {
+	if len(s.list) > w.rows/share {
 		return false, nil
 	}
 	if d, _ := w.dictionary(p.path); d != nil {
