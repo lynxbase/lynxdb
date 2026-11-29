@@ -6,6 +6,7 @@ import (
 	"hash/crc32"
 	"math/bits"
 	"slices"
+	"unsafe"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
 	"github.com/lynxbase/lynxdb/pkg/vec"
@@ -124,6 +125,22 @@ type indexBuffers struct {
 	collecting bool
 	id         uint32
 	idKind     uint8
+}
+
+// held returns the bytes that the buffers hold.
+func (ix *indexBuffers) held() int {
+	n := 4*(cap(ix.pairTokens)+cap(ix.pairIDs)+cap(ix.entryRows)+cap(ix.order)+cap(ix.byHash)+cap(ix.postings)+
+		cap(ix.rowIDs)+cap(ix.last)+cap(ix.values)+cap(ix.rowsOf)+cap(ix.rowCounts)+cap(ix.sorted)) +
+		8*(cap(ix.keyHashes)+cap(ix.cuts)+cap(ix.scales)) + int(unsafe.Sizeof(indexToken{}))*cap(ix.tokens) +
+		cap(ix.lists) + cap(ix.encoded) + cap(ix.section) + cap(ix.index) + cap(ix.tail) + int(unsafe.Sizeof(indexColumn{}))*cap(ix.cols)
+	for _, c := range ix.cols[:cap(ix.cols)] {
+		n += 4 * cap(c.entryRows)
+	}
+	g := &ix.groups
+	n += 4*(cap(g.valAt)+cap(g.valWords)+cap(g.fill)+cap(g.slots)+cap(g.rep)+cap(g.valGroup)+cap(g.listAt)+cap(g.lists)) +
+		2*(cap(g.forms)+cap(g.sizes)) + cap(g.tail)
+
+	return n
 }
 
 // collects reports whether the writer keeps the tokens of column c with the

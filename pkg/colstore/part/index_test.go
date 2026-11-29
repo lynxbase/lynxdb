@@ -402,3 +402,16 @@ func TestMergesKeepIndexesOverGroups(t *testing.T) {
 		checkIndexes(t, m)
 	}
 }
+
+// A writer whose buffers for the indexes of words grew past what the pool
+// keeps is not pooled: they are counted with the others.
+func TestWritersWithLargeIndexBuffersAreNotPooled(t *testing.T) {
+	var b writerBuffers
+	if !writerPool.Reset(&b) {
+		t.Fatal("empty buffers are not kept")
+	}
+	b.ix.pairTokens = make([]uint32, 0, maxWriterBytes/4+1)
+	if writerPool.Reset(&b) {
+		t.Fatalf("buffers holding %d bytes of token pairs are kept", 4*cap(b.ix.pairTokens))
+	}
+}

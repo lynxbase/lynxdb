@@ -301,8 +301,11 @@ var writerPool = mem.Pool[writerBuffers]{Reset: func(b *writerBuffers) bool {
 	clear(b.presenceGroups[:cap(b.presenceGroups)])
 	b.dictw.w, b.dictw.l = nil, nil
 
-	return cap(b.block)+cap(b.e.tmp)+cap(b.e.zbuf)+cap(b.dictBytes)+cap(b.filterData)+cap(b.pages)+8*cap(b.tokenKeys)+
-		cap(b.dictw.pending)+cap(b.dictw.otherData) <= maxWriterBytes
+	e := &b.e
+	return cap(b.block)+cap(e.tmp)+cap(e.zbuf)+cap(e.pages)+cap(e.pageTable)+cap(e.plane)+
+		8*(cap(e.pageSizes)+cap(e.cuts)+cap(e.scaled)+cap(e.dists))+
+		cap(b.dictBytes)+cap(b.filterData)+cap(b.pages)+8*cap(b.tokenKeys)+cap(b.dictw.pending)+cap(b.dictw.otherData)+
+		b.ix.held() <= maxWriterBytes
 }}
 
 // errClosed reports a write to a writer after Close.
