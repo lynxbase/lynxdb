@@ -503,16 +503,33 @@ func countsWords(q *query) bool {
 	if p.kind == predAnd {
 		p = nil
 		for _, a := range q.filter.args {
-			if a.kind == predStr && a.exact {
+			switch {
+			case a.kind == predStr && a.exact:
 				if p != nil {
 					return false
 				}
 				p = a
+			case looksUpWords(a):
+				return false
 			}
 		}
 	}
 
 	return p != nil && p.kind == predStr && p.exact
+}
+
+// looksUpWords reports whether p or a node under it looks up a whole word.
+func looksUpWords(p *pred) bool {
+	if p.kind == predStr && p.exact {
+		return true
+	}
+	for _, a := range p.args {
+		if looksUpWords(a) {
+			return true
+		}
+	}
+
+	return false
 }
 
 // has reports whether a row of the open block holds a value of kind at path.

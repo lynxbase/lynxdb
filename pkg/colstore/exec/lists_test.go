@@ -88,6 +88,7 @@ func TestPlansAskForWhatTheyRead(t *testing.T) {
 		{`source=x | where match(msg, 'error') | stats count()`, map[string]part.Use{"msg": part.UseCounts}},
 		{`source=x | where match(msg, 'error') AND kind = 'k1' | stats count()`, map[string]part.Use{"msg": part.UseCounts, "kind": part.UseValues}},
 		{`source=x | where match(msg, 'error failed', operator='AND') | stats count()`, map[string]part.Use{"msg": part.UseLists}},
+		{`source=x | where match(msg, 'error') AND NOT match(msg, 'failed') | stats count()`, map[string]part.Use{"msg": part.UseLists}},
 		{`source=x | where match(msg, 'error') | stats count() by kind`, map[string]part.Use{"msg": part.UseLists}},
 		{`source=x | where match_phrase_prefix(msg, 'erro') | stats count()`, map[string]part.Use{"msg": part.UseValues}},
 		{`source=x | where match(msg, 'error') | fields msg`, map[string]part.Use{"msg": part.UseBoth}},
