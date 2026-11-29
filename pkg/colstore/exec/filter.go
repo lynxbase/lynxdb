@@ -642,9 +642,9 @@ func (w *worker) evalAnd(p *pred, depth int, have bool) (verdict, error) {
 		if w.decide(a) == all {
 			continue
 		}
-		// A narrow time range can leave only a few rows in a block
-		// ordered by other keys. Search those strings directly.
-		if have && w.q.byTime < 0 && a.kind == predStr && a.op == OpMatch {
+		// Once the arguments before leave a few rows, the strings of those
+		// rows are searched one by one: cheaper than a pass over all of them.
+		if have && a.kind == predStr && a.op == OpMatch {
 			used, err := w.matchSelected(a, acc)
 			if err != nil || used && len(acc.list) == 0 {
 				return none, err
@@ -756,8 +756,8 @@ func (w *worker) timeCandidates(floor int64, s *selection) (bool, error) {
 	return true, nil
 }
 
-// matchSelected refines a sparse selection in place. Dense input and
-// shared dictionaries use the block matcher.
+// matchSelected refines a sparse selection in place, of at most one row in
+// eight. Dense input and shared dictionaries use the block matcher.
 func (w *worker) matchSelected(p *pred, s *selection) (bool, error) {
 	if !s.listed {
 		if vec.MaskCount(s.mask) > w.rows/8 {

@@ -497,6 +497,16 @@ type pred struct {
 	probe int
 }
 
+// longestToken returns the length of the longest token that a text match
+// requires, or 0 for another node.
+func longestToken(p *pred) int {
+	if p.kind != predStr || p.op != OpMatch {
+		return 0
+	}
+
+	return p.pat.LongestToken()
+}
+
 // minPass is the fewest words of one column that an Or may search in one
 // pass rather than a pass per word, which it does in a block where the
 // first word is in more than one row in eight. A pass per word runs at about
@@ -597,7 +607,15 @@ func (q *query) pred(e *Expr, depth int) (*pred, error) {
 		}
 		if kind == predAnd {
 			p.args = mergeRanges(p.args)
-			sort.SliceStable(p.args, func(i, j int) bool { return p.args[i].cost < p.args[j].cost })
+			sort.SliceStable(p.args, func(i, j int) bool {
+				if p.args[i].cost != p.args[j].cost {
+					return p.args[i].cost < p.args[j].cost
+				}
+				// Of two words, the longer is rarer as a rule: a block
+				// searched for it first leaves fewer rows to search for the
+				// other.
+				return longestToken(p.args[i]) > longestToken(p.args[j])
+			})
 		} else if len(p.args) <= 64 {
 			p.words = wordGroups(p.args)
 		}

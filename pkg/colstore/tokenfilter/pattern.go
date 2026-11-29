@@ -330,6 +330,23 @@ func (p Pattern) AppendMatches(dst, offsets []uint32, data []byte) []uint32 {
 // Tokens appends the hashes of the tokens that every text holding the
 // pattern has, which a block's filter can rule out, longest token first.
 func (p Pattern) Tokens(dst []uint64) []uint64 {
+	return appendLongestFirst(dst, p.tokens())
+}
+
+// LongestToken returns the length in bytes of the longest token that
+// Tokens reports, 0 when it reports none.
+func (p Pattern) LongestToken() int {
+	n := 0
+	for _, t := range p.tokens() {
+		n = max(n, len(t))
+	}
+
+	return n
+}
+
+// tokens returns the tokens of the needle that every text holding the
+// pattern has.
+func (p Pattern) tokens() [][]byte {
 	tokens := splitTokens(nil, p.needle)
 	// A token at an end of the needle may be a piece of a longer one.
 	if p.endInToken && !p.wordEnd && len(tokens) > 0 {
@@ -348,7 +365,7 @@ func (p Pattern) Tokens(dst []uint64) []uint64 {
 		})
 	}
 
-	return appendLongestFirst(dst, tokens)
+	return tokens
 }
 
 func isASCII(b []byte) bool {
