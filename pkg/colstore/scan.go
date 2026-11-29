@@ -827,6 +827,23 @@ func (r *scanRun) grow(wave, done int) int {
 	return wave
 }
 
+// estimateUnits returns the blocks of full rows that hold the missing rows
+// at the rate at which rows matched among those scanned, and half a round of
+// slack: blocks of fewer rows, as the last of a key in a part often is, count
+// for the rows they hold.
+func estimateUnits(missing, scannedRows, matched, full, capBlocks int) int {
+	if full == 0 {
+		return capBlocks
+	}
+	need := float64(missing) * float64(scannedRows) / float64(matched) / float64(full)
+	if need >= float64(capBlocks) {
+		return capBlocks
+	}
+	n := int(math.Ceil(need))
+
+	return n + min(n/2+1, capBlocks-n)
+}
+
 // estimateBlocks allows half a round of slack at the observed match rate.
 // A page can ask for nearly MaxInt rows. Cap the estimate before converting
 // it to a count of blocks.
@@ -941,6 +958,9 @@ func (r *scanRun) paced(q *unitQueue, lists *scanLists, alone bool) {
 		}
 	}
 	round, opened, had := r.workers, 0, 0
+	// openedRows counts the rows of the units opened so far, and full the
+	// most rows of a block among them and their neighbours.
+	openedRows, full := 0, 0
 	if r.opts.Kept != nil {
 		had, _ = r.opts.Kept()
 	}
@@ -1026,6 +1046,22 @@ func (r *scanRun) paced(q *unitQueue, lists *scanLists, alone bool) {
 		r.each(min(r.workers, take), head, head+take, func(worker int, b *part.Block, i int) bool {
 			return r.open(worker, b, &units[waiting[i]])
 		})
+		// A block's neighbour in its part tells how many rows a block of it
+		// holds when the block itself, the last of a key, holds few.
+		takeRows := 0
+		for _, k := range waiting[head : head+take] {
+			u := &units[k]
+			p := r.parts[u.part].Part
+			rows, _, _ := p.BlockStats(int(u.block))
+			takeRows, full = takeRows+rows, max(full, rows)
+			for _, near := range [2]int{int(u.block) - 1, int(u.block) + 1} {
+				if near >= 0 && near < p.NumBlocks() {
+					n, _, _ := p.BlockStats(near)
+					full = max(full, n)
+				}
+			}
+		}
+		openedRows += takeRows
 		head += take
 		opened += take
 		most := max(r.workers, opened)
@@ -1036,7 +1072,7 @@ func (r *scanRun) paced(q *unitQueue, lists *scanLists, alone bool) {
 		}
 		have, want := r.opts.Kept()
 		if gained := have - had; gained > 0 && have < want {
-			round = max(estimateBlocks(want-have, opened, have, most), estimateBlocks(want-have, take, gained, most))
+			round = max(estimateUnits(want-have, openedRows, have, full, most), estimateUnits(want-have, takeRows, gained, full, most))
 		} else {
 			round = min(2*round, most)
 		}

@@ -134,3 +134,26 @@ func TestEarliestGroupsLeaveBlocksOut(t *testing.T) {
 		snap.Release()
 	}
 }
+
+// A scan by time whose latest block holds a few rows, as the last block of a
+// key in a part often does, opens the blocks the rows it still misses take,
+// not a round for each goroutine.
+func TestLatestRowsPastAShortBlock(t *testing.T) {
+	// 50 blocks of 64 rows and a last one of 3.
+	docs := synthDocs(64*50+3, 13)
+	rows := referenceRows(t, docs, "ts")
+	tbl := buildTable(t, docs, "ts", layout{name: "short last", blockRows: 64, parts: 1})
+	snap := tbl.Snapshot()
+	defer snap.Release()
+	at, id := named("at", exec.Time()), named("id", anyOf("id"))
+	plan := &exec.Sort{Input: &exec.Project{Input: &exec.Scan{Filter: exec.Eq(anyOf("kind"), exec.Str("commit"))},
+		Exprs: []exec.Named{at, id}}, By: []exec.Order{{Column: "at", Desc: true}, {Column: "id"}}, Limit: 20}
+	check(t, snap, rows, plan, true, 8)
+	res, err := exec.Run(context.Background(), snap, plan, exec.Options{Workers: 8})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Stats.Blocks > 3 {
+		t.Errorf("%d blocks opened past a latest block of 3 rows, want at most 3", res.Stats.Blocks)
+	}
+}
