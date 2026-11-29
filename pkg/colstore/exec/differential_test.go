@@ -118,7 +118,11 @@ func diffDoc(r *rand.Rand, i, n int) []byte {
 	// the values the writer samples.
 	h := uint64(i) * 0xff51afd7ed558ccd
 	h ^= h >> 33
-	fmt.Fprintf(&b, `,"line":%q}`, diffLines[h*0xc4ceb9fe1a85ec53>>33%uint64(len(diffLines))])
+	fmt.Fprintf(&b, `,"line":%q`, diffLines[h*0xc4ceb9fe1a85ec53>>33%uint64(len(diffLines))])
+	// event repeats a few templates with numbers of each row, which large
+	// blocks list over groups of rows.
+	t := h >> 40 % 7
+	fmt.Fprintf(&b, `,"event":"%s %s from %s port %d id%d"}`, diffWords[t], diffWords[t*3%10], diffWords[16+t*5], h>>20%5000, i)
 
 	return []byte(b.String())
 }
@@ -137,11 +141,13 @@ func diffFilter(r *rand.Rand, d int) *exec.Expr {
 		return diffWords[r.Intn(len(diffWords))]
 	}
 	field := func() *exec.Expr {
-		switch r.Intn(6) {
+		switch r.Intn(7) {
 		case 0:
 			return anyOf("note")
 		case 1:
 			return anyOf("line")
+		case 2:
+			return anyOf("event")
 		}
 
 		return anyOf("msg")

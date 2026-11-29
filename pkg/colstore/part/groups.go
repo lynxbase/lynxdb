@@ -1,0 +1,228 @@
+package part
+
+import (
+	"cmp"
+	"encoding/binary"
+	"hash/crc32"
+	"math/bits"
+	"slices"
+)
+
+// The rows of a flat chunk of templated lines hold few distinct sets of the
+// words that the block lists. Its index can then group the rows by that set:
+// lists range over the groups, and a code per row names its group, which
+// costs less than lists over the rows when the groups are few. Group 0 is
+// the rows that hold no listed word, those without a value among them. The
+// codes follow the lists in the lists section, each of the bits that the
+// number of groups less one takes, row after row.
+
+// groupBuffers holds what grouping the rows of a block reuses.
+type groupBuffers struct {
+	// valAt bounds, per value, its listed words in valWords, in the order
+	// of the directory; fill is the next place of each.
+	valAt, valWords, fill []uint32
+	// slots finds a group by its words, rep holds a value of each group,
+	// valGroup the group of each value.
+	slots         []int32
+	rep, valGroup []uint32
+	// listAt bounds the groups of each word in lists.
+	listAt, lists []uint32
+	forms, sizes  []uint16
+	tail          []byte
+}
+
+// encodeGroups returns the index of the words of order, of the flat column
+// c, with lists over the groups of its rows, and the stored bytes of its
+// lists section.
+func (w *Writer) encodeGroups(c *indexColumn, order []int32) (index []byte, lists int) {
+	ix, g := &w.ix, &w.ix.groups
+	byHash := append(ix.byHash[:0], order...)
+	slices.SortFunc(byHash, func(a, b int32) int { return cmp.Compare(ix.tokens[a].hash, ix.tokens[b].hash) })
+	ix.byHash = byHash
+	values := c.values
+	at := grow(g.valAt, values+1)
+	clear(at)
+	for _, i := range byHash {
+		t := &ix.tokens[i]
+		for _, v := range ix.postings[t.at : t.at+t.n] {
+			at[v+1]++
+		}
+	}
+	for v := range values {
+		at[v+1] += at[v]
+	}
+	words, fill := grow(g.valWords, int(at[values])), grow(g.fill, values)
+	copy(fill, at[:values])
+	for j, i := range byHash {
+		t := &ix.tokens[i]
+		for _, v := range ix.postings[t.at : t.at+t.n] {
+			words[fill[v]] = uint32(j)
+			fill[v]++
+		}
+	}
+	// Values with the same words share a group, found by a hash of them
+	// and an equal list.
+	size := 1 << bits.Len(uint(2*values+1))
+	slots := grow(g.slots, size)
+	for i := range slots {
+		slots[i] = -1
+	}
+	mask := uint64(size - 1)
+	rep, groupOf := append(g.rep[:0], 0), grow(g.valGroup, values)
+	for v := range values {
+		ws := words[at[v]:at[v+1]]
+		if len(ws) == 0 {
+			groupOf[v] = 0
+
+			continue
+		}
+		h := uint64(len(ws))
+		for _, x := range ws {
+			h = (h ^ uint64(x)) * 0x9e3779b97f4a7c15
+			h ^= h >> 29
+		}
+		s := h & mask
+		for {
+			k := slots[s]
+			if k < 0 {
+				slots[s] = int32(len(rep))
+				groupOf[v] = uint32(len(rep))
+				rep = append(rep, uint32(v))
+
+				break
+			}
+			if r := rep[k]; slices.Equal(words[at[r]:at[r+1]], ws) {
+				groupOf[v] = uint32(k)
+
+				break
+			}
+			s = (s + 1) & mask
+		}
+	}
+	groups := len(rep)
+	// The groups of each word, ascending.
+	listAt := grow(g.listAt, len(byHash)+1)
+	clear(listAt)
+	for k := 1; k < groups; k++ {
+		r := rep[k]
+		for _, j := range words[at[r]:at[r+1]] {
+			listAt[j+1]++
+		}
+	}
+	for j := range byHash {
+		listAt[j+1] += listAt[j]
+	}
+	glists := grow(g.lists, int(listAt[len(byHash)]))
+	fill = grow(fill, len(byHash))
+	copy(fill, listAt[:len(byHash)])
+	for k := 1; k < groups; k++ {
+		r := rep[k]
+		for _, j := range words[at[r]:at[r+1]] {
+			glists[fill[j]] = uint32(k)
+			fill[j]++
+		}
+	}
+	data := ix.lists[:0]
+	forms, sizes := g.forms[:0], g.sizes[:0]
+	for j := range byHash {
+		ids := glists[listAt[j]:listAt[j+1]]
+		form, n := listForm(ids, groups)
+		data = appendList(data, ids, groups, form)
+		forms, sizes = append(forms, form), append(sizes, n)
+	}
+	width := groupWidth(groups)
+	codes := len(data)
+	data = append(data, make([]byte, (w.blockRows*int(width)+7)/8)...)
+	for v := range values {
+		row := v
+		if c.col.Sparse {
+			row = c.col.Row(v)
+		}
+		setBits(data[codes:], row*int(width), uint64(groupOf[v]), width)
+	}
+	g.valAt, g.valWords, g.fill, g.slots, g.rep, g.valGroup = at, words, fill, slots, rep, groupOf
+	g.listAt, g.lists, g.forms, g.sizes, ix.lists = listAt, glists, forms, sizes, data
+	section := w.blobs.appendBlob(ix.section[:0], data, &w.e.zbuf)
+	ix.section = section
+
+	return w.appendWordDirectory(section, byHash, forms, sizes, w.blockRows, groups), len(section)
+}
+
+// groupWidth returns the bits of the code of a group among groups.
+func groupWidth(groups int) uint { return uint(max(bits.Len(uint(groups-1)), 1)) }
+
+// appendWordDirectory returns the index of the lists section and the words of
+// byHash, whose lists have the forms and sizes given, nil for those of
+// their tokens: lists over universe values, or over groups of them.
+func (w *Writer) appendWordDirectory(section []byte, byHash []int32, forms, sizes []uint16, universe, groups int) []byte {
+	ix := &w.ix
+	out := append(ix.index[:0], section...)
+	var word [indexWord]byte
+	for j, i := range byHash {
+		t := &ix.tokens[i]
+		form, size := t.form, t.size
+		if forms != nil {
+			form, size = forms[j], sizes[j]
+		}
+		binary.LittleEndian.PutUint64(word[0:], t.hash)
+		binary.LittleEndian.PutUint16(word[8:], uint16(t.rows-1))
+		binary.LittleEndian.PutUint16(word[10:], form<<14|size)
+		out = append(out, word[:]...)
+	}
+	out = binary.LittleEndian.AppendUint32(out, uint32(len(byHash)))
+	out = binary.LittleEndian.AppendUint32(out, uint32(len(section)))
+	out = binary.LittleEndian.AppendUint32(out, uint32(universe))
+	out = binary.LittleEndian.AppendUint32(out, uint32(groups))
+	out = binary.LittleEndian.AppendUint32(out, crc32.Checksum(section, castagnoli))
+	out = binary.LittleEndian.AppendUint32(out, crc32.Checksum(out[len(section):], castagnoli))
+	ix.index = out
+
+	return out
+}
+
+// groupRows appends to dst the rows whose group is among the ascending
+// groups, of the codes of rows rows in codes.
+func (x *WordIndex) groupRows(dst []uint32, groups []uint32) []uint32 {
+	member := grow(x.member, (x.groups+63)/64)
+	clear(member)
+	for _, k := range groups {
+		member[k>>6] |= 1 << (k & 63)
+	}
+	x.member = member
+	for r, k := range x.codes {
+		if member[k>>6]&(1<<(k&63)) != 0 {
+			dst = append(dst, uint32(r))
+		}
+	}
+
+	return dst
+}
+
+// readCodes unpacks the codes of the rows, which follow the lists in the
+// decoded lists section from at on.
+func (x *WordIndex) readCodes(at int) error {
+	width := groupWidth(x.groups)
+	packed := x.decoded[at:]
+	if len(packed) != (x.universe*int(width)+7)/8 {
+		return ErrCorrupt
+	}
+	codes, mask := grow(x.codes, x.universe), uint64(1)<<width-1
+	for r := range codes {
+		b := r * int(width)
+		var v uint64
+		if b>>3+8 <= len(packed) {
+			v = binary.LittleEndian.Uint64(packed[b>>3:]) >> (b & 7) & mask
+		} else {
+			for k := range int(width) {
+				v |= uint64(packed[(b+k)>>3]>>((b+k)&7)&1) << k
+			}
+		}
+		if v >= uint64(x.groups) {
+			return ErrCorrupt
+		}
+		codes[r] = uint32(v)
+	}
+	x.codes = codes
+
+	return nil
+}

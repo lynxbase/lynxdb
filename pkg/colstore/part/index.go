@@ -23,13 +23,15 @@ import (
 //	directory  per word: u64 token hash, ascending; u16 rows - 1; u16 the
 //	           list's form << 14 | its bytes
 //	trailer    u32 words, u32 bytes of the lists section, u32 values the
-//	           lists range over, u32 CRC32C of the lists section, u32 CRC32C
-//	           of the directory and the first 16 bytes of the trailer
+//	           lists range over, u32 groups of rows that they range over in
+//	           their place, or 0 (groups.go), u32 CRC32C of the lists
+//	           section, u32 CRC32C of the directory and the first 20 bytes of
+//	           the trailer
 //
 // The chunk's checksum covers what comes before the index, which keeps two:
 // a count of a word's rows reads the directory alone.
 const (
-	indexTrailer = 20
+	indexTrailer = 24
 	indexWord    = 12
 	// The forms of a list of n values among u.
 	listBitmap = 0 // a bit for each of the u values
@@ -95,6 +97,7 @@ type indexBuffers struct {
 	section    []byte
 	index      []byte
 	tail       []byte
+	groups     groupBuffers
 	// collecting is set while the tokens of a column are kept, as id
 	// numbers the value or entry being tokenized; kind is 1 when ids
 	// number values and 2 when they number entries.
@@ -228,9 +231,45 @@ func (w *Writer) columnIndex(c *indexColumn, budget int) []byte {
 	// the ratio the last encoding measured; between the most words that
 	// fit and the fewest that do not, groups of equal rows are tried by
 	// halves.
-	var out []byte
-	lo, hi := 0, len(order)+1
-	scale := 1.0
+	kept := w.searchLists(budget, 0, 1, &ix.tail, func(keep int) ([]byte, int) {
+		index, lists, _ := w.encodeIndex(c, ix.order[:keep], universe)
+
+		return index, lists
+	})
+	out := ix.tail[:0]
+	if kept > 0 {
+		out = ix.tail
+	}
+	// Lists over groups of rows take the place of lists over rows where
+	// they list more words in the budget, or as many in fewer bytes.
+	if c.dict || kept == 0 {
+		return out
+	}
+	index, lists := w.encodeGroups(c, ix.order[:kept])
+	if len(index) > len(out) {
+		return out
+	}
+	g := &ix.groups
+	g.tail = append(g.tail[:0], index...)
+	more := w.searchLists(budget, kept, float64(lists)/float64(w.priced(kept)), &g.tail, func(keep int) ([]byte, int) {
+		return w.encodeGroups(c, ix.order[:keep])
+	})
+	if more == 0 {
+		more = kept
+	}
+	if more > kept || len(g.tail) < len(out) {
+		return g.tail
+	}
+
+	return out
+}
+
+// searchLists returns the most of the priced words, more than lo, whose
+// index that encode makes fits budget, and keeps that index in out; it
+// returns 0 and keeps out when no more fit. scale is the ratio of the bytes
+// of their lists to their prices that it starts from.
+func (w *Writer) searchLists(budget, lo int, scale float64, out *[]byte, encode func(keep int) ([]byte, int)) int {
+	hi, kept := len(w.ix.order)+1, 0
 	for range indexTries {
 		keep := w.fitting(budget, scale)
 		if keep <= lo || keep >= hi {
@@ -239,20 +278,29 @@ func (w *Writer) columnIndex(c *indexColumn, budget int) []byte {
 		if keep <= lo {
 			break
 		}
-		index, lists, raw := w.encodeIndex(c, ix.order[:keep], universe)
-		if raw > 0 {
-			scale = float64(lists) / float64(raw)
+		index, lists := encode(keep)
+		if priced := w.priced(keep); priced > 0 {
+			scale = float64(lists) / float64(priced)
 		}
 		if len(index) > budget {
 			hi = keep
 
 			continue
 		}
-		lo, out = keep, append(ix.tail[:0], index...)
-		ix.tail = out
+		lo, kept, *out = keep, keep, append((*out)[:0], index...)
 	}
 
-	return out
+	return kept
+}
+
+// priced returns the prices of the first keep of the priced words.
+func (w *Writer) priced(keep int) int {
+	n := 0
+	for _, i := range w.ix.order[:keep] {
+		n += int(w.ix.tokens[i].size)
+	}
+
+	return n
 }
 
 // between returns a number of the priced words that ends a group of equal
@@ -315,23 +363,8 @@ func (w *Writer) encodeIndex(c *indexColumn, order []int32, universe int) (index
 	ix.lists = data
 	section := w.blobs.appendBlob(ix.section[:0], data, &w.e.zbuf)
 	ix.section = section
-	out := append(ix.index[:0], section...)
-	var word [indexWord]byte
-	for _, i := range byHash {
-		t := &ix.tokens[i]
-		binary.LittleEndian.PutUint64(word[0:], t.hash)
-		binary.LittleEndian.PutUint16(word[8:], uint16(t.rows-1))
-		binary.LittleEndian.PutUint16(word[10:], t.form<<14|t.size)
-		out = append(out, word[:]...)
-	}
-	out = binary.LittleEndian.AppendUint32(out, uint32(len(byHash)))
-	out = binary.LittleEndian.AppendUint32(out, uint32(len(section)))
-	out = binary.LittleEndian.AppendUint32(out, uint32(universe))
-	out = binary.LittleEndian.AppendUint32(out, crc32.Checksum(section, castagnoli))
-	out = binary.LittleEndian.AppendUint32(out, crc32.Checksum(out[len(section):], castagnoli))
-	ix.index = out
 
-	return out, len(section), len(data)
+	return w.appendWordDirectory(section, byHash, nil, nil, universe, 0), len(section), len(data)
 }
 
 // invert gathers the pairs of column c by token: ix.tokens gets each
@@ -546,6 +579,13 @@ type WordIndex struct {
 	slot     uint32
 	listsCRC uint32
 	entries  bool
+	// groups, when not 0, is the number of groups of rows that the lists
+	// range over; codes holds the group of each row once read, and member
+	// marks the groups of a list.
+	groups   int
+	codes    []uint32
+	member   []uint64
+	glist    []uint32
 	dir      []byte
 	lists    []byte
 	universe int
@@ -572,14 +612,17 @@ func (b *Block) WordIndex(ref *ColumnRef, x *WordIndex) (bool, error) {
 	}
 	tr := ixb[len(ixb)-indexTrailer:]
 	if word, bit := soundBit(b.part.soundIndex, ref.slot); word.Load()&bit == 0 {
-		if crc32.Checksum(ixb[lists:len(ixb)-4], castagnoli) != binary.LittleEndian.Uint32(tr[16:]) {
+		if crc32.Checksum(ixb[lists:len(ixb)-4], castagnoli) != binary.LittleEndian.Uint32(tr[20:]) {
 			return false, ErrCorrupt
 		}
 		word.Or(bit)
 	}
-	x.b, x.slot, x.listsCRC, x.entries = b, ref.slot, binary.LittleEndian.Uint32(tr[12:]), ref.enc == encDict
+	x.b, x.slot, x.listsCRC, x.entries = b, ref.slot, binary.LittleEndian.Uint32(tr[16:]), ref.enc == encDict
 	x.lists, x.dir = ixb[:lists], ixb[lists:lists+words*indexWord]
-	x.universe = int(binary.LittleEndian.Uint32(tr[8:]))
+	x.universe, x.groups = int(binary.LittleEndian.Uint32(tr[8:])), int(binary.LittleEndian.Uint32(tr[12:]))
+	if x.groups != 0 && (x.entries || x.groups > x.universe+1) {
+		return false, ErrCorrupt
+	}
 	x.read, x.offs = false, x.offs[:0]
 
 	return true, nil
@@ -666,15 +709,27 @@ func (x *WordIndex) AppendList(i int, dst []uint32) ([]uint32, error) {
 			x.offs = append(x.offs, at)
 			at += uint32(binary.LittleEndian.Uint16(x.dir[w*indexWord+10:]) & maxListBytes)
 		}
-		if int(at) != len(x.decoded) {
+		if x.groups == 0 && int(at) != len(x.decoded) || x.groups != 0 && int(at) > len(x.decoded) {
 			return dst, ErrCorrupt
+		}
+		if x.groups != 0 {
+			if err := x.readCodes(int(at)); err != nil {
+				return dst, err
+			}
 		}
 		x.read = true
 	}
 	meta := binary.LittleEndian.Uint16(x.dir[i*indexWord+10:])
 	list := x.decoded[x.offs[i] : x.offs[i]+uint32(meta&maxListBytes)]
+	if x.groups == 0 {
+		return readList(dst, list, uint16(meta>>14), x.universe)
+	}
+	var err error
+	if x.glist, err = readList(x.glist[:0], list, uint16(meta>>14), x.groups); err != nil {
+		return dst, err
+	}
 
-	return readList(dst, list, uint16(meta>>14), x.universe)
+	return x.groupRows(dst, x.glist), nil
 }
 
 // readList appends the values of a list in form among universe values.

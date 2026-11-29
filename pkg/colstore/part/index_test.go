@@ -273,3 +273,49 @@ func TestDamagedIndexesFail(t *testing.T) {
 		}
 	}
 }
+
+// templatedDocs returns lines of a few templates with numbers of their own,
+// whose rows hold few sets of the frequent words: the case of groups.
+func templatedDocs(n int) []string {
+	r := rand.New(rand.NewSource(8))
+	templates := []string{
+		"Failed password for invalid user admin from host %d port %d ssh2",
+		"Accepted publickey for root from host %d port %d",
+		"Connection closed by authenticating user git host %d port %d preauth",
+		"Received disconnect from host %d port %d disconnected by user",
+		"pam unix sshd session opened for user deploy by uid %d pid %d",
+		"error maximum authentication attempts exceeded for user oracle host %d port %d",
+	}
+	docs := make([]string, n)
+	for i := range docs {
+		t := templates[min(int(r.ExpFloat64()*1.5), len(templates)-1)]
+		docs[i] = fmt.Sprintf(`{"line":%q}`, fmt.Sprintf(t, r.Intn(1<<20), r.Intn(1<<16))+fmt.Sprintf(" req%d", i))
+	}
+
+	return docs
+}
+
+// A block of templated lines lists its words over groups of rows, which
+// list more of them than lists over rows would, and answer as exactly.
+func TestIndexesGroupTemplatedRows(t *testing.T) {
+	p := buildPart(t, templatedDocs(16384*2), 16384, Options{})
+	grouped := 0
+	var b Block
+	for i := 0; i < p.NumBlocks(); i++ {
+		if err := p.OpenBlock(i, &b); err != nil {
+			t.Fatal(err)
+		}
+		for _, ref := range b.Columns() {
+			if x, err := b.Words(&ref); err == nil && x != nil && x.groups > 0 {
+				grouped++
+				if x.groups > b.Rows/8 {
+					t.Errorf("block %d: %d groups of %d rows", i, x.groups, b.Rows)
+				}
+			}
+		}
+	}
+	if grouped == 0 {
+		t.Fatal("no block lists over groups")
+	}
+	checkIndexes(t, p)
+}
