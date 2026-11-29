@@ -1,6 +1,7 @@
 package part
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
 	"github.com/lynxbase/lynxdb/pkg/colstore/tokenfilter"
 	"github.com/lynxbase/lynxdb/pkg/colstore/variant"
 	"github.com/lynxbase/lynxdb/pkg/vec"
@@ -318,4 +320,78 @@ func TestIndexesGroupTemplatedRows(t *testing.T) {
 		t.Fatal("no block lists over groups")
 	}
 	checkIndexes(t, p)
+}
+
+// Merges keep lists over groups: a block that a merge copies keeps its
+// index byte for byte, and one that it encodes again groups its rows anew.
+func TestMergesKeepIndexesOverGroups(t *testing.T) {
+	key := []string{"src"}
+	build := func(src string) *Part {
+		all := shred.NewBatch(shred.Options{})
+		for i, d := range templatedDocs(16384) {
+			doc := strings.Replace(d, "{", fmt.Sprintf(`{"src":%q,`, src), 1)
+			if err := all.AddJSON([]byte(doc), int64(i)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		all.SortBy(key)
+		var buf bytes.Buffer
+		w := NewWriter(&buf, Options{Ordered: true, SortKey: key})
+		if err := w.WriteBatch(all); err != nil || w.Close() != nil {
+			t.Fatal("write failed")
+		}
+		p, err := Open(buf.Bytes())
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		return p
+	}
+	// index returns the bytes of the index of the line column of block i
+	// of p and whether it ranges over groups.
+	index := func(p *Part, i int) ([]byte, bool) {
+		var b Block
+		if err := p.OpenBlock(i, &b); err != nil {
+			t.Fatal(err)
+		}
+		id, _ := p.PathID("line")
+		ref, ok := b.Column(id, vec.KindString)
+		if !ok || ref.index == 0 {
+			return nil, false
+		}
+		x, err := b.Words(ref)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		return b.data[ref.off+ref.length : ref.off+ref.length+ref.index], x.groups > 0
+	}
+	srcs := []*Part{build("a"), build("b")}
+	want, grouped := index(srcs[0], 0)
+	if !grouped {
+		t.Fatal("the sources list over rows, so the test checks nothing")
+	}
+	for _, blockRows := range []int{16384, 8192} {
+		var buf bytes.Buffer
+		w := NewWriter(&buf, Options{Ordered: true, SortKey: key})
+		if err := Merge(w, srcs, blockRows); err != nil || w.Close() != nil {
+			t.Fatal("merge failed")
+		}
+		copied := w.copied > 0
+		if copied != (blockRows == 16384) {
+			t.Fatalf("blocks of %d rows: %d copied", blockRows, w.copied)
+		}
+		m, err := Open(buf.Bytes())
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, grouped := index(m, 0)
+		if !grouped {
+			t.Errorf("blocks of %d rows: the merge lists over rows", blockRows)
+		}
+		if copied && !bytes.Equal(got, want) {
+			t.Error("a copied block's index differs from its source's")
+		}
+		checkIndexes(t, m)
+	}
 }
