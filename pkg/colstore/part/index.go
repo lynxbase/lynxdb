@@ -41,6 +41,9 @@ const (
 	// indexShare is the part of a block's encoded bytes that the lists and
 	// directories of its indexed columns take at most, one in this many.
 	indexShare = 12
+	// indexTries bounds the encodings of the lists of a column that the
+	// search for the most words within its budget makes.
+	indexTries = 6
 	// maxListBytes bounds the bytes of one list, which the directory holds
 	// in 14 bits: a bitmap of 65,536 values takes 8,192.
 	maxListBytes = 1<<14 - 1
@@ -85,7 +88,6 @@ type indexBuffers struct {
 	tokens     []indexToken
 	order      []int32
 	byHash     []int32
-	kept       int
 	postings   []uint32
 	which      []uint32
 	rowIDs     []uint32
@@ -224,29 +226,59 @@ func (w *Writer) columnIndex(c *indexColumn, budget int) []byte {
 		return cmp.Compare(x.hash, y.hash)
 	})
 	ix.order = order
-	// The lists compress together, which the prices do not know: once the
-	// words that fit at their own size are encoded, the words that fit at
-	// the measured ratio are tried, as long as the result fits.
+	// The lists compress together, which the prices do not know. The words
+	// that fit at their own size are encoded first, then those that fit at
+	// the ratio the last encoding measured; between the most words that
+	// fit and the fewest that do not, groups of equal rows are tried by
+	// halves.
 	var out []byte
+	lo, hi := 0, len(order)+1
 	scale := 1.0
-	for try := 0; try < 3; try++ {
+	for range indexTries {
 		keep := w.fitting(budget, scale)
-		if keep == 0 || out != nil && keep <= ix.kept {
+		if keep <= lo || keep >= hi {
+			keep = w.between(lo, hi)
+		}
+		if keep <= lo {
 			break
 		}
 		index, lists, raw := w.encodeIndex(c, ix.order[:keep], universe)
+		if raw > 0 {
+			scale = float64(lists) / float64(raw)
+		}
 		if len(index) > budget {
-			break
+			hi = keep
+
+			continue
 		}
-		out, ix.kept = append(ix.tail[:0], index...), keep
+		lo, out = keep, append(ix.tail[:0], index...)
 		ix.tail = out
-		if raw == 0 || lists >= raw {
-			break
-		}
-		scale = float64(lists) / float64(raw)
 	}
 
 	return out
+}
+
+// between returns a number of the priced words that ends a group of equal
+// rows, more than lo and fewer than hi and near their middle, or lo when no
+// group ends between them.
+func (w *Writer) between(lo, hi int) int {
+	ix := &w.ix
+	ends := func(k int) bool {
+		return k == len(ix.order) || ix.tokens[ix.order[k-1]].rows != ix.tokens[ix.order[k]].rows
+	}
+	mid := lo + (hi-lo)/2
+	for k := max(mid, lo+1); k < hi && k <= len(ix.order); k++ {
+		if ends(k) {
+			return k
+		}
+	}
+	for k := mid - 1; k > lo; k-- {
+		if ends(k) {
+			return k
+		}
+	}
+
+	return lo
 }
 
 // fitting returns how many of the priced words, most rows first and whole
