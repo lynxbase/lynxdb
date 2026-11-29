@@ -214,11 +214,12 @@ func (s *Store) Load(ctx context.Context, since int64, cores int, fill func(*Loa
 	s.loads.Add(1)
 	s.appending.RUnlock()
 	defer s.loads.Done()
-	if procs := runtime.GOMAXPROCS(0); cores <= 0 || cores > procs {
-		cores = procs
+	busy := runtime.GOMAXPROCS(0)
+	if cores > 0 && cores < busy {
+		busy = cores
 	}
 	l := &Loader{s: s, ctx: ctx, Since: math.MinInt64, At: timeNow().UnixNano(),
-		slots: loadSlots(cores), cores: make(coreGate, cores)}
+		slots: loadSlots(busy), cores: make(coreGate, busy)}
 	if since != 0 {
 		l.Since = s.partitionStart(since)
 	}
