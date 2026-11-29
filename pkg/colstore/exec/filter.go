@@ -180,6 +180,9 @@ func (w *worker) decide(p *pred) verdict {
 
 		return v
 	case predNot:
+		if p.within {
+			return w.decideWithin(p)
+		}
 		switch w.decide(p.args[0]) {
 		case none:
 			return all
@@ -253,6 +256,65 @@ func (w *worker) decide(p *pred) verdict {
 	}
 
 	return some
+}
+
+// decideWithin settles the complement of a match within the rows that hold
+// a string at its path.
+func (w *worker) decideWithin(p *pred) verdict {
+	if w.shared != nil {
+		return some
+	}
+	ref := w.ref(p.path, vec.KindString)
+	if ref == nil {
+		return none
+	}
+	switch w.decide(p.args[0]) {
+	case none:
+		if ref.Count == w.rows {
+			return all
+		}
+	case all:
+		return none
+	}
+
+	return some
+}
+
+// evalWithin selects the rows that hold a string at the path of p for which
+// its argument is false.
+func (w *worker) evalWithin(p *pred, depth int) (verdict, error) {
+	if !w.has(p.path, vec.KindString) {
+		return none, nil
+	}
+	v, err := w.eval(p.args[0], depth)
+	if err != nil || v == all {
+		return none, err
+	}
+	var valid vec.Bitmap
+	switch {
+	case w.shared != nil:
+		valid = w.sharedColumn(p.path, vec.KindString).Valid
+	case w.ref(p.path, vec.KindString).Count < w.rows:
+		if valid, err = w.presence(p.path, vec.KindString); err != nil {
+			return none, err
+		}
+	}
+	if v == none {
+		if valid == nil {
+			return all, nil
+		}
+		vec.MaskFromBitmap(w.mask(depth), valid)
+
+		return some, nil
+	}
+	s := &w.sels[depth]
+	w.toMask(s)
+	vec.MaskNot(s.mask, s.mask)
+	if valid != nil {
+		vec.MaskAndBitmap(s.mask, valid)
+	}
+
+	return some, nil
 }
 
 // evalAny selects the rows in which a string column of the block, whatever
@@ -526,6 +588,9 @@ func (w *worker) eval(p *pred, depth int) (verdict, error) {
 	case predOr:
 		return w.evalOr(p, depth)
 	case predNot:
+		if p.within {
+			return w.evalWithin(p, depth)
+		}
 		v, err := w.eval(p.args[0], depth)
 		switch {
 		case err != nil:

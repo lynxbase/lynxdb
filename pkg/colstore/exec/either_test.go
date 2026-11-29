@@ -85,3 +85,49 @@ func TestAlternativesSkipBlocks(t *testing.T) {
 		})
 	}
 }
+
+// A field search under NOT holds where the field holds a string without the
+// word: not where it is missing, null, a number or an array.
+func TestFalseMatchHoldsWhereTheFieldHoldsAString(t *testing.T) {
+	var docs [][]byte
+	for i := 0; i < 3000; i++ {
+		doc := fmt.Sprintf(`{"ts":%d`, 1_700_000_000_000_000+int64(i)*1000)
+		switch i % 7 {
+		case 0:
+		case 1:
+			doc += `,"f":null`
+		case 2:
+			doc += fmt.Sprintf(`,"f":%d`, i)
+		case 3:
+			doc += `,"f":["word","other"]`
+		case 4:
+			doc += `,"f":"a word here"`
+		default:
+			doc += fmt.Sprintf(`,"f":"text %d"`, i%5)
+		}
+		// Whole blocks without the word let the token filters decide.
+		if i >= 2048 && i%7 == 4 {
+			doc = fmt.Sprintf(`{"ts":%d,"f":"no such thing"`, 1_700_000_000_000_000+int64(i)*1000)
+		}
+		docs = append(docs, []byte(doc+"}"))
+	}
+	rows := referenceRows(t, docs, "ts")
+	word := tokenfilter.Word("word").IgnoreCase()
+	for _, l := range []layout{{name: "blocks", blockRows: 512, parts: 2}, {name: "one block", blockRows: 1 << 16, parts: 1}} {
+		tbl := buildTable(t, docs, "ts", l)
+		snap := tbl.Snapshot()
+		for _, filter := range []*exec.Expr{
+			exec.Eq(exec.Match(anyOf("f"), word), exec.Bool(false)),
+			exec.Eq(exec.Match(str("f"), word), exec.Bool(false)),
+			exec.And(exec.Eq(exec.Match(anyOf("f"), word), exec.Bool(false)), exec.Match(anyOf("f"), tokenfilter.Word("text").IgnoreCase())),
+			exec.Or(exec.Eq(exec.Match(anyOf("f"), word), exec.Bool(false)), exec.Eq(num("f"), exec.Int(9))),
+			exec.Not(exec.Eq(exec.Match(anyOf("f"), word), exec.Bool(false))),
+		} {
+			count := &exec.Aggregate{Input: &exec.Scan{Filter: filter}, Aggs: []exec.Agg{{Name: "count", Func: exec.Count}}}
+			check(t, snap, rows, count, false, 2)
+			ids := &exec.Project{Input: &exec.Scan{Filter: filter}, Exprs: []exec.Named{named("ts", num("ts"))}}
+			check(t, snap, rows, ids, false, 2)
+		}
+		snap.Release()
+	}
+}

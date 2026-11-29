@@ -484,6 +484,9 @@ type pred struct {
 	kinds uint8
 	// cost orders the arguments of an And, cheapest first.
 	cost int
+	// within makes a predNot the complement of its argument within the rows
+	// that hold a string at path, as a field search under NOT is.
+	within bool
 	// probe, when not zero, numbers a text match whose tokens the token
 	// filters of an opened block can rule out. An equality goes without:
 	// its column's dictionary answers it for less than the filter pages
@@ -577,6 +580,14 @@ func (q *query) pred(e *Expr, depth int) (*pred, error) {
 		if len(e.Args) != 2 || e.Args[0] == nil || e.Args[1] == nil {
 			return nil, unsupported("a comparison takes two arguments")
 		}
+		if m := falseMatch(e); m != nil {
+			arg, err := q.pred(m, depth)
+			if err != nil {
+				return nil, err
+			}
+
+			return &pred{kind: predNot, within: true, path: arg.path, args: []*pred{arg}, cost: arg.cost}, nil
+		}
 
 		return q.comparison(e.Op, e.Args[0], e.Args[1], depth)
 	case OpColumn:
@@ -611,6 +622,27 @@ func (q *query) pred(e *Expr, depth int) (*pred, error) {
 	}
 
 	return q.predExpr(e, depth)
+}
+
+// falseMatch returns the match of a string column that e, an equality of
+// it with false, asks to be false, or nil. A match gives no value where the
+// column holds no string, so the equality holds where the column holds a
+// string without the pattern, which is how a field search reads under NOT.
+func falseMatch(e *Expr) *Expr {
+	if e.Op != OpEq {
+		return nil
+	}
+	m, lit := e.Args[0], e.Args[1]
+	if m.Op == OpLiteral {
+		m, lit = lit, m
+	}
+	if m.Op != OpMatch || lit.Op != OpLiteral || lit.Value.Kind != vec.KindBool || lit.Value.Bool ||
+		len(m.Args) != 1 || m.Args[0] == nil || m.Args[0].Op != OpColumn ||
+		(m.Args[0].Kind != vec.KindString && m.Args[0].Kind != KindAny) {
+		return nil
+	}
+
+	return m
 }
 
 // predExpr returns the filter node that is true where the scalar expression
