@@ -110,6 +110,9 @@ const (
 type Store struct {
 	dir  *Dir
 	opts StoreOptions
+	// writes counts, by tier, what the writes of parts held since the
+	// store opened.
+	writes [maxCountedTier + 1]tierCounts
 
 	wake    chan struct{}
 	done    chan struct{}
@@ -1639,6 +1642,7 @@ func (rm *rangeMerges) merge(r *mergeRange) error {
 	if err := w.Close(); err != nil {
 		return err
 	}
+	rm.s.countWrites(rm.meta.Tier, w)
 	if len(rm.opts.SortKey) > 0 && pf.size >= 64<<20 {
 		return pf.writeRecentFields()
 	}
@@ -1731,4 +1735,47 @@ func (s *Store) giveWay() error {
 	}
 
 	return nil
+}
+
+// maxCountedTier is the highest tier whose writes are counted apart; higher
+// tiers count with it.
+const maxCountedTier = 7
+
+// tierCounts holds what the parts written at one tier held.
+type tierCounts struct {
+	parts, rows, blocks, copied, indexed atomic.Int64
+}
+
+// TierWrites tells what the parts written at a tier since the store opened
+// held: their rows and blocks, the blocks taken over as their source stored
+// them, and those whose lists of words were built.
+type TierWrites struct {
+	Tier                                 int
+	Parts, Rows, Blocks, Copied, Indexed int64
+}
+
+// countWrites adds the part that w wrote at tier to the counts.
+func (s *Store) countWrites(tier int, w *part.Writer) {
+	rows, blocks, copied, indexed := w.Counts()
+	c := &s.writes[min(max(tier, 0), maxCountedTier)]
+	c.parts.Add(1)
+	c.rows.Add(int64(rows))
+	c.blocks.Add(int64(blocks))
+	c.copied.Add(int64(copied))
+	c.indexed.Add(int64(indexed))
+}
+
+// Writes returns, by tier, what the parts that the store wrote since it
+// opened held, for the tiers it wrote at.
+func (s *Store) Writes() []TierWrites {
+	var out []TierWrites
+	for t := range s.writes {
+		c := &s.writes[t]
+		if n := c.parts.Load(); n > 0 {
+			out = append(out, TierWrites{Tier: t, Parts: n, Rows: c.rows.Load(), Blocks: c.blocks.Load(),
+				Copied: c.copied.Load(), Indexed: c.indexed.Load()})
+		}
+	}
+
+	return out
 }

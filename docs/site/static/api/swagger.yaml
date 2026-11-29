@@ -2256,6 +2256,22 @@ components:
         runs_to_merge:
           type: integer
           description: Sorted runs that background merging is still to merge; with merges_running at zero the index is quiet
+        writes_by_tier:
+          type: array
+          description: >-
+            What the parts written since the index was opened held, by tier: 0 for the runs that
+            flushes write, higher for merges. Each tier gives its parts, rows and blocks, the blocks
+            a merge took over as their source stored them (blocks_copied), and those whose lists of
+            words were built (blocks_listed). Absent before the first write.
+          items:
+            type: object
+            properties:
+              tier: {type: integer}
+              parts: {type: integer}
+              rows: {type: integer}
+              blocks: {type: integer}
+              blocks_copied: {type: integer}
+              blocks_listed: {type: integer}
         first_event:
           type: string
           format: date-time

@@ -235,6 +235,7 @@ func (s *Store) writeRunPart(p *runPart) (*PartFile, error) {
 	if err := pw.Close(); err != nil {
 		return fail(err)
 	}
+	s.countWrites(0, pw)
 
 	return pf, nil
 }

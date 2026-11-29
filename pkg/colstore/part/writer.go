@@ -97,6 +97,8 @@ type Writer struct {
 	times []int64
 	// copied counts the blocks taken over from other parts as stored.
 	copied int
+	// listed counts the blocks whose lists of words the writer built.
+	listed int
 	// groups holds the offset, length and stripe count of every filter
 	// group written.
 	groups []byte
@@ -352,7 +354,7 @@ func (w *Writer) Reset(out io.Writer, opts Options) {
 	if w.writerBuffers == nil {
 		w.writerBuffers = writerPool.Get()
 	}
-	w.w, w.opts, w.off, w.err, w.copied = out, opts, 0, nil, 0
+	w.w, w.opts, w.off, w.err, w.copied, w.listed = out, opts, 0, nil, 0, 0
 	w.dropPlans()
 	w.dry = false
 	clear(w.tried)
@@ -2129,4 +2131,11 @@ func (d *dictBuilder) sampleAllDistinct(c *shred.Column) bool {
 	}
 
 	return true
+}
+
+// Counts returns the rows and blocks of the part so far, the blocks of them
+// taken over as their source stored them, and those whose lists of words
+// the writer built.
+func (w *Writer) Counts() (rows uint64, blocks, copied, indexed int) {
+	return w.rows, len(w.index) / indexEntrySize, w.copied, w.listed
 }

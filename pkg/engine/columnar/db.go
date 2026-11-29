@@ -367,7 +367,10 @@ type IndexStats struct {
 	// of sorted runs still to be merged; the index is quiet when both are
 	// zero.
 	Merges, RunsToMerge int
-	Settings            Settings
+	// Writes tells, by tier, what the parts written since the index was
+	// opened held.
+	Writes   []colstore.TierWrites
+	Settings Settings
 }
 
 // Stats describes every index, in the order of their names.
@@ -395,6 +398,7 @@ func (db *DB) Index(name string) (IndexStats, bool) {
 	defer snap.Release()
 	st := IndexStats{Name: name, Rows: buffered.Rows, Settings: settings}
 	st.Merges, st.RunsToMerge = s.MergeState()
+	st.Writes = s.Writes()
 	first, last := buffered.First, buffered.Last
 	for _, h := range snap.Parts() {
 		if st.Rows == 0 || h.MinTime < first {

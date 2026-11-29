@@ -196,7 +196,7 @@ func (w *Writer) buildIndexes() {
 	for _, c := range ix.cols {
 		text += int(w.ents[c.ent].length)
 	}
-	block := len(w.block)
+	block, indexed := len(w.block), false
 	// The chunks lie in the order of their entries; indexes go in from the
 	// last, so that the offsets of those before stay.
 	for k := len(ix.cols) - 1; k >= 0; k-- {
@@ -212,9 +212,13 @@ func (w *Writer) buildIndexes() {
 		ent.length += uint32(len(index))
 		ent.index = uint32(len(index))
 		ent.flags |= flagIndexed
+		indexed = true
 		for j := c.ent + 1; j < len(w.ents); j++ {
 			w.ents[j].off += uint32(len(index))
 		}
+	}
+	if indexed {
+		w.listed++
 	}
 }
 
