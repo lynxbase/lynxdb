@@ -330,6 +330,21 @@ func (p *Part) addFooter(u *Usage) int {
 
 // walkChunk adds the sections of a chunk to c from their heads alone.
 func walkChunk(c *ColumnUsage, kind vec.Kind, enc, flags uint8, count int, chunk []byte) {
+	if flags&flagIndexed != 0 {
+		ref := ColumnRef{length: uint32(len(chunk))}
+		if !ref.splitIndex(chunk) {
+			c.Sections["unparsed"] = c.Sections["unparsed"].add(1, count, int64(len(chunk)), 0)
+
+			return
+		}
+		index := chunk[ref.length:]
+		tr := index[len(index)-indexTrailer:]
+		words, lists := int(binary.LittleEndian.Uint32(tr)), int(binary.LittleEndian.Uint32(tr[4:]))
+		_, _, raw, _ := blobSpan(index)
+		c.Sections["index.lists"] = c.Sections["index.lists"].add(1, words, int64(lists), int64(raw))
+		c.Sections["index.directory"] = c.Sections["index.directory"].add(1, words, int64(words*indexWord+indexTrailer), 0)
+		chunk = chunk[:ref.length]
+	}
 	s := sectionWalk{c: c, src: chunk, ok: true}
 	if flags&flagSparse != 0 {
 		mode := uint8(len(presenceNames))

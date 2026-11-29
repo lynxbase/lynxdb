@@ -119,6 +119,9 @@ const (
 	// flagPaged marks a string or variant column whose values, or the
 	// entries of its dictionary, are a paged section (pages.go).
 	flagPaged = 8
+	// flagIndexed marks a column whose chunk ends in an index of its words
+	// (index.go).
+	flagIndexed = 16
 )
 
 // maxCounted is the most entries of a dictionary whose rows are counted.

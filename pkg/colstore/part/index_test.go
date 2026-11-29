@@ -1,0 +1,199 @@
+package part
+
+import (
+	"encoding/base64"
+	"encoding/hex"
+	"fmt"
+	"math/rand"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/lynxbase/lynxdb/pkg/colstore/tokenfilter"
+	"github.com/lynxbase/lynxdb/pkg/colstore/variant"
+	"github.com/lynxbase/lynxdb/pkg/vec"
+)
+
+// wantPostings returns, by token hash, the rows of a decoded column (the
+// entries of a dictionary) whose strings hold it, and the rows of each.
+func wantPostings(c *vec.Column, kind vec.Kind, rows int) (ids map[uint64][]uint32, holders map[uint64]int) {
+	ids, holders = map[uint64][]uint32{}, map[uint64]int{}
+	add := func(id uint32, value []byte, weight int) {
+		var hs []uint64
+		if kind == vec.KindVariant {
+			variant.ForEachString(value, func(s []byte) { hs = tokenfilter.AppendHashes(hs, s) })
+		} else {
+			hs = tokenfilter.AppendHashes(nil, value)
+		}
+		slices.Sort(hs)
+		for _, h := range slices.Compact(hs) {
+			ids[h] = append(ids[h], id)
+			holders[h] += weight
+		}
+	}
+	if c.Layout == vec.Dict {
+		weights := make([]int, c.DictLen())
+		for r := 0; r < rows; r++ {
+			if c.IsValid(r) {
+				weights[c.Code(r)]++
+			}
+		}
+		for e := 0; e < c.DictLen(); e++ {
+			add(uint32(e), c.DictValue(e), weights[e])
+		}
+
+		return ids, holders
+	}
+	for r := 0; r < rows; r++ {
+		if c.IsValid(r) {
+			add(uint32(r), c.Bytes(r), 1)
+		}
+	}
+
+	return ids, holders
+}
+
+// checkIndexes requires every indexed column of p to list exactly the values
+// that hold each word with at least T rows, T its own, and to list no word
+// of fewer rows; it returns the indexed columns by path.
+func checkIndexes(t *testing.T, p *Part) map[string]int {
+	t.Helper()
+	found := map[string]int{}
+	var b Block
+	var x WordIndex
+	for i := 0; i < p.NumBlocks(); i++ {
+		if err := p.OpenBlock(i, &b); err != nil {
+			t.Fatal(err)
+		}
+		for _, ref := range b.Columns() {
+			ok, err := b.WordIndex(&ref, &x)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !ok {
+				continue
+			}
+			name := p.Paths()[ref.PathID]
+			found[name]++
+			var c vec.Column
+			if err := b.Decode(&ref, &c); err != nil {
+				t.Fatal(err)
+			}
+			ids, holders := wantPostings(&c, ref.Kind, b.Rows)
+			least := 1 << 30
+			for w := 0; w < x.Words(); w++ {
+				h := x.Hash(w)
+				if w > 0 && x.Hash(w-1) >= h {
+					t.Fatalf("%s block %d: directory out of order", name, i)
+				}
+				got, err := x.AppendList(w, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !slices.Equal(got, ids[h]) || x.Rows(w) != holders[h] {
+					t.Fatalf("%s block %d word %d: %d values (%d rows), want %d (%d)", name, i, w, len(got), x.Rows(w), len(ids[h]), holders[h])
+				}
+				least = min(least, x.Rows(w))
+			}
+			if x.Words() > 0 && least < listFloor {
+				t.Fatalf("%s block %d lists a word of %d rows", name, i, least)
+			}
+			for h, n := range holders {
+				if _, listed := x.Find(h); n > least && !listed && x.Words() > 0 {
+					t.Fatalf("%s block %d: a word of %d rows has no list, one of %d has", name, i, n, least)
+				}
+			}
+		}
+	}
+
+	return found
+}
+
+func TestIndexesListTheValuesOfFrequentWords(t *testing.T) {
+	docs := pagedDocs(20000)
+	p := buildPart(t, docs, 16384, Options{})
+	found := checkIndexes(t, p)
+	for _, want := range []string{"text", "dict", "sparse", "arr"} {
+		if found[want] == 0 {
+			t.Errorf("%s has no index; indexed: %v", want, found)
+		}
+	}
+	// The whole column still decodes.
+	got, _ := readAll(t, p)
+	for i := range docs {
+		if !sameJSON(t, got[i], docs[i]) {
+			t.Fatalf("row %d\n got  %s\n want %s", i, got[i], docs[i])
+		}
+	}
+}
+
+// adversarialDocs returns documents whose text resists an index: tokens that
+// never repeat, base64 and hex runs, values of a megabyte, a vocabulary larger
+// than the block, as the only column or beside others.
+func adversarialDocs(kind string, n int) []string {
+	r := rand.New(rand.NewSource(int64(len(kind))))
+	random := func(k int) []byte {
+		b := make([]byte, k)
+		r.Read(b)
+
+		return b
+	}
+	docs := make([]string, n)
+	for i := range docs {
+		var text string
+		switch kind {
+		case "unique":
+			text = fmt.Sprintf("tok%d other%d x%dy", i, i*7, i*13)
+		case "base64":
+			text = base64.StdEncoding.EncodeToString(random(60))
+		case "hex":
+			text = hex.EncodeToString(random(40)) + " " + hex.EncodeToString(random(16))
+		case "huge":
+			text = "start " + strings.Repeat(fmt.Sprintf("w%d ", r.Intn(1<<20)), 1+r.Intn(3))
+			if i%4000 == 0 {
+				text += base64.StdEncoding.EncodeToString(random(1 << 20))
+			}
+		case "vocabulary":
+			var b strings.Builder
+			for k := 0; k < 20; k++ {
+				fmt.Fprintf(&b, "v%d ", r.Intn(200000))
+			}
+			text = b.String()
+		}
+		docs[i] = fmt.Sprintf(`{"text":%q}`, text)
+		if kind == "vocabulary" && i%2 == 0 {
+			// Text first in the block, then columns that grow it.
+			docs[i] = fmt.Sprintf(`{"text":%q,"a":%d,"b":%q,"c":%d}`, text, r.Int63(), hex.EncodeToString(random(8)), i)
+		}
+	}
+
+	return docs
+}
+
+// The lists and directories of a block never take more than its share of
+// the block's bytes, whatever the text.
+func TestIndexesKeepToTheirShareOfTheBlock(t *testing.T) {
+	for _, kind := range []string{"unique", "base64", "hex", "huge", "vocabulary"} {
+		docs := adversarialDocs(kind, 16384*2)
+		p := buildPart(t, docs, 16384, Options{})
+		var b Block
+		var x WordIndex
+		for i := 0; i < p.NumBlocks(); i++ {
+			if err := p.OpenBlock(i, &b); err != nil {
+				t.Fatal(err)
+			}
+			index, chunks := 0, 0
+			for _, ref := range b.Columns() {
+				chunks += ref.Size()
+				if ok, err := b.WordIndex(&ref, &x); ok && err == nil {
+					index += int(ref.index)
+				}
+			}
+			// The share is of the block before its indexes.
+			if before := chunks - index; index > before/indexShare+indexTrailer {
+				t.Errorf("%s block %d: index %d bytes of a block of %d, more than 1/%d", kind, i, index, before, indexShare)
+			}
+		}
+		checkIndexes(t, p)
+	}
+}

@@ -1,0 +1,675 @@
+package part
+
+import (
+	"cmp"
+	"encoding/binary"
+	"hash/crc32"
+	"math/bits"
+	"slices"
+
+	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
+	"github.com/lynxbase/lynxdb/pkg/vec"
+)
+
+// A large text column of a block, one whose text is paged and that gets a
+// token filter of its own, ends in an index of its words: an exact list of
+// the values that hold each word in at least T rows, and the number of
+// those rows. Lists range over rows in a flat chunk and over entries in a
+// dictionary chunk. The index follows the chunk's sections and ends in a
+// trailer, so that a reader finds it from the end:
+//
+//	lists      one section, as appendBlob writes it, of every list end to end
+//	           in the order of the directory
+//	directory  per word: u64 token hash, ascending; u16 rows - 1; u16 the
+//	           list's form << 14 | its bytes
+//	trailer    u32 words, u32 bytes of the lists section, u32 values the
+//	           lists range over, u32 CRC32C of the lists, the directory and
+//	           the first 12 bytes of the trailer
+//
+// The chunk's checksum covers what comes before the index, which keeps one.
+const (
+	indexTrailer = 16
+	indexWord    = 12
+	// The forms of a list of n values among u.
+	listBitmap = 0 // a bit for each of the u values
+	listRuns   = 1 // uvarint runs, then per run the gap before it and its length - 1
+	listEF     = 2 // uvarint n, then Elias-Fano: low bits, then high bits in unary
+	// listFloor is the fewest rows of a word that the budget lets have a
+	// list: below it a list is no cheaper than the pages it spares.
+	listFloor = 4
+	// indexShare is the part of a block's encoded bytes that the lists and
+	// directories of its indexed columns take at most, one in this many.
+	indexShare = 12
+	// maxListBytes bounds the bytes of one list, which the directory holds
+	// in 14 bits: a bitmap of 65,536 values takes 8,192.
+	maxListBytes = 1<<14 - 1
+)
+
+// indexColumn is a column of the block being written that gets an index.
+type indexColumn struct {
+	// ent numbers its directory entry among the block's; from and to bound
+	// its tokens among the writer's pairs.
+	ent      int
+	from, to int
+	col      *shred.Column
+	dict     bool
+	// values is the number of values or entries; entryRows holds the rows
+	// of each entry of a dictionary.
+	values    int
+	entryRows []uint32
+	// cutsAt bounds the values of its pages among the writer's cuts.
+	cutsFrom, cutsTo int
+}
+
+// indexToken is one word of an indexed column while its index is built.
+type indexToken struct {
+	hash  uint64
+	at, n uint32
+	// last is one more than the last value counted for the token.
+	last       uint32
+	rows       uint32
+	form, size uint16
+}
+
+// indexBuffers holds what building the indexes of a block reuses.
+type indexBuffers struct {
+	// pairHashes and pairIDs hold each token of a value of the columns
+	// being collected, with the number of its value or entry.
+	pairHashes []uint64
+	pairIDs    []uint32
+	cols       []indexColumn
+	cuts       []int
+	entryRows  []uint32
+	slots      []int32
+	tokens     []indexToken
+	order      []int32
+	byHash     []int32
+	kept       int
+	postings   []uint32
+	which      []uint32
+	rowIDs     []uint32
+	lists      []byte
+	section    []byte
+	index      []byte
+	tail       []byte
+	// collecting is set while the tokens of a column are kept, as id
+	// numbers the value or entry being tokenized; kind is 1 when ids
+	// number values and 2 when they number entries.
+	collecting bool
+	id         uint32
+	idKind     uint8
+}
+
+// collects reports whether the writer keeps the tokens of column c with the
+// values that hold them, for an index: a large string or variant column
+// whose tokens a filter holds.
+func (w *Writer) collects(c *shred.Column) bool {
+	return (c.Kind == vec.KindString || c.Kind == vec.KindVariant) && len(c.Data) >= w.pagedFrom &&
+		!w.opts.NoTokenFilter && !w.wordless && !w.dry
+}
+
+// keepPairs adds the hashes of the value being tokenized to the pairs.
+func (w *Writer) keepPairs(hashes []uint64) {
+	ix := &w.ix
+	for _, h := range hashes {
+		ix.pairHashes = append(ix.pairHashes, h)
+		ix.pairIDs = append(ix.pairIDs, ix.id)
+	}
+}
+
+// indexed records ent, just finished, as a column of the block that gets an
+// index when its text went to pages and it gets a filter of its own, and
+// drops its pairs otherwise.
+func (w *Writer) indexed(c *shred.Column, from, encoded int) {
+	ix := &w.ix
+	ent := &w.ents[len(w.ents)-1]
+	dict := ent.enc == encDict
+	ok := ent.flags&flagPaged != 0 && encoded >= w.columnBytes &&
+		(dict && ix.idKind == 2 || ent.enc == encFlat && ix.idKind == 1)
+	if !ok {
+		ix.pairHashes, ix.pairIDs = ix.pairHashes[:from], ix.pairIDs[:from]
+
+		return
+	}
+	col := indexColumn{ent: len(w.ents) - 1, from: from, to: len(ix.pairHashes), col: c, dict: dict, values: c.Count}
+	cuts := w.valueCuts
+	if dict {
+		col.values = len(w.dict.order)
+		cuts = w.entryCuts
+		at := len(ix.entryRows)
+		for range col.values {
+			ix.entryRows = append(ix.entryRows, 0)
+		}
+		rows := ix.entryRows[at:]
+		for _, code := range w.dict.codes {
+			rows[w.dict.rank[code]]++
+		}
+		col.entryRows = rows
+	}
+	col.cutsFrom = len(ix.cuts)
+	ix.cuts = append(ix.cuts, cuts...)
+	col.cutsTo = len(ix.cuts)
+	ix.cols = append(ix.cols, col)
+}
+
+// buildIndexes appends the index of each column of the block that gets one
+// to its chunk, within the budget of the block's bytes.
+func (w *Writer) buildIndexes() {
+	ix := &w.ix
+	if len(ix.cols) == 0 {
+		return
+	}
+	text := 0
+	for _, c := range ix.cols {
+		text += int(w.ents[c.ent].length)
+	}
+	block := len(w.block)
+	// The chunks lie in the order of their entries; indexes go in from the
+	// last, so that the offsets of those before stay.
+	for k := len(ix.cols) - 1; k >= 0; k-- {
+		c := &ix.cols[k]
+		ent := &w.ents[c.ent]
+		budget := block / indexShare * int(ent.length) / max(text, 1)
+		index := w.columnIndex(c, budget)
+		if len(index) == 0 {
+			continue
+		}
+		end := int(ent.off + ent.length)
+		w.block = slices.Insert(w.block, end, index...)
+		ent.length += uint32(len(index))
+		ent.flags |= flagIndexed
+		for j := c.ent + 1; j < len(w.ents); j++ {
+			w.ents[j].off += uint32(len(index))
+		}
+	}
+}
+
+// resetIndexes empties what the indexes of a block were built from.
+func (w *Writer) resetIndexes() {
+	ix := &w.ix
+	ix.pairHashes, ix.pairIDs, ix.cols, ix.cuts, ix.entryRows = ix.pairHashes[:0], ix.pairIDs[:0], ix.cols[:0], ix.cuts[:0], ix.entryRows[:0]
+	ix.collecting, ix.idKind = false, 0
+}
+
+// columnIndex returns the index of column c whose lists and directory take
+// at most budget bytes, or nil when no word gets a list.
+func (w *Writer) columnIndex(c *indexColumn, budget int) []byte {
+	ix := &w.ix
+	w.invert(c)
+	universe := c.values
+	if !c.dict {
+		universe = w.blockRows
+	}
+	// The words of at least listFloor rows, most rows first, priced.
+	order := ix.order[:0]
+	for i := range ix.tokens {
+		t := &ix.tokens[i]
+		if t.rows < listFloor {
+			continue
+		}
+		t.form, t.size = listForm(w.listIDs(c, t), universe)
+		if int(t.size) > maxListBytes {
+			continue
+		}
+		order = append(order, int32(i))
+	}
+	slices.SortFunc(order, func(a, b int32) int {
+		x, y := &ix.tokens[a], &ix.tokens[b]
+		if x.rows != y.rows {
+			return cmp.Compare(y.rows, x.rows)
+		}
+
+		return cmp.Compare(x.hash, y.hash)
+	})
+	ix.order = order
+	// The lists compress together, which the prices do not know: once the
+	// words that fit at their own size are encoded, the words that fit at
+	// the measured ratio are tried, as long as the result fits.
+	var out []byte
+	scale := 1.0
+	for try := 0; try < 3; try++ {
+		keep := w.fitting(budget, scale)
+		if keep == 0 || out != nil && keep <= ix.kept {
+			break
+		}
+		index, lists, raw := w.encodeIndex(c, ix.order[:keep], universe)
+		if len(index) > budget {
+			break
+		}
+		out, ix.kept = append(ix.tail[:0], index...), keep
+		ix.tail = out
+		if raw == 0 || lists >= raw {
+			break
+		}
+		scale = float64(lists) / float64(raw)
+	}
+
+	return out
+}
+
+// fitting returns how many of the priced words, most rows first and whole
+// groups of equal rows, fit budget with their lists at scale of their size.
+func (w *Writer) fitting(budget int, scale float64) int {
+	ix := &w.ix
+	cost, keep := float64(indexTrailer+binaryMaxVarint), 0
+	for i := 0; i < len(ix.order); {
+		j, group := i, 0.0
+		for ; j < len(ix.order) && ix.tokens[ix.order[j]].rows == ix.tokens[ix.order[i]].rows; j++ {
+			group += scale*float64(ix.tokens[ix.order[j]].size) + indexWord
+		}
+		if cost+group > float64(budget) {
+			break
+		}
+		cost, keep, i = cost+group, j, j
+	}
+
+	return keep
+}
+
+// binaryMaxVarint is the head of the lists section at most.
+const binaryMaxVarint = 2 * 10
+
+// encodeIndex returns the index of the words of order and the stored and raw
+// bytes of its lists.
+func (w *Writer) encodeIndex(c *indexColumn, order []int32, universe int) (index []byte, lists, raw int) {
+	ix := &w.ix
+	byHash := append(ix.byHash[:0], order...)
+	slices.SortFunc(byHash, func(a, b int32) int { return cmp.Compare(ix.tokens[a].hash, ix.tokens[b].hash) })
+	ix.byHash = byHash
+	data := ix.lists[:0]
+	for _, i := range byHash {
+		t := &ix.tokens[i]
+		data = appendList(data, w.listIDs(c, t), universe, t.form)
+	}
+	ix.lists = data
+	section := w.blobs.appendBlob(ix.section[:0], data, &w.e.zbuf)
+	ix.section = section
+	out := append(ix.index[:0], section...)
+	var word [indexWord]byte
+	for _, i := range byHash {
+		t := &ix.tokens[i]
+		binary.LittleEndian.PutUint64(word[0:], t.hash)
+		binary.LittleEndian.PutUint16(word[8:], uint16(t.rows-1))
+		binary.LittleEndian.PutUint16(word[10:], t.form<<14|t.size)
+		out = append(out, word[:]...)
+	}
+	out = binary.LittleEndian.AppendUint32(out, uint32(len(byHash)))
+	out = binary.LittleEndian.AppendUint32(out, uint32(len(section)))
+	out = binary.LittleEndian.AppendUint32(out, uint32(universe))
+	out = binary.LittleEndian.AppendUint32(out, crc32.Checksum(out, castagnoli))
+	ix.index = out
+
+	return out, len(section), len(data)
+}
+
+// invert gathers the pairs of column c by token: ix.tokens gets each
+// distinct token with its rows, and ix.postings the values or entries of
+// each, ascending and without repeats, from the token's at on.
+func (w *Writer) invert(c *indexColumn) {
+	ix := &w.ix
+	hashes, ids := ix.pairHashes[c.from:c.to], ix.pairIDs[c.from:c.to]
+	size := 1 << bits.Len(uint(2*len(hashes)+1))
+	if cap(ix.slots) < size {
+		ix.slots = make([]int32, size)
+	}
+	slots := ix.slots[:size]
+	for i := range slots {
+		slots[i] = -1
+	}
+	mask := uint64(size - 1)
+	tokens, which := ix.tokens[:0], ix.which[:0]
+	const repeat = ^uint32(0)
+	for k, h := range hashes {
+		at := h & mask
+		for slots[at] >= 0 && tokens[slots[at]].hash != h {
+			at = (at + 1) & mask
+		}
+		if slots[at] < 0 {
+			slots[at] = int32(len(tokens))
+			tokens = append(tokens, indexToken{hash: h})
+		}
+		t := &tokens[slots[at]]
+		// The pairs of a value come together, in the order of the values: a
+		// token twice in one value repeats its last one.
+		if t.last == ids[k]+1 {
+			which = append(which, repeat)
+
+			continue
+		}
+		t.n, t.last = t.n+1, ids[k]+1
+		which = append(which, uint32(slots[at]))
+	}
+	at := uint32(0)
+	for i := range tokens {
+		tokens[i].at, at = at, at+tokens[i].n
+		tokens[i].n = 0
+	}
+	postings := grow(ix.postings, int(at))
+	for k, ti := range which {
+		if ti == repeat {
+			continue
+		}
+		t := &tokens[ti]
+		postings[t.at+t.n] = ids[k]
+		t.n++
+	}
+	for i := range tokens {
+		t := &tokens[i]
+		if !c.dict {
+			t.rows = t.n
+
+			continue
+		}
+		for _, e := range postings[t.at : t.at+t.n] {
+			t.rows += c.entryRows[e]
+		}
+	}
+	ix.tokens, ix.postings, ix.which = tokens, postings, which
+}
+
+// listIDs returns the values that the list of t holds: its entries in a
+// dictionary chunk, the rows of its values in a flat one.
+func (w *Writer) listIDs(c *indexColumn, t *indexToken) []uint32 {
+	ids := w.ix.postings[t.at : t.at+t.n]
+	if c.dict || !c.col.Sparse {
+		return ids
+	}
+	rows := w.ix.rowIDs[:0]
+	for _, v := range ids {
+		rows = append(rows, uint32(c.col.Row(int(v))))
+	}
+	w.ix.rowIDs = rows
+
+	return rows
+}
+
+// listForm returns the smallest form of a list of the ascending ids among
+// universe values, and its bytes.
+func listForm(ids []uint32, universe int) (form, size uint16) {
+	best, n := listBitmap, (universe+7)/8
+	if r := runsSize(ids); r < n {
+		best, n = listRuns, r
+	}
+	if e := efSize(len(ids), universe); e < n {
+		best, n = listEF, e
+	}
+
+	return uint16(best), uint16(min(n, maxListBytes+1))
+}
+
+func runsSize(ids []uint32) int {
+	runs, size, end := 0, 0, uint32(0)
+	for i := 0; i < len(ids); {
+		j := i + 1
+		for j < len(ids) && ids[j] == ids[j-1]+1 {
+			j++
+		}
+		size += uvarintLen(uint64(ids[i]-end)) + uvarintLen(uint64(j-i-1))
+		end, runs, i = ids[j-1]+1, runs+1, j
+	}
+
+	return size + uvarintLen(uint64(runs))
+}
+
+// efLow returns the low bits of an Elias-Fano list of n values among u.
+func efLow(n, u int) uint {
+	if n == 0 || u <= n {
+		return 0
+	}
+
+	return uint(bits.Len(uint(u/n)) - 1)
+}
+
+func efSize(n, u int) int {
+	low := efLow(n, u)
+
+	return uvarintLen(uint64(n)) + (n*int(low)+n+u>>low+1+7)/8
+}
+
+// appendList appends the list of the ascending ids among universe values in
+// form.
+func appendList(dst []byte, ids []uint32, universe int, form uint16) []byte {
+	switch form {
+	case listBitmap:
+		start := len(dst)
+		dst = append(dst, make([]byte, (universe+7)/8)...)
+		for _, v := range ids {
+			dst[start+int(v>>3)] |= 1 << (v & 7)
+		}
+	case listRuns:
+		runs := 0
+		for i := 0; i < len(ids); i++ {
+			if i == 0 || ids[i] != ids[i-1]+1 {
+				runs++
+			}
+		}
+		dst = binary.AppendUvarint(dst, uint64(runs))
+		end := uint32(0)
+		for i := 0; i < len(ids); {
+			j := i + 1
+			for j < len(ids) && ids[j] == ids[j-1]+1 {
+				j++
+			}
+			dst = binary.AppendUvarint(dst, uint64(ids[i]-end))
+			dst = binary.AppendUvarint(dst, uint64(j-i-1))
+			end, i = ids[j-1]+1, j
+		}
+	case listEF:
+		n := len(ids)
+		dst = binary.AppendUvarint(dst, uint64(n))
+		low := efLow(n, universe)
+		bitsLen := n*int(low) + n + universe>>low + 1
+		start := len(dst)
+		dst = append(dst, make([]byte, (bitsLen+7)/8)...)
+		buf := dst[start:]
+		for i, v := range ids {
+			if low > 0 {
+				setBits(buf, i*int(low), uint64(v)&(1<<low-1), low)
+			}
+			at := n*int(low) + int(v>>low) + i
+			buf[at>>3] |= 1 << (at & 7)
+		}
+	}
+
+	return dst
+}
+
+// setBits ors the width low bits of v into buf from bit at on.
+func setBits(buf []byte, at int, v uint64, width uint) {
+	for k := uint(0); k < width; k++ {
+		if v>>k&1 != 0 {
+			b := at + int(k)
+			buf[b>>3] |= 1 << (b & 7)
+		}
+	}
+}
+
+// splitIndex sets c.index from the trailer of the index that ends the chunk
+// in data, and leaves the rest of the chunk to c.length; it reports whether
+// the trailer fits the chunk.
+func (c *ColumnRef) splitIndex(data []byte) bool {
+	if c.length < indexTrailer {
+		return false
+	}
+	end := int(c.off + c.length)
+	tr := data[end-indexTrailer : end]
+	words, lists := uint64(binary.LittleEndian.Uint32(tr)), uint64(binary.LittleEndian.Uint32(tr[4:]))
+	size := lists + words*indexWord + indexTrailer
+	if size > uint64(c.length) || c.head > c.length-uint32(size) {
+		return false
+	}
+	c.length -= uint32(size)
+	c.index = uint32(size)
+
+	return true
+}
+
+// WordIndex is the index of the words of one column of a block.
+type WordIndex struct {
+	dir      []byte
+	lists    []byte
+	universe int
+	// decoded holds the lists once read, and offs where each begins.
+	decoded []byte
+	offs    []uint32
+	read    bool
+}
+
+// WordIndex points x at the index of the words of the column of ref, and
+// reports false for a column without one. It verifies the index's checksum.
+func (b *Block) WordIndex(ref *ColumnRef, x *WordIndex) (bool, error) {
+	if ref.bad {
+		return false, ErrCorrupt
+	}
+	if ref.index == 0 {
+		return false, nil
+	}
+	end := ref.off + ref.length + ref.index
+	ixb := b.data[ref.off+ref.length : end]
+	tr := ixb[len(ixb)-indexTrailer:]
+	if crc32.Checksum(ixb[:len(ixb)-4], castagnoli) != binary.LittleEndian.Uint32(tr[12:]) {
+		return false, ErrCorrupt
+	}
+	words, lists := int(binary.LittleEndian.Uint32(tr)), int(binary.LittleEndian.Uint32(tr[4:]))
+	x.lists, x.dir = ixb[:lists], ixb[lists:lists+words*indexWord]
+	x.universe = int(binary.LittleEndian.Uint32(tr[8:]))
+	x.read, x.offs = false, x.offs[:0]
+
+	return true, nil
+}
+
+// Words returns the number of words that have a list.
+func (x *WordIndex) Words() int { return len(x.dir) / indexWord }
+
+// Universe returns the number of values the lists range over: the rows of
+// the block for a flat chunk, the entries of a dictionary.
+func (x *WordIndex) Universe() int { return x.universe }
+
+// Find returns the number of the word of token hash h, if it has a list.
+func (x *WordIndex) Find(h uint64) (int, bool) {
+	lo, hi := 0, x.Words()
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if binary.LittleEndian.Uint64(x.dir[mid*indexWord:]) < h {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+
+	return lo, lo < x.Words() && binary.LittleEndian.Uint64(x.dir[lo*indexWord:]) == h
+}
+
+// Hash returns the token hash of word i.
+func (x *WordIndex) Hash(i int) uint64 { return binary.LittleEndian.Uint64(x.dir[i*indexWord:]) }
+
+// Rows returns the number of rows that hold word i.
+func (x *WordIndex) Rows(i int) int {
+	return int(binary.LittleEndian.Uint16(x.dir[i*indexWord+8:])) + 1
+}
+
+// AppendList appends the values that hold word i, ascending: rows of the
+// block for a flat chunk, entries of a dictionary.
+func (x *WordIndex) AppendList(i int, dst []uint32) ([]uint32, error) {
+	if !x.read {
+		payload, _, stored, err := readBlob(x.lists, &x.decoded)
+		if err != nil {
+			return dst, err
+		}
+		if stored {
+			x.decoded = append(x.decoded[:0], payload...)
+		}
+		x.offs = x.offs[:0]
+		at := uint32(0)
+		for w := 0; w < x.Words(); w++ {
+			x.offs = append(x.offs, at)
+			at += uint32(binary.LittleEndian.Uint16(x.dir[w*indexWord+10:]) & maxListBytes)
+		}
+		if int(at) != len(x.decoded) {
+			return dst, ErrCorrupt
+		}
+		x.read = true
+	}
+	meta := binary.LittleEndian.Uint16(x.dir[i*indexWord+10:])
+	list := x.decoded[x.offs[i] : x.offs[i]+uint32(meta&maxListBytes)]
+
+	return readList(dst, list, uint16(meta>>14), x.universe)
+}
+
+// readList appends the values of a list in form among universe values.
+func readList(dst []uint32, list []byte, form uint16, universe int) ([]uint32, error) {
+	switch form {
+	case listBitmap:
+		if len(list) != (universe+7)/8 {
+			return dst, ErrCorrupt
+		}
+		for b := 0; b+8 <= len(list); b += 8 {
+			for w := binary.LittleEndian.Uint64(list[b:]); w != 0; w &= w - 1 {
+				dst = append(dst, uint32(8*b+bits.TrailingZeros64(w)))
+			}
+		}
+		for b := len(list) &^ 7; b < len(list); b++ {
+			for w := list[b]; w != 0; w &= w - 1 {
+				dst = append(dst, uint32(8*b+bits.TrailingZeros8(w)))
+			}
+		}
+	case listRuns:
+		runs, n := binary.Uvarint(list)
+		if n <= 0 {
+			return dst, ErrCorrupt
+		}
+		list = list[n:]
+		end := uint64(0)
+		for ; runs > 0; runs-- {
+			gap, n := binary.Uvarint(list)
+			if n <= 0 {
+				return dst, ErrCorrupt
+			}
+			length, m := binary.Uvarint(list[n:])
+			if m <= 0 || end+gap+length >= uint64(universe) {
+				return dst, ErrCorrupt
+			}
+			list = list[n+m:]
+			for v := end + gap; v <= end+gap+length; v++ {
+				dst = append(dst, uint32(v))
+			}
+			end += gap + length + 1
+		}
+	case listEF:
+		count, n := binary.Uvarint(list)
+		if n <= 0 || count > uint64(universe) {
+			return dst, ErrCorrupt
+		}
+		list = list[n:]
+		low := efLow(int(count), universe)
+		high := int(count) * int(low)
+		if len(list)*8 < high+int(count)+universe>>low+1 {
+			return dst, ErrCorrupt
+		}
+		i, bucket := 0, 0
+		for at := high; i < int(count) && at < len(list)*8; at++ {
+			if list[at>>3]>>(at&7)&1 == 0 {
+				bucket++
+
+				continue
+			}
+			v := uint32(bucket) << low
+			for k := uint(0); k < low; k++ {
+				b := i*int(low) + int(k)
+				v |= uint32(list[b>>3]>>(b&7)&1) << k
+			}
+			if int(v) >= universe {
+				return dst, ErrCorrupt
+			}
+			dst = append(dst, v)
+			i++
+		}
+		if i != int(count) {
+			return dst, ErrCorrupt
+		}
+	default:
+		return dst, ErrCorrupt
+	}
+
+	return dst, nil
+}

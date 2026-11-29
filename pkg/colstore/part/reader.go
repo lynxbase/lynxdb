@@ -605,12 +605,15 @@ type ColumnRef struct {
 	// head and headCRC are the bytes of the chunk of a dictionary column up
 	// to its codes and their checksum, and zero for other columns.
 	head, headCRC uint32
-	slot          uint32
-	constVal      []byte
+	// index is the bytes of the index of the column's words that end its
+	// chunk, which length leaves out.
+	index    uint32
+	slot     uint32
+	constVal []byte
 }
 
 // Size returns the number of bytes the column takes in its block.
-func (c *ColumnRef) Size() int { return int(c.length) }
+func (c *ColumnRef) Size() int { return int(c.length + c.index) }
 
 // Const reports whether every present row holds the same value.
 func (c *ColumnRef) Const() bool { return c.enc == encConst }
@@ -761,7 +764,8 @@ func (b *Block) col(i int) *ColumnRef {
 		c.constVal = r.bytes(r.uvarint())
 	}
 	if r.bad || c.Count <= 0 || c.Count > b.Rows || uint64(c.off)+uint64(c.length) > uint64(len(b.data)) ||
-		int(c.PathID) >= len(b.part.paths) || (c.flags&flagSparse == 0) != (c.Count == b.Rows) {
+		int(c.PathID) >= len(b.part.paths) || (c.flags&flagSparse == 0) != (c.Count == b.Rows) ||
+		c.flags&flagIndexed != 0 && !c.splitIndex(b.data) {
 		*c = ColumnRef{PathID: c.PathID, Kind: c.Kind, bad: true}
 	}
 

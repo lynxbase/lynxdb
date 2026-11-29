@@ -122,6 +122,8 @@ type Writer struct {
 	// pagedFrom is the raw size from which a column's text goes to pages;
 	// tests that weigh other parts of the format raise it.
 	pagedFrom int
+	// blockRows is the number of rows of the block being written.
+	blockRows int
 	// verified marks the filter pages of group verifiedGroup, a group of
 	// a part being merged, that copyBlock has checked.
 	verified      vec.Bitmap
@@ -217,8 +219,12 @@ type writerBuffers struct {
 	ints      []int64
 	dictBytes []byte // the integer codec owns e.tmp
 	// valuesPaged and entriesPaged record whether the values of the flat
-	// column and the entries of the dictionary written last went to pages.
+	// column and the entries of the dictionary written last went to pages,
+	// and valueCuts and entryCuts their pages.
 	valuesPaged, entriesPaged bool
+	valueCuts, entryCuts      []int
+	// ix gathers the indexes of the block's large text columns.
+	ix indexBuffers
 	// counted is set when the dictionary last written holds the rows of
 	// its entries, which dictRows then holds too; dictEnd is where its codes
 	// begin in the block.
@@ -326,6 +332,9 @@ func NewWriter(w io.Writer, opts Options) *Writer {
 	pw.addStr = func(s []byte) {
 		pw.hashes = tokenfilter.AppendHashes(pw.hashes[:0], s)
 		pw.column.Add(pw.hashes)
+		if pw.ix.collecting {
+			pw.keepPairs(pw.hashes)
+		}
 	}
 	pw.Reset(w, opts)
 
@@ -402,6 +411,8 @@ func (w *Writer) WriteBatch(b *shred.Batch) error {
 		return w.err
 	}
 	rows := b.Rows
+	w.blockRows = rows
+	w.resetIndexes()
 	w.block = w.block[:0]
 	w.ents = w.ents[:0]
 	w.tokens.Reset()
@@ -423,6 +434,8 @@ func (w *Writer) WriteBatch(b *shred.Batch) error {
 		}
 		w.encodeColumn(c, rows, w.presenceOf[i])
 	}
+	// The budget of the indexes is a share of the whole block.
+	w.buildIndexes()
 	// The row times stay ahead of a member at the time path, which lookups
 	// of the path would otherwise find instead.
 	sort.SliceStable(w.ents, func(i, j int) bool {
@@ -890,6 +903,13 @@ func (w *Writer) encodeColumn(c *shred.Column, rows int, shared int32) {
 		w.column.Reset()
 		w.wordless = w.noWords[ent.pathID]
 		size := 0
+		pairs := len(w.ix.pairHashes)
+		w.ix.collecting, w.ix.idKind = w.collects(c), 0
+		defer func(collected bool) {
+			if collected {
+				w.indexed(c, pairs, max(size, int(w.ents[len(w.ents)-1].length)))
+			}
+		}(w.ix.collecting)
 		if sp := w.sharedPlan(c.Path); sp == nil || c.Kind != vec.KindString || !w.encodeShared(&ent, c, sp) {
 			w.encodeBytes(&ent, c)
 			if ent.enc == encFlat && w.valuesPaged || ent.enc == encDict && w.entriesPaged {
@@ -908,7 +928,7 @@ func (w *Writer) encodeColumn(c *shred.Column, rows int, shared int32) {
 		if !w.opts.NoTokenFilter && !w.wordless {
 			w.filterColumn(ent.pathID, c.Kind, max(size, len(w.block)-start))
 		}
-		w.wordless = false
+		w.wordless, w.ix.collecting = false, false
 	}
 	w.finish(&ent, start)
 }
@@ -1137,11 +1157,14 @@ func (w *Writer) tokenize(kind vec.Kind, val []byte) {
 	}
 	if kind == vec.KindVariant {
 		variant.ForEachString(val, w.addStr)
-
-		return
+	} else {
+		w.hashes = tokenfilter.AppendHashes(w.hashes[:0], val)
+		w.column.Add(w.hashes)
+		if w.ix.collecting {
+			w.keepPairs(w.hashes)
+		}
 	}
-	w.hashes = tokenfilter.AppendHashes(w.hashes[:0], val)
-	w.column.Add(w.hashes)
+	w.ix.id++
 }
 
 func (w *Writer) encodeBytes(ent *dirEntry, c *shred.Column) {
@@ -1212,6 +1235,7 @@ func (w *Writer) encodeBytes(ent *dirEntry, c *shred.Column) {
 	if !w.dry && !w.opts.NoTokenFilter && !w.wordless && len(w.opts.SortKey) > 0 && c.Kind == vec.KindString && stride <= 0 && len(c.Data) >= 256<<10 {
 		w.wordRows.sample(c)
 	}
+	w.ix.id, w.ix.idKind = 0, 1
 	for i := 0; i < c.Count; i++ {
 		w.tokenize(c.Kind, c.Bytes(i))
 		if w.wordRows.used != 0 {
@@ -1300,6 +1324,9 @@ func (w *Writer) appendFlat(slot int, c *shred.Column, stride int) {
 	}
 	w.valuesPaged = w.pagesText(c.Kind, len(data))
 	w.appendValues(slot, data, c.Count)
+	if w.valuesPaged {
+		w.valueCuts = pageCuts(w.valueCuts[:0], w.ints)
+	}
 }
 
 // pagesText reports whether the text of a column of kind, raw bytes long,
@@ -1457,6 +1484,7 @@ func (s *pathSum) counts() bool {
 // tokenizeEntries adds the tokens of the entries of the dictionary that
 // the builder holds.
 func (w *Writer) tokenizeEntries(c *shred.Column) {
+	w.ix.id, w.ix.idKind = 0, 2
 	for _, entry := range w.dict.order {
 		w.tokenize(c.Kind, c.Bytes(int(w.dict.first[entry])))
 	}
@@ -1494,6 +1522,9 @@ func (w *Writer) encodeDict(c *shred.Column, distinct int) bool {
 		// pages when they are large text.
 		if w.entriesPaged = w.pagesText(c.Kind, len(w.dictBytes)); !coded || w.entriesPaged {
 			out = w.appendText(&w.blobs, w.block, w.dictBytes, w.entriesPaged)
+		}
+		if w.entriesPaged {
+			w.entryCuts = pageCuts(w.entryCuts[:0], w.ints)
 		}
 	}
 	w.block = out
