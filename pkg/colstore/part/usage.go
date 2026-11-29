@@ -2,6 +2,7 @@ package part
 
 import (
 	"encoding/binary"
+	"math"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore/tokenfilter"
 	"github.com/lynxbase/lynxdb/pkg/vec"
@@ -163,7 +164,8 @@ func (p *Part) AddUsage(u *Usage, sections func(path string) bool) error {
 				return ErrCorrupt
 			}
 			lead = min(lead, off)
-			stat := statSize(stats, binary.LittleEndian.Uint32(ent[24:]), kind, enc)
+			ref := ColumnRef{Kind: kind, enc: enc, flags: flags, length: length}
+			stat := readStats(stats, binary.LittleEndian.Uint32(ent[24:]), &ref)
 			statBytes += stat
 			c := column(pathID, kind)
 			c.Blocks++
@@ -177,7 +179,7 @@ func (p *Part) AddUsage(u *Usage, sections func(path string) bool) error {
 			c.Encodings[name] = c.Encodings[name].add(1, count, int64(length), 0)
 			chunks += int64(length)
 			if walk[pathID] {
-				walkChunk(c, kind, enc, flags, count, data[off:off+length])
+				walkChunk(c, &ref, count, data[off:off+length])
 			}
 		}
 		if rest := len(stats) - statBytes; rest != 0 {
@@ -239,31 +241,8 @@ func (a *Amount) add(blocks, values int, bytes, raw int64) *Amount {
 
 // statSize returns the bytes of the statistics and constant value of a
 // directory entry at offset at of stats.
-func statSize(stats []byte, at uint32, kind vec.Kind, enc uint8) int {
-	if uint64(at) > uint64(len(stats)) {
-		return 0
-	}
-	r := reader{buf: stats[at:]}
-	switch kind {
-	case vec.KindInt:
-		r.uvarint()
-		r.uvarint()
-	case vec.KindFloat:
-		r.uint64()
-		r.uint64()
-	}
-	if enc == encDict {
-		r.uvarint()
-		r.bytes(4)
-	}
-	if enc == encConst && kind != vec.KindInt {
-		r.bytes(r.uvarint())
-	}
-	if r.bad {
-		return 0
-	}
-
-	return len(stats) - int(at) - len(r.buf)
+func statSize(stats []byte, at uint32, kind vec.Kind, enc, flags uint8) int {
+	return readStats(stats, at, &ColumnRef{Kind: kind, enc: enc, flags: flags, length: math.MaxUint32})
 }
 
 // addFooter adds the sections of the footer to the regions of u and returns
@@ -329,21 +308,19 @@ func (p *Part) addFooter(u *Usage) int {
 }
 
 // walkChunk adds the sections of a chunk to c from their heads alone.
-func walkChunk(c *ColumnUsage, kind vec.Kind, enc, flags uint8, count int, chunk []byte) {
+func walkChunk(c *ColumnUsage, ref *ColumnRef, count int, chunk []byte) {
+	kind, enc, flags := ref.Kind, ref.enc, ref.flags
 	if flags&flagIndexed != 0 {
-		ref := ColumnRef{length: uint32(len(chunk))}
-		if !ref.splitIndex(chunk) {
+		words, lists, ok := ref.indexShape(chunk)
+		if !ok || ref.bad {
 			c.Sections["unparsed"] = c.Sections["unparsed"].add(1, count, int64(len(chunk)), 0)
 
 			return
 		}
-		index := chunk[ref.length:]
-		tr := index[len(index)-indexTrailer:]
-		words, lists := int(binary.LittleEndian.Uint32(tr)), int(binary.LittleEndian.Uint32(tr[4:]))
-		_, _, raw, _ := blobSpan(index)
+		_, _, raw, _ := blobSpan(chunk[len(chunk)-int(ref.index):])
 		c.Sections["index.lists"] = c.Sections["index.lists"].add(1, words, int64(lists), int64(raw))
 		c.Sections["index.directory"] = c.Sections["index.directory"].add(1, words, int64(words*indexWord+indexTrailer), 0)
-		chunk = chunk[:ref.length]
+		chunk = chunk[:len(chunk)-int(ref.index)]
 	}
 	s := sectionWalk{c: c, src: chunk, ok: true}
 	if flags&flagSparse != 0 {

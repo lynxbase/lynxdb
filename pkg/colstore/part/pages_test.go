@@ -81,9 +81,11 @@ func TestPageCutsFollowOneRule(t *testing.T) {
 func pagedDocs(n int) []string {
 	r := rand.New(rand.NewSource(3))
 	words := strings.Fields("the quick brown fox jumps over lazy dog error failed timeout payment order cache")
-	entries := make([]string, 3000)
+	// Few enough entries for a dictionary, long enough for pages of them.
+	entries := make([]string, 300)
 	for i := range entries {
-		entries[i] = fmt.Sprintf("entry %d of a dictionary whose entries take more than a page %s", i, words[i%len(words)])
+		entries[i] = fmt.Sprintf("entry %d of a dictionary whose entries take more than a page %s %s", i,
+			words[i%len(words)], strings.Repeat(words[i%7]+" "+words[i%5]+" ", 12))
 	}
 	docs := make([]string, n)
 	for i := range docs {
@@ -132,6 +134,11 @@ func TestPagedColumnsDecodeWhole(t *testing.T) {
 		if ref.flags&flagPaged == 0 {
 			continue
 		}
+		// A page holds at least pageValues values, more than the entries.
+		var pt pageTable
+		if err := b.pages(&ref, &pt); err != nil || len(pt.values) < 2 && ref.enc != encDict {
+			t.Fatalf("%s: %d pages, %v", p.Paths()[ref.PathID], len(pt.values), err)
+		}
 		paged[p.Paths()[ref.PathID]+"/"+ref.Kind.String()] = true
 		var c vec.Column
 		if err := b.Decode(&ref, &c); err != nil {
@@ -152,4 +159,19 @@ func TestPagedColumnsDecodeWhole(t *testing.T) {
 			t.Errorf("%s is not paged; paged: %v", want, paged)
 		}
 	}
+}
+
+// pages parses the table of the paged section of the column of ref, the
+// values of a flat chunk or the entries of a dictionary, into t.
+func (b *Block) pages(ref *ColumnRef, t *pageTable) error {
+	if ref.bad || ref.flags&flagPaged == 0 {
+		return ErrCorrupt
+	}
+	chunk := b.data[ref.off+ref.front : ref.off+ref.length]
+	payload, _, stored, err := readBlob(chunk, nil)
+	if err != nil || !stored || !parsePages(payload, t) {
+		return ErrCorrupt
+	}
+
+	return nil
 }

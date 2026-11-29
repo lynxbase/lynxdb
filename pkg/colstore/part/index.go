@@ -15,20 +15,21 @@ import (
 // token filter of its own, ends in an index of its words: an exact list of
 // the values that hold each word in at least T rows, and the number of
 // those rows. Lists range over rows in a flat chunk and over entries in a
-// dictionary chunk. The index follows the chunk's sections and ends in a
-// trailer, so that a reader finds it from the end:
+// dictionary chunk. The index follows the chunk's sections, and the column's
+// statistics hold its bytes:
 //
 //	lists      one section, as appendBlob writes it, of every list end to end
 //	           in the order of the directory
 //	directory  per word: u64 token hash, ascending; u16 rows - 1; u16 the
 //	           list's form << 14 | its bytes
 //	trailer    u32 words, u32 bytes of the lists section, u32 values the
-//	           lists range over, u32 CRC32C of the lists, the directory and
-//	           the first 12 bytes of the trailer
+//	           lists range over, u32 CRC32C of the lists section, u32 CRC32C
+//	           of the directory and the first 16 bytes of the trailer
 //
-// The chunk's checksum covers what comes before the index, which keeps one.
+// The chunk's checksum covers what comes before the index, which keeps two:
+// a count of a word's rows reads the directory alone.
 const (
-	indexTrailer = 16
+	indexTrailer = 20
 	indexWord    = 12
 	// The forms of a list of n values among u.
 	listBitmap = 0 // a bit for each of the u values
@@ -177,6 +178,7 @@ func (w *Writer) buildIndexes() {
 		end := int(ent.off + ent.length)
 		w.block = slices.Insert(w.block, end, index...)
 		ent.length += uint32(len(index))
+		ent.index = uint32(len(index))
 		ent.flags |= flagIndexed
 		for j := c.ent + 1; j < len(w.ents); j++ {
 			w.ents[j].off += uint32(len(index))
@@ -296,7 +298,8 @@ func (w *Writer) encodeIndex(c *indexColumn, order []int32, universe int) (index
 	out = binary.LittleEndian.AppendUint32(out, uint32(len(byHash)))
 	out = binary.LittleEndian.AppendUint32(out, uint32(len(section)))
 	out = binary.LittleEndian.AppendUint32(out, uint32(universe))
-	out = binary.LittleEndian.AppendUint32(out, crc32.Checksum(out, castagnoli))
+	out = binary.LittleEndian.AppendUint32(out, crc32.Checksum(section, castagnoli))
+	out = binary.LittleEndian.AppendUint32(out, crc32.Checksum(out[len(section):], castagnoli))
 	ix.index = out
 
 	return out, len(section), len(data)
@@ -484,28 +487,36 @@ func setBits(buf []byte, at int, v uint64, width uint) {
 	}
 }
 
-// splitIndex sets c.index from the trailer of the index that ends the chunk
-// in data, and leaves the rest of the chunk to c.length; it reports whether
-// the trailer fits the chunk.
-func (c *ColumnRef) splitIndex(data []byte) bool {
-	if c.length < indexTrailer {
+// splitIndex leaves to c.length the chunk before the index, of c.index
+// bytes, and reports whether the index fits the chunk.
+func (c *ColumnRef) splitIndex() bool {
+	if c.index < indexTrailer || c.index > c.length || c.head > c.length-c.index || c.front > c.length-c.index ||
+		c.flags&flagPaged == 0 {
 		return false
 	}
-	end := int(c.off + c.length)
-	tr := data[end-indexTrailer : end]
-	words, lists := uint64(binary.LittleEndian.Uint32(tr)), uint64(binary.LittleEndian.Uint32(tr[4:]))
-	size := lists + words*indexWord + indexTrailer
-	if size > uint64(c.length) || c.head > c.length-uint32(size) {
-		return false
-	}
-	c.length -= uint32(size)
-	c.index = uint32(size)
+	c.length -= c.index
 
 	return true
 }
 
+// indexShape returns the words and the bytes of the lists of the index of
+// c.index bytes that ends chunk, and whether its trailer agrees with its size.
+func (c *ColumnRef) indexShape(chunk []byte) (words, lists int, ok bool) {
+	if int(c.index) > len(chunk) || c.index < indexTrailer {
+		return 0, 0, false
+	}
+	tr := chunk[len(chunk)-indexTrailer:]
+	w, l := uint64(binary.LittleEndian.Uint32(tr)), uint64(binary.LittleEndian.Uint32(tr[4:]))
+
+	return int(w), int(l), l+w*indexWord+indexTrailer == uint64(c.index)
+}
+
 // WordIndex is the index of the words of one column of a block.
 type WordIndex struct {
+	b        *Block
+	slot     uint32
+	listsCRC uint32
+	entries  bool
 	dir      []byte
 	lists    []byte
 	universe int
@@ -516,7 +527,8 @@ type WordIndex struct {
 }
 
 // WordIndex points x at the index of the words of the column of ref, and
-// reports false for a column without one. It verifies the index's checksum.
+// reports false for a column without one. It checks the directory against
+// its checksum, and the lists when they are first read.
 func (b *Block) WordIndex(ref *ColumnRef, x *WordIndex) (bool, error) {
 	if ref.bad {
 		return false, ErrCorrupt
@@ -524,19 +536,53 @@ func (b *Block) WordIndex(ref *ColumnRef, x *WordIndex) (bool, error) {
 	if ref.index == 0 {
 		return false, nil
 	}
-	end := ref.off + ref.length + ref.index
-	ixb := b.data[ref.off+ref.length : end]
-	tr := ixb[len(ixb)-indexTrailer:]
-	if crc32.Checksum(ixb[:len(ixb)-4], castagnoli) != binary.LittleEndian.Uint32(tr[12:]) {
+	ixb := b.data[ref.off+ref.length : ref.off+ref.length+ref.index]
+	words, lists, ok := ref.indexShape(ixb)
+	if !ok {
 		return false, ErrCorrupt
 	}
-	words, lists := int(binary.LittleEndian.Uint32(tr)), int(binary.LittleEndian.Uint32(tr[4:]))
+	tr := ixb[len(ixb)-indexTrailer:]
+	if word, bit := soundBit(b.part.soundIndex, ref.slot); word.Load()&bit == 0 {
+		if crc32.Checksum(ixb[lists:len(ixb)-4], castagnoli) != binary.LittleEndian.Uint32(tr[16:]) {
+			return false, ErrCorrupt
+		}
+		word.Or(bit)
+	}
+	x.b, x.slot, x.listsCRC, x.entries = b, ref.slot, binary.LittleEndian.Uint32(tr[12:]), ref.enc == encDict
 	x.lists, x.dir = ixb[:lists], ixb[lists:lists+words*indexWord]
 	x.universe = int(binary.LittleEndian.Uint32(tr[8:]))
 	x.read, x.offs = false, x.offs[:0]
 
 	return true, nil
 }
+
+// Words returns the index of the words of the column of ref, read once
+// while the block is open, or nil for a column without one.
+func (b *Block) Words(ref *ColumnRef) (*WordIndex, error) {
+	if ref.index == 0 || ref.bad {
+		return nil, nil
+	}
+	col := int32(ref.slot - b.slot)
+	for k, c := range b.wordCols {
+		if c == col {
+			return &b.words[k], nil
+		}
+	}
+	k := len(b.wordCols)
+	if k == len(b.words) {
+		b.words = append(b.words, WordIndex{})
+	}
+	if _, err := b.WordIndex(ref, &b.words[k]); err != nil {
+		return nil, err
+	}
+	b.wordCols = append(b.wordCols, col)
+
+	return &b.words[k], nil
+}
+
+// Entries reports whether the lists range over the entries of a dictionary
+// rather than over rows.
+func (x *WordIndex) Entries() bool { return x.entries }
 
 // Words returns the number of words that have a list.
 func (x *WordIndex) Words() int { return len(x.dir) / indexWord }
@@ -572,6 +618,12 @@ func (x *WordIndex) Rows(i int) int {
 // block for a flat chunk, entries of a dictionary.
 func (x *WordIndex) AppendList(i int, dst []uint32) ([]uint32, error) {
 	if !x.read {
+		if word, bit := soundBit(x.b.part.soundLists, x.slot); word.Load()&bit == 0 {
+			if crc32.Checksum(x.lists, castagnoli) != x.listsCRC {
+				return dst, ErrCorrupt
+			}
+			word.Or(bit)
+		}
 		payload, _, stored, err := readBlob(x.lists, &x.decoded)
 		if err != nil {
 			return dst, err

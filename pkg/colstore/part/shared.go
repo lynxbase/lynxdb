@@ -1347,7 +1347,7 @@ func (w *Writer) patchCopied(ents, stats []byte) []byte {
 
 			continue
 		}
-		if n := statSize(stats, old, vec.Kind(e[4]), e[5]); n > 0 {
+		if n := statSize(stats, old, vec.Kind(e[4]), e[5], e[6]); n > 0 {
 			w.stats = append(w.stats, stats[old:int(old)+n]...)
 		}
 	}

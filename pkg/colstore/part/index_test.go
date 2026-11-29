@@ -79,6 +79,14 @@ func checkIndexes(t *testing.T, p *Part) map[string]int {
 			if err := b.Decode(&ref, &c); err != nil {
 				t.Fatal(err)
 			}
+			if c.Layout == vec.Dict {
+				var codes vec.Column
+				n, ok, err := b.DecodeCodes(&ref, &codes)
+				if !ok || err != nil || n != c.DictLen() || !slices.Equal(codes.Codes8, c.Codes8) ||
+					!slices.Equal(codes.Codes16, c.Codes16) || !slices.Equal(codes.Valid, c.Valid) {
+					t.Fatalf("%s block %d: codes alone %v %v, %d entries of %d", name, i, ok, err, n, c.DictLen())
+				}
+			}
 			ids, holders := wantPostings(&c, ref.Kind, b.Rows)
 			least := 1 << 30
 			for w := 0; w < x.Words(); w++ {
@@ -195,5 +203,76 @@ func TestIndexesKeepToTheirShareOfTheBlock(t *testing.T) {
 			}
 		}
 		checkIndexes(t, p)
+	}
+}
+
+// Damage to an index, or to the front or the codes of a dictionary read
+// without its entries, fails the read of what it damages and no other.
+func TestDamagedIndexesFail(t *testing.T) {
+	p := buildTuned(t, pagedDocs(20000), 16384, Options{}, smallPages)
+	var b Block
+	var target ColumnRef
+	block := 0
+	for ; block < p.NumBlocks() && target.index == 0; block++ {
+		if err := p.OpenBlock(block, &b); err != nil {
+			t.Fatal(err)
+		}
+		for _, ref := range b.Columns() {
+			if ref.index > 0 && ref.enc == encDict {
+				target = ref
+			}
+		}
+	}
+	if target.index == 0 {
+		t.Fatal("no indexed dictionary")
+	}
+	block--
+	at := b.start + int(target.off)
+	words, lists, _ := target.indexShape(b.data[target.off : target.off+target.length+target.index])
+	cases := []struct {
+		name string
+		at   int
+	}{
+		{"lists", at + int(target.length) + lists/2},
+		{"directory", at + int(target.length) + lists + 3},
+		{"trailer", at + int(target.length+target.index) - 1},
+		{"codes", at + int(target.head) + 1},
+		{"front", at + int(target.front) - 1},
+	}
+	for _, c := range cases {
+		data := slices.Clone(p.data)
+		data[c.at] ^= 0x10
+		q, err := Open(data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var b Block
+		if err := q.OpenBlock(block, &b); err != nil {
+			t.Fatal(err)
+		}
+		ref, ok := b.Column(target.PathID, target.Kind)
+		if !ok {
+			t.Fatalf("%s: column gone", c.name)
+		}
+		x, ixErr := b.Words(ref)
+		var listErr error
+		if ixErr == nil {
+			for w := 0; w < words && listErr == nil; w++ {
+				_, listErr = x.AppendList(w, nil)
+			}
+		}
+		var codes vec.Column
+		_, _, codesErr := b.DecodeCodes(ref, &codes)
+		// The trailer holds the checksum of the directory, the front is
+		// read with the codes.
+		read := map[string]string{"lists": "lists", "directory": "directory", "trailer": "directory", "codes": "codes", "front": "codes"}[c.name]
+		for name, failed := range map[string]bool{"lists": listErr != nil, "directory": ixErr != nil, "codes": codesErr != nil} {
+			if name == "lists" && ixErr != nil {
+				continue
+			}
+			if failed != (name == read) {
+				t.Errorf("damaged %s: %s read failed %v", c.name, name, failed)
+			}
+		}
 	}
 }

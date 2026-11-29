@@ -318,10 +318,16 @@ type dirEntry struct {
 	// dictEnd is where the codes begin in the block being built.
 	head, headCRC uint32
 	dictEnd       int
-	minI          int64
-	maxI          int64
-	minF          float64
-	maxF          float64
+	// front and frontCRC are, for a column whose text is paged, the bytes of
+	// its chunk before the pages and their checksum, which reads of some of
+	// the pages, or of the codes alone, check in place of the whole chunk.
+	front, frontCRC uint32
+	// index is the bytes of the index of words that ends the chunk.
+	index uint32
+	minI  int64
+	maxI  int64
+	minF  float64
+	maxF  float64
 	// constVal aliases batch memory, which outlives the block being built.
 	constVal  []byte
 	constBits uint64
@@ -862,6 +868,10 @@ func (w *Writer) finish(ent *dirEntry, start int) {
 		ent.head, ent.headCRC = uint32(codes-start), crc32.Checksum(w.block[start:codes], castagnoli)
 	}
 	ent.crc = crc32.Checksum(w.block[codes:], castagnoli)
+	if ent.flags&flagPaged != 0 {
+		front := pagesFront(w.block[start:], ent.enc, ent.flags, ent.count)
+		ent.front, ent.frontCRC = uint32(front), crc32.Checksum(w.block[start:start+front], castagnoli)
+	}
 	w.ents = append(w.ents, *ent)
 }
 
@@ -1721,6 +1731,13 @@ func (w *Writer) appendDirectory() {
 		if e.enc == encDict {
 			w.stats = binary.AppendUvarint(w.stats, uint64(e.head))
 			w.stats = binary.LittleEndian.AppendUint32(w.stats, e.headCRC)
+		}
+		if e.flags&flagPaged != 0 {
+			w.stats = binary.AppendUvarint(w.stats, uint64(e.front))
+			w.stats = binary.LittleEndian.AppendUint32(w.stats, e.frontCRC)
+		}
+		if e.flags&flagIndexed != 0 {
+			w.stats = binary.AppendUvarint(w.stats, uint64(e.index))
 		}
 		switch {
 		case e.enc != encConst || e.kind == vec.KindInt:

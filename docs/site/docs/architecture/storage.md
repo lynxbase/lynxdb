@@ -122,15 +122,15 @@ The store attempts to flush outstanding writes at graceful shutdown. A process k
 
 ## Parts
 
-The part format uses the `LXPT` magic and version 24. A part that may hold part dictionaries is version 25. The reader opens both and refuses any other version, including versions 16 to 23 of earlier builds. An index writes version 25 when it was created with [`part_dictionary`](../configuration/storage.md#part-dictionary), and version 24 otherwise. A file puts chunks for consecutive blocks in order, with token-filter pages interleaved by group. The column directories are stored after the data, followed by the footer and trailer. In version 25, the part dictionaries lie before the directories and the footer records their locations.
+The part format uses the `LXPT` magic and version 26. A part that may hold part dictionaries is version 27. The reader opens both and refuses any other version, including versions 16 to 25 of earlier builds. An index writes version 27 when it was created with [`part_dictionary`](../configuration/storage.md#part-dictionary), and version 26 otherwise. A file puts chunks for consecutive blocks in order, with token-filter pages interleaved by group. The column directories are stored after the data, followed by the footer and trailer. In version 27, the part dictionaries lie before the directories and the footer records their locations.
 
 ```text
 [header]
   [block chunks ...] [token-filter pages for the group]
   [block chunks ...] [token-filter pages for the group]
-[part dictionaries, version 25]
+[part dictionaries, version 27]
 [column directories for all blocks]
-[footer: paths and those without tokens, block and filter offsets, key metadata, value and time counts; in version 25, part dictionaries]
+[footer: paths and those without tokens, block and filter offsets, key metadata, value and time counts; in version 27, part dictionaries]
 [trailer: footer location, length, checksum, version and magic]
 ```
 
@@ -147,6 +147,10 @@ A column directory entry identifies a path and kind, gives the number of present
 | Presence only | Row presence for a type with no payload, such as JSON null |
 
 Sparse chunks use a bitmap, a list of present rows or a list of holes. Sparse columns of a block that hold values in the same rows, such as the attributes of one source, share one copy of their presence: it lies at the start of the block, before the chunks, and each of their chunks holds its offset and checksum. String and variant payloads can use Zstandard, LZ4 or uncompressed bytes. Some fixed-width strings use a packed alphabet. The packed bytes leave out empty strings, whose lengths alone record them, so a block of identifiers that also holds empty values stays packed. The writer chooses among available encodings based on the data and codec options. Timed strings can encode differences from the row timestamp or another column whose values provide a reference. The encoding keeps enough information to reconstruct the original strings, including exceptions. A reader may need to follow those column references within the block.
+
+A string or variant chunk with at least 16 KiB of text keeps its values, or the entries of its dictionary, in pages that decode apart from each other, each with its own checksum. A page closes once it holds at least 1,024 values and 1 MiB of text, and a column has at most 64 pages. Text cut into smaller pages compressed worse: on the ten corpora measured for this format, pages of 64 KiB took up to 9% more than one section, pages of 1 MiB at most 1.6% more.
+
+Such a chunk that also gets a token filter of its own ends in an index of its words. For each word that at least T rows of the block hold, it lists those rows, or the dictionary entries that hold the word, and keeps the number of rows. T is the least value, not below 4, at which the lists and directories of all indexed columns take at most one twelfth of the block's encoded bytes, each column's part of that in proportion to its bytes. Lists take the smallest of a bitmap, runs and Elias-Fano form, and share one compressed section. The directory keeps the 64-bit token hash of each listed word, not the word: a word that shares its hash with a listed one would get that word's rows, with odds of about one in 10^15 for a lookup in a directory of 10,000 words. The lists and the directory have checksums of their own, so a count of the rows of one word reads the directory alone. The token filter of the column still holds every word, listed or not.
 
 In large flat text columns of keyed blocks, the writer can append row positions for frequently occurring tokens. The postings occupy at most one twenty-fourth of the encoded column bytes. A newest-first word search intersects them with rows in the time window, then verifies the remaining strings. The reader checks the postings against the column checksum before using them. Existing parts without postings use the same matcher on the original column. Newly encoded blocks can gain postings when data is flushed or rewritten.
 

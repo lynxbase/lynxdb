@@ -3,6 +3,7 @@ package part
 import (
 	"encoding/binary"
 	"hash/crc32"
+	"sync/atomic"
 )
 
 // The text of a large string or variant column, the values of a flat chunk
@@ -227,4 +228,63 @@ func pagedSize(src []byte) uint32 {
 	}
 
 	return uint32(raw)
+}
+
+// pagesFront returns the bytes of a chunk of a paged column before its pages:
+// its presence and the lengths of its values, or of a dictionary's entries
+// after their number.
+func pagesFront(chunk []byte, enc, flags uint8, count int) int {
+	rest, ok := chunk, true
+	if flags&flagSparse != 0 && len(rest) > 0 {
+		rest, _, ok = skipBlob(rest[1:])
+	}
+	values := count
+	if ok && enc == encDict {
+		size, n := binary.Uvarint(rest)
+		if ok = n > 0; ok {
+			rest, values = rest[n:], int(size)
+		}
+	}
+	if ok {
+		rest, _ = skipInts(rest, values)
+	}
+
+	return len(chunk) - len(rest)
+}
+
+// soundBit returns the word of bits and the bit in it that stand for the
+// column of slot.
+func soundBit(bits []atomic.Uint64, slot uint32) (word *atomic.Uint64, bit uint64) {
+	return &bits[slot>>6], uint64(1) << (slot & 63)
+}
+
+// checkedFront reports whether the front of the chunk of a paged column
+// matches its checksum, which it takes when it was not seen to since the
+// last Recheck.
+func (b *Block) checkedFront(ref *ColumnRef, chunk []byte) bool {
+	word, bit := soundBit(b.part.soundFront, ref.slot)
+	if word.Load()&bit != 0 || b.part.sound[ref.slot>>6].Load()&bit != 0 {
+		return true
+	}
+	if crc32.Checksum(chunk[:ref.front], castagnoli) != ref.frontCRC {
+		return false
+	}
+	word.Or(bit)
+
+	return true
+}
+
+// checkedCodes reports whether the codes of the chunk of a dictionary column
+// match their checksum.
+func (b *Block) checkedCodes(ref *ColumnRef, chunk []byte) bool {
+	word, bit := soundBit(b.part.soundCodes, ref.slot)
+	if word.Load()&bit != 0 || b.part.sound[ref.slot>>6].Load()&bit != 0 {
+		return true
+	}
+	if crc32.Checksum(chunk[ref.head:], castagnoli) != ref.crc {
+		return false
+	}
+	word.Or(bit)
+
+	return true
 }
