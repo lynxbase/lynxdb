@@ -1745,6 +1745,17 @@ func skipInts(src []byte, count int) ([]byte, bool) {
 		rest, _, ok := skipBlob(src[n:])
 
 		return rest, ok
+	case intScaled:
+		_, a := binary.Uvarint(src)
+		if a <= 0 {
+			return nil, false
+		}
+		_, b := binary.Uvarint(src[a:])
+		if b <= 0 {
+			return nil, false
+		}
+
+		return skipInts(src[a+b:], count)
 	case intPlanes:
 		return skipPlanes(src, count)
 	case intFrames, intDeltaFrames:
