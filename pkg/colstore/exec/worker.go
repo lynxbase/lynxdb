@@ -51,9 +51,13 @@ type scratch struct {
 	// of the paths of the rest of the plan.
 	wants           []part.Want
 	early, filtered int
-	refs            []*part.ColumnRef
-	state           []uint8
-	cols            []vec.Column
+	// wantAt numbers the path of each of wants among the plan's, and unset
+	// marks the paths that a leaf of the filter reads in the open block.
+	wantAt []int
+	unset  []bool
+	refs   []*part.ColumnRef
+	state  []uint8
+	cols   []vec.Column
 	// used marks the columns that the query decoded.
 	used []bool
 	// seen holds, per column slot, which rows of the open block hold a value
@@ -451,10 +455,12 @@ func (w *worker) presence(path int, kind vec.Kind) (vec.Bitmap, error) {
 // part, in the order of worker.wants, and sets early and filtered.
 func (w *worker) wantedAhead(wants []part.Want) []part.Want {
 	q := w.q
+	w.wantAt = w.wantAt[:0]
 	for pass := range 2 {
 		for i := range q.filtered {
 			if use, early := q.use(i, w.x.scanText); w.pathOK[i] && early == (pass == 0) {
 				wants = append(wants, part.Want{ID: w.pathID[i], Use: use})
+				w.wantAt = append(w.wantAt, i)
 			}
 		}
 		if pass == 0 {
@@ -469,6 +475,60 @@ func (w *worker) wantedAhead(wants []part.Want) []part.Want {
 	}
 
 	return wants
+}
+
+// aheadOpen asks for the paths of the filter that were not asked for as
+// the block opened and that a leaf of p reads in it: those of the leaves
+// that the block's statistics, constants, token filters and lists leave
+// open.
+func (w *worker) aheadOpen(p *pred) {
+	if w.early == w.filtered {
+		return
+	}
+	w.unset = sized(w.unset, len(w.q.paths))
+	clear(w.unset)
+	if !w.markOpen(p) {
+		w.b.Ahead(w.wants[w.early:w.filtered])
+
+		return
+	}
+	n := w.early
+	for k := w.early; k < w.filtered; k++ {
+		if w.unset[w.wantAt[k]] {
+			w.wants[n], w.wants[k] = w.wants[k], w.wants[n]
+			w.wantAt[n], w.wantAt[k] = w.wantAt[k], w.wantAt[n]
+			n++
+		}
+	}
+	w.b.Ahead(w.wants[w.early:n])
+}
+
+// markOpen marks in w.unset the paths that the leaves of p which decide
+// leaves open read, and reports false for a node whose paths it cannot
+// tell.
+func (w *worker) markOpen(p *pred) bool {
+	if w.decide(p) != some {
+		return true
+	}
+	switch p.kind {
+	case predAnd, predOr, predNot:
+		if p.within {
+			w.unset[p.path] = true
+		}
+		for _, a := range p.args {
+			if !w.markOpen(a) {
+				return false
+			}
+		}
+
+		return true
+	case predStrEq, predStr, predNum, predBool, predHas:
+		w.unset[p.path] = true
+
+		return true
+	}
+
+	return false
 }
 
 // use returns what the plan reads of the path numbered i, and whether a

@@ -4,6 +4,7 @@ import (
 	"context"
 	"maps"
 	"math/rand"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -104,5 +105,47 @@ func TestPlansAskForWhatTheyRead(t *testing.T) {
 		if !maps.Equal(got, c.want) {
 			t.Errorf("%s: uses %v, want %v", c.text, got, c.want)
 		}
+	}
+}
+
+// A block asks for no column of a leaf of the filter that it settles: a
+// time window that holds every block asks for nothing more than the same
+// count without it.
+func TestBlocksAskForNoSettledLeaf(t *testing.T) {
+	r := rand.New(rand.NewSource(31))
+	docs := make([][]byte, 8192)
+	for i := range docs {
+		docs[i] = diffDoc(r, i, len(docs))
+	}
+	snap := diffStore(t, docs, nil, "asasasc", false, 4096)
+	var asked atomic.Int64
+	for _, h := range snap.Parts() {
+		h.Part.SetReadAhead(func(_, n int) { asked.Add(int64(n)) })
+	}
+	count := func(text string) (int64, []string) {
+		for _, h := range snap.Parts() {
+			h.Part.ForgetReadAhead()
+		}
+		asked.Store(0)
+		plan, err := pplPlan(text, time.Time{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// One goroutine: which of several first reads a filter group's
+		// pages decides how many of its pages are asked for together.
+		res, err := exec.Run(context.Background(), snap, plan, exec.Options{Workers: 1, Forgetful: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		return asked.Load(), resultRows(res)
+	}
+	alone, want := count(`source=x | where match(msg, 'error failed') | stats count()`)
+	windowed, got := count(`source=x | where match(msg, 'error failed') AND _time BETWEEN '2000-01-01 00:00:00' AND '2100-01-01 00:00:00' | stats count()`)
+	if !slices.Equal(got, want) {
+		t.Fatalf("counted %v in the window, %v without it", got, want)
+	}
+	if windowed != alone {
+		t.Errorf("asked for %d bytes with a window that holds every block, %d without it", windowed, alone)
 	}
 }
