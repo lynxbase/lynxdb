@@ -145,9 +145,6 @@ func open(r io.ReaderAt, size int64, opts Options) (f *file, err error) {
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrUnreadable, err)
 	}
-	if err := useHadoopLZ4(pf); err != nil {
-		return nil, err
-	}
 
 	return prepare(pf, opts)
 }
