@@ -173,7 +173,8 @@ func parsePages(payload []byte, t *pageTable) bool {
 }
 
 // readPages decodes every page of the paged section at the start of src
-// into buf, end to end, and returns them and what follows the section.
+// into buf, end to end, and returns them and what follows the section. The
+// checksum of the chunk, which its reader takes, covers the pages read so.
 func readPages(src []byte, buf *[]byte, t *pageTable) (data, rest []byte, err error) {
 	payload, rest, stored, err := readBlob(src, buf)
 	if err != nil || !stored || !parsePages(payload, t) {
@@ -182,12 +183,9 @@ func readPages(src []byte, buf *[]byte, t *pageTable) (data, rest []byte, err er
 	// The payload lies in src, so buf is free to take the pages.
 	out := grow(*buf, int(t.raw))[:0]
 	body := t.body
-	for i, size := range t.sizes {
+	for _, size := range t.sizes {
 		section := body[:size]
 		body = body[size:]
-		if crc32.Checksum(section, castagnoli) != t.crcs[i] {
-			return nil, nil, ErrCorrupt
-		}
 		if out, err = appendPage(out, section); err != nil {
 			return nil, nil, err
 		}
