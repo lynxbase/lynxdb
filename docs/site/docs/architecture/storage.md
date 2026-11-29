@@ -122,15 +122,15 @@ The store attempts to flush outstanding writes at graceful shutdown. A process k
 
 ## Parts
 
-The part format uses the `LXPT` magic and version 20. A part that may hold part dictionaries is version 21. The reader opens both and refuses any other version, including versions 16 to 19 of earlier builds. An index writes version 21 when it was created with [`part_dictionary`](../configuration/storage.md#part-dictionary), and version 20 otherwise. A file puts chunks for consecutive blocks in order, with token-filter pages interleaved by group. The column directories are stored after the data, followed by the footer and trailer. In version 21, the part dictionaries lie before the directories and the footer records their locations.
+The part format uses the `LXPT` magic and version 22. A part that may hold part dictionaries is version 23. The reader opens both and refuses any other version, including versions 16 to 21 of earlier builds. An index writes version 23 when it was created with [`part_dictionary`](../configuration/storage.md#part-dictionary), and version 22 otherwise. A file puts chunks for consecutive blocks in order, with token-filter pages interleaved by group. The column directories are stored after the data, followed by the footer and trailer. In version 23, the part dictionaries lie before the directories and the footer records their locations.
 
 ```text
 [header]
   [block chunks ...] [token-filter pages for the group]
   [block chunks ...] [token-filter pages for the group]
-[part dictionaries, version 21]
+[part dictionaries, version 23]
 [column directories for all blocks]
-[footer: paths and those without tokens, block and filter offsets, key metadata, value and time counts; in version 21, part dictionaries]
+[footer: paths and those without tokens, block and filter offsets, key metadata, value and time counts; in version 23, part dictionaries]
 [trailer: footer location, length, checksum, version and magic]
 ```
 
@@ -146,7 +146,7 @@ A column directory entry identifies a path and kind, gives the number of present
 | Timed strings | Numeric differences and packed digits for suitable strings, such as time-ordered IDs, timestamps in a consistent RFC 3339 layout, and UTC timestamps written with only the fraction digits they need, as a Parquet load writes them |
 | Presence only | Row presence for a type with no payload, such as JSON null |
 
-Sparse chunks use a bitmap, a list of present rows or a list of holes. String and variant payloads can use Zstandard, LZ4 or uncompressed bytes. Some fixed-width strings use a packed alphabet. The packed bytes leave out empty strings, whose lengths alone record them, so a block of identifiers that also holds empty values stays packed. The writer chooses among available encodings based on the data and codec options. Timed strings can encode differences from the row timestamp or another column whose values provide a reference. The encoding keeps enough information to reconstruct the original strings, including exceptions. A reader may need to follow those column references within the block.
+Sparse chunks use a bitmap, a list of present rows or a list of holes. Sparse columns of a block that hold values in the same rows, such as the attributes of one source, share one copy of their presence: it lies at the start of the block, before the chunks, and each of their chunks holds its offset and checksum. String and variant payloads can use Zstandard, LZ4 or uncompressed bytes. Some fixed-width strings use a packed alphabet. The packed bytes leave out empty strings, whose lengths alone record them, so a block of identifiers that also holds empty values stays packed. The writer chooses among available encodings based on the data and codec options. Timed strings can encode differences from the row timestamp or another column whose values provide a reference. The encoding keeps enough information to reconstruct the original strings, including exceptions. A reader may need to follow those column references within the block.
 
 In large flat text columns of keyed blocks, the writer can append row positions for frequently occurring tokens. The postings occupy at most one twenty-fourth of the encoded column bytes. A newest-first word search intersects them with rows in the time window, then verifies the remaining strings. The reader checks the postings against the column checksum before using them. Existing parts without postings use the same matcher on the original column. Newly encoded blocks can gain postings when data is flushed or rewritten.
 

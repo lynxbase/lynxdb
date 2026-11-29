@@ -9,8 +9,9 @@ import (
 // File layout:
 //
 //	header   magic, version
-//	blocks   each: column chunks; behind the last block of a filter group,
-//	         the group's token filters in stripes
+//	blocks   each: the presence sections that its sparse columns share,
+//	         column chunks; behind the last block of a filter group, the
+//	         group's token filters in stripes
 //	dicts    the dictionaries of the string columns that blocks store as
 //	         codes of them
 //	dirs     the column directory of every block
@@ -37,8 +38,8 @@ import (
 // written in.
 const (
 	fileMagic     = 0x5450584c // "LXPT"
-	formatVersion = 21
-	plainVersion  = 20
+	formatVersion = 23
+	plainVersion  = 22
 
 	headerSize  = 8
 	trailerSize = 28
@@ -125,6 +126,11 @@ const (
 	presenceBitmap = 0 // one bit per row
 	presenceList   = 1 // 16-bit row numbers of the present rows
 	presenceHoles  = 2 // 16-bit row numbers of the absent rows
+	// presenceShared is the presence of several columns of the block,
+	// which lies once ahead of the block's chunks, where a copy of the
+	// block keeps it: the payload is the offset of that section in the
+	// block and its checksum, which no chunk's checksum covers.
+	presenceShared = 3
 )
 
 // Layouts of the codes of a dictionary column.

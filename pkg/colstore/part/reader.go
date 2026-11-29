@@ -1490,6 +1490,11 @@ func (b *Block) readPresence(chunk []byte, count int, dst *vec.Column) ([]byte, 
 	if err != nil {
 		return nil, err
 	}
+	if mode == presenceShared {
+		if mode, payload, err = b.sharedPresence(payload); err != nil {
+			return nil, err
+		}
+	}
 	rows := b.Rows
 	valid := dst.UseValid(rows)
 	switch mode {
@@ -1529,6 +1534,30 @@ func (b *Block) readPresence(chunk []byte, count int, dst *vec.Column) ([]byte, 
 	}
 
 	return rest, nil
+}
+
+// sharedPresence returns the mode and the payload of the presence section
+// that ref, the payload of a presenceShared section, locates in the block,
+// once its bytes match the checksum that ref holds.
+func (b *Block) sharedPresence(ref []byte) (mode byte, payload []byte, err error) {
+	at, n := binary.Uvarint(ref)
+	if n <= 0 || len(ref) != n+4 || at >= uint64(len(b.data)) {
+		return 0, nil, ErrCorrupt
+	}
+	section := b.data[at:]
+	rest, _, ok := skipBlob(section[1:])
+	if !ok || section[0] == presenceShared {
+		return 0, nil, ErrCorrupt
+	}
+	section = section[:len(section)-len(rest)]
+	if crc32.Checksum(section, castagnoli) != binary.LittleEndian.Uint32(ref[n:]) {
+		return 0, nil, ErrCorrupt
+	}
+	if payload, _, _, err = readBlob(section[1:], &b.d.zbuf); err != nil {
+		return 0, nil, err
+	}
+
+	return section[0], payload, nil
 }
 
 // positions returns the rows of valid in order.

@@ -1230,7 +1230,6 @@ func (w *Writer) copyChunks(src *Part, i int, data, ents []byte) error {
 	if err := src.OpenBlock(i, b); err != nil {
 		return err
 	}
-	w.block = w.block[:0]
 	order := w.order[:0]
 	for k := 0; k < len(ents)/dirEntrySize; k++ {
 		order = append(order, int32(k))
@@ -1239,6 +1238,13 @@ func (w *Writer) copyChunks(src *Part, i int, data, ents []byte) error {
 		return binary.LittleEndian.Uint32(ents[int(order[a])*dirEntrySize+12:]) < binary.LittleEndian.Uint32(ents[int(order[b])*dirEntrySize+12:])
 	})
 	w.order = order
+	// The presence sections that columns share lie ahead of the chunks,
+	// where the offsets that the chunks hold of them stay right.
+	lead := uint32(len(data))
+	if len(order) > 0 {
+		lead = min(lead, binary.LittleEndian.Uint32(ents[int(order[0])*dirEntrySize+12:]))
+	}
+	w.block = append(w.block[:0], data[:lead]...)
 	for _, k := range order {
 		e := ents[int(k)*dirEntrySize:]
 		id, count := binary.LittleEndian.Uint32(e), int(binary.LittleEndian.Uint32(e[8:]))

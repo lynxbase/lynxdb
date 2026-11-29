@@ -14,8 +14,9 @@ type Usage struct {
 	Rows, InputBytes uint64
 	Bytes            int64
 	// Regions holds by name the bytes that belong to no column: headers,
-	// footers, the heads of directories, the filters that columns share,
-	// the checksums of filter pages and the padding in front of groups.
+	// footers, the heads of directories, the presence sections and the
+	// filters that columns share, the checksums of filter pages and the
+	// padding in front of groups.
 	Regions map[string]int64
 	Columns map[ColumnKey]*ColumnUsage
 }
@@ -91,7 +92,7 @@ var (
 	}
 	sharedNames   = [...]string{sharedPacked: "shared.codes.packed", sharedRuns: "shared.codes.runs"}
 	blobNames     = [...]string{blobStored: "stored", blobZstd: "zstd", blobLZ4: "lz4", blobPacked: "packed"}
-	presenceNames = [...]string{presenceBitmap: "bitmap", presenceList: "list", presenceHoles: "holes"}
+	presenceNames = [...]string{presenceBitmap: "bitmap", presenceList: "list", presenceHoles: "holes", presenceShared: "reference"}
 	codesNames    = [...]string{codesPacked: "dict.codes.packed", codesRuns: "dict.codes.runs"}
 	intNames      = [...]string{
 		intFrames: "frames", intDeltaFrames: "delta_frames", intBytes8: "bytes8",
@@ -152,7 +153,7 @@ func (p *Part) AddUsage(u *Usage, sections func(path string) bool) error {
 		}
 		u.Regions["directories.heads"] += int64(head)
 		ents, stats := dir[head:head+int(n)*dirEntrySize], dir[head+int(n)*dirEntrySize:]
-		chunks, statBytes := int64(0), 0
+		chunks, statBytes, lead := int64(0), 0, size
 		for j := 0; j < int(n); j++ {
 			ent := ents[j*dirEntrySize:]
 			pathID, kind, enc, flags := binary.LittleEndian.Uint32(ent), vec.Kind(ent[4]), ent[5], ent[6]
@@ -161,6 +162,7 @@ func (p *Part) AddUsage(u *Usage, sections func(path string) bool) error {
 			if int(pathID) >= len(p.paths) || uint64(off)+uint64(length) > uint64(len(data)) {
 				return ErrCorrupt
 			}
+			lead = min(lead, off)
 			stat := statSize(stats, binary.LittleEndian.Uint32(ent[24:]), kind, enc)
 			statBytes += stat
 			c := column(pathID, kind)
@@ -181,7 +183,11 @@ func (p *Part) AddUsage(u *Usage, sections func(path string) bool) error {
 		if rest := len(stats) - statBytes; rest != 0 {
 			u.Regions["directories.unaccounted"] += int64(rest)
 		}
-		if rest := int64(size) - chunks; rest != 0 {
+		// The presence sections that columns share lie ahead of the chunks.
+		if lead > 0 {
+			u.Regions["presence.shared"] += int64(lead)
+		}
+		if rest := int64(size) - int64(lead) - chunks; rest != 0 {
 			u.Regions["blocks.unaccounted"] += rest
 		}
 	}

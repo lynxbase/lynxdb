@@ -256,6 +256,12 @@ type writerBuffers struct {
 	recoded    []recodedChunk
 	dictw      dictWriter
 	dictFooter []byte
+	// presenceOf holds, by column of the batch being written, the group of
+	// the sparse columns of the block that hold values in the same rows,
+	// or -1; presenceGroups and presenceKeys serve sharePresence.
+	presenceOf     []int32
+	presenceGroups []presenceGroup
+	presenceKeys   map[presenceKey]int32
 }
 
 // ownedTokens names a column that gets a filter of its own and the end of
@@ -275,6 +281,7 @@ var writerPool = mem.Pool[writerBuffers]{Reset: func(b *writerBuffers) bool {
 	clear(b.ents[:cap(b.ents)])
 
 	clear(b.own[:cap(b.own)])
+	clear(b.presenceGroups[:cap(b.presenceGroups)])
 	b.dictw.w, b.dictw.l = nil, nil
 
 	return cap(b.block)+cap(b.e.tmp)+cap(b.e.zbuf)+cap(b.dictBytes)+cap(b.filterData)+cap(b.pages)+8*cap(b.tokenKeys)+
@@ -396,16 +403,19 @@ func (w *Writer) WriteBatch(b *shred.Batch) error {
 	w.timedRefs = w.timedRefs[:0]
 
 	minT, maxT := vec.MinMaxInt64(b.Times)
+	cols := b.Columns()
+	w.sharePresence(cols, rows)
 	ent := dirEntry{pathID: 0, kind: vec.KindInt, count: rows}
+	start := len(w.block)
 	w.encodeInts(&ent, b.Times)
-	w.finish(&ent, 0)
+	w.finish(&ent, start)
 	w.times = b.Times
 	w.findAnchors(w.ownColumns(b), b.Times)
-	for _, c := range b.Columns() {
+	for i, c := range cols {
 		if c.Count == 0 {
 			continue
 		}
-		w.encodeColumn(c, rows)
+		w.encodeColumn(c, rows, w.presenceOf[i])
 	}
 	// The row times stay ahead of a member at the time path, which lookups
 	// of the path would otherwise find instead.
@@ -835,12 +845,20 @@ func (w *Writer) finish(ent *dirEntry, start int) {
 	w.ents = append(w.ents, *ent)
 }
 
-func (w *Writer) encodeColumn(c *shred.Column, rows int) {
+// encodeColumn appends the chunk of c; shared is its group among the sparse
+// columns of the block, or -1.
+func (w *Writer) encodeColumn(c *shred.Column, rows int, shared int32) {
 	ent := dirEntry{pathID: w.pathID(c.Path), kind: c.Kind, count: c.Count}
 	start := len(w.block)
 	if c.Count != rows {
 		ent.flags |= flagSparse
-		w.appendPresence(c, rows)
+		if g := w.sharedPresence(shared); g != nil {
+			w.e.tmp = binary.AppendUvarint(w.e.tmp[:0], uint64(g.at))
+			w.e.tmp = binary.LittleEndian.AppendUint32(w.e.tmp, g.crc)
+			w.block = w.blobs.appendBlob(append(w.block, presenceShared), w.e.tmp, &w.e.zbuf)
+		} else {
+			w.appendPresence(c, rows)
+		}
 	}
 	w.pathSum(ent.pathID).values += uint64(c.Count)
 	if c.Kind != vec.KindString && c.Kind != vec.KindVariant {
@@ -917,6 +935,99 @@ func (w *Writer) appendPresence(c *shred.Column, rows int) {
 		w.block = append(w.block, presenceBitmap)
 	}
 	w.block = w.blobs.appendBlob(w.block, w.e.tmp, &w.e.zbuf)
+}
+
+// presenceKey tells apart most sparse columns of a block whose rows differ:
+// the number of their values and three of their rows.
+type presenceKey struct {
+	count, first, middle, last int
+}
+
+// presenceGroup is the sparse columns of a block that hold values in the
+// same rows, n of them, the first being col; their presence section lies at
+// at in the block when they share it, with checksum crc, and next is the
+// group of the same key after this one, or -1.
+type presenceGroup struct {
+	col     *shred.Column
+	n       int
+	at, crc uint32
+	shared  bool
+	next    int32
+}
+
+// sharePresence groups the sparse columns of cols that hold values in the
+// same rows, and starts the block with the presence section of every group
+// whose columns take fewer bytes sharing it than each holding a copy; all
+// attributes of one source of events tend to come and go together.
+func (w *Writer) sharePresence(cols []*shred.Column, rows int) {
+	if w.presenceKeys == nil {
+		w.presenceKeys = make(map[presenceKey]int32)
+	}
+	clear(w.presenceKeys)
+	groups := w.presenceGroups[:0]
+	w.presenceOf = w.presenceOf[:0]
+	for _, c := range cols {
+		g := int32(-1)
+		if c.Count > 0 && c.Count < rows {
+			key := presenceKey{c.Count, c.Row(0), c.Row(c.Count / 2), c.Row(c.Count - 1)}
+			first, seen := w.presenceKeys[key]
+			if !seen {
+				first = -1
+			}
+			for g = first; g >= 0 && !samePresence(groups[g].col, c); g = groups[g].next {
+			}
+			if g < 0 {
+				g = int32(len(groups))
+				groups = append(groups, presenceGroup{col: c, next: first})
+				w.presenceKeys[key] = g
+			}
+			groups[g].n++
+		}
+		w.presenceOf = append(w.presenceOf, g)
+	}
+	for i := range groups {
+		g := &groups[i]
+		if g.n < 2 {
+			continue
+		}
+		at := len(w.block)
+		w.appendPresence(g.col, rows)
+		// A column that shares the section holds its mode, a blob head, the
+		// offset and the checksum.
+		size, ref := len(w.block)-at, 2+uvarintLen(uint64(at))+4
+		if size+g.n*ref >= g.n*size {
+			w.block = w.block[:at]
+
+			continue
+		}
+		g.at, g.crc, g.shared = uint32(at), crc32.Checksum(w.block[at:], castagnoli), true
+	}
+	w.presenceGroups = groups
+}
+
+// sharedPresence returns the group g when its columns share their presence
+// section, and nil otherwise.
+func (w *Writer) sharedPresence(g int32) *presenceGroup {
+	if g < 0 || !w.presenceGroups[g].shared {
+		return nil
+	}
+
+	return &w.presenceGroups[g]
+}
+
+// samePresence reports whether a and b, which hold as many values, hold
+// them in the same rows.
+func samePresence(a, b *shred.Column) bool {
+	if a.Sparse && b.Sparse {
+		return slices.Equal(a.RowIDs[:a.Count], b.RowIDs[:b.Count])
+	}
+	for i := 0; i < a.Count; i++ {
+		if a.Row(i) != b.Row(i) {
+			return false
+		}
+	}
+
+	return true
 }
 
 func (w *Writer) encodeBools(ent *dirEntry, vals []uint8) {
