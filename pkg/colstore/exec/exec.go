@@ -27,6 +27,19 @@ type Options struct {
 	// whatever earlier queries with the same filter found there, and leave
 	// nothing for later ones to go by.
 	Forgetful bool
+	// ScanText makes the query search the text of every block that the
+	// rest of its filter admits, as if the parts had no token filters, and
+	// forget as Forgetful does. Tests hold the other paths to its answers.
+	ScanText bool
+}
+
+// scanText strips from scan and from the ordered plan of q what the token
+// filters would rule out.
+func scanText(q *query, scan *colstore.ScanOptions) {
+	scan.Condition, scan.Tokens, scan.ColumnTokens, scan.Either = "", nil, nil, nil
+	if q.ordered != nil {
+		q.ordered.tokens = nil
+	}
 }
 
 // sharedGroups gives every worker the same id for a group key, so that the
@@ -69,6 +82,8 @@ func (s *sharedGroups) release() {
 type execution struct {
 	pageRows int
 	hasMore  bool
+	// scanText is Options.ScanText: no token filter rules text out.
+	scanText bool
 	q        *query
 	workers  []*worker
 	mergers  []merger
@@ -199,6 +214,9 @@ func Each(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options,
 	if opts.Forgetful {
 		scan.Condition = ""
 	}
+	if x.scanText = opts.ScanText; x.scanText {
+		scanText(q, &scan)
+	}
 	x.condition = scan.Condition
 	// A plan that takes its first rows as they come ends the scan early.
 	scan.Ramp = q.limit > 0 && len(q.order) == 0
@@ -267,6 +285,9 @@ func Run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options) 
 	scan.Workers = n
 	if opts.Forgetful {
 		scan.Condition = ""
+	}
+	if x.scanText = opts.ScanText; x.scanText {
+		scanText(q, &scan)
 	}
 	x.condition = scan.Condition
 	scan.Ramp = q.agg == nil && q.limit > 0 && len(q.order) == 0

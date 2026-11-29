@@ -96,7 +96,7 @@ const (
 // tokens of p, a text match on one column or on any. It asks them once per
 // block; an error it meets goes to w.fault.
 func (w *worker) filtersRuleOut(p *pred) bool {
-	if p.probe == 0 || w.shared != nil {
+	if p.probe == 0 || w.shared != nil || w.x.scanText {
 		return false
 	}
 	switch w.probed[p.probe] {
@@ -354,7 +354,8 @@ func (w *worker) evalAny(p *pred, depth int) (verdict, error) {
 	clear(m)
 	hit := false
 	cols := w.b.Columns()
-	if len(p.tokens) != 0 {
+	filtered := len(p.tokens) != 0 && !w.x.scanText
+	if filtered {
 		var err error
 		if w.anyMay, err = w.b.ColumnsMayContain(w.anyMay, p.tokens); err != nil {
 			return none, err
@@ -372,7 +373,7 @@ func (w *worker) evalAny(p *pred, depth int) (verdict, error) {
 		if !inside && ref.Const() && ref.Count == w.rows {
 			return all, nil
 		}
-		if len(p.tokens) != 0 && !w.anyMay.Get(i) {
+		if filtered && !w.anyMay.Get(i) {
 			w.unsearched++
 
 			continue
@@ -771,7 +772,7 @@ func (w *worker) matchSelected(p *pred, s *selection) (bool, error) {
 	if d, _ := w.dictionary(p.path); d != nil {
 		return false, nil
 	}
-	if w.x.first != nil && w.shared == nil && len(p.tokens) > 0 {
+	if w.x.first != nil && w.shared == nil && len(p.tokens) > 0 && !w.x.scanText {
 		if ref := w.ref(p.path, vec.KindString); ref != nil {
 			rows, err := w.b.FilterTokenRows(ref, p.tokens, s.list)
 			if err != nil {
