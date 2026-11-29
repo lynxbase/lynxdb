@@ -50,6 +50,11 @@ type Options struct {
 	// has none, and a merge turns the codes of the parts it reads back into
 	// strings.
 	Dictionary bool
+	// NoWords names the paths whose strings the token filters leave out.
+	// Free-text search does not look at them, and a search of one of them
+	// by its path reads its values in every block, which the filters do
+	// not tell apart.
+	NoWords []string
 }
 
 // Writer encodes batches into a part, one block per batch.
@@ -61,6 +66,11 @@ type Writer struct {
 
 	paths []string
 	ids   map[string]uint32
+	// noWords marks by path id the paths without words, and wordless the
+	// column being encoded when it is one of them.
+	noWords  []bool
+	wordless bool
+
 	index []byte
 	dirs  []byte // the column directory of every block
 	keys  []byte // first sort key of each block, length-prefixed
@@ -306,7 +316,7 @@ func (w *Writer) Reset(out io.Writer, opts Options) {
 	w.dry = false
 	clear(w.tried)
 	clear(w.trials)
-	w.paths = w.paths[:0]
+	w.paths, w.noWords = w.paths[:0], w.noWords[:0]
 	clear(w.ids)
 	w.index, w.dirs, w.keys, w.lastKey, w.keyStats = w.index[:0], w.dirs[:0], w.keys[:0], w.lastKey[:0], w.keyStats[:0]
 	w.timeCounts = w.timeCounts[:0]
@@ -353,6 +363,7 @@ func (w *Writer) pathID(path string) uint32 {
 	if !ok {
 		id = uint32(len(w.paths))
 		w.paths = append(w.paths, path)
+		w.noWords = append(w.noWords, slices.Contains(w.opts.NoWords, path))
 		w.ids[path] = id
 	}
 
@@ -688,6 +699,10 @@ func (w *Writer) copyBlock(src *Part, i int, pathMap []uint32, raw int, follows 
 		if pathMap[id] == noPath {
 			pathMap[id] = w.pathID(src.paths[id])
 		}
+		// Its filters lack the words of the path, which so stays without.
+		if src.noWords[id] {
+			w.noWords[pathMap[id]] = true
+		}
 		binary.LittleEndian.PutUint32(ents[at:], pathMap[id])
 		key := uint64(pathMap[id])<<8 | uint64(ents[at+4])
 		sorted = sorted && key >= prev
@@ -836,6 +851,7 @@ func (w *Writer) encodeColumn(c *shred.Column, rows int) {
 		w.encodeFloats(&ent, c.Floats)
 	case vec.KindString, vec.KindVariant:
 		w.column.Reset()
+		w.wordless = w.noWords[ent.pathID]
 		size := 0
 		if sp := w.sharedPlan(c.Path); sp == nil || c.Kind != vec.KindString || !w.encodeShared(&ent, c, sp) {
 			w.encodeBytes(&ent, c)
@@ -849,9 +865,10 @@ func (w *Writer) encodeColumn(c *shred.Column, rows int) {
 			// filter of its own where the strings in the block would.
 			size = c.Count * sp.layout.stride
 		}
-		if !w.opts.NoTokenFilter {
+		if !w.opts.NoTokenFilter && !w.wordless {
 			w.filterColumn(ent.pathID, c.Kind, max(size, len(w.block)-start))
 		}
+		w.wordless = false
 	}
 	w.finish(&ent, start)
 }
@@ -982,7 +999,7 @@ func (w *Writer) encodeFloats(ent *dirEntry, vals []float64) {
 }
 
 func (w *Writer) tokenize(kind vec.Kind, val []byte) {
-	if w.opts.NoTokenFilter || w.dry {
+	if w.opts.NoTokenFilter || w.dry || w.wordless {
 		return
 	}
 	if kind == vec.KindVariant {
@@ -1063,7 +1080,7 @@ func (w *Writer) encodeBytes(ent *dirEntry, c *shred.Column) {
 	}
 	w.sumEach(ent.pathID, c)
 	ent.enc = encFlat
-	if !w.dry && !w.opts.NoTokenFilter && len(w.opts.SortKey) > 0 && c.Kind == vec.KindString && stride <= 0 && len(c.Data) >= 256<<10 {
+	if !w.dry && !w.opts.NoTokenFilter && !w.wordless && len(w.opts.SortKey) > 0 && c.Kind == vec.KindString && stride <= 0 && len(c.Data) >= 256<<10 {
 		w.wordRows.sample(c)
 	}
 	for i := 0; i < c.Count; i++ {
@@ -1558,6 +1575,7 @@ func (w *Writer) Close() error {
 		footer = binary.AppendUvarint(footer, uint64(len(p)))
 		footer = append(footer, p...)
 	}
+	footer = w.appendNoWords(footer)
 	// 0 marks an unordered part; otherwise the count of key paths plus one.
 	if !w.opts.Ordered {
 		footer = binary.AppendUvarint(footer, 0)
@@ -1614,6 +1632,25 @@ func (w *Writer) Close() error {
 	}
 
 	return err
+}
+
+// appendNoWords appends the paths without words: their number, then the id
+// of each.
+func (w *Writer) appendNoWords(dst []byte) []byte {
+	n := 0
+	for _, no := range w.noWords {
+		if no {
+			n++
+		}
+	}
+	dst = binary.AppendUvarint(dst, uint64(n))
+	for id, no := range w.noWords {
+		if no {
+			dst = binary.AppendUvarint(dst, uint64(id))
+		}
+	}
+
+	return dst
 }
 
 // appendSums appends the counted paths: their number, then for each its

@@ -246,6 +246,12 @@ func OpenStore(path string, opts StoreOptions) (*Store, error) {
 		part.SetDictionaryMemory(int64(memory / dictionaryMemoryShare))
 	}
 	opts.Part.Ordered, opts.Part.SortKey = true, opts.SortKey
+	// The time fields are times, which free-text search does not split
+	// into words.
+	opts.Part.NoWords = opts.TimeFields
+	if opts.TimeField != "" {
+		opts.Part.NoWords = append([]string{opts.TimeField}, opts.TimeFields...)
+	}
 	dir, err := OpenDir(path)
 	if err != nil {
 		return nil, err

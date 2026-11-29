@@ -24,7 +24,10 @@ type Part struct {
 	blocks []byte
 	paths  []string
 	ids    map[string]uint32
-	index  []byte
+	// noWords marks by path id the paths whose strings the token filters
+	// leave out.
+	noWords []bool
+	index   []byte
 	// dirs holds the column directories of all blocks, side by side, so
 	// that opening blocks reads one region of the part and not one place
 	// per block.
@@ -209,6 +212,14 @@ func Open(data []byte) (*Part, error) {
 		name := string(r.bytes(r.uvarint()))
 		p.ids[name] = uint32(len(p.paths))
 		p.paths = append(p.paths, name)
+	}
+	p.noWords = make([]bool, len(p.paths))
+	for n := r.uvarint(); n > 0 && !r.bad; n-- {
+		id := r.uvarint()
+		if id >= uint64(len(p.paths)) {
+			return nil, ErrCorrupt
+		}
+		p.noWords[id] = true
 	}
 	if n := r.uvarint(); n > 0 {
 		p.ordered = true
@@ -526,6 +537,13 @@ func (p *Part) Shares() bool { return len(p.dicts) != 0 }
 // NumBlocks returns the number of blocks.
 func (p *Part) NumBlocks() int { return len(p.index) / indexEntrySize }
 
+// NoWords reports whether the token filters leave out the strings of the
+// path with this id, which free-text search does not look at; a filter
+// then admits every token of the path.
+func (p *Part) NoWords(pathID uint32) bool {
+	return int(pathID) < len(p.noWords) && p.noWords[pathID]
+}
+
 // Paths returns the column paths; a path's position is its id in this part.
 func (p *Part) Paths() []string { return p.paths }
 
@@ -805,6 +823,10 @@ func (b *Block) MayContainTokensIn(pathID uint32, kind vec.Kind, hashes []uint64
 	return b.part.MayContainTokensIn(b.index, pathID, kind, hashes)
 }
 
+// NoWords reports whether the token filters leave out the strings of the
+// path: free-text search does not look at it.
+func (b *Block) NoWords(pathID uint32) bool { return b.part.NoWords(pathID) }
+
 // FilterColumns calls fn with the path id and kind of every column of the
 // block that has a token filter of its own.
 func (b *Block) FilterColumns(fn func(pathID uint32, kind vec.Kind)) {
@@ -879,7 +901,7 @@ func (p *Part) MayContainTokenIn(i int, pathID uint32, kind vec.Kind, hash uint6
 // MayContainTokensIn is Block.MayContainTokensIn for block i, without
 // opening it.
 func (p *Part) MayContainTokensIn(i int, pathID uint32, kind vec.Kind, hashes []uint64) (bool, error) {
-	if len(p.groups) == 0 {
+	if len(p.groups) == 0 || p.NoWords(pathID) {
 		return true, nil
 	}
 	g, first, end := p.blockFilters(i)
