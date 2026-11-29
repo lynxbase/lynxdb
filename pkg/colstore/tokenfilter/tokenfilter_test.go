@@ -22,16 +22,29 @@ func mix(h uint64) uint64 {
 }
 
 // referenceHashes is the definition of AppendHashes written for clarity: it
-// collects the case-folded bytes of each token and hashes them word by word.
+// collects the runes of each token and hashes their lowercase UTF-8 bytes
+// word by word. U+0130 and U+212A stay as they are in a token that is ASCII
+// once folded.
 func referenceHashes(text []byte) []uint64 {
 	var out []uint64
-	var token []byte
+	var token []rune
 	flush := func() {
 		if len(token) == 0 {
 			return
 		}
+		ascii := true
+		for _, r := range token {
+			ascii = ascii && unicode.ToLower(r) < utf8.RuneSelf
+		}
+		var b []byte
+		for _, r := range token {
+			if !ascii || (r != 0x130 && r != 0x212A) {
+				r = unicode.ToLower(r)
+			}
+			b = utf8.AppendRune(b, r)
+		}
 		h := uint64(hashSeed)
-		rest := token
+		rest := b
 		for ; len(rest) >= 8; rest = rest[8:] {
 			h = mum(h^binary.LittleEndian.Uint64(rest), hashMul)
 		}
@@ -48,7 +61,7 @@ func referenceHashes(text []byte) []uint64 {
 
 			continue
 		}
-		token = utf8.AppendRune(token, unicode.ToLower(r))
+		token = append(token, r)
 	}
 	flush()
 
@@ -94,17 +107,25 @@ func TestTokensFoldCaseAndSplitOnPunctuation(t *testing.T) {
 }
 
 // Folding must not depend on how many bytes a rune or its lowercase form
-// takes: the Kelvin sign folds to an ASCII k, and U+023A grows by a byte.
+// takes: U+023A grows by a byte, and the Kelvin sign and U+0130 shrink to an
+// ASCII k and i in a token that keeps a letter outside ASCII.
 func TestFoldingAcrossEncodedLengths(t *testing.T) {
 	pairs := [][2]string{
-		{"K", "k"}, {"İ", "i"}, {"Ⱥb", "ⱥb"},
-		{"ÀÉÎ", "àéî"}, {"ΑΘΗΝΑ", "αθηνα"}, {"ԱՐԱՐԱՏ", "արարատ"},
-		{"XKY", "xky"}, {"abcdefgK", "abcdefgk"},
+		{"Ⱥb", "ⱥb"}, {"ÀÉÎ", "àéî"}, {"ΑΘΗΝΑ", "αθηνα"}, {"ԱՐԱՐԱՏ", "արարատ"},
+		{"Kö", "kö"}, {"İstanbulé", "istanbulé"}, {"abcdefgKé", "abcdefgké"}, {"ÉKİ", "éki"},
 	}
 	for _, p := range pairs {
 		x, y := hashesOf(p[0]), hashesOf(p[1])
 		if len(x) != 1 || len(y) != 1 || x[0] != y[0] {
 			t.Errorf("%q and %q do not hash alike", p[0], p[1])
+		}
+	}
+	// In a token that is ASCII once folded they stay as they are, as an
+	// ASCII needle does not match them.
+	for _, p := range [][2]string{{"K", "k"}, {"İ", "i"}, {"XKY", "xky"}, {"abcdefgK", "abcdefgk"}, {"İstanbul", "istanbul"}} {
+		x, y := hashesOf(p[0]), hashesOf(p[1])
+		if len(x) != 1 || len(y) != 1 || x[0] == y[0] {
+			t.Errorf("%q and %q hash alike", p[0], p[1])
 		}
 	}
 }

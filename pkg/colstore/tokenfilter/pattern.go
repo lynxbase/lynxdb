@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"math/bits"
 	"regexp"
+	"slices"
 	"sort"
 	"sync"
 	"unicode"
@@ -337,8 +338,27 @@ func (p Pattern) Tokens(dst []uint64) []uint64 {
 	if p.startInToken && !p.wordStart && len(tokens) > 0 {
 		tokens = tokens[1:]
 	}
+	if p.fold && p.foldMask == nil {
+		// A needle with a letter outside ASCII matches lowered text, in
+		// which U+0130 and U+212A are an i and a k; a token of the text
+		// that is ASCII apart from them keeps them, so an ASCII token of
+		// the needle with an i or a k may be missing from the text.
+		tokens = slices.DeleteFunc(tokens, func(t []byte) bool {
+			return isASCII(t) && bytes.ContainsAny(t, "ik")
+		})
+	}
 
 	return appendLongestFirst(dst, tokens)
+}
+
+func isASCII(b []byte) bool {
+	for _, c := range b {
+		if c >= utf8.RuneSelf {
+			return false
+		}
+	}
+
+	return true
 }
 
 // AppendHashesLongestFirst appends the hash of every token of text, the
