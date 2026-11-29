@@ -299,3 +299,57 @@ func intersectLists(a, b []uint32) []uint32 {
 
 	return a[:n]
 }
+
+// anyListed marks in m the rows of the open block whose value in the column
+// of ref holds p, a whole word searched in every column, when the column
+// lists it, and reports whether it did and whether every row holds it.
+func (w *worker) anyListed(p *pred, ref *part.ColumnRef, m []uint8, depth int) (listed, every bool, err error) {
+	if !p.exact || w.x.scanText {
+		return false, false, nil
+	}
+	x, err := w.b.Words(ref)
+	if x == nil || err != nil {
+		return false, false, err
+	}
+	i, ok := x.Find(p.token)
+	if !ok {
+		return false, false, nil
+	}
+	w.wordsByList++
+	w.decoded = true
+	if x.Rows(i) == w.rows {
+		return true, true, nil
+	}
+	if w.idx2, err = x.AppendList(i, w.idx2[:0]); err != nil {
+		return true, false, err
+	}
+	if !x.Entries() {
+		for _, r := range w.idx2 {
+			m[r] = 0xFF
+		}
+
+		return true, false, nil
+	}
+	c := &w.anyCode
+	if _, _, err := w.b.DecodeCodes(ref, c); err != nil {
+		return true, false, err
+	}
+	w.table = sized(w.table, max(x.Universe(), 256))
+	clear(w.table)
+	for _, e := range w.idx2 {
+		w.table[e] = 0xFF
+	}
+	other := w.mask(depth + 1)
+	if len(c.Codes8) != 0 {
+		vec.MaskLookup8(other, c.Codes8, w.table)
+	} else {
+		vec.MaskLookup16(other, c.Codes16, w.table)
+	}
+	// Rows without a value are decoded as code 0.
+	if c.Valid != nil && w.table[0] != 0 {
+		vec.MaskAndBitmap(other, c.Valid)
+	}
+	vec.MaskOr(m, m, other)
+
+	return true, false, nil
+}

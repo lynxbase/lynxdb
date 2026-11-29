@@ -387,6 +387,13 @@ func (w *worker) evalAny(p *pred, depth int) (verdict, error) {
 
 			continue
 		}
+		if listed, every, err := w.anyListed(p, ref, m, depth); err != nil || every {
+			return all, err
+		} else if listed {
+			hit = true
+
+			continue
+		}
 		if !inside && ref.Shared() {
 			found, err := w.anyCodes(p, ref, m)
 			if err != nil {

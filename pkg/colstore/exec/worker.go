@@ -85,6 +85,7 @@ type scratch struct {
 	// anyMay marks the columns whose token filter admits its pattern, and
 	// anyRows holds the rows of the values of a column with gaps.
 	anyCol  vec.Column
+	anyCode vec.Column
 	idx2    []uint32
 	anyMay  vec.Bitmap
 	anyRows []uint32
@@ -301,7 +302,7 @@ func (w *worker) held() int {
 
 	n += 4*cap(w.cands) + 4*cap(w.other) + w.candText.Retained()
 
-	return n + used(w.table) + 4*used(w.idx) + w.anyCol.Retained() + 4*cap(w.idx2) + 8*cap(w.anyMay) + 4*cap(w.anyRows) + w.scratch.agg.held() + w.row.held()
+	return n + used(w.table) + 4*used(w.idx) + w.anyCol.Retained() + w.anyCode.Retained() + 4*cap(w.idx2) + 8*cap(w.anyMay) + 4*cap(w.anyRows) + w.scratch.agg.held() + w.row.held()
 }
 
 // open points the worker at a block.

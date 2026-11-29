@@ -696,6 +696,7 @@ func (q *query) pred(e *Expr, depth int) (*pred, error) {
 	case OpMatchAny:
 		p := &pred{kind: predAny, pat: e.Pattern, tokens: e.Pattern.Tokens(nil), cost: 64}
 		p.number, p.numbered = e.Pattern.Number()
+		p.token, p.exact = e.Pattern.Token()
 		if len(p.tokens) != 0 && !p.numbered {
 			p.probe = q.newProbe()
 		}
