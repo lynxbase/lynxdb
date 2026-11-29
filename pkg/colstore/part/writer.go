@@ -29,6 +29,9 @@ type Options struct {
 	Codec Codec
 	// NoTokenFilter leaves blocks without a token filter.
 	NoTokenFilter bool
+	// NoWordIndex leaves the large text columns of blocks without lists of
+	// their words; their token filters stay.
+	NoWordIndex bool
 	// NoPacking leaves identifier-like strings to the general codec
 	// instead of storing them at a few bits per character.
 	NoPacking bool

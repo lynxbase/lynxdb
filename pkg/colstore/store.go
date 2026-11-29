@@ -1495,16 +1495,15 @@ func (s *Store) mergeRuns(runs []sortedRun) error {
 	}
 	n := int(min(uint64(runtime.GOMAXPROCS(0)), max(1, rows/mergedPartRows)))
 	rm := &rangeMerges{s: s, srcs: srcs, runs: len(runs), samples: part.SampleKeys(srcs, n), opts: s.opts.Part}
-	if s.opts.FlushLevel != s.opts.Part.Level {
-		// Flushed runs are at another level, which their blocks would keep.
-		flushed := map[*part.Part]bool{}
-		for _, r := range runs {
-			for _, h := range r.parts {
-				flushed[h.Part] = r.tier == 0
-			}
+	// Flushed runs have no lists of words, and may be at another level:
+	// their blocks are encoded again, not taken over as they are stored.
+	flushed := map[*part.Part]bool{}
+	for _, r := range runs {
+		for _, h := range r.parts {
+			flushed[h.Part] = r.tier == 0
 		}
-		rm.opts.Stored = func(p *part.Part) bool { return !flushed[p] }
 	}
+	rm.opts.Stored = func(p *part.Part) bool { return !flushed[p] }
 	rm.meta = PartMeta{Run: s.dir.NewRun(), Tier: tier + 1, Partition: runs[0].partition}
 	cuts := rm.samples.Cuts(n)
 	for i := 0; i <= len(cuts); i++ {

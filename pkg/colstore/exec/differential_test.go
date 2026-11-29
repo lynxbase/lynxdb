@@ -341,8 +341,10 @@ func TestFiltersAgreeAcrossStoreStates(t *testing.T) {
 			if parts := len(snap.Parts()); (filtered == 0) != !strings.Contains(st.steps, "s") || (filtered == parts) == memory {
 				t.Errorf("%d of %d parts have token filters", filtered, parts)
 			}
-			if large := st.blockRows != 0; (used.WordsByList > 0) != large || (used.CountedByDirectory > 0) != large ||
-				(used.TextPagesRead > 0) != large {
+			// Flushed runs answer from their text until a merge lists their
+			// words.
+			if listed := st.blockRows != 0 && strings.Contains(st.steps, "c"); (used.WordsByList > 0) != listed ||
+				(used.CountedByDirectory > 0) != listed || (used.TextPagesRead > 0) != listed {
 				t.Errorf("%d words settled by lists, %d blocks counted by directory, %d pages read for some values",
 					used.WordsByList, used.CountedByDirectory, used.TextPagesRead)
 			}

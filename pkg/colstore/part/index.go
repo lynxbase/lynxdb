@@ -128,7 +128,7 @@ type indexBuffers struct {
 // whose tokens a filter holds.
 func (w *Writer) collects(c *shred.Column) bool {
 	return (c.Kind == vec.KindString || c.Kind == vec.KindVariant) && len(c.Data) >= w.pagedFrom &&
-		!w.opts.NoTokenFilter && !w.wordless && !w.dry
+		!w.opts.NoTokenFilter && !w.opts.NoWordIndex && !w.wordless && !w.dry
 }
 
 // addTokens adds the tokens in w.hashes to the column's set and, while the
