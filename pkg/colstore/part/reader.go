@@ -1389,7 +1389,7 @@ func (b *Block) DecodeEntries(ref *ColumnRef, dst *vec.Column) (bool, error) {
 		}
 		chunk = rest
 	}
-	size, _, err := b.readEntries(chunk, dst)
+	size, _, err := b.readEntries(chunk, dst, ref.flags&flagPaged != 0)
 	if err != nil {
 		return false, err
 	}
@@ -1650,7 +1650,7 @@ func (b *Block) decodeBytes(ref *ColumnRef, chunk []byte, sparse bool, rows int,
 			return err
 		}
 		b.d.ints = lens
-		if err := b.readData(rest, dst); err != nil {
+		if err := b.readData(rest, dst, ref.flags&flagPaged != 0); err != nil {
 			return err
 		}
 		dst.Offsets = grow(dst.Offsets, rows+1)
@@ -1677,7 +1677,7 @@ func (b *Block) decodeBytes(ref *ColumnRef, chunk []byte, sparse bool, rows int,
 
 		return nil
 	case encDict:
-		return b.decodeDict(chunk, count, sparse, rows, ref.flags&flagCounts != 0, dst)
+		return b.decodeDict(chunk, count, sparse, rows, ref.flags&flagCounts != 0, ref.flags&flagPaged != 0, dst)
 	case encTimed:
 		if ref.Kind == vec.KindString {
 			return b.decodeTimed(ref, sparse, rows, dst)
@@ -1726,6 +1726,9 @@ func (b *Block) dataSize(ref *ColumnRef) uint32 {
 	}
 	if !ok {
 		return 0
+	}
+	if ref.flags&flagPaged != 0 {
+		return pagedSize(chunk)
 	}
 	_, size, _ := skipBlob(chunk)
 
@@ -1816,8 +1819,14 @@ func nonNegative(vals []int64) bool {
 	return true
 }
 
-// readData decodes the blob at the start of src into dst.Data.
-func (b *Block) readData(src []byte, dst *vec.Column) error {
+// readData decodes the section at the start of src, paged or not, into
+// dst.Data.
+func (b *Block) readData(src []byte, dst *vec.Column, paged bool) error {
+	if paged {
+		_, _, err := readPages(src, &dst.Data, &b.d.pages)
+
+		return err
+	}
 	payload, _, stored, err := readBlob(src, &dst.Data)
 	if err != nil {
 		return err
@@ -1831,7 +1840,7 @@ func (b *Block) readData(src []byte, dst *vec.Column) error {
 
 // readEntries fills dst with the entries of the dictionary at the start of
 // chunk and returns their number and what follows them.
-func (b *Block) readEntries(chunk []byte, dst *vec.Column) (size uint64, rest []byte, err error) {
+func (b *Block) readEntries(chunk []byte, dst *vec.Column, paged bool) (size uint64, rest []byte, err error) {
 	size, n := binary.Uvarint(chunk)
 	if n <= 0 || size < 2 || size > maxDictSize {
 		return 0, nil, ErrCorrupt
@@ -1841,12 +1850,18 @@ func (b *Block) readEntries(chunk []byte, dst *vec.Column) (size uint64, rest []
 		return 0, nil, err
 	}
 	b.d.ints = lens
-	payload, rest, stored, err := readBlob(rest, &dst.Data)
+	if paged {
+		_, rest, err = readPages(rest, &dst.Data, &b.d.pages)
+	} else {
+		var payload []byte
+		var stored bool
+		payload, rest, stored, err = readBlob(rest, &dst.Data)
+		if err == nil && stored {
+			dst.Data = append(dst.Data[:0], payload...)
+		}
+	}
 	if err != nil {
 		return 0, nil, err
-	}
-	if stored {
-		dst.Data = append(dst.Data[:0], payload...)
 	}
 	dst.Offsets = grow(dst.Offsets, int(size)+1)
 	off := uint64(0)
@@ -1946,7 +1961,7 @@ func (b *Block) DecodeCounts(ref *ColumnRef, dst *vec.Column, counts []uint32) (
 	}
 	dst.Kind, dst.Rows, dst.Valid = ref.Kind, b.Rows, nil
 	dst.Codes8, dst.Codes16 = dst.Codes8[:0], dst.Codes16[:0]
-	size, rest, err := b.readEntries(chunk, dst)
+	size, rest, err := b.readEntries(chunk, dst, ref.flags&flagPaged != 0)
 	if err != nil {
 		return counts, err
 	}
@@ -1966,8 +1981,8 @@ func (b *Block) DecodeCounts(ref *ColumnRef, dst *vec.Column, counts []uint32) (
 	return counts, nil
 }
 
-func (b *Block) decodeDict(chunk []byte, count int, sparse bool, rows int, counted bool, dst *vec.Column) error {
-	size, rest, err := b.readEntries(chunk, dst)
+func (b *Block) decodeDict(chunk []byte, count int, sparse bool, rows int, counted, paged bool, dst *vec.Column) error {
+	size, rest, err := b.readEntries(chunk, dst, paged)
 	if err != nil {
 		return err
 	}

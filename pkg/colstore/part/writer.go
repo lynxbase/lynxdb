@@ -119,6 +119,9 @@ type Writer struct {
 	// columnBytes is the encoded size from which a column of a block gets
 	// a filter of its own.
 	columnBytes int
+	// pagedFrom is the raw size from which a column's text goes to pages;
+	// tests that weigh other parts of the format raise it.
+	pagedFrom int
 	// verified marks the filter pages of group verifiedGroup, a group of
 	// a part being merged, that copyBlock has checked.
 	verified      vec.Bitmap
@@ -213,6 +216,9 @@ type writerBuffers struct {
 	e         encodeScratch
 	ints      []int64
 	dictBytes []byte // the integer codec owns e.tmp
+	// valuesPaged and entriesPaged record whether the values of the flat
+	// column and the entries of the dictionary written last went to pages.
+	valuesPaged, entriesPaged bool
 	// counted is set when the dictionary last written holds the rows of
 	// its entries, which dictRows then holds too; dictEnd is where its codes
 	// begin in the block.
@@ -346,7 +352,7 @@ func (w *Writer) Reset(out io.Writer, opts Options) {
 	w.groups, w.filters, w.filterData = w.groups[:0], w.filters[:0], w.filterData[:0]
 	w.groupFilters, w.grouped, w.stripe, w.verifiedGroup = 0, 0, 0, nil
 	w.groupBlocks, w.groupBytes, w.stripes, w.fixedStripes = filterGroupBlocks, filterGroupBytes, 0, 0
-	w.columnBytes = filterColumnBytes
+	w.columnBytes, w.pagedFrom = filterColumnBytes, pagedFrom
 	w.blobs.codec, w.blobs.level = CodecZstd, opts.Level
 	w.values.codec, w.values.level = opts.Codec, opts.Level
 	w.pathID(TimePath)
@@ -886,6 +892,9 @@ func (w *Writer) encodeColumn(c *shred.Column, rows int, shared int32) {
 		size := 0
 		if sp := w.sharedPlan(c.Path); sp == nil || c.Kind != vec.KindString || !w.encodeShared(&ent, c, sp) {
 			w.encodeBytes(&ent, c)
+			if ent.enc == encFlat && w.valuesPaged || ent.enc == encDict && w.entriesPaged {
+				ent.flags |= flagPaged
+			}
 			if ent.enc == encFlat && w.wordRows.used > 0 {
 				w.block = w.wordRows.appendTo(w.block, start, &ent)
 			}
@@ -1137,6 +1146,7 @@ func (w *Writer) tokenize(kind vec.Kind, val []byte) {
 
 func (w *Writer) encodeBytes(ent *dirEntry, c *shred.Column) {
 	w.wordRows.used = 0
+	w.valuesPaged, w.entriesPaged = false, false
 	distinct, ok := w.dict.build(c, false)
 	if ok && distinct == 1 {
 		ent.enc = encConst
@@ -1278,6 +1288,7 @@ func (w *Writer) appendFlat(slot int, c *shred.Column, stride int) {
 	}
 	w.block = appendInts(w.block, w.ints, &w.blobs, &w.e)
 	data := c.Data[:c.Ends[c.Count-1]]
+	w.valuesPaged = false
 	// Values that repeat are left to the general codec, which finds the
 	// repeats; packing cannot.
 	if stride > 0 {
@@ -1287,7 +1298,26 @@ func (w *Writer) appendFlat(slot int, c *shred.Column, stride int) {
 			return
 		}
 	}
+	w.valuesPaged = w.pagesText(c.Kind, len(data))
 	w.appendValues(slot, data, c.Count)
+}
+
+// pagesText reports whether the text of a column of kind, raw bytes long,
+// goes to pages: that of a large column whose tokens a filter holds.
+func (w *Writer) pagesText(kind vec.Kind, raw int) bool {
+	return (kind == vec.KindString || kind == vec.KindVariant) && raw >= w.pagedFrom &&
+		!w.opts.NoTokenFilter && !w.wordless
+}
+
+// appendText appends data, the values of the lengths in w.ints, as one
+// section, or as a paged section when paged is set.
+func (w *Writer) appendText(bc *blobCodec, dst, data []byte, paged bool) []byte {
+	if !paged {
+		return bc.appendBlob(dst, data, &w.e.zbuf)
+	}
+	w.e.cuts = pageCuts(w.e.cuts[:0], w.ints)
+
+	return bc.appendPages(dst, data, w.ints, w.e.cuts, &w.e)
 }
 
 // asDict marks the column of ent as the dictionary that encodeDict wrote.
@@ -1453,14 +1483,17 @@ func (w *Writer) encodeDict(c *shred.Column, distinct int) bool {
 	if w.packs(c.Kind) {
 		out, packed, coded = w.appendEntries(c, stride)
 	}
+	w.entriesPaged = false
 	if !packed {
 		if distinct > c.Count/2 {
 			w.block = w.block[:mark]
 
 			return false
 		}
-		if !coded {
-			out = w.blobs.appendBlob(w.block, w.dictBytes, &w.e.zbuf)
+		// Entries that the general codec took on a trial are rewritten in
+		// pages when they are large text.
+		if w.entriesPaged = w.pagesText(c.Kind, len(w.dictBytes)); !coded || w.entriesPaged {
+			out = w.appendText(&w.blobs, w.block, w.dictBytes, w.entriesPaged)
 		}
 	}
 	w.block = out
@@ -1587,7 +1620,7 @@ func packedLength(stride, n int) int {
 func (w *Writer) appendValues(slot int, data []byte, count int) {
 	bc := &w.values
 	if bc.codec != CodecZstd || bc.level != LevelFast || len(data) < trialMinSize {
-		w.block = bc.appendBlob(w.block, data, &w.e.zbuf)
+		w.block = w.appendText(bc, w.block, data, w.valuesPaged)
 
 		return
 	}
@@ -1597,10 +1630,10 @@ func (w *Writer) appendValues(slot int, data []byte, count int) {
 	tr := &w.trials[slot]
 	start := len(w.block)
 	if tr.left == 0 {
-		w.block = bc.appendBlob(w.block, data, &w.e.zbuf)
+		w.block = w.appendText(bc, w.block, data, w.valuesPaged)
 		fast := len(w.block)
 		bc.level = LevelFastest
-		w.block = bc.appendBlob(w.block, data, &w.e.zbuf)
+		w.block = w.appendText(bc, w.block, data, w.valuesPaged)
 		bc.level = LevelFast
 		fastest := len(w.block)
 		tr.left, tr.choice = trialEvery, valuesFast
@@ -1610,7 +1643,7 @@ func (w *Writer) appendValues(slot int, data []byte, count int) {
 		}
 		if slack := w.opts.ValueSlack; slack > 0 && len(data) >= longValue*count {
 			bc.codec = CodecLZ4
-			w.block = bc.appendBlob(w.block, data, &w.e.zbuf)
+			w.block = w.appendText(bc, w.block, data, w.valuesPaged)
 			bc.codec = CodecZstd
 			if lz := len(w.block) - fastest; lz*100 <= (to-from)*(100+slack) {
 				tr.choice, from, to = valuesLZ4, fastest, len(w.block)
@@ -1627,7 +1660,7 @@ func (w *Writer) appendValues(slot int, data []byte, count int) {
 	case valuesLZ4:
 		bc.codec = CodecLZ4
 	}
-	w.block = bc.appendBlob(w.block, data, &w.e.zbuf)
+	w.block = w.appendText(bc, w.block, data, w.valuesPaged)
 	bc.codec, bc.level = CodecZstd, LevelFast
 }
 

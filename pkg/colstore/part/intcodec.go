@@ -27,17 +27,23 @@ const frameLen = 128
 
 // encodeScratch holds the buffers reused while encoding one block.
 type encodeScratch struct {
-	tmp    []byte
-	zbuf   []byte
-	scaled []int64
-	plane  []byte
-	dists  []uint64
-	huff   *huff0.Scratch
+	tmp  []byte
+	zbuf []byte
+	// pages, pageSizes, pageTable and cuts build a paged section.
+	pages     []byte
+	pageSizes []int
+	pageTable []byte
+	cuts      []int
+	scaled    []int64
+	plane     []byte
+	dists     []uint64
+	huff      *huff0.Scratch
 }
 
 // decodeScratch holds the buffers reused while decoding one column.
 type decodeScratch struct {
 	zbuf    []byte
+	pages   pageTable
 	ints    []int64
 	codes8  []uint8
 	codes16 []uint16

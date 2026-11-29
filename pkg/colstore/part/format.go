@@ -38,8 +38,8 @@ import (
 // written in.
 const (
 	fileMagic     = 0x5450584c // "LXPT"
-	formatVersion = 23
-	plainVersion  = 22
+	formatVersion = 25
+	plainVersion  = 24
 
 	headerSize  = 8
 	trailerSize = 28
@@ -116,6 +116,9 @@ const (
 	flagCounts = 2
 	// flagWordRows marks a flat text column with token postings after its values.
 	flagWordRows = 4
+	// flagPaged marks a string or variant column whose values, or the
+	// entries of its dictionary, are a paged section (pages.go).
+	flagPaged = 8
 )
 
 // maxCounted is the most entries of a dictionary whose rows are counted.

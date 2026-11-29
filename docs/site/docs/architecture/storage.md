@@ -122,15 +122,15 @@ The store attempts to flush outstanding writes at graceful shutdown. A process k
 
 ## Parts
 
-The part format uses the `LXPT` magic and version 22. A part that may hold part dictionaries is version 23. The reader opens both and refuses any other version, including versions 16 to 21 of earlier builds. An index writes version 23 when it was created with [`part_dictionary`](../configuration/storage.md#part-dictionary), and version 22 otherwise. A file puts chunks for consecutive blocks in order, with token-filter pages interleaved by group. The column directories are stored after the data, followed by the footer and trailer. In version 23, the part dictionaries lie before the directories and the footer records their locations.
+The part format uses the `LXPT` magic and version 24. A part that may hold part dictionaries is version 25. The reader opens both and refuses any other version, including versions 16 to 23 of earlier builds. An index writes version 25 when it was created with [`part_dictionary`](../configuration/storage.md#part-dictionary), and version 24 otherwise. A file puts chunks for consecutive blocks in order, with token-filter pages interleaved by group. The column directories are stored after the data, followed by the footer and trailer. In version 25, the part dictionaries lie before the directories and the footer records their locations.
 
 ```text
 [header]
   [block chunks ...] [token-filter pages for the group]
   [block chunks ...] [token-filter pages for the group]
-[part dictionaries, version 23]
+[part dictionaries, version 25]
 [column directories for all blocks]
-[footer: paths and those without tokens, block and filter offsets, key metadata, value and time counts; in version 23, part dictionaries]
+[footer: paths and those without tokens, block and filter offsets, key metadata, value and time counts; in version 25, part dictionaries]
 [trailer: footer location, length, checksum, version and magic]
 ```
 

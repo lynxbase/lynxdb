@@ -1,0 +1,153 @@
+package part
+
+import (
+	"fmt"
+	"math/rand"
+	"strings"
+	"testing"
+
+	"github.com/lynxbase/lynxdb/pkg/vec"
+)
+
+func TestPageCutsFollowOneRule(t *testing.T) {
+	sum := func(cuts []int) int {
+		n := 0
+		for _, c := range cuts {
+			n += c
+		}
+
+		return n
+	}
+	lens := func(n int, size int64) []int64 {
+		out := make([]int64, n)
+		for i := range out {
+			out[i] = size
+		}
+
+		return out
+	}
+	cases := []struct {
+		name  string
+		lens  []int64
+		pages int
+	}{
+		// 16,384 values of 100 bytes: pages of 1,024 values hold 100 KiB.
+		{"short values", lens(16384, 100), 16},
+		// 16,384 values of 10 bytes: 64 KiB takes 6,554 of them.
+		{"tiny values", lens(16384, 10), 3},
+		// 64 MiB in values of 4 KiB: a page takes 1,024 of them.
+		{"long values", lens(16384, 4096), 16},
+		// The most rows a block holds take more than 1,024 a page.
+		{"many values", lens(1<<16, 100), 62},
+		// Pages close at four times the target before 1,024 values.
+		{"values near the cap", lens(200, 300<<10), 17},
+		{"one value", lens(1, 5), 1},
+	}
+	for _, c := range cases {
+		cuts := pageCuts(nil, c.lens)
+		if len(cuts) != c.pages || sum(cuts) != len(c.lens) {
+			t.Errorf("%s: %d pages of %d values, want %d pages of %d", c.name, len(cuts), sum(cuts), c.pages, len(c.lens))
+		}
+	}
+	r := rand.New(rand.NewSource(4))
+	for range 2000 {
+		lens := make([]int64, 1+r.Intn(1<<16))
+		for i := range lens {
+			lens[i] = int64(r.ExpFloat64() * float64([]int{10, 100, 10000, 1 << 20}[r.Intn(4)]))
+		}
+		if cuts := pageCuts(nil, lens); len(cuts) > maxPages || sum(cuts) != len(lens) {
+			t.Fatalf("%d values in %d pages holding %d", len(lens), len(cuts), sum(cuts))
+		}
+	}
+	// A value far longer than a page is a page of its own.
+	long := append(lens(3000, 50), 8<<20)
+	long = append(long, lens(3000, 50)...)
+	cuts := pageCuts(nil, long)
+	found := false
+	at := 0
+	for _, c := range cuts {
+		if at <= 3000 && 3000 < at+c {
+			found = c == 1
+		}
+		at += c
+	}
+	if !found || at != len(long) {
+		t.Errorf("a value of 8 MiB shares its page: %v", cuts)
+	}
+}
+
+// pagedDocs returns documents whose text columns are paged: a flat column of
+// free text, a sparse one, a dictionary of long entries, a variant and a
+// value longer than a page.
+func pagedDocs(n int) []string {
+	r := rand.New(rand.NewSource(3))
+	words := strings.Fields("the quick brown fox jumps over lazy dog error failed timeout payment order cache")
+	entries := make([]string, 3000)
+	for i := range entries {
+		entries[i] = fmt.Sprintf("entry %d of a dictionary whose entries take more than a page %s", i, words[i%len(words)])
+	}
+	docs := make([]string, n)
+	for i := range docs {
+		var b strings.Builder
+		for k := 0; k < 8+r.Intn(20); k++ {
+			b.WriteString(words[r.Intn(len(words))])
+			b.WriteByte(' ')
+		}
+		doc := fmt.Sprintf(`{"text":%q,"dict":%q`, b.String(), entries[r.Intn(len(entries))])
+		if i%3 == 0 {
+			doc += fmt.Sprintf(`,"sparse":%q`, b.String())
+		}
+		if i%5 == 0 {
+			doc += fmt.Sprintf(`,"arr":[%q,%q]`, words[i%len(words)], b.String())
+		}
+		if i == n/2 {
+			doc += fmt.Sprintf(`,"huge":%q`, strings.Repeat("x", 3<<20))
+		}
+		docs[i] = doc + "}"
+	}
+
+	return docs
+}
+
+func TestPagedColumnsDecodeWhole(t *testing.T) {
+	docs := pagedDocs(20000)
+	p := buildPart(t, docs, 16384, Options{})
+	got, _ := readAll(t, p)
+	if len(got) != len(docs) {
+		t.Fatalf("%d rows, want %d", len(got), len(docs))
+	}
+	for i := range docs {
+		if !sameJSON(t, got[i], docs[i]) {
+			t.Fatalf("row %d\n got  %s\n want %s", i, got[i], docs[i])
+		}
+	}
+	var b Block
+	if err := p.OpenBlock(0, &b); err != nil {
+		t.Fatal(err)
+	}
+	paged := map[string]bool{}
+	for _, ref := range b.Columns() {
+		if ref.flags&flagPaged == 0 {
+			continue
+		}
+		paged[p.Paths()[ref.PathID]+"/"+ref.Kind.String()] = true
+		var c vec.Column
+		if err := b.Decode(&ref, &c); err != nil {
+			t.Fatal(err)
+		}
+		if size := b.dataSize(&ref); int(size) != len(c.Data) {
+			t.Errorf("%s: data size %d, decoded %d", p.Paths()[ref.PathID], size, len(c.Data))
+		}
+		if ref.enc == encDict {
+			var e vec.Column
+			if ok, err := b.DecodeEntries(&ref, &e); !ok || err != nil || e.Rows != c.DictLen() {
+				t.Errorf("%s: entries %v %v, %d of %d", p.Paths()[ref.PathID], ok, err, e.Rows, c.DictLen())
+			}
+		}
+	}
+	for _, want := range []string{"text/string", "dict/string", "sparse/string", "arr/variant"} {
+		if !paged[want] {
+			t.Errorf("%s is not paged; paged: %v", want, paged)
+		}
+	}
+}

@@ -355,7 +355,7 @@ func walkChunk(c *ColumnUsage, kind vec.Kind, enc, flags uint8, count int, chunk
 		s.ints("ints", count, 0)
 	case enc == encFlat:
 		s.ints("lengths", count, 0)
-		s.blob("values", count, 0)
+		s.text("values", count, flags&flagPaged != 0)
 		if s.ok && flags&flagWordRows != 0 {
 			s.take("word.rows", len(s.src), count, 0)
 		}
@@ -374,7 +374,7 @@ func walkChunk(c *ColumnUsage, kind vec.Kind, enc, flags uint8, count int, chunk
 		}
 		s.src = s.src[n:]
 		s.ints("dict.lengths", int(entries), n)
-		s.blob("dict.entries", int(entries), 0)
+		s.text("dict.entries", int(entries), flags&flagPaged != 0)
 		if s.ok && flags&flagCounts != 0 {
 			rest, ok := skipCounts(s.src, int(entries))
 			s.ok = ok
@@ -419,6 +419,24 @@ func (s *sectionWalk) blob(role string, values, extra int) {
 	form, n, raw, ok := blobSpan(s.src)
 	if s.ok = ok; ok {
 		s.add(role+"."+form, extra+n, values, int64(raw))
+		s.src = s.src[n:]
+	}
+}
+
+// text steps over the section of the values or the entries of a string
+// column, a paged one when paged is set.
+func (s *sectionWalk) text(role string, values int, paged bool) {
+	if !paged {
+		s.blob(role, values, 0)
+
+		return
+	}
+	if !s.ok {
+		return
+	}
+	_, n, _, ok := blobSpan(s.src)
+	if s.ok = ok; ok {
+		s.add(role+".paged", n, values, int64(pagedSize(s.src)))
 		s.src = s.src[n:]
 	}
 }

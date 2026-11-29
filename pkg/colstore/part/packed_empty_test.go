@@ -340,7 +340,8 @@ func TestDictionaryEntriesTakeTheSmallerForm(t *testing.T) {
 		docs[row] = fmt.Sprintf(`{"id":%q,"uuid":%q}`, want[row][0], want[row][1])
 	}
 	p := buildPart(t, docs, 4096, Options{})
-	for _, c := range []struct{ path, section string }{{"id", "dict.entries.packed"}, {"uuid", "dict.entries.zstd"}} {
+	// The entries of uuid, 36 KB of text, go to the general codec in pages.
+	for _, c := range []struct{ path, section string }{{"id", "dict.entries.packed"}, {"uuid", "dict.entries.paged"}} {
 		sections := sectionsOf(t, p, c.path)
 		if a := sections[c.section]; a == nil || a.Blocks != p.NumBlocks() {
 			t.Fatalf("the entries of %s are not %s in every block: %v", c.path, c.section, a)
