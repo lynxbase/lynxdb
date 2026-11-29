@@ -1286,35 +1286,58 @@ func (s *Store) noteArrival(files []*PartFile) {
 }
 
 // wholeDue returns the closed partitions among parts that are due to be
-// merged whole, each with the number of its runs: those of several runs of
-// which none holds seven eighths of the rows, and those of one flushed run.
+// merged whole, each with the number of runs that its merge takes.
 func (s *Store) wholeDue(parts []*Handle) map[int64]int {
 	width := int64(s.opts.Partition)
 	if width <= 0 || s.opts.MergeFanIn < 2 {
 		return nil
 	}
 	now, grace := timeNow().UnixNano(), min(width, int64(time.Hour))
-	rows, most, runs := map[int64]uint64{}, map[uint64]uint64{}, map[int64]int{}
+	closed := parts[:0:0]
 	for _, h := range parts {
-		if !s.endsBy(h.Partition, now-grace) {
-			continue
+		if s.endsBy(h.Partition, now-grace) {
+			closed = append(closed, h)
 		}
-		if _, seen := most[h.Run]; !seen {
-			runs[h.Partition]++
-		}
-		rows[h.Partition] += h.Rows
-		most[h.Run] += h.Rows
 	}
-	// A closed partition of one flushed run is merged whole too: a merge,
-	// of that run alone, builds the lists of its words.
-	for _, h := range parts {
-		n, closed := runs[h.Partition]
-		if closed && (n < 2 && h.Tier > 0 || n >= 2 && most[h.Run]*8 >= rows[h.Partition]*7) {
-			delete(runs, h.Partition)
-		}
+	runs := map[int64]int{}
+	for k := range wholeRuns(closed) {
+		runs[k.partition]++
 	}
 
 	return runs
+}
+
+// partRun names the parts of one run in one partition: the runs that
+// flushes write span the partitions of their rows.
+type partRun struct {
+	partition int64
+	run       uint64
+}
+
+// wholeRuns returns the runs that the whole merges of the partitions of
+// parts take: every run of a partition, unless a merged run holds seven
+// eighths of its rows, and then its flushed runs alone. A flushed run is
+// taken even alone, as a merge builds the lists of its words.
+func wholeRuns(parts []*Handle) map[partRun]bool {
+	rows, held := map[int64]uint64{}, map[partRun]uint64{}
+	for _, h := range parts {
+		rows[h.Partition] += h.Rows
+		held[partRun{h.Partition, h.Run}] += h.Rows
+	}
+	settled := map[int64]bool{}
+	for _, h := range parts {
+		if h.Tier > 0 && held[partRun{h.Partition, h.Run}]*8 >= rows[h.Partition]*7 {
+			settled[h.Partition] = true
+		}
+	}
+	taken := map[partRun]bool{}
+	for _, h := range parts {
+		if h.Tier == 0 || !settled[h.Partition] {
+			taken[partRun{h.Partition, h.Run}] = true
+		}
+	}
+
+	return taken
 }
 
 // leaveToWhole drops the merges by tier in the partitions that are due to
@@ -1362,11 +1385,11 @@ func (s *Store) recheck() {
 // again before they are given up.
 const spareIdle = 10 * time.Second
 
-// closedSet returns, for every partition that has closed and gone quiet,
-// that neither a merge under way nor a set of taken reads and of which no
-// single run holds seven eighths of the rows, all of its runs, in sets of at
-// most the widest a merge reads. They are merged side by side, under the
-// block budget of all merges.
+// closedSet returns, for every partition that has closed and gone quiet
+// and that neither a merge under way nor a set of taken reads, the runs
+// that its whole merge takes (wholeRuns), in sets of at most the widest a
+// merge reads. They are merged side by side, under the block budget of all
+// merges.
 func (s *Store) closedSet(free []*Handle, taken [][]sortedRun) [][]sortedRun {
 	width := int64(s.opts.Partition)
 	if width <= 0 || s.opts.MergeFanIn < 2 {
@@ -1377,25 +1400,17 @@ func (s *Store) closedSet(free []*Handle, taken [][]sortedRun) [][]sortedRun {
 	for _, set := range taken {
 		skip[set[0].partition] = true
 	}
-	rows, most := map[int64]uint64{}, map[uint64]uint64{}
 	var closed []*Handle
 	for _, h := range free {
 		if skip[h.Partition] || !s.endsBy(h.Partition, now-grace) || now-s.arrived[h.Partition] < int64(closedQuiet) {
 			continue
 		}
 		closed = append(closed, h)
-		rows[h.Partition] += h.Rows
-		most[h.Run] += h.Rows
 	}
-	settled := map[int64]bool{}
-	for _, h := range closed {
-		if most[h.Run]*8 >= rows[h.Partition]*7 {
-			settled[h.Partition] = true
-		}
-	}
+	whole := wholeRuns(closed)
 	var open []*Handle
 	for _, h := range closed {
-		if !settled[h.Partition] {
+		if whole[partRun{h.Partition, h.Run}] {
 			open = append(open, h)
 		}
 	}
