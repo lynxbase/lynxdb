@@ -58,6 +58,8 @@ For some grouped queries the executor can also work in key order. A string equal
 
 The writer hashes lowercased tokens from strings. A token is a consecutive run of letters or digits, so `upstream_timeout=504` contributes `upstream`, `timeout` and `504`. Text nested in variant values also contributes tokens. The writer can tokenize distinct dictionary values once when the column uses a dictionary.
 
+Lowercasing follows the text search: every letter takes its simple lowercase form, except `İ` (U+0130) and the Kelvin sign (U+212A), whose lowercase forms are the ASCII `i` and `k`. A search for an ASCII word does not match them, so they stay as they are in a token that is ASCII apart from them, and `İzmir` is not the token `izmir`. In a token with another letter outside ASCII they are lowercased, as a search with such a letter lowercases the text it reads. The filters of a part hold the tokens of this rule, so the rule is part of the part format: a change to it changes the format version, and parts written under another rule are refused.
+
 The index's time fields contribute no tokens, as free-text search does not look at them. A nanosecond timestamp holds a token of its own in nearly every row, which would otherwise fill the filters. The part footer lists these paths, and a probe of one by its path answers "possibly present", so a term or a `where` on the field reads its values.
 
 Each block can hold separate filters for large encoded string or variant columns and a shared filter for the remaining columns. The dedicated filter threshold is 16 KiB of encoded column data. A column that the block stores as codes of a part dictionary counts by the size of its strings: a false answer for it costs dictionary reads, not the block's codes.
