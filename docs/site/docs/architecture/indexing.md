@@ -91,6 +91,8 @@ A string or variant column with a filter of its own also lists, in each block, t
 - A search of every field reads, for each column that lists the word, its list, and searches the text of the other columns.
 - A phrase, a prefix or another text match tests only the values that hold every token of it that the block lists, and decodes only the pages of text that hold those values. So does a word that the block does not list, once the other conditions of an `AND` leave few rows.
 
+How many words a block lists depends on its text. Log messages repeat their words, and a block of OpenTelemetry logs listed every word held by at least 3 of its rows in the median block. Free text spreads over many words: in blocks of Hacker News comments the lists held only the words of at least about 1,100 rows, so a search for a word of middling frequency there reads the text, as it does without lists. Those lists were already 12% above the entropy bound of the sets they hold, so no encoding of them would reach such words within the same bytes.
+
 Rows in memory, columns stored as codes of a part dictionary and smaller columns search the text. In `meta.stats`, `words_by_list`, `words_by_filter` and `words_by_text` count, for each word of the filter in each opened block, whether its lists, its token filter or a search of its text settled it, and `counted_by_directory` counts the blocks counted from a directory. `text_pages_read` and `text_pages_skipped` count the pages of text that a test of some values decoded and those it left unread.
 
 ## Column metadata and exact counts

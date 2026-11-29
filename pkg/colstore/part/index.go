@@ -35,12 +35,12 @@ const (
 	listBitmap = 0 // a bit for each of the u values
 	listRuns   = 1 // uvarint runs, then per run the gap before it and its length - 1
 	listEF     = 2 // uvarint n, then Elias-Fano: low bits, then high bits in unary
-	// listFloor is the fewest rows of a word that the budget lets have a
-	// list: below it a list is no cheaper than the pages it spares.
-	listFloor = 4
 	// indexShare is the part of a block's encoded bytes that the lists and
-	// directories of its indexed columns take at most, one in this many.
-	indexShare = 12
+	// directories of its indexed columns take at most, one in this many. A
+	// word without a list costs a whole chunk of text, so even one of one
+	// row is worth its bytes: T falls as low as the share lets it. At one
+	// in 16 the ten stores measured grew by 2.6 to 7.7%.
+	indexShare = 16
 	// indexTries bounds the encodings of the lists of a column that the
 	// search for the most words within its budget makes.
 	indexTries = 6
@@ -204,13 +204,10 @@ func (w *Writer) columnIndex(c *indexColumn, budget int) []byte {
 	if !c.dict {
 		universe = w.blockRows
 	}
-	// The words of at least listFloor rows, most rows first, priced.
+	// The words, most rows first, priced.
 	order := ix.order[:0]
 	for i := range ix.tokens {
 		t := &ix.tokens[i]
-		if t.rows < listFloor {
-			continue
-		}
 		t.form, t.size = listForm(w.listIDs(c, t), universe)
 		if int(t.size) > maxListBytes {
 			continue

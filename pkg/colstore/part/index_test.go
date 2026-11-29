@@ -103,9 +103,6 @@ func checkIndexes(t *testing.T, p *Part) map[string]int {
 				}
 				least = min(least, x.Rows(w))
 			}
-			if x.Words() > 0 && least < listFloor {
-				t.Fatalf("%s block %d lists a word of %d rows", name, i, least)
-			}
 			for h, n := range holders {
 				if _, listed := x.Find(h); n > least && !listed && x.Words() > 0 {
 					t.Fatalf("%s block %d: a word of %d rows has no list, one of %d has", name, i, n, least)
