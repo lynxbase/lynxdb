@@ -75,6 +75,9 @@ type indexToken struct {
 	last       uint32
 	rows       uint32
 	form, size uint16
+	// enc is one more than where its list lies in the encoded lists of the
+	// column, 0 before its list is encoded.
+	enc uint32
 }
 
 // indexBuffers holds what building the indexes of a block reuses.
@@ -94,10 +97,17 @@ type indexBuffers struct {
 	which      []uint32
 	rowIDs     []uint32
 	lists      []byte
-	section    []byte
-	index      []byte
-	tail       []byte
-	groups     groupBuffers
+	// encoded holds the lists of the words of a column, each encoded once
+	// as a try of the budget first takes it.
+	encoded []byte
+	// rowCounts counts the words of a column by their rows, and sorted
+	// takes them most rows first.
+	rowCounts []uint32
+	sorted    []int32
+	section   []byte
+	index     []byte
+	tail      []byte
+	groups    groupBuffers
 	// collecting is set while the tokens of a column are kept, as id
 	// numbers the value or entry being tokenized; kind is 1 when ids
 	// number values and 2 when they number entries.
@@ -207,34 +217,32 @@ func (w *Writer) columnIndex(c *indexColumn, budget int) []byte {
 	if !c.dict {
 		universe = w.blockRows
 	}
-	// The words, most rows first, priced.
+	// The words, most rows first, priced: those that can fit, as a word
+	// takes at least its entry in the directory.
+	least := w.leastRows(budget / indexWord)
 	order := ix.order[:0]
+	ix.encoded = ix.encoded[:0]
 	for i := range ix.tokens {
 		t := &ix.tokens[i]
+		if t.rows < least {
+			continue
+		}
 		t.form, t.size = listForm(w.listIDs(c, t), universe)
 		if int(t.size) > maxListBytes {
 			continue
 		}
 		order = append(order, int32(i))
 	}
-	slices.SortFunc(order, func(a, b int32) int {
-		x, y := &ix.tokens[a], &ix.tokens[b]
-		if x.rows != y.rows {
-			return cmp.Compare(y.rows, x.rows)
-		}
-
-		return cmp.Compare(x.hash, y.hash)
-	})
-	ix.order = order
+	ix.order = w.mostRowsFirst(order)
 	// The lists compress together, which the prices do not know. The words
 	// that fit at their own size are encoded first, then those that fit at
 	// the ratio the last encoding measured; between the most words that
 	// fit and the fewest that do not, groups of equal rows are tried by
 	// halves.
-	kept := w.searchLists(budget, 0, 1, &ix.tail, func(keep int) ([]byte, int) {
+	kept := w.searchLists(budget, 0, 1, &ix.tail, func(keep int) ([]byte, int, bool) {
 		index, lists, _ := w.encodeIndex(c, ix.order[:keep], universe)
 
-		return index, lists
+		return index, lists, true
 	})
 	out := ix.tail[:0]
 	if kept > 0 {
@@ -245,14 +253,15 @@ func (w *Writer) columnIndex(c *indexColumn, budget int) []byte {
 	if c.dict || kept == 0 {
 		return out
 	}
-	index, lists := w.encodeGroups(c, ix.order[:kept])
-	if len(index) > len(out) {
+	index, lists, ok := w.encodeGroups(c, ix.order[:kept], w.mostGroups(len(out)))
+	if !ok || len(index) > len(out) {
 		return out
 	}
 	g := &ix.groups
 	g.tail = append(g.tail[:0], index...)
-	more := w.searchLists(budget, kept, float64(lists)/float64(w.priced(kept)), &g.tail, func(keep int) ([]byte, int) {
-		return w.encodeGroups(c, ix.order[:keep])
+	most := w.mostGroups(budget)
+	more := w.searchLists(budget, kept, float64(lists)/float64(w.priced(kept)), &g.tail, func(keep int) ([]byte, int, bool) {
+		return w.encodeGroups(c, ix.order[:keep], most)
 	})
 	if more == 0 {
 		more = kept
@@ -267,8 +276,9 @@ func (w *Writer) columnIndex(c *indexColumn, budget int) []byte {
 // searchLists returns the most of the priced words, more than lo, whose
 // index that encode makes fits budget, and keeps that index in out; it
 // returns 0 and keeps out when no more fit. scale is the ratio of the bytes
-// of their lists to their prices that it starts from.
-func (w *Writer) searchLists(budget, lo int, scale float64, out *[]byte, encode func(keep int) ([]byte, int)) int {
+// of their lists to their prices that it starts from. encode reports false
+// for an index that cannot fit.
+func (w *Writer) searchLists(budget, lo int, scale float64, out *[]byte, encode func(keep int) ([]byte, int, bool)) int {
 	hi, kept := len(w.ix.order)+1, 0
 	for range indexTries {
 		keep := w.fitting(budget, scale)
@@ -278,19 +288,71 @@ func (w *Writer) searchLists(budget, lo int, scale float64, out *[]byte, encode 
 		if keep <= lo {
 			break
 		}
-		index, lists := encode(keep)
-		if priced := w.priced(keep); priced > 0 {
+		index, lists, ok := encode(keep)
+		if priced := w.priced(keep); priced > 0 && ok {
 			scale = float64(lists) / float64(priced)
 		}
-		if len(index) > budget {
+		if !ok || len(index) > budget {
 			hi = keep
 
 			continue
 		}
 		lo, kept, *out = keep, keep, append((*out)[:0], index...)
+		// A try within a thirty-second of the budget is as good as any.
+		if budget-len(index) < budget/32 {
+			break
+		}
 	}
 
 	return kept
+}
+
+// leastRows returns the fewest rows of a word among the most words of a
+// column with the most rows, ties included, 0 when it has no more words.
+func (w *Writer) leastRows(most int) uint32 {
+	ix := &w.ix
+	if len(ix.tokens) <= most {
+		return 0
+	}
+	counts := grow(ix.rowCounts, w.blockRows+1)
+	clear(counts)
+	for i := range ix.tokens {
+		counts[min(int(ix.tokens[i].rows), w.blockRows)]++
+	}
+	ix.rowCounts = counts
+	n := 0
+	for r := len(counts) - 1; r > 0; r-- {
+		if n += int(counts[r]); n >= most {
+			return uint32(r)
+		}
+	}
+
+	return 0
+}
+
+// mostRowsFirst returns the words of order, most rows first, sorted by
+// counting; the order among words of equal rows is theirs, as the budget
+// keeps or leaves such words together.
+func (w *Writer) mostRowsFirst(order []int32) []int32 {
+	ix := &w.ix
+	top := w.blockRows
+	counts := grow(ix.rowCounts, top+2)
+	clear(counts)
+	for _, i := range order {
+		counts[top-min(int(ix.tokens[i].rows), top)+1]++
+	}
+	for k := 1; k < len(counts); k++ {
+		counts[k] += counts[k-1]
+	}
+	sorted := grow(ix.sorted, len(order))
+	for _, i := range order {
+		k := top - min(int(ix.tokens[i].rows), top)
+		sorted[counts[k]] = i
+		counts[k]++
+	}
+	ix.rowCounts, ix.sorted, ix.order = counts, order, sorted
+
+	return sorted
 }
 
 // priced returns the prices of the first keep of the priced words.
@@ -358,7 +420,11 @@ func (w *Writer) encodeIndex(c *indexColumn, order []int32, universe int) (index
 	data := ix.lists[:0]
 	for _, i := range byHash {
 		t := &ix.tokens[i]
-		data = appendList(data, w.listIDs(c, t), universe, t.form)
+		if t.enc == 0 {
+			t.enc = uint32(len(ix.encoded)) + 1
+			ix.encoded = appendList(ix.encoded, w.listIDs(c, t), universe, t.form)
+		}
+		data = append(data, ix.encoded[t.enc-1:t.enc-1+uint32(t.size)]...)
 	}
 	ix.lists = data
 	section := w.blobs.appendBlob(ix.section[:0], data, &w.e.zbuf)
@@ -541,6 +607,11 @@ func appendList(dst []byte, ids []uint32, universe int, form uint16) []byte {
 
 // setBits ors the width low bits of v into buf from bit at on.
 func setBits(buf []byte, at int, v uint64, width uint) {
+	if i := at >> 3; i+8 <= len(buf) && width <= 56 {
+		binary.LittleEndian.PutUint64(buf[i:], binary.LittleEndian.Uint64(buf[i:])|v<<(at&7))
+
+		return
+	}
 	for k := uint(0); k < width; k++ {
 		if v>>k&1 != 0 {
 			b := at + int(k)

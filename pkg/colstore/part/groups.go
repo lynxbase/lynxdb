@@ -33,8 +33,8 @@ type groupBuffers struct {
 
 // encodeGroups returns the index of the words of order, of the flat column
 // c, with lists over the groups of its rows, and the stored bytes of its
-// lists section.
-func (w *Writer) encodeGroups(c *indexColumn, order []int32) (index []byte, lists int) {
+// lists section; it reports false, early, for more than most groups.
+func (w *Writer) encodeGroups(c *indexColumn, order []int32, most int) (index []byte, lists int, ok bool) {
 	ix, g := &w.ix, &w.ix.groups
 	byHash := append(ix.byHash[:0], order...)
 	slices.SortFunc(byHash, func(a, b int32) int { return cmp.Compare(ix.tokens[a].hash, ix.tokens[b].hash) })
@@ -85,6 +85,11 @@ func (w *Writer) encodeGroups(c *indexColumn, order []int32) (index []byte, list
 		for {
 			k := slots[s]
 			if k < 0 {
+				if len(rep) == most {
+					g.valAt, g.valWords, g.fill, g.slots, g.rep, g.valGroup = at, words, fill, slots, rep, groupOf
+
+					return nil, 0, false
+				}
 				slots[s] = int32(len(rep))
 				groupOf[v] = uint32(len(rep))
 				rep = append(rep, uint32(v))
@@ -145,7 +150,18 @@ func (w *Writer) encodeGroups(c *indexColumn, order []int32) (index []byte, list
 	section := w.blobs.appendBlob(ix.section[:0], data, &w.e.zbuf)
 	ix.section = section
 
-	return w.appendWordDirectory(section, byHash, forms, sizes, w.blockRows, groups), len(section)
+	return w.appendWordDirectory(section, byHash, forms, sizes, w.blockRows, groups), len(section), true
+}
+
+// mostGroups returns the most groups of rows whose codes alone take less
+// than size bytes.
+func (w *Writer) mostGroups(size int) int {
+	width := 8 * size / max(w.blockRows, 1)
+	if width >= 17 {
+		return 1 << 17
+	}
+
+	return 1 << width
 }
 
 // groupWidth returns the bits of the code of a group among groups.
