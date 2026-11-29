@@ -2,6 +2,7 @@ package exec_test
 
 import (
 	"context"
+	"fmt"
 	"maps"
 	"math/rand"
 	"slices"
@@ -147,5 +148,37 @@ func TestBlocksAskForNoSettledLeaf(t *testing.T) {
 	}
 	if windowed != alone {
 		t.Errorf("asked for %d bytes with a window that holds every block, %d without it", windowed, alone)
+	}
+}
+
+// A phrase whose listed words leave most rows to test searches the decoded
+// column, not the values picked from their pages, and answers as a search
+// of the text alone does.
+func TestPhrasesOfAWordInEveryRowDecodeTheColumn(t *testing.T) {
+	r := rand.New(rand.NewSource(37))
+	words := []string{"error", "failed", "order", "cache", "user", "retry", "timeout", "payment"}
+	docs := make([][]byte, 8192)
+	for i := range docs {
+		docs[i] = []byte(fmt.Sprintf(`{"ts":%d,"msg":"labsz %s %s %s request %x"}`, 1_700_000_000_000_000+int64(i)*1000,
+			words[r.Intn(len(words))], words[r.Intn(len(words))], words[r.Intn(len(words))], r.Uint64()))
+	}
+	snap := diffStore(t, docs, nil, "asasasc", false, 4096)
+	plan, err := pplPlan(`source=x | where match_phrase(msg, 'labsz request') | stats count()`, time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := exec.Run(context.Background(), snap, plan, exec.Options{Forgetful: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	text, err := exec.Run(context.Background(), snap, plan, exec.Options{Forgetful: true, ScanText: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := resultRows(res), resultRows(text); !slices.Equal(got, want) || len(got) == 0 {
+		t.Fatalf("counted %v, the text alone %v", got, want)
+	}
+	if res.Stats.WordsByText == 0 || res.Stats.TextPagesRead != 0 {
+		t.Errorf("searched the text of %d words in %d pages picked by value: %+v", res.Stats.WordsByText, res.Stats.TextPagesRead, res.Stats)
 	}
 }

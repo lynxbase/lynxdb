@@ -192,6 +192,16 @@ func (w *worker) evalCandidates(p *pred, depth int) (verdict, bool, error) {
 	if ok, err := w.candidates(p, x); !ok || err != nil {
 		return none, false, err
 	}
+	// Candidates that are most of the values, as those of a word in every
+	// row are, cost more picked from their pages than the whole column
+	// decoded: the search of the text takes them all.
+	values := ref.Count
+	if x.Entries() {
+		values = x.Universe()
+	}
+	if 2*len(w.cands) > values {
+		return none, false, nil
+	}
 	w.decoded = true
 	w.wordsByText++
 	if len(w.cands) == 0 {
