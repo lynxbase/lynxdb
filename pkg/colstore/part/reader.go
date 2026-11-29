@@ -62,9 +62,12 @@ type Part struct {
 	// soundLists the directories and lists of the indexes of words.
 	soundFront, soundCodes []atomic.Uint64
 	soundIndex, soundLists []atomic.Uint64
-	dirMu                  sync.Mutex
-	dirHeap                []byte
-	dirHeld                []atomic.Uint64
+	// soundPages holds, per column, the pages of its text that TextOf
+	// checked on their own.
+	soundPages []atomic.Uint64
+	dirMu      sync.Mutex
+	dirHeap    []byte
+	dirHeld    []atomic.Uint64
 	// filters holds an entry for every token filter, block after block,
 	// and groups locates them; every block names its group and its first
 	// filter, and a part without filters has neither.
@@ -258,6 +261,7 @@ func Open(data []byte) (*Part, error) {
 	p.soundCodes = make([]atomic.Uint64, len(p.sound))
 	p.soundIndex = make([]atomic.Uint64, len(p.sound))
 	p.soundLists = make([]atomic.Uint64, len(p.sound))
+	p.soundPages = make([]atomic.Uint64, 64*len(p.sound))
 	p.advised = make([]atomic.Uint64, len(p.sound))
 	p.advisedHead = make([]atomic.Uint64, len(p.sound))
 	p.groups = make([]filterGroup, nGroups)
@@ -1012,6 +1016,9 @@ func (p *Part) Recheck() {
 		p.soundIndex[i].Store(0)
 		p.soundLists[i].Store(0)
 	}
+	for i := range p.soundPages {
+		p.soundPages[i].Store(0)
+	}
 	for i := range p.groups {
 		for j := range p.groups[i].sound {
 			p.groups[i].sound[j].Store(0)
@@ -1398,8 +1405,10 @@ func (b *Block) DecodePresence(ref *ColumnRef, dst *vec.Column) error {
 	if ref.bad {
 		return ErrCorrupt
 	}
+	// The front of a paged chunk, which holds its presence, has a checksum
+	// of its own.
 	chunk := b.data[ref.off : ref.off+ref.length]
-	if !b.checked(ref, chunk) {
+	if ref.flags&flagPaged != 0 && !b.checkedFront(ref, chunk) || ref.flags&flagPaged == 0 && !b.checked(ref, chunk) {
 		return ErrCorrupt
 	}
 	dst.Kind, dst.Rows, dst.Layout, dst.Valid = ref.Kind, b.Rows, vec.Flat, nil

@@ -3,6 +3,7 @@ package part
 import (
 	"fmt"
 	"math/rand"
+	"slices"
 	"strings"
 	"testing"
 
@@ -174,4 +175,100 @@ func (b *Block) pages(ref *ColumnRef, t *pageTable) error {
 	}
 
 	return nil
+}
+
+// TextOf gives the values of any rows or entries, reading their pages alone.
+func TestTextOfReadsTheValuesOfItsPages(t *testing.T) {
+	p := buildTuned(t, pagedDocs(20000), 16384, Options{}, smallPages)
+	r := rand.New(rand.NewSource(5))
+	seen := map[string]bool{}
+	for i := 0; i < p.NumBlocks(); i++ {
+		var b Block
+		if err := p.OpenBlock(i, &b); err != nil {
+			t.Fatal(err)
+		}
+		for _, ref := range b.Columns() {
+			if ref.flags&flagPaged == 0 || ref.Kind != vec.KindString {
+				continue
+			}
+			var c vec.Column
+			if err := b.Decode(&ref, &c); err != nil {
+				t.Fatal(err)
+			}
+			var all []uint32
+			value := c.Bytes
+			if c.Layout == vec.Dict {
+				for e := 0; e < c.DictLen(); e++ {
+					all = append(all, uint32(e))
+				}
+				value = c.DictValue
+			} else {
+				for row := 0; row < b.Rows; row++ {
+					if c.IsValid(row) {
+						all = append(all, uint32(row))
+					}
+				}
+			}
+			for _, share := range []int{1, 3, 50, 1000} {
+				var ids []uint32
+				for _, id := range all {
+					if r.Intn(share) == 0 {
+						ids = append(ids, id)
+					}
+				}
+				var got vec.Column
+				read, pages, err := b.TextOf(&ref, ids, &got)
+				if err != nil || read > pages || len(ids) > 0 && read == 0 {
+					t.Fatalf("%d of %d pages read: %v", read, pages, err)
+				}
+				for k, id := range ids {
+					if string(got.Data[got.Offsets[k]:got.Offsets[k+1]]) != string(value(int(id))) {
+						t.Fatalf("%s block %d: value %d of %d differs", p.Paths()[ref.PathID], i, id, len(ids))
+					}
+				}
+			}
+			seen[p.Paths()[ref.PathID]] = true
+		}
+	}
+	for _, want := range []string{"text", "dict", "sparse"} {
+		if !seen[want] {
+			t.Errorf("%s was not read; read %v", want, seen)
+		}
+	}
+}
+
+// Damage to a page fails a read of its values and of no other page's.
+func TestTextOfChecksTheTextOfItsPages(t *testing.T) {
+	p := buildTuned(t, pagedDocs(20000), 16384, Options{}, smallPages)
+	var b Block
+	if err := p.OpenBlock(0, &b); err != nil {
+		t.Fatal(err)
+	}
+	id, _ := p.PathID("text")
+	ref, _ := b.Column(id, vec.KindString)
+	var pt pageTable
+	if err := b.pages(ref, &pt); err != nil || len(pt.values) < 3 {
+		t.Fatalf("%d pages, %v", len(pt.values), err)
+	}
+	// The last byte of the second page's section.
+	at := b.start + int(ref.off+ref.length) - len(pt.body) + int(pt.sizes[0]+pt.sizes[1]) - 1
+	data := slices.Clone(p.data)
+	data[at] ^= 0x01
+	q, err := Open(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var d Block
+	if err := q.OpenBlock(0, &d); err != nil {
+		t.Fatal(err)
+	}
+	ref, _ = d.Column(id, vec.KindString)
+	var c vec.Column
+	first, second := uint32(0), pt.values[0]
+	if read, _, err := d.TextOf(ref, []uint32{first}, &c); err != nil || read != 1 {
+		t.Errorf("the first page: %d read, %v", read, err)
+	}
+	if _, _, err := d.TextOf(ref, []uint32{second}, &c); err == nil {
+		t.Error("the damaged second page read")
+	}
 }

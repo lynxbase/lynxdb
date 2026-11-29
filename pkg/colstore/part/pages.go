@@ -3,7 +3,10 @@ package part
 import (
 	"encoding/binary"
 	"hash/crc32"
+	"math/bits"
 	"sync/atomic"
+
+	"github.com/lynxbase/lynxdb/pkg/vec"
 )
 
 // The text of a large string or variant column, the values of a flat chunk
@@ -285,4 +288,133 @@ func (b *Block) checkedCodes(ref *ColumnRef, chunk []byte) bool {
 	word.Or(bit)
 
 	return true
+}
+
+// TextOf fills dst with some values of the paged string column of ref and
+// decodes only the pages that hold them: ids are ascending rows of a flat
+// chunk that hold a value, or entries of a dictionary, as the lists of the
+// column's index of words number them. dst gets the values in the order of
+// ids in Data and Offsets. What it reads it checks against the checksums of
+// the chunk's front and of each page. It returns the pages it decoded and
+// the pages of the column.
+func (b *Block) TextOf(ref *ColumnRef, ids []uint32, dst *vec.Column) (read, pages int, err error) {
+	if ref.bad || ref.flags&flagPaged == 0 || ref.Kind != vec.KindString {
+		return 0, 0, ErrCorrupt
+	}
+	chunk := b.data[ref.off : ref.off+ref.length]
+	if !b.checkedFront(ref, chunk) {
+		return 0, 0, ErrCorrupt
+	}
+	d := b.d
+	rest, values := chunk, ref.Count
+	var valid vec.Bitmap
+	if ref.flags&flagSparse != 0 {
+		if rest, err = b.readPresence(chunk, ref.Count, &d.valid); err != nil {
+			return 0, 0, err
+		}
+		valid = d.valid.Valid
+	}
+	if ref.enc == encDict {
+		size, n := binary.Uvarint(rest)
+		if n <= 0 || size < 2 || size > maxDictSize {
+			return 0, 0, ErrCorrupt
+		}
+		rest, values, valid = rest[n:], int(size), nil
+	}
+	lens, rest, err := readInts(d.ints, rest, values, d)
+	if err != nil {
+		return 0, 0, err
+	}
+	d.ints = lens
+	payload, _, stored, err := readBlob(rest, nil)
+	t := &d.pages
+	if err != nil || !stored || !parsePages(payload, t) {
+		return 0, 0, ErrCorrupt
+	}
+	dst.Kind, dst.Rows, dst.Layout, dst.Valid = ref.Kind, len(ids), vec.Flat, nil
+	dst.Data, dst.Offsets = dst.Data[:0], append(dst.Offsets[:0], 0)
+	word, sound := &b.part.soundPages[ref.slot], b.part.sound[ref.slot>>6].Load()&(1<<(ref.slot&63)) != 0
+	body, first, k := t.body, 0, 0
+	// v numbers the value of ids[k]: its row among the rows that hold
+	// one, for a sparse flat chunk.
+	v, row := 0, 0
+	value := func(id uint32) int {
+		if valid == nil {
+			return int(id)
+		}
+		v += bitsBetween(valid, row, int(id))
+		row = int(id)
+
+		return v
+	}
+	at := -1
+	if len(ids) > 0 {
+		at = value(ids[0])
+	}
+	for pg, n := range t.values {
+		section := body[:t.sizes[pg]]
+		body = body[t.sizes[pg]:]
+		end := first + int(n)
+		if k == len(ids) || at >= end {
+			first = end
+
+			continue
+		}
+		if at < first || end > values {
+			return read, len(t.values), ErrCorrupt
+		}
+		if bit := uint64(1) << pg; !sound && word.Load()&bit == 0 {
+			if crc32.Checksum(section, castagnoli) != t.crcs[pg] {
+				return read, len(t.values), ErrCorrupt
+			}
+			word.Or(bit)
+		}
+		if d.page, err = appendPage(d.page[:0], section); err != nil {
+			return read, len(t.values), err
+		}
+		read++
+		size := int64(0)
+		for _, l := range lens[first:end] {
+			size += l
+		}
+		if size != int64(len(d.page)) {
+			return read, len(t.values), ErrCorrupt
+		}
+		off, from := int64(0), first
+		for k < len(ids) && at < end {
+			for ; from < at; from++ {
+				off += lens[from]
+			}
+			dst.Data = append(dst.Data, d.page[off:off+lens[at]]...)
+			dst.Offsets = append(dst.Offsets, uint32(len(dst.Data)))
+			if k++; k < len(ids) {
+				if ids[k] <= ids[k-1] {
+					return read, len(t.values), ErrCorrupt
+				}
+				at = value(ids[k])
+			}
+		}
+		first = end
+	}
+	if k != len(ids) {
+		return read, len(t.values), ErrCorrupt
+	}
+
+	return read, len(t.values), nil
+}
+
+// bitsBetween returns the set bits of b from lo up to hi.
+func bitsBetween(b vec.Bitmap, lo, hi int) int {
+	n := 0
+	for lo < hi {
+		span := min(64-lo&63, hi-lo)
+		w := b[lo>>6] >> (uint(lo) & 63)
+		if span < 64 {
+			w &= 1<<uint(span) - 1
+		}
+		n += bits.OnesCount64(w)
+		lo += span
+	}
+
+	return n
 }

@@ -6,6 +6,7 @@ import (
 	"slices"
 
 	"github.com/klauspost/compress/huff0"
+	"github.com/lynxbase/lynxdb/pkg/vec"
 )
 
 // Integer section modes.
@@ -42,8 +43,12 @@ type encodeScratch struct {
 
 // decodeScratch holds the buffers reused while decoding one column.
 type decodeScratch struct {
-	zbuf    []byte
-	pages   pageTable
+	zbuf  []byte
+	pages pageTable
+	// page holds one decoded page, and valid the rows of a sparse chunk
+	// whose values TextOf reads.
+	page    []byte
+	valid   vec.Column
 	ints    []int64
 	codes8  []uint8
 	codes16 []uint16
