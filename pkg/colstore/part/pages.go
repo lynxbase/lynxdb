@@ -140,7 +140,7 @@ func parsePages(payload []byte, t *pageTable) bool {
 	}
 	src = src[n:]
 	count, n := binary.Uvarint(src)
-	if n <= 0 || count == 0 || count > maxPages+1 {
+	if n <= 0 || count == 0 || count > maxPages {
 		return false
 	}
 	src = src[n:]

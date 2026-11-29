@@ -309,3 +309,22 @@ func TestTextOfRejectsAPageSectionHeadOfAnotherKind(t *testing.T) {
 	}
 	t.Fatal("no paged flat column")
 }
+
+// A paged section of more pages than a column holds is corrupt.
+func TestPagedSectionsOfMorePagesThanAColumnHoldsAreCorrupt(t *testing.T) {
+	for _, pages := range []int{maxPages, maxPages + 1} {
+		data, lens, cuts := make([]byte, pages), make([]int64, pages), make([]int, pages)
+		for i := range pages {
+			data[i], lens[i], cuts[i] = byte('a'+i%26), 1, 1
+		}
+		var bc blobCodec
+		var s encodeScratch
+		payload, _, stored, err := readBlob(bc.appendPages(nil, data, lens, cuts, &s), nil)
+		if err != nil || !stored {
+			t.Fatalf("%d pages: %v", pages, err)
+		}
+		if ok := parsePages(payload, new(pageTable)); ok != (pages <= maxPages) {
+			t.Errorf("a section of %d pages parses %v", pages, ok)
+		}
+	}
+}
