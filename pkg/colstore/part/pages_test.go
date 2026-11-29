@@ -272,3 +272,40 @@ func TestTextOfChecksTheTextOfItsPages(t *testing.T) {
 		t.Error("the damaged second page read")
 	}
 }
+
+// A paged section whose head names a compressed kind, as a flipped byte
+// can make it, fails TextOf as corrupt: the section is read stored.
+func TestTextOfRejectsAPageSectionHeadOfAnotherKind(t *testing.T) {
+	p := buildTuned(t, pagedDocs(20000), 16384, Options{}, smallPages)
+	var b Block
+	for k := 0; k < p.NumBlocks(); k++ {
+		if err := p.OpenBlock(k, &b); err != nil {
+			t.Fatal(err)
+		}
+		for _, ref := range b.Columns() {
+			if ref.flags&flagPaged == 0 || ref.enc != encFlat || ref.Kind != vec.KindString {
+				continue
+			}
+			// The head lies after the front: a zstd section of no bytes
+			// that decodes into none.
+			at := b.start + int(ref.off+ref.front)
+			data := slices.Clone(p.data)
+			data[at], data[at+1] = blobZstd, 0
+			q, err := Open(data)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var c Block
+			if err := q.OpenBlock(k, &c); err != nil {
+				t.Fatal(err)
+			}
+			bad, _ := c.Column(ref.PathID, ref.Kind)
+			if _, _, err := c.TextOf(bad, []uint32{0}, new(vec.Column)); err != ErrCorrupt {
+				t.Fatalf("TextOf of a section head of another kind: %v", err)
+			}
+
+			return
+		}
+	}
+	t.Fatal("no paged flat column")
+}

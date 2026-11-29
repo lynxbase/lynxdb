@@ -178,6 +178,11 @@ func readBlob(src []byte, buf *[]byte) (payload, rest []byte, stored bool, err e
 
 		return src[:size], src[size:], true, nil
 	}
+	// A caller that gives no room for decoded bytes reads stored sections
+	// alone.
+	if buf == nil {
+		return nil, nil, false, ErrCorrupt
+	}
 	rawLen, n := binary.Uvarint(src)
 	if n <= 0 || size > uint64(len(src)-n) || rawLen > maxSectionSize {
 		return nil, nil, false, ErrCorrupt
