@@ -95,6 +95,16 @@ func (t *translator) inList(x ir.Expr, list []ir.Expr, not bool) (*exec.Expr, er
 	if err != nil {
 		return nil, err
 	}
+	// A list of strings that hold no number holds exactly the strings it
+	// lists, and a column's token filters can tell the blocks without them.
+	if !not && arg.Op == exec.OpColumn && l.string && l.text && len(l.texts) == 0 && !l.number && !l.boolean && !l.null && !l.other {
+		strs := make([][]byte, 0, len(l.strs))
+		for s := range l.strs {
+			strs = append(strs, []byte(s))
+		}
+
+		return exec.In(arg, strs), nil
+	}
 
 	return exec.Call(func() exec.Func {
 		return func(args []exec.Value, buf []byte) (exec.Value, []byte) {

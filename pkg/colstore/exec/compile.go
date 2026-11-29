@@ -484,6 +484,8 @@ type pred struct {
 	kinds uint8
 	// cost orders the arguments of an And, cheapest first.
 	cost int
+	// set holds the strings of a predStr for OpIn.
+	set map[string]struct{}
 	// words holds, for a predOr, its arguments that search one column for an
 	// ASCII word, by column, for a block to search in one pass.
 	words []wordPass
@@ -646,6 +648,20 @@ func (q *query) pred(e *Expr, depth int) (*pred, error) {
 		p := &pred{kind: predStr, op: OpMatch, path: q.path(col.Path), pat: e.Pattern, tokens: e.Pattern.Tokens(nil), cost: 16}
 		if len(p.tokens) != 0 {
 			p.probe = q.newProbe()
+		}
+
+		return p, nil
+	case OpIn:
+		col := e.Args[0]
+		if len(e.Args) != 1 || col == nil || col.Op != OpColumn {
+			return nil, unsupported("a list holds a column")
+		}
+		if (col.Kind != vec.KindString && col.Kind != KindAny) || len(e.Strings) == 0 {
+			return &pred{kind: predConst}, nil
+		}
+		p := &pred{kind: predStr, op: OpIn, path: q.path(col.Path), set: make(map[string]struct{}, len(e.Strings)), cost: 2}
+		for _, v := range e.Strings {
+			p.set[string(v)] = struct{}{}
 		}
 
 		return p, nil
@@ -1019,10 +1035,12 @@ func conjunctTokens(c *Expr, dst []colstore.ColumnTokens) []colstore.ColumnToken
 }
 
 // maxTestLeaves bounds the token sets of one alternative test that a scan
-// probes per block. A probe reads a cell of a filter page that the scan
-// reads anyway, well under a microsecond warm, so 64 cost less than one
-// decode of a column chunk even in a block that every set admits.
-const maxTestLeaves = 64
+// probes per block. A probe takes 21 ns with its filter page in memory
+// (BenchmarkMayContainToken, Apple M4 Pro), so 256 of them take 5 us, about
+// a twentieth of what decoding one column of a block of 16,384 rows takes,
+// even where only the last set admits the block. A longer list, as a
+// subsearch gives up to 1,024 values, reads every block as before.
+const maxTestLeaves = 256
 
 // tokenTest returns the test of the token filters that every block holding
 // a row for which e is true passes, and whether e has one. An And needs its
@@ -1060,12 +1078,38 @@ func tokenTest(e *Expr) (colstore.TokenTest, bool) {
 
 		return t, true
 	}
+	if path, values, ok := inList(e); ok {
+		// A string of the list holds its tokens.
+		t := colstore.TokenTest{Or: true}
+		for _, v := range values {
+			hashes := tokenfilter.AppendHashesLongestFirst(nil, v)
+			if len(hashes) == 0 {
+				return colstore.TokenTest{}, false
+			}
+			t.Args = append(t.Args, colstore.TokenTest{Set: colstore.ColumnTokens{Path: path, Hashes: hashes, Value: v}})
+		}
+		if len(t.Args) == 1 {
+			return t.Args[0], true
+		}
+
+		return t, true
+	}
 	sets := conjunctTokens(e, nil)
 	if len(sets) == 0 {
 		return colstore.TokenTest{}, false
 	}
 
 	return colstore.TokenTest{Set: sets[0]}, true
+}
+
+// inList returns the path and the strings of an OpIn of a string column.
+func inList(e *Expr) (path string, values [][]byte, ok bool) {
+	if e.Op != OpIn || len(e.Args) != 1 || e.Args[0] == nil || e.Args[0].Op != OpColumn ||
+		(e.Args[0].Kind != vec.KindString && e.Args[0].Kind != KindAny) || len(e.Strings) == 0 {
+		return "", nil, false
+	}
+
+	return e.Args[0].Path, e.Strings, true
 }
 
 // timeBound returns the row times that a comparison with a time allows.
@@ -1114,7 +1158,7 @@ func pushdown(snap *colstore.Snapshot, filter *Expr) colstore.ScanOptions {
 	lists := map[string][][]byte{}
 	for _, c := range conjuncts(filter, nil) {
 		opts.ColumnTokens = conjunctTokens(c, opts.ColumnTokens)
-		if c.Op == OpOr {
+		if c.Op == OpOr || c.Op == OpIn {
 			if t, ok := tokenTest(c); ok && t.Leaves() <= maxTestLeaves {
 				opts.Either = append(opts.Either, t)
 			}
@@ -1192,6 +1236,9 @@ func pushdown(snap *colstore.Snapshot, filter *Expr) colstore.ScanOptions {
 // where the string at the path is one of them: string equalities on one
 // column joined by or, as a list of values becomes.
 func stringList(c *Expr) (path string, values [][]byte, ok bool) {
+	if c != nil && c.Op == OpIn {
+		return inList(c)
+	}
 	if c == nil || c.Op != OpOr {
 		return "", nil, false
 	}

@@ -22,8 +22,13 @@ const (
 
 // test applies a string predicate to one value.
 func (p *pred) test(v []byte) bool {
-	if p.op == OpMatch {
+	switch p.op {
+	case OpMatch:
 		return p.pat.Match(v)
+	case OpIn:
+		_, ok := p.set[string(v)]
+
+		return ok
 	}
 	if p.lit.Kind != vec.KindString {
 		// A string compared with a number reads as the number it holds.

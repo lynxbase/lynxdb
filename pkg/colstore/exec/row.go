@@ -1,8 +1,10 @@
 package exec
 
 import (
+	"bytes"
 	"encoding/binary"
 	"math"
+	"slices"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore/variant"
 	"github.com/lynxbase/lynxdb/pkg/vec"
@@ -111,6 +113,14 @@ func (n *rowNode) value(row Row) Value {
 		return e.Value
 	case OpMatchAny:
 		return boolValue(n.matchAny(row))
+	case OpIn:
+		v := n.args[0].value(row)
+		if v.Kind != vec.KindString {
+			return Value{Kind: vec.KindNull}
+		}
+		_, found := slices.BinarySearchFunc(e.Strings, v.Bytes, bytes.Compare)
+
+		return boolValue(found)
 	}
 	for i, a := range n.args {
 		n.vals[i] = a.value(row)

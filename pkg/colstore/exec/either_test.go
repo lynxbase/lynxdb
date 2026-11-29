@@ -131,3 +131,47 @@ func TestFalseMatchHoldsWhereTheFieldHoldsAString(t *testing.T) {
 		snap.Release()
 	}
 }
+
+// A list of strings longer than the comparisons a short one becomes skips
+// the blocks that hold none of them, and tells a string that holds a number
+// apart as before.
+func TestLongListsSkipBlocks(t *testing.T) {
+	docs := eitherDocs()
+	rows := referenceRows(t, docs, "ts")
+	tbl := buildTable(t, docs, "ts", layout{blockRows: 64, parts: 2})
+	snap := tbl.Snapshot()
+	defer snap.Release()
+	list := func(values ...string) [][]byte {
+		var out [][]byte
+		for _, v := range values {
+			out = append(out, []byte(v))
+		}
+		for i := 0; len(out) < 40; i++ {
+			out = append(out, []byte(fmt.Sprintf("nothing%d", i)))
+		}
+
+		return out
+	}
+	cases := []struct {
+		name   string
+		filter *exec.Expr
+		blocks int
+	}{
+		{"two values", exec.In(anyOf("extra"), list("xray", "yak")), 3},
+		{"no value", exec.In(anyOf("extra"), list()), 0},
+		{"a value most blocks hold", exec.In(anyOf("extra"), list("zebra", "yak")), 32},
+		{"under and", exec.And(exec.In(anyOf("extra"), list("xray")), exec.Match(str("msg"), tokenfilter.Word("common"))), 2},
+		{"under or", exec.Or(exec.In(anyOf("extra"), list("yak")), exec.Match(str("msg"), tokenfilter.Word("beta"))), 3},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			count := &exec.Aggregate{Input: &exec.Scan{Filter: c.filter}, Aggs: []exec.Agg{{Name: "count", Func: exec.Count}}}
+			res := check(t, snap, rows, count, false, 2)
+			if st := res.Stats; st.Blocks < int64(c.blocks) || st.Blocks > int64(c.blocks)+2 {
+				t.Errorf("read %d blocks and skipped %d by token, want %d read", st.Blocks, st.SkippedByToken, c.blocks)
+			}
+			ids := &exec.Project{Input: &exec.Scan{Filter: c.filter}, Exprs: []exec.Named{named("ts", num("ts"))}}
+			check(t, snap, rows, ids, false, 2)
+		})
+	}
+}

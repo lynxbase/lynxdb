@@ -31,6 +31,7 @@ func TestListsAsSets(t *testing.T) {
 		"mixed":   {ir.IntLit(1), ir.StringLit("x"), ir.BoolLit(true), ir.StringLit("10")},
 		"nulls":   {ir.IntLit(1), ir.NullLit()},
 		"bools":   {ir.BoolLit(false)},
+		"strings": {ir.StringLit("abc"), ir.StringLit("x"), ir.StringLit("déf"), ir.StringLit("y z")},
 	}
 	values := []exec.Value{
 		{}, {Kind: vec.KindNull}, {Kind: vec.KindInt, Int: 1}, {Kind: vec.KindInt, Int: 10}, {Kind: vec.KindInt, Int: 7},
@@ -51,6 +52,11 @@ func TestListsAsSets(t *testing.T) {
 			set, err := tr.inList(x, list, not)
 			if err != nil || set == nil {
 				t.Fatalf("%s: %v", name, err)
+			}
+			// Only strings that hold no number become a list the scan can
+			// look up in the token filters.
+			if want := name == "strings" && !not; (set.Op == exec.OpIn) != want {
+				t.Errorf("%s, not %v: list as %v", name, not, set.Op)
 			}
 			op := ir.OpEq
 			if not {

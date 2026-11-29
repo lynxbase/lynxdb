@@ -147,10 +147,22 @@ func refText(s string) exec.Value { return exec.Value{Kind: vec.KindString, Byte
 
 // refApply applies a scalar function to the values of its arguments.
 func refApply(e *exec.Expr, args []exec.Value) exec.Value {
-	if e.Op == exec.OpFunc {
+	switch e.Op {
+	case exec.OpFunc:
 		v, _ := e.NewFunc()(args, nil)
 
 		return v
+	case exec.OpIn:
+		if args[0].Kind != vec.KindString {
+			return exec.Value{Kind: vec.KindNull}
+		}
+		for _, s := range e.Strings {
+			if string(s) == string(args[0].Bytes) {
+				return refBool(true)
+			}
+		}
+
+		return refBool(false)
 	}
 	null := exec.Value{}
 	isString := func(v exec.Value) bool { return v.Kind == vec.KindString }
