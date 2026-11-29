@@ -654,40 +654,44 @@ func (w *worker) evalAnd(p *pred, depth int, have bool) (verdict, error) {
 		}
 	}
 	acc, next := &w.sels[depth], &w.sels[depth+1]
-	for _, a := range p.args {
-		if w.decide(a) == all {
-			continue
-		}
-		// Once the arguments before leave a few rows, the strings of those
-		// rows are searched one by one: cheaper than a pass over all of them.
-		// A word that the block lists takes its list instead.
-		listed, err := w.isListed(a)
-		if err != nil {
-			return none, err
-		}
-		if have && a.kind == predStr && a.op == OpMatch && !listed {
-			used, err := w.matchSelected(a, acc, w.selectedShare(a))
-			if err != nil || used && len(acc.list) == 0 {
+	// The words that the block lists go first: their lists cost no text, and
+	// the rows they leave, none at times, are all that the others search.
+	for _, first := range [2]bool{true, false} {
+		for _, a := range p.args {
+			listed, err := w.isListed(a)
+			if err != nil {
 				return none, err
 			}
-			if used {
+			if listed != first || w.decide(a) == all {
 				continue
 			}
-		}
-		v, err := w.eval(a, depth+1)
-		switch {
-		case err != nil || v == none:
-			return none, err
-		case v == all:
-			continue
-		case !have:
-			*acc, *next = *next, *acc
-			have = true
-		default:
-			w.intersect(acc, next)
-		}
-		if w.empty(acc) {
-			return none, nil
+			// Once the arguments before leave a few rows, the strings of those
+			// rows are searched one by one: cheaper than a pass over all of
+			// them.
+			if have && a.kind == predStr && a.op == OpMatch && !listed {
+				used, err := w.matchSelected(a, acc, w.selectedShare(a))
+				if err != nil || used && len(acc.list) == 0 {
+					return none, err
+				}
+				if used {
+					continue
+				}
+			}
+			v, err := w.eval(a, depth+1)
+			switch {
+			case err != nil || v == none:
+				return none, err
+			case v == all:
+				continue
+			case !have:
+				*acc, *next = *next, *acc
+				have = true
+			default:
+				w.intersect(acc, next)
+			}
+			if w.empty(acc) {
+				return none, nil
+			}
 		}
 	}
 	if !have {
