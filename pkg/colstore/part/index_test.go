@@ -3,8 +3,11 @@ package part
 import (
 	"bytes"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"fmt"
+	"hash/crc32"
+	"math"
 	"math/rand"
 	"slices"
 	"strings"
@@ -414,4 +417,80 @@ func TestWritersWithLargeIndexBuffersAreNotPooled(t *testing.T) {
 	if writerPool.Reset(&b) {
 		t.Fatalf("buffers holding %d bytes of token pairs are kept", 4*cap(b.ix.pairTokens))
 	}
+}
+
+// A list decodes only into ascending ids below its universe: a gap that
+// wraps the sum of a run, padding bits past the universe and low bits that
+// do not order their bucket are corrupt, whatever the checksums say.
+func TestListsOutsideTheirUniverseAreCorrupt(t *testing.T) {
+	const universe = 64
+	runs := binary.AppendUvarint(nil, 2)
+	runs = binary.AppendUvarint(binary.AppendUvarint(runs, 3), 0)
+	runs = binary.AppendUvarint(binary.AppendUvarint(runs, math.MaxUint64-1), 0)
+	bitmap := make([]byte, (universe-4+7)/8)
+	bitmap[len(bitmap)-1] = 1 << 5
+	ef := appendList(nil, []uint32{17, 18}, universe, listEF)
+	if low := efLow(2, universe); low != 5 {
+		t.Fatalf("low bits %d", low)
+	}
+	setBits := func(list []byte, at, n int, v uint32) {
+		for k := range n {
+			b := 8 + at + k
+			list[b>>3] = list[b>>3]&^(1<<(b&7)) | byte(v>>k&1)<<(b&7)
+		}
+	}
+	setBits(ef, 0, 5, 18)
+	setBits(ef, 5, 5, 17)
+	for _, c := range []struct {
+		name     string
+		list     []byte
+		form     uint16
+		universe int
+	}{
+		{"runs", runs, listRuns, universe},
+		{"bitmap", bitmap, listBitmap, universe - 4},
+		{"elias-fano", ef, listEF, universe},
+	} {
+		if ids, err := readList(nil, c.list, c.form, c.universe); err != ErrCorrupt {
+			t.Errorf("%s: read %v, %v", c.name, ids, err)
+		}
+	}
+}
+
+// An index whose trailer names a universe other than the rows of its block
+// is corrupt, also under a checksum that covers it.
+func TestIndexesOfAnotherUniverseAreCorrupt(t *testing.T) {
+	p := buildTuned(t, pagedDocs(20000), 16384, Options{}, smallPages)
+	var b Block
+	for k := 0; k < p.NumBlocks(); k++ {
+		if err := p.OpenBlock(k, &b); err != nil {
+			t.Fatal(err)
+		}
+		for _, ref := range b.Columns() {
+			if ref.index == 0 || ref.enc != encFlat {
+				continue
+			}
+			data := slices.Clone(p.data)
+			ixb := data[b.start+int(ref.off+ref.length) : b.start+int(ref.off+ref.length+ref.index)]
+			_, lists, _ := ref.indexShape(ixb)
+			tr := ixb[len(ixb)-indexTrailer:]
+			binary.LittleEndian.PutUint32(tr[8:], uint32(b.Rows+1))
+			binary.LittleEndian.PutUint32(tr[20:], crc32.Checksum(ixb[lists:len(ixb)-4], castagnoli))
+			q, err := Open(data)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var c Block
+			if err := q.OpenBlock(k, &c); err != nil {
+				t.Fatal(err)
+			}
+			bad, _ := c.Column(ref.PathID, ref.Kind)
+			if _, err := c.WordIndex(bad, new(WordIndex)); err != ErrCorrupt {
+				t.Fatalf("an index over %d rows of a block of %d: %v", b.Rows+1, b.Rows, err)
+			}
+
+			return
+		}
+	}
+	t.Fatal("no indexed flat column")
 }

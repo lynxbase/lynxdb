@@ -747,6 +747,11 @@ func (b *Block) WordIndex(ref *ColumnRef, x *WordIndex) (bool, error) {
 	x.b, x.slot, x.listsCRC, x.entries = b, ref.slot, binary.LittleEndian.Uint32(tr[16:]), ref.enc == encDict
 	x.lists, x.dir = ixb[:lists], ixb[lists:lists+words*indexWord]
 	x.universe, x.groups = int(binary.LittleEndian.Uint32(tr[8:])), int(binary.LittleEndian.Uint32(tr[12:]))
+	// The lists range over the rows of the block, or over the entries of a
+	// dictionary, which are no more than its values.
+	if x.entries && (x.universe < 1 || x.universe > ref.Count) || !x.entries && x.universe != b.Rows {
+		return false, ErrCorrupt
+	}
 	if x.groups != 0 && (x.entries || x.groups > x.universe+1) {
 		return false, ErrCorrupt
 	}
@@ -863,7 +868,8 @@ func (x *WordIndex) AppendList(i int, dst []uint32) ([]uint32, error) {
 func readList(dst []uint32, list []byte, form uint16, universe int) ([]uint32, error) {
 	switch form {
 	case listBitmap:
-		if len(list) != (universe+7)/8 {
+		// The bits past the universe pad its last byte.
+		if len(list) != (universe+7)/8 || universe%8 != 0 && list[len(list)-1]>>(universe%8) != 0 {
 			return dst, ErrCorrupt
 		}
 		for b := 0; b+8 <= len(list); b += 8 {
@@ -888,8 +894,9 @@ func readList(dst []uint32, list []byte, form uint16, universe int) ([]uint32, e
 			if n <= 0 {
 				return dst, ErrCorrupt
 			}
+			// Each below the universe, so that their sum cannot wrap.
 			length, m := binary.Uvarint(list[n:])
-			if m <= 0 || end+gap+length >= uint64(universe) {
+			if m <= 0 || gap >= uint64(universe) || length >= uint64(universe) || end+gap+length >= uint64(universe) {
 				return dst, ErrCorrupt
 			}
 			list = list[n+m:]
@@ -909,7 +916,7 @@ func readList(dst []uint32, list []byte, form uint16, universe int) ([]uint32, e
 		if len(list)*8 < high+int(count)+universe>>low+1 {
 			return dst, ErrCorrupt
 		}
-		i, bucket := 0, 0
+		i, bucket, last := 0, 0, int64(-1)
 		for at := high; i < int(count) && at < len(list)*8; at++ {
 			if list[at>>3]>>(at&7)&1 == 0 {
 				bucket++
@@ -921,10 +928,11 @@ func readList(dst []uint32, list []byte, form uint16, universe int) ([]uint32, e
 				b := i*int(low) + int(k)
 				v |= uint32(list[b>>3]>>(b&7)&1) << k
 			}
-			if int(v) >= universe {
+			// The values ascend: low bits that do not order a bucket are corrupt.
+			if int(v) >= universe || int64(v) <= last {
 				return dst, ErrCorrupt
 			}
-			dst = append(dst, v)
+			dst, last = append(dst, v), int64(v)
 			i++
 		}
 		if i != int(count) {
