@@ -1,0 +1,234 @@
+package exec_test
+
+import (
+	"context"
+	"fmt"
+	"math/rand"
+	"strings"
+	"testing"
+
+	"github.com/lynxbase/lynxdb/pkg/colstore"
+	"github.com/lynxbase/lynxdb/pkg/colstore/exec"
+	"github.com/lynxbase/lynxdb/pkg/colstore/part"
+	"github.com/lynxbase/lynxdb/pkg/colstore/tokenfilter"
+)
+
+// diffWords holds words of every frequency: a few in most rows, many in
+// few, some only in a span of the documents, and words whose letters fold
+// in ways that differ between scripts.
+var diffWords = func() []string {
+	words := []string{"error", "failed", "the", "to", "order", "cache", "payment", "user", "id", "timeout",
+		"Straße", "istanbul", "key", "café", "東京", "ok"}
+	for i := 0; i < 60; i++ {
+		words = append(words, fmt.Sprintf("w%d", i))
+	}
+
+	return words
+}()
+
+// diffDoc returns document i of n: the span of its index picks the words that
+// only some blocks hold.
+func diffDoc(r *rand.Rand, i, n int) []byte {
+	var b strings.Builder
+	fmt.Fprintf(&b, `{"ts":%d,"kind":"k%d"`, 1_700_000_000_000_000+int64(i)*1000, r.Intn(4))
+	words := make([]string, 3+r.Intn(10))
+	for w := range words {
+		k := int(r.ExpFloat64() * 6)
+		if k >= len(diffWords) {
+			k = len(diffWords) - 1
+		}
+		words[w] = diffWords[k]
+		if r.Intn(8) == 0 {
+			words[w] = strings.ToUpper(words[w])
+		}
+	}
+	// A span word lies in about one block in eight.
+	words = append(words, fmt.Sprintf("span%d", i*8/n))
+	switch r.Intn(40) {
+	case 0:
+		words = append(words, "Key")
+	case 1:
+		words = append(words, "İstanbul")
+	case 2:
+		words = append(words, "İstanbulé")
+	}
+	sep := []string{" ", " ", ", ", "-", "_", ": "}
+	var msg strings.Builder
+	for w, word := range words {
+		if w > 0 {
+			msg.WriteString(sep[r.Intn(len(sep))])
+		}
+		msg.WriteString(word)
+	}
+	switch r.Intn(12) {
+	case 0:
+	case 1:
+		b.WriteString(`,"msg":null`)
+	case 2:
+		fmt.Fprintf(&b, `,"msg":%d`, r.Intn(100))
+	case 3:
+		fmt.Fprintf(&b, `,"msg":[%q,"other"]`, words[0])
+	default:
+		fmt.Fprintf(&b, `,"msg":%q`, msg.String())
+	}
+	if r.Intn(3) != 0 {
+		fmt.Fprintf(&b, `,"note":%q`, diffWords[r.Intn(len(diffWords))])
+	}
+	fmt.Fprintf(&b, `,"n":%d}`, r.Intn(50))
+
+	return []byte(b.String())
+}
+
+// diffFilter returns a random filter tree of depth at most d over the
+// documents of diffDoc.
+func diffFilter(r *rand.Rand, d int) *exec.Expr {
+	word := func() string {
+		switch r.Intn(10) {
+		case 0:
+			return "absentword"
+		case 1:
+			return fmt.Sprintf("span%d", r.Intn(9))
+		}
+
+		return diffWords[r.Intn(len(diffWords))]
+	}
+	field := func() *exec.Expr {
+		if r.Intn(4) == 0 {
+			return anyOf("note")
+		}
+
+		return anyOf("msg")
+	}
+	if d > 0 && r.Intn(3) != 0 {
+		args := make([]*exec.Expr, 2+r.Intn(3))
+		for i := range args {
+			args[i] = diffFilter(r, d-1)
+		}
+		switch r.Intn(5) {
+		case 0:
+			return exec.Not(args[0])
+		case 1, 2:
+			return exec.And(args...)
+		}
+
+		return exec.Or(args...)
+	}
+	switch r.Intn(9) {
+	case 0:
+		return exec.MatchAny(tokenfilter.Word(word()).IgnoreCase())
+	case 1:
+		return exec.Match(field(), tokenfilter.Word(word()+" "+word()).IgnoreCase())
+	case 2:
+		return exec.Match(field(), tokenfilter.Prefix(word()[:1+r.Intn(2)]).IgnoreCase())
+	case 3:
+		return exec.Eq(exec.Match(field(), tokenfilter.Word(word()).IgnoreCase()), exec.Bool(false))
+	case 4:
+		return exec.Eq(anyOf("kind"), exec.Str(fmt.Sprintf("k%d", r.Intn(5))))
+	case 5:
+		return exec.Eq(num("n"), exec.Int(int64(r.Intn(60))))
+	}
+
+	return exec.Match(field(), tokenfilter.Word(word()).IgnoreCase())
+}
+
+// diffStore writes docs into a store by steps: a appends the next third of
+// them, s writes what is appended as a run of parts, and c merges the runs.
+func diffStore(t *testing.T, docs [][]byte, sortKey []string, steps string) *colstore.Snapshot {
+	t.Helper()
+	s, err := colstore.OpenStore(t.TempDir(), colstore.StoreOptions{
+		SortKey:       sortKey,
+		TimeFields:    []string{"ts"},
+		BlockRows:     512,
+		MergeFanIn:    -1,
+		FlushInterval: -1,
+		FlushLevel:    part.LevelFastest,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+	third := (len(docs) + 2) / 3
+	from := 0
+	for _, step := range steps {
+		switch step {
+		case 'a':
+			var lines []byte
+			for _, doc := range docs[from:min(from+third, len(docs))] {
+				lines = append(append(lines, doc...), '\n')
+			}
+			from += third
+			if _, err := s.Append(lines); err != nil {
+				t.Fatal(err)
+			}
+		case 's':
+			err = s.Sync()
+		case 'c':
+			err = s.Compact()
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	snap, err := s.ReadSnapshot(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(snap.Release)
+
+	return snap
+}
+
+// The same documents give the reference evaluator's rows and counts as
+// flushed parts, merged parts and rows still in memory, each with and
+// without token filters.
+func TestFiltersAgreeAcrossStoreStates(t *testing.T) {
+	r := rand.New(rand.NewSource(23))
+	const n = 6000
+	docs := make([][]byte, n)
+	for i := range docs {
+		docs[i] = diffDoc(r, i, n)
+	}
+	rows := referenceRows(t, docs, "ts")
+	// The first merge re-encodes the blocks it reads, written at the flush
+	// level; the second copies those of the merged part.
+	states := []struct {
+		name, steps string
+		sortKey     []string
+	}{
+		{name: "in memory", steps: "aaa"},
+		{name: "flushed and in memory", steps: "asasa"},
+		{name: "merged", steps: "asasasc"},
+		{name: "merged and copied", steps: "asascasc"},
+		{name: "merged by kind", steps: "asasasc", sortKey: []string{"kind"}},
+	}
+	filters := make([]*exec.Expr, 300)
+	for i := range filters {
+		filters[i] = diffFilter(r, 3)
+	}
+	for _, st := range states {
+		snap := diffStore(t, docs, st.sortKey, st.steps)
+		t.Run(st.name, func(t *testing.T) {
+			var skipped int64
+			for i, f := range filters {
+				count := &exec.Aggregate{Input: &exec.Scan{Filter: f}, Aggs: []exec.Agg{{Name: "count", Func: exec.Count}}}
+				skipped += check(t, snap, rows, count, false, 3).Stats.SkippedByToken
+				if i%4 == 0 {
+					ids := &exec.Project{Input: &exec.Scan{Filter: f}, Exprs: []exec.Named{named("ts", num("ts"))}}
+					check(t, snap, rows, ids, false, 3)
+				}
+			}
+			// Rows in memory have no token filters; parts on disk do.
+			filtered := 0
+			for _, h := range snap.Parts() {
+				if h.Part.FilterBytes() > 0 {
+					filtered++
+				}
+			}
+			memory := strings.Count(st.steps, "a") > strings.Count(st.steps, "s")
+			if parts := len(snap.Parts()); (filtered == 0) != !strings.Contains(st.steps, "s") || (filtered == parts) == memory {
+				t.Errorf("%d of %d parts have token filters", filtered, parts)
+			}
+			t.Logf("%d of %d parts with token filters, %d blocks skipped by token", filtered, len(snap.Parts()), skipped)
+		})
+	}
+}
