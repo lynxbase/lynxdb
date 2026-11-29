@@ -2,6 +2,7 @@ package exec_test
 
 import (
 	"context"
+	"fmt"
 	"math/rand"
 	"sync/atomic"
 	"testing"
@@ -38,5 +39,32 @@ func TestWholeRowsAskForTheirFieldsTogether(t *testing.T) {
 	}
 	if n := asked.Load(); 2*n >= int64(len(res.Columns)) {
 		t.Errorf("%d requests for the rows of one block of %d fields", n, len(res.Columns))
+	}
+}
+
+// A scan that takes the first rows as they come opens blocks in waves that
+// grow with the blocks it opened, not with those that the tokens ruled out:
+// when only the last blocks hold the word, it opens no more of them than
+// the rows ask for.
+func TestFirstRowsGrowWavesByOpenedBlocks(t *testing.T) {
+	docs := make([][]byte, 16384)
+	for i := range docs {
+		word := "plain"
+		if i >= 8192 {
+			word = "zebra"
+		}
+		docs[i] = fmt.Appendf(nil, `{"ts":%d,"msg":"%s line %d"}`, 1_700_000_000_000_000+int64(i)*1000, word, i)
+	}
+	snap := diffStore(t, docs, nil, "asasasc", false, 1024)
+	plan, err := pplPlan(`source=x | where match(msg, 'zebra') | head 10 | fields msg`, time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := exec.Run(context.Background(), snap, plan, exec.Options{Workers: 8, Forgetful: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Rows != 10 || res.Stats.Blocks > 2 {
+		t.Errorf("%d rows from %d blocks opened, %d ruled out by tokens; want 10 rows from one or two", res.Rows, res.Stats.Blocks, res.Stats.SkippedByToken)
 	}
 }

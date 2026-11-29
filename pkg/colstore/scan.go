@@ -623,10 +623,16 @@ func (s *Snapshot) scanParts(ctx context.Context, parts []*Handle, opts ScanOpti
 		r.byTime(lists)
 	case opts.Ramp && n > rampFrom:
 		at := 0
-		for wave := 1; wave < workers && at < n && ctx.Err() == nil; wave = r.grow(wave, at) {
+		for wave := 1; wave < workers && at < n && ctx.Err() == nil; {
 			end := min(at+wave, n)
+			opened := r.read.Load()
 			r.each(wave, at, end, one)
 			at = end
+			// Units that their tokens rule out open nothing: the waves grow
+			// with the blocks that rows came from.
+			if read := r.read.Load(); read > opened {
+				wave = r.grow(wave, int(read))
+			}
 		}
 		r.each(workers, at, n, one)
 	default:
