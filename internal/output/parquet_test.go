@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/parquet-go/parquet-go"
-	"github.com/parquet-go/parquet-go/format"
+	"github.com/lynxbase/parquet-go"
+	"github.com/lynxbase/parquet-go/format"
 )
 
 // writeParquet formats rows as Parquet and returns the file and the fields

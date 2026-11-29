@@ -9,8 +9,8 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/parquet-go/parquet-go/deprecated"
-	"github.com/parquet-go/parquet-go/format"
+	"github.com/lynxbase/parquet-go/deprecated"
+	"github.com/lynxbase/parquet-go/format"
 )
 
 // ErrSchema reports a schema that the reader cannot make fields of.

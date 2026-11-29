@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/parquet-go/parquet-go"
+	"github.com/lynxbase/parquet-go"
 )
 
 // readParquetFile returns the schema of the Parquet file b and, for each

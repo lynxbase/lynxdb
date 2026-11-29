@@ -8,9 +8,9 @@ import (
 	"slices"
 	"unsafe"
 
-	"github.com/parquet-go/parquet-go"
-	"github.com/parquet-go/parquet-go/compress"
-	"github.com/parquet-go/parquet-go/format"
+	"github.com/lynxbase/parquet-go"
+	"github.com/lynxbase/parquet-go/compress"
+	"github.com/lynxbase/parquet-go/format"
 	"github.com/pierrec/lz4/v4"
 )
 

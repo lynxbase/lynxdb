@@ -5,9 +5,9 @@ import (
 	"fmt"
 	"io"
 
-	"github.com/parquet-go/parquet-go"
-	"github.com/parquet-go/parquet-go/encoding"
-	"github.com/parquet-go/parquet-go/format"
+	"github.com/lynxbase/parquet-go"
+	"github.com/lynxbase/parquet-go/encoding"
+	"github.com/lynxbase/parquet-go/format"
 )
 
 // errCorrupt reports levels or values that do not agree with the schema.

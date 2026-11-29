@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/parquet-go/parquet-go"
+	"github.com/lynxbase/parquet-go"
 
 	"github.com/lynxbase/lynxdb/pkg/timestamp"
 )

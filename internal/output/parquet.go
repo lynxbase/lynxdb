@@ -10,7 +10,7 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/parquet-go/parquet-go"
+	"github.com/lynxbase/parquet-go"
 )
 
 const (
