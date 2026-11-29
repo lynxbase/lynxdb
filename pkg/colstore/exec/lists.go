@@ -258,11 +258,13 @@ func (w *worker) testCandidates(p *pred, ref *part.ColumnRef, entries bool) erro
 // hold every token of p that the flat column of x lists, and reports
 // whether that settles p: a whole word that x lists.
 func (w *worker) narrowRows(p *pred, x *part.WordIndex, rows []uint32) ([]uint32, bool, error) {
-	if i, ok := x.Find(p.token); p.exact && ok {
-		var err error
-		w.other, err = x.AppendList(i, w.other[:0])
+	if p.exact {
+		if i, ok := x.Find(p.token); ok {
+			var err error
+			w.other, err = x.AppendList(i, w.other[:0])
 
-		return intersectLists(rows, w.other), true, err
+			return intersectLists(rows, w.other), true, err
+		}
 	}
 	for _, h := range p.tokens {
 		i, ok := x.Find(h)
