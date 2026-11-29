@@ -64,6 +64,8 @@ type query struct {
 	under []string
 	order []orderSpec
 	limit int
+	// probes counts the filter nodes with a probe of the token filters.
+	probes int
 	// depth bounds the nesting of the filter and of scalar expressions, and
 	// slots counts the computed nodes of the scalar expressions.
 	depth int
@@ -482,6 +484,19 @@ type pred struct {
 	kinds uint8
 	// cost orders the arguments of an And, cheapest first.
 	cost int
+	// probe, when not zero, numbers a text match whose tokens the token
+	// filters of an opened block can rule out. An equality goes without:
+	// its column's dictionary answers it for less than the filter pages
+	// cost to read.
+	probe int
+}
+
+// newProbe numbers a filter node whose tokens an opened block's token
+// filters can rule out.
+func (q *query) newProbe() int {
+	q.probes++
+
+	return q.probes
 }
 
 // presence returns the filter node for Exists, IsNull or IsMissing of a
@@ -552,7 +567,12 @@ func (q *query) pred(e *Expr, depth int) (*pred, error) {
 			return &pred{kind: predConst}, nil
 		}
 
-		return &pred{kind: predStr, op: OpMatch, path: q.path(col.Path), pat: e.Pattern, tokens: e.Pattern.Tokens(nil), cost: 16}, nil
+		p := &pred{kind: predStr, op: OpMatch, path: q.path(col.Path), pat: e.Pattern, tokens: e.Pattern.Tokens(nil), cost: 16}
+		if len(p.tokens) != 0 {
+			p.probe = q.newProbe()
+		}
+
+		return p, nil
 	case OpEq, OpNe, OpLt, OpLe, OpGt, OpGe:
 		if len(e.Args) != 2 || e.Args[0] == nil || e.Args[1] == nil {
 			return nil, unsupported("a comparison takes two arguments")
@@ -574,6 +594,9 @@ func (q *query) pred(e *Expr, depth int) (*pred, error) {
 	case OpMatchAny:
 		p := &pred{kind: predAny, pat: e.Pattern, tokens: e.Pattern.Tokens(nil), cost: 64}
 		p.number, p.numbered = e.Pattern.Number()
+		if len(p.tokens) != 0 && !p.numbered {
+			p.probe = q.newProbe()
+		}
 
 		return p, nil
 	case OpIsNull, OpIsMissing:

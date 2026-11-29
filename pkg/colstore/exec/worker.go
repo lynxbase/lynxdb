@@ -30,6 +30,9 @@ type selection struct {
 type scratch struct {
 	pathID []uint32
 	pathOK []bool
+	// probed holds, per probe of the filter, what the open block's token
+	// filters said of its tokens: probeNot when not asked yet.
+	probed []uint8
 	// ahead holds the path ids in the open part of the paths that the
 	// filter reads, first, and of the others; filtered counts the first.
 	ahead    []uint32
@@ -113,6 +116,9 @@ type worker struct {
 	whole  bool
 	// decoded records that the block had a column decoded.
 	decoded bool
+	// fault holds an error that a probe of the token filters met in the
+	// open block, which its evaluation returns.
+	fault error
 	// place is the place in the table of the first row that the worker sees
 	// of the open block, for plans that locate rows.
 	place int64
@@ -146,6 +152,7 @@ func newWorker(x *execution) *worker {
 	slots := len(q.paths) * kindSlots
 	s.pathID = fit(s.pathID, len(q.paths))
 	s.pathOK = fit(s.pathOK, len(q.paths))
+	s.probed = fit(s.probed, q.probes+1)
 	s.refs = fit(s.refs, slots)
 	s.state = fit(s.state, slots)
 	s.cols = fit(s.cols, slots)
@@ -293,6 +300,7 @@ func (w *worker) open(p *part.Part, b *part.Block) {
 		w.place = int64(w.x.ords[p])<<44 | int64(b.Index())<<16
 	}
 	w.b, w.rows, w.decoded = b, b.Rows, false
+	clear(w.probed)
 	clear(w.state)
 	clear(w.seenOK)
 	clear(w.codesOK)

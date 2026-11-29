@@ -85,8 +85,64 @@ func compareFloat(op Op, a, b float64) bool {
 	return a >= b
 }
 
-// decide settles a filter node from the block's column directory alone:
-// constant values, integer bounds and absent columns.
+// What the token filters of the open block said of the tokens of a probe.
+const (
+	probeNot uint8 = iota
+	probeMay
+	probeNone
+)
+
+// filtersRuleOut reports whether the open block's token filters rule out the
+// tokens of p, a text match on one column or on any. It asks them once per
+// block; an error it meets goes to w.fault.
+func (w *worker) filtersRuleOut(p *pred) bool {
+	if p.probe == 0 || w.shared != nil {
+		return false
+	}
+	switch w.probed[p.probe] {
+	case probeMay:
+		return false
+	case probeNone:
+		return true
+	}
+	may, err := true, error(nil)
+	if p.kind == predAny {
+		may, err = w.anyMayHold(p)
+	} else if w.pathOK[p.path] {
+		may, err = w.b.MayContainTokensIn(w.pathID[p.path], vec.KindString, p.tokens)
+	}
+	if err != nil {
+		w.fault, may = err, true
+	}
+	w.probed[p.probe] = probeMay
+	if !may {
+		w.probed[p.probe] = probeNone
+	}
+
+	return !may
+}
+
+// anyMayHold reports whether a string column of the open block that a
+// search of every column reads may hold every token of p.
+func (w *worker) anyMayHold(p *pred) (bool, error) {
+	var err error
+	if w.anyMay, err = w.b.ColumnsMayContain(w.anyMay, p.tokens); err != nil {
+		return true, err
+	}
+	cols := w.b.Columns()
+	for i := range cols {
+		ref := &cols[i]
+		if (ref.Kind == vec.KindString || ref.Kind == vec.KindVariant) && ref.Count != 0 && !w.b.NoWords(ref.PathID) && w.anyMay.Get(i) {
+			return true, nil
+		}
+	}
+
+	return false, nil
+}
+
+// decide settles a filter node from the block's column directory and
+// token filters alone: constant values, integer bounds, absent columns and
+// tokens that no string of a column holds.
 func (w *worker) decide(p *pred) verdict {
 	// The block of a range scan comes without a column directory.
 	if w.shared != nil && p.kind >= predStrEq {
@@ -138,6 +194,10 @@ func (w *worker) decide(p *pred) verdict {
 		case ref == nil:
 			return none
 		case !ref.Const():
+			if w.filtersRuleOut(p) {
+				return none
+			}
+
 			return some
 		case !p.test(ref.ConstBytes()):
 			return none
@@ -163,6 +223,10 @@ func (w *worker) decide(p *pred) verdict {
 		return v
 	case predBool:
 		if w.ref(p.path, vec.KindBool) == nil {
+			return none
+		}
+	case predAny:
+		if w.filtersRuleOut(p) {
 			return none
 		}
 	case predHas:
@@ -596,6 +660,9 @@ func (w *worker) evalBlock() (v verdict, floor int64, err error) {
 		w.b.Ahead(w.ahead[:w.filtered])
 	}
 	v, err = w.eval(p, 0)
+	if err == nil && w.fault != nil {
+		err, w.fault = w.fault, nil
+	}
 	return v, math.MinInt64, err
 }
 
