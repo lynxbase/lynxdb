@@ -31,8 +31,16 @@ type scratch struct {
 	pathID []uint32
 	pathOK []bool
 	// probed holds, per probe of the filter, what the open block's token
-	// filters said of its tokens: probeNot when not asked yet.
+	// filters said of its tokens: probeNot when not asked yet. wordAt holds
+	// what the index of words of the open block said of the probe's word:
+	// 0 when not asked yet, -1 when it lists none, its number plus 1 else.
 	probed []uint8
+	wordAt []int32
+	// entryCols holds, per path, the codes of the dictionary of the open
+	// block's string column there, read without its entries when
+	// entryColsOK marks them.
+	entryCols   []vec.Column
+	entryColsOK []bool
 	// ahead holds the path ids in the open part of the paths that the
 	// filter reads, first, and of the others; filtered counts the first.
 	ahead    []uint32
@@ -128,6 +136,10 @@ type worker struct {
 	// searched and unsearched count the columns that matches over every
 	// string column decoded and those that a token filter spared them.
 	searched, unsearched int64
+	// wordsByList, wordsByFilter and wordsByText count the words of the
+	// filter that a block's lists, its token filters or its text settled,
+	// and byDirectory the blocks whose rows a count took from a directory.
+	wordsByList, wordsByFilter, wordsByText, byDirectory int64
 	// judged holds what the predicates of the query give for the strings of
 	// the part dictionaries that the worker met; judgedColumns counts the
 	// columns of blocks that it filtered by their codes, and ruledOut those
@@ -153,6 +165,8 @@ func newWorker(x *execution) *worker {
 	s.pathID = fit(s.pathID, len(q.paths))
 	s.pathOK = fit(s.pathOK, len(q.paths))
 	s.probed = fit(s.probed, q.probes+1)
+	s.wordAt = fit(s.wordAt, q.probes+1)
+	s.entryCols, s.entryColsOK = fit(s.entryCols, len(q.paths)), fit(s.entryColsOK, len(q.paths))
 	s.refs = fit(s.refs, slots)
 	s.state = fit(s.state, slots)
 	s.cols = fit(s.cols, slots)
@@ -261,6 +275,9 @@ func (w *worker) held() int {
 	for i := range w.seen {
 		n += w.seen[i].Retained()
 	}
+	for i := range w.entryCols {
+		n += w.entryCols[i].Retained()
+	}
 	for i := range w.codes {
 		n += 4 * used(w.codes[i])
 	}
@@ -301,6 +318,8 @@ func (w *worker) open(p *part.Part, b *part.Block) {
 	}
 	w.b, w.rows, w.decoded, w.fault = b, b.Rows, false, nil
 	clear(w.probed)
+	clear(w.wordAt)
+	clear(w.entryColsOK)
 	clear(w.state)
 	clear(w.seenOK)
 	clear(w.codesOK)

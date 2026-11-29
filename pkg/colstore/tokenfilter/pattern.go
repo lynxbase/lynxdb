@@ -333,6 +333,24 @@ func (p Pattern) Tokens(dst []uint64) []uint64 {
 	return appendLongestFirst(dst, p.tokens())
 }
 
+// Token returns the hash of the one token that a text holds exactly when it
+// holds the pattern: that of a whole word of one token that ignores case.
+// The rows whose tokens include it are then the rows that match.
+func (p Pattern) Token() (uint64, bool) {
+	if p.re != nil || !p.fold || !p.wordStart || !p.wordEnd || !p.startInToken || !p.endInToken ||
+		!utf8.Valid(p.needle) {
+		return 0, false
+	}
+	if tokens := splitTokens(nil, p.needle); len(tokens) != 1 || len(tokens[0]) != len(p.needle) {
+		return 0, false
+	}
+	if hashes := AppendHashes(nil, p.needle); len(hashes) == 1 {
+		return hashes[0], true
+	}
+
+	return 0, false
+}
+
 // LongestToken returns the length in bytes of the longest token that
 // Tokens reports, 0 when it reports none.
 func (p Pattern) LongestToken() int {

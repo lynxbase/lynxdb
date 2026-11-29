@@ -109,6 +109,10 @@ type queryStats struct {
 	TimeMissedNulls             int64  `json:"time_missed_nulls"`
 	ColumnsSearched             int64  `json:"columns_searched"`
 	ColumnsSkippedByToken       int64  `json:"columns_skipped_by_token"`
+	WordsByList                 int64  `json:"words_by_list"`
+	WordsByFilter               int64  `json:"words_by_filter"`
+	WordsByText                 int64  `json:"words_by_text"`
+	CountedByDirectory          int64  `json:"counted_by_directory"`
 	ColumnsFilteredByCode       int64  `json:"columns_filtered_by_code"`
 	ColumnsRuledOutByDictionary int64  `json:"columns_ruled_out_by_dictionary"`
 	AggregatedByCode            int64  `json:"aggregated_by_code"`
@@ -172,6 +176,8 @@ func WithStats(st exec.Stats) MetaOpt {
 			TimeMissedFilter: st.TimeMissedFilter, TimeMissedRecord: st.TimeMissedRecord,
 			TimeMissedKeys: st.TimeMissedKeys, TimeMissedNulls: st.TimeMissedNulls,
 			ColumnsSearched: st.ColumnsSearched, ColumnsSkippedByToken: st.ColumnsSkippedByToken,
+			WordsByList: st.WordsByList, WordsByFilter: st.WordsByFilter, WordsByText: st.WordsByText,
+			CountedByDirectory:    st.CountedByDirectory,
 			ColumnsFilteredByCode: st.ColumnsFilteredByCode, ColumnsRuledOutByDictionary: st.ColumnsRuledOutByDictionary,
 			AggregatedByCode: st.AggregatedByCode,
 			BlocksMatched:    st.BlocksMatched, RowsMatched: st.RowsMatched, HeldBytes: st.HeldBytes,

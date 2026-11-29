@@ -4,7 +4,6 @@ import (
 	"math/rand"
 	"slices"
 	"testing"
-	"unicode/utf8"
 )
 
 // foldAlphabet mixes the runes whose case forms differ in length or leave
@@ -43,11 +42,12 @@ func TestWordMatchesWhereItsHashIs(t *testing.T) {
 			needle = randomText(r, 1+r.Intn(4))
 		}
 		p := Word(string(needle)).IgnoreCase()
-		if len(splitTokens(nil, p.needle)) != 1 || !utf8.Valid(p.needle) || !tokenRuneAt(p.needle, 0) || !tokenRuneBefore(p.needle, len(p.needle)) {
+		h, ok := p.Token()
+		if !ok {
 			continue
 		}
 		checked++
-		held := slices.Contains(AppendHashes(nil, text), AppendHashes(nil, p.needle)[0])
+		held := slices.Contains(AppendHashes(nil, text), h)
 		if got := p.Match(text); got != held {
 			t.Fatalf("Word(%q) on %q: match %v, hash held %v", needle, text, got, held)
 		}

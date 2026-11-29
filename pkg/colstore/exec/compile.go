@@ -472,7 +472,11 @@ type pred struct {
 	tokens   []uint64
 	number   int64
 	numbered bool
-	args     []*pred
+	// token, when exact is set, is the one token that a string holds exactly
+	// when it matches, that of a whole word: lists of its rows answer it.
+	token uint64
+	exact bool
+	args  []*pred
 	// onInt and onFloat say which numeric columns a predNum reads; lo, hi
 	// and ne state the comparison for integers, and none that no integer
 	// satisfies it.
@@ -649,6 +653,7 @@ func (q *query) pred(e *Expr, depth int) (*pred, error) {
 		p := &pred{kind: predStr, op: OpMatch, path: q.path(col.Path), pat: e.Pattern, tokens: e.Pattern.Tokens(nil), cost: 16}
 		if len(p.tokens) != 0 {
 			p.probe = q.newProbe()
+			p.token, p.exact = e.Pattern.Token()
 		}
 
 		return p, nil

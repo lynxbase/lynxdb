@@ -80,6 +80,17 @@ A positive probe may come from two tokens with the same fingerprint. It can also
 
 The compiler only probes tokens every match must contain. A prefix or substring may cover part of a longer token. A regex can contribute complete mandatory tokens only when analysis can prove them. A plain search for a number can also match a numeric value, so the engine cannot reject the block on the absence of that token in strings alone. A common token may occur in nearly every block, although dedicated filters can still help the executor avoid searching unrelated columns.
 
+## Lists of frequent words
+
+A string or variant column with a filter of its own also lists, in each block, the rows of the words that many of them hold; [Parts](./storage.md#parts) describes the format. A search for a whole word, as a word search and `match` give it, reads the list of a word that the opened block lists and the column's text for any other word. The filter holds listed words too, so a block is admitted as before and admitting it reads no list.
+
+- A word that every row of the block holds passes the whole block.
+- A count of the rows of one listed word, alone or beside conditions that every row of the block passes, takes the number from the directory of the lists and reads no list.
+- `AND`, `OR` and `NOT` of words combine the lists of the words that the block lists. A field `NOT` keeps the rows that hold a string at the field.
+- A column stored as a dictionary lists entries, and its rows follow from the codes alone, without reading the entries.
+
+Rows in memory, columns stored as codes of a part dictionary and smaller columns search the text. In `meta.stats`, `words_by_list`, `words_by_filter` and `words_by_text` count, for each word of the filter in each opened block, whether its lists, its token filter or a search of its text settled it, and `counted_by_directory` counts the blocks counted from a directory.
+
 ## Column metadata and exact counts
 
 After opening a block directory, the executor can use presence counts, constant values and integer bounds. A predicate such as `status >= 500` can rule out a block whose integer maximum is 499, provided no other compatible type can satisfy it. A constant can settle a predicate for all present rows. Sparse presence still determines which rows actually hold the field.

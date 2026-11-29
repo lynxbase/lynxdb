@@ -351,6 +351,10 @@ func Run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options) 
 		res.Stats.SkippedByStats += w.undecoded
 		res.Stats.ColumnsSearched += w.searched
 		res.Stats.ColumnsSkippedByToken += w.unsearched
+		res.Stats.WordsByList += w.wordsByList
+		res.Stats.WordsByFilter += w.wordsByFilter
+		res.Stats.WordsByText += w.wordsByText
+		res.Stats.CountedByDirectory += w.byDirectory
 		res.Stats.BlocksMatched += w.blocks
 		res.Stats.RowsMatched += w.matched
 		res.Stats.AggregatedByCode += w.agg.coded.blocks
@@ -457,6 +461,20 @@ func (x *execution) block(n int, p *part.Part, b *part.Block) error {
 	}
 	count, idx := w.rows, []uint32(nil)
 	if q.filter != nil {
+		if q.agg != nil && q.agg.rowsOnly && len(q.agg.keys) == 0 {
+			n, ok, err := w.directoryCount(q.filter)
+			if err = w.faulted(err); err != nil {
+				return err
+			}
+			if ok {
+				w.byDirectory++
+				w.agg.words[q.agg.rows] += int64(n)
+				w.blocks++
+				w.matched += int64(n)
+
+				return nil
+			}
+		}
 		v, floor, err := w.evalBlock()
 		if err != nil {
 			return err

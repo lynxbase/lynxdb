@@ -1,6 +1,7 @@
 package exec_test
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"math/rand"
@@ -24,6 +25,22 @@ var diffWords = func() []string {
 	}
 
 	return words
+}()
+
+// diffLines holds the lines that documents repeat, as many as large blocks
+// keep as a dictionary large enough for an index of its words.
+var diffLines = func() []string {
+	r := rand.New(rand.NewSource(29))
+	lines := make([]string, 600)
+	for i := range lines {
+		words := make([]string, 8+r.Intn(8))
+		for w := range words {
+			words[w] = diffWords[int(r.ExpFloat64()*8)%len(diffWords)]
+		}
+		lines[i] = fmt.Sprintf("line%d %x %s", i, r.Uint64(), strings.Join(words, " "))
+	}
+
+	return lines
 }()
 
 // diffDoc returns document i of n: the span of its index picks the words that
@@ -96,7 +113,12 @@ func diffDoc(r *rand.Rand, i, n int) []byte {
 	} else {
 		fmt.Fprintf(&b, `,"code":"%d"`, r.Intn(60))
 	}
-	fmt.Fprintf(&b, `,"n":%d}`, r.Intn(50))
+	fmt.Fprintf(&b, `,"n":%d`, r.Intn(50))
+	// Lines go to documents at random, as a dictionary needs repeats among
+	// the values the writer samples.
+	h := uint64(i) * 0xff51afd7ed558ccd
+	h ^= h >> 33
+	fmt.Fprintf(&b, `,"line":%q}`, diffLines[h*0xc4ceb9fe1a85ec53>>33%uint64(len(diffLines))])
 
 	return []byte(b.String())
 }
@@ -115,8 +137,11 @@ func diffFilter(r *rand.Rand, d int) *exec.Expr {
 		return diffWords[r.Intn(len(diffWords))]
 	}
 	field := func() *exec.Expr {
-		if r.Intn(4) == 0 {
+		switch r.Intn(6) {
+		case 0:
 			return anyOf("note")
+		case 1:
+			return anyOf("line")
 		}
 
 		return anyOf("msg")
@@ -193,12 +218,12 @@ func diffFilter(r *rand.Rand, d int) *exec.Expr {
 
 // diffStore writes docs into a store by steps: a appends the next third of
 // them, s writes what is appended as a run of parts, and c merges the runs.
-func diffStore(t *testing.T, docs [][]byte, sortKey []string, steps string, dict bool) *colstore.Snapshot {
+func diffStore(t *testing.T, docs [][]byte, sortKey []string, steps string, dict bool, blockRows int) *colstore.Snapshot {
 	t.Helper()
 	s, err := colstore.OpenStore(t.TempDir(), colstore.StoreOptions{
 		SortKey:       sortKey,
 		TimeFields:    []string{"ts"},
-		BlockRows:     512,
+		BlockRows:     blockRows,
 		MergeFanIn:    -1,
 		FlushInterval: -1,
 		FlushLevel:    part.LevelFastest,
@@ -241,7 +266,7 @@ func diffStore(t *testing.T, docs [][]byte, sortKey []string, steps string, dict
 
 // The same documents give the reference evaluator's rows and counts as
 // flushed parts, merged parts and rows still in memory, each with and
-// without token filters.
+// without token filters, and with and without the lists of large blocks.
 func TestFiltersAgreeAcrossStoreStates(t *testing.T) {
 	r := rand.New(rand.NewSource(23))
 	const n = 6000
@@ -252,10 +277,12 @@ func TestFiltersAgreeAcrossStoreStates(t *testing.T) {
 	rows := referenceRows(t, docs, "ts")
 	// The first merge re-encodes the blocks it reads, written at the flush
 	// level; the second copies those of the merged part.
+	// Blocks of 4,096 rows give the text columns indexes of their words.
 	states := []struct {
 		name, steps string
 		sortKey     []string
 		dict        bool
+		blockRows   int
 	}{
 		{name: "in memory", steps: "aaa"},
 		{name: "flushed and in memory", steps: "asasa"},
@@ -263,18 +290,25 @@ func TestFiltersAgreeAcrossStoreStates(t *testing.T) {
 		{name: "merged and copied", steps: "asascasc"},
 		{name: "merged by kind", steps: "asasasc", sortKey: []string{"kind"}},
 		{name: "part dictionaries", steps: "asasasc", sortKey: []string{"kind"}, dict: true},
+		{name: "large blocks flushed", steps: "asasas", blockRows: 4096},
+		{name: "large blocks merged", steps: "asasasc", blockRows: 4096},
+		{name: "large blocks merged and copied", steps: "asascasc", blockRows: 4096},
 	}
 	filters := make([]*exec.Expr, 300)
 	for i := range filters {
 		filters[i] = diffFilter(r, 3)
 	}
 	for _, st := range states {
-		snap := diffStore(t, docs, st.sortKey, st.steps, st.dict)
+		snap := diffStore(t, docs, st.sortKey, st.steps, st.dict, cmp.Or(st.blockRows, 512))
 		t.Run(st.name, func(t *testing.T) {
 			var skipped int64
+			var used exec.Stats
 			for i, f := range filters {
 				count := &exec.Aggregate{Input: &exec.Scan{Filter: f}, Aggs: []exec.Agg{{Name: "count", Func: exec.Count}}}
-				skipped += check(t, snap, rows, count, false, 3).Stats.SkippedByToken
+				stats := check(t, snap, rows, count, false, 3).Stats
+				skipped += stats.SkippedByToken
+				used.WordsByList += stats.WordsByList
+				used.CountedByDirectory += stats.CountedByDirectory
 				switch i % 4 {
 				case 0:
 					ids := &exec.Project{Input: &exec.Scan{Filter: f}, Exprs: []exec.Named{named("ts", num("ts"))}}
@@ -300,7 +334,11 @@ func TestFiltersAgreeAcrossStoreStates(t *testing.T) {
 			if parts := len(snap.Parts()); (filtered == 0) != !strings.Contains(st.steps, "s") || (filtered == parts) == memory {
 				t.Errorf("%d of %d parts have token filters", filtered, parts)
 			}
-			t.Logf("%d of %d parts with token filters, %d blocks skipped by token", filtered, len(snap.Parts()), skipped)
+			if large := st.blockRows != 0; (used.WordsByList > 0) != large || (used.CountedByDirectory > 0) != large {
+				t.Errorf("%d words settled by lists, %d blocks counted by directory", used.WordsByList, used.CountedByDirectory)
+			}
+			t.Logf("%d of %d parts with token filters, %d blocks skipped by token, %d words by lists, %d counts by directory",
+				filtered, len(snap.Parts()), skipped, used.WordsByList, used.CountedByDirectory)
 		})
 	}
 }

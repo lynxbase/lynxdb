@@ -122,6 +122,7 @@ func (w *worker) filtersRuleOut(p *pred) bool {
 	w.probed[p.probe] = probeMay
 	if !may {
 		w.probed[p.probe] = probeNone
+		w.wordsByFilter++
 	}
 
 	return !may
@@ -204,6 +205,9 @@ func (w *worker) decide(p *pred) verdict {
 		case !ref.Const():
 			if w.filtersRuleOut(p) {
 				return none
+			}
+			if w.listedAll(p) {
+				return all
 			}
 
 			return some
@@ -649,7 +653,12 @@ func (w *worker) evalAnd(p *pred, depth int, have bool) (verdict, error) {
 		}
 		// Once the arguments before leave a few rows, the strings of those
 		// rows are searched one by one: cheaper than a pass over all of them.
-		if have && a.kind == predStr && a.op == OpMatch {
+		// A word that the block lists takes its list instead.
+		listed, err := w.isListed(a)
+		if err != nil {
+			return none, err
+		}
+		if have && a.kind == predStr && a.op == OpMatch && !listed {
 			used, err := w.matchSelected(a, acc, w.selectedShare(a))
 			if err != nil || used && len(acc.list) == 0 {
 				return none, err
@@ -816,6 +825,7 @@ func (w *worker) matchSelected(p *pred, s *selection, share int) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	w.wordsByText++
 	out := s.list[:0]
 	if c != nil {
 		for _, i := range s.list {
@@ -948,10 +958,19 @@ func (w *worker) passFirst(p *pred, g *wordPass) (int, bool) {
 	}
 	live, first := 0, -1
 	for _, i := range g.args {
-		if w.decide(p.args[i]) != none {
-			if live++; first < 0 {
-				first = i
+		if w.decide(p.args[i]) == none {
+			continue
+		}
+		// A listed word costs less from its list than in the pass.
+		if listed, err := w.isListed(p.args[i]); listed || err != nil {
+			if err != nil {
+				w.fault = err
 			}
+
+			return 0, false
+		}
+		if live++; first < 0 {
+			first = i
 		}
 	}
 
@@ -965,6 +984,7 @@ func (w *worker) evalWords(g *wordPass, depth int) (verdict, error) {
 	if err != nil || c == nil {
 		return none, err
 	}
+	w.wordsByText += int64(len(g.args))
 	switch c.Layout {
 	case vec.Const:
 		if g.words.Holds(c.DictValue(0), ^uint64(0)) == 0 {
@@ -976,7 +996,7 @@ func (w *worker) evalWords(g *wordPass, depth int) (verdict, error) {
 		n := c.DictLen()
 		w.idx = g.words.AppendHolders(w.idx[:0], c.Offsets[:n+1], c.Data)
 
-		return w.entryRows(c, w.idx, depth), nil
+		return w.entryRows(c, n, w.idx, depth), nil
 	}
 	s := &w.sels[depth]
 	s.list = g.words.AppendHolders(s.list[:0], c.Offsets[:c.Rows+1], c.Data)
@@ -991,10 +1011,9 @@ func (w *worker) evalWords(g *wordPass, depth int) (verdict, error) {
 	return some, nil
 }
 
-// entryRows selects the rows of c, a column with a dictionary, whose code
-// is among the ascending entries.
-func (w *worker) entryRows(c *vec.Column, entries []uint32, depth int) verdict {
-	n := c.DictLen()
+// entryRows selects the rows of c, a column with a dictionary of n entries,
+// whose code is among the ascending entries.
+func (w *worker) entryRows(c *vec.Column, n int, entries []uint32, depth int) verdict {
 	switch {
 	case len(entries) == 0:
 		return none
@@ -1098,12 +1117,18 @@ func (w *worker) evalStrEq(p *pred, depth int) (verdict, error) {
 }
 
 func (w *worker) evalStr(p *pred, depth int) (verdict, error) {
+	if v, ok, err := w.evalListed(p, depth); ok || err != nil {
+		return v, err
+	}
 	if d, ref := w.dictionary(p.path); d != nil {
 		return w.evalCodes(p, d, ref, depth)
 	}
 	c, err := w.column(p.path, vec.KindString)
 	if err != nil || c == nil {
 		return none, err
+	}
+	if p.op == OpMatch {
+		w.wordsByText++
 	}
 	switch c.Layout {
 	case vec.Const:

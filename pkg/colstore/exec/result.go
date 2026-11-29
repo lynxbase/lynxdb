@@ -46,6 +46,15 @@ type Stats struct {
 	// ruled the pattern out.
 	ColumnsSearched       int64
 	ColumnsSkippedByToken int64
+	// WordsByList, WordsByFilter and WordsByText count, for each word of
+	// the filter in each opened block, what settled it: the lists of the
+	// block's index of words, its token filters, or a search of its text.
+	// CountedByDirectory counts the blocks whose rows a count of one word
+	// took from the directory of such an index, without a list.
+	WordsByList        int64
+	WordsByFilter      int64
+	WordsByText        int64
+	CountedByDirectory int64
 	// BlocksMatched and RowsMatched count what passed the filter.
 	BlocksMatched int64
 	RowsMatched   int64
