@@ -1216,7 +1216,9 @@ func pickMerges(parts []*Handle, fanIn int, compact bool) [][]sortedRun {
 			end++
 		}
 		if compact {
-			if end-first > 1 {
+			// A flushed run alone in its partition is written again too: a
+			// merge builds the lists of its words.
+			if end-first > 1 || runs[first].tier == 0 {
 				sets = append(sets, runs[first:end])
 			}
 		} else {
@@ -1285,7 +1287,7 @@ func (s *Store) noteArrival(files []*PartFile) {
 
 // wholeDue returns the closed partitions among parts that are due to be
 // merged whole, each with the number of its runs: those of several runs of
-// which none holds seven eighths of the rows.
+// which none holds seven eighths of the rows, and those of one flushed run.
 func (s *Store) wholeDue(parts []*Handle) map[int64]int {
 	width := int64(s.opts.Partition)
 	if width <= 0 || s.opts.MergeFanIn < 2 {
@@ -1303,8 +1305,11 @@ func (s *Store) wholeDue(parts []*Handle) map[int64]int {
 		rows[h.Partition] += h.Rows
 		most[h.Run] += h.Rows
 	}
+	// A closed partition of one flushed run is merged whole too: a merge,
+	// of that run alone, builds the lists of its words.
 	for _, h := range parts {
-		if n, closed := runs[h.Partition]; closed && (n < 2 || most[h.Run]*8 >= rows[h.Partition]*7) {
+		n, closed := runs[h.Partition]
+		if closed && (n < 2 && h.Tier > 0 || n >= 2 && most[h.Run]*8 >= rows[h.Partition]*7) {
 			delete(runs, h.Partition)
 		}
 	}
