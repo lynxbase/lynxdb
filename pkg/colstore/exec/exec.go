@@ -454,8 +454,14 @@ func (x *execution) block(n int, p *part.Part, b *part.Block) error {
 	}
 	w.open(p, b)
 	// What the filter reads of the paths it looks words up in is asked for
-	// before it first reads their index.
-	b.Ahead(w.wants[:w.early])
+	// before it first reads their index. A plan that returns rows reads the
+	// columns of its rows in the few blocks it opens: they are asked for
+	// with the filter's, in the same requests where they lie near.
+	if q := x.q; q.agg == nil {
+		b.Ahead(w.wants)
+	} else {
+		b.Ahead(w.wants[:w.early])
+	}
 	q := x.q
 	cut, miss := x.cuts(p, b), missFilter
 	if cut && q.timeKeys != nil {
