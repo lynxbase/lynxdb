@@ -139,3 +139,163 @@ func (w *worker) directoryCount(p *pred) (int, bool, error) {
 
 	return x.Rows(i), true, nil
 }
+
+// columnWords returns the index of the words of the string column at the
+// path of p in the open block, nil when it has none or the lists may not
+// answer for it.
+func (w *worker) columnWords(p *pred) (*part.WordIndex, *part.ColumnRef, error) {
+	if p.kind != predStr || p.op != OpMatch || len(p.tokens) == 0 || w.shared != nil || w.x.scanText {
+		return nil, nil, nil
+	}
+	ref := w.ref(p.path, vec.KindString)
+	if ref == nil {
+		return nil, nil, nil
+	}
+	x, err := w.b.Words(ref)
+
+	return x, ref, err
+}
+
+// candidates sets w.cands to the values of the column of x that hold every
+// token of p that x lists, ascending, and reports false when it lists none.
+func (w *worker) candidates(p *pred, x *part.WordIndex) (bool, error) {
+	found := false
+	for _, h := range p.tokens {
+		i, ok := x.Find(h)
+		if !ok {
+			continue
+		}
+		var err error
+		if !found {
+			w.cands, err = x.AppendList(i, w.cands[:0])
+			found = true
+		} else {
+			w.other, err = x.AppendList(i, w.other[:0])
+			w.cands = intersectLists(w.cands, w.other)
+		}
+		if err != nil || len(w.cands) == 0 {
+			return found, err
+		}
+	}
+
+	return found, nil
+}
+
+// evalCandidates selects the rows that match p, a text match whose tokens
+// the open block lists some of, by testing only the values that hold them;
+// it reports false when it does not apply.
+func (w *worker) evalCandidates(p *pred, depth int) (verdict, bool, error) {
+	x, ref, err := w.columnWords(p)
+	if x == nil || err != nil {
+		return none, false, err
+	}
+	if ok, err := w.candidates(p, x); !ok || err != nil {
+		return none, false, err
+	}
+	w.decoded = true
+	w.wordsByText++
+	if len(w.cands) == 0 {
+		return none, true, nil
+	}
+	if err := w.testCandidates(p, ref, x.Entries()); err != nil {
+		return none, true, err
+	}
+	if !x.Entries() {
+		if len(w.cands) == 0 {
+			return none, true, nil
+		}
+		s := &w.sels[depth]
+		s.list, s.listed = append(s.list[:0], w.cands...), true
+
+		return some, true, nil
+	}
+	c, err := w.entryCodes(p.path)
+	if err != nil {
+		return none, true, err
+	}
+
+	return w.entryRows(c, x.Universe(), w.cands, depth), true, nil
+}
+
+// testCandidates keeps in w.cands the values of the column of ref, rows or
+// entries, that match p: from the decoded column when the block has it,
+// else from the pages that hold them.
+func (w *worker) testCandidates(p *pred, ref *part.ColumnRef, entries bool) error {
+	out := w.cands[:0]
+	if slot := p.path*kindSlots + int(vec.KindString) - 1; w.state[slot] == slotDecoded {
+		c := &w.cols[slot]
+		value := c.Bytes
+		if entries {
+			value = c.DictValue
+		}
+		for _, v := range w.cands {
+			if p.pat.Match(value(int(v))) {
+				out = append(out, v)
+			}
+		}
+		w.cands = out
+
+		return nil
+	}
+	read, pages, err := w.b.TextOf(ref, w.cands, &w.candText)
+	if err != nil {
+		return err
+	}
+	w.pagesRead += int64(read)
+	w.pagesSkipped += int64(pages - read)
+	t := &w.candText
+	for k, v := range w.cands {
+		if p.pat.Match(t.Data[t.Offsets[k]:t.Offsets[k+1]]) {
+			out = append(out, v)
+		}
+	}
+	w.cands = out
+
+	return nil
+}
+
+// narrowRows keeps in rows, ascending rows of the open block, those that
+// hold every token of p that the flat column of x lists, and reports
+// whether that settles p: a whole word that x lists.
+func (w *worker) narrowRows(p *pred, x *part.WordIndex, rows []uint32) ([]uint32, bool, error) {
+	if i, ok := x.Find(p.token); p.exact && ok {
+		var err error
+		w.other, err = x.AppendList(i, w.other[:0])
+
+		return intersectLists(rows, w.other), true, err
+	}
+	for _, h := range p.tokens {
+		i, ok := x.Find(h)
+		if !ok {
+			continue
+		}
+		var err error
+		if w.other, err = x.AppendList(i, w.other[:0]); err != nil {
+			return rows, false, err
+		}
+		if rows = intersectLists(rows, w.other); len(rows) == 0 {
+			break
+		}
+	}
+
+	return rows, false, nil
+}
+
+// intersectLists keeps in a, ascending, the values that b holds too.
+func intersectLists(a, b []uint32) []uint32 {
+	n, j := 0, 0
+	for _, v := range a {
+		for j < len(b) && b[j] < v {
+			j++
+		}
+		if j == len(b) {
+			break
+		}
+		if b[j] == v {
+			a[n] = v
+			n++
+		}
+	}
+
+	return a[:n]
+}

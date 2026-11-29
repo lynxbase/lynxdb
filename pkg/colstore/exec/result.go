@@ -55,6 +55,10 @@ type Stats struct {
 	WordsByFilter      int64
 	WordsByText        int64
 	CountedByDirectory int64
+	// TextPagesRead and TextPagesSkipped count the pages of text that the
+	// search of some values of a column decoded and those it left unread.
+	TextPagesRead    int64
+	TextPagesSkipped int64
 	// BlocksMatched and RowsMatched count what passed the filter.
 	BlocksMatched int64
 	RowsMatched   int64

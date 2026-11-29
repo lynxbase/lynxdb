@@ -113,6 +113,8 @@ type queryStats struct {
 	WordsByFilter               int64  `json:"words_by_filter"`
 	WordsByText                 int64  `json:"words_by_text"`
 	CountedByDirectory          int64  `json:"counted_by_directory"`
+	TextPagesRead               int64  `json:"text_pages_read"`
+	TextPagesSkipped            int64  `json:"text_pages_skipped"`
 	ColumnsFilteredByCode       int64  `json:"columns_filtered_by_code"`
 	ColumnsRuledOutByDictionary int64  `json:"columns_ruled_out_by_dictionary"`
 	AggregatedByCode            int64  `json:"aggregated_by_code"`
@@ -177,7 +179,7 @@ func WithStats(st exec.Stats) MetaOpt {
 			TimeMissedKeys: st.TimeMissedKeys, TimeMissedNulls: st.TimeMissedNulls,
 			ColumnsSearched: st.ColumnsSearched, ColumnsSkippedByToken: st.ColumnsSkippedByToken,
 			WordsByList: st.WordsByList, WordsByFilter: st.WordsByFilter, WordsByText: st.WordsByText,
-			CountedByDirectory:    st.CountedByDirectory,
+			CountedByDirectory: st.CountedByDirectory, TextPagesRead: st.TextPagesRead, TextPagesSkipped: st.TextPagesSkipped,
 			ColumnsFilteredByCode: st.ColumnsFilteredByCode, ColumnsRuledOutByDictionary: st.ColumnsRuledOutByDictionary,
 			AggregatedByCode: st.AggregatedByCode,
 			BlocksMatched:    st.BlocksMatched, RowsMatched: st.RowsMatched, HeldBytes: st.HeldBytes,

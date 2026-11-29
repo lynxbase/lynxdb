@@ -41,6 +41,10 @@ type scratch struct {
 	// entryColsOK marks them.
 	entryCols   []vec.Column
 	entryColsOK []bool
+	// cands and other hold the values that the lists of a match leave to
+	// it, and candText their text.
+	cands, other []uint32
+	candText     vec.Column
 	// ahead holds the path ids in the open part of the paths that the
 	// filter reads, first, and of the others; filtered counts the first.
 	ahead    []uint32
@@ -140,6 +144,9 @@ type worker struct {
 	// filter that a block's lists, its token filters or its text settled,
 	// and byDirectory the blocks whose rows a count took from a directory.
 	wordsByList, wordsByFilter, wordsByText, byDirectory int64
+	// pagesRead and pagesSkipped count the pages of text that a search of
+	// some rows of a column decoded and those it left.
+	pagesRead, pagesSkipped int64
 	// judged holds what the predicates of the query give for the strings of
 	// the part dictionaries that the worker met; judgedColumns counts the
 	// columns of blocks that it filtered by their codes, and ruledOut those
@@ -291,6 +298,8 @@ func (w *worker) held() int {
 	for i := range w.ints {
 		n += 8*used(w.ints[i]) + used(w.valids[i])
 	}
+
+	n += 4*cap(w.cands) + 4*cap(w.other) + w.candText.Retained()
 
 	return n + used(w.table) + 4*used(w.idx) + w.anyCol.Retained() + 4*cap(w.idx2) + 8*cap(w.anyMay) + 4*cap(w.anyRows) + w.scratch.agg.held() + w.row.held()
 }

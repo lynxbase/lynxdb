@@ -355,6 +355,8 @@ func Run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options) 
 		res.Stats.WordsByFilter += w.wordsByFilter
 		res.Stats.WordsByText += w.wordsByText
 		res.Stats.CountedByDirectory += w.byDirectory
+		res.Stats.TextPagesRead += w.pagesRead
+		res.Stats.TextPagesSkipped += w.pagesSkipped
 		res.Stats.BlocksMatched += w.blocks
 		res.Stats.RowsMatched += w.matched
 		res.Stats.AggregatedByCode += w.agg.coded.blocks

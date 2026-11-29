@@ -309,6 +309,7 @@ func TestFiltersAgreeAcrossStoreStates(t *testing.T) {
 				skipped += stats.SkippedByToken
 				used.WordsByList += stats.WordsByList
 				used.CountedByDirectory += stats.CountedByDirectory
+				used.TextPagesRead += stats.TextPagesRead
 				switch i % 4 {
 				case 0:
 					ids := &exec.Project{Input: &exec.Scan{Filter: f}, Exprs: []exec.Named{named("ts", num("ts"))}}
@@ -334,11 +335,13 @@ func TestFiltersAgreeAcrossStoreStates(t *testing.T) {
 			if parts := len(snap.Parts()); (filtered == 0) != !strings.Contains(st.steps, "s") || (filtered == parts) == memory {
 				t.Errorf("%d of %d parts have token filters", filtered, parts)
 			}
-			if large := st.blockRows != 0; (used.WordsByList > 0) != large || (used.CountedByDirectory > 0) != large {
-				t.Errorf("%d words settled by lists, %d blocks counted by directory", used.WordsByList, used.CountedByDirectory)
+			if large := st.blockRows != 0; (used.WordsByList > 0) != large || (used.CountedByDirectory > 0) != large ||
+				(used.TextPagesRead > 0) != large {
+				t.Errorf("%d words settled by lists, %d blocks counted by directory, %d pages read for some values",
+					used.WordsByList, used.CountedByDirectory, used.TextPagesRead)
 			}
-			t.Logf("%d of %d parts with token filters, %d blocks skipped by token, %d words by lists, %d counts by directory",
-				filtered, len(snap.Parts()), skipped, used.WordsByList, used.CountedByDirectory)
+			t.Logf("%d of %d parts with token filters, %d blocks skipped by token, %d words by lists, %d counts by directory, %d pages read for some values",
+				filtered, len(snap.Parts()), skipped, used.WordsByList, used.CountedByDirectory, used.TextPagesRead)
 		})
 	}
 }

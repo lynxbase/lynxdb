@@ -809,6 +809,33 @@ func (w *worker) matchSelected(p *pred, s *selection, share int) (bool, error) {
 	if d, _ := w.dictionary(p.path); d != nil {
 		return false, nil
 	}
+	// The lists narrow the rows, and the pages that hold the rest are
+	// all the text the rows need.
+	if x, ref, err := w.columnWords(p); err != nil {
+		return false, err
+	} else if x != nil && !x.Entries() {
+		rows, settled, err := w.narrowRows(p, x, s.list)
+		if s.list = rows; err != nil || settled || len(rows) == 0 {
+			return true, err
+		}
+		if slot := p.path*kindSlots + int(vec.KindString) - 1; w.state[slot] != slotDecoded {
+			valid, err := w.presence(p.path, vec.KindString)
+			if err != nil {
+				return false, err
+			}
+			if valid != nil {
+				s.list = vec.IndexesAndBitmap(s.list, valid)
+			}
+			w.cands = append(w.cands[:0], s.list...)
+			w.wordsByText++
+			if err := w.testCandidates(p, ref, false); err != nil {
+				return false, err
+			}
+			s.list = append(s.list[:0], w.cands...)
+
+			return true, nil
+		}
+	}
 	if w.x.first != nil && w.shared == nil && len(p.tokens) > 0 && !w.x.scanText {
 		if ref := w.ref(p.path, vec.KindString); ref != nil {
 			rows, err := w.b.FilterTokenRows(ref, p.tokens, s.list)
@@ -1118,6 +1145,9 @@ func (w *worker) evalStrEq(p *pred, depth int) (verdict, error) {
 
 func (w *worker) evalStr(p *pred, depth int) (verdict, error) {
 	if v, ok, err := w.evalListed(p, depth); ok || err != nil {
+		return v, err
+	}
+	if v, ok, err := w.evalCandidates(p, depth); ok || err != nil {
 		return v, err
 	}
 	if d, ref := w.dictionary(p.path); d != nil {
