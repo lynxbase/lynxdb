@@ -355,6 +355,18 @@ func (p Pattern) tokens() [][]byte {
 	if p.startInToken && !p.wordStart && len(tokens) > 0 {
 		tokens = tokens[1:]
 	}
+	// Bytes at an end of the needle that are a piece of a rune may join
+	// the bytes of the text beside it into a letter, which lengthens the
+	// token next to them there.
+	if n := pieceBefore(p.needle); n > 0 && len(tokens) > 0 && cap(p.needle)-cap(tokens[0]) == n {
+		tokens = tokens[1:]
+	}
+	if n := pieceAfter(p.needle); n > 0 && len(tokens) > 0 {
+		last := tokens[len(tokens)-1]
+		if cap(p.needle)-cap(last)+len(last) == len(p.needle)-n {
+			tokens = tokens[:len(tokens)-1]
+		}
+	}
 	if p.fold && p.foldMask == nil {
 		// A needle with a letter outside ASCII matches lowered text, in
 		// which U+0130 and U+212A are an i and a k; a token of the text
@@ -366,6 +378,35 @@ func (p Pattern) tokens() [][]byte {
 	}
 
 	return tokens
+}
+
+// pieceBefore returns the continuation bytes that b starts with, the end of
+// a rune whose start would lie before b.
+func pieceBefore(b []byte) int {
+	n := 0
+	for n < len(b) && n < utf8.UTFMax-1 && b[n]&0xC0 == 0x80 {
+		n++
+	}
+
+	return n
+}
+
+// pieceAfter returns the bytes that b ends with that start a rune and do not
+// finish it.
+func pieceAfter(b []byte) int {
+	for k := 1; k < utf8.UTFMax && k <= len(b); k++ {
+		c := b[len(b)-k]
+		if c&0xC0 == 0x80 {
+			continue
+		}
+		if c >= 0xC2 && c <= 0xF4 && !utf8.FullRune(b[len(b)-k:]) {
+			return k
+		}
+
+		return 0
+	}
+
+	return 0
 }
 
 func isASCII(b []byte) bool {
