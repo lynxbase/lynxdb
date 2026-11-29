@@ -354,6 +354,7 @@ func (w *Writer) Reset(out io.Writer, opts Options) {
 	w.dry = false
 	clear(w.tried)
 	clear(w.trials)
+	w.ix.scales = w.ix.scales[:0]
 	w.paths, w.noWords = w.paths[:0], w.noWords[:0]
 	clear(w.ids)
 	w.index, w.dirs, w.keys, w.lastKey, w.keyStats = w.index[:0], w.dirs[:0], w.keys[:0], w.lastKey[:0], w.keyStats[:0]

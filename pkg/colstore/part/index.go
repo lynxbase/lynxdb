@@ -71,10 +71,8 @@ type indexColumn struct {
 
 // indexToken is one word of an indexed column while its index is built.
 type indexToken struct {
-	hash  uint64
-	at, n uint32
-	// last is one more than the last value counted for the token.
-	last       uint32
+	hash       uint64
+	at, n      uint32
 	rows       uint32
 	form, size uint16
 	// enc is one more than where its list lies in the encoded lists of the
@@ -99,6 +97,13 @@ type indexBuffers struct {
 	postings            []uint32
 	rowIDs              []uint32
 	lists               []byte
+	// scales holds, by path, the ratio of the stored bytes of the lists of
+	// its last block to their prices, lists over rows then over groups,
+	// where a budget search of the next block starts.
+	scales [][2]float32
+	// last, values and rowsOf hold per token of a column the last value
+	// that holds it, the values that do and, for a dictionary, their rows.
+	last, values, rowsOf []uint32
 	// encoded holds the lists of the words of a column, each encoded once
 	// as a try of the budget first takes it.
 	encoded []byte
@@ -225,7 +230,7 @@ func (w *Writer) resetIndexes() {
 // at most budget bytes, or nil when no word gets a list.
 func (w *Writer) columnIndex(c *indexColumn, budget int) []byte {
 	ix := &w.ix
-	w.invert(c)
+	w.countTokens(c)
 	universe := c.values
 	if !c.dict {
 		universe = w.blockRows
@@ -233,6 +238,7 @@ func (w *Writer) columnIndex(c *indexColumn, budget int) []byte {
 	// The words, most rows first, priced: those that can fit, as a word
 	// takes at least its entry in the directory.
 	least := w.leastRows(budget / indexWord)
+	w.gatherPostings(c, least)
 	order := ix.order[:0]
 	ix.encoded = ix.encoded[:0]
 	for i := range ix.tokens {
@@ -252,30 +258,41 @@ func (w *Writer) columnIndex(c *indexColumn, budget int) []byte {
 	// the ratio the last encoding measured; between the most words that
 	// fit and the fewest that do not, groups of equal rows are tried by
 	// halves.
-	kept := w.searchLists(budget, 0, 1, &ix.tail, func(keep int) ([]byte, int, bool) {
+	path := int(w.ents[c.ent].pathID)
+	for len(ix.scales) <= path {
+		ix.scales = append(ix.scales, [2]float32{1, 1})
+	}
+	kept, scale := w.searchLists(budget, 0, float64(ix.scales[path][0]), &ix.tail, func(keep int) ([]byte, int, bool) {
 		index, lists, _ := w.encodeIndex(c, ix.order[:keep], universe)
 
 		return index, lists, true
 	})
+	if kept > 0 {
+		ix.scales[path][0] = float32(scale)
+	}
 	out := ix.tail[:0]
 	if kept > 0 {
 		out = ix.tail
 	}
 	// Lists over groups of rows take the place of lists over rows where
-	// they list more words in the budget, or as many in fewer bytes.
+	// they list more words in the budget, or as many in fewer bytes; with
+	// more groups than a quarter of the values they never measured to.
 	if c.dict || kept == 0 {
 		return out
 	}
-	index, lists, ok := w.encodeGroups(c, ix.order[:kept], w.mostGroups(len(out)))
+	index, lists, ok := w.encodeGroups(c, ix.order[:kept], min(w.mostGroups(len(out)), c.values/4+1))
 	if !ok || len(index) > len(out) {
 		return out
 	}
 	g := &ix.groups
 	g.tail = append(g.tail[:0], index...)
-	most := w.mostGroups(budget)
-	more := w.searchLists(budget, kept, float64(lists)/float64(w.priced(kept)), &g.tail, func(keep int) ([]byte, int, bool) {
+	most := min(w.mostGroups(budget), c.values/4+1)
+	more, scale := w.searchLists(budget, kept, float64(lists)/float64(w.priced(kept)), &g.tail, func(keep int) ([]byte, int, bool) {
 		return w.encodeGroups(c, ix.order[:keep], most)
 	})
+	if more > 0 {
+		ix.scales[path][1] = float32(scale)
+	}
 	if more == 0 {
 		more = kept
 	}
@@ -290,9 +307,10 @@ func (w *Writer) columnIndex(c *indexColumn, budget int) []byte {
 // index that encode makes fits budget, and keeps that index in out; it
 // returns 0 and keeps out when no more fit. scale is the ratio of the bytes
 // of their lists to their prices that it starts from. encode reports false
-// for an index that cannot fit.
-func (w *Writer) searchLists(budget, lo int, scale float64, out *[]byte, encode func(keep int) ([]byte, int, bool)) int {
-	hi, kept := len(w.ix.order)+1, 0
+// for an index that cannot fit. It returns too the ratio that the index it
+// kept measured.
+func (w *Writer) searchLists(budget, lo int, scale float64, out *[]byte, encode func(keep int) ([]byte, int, bool)) (int, float64) {
+	hi, kept, keptScale := len(w.ix.order)+1, 0, scale
 	for range indexTries {
 		keep := w.fitting(budget, scale)
 		if keep <= lo || keep >= hi {
@@ -310,14 +328,14 @@ func (w *Writer) searchLists(budget, lo int, scale float64, out *[]byte, encode 
 
 			continue
 		}
-		lo, kept, *out = keep, keep, append((*out)[:0], index...)
+		lo, kept, keptScale, *out = keep, keep, scale, append((*out)[:0], index...)
 		// A try within a thirty-second of the budget is as good as any.
 		if budget-len(index) < budget/32 {
 			break
 		}
 	}
 
-	return kept
+	return kept, keptScale
 }
 
 // leastRows returns the fewest rows of a word among the most words of a
@@ -446,48 +464,69 @@ func (w *Writer) encodeIndex(c *indexColumn, order []int32, universe int) (index
 	return w.appendWordDirectory(section, byHash, nil, nil, universe, 0), len(section), len(data)
 }
 
-// invert gathers the pairs of column c by token: ix.tokens gets each
-// distinct token with its rows, and ix.postings the values or entries of
-// each, ascending and without repeats, from the token's at on.
-func (w *Writer) invert(c *indexColumn) {
+// countTokens sets ix.tokens to the distinct tokens of column c, each with
+// the rows that hold it, and ix.values to the values or entries of each.
+func (w *Writer) countTokens(c *indexColumn) {
 	ix := &w.ix
 	toks, ids := ix.pairTokens[c.from:c.to], ix.pairIDs[c.from:c.to]
 	keys := ix.keyHashes[c.keysFrom:c.keysTo]
-	tokens := grow(ix.tokens, len(keys))
-	for i, h := range keys {
-		tokens[i] = indexToken{hash: h}
+	last, values := grow(ix.last, len(keys)), grow(ix.values, len(keys))
+	clear(last)
+	clear(values)
+	rows := values
+	if c.dict {
+		rows = grow(ix.rowsOf, len(keys))
+		clear(rows)
+		ix.rowsOf = rows
 	}
 	// The pairs of a value come together, in the order of the values: a
 	// token twice in one value repeats its last one.
 	for k, t := range toks {
-		if tk := &tokens[t]; tk.last != ids[k]+1 {
-			tk.n, tk.last = tk.n+1, ids[k]+1
+		if last[t] == ids[k]+1 {
+			continue
+		}
+		last[t] = ids[k] + 1
+		values[t]++
+		if c.dict {
+			rows[t] += c.entryRows[ids[k]]
 		}
 	}
+	tokens := grow(ix.tokens, len(keys))
+	for i, h := range keys {
+		tokens[i] = indexToken{hash: h, rows: rows[i]}
+	}
+	ix.tokens, ix.last, ix.values = tokens, last, values
+}
+
+// gatherPostings sets ix.postings to the values or entries of each token of
+// column c that at least least rows hold, ascending, from the token's at on.
+func (w *Writer) gatherPostings(c *indexColumn, least uint32) {
+	ix := &w.ix
+	toks, ids := ix.pairTokens[c.from:c.to], ix.pairIDs[c.from:c.to]
+	tokens, last, next := ix.tokens, ix.last, ix.values
+	const skip = ^uint32(0)
 	at := uint32(0)
 	for i := range tokens {
-		tokens[i].at, at = at, at+tokens[i].n
-		tokens[i].n, tokens[i].last = 0, 0
-	}
-	postings := grow(ix.postings, int(at))
-	for k, t := range toks {
-		if tk := &tokens[t]; tk.last != ids[k]+1 {
-			postings[tk.at+tk.n] = ids[k]
-			tk.n, tk.last = tk.n+1, ids[k]+1
-		}
-	}
-	for i := range tokens {
 		t := &tokens[i]
-		if !c.dict {
-			t.rows = t.n
+		if t.rows < least {
+			next[i] = skip
 
 			continue
 		}
-		for _, e := range postings[t.at : t.at+t.n] {
-			t.rows += c.entryRows[e]
-		}
+		t.at, t.n = at, next[i]
+		at, next[i] = at+next[i], at
 	}
-	ix.tokens, ix.postings = tokens, postings
+	clear(last)
+	postings := grow(ix.postings, int(at))
+	for k, t := range toks {
+		if next[t] == skip || last[t] == ids[k]+1 {
+			continue
+		}
+		last[t] = ids[k] + 1
+		postings[next[t]] = ids[k]
+		next[t]++
+	}
+	ix.postings = postings
 }
 
 // listIDs returns the values that the list of t holds: its entries in a
