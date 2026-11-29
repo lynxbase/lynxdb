@@ -355,8 +355,8 @@ func (b *Block) TextOf(ref *ColumnRef, ids []uint32, dst *vec.Column) (read, pag
 	}
 	d.vals = vals
 	// The pages that hold them are asked for together before the first is
-	// read.
-	if b.part.readAhead != nil {
+	// read, unless the whole chunk was.
+	if b.part.readAhead != nil && b.part.advised[ref.slot>>6].Load()&(1<<(ref.slot&63)) == 0 {
 		spans, first, k := b.spans[:0], 0, 0
 		at := uint32(cap(b.data) - cap(t.body))
 		for pg, n := range t.values {
@@ -440,23 +440,34 @@ func bitsBetween(b vec.Bitmap, lo, hi int) int {
 }
 
 // indexSpans appends to spans, once until the pages of the part are let go
-// of, what the lists of the column of ref answer from in one range: its
-// index and, for a dictionary, the codes before it and the front of the
-// chunk.
+// of, the index of the words of the column of ref.
 func (b *Block) indexSpans(spans [][2]uint32, ref *ColumnRef) [][2]uint32 {
-	p := b.part
-	word, bit := soundBit(p.advisedIndex, ref.slot)
-	if word.Load()&bit != 0 || p.advised[ref.slot>>6].Load()&bit != 0 {
+	word, bit := soundBit(b.part.advisedIndex, ref.slot)
+	if word.Load()&bit != 0 {
 		return spans
 	}
 	word.Or(bit)
-	from := ref.off + ref.length
-	if ref.enc == encDict {
-		from = ref.off + ref.head
+
+	return append(spans, [2]uint32{ref.off + ref.length, ref.off + ref.length + ref.index})
+}
+
+// codesSpans appends to spans, once, what maps the entries of the
+// dictionary column of ref to rows: its codes, which end where its index
+// begins, and the front of the chunk where it holds which rows have a value.
+func (b *Block) codesSpans(spans [][2]uint32, ref *ColumnRef) [][2]uint32 {
+	if ref.enc != encDict {
+		return spans
+	}
+	if ref.flags&flagSparse != 0 {
 		spans = b.frontSpans(spans, ref)
 	}
+	word, bit := soundBit(b.part.advisedCodes, ref.slot)
+	if word.Load()&bit != 0 || b.part.advised[ref.slot>>6].Load()&bit != 0 {
+		return spans
+	}
+	word.Or(bit)
 
-	return append(spans, [2]uint32{from, ref.off + ref.length + ref.index})
+	return append(spans, [2]uint32{ref.off + ref.head, ref.off + ref.length})
 }
 
 // frontSpans appends to spans, once, the front of the chunk of ref.
@@ -488,11 +499,21 @@ func (b *Block) advise(spans [][2]uint32) {
 	}
 }
 
-// aheadIndex asks for what the lists of the column of ref answer from,
-// before it is first read.
+// aheadIndex asks for the index of the words of the column of ref, before
+// it is first read.
 func (b *Block) aheadIndex(ref *ColumnRef) {
 	if b.part.readAhead != nil {
 		b.spans = b.indexSpans(b.spans[:0], ref)
+		b.advise(b.spans)
+	}
+}
+
+// aheadCodes asks for the codes of the dictionary column of ref, with the
+// front of its chunk when that holds which rows have a value, before they
+// are first read.
+func (b *Block) aheadCodes(ref *ColumnRef) {
+	if b.part.readAhead != nil {
+		b.spans = b.codesSpans(b.spans[:0], ref)
 		b.advise(b.spans)
 	}
 }

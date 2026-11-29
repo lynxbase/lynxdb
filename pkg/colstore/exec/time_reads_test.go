@@ -28,9 +28,9 @@ func askedOf(t testing.TB, snap *colstore.Snapshot) *asked {
 	a := &asked{ranges: map[*part.Part][][2]int{}, starts: map[*part.Part][]int{}}
 	for _, h := range snap.Parts() {
 		p := h.Part
-		ids := make([]uint32, len(p.Paths()))
+		ids := make([]part.Want, len(p.Paths()))
 		for i := range ids {
-			ids[i] = uint32(i)
+			ids[i] = part.Want{ID: uint32(i)}
 		}
 		var b part.Block
 		for i := 0; i < p.NumBlocks(); i++ {

@@ -2,9 +2,11 @@ package exec_test
 
 import (
 	"context"
+	"maps"
 	"math/rand"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore/exec"
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
@@ -66,4 +68,40 @@ func TestListedBlocksAskForTheirIndexAlone(t *testing.T) {
 		t.Errorf("asked for %d bytes for listed words and %d for a prefix, of %d bytes of text", listed, searched, text)
 	}
 	t.Logf("asked for %d bytes for listed words and %d for a prefix, of %d bytes of text", listed, searched, text)
+}
+
+// A plan asks for what it reads of the paths of its filter: the counts of a
+// word that it counts the rows of, the lists of words it combines, the
+// values of a path it tests otherwise, and both of a word's path whose
+// values it returns.
+func TestPlansAskForWhatTheyRead(t *testing.T) {
+	r := rand.New(rand.NewSource(29))
+	docs := make([][]byte, 4096)
+	for i := range docs {
+		docs[i] = diffDoc(r, i, len(docs))
+	}
+	snap := diffStore(t, docs, nil, "a", false, 4096)
+	for _, c := range []struct {
+		text string
+		want map[string]part.Use
+	}{
+		{`source=x | where match(msg, 'error') | stats count()`, map[string]part.Use{"msg": part.UseCounts}},
+		{`source=x | where match(msg, 'error') AND kind = 'k1' | stats count()`, map[string]part.Use{"msg": part.UseCounts, "kind": part.UseValues}},
+		{`source=x | where match(msg, 'error failed', operator='AND') | stats count()`, map[string]part.Use{"msg": part.UseLists}},
+		{`source=x | where match(msg, 'error') | stats count() by kind`, map[string]part.Use{"msg": part.UseLists}},
+		{`source=x | where match_phrase_prefix(msg, 'erro') | stats count()`, map[string]part.Use{"msg": part.UseValues}},
+		{`source=x | where match(msg, 'error') | fields msg`, map[string]part.Use{"msg": part.UseBoth}},
+	} {
+		plan, err := pplPlan(c.text, time.Time{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := exec.FilterUses(snap, plan)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !maps.Equal(got, c.want) {
+			t.Errorf("%s: uses %v, want %v", c.text, got, c.want)
+		}
+	}
 }

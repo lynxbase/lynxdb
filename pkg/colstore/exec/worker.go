@@ -45,13 +45,15 @@ type scratch struct {
 	// it, and candText their text.
 	cands, other []uint32
 	candText     vec.Column
-	// ahead holds the path ids in the open part of the paths that the
-	// filter reads, first, and of the others; filtered counts the first.
-	ahead    []uint32
-	filtered int
-	refs     []*part.ColumnRef
-	state    []uint8
-	cols     []vec.Column
+	// wants says what the plan reads of the paths of the open part: first
+	// of the filter's paths that a block asks for as it opens (query.use),
+	// up to early; then of the filter's other paths, up to filtered; then
+	// of the paths of the rest of the plan.
+	wants           []part.Want
+	early, filtered int
+	refs            []*part.ColumnRef
+	state           []uint8
+	cols            []vec.Column
 	// used marks the columns that the query decoded.
 	used []bool
 	// seen holds, per column slot, which rows of the open block hold a value
@@ -312,16 +314,10 @@ func (w *worker) open(p *part.Part, b *part.Block) {
 		if w.x.condition != "" && w.q.byTime < 0 && (len(w.q.opts.ColumnTokens) != 0 || len(w.q.opts.Either) != 0) {
 			w.pageMisses = p.Misses(w.x.condition)
 		}
-		w.ahead, w.filtered = w.ahead[:0], 0
 		for i, name := range w.q.paths {
 			w.pathID[i], w.pathOK[i] = p.PathID(name)
-			if w.pathOK[i] {
-				w.ahead = append(w.ahead, w.pathID[i])
-				if i < w.q.filtered {
-					w.filtered++
-				}
-			}
 		}
+		w.wants = w.wantedAhead(w.wants[:0])
 	}
 	if w.x.ords != nil {
 		w.place = int64(w.x.ords[p])<<44 | int64(b.Index())<<16
@@ -449,6 +445,74 @@ func (w *worker) presence(path int, kind vec.Kind) (vec.Bitmap, error) {
 	}
 
 	return w.seen[s].Valid, nil
+}
+
+// wantedAhead appends to wants what the plan reads of the paths of the open
+// part, in the order of worker.wants, and sets early and filtered.
+func (w *worker) wantedAhead(wants []part.Want) []part.Want {
+	q := w.q
+	for pass := range 2 {
+		for i := range q.filtered {
+			if use, early := q.use(i, w.x.scanText); w.pathOK[i] && early == (pass == 0) {
+				wants = append(wants, part.Want{ID: w.pathID[i], Use: use})
+			}
+		}
+		if pass == 0 {
+			w.early = len(wants)
+		}
+	}
+	w.filtered = len(wants)
+	for i := q.filtered; i < len(q.paths); i++ {
+		if w.pathOK[i] {
+			wants = append(wants, part.Want{ID: w.pathID[i]})
+		}
+	}
+
+	return wants
+}
+
+// use returns what the plan reads of the path numbered i, and whether a
+// block asks for that as it opens: of a path that the filter looks up words
+// in, before the filter reads its index, and of every path of the filter of
+// a plan that returns rows, which reads them in the few blocks it opens.
+// The other paths of the filter are asked for once it may need them.
+func (q *query) use(i int, scanText bool) (part.Use, bool) {
+	switch {
+	case i >= q.filtered:
+		return part.UseValues, false
+	case !q.words[i] || scanText:
+		return part.UseValues, q.agg == nil
+	case q.values[i]:
+		return part.UseBoth, true
+	case countsWords(q):
+		return part.UseCounts, true
+	}
+
+	return part.UseLists, true
+}
+
+// countsWords reports whether a count of rows of q may take its number from
+// the directory of an index of words: whether it counts the rows of one
+// whole word, alone or with conditions that may hold for every row of a
+// block.
+func countsWords(q *query) bool {
+	if q.agg == nil || !q.agg.rowsOnly || len(q.agg.keys) != 0 || q.filter == nil {
+		return false
+	}
+	p := q.filter
+	if p.kind == predAnd {
+		p = nil
+		for _, a := range q.filter.args {
+			if a.kind == predStr && a.exact {
+				if p != nil {
+					return false
+				}
+				p = a
+			}
+		}
+	}
+
+	return p != nil && p.kind == predStr && p.exact
 }
 
 // has reports whether a row of the open block holds a value of kind at path.

@@ -57,10 +57,10 @@ type Part struct {
 	// without its codes, or the posting lists of a flat text column.
 	sound, soundHead     []atomic.Uint64
 	advised, advisedHead []atomic.Uint64
-	// advisedIndex and advisedFront mark the columns whose index, with the
-	// codes of a dictionary, and whose front were asked for apart from
-	// their text.
-	advisedIndex, advisedFront []atomic.Uint64
+	// advisedIndex, advisedCodes and advisedFront mark the columns whose
+	// index, whose codes of a dictionary and whose front were asked for
+	// apart from their text.
+	advisedIndex, advisedCodes, advisedFront []atomic.Uint64
 	// soundFront and soundCodes mark the fronts of paged chunks and the
 	// codes of dictionaries checked on their own, and soundIndex and
 	// soundLists the directories and lists of the indexes of words.
@@ -269,6 +269,7 @@ func Open(data []byte) (*Part, error) {
 	p.advised = make([]atomic.Uint64, len(p.sound))
 	p.advisedHead = make([]atomic.Uint64, len(p.sound))
 	p.advisedIndex = make([]atomic.Uint64, len(p.sound))
+	p.advisedCodes = make([]atomic.Uint64, len(p.sound))
 	p.advisedFront = make([]atomic.Uint64, len(p.sound))
 	p.groups = make([]filterGroup, nGroups)
 	for g, end := 0, uint64(headerSize); g < len(p.groups); g++ {
@@ -992,6 +993,7 @@ func (p *Part) ForgetReadAhead() {
 		p.advised[i].Store(0)
 		p.advisedHead[i].Store(0)
 		p.advisedIndex[i].Store(0)
+		p.advisedCodes[i].Store(0)
 		p.advisedFront[i].Store(0)
 	}
 	for _, d := range p.dicts {
@@ -1101,27 +1103,53 @@ func (b *Block) ahead(ref *ColumnRef) {
 // thousand requests a second reads about this much in the time of one.
 const aheadGap = 32 << 10
 
-// Ahead asks for the chunks of every column at the path ids that were not
-// asked for yet, in one request for each run of chunks that lie less than
-// aheadGap apart, whatever their size.
-func (b *Block) Ahead(ids []uint32) {
+// Use is what a query reads of a column, which Ahead asks for.
+type Use uint8
+
+const (
+	// UseValues reads the values of the column.
+	UseValues Use = iota
+	// UseLists reads the lists of the words of an indexed column, with the
+	// codes of a dictionary that map its entries to rows, and the values of
+	// a column without an index.
+	UseLists
+	// UseCounts reads the numbers of rows of the words of an indexed
+	// column, which its directory holds, and the values of a column without
+	// an index.
+	UseCounts
+	// UseBoth reads the values and the lists of the words.
+	UseBoth
+)
+
+// Want names the columns at a path id and what a query reads of them.
+type Want struct {
+	ID  uint32
+	Use Use
+}
+
+// Ahead asks for what wants reads of the columns at their path ids that
+// was not asked for yet, in one request for each run of ranges that lie
+// less than aheadGap apart, whatever their size.
+func (b *Block) Ahead(wants []Want) {
 	p := b.part
 	if p.readAhead == nil {
 		return
 	}
 	b.spans = b.spans[:0]
-	for _, id := range ids {
-		for i := b.seek(uint64(id) << 8); i < len(b.cols) && b.dirKey(i)>>8 == uint64(id); i++ {
+	for _, want := range wants {
+		for i := b.seek(uint64(want.ID) << 8); i < len(b.cols) && b.dirKey(i)>>8 == uint64(want.ID); i++ {
 			ref := b.col(i)
 			if ref.bad || ref.length == 0 {
 				continue
 			}
-			// A column with an index answers its words from it: its text is
-			// asked for when it is read.
-			if ref.index > 0 {
+			if ref.index > 0 && want.Use != UseValues {
 				b.spans = b.indexSpans(b.spans, ref)
-
-				continue
+				if want.Use == UseLists {
+					b.spans = b.codesSpans(b.spans, ref)
+				}
+				if want.Use != UseBoth {
+					continue
+				}
 			}
 			word, bit := &p.advised[ref.slot>>6], uint64(1)<<(ref.slot&63)
 			if word.Load()&bit != 0 {
@@ -1436,7 +1464,9 @@ func (b *Block) DecodePresence(ref *ColumnRef, dst *vec.Column) error {
 // are paged, and with which rows hold a value, without reading the entries:
 // dst gets Layout Dict and its codes, and no Data or Offsets. It returns the
 // number of entries, and reports false, leaving dst as it was, for a column
-// held otherwise.
+// held otherwise. A column that every row holds and that has an index of
+// its words takes the number of entries from the index, whose lists range
+// over them, and reads nothing before its codes.
 func (b *Block) DecodeCodes(ref *ColumnRef, dst *vec.Column) (int, bool, error) {
 	if ref.bad {
 		return 0, false, ErrCorrupt
@@ -1444,22 +1474,38 @@ func (b *Block) DecodeCodes(ref *ColumnRef, dst *vec.Column) (int, bool, error) 
 	if ref.enc != encDict || ref.flags&flagPaged == 0 {
 		return 0, false, nil
 	}
-	b.aheadIndex(ref)
+	b.aheadCodes(ref)
 	chunk := b.data[ref.off : ref.off+ref.length]
-	if !b.checkedFront(ref, chunk) || !b.checkedCodes(ref, chunk) {
+	if !b.checkedCodes(ref, chunk) {
 		return 0, true, ErrCorrupt
 	}
 	dst.Kind, dst.Rows, dst.Layout, dst.Valid = ref.Kind, b.Rows, vec.Dict, nil
 	dst.Data, dst.Offsets, dst.Codes8, dst.Codes16 = dst.Data[:0], dst.Offsets[:0], dst.Codes8[:0], dst.Codes16[:0]
-	rest, sparse := chunk, ref.flags&flagSparse != 0
-	if sparse {
-		var err error
-		if rest, err = b.readPresence(chunk, ref.Count, dst); err != nil {
+	sparse := ref.flags&flagSparse != 0
+	var size uint64
+	if ref.index > 0 && !sparse {
+		x, err := b.Words(ref)
+		if err != nil {
 			return 0, true, err
 		}
+		size = uint64(x.Universe())
+	} else {
+		if !b.checkedFront(ref, chunk) {
+			return 0, true, ErrCorrupt
+		}
+		rest := chunk
+		if sparse {
+			var err error
+			if rest, err = b.readPresence(chunk, ref.Count, dst); err != nil {
+				return 0, true, err
+			}
+		}
+		var n int
+		if size, n = binary.Uvarint(rest); n <= 0 {
+			return 0, true, ErrCorrupt
+		}
 	}
-	size, n := binary.Uvarint(rest)
-	if n <= 0 || size < 2 || size > maxDictSize {
+	if size < 2 || size > maxDictSize {
 		return 0, true, ErrCorrupt
 	}
 

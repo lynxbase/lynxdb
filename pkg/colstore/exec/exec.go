@@ -453,6 +453,9 @@ func (x *execution) block(n int, p *part.Part, b *part.Block) error {
 		x.workers[n] = w
 	}
 	w.open(p, b)
+	// What the filter reads of the paths it looks words up in is asked for
+	// before it first reads their index.
+	b.Ahead(w.wants[:w.early])
 	q := x.q
 	cut, miss := x.cuts(p, b), missFilter
 	if cut && q.timeKeys != nil {
@@ -554,7 +557,7 @@ func (x *execution) block(n int, p *part.Part, b *part.Block) error {
 	}
 	// What the block's rows read beyond the filter is asked for once the
 	// block is known to decode them.
-	b.Ahead(w.ahead[w.filtered:])
+	b.Ahead(w.wants[w.filtered:])
 	if q.agg != nil && x.least != nil {
 		return x.leastBlock(w, n, count, idx)
 	}

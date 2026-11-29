@@ -1,12 +1,28 @@
 package exec
 
 import (
+	"github.com/lynxbase/lynxdb/pkg/colstore"
+	"github.com/lynxbase/lynxdb/pkg/colstore/part"
 	"github.com/lynxbase/lynxdb/pkg/mem"
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
 
 // Pushdown exposes the scan options derived from a filter.
 var Pushdown = pushdown
+
+// FilterUses returns by path what plan reads of the paths of its filter.
+func FilterUses(snap *colstore.Snapshot, plan Node) (map[string]part.Use, error) {
+	q, err := compile(snap, plan)
+	if err != nil {
+		return nil, err
+	}
+	uses := map[string]part.Use{}
+	for i := range q.filtered {
+		uses[q.paths[i]], _ = q.use(i, false)
+	}
+
+	return uses, nil
+}
 
 // SetOrderedChunk changes how many rows of a block the aggregation in key
 // order loads at once, and returns a function that restores it.

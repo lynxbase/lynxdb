@@ -28,7 +28,11 @@ const kindSlots = 6
 type query struct {
 	paths   []string
 	pathIdx map[string]int
-	filter  *pred
+	// values and words mark, by path, the paths whose values the plan reads
+	// and those in which the filter looks up whole words, which the lists of
+	// an index answer: a block asks for what it reads of them as it opens.
+	values, words []bool
+	filter        *pred
 	// filtered is the number of paths, first among paths, that the filter
 	// reads.
 	filtered int
@@ -333,12 +337,32 @@ func (q *query) lateRows(snap *colstore.Snapshot, prj *Project) {
 	q.places, q.rest = true, true
 }
 
+// path returns the number of the path name, which the plan reads the
+// values of.
 func (q *query) path(name string) int {
+	i := q.pathAt(name)
+	q.values[i] = true
+
+	return i
+}
+
+// wordPath returns the number of the path name, which the filter looks up
+// whole words in.
+func (q *query) wordPath(name string) int {
+	i := q.pathAt(name)
+	q.words[i] = true
+
+	return i
+}
+
+// pathAt returns the number of the path name among the paths of the plan.
+func (q *query) pathAt(name string) int {
 	if i, ok := q.pathIdx[name]; ok {
 		return i
 	}
 	i := len(q.paths)
 	q.paths = append(q.paths, name)
+	q.values, q.words = append(q.values, false), append(q.words, false)
 	q.pathIdx[name] = i
 
 	return i
@@ -650,10 +674,15 @@ func (q *query) pred(e *Expr, depth int) (*pred, error) {
 			return &pred{kind: predConst}, nil
 		}
 
-		p := &pred{kind: predStr, op: OpMatch, path: q.path(col.Path), pat: e.Pattern, tokens: e.Pattern.Tokens(nil), cost: 16}
+		p := &pred{kind: predStr, op: OpMatch, pat: e.Pattern, tokens: e.Pattern.Tokens(nil), cost: 16}
 		if len(p.tokens) != 0 {
 			p.probe = q.newProbe()
 			p.token, p.exact = e.Pattern.Token()
+		}
+		if p.exact {
+			p.path = q.wordPath(col.Path)
+		} else {
+			p.path = q.path(col.Path)
 		}
 
 		return p, nil

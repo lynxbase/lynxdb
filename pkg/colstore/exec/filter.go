@@ -737,7 +737,7 @@ func (w *worker) evalBlock() (v verdict, floor int64, err error) {
 				}
 			}
 		}
-		w.b.Ahead(w.ahead[:w.filtered])
+		w.b.Ahead(w.wants[w.early:w.filtered])
 	}
 	v, err = w.eval(p, 0)
 	return v, math.MinInt64, w.faulted(err)

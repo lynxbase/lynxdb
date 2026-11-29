@@ -19,10 +19,10 @@ func TestAheadJoinsNearChunks(t *testing.T) {
 		t.Fatal(err)
 	}
 	refs := b.Columns()
-	var ids []uint32
+	var ids []Want
 	for i := range refs {
-		if len(ids) == 0 || ids[len(ids)-1] != refs[i].PathID {
-			ids = append(ids, refs[i].PathID)
+		if len(ids) == 0 || ids[len(ids)-1].ID != refs[i].PathID {
+			ids = append(ids, Want{ID: refs[i].PathID})
 		}
 	}
 	asked = asked[:0]
@@ -50,5 +50,70 @@ func TestAheadJoinsNearChunks(t *testing.T) {
 	}
 	if len(asked) != 0 {
 		t.Fatalf("columns asked for already took %d requests more", len(asked))
+	}
+}
+
+// Block.Ahead asks for what each use reads of an indexed column, and the
+// reads that follow ask for nothing more: the chunk for its values, the
+// index alone for the counts of its words, the index with the codes of a
+// dictionary for the lists, in one request each.
+func TestAheadAsksForWhatIsRead(t *testing.T) {
+	p := buildTuned(t, pagedDocs(20000), 16384, Options{}, smallPages)
+	var asked [][2]int
+	p.SetReadAhead(func(off, n int) { asked = append(asked, [2]int{off, off + n}) })
+	var b Block
+	tried := map[bool]bool{}
+	for k := 0; k < p.NumBlocks(); k++ {
+		if err := p.OpenBlock(k, &b); err != nil {
+			t.Fatal(err)
+		}
+		for _, ref := range b.Columns() {
+			dict := ref.enc == encDict
+			if ref.index == 0 || ref.flags&flagSparse != 0 || tried[dict] {
+				continue
+			}
+			tried[dict] = true
+			at := b.start + int(ref.off)
+			chunk, end := at+int(ref.length), at+int(ref.length+ref.index)
+			lists := chunk
+			if dict {
+				lists = at + int(ref.head)
+			}
+			for _, c := range []struct {
+				use      Use
+				from, to int
+			}{{UseValues, at, chunk}, {UseCounts, chunk, end}, {UseLists, lists, end}, {UseBoth, at, end}} {
+				p.ForgetReadAhead()
+				asked = asked[:0]
+				b.Ahead([]Want{{ID: ref.PathID, Use: c.use}})
+				if len(asked) != 1 || asked[0] != [2]int{c.from, c.to} {
+					t.Fatalf("dictionary %v, use %d: asked for %v, want [%d %d]", dict, c.use, asked, c.from, c.to)
+				}
+			}
+			// The reads of the lists ask for nothing that Ahead did not.
+			p.ForgetReadAhead()
+			b.Ahead([]Want{{ID: ref.PathID, Use: UseLists}})
+			asked = asked[:0]
+			b.wordCols = b.wordCols[:0]
+			x, err := b.Words(&ref)
+			if err != nil || x == nil {
+				t.Fatal(err)
+			}
+			for w := range x.Words() {
+				if _, err := x.AppendList(w, nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var codes vec.Column
+			if _, _, err := b.DecodeCodes(&ref, &codes); err != nil {
+				t.Fatal(err)
+			}
+			if len(asked) != 0 {
+				t.Fatalf("dictionary %v: the reads of the lists asked for %v more", dict, asked)
+			}
+		}
+	}
+	if !tried[true] || !tried[false] {
+		t.Fatalf("indexed columns tried, by dictionary: %v", tried)
 	}
 }

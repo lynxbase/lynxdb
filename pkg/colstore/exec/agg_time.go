@@ -158,7 +158,7 @@ func (x *execution) cutByTime(w *worker, p *part.Part, b *part.Block) (timeMiss,
 			if x.q.timeGranule == 0 {
 				return missFilter, nil
 			}
-			b.Ahead(w.ahead[:w.filtered])
+			b.Ahead(w.wants[w.early:w.filtered])
 		}
 		v, err := w.eval(cut.untimed, 0)
 		if err = w.faulted(err); err != nil || v != all {

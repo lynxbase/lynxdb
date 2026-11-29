@@ -260,16 +260,23 @@ func TestDamagedIndexesFail(t *testing.T) {
 				_, listErr = x.AppendList(w, nil)
 			}
 		}
-		var codes vec.Column
+		var codes, values vec.Column
 		_, _, codesErr := b.DecodeCodes(ref, &codes)
-		// The trailer holds the checksum of the directory, the front is
-		// read with the codes.
-		read := map[string]string{"lists": "lists", "directory": "directory", "trailer": "directory", "codes": "codes", "front": "codes"}[c.name]
-		for name, failed := range map[string]bool{"lists": listErr != nil, "directory": ixErr != nil, "codes": codesErr != nil} {
+		valuesErr := b.Decode(ref, &values)
+		// The trailer holds the checksum of the directory. The codes of a
+		// dictionary that every row holds take its number of entries from
+		// the index, those of a sparse one from the front with the rows.
+		read := map[string][]string{"lists": {"lists"}, "directory": {"directory", "codes"}, "trailer": {"directory", "codes"},
+			"codes": {"codes", "values"}, "front": {"values"}}[c.name]
+		if ref.flags&flagSparse != 0 {
+			read = map[string][]string{"lists": {"lists"}, "directory": {"directory"}, "trailer": {"directory"},
+				"codes": {"codes", "values"}, "front": {"codes", "values"}}[c.name]
+		}
+		for name, failed := range map[string]bool{"lists": listErr != nil, "directory": ixErr != nil, "codes": codesErr != nil, "values": valuesErr != nil} {
 			if name == "lists" && ixErr != nil {
 				continue
 			}
-			if failed != (name == read) {
+			if failed != slices.Contains(read, name) {
 				t.Errorf("damaged %s: %s read failed %v", c.name, name, failed)
 			}
 		}
