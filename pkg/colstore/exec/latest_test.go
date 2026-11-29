@@ -80,6 +80,15 @@ func TestFirstRowsOfAWordOpenTheSameBlocks(t *testing.T) {
 				sort.Strings(want)
 				limited := c.text + ` | head ` + strconv.Itoa(c.limit)
 				least := run(limited, exec.Options{Workers: 1, Forgetful: true}).Stats.Blocks
+				// What a round opens depends on the rows of the rounds
+				// before it, so every run opens and leaves out the same
+				// blocks. What they match may differ: a block that starts
+				// once the rows of the others fill the page searches only
+				// its rows newer than theirs, and how the goroutines fall
+				// decides which blocks of that round do.
+				opened := func(st exec.Stats) [5]int64 {
+					return [5]int64{st.Blocks, st.SkippedByTime, st.SkippedByKey, st.SkippedByToken, st.SkippedAsEmpty}
+				}
 				var first exec.Stats
 				for i := 0; i < 12; i++ {
 					res := run(limited, exec.Options{Workers: workers, Forgetful: true})
@@ -92,12 +101,11 @@ func TestFirstRowsOfAWordOpenTheSameBlocks(t *testing.T) {
 					if n := st.Blocks + st.SkippedByTime + st.SkippedByKey + st.SkippedByToken + st.SkippedAsEmpty; n > totalBlocks {
 						t.Fatalf("%d blocks opened or skipped in a snapshot of %d", n, totalBlocks)
 					}
-					st.HeldBytes = 0
 					if i == 0 {
 						first = st
 						t.Logf("%d blocks opened, %d by one goroutine, of %d that may hold the word", st.Blocks, least, st.Blocks+st.SkippedByTime)
 					}
-					if st != first {
+					if opened(st) != opened(first) {
 						t.Fatalf("run %d: %+v, the first run %+v", i, st, first)
 					}
 				}
