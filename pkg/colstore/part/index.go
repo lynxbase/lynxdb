@@ -54,11 +54,13 @@ const (
 // indexColumn is a column of the block being written that gets an index.
 type indexColumn struct {
 	// ent numbers its directory entry among the block's; from and to bound
-	// its tokens among the writer's pairs.
-	ent      int
-	from, to int
-	col      *shred.Column
-	dict     bool
+	// its tokens among the writer's pairs, keysFrom and keysTo its distinct
+	// tokens among keyHashes.
+	ent              int
+	from, to         int
+	keysFrom, keysTo int
+	col              *shred.Column
+	dict             bool
 	// values is the number of values or entries; entryRows holds the rows
 	// of each entry of a dictionary.
 	values    int
@@ -82,21 +84,21 @@ type indexToken struct {
 
 // indexBuffers holds what building the indexes of a block reuses.
 type indexBuffers struct {
-	// pairHashes and pairIDs hold each token of a value of the columns
-	// being collected, with the number of its value or entry.
-	pairHashes []uint64
-	pairIDs    []uint32
-	cols       []indexColumn
-	cuts       []int
-	entryRows  []uint32
-	slots      []int32
-	tokens     []indexToken
-	order      []int32
-	byHash     []int32
-	postings   []uint32
-	which      []uint32
-	rowIDs     []uint32
-	lists      []byte
+	// pairTokens and pairIDs hold each token of a value of the columns
+	// being collected, by its place among the tokens of its column, with
+	// the number of its value or entry; keyHashes holds the tokens of the
+	// collected columns.
+	pairTokens, pairIDs []uint32
+	keyHashes           []uint64
+	cols                []indexColumn
+	cuts                []int
+	entryRows           []uint32
+	tokens              []indexToken
+	order               []int32
+	byHash              []int32
+	postings            []uint32
+	rowIDs              []uint32
+	lists               []byte
 	// encoded holds the lists of the words of a column, each encoded once
 	// as a try of the budget first takes it.
 	encoded []byte
@@ -124,11 +126,18 @@ func (w *Writer) collects(c *shred.Column) bool {
 		!w.opts.NoTokenFilter && !w.wordless && !w.dry
 }
 
-// keepPairs adds the hashes of the value being tokenized to the pairs.
-func (w *Writer) keepPairs(hashes []uint64) {
+// addTokens adds the tokens in w.hashes to the column's set and, while the
+// column is collected, keeps each with the value it is of.
+func (w *Writer) addTokens() {
 	ix := &w.ix
-	for _, h := range hashes {
-		ix.pairHashes = append(ix.pairHashes, h)
+	if !ix.collecting {
+		w.column.Add(w.hashes)
+
+		return
+	}
+	n := len(ix.pairTokens)
+	ix.pairTokens = w.column.AddIDs(w.hashes, ix.pairTokens)
+	for range len(ix.pairTokens) - n {
 		ix.pairIDs = append(ix.pairIDs, ix.id)
 	}
 }
@@ -143,11 +152,14 @@ func (w *Writer) indexed(c *shred.Column, from, encoded int) {
 	ok := ent.flags&flagPaged != 0 && encoded >= w.columnBytes &&
 		(dict && ix.idKind == 2 || ent.enc == encFlat && ix.idKind == 1)
 	if !ok {
-		ix.pairHashes, ix.pairIDs = ix.pairHashes[:from], ix.pairIDs[:from]
+		ix.pairTokens, ix.pairIDs = ix.pairTokens[:from], ix.pairIDs[:from]
 
 		return
 	}
-	col := indexColumn{ent: len(w.ents) - 1, from: from, to: len(ix.pairHashes), col: c, dict: dict, values: c.Count}
+	col := indexColumn{ent: len(w.ents) - 1, from: from, to: len(ix.pairTokens), col: c, dict: dict, values: c.Count,
+		keysFrom: len(ix.keyHashes)}
+	ix.keyHashes = append(ix.keyHashes, w.column.Keys()...)
+	col.keysTo = len(ix.keyHashes)
 	cuts := w.valueCuts
 	if dict {
 		col.values = len(w.dict.order)
@@ -204,7 +216,8 @@ func (w *Writer) buildIndexes() {
 // resetIndexes empties what the indexes of a block were built from.
 func (w *Writer) resetIndexes() {
 	ix := &w.ix
-	ix.pairHashes, ix.pairIDs, ix.cols, ix.cuts, ix.entryRows = ix.pairHashes[:0], ix.pairIDs[:0], ix.cols[:0], ix.cuts[:0], ix.entryRows[:0]
+	ix.pairTokens, ix.pairIDs, ix.keyHashes = ix.pairTokens[:0], ix.pairIDs[:0], ix.keyHashes[:0]
+	ix.cols, ix.cuts, ix.entryRows = ix.cols[:0], ix.cuts[:0], ix.entryRows[:0]
 	ix.collecting, ix.idKind = false, 0
 }
 
@@ -438,51 +451,30 @@ func (w *Writer) encodeIndex(c *indexColumn, order []int32, universe int) (index
 // each, ascending and without repeats, from the token's at on.
 func (w *Writer) invert(c *indexColumn) {
 	ix := &w.ix
-	hashes, ids := ix.pairHashes[c.from:c.to], ix.pairIDs[c.from:c.to]
-	size := 1 << bits.Len(uint(2*len(hashes)+1))
-	if cap(ix.slots) < size {
-		ix.slots = make([]int32, size)
+	toks, ids := ix.pairTokens[c.from:c.to], ix.pairIDs[c.from:c.to]
+	keys := ix.keyHashes[c.keysFrom:c.keysTo]
+	tokens := grow(ix.tokens, len(keys))
+	for i, h := range keys {
+		tokens[i] = indexToken{hash: h}
 	}
-	slots := ix.slots[:size]
-	for i := range slots {
-		slots[i] = -1
-	}
-	mask := uint64(size - 1)
-	tokens, which := ix.tokens[:0], ix.which[:0]
-	const repeat = ^uint32(0)
-	for k, h := range hashes {
-		at := h & mask
-		for slots[at] >= 0 && tokens[slots[at]].hash != h {
-			at = (at + 1) & mask
+	// The pairs of a value come together, in the order of the values: a
+	// token twice in one value repeats its last one.
+	for k, t := range toks {
+		if tk := &tokens[t]; tk.last != ids[k]+1 {
+			tk.n, tk.last = tk.n+1, ids[k]+1
 		}
-		if slots[at] < 0 {
-			slots[at] = int32(len(tokens))
-			tokens = append(tokens, indexToken{hash: h})
-		}
-		t := &tokens[slots[at]]
-		// The pairs of a value come together, in the order of the values: a
-		// token twice in one value repeats its last one.
-		if t.last == ids[k]+1 {
-			which = append(which, repeat)
-
-			continue
-		}
-		t.n, t.last = t.n+1, ids[k]+1
-		which = append(which, uint32(slots[at]))
 	}
 	at := uint32(0)
 	for i := range tokens {
 		tokens[i].at, at = at, at+tokens[i].n
-		tokens[i].n = 0
+		tokens[i].n, tokens[i].last = 0, 0
 	}
 	postings := grow(ix.postings, int(at))
-	for k, ti := range which {
-		if ti == repeat {
-			continue
+	for k, t := range toks {
+		if tk := &tokens[t]; tk.last != ids[k]+1 {
+			postings[tk.at+tk.n] = ids[k]
+			tk.n, tk.last = tk.n+1, ids[k]+1
 		}
-		t := &tokens[ti]
-		postings[t.at+t.n] = ids[k]
-		t.n++
 	}
 	for i := range tokens {
 		t := &tokens[i]
@@ -495,7 +487,7 @@ func (w *Writer) invert(c *indexColumn) {
 			t.rows += c.entryRows[e]
 		}
 	}
-	ix.tokens, ix.postings, ix.which = tokens, postings, which
+	ix.tokens, ix.postings = tokens, postings
 }
 
 // listIDs returns the values that the list of t holds: its entries in a

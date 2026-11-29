@@ -337,10 +337,7 @@ func NewWriter(w io.Writer, opts Options) *Writer {
 	pw := &Writer{ids: make(map[string]uint32, 64)}
 	pw.addStr = func(s []byte) {
 		pw.hashes = tokenfilter.AppendHashes(pw.hashes[:0], s)
-		pw.column.Add(pw.hashes)
-		if pw.ix.collecting {
-			pw.keepPairs(pw.hashes)
-		}
+		pw.addTokens()
 	}
 	pw.Reset(w, opts)
 
@@ -913,7 +910,7 @@ func (w *Writer) encodeColumn(c *shred.Column, rows int, shared int32) {
 		w.column.Reset()
 		w.wordless = w.noWords[ent.pathID]
 		size := 0
-		pairs := len(w.ix.pairHashes)
+		pairs := len(w.ix.pairTokens)
 		w.ix.collecting, w.ix.idKind = w.collects(c), 0
 		defer func(collected bool) {
 			if collected {
@@ -1166,10 +1163,7 @@ func (w *Writer) tokenize(kind vec.Kind, val []byte) {
 		variant.ForEachString(val, w.addStr)
 	} else {
 		w.hashes = tokenfilter.AppendHashes(w.hashes[:0], val)
-		w.column.Add(w.hashes)
-		if w.ix.collecting {
-			w.keepPairs(w.hashes)
-		}
+		w.addTokens()
 	}
 	w.ix.id++
 }
