@@ -58,6 +58,8 @@ For some grouped queries the executor can also work in key order. A string equal
 
 The writer hashes lowercased tokens from strings. A token is a consecutive run of letters or digits, so `upstream_timeout=504` contributes `upstream`, `timeout` and `504`. Text nested in variant values also contributes tokens. The writer can tokenize distinct dictionary values once when the column uses a dictionary.
 
+The index's time fields contribute no tokens, as free-text search does not look at them. A nanosecond timestamp holds a token of its own in nearly every row, which would otherwise fill the filters. The part footer lists these paths, and a probe of one by its path answers "possibly present", so a term or a `where` on the field reads its values.
+
 Each block can hold separate filters for large encoded string or variant columns and a shared filter for the remaining columns. The dedicated filter threshold is 16 KiB of encoded column data. A column that the block stores as codes of a part dictionary counts by the size of its strings: a false answer for it costs dictionary reads, not the block's codes.
 
 A filter divides its distinct token hashes into equal-size cells. The high bits select a cell. Within it, the writer stores reduced hash values in sorted order using an encoding based on Elias and Fano. The probe looks for the reduced value in that one cell. A cell packed beyond its capacity answers “possibly present” for every probe. Each cell stores fingerprints alone, so no probe returns row numbers.

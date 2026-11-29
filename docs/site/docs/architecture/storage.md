@@ -130,7 +130,7 @@ The part format uses the `LXPT` magic and version 18. A part that may hold part 
   [block chunks ...] [token-filter pages for the group]
 [part dictionaries, version 19]
 [column directories for all blocks]
-[footer: paths, block and filter offsets, key metadata, value and time counts; in version 19, part dictionaries]
+[footer: paths and those without tokens, block and filter offsets, key metadata, value and time counts; in version 19, part dictionaries]
 [trailer: footer location, length, checksum, version and magic]
 ```
 
