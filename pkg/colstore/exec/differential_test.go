@@ -74,6 +74,28 @@ func diffDoc(r *rand.Rand, i, n int) []byte {
 	if r.Intn(3) != 0 {
 		fmt.Fprintf(&b, `,"note":%q`, diffWords[r.Intn(len(diffWords))])
 	}
+	// tmpl repeats a few templates, which blocks keep as dictionaries.
+	switch k := r.Intn(40); {
+	case k == 0:
+		b.WriteString(`,"tmpl":null`)
+	case k == 1:
+		fmt.Fprintf(&b, `,"tmpl":%d`, r.Intn(9))
+	default:
+		fmt.Fprintf(&b, `,"tmpl":"%s %s to %s %d"`, diffWords[k%7], diffWords[(k/7)%5], diffWords[k%10], k%3)
+	}
+	// user holds too many values for a part to count, code numbers and the
+	// strings of numbers, and an empty string now and then.
+	switch u := int(r.ExpFloat64() * 300); {
+	case u%97 == 0:
+		b.WriteString(`,"user":""`)
+	default:
+		fmt.Fprintf(&b, `,"user":"u%d"`, u)
+	}
+	if r.Intn(2) == 0 {
+		fmt.Fprintf(&b, `,"code":%d`, r.Intn(60))
+	} else {
+		fmt.Fprintf(&b, `,"code":"%d"`, r.Intn(60))
+	}
 	fmt.Fprintf(&b, `,"n":%d}`, r.Intn(50))
 
 	return []byte(b.String())
@@ -113,7 +135,45 @@ func diffFilter(r *rand.Rand, d int) *exec.Expr {
 
 		return exec.Or(args...)
 	}
-	switch r.Intn(9) {
+	switch r.Intn(13) {
+	case 9:
+		// An Or of 4 to 9 words of one column, frequent ones mostly, which
+		// blocks may search in one pass.
+		args := make([]*exec.Expr, 4+r.Intn(6))
+		col := field()
+		if r.Intn(2) == 0 {
+			col = anyOf("tmpl")
+		}
+		for i := range args {
+			w := diffWords[r.Intn(10)]
+			if r.Intn(4) == 0 {
+				w = word()
+			}
+			args[i] = exec.Match(col, tokenfilter.Word(w).IgnoreCase())
+		}
+
+		return exec.Or(args...)
+	case 10:
+		// A list of users of one of the lengths that change its form, with
+		// the empty string and users that do not occur.
+		set := map[string]struct{}{}
+		for n := []int{1, 16, 17, 40, 300, 1000}[r.Intn(6)]; len(set) < n; {
+			switch k := r.Intn(20); k {
+			case 0:
+				set[""] = struct{}{}
+			case 1:
+				set[fmt.Sprintf("nobody%d", r.Intn(1<<20))] = struct{}{}
+			default:
+				set[fmt.Sprintf("u%d", int(r.ExpFloat64()*300))] = struct{}{}
+			}
+		}
+
+		return exec.In(anyOf("user"), set)
+	case 11:
+		// A word of digits, which numbers match too.
+		return exec.MatchAny(tokenfilter.Word(fmt.Sprintf("%d", r.Intn(60))).IgnoreCase())
+	case 12:
+		return exec.Eq(anyOf("user"), exec.Str(fmt.Sprintf("u%d", r.Intn(400))))
 	case 0:
 		return exec.MatchAny(tokenfilter.Word(word()).IgnoreCase())
 	case 1:
@@ -133,7 +193,7 @@ func diffFilter(r *rand.Rand, d int) *exec.Expr {
 
 // diffStore writes docs into a store by steps: a appends the next third of
 // them, s writes what is appended as a run of parts, and c merges the runs.
-func diffStore(t *testing.T, docs [][]byte, sortKey []string, steps string) *colstore.Snapshot {
+func diffStore(t *testing.T, docs [][]byte, sortKey []string, steps string, dict bool) *colstore.Snapshot {
 	t.Helper()
 	s, err := colstore.OpenStore(t.TempDir(), colstore.StoreOptions{
 		SortKey:       sortKey,
@@ -142,6 +202,7 @@ func diffStore(t *testing.T, docs [][]byte, sortKey []string, steps string) *col
 		MergeFanIn:    -1,
 		FlushInterval: -1,
 		FlushLevel:    part.LevelFastest,
+		Part:          part.Options{Dictionary: dict},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -194,27 +255,38 @@ func TestFiltersAgreeAcrossStoreStates(t *testing.T) {
 	states := []struct {
 		name, steps string
 		sortKey     []string
+		dict        bool
 	}{
 		{name: "in memory", steps: "aaa"},
 		{name: "flushed and in memory", steps: "asasa"},
 		{name: "merged", steps: "asasasc"},
 		{name: "merged and copied", steps: "asascasc"},
 		{name: "merged by kind", steps: "asasasc", sortKey: []string{"kind"}},
+		{name: "part dictionaries", steps: "asasasc", sortKey: []string{"kind"}, dict: true},
 	}
 	filters := make([]*exec.Expr, 300)
 	for i := range filters {
 		filters[i] = diffFilter(r, 3)
 	}
 	for _, st := range states {
-		snap := diffStore(t, docs, st.sortKey, st.steps)
+		snap := diffStore(t, docs, st.sortKey, st.steps, st.dict)
 		t.Run(st.name, func(t *testing.T) {
 			var skipped int64
 			for i, f := range filters {
 				count := &exec.Aggregate{Input: &exec.Scan{Filter: f}, Aggs: []exec.Agg{{Name: "count", Func: exec.Count}}}
 				skipped += check(t, snap, rows, count, false, 3).Stats.SkippedByToken
-				if i%4 == 0 {
+				switch i % 4 {
+				case 0:
 					ids := &exec.Project{Input: &exec.Scan{Filter: f}, Exprs: []exec.Named{named("ts", num("ts"))}}
 					check(t, snap, rows, ids, false, 3)
+				case 1:
+					// The newest rows, which a scan takes latest first.
+					newest := &exec.Sort{Input: &exec.Project{Input: &exec.Scan{Filter: f}, Exprs: []exec.Named{named("ts", num("ts"))}},
+						By: []exec.Order{{Column: "ts", Desc: true}}, Limit: 25}
+					check(t, snap, rows, newest, true, 3)
+				case 2:
+					byKind := &exec.Aggregate{Input: &exec.Scan{Filter: f}, Keys: keys("kind"), Aggs: []exec.Agg{{Name: "count", Func: exec.Count}}}
+					check(t, snap, rows, byKind, false, 3)
 				}
 			}
 			// Rows in memory have no token filters; parts on disk do.

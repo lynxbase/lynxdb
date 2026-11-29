@@ -2,6 +2,7 @@ package exec_test
 
 import (
 	"fmt"
+	"math/rand"
 	"strings"
 	"testing"
 
@@ -173,5 +174,49 @@ func TestLongListsSkipBlocks(t *testing.T) {
 			ids := &exec.Project{Input: &exec.Scan{Filter: c.filter}, Exprs: []exec.Named{named("ts", num("ts"))}}
 			check(t, snap, rows, ids, false, 2)
 		})
+	}
+}
+
+// An Or of four words or more of one column, which a block may search in
+// one pass, answers as a pass per word does: over flat values and over a
+// dictionary, with rows that hold no string, a null or a number.
+func TestOrsOfManyWordsAnswerAsTheirWords(t *testing.T) {
+	words := []string{"error", "failed", "to", "order", "cache", "payment", "user", "timeout", "rare"}
+	var docs [][]byte
+	r := rand.New(rand.NewSource(31))
+	for i := 0; i < 8192; i++ {
+		var text strings.Builder
+		for k := 0; k < 3+r.Intn(8); k++ {
+			fmt.Fprintf(&text, "%s%d ", words[r.Intn(8)], r.Intn(3)*r.Intn(2))
+			text.WriteString(words[r.Intn(8)] + " ")
+		}
+		doc := fmt.Sprintf(`{"ts":%d,"flat":%q,"dict":%q`, 1_700_000_000_000_000+int64(i)*1000, text.String(),
+			words[i%5]+" "+words[(i/5)%4]+" to "+words[i%3])
+		switch i % 11 {
+		case 0:
+			doc = fmt.Sprintf(`{"ts":%d,"flat":null,"dict":7`, 1_700_000_000_000_000+int64(i)*1000)
+		case 1:
+			doc = fmt.Sprintf(`{"ts":%d`, 1_700_000_000_000_000+int64(i)*1000)
+		}
+		docs = append(docs, []byte(doc+"}"))
+	}
+	rows := referenceRows(t, docs, "ts")
+	for _, l := range []layout{{name: "blocks", blockRows: 2048, parts: 2}, {name: "one block", blockRows: 1 << 16, parts: 1}} {
+		tbl := buildTable(t, docs, "ts", l)
+		snap := tbl.Snapshot()
+		for _, col := range []string{"flat", "dict"} {
+			for n := 4; n <= 9; n++ {
+				args := make([]*exec.Expr, n)
+				for i := range args {
+					args[i] = exec.Match(anyOf(col), tokenfilter.Word(words[(i*3)%len(words)]).IgnoreCase())
+				}
+				count := &exec.Aggregate{Input: &exec.Scan{Filter: exec.Or(args...)}, Aggs: []exec.Agg{{Name: "count", Func: exec.Count}}}
+				check(t, snap, rows, count, false, 2)
+				ids := &exec.Project{Input: &exec.Scan{Filter: exec.And(exec.Or(args...), exec.Ge(num("ts"), exec.Int(0)))},
+					Exprs: []exec.Named{named("ts", num("ts"))}}
+				check(t, snap, rows, ids, false, 2)
+			}
+		}
+		snap.Release()
 	}
 }
