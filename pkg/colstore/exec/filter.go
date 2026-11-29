@@ -731,10 +731,18 @@ func (w *worker) evalBlock() (v verdict, floor int64, err error) {
 		w.b.Ahead(w.ahead[:w.filtered])
 	}
 	v, err = w.eval(p, 0)
-	if err == nil && w.fault != nil {
-		err, w.fault = w.fault, nil
+	return v, math.MinInt64, w.faulted(err)
+}
+
+// faulted returns err, or the error a probe of the open block's token
+// filters met when there is none, which it then forgets.
+func (w *worker) faulted(err error) error {
+	if err == nil {
+		err = w.fault
 	}
-	return v, math.MinInt64, err
+	w.fault = nil
+
+	return err
 }
 
 // timeCandidates lists rows still eligible for the page when they form
