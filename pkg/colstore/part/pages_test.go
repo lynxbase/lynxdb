@@ -31,20 +31,19 @@ func TestPageCutsFollowOneRule(t *testing.T) {
 		lens  []int64
 		pages int
 	}{
-		// 16,384 values of 100 bytes: pages of 1,024 values hold 100 KiB.
-		{"short values", lens(16384, 100), 16},
-		// 16,384 values of 10 bytes: 64 KiB takes 6,554 of them.
-		{"tiny values", lens(16384, 10), 3},
+		// 16,384 values of 100 bytes: 1 MiB takes 10,486 of them.
+		{"short values", lens(16384, 100), 2},
+		{"tiny values", lens(16384, 10), 1},
 		// 64 MiB in values of 4 KiB: a page takes 1,024 of them.
 		{"long values", lens(16384, 4096), 16},
-		// The most rows a block holds take more than 1,024 a page.
-		{"many values", lens(1<<16, 100), 62},
+		// 128 MiB in the most rows a block holds: pages of 2 MiB.
+		{"many values", lens(1<<16, 2048), 64},
 		// Pages close at four times the target before 1,024 values.
-		{"values near the cap", lens(200, 300<<10), 17},
+		{"values near the cap", lens(200, 300<<10), 16},
 		{"one value", lens(1, 5), 1},
 	}
 	for _, c := range cases {
-		cuts := pageCuts(nil, c.lens)
+		cuts := pageCuts(nil, c.lens, pageBytes)
 		if len(cuts) != c.pages || sum(cuts) != len(c.lens) {
 			t.Errorf("%s: %d pages of %d values, want %d pages of %d", c.name, len(cuts), sum(cuts), c.pages, len(c.lens))
 		}
@@ -55,14 +54,14 @@ func TestPageCutsFollowOneRule(t *testing.T) {
 		for i := range lens {
 			lens[i] = int64(r.ExpFloat64() * float64([]int{10, 100, 10000, 1 << 20}[r.Intn(4)]))
 		}
-		if cuts := pageCuts(nil, lens); len(cuts) > maxPages || sum(cuts) != len(lens) {
+		if cuts := pageCuts(nil, lens, pageBytes); len(cuts) > maxPages || sum(cuts) != len(lens) {
 			t.Fatalf("%d values in %d pages holding %d", len(lens), len(cuts), sum(cuts))
 		}
 	}
 	// A value far longer than a page is a page of its own.
 	long := append(lens(3000, 50), 8<<20)
 	long = append(long, lens(3000, 50)...)
-	cuts := pageCuts(nil, long)
+	cuts := pageCuts(nil, long, pageBytes)
 	found := false
 	at := 0
 	for _, c := range cuts {
@@ -109,9 +108,12 @@ func pagedDocs(n int) []string {
 	return docs
 }
 
+// smallPages has a writer cut pages of 64 KiB, so that test text fills many.
+func smallPages(w *Writer) { w.pageBytes = 64 << 10 }
+
 func TestPagedColumnsDecodeWhole(t *testing.T) {
 	docs := pagedDocs(20000)
-	p := buildPart(t, docs, 16384, Options{})
+	p := buildTuned(t, docs, 16384, Options{}, smallPages)
 	got, _ := readAll(t, p)
 	if len(got) != len(docs) {
 		t.Fatalf("%d rows, want %d", len(got), len(docs))

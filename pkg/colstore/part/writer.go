@@ -120,8 +120,9 @@ type Writer struct {
 	// a filter of its own.
 	columnBytes int
 	// pagedFrom is the raw size from which a column's text goes to pages;
-	// tests that weigh other parts of the format raise it.
-	pagedFrom int
+	// tests that weigh other parts of the format raise it. pageBytes is
+	// the least raw size of a page, which tests lower to see many pages.
+	pagedFrom, pageBytes int
 	// blockRows is the number of rows of the block being written.
 	blockRows int
 	// verified marks the filter pages of group verifiedGroup, a group of
@@ -361,7 +362,7 @@ func (w *Writer) Reset(out io.Writer, opts Options) {
 	w.groups, w.filters, w.filterData = w.groups[:0], w.filters[:0], w.filterData[:0]
 	w.groupFilters, w.grouped, w.stripe, w.verifiedGroup = 0, 0, 0, nil
 	w.groupBlocks, w.groupBytes, w.stripes, w.fixedStripes = filterGroupBlocks, filterGroupBytes, 0, 0
-	w.columnBytes, w.pagedFrom = filterColumnBytes, pagedFrom
+	w.columnBytes, w.pagedFrom, w.pageBytes = filterColumnBytes, pagedFrom, pageBytes
 	w.blobs.codec, w.blobs.level = CodecZstd, opts.Level
 	w.values.codec, w.values.level = opts.Codec, opts.Level
 	w.pathID(TimePath)
@@ -1325,7 +1326,7 @@ func (w *Writer) appendFlat(slot int, c *shred.Column, stride int) {
 	w.valuesPaged = w.pagesText(c.Kind, len(data))
 	w.appendValues(slot, data, c.Count)
 	if w.valuesPaged {
-		w.valueCuts = pageCuts(w.valueCuts[:0], w.ints)
+		w.valueCuts = pageCuts(w.valueCuts[:0], w.ints, w.pageBytes)
 	}
 }
 
@@ -1342,7 +1343,7 @@ func (w *Writer) appendText(bc *blobCodec, dst, data []byte, paged bool) []byte 
 	if !paged {
 		return bc.appendBlob(dst, data, &w.e.zbuf)
 	}
-	w.e.cuts = pageCuts(w.e.cuts[:0], w.ints)
+	w.e.cuts = pageCuts(w.e.cuts[:0], w.ints, w.pageBytes)
 
 	return bc.appendPages(dst, data, w.ints, w.e.cuts, &w.e)
 }
@@ -1524,7 +1525,7 @@ func (w *Writer) encodeDict(c *shred.Column, distinct int) bool {
 			out = w.appendText(&w.blobs, w.block, w.dictBytes, w.entriesPaged)
 		}
 		if w.entriesPaged {
-			w.entryCuts = pageCuts(w.entryCuts[:0], w.ints)
+			w.entryCuts = pageCuts(w.entryCuts[:0], w.ints, w.pageBytes)
 		}
 	}
 	w.block = out

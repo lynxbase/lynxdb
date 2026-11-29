@@ -111,7 +111,7 @@ func checkIndexes(t *testing.T, p *Part) map[string]int {
 
 func TestIndexesListTheValuesOfFrequentWords(t *testing.T) {
 	docs := pagedDocs(20000)
-	p := buildPart(t, docs, 16384, Options{})
+	p := buildTuned(t, docs, 16384, Options{}, smallPages)
 	found := checkIndexes(t, p)
 	for _, want := range []string{"text", "dict", "sparse", "arr"} {
 		if found[want] == 0 {

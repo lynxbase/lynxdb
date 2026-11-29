@@ -7,8 +7,10 @@ import (
 
 // The text of a large string or variant column, the values of a flat chunk
 // or the entries of a dictionary, is kept in pages that decode apart from
-// each other, so that a search reads the pages its index names and not the
-// whole column. One rule cuts every column: a page closes once it holds at
+// each other, so that a search reads the pages that hold the rows its index
+// names and not the whole column. Pages are large, as the window of the
+// compressor is: text cut into pages of 64 KiB took up to 9% more on the
+// corpora measured, and pages of 1 MiB at most 1.6% more. One rule cuts every column: a page closes once it holds at
 // least the larger of pageValues and the column's values over maxPages, and
 // at least the larger of pageBytes and the column's bytes over maxPages, or
 // before a value that would take it past four times those bytes. A value
@@ -16,22 +18,22 @@ import (
 // such values make, join their neighbours.
 const (
 	pageValues = 1024
-	pageBytes  = 64 << 10
-	// maxPages bounds the pages of a column, so that a page number fits the
-	// bits a page map gives it.
-	maxPages = 62
+	pageBytes  = 1 << 20
+	// maxPages bounds the pages of a column, so that a set of them is one
+	// word.
+	maxPages = 64
 	// pagedFrom is the raw size from which a column's text is paged.
 	pagedFrom = 16 << 10
 )
 
 // pageCuts appends to dst the number of values of each page of values of
-// the lengths lens.
-func pageCuts(dst []int, lens []int64) []int {
+// the lengths lens, pages of at least so many bytes.
+func pageCuts(dst []int, lens []int64, bytes int) []int {
 	total := int64(0)
 	for _, n := range lens {
 		total += n
 	}
-	target := max(int64(pageBytes), (total+maxPages-1)/maxPages)
+	target := max(int64(bytes), (total+maxPages-1)/maxPages)
 	least := max(pageValues, (len(lens)+maxPages-1)/maxPages)
 	start := len(dst)
 	values, raw := 0, int64(0)
