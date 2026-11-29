@@ -94,6 +94,7 @@ func TestPlansAskForWhatTheyRead(t *testing.T) {
 		{`source=x | where match(msg, 'error') | stats count() by kind`, map[string]part.Use{"msg": part.UseLists}},
 		{`source=x | where match_phrase_prefix(msg, 'erro') | stats count()`, map[string]part.Use{"msg": part.UseValues}},
 		{`source=x | where match(msg, 'error') | fields msg`, map[string]part.Use{"msg": part.UseBoth}},
+		{`source=x | where match_phrase(msg, 'error failed') | stats count()`, map[string]part.Use{"msg": part.UseBoth}},
 	} {
 		plan, err := pplPlan(c.text, time.Time{})
 		if err != nil {

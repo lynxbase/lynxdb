@@ -679,9 +679,15 @@ func (q *query) pred(e *Expr, depth int) (*pred, error) {
 			p.probe = q.newProbe()
 			p.token, p.exact = e.Pattern.Token()
 		}
-		if p.exact {
+		// A whole word is looked up in the lists; another match with
+		// tokens, as a phrase, narrows the values to test by their lists.
+		switch {
+		case p.exact:
 			p.path = q.wordPath(col.Path)
-		} else {
+		case len(p.tokens) != 0:
+			p.path = q.path(col.Path)
+			q.wordPath(col.Path)
+		default:
 			p.path = q.path(col.Path)
 		}
 
