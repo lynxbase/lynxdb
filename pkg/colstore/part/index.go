@@ -284,13 +284,13 @@ func (w *Writer) columnIndex(c *indexColumn, budget int) []byte {
 	if c.dict || kept == 0 {
 		return out
 	}
-	index, lists, ok := w.encodeGroups(c, ix.order[:kept], min(w.mostGroups(len(out)), c.values/4+1))
+	most := c.values/4 + 1
+	index, lists, ok := w.encodeGroups(c, ix.order[:kept], most)
 	if !ok || len(index) > len(out) {
 		return out
 	}
 	g := &ix.groups
 	g.tail = append(g.tail[:0], index...)
-	most := min(w.mostGroups(budget), c.values/4+1)
 	more, scale := w.searchLists(budget, kept, float64(lists)/float64(w.priced(kept)), &g.tail, func(keep int) ([]byte, int, bool) {
 		return w.encodeGroups(c, ix.order[:keep], most)
 	})

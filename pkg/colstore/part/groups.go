@@ -153,17 +153,6 @@ func (w *Writer) encodeGroups(c *indexColumn, order []int32, most int) (index []
 	return w.appendWordDirectory(section, byHash, forms, sizes, w.blockRows, groups), len(section), true
 }
 
-// mostGroups returns the most groups of rows whose codes alone take less
-// than size bytes.
-func (w *Writer) mostGroups(size int) int {
-	width := 8 * size / max(w.blockRows, 1)
-	if width >= 17 {
-		return 1 << 17
-	}
-
-	return 1 << width
-}
-
 // groupWidth returns the bits of the code of a group among groups.
 func groupWidth(groups int) uint { return uint(max(bits.Len(uint(groups-1)), 1)) }
 
