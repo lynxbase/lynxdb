@@ -3,6 +3,7 @@ package exec
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"slices"
 	"sort"
@@ -167,7 +168,7 @@ func compile(snap *colstore.Snapshot, plan Node) (*query, error) {
 		q.filter, q.filtered = p, len(q.paths)
 		q.opts = pushdown(snap, scan.Filter)
 		// A filter with a long name costs more to look up than it saves.
-		if name, ok := condition(nil, scan.Filter); ok && len(name) <= 4096 {
+		if name, ok := condition(nil, scan.Filter); ok && len(name) <= maxCondition {
 			q.opts.Condition = string(name)
 		}
 	}
@@ -656,15 +657,11 @@ func (q *query) pred(e *Expr, depth int) (*pred, error) {
 		if len(e.Args) != 1 || col == nil || col.Op != OpColumn {
 			return nil, unsupported("a list holds a column")
 		}
-		if (col.Kind != vec.KindString && col.Kind != KindAny) || len(e.Strings) == 0 {
+		if (col.Kind != vec.KindString && col.Kind != KindAny) || len(e.Set) == 0 {
 			return &pred{kind: predConst}, nil
 		}
-		p := &pred{kind: predStr, op: OpIn, path: q.path(col.Path), set: make(map[string]struct{}, len(e.Strings)), cost: 2}
-		for _, v := range e.Strings {
-			p.set[string(v)] = struct{}{}
-		}
 
-		return p, nil
+		return &pred{kind: predStr, op: OpIn, path: q.path(col.Path), set: e.Set, cost: 2}, nil
 	case OpEq, OpNe, OpLt, OpLe, OpGt, OpGe:
 		if len(e.Args) != 2 || e.Args[0] == nil || e.Args[1] == nil {
 			return nil, unsupported("a comparison takes two arguments")
@@ -1102,14 +1099,20 @@ func tokenTest(e *Expr) (colstore.TokenTest, bool) {
 	return colstore.TokenTest{Set: sets[0]}, true
 }
 
-// inList returns the path and the strings of an OpIn of a string column.
+// inList returns the path and the strings, ascending, of an OpIn of a
+// string column of at most maxTestLeaves strings, which a scan can look up
+// in token filters or a sort key; a longer list costs more to look up than
+// reading the blocks.
 func inList(e *Expr) (path string, values [][]byte, ok bool) {
 	if e.Op != OpIn || len(e.Args) != 1 || e.Args[0] == nil || e.Args[0].Op != OpColumn ||
-		(e.Args[0].Kind != vec.KindString && e.Args[0].Kind != KindAny) || len(e.Strings) == 0 {
+		(e.Args[0].Kind != vec.KindString && e.Args[0].Kind != KindAny) || len(e.Set) == 0 || len(e.Set) > maxTestLeaves {
 		return "", nil, false
 	}
+	for _, v := range slices.Sorted(maps.Keys(e.Set)) {
+		values = append(values, []byte(v))
+	}
 
-	return e.Args[0].Path, e.Strings, true
+	return e.Args[0].Path, values, true
 }
 
 // timeBound returns the row times that a comparison with a time allows.

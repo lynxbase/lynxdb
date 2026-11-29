@@ -156,13 +156,9 @@ func refApply(e *exec.Expr, args []exec.Value) exec.Value {
 		if args[0].Kind != vec.KindString {
 			return exec.Value{Kind: vec.KindNull}
 		}
-		for _, s := range e.Strings {
-			if string(s) == string(args[0].Bytes) {
-				return refBool(true)
-			}
-		}
+		_, found := e.Set[string(args[0].Bytes)]
 
-		return refBool(false)
+		return refBool(found)
 	}
 	null := exec.Value{}
 	isString := func(v exec.Value) bool { return v.Kind == vec.KindString }

@@ -46,9 +46,6 @@
 package exec
 
 import (
-	"bytes"
-	"slices"
-
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
 	"github.com/lynxbase/lynxdb/pkg/colstore/tokenfilter"
 	"github.com/lynxbase/lynxdb/pkg/vec"
@@ -90,8 +87,8 @@ const (
 	OpIndexOf
 	OpTotal
 	OpFunc
-	// OpIn is true where its argument is a string among Strings, and gives
-	// no value where it holds no string.
+	// OpIn is true where its argument is a string of Set, and gives no
+	// value where it holds no string.
 	OpIn
 
 	// opPlace is where a row is in the table, for reading its fields once
@@ -113,9 +110,10 @@ type Expr struct {
 	// for every goroutine that computes the node, so a function may keep
 	// memory of its own.
 	NewFunc func() Func
-	// Strings are the strings of an OpIn node, ascending and distinct.
-	Strings [][]byte
-	Args    []*Expr
+	// Set holds the strings of an OpIn node; nothing writes to it once the
+	// node is made.
+	Set  map[string]struct{}
+	Args []*Expr
 }
 
 // Func computes a value from the values of its arguments in one row; an
@@ -126,12 +124,9 @@ type Expr struct {
 // is used before that call.
 type Func func(args []Value, buf []byte) (Value, []byte)
 
-// In tests whether x is one of the strings of list, which it sorts and
-// rids of repeats.
-func In(x *Expr, list [][]byte) *Expr {
-	list = slices.SortedFunc(slices.Values(list), bytes.Compare)
-
-	return &Expr{Op: OpIn, Strings: slices.CompactFunc(list, bytes.Equal), Args: []*Expr{x}}
+// In tests whether x is one of the strings of set, which it keeps.
+func In(x *Expr, set map[string]struct{}) *Expr {
+	return &Expr{Op: OpIn, Set: set, Args: []*Expr{x}}
 }
 
 // Call computes a function of at least one argument row by row.

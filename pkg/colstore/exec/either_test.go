@@ -141,13 +141,13 @@ func TestLongListsSkipBlocks(t *testing.T) {
 	tbl := buildTable(t, docs, "ts", layout{blockRows: 64, parts: 2})
 	snap := tbl.Snapshot()
 	defer snap.Release()
-	list := func(values ...string) [][]byte {
-		var out [][]byte
+	list := func(values ...string) map[string]struct{} {
+		out := map[string]struct{}{}
 		for _, v := range values {
-			out = append(out, []byte(v))
+			out[v] = struct{}{}
 		}
 		for i := 0; len(out) < 40; i++ {
-			out = append(out, []byte(fmt.Sprintf("nothing%d", i)))
+			out[fmt.Sprintf("nothing%d", i)] = struct{}{}
 		}
 
 		return out
