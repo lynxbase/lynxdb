@@ -266,3 +266,47 @@ func BenchmarkResultAsJSON(b *testing.B) {
 		})
 	}
 }
+
+// The values of a field read from its column are those that the rows hold,
+// and the zero value where a row does not hold the field.
+func TestValuesAreThoseOfTheRows(t *testing.T) {
+	tables := testData(t)
+	for _, text := range []string{
+		"source=logs | fields status, tags, `http.path`",
+		`source=logs | stats count() as n by host`,
+		`source=logs | where status >= 500 | fields _time, host, dur`,
+	} {
+		run := func() *Result {
+			t.Helper()
+			compiled, err := query.Compile(text)
+			if err != nil {
+				t.Fatalf("%s: %v", text, err)
+			}
+			res, err := Run(context.Background(), compiled.Plan, tables, Options{Now: testNow})
+			if err != nil {
+				t.Fatalf("%s: %v", text, err)
+			}
+
+			return res
+		}
+		rows := run().Maps()
+		names := map[string]bool{"absent": true}
+		for _, row := range rows {
+			for name := range row {
+				names[name] = true
+			}
+		}
+		for name := range names {
+			res := run()
+			got := res.Values(name)
+			if len(got) != len(rows) {
+				t.Fatalf("%s: %d values of %s for %d rows", text, len(got), name, len(rows))
+			}
+			for i := range rows {
+				if !reflect.DeepEqual(got[i], rows[i][name]) {
+					t.Errorf("%s: row %d, %s: %v from the column, %v from the row (columnar %v)", text, i, name, got[i], rows[i][name], res.Columnar)
+				}
+			}
+		}
+	}
+}

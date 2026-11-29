@@ -7,6 +7,7 @@ import (
 
 	"github.com/lynxbase/lynxdb/pkg/colstore/exec"
 	"github.com/lynxbase/lynxdb/pkg/colstore/variant"
+	"github.com/lynxbase/lynxdb/pkg/engine/pipeline"
 	"github.com/lynxbase/lynxdb/pkg/event"
 	"github.com/lynxbase/lynxdb/pkg/ir"
 	"github.com/lynxbase/lynxdb/pkg/timestamp"
@@ -43,6 +44,36 @@ func (r *Result) Maps() []map[string]event.Value {
 	}
 
 	return r.rows
+}
+
+// Values returns the values of the field name in the order of the rows,
+// the zero value where a row does not hold it, as the rows of Maps hold
+// them, without a map for each row.
+func (r *Result) Values(name string) []event.Value {
+	t := r.table
+	if r.rows != nil || t == nil {
+		rows := r.Maps()
+		out := make([]event.Value, len(rows))
+		for i, row := range rows {
+			out[i] = row[name]
+		}
+
+		return out
+	}
+	out := make([]event.Value, t.Rows)
+	kind := kindOf(r.schema, name)
+	for c := range t.Columns {
+		if t.Columns[c].Name != name {
+			continue
+		}
+		for i := range out {
+			if v := t.Value(i, c); v.Kind != exec.KindAny || !t.Columns[c].Field {
+				out[i] = pipeline.RowValue(v, kind)
+			}
+		}
+	}
+
+	return out
 }
 
 // AppendJSON appends row i as a JSON object: the columns the plan fixes in
