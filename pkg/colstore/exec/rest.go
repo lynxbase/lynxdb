@@ -88,6 +88,17 @@ func (r *resolver) fields(parts []*colstore.Handle, names *fieldNames, block int
 	}
 	paths := p.Paths()
 	refs := r.b.Columns()
+	// The chunks of the fields are asked for together, in one request for
+	// each run of them: one read for which rows hold a field and another for
+	// its values would each wait for the device.
+	r.wants = r.wants[:0]
+	for i := range refs {
+		if id := refs[i].PathID; (len(r.wants) == 0 || r.wants[len(r.wants)-1].ID != id) &&
+			(names.under == nil || inside(paths[id], names.under)) {
+			r.wants = append(r.wants, part.Want{ID: id})
+		}
+	}
+	r.b.Ahead(r.wants)
 	for i := range refs {
 		ref := &refs[i]
 		if ref.Count == 0 || ref.Kind < vec.KindNull || ref.Kind > vec.KindVariant {
