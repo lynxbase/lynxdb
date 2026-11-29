@@ -1268,9 +1268,13 @@ func (w *Writer) copyChunks(src *Part, i int, data, ents []byte) error {
 			continue
 		}
 		// The bytes taken over get a checksum of the copy's own, so they
-		// are checked against the block's here.
+		// are checked against the block's here: those before the index of
+		// the column's words, which the codes leave out.
 		ref, ok := b.Column(id, vec.KindString)
-		if !ok || ref.bad || count == 0 || count != ref.Count || !b.checked(ref, chunk) {
+		if !ok || ref.bad || count == 0 || count != ref.Count || ref.length > length {
+			return ErrCorrupt
+		}
+		if chunk = chunk[:ref.length]; !b.checked(ref, chunk) {
 			return ErrCorrupt
 		}
 		rest := chunk
