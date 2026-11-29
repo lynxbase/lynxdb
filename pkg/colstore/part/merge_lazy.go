@@ -74,17 +74,28 @@ func packedBody(chunk []byte, sparse bool) (body, rest []byte, rawLen, stride in
 	if n <= 0 {
 		return nil, nil, 0, 0, false
 	}
-	chunk = chunk[1+n:]
-	head, n := binary.Uvarint(chunk)
+	body, rest, rawLen, ok = packedSection(chunk, 1)
+
+	return body, rest, rawLen, int(unzigzag(length)), ok
+}
+
+// packedSection returns the packed section that follows the lengths of
+// count strings at the start of src, its size once unpacked and what
+// follows it, and false when the strings are stored otherwise.
+func packedSection(src []byte, count int) (body, rest []byte, rawLen int, ok bool) {
+	if src, ok = skipInts(src, count); !ok {
+		return nil, nil, 0, false
+	}
+	head, n := binary.Uvarint(src)
 	if n <= 0 || head&3 != blobPacked {
-		return nil, nil, 0, 0, false
+		return nil, nil, 0, false
 	}
 	size := head >> 2
-	raw, m := binary.Uvarint(chunk[n:])
-	if m <= 0 || size > uint64(len(chunk)-n-m) || raw > maxSectionSize {
-		return nil, nil, 0, 0, false
+	raw, m := binary.Uvarint(src[n:])
+	if m <= 0 || size > uint64(len(src)-n-m) || raw > maxSectionSize {
+		return nil, nil, 0, false
 	}
-
 	end := n + m + int(size)
-	return chunk[n+m : end], chunk[end:], int(raw), int(unzigzag(length)), true
+
+	return src[n+m : end], src[end:], int(raw), true
 }

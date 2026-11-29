@@ -276,9 +276,9 @@ func (b *Block) DecodeRows(ref *ColumnRef, rows []uint32, dst *vec.Column) error
 				return err
 			}
 		case encFlat:
-			body, _, rawLen, stride, ok := packedBody(b.data[ref.off:ref.off+ref.length], ref.flags&flagSparse != 0)
+			body, _, rawLen, _, ok := packedBody(b.data[ref.off:ref.off+ref.length], ref.flags&flagSparse != 0)
 			if ok {
-				return b.decodePackedRows(ref, rows, dst, body, rawLen, stride, ref.Count, nil)
+				return b.decodePackedRows(ref, rows, dst, body, rawLen, ref.Count, nil)
 			}
 		}
 	}

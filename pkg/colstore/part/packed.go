@@ -375,7 +375,7 @@ func (b *Block) pickedDictionaryRows(ref *ColumnRef, rows []uint32, dst *vec.Col
 	if n <= 0 || size < 2 || size > maxDictSize {
 		return false, ErrCorrupt
 	}
-	body, rest, rawLen, stride, ok := packedBody(dict[n:], false)
+	body, rest, rawLen, ok := packedSection(dict[n:], int(size))
 	if !ok {
 		return false, nil
 	}
@@ -394,10 +394,14 @@ func (b *Block) pickedDictionaryRows(ref *ColumnRef, rows []uint32, dst *vec.Col
 	if !readCodes(b.d.codes16, codeData[1:], codeData[0], width, int(size), unpack16) {
 		return false, ErrCorrupt
 	}
-	return true, b.decodePackedRows(ref, rows, dst, body, rawLen, stride, int(size), b.d.codes16)
+	return true, b.decodePackedRows(ref, rows, dst, body, rawLen, int(size), b.d.codes16)
 }
 
-func (b *Block) decodePackedRows(ref *ColumnRef, rows []uint32, dst *vec.Column, body []byte, rawLen, stride, entries int, codes []uint16) error {
+// decodePackedRows spells the strings of the rows listed from a packed
+// section body of rawLen bytes: the entries values in order or, when codes
+// are given, the entries of a dictionary, of which the section may leave out
+// the first, which is then empty.
+func (b *Block) decodePackedRows(ref *ColumnRef, rows []uint32, dst *vec.Column, body []byte, rawLen, entries int, codes []uint16) error {
 	if err := b.DecodePresence(ref, dst); err != nil {
 		return err
 	}
@@ -407,12 +411,17 @@ func (b *Block) decodePackedRows(ref *ColumnRef, rows []uint32, dst *vec.Column,
 	if err := r.open(body, rawLen, scratch); err != nil {
 		return err
 	}
-	if r.count != entries || r.stride != stride {
+	empty := entries - r.count
+	if empty != 0 && (codes == nil || empty != 1) {
 		return ErrCorrupt
 	}
+	stride := r.stride
 	b.selectedStrings(rows, dst, func(data []byte, i int) []byte {
 		if codes != nil {
-			i = int(codes[i])
+			i = int(codes[i]) - empty
+		}
+		if i < 0 {
+			return data
 		}
 		off := len(data)
 		data = slices.Grow(data, stride)[:off+stride]
@@ -607,6 +616,44 @@ func findPacked(dst []uint32, src []byte, rawLen int, want []byte) ([]uint32, er
 		if equal {
 			dst = append(dst, uint32(i))
 		}
+	}
+
+	return dst, nil
+}
+
+// findWithEmpty is findPacked for values whose lengths are lens, of which
+// the packed section body of rawLen bytes holds those that are not empty: it
+// appends to dst the numbers of the values that equal want.
+func findWithEmpty(dst []uint32, lens []int64, body []byte, rawLen int, want []byte) ([]uint32, error) {
+	if len(want) == 0 {
+		for i, n := range lens {
+			if n == 0 {
+				dst = append(dst, uint32(i))
+			}
+		}
+
+		return dst, nil
+	}
+	from := len(dst)
+	dst, err := findPacked(dst, body, rawLen, want)
+	if err != nil {
+		return dst, err
+	}
+	// The strings found are numbered among the values that are not empty,
+	// in order, and each becomes the number of its value in place.
+	at, held := from, uint32(0)
+	for i := 0; i < len(lens) && at < len(dst); i++ {
+		if lens[i] == 0 {
+			continue
+		}
+		if held == dst[at] {
+			dst[at] = uint32(i)
+			at++
+		}
+		held++
+	}
+	if at != len(dst) {
+		return dst[:from], ErrCorrupt
 	}
 
 	return dst, nil

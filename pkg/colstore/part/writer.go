@@ -1032,17 +1032,12 @@ func (w *Writer) encodeBytes(ent *dirEntry, c *shred.Column) {
 
 		return
 	}
-	// Identifiers, strings of one length, pack: as they are when few of
-	// them repeat, and as a dictionary when more do and that costs little
-	// more than the general codec, which reads several times slower.
+	// Identifiers, strings of one length or empty, pack: as they are when
+	// few of them repeat, and as a dictionary when more do and that costs
+	// little more than the general codec, which reads several times slower.
 	stride := 0
 	if w.packs(c.Kind) && c.Count >= minPackedStrings {
-		stride = len(c.Bytes(0))
-		for i := 1; i < c.Count && stride > 0; i++ {
-			if int(c.Ends[i]-c.Ends[i-1]) != stride {
-				stride = 0
-			}
-		}
+		stride = packStride(c)
 	}
 	slot := int(ent.pathID)*kindSlots + int(c.Kind)
 	lone := stride > 0 && w.dict.fewRepeats(c)
@@ -1322,12 +1317,10 @@ func (w *Writer) encodeDict(c *shred.Column, distinct int) bool {
 	w.block = binary.AppendUvarint(w.block, uint64(distinct))
 	w.ints = w.ints[:0]
 	w.dictBytes = w.dictBytes[:0]
-	stride := len(c.Bytes(int(d.first[d.order[0]])))
+	stride := 0
 	for _, entry := range d.order {
 		val := c.Bytes(int(d.first[entry]))
-		if len(val) != stride {
-			stride = 0
-		}
+		stride = packedLength(stride, len(val))
 		w.ints = append(w.ints, int64(len(val)))
 		w.dictBytes = append(w.dictBytes, val...)
 	}
@@ -1386,6 +1379,35 @@ func (w *Writer) encodeDict(c *shred.Column, distinct int) bool {
 // packs reports whether strings of kind may be stored as packed sections.
 func (w *Writer) packs(kind vec.Kind) bool {
 	return kind == vec.KindString && !w.opts.NoPacking && w.opts.Codec == CodecZstd
+}
+
+// packStride returns the length that every value of c but the empty ones
+// has, which a packed section of the values takes, or 0 when they have
+// several or none has any.
+func packStride(c *shred.Column) int {
+	stride, start := 0, uint32(0)
+	for _, end := range c.Ends[:c.Count] {
+		stride = packedLength(stride, int(end-start))
+		start = end
+	}
+
+	return max(stride, 0)
+}
+
+// packedLength adds a string of n bytes to stride, the length of the
+// strings before it that are not empty: 0 while each was, and -1 once two
+// differ. A packed section leaves the empty strings out, so that one empty
+// value or dictionary entry among identifiers does not send them all to the
+// general codec; the lengths before the section tell which are empty.
+func packedLength(stride, n int) int {
+	switch {
+	case n == 0 || n == stride || stride < 0:
+		return stride
+	case stride == 0:
+		return n
+	}
+
+	return -1
 }
 
 // appendValues appends the count values of the flat column at slot, laid
@@ -1702,10 +1724,11 @@ type dictBuilder struct {
 // earlier one before a column counts as having repeats worth finding.
 const maxRepeats = 32
 
-// fewRepeats reports whether nearly every value of c differs from all
-// values before it. When none of the first eighth of the values repeats, it
-// takes the rest to repeat as little: a column at the limit would show
-// repeats there but for a chance of about e^-(limit/64).
+// fewRepeats reports whether nearly every value of c that is not empty
+// differs from all values before it: a packed section leaves the empty ones
+// out, so they repeat nothing it holds. When none of the first eighth of the
+// values repeats, it takes the rest to repeat as little: a column at the
+// limit would show repeats there but for a chance of about e^-(limit/64).
 func (d *dictBuilder) fewRepeats(c *shred.Column) bool {
 	size := 64
 	for size < 2*c.Count {
@@ -1723,8 +1746,12 @@ func (d *dictBuilder) fewRepeats(c *shred.Column) bool {
 		if i == sample && repeats == 0 && limit >= 64 {
 			return true
 		}
+		v := c.Bytes(i)
+		if len(v) == 0 {
+			continue
+		}
 		// Zero marks an empty slot.
-		h := xxhash.Sum64(c.Bytes(i)) | 1
+		h := xxhash.Sum64(v) | 1
 		slot := h & mask
 		for seen[slot] != 0 && seen[slot] != h {
 			slot = (slot + 1) & mask

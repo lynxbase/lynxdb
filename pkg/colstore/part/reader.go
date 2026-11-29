@@ -2087,6 +2087,7 @@ func (b *Block) FindEqual(ref *ColumnRef, want []byte, dst []uint32) ([]uint32, 
 		}
 		chunk, texts = chunk[n:], int(entries)
 	}
+	lengths := chunk
 	if ok {
 		chunk, ok = skipInts(chunk, texts)
 	}
@@ -2102,10 +2103,36 @@ func (b *Block) FindEqual(ref *ColumnRef, want []byte, dst []uint32) ([]uint32, 
 	if !b.checked(ref, whole) {
 		return dst, false, ErrCorrupt
 	}
+	body := chunk[n+m : n+m+int(size)]
+	// The section leaves the empty strings out: of a dictionary, whose
+	// entries are distinct and in byte order, only the first can be one.
+	stride, _ := binary.Uvarint(body)
+	if stride == 0 || rawLen%stride != 0 || rawLen/stride > uint64(texts) {
+		return dst, false, ErrCorrupt
+	}
+	empty := texts - int(rawLen/stride)
 	from := len(dst)
-	dst, err := findPacked(dst, chunk[n+m:n+m+int(size)], int(rawLen), want)
+	var err error
+	switch {
+	case ref.enc == encDict && empty > 1:
+		err = ErrCorrupt
+	case ref.enc == encDict && len(want) == 0:
+		if empty == 1 {
+			dst = append(dst, 0)
+		}
+	case ref.enc == encDict:
+		if dst, err = findPacked(dst, body, int(rawLen), want); err == nil && len(dst) > from {
+			dst[from] += uint32(empty)
+		}
+	case empty == 0:
+		dst, err = findPacked(dst, body, int(rawLen), want)
+	default:
+		if b.d.ints, _, err = readInts(b.d.ints, lengths, texts, b.d); err == nil {
+			dst, err = findWithEmpty(dst, b.d.ints, body, int(rawLen), want)
+		}
+	}
 	if err != nil || len(dst) == from {
-		return dst, err == nil, err
+		return dst[:from], err == nil, err
 	}
 	if ref.enc == encDict {
 		entry, codes := dst[from], chunk[n+m+int(size):]
