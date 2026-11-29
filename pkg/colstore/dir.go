@@ -614,8 +614,22 @@ func (pf *PartFile) BeforeWrite(fn func() error) { pf.before = fn }
 
 // Abort discards the file.
 func (pf *PartFile) Abort() {
-	pf.f.Close()
+	if pf.f != nil {
+		pf.f.Close()
+	}
 	os.Remove(pf.tmp)
+}
+
+// park makes the written file durable and closes it, so that a load of many
+// parts holds no descriptor for each until Commit publishes them.
+func (pf *PartFile) park() error {
+	if err := syncFile(pf.f); err != nil {
+		return err
+	}
+	err := pf.f.Close()
+	pf.f = nil
+
+	return err
 }
 
 var _ io.Writer = (*PartFile)(nil)
@@ -640,7 +654,9 @@ func (d *Dir) commit(add []*PartFile, remove []*Handle, publish func(add, remove
 		}
 		handles = nil
 		for _, pf := range add {
-			pf.f.Close()
+			if pf.f != nil {
+				pf.f.Close()
+			}
 			if !recorded {
 				os.Remove(pf.tmp)
 				os.Remove(filepath.Join(d.path, pf.name))
@@ -757,11 +773,10 @@ func (d *Dir) appendLog(record []byte) error {
 
 // seal makes the file durable under its final name.
 func (pf *PartFile) seal(name string) error {
-	if err := syncFile(pf.f); err != nil {
-		return err
-	}
-	if err := pf.f.Close(); err != nil {
-		return err
+	if pf.f != nil {
+		if err := pf.park(); err != nil {
+			return err
+		}
 	}
 
 	return os.Rename(pf.tmp, name)

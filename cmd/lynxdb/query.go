@@ -19,7 +19,9 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/client"
 	"github.com/lynxbase/lynxdb/pkg/database"
 	"github.com/lynxbase/lynxdb/pkg/ingest/ndjson"
+	"github.com/lynxbase/lynxdb/pkg/ingest/parquet"
 	ingestpipeline "github.com/lynxbase/lynxdb/pkg/ingest/pipeline"
+	"github.com/lynxbase/lynxdb/pkg/ir"
 	"github.com/lynxbase/lynxdb/pkg/mem"
 	"github.com/lynxbase/lynxdb/pkg/ppl"
 	"github.com/lynxbase/lynxdb/pkg/query"
@@ -43,16 +45,17 @@ func init() {
 
 func newQueryCmd() *cobra.Command {
 	var (
-		file       string
-		sourcetype string
-		source     string
-		outputFile string
-		timeout    string
-		analyze    bool
-		failEmpty  bool
-		copyFlag   bool
-		explain    bool
-		rawMode    bool
+		file           string
+		sourcetype     string
+		source         string
+		outputFile     string
+		timeout        string
+		analyze        bool
+		failEmpty      bool
+		copyFlag       bool
+		explain        bool
+		rawMode        bool
+		binaryAsString bool
 	)
 
 	cmd := &cobra.Command{
@@ -87,6 +90,14 @@ main, and a local query that names no source reads main.`,
 			if err != nil {
 				return err
 			}
+			// An output file named *.parquet gets Parquet unless --format
+			// names another format.
+			if isParquetFile(outputFile) && (globalFormat == string(output.FormatAuto) || !cmd.Flags().Changed("format")) {
+				globalFormat = string(output.FormatParquet)
+			}
+			if err := checkParquetStdout(outputFile); err != nil {
+				return err
+			}
 
 			if file == "" {
 				if explain {
@@ -109,15 +120,16 @@ main, and a local query that names no source reads main.`,
 				return runLocalExplain(query, localQueryOptions)
 			}
 			lq := localQuery{
-				query:      query,
-				earliest:   tr.from,
-				latest:     tr.to,
-				source:     source,
-				sourcetype: sourcetype,
-				outputFile: outputFile,
-				failEmpty:  failEmpty,
-				analyze:    analyze,
-				raw:        rawMode,
+				query:          query,
+				earliest:       tr.from,
+				latest:         tr.to,
+				source:         source,
+				sourcetype:     sourcetype,
+				outputFile:     outputFile,
+				failEmpty:      failEmpty,
+				analyze:        analyze,
+				raw:            rawMode,
+				binaryAsString: binaryAsString,
 			}
 			if file == "-" {
 				return runQueryStdin(lq)
@@ -140,6 +152,7 @@ main, and a local query that names no source reads main.`,
 	f.BoolVar(&copyFlag, "copy", false, "Copy results to clipboard as TSV")
 	f.BoolVar(&explain, "explain", false, "Show query plan without executing")
 	f.BoolVar(&rawMode, "raw", false, "Disable auto-format detection (treat input as plain text)")
+	f.BoolVar(&binaryAsString, "binary-as-string", false, "Read Parquet binary columns without a string annotation as UTF-8 text, not hex")
 
 	return cmd
 }
@@ -164,6 +177,8 @@ type localQuery struct {
 	analyze    bool
 	// raw loads lines as text without extracting fields.
 	raw bool
+	// binaryAsString reads binary Parquet columns as text.
+	binaryAsString bool
 }
 
 func runQueryFile(lq localQuery, file string) error {
@@ -186,11 +201,7 @@ func runQueryFile(lq localQuery, file string) error {
 	defer db.Close()
 	start := time.Now()
 
-	format := ""
-	if !lq.raw {
-		format = detectFileFormat(matches[0])
-	}
-
+	format, detected := "", false
 	for _, path := range matches {
 		src := lq.source
 		if src == "" {
@@ -200,7 +211,14 @@ func runQueryFile(lq localQuery, file string) error {
 		if err != nil {
 			return fmt.Errorf("open %s: %w", path, err)
 		}
-		err = loadLocal(db, f, src, lq.sourcetype, format)
+		if startsAsParquet(f) {
+			err = loadLocalParquet(db, f, lq)
+		} else {
+			if !lq.raw && !detected {
+				format, detected = detectFileFormat(path), true
+			}
+			err = loadLocal(db, f, src, lq.sourcetype, format)
+		}
 		if closeErr := f.Close(); closeErr != nil && err == nil {
 			err = closeErr
 		}
@@ -210,6 +228,60 @@ func runQueryFile(lq localQuery, file string) error {
 	}
 
 	return runLocalQuery(db, lq, start)
+}
+
+// startsAsParquet reports whether f starts as a Parquet file, and leaves it
+// at its start.
+func startsAsParquet(f *os.File) bool {
+	head := make([]byte, len(parquet.Magic))
+	n, _ := f.ReadAt(head, 0)
+
+	return parquet.IsParquet(head[:n])
+}
+
+// loadLocalParquet loads a Parquet file into the index main, reading only
+// the columns that the query of lq can use.
+func loadLocalParquet(db *database.DB, f *os.File, lq localQuery) error {
+	st, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	_, err = db.LoadParquet(context.Background(), database.DefaultSource, f, st.Size(), lq.parquetOptions())
+
+	return err
+}
+
+// parquetOptions returns how lq loads Parquet input: only the columns that
+// its scans read.
+func (lq localQuery) parquetOptions() database.ParquetOptions {
+	opts := database.ParquetOptions{BinaryAsString: lq.binaryAsString}
+	if c, err := query.CompileWith(lq.query, localQueryOptions); err == nil {
+		opts.Fields = scannedFields(c.Plan)
+	}
+
+	return opts
+}
+
+// scannedFields returns the fields that the scans of plan read, those of
+// subqueries included, or nil when one of them reads every field.
+func scannedFields(plan *ir.Plan) []string {
+	fields := []string{}
+	all := false
+	ir.WalkPlan(plan.Root, func(n ir.Node) bool {
+		if sc, ok := n.(*ir.Scan); ok {
+			if sc.Columns == nil {
+				all = true
+			}
+			fields = append(fields, sc.Columns...)
+		}
+
+		return !all
+	})
+	if all {
+		return nil
+	}
+
+	return fields
 }
 
 // garbageAllowance bounds the heap awaiting collection in a process that
@@ -248,10 +320,18 @@ func runQueryStdin(lq localQuery) error {
 		src = "stdin"
 	}
 
-	var reader io.Reader = os.Stdin
+	in := bufio.NewReaderSize(os.Stdin, 64*1024)
+	if head, _ := in.Peek(len(parquet.Magic)); parquet.IsParquet(head) {
+		if _, err := db.LoadParquetFrom(context.Background(), database.DefaultSource, in, lq.parquetOptions()); err != nil {
+			return fmt.Errorf("load stdin: %w", err)
+		}
+
+		return runLocalQuery(db, lq, start)
+	}
+	var reader io.Reader = in
 	format := ""
 	if !lq.raw {
-		format, reader = detectReaderFormat(os.Stdin)
+		format, reader = detectReaderFormat(in)
 	}
 
 	if err := loadLocal(db, reader, src, lq.sourcetype, format); err != nil {
@@ -452,6 +532,7 @@ func printLocalResults(rows []map[string]interface{}, warnings []string, st *sta
 	if err := f.Format(w, rows); err != nil {
 		return fmt.Errorf("format output: %w", err)
 	}
+	printStringFields(f)
 
 	st.SerializeDuration = time.Since(serStart)
 	st.ResultRows = int64(len(rows))
@@ -502,7 +583,8 @@ func runQueryServer(query string, tr timeRange, timeout, outputFile string, fail
 func doQueryPlain(ctx context.Context, query, since, earliest, latest, outputFile string, failEmpty, analyze bool) error {
 	start := time.Now()
 
-	result, err := apiClient().Query(ctx, client.QueryRequest{
+	c := queryClient()
+	result, err := c.Query(ctx, client.QueryRequest{
 		Q:    query,
 		From: earliest,
 		To:   latest,
@@ -513,7 +595,7 @@ func doQueryPlain(ctx context.Context, query, since, earliest, latest, outputFil
 
 	// Handle async fallback (HTTP 202 → job).
 	if result.Type == client.ResultTypeJob && result.Job != nil {
-		return handleAsyncFallback(ctx, result.Job.JobID, outputFile, failEmpty, analyze)
+		return handleAsyncFallback(ctx, c, result.Job.JobID, outputFile, failEmpty, analyze)
 	}
 
 	rows := queryResultToRows(result)
@@ -565,8 +647,12 @@ func doQueryPlain(ctx context.Context, query, since, earliest, latest, outputFil
 func printFormattedRows(rows []map[string]interface{}, outputFile string) error {
 	if outputFile == "" {
 		f := output.DetectFormatWithOptions(output.Format(globalFormat), rows, humanOutputOptions(ui.Stdout))
+		if err := f.Format(os.Stdout, rows); err != nil {
+			return err
+		}
+		printStringFields(f)
 
-		return f.Format(os.Stdout, rows)
+		return nil
 	}
 	file, err := os.Create(outputFile)
 	if err != nil {
@@ -577,8 +663,43 @@ func printFormattedRows(rows []map[string]interface{}, outputFile string) error 
 		file.Close()
 		return fmt.Errorf("format output: %w", err)
 	}
+	printStringFields(f)
 
 	return file.Close()
+}
+
+// isParquetFile reports whether path is named *.parquet.
+func isParquetFile(path string) bool {
+	return strings.EqualFold(filepath.Ext(path), ".parquet")
+}
+
+// checkParquetStdout refuses to write Parquet, which is binary, to a
+// terminal.
+func checkParquetStdout(outputFile string) error {
+	if outputFile == "" && output.Format(globalFormat) == output.FormatParquet && isTTY() {
+		return usageError("parquet output is binary; write it to a file with -o results.parquet")
+	}
+
+	return nil
+}
+
+// printStringFields names, on stderr, the fields that Parquet output wrote
+// as strings although their values were not all strings.
+func printStringFields(f output.Formatter) {
+	if pf, ok := f.(*output.ParquetFormatter); ok && len(pf.StringFields) > 0 {
+		printWarning("fields written as strings: %s", strings.Join(pf.StringFields, ", "))
+	}
+}
+
+// queryClient returns the client that runs a server query. For Parquet it
+// decodes numbers as json.Number: a column needs to tell an integer from a
+// float, and a float64 does not hold every int64.
+func queryClient() *client.Client {
+	if output.Format(globalFormat) == output.FormatParquet {
+		return newAPIClient(client.WithUseNumber())
+	}
+
+	return apiClient()
 }
 
 func printQueryInsightFooter(st *stats.QueryStats) {
@@ -650,10 +771,10 @@ func buildQueryStatsFromMeta(meta client.Meta, rowsReturned int64, totalDuration
 	return st
 }
 
-func handleAsyncFallback(ctx context.Context, jobID, outputFile string, failEmpty, analyze bool) error {
+func handleAsyncFallback(ctx context.Context, c *client.Client, jobID, outputFile string, failEmpty, analyze bool) error {
 	start := time.Now()
 
-	result, err := apiClient().PollJob(ctx, jobID, nil)
+	result, err := c.PollJob(ctx, jobID, nil)
 	if err != nil {
 		var apiErr *client.APIError
 		if errors.As(err, &apiErr) {

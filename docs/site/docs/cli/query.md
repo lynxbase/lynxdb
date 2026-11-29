@@ -44,9 +44,10 @@ Both modes use descending event time for a search. Use `sort` to select another 
 | `--copy` | | `false` | server | Copy the result rows to the clipboard as TSV |
 | `--file` | `-f` | | local | Load a file or glob pattern, or standard input for `-`, and query it in process |
 | `--raw` | | `false` | local | Do not detect a log format while loading |
+| `--binary-as-string` | | `false` | local | Read binary Parquet columns without a string annotation as UTF-8 text instead of hex |
 | `--source` | | file path or `stdin` | local | `source` field of the loaded text lines |
 | `--sourcetype` | | | local | `sourcetype` field of the loaded text lines |
-| `--output` | `-o` | | all | Write the result rows to a file instead of stdout |
+| `--output` | `-o` | | all | Write the result rows to a file instead of stdout; a name ending in `.parquet` writes [Parquet](./output-formats.md#parquet) unless `--format` names another format |
 | `--analyze` | | `false` | all | Print an execution profile instead of the statistics line |
 | `--fail-on-empty` | | `false` | all | Exit with code 6 when the query returns no rows |
 | `--explain` | | `false` | all | Print the compiled plans and exit without running the query |
@@ -136,7 +137,14 @@ Lines load the way [`POST /api/v1/ingest/raw`](../api/ingest.md) takes them:
     ℹ Detected Combined (100% of lines); fields are extracted while loading. Use --raw to disable.
   ```
 
-`--raw` turns format detection off; the timestamp and `key=value` extraction still apply. Detection runs on the first file that matches `--file` and applies to all of them. A line longer than 1 MiB stops the load with an error.
+`--raw` turns format detection off; the timestamp and `key=value` extraction still apply. Detection runs on the first text file that matches `--file` and applies to all of them. A line longer than 1 MiB stops the load with an error.
+
+A Parquet file, told by its first bytes whatever its name, loads as [`POST /api/v1/ingest`](../api/ingest.md#parquet-files) loads one, with the same types: each row becomes an event, its time comes from the first of the time fields that is a column, or else from the file's first timestamp column. Only the columns that the query uses are read, so `stats count() by ServiceName` over a wide file reads one column besides the time. `--binary-as-string` reads binary columns without a string annotation as text instead of hex. `--source` and `--sourcetype` do not apply to Parquet rows.
+
+```bash
+lynxdb query --file 'otel/*.parquet' 'where SeverityNumber >= 17 | stats count() by ServiceName'
+lynxdb query --file events.parquet 'level=error' -o errors.parquet
+```
 
 A local query prints statistics to stderr, so stdout carries only rows:
 
@@ -229,9 +237,10 @@ A query can come back with warnings: what the query could not know to be an erro
 lynxdb query 'source=main | stats count() by host' --format csv > hosts.csv
 lynxdb query 'source=main level=ERROR | fields _time, host, path' --since 1h | jq -r .path
 lynxdb query 'source=main | stats count() as n by status | sort - n' --format table
+lynxdb query 'source=main level=ERROR' --since 1h -o errors.parquet
 ```
 
-[Output Formats](./output-formats.md) describes each format.
+[Output Formats](./output-formats.md) describes each format, and [Parquet](./output-formats.md#parquet) the column types of a Parquet file.
 
 ## Scripting
 

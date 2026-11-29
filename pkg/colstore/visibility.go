@@ -114,7 +114,7 @@ func (s *Store) copyBlocks(dst []readBlock, b *shred.Batch, from int) []readBloc
 		b.CopyRows(block, from, end)
 		open := sync.OnceValues(func() (*Handle, error) {
 			defer shred.Put(block)
-			return memoryBlock(block, s.opts.SortKey)
+			return memoryBlock(block, s.opts.SortKey, s.opts.Part.NoWords)
 		})
 		dst = append(dst, readBlock{first: from, open: open})
 		from = end
@@ -122,10 +122,15 @@ func (s *Store) copyBlocks(dst []readBlock, b *shred.Batch, from int) []readBloc
 	return dst
 }
 
-func memoryBlock(b *shred.Batch, key []string) (*Handle, error) {
+func memoryBlock(b *shred.Batch, key, noWords []string) (*Handle, error) {
 	var buf bytes.Buffer
 	b.SortBy(key)
-	opts := part.Options{Ordered: true, SortKey: key, NoTokenFilter: true, NoPacking: true, Codec: part.CodecNone, Level: part.LevelFastest}
+	// The block has no filter, and free-text search skips the paths
+	// without words as it does in runs.
+	opts := part.Options{
+		Ordered: true, SortKey: key, NoTokenFilter: true, NoPacking: true, Codec: part.CodecNone, Level: part.LevelFastest,
+		NoWords: noWords,
+	}
 	pw, _ := runWriters.Get().(*part.Writer)
 	if pw == nil {
 		pw = part.NewWriter(&buf, opts)

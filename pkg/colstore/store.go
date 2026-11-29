@@ -186,6 +186,9 @@ type Store struct {
 	syncBegun, syncEnded uint64
 	syncErr              error
 
+	// loads counts the calls of Load under way, which Close waits for.
+	loads sync.WaitGroup
+
 	// closed is set when Close begins; closing runs it once.
 	closed   atomic.Bool
 	closing  sync.Once
@@ -243,6 +246,12 @@ func OpenStore(path string, opts StoreOptions) (*Store, error) {
 		part.SetDictionaryMemory(int64(memory / dictionaryMemoryShare))
 	}
 	opts.Part.Ordered, opts.Part.SortKey = true, opts.SortKey
+	// The time fields are times, which free-text search does not split
+	// into words.
+	opts.Part.NoWords = opts.TimeFields
+	if opts.TimeField != "" {
+		opts.Part.NoWords = append([]string{opts.TimeField}, opts.TimeFields...)
+	}
 	dir, err := OpenDir(path)
 	if err != nil {
 		return nil, err
@@ -295,6 +304,7 @@ func (s *Store) Close() error {
 		s.appending.Lock()
 		//nolint:staticcheck // The lock is taken only to wait for the calls of Append under way.
 		s.appending.Unlock()
+		s.loads.Wait()
 		close(s.done)
 		<-s.flushing
 		syncErr := s.flush(0)
@@ -651,7 +661,7 @@ func (s *Store) writeBuffers(age time.Duration, full bool) error {
 	if len(taken) > 0 {
 		s.flushWrites.Add(1)
 		var files []*PartFile
-		if files, err = s.writeRuns(taken, rec.sorted); err == nil {
+		if files, err = s.writeRuns(taken, rec.sorted, nil); err == nil {
 			if err = s.publishFlush(rec, files); err == nil {
 				s.noteArrival(files)
 			}

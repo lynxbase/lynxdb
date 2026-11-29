@@ -87,15 +87,19 @@ func readAnchorShape(r *reader, a *anchorShape) []byte {
 	a.radixBits, a.headDigits, a.frac = 0, 0, 0
 	if a.form == formStamp {
 		layout := r.bytes(2)
-		if r.bad || layout[0] > 9 || int(layout[1]) > maxStampZone {
+		if r.bad || layout[0] > stampCanonical+9 || int(layout[1]) > maxStampZone {
 			return nil
 		}
 		a.frac, a.zone = int(layout[0]), r.bytes(uint64(layout[1]))
-		if r.bad || !stampsZone(a.zone) {
+		_, canonical := canonicalDigits(a.frac)
+		if r.bad || !stampsZone(a.zone) || canonical && string(a.zone) != "Z" {
 			return nil
 		}
 		a.stride = stampDate + len(a.zone)
-		if a.frac > 0 {
+		switch {
+		case canonical:
+			a.stride = maxCanonical
+		case a.frac > 0:
 			a.stride += 1 + a.frac
 		}
 		a.from, a.to = 0, a.stride

@@ -2,14 +2,14 @@
 sidebar_position: 2
 title: REST API log ingestion and indexes
 sidebar_label: Ingest
-description: NDJSON event ingest, raw log text ingest, and the calls that create, describe and list indexes.
+description: NDJSON and Parquet event ingest, raw log text ingest, and the calls that create, describe and list indexes.
 ---
 
 # Ingest API
 
 | Endpoint | Use it for | Body |
 |---|---|---|
-| `POST /api/v1/ingest` | Structured events | NDJSON, one JSON object per line |
+| `POST /api/v1/ingest` | Structured events | NDJSON, one JSON object per line, or a [Parquet file](#parquet-files) |
 | `POST /api/v1/ingest/raw` | Log files and streams | Log text, one event per line |
 
 Shippers that speak Elasticsearch, Splunk HEC or OTLP can also use the [compatibility endpoints](./compatibility.md). When authentication is on, the ingest endpoints need a key with `ingest` scope.
@@ -21,6 +21,7 @@ Every index keeps its events in a columnar store of its own. An index comes into
 - **Time.** An event's time is the value of the first of the index's time fields that it holds; `storage.time_fields` gives `_time`, `timestamp`, `@timestamp`, `time` and `ts`. The value is a number of seconds, milliseconds, microseconds or nanoseconds since the Unix epoch, told apart by its size, or text in one of the [forms that raw ingest reads](#post-ingestraw). An event without one gets the time it arrived.
 - **Text.** `POST /ingest` takes JSON objects only and counts any other line as failed. `POST /ingest/raw` keeps a line of text as an event holding it in `_raw`. A JSON event has no `_raw`.
 - **Fields.** The members of a nested object are read as columns named by their path, such as `order.id`. A query result holds only the fields an event has: a field the event lacks is absent, not `null`.
+- **One field, several values.** A dotted key and a nested object name the same field: `{"a.b": 1}` and `{"a": {"b": 1}}` both hold `a.b`. An event that has values for one field both ways, at any depth, or under a key repeated in one object, keeps all of them as an array in the order they appear: `{"a.b":"flat","a":{"b":"nested"}}` holds `a.b` as `["flat","nested"]`, and a search for either value finds it. This holds on every route that takes JSON events, the Elasticsearch bulk endpoints, Splunk HEC and local mode included.
 - **Retention.** Events are removed, partition by partition, once their partition ended longer ago than `retention` (7 days by default). An event that arrives for such a partition is not stored: the answer counts it as `expired`, and the `lynxdb_ingest_events_expired_total` metric counts it for every protocol. `retention: 0s` keeps everything. See [Retention](../operations/retention.md).
 - **Visibility.** A query sees events whose ingest requests completed before it started, including events still in memory. The store writes buffered events on its flush interval (one second by default) or when the buffer fills. The Elasticsearch bulk endpoints, and Splunk HEC requests that carry an acknowledgement channel, make the events durable before they answer.
 
@@ -77,6 +78,57 @@ A body sent without `Content-Length`, and a compressed body, is appended as it i
 ```
 
 Sending such a body again repeats the lines already taken.
+
+## Parquet files
+
+`POST /ingest` takes a Parquet file as its body: one sent with `Content-Type: application/vnd.apache.parquet`, or a body that starts with the bytes `PAR1` of a Parquet file. Each row becomes an event and each column a field. The index is the `index` query parameter, else the `X-Index` header, else `main`.
+
+```bash
+curl -s -X POST 'localhost:3100/api/v1/ingest?index=otel_logs' \
+  -H 'Content-Type: application/vnd.apache.parquet' \
+  -T otel/part_000.parquet
+```
+
+```json
+{"data": {"accepted": 1000000, "failed": 0, "expired": 0, "combined_fields": ["ResourceAttributes.host.name"], "folded_into_time": ["Timestamp", "TimestampTime"]}}
+```
+
+`accepted`, `failed` and `expired` count what an NDJSON body's do; `failed` is always 0. `combined_fields` lists the fields for which some rows had values under a dotted name and a nested path, and kept them all as an array, as [JSON events do](#how-events-are-stored); it is absent when there are none. `folded_into_time` lists the timestamp and date columns whose every value is the event's time cut to one unit, such as the column that gives the time and a copy of it in whole seconds; it is absent when there are none. `binary_as_string=true` reads binary columns as text, see the table below. `cores=N` bounds the cores that the load keeps busy at once, decoding and writing together, so that queries on a busy server keep the others; without it the load uses every core.
+
+The file loads whole or not at all:
+
+- Its events become visible together, once the whole file has loaded. A query that runs during the load sees none of them.
+- A file that is cut short, damaged or unreadable stores no events. The answer is `400 INVALID_REQUEST`, and its message names the row group where reading stopped, such as `row group 17 of 1624: ...`. Loading the file again therefore stores no event twice.
+- Rows refused one at a time do not fail the file: a row older than the retention is counted as `expired`.
+
+The server keeps the body in a file under its data directory while it loads it, because a Parquet file is read from its end, and removes it afterwards. A load therefore needs free disk space for the file besides the events it stores, while the memory it takes does not grow with the size of the file. The row groups of a file are read on all cores at once; a file of one row group is read on one. `ingest.max_body_size` bounds the body as it does an NDJSON body, so raise it to the size of the largest file: `LYNXDB_INGEST_MAX_BODY_SIZE=64gb`. Authentication, the index settings and retention apply as for NDJSON.
+
+| Column | Field |
+|---|---|
+| `INT8` to `INT64`, `UINT8` to `UINT32` | Integer |
+| `UINT64` | Integer; a value above 9223372036854775807 keeps every digit, as a JSON number that large does |
+| `FLOAT`, `DOUBLE`, `FLOAT16` | Float |
+| `BOOLEAN` | Boolean |
+| `STRING`, `ENUM`, `JSON` | Text |
+| `DECIMAL` with scale 0 | Integer, every digit kept beyond 64 bits |
+| `DECIMAL` of up to 15 digits | Float |
+| `DECIMAL` of more digits | Text with every digit: `1234567890.1234567890` |
+| `TIMESTAMP`, in milliseconds, microseconds or nanoseconds, and `INT96` | Text in the layout of `_time`, in UTC: `2024-05-01T12:34:56.789Z`. A timestamp not adjusted to UTC is read as UTC |
+| `DATE` | The time at 00:00 UTC: `2024-02-29T00:00:00Z` |
+| `TIME` | The time of day: `12:34:56.5` |
+| `UUID` | Text in the 8-4-4-4-12 form: `5b8efff7-9803-8103-d269-b633813fc60c` |
+| Binary without a string annotation, of variable or fixed length | Lowercase hex, in every row: a 16-byte trace ID becomes `5b8efff798038103d269b633813fc60c`. With `binary_as_string=true`, UTF-8 text, each invalid byte replaced by U+FFFD |
+| `BSON`, `INTERVAL`, geometry | Lowercase hex |
+| List, or a repeated field | An array; a null element stays `null` |
+| Struct | A field per member, named by its path: `resource.host` |
+| Map | A field per key, named by the map and the key: `ResourceAttributes.host.name`. A key that is not text names the field by its text |
+| Null | No field: the event lacks it, as it lacks a JSON member that is not there |
+
+A map key that holds a dot, such as `host.name`, names the same field as a `host` struct with a `name` member; a row that has values for one field under both keeps them all as an array, in the order of the file's columns.
+
+An event's time is the value of the first of the index's time fields that is a column of the file, or a member of a struct in it. In a file that has none of them, its first timestamp column gives the time, so a file of OpenTelemetry logs takes its `Timestamp` without settings. A row without a value there gets the time the load began, and so does a timestamp outside the years 1677 to 2262, which a time in nanoseconds cannot hold. The column that gives the time stays a field of its own, except a column named `_time`, and queries see its text as before. The store keeps the text of timestamp columns as numbers, and as differences from the event times where they follow them, so a column in `folded_into_time` takes next to no space. Free-text search does not look at the index's [time fields](../ppl/search-and-types.md#lynxdb-behavior); a term or a `where` on one reads its values.
+
+Files written by DuckDB, Apache Arrow and pyarrow, Polars, ClickHouse, Spark and parquet-mr load, uncompressed or compressed with snappy, gzip, zstd, LZ4 (both the Hadoop framing of the `LZ4` codec and `LZ4_RAW`) or brotli, in data pages of version 1 or 2.
 
 ## POST /ingest/raw
 
@@ -266,9 +318,9 @@ With authentication on, listing requires `query` or `admin`. All three changes r
 
 | HTTP | Code | When |
 |---|---|---|
-| 400 | `VALIDATION_ERROR` | An invalid index name or index setting, or an `X-Index`, `X-Source`, `X-Source-Type` or `X-Host` header longer than 256 characters |
+| 400 | `VALIDATION_ERROR` | An invalid index name or index setting, an `X-Index`, `X-Source`, `X-Source-Type` or `X-Host` header longer than 256 characters, `binary_as_string` other than `true` or `false`, or `cores` other than a positive integer |
 | 400 | `INVALID_JSON` | The body of `PUT /indexes/{index}` is not a JSON object of the settings |
-| 400 | `INVALID_REQUEST` | The body could not be read |
+| 400 | `INVALID_REQUEST` | The body could not be read, or a Parquet body is not a file that loads; nothing of it was stored |
 | 400 | | The `Content-Encoding` is not `gzip`, `zstd` or `snappy`: `{"error": {"type": "invalid_request", ...}, "status": 400}` |
 | 401 | `AUTH_REQUIRED`, `INVALID_TOKEN` | Missing or wrong credentials |
 | 403 | `FORBIDDEN` | The key lacks `ingest` scope |
@@ -282,7 +334,7 @@ With authentication on, listing requires `query` or `admin`. All three changes r
 
 ## Related
 
-- [`lynxdb ingest`](../cli/ingest.md): send files and pipes to `/api/v1/ingest/raw`
+- [`lynxdb ingest`](../cli/ingest.md): send files and pipes, Parquet files included
 - [Compatibility endpoints](./compatibility.md): Elasticsearch, Splunk HEC, OTLP
 - [Ingest data guide](../guides/ingest-data.md)
 - [Ingest configuration](../configuration/ingest.md)

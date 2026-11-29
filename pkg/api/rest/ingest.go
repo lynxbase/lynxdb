@@ -1,13 +1,16 @@
 package rest
 
 import (
+	"bufio"
 	"bytes"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"mime"
 	"net/http"
 	"slices"
+	"strconv"
 	"sync"
 
 	"github.com/lynxbase/lynxdb/pkg/auth"
@@ -17,6 +20,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/engine/columnar"
 	"github.com/lynxbase/lynxdb/pkg/ingest/limits"
 	"github.com/lynxbase/lynxdb/pkg/ingest/ndjson"
+	"github.com/lynxbase/lynxdb/pkg/ingest/parquet"
 	"github.com/lynxbase/lynxdb/pkg/ingest/pipeline"
 )
 
@@ -211,10 +215,15 @@ func (s *Server) handleIngestEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	index := requestIndex(r, false)
+	body := bufio.NewReaderSize(r.Body, bodyPeek)
+	if isParquet(r, body) {
+		s.handleIngestParquet(w, r, index, body)
+		return
+	}
 	var accepted, rejected, expired int64
 	size := 0
 	var appendErr error
-	readErr := readLines(r.Body, func(lines []byte) error {
+	readErr := readLines(body, func(lines []byte) error {
 		done, err := s.db.AppendObjects(index, lines)
 		accepted, rejected, expired = accepted+done.Rows, rejected+done.Rejected, expired+done.Expired
 		size += len(lines)
@@ -335,4 +344,97 @@ func (s *Server) handleIngestRaw(w http.ResponseWriter, r *http.Request) {
 			"Use smaller batches or increase ingest.max_body_size."
 	}
 	respondData(w, http.StatusOK, resp)
+}
+
+// bodyPeek is the buffer that the start of an ingest body is read into to
+// tell its format.
+const bodyPeek = 64 << 10
+
+// isParquet reports whether a body to POST /ingest is a Parquet file: its
+// media type says so, or it starts with the magic bytes of one, which no
+// JSON object does.
+func isParquet(r *http.Request, body *bufio.Reader) bool {
+	if mt, _, err := mime.ParseMediaType(r.Header.Get("Content-Type")); err == nil && mt == parquet.MediaType {
+		return true
+	}
+	head, _ := body.Peek(len(parquet.Magic))
+
+	return parquet.IsParquet(head)
+}
+
+// handleIngestParquet loads a Parquet file, which the body holds whole, into
+// an index as one unit, and answers with the counts that an NDJSON body
+// gets and the fields whose values it kept as arrays.
+func (s *Server) handleIngestParquet(w http.ResponseWriter, r *http.Request, index string, body io.Reader) {
+	opts := database.ParquetOptions{}
+	switch v := r.URL.Query().Get("binary_as_string"); v {
+	case "", "false":
+	case "true":
+		opts.BinaryAsString = true
+	default:
+		respondError(w, ErrCodeValidationError, http.StatusBadRequest,
+			fmt.Sprintf("binary_as_string must be true or false, not %q", v))
+		return
+	}
+	if v := r.URL.Query().Get("cores"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 {
+			respondError(w, ErrCodeValidationError, http.StatusBadRequest,
+				fmt.Sprintf("cores must be a positive integer, not %q", v))
+			return
+		}
+		opts.Cores = n
+	}
+	counted := &countingBody{r: body}
+	done, err := s.db.LoadParquetFrom(r.Context(), index, counted, opts)
+	if err != nil {
+		s.promMetrics.RecordIngestError()
+		var wire *http.MaxBytesError
+		var decoded *limits.TooLargeError
+		switch {
+		case errors.As(err, &wire):
+			respondError(w, ErrCodeInvalidRequest, http.StatusRequestEntityTooLarge,
+				fmt.Sprintf("request body exceeds %d bytes; nothing was stored", wire.Limit),
+				WithSuggestion("Raise ingest.max_body_size to the size of the file."))
+		case errors.As(err, &decoded):
+			respondError(w, ErrCodeInvalidRequest, http.StatusRequestEntityTooLarge,
+				decoded.Error()+"; nothing was stored",
+				WithSuggestion("Raise ingest.max_body_size to the size of the file."))
+		case errors.Is(err, database.ErrBody):
+			respondError(w, ErrCodeInvalidRequest, http.StatusBadRequest,
+				"request body is cut short or does not decode; nothing was stored")
+		case parquet.IsFileError(err):
+			respondError(w, ErrCodeInvalidRequest, http.StatusBadRequest,
+				fmt.Sprintf("the body is not a Parquet file that loads: %v; nothing was stored", err))
+		default:
+			respondIngestError(w, err)
+		}
+		return
+	}
+	s.promMetrics.RecordIngest(int(done.Rows), int(counted.n))
+	resp := map[string]interface{}{
+		"accepted": done.Rows,
+		"failed":   0,
+		"expired":  done.Expired,
+	}
+	if len(done.Combined) > 0 {
+		resp["combined_fields"] = done.Combined
+	}
+	if len(done.Folded) > 0 {
+		resp["folded_into_time"] = done.Folded
+	}
+	respondData(w, http.StatusOK, resp)
+}
+
+// countingBody counts the bytes read through it.
+type countingBody struct {
+	r io.Reader
+	n int64
+}
+
+func (c *countingBody) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += int64(n)
+
+	return n, err
 }

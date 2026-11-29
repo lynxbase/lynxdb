@@ -44,6 +44,11 @@ Tokens are maximal runs of letters and digits, compared in lower case.
   field of the event, also those inside arrays and objects, and its numbers
   for a term of digits. An event that arrived as a line of text has its text
   in `_raw`, which free text searches with the fields extracted from it.
+- Free text leaves out the index's [time fields](../configuration/storage.md#event-time),
+  as OpenSearch leaves out date fields: with `time_fields: ["Timestamp"]`,
+  `search 2025` finds no event through `Timestamp`, whether it holds text or
+  a number. A term on the field, such as `Timestamp="2025-09-23T00:00:16Z"`,
+  and `where` read its values as for any other field.
 - A wildcard in a free-text term matches within one token: `conn*` matches
   `connection`, `*fused` matches `refused`, `us?r` matches `user`.
 - OpenSearch analyzes text fields, so a field comparison on a text field

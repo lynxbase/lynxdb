@@ -241,7 +241,7 @@ func (p *Part) recentPayload(rows []recentRow) ([]byte, error) {
 	}
 	batch.Rows, batch.Bytes = len(rows), totalBytes
 	var buf bytes.Buffer
-	w := NewWriter(&buf, Options{NoTokenFilter: true, Level: LevelFastest})
+	w := NewWriter(&buf, Options{NoTokenFilter: true, Level: LevelFastest, NoWords: p.noWordPaths()})
 	if err := w.WriteBatch(batch); err != nil {
 		return nil, err
 	}
@@ -249,4 +249,17 @@ func (p *Part) recentPayload(rows []recentRow) ([]byte, error) {
 		return nil, err
 	}
 	return buf.Bytes(), nil
+}
+
+// noWordPaths returns the paths without words, which the recent fields keep
+// so that a search of them skips the same paths.
+func (p *Part) noWordPaths() []string {
+	var paths []string
+	for id, no := range p.noWords {
+		if no {
+			paths = append(paths, p.paths[id])
+		}
+	}
+
+	return paths
 }

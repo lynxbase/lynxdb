@@ -195,6 +195,8 @@ func (w *worker) decide(p *pred) verdict {
 // its path, holds the pattern. It decodes the values of every string column
 // that is not a constant and whose token filter admits the pattern, tests a
 // dictionary once per entry, and finds the rows of the values that match.
+// Paths that the token filters leave out, the time fields of a store, are
+// not searched.
 // holds reports whether a value holds the pattern: a string as it is, a
 // variant in one of the strings inside it.
 func (w *worker) holds(p *pred, inside bool, value []byte) bool {
@@ -237,7 +239,8 @@ func (w *worker) evalAny(p *pred, depth int) (verdict, error) {
 		// A variant holds strings too: the elements of an array, the
 		// members of an object.
 		inside := ref.Kind == vec.KindVariant
-		if (ref.Kind != vec.KindString && !inside) || ref.Count == 0 || (!inside && ref.Const() && !p.pat.Match(ref.ConstBytes())) {
+		if (ref.Kind != vec.KindString && !inside) || ref.Count == 0 || w.b.NoWords(ref.PathID) ||
+			(!inside && ref.Const() && !p.pat.Match(ref.ConstBytes())) {
 			continue
 		}
 		if !inside && ref.Const() && ref.Count == w.rows {
@@ -345,7 +348,7 @@ func (w *worker) anyNumber(n int64, cols []part.ColumnRef, m []uint8) (bool, err
 	whole := float64(n)
 	for i := range cols {
 		ref := &cols[i]
-		if ref.Count == 0 {
+		if ref.Count == 0 || w.b.NoWords(ref.PathID) {
 			continue
 		}
 		switch ref.Kind {

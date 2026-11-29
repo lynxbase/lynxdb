@@ -42,12 +42,14 @@ const (
 // in, cut into parts of disjoint key ranges that are written side by side,
 // and returns the files, which the caller commits. It sorts the batches; a
 // part merges the sorted rows of several by key.
-func (s *Store) writeRuns(batches []*shred.Batch, sorted chan struct{}) ([]*PartFile, error) {
+func (s *Store) writeRuns(batches []*shred.Batch, sorted chan struct{}, cores coreGate) ([]*PartFile, error) {
 	buckets := make([][]shred.TimeBucket, len(batches))
 	// Each of the flushes that write at once sorts and writes on half of
 	// the CPUs, which bounds the buffers of sorting and encoding they hold.
 	workers := max(2, runtime.GOMAXPROCS(0)/2)
 	sideBySide(len(batches), workers, func(i int) {
+		cores.enter()
+		defer cores.leave()
 		b := batches[i]
 		if s.opts.Partition > 0 {
 			buckets[i] = b.SortByTimeBuckets(nil, int64(s.opts.Partition), s.opts.SortKey)
@@ -77,7 +79,11 @@ func (s *Store) writeRuns(batches []*shred.Batch, sorted chan struct{}) ([]*Part
 	}
 	files := make([]*PartFile, len(parts))
 	errs := make([]error, len(parts))
-	sideBySide(len(parts), workers, func(i int) { files[i], errs[i] = s.writeRunPart(&parts[i]) })
+	sideBySide(len(parts), workers, func(i int) {
+		cores.enter()
+		defer cores.leave()
+		files[i], errs[i] = s.writeRunPart(&parts[i])
+	})
 	if err := errors.Join(errs...); err != nil {
 		for _, pf := range files {
 			if pf != nil {
@@ -360,6 +366,22 @@ func (k *keyCursor) appendKey(dst []byte, row int) []byte {
 	}
 
 	return dst
+}
+
+// coreGate bounds the units of work that run at once, each holding one of
+// its slots while it runs; a nil gate bounds none.
+type coreGate chan struct{}
+
+func (g coreGate) enter() {
+	if g != nil {
+		g <- struct{}{}
+	}
+}
+
+func (g coreGate) leave() {
+	if g != nil {
+		<-g
+	}
 }
 
 // sideBySide calls fn for every i below n on workers goroutines at most.

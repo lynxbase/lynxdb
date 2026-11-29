@@ -2,20 +2,20 @@
 sidebar_position: 5
 title: lynxdb ingest
 sidebar_label: ingest
-description: Send log lines, NDJSON, CSV and Elasticsearch bulk files to a LynxDB server.
+description: Send log lines, NDJSON, CSV, Elasticsearch bulk and Parquet files to a LynxDB server.
 ---
 
 # ingest
 
-`lynxdb ingest` sends a file, or standard input, to a running server in batches.
+`lynxdb ingest` sends files, or standard input, to a running server.
 
 ```
-lynxdb ingest [file] [flags]
+lynxdb ingest [file ...] [flags]
 ```
 
 **Alias:** `i`
 
-With no file, or with `-`, it reads standard input. On a terminal it shows a progress bar for a file and a running count for standard input. To query a file without a server, use [`lynxdb query --file`](./query.md#local-mode-files-and-stdin) instead.
+With no file, or with `-`, it reads standard input. A file may be a glob pattern, such as `'otel/part_*.parquet'`; quote it so the shell does not expand it. On a terminal it shows a progress bar for a file and a running count for standard input. To query a file without a server, use [`lynxdb query --file`](./query.md#local-mode-files-and-stdin) instead.
 
 ## Formats
 
@@ -27,9 +27,10 @@ With no file, or with `-`, it reads standard input. On a terminal it shows a pro
 | `ndjson` | One JSON object per line, stored as it is. | `POST /api/v1/ingest` |
 | `csv` | A header row, then one row per event. | `POST /api/v1/ingest`, one JSON object per row |
 | `esbulk` | An Elasticsearch bulk request body: action and document lines. | `POST /_bulk` |
+| `parquet` | A Parquet file, sent in one request and loaded whole or not at all. | `POST /api/v1/ingest` |
 | `auto` | The default: picks one of the above. | |
 
-`auto` goes by the file extension first: `.ndjson` and `.jsonl` are NDJSON, `.csv` is CSV, and `.tsv` is CSV with a tab delimiter. Otherwise the first non-empty line decides: an Elasticsearch bulk action line, such as `{"index":{"_index":"web"}}`, means `esbulk`, a JSON object means `ndjson`, and anything else means `text`. On a terminal the CLI says which format it picked.
+`auto` takes input that starts with the bytes of a Parquet file as Parquet, whatever its name. Otherwise it goes by the file extension first: `.ndjson` and `.jsonl` are NDJSON, `.csv` is CSV, and `.tsv` is CSV with a tab delimiter. Otherwise the first non-empty line decides: an Elasticsearch bulk action line, such as `{"index":{"_index":"web"}}`, means `esbulk`, a JSON object means `ndjson`, and anything else means `text`. On a terminal the CLI says which format it picked.
 
 The server takes the time of an NDJSON, CSV or bulk event from the first of its [time fields](../configuration/storage.md#event-time) the event holds; the CLI does not parse timestamps.
 
@@ -42,9 +43,11 @@ The server takes the time of an NDJSON, CSV or bulk event from the first of its 
 | `--source` | | `source` of the events: every text line, and each NDJSON or CSV event that has no `source` (`default_source` in `.lynxdbrc` applies when the flag is absent) |
 | `--sourcetype` | | `sourcetype` of the events, applied like `--source` |
 | `--delimiter` | `,` | CSV field delimiter, one character; `'\t'` for tab |
-| `--batch-size` | `5000` | Lines, rows or bulk actions per request, from 1 to 1,000,000 |
+| `--batch-size` | `5000` | Lines, rows or bulk actions per request, from 1 to 1,000,000; a Parquet file is one request |
+| `--binary-as-string` | `false` | Read binary Parquet columns without a string annotation as UTF-8 text instead of hex |
+| `--cores` | `0` | The most cores the server keeps busy loading a Parquet file, decoding and writing together; `0` means all of them |
 
-A flag that does not apply to the input fails the command: `--delimiter` on input that is not CSV, and `--source` or `--sourcetype` on Elasticsearch bulk input. On `ingest`, `--format` names the input format; the global output `--format` does not apply.
+A flag that does not apply to the input fails the command: `--delimiter` on input that is not CSV, `--binary-as-string` and `--cores` on input that is not Parquet, and `--source` or `--sourcetype` on Elasticsearch bulk or Parquet input. On `ingest`, `--format` names the input format; the global output `--format` does not apply.
 
 ## Text
 
@@ -115,6 +118,25 @@ Action and document lines, as the Elasticsearch `_bulk` API takes them or as too
 lynxdb ingest dump.json --format esbulk
 lynxdb ingest dump.json --index archive
 ```
+
+## Parquet
+
+A Parquet file goes to the server in one request, which answers once the file has loaded: its events become visible together, and a file that does not load stores none of them. Each row becomes an event and each column a field, with the types that [the Ingest API](../api/ingest.md#parquet-files) lists; the server takes each event's time from its time fields, or from the file's first timestamp column when it has none of them. The server's `ingest.max_body_size` must be at least the size of the file.
+
+On a server that answers queries while it loads, `--cores` leaves it the other cores: `--cores 8` on a 32-core server keeps at most 8 busy with the load.
+
+```bash
+lynxdb ingest 'otel/part_*.parquet' --index otel_logs
+lynxdb ingest 'otel/part_*.parquet' --index otel_logs --cores 8
+lynxdb ingest traces.parquet --binary-as-string
+cat export.parquet | lynxdb ingest --index archive
+```
+
+When some rows held values of one field under a dotted name and a nested path, the summary names those fields: each such row keeps all of the values as an array.
+
+## Several files
+
+With several files, or a glob pattern that matches several, the CLI sends them one after another and prints a summary for each and one for all. A file that fails does not stop the others: the CLI goes on, then lists the files that failed and exits with code 1. A Parquet file that failed stored nothing, so sending the failed files again stores no event twice.
 
 ## Events that were not stored
 

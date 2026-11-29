@@ -184,6 +184,12 @@ type IngestResult struct {
 	Expired   int    `json:"expired"`
 	Truncated bool   `json:"truncated,omitempty"`
 	Warning   string `json:"warning,omitempty"`
+	// CombinedFields lists, for a Parquet file, the fields for which a row
+	// had values under a dotted name and a nested path, kept as an array.
+	CombinedFields []string `json:"combined_fields,omitempty"`
+	// FoldedIntoTime lists, for a Parquet file, the timestamp and date
+	// columns whose every value is the event time cut to one unit.
+	FoldedIntoTime []string `json:"folded_into_time,omitempty"`
 }
 
 // IngestOpts configures IngestRaw().

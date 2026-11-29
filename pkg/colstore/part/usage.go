@@ -274,6 +274,9 @@ func (p *Part) addFooter(u *Usage) int {
 	for n := r.uvarint(); n > 0 && !r.bad; n-- {
 		r.bytes(r.uvarint())
 	}
+	for n := r.uvarint(); n > 0 && !r.bad; n-- {
+		r.uvarint()
+	}
 	take("footer.paths")
 	for n := r.uvarint(); n > 1 && !r.bad; n-- {
 		r.uvarint()

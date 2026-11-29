@@ -24,7 +24,12 @@ A JSON object sent to `POST /api/v1/ingest`, `POST /api/v1/ingest/raw`,
 - Each top-level string, number, boolean and null is a field with its type:
   `level`, `service`, `duration_ms`.
 - Each member of a nested object is a field named by its path:
-  `http.method`, `http.status`, `user.id`, `user.plan`.
+  `http.method`, `http.status`, `user.id`, `user.plan`. A dotted key names
+  the same field, so `{"http.method":"GET"}` holds `http.method` too. An
+  event with values for one field under both spellings, or under a key
+  repeated in one object, keeps all of them as an array in the order they
+  appear: `{"a.b":"flat","a":{"b":"nested"}}` holds `a.b` as
+  `["flat","nested"]`.
 - An array is one field holding the array: `items`, `tags`.
 - The event time comes from the first of `_time`, `timestamp`, `@timestamp`,
   `time` and `ts` that the event holds (`storage.time_fields`), otherwise from

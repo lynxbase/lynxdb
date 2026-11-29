@@ -51,11 +51,21 @@ func (b *Batch) object(n *node, depth int) error {
 	if b.pos < len(b.src) && b.src[b.pos] == '}' {
 		b.pos++
 		if n != b.root {
-			c := b.put(n.cols, n.path, vec.KindVariant)
+			gathered := b.holds(n.cols, b.Rows)
+			var c *Column
+			if gathered {
+				c = b.gather(n.cols, b.Rows)
+			} else {
+				c = b.put(n.cols, vec.KindVariant)
+			}
 			var mark int
 			c.Data, mark = variant.BeginObject(c.Data)
 			c.Data = variant.End(c.Data, mark)
-			c.Ends = append(c.Ends, uint32(len(c.Data)))
+			if gathered {
+				closeArray(c)
+			} else {
+				c.Ends = append(c.Ends, uint32(len(c.Data)))
+			}
 		}
 
 		return nil
@@ -136,14 +146,28 @@ func (b *Batch) value(n *node, depth int) error {
 	if b.pos >= len(b.src) {
 		return b.syntax("expected a value")
 	}
-	switch c := b.src[b.pos]; c {
+	c := b.src[b.pos]
+	if c == '{' && depth < maxDepth {
+		b.pos++
+
+		return b.object(n, depth)
+	}
+	if b.holds(n.cols, b.Rows) {
+		vc := b.gather(n.cols, b.Rows)
+		var err error
+		vc.Data, err = b.variantValue(vc.Data, 0)
+		closeArray(vc)
+
+		return err
+	}
+	switch c {
 	case '"':
 		b.pos++
 		s, escaped, err := b.scanString()
 		if err != nil {
 			return err
 		}
-		col := b.put(n.cols, n.path, vec.KindString)
+		col := b.put(n.cols, vec.KindString)
 		if escaped {
 			if col.Data, err = unescape(col.Data, s); err != nil {
 				col.Ends = append(col.Ends, uint32(len(col.Data)))
@@ -156,23 +180,13 @@ func (b *Batch) value(n *node, depth int) error {
 		col.Ends = append(col.Ends, uint32(len(col.Data)))
 
 		return nil
-	case '{':
-		if depth >= maxDepth {
-			return b.variantInto(n)
-		}
-		if pc := n.cols; pc.seq == b.seq && pc.last.lastRow == int32(b.Rows) {
-			pc.last.pop()
-		}
-		b.pos++
-
-		return b.object(n, depth)
-	case '[':
+	case '{', '[':
 		return b.variantInto(n)
 	case 't':
 		if err := b.literal("true"); err != nil {
 			return err
 		}
-		col := b.put(n.cols, n.path, vec.KindBool)
+		col := b.put(n.cols, vec.KindBool)
 		col.Bools = append(col.Bools, 1)
 
 		return nil
@@ -180,7 +194,7 @@ func (b *Batch) value(n *node, depth int) error {
 		if err := b.literal("false"); err != nil {
 			return err
 		}
-		col := b.put(n.cols, n.path, vec.KindBool)
+		col := b.put(n.cols, vec.KindBool)
 		col.Bools = append(col.Bools, 0)
 
 		return nil
@@ -188,7 +202,7 @@ func (b *Batch) value(n *node, depth int) error {
 		if err := b.literal("null"); err != nil {
 			return err
 		}
-		b.put(n.cols, n.path, vec.KindNull)
+		b.put(n.cols, vec.KindNull)
 
 		return nil
 	default:
@@ -198,14 +212,14 @@ func (b *Batch) value(n *node, depth int) error {
 		}
 		switch {
 		case num.digits != nil:
-			col := b.put(n.cols, n.path, vec.KindVariant)
+			col := b.put(n.cols, vec.KindVariant)
 			col.Data = variant.AppendNumber(col.Data, num.digits)
 			col.Ends = append(col.Ends, uint32(len(col.Data)))
 		case num.isInt:
-			col := b.put(n.cols, n.path, vec.KindInt)
+			col := b.put(n.cols, vec.KindInt)
 			col.Ints = append(col.Ints, num.i)
 		default:
-			col := b.put(n.cols, n.path, vec.KindFloat)
+			col := b.put(n.cols, vec.KindFloat)
 			col.Floats = append(col.Floats, num.f)
 		}
 
@@ -214,7 +228,7 @@ func (b *Batch) value(n *node, depth int) error {
 }
 
 func (b *Batch) variantInto(n *node) error {
-	col := b.put(n.cols, n.path, vec.KindVariant)
+	col := b.put(n.cols, vec.KindVariant)
 	var err error
 	col.Data, err = b.variantValue(col.Data, 0)
 	col.Ends = append(col.Ends, uint32(len(col.Data)))

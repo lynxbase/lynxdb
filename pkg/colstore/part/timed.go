@@ -236,7 +236,7 @@ func (w *Writer) appendTimed(c *shred.Column, times []int64) bool {
 			s.self, s.allowed = i, w.timedRefs[i].parent
 		}
 	}
-	all := n
+	all, allBytes := n, c.Ends[n-1]
 	c = s.distinct(c)
 	s.values, n = c, c.Count
 	if !s.promising(c, times, w.timedRefs) {
@@ -287,6 +287,12 @@ func (w *Writer) appendTimed(c *shred.Column, times []int64) bool {
 		w.block = append(w.block, byte(s.frac), byte(len(s.zone)))
 		w.block = append(w.block, s.zone...)
 		w.block = append(w.block, s.unit, byte(s.shift))
+		if _, ok := canonicalDigits(s.frac); ok {
+			// Canonical stamps differ in length; the reader takes the
+			// bytes of all values and of the kept ones from here.
+			w.block = binary.AppendUvarint(w.block, uint64(allBytes))
+			w.block = binary.AppendUvarint(w.block, uint64(c.Ends[n-1]))
+		}
 	} else {
 		w.block = binary.AppendUvarint(w.block, uint64(s.stride))
 		w.block = binary.AppendUvarint(w.block, uint64(s.from))
@@ -357,7 +363,11 @@ func (w *Writer) appendTimed(c *shred.Column, times []int64) bool {
 		}
 		w.block = appendInts(w.block, s.tail[:n], &w.blobs, &w.e)
 	}
-	if len(w.block)-start >= s.stride*all {
+	raw := s.stride * all
+	if _, ok := canonicalDigits(s.frac); ok && s.form == formStamp {
+		raw = int(allBytes)
+	}
+	if len(w.block)-start >= raw {
 		w.block = w.block[:start]
 		s.reason = "larger than the strings"
 
@@ -564,6 +574,13 @@ func (s *timedScratch) promising(c *shred.Column, times []int64, refs []timedRef
 // digits or else as stamps, and the head numbers of the k of them that have
 // it, the first k of the sample.
 func (s *timedScratch) sampleShape(c *shred.Column) (int, bool) {
+	// Canonical stamps go to the stamp form, which takes them whatever
+	// their length; the digits form would keep the shorter ones whole.
+	if canonicalSample(c) {
+		if k, ok := s.sampleStamps(c); ok {
+			return k, true
+		}
+	}
 	if k, ok := s.sampleDigits(c); ok {
 		return k, true
 	}
@@ -1090,6 +1107,8 @@ func (s *timedScratch) window(n int) (lo, hi int64) {
 // timedValues is a timed chunk read but for its strings.
 type timedValues struct {
 	timedShape
+	// spelled holds a canonical stamp put where it may not fit.
+	spelled        [maxCanonical]byte
 	prefix, suffix []byte
 	refKind        uint8
 	reference      []byte
@@ -1182,7 +1201,7 @@ func readTimedHead(chunk []byte, count int, v *timedValues, keep bool) ([]byte, 
 // readStampHead is readTimedHead for a chunk of stamps, past the form.
 func readStampHead(r *reader, count int, v *timedValues, keep bool) ([]byte, bool) {
 	layout := r.bytes(2)
-	if r.bad || layout[0] > 9 || int(layout[1]) > maxStampZone {
+	if r.bad || layout[0] > stampCanonical+9 || int(layout[1]) > maxStampZone {
 		return nil, false
 	}
 	v.frac, v.zone = int(layout[0]), r.bytes(uint64(layout[1]))
@@ -1191,14 +1210,35 @@ func readStampHead(r *reader, count int, v *timedValues, keep bool) ([]byte, boo
 		return nil, false
 	}
 	v.stride = stampDate + len(v.zone)
-	if v.frac > 0 {
+	var allBytes, keptBytes uint64
+	_, canonical := canonicalDigits(v.frac)
+	switch {
+	case canonical:
+		allBytes, keptBytes = r.uvarint(), r.uvarint()
+		if r.bad || string(v.zone) != "Z" {
+			return nil, false
+		}
+		v.stride = maxCanonical
+	case v.frac > 0:
 		v.stride += 1 + v.frac
 	}
 	v.from, v.to, v.prefix, v.suffix, v.alphabet, v.radixBits, v.headDigits = 0, v.stride, nil, nil, nil, 0, 0
 	v.unit, v.shift = params[0], uint(params[1])
 	v.speller = stampSpeller{frac: v.frac, zone: v.zone}
+	if p, ok := canonicalDigits(v.frac); ok {
+		v.speller.frac = p
+	}
+	rest, ok := v.readRest(r, count, keep)
+	if ok && canonical {
+		// The sizes readRest takes at the longest stamp bound the exact
+		// ones that the chunk holds.
+		if keptBytes > v.keptSize || allBytes > v.size || keptBytes > allBytes {
+			return nil, false
+		}
+		v.keptSize, v.size = keptBytes, allBytes
+	}
 
-	return v.readRest(r, count, keep)
+	return rest, ok
 }
 
 // readRest reads the reference and the exceptions of a timed chunk, after
@@ -1530,11 +1570,22 @@ func (v *timedValues) put(dst []byte, i int) int {
 
 		return n
 	}
-	out := dst[:v.stride]
 	num := uint64(v.parts[i]) << v.shift
 	if v.shift > 0 {
 		num |= uint64(v.low[i]) & (1<<v.shift - 1)
 	}
+	if _, ok := canonicalDigits(v.frac); ok && v.form == formStamp {
+		// Values are put in order, so the room of the longest stamp may
+		// run over the next ones. A value longer than the room left at
+		// the end is a corrupt chunk, which the sizes then tell.
+		if len(dst) >= maxCanonical {
+			return v.speller.putCanonical(dst, int64(num))
+		}
+		n := v.speller.putCanonical(v.spelled[:], int64(num))
+
+		return copy(dst, v.spelled[:n])
+	}
+	out := dst[:v.stride]
 	if v.form == formStamp {
 		v.speller.put(out, int64(num))
 
@@ -1742,8 +1793,8 @@ func (b *Block) decodeTimedRows(ref *ColumnRef, rows []uint32, dst *vec.Column) 
 		v.next = ex
 		off := len(data)
 		data = slices.Grow(data, n)[:off+n]
-		v.put(data[off:], i)
-		return data
+
+		return data[:off+v.put(data[off:], i)]
 	})
 
 	return nil

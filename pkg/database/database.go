@@ -6,6 +6,8 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -115,6 +117,10 @@ func Open(cfg Config) (*DB, error) {
 	}})
 	if err != nil {
 		return nil, err
+	}
+	// Bodies kept for a load that a stop cut short are not loaded again.
+	if err := os.RemoveAll(filepath.Join(core.Dir(), spoolDir)); err != nil {
+		return nil, errors.Join(err, core.Close())
 	}
 	db := &DB{cfg: cfg, core: core, log: cfg.Logger, stop: make(chan struct{})}
 	db.jobs.byID = map[string]*Job{}

@@ -230,7 +230,7 @@ func TestDetectFormat_TableStyles(t *testing.T) {
 }
 
 func TestParseFormat(t *testing.T) {
-	for _, s := range []string{"", "auto", "JSON", "ndjson", "table", "Markdown", "csv", "tsv", "raw"} {
+	for _, s := range []string{"", "auto", "JSON", "ndjson", "table", "Markdown", "csv", "tsv", "raw", "Parquet"} {
 		if _, err := ParseFormat(s); err != nil {
 			t.Errorf("%q: %v", s, err)
 		}

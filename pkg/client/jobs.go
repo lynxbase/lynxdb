@@ -118,7 +118,7 @@ func (c *Client) jobResultToQueryResult(job *JobResult) (*QueryResult, error) {
 	switch QueryResultType(typed.Type) {
 	case ResultTypeEvents:
 		var events EventsResult
-		if err := json.Unmarshal(*job.Results, &events); err != nil {
+		if err := c.decodeResult(*job.Results, &events); err != nil {
 			return nil, fmt.Errorf("lynxdb: decode job events: %w", err)
 		}
 
@@ -126,7 +126,7 @@ func (c *Client) jobResultToQueryResult(job *JobResult) (*QueryResult, error) {
 		result.Events = &events
 	case ResultTypeAggregate:
 		var agg AggregateResult
-		if err := json.Unmarshal(*job.Results, &agg); err != nil {
+		if err := c.decodeResult(*job.Results, &agg); err != nil {
 			return nil, fmt.Errorf("lynxdb: decode job aggregate: %w", err)
 		}
 
