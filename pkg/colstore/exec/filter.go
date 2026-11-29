@@ -841,8 +841,45 @@ func (w *worker) evalOr(p *pred, depth int) (verdict, error) {
 	}
 	acc, next := &w.sels[depth], &w.sels[depth+1]
 	have := false
-	for _, a := range p.args {
-		if w.decide(a) == none {
+	// done marks the arguments evaluated with their group of words.
+	var done uint64
+	add := func(v verdict) {
+		switch {
+		case v == none:
+		case !have:
+			*acc, *next = *next, *acc
+			have = true
+		default:
+			w.unite(acc, next)
+		}
+	}
+	for g := range p.words {
+		first, ok := w.passFirst(p, &p.words[g])
+		if !ok {
+			continue
+		}
+		// The first word, searched alone, tells whether the words are
+		// frequent in the block: one pass pays only for those.
+		done |= 1 << first
+		v, err := w.eval(p.args[first], depth+1)
+		if err != nil || v == all {
+			return v, err
+		}
+		dense := v == some && w.count(next) > w.rows/8
+		add(v)
+		if !dense {
+			continue
+		}
+		for _, i := range p.words[g].args {
+			done |= 1 << i
+		}
+		if v, err = w.evalWords(&p.words[g], depth+1); err != nil || v == all {
+			return v, err
+		}
+		add(v)
+	}
+	for i, a := range p.args {
+		if i < 64 && done&(1<<i) != 0 || w.decide(a) == none {
 			continue
 		}
 		v, err := w.eval(a, depth+1)
@@ -851,20 +888,109 @@ func (w *worker) evalOr(p *pred, depth int) (verdict, error) {
 			return none, err
 		case v == all:
 			return all, nil
-		case v == none:
-			continue
-		case !have:
-			*acc, *next = *next, *acc
-			have = true
-		default:
-			w.unite(acc, next)
 		}
+		add(v)
 	}
 	if !have {
 		return none, nil
 	}
 
 	return some, nil
+}
+
+// count returns the number of rows s selects.
+func (w *worker) count(s *selection) int {
+	if s.listed {
+		return len(s.list)
+	}
+
+	return vec.MaskCount(s.mask)
+}
+
+// passFirst returns the first argument of g that the open block may match,
+// when the block may search the words of g in one pass: when at least
+// minPass of them may be in it, by its token filters, and its column is a
+// block's own.
+func (w *worker) passFirst(p *pred, g *wordPass) (int, bool) {
+	if w.shared != nil {
+		return 0, false
+	}
+	if d, _ := w.dictionary(g.path); d != nil {
+		return 0, false
+	}
+	live, first := 0, -1
+	for _, i := range g.args {
+		if w.decide(p.args[i]) != none {
+			if live++; first < 0 {
+				first = i
+			}
+		}
+	}
+
+	return first, live >= minPass
+}
+
+// evalWords selects the rows whose string at the path of g holds one of
+// its words.
+func (w *worker) evalWords(g *wordPass, depth int) (verdict, error) {
+	c, err := w.column(g.path, vec.KindString)
+	if err != nil || c == nil {
+		return none, err
+	}
+	switch c.Layout {
+	case vec.Const:
+		if g.words.Holds(c.DictValue(0), ^uint64(0)) == 0 {
+			return none, nil
+		}
+
+		return w.present(c, depth), nil
+	case vec.Dict:
+		n := c.DictLen()
+		w.idx = g.words.AppendHolders(w.idx[:0], c.Offsets[:n+1], c.Data)
+
+		return w.entryRows(c, w.idx, depth), nil
+	}
+	s := &w.sels[depth]
+	s.list = g.words.AppendHolders(s.list[:0], c.Offsets[:c.Rows+1], c.Data)
+	if c.Valid != nil {
+		s.list = vec.IndexesAndBitmap(s.list, c.Valid)
+	}
+	if len(s.list) == 0 {
+		return none, nil
+	}
+	s.listed = true
+
+	return some, nil
+}
+
+// entryRows selects the rows of c, a column with a dictionary, whose code
+// is among the ascending entries.
+func (w *worker) entryRows(c *vec.Column, entries []uint32, depth int) verdict {
+	n := c.DictLen()
+	switch {
+	case len(entries) == 0:
+		return none
+	case len(entries) == n && c.Valid == nil:
+		return all
+	}
+	w.table = sized(w.table, max(n, 256))
+	table := w.table
+	clear(table)
+	for _, code := range entries {
+		table[code] = 0xFF
+	}
+	m := w.mask(depth)
+	if len(c.Codes8) != 0 {
+		vec.MaskLookup8(m, c.Codes8, table)
+	} else {
+		vec.MaskLookup16(m, c.Codes16, table)
+	}
+	// Rows without a value are decoded as code 0.
+	if c.Valid != nil && table[0] != 0 {
+		vec.MaskAndBitmap(m, c.Valid)
+	}
+
+	return some
 }
 
 // unite adds to acc the rows that other selects.

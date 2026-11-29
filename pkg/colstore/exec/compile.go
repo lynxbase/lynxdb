@@ -484,6 +484,9 @@ type pred struct {
 	kinds uint8
 	// cost orders the arguments of an And, cheapest first.
 	cost int
+	// words holds, for a predOr, its arguments that search one column for an
+	// ASCII word, by column, for a block to search in one pass.
+	words []wordPass
 	// within makes a predNot the complement of its argument within the rows
 	// that hold a string at path, as a field search under NOT is.
 	within bool
@@ -492,6 +495,56 @@ type pred struct {
 	// its column's dictionary answers it for less than the filter pages
 	// cost to read.
 	probe int
+}
+
+// minPass is the fewest words of one column that an Or may search in one
+// pass rather than a pass per word, which it does in a block where the
+// first word is in more than one row in eight. A pass per word runs at about
+// 6 GB/s for a word in no value and 4 GB/s for one in many, one pass for all
+// at about 2 GB/s (BenchmarkWords, log-like values of 80 bytes). On Hacker
+// News comments, 8 frequent words took 13.7 ms in one pass against 59.3 ms,
+// and 3 words of 0.1 to 1% of rows 25.2 ms against 15.3 ms.
+const minPass = 4
+
+// wordPass is the arguments of an Or that search the string column at
+// path for an ASCII word each, and the matcher of their words.
+type wordPass struct {
+	path  int
+	args  []int
+	words *tokenfilter.Words
+}
+
+// wordGroups returns the groups of at least minPass arguments of an Or that
+// search one column for ASCII words.
+func wordGroups(args []*pred) []wordPass {
+	var groups []wordPass
+	var words [][]string
+	for i, a := range args {
+		if a.kind != predStr || a.op != OpMatch {
+			continue
+		}
+		w, ok := a.pat.ASCIIWord()
+		if !ok {
+			continue
+		}
+		g := slices.IndexFunc(groups, func(g wordPass) bool { return g.path == a.path && len(g.args) < tokenfilter.MaxWords })
+		if g < 0 {
+			g = len(groups)
+			groups = append(groups, wordPass{path: a.path})
+			words = append(words, nil)
+		}
+		groups[g].args = append(groups[g].args, i)
+		words[g] = append(words[g], w)
+	}
+	out := groups[:0]
+	for g := range groups {
+		if len(groups[g].args) >= minPass {
+			groups[g].words = tokenfilter.NewWords(words[g])
+			out = append(out, groups[g])
+		}
+	}
+
+	return out
 }
 
 // newProbe numbers a filter node whose tokens an opened block's token
@@ -545,6 +598,8 @@ func (q *query) pred(e *Expr, depth int) (*pred, error) {
 		if kind == predAnd {
 			p.args = mergeRanges(p.args)
 			sort.SliceStable(p.args, func(i, j int) bool { return p.args[i].cost < p.args[j].cost })
+		} else if len(p.args) <= 64 {
+			p.words = wordGroups(p.args)
 		}
 
 		return p, nil
