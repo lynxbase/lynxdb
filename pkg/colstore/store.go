@@ -1043,7 +1043,7 @@ func (s *Store) MergeState() (running, due int) {
 			free = append(free, h)
 		}
 	}
-	whole := s.wholeDue(free)
+	whole, _ := s.wholeDue(free)
 	for _, set := range pickMerges(free, s.opts.MergeFanIn, false) {
 		if _, ok := whole[set[0].partition]; !ok {
 			due += len(set)
@@ -1286,11 +1286,13 @@ func (s *Store) noteArrival(files []*PartFile) {
 }
 
 // wholeDue returns the closed partitions among parts that are due to be
-// merged whole, each with the number of runs that its merge takes.
-func (s *Store) wholeDue(parts []*Handle) map[int64]int {
+// merged whole, each with the number of runs that its merge takes, and of
+// them those that a merged run settles, whose merge takes their flushed
+// runs alone.
+func (s *Store) wholeDue(parts []*Handle) (runs map[int64]int, settled map[int64]bool) {
 	width := int64(s.opts.Partition)
 	if width <= 0 || s.opts.MergeFanIn < 2 {
-		return nil
+		return nil, nil
 	}
 	now, grace := timeNow().UnixNano(), min(width, int64(time.Hour))
 	closed := parts[:0:0]
@@ -1299,12 +1301,13 @@ func (s *Store) wholeDue(parts []*Handle) map[int64]int {
 			closed = append(closed, h)
 		}
 	}
-	runs := map[int64]int{}
-	for k := range wholeRuns(closed) {
+	taken, settled := wholeRuns(closed)
+	runs = map[int64]int{}
+	for k := range taken {
 		runs[k.partition]++
 	}
 
-	return runs
+	return runs, settled
 }
 
 // partRun names the parts of one run in one partition: the runs that
@@ -1316,9 +1319,10 @@ type partRun struct {
 
 // wholeRuns returns the runs that the whole merges of the partitions of
 // parts take: every run of a partition, unless a merged run holds seven
-// eighths of its rows, and then its flushed runs alone. A flushed run is
-// taken even alone, as a merge builds the lists of its words.
-func wholeRuns(parts []*Handle) map[partRun]bool {
+// eighths of its rows, which settles the partition, and then its flushed
+// runs alone. A flushed run is taken even alone, as a merge builds the
+// lists of its words.
+func wholeRuns(parts []*Handle) (map[partRun]bool, map[int64]bool) {
 	rows, held := map[int64]uint64{}, map[partRun]uint64{}
 	for _, h := range parts {
 		rows[h.Partition] += h.Rows
@@ -1337,7 +1341,7 @@ func wholeRuns(parts []*Handle) map[partRun]bool {
 		}
 	}
 
-	return taken
+	return taken, settled
 }
 
 // leaveToWhole drops the merges by tier in the partitions that are due to
@@ -1348,7 +1352,7 @@ func wholeRuns(parts []*Handle) map[partRun]bool {
 // runs stay few while rows keep arriving. merging names the partitions that
 // a merge under way reads.
 func (s *Store) leaveToWhole(sets [][]sortedRun, parts []*Handle, merging map[int64]bool) [][]sortedRun {
-	due := s.wholeDue(parts)
+	due, settled := s.wholeDue(parts)
 	if len(due) == 0 {
 		return sets
 	}
@@ -1357,7 +1361,9 @@ func (s *Store) leaveToWhole(sets [][]sortedRun, parts []*Handle, merging map[in
 	for _, set := range sets {
 		p := set[0].partition
 		switch n, whole := due[p]; {
-		case !whole:
+		// The merge of a settled partition takes its flushed runs alone,
+		// whose merges by tier it does not repeat.
+		case !whole || settled[p]:
 			out = append(out, set)
 		case n >= most && !kept[p] && !merging[p]:
 			kept[p] = true
@@ -1407,7 +1413,7 @@ func (s *Store) closedSet(free []*Handle, taken [][]sortedRun) [][]sortedRun {
 		}
 		closed = append(closed, h)
 	}
-	whole := wholeRuns(closed)
+	whole, _ := wholeRuns(closed)
 	var open []*Handle
 	for _, h := range closed {
 		if whole[partRun{h.Partition, h.Run}] {

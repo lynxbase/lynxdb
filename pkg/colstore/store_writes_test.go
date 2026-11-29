@@ -180,3 +180,57 @@ func TestClosedPartitionsListTheWordsOfFlushedRuns(t *testing.T) {
 		t.Fatalf("writes by tier: %+v", s.Writes())
 	}
 }
+
+// Late rows that keep reaching a closed partition which a merged run
+// settles are merged by tier as they come, without waiting for the
+// partition to go quiet.
+func TestLateFlushesIntoASettledPartitionMergeByTier(t *testing.T) {
+	skipSyncs(t)
+	hour := int64(time.Hour)
+	var now atomic.Int64
+	timeNow = func() time.Time { return time.Unix(0, now.Load()) }
+	defer func() { timeNow = time.Now }()
+	now.Store((firstTimedHour+4)*hour + hour/2)
+	s, err := OpenStore(t.TempDir(), StoreOptions{TimeField: "ts", Partition: time.Hour, MergeFanIn: 8, FlushInterval: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	write := func(first, n int, wait time.Duration) {
+		t.Helper()
+		var b strings.Builder
+		for i := first; i < first+n; i++ {
+			fmt.Fprintf(&b, `{"ts":%d,"n":%d}`+"\n", int64(firstTimedHour)*3600e6+int64(i), i)
+		}
+		if _, err := s.Append([]byte(b.String())); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Sync(); err != nil {
+			t.Fatal(err)
+		}
+		now.Add(int64(wait))
+		s.kick()
+		if err := s.Settle(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(0, 8192, closedQuiet)
+	// Twenty late flushes a second apart: the partition never goes quiet.
+	for k := range 20 {
+		write(8192+50*k, 50, time.Second)
+	}
+	snap := s.Table().Snapshot()
+	defer snap.Release()
+	flushed := map[uint64]bool{}
+	for _, h := range snap.Parts() {
+		if h.Tier == 0 {
+			flushed[h.Run] = true
+		}
+	}
+	if len(flushed) >= 8 {
+		t.Fatalf("%d flushed runs wait in a settled partition at fan-in 8", len(flushed))
+	}
+	if rows, _ := rowsAndSumOf(t, s.Table()); rows != 8192+20*50 {
+		t.Fatalf("%d rows", rows)
+	}
+}
