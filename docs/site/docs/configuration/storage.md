@@ -72,7 +72,7 @@ curl -s -X PUT localhost:3100/api/v1/indexes/metrics \
   -d '{"word_index": false}'
 ```
 
-`storage.word_index: false` makes it the default for indexes created afterwards. An index keeps the value it was created with, and a `settings.json` that lacks the field belongs to an index with lists. Turn it off for an index that is filtered by fields and aggregated rather than searched for words; the lists cost load time, as the [indexing guide](../architecture/indexing.md#lists-of-frequent-words) measures.
+`storage.word_index: false` makes it the default for indexes created afterwards. An index keeps the value it was created with, and a `settings.json` that lacks the field belongs to an index with lists. Turn it off for an index that is filtered by fields and aggregated rather than searched for words; the lists cost load time, and a search for a word without them reads the text of every block it does not rule out, as the [indexing guide](../architecture/indexing.md#lists-of-frequent-words) measures.
 
 ## Indexes
 
