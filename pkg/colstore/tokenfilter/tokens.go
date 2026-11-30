@@ -451,9 +451,7 @@ func appendRunes(dst []uint64, text []byte, i, limit int, h, acc uint64, n uint,
 // Set collects distinct token hashes.
 type Set struct {
 	slots []uint64
-	// ids holds, beside each slot, the place of its hash among keys.
-	ids  []uint32
-	keys []uint64
+	keys  []uint64
 }
 
 // Reset empties the set and keeps its memory.
@@ -468,52 +466,37 @@ func (s *Set) Keys() []uint64 { return s.keys }
 // Add inserts every hash in hashes.
 func (s *Set) Add(hashes []uint64) {
 	for _, h := range hashes {
-		s.add(h)
-	}
-}
-
-// AddIDs inserts every hash in hashes and appends to dst the place of each
-// among Keys. A hash of 0 shares its place with 1.
-func (s *Set) AddIDs(hashes []uint64, dst []uint32) []uint32 {
-	for _, h := range hashes {
-		dst = append(dst, s.add(h))
-	}
-
-	return dst
-}
-
-// add inserts h and returns its place among the keys.
-func (s *Set) add(h uint64) uint32 {
-	// Zero marks an empty slot.
-	if h == 0 {
-		h = 1
-	}
-	if 2*(len(s.keys)+1) > len(s.slots) {
-		s.grow()
-	}
-	mask := uint64(len(s.slots) - 1)
-	for i := h & mask; ; i = (i + 1) & mask {
-		if s.slots[i] == h {
-			return s.ids[i]
+		// Zero marks an empty slot.
+		if h == 0 {
+			h = 1
 		}
-		if s.slots[i] == 0 {
-			s.slots[i], s.ids[i] = h, uint32(len(s.keys))
-			s.keys = append(s.keys, h)
+		if 2*(len(s.keys)+1) > len(s.slots) {
+			s.grow()
+		}
+		mask := uint64(len(s.slots) - 1)
+		for i := h & mask; ; i = (i + 1) & mask {
+			if s.slots[i] == h {
+				break
+			}
+			if s.slots[i] == 0 {
+				s.slots[i] = h
+				s.keys = append(s.keys, h)
 
-			return s.ids[i]
+				break
+			}
 		}
 	}
 }
 
 func (s *Set) grow() {
 	size := max(1024, 2*len(s.slots))
-	s.slots, s.ids = make([]uint64, size), make([]uint32, size)
+	s.slots = make([]uint64, size)
 	mask := uint64(size - 1)
-	for k, h := range s.keys {
+	for _, h := range s.keys {
 		i := h & mask
 		for s.slots[i] != 0 {
 			i = (i + 1) & mask
 		}
-		s.slots[i], s.ids[i] = h, uint32(k)
+		s.slots[i] = h
 	}
 }
