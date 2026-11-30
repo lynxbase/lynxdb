@@ -53,6 +53,10 @@ type Options struct {
 	// has none, and a merge turns the codes of the parts it reads back into
 	// strings.
 	Dictionary bool
+	// Skips holds, for the writers of one store, the columns that one of
+	// them found not worth sharing, which the parts they write next leave
+	// alone (ShareSkips); nil keeps no such memory from part to part.
+	Skips *ShareSkips
 	// NoWords names the paths whose strings the token filters leave out.
 	// Free-text search does not look at them, and a search of one of them
 	// by its path reads its values in every block, which the filters do
@@ -143,10 +147,7 @@ type Writer struct {
 	plans   map[string]*sharedPlan
 	planned int
 	dry     bool
-	// shareSkip counts, by path, the parts that the writer writes before it
-	// thinks of sharing the column again; shareSeen and shareRuns serve
-	// Share.
-	shareSkip map[string]shareSkipped
+	// shareSeen and shareRuns serve Share.
 	shareSeen map[string]struct{}
 	shareRuns []valueRun
 	// tried holds, by path, the values of a column that a merge found not

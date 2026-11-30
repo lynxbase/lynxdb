@@ -8,6 +8,7 @@ import (
 	"math"
 	"math/bits"
 	"sort"
+	"sync"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
 	"github.com/lynxbase/lynxdb/pkg/mem"
@@ -656,21 +657,53 @@ func (w *Writer) sharedPlan(path string) *sharedPlan {
 	return w.plans[path]
 }
 
-// shareSkipped is what a writer keeps of a column that it found not worth
-// sharing: the parts it leaves the column alone in, and the values of the
-// part that it found that in.
+// ShareSkips holds what the writers of one store keep of the columns that
+// one of them found not worth sharing: the parts that they leave each alone
+// in, and the values of the part that it was found so in. A store's writers
+// may write parts at once, which its lock orders; a store of its own keeps
+// one store's parts from steering another's.
+type ShareSkips struct {
+	mu sync.Mutex
+	m  map[string]shareSkipped
+}
+
 type shareSkipped struct {
 	left   uint8
 	values int
 }
 
-// skipShare leaves the column at path alone in the parts that the writer
-// writes next, which hold fewer than twice values of it.
+// skipShare leaves the column at path alone in the parts that the writers
+// of the store write next, which hold fewer than twice values of it.
 func (w *Writer) skipShare(path string, values int) {
-	if w.shareSkip == nil {
-		w.shareSkip = map[string]shareSkipped{}
+	s := w.opts.Skips
+	if s == nil {
+		return
 	}
-	w.shareSkip[path] = shareSkipped{left: shareSkip, values: values}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.m == nil {
+		s.m = map[string]shareSkipped{}
+	}
+	s.m[path] = shareSkipped{left: shareSkip, values: values}
+}
+
+// skipsShare reports whether the part being written, which holds total
+// values of the column at path, leaves it alone, and counts the part.
+func (w *Writer) skipsShare(path string, total int) bool {
+	s := w.opts.Skips
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	sk := s.m[path]
+	if sk.left == 0 || total >= 2*sk.values {
+		return false
+	}
+	sk.left--
+	s.m[path] = sk
+
+	return true
 }
 
 func (w *Writer) setPlan(sp *sharedPlan) {
@@ -771,10 +804,7 @@ func (w *Writer) shareColumn(path string, runs []valueRun, total int) {
 	if total < minSharedValues {
 		return
 	}
-	if sk := w.shareSkip[path]; sk.left > 0 && total < 2*sk.values {
-		sk.left--
-		w.shareSkip[path] = sk
-
+	if w.skipsShare(path, total) {
 		return
 	}
 	// A column of strings of many lengths is not one of identifiers.

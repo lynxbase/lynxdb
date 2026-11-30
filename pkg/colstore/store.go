@@ -249,6 +249,9 @@ func OpenStore(path string, opts StoreOptions) (*Store, error) {
 		part.SetDictionaryMemory(int64(memory / dictionaryMemoryShare))
 	}
 	opts.Part.Ordered, opts.Part.SortKey = true, opts.SortKey
+	// The writers of the store's parts remember the columns they found not
+	// worth sharing; those of another store do not see it.
+	opts.Part.Skips = new(part.ShareSkips)
 	// The time fields are times, which free-text search does not split
 	// into words.
 	opts.Part.NoWords = opts.TimeFields
