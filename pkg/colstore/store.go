@@ -668,9 +668,11 @@ func (s *Store) writeBuffers(age time.Duration, full bool) error {
 		s.flushWrites.Add(1)
 		var files []*PartFile
 		if files, err = s.writeRuns(taken, rec.sorted, nil); err == nil {
-			if err = s.publishFlush(rec, files); err == nil {
-				s.noteArrival(files)
-			}
+			// The arrival is noted before the runs show in the table, so
+			// that a merge that sees them does not find their closed
+			// partitions quiet and merge them whole while rows arrive.
+			s.noteArrival(files)
+			err = s.publishFlush(rec, files)
 		}
 		s.flushWrites.Add(-1)
 		s.countRuns()

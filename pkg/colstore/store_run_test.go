@@ -542,6 +542,93 @@ func TestAClosedPartitionWaitsForQuietAndSkipsItsTiers(t *testing.T) {
 	}
 }
 
+// TestAMergeSeesAFlushedRunAsArriving requires that a merge that looks for
+// work as a flush to a closed partition shows in the table finds the
+// partition receiving rows, not quiet: it leaves the flushed run until rows
+// stop arriving and then merges the partition whole.
+func TestAMergeSeesAFlushedRunAsArriving(t *testing.T) {
+	skipSyncs(t)
+	hour := int64(time.Hour)
+	var now atomic.Int64
+	var s *Store
+	// tiers returns the tiers of the runs of the first hour, lowest first.
+	tiers := func() []int {
+		snap := s.Table().Snapshot()
+		defer snap.Release()
+		seen := map[uint64]bool{}
+		var out []int
+		for _, h := range snap.Parts() {
+			if h.Partition == firstTimedHour && !seen[h.Run] {
+				seen[h.Run] = true
+				out = append(out, h.Tier)
+			}
+		}
+		slices.Sort(out)
+
+		return out
+	}
+	// The flush reads the clock first where it notes the arrival of its
+	// rows. If its run shows in the table by then, a merge looks for work
+	// at that moment, and the clock waits until it has chosen: the merge
+	// gives way to the flush, so the clock cannot wait for its end.
+	var looking atomic.Bool
+	timeNow = func() time.Time {
+		if looking.CompareAndSwap(true, false) && len(tiers()) > 0 {
+			s.mu.Lock()
+			s.kickLocked()
+			kicks := s.kicks
+			s.mu.Unlock()
+			for chosen := false; !chosen; {
+				time.Sleep(time.Millisecond)
+				s.mu.Lock()
+				chosen = s.running > 0 || s.seen == kicks
+				s.mu.Unlock()
+			}
+		}
+
+		return time.Unix(0, now.Load())
+	}
+	defer func() { timeNow = time.Now }()
+	now.Store((firstTimedHour+2)*hour + hour/2)
+	var err error
+	s, err = OpenStore(t.TempDir(), StoreOptions{TimeField: "ts", Partition: time.Hour, MergeFanIn: 3, FlushInterval: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.Settle(); err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	for i := range 50 {
+		fmt.Fprintf(&buf, `{"n":%d,"ts":%d}`+"\n", i, int64(firstTimedHour)*3600e6+int64(i))
+	}
+	if _, err := s.Append(buf.Bytes()); err != nil {
+		t.Fatal(err)
+	}
+	looking.Store(true)
+	if err := s.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Settle(); err != nil {
+		t.Fatal(err)
+	}
+	if got := tiers(); !slices.Equal(got, []int{0}) {
+		t.Fatalf("tiers of the runs %v as rows arrive, want the flushed run", got)
+	}
+	now.Add(int64(closedQuiet))
+	s.kick()
+	if err := s.Settle(); err != nil {
+		t.Fatal(err)
+	}
+	if got := tiers(); !slices.Equal(got, []int{1}) {
+		t.Fatalf("tiers of the runs %v once quiet, want one merged run", got)
+	}
+	if got, sum := rowsAndSumOf(t, s.Table()); got != 50 || sum != 49*50/2 {
+		t.Fatalf("%d rows, sum %d, want 50 rows", got, sum)
+	}
+}
+
 // TestADropWaitsOnlyForMergesOfItsPartitions requires that dropping a
 // partition waits for a merge that reads it, whose run would bring its rows
 // back, and for no merge of another partition.
