@@ -169,6 +169,9 @@ says how:
 | `phrase_prefix` | one field matches `match_phrase_prefix(f, 'a b')`, with `slop` |
 | `bool_prefix` | one field matches `match_bool_prefix(f, 'a b')` |
 
+`fuzziness` goes with `best_fields`, `most_fields` and `bool_prefix`, and
+fails with the other types, as in OpenSearch.
+
 ### query_string
 
 `query_string` reads the query syntax of OpenSearch and Lucene:
@@ -220,7 +223,9 @@ range needs a field: either one named in the query or the fields of the
 list.
 
 Wildcards, regular expressions and words with a tilde match one token,
-in any letter case. A regular expression uses the syntax of Lucene, which
+in any letter case. A word with a tilde is compared as it is written, so
+`time-out~1` is one edit away from the token `timeout`; where no edit is
+allowed it is searched as its words. A regular expression uses the syntax of Lucene, which
 OpenSearch documents: `.`, `?`, `+`, `*`, `{2,5}`, `|`, `( )`, `[a-c]`,
 `[^a-c]`, `"text"`, `@` for any string, `\d`, `\w` and `\s`. It has no
 anchors: `^` and `$` are text. The complement `~`, the intersection `&`
@@ -256,6 +261,7 @@ not an operator is text.
 | `cha*` | a token that starts with `cha`; a star elsewhere is text |
 | `conection~1` | a token within one edit; a tilde without a number allows two |
 | `( )` | grouping |
+| `*` alone | every event |
 
 Operators of one kind join their clauses, and another operator takes
 what stands before it as one clause: `a b | c` under
@@ -311,12 +317,16 @@ range and, before it opens one, leaves it out when:
 - the token filters of the block show that no string field can hold every
   token of a free-text word or phrase;
 - the token filter of a field shows that the field cannot hold the string a
-  search term, a `where` equality or a `match` asks for.
+  search term, a `where` equality or a `match` asks for;
+- the token filters show that the fields hold fewer of the words than a
+  search requires: none of the alternatives of an `OR`, or fewer than the
+  number of `minimum_should_match`.
 
 An opened block can still be rejected from its column directory, for
 example by the bounds of an integer field compared with a number. Every
-other condition is evaluated per row. A word of digits and a prefix of one
-word (`conn*`) have no tokens a filter can rule out.
+other condition is evaluated per row. A word of digits, a prefix of one
+word (`conn*`), a wildcard pattern, a regular expression and a word with
+edits have no tokens a filter can rule out.
 
 The optimizer also copies the predicates it calls indexable into the scan
 (`prune=` in a plan): free-text searches other than regular expressions and
