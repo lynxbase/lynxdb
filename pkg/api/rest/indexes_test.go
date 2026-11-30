@@ -269,6 +269,65 @@ func TestWordIndexIsSetWithAnIndexShownAndKept(t *testing.T) {
 	}
 }
 
+func TestTextFieldsAreSetWithAnIndexShownAndKept(t *testing.T) {
+	cfg := storageConfig(nil, time.Hour)
+	cfg.Storage.TextFields = []string{"msg"}
+	cfg.DataDir = t.TempDir()
+	srv, stop := startTestServerWithConfig(t, cfg)
+	base := "http://" + srv.Addr() + "/api/v1/indexes/"
+	shown := func(reply map[string]interface{}) interface{} {
+		entry, _ := reply["data"].(map[string]interface{})
+
+		return entry["text_fields"]
+	}
+
+	if code, reply := call(t, http.MethodPut, base+"own", `{"text_fields":["Body","attrs.note"]}`); code != http.StatusCreated ||
+		!reflect.DeepEqual(shown(reply), []interface{}{"Body", "attrs.note"}) {
+		t.Fatalf("create with text fields: %d %v", code, reply)
+	}
+	if code, reply := call(t, http.MethodPut, base+"none", `{"text_fields":[]}`); code != http.StatusCreated || !reflect.DeepEqual(shown(reply), []interface{}{}) {
+		t.Fatalf("create without text fields: %d %v", code, reply)
+	}
+	for _, again := range []string{`{}`, `{"text_fields":["Body","attrs.note"]}`, `{"text_fields":["attrs.note","Body"]}`} {
+		if code, reply := call(t, http.MethodPut, base+"own", again); code != http.StatusOK || !reflect.DeepEqual(shown(reply), []interface{}{"Body", "attrs.note"}) {
+			t.Fatalf("create own again with %s: %d %v", again, code, reply)
+		}
+	}
+	for name, other := range map[string]string{"own": `{"text_fields":["Body"]}`, "none": `{"text_fields":["msg"]}`} {
+		code, reply := call(t, http.MethodPut, base+name, other)
+		if e, _ := reply["error"].(map[string]interface{}); code != http.StatusConflict || e["code"] != "CONFLICT" ||
+			!strings.Contains(e["message"].(string), "text_fields") {
+			t.Fatalf("create %s over its setting with %s: %d %v", name, other, code, reply)
+		}
+	}
+	for name, bad := range map[string]string{"bad1": `{"text_fields":"Body"}`, "bad2": `{"text_fields":["a..b"]}`, "bad3": `{"text_fields":["a","a"]}`} {
+		if code, reply := call(t, http.MethodPut, base+name, bad); code != http.StatusBadRequest {
+			t.Fatalf("create %s with %s: %d %v", name, bad, code, reply)
+		}
+	}
+	ingestNDJSON(t, srv.Addr(), "web", `{"ts":1700000000,"msg":"payment failed"}`)
+	if code, reply := call(t, http.MethodGet, base+"web", ""); code != http.StatusOK || !reflect.DeepEqual(shown(reply), []interface{}{"msg"}) {
+		t.Fatalf("an index made by ingest: %d %v", code, reply)
+	}
+	stop()
+
+	// A server with other text fields leaves the indexes that exist as
+	// they were made.
+	cfg.Storage.TextFields = nil
+	srv, stop = startTestServerWithConfig(t, cfg)
+	defer stop()
+	_, list := call(t, http.MethodGet, "http://"+srv.Addr()+"/api/v1/indexes", "")
+	got := map[string]interface{}{}
+	for _, entry := range list["data"].(map[string]interface{})["indexes"].([]interface{}) {
+		e := entry.(map[string]interface{})
+		got[e["name"].(string)] = e["text_fields"]
+	}
+	want := map[string]interface{}{"own": []interface{}{"Body", "attrs.note"}, "none": []interface{}{}, "web": []interface{}{"msg"}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("the text fields of the indexes: %v, want %v", got, want)
+	}
+}
+
 // untimed leaves the flushes of a test server to its syncs: the flush timer
 // would cut the events of a slow ingest into runs that depend on timing.
 var untimed = Config{Storage: config.StorageConfig{FlushInterval: config.Duration(time.Hour)}}

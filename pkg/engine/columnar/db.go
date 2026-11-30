@@ -25,6 +25,8 @@ type Config struct {
 	// partition span and the dictionaries of its parts are the settings of
 	// an index created without its own.
 	Store colstore.StoreOptions
+	// TextFields are the text fields of an index created without its own.
+	TextFields []string
 }
 
 // ErrClosed reports the use of a database after Close.
@@ -126,11 +128,11 @@ func (db *DB) open(index string) (*colstore.Store, error) {
 }
 
 // create makes an index with the settings of want, those that want leaves
-// unset taken from the store options, and opens it: its directory comes
+// unset taken from the configuration, and opens it: its directory comes
 // into being with the settings in it, made durable, or not at all. The
 // caller holds the lock for writing.
 func (db *DB) create(index string, want Settings) (*colstore.Store, error) {
-	if err := makeIndexDir(db.cfg.Dir, index, want.fill(storeSettings(db.cfg.Store))); err != nil {
+	if err := makeIndexDir(db.cfg.Dir, index, want.fill(storeSettings(db.cfg.Store, db.cfg.TextFields))); err != nil {
 		return nil, fmt.Errorf("columnar: index %s: %w", index, err)
 	}
 
@@ -138,7 +140,7 @@ func (db *DB) create(index string, want Settings) (*colstore.Store, error) {
 }
 
 // Create creates an index with the settings of want, those that want
-// leaves unset taken from the store options, and returns its settings and
+// leaves unset taken from the configuration, and returns its settings and
 // whether it created it. An index that exists keeps its settings: Create
 // returns them when they agree with every setting that want sets, else an
 // error wrapping ErrSettingsConflict. Settings that an index cannot take

@@ -101,6 +101,9 @@ const (
 	// LYNXDB_STORAGE_WORD_INDEX gives the large text columns of new indexes lists of their frequent words.
 	// YAML key: storage.word_index. Default: true.
 	LYNXDB_STORAGE_WORD_INDEX = "LYNXDB_STORAGE_WORD_INDEX"
+	// LYNXDB_STORAGE_TEXT_FIELDS is the comma-separated list of fields of new indexes whose words a search comparison matches.
+	// YAML key: storage.text_fields. Default: empty (no text field).
+	LYNXDB_STORAGE_TEXT_FIELDS = "LYNXDB_STORAGE_TEXT_FIELDS"
 	// LYNXDB_SYSLOG_BATCH_SIZE is the flush after this many events.
 	// YAML key: syslog.batch_size. Default: 1000.
 	LYNXDB_SYSLOG_BATCH_SIZE = "LYNXDB_SYSLOG_BATCH_SIZE"
