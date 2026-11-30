@@ -49,7 +49,9 @@ func TestListedBlocksAskForTheirIndexAlone(t *testing.T) {
 			args = append(args, exec.Match(anyOf("msg"), p))
 		}
 		plan := &exec.Aggregate{Input: &exec.Scan{Filter: exec.And(args...)}, Aggs: []exec.Agg{{Name: "count", Func: exec.Count}}}
-		res, err := exec.Run(context.Background(), snap, plan, exec.Options{Workers: 2})
+		// One goroutine: which of several first reads a filter group's
+		// pages decides how many of its pages are asked for together.
+		res, err := exec.Run(context.Background(), snap, plan, exec.Options{Workers: 1})
 		if err != nil {
 			t.Fatal(err)
 		}
