@@ -326,12 +326,6 @@ func (w *worker) evalWithin(p *pred, depth int) (verdict, error) {
 	return some, nil
 }
 
-// evalAny selects the rows in which a string column of the block, whatever
-// its path, holds the pattern. It decodes the values of every string column
-// that is not a constant and whose token filter admits the pattern, tests a
-// dictionary once per entry, and finds the rows of the values that match.
-// Paths that the token filters leave out, the time fields of a store, are
-// not searched.
 // holds reports whether a value holds the pattern: a string as it is, a
 // variant in one of the strings inside it.
 func (w *worker) holds(p *pred, inside bool, value []byte) bool {
@@ -358,6 +352,13 @@ func (w *worker) holders(p *pred, inside bool, dst, offsets []uint32, data []byt
 	return dst
 }
 
+// evalAny selects the rows in which a string column of the block, whatever
+// its path, holds the pattern. A column whose index lists the word gives its
+// rows from the list; of every other string column that is not a constant
+// and whose token filter admits the pattern, it decodes the values, tests a
+// dictionary once per entry, and finds the rows of the values that match.
+// Paths that the token filters leave out, the time fields of a store, are
+// not searched.
 func (w *worker) evalAny(p *pred, depth int) (verdict, error) {
 	m := w.mask(depth)
 	clear(m)
@@ -745,8 +746,9 @@ func (w *worker) evalBlock() (v verdict, floor int64, err error) {
 	return v, math.MinInt64, w.faulted(err)
 }
 
-// faulted returns err, or the error a probe of the open block's token
-// filters met when there is none, which it then forgets.
+// faulted returns err, or the error that a probe of the open block's token
+// filters or a read of its indexes of words met when there is none, which it
+// then forgets.
 func (w *worker) faulted(err error) error {
 	if err == nil {
 		err = w.fault
@@ -785,8 +787,9 @@ func (w *worker) timeCandidates(floor int64, s *selection) (bool, error) {
 // expression tests each text at a cost that a pass over the block shares
 // out. On SearchBench over 10M rows, selections of about 10% of a block's
 // rows (Q10) took 17.0 ms row by row against 16.2 ms in a pass, and of 4.4%
-// (Q12) and 1.9% (Q15) 4.5 and 11.5 ms against 5.5 and 18.3 ms. The rows of
-// a narrow time range are searched one by one at any share.
+// (Q12) and 1.9% (Q15) 4.5 and 11.5 ms against 5.5 and 18.3 ms. A regular
+// expression in a plan that takes rows in time order is searched one row at
+// a time up to one row in 16.
 func (w *worker) selectedShare(p *pred) int {
 	if p.pat.IsRegexp() && w.q.byTime >= 0 {
 		return 16

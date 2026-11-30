@@ -156,7 +156,7 @@ type indexBuffers struct {
 	tail      []byte
 	groups    groupBuffers
 	// collecting is set while the tokens of a column are kept, as id
-	// numbers the value or entry being tokenized; kind is 1 when ids
+	// numbers the value or entry being tokenized; idKind is 1 when ids
 	// number values and 2 when they number entries.
 	collecting bool
 	id         uint32
@@ -331,8 +331,8 @@ func (w *Writer) columnIndex(c *indexColumn, budget int) []byte {
 	if !c.dict {
 		universe = w.blockRows
 	}
-	// The words, most rows first, priced: those that can fit, as a word
-	// takes at least its entry in the directory.
+	// The words, most rows first, priced: as many as fit the budget at
+	// leastWordBytes a word.
 	least := w.leastRows(budget / leastWordBytes)
 	w.gatherPostings(c, least)
 	order := ix.order[:0]

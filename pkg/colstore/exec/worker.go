@@ -51,7 +51,8 @@ type scratch struct {
 	// of the paths of the rest of the plan.
 	wants           []part.Want
 	early, filtered int
-	// wantAt numbers the path of each of wants among the plan's, and unset
+	// wantAt numbers the path of each of the filter's wants, up to
+	// filtered, among the plan's, and unset
 	// marks the paths that a leaf of the filter reads in the open block.
 	wantAt []int
 	unset  []bool
@@ -135,8 +136,8 @@ type worker struct {
 	whole  bool
 	// decoded records that the block had a column decoded.
 	decoded bool
-	// fault holds an error that a probe of the token filters met in the
-	// open block, which its evaluation returns.
+	// fault holds an error that a probe of the token filters or a read of an
+	// index of words met in the open block, which its evaluation returns.
 	fault error
 	// place is the place in the table of the first row that the worker sees
 	// of the open block, for plans that locate rows.

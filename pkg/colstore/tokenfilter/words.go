@@ -112,7 +112,7 @@ func (ws *Words) candidates(text []byte, i int, m uint64) uint64 {
 }
 
 // Holds returns the words that value holds, bit j for word j; it stops
-// once it has found them all, or every word of stop.
+// once it has found them all, or any word of stop.
 func (ws *Words) Holds(value []byte, stop uint64) uint64 {
 	var found uint64
 	n := len(value)

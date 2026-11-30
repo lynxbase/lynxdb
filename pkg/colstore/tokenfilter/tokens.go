@@ -60,9 +60,10 @@ var asciiFold = func() (t [utf8.RuneSelf]byte) {
 // A fold entry packs a rune's case-folded UTF-8 bytes, first byte lowest,
 // under their count in the next byte; zero marks a separator. foldASCII marks
 // the entries of the two runes that fold to ASCII only in some tokens. The
-// tables of entries are built from unicode.ToLower when the program first
-// needs them, so they follow the Unicode tables of the Go release that built
-// it, as a query's lowercasing does.
+// tables of entries are built from unicode.ToLower, fold2 as the program
+// starts and fold3 when it first meets a rune of three bytes, so they follow
+// the Unicode tables of the Go release that built it, as a query's
+// lowercasing does.
 const (
 	foldBytes = 0x00FFFFFF
 	foldShift = 24
@@ -125,7 +126,7 @@ func loadFold3() *[1 << 16]uint32 {
 	return fold3.Load()
 }
 
-// loadTail returns the last rem bytes of text, rem between 1 and 7, as a
+// loadTail returns the last rem bytes of text, rem between 1 and 8, as a
 // zero-padded word.
 func loadTail(text []byte, rem int) uint64 {
 	if len(text) >= 8 {

@@ -146,8 +146,8 @@ func (p Pattern) AppendTokenWords(dst [][]byte) [][]byte {
 	return dst
 }
 
-// FoldsTo reports whether token, one token of a text as AppendSpans finds
-// it, folds to the bytes word: whether it is the token that AppendFolded
+// FoldsTo reports whether token, one token of a text as AppendHashesSpans
+// bounds it, folds to the bytes word: whether it is the token that AppendFolded
 // gave word for. An ASCII token is folded and compared eight bytes at a
 // time.
 func FoldsTo(token, word []byte) bool {

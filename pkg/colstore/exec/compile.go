@@ -29,8 +29,10 @@ type query struct {
 	paths   []string
 	pathIdx map[string]int
 	// values and words mark, by path, the paths whose values the plan reads
-	// and those in which the filter looks up whole words, which the lists of
-	// an index answer: a block asks for what it reads of them as it opens.
+	// and those whose words the filter looks up in an index: whole words,
+	// which the lists answer, and the tokens of phrases and other matches,
+	// whose lists narrow the values to test. A block asks for what it reads
+	// of them as it opens.
 	values, words []bool
 	filter        *pred
 	// filtered is the number of paths, first among paths, that the filter
@@ -346,8 +348,8 @@ func (q *query) path(name string) int {
 	return i
 }
 
-// wordPath returns the number of the path name, which the filter looks up
-// whole words in.
+// wordPath returns the number of the path name, whose words the filter
+// looks up in an index.
 func (q *query) wordPath(name string) int {
 	i := q.pathAt(name)
 	q.words[i] = true
@@ -1083,7 +1085,7 @@ func conjunctTokens(c *Expr, dst []colstore.ColumnTokens) []colstore.ColumnToken
 // (BenchmarkMayContainToken, Apple M4 Pro), so 256 of them take 5 us, about
 // a twentieth of what decoding one column of a block of 16,384 rows takes,
 // even where only the last set admits the block. A longer list, as a
-// subsearch gives up to 1,024 values, reads every block as before.
+// subsearch gives up to 1,024 values, reads every block.
 const maxTestLeaves = 256
 
 // tokenTest returns the test of the token filters that every block holding

@@ -48,7 +48,7 @@ func (s *wordSet) grow() {
 	}
 }
 
-// add takes the tokens of text, whose hashes are hashes and whose starts and
+// addWords takes the tokens of text, whose hashes are hashes and whose starts and
 // ends are spans, appends the place of each among the keys to dst, and marks
 // a place unlisted when a token of it folds to other bytes than its word.
 func (w *Writer) addWords(s *wordSet, hashes []uint64, spans []uint32, text []byte, dst []uint32) []uint32 {

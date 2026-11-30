@@ -90,7 +90,11 @@ const (
 	// The chunk of a dictionary column is checked in two pieces, so that the
 	// dictionary is read without the codes: its statistics hold the length
 	// and the checksum of the chunk up to the codes, and the chunk checksum
-	// is that of the codes.
+	// is that of the codes. The statistics of a paged chunk also hold the
+	// length and checksum of its front, the bytes before its pages, and
+	// those of a chunk that ends in an index of words the index's length,
+	// which the chunk length counts and the chunk checksum leaves out: the
+	// index has checksums of its own.
 	dirEntrySize = 28
 )
 

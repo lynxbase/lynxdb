@@ -54,7 +54,7 @@ type Part struct {
 	// that is set once the kernel was asked for the bytes ahead of a read,
 	// until the pages of the part are let go of. soundHead and advisedHead
 	// are the same for the dictionary of a dictionary column, which is read
-	// without its codes, or the posting lists of a flat text column.
+	// without its codes.
 	sound, soundHead     []atomic.Uint64
 	advised, advisedHead []atomic.Uint64
 	// advisedIndex, advisedCodes and advisedFront mark the columns whose
