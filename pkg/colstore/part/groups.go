@@ -201,10 +201,16 @@ func (w *Writer) appendWordDirectory(c *indexColumn, section []byte, byWord []in
 	return out
 }
 
-// commonPrefix returns the bytes that a and b start with alike.
+// commonPrefix returns the bytes that a and b start with alike, eight at a
+// time while there are eight.
 func commonPrefix(a, b []byte) int {
-	n := min(len(a), len(b))
-	for i := range n {
+	n, i := min(len(a), len(b)), 0
+	for ; i+8 <= n; i += 8 {
+		if x := binary.LittleEndian.Uint64(a[i:]) ^ binary.LittleEndian.Uint64(b[i:]); x != 0 {
+			return i + bits.TrailingZeros64(x)/8
+		}
+	}
+	for ; i < n; i++ {
 		if a[i] != b[i] {
 			return i
 		}

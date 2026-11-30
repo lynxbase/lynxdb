@@ -118,9 +118,7 @@ func (w *Writer) newWord(sl *wordSlot, token []byte) {
 
 		return
 	}
-	var head [8]byte
-	copy(head[:], ix.words[at:])
-	sl.head, sl.at, sl.n, sl.unlisted = binary.LittleEndian.Uint64(head[:]), uint32(at), uint8(n), false
+	sl.head, sl.at, sl.n, sl.unlisted = headOf(ix.words[at:]), uint32(at), uint8(n), false
 }
 
 // appendReps appends the word of every place of s, in the order of places.
@@ -131,10 +129,20 @@ func (s *wordSet) appendReps(dst []wordRep) []wordRep {
 	}
 	reps := dst[from:]
 	for _, sl := range s.slots {
-		if sl.hash != 0 {
-			reps[sl.place] = wordRep{head: sl.head, at: sl.at, n: sl.n, unlisted: sl.unlisted}
+		if sl.hash == 0 {
+			continue
 		}
+		reps[sl.place] = wordRep{head: sl.head, at: sl.at, n: sl.n, unlisted: sl.unlisted}
 	}
 
 	return dst
+}
+
+// headOf returns the first eight bytes of word, little-endian, those past
+// its end zero.
+func headOf(word []byte) uint64 {
+	var head [8]byte
+	copy(head[:], word)
+
+	return binary.LittleEndian.Uint64(head[:])
 }

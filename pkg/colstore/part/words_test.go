@@ -17,12 +17,14 @@ import (
 const collideA, collideB = "collidea00a04aa0", "9j2fjxoz16zw9ruj"
 
 // directoryWords are words that a directory of words tells apart by their
-// bytes: prefixes of each other, eight and nine bytes, folded bytes longer
-// or shorter than the word, the longest word listed and one byte more, and
-// more than a bucket holds.
+// bytes: prefixes of each other, eight and nine bytes, numbers alike in
+// their first eight bytes, sixteen and seventeen bytes alike in sixteen,
+// folded bytes longer or shorter than the word, the longest word listed and
+// one byte more, and more than a bucket holds.
 var directoryWords = func() []string {
 	words := []string{"err", "error", "errors", "ERROR", "abcdefgh", "abcdefghi", "abcdefgx", "ẞig", "Ⱥpex",
-		"İstanbul", "istanbul", "ΣΑΣ", "σας", strings.Repeat("w", maxWordBytes), strings.Repeat("v", maxWordBytes+1)}
+		"İstanbul", "istanbul", "ΣΑΣ", "σας", strings.Repeat("w", maxWordBytes), strings.Repeat("v", maxWordBytes+1),
+		"1700000000003", "1700000000005", "17000000000031", "abcdefghijklmnop", "abcdefghijklmnopq", "abcdefghijklmnopz"}
 	for i := range 60 {
 		words = append(words, fmt.Sprintf("w%03d", i))
 	}
@@ -82,6 +84,7 @@ func TestDirectoryFindsWordsByTheirBytes(t *testing.T) {
 			listed[string(word)] = listed[string(word)] || ok
 		}
 		for _, absent := range []string{"", "a", "erro", "errorz", "abcdefg", "abcdefghij", "ERROR", "zzzzzzzz", "w0", "w0600",
+			"1700000000004", "170000000000", "abcdefghijklmnopa", "abcdefghijklmno",
 			strings.Repeat("v", maxWordBytes+1)} {
 			if _, ok := x.Find([]byte(absent)); ok {
 				t.Errorf("block %d lists %q", i, absent)
@@ -89,7 +92,7 @@ func TestDirectoryFindsWordsByTheirBytes(t *testing.T) {
 		}
 	}
 	for _, w := range []string{"error", "abcdefgh", "abcdefghi", "ßig", "ⱥpex", "İstanbul", "istanbul", "σασ", "σας",
-		strings.Repeat("w", maxWordBytes)} {
+		strings.Repeat("w", maxWordBytes), "1700000000003", "17000000000031", "abcdefghijklmnop", "abcdefghijklmnopq"} {
 		if !listed[w] {
 			t.Errorf("%q is listed in no block", w)
 		}

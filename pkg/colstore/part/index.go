@@ -103,11 +103,12 @@ type indexToken struct {
 }
 
 // wordRep is the word of a token hash among the tokens of a column: the
-// folded bytes of its first token, at and n in the writer's words and head
-// their first eight, and whether it gets no list, as a hash of two words or
-// a long word does.
+// folded bytes of its first token, at and n in the writer's words, head
+// their first eight and, for a priced word, next the eight after, and
+// whether it gets no list, as a hash of two words or a long word does.
 type wordRep struct {
 	head     uint64
+	next     uint64
 	at       uint32
 	n        uint8
 	unlisted bool
@@ -358,6 +359,13 @@ func (w *Writer) columnIndex(c *indexColumn, budget int) []byte {
 		order = append(order, int32(i))
 	}
 	ix.order = w.mostRowsFirst(order)
+	// The tries of the budget sort the priced words by their first sixteen
+	// bytes; the eight after the head are read here, once.
+	for _, i := range ix.order {
+		if r := &ix.reps[c.keysFrom+int(i)]; r.n > 8 {
+			r.next = headOf(ix.words[r.at+8 : r.at+uint32(r.n)])
+		}
+	}
 	// The lists compress together, which the prices do not know. The words
 	// that fit at their own size are encoded first, then those that fit at
 	// the ratio the last encoding measured; between the most words that
@@ -468,20 +476,31 @@ func (w *Writer) leastRows(most int) uint32 {
 }
 
 // sortWords returns the words of order, of column c, by their bytes: by
-// their first eight, big-endian, and the rest where those are alike. Only
+// their first sixteen, as two big-endian words, and the rest where those
+// are alike, as in numbers and identifiers of a long common prefix. Only
 // the words of a try of the budget are sorted, not all that are priced.
 func (w *Writer) sortWords(c *indexColumn, order []int32) []int32 {
 	ix := &w.ix
 	keys := ix.rankKeys[:0]
 	for _, i := range order {
-		keys = append(keys, rankKey{bits.ReverseBytes64(ix.reps[c.keysFrom+int(i)].head), i})
+		r := &ix.reps[c.keysFrom+int(i)]
+		keys = append(keys, rankKey{bits.ReverseBytes64(r.head), bits.ReverseBytes64(r.next), i})
 	}
 	slices.SortFunc(keys, func(a, b rankKey) int {
 		if a.key != b.key {
 			return cmp.Compare(a.key, b.key)
 		}
+		if a.next != b.next {
+			return cmp.Compare(a.next, b.next)
+		}
+		// No word holds a zero byte: alike in sixteen bytes, one of sixteen
+		// is a prefix of the other.
+		ra, rb := &ix.reps[c.keysFrom+int(a.i)], &ix.reps[c.keysFrom+int(b.i)]
+		if ra.n <= 16 || rb.n <= 16 {
+			return cmp.Compare(ra.n, rb.n)
+		}
 
-		return bytes.Compare(w.word(c, a.i), w.word(c, b.i))
+		return bytes.Compare(ix.words[ra.at+16:ra.at+uint32(ra.n)], ix.words[rb.at+16:rb.at+uint32(rb.n)])
 	})
 	byWord := ix.byWord[:0]
 	for _, k := range keys {
@@ -492,10 +511,11 @@ func (w *Writer) sortWords(c *indexColumn, order []int32) []int32 {
 	return byWord
 }
 
-// rankKey is a word's first eight bytes, big-endian, and its number.
+// rankKey is a word's first eight bytes and the eight after, big-endian,
+// and its number.
 type rankKey struct {
-	key uint64
-	i   int32
+	key, next uint64
+	i         int32
 }
 
 // mostRowsFirst returns the words of order, most rows first, sorted by
