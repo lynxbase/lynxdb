@@ -1,10 +1,13 @@
 package tokenfilter
 
 import (
+	"bytes"
 	"math/rand"
 	"slices"
 	"strings"
 	"testing"
+	"unicode"
+	"unicode/utf8"
 )
 
 // foldedTexts are texts of every kind of token: ASCII in any case, the two
@@ -138,4 +141,88 @@ func TestFoldsToComparesFoldedBytes(t *testing.T) {
 			}
 		}
 	}
+}
+
+// foldRunes is AppendFolded rune by rune, without the hasher's tables:
+// every rune lowercased, but U+0130 and U+212A in a token whose other runes
+// lowercase into ASCII.
+func foldRunes(token []byte) []byte {
+	ascii := true
+	for _, r := range string(token) {
+		if r >= utf8.RuneSelf && unicode.ToLower(r) >= utf8.RuneSelf {
+			ascii = false
+		}
+	}
+	var out []byte
+	for _, r := range string(token) {
+		if !ascii || !foldsToASCII(r) {
+			r = unicode.ToLower(r)
+		}
+		out = utf8.AppendRune(out, r)
+	}
+
+	return out
+}
+
+// checkFoldedToken checks the folds of one token: the tables against the
+// rune-by-rune fold, the fold against the hash, folding twice, and the
+// query's word against the matcher.
+func checkFoldedToken(t *testing.T, token []byte) {
+	t.Helper()
+	hashes, spans := AppendHashesSpans(nil, nil, token)
+	if len(hashes) != 1 || spans[0] != 0 || int(spans[1]) != len(token) {
+		return
+	}
+	got, want := AppendFolded(nil, token), foldRunes(token)
+	if !bytes.Equal(got, want) {
+		t.Fatalf("%q (%U) folds to %q, rune by rune %q", token, []rune(string(token)), got, want)
+	}
+	if hashToken(got) != hashes[0] {
+		t.Fatalf("%q folds to bytes of another hash", token)
+	}
+	if again := AppendFolded(nil, got); !bytes.Equal(again, got) {
+		t.Fatalf("%q folds to %q, which folds to %q", token, got, again)
+	}
+	if !FoldsTo(got, got) || !FoldsTo(token, got) {
+		t.Fatalf("%q or its fold %q does not fold to %q", token, got, got)
+	}
+	p := Word(string(token)).IgnoreCase()
+	word, ok := p.AppendWord(nil)
+	if !ok {
+		t.Fatalf("%q gives no word", token)
+	}
+	if match := p.Match(token); match != bytes.Equal(word, got) {
+		t.Fatalf("%q: the query's word %q, the writer's %q, the matcher says %v", token, word, got, match)
+	}
+}
+
+// Every rune that is part of a token folds through the tables as it folds
+// rune by rune, alone and beside runes that make a token wide or keep it
+// ASCII, with U+0130 and U+212A beside it; the fold hashes as the token,
+// folds to itself, and the query's word for the token is the writer's
+// exactly when the matcher finds the token in itself.
+func TestTablesFoldEveryRuneAsRuneByRune(t *testing.T) {
+	contexts := [][2]string{{"", ""}, {"é", ""}, {"", "é"}, {"x", ""}, {"", "x"}, {"İ", ""}, {"", "K"},
+		{"İé", ""}, {"K", "ö"}, {"abcdefg", ""}, {"", "abcdefgh"}, {"日", "Ⱥ"}}
+	// Under the race detector, which this test of one goroutine gains
+	// nothing from, each rune alone.
+	if raceDetector {
+		contexts = contexts[:1]
+	}
+	runes := 0
+	for r := rune(0x80); r <= unicode.MaxRune; r++ {
+		if !IsTokenRune(r) || r >= 0xD800 && r <= 0xDFFF {
+			continue
+		}
+		runes++
+		var tables []byte
+		tables = appendLowered(tables, utf8.AppendRune(nil, r))
+		if want := utf8.AppendRune(nil, unicode.ToLower(r)); !bytes.Equal(tables, want) {
+			t.Fatalf("%U lowers to %q through the tables, %q by unicode.ToLower", r, tables, want)
+		}
+		for _, c := range contexts {
+			checkFoldedToken(t, []byte(c[0]+string(r)+c[1]))
+		}
+	}
+	t.Logf("%d runes", runes)
 }
