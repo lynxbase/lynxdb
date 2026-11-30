@@ -50,7 +50,12 @@ func TestPageCutsFollowOneRule(t *testing.T) {
 		}
 	}
 	r := rand.New(rand.NewSource(4))
-	for range 2000 {
+	// The cuts are of one goroutine: under the race detector a quarter.
+	random := 2000
+	if raceDetector {
+		random = 500
+	}
+	for range random {
 		lens := make([]int64, 1+r.Intn(1<<16))
 		for i := range lens {
 			lens[i] = int64(r.ExpFloat64() * float64([]int{10, 100, 10000, 1 << 20}[r.Intn(4)]))

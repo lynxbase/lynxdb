@@ -304,6 +304,13 @@ func TestFiltersAgreeAcrossStoreStates(t *testing.T) {
 	for i := range filters {
 		filters[i] = diffFilter(r, 3)
 	}
+	// The race detector watches the goroutines of a scan, which every filter
+	// starts alike: a third of the filters there, and a count of a frequent
+	// word that the directories of merged large blocks give, as a few of
+	// the others do.
+	if raceDetector {
+		filters = append(filters[:100], exec.Match(anyOf("msg"), tokenfilter.Word("error").IgnoreCase()))
+	}
 	for _, st := range states {
 		snap := diffStore(t, docs, st.sortKey, st.steps, st.dict, cmp.Or(st.blockRows, 512))
 		t.Run(st.name, func(t *testing.T) {

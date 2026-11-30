@@ -233,7 +233,13 @@ func TestFlippedBytesOfIndexedPartsFailOrReadTheSame(t *testing.T) {
 		t.Fatal("the intact part failed a read")
 	}
 	r := rand.New(rand.NewSource(13))
-	for trial := 0; trial < 600; trial++ {
+	// Under the race detector, where each read takes far longer and no
+	// goroutines meet, one in six of the flips.
+	trials := 600
+	if raceDetector {
+		trials = 100
+	}
+	for trial := 0; trial < trials; trial++ {
 		bad := slices.Clone(good)
 		at := r.Intn(len(bad))
 		if trial%2 == 0 {

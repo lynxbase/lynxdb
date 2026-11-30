@@ -183,8 +183,14 @@ func adversarialDocs(kind string, n int) []string {
 // The lists and directories of a block never take more than its share of
 // the block's bytes, whatever the text.
 func TestIndexesKeepToTheirShareOfTheBlock(t *testing.T) {
+	// A block of each kind under the race detector, where no goroutines
+	// meet; two elsewhere.
+	blocks := 2
+	if raceDetector {
+		blocks = 1
+	}
 	for _, kind := range []string{"unique", "base64", "hex", "huge", "vocabulary"} {
-		docs := adversarialDocs(kind, 16384*2)
+		docs := adversarialDocs(kind, 16384*blocks)
 		p := buildPart(t, docs, 16384, Options{})
 		var b Block
 		var x WordIndex
