@@ -344,6 +344,9 @@ func (v *validator) expr(n Node, e Expr, in Schema, inLambdaArg bool, scope []*L
 		if x.Pattern == "" {
 			v.fail(n, "empty search pattern")
 		}
+		if x.Slop < 0 || (x.Slop != 0 && x.Mode != SearchPhrase && x.Mode != SearchPhrasePrefix) {
+			v.fail(n, "slop %d of a %s search", x.Slop, x.Mode)
+		}
 	}
 	for _, c := range ExprChildren(e) {
 		v.expr(n, c, in, false, scope)

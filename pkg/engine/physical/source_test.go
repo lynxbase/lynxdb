@@ -15,7 +15,7 @@ func TestScanHintsOfSearches(t *testing.T) {
 		globs []string
 	}{
 		{&ir.Search{Mode: ir.SearchWord, Pattern: "ERROR"}, []string{"error"}, nil},
-		{&ir.Search{Mode: ir.SearchPhrase, Pattern: "Failed order"}, []string{"failed", "order"}, nil},
+		{&ir.Search{Mode: ir.SearchPhrase, Pattern: "Failed order", Slop: 2}, []string{"failed", "order"}, nil},
 		{&ir.Search{Mode: ir.SearchPhrasePrefix, Pattern: "Connection Ref"}, []string{"connection"}, []string{"ref*"}},
 		{&ir.Search{Mode: ir.SearchPrefix, Pattern: "Conn"}, nil, []string{"conn*"}},
 		{&ir.Search{Mode: ir.SearchPhrase, Field: "message", Pattern: "failed order"}, nil, nil},

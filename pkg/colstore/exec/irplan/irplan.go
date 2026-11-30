@@ -1267,11 +1267,11 @@ func (t *translator) search(s *ir.Search) (*exec.Expr, error) {
 	case ir.SearchPhrase:
 		// The tokens of the pattern in their order, in any case.
 		if hasToken {
-			patterns = append(patterns, tokenfilter.Phrase(s.Pattern, 0))
+			patterns = append(patterns, tokenfilter.Phrase(s.Pattern, s.Slop))
 		}
 	case ir.SearchPhrasePrefix:
 		if hasToken {
-			patterns = append(patterns, tokenfilter.PhrasePrefix(s.Pattern, 0))
+			patterns = append(patterns, tokenfilter.PhrasePrefix(s.Pattern, s.Slop))
 		}
 	case ir.SearchSubstring:
 		patterns = append(patterns, fold(tokenfilter.Substring(s.Pattern)))

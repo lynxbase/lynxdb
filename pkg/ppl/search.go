@@ -198,7 +198,7 @@ func textSearch(n *ast.SearchText) ir.Expr {
 		return &ir.Search{Mode: ir.SearchGlob, Pattern: text}
 	}
 	if tokens := tokenize(text); len(tokens) != 0 {
-		return phraseSearch("", tokens, false)
+		return phraseSearch("", tokens, 0, false)
 	}
 	return &ir.Search{Mode: ir.SearchSubstring, Pattern: text}
 }

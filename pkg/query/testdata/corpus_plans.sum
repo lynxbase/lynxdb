@@ -678,9 +678,9 @@ de40fd8d53fcd9f8	source=people | eval `TAN(0)` = TAN(0) | fields `TAN(0)`
 c60b790c5d908543	source=accounts | where match(address, 'Street') | fields lastname, address
 912557323743f3ef	source=accounts | where match(firstname, 'Hattie', operator='AND', boost=2.0) | fields lastname
 d7ce682455801069	source=books | where match_phrase(author, 'Alexander Milne') | fields author, title
-ff6fcdf016cbfbc9	source=books | where match_phrase(author, 'Alan Milne', slop = 2) | fields author, title
+43f31f96edf9cb33	source=books | where match_phrase(author, 'Alan Milne', slop = 2) | fields author, title
 e984b7760b06e2ad	source=books | where match_phrase_prefix(author, 'Alexander Mil') | fields author, title
-348966f7eb1f240d	source=books | where match_phrase_prefix(author, 'Alan Mil', slop = 2) | fields author, title
+b8aaca6664ea363b	source=books | where match_phrase_prefix(author, 'Alan Mil', slop = 2) | fields author, title
 c1023ccc91cdc625	source=books | where multi_match(['title'], 'Pooh House') | fields id, title, author
 89a3957a1c4b9a37	source=books | where multi_match(['title'], 'Pooh House', operator='AND', analyzer=default) | fields id, title, author
 580443efab49d4bd	source=books | where multi_match('Pooh House') | fields id, title, author

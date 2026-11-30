@@ -149,6 +149,27 @@ func TestValidateLambdaScope(t *testing.T) {
 	}
 }
 
+func TestValidateSlopBelongsToPhrases(t *testing.T) {
+	cases := []struct {
+		s    *Search
+		want string
+	}{
+		{&Search{Mode: SearchPhrase, Pattern: "failed order", Slop: 2}, ""},
+		{&Search{Mode: SearchPhrasePrefix, Pattern: "failed ord", Slop: 1}, ""},
+		{&Search{Mode: SearchPhrase, Pattern: "failed order", Slop: -1}, "slop -1 of a phrase search"},
+		{&Search{Mode: SearchWord, Pattern: "failed", Slop: 2}, "slop 2 of a word search"},
+	}
+	for _, c := range cases {
+		err := Validate(&Plan{Root: &Filter{Input: scan(), Cond: c.s}})
+		if (c.want == "") != (err == nil) || (err != nil && !strings.Contains(err.Error(), c.want)) {
+			t.Errorf("%s: err = %v, want %q", c.s, err, c.want)
+		}
+	}
+	if got, want := cases[1].s.String(), `SEARCH_PHRASE_PREFIX(_raw, "failed ord", slop=1)`; got != want {
+		t.Errorf("String = %s, want %s", got, want)
+	}
+}
+
 func TestRewriteExprIsCopyOnWrite(t *testing.T) {
 	orig := &Binary{Op: OpAdd, L: IntLit(1), R: Field("a"), T: Any}
 	out := RewriteExpr(orig, func(e Expr) Expr {

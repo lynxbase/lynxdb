@@ -389,8 +389,9 @@ const (
 	// term-index expansion.
 	SearchGlob
 	// SearchPhrase matches when the tokens of Pattern are tokens of the text
-	// one after another, whatever separates them there. The term index
-	// prunes on the phrase's tokens; their places are verified per row.
+	// one after another, whatever separates them there, or within Slop moves
+	// of that. The term index prunes on the phrase's tokens; their places
+	// are verified per row.
 	SearchPhrase
 	// SearchSubstring matches when the text contains Pattern anywhere. It is
 	// verified per row; only token-free pruning applies.
@@ -419,6 +420,13 @@ type Search struct {
 	Mode    SearchMode
 	Field   string
 	Pattern string
+	// Slop is how far out of place the tokens of a phrase may be. Each
+	// token of the phrase takes a token of the text of its own, shifted by
+	// its place in the text less its place in the phrase, and the phrase
+	// matches when no two shifts differ by more than Slop: a token moved by
+	// one position costs 1, two neighbours in the other order cost 2. It is
+	// zero in the other modes.
+	Slop int
 }
 
 func (*Search) Type() Type { return Bool }
@@ -428,7 +436,11 @@ func (s *Search) String() string {
 	if s.Field != "" {
 		field = QuoteName(s.Field)
 	}
-	return "SEARCH_" + strings.ToUpper(s.Mode.String()) + "(" + field + ", " + strconv.Quote(s.Pattern) + ")"
+	slop := ""
+	if s.Slop != 0 {
+		slop = ", slop=" + strconv.Itoa(s.Slop)
+	}
+	return "SEARCH_" + strings.ToUpper(s.Mode.String()) + "(" + field + ", " + strconv.Quote(s.Pattern) + slop + ")"
 }
 
 // SubqueryMode selects how a Subquery is consumed.

@@ -92,14 +92,31 @@ scores, so they are plain filters.
 | --- | --- |
 | `match(f, 'a b')` | the column contains the token `a` or the token `b`; with `operator='AND'`, both |
 | `match_phrase(f, 'a b')` | the column holds the token `a` with the token `b` right after it, whatever separates them |
+| `match_phrase(f, 'a b', slop=2)` | the tokens are within two moves of that order |
 | `match_phrase_prefix(f, 'cry')` | a token of the column starts with `cry` |
 | `match_phrase_prefix(f, 'a b')` | the column holds the token `a` with a token that starts with `b` right after it |
 
 `match` joins several tokens with OR by default, as OpenSearch does.
 `boost` is accepted and ignored. `zero_terms_query` (`none` or `all`)
 decides the result when the text has no tokens; the default `none` matches
-nothing. Other options, such as `slop` or `fuzziness`, fail with
-`UNSUPPORTED_FEATURE`. `multi_match`, `simple_query_string`, `query_string`
+nothing.
+
+`match_phrase` and `match_phrase_prefix` take `slop`, the number of
+position moves that the tokens may be away from the order of the phrase,
+counted as OpenSearch counts it. With `slop=2`, `failed order` matches
+`failed to place order`, where `order` comes two positions late, and
+`order failed`, since two neighbours in the other order cost 2. Each token
+of the phrase takes a token of its own in the text, so a phrase that holds
+`a` twice needs it twice in the text, whatever the slop. The default is 0.
+
+```
+source=otel_logs | where match_phrase(Body, 'post to email service expected 200 got 500') | stats count()
+source=otel_logs | where match_phrase(Body, 'failed order', slop=2) | stats count()
+search source=otel_logs "failed to place order" | stats count() by ServiceName
+```
+
+Other options, such as `fuzziness`, `analyzer` or `max_expansions`, fail
+with `UNSUPPORTED_FEATURE`. `multi_match`, `simple_query_string`, `query_string`
 and `match_bool_prefix` fail with `UNSUPPORTED_FUNCTION`. A field search
 lets the scan leave out the blocks whose token filter for that field rules
 its tokens out.
