@@ -316,7 +316,7 @@ f433e89db1bcc3b3	source = [ source = table1 | join left = l right = r [ source =
 fe224eb6d72860ed	source = [ source = customer | where substring(c_phone, 1, 2) in ('13', '31', '23', '29', '30', '18', '17') and c_acctbal > [ source = customer | where c_acctbal > 0.00 and substring(c_phone, 1, 2) in ('13', '31', '23', '29', '30', '18', '17') | stats avg(c_acctbal) ] and not exists [ source = orders | where o_custkey = c_custkey ] | eval cntrycode = substring(c_phone, 1, 2) | fields cntrycode, c_acctbal ] as custsale | stats count() as numcust, sum(c_acctbal) as totacctbal by cntrycode | sort cntrycode
 3b836aa723deb1ec	search source=otellogs | where severityText = 'ERROR' | fields severityText, `resource.attributes.service.name`
 c5cb9ef0984cf662	source=otellogs | head 5 | fields severityText, `resource.attributes.service.name`, body
-3f219b0d2259d7b7	source=otellogs severityText = 'ERROR' AND `resource.attributes.service.name` = 'payment' | fields severityText, `resource.attributes.service.name`, body
+c27aa5be570c26f5	source=otellogs severityText = 'ERROR' AND `resource.attributes.service.name` = 'payment' | fields severityText, `resource.attributes.service.name`, body
 257799821b0b2cb4	source=otellogs | where severityText IN ('ERROR', 'WARN') | sort - severityNumber, `resource.attributes.service.name` | table severityText `resource.attributes.service.name` body | head 3
 4736fbe694b4b91f	source=otellogs | timechart timefield=@timestamp span=5m count()
 44d9079641c5f22d	source=otellogs | where severityText = 'ERROR' | timechart timefield=@timestamp span=10m count() by `resource.attributes.service.name`
@@ -679,7 +679,7 @@ c60b790c5d908543	source=accounts | where match(address, 'Street') | fields lastn
 912557323743f3ef	source=accounts | where match(firstname, 'Hattie', operator='AND', boost=2.0) | fields lastname
 d7ce682455801069	source=books | where match_phrase(author, 'Alexander Milne') | fields author, title
 ff6fcdf016cbfbc9	source=books | where match_phrase(author, 'Alan Milne', slop = 2) | fields author, title
-8d7e8e1d3ee95b89	source=books | where match_phrase_prefix(author, 'Alexander Mil') | fields author, title
+e984b7760b06e2ad	source=books | where match_phrase_prefix(author, 'Alexander Mil') | fields author, title
 348966f7eb1f240d	source=books | where match_phrase_prefix(author, 'Alan Mil', slop = 2) | fields author, title
 c1023ccc91cdc625	source=books | where multi_match(['title'], 'Pooh House') | fields id, title, author
 89a3957a1c4b9a37	source=books | where multi_match(['title'], 'Pooh House', operator='AND', analyzer=default) | fields id, title, author

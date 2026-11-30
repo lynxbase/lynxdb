@@ -181,20 +181,11 @@ func (c *compiler) searchPredicate(e ast.SearchExpr, s ir.Schema) (ir.Expr, erro
 }
 
 // textSearch maps a free-text term to a search predicate over every field
-// of the event, which token filters can narrow.
+// of the event, which token filters can narrow. A term of several tokens,
+// quoted or joined by punctuation, is the phrase of them.
 func textSearch(n *ast.SearchText) ir.Expr {
 	text := n.Text
-	if n.Quoted {
-		tokens := tokenize(text)
-		switch {
-		case len(tokens) == 0:
-			return &ir.Search{Mode: ir.SearchSubstring, Pattern: text}
-		case len(tokens) == 1 && strings.EqualFold(tokens[0], strings.TrimSpace(text)):
-			return &ir.Search{Mode: ir.SearchWord, Pattern: tokens[0]}
-		}
-		return &ir.Search{Mode: ir.SearchPhrase, Pattern: text}
-	}
-	if strings.ContainsAny(text, "*?") {
+	if !n.Quoted && strings.ContainsAny(text, "*?") {
 		if strings.HasSuffix(text, "*") && !strings.ContainsAny(text[:len(text)-1], "*?") {
 			prefix := text[:len(text)-1]
 			if len(tokenize(prefix)) == 1 && tokenize(prefix)[0] == prefix {
@@ -206,14 +197,10 @@ func textSearch(n *ast.SearchText) ir.Expr {
 		}
 		return &ir.Search{Mode: ir.SearchGlob, Pattern: text}
 	}
-	tokens := tokenize(text)
-	switch {
-	case len(tokens) == 0:
-		return &ir.Search{Mode: ir.SearchSubstring, Pattern: text}
-	case len(tokens) == 1 && tokens[0] == text:
-		return &ir.Search{Mode: ir.SearchWord, Pattern: text}
+	if tokens := tokenize(text); len(tokens) != 0 {
+		return phraseSearch("", tokens, false)
 	}
-	return &ir.Search{Mode: ir.SearchPhrase, Pattern: text}
+	return &ir.Search{Mode: ir.SearchSubstring, Pattern: text}
 }
 
 // tokenize splits text into index tokens: maximal runs of letters and

@@ -92,16 +92,16 @@ epoch seconds.
 
 ### Search predicates
 
-`Search{Mode, Field, Pattern, CaseSensitive}` keeps the distinctions that
-let a scan leave out data. `Field` empty means a free-text search of the
-whole event.
+`Search{Mode, Field, Pattern}` keeps the distinctions that let a scan
+leave out data. `Field` empty means a free-text search of the whole event.
 
 | Mode | Matches | Columnar executor |
 | --- | --- | --- |
 | word | every token of the pattern as a whole token | token filters, then per row |
 | prefix | a token starting with the pattern | per row |
 | glob | a token matching `*`/`?` wildcards | a single trailing `*` as a prefix; other patterns run on the row operators |
-| phrase | the pattern at token boundaries | token filters on the phrase's tokens, then per row |
+| phrase | the tokens of the pattern one after another, whatever separates them | token filters on the phrase's tokens, then per row |
+| phrase_prefix | a phrase whose last token may be the start of a longer one | token filters on the other tokens, then per row |
 | substring | the pattern anywhere | per row |
 | regex | an RE2 expression | per row |
 

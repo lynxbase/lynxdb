@@ -1,0 +1,2 @@
+Filter((((((SEARCH_PHRASE(_raw, "expected 200 got 500") AND SEARCH_PHRASE(_raw, "api v1 users")) AND SEARCH_PHRASE(_raw, "192 168 1 1")) AND SEARCH_WORD(_raw, "error")) AND SEARCH_PHRASE(_raw, "user example com")) AND SEARCH_SUBSTRING(_raw, "--")) AND SEARCH_WORD(_raw, "timeout"))
+└─ Scan(logs)

@@ -21,10 +21,10 @@ The grammar follows OpenSearch PPL: `NOT` binds tightest, then `OR`, then
 | Search term | LynxDB semantics | Narrows the scan |
 | --- | --- | --- |
 | `error` | a field of the event holds the token `error`, any case | token filters |
-| `api/v1/users`, `web-01` | a term with punctuation is a phrase of its tokens | token filters |
+| `api/v1/users`, `web-01` | a term with punctuation is the phrase of its tokens | token filters |
 | `conn*` | a token starts with `conn` | no |
 | `us?r`, `*err*` | a token matches the wildcard pattern | no |
-| `"connection refused"` | the phrase occurs at token boundaries, any case | token filters |
+| `"connection refused"` | a field holds the tokens `connection` and `refused` one after the other, any case | token filters |
 | `level=ERROR`, `host="web-01"` | the field equals the string, case-sensitive | the field's token filter |
 | `status=500` | the field equals 500 (a numeric string matches too) | no |
 | `host=web-*` | the whole field value matches the wildcard, case-sensitive | no |
@@ -51,6 +51,12 @@ Tokens are maximal runs of letters and digits, compared in lower case.
   and `where` read its values as for any other field.
 - A wildcard in a free-text term matches within one token: `conn*` matches
   `connection`, `*fused` matches `refused`, `us?r` matches `user`.
+- A phrase matches by its tokens, as OpenSearch matches a phrase on an
+  analyzed field: the tokens stand next to one another in one value, and
+  what separates them there does not count. `"expected 200 got 500"`
+  matches `expected 200, got 500` and `Expected: 200 (got 500)`. To match
+  text character for character, punctuation included, use `like`,
+  `regexp_match` or the `regex` command.
 - OpenSearch analyzes text fields, so a field comparison on a text field
   matches individual tokens. LynxDB compares the whole column value, as
   OpenSearch does for keyword fields. Use `match(field, 'text')` for token
@@ -85,9 +91,9 @@ scores, so they are plain filters.
 | Function | LynxDB semantics |
 | --- | --- |
 | `match(f, 'a b')` | the column contains the token `a` or the token `b`; with `operator='AND'`, both |
-| `match_phrase(f, 'a b')` | the phrase occurs in the column at token boundaries |
+| `match_phrase(f, 'a b')` | the column holds the token `a` with the token `b` right after it, whatever separates them |
 | `match_phrase_prefix(f, 'cry')` | a token of the column starts with `cry` |
-| `match_phrase_prefix(f, 'a b')` | the phrase occurs from a token boundary, its last token as a prefix |
+| `match_phrase_prefix(f, 'a b')` | the column holds the token `a` with a token that starts with `b` right after it |
 
 `match` joins several tokens with OR by default, as OpenSearch does.
 `boost` is accepted and ignored. `zero_terms_query` (`none` or `all`)

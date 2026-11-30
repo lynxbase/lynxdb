@@ -388,20 +388,24 @@ const (
 	// pattern ('*' any run, '?' one character). It is answered by a bounded
 	// term-index expansion.
 	SearchGlob
-	// SearchPhrase matches when the text contains Pattern as a substring that
-	// starts and ends on token boundaries. The term index prunes on the
-	// phrase's tokens; the substring is verified per row.
+	// SearchPhrase matches when the tokens of Pattern are tokens of the text
+	// one after another, whatever separates them there. The term index
+	// prunes on the phrase's tokens; their places are verified per row.
 	SearchPhrase
 	// SearchSubstring matches when the text contains Pattern anywhere. It is
 	// verified per row; only token-free pruning applies.
 	SearchSubstring
 	// SearchRegex matches when the text matches the RE2 regular expression.
 	SearchRegex
+	// SearchPhrasePrefix is SearchPhrase whose last token also matches a
+	// token of the text that starts with it.
+	SearchPhrasePrefix
 )
 
 var searchModeNames = map[SearchMode]string{
 	SearchWord: "word", SearchPrefix: "prefix", SearchGlob: "glob",
 	SearchPhrase: "phrase", SearchSubstring: "substring", SearchRegex: "regex",
+	SearchPhrasePrefix: "phrase_prefix",
 }
 
 func (m SearchMode) String() string { return searchModeNames[m] }

@@ -34,7 +34,7 @@ Search terms lower as follows:
 | `error` | `SEARCH_WORD(_raw, "error")` |
 | `conn*` | `SEARCH_PREFIX(_raw, "conn")` |
 | `*err*`, `us?r` | `SEARCH_GLOB(_raw, ...)` |
-| `"connection refused"`, `api/v1/users` | `SEARCH_PHRASE(_raw, ...)` |
+| `"connection refused"`, `api/v1/users` | `SEARCH_PHRASE(_raw, "connection refused")`, `SEARCH_PHRASE(_raw, "api v1 users")` |
 | `level=ERROR` | `level = "ERROR"` |
 | `status>=500` | `status >= 500` |
 | `host=web-*` | `like(host, "web-%", TRUE)` |

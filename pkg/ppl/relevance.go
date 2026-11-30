@@ -1,7 +1,6 @@
 package ppl
 
 import (
-	"regexp"
 	"strings"
 
 	"github.com/lynxbase/lynxdb/pkg/ir"
@@ -42,31 +41,37 @@ func init() {
 			return nil, err
 		}
 		tokens := tokenize(m.text)
-		switch {
-		case len(tokens) == 0:
+		if len(tokens) == 0 {
 			return ir.BoolLit(m.zeroAll), nil
-		case len(tokens) == 1 && strings.EqualFold(tokens[0], strings.TrimSpace(m.text)):
-			return &ir.Search{Mode: ir.SearchWord, Field: m.field, Pattern: tokens[0]}, nil
 		}
-		return &ir.Search{Mode: ir.SearchPhrase, Field: m.field, Pattern: m.text}, nil
+		return phraseSearch(m.field, tokens, false), nil
 	})
-	relevance("match_phrase_prefix", "SEARCH_PREFIX", func(x *ectx, n *ast.Call) (ir.Expr, error) {
+	relevance("match_phrase_prefix", "SEARCH_PHRASE_PREFIX", func(x *ectx, n *ast.Call) (ir.Expr, error) {
 		m, err := x.matchArgs(n, false)
 		if err != nil {
 			return nil, err
 		}
 		tokens := tokenize(m.text)
-		switch len(tokens) {
-		case 0:
+		if len(tokens) == 0 {
 			return ir.BoolLit(m.zeroAll), nil
-		case 1:
-			return &ir.Search{Mode: ir.SearchPrefix, Field: m.field, Pattern: tokens[0]}, nil
 		}
-		// The phrase starts on a token boundary and its last token may
-		// continue, which no other search mode expresses.
-		pattern := `(?i)(?:^|[^\p{L}\p{Nd}])` + regexp.QuoteMeta(strings.TrimSpace(m.text))
-		return &ir.Search{Mode: ir.SearchRegex, Field: m.field, Pattern: pattern}, nil
+		return phraseSearch(m.field, tokens, true), nil
 	})
+}
+
+// phraseSearch returns the search of field, of every field when it names
+// none, for tokens one after another, whatever separates them in the text;
+// prefix lets the last one be the start of a longer token. One token alone
+// is a word, or a prefix.
+func phraseSearch(field string, tokens []string, prefix bool) ir.Expr {
+	mode, alone := ir.SearchPhrase, ir.SearchWord
+	if prefix {
+		mode, alone = ir.SearchPhrasePrefix, ir.SearchPrefix
+	}
+	if len(tokens) == 1 {
+		return &ir.Search{Mode: alone, Field: field, Pattern: tokens[0]}
+	}
+	return &ir.Search{Mode: mode, Field: field, Pattern: strings.Join(tokens, " ")}
 }
 
 func relevance(name, construct string, f func(x *ectx, n *ast.Call) (ir.Expr, error)) {

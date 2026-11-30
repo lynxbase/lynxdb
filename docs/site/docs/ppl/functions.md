@@ -110,7 +110,7 @@ Every PPL scalar function name. A name maps onto an IR registry function, is low
 | `match` |  | full | lowered to SEARCH_WORD |
 | `match_bool_prefix` |  | unsupported | LynxDB has no relevance scoring; use match, match_phrase or match_phrase_prefix on one field, the search command, or where with like or regexp_match |
 | `match_phrase` |  | full | lowered to SEARCH_PHRASE |
-| `match_phrase_prefix` |  | full | lowered to SEARCH_PREFIX |
+| `match_phrase_prefix` |  | full | lowered to SEARCH_PHRASE_PREFIX |
 | `max` | math | full | Largest argument; NULL arguments are ignored. |
 | `md5` | cryptographic | full | Hex MD5 digest of s. |
 | `microsecond` | datetime | full | Microseconds (0-999999) of t. |
