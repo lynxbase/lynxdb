@@ -1,6 +1,8 @@
 package exec
 
 import (
+	"cmp"
+
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
@@ -103,8 +105,9 @@ func (w *worker) entryCodes(path int) (*vec.Column, error) {
 	}
 	c := &w.entryCols[path]
 	if !w.entryColsOK[path] {
-		if _, _, err := w.b.DecodeCodes(w.ref(path, vec.KindString), c); err != nil {
-			return nil, err
+		// Lists over entries are of a paged dictionary alone.
+		if _, ok, err := w.b.DecodeCodes(w.ref(path, vec.KindString), c); err != nil || !ok {
+			return nil, cmp.Or(err, part.ErrCorrupt)
 		}
 		w.entryColsOK[path] = true
 	}
@@ -343,8 +346,8 @@ func (w *worker) anyListed(p *pred, ref *part.ColumnRef, m []uint8, depth int) (
 		return true, false, nil
 	}
 	c := &w.anyCode
-	if _, _, err := w.b.DecodeCodes(ref, c); err != nil {
-		return true, false, err
+	if _, ok, err := w.b.DecodeCodes(ref, c); err != nil || !ok {
+		return true, false, cmp.Or(err, part.ErrCorrupt)
 	}
 	w.table = sized(w.table, max(x.Universe(), 256))
 	clear(w.table)
