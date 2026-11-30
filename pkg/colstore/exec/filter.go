@@ -962,10 +962,11 @@ func (w *worker) count(s *selection) int {
 	return vec.MaskCount(s.mask)
 }
 
-// passFirst returns the first argument of g that the open block may match,
-// when the block may search the words of g in one pass: when at least
-// minPass of them may be in it, by its token filters, and its column is a
-// block's own.
+// passFirst returns the first argument of g that the open block may match
+// and does not list, when the block may search the words of g in one pass:
+// when at least minPass of the words it does not list may be in it, by its
+// token filters, and its column is a block's own. The pass then takes the
+// listed words too, as the text it reads holds them.
 func (w *worker) passFirst(p *pred, g *wordPass) (int, bool) {
 	if w.shared != nil {
 		return 0, false
@@ -978,13 +979,13 @@ func (w *worker) passFirst(p *pred, g *wordPass) (int, bool) {
 		if w.decide(p.args[i]) == none {
 			continue
 		}
-		// A listed word costs less from its list than in the pass.
+		// A listed word costs less from its list than in a pass of its own.
 		if listed, err := w.isListed(p.args[i]); listed || err != nil {
 			if err != nil {
 				w.fault = err
 			}
 
-			return 0, false
+			continue
 		}
 		if live++; first < 0 {
 			first = i
