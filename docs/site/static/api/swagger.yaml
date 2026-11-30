@@ -1796,7 +1796,13 @@ components:
             columns of blocks filtered so) and leaves the column unread when the layout of the
             dictionary tells that no string of it holds the pattern
             (`columns_ruled_out_by_dictionary`); `aggregated_by_code` counts the blocks whose rows
-            were grouped, or whose distinct values were counted, by the codes.
+            were grouped, or whose distinct values were counted, by the codes. For each word of the
+            filter in each opened block, what settled it is counted: the lists of the block's index
+            of words (`words_by_list`), its token filter (`words_by_filter`) or a search of its text
+            (`words_by_text`); `counted_by_directory` counts the blocks whose rows a count of one
+            word took from the directory of such an index. `text_pages_read` and
+            `text_pages_skipped` count the pages of text that a test of some values of a column
+            decoded and those it left unread.
           properties:
             blocks: {type: integer}
             skipped_by_key: {type: integer}
@@ -1813,6 +1819,12 @@ components:
             time_missed_nulls: {type: integer}
             columns_searched: {type: integer}
             columns_skipped_by_token: {type: integer}
+            words_by_list: {type: integer}
+            words_by_filter: {type: integer}
+            words_by_text: {type: integer}
+            counted_by_directory: {type: integer}
+            text_pages_read: {type: integer}
+            text_pages_skipped: {type: integer}
             columns_filtered_by_code: {type: integer}
             columns_ruled_out_by_dictionary: {type: integer}
             aggregated_by_code: {type: integer}
@@ -2244,6 +2256,23 @@ components:
         runs_to_merge:
           type: integer
           description: Sorted runs that background merging is still to merge; with merges_running at zero the index is quiet
+        writes_by_tier:
+          type: array
+          description: >-
+            What the parts written since the index was opened held, by tier: 0 for the runs that
+            flushes write, higher for merges, every tier above 7 counted as 7. Each tier gives its
+            parts, rows and blocks, the blocks a merge took over as their source stored them
+            (blocks_copied), and those whose lists of words were built (blocks_listed). Absent
+            before the first write.
+          items:
+            type: object
+            properties:
+              tier: {type: integer}
+              parts: {type: integer}
+              rows: {type: integer}
+              blocks: {type: integer}
+              blocks_copied: {type: integer}
+              blocks_listed: {type: integer}
         first_event:
           type: string
           format: date-time
@@ -2266,6 +2295,9 @@ components:
         part_dictionary:
           type: boolean
           description: Whether the parts of the index keep a dictionary for the string columns whose values repeat across their blocks
+        word_index:
+          type: boolean
+          description: Whether the blocks of the index keep lists of the rows of the frequent words of their large text columns
     IndexResponse:
       type: object
       properties:
@@ -2296,6 +2328,12 @@ components:
             Keep one dictionary per part for the string columns whose values repeat across its blocks, which
             then store codes of it: a smaller index and faster hot aggregations and filters on those columns,
             for a slower load that holds more memory. Default `storage.part_dictionary`, which is `false`
+        word_index:
+          type: boolean
+          description: >-
+            Keep in each block lists of the rows of the words that many rows of a large text column hold,
+            which answer searches for those words, for a load that takes more time; `false` builds none, and
+            searches read the text. Default `storage.word_index`, which is `true`
     CompactResponse:
       type: object
       properties:

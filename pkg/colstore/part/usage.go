@@ -2,6 +2,7 @@ package part
 
 import (
 	"encoding/binary"
+	"math"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore/tokenfilter"
 	"github.com/lynxbase/lynxdb/pkg/vec"
@@ -14,8 +15,9 @@ type Usage struct {
 	Rows, InputBytes uint64
 	Bytes            int64
 	// Regions holds by name the bytes that belong to no column: headers,
-	// footers, the heads of directories, the filters that columns share,
-	// the checksums of filter pages and the padding in front of groups.
+	// footers, the heads of directories, the presence sections and the
+	// filters that columns share, the checksums of filter pages and the
+	// padding in front of groups.
 	Regions map[string]int64
 	Columns map[ColumnKey]*ColumnUsage
 }
@@ -91,7 +93,7 @@ var (
 	}
 	sharedNames   = [...]string{sharedPacked: "shared.codes.packed", sharedRuns: "shared.codes.runs"}
 	blobNames     = [...]string{blobStored: "stored", blobZstd: "zstd", blobLZ4: "lz4", blobPacked: "packed"}
-	presenceNames = [...]string{presenceBitmap: "bitmap", presenceList: "list", presenceHoles: "holes"}
+	presenceNames = [...]string{presenceBitmap: "bitmap", presenceList: "list", presenceHoles: "holes", presenceShared: "reference"}
 	codesNames    = [...]string{codesPacked: "dict.codes.packed", codesRuns: "dict.codes.runs"}
 	intNames      = [...]string{
 		intFrames: "frames", intDeltaFrames: "delta_frames", intBytes8: "bytes8",
@@ -152,7 +154,7 @@ func (p *Part) AddUsage(u *Usage, sections func(path string) bool) error {
 		}
 		u.Regions["directories.heads"] += int64(head)
 		ents, stats := dir[head:head+int(n)*dirEntrySize], dir[head+int(n)*dirEntrySize:]
-		chunks, statBytes := int64(0), 0
+		chunks, statBytes, lead := int64(0), 0, size
 		for j := 0; j < int(n); j++ {
 			ent := ents[j*dirEntrySize:]
 			pathID, kind, enc, flags := binary.LittleEndian.Uint32(ent), vec.Kind(ent[4]), ent[5], ent[6]
@@ -161,7 +163,9 @@ func (p *Part) AddUsage(u *Usage, sections func(path string) bool) error {
 			if int(pathID) >= len(p.paths) || uint64(off)+uint64(length) > uint64(len(data)) {
 				return ErrCorrupt
 			}
-			stat := statSize(stats, binary.LittleEndian.Uint32(ent[24:]), kind, enc)
+			lead = min(lead, off)
+			ref := ColumnRef{Kind: kind, enc: enc, flags: flags, length: length}
+			stat := readStats(stats, binary.LittleEndian.Uint32(ent[24:]), &ref)
 			statBytes += stat
 			c := column(pathID, kind)
 			c.Blocks++
@@ -175,13 +179,17 @@ func (p *Part) AddUsage(u *Usage, sections func(path string) bool) error {
 			c.Encodings[name] = c.Encodings[name].add(1, count, int64(length), 0)
 			chunks += int64(length)
 			if walk[pathID] {
-				walkChunk(c, kind, enc, flags, count, data[off:off+length])
+				walkChunk(c, &ref, count, data[off:off+length])
 			}
 		}
 		if rest := len(stats) - statBytes; rest != 0 {
 			u.Regions["directories.unaccounted"] += int64(rest)
 		}
-		if rest := int64(size) - chunks; rest != 0 {
+		// The presence sections that columns share lie ahead of the chunks.
+		if lead > 0 {
+			u.Regions["presence.shared"] += int64(lead)
+		}
+		if rest := int64(size) - int64(lead) - chunks; rest != 0 {
 			u.Regions["blocks.unaccounted"] += rest
 		}
 	}
@@ -233,31 +241,8 @@ func (a *Amount) add(blocks, values int, bytes, raw int64) *Amount {
 
 // statSize returns the bytes of the statistics and constant value of a
 // directory entry at offset at of stats.
-func statSize(stats []byte, at uint32, kind vec.Kind, enc uint8) int {
-	if uint64(at) > uint64(len(stats)) {
-		return 0
-	}
-	r := reader{buf: stats[at:]}
-	switch kind {
-	case vec.KindInt:
-		r.uvarint()
-		r.uvarint()
-	case vec.KindFloat:
-		r.uint64()
-		r.uint64()
-	}
-	if enc == encDict {
-		r.uvarint()
-		r.bytes(4)
-	}
-	if enc == encConst && kind != vec.KindInt {
-		r.bytes(r.uvarint())
-	}
-	if r.bad {
-		return 0
-	}
-
-	return len(stats) - int(at) - len(r.buf)
+func statSize(stats []byte, at uint32, kind vec.Kind, enc, flags uint8) int {
+	return readStats(stats, at, &ColumnRef{Kind: kind, enc: enc, flags: flags, length: math.MaxUint32})
 }
 
 // addFooter adds the sections of the footer to the regions of u and returns
@@ -323,7 +308,20 @@ func (p *Part) addFooter(u *Usage) int {
 }
 
 // walkChunk adds the sections of a chunk to c from their heads alone.
-func walkChunk(c *ColumnUsage, kind vec.Kind, enc, flags uint8, count int, chunk []byte) {
+func walkChunk(c *ColumnUsage, ref *ColumnRef, count int, chunk []byte) {
+	kind, enc, flags := ref.Kind, ref.enc, ref.flags
+	if flags&flagIndexed != 0 {
+		words, lists, _, ok := ref.indexShape(chunk)
+		if !ok || ref.bad {
+			c.Sections["unparsed"] = c.Sections["unparsed"].add(1, count, int64(len(chunk)), 0)
+
+			return
+		}
+		_, _, raw, _ := blobSpan(chunk[len(chunk)-int(ref.index):])
+		c.Sections["index.lists"] = c.Sections["index.lists"].add(1, words, int64(lists), int64(raw))
+		c.Sections["index.directory"] = c.Sections["index.directory"].add(1, words, int64(int(ref.index)-lists), 0)
+		chunk = chunk[:len(chunk)-int(ref.index)]
+	}
 	s := sectionWalk{c: c, src: chunk, ok: true}
 	if flags&flagSparse != 0 {
 		mode := uint8(len(presenceNames))
@@ -349,10 +347,7 @@ func walkChunk(c *ColumnUsage, kind vec.Kind, enc, flags uint8, count int, chunk
 		s.ints("ints", count, 0)
 	case enc == encFlat:
 		s.ints("lengths", count, 0)
-		s.blob("values", count, 0)
-		if s.ok && flags&flagWordRows != 0 {
-			s.take("word.rows", len(s.src), count, 0)
-		}
+		s.text("values", count, flags&flagPaged != 0)
 	case enc == encTimed:
 		s.timed(count)
 	case enc == encShared:
@@ -368,7 +363,7 @@ func walkChunk(c *ColumnUsage, kind vec.Kind, enc, flags uint8, count int, chunk
 		}
 		s.src = s.src[n:]
 		s.ints("dict.lengths", int(entries), n)
-		s.blob("dict.entries", int(entries), 0)
+		s.text("dict.entries", int(entries), flags&flagPaged != 0)
 		if s.ok && flags&flagCounts != 0 {
 			rest, ok := skipCounts(s.src, int(entries))
 			s.ok = ok
@@ -413,6 +408,24 @@ func (s *sectionWalk) blob(role string, values, extra int) {
 	form, n, raw, ok := blobSpan(s.src)
 	if s.ok = ok; ok {
 		s.add(role+"."+form, extra+n, values, int64(raw))
+		s.src = s.src[n:]
+	}
+}
+
+// text steps over the section of the values or the entries of a string
+// column, a paged one when paged is set.
+func (s *sectionWalk) text(role string, values int, paged bool) {
+	if !paged {
+		s.blob(role, values, 0)
+
+		return
+	}
+	if !s.ok {
+		return
+	}
+	_, n, _, ok := blobSpan(s.src)
+	if s.ok = ok; ok {
+		s.add(role+".paged", n, values, int64(pagedSize(s.src)))
 		s.src = s.src[n:]
 	}
 }

@@ -27,6 +27,9 @@ func havingPred(e *Expr, in []string, slots, ids *int) (*hpred, error) {
 	if e == nil {
 		return nil, unsupported("missing filter expression")
 	}
+	if e.Op == OpIn {
+		e = inCall(e)
+	}
 	switch e.Op {
 	case OpAnd, OpOr, OpNot:
 		if e.Op == OpNot && len(e.Args) != 1 {

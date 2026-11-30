@@ -6,7 +6,7 @@ description: How time bounds, sort keys, token filters, column statistics and ex
 
 # Indexing and Pruning
 
-A LynxDB index such as `web` is a named store. Inside it, each immutable part carries the metadata used to narrow a scan. A search reads candidate column blocks and verifies matches against the values in those blocks. There is no global term-to-row posting list to update when events arrive or when runs merge.
+A LynxDB index such as `web` is a named store. Inside it, each immutable part carries the metadata used to narrow a scan. A search reads candidate column blocks and verifies matches against the values in those blocks, or takes the rows of a word from the lists that a block keeps of its frequent words. There is no global term-to-row posting list to update when events arrive or when runs merge.
 
 ## From a scan to matching rows
 
@@ -58,6 +58,8 @@ For some grouped queries the executor can also work in key order. A string equal
 
 The writer hashes lowercased tokens from strings. A token is a consecutive run of letters or digits, so `upstream_timeout=504` contributes `upstream`, `timeout` and `504`. Text nested in variant values also contributes tokens. The writer can tokenize distinct dictionary values once when the column uses a dictionary.
 
+Lowercasing follows the text search: every letter takes its simple lowercase form, except `İ` (U+0130) and the Kelvin sign (U+212A), whose lowercase forms are the ASCII `i` and `k`. A search for an ASCII word does not match them, so they stay as they are in a token that is ASCII apart from them, and `İzmir` is not the token `izmir`. In a token with another letter or digit outside ASCII they are lowercased, as a search with such a letter lowercases the text it reads. The filters of a part hold the tokens of this rule, so the rule is part of the part format: a change to it changes the format version, and parts written under another rule are refused.
+
 The index's time fields contribute no tokens, as free-text search does not look at them. A nanosecond timestamp holds a token of its own in nearly every row, which would otherwise fill the filters. The part footer lists these paths, and a probe of one by its path answers "possibly present", so a term or a `where` on the field reads its values.
 
 Each block can hold separate filters for large encoded string or variant columns and a shared filter for the remaining columns. The dedicated filter threshold is 16 KiB of encoded column data. A column that the block stores as codes of a part dictionary counts by the size of its strings: a false answer for it costs dictionary reads, not the block's codes.
@@ -77,6 +79,23 @@ flowchart LR
 A positive probe may come from two tokens with the same fingerprint. It can also reflect tokens in different rows or, for a shared filter, different columns. For example, a block with `upstream unavailable` in one row and `request timeout` in another can pass a probe for both tokens in `"upstream timeout"`. The phrase test still requires the matching text in a value.
 
 The compiler only probes tokens every match must contain. A prefix or substring may cover part of a longer token. A regex can contribute complete mandatory tokens only when analysis can prove them. A plain search for a number can also match a numeric value, so the engine cannot reject the block on the absence of that token in strings alone. A common token may occur in nearly every block, although dedicated filters can still help the executor avoid searching unrelated columns.
+
+## Lists of frequent words
+
+A string or variant column with a filter of its own also lists, in each block, the rows of the words that many of them hold; [Parts](./storage.md#parts) describes the format. A search for a whole word, as a word search and `match` give it, reads the list of a word that the opened block lists and the column's text for any other word. The filter holds listed words too, so a block is admitted as before and admitting it reads no list.
+
+- A word that every row of the block holds passes the whole block.
+- A count of the rows of one listed word, alone or beside conditions that every row of the block passes, takes the number from the directory of the lists and reads no list.
+- `AND`, `OR` and `NOT` of words combine the lists of the words that the block lists. An `AND` takes the lists first: when they leave no row the block is left before any text is read, and the other words are searched only in the rows they leave. A field `NOT` keeps the rows that hold a string at the field.
+- A column stored as a dictionary lists entries, and its rows follow from the codes alone, without reading the entries.
+- A search of every field reads, for each column that lists the word, its list, and searches the text of the other columns.
+- A phrase, a prefix or another text match tests only the values that hold every token of it that the block lists, and decodes only the pages of text that hold those values. So does a word that the block does not list, once the other conditions of an `AND` leave few rows.
+
+How many words a block lists depends on its text. Log messages repeat their words, and a block of OpenTelemetry logs listed every word held by at least 3 of its rows in the median block. Free text spreads over many words: in blocks of Hacker News comments the lists held only the words of at least about 1,100 rows, so a search for a word of middling frequency there reads the text, as it does without lists. Those lists were already 12% above the entropy bound of the sets they hold, so no encoding of them would reach such words within the same bytes. Events with many small string fields keep much of their text in columns too small for lists: in GitHub event payloads about 600 such columns per block hold 43% of the bytes, and a search of every field reads their text.
+
+Rows in memory, runs that a flush wrote and no merge has taken in yet, columns stored as codes of a part dictionary and smaller columns search the text. A flushed run is merged before long, or written again once its partition closes and goes quiet, and the merge, which encodes its blocks again, builds their lists once. In `meta.stats`, `words_by_list`, `words_by_filter` and `words_by_text` count, for each word of the filter in each opened block, whether its lists, its token filter or a search of its text settled it, and `counted_by_directory` counts the blocks counted from a directory. `text_pages_read` and `text_pages_skipped` count the pages of text that a test of some values decoded and those it left unread.
+
+The lists cost load time, as every merge that encodes a block builds them again. On an AWS `m6i.8xlarge`, loading and compacting 1 billion OpenTelemetry log events into an index with lists took 12.4% longer, 12.1% more server CPU and 4.0% more disk than into one created with [`word_index: false`](../configuration/storage.md#word-index), and 1 billion Bluesky events took 18.9% longer, 24.9% more server CPU and 3.8% more disk (one load of each). The Bluesky index orders its rows by a key that ends in the account, so its merges interleave the rows of every run and encode nearly every block again, building its lists 1.62 times for each block it keeps. Without the lists, the 65 SearchBench queries on the OpenTelemetry index took 2.07 times as long hot and 1.35 times as long cold (geometric means). A search for a word then reads the text of every block that its token filters and its time bound leave: on the 1 billion Bluesky events, the newest 100 events that hold a common word took 0.92 s cold and 45 ms hot without lists against 0.20 s and 31 ms with them, and a count of the events that hold it 2.19 s and 1.00 s against 0.27 s and 46 ms (means of two runs, cold after the page cache was dropped). An index created with `word_index: false` builds no lists and answers every word from its token filters and its text, as flushed runs do; its text stays paged. Turn the lists off for an index that is filtered by fields and aggregated rather than searched for words.
 
 ## Column metadata and exact counts
 

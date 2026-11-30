@@ -316,10 +316,6 @@ func TestDropPartitionProceedsDuringCompactionOfAnotherSpan(t *testing.T) {
 	held, release := make(chan struct{}), make(chan struct{})
 	var once, unblock sync.Once
 	unpause := func() { unblock.Do(func() { close(release) }) }
-	beforeMergeCommit = func(PartMeta) {
-		once.Do(func() { close(held) })
-		<-release
-	}
 	defer func() { beforeMergeCommit = nil }()
 	start := time.Now().UTC().Truncate(time.Hour)
 	s, err := OpenStore(t.TempDir(), StoreOptions{Partition: time.Hour, MergeFanIn: -1, FlushInterval: -1})
@@ -328,13 +324,24 @@ func TestDropPartitionProceedsDuringCompactionOfAnotherSpan(t *testing.T) {
 	}
 	defer s.Close()
 	defer unpause()
-	for _, ts := range []time.Time{start, start, start.Add(time.Hour)} {
+	// The span to drop holds a merged run, which compaction leaves alone;
+	// the other gets two flushed runs to merge.
+	for i, ts := range []time.Time{start.Add(time.Hour), start, start} {
 		if _, err := s.AppendAt([]byte(`{"n":1}`), ts.UnixNano()); err != nil {
 			t.Fatal(err)
 		}
 		if err := s.Sync(); err != nil {
 			t.Fatal(err)
 		}
+		if i == 0 {
+			if err := s.Compact(); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	beforeMergeCommit = func(PartMeta) {
+		once.Do(func() { close(held) })
+		<-release
 	}
 	compacted := make(chan error, 1)
 	go func() { compacted <- s.Compact() }()

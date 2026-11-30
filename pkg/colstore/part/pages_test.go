@@ -1,0 +1,335 @@
+package part
+
+import (
+	"fmt"
+	"math/rand"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/lynxbase/lynxdb/pkg/vec"
+)
+
+func TestPageCutsFollowOneRule(t *testing.T) {
+	sum := func(cuts []int) int {
+		n := 0
+		for _, c := range cuts {
+			n += c
+		}
+
+		return n
+	}
+	lens := func(n int, size int64) []int64 {
+		out := make([]int64, n)
+		for i := range out {
+			out[i] = size
+		}
+
+		return out
+	}
+	cases := []struct {
+		name  string
+		lens  []int64
+		pages int
+	}{
+		// 16,384 values of 100 bytes: 1 MiB takes 10,486 of them.
+		{"short values", lens(16384, 100), 2},
+		{"tiny values", lens(16384, 10), 1},
+		// 64 MiB in values of 4 KiB: a page takes 1,024 of them.
+		{"long values", lens(16384, 4096), 16},
+		// 128 MiB in the most rows a block holds: pages of 2 MiB.
+		{"many values", lens(1<<16, 2048), 64},
+		// Pages close at four times the target before 1,024 values.
+		{"values near the cap", lens(200, 300<<10), 16},
+		{"one value", lens(1, 5), 1},
+	}
+	for _, c := range cases {
+		cuts := pageCuts(nil, c.lens, pageBytes)
+		if len(cuts) != c.pages || sum(cuts) != len(c.lens) {
+			t.Errorf("%s: %d pages of %d values, want %d pages of %d", c.name, len(cuts), sum(cuts), c.pages, len(c.lens))
+		}
+	}
+	r := rand.New(rand.NewSource(4))
+	// The cuts are of one goroutine: under the race detector a quarter.
+	random := 2000
+	if raceDetector {
+		random = 500
+	}
+	for range random {
+		lens := make([]int64, 1+r.Intn(1<<16))
+		for i := range lens {
+			lens[i] = int64(r.ExpFloat64() * float64([]int{10, 100, 10000, 1 << 20}[r.Intn(4)]))
+		}
+		if cuts := pageCuts(nil, lens, pageBytes); len(cuts) > maxPages || sum(cuts) != len(lens) {
+			t.Fatalf("%d values in %d pages holding %d", len(lens), len(cuts), sum(cuts))
+		}
+	}
+	// A value far longer than a page is a page of its own.
+	long := append(lens(3000, 50), 8<<20)
+	long = append(long, lens(3000, 50)...)
+	cuts := pageCuts(nil, long, pageBytes)
+	found := false
+	at := 0
+	for _, c := range cuts {
+		if at <= 3000 && 3000 < at+c {
+			found = c == 1
+		}
+		at += c
+	}
+	if !found || at != len(long) {
+		t.Errorf("a value of 8 MiB shares its page: %v", cuts)
+	}
+}
+
+// pagedDocs returns documents whose text columns are paged: a flat column of
+// free text, a sparse one, a dictionary of long entries, a variant and a
+// value longer than a page.
+func pagedDocs(n int) []string {
+	r := rand.New(rand.NewSource(3))
+	words := strings.Fields("the quick brown fox jumps over lazy dog error failed timeout payment order cache")
+	// Few enough entries for a dictionary, long enough for pages of them.
+	entries := make([]string, 300)
+	for i := range entries {
+		entries[i] = fmt.Sprintf("entry %d of a dictionary whose entries take more than a page %s %s", i,
+			words[i%len(words)], strings.Repeat(words[i%7]+" "+words[i%5]+" ", 12))
+	}
+	docs := make([]string, n)
+	for i := range docs {
+		var b strings.Builder
+		for k := 0; k < 8+r.Intn(20); k++ {
+			b.WriteString(words[r.Intn(len(words))])
+			b.WriteByte(' ')
+		}
+		doc := fmt.Sprintf(`{"text":%q,"dict":%q`, b.String(), entries[r.Intn(len(entries))])
+		if i%3 == 0 {
+			doc += fmt.Sprintf(`,"sparse":%q`, b.String())
+		}
+		if i%5 == 0 {
+			doc += fmt.Sprintf(`,"arr":[%q,%q]`, words[i%len(words)], b.String())
+		}
+		if i == n/2 {
+			doc += fmt.Sprintf(`,"huge":%q`, strings.Repeat("x", 3<<20))
+		}
+		docs[i] = doc + "}"
+	}
+
+	return docs
+}
+
+// smallPages has a writer cut pages of 64 KiB, so that test text fills many.
+func smallPages(w *Writer) { w.pageBytes = 64 << 10 }
+
+func TestPagedColumnsDecodeWhole(t *testing.T) {
+	docs := pagedDocs(20000)
+	p := buildTuned(t, docs, 16384, Options{}, smallPages)
+	got, _ := readAll(t, p)
+	if len(got) != len(docs) {
+		t.Fatalf("%d rows, want %d", len(got), len(docs))
+	}
+	for i := range docs {
+		if !sameJSON(t, got[i], docs[i]) {
+			t.Fatalf("row %d\n got  %s\n want %s", i, got[i], docs[i])
+		}
+	}
+	var b Block
+	if err := p.OpenBlock(0, &b); err != nil {
+		t.Fatal(err)
+	}
+	paged := map[string]bool{}
+	for _, ref := range b.Columns() {
+		if ref.flags&flagPaged == 0 {
+			continue
+		}
+		// A page holds at least pageValues values, more than the entries.
+		var pt pageTable
+		if err := b.pages(&ref, &pt); err != nil || len(pt.values) < 2 && ref.enc != encDict {
+			t.Fatalf("%s: %d pages, %v", p.Paths()[ref.PathID], len(pt.values), err)
+		}
+		paged[p.Paths()[ref.PathID]+"/"+ref.Kind.String()] = true
+		var c vec.Column
+		if err := b.Decode(&ref, &c); err != nil {
+			t.Fatal(err)
+		}
+		if size := b.dataSize(&ref); int(size) != len(c.Data) {
+			t.Errorf("%s: data size %d, decoded %d", p.Paths()[ref.PathID], size, len(c.Data))
+		}
+		if ref.enc == encDict {
+			var e vec.Column
+			if ok, err := b.DecodeEntries(&ref, &e); !ok || err != nil || e.Rows != c.DictLen() {
+				t.Errorf("%s: entries %v %v, %d of %d", p.Paths()[ref.PathID], ok, err, e.Rows, c.DictLen())
+			}
+		}
+	}
+	for _, want := range []string{"text/string", "dict/string", "sparse/string", "arr/variant"} {
+		if !paged[want] {
+			t.Errorf("%s is not paged; paged: %v", want, paged)
+		}
+	}
+}
+
+// pages parses the table of the paged section of the column of ref, the
+// values of a flat chunk or the entries of a dictionary, into t.
+func (b *Block) pages(ref *ColumnRef, t *pageTable) error {
+	if ref.bad || ref.flags&flagPaged == 0 {
+		return ErrCorrupt
+	}
+	chunk := b.data[ref.off+ref.front : ref.off+ref.length]
+	payload, _, stored, err := readBlob(chunk, nil)
+	if err != nil || !stored || !parsePages(payload, t) {
+		return ErrCorrupt
+	}
+
+	return nil
+}
+
+// TextOf gives the values of any rows or entries, reading their pages alone.
+func TestTextOfReadsTheValuesOfItsPages(t *testing.T) {
+	p := buildTuned(t, pagedDocs(20000), 16384, Options{}, smallPages)
+	r := rand.New(rand.NewSource(5))
+	seen := map[string]bool{}
+	for i := 0; i < p.NumBlocks(); i++ {
+		var b Block
+		if err := p.OpenBlock(i, &b); err != nil {
+			t.Fatal(err)
+		}
+		for _, ref := range b.Columns() {
+			if ref.flags&flagPaged == 0 || ref.Kind != vec.KindString {
+				continue
+			}
+			var c vec.Column
+			if err := b.Decode(&ref, &c); err != nil {
+				t.Fatal(err)
+			}
+			var all []uint32
+			value := c.Bytes
+			if c.Layout == vec.Dict {
+				for e := 0; e < c.DictLen(); e++ {
+					all = append(all, uint32(e))
+				}
+				value = c.DictValue
+			} else {
+				for row := 0; row < b.Rows; row++ {
+					if c.IsValid(row) {
+						all = append(all, uint32(row))
+					}
+				}
+			}
+			for _, share := range []int{1, 3, 50, 1000} {
+				var ids []uint32
+				for _, id := range all {
+					if r.Intn(share) == 0 {
+						ids = append(ids, id)
+					}
+				}
+				var got vec.Column
+				read, pages, err := b.TextOf(&ref, ids, &got)
+				if err != nil || read > pages || len(ids) > 0 && read == 0 {
+					t.Fatalf("%d of %d pages read: %v", read, pages, err)
+				}
+				for k, id := range ids {
+					if string(got.Data[got.Offsets[k]:got.Offsets[k+1]]) != string(value(int(id))) {
+						t.Fatalf("%s block %d: value %d of %d differs", p.Paths()[ref.PathID], i, id, len(ids))
+					}
+				}
+			}
+			seen[p.Paths()[ref.PathID]] = true
+		}
+	}
+	for _, want := range []string{"text", "dict", "sparse"} {
+		if !seen[want] {
+			t.Errorf("%s was not read; read %v", want, seen)
+		}
+	}
+}
+
+// Damage to a page fails a read of its values and of no other page's.
+func TestTextOfChecksTheTextOfItsPages(t *testing.T) {
+	p := buildTuned(t, pagedDocs(20000), 16384, Options{}, smallPages)
+	var b Block
+	if err := p.OpenBlock(0, &b); err != nil {
+		t.Fatal(err)
+	}
+	id, _ := p.PathID("text")
+	ref, _ := b.Column(id, vec.KindString)
+	var pt pageTable
+	if err := b.pages(ref, &pt); err != nil || len(pt.values) < 3 {
+		t.Fatalf("%d pages, %v", len(pt.values), err)
+	}
+	// The last byte of the second page's section.
+	at := b.start + int(ref.off+ref.length) - len(pt.body) + int(pt.sizes[0]+pt.sizes[1]) - 1
+	data := slices.Clone(p.data)
+	data[at] ^= 0x01
+	q, err := Open(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var d Block
+	if err := q.OpenBlock(0, &d); err != nil {
+		t.Fatal(err)
+	}
+	ref, _ = d.Column(id, vec.KindString)
+	var c vec.Column
+	first, second := uint32(0), pt.values[0]
+	if read, _, err := d.TextOf(ref, []uint32{first}, &c); err != nil || read != 1 {
+		t.Errorf("the first page: %d read, %v", read, err)
+	}
+	if _, _, err := d.TextOf(ref, []uint32{second}, &c); err == nil {
+		t.Error("the damaged second page read")
+	}
+}
+
+// A paged section whose head names a compressed kind, as a flipped byte
+// can make it, fails TextOf as corrupt: the section is read stored.
+func TestTextOfRejectsAPageSectionHeadOfAnotherKind(t *testing.T) {
+	p := buildTuned(t, pagedDocs(20000), 16384, Options{}, smallPages)
+	var b Block
+	for k := 0; k < p.NumBlocks(); k++ {
+		if err := p.OpenBlock(k, &b); err != nil {
+			t.Fatal(err)
+		}
+		for _, ref := range b.Columns() {
+			if ref.flags&flagPaged == 0 || ref.enc != encFlat || ref.Kind != vec.KindString {
+				continue
+			}
+			// The head lies after the front: a zstd section of no bytes
+			// that decodes into none.
+			at := b.start + int(ref.off+ref.front)
+			data := slices.Clone(p.data)
+			data[at], data[at+1] = blobZstd, 0
+			q, err := Open(data)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var c Block
+			if err := q.OpenBlock(k, &c); err != nil {
+				t.Fatal(err)
+			}
+			bad, _ := c.Column(ref.PathID, ref.Kind)
+			if _, _, err := c.TextOf(bad, []uint32{0}, new(vec.Column)); err != ErrCorrupt {
+				t.Fatalf("TextOf of a section head of another kind: %v", err)
+			}
+
+			return
+		}
+	}
+	t.Fatal("no paged flat column")
+}
+
+// A paged section of more pages than a column holds is corrupt.
+func TestPagedSectionsOfMorePagesThanAColumnHoldsAreCorrupt(t *testing.T) {
+	for _, pages := range []int{maxPages, maxPages + 1} {
+		data, lens, cuts := make([]byte, pages), make([]int64, pages), make([]int, pages)
+		for i := range pages {
+			data[i], lens[i], cuts[i] = byte('a'+i%26), 1, 1
+		}
+		var bc blobCodec
+		var s encodeScratch
+		payload, _, stored, err := readBlob(bc.appendPages(nil, data, lens, cuts, &s), nil)
+		if err != nil || !stored {
+			t.Fatalf("%d pages: %v", pages, err)
+		}
+		if ok := parsePages(payload, new(pageTable)); ok != (pages <= maxPages) {
+			t.Errorf("a section of %d pages parses %v", pages, ok)
+		}
+	}
+}

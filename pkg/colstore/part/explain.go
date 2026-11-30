@@ -232,12 +232,7 @@ func (e *ColumnExplain) explainBlock(w *Writer, b *Block, ref *ColumnRef, c *shr
 	if dictOK && distinct > 1 {
 		try("dict", func() bool { return w.encodeDict(c, distinct) })
 	}
-	stride := len(c.Bytes(0))
-	for i := 1; i < n && stride > 0; i++ {
-		if int(c.Ends[i]-c.Ends[i-1]) != stride {
-			stride = 0
-		}
-	}
+	stride := packStride(c)
 	if stride > 0 {
 		if distinct, ok := w.dict.build(c, true); ok {
 			try("dict.wide", func() bool { return w.encodeDict(c, distinct) })

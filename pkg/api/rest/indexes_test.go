@@ -2,6 +2,7 @@ package rest
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"reflect"
@@ -199,8 +200,107 @@ func TestPartDictionaryIsSetWithAnIndexShownAndKept(t *testing.T) {
 	}
 }
 
+func TestWordIndexIsSetWithAnIndexShownAndKept(t *testing.T) {
+	cfg := storageConfig(nil, time.Hour)
+	cfg.DataDir = t.TempDir()
+	srv, stop := startTestServerWithConfig(t, cfg)
+	base := "http://" + srv.Addr() + "/api/v1/indexes/"
+	shown := func(reply map[string]interface{}) interface{} {
+		entry, _ := reply["data"].(map[string]interface{})
+
+		return entry["word_index"]
+	}
+
+	if code, reply := call(t, http.MethodPut, base+"plain", `{"word_index":false}`); code != http.StatusCreated || shown(reply) != false {
+		t.Fatalf("create without lists of words: %d %v", code, reply)
+	}
+	if code, reply := call(t, http.MethodPut, base+"listed", `{}`); code != http.StatusCreated || shown(reply) != true {
+		t.Fatalf("create without the setting: %d %v", code, reply)
+	}
+	for name, has := range map[string]bool{"listed": true, "plain": false} {
+		again, other := `{"word_index":true}`, `{"word_index":false}`
+		if !has {
+			again, other = other, again
+		}
+		if code, reply := call(t, http.MethodPut, base+name, again); code != http.StatusOK || shown(reply) != has {
+			t.Fatalf("create %s again with %s: %d %v", name, again, code, reply)
+		}
+		code, reply := call(t, http.MethodPut, base+name, other)
+		if e, _ := reply["error"].(map[string]interface{}); code != http.StatusConflict || e["code"] != "CONFLICT" ||
+			!strings.Contains(e["message"].(string), "word_index") {
+			t.Fatalf("create %s over its setting with %s: %d %v", name, other, code, reply)
+		}
+		if code, reply := call(t, http.MethodGet, base+name, ""); code != http.StatusOK || shown(reply) != has {
+			t.Fatalf("%s: %d %v", name, code, reply)
+		}
+	}
+	if code, reply := call(t, http.MethodPut, base+"bad", `{"word_index":"no"}`); code != http.StatusBadRequest {
+		t.Fatalf("a word_index that is not a boolean: %d %v", code, reply)
+	}
+	ingestNDJSON(t, srv.Addr(), "web", `{"ts":1700000000,"host":"a"}`)
+	if code, reply := call(t, http.MethodGet, base+"web", ""); code != http.StatusOK || shown(reply) != true {
+		t.Fatalf("an index made by ingest: %d %v", code, reply)
+	}
+	stop()
+
+	// A server whose storage settings give new indexes no lists of words
+	// leaves those that exist as they were made.
+	off := false
+	cfg.Storage.WordIndex = &off
+	srv, stop = startTestServerWithConfig(t, cfg)
+	defer stop()
+	base = "http://" + srv.Addr() + "/api/v1/indexes/"
+	ingestNDJSON(t, srv.Addr(), "late", `{"ts":1700000000,"host":"a"}`)
+	if code, reply := call(t, http.MethodPut, base+"fresh", `{}`); code != http.StatusCreated || shown(reply) != false {
+		t.Fatalf("an index created under the new settings: %d %v", code, reply)
+	}
+	if code, reply := call(t, http.MethodPut, base+"kept", `{"word_index":true}`); code != http.StatusCreated || shown(reply) != true {
+		t.Fatalf("an index created with lists under the new settings: %d %v", code, reply)
+	}
+	_, list := call(t, http.MethodGet, "http://"+srv.Addr()+"/api/v1/indexes", "")
+	got := map[string]interface{}{}
+	for _, entry := range list["data"].(map[string]interface{})["indexes"].([]interface{}) {
+		e := entry.(map[string]interface{})
+		got[e["name"].(string)] = e["word_index"]
+	}
+	want := map[string]interface{}{"listed": true, "plain": false, "web": true, "late": false, "fresh": false, "kept": true}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("the word index settings of the indexes: %v, want %v", got, want)
+	}
+}
+
+// untimed leaves the flushes of a test server to its syncs: the flush timer
+// would cut the events of a slow ingest into runs that depend on timing.
+var untimed = Config{Storage: config.StorageConfig{FlushInterval: config.Duration(time.Hour)}}
+
+// writtenAt returns the parts and rows that the index wrote at tier since
+// it opened.
+func writtenAt(t *testing.T, root, index string, tier int) (parts, rows float64) {
+	t.Helper()
+	_, reply := call(t, http.MethodGet, root+"indexes", "")
+	data, _ := reply["data"].(map[string]interface{})
+	indexes, _ := data["indexes"].([]interface{})
+	for _, ix := range indexes {
+		ix, _ := ix.(map[string]interface{})
+		if ix["name"] != index {
+			continue
+		}
+		writes, _ := ix["writes_by_tier"].([]interface{})
+		for _, w := range writes {
+			w, _ := w.(map[string]interface{})
+			if w["tier"] == float64(tier) {
+				p, _ := w["parts"].(float64)
+				r, _ := w["rows"].(float64)
+				parts, rows = parts+p, rows+r
+			}
+		}
+	}
+
+	return parts, rows
+}
+
 func TestAnIndexWithPartDictionariesStoresAndAnswersByCodes(t *testing.T) {
-	srv, stop := startTestServerWithConfig(t, Config{})
+	srv, stop := startTestServerWithConfig(t, untimed)
 	defer stop()
 	root := "http://" + srv.Addr() + "/api/v1/"
 	// The accounts of the events repeat across the blocks of a part.
@@ -216,6 +316,9 @@ func TestAnIndexWithPartDictionariesStoresAndAnswersByCodes(t *testing.T) {
 		if code, reply := call(t, http.MethodPost, root+"indexes/"+index+"/compact", ""); code != http.StatusOK {
 			t.Fatalf("compact %s: %d %v", index, code, reply)
 		}
+		if parts, rows := writtenAt(t, root, index, 0); parts != 1 || rows != 50000 {
+			t.Fatalf("%s flushed %v parts of %v rows, want the events in one", index, parts, rows)
+		}
 	}
 	dictionaries := func(index string) (bytes int64) {
 		for _, c := range getColumns(t, root+"indexes/"+index+"/columns").Columns {
@@ -227,6 +330,27 @@ func TestAnIndexWithPartDictionariesStoresAndAnswersByCodes(t *testing.T) {
 	if coded, plain := dictionaries("coded"), dictionaries("plain"); coded == 0 || plain != 0 {
 		t.Fatalf("the part dictionaries of coded take %d bytes and those of plain %d", coded, plain)
 	}
+	// state tells, when a query reads no codes, what the indexes held.
+	state := func() string {
+		var b strings.Builder
+		for _, index := range []string{"coded", "plain"} {
+			for _, c := range getColumns(t, root+"indexes/"+index+"/columns").Columns {
+				if c.Path == "did" {
+					fmt.Fprintf(&b, "%s did %s: dictionary %d bytes, %d blocks; ", index, c.Kind, c.DictionaryBytes, c.Blocks)
+				}
+			}
+		}
+		_, reply := call(t, http.MethodGet, root+"indexes", "")
+		if data, ok := reply["data"].(map[string]interface{}); ok {
+			for _, ix := range data["indexes"].([]interface{}) {
+				ix := ix.(map[string]interface{})
+				fmt.Fprintf(&b, "%v: parts %v, merges %v, runs to merge %v, writes %v; ", ix["name"], ix["parts"],
+					ix["merges_running"], ix["runs_to_merge"], ix["writes_by_tier"])
+			}
+		}
+
+		return b.String()
+	}
 	for _, q := range []string{
 		`stats count() as n by did | sort - n, did | head 5`,
 		`stats distinct_count(did) as accounts`,
@@ -234,6 +358,7 @@ func TestAnIndexWithPartDictionariesStoresAndAnswersByCodes(t *testing.T) {
 	} {
 		var rows [2]interface{}
 		var byCode [2]float64
+		var stated [2]bool
 		for i, index := range []string{"coded", "plain"} {
 			raw, _ := json.Marshal(map[string]string{"q": "source=" + index + " | " + q})
 			code, reply := call(t, http.MethodPost, root+"query", string(raw))
@@ -241,7 +366,8 @@ func TestAnIndexWithPartDictionariesStoresAndAnswersByCodes(t *testing.T) {
 				t.Fatalf("%s over %s: %d %v", q, index, code, reply)
 			}
 			rows[i] = reply["data"].(map[string]interface{})["rows"]
-			stats, _ := reply["meta"].(map[string]interface{})["stats"].(map[string]interface{})
+			stats, ok := reply["meta"].(map[string]interface{})["stats"].(map[string]interface{})
+			stated[i] = ok
 			aggregated, _ := stats["aggregated_by_code"].(float64)
 			filtered, _ := stats["columns_filtered_by_code"].(float64)
 			byCode[i] = aggregated + filtered
@@ -250,7 +376,50 @@ func TestAnIndexWithPartDictionariesStoresAndAnswersByCodes(t *testing.T) {
 			t.Errorf("%s\n coded %v\n plain %v", q, rows[0], rows[1])
 		}
 		if byCode[0] == 0 || byCode[1] != 0 {
-			t.Errorf("%s: %v blocks and columns read by code in coded, %v in plain", q, byCode[0], byCode[1])
+			t.Errorf("%s: %v blocks and columns read by code in coded, %v in plain; stats in the replies %v; %s",
+				q, byCode[0], byCode[1], stated, state())
 		}
+	}
+}
+
+// A first flush too small for a part dictionary leaves none to the flushes
+// after it that are large enough, and the merge of them all has one.
+func TestAPartDictionaryAfterASmallFirstFlush(t *testing.T) {
+	srv, stop := startTestServerWithConfig(t, untimed)
+	defer stop()
+	root := "http://" + srv.Addr() + "/api/v1/"
+	if code, reply := call(t, http.MethodPut, root+"indexes/coded", `{"time_fields":["time_us"],"part_dictionary":true}`); code != http.StatusCreated {
+		t.Fatalf("create: %d %v", code, reply)
+	}
+	events := strings.SplitAfter(string(benchdata.New(1, 2000).Append(nil, 50000)), "\n")
+	for _, cut := range [][2]int{{0, 8000}, {8000, 50000}} {
+		ingestNDJSON(t, srv.Addr(), "coded", strings.Join(events[cut[0]:cut[1]], ""))
+		if err := srv.db.SyncIndex("coded"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if parts, rows := writtenAt(t, root, "coded", 0); parts != 2 || rows != 50000 {
+		t.Fatalf("flushed %v parts of %v rows, want two of 8,000 and 42,000", parts, rows)
+	}
+	if code, reply := call(t, http.MethodPost, root+"indexes/coded/compact", ""); code != http.StatusOK {
+		t.Fatalf("compact: %d %v", code, reply)
+	}
+	var did int64
+	for _, c := range getColumns(t, root+"indexes/coded/columns").Columns {
+		if c.Path == "did" {
+			did += c.DictionaryBytes
+		}
+	}
+	if did == 0 {
+		t.Fatal("the accounts have no part dictionary")
+	}
+	raw, _ := json.Marshal(map[string]string{"q": "source=coded | stats distinct_count(did) as accounts"})
+	code, reply := call(t, http.MethodPost, root+"query", string(raw))
+	if code != http.StatusOK {
+		t.Fatalf("query: %d %v", code, reply)
+	}
+	stats, _ := reply["meta"].(map[string]interface{})["stats"].(map[string]interface{})
+	if byCode, _ := stats["aggregated_by_code"].(float64); byCode == 0 {
+		t.Fatalf("no block was counted by code: %v", stats)
 	}
 }

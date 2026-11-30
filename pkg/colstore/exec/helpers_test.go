@@ -136,13 +136,28 @@ func check(t *testing.T, snap *colstore.Snapshot, rows []refRow, plan exec.Node,
 
 // checkAgainst runs plan on snap and requires the rows that the reference
 // evaluator gives for the plan like.
+// The plan runs twice, the second time searching the text of every block
+// as without token filters, and both runs must give those rows.
 func checkAgainst(t *testing.T, snap *colstore.Snapshot, rows []refRow, plan, like exec.Node, ordered bool, workers int) *exec.Result {
 	t.Helper()
+	wantRows, names := refRun(rows, like)
+	text, err := exec.Run(context.Background(), snap, plan, exec.Options{Workers: workers, ScanText: true})
+	if err != nil {
+		t.Fatalf("run searching the text: %v", err)
+	}
+	compareRows(t, text, wantRows, names, ordered)
 	res, err := exec.Run(context.Background(), snap, plan, exec.Options{Workers: workers})
 	if err != nil {
 		t.Fatalf("run: %v", err)
 	}
-	wantRows, names := refRun(rows, like)
+	compareRows(t, res, wantRows, names, ordered)
+
+	return res
+}
+
+// compareRows requires the rows and columns of the reference evaluator.
+func compareRows(t *testing.T, res *exec.Result, wantRows [][]exec.Value, names []string, ordered bool) {
+	t.Helper()
 	if len(res.Columns) != len(names) {
 		t.Fatalf("got %d columns, want %d", len(res.Columns), len(names))
 	}
@@ -168,8 +183,6 @@ func checkAgainst(t *testing.T, snap *colstore.Snapshot, rows []refRow, plan, li
 			t.Fatalf("row %d of %d\n got  %s\n want %s", i, len(got), got[i], want[i])
 		}
 	}
-
-	return res
 }
 
 // sameRow reports whether two rendered rows differ only in the last digits

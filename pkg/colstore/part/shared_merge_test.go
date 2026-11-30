@@ -476,3 +476,72 @@ func TestMergeLeavesAColumnAloneThatWasNotWorthSharing(t *testing.T) {
 		t.Fatalf("the third part says the column was tried at %d values, want 72000", third.tried[id])
 	}
 }
+
+// A merge that copies a block and keeps an indexed column of it as codes of
+// the part's dictionary checks the chunk without the index of its words,
+// also once the checks of the sources were reset after the plan.
+func TestMergeRecodesIndexedColumnsOfCopiedBlocks(t *testing.T) {
+	opts := Options{Ordered: true, SortKey: sharedKey, Dictionary: true}
+	var srcs []*Part
+	var docs [][]string
+	for i := range 6 {
+		// Too few rows a part for its accounts to repeat, and enough in all;
+		// keys of their own, so that the merge copies the blocks.
+		d := keyedDocs(int64(i+1), 5000, 300, 20000)
+		for j := range d {
+			d[j] = strings.Replace(d[j], `"k":"key`, fmt.Sprintf(`"k":"part%d-key`, i), 1)
+		}
+		docs = append(docs, d)
+		p := plannedPart(t, d, 2048, opts)
+		if shared, _ := sharedBlocks(t, p, "did"); shared != 0 || indexedBlocks(t, p, "did") == 0 {
+			t.Fatalf("part %d stores did as codes in %d blocks and indexes it in %d", i, shared, indexedBlocks(t, p, "did"))
+		}
+		srcs = append(srcs, p)
+	}
+	afterSharedPlan = func() {
+		for _, p := range srcs {
+			p.Recheck()
+		}
+	}
+	defer func() { afterSharedPlan = nil }()
+	var buf bytes.Buffer
+	w := NewWriter(&buf, opts)
+	if err := Merge(w, srcs, 2048); err != nil {
+		t.Fatal(err)
+	}
+	copied := w.copied
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	merged, err := Open(buf.Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if shared, _ := sharedBlocks(t, merged, "did"); copied == 0 || shared == 0 {
+		t.Fatalf("%d blocks copied, %d store did as codes: the test covers no recoded copy", copied, shared)
+	}
+	holdRows(t, []*Part{merged}, docs...)
+	checkDictionary(t, merged, "did")
+}
+
+// indexedBlocks returns the number of blocks of p whose column at path has
+// an index of its words.
+func indexedBlocks(t testing.TB, p *Part, path string) int {
+	t.Helper()
+	id, ok := p.PathID(path)
+	if !ok {
+		return 0
+	}
+	n := 0
+	var b Block
+	for k := 0; k < p.NumBlocks(); k++ {
+		if err := p.OpenBlock(k, &b); err != nil {
+			t.Fatal(err)
+		}
+		if ref, ok := b.Column(id, vec.KindString); ok && ref.index > 0 {
+			n++
+		}
+	}
+
+	return n
+}

@@ -503,7 +503,8 @@ func repeatedBlocks(t testing.TB, batch *shred.Batch, blocks int, opts Options) 
 	t.Helper()
 	var buf bytes.Buffer
 	w := NewWriter(&buf, opts)
-	w.columnBytes = math.MaxInt
+	// Pages come only with filters; the parts compared here differ in filters.
+	w.columnBytes, w.pagedFrom = math.MaxInt, math.MaxInt
 	for i := 0; i < blocks; i++ {
 		if err := w.WriteBatch(batch); err != nil {
 			t.Fatal(err)

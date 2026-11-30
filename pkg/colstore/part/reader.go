@@ -54,12 +54,24 @@ type Part struct {
 	// that is set once the kernel was asked for the bytes ahead of a read,
 	// until the pages of the part are let go of. soundHead and advisedHead
 	// are the same for the dictionary of a dictionary column, which is read
-	// without its codes, or the posting lists of a flat text column.
+	// without its codes.
 	sound, soundHead     []atomic.Uint64
 	advised, advisedHead []atomic.Uint64
-	dirMu                sync.Mutex
-	dirHeap              []byte
-	dirHeld              []atomic.Uint64
+	// advisedIndex, advisedCodes and advisedFront mark the columns whose
+	// index, whose codes of a dictionary and whose front were asked for
+	// apart from their text.
+	advisedIndex, advisedCodes, advisedFront []atomic.Uint64
+	// soundFront and soundCodes mark the fronts of paged chunks and the
+	// codes of dictionaries checked on their own, and soundIndex and
+	// soundLists the directories and lists of the indexes of words.
+	soundFront, soundCodes []atomic.Uint64
+	soundIndex, soundLists []atomic.Uint64
+	// soundPages holds, per column, the pages of its text that TextOf
+	// checked on their own.
+	soundPages []atomic.Uint64
+	dirMu      sync.Mutex
+	dirHeap    []byte
+	dirHeld    []atomic.Uint64
 	// filters holds an entry for every token filter, block after block,
 	// and groups locates them; every block names its group and its first
 	// filter, and a part without filters has neither.
@@ -249,8 +261,16 @@ func Open(data []byte) (*Part, error) {
 	p.dirs, p.dirsOff = data[dirsOff:dirsOff+dirsLen], int(dirsOff)
 	p.sound = make([]atomic.Uint64, len(p.dirs)/dirEntrySize/64+1)
 	p.soundHead = make([]atomic.Uint64, len(p.sound))
+	p.soundFront = make([]atomic.Uint64, len(p.sound))
+	p.soundCodes = make([]atomic.Uint64, len(p.sound))
+	p.soundIndex = make([]atomic.Uint64, len(p.sound))
+	p.soundLists = make([]atomic.Uint64, len(p.sound))
+	p.soundPages = make([]atomic.Uint64, 64*len(p.sound))
 	p.advised = make([]atomic.Uint64, len(p.sound))
 	p.advisedHead = make([]atomic.Uint64, len(p.sound))
+	p.advisedIndex = make([]atomic.Uint64, len(p.sound))
+	p.advisedCodes = make([]atomic.Uint64, len(p.sound))
+	p.advisedFront = make([]atomic.Uint64, len(p.sound))
 	p.groups = make([]filterGroup, nGroups)
 	for g, end := 0, uint64(headerSize); g < len(p.groups); g++ {
 		e := groups[g*groupEntrySize:]
@@ -605,12 +625,18 @@ type ColumnRef struct {
 	// head and headCRC are the bytes of the chunk of a dictionary column up
 	// to its codes and their checksum, and zero for other columns.
 	head, headCRC uint32
-	slot          uint32
-	constVal      []byte
+	// index is the bytes of the index of the column's words that end its
+	// chunk, which length leaves out.
+	index uint32
+	// front and frontCRC are, for a paged column, the bytes of the chunk
+	// before its pages and their checksum.
+	front, frontCRC uint32
+	slot            uint32
+	constVal        []byte
 }
 
 // Size returns the number of bytes the column takes in its block.
-func (c *ColumnRef) Size() int { return int(c.length) }
+func (c *ColumnRef) Size() int { return int(c.length + c.index) }
 
 // Const reports whether every present row holds the same value.
 func (c *ColumnRef) Const() bool { return c.enc == encConst }
@@ -659,6 +685,10 @@ type Block struct {
 	space     *anchorSpace
 	ownSpace  anchorSpace
 	depth     int
+	// words holds the indexes of words read of the block's columns, that
+	// of column wordCols[k] at k.
+	words    []WordIndex
+	wordCols []int32
 }
 
 // OpenBlock points b at block i of p.
@@ -682,6 +712,7 @@ func (p *Part) OpenBlock(i int, b *Block) error {
 	b.cols = grow(b.cols, int(n))
 	b.parsed = grow(b.parsed, vec.BitmapWords(int(n)))
 	clear(b.parsed)
+	b.wordCols = b.wordCols[:0]
 	b.timesRead, b.depth = false, 0
 	if b.d == nil {
 		b.d = &b.ownD
@@ -715,28 +746,13 @@ func (b *Block) seek(key uint64) int {
 	return lo
 }
 
-// col returns column i, decoding its directory entry on first use.
-func (b *Block) col(i int) *ColumnRef {
-	c := &b.cols[i]
-	if b.parsed.Get(i) {
-		return c
-	}
-	b.parsed.Set(i)
-	e := b.dir[i*dirEntrySize:]
-	*c = ColumnRef{
-		PathID: binary.LittleEndian.Uint32(e),
-		Kind:   vec.Kind(e[4]),
-		Count:  int(binary.LittleEndian.Uint32(e[8:])),
-		enc:    e[5],
-		flags:  e[6],
-		off:    binary.LittleEndian.Uint32(e[12:]),
-		length: binary.LittleEndian.Uint32(e[16:]),
-		crc:    binary.LittleEndian.Uint32(e[20:]),
-		slot:   b.slot + uint32(i),
-	}
+// readStats fills the statistics of c from those at offset at of stats,
+// as the kind, encoding and flags of c call for, and returns their bytes; it
+// marks c bad when they run short.
+func readStats(stats []byte, at uint32, c *ColumnRef) int {
 	r := reader{}
-	if at := binary.LittleEndian.Uint32(e[24:]); uint64(at) <= uint64(len(b.stats)) {
-		r.buf = b.stats[at:]
+	if uint64(at) <= uint64(len(stats)) {
+		r.buf = stats[at:]
 	} else {
 		r.bad = true
 	}
@@ -757,11 +773,56 @@ func (b *Block) col(i int) *ColumnRef {
 			r.bad = true
 		}
 	}
+	if c.flags&flagPaged != 0 {
+		front := r.uvarint()
+		if crc := r.bytes(4); crc != nil && front > 0 && front <= uint64(c.length) {
+			c.front, c.frontCRC = uint32(front), binary.LittleEndian.Uint32(crc)
+		} else {
+			r.bad = true
+		}
+	}
+	if c.flags&flagIndexed != 0 {
+		if index := r.uvarint(); index <= uint64(c.length) {
+			c.index = uint32(index)
+		} else {
+			r.bad = true
+		}
+	}
 	if c.enc == encConst && c.Kind != vec.KindInt {
 		c.constVal = r.bytes(r.uvarint())
 	}
-	if r.bad || c.Count <= 0 || c.Count > b.Rows || uint64(c.off)+uint64(c.length) > uint64(len(b.data)) ||
-		int(c.PathID) >= len(b.part.paths) || (c.flags&flagSparse == 0) != (c.Count == b.Rows) {
+	if r.bad {
+		c.bad = true
+
+		return 0
+	}
+
+	return len(stats) - int(at) - len(r.buf)
+}
+
+// col returns column i, decoding its directory entry on first use.
+func (b *Block) col(i int) *ColumnRef {
+	c := &b.cols[i]
+	if b.parsed.Get(i) {
+		return c
+	}
+	b.parsed.Set(i)
+	e := b.dir[i*dirEntrySize:]
+	*c = ColumnRef{
+		PathID: binary.LittleEndian.Uint32(e),
+		Kind:   vec.Kind(e[4]),
+		Count:  int(binary.LittleEndian.Uint32(e[8:])),
+		enc:    e[5],
+		flags:  e[6],
+		off:    binary.LittleEndian.Uint32(e[12:]),
+		length: binary.LittleEndian.Uint32(e[16:]),
+		crc:    binary.LittleEndian.Uint32(e[20:]),
+		slot:   b.slot + uint32(i),
+	}
+	readStats(b.stats, binary.LittleEndian.Uint32(e[24:]), c)
+	if c.bad || c.Count <= 0 || c.Count > b.Rows || uint64(c.off)+uint64(c.length) > uint64(len(b.data)) ||
+		int(c.PathID) >= len(b.part.paths) || (c.flags&flagSparse == 0) != (c.Count == b.Rows) ||
+		c.flags&flagIndexed != 0 && !c.splitIndex() {
 		*c = ColumnRef{PathID: c.PathID, Kind: c.Kind, bad: true}
 	}
 
@@ -931,6 +992,9 @@ func (p *Part) ForgetReadAhead() {
 	for i := range p.advised {
 		p.advised[i].Store(0)
 		p.advisedHead[i].Store(0)
+		p.advisedIndex[i].Store(0)
+		p.advisedCodes[i].Store(0)
+		p.advisedFront[i].Store(0)
 	}
 	for _, d := range p.dicts {
 		if d != nil {
@@ -957,6 +1021,13 @@ func (p *Part) Recheck() {
 	for i := range p.sound {
 		p.sound[i].Store(0)
 		p.soundHead[i].Store(0)
+		p.soundFront[i].Store(0)
+		p.soundCodes[i].Store(0)
+		p.soundIndex[i].Store(0)
+		p.soundLists[i].Store(0)
+	}
+	for i := range p.soundPages {
+		p.soundPages[i].Store(0)
 	}
 	for i := range p.groups {
 		for j := range p.groups[i].sound {
@@ -1032,20 +1103,53 @@ func (b *Block) ahead(ref *ColumnRef) {
 // thousand requests a second reads about this much in the time of one.
 const aheadGap = 32 << 10
 
-// Ahead asks for the chunks of every column at the path ids that were not
-// asked for yet, in one request for each run of chunks that lie less than
-// aheadGap apart, whatever their size.
-func (b *Block) Ahead(ids []uint32) {
+// Use is what a query reads of a column, which Ahead asks for.
+type Use uint8
+
+const (
+	// UseValues reads the values of the column.
+	UseValues Use = iota
+	// UseLists reads the lists of the words of an indexed column, with the
+	// codes of a dictionary that map its entries to rows, and the values of
+	// a column without an index.
+	UseLists
+	// UseCounts reads the numbers of rows of the words of an indexed
+	// column, which its directory holds, and the values of a column without
+	// an index.
+	UseCounts
+	// UseBoth reads the values and the lists of the words.
+	UseBoth
+)
+
+// Want names the columns at a path id and what a query reads of them.
+type Want struct {
+	ID  uint32
+	Use Use
+}
+
+// Ahead asks for what wants reads of the columns at their path ids that
+// was not asked for yet, in one request for each run of ranges that lie
+// less than aheadGap apart, whatever their size.
+func (b *Block) Ahead(wants []Want) {
 	p := b.part
 	if p.readAhead == nil {
 		return
 	}
 	b.spans = b.spans[:0]
-	for _, id := range ids {
-		for i := b.seek(uint64(id) << 8); i < len(b.cols) && b.dirKey(i)>>8 == uint64(id); i++ {
+	for _, want := range wants {
+		for i := b.seek(uint64(want.ID) << 8); i < len(b.cols) && b.dirKey(i)>>8 == uint64(want.ID); i++ {
 			ref := b.col(i)
 			if ref.bad || ref.length == 0 {
 				continue
+			}
+			if ref.index > 0 && want.Use != UseValues {
+				b.spans = b.indexSpans(b.spans, ref)
+				if want.Use == UseLists {
+					b.spans = b.codesSpans(b.spans, ref)
+				}
+				if want.Use != UseBoth {
+					continue
+				}
 			}
 			word, bit := &p.advised[ref.slot>>6], uint64(1)<<(ref.slot&63)
 			if word.Load()&bit != 0 {
@@ -1055,14 +1159,7 @@ func (b *Block) Ahead(ids []uint32) {
 			b.spans = append(b.spans, [2]uint32{ref.off, ref.off + ref.length})
 		}
 	}
-	slices.SortFunc(b.spans, func(x, y [2]uint32) int { return cmp.Compare(x[0], y[0]) })
-	for i := 0; i < len(b.spans); {
-		from, to := b.spans[i][0], b.spans[i][1]
-		for i++; i < len(b.spans) && b.spans[i][0] <= to+aheadGap; i++ {
-			to = max(to, b.spans[i][1])
-		}
-		p.readAhead(b.start+int(from), int(to-from))
-	}
+	b.advise(b.spans)
 }
 
 // aheadColumn asks for the pages that lookups of hash in the filters of one
@@ -1344,8 +1441,14 @@ func (b *Block) DecodePresence(ref *ColumnRef, dst *vec.Column) error {
 	if ref.bad {
 		return ErrCorrupt
 	}
+	// The front of a paged chunk, which holds its presence, has a checksum
+	// of its own.
+	if ref.flags&flagPaged != 0 && b.part.readAhead != nil {
+		b.spans = b.frontSpans(b.spans[:0], ref)
+		b.advise(b.spans)
+	}
 	chunk := b.data[ref.off : ref.off+ref.length]
-	if !b.checked(ref, chunk) {
+	if ref.flags&flagPaged != 0 && !b.checkedFront(ref, chunk) || ref.flags&flagPaged == 0 && !b.checked(ref, chunk) {
 		return ErrCorrupt
 	}
 	dst.Kind, dst.Rows, dst.Layout, dst.Valid = ref.Kind, b.Rows, vec.Flat, nil
@@ -1355,6 +1458,58 @@ func (b *Block) DecodePresence(ref *ColumnRef, dst *vec.Column) error {
 	_, err := b.readPresence(chunk, ref.Count, dst)
 
 	return err
+}
+
+// DecodeCodes fills dst with the codes of a dictionary column whose entries
+// are paged, and with which rows hold a value, without reading the entries:
+// dst gets Layout Dict and its codes, and no Data or Offsets. It returns the
+// number of entries, and reports false, leaving dst as it was, for a column
+// held otherwise. A column that every row holds and that has an index of
+// its words takes the number of entries from the index, whose lists range
+// over them, and reads nothing before its codes.
+func (b *Block) DecodeCodes(ref *ColumnRef, dst *vec.Column) (int, bool, error) {
+	if ref.bad {
+		return 0, false, ErrCorrupt
+	}
+	if ref.enc != encDict || ref.flags&flagPaged == 0 {
+		return 0, false, nil
+	}
+	b.aheadCodes(ref)
+	chunk := b.data[ref.off : ref.off+ref.length]
+	if !b.checkedCodes(ref, chunk) {
+		return 0, true, ErrCorrupt
+	}
+	dst.Kind, dst.Rows, dst.Layout, dst.Valid = ref.Kind, b.Rows, vec.Dict, nil
+	dst.Data, dst.Offsets, dst.Codes8, dst.Codes16 = dst.Data[:0], dst.Offsets[:0], dst.Codes8[:0], dst.Codes16[:0]
+	sparse := ref.flags&flagSparse != 0
+	var size uint64
+	if ref.index > 0 && !sparse {
+		x, err := b.Words(ref)
+		if err != nil {
+			return 0, true, err
+		}
+		size = uint64(x.Universe())
+	} else {
+		if !b.checkedFront(ref, chunk) {
+			return 0, true, ErrCorrupt
+		}
+		rest := chunk
+		if sparse {
+			var err error
+			if rest, err = b.readPresence(chunk, ref.Count, dst); err != nil {
+				return 0, true, err
+			}
+		}
+		var n int
+		if size, n = binary.Uvarint(rest); n <= 0 {
+			return 0, true, ErrCorrupt
+		}
+	}
+	if size < 2 || size > maxDictSize {
+		return 0, true, ErrCorrupt
+	}
+
+	return int(size), true, b.readDictCodes(chunk[ref.head:], size, ref.Count, sparse, b.Rows, dst)
 }
 
 // DecodeEntries fills dst with the distinct values of a string or variant
@@ -1389,7 +1544,7 @@ func (b *Block) DecodeEntries(ref *ColumnRef, dst *vec.Column) (bool, error) {
 		}
 		chunk = rest
 	}
-	size, _, err := b.readEntries(chunk, dst)
+	size, _, err := b.readEntries(chunk, dst, ref.flags&flagPaged != 0)
 	if err != nil {
 		return false, err
 	}
@@ -1490,6 +1645,11 @@ func (b *Block) readPresence(chunk []byte, count int, dst *vec.Column) ([]byte, 
 	if err != nil {
 		return nil, err
 	}
+	if mode == presenceShared {
+		if mode, payload, err = b.sharedPresence(payload); err != nil {
+			return nil, err
+		}
+	}
 	rows := b.Rows
 	valid := dst.UseValid(rows)
 	switch mode {
@@ -1529,6 +1689,30 @@ func (b *Block) readPresence(chunk []byte, count int, dst *vec.Column) ([]byte, 
 	}
 
 	return rest, nil
+}
+
+// sharedPresence returns the mode and the payload of the presence section
+// that ref, the payload of a presenceShared section, locates in the block,
+// once its bytes match the checksum that ref holds.
+func (b *Block) sharedPresence(ref []byte) (mode byte, payload []byte, err error) {
+	at, n := binary.Uvarint(ref)
+	if n <= 0 || len(ref) != n+4 || at >= uint64(len(b.data)) {
+		return 0, nil, ErrCorrupt
+	}
+	section := b.data[at:]
+	rest, _, ok := skipBlob(section[1:])
+	if !ok || section[0] == presenceShared {
+		return 0, nil, ErrCorrupt
+	}
+	section = section[:len(section)-len(rest)]
+	if crc32.Checksum(section, castagnoli) != binary.LittleEndian.Uint32(ref[n:]) {
+		return 0, nil, ErrCorrupt
+	}
+	if payload, _, _, err = readBlob(section[1:], &b.d.zbuf); err != nil {
+		return 0, nil, err
+	}
+
+	return section[0], payload, nil
 }
 
 // positions returns the rows of valid in order.
@@ -1621,7 +1805,7 @@ func (b *Block) decodeBytes(ref *ColumnRef, chunk []byte, sparse bool, rows int,
 			return err
 		}
 		b.d.ints = lens
-		if err := b.readData(rest, dst); err != nil {
+		if err := b.readData(rest, dst, ref.flags&flagPaged != 0); err != nil {
 			return err
 		}
 		dst.Offsets = grow(dst.Offsets, rows+1)
@@ -1648,7 +1832,7 @@ func (b *Block) decodeBytes(ref *ColumnRef, chunk []byte, sparse bool, rows int,
 
 		return nil
 	case encDict:
-		return b.decodeDict(chunk, count, sparse, rows, ref.flags&flagCounts != 0, dst)
+		return b.decodeDict(chunk, count, sparse, rows, ref.flags&flagCounts != 0, ref.flags&flagPaged != 0, dst)
 	case encTimed:
 		if ref.Kind == vec.KindString {
 			return b.decodeTimed(ref, sparse, rows, dst)
@@ -1698,6 +1882,9 @@ func (b *Block) dataSize(ref *ColumnRef) uint32 {
 	if !ok {
 		return 0
 	}
+	if ref.flags&flagPaged != 0 {
+		return pagedSize(chunk)
+	}
 	_, size, _ := skipBlob(chunk)
 
 	return size
@@ -1745,6 +1932,17 @@ func skipInts(src []byte, count int) ([]byte, bool) {
 		rest, _, ok := skipBlob(src[n:])
 
 		return rest, ok
+	case intScaled:
+		_, a := binary.Uvarint(src)
+		if a <= 0 {
+			return nil, false
+		}
+		_, b := binary.Uvarint(src[a:])
+		if b <= 0 {
+			return nil, false
+		}
+
+		return skipInts(src[a+b:], count)
 	case intPlanes:
 		return skipPlanes(src, count)
 	case intFrames, intDeltaFrames:
@@ -1776,8 +1974,14 @@ func nonNegative(vals []int64) bool {
 	return true
 }
 
-// readData decodes the blob at the start of src into dst.Data.
-func (b *Block) readData(src []byte, dst *vec.Column) error {
+// readData decodes the section at the start of src, paged or not, into
+// dst.Data.
+func (b *Block) readData(src []byte, dst *vec.Column, paged bool) error {
+	if paged {
+		_, _, err := readPages(src, &dst.Data, &b.d.pages)
+
+		return err
+	}
 	payload, _, stored, err := readBlob(src, &dst.Data)
 	if err != nil {
 		return err
@@ -1791,7 +1995,7 @@ func (b *Block) readData(src []byte, dst *vec.Column) error {
 
 // readEntries fills dst with the entries of the dictionary at the start of
 // chunk and returns their number and what follows them.
-func (b *Block) readEntries(chunk []byte, dst *vec.Column) (size uint64, rest []byte, err error) {
+func (b *Block) readEntries(chunk []byte, dst *vec.Column, paged bool) (size uint64, rest []byte, err error) {
 	size, n := binary.Uvarint(chunk)
 	if n <= 0 || size < 2 || size > maxDictSize {
 		return 0, nil, ErrCorrupt
@@ -1801,12 +2005,18 @@ func (b *Block) readEntries(chunk []byte, dst *vec.Column) (size uint64, rest []
 		return 0, nil, err
 	}
 	b.d.ints = lens
-	payload, rest, stored, err := readBlob(rest, &dst.Data)
+	if paged {
+		_, rest, err = readPages(rest, &dst.Data, &b.d.pages)
+	} else {
+		var payload []byte
+		var stored bool
+		payload, rest, stored, err = readBlob(rest, &dst.Data)
+		if err == nil && stored {
+			dst.Data = append(dst.Data[:0], payload...)
+		}
+	}
 	if err != nil {
 		return 0, nil, err
-	}
-	if stored {
-		dst.Data = append(dst.Data[:0], payload...)
 	}
 	dst.Offsets = grow(dst.Offsets, int(size)+1)
 	off := uint64(0)
@@ -1906,7 +2116,7 @@ func (b *Block) DecodeCounts(ref *ColumnRef, dst *vec.Column, counts []uint32) (
 	}
 	dst.Kind, dst.Rows, dst.Valid = ref.Kind, b.Rows, nil
 	dst.Codes8, dst.Codes16 = dst.Codes8[:0], dst.Codes16[:0]
-	size, rest, err := b.readEntries(chunk, dst)
+	size, rest, err := b.readEntries(chunk, dst, ref.flags&flagPaged != 0)
 	if err != nil {
 		return counts, err
 	}
@@ -1926,8 +2136,8 @@ func (b *Block) DecodeCounts(ref *ColumnRef, dst *vec.Column, counts []uint32) (
 	return counts, nil
 }
 
-func (b *Block) decodeDict(chunk []byte, count int, sparse bool, rows int, counted bool, dst *vec.Column) error {
-	size, rest, err := b.readEntries(chunk, dst)
+func (b *Block) decodeDict(chunk []byte, count int, sparse bool, rows int, counted, paged bool, dst *vec.Column) error {
+	size, rest, err := b.readEntries(chunk, dst, paged)
 	if err != nil {
 		return err
 	}
@@ -1937,10 +2147,17 @@ func (b *Block) decodeDict(chunk []byte, count int, sparse bool, rows int, count
 			return ErrCorrupt
 		}
 	}
-	if len(rest) == 0 {
+
+	return b.readDictCodes(rest, size, count, sparse, rows, dst)
+}
+
+// readDictCodes fills the codes of dst from the codes section of a
+// dictionary of size entries, which src starts with.
+func (b *Block) readDictCodes(src []byte, size uint64, count int, sparse bool, rows int, dst *vec.Column) error {
+	if len(src) == 0 {
 		return ErrCorrupt
 	}
-	mode, codes := rest[0], rest[1:]
+	mode, codes := src[0], src[1:]
 	width := uint(bits.Len64(size - 1))
 	if mode == codesPacked && len(codes) != packedSize(count, width) || mode > codesRuns {
 		return ErrCorrupt
@@ -2076,6 +2293,7 @@ func (b *Block) FindEqual(ref *ColumnRef, want []byte, dst []uint32) ([]uint32, 
 		}
 		chunk, texts = chunk[n:], int(entries)
 	}
+	lengths := chunk
 	if ok {
 		chunk, ok = skipInts(chunk, texts)
 	}
@@ -2091,10 +2309,36 @@ func (b *Block) FindEqual(ref *ColumnRef, want []byte, dst []uint32) ([]uint32, 
 	if !b.checked(ref, whole) {
 		return dst, false, ErrCorrupt
 	}
+	body := chunk[n+m : n+m+int(size)]
+	// The section leaves the empty strings out: of a dictionary, whose
+	// entries are distinct and in byte order, only the first can be one.
+	stride, _ := binary.Uvarint(body)
+	if stride == 0 || rawLen%stride != 0 || rawLen/stride > uint64(texts) {
+		return dst, false, ErrCorrupt
+	}
+	empty := texts - int(rawLen/stride)
 	from := len(dst)
-	dst, err := findPacked(dst, chunk[n+m:n+m+int(size)], int(rawLen), want)
+	var err error
+	switch {
+	case ref.enc == encDict && empty > 1:
+		err = ErrCorrupt
+	case ref.enc == encDict && len(want) == 0:
+		if empty == 1 {
+			dst = append(dst, 0)
+		}
+	case ref.enc == encDict:
+		if dst, err = findPacked(dst, body, int(rawLen), want); err == nil && len(dst) > from {
+			dst[from] += uint32(empty)
+		}
+	case empty == 0:
+		dst, err = findPacked(dst, body, int(rawLen), want)
+	default:
+		if b.d.ints, _, err = readInts(b.d.ints, lengths, texts, b.d); err == nil {
+			dst, err = findWithEmpty(dst, b.d.ints, body, int(rawLen), want)
+		}
+	}
 	if err != nil || len(dst) == from {
-		return dst, err == nil, err
+		return dst[:from], err == nil, err
 	}
 	if ref.enc == encDict {
 		entry, codes := dst[from], chunk[n+m+int(size):]

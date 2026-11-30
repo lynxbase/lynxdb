@@ -69,7 +69,15 @@ type StorageConfig struct {
 	// dictionary of their own for the string columns whose values repeat
 	// across their blocks.
 	PartDictionary bool `yaml:"part_dictionary" json:"part_dictionary"`
+	// WordIndex gives the large text columns of the parts that merges write,
+	// in an index created after it is set, lists of their frequent words;
+	// nil gives them lists, as true does.
+	WordIndex *bool `yaml:"word_index" json:"word_index"`
 }
+
+// WordIndexOn reports whether new indexes keep lists of the words of their
+// large text columns.
+func (s StorageConfig) WordIndexOn() bool { return s.WordIndex == nil || *s.WordIndex }
 
 // QueryConfig holds query execution parameters.
 type QueryConfig struct {
@@ -160,6 +168,8 @@ type HTTPConfig struct {
 
 // DefaultConfig returns a Config populated with all compiled defaults.
 func DefaultConfig() *Config {
+	wordIndex := true
+
 	return &Config{
 		Listen:    "localhost:3100",
 		DataDir:   defaultDataDir(),
@@ -170,6 +180,7 @@ func DefaultConfig() *Config {
 			Partition:  Duration(24 * time.Hour),
 			TimeFields: []string{"_time", "timestamp", "@timestamp", "time", "ts"},
 			SortKey:    []string{},
+			WordIndex:  &wordIndex,
 		},
 
 		Query: QueryConfig{

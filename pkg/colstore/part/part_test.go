@@ -20,8 +20,18 @@ import (
 // buildPart shreds docs into blocks of blockRows rows and returns the part.
 func buildPart(t testing.TB, docs []string, blockRows int, opts Options) *Part {
 	t.Helper()
+
+	return buildTuned(t, docs, blockRows, opts, nil)
+}
+
+// buildTuned is buildPart with a writer that tune sets up first.
+func buildTuned(t testing.TB, docs []string, blockRows int, opts Options, tune func(*Writer)) *Part {
+	t.Helper()
 	var buf bytes.Buffer
 	w := NewWriter(&buf, opts)
+	if tune != nil {
+		tune(w)
+	}
 	batch := shred.NewBatch(shred.Options{})
 	for i, d := range docs {
 		if err := batch.AddJSON([]byte(d), int64(1000+i)); err != nil {
@@ -477,8 +487,8 @@ func corruptPartsFail(t *testing.T, opts Options) {
 	t.Helper()
 	var buf bytes.Buffer
 	w := NewWriter(&buf, opts)
-	// Two filter groups, the second short.
-	w.groupBlocks, w.fixedStripes = 2, 8
+	// Two filter groups, the second short, and text in pages.
+	w.groupBlocks, w.fixedStripes, w.pagedFrom = 2, 8, 256
 	batch := shred.NewBatch(shred.Options{})
 	for i, d := range sampleDocs(400) {
 		if err := batch.AddJSON([]byte(d), 5); err != nil {

@@ -201,8 +201,8 @@ func TestStoreKeepsColumnFiltersThroughFlushesAndMerges(t *testing.T) {
 	settled, own := columnFilterAnswers(t, snap, r)
 	merged := len(runShapes(t, snap))
 	snap.Release()
-	// A merge copies the blocks that no other run reaches into and encodes
-	// the others again.
+	// A merge encodes the blocks of flushed runs again, which have no lists
+	// of words; only those it cannot tell from their source stay alike.
 	copied, encoded := 0, 0
 	for print, tier := range settled {
 		if _, kept := flushed[print]; tier == 0 {
@@ -214,7 +214,7 @@ func TestStoreKeepsColumnFiltersThroughFlushesAndMerges(t *testing.T) {
 		}
 	}
 	t.Logf("%d runs merged into %d: %d blocks kept, %d encoded again, %d filters of single columns", runs, merged, copied, encoded, own)
-	if merged >= runs || copied < 5 || encoded < 5 || own < 20 {
+	if merged >= runs || encoded < 5 || own < 20 {
 		t.Fatalf("%d runs merged into %d: %d blocks kept, %d encoded again, %d filters of single columns", runs, merged, copied, encoded, own)
 	}
 

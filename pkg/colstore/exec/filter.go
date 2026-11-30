@@ -22,8 +22,13 @@ const (
 
 // test applies a string predicate to one value.
 func (p *pred) test(v []byte) bool {
-	if p.op == OpMatch {
+	switch p.op {
+	case OpMatch:
 		return p.pat.Match(v)
+	case OpIn:
+		_, ok := p.set[string(v)]
+
+		return ok
 	}
 	if p.lit.Kind != vec.KindString {
 		// A string compared with a number reads as the number it holds.
@@ -85,8 +90,65 @@ func compareFloat(op Op, a, b float64) bool {
 	return a >= b
 }
 
-// decide settles a filter node from the block's column directory alone:
-// constant values, integer bounds and absent columns.
+// What the token filters of the open block said of the tokens of a probe.
+const (
+	probeNot uint8 = iota
+	probeMay
+	probeNone
+)
+
+// filtersRuleOut reports whether the open block's token filters rule out the
+// tokens of p, a text match on one column or on any. It asks them once per
+// block; an error it meets goes to w.fault.
+func (w *worker) filtersRuleOut(p *pred) bool {
+	if p.probe == 0 || w.shared != nil || w.x.scanText {
+		return false
+	}
+	switch w.probed[p.probe] {
+	case probeMay:
+		return false
+	case probeNone:
+		return true
+	}
+	may, err := true, error(nil)
+	if p.kind == predAny {
+		may, err = w.anyMayHold(p)
+	} else if w.pathOK[p.path] {
+		may, err = w.b.MayContainTokensIn(w.pathID[p.path], vec.KindString, p.tokens)
+	}
+	if err != nil {
+		w.fault, may = err, true
+	}
+	w.probed[p.probe] = probeMay
+	if !may {
+		w.probed[p.probe] = probeNone
+		w.wordsByFilter++
+	}
+
+	return !may
+}
+
+// anyMayHold reports whether a string column of the open block that a
+// search of every column reads may hold every token of p.
+func (w *worker) anyMayHold(p *pred) (bool, error) {
+	var err error
+	if w.anyMay, err = w.b.ColumnsMayContain(w.anyMay, p.tokens); err != nil {
+		return true, err
+	}
+	cols := w.b.Columns()
+	for i := range cols {
+		ref := &cols[i]
+		if (ref.Kind == vec.KindString || ref.Kind == vec.KindVariant) && ref.Count != 0 && !w.b.NoWords(ref.PathID) && w.anyMay.Get(i) {
+			return true, nil
+		}
+	}
+
+	return false, nil
+}
+
+// decide settles a filter node from the block's column directory and
+// token filters alone: constant values, integer bounds, absent columns and
+// tokens that no string of a column holds.
 func (w *worker) decide(p *pred) verdict {
 	// The block of a range scan comes without a column directory.
 	if w.shared != nil && p.kind >= predStrEq {
@@ -124,6 +186,9 @@ func (w *worker) decide(p *pred) verdict {
 
 		return v
 	case predNot:
+		if p.within {
+			return w.decideWithin(p)
+		}
 		switch w.decide(p.args[0]) {
 		case none:
 			return all
@@ -138,6 +203,13 @@ func (w *worker) decide(p *pred) verdict {
 		case ref == nil:
 			return none
 		case !ref.Const():
+			if w.filtersRuleOut(p) {
+				return none
+			}
+			if w.listedAll(p) {
+				return all
+			}
+
 			return some
 		case !p.test(ref.ConstBytes()):
 			return none
@@ -163,6 +235,10 @@ func (w *worker) decide(p *pred) verdict {
 		return v
 	case predBool:
 		if w.ref(p.path, vec.KindBool) == nil {
+			return none
+		}
+	case predAny:
+		if w.filtersRuleOut(p) {
 			return none
 		}
 	case predHas:
@@ -191,12 +267,65 @@ func (w *worker) decide(p *pred) verdict {
 	return some
 }
 
-// evalAny selects the rows in which a string column of the block, whatever
-// its path, holds the pattern. It decodes the values of every string column
-// that is not a constant and whose token filter admits the pattern, tests a
-// dictionary once per entry, and finds the rows of the values that match.
-// Paths that the token filters leave out, the time fields of a store, are
-// not searched.
+// decideWithin settles the complement of a match within the rows that hold
+// a string at its path.
+func (w *worker) decideWithin(p *pred) verdict {
+	if w.shared != nil {
+		return some
+	}
+	ref := w.ref(p.path, vec.KindString)
+	if ref == nil {
+		return none
+	}
+	switch w.decide(p.args[0]) {
+	case none:
+		if ref.Count == w.rows {
+			return all
+		}
+	case all:
+		return none
+	}
+
+	return some
+}
+
+// evalWithin selects the rows that hold a string at the path of p for which
+// its argument is false.
+func (w *worker) evalWithin(p *pred, depth int) (verdict, error) {
+	if !w.has(p.path, vec.KindString) {
+		return none, nil
+	}
+	v, err := w.eval(p.args[0], depth)
+	if err != nil || v == all {
+		return none, err
+	}
+	var valid vec.Bitmap
+	switch {
+	case w.shared != nil:
+		valid = w.sharedColumn(p.path, vec.KindString).Valid
+	case w.ref(p.path, vec.KindString).Count < w.rows:
+		if valid, err = w.presence(p.path, vec.KindString); err != nil {
+			return none, err
+		}
+	}
+	if v == none {
+		if valid == nil {
+			return all, nil
+		}
+		vec.MaskFromBitmap(w.mask(depth), valid)
+
+		return some, nil
+	}
+	s := &w.sels[depth]
+	w.toMask(s)
+	vec.MaskNot(s.mask, s.mask)
+	if valid != nil {
+		vec.MaskAndBitmap(s.mask, valid)
+	}
+
+	return some, nil
+}
+
 // holds reports whether a value holds the pattern: a string as it is, a
 // variant in one of the strings inside it.
 func (w *worker) holds(p *pred, inside bool, value []byte) bool {
@@ -223,12 +352,20 @@ func (w *worker) holders(p *pred, inside bool, dst, offsets []uint32, data []byt
 	return dst
 }
 
+// evalAny selects the rows in which a string column of the block, whatever
+// its path, holds the pattern. A column whose index lists the word gives its
+// rows from the list; of every other string column that is not a constant
+// and whose token filter admits the pattern, it decodes the values, tests a
+// dictionary once per entry, and finds the rows of the values that match.
+// Paths that the token filters leave out, the time fields of a store, are
+// not searched.
 func (w *worker) evalAny(p *pred, depth int) (verdict, error) {
 	m := w.mask(depth)
 	clear(m)
 	hit := false
 	cols := w.b.Columns()
-	if len(p.tokens) != 0 {
+	filtered := len(p.tokens) != 0 && !w.x.scanText
+	if filtered {
 		var err error
 		if w.anyMay, err = w.b.ColumnsMayContain(w.anyMay, p.tokens); err != nil {
 			return none, err
@@ -246,8 +383,15 @@ func (w *worker) evalAny(p *pred, depth int) (verdict, error) {
 		if !inside && ref.Const() && ref.Count == w.rows {
 			return all, nil
 		}
-		if len(p.tokens) != 0 && !w.anyMay.Get(i) {
+		if filtered && !w.anyMay.Get(i) {
 			w.unsearched++
+
+			continue
+		}
+		if listed, every, err := w.anyListed(p, ref, m, depth); err != nil || every {
+			return all, err
+		} else if listed {
+			hit = true
 
 			continue
 		}
@@ -462,6 +606,9 @@ func (w *worker) eval(p *pred, depth int) (verdict, error) {
 	case predOr:
 		return w.evalOr(p, depth)
 	case predNot:
+		if p.within {
+			return w.evalWithin(p, depth)
+		}
 		v, err := w.eval(p.args[0], depth)
 		switch {
 		case err != nil:
@@ -508,35 +655,44 @@ func (w *worker) evalAnd(p *pred, depth int, have bool) (verdict, error) {
 		}
 	}
 	acc, next := &w.sels[depth], &w.sels[depth+1]
-	for _, a := range p.args {
-		if w.decide(a) == all {
-			continue
-		}
-		// A narrow time range can leave only a few rows in a block
-		// ordered by other keys. Search those strings directly.
-		if have && w.q.byTime < 0 && a.kind == predStr && a.op == OpMatch {
-			used, err := w.matchSelected(a, acc)
-			if err != nil || used && len(acc.list) == 0 {
+	// The words that the block lists go first: their lists cost no text, and
+	// the rows they leave, none at times, are all that the others search.
+	for _, first := range [2]bool{true, false} {
+		for _, a := range p.args {
+			listed, err := w.isListed(a)
+			if err != nil {
 				return none, err
 			}
-			if used {
+			if listed != first || w.decide(a) == all {
 				continue
 			}
-		}
-		v, err := w.eval(a, depth+1)
-		switch {
-		case err != nil || v == none:
-			return none, err
-		case v == all:
-			continue
-		case !have:
-			*acc, *next = *next, *acc
-			have = true
-		default:
-			w.intersect(acc, next)
-		}
-		if w.empty(acc) {
-			return none, nil
+			// Once the arguments before leave a few rows, the strings of those
+			// rows are searched one by one: cheaper than a pass over all of
+			// them.
+			if have && a.kind == predStr && a.op == OpMatch && !listed {
+				used, err := w.matchSelected(a, acc, w.selectedShare(a))
+				if err != nil || used && len(acc.list) == 0 {
+					return none, err
+				}
+				if used {
+					continue
+				}
+			}
+			v, err := w.eval(a, depth+1)
+			switch {
+			case err != nil || v == none:
+				return none, err
+			case v == all:
+				continue
+			case !have:
+				*acc, *next = *next, *acc
+				have = true
+			default:
+				w.intersect(acc, next)
+			}
+			if w.empty(acc) {
+				return none, nil
+			}
 		}
 	}
 	if !have {
@@ -560,43 +716,46 @@ func (w *worker) evalBlock() (v verdict, floor int64, err error) {
 	}
 	if w.decide(p) == some {
 		if w.q.byTime < 0 && w.x.first != nil && (p.kind == predAnd || p.kind == predStr && p.op == OpMatch) {
-			if w.shared == nil {
-				if p.kind == predAnd {
-					for _, a := range p.args {
-						if a.kind == predStr && len(a.tokens) > 0 {
-							w.b.AheadWordRows(w.ref(a.path, vec.KindString))
-						}
-					}
-				} else if len(p.tokens) > 0 {
-					w.b.AheadWordRows(w.ref(p.path, vec.KindString))
-				}
-			}
 			floor = w.x.first.bound.Load()
 			if floor > w.b.MinTime {
+				// What a probe of decide met goes with each of these
+				// returns, as with the one below.
 				s := &w.sels[0]
 				ok, err := w.timeCandidates(floor, s)
 				switch {
 				case err != nil:
-					return none, floor, err
+					return none, floor, w.faulted(err)
 				case ok && len(s.list) == 0:
-					return none, floor, nil
+					return none, floor, w.faulted(nil)
 				case ok && p.kind == predAnd:
 					v, err = w.evalAnd(p, 0, true)
-					return v, floor, err
+					return v, floor, w.faulted(err)
 				case ok:
-					if used, err := w.matchSelected(p, s); used || err != nil {
+					if used, err := w.matchSelected(p, s, 8); used || err != nil {
 						if len(s.list) == 0 {
-							return none, floor, err
+							return none, floor, w.faulted(err)
 						}
-						return some, floor, err
+						return some, floor, w.faulted(err)
 					}
 				}
 			}
 		}
-		w.b.Ahead(w.ahead[:w.filtered])
+		w.aheadOpen(p)
 	}
 	v, err = w.eval(p, 0)
-	return v, math.MinInt64, err
+	return v, math.MinInt64, w.faulted(err)
+}
+
+// faulted returns err, or the error that a probe of the open block's token
+// filters or a read of its indexes of words met when there is none, which it
+// then forgets.
+func (w *worker) faulted(err error) error {
+	if err == nil {
+		err = w.fault
+	}
+	w.fault = nil
+
+	return err
 }
 
 // timeCandidates lists rows still eligible for the page when they form
@@ -623,38 +782,70 @@ func (w *worker) timeCandidates(floor int64, s *selection) (bool, error) {
 	return true, nil
 }
 
-// matchSelected refines a sparse selection in place. Dense input and
-// shared dictionaries use the block matcher.
-func (w *worker) matchSelected(p *pred, s *selection) (bool, error) {
+// selectedShare returns the most rows, one in this many of the block, from
+// which a selection is searched one row at a time for p. A regular
+// expression tests each text at a cost that a pass over the block shares
+// out. On SearchBench over 10M rows, selections of about 10% of a block's
+// rows (Q10) took 17.0 ms row by row against 16.2 ms in a pass, and of 4.4%
+// (Q12) and 1.9% (Q15) 4.5 and 11.5 ms against 5.5 and 18.3 ms. A regular
+// expression in a plan that takes rows in time order is searched one row at
+// a time up to one row in 16.
+func (w *worker) selectedShare(p *pred) int {
+	if p.pat.IsRegexp() && w.q.byTime >= 0 {
+		return 16
+	}
+
+	return 8
+}
+
+// matchSelected refines a sparse selection in place, of at most one row in
+// share. Dense input and shared dictionaries use the block matcher.
+func (w *worker) matchSelected(p *pred, s *selection, share int) (bool, error) {
 	if !s.listed {
-		if vec.MaskCount(s.mask) > w.rows/8 {
+		if vec.MaskCount(s.mask) > w.rows/share {
 			return false, nil
 		}
 		s.list = vec.MaskIndexes(s.list[:0], s.mask)
 		s.listed = true
 	}
-	if len(s.list) > w.rows/8 {
+	if len(s.list) > w.rows/share {
 		return false, nil
 	}
 	if d, _ := w.dictionary(p.path); d != nil {
 		return false, nil
 	}
-	if w.x.first != nil && w.shared == nil && len(p.tokens) > 0 {
-		if ref := w.ref(p.path, vec.KindString); ref != nil {
-			rows, err := w.b.FilterTokenRows(ref, p.tokens, s.list)
+	// The lists narrow the rows, and the pages that hold the rest are
+	// all the text the rows need.
+	if x, ref, err := w.columnWords(p); err != nil {
+		return false, err
+	} else if x != nil && !x.Entries() {
+		rows, settled, err := w.narrowRows(p, x, s.list)
+		if s.list = rows; err != nil || settled || len(rows) == 0 {
+			return true, err
+		}
+		if slot := p.path*kindSlots + int(vec.KindString) - 1; w.state[slot] != slotDecoded {
+			valid, err := w.presence(p.path, vec.KindString)
 			if err != nil {
 				return false, err
 			}
-			s.list = rows
-			if len(rows) == 0 {
-				return true, nil
+			if valid != nil {
+				s.list = vec.IndexesAndBitmap(s.list, valid)
 			}
+			w.cands = append(w.cands[:0], s.list...)
+			w.wordsByText++
+			if err := w.testCandidates(p, ref, false); err != nil {
+				return false, err
+			}
+			s.list = append(s.list[:0], w.cands...)
+
+			return true, nil
 		}
 	}
 	c, err := w.column(p.path, vec.KindString)
 	if err != nil {
 		return false, err
 	}
+	w.wordsByText++
 	out := s.list[:0]
 	if c != nil {
 		for _, i := range s.list {
@@ -708,8 +899,45 @@ func (w *worker) evalOr(p *pred, depth int) (verdict, error) {
 	}
 	acc, next := &w.sels[depth], &w.sels[depth+1]
 	have := false
-	for _, a := range p.args {
-		if w.decide(a) == none {
+	// done marks the arguments evaluated with their group of words.
+	var done uint64
+	add := func(v verdict) {
+		switch {
+		case v == none:
+		case !have:
+			*acc, *next = *next, *acc
+			have = true
+		default:
+			w.unite(acc, next)
+		}
+	}
+	for g := range p.words {
+		first, ok := w.passFirst(p, &p.words[g])
+		if !ok {
+			continue
+		}
+		// The first word, searched alone, tells whether the words are
+		// frequent in the block: one pass pays only for those.
+		done |= 1 << first
+		v, err := w.eval(p.args[first], depth+1)
+		if err != nil || v == all {
+			return v, err
+		}
+		dense := v == some && w.count(next) > w.rows/8
+		add(v)
+		if !dense {
+			continue
+		}
+		for _, i := range p.words[g].args {
+			done |= 1 << i
+		}
+		if v, err = w.evalWords(&p.words[g], depth+1); err != nil || v == all {
+			return v, err
+		}
+		add(v)
+	}
+	for i, a := range p.args {
+		if done&(1<<i) != 0 || w.decide(a) == none {
 			continue
 		}
 		v, err := w.eval(a, depth+1)
@@ -718,20 +946,119 @@ func (w *worker) evalOr(p *pred, depth int) (verdict, error) {
 			return none, err
 		case v == all:
 			return all, nil
-		case v == none:
-			continue
-		case !have:
-			*acc, *next = *next, *acc
-			have = true
-		default:
-			w.unite(acc, next)
 		}
+		add(v)
 	}
 	if !have {
 		return none, nil
 	}
 
 	return some, nil
+}
+
+// count returns the number of rows s selects.
+func (w *worker) count(s *selection) int {
+	if s.listed {
+		return len(s.list)
+	}
+
+	return vec.MaskCount(s.mask)
+}
+
+// passFirst returns the first argument of g that the open block may match
+// and does not list, when the block may search the words of g in one pass:
+// when at least minPass of the words it does not list may be in it, by its
+// token filters, and its column is a block's own. The pass then takes the
+// listed words too, as the text it reads holds them.
+func (w *worker) passFirst(p *pred, g *wordPass) (int, bool) {
+	if w.shared != nil {
+		return 0, false
+	}
+	if d, _ := w.dictionary(g.path); d != nil {
+		return 0, false
+	}
+	live, first := 0, -1
+	for _, i := range g.args {
+		if w.decide(p.args[i]) == none {
+			continue
+		}
+		// A listed word costs less from its list than in a pass of its own.
+		if listed, err := w.isListed(p.args[i]); listed || err != nil {
+			if err != nil {
+				w.fault = err
+			}
+
+			continue
+		}
+		if live++; first < 0 {
+			first = i
+		}
+	}
+
+	return first, live >= minPass
+}
+
+// evalWords selects the rows whose string at the path of g holds one of
+// its words.
+func (w *worker) evalWords(g *wordPass, depth int) (verdict, error) {
+	c, err := w.column(g.path, vec.KindString)
+	if err != nil || c == nil {
+		return none, err
+	}
+	w.wordsByText += int64(len(g.args))
+	switch c.Layout {
+	case vec.Const:
+		if g.words.Holds(c.DictValue(0), ^uint64(0)) == 0 {
+			return none, nil
+		}
+
+		return w.present(c, depth), nil
+	case vec.Dict:
+		n := c.DictLen()
+		w.idx = g.words.AppendHolders(w.idx[:0], c.Offsets[:n+1], c.Data)
+
+		return w.entryRows(c, n, w.idx, depth), nil
+	}
+	s := &w.sels[depth]
+	s.list = g.words.AppendHolders(s.list[:0], c.Offsets[:c.Rows+1], c.Data)
+	if c.Valid != nil {
+		s.list = vec.IndexesAndBitmap(s.list, c.Valid)
+	}
+	if len(s.list) == 0 {
+		return none, nil
+	}
+	s.listed = true
+
+	return some, nil
+}
+
+// entryRows selects the rows of c, a column with a dictionary of n entries,
+// whose code is among the ascending entries.
+func (w *worker) entryRows(c *vec.Column, n int, entries []uint32, depth int) verdict {
+	switch {
+	case len(entries) == 0:
+		return none
+	case len(entries) == n && c.Valid == nil:
+		return all
+	}
+	w.table = sized(w.table, max(n, 256))
+	table := w.table
+	clear(table)
+	for _, code := range entries {
+		table[code] = 0xFF
+	}
+	m := w.mask(depth)
+	if len(c.Codes8) != 0 {
+		vec.MaskLookup8(m, c.Codes8, table)
+	} else {
+		vec.MaskLookup16(m, c.Codes16, table)
+	}
+	// Rows without a value are decoded as code 0.
+	if c.Valid != nil && table[0] != 0 {
+		vec.MaskAndBitmap(m, c.Valid)
+	}
+
+	return some
 }
 
 // unite adds to acc the rows that other selects.
@@ -811,12 +1138,21 @@ func (w *worker) evalStrEq(p *pred, depth int) (verdict, error) {
 }
 
 func (w *worker) evalStr(p *pred, depth int) (verdict, error) {
+	if v, ok, err := w.evalListed(p, depth); ok || err != nil {
+		return v, err
+	}
+	if v, ok, err := w.evalCandidates(p, depth); ok || err != nil {
+		return v, err
+	}
 	if d, ref := w.dictionary(p.path); d != nil {
 		return w.evalCodes(p, d, ref, depth)
 	}
 	c, err := w.column(p.path, vec.KindString)
 	if err != nil || c == nil {
 		return none, err
+	}
+	if p.op == OpMatch {
+		w.wordsByText++
 	}
 	switch c.Layout {
 	case vec.Const:

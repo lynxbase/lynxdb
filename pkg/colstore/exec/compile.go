@@ -3,6 +3,7 @@ package exec
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"slices"
 	"sort"
@@ -27,7 +28,13 @@ const kindSlots = 6
 type query struct {
 	paths   []string
 	pathIdx map[string]int
-	filter  *pred
+	// values and words mark, by path, the paths whose values the plan reads
+	// and those whose words the filter looks up in an index: whole words,
+	// which the lists answer, and the tokens of phrases and other matches,
+	// whose lists narrow the values to test. A block asks for what it reads
+	// of them as it opens.
+	values, words []bool
+	filter        *pred
 	// filtered is the number of paths, first among paths, that the filter
 	// reads.
 	filtered int
@@ -64,6 +71,8 @@ type query struct {
 	under []string
 	order []orderSpec
 	limit int
+	// probes counts the filter nodes with a probe of the token filters.
+	probes int
 	// depth bounds the nesting of the filter and of scalar expressions, and
 	// slots counts the computed nodes of the scalar expressions.
 	depth int
@@ -165,7 +174,7 @@ func compile(snap *colstore.Snapshot, plan Node) (*query, error) {
 		q.filter, q.filtered = p, len(q.paths)
 		q.opts = pushdown(snap, scan.Filter)
 		// A filter with a long name costs more to look up than it saves.
-		if name, ok := condition(nil, scan.Filter); ok && len(name) <= 4096 {
+		if name, ok := condition(nil, scan.Filter); ok && len(name) <= maxCondition {
 			q.opts.Condition = string(name)
 		}
 	}
@@ -330,12 +339,32 @@ func (q *query) lateRows(snap *colstore.Snapshot, prj *Project) {
 	q.places, q.rest = true, true
 }
 
+// path returns the number of the path name, which the plan reads the
+// values of.
 func (q *query) path(name string) int {
+	i := q.pathAt(name)
+	q.values[i] = true
+
+	return i
+}
+
+// wordPath returns the number of the path name, whose words the filter
+// looks up in an index.
+func (q *query) wordPath(name string) int {
+	i := q.pathAt(name)
+	q.words[i] = true
+
+	return i
+}
+
+// pathAt returns the number of the path name among the paths of the plan.
+func (q *query) pathAt(name string) int {
 	if i, ok := q.pathIdx[name]; ok {
 		return i
 	}
 	i := len(q.paths)
 	q.paths = append(q.paths, name)
+	q.values, q.words = append(q.values, false), append(q.words, false)
 	q.pathIdx[name] = i
 
 	return i
@@ -351,6 +380,9 @@ func (q *query) deeper(depth int) {
 func (q *query) scanExpr(e *Expr, depth int) (*sexpr, error) {
 	if e == nil {
 		return nil, unsupported("missing expression")
+	}
+	if e.Op == OpIn {
+		e = inCall(e)
 	}
 	q.deeper(depth)
 	switch e.Op {
@@ -463,13 +495,19 @@ type pred struct {
 	lit  Value
 	pat  tokenfilter.Pattern
 	// tokens holds the hashes of the tokens that a string matching the
-	// pattern has; numbered is set when the pattern is a word
-	// of digits, which the numbers of a row match as well, and number is
-	// what it spells.
-	tokens   []uint64
-	number   int64
-	numbered bool
-	args     []*pred
+	// pattern has, and tokenWords their words, the bytes that an index of
+	// words keys them by; numbered is set when the pattern is a word of
+	// digits, which the numbers of a row match as well, and number is what
+	// it spells.
+	tokens     []uint64
+	tokenWords [][]byte
+	number     int64
+	numbered   bool
+	// word, when exact is set, is the one word that a string holds exactly
+	// when it matches, a whole word: lists of its rows answer it.
+	word  []byte
+	exact bool
+	args  []*pred
 	// onInt and onFloat say which numeric columns a predNum reads; lo, hi
 	// and ne state the comparison for integers, and none that no integer
 	// satisfies it.
@@ -482,6 +520,87 @@ type pred struct {
 	kinds uint8
 	// cost orders the arguments of an And, cheapest first.
 	cost int
+	// set holds the strings of a predStr for OpIn.
+	set map[string]struct{}
+	// words holds, for a predOr, its arguments that search one column for an
+	// ASCII word, by column, for a block to search in one pass.
+	words []wordPass
+	// within makes a predNot the complement of its argument within the rows
+	// that hold a string at path, as a field search under NOT is.
+	within bool
+	// probe, when not zero, numbers a text match whose tokens the token
+	// filters of an opened block can rule out. An equality goes without:
+	// its column's dictionary answers it for less than the filter pages
+	// cost to read.
+	probe int
+}
+
+// longestToken returns the length of the longest token that a text match
+// requires, or 0 for another node.
+func longestToken(p *pred) int {
+	if p.kind != predStr || p.op != OpMatch {
+		return 0
+	}
+
+	return p.pat.LongestToken()
+}
+
+// minPass is the fewest words of one column that an Or may search in one
+// pass rather than a pass per word, which it does in a block where the
+// first word is in more than one row in eight. A pass per word runs at about
+// 6 GB/s for a word in no value and 4 GB/s for one in many, one pass for all
+// at about 2 GB/s (BenchmarkWords, log-like values of 80 bytes). On Hacker
+// News comments, 8 frequent words took 13.7 ms in one pass against 59.3 ms,
+// and 3 words of 0.1 to 1% of rows 25.2 ms against 15.3 ms.
+const minPass = 4
+
+// wordPass is the arguments of an Or that search the string column at
+// path for an ASCII word each, and the matcher of their words.
+type wordPass struct {
+	path  int
+	args  []int
+	words *tokenfilter.Words
+}
+
+// wordGroups returns the groups of at least minPass arguments of an Or that
+// search one column for ASCII words.
+func wordGroups(args []*pred) []wordPass {
+	var groups []wordPass
+	var words [][]string
+	for i, a := range args {
+		if a.kind != predStr || a.op != OpMatch {
+			continue
+		}
+		w, ok := a.pat.ASCIIWord()
+		if !ok {
+			continue
+		}
+		g := slices.IndexFunc(groups, func(g wordPass) bool { return g.path == a.path && len(g.args) < tokenfilter.MaxWords })
+		if g < 0 {
+			g = len(groups)
+			groups = append(groups, wordPass{path: a.path})
+			words = append(words, nil)
+		}
+		groups[g].args = append(groups[g].args, i)
+		words[g] = append(words[g], w)
+	}
+	out := groups[:0]
+	for g := range groups {
+		if len(groups[g].args) >= minPass {
+			groups[g].words = tokenfilter.NewWords(words[g])
+			out = append(out, groups[g])
+		}
+	}
+
+	return out
+}
+
+// newProbe numbers a filter node whose tokens an opened block's token
+// filters can rule out.
+func (q *query) newProbe() int {
+	q.probes++
+
+	return q.probes
 }
 
 // presence returns the filter node for Exists, IsNull or IsMissing of a
@@ -526,7 +645,17 @@ func (q *query) pred(e *Expr, depth int) (*pred, error) {
 		}
 		if kind == predAnd {
 			p.args = mergeRanges(p.args)
-			sort.SliceStable(p.args, func(i, j int) bool { return p.args[i].cost < p.args[j].cost })
+			sort.SliceStable(p.args, func(i, j int) bool {
+				if p.args[i].cost != p.args[j].cost {
+					return p.args[i].cost < p.args[j].cost
+				}
+				// Of two words, the longer is rarer as a rule: a block
+				// searched for it first leaves fewer rows to search for the
+				// other.
+				return longestToken(p.args[i]) > longestToken(p.args[j])
+			})
+		} else if len(p.args) <= 64 {
+			p.words = wordGroups(p.args)
 		}
 
 		return p, nil
@@ -552,10 +681,46 @@ func (q *query) pred(e *Expr, depth int) (*pred, error) {
 			return &pred{kind: predConst}, nil
 		}
 
-		return &pred{kind: predStr, op: OpMatch, path: q.path(col.Path), pat: e.Pattern, tokens: e.Pattern.Tokens(nil), cost: 16}, nil
+		p := &pred{kind: predStr, op: OpMatch, pat: e.Pattern, tokens: e.Pattern.Tokens(nil),
+			tokenWords: e.Pattern.AppendTokenWords(nil), cost: 16}
+		if len(p.tokens) != 0 {
+			p.probe = q.newProbe()
+			p.word, p.exact = e.Pattern.AppendWord(nil)
+		}
+		// A whole word is looked up in the lists; another match with
+		// tokens, as a phrase, narrows the values to test by their lists.
+		switch {
+		case p.exact:
+			p.path = q.wordPath(col.Path)
+		case len(p.tokens) != 0:
+			p.path = q.path(col.Path)
+			q.wordPath(col.Path)
+		default:
+			p.path = q.path(col.Path)
+		}
+
+		return p, nil
+	case OpIn:
+		if len(e.Args) != 1 || e.Args[0] == nil || e.Args[0].Op != OpColumn {
+			return nil, unsupported("a list holds a column")
+		}
+		col := e.Args[0]
+		if (col.Kind != vec.KindString && col.Kind != KindAny) || len(e.Set) == 0 {
+			return &pred{kind: predConst}, nil
+		}
+
+		return &pred{kind: predStr, op: OpIn, path: q.path(col.Path), set: e.Set, cost: 2}, nil
 	case OpEq, OpNe, OpLt, OpLe, OpGt, OpGe:
 		if len(e.Args) != 2 || e.Args[0] == nil || e.Args[1] == nil {
 			return nil, unsupported("a comparison takes two arguments")
+		}
+		if m := falseMatch(e); m != nil {
+			arg, err := q.pred(m, depth)
+			if err != nil {
+				return nil, err
+			}
+
+			return &pred{kind: predNot, within: true, path: arg.path, args: []*pred{arg}, cost: arg.cost}, nil
 		}
 
 		return q.comparison(e.Op, e.Args[0], e.Args[1], depth)
@@ -574,6 +739,10 @@ func (q *query) pred(e *Expr, depth int) (*pred, error) {
 	case OpMatchAny:
 		p := &pred{kind: predAny, pat: e.Pattern, tokens: e.Pattern.Tokens(nil), cost: 64}
 		p.number, p.numbered = e.Pattern.Number()
+		p.word, p.exact = e.Pattern.AppendWord(nil)
+		if len(p.tokens) != 0 && !p.numbered {
+			p.probe = q.newProbe()
+		}
 
 		return p, nil
 	case OpIsNull, OpIsMissing:
@@ -588,6 +757,27 @@ func (q *query) pred(e *Expr, depth int) (*pred, error) {
 	}
 
 	return q.predExpr(e, depth)
+}
+
+// falseMatch returns the match of a string column that e, an equality of
+// it with false, asks to be false, or nil. A match gives no value where the
+// column holds no string, so the equality holds where the column holds a
+// string without the pattern, which is how a field search reads under NOT.
+func falseMatch(e *Expr) *Expr {
+	if e.Op != OpEq {
+		return nil
+	}
+	m, lit := e.Args[0], e.Args[1]
+	if m.Op == OpLiteral {
+		m, lit = lit, m
+	}
+	if m.Op != OpMatch || lit.Op != OpLiteral || lit.Value.Kind != vec.KindBool || lit.Value.Bool ||
+		len(m.Args) != 1 || m.Args[0] == nil || m.Args[0].Op != OpColumn ||
+		(m.Args[0].Kind != vec.KindString && m.Args[0].Kind != KindAny) {
+		return nil
+	}
+
+	return m
 }
 
 // predExpr returns the filter node that is true where the scalar expression
@@ -890,6 +1080,90 @@ func conjunctTokens(c *Expr, dst []colstore.ColumnTokens) []colstore.ColumnToken
 	return append(dst, set)
 }
 
+// maxTestLeaves bounds the token sets of one alternative test that a scan
+// probes per block. A probe takes 21 ns with its filter page in memory
+// (BenchmarkMayContainToken, Apple M4 Pro), so 256 of them take 5 us, about
+// a twentieth of what decoding one column of a block of 16,384 rows takes,
+// even where only the last set admits the block. A longer list, as a
+// subsearch gives up to 1,024 values, reads every block.
+const maxTestLeaves = 256
+
+// tokenTest returns the test of the token filters that every block holding
+// a row for which e is true passes, and whether e has one. An And needs its
+// arguments that have a test, an Or needs one of its arguments and has no
+// test when one of them has none, and a leaf is what conjunctTokens finds.
+// Anything else, negations, regular expressions without a literal,
+// prefixes and numbers among them, passes every block.
+func tokenTest(e *Expr) (colstore.TokenTest, bool) {
+	if e == nil {
+		return colstore.TokenTest{}, false
+	}
+	switch e.Op {
+	case OpAnd, OpOr:
+		t := colstore.TokenTest{Or: e.Op == OpOr}
+		for _, a := range e.Args {
+			at, ok := tokenTest(a)
+			switch {
+			case !ok && t.Or:
+				return colstore.TokenTest{}, false
+			case !ok:
+				continue
+			case len(at.Args) != 0 && at.Or == t.Or:
+				// An Or of Ors, or an And of Ands, is one test.
+				t.Args = append(t.Args, at.Args...)
+			default:
+				t.Args = append(t.Args, at)
+			}
+		}
+		switch len(t.Args) {
+		case 0:
+			return colstore.TokenTest{}, false
+		case 1:
+			return t.Args[0], true
+		}
+
+		return t, true
+	}
+	if path, values, ok := inList(e); ok {
+		// A string of the list holds its tokens.
+		t := colstore.TokenTest{Or: true}
+		for _, v := range values {
+			hashes := tokenfilter.AppendHashesLongestFirst(nil, v)
+			if len(hashes) == 0 {
+				return colstore.TokenTest{}, false
+			}
+			t.Args = append(t.Args, colstore.TokenTest{Set: colstore.ColumnTokens{Path: path, Hashes: hashes, Value: v}})
+		}
+		if len(t.Args) == 1 {
+			return t.Args[0], true
+		}
+
+		return t, true
+	}
+	sets := conjunctTokens(e, nil)
+	if len(sets) == 0 {
+		return colstore.TokenTest{}, false
+	}
+
+	return colstore.TokenTest{Set: sets[0]}, true
+}
+
+// inList returns the path and the strings, ascending, of an OpIn of a
+// string column of at most maxTestLeaves strings, which a scan can look up
+// in token filters or a sort key; a longer list costs more to look up than
+// reading the blocks.
+func inList(e *Expr) (path string, values [][]byte, ok bool) {
+	if e.Op != OpIn || len(e.Args) != 1 || e.Args[0] == nil || e.Args[0].Op != OpColumn ||
+		(e.Args[0].Kind != vec.KindString && e.Args[0].Kind != KindAny) || len(e.Set) == 0 || len(e.Set) > maxTestLeaves {
+		return "", nil, false
+	}
+	for _, v := range slices.Sorted(maps.Keys(e.Set)) {
+		values = append(values, []byte(v))
+	}
+
+	return e.Args[0].Path, values, true
+}
+
 // timeBound returns the row times that a comparison with a time allows.
 func timeBound(op Op, t int64) (lo, hi int64) {
 	var p pred
@@ -927,7 +1201,8 @@ func timeRange(filter *Expr) (minT, maxT int64, only bool) {
 // string equalities on the leading sort key paths of the snapshot's ordered
 // parts, and a list of strings on the path after them, become a key filter,
 // string equalities and text matches contribute the tokens a column of a
-// block must hold, and comparisons of the row time bound it.
+// block must hold, alternatives a test of the token filters that one of
+// them must pass, and comparisons of the row time bound it.
 func pushdown(snap *colstore.Snapshot, filter *Expr) colstore.ScanOptions {
 	var opts colstore.ScanOptions
 	minT, maxT := int64(math.MinInt64), int64(math.MaxInt64)
@@ -935,6 +1210,11 @@ func pushdown(snap *colstore.Snapshot, filter *Expr) colstore.ScanOptions {
 	lists := map[string][][]byte{}
 	for _, c := range conjuncts(filter, nil) {
 		opts.ColumnTokens = conjunctTokens(c, opts.ColumnTokens)
+		if c.Op == OpOr || c.Op == OpIn {
+			if t, ok := tokenTest(c); ok && t.Leaves() <= maxTestLeaves {
+				opts.Either = append(opts.Either, t)
+			}
+		}
 		if path, values, ok := stringList(c); ok {
 			if _, dup := lists[path]; !dup {
 				lists[path] = values
@@ -1008,6 +1288,9 @@ func pushdown(snap *colstore.Snapshot, filter *Expr) colstore.ScanOptions {
 // where the string at the path is one of them: string equalities on one
 // column joined by or, as a list of values becomes.
 func stringList(c *Expr) (path string, values [][]byte, ok bool) {
+	if c != nil && c.Op == OpIn {
+		return inList(c)
+	}
 	if c == nil || c.Op != OpOr {
 		return "", nil, false
 	}

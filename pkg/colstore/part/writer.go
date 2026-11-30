@@ -29,6 +29,9 @@ type Options struct {
 	Codec Codec
 	// NoTokenFilter leaves blocks without a token filter.
 	NoTokenFilter bool
+	// NoWordIndex leaves the large text columns of blocks without lists of
+	// their words; their token filters stay.
+	NoWordIndex bool
 	// NoPacking leaves identifier-like strings to the general codec
 	// instead of storing them at a few bits per character.
 	NoPacking bool
@@ -50,6 +53,10 @@ type Options struct {
 	// has none, and a merge turns the codes of the parts it reads back into
 	// strings.
 	Dictionary bool
+	// Skips holds, for the writers of one store, the columns that one of
+	// them found not worth sharing, which the parts they write next leave
+	// alone (ShareSkips); nil keeps no such memory from part to part.
+	Skips *ShareSkips
 	// NoWords names the paths whose strings the token filters leave out.
 	// Free-text search does not look at them, and a search of one of them
 	// by its path reads its values in every block, which the filters do
@@ -94,6 +101,8 @@ type Writer struct {
 	times []int64
 	// copied counts the blocks taken over from other parts as stored.
 	copied int
+	// listed counts the blocks whose lists of words the writer built.
+	listed int
 	// groups holds the offset, length and stripe count of every filter
 	// group written.
 	groups []byte
@@ -119,6 +128,12 @@ type Writer struct {
 	// columnBytes is the encoded size from which a column of a block gets
 	// a filter of its own.
 	columnBytes int
+	// pagedFrom is the raw size from which a column's text goes to pages;
+	// tests that weigh other parts of the format raise it. pageBytes is
+	// the least raw size of a page, which tests lower to see many pages.
+	pagedFrom, pageBytes int
+	// blockRows is the number of rows of the block being written.
+	blockRows int
 	// verified marks the filter pages of group verifiedGroup, a group of
 	// a part being merged, that copyBlock has checked.
 	verified      vec.Bitmap
@@ -132,10 +147,7 @@ type Writer struct {
 	plans   map[string]*sharedPlan
 	planned int
 	dry     bool
-	// shareSkip counts, by path, the parts that the writer writes before it
-	// thinks of sharing the column again; shareSeen and shareRuns serve
-	// Share.
-	shareSkip map[string]uint8
+	// shareSeen and shareRuns serve Share.
 	shareSeen map[string]struct{}
 	shareRuns []valueRun
 	// tried holds, by path, the values of a column that a merge found not
@@ -168,6 +180,11 @@ type trial struct {
 	timedLeft uint8
 	untimed   bool
 	flatSize  uint16
+	// entriesLeft counts the blocks until the dictionary entries that pack
+	// are compared again with the general codec, and general tells that
+	// the general codec took them at the last comparison.
+	entriesLeft uint8
+	general     bool
 }
 
 // The ways the values of a flat column are encoded.
@@ -189,17 +206,29 @@ const (
 	// wideDictShare bounds what a dictionary of identifiers may cost over
 	// the general codec: one part in this many of its size.
 	wideDictShare = 16
+	// generalShare is the share of the packed size of dictionary entries,
+	// one part in this many, that the general codec must save to take them:
+	// packing reads a value without the others and finds one by its codes,
+	// but it cannot see bytes that repeat across entries, as time-based
+	// UUIDs repeat their node and clock. On 10m OTel log events the general
+	// codec took the UUIDs of one column in 1.78 MB where packing took
+	// 3.00 MB, and random trace ids, which pack to its size, stay packed.
+	generalShare = 8
 )
 
 // writerBuffers holds what a writer reuses from block to block.
 type writerBuffers struct {
-	wordRows  wordRowBuilder
 	block     []byte
 	stats     []byte
 	ents      []dirEntry
 	e         encodeScratch
 	ints      []int64
 	dictBytes []byte // the integer codec owns e.tmp
+	// valuesPaged and entriesPaged record whether the values of the flat
+	// column and the entries of the dictionary written last went to pages.
+	valuesPaged, entriesPaged bool
+	// ix gathers the indexes of the block's large text columns.
+	ix indexBuffers
 	// counted is set when the dictionary last written holds the rows of
 	// its entries, which dictRows then holds too; dictEnd is where its codes
 	// begin in the block.
@@ -243,6 +272,12 @@ type writerBuffers struct {
 	recoded    []recodedChunk
 	dictw      dictWriter
 	dictFooter []byte
+	// presenceOf holds, by column of the batch being written, the group of
+	// the sparse columns of the block that hold values in the same rows,
+	// or -1; presenceGroups and presenceKeys serve sharePresence.
+	presenceOf     []int32
+	presenceGroups []presenceGroup
+	presenceKeys   map[presenceKey]int32
 }
 
 // ownedTokens names a column that gets a filter of its own and the end of
@@ -258,14 +293,25 @@ type ownedTokens struct {
 const maxWriterBytes = 64 << 20
 
 var writerPool = mem.Pool[writerBuffers]{Reset: func(b *writerBuffers) bool {
-	// Directory entries alias the values of the last batch.
+	// Directory entries, the indexed columns and the last timed column
+	// alias the values of the last batch; the columns keep their rows of
+	// entries for the next one.
 	clear(b.ents[:cap(b.ents)])
+	cols := b.ix.cols[:cap(b.ix.cols)]
+	for i := range cols {
+		cols[i].col = nil
+	}
+	b.timedBuf.values = nil
 
 	clear(b.own[:cap(b.own)])
+	clear(b.presenceGroups[:cap(b.presenceGroups)])
 	b.dictw.w, b.dictw.l = nil, nil
 
-	return cap(b.block)+cap(b.e.tmp)+cap(b.e.zbuf)+cap(b.dictBytes)+cap(b.filterData)+cap(b.pages)+8*cap(b.tokenKeys)+
-		cap(b.dictw.pending)+cap(b.dictw.otherData)+b.wordRows.retained() <= maxWriterBytes
+	e := &b.e
+	return cap(b.block)+cap(e.tmp)+cap(e.zbuf)+cap(e.pages)+cap(e.pageTable)+cap(e.plane)+
+		8*(cap(e.pageSizes)+cap(e.cuts)+cap(e.scaled)+cap(e.dists))+
+		cap(b.dictBytes)+cap(b.filterData)+cap(b.pages)+8*cap(b.tokenKeys)+cap(b.dictw.pending)+cap(b.dictw.otherData)+
+		b.ix.held() <= maxWriterBytes
 }}
 
 // errClosed reports a write to a writer after Close.
@@ -285,10 +331,16 @@ type dirEntry struct {
 	// dictEnd is where the codes begin in the block being built.
 	head, headCRC uint32
 	dictEnd       int
-	minI          int64
-	maxI          int64
-	minF          float64
-	maxF          float64
+	// front and frontCRC are, for a column whose text is paged, the bytes of
+	// its chunk before the pages and their checksum, which reads of some of
+	// the pages, or of the codes alone, check in place of the whole chunk.
+	front, frontCRC uint32
+	// index is the bytes of the index of words that ends the chunk.
+	index uint32
+	minI  int64
+	maxI  int64
+	minF  float64
+	maxF  float64
 	// constVal aliases batch memory, which outlives the block being built.
 	constVal  []byte
 	constBits uint64
@@ -297,10 +349,7 @@ type dirEntry struct {
 // NewWriter starts a part on w.
 func NewWriter(w io.Writer, opts Options) *Writer {
 	pw := &Writer{ids: make(map[string]uint32, 64)}
-	pw.addStr = func(s []byte) {
-		pw.hashes = tokenfilter.AppendHashes(pw.hashes[:0], s)
-		pw.column.Add(pw.hashes)
-	}
+	pw.addStr = pw.hashTokens
 	pw.Reset(w, opts)
 
 	return pw
@@ -311,11 +360,12 @@ func (w *Writer) Reset(out io.Writer, opts Options) {
 	if w.writerBuffers == nil {
 		w.writerBuffers = writerPool.Get()
 	}
-	w.w, w.opts, w.off, w.err, w.copied = out, opts, 0, nil, 0
+	w.w, w.opts, w.off, w.err, w.copied, w.listed = out, opts, 0, nil, 0, 0
 	w.dropPlans()
 	w.dry = false
 	clear(w.tried)
 	clear(w.trials)
+	w.ix.scales = w.ix.scales[:0]
 	w.paths, w.noWords = w.paths[:0], w.noWords[:0]
 	clear(w.ids)
 	w.index, w.dirs, w.keys, w.lastKey, w.keyStats = w.index[:0], w.dirs[:0], w.keys[:0], w.lastKey[:0], w.keyStats[:0]
@@ -326,7 +376,7 @@ func (w *Writer) Reset(out io.Writer, opts Options) {
 	w.groups, w.filters, w.filterData = w.groups[:0], w.filters[:0], w.filterData[:0]
 	w.groupFilters, w.grouped, w.stripe, w.verifiedGroup = 0, 0, 0, nil
 	w.groupBlocks, w.groupBytes, w.stripes, w.fixedStripes = filterGroupBlocks, filterGroupBytes, 0, 0
-	w.columnBytes = filterColumnBytes
+	w.columnBytes, w.pagedFrom, w.pageBytes = filterColumnBytes, pagedFrom, pageBytes
 	w.blobs.codec, w.blobs.level = CodecZstd, opts.Level
 	w.values.codec, w.values.level = opts.Codec, opts.Level
 	w.pathID(TimePath)
@@ -376,6 +426,8 @@ func (w *Writer) WriteBatch(b *shred.Batch) error {
 		return w.err
 	}
 	rows := b.Rows
+	w.blockRows = rows
+	w.resetIndexes()
 	w.block = w.block[:0]
 	w.ents = w.ents[:0]
 	w.tokens.Reset()
@@ -383,17 +435,22 @@ func (w *Writer) WriteBatch(b *shred.Batch) error {
 	w.timedRefs = w.timedRefs[:0]
 
 	minT, maxT := vec.MinMaxInt64(b.Times)
+	cols := b.Columns()
+	w.sharePresence(cols, rows)
 	ent := dirEntry{pathID: 0, kind: vec.KindInt, count: rows}
+	start := len(w.block)
 	w.encodeInts(&ent, b.Times)
-	w.finish(&ent, 0)
+	w.finish(&ent, start)
 	w.times = b.Times
 	w.findAnchors(w.ownColumns(b), b.Times)
-	for _, c := range b.Columns() {
+	for i, c := range cols {
 		if c.Count == 0 {
 			continue
 		}
-		w.encodeColumn(c, rows)
+		w.encodeColumn(c, rows, w.presenceOf[i])
 	}
+	// The budget of the indexes is a share of the whole block.
+	w.buildIndexes()
 	// The row times stay ahead of a member at the time path, which lookups
 	// of the path would otherwise find instead.
 	sort.SliceStable(w.ents, func(i, j int) bool {
@@ -458,11 +515,11 @@ func (w *Writer) startFilters(entry []byte, first int) {
 	w.grouped++
 }
 
-// filterColumn gives the column whose tokens w.column holds, encoded in
+// filterColumn gives the column whose tokens columnKeys holds, encoded in
 // encoded bytes, a filter of its own when it is large, and leaves them to the
 // filter of the block's other columns when it is small.
 func (w *Writer) filterColumn(path uint32, kind vec.Kind, encoded int) {
-	keys := w.column.Keys()
+	keys := w.columnKeys()
 	if encoded < w.columnBytes {
 		w.tokens.Add(keys)
 
@@ -819,15 +876,27 @@ func (w *Writer) finish(ent *dirEntry, start int) {
 		ent.head, ent.headCRC = uint32(codes-start), crc32.Checksum(w.block[start:codes], castagnoli)
 	}
 	ent.crc = crc32.Checksum(w.block[codes:], castagnoli)
+	if ent.flags&flagPaged != 0 {
+		front := pagesFront(w.block[start:], ent.enc, ent.flags, ent.count)
+		ent.front, ent.frontCRC = uint32(front), crc32.Checksum(w.block[start:start+front], castagnoli)
+	}
 	w.ents = append(w.ents, *ent)
 }
 
-func (w *Writer) encodeColumn(c *shred.Column, rows int) {
+// encodeColumn appends the chunk of c; shared is its group among the sparse
+// columns of the block, or -1.
+func (w *Writer) encodeColumn(c *shred.Column, rows int, shared int32) {
 	ent := dirEntry{pathID: w.pathID(c.Path), kind: c.Kind, count: c.Count}
 	start := len(w.block)
 	if c.Count != rows {
 		ent.flags |= flagSparse
-		w.appendPresence(c, rows)
+		if g := w.sharedPresence(shared); g != nil {
+			w.e.tmp = binary.AppendUvarint(w.e.tmp[:0], uint64(g.at))
+			w.e.tmp = binary.LittleEndian.AppendUint32(w.e.tmp, g.crc)
+			w.block = w.blobs.appendBlob(append(w.block, presenceShared), w.e.tmp, &w.e.zbuf)
+		} else {
+			w.appendPresence(c, rows)
+		}
 	}
 	w.pathSum(ent.pathID).values += uint64(c.Count)
 	if c.Kind != vec.KindString && c.Kind != vec.KindVariant {
@@ -853,10 +922,18 @@ func (w *Writer) encodeColumn(c *shred.Column, rows int) {
 		w.column.Reset()
 		w.wordless = w.noWords[ent.pathID]
 		size := 0
+		pairs := len(w.ix.pairTokens)
+		w.ix.collecting, w.ix.idKind = w.collects(c), 0
+		w.collectWords()
+		defer func(collected bool) {
+			if collected {
+				w.indexed(c, pairs, max(size, int(w.ents[len(w.ents)-1].length)))
+			}
+		}(w.ix.collecting)
 		if sp := w.sharedPlan(c.Path); sp == nil || c.Kind != vec.KindString || !w.encodeShared(&ent, c, sp) {
 			w.encodeBytes(&ent, c)
-			if ent.enc == encFlat && w.wordRows.used > 0 {
-				w.block = w.wordRows.appendTo(w.block, start, &ent)
+			if ent.enc == encFlat && w.valuesPaged || ent.enc == encDict && w.entriesPaged {
+				ent.flags |= flagPaged
 			}
 		} else {
 			// A false answer of the filter costs the strings of the
@@ -868,7 +945,7 @@ func (w *Writer) encodeColumn(c *shred.Column, rows int) {
 		if !w.opts.NoTokenFilter && !w.wordless {
 			w.filterColumn(ent.pathID, c.Kind, max(size, len(w.block)-start))
 		}
-		w.wordless = false
+		w.wordless, w.ix.collecting = false, false
 	}
 	w.finish(&ent, start)
 }
@@ -904,6 +981,99 @@ func (w *Writer) appendPresence(c *shred.Column, rows int) {
 		w.block = append(w.block, presenceBitmap)
 	}
 	w.block = w.blobs.appendBlob(w.block, w.e.tmp, &w.e.zbuf)
+}
+
+// presenceKey tells apart most sparse columns of a block whose rows differ:
+// the number of their values and three of their rows.
+type presenceKey struct {
+	count, first, middle, last int
+}
+
+// presenceGroup is the sparse columns of a block that hold values in the
+// same rows, n of them, the first being col; their presence section lies at
+// at in the block when they share it, with checksum crc, and next is the
+// group of the same key after this one, or -1.
+type presenceGroup struct {
+	col     *shred.Column
+	n       int
+	at, crc uint32
+	shared  bool
+	next    int32
+}
+
+// sharePresence groups the sparse columns of cols that hold values in the
+// same rows, and starts the block with the presence section of every group
+// whose columns take fewer bytes sharing it than each holding a copy; all
+// attributes of one source of events tend to come and go together.
+func (w *Writer) sharePresence(cols []*shred.Column, rows int) {
+	if w.presenceKeys == nil {
+		w.presenceKeys = make(map[presenceKey]int32)
+	}
+	clear(w.presenceKeys)
+	groups := w.presenceGroups[:0]
+	w.presenceOf = w.presenceOf[:0]
+	for _, c := range cols {
+		g := int32(-1)
+		if c.Count > 0 && c.Count < rows {
+			key := presenceKey{c.Count, c.Row(0), c.Row(c.Count / 2), c.Row(c.Count - 1)}
+			first, seen := w.presenceKeys[key]
+			if !seen {
+				first = -1
+			}
+			for g = first; g >= 0 && !samePresence(groups[g].col, c); g = groups[g].next {
+			}
+			if g < 0 {
+				g = int32(len(groups))
+				groups = append(groups, presenceGroup{col: c, next: first})
+				w.presenceKeys[key] = g
+			}
+			groups[g].n++
+		}
+		w.presenceOf = append(w.presenceOf, g)
+	}
+	for i := range groups {
+		g := &groups[i]
+		if g.n < 2 {
+			continue
+		}
+		at := len(w.block)
+		w.appendPresence(g.col, rows)
+		// A column that shares the section holds its mode, a blob head, the
+		// offset and the checksum.
+		size, ref := len(w.block)-at, 2+uvarintLen(uint64(at))+4
+		if size+g.n*ref >= g.n*size {
+			w.block = w.block[:at]
+
+			continue
+		}
+		g.at, g.crc, g.shared = uint32(at), crc32.Checksum(w.block[at:], castagnoli), true
+	}
+	w.presenceGroups = groups
+}
+
+// sharedPresence returns the group g when its columns share their presence
+// section, and nil otherwise.
+func (w *Writer) sharedPresence(g int32) *presenceGroup {
+	if g < 0 || !w.presenceGroups[g].shared {
+		return nil
+	}
+
+	return &w.presenceGroups[g]
+}
+
+// samePresence reports whether a and b, which hold as many values, hold
+// them in the same rows.
+func samePresence(a, b *shred.Column) bool {
+	if a.Sparse && b.Sparse {
+		return slices.Equal(a.RowIDs[:a.Count], b.RowIDs[:b.Count])
+	}
+	for i := 0; i < a.Count; i++ {
+		if a.Row(i) != b.Row(i) {
+			return false
+		}
+	}
+
+	return true
 }
 
 func (w *Writer) encodeBools(ent *dirEntry, vals []uint8) {
@@ -1004,15 +1174,14 @@ func (w *Writer) tokenize(kind vec.Kind, val []byte) {
 	}
 	if kind == vec.KindVariant {
 		variant.ForEachString(val, w.addStr)
-
-		return
+	} else {
+		w.hashTokens(val)
 	}
-	w.hashes = tokenfilter.AppendHashes(w.hashes[:0], val)
-	w.column.Add(w.hashes)
+	w.ix.id++
 }
 
 func (w *Writer) encodeBytes(ent *dirEntry, c *shred.Column) {
-	w.wordRows.used = 0
+	w.valuesPaged, w.entriesPaged = false, false
 	distinct, ok := w.dict.build(c, false)
 	if ok && distinct == 1 {
 		ent.enc = encConst
@@ -1032,17 +1201,12 @@ func (w *Writer) encodeBytes(ent *dirEntry, c *shred.Column) {
 
 		return
 	}
-	// Identifiers, strings of one length, pack: as they are when few of
-	// them repeat, and as a dictionary when more do and that costs little
-	// more than the general codec, which reads several times slower.
+	// Identifiers, strings of one length or empty, pack: as they are when
+	// few of them repeat, and as a dictionary when more do and that costs
+	// little more than the general codec, which reads several times slower.
 	stride := 0
 	if w.packs(c.Kind) && c.Count >= minPackedStrings {
-		stride = len(c.Bytes(0))
-		for i := 1; i < c.Count && stride > 0; i++ {
-			if int(c.Ends[i]-c.Ends[i-1]) != stride {
-				stride = 0
-			}
-		}
+		stride = packStride(c)
 	}
 	slot := int(ent.pathID)*kindSlots + int(c.Kind)
 	lone := stride > 0 && w.dict.fewRepeats(c)
@@ -1080,14 +1244,9 @@ func (w *Writer) encodeBytes(ent *dirEntry, c *shred.Column) {
 	}
 	w.sumEach(ent.pathID, c)
 	ent.enc = encFlat
-	if !w.dry && !w.opts.NoTokenFilter && !w.wordless && len(w.opts.SortKey) > 0 && c.Kind == vec.KindString && stride <= 0 && len(c.Data) >= 256<<10 {
-		w.wordRows.sample(c)
-	}
+	w.ix.id, w.ix.idKind = 0, 1
 	for i := 0; i < c.Count; i++ {
 		w.tokenize(c.Kind, c.Bytes(i))
-		if w.wordRows.used != 0 {
-			w.wordRows.add(c.Row(i), w.hashes)
-		}
 	}
 	if !lone {
 		stride = 0
@@ -1159,6 +1318,7 @@ func (w *Writer) appendFlat(slot int, c *shred.Column, stride int) {
 	}
 	w.block = appendInts(w.block, w.ints, &w.blobs, &w.e)
 	data := c.Data[:c.Ends[c.Count-1]]
+	w.valuesPaged = false
 	// Values that repeat are left to the general codec, which finds the
 	// repeats; packing cannot.
 	if stride > 0 {
@@ -1168,7 +1328,26 @@ func (w *Writer) appendFlat(slot int, c *shred.Column, stride int) {
 			return
 		}
 	}
+	w.valuesPaged = w.pagesText(c.Kind, len(data))
 	w.appendValues(slot, data, c.Count)
+}
+
+// pagesText reports whether the text of a column of kind, raw bytes long,
+// goes to pages: that of a large column whose tokens a filter holds.
+func (w *Writer) pagesText(kind vec.Kind, raw int) bool {
+	return (kind == vec.KindString || kind == vec.KindVariant) && raw >= w.pagedFrom &&
+		!w.opts.NoTokenFilter && !w.wordless
+}
+
+// appendText appends data, the values of the lengths in w.ints, as one
+// section, or as a paged section when paged is set.
+func (w *Writer) appendText(bc *blobCodec, dst, data []byte, paged bool) []byte {
+	if !paged {
+		return bc.appendBlob(dst, data, &w.e.zbuf)
+	}
+	w.e.cuts = pageCuts(w.e.cuts[:0], w.ints, w.pageBytes)
+
+	return bc.appendPages(dst, data, w.ints, w.e.cuts, &w.e)
 }
 
 // asDict marks the column of ent as the dictionary that encodeDict wrote.
@@ -1308,6 +1487,7 @@ func (s *pathSum) counts() bool {
 // tokenizeEntries adds the tokens of the entries of the dictionary that
 // the builder holds.
 func (w *Writer) tokenizeEntries(c *shred.Column) {
+	w.ix.id, w.ix.idKind = 0, 2
 	for _, entry := range w.dict.order {
 		w.tokenize(c.Kind, c.Bytes(int(w.dict.first[entry])))
 	}
@@ -1322,27 +1502,30 @@ func (w *Writer) encodeDict(c *shred.Column, distinct int) bool {
 	w.block = binary.AppendUvarint(w.block, uint64(distinct))
 	w.ints = w.ints[:0]
 	w.dictBytes = w.dictBytes[:0]
-	stride := len(c.Bytes(int(d.first[d.order[0]])))
+	stride := 0
 	for _, entry := range d.order {
 		val := c.Bytes(int(d.first[entry]))
-		if len(val) != stride {
-			stride = 0
-		}
+		stride = packedLength(stride, len(val))
 		w.ints = append(w.ints, int64(len(val)))
 		w.dictBytes = append(w.dictBytes, val...)
 	}
 	w.block = appendInts(w.block, w.ints, &w.blobs, &w.e)
-	out, packed := w.block, false
+	out, packed, coded := w.block, false, false
 	if w.packs(c.Kind) {
-		out, packed = w.blobs.appendPackedBlob(w.block, w.dictBytes, stride, &w.e.zbuf)
+		out, packed, coded = w.appendEntries(c, stride)
 	}
+	w.entriesPaged = false
 	if !packed {
 		if distinct > c.Count/2 {
 			w.block = w.block[:mark]
 
 			return false
 		}
-		out = w.blobs.appendBlob(w.block, w.dictBytes, &w.e.zbuf)
+		// Entries that the general codec took on a trial are rewritten in
+		// pages when they are large text.
+		if w.entriesPaged = w.pagesText(c.Kind, len(w.dictBytes)); !coded || w.entriesPaged {
+			out = w.appendText(&w.blobs, w.block, w.dictBytes, w.entriesPaged)
+		}
 	}
 	w.block = out
 	// A dictionary of few entries says how many rows hold each, which
@@ -1383,9 +1566,79 @@ func (w *Writer) encodeDict(c *shred.Column, distinct int) bool {
 	return true
 }
 
+// appendEntries appends the entries of the dictionary being written, of
+// the strings of c, packed when they are stride long or empty and packing
+// them takes more than a few parts in generalShare over the general codec,
+// and reports whether it packed them, and coded when it appended them
+// through the general codec. The forms are compared every trialEvery blocks
+// of the column, and in between the one that won is taken; entries of fewer
+// than trialMinSize bytes pack whenever they can.
+func (w *Writer) appendEntries(c *shred.Column, stride int) (out []byte, packed, coded bool) {
+	if len(w.dictBytes) < trialMinSize {
+		out, packed = w.blobs.appendPackedBlob(w.block, w.dictBytes, stride, &w.e.zbuf)
+
+		return out, packed, false
+	}
+	slot := int(w.pathID(c.Path))*kindSlots + int(c.Kind)
+	for len(w.trials) <= slot {
+		w.trials = append(w.trials, trial{})
+	}
+	tr := &w.trials[slot]
+	if tr.entriesLeft > 0 {
+		tr.entriesLeft--
+		if !tr.general {
+			out, packed = w.blobs.appendPackedBlob(w.block, w.dictBytes, stride, &w.e.zbuf)
+		}
+
+		return out, packed, false
+	}
+	tr.entriesLeft, tr.general = trialEvery, false
+	out, packed = w.blobs.appendPackedBlob(w.block, w.dictBytes, stride, &w.e.zbuf)
+	if !packed {
+		return out, false, false
+	}
+	start, at := len(w.block), len(out)
+	out = w.blobs.appendBlob(out, w.dictBytes, &w.e.zbuf)
+	if general := len(out) - at; general*generalShare > (at-start)*(generalShare-1) {
+		return out[:at], true, false
+	}
+	tr.general = true
+
+	return out[:start+copy(out[start:], out[at:])], false, true
+}
+
 // packs reports whether strings of kind may be stored as packed sections.
 func (w *Writer) packs(kind vec.Kind) bool {
 	return kind == vec.KindString && !w.opts.NoPacking && w.opts.Codec == CodecZstd
+}
+
+// packStride returns the length that every value of c but the empty ones
+// has, which a packed section of the values takes, or 0 when they have
+// several or none has any.
+func packStride(c *shred.Column) int {
+	stride, start := 0, uint32(0)
+	for _, end := range c.Ends[:c.Count] {
+		stride = packedLength(stride, int(end-start))
+		start = end
+	}
+
+	return max(stride, 0)
+}
+
+// packedLength adds a string of n bytes to stride, the length of the
+// strings before it that are not empty: 0 while each was, and -1 once two
+// differ. A packed section leaves the empty strings out, so that one empty
+// value or dictionary entry among identifiers does not send them all to the
+// general codec; the lengths before the section tell which are empty.
+func packedLength(stride, n int) int {
+	switch {
+	case n == 0 || n == stride || stride < 0:
+		return stride
+	case stride == 0:
+		return n
+	}
+
+	return -1
 }
 
 // appendValues appends the count values of the flat column at slot, laid
@@ -1398,7 +1651,7 @@ func (w *Writer) packs(kind vec.Kind) bool {
 func (w *Writer) appendValues(slot int, data []byte, count int) {
 	bc := &w.values
 	if bc.codec != CodecZstd || bc.level != LevelFast || len(data) < trialMinSize {
-		w.block = bc.appendBlob(w.block, data, &w.e.zbuf)
+		w.block = w.appendText(bc, w.block, data, w.valuesPaged)
 
 		return
 	}
@@ -1408,10 +1661,10 @@ func (w *Writer) appendValues(slot int, data []byte, count int) {
 	tr := &w.trials[slot]
 	start := len(w.block)
 	if tr.left == 0 {
-		w.block = bc.appendBlob(w.block, data, &w.e.zbuf)
+		w.block = w.appendText(bc, w.block, data, w.valuesPaged)
 		fast := len(w.block)
 		bc.level = LevelFastest
-		w.block = bc.appendBlob(w.block, data, &w.e.zbuf)
+		w.block = w.appendText(bc, w.block, data, w.valuesPaged)
 		bc.level = LevelFast
 		fastest := len(w.block)
 		tr.left, tr.choice = trialEvery, valuesFast
@@ -1421,7 +1674,7 @@ func (w *Writer) appendValues(slot int, data []byte, count int) {
 		}
 		if slack := w.opts.ValueSlack; slack > 0 && len(data) >= longValue*count {
 			bc.codec = CodecLZ4
-			w.block = bc.appendBlob(w.block, data, &w.e.zbuf)
+			w.block = w.appendText(bc, w.block, data, w.valuesPaged)
 			bc.codec = CodecZstd
 			if lz := len(w.block) - fastest; lz*100 <= (to-from)*(100+slack) {
 				tr.choice, from, to = valuesLZ4, fastest, len(w.block)
@@ -1438,7 +1691,7 @@ func (w *Writer) appendValues(slot int, data []byte, count int) {
 	case valuesLZ4:
 		bc.codec = CodecLZ4
 	}
-	w.block = bc.appendBlob(w.block, data, &w.e.zbuf)
+	w.block = w.appendText(bc, w.block, data, w.valuesPaged)
 	bc.codec, bc.level = CodecZstd, LevelFast
 }
 
@@ -1467,6 +1720,13 @@ func (w *Writer) appendDirectory() {
 		if e.enc == encDict {
 			w.stats = binary.AppendUvarint(w.stats, uint64(e.head))
 			w.stats = binary.LittleEndian.AppendUint32(w.stats, e.headCRC)
+		}
+		if e.flags&flagPaged != 0 {
+			w.stats = binary.AppendUvarint(w.stats, uint64(e.front))
+			w.stats = binary.LittleEndian.AppendUint32(w.stats, e.frontCRC)
+		}
+		if e.flags&flagIndexed != 0 {
+			w.stats = binary.AppendUvarint(w.stats, uint64(e.index))
 		}
 		switch {
 		case e.enc != encConst || e.kind == vec.KindInt:
@@ -1702,10 +1962,11 @@ type dictBuilder struct {
 // earlier one before a column counts as having repeats worth finding.
 const maxRepeats = 32
 
-// fewRepeats reports whether nearly every value of c differs from all
-// values before it. When none of the first eighth of the values repeats, it
-// takes the rest to repeat as little: a column at the limit would show
-// repeats there but for a chance of about e^-(limit/64).
+// fewRepeats reports whether nearly every value of c that is not empty
+// differs from all values before it: a packed section leaves the empty ones
+// out, so they repeat nothing it holds. When none of the first eighth of the
+// values repeats, it takes the rest to repeat as little: a column at the
+// limit would show repeats there but for a chance of about e^-(limit/64).
 func (d *dictBuilder) fewRepeats(c *shred.Column) bool {
 	size := 64
 	for size < 2*c.Count {
@@ -1723,8 +1984,12 @@ func (d *dictBuilder) fewRepeats(c *shred.Column) bool {
 		if i == sample && repeats == 0 && limit >= 64 {
 			return true
 		}
+		v := c.Bytes(i)
+		if len(v) == 0 {
+			continue
+		}
 		// Zero marks an empty slot.
-		h := xxhash.Sum64(c.Bytes(i)) | 1
+		h := xxhash.Sum64(v) | 1
 		slot := h & mask
 		for seen[slot] != 0 && seen[slot] != h {
 			slot = (slot + 1) & mask
@@ -1866,4 +2131,11 @@ func (d *dictBuilder) sampleAllDistinct(c *shred.Column) bool {
 	}
 
 	return true
+}
+
+// Counts returns the rows and blocks of the part so far, the blocks of them
+// taken over as their source stored them, and those whose lists of words
+// the writer built.
+func (w *Writer) Counts() (rows uint64, blocks, copied, indexed int) {
+	return w.rows, len(w.index) / indexEntrySize, w.copied, w.listed
 }

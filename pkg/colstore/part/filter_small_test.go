@@ -3,6 +3,7 @@ package part
 import (
 	"bytes"
 	"fmt"
+	"math"
 	"math/rand"
 	"testing"
 
@@ -41,6 +42,9 @@ func stripedGrowth(t testing.TB, data []byte, blockRows int, timeField string) (
 	encode := func(opts Options, natural bool) *Part {
 		var buf bytes.Buffer
 		w := NewWriter(&buf, opts)
+		// Pages and indexes come only with filters; the parts compared
+		// here differ in filters.
+		w.pagedFrom = math.MaxInt
 		if natural {
 			w.groupBlocks, w.fixedStripes = 1, 1
 		}

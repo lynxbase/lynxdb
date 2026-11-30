@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"math/bits"
 	"regexp"
+	"slices"
 	"sort"
 	"sync"
 	"unicode"
@@ -329,6 +330,38 @@ func (p Pattern) AppendMatches(dst, offsets []uint32, data []byte) []uint32 {
 // Tokens appends the hashes of the tokens that every text holding the
 // pattern has, which a block's filter can rule out, longest token first.
 func (p Pattern) Tokens(dst []uint64) []uint64 {
+	return appendLongestFirst(dst, p.tokens())
+}
+
+// oneToken reports whether a text holds the pattern exactly when it holds
+// one token, the pattern's own: whether it is a whole word of one token that
+// ignores case.
+func (p Pattern) oneToken() bool {
+	if p.re != nil || !p.fold || !p.wordStart || !p.wordEnd || !p.startInToken || !p.endInToken ||
+		!utf8.Valid(p.needle) {
+		return false
+	}
+	if tokens := splitTokens(nil, p.needle); len(tokens) != 1 || len(tokens[0]) != len(p.needle) {
+		return false
+	}
+
+	return len(AppendHashes(nil, p.needle)) == 1
+}
+
+// LongestToken returns the length in bytes of the longest token that
+// Tokens reports, 0 when it reports none.
+func (p Pattern) LongestToken() int {
+	n := 0
+	for _, t := range p.tokens() {
+		n = max(n, len(t))
+	}
+
+	return n
+}
+
+// tokens returns the tokens of the needle that every text holding the
+// pattern has.
+func (p Pattern) tokens() [][]byte {
 	tokens := splitTokens(nil, p.needle)
 	// A token at an end of the needle may be a piece of a longer one.
 	if p.endInToken && !p.wordEnd && len(tokens) > 0 {
@@ -337,8 +370,68 @@ func (p Pattern) Tokens(dst []uint64) []uint64 {
 	if p.startInToken && !p.wordStart && len(tokens) > 0 {
 		tokens = tokens[1:]
 	}
+	// Bytes at an end of the needle that are a piece of a rune may join
+	// the bytes of the text beside it into a letter, which lengthens the
+	// token next to them there.
+	if n := pieceBefore(p.needle); n > 0 && len(tokens) > 0 && cap(p.needle)-cap(tokens[0]) == n {
+		tokens = tokens[1:]
+	}
+	if n := pieceAfter(p.needle); n > 0 && len(tokens) > 0 {
+		last := tokens[len(tokens)-1]
+		if cap(p.needle)-cap(last)+len(last) == len(p.needle)-n {
+			tokens = tokens[:len(tokens)-1]
+		}
+	}
+	if p.fold && p.foldMask == nil {
+		// A needle with a letter outside ASCII matches lowered text, in
+		// which U+0130 and U+212A are an i and a k; a token of the text
+		// that is ASCII apart from them keeps them, so an ASCII token of
+		// the needle with an i or a k may be missing from the text.
+		tokens = slices.DeleteFunc(tokens, func(t []byte) bool {
+			return isASCII(t) && bytes.ContainsAny(t, "ik")
+		})
+	}
 
-	return appendLongestFirst(dst, tokens)
+	return tokens
+}
+
+// pieceBefore returns the continuation bytes that b starts with, the end of
+// a rune whose start would lie before b.
+func pieceBefore(b []byte) int {
+	n := 0
+	for n < len(b) && n < utf8.UTFMax-1 && b[n]&0xC0 == 0x80 {
+		n++
+	}
+
+	return n
+}
+
+// pieceAfter returns the bytes that b ends with that start a rune and do not
+// finish it.
+func pieceAfter(b []byte) int {
+	for k := 1; k < utf8.UTFMax && k <= len(b); k++ {
+		c := b[len(b)-k]
+		if c&0xC0 == 0x80 {
+			continue
+		}
+		if c >= 0xC2 && c <= 0xF4 && !utf8.FullRune(b[len(b)-k:]) {
+			return k
+		}
+
+		return 0
+	}
+
+	return 0
+}
+
+func isASCII(b []byte) bool {
+	for _, c := range b {
+		if c >= utf8.RuneSelf {
+			return false
+		}
+	}
+
+	return true
 }
 
 // AppendHashesLongestFirst appends the hash of every token of text, the

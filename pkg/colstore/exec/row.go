@@ -111,6 +111,14 @@ func (n *rowNode) value(row Row) Value {
 		return e.Value
 	case OpMatchAny:
 		return boolValue(n.matchAny(row))
+	case OpIn:
+		v := n.args[0].value(row)
+		if v.Kind != vec.KindString {
+			return Value{Kind: vec.KindNull}
+		}
+		_, found := e.Set[string(v.Bytes)]
+
+		return boolValue(found)
 	}
 	for i, a := range n.args {
 		n.vals[i] = a.value(row)

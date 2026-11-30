@@ -9,8 +9,9 @@ import (
 // File layout:
 //
 //	header   magic, version
-//	blocks   each: column chunks; behind the last block of a filter group,
-//	         the group's token filters in stripes
+//	blocks   each: the presence sections that its sparse columns share,
+//	         column chunks; behind the last block of a filter group, the
+//	         group's token filters in stripes
 //	dicts    the dictionaries of the string columns that blocks store as
 //	         codes of them
 //	dirs     the column directory of every block
@@ -37,8 +38,8 @@ import (
 // written in.
 const (
 	fileMagic     = 0x5450584c // "LXPT"
-	formatVersion = 19
-	plainVersion  = 18
+	formatVersion = 31
+	plainVersion  = 30
 
 	headerSize  = 8
 	trailerSize = 28
@@ -89,7 +90,11 @@ const (
 	// The chunk of a dictionary column is checked in two pieces, so that the
 	// dictionary is read without the codes: its statistics hold the length
 	// and the checksum of the chunk up to the codes, and the chunk checksum
-	// is that of the codes.
+	// is that of the codes. The statistics of a paged chunk also hold the
+	// length and checksum of its front, the bytes before its pages, and
+	// those of a chunk that ends in an index of words the index's length,
+	// which the chunk length counts and the chunk checksum leaves out: the
+	// index has checksums of its own.
 	dirEntrySize = 28
 )
 
@@ -113,8 +118,12 @@ const (
 	// flagCounts marks a dictionary column that holds, after its entries,
 	// the number of rows of each.
 	flagCounts = 2
-	// flagWordRows marks a flat text column with token postings after its values.
-	flagWordRows = 4
+	// flagPaged marks a string or variant column whose values, or the
+	// entries of its dictionary, are a paged section (pages.go).
+	flagPaged = 8
+	// flagIndexed marks a column whose chunk ends in an index of its words
+	// (index.go).
+	flagIndexed = 16
 )
 
 // maxCounted is the most entries of a dictionary whose rows are counted.
@@ -125,6 +134,11 @@ const (
 	presenceBitmap = 0 // one bit per row
 	presenceList   = 1 // 16-bit row numbers of the present rows
 	presenceHoles  = 2 // 16-bit row numbers of the absent rows
+	// presenceShared is the presence of several columns of the block,
+	// which lies once ahead of the block's chunks, where a copy of the
+	// block keeps it: the payload is the offset of that section in the
+	// block and its checksum, which no chunk's checksum covers.
+	presenceShared = 3
 )
 
 // Layouts of the codes of a dictionary column.

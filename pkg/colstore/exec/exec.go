@@ -27,6 +27,19 @@ type Options struct {
 	// whatever earlier queries with the same filter found there, and leave
 	// nothing for later ones to go by.
 	Forgetful bool
+	// ScanText makes the query search the text of every block that the
+	// rest of its filter admits, as if the parts had no token filters, and
+	// forget as Forgetful does. Tests hold the other paths to its answers.
+	ScanText bool
+}
+
+// scanText strips from scan and from the ordered plan of q what the token
+// filters would rule out.
+func scanText(q *query, scan *colstore.ScanOptions) {
+	scan.Condition, scan.Tokens, scan.ColumnTokens, scan.Either = "", nil, nil, nil
+	if q.ordered != nil {
+		q.ordered.tokens = nil
+	}
 }
 
 // sharedGroups gives every worker the same id for a group key, so that the
@@ -69,6 +82,8 @@ func (s *sharedGroups) release() {
 type execution struct {
 	pageRows int
 	hasMore  bool
+	// scanText is Options.ScanText: no token filter rules text out.
+	scanText bool
 	q        *query
 	workers  []*worker
 	mergers  []merger
@@ -199,6 +214,9 @@ func Each(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options,
 	if opts.Forgetful {
 		scan.Condition = ""
 	}
+	if x.scanText = opts.ScanText; x.scanText {
+		scanText(q, &scan)
+	}
 	x.condition = scan.Condition
 	// A plan that takes its first rows as they come ends the scan early.
 	scan.Ramp = q.limit > 0 && len(q.order) == 0
@@ -268,6 +286,9 @@ func Run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options) 
 	if opts.Forgetful {
 		scan.Condition = ""
 	}
+	if x.scanText = opts.ScanText; x.scanText {
+		scanText(q, &scan)
+	}
 	x.condition = scan.Condition
 	scan.Ramp = q.agg == nil && q.limit > 0 && len(q.order) == 0
 	scan.Kept = x.kept
@@ -330,6 +351,12 @@ func Run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options) 
 		res.Stats.SkippedByStats += w.undecoded
 		res.Stats.ColumnsSearched += w.searched
 		res.Stats.ColumnsSkippedByToken += w.unsearched
+		res.Stats.WordsByList += w.wordsByList
+		res.Stats.WordsByFilter += w.wordsByFilter
+		res.Stats.WordsByText += w.wordsByText
+		res.Stats.CountedByDirectory += w.byDirectory
+		res.Stats.TextPagesRead += w.pagesRead
+		res.Stats.TextPagesSkipped += w.pagesSkipped
 		res.Stats.BlocksMatched += w.blocks
 		res.Stats.RowsMatched += w.matched
 		res.Stats.AggregatedByCode += w.agg.coded.blocks
@@ -426,6 +453,15 @@ func (x *execution) block(n int, p *part.Part, b *part.Block) error {
 		x.workers[n] = w
 	}
 	w.open(p, b)
+	// What the filter reads of the paths it looks words up in is asked for
+	// before it first reads their index. A plan that returns rows reads the
+	// columns of its rows in the few blocks it opens: they are asked for
+	// with the filter's, in the same requests where they lie near.
+	if q := x.q; q.agg == nil {
+		b.Ahead(w.wants)
+	} else {
+		b.Ahead(w.wants[:w.early])
+	}
 	q := x.q
 	cut, miss := x.cuts(p, b), missFilter
 	if cut && q.timeKeys != nil {
@@ -436,6 +472,20 @@ func (x *execution) block(n int, p *part.Part, b *part.Block) error {
 	}
 	count, idx := w.rows, []uint32(nil)
 	if q.filter != nil {
+		if q.agg != nil && q.agg.rowsOnly && len(q.agg.keys) == 0 {
+			n, ok, err := w.directoryCount(q.filter)
+			if err = w.faulted(err); err != nil {
+				return err
+			}
+			if ok {
+				w.byDirectory++
+				w.agg.words[q.agg.rows] += int64(n)
+				w.blocks++
+				w.matched += int64(n)
+
+				return nil
+			}
+		}
 		v, floor, err := w.evalBlock()
 		if err != nil {
 			return err
@@ -513,7 +563,7 @@ func (x *execution) block(n int, p *part.Part, b *part.Block) error {
 	}
 	// What the block's rows read beyond the filter is asked for once the
 	// block is known to decode them.
-	b.Ahead(w.ahead[w.filtered:])
+	b.Ahead(w.wants[w.filtered:])
 	if q.agg != nil && x.least != nil {
 		return x.leastBlock(w, n, count, idx)
 	}

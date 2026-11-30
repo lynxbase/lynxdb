@@ -145,3 +145,74 @@ func TestPackedLeavesOtherDataToTheGeneralCodec(t *testing.T) {
 		t.Error("a payload without a stride was packed")
 	}
 }
+
+// TestPackedStringsSpellFromAnyString requires any run of the strings of a
+// packed section, from any string on, to spell as they were given, for
+// strings that every way of spelling them takes: codes of four bits in two
+// runs of bytes, codes of one width in every byte, and bytes that differ in
+// width or lowest code or do not vary.
+func TestPackedStringsSpellFromAnyString(t *testing.T) {
+	r := rand.New(rand.NewSource(9))
+	random := func(n int, alphabet string) string {
+		b := make([]byte, n)
+		for i := range b {
+			b[i] = alphabet[r.Intn(len(alphabet))]
+		}
+
+		return string(b)
+	}
+	const base32, hex = "abcdefghijklmnopqrstuvwxyz234567", "0123456789abcdef"
+	shapes := []struct {
+		name          string
+		id            func() string
+		uniform, runs bool
+	}{
+		{"hexadecimal", func() string { return random(32, hex) }, true, true},
+		{"odd hexadecimal", func() string { return random(15, "0123456789ABCDEF") }, true, true},
+		{"sixteen apart", func() string { return random(20, "02468acegikmoqsu") }, true, false},
+		{"octal", func() string { return random(21, "01234567") }, true, false},
+		{"base32", func() string { return random(26, base32) }, true, false},
+		{"64 chars", func() string { return random(11, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_") }, true, false},
+		{"cid", func() string { return "bafyrei" + random(52, base32) }, false, false},
+		{"uuid", func() string {
+			return random(8, hex) + "-" + random(4, hex) + "-1" + random(3, hex) + "-" + random(1, "89ab") + random(3, hex) + "-" + random(12, hex)
+		}, false, false},
+	}
+	var s packScratch
+	// A head of which no byte varies is refused.
+	if _, err := readSymbols(nil, []byte{2, 1, 'a', 'a', 'b', 0, 0, 0, 0, 0}, 2, &s); err != ErrCorrupt {
+		t.Fatalf("a head without codes reads: %v", err)
+	}
+	for _, shape := range shapes {
+		for _, count := range []int{1000, 1001} {
+			vals := make([]string, count)
+			for i := range vals {
+				vals[i] = shape.id()
+			}
+			payload, stride := packStrings(vals)
+			body, ok := appendSymbols(nil, payload, stride, &s)
+			if !ok {
+				t.Fatalf("%s: not packed", shape.name)
+			}
+			var p packedReader
+			if err := p.open(body, len(payload), &s); err != nil {
+				t.Fatal(err)
+			}
+			if (p.uniform >= 0) != shape.uniform || p.runs != shape.runs {
+				t.Fatalf("%s: uniform %v, runs %v; the test no longer covers what it names", shape.name, p.uniform >= 0, p.runs)
+			}
+			runs := [][2]int{{0, count}, {count - 1, count}, {0, 1}, {1, 2}, {7, 9}, {3, count - 5}}
+			for range 300 {
+				from := r.Intn(count)
+				runs = append(runs, [2]int{from, from + 1 + r.Intn(count-from)})
+			}
+			for _, run := range runs {
+				out := make([]byte, (run[1]-run[0])*stride)
+				p.put(out, run[0], run[1])
+				if want := payload[run[0]*stride : run[1]*stride]; !bytes.Equal(out, want) {
+					t.Fatalf("%s x%d: strings %d to %d spell %q, want %q", shape.name, count, run[0], run[1], out[:min(len(out), 64)], want[:min(len(want), 64)])
+				}
+			}
+		}
+	}
+}

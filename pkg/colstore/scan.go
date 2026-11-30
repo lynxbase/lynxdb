@@ -31,6 +31,10 @@ type ScanOptions struct {
 	// ColumnTokens holds sets of token hashes, each of which a block must
 	// possibly contain in the strings of one column.
 	ColumnTokens []ColumnTokens
+	// Either holds tests of the token filters, each of which a block must
+	// pass: the alternatives of an Or in the filter, which a block may match
+	// only through one of them.
+	Either []TokenTest
 	// Key prunes blocks by sort key; the snapshot's own filter applies when
 	// it is empty.
 	Key KeyFilter
@@ -82,9 +86,36 @@ type ColumnTokens struct {
 	Value []byte
 }
 
+// TokenTest is a test of a block's token filters that every block with a
+// matching row passes. A leaf, without Args, passes when the column may hold
+// every hash of Set; a test with Args passes when all of them pass, or one of
+// them when Or is set.
+type TokenTest struct {
+	Or   bool
+	Set  ColumnTokens
+	Args []TokenTest
+}
+
+// Leaves returns the number of token sets in t.
+func (t *TokenTest) Leaves() int {
+	if len(t.Args) == 0 {
+		return 1
+	}
+	n := 0
+	for i := range t.Args {
+		n += t.Args[i].Leaves()
+	}
+
+	return n
+}
+
 // unprobed stands for the path id of a token set that the blocks of a part
-// are not probed for.
+// are not probed for: they all may hold it.
 const unprobed = anyColumn - 1
+
+// unheld stands for the path id of a token set that no block of a part
+// holds, for want of its path or of its value.
+const unheld = anyColumn - 2
 
 // decideCounted settles the token sets of a part whose value the part
 // counts at the path: the part holds no matching row when it lacks the
@@ -140,6 +171,101 @@ func mayContainSet(p *part.Part, i int, id uint32, hashes []uint64) (bool, error
 	}
 
 	return p.MayContainTokensIn(i, id, vec.KindString, hashes)
+}
+
+// resolveTests appends the path id of every leaf of the tests, in the order
+// passTests reads them, and reports whether a block of p may pass them all.
+func resolveTests(dst []uint32, p *part.Part, tests []TokenTest) ([]uint32, bool) {
+	ok := true
+	for i := range tests {
+		var pass bool
+		dst, pass = resolveTest(dst, p, &tests[i])
+		ok = ok && pass
+	}
+
+	return dst, ok
+}
+
+func resolveTest(dst []uint32, p *part.Part, t *TokenTest) ([]uint32, bool) {
+	if len(t.Args) == 0 {
+		id := anyColumn
+		if t.Set.Path != "" {
+			var ok bool
+			if id, ok = p.PathID(t.Set.Path); !ok {
+				return append(dst, unheld), false
+			}
+		}
+		// The counts in the footer rule a part out for want of the value,
+		// and spare the probes of a value that most blocks hold.
+		ids := []uint32{id}
+		if !decideCounted(ids, p, []ColumnTokens{t.Set}) {
+			return append(dst, unheld), false
+		}
+
+		return append(dst, ids[0]), true
+	}
+	pass := !t.Or
+	for i := range t.Args {
+		var ok bool
+		dst, ok = resolveTest(dst, p, &t.Args[i])
+		if t.Or {
+			pass = pass || ok
+		} else {
+			pass = pass && ok
+		}
+	}
+
+	return dst, pass
+}
+
+// passTests reports whether block i of p may pass every test, the path ids
+// of their leaves in ids.
+func passTests(p *part.Part, i int, tests []TokenTest, ids []uint32) (bool, error) {
+	pass := true
+	for k := range tests {
+		var ok bool
+		var err error
+		if ok, ids, err = passTest(p, i, &tests[k], ids, pass); err != nil {
+			return false, err
+		}
+		pass = pass && ok
+	}
+
+	return pass, nil
+}
+
+// passTest reports whether block i of p may pass t, the path ids of its
+// leaves first in ids, and returns the ids after them. It probes only while
+// probe is set; a test it does not probe reports false.
+func passTest(p *part.Part, i int, t *TokenTest, ids []uint32, probe bool) (bool, []uint32, error) {
+	if len(t.Args) == 0 {
+		id := ids[0]
+		ids = ids[1:]
+		switch {
+		case !probe || id == unheld:
+			return false, ids, nil
+		case id == unprobed:
+			return true, ids, nil
+		}
+		may, err := mayContainSet(p, i, id, t.Set.Hashes)
+
+		return may, ids, err
+	}
+	pass := !t.Or
+	for k := range t.Args {
+		// An And is settled once an argument fails, an Or once one passes.
+		open := probe && pass != t.Or
+		ok, rest, err := passTest(p, i, &t.Args[k], ids, open)
+		if err != nil {
+			return false, rest, err
+		}
+		ids = rest
+		if open {
+			pass = ok
+		}
+	}
+
+	return probe && pass, ids, nil
 }
 
 // BlockMayContain reports whether block i of p may hold every set of tokens
@@ -399,6 +525,9 @@ func (s *Snapshot) scanParts(ctx context.Context, parts []*Handle, opts ScanOpti
 
 			continue
 		}
+		if named {
+			ids, named = resolveTests(ids, h.Part, opts.Either)
+		}
 		var empty *part.Misses
 		if opts.Condition != "" {
 			empty = h.Misses(opts.Condition)
@@ -494,10 +623,16 @@ func (s *Snapshot) scanParts(ctx context.Context, parts []*Handle, opts ScanOpti
 		r.byTime(lists)
 	case opts.Ramp && n > rampFrom:
 		at := 0
-		for wave := 1; wave < workers && at < n && ctx.Err() == nil; wave = r.grow(wave, at) {
+		for wave := 1; wave < workers && at < n && ctx.Err() == nil; {
 			end := min(at+wave, n)
+			opened := r.read.Load()
 			r.each(wave, at, end, one)
 			at = end
+			// Units that their tokens rule out open nothing: the waves grow
+			// with the blocks that rows came from.
+			if read := r.read.Load(); read > opened {
+				wave = r.grow(wave, int(read))
+			}
 		}
 		r.each(workers, at, n, one)
 	default:
@@ -574,6 +709,9 @@ func (r *scanRun) admit(u *scanUnit) bool {
 		if id := r.ids[int(u.ids)+k]; id != unprobed {
 			may, err = mayContainSet(p, int(u.block), id, sets[k].Hashes)
 		}
+	}
+	if may && err == nil && len(r.opts.Either) > 0 {
+		may, err = passTests(p, int(u.block), r.opts.Either, r.ids[int(u.ids)+len(sets):])
 	}
 	if err != nil {
 		r.cancel(err)
@@ -695,6 +833,23 @@ func (r *scanRun) grow(wave, done int) int {
 	return wave
 }
 
+// estimateUnits returns the blocks of full rows that hold the missing rows
+// at the rate at which rows matched among those scanned, and half a round of
+// slack: blocks of fewer rows, as the last of a key in a part often is, count
+// for the rows they hold.
+func estimateUnits(missing, scannedRows, matched, full, capBlocks int) int {
+	if full == 0 {
+		return capBlocks
+	}
+	need := float64(missing) * float64(scannedRows) / float64(matched) / float64(full)
+	if need >= float64(capBlocks) {
+		return capBlocks
+	}
+	n := int(math.Ceil(need))
+
+	return n + min(n/2+1, capBlocks-n)
+}
+
 // estimateBlocks allows half a round of slack at the observed match rate.
 // A page can ask for nearly MaxInt rows. Cap the estimate before converting
 // it to a count of blocks.
@@ -791,7 +946,7 @@ func (r *scanRun) paced(q *unitQueue, lists *scanLists, alone bool) {
 	n := len(r.units)
 	units := q.out[:n]
 	// Without tokens and a range every unit is opened unchecked.
-	checks := len(r.opts.Tokens) > 0 || len(r.opts.ColumnTokens) > 0 || r.minT != math.MinInt64 || r.maxT != math.MaxInt64
+	checks := len(r.opts.Tokens) > 0 || len(r.opts.ColumnTokens) > 0 || len(r.opts.Either) > 0 || r.minT != math.MinInt64 || r.maxT != math.MaxInt64
 	waiting, checked := lists.waiting[:0], lists.checked
 	// The units before done are checked, of which admitted were to be
 	// opened; waiting[head:] are those not opened yet. The bound rules out
@@ -809,6 +964,9 @@ func (r *scanRun) paced(q *unitQueue, lists *scanLists, alone bool) {
 		}
 	}
 	round, opened, had := r.workers, 0, 0
+	// openedRows counts the rows of the units opened so far, and full the
+	// most rows of a block among them and their neighbours.
+	openedRows, full := 0, 0
 	if r.opts.Kept != nil {
 		had, _ = r.opts.Kept()
 	}
@@ -894,6 +1052,22 @@ func (r *scanRun) paced(q *unitQueue, lists *scanLists, alone bool) {
 		r.each(min(r.workers, take), head, head+take, func(worker int, b *part.Block, i int) bool {
 			return r.open(worker, b, &units[waiting[i]])
 		})
+		// A block's neighbour in its part tells how many rows a block of it
+		// holds when the block itself, the last of a key, holds few.
+		takeRows := 0
+		for _, k := range waiting[head : head+take] {
+			u := &units[k]
+			p := r.parts[u.part].Part
+			rows, _, _ := p.BlockStats(int(u.block))
+			takeRows, full = takeRows+rows, max(full, rows)
+			for _, near := range [2]int{int(u.block) - 1, int(u.block) + 1} {
+				if near >= 0 && near < p.NumBlocks() {
+					n, _, _ := p.BlockStats(near)
+					full = max(full, n)
+				}
+			}
+		}
+		openedRows += takeRows
 		head += take
 		opened += take
 		most := max(r.workers, opened)
@@ -904,7 +1078,7 @@ func (r *scanRun) paced(q *unitQueue, lists *scanLists, alone bool) {
 		}
 		have, want := r.opts.Kept()
 		if gained := have - had; gained > 0 && have < want {
-			round = max(estimateBlocks(want-have, opened, have, most), estimateBlocks(want-have, take, gained, most))
+			round = max(estimateUnits(want-have, openedRows, have, full, most), estimateUnits(want-have, takeRows, gained, full, most))
 		} else {
 			round = min(2*round, most)
 		}

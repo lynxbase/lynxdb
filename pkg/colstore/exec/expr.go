@@ -87,6 +87,9 @@ const (
 	OpIndexOf
 	OpTotal
 	OpFunc
+	// OpIn is true where its argument is a string of Set, and gives no
+	// value where it holds no string.
+	OpIn
 
 	// opPlace is where a row is in the table, for reading its fields once
 	// the rows of the result are known.
@@ -107,7 +110,10 @@ type Expr struct {
 	// for every goroutine that computes the node, so a function may keep
 	// memory of its own.
 	NewFunc func() Func
-	Args    []*Expr
+	// Set holds the strings of an OpIn node; nothing writes to it once the
+	// node is made.
+	Set  map[string]struct{}
+	Args []*Expr
 }
 
 // Func computes a value from the values of its arguments in one row; an
@@ -117,6 +123,29 @@ type Expr struct {
 // bytes may be built in buf, which is returned for the next call; the value
 // is used before that call.
 type Func func(args []Value, buf []byte) (Value, []byte)
+
+// In tests whether x is one of the strings of set, which it keeps.
+func In(x *Expr, set map[string]struct{}) *Expr {
+	return &Expr{Op: OpIn, Set: set, Args: []*Expr{x}}
+}
+
+// inCall returns the OpIn e as the function it is where it gives a value
+// rather than filters: true where its argument is a string of its set, and
+// no value where it holds no string.
+func inCall(e *Expr) *Expr {
+	set := e.Set
+
+	return Call(func() Func {
+		return func(args []Value, buf []byte) (Value, []byte) {
+			if args[0].Kind != vec.KindString {
+				return Value{Kind: vec.KindNull}, buf
+			}
+			_, found := set[string(args[0].Bytes)]
+
+			return boolValue(found), buf
+		}
+	}, e.Args...)
+}
 
 // Call computes a function of at least one argument row by row.
 func Call(newFunc func() Func, args ...*Expr) *Expr {

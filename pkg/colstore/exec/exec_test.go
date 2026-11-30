@@ -342,16 +342,18 @@ func TestPushdown(t *testing.T) {
 		filter *exec.Expr
 		key    []string
 		// tokens counts the hashes pushed down, and unbound those of them
-		// that no column is named for.
-		tokens, unbound int
-		minTime, maxTim int64
+		// that no column is named for; either counts the token sets of the
+		// tests of alternatives.
+		tokens, unbound, either int
+		minTime, maxTim         int64
 	}{
 		{name: "prefix of two", filter: exec.And(eq("op", "create"), eq("kind", "commit")), key: []string{"commit", "create"}, tokens: 2},
 		{name: "gap in the key", filter: exec.And(eq("kind", "commit"), eq("coll", "feed.post")), key: []string{"commit"}, tokens: 3},
 		{name: "not leading", filter: eq("op", "create"), tokens: 1},
 		{name: "nested and", filter: exec.And(eq("kind", "commit"), exec.And(eq("op", "create"), exec.Eq(exec.Str("feed.post"), anyOf("coll")))),
 			key: []string{"commit", "create", "feed.post"}, tokens: 4},
-		{name: "under or", filter: exec.Or(eq("kind", "commit"), eq("kind", "account"))},
+		{name: "under or", filter: exec.Or(eq("kind", "commit"), eq("kind", "account")), either: 2},
+		{name: "or with a side that cannot skip", filter: exec.Or(eq("kind", "commit"), exec.Not(eq("kind", "account")))},
 		{name: "under not", filter: exec.Not(eq("kind", "commit"))},
 		{name: "typed int", filter: exec.Eq(num("kind"), exec.Int(1))},
 		{name: "match", filter: exec.And(exec.Match(str("msg"), tokenfilter.Word("good morning")), eq("kind", "commit")), key: []string{"commit"}, tokens: 3},
@@ -382,6 +384,13 @@ func TestPushdown(t *testing.T) {
 			}
 			if tokens != c.tokens || unbound != c.unbound || len(opts.Tokens) != 0 {
 				t.Errorf("%d tokens, %d of them of no column, want %d and %d", tokens, unbound, c.tokens, c.unbound)
+			}
+			either := 0
+			for i := range opts.Either {
+				either += opts.Either[i].Leaves()
+			}
+			if either != c.either {
+				t.Errorf("%d token sets in tests of alternatives, want %d", either, c.either)
 			}
 			if opts.MinTime != c.minTime || opts.MaxTime != c.maxTim {
 				t.Errorf("time %d..%d, want %d..%d", opts.MinTime, opts.MaxTime, c.minTime, c.maxTim)

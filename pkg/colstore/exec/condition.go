@@ -2,7 +2,9 @@ package exec
 
 import (
 	"encoding/binary"
+	"maps"
 	"math"
+	"slices"
 )
 
 // condition returns bytes that two filters share only when they pass the
@@ -20,6 +22,20 @@ func condition(dst []byte, e *Expr) ([]byte, bool) {
 	dst = binary.AppendUvarint(dst, uint64(len(e.Path)))
 	dst = binary.AppendUvarint(append(dst, e.Path...), uint64(len(e.Value.Bytes)))
 	dst = e.Pattern.AppendKey(append(dst, e.Value.Bytes...))
+	if e.Op == OpIn {
+		// A list longer than a name may be has none, as a function does.
+		size := 0
+		for v := range e.Set {
+			size += len(v)
+		}
+		if size > maxCondition {
+			return dst, false
+		}
+		dst = binary.AppendUvarint(dst, uint64(len(e.Set)))
+		for _, v := range slices.Sorted(maps.Keys(e.Set)) {
+			dst = append(binary.AppendUvarint(dst, uint64(len(v))), v...)
+		}
+	}
 	dst = binary.AppendUvarint(dst, uint64(len(e.Args)))
 	for _, a := range e.Args {
 		var ok bool
@@ -30,3 +46,7 @@ func condition(dst []byte, e *Expr) ([]byte, bool) {
 
 	return dst, true
 }
+
+// maxCondition is the longest name a filter gets: a longer one costs more to
+// look up than it saves.
+const maxCondition = 4096

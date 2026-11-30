@@ -1,0 +1,370 @@
+package exec
+
+import (
+	"cmp"
+
+	"github.com/lynxbase/lynxdb/pkg/colstore/part"
+	"github.com/lynxbase/lynxdb/pkg/vec"
+)
+
+// A block's large text columns list the rows of their frequent words (see
+// part.WordIndex). A whole word that a column lists is answered from its
+// list, which reads no text, and a count of its rows from the directory,
+// which reads no list.
+
+// listedWord returns the index of the words of the column that p, a match
+// of one column, searches in the open block, and the number of p's word in
+// it, when p is a whole word that the index lists. It looks a word up once
+// a block.
+func (w *worker) listedWord(p *pred) (*part.WordIndex, int, bool, error) {
+	if !p.exact || p.kind != predStr || w.shared != nil || w.x.scanText || w.wordAt[p.probe] < 0 {
+		return nil, 0, false, nil
+	}
+	ref := w.ref(p.path, vec.KindString)
+	if ref == nil {
+		w.wordAt[p.probe] = -1
+
+		return nil, 0, false, nil
+	}
+	x, err := w.b.Words(ref)
+	if err != nil || x == nil {
+		w.wordAt[p.probe] = -1
+
+		return nil, 0, false, err
+	}
+	if at := w.wordAt[p.probe]; at > 0 {
+		return x, int(at - 1), true, nil
+	}
+	i, ok := x.Find(p.word)
+	if !ok {
+		w.wordAt[p.probe] = -1
+
+		return nil, 0, false, nil
+	}
+	w.wordAt[p.probe] = int32(i + 1)
+	w.wordsByList++
+
+	return x, i, true, nil
+}
+
+// isListed reports whether the open block lists the word of p.
+func (w *worker) isListed(p *pred) (bool, error) {
+	_, _, ok, err := w.listedWord(p)
+
+	return ok, err
+}
+
+// listedAll reports whether p is a whole word that every row of the open
+// block holds, by the directory of its index of words; an error it meets
+// goes to w.fault.
+func (w *worker) listedAll(p *pred) bool {
+	x, i, ok, err := w.listedWord(p)
+	if err != nil {
+		w.fault = err
+	}
+
+	return ok && x.Rows(i) == w.rows
+}
+
+// evalListed selects the rows that hold p, a whole word that the open block
+// lists, from its list; it reports false for another node.
+func (w *worker) evalListed(p *pred, depth int) (verdict, bool, error) {
+	x, i, ok, err := w.listedWord(p)
+	if !ok || err != nil {
+		return none, false, err
+	}
+	w.decoded = true
+	if x.Rows(i) == w.rows {
+		return all, true, nil
+	}
+	if !x.Entries() {
+		s := &w.sels[depth]
+		if s.list, err = x.AppendList(i, s.list[:0]); err != nil {
+			return none, true, err
+		}
+		s.listed = true
+
+		return some, true, nil
+	}
+	c, err := w.entryCodes(p.path)
+	if err != nil {
+		return none, true, err
+	}
+	if w.idx, err = x.AppendList(i, w.idx[:0]); err != nil {
+		return none, true, err
+	}
+
+	return w.entryRows(c, x.Universe(), w.idx, depth), true, nil
+}
+
+// entryCodes returns the codes of the dictionary column at path of the open
+// block: those of the column when it is decoded, else the codes alone.
+func (w *worker) entryCodes(path int) (*vec.Column, error) {
+	if slot := path*kindSlots + int(vec.KindString) - 1; w.state[slot] == slotDecoded && w.cols[slot].Layout == vec.Dict {
+		return &w.cols[slot], nil
+	}
+	c := &w.entryCols[path]
+	if !w.entryColsOK[path] {
+		// Lists over entries are of a paged dictionary alone.
+		if _, ok, err := w.b.DecodeCodes(w.ref(path, vec.KindString), c); err != nil || !ok {
+			return nil, cmp.Or(err, part.ErrCorrupt)
+		}
+		w.entryColsOK[path] = true
+	}
+
+	return c, nil
+}
+
+// directoryCount returns the rows of the open block that p passes when the
+// directory of an index of words holds their number: p a whole word that it
+// lists, alone or beside nodes that pass every row.
+func (w *worker) directoryCount(p *pred) (int, bool, error) {
+	if p.kind == predAnd {
+		var word *pred
+		for _, a := range p.args {
+			if w.decide(a) == all {
+				continue
+			}
+			if word != nil {
+				return 0, false, nil
+			}
+			word = a
+		}
+		if word == nil {
+			return 0, false, nil
+		}
+		p = word
+	}
+	x, i, ok, err := w.listedWord(p)
+	if !ok || err != nil {
+		return 0, false, err
+	}
+
+	return x.Rows(i), true, nil
+}
+
+// columnWords returns the index of the words of the string column at the
+// path of p in the open block, nil when it has none or the lists may not
+// answer for it.
+func (w *worker) columnWords(p *pred) (*part.WordIndex, *part.ColumnRef, error) {
+	if p.kind != predStr || p.op != OpMatch || len(p.tokens) == 0 || w.shared != nil || w.x.scanText {
+		return nil, nil, nil
+	}
+	ref := w.ref(p.path, vec.KindString)
+	if ref == nil {
+		return nil, nil, nil
+	}
+	x, err := w.b.Words(ref)
+
+	return x, ref, err
+}
+
+// candidates sets w.cands to the values of the column of x that hold every
+// token of p that x lists, ascending, and reports false when it lists none.
+func (w *worker) candidates(p *pred, x *part.WordIndex) (bool, error) {
+	found := false
+	for _, word := range p.tokenWords {
+		i, ok := x.Find(word)
+		if !ok {
+			continue
+		}
+		var err error
+		if !found {
+			w.cands, err = x.AppendList(i, w.cands[:0])
+			found = true
+		} else {
+			w.other, err = x.AppendList(i, w.other[:0])
+			w.cands = intersectLists(w.cands, w.other)
+		}
+		if err != nil || len(w.cands) == 0 {
+			return found, err
+		}
+	}
+
+	return found, nil
+}
+
+// evalCandidates selects the rows that match p, a text match whose tokens
+// the open block lists some of, by testing only the values that hold them;
+// it reports false when it does not apply.
+func (w *worker) evalCandidates(p *pred, depth int) (verdict, bool, error) {
+	x, ref, err := w.columnWords(p)
+	if x == nil || err != nil {
+		return none, false, err
+	}
+	if ok, err := w.candidates(p, x); !ok || err != nil {
+		return none, false, err
+	}
+	// Candidates that are most of the values, as those of a word in every
+	// row are, cost more picked from their pages than the whole column
+	// decoded: the search of the text takes them all.
+	values := ref.Count
+	if x.Entries() {
+		values = x.Universe()
+	}
+	if 2*len(w.cands) > values {
+		return none, false, nil
+	}
+	w.decoded = true
+	w.wordsByText++
+	if len(w.cands) == 0 {
+		return none, true, nil
+	}
+	if err := w.testCandidates(p, ref, x.Entries()); err != nil {
+		return none, true, err
+	}
+	if !x.Entries() {
+		if len(w.cands) == 0 {
+			return none, true, nil
+		}
+		s := &w.sels[depth]
+		s.list, s.listed = append(s.list[:0], w.cands...), true
+
+		return some, true, nil
+	}
+	c, err := w.entryCodes(p.path)
+	if err != nil {
+		return none, true, err
+	}
+
+	return w.entryRows(c, x.Universe(), w.cands, depth), true, nil
+}
+
+// testCandidates keeps in w.cands the values of the column of ref, rows or
+// entries, that match p: from the decoded column when the block has it,
+// else from the pages that hold them.
+func (w *worker) testCandidates(p *pred, ref *part.ColumnRef, entries bool) error {
+	out := w.cands[:0]
+	if slot := p.path*kindSlots + int(vec.KindString) - 1; w.state[slot] == slotDecoded {
+		c := &w.cols[slot]
+		value := c.Bytes
+		if entries {
+			value = c.DictValue
+		}
+		for _, v := range w.cands {
+			if p.pat.Match(value(int(v))) {
+				out = append(out, v)
+			}
+		}
+		w.cands = out
+
+		return nil
+	}
+	read, pages, err := w.b.TextOf(ref, w.cands, &w.candText)
+	if err != nil {
+		return err
+	}
+	w.pagesRead += int64(read)
+	w.pagesSkipped += int64(pages - read)
+	t := &w.candText
+	for k, v := range w.cands {
+		if p.pat.Match(t.Data[t.Offsets[k]:t.Offsets[k+1]]) {
+			out = append(out, v)
+		}
+	}
+	w.cands = out
+
+	return nil
+}
+
+// narrowRows keeps in rows, ascending rows of the open block, those that
+// hold every token of p that the flat column of x lists, and reports
+// whether that settles p: a whole word that x lists.
+func (w *worker) narrowRows(p *pred, x *part.WordIndex, rows []uint32) ([]uint32, bool, error) {
+	if p.exact {
+		if i, ok := x.Find(p.word); ok {
+			var err error
+			w.other, err = x.AppendList(i, w.other[:0])
+
+			return intersectLists(rows, w.other), true, err
+		}
+	}
+	for _, word := range p.tokenWords {
+		i, ok := x.Find(word)
+		if !ok {
+			continue
+		}
+		var err error
+		if w.other, err = x.AppendList(i, w.other[:0]); err != nil {
+			return rows, false, err
+		}
+		if rows = intersectLists(rows, w.other); len(rows) == 0 {
+			break
+		}
+	}
+
+	return rows, false, nil
+}
+
+// intersectLists keeps in a, ascending, the values that b holds too.
+func intersectLists(a, b []uint32) []uint32 {
+	n, j := 0, 0
+	for _, v := range a {
+		for j < len(b) && b[j] < v {
+			j++
+		}
+		if j == len(b) {
+			break
+		}
+		if b[j] == v {
+			a[n] = v
+			n++
+		}
+	}
+
+	return a[:n]
+}
+
+// anyListed marks in m the rows of the open block whose value in the column
+// of ref holds p, a whole word searched in every column, when the column
+// lists it, and reports whether it did and whether every row holds it.
+func (w *worker) anyListed(p *pred, ref *part.ColumnRef, m []uint8, depth int) (listed, every bool, err error) {
+	if !p.exact || w.x.scanText {
+		return false, false, nil
+	}
+	x, err := w.b.Words(ref)
+	if x == nil || err != nil {
+		return false, false, err
+	}
+	i, ok := x.Find(p.word)
+	if !ok {
+		return false, false, nil
+	}
+	w.wordsByList++
+	w.decoded = true
+	if x.Rows(i) == w.rows {
+		return true, true, nil
+	}
+	if w.idx2, err = x.AppendList(i, w.idx2[:0]); err != nil {
+		return true, false, err
+	}
+	if !x.Entries() {
+		for _, r := range w.idx2 {
+			m[r] = 0xFF
+		}
+
+		return true, false, nil
+	}
+	c := &w.anyCode
+	if _, ok, err := w.b.DecodeCodes(ref, c); err != nil || !ok {
+		return true, false, cmp.Or(err, part.ErrCorrupt)
+	}
+	w.table = sized(w.table, max(x.Universe(), 256))
+	clear(w.table)
+	for _, e := range w.idx2 {
+		w.table[e] = 0xFF
+	}
+	other := w.mask(depth + 1)
+	if len(c.Codes8) != 0 {
+		vec.MaskLookup8(other, c.Codes8, w.table)
+	} else {
+		vec.MaskLookup16(other, c.Codes16, w.table)
+	}
+	// Rows without a value are decoded as code 0.
+	if c.Valid != nil && w.table[0] != 0 {
+		vec.MaskAndBitmap(other, c.Valid)
+	}
+	vec.MaskOr(m, m, other)
+
+	return true, false, nil
+}

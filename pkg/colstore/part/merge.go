@@ -144,6 +144,9 @@ func MergeRangeLimit(w *Writer, srcs []*Part, blockRows int, lo, hi []byte, limi
 		m.cursors = append(m.cursors, c)
 	}
 	err := m.planShared()
+	if err == nil && afterSharedPlan != nil {
+		afterSharedPlan()
+	}
 	if err == nil {
 		err = m.run()
 	}
@@ -155,6 +158,10 @@ func MergeRangeLimit(w *Writer, srcs []*Part, blockRows int, lo, hi []byte, limi
 
 	return err
 }
+
+// afterSharedPlan, when set, runs between a merge's plan of the columns it
+// shares and its first block.
+var afterSharedPlan func()
 
 // shortShare is how many blocks a merge writes for every block under half
 // of its row limit that it writes before its last.

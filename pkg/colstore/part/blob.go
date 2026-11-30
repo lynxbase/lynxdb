@@ -24,8 +24,24 @@ const sectionWindow = 1 << 20
 var (
 	codecOnce sync.Once
 	encoders  [3]*zstd.Encoder
-	decoder   *zstd.Decoder
+	// literals holds, for the faster levels, an encoder that entropy-codes
+	// the bytes of a zstd block in which it finds nothing to match; those
+	// of encoders store them as they are.
+	literals [3]*zstd.Encoder
+	decoder  *zstd.Decoder
 )
+
+// literalShare is the share of a section, one in this many, that the
+// faster levels must save before they are trusted to have found what there
+// is to save: a section they shrink less is coded again by literals, which
+// is kept when it saves that share. Random text of a small alphabet has
+// nothing to match, and the faster levels store it as it is: of 256 KiB of
+// 32-digit hexadecimal ids, the default level keeps 100% in 28 µs on one
+// core and the literals 50.0% in 212 µs (the better level: 50.2% in
+// 760 µs), and of base64 75%. Presence bitmaps that they shrink by a few
+// percent stay as they are: on 10m OTel log events the coded bitmaps of
+// a sparse column saved 4% and took 40% longer to read.
+const literalShare = 8
 
 // Level selects the compression effort of a part.
 type Level uint8
@@ -49,6 +65,9 @@ func codecs() {
 		encoders[LevelFast], _ = zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedDefault), zstd.WithEncoderCRC(false), window)
 		encoders[LevelCompact], _ = zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedBetterCompression), zstd.WithEncoderCRC(false))
 		encoders[LevelFastest], _ = zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedFastest), zstd.WithEncoderCRC(false), window)
+		lit := zstd.WithAllLitEntropyCompression(true)
+		literals[LevelFast], _ = zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedDefault), zstd.WithEncoderCRC(false), window, lit)
+		literals[LevelFastest], _ = zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedFastest), zstd.WithEncoderCRC(false), window, lit)
 		decoder, _ = zstd.NewReader(nil, zstd.WithDecoderConcurrency(0))
 	})
 }
@@ -79,6 +98,8 @@ type blobCodec struct {
 	level Level
 	lz    lz4.Compressor
 	pack  packScratch
+	// again holds a section coded a second time by literals.
+	again []byte
 }
 
 // appendPackedBlob appends payload, strings of length stride laid end to
@@ -121,6 +142,12 @@ func (bc *blobCodec) appendBlob(dst, payload []byte, scratch *[]byte) []byte {
 		} else {
 			codecs()
 			*scratch = encoders[bc.level].EncodeAll(payload, (*scratch)[:0])
+			if lit, share := literals[bc.level], len(payload)/literalShare; lit != nil && len(*scratch) > len(payload)-share {
+				bc.again = lit.EncodeAll(payload, bc.again[:0])
+				if len(bc.again) <= len(payload)-share {
+					*scratch, bc.again = bc.again, *scratch
+				}
+			}
 		}
 		if c := *scratch; len(c) != 0 && len(c)+binary.MaxVarintLen32 < len(payload) {
 			dst = binary.AppendUvarint(dst, uint64(len(c))<<2|kind)
@@ -150,6 +177,11 @@ func readBlob(src []byte, buf *[]byte) (payload, rest []byte, stored bool, err e
 		}
 
 		return src[:size], src[size:], true, nil
+	}
+	// A caller that gives no room for decoded bytes reads stored sections
+	// alone.
+	if buf == nil {
+		return nil, nil, false, ErrCorrupt
 	}
 	rawLen, n := binary.Uvarint(src)
 	if n <= 0 || size > uint64(len(src)-n) || rawLen > maxSectionSize {

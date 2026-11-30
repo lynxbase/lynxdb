@@ -312,3 +312,110 @@ func TestScanByTimeTakesEveryBlockThatNoBoundRulesOut(t *testing.T) {
 		}
 	}
 }
+
+// TestScanByTimeOpensOnlyAFirstBlockThatFillsTheResult requires of a scan
+// for the latest rows that opens its first block alone, a block that holds
+// every row the caller keeps, that it opens that block and no other,
+// however its goroutines fall.
+func TestScanByTimeOpensOnlyAFirstBlockThatFillsTheResult(t *testing.T) {
+	const top, workers, want = 1_000_000, 32, 100
+	// span returns n times from from up, kept by keep when match is set.
+	matches := map[int64]bool{}
+	span := func(from, n int64, match bool) []int64 {
+		var times []int64
+		for i := int64(0); i < n; i++ {
+			times = append(times, from+i)
+			if match {
+				matches[from+i] = true
+			}
+		}
+
+		return times
+	}
+	for _, c := range []struct {
+		name string
+		// held is the number of the latest rows that the first block the
+		// scan opens holds.
+		held int64
+	}{{"the first block fills the result", 120}} {
+		t.Run(c.name, func(t *testing.T) {
+			clear(matches)
+			// The latest block holds none of the rows; then the block that
+			// the scan opens first; then one of rows far back that fill the
+			// result; then blocks whose latest row is not kept, every third
+			// of which holds kept rows far back; then a block of the rows
+			// that follow those of the first; then older blocks.
+			blocks := [][]int64{
+				span(top-50, 51, false),
+				append(span(0, 100, false), span(top-200, c.held, true)...),
+				append(span(1000, 199, true), top-300),
+			}
+			for k := int64(1); k <= 38; k++ {
+				blocks = append(blocks, append(span(2000*k+5000, 150, k%3 == 0), top-400-10*k))
+			}
+			blocks = append(blocks, span(top-1000, 199, true))
+			for k := int64(0); k < 60; k++ {
+				blocks = append(blocks, span(200_000+k*1000, 150, true))
+			}
+			var buf bytes.Buffer
+			w := part.NewWriter(&buf, part.Options{})
+			batch := shred.NewBatch(shred.Options{})
+			for _, times := range blocks {
+				batch.Reset()
+				for _, n := range times {
+					tag := "s"
+					if matches[n] {
+						tag = "s f"
+					}
+					if err := batch.AddJSON(fmt.Appendf(nil, `{"n":%d,"tag":"%s"}`, n, tag), n); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := w.WriteBatch(batch); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := w.Close(); err != nil {
+				t.Fatal(err)
+			}
+			p, err := part.Open(buf.Bytes())
+			if err != nil {
+				t.Fatal(err)
+			}
+			tbl := NewTable()
+			defer tbl.Close()
+			if err := tbl.Apply([]*Handle{NewHandle(p, nil)}, nil); err != nil {
+				t.Fatal(err)
+			}
+			snap := tbl.Snapshot()
+			defer snap.Release()
+			var wanted []int64
+			for n := range matches {
+				wanted = append(wanted, n)
+			}
+			slices.Sort(wanted)
+			slices.Reverse(wanted)
+			wanted = wanted[:want]
+			keep := func(_ *part.Part, n int64) bool { return matches[n] }
+			opts := ScanOptions{ByTime: -1, Workers: 1, Tokens: tokenfilter.AppendHashes(nil, []byte("f"))}
+			got, least := scanFirst(t, snap, opts, want, keep, 0)
+			if !slices.Equal(got, wanted) {
+				t.Fatalf("one goroutine keeps %v, want %v", got, wanted)
+			}
+			opts.Workers = workers
+			for seed := uint64(0); seed < 8; seed++ {
+				got, stats := scanFirst(t, snap, opts, want, keep, seed)
+				if !slices.Equal(got, wanted) {
+					t.Fatalf("seed %d: kept %v, want %v", seed, got, wanted)
+				}
+				if stats.Blocks != least.Blocks {
+					t.Fatalf("seed %d: %d blocks opened, one goroutine opens %d", seed, stats.Blocks, least.Blocks)
+				}
+			}
+			if c.held >= want && least.Blocks != 1 {
+				t.Fatalf("%d blocks opened where the first fills the result", least.Blocks)
+			}
+			t.Logf("%d blocks opened", least.Blocks)
+		})
+	}
+}

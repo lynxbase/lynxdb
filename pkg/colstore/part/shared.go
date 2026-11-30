@@ -8,6 +8,7 @@ import (
 	"math"
 	"math/bits"
 	"sort"
+	"sync"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
 	"github.com/lynxbase/lynxdb/pkg/mem"
@@ -43,7 +44,8 @@ const (
 	shareRun     = 64
 	shareRepeats = 64
 	// shareSkip is the number of parts a writer writes before it thinks
-	// again of sharing a column that it found not worth it.
+	// again of sharing a column that it found not worth it, unless a part
+	// holds twice as many of its values.
 	shareSkip = 16
 	// minFlatValue is the bytes a value that a column takes in the forms of
 	// single blocks from which a merge thinks of sharing it: the codes
@@ -655,6 +657,55 @@ func (w *Writer) sharedPlan(path string) *sharedPlan {
 	return w.plans[path]
 }
 
+// ShareSkips holds what the writers of one store keep of the columns that
+// one of them found not worth sharing: the parts that they leave each alone
+// in, and the values of the part that it was found so in. A store's writers
+// may write parts at once, which its lock orders; a store of its own keeps
+// one store's parts from steering another's.
+type ShareSkips struct {
+	mu sync.Mutex
+	m  map[string]shareSkipped
+}
+
+type shareSkipped struct {
+	left   uint8
+	values int
+}
+
+// skipShare leaves the column at path alone in the parts that the writers
+// of the store write next, which hold fewer than twice values of it.
+func (w *Writer) skipShare(path string, values int) {
+	s := w.opts.Skips
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.m == nil {
+		s.m = map[string]shareSkipped{}
+	}
+	s.m[path] = shareSkipped{left: shareSkip, values: values}
+}
+
+// skipsShare reports whether the part being written, which holds total
+// values of the column at path, leaves it alone, and counts the part.
+func (w *Writer) skipsShare(path string, total int) bool {
+	s := w.opts.Skips
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	sk := s.m[path]
+	if sk.left == 0 || total >= 2*sk.values {
+		return false
+	}
+	sk.left--
+	s.m[path] = sk
+
+	return true
+}
+
 func (w *Writer) setPlan(sp *sharedPlan) {
 	if w.plans == nil {
 		w.plans = map[string]*sharedPlan{}
@@ -667,10 +718,7 @@ func (w *Writer) setPlan(sp *sharedPlan) {
 // alone in the parts it writes next.
 func (w *Writer) dropPlan(sp *sharedPlan, skip bool) {
 	if skip {
-		if w.shareSkip == nil {
-			w.shareSkip = map[string]uint8{}
-		}
-		w.shareSkip[sp.path] = shareSkip
+		w.skipShare(sp.path, int(sp.planned))
 	}
 	delete(w.plans, sp.path)
 	w.planned--
@@ -756,9 +804,7 @@ func (w *Writer) shareColumn(path string, runs []valueRun, total int) {
 	if total < minSharedValues {
 		return
 	}
-	if left := w.shareSkip[path]; left > 0 {
-		w.shareSkip[path] = left - 1
-
+	if w.skipsShare(path, total) {
 		return
 	}
 	// A column of strings of many lengths is not one of identifiers.
@@ -777,10 +823,7 @@ func (w *Writer) shareColumn(path string, runs []valueRun, total int) {
 	set := valueSets.Get()
 	reject := func() {
 		valueSets.Put(set)
-		if w.shareSkip == nil {
-			w.shareSkip = map[string]uint8{}
-		}
-		w.shareSkip[path] = shareSkip
+		w.skipShare(path, total)
 	}
 	for pass := 0; pass < 2; pass++ {
 		for _, r := range runs {
@@ -1230,7 +1273,6 @@ func (w *Writer) copyChunks(src *Part, i int, data, ents []byte) error {
 	if err := src.OpenBlock(i, b); err != nil {
 		return err
 	}
-	w.block = w.block[:0]
 	order := w.order[:0]
 	for k := 0; k < len(ents)/dirEntrySize; k++ {
 		order = append(order, int32(k))
@@ -1239,6 +1281,13 @@ func (w *Writer) copyChunks(src *Part, i int, data, ents []byte) error {
 		return binary.LittleEndian.Uint32(ents[int(order[a])*dirEntrySize+12:]) < binary.LittleEndian.Uint32(ents[int(order[b])*dirEntrySize+12:])
 	})
 	w.order = order
+	// The presence sections that columns share lie ahead of the chunks,
+	// where the offsets that the chunks hold of them stay right.
+	lead := uint32(len(data))
+	if len(order) > 0 {
+		lead = min(lead, binary.LittleEndian.Uint32(ents[int(order[0])*dirEntrySize+12:]))
+	}
+	w.block = append(w.block[:0], data[:lead]...)
 	for _, k := range order {
 		e := ents[int(k)*dirEntrySize:]
 		id, count := binary.LittleEndian.Uint32(e), int(binary.LittleEndian.Uint32(e[8:]))
@@ -1262,9 +1311,13 @@ func (w *Writer) copyChunks(src *Part, i int, data, ents []byte) error {
 			continue
 		}
 		// The bytes taken over get a checksum of the copy's own, so they
-		// are checked against the block's here.
+		// are checked against the block's here: those before the index of
+		// the column's words, which the codes leave out.
 		ref, ok := b.Column(id, vec.KindString)
-		if !ok || ref.bad || count == 0 || count != ref.Count || !b.checked(ref, chunk) {
+		if !ok || ref.bad || count == 0 || count != ref.Count || ref.length > length {
+			return ErrCorrupt
+		}
+		if chunk = chunk[:ref.length]; !b.checked(ref, chunk) {
 			return ErrCorrupt
 		}
 		rest := chunk
@@ -1341,7 +1394,7 @@ func (w *Writer) patchCopied(ents, stats []byte) []byte {
 
 			continue
 		}
-		if n := statSize(stats, old, vec.Kind(e[4]), e[5]); n > 0 {
+		if n := statSize(stats, old, vec.Kind(e[4]), e[5], e[6]); n > 0 {
 			w.stats = append(w.stats, stats[old:int(old)+n]...)
 		}
 	}

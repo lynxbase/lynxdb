@@ -23,10 +23,21 @@ func indexEntry(ix columnar.IndexStats) map[string]interface{} {
 		"time_fields":     ix.Settings.TimeFields,
 		"partition":       config.Duration(ix.Settings.Partition).String(),
 		"part_dictionary": ix.Settings.PartDictionary,
+		"word_index":      ix.Settings.WordIndex,
 	}
 	if ix.Rows > 0 {
 		entry["first_event"] = ix.First.Format(time.RFC3339Nano)
 		entry["last_event"] = ix.Last.Format(time.RFC3339Nano)
+	}
+	if len(ix.Writes) > 0 {
+		writes := make([]map[string]interface{}, 0, len(ix.Writes))
+		for _, t := range ix.Writes {
+			writes = append(writes, map[string]interface{}{
+				"tier": t.Tier, "parts": t.Parts, "rows": t.Rows, "blocks": t.Blocks,
+				"blocks_copied": t.Copied, "blocks_listed": t.Indexed,
+			})
+		}
+		entry["writes_by_tier"] = writes
 	}
 
 	return entry

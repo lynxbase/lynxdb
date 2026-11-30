@@ -436,8 +436,13 @@ func TestPickMergesGroupsRunsByTier(t *testing.T) {
 	if len(all) != 1 || len(all[0]) != 9 {
 		t.Fatalf("compaction picked %v", all)
 	}
-	if sets := pickMerges(parts[:1], 2, true); sets != nil {
-		t.Fatalf("compaction of one run picked %v", sets)
+	// A flushed run alone is written again, for the lists of its words; a
+	// merged one is not.
+	if sets := pickMerges(parts[:1], 2, true); len(sets) != 1 || len(sets[0]) != 1 {
+		t.Fatalf("compaction of one flushed run picked %v", sets)
+	}
+	if sets := pickMerges(parts[len(parts)-1:], 2, true); sets != nil {
+		t.Fatalf("compaction of one merged run picked %v", sets)
 	}
 }
 

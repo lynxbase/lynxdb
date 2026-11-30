@@ -54,16 +54,15 @@ func answered(ctx context.Context, sq *ir.Subquery, tables Tables, opts Options)
 	if err != nil {
 		return nil, nil, fmt.Errorf("subquery: %w", err)
 	}
-	rows := res.Maps()
 	switch sq.Mode {
 	case ir.SubqueryExists:
-		return ir.BoolLit(len(rows) > 0), res.Warnings, nil
+		return ir.BoolLit(res.Len() > 0), res.Warnings, nil
 	case ir.SubqueryScalar:
-		switch len(rows) {
+		switch res.Len() {
 		case 0:
 			return ir.NullLit(), res.Warnings, nil
 		case 1:
-			lit, err := literalOf(rows[0][names[0]])
+			lit, err := literalOf(res.Values(names[0])[0])
 
 			return lit, res.Warnings, err
 		}
@@ -74,9 +73,12 @@ func answered(ctx context.Context, sq *ir.Subquery, tables Tables, opts Options)
 		return nil, nil, fmt.Errorf("subquery: %d columns for a test of %d values", len(names), len(sq.Args))
 	}
 	if len(sq.Args) == 1 {
-		list := make([]ir.Expr, len(rows))
-		for i, row := range rows {
-			if list[i], err = literalOf(row[names[0]]); err != nil {
+		// The values of a long list are read from their column: a map for
+		// each row would take several times their bytes.
+		values := res.Values(names[0])
+		list := make([]ir.Expr, len(values))
+		for i, v := range values {
+			if list[i], err = literalOf(v); err != nil {
 				return nil, nil, err
 			}
 		}
@@ -87,6 +89,7 @@ func answered(ctx context.Context, sq *ir.Subquery, tables Tables, opts Options)
 		return &ir.InList{X: sq.Args[0], List: list, Not: sq.Not}, res.Warnings, nil
 	}
 	// A tuple is among the rows where it equals one of them in every value.
+	rows := res.Maps()
 	equal := make([]ir.Expr, len(rows))
 	for i, row := range rows {
 		all := make([]ir.Expr, len(names))

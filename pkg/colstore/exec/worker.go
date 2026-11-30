@@ -30,13 +30,35 @@ type selection struct {
 type scratch struct {
 	pathID []uint32
 	pathOK []bool
-	// ahead holds the path ids in the open part of the paths that the
-	// filter reads, first, and of the others; filtered counts the first.
-	ahead    []uint32
-	filtered int
-	refs     []*part.ColumnRef
-	state    []uint8
-	cols     []vec.Column
+	// probed holds, per probe of the filter, what the open block's token
+	// filters said of its tokens: probeNot when not asked yet. wordAt holds
+	// what the index of words of the open block said of the probe's word:
+	// 0 when not asked yet, -1 when it lists none, its number plus 1 else.
+	probed []uint8
+	wordAt []int32
+	// entryCols holds, per path, the codes of the dictionary of the open
+	// block's string column there, read without its entries when
+	// entryColsOK marks them.
+	entryCols   []vec.Column
+	entryColsOK []bool
+	// cands and other hold the values that the lists of a match leave to
+	// it, and candText their text.
+	cands, other []uint32
+	candText     vec.Column
+	// wants says what the plan reads of the paths of the open part: first
+	// of the filter's paths that a block asks for as it opens (query.use),
+	// up to early; then of the filter's other paths, up to filtered; then
+	// of the paths of the rest of the plan.
+	wants           []part.Want
+	early, filtered int
+	// wantAt numbers the path of each of the filter's wants, up to
+	// filtered, among the plan's, and unset
+	// marks the paths that a leaf of the filter reads in the open block.
+	wantAt []int
+	unset  []bool
+	refs   []*part.ColumnRef
+	state  []uint8
+	cols   []vec.Column
 	// used marks the columns that the query decoded.
 	used []bool
 	// seen holds, per column slot, which rows of the open block hold a value
@@ -70,6 +92,7 @@ type scratch struct {
 	// anyMay marks the columns whose token filter admits its pattern, and
 	// anyRows holds the rows of the values of a column with gaps.
 	anyCol  vec.Column
+	anyCode vec.Column
 	idx2    []uint32
 	anyMay  vec.Bitmap
 	anyRows []uint32
@@ -113,6 +136,9 @@ type worker struct {
 	whole  bool
 	// decoded records that the block had a column decoded.
 	decoded bool
+	// fault holds an error that a probe of the token filters or a read of an
+	// index of words met in the open block, which its evaluation returns.
+	fault error
 	// place is the place in the table of the first row that the worker sees
 	// of the open block, for plans that locate rows.
 	place int64
@@ -122,6 +148,13 @@ type worker struct {
 	// searched and unsearched count the columns that matches over every
 	// string column decoded and those that a token filter spared them.
 	searched, unsearched int64
+	// wordsByList, wordsByFilter and wordsByText count the words of the
+	// filter that a block's lists, its token filters or its text settled,
+	// and byDirectory the blocks whose rows a count took from a directory.
+	wordsByList, wordsByFilter, wordsByText, byDirectory int64
+	// pagesRead and pagesSkipped count the pages of text that a search of
+	// some rows of a column decoded and those it left.
+	pagesRead, pagesSkipped int64
 	// judged holds what the predicates of the query give for the strings of
 	// the part dictionaries that the worker met; judgedColumns counts the
 	// columns of blocks that it filtered by their codes, and ruledOut those
@@ -146,6 +179,9 @@ func newWorker(x *execution) *worker {
 	slots := len(q.paths) * kindSlots
 	s.pathID = fit(s.pathID, len(q.paths))
 	s.pathOK = fit(s.pathOK, len(q.paths))
+	s.probed = fit(s.probed, q.probes+1)
+	s.wordAt = fit(s.wordAt, q.probes+1)
+	s.entryCols, s.entryColsOK = fit(s.entryCols, len(q.paths)), fit(s.entryColsOK, len(q.paths))
 	s.refs = fit(s.refs, slots)
 	s.state = fit(s.state, slots)
 	s.cols = fit(s.cols, slots)
@@ -254,6 +290,9 @@ func (w *worker) held() int {
 	for i := range w.seen {
 		n += w.seen[i].Retained()
 	}
+	for i := range w.entryCols {
+		n += w.entryCols[i].Retained()
+	}
 	for i := range w.codes {
 		n += 4 * used(w.codes[i])
 	}
@@ -268,31 +307,30 @@ func (w *worker) held() int {
 		n += 8*used(w.ints[i]) + used(w.valids[i])
 	}
 
-	return n + used(w.table) + 4*used(w.idx) + w.anyCol.Retained() + 4*cap(w.idx2) + 8*cap(w.anyMay) + 4*cap(w.anyRows) + w.scratch.agg.held() + w.row.held()
+	n += 4*cap(w.cands) + 4*cap(w.other) + w.candText.Retained()
+
+	return n + used(w.table) + 4*used(w.idx) + w.anyCol.Retained() + w.anyCode.Retained() + 4*cap(w.idx2) + 8*cap(w.anyMay) + 4*cap(w.anyRows) + w.scratch.agg.held() + w.row.held()
 }
 
 // open points the worker at a block.
 func (w *worker) open(p *part.Part, b *part.Block) {
 	if p != w.p {
 		w.p = p
-		if w.x.condition != "" && w.q.byTime < 0 && len(w.q.opts.ColumnTokens) != 0 {
+		if w.x.condition != "" && w.q.byTime < 0 && (len(w.q.opts.ColumnTokens) != 0 || len(w.q.opts.Either) != 0) {
 			w.pageMisses = p.Misses(w.x.condition)
 		}
-		w.ahead, w.filtered = w.ahead[:0], 0
 		for i, name := range w.q.paths {
 			w.pathID[i], w.pathOK[i] = p.PathID(name)
-			if w.pathOK[i] {
-				w.ahead = append(w.ahead, w.pathID[i])
-				if i < w.q.filtered {
-					w.filtered++
-				}
-			}
 		}
+		w.wants = w.wantedAhead(w.wants[:0])
 	}
 	if w.x.ords != nil {
 		w.place = int64(w.x.ords[p])<<44 | int64(b.Index())<<16
 	}
-	w.b, w.rows, w.decoded = b, b.Rows, false
+	w.b, w.rows, w.decoded, w.fault = b, b.Rows, false, nil
+	clear(w.probed)
+	clear(w.wordAt)
+	clear(w.entryColsOK)
 	clear(w.state)
 	clear(w.seenOK)
 	clear(w.codesOK)
@@ -412,6 +450,146 @@ func (w *worker) presence(path int, kind vec.Kind) (vec.Bitmap, error) {
 	}
 
 	return w.seen[s].Valid, nil
+}
+
+// wantedAhead appends to wants what the plan reads of the paths of the open
+// part, in the order of worker.wants, and sets early and filtered.
+func (w *worker) wantedAhead(wants []part.Want) []part.Want {
+	q := w.q
+	w.wantAt = w.wantAt[:0]
+	for pass := range 2 {
+		for i := range q.filtered {
+			if use, early := q.use(i, w.x.scanText); w.pathOK[i] && early == (pass == 0) {
+				wants = append(wants, part.Want{ID: w.pathID[i], Use: use})
+				w.wantAt = append(w.wantAt, i)
+			}
+		}
+		if pass == 0 {
+			w.early = len(wants)
+		}
+	}
+	w.filtered = len(wants)
+	for i := q.filtered; i < len(q.paths); i++ {
+		if w.pathOK[i] {
+			wants = append(wants, part.Want{ID: w.pathID[i]})
+		}
+	}
+
+	return wants
+}
+
+// aheadOpen asks for the paths of the filter that were not asked for as
+// the block opened and that a leaf of p reads in it: those of the leaves
+// that the block's statistics, constants, token filters and lists leave
+// open.
+func (w *worker) aheadOpen(p *pred) {
+	if w.early == w.filtered {
+		return
+	}
+	w.unset = sized(w.unset, len(w.q.paths))
+	clear(w.unset)
+	if !w.markOpen(p) {
+		w.b.Ahead(w.wants[w.early:w.filtered])
+
+		return
+	}
+	n := w.early
+	for k := w.early; k < w.filtered; k++ {
+		if w.unset[w.wantAt[k]] {
+			w.wants[n], w.wants[k] = w.wants[k], w.wants[n]
+			w.wantAt[n], w.wantAt[k] = w.wantAt[k], w.wantAt[n]
+			n++
+		}
+	}
+	w.b.Ahead(w.wants[w.early:n])
+}
+
+// markOpen marks in w.unset the paths that the leaves of p which decide
+// leaves open read, and reports false for a node whose paths it cannot
+// tell.
+func (w *worker) markOpen(p *pred) bool {
+	if w.decide(p) != some {
+		return true
+	}
+	switch p.kind {
+	case predAnd, predOr, predNot:
+		if p.within {
+			w.unset[p.path] = true
+		}
+		for _, a := range p.args {
+			if !w.markOpen(a) {
+				return false
+			}
+		}
+
+		return true
+	case predStrEq, predStr, predNum, predBool, predHas:
+		w.unset[p.path] = true
+
+		return true
+	}
+
+	return false
+}
+
+// use returns what the plan reads of the path numbered i, one of the
+// filter's, and whether a block asks for that as it opens: of a path that
+// the filter looks up words in, before the filter reads its index, and of
+// every path of the filter of a plan that returns rows, which reads them in
+// the few blocks it opens. The other paths of the filter are asked for once
+// it may need them.
+func (q *query) use(i int, scanText bool) (part.Use, bool) {
+	switch {
+	case !q.words[i] || scanText:
+		return part.UseValues, q.agg == nil
+	case q.values[i]:
+		return part.UseBoth, true
+	case countsWords(q):
+		return part.UseCounts, true
+	}
+
+	return part.UseLists, true
+}
+
+// countsWords reports whether a count of rows of q may take its number from
+// the directory of an index of words: whether it counts the rows of one
+// whole word, alone or with conditions that may hold for every row of a
+// block.
+func countsWords(q *query) bool {
+	if q.agg == nil || !q.agg.rowsOnly || len(q.agg.keys) != 0 || q.filter == nil {
+		return false
+	}
+	p := q.filter
+	if p.kind == predAnd {
+		p = nil
+		for _, a := range q.filter.args {
+			switch {
+			case a.kind == predStr && a.exact:
+				if p != nil {
+					return false
+				}
+				p = a
+			case looksUpWords(a):
+				return false
+			}
+		}
+	}
+
+	return p != nil && p.kind == predStr && p.exact
+}
+
+// looksUpWords reports whether p or a node under it looks up a whole word.
+func looksUpWords(p *pred) bool {
+	if p.kind == predStr && p.exact {
+		return true
+	}
+	for _, a := range p.args {
+		if looksUpWords(a) {
+			return true
+		}
+	}
+
+	return false
 }
 
 // has reports whether a row of the open block holds a value of kind at path.

@@ -29,8 +29,10 @@ type resolver struct {
 	// cells and spans are what the resolver read of whole rows.
 	cells []cell
 	spans []fieldSpan
-	// rows holds the rows of the picks of one block.
-	rows []uint32
+	// rows holds the rows of the picks of one block, and wants its fields
+	// for Block.Ahead.
+	rows  []uint32
+	wants []part.Want
 }
 
 func (r *resolver) resetBytes() {

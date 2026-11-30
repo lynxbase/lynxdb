@@ -110,6 +110,9 @@ const (
 type Store struct {
 	dir  *Dir
 	opts StoreOptions
+	// writes counts, by tier, what the writes of parts held since the
+	// store opened.
+	writes [maxCountedTier + 1]tierCounts
 
 	wake    chan struct{}
 	done    chan struct{}
@@ -246,6 +249,9 @@ func OpenStore(path string, opts StoreOptions) (*Store, error) {
 		part.SetDictionaryMemory(int64(memory / dictionaryMemoryShare))
 	}
 	opts.Part.Ordered, opts.Part.SortKey = true, opts.SortKey
+	// The writers of the store's parts remember the columns they found not
+	// worth sharing; those of another store do not see it.
+	opts.Part.Skips = new(part.ShareSkips)
 	// The time fields are times, which free-text search does not split
 	// into words.
 	opts.Part.NoWords = opts.TimeFields
@@ -662,9 +668,11 @@ func (s *Store) writeBuffers(age time.Duration, full bool) error {
 		s.flushWrites.Add(1)
 		var files []*PartFile
 		if files, err = s.writeRuns(taken, rec.sorted, nil); err == nil {
-			if err = s.publishFlush(rec, files); err == nil {
-				s.noteArrival(files)
-			}
+			// The arrival is noted before the runs show in the table, so
+			// that a merge that sees them does not find their closed
+			// partitions quiet and merge them whole while rows arrive.
+			s.noteArrival(files)
+			err = s.publishFlush(rec, files)
 		}
 		s.flushWrites.Add(-1)
 		s.countRuns()
@@ -1040,7 +1048,7 @@ func (s *Store) MergeState() (running, due int) {
 			free = append(free, h)
 		}
 	}
-	whole := s.wholeDue(free)
+	whole, _ := s.wholeDue(free)
 	for _, set := range pickMerges(free, s.opts.MergeFanIn, false) {
 		if _, ok := whole[set[0].partition]; !ok {
 			due += len(set)
@@ -1213,7 +1221,9 @@ func pickMerges(parts []*Handle, fanIn int, compact bool) [][]sortedRun {
 			end++
 		}
 		if compact {
-			if end-first > 1 {
+			// A flushed run alone in its partition is written again too: a
+			// merge builds the lists of its words.
+			if end-first > 1 || runs[first].tier == 0 {
 				sets = append(sets, runs[first:end])
 			}
 		} else {
@@ -1281,32 +1291,62 @@ func (s *Store) noteArrival(files []*PartFile) {
 }
 
 // wholeDue returns the closed partitions among parts that are due to be
-// merged whole, each with the number of its runs: those of several runs of
-// which none holds seven eighths of the rows.
-func (s *Store) wholeDue(parts []*Handle) map[int64]int {
+// merged whole, each with the number of runs that its merge takes, and of
+// them those that a merged run settles, whose merge takes their flushed
+// runs alone.
+func (s *Store) wholeDue(parts []*Handle) (runs map[int64]int, settled map[int64]bool) {
 	width := int64(s.opts.Partition)
 	if width <= 0 || s.opts.MergeFanIn < 2 {
-		return nil
+		return nil, nil
 	}
 	now, grace := timeNow().UnixNano(), min(width, int64(time.Hour))
-	rows, most, runs := map[int64]uint64{}, map[uint64]uint64{}, map[int64]int{}
+	closed := parts[:0:0]
 	for _, h := range parts {
-		if !s.endsBy(h.Partition, now-grace) {
-			continue
+		if s.endsBy(h.Partition, now-grace) {
+			closed = append(closed, h)
 		}
-		if _, seen := most[h.Run]; !seen {
-			runs[h.Partition]++
-		}
-		rows[h.Partition] += h.Rows
-		most[h.Run] += h.Rows
 	}
+	taken, settled := wholeRuns(closed)
+	runs = map[int64]int{}
+	for k := range taken {
+		runs[k.partition]++
+	}
+
+	return runs, settled
+}
+
+// partRun names the parts of one run in one partition: the runs that
+// flushes write span the partitions of their rows.
+type partRun struct {
+	partition int64
+	run       uint64
+}
+
+// wholeRuns returns the runs that the whole merges of the partitions of
+// parts take: every run of a partition, unless a merged run holds seven
+// eighths of its rows, which settles the partition, and then its flushed
+// runs alone. A flushed run is taken even alone, as a merge builds the
+// lists of its words.
+func wholeRuns(parts []*Handle) (map[partRun]bool, map[int64]bool) {
+	rows, held := map[int64]uint64{}, map[partRun]uint64{}
 	for _, h := range parts {
-		if n, closed := runs[h.Partition]; closed && (n < 2 || most[h.Run]*8 >= rows[h.Partition]*7) {
-			delete(runs, h.Partition)
+		rows[h.Partition] += h.Rows
+		held[partRun{h.Partition, h.Run}] += h.Rows
+	}
+	settled := map[int64]bool{}
+	for _, h := range parts {
+		if h.Tier > 0 && held[partRun{h.Partition, h.Run}]*8 >= rows[h.Partition]*7 {
+			settled[h.Partition] = true
+		}
+	}
+	taken := map[partRun]bool{}
+	for _, h := range parts {
+		if h.Tier == 0 || !settled[h.Partition] {
+			taken[partRun{h.Partition, h.Run}] = true
 		}
 	}
 
-	return runs
+	return taken, settled
 }
 
 // leaveToWhole drops the merges by tier in the partitions that are due to
@@ -1317,7 +1357,7 @@ func (s *Store) wholeDue(parts []*Handle) map[int64]int {
 // runs stay few while rows keep arriving. merging names the partitions that
 // a merge under way reads.
 func (s *Store) leaveToWhole(sets [][]sortedRun, parts []*Handle, merging map[int64]bool) [][]sortedRun {
-	due := s.wholeDue(parts)
+	due, settled := s.wholeDue(parts)
 	if len(due) == 0 {
 		return sets
 	}
@@ -1326,7 +1366,9 @@ func (s *Store) leaveToWhole(sets [][]sortedRun, parts []*Handle, merging map[in
 	for _, set := range sets {
 		p := set[0].partition
 		switch n, whole := due[p]; {
-		case !whole:
+		// The merge of a settled partition takes its flushed runs alone,
+		// whose merges by tier it does not repeat.
+		case !whole || settled[p]:
 			out = append(out, set)
 		case n >= most && !kept[p] && !merging[p]:
 			kept[p] = true
@@ -1354,11 +1396,11 @@ func (s *Store) recheck() {
 // again before they are given up.
 const spareIdle = 10 * time.Second
 
-// closedSet returns, for every partition that has closed and gone quiet,
-// that neither a merge under way nor a set of taken reads and of which no
-// single run holds seven eighths of the rows, all of its runs, in sets of at
-// most the widest a merge reads. They are merged side by side, under the
-// block budget of all merges.
+// closedSet returns, for every partition that has closed and gone quiet
+// and that neither a merge under way nor a set of taken reads, the runs
+// that its whole merge takes (wholeRuns), in sets of at most the widest a
+// merge reads. They are merged side by side, under the block budget of all
+// merges.
 func (s *Store) closedSet(free []*Handle, taken [][]sortedRun) [][]sortedRun {
 	width := int64(s.opts.Partition)
 	if width <= 0 || s.opts.MergeFanIn < 2 {
@@ -1369,25 +1411,17 @@ func (s *Store) closedSet(free []*Handle, taken [][]sortedRun) [][]sortedRun {
 	for _, set := range taken {
 		skip[set[0].partition] = true
 	}
-	rows, most := map[int64]uint64{}, map[uint64]uint64{}
 	var closed []*Handle
 	for _, h := range free {
 		if skip[h.Partition] || !s.endsBy(h.Partition, now-grace) || now-s.arrived[h.Partition] < int64(closedQuiet) {
 			continue
 		}
 		closed = append(closed, h)
-		rows[h.Partition] += h.Rows
-		most[h.Run] += h.Rows
 	}
-	settled := map[int64]bool{}
-	for _, h := range closed {
-		if most[h.Run]*8 >= rows[h.Partition]*7 {
-			settled[h.Partition] = true
-		}
-	}
+	whole, _ := wholeRuns(closed)
 	var open []*Handle
 	for _, h := range closed {
-		if !settled[h.Partition] {
+		if whole[partRun{h.Partition, h.Run}] {
 			open = append(open, h)
 		}
 	}
@@ -1495,16 +1529,15 @@ func (s *Store) mergeRuns(runs []sortedRun) error {
 	}
 	n := int(min(uint64(runtime.GOMAXPROCS(0)), max(1, rows/mergedPartRows)))
 	rm := &rangeMerges{s: s, srcs: srcs, runs: len(runs), samples: part.SampleKeys(srcs, n), opts: s.opts.Part}
-	if s.opts.FlushLevel != s.opts.Part.Level {
-		// Flushed runs are at another level, which their blocks would keep.
-		flushed := map[*part.Part]bool{}
-		for _, r := range runs {
-			for _, h := range r.parts {
-				flushed[h.Part] = r.tier == 0
-			}
+	// Flushed runs have no lists of words, and may be at another level:
+	// their blocks are encoded again, not taken over as they are stored.
+	flushed := map[*part.Part]bool{}
+	for _, r := range runs {
+		for _, h := range r.parts {
+			flushed[h.Part] = r.tier == 0
 		}
-		rm.opts.Stored = func(p *part.Part) bool { return !flushed[p] }
 	}
+	rm.opts.Stored = func(p *part.Part) bool { return !flushed[p] }
 	rm.meta = PartMeta{Run: s.dir.NewRun(), Tier: tier + 1, Partition: runs[0].partition}
 	cuts := rm.samples.Cuts(n)
 	for i := 0; i <= len(cuts); i++ {
@@ -1640,6 +1673,7 @@ func (rm *rangeMerges) merge(r *mergeRange) error {
 	if err := w.Close(); err != nil {
 		return err
 	}
+	rm.s.countWrites(rm.meta.Tier, w)
 	if len(rm.opts.SortKey) > 0 && pf.size >= 64<<20 {
 		return pf.writeRecentFields()
 	}
@@ -1732,4 +1766,47 @@ func (s *Store) giveWay() error {
 	}
 
 	return nil
+}
+
+// maxCountedTier is the highest tier whose writes are counted apart; higher
+// tiers count with it.
+const maxCountedTier = 7
+
+// tierCounts holds what the parts written at one tier held.
+type tierCounts struct {
+	parts, rows, blocks, copied, indexed atomic.Int64
+}
+
+// TierWrites tells what the parts written at a tier since the store opened
+// held: their rows and blocks, the blocks taken over as their source stored
+// them, and those whose lists of words were built.
+type TierWrites struct {
+	Tier                                 int
+	Parts, Rows, Blocks, Copied, Indexed int64
+}
+
+// countWrites adds the part that w wrote at tier to the counts.
+func (s *Store) countWrites(tier int, w *part.Writer) {
+	rows, blocks, copied, indexed := w.Counts()
+	c := &s.writes[min(max(tier, 0), maxCountedTier)]
+	c.parts.Add(1)
+	c.rows.Add(int64(rows))
+	c.blocks.Add(int64(blocks))
+	c.copied.Add(int64(copied))
+	c.indexed.Add(int64(indexed))
+}
+
+// Writes returns, by tier, what the parts that the store wrote since it
+// opened held, for the tiers it wrote at.
+func (s *Store) Writes() []TierWrites {
+	var out []TierWrites
+	for t := range s.writes {
+		c := &s.writes[t]
+		if n := c.parts.Load(); n > 0 {
+			out = append(out, TierWrites{Tier: t, Parts: n, Rows: c.rows.Load(), Blocks: c.blocks.Load(),
+				Copied: c.copied.Load(), Indexed: c.indexed.Load()})
+		}
+	}
+
+	return out
 }
