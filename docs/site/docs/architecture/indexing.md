@@ -6,7 +6,7 @@ description: How time bounds, sort keys, token filters, column statistics and ex
 
 # Indexing and Pruning
 
-A LynxDB index such as `web` is a named store. Inside it, each immutable part carries the metadata used to narrow a scan. A search reads candidate column blocks and verifies matches against the values in those blocks. There is no global term-to-row posting list to update when events arrive or when runs merge.
+A LynxDB index such as `web` is a named store. Inside it, each immutable part carries the metadata used to narrow a scan. A search reads candidate column blocks and verifies matches against the values in those blocks, or takes the rows of a word from the lists that a block keeps of its frequent words. There is no global term-to-row posting list to update when events arrive or when runs merge.
 
 ## From a scan to matching rows
 

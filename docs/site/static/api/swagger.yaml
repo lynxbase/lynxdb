@@ -2260,9 +2260,10 @@ components:
           type: array
           description: >-
             What the parts written since the index was opened held, by tier: 0 for the runs that
-            flushes write, higher for merges. Each tier gives its parts, rows and blocks, the blocks
-            a merge took over as their source stored them (blocks_copied), and those whose lists of
-            words were built (blocks_listed). Absent before the first write.
+            flushes write, higher for merges, every tier above 7 counted as 7. Each tier gives its
+            parts, rows and blocks, the blocks a merge took over as their source stored them
+            (blocks_copied), and those whose lists of words were built (blocks_listed). Absent
+            before the first write.
           items:
             type: object
             properties:

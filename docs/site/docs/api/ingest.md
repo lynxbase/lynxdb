@@ -211,6 +211,7 @@ curl -s localhost:3100/api/v1/indexes
 | `parts` | Columnar files the index holds |
 | `merges_running` | Merges of the index's files under way |
 | `runs_to_merge` | Sorted runs that background merging is still to merge, those of a past partition that waits for events to stop arriving included; the index is quiet when this and `merges_running` are both 0 |
+| `writes_by_tier` | What the parts written since the index was opened held, by tier: `tier` 0 for the runs that flushes write and higher for merges, with every tier above 7 counted as 7; `parts`, `rows` and `blocks`; `blocks_copied`, the blocks a merge took over as their source stored them; `blocks_listed`, those whose lists of words were built. Absent before the first write |
 | `first_event`, `last_event` | Times of the earliest and latest event; absent for an index without stored events |
 | `sort_key`, `time_fields`, `partition`, `part_dictionary` | The settings of the index, see [`PUT /indexes/{index}`](#put-indexesindex) |
 
