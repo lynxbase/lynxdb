@@ -16,8 +16,9 @@ The `storage` section sets defaults for new indexes and the flush interval for a
 | `storage.time_fields` | `LYNXDB_STORAGE_TIME_FIELDS` | `[_time, timestamp, "@timestamp", time, ts]` | Default timestamp field paths for new indexes, tried in this order. Use a comma-separated list in the environment variable. |
 | `storage.sort_key` | `LYNXDB_STORAGE_SORT_KEY` | `[]` | Default sort key for new indexes. An empty key orders rows by event time. Use a comma-separated list in the environment variable. See [Sort key](#sort-key). |
 | `storage.part_dictionary` | `LYNXDB_STORAGE_PART_DICTIONARY` | `false` | Whether new indexes keep part dictionaries. See [Part dictionary](#part-dictionary). |
+| `storage.word_index` | `LYNXDB_STORAGE_WORD_INDEX` | `true` | Whether new indexes keep lists of the frequent words of their large text columns. See [Word index](#word-index). |
 
-Changes to these server settings take effect on restart. Existing indexes reopen with their saved sort key, time fields, partition width and part dictionary setting.
+Changes to these server settings take effect on restart. Existing indexes reopen with their saved sort key, time fields, partition width, part dictionary and word index settings.
 
 ## Sort key
 
@@ -61,9 +62,21 @@ Two of them were slower on a cold run. The query for the longest spans took 19.2
 
 Set it for an index whose hot aggregations by such a field matter more than the load. With a sort key that includes the field, the setting made the store 11 to 13% smaller and the load 6 to 14% slower, and left the query times as they were.
 
+## Word index
+
+An index created with `word_index: true`, the default, lists in each block the rows of the words that many of its rows hold, in every string column large enough for a token filter of its own, and answers searches for those words from the lists; [Lists of frequent words](../architecture/indexing.md#lists-of-frequent-words) describes which words and what the lists answer. With `word_index: false` its merges build no lists, and its searches run as they do on flushed runs, by the token filters and the text. Set it for one index when you create it:
+
+```bash
+curl -s -X PUT localhost:3100/api/v1/indexes/metrics \
+  -H 'Content-Type: application/json' \
+  -d '{"word_index": false}'
+```
+
+`storage.word_index: false` makes it the default for indexes created afterwards. An index keeps the value it was created with, and a `settings.json` that lacks the field belongs to an index with lists. Turn it off for an index that is filtered by fields and aggregated rather than searched for words; the lists cost load time, as the [indexing guide](../architecture/indexing.md#lists-of-frequent-words) measures.
+
 ## Indexes
 
-An index is a store under `data_dir/indexes/<index>/`. Its `settings.json` records `sort_key`, `time_fields`, `partition` and `part_dictionary`. Create the index with [`PUT /api/v1/indexes/{index}`](../api/ingest.md#put-indexesindex) to set those values explicitly. The first ingest to a new index creates it with the server defaults. Use `GET /api/v1/indexes/{index}` to see the resolved settings. To use a different configuration for existing data, create another index with the desired settings and ingest the data into it.
+An index is a store under `data_dir/indexes/<index>/`. Its `settings.json` records `sort_key`, `time_fields`, `partition`, `part_dictionary` and `word_index`. Create the index with [`PUT /api/v1/indexes/{index}`](../api/ingest.md#put-indexesindex) to set those values explicitly. The first ingest to a new index creates it with the server defaults. Use `GET /api/v1/indexes/{index}` to see the resolved settings. To use a different configuration for existing data, create another index with the desired settings and ingest the data into it.
 
 An index name holds ASCII letters, digits, dots, hyphens and underscores. It must have no leading dot and fit within 255 bytes. Native ingest returns `400 VALIDATION_ERROR` for an invalid name.
 
@@ -129,6 +142,7 @@ storage:
   flush_interval: "1s"
   time_fields: ["_time", "timestamp", "@timestamp", "time", "ts", "event.created"]
   part_dictionary: false
+  word_index: true
 ```
 
 ## Related

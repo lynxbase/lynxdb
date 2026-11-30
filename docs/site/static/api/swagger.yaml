@@ -2295,6 +2295,9 @@ components:
         part_dictionary:
           type: boolean
           description: Whether the parts of the index keep a dictionary for the string columns whose values repeat across their blocks
+        word_index:
+          type: boolean
+          description: Whether the blocks of the index keep lists of the rows of the frequent words of their large text columns
     IndexResponse:
       type: object
       properties:
@@ -2325,6 +2328,12 @@ components:
             Keep one dictionary per part for the string columns whose values repeat across its blocks, which
             then store codes of it: a smaller index and faster hot aggregations and filters on those columns,
             for a slower load that holds more memory. Default `storage.part_dictionary`, which is `false`
+        word_index:
+          type: boolean
+          description: >-
+            Keep in each block lists of the rows of the words that many rows of a large text column hold,
+            which answer searches for those words, for a load that takes more time; `false` builds none, and
+            searches read the text. Default `storage.word_index`, which is `true`
     CompactResponse:
       type: object
       properties:
