@@ -231,7 +231,11 @@ func (l *queryLowering) text(t *querystring.Text) (branch, error) {
 		if len(tokens) == 0 {
 			return branch{}, nil
 		}
-		return branch{expr: o.tokens(fields, tokens)}, nil
+		expr := o.tokens(fields, tokens)
+		if equal, ok := l.value(t.Field, fields[0], strings.TrimSpace(t.Terms[0])); ok && !t.Run {
+			expr = &ir.Binary{Op: ir.OpOr, L: expr, R: equal, T: ir.Bool}
+		}
+		return branch{expr: expr}, nil
 	}
 	out := branch{boolean: true}
 	for _, term := range t.Terms {
@@ -338,19 +342,16 @@ func (l *queryLowering) regexp(r *querystring.Regexp) (branch, error) {
 
 // fuzzy returns the search for a token within a few edits of a term. The
 // number after its tilde says how many, and without one the fuzziness
-// option does, which is AUTO when it is not given.
+// option does, which is AUTO when it is not given. The fields are
+// resolved first, so that a field that is not there fails either way.
 func (l *queryLowering) fuzzy(n *querystring.Fuzzy) (branch, error) {
 	fields, err := l.targets(n.Field)
 	if err != nil {
 		return branch{}, err
 	}
-	tokens := tokenize(n.Term)
-	switch len(tokens) {
-	case 0:
+	term := strings.TrimSpace(n.Term)
+	if len(tokenize(term)) == 0 {
 		return branch{}, nil
-	case 1:
-	default:
-		return branch{}, unsupportedFeature(l.at, "%s: %s~ is several words, and a tilde takes one", l.call.Name, n.Term)
 	}
 	o := *l.o
 	if n.Fuzziness != "" {
@@ -361,7 +362,16 @@ func (l *queryLowering) fuzzy(n *querystring.Fuzzy) (branch, error) {
 	} else if !o.fuzzy.given {
 		o.fuzzy = autoFuzziness
 	}
-	return l.each(fields, func(f queryField) (ir.Expr, error) { return o.word(f.name(), tokens[0]), nil })
+	edits := o.fuzzy.of(term)
+	if edits == 0 {
+		// Without an edit the term is its words.
+		return l.text(&querystring.Text{Field: n.Field, Terms: []string{term}})
+	}
+	// The term is compared as it is written: time-out~1 is one edit from the
+	// token timeout, and no token holds its dash.
+	return l.each(fields, func(f queryField) (ir.Expr, error) {
+		return &ir.Search{Mode: ir.SearchFuzzy, Field: f.name(), Pattern: term, Edits: edits, PrefixLength: o.prefixLen, NoSwaps: o.noSwaps}, nil
+	})
 }
 
 // between returns the comparisons of a field with the bounds of a range.

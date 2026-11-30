@@ -75,8 +75,9 @@ func init() {
 		if len(tokens) == 0 {
 			return ir.BoolLit(o.zeroAll), nil
 		}
-		if o.kind == "cross_fields" && o.fuzzy.given {
-			return nil, semanticErr(n, "%s: fuzziness does not go with type='cross_fields'", n.Name)
+		// OpenSearch refuses the same combinations.
+		if o.fuzzy.given && (o.kind == "cross_fields" || o.kind == "phrase" || o.kind == "phrase_prefix") {
+			return nil, semanticErr(n, "%s: fuzziness does not go with type='%s'", n.Name, o.kind)
 		}
 		return definite(o.tokens(fields, tokens)), nil
 	})
