@@ -58,10 +58,9 @@ const (
 	// directories of its indexed columns take at most, one in this many. A
 	// word without a list costs a whole chunk of text, so even one of one
 	// row is worth its bytes: T falls as low as the share lets it. At one
-	// in 16 the ten stores measured took from 0.5% less to 7.7% more than
-	// without indexes; one in 8 took 3.5 to 13.8% more, made searches of
-	// frequent words on six of them 1.5 to 3.9 times faster again and AND
-	// searches on one 11% slower.
+	// in 16 the ten stores measured take 3.1% to 6.0% more than without
+	// indexes; a larger share lists more words in larger stores and slows
+	// AND searches, which decompress a block's lists whole.
 	indexShare = 16
 	// indexTries bounds the encodings of the lists of a column that the
 	// search for the most words within its budget makes.
