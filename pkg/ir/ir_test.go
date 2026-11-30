@@ -207,6 +207,35 @@ func TestRenameTarget(t *testing.T) {
 	}
 }
 
+func TestValidateEditsBelongToFuzzySearches(t *testing.T) {
+	cases := []struct {
+		s    *Search
+		want string
+	}{
+		{&Search{Mode: SearchFuzzy, Field: "msg", Pattern: "conection", Edits: 1}, ""},
+		{&Search{Mode: SearchFuzzy, Pattern: "conection", Edits: 2, PrefixLength: 3, NoSwaps: true}, ""},
+		{&Search{Mode: SearchTokenRegex, Field: "msg", Pattern: "c.che"}, ""},
+		{&Search{Mode: SearchFuzzy, Pattern: "conection"}, "a fuzzy search within 0 edits"},
+		{&Search{Mode: SearchFuzzy, Pattern: "conection", Edits: 3}, "a fuzzy search within 3 edits"},
+		{&Search{Mode: SearchFuzzy, Pattern: "conection", Edits: 1, PrefixLength: -1}, "edits of a fuzzy search"},
+		{&Search{Mode: SearchWord, Pattern: "conection", Edits: 1}, "edits of a word search"},
+		{&Search{Mode: SearchGlob, Pattern: "con*", PrefixLength: 2}, "edits of a glob search"},
+		{&Search{Mode: SearchTokenRegex, Pattern: "c.che", NoSwaps: true}, "edits of a token_regex search"},
+	}
+	for _, c := range cases {
+		err := Validate(&Plan{Root: &Filter{Input: scan(), Cond: c.s}})
+		if (c.want == "") != (err == nil) || (err != nil && !strings.Contains(err.Error(), c.want)) {
+			t.Errorf("%s: err = %v, want %q", c.s, err, c.want)
+		}
+	}
+	if got, want := cases[1].s.String(), `SEARCH_FUZZY(_raw, "conection", edits=2, prefix_length=3, swaps=false)`; got != want {
+		t.Errorf("String = %s, want %s", got, want)
+	}
+	if got, want := cases[2].s.String(), `SEARCH_TOKEN_REGEX(msg, "c.che")`; got != want {
+		t.Errorf("String = %s, want %s", got, want)
+	}
+}
+
 func TestMatchName(t *testing.T) {
 	if !MatchName("a*", "abc") || !MatchName("*c", "abc") || !MatchName("a*c", "abc") || MatchName("a*d", "abc") {
 		t.Fatal("wildcard matching is wrong")

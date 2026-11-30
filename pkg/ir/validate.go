@@ -347,6 +347,11 @@ func (v *validator) expr(n Node, e Expr, in Schema, inLambdaArg bool, scope []*L
 		if x.Slop < 0 || (x.Slop != 0 && x.Mode != SearchPhrase && x.Mode != SearchPhrasePrefix) {
 			v.fail(n, "slop %d of a %s search", x.Slop, x.Mode)
 		}
+		if fuzzy := x.Mode == SearchFuzzy; fuzzy && (x.Edits < 1 || x.Edits > MaxSearchEdits) {
+			v.fail(n, "a fuzzy search within %d edits", x.Edits)
+		} else if x.PrefixLength < 0 || (!fuzzy && (x.Edits != 0 || x.PrefixLength != 0 || x.NoSwaps)) {
+			v.fail(n, "edits of a %s search", x.Mode)
+		}
 	}
 	for _, c := range ExprChildren(e) {
 		v.expr(n, c, in, false, scope)

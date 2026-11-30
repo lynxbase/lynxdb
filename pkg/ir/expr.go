@@ -401,13 +401,22 @@ const (
 	// SearchPhrasePrefix is SearchPhrase whose last token also matches a
 	// token of the text that starts with it.
 	SearchPhrasePrefix
+	// SearchTokenRegex matches when a token of the text matches the RE2
+	// regular expression from its start to its end, in any letter case.
+	SearchTokenRegex
+	// SearchFuzzy matches when a token of the text is within Edits edits of
+	// Pattern, in any letter case.
+	SearchFuzzy
 )
 
 var searchModeNames = map[SearchMode]string{
 	SearchWord: "word", SearchPrefix: "prefix", SearchGlob: "glob",
 	SearchPhrase: "phrase", SearchSubstring: "substring", SearchRegex: "regex",
-	SearchPhrasePrefix: "phrase_prefix",
+	SearchPhrasePrefix: "phrase_prefix", SearchTokenRegex: "token_regex", SearchFuzzy: "fuzzy",
 }
+
+// MaxSearchEdits is the most edits a fuzzy search allows.
+const MaxSearchEdits = 2
 
 func (m SearchMode) String() string { return searchModeNames[m] }
 
@@ -427,6 +436,16 @@ type Search struct {
 	// one position costs 1, two neighbours in the other order cost 2. It is
 	// zero in the other modes.
 	Slop int
+	// Edits is how many edits a token may be away from Pattern in a fuzzy
+	// search, from 1 to MaxSearchEdits, and zero in the other modes. An
+	// edit puts in, takes out or replaces one character, or exchanges two
+	// characters next to each other, which the match then leaves as they
+	// are; NoSwaps counts such an exchange as two edits. The first
+	// PrefixLength characters of the token are those of Pattern, and the
+	// edits fall after them.
+	Edits        int
+	PrefixLength int
+	NoSwaps      bool
 }
 
 func (*Search) Type() Type { return Bool }
@@ -436,11 +455,20 @@ func (s *Search) String() string {
 	if s.Field != "" {
 		field = QuoteName(s.Field)
 	}
-	slop := ""
+	opts := ""
 	if s.Slop != 0 {
-		slop = ", slop=" + strconv.Itoa(s.Slop)
+		opts += ", slop=" + strconv.Itoa(s.Slop)
 	}
-	return "SEARCH_" + strings.ToUpper(s.Mode.String()) + "(" + field + ", " + strconv.Quote(s.Pattern) + slop + ")"
+	if s.Edits != 0 {
+		opts += ", edits=" + strconv.Itoa(s.Edits)
+	}
+	if s.PrefixLength != 0 {
+		opts += ", prefix_length=" + strconv.Itoa(s.PrefixLength)
+	}
+	if s.NoSwaps {
+		opts += ", swaps=false"
+	}
+	return "SEARCH_" + strings.ToUpper(s.Mode.String()) + "(" + field + ", " + strconv.Quote(s.Pattern) + opts + ")"
 }
 
 // SubqueryMode selects how a Subquery is consumed.
