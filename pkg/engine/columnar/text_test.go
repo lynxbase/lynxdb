@@ -29,8 +29,9 @@ var textEvents = []string{
 	`{"host":"payment","msg":"web-01 restarted"}`,
 }
 
-// textDB returns a database with the events of textEvents in three indexes:
-// words and notes name msg among their text fields, and plain names none.
+// textDB returns a database with the events of textEvents, numbered in n,
+// in three indexes: words and notes name msg among their text fields, and
+// plain names none.
 func textDB(t *testing.T) *DB {
 	t.Helper()
 	db, err := Open(testConfig(t.TempDir()))
@@ -44,7 +45,7 @@ func textDB(t *testing.T) *DB {
 		}
 		var b strings.Builder
 		for i, e := range textEvents {
-			fmt.Fprintf(&b, `{"ts":%d,"idx":%q,%s`+"\n", testNow.UnixMicro()-int64(i), index, e[1:])
+			fmt.Fprintf(&b, `{"ts":%d,"idx":%q,"n":%d,%s`+"\n", testNow.UnixMicro()-int64(i), index, i, e[1:])
 		}
 		if _, err := appendTo(db, index, []byte(b.String())); err != nil {
 			t.Fatal(err)
@@ -167,23 +168,38 @@ func TestTextFieldsLeaveOtherComparisonsAsTheyAre(t *testing.T) {
 	}
 }
 
-// A search of several indexes reads the field in each as that index says.
+// A search of several indexes reads the field in each as that index says,
+// whatever the operators above the search are.
 func TestSearchOfIndexesThatReadAFieldInBothWays(t *testing.T) {
 	db := textDB(t)
-	for q, want := range map[string]string{
-		`search source=words,notes msg=payment | stats count() as n by idx | sort idx`:                                           "idx=notes n=2; idx=words n=2",
-		`search source=words,plain msg=payment | stats count() as n by idx | sort idx`:                                           "idx=plain n=1; idx=words n=2",
-		`search source=* msg=payment | stats count() as n by idx | sort idx`:                                                     "idx=notes n=2; idx=plain n=1; idx=words n=2",
-		`search source=*s msg=payment | stats count() as n`:                                                                      "n=4",
-		`search source=* msg!=payment | stats count() as n by idx | sort idx`:                                                    "idx=notes n=12; idx=plain n=13; idx=words n=12",
-		`search source=* msg=order* host=web-0* | stats count() as n by idx | sort idx`:                                          "idx=notes n=3; idx=plain n=1; idx=words n=3",
-		`search source=plain,words msg=payment | sort - _time, idx | head 3 | fields idx, msg`:                                   "idx=words msg=Payment failed: connection timeout to gateway; idx=plain msg=payment; idx=words msg=payment",
-		`search source=* msg=payment | sort - _time, idx | head 2 | fields idx`:                                                  "idx=notes; idx=words",
-		`search source=* msg=payment | stats count() as n | where n > 4`:                                                         "n=5",
-		`search source=* msg=payment | eval whole = if(msg = "payment", "yes", "no") | stats count() as n by whole | sort whole`: "n=2 whole=no; n=3 whole=yes",
+	for _, c := range []struct{ query, want string }{
+		{`search source=words,notes msg=payment | stats count() as n by idx | sort idx`, "idx=notes n=2; idx=words n=2"},
+		{`search source=words,plain msg=payment | stats count() as n by idx | sort idx`, "idx=plain n=1; idx=words n=2"},
+		{`search source=* msg=payment | stats count() as n by idx | sort idx`, "idx=notes n=2; idx=plain n=1; idx=words n=2"},
+		{`search source=*s msg=payment | stats count() as n`, "n=4"},
+		{`search source=* msg!=payment | stats count() as n by idx | sort idx`, "idx=notes n=12; idx=plain n=13; idx=words n=12"},
+		{`search source=* msg=order* host=web-0* | stats count() as n by idx | sort idx`, "idx=notes n=3; idx=plain n=1; idx=words n=3"},
+		// The newest events, and those after an offset, are found among
+		// the newest of each group of indexes.
+		{`search source=plain,words msg=payment | sort - _time, idx | head 3 | fields idx, msg`,
+			"idx=words msg=Payment failed: connection timeout to gateway; idx=plain msg=payment; idx=words msg=payment"},
+		{`search source=* msg=payment | sort - _time, idx | head 2 | fields idx`, "idx=notes; idx=words"},
+		{`search source=* msg=order* | fields idx, msg | sort idx, msg | head 2`,
+			"idx=notes msg=Failed To Place Order; idx=notes msg=charging card for order"},
+		{`search source=* msg=order* | sort idx, - _time | head 4 from 3 | fields idx, host`,
+			"host=web-02 idx=notes; host=web-02 idx=plain; host=web-02 idx=words; host=web-01 idx=words"},
+		// Counts, sums and bounds are those of the groups put together;
+		// a count of distinct values is made of the rows of all of them.
+		{`search source=* msg=payment | stats count() as n | where n > 4`, "n=5"},
+		{`search source=* msg=payment | stats count() as n, min(host) as lo, max(host) as hi, sum(n) as total`, "hi=web-01 lo=db-01 n=5 total=12"},
+		{`search source=* msg=nothing | stats count() as n, sum(n) as total`, "n=0 total=<null>"},
+		{`search source=* msg=order* | stats count() as n, dc(host) as hosts`, "hosts=3 n=9"},
+		{`search source=* msg=payment | eval whole = if(msg = "payment", "yes", "no") | stats count() as n by whole | sort whole`,
+			"n=2 whole=no; n=3 whole=yes"},
+		{`search source=* msg=payment | where host = "db-01" | stats count() as n by idx | sort idx`, "idx=notes n=1; idx=plain n=1; idx=words n=1"},
 	} {
-		if got := asked(t, db, q); got != want {
-			t.Errorf("%s\n got  %s\n want %s", q, got, want)
+		if got := asked(t, db, c.query); got != c.want {
+			t.Errorf("%s\n got  %s\n want %s", c.query, got, c.want)
 		}
 	}
 	// note is a text field of one index of three, and no event holds it.
