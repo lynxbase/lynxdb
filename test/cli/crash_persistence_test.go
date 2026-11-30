@@ -4,8 +4,10 @@ package cli_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io/fs"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,6 +15,10 @@ import (
 	"time"
 )
 
+// A hard kill after a flush loses no rows: the restarted server reads them
+// from the flushed part, removes a part file that the kill left half
+// written, and writes the lone flushed run of the closed partition again,
+// as it writes every closed partition's flushed runs once it goes quiet.
 func TestServer_ForcedCrash_FlushedPartSurvivesRestart(t *testing.T) {
 	dataDir := t.TempDir()
 	srv := startServerWithDataDir(t, dataDir)
@@ -39,8 +45,60 @@ func TestServer_ForcedCrash_FlushedPartSurvivesRestart(t *testing.T) {
 	if _, err := os.Stat(staleTmpPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("stale tmp file still present after restart: err=%v", err)
 	}
-	if _, err := os.Stat(partPath); err != nil {
-		t.Fatalf("final part missing after restart: %v", err)
+	// The rows are those of the part: the server keeps no log of them
+	// beside it. Its one flushed run is written again under a new name.
+	index := waitForIdleIndex(t, restarted, "main", 10*time.Second)
+	parts, rows := 0.0, 0.0
+	// An index that wrote nothing since it opened has no writes_by_tier.
+	writes, _ := index["writes_by_tier"].([]interface{})
+	for _, w := range writes {
+		tier, _ := w.(map[string]interface{})
+		n, _ := tier["parts"].(float64)
+		r, _ := tier["rows"].(float64)
+		parts, rows = parts+n, rows+r
+	}
+	if parts != 1 || rows != 26 {
+		t.Fatalf("written since the restart: %v parts of %v rows, want the flushed run's 26 rows in one part: %v", parts, rows, index)
+	}
+	if _, err := os.Stat(partPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the flushed part is still there after its run was written again: err=%v", err)
+	}
+	if final, err := findFinalPart(indexDir); err != nil || final == "" {
+		t.Fatalf("no final part after restart: %q, %v", final, err)
+	}
+	assertServerCount(t, restarted, 26)
+}
+
+// waitForIdleIndex returns the stats of the index of srv once it runs no
+// merge and has no runs left to merge.
+func waitForIdleIndex(t *testing.T, srv *Server, name string, timeout time.Duration) map[string]interface{} {
+	t.Helper()
+
+	deadline := time.Now().Add(timeout)
+	for {
+		resp, err := http.Get(srv.BaseURL + "/api/v1/indexes")
+		if err != nil {
+			t.Fatalf("list indexes: %v", err)
+		}
+		var body struct {
+			Data struct {
+				Indexes []map[string]interface{} `json:"indexes"`
+			} `json:"data"`
+		}
+		err = json.NewDecoder(resp.Body).Decode(&body)
+		resp.Body.Close()
+		if err != nil {
+			t.Fatalf("decode indexes: %v", err)
+		}
+		for _, index := range body.Data.Indexes {
+			if index["name"] == name && index["merges_running"] == float64(0) && index["runs_to_merge"] == float64(0) {
+				return index
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("index %s still merging after %s: %v", name, timeout, body.Data.Indexes)
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 }
 
