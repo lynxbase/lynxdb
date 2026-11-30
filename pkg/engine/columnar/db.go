@@ -292,13 +292,17 @@ func (db *DB) Query(ctx context.Context, plan *ir.Plan, opts Options) (*Result, 
 }
 
 // queryTables pins one version of each source for every scan of the query,
-// including later reads by joins, schema discovery and subqueries.
+// including later reads by joins, schema discovery and subqueries, and the
+// text fields of the source with it.
 type queryTables struct {
 	parts map[string]*colstore.Snapshot
+	text  map[string][]string
 	names func() []string
 }
 
 func (t queryTables) Names() []string { return t.names() }
+
+func (t queryTables) TextFields(name string) []string { return t.text[name] }
 
 func (t queryTables) Snapshot(name string) (*colstore.Snapshot, bool) {
 	s := t.parts[name]
@@ -318,7 +322,7 @@ func (t queryTables) release() {
 }
 
 func (db *DB) querySources(ctx context.Context, plan *ir.Plan, defaultSource string) (queryTables, error) {
-	tables := queryTables{parts: make(map[string]*colstore.Snapshot), names: sync.OnceValue(db.Names)}
+	tables := queryTables{parts: make(map[string]*colstore.Snapshot), text: make(map[string][]string), names: sync.OnceValue(db.Names)}
 	var pinErr error
 	pin := func(sources []ir.Source) {
 		names, _ := sourceNames(sources, defaultSource, tables.Names)
@@ -335,6 +339,7 @@ func (db *DB) querySources(ctx context.Context, plan *ir.Plan, defaultSource str
 			if pinErr != nil {
 				return
 			}
+			tables.text[name] = db.TextFields(name)
 		}
 	}
 	ir.WalkPlan(plan.Root, func(n ir.Node) bool {

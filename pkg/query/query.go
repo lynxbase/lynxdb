@@ -60,6 +60,20 @@ func CompileWith(src string, opts Options) (*Compiled, error) {
 	return c.copy(), nil
 }
 
+// Settle returns c with its optimized plan as indexes run it: a comparison
+// of a search command that waits for the text fields of an index reads as
+// the indexes of its scan say, by opt.SettleText. A nil indexes names no
+// text field.
+func (c *Compiled) Settle(indexes opt.Indexes) *Compiled {
+	root := opt.SettleText(c.Plan.Root, indexes)
+	if root == c.Plan.Root {
+		return c
+	}
+	cp := *c
+	cp.Plan = &ir.Plan{Root: root}
+	return &cp
+}
+
 // copy returns a Compiled that shares only immutable values with c.
 func (c *Compiled) copy() *Compiled {
 	cp := *c
@@ -124,7 +138,8 @@ func Literal(v event.Value) (*ir.Literal, bool) {
 }
 
 // Explain renders the logical and optimized plans of a compiled query and
-// the optimizer rules that rewrote it.
+// the optimizer rules that rewrote it. The optimized plan of a query that
+// Settle has not settled shows both readings of a comparison, as IF_TEXT.
 func Explain(c *Compiled) string {
 	var b strings.Builder
 	b.WriteString("Logical plan:\n")

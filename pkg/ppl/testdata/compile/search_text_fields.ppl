@@ -1,0 +1,1 @@
+search source=logs Body=payment Body="failed to place order" Body=charg* Body=c?che Body=*tion Body!=refund NOT Body=timeout Body=web-01 status=500 ok=true Body=* Body="" Body IN (cart, "check out") dur>10 _time>"2024-01-01 00:00:00"

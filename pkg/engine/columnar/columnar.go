@@ -21,6 +21,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/engine/pipeline"
 	"github.com/lynxbase/lynxdb/pkg/event"
 	"github.com/lynxbase/lynxdb/pkg/ir"
+	"github.com/lynxbase/lynxdb/pkg/ir/opt"
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
 
@@ -31,6 +32,9 @@ type Tables interface {
 	Snapshot(name string) (*colstore.Snapshot, bool)
 	// Names lists the tables.
 	Names() []string
+	// TextFields lists the fields of the table name whose tokens a field
+	// comparison of the search command matches.
+	TextFields(name string) []string
 }
 
 // Options sets how a query runs.
@@ -90,7 +94,8 @@ func Run(ctx context.Context, plan *ir.Plan, tables Tables, opts Options) (*Resu
 	}
 	r := &run{ctx: ctx, tables: tables, opts: opts}
 	defer r.release()
-	root, warnings, err := resolved(ctx, plan.Root, tables, opts)
+	settled := opt.SettleText(plan.Root, textIndexes{tables: tables, defaultSource: opts.DefaultSource})
+	root, warnings, err := resolved(ctx, settled, tables, opts)
 	if err != nil {
 		return nil, err
 	}

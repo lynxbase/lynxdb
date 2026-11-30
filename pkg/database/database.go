@@ -246,6 +246,14 @@ func (db *DB) Compact(index string) (columnar.Compaction, bool, error) {
 	return db.core.Compact(index)
 }
 
+// Settle returns c with its plan as the indexes it reads now would run it:
+// the comparisons of its search commands read as the text fields of those
+// indexes say. Query settles a plan of its own accord; this is for showing
+// the plan.
+func (db *DB) Settle(c *query.Compiled) *query.Compiled {
+	return c.Settle(db.core.Indexes(DefaultSource))
+}
+
 // QueryOptions sets how a query runs.
 type QueryOptions struct {
 	// PageBound limits the retained prefix of an eligible event query.

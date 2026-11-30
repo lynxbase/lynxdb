@@ -206,20 +206,20 @@ c4897135b5698512	source=otellogs | where LIKE(body, '%authenticated%') OR LIKE(b
 394b516626f89744	search "Payment failed" source=otellogs | sort `resource.attributes.service.name` | fields body | head 1
 bcb0966952e38e2b	search connection timeout source=otellogs | fields body
 3c213918cef2dd1b	search "connection timeout" OR "heap space" source=otellogs | sort `resource.attributes.service.name` | fields body
-9a214b40f519d1a5	search severityText="ERROR" OR severityText="WARN" source=otellogs | sort severityNumber, `resource.attributes.service.name` | fields severityText, `resource.attributes.service.name`
-edfd9f2a5d13e53c	search severityText="INFO" AND `resource.attributes.service.name`="cart" source=otellogs | fields body | head 1
-b49b871e4232ce92	search severityText="ERROR" OR severityText="WARN" AND severityNumber>15 source=otellogs | fields severityText, severityNumber | head 2
-1584f80ead59cc76	search instrumentationScope.name!="@opentelemetry/instrumentation-http" source=otellogs | fields instrumentationScope.name
-ff495af3853fdecb	search NOT instrumentationScope.name="@opentelemetry/instrumentation-http" source=otellogs | fields instrumentationScope.name | head 5
+53867598f06b944d	search severityText="ERROR" OR severityText="WARN" source=otellogs | sort severityNumber, `resource.attributes.service.name` | fields severityText, `resource.attributes.service.name`
+22965e8fc21632b6	search severityText="INFO" AND `resource.attributes.service.name`="cart" source=otellogs | fields body | head 1
+5902be27d3b49fd2	search severityText="ERROR" OR severityText="WARN" AND severityNumber>15 source=otellogs | fields severityText, severityNumber | head 2
+abebc2d4a4823f8e	search instrumentationScope.name!="@opentelemetry/instrumentation-http" source=otellogs | fields instrumentationScope.name
+486f15f94cf68e0f	search NOT instrumentationScope.name="@opentelemetry/instrumentation-http" source=otellogs | fields instrumentationScope.name | head 5
 24f23f9e02b415e0	search severityNumber>13 AND severityNumber<=21 source=otellogs | sort severityNumber, `resource.attributes.service.name` | fields severityNumber | head 3
-33c4827d4f768617	search severityText=ERR* source=otellogs | sort severityNumber, `resource.attributes.service.name` | fields severityText | head 3
-4a6bfa3163cf5e51	search body=connection* source=otellogs | sort `resource.attributes.service.name` | fields body | head 2
-3cc0fe230a7f200c	search severityText="ERR?R" source=otellogs | fields severityText, `resource.attributes.service.name` | head 3
-76c40f7cd4f4b64d	search `resource.attributes.service.name`=payment* source=otellogs | fields severityText, `resource.attributes.service.name`, body | head 2
-3a53e343cad3798c	search firstname=A* AND age>30 source=accounts | fields firstname, age, city
-8b851b7258d6956d	search severityText IN ("ERROR", "WARN") source=otellogs | fields severityText, `resource.attributes.service.name`
-75a0cccc1ee4e086	search severityNumber=17 source=otellogs | fields body, `resource.attributes.service.name`
-454a64888e0d6947	search (severityText="ERROR" OR severityText="WARN") AND severityNumber>13 source=otellogs | sort severityNumber, `resource.attributes.service.name` | fields severityText | head 3
+7dcd1c8a117ff8f9	search severityText=ERR* source=otellogs | sort severityNumber, `resource.attributes.service.name` | fields severityText | head 3
+da900c0cff8d86b9	search body=connection* source=otellogs | sort `resource.attributes.service.name` | fields body | head 2
+c8d63b20f10c3909	search severityText="ERR?R" source=otellogs | fields severityText, `resource.attributes.service.name` | head 3
+1c5f13df372915ad	search `resource.attributes.service.name`=payment* source=otellogs | fields severityText, `resource.attributes.service.name`, body | head 2
+70479169e5d5a47e	search firstname=A* AND age>30 source=accounts | fields firstname, age, city
+ae934b3758347443	search severityText IN ("ERROR", "WARN") source=otellogs | fields severityText, `resource.attributes.service.name`
+6db0c3575aef9636	search severityNumber=17 source=otellogs | fields body, `resource.attributes.service.name`
+1aaf3ced7cc9f177	search (severityText="ERROR" OR severityText="WARN") AND severityNumber>13 source=otellogs | sort severityNumber, `resource.attributes.service.name` | fields severityText | head 3
 296166a054cfa687	search earliest='2024-02-01 09:13:00' latest='2024-02-01 09:16:00' source=otellogs | sort severityNumber | fields `@timestamp`, severityText
 98a2ee7e118b74ad	search latest=-30s source=otellogs | sort severityNumber | fields `@timestamp`, severityText | head 3
 303b3c93f66ba237	search latest='@m' source=otellogs | sort severityNumber | fields `@timestamp`, severityText | head 2
@@ -316,7 +316,7 @@ f433e89db1bcc3b3	source = [ source = table1 | join left = l right = r [ source =
 fe224eb6d72860ed	source = [ source = customer | where substring(c_phone, 1, 2) in ('13', '31', '23', '29', '30', '18', '17') and c_acctbal > [ source = customer | where c_acctbal > 0.00 and substring(c_phone, 1, 2) in ('13', '31', '23', '29', '30', '18', '17') | stats avg(c_acctbal) ] and not exists [ source = orders | where o_custkey = c_custkey ] | eval cntrycode = substring(c_phone, 1, 2) | fields cntrycode, c_acctbal ] as custsale | stats count() as numcust, sum(c_acctbal) as totacctbal by cntrycode | sort cntrycode
 3b836aa723deb1ec	search source=otellogs | where severityText = 'ERROR' | fields severityText, `resource.attributes.service.name`
 c5cb9ef0984cf662	source=otellogs | head 5 | fields severityText, `resource.attributes.service.name`, body
-c27aa5be570c26f5	source=otellogs severityText = 'ERROR' AND `resource.attributes.service.name` = 'payment' | fields severityText, `resource.attributes.service.name`, body
+46e1688fe58bad97	source=otellogs severityText = 'ERROR' AND `resource.attributes.service.name` = 'payment' | fields severityText, `resource.attributes.service.name`, body
 257799821b0b2cb4	source=otellogs | where severityText IN ('ERROR', 'WARN') | sort - severityNumber, `resource.attributes.service.name` | table severityText `resource.attributes.service.name` body | head 3
 4736fbe694b4b91f	source=otellogs | timechart timefield=@timestamp span=5m count()
 44d9079641c5f22d	source=otellogs | where severityText = 'ERROR' | timechart timefield=@timestamp span=10m count() by `resource.attributes.service.name`
@@ -731,7 +731,7 @@ af13471a388e2838	source=`accounts` | fields `account_number`
 9a1c71a2781d7c59	source=accounts, account2 | stats count()
 decde111487b2466	source=`accounts,account2` | stats count()
 2c6b5b2191287342	source=accounts | fields firstname, lastname, _index, _sort
-f4492f197908da48	search source=main error timeout host=web-1
+6cb68115ddfd4f2c	search source=main error timeout host=web-1
 cddd7a81d1c21877	source=main | where (status >= 500 or status = 404) and host != 'web-3' and not like(uri, '/health%')
 ccd372c8431443ff	source=main | stats count() as c, avg(bytes) as avg_b, max(latency) as max_l, dc(user) as users by host, status
 c7be77597d163b45	source=main | timechart span=1m count() by host

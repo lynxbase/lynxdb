@@ -1,0 +1,1 @@
+search source=[ search source=logs | fields Body ] Body=payment Body!=refund
