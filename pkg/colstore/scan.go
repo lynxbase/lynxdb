@@ -219,19 +219,19 @@ func resolveTest(dst []uint32, p *part.Part, t *TokenTest) ([]uint32, bool) {
 }
 
 // passTests reports whether block i of p may pass every test, the path ids
-// of their leaves in ids, and returns the ids it did not read.
-func passTests(p *part.Part, i int, tests []TokenTest, ids []uint32) (bool, []uint32, error) {
+// of their leaves in ids.
+func passTests(p *part.Part, i int, tests []TokenTest, ids []uint32) (bool, error) {
 	pass := true
 	for k := range tests {
 		var ok bool
 		var err error
 		if ok, ids, err = passTest(p, i, &tests[k], ids, pass); err != nil {
-			return false, ids, err
+			return false, err
 		}
 		pass = pass && ok
 	}
 
-	return pass, ids, nil
+	return pass, nil
 }
 
 // passTest reports whether block i of p may pass t, the path ids of its
@@ -711,7 +711,7 @@ func (r *scanRun) admit(u *scanUnit) bool {
 		}
 	}
 	if may && err == nil && len(r.opts.Either) > 0 {
-		may, _, err = passTests(p, int(u.block), r.opts.Either, r.ids[int(u.ids)+len(sets):])
+		may, err = passTests(p, int(u.block), r.opts.Either, r.ids[int(u.ids)+len(sets):])
 	}
 	if err != nil {
 		r.cancel(err)
