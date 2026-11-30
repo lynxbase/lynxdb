@@ -16,7 +16,7 @@ runs:
     - uses: jdx/mise-action@236a21c3b91f5db6d4e174b348674a0f0caac06d # v5.2.9
       with:
         # The Tools workflow moves this version together with mise.lock.
-        version: 2026.11.12
+        version: 2026.11.15
         cache: false
     - if: inputs.go-cache == 'true'
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
