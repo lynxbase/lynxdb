@@ -26,7 +26,13 @@ type wordSlot struct {
 	unlisted   bool
 }
 
+// reset empties the set. A set without keys has every slot clear, as a
+// token fills a slot only with a key of its own, so that the many columns
+// that keep no words leave the slots of a large one alone.
 func (s *wordSet) reset() {
+	if len(s.keys) == 0 {
+		return
+	}
 	clear(s.slots)
 	s.keys = s.keys[:0]
 }

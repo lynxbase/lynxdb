@@ -196,3 +196,46 @@ func TestWriterTellsTheWordsOfOneHashApart(t *testing.T) {
 		}
 	}
 }
+
+// A word set that was never used, or was reset, has every slot clear, which
+// lets reset leave the slots of a set without keys as they are: over sets
+// that grow, take tokens of one hash and are reset with and without keys.
+func TestResetWordSetsHaveClearSlots(t *testing.T) {
+	clearSlots := func(s *wordSet) bool {
+		return !slices.ContainsFunc(s.slots, func(sl wordSlot) bool { return sl != wordSlot{} })
+	}
+	w := NewWriter(new(bytes.Buffer), Options{})
+	w.ix.collecting = true
+	w.collectWords()
+	set := &w.ix.wordSet
+	if !clearSlots(set) {
+		t.Fatal("a new set has a slot filled")
+	}
+	r := rand.New(rand.NewSource(9))
+	for round := range 50 {
+		var b strings.Builder
+		for range r.Intn(3000) {
+			fmt.Fprintf(&b, "w%d ", r.Intn(5000))
+		}
+		text := []byte(b.String())
+		hashes, spans := tokenfilter.AppendHashesSpans(nil, nil, text)
+		if round%5 == 0 {
+			for i := range hashes {
+				hashes[i] = 42
+			}
+		}
+		w.addWords(set, hashes, spans, text, nil)
+		if len(set.keys) == 0 != clearSlots(set) {
+			t.Fatalf("round %d: %d keys, slots clear %v", round, len(set.keys), clearSlots(set))
+		}
+		w.collectWords()
+		if len(set.keys) != 0 || !clearSlots(set) {
+			t.Fatalf("round %d: after reset %d keys, slots clear %v", round, len(set.keys), clearSlots(set))
+		}
+		// A set reset without keys stays clear.
+		w.collectWords()
+		if !clearSlots(set) {
+			t.Fatalf("round %d: a second reset leaves a slot filled", round)
+		}
+	}
+}
