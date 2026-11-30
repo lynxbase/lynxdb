@@ -14,10 +14,13 @@ import (
 
 // Pattern is a byte string searched in text, with its ends optionally
 // required to fall on token boundaries, and with or without regard to
-// letter case, or a regular expression, or a phrase of words.
+// letter case, or a regular expression, or a phrase of words, or a test
+// that one token passes.
 type Pattern struct {
-	// phrase, when set, decides a match, and the fields below are unused.
+	// phrase or token, when set, decides a match, and the fields below are
+	// unused.
 	phrase *phrase
+	token  *tokenTest
 
 	// re, when set, decides a match; the needle is then a string that
 	// every match holds, or empty when the expression requires none. auto
@@ -82,6 +85,10 @@ func (p Pattern) AppendKey(dst []byte) []byte {
 		if ph.prefix {
 			flags |= 32
 		}
+	}
+	if p.token != nil {
+		flags |= 64
+		source = string(p.token.key)
 	}
 	dst = binary.AppendUvarint(append(dst, flags), uint64(len(p.needle)))
 	dst = binary.AppendUvarint(append(dst, p.needle...), uint64(len(source)))
@@ -275,6 +282,9 @@ func (p Pattern) Match(text []byte) bool {
 	if p.phrase != nil {
 		return p.phrase.match(text)
 	}
+	if p.token != nil {
+		return p.token.match(text)
+	}
 	if p.re != nil {
 		if len(p.needle) != 0 && p.index(text, 0) < 0 {
 			return false
@@ -313,6 +323,9 @@ func (p Pattern) AppendMatches(dst, offsets []uint32, data []byte) []uint32 {
 	n := len(offsets) - 1
 	if p.phrase != nil {
 		return p.phrase.appendMatches(dst, offsets, data)
+	}
+	if p.token != nil {
+		return p.token.appendMatches(dst, offsets, data)
 	}
 	if p.re != nil {
 		return p.appendRegexpMatches(dst, offsets, data)

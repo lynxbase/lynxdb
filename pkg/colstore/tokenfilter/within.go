@@ -33,10 +33,14 @@ func (s *ByteSet) meets(o *ByteSet) bool {
 // tells that no such text does; true tells nothing, and is the answer for
 // what it does not look into: a regular expression without a string that
 // every match holds, and a needle whose letter cases are not those of
-// ASCII. A phrase is in no text that its anchor is not in.
+// ASCII. A phrase is in no text that its anchor is not in, nor is a token
+// that passes a test.
 func (p Pattern) Within(sets []ByteSet) bool {
 	if ph := p.phrase; ph != nil {
 		return ph.lower || ph.anchor.Within(sets)
+	}
+	if t := p.token; t != nil {
+		return !t.never && (len(t.anchor.needle) == 0 || t.anchor.Within(sets))
 	}
 	n := len(p.needle)
 	switch {
