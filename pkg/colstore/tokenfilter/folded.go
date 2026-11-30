@@ -54,7 +54,7 @@ func AppendFolded(dst, token []byte) []byte {
 		}
 		r, size := utf8.DecodeRune(token[i:])
 		i += size
-		if !ascii || !foldsToASCII(r) {
+		if !foldsToASCII(r) {
 			r = unicode.ToLower(r)
 		}
 		dst = utf8.AppendRune(dst, r)
