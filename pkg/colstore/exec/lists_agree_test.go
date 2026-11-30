@@ -151,6 +151,9 @@ func agreeFilters() []*exec.Expr {
 }
 
 func TestListsAgreeWithTextOnLargeBlocks(t *testing.T) {
+	if raceDetector {
+		t.Skip("it checks answers, and takes minutes under the race detector")
+	}
 	r := rand.New(rand.NewSource(17))
 	docs := make([][]byte, 32768)
 	for i := range docs {
@@ -191,6 +194,9 @@ func TestListsAgreeWithTextOnLargeBlocks(t *testing.T) {
 }
 
 func TestListsAgreeWithTextOnDecodedAndKeyedBlocks(t *testing.T) {
+	if raceDetector {
+		t.Skip("it checks answers, and takes minutes under the race detector")
+	}
 	r := rand.New(rand.NewSource(19))
 	docs := make([][]byte, 65536)
 	for i := range docs {
