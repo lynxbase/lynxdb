@@ -284,3 +284,46 @@ func TestUnionSchemasNullability(t *testing.T) {
 		t.Fatalf("union = %+v", u)
 	}
 }
+
+func TestIfTextHoldsBothReadingsOfAField(t *testing.T) {
+	word := &Search{Mode: SearchWord, Field: "msg", Pattern: "payment"}
+	equal := &Binary{Op: OpEq, L: Field("msg"), R: StringLit("payment"), T: Bool}
+	choice := &IfText{Field: "msg", Then: word, Else: equal}
+	if got, want := choice.String(), `IF_TEXT(msg, SEARCH_WORD(msg, "payment"), msg = "payment")`; got != want {
+		t.Errorf("String = %s, want %s", got, want)
+	}
+	if kids := ExprChildren(choice); len(kids) != 2 || kids[0] != word || kids[1] != equal {
+		t.Errorf("children = %v", kids)
+	}
+	if cols := ColumnsRead(choice); len(cols) != 1 || cols[0] != "msg" {
+		t.Errorf("columns read = %v", cols)
+	}
+	if err := Validate(&Plan{Root: &Filter{Input: scan(), Cond: choice}}); err != nil {
+		t.Errorf("validate: %v", err)
+	}
+	if same := RewriteExpr(choice, func(e Expr) Expr { return e }); same != choice {
+		t.Error("identity rewrite must return the same pointer")
+	}
+	// A rewrite of one reading leaves the choice between the two.
+	out := RewriteExpr(choice, func(e Expr) Expr {
+		if l, ok := e.(*Literal); ok && l.V == "payment" {
+			return StringLit("refund")
+		}
+		return e
+	})
+	if got, want := out.String(), `IF_TEXT(msg, SEARCH_WORD(msg, "payment"), msg = "refund")`; got != want {
+		t.Errorf("rewritten = %s, want %s", got, want)
+	}
+	if choice.Else != equal {
+		t.Error("original mutated")
+	}
+	for want, bad := range map[string]*IfText{
+		"without a field": {Then: word, Else: equal},
+		"want bool":       {Field: "msg", Then: word, Else: StringLit("payment")},
+	} {
+		err := Validate(&Plan{Root: &Filter{Input: scan(), Cond: bad}})
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: err = %v", want, err)
+		}
+	}
+}

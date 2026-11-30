@@ -471,6 +471,23 @@ func (s *Search) String() string {
 	return "SEARCH_" + strings.ToUpper(s.Mode.String()) + "(" + field + ", " + strconv.Quote(s.Pattern) + opts + ")"
 }
 
+// IfText is a predicate on a field that an index reads in one of two ways:
+// Then for the events of an index that names Field among its text fields,
+// and Else for every other event. An engine settles it for the indexes of
+// a scan before it runs the plan; where nothing tells the text fields of
+// the events, it is Else.
+type IfText struct {
+	Field string
+	Then  Expr
+	Else  Expr
+}
+
+func (*IfText) Type() Type { return Bool }
+func (*IfText) isExpr()    {}
+func (x *IfText) String() string {
+	return "IF_TEXT(" + QuoteName(x.Field) + ", " + x.Then.String() + ", " + x.Else.String() + ")"
+}
+
 // SubqueryMode selects how a Subquery is consumed.
 type SubqueryMode uint8
 

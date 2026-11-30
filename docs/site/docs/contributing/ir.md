@@ -87,6 +87,7 @@ epoch seconds.
 | `IsMissing` | Column absence. |
 | `RelativeTime` | An instant relative to the query's reference time (`now-1d@d`). |
 | `Search` | Text predicate; see below. |
+| `IfText` | A predicate on a field with two readings: `Then` for the events of an index that names the field among its text fields, `Else` for the others. The engine picks one per scan before the plan runs; without text fields it is `Else`. |
 | `Subquery` | Uncorrelated EXISTS, IN or scalar subquery. |
 | `AggCall` | Aggregate or window function application, only in `Aggregate` and `Window`. |
 

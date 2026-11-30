@@ -577,3 +577,37 @@ func TestNumberEqualsReadsNumbersAlone(t *testing.T) {
 		}
 	}
 }
+
+// A plan of the executor comes with no text fields, so a choice by text
+// field is its other reading.
+func TestIfTextIsItsOtherReadingForTheExecutor(t *testing.T) {
+	text := func(s string) exec.Value { return exec.Value{Kind: vec.KindString, Bytes: []byte(s)} }
+	choice := &ir.IfText{
+		Field: "msg",
+		Then:  &ir.Search{Mode: ir.SearchWord, Field: "msg", Pattern: "payment"},
+		Else:  &ir.Binary{Op: ir.OpEq, L: ir.Field("msg"), R: ir.StringLit("payment"), T: ir.Bool},
+	}
+	keep, err := Cond(choice, Options{Now: testNow})
+	if err != nil {
+		t.Fatal(err)
+	}
+	drop, err := Cond(&ir.Unary{Op: ir.OpNot, X: choice, T: ir.Bool}, Options{Now: testNow})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		row        values
+		keep, drop bool
+	}{
+		{values{"msg": text("payment")}, true, false},
+		{values{"msg": text("payment failed")}, false, true},
+		{values{}, false, false},
+	} {
+		if got := exec.NewRowExpr(keep).True(c.row); got != c.keep {
+			t.Errorf("%v as a filter: %v", c.row, got)
+		}
+		if got := exec.NewRowExpr(drop).True(c.row); got != c.drop {
+			t.Errorf("not %v as a filter: %v", c.row, got)
+		}
+	}
+}
