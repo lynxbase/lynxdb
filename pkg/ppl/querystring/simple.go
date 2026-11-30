@@ -64,8 +64,13 @@ const MaxSimpleEdits = 2
 
 // ParseSimple parses a query in the syntax of simple_query_string, reading
 // the operators of flags. With and set, clauses that no operator joins are
-// required. It returns nil for a query without text.
+// required. It returns nil for a query without text, and a star alone
+// matches everything.
 func ParseSimple(query string, flags Flags, and bool) Node {
+	if strings.TrimSpace(query) == "*" {
+		// A star alone is every event.
+		return &Wildcard{Field: "*", Pattern: "*"}
+	}
 	s := &simple{q: query, flags: flags, joined: Should}
 	if and {
 		s.joined = Must

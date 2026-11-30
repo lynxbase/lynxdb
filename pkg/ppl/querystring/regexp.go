@@ -12,17 +12,21 @@ import (
 // matches the same strings from their start to their end.
 //
 // Lucene has no anchors, so ^ and $ are text there. It reads "text" as
-// that text, @ as any string and # as no string. Its complement ~, its
-// intersection & and its numeric intervals <1-10> have no form in RE2 and
-// are refused by name.
+// that text, @ as any string and # as no string, and where a character is
+// due it takes any one, an operator too, as that character. Its complement
+// ~, its intersection & and its numeric intervals <1-10> have no form in
+// RE2 and are refused by name.
 func RE2(expr string) (string, error) {
+	if expr == "" {
+		return "", nil
+	}
 	t := &regexpTranslator{in: expr}
 	if !utf8.ValidString(expr) {
 		t.fail("the text is not UTF-8")
 	}
 	t.union()
-	if t.err == nil && t.at < len(t.in) {
-		t.fail("unexpected %q", t.in[t.at:t.at+1])
+	if t.more() {
+		t.fail("a closing parenthesis without its opening one; escape one that is text as \\)")
 	}
 	if t.err != nil {
 		return "", t.err
@@ -36,8 +40,6 @@ type regexpTranslator struct {
 	at  int
 	out strings.Builder
 	err *Error
-	// depth counts the parentheses that are open.
-	depth int
 }
 
 func (t *regexpTranslator) fail(format string, args ...any) {
@@ -62,38 +64,51 @@ func (t *regexpTranslator) next() rune {
 }
 
 func (t *regexpTranslator) union() {
-	for {
-		t.concat()
-		if !t.more() || t.peek() != '|' {
-			return
-		}
+	t.concat()
+	for t.more() && t.peek() == '|' {
 		t.next()
 		t.out.WriteByte('|')
+		t.concat()
 	}
 }
 
+// concat translates the expressions that stand one after another, of
+// which there is one at least, up to a bar or a closing parenthesis.
 func (t *regexpTranslator) concat() {
-	for t.more() {
-		switch t.peek() {
-		case '|':
+	for {
+		t.repeat()
+		if !t.more() {
 			return
-		case ')':
-			if t.depth == 0 {
-				t.fail("a closing parenthesis without its opening one; escape one that is text as \\)")
-			}
-
+		}
+		switch t.peek() {
+		case '|', ')':
 			return
 		case '&':
 			t.fail("the intersection & is not supported; escape an ampersand that is text as \\&")
 
 			return
 		}
-		t.repeat()
 	}
 }
 
 // maxRepeat is the largest count RE2 takes in braces.
 const maxRepeat = 1000
+
+// count reads the digits of a repeat count, and reports whether there are
+// any.
+func (t *regexpTranslator) count() (int, bool) {
+	start := t.at
+	for t.more() && t.peek() >= '0' && t.peek() <= '9' {
+		t.next()
+	}
+	n, err := strconv.Atoi(t.in[start:t.at])
+	if err != nil && t.at > start {
+		// More digits than a count has.
+		n = maxRepeat + 1
+	}
+
+	return n, t.at > start
+}
 
 func (t *regexpTranslator) repeat() {
 	start := t.out.Len()
@@ -113,32 +128,39 @@ func (t *regexpTranslator) repeat() {
 	for t.more() {
 		switch t.peek() {
 		case '?', '*', '+':
+			// Repeats of one kind are one of them, and of several kinds
+			// any number: (a+)? and (a?)+ are a*.
+			op := t.next()
+			for t.more() && strings.ContainsRune("?*+", t.peek()) {
+				if t.next() != op {
+					op = '*'
+				}
+			}
 			group()
-			t.out.WriteRune(t.next())
+			t.out.WriteRune(op)
 		case '{':
 			open := t.at
 			t.next()
-			end := strings.IndexByte(t.in[t.at:], '}')
-			if end < 0 {
-				t.fail("a repeat without its closing brace; escape a brace that is text as \\{")
-
-				return
+			// The counts are written again from their numbers: RE2 reads
+			// {03} as text.
+			n, ok := t.count()
+			text := strconv.Itoa(n)
+			if ok && t.more() && t.peek() == ',' {
+				t.next()
+				text += ","
+				if m, bounded := t.count(); bounded {
+					ok = m >= n && m <= maxRepeat
+					text += strconv.Itoa(m)
+				}
 			}
-			low, high, ranged := strings.Cut(t.in[t.at:t.at+end], ",")
-			n, err := strconv.Atoi(low)
-			m := n
-			if ranged && high != "" && err == nil {
-				m, err = strconv.Atoi(high)
-			}
-			if err != nil || n < 0 || m < n || m > maxRepeat {
+			if !ok || n > maxRepeat || !t.more() || t.next() != '}' {
 				t.at = open
-				t.fail("a repeat takes counts from 0 to %d, as {2}, {2,} or {2,5}", maxRepeat)
+				t.fail("a repeat takes counts from 0 to %d, as {2}, {2,} or {2,5}; escape a brace that is text as \\{", maxRepeat)
 
 				return
 			}
 			group()
-			t.out.WriteString(t.in[open : t.at+end+1])
-			t.at += end + 1
+			t.out.WriteString("{" + text + "}")
 		default:
 			return
 		}
@@ -149,7 +171,14 @@ func (t *regexpTranslator) repeat() {
 // for, as a range of a character class.
 var classes = map[rune]string{'d': `0-9`, 's': ` \t\n\r`, 'w': `A-Za-z0-9_`}
 
+// simple translates one expression that nothing follows or repeats yet. A
+// character that is an operator elsewhere is text here.
 func (t *regexpTranslator) simple() {
+	if !t.more() {
+		t.fail("the expression ends where a character should follow")
+
+		return
+	}
 	switch r := t.next(); r {
 	case '.':
 		t.out.WriteByte('.')
@@ -177,9 +206,7 @@ func (t *regexpTranslator) simple() {
 	case '(':
 		t.out.WriteString("(?:")
 		if t.more() && t.peek() != ')' {
-			t.depth++
 			t.union()
-			t.depth--
 		}
 		if !t.more() || t.next() != ')' {
 			t.fail("a parenthesis without its closing one")
@@ -204,9 +231,6 @@ func (t *regexpTranslator) simple() {
 			return
 		}
 		t.out.WriteString(regexp.QuoteMeta(string(c)))
-	case '?', '*', '+':
-		t.at--
-		t.fail("%q repeats nothing; escape one that is text as \\%c", r, r)
 	default:
 		t.out.WriteString(regexp.QuoteMeta(string(r)))
 	}
@@ -250,13 +274,12 @@ func (t *regexpTranslator) class() {
 
 		return string(c)
 	}
-	empty := true
-	for t.more() && t.peek() != ']' {
+	// The first character belongs to the class, a closing bracket too.
+	for first := true; t.more() && (first || t.peek() != ']'); first = false {
 		c, set, ok := char()
 		if !ok {
 			break
 		}
-		empty = false
 		if set != "" {
 			t.out.WriteString(set)
 
@@ -275,9 +298,9 @@ func (t *regexpTranslator) class() {
 			t.out.WriteString("-" + quote(end))
 		}
 	}
-	if !t.more() || empty {
+	if !t.more() {
 		t.at = open
-		t.fail("a character class without characters or without its closing bracket; escape a bracket that is text as \\[")
+		t.fail("a character class without its closing bracket; escape a bracket that is text as \\[")
 
 		return
 	}

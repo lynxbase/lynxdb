@@ -166,6 +166,10 @@ func TestParsePlacesClausesAsTheClassicParserDoes(t *testing.T) {
 		// A path is a regular expression and what follows it.
 		{"path:/var/log", false, "(path:/var/ log)"},
 		{`path:\/var\/log`, false, "path:'/var/log'"},
+		// An expression runs to its last slash, past those after a backslash.
+		{`f:/a\/b/ c`, false, `(f:/a\/b/ c)`},
+		{`f:/a\\/ b`, false, `(f:/a\\/ b)`},
+		{`/a\/`, false, `/a\/`},
 		{"conection~1", false, "conection~1"},
 		{"conection~", false, "conection~"},
 		{"conection~AUTO", false, "conection~AUTO"},
@@ -279,7 +283,9 @@ func TestParseSimpleReadsOperatorsAndNeverFails(t *testing.T) {
 		{`-"a b" c`, all, false, `((-"a b"~0) c)`},
 		{"foo*", all, false, "wild(foo*)"},
 		{"foo* bar", all, false, "(wild(foo*) bar)"},
-		{"*", all, false, "'*'"},
+		{"*", all, false, "*:wild(*)"},
+		{" * ", all &^ FlagPrefix, true, "*:wild(*)"},
+		{"* a", all, false, "('*' a)"},
 		{"fo*o", all, false, "'fo*o'"},
 		{"f*o*", all, false, "wild!(f*o*)"},
 		{`foo\*`, all, false, "'foo*'"},
@@ -350,9 +356,20 @@ func TestRE2MatchesWhatLuceneMatches(t *testing.T) {
 		{expr: "c.che", yes: []string{"cache", "cxche"}, no: []string{"cche", "caches", "xcache"}},
 		{expr: "ab*c+d?", yes: []string{"ac", "abbccd"}, no: []string{"a", "acdd"}},
 		{expr: "a{2}b{1,}c{0,2}", yes: []string{"aab", "aabbcc"}, no: []string{"ab", "aabccc"}},
+		// A count is a number, however it is written.
+		{expr: "[0-9]{03}", yes: []string{"123"}, no: []string{"12", "1{03}"}},
+		{expr: "a{002,03}", yes: []string{"aa", "aaa"}, no: []string{"a", "aaaa"}},
+		{expr: "a{+2}", wantError: "a repeat takes counts"},
+		{expr: "a{2", wantError: "a repeat takes counts"},
+		{expr: "a{2,x}", wantError: "a repeat takes counts"},
+		{expr: "a{99999999999999999999}", wantError: "a repeat takes counts"},
 		// A second repeat applies to the first one, which is not lazy.
 		{expr: "a+?b", yes: []string{"b", "aab"}, no: []string{"a"}},
+		{expr: "a?+b", yes: []string{"b", "aab"}, no: []string{"a"}},
+		{expr: "a++b", yes: []string{"ab", "aab"}, no: []string{"b"}},
+		{expr: "a??b", yes: []string{"b", "ab"}, no: []string{"aab"}},
 		{expr: "(ab)**{2}", yes: []string{"", "abab"}},
+		{expr: "a{2}?{2}", yes: []string{"", "aa", "aaaa"}, no: []string{"a", "aaa"}},
 		{expr: "(ab|cd)+", yes: []string{"ab", "abcd"}, no: []string{"", "ac"}},
 		{expr: "a()b", yes: []string{"ab"}, no: []string{"a"}},
 		{expr: "[a-c]x[^a-c]", yes: []string{"axd", "cxz"}, no: []string{"dxd", "axa"}},
@@ -369,9 +386,20 @@ func TestRE2MatchesWhatLuceneMatches(t *testing.T) {
 		{expr: "a@", yes: []string{"a", "abc"}, no: []string{"b"}},
 		{expr: "a@*b", yes: []string{"ab", "axyb"}, no: []string{"a"}},
 		{expr: "a#", no: []string{"a", "a#", ""}},
-		{expr: "x|", yes: []string{"x", ""}, no: []string{"y"}},
+		{expr: "", yes: []string{""}, no: []string{"a"}},
+		// Where a character is due, an operator is that character.
+		{expr: "|a", yes: []string{"|a"}, no: []string{"a", ""}},
+		{expr: "a||b", yes: []string{"a", "|b"}, no: []string{"b", ""}},
+		{expr: ")a", yes: []string{")a"}, no: []string{"a"}},
+		{expr: "*a", yes: []string{"*a"}, no: []string{"a", "aa"}},
+		{expr: "?a+", yes: []string{"?a", "?aa"}, no: []string{"a"}},
+		{expr: "&a", yes: []string{"&a"}, no: []string{"a"}},
+		{expr: "{a}", yes: []string{"{a}"}, no: []string{"a"}},
+		{expr: "[]a]+", yes: []string{"]", "a]"}, no: []string{"b"}},
+		{expr: "x|", wantError: "the expression ends where a character should follow"},
+		{expr: "(a|)", wantError: "a parenthesis without its closing one"},
 		{expr: "größe|ут.о", yes: []string{"größe", "утро"}, no: []string{"grosse"}},
-		{expr: "a{", yes: nil, wantError: "a repeat without its closing brace"},
+		{expr: "a{", wantError: "a repeat takes counts"},
 		{expr: "a{2,1}", wantError: "a repeat takes counts"},
 		{expr: "a{2000}", wantError: "a repeat takes counts"},
 		{expr: "a{x}", wantError: "a repeat takes counts"},
@@ -380,11 +408,11 @@ func TestRE2MatchesWhatLuceneMatches(t *testing.T) {
 		{expr: "<1-10>", wantError: "the interval <n-m> is not supported"},
 		{expr: "(a", wantError: "a parenthesis without its closing one"},
 		{expr: "a)", wantError: "a closing parenthesis without its opening one"},
-		{expr: "[abc", wantError: "a character class without characters or without its closing bracket"},
-		{expr: "[]", wantError: "a character class without characters"},
+		{expr: "[abc", wantError: "a character class without its closing bracket"},
+		{expr: "[]", wantError: "a character class without its closing bracket"},
+		{expr: "[", wantError: "a character class without its closing bracket"},
 		{expr: "[c-a]", wantError: "a range of a character class"},
 		{expr: `[\D]`, wantError: `\D is not supported inside a character class`},
-		{expr: "*a", wantError: "repeats nothing"},
 		{expr: `a\`, wantError: "a backslash at the end"},
 		{expr: `"abc`, wantError: "a quoted text without its closing quote"},
 	}
@@ -438,7 +466,7 @@ func TestMinimumShouldMatch(t *testing.T) {
 			t.Errorf("%q of %d: %d, %v, want %d", c.spec, c.optional, got, err, c.want)
 		}
 	}
-	for _, spec := range []string{"", "two", "50", "2.5", "50%%", "%", "3<", "<2", "a<2", "3<4<5", "1 2"} {
+	for _, spec := range []string{"", "two", "50", "2.5", "50%%", "%", "3<", "<2", "a<2", "3<4<5", "1 2", "3<abc", "0<1 4<x", "9<50% 5<"} {
 		if spec == "50" {
 			continue
 		}
@@ -461,7 +489,10 @@ func FuzzParsers(f *testing.F) {
 			dump(ParseSimple(q, FlagAll, and))
 		}
 		if re, err := RE2(q); err == nil {
-			if _, err := regexp.Compile(re); err != nil && !strings.Contains(err.Error(), "too large") {
+			// What RE2 refuses for its size or its depth, a query refuses
+			// when it is compiled.
+			if _, err := regexp.Compile(re); err != nil && !strings.Contains(err.Error(), "too large") &&
+				!strings.Contains(err.Error(), "nests too deeply") && !strings.Contains(err.Error(), "invalid repeat count") {
 				t.Fatalf("/%s/ became %q, which does not compile: %v", q, re, err)
 			}
 		}

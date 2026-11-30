@@ -154,14 +154,17 @@ func lex(q string) ([]token, error) {
 			out = append(out, token{kQuoted, q[at : end+1], at})
 			i = end + 1
 		case '/':
-			end := i + 1
-			for end < len(q) && q[end] != '/' {
-				if q[end] == '\\' && end+1 < len(q) && q[end+1] == '/' {
-					end++
+			// The expression runs to the last slash that it can: past the
+			// slashes after a backslash, up to the first one without.
+			end := -1
+			for e := i + 1; e < len(q); e++ {
+				if q[e] == '/' {
+					if end = e; q[e-1] != '\\' {
+						break
+					}
 				}
-				end++
 			}
-			if end >= len(q) {
+			if end < 0 {
 				return nil, errorf(at, "a regular expression without its closing slash; escape a slash that is text as \\/")
 			}
 			out = append(out, token{kRegexp, q[at : end+1], at})
