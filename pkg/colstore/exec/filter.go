@@ -717,22 +717,24 @@ func (w *worker) evalBlock() (v verdict, floor int64, err error) {
 		if w.q.byTime < 0 && w.x.first != nil && (p.kind == predAnd || p.kind == predStr && p.op == OpMatch) {
 			floor = w.x.first.bound.Load()
 			if floor > w.b.MinTime {
+				// What a probe of decide met goes with each of these
+				// returns, as with the one below.
 				s := &w.sels[0]
 				ok, err := w.timeCandidates(floor, s)
 				switch {
 				case err != nil:
-					return none, floor, err
+					return none, floor, w.faulted(err)
 				case ok && len(s.list) == 0:
-					return none, floor, nil
+					return none, floor, w.faulted(nil)
 				case ok && p.kind == predAnd:
 					v, err = w.evalAnd(p, 0, true)
-					return v, floor, err
+					return v, floor, w.faulted(err)
 				case ok:
 					if used, err := w.matchSelected(p, s, 8); used || err != nil {
 						if len(s.list) == 0 {
-							return none, floor, err
+							return none, floor, w.faulted(err)
 						}
-						return some, floor, err
+						return some, floor, w.faulted(err)
 					}
 				}
 			}
