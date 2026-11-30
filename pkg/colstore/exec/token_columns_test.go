@@ -72,7 +72,9 @@ func TestMatchesReadTheColumnsThatMayHoldTheirTokens(t *testing.T) {
 		{"named column without the token", exec.Match(str("note"), tokenfilter.Word("needle")), 0, 0, 0},
 		{"equality", exec.Eq(str("ref"), exec.Str(ref)), 1, 0, 0},
 		{"two named columns", exec.And(exec.Match(str("text"), tokenfilter.Word("needle")), exec.Match(str("ref"), tokenfilter.Word("thread"))), 1, 0, 0},
-		{"not any column", exec.Not(exec.MatchAny(tokenfilter.Word("needle"))), 6, 4, 20},
+		// The two blocks that no column of which may hold needle pass every
+		// row without a search of their columns.
+		{"not any column", exec.Not(exec.MatchAny(tokenfilter.Word("needle"))), 6, 4, 12},
 		{"any column or named", exec.Or(exec.MatchAny(tokenfilter.Word("love")), exec.Match(str("ref"), tokenfilter.Word("needle"))), 4, -1, -1},
 		{"any column and named", exec.And(exec.MatchAny(tokenfilter.Word("needle")), exec.Match(str("note"), tokenfilter.Word("love"))), 2, -1, -1},
 	}
@@ -106,6 +108,55 @@ func TestMatchesReadTheColumnsThatMayHoldTheirTokens(t *testing.T) {
 				}
 				if c.searched >= 0 && (s.ColumnsSearched != c.searched || s.ColumnsSkippedByToken != c.skipped) {
 					t.Errorf("%d columns searched and %d skipped by token, want %d and %d", s.ColumnsSearched, s.ColumnsSkippedByToken, c.searched, c.skipped)
+				}
+			})
+		}
+		snap.Release()
+	}
+}
+
+// A negated match reads the text of the blocks whose token filter leaves
+// its word open, and passes the rows of the others on the filter's word.
+func TestNegatedMatchesReadTheTextThatMayHoldTheirTokens(t *testing.T) {
+	const blockRows = 1500
+	// Blocks 0 and 3 hold needle in text.
+	docs := wordyDocs(6*blockRows, 3, map[int][2]string{10: {"text", "needle thread"}, 4600: {"text", "needle"}})
+	rows := referenceRows(t, docs, "ts")
+	needle := exec.Match(str("text"), tokenfilter.Word("needle"))
+	for _, l := range []layout{
+		{name: "arrival", blockRows: blockRows, parts: 1},
+		{name: "parts", blockRows: blockRows, parts: 3},
+	} {
+		tbl := buildTable(t, docs, "ts", l)
+		snap := tbl.Snapshot()
+		for _, c := range []struct {
+			name   string
+			filter *exec.Expr
+			// byFilter is how many times a token filter settles a word of
+			// the filter in a block.
+			byFilter int64
+		}{
+			{"not", exec.Not(needle), 4},
+			{"false", exec.Eq(needle, exec.Bool(false)), 4},
+			{"not, with other", exec.And(exec.Not(needle), exec.Eq(str("kind"), exec.Str("k1"))), 4},
+			// The other word is asked for in the two blocks that hold needle.
+			{"either not", exec.Or(exec.Not(needle), exec.Match(str("ref"), tokenfilter.Word("nowhere"))), 6},
+		} {
+			t.Run(l.name+"/"+c.name, func(t *testing.T) {
+				ids := &exec.Sort{
+					Input: &exec.Project{Input: &exec.Scan{Filter: c.filter}, Exprs: []exec.Named{named("id", num("id"))}},
+					By:    []exec.Order{{Column: "id"}},
+				}
+				check(t, snap, rows, ids, true, 4)
+				count := &exec.Aggregate{Input: &exec.Scan{Filter: c.filter}, Aggs: []exec.Agg{{Name: "count", Func: exec.Count}}}
+				check(t, snap, rows, count, true, 1)
+				res, err := exec.Run(context.Background(), snap, count, exec.Options{Workers: 1, Forgetful: true})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if s := res.Stats; s.Blocks != 6 || s.WordsByText != 2 || s.WordsByFilter != c.byFilter {
+					t.Errorf("%d blocks opened, the text of %d read for the word and %d words settled by a filter, want 6, 2 and %d",
+						s.Blocks, s.WordsByText, s.WordsByFilter, c.byFilter)
 				}
 			})
 		}

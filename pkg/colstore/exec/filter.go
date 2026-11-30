@@ -376,7 +376,7 @@ func (w *worker) evalWithin(p *pred, depth int) (verdict, error) {
 	if !w.has(p.path, vec.KindString) {
 		return none, nil
 	}
-	v, err := w.eval(p.args[0], depth)
+	v, err := w.settle(p.args[0], depth)
 	if err != nil || v == all {
 		return none, err
 	}
@@ -678,6 +678,18 @@ func (w *worker) evalExpr(p *pred, depth int) (verdict, error) {
 	return some, nil
 }
 
+// settle is eval for the argument of a negation: what the block's column
+// directory and token filters decide of it stands, so that a block whose
+// filter rules a word out passes every row without its text being read, as
+// an And leaves such a block and an Or passes over such an argument.
+func (w *worker) settle(p *pred, depth int) (verdict, error) {
+	if v := w.decide(p); v != some {
+		return v, nil
+	}
+
+	return w.eval(p, depth)
+}
+
 // eval computes a filter node for the block; when it returns some, the
 // selection of depth holds the rows.
 func (w *worker) eval(p *pred, depth int) (verdict, error) {
@@ -690,7 +702,7 @@ func (w *worker) eval(p *pred, depth int) (verdict, error) {
 		if p.within {
 			return w.evalWithin(p, depth)
 		}
-		v, err := w.eval(p.args[0], depth)
+		v, err := w.settle(p.args[0], depth)
 		switch {
 		case err != nil:
 			return none, err
