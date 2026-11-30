@@ -124,10 +124,11 @@ func foldedASCII(dst, token []byte) []byte {
 	return dst
 }
 
-// AppendWord appends to dst the folded bytes of the token whose hash Token
-// gives, and reports whether there is one.
+// AppendWord appends to dst the folded bytes of the one token that a text
+// holds exactly when it holds the pattern, a whole word of one token that
+// ignores case, and reports whether there is one.
 func (p Pattern) AppendWord(dst []byte) ([]byte, bool) {
-	if _, ok := p.Token(); !ok {
+	if !p.oneToken() {
 		return dst, false
 	}
 

@@ -87,10 +87,10 @@ func FuzzFoldedSpans(f *testing.F) {
 func TestPatternsGiveTheirFoldedWords(t *testing.T) {
 	for _, w := range []string{"error", "ERROR", "İstanbul", "Kx", "Straße", "ΣΑΣ", "ǅemal", "abcdefgh", "abcdefghi", "١٢٣"} {
 		p := Word(w).IgnoreCase()
-		h, ok := p.Token()
-		word, wok := p.AppendWord(nil)
-		if !ok || !wok || hashToken(word) != h {
-			t.Errorf("%q: token %v, word %q %v", w, ok, word, wok)
+		hashes := AppendHashes(nil, p.needle)
+		word, ok := p.AppendWord(nil)
+		if !ok || len(hashes) != 1 || hashToken(word) != hashes[0] {
+			t.Errorf("%q: word %q %v, hashes %x", w, word, ok, hashes)
 		}
 	}
 	for _, p := range []Pattern{Word("failed to place order").IgnoreCase(), Prefix("alpha err"), Substring("İSTANBUL ünal x")} {

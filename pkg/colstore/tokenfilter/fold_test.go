@@ -42,12 +42,11 @@ func TestWordMatchesWhereItsHashIs(t *testing.T) {
 			needle = randomText(r, 1+r.Intn(4))
 		}
 		p := Word(string(needle)).IgnoreCase()
-		h, ok := p.Token()
-		if !ok {
+		if !p.oneToken() {
 			continue
 		}
 		checked++
-		held := slices.Contains(AppendHashes(nil, text), h)
+		held := slices.Contains(AppendHashes(nil, text), AppendHashes(nil, p.needle)[0])
 		if got := p.Match(text); got != held {
 			t.Fatalf("Word(%q) on %q: match %v, hash held %v", needle, text, got, held)
 		}
