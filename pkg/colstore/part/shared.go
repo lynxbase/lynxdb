@@ -43,7 +43,8 @@ const (
 	shareRun     = 64
 	shareRepeats = 64
 	// shareSkip is the number of parts a writer writes before it thinks
-	// again of sharing a column that it found not worth it.
+	// again of sharing a column that it found not worth it, unless a part
+	// holds twice as many of its values.
 	shareSkip = 16
 	// minFlatValue is the bytes a value that a column takes in the forms of
 	// single blocks from which a merge thinks of sharing it: the codes
@@ -655,6 +656,23 @@ func (w *Writer) sharedPlan(path string) *sharedPlan {
 	return w.plans[path]
 }
 
+// shareSkipped is what a writer keeps of a column that it found not worth
+// sharing: the parts it leaves the column alone in, and the values of the
+// part that it found that in.
+type shareSkipped struct {
+	left   uint8
+	values int
+}
+
+// skipShare leaves the column at path alone in the parts that the writer
+// writes next, which hold fewer than twice values of it.
+func (w *Writer) skipShare(path string, values int) {
+	if w.shareSkip == nil {
+		w.shareSkip = map[string]shareSkipped{}
+	}
+	w.shareSkip[path] = shareSkipped{left: shareSkip, values: values}
+}
+
 func (w *Writer) setPlan(sp *sharedPlan) {
 	if w.plans == nil {
 		w.plans = map[string]*sharedPlan{}
@@ -667,10 +685,7 @@ func (w *Writer) setPlan(sp *sharedPlan) {
 // alone in the parts it writes next.
 func (w *Writer) dropPlan(sp *sharedPlan, skip bool) {
 	if skip {
-		if w.shareSkip == nil {
-			w.shareSkip = map[string]uint8{}
-		}
-		w.shareSkip[sp.path] = shareSkip
+		w.skipShare(sp.path, int(sp.planned))
 	}
 	delete(w.plans, sp.path)
 	w.planned--
@@ -756,8 +771,9 @@ func (w *Writer) shareColumn(path string, runs []valueRun, total int) {
 	if total < minSharedValues {
 		return
 	}
-	if left := w.shareSkip[path]; left > 0 {
-		w.shareSkip[path] = left - 1
+	if sk := w.shareSkip[path]; sk.left > 0 && total < 2*sk.values {
+		sk.left--
+		w.shareSkip[path] = sk
 
 		return
 	}
@@ -777,10 +793,7 @@ func (w *Writer) shareColumn(path string, runs []valueRun, total int) {
 	set := valueSets.Get()
 	reject := func() {
 		valueSets.Put(set)
-		if w.shareSkip == nil {
-			w.shareSkip = map[string]uint8{}
-		}
-		w.shareSkip[path] = shareSkip
+		w.skipShare(path, total)
 	}
 	for pass := 0; pass < 2; pass++ {
 		for _, r := range runs {

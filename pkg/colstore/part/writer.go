@@ -146,7 +146,7 @@ type Writer struct {
 	// shareSkip counts, by path, the parts that the writer writes before it
 	// thinks of sharing the column again; shareSeen and shareRuns serve
 	// Share.
-	shareSkip map[string]uint8
+	shareSkip map[string]shareSkipped
 	shareSeen map[string]struct{}
 	shareRuns []valueRun
 	// tried holds, by path, the values of a column that a merge found not
