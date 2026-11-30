@@ -512,7 +512,7 @@ func (w *worker) markOpen(p *pred) bool {
 		return true
 	}
 	switch p.kind {
-	case predAnd, predOr, predNot:
+	case predAnd, predOr, predNot, predAtLeast:
 		if p.within {
 			w.unset[p.path] = true
 		}

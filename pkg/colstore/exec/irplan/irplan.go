@@ -1303,6 +1303,48 @@ func (t *translator) search(s *ir.Search) (*exec.Expr, error) {
 	return exec.And(out...), nil
 }
 
+// atLeast translates a count of conditions that hold into the executor's
+// filter of them, or nil for one that it leaves to the function: a count
+// that is not a constant, or more conditions than the filter takes. The
+// count is false where too many of the conditions are false for the rest
+// to make it up, which not asks for.
+func (t *translator) atLeast(c *ir.Call, not bool) (*exec.Expr, error) {
+	if len(c.Args) < 2 || len(c.Args)-1 > exec.MaxAtLeast {
+		return nil, nil
+	}
+	lit, ok := c.Args[0].(*ir.Literal)
+	if !ok {
+		return nil, nil
+	}
+	n, ok := lit.V.(int64)
+	if !ok {
+		return nil, nil
+	}
+	args := make([]*exec.Expr, 0, len(c.Args)-1)
+	for _, a := range c.Args[1:] {
+		p, err := t.pred(a, not)
+		if err != nil {
+			return nil, err
+		}
+		args = append(args, p)
+	}
+	if not {
+		n = int64(len(args)) - n + 1
+	}
+	switch {
+	case n <= 0:
+		return exec.Bool(true), nil
+	case n > int64(len(args)):
+		return exec.Bool(false), nil
+	case n == 1:
+		return exec.Or(args...), nil
+	case n == int64(len(args)):
+		return exec.And(args...), nil
+	}
+
+	return exec.AtLeast(int(n), args...), nil
+}
+
 // join returns the conjunction or disjunction of a and b as one node over
 // the terms of both, which lets the executor order all of them by cost.
 func join(op exec.Op, a, b *exec.Expr) *exec.Expr {
@@ -1386,6 +1428,11 @@ func (t *translator) pred(e ir.Expr, not bool) (*exec.Expr, error) {
 			return exec.Bool(v != not), nil
 		}
 	case *ir.Call:
+		if e.Func.Name == "at_least" {
+			if p, err := t.atLeast(e, not); p != nil || err != nil {
+				return p, err
+			}
+		}
 		// A condition that is false where it is unknown: the rows where it
 		// is true, or the rest of them.
 		if e.Func.Name == "coalesce" && len(e.Args) == 2 {

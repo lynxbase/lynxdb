@@ -13,6 +13,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/colstore/exec"
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
 	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
+	"github.com/lynxbase/lynxdb/pkg/ir"
 	"github.com/lynxbase/lynxdb/pkg/ppl"
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
@@ -381,6 +382,89 @@ func TestLambdas(t *testing.T) {
 		}
 		if got := strings.Join(rows, "; "); got != want {
 			t.Errorf("%s\n got  %s\n want %s", text, got, want)
+		}
+	}
+}
+
+// values is a row of a few named values.
+type values map[string]exec.Value
+
+func (v values) Field(path string) exec.Value { return v[path] }
+
+func (v values) Values(fn func(exec.Value) bool) {
+	for _, x := range v {
+		if !fn(x) {
+			return
+		}
+	}
+}
+
+// A count of conditions is true with enough of them true, false when the
+// true and the unknown ones together are too few, and unknown otherwise,
+// as an OR and an AND of them are; a filter keeps the rows where it is
+// true, and its negation those where it is false.
+func TestAtLeastCountsTheConditionsThatAreKnown(t *testing.T) {
+	is := func(field string) ir.Expr {
+		return &ir.Binary{Op: ir.OpEq, L: ir.Field(field), R: ir.IntLit(1), T: ir.Bool}
+	}
+	conds := []ir.Expr{is("a"), is("b"), is("c"), is("d")}
+	one := exec.Value{Kind: vec.KindInt, Int: 1}
+	zero := exec.Value{Kind: vec.KindInt}
+	rows := []values{
+		{"a": one, "b": one, "c": one, "d": one},
+		{"a": one, "b": one, "c": zero, "d": zero},
+		{"a": one, "b": zero, "c": zero, "d": zero},
+		{"a": one, "b": one},
+		{"a": one, "c": zero},
+		{"a": one, "c": zero, "d": zero},
+		{"a": zero},
+		{},
+	}
+	for n := int64(0); n <= int64(len(conds))+1; n++ {
+		f := ir.MustFunc("at_least")
+		call := &ir.Call{Func: f, Args: append([]ir.Expr{ir.IntLit(n)}, conds...), T: ir.Bool}
+		value, err := Expr(call, Options{Now: testNow})
+		if err != nil {
+			t.Fatal(err)
+		}
+		keep, err := Cond(call, Options{Now: testNow})
+		if err != nil {
+			t.Fatal(err)
+		}
+		drop, err := Cond(&ir.Unary{Op: ir.OpNot, X: call, T: ir.Bool}, Options{Now: testNow})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, row := range rows {
+			var known, unknown int64
+			for _, name := range []string{"a", "b", "c", "d"} {
+				switch v, ok := row[name]; {
+				case !ok:
+					unknown++
+				case v.Int == 1:
+					known++
+				}
+			}
+			want := "null"
+			switch {
+			case known >= n:
+				want = "true"
+			case known+unknown < n:
+				want = "false"
+			}
+			got := "null"
+			if v := exec.NewRowExpr(value).Value(row); v.Kind == vec.KindBool {
+				got = fmt.Sprint(v.Bool)
+			}
+			if got != want {
+				t.Errorf("at least %d of %v: %s, want %s", n, row, got, want)
+			}
+			if got := exec.NewRowExpr(keep).True(row); got != (want == "true") {
+				t.Errorf("at least %d of %v as a filter: %v", n, row, got)
+			}
+			if got := exec.NewRowExpr(drop).True(row); got != (want == "false") {
+				t.Errorf("not at least %d of %v as a filter: %v", n, row, got)
+			}
 		}
 	}
 }

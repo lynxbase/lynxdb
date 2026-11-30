@@ -10,6 +10,8 @@ type hpred struct {
 	left, right *pexpr
 	// id numbers the comparison among those of the filter.
 	id int
+	// need is the number of its arguments that an OpAtLeast asks for.
+	need int64
 }
 
 func (q *query) filterAbove(f *Filter) error {
@@ -31,11 +33,11 @@ func havingPred(e *Expr, in []string, slots, ids *int) (*hpred, error) {
 		e = inCall(e)
 	}
 	switch e.Op {
-	case OpAnd, OpOr, OpNot:
+	case OpAnd, OpOr, OpNot, OpAtLeast:
 		if e.Op == OpNot && len(e.Args) != 1 {
 			return nil, unsupported("not takes one argument")
 		}
-		h := &hpred{op: e.Op}
+		h := &hpred{op: e.Op, need: e.Value.Int}
 		for _, a := range e.Args {
 			arg, err := havingPred(a, in, slots, ids)
 			if err != nil {
@@ -143,6 +145,18 @@ func (h *havingEval) test(e *hpred, i int) bool {
 		return false
 	case OpNot:
 		return !h.test(e.args[0], i)
+	case OpAtLeast:
+		need := e.need
+		for _, a := range e.args {
+			if need <= 0 {
+				break
+			}
+			if h.test(a, i) {
+				need--
+			}
+		}
+
+		return need <= 0
 	}
 	// Values compare as in a scan filter.
 	c, ok := compareScalar(h.left[e.id].value(i), h.right[e.id].value(i))

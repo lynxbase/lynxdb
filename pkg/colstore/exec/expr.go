@@ -90,6 +90,9 @@ const (
 	// OpIn is true where its argument is a string of Set, and gives no
 	// value where it holds no string.
 	OpIn
+	// OpAtLeast is true where at least Value.Int of its arguments are. It
+	// is a filter, two-valued as And and Or are there.
+	OpAtLeast
 
 	// opPlace is where a row is in the table, for reading its fields once
 	// the rows of the result are known.
@@ -215,6 +218,15 @@ func Or(args ...*Expr) *Expr { return &Expr{Op: OpOr, Args: args} }
 
 // Not inverts a.
 func Not(a *Expr) *Expr { return &Expr{Op: OpNot, Args: []*Expr{a}} }
+
+// MaxAtLeast is the most arguments an AtLeast takes.
+const MaxAtLeast = 255
+
+// AtLeast is true when at least n of the arguments are, of which it takes
+// MaxAtLeast at most.
+func AtLeast(n int, args ...*Expr) *Expr {
+	return &Expr{Op: OpAtLeast, Value: Value{Kind: vec.KindInt, Int: int64(n)}, Args: args}
+}
 
 // Match is true when the string a holds the pattern.
 func Match(a *Expr, p tokenfilter.Pattern) *Expr {
