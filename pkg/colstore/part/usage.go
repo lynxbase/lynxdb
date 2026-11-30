@@ -311,7 +311,7 @@ func (p *Part) addFooter(u *Usage) int {
 func walkChunk(c *ColumnUsage, ref *ColumnRef, count int, chunk []byte) {
 	kind, enc, flags := ref.Kind, ref.enc, ref.flags
 	if flags&flagIndexed != 0 {
-		words, lists, ok := ref.indexShape(chunk)
+		words, lists, _, ok := ref.indexShape(chunk)
 		if !ok || ref.bad {
 			c.Sections["unparsed"] = c.Sections["unparsed"].add(1, count, int64(len(chunk)), 0)
 
@@ -319,7 +319,7 @@ func walkChunk(c *ColumnUsage, ref *ColumnRef, count int, chunk []byte) {
 		}
 		_, _, raw, _ := blobSpan(chunk[len(chunk)-int(ref.index):])
 		c.Sections["index.lists"] = c.Sections["index.lists"].add(1, words, int64(lists), int64(raw))
-		c.Sections["index.directory"] = c.Sections["index.directory"].add(1, words, int64(words*indexWord+indexTrailer), 0)
+		c.Sections["index.directory"] = c.Sections["index.directory"].add(1, words, int64(int(ref.index)-lists), 0)
 		chunk = chunk[:len(chunk)-int(ref.index)]
 	}
 	s := sectionWalk{c: c, src: chunk, ok: true}

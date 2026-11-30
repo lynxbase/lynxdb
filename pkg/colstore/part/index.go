@@ -1,6 +1,7 @@
 package part
 
 import (
+	"bytes"
 	"cmp"
 	"encoding/binary"
 	"hash/crc32"
@@ -9,6 +10,7 @@ import (
 	"unsafe"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
+	"github.com/lynxbase/lynxdb/pkg/colstore/tokenfilter"
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
 
@@ -21,19 +23,33 @@ import (
 //
 //	lists      one section, as appendBlob writes it, of every list end to end
 //	           in the order of the directory
-//	directory  per word: u64 token hash, ascending; u16 rows - 1; u16 the
-//	           list's form << 14 | its bytes
-//	trailer    u32 words, u32 bytes of the lists section, u32 values the
-//	           lists range over, u32 groups of rows that they range over in
-//	           their place, or 0 (groups.go), u32 CRC32C of the lists
-//	           section, u32 CRC32C of the directory and the first 20 bytes of
-//	           the trailer
+//	words      the words, their folded bytes ascending, in buckets of 16:
+//	           the first of a bucket as u8 bytes and those bytes, each other
+//	           as u8 bytes it shares with the one before, u8 bytes past them
+//	           and those bytes
+//	entries    per word: u16 rows - 1; u16 the list's form << 14 | its bytes
+//	buckets    per bucket: u32 where it starts among the words
+//	trailer    u32 words, u32 bytes of the lists section, u32 bytes of the
+//	           words, u32 values the lists range over, u32 groups of rows
+//	           that they range over in their place, or 0 (groups.go), u32
+//	           CRC32C of the lists section, u32 CRC32C of the words, entries,
+//	           buckets and the first 24 bytes of the trailer
 //
-// The chunk's checksum covers what comes before the index, which keeps two:
-// a count of a word's rows reads the directory alone.
+// A word is a token as AppendFolded gives its bytes. A token hash that two
+// words of a column share in a block gets no list, nor does a word of more
+// than 255 bytes: their text is searched. The chunk's checksum covers what
+// comes before the index, which keeps two: a count of a word's rows reads
+// the directory alone.
 const (
-	indexTrailer = 24
-	indexWord    = 12
+	indexTrailer = 28
+	// wordEntry is the fixed bytes of a word in the directory, wordBucket
+	// the words of a bucket, and maxWordBytes the longest word listed.
+	wordEntry    = 4
+	wordBucket   = 16
+	maxWordBytes = 255
+	// leastWordBytes is the least a word costs, its list and its place in
+	// the directory, which bounds the words that a budget fits.
+	leastWordBytes = 8
 	// The forms of a list of n values among u.
 	listBitmap = 0 // a bit for each of the u values
 	listRuns   = 1 // uvarint runs, then per run the gap before it and its length - 1
@@ -75,13 +91,25 @@ type indexColumn struct {
 
 // indexToken is one word of an indexed column while its index is built.
 type indexToken struct {
-	hash       uint64
 	at, n      uint32
 	rows       uint32
 	form, size uint16
 	// enc is one more than where its list lies in the encoded lists of the
 	// column, 0 before its list is encoded.
 	enc uint32
+	// bytes is the number of bytes of the word.
+	bytes uint8
+}
+
+// wordRep is the word of a token hash among the tokens of a column: the
+// folded bytes of its first token, at and n in the writer's words and head
+// their first eight, and whether it gets no list, as a hash of two words or
+// a long word does.
+type wordRep struct {
+	head     uint64
+	at       uint32
+	n        uint8
+	unlisted bool
 }
 
 // indexBuffers holds what building the indexes of a block reuses.
@@ -92,15 +120,25 @@ type indexBuffers struct {
 	// collected columns.
 	pairTokens, pairIDs []uint32
 	keyHashes           []uint64
-	cols                []indexColumn
-	cuts                []int
-	entryRows           []uint32
-	tokens              []indexToken
-	order               []int32
-	byHash              []int32
-	postings            []uint32
-	rowIDs              []uint32
-	lists               []byte
+	// wordSet holds the tokens of the column being collected with their
+	// words, reps the word of each of keyHashes, and words their bytes,
+	// from wordsFrom on for that column; spans bounds the tokens of a value.
+	wordSet   wordSet
+	reps      []wordRep
+	words     []byte
+	wordsFrom int
+	spans     []uint32
+	cols      []indexColumn
+	cuts      []int
+	entryRows []uint32
+	tokens    []indexToken
+	order     []int32
+	byWord    []int32
+	rankKeys  []rankKey
+	buckets   []uint32
+	postings  []uint32
+	rowIDs    []uint32
+	lists     []byte
 	// scales holds, by path, the ratio of the stored bytes of the lists of
 	// its last block to their prices, lists over rows then over groups,
 	// where a budget search of the next block starts.
@@ -129,9 +167,13 @@ type indexBuffers struct {
 
 // held returns the bytes that the buffers hold.
 func (ix *indexBuffers) held() int {
-	n := 4*(cap(ix.pairTokens)+cap(ix.pairIDs)+cap(ix.entryRows)+cap(ix.order)+cap(ix.byHash)+cap(ix.postings)+
-		cap(ix.rowIDs)+cap(ix.last)+cap(ix.values)+cap(ix.rowsOf)+cap(ix.rowCounts)+cap(ix.sorted)) +
+	n := 4*(cap(ix.pairTokens)+cap(ix.pairIDs)+cap(ix.entryRows)+cap(ix.order)+cap(ix.byWord)+cap(ix.buckets)+
+		cap(ix.postings)+cap(ix.rowIDs)+cap(ix.last)+cap(ix.values)+cap(ix.rowsOf)+cap(ix.rowCounts)+cap(ix.sorted)+
+		cap(ix.spans)) +
 		8*(cap(ix.keyHashes)+cap(ix.cuts)+cap(ix.scales)) + int(unsafe.Sizeof(indexToken{}))*cap(ix.tokens) +
+		int(unsafe.Sizeof(wordRep{}))*cap(ix.reps) + int(unsafe.Sizeof(wordSlot{}))*cap(ix.wordSet.slots) +
+		8*cap(ix.wordSet.keys) + cap(ix.words) +
+		int(unsafe.Sizeof(rankKey{}))*cap(ix.rankKeys) +
 		cap(ix.lists) + cap(ix.encoded) + cap(ix.section) + cap(ix.index) + cap(ix.tail) + int(unsafe.Sizeof(indexColumn{}))*cap(ix.cols)
 	for _, c := range ix.cols[:cap(ix.cols)] {
 		n += 4 * cap(c.entryRows)
@@ -151,9 +193,20 @@ func (w *Writer) collects(c *shred.Column) bool {
 		!w.opts.NoTokenFilter && !w.opts.NoWordIndex && !w.wordless && !w.dry
 }
 
-// addTokens adds the tokens in w.hashes to the column's set and, while the
-// column is collected, keeps each with the value it is of.
-func (w *Writer) addTokens() {
+// hashTokens adds the tokens of text to the column's set, with their spans
+// while the column is collected.
+func (w *Writer) hashTokens(text []byte) {
+	if w.ix.collecting {
+		w.hashes, w.ix.spans = tokenfilter.AppendHashesSpans(w.hashes[:0], w.ix.spans[:0], text)
+	} else {
+		w.hashes = tokenfilter.AppendHashes(w.hashes[:0], text)
+	}
+	w.addTokens(text)
+}
+
+// addTokens adds the tokens in w.hashes, those of text, to the column's set
+// and, while the column is collected, keeps each with the value it is of.
+func (w *Writer) addTokens(text []byte) {
 	ix := &w.ix
 	if !ix.collecting {
 		w.column.Add(w.hashes)
@@ -161,10 +214,35 @@ func (w *Writer) addTokens() {
 		return
 	}
 	n := len(ix.pairTokens)
-	ix.pairTokens = w.column.AddIDs(w.hashes, ix.pairTokens)
+	ix.pairTokens = w.addWords(&ix.wordSet, w.hashes, ix.spans, text, ix.pairTokens)
 	for range len(ix.pairTokens) - n {
 		ix.pairIDs = append(ix.pairIDs, ix.id)
 	}
+}
+
+// collectWords starts the words of a column that is collected.
+func (w *Writer) collectWords() {
+	w.ix.wordSet.reset()
+	w.ix.wordsFrom = len(w.ix.words)
+}
+
+// columnKeys returns the distinct tokens of the column being written.
+func (w *Writer) columnKeys() []uint64 {
+	if w.ix.collecting {
+		return w.ix.wordSet.keys
+	}
+
+	return w.column.Keys()
+}
+
+// asciiHigh marks the high bit of each of eight bytes.
+const asciiHigh = 0x8080808080808080
+
+// word returns the bytes of word i of column c.
+func (w *Writer) word(c *indexColumn, i int32) []byte {
+	r := w.ix.reps[c.keysFrom+int(i)]
+
+	return w.ix.words[r.at : r.at+uint32(r.n)]
 }
 
 // indexed records ent, just finished, as a column of the block that gets an
@@ -177,13 +255,14 @@ func (w *Writer) indexed(c *shred.Column, from, encoded int) {
 	ok := ent.flags&flagPaged != 0 && encoded >= w.columnBytes &&
 		(dict && ix.idKind == 2 || ent.enc == encFlat && ix.idKind == 1)
 	if !ok {
-		ix.pairTokens, ix.pairIDs = ix.pairTokens[:from], ix.pairIDs[:from]
+		ix.pairTokens, ix.pairIDs, ix.words = ix.pairTokens[:from], ix.pairIDs[:from], ix.words[:ix.wordsFrom]
 
 		return
 	}
 	col := indexColumn{ent: len(w.ents) - 1, from: from, to: len(ix.pairTokens), col: c, dict: dict, values: c.Count,
 		keysFrom: len(ix.keyHashes)}
-	ix.keyHashes = append(ix.keyHashes, w.column.Keys()...)
+	ix.keyHashes = append(ix.keyHashes, ix.wordSet.keys...)
+	ix.reps = ix.wordSet.appendReps(ix.reps)
 	col.keysTo = len(ix.keyHashes)
 	cuts := w.valueCuts
 	if dict {
@@ -246,6 +325,7 @@ func (w *Writer) buildIndexes() {
 func (w *Writer) resetIndexes() {
 	ix := &w.ix
 	ix.pairTokens, ix.pairIDs, ix.keyHashes = ix.pairTokens[:0], ix.pairIDs[:0], ix.keyHashes[:0]
+	ix.reps, ix.words = ix.reps[:0], ix.words[:0]
 	ix.cols, ix.cuts, ix.entryRows = ix.cols[:0], ix.cuts[:0], ix.entryRows[:0]
 	ix.collecting, ix.idKind = false, 0
 }
@@ -261,7 +341,7 @@ func (w *Writer) columnIndex(c *indexColumn, budget int) []byte {
 	}
 	// The words, most rows first, priced: those that can fit, as a word
 	// takes at least its entry in the directory.
-	least := w.leastRows(budget / indexWord)
+	least := w.leastRows(budget / leastWordBytes)
 	w.gatherPostings(c, least)
 	order := ix.order[:0]
 	ix.encoded = ix.encoded[:0]
@@ -363,11 +443,12 @@ func (w *Writer) searchLists(budget, lo int, scale float64, out *[]byte, encode 
 }
 
 // leastRows returns the fewest rows of a word among the most words of a
-// column with the most rows, ties included, 0 when it has no more words.
+// column with the most rows, ties included, 1 when it has no more words.
+// An unlisted word has none.
 func (w *Writer) leastRows(most int) uint32 {
 	ix := &w.ix
 	if len(ix.tokens) <= most {
-		return 0
+		return 1
 	}
 	counts := grow(ix.rowCounts, w.blockRows+1)
 	clear(counts)
@@ -382,7 +463,38 @@ func (w *Writer) leastRows(most int) uint32 {
 		}
 	}
 
-	return 0
+	return 1
+}
+
+// sortWords returns the words of order, of column c, by their bytes: by
+// their first eight, big-endian, and the rest where those are alike. Only
+// the words of a try of the budget are sorted, not all that are priced.
+func (w *Writer) sortWords(c *indexColumn, order []int32) []int32 {
+	ix := &w.ix
+	keys := ix.rankKeys[:0]
+	for _, i := range order {
+		keys = append(keys, rankKey{bits.ReverseBytes64(ix.reps[c.keysFrom+int(i)].head), i})
+	}
+	slices.SortFunc(keys, func(a, b rankKey) int {
+		if a.key != b.key {
+			return cmp.Compare(a.key, b.key)
+		}
+
+		return bytes.Compare(w.word(c, a.i), w.word(c, b.i))
+	})
+	byWord := ix.byWord[:0]
+	for _, k := range keys {
+		byWord = append(byWord, k.i)
+	}
+	ix.rankKeys, ix.byWord = keys, byWord
+
+	return byWord
+}
+
+// rankKey is a word's first eight bytes, big-endian, and its number.
+type rankKey struct {
+	key uint64
+	i   int32
 }
 
 // mostRowsFirst returns the words of order, most rows first, sorted by
@@ -451,7 +563,8 @@ func (w *Writer) fitting(budget int, scale float64) int {
 	for i := 0; i < len(ix.order); {
 		j, group := i, 0.0
 		for ; j < len(ix.order) && ix.tokens[ix.order[j]].rows == ix.tokens[ix.order[i]].rows; j++ {
-			group += scale*float64(ix.tokens[ix.order[j]].size) + indexWord
+			t := &ix.tokens[ix.order[j]]
+			group += scale*float64(t.size) + float64(wordEntry+2+int(t.bytes))
 		}
 		if cost+group > float64(budget) {
 			break
@@ -469,11 +582,9 @@ const binaryMaxVarint = 2 * 10
 // bytes of its lists.
 func (w *Writer) encodeIndex(c *indexColumn, order []int32, universe int) (index []byte, lists, raw int) {
 	ix := &w.ix
-	byHash := append(ix.byHash[:0], order...)
-	slices.SortFunc(byHash, func(a, b int32) int { return cmp.Compare(ix.tokens[a].hash, ix.tokens[b].hash) })
-	ix.byHash = byHash
+	byWord := w.sortWords(c, order)
 	data := ix.lists[:0]
-	for _, i := range byHash {
+	for _, i := range byWord {
 		t := &ix.tokens[i]
 		if t.enc == 0 {
 			t.enc = uint32(len(ix.encoded)) + 1
@@ -485,7 +596,7 @@ func (w *Writer) encodeIndex(c *indexColumn, order []int32, universe int) (index
 	section := w.blobs.appendBlob(ix.section[:0], data, &w.e.zbuf)
 	ix.section = section
 
-	return w.appendWordDirectory(section, byHash, nil, nil, universe, 0), len(section), len(data)
+	return w.appendWordDirectory(c, section, byWord, nil, nil, universe, 0), len(section), len(data)
 }
 
 // countTokens sets ix.tokens to the distinct tokens of column c, each with
@@ -516,8 +627,11 @@ func (w *Writer) countTokens(c *indexColumn) {
 		}
 	}
 	tokens := grow(ix.tokens, len(keys))
-	for i, h := range keys {
-		tokens[i] = indexToken{hash: h, rows: rows[i]}
+	for i, r := range ix.reps[c.keysFrom:c.keysTo] {
+		tokens[i] = indexToken{rows: rows[i], bytes: r.n}
+		if r.unlisted {
+			tokens[i].rows = 0
+		}
 	}
 	ix.tokens, ix.last, ix.values = tokens, last, values
 }
@@ -687,16 +801,18 @@ func (c *ColumnRef) splitIndex() bool {
 	return true
 }
 
-// indexShape returns the words and the bytes of the lists of the index of
-// c.index bytes that ends chunk, and whether its trailer agrees with its size.
-func (c *ColumnRef) indexShape(chunk []byte) (words, lists int, ok bool) {
+// indexShape returns the words of the index that ends chunk, the bytes of
+// its lists and of its words, and whether its trailer fits its length.
+func (c *ColumnRef) indexShape(chunk []byte) (words, lists, wordBytes int, ok bool) {
 	if int(c.index) > len(chunk) || c.index < indexTrailer {
-		return 0, 0, false
+		return 0, 0, 0, false
 	}
 	tr := chunk[len(chunk)-indexTrailer:]
-	w, l := uint64(binary.LittleEndian.Uint32(tr)), uint64(binary.LittleEndian.Uint32(tr[4:]))
+	w, l, b := uint64(binary.LittleEndian.Uint32(tr)), uint64(binary.LittleEndian.Uint32(tr[4:])),
+		uint64(binary.LittleEndian.Uint32(tr[8:]))
+	buckets := (w + wordBucket - 1) / wordBucket
 
-	return int(w), int(l), l+w*indexWord+indexTrailer == uint64(c.index)
+	return int(w), int(l), int(b), l+b+w*wordEntry+buckets*4+indexTrailer == uint64(c.index)
 }
 
 // WordIndex is the index of the words of one column of a block.
@@ -708,13 +824,18 @@ type WordIndex struct {
 	// groups, when not 0, is the number of groups of rows that the lists
 	// range over; codes holds the group of each row once read, and member
 	// marks the groups of a list.
-	groups   int
-	codes    []uint32
-	member   []uint64
-	glist    []uint32
-	dir      []byte
-	lists    []byte
-	universe int
+	groups int
+	codes  []uint32
+	member []uint64
+	glist  []uint32
+	// words, meta and buckets are the words of the directory, their rows
+	// and lists, and where their buckets start; n is the number of words,
+	// and cur holds the word that a search of a bucket is at.
+	words, meta, buckets []byte
+	n                    int
+	cur                  []byte
+	lists                []byte
+	universe             int
 	// decoded holds the lists once read, and offs where each begins.
 	decoded []byte
 	offs    []uint32
@@ -733,20 +854,23 @@ func (b *Block) WordIndex(ref *ColumnRef, x *WordIndex) (bool, error) {
 	}
 	b.aheadIndex(ref)
 	ixb := b.data[ref.off+ref.length : ref.off+ref.length+ref.index]
-	words, lists, ok := ref.indexShape(ixb)
+	words, lists, wordBytes, ok := ref.indexShape(ixb)
 	if !ok {
 		return false, ErrCorrupt
 	}
 	tr := ixb[len(ixb)-indexTrailer:]
 	if word, bit := soundBit(b.part.soundIndex, ref.slot); word.Load()&bit == 0 {
-		if crc32.Checksum(ixb[lists:len(ixb)-4], castagnoli) != binary.LittleEndian.Uint32(tr[20:]) {
+		if crc32.Checksum(ixb[lists:len(ixb)-4], castagnoli) != binary.LittleEndian.Uint32(tr[24:]) {
 			return false, ErrCorrupt
 		}
 		word.Or(bit)
 	}
-	x.b, x.slot, x.listsCRC, x.entries = b, ref.slot, binary.LittleEndian.Uint32(tr[16:]), ref.enc == encDict
-	x.lists, x.dir = ixb[:lists], ixb[lists:lists+words*indexWord]
-	x.universe, x.groups = int(binary.LittleEndian.Uint32(tr[8:])), int(binary.LittleEndian.Uint32(tr[12:]))
+	x.b, x.slot, x.listsCRC, x.entries = b, ref.slot, binary.LittleEndian.Uint32(tr[20:]), ref.enc == encDict
+	at := lists + wordBytes
+	x.lists, x.words, x.n = ixb[:lists], ixb[lists:at], words
+	x.meta = ixb[at : at+words*wordEntry]
+	x.buckets = ixb[at+words*wordEntry : len(ixb)-indexTrailer]
+	x.universe, x.groups = int(binary.LittleEndian.Uint32(tr[12:])), int(binary.LittleEndian.Uint32(tr[16:]))
 	// The lists range over the rows of the block, or over the entries of a
 	// dictionary, which are no more than its values.
 	if x.entries && (x.universe < 1 || x.universe > ref.Count) || !x.entries && x.universe != b.Rows {
@@ -754,6 +878,15 @@ func (b *Block) WordIndex(ref *ColumnRef, x *WordIndex) (bool, error) {
 	}
 	if x.groups != 0 && (x.entries || x.groups > x.universe+1) {
 		return false, ErrCorrupt
+	}
+	// A bucket starts with a whole word, the first at 0; the rest ascend.
+	last := -1
+	for k := 0; k < len(x.buckets); k += 4 {
+		at := int(binary.LittleEndian.Uint32(x.buckets[k:]))
+		if at <= last || at >= len(x.words) || k == 0 && at != 0 {
+			return false, ErrCorrupt
+		}
+		last = at
 	}
 	x.read, x.offs = false, x.offs[:0]
 
@@ -789,33 +922,109 @@ func (b *Block) Words(ref *ColumnRef) (*WordIndex, error) {
 func (x *WordIndex) Entries() bool { return x.entries }
 
 // Words returns the number of words that have a list.
-func (x *WordIndex) Words() int { return len(x.dir) / indexWord }
+func (x *WordIndex) Words() int { return x.n }
 
 // Universe returns the number of values the lists range over: the rows of
 // the block for a flat chunk, the entries of a dictionary.
 func (x *WordIndex) Universe() int { return x.universe }
 
-// Find returns the number of the word of token hash h, if it has a list.
-func (x *WordIndex) Find(h uint64) (int, bool) {
-	lo, hi := 0, x.Words()
+// Find returns the number of word, folded bytes as AppendFolded gives them,
+// if it has a list. A directory whose words are not as the writer puts them
+// lists none past the fault.
+func (x *WordIndex) Find(word []byte) (int, bool) {
+	// The last bucket whose first word is not past word.
+	lo, hi := 0, len(x.buckets)/4
 	for lo < hi {
 		mid := int(uint(lo+hi) >> 1)
-		if binary.LittleEndian.Uint64(x.dir[mid*indexWord:]) < h {
+		if first, ok := x.first(mid); ok && bytes.Compare(first, word) <= 0 {
 			lo = mid + 1
 		} else {
 			hi = mid
 		}
 	}
+	if lo == 0 {
+		return 0, false
+	}
+	k := lo - 1
+	at, end := x.bucket(k)
+	cur, ok := x.first(k)
+	if !ok {
+		return 0, false
+	}
+	x.cur = append(x.cur[:0], cur...)
+	at += 1 + len(cur)
+	for i := k * wordBucket; i < min((k+1)*wordBucket, x.n); i++ {
+		if i > k*wordBucket {
+			if at+2 > end {
+				return 0, false
+			}
+			shared, more := int(x.words[at]), int(x.words[at+1])
+			if shared > len(x.cur) || at+2+more > end {
+				return 0, false
+			}
+			x.cur = append(x.cur[:shared], x.words[at+2:at+2+more]...)
+			at += 2 + more
+		}
+		switch c := bytes.Compare(x.cur, word); {
+		case c == 0:
+			return i, true
+		case c > 0:
+			return 0, false
+		}
+	}
 
-	return lo, lo < x.Words() && binary.LittleEndian.Uint64(x.dir[lo*indexWord:]) == h
+	return 0, false
 }
 
-// Hash returns the token hash of word i.
-func (x *WordIndex) Hash(i int) uint64 { return binary.LittleEndian.Uint64(x.dir[i*indexWord:]) }
+// bucket returns where bucket k starts and ends among the words.
+func (x *WordIndex) bucket(k int) (at, end int) {
+	at, end = int(binary.LittleEndian.Uint32(x.buckets[4*k:])), len(x.words)
+	if 4*k+4 < len(x.buckets) {
+		end = int(binary.LittleEndian.Uint32(x.buckets[4*k+4:]))
+	}
+
+	return at, end
+}
+
+// first returns the first word of bucket k.
+func (x *WordIndex) first(k int) ([]byte, bool) {
+	at, end := x.bucket(k)
+	if n := int(x.words[at]); at+1+n <= end {
+		return x.words[at+1 : at+1+n], true
+	}
+
+	return nil, false
+}
+
+// AppendWord appends the bytes of word i to dst.
+func (x *WordIndex) AppendWord(i int, dst []byte) []byte {
+	k := i / wordBucket
+	at, end := x.bucket(k)
+	first, ok := x.first(k)
+	if !ok {
+		return dst
+	}
+	from := len(dst)
+	dst = append(dst, first...)
+	at += 1 + len(first)
+	for j := k * wordBucket; j < i; j++ {
+		if at+2 > end {
+			return dst[:from]
+		}
+		shared, more := int(x.words[at]), int(x.words[at+1])
+		if shared > len(dst)-from || at+2+more > end {
+			return dst[:from]
+		}
+		dst = append(dst[:from+shared], x.words[at+2:at+2+more]...)
+		at += 2 + more
+	}
+
+	return dst
+}
 
 // Rows returns the number of rows that hold word i.
 func (x *WordIndex) Rows(i int) int {
-	return int(binary.LittleEndian.Uint16(x.dir[i*indexWord+8:])) + 1
+	return int(binary.LittleEndian.Uint16(x.meta[i*wordEntry:])) + 1
 }
 
 // AppendList appends the values that hold word i, ascending: rows of the
@@ -839,7 +1048,7 @@ func (x *WordIndex) AppendList(i int, dst []uint32) ([]uint32, error) {
 		at := uint32(0)
 		for w := 0; w < x.Words(); w++ {
 			x.offs = append(x.offs, at)
-			at += uint32(binary.LittleEndian.Uint16(x.dir[w*indexWord+10:]) & maxListBytes)
+			at += uint32(binary.LittleEndian.Uint16(x.meta[w*wordEntry+2:]) & maxListBytes)
 		}
 		if x.groups == 0 && int(at) != len(x.decoded) || x.groups != 0 && int(at) > len(x.decoded) {
 			return dst, ErrCorrupt
@@ -851,7 +1060,7 @@ func (x *WordIndex) AppendList(i int, dst []uint32) ([]uint32, error) {
 		}
 		x.read = true
 	}
-	meta := binary.LittleEndian.Uint16(x.dir[i*indexWord+10:])
+	meta := binary.LittleEndian.Uint16(x.meta[i*wordEntry+2:])
 	list := x.decoded[x.offs[i] : x.offs[i]+uint32(meta&maxListBytes)]
 	if x.groups == 0 {
 		return readList(dst, list, uint16(meta>>14), x.universe)

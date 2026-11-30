@@ -1,7 +1,6 @@
 package part
 
 import (
-	"cmp"
 	"encoding/binary"
 	"hash/crc32"
 	"math/bits"
@@ -36,13 +35,11 @@ type groupBuffers struct {
 // lists section; it reports false, early, for more than most groups.
 func (w *Writer) encodeGroups(c *indexColumn, order []int32, most int) (index []byte, lists int, ok bool) {
 	ix, g := &w.ix, &w.ix.groups
-	byHash := append(ix.byHash[:0], order...)
-	slices.SortFunc(byHash, func(a, b int32) int { return cmp.Compare(ix.tokens[a].hash, ix.tokens[b].hash) })
-	ix.byHash = byHash
+	byWord := w.sortWords(c, order)
 	values := c.values
 	at := grow(g.valAt, values+1)
 	clear(at)
-	for _, i := range byHash {
+	for _, i := range byWord {
 		t := &ix.tokens[i]
 		for _, v := range ix.postings[t.at : t.at+t.n] {
 			at[v+1]++
@@ -53,7 +50,7 @@ func (w *Writer) encodeGroups(c *indexColumn, order []int32, most int) (index []
 	}
 	words, fill := grow(g.valWords, int(at[values])), grow(g.fill, values)
 	copy(fill, at[:values])
-	for j, i := range byHash {
+	for j, i := range byWord {
 		t := &ix.tokens[i]
 		for _, v := range ix.postings[t.at : t.at+t.n] {
 			words[fill[v]] = uint32(j)
@@ -106,7 +103,7 @@ func (w *Writer) encodeGroups(c *indexColumn, order []int32, most int) (index []
 	}
 	groups := len(rep)
 	// The groups of each word, ascending.
-	listAt := grow(g.listAt, len(byHash)+1)
+	listAt := grow(g.listAt, len(byWord)+1)
 	clear(listAt)
 	for k := 1; k < groups; k++ {
 		r := rep[k]
@@ -114,12 +111,12 @@ func (w *Writer) encodeGroups(c *indexColumn, order []int32, most int) (index []
 			listAt[j+1]++
 		}
 	}
-	for j := range byHash {
+	for j := range byWord {
 		listAt[j+1] += listAt[j]
 	}
-	glists := grow(g.lists, int(listAt[len(byHash)]))
-	fill = grow(fill, len(byHash))
-	copy(fill, listAt[:len(byHash)])
+	glists := grow(g.lists, int(listAt[len(byWord)]))
+	fill = grow(fill, len(byWord))
+	copy(fill, listAt[:len(byWord)])
 	for k := 1; k < groups; k++ {
 		r := rep[k]
 		for _, j := range words[at[r]:at[r+1]] {
@@ -129,7 +126,7 @@ func (w *Writer) encodeGroups(c *indexColumn, order []int32, most int) (index []
 	}
 	data := ix.lists[:0]
 	forms, sizes := g.forms[:0], g.sizes[:0]
-	for j := range byHash {
+	for j := range byWord {
 		ids := glists[listAt[j]:listAt[j+1]]
 		form, n := listForm(ids, groups)
 		data = appendList(data, ids, groups, form)
@@ -150,32 +147,51 @@ func (w *Writer) encodeGroups(c *indexColumn, order []int32, most int) (index []
 	section := w.blobs.appendBlob(ix.section[:0], data, &w.e.zbuf)
 	ix.section = section
 
-	return w.appendWordDirectory(section, byHash, forms, sizes, w.blockRows, groups), len(section), true
+	return w.appendWordDirectory(c, section, byWord, forms, sizes, w.blockRows, groups), len(section), true
 }
 
 // groupWidth returns the bits of the code of a group among groups.
 func groupWidth(groups int) uint { return uint(max(bits.Len(uint(groups-1)), 1)) }
 
 // appendWordDirectory returns the index of the lists section and the words of
-// byHash, whose lists have the forms and sizes given, nil for those of
-// their tokens: lists over universe values, or over groups of them.
-func (w *Writer) appendWordDirectory(section []byte, byHash []int32, forms, sizes []uint16, universe, groups int) []byte {
+// byWord, of column c, whose lists have the forms and sizes given, nil for
+// those of their tokens: lists over universe values, or over groups of them.
+func (w *Writer) appendWordDirectory(c *indexColumn, section []byte, byWord []int32, forms, sizes []uint16, universe, groups int) []byte {
 	ix := &w.ix
 	out := append(ix.index[:0], section...)
-	var word [indexWord]byte
-	for j, i := range byHash {
+	from := len(out)
+	buckets := ix.buckets[:0]
+	var prev []byte
+	for j, i := range byWord {
+		word := w.word(c, i)
+		if j%wordBucket == 0 {
+			buckets = append(buckets, uint32(len(out)-from))
+			out = append(out, byte(len(word)))
+			out = append(out, word...)
+		} else {
+			shared := commonPrefix(prev, word)
+			out = append(out, byte(shared), byte(len(word)-shared))
+			out = append(out, word[shared:]...)
+		}
+		prev = word
+	}
+	words := len(out) - from
+	for j, i := range byWord {
 		t := &ix.tokens[i]
 		form, size := t.form, t.size
 		if forms != nil {
 			form, size = forms[j], sizes[j]
 		}
-		binary.LittleEndian.PutUint64(word[0:], t.hash)
-		binary.LittleEndian.PutUint16(word[8:], uint16(t.rows-1))
-		binary.LittleEndian.PutUint16(word[10:], form<<14|size)
-		out = append(out, word[:]...)
+		out = binary.LittleEndian.AppendUint16(out, uint16(t.rows-1))
+		out = binary.LittleEndian.AppendUint16(out, form<<14|size)
 	}
-	out = binary.LittleEndian.AppendUint32(out, uint32(len(byHash)))
+	for _, at := range buckets {
+		out = binary.LittleEndian.AppendUint32(out, at)
+	}
+	ix.buckets = buckets
+	out = binary.LittleEndian.AppendUint32(out, uint32(len(byWord)))
 	out = binary.LittleEndian.AppendUint32(out, uint32(len(section)))
+	out = binary.LittleEndian.AppendUint32(out, uint32(words))
 	out = binary.LittleEndian.AppendUint32(out, uint32(universe))
 	out = binary.LittleEndian.AppendUint32(out, uint32(groups))
 	out = binary.LittleEndian.AppendUint32(out, crc32.Checksum(section, castagnoli))
@@ -183,6 +199,18 @@ func (w *Writer) appendWordDirectory(section []byte, byHash []int32, forms, size
 	ix.index = out
 
 	return out
+}
+
+// commonPrefix returns the bytes that a and b start with alike.
+func commonPrefix(a, b []byte) int {
+	n := min(len(a), len(b))
+	for i := range n {
+		if a[i] != b[i] {
+			return i
+		}
+	}
+
+	return n
 }
 
 // groupRows appends to dst the rows whose group is among the ascending

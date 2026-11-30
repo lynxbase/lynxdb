@@ -1,0 +1,192 @@
+package part
+
+import (
+	"bytes"
+	"fmt"
+	"math/rand"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/lynxbase/lynxdb/pkg/colstore/tokenfilter"
+	"github.com/lynxbase/lynxdb/pkg/vec"
+)
+
+// Two words of one token hash, made by cancelling the second eight bytes of
+// the hash of one against the other.
+const collideA, collideB = "collidea00a04aa0", "9j2fjxoz16zw9ruj"
+
+// directoryWords are words that a directory of words tells apart by their
+// bytes: prefixes of each other, eight and nine bytes, folded bytes longer
+// or shorter than the word, the longest word listed and one byte more, and
+// more than a bucket holds.
+var directoryWords = func() []string {
+	words := []string{"err", "error", "errors", "ERROR", "abcdefgh", "abcdefghi", "abcdefgx", "ẞig", "Ⱥpex",
+		"İstanbul", "istanbul", "ΣΑΣ", "σας", strings.Repeat("w", maxWordBytes), strings.Repeat("v", maxWordBytes+1)}
+	for i := range 60 {
+		words = append(words, fmt.Sprintf("w%03d", i))
+	}
+
+	return words
+}()
+
+// wordDocs returns n documents whose text holds the directory's words, the
+// first 15 most often, identifiers that make a budget for their lists, and
+// what extra adds to row i.
+func wordDocs(n int, extra func(i int) string) []string {
+	r := rand.New(rand.NewSource(9))
+	docs := make([]string, n)
+	for i := range docs {
+		var b strings.Builder
+		for range 6 + r.Intn(10) {
+			k := r.Intn(15)
+			if r.Intn(2) == 0 {
+				k = r.Intn(len(directoryWords))
+			}
+			b.WriteString(directoryWords[k])
+			b.WriteByte(' ')
+		}
+		for range 12 {
+			fmt.Fprintf(&b, "%x ", r.Uint64())
+		}
+		if extra != nil {
+			b.WriteString(extra(i))
+		}
+		docs[i] = fmt.Sprintf(`{"text":%q}`, b.String())
+	}
+
+	return docs
+}
+
+// The directory finds each listed word by its folded bytes and no other
+// bytes: not a prefix of a word, a word with a byte more, a word of
+// another case or a word too long for a list.
+func TestDirectoryFindsWordsByTheirBytes(t *testing.T) {
+	p := buildTuned(t, wordDocs(8192, nil), 4096, Options{}, smallPages)
+	if found := checkIndexes(t, p); found["text"] == 0 {
+		t.Fatalf("text has no index: %v", found)
+	}
+	var b Block
+	listed := map[string]bool{}
+	for i := range p.NumBlocks() {
+		if err := p.OpenBlock(i, &b); err != nil {
+			t.Fatal(err)
+		}
+		x := textWords(t, p, &b)
+		for _, w := range directoryWords {
+			word := tokenfilter.AppendFolded(nil, []byte(w))
+			at, ok := x.Find(word)
+			if ok && !bytes.Equal(x.AppendWord(at, nil), word) {
+				t.Fatalf("%q found as %q", word, x.AppendWord(at, nil))
+			}
+			listed[string(word)] = listed[string(word)] || ok
+		}
+		for _, absent := range []string{"", "a", "erro", "errorz", "abcdefg", "abcdefghij", "ERROR", "zzzzzzzz", "w0", "w0600",
+			strings.Repeat("v", maxWordBytes+1)} {
+			if _, ok := x.Find([]byte(absent)); ok {
+				t.Errorf("block %d lists %q", i, absent)
+			}
+		}
+	}
+	for _, w := range []string{"error", "abcdefgh", "abcdefghi", "ßig", "ⱥpex", "İstanbul", "istanbul", "σασ", "σας",
+		strings.Repeat("w", maxWordBytes)} {
+		if !listed[w] {
+			t.Errorf("%q is listed in no block", w)
+		}
+	}
+}
+
+// A token hash that two words of a column share in a block gets no list,
+// and the word of a hash that no other word shares does.
+func TestWordsOfOneHashGetNoList(t *testing.T) {
+	if a, b := tokenfilter.AppendHashes(nil, []byte(collideA)), tokenfilter.AppendHashes(nil, []byte(collideB)); a[0] != b[0] {
+		t.Fatal("the words hash apart")
+	}
+	for _, c := range []struct {
+		name       string
+		extra      func(i int) string
+		listA, lsB bool
+	}{
+		{"both", func(i int) string {
+			switch {
+			case i%3 == 0:
+				return collideA
+			case i%5 == 0:
+				return collideB
+			}
+
+			return ""
+		}, false, false},
+		{"one", func(i int) string {
+			if i%3 == 0 {
+				return collideB
+			}
+
+			return ""
+		}, false, true},
+	} {
+		p := buildTuned(t, wordDocs(8192, c.extra), 4096, Options{}, smallPages)
+		checkIndexes(t, p)
+		var b Block
+		for i := range p.NumBlocks() {
+			if err := p.OpenBlock(i, &b); err != nil {
+				t.Fatal(err)
+			}
+			x := textWords(t, p, &b)
+			_, a := x.Find([]byte(collideA))
+			_, bb := x.Find([]byte(collideB))
+			if a != c.listA || bb != c.lsB {
+				t.Errorf("%s block %d: %s listed %v, %s listed %v", c.name, i, collideA, a, collideB, bb)
+			}
+		}
+	}
+}
+
+// textWords returns the index of the words of the column text of the open
+// block b of p.
+func textWords(t *testing.T, p *Part, b *Block) *WordIndex {
+	t.Helper()
+	id := slices.Index(p.Paths(), "text")
+	ref, ok := b.Column(uint32(id), vec.KindString)
+	if id < 0 || !ok {
+		t.Fatal("no column text")
+	}
+	x, err := b.Words(ref)
+	if err != nil || x == nil {
+		t.Fatalf("text has no index: %v", err)
+	}
+
+	return x
+}
+
+// The writer tells two tokens that it takes for one hash apart by their
+// folded bytes, whether they are of eight bytes or fewer, longer, or
+// outside ASCII, and keeps one word in two cases together.
+func TestWriterTellsTheWordsOfOneHashApart(t *testing.T) {
+	for _, c := range []struct {
+		text     string
+		unlisted bool
+	}{
+		{"abc abc", false}, {"abc ABC", false}, {"abc abd", true}, {"abc abcd", true}, {"abcdefgh ABCDEFGH", false},
+		{"abcdefgh abcdefgx", true}, {"abcdefghij ABCDEFGHIJ", false}, {"abcdefghij abcdefghik", true},
+		{"abcdefghi abcdefgh", true}, {"İx İx", false}, {"İx ix", true}, {"Kx KX", false}, {"ẞig ßIG", false},
+		{"σας ΣΑΣ", true}, {"ΣΑΣ σασ", false}, {"x" + strings.Repeat("y", maxWordBytes) + " z", true},
+	} {
+		w := NewWriter(new(bytes.Buffer), Options{})
+		w.ix.collecting = true
+		w.collectWords()
+		text := []byte(c.text)
+		// Every token of the text takes one hash, as tokens that collide do.
+		_, spans := tokenfilter.AppendHashesSpans(nil, nil, text)
+		hashes := make([]uint64, len(spans)/2)
+		for i := range hashes {
+			hashes[i] = 42
+		}
+		set := &w.ix.wordSet
+		places := w.addWords(set, hashes, spans, text, nil)
+		reps := set.appendReps(nil)
+		if len(reps) != 1 || reps[0].unlisted != c.unlisted || slices.ContainsFunc(places, func(p uint32) bool { return p != 0 }) {
+			t.Errorf("%q: %+v at places %v, want one word, unlisted %v", c.text, reps, places, c.unlisted)
+		}
+	}
+}

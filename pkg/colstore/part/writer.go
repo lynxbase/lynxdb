@@ -344,10 +344,7 @@ type dirEntry struct {
 // NewWriter starts a part on w.
 func NewWriter(w io.Writer, opts Options) *Writer {
 	pw := &Writer{ids: make(map[string]uint32, 64)}
-	pw.addStr = func(s []byte) {
-		pw.hashes = tokenfilter.AppendHashes(pw.hashes[:0], s)
-		pw.addTokens()
-	}
+	pw.addStr = pw.hashTokens
 	pw.Reset(w, opts)
 
 	return pw
@@ -513,11 +510,11 @@ func (w *Writer) startFilters(entry []byte, first int) {
 	w.grouped++
 }
 
-// filterColumn gives the column whose tokens w.column holds, encoded in
+// filterColumn gives the column whose tokens columnKeys holds, encoded in
 // encoded bytes, a filter of its own when it is large, and leaves them to the
 // filter of the block's other columns when it is small.
 func (w *Writer) filterColumn(path uint32, kind vec.Kind, encoded int) {
-	keys := w.column.Keys()
+	keys := w.columnKeys()
 	if encoded < w.columnBytes {
 		w.tokens.Add(keys)
 
@@ -922,6 +919,7 @@ func (w *Writer) encodeColumn(c *shred.Column, rows int, shared int32) {
 		size := 0
 		pairs := len(w.ix.pairTokens)
 		w.ix.collecting, w.ix.idKind = w.collects(c), 0
+		w.collectWords()
 		defer func(collected bool) {
 			if collected {
 				w.indexed(c, pairs, max(size, int(w.ents[len(w.ents)-1].length)))
@@ -1172,8 +1170,7 @@ func (w *Writer) tokenize(kind vec.Kind, val []byte) {
 	if kind == vec.KindVariant {
 		variant.ForEachString(val, w.addStr)
 	} else {
-		w.hashes = tokenfilter.AppendHashes(w.hashes[:0], val)
-		w.addTokens()
+		w.hashTokens(val)
 	}
 	w.ix.id++
 }

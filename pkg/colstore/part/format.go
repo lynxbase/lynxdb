@@ -38,8 +38,8 @@ import (
 // written in.
 const (
 	fileMagic     = 0x5450584c // "LXPT"
-	formatVersion = 29
-	plainVersion  = 28
+	formatVersion = 31
+	plainVersion  = 30
 
 	headerSize  = 8
 	trailerSize = 28

@@ -493,15 +493,17 @@ type pred struct {
 	lit  Value
 	pat  tokenfilter.Pattern
 	// tokens holds the hashes of the tokens that a string matching the
-	// pattern has; numbered is set when the pattern is a word
-	// of digits, which the numbers of a row match as well, and number is
-	// what it spells.
-	tokens   []uint64
-	number   int64
-	numbered bool
-	// token, when exact is set, is the one token that a string holds exactly
-	// when it matches, that of a whole word: lists of its rows answer it.
-	token uint64
+	// pattern has, and tokenWords their words, the bytes that an index of
+	// words keys them by; numbered is set when the pattern is a word of
+	// digits, which the numbers of a row match as well, and number is what
+	// it spells.
+	tokens     []uint64
+	tokenWords [][]byte
+	number     int64
+	numbered   bool
+	// word, when exact is set, is the one word that a string holds exactly
+	// when it matches, a whole word: lists of its rows answer it.
+	word  []byte
 	exact bool
 	args  []*pred
 	// onInt and onFloat say which numeric columns a predNum reads; lo, hi
@@ -677,10 +679,11 @@ func (q *query) pred(e *Expr, depth int) (*pred, error) {
 			return &pred{kind: predConst}, nil
 		}
 
-		p := &pred{kind: predStr, op: OpMatch, pat: e.Pattern, tokens: e.Pattern.Tokens(nil), cost: 16}
+		p := &pred{kind: predStr, op: OpMatch, pat: e.Pattern, tokens: e.Pattern.Tokens(nil),
+			tokenWords: e.Pattern.AppendTokenWords(nil), cost: 16}
 		if len(p.tokens) != 0 {
 			p.probe = q.newProbe()
-			p.token, p.exact = e.Pattern.Token()
+			p.word, p.exact = e.Pattern.AppendWord(nil)
 		}
 		// A whole word is looked up in the lists; another match with
 		// tokens, as a phrase, narrows the values to test by their lists.
@@ -734,7 +737,7 @@ func (q *query) pred(e *Expr, depth int) (*pred, error) {
 	case OpMatchAny:
 		p := &pred{kind: predAny, pat: e.Pattern, tokens: e.Pattern.Tokens(nil), cost: 64}
 		p.number, p.numbered = e.Pattern.Number()
-		p.token, p.exact = e.Pattern.Token()
+		p.word, p.exact = e.Pattern.AppendWord(nil)
 		if len(p.tokens) != 0 && !p.numbered {
 			p.probe = q.newProbe()
 		}

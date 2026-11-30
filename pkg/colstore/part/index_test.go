@@ -19,21 +19,27 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
 
-// wantPostings returns, by token hash, the rows of a decoded column (the
-// entries of a dictionary) whose strings hold it, and the rows of each.
-func wantPostings(c *vec.Column, kind vec.Kind, rows int) (ids map[uint64][]uint32, holders map[uint64]int) {
-	ids, holders = map[uint64][]uint32{}, map[uint64]int{}
+// wantPostings returns, by word, the rows of a decoded column (the entries
+// of a dictionary) whose strings hold it, and the rows of each.
+func wantPostings(c *vec.Column, kind vec.Kind, rows int) (ids map[string][]uint32, holders map[string]int) {
+	ids, holders = map[string][]uint32{}, map[string]int{}
 	add := func(id uint32, value []byte, weight int) {
-		var hs []uint64
-		if kind == vec.KindVariant {
-			variant.ForEachString(value, func(s []byte) { hs = tokenfilter.AppendHashes(hs, s) })
-		} else {
-			hs = tokenfilter.AppendHashes(nil, value)
+		var ws []string
+		words := func(s []byte) {
+			_, spans := tokenfilter.AppendHashesSpans(nil, nil, s)
+			for k := 0; k < len(spans); k += 2 {
+				ws = append(ws, string(tokenfilter.AppendFolded(nil, s[spans[k]:spans[k+1]])))
+			}
 		}
-		slices.Sort(hs)
-		for _, h := range slices.Compact(hs) {
-			ids[h] = append(ids[h], id)
-			holders[h] += weight
+		if kind == vec.KindVariant {
+			variant.ForEachString(value, words)
+		} else {
+			words(value)
+		}
+		slices.Sort(ws)
+		for _, w := range slices.Compact(ws) {
+			ids[w] = append(ids[w], id)
+			holders[w] += weight
 		}
 	}
 	if c.Layout == vec.Dict {
@@ -94,22 +100,40 @@ func checkIndexes(t *testing.T, p *Part) map[string]int {
 			}
 			ids, holders := wantPostings(&c, ref.Kind, b.Rows)
 			least := 1 << 30
+			var prev []byte
 			for w := 0; w < x.Words(); w++ {
-				h := x.Hash(w)
-				if w > 0 && x.Hash(w-1) >= h {
+				word := x.AppendWord(w, nil)
+				if w > 0 && bytes.Compare(prev, word) >= 0 {
 					t.Fatalf("%s block %d: directory out of order", name, i)
 				}
+				if at, ok := x.Find(word); !ok || at != w {
+					t.Fatalf("%s block %d: word %d, %q, found at %d %v", name, i, w, word, at, ok)
+				}
+				prev = word
 				got, err := x.AppendList(w, nil)
 				if err != nil {
 					t.Fatal(err)
 				}
-				if !slices.Equal(got, ids[h]) || x.Rows(w) != holders[h] {
-					t.Fatalf("%s block %d word %d: %d values (%d rows), want %d (%d)", name, i, w, len(got), x.Rows(w), len(ids[h]), holders[h])
+				want, rows := ids[string(word)], holders[string(word)]
+				if !slices.Equal(got, want) || x.Rows(w) != rows {
+					t.Fatalf("%s block %d word %d: %d values (%d rows), want %d (%d)", name, i, w, len(got), x.Rows(w), len(want), rows)
 				}
 				least = min(least, x.Rows(w))
 			}
+			// A hash of two words lists neither.
+			hashes := map[uint64]int{}
+			for h := range holders {
+				hashes[tokenfilter.AppendHashes(nil, []byte(h))[0]]++
+			}
 			for h, n := range holders {
-				if _, listed := x.Find(h); n > least && !listed && x.Words() > 0 {
+				if hashes[tokenfilter.AppendHashes(nil, []byte(h))[0]] > 1 || len(h) > maxWordBytes {
+					if _, listed := x.Find([]byte(h)); listed {
+						t.Fatalf("%s block %d: %q is listed", name, i, h)
+					}
+
+					continue
+				}
+				if _, listed := x.Find([]byte(h)); n > least && !listed && x.Words() > 0 {
 					t.Fatalf("%s block %d: a word of %d rows has no list, one of %d has", name, i, n, least)
 				}
 			}
@@ -236,7 +260,7 @@ func TestDamagedIndexesFail(t *testing.T) {
 	}
 	block--
 	at := b.start + int(target.off)
-	words, lists, _ := target.indexShape(b.data[target.off : target.off+target.length+target.index])
+	words, lists, _, _ := target.indexShape(b.data[target.off : target.off+target.length+target.index])
 	cases := []struct {
 		name string
 		at   int
@@ -478,10 +502,10 @@ func TestIndexesOfAnotherUniverseAreCorrupt(t *testing.T) {
 			}
 			data := slices.Clone(p.data)
 			ixb := data[b.start+int(ref.off+ref.length) : b.start+int(ref.off+ref.length+ref.index)]
-			_, lists, _ := ref.indexShape(ixb)
+			_, lists, _, _ := ref.indexShape(ixb)
 			tr := ixb[len(ixb)-indexTrailer:]
-			binary.LittleEndian.PutUint32(tr[8:], uint32(b.Rows+1))
-			binary.LittleEndian.PutUint32(tr[20:], crc32.Checksum(ixb[lists:len(ixb)-4], castagnoli))
+			binary.LittleEndian.PutUint32(tr[12:], uint32(b.Rows+1))
+			binary.LittleEndian.PutUint32(tr[24:], crc32.Checksum(ixb[lists:len(ixb)-4], castagnoli))
 			q, err := Open(data)
 			if err != nil {
 				t.Fatal(err)

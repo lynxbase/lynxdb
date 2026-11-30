@@ -35,7 +35,7 @@ func (w *worker) listedWord(p *pred) (*part.WordIndex, int, bool, error) {
 	if at := w.wordAt[p.probe]; at > 0 {
 		return x, int(at - 1), true, nil
 	}
-	i, ok := x.Find(p.token)
+	i, ok := x.Find(p.word)
 	if !ok {
 		w.wordAt[p.probe] = -1
 
@@ -163,8 +163,8 @@ func (w *worker) columnWords(p *pred) (*part.WordIndex, *part.ColumnRef, error) 
 // token of p that x lists, ascending, and reports false when it lists none.
 func (w *worker) candidates(p *pred, x *part.WordIndex) (bool, error) {
 	found := false
-	for _, h := range p.tokens {
-		i, ok := x.Find(h)
+	for _, word := range p.tokenWords {
+		i, ok := x.Find(word)
 		if !ok {
 			continue
 		}
@@ -272,15 +272,15 @@ func (w *worker) testCandidates(p *pred, ref *part.ColumnRef, entries bool) erro
 // whether that settles p: a whole word that x lists.
 func (w *worker) narrowRows(p *pred, x *part.WordIndex, rows []uint32) ([]uint32, bool, error) {
 	if p.exact {
-		if i, ok := x.Find(p.token); ok {
+		if i, ok := x.Find(p.word); ok {
 			var err error
 			w.other, err = x.AppendList(i, w.other[:0])
 
 			return intersectLists(rows, w.other), true, err
 		}
 	}
-	for _, h := range p.tokens {
-		i, ok := x.Find(h)
+	for _, word := range p.tokenWords {
+		i, ok := x.Find(word)
 		if !ok {
 			continue
 		}
@@ -326,7 +326,7 @@ func (w *worker) anyListed(p *pred, ref *part.ColumnRef, m []uint8, depth int) (
 	if x == nil || err != nil {
 		return false, false, err
 	}
-	i, ok := x.Find(p.token)
+	i, ok := x.Find(p.word)
 	if !ok {
 		return false, false, nil
 	}
