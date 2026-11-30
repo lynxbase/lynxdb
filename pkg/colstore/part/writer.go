@@ -293,8 +293,15 @@ type ownedTokens struct {
 const maxWriterBytes = 64 << 20
 
 var writerPool = mem.Pool[writerBuffers]{Reset: func(b *writerBuffers) bool {
-	// Directory entries alias the values of the last batch.
+	// Directory entries, the indexed columns and the last timed column
+	// alias the values of the last batch; the columns keep their rows of
+	// entries for the next one.
 	clear(b.ents[:cap(b.ents)])
+	cols := b.ix.cols[:cap(b.ix.cols)]
+	for i := range cols {
+		cols[i].col = nil
+	}
+	b.timedBuf.values = nil
 
 	clear(b.own[:cap(b.own)])
 	clear(b.presenceGroups[:cap(b.presenceGroups)])
