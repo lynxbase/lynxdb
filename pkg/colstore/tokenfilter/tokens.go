@@ -140,7 +140,30 @@ func loadTail(text []byte, rem int) uint64 {
 }
 
 // AppendHashes appends the hash of every token of text to dst.
-func AppendHashes(dst []uint64, text []byte) []uint64 {
+func AppendHashes(dst []uint64, text []byte) []uint64 { return appendHashes(dst, text, nil) }
+
+// AppendHashesSpans is AppendHashes that also appends to spans the start
+// and the end of each token in text, a pair for each hash.
+func AppendHashesSpans(dst []uint64, spans []uint32, text []byte) ([]uint64, []uint32) {
+	sp := spanSink{out: spans}
+	dst = appendHashes(dst, text, &sp)
+
+	return dst, sp.out
+}
+
+// spanSink collects the spans of tokens as they are hashed: from is where
+// the token in progress starts.
+type spanSink struct {
+	out  []uint32
+	from int
+}
+
+// end closes the token in progress at to.
+func (sp *spanSink) end(to int) { sp.out = append(sp.out, uint32(sp.from), uint32(to)) }
+
+// appendHashes is AppendHashes, keeping the spans of the tokens in sp when
+// it is not nil.
+func appendHashes(dst []uint64, text []byte, sp *spanSink) []uint64 {
 	// The token in progress: h has absorbed its full words, acc holds the
 	// n%8 bytes after them.
 	var (
@@ -149,7 +172,10 @@ func AppendHashes(dst []uint64, text []byte) []uint64 {
 		n      uint
 		marked bool
 	)
-	start := len(dst)
+	start, spanStart := len(dst), 0
+	if sp != nil {
+		spanStart = len(sp.out)
+	}
 	// A short value that is a single token, such as a level or a status
 	// code, needs no scanning.
 	if len(text) > 0 && len(text) < 8 {
@@ -157,6 +183,11 @@ func AppendHashes(dst []uint64, text []byte) []uint64 {
 			folded := w | lowBits*0x20
 			letter := ge(folded, 'a') &^ ge(folded, 'z'+1)
 			if letter|ge(w, '0')&^ge(w, '9'+1) == highBits>>(8*uint(8-len(text))) {
+				if sp != nil {
+					sp.from = 0
+					sp.end(len(text))
+				}
+
 				return append(dst, mum(hashSeed^(w|letter>>2), hashMul))
 			}
 		}
@@ -174,11 +205,12 @@ func AppendHashes(dst []uint64, text []byte) []uint64 {
 			// Walk up to the last byte of this window that is outside ASCII.
 			limit := i + (bits.Len64(w&highBits)+7)>>3
 			var m bool
-			dst, i, h, acc, n, m = appendRunes(dst, text, i, limit, h, acc, n)
+			dst, i, h, acc, n, m = appendRunes(dst, text, i, limit, h, acc, n, sp)
 			marked = marked || m
 
 			continue
 		}
+		at := i
 		i += step
 
 		folded := w | lowBits*0x20
@@ -187,6 +219,9 @@ func AppendHashes(dst []uint64, text []byte) []uint64 {
 		w |= letter >> 2
 
 		if alnum == highBits {
+			if n == 0 && sp != nil {
+				sp.from = at
+			}
 			k := (n & 7) * 8
 			h = mum(h^(acc|w<<k), hashMul)
 			// A shift by 64 when k is 0 must give 0, hence the two steps.
@@ -197,6 +232,9 @@ func AppendHashes(dst []uint64, text []byte) []uint64 {
 		}
 		if alnum&0x80 == 0 && n != 0 {
 			dst = append(dst, mum(h^acc, hashMul))
+			if sp != nil {
+				sp.end(at)
+			}
 			h, acc, n = hashSeed, 0, 0
 		}
 		// Walking the first and last bytes of each run through two masks
@@ -208,6 +246,9 @@ func AppendHashes(dst []uint64, text []byte) []uint64 {
 			last := uint(bits.TrailingZeros64(ends)) &^ 7
 			starts &= starts - 1
 			ends &= ends - 1
+			if n == 0 && sp != nil {
+				sp.from = at + int(first>>3)
+			}
 			run := last - first + 8
 			seg := (w >> first) & (^uint64(0) >> (64 - run))
 			k := (n & 7) * 8
@@ -222,27 +263,38 @@ func AppendHashes(dst []uint64, text []byte) []uint64 {
 				break
 			}
 			dst = append(dst, mum(h^acc, hashMul))
+			if sp != nil {
+				sp.end(at + int(last>>3) + 1)
+			}
 			h, acc, n = hashSeed, 0, 0
 		}
 	}
 	if n != 0 {
 		dst = append(dst, mum(h^acc, hashMul))
+		if sp != nil {
+			sp.end(len(text))
+		}
 	}
 	if marked {
 		// Rare: whether U+0130 or U+212A folds depends on the rest of its
 		// token, which the scan above does not keep.
-		return appendHashesSlowly(dst[:start], text)
+		if sp != nil {
+			sp.out = sp.out[:spanStart]
+		}
+
+		return appendHashesSlowly(dst[:start], text, sp)
 	}
 
 	return dst
 }
 
 // appendHashesSlowly is AppendHashes one rune at a time, with the folding
-// of U+0130 and U+212A decided per token.
-func appendHashesSlowly(dst []uint64, text []byte) []uint64 {
+// of U+0130 and U+212A decided per token, keeping spans in sp as
+// appendHashes does.
+func appendHashesSlowly(dst []uint64, text []byte, sp *spanSink) []uint64 {
 	var folded, kept []byte
 	wide := false
-	flush := func() {
+	flush := func(to int) {
 		if len(folded) == 0 {
 			return
 		}
@@ -251,13 +303,17 @@ func appendHashesSlowly(dst []uint64, text []byte) []uint64 {
 			token = kept
 		}
 		dst = append(dst, hashToken(token))
+		if sp != nil {
+			sp.end(to)
+		}
 		folded, kept, wide = folded[:0], kept[:0], false
 	}
 	for i := 0; i < len(text); {
+		at := i
 		r, size := utf8.DecodeRune(text[i:])
 		i += size
 		if r == utf8.RuneError || !unicode.IsLetter(r) && !unicode.IsDigit(r) {
-			flush()
+			flush(at)
 
 			continue
 		}
@@ -265,9 +321,12 @@ func appendHashesSlowly(dst []uint64, text []byte) []uint64 {
 		if utf8.RuneLen(lower) > 3 && r < 1<<16 {
 			// As packFold: no rune of the basic plane folds to four bytes,
 			// and one that did would be a separator.
-			flush()
+			flush(at)
 
 			continue
+		}
+		if len(folded) == 0 && sp != nil {
+			sp.from = at
 		}
 		folded = utf8.AppendRune(folded, lower)
 		if foldsToASCII(r) {
@@ -278,7 +337,7 @@ func appendHashesSlowly(dst []uint64, text []byte) []uint64 {
 		kept = utf8.AppendRune(kept, lower)
 		wide = wide || lower >= utf8.RuneSelf
 	}
-	flush()
+	flush(len(text))
 
 	return dst
 }
@@ -298,9 +357,10 @@ func hashToken(token []byte) uint64 {
 }
 
 // appendRunes continues the token (h, acc, n) over text[i:], one byte or
-// rune at a time, until the next eight bytes are ASCII again. It reports
-// whether it met U+0130 or U+212A.
-func appendRunes(dst []uint64, text []byte, i, limit int, h, acc uint64, n uint) ([]uint64, int, uint64, uint64, uint, bool) {
+// rune at a time, until the next eight bytes are ASCII again, keeping
+// spans in sp as appendHashes does. It reports whether it met U+0130 or
+// U+212A.
+func appendRunes(dst []uint64, text []byte, i, limit int, h, acc uint64, n uint, sp *spanSink) ([]uint64, int, uint64, uint64, uint, bool) {
 	marked := false
 	for {
 		if i >= limit {
@@ -313,6 +373,7 @@ func appendRunes(dst []uint64, text []byte, i, limit int, h, acc uint64, n uint)
 			}
 			limit = i + (bits.Len64(w)+7)>>3
 		}
+		at := i
 		c := text[i]
 		var entry uint32
 		switch {
@@ -349,6 +410,9 @@ func appendRunes(dst []uint64, text []byte, i, limit int, h, acc uint64, n uint)
 				h = mum(h^acc, hashMul)
 				acc = (seg >> 1) >> (63 - k)
 			}
+			if n == 0 && sp != nil {
+				sp.from = at
+			}
 			n += m
 
 			continue
@@ -356,6 +420,9 @@ func appendRunes(dst []uint64, text []byte, i, limit int, h, acc uint64, n uint)
 		if entry == 0 {
 			if n != 0 {
 				dst = append(dst, mum(h^acc, hashMul))
+				if sp != nil {
+					sp.end(at)
+				}
 				h, acc, n = hashSeed, 0, 0
 			}
 
@@ -368,6 +435,9 @@ func appendRunes(dst []uint64, text []byte, i, limit int, h, acc uint64, n uint)
 		if k+8*m >= 64 {
 			h = mum(h^acc, hashMul)
 			acc = (seg >> 1) >> (63 - k)
+		}
+		if n == 0 && sp != nil {
+			sp.from = at
 		}
 		n += m
 	}
