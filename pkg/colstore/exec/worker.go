@@ -532,15 +532,14 @@ func (w *worker) markOpen(p *pred) bool {
 	return false
 }
 
-// use returns what the plan reads of the path numbered i, and whether a
-// block asks for that as it opens: of a path that the filter looks up words
-// in, before the filter reads its index, and of every path of the filter of
-// a plan that returns rows, which reads them in the few blocks it opens.
-// The other paths of the filter are asked for once it may need them.
+// use returns what the plan reads of the path numbered i, one of the
+// filter's, and whether a block asks for that as it opens: of a path that
+// the filter looks up words in, before the filter reads its index, and of
+// every path of the filter of a plan that returns rows, which reads them in
+// the few blocks it opens. The other paths of the filter are asked for once
+// it may need them.
 func (q *query) use(i int, scanText bool) (part.Use, bool) {
 	switch {
-	case i >= q.filtered:
-		return part.UseValues, false
 	case !q.words[i] || scanText:
 		return part.UseValues, q.agg == nil
 	case q.values[i]:

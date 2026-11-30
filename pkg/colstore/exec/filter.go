@@ -937,7 +937,7 @@ func (w *worker) evalOr(p *pred, depth int) (verdict, error) {
 		add(v)
 	}
 	for i, a := range p.args {
-		if i < 64 && done&(1<<i) != 0 || w.decide(a) == none {
+		if done&(1<<i) != 0 || w.decide(a) == none {
 			continue
 		}
 		v, err := w.eval(a, depth+1)
