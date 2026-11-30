@@ -701,10 +701,10 @@ func (q *query) pred(e *Expr, depth int) (*pred, error) {
 
 		return p, nil
 	case OpIn:
-		col := e.Args[0]
-		if len(e.Args) != 1 || col == nil || col.Op != OpColumn {
+		if len(e.Args) != 1 || e.Args[0] == nil || e.Args[0].Op != OpColumn {
 			return nil, unsupported("a list holds a column")
 		}
+		col := e.Args[0]
 		if (col.Kind != vec.KindString && col.Kind != KindAny) || len(e.Set) == 0 {
 			return &pred{kind: predConst}, nil
 		}
