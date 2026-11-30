@@ -47,7 +47,7 @@ func Glob(pattern string) (Pattern, error) {
 	if t.shortest == len(g.pat) {
 		t.longest = t.shortest
 	}
-	t.anchorOn(longestRun(lower, "*?", false))
+	t.anchorOn(longestRun(lower, "*?"))
 	// The anchor alone decides for a pattern that is the anchor between
 	// stars, or after one.
 	switch literal := string(t.anchor.needle); {

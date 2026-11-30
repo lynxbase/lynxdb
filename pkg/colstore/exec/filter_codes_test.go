@@ -2,6 +2,8 @@ package exec_test
 
 import (
 	"context"
+	"fmt"
+	"math/rand/v2"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -170,6 +172,66 @@ func TestWholeRowsOfCodesAskAhead(t *testing.T) {
 			if asked.Load() == 0 {
 				t.Fatalf("%s with %d workers: nothing was asked for ahead", name, workers)
 			}
+		}
+	}
+}
+
+// A test of one token that reads a text lowered, as one with a letter
+// outside ASCII does, finds the strings that a dictionary packs in the other
+// case: the layout of the dictionary holds their bytes as they are stored,
+// which are not those of the lowered text.
+func TestLoweredTokenTestsReadPackedStrings(t *testing.T) {
+	const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+	code := func(n int) string {
+		rng := rand.New(rand.NewPCG(uint64(n), 7))
+		id := make([]byte, 10)
+		for i := range id {
+			id[i] = alphabet[rng.IntN(len(alphabet))]
+		}
+
+		return "ÜB" + string(id)
+	}
+	rng := rand.New(rand.NewPCG(3, 4))
+	docs := make([][]byte, 30000)
+	for i := range docs {
+		docs[i] = fmt.Appendf(nil, `{"id":%d,"ts":%d,"code":%q}`, i, 1_700_000_000_000_000+int64(i)*1000, code(rng.IntN(400)))
+	}
+	some := []rune(code(17))
+	lower := []rune(strings.ToLower(string(some)))
+	must := func(p tokenfilter.Pattern, err error) tokenfilter.Pattern {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		return p
+	}
+	plain := codedTable(t, docs, 4096, make([]codedPart, 2))
+	coded := codedTable(t, docs, 4096, []codedPart{{shared: true}, {shared: true}})
+	was, is := plain.Snapshot(), coded.Snapshot()
+	defer was.Release()
+	defer is.Release()
+	if codes, _ := blockForms(t, is, "code"); codes == 0 {
+		t.Fatal("no block stores the column as codes")
+	}
+	for name, p := range map[string]tokenfilter.Pattern{
+		"a wildcard in lower case": must(tokenfilter.Glob(string(lower[:len(lower)-1]) + "?")),
+		"a wildcard in capitals":   must(tokenfilter.Glob(string(some[:5]) + "*" + string(some[9:]))),
+		"a word an edit away":      tokenfilter.Fuzzy(string(lower[:6])+string(lower[7:]), 1, 3, true),
+		"an expression":            must(tokenfilter.TokenRegexp(string(lower[:6]) + ".+")),
+		"the word":                 tokenfilter.Word(string(some)).IgnoreCase(),
+	} {
+		plan := &exec.Aggregate{Input: &exec.Scan{Filter: exec.Match(str("code"), p)}, Aggs: []exec.Agg{{Name: "rows", Func: exec.Count}}}
+		var answers [2][]string
+		for i, snap := range []*colstore.Snapshot{was, is} {
+			res, err := exec.Run(context.Background(), snap, plan, exec.Options{Workers: 2, Forgetful: true})
+			if err != nil {
+				t.Fatalf("%s: %v", name, err)
+			}
+			answers[i] = namedRows(res)
+		}
+		if len(answers[0]) != 1 || answers[0][0] == "rows=0" || !slices.Equal(answers[0], answers[1]) {
+			t.Errorf("%s: %v from the codes, want %v and some rows", name, answers[1], answers[0])
 		}
 	}
 }

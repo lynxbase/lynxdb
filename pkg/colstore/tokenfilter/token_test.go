@@ -216,6 +216,10 @@ func TestTokenRegexpMatchesATokenFromStartToEnd(t *testing.T) {
 		{"foo-bar", "foo-bar", false},
 		{"gr.+e", "GRÖSSE", true},
 		{"ут.о", "УТРО", true},
+		// A letter that has one case only is searched as it is written.
+		{"[İ].*", "Straße İstanbul K", true},
+		{"[İ]stanbul", "İSTANBUL", true},
+		{"[İ].*", "istanbul", false},
 		{"", "anything", false},
 	}
 	for _, c := range cases {
@@ -497,6 +501,54 @@ func TestTokenTestsWithinAdmitEveryTextThatMatches(t *testing.T) {
 		if got := c.p.Within(sets); got != c.want {
 			t.Errorf("within: %v, want %v", got, c.want)
 		}
+	}
+}
+
+// A layout of bytes that a matching text can have is not ruled out, also
+// for a pattern that reads the text lowered, whose anchor is no byte string
+// of the text as it stands.
+func TestTokenTestsWithinAdmitEveryLayoutThatHoldsAMatch(t *testing.T) {
+	r := rand.New(rand.NewSource(41))
+	alphabet := []byte("abAB1:- .\xc3\xa9\x89")
+	patterns := append(tokenPatterns(t), mustGlob(t, "a?"), mustGlob(t, "*b"), mustGlob(t, "é?"), mustGlob(t, "*é"),
+		mustGlob(t, "aé*"), mustGlob(t, "?b1"), Fuzzy("abé", 1, 1, true), Fuzzy("ab1", 1, 2, true), Fuzzy("éa", 1, 0, false),
+		mustTokenRegexp(t, "a.b"), mustTokenRegexp(t, "[é]b"), mustTokenRegexp(t, "é+a"), mustTokenRegexp(t, "ab1?"))
+	held, ruledOut := 0, 0
+	for round := 0; round < 6000; round++ {
+		sets := make([]ByteSet, 1+r.Intn(7))
+		for i := range sets {
+			for k := 0; k <= r.Intn(3); k++ {
+				sets[i].Add(alphabet[r.Intn(len(alphabet))])
+			}
+		}
+		p := patterns[r.Intn(len(patterns))]
+		matched := false
+		for try := 0; try < 100 && !matched; try++ {
+			drawn := make([]byte, len(sets))
+			for i := range drawn {
+				for {
+					if b := alphabet[r.Intn(len(alphabet))]; sets[i].Has(b) {
+						drawn[i] = b
+
+						break
+					}
+				}
+			}
+			matched = p.Match(drawn)
+		}
+		within := p.Within(sets)
+		if matched && !within {
+			t.Fatalf("round %d: a text of the layout holds a pattern that the layout rules out", round)
+		}
+		if matched {
+			held++
+		}
+		if !within {
+			ruledOut++
+		}
+	}
+	if held < 300 || ruledOut < 300 {
+		t.Fatalf("%d layouts held a match and %d were ruled out", held, ruledOut)
 	}
 }
 

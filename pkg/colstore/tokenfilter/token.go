@@ -8,7 +8,6 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"unicode/utf8"
 )
 
 // tokenTest is what a pattern of Glob, TokenRegexp or Fuzzy matches: a text
@@ -273,13 +272,12 @@ func (t *tokenTest) appendMatches(dst, offsets []uint32, data []byte) []uint32 {
 }
 
 // longestRun returns the longest run of bytes of text, letters and digits,
-// that holds none of breaks, nor with ascii set a byte outside ASCII: the
-// first of the longest.
-func longestRun(text, breaks string, ascii bool) string {
+// that holds none of breaks: the first of the longest.
+func longestRun(text, breaks string) string {
 	best := ""
 	for from := 0; from <= len(text); {
 		to := from
-		for to < len(text) && strings.IndexByte(breaks, text[to]) < 0 && (!ascii || text[to] < utf8.RuneSelf) {
+		for to < len(text) && strings.IndexByte(breaks, text[to]) < 0 {
 			to++
 		}
 		if to-from > len(best) {
@@ -318,12 +316,17 @@ func TokenRegexp(expr string) (Pattern, error) {
 	}
 	t := newTokenTest('r', expr)
 	t.re, t.auto = re, newAutomaton(tree)
-	switch needle, _ := requiredLiteral(tree); {
+	switch needle, fold := requiredLiteral(tree); {
 	case !tokenRunes(needle):
 		// No token holds a separator.
 		t.never = true
+	case needle == "":
+	case fold:
+		// ASCII, found in either case.
+		t.anchor = Substring(needle).IgnoreCase()
 	default:
-		t.anchorOn(longestRun(strings.ToLower(needle), "", true))
+		// What the expression spells in one case only, as it is.
+		t.anchor = Substring(needle)
 	}
 
 	return Pattern{token: t}, nil
