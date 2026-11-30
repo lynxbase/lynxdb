@@ -1110,8 +1110,8 @@ const maxTestLeaves = 256
 // tokenTest returns the test of the token filters that every block holding
 // a row for which e is true passes, and whether e has one. An And needs its
 // arguments that have a test, an Or needs one of its arguments and has no
-// test when one of them has none, an AtLeast of one or more is tested as
-// the Or of its arguments, and a leaf is what conjunctTokens finds.
+// test when one of them has none, an AtLeast needs its number of them less
+// those that have no test, and a leaf is what conjunctTokens finds.
 // Anything else, negations, regular expressions without a literal,
 // prefixes and numbers among them, passes every block.
 func tokenTest(e *Expr) (colstore.TokenTest, bool) {
@@ -1120,29 +1120,34 @@ func tokenTest(e *Expr) (colstore.TokenTest, bool) {
 	}
 	switch e.Op {
 	case OpAnd, OpOr, OpAtLeast:
-		if e.Op == OpAtLeast && e.Value.Int < 1 {
-			return colstore.TokenTest{}, false
+		need := 1
+		if e.Op == OpAtLeast {
+			need = int(min(e.Value.Int, MaxAtLeast+1))
 		}
 		t := colstore.TokenTest{Or: e.Op != OpAnd}
 		for _, a := range e.Args {
 			at, ok := tokenTest(a)
 			switch {
 			case !ok && t.Or:
-				return colstore.TokenTest{}, false
+				// An argument without a test may hold in any block.
+				need--
 			case !ok:
 				continue
-			case len(at.Args) != 0 && at.Or == t.Or:
+			case len(at.Args) != 0 && at.Or == t.Or && at.Need <= 1 && e.Op != OpAtLeast:
 				// An Or of Ors, or an And of Ands, is one test.
 				t.Args = append(t.Args, at.Args...)
 			default:
 				t.Args = append(t.Args, at)
 			}
 		}
-		switch len(t.Args) {
-		case 0:
+		switch {
+		case len(t.Args) == 0 || t.Or && need < 1:
 			return colstore.TokenTest{}, false
-		case 1:
+		case len(t.Args) == 1 && (!t.Or || need == 1):
 			return t.Args[0], true
+		}
+		if t.Or {
+			t.Need = need
 		}
 
 		return t, true

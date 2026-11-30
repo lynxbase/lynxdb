@@ -41,7 +41,9 @@ func eitherDocs() [][]byte {
 }
 
 // An alternative skips the blocks that hold none of its sides, before any
-// is opened, and one side that cannot skip makes it read every block.
+// is opened, and one side that cannot skip makes it read every block. A
+// count of alternatives skips the blocks that hold too few of them, and a
+// side that cannot skip counts as held.
 func TestAlternativesSkipBlocks(t *testing.T) {
 	docs := eitherDocs()
 	rows := referenceRows(t, docs, "ts")
@@ -73,6 +75,14 @@ func TestAlternativesSkipBlocks(t *testing.T) {
 		{"under and", exec.And(exec.Or(word("alpha"), word("beta")), word("common")), 6},
 		{"under not", exec.Or(word("beta"), exec.Not(word("alpha"))), 64},
 		{"an or of ors", exec.Or(exec.Or(word("alpha"), word("delta")), exec.Or(word("beta"), eq("extra", "yak"))), 7},
+		{"two of three words", exec.AtLeast(2, word("alpha"), word("beta"), word("common")), 6},
+		{"two of words apart", exec.AtLeast(2, word("alpha"), word("beta"), word("delta")), 0},
+		{"two of words in few blocks", exec.AtLeast(2, word("alpha"), word("w0"), word("beta")), 2},
+		{"three of four words", exec.AtLeast(3, word("alpha"), word("w1"), word("common"), word("beta")), 2},
+		{"two with a number", exec.AtLeast(2, word("alpha"), word("beta"), exec.Eq(num("n"), exec.Int(5))), 6},
+		{"two with two sides without tokens", exec.AtLeast(2, word("alpha"), exec.Eq(num("n"), exec.Int(5)), exec.Match(str("msg"), re)), 64},
+		{"two of an or and words", exec.AtLeast(2, exec.Or(word("alpha"), word("beta")), word("w0"), word("delta")), 2},
+		{"an or of a count", exec.Or(exec.AtLeast(2, word("alpha"), word("w0"), word("delta")), word("beta")), 3},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
