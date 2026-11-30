@@ -129,6 +129,24 @@ func In(x *Expr, set map[string]struct{}) *Expr {
 	return &Expr{Op: OpIn, Set: set, Args: []*Expr{x}}
 }
 
+// inCall returns the OpIn e as the function it is where it gives a value
+// rather than filters: true where its argument is a string of its set, and
+// no value where it holds no string.
+func inCall(e *Expr) *Expr {
+	set := e.Set
+
+	return Call(func() Func {
+		return func(args []Value, buf []byte) (Value, []byte) {
+			if args[0].Kind != vec.KindString {
+				return Value{Kind: vec.KindNull}, buf
+			}
+			_, found := set[string(args[0].Bytes)]
+
+			return boolValue(found), buf
+		}
+	}, e.Args...)
+}
+
 // Call computes a function of at least one argument row by row.
 func Call(newFunc func() Func, args ...*Expr) *Expr {
 	return &Expr{Op: OpFunc, NewFunc: newFunc, Args: args}

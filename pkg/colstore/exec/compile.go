@@ -379,6 +379,9 @@ func (q *query) scanExpr(e *Expr, depth int) (*sexpr, error) {
 	if e == nil {
 		return nil, unsupported("missing expression")
 	}
+	if e.Op == OpIn {
+		e = inCall(e)
+	}
 	q.deeper(depth)
 	switch e.Op {
 	case OpColumn:
