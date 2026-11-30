@@ -34,6 +34,38 @@ func init() {
 		}
 		return null
 	})
+	fixed("number_equals", func(_ *ctx, a []val) val {
+		if !a[0].isNum() || !a[1].isNum() {
+			return null
+		}
+		if a[0].k == kInt && a[1].k == kInt {
+			return boolVal(a[0].n == a[1].n)
+		}
+		x, y := a[0].f, a[1].f
+		if a[0].k == kInt {
+			x = float64(a[0].n)
+		}
+		if a[1].k == kInt {
+			y = float64(a[1].n)
+		}
+		return boolVal(x == y)
+	})
+	fixed("at_least", func(_ *ctx, a []val) val {
+		// The conditions that are not known may still make up the number.
+		need, unknown := a[0].n, int64(0)
+		for _, v := range a[1:] {
+			switch v.k {
+			case kBool:
+				need -= v.n
+			case kNull:
+				unknown++
+			}
+		}
+		if need > 0 && need <= unknown {
+			return null
+		}
+		return boolVal(need <= 0)
+	})
 	fixed("typeof", func(_ *ctx, a []val) val { return strVal(typeNames[a[0].k]) })
 	def("cidrmatch", func(*ir.Call) (func() impl, error) {
 		return func() impl {

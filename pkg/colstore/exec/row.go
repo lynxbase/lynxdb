@@ -87,6 +87,18 @@ func (n *rowNode) test(row Row) bool {
 		return false
 	case OpNot:
 		return !n.args[0].test(row)
+	case OpAtLeast:
+		need := n.e.Value.Int
+		for _, a := range n.args {
+			if need <= 0 {
+				break
+			}
+			if a.test(row) {
+				need--
+			}
+		}
+
+		return need <= 0
 	}
 	v := n.value(row)
 
@@ -111,6 +123,8 @@ func (n *rowNode) value(row Row) Value {
 		return e.Value
 	case OpMatchAny:
 		return boolValue(n.matchAny(row))
+	case OpAtLeast:
+		return boolValue(n.test(row))
 	case OpIn:
 		v := n.args[0].value(row)
 		if v.Kind != vec.KindString {

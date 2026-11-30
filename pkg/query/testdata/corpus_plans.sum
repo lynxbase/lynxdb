@@ -681,17 +681,17 @@ d7ce682455801069	source=books | where match_phrase(author, 'Alexander Milne') | 
 43f31f96edf9cb33	source=books | where match_phrase(author, 'Alan Milne', slop = 2) | fields author, title
 e984b7760b06e2ad	source=books | where match_phrase_prefix(author, 'Alexander Mil') | fields author, title
 b8aaca6664ea363b	source=books | where match_phrase_prefix(author, 'Alan Mil', slop = 2) | fields author, title
-c1023ccc91cdc625	source=books | where multi_match(['title'], 'Pooh House') | fields id, title, author
-89a3957a1c4b9a37	source=books | where multi_match(['title'], 'Pooh House', operator='AND', analyzer=default) | fields id, title, author
-580443efab49d4bd	source=books | where multi_match('Pooh House') | fields id, title, author
-cc5c88ea84b0f1f3	source=books | where simple_query_string(['title'], 'Pooh House') | fields id, title, author
-9aff1c17e878c9a5	source=books | where simple_query_string(['title'], 'Pooh House', flags='ALL', default_operator='AND') | fields id, title, author
-5335726253e99bc7	source=books | where simple_query_string('Pooh House') | fields id, title, author
-5c585bc7958c9cd3	source=accounts | where match_bool_prefix(address, 'Bristol Stre') | fields firstname, address
-86ec0cb07d9335e7	source=accounts | where match_bool_prefix(address, 'Bristol Stre', minimum_should_match = 2) | fields firstname, address
-2025642da1771994	source=books | where query_string(['title'], 'Pooh House') | fields id, title, author
-50a1d1334640418c	source=books | where query_string(['title'], 'Pooh House', default_operator='AND') | fields id, title, author
-bfa9606c6708014e	source=books | where query_string('Pooh House') | fields id, title, author
+6758cbe6ca0da151	source=books | where multi_match(['title'], 'Pooh House') | fields id, title, author
+b8d70006bd45a016	source=books | where multi_match(['title'], 'Pooh House', operator='AND', analyzer=default) | fields id, title, author
+88a8961e8a1b99c2	source=books | where multi_match('Pooh House') | fields id, title, author
+e80c4181225de841	source=books | where simple_query_string(['title'], 'Pooh House') | fields id, title, author
+ea547ffe9ec907bd	source=books | where simple_query_string(['title'], 'Pooh House', flags='ALL', default_operator='AND') | fields id, title, author
+1163617d268ffb42	source=books | where simple_query_string('Pooh House') | fields id, title, author
+e7710155236dbfcd	source=accounts | where match_bool_prefix(address, 'Bristol Stre') | fields firstname, address
+e4d8ffb82391fd6d	source=accounts | where match_bool_prefix(address, 'Bristol Stre', minimum_should_match = 2) | fields firstname, address
+0d759147ecd38fab	source=books | where query_string(['title'], 'Pooh House') | fields id, title, author
+833324de0553d84b	source=books | where query_string(['title'], 'Pooh House', default_operator='AND') | fields id, title, author
+662d37121971e3a4	source=books | where query_string('Pooh House') | fields id, title, author
 e6dba17e41144312	source=accounts | eval max_val = MAX(age, 30) | fields age, max_val
 c619e4fd3b5469d4	source=accounts | eval result = MAX(firstname, 'John') | fields firstname, result
 3b5b9756fe622acb	source=accounts | eval result = MAX(age, 35, 'John', firstname) | fields age, firstname, result

@@ -469,6 +469,8 @@ const (
 	predAnd
 	predOr
 	predNot
+	// predAtLeast is true where at least need of its arguments are.
+	predAtLeast
 	// predStrEq compares a string column with a literal for equality.
 	predStrEq
 	// predStr applies any other string comparison or a text match.
@@ -518,6 +520,8 @@ type pred struct {
 	left, right    *sexpr
 	// kinds is the set of kinds a predHas looks for.
 	kinds uint8
+	// need is the number of its arguments that a predAtLeast asks for.
+	need int
 	// cost orders the arguments of an And, cheapest first.
 	cost int
 	// set holds the strings of a predStr for OpIn.
@@ -669,6 +673,21 @@ func (q *query) pred(e *Expr, depth int) (*pred, error) {
 		}
 
 		return &pred{kind: predNot, args: []*pred{arg}, cost: arg.cost}, nil
+	case OpAtLeast:
+		if len(e.Args) > MaxAtLeast {
+			return nil, unsupported("more than %d alternatives to count", MaxAtLeast)
+		}
+		p := &pred{kind: predAtLeast, need: int(min(e.Value.Int, MaxAtLeast+1))}
+		for _, a := range e.Args {
+			arg, err := q.pred(a, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			p.args = append(p.args, arg)
+			p.cost += arg.cost
+		}
+
+		return p, nil
 	case OpMatch:
 		if len(e.Args) != 1 || e.Args[0] == nil {
 			return nil, unsupported("match takes one argument")
@@ -1091,7 +1110,8 @@ const maxTestLeaves = 256
 // tokenTest returns the test of the token filters that every block holding
 // a row for which e is true passes, and whether e has one. An And needs its
 // arguments that have a test, an Or needs one of its arguments and has no
-// test when one of them has none, and a leaf is what conjunctTokens finds.
+// test when one of them has none, an AtLeast needs its number of them less
+// those that have no test, and a leaf is what conjunctTokens finds.
 // Anything else, negations, regular expressions without a literal,
 // prefixes and numbers among them, passes every block.
 func tokenTest(e *Expr) (colstore.TokenTest, bool) {
@@ -1099,27 +1119,35 @@ func tokenTest(e *Expr) (colstore.TokenTest, bool) {
 		return colstore.TokenTest{}, false
 	}
 	switch e.Op {
-	case OpAnd, OpOr:
-		t := colstore.TokenTest{Or: e.Op == OpOr}
+	case OpAnd, OpOr, OpAtLeast:
+		need := 1
+		if e.Op == OpAtLeast {
+			need = int(min(e.Value.Int, MaxAtLeast+1))
+		}
+		t := colstore.TokenTest{Or: e.Op != OpAnd}
 		for _, a := range e.Args {
 			at, ok := tokenTest(a)
 			switch {
 			case !ok && t.Or:
-				return colstore.TokenTest{}, false
+				// An argument without a test may hold in any block.
+				need--
 			case !ok:
 				continue
-			case len(at.Args) != 0 && at.Or == t.Or:
+			case len(at.Args) != 0 && at.Or == t.Or && at.Need <= 1 && e.Op != OpAtLeast:
 				// An Or of Ors, or an And of Ands, is one test.
 				t.Args = append(t.Args, at.Args...)
 			default:
 				t.Args = append(t.Args, at)
 			}
 		}
-		switch len(t.Args) {
-		case 0:
+		switch {
+		case len(t.Args) == 0 || t.Or && need < 1:
 			return colstore.TokenTest{}, false
-		case 1:
+		case len(t.Args) == 1 && (!t.Or || need == 1):
 			return t.Args[0], true
+		}
+		if t.Or {
+			t.Need = need
 		}
 
 		return t, true
@@ -1210,7 +1238,7 @@ func pushdown(snap *colstore.Snapshot, filter *Expr) colstore.ScanOptions {
 	lists := map[string][][]byte{}
 	for _, c := range conjuncts(filter, nil) {
 		opts.ColumnTokens = conjunctTokens(c, opts.ColumnTokens)
-		if c.Op == OpOr || c.Op == OpIn {
+		if c.Op == OpOr || c.Op == OpIn || c.Op == OpAtLeast {
 			if t, ok := tokenTest(c); ok && t.Leaves() <= maxTestLeaves {
 				opts.Either = append(opts.Either, t)
 			}

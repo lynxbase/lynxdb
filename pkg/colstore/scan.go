@@ -88,13 +88,17 @@ type ColumnTokens struct {
 
 // TokenTest is a test of a block's token filters that every block with a
 // matching row passes. A leaf, without Args, passes when the column may hold
-// every hash of Set; a test with Args passes when all of them pass, or one of
-// them when Or is set.
+// every hash of Set; a test with Args passes when all of them pass, or with
+// Or set when one of them does, or Need of them when that is above one.
 type TokenTest struct {
 	Or   bool
+	Need int
 	Set  ColumnTokens
 	Args []TokenTest
 }
+
+// need returns how many of the arguments of an Or have to pass.
+func (t *TokenTest) need() int { return max(t.Need, 1) }
 
 // Leaves returns the number of token sets in t.
 func (t *TokenTest) Leaves() int {
@@ -204,18 +208,18 @@ func resolveTest(dst []uint32, p *part.Part, t *TokenTest) ([]uint32, bool) {
 
 		return append(dst, ids[0]), true
 	}
-	pass := !t.Or
+	passed := 0
 	for i := range t.Args {
 		var ok bool
-		dst, ok = resolveTest(dst, p, &t.Args[i])
-		if t.Or {
-			pass = pass || ok
-		} else {
-			pass = pass && ok
+		if dst, ok = resolveTest(dst, p, &t.Args[i]); ok {
+			passed++
 		}
 	}
+	if t.Or {
+		return dst, passed >= t.need()
+	}
 
-	return dst, pass
+	return dst, passed == len(t.Args)
 }
 
 // passTests reports whether block i of p may pass every test, the path ids
@@ -251,21 +255,26 @@ func passTest(p *part.Part, i int, t *TokenTest, ids []uint32, probe bool) (bool
 
 		return may, ids, err
 	}
-	pass := !t.Or
+	// An And needs every argument and is settled once one fails; an Or is
+	// settled once enough of them pass, or too few are left to.
+	need := len(t.Args)
+	if t.Or {
+		need = t.need()
+	}
+	passed := 0
 	for k := range t.Args {
-		// An And is settled once an argument fails, an Or once one passes.
-		open := probe && pass != t.Or
+		open := probe && passed < need && passed+len(t.Args)-k >= need
 		ok, rest, err := passTest(p, i, &t.Args[k], ids, open)
 		if err != nil {
 			return false, rest, err
 		}
 		ids = rest
-		if open {
-			pass = ok
+		if open && ok {
+			passed++
 		}
 	}
 
-	return probe && pass, ids, nil
+	return probe && passed >= need, ids, nil
 }
 
 // BlockMayContain reports whether block i of p may hold every set of tokens

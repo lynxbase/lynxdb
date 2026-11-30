@@ -101,12 +101,43 @@ that is not JSON.
 | `cast(x as t)` | `Cast`, or `date`/`time`/`json` calls |
 | `isnull(x)` | `is_null(x)` |
 | `match(f, 'a b')` | `Search` predicates on `f` |
+| `match(f, 'a b c', minimum_should_match=2)` | `at_least(2, SEARCH_WORD(f, "a"), ...)` |
+| `multi_match`, `query_string`, `simple_query_string` | `Search` predicates on each field, comparisons for ranges, and `coalesce(..., FALSE)` around them; see below |
 | function call | `Call` of the IR registry function the catalog maps the name to |
 | aggregation | `AggCall` inside `Aggregate` or `Window`; `count(eval(c))` sets the call's filter |
 | lambda | `Lambda` with `LambdaParam`s |
 | `x IN [ ... ]`, `EXISTS [ ... ]`, `[ ... ]` | `Subquery` in mode IN, EXISTS or scalar |
 | `INTERVAL n unit`, `DATE '...'` | duration or calendar literals, timestamp literals |
 | `earliest('-1d', t)` | `t >= RelativeTime(now-1d)` |
+
+## Queries of several fields
+
+`pkg/ppl/querystring` parses the text of `query_string` and
+`simple_query_string` into a tree of clauses, each required, optional or
+prohibited, as the two Lucene parsers place them. `pkg/ppl/querystring.go`
+lowers the tree:
+
+| Clause | IR predicate, for each field searched, joined by `OR` |
+| --- | --- |
+| `error` | `SEARCH_WORD(f, "error")` |
+| `"a b"~2` | `SEARCH_PHRASE(f, "a b", slop=2)` |
+| `charg*` | `SEARCH_PREFIX(f, "charg")` |
+| `c?che`, `*tion` | `SEARCH_GLOB(f, ...)` |
+| `/c.che/` | `SEARCH_TOKEN_REGEX(f, "c.che")`, the expression translated from Lucene's syntax to RE2 |
+| `conection~1` | `SEARCH_FUZZY(f, "conection", edits=1)` |
+| `status:500` | `SEARCH_WORD(status, "500") OR number_equals(status, 500)`: the token in a text, or the number as the value |
+| `status:[400 TO 499]` | `(status >= 400) AND (status <= 499)` |
+| `_exists_:f`, `f:*` | `NOT is_null(f)` |
+
+A query's required clauses are joined by `AND`. Its optional clauses are
+joined by `OR` when nothing is required, by `at_least(n, ...)` under
+`minimum_should_match`, and are left out otherwise. A prohibited clause
+becomes `NOT coalesce(clause, FALSE)`. The whole predicate is wrapped in
+`coalesce(..., FALSE)` unless it searches every field, so that it is never
+NULL. `at_least(n, c1, ...)` is TRUE when n of the conditions are, FALSE
+when the TRUE and the NULL ones together are fewer than n, and NULL
+otherwise, so `at_least(1, ...)` is `OR` and its negation follows the same
+rule as `NOT (a OR b)`.
 
 ## Names of output columns
 

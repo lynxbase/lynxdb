@@ -92,20 +92,27 @@ epoch seconds.
 
 ### Search predicates
 
-`Search{Mode, Field, Pattern, Slop}` keeps the distinctions that let a
-scan leave out data. `Field` empty means a free-text search of the whole
-event. `Slop` is how many position moves the tokens of a phrase may be away
-from its order, and zero in the other modes.
+`Search{Mode, Field, Pattern, Slop, Edits, PrefixLength, NoSwaps}` keeps the
+distinctions that let a scan leave out data. `Field` empty means a free-text
+search of the whole event. `Slop` is how many position moves the tokens of a
+phrase may be away from its order, and zero in the other modes. `Edits`,
+1 or 2, is how many edits a token may be away from the pattern of a fuzzy
+search: an edit puts in, takes out or replaces a character, or exchanges
+two neighbours, which counts as two edits with `NoSwaps`. The first
+`PrefixLength` characters take no edit. The three are zero in the other
+modes.
 
 | Mode | Matches | Columnar executor |
 | --- | --- | --- |
 | word | every token of the pattern as a whole token | token filters, then per row |
 | prefix | a token starting with the pattern | per row |
-| glob | a token matching `*`/`?` wildcards | a single trailing `*` as a prefix; other patterns run on the row operators |
+| glob | a token matching `*`/`?` wildcards | per row, from the longest literal piece of the pattern |
 | phrase | the tokens of the pattern one after another, whatever separates them, or within `Slop` moves of that | token filters on the phrase's tokens, then per row |
 | phrase_prefix | a phrase whose last token may be the start of a longer one | token filters on the other tokens, then per row |
 | substring | the pattern anywhere | per row |
 | regex | an RE2 expression | per row |
+| token_regex | a token matching an RE2 expression from its start to its end, in any case | per row, from a literal that every match holds |
+| fuzzy | a token within `Edits` edits of the pattern, in any case | per row, every token of the text |
 
 ## Operators
 

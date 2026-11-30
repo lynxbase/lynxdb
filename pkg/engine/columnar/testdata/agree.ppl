@@ -352,3 +352,42 @@ source=events | sort k | streamstats sum(ms) as t, count(s) as c window=2 | fiel
 source=text | rex field=_raw "took (?<ms>\d+)ms" | eventstats avg(ms) as a | where ms > a | fields ms
 source=events | dedup s | sort s | fields s
 source=events | join left=l right=r ON l.v = r.v [ source=events | fields v, k ] | stats count() as c
+
+# Queries of several fields and of one, by words, patterns and counts.
+source=ssh | where query_string(['_raw'], 'invalid AND user AND NOT preauth') | stats count() as count
+source=ssh | where query_string(['_raw'], 'fail* OR /inval.d/ OR pasword~1') | stats count() as count
+source=ssh | where query_string(['_raw'], '"invalid user"~1 -webmaster') | stats count() as count
+source=ssh | where query_string(['_raw'], '*auth OR ???d') | stats count() as count
+source=ssh | where query_string(['_raw'], 'failed password root invalid', minimum_should_match=3) | stats count() as count
+source=ssh | where query_string('failed password', default_operator='and') | stats count() as count
+source=ssh | where not query_string(['_raw'], 'user OR root') | stats count() as count
+source=ssh | where simple_query_string(['_raw'], 'break-in | "invalid user" + -admin') | stats count() as count
+source=ssh | where simple_query_string(['_raw'], 'conection~1 clos* +preauth', default_operator='and') | stats count() as count
+source=ssh | where multi_match(['_raw'], 'failed password', operator='and') | stats count() as count
+source=ssh | where multi_match(['_raw'], 'authentication failure', type='phrase') | stats count() as count
+source=ssh | where match(_raw, 'failed password invalid user', minimum_should_match='75%') | stats count() as count
+source=ssh | where match(_raw, 'pasword', fuzziness='AUTO') | stats count() as count
+source=ssh | where match_bool_prefix(_raw, 'invalid us', operator='and') | stats count() as count
+source=openstack | where query_string(['_raw'], '(GET OR POST) AND /2[0-9]{2}/ AND NOT servers') | stats count() as count
+source=openstack | where query_string(['_raw'], 'instance AND (spawned OR "took 1*"~2 OR destr?yed)') | stats count() as count
+source=events | where query_string(['msg'], 'fused OR disk') | fields k
+source=events | where query_string(['msg', 'host'], 'web disk', default_operator='and') | fields k
+source=events | where query_string(['msg', 'host'], 'web disk', default_operator='and', type='cross_fields') | fields k
+source=events | where query_string(['msg'], 'level:error AND n:[1 TO 5] AND -host:db') | fields k
+source=events | where query_string(['msg'], 'n:1 OR f:2.5 OR ok:true OR s:10 OR v:1') | fields k
+source=events | where query_string(['msg'], 'http.status:>=404 OR _exists_:tags') | fields k
+source=events | where query_string(['msg'], 'n:{1 TO *} AND NOT _exists_:a') | fields k
+source=events | where query_string(['msg', 'level', 'host'], 'error fused web', minimum_should_match=2) | fields k
+source=events | where query_string('fused -node') | fields k
+source=events | where not query_string(['a'], 'x') | fields k
+source=events | where not multi_match(['a', 'v'], 'x') | fields k
+source=events | where simple_query_string(['msg', 'level'], 'disk* +err* | -info') | fields k
+source=events | where multi_match(['msg', 'level'], 'disk error', type='cross_fields', operator='and') | fields k
+source=events | where multi_match(['msg', 'host'], 'disk fus', type='bool_prefix') | fields k
+source=events | where match(msg, 'disk fused node again', minimum_should_match=3) | fields k
+source=events | where not match(msg, 'disk fused node again', minimum_should_match=2) | fields k
+source=events | where not match(a, 'x y z', minimum_should_match=2) | fields k
+source=events | eval hit = query_string(['msg'], 'disk AND (fused OR full)'), near = match(msg, 'fuzed', fuzziness=1) | fields k, hit, near
+source=events | eval m = match(msg, 'disk fused node', minimum_should_match=2), a2 = match(a, 'x y z', minimum_should_match=2) | fields k, m, a2
+source=events | stats count() as c by level | where query_string(['level'], 'err* OR /inf./')
+source=events | stats count() as c by host | where match(host, 'web 01 db', minimum_should_match=2)

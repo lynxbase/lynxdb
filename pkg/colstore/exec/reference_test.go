@@ -435,6 +435,15 @@ func refTrue(e *exec.Expr, row refRow) bool {
 		return false
 	case exec.OpNot:
 		return !refTrue(e.Args[0], row)
+	case exec.OpAtLeast:
+		held := int64(0)
+		for _, a := range e.Args {
+			if refTrue(a, row) {
+				held++
+			}
+		}
+
+		return held >= e.Value.Int
 	case exec.OpMatchAny:
 		number, numbered := e.Pattern.Number()
 		for _, v := range row {
@@ -879,6 +888,15 @@ func refHaving(e *exec.Expr, row refRow) bool {
 		return false
 	case exec.OpNot:
 		return !refHaving(e.Args[0], row)
+	case exec.OpAtLeast:
+		held := int64(0)
+		for _, a := range e.Args {
+			if refHaving(a, row) {
+				held++
+			}
+		}
+
+		return held >= e.Value.Int
 	case exec.OpFunc:
 		v := refPost(e, row)
 

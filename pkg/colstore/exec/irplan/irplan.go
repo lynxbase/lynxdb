@@ -19,6 +19,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
 	"github.com/lynxbase/lynxdb/pkg/colstore/tokenfilter"
 	"github.com/lynxbase/lynxdb/pkg/ir"
+	"github.com/lynxbase/lynxdb/pkg/vec"
 )
 
 // ErrUnsupported reports a plan that is valid but that the executor cannot
@@ -1228,28 +1229,6 @@ func quoteMeta(s string) string {
 	return s
 }
 
-// globRegexp returns the regular expression that matches, in any case, a
-// run of tokens that a wildcard pattern matches from its start to its end:
-// a star stands for any letters and digits, a question mark for one.
-func globRegexp(glob string) string {
-	const token, boundary = `[\pL\pN]`, `[^\pL\pN]`
-	var b strings.Builder
-	b.WriteString("(?i)(?:^|" + boundary + ")")
-	for _, r := range glob {
-		switch r {
-		case '*':
-			b.WriteString(token + "*")
-		case '?':
-			b.WriteString(token)
-		default:
-			b.WriteString(regexp.QuoteMeta(string(r)))
-		}
-	}
-	b.WriteString("(?:$|" + boundary + ")")
-
-	return b.String()
-}
-
 // search translates a search of text: of one column, or of every string of
 // the row when it names none.
 func (t *translator) search(s *ir.Search) (*exec.Expr, error) {
@@ -1282,16 +1261,21 @@ func (t *translator) search(s *ir.Search) (*exec.Expr, error) {
 		}
 		patterns = append(patterns, p)
 	case ir.SearchGlob:
-		if prefix, star := strings.CutSuffix(s.Pattern, "*"); star && prefix != "" && !strings.ContainsAny(prefix, "*?") {
-			patterns = append(patterns, fold(tokenfilter.Prefix(prefix)))
-
-			break
-		}
-		p, err := tokenfilter.Regexp(globRegexp(s.Pattern))
+		p, err := tokenfilter.Glob(s.Pattern)
 		if err != nil {
 			return nil, fmt.Errorf("irplan: %s: %w", s, err)
 		}
 		patterns = append(patterns, p)
+	case ir.SearchTokenRegex:
+		p, err := tokenfilter.TokenRegexp(s.Pattern)
+		if err != nil {
+			return nil, fmt.Errorf("irplan: %s: %w", s, err)
+		}
+		patterns = append(patterns, p)
+	case ir.SearchFuzzy:
+		if hasToken {
+			patterns = append(patterns, tokenfilter.Fuzzy(s.Pattern, s.Edits, s.PrefixLength, !s.NoSwaps))
+		}
 	}
 	if len(patterns) == 0 {
 		return nil, unsupported("%s", s)
@@ -1318,6 +1302,75 @@ func (t *translator) search(s *ir.Search) (*exec.Expr, error) {
 	}
 
 	return exec.And(out...), nil
+}
+
+// atLeast translates a count of conditions that hold into the executor's
+// filter of them, or nil for one that it leaves to the function: a count
+// that is not a constant, or more conditions than the filter takes. The
+// count is false where too many of the conditions are false for the rest
+// to make it up, which not asks for.
+func (t *translator) atLeast(c *ir.Call, not bool) (*exec.Expr, error) {
+	if len(c.Args) < 2 || len(c.Args)-1 > exec.MaxAtLeast {
+		return nil, nil
+	}
+	lit, ok := c.Args[0].(*ir.Literal)
+	if !ok {
+		return nil, nil
+	}
+	n, ok := lit.V.(int64)
+	if !ok {
+		return nil, nil
+	}
+	args := make([]*exec.Expr, 0, len(c.Args)-1)
+	for _, a := range c.Args[1:] {
+		p, err := t.pred(a, not)
+		if err != nil {
+			return nil, err
+		}
+		args = append(args, p)
+	}
+	if not {
+		n = int64(len(args)) - n + 1
+	}
+	switch {
+	case n <= 0:
+		return exec.Bool(true), nil
+	case n > int64(len(args)):
+		return exec.Bool(false), nil
+	case n == 1:
+		return exec.Or(args...), nil
+	case n == int64(len(args)):
+		return exec.And(args...), nil
+	}
+
+	return exec.AtLeast(int(n), args...), nil
+}
+
+// numberEquals translates the test of a stored field for a number into
+// comparisons of its integers and of its floats, which a block without a
+// number at the path settles from its column directory; not asks for the
+// numbers that differ. It returns nil for anything else, which is left to
+// the function.
+func (t *translator) numberEquals(c *ir.Call, not bool) *exec.Expr {
+	f, isField := c.Args[0].(*ir.FieldRef)
+	lit, isLit := c.Args[1].(*ir.Literal)
+	if !isField || !isLit {
+		return nil
+	}
+	col, err := t.field(f.Name)
+	if err != nil || col.Op != exec.OpColumn || col.Kind != exec.KindAny {
+		return nil
+	}
+	n, err := literal(lit)
+	if err != nil || (n.Value.Kind != vec.KindInt && n.Value.Kind != vec.KindFloat) {
+		return nil
+	}
+	compare := exec.Eq
+	if not {
+		compare = exec.Ne
+	}
+
+	return exec.Or(compare(exec.Col(col.Path, vec.KindInt), n), compare(exec.Col(col.Path, vec.KindFloat), n))
 }
 
 // join returns the conjunction or disjunction of a and b as one node over
@@ -1403,6 +1456,16 @@ func (t *translator) pred(e ir.Expr, not bool) (*exec.Expr, error) {
 			return exec.Bool(v != not), nil
 		}
 	case *ir.Call:
+		switch e.Func.Name {
+		case "at_least":
+			if p, err := t.atLeast(e, not); p != nil || err != nil {
+				return p, err
+			}
+		case "number_equals":
+			if p := t.numberEquals(e, not); p != nil {
+				return p, nil
+			}
+		}
 		// A condition that is false where it is unknown: the rows where it
 		// is true, or the rest of them.
 		if e.Func.Name == "coalesce" && len(e.Args) == 2 {

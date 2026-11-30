@@ -197,6 +197,16 @@ func (w *worker) decide(p *pred) verdict {
 		}
 
 		return some
+	case predAtLeast:
+		need, open := w.settled(p)
+		switch {
+		case need <= 0:
+			return all
+		case open < need:
+			return none
+		}
+
+		return some
 	case predStrEq, predStr:
 		ref := w.ref(p.path, vec.KindString)
 		switch {
@@ -265,6 +275,77 @@ func (w *worker) decide(p *pred) verdict {
 	}
 
 	return some
+}
+
+// settled returns how many more of its arguments p, a predAtLeast, needs
+// beside those that pass every row of the open block, and how many of them
+// the block leaves open.
+func (w *worker) settled(p *pred) (need, open int) {
+	need = p.need
+	for _, a := range p.args {
+		switch w.decide(a) {
+		case all:
+			need--
+		case some:
+			open++
+		}
+	}
+
+	return need, open
+}
+
+// evalAtLeast selects the rows where at least p.need of the arguments of p
+// hold. It reads only the arguments that the block leaves open, and counts
+// them for each row in the mask of depth.
+func (w *worker) evalAtLeast(p *pred, depth int) (verdict, error) {
+	need, open := w.settled(p)
+	switch {
+	case need <= 0:
+		return all, nil
+	case open < need:
+		return none, nil
+	}
+	counts := w.mask(depth)
+	clear(counts)
+	next := &w.sels[depth+1]
+	for _, a := range p.args {
+		if w.decide(a) != some {
+			continue
+		}
+		v, err := w.eval(a, depth+1)
+		if err != nil {
+			return none, err
+		}
+		switch {
+		case v == all:
+			if need--; need <= 0 {
+				return all, nil
+			}
+		case v == none:
+		case next.listed:
+			for _, r := range next.list {
+				counts[r]++
+			}
+		default:
+			// A row of the mask is 0xFF, which taken away adds one.
+			for i, m := range next.mask {
+				counts[i] -= m
+			}
+		}
+	}
+	found := false
+	for i, c := range counts {
+		var m uint8
+		if int(c) >= need {
+			m, found = 0xFF, true
+		}
+		counts[i] = m
+	}
+	if !found {
+		return none, nil
+	}
+
+	return some, nil
 }
 
 // decideWithin settles the complement of a match within the rows that hold
@@ -623,6 +704,8 @@ func (w *worker) eval(p *pred, depth int) (verdict, error) {
 		vec.MaskNot(s.mask, s.mask)
 
 		return some, nil
+	case predAtLeast:
+		return w.evalAtLeast(p, depth)
 	case predStrEq:
 		return w.evalStrEq(p, depth)
 	case predStr:

@@ -163,6 +163,8 @@ func registerCondition() {
 	aware(scalar(c, "is_empty", 1, []Param{p("x", Any)}, Returns(Bool), "TRUE when x is NULL, absent or the empty string."))
 	aware(scalar(c, "is_blank", 1, []Param{p("x", Any)}, Returns(Bool), "TRUE when x is NULL, absent, or a string of only white space."))
 	aware(variadic(scalar(c, "coalesce", 1, []Param{p("x", Any)}, UnifyArgs(0), "The first argument that is not NULL, or NULL.")))
+	aware(scalar(c, "number_equals", 2, []Param{p("x", Any), pc("n", numericParam)}, Returns(Bool), "TRUE when x is a number equal to n, FALSE when it is another number, and NULL when it is not a number: a string that holds a number is none."))
+	aware(variadic(scalar(c, "at_least", 2, []Param{pc("n", Int), p("condition", Bool)}, Returns(Bool), "TRUE when at least n of the conditions are TRUE, FALSE when fewer than n are TRUE or NULL, and NULL otherwise.")))
 }
 
 func registerConversion() {

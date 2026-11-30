@@ -39,8 +39,9 @@ arguments, uncorrelated `IN`, `EXISTS` and scalar subqueries, `explain`.
 
 **Functions:** the math, string, condition, conversion, date and time, JSON,
 collection, IP, cryptographic and system functions of the
-[function table](./functions.md), and the single-field relevance functions
-`match`, `match_phrase` and `match_phrase_prefix`. **Aggregations:** every
+[function table](./functions.md), and the relevance functions `match`,
+`match_phrase`, `match_phrase_prefix`, `match_bool_prefix`, `multi_match`,
+`query_string` and `simple_query_string`, as filters. **Aggregations:** every
 entry of the [aggregation table](./aggregations.md).
 
 ## 2. LynxDB execution behavior
@@ -50,7 +51,7 @@ entry of the [aggregation table](./aggregations.md).
 | `search` free text | matches whole tokens of the string values of every field of the event, also inside arrays and objects, and numbers for a term of digits; wildcards match within a token (`*fused`, `us?r`); a line of text that is not JSON is searched through `_raw` and the fields extracted from it; a quoted phrase matches its tokens one after another, whatever separates them |
 | `search` field terms | exact and case-sensitive; wildcards match the whole value; a term is two-valued (`NOT`, `!=` match events without the field) |
 | `search` sources | a cross-cluster prefix is read as part of the index name |
-| relevance functions | plain filters on one field's tokens; no scores; `boost` ignored |
+| relevance functions | plain filters on the tokens of fields; no scores, and the options that order results are ignored; `multi_match`, `query_string` and `simple_query_string` give TRUE or FALSE and search every field without a list of fields; a wildcard, a regular expression and a word with a tilde match one token; a fuzzy word matches every token within its edits, with no limit of expansions; regular expressions use Lucene's syntax without `~`, `&` and `<n-m>` |
 | `stats` | `bucket_nullable` supported; rows whose `by` field is NULL or absent form one group under a NULL key; `partitions`, `allnum` and `delim` accepted without effect; output row order is unspecified |
 | `distinct_count`, `dc` | counts exactly; a number is one value whether stored as an integer or a float (`1` and `1.0`), and a string is another value than a number (`'1'`), so `1`, `1.0` and `'1'` are two values; `distinct_count_approx` estimates with HyperLogLog |
 | `sort` | one order of values for `sort`, `top`, `min`, `max` and `values`: booleans, then numbers and the strings that hold a number by value, then other strings by their bytes, then arrays and objects; `ip(field)` sorts by the text form of the address |
@@ -88,9 +89,8 @@ entry of the [aggregation table](./aggregations.md).
 | `show datasources` | LynxDB has no external data sources; every index is local |
 | `ml`, `kmeans`, `ad` | they run the OpenSearch ML Commons plugin |
 
-**Functions** (`UNSUPPORTED_FUNCTION`): `geoip` (no GeoIP database);
-`multi_match`, `simple_query_string`, `query_string`, `match_bool_prefix`
-(no relevance scoring); the window functions `row_number`, `rank`,
+**Functions** (`UNSUPPORTED_FUNCTION`): `geoip` (no GeoIP database); the
+window functions `row_number`, `rank`,
 `dense_rank`, `percent_rank`, `cume_dist`, `nth`, `ntile` in `eventstats`
 and `streamstats`.
 
@@ -108,7 +108,7 @@ and `streamstats`.
 | `grok` | custom pattern definitions |
 | `patterns` | `method=brain`, `show_numbered_token=true`, a `by` clause in label mode |
 | `lookup` | a lookup without a `replace`, `append` or `output` field list |
-| relevance functions | options other than `boost`, `operator` (`match`) and `zero_terms_query` |
+| relevance functions | `analyzer`, `quote_analyzer`, `quote_field_suffix`, `max_expansions`, `fuzzy_max_expansions`, `cutoff_frequency`, `time_zone`, a `rewrite` of `top_terms_N`, and an option on a function that OpenSearch does not give it; see [Options](./search-and-types.md#options) |
 | `earliest`, `latest` | a second argument other than `_time` or `@timestamp` |
 
 Every option of this table fails at compile time, before the query reads

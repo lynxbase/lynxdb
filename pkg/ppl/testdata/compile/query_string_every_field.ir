@@ -1,0 +1,2 @@
+Filter((((((((SEARCH_WORD(_raw, "error") OR SEARCH_WORD(_raw, "timeout")) AND ((((SEARCH_WORD(_raw, "error") AND SEARCH_PREFIX(_raw, "conn")) AND SEARCH_FUZZY(_raw, "refus", edits=1)) AND SEARCH_TOKEN_REGEX(_raw, "time.ut")) AND NOT SEARCH_PHRASE(_raw, "connection reset"))) AND coalesce(SEARCH_WORD(_raw, "failed") AND (SEARCH_WORD(status, "500") OR number_equals(status, 500)), FALSE)) AND SEARCH_WORD(_raw, "x")) AND NOT coalesce(SEARCH_WORD(msg, "error"), FALSE)) AND FALSE) AND FALSE) AND coalesce(SEARCH_WORD(msg, "a") AND SEARCH_WORD(msg, "b"), FALSE))
+└─ Scan(t)

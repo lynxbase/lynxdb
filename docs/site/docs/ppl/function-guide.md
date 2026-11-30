@@ -20,10 +20,10 @@ each name to one of three things:
   `date_format`) or an alias (`ceiling` is `ceil`, `substr` is `substring`,
   `current_timestamp` is `now`);
 - a lowering onto IR operators (`if` and `nullif` become `CASE`, `isnull`
-  becomes a NULL test, `add` becomes `+`, `match` becomes a field search);
-- an unsupported error with its reason (`geoip`, `multi_match`,
-  `query_string`, `simple_query_string`, `match_bool_prefix`). These fail
-  with `UNSUPPORTED_FUNCTION`.
+  becomes a NULL test, `add` becomes `+`, `match` and `query_string` become
+  field searches);
+- an unsupported error with its reason (`geoip`). These fail with
+  `UNSUPPORTED_FUNCTION`.
 
 A name that is not in the catalog fails with `UNSUPPORTED_FUNCTION` too
 (`unknown function x`). An aggregation used outside an aggregating command is
@@ -158,6 +158,9 @@ eval h = md5(user), s = sha2(user, 256), t = typeof(status)
 
 ## Relevance functions
 
-`match`, `match_phrase` and `match_phrase_prefix` filter one field by its
-tokens; LynxDB computes no scores. See
-[Search semantics](./search-and-types.md#searching-one-field).
+`match`, `match_phrase`, `match_phrase_prefix` and `match_bool_prefix`
+filter one field by its tokens; `multi_match`, `query_string` and
+`simple_query_string` filter a list of fields, or every field. LynxDB
+computes no scores. See
+[Searching one field](./search-and-types.md#searching-one-field) and
+[Searching several fields](./search-and-types.md#searching-several-fields).
