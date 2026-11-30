@@ -200,6 +200,75 @@ func TestPartDictionaryIsSetWithAnIndexShownAndKept(t *testing.T) {
 	}
 }
 
+func TestWordIndexIsSetWithAnIndexShownAndKept(t *testing.T) {
+	cfg := storageConfig(nil, time.Hour)
+	cfg.DataDir = t.TempDir()
+	srv, stop := startTestServerWithConfig(t, cfg)
+	base := "http://" + srv.Addr() + "/api/v1/indexes/"
+	shown := func(reply map[string]interface{}) interface{} {
+		entry, _ := reply["data"].(map[string]interface{})
+
+		return entry["word_index"]
+	}
+
+	if code, reply := call(t, http.MethodPut, base+"plain", `{"word_index":false}`); code != http.StatusCreated || shown(reply) != false {
+		t.Fatalf("create without lists of words: %d %v", code, reply)
+	}
+	if code, reply := call(t, http.MethodPut, base+"listed", `{}`); code != http.StatusCreated || shown(reply) != true {
+		t.Fatalf("create without the setting: %d %v", code, reply)
+	}
+	for name, has := range map[string]bool{"listed": true, "plain": false} {
+		again, other := `{"word_index":true}`, `{"word_index":false}`
+		if !has {
+			again, other = other, again
+		}
+		if code, reply := call(t, http.MethodPut, base+name, again); code != http.StatusOK || shown(reply) != has {
+			t.Fatalf("create %s again with %s: %d %v", name, again, code, reply)
+		}
+		code, reply := call(t, http.MethodPut, base+name, other)
+		if e, _ := reply["error"].(map[string]interface{}); code != http.StatusConflict || e["code"] != "CONFLICT" ||
+			!strings.Contains(e["message"].(string), "word_index") {
+			t.Fatalf("create %s over its setting with %s: %d %v", name, other, code, reply)
+		}
+		if code, reply := call(t, http.MethodGet, base+name, ""); code != http.StatusOK || shown(reply) != has {
+			t.Fatalf("%s: %d %v", name, code, reply)
+		}
+	}
+	if code, reply := call(t, http.MethodPut, base+"bad", `{"word_index":"no"}`); code != http.StatusBadRequest {
+		t.Fatalf("a word_index that is not a boolean: %d %v", code, reply)
+	}
+	ingestNDJSON(t, srv.Addr(), "web", `{"ts":1700000000,"host":"a"}`)
+	if code, reply := call(t, http.MethodGet, base+"web", ""); code != http.StatusOK || shown(reply) != true {
+		t.Fatalf("an index made by ingest: %d %v", code, reply)
+	}
+	stop()
+
+	// A server whose storage settings give new indexes no lists of words
+	// leaves those that exist as they were made.
+	off := false
+	cfg.Storage.WordIndex = &off
+	srv, stop = startTestServerWithConfig(t, cfg)
+	defer stop()
+	base = "http://" + srv.Addr() + "/api/v1/indexes/"
+	ingestNDJSON(t, srv.Addr(), "late", `{"ts":1700000000,"host":"a"}`)
+	if code, reply := call(t, http.MethodPut, base+"fresh", `{}`); code != http.StatusCreated || shown(reply) != false {
+		t.Fatalf("an index created under the new settings: %d %v", code, reply)
+	}
+	if code, reply := call(t, http.MethodPut, base+"kept", `{"word_index":true}`); code != http.StatusCreated || shown(reply) != true {
+		t.Fatalf("an index created with lists under the new settings: %d %v", code, reply)
+	}
+	_, list := call(t, http.MethodGet, "http://"+srv.Addr()+"/api/v1/indexes", "")
+	got := map[string]interface{}{}
+	for _, entry := range list["data"].(map[string]interface{})["indexes"].([]interface{}) {
+		e := entry.(map[string]interface{})
+		got[e["name"].(string)] = e["word_index"]
+	}
+	want := map[string]interface{}{"listed": true, "plain": false, "web": true, "late": false, "fresh": false, "kept": true}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("the word index settings of the indexes: %v, want %v", got, want)
+	}
+}
+
 // untimed leaves the flushes of a test server to its syncs: the flush timer
 // would cut the events of a slow ingest into runs that depend on timing.
 var untimed = Config{Storage: config.StorageConfig{FlushInterval: config.Duration(time.Hour)}}

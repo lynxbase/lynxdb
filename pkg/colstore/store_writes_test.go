@@ -6,6 +6,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/lynxbase/lynxdb/pkg/colstore/part"
 )
 
 // The writes of a store are counted by tier: flushed runs without lists of
@@ -232,5 +234,48 @@ func TestLateFlushesIntoASettledPartitionMergeByTier(t *testing.T) {
 	}
 	if rows, _ := rowsAndSumOf(t, s.Table()); rows != 8192+20*50 {
 		t.Fatalf("%d rows", rows)
+	}
+}
+
+// A store whose parts keep no lists of words writes none at any tier: not in
+// its flushed runs, not in the merges by tier, not in the compaction; the
+// same store with lists builds them in its merges.
+func TestAStoreWithoutWordIndexListsNoWordsAtAnyTier(t *testing.T) {
+	words := strings.Fields("error failed timeout payment order cache user retry connection refused upstream")
+	for _, noWordIndex := range []bool{true, false} {
+		s, err := OpenStore(t.TempDir(), StoreOptions{TimeField: "ts", BlockRows: 4096, MergeFanIn: 2, FlushInterval: -1,
+			Part: part.Options{NoWordIndex: noWordIndex}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for run := range 4 {
+			var b strings.Builder
+			for i := range 8192 {
+				fmt.Fprintf(&b, `{"ts":%d,"msg":"%s %s %s request %x"}`+"\n", 1_700_000_000_000+run*10_000+i,
+					words[i%len(words)], words[i*7%len(words)], words[i*3%len(words)], uint64(i)*0x9e3779b97f4a7c15)
+			}
+			if _, err := s.Append([]byte(b.String())); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.Sync(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := s.Compact(); err != nil {
+			t.Fatal(err)
+		}
+		listed, merged := int64(0), 0
+		for _, w := range s.Writes() {
+			listed += w.Indexed
+			if w.Tier > 0 {
+				merged++
+			}
+		}
+		if merged < 2 || noWordIndex != (listed == 0) {
+			t.Errorf("without lists %v: writes by tier %+v", noWordIndex, s.Writes())
+		}
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

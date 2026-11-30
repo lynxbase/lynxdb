@@ -29,6 +29,9 @@ func TestDefaultConfig(t *testing.T) {
 	if cfg.Storage.PartDictionary {
 		t.Error("expected no part dictionaries by default")
 	}
+	if !cfg.Storage.WordIndexOn() || (StorageConfig{}).WordIndexOn() != true {
+		t.Error("expected lists of words by default, and in a storage config that leaves them unset")
+	}
 	if cfg.Query.MaxConcurrent != defaultMaxConcurrent {
 		t.Errorf("expected %d, got %d", defaultMaxConcurrent, cfg.Query.MaxConcurrent)
 	}

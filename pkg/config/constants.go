@@ -98,6 +98,9 @@ const (
 	// LYNXDB_STORAGE_PART_DICTIONARY gives the parts of new indexes a dictionary for string columns that repeat across blocks.
 	// YAML key: storage.part_dictionary. Default: false.
 	LYNXDB_STORAGE_PART_DICTIONARY = "LYNXDB_STORAGE_PART_DICTIONARY"
+	// LYNXDB_STORAGE_WORD_INDEX gives the large text columns of new indexes lists of their frequent words.
+	// YAML key: storage.word_index. Default: true.
+	LYNXDB_STORAGE_WORD_INDEX = "LYNXDB_STORAGE_WORD_INDEX"
 	// LYNXDB_SYSLOG_BATCH_SIZE is the flush after this many events.
 	// YAML key: syslog.batch_size. Default: 1000.
 	LYNXDB_SYSLOG_BATCH_SIZE = "LYNXDB_SYSLOG_BATCH_SIZE"

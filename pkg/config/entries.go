@@ -84,6 +84,11 @@ func EntriesWithCLI(configPath string, cli []CLIOverride) []Entry {
 	add("storage.time_fields", strings.Join(cfg.Storage.TimeFields, ","), strings.Join(dflt.Storage.TimeFields, ","), strings.Join(fileCfg.Storage.TimeFields, ","), LYNXDB_STORAGE_TIME_FIELDS)
 	add("storage.sort_key", strings.Join(cfg.Storage.SortKey, ","), strings.Join(dflt.Storage.SortKey, ","), strings.Join(fileCfg.Storage.SortKey, ","), LYNXDB_STORAGE_SORT_KEY)
 	add("storage.part_dictionary", strconv.FormatBool(cfg.Storage.PartDictionary), strconv.FormatBool(dflt.Storage.PartDictionary), strconv.FormatBool(fileCfg.Storage.PartDictionary), LYNXDB_STORAGE_PART_DICTIONARY)
+	fileWordIndex := ""
+	if fileCfg.Storage.WordIndex != nil {
+		fileWordIndex = strconv.FormatBool(*fileCfg.Storage.WordIndex)
+	}
+	add("storage.word_index", strconv.FormatBool(cfg.Storage.WordIndexOn()), strconv.FormatBool(dflt.Storage.WordIndexOn()), fileWordIndex, LYNXDB_STORAGE_WORD_INDEX)
 
 	// Helper for duration fields.
 	durationEntry := func(key string, val, dfltVal, fileVal time.Duration, envVar string) {

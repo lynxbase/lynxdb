@@ -226,6 +226,13 @@ func diffFilter(r *rand.Rand, d int) *exec.Expr {
 // them, s writes what is appended as a run of parts, and c merges the runs.
 func diffStore(t *testing.T, docs [][]byte, sortKey []string, steps string, dict bool, blockRows int) *colstore.Snapshot {
 	t.Helper()
+
+	return diffStoreWith(t, docs, sortKey, steps, part.Options{Dictionary: dict}, blockRows)
+}
+
+// diffStoreWith is diffStore with the part options of the store.
+func diffStoreWith(t *testing.T, docs [][]byte, sortKey []string, steps string, opts part.Options, blockRows int) *colstore.Snapshot {
+	t.Helper()
 	s, err := colstore.OpenStore(t.TempDir(), colstore.StoreOptions{
 		SortKey:       sortKey,
 		TimeFields:    []string{"ts"},
@@ -233,7 +240,7 @@ func diffStore(t *testing.T, docs [][]byte, sortKey []string, steps string, dict
 		MergeFanIn:    -1,
 		FlushInterval: -1,
 		FlushLevel:    part.LevelFastest,
-		Part:          part.Options{Dictionary: dict},
+		Part:          opts,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -272,7 +279,8 @@ func diffStore(t *testing.T, docs [][]byte, sortKey []string, steps string, dict
 
 // The same documents give the reference evaluator's rows and counts as
 // flushed parts, merged parts and rows still in memory, each with and
-// without token filters, and with and without the lists of large blocks.
+// without token filters, and with and without the lists of large blocks,
+// which a store without word index leaves out of its merges too.
 func TestFiltersAgreeAcrossStoreStates(t *testing.T) {
 	r := rand.New(rand.NewSource(23))
 	const n = 6000
@@ -289,6 +297,7 @@ func TestFiltersAgreeAcrossStoreStates(t *testing.T) {
 		sortKey     []string
 		dict        bool
 		blockRows   int
+		noLists     bool
 	}{
 		{name: "in memory", steps: "aaa"},
 		{name: "flushed and in memory", steps: "asasa"},
@@ -299,6 +308,8 @@ func TestFiltersAgreeAcrossStoreStates(t *testing.T) {
 		{name: "large blocks flushed", steps: "asasas", blockRows: 4096},
 		{name: "large blocks merged", steps: "asasasc", blockRows: 4096},
 		{name: "large blocks merged and copied", steps: "asascasc", blockRows: 4096},
+		{name: "large blocks merged without lists", steps: "asasasc", blockRows: 4096, noLists: true},
+		{name: "large blocks merged and copied without lists", steps: "asascasc", blockRows: 4096, noLists: true},
 	}
 	filters := make([]*exec.Expr, 300)
 	for i := range filters {
@@ -312,7 +323,7 @@ func TestFiltersAgreeAcrossStoreStates(t *testing.T) {
 		filters = append(filters[:100], exec.Match(anyOf("msg"), tokenfilter.Word("error").IgnoreCase()))
 	}
 	for _, st := range states {
-		snap := diffStore(t, docs, st.sortKey, st.steps, st.dict, cmp.Or(st.blockRows, 512))
+		snap := diffStoreWith(t, docs, st.sortKey, st.steps, part.Options{Dictionary: st.dict, NoWordIndex: st.noLists}, cmp.Or(st.blockRows, 512))
 		t.Run(st.name, func(t *testing.T) {
 			var skipped int64
 			var used exec.Stats
@@ -350,7 +361,7 @@ func TestFiltersAgreeAcrossStoreStates(t *testing.T) {
 			}
 			// Flushed runs answer from their text until a merge lists their
 			// words.
-			if listed := st.blockRows != 0 && strings.Contains(st.steps, "c"); (used.WordsByList > 0) != listed ||
+			if listed := st.blockRows != 0 && strings.Contains(st.steps, "c") && !st.noLists; (used.WordsByList > 0) != listed ||
 				(used.CountedByDirectory > 0) != listed || (used.TextPagesRead > 0) != listed {
 				t.Errorf("%d words settled by lists, %d blocks counted by directory, %d pages read for some values",
 					used.WordsByList, used.CountedByDirectory, used.TextPagesRead)

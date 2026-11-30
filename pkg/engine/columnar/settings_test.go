@@ -45,17 +45,17 @@ func TestCreateGivesAnIndexSettingsOfItsOwnThatOutliveTheConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	off, on := false, true
-	want := Settings{SortKey: []string{"n"}, TimeFields: []string{"ts"}, Partition: 24 * time.Hour, PartDictionary: &off}
+	want := Settings{SortKey: []string{"n"}, TimeFields: []string{"ts"}, Partition: 24 * time.Hour, PartDictionary: &off, WordIndex: &on}
 	got, created, err := db.Create("bench", Settings{SortKey: []string{"n"}, Partition: 24 * time.Hour})
 	if err != nil || !created || !reflect.DeepEqual(got, want) {
 		t.Fatalf("create: %+v, created %v, %v", got, created, err)
 	}
-	for _, again := range []Settings{{SortKey: []string{"n"}, Partition: 24 * time.Hour}, {}, {TimeFields: []string{"ts"}}, {PartDictionary: &off}} {
+	for _, again := range []Settings{{SortKey: []string{"n"}, Partition: 24 * time.Hour}, {}, {TimeFields: []string{"ts"}}, {PartDictionary: &off}, {WordIndex: &on}} {
 		if got, created, err := db.Create("bench", again); err != nil || created || !reflect.DeepEqual(got, want) {
 			t.Fatalf("create %+v again: %+v, created %v, %v", again, got, created, err)
 		}
 	}
-	for _, other := range []Settings{{SortKey: []string{"host"}}, {SortKey: []string{}}, {TimeFields: []string{"time"}}, {Partition: time.Hour}, {PartDictionary: &on}} {
+	for _, other := range []Settings{{SortKey: []string{"host"}}, {SortKey: []string{}}, {TimeFields: []string{"time"}}, {Partition: time.Hour}, {PartDictionary: &on}, {WordIndex: &off}} {
 		if got, _, err := db.Create("bench", other); !errors.Is(err, ErrSettingsConflict) || !reflect.DeepEqual(got, want) {
 			t.Fatalf("create %+v over other settings: %+v, %v", other, got, err)
 		}
@@ -76,14 +76,14 @@ func TestCreateGivesAnIndexSettingsOfItsOwnThatOutliveTheConfig(t *testing.T) {
 	// Another configuration leaves the indexes that exist as they are.
 	cfg := testConfig(dir)
 	cfg.Store.SortKey, cfg.Store.TimeField, cfg.Store.TimeFields, cfg.Store.Partition = []string{"level"}, "", []string{"time"}, 2*time.Hour
-	cfg.Store.Part.Dictionary = true
+	cfg.Store.Part.Dictionary, cfg.Store.Part.NoWordIndex = true, true
 	if db, err = Open(cfg); err != nil {
 		t.Fatal(err)
 	}
 	defer db.Close()
 	for index, want := range map[string]Settings{
 		"bench": want,
-		"web":   {SortKey: []string{"host"}, TimeFields: []string{"ts"}, Partition: time.Hour, PartDictionary: &off},
+		"web":   {SortKey: []string{"host"}, TimeFields: []string{"ts"}, Partition: time.Hour, PartDictionary: &off, WordIndex: &on},
 	} {
 		if st, ok := db.Index(index); !ok || !reflect.DeepEqual(st.Settings, want) {
 			t.Fatalf("%s after reopening: %+v, %v", index, st.Settings, ok)
@@ -98,7 +98,8 @@ func TestCreateGivesAnIndexSettingsOfItsOwnThatOutliveTheConfig(t *testing.T) {
 	if _, err := appendTo(db, "new", lines("new", 0, 10)); err != nil {
 		t.Fatal(err)
 	}
-	if st, _ := db.Index("new"); !reflect.DeepEqual(st.Settings, Settings{SortKey: []string{"level"}, TimeFields: []string{"time"}, Partition: 2 * time.Hour, PartDictionary: &on}) {
+	if st, _ := db.Index("new"); !reflect.DeepEqual(st.Settings, Settings{SortKey: []string{"level"}, TimeFields: []string{"time"}, Partition: 2 * time.Hour, PartDictionary: &on,
+		WordIndex: &off}) {
 		t.Fatalf("an index made by ingest: %+v", st.Settings)
 	}
 }
@@ -357,8 +358,8 @@ func TestSettingsFileWithoutPartDictionaryIsAnIndexWithoutThem(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	off := false
-	want := Settings{SortKey: []string{}, TimeFields: []string{"ts"}, Partition: time.Hour, PartDictionary: &off}
+	off, on := false, true
+	want := Settings{SortKey: []string{}, TimeFields: []string{"ts"}, Partition: time.Hour, PartDictionary: &off, WordIndex: &on}
 	if st, ok := db.Index("old"); !ok || !reflect.DeepEqual(st.Settings, want) {
 		t.Fatalf("the index of a settings file without part_dictionary: %+v, %v", st.Settings, ok)
 	}
@@ -377,5 +378,123 @@ func TestSettingsFileWithoutPartDictionaryIsAnIndexWithoutThem(t *testing.T) {
 	}
 	if parts, with := partsOf(t, db, "new"); with == 0 {
 		t.Fatalf("none of the %d parts of an index made by ingest holds a dictionary", parts)
+	}
+}
+
+// wordLines returns n lines of events whose messages repeat a few words, as
+// many as blocks keep lists of.
+func wordLines(from, n int) []byte {
+	words := strings.Fields("error failed timeout payment order cache user retry connection refused upstream")
+	var b strings.Builder
+	for i := from; i < from+n; i++ {
+		fmt.Fprintf(&b, `{"ts":%d,"host":"h%d","msg":"%s %s %s request %x"}`+"\n", testNow.UnixMilli()-int64(n-i), i%4,
+			words[i%len(words)], words[i*7%len(words)], words[i*3%len(words)], uint64(i)*0x9e3779b97f4a7c15)
+	}
+
+	return []byte(b.String())
+}
+
+// listedBlocks returns the blocks with lists of words that the parts
+// written since the index opened held, all tiers together.
+func listedBlocks(t *testing.T, db *DB, index string) (listed, blocks int64) {
+	t.Helper()
+	st, ok := db.Index(index)
+	if !ok {
+		t.Fatalf("no index %s", index)
+	}
+	for _, w := range st.Writes {
+		listed, blocks = listed+w.Indexed, blocks+w.Blocks
+	}
+
+	return listed, blocks
+}
+
+func TestWordIndexIsASettingOfAnIndex(t *testing.T) {
+	dir := t.TempDir()
+	db, err := Open(testConfig(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	off, on := false, true
+	if got, created, err := db.Create("listed", Settings{}); err != nil || !created || !got.wordIndex() {
+		t.Fatalf("create without the setting: %+v, created %v, %v", got, created, err)
+	}
+	if got, created, err := db.Create("plain", Settings{WordIndex: &off}); err != nil || !created || got.wordIndex() {
+		t.Fatalf("create without lists of words: %+v, created %v, %v", got, created, err)
+	}
+	for index, same := range map[string]*bool{"listed": &on, "plain": &off} {
+		if _, created, err := db.Create(index, Settings{WordIndex: same}); err != nil || created {
+			t.Fatalf("create %s again with its setting: created %v, %v", index, created, err)
+		}
+	}
+	for index, other := range map[string]*bool{"listed": &off, "plain": &on} {
+		if _, _, err := db.Create(index, Settings{WordIndex: other}); !errors.Is(err, ErrSettingsConflict) || !strings.Contains(err.Error(), "word_index") {
+			t.Fatalf("create %s with the other setting: %v", index, err)
+		}
+	}
+
+	// The same events in both, in two flushed runs that a compaction
+	// merges: the merge lists the words of listed alone, and both answer
+	// alike.
+	for run := range 2 {
+		for _, index := range []string{"listed", "plain"} {
+			if _, err := appendTo(db, index, wordLines(run*20000, 20000)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := db.Sync(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, index := range []string{"listed", "plain"} {
+		if _, _, err := db.Compact(index); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if listed, blocks := listedBlocks(t, db, "listed"); listed == 0 {
+		t.Fatalf("listed lists the words of none of its %d blocks written", blocks)
+	}
+	if listed, blocks := listedBlocks(t, db, "plain"); listed != 0 || blocks == 0 {
+		t.Fatalf("plain lists the words of %d of its %d blocks written", listed, blocks)
+	}
+	for _, q := range []string{
+		`where match(msg, 'error') | stats count() as n`,
+		`where match(msg, 'timeout payment', operator='AND') | stats count() as n by host | sort host`,
+		`where match(msg, 'refused') | sort - _time | head 3 | fields msg`,
+	} {
+		if a, b := ask(t, db, "source=listed | "+q), ask(t, db, "source=plain | "+q); a != b || a == "" {
+			t.Errorf("%s\n listed %s\n plain  %s", q, a, b)
+		}
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(filepath.Join(dir, "plain", settingsName)); err != nil || !strings.Contains(string(data), `"word_index": false`) {
+		t.Fatalf("the settings file of plain: %s, %v", data, err)
+	}
+
+	// A configuration that gives new indexes no lists leaves those that
+	// exist as they were made; an index whose settings file predates the
+	// setting has lists.
+	if err := os.Mkdir(filepath.Join(dir, "old"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	file := `{"sort_key": ["host"], "time_fields": ["ts"], "partition": "1h0m0s"}`
+	if err := os.WriteFile(filepath.Join(dir, "old", settingsName), []byte(file), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg := testConfig(dir)
+	cfg.Store.Part.NoWordIndex = true
+	if db, err = Open(cfg); err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := appendTo(db, "fresh", wordLines(0, 10)); err != nil {
+		t.Fatal(err)
+	}
+	for index, want := range map[string]bool{"listed": true, "plain": false, "old": true, "fresh": false} {
+		if st, ok := db.Index(index); !ok || st.Settings.WordIndex == nil || *st.Settings.WordIndex != want {
+			t.Fatalf("%s reopened: %+v, %v, want word_index %v", index, st.Settings, ok, want)
+		}
 	}
 }

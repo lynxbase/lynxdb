@@ -20,6 +20,7 @@ type indexSettingsRequest struct {
 	TimeFields     []string `json:"time_fields"`
 	Partition      *string  `json:"partition"`
 	PartDictionary *bool    `json:"part_dictionary"`
+	WordIndex      *bool    `json:"word_index"`
 }
 
 // handleCreateIndex creates an index with the settings of the body, or
@@ -41,7 +42,8 @@ func (s *Server) handleCreateIndex(w http.ResponseWriter, r *http.Request) {
 
 		return
 	}
-	want := columnar.Settings{SortKey: req.SortKey, TimeFields: req.TimeFields, PartDictionary: req.PartDictionary}
+	want := columnar.Settings{SortKey: req.SortKey, TimeFields: req.TimeFields, PartDictionary: req.PartDictionary,
+		WordIndex: req.WordIndex}
 	if req.Partition != nil {
 		span, err := config.ParseDuration(*req.Partition)
 		if err != nil || span <= 0 {

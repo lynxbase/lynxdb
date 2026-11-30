@@ -23,6 +23,7 @@ func indexEntry(ix columnar.IndexStats) map[string]interface{} {
 		"time_fields":     ix.Settings.TimeFields,
 		"partition":       config.Duration(ix.Settings.Partition).String(),
 		"part_dictionary": ix.Settings.PartDictionary,
+		"word_index":      ix.Settings.WordIndex,
 	}
 	if ix.Rows > 0 {
 		entry["first_event"] = ix.First.Format(time.RFC3339Nano)

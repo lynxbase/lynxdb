@@ -200,6 +200,17 @@ var envBindings = []envBinding{
 			return nil
 		},
 		func(c *Config) string { return strconv.FormatBool(c.Storage.PartDictionary) }},
+	{LYNXDB_STORAGE_WORD_INDEX, "storage.word_index",
+		func(c *Config, v string) error {
+			b, err := strconv.ParseBool(v)
+			if err != nil {
+				return err
+			}
+			c.Storage.WordIndex = &b
+
+			return nil
+		},
+		func(c *Config) string { return strconv.FormatBool(c.Storage.WordIndexOn()) }},
 
 	// Query
 	{LYNXDB_QUERY_SYNC_TIMEOUT, "query.sync_timeout",
