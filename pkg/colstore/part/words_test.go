@@ -174,6 +174,9 @@ func TestWriterTellsTheWordsOfOneHashApart(t *testing.T) {
 		{"abcdefgh abcdefgx", true}, {"abcdefghij ABCDEFGHIJ", false}, {"abcdefghij abcdefghik", true},
 		{"abcdefghi abcdefgh", true}, {"İx İx", false}, {"İx ix", true}, {"Kx KX", false}, {"ẞig ßIG", false},
 		{"σας ΣΑΣ", true}, {"ΣΑΣ σασ", false}, {"x" + strings.Repeat("y", maxWordBytes) + " z", true},
+		{"abcdefghij abcdefghij", false}, {"abcdefghij abcdefghij ABCDEFGHIJ", false},
+		{"abcdefghij abcdefghij abcdefghik", true}, {"abcdefghi ABCDEFGHI", false},
+		{"σύστημαΑΒΓ σύστημαΑΒΓ ΣΎΣΤΗΜΑαβγ", false}, {"σύστημαΑΒΓ σύστημαΑΒΔ", true},
 	} {
 		w := NewWriter(new(bytes.Buffer), Options{})
 		w.ix.collecting = true
