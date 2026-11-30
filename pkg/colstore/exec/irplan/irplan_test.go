@@ -120,6 +120,22 @@ func TestQueries(t *testing.T) {
 		{"search phrase", `source=logs "disk full" | stats count()`, "1"},
 		{"search prefix", `source=logs fail* | stats count()`, "1"},
 		{"field terms", `source=logs level=info NOT host=b | stats count()`, "2"},
+		{"query of words", `source=logs | where query_string(['msg'], 'disk AND (full OR failure)') | stats count()`, "2"},
+		{"query of patterns", `source=logs | where query_string(['msg'], 'd?sk -/fail.*/ OR *erved') | stats count()`, "3"},
+		{"query of fields", `source=logs | where query_string(['msg'], 'level:error AND status:[500 TO 502] OR host:b') | stats count()`, "1"},
+		{"query of a number", `source=logs | where query_string(['msg'], 'status:404 OR dur:0.5') | stats count()`, "2"},
+		{"query not of a number", `source=logs | where query_string(['msg'], 'NOT status:200') | stats count()`, "3"},
+		{"query of a number in a text", `source=logs | where query_string(['msg'], 'msg:200 OR host:1') | stats count()`, "0"},
+		{"query of numbers", `source=logs | where query_string(['msg'], 'status:(500 503) AND dur:2.5') | stats count()`, "1"},
+		{"query near a word", `source=logs | where query_string(['msg'], 'reqest~1 OR nod~') | stats count()`, "4"},
+		{"query of every field", `source=logs | where query_string('failure OR warn') | stats count()`, "2"},
+		{"query not matched", `source=logs | where not query_string(['msg'], 'disk OR request') | stats count()`, "1"},
+		{"simple query", `source=logs | where simple_query_string(['msg', 'level'], 'disk +err* | "not found"') | stats count()`, "3"},
+		{"several fields", `source=logs | where multi_match(['msg', 'level'], 'failure info') | stats count()`, "3"},
+		{"words of each field", `source=logs | where multi_match(['msg', 'level'], 'disk error', operator='and', type='cross_fields') | stats count()`, "2"},
+		{"some of the words", `source=logs | where match(msg, 'disk full node failure', minimum_should_match=3) | stats count()`, "1"},
+		{"not some of the words", `source=logs | where not match(msg, 'disk full node failure', minimum_should_match=2) | stats count()`, "3"},
+		{"words and a prefix", `source=logs | where match_bool_prefix(msg, 'request ser', operator='and') | stats count()`, "2"},
 		{"a term that is not there", `source=logs NOT nope=1 | stats count()`, "5"},
 		{"where", `source=logs | where status >= 500 and not like(msg, '%node%') | stats count()`, "1"},
 		{"like at the start", `source=logs | where like(msg, 'disk%') | stats count()`, "2"},
@@ -386,6 +402,51 @@ func TestLambdas(t *testing.T) {
 	}
 }
 
+// TestNumbersHeldAsText requires that a comparison of a field with a number
+// passes the rows that hold the number as text, as the IR reads it, and
+// leaves out the rows whose text is no number.
+func TestNumbersHeldAsText(t *testing.T) {
+	batch := shred.NewBatch(shred.Options{})
+	for i, doc := range []string{`{"code":200}`, `{"code":"200"}`, `{"code":"abc"}`, `{"code":404.5}`, `{"code":"404.5"}`, `{"other":1}`, `{"code":true}`} {
+		if err := batch.AddJSON([]byte(doc), int64(i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var buf bytes.Buffer
+	w := part.NewWriter(&buf, part.Options{})
+	if err := w.WriteBatch(batch); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	p, err := part.Open(buf.Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tbl := colstore.NewTable()
+	if err := tbl.Apply([]*colstore.Handle{colstore.NewHandle(p, nil)}, nil); err != nil {
+		t.Fatal(err)
+	}
+	defer tbl.Close()
+	snap := tbl.Snapshot()
+	defer snap.Release()
+	for text, want := range map[string]string{
+		`source=t | where code = 200 | stats count()`:                 "2",
+		`source=t | where code != 200 | stats count()`:                "2",
+		`source=t | where code > 300 | stats count()`:                 "2",
+		`source=t | where 300 > code | stats count()`:                 "2",
+		`source=t | where not code >= 404.5 | stats count()`:          "2",
+		`source=t | where code = 200 or code = 404.5 | stats count()`: "4",
+		`source=t | where code = 'abc' | stats count()`:               "1",
+		`source=t | stats count() as n by code | where n > 5`:         "",
+	} {
+		if got := answer(t, snap, text); got != want {
+			t.Errorf("%s: %s, want %s", text, got, want)
+		}
+	}
+}
+
 // values is a row of a few named values.
 type values map[string]exec.Value
 
@@ -395,54 +456,6 @@ func (v values) Values(fn func(exec.Value) bool) {
 	for _, x := range v {
 		if !fn(x) {
 			return
-		}
-	}
-}
-
-// A test of a field for a number is true for that number, whole or not,
-// false for another number, and unknown for anything else, also for a
-// string that holds the number.
-func TestNumberEqualsReadsNumbersAlone(t *testing.T) {
-	text := func(s string) exec.Value { return exec.Value{Kind: vec.KindString, Bytes: []byte(s)} }
-	rows := []struct {
-		row  values
-		want string
-	}{
-		{values{"v": {Kind: vec.KindInt, Int: 500}}, "true"},
-		{values{"v": {Kind: vec.KindFloat, Float: 500}}, "true"},
-		{values{"v": {Kind: vec.KindInt, Int: 404}}, "false"},
-		{values{"v": {Kind: vec.KindFloat, Float: 500.5}}, "false"},
-		{values{"v": text("500")}, "null"},
-		{values{"v": text("error 500")}, "null"},
-		{values{"v": {Kind: vec.KindBool, Bool: true}}, "null"},
-		{values{}, "null"},
-	}
-	call := &ir.Call{Func: ir.MustFunc("number_equals"), Args: []ir.Expr{ir.Field("v"), ir.IntLit(500)}, T: ir.Bool}
-	value, err := Expr(call, Options{Now: testNow})
-	if err != nil {
-		t.Fatal(err)
-	}
-	keep, err := Cond(call, Options{Now: testNow})
-	if err != nil {
-		t.Fatal(err)
-	}
-	drop, err := Cond(&ir.Unary{Op: ir.OpNot, X: call, T: ir.Bool}, Options{Now: testNow})
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, c := range rows {
-		got := "null"
-		if v := exec.NewRowExpr(value).Value(c.row); v.Kind == vec.KindBool {
-			got = fmt.Sprint(v.Bool)
-		}
-		if got != c.want {
-			t.Errorf("%v: %s, want %s", c.row, got, c.want)
-		}
-		if got := exec.NewRowExpr(keep).True(c.row); got != (c.want == "true") {
-			t.Errorf("%v as a filter: %v", c.row, got)
-		}
-		if got := exec.NewRowExpr(drop).True(c.row); got != (c.want == "false") {
-			t.Errorf("not %v as a filter: %v", c.row, got)
 		}
 	}
 }
@@ -517,47 +530,50 @@ func TestAtLeastCountsTheConditionsThatAreKnown(t *testing.T) {
 	}
 }
 
-// TestNumbersHeldAsText requires that a comparison of a field with a number
-// passes the rows that hold the number as text, as the IR reads it, and
-// leaves out the rows whose text is no number.
-func TestNumbersHeldAsText(t *testing.T) {
-	batch := shred.NewBatch(shred.Options{})
-	for i, doc := range []string{`{"code":200}`, `{"code":"200"}`, `{"code":"abc"}`, `{"code":404.5}`, `{"code":"404.5"}`, `{"other":1}`, `{"code":true}`} {
-		if err := batch.AddJSON([]byte(doc), int64(i)); err != nil {
-			t.Fatal(err)
-		}
+// A test of a field for a number is true for that number, whole or not,
+// false for another number, and unknown for anything else, also for a
+// string that holds the number.
+func TestNumberEqualsReadsNumbersAlone(t *testing.T) {
+	text := func(s string) exec.Value { return exec.Value{Kind: vec.KindString, Bytes: []byte(s)} }
+	rows := []struct {
+		row  values
+		want string
+	}{
+		{values{"v": {Kind: vec.KindInt, Int: 500}}, "true"},
+		{values{"v": {Kind: vec.KindFloat, Float: 500}}, "true"},
+		{values{"v": {Kind: vec.KindInt, Int: 404}}, "false"},
+		{values{"v": {Kind: vec.KindFloat, Float: 500.5}}, "false"},
+		{values{"v": text("500")}, "null"},
+		{values{"v": text("error 500")}, "null"},
+		{values{"v": {Kind: vec.KindBool, Bool: true}}, "null"},
+		{values{}, "null"},
 	}
-	var buf bytes.Buffer
-	w := part.NewWriter(&buf, part.Options{})
-	if err := w.WriteBatch(batch); err != nil {
-		t.Fatal(err)
-	}
-	if err := w.Close(); err != nil {
-		t.Fatal(err)
-	}
-	p, err := part.Open(buf.Bytes())
+	call := &ir.Call{Func: ir.MustFunc("number_equals"), Args: []ir.Expr{ir.Field("v"), ir.IntLit(500)}, T: ir.Bool}
+	value, err := Expr(call, Options{Now: testNow})
 	if err != nil {
 		t.Fatal(err)
 	}
-	tbl := colstore.NewTable()
-	if err := tbl.Apply([]*colstore.Handle{colstore.NewHandle(p, nil)}, nil); err != nil {
+	keep, err := Cond(call, Options{Now: testNow})
+	if err != nil {
 		t.Fatal(err)
 	}
-	defer tbl.Close()
-	snap := tbl.Snapshot()
-	defer snap.Release()
-	for text, want := range map[string]string{
-		`source=t | where code = 200 | stats count()`:                 "2",
-		`source=t | where code != 200 | stats count()`:                "2",
-		`source=t | where code > 300 | stats count()`:                 "2",
-		`source=t | where 300 > code | stats count()`:                 "2",
-		`source=t | where not code >= 404.5 | stats count()`:          "2",
-		`source=t | where code = 200 or code = 404.5 | stats count()`: "4",
-		`source=t | where code = 'abc' | stats count()`:               "1",
-		`source=t | stats count() as n by code | where n > 5`:         "",
-	} {
-		if got := answer(t, snap, text); got != want {
-			t.Errorf("%s: %s, want %s", text, got, want)
+	drop, err := Cond(&ir.Unary{Op: ir.OpNot, X: call, T: ir.Bool}, Options{Now: testNow})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range rows {
+		got := "null"
+		if v := exec.NewRowExpr(value).Value(c.row); v.Kind == vec.KindBool {
+			got = fmt.Sprint(v.Bool)
+		}
+		if got != c.want {
+			t.Errorf("%v: %s, want %s", c.row, got, c.want)
+		}
+		if got := exec.NewRowExpr(keep).True(c.row); got != (c.want == "true") {
+			t.Errorf("%v as a filter: %v", c.row, got)
+		}
+		if got := exec.NewRowExpr(drop).True(c.row); got != (c.want == "false") {
+			t.Errorf("not %v as a filter: %v", c.row, got)
 		}
 	}
 }

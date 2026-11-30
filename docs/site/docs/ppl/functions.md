@@ -108,7 +108,7 @@ Every PPL scalar function name. A name maps onto an IR registry function, is low
 | `makedate` | datetime | full | The date for a year and day of year. |
 | `maketime` | datetime | full | A time of day from its parts. |
 | `match` |  | full | lowered to SEARCH_WORD |
-| `match_bool_prefix` |  | unsupported | LynxDB has no relevance scoring; use match, match_phrase or match_phrase_prefix on one field, the search command, or where with like or regexp_match |
+| `match_bool_prefix` |  | full | lowered to SEARCH_WORD and SEARCH_PREFIX |
 | `match_phrase` |  | full | lowered to SEARCH_PHRASE |
 | `match_phrase_prefix` |  | full | lowered to SEARCH_PHRASE_PREFIX |
 | `max` | math | full | Largest argument; NULL arguments are ignored. |
@@ -123,7 +123,7 @@ Every PPL scalar function name. A name maps onto an IR registry function, is low
 | `month` | datetime | full | Month (1-12) of t. |
 | `month_of_year` | datetime | full | Month (1-12) of t. |
 | `monthname` | datetime | full | English name of t's month. |
-| `multi_match` |  | unsupported | LynxDB has no relevance scoring; use match, match_phrase or match_phrase_prefix on one field, the search command, or where with like or regexp_match |
+| `multi_match` |  | full | lowered to Search predicates on each field |
 | `multiply` |  | full | lowered to arithmetic operator * |
 | `mvappend` | collection | full | Array of the arguments with array arguments flattened one level; NULL arguments are skipped. |
 | `mvdedup` | collection | full | a with later duplicates removed. |
@@ -141,7 +141,7 @@ Every PPL scalar function name. A name maps onto an IR registry function, is low
 | `pow` | math | full | x raised to the power y. |
 | `power` | math | full | x raised to the power y. |
 | `quarter` | datetime | full | Quarter (1-4) of t. |
-| `query_string` |  | unsupported | LynxDB has no relevance scoring; use match, match_phrase or match_phrase_prefix on one field, the search command, or where with like or regexp_match |
+| `query_string` |  | full | lowered to Search predicates and comparisons |
 | `radians` | math | full | Trigonometric or angle-conversion function radians in radians; NULL outside its domain. |
 | `rand` | math | full | Uniform random float in [0, 1); with a seed the sequence is reproducible within one query. |
 | `reduce` | collection | full | Left fold of the elements starting at init, finished by the optional one-parameter lambda. |
@@ -160,7 +160,7 @@ Every PPL scalar function name. A name maps onto an IR registry function, is low
 | `sha2` | cryptographic | full | Hex SHA-2 digest of s with 224, 256, 384 or 512 bits. |
 | `sign` | math | full | -1, 0 or 1 according to the sign of x. |
 | `signum` | math | full | -1, 0 or 1 according to the sign of x. |
-| `simple_query_string` |  | unsupported | LynxDB has no relevance scoring; use match, match_phrase or match_phrase_prefix on one field, the search command, or where with like or regexp_match |
+| `simple_query_string` |  | full | lowered to Search predicates |
 | `sin` | math | full | Trigonometric or angle-conversion function sin in radians; NULL outside its domain. |
 | `sinh` | math | full | Trigonometric or angle-conversion function sinh in radians; NULL outside its domain. |
 | `split` | collection | full | s split at every occurrence of sep; the empty separator splits into characters. |

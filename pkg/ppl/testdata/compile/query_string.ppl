@@ -1,0 +1,1 @@
+source=otel_logs | where query_string(['Body'], 'c?che OR *tion') and query_string(['Body'], '"failed order"~2 AND NOT cache') and query_string(['Body', 'LogAttributes.details'], 'payment failed', default_operator='AND') and query_string(['Body^2', 'Title'], 'payment AND failed') and query_string(['Body'], 'web-01 "expected 200 got 500"', phrase_slop=1, boost=2.0)

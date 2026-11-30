@@ -84,22 +84,44 @@ and `source=main host="web-01"` read the same blocks.
 
 ## Searching one field
 
-The relevance functions search the tokens of one column, case-insensitively,
+The relevance functions search the tokens of columns, case-insensitively,
 with the same tokens as the search command. LynxDB computes no relevance
 scores, so they are plain filters.
 
 | Function | LynxDB semantics |
 | --- | --- |
 | `match(f, 'a b')` | the column contains the token `a` or the token `b`; with `operator='AND'`, both |
+| `match(f, 'a b c d', minimum_should_match=2)` | the column contains at least two of the four tokens |
+| `match(f, 'conection', fuzziness=1)` | a token of the column is within one edit of `conection` |
 | `match_phrase(f, 'a b')` | the column holds the token `a` with the token `b` right after it, whatever separates them |
 | `match_phrase(f, 'a b', slop=2)` | the tokens are within two moves of that order |
 | `match_phrase_prefix(f, 'cry')` | a token of the column starts with `cry` |
 | `match_phrase_prefix(f, 'a b')` | the column holds the token `a` with a token that starts with `b` right after it |
+| `match_bool_prefix(f, 'a b cr')` | the column contains the token `a`, the token `b` or a token that starts with `cr`; with `operator='AND'`, all three |
 
 `match` joins several tokens with OR by default, as OpenSearch does.
 `boost` is accepted and ignored. `zero_terms_query` (`none` or `all`)
 decides the result when the text has no tokens; the default `none` matches
 nothing.
+
+`minimum_should_match` requires a number of the tokens of `match` and
+`match_bool_prefix`, in the forms OpenSearch gives it: a count (`2`), a
+count to leave out (`-1`), a share (`75%`, rounded down), a share to leave
+out (`-25%`), and conditions such as `3<90%`, which requires every token of
+a text of up to three and 90% of a longer one. A result above the number of
+tokens requires them all, and one below 1 requires one. With
+`operator='AND'` every token is required and the option changes nothing.
+
+`fuzziness` lets a token differ from a word of `match`, `match_bool_prefix`
+and `multi_match` by a number of edits: `0`, `1`, `2`, or `AUTO`, which
+allows none for a word of one or two characters, one for a word of three
+to five and two for a longer one; `AUTO:low,high` sets other lengths. An
+edit puts in, takes out or replaces one character, or exchanges two
+characters next to each other; `fuzzy_transpositions=false` counts such an
+exchange as two edits. `prefix_length=N` requires the first N characters as
+they are written. The last word of `match_bool_prefix`, a prefix, takes no
+edits. LynxDB matches every token within the distance, where OpenSearch
+stops at the 50 most frequent ones (`max_expansions`).
 
 `match_phrase` and `match_phrase_prefix` take `slop`, the number of
 position moves that the tokens may be away from the order of the phrase,
@@ -112,14 +134,170 @@ of the phrase takes a token of its own in the text, so a phrase that holds
 ```
 source=otel_logs | where match_phrase(Body, 'post to email service expected 200 got 500') | stats count()
 source=otel_logs | where match_phrase(Body, 'failed order', slop=2) | stats count()
+source=otel_logs | where match(Body, 'error failed charge cache', minimum_should_match=2) | stats count()
+source=otel_logs | where match(Body, 'conection', fuzziness='AUTO') | stats count() by ServiceName
 search source=otel_logs "failed to place order" | stats count() by ServiceName
 ```
 
-Other options, such as `fuzziness`, `analyzer` or `max_expansions`, fail
-with `UNSUPPORTED_FEATURE`. `multi_match`, `simple_query_string`, `query_string`
-and `match_bool_prefix` fail with `UNSUPPORTED_FUNCTION`. A field search
-lets the scan leave out the blocks whose token filter for that field rules
-its tokens out.
+A function of one field gives NULL where the field holds no text, so
+`where not match(f, 'a')` keeps the events whose `f` holds text without
+the token, and not those without `f`.
+
+## Searching several fields
+
+`multi_match`, `query_string` and `simple_query_string` take a list of
+fields and a text: `query_string(['Body', 'LogAttributes.details'],
+'charg* AND card')`. Without the list, or with `['*']`, they search every
+field of the event, as a free-text term of the search command does. A boost
+after a field name (`'Body^2'`) is accepted and ignored. A pattern of field
+names other than `*` (`'Log*'`) fails with `UNSUPPORTED_FEATURE`.
+
+They give TRUE or FALSE, never NULL: an event matches the query or does
+not, so `where not query_string(['f'], 'a')` also keeps the events without
+`f`.
+
+### multi_match
+
+`multi_match(['f1', 'f2'], 'a b')` is `match` over several fields. `type`
+says how:
+
+| `type` | Matches when |
+| --- | --- |
+| `best_fields` (default), `most_fields` | one field matches as `match(f, 'a b')` does, with the `operator`, `minimum_should_match` and `fuzziness` given |
+| `cross_fields` | each token is in one of the fields, the tokens joined by `operator` or `minimum_should_match`; with `operator='AND'`, `a` in `f1` and `b` in `f2` match |
+| `phrase` | one field matches `match_phrase(f, 'a b')`, with `slop` |
+| `phrase_prefix` | one field matches `match_phrase_prefix(f, 'a b')`, with `slop` |
+| `bool_prefix` | one field matches `match_bool_prefix(f, 'a b')` |
+
+### query_string
+
+`query_string` reads the query syntax of OpenSearch and Lucene:
+
+| Query | Matches |
+| --- | --- |
+| `error` | a field holds the token `error` |
+| `failed order` | either token; both with `default_operator='AND'` |
+| `"failed order"`, `"failed order"~2` | the phrase, as `match_phrase` matches it, here with a slop of 2; `phrase_slop` sets the slop of the phrases without one |
+| `charg*`, `c?che`, `*tion`, `*nnec*` | a token that the pattern matches from its start to its end: `*` is any run of characters, `?` is one |
+| `/c.che/`, `/conn(ect\|ection)s?/` | a token that the regular expression matches from its start to its end |
+| `conection~1`, `conection~` | a token within one edit of the word; without a number, within the `fuzziness` option, `AUTO` by default |
+| `level:error`, `ServiceName:(cart OR checkout)` | the named field holds the token, whatever fields the function lists |
+| `status:500`, `ok:true` | the field holds the token, or the number or boolean as its value |
+| `status:[400 TO 499]`, `dur:{0.5 TO *}`, `status:>=500` | the value of the field is in the range: `[` `]` include a bound, `{` `}` exclude it, `*` leaves it open |
+| `_exists_:TraceId`, `TraceId:*` | the field holds a value |
+| `a AND b`, `a OR b`, `NOT a`, `+a`, `-a`, `( )` | both, either, not; `+` requires a clause and `-` forbids it; `&&`, `\|\|` and `!` are the same operators |
+| `a^2` | a boost, accepted and ignored |
+
+The operators have no precedence, as in OpenSearch. `AND` makes the
+clauses on both its sides required, `OR` leaves them optional, and
+optional clauses do not count once a clause is required: `a AND b OR c`
+matches `a AND b`, and `a OR b AND c` matches `b AND c`. Use parentheses
+when a query mixes operators: `(a AND b) OR c`.
+
+A term that splits into several tokens, such as `web-01`, is its tokens
+joined by the default operator, as in `match`: `host:web-01` matches every
+host with the token `web`. Quote it, `host:"web-01"`, for the tokens in
+their order.
+
+With several fields, terms that only white space separates are searched
+in each field on its own: `query_string(['a', 'b'], 'x y',
+default_operator='AND')` matches when one of the fields holds both tokens.
+An operator between them, `x AND y`, or `type='cross_fields'`, lets each
+token be in any of the fields. `type` also takes `phrase`,
+`phrase_prefix` and `bool_prefix`, which read every run of unquoted terms
+as `multi_match` does.
+
+`minimum_should_match` counts the optional clauses of the query itself,
+not those inside parentheses: `'this that thud'` with
+`minimum_should_match=2` requires two of the three tokens. With several
+fields and no operator the three terms are one clause, as in OpenSearch,
+and the option changes nothing unless `type='cross_fields'`.
+
+A number in a range compares as a number, and a string that holds a
+number compares as that number. Any other bound compares as text, and on
+a field of event times as a time (`_time:[2025-09-23 TO 2025-09-24}`). A
+range needs a field: either one named in the query or the fields of the
+list.
+
+Wildcards, regular expressions and words with a tilde match one token,
+in any letter case. A regular expression uses the syntax of Lucene, which
+OpenSearch documents: `.`, `?`, `+`, `*`, `{2,5}`, `|`, `( )`, `[a-c]`,
+`[^a-c]`, `"text"`, `@` for any string, `\d`, `\w` and `\s`. It has no
+anchors: `^` and `$` are text. The complement `~`, the intersection `&`
+and the interval `<1-100>` fail with a message that names them.
+
+These characters are operators and need a backslash before them where
+they are text: `+ - ! ( ) { } [ ] ^ " ~ * ? : \ /`. A path is the common
+case: `url:\/api\/v1`. `escape=true` reads the whole query as text with
+`AND`, `OR` and `NOT` between its terms. Inside a PPL string, write `\\`
+for a backslash before a quote or another backslash.
+
+```
+source=otel_logs | where query_string(['Body'], 'c?che OR *tion') | stats count()
+source=otel_logs | where query_string(['Body'], '"failed order"~2 AND NOT cache') | stats count()
+source=otel_logs | where query_string(['Body'], 'charg* AND SeverityNumber:[9 TO 12] AND ServiceName:(payment OR checkout)') | head 20
+source=otel_logs | where query_string('conection~1 refused') | stats count() by ServiceName
+```
+
+A query that does not follow the syntax fails with `SEMANTIC_ERROR` and
+the character it stops at.
+
+### simple_query_string
+
+`simple_query_string` reads a smaller syntax that has no errors: what is
+not an operator is text.
+
+| Query | Matches |
+| --- | --- |
+| `a b` | either token; both with `default_operator='AND'` |
+| `a + b`, `a \| b` | both; either |
+| `-a` | not `a`; under the default operator of OR, `a -b` matches `a` or anything without `b` |
+| `"a b"`, `"a b"~2` | the phrase; with a slop of 2 |
+| `cha*` | a token that starts with `cha`; a star elsewhere is text |
+| `conection~1` | a token within one edit; a tilde without a number allows two |
+| `( )` | grouping |
+
+Operators of one kind join their clauses, and another operator takes
+what stands before it as one clause: `a b | c` under
+`default_operator='AND'` is `(a AND b) OR c`. `flags` names the operators
+to read, joined by `|`: `ALL`, `NONE`, `AND`, `OR`, `NOT`, `PREFIX`,
+`PHRASE`, `PRECEDENCE`, `ESCAPE`, `WHITESPACE`, `FUZZY`, `NEAR` (`SLOP`).
+The characters of an operator that is left out are text.
+`minimum_should_match` counts the optional clauses of the query itself.
+
+```
+source=otel_logs | where simple_query_string(['Body', 'LogAttributes.details'], 'charg* +card') | head 20
+```
+
+### Options
+
+| Option | Functions | Effect |
+| --- | --- | --- |
+| `operator`, `default_operator` | all but the phrase functions | `OR` (default) or `AND` between tokens and between clauses |
+| `minimum_should_match` | `match`, `match_bool_prefix`, `multi_match`, `query_string`, `simple_query_string` | how many optional tokens or clauses are required |
+| `slop`, `phrase_slop` | `match_phrase`, `match_phrase_prefix`, `multi_match`; `query_string` | moves allowed in a phrase |
+| `fuzziness` | `match`, `match_bool_prefix`, `multi_match`, `query_string` | edits allowed in a word; in `query_string`, in the words that end in `~` |
+| `prefix_length`, `fuzzy_prefix_length` | with `fuzziness`; `query_string`, `simple_query_string` | leading characters that take no edit |
+| `fuzzy_transpositions` | with `fuzziness`; `query_string`, `simple_query_string` | `false` counts an exchange of two neighbours as two edits |
+| `zero_terms_query` | `match`, the phrase functions, `multi_match` | `all` matches every event for a text without tokens |
+| `type` | `multi_match`, `query_string` | how several fields are searched |
+| `allow_leading_wildcard` | `query_string` | `false` refuses a pattern that starts with `*` or `?` |
+| `escape` | `query_string` | `true` reads the operators of the query as text |
+| `flags` | `simple_query_string` | the operators to read |
+
+`boost`, `tie_breaker`, `lenient`, `auto_generate_synonyms_phrase_query`,
+`enable_position_increments`, `max_determinized_states`,
+`analyze_wildcard`, `rewrite` and `fuzzy_rewrite` are accepted where
+OpenSearch takes them and change nothing: they order results or shape a
+query for an index of scores. A `rewrite` of `top_terms_N`, which keeps
+some of the matching words, fails. `analyzer`, `quote_analyzer`,
+`quote_field_suffix`, `max_expansions`, `fuzzy_max_expansions`,
+`cutoff_frequency` and `time_zone` fail with `UNSUPPORTED_FEATURE`, as
+does an option on a function that OpenSearch does not give it.
+
+A search of named fields lets the scan leave out the blocks whose token
+filters rule its words out. A wildcard, a regular expression and a word
+with edits name no whole word, and read every block in the time range.
 
 ## How search terms narrow a scan
 

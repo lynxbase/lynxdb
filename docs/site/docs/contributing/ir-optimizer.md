@@ -45,7 +45,7 @@ A conjunct is indexable when it is one of:
 
 - a free-text search other than regex and substring searches
   (`SEARCH_WORD`, `SEARCH_PHRASE`, `SEARCH_PHRASE_PREFIX`, `SEARCH_PREFIX`,
-  `SEARCH_GLOB` on `_raw`);
+  `SEARCH_GLOB`, `SEARCH_TOKEN_REGEX`, `SEARCH_FUZZY` on `_raw`);
 - a column equal to a string literal (`host = "web-01"`);
 - a disjunction of free-text words (`SEARCH_WORD(_raw, "a") OR
   SEARCH_WORD(_raw, "b")`).

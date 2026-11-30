@@ -225,8 +225,6 @@ func init() {
 		return x.checkedCall(n, "transform", []ir.Expr{arr, &ir.Lambda{Params: []*ir.LambdaParam{param}, Body: body}})
 	})
 
-	unsupportedFunc("LynxDB has no relevance scoring; use match, match_phrase or match_phrase_prefix on one field, the search command, or where with like or regexp_match",
-		"match_bool_prefix", "simple_query_string", "multi_match", "query_string")
 	unsupportedFunc("LynxDB has no GeoIP database", "geoip")
 }
 
