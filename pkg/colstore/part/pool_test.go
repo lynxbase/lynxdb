@@ -159,3 +159,56 @@ func TestPooledWriterBuffersHoldNoBatch(t *testing.T) {
 		}
 	})
 }
+
+// heldMemory returns the bytes of the distinct memory that v reaches.
+func heldMemory(v reflect.Value) int {
+	var spans []memSpan
+	reachedMemory(v, "", map[uintptr]bool{}, func(s memSpan) { spans = append(spans, s) })
+	sort.Slice(spans, func(i, j int) bool { return spans[i].addr < spans[j].addr })
+	n, end := 0, uintptr(0)
+	for _, s := range spans {
+		from := max(s.addr, end)
+		if s.end > from {
+			n += int(s.end - from)
+			end = s.end
+		}
+	}
+
+	return n
+}
+
+// The buffers of the indexes of words count what they hold, so that the
+// pool keeps or lets go of a writer by its memory: of a writer that wrote
+// dictionary and flat columns with indexes, made ready for the pool, held
+// is the memory its buffers reach, each byte once.
+func TestIndexBuffersCountWhatTheyHold(t *testing.T) {
+	w := NewWriter(new(bytes.Buffer), Options{})
+	smallPages(w)
+	docs := pagedDocs(2 * 16384)
+	for from := 0; from < len(docs); from += 16384 {
+		batch := shred.NewBatch(shred.Options{})
+		for i, d := range docs[from : from+16384] {
+			if err := batch.AddJSON([]byte(d), int64(1000+from+i)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := w.WriteBatch(batch); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dicts := 0
+	for _, c := range w.ix.cols {
+		if c.dict {
+			dicts++
+		}
+	}
+	if dicts == 0 || dicts == len(w.ix.cols) {
+		t.Fatalf("%d of %d indexed columns are dictionaries", dicts, len(w.ix.cols))
+	}
+	writerPool.Reset(w.writerBuffers)
+	held, reached := w.ix.held(), heldMemory(reflect.ValueOf(&w.ix).Elem())
+	t.Logf("held %d, reached %d", held, reached)
+	if held != reached {
+		t.Fatalf("the index buffers count %d bytes and reach %d", held, reached)
+	}
+}

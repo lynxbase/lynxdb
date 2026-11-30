@@ -173,9 +173,6 @@ func (ix *indexBuffers) held() int {
 		8*cap(ix.wordSet.keys) + cap(ix.words) +
 		int(unsafe.Sizeof(rankKey{}))*cap(ix.rankKeys) +
 		cap(ix.lists) + cap(ix.encoded) + cap(ix.section) + cap(ix.index) + cap(ix.tail) + int(unsafe.Sizeof(indexColumn{}))*cap(ix.cols)
-	for _, c := range ix.cols[:cap(ix.cols)] {
-		n += 4 * cap(c.entryRows)
-	}
 	g := &ix.groups
 	n += 4*(cap(g.valAt)+cap(g.valWords)+cap(g.fill)+cap(g.slots)+cap(g.rep)+cap(g.valGroup)+cap(g.listAt)+cap(g.lists)) +
 		2*(cap(g.forms)+cap(g.sizes)) + cap(g.tail)
