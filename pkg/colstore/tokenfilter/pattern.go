@@ -14,8 +14,11 @@ import (
 
 // Pattern is a byte string searched in text, with its ends optionally
 // required to fall on token boundaries, and with or without regard to
-// letter case, or a regular expression.
+// letter case, or a regular expression, or a phrase of words.
 type Pattern struct {
+	// phrase, when set, decides a match, and the fields below are unused.
+	phrase *phrase
+
 	// re, when set, decides a match; the needle is then a string that
 	// every match holds, or empty when the expression requires none. auto
 	// answers for re faster where it can.
@@ -73,10 +76,25 @@ func (p Pattern) AppendKey(dst []byte) []byte {
 		flags |= 8
 		source = p.re.String()
 	}
+	ph := p.phrase
+	if ph != nil {
+		flags |= 16
+		if ph.prefix {
+			flags |= 32
+		}
+	}
 	dst = binary.AppendUvarint(append(dst, flags), uint64(len(p.needle)))
 	dst = binary.AppendUvarint(append(dst, p.needle...), uint64(len(source)))
+	dst = append(dst, source...)
+	if ph != nil {
+		dst = binary.AppendUvarint(dst, uint64(ph.slop))
+		dst = binary.AppendUvarint(dst, uint64(len(ph.words)))
+		for _, w := range ph.words {
+			dst = append(binary.AppendUvarint(dst, uint64(len(w.text))), w.text...)
+		}
+	}
 
-	return append(dst, source...)
+	return dst
 }
 
 // Number returns the number that a pattern for a whole word of digits
@@ -254,6 +272,9 @@ func (p Pattern) bounded(text []byte, at int) bool {
 
 // Match reports whether text holds the pattern.
 func (p Pattern) Match(text []byte) bool {
+	if p.phrase != nil {
+		return p.phrase.match(text)
+	}
 	if p.re != nil {
 		if len(p.needle) != 0 && p.index(text, 0) < 0 {
 			return false
@@ -290,6 +311,9 @@ func (p Pattern) Match(text []byte) bool {
 // their number.
 func (p Pattern) AppendMatches(dst, offsets []uint32, data []byte) []uint32 {
 	n := len(offsets) - 1
+	if p.phrase != nil {
+		return p.phrase.appendMatches(dst, offsets, data)
+	}
 	if p.re != nil {
 		return p.appendRegexpMatches(dst, offsets, data)
 	}
@@ -362,6 +386,9 @@ func (p Pattern) LongestToken() int {
 // tokens returns the tokens of the needle that every text holding the
 // pattern has.
 func (p Pattern) tokens() [][]byte {
+	if p.phrase != nil {
+		return p.phrase.tokens()
+	}
 	tokens := splitTokens(nil, p.needle)
 	// A token at an end of the needle may be a piece of a longer one.
 	if p.endInToken && !p.wordEnd && len(tokens) > 0 {
