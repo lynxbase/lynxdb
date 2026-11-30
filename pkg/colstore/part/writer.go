@@ -225,10 +225,8 @@ type writerBuffers struct {
 	ints      []int64
 	dictBytes []byte // the integer codec owns e.tmp
 	// valuesPaged and entriesPaged record whether the values of the flat
-	// column and the entries of the dictionary written last went to pages,
-	// and valueCuts and entryCuts their pages.
+	// column and the entries of the dictionary written last went to pages.
 	valuesPaged, entriesPaged bool
-	valueCuts, entryCuts      []int
 	// ix gathers the indexes of the block's large text columns.
 	ix indexBuffers
 	// counted is set when the dictionary last written holds the rows of
@@ -1325,9 +1323,6 @@ func (w *Writer) appendFlat(slot int, c *shred.Column, stride int) {
 	}
 	w.valuesPaged = w.pagesText(c.Kind, len(data))
 	w.appendValues(slot, data, c.Count)
-	if w.valuesPaged {
-		w.valueCuts = pageCuts(w.valueCuts[:0], w.ints, w.pageBytes)
-	}
 }
 
 // pagesText reports whether the text of a column of kind, raw bytes long,
@@ -1523,9 +1518,6 @@ func (w *Writer) encodeDict(c *shred.Column, distinct int) bool {
 		// pages when they are large text.
 		if w.entriesPaged = w.pagesText(c.Kind, len(w.dictBytes)); !coded || w.entriesPaged {
 			out = w.appendText(&w.blobs, w.block, w.dictBytes, w.entriesPaged)
-		}
-		if w.entriesPaged {
-			w.entryCuts = pageCuts(w.entryCuts[:0], w.ints, w.pageBytes)
 		}
 	}
 	w.block = out

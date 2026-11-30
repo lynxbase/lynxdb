@@ -75,8 +75,8 @@ const (
 // indexColumn is a column of the block being written that gets an index.
 type indexColumn struct {
 	// ent numbers its directory entry among the block's; from and to bound
-	// its tokens among the writer's pairs, keysFrom and keysTo its distinct
-	// tokens among keyHashes.
+	// its tokens among the writer's pairs, keysFrom and keysTo the words of
+	// its distinct tokens among reps.
 	ent              int
 	from, to         int
 	keysFrom, keysTo int
@@ -86,8 +86,6 @@ type indexColumn struct {
 	// of each entry of a dictionary.
 	values    int
 	entryRows []uint32
-	// cutsAt bounds the values of its pages among the writer's cuts.
-	cutsFrom, cutsTo int
 }
 
 // indexToken is one word of an indexed column while its index is built.
@@ -118,20 +116,18 @@ type wordRep struct {
 type indexBuffers struct {
 	// pairTokens and pairIDs hold each token of a value of the columns
 	// being collected, by its place among the tokens of its column, with
-	// the number of its value or entry; keyHashes holds the tokens of the
-	// collected columns.
+	// the number of its value or entry.
 	pairTokens, pairIDs []uint32
-	keyHashes           []uint64
 	// wordSet holds the tokens of the column being collected with their
-	// words, reps the word of each of keyHashes, and words their bytes,
-	// from wordsFrom on for that column; spans bounds the tokens of a value.
+	// words, reps the word of each distinct token of the collected columns,
+	// and words their bytes, from wordsFrom on for the column being
+	// collected; spans bounds the tokens of a value.
 	wordSet   wordSet
 	reps      []wordRep
 	words     []byte
 	wordsFrom int
 	spans     []uint32
 	cols      []indexColumn
-	cuts      []int
 	entryRows []uint32
 	tokens    []indexToken
 	order     []int32
@@ -141,10 +137,10 @@ type indexBuffers struct {
 	postings  []uint32
 	rowIDs    []uint32
 	lists     []byte
-	// scales holds, by path, the ratio of the stored bytes of the lists of
-	// its last block to their prices, lists over rows then over groups,
-	// where a budget search of the next block starts.
-	scales [][2]float32
+	// scales holds, by path, the ratio of the stored bytes of the lists over
+	// rows of its last block to their prices, where a budget search of the
+	// next block starts.
+	scales []float32
 	// last, values and rowsOf hold per token of a column the last value
 	// that holds it, the values that do and, for a dictionary, their rows.
 	last, values, rowsOf []uint32
@@ -172,7 +168,7 @@ func (ix *indexBuffers) held() int {
 	n := 4*(cap(ix.pairTokens)+cap(ix.pairIDs)+cap(ix.entryRows)+cap(ix.order)+cap(ix.byWord)+cap(ix.buckets)+
 		cap(ix.postings)+cap(ix.rowIDs)+cap(ix.last)+cap(ix.values)+cap(ix.rowsOf)+cap(ix.rowCounts)+cap(ix.sorted)+
 		cap(ix.spans)) +
-		8*(cap(ix.keyHashes)+cap(ix.cuts)+cap(ix.scales)) + int(unsafe.Sizeof(indexToken{}))*cap(ix.tokens) +
+		4*cap(ix.scales) + int(unsafe.Sizeof(indexToken{}))*cap(ix.tokens) +
 		int(unsafe.Sizeof(wordRep{}))*cap(ix.reps) + int(unsafe.Sizeof(wordSlot{}))*cap(ix.wordSet.slots) +
 		8*cap(ix.wordSet.keys) + cap(ix.words) +
 		int(unsafe.Sizeof(rankKey{}))*cap(ix.rankKeys) +
@@ -262,14 +258,11 @@ func (w *Writer) indexed(c *shred.Column, from, encoded int) {
 		return
 	}
 	col := indexColumn{ent: len(w.ents) - 1, from: from, to: len(ix.pairTokens), col: c, dict: dict, values: c.Count,
-		keysFrom: len(ix.keyHashes)}
-	ix.keyHashes = append(ix.keyHashes, ix.wordSet.keys...)
+		keysFrom: len(ix.reps)}
 	ix.reps = ix.wordSet.appendReps(ix.reps)
-	col.keysTo = len(ix.keyHashes)
-	cuts := w.valueCuts
+	col.keysTo = len(ix.reps)
 	if dict {
 		col.values = len(w.dict.order)
-		cuts = w.entryCuts
 		at := len(ix.entryRows)
 		for range col.values {
 			ix.entryRows = append(ix.entryRows, 0)
@@ -280,9 +273,6 @@ func (w *Writer) indexed(c *shred.Column, from, encoded int) {
 		}
 		col.entryRows = rows
 	}
-	col.cutsFrom = len(ix.cuts)
-	ix.cuts = append(ix.cuts, cuts...)
-	col.cutsTo = len(ix.cuts)
 	ix.cols = append(ix.cols, col)
 }
 
@@ -326,9 +316,9 @@ func (w *Writer) buildIndexes() {
 // resetIndexes empties what the indexes of a block were built from.
 func (w *Writer) resetIndexes() {
 	ix := &w.ix
-	ix.pairTokens, ix.pairIDs, ix.keyHashes = ix.pairTokens[:0], ix.pairIDs[:0], ix.keyHashes[:0]
+	ix.pairTokens, ix.pairIDs = ix.pairTokens[:0], ix.pairIDs[:0]
 	ix.reps, ix.words = ix.reps[:0], ix.words[:0]
-	ix.cols, ix.cuts, ix.entryRows = ix.cols[:0], ix.cuts[:0], ix.entryRows[:0]
+	ix.cols, ix.entryRows = ix.cols[:0], ix.entryRows[:0]
 	ix.collecting, ix.idKind = false, 0
 }
 
@@ -373,15 +363,15 @@ func (w *Writer) columnIndex(c *indexColumn, budget int) []byte {
 	// halves.
 	path := int(w.ents[c.ent].pathID)
 	for len(ix.scales) <= path {
-		ix.scales = append(ix.scales, [2]float32{1, 1})
+		ix.scales = append(ix.scales, 1)
 	}
-	kept, scale := w.searchLists(budget, 0, float64(ix.scales[path][0]), &ix.tail, func(keep int) ([]byte, int, bool) {
-		index, lists, _ := w.encodeIndex(c, ix.order[:keep], universe)
+	kept, scale := w.searchLists(budget, 0, float64(ix.scales[path]), &ix.tail, func(keep int) ([]byte, int, bool) {
+		index, lists := w.encodeIndex(c, ix.order[:keep], universe)
 
 		return index, lists, true
 	})
 	if kept > 0 {
-		ix.scales[path][0] = float32(scale)
+		ix.scales[path] = float32(scale)
 	}
 	out := ix.tail[:0]
 	if kept > 0 {
@@ -400,12 +390,9 @@ func (w *Writer) columnIndex(c *indexColumn, budget int) []byte {
 	}
 	g := &ix.groups
 	g.tail = append(g.tail[:0], index...)
-	more, scale := w.searchLists(budget, kept, float64(lists)/float64(w.priced(kept)), &g.tail, func(keep int) ([]byte, int, bool) {
+	more, _ := w.searchLists(budget, kept, float64(lists)/float64(w.priced(kept)), &g.tail, func(keep int) ([]byte, int, bool) {
 		return w.encodeGroups(c, ix.order[:keep], most)
 	})
-	if more > 0 {
-		ix.scales[path][1] = float32(scale)
-	}
 	if more == 0 {
 		more = kept
 	}
@@ -599,9 +586,9 @@ func (w *Writer) fitting(budget int, scale float64) int {
 // binaryMaxVarint is the head of the lists section at most.
 const binaryMaxVarint = 2 * 10
 
-// encodeIndex returns the index of the words of order and the stored and raw
-// bytes of its lists.
-func (w *Writer) encodeIndex(c *indexColumn, order []int32, universe int) (index []byte, lists, raw int) {
+// encodeIndex returns the index of the words of order and the stored bytes
+// of its lists.
+func (w *Writer) encodeIndex(c *indexColumn, order []int32, universe int) (index []byte, lists int) {
 	ix := &w.ix
 	byWord := w.sortWords(c, order)
 	data := ix.lists[:0]
@@ -617,7 +604,7 @@ func (w *Writer) encodeIndex(c *indexColumn, order []int32, universe int) (index
 	section := w.blobs.appendBlob(ix.section[:0], data, &w.e.zbuf)
 	ix.section = section
 
-	return w.appendWordDirectory(c, section, byWord, nil, nil, universe, 0), len(section), len(data)
+	return w.appendWordDirectory(c, section, byWord, nil, nil, universe, 0), len(section)
 }
 
 // countTokens sets ix.tokens to the distinct tokens of column c, each with
@@ -625,13 +612,13 @@ func (w *Writer) encodeIndex(c *indexColumn, order []int32, universe int) (index
 func (w *Writer) countTokens(c *indexColumn) {
 	ix := &w.ix
 	toks, ids := ix.pairTokens[c.from:c.to], ix.pairIDs[c.from:c.to]
-	keys := ix.keyHashes[c.keysFrom:c.keysTo]
-	last, values := grow(ix.last, len(keys)), grow(ix.values, len(keys))
+	n := c.keysTo - c.keysFrom
+	last, values := grow(ix.last, n), grow(ix.values, n)
 	clear(last)
 	clear(values)
 	rows := values
 	if c.dict {
-		rows = grow(ix.rowsOf, len(keys))
+		rows = grow(ix.rowsOf, n)
 		clear(rows)
 		ix.rowsOf = rows
 	}
@@ -647,7 +634,7 @@ func (w *Writer) countTokens(c *indexColumn) {
 			rows[t] += c.entryRows[ids[k]]
 		}
 	}
-	tokens := grow(ix.tokens, len(keys))
+	tokens := grow(ix.tokens, n)
 	for i, r := range ix.reps[c.keysFrom:c.keysTo] {
 		tokens[i] = indexToken{rows: rows[i], bytes: r.n}
 		if r.unlisted {
