@@ -49,8 +49,14 @@ func checkSpans(t *testing.T, text []byte) {
 		t.Fatalf("%q: spans %v, reference %v", text, spans, want)
 	}
 	for k, h := range hashes {
-		if got := hashToken(AppendFolded(nil, text[spans[2*k]:spans[2*k+1]])); got != h {
-			t.Fatalf("%q: token %d, %q, folds to bytes of another hash", text, k, text[spans[2*k]:spans[2*k+1]])
+		token := text[spans[2*k]:spans[2*k+1]]
+		folded := AppendFolded(nil, token)
+		if got := hashToken(folded); got != h {
+			t.Fatalf("%q: token %d, %q, folds to bytes of another hash", text, k, token)
+		}
+		// The writer takes a token that is its word's bytes for that word.
+		if again := AppendFolded(nil, folded); !slices.Equal(again, folded) {
+			t.Fatalf("%q: token %d folds to %q, which folds to %q", text, k, folded, again)
 		}
 	}
 }

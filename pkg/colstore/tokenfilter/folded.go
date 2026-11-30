@@ -42,6 +42,9 @@ func AppendFolded(dst, token []byte) []byte {
 		i += size
 		ascii = unicode.ToLower(r) < utf8.RuneSelf
 	}
+	if !ascii {
+		return appendLowered(dst, token)
+	}
 	for i := 0; i < len(token); {
 		if c := token[i]; c < utf8.RuneSelf {
 			dst = append(dst, asciiFold[c])
@@ -55,6 +58,41 @@ func AppendFolded(dst, token []byte) []byte {
 			r = unicode.ToLower(r)
 		}
 		dst = utf8.AppendRune(dst, r)
+	}
+
+	return dst
+}
+
+// appendLowered appends token with every rune lowercased, as the hasher
+// lowers it: through its tables for runes of two and three bytes.
+func appendLowered(dst, token []byte) []byte {
+	for i := 0; i < len(token); {
+		c := token[i]
+		var entry uint32
+		size := 0
+		switch {
+		case c < utf8.RuneSelf:
+			dst = append(dst, asciiFold[c])
+			i++
+
+			continue
+		case c >= 0xC2 && c <= 0xDF && i+1 < len(token) && token[i+1]&0xC0 == 0x80:
+			entry, size = fold2[uint32(c&0x1F)<<6|uint32(token[i+1]&0x3F)], 2
+		case c >= 0xE0 && c <= 0xEF && i+2 < len(token) && token[i+1]&0xC0 == 0x80 && token[i+2]&0xC0 == 0x80:
+			if r := uint32(c&0x0F)<<12 | uint32(token[i+1]&0x3F)<<6 | uint32(token[i+2]&0x3F); r >= 1<<11 && (r < 0xD800 || r > 0xDFFF) {
+				entry, size = loadFold3()[r], 3
+			}
+		}
+		if entry != 0 {
+			n := int(entry>>foldShift) & foldCount
+			dst = append(dst, byte(entry), byte(entry>>8), byte(entry>>16))[:len(dst)+n]
+			i += size
+
+			continue
+		}
+		r, size := utf8.DecodeRune(token[i:])
+		i += size
+		dst = utf8.AppendRune(dst, unicode.ToLower(r))
 	}
 
 	return dst

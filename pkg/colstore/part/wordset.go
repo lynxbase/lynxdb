@@ -1,6 +1,7 @@
 package part
 
 import (
+	"bytes"
 	"encoding/binary"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore/tokenfilter"
@@ -97,9 +98,14 @@ func (w *Writer) addWords(s *wordSet, hashes []uint64, spans []uint32, text []by
 			}
 		}
 		token := text[from:to]
-		if f, ok := tokenfilter.FoldedWord(token); ok {
+		word := w.ix.words[sl.at : sl.at+uint32(sl.n)]
+		switch f, ok := tokenfilter.FoldedWord(token); {
+		case ok:
 			sl.unlisted = int(sl.n) != len(token) || f != sl.head
-		} else if !tokenfilter.FoldsTo(token, w.ix.words[sl.at:sl.at+uint32(sl.n)]) {
+		case bytes.Equal(token, word):
+			// A token that is its word's bytes, as one without case is,
+			// folds to them: folding a folded word gives it again.
+		case !tokenfilter.FoldsTo(token, word):
 			sl.unlisted = true
 		}
 	}
