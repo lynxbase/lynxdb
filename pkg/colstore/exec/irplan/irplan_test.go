@@ -399,6 +399,54 @@ func (v values) Values(fn func(exec.Value) bool) {
 	}
 }
 
+// A test of a field for a number is true for that number, whole or not,
+// false for another number, and unknown for anything else, also for a
+// string that holds the number.
+func TestNumberEqualsReadsNumbersAlone(t *testing.T) {
+	text := func(s string) exec.Value { return exec.Value{Kind: vec.KindString, Bytes: []byte(s)} }
+	rows := []struct {
+		row  values
+		want string
+	}{
+		{values{"v": {Kind: vec.KindInt, Int: 500}}, "true"},
+		{values{"v": {Kind: vec.KindFloat, Float: 500}}, "true"},
+		{values{"v": {Kind: vec.KindInt, Int: 404}}, "false"},
+		{values{"v": {Kind: vec.KindFloat, Float: 500.5}}, "false"},
+		{values{"v": text("500")}, "null"},
+		{values{"v": text("error 500")}, "null"},
+		{values{"v": {Kind: vec.KindBool, Bool: true}}, "null"},
+		{values{}, "null"},
+	}
+	call := &ir.Call{Func: ir.MustFunc("number_equals"), Args: []ir.Expr{ir.Field("v"), ir.IntLit(500)}, T: ir.Bool}
+	value, err := Expr(call, Options{Now: testNow})
+	if err != nil {
+		t.Fatal(err)
+	}
+	keep, err := Cond(call, Options{Now: testNow})
+	if err != nil {
+		t.Fatal(err)
+	}
+	drop, err := Cond(&ir.Unary{Op: ir.OpNot, X: call, T: ir.Bool}, Options{Now: testNow})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range rows {
+		got := "null"
+		if v := exec.NewRowExpr(value).Value(c.row); v.Kind == vec.KindBool {
+			got = fmt.Sprint(v.Bool)
+		}
+		if got != c.want {
+			t.Errorf("%v: %s, want %s", c.row, got, c.want)
+		}
+		if got := exec.NewRowExpr(keep).True(c.row); got != (c.want == "true") {
+			t.Errorf("%v as a filter: %v", c.row, got)
+		}
+		if got := exec.NewRowExpr(drop).True(c.row); got != (c.want == "false") {
+			t.Errorf("not %v as a filter: %v", c.row, got)
+		}
+	}
+}
+
 // A count of conditions is true with enough of them true, false when the
 // true and the unknown ones together are too few, and unknown otherwise,
 // as an OR and an AND of them are; a filter keeps the rows where it is

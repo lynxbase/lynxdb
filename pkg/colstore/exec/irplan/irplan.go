@@ -19,6 +19,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
 	"github.com/lynxbase/lynxdb/pkg/colstore/tokenfilter"
 	"github.com/lynxbase/lynxdb/pkg/ir"
+	"github.com/lynxbase/lynxdb/pkg/vec"
 )
 
 // ErrUnsupported reports a plan that is valid but that the executor cannot
@@ -1345,6 +1346,33 @@ func (t *translator) atLeast(c *ir.Call, not bool) (*exec.Expr, error) {
 	return exec.AtLeast(int(n), args...), nil
 }
 
+// numberEquals translates the test of a stored field for a number into
+// comparisons of its integers and of its floats, which a block without a
+// number at the path settles from its column directory; not asks for the
+// numbers that differ. It returns nil for anything else, which is left to
+// the function.
+func (t *translator) numberEquals(c *ir.Call, not bool) *exec.Expr {
+	f, isField := c.Args[0].(*ir.FieldRef)
+	lit, isLit := c.Args[1].(*ir.Literal)
+	if !isField || !isLit {
+		return nil
+	}
+	col, err := t.field(f.Name)
+	if err != nil || col.Op != exec.OpColumn || col.Kind != exec.KindAny {
+		return nil
+	}
+	n, err := literal(lit)
+	if err != nil || (n.Value.Kind != vec.KindInt && n.Value.Kind != vec.KindFloat) {
+		return nil
+	}
+	compare := exec.Eq
+	if not {
+		compare = exec.Ne
+	}
+
+	return exec.Or(compare(exec.Col(col.Path, vec.KindInt), n), compare(exec.Col(col.Path, vec.KindFloat), n))
+}
+
 // join returns the conjunction or disjunction of a and b as one node over
 // the terms of both, which lets the executor order all of them by cost.
 func join(op exec.Op, a, b *exec.Expr) *exec.Expr {
@@ -1428,9 +1456,14 @@ func (t *translator) pred(e ir.Expr, not bool) (*exec.Expr, error) {
 			return exec.Bool(v != not), nil
 		}
 	case *ir.Call:
-		if e.Func.Name == "at_least" {
+		switch e.Func.Name {
+		case "at_least":
 			if p, err := t.atLeast(e, not); p != nil || err != nil {
 				return p, err
+			}
+		case "number_equals":
+			if p := t.numberEquals(e, not); p != nil {
+				return p, nil
 			}
 		}
 		// A condition that is false where it is unknown: the rows where it
