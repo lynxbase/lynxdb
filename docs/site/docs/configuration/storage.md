@@ -17,8 +17,9 @@ The `storage` section sets defaults for new indexes and the flush interval for a
 | `storage.sort_key` | `LYNXDB_STORAGE_SORT_KEY` | `[]` | Default sort key for new indexes. An empty key orders rows by event time. Use a comma-separated list in the environment variable. See [Sort key](#sort-key). |
 | `storage.part_dictionary` | `LYNXDB_STORAGE_PART_DICTIONARY` | `false` | Whether new indexes keep part dictionaries. See [Part dictionary](#part-dictionary). |
 | `storage.word_index` | `LYNXDB_STORAGE_WORD_INDEX` | `true` | Whether new indexes keep lists of the frequent words of their large text columns. See [Word index](#word-index). |
+| `storage.text_fields` | `LYNXDB_STORAGE_TEXT_FIELDS` | `[]` | Fields of new indexes whose tokens a field comparison of the search command matches. Use a comma-separated list in the environment variable. See [Text fields](#text-fields). |
 
-Changes to these server settings take effect on restart. Existing indexes reopen with their saved sort key, time fields, partition width, part dictionary and word index settings.
+Changes to these server settings take effect on restart. Existing indexes reopen with their saved sort key, time fields, partition width, part dictionary, word index and text fields.
 
 ## Sort key
 
@@ -74,9 +75,21 @@ curl -s -X PUT localhost:3100/api/v1/indexes/metrics \
 
 `storage.word_index: false` makes it the default for indexes created afterwards. An index keeps the value it was created with, and a `settings.json` that lacks the field belongs to an index with lists. Turn it off for an index that is filtered by fields and aggregated rather than searched for words; the lists cost load time, and a search for a word without them reads the text of every block it does not rule out, as the [indexing guide](../architecture/indexing.md#lists-of-frequent-words) measures.
 
+## Text fields
+
+The search command compares a field with a value as a whole: `search level=ERROR` keeps the events whose `level` is exactly `ERROR`. On a text field of the index it matches the tokens of the field instead, so `search Body=payment` keeps the events whose `Body` holds the word. Name the fields of free text of an index when you create it:
+
+```bash
+curl -s -X PUT localhost:3100/api/v1/indexes/otel_logs \
+  -H 'Content-Type: application/json' \
+  -d '{"time_fields": ["Timestamp"], "text_fields": ["Body"]}'
+```
+
+`storage.text_fields` names them for the indexes created afterwards without the setting, and an index keeps the fields it was created with; their order does not matter. The setting changes how a query reads the field and nothing of what the index stores: the token filters and the lists of words cover every string column either way. [Text fields](../ppl/search-and-types.md#text-fields) lists what a comparison matches.
+
 ## Indexes
 
-An index is a store under `data_dir/indexes/<index>/`. Its `settings.json` records `sort_key`, `time_fields`, `partition`, `part_dictionary` and `word_index`. Create the index with [`PUT /api/v1/indexes/{index}`](../api/ingest.md#put-indexesindex) to set those values explicitly. The first ingest to a new index creates it with the server defaults. Use `GET /api/v1/indexes/{index}` to see the resolved settings. To use a different configuration for existing data, create another index with the desired settings and ingest the data into it.
+An index is a store under `data_dir/indexes/<index>/`. Its `settings.json` records `sort_key`, `time_fields`, `partition`, `part_dictionary`, `word_index` and `text_fields`. Create the index with [`PUT /api/v1/indexes/{index}`](../api/ingest.md#put-indexesindex) to set those values explicitly. The first ingest to a new index creates it with the server defaults. Use `GET /api/v1/indexes/{index}` to see the resolved settings. To use a different configuration for existing data, create another index with the desired settings and ingest the data into it.
 
 An index name holds ASCII letters, digits, dots, hyphens and underscores. It must have no leading dot and fit within 255 bytes. Native ingest returns `400 VALIDATION_ERROR` for an invalid name.
 

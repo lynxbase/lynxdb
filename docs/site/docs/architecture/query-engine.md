@@ -103,9 +103,11 @@ The standard HTTP query endpoint submits a job to `pkg/database`. The [Query API
 
 The database intersects each scan's time range, including scans in subqueries, with the request's `[from, to)` interval. It then passes the plan to `pkg/engine/columnar`.
 
-### 1. Subqueries and sources
+### 1. Text fields, subqueries and sources
 
-Every uncorrelated subquery runs once, first: an `EXISTS` becomes a boolean, a scalar subquery its value and an `IN` subquery the list of the values of its rows, so no executor meets a subquery. A source that names an index there is not fails the query with `columnar.ErrNoIndex`, which the API answers with `404 NOT_FOUND`; a pattern may match none, and `main` is there before its first event. A field that the plan reads from a scan and that no event of the scanned indexes holds adds a warning to the result.
+A comparison of a search command reaches the engine with two readings, an `IfText` of the search of the field's tokens and the comparison of its whole value. `opt.SettleText` replaces each by the reading that the indexes of its scan give it, from their `text_fields` as the query pinned them with their parts, and hands the scan the pruning predicates of the settled filter. When the indexes of one scan read a field in both ways, the scan becomes a union of one scan per group of indexes that agree, and the operators above it that each group can run for itself move into the branches: those that work row by row, a limit, a top N, and an aggregate of counts, sums, smallest and largest values, whose results an aggregate above the union merges. The plans of compiled queries stay cached by their text, since they hold no setting of an index. `GET /api/v1/query/explain` and the `explain` command show the settled plan.
+
+Every uncorrelated subquery runs once, next: an `EXISTS` becomes a boolean, a scalar subquery its value and an `IN` subquery the list of the values of its rows, so no executor meets a subquery. A source that names an index there is not fails the query with `columnar.ErrNoIndex`, which the API answers with `404 NOT_FOUND`; a pattern may match none, and `main` is there before its first event. A field that the plan reads from a scan and that no event of the scanned indexes holds adds a warning to the result.
 
 ### 2. The columnar executor
 

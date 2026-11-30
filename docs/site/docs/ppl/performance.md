@@ -20,6 +20,7 @@ columnar executor takes.
 | `earliest=`/`latest=`, `_time` compared with a constant in a `where` directly after the source, request `from`/`to` | time partitions and blocks outside the range are not read |
 | free-text words and quoted phrases (`error`, `"connection refused"`) | blocks whose token filters rule the words out are not read; a word of digits and a single-word prefix (`conn*`) are checked on every row |
 | a field equal to a string (`level=ERROR`, `where host = 'web-01'`) | blocks whose token filter for that field rules the string out are not read |
+| a word or a phrase of a [text field](./search-and-types.md#text-fields) (`Body=payment`), or of any field with `match` and `match_phrase` | blocks whose token filter for that field rules the tokens out are not read; a prefix or a pattern (`Body=charg*`) is checked in every block |
 | the columns the plan uses | only those columns are decoded |
 | `head N` on an event search | the scan keeps the newest N matches and skips blocks whose time bounds place every row before the current cutoff |
 | `sort ... \| head N` | a top-N keeps only N rows instead of sorting all of them |
