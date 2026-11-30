@@ -1,0 +1,1 @@
+search source=logs "expected 200, got 500" api/v1/users 192.168.1.1 "error:" user@example.com "--" timeout

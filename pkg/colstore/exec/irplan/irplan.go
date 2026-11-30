@@ -1254,6 +1254,7 @@ func globRegexp(glob string) string {
 // the row when it names none.
 func (t *translator) search(s *ir.Search) (*exec.Expr, error) {
 	fold := tokenfilter.Pattern.IgnoreCase
+	hasToken := strings.ContainsFunc(s.Pattern, tokenfilter.IsTokenRune)
 	var patterns []tokenfilter.Pattern
 	switch s.Mode {
 	case ir.SearchWord:
@@ -1264,7 +1265,14 @@ func (t *translator) search(s *ir.Search) (*exec.Expr, error) {
 	case ir.SearchPrefix:
 		patterns = append(patterns, fold(tokenfilter.Prefix(s.Pattern)))
 	case ir.SearchPhrase:
-		patterns = append(patterns, fold(tokenfilter.Word(s.Pattern)))
+		// The tokens of the pattern in their order, in any case.
+		if hasToken {
+			patterns = append(patterns, tokenfilter.Phrase(s.Pattern, s.Slop))
+		}
+	case ir.SearchPhrasePrefix:
+		if hasToken {
+			patterns = append(patterns, tokenfilter.PhrasePrefix(s.Pattern, s.Slop))
+		}
 	case ir.SearchSubstring:
 		patterns = append(patterns, fold(tokenfilter.Substring(s.Pattern)))
 	case ir.SearchRegex:

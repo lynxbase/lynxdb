@@ -1,0 +1,1 @@
+source=t | where match_phrase(message, 'post to email service: expected 200, got 500') and match_phrase(message, 'failed order', slop=2) and match_phrase(message, '(error)', slop=3) and match_phrase_prefix(message, 'connection ref', slop='1') and match_phrase_prefix(message, ' Timeout! ') and match_phrase(message, '--', zero_terms_query='all')

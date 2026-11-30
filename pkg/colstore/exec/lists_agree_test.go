@@ -281,3 +281,75 @@ func TestInListsOnSortKeysAgreeWithTheRows(t *testing.T) {
 		})
 	}
 }
+
+// agreePhrases returns searches for phrases of words: in order and with
+// slop, with a word outside ASCII, a word twice, a last word as a prefix,
+// alone and beside other conditions.
+func agreePhrases() []*exec.Expr {
+	w := func(path, word string) *exec.Expr {
+		return exec.Match(anyOf(path), tokenfilter.Word(word).IgnoreCase())
+	}
+	ph := func(path, s string, slop int) *exec.Expr { return exec.Match(anyOf(path), tokenfilter.Phrase(s, slop)) }
+	pre := func(path, s string, slop int) *exec.Expr {
+		return exec.Match(anyOf(path), tokenfilter.PhrasePrefix(s, slop))
+	}
+	not := func(e *exec.Expr) *exec.Expr { return exec.Eq(e, exec.Bool(false)) }
+	lo := exec.Ge(exec.Time(), exec.Int((1_700_000_000_000_000+20000*1000)*1000))
+	var fs []*exec.Expr
+	for _, k := range []int{0, 1, 3} {
+		sp := fmt.Sprintf("span%d", k)
+		fs = append(fs, ph("msg", "alpha "+sp, 0), ph("msg", sp+" alpha", 2), ph("msg", sp+" error", 0), ph("msg", sp+" error", 3),
+			pre("msg", "alpha "+sp[:len(sp)-1], 0), exec.And(w("msg", sp), ph("msg", "error failed", 1)),
+			exec.And(ph("msg", "alpha "+sp, 0), not(ph("msg", "error error", 0))))
+	}
+	for _, path := range []string{"msg", "body", "tmpl", "line", "attrs"} {
+		fs = append(fs,
+			ph(path, "alpha error", 0), ph(path, "error alpha", 0), ph(path, "Error, ALPHA", 2), ph(path, "omni error", 0),
+			ph(path, "error failed beta", 0), ph(path, "error failed beta", 3), ph(path, "straße café", 1), ph(path, "İstanbul kx", 2),
+			ph(path, "kx ΣΑΣ", 4), ph(path, "the the", 0), ph(path, "the the", 2), ph(path, "error 42", 1), ph(path, "error error error", 40),
+			ph(path, "alpha gamma", 100), pre(path, "alpha err", 0), pre(path, "error fai", 2), pre(path, "omni stra", 0), pre(path, "error σα", 1),
+			exec.And(w(path, "error"), ph(path, "alpha error", 0)), exec.And(ph(path, "error failed", 0), lo),
+			exec.Or(ph(path, "error failed", 0), ph(path, "beta gamma", 1)), not(ph(path, "alpha error", 0)), exec.Not(ph(path, "alpha error", 2)),
+			exec.And(w(path, "error"), not(ph(path, "error failed", 1))),
+		)
+	}
+	fs = append(fs, exec.MatchAny(tokenfilter.Phrase("alpha error", 0)), exec.MatchAny(tokenfilter.Phrase("omni error", 1)),
+		exec.MatchAny(tokenfilter.PhrasePrefix("omni fai", 0)), exec.Not(exec.MatchAny(tokenfilter.Phrase("error failed", 2))),
+		exec.MatchAny(tokenfilter.Phrase("user3 did", 0)), exec.MatchAny(tokenfilter.Phrase("42 007", 3)))
+
+	return fs
+}
+
+func TestPhrasesAgreeWithTextOnLargeBlocks(t *testing.T) {
+	if raceDetector {
+		t.Skip("it checks answers, and takes minutes under the race detector")
+	}
+	r := rand.New(rand.NewSource(23))
+	docs := make([][]byte, 32768)
+	for i := range docs {
+		docs[i] = agreeDoc(r, i)
+	}
+	for _, st := range []struct {
+		name, steps string
+		sortKey     []string
+		rows        int
+	}{{"merged16k", "asasasc", nil, 16384}, {"flushed8k", "asasas", nil, 8192}, {"keyed8k", "asasasc", []string{"kind"}, 8192}} {
+		snap := diffStore(t, docs, st.sortKey, st.steps, false, st.rows)
+		t.Run(st.name, func(t *testing.T) {
+			matched := 0
+			for _, f := range agreePhrases() {
+				count := &exec.Aggregate{Input: &exec.Scan{Filter: f}, Aggs: []exec.Agg{{Name: "count", Func: exec.Count}}}
+				s := agreeCompare(t, snap, count, false, fmt.Sprintf("count %v", f))
+				matched += int(s.RowsMatched)
+				ids := &exec.Project{Input: &exec.Scan{Filter: f}, Exprs: []exec.Named{named("ts", num("ts"))}}
+				agreeCompare(t, snap, ids, false, fmt.Sprintf("ids %v", f))
+				newest := &exec.Sort{Input: &exec.Project{Input: &exec.Scan{Filter: f}, Exprs: []exec.Named{named("ts", num("ts"))}},
+					By: []exec.Order{{Column: "ts", Desc: true}}, Limit: 25}
+				agreeCompare(t, snap, newest, true, fmt.Sprintf("newest %v", f))
+			}
+			if matched == 0 {
+				t.Error("no phrase matched a row")
+			}
+		})
+	}
+}

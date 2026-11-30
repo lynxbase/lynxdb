@@ -76,7 +76,7 @@ flowchart LR
     Page -->|"Possibly present"| Read["Read candidate values and verify the predicate"]
 ```
 
-A positive probe may come from two tokens with the same fingerprint. It can also reflect tokens in different rows or, for a shared filter, different columns. For example, a block with `upstream unavailable` in one row and `request timeout` in another can pass a probe for both tokens in `"upstream timeout"`. The phrase test still requires the matching text in a value.
+A positive probe may come from two tokens with the same fingerprint. It can also reflect tokens in different rows or, for a shared filter, different columns. For example, a block with `upstream unavailable` in one row and `request timeout` in another can pass a probe for both tokens in `"upstream timeout"`. The phrase test still requires the two tokens next to each other in one value.
 
 The compiler only probes tokens every match must contain. A prefix or substring may cover part of a longer token. A regex can contribute complete mandatory tokens only when analysis can prove them. A plain search for a number can also match a numeric value, so the engine cannot reject the block on the absence of that token in strings alone. A common token may occur in nearly every block, although dedicated filters can still help the executor avoid searching unrelated columns.
 

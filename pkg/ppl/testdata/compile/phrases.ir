@@ -1,0 +1,2 @@
+Filter(((((SEARCH_PHRASE(message, "post to email service expected 200 got 500") AND SEARCH_PHRASE(message, "failed order", slop=2)) AND SEARCH_WORD(message, "error")) AND SEARCH_PHRASE_PREFIX(message, "connection ref", slop=1)) AND SEARCH_PREFIX(message, "Timeout")) AND TRUE)
+└─ Scan(t)

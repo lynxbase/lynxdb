@@ -54,6 +54,12 @@ func addPruneHint(h *Hints, p ir.Expr) {
 		switch x.Mode {
 		case ir.SearchWord, ir.SearchPhrase:
 			h.Terms = append(h.Terms, Tokenize(x.Pattern)...)
+		case ir.SearchPhrasePrefix:
+			// The last token of the phrase may be the start of a longer one.
+			if tokens := Tokenize(x.Pattern); len(tokens) != 0 {
+				h.Terms = append(h.Terms, tokens[:len(tokens)-1]...)
+				h.TokenGlobs = append(h.TokenGlobs, tokens[len(tokens)-1]+"*")
+			}
 		case ir.SearchPrefix:
 			h.TokenGlobs = append(h.TokenGlobs, strings.ToLower(x.Pattern)+"*")
 		case ir.SearchGlob:

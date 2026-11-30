@@ -1,7 +1,8 @@
 package ppl
 
 import (
-	"regexp"
+	"math"
+	"strconv"
 	"strings"
 
 	"github.com/lynxbase/lynxdb/pkg/ir"
@@ -14,7 +15,7 @@ import (
 // ignored.
 func init() {
 	relevance("match", "SEARCH_WORD", func(x *ectx, n *ast.Call) (ir.Expr, error) {
-		m, err := x.matchArgs(n, true)
+		m, err := x.matchArgs(n, false)
 		if err != nil {
 			return nil, err
 		}
@@ -37,36 +38,42 @@ func init() {
 		return out, nil
 	})
 	relevance("match_phrase", "SEARCH_PHRASE", func(x *ectx, n *ast.Call) (ir.Expr, error) {
-		m, err := x.matchArgs(n, false)
+		m, err := x.matchArgs(n, true)
 		if err != nil {
 			return nil, err
 		}
 		tokens := tokenize(m.text)
-		switch {
-		case len(tokens) == 0:
+		if len(tokens) == 0 {
 			return ir.BoolLit(m.zeroAll), nil
-		case len(tokens) == 1 && strings.EqualFold(tokens[0], strings.TrimSpace(m.text)):
-			return &ir.Search{Mode: ir.SearchWord, Field: m.field, Pattern: tokens[0]}, nil
 		}
-		return &ir.Search{Mode: ir.SearchPhrase, Field: m.field, Pattern: m.text}, nil
+		return phraseSearch(m.field, tokens, m.slop, false), nil
 	})
-	relevance("match_phrase_prefix", "SEARCH_PREFIX", func(x *ectx, n *ast.Call) (ir.Expr, error) {
-		m, err := x.matchArgs(n, false)
+	relevance("match_phrase_prefix", "SEARCH_PHRASE_PREFIX", func(x *ectx, n *ast.Call) (ir.Expr, error) {
+		m, err := x.matchArgs(n, true)
 		if err != nil {
 			return nil, err
 		}
 		tokens := tokenize(m.text)
-		switch len(tokens) {
-		case 0:
+		if len(tokens) == 0 {
 			return ir.BoolLit(m.zeroAll), nil
-		case 1:
-			return &ir.Search{Mode: ir.SearchPrefix, Field: m.field, Pattern: tokens[0]}, nil
 		}
-		// The phrase starts on a token boundary and its last token may
-		// continue, which no other search mode expresses.
-		pattern := `(?i)(?:^|[^\p{L}\p{Nd}])` + regexp.QuoteMeta(strings.TrimSpace(m.text))
-		return &ir.Search{Mode: ir.SearchRegex, Field: m.field, Pattern: pattern}, nil
+		return phraseSearch(m.field, tokens, m.slop, true), nil
 	})
+}
+
+// phraseSearch returns the search of field, of every field when it names
+// none, for tokens one after another, whatever separates them in the text;
+// prefix lets the last one be the start of a longer token. One token alone
+// is a word, or a prefix.
+func phraseSearch(field string, tokens []string, slop int, prefix bool) ir.Expr {
+	mode, alone := ir.SearchPhrase, ir.SearchWord
+	if prefix {
+		mode, alone = ir.SearchPhrasePrefix, ir.SearchPrefix
+	}
+	if len(tokens) == 1 {
+		return &ir.Search{Mode: alone, Field: field, Pattern: tokens[0]}
+	}
+	return &ir.Search{Mode: mode, Field: field, Pattern: strings.Join(tokens, " "), Slop: slop}
 }
 
 func relevance(name, construct string, f func(x *ectx, n *ast.Call) (ir.Expr, error)) {
@@ -77,11 +84,13 @@ type matchCall struct {
 	field   string
 	text    string
 	and     bool
+	slop    int
 	zeroAll bool
 }
 
-// matchArgs reads match(field, text [, option=value ...]).
-func (x *ectx) matchArgs(n *ast.Call, operator bool) (matchCall, error) {
+// matchArgs reads match(field, text [, option=value ...]). A phrase takes
+// slop where a match of words takes operator.
+func (x *ectx) matchArgs(n *ast.Call, phrase bool) (matchCall, error) {
 	var m matchCall
 	if len(n.Args) != 2 {
 		return m, typeErr(n, "%s expects 2 argument(s), got %d", n.Name, len(n.Args))
@@ -105,10 +114,16 @@ func (x *ectx) matchArgs(n *ast.Call, operator bool) (matchCall, error) {
 		v, ok := relevanceText(a.Value)
 		switch {
 		case a.Name == "boost":
-		case a.Name == "operator" && operator && ok && (strings.EqualFold(v, "and") || strings.EqualFold(v, "or")):
+		case a.Name == "operator" && !phrase && ok && (strings.EqualFold(v, "and") || strings.EqualFold(v, "or")):
 			m.and = strings.EqualFold(v, "and")
-		case a.Name == "operator" && operator:
+		case a.Name == "operator" && !phrase:
 			return m, semanticErr(a.Value, "%s: operator must be AND or OR", n.Name)
+		case a.Name == "slop" && phrase:
+			slop, err := strconv.ParseInt(strings.TrimSpace(v), 10, 32)
+			if !ok || err != nil || slop < 0 {
+				return m, semanticErr(a.Value, "%s: slop must be a whole number from 0 to %d", n.Name, math.MaxInt32)
+			}
+			m.slop = int(slop)
 		case a.Name == "zero_terms_query" && ok && (strings.EqualFold(v, "none") || strings.EqualFold(v, "all")):
 			m.zeroAll = strings.EqualFold(v, "all")
 		case a.Name == "zero_terms_query":
