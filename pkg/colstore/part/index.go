@@ -47,9 +47,11 @@ const (
 	wordEntry    = 4
 	wordBucket   = 16
 	maxWordBytes = 255
-	// leastWordBytes is the least a word costs, its list and its place in
-	// the directory, which bounds the words that a budget fits.
-	leastWordBytes = 8
+	// leastWordBytes bounds the words that a budget prices, at about what a
+	// word takes with its list and its place in the directory. Fewer let in
+	// the words of a single row, every distinct token of a block of
+	// identifiers, which each try of the budget then sorts and encodes.
+	leastWordBytes = 12
 	// The forms of a list of n values among u.
 	listBitmap = 0 // a bit for each of the u values
 	listRuns   = 1 // uvarint runs, then per run the gap before it and its length - 1
