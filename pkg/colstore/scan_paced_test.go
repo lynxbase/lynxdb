@@ -313,13 +313,11 @@ func TestScanByTimeTakesEveryBlockThatNoBoundRulesOut(t *testing.T) {
 	}
 }
 
-// TestScanByTimeGrowsItsRoundsAfterABoundFarBack requires of a scan for the
-// latest rows that opens its first block alone, a block that holds fewer
-// rows than the caller keeps, and fills the result with rows far back, that
-// it opens no more blocks than one goroutine does: the rows of the blocks
-// that follow move the bound up and rule out the rest. Where the first
-// block holds every row kept, that block is the only one opened.
-func TestScanByTimeGrowsItsRoundsAfterABoundFarBack(t *testing.T) {
+// TestScanByTimeOpensOnlyAFirstBlockThatFillsTheResult requires of a scan
+// for the latest rows that opens its first block alone, a block that holds
+// every row the caller keeps, that it opens that block and no other,
+// however its goroutines fall.
+func TestScanByTimeOpensOnlyAFirstBlockThatFillsTheResult(t *testing.T) {
 	const top, workers, want = 1_000_000, 32, 100
 	// span returns n times from from up, kept by keep when match is set.
 	matches := map[int64]bool{}
@@ -339,7 +337,7 @@ func TestScanByTimeGrowsItsRoundsAfterABoundFarBack(t *testing.T) {
 		// held is the number of the latest rows that the first block the
 		// scan opens holds.
 		held int64
-	}{{"the first block fills the result", 120}, {"the first block holds fewer", 97}} {
+	}{{"the first block fills the result", 120}} {
 		t.Run(c.name, func(t *testing.T) {
 			clear(matches)
 			// The latest block holds none of the rows; then the block that

@@ -938,11 +938,9 @@ const orderedAhead = 256
 // half again as many blocks as the rows so far say are still needed, going
 // by all of them or by those of the last round, whichever came slower, and
 // twice as many as the last round when that brought none; once the bound
-// has moved, a round opens twice as many as the last of what the bound
-// leaves, since the rows that first filled the result may lie far back and
-// those of the next blocks rule out much of what it leaves. No round opens
-// more blocks than all before it together, or than there are goroutines,
-// so that rows which come unevenly cost no more blocks than the scan has
+// has moved, a round opens what the bound leaves. No round opens more
+// blocks than all before it together, or than there are goroutines, so
+// that rows which come unevenly cost no more blocks than the scan has
 // opened already.
 func (r *scanRun) paced(q *unitQueue, lists *scanLists, alone bool) {
 	n := len(r.units)
@@ -1073,16 +1071,8 @@ func (r *scanRun) paced(q *unitQueue, lists *scanLists, alone bool) {
 		head += take
 		opened += take
 		most := max(r.workers, opened)
-		if r.opts.Kept == nil {
+		if r.opts.Kept == nil || r.opts.Bound.Load() != unmoved {
 			round = most
-
-			continue
-		}
-		if r.opts.Bound.Load() != unmoved {
-			// The rows that first fill the result may lie far back, and
-			// the next blocks' rows rule out what such a bound leaves:
-			// rounds go on growing from the last.
-			round = min(2*take, most)
 
 			continue
 		}
