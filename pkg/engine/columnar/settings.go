@@ -20,19 +20,15 @@ import (
 // from, tried in their order, the span of time whose events its partitions
 // keep apart, zero for one partition, whether its parts hold a dictionary
 // of their own for the string columns whose values repeat across their
-// blocks, whether the parts that merges write keep lists of the frequent
-// words of their large text columns, and the fields whose words a field
-// comparison of the search command matches, in any order. PartDictionary
-// and WordIndex are nil in settings that leave them unset and never in
-// those of an index; TextFields is nil in the former and a list, empty for
-// no text field, in the latter.
+// blocks, and whether the parts that merges write keep lists of the frequent
+// words of their large text columns. PartDictionary and WordIndex are nil in
+// settings that leave them unset and never in those of an index.
 type Settings struct {
 	SortKey        []string
 	TimeFields     []string
 	Partition      time.Duration
 	PartDictionary *bool
 	WordIndex      *bool
-	TextFields     []string
 }
 
 // ErrSettings reports settings that an index cannot take.
@@ -65,7 +61,7 @@ func (s Settings) Validate() error {
 	for _, list := range []struct {
 		name  string
 		paths []string
-	}{{"sort_key", s.SortKey}, {"time_fields", s.TimeFields}, {"text_fields", s.TextFields}} {
+	}{{"sort_key", s.SortKey}, {"time_fields", s.TimeFields}} {
 		if len(list.paths) > maxSettingsFields {
 			return fmt.Errorf("%w: %s holds %d fields, at most %d are allowed", ErrSettings, list.name, len(list.paths), maxSettingsFields)
 		}
@@ -124,9 +120,6 @@ func (s Settings) fill(defaults Settings) Settings {
 	if s.WordIndex == nil {
 		s.WordIndex = defaults.WordIndex
 	}
-	if s.TextFields == nil {
-		s.TextFields = defaults.TextFields
-	}
 
 	return s
 }
@@ -146,25 +139,9 @@ func (want Settings) conflict(has Settings) string {
 		return fmt.Sprintf("part_dictionary %t, not %t", has.partDictionary(), *want.PartDictionary)
 	case want.WordIndex != nil && *want.WordIndex != has.wordIndex():
 		return fmt.Sprintf("word_index %t, not %t", has.wordIndex(), *want.WordIndex)
-	case want.TextFields != nil && !sameFields(want.TextFields, has.TextFields):
-		return fmt.Sprintf("text_fields %v, not %v", has.TextFields, want.TextFields)
 	}
 
 	return ""
-}
-
-// sameFields reports whether two lists name the same fields, in any order.
-func sameFields(a, b []string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for _, f := range a {
-		if !slices.Contains(b, f) {
-			return false
-		}
-	}
-
-	return true
 }
 
 // partDictionary reports whether the settings ask for part dictionaries.
@@ -174,12 +151,11 @@ func (s Settings) partDictionary() bool { return s.PartDictionary != nil && *s.P
 // that leave it unset do.
 func (s Settings) wordIndex() bool { return s.WordIndex == nil || *s.WordIndex }
 
-// storeSettings returns the settings that store options and the text fields
-// of a database give an index.
-func storeSettings(o colstore.StoreOptions, textFields []string) Settings {
+// storeSettings returns the settings that store options give an index.
+func storeSettings(o colstore.StoreOptions) Settings {
 	wordIndex := !o.Part.NoWordIndex
 	s := Settings{SortKey: slices.Clone(o.SortKey), Partition: max(o.Partition, 0), PartDictionary: &o.Part.Dictionary,
-		WordIndex: &wordIndex, TextFields: slices.Clone(textFields)}
+		WordIndex: &wordIndex}
 	if o.TimeField != "" {
 		s.TimeFields = append(s.TimeFields, o.TimeField)
 	}
@@ -189,9 +165,6 @@ func storeSettings(o colstore.StoreOptions, textFields []string) Settings {
 	}
 	if s.TimeFields == nil {
 		s.TimeFields = []string{}
-	}
-	if s.TextFields == nil {
-		s.TextFields = []string{}
 	}
 
 	return s
@@ -206,17 +179,15 @@ func (s Settings) options(base colstore.StoreOptions) colstore.StoreOptions {
 }
 
 // settingsFile is the form of the settings file. A file without
-// part_dictionary is that of an index without part dictionaries, one
-// without word_index that of an index with lists of words, and one without
-// text_fields that of an index without text fields, as those made before
-// the settings have.
+// part_dictionary is that of an index without part dictionaries, and one
+// without word_index that of an index with lists of words, as those made
+// before the setting have.
 type settingsFile struct {
 	SortKey        []string `json:"sort_key"`
 	TimeFields     []string `json:"time_fields"`
 	Partition      string   `json:"partition"`
 	PartDictionary bool     `json:"part_dictionary"`
 	WordIndex      *bool    `json:"word_index,omitempty"`
-	TextFields     []string `json:"text_fields"`
 }
 
 // readSettings reads the settings of the index in dir.
@@ -238,15 +209,12 @@ func readSettings(dir string) (Settings, error) {
 	}
 	wordIndex := f.WordIndex == nil || *f.WordIndex
 	s := Settings{SortKey: f.SortKey, TimeFields: f.TimeFields, Partition: partition, PartDictionary: &f.PartDictionary,
-		WordIndex: &wordIndex, TextFields: f.TextFields}
+		WordIndex: &wordIndex}
 	if s.SortKey == nil {
 		s.SortKey = []string{}
 	}
 	if s.TimeFields == nil {
 		s.TimeFields = []string{}
-	}
-	if s.TextFields == nil {
-		s.TextFields = []string{}
 	}
 
 	return s, nil
@@ -267,7 +235,7 @@ func makeIndexDir(root, index string, s Settings) error {
 	wordIndex := s.wordIndex()
 	data, err := json.MarshalIndent(settingsFile{
 		SortKey: s.SortKey, TimeFields: s.TimeFields, Partition: s.Partition.String(), PartDictionary: s.partDictionary(),
-		WordIndex: &wordIndex, TextFields: s.TextFields,
+		WordIndex: &wordIndex,
 	}, "", "  ")
 	if err != nil {
 		return err

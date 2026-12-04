@@ -14,7 +14,7 @@ func TestPlanHints(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	q := physical.PlanHints(c.Settle(nil).Plan, "main", now)
+	q := physical.PlanHints(c.Plan, "main", now)
 	if !reflect.DeepEqual(q.SearchTerms, []string{"connection", "refused"}) {
 		t.Errorf("search terms = %v", q.SearchTerms)
 	}

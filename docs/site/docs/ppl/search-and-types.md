@@ -26,7 +26,6 @@ The grammar follows OpenSearch PPL: `NOT` binds tightest, then `OR`, then
 | `us?r`, `*err*` | a token matches the wildcard pattern | no |
 | `"connection refused"` | a field holds the tokens `connection` and `refused` one after the other, any case | token filters |
 | `level=ERROR`, `host="web-01"` | the field equals the string, case-sensitive | the field's token filter |
-| `Body=payment`, `Body="failed to place order"` on a [text field](#text-fields) | the field holds the token, or the tokens one after another, any case | the field's token filter and lists of words |
 | `status=500` | the field equals 500 (a numeric string matches too) | no |
 | `host=web-*` | the whole field value matches the wildcard, case-sensitive | no |
 | `status!=500` | the field is absent or not 500 | no |
@@ -58,95 +57,13 @@ Tokens are maximal runs of letters and digits, compared in lower case.
   matches `expected 200, got 500` and `Expected: 200 (got 500)`. To match
   text character for character, punctuation included, use `like`,
   `regexp_match` or the `regex` command.
-- OpenSearch analyzes the fields mapped as `text`, so a field comparison on
-  one matches its tokens. LynxDB does the same on the
-  [text fields](#text-fields) that an index names, and compares the whole
-  value of every other field, as OpenSearch does for keyword fields.
+- OpenSearch analyzes text fields, so a field comparison on a text field
+  matches individual tokens. LynxDB compares the whole column value, as
+  OpenSearch does for keyword fields. Use `match(field, 'text')` for token
+  matching on one field.
 - A search term is two-valued: `NOT term` and `field!=value` match events
   without the field.
 - A cross-cluster prefix (`cluster:index`) is read as part of the index name.
-
-## Text fields
-
-An index names the fields whose tokens a field comparison of the search
-command matches. Set them when you create the index:
-
-```bash
-curl -s -X PUT localhost:3100/api/v1/indexes/otel_logs \
-  -H 'Content-Type: application/json' \
-  -d '{"sort_key": ["ServiceName"], "time_fields": ["Timestamp"], "text_fields": ["Body"]}'
-lynxdb query 'search source=otel_logs Body=failed ServiceName=checkout | stats count()'
-```
-
-`storage.text_fields` names them for the indexes created without the
-setting, the ones that ingest creates among them, and
-`GET /api/v1/indexes/{index}` shows them. An index keeps its text fields
-from then on, like its [other settings](../configuration/storage.md#indexes).
-
-On a text field, `=`, `!=` and `IN` read a value as a free-text term reads
-it, in that field alone:
-
-| Search term | Matches |
-| --- | --- |
-| `Body=payment` | `Body` holds the token `payment`, in any case |
-| `Body="failed to place order"` | the tokens one after another, whatever separates them, as [`match_phrase`](#searching-one-field) matches them |
-| `Body=web-01`, `Body=10.0.0.1` | a value with punctuation is the phrase of its tokens, quoted or not |
-| `Body=charg*`, `Body=c?che`, `Body=*tion` | a token matches the pattern from its start to its end |
-| `Body=*` | the field holds a value |
-| `Body=500`, `Body=true` | the token `500` or `true`; a number or a boolean that is the value of the field is not text |
-| `Body!=payment`, `NOT Body=payment` | no token of `Body` is `payment`; events without `Body` match too |
-| `Body IN (cart, "check out")` | one of the values, each read as above |
-
-The rest of the query language reads a text field as any other field:
-
-- `<`, `<=`, `>` and `>=` compare the whole value.
-- `where` compares the whole value: `where Body = 'payment'` keeps the
-  events whose `Body` is exactly `payment`.
-- A comparison on the rows of a subsearch (`search source=[ ... ] Body=x`)
-  compares the whole value; the subsearch itself reads its index as that
-  index says.
-
-A search of several indexes reads the field in each as that index says. When
-they differ, the indexes that agree are scanned together, and the commands
-that follow run for each group where they can: `where`, `eval`, `fields`,
-`rename`, `parse`, `fillnull`, `head`, `sort ... | head`, and `stats` with
-`count`, `sum`, `min` and `max`. Any other command reads the events of all
-the groups through the row operators, which is slower.
-
-`explain` shows both readings of a comparison in the logical plan, as
-`IF_TEXT(field, tokens, whole value)`, and in the optimized plan the one
-that the indexes of the query give it.
-
-A comparison on a text field reads what the matching relevance function
-reads. On the first 10,000,000 rows of the TextBench OTel logs corpus,
-loaded from Parquet into the index above (613 blocks) and compacted, on an
-Apple M4 Pro laptop with 12 cores, the best of five runs after a first one:
-
-| Query, followed by `\| stats count()` | Events | Blocks opened | Time |
-| --- | ---: | ---: | ---: |
-| `search source=otel_logs Body=payment` | 17,504 | 15 | 0.3 ms |
-| `search source=otel_logs Body="failed to place order"` | 359,777 | 223 | 6 ms |
-| `search source=otel_logs Body=charg*` | 639,274 | 613 | 8 ms |
-| `search source=otel_logs Body=*tion` | 1,181,664 | 613 | 16 ms |
-| `search source=otel_logs Body!=payment` | 9,982,496 | 613 | 0.5 ms |
-
-A word and a phrase leave out the blocks whose token filter rules them out.
-The negation of a word opens every block and passes the rows of those that
-the filter rules the word out of without reading their text. A pattern and
-its negation read the text of every block.
-
-### LynxDB behavior on text fields
-
-- OpenSearch joins the tokens of an unquoted value with OR, so its
-  `Body=web-01` matches every event with the token `web` or `01`. LynxDB
-  reads the phrase, as it does for a free-text term with punctuation.
-- Quotes make `*` and `?` characters of the value, which hold no token:
-  `Body="charg*"` searches the token `charg`. OpenSearch asks for a
-  backslash before them.
-- `Body!=payment` matches events without `Body`, as every `!=` of the
-  search command does. OpenSearch leaves them out.
-- A value without a letter or a digit, such as `Body=""`, has no token and
-  matches nothing. Compare it with `where`.
 
 ## Time modifiers
 
@@ -169,9 +86,7 @@ and `source=main host="web-01"` read the same blocks.
 
 The relevance functions search the tokens of columns, case-insensitively,
 with the same tokens as the search command. LynxDB computes no relevance
-scores, so they are plain filters. They search any field; a comparison of
-the search command searches the tokens of the [text fields](#text-fields)
-of its index.
+scores, so they are plain filters.
 
 | Function | LynxDB semantics |
 | --- | --- |

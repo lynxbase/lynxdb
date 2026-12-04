@@ -73,9 +73,6 @@ type StorageConfig struct {
 	// in an index created after it is set, lists of their frequent words;
 	// nil gives them lists, as true does.
 	WordIndex *bool `yaml:"word_index" json:"word_index"`
-	// TextFields name the fields of an index created after it is set whose
-	// words a field comparison of the search command matches.
-	TextFields []string `yaml:"text_fields" json:"text_fields"`
 }
 
 // WordIndexOn reports whether new indexes keep lists of the words of their
@@ -184,7 +181,6 @@ func DefaultConfig() *Config {
 			TimeFields: []string{"_time", "timestamp", "@timestamp", "time", "ts"},
 			SortKey:    []string{},
 			WordIndex:  &wordIndex,
-			TextFields: []string{},
 		},
 
 		Query: QueryConfig{

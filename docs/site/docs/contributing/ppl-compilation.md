@@ -19,7 +19,7 @@ the logical plan this produces.
 | --- | --- |
 | `source=main` | `Scan(main)` with the open event schema (`_time`, `_raw`, then any column) |
 | `source=a, logs-*` | `Scan(a, logs-*)`; `*` names are patterns |
-| search terms | `Filter` over the scan with `Search` predicates and comparisons; `field=value` and `field!=value` over an index are an `IfText` of the search of the field's tokens and the comparison, which the engine settles |
+| search terms | `Filter` over the scan with `Search` predicates and comparisons |
 | `earliest=`, `latest=` | `Scan.Time`, kept symbolic (`now-1h`) until execution |
 | `source=[ ... ]` | the subsearch's plan as the source |
 | `describe main` | `SourceSchema(main)` |

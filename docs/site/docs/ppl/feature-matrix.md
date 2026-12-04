@@ -49,7 +49,7 @@ entry of the [aggregation table](./aggregations.md).
 | Feature | LynxDB behavior |
 | --- | --- |
 | `search` free text | matches whole tokens of the string values of every field of the event, also inside arrays and objects, and numbers for a term of digits; wildcards match within a token (`*fused`, `us?r`); a line of text that is not JSON is searched through `_raw` and the fields extracted from it; a quoted phrase matches its tokens one after another, whatever separates them |
-| `search` field terms | exact and case-sensitive; wildcards match the whole value; on a [text field](./search-and-types.md#text-fields) of the index, `=`, `!=` and `IN` match the tokens of the field, in any case; a term is two-valued (`NOT`, `!=` match events without the field) |
+| `search` field terms | exact and case-sensitive; wildcards match the whole value; a term is two-valued (`NOT`, `!=` match events without the field) |
 | `search` sources | a cross-cluster prefix is read as part of the index name |
 | relevance functions | plain filters on the tokens of fields; no scores, and the options that order results are ignored; `multi_match`, `query_string` and `simple_query_string` give TRUE or FALSE and search every field without a list of fields; a wildcard, a regular expression and a word with a tilde match one token; a fuzzy word matches every token within its edits, with no limit of expansions; regular expressions use Lucene's syntax without `~`, `&` and `<n-m>` |
 | `stats` | `bucket_nullable` supported; rows whose `by` field is NULL or absent form one group under a NULL key; `partitions`, `allnum` and `delim` accepted without effect; output row order is unspecified |

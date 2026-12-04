@@ -42,10 +42,9 @@ type Config struct {
 	DataDir string
 	// Retention is how long events are kept; zero keeps them all.
 	Retention time.Duration
-	// Partition, TimeFields, SortKey, PartDictionary, NoWordIndex and
-	// TextFields are the settings that an index created by ingest, or with
-	// a request that leaves them out, takes; an index keeps its settings
-	// from then on.
+	// Partition, TimeFields, SortKey, PartDictionary and NoWordIndex are
+	// the settings that an index created by ingest, or with a request that
+	// leaves them out, takes; an index keeps its settings from then on.
 	//
 	// Partition is the span of time whose events are kept apart; zero
 	// means DefaultPartition.
@@ -65,9 +64,6 @@ type Config struct {
 	// NoWordIndex leaves the large text columns of the parts of an index
 	// without lists of their frequent words.
 	NoWordIndex bool
-	// TextFields name the fields whose words a field comparison of the
-	// search command matches.
-	TextFields []string
 	// MaxConcurrent bounds the queries that run at once; zero means no
 	// bound.
 	MaxConcurrent int
@@ -112,7 +108,7 @@ func Open(cfg Config) (*DB, error) {
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
-	core, err := columnar.Open(columnar.Config{Dir: cfg.Dir, TextFields: cfg.TextFields, Store: colstore.StoreOptions{
+	core, err := columnar.Open(columnar.Config{Dir: cfg.Dir, Store: colstore.StoreOptions{
 		DataDir:       cfg.DataDir,
 		TimeFields:    cfg.TimeFields,
 		SortKey:       cfg.SortKey,
@@ -186,8 +182,8 @@ func (db *DB) Stats() []columnar.IndexStats { return db.core.Stats() }
 func (db *DB) Index(name string) (columnar.IndexStats, bool) { return db.core.Index(name) }
 
 // CreateIndex is columnar.DB.Create: the settings that want leaves unset
-// are the database's Partition, TimeFields, SortKey, PartDictionary,
-// NoWordIndex and TextFields.
+// are the database's Partition, TimeFields, SortKey, PartDictionary and
+// NoWordIndex.
 func (db *DB) CreateIndex(index string, want columnar.Settings) (columnar.Settings, bool, error) {
 	return db.core.Create(index, want)
 }
@@ -244,14 +240,6 @@ func (db *DB) Compact(index string) (columnar.Compaction, bool, error) {
 	}
 
 	return db.core.Compact(index)
-}
-
-// Settle returns c with its plan as the indexes it reads now would run it:
-// the comparisons of its search commands read as the text fields of those
-// indexes say. Query settles a plan of its own accord; this is for showing
-// the plan.
-func (db *DB) Settle(c *query.Compiled) *query.Compiled {
-	return c.Settle(db.core.Indexes(DefaultSource))
 }
 
 // QueryOptions sets how a query runs.

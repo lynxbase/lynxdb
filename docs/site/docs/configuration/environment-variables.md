@@ -48,7 +48,6 @@ lynxdb query 'source=main level=ERROR | stats count() by host'
 | `LYNXDB_STORAGE_SORT_KEY` | `storage.sort_key` | empty |
 | `LYNXDB_STORAGE_PART_DICTIONARY` | `storage.part_dictionary` | `false` |
 | `LYNXDB_STORAGE_WORD_INDEX` | `storage.word_index` | `true` |
-| `LYNXDB_STORAGE_TEXT_FIELDS` | `storage.text_fields` | empty |
 
 ### Query
 

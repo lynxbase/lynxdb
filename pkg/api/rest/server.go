@@ -88,7 +88,6 @@ func NewServer(cfg Config) (*Server, error) {
 		SortKey:        cfg.Storage.SortKey,
 		PartDictionary: cfg.Storage.PartDictionary,
 		NoWordIndex:    !cfg.Storage.WordIndexOn(),
-		TextFields:     cfg.Storage.TextFields,
 		MaxConcurrent:  cfg.Query.MaxConcurrent,
 		JobTTL:         cfg.Query.JobTTL,
 		Logger:         cfg.Logger,

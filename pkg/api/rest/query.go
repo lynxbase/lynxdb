@@ -147,7 +147,7 @@ func (s *Server) executeQuery(w http.ResponseWriter, r *http.Request, req QueryR
 	queryCfg := s.currentQueryConfig()
 	limit := clampLimit(req.Limit, queryCfg)
 	if cq.c.Explain {
-		respondExplainCommand(w, s.db.Settle(cq.c))
+		respondExplainCommand(w, cq.c)
 		return
 	}
 

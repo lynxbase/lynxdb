@@ -38,8 +38,6 @@ func AppendExprChildren(dst []Expr, e Expr) []Expr {
 		return append(dst, x.Body)
 	case *InList:
 		return append(append(dst, x.X), x.List...)
-	case *IfText:
-		return append(dst, x.Then, x.Else)
 	case *Subquery:
 		return append(dst, x.Args...)
 	case *AggCall:
@@ -146,11 +144,6 @@ func withChildren(e Expr, f func(Expr) Expr) Expr {
 		list, ok := mapExprs(x.List, f)
 		if ok || nx != x.X {
 			return &InList{X: nx, List: list, Not: x.Not}
-		}
-	case *IfText:
-		nt, ne := f(x.Then), f(x.Else)
-		if nt != x.Then || ne != x.Else {
-			return &IfText{Field: x.Field, Then: nt, Else: ne}
 		}
 	case *Subquery:
 		if args, ok := mapExprs(x.Args, f); ok {

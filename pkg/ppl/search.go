@@ -12,9 +12,7 @@ import (
 // Search expressions follow Lucene query-string semantics: a term matches or
 // does not, so NOT, != and missing fields are two-valued. Free-text terms
 // search the tokens of the string values of every field of the event,
-// case-insensitively. A field comparison compares values exactly, and on a
-// text field of the index it reads, = and != search the tokens of the field
-// instead; which fields those are is the index's to say when the query runs.
+// case-insensitively; field comparisons compare values exactly.
 
 func (c *compiler) search(cmd *ast.SearchCommand) (*pipe, error) {
 	var node ir.Node
@@ -51,8 +49,7 @@ func (c *compiler) search(cmd *ast.SearchCommand) (*pipe, error) {
 			node = &cp
 		}
 		if rest != nil {
-			// The events of a subsearch come from no one index.
-			pred, err := c.searchPredicate(rest, node.Schema(), cmd.Sub == nil)
+			pred, err := c.searchPredicate(rest, node.Schema())
 			if err != nil {
 				return nil, err
 			}
@@ -130,33 +127,30 @@ func definitely(e ir.Expr) ir.Expr {
 	return callIR("coalesce", e, ir.BoolLit(false))
 }
 
-// searchPredicate lowers a search expression over rows of the schema s;
-// index is set for the events of an index, whose text fields change how a
-// comparison reads.
-func (c *compiler) searchPredicate(e ast.SearchExpr, s ir.Schema, index bool) (ir.Expr, error) {
+func (c *compiler) searchPredicate(e ast.SearchExpr, s ir.Schema) (ir.Expr, error) {
 	switch n := e.(type) {
 	case *ast.SearchAnd:
-		l, err := c.searchPredicate(n.L, s, index)
+		l, err := c.searchPredicate(n.L, s)
 		if err != nil {
 			return nil, err
 		}
-		r, err := c.searchPredicate(n.R, s, index)
+		r, err := c.searchPredicate(n.R, s)
 		if err != nil {
 			return nil, err
 		}
 		return ir.And(l, r), nil
 	case *ast.SearchOr:
-		l, err := c.searchPredicate(n.L, s, index)
+		l, err := c.searchPredicate(n.L, s)
 		if err != nil {
 			return nil, err
 		}
-		r, err := c.searchPredicate(n.R, s, index)
+		r, err := c.searchPredicate(n.R, s)
 		if err != nil {
 			return nil, err
 		}
 		return &ir.Binary{Op: ir.OpOr, L: l, R: r, T: ir.Bool}, nil
 	case *ast.SearchNot:
-		x, err := c.searchPredicate(n.X, s, index)
+		x, err := c.searchPredicate(n.X, s)
 		if err != nil {
 			return nil, err
 		}
@@ -164,12 +158,12 @@ func (c *compiler) searchPredicate(e ast.SearchExpr, s ir.Schema, index bool) (i
 	case *ast.SearchText:
 		return textSearch(n), nil
 	case *ast.SearchCompare:
-		return c.searchCompare(n, s, index)
+		return c.searchCompare(n, s)
 	case *ast.SearchIn:
 		var out ir.Expr
 		for i := range n.Values {
 			v := n.Values[i]
-			p, err := c.searchCompare(&v, s, index)
+			p, err := c.searchCompare(&v, s)
 			if err != nil {
 				return nil, err
 			}
@@ -217,46 +211,11 @@ func tokenize(s string) []string {
 
 var searchOps = map[string]ir.BinaryOp{"=": ir.OpEq, "!=": ir.OpNe, "<": ir.OpLt, "<=": ir.OpLe, ">": ir.OpGt, ">=": ir.OpGe}
 
-// searchCompare lowers field <op> value. With index set, = and != on a
-// field that can hold text have two readings, of which the index of an
-// event picks one: the tokens of a text field, and the whole value of any
-// other.
-func (c *compiler) searchCompare(n *ast.SearchCompare, s ir.Schema, index bool) (ir.Expr, error) {
+func (c *compiler) searchCompare(n *ast.SearchCompare, s ir.Schema) (ir.Expr, error) {
 	f, err := resolve(n.Field, s)
 	if err != nil {
 		return nil, err
 	}
-	op := searchOps[n.Op]
-	if op != ir.OpEq && op != ir.OpNe {
-		v, err := c.searchValue(n, f, s)
-		if err != nil {
-			return nil, err
-		}
-		return &ir.Binary{Op: op, L: f, R: v, T: ir.Bool}, nil
-	}
-	var equal ir.Expr
-	if !n.Quoted && !n.Numeric && !n.Bool && strings.ContainsAny(n.Value, "*?") {
-		equal = callIR("like", toStringArg(f), ir.StringLit(globToLike(n.Value)), ir.BoolLit(true))
-	} else {
-		v, err := c.searchValue(n, f, s)
-		if err != nil {
-			return nil, err
-		}
-		equal = &ir.Binary{Op: ir.OpEq, L: f, R: v, T: ir.Bool}
-	}
-	if kind := f.Type().Kind; index && (kind == ir.KindString || kind == ir.KindAny) {
-		equal = &ir.IfText{Field: f.Name, Then: tokenCompare(n, f), Else: equal}
-	}
-	if op == ir.OpNe {
-		return &ir.Unary{Op: ir.OpNot, X: definitely(equal), T: ir.Bool}, nil
-	}
-	return equal, nil
-}
-
-// searchValue returns the value of a comparison as the field compares it:
-// a number or a boolean as it is written, and anything else as text, or as
-// a time for a field of times.
-func (c *compiler) searchValue(n *ast.SearchCompare, f *ir.FieldRef, s ir.Schema) (ir.Expr, error) {
 	var v ir.Expr
 	switch {
 	case n.Numeric:
@@ -267,31 +226,25 @@ func (c *compiler) searchValue(n *ast.SearchCompare, f *ir.FieldRef, s ir.Schema
 		}
 	case n.Bool:
 		v = ir.BoolLit(strings.EqualFold(n.Value, "true"))
+	case !n.Quoted && (n.Op == "=" || n.Op == "!=") && strings.ContainsAny(n.Value, "*?"):
+		var m ir.Expr = callIR("like", toStringArg(f), ir.StringLit(globToLike(n.Value)), ir.BoolLit(true))
+		if n.Op == "!=" {
+			m = &ir.Unary{Op: ir.OpNot, X: definitely(m), T: ir.Bool}
+		}
+		return m, nil
 	}
 	if v == nil {
 		v = ir.StringLit(n.Value)
 	}
 	x := &ectx{c: c, schema: s}
-	return x.coerceForCompare(n, f, v)
-}
-
-// tokenCompare returns field = value as a text field reads it: by the
-// tokens of the field, as a free-text term searches those of the event and
-// as OpenSearch searches a field mapped as text. A value with a wildcard is
-// a pattern that one token matches, and a star alone asks for a field with
-// a value. Any other value is its tokens one after another, which is the
-// word for one token; a value without a token matches nothing.
-func tokenCompare(n *ast.SearchCompare, f *ir.FieldRef) ir.Expr {
-	if !n.Quoted && strings.ContainsAny(n.Value, "*?") {
-		if n.Value == "*" {
-			return holdsValue(queryField{ref: f})
-		}
-		return globSearch(f.Name, n.Value)
+	if v, err = x.coerceForCompare(n, f, v); err != nil {
+		return nil, err
 	}
-	if tokens := tokenize(n.Value); len(tokens) != 0 {
-		return phraseSearch(f.Name, tokens, 0, false)
+	op := searchOps[n.Op]
+	if op == ir.OpNe {
+		return &ir.Unary{Op: ir.OpNot, X: definitely(&ir.Binary{Op: ir.OpEq, L: f, R: v, T: ir.Bool}), T: ir.Bool}, nil
 	}
-	return ir.BoolLit(false)
+	return &ir.Binary{Op: op, L: f, R: v, T: ir.Bool}, nil
 }
 
 // globToLike converts a search wildcard pattern to a LIKE pattern.

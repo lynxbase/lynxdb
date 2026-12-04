@@ -42,8 +42,6 @@ func (t testTables) Names() []string {
 	return names
 }
 
-func (testTables) TextFields(string) []string { return nil }
-
 func tableOf(t testing.TB, docs ...string) *colstore.Table {
 	t.Helper()
 	batch := shred.NewBatch(shred.Options{TimeField: "ts"})

@@ -946,7 +946,7 @@ func (t *translator) operations(e ir.Expr) (*exec.Expr, error) {
 		}
 
 		return t.native(newFunc, []ir.Expr{e.X})
-	case *ir.InList, *ir.Search, *ir.IfText:
+	case *ir.InList, *ir.Search:
 		return t.pred(e, false)
 	case *ir.Call:
 		return t.call(e)
@@ -1440,10 +1440,6 @@ func (t *translator) pred(e ir.Expr, not bool) (*exec.Expr, error) {
 		}
 
 		return exec.Or(any...), nil
-	case *ir.IfText:
-		// The rows of an executor's plan come with no text fields: the
-		// engine has settled the predicate for the rows of an index.
-		return t.pred(e.Else, not)
 	case *ir.Search:
 		p, err := t.search(e)
 		if err != nil || !not {

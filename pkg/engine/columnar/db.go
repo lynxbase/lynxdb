@@ -25,8 +25,6 @@ type Config struct {
 	// partition span and the dictionaries of its parts are the settings of
 	// an index created without its own.
 	Store colstore.StoreOptions
-	// TextFields are the text fields of an index created without its own.
-	TextFields []string
 }
 
 // ErrClosed reports the use of a database after Close.
@@ -128,11 +126,11 @@ func (db *DB) open(index string) (*colstore.Store, error) {
 }
 
 // create makes an index with the settings of want, those that want leaves
-// unset taken from the configuration, and opens it: its directory comes
+// unset taken from the store options, and opens it: its directory comes
 // into being with the settings in it, made durable, or not at all. The
 // caller holds the lock for writing.
 func (db *DB) create(index string, want Settings) (*colstore.Store, error) {
-	if err := makeIndexDir(db.cfg.Dir, index, want.fill(storeSettings(db.cfg.Store, db.cfg.TextFields))); err != nil {
+	if err := makeIndexDir(db.cfg.Dir, index, want.fill(storeSettings(db.cfg.Store))); err != nil {
 		return nil, fmt.Errorf("columnar: index %s: %w", index, err)
 	}
 
@@ -140,7 +138,7 @@ func (db *DB) create(index string, want Settings) (*colstore.Store, error) {
 }
 
 // Create creates an index with the settings of want, those that want
-// leaves unset taken from the configuration, and returns its settings and
+// leaves unset taken from the store options, and returns its settings and
 // whether it created it. An index that exists keeps its settings: Create
 // returns them when they agree with every setting that want sets, else an
 // error wrapping ErrSettingsConflict. Settings that an index cannot take
@@ -292,17 +290,13 @@ func (db *DB) Query(ctx context.Context, plan *ir.Plan, opts Options) (*Result, 
 }
 
 // queryTables pins one version of each source for every scan of the query,
-// including later reads by joins, schema discovery and subqueries, and the
-// text fields of the source with it.
+// including later reads by joins, schema discovery and subqueries.
 type queryTables struct {
 	parts map[string]*colstore.Snapshot
-	text  map[string][]string
 	names func() []string
 }
 
 func (t queryTables) Names() []string { return t.names() }
-
-func (t queryTables) TextFields(name string) []string { return t.text[name] }
 
 func (t queryTables) Snapshot(name string) (*colstore.Snapshot, bool) {
 	s := t.parts[name]
@@ -322,7 +316,7 @@ func (t queryTables) release() {
 }
 
 func (db *DB) querySources(ctx context.Context, plan *ir.Plan, defaultSource string) (queryTables, error) {
-	tables := queryTables{parts: make(map[string]*colstore.Snapshot), text: make(map[string][]string), names: sync.OnceValue(db.Names)}
+	tables := queryTables{parts: make(map[string]*colstore.Snapshot), names: sync.OnceValue(db.Names)}
 	var pinErr error
 	pin := func(sources []ir.Source) {
 		names, _ := sourceNames(sources, defaultSource, tables.Names)
@@ -339,7 +333,6 @@ func (db *DB) querySources(ctx context.Context, plan *ir.Plan, defaultSource str
 			if pinErr != nil {
 				return
 			}
-			tables.text[name] = db.TextFields(name)
 		}
 	}
 	ir.WalkPlan(plan.Root, func(n ir.Node) bool {

@@ -211,19 +211,6 @@ var envBindings = []envBinding{
 			return nil
 		},
 		func(c *Config) string { return strconv.FormatBool(c.Storage.WordIndexOn()) }},
-	{LYNXDB_STORAGE_TEXT_FIELDS, "storage.text_fields",
-		func(c *Config, v string) error {
-			fields := []string{}
-			for _, f := range strings.Split(v, ",") {
-				if f = strings.TrimSpace(f); f != "" {
-					fields = append(fields, f)
-				}
-			}
-			c.Storage.TextFields = fields
-
-			return nil
-		},
-		func(c *Config) string { return strings.Join(c.Storage.TextFields, ",") }},
 
 	// Query
 	{LYNXDB_QUERY_SYNC_TIMEOUT, "query.sync_timeout",

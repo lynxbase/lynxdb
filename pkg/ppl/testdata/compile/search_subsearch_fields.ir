@@ -1,3 +1,0 @@
-Filter((Body = "payment") AND NOT coalesce(Body = "refund", FALSE))
-└─ Project(Body)
-   └─ Scan(logs)

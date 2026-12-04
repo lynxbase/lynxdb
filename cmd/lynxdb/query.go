@@ -351,8 +351,7 @@ func checkLocalQuery(q string) (done bool, err error) {
 		return true, compileError(q, err)
 	}
 	if c.Explain {
-		// Local input is loaded into an index without text fields.
-		fmt.Print(query.Explain(c.Settle(nil)))
+		fmt.Print(query.Explain(c))
 		return true, nil
 	}
 	return false, nil
@@ -449,8 +448,7 @@ func runLocalExplain(q string, opts query.Options) error {
 	if err != nil {
 		return compileError(q, err)
 	}
-	// Local input is loaded into an index without text fields.
-	fmt.Print(query.Explain(c.Settle(nil)))
+	fmt.Print(query.Explain(c))
 	return nil
 }
 

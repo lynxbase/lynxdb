@@ -102,47 +102,6 @@ through. `_time` is always kept. Any other operator (`Window`, `Unnest`,
 input, so a scan below it reads every column, as does a plan whose output
 is not narrowed by `fields` or `stats`.
 
-## Settling text fields
-
-`opt.SettleText` is not a rule of `Optimize`: the engine applies it to the
-optimized plan when a query runs, because it needs the `text_fields` of the
-indexes that the query reads, and a compiled plan is cached by its text
-alone. It replaces every `IfText` by one of its two readings:
-
-- In a filter directly above a scan, `Then` when every index of the scan
-  names the field among its text fields and `Else` when none does. The scan
-  then takes the pruning predicates of the settled filter, as `prune-scan`
-  would have given them.
-- When the indexes of the scan disagree, the scan becomes a `Union` of one
-  `Filter` over one `Scan` for each group of indexes that read every field
-  of the filter alike.
-- Anywhere else, `Else`: rows that are not the events of an index have no
-  text field.
-
-The operators above such a union move into its branches where each group
-can run them for itself, so that the columnar executor takes each branch
-whole: `Filter`, `Compute`, `Project`, `RenameColumns`, `Extract` and
-`FillNull` as they are; `Limit` and `TopN` with a bound of `count + offset`
-in each branch and the operator itself kept above the union; an `Aggregate`
-whose functions are `count`, `sum`, `min` and `max` in each branch, with an
-aggregate above the union that sums the counts and the sums and takes the
-smallest and the largest. Any other operator reads the union.
-
-```
-search source=otel_* Body=payment | sort - _time | head 10
-```
-
-```
-TopN(10, _time DESC NULLS LAST)
-└─ Union(2 inputs)
-   ├─ TopN(10, _time DESC NULLS LAST)
-   │  └─ Filter(SEARCH_WORD(Body, "payment"))
-   │     └─ Scan(otel_logs)
-   └─ TopN(10, _time DESC NULLS LAST)
-      └─ Filter(Body = "payment")
-         └─ Scan(otel_plain) prune=Body = "payment"
-```
-
 ## What the optimizer does not do
 
 There is no predicate pushdown through other operators (a `where` after

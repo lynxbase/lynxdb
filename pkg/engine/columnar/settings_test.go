@@ -45,8 +45,7 @@ func TestCreateGivesAnIndexSettingsOfItsOwnThatOutliveTheConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	off, on := false, true
-	want := Settings{SortKey: []string{"n"}, TimeFields: []string{"ts"}, Partition: 24 * time.Hour, PartDictionary: &off, WordIndex: &on,
-		TextFields: []string{}}
+	want := Settings{SortKey: []string{"n"}, TimeFields: []string{"ts"}, Partition: 24 * time.Hour, PartDictionary: &off, WordIndex: &on}
 	got, created, err := db.Create("bench", Settings{SortKey: []string{"n"}, Partition: 24 * time.Hour})
 	if err != nil || !created || !reflect.DeepEqual(got, want) {
 		t.Fatalf("create: %+v, created %v, %v", got, created, err)
@@ -78,14 +77,13 @@ func TestCreateGivesAnIndexSettingsOfItsOwnThatOutliveTheConfig(t *testing.T) {
 	cfg := testConfig(dir)
 	cfg.Store.SortKey, cfg.Store.TimeField, cfg.Store.TimeFields, cfg.Store.Partition = []string{"level"}, "", []string{"time"}, 2*time.Hour
 	cfg.Store.Part.Dictionary, cfg.Store.Part.NoWordIndex = true, true
-	cfg.TextFields = []string{"msg"}
 	if db, err = Open(cfg); err != nil {
 		t.Fatal(err)
 	}
 	defer db.Close()
 	for index, want := range map[string]Settings{
 		"bench": want,
-		"web":   {SortKey: []string{"host"}, TimeFields: []string{"ts"}, Partition: time.Hour, PartDictionary: &off, WordIndex: &on, TextFields: []string{}},
+		"web":   {SortKey: []string{"host"}, TimeFields: []string{"ts"}, Partition: time.Hour, PartDictionary: &off, WordIndex: &on},
 	} {
 		if st, ok := db.Index(index); !ok || !reflect.DeepEqual(st.Settings, want) {
 			t.Fatalf("%s after reopening: %+v, %v", index, st.Settings, ok)
@@ -101,7 +99,7 @@ func TestCreateGivesAnIndexSettingsOfItsOwnThatOutliveTheConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	if st, _ := db.Index("new"); !reflect.DeepEqual(st.Settings, Settings{SortKey: []string{"level"}, TimeFields: []string{"time"}, Partition: 2 * time.Hour, PartDictionary: &on,
-		WordIndex: &off, TextFields: []string{"msg"}}) {
+		WordIndex: &off}) {
 		t.Fatalf("an index made by ingest: %+v", st.Settings)
 	}
 }
@@ -156,8 +154,6 @@ func TestCreateRefusesSettingsAnIndexCannotTake(t *testing.T) {
 		{SortKey: []string{".a"}},
 		{TimeFields: []string{"t", "t"}},
 		{TimeFields: []string{"a\tb"}},
-		{TextFields: []string{"msg", "msg"}},
-		{TextFields: []string{"a."}},
 		{Partition: time.Second},
 		{Partition: 400 * 24 * time.Hour},
 		{Partition: -time.Hour},
@@ -363,8 +359,7 @@ func TestSettingsFileWithoutPartDictionaryIsAnIndexWithoutThem(t *testing.T) {
 	}
 	defer db.Close()
 	off, on := false, true
-	want := Settings{SortKey: []string{}, TimeFields: []string{"ts"}, Partition: time.Hour, PartDictionary: &off, WordIndex: &on,
-		TextFields: []string{}}
+	want := Settings{SortKey: []string{}, TimeFields: []string{"ts"}, Partition: time.Hour, PartDictionary: &off, WordIndex: &on}
 	if st, ok := db.Index("old"); !ok || !reflect.DeepEqual(st.Settings, want) {
 		t.Fatalf("the index of a settings file without part_dictionary: %+v, %v", st.Settings, ok)
 	}
@@ -501,54 +496,5 @@ func TestWordIndexIsASettingOfAnIndex(t *testing.T) {
 		if st, ok := db.Index(index); !ok || st.Settings.WordIndex == nil || *st.Settings.WordIndex != want {
 			t.Fatalf("%s reopened: %+v, %v, want word_index %v", index, st.Settings, ok, want)
 		}
-	}
-}
-
-func TestTextFieldsAreASettingOfAnIndex(t *testing.T) {
-	dir := t.TempDir()
-	cfg := testConfig(dir)
-	cfg.TextFields = []string{"msg"}
-	db, err := Open(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for index, c := range map[string]struct{ set, want []string }{
-		"default": {nil, []string{"msg"}},
-		"none":    {[]string{}, []string{}},
-		"own":     {[]string{"body", "attrs.note"}, []string{"body", "attrs.note"}},
-	} {
-		if got, created, err := db.Create(index, Settings{TextFields: c.set}); err != nil || !created || !reflect.DeepEqual(got.TextFields, c.want) {
-			t.Fatalf("create %s: %+v, created %v, %v", index, got, created, err)
-		}
-	}
-	// The fields are a set: their order is not a difference.
-	for _, same := range [][]string{nil, {"body", "attrs.note"}, {"attrs.note", "body"}} {
-		if _, created, err := db.Create("own", Settings{TextFields: same}); err != nil || created {
-			t.Fatalf("create own again with %v: created %v, %v", same, created, err)
-		}
-	}
-	for index, other := range map[string][]string{"own": {"body"}, "none": {"msg"}, "default": {}} {
-		if _, _, err := db.Create(index, Settings{TextFields: other}); !errors.Is(err, ErrSettingsConflict) || !strings.Contains(err.Error(), "text_fields") {
-			t.Fatalf("create %s with the text fields %v: %v", index, other, err)
-		}
-	}
-	if err := db.Close(); err != nil {
-		t.Fatal(err)
-	}
-
-	// Another configuration leaves the text fields of the indexes that
-	// exist as they are.
-	cfg.TextFields = nil
-	if db, err = Open(cfg); err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	for index, want := range map[string][]string{"default": {"msg"}, "none": {}, "own": {"body", "attrs.note"}} {
-		if st, ok := db.Index(index); !ok || !reflect.DeepEqual(st.Settings.TextFields, want) {
-			t.Fatalf("%s after reopening: %+v, %v", index, st.Settings, ok)
-		}
-	}
-	if got, _, err := db.Create("later", Settings{}); err != nil || !reflect.DeepEqual(got.TextFields, []string{}) {
-		t.Fatalf("an index made without text fields in the configuration: %+v, %v", got, err)
 	}
 }
