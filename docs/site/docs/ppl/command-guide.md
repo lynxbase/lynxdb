@@ -257,8 +257,9 @@ source=main | rex field=msg mode=sed "s/completed/done/"
 ```
 
 Extract mode, with `max_match` collecting several matches into an array, and
-sed mode (`s/regex/replacement/` with an optional `g`). `offset_field` fails
-with `UNSUPPORTED_FEATURE`.
+sed mode: `s/regex/replacement/` replaces the first match, `s/regex/replacement/g`
+every match, and `\1` to `\9` in the replacement insert the groups of the regex.
+`offset_field` fails with `UNSUPPORTED_FEATURE`.
 
 ### regex
 
