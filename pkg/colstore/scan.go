@@ -84,6 +84,9 @@ type ColumnTokens struct {
 	// Value, when set, is the string that the column of every matching
 	// row equals, which the counts in a part's footer decide alone.
 	Value []byte
+	// Match, when set, reports whether a value of a counted column
+	// satisfies the pattern that requires these tokens.
+	Match func([]byte) bool
 }
 
 // TokenTest is a test of a block's token filters that every block with a
@@ -128,18 +131,37 @@ const unheld = anyColumn - 2
 // hold matching rows.
 func decideCounted(ids []uint32, p *part.Part, sets []ColumnTokens) bool {
 	for k := range sets {
-		if sets[k].Value == nil || ids[k] == anyColumn {
+		if ids[k] == anyColumn {
 			continue
 		}
 		counts, ok := p.Counts(ids[k])
-		if !ok {
+		if !ok || (sets[k].Value == nil && sets[k].Match == nil) {
+			if len(sets[k].Hashes) == 0 {
+				ids[k] = unprobed
+			}
 			continue
 		}
-		i := slices.IndexFunc(counts.Values, func(v []byte) bool { return bytes.Equal(v, sets[k].Value) })
-		if i < 0 {
+		if sets[k].Value != nil {
+			i := slices.IndexFunc(counts.Values, func(v []byte) bool { return bytes.Equal(v, sets[k].Value) })
+			if i < 0 {
+				return false
+			}
+			if counts.Rows[i] >= uint64(p.NumBlocks()) {
+				ids[k] = unprobed
+			}
+			continue
+		}
+		matched := false
+		for _, v := range counts.Values {
+			if sets[k].Match(v) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
 			return false
 		}
-		if counts.Rows[i] >= uint64(p.NumBlocks()) {
+		if len(sets[k].Hashes) == 0 {
 			ids[k] = unprobed
 		}
 	}
@@ -281,6 +303,9 @@ func passTest(p *part.Part, i int, t *TokenTest, ids []uint32, probe bool) (bool
 // in the column it names.
 func BlockMayContain(p *part.Part, i int, sets []ColumnTokens) (bool, error) {
 	for s := range sets {
+		if len(sets[s].Hashes) == 0 {
+			continue
+		}
 		id := anyColumn
 		if sets[s].Path != "" {
 			var ok bool
@@ -488,7 +513,7 @@ func (s *Snapshot) Scan(ctx context.Context, opts ScanOptions, fn BlockFunc) (Sc
 		nextBatch := 1
 		if opts.Kept != nil && st.SkippedByToken > st.Blocks*int64(max(opts.Workers, 1)) && len(parts) > end {
 			have, want := opts.Kept()
-			if have < want && slices.ContainsFunc(opts.ColumnTokens, func(set ColumnTokens) bool { return set.Value != nil }) {
+			if have < want && slices.ContainsFunc(opts.ColumnTokens, func(set ColumnTokens) bool { return set.Value != nil || set.Match != nil }) {
 				nextBatch = min(2*partBatch, max(opts.Workers, 1))
 			}
 		}
