@@ -153,7 +153,6 @@ pkg/ingest/
 | `internal/output` | Result formatters for the CLI (JSON, NDJSON, table, CSV, TSV, raw, ...) |
 | `internal/ui` | CLI theme and rendering components |
 | `internal/buildinfo` | Version, commit and build date injected with `-ldflags` |
-| `internal/glob` | Glob matching (`*`, `**`, `?`, classes, braces) |
 
 ## `test/`
 
