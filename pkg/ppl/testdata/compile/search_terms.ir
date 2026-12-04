@@ -1,2 +1,2 @@
-Filter((SEARCH_WORD(_raw, "ERROR") AND SEARCH_PHRASE(_raw, "connection refused")) AND (status = 500))
+Filter((SEARCH_WORD(_raw, "ERROR") AND SEARCH_PHRASE(_raw, "connection refused")) AND (SEARCH_WORD(status, "500") OR number_equals(status, 500)))
 └─ Scan(logs) time=[now-1h@h, now)

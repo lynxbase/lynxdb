@@ -12,7 +12,10 @@ import (
 // Search expressions follow Lucene query-string semantics: a term matches or
 // does not, so NOT, != and missing fields are two-valued. Free-text terms
 // search the tokens of the string values of every field of the event,
-// case-insensitively; field comparisons compare values exactly.
+// case-insensitively. Field equality and IN match a field's tokens
+// case-insensitively (and numbers or booleans for numeric or boolean values),
+// punctuated wildcards match the whole value, and range comparisons compare
+// values.
 
 func (c *compiler) search(cmd *ast.SearchCommand) (*pipe, error) {
 	var node ir.Node
@@ -120,8 +123,7 @@ func containsTimeModifier(e ast.SearchExpr) bool {
 }
 
 func definitely(e ir.Expr) ir.Expr {
-	switch e.(type) {
-	case *ir.Search:
+	if s, ok := e.(*ir.Search); ok && s.Field == "" {
 		return e
 	}
 	return callIR("coalesce", e, ir.BoolLit(false))
@@ -216,35 +218,101 @@ func (c *compiler) searchCompare(n *ast.SearchCompare, s ir.Schema) (ir.Expr, er
 	if err != nil {
 		return nil, err
 	}
+	op := searchOps[n.Op]
+	if op != ir.OpEq && op != ir.OpNe {
+		v, err := c.searchValue(n, f, s)
+		if err != nil {
+			return nil, err
+		}
+		return &ir.Binary{Op: op, L: f, R: v, T: ir.Bool}, nil
+	}
+	if f.Type().Kind != ir.KindString && f.Type().Kind != ir.KindAny {
+		v, err := c.searchValue(n, f, s)
+		if err != nil {
+			return nil, err
+		}
+		equal := &ir.Binary{Op: ir.OpEq, L: f, R: v, T: ir.Bool}
+		if op == ir.OpNe {
+			return &ir.Unary{Op: ir.OpNot, X: definitely(equal), T: ir.Bool}, nil
+		}
+		return equal, nil
+	}
+	var equal ir.Expr
+	switch {
+	case !n.Quoted && strings.ContainsAny(n.Value, "*?"):
+		switch {
+		case n.Value == "*":
+			equal = holdsValue(queryField{ref: f})
+		case isTokenGlob(n.Value):
+			equal = globSearch(f.Name, n.Value)
+		default:
+			equal = callIR("like", toStringArg(f), ir.StringLit(globToLike(n.Value)), ir.BoolLit(false))
+		}
+	case n.Numeric && strings.HasPrefix(n.Value, "-") && f.Type().Kind == ir.KindAny:
+		v, err := c.searchValue(n, f, s)
+		if err != nil {
+			return nil, err
+		}
+		equal = &ir.Binary{Op: ir.OpEq, L: f, R: v, T: ir.Bool}
+	default:
+		tokens := tokenize(n.Value)
+		if len(tokens) == 0 {
+			equal = ir.BoolLit(false)
+		} else {
+			equal = phraseSearch(f.Name, tokens, 0, false)
+			if f.Type().Kind == ir.KindAny {
+				if n.Numeric {
+					if numLit, ok := parseSearchNumber(n.Value); ok {
+						equal = &ir.Binary{Op: ir.OpOr, L: equal, R: callIR("number_equals", f, numLit), T: ir.Bool}
+					}
+				}
+				if n.Bool {
+					b := ir.BoolLit(strings.EqualFold(n.Value, "true"))
+					equal = &ir.Binary{Op: ir.OpOr, L: equal, R: &ir.Binary{Op: ir.OpEq, L: f, R: b, T: ir.Bool}, T: ir.Bool}
+				}
+			}
+		}
+	}
+	if op == ir.OpNe {
+		return &ir.Unary{Op: ir.OpNot, X: definitely(equal), T: ir.Bool}, nil
+	}
+	return equal, nil
+}
+
+func (c *compiler) searchValue(n *ast.SearchCompare, f *ir.FieldRef, s ir.Schema) (ir.Expr, error) {
 	var v ir.Expr
 	switch {
 	case n.Numeric:
-		if i, err := strconv.ParseInt(n.Value, 10, 64); err == nil {
-			v = ir.IntLit(i)
-		} else if fl, err := strconv.ParseFloat(n.Value, 64); err == nil {
-			v = ir.FloatLit(fl)
+		if numLit, ok := parseSearchNumber(n.Value); ok {
+			v = numLit
 		}
 	case n.Bool:
 		v = ir.BoolLit(strings.EqualFold(n.Value, "true"))
-	case !n.Quoted && (n.Op == "=" || n.Op == "!=") && strings.ContainsAny(n.Value, "*?"):
-		var m ir.Expr = callIR("like", toStringArg(f), ir.StringLit(globToLike(n.Value)), ir.BoolLit(true))
-		if n.Op == "!=" {
-			m = &ir.Unary{Op: ir.OpNot, X: definitely(m), T: ir.Bool}
-		}
-		return m, nil
 	}
 	if v == nil {
 		v = ir.StringLit(n.Value)
 	}
 	x := &ectx{c: c, schema: s}
-	if v, err = x.coerceForCompare(n, f, v); err != nil {
-		return nil, err
+	return x.coerceForCompare(n, f, v)
+}
+
+func parseSearchNumber(text string) (ir.Expr, bool) {
+	if i, err := strconv.ParseInt(text, 10, 64); err == nil {
+		return ir.IntLit(i), true
 	}
-	op := searchOps[n.Op]
-	if op == ir.OpNe {
-		return &ir.Unary{Op: ir.OpNot, X: definitely(&ir.Binary{Op: ir.OpEq, L: f, R: v, T: ir.Bool}), T: ir.Bool}, nil
+	if fl, err := strconv.ParseFloat(text, 64); err == nil {
+		return ir.FloatLit(fl), true
 	}
-	return &ir.Binary{Op: op, L: f, R: v, T: ir.Bool}, nil
+	return nil, false
+}
+
+func isTokenGlob(s string) bool {
+	for _, r := range s {
+		if r != '*' && r != '?' && !unicode.IsLetter(r) && !unicode.IsDigit(r) {
+			return false
+		}
+	}
+	return true
 }
 
 // globToLike converts a search wildcard pattern to a LIKE pattern.

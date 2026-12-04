@@ -18,7 +18,10 @@ func TestPlanHints(t *testing.T) {
 	if !reflect.DeepEqual(q.SearchTerms, []string{"connection", "refused"}) {
 		t.Errorf("search terms = %v", q.SearchTerms)
 	}
-	if len(q.FieldPredicates) != 1 || q.FieldPredicates[0] != (physical.FieldEqual{Field: "host", Value: "db-1"}) {
+	if !reflect.DeepEqual(q.FieldTerms, []physical.FieldEqual{{Field: "host", Value: "db"}, {Field: "host", Value: "1"}}) {
+		t.Errorf("field terms = %+v", q.FieldTerms)
+	}
+	if len(q.FieldPredicates) != 0 {
 		t.Errorf("field predicates = %+v", q.FieldPredicates)
 	}
 	if q.TimeBounds == nil || !q.TimeBounds.Earliest.Equal(now.Add(-time.Hour)) || !q.TimeBounds.Latest.IsZero() {

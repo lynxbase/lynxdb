@@ -1,0 +1,2 @@
+Filter(((((((((((SEARCH_WORD(Body, "payment") AND SEARCH_PHRASE(Body, "failed to place order")) AND SEARCH_PREFIX(Body, "charg")) AND SEARCH_GLOB(Body, "*tion")) AND NOT is_null(Body)) AND SEARCH_PHRASE(host, "web 01")) AND like(host, "web-%", FALSE)) AND (SEARCH_WORD(status, "500") OR number_equals(status, 500))) AND (SEARCH_WORD(ok, "true") OR (ok = TRUE))) AND NOT coalesce(SEARCH_WORD(Body, "payment"), FALSE)) AND (SEARCH_WORD(level, "WARN") OR SEARCH_WORD(level, "ERROR"))) AND SEARCH_WORD(Body, "charg"))
+└─ Scan(logs)

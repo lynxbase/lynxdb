@@ -248,12 +248,15 @@ func (s *pruneSet) contains(e ir.Expr) bool {
 }
 
 // indexable reports whether a predicate can be answered or narrowed by the
-// term index, blooms or zone maps: raw-text searches, a column equal to a
-// string literal, and disjunctions of raw-text words.
+// term index, blooms or zone maps: token-index searches, a column equal to a
+// string literal, and disjunctions of words over the same scope.
 func indexable(e ir.Expr) bool {
 	switch x := e.(type) {
 	case *ir.Search:
-		return x.Field == "" && x.Mode != ir.SearchRegex && x.Mode != ir.SearchSubstring
+		switch x.Mode {
+		case ir.SearchWord, ir.SearchPhrase, ir.SearchPhrasePrefix, ir.SearchPrefix, ir.SearchGlob:
+			return true
+		}
 	case *ir.Binary:
 		switch x.Op {
 		case ir.OpEq:
@@ -264,20 +267,24 @@ func indexable(e ir.Expr) bool {
 				return isStr
 			}
 		case ir.OpOr:
-			// A disjunction of raw-text words is indexable exactly when
-			// both sides are words, which makes them indexable too.
-			return isWord(x)
+			_, ok := wordScope(x)
+			return ok
 		}
 	}
 	return false
 }
 
-func isWord(e ir.Expr) bool {
+func wordScope(e ir.Expr) (string, bool) {
 	if b, ok := e.(*ir.Binary); ok && b.Op == ir.OpOr {
-		return isWord(b.L) && isWord(b.R)
+		lf, lok := wordScope(b.L)
+		rf, rok := wordScope(b.R)
+		return lf, lok && rok && lf == rf
 	}
 	s, ok := e.(*ir.Search)
-	return ok && s.Mode == ir.SearchWord && s.Field == ""
+	if !ok || s.Mode != ir.SearchWord {
+		return "", false
+	}
+	return s.Field, true
 }
 
 // timeRangeToScan narrows a scan's time range by comparisons of the time
