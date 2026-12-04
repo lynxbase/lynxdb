@@ -185,3 +185,56 @@ func TestQueryExplain_StatsQuery(t *testing.T) {
 		t.Fatalf("fields_read = %v, want host", fieldsRead)
 	}
 }
+
+func TestSearchFieldTermsAndExplain(t *testing.T) {
+	srv, cleanup := startTestServer(t)
+	defer cleanup()
+
+	ingestNDJSON(t, srv.Addr(), "words", ndjsonLines(t,
+		map[string]interface{}{"host": "web-01", "msg": "Payment failed: connection timeout"},
+		map[string]interface{}{"host": "db-01", "msg": "payment"},
+		map[string]interface{}{"host": "db-02", "msg": "connection timeout on replica"},
+		map[string]interface{}{"host": "web-02"},
+	))
+	if err := srv.DB().Sync(); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		query string
+		want  float64
+	}{
+		{`search source=words msg=payment`, 2},
+		{`search source=words msg=PAYMENT`, 2},
+		{`search source=words msg="connection timeout"`, 2},
+		{`search source=words msg=pay*`, 2},
+		{`search source=words host=db-*`, 2},
+		{`search source=words msg!=payment`, 2},
+		{`source=words | where msg = "payment"`, 1},
+	} {
+		data := postQueryData(t, srv.Addr(), map[string]interface{}{"q": tc.query + " | stats count() as n"})
+		row := aggregateRow(t, data)
+		if row["n"] != tc.want {
+			t.Errorf("%s: got count %v, want %v", tc.query, row["n"], tc.want)
+		}
+	}
+
+	parsed := explainParsed(t, getExplain(t, srv, `search source=words msg=payment | stats count()`))
+	if parsed["uses_full_scan"] != false {
+		t.Fatalf("uses_full_scan = %v, want false", parsed["uses_full_scan"])
+	}
+	plan, _ := parsed["optimized_plan"].(string)
+	if !strings.Contains(plan, `SEARCH_WORD(msg, "payment")`) {
+		t.Fatalf("optimized_plan missing SEARCH_WORD(msg, \"payment\"): %s", plan)
+	}
+	if !strings.Contains(plan, `prune=SEARCH_WORD(msg, "payment")`) {
+		t.Fatalf("optimized_plan missing prune=SEARCH_WORD(msg, \"payment\"): %s", plan)
+	}
+
+	explainData := postQueryData(t, srv.Addr(), map[string]interface{}{"q": `explain search source=words msg=payment`})
+	explainRow := aggregateRow(t, explainData)
+	explainPlan, _ := explainRow["plan"].(string)
+	if !strings.Contains(explainPlan, `SEARCH_WORD(msg, "payment")`) {
+		t.Fatalf("explain query plan missing SEARCH_WORD(msg, \"payment\"): %s", explainPlan)
+	}
+}
