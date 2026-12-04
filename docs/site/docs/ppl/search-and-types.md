@@ -25,12 +25,15 @@ The grammar follows OpenSearch PPL: `NOT` binds tightest, then `OR`, then
 | `conn*` | a token starts with `conn` | no |
 | `us?r`, `*err*` | a token matches the wildcard pattern | no |
 | `"connection refused"` | a field holds the tokens `connection` and `refused` one after the other, any case | token filters |
-| `level=ERROR`, `host="web-01"` | the field equals the string, case-sensitive | the field's token filter |
-| `status=500` | the field equals 500 (a numeric string matches too) | no |
-| `host=web-*` | the whole field value matches the wildcard, case-sensitive | no |
-| `status!=500` | the field is absent or not 500 | no |
-| `status>=500` | numeric comparison; a string that holds a number compares as the number | no |
-| `level IN (WARN, ERROR)` | any listed value | no |
+| `level=error`, `Body=payment` | the field holds the token, any case | the field's token filter and word lists |
+| `Body="failed to place order"`, `host=web-01` | the field holds the tokens one after another, any case | the field's token filter and word lists |
+| `Body=charg*`, `Body=c?che`, `Body=*tion` | a token of the field matches the wildcard, any case | counted columns and sort keys |
+| `host=web-*` | a wildcard with punctuation matches the whole field value, any case | counted columns and sort keys |
+| `Body=*` | the field holds a value | column directory |
+| `status=500`, `ok=true` | the field holds the token, or equals the number or boolean | column directory / token filter |
+| `Body!=payment` | no token of `Body` is `payment`, or `Body` is absent | skips text in blocks whose token filter rules the word out |
+| `status>=500` | numeric comparison; a string that holds a number compares as the number | column directory |
+| `level IN (WARN, ERROR)` | any listed value | the field's token filter |
 | `error OR warn` | either word | no |
 | `NOT error` | no field of the event holds the token | no |
 | `earliest=-1h latest=now` | the event time is in the range | time partitions and blocks; enforced exactly |
@@ -57,13 +60,69 @@ Tokens are maximal runs of letters and digits, compared in lower case.
   matches `expected 200, got 500` and `Expected: 200 (got 500)`. To match
   text character for character, punctuation included, use `like`,
   `regexp_match` or the `regex` command.
-- OpenSearch analyzes text fields, so a field comparison on a text field
-  matches individual tokens. LynxDB compares the whole column value, as
-  OpenSearch does for keyword fields. Use `match(field, 'text')` for token
-  matching on one field.
+- In `search`, `field=value`, `field!=value` and `field IN (...)` match the
+  tokens of the named field case-insensitively on query, with no per-index
+  configuration. Range comparisons (`<`, `<=`, `>`, `>=`) and `where`
+  expressions compare the whole column value. See [Field terms](#field-terms).
 - A search term is two-valued: `NOT term` and `field!=value` match events
   without the field.
 - A cross-cluster prefix (`cluster:index`) is read as part of the index name.
+
+## Field terms
+
+In `search`, `=`, `!=` and `IN` match the tokens of any field
+case-insensitively with no per-index configuration:
+
+- A single word (`Body=payment`, `level=error`) matches events where the
+  field holds that token in any letter case.
+- Multiple words or punctuation without wildcards
+  (`Body="failed to place order"`, `host=web-01`, `msg=refused/action`)
+  match when the field holds those tokens in order, one right after the
+  other.
+- A wildcard within one token (`Body=charg*`, `Body=c?che`, `Body=*tion`)
+  matches any token of the field matching the pattern, case-insensitively.
+- A wildcard that contains punctuation (`host=web-*`, `host=WEB-*`) matches
+  the whole field value case-insensitively.
+- `field=*` matches events where the field is present (`isnotnull(field)`).
+- A numeric or boolean literal (`status=500`, `ok=true`) matches either the
+  token in a string value or the typed number or boolean; negative numbers
+  (`delta=-5`) compare numerically without matching positive tokens.
+
+Range comparisons (`<`, `<=`, `>`, `>=`) in `search` and all comparisons in
+`where` compare whole values rather than tokens. Use `where host = 'web-01'`
+when you need an exact, case-sensitive whole-value match instead of token
+phrase matching (`host=web-01` also matches `"WEB-01"` and `"web-01.prod"`).
+
+On the first 10,000,000 rows of the TextBench OTel logs corpus, loaded from
+Parquet into an index with `sort_key` `["ServiceName"]` and `time_fields`
+`["Timestamp"]` and compacted (6 parts, 613 blocks), on an Apple M4 Pro laptop
+with 12 cores and 24 GB of memory (server `took_ms`, best of five hot runs
+after one first run; blocks opened from the first run):
+
+| Query, followed by `\| stats count()` | Events | Blocks opened | Time |
+| --- | ---: | ---: | ---: |
+| `search source=otel_logs Body=payment` | 17,504 | 15 | 0.05 ms |
+| `search source=otel_logs Body="failed to place order"` | 359,777 | 223 | 6.5 ms |
+| `search source=otel_logs Body=charg*` | 639,274 | 613 | 6.5 ms |
+| `search source=otel_logs Body=*tion` | 1,181,664 | 613 | 15.1 ms |
+| `search source=otel_logs Body!=payment` | 9,982,496 | 613 | 0.2 ms |
+| `search source=otel_logs ServiceName=checkout` | 240,567 | 15 | 0.05 ms |
+| `search source=otel_logs ServiceName=check*` | 240,567 | 15 | 0.05 ms |
+
+`ServiceName=checkout` and `ServiceName=check*` open 15 of 613 blocks because
+on a column with few distinct strings in a part (up to 256), the part footer's
+value counts rule out parts without a match and narrow `sort_key` block ranges
+before blocks are opened.
+
+Differences from OpenSearch:
+
+- A punctuated value without wildcards (`host=web-01`) is a phrase of its
+  tokens rather than an `OR` across tokens.
+- Quotes make `*` and `?` literal (`Body="charg*"` searches for the token
+  `charg`).
+- `field!=value` is two-valued and keeps events where the field is missing.
+- An empty string or punctuation without tokens (`Body=""`, `Body="!!"`)
+  has no tokens and matches nothing.
 
 ## Time modifiers
 
@@ -78,9 +137,10 @@ intersection.
 ## The where command
 
 `where` evaluates a boolean expression with three-valued logic (see
-[Expressions](./expressions.md)). A `where` directly after the source is
-merged with the search terms into one filter, so `where host = 'web-01'`
-and `source=main host="web-01"` read the same blocks.
+[Expressions](./expressions.md)), comparing whole values rather than tokens.
+A `where` directly after the source is merged with the search terms into one
+filter, so `where host = 'web-01'` still uses the field's token filter and
+column directory to skip blocks.
 
 ## Searching one field
 
@@ -316,11 +376,17 @@ range and, before it opens one, leaves it out when:
   comparison of `_time` with a constant, or of the request's `from`/`to`;
 - the token filters of the block show that no string field can hold every
   token of a free-text word or phrase;
-- the token filter of a field shows that the field cannot hold the string a
-  search term, a `where` equality or a `match` asks for;
+- the token filter of a field shows that the field cannot hold the token or
+  phrase a search term (`Body=payment`, `Body="failed to place order"`), a
+  `where` string equality (`where host = 'web-01'`) or a `match` /
+  `match_phrase` asks for;
 - the token filters show that the fields hold fewer of the words than a
-  search requires: none of the alternatives of an `OR`, or fewer than the
-  number of `minimum_should_match`.
+  search requires: none of the alternatives of an `OR` or `IN`, or fewer
+  than the number of `minimum_should_match`;
+- on a low-cardinality column whose values a part counts in its footer (up to
+  256 distinct values per part), any field pattern (`ServiceName=check*`,
+  `host=web-*`) rules out parts with no matching value and narrows `sort_key`
+  block ranges before blocks are opened.
 
 An opened block can still be rejected from its column directory, for
 example by the bounds of an integer field compared with a number. Every
@@ -329,11 +395,11 @@ word (`conn*`), a wildcard pattern, a regular expression and a word with
 edits have no tokens a filter can rule out.
 
 The optimizer also copies the predicates it calls indexable into the scan
-(`prune=` in a plan): free-text searches other than regular expressions and
-substrings, a field equal to a string, and an `OR` of free-text words.
-`lynxdb explain` reports them as the plan's search terms, and when the
-columnar executor does not take the filter above a scan, the scan applies
-them before the row operators evaluate the whole filter. See
-[Performance](./performance.md).
+(`prune=` in a plan): free-text and field word or phrase searches
+(`SEARCH_WORD`, `SEARCH_PHRASE`), `where` string equalities, and `OR`
+combinations of indexable terms. `lynxdb explain` reports them as the plan's
+search terms, and when the columnar executor does not take the filter above
+a scan, the scan applies them before the row operators evaluate the whole
+filter. See [Performance](./performance.md).
 
 Types and conversions are described in [Data types](./data-types.md).

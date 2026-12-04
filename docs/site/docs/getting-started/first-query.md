@@ -32,8 +32,9 @@ source=main status>=500
 source=main level IN (WARN, ERROR) NOT host=api-01
 ```
 
-A bare word matches a whole token of the raw text, ignoring case. A field
-comparison such as `level=ERROR` is exact and case-sensitive. See
+Both bare words and `field=value` terms in `search` match tokens
+case-insensitively. Use `where` (`where host = 'web-01'`) when you need an
+exact, case-sensitive whole-value match. See
 [Search semantics](../ppl/search-and-types.md).
 
 ## Filter with `where`
