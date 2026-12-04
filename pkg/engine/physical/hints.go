@@ -12,6 +12,7 @@ type QueryHints struct {
 	SearchTerms     []string
 	TokenGlobs      []string
 	FieldPredicates []FieldEqual
+	FieldTerms      []FieldEqual
 	RequiredCols    []string
 	TimeBounds      *TimeBounds
 	// SourceScopeType is "all", "single", "list" or "glob".
@@ -83,6 +84,7 @@ func (h Hints) queryHints() *QueryHints {
 		SearchTerms:     append([]string(nil), h.Terms...),
 		TokenGlobs:      append([]string(nil), h.TokenGlobs...),
 		FieldPredicates: append([]FieldEqual(nil), h.FieldEquals...),
+		FieldTerms:      append([]FieldEqual(nil), h.FieldTerms...),
 	}
 	if h.Columns != nil {
 		q.RequiredCols = append([]string(nil), h.Columns...)

@@ -5,10 +5,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
 	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
+	"github.com/lynxbase/lynxdb/pkg/colstore/tokenfilter"
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
 
@@ -171,5 +173,89 @@ func TestScanKeepsTheBlocksOfEveryListedKey(t *testing.T) {
 		if len(in) < len(tags) && stats.SkippedByKey == 0 {
 			t.Fatalf("list %q pruned no block: %+v", in, stats)
 		}
+	}
+}
+
+func TestScanCountedMatchMixedParts(t *testing.T) {
+	smallTags := []string{"alpha-one", "beta-two", "gamma-three"}
+	manyTags := make([]string, 300)
+	for i := range manyTags {
+		manyTags[i] = fmt.Sprintf("tag-%03d", i)
+	}
+	manyTags[0] = "alpha-special"
+
+	countedPart := orderedByTag(t, 600, 100, smallTags)
+	uncountedPart := orderedByTag(t, 600, 100, manyTags)
+	if id, _ := countedPart.PathID("tag"); func() bool { _, ok := countedPart.Counts(id); return !ok }() {
+		t.Fatal("expected countedPart to count tag")
+	}
+	if id, _ := uncountedPart.PathID("tag"); func() bool { _, ok := uncountedPart.Counts(id); return ok }() {
+		t.Fatal("expected uncountedPart not to count tag")
+	}
+
+	tbl := NewTable()
+	defer tbl.Close()
+	if err := tbl.Apply([]*Handle{
+		NewHandle(countedPart, nil),
+		NewHandle(uncountedPart, nil),
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	snap := tbl.Snapshot()
+	defer snap.Release()
+
+	scanMatch := func(opts ScanOptions, match func([]byte) bool) (int, ScanStats) {
+		t.Helper()
+		opts.Workers = 1
+		rows := 0
+		var col vec.Column
+		stats, err := snap.Scan(context.Background(), opts, func(_ int, p *part.Part, b *part.Block) error {
+			id, _ := p.PathID("tag")
+			ref, ok := b.Column(id, vec.KindString)
+			if !ok {
+				return nil
+			}
+			if err := b.Decode(ref, &col); err != nil {
+				return err
+			}
+			for r := 0; r < b.Rows; r++ {
+				if match(col.Bytes(r)) {
+					rows++
+				}
+			}
+
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		return rows, stats
+	}
+
+	prefixAlpha := func(v []byte) bool { return strings.HasPrefix(string(v), "alpha") }
+	absentMatch := func(v []byte) bool { return strings.HasPrefix(string(v), "nonexistent") }
+
+	// Prefix match without hashes: counted part keeps matching rows, uncounted part is not skipped.
+	rows, stats := scanMatch(ScanOptions{ColumnTokens: []ColumnTokens{{Path: "tag", Match: prefixAlpha}}}, prefixAlpha)
+	if rows != 200+2 || stats.Blocks != 12 {
+		t.Fatalf("prefix without hashes: rows=%d stats=%+v", rows, stats)
+	}
+
+	// Absent prefix without hashes: counted part (6 blocks) is skipped, uncounted part (6 blocks) is still scanned safely.
+	rows, stats = scanMatch(ScanOptions{ColumnTokens: []ColumnTokens{{Path: "tag", Match: absentMatch}}}, absentMatch)
+	if rows != 0 || stats.SkippedByToken != 6 || stats.Blocks != 6 {
+		t.Fatalf("absent prefix without hashes: rows=%d stats=%+v", rows, stats)
+	}
+
+	// Word match with hashes: counted part is skipped if absent and probed if rare; uncounted part uses its token filters.
+	rareWord := func(v []byte) bool { return string(v) == "alpha-special" }
+	rows, stats = scanMatch(ScanOptions{ColumnTokens: []ColumnTokens{{
+		Path:   "tag",
+		Hashes: tokenfilter.AppendHashesLongestFirst(nil, []byte("alpha-special")),
+		Match:  rareWord,
+	}}}, rareWord)
+	if rows != 2 || stats.SkippedByToken < 6 {
+		t.Fatalf("word match across mixed parts: rows=%d stats=%+v", rows, stats)
 	}
 }

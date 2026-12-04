@@ -1,0 +1,1 @@
+search source=logs Body=payment Body="failed to place order" Body=charg* Body=*tion Body=* host=web-01 host=web-* status=500 ok=true Body!=payment level IN (WARN, ERROR) Body="charg*"

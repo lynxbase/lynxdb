@@ -129,7 +129,7 @@ lynxdb query 'source=main | head 5'
 lynxdb indexes
 ```
 
-Field comparisons are exact and case-sensitive (`level=ERROR` does not match `error`); search terms are case-insensitive.
+`search` terms, with or without a field name, match tokens case-insensitively (`level=error` matches `ERROR`); `where` comparisons (`where level = 'ERROR'`) compare whole values case-sensitively.
 
 A field of a nested JSON object is a column named by its path, such as `http.status` for `{"http":{"status":502}}`. An event that lacks a field has no value for it, so `where` comparisons on that field are false for the event.
 

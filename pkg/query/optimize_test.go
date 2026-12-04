@@ -24,6 +24,8 @@ func TestOptimizerRules(t *testing.T) {
 	}{
 		{"search source=logs error status=500",
 			[]string{`prune=SEARCH_WORD(_raw, "error")`, "Filter("}},
+		{"search source=logs Body=payment level IN (WARN, ERROR)",
+			[]string{`prune=SEARCH_WORD(Body, "payment") prune=SEARCH_WORD(level, "WARN") OR SEARCH_WORD(level, "ERROR")`}},
 		{"source=logs | where host = 'web-1'",
 			[]string{`prune=host = "web-1"`}},
 		{"source=logs | where _time >= '2024-01-01 00:00:00' and _time < '2024-01-02 00:00:00'",

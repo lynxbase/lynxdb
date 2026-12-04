@@ -98,7 +98,7 @@ func explainError(pe *ppl.Error) map[string]interface{} {
 func (s *Server) explainParsed(c *query.Compiled, opts database.QueryOptions, compileTook time.Duration) map[string]interface{} {
 	hints := physical.PlanHints(c.Plan, database.DefaultSource, opts.Now)
 	hasTimeBounds := hints.TimeBounds != nil || !opts.From.IsZero() || !opts.To.IsZero()
-	hasSearchHints := len(hints.SearchTerms) > 0 || len(hints.TokenGlobs) > 0 || len(hints.FieldPredicates) > 0
+	hasSearchHints := len(hints.SearchTerms) > 0 || len(hints.TokenGlobs) > 0 || len(hints.FieldPredicates) > 0 || len(hints.FieldTerms) > 0
 	cost := "low"
 	switch {
 	case !hasTimeBounds && !hasSearchHints:

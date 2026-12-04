@@ -1084,7 +1084,7 @@ func conjunctTokens(c *Expr, dst []colstore.ColumnTokens) []colstore.ColumnToken
 	case OpMatch:
 		if len(c.Args) == 1 && c.Args[0] != nil && c.Args[0].Op == OpColumn &&
 			(c.Args[0].Kind == vec.KindString || c.Args[0].Kind == KindAny) {
-			set.Path, set.Hashes = c.Args[0].Path, c.Pattern.Tokens(nil)
+			set.Path, set.Hashes, set.Match = c.Args[0].Path, c.Pattern.Tokens(nil), c.Pattern.Match
 		}
 	case OpEq:
 		col, lit, op, ok := columnLiteral(c)
@@ -1092,7 +1092,7 @@ func conjunctTokens(c *Expr, dst []colstore.ColumnTokens) []colstore.ColumnToken
 			set.Path, set.Hashes, set.Value = col.Path, tokenfilter.AppendHashesLongestFirst(nil, lit.Bytes), lit.Bytes
 		}
 	}
-	if len(set.Hashes) == 0 {
+	if len(set.Hashes) == 0 && set.Match == nil {
 		return dst
 	}
 
@@ -1169,7 +1169,7 @@ func tokenTest(e *Expr) (colstore.TokenTest, bool) {
 		return t, true
 	}
 	sets := conjunctTokens(e, nil)
-	if len(sets) == 0 {
+	if len(sets) == 0 || len(sets[0].Hashes) == 0 {
 		return colstore.TokenTest{}, false
 	}
 
@@ -1236,6 +1236,7 @@ func pushdown(snap *colstore.Snapshot, filter *Expr) colstore.ScanOptions {
 	minT, maxT := int64(math.MinInt64), int64(math.MaxInt64)
 	equal := map[string][]byte{}
 	lists := map[string][][]byte{}
+	matchers := map[string][]func([]byte) bool{}
 	for _, c := range conjuncts(filter, nil) {
 		opts.ColumnTokens = conjunctTokens(c, opts.ColumnTokens)
 		if c.Op == OpOr || c.Op == OpIn || c.Op == OpAtLeast {
@@ -1250,7 +1251,17 @@ func pushdown(snap *colstore.Snapshot, filter *Expr) colstore.ScanOptions {
 
 			continue
 		}
+		if path, fn, ok := matchList(c); ok {
+			matchers[path] = append(matchers[path], fn)
+
+			continue
+		}
 		switch c.Op {
+		case OpMatch:
+			if len(c.Args) == 1 && c.Args[0] != nil && c.Args[0].Op == OpColumn &&
+				(c.Args[0].Kind == vec.KindString || c.Args[0].Kind == KindAny) {
+				matchers[c.Args[0].Path] = append(matchers[c.Args[0].Path], c.Pattern.Match)
+			}
 		case OpEq, OpLt, OpLe, OpGt, OpGe:
 			col, lit, op, ok := columnLiteral(c)
 			if !ok {
@@ -1269,6 +1280,26 @@ func pushdown(snap *colstore.Snapshot, filter *Expr) colstore.ScanOptions {
 	}
 	if minT != math.MinInt64 || maxT != math.MaxInt64 {
 		opts.MinTime, opts.MaxTime = minT, maxT
+	}
+	if snap != nil && len(matchers) > 0 {
+		for path, fns := range matchers {
+			if _, dup := equal[path]; dup {
+				continue
+			}
+			vals, ok := countedSortValues(snap, path, fns)
+			if !ok {
+				continue
+			}
+			switch len(vals) {
+			case 0:
+			case 1:
+				equal[path] = vals[0]
+			default:
+				if cur, has := lists[path]; !has || len(vals) < len(cur) {
+					lists[path] = vals
+				}
+			}
+		}
 	}
 	if (len(equal) == 0 && len(lists) == 0) || snap == nil {
 		return opts
@@ -1351,4 +1382,102 @@ func stringList(c *Expr) (path string, values [][]byte, ok bool) {
 	}
 
 	return path, values, true
+}
+
+// matchList returns the path and combined matcher of an OpOr tree whose every
+// leaf is an OpMatch on the same string or KindAny column.
+func matchList(c *Expr) (path string, fn func([]byte) bool, ok bool) {
+	if c == nil || c.Op != OpOr || len(c.Args) == 0 {
+		return "", nil, false
+	}
+	var fns []func([]byte) bool
+	seen := false
+	var walk func(e *Expr) bool
+	walk = func(e *Expr) bool {
+		if e == nil {
+			return false
+		}
+		if e.Op == OpOr {
+			for _, a := range e.Args {
+				if !walk(a) {
+					return false
+				}
+			}
+
+			return len(e.Args) > 0
+		}
+		if e.Op != OpMatch || len(e.Args) != 1 || e.Args[0] == nil || e.Args[0].Op != OpColumn ||
+			(e.Args[0].Kind != vec.KindString && e.Args[0].Kind != KindAny) {
+			return false
+		}
+		col := e.Args[0]
+		if seen && col.Path != path {
+			return false
+		}
+		path, seen = col.Path, true
+		fns = append(fns, e.Pattern.Match)
+
+		return true
+	}
+	if !walk(c) {
+		return "", nil, false
+	}
+
+	return path, func(v []byte) bool {
+		for _, m := range fns {
+			if m(v) {
+				return true
+			}
+		}
+
+		return false
+	}, true
+}
+
+// countedSortValues returns the deduplicated values across all ordered parts
+// whose SortKey includes path that satisfy every matcher in fns, when every
+// such part counts path in its footer and at most maxTestLeaves values match.
+func countedSortValues(snap *colstore.Snapshot, path string, fns []func([]byte) bool) ([][]byte, bool) {
+	ordered := false
+	var vals [][]byte
+	seen := map[string]struct{}{}
+	for _, h := range snap.Parts() {
+		if !h.Ordered() || !slices.Contains(h.SortKey(), path) {
+			continue
+		}
+		ordered = true
+		id, hasPath := h.PathID(path)
+		if !hasPath {
+			continue
+		}
+		counts, counted := h.Counts(id)
+		if !counted {
+			return nil, false
+		}
+		for _, v := range counts.Values {
+			if _, dup := seen[string(v)]; dup {
+				continue
+			}
+			matched := true
+			for _, fn := range fns {
+				if !fn(v) {
+					matched = false
+					break
+				}
+			}
+			if !matched {
+				continue
+			}
+			seen[string(v)] = struct{}{}
+			vals = append(vals, v)
+			if len(vals) > maxTestLeaves {
+				return nil, false
+			}
+		}
+	}
+	if !ordered {
+		return nil, false
+	}
+
+	return vals, true
 }

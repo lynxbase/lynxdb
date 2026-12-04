@@ -206,20 +206,20 @@ c4897135b5698512	source=otellogs | where LIKE(body, '%authenticated%') OR LIKE(b
 394b516626f89744	search "Payment failed" source=otellogs | sort `resource.attributes.service.name` | fields body | head 1
 bcb0966952e38e2b	search connection timeout source=otellogs | fields body
 3c213918cef2dd1b	search "connection timeout" OR "heap space" source=otellogs | sort `resource.attributes.service.name` | fields body
-9a214b40f519d1a5	search severityText="ERROR" OR severityText="WARN" source=otellogs | sort severityNumber, `resource.attributes.service.name` | fields severityText, `resource.attributes.service.name`
-edfd9f2a5d13e53c	search severityText="INFO" AND `resource.attributes.service.name`="cart" source=otellogs | fields body | head 1
-b49b871e4232ce92	search severityText="ERROR" OR severityText="WARN" AND severityNumber>15 source=otellogs | fields severityText, severityNumber | head 2
-1584f80ead59cc76	search instrumentationScope.name!="@opentelemetry/instrumentation-http" source=otellogs | fields instrumentationScope.name
-ff495af3853fdecb	search NOT instrumentationScope.name="@opentelemetry/instrumentation-http" source=otellogs | fields instrumentationScope.name | head 5
+1ea6344002eca352	search severityText="ERROR" OR severityText="WARN" source=otellogs | sort severityNumber, `resource.attributes.service.name` | fields severityText, `resource.attributes.service.name`
+53c6c72ebcac6c04	search severityText="INFO" AND `resource.attributes.service.name`="cart" source=otellogs | fields body | head 1
+e87077ec7d564a05	search severityText="ERROR" OR severityText="WARN" AND severityNumber>15 source=otellogs | fields severityText, severityNumber | head 2
+293c190330546ffc	search instrumentationScope.name!="@opentelemetry/instrumentation-http" source=otellogs | fields instrumentationScope.name
+8def05bebfa22e2f	search NOT instrumentationScope.name="@opentelemetry/instrumentation-http" source=otellogs | fields instrumentationScope.name | head 5
 24f23f9e02b415e0	search severityNumber>13 AND severityNumber<=21 source=otellogs | sort severityNumber, `resource.attributes.service.name` | fields severityNumber | head 3
-33c4827d4f768617	search severityText=ERR* source=otellogs | sort severityNumber, `resource.attributes.service.name` | fields severityText | head 3
-4a6bfa3163cf5e51	search body=connection* source=otellogs | sort `resource.attributes.service.name` | fields body | head 2
-3cc0fe230a7f200c	search severityText="ERR?R" source=otellogs | fields severityText, `resource.attributes.service.name` | head 3
-76c40f7cd4f4b64d	search `resource.attributes.service.name`=payment* source=otellogs | fields severityText, `resource.attributes.service.name`, body | head 2
-3a53e343cad3798c	search firstname=A* AND age>30 source=accounts | fields firstname, age, city
-8b851b7258d6956d	search severityText IN ("ERROR", "WARN") source=otellogs | fields severityText, `resource.attributes.service.name`
-75a0cccc1ee4e086	search severityNumber=17 source=otellogs | fields body, `resource.attributes.service.name`
-454a64888e0d6947	search (severityText="ERROR" OR severityText="WARN") AND severityNumber>13 source=otellogs | sort severityNumber, `resource.attributes.service.name` | fields severityText | head 3
+0321c3e8312e6ac6	search severityText=ERR* source=otellogs | sort severityNumber, `resource.attributes.service.name` | fields severityText | head 3
+f912d8f5f6f927cf	search body=connection* source=otellogs | sort `resource.attributes.service.name` | fields body | head 2
+eba771f308dda72d	search severityText="ERR?R" source=otellogs | fields severityText, `resource.attributes.service.name` | head 3
+dc4c7562a0449b49	search `resource.attributes.service.name`=payment* source=otellogs | fields severityText, `resource.attributes.service.name`, body | head 2
+72c0f7674189d956	search firstname=A* AND age>30 source=accounts | fields firstname, age, city
+bbf3dbe7bd515e41	search severityText IN ("ERROR", "WARN") source=otellogs | fields severityText, `resource.attributes.service.name`
+7827673d56705448	search severityNumber=17 source=otellogs | fields body, `resource.attributes.service.name`
+0c645ed8a04e4b6e	search (severityText="ERROR" OR severityText="WARN") AND severityNumber>13 source=otellogs | sort severityNumber, `resource.attributes.service.name` | fields severityText | head 3
 296166a054cfa687	search earliest='2024-02-01 09:13:00' latest='2024-02-01 09:16:00' source=otellogs | sort severityNumber | fields `@timestamp`, severityText
 98a2ee7e118b74ad	search latest=-30s source=otellogs | sort severityNumber | fields `@timestamp`, severityText | head 3
 303b3c93f66ba237	search latest='@m' source=otellogs | sort severityNumber | fields `@timestamp`, severityText | head 2
@@ -316,7 +316,7 @@ f433e89db1bcc3b3	source = [ source = table1 | join left = l right = r [ source =
 fe224eb6d72860ed	source = [ source = customer | where substring(c_phone, 1, 2) in ('13', '31', '23', '29', '30', '18', '17') and c_acctbal > [ source = customer | where c_acctbal > 0.00 and substring(c_phone, 1, 2) in ('13', '31', '23', '29', '30', '18', '17') | stats avg(c_acctbal) ] and not exists [ source = orders | where o_custkey = c_custkey ] | eval cntrycode = substring(c_phone, 1, 2) | fields cntrycode, c_acctbal ] as custsale | stats count() as numcust, sum(c_acctbal) as totacctbal by cntrycode | sort cntrycode
 3b836aa723deb1ec	search source=otellogs | where severityText = 'ERROR' | fields severityText, `resource.attributes.service.name`
 c5cb9ef0984cf662	source=otellogs | head 5 | fields severityText, `resource.attributes.service.name`, body
-c27aa5be570c26f5	source=otellogs severityText = 'ERROR' AND `resource.attributes.service.name` = 'payment' | fields severityText, `resource.attributes.service.name`, body
+fd83785d6a1651d4	source=otellogs severityText = 'ERROR' AND `resource.attributes.service.name` = 'payment' | fields severityText, `resource.attributes.service.name`, body
 257799821b0b2cb4	source=otellogs | where severityText IN ('ERROR', 'WARN') | sort - severityNumber, `resource.attributes.service.name` | table severityText `resource.attributes.service.name` body | head 3
 4736fbe694b4b91f	source=otellogs | timechart timefield=@timestamp span=5m count()
 44d9079641c5f22d	source=otellogs | where severityText = 'ERROR' | timechart timefield=@timestamp span=10m count() by `resource.attributes.service.name`
@@ -675,12 +675,12 @@ bc287ad0e19a8fc9	source=people | eval `SQRT(4)` = SQRT(4), `SQRT(4.41)` = SQRT(4
 426289081632b7d8	source=location | eval `CBRT(8)` = CBRT(8), `CBRT(9.261)` = CBRT(9.261), `CBRT(-27)` = CBRT(-27) | fields `CBRT(8)`, `CBRT(9.261)`, `CBRT(-27)`
 ebd62d6d74407975	source=people | eval `RINT(1.7)` = RINT(1.7) | fields `RINT(1.7)`
 de40fd8d53fcd9f8	source=people | eval `TAN(0)` = TAN(0) | fields `TAN(0)`
-c60b790c5d908543	source=accounts | where match(address, 'Street') | fields lastname, address
-912557323743f3ef	source=accounts | where match(firstname, 'Hattie', operator='AND', boost=2.0) | fields lastname
-d7ce682455801069	source=books | where match_phrase(author, 'Alexander Milne') | fields author, title
-43f31f96edf9cb33	source=books | where match_phrase(author, 'Alan Milne', slop = 2) | fields author, title
-e984b7760b06e2ad	source=books | where match_phrase_prefix(author, 'Alexander Mil') | fields author, title
-b8aaca6664ea363b	source=books | where match_phrase_prefix(author, 'Alan Mil', slop = 2) | fields author, title
+30bb70269373be5d	source=accounts | where match(address, 'Street') | fields lastname, address
+6acf662a329770fd	source=accounts | where match(firstname, 'Hattie', operator='AND', boost=2.0) | fields lastname
+28e371021399c409	source=books | where match_phrase(author, 'Alexander Milne') | fields author, title
+42642200baadadc9	source=books | where match_phrase(author, 'Alan Milne', slop = 2) | fields author, title
+bc7f4f8bf4feb263	source=books | where match_phrase_prefix(author, 'Alexander Mil') | fields author, title
+9c00b07024a2cacf	source=books | where match_phrase_prefix(author, 'Alan Mil', slop = 2) | fields author, title
 6758cbe6ca0da151	source=books | where multi_match(['title'], 'Pooh House') | fields id, title, author
 b8d70006bd45a016	source=books | where multi_match(['title'], 'Pooh House', operator='AND', analyzer=default) | fields id, title, author
 88a8961e8a1b99c2	source=books | where multi_match('Pooh House') | fields id, title, author
@@ -688,7 +688,7 @@ e80c4181225de841	source=books | where simple_query_string(['title'], 'Pooh House
 ea547ffe9ec907bd	source=books | where simple_query_string(['title'], 'Pooh House', flags='ALL', default_operator='AND') | fields id, title, author
 1163617d268ffb42	source=books | where simple_query_string('Pooh House') | fields id, title, author
 e7710155236dbfcd	source=accounts | where match_bool_prefix(address, 'Bristol Stre') | fields firstname, address
-e4d8ffb82391fd6d	source=accounts | where match_bool_prefix(address, 'Bristol Stre', minimum_should_match = 2) | fields firstname, address
+117ef3d33027da5d	source=accounts | where match_bool_prefix(address, 'Bristol Stre', minimum_should_match = 2) | fields firstname, address
 0d759147ecd38fab	source=books | where query_string(['title'], 'Pooh House') | fields id, title, author
 833324de0553d84b	source=books | where query_string(['title'], 'Pooh House', default_operator='AND') | fields id, title, author
 662d37121971e3a4	source=books | where query_string('Pooh House') | fields id, title, author
@@ -731,7 +731,7 @@ af13471a388e2838	source=`accounts` | fields `account_number`
 9a1c71a2781d7c59	source=accounts, account2 | stats count()
 decde111487b2466	source=`accounts,account2` | stats count()
 2c6b5b2191287342	source=accounts | fields firstname, lastname, _index, _sort
-f4492f197908da48	search source=main error timeout host=web-1
+5c18298eea58966f	search source=main error timeout host=web-1
 cddd7a81d1c21877	source=main | where (status >= 500 or status = 404) and host != 'web-3' and not like(uri, '/health%')
 ccd372c8431443ff	source=main | stats count() as c, avg(bytes) as avg_b, max(latency) as max_l, dc(user) as users by host, status
 c7be77597d163b45	source=main | timechart span=1m count() by host

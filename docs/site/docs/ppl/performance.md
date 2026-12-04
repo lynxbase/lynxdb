@@ -19,7 +19,8 @@ columnar executor takes.
 | --- | --- |
 | `earliest=`/`latest=`, `_time` compared with a constant in a `where` directly after the source, request `from`/`to` | time partitions and blocks outside the range are not read |
 | free-text words and quoted phrases (`error`, `"connection refused"`) | blocks whose token filters rule the words out are not read; a word of digits and a single-word prefix (`conn*`) are checked on every row |
-| a field equal to a string (`level=ERROR`, `where host = 'web-01'`) | blocks whose token filter for that field rules the string out are not read |
+| `search` field terms (`level=error`, `Body="failed order"`) | blocks whose token filter and word lists for that field rule the tokens out are not read; on low-cardinality counted columns (up to 256 values per part), field terms and wildcards (`ServiceName=checkout`, `ServiceName=check*`) also skip non-matching parts and narrow `sort_key` block ranges |
+| a `where` exact string equality (`where host = 'web-01'`) | blocks whose token filter for that field rules the string out, or outside the key range on a `sort_key` prefix, are not read |
 | the columns the plan uses | only those columns are decoded |
 | `head N` on an event search | the scan keeps the newest N matches and skips blocks whose time bounds place every row before the current cutoff |
 | `sort ... \| head N` | a top-N keeps only N rows instead of sorting all of them |
@@ -61,8 +62,11 @@ comes before the `stats`, the row operators handle every scanned event.
 - **Search for rare words.** `source=main "timeout"` lets the scan leave out
   blocks without the word; `where like(msg, '%timeout%')` reads every block
   in the range.
-- **Compare strings exactly.** `host="web-01"` lets the scan skip blocks;
-  `host=web-*` and `lower(host) = 'web-01'` are evaluated on every row.
+- **Filter with tokens or exact equalities.** `level=error`,
+  `Body="failed order"` and `where host = 'web-01'` let the scan skip blocks;
+  `Body=*tion` on high-cardinality text and `lower(host) = 'web-01'` are
+  evaluated on every row, while `host=web-*` still skips non-matching parts
+  and sort-key ranges when `host` has few distinct values per part.
 - **Filter first.** Write `where` directly after the source, before `eval`,
   `stats` and joins.
 - **Aggregate before the row operators.** Put `stats` before commands such

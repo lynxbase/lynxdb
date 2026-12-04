@@ -35,11 +35,12 @@ Search terms lower as follows:
 | `conn*` | `SEARCH_PREFIX(_raw, "conn")` |
 | `*err*`, `us?r` | `SEARCH_GLOB(_raw, ...)` |
 | `"connection refused"`, `api/v1/users` | `SEARCH_PHRASE(_raw, "connection refused")`, `SEARCH_PHRASE(_raw, "api v1 users")` |
-| `level=ERROR` | `level = "ERROR"` |
+| `level=ERROR` | `SEARCH_WORD(level, "ERROR")` |
+| `status=500` | `SEARCH_WORD(status, "500") OR number_equals(status, 500)` |
 | `status>=500` | `status >= 500` |
-| `host=web-*` | `like(host, "web-%", TRUE)` |
-| `NOT user=bob` | `NOT coalesce(user = "bob", FALSE)` (two-valued) |
-| `level IN (WARN, ERROR)` | `(level = "WARN") OR (level = "ERROR")` |
+| `host=web-*` | `like(host, "web-%", FALSE)` |
+| `NOT user=bob` | `NOT coalesce(SEARCH_WORD(user, "bob"), FALSE)` (two-valued) |
+| `level IN (WARN, ERROR)` | `SEARCH_WORD(level, "WARN") OR SEARCH_WORD(level, "ERROR")` |
 
 A plan renders a free-text search with `_raw` as its field; it searches
 every string field of the event, of which `_raw` holds the text of a line
