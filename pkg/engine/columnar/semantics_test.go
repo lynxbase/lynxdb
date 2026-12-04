@@ -2,7 +2,9 @@ package columnar
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/lynxbase/lynxdb/pkg/query"
@@ -57,4 +59,64 @@ func TestQuerySemantics(t *testing.T) {
 			}
 		}
 	}
+}
+
+// TestRexSed requires rex mode=sed to replace the first match without g and
+// every match with g, with \1 to \9 numbered as the groups of the regex, by
+// the columnar executor and by the row operators.
+func TestRexSed(t *testing.T) {
+	for _, c := range []struct{ raw, script, want string }{
+		{"a(x)b foo123 tail", `s/foo/bar/`, "a(x)b bar123 tail"},
+		{"a(x)b foo123 tail", `s/\(x\)/y/`, "ayb foo123 tail"},
+		{"a(x)b foo123 tail", `s/(?:foo)/bar/`, "a(x)b bar123 tail"},
+		{"a(x)b foo123 tail", `s/(foo)([0-9]+)/\2-\1/`, "a(x)b 123-foo tail"},
+		{"a(x)b foo123 tail", `s/(foo)([0-9]+)/\2-\1/g`, "a(x)b 123-foo tail"},
+		{"price 123 total", `s/(?i)PRICE/cost/`, "cost 123 total"},
+		{"k=v1 j=v2", `s/(?P<key>\w)=(?<val>\w+)/\2=\1/`, "v1=k j=v2"},
+		{"k=v1 j=v2", `s/(?P<key>\w)=(?<val>\w+)/\2=\1/g`, "v1=k v2=j"},
+		{"aaa", `s/a/b/`, "baa"},
+		{"aaa", `s/a/b/g`, "bbb"},
+		{"abc", `s/^a/b/`, "bbc"},
+		{"abc", `s/c$/d/`, "abd"},
+		{"abc", `s/z/y/`, "abc"},
+		{"abc", `s/x*/-/`, "-abc"},
+		{"abc", `s/x*/-/g`, "-a-b-c-"},
+		{"foo1\nfoo2", `s/foo/bar/`, "bar1\nfoo2"},
+		{"foo1\nfoo2", `s/o\d$/x/`, "foo1\nfox"},
+		{"a/b c", `s#/#-#`, "a-b c"},
+	} {
+		doc, err := json.Marshal(map[string]any{"ts": 1, "_raw": c.raw})
+		if err != nil {
+			t.Fatal(err)
+		}
+		tables := testTables{"lines": tableOf(t, string(doc))}
+		text := `source=lines | rex field=_raw mode=sed "` + strings.ReplaceAll(c.script, `\`, `\\`) + `" | fields _raw`
+		for _, rows := range []bool{false, true} {
+			if got := runSemantics(t, tables, text, rows); got != "_raw="+c.want {
+				t.Errorf("%q on %q (row operators %v)\n got  %s\n want _raw=%s", c.script, c.raw, rows, got, c.want)
+			}
+		}
+	}
+
+	tables := testTables{"lines": tableOf(t, `{"ts":1,"other":1}`)}
+	for _, rows := range []bool{false, true} {
+		text := `source=lines | rex field=_raw mode=sed "s/a/b/" | eval n = isnull(_raw) | fields n`
+		if got := runSemantics(t, tables, text, rows); got != "n=true" {
+			t.Errorf("a null field (row operators %v): got %s, want n=true", rows, got)
+		}
+	}
+}
+
+func runSemantics(t *testing.T, tables testTables, text string, rows bool) string {
+	t.Helper()
+	compiled, err := query.Compile(text)
+	if err != nil {
+		t.Fatalf("%s: %v", text, err)
+	}
+	res, err := Run(context.Background(), compiled.Plan, tables, Options{Now: testNow, rows: rows})
+	if err != nil {
+		t.Fatalf("%s: %v", text, err)
+	}
+
+	return render(res.Maps(), "_time")
 }

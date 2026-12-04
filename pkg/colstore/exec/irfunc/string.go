@@ -280,6 +280,30 @@ func init() {
 			}
 		}, nil
 	})
+	def("regexp_replace_first", func(call *ir.Call) (func() impl, error) {
+		pattern, ok := constString(call, 1)
+		repl, ok2 := constString(call, 2)
+		if !ok || !ok2 {
+			return nil, errorf("regexp_replace_first needs a constant pattern and replacement")
+		}
+		re, err := regexp.Compile(pattern)
+		if err != nil {
+			return nil, err
+		}
+		template := javaGroupRefs(repl)
+		f := strFn(func(c *ctx, s string) val {
+			m := re.FindStringSubmatchIndex(s)
+			if m == nil {
+				return strVal(s)
+			}
+			start := len(c.out)
+			c.out = append(c.out, s[:m[0]]...)
+			c.out = re.ExpandString(c.out, template, s, m)
+			c.out = append(c.out, s[m[1]:]...)
+			return c.result(start)
+		})
+		return func() impl { return first(f) }, nil
+	})
 	def("regexp_extract", func(call *ir.Call) (func() impl, error) {
 		pattern, ok := constString(call, 1)
 		if !ok {

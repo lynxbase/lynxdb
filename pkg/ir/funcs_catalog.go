@@ -153,6 +153,7 @@ func registerString() {
 	errs(scalar(c, "like", 2, []Param{p("s", String), pc("pattern", String), pc("case_sensitive", Bool)}, Returns(Bool), "TRUE when s matches the SQL LIKE pattern (% any run, _ one character, \\ escapes); case-insensitive unless case_sensitive is TRUE."), errPlanTime)
 	errs(scalar(c, "regexp_match", 2, []Param{p("s", String), pc("pattern", String)}, Returns(Bool), "TRUE when the RE2 pattern matches anywhere in s."), errPlanTime)
 	errs(scalar(c, "regexp_replace", 3, []Param{p("s", String), pc("pattern", String), p("replacement", String)}, Returns(String), "s with every match of the RE2 pattern replaced; $1 or \\1 in the replacement inserts a group."), errPlanTime)
+	errs(scalar(c, "regexp_replace_first", 3, []Param{p("s", String), pc("pattern", String), pc("replacement", String)}, Returns(String), "s with the first match of the RE2 pattern replaced; $1 or \\1 in the replacement inserts a group."), errPlanTime)
 	errs(scalar(c, "regexp_extract", 2, []Param{p("s", String), pc("pattern", String), pc("group", Int)}, Returns(String), "The text of capture group (default 0, the whole match) of the first match of pattern in s, or NULL."), errPlanTime)
 	scalar(c, "contains", 2, []Param{p("s", String), p("sub", String)}, Returns(Bool), "TRUE when s contains sub (case-sensitive substring).")
 }
