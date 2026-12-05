@@ -1,0 +1,1 @@
+source=logs | trendline sort _time sma(2, bytes) as bytes wma(3, bytes) as w sma(2, latency) as latency_trend sma(2, latency_trend) as l2
