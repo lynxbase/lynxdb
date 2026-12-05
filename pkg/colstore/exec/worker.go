@@ -110,9 +110,10 @@ type scratch struct {
 	opers []operand
 	vals  []Value
 
-	agg aggScratch
-	row rowScratch
-	ord orderedScratch
+	agg   aggScratch
+	row   rowScratch
+	ord   orderedScratch
+	dedup dedupWorkerScratch
 }
 
 // worker is the state one scan goroutine owns for one query.
@@ -205,6 +206,7 @@ func newWorker(x *execution) *worker {
 	}
 	s.table, s.idx = s.table[:0], s.idx[:0]
 	s.agg.empty()
+	s.dedup.empty()
 	for i := range s.row.batch {
 		s.row.batch[i].reset()
 	}
@@ -236,6 +238,7 @@ func (w *worker) release() {
 		w.views[i].Drop()
 	}
 	w.ord.drop()
+	w.dedup.release()
 	for i := range w.outs {
 		w.outs[i].entries, w.outs[i].dict, w.outs[i].lit.Data = vec.Column{}, vec.Column{}, nil
 	}
@@ -309,7 +312,7 @@ func (w *worker) held() int {
 
 	n += 4*cap(w.cands) + 4*cap(w.other) + w.candText.Retained()
 
-	return n + used(w.table) + 4*used(w.idx) + w.anyCol.Retained() + w.anyCode.Retained() + 4*cap(w.idx2) + 8*cap(w.anyMay) + 4*cap(w.anyRows) + w.scratch.agg.held() + w.row.held()
+	return n + used(w.table) + 4*used(w.idx) + w.anyCol.Retained() + w.anyCode.Retained() + 4*cap(w.idx2) + 8*cap(w.anyMay) + 4*cap(w.anyRows) + w.scratch.agg.held() + w.row.held() + w.dedup.held()
 }
 
 // open points the worker at a block.
@@ -470,7 +473,7 @@ func (w *worker) wantedAhead(wants []part.Want) []part.Want {
 	}
 	w.filtered = len(wants)
 	for i := q.filtered; i < len(q.paths); i++ {
-		if w.pathOK[i] {
+		if w.pathOK[i] && (q.ahead == nil || q.ahead[i]) {
 			wants = append(wants, part.Want{ID: w.pathID[i]})
 		}
 	}
@@ -552,7 +555,7 @@ func (w *worker) markOpen(p *pred) bool {
 func (q *query) use(i int, scanText bool) (part.Use, bool) {
 	switch {
 	case !q.words[i] || scanText:
-		return part.UseValues, q.agg == nil
+		return part.UseValues, q.agg == nil && q.dedup == nil
 	case q.values[i]:
 		return part.UseBoth, true
 	case countsWords(q):

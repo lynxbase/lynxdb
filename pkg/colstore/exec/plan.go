@@ -135,12 +135,23 @@ type Order struct {
 	NullsFirst bool
 }
 
-// Sort orders its input by By and keeps the first Limit rows, every row when
-// Limit is zero; with no By it only limits. The columns named by Hide order
-// the rows and are not in the result.
+// Dedup keeps the first Count rows of each combination of Keys, in the order
+// of the sort that holds it. Rows where a key has no value are left out
+// unless KeepNull is set, when every such row is kept.
+type Dedup struct {
+	Keys     []*Expr
+	Count    int
+	KeepNull bool
+}
+
+// Sort orders its input by By, optionally deduplicates in that order with
+// Dedup, and keeps the first Limit rows, every row when Limit is zero; with
+// no By it only limits. The columns named by Hide order the rows and are not
+// in the result.
 type Sort struct {
 	Input Node
 	By    []Order
+	Dedup *Dedup
 	Limit int
 	Hide  []string
 }

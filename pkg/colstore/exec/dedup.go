@@ -1,0 +1,1275 @@
+package exec
+
+import (
+	"math"
+	"slices"
+	"sync"
+	"sync/atomic"
+	"unsafe"
+
+	"github.com/lynxbase/lynxdb/pkg/colstore"
+	"github.com/lynxbase/lynxdb/pkg/colstore/part"
+	"github.com/lynxbase/lynxdb/pkg/mem"
+	"github.com/lynxbase/lynxdb/pkg/vec"
+)
+
+// dedupProbeMin is the minimum number of best-time rows probed first in the
+// initial block of a time-ordered dedup scan.
+const dedupProbeMin = 256
+
+// dedupPlan holds the compiled state of a time-ordered Dedup under a Limit.
+type dedupPlan struct {
+	keys      []*sexpr
+	count     int
+	limit     int
+	keepNull  bool
+	latest    bool
+	timePath  int
+	plainCols bool
+	// skipBySortKey is set when Count == 1 and the scan filter only tests
+	// key presence and row time within [skipLo, skipHi], allowing interior
+	// blocks of an ordered part whose entire sort key matches keys to be
+	// skipped.
+	skipBySortKey  bool
+	skipLo, skipHi int64
+}
+
+func (q *query) planDedup(filter *Expr, d *Dedup) error {
+	if q.agg != nil {
+		return unsupported("dedup on a sort with an aggregate")
+	}
+	if d.Count < 1 || len(d.Keys) == 0 || q.limit <= 0 || len(q.order) != 1 || q.byTime == 0 {
+		return unsupported("dedup needs a time-ordered sort with a limit")
+	}
+	timeExpr := q.rowExprs[q.timeCol]
+	if timeExpr.op != OpColumn || timeExpr.kind != vec.KindInt {
+		return unsupported("dedup needs an integer _time sort column")
+	}
+	keys := make([]*sexpr, len(d.Keys))
+	plain := true
+	for i, k := range d.Keys {
+		ke, err := q.scanExpr(k, 0, true)
+		if err != nil {
+			return err
+		}
+		if ke.op == OpColumn && ke.kind == KindAny {
+			ke.kinds |= nullBit
+		}
+		if ke.op != OpColumn || len(ke.members) != 0 {
+			plain = false
+		}
+		keys[i] = ke
+	}
+	p := &dedupPlan{
+		keys:      keys,
+		count:     min(d.Count, q.limit),
+		limit:     q.limit,
+		keepNull:  d.KeepNull,
+		latest:    q.byTime < 0,
+		timePath:  timeExpr.path,
+		plainCols: plain,
+	}
+	if plain && d.Count == 1 && !d.KeepNull {
+		if ok, lo, hi := onlyKeyPresentAndTime(filter, keys, q.paths); ok {
+			p.skipBySortKey, p.skipLo, p.skipHi = true, lo, hi
+		}
+	}
+	q.dedup = p
+
+	return nil
+}
+
+// firstRowSkipPlan describes when an aggregate of FirstRow picks alone can
+// skip interior blocks of a key run in an ordered part.
+type firstRowSkipPlan struct {
+	lo, hi int64
+}
+
+func (q *query) planFirstRowSkip(filter *Expr) *firstRowSkipPlan {
+	ap := q.agg
+	if ap == nil || len(ap.keys) == 0 || len(ap.outs) == 0 || q.having != nil || q.ordered != nil || q.snap == nil {
+		return nil
+	}
+	matchedPart := false
+	for _, h := range q.snap.Parts() {
+		if h.Ordered() && h.NumBlocks() > 1 {
+			if _, ok := matchSortKeyPrefix(ap.keys, q.paths, h.SortKey()); ok {
+				matchedPart = true
+
+				break
+			}
+		}
+	}
+	if !matchedPart {
+		return nil
+	}
+	for _, out := range ap.outs {
+		if out.fn != FirstRow {
+			return nil
+		}
+	}
+	for _, k := range ap.keys {
+		if k.op != OpColumn || len(k.members) != 0 || (k.kind != KindAny && k.kind != vec.KindString && k.kind != vec.KindInt && k.kind != vec.KindBool && k.kind != vec.KindVariant) {
+			return nil
+		}
+	}
+	ok, lo, hi := onlyKeyPresentAndTime(filter, ap.keys, q.paths)
+	if !ok {
+		return nil
+	}
+
+	return &firstRowSkipPlan{lo: lo, hi: hi}
+}
+
+// onlyKeyPresentAndTime reports whether filter consists solely of non-null
+// checks on columns among keys and time bounds on _time.
+func onlyKeyPresentAndTime(filter *Expr, keys []*sexpr, paths []string) (ok bool, lo, hi int64) {
+	lo, hi = math.MinInt64, math.MaxInt64
+	if filter == nil {
+		return true, lo, hi
+	}
+	isKeyCol := func(e *Expr) bool {
+		if e == nil || e.Op != OpColumn {
+			return false
+		}
+		for _, k := range keys {
+			if k.op == OpColumn && paths[k.path] == e.Path && k.kind == e.Kind {
+				return true
+			}
+		}
+
+		return false
+	}
+	isPresentCheck := func(c *Expr) bool {
+		if c.Op != OpNot || len(c.Args) != 1 {
+			return false
+		}
+		a := c.Args[0]
+		if a.Op == OpIsNull || a.Op == OpIsMissing {
+			return isKeyCol(a.Args[0])
+		}
+		if a.Op == OpOr && len(a.Args) == 2 {
+			x, y := a.Args[0], a.Args[1]
+			if x.Op == OpIsNull && y.Op == OpIsMissing && len(x.Args) == 1 && len(y.Args) == 1 &&
+				x.Args[0] != nil && y.Args[0] != nil &&
+				x.Args[0].Op == OpColumn && y.Args[0].Op == OpColumn &&
+				x.Args[0].Path == y.Args[0].Path && x.Args[0].Kind == y.Args[0].Kind {
+				return isKeyCol(x.Args[0])
+			}
+		}
+
+		return false
+	}
+	for _, c := range conjuncts(filter, nil) {
+		if isPresentCheck(c) {
+			continue
+		}
+		switch c.Op {
+		case OpEq, OpLt, OpLe, OpGt, OpGe:
+			col, lit, op, ok := columnLiteral(c)
+			if ok && lit.Kind == vec.KindInt && col.Path == part.TimePath && (col.Kind == vec.KindInt || col.Kind == KindAny) {
+				bLo, bHi := timeBound(op, lit.Int)
+				lo, hi = max(lo, bLo), min(hi, bHi)
+
+				continue
+			}
+		}
+
+		return false, 0, 0
+	}
+
+	return lo <= hi, lo, hi
+}
+
+// matchSortKeyPrefix reports whether keys form a permutation of the first
+// len(keys) columns of sortKey, each reading either KindAny or a non-float
+// scalar kind.
+func matchSortKeyPrefix(keys []*sexpr, paths, sortKey []string) (depth int, ok bool) {
+	depth = len(keys)
+	if depth == 0 || depth > len(sortKey) {
+		return 0, false
+	}
+	var seen uint64
+	if depth > 64 {
+		return 0, false
+	}
+	for _, k := range keys {
+		if k.op != OpColumn || len(k.members) != 0 || k.kind == vec.KindFloat || k.kind == vec.KindNull {
+			return 0, false
+		}
+		pos := -1
+		name := paths[k.path]
+		for i := 0; i < depth; i++ {
+			if sortKey[i] == name {
+				pos = i
+
+				break
+			}
+		}
+		if pos < 0 || seen&(uint64(1)<<uint(pos)) != 0 {
+			return 0, false
+		}
+		seen |= uint64(1) << uint(pos)
+	}
+
+	return depth, true
+}
+
+// validSortKeyKinds reports whether columns 0..depth-1 of key hold non-null,
+// non-float values that match keys' declared kinds.
+func validSortKeyKinds(key []byte, depth int, keys []*sexpr, paths, sortKey []string) bool {
+	for c := 0; c < depth; c++ {
+		kind := part.KeyKind(key, c)
+		if kind == 0 || kind == vec.KindNull || kind == vec.KindFloat {
+			return false
+		}
+		for _, k := range keys {
+			if paths[k.path] == sortKey[c] && k.kind != KindAny && k.kind != kind {
+				return false
+			}
+		}
+	}
+
+	return true
+}
+
+// skipKeyBoundary reports whether block i of p is dominated by an adjacent
+// block of the same sort-key run.
+func (x *execution) skipKeyBoundary(p *part.Part, i int) bool {
+	first, _ := p.KeyRange()
+	if first == nil {
+		return false
+	}
+	sortKey := p.SortKey()
+	q := x.q
+	if q.firstRowSkip != nil {
+		if i == 0 {
+			return false
+		}
+		depth, ok := matchSortKeyPrefix(q.agg.keys, q.paths, sortKey)
+		if !ok || p.KeyShared(i) < depth || p.KeyRuns(i, depth) != 1 {
+			return false
+		}
+		if !validSortKeyKinds(p.FirstKey(i), depth, q.agg.keys, q.paths, sortKey) {
+			return false
+		}
+		rows, minT, maxT := p.BlockStats(i - 1)
+		if rows <= 0 || minT < q.firstRowSkip.lo || maxT > q.firstRowSkip.hi {
+			return false
+		}
+		x.skippedByKey.Add(1)
+
+		return true
+	}
+	if q.dedup != nil && q.dedup.skipBySortKey {
+		dp := q.dedup
+		if len(dp.keys) != len(sortKey) {
+			return false
+		}
+		depth, ok := matchSortKeyPrefix(dp.keys, q.paths, sortKey)
+		if !ok {
+			return false
+		}
+		if !dp.latest {
+			if i == 0 || p.KeyShared(i) < depth || p.KeyRuns(i, depth) != 1 {
+				return false
+			}
+			if !validSortKeyKinds(p.FirstKey(i), depth, dp.keys, q.paths, sortKey) {
+				return false
+			}
+			rows, minT, maxT := p.BlockStats(i - 1)
+			if rows <= 0 || minT < dp.skipLo || maxT > dp.skipHi {
+				return false
+			}
+			x.skippedByKey.Add(1)
+
+			return true
+		}
+		// Latest-first on an ordered part whose entire sort key equals the
+		// dedup keys: within one key run, timestamps are non-decreasing across
+		// blocks. Ties on equal _time break by smaller snapshot location, so
+		// block i+1 dominates block i only when its latest row is strictly newer.
+		if i+1 >= p.NumBlocks() || p.KeyRuns(i, depth) != 1 || p.KeyShared(i+1) < depth || p.KeyRuns(i+1, depth) != 1 {
+			return false
+		}
+		if !validSortKeyKinds(p.FirstKey(i), depth, dp.keys, q.paths, sortKey) {
+			return false
+		}
+		_, _, curMax := p.BlockStats(i)
+		nextRows, nextMin, nextMax := p.BlockStats(i + 1)
+		if nextRows <= 0 || nextMin < dp.skipLo || nextMax > dp.skipHi || nextMax <= curMax {
+			return false
+		}
+		x.skippedByKey.Add(1)
+
+		return true
+	}
+
+	return false
+}
+
+// dedupBefore reports whether (u1, loc1) precedes (u2, loc2), where
+// u = time ^ flip orders earlier winners smaller and loc breaks ties by
+// earlier snapshot position.
+func dedupBefore(u1, loc1, u2, loc2 int64) bool {
+	return u1 < u2 || (u1 == u2 && loc1 < loc2)
+}
+
+type dedupRow struct {
+	u    int64
+	loc  int64
+	key  int32
+	slot int32
+}
+
+type dedupKeySlot struct {
+	u   int64
+	loc int64
+	pos int32
+}
+
+// dedupScan maintains the bounded global top-limit winners across scan
+// workers and drives ScanOptions.Bound.
+type dedupScan struct {
+	plan   *dedupPlan
+	flip   int64
+	bound  atomic.Int64
+	full   atomic.Bool
+	probed atomic.Bool
+
+	mu       sync.Mutex
+	arena    *mem.Arena
+	table    *vec.ByteTable
+	heap     []dedupRow
+	keyU     []int64
+	keyLoc   []int64
+	keyPos   []int32
+	keySlots [][]dedupKeySlot
+}
+
+func newDedupScan(plan *dedupPlan) *dedupScan {
+	a := mem.NewArena()
+	d := &dedupScan{
+		plan:  plan,
+		arena: a,
+		table: vec.NewByteTable(a),
+		heap:  make([]dedupRow, 0, min(plan.limit, 1024)),
+	}
+	if plan.latest {
+		d.flip = -1
+	}
+	d.bound.Store(math.MaxInt64 ^ d.flip)
+
+	return d
+}
+
+func (d *dedupScan) release() {
+	d.table.Release()
+	d.arena.Free()
+}
+
+func (d *dedupScan) held() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	n := d.arena.Size() + d.table.Retained() +
+		int(unsafe.Sizeof(dedupRow{}))*cap(d.heap) +
+		8*cap(d.keyU) + 8*cap(d.keyLoc) + 4*cap(d.keyPos) +
+		int(unsafe.Sizeof([]dedupKeySlot(nil)))*cap(d.keySlots)
+	for _, ks := range d.keySlots {
+		n += int(unsafe.Sizeof(dedupKeySlot{})) * cap(ks)
+	}
+
+	return n
+}
+
+func (d *dedupScan) kept() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	return len(d.heap)
+}
+
+func (d *dedupScan) publishBoundLocked() {
+	if len(d.heap) < d.plan.limit {
+		return
+	}
+	d.bound.Store(d.heap[0].u ^ d.flip)
+	d.full.Store(true)
+}
+
+func (d *dedupScan) offerLocked(key []byte, h uint64, nullKey bool, u, loc int64) {
+	limit := d.plan.limit
+	if len(d.heap) == limit && !dedupBefore(u, loc, d.heap[0].u, d.heap[0].loc) {
+		return
+	}
+	if nullKey {
+		d.insertGlobalLocked(dedupRow{u: u, loc: loc, key: -1, slot: -1})
+
+		return
+	}
+	id := d.table.IDHashed(key, h)
+	if d.plan.count == 1 {
+		if id == len(d.keyU) {
+			d.keyU = append(d.keyU, u)
+			d.keyLoc = append(d.keyLoc, loc)
+			d.keyPos = append(d.keyPos, -1)
+			d.insertGlobalLocked(dedupRow{u: u, loc: loc, key: int32(id)})
+
+			return
+		}
+		if !dedupBefore(u, loc, d.keyU[id], d.keyLoc[id]) {
+			return
+		}
+		d.keyU[id], d.keyLoc[id] = u, loc
+		if pos := d.keyPos[id]; pos >= 0 {
+			d.heap[pos].u, d.heap[pos].loc = u, loc
+			d.heapDown(int(pos))
+		} else {
+			d.insertGlobalLocked(dedupRow{u: u, loc: loc, key: int32(id)})
+		}
+
+		return
+	}
+
+	if id == len(d.keySlots) {
+		d.keySlots = append(d.keySlots, nil)
+	}
+	ks := d.keySlots[id]
+	if len(ks) < d.plan.count {
+		ks = append(ks, dedupKeySlot{u: u, loc: loc, pos: -1})
+		d.keySlots[id] = ks
+		s := d.keySlotUp(id, len(ks)-1)
+		d.insertGlobalLocked(dedupRow{u: u, loc: loc, key: int32(id), slot: int32(s)})
+
+		return
+	}
+	if !dedupBefore(u, loc, ks[0].u, ks[0].loc) {
+		return
+	}
+	if oldPos := ks[0].pos; oldPos >= 0 {
+		ks[0].u, ks[0].loc = u, loc
+		d.heap[oldPos].u, d.heap[oldPos].loc = u, loc
+		d.keySlotDown(id, 0)
+		d.heapDown(int(oldPos))
+	} else {
+		ks[0] = dedupKeySlot{u: u, loc: loc, pos: -1}
+		s := d.keySlotDown(id, 0)
+		d.insertGlobalLocked(dedupRow{u: u, loc: loc, key: int32(id), slot: int32(s)})
+	}
+}
+
+func (d *dedupScan) insertGlobalLocked(row dedupRow) {
+	if len(d.heap) < d.plan.limit {
+		pos := len(d.heap)
+		d.heap = append(d.heap, row)
+		d.setKeyPos(row, int32(pos))
+		d.heapUp(pos)
+
+		return
+	}
+	d.setKeyPos(d.heap[0], -1)
+	d.heap[0] = row
+	d.setKeyPos(row, 0)
+	d.heapDown(0)
+}
+
+func (d *dedupScan) setKeyPos(row dedupRow, pos int32) {
+	if row.key < 0 {
+		return
+	}
+	if d.plan.count == 1 {
+		d.keyPos[row.key] = pos
+	} else {
+		d.keySlots[row.key][row.slot].pos = pos
+	}
+}
+
+func (d *dedupScan) heapSwap(i, j int) {
+	d.heap[i], d.heap[j] = d.heap[j], d.heap[i]
+	d.setKeyPos(d.heap[i], int32(i))
+	d.setKeyPos(d.heap[j], int32(j))
+}
+
+func (d *dedupScan) heapUp(i int) {
+	for i > 0 {
+		parent := (i - 1) / 2
+		if !dedupBefore(d.heap[parent].u, d.heap[parent].loc, d.heap[i].u, d.heap[i].loc) {
+			return
+		}
+		d.heapSwap(i, parent)
+		i = parent
+	}
+}
+
+func (d *dedupScan) heapDown(i int) {
+	n := len(d.heap)
+	for {
+		child := 2*i + 1
+		if child >= n {
+			return
+		}
+		if r := child + 1; r < n && dedupBefore(d.heap[child].u, d.heap[child].loc, d.heap[r].u, d.heap[r].loc) {
+			child = r
+		}
+		if !dedupBefore(d.heap[i].u, d.heap[i].loc, d.heap[child].u, d.heap[child].loc) {
+			return
+		}
+		d.heapSwap(i, child)
+		i = child
+	}
+}
+
+func (d *dedupScan) keySlotSwap(id, i, j int) {
+	ks := d.keySlots[id]
+	ks[i], ks[j] = ks[j], ks[i]
+	if p := ks[i].pos; p >= 0 {
+		d.heap[p].slot = int32(i)
+	}
+	if p := ks[j].pos; p >= 0 {
+		d.heap[p].slot = int32(j)
+	}
+}
+
+func (d *dedupScan) keySlotUp(id, i int) int {
+	ks := d.keySlots[id]
+	for i > 0 {
+		parent := (i - 1) / 2
+		if !dedupBefore(ks[parent].u, ks[parent].loc, ks[i].u, ks[i].loc) {
+			return i
+		}
+		d.keySlotSwap(id, i, parent)
+		i = parent
+	}
+
+	return i
+}
+
+func (d *dedupScan) keySlotDown(id, i int) int {
+	ks := d.keySlots[id]
+	n := len(ks)
+	for {
+		child := 2*i + 1
+		if child >= n {
+			return i
+		}
+		if r := child + 1; r < n && dedupBefore(ks[child].u, ks[child].loc, ks[r].u, ks[r].loc) {
+			child = r
+		}
+		if !dedupBefore(ks[i].u, ks[i].loc, ks[child].u, ks[child].loc) {
+			return i
+		}
+		d.keySlotSwap(id, i, child)
+		i = child
+	}
+}
+
+type dedupProbeItem struct {
+	u int64
+	r uint32
+}
+
+type dedupCand struct {
+	u       int64
+	loc     int64
+	hash    uint64
+	off     uint32
+	end     uint32
+	nullKey bool
+}
+
+// dedupWorkerScratch holds reusable per-worker buffers for dedupBlock.
+type dedupWorkerScratch struct {
+	rows      []uint32
+	rem       []uint32
+	probeRows []uint32
+	probeHeap []dedupProbeItem
+	cands     []dedupCand
+	keyBytes  []byte
+	cols      []vec.Column
+	colUsed   []bool
+	opers     []operand
+	codeBestU []int64
+	codeBestR []uint32
+	seenCodes []uint32
+}
+
+func (s *dedupWorkerScratch) empty() {
+	s.rows = s.rows[:0]
+	s.rem = s.rem[:0]
+	s.probeRows = s.probeRows[:0]
+	s.probeHeap = s.probeHeap[:0]
+	s.cands = s.cands[:0]
+	s.keyBytes = s.keyBytes[:0]
+	clear(s.colUsed)
+	s.opers = s.opers[:0]
+	s.codeBestU = s.codeBestU[:0]
+	s.codeBestR = s.codeBestR[:0]
+	s.seenCodes = s.seenCodes[:0]
+}
+
+func (s *dedupWorkerScratch) release() {
+	clear(s.opers[:cap(s.opers)])
+}
+
+func (s *dedupWorkerScratch) held() int {
+	n := 4*used(s.rows) + 4*used(s.rem) + 4*used(s.probeRows) +
+		int(unsafe.Sizeof(dedupProbeItem{}))*used(s.probeHeap) +
+		int(unsafe.Sizeof(dedupCand{}))*used(s.cands) +
+		used(s.keyBytes) +
+		8*used(s.codeBestU) + 4*used(s.codeBestR) + 4*used(s.seenCodes)
+	for i := range s.cols {
+		if i < len(s.colUsed) && s.colUsed[i] {
+			n += s.cols[i].Retained()
+		}
+	}
+
+	return n
+}
+
+func appendDedupKeyPart(dst []byte, v Value, last bool) []byte {
+	switch v.Kind {
+	case vec.KindBool:
+		return appendKeyBool(dst, v.Bool)
+	case vec.KindInt:
+		return appendKeyInt(dst, v.Int)
+	case vec.KindFloat:
+		return appendKeyFloat(dst, v.Float)
+	case vec.KindString, vec.KindVariant:
+		return appendKeyBytes(dst, bytesTag(v.Kind), v.Bytes, last)
+	}
+
+	return append(dst, tagNull)
+}
+
+func probeSinkDown(h []dedupProbeItem, i int) {
+	n := len(h)
+	for {
+		child := 2*i + 1
+		if child >= n {
+			return
+		}
+		if r := child + 1; r < n && dedupBefore(h[child].u, int64(h[child].r), h[r].u, int64(h[r].r)) {
+			child = r
+		}
+		if !dedupBefore(h[i].u, int64(h[i].r), h[child].u, int64(h[child].r)) {
+			return
+		}
+		h[i], h[child] = h[child], h[i]
+		i = child
+	}
+}
+
+func (d *dedupScan) offerCands(s *dedupWorkerScratch) {
+	if len(s.cands) == 0 {
+		return
+	}
+	d.mu.Lock()
+	for _, c := range s.cands {
+		var key []byte
+		if !c.nullKey {
+			key = s.keyBytes[c.off:c.end]
+		}
+		d.offerLocked(key, c.hash, c.nullKey, c.u, c.loc)
+	}
+	d.publishBoundLocked()
+	d.mu.Unlock()
+}
+
+// selectBestRows fills s.probeHeap with the k rows in rows (or 0..count-1 when
+// rows is nil) that have the smallest (time^flip, r).
+func selectBestRows(s *dedupWorkerScratch, tc *vec.Column, flip int64, count int, rows []uint32, k int) {
+	h := s.probeHeap[:0]
+	constTime := tc.Layout == vec.Const
+	var u0 int64
+	if constTime {
+		u0 = tc.Ints[0] ^ flip
+	}
+	for j := 0; j < count; j++ {
+		r := uint32(j)
+		if rows != nil {
+			r = rows[j]
+		}
+		if constTime && len(h) == k {
+			// Rows are visited in ascending r, so later rows cannot beat
+			// earlier ones of identical time.
+			break
+		}
+		u := u0
+		if !constTime {
+			u = tc.Ints[r] ^ flip
+		}
+		if len(h) < k {
+			h = append(h, dedupProbeItem{u: u, r: r})
+			if len(h) == k {
+				for p := k/2 - 1; p >= 0; p-- {
+					probeSinkDown(h, p)
+				}
+			}
+		} else if dedupBefore(u, int64(r), h[0].u, int64(h[0].r)) {
+			h[0] = dedupProbeItem{u: u, r: r}
+			probeSinkDown(h, 0)
+		}
+	}
+	s.probeHeap = h
+}
+
+// trySingleKeyConst handles blocks where a single plain-column dedup key is
+// completely absent or constant across all rows of the block without decoding
+// variable-length column data.
+func (x *execution) trySingleKeyConst(w *worker, tc *vec.Column, count int, rows []uint32) (handled bool, err error) {
+	d := x.dedup
+	if len(d.plan.keys) != 1 || !d.plan.plainCols || w.shared != nil {
+		return false, nil
+	}
+	ke := d.plan.keys[0]
+	var singleKind vec.Kind
+	var singleRef *part.ColumnRef
+	presentKinds := 0
+	for kind := vec.KindNull; kind <= vec.KindVariant; kind++ {
+		if ke.kinds&kindBit(kind) == 0 {
+			continue
+		}
+		if ref := w.ref(ke.path, kind); ref != nil {
+			presentKinds++
+			singleKind, singleRef = kind, ref
+		}
+	}
+	s := &w.dedup
+	if presentKinds == 0 || (presentKinds == 1 && singleKind == vec.KindNull && singleRef.Count == w.rows) {
+		if !d.plan.keepNull {
+			return true, nil
+		}
+		take := min(d.plan.limit, count)
+		selectBestRows(s, tc, d.flip, count, rows, take)
+		s.cands = s.cands[:0]
+		for _, it := range s.probeHeap {
+			s.cands = append(s.cands, dedupCand{u: it.u, loc: w.place | int64(it.r), nullKey: true})
+		}
+		d.offerCands(s)
+
+		return true, nil
+	}
+	if presentKinds != 1 || singleKind == vec.KindNull || !singleRef.Const() || singleRef.Count != w.rows {
+		return false, nil
+	}
+	col, err := w.column(ke.path, singleKind)
+	if err != nil {
+		return false, err
+	}
+	var cols [kindSlots + 1]*vec.Column
+	cols[singleKind] = col
+	v := rowValue(&cols, 0)
+	if v.IsNull() {
+		return false, nil
+	}
+	take := min(d.plan.count, count)
+	selectBestRows(s, tc, d.flip, count, rows, take)
+	s.keyBytes = appendDedupKeyPart(s.keyBytes[:0], v, true)
+	h := keyHash(s.keyBytes)
+	end := uint32(len(s.keyBytes))
+	s.cands = s.cands[:0]
+	for _, it := range s.probeHeap {
+		s.cands = append(s.cands, dedupCand{u: it.u, loc: w.place | int64(it.r), hash: h, off: 0, end: end})
+	}
+	d.offerCands(s)
+
+	return true, nil
+}
+
+// stageSparseRows decodes plain-column keys for the sorted row subset rows via
+// Block.DecodeRows and stages candidate winners in s.
+func (x *execution) stageSparseRows(w *worker, tc *vec.Column, rows []uint32) error {
+	d := x.dedup
+	s := &w.dedup
+	keys := d.plan.keys
+	need := len(keys) * (kindSlots + 1)
+	s.cols = fit(s.cols, need)
+	s.colUsed = fit(s.colUsed, need)
+
+	for ki, ke := range keys {
+		for kind := vec.KindNull; kind <= vec.KindVariant; kind++ {
+			if ke.kinds&kindBit(kind) == 0 {
+				continue
+			}
+			ref := w.ref(ke.path, kind)
+			if ref == nil {
+				continue
+			}
+			slot := ke.path*kindSlots + int(kind) - 1
+			if w.state[slot] == slotDecoded {
+				continue
+			}
+			dstIdx := ki*(kindSlots+1) + int(kind)
+			dst := &s.cols[dstIdx]
+			s.colUsed[dstIdx] = true
+			var err error
+			if kind == vec.KindNull {
+				err = w.b.DecodePresence(ref, dst)
+			} else {
+				err = w.b.DecodeRows(ref, rows, dst)
+			}
+			if err != nil {
+				return err
+			}
+			w.decoded = true
+		}
+	}
+
+	boundU := int64(math.MaxInt64)
+	if d.full.Load() {
+		boundU = d.bound.Load() ^ d.flip
+	}
+	s.cands = s.cands[:0]
+	s.keyBytes = s.keyBytes[:0]
+	var rowCols [kindSlots + 1]*vec.Column
+	for _, r := range rows {
+		u := tc.Int(int(r)) ^ d.flip
+		if u > boundU {
+			continue
+		}
+		start := uint32(len(s.keyBytes))
+		nullKey := false
+		for ki, ke := range keys {
+			for kind := vec.KindNull; kind <= vec.KindVariant; kind++ {
+				rowCols[kind] = nil
+				if ke.kinds&kindBit(kind) == 0 || w.ref(ke.path, kind) == nil {
+					continue
+				}
+				slot := ke.path*kindSlots + int(kind) - 1
+				if w.state[slot] == slotDecoded {
+					rowCols[kind] = &w.cols[slot]
+				} else {
+					rowCols[kind] = &s.cols[ki*(kindSlots+1)+int(kind)]
+				}
+			}
+			v := rowValue(&rowCols, int(r))
+			if v.IsNull() {
+				nullKey = true
+
+				break
+			}
+			s.keyBytes = appendDedupKeyPart(s.keyBytes, v, ki == len(keys)-1)
+		}
+		if nullKey {
+			s.keyBytes = s.keyBytes[:start]
+			if d.plan.keepNull {
+				s.cands = append(s.cands, dedupCand{u: u, loc: w.place | int64(r), nullKey: true})
+			}
+
+			continue
+		}
+		end := uint32(len(s.keyBytes))
+		s.cands = append(s.cands, dedupCand{
+			u:    u,
+			loc:  w.place | int64(r),
+			hash: keyHash(s.keyBytes[start:end]),
+			off:  start,
+			end:  end,
+		})
+	}
+
+	return nil
+}
+
+// dedupBlock evaluates a time-ordered Dedup with Limit on one opened block.
+func (x *execution) dedupBlock(w *worker, count int, idx []uint32) error {
+	d := x.dedup
+	if d.full.Load() {
+		bound := d.bound.Load()
+		if (d.plan.latest && w.b.MaxTime < bound) || (!d.plan.latest && w.b.MinTime > bound) {
+			return nil
+		}
+	}
+	tc, err := w.column(d.plan.timePath, vec.KindInt)
+	if err != nil || tc == nil {
+		return err
+	}
+	if d.plan.latest && x.condition != "" && count < w.rows {
+		last := int64(math.MinInt64)
+		for j := 0; j < count; j++ {
+			r := int(idx[j])
+			if t := tc.Int(r); t > last {
+				last = t
+			}
+		}
+		if last < w.b.MaxTime {
+			w.p.Misses(x.condition).SetLatest(w.b.Index(), last)
+		}
+	}
+
+	s := &w.dedup
+	rows := idx
+	if d.full.Load() {
+		boundU := d.bound.Load() ^ d.flip
+		if tc.Layout == vec.Const {
+			if tc.Ints[0]^d.flip > boundU {
+				return nil
+			}
+		} else {
+			out := s.rows[:0]
+			for j := 0; j < count; j++ {
+				r := uint32(j)
+				if idx != nil {
+					r = idx[j]
+				}
+				if tc.Ints[r]^d.flip <= boundU {
+					out = append(out, r)
+				}
+			}
+			s.rows = out
+			if len(out) == 0 {
+				return nil
+			}
+			if len(out) < count {
+				count, rows = len(out), out
+			}
+		}
+	}
+
+	if handled, err := x.trySingleKeyConst(w, tc, count, rows); err != nil || handled {
+		return err
+	}
+
+	// In the first block to reach key decoding, probe the best
+	// max(2*L*Count, 256) rows via DecodeRows before touching the rest of the
+	// block.
+	probe := max(2*d.plan.limit*d.plan.count, dedupProbeMin)
+	if count > probe && d.plan.plainCols && w.shared == nil && d.probed.CompareAndSwap(false, true) {
+		selectBestRows(s, tc, d.flip, count, rows, probe)
+		worstProbe := s.probeHeap[0]
+		pr := s.probeRows[:0]
+		for _, it := range s.probeHeap {
+			pr = append(pr, it.r)
+		}
+		slices.Sort(pr)
+		s.probeRows = pr
+		if err := x.stageSparseRows(w, tc, pr); err != nil {
+			return err
+		}
+		d.mu.Lock()
+		for _, c := range s.cands {
+			var key []byte
+			if !c.nullKey {
+				key = s.keyBytes[c.off:c.end]
+			}
+			d.offerLocked(key, c.hash, c.nullKey, c.u, c.loc)
+		}
+		d.publishBoundLocked()
+		settled := len(d.heap) == d.plan.limit &&
+			!dedupBefore(worstProbe.u, w.place|int64(worstProbe.r), d.heap[0].u, d.heap[0].loc)
+		boundU := int64(math.MaxInt64)
+		if len(d.heap) == d.plan.limit {
+			boundU = d.heap[0].u
+		}
+		d.mu.Unlock()
+		if settled {
+			return nil
+		}
+		// Subtract the already-offered probe rows and apply the updated bound.
+		rem := s.rem[:0]
+		pi := 0
+		for j := 0; j < count; j++ {
+			r := uint32(j)
+			if rows != nil {
+				r = rows[j]
+			}
+			for pi < len(pr) && pr[pi] < r {
+				pi++
+			}
+			if pi < len(pr) && pr[pi] == r {
+				pi++
+
+				continue
+			}
+			if tc.Int(int(r))^d.flip <= boundU {
+				rem = append(rem, r)
+			}
+		}
+		s.rem = rem
+		if len(rem) == 0 {
+			return nil
+		}
+		count, rows = len(rem), rem
+	}
+
+	if count <= w.rows/8 && d.plan.plainCols && w.shared == nil {
+		if rows == nil {
+			out := s.rows[:0]
+			for j := 0; j < count; j++ {
+				out = append(out, uint32(j))
+			}
+			s.rows, rows = out, out
+		}
+		if err := x.stageSparseRows(w, tc, rows); err != nil {
+			return err
+		}
+		d.offerCands(s)
+
+		return nil
+	}
+
+	w.b.Ahead(w.wants[w.filtered:])
+	remArg := rows
+	if count == w.rows {
+		remArg = nil
+	}
+	keys := d.plan.keys
+	s.opers = fit(s.opers, len(keys))
+	for i, ke := range keys {
+		op, err := w.operand(ke, count, remArg)
+		if err != nil {
+			return err
+		}
+		s.opers[i] = op
+	}
+
+	boundU := int64(math.MaxInt64)
+	if d.full.Load() {
+		boundU = d.bound.Load() ^ d.flip
+	}
+
+	// Single block-dictionary key with Count == 1 and !KeepNull: collapse
+	// duplicate codes inside the block before hashing strings or taking d.mu.
+	if len(keys) == 1 && d.plan.count == 1 && !d.plan.keepNull && !s.opers[0].dense {
+		if only := s.opers[0].only(); only != nil && only.Layout == vec.Dict && (only.Kind == vec.KindString || only.Kind == vec.KindVariant) {
+			dictLen := only.DictLen()
+			s.codeBestU = fit(s.codeBestU, dictLen)
+			s.codeBestR = fit(s.codeBestR, dictLen)
+			for i := range s.codeBestR {
+				s.codeBestR[i] = math.MaxUint32
+			}
+			s.seenCodes = s.seenCodes[:0]
+			for j := 0; j < count; j++ {
+				r := uint32(j)
+				if remArg != nil {
+					r = remArg[j]
+				}
+				if !only.IsValid(int(r)) {
+					continue
+				}
+				u := tc.Int(int(r)) ^ d.flip
+				if u > boundU {
+					continue
+				}
+				code := only.Code(int(r))
+				if s.codeBestR[code] == math.MaxUint32 {
+					s.seenCodes = append(s.seenCodes, uint32(code))
+					s.codeBestU[code], s.codeBestR[code] = u, r
+				} else if u < s.codeBestU[code] {
+					// Rows arrive in ascending r, so strict u < best keeps the
+					// smallest r on ties.
+					s.codeBestU[code], s.codeBestR[code] = u, r
+				}
+			}
+			tag := bytesTag(only.Kind)
+			s.cands = s.cands[:0]
+			s.keyBytes = s.keyBytes[:0]
+			for _, code := range s.seenCodes {
+				u := s.codeBestU[code]
+				if u > boundU {
+					continue
+				}
+				start := uint32(len(s.keyBytes))
+				s.keyBytes = appendKeyBytes(s.keyBytes, tag, only.DictValue(int(code)), true)
+				end := uint32(len(s.keyBytes))
+				s.cands = append(s.cands, dedupCand{
+					u:    u,
+					loc:  w.place | int64(s.codeBestR[code]),
+					hash: keyHash(s.keyBytes[start:end]),
+					off:  start,
+					end:  end,
+				})
+			}
+			d.offerCands(s)
+
+			return nil
+		}
+	}
+
+	s.cands = s.cands[:0]
+	s.keyBytes = s.keyBytes[:0]
+	for j := 0; j < count; j++ {
+		r := uint32(j)
+		if remArg != nil {
+			r = remArg[j]
+		}
+		u := tc.Int(int(r)) ^ d.flip
+		if u > boundU {
+			continue
+		}
+		start := uint32(len(s.keyBytes))
+		nullKey := false
+		for ki := range keys {
+			op := &s.opers[ki]
+			at := int(r)
+			if op.dense {
+				at = j
+			}
+			v := op.at(at)
+			if v.IsNull() {
+				nullKey = true
+
+				break
+			}
+			s.keyBytes = appendDedupKeyPart(s.keyBytes, v, ki == len(keys)-1)
+		}
+		if nullKey {
+			s.keyBytes = s.keyBytes[:start]
+			if d.plan.keepNull {
+				s.cands = append(s.cands, dedupCand{u: u, loc: w.place | int64(r), nullKey: true})
+			}
+
+			continue
+		}
+		end := uint32(len(s.keyBytes))
+		s.cands = append(s.cands, dedupCand{
+			u:    u,
+			loc:  w.place | int64(r),
+			hash: keyHash(s.keyBytes[start:end]),
+			off:  start,
+			end:  end,
+		})
+	}
+	d.offerCands(s)
+
+	return nil
+}
+
+// finishDedup materializes the winning rows of x.dedup in final output order.
+func (x *execution) finishDedup(snap *colstore.Snapshot) ([]Column, int, error) {
+	q := x.q
+	d := x.dedup
+	winners := d.heap
+	slices.SortFunc(winners, func(a, b dedupRow) int {
+		switch {
+		case dedupBefore(a.u, a.loc, b.u, b.loc):
+			return -1
+		case dedupBefore(b.u, b.loc, a.u, a.loc):
+			return 1
+		default:
+			return 0
+		}
+	})
+	if x.pageRows > 0 && len(winners) > x.pageRows {
+		winners = winners[:x.pageRows]
+		x.hasMore = true
+	}
+	n := len(winners)
+	out := make([]colVec, len(q.rowExprs))
+	if n == 0 {
+		return x.shown(snap, out, 0)
+	}
+
+	var computed []int
+	for i, e := range q.rowExprs {
+		switch {
+		case i == q.timeCol:
+			times := out[i].bulkInts(n)
+			for r, win := range winners {
+				times[r] = win.u ^ d.flip
+			}
+		case e.op == opPlace:
+			places := out[i].bulkInts(n)
+			for r, win := range winners {
+				places[r] = win.loc
+			}
+		case e.op == OpLiteral:
+			for range n {
+				out[i].appendValue(e.lit)
+			}
+		default:
+			computed = append(computed, i)
+		}
+	}
+
+	if len(computed) > 0 {
+		if err := x.evalDedupComputed(snap, winners, computed, out); err != nil {
+			return nil, 0, err
+		}
+	}
+	if err := resolve(snap, q, q.final, out, n, len(x.workers)); err != nil {
+		return nil, 0, err
+	}
+
+	return x.shown(snap, out, n)
+}
+
+func (x *execution) evalDedupComputed(snap *colstore.Snapshot, winners []dedupRow, cols []int, out []colVec) error {
+	var w *worker
+	for _, cand := range x.workers {
+		if cand != nil {
+			w = cand
+
+			break
+		}
+	}
+	if w == nil {
+		w = newWorker(x)
+		x.workers[0] = w
+	}
+
+	picks := make([]placed, len(winners))
+	for i, win := range winners {
+		picks[i] = placed{loc: win.loc, row: int32(i)}
+	}
+	slices.SortFunc(picks, func(a, b placed) int {
+		switch {
+		case a.loc < b.loc:
+			return -1
+		case a.loc > b.loc:
+			return 1
+		default:
+			return 0
+		}
+	})
+
+	parts := snap.Parts()
+	vals := make([][]Value, len(cols))
+	for ci := range cols {
+		vals[ci] = make([]Value, len(winners))
+	}
+	var blk part.Block
+	var rows []uint32
+	var tmp colVec
+	for start := 0; start < len(picks); {
+		end := start + 1
+		blockID := picks[start].loc >> 16
+		for end < len(picks) && picks[end].loc>>16 == blockID {
+			end++
+		}
+		p := parts[blockID>>28].Part
+		if err := p.OpenBlock(int(blockID&(1<<28-1)), &blk); err != nil {
+			return err
+		}
+		w.open(p, &blk)
+		rows = rows[:0]
+		for _, pk := range picks[start:end] {
+			rows = append(rows, uint32(pk.loc&0xFFFF))
+		}
+		rowsArg := rows
+		if len(rows) == blk.Rows {
+			rowsArg = nil
+		}
+		for ci, colIdx := range cols {
+			if err := w.gather(x.q.rowExprs[colIdx], len(rows), rowsArg, &tmp); err != nil {
+				return err
+			}
+			for j, pk := range picks[start:end] {
+				v := tmp.value(j)
+				if len(v.Bytes) > 0 {
+					v.Bytes = slices.Clone(v.Bytes)
+				}
+				vals[ci][pk.row] = v
+			}
+		}
+		start = end
+	}
+	for ci, colIdx := range cols {
+		for _, v := range vals[ci] {
+			out[colIdx].appendValue(v)
+		}
+	}
+
+	return nil
+}

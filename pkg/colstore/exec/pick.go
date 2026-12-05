@@ -301,6 +301,9 @@ func reads(e *Expr, names []string, located []*sexpr) bool {
 
 // finish turns what the sinks hold into the columns of the result.
 func (x *execution) finish(snap *colstore.Snapshot, sinks []*sink) ([]Column, int, error) {
+	if x.dedup != nil {
+		return x.finishDedup(snap)
+	}
 	q := x.q
 	if !q.early {
 		out, n := gather(q, sinks)
