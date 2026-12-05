@@ -221,6 +221,13 @@ source=events | dedup a | fields k, a
 source=events | dedup a keepempty=true | fields k, a
 source=events | dedup 2 level | fields k, level
 source=events | dedup level consecutive=true | fields k, level
+source=events | dedup host | head 2 | fields _time, host, msg
+source=events | sort - _time | dedup 2 level | head 4 | fields _time, k, level, msg
+source=events | sort _time | dedup 1 host | head 3 | fields _time, k, host, msg
+source=events | sort _time | dedup 2 level, ok keepempty=true | head 6 | fields _time, k, level, ok
+source=events | dedup v | head 20 | fields _time, k, v, msg
+source=events | dedup a keepempty=true | head 5 | fields _time, k, a, msg
+source=events | where k = 999 | dedup host | head 5 | fields _time, host, msg
 source=events | stats dc(v) as a, dc(s) as b, dc(a) as c, dc(host) as d, distinct_count_approx(v) as e
 source=events | stats dc(f) as a by level
 source=events | eventstats count() as c by a | fields k, a, c

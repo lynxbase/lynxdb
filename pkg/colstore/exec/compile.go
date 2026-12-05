@@ -33,10 +33,10 @@ type query struct {
 	// values and words mark, by path, the paths whose values the plan reads
 	// and those whose words the filter looks up in an index: whole words,
 	// which the lists answer, and the tokens of phrases and other matches,
-	// whose lists narrow the values to test. A block asks for what it reads
-	// of them as it opens.
-	values, words []bool
-	filter        *pred
+	// whose lists narrow the values to test. ahead marks the paths read
+	// while scanning blocks.
+	values, words, ahead []bool
+	filter               *pred
 	// filtered is the number of paths, first among paths, that the filter
 	// reads.
 	filtered int
@@ -106,7 +106,9 @@ type query struct {
 	timeCol int
 	// least is set for an aggregate that a sort with a limit orders by its
 	// groups' earliest or latest times.
-	least *leastPlan
+	least        *leastPlan
+	dedup        *dedupPlan
+	firstRowSkip *firstRowSkipPlan
 	// ranked is the order that a sort with a limit keeps its rows in: the
 	// sort's, then for an aggregate its other columns in turn, so that the
 	// groups kept do not depend on the order they are found in.
@@ -241,6 +243,9 @@ func compile(snap *colstore.Snapshot, plan Node) (*query, error) {
 		if srt.Limit < 0 {
 			return nil, unsupported("negative limit")
 		}
+		if srt.Dedup != nil && agg != nil {
+			return nil, unsupported("dedup on a sort with an aggregate")
+		}
 		q.limit = srt.Limit
 		for _, o := range srt.By {
 			col := -1
@@ -273,6 +278,11 @@ func compile(snap *colstore.Snapshot, plan Node) (*query, error) {
 				}
 			}
 		}
+		if srt != nil && srt.Dedup != nil {
+			if err := q.planDedup(scan.Filter, srt.Dedup); err != nil {
+				return nil, err
+			}
+		}
 		q.lateRows(snap, prj)
 		if len(q.order) != 0 {
 			// After the user keys tie, prefer the earlier row of the pinned
@@ -294,8 +304,63 @@ func compile(snap *colstore.Snapshot, plan Node) (*query, error) {
 		}
 		q.hide = srt.Hide
 	}
+	if q.agg != nil {
+		q.firstRowSkip = q.planFirstRowSkip(scan.Filter)
+	}
+	q.markScanAhead()
 
 	return q, nil
+}
+
+// markScanAhead records which paths are read during block scanning, leaving out
+// columns whose values are materialized only for the final rows.
+func (q *query) markScanAhead() {
+	if q.dedup == nil && q.located == nil && q.final == nil {
+		return
+	}
+	q.ahead = make([]bool, len(q.paths))
+	var mark func(e *sexpr)
+	mark = func(e *sexpr) {
+		if e == nil {
+			return
+		}
+		if e.op == OpColumn {
+			q.ahead[e.path] = true
+			for _, m := range e.members {
+				q.ahead[m] = true
+			}
+		}
+		for _, a := range e.args {
+			mark(a)
+		}
+	}
+	switch {
+	case q.dedup != nil:
+		q.ahead[q.dedup.timePath] = true
+		for _, k := range q.dedup.keys {
+			mark(k)
+		}
+	case q.agg != nil:
+		for _, k := range q.agg.keys {
+			mark(k)
+		}
+		for _, a := range q.agg.args {
+			mark(a.expr)
+		}
+		for _, o := range q.agg.orders {
+			mark(o.expr)
+		}
+		if q.agg.timePath >= 0 {
+			q.ahead[q.agg.timePath] = true
+		}
+		if q.least != nil {
+			q.ahead[q.least.path] = true
+		}
+	default:
+		for _, e := range q.rowExprs {
+			mark(e)
+		}
+	}
 }
 
 // tiesBroken returns order followed by the other columns of n, ascending.

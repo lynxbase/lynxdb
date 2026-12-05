@@ -9,6 +9,7 @@ package irplan
 import (
 	"errors"
 	"fmt"
+	"math"
 	"regexp"
 	"slices"
 	"strings"
@@ -266,7 +267,7 @@ func (t *translator) aboveSort(n ir.Node) error {
 	case *ir.Limit:
 		return t.limit(n)
 	case *ir.Filter:
-		if t.sort.Limit != 0 || t.agg != nil || t.dedup != nil {
+		if t.sort.Limit != 0 || t.sort.Dedup != nil || t.agg != nil || t.dedup != nil {
 			return refused
 		}
 		p, err := t.pred(n.Cond, false)
@@ -274,6 +275,27 @@ func (t *translator) aboveSort(n ir.Node) error {
 			return err
 		}
 		t.filter = append(t.filter, p)
+		return nil
+	case *ir.Dedup:
+		if n.Count < 1 || n.Consecutive || n.Nulls == ir.DedupNullGroups || len(n.Keys) == 0 || t.sort.Limit != 0 || t.sort.Dedup != nil || t.agg != nil || t.dedup != nil || len(t.sort.By) != 1 {
+			return refused
+		}
+		by, err := t.ordering(t.sort.By[0].Column)
+		if err != nil || by.Op != exec.OpColumn || by.Path != part.TimePath || by.Kind != vec.KindInt {
+			return refused
+		}
+		keepNull := n.Nulls == ir.DedupKeepNulls
+		keys := make([]*exec.Expr, len(n.Keys))
+		for i, k := range n.Keys {
+			keys[i], err = t.expr(k)
+			if err != nil {
+				return err
+			}
+			if !keepNull {
+				t.filter = append(t.filter, present(keys[i]))
+			}
+		}
+		t.sort.Dedup = &exec.Dedup{Keys: keys, Count: int(min(n.Count, math.MaxInt)), KeepNull: keepNull}
 		return nil
 	case *ir.Extract:
 		for _, c := range n.Outputs {
@@ -331,6 +353,18 @@ func (t *translator) aboveSort(n ir.Node) error {
 	}
 
 	return refused
+}
+
+// ordering returns the expression that orders by name, whether name is still
+// among the output columns or was hidden by a projection above the sort.
+func (t *translator) ordering(name string) (*exec.Expr, error) {
+	for _, c := range t.unseen {
+		if c.Name == name {
+			return c.Expr, nil
+		}
+	}
+
+	return t.shown(name)
 }
 
 // shown returns what the output column name holds; it is an error for a
@@ -757,6 +791,9 @@ func (t *translator) plan() (exec.Node, error) {
 		node = &exec.Project{Input: scan, Exprs: cols, Rest: len(objects) > 0, Under: objects}
 	}
 	if t.sort != nil {
+		if t.sort.Dedup != nil && t.sort.Limit <= 0 {
+			return nil, unsupported("%s above a sort without a limit", "Dedup")
+		}
 		for _, by := range t.sort.By {
 			if !slices.ContainsFunc(cols, func(c exec.Named) bool { return c.Name == by.Column }) {
 				return nil, unsupported("a sort by %s, which is not among the columns", by.Column)

@@ -128,7 +128,9 @@ type execution struct {
 	// of those the goroutines have found.
 	first *firstTimes
 	// least holds the groups that a leastPlan found so far.
-	least *leastScan
+	least        *leastScan
+	dedup        *dedupScan
+	skippedByKey atomic.Int64
 	// taken counts the rows that a plan with a limit and no order has
 	// produced.
 	taken atomic.Int64
@@ -244,7 +246,7 @@ func Run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options) 
 		defer running.Add(-1)
 	}
 	var recentSkipped int64
-	if q.byTime < 0 && q.filter == nil && len(q.order) == 2 && q.opts.MinTime == 0 && q.opts.MaxTime == 0 &&
+	if q.dedup == nil && q.byTime < 0 && q.filter == nil && len(q.order) == 2 && q.opts.MinTime == 0 && q.opts.MaxTime == 0 &&
 		q.rowExprs[q.timeCol].kind == vec.KindInt && !slices.ContainsFunc(q.rowExprs, func(e *sexpr) bool { return e.op != OpColumn && e.op != opPlace }) {
 		view, skipped, err := snap.Recent(ctx, q.limit)
 		if err != nil {
@@ -292,7 +294,13 @@ func Run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options) 
 	x.condition = scan.Condition
 	scan.Ramp = q.agg == nil && q.limit > 0 && len(q.order) == 0
 	scan.Kept = x.kept
-	if q.byTime != 0 {
+	if q.dedup != nil {
+		if opts.PageRows > 0 && opts.PageRows == q.limit-1 {
+			x.pageRows = opts.PageRows
+		}
+		x.dedup = newDedupScan(q.dedup)
+		scan.ByTime, scan.Bound = q.byTime, &x.dedup.bound
+	} else if q.byTime != 0 {
 		rank := q.limit
 		if opts.PageRows > 0 && opts.PageRows == q.limit-1 {
 			rank, x.pageRows = opts.PageRows, opts.PageRows
@@ -306,8 +314,12 @@ func Run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options) 
 		scan.ByTime, scan.Bound = x.least.byTime(), &x.least.bound
 	}
 	counted := x.countParts(snap)
-	if counted != nil {
+	switch {
+	case counted != nil:
 		scan.Skip = counted.skip
+	case (q.firstRowSkip != nil || (q.dedup != nil && q.dedup.skipBySortKey)) &&
+		slices.ContainsFunc(snap.Parts(), func(h *colstore.Handle) bool { return h.Ordered() }):
+		scan.Skip = x.skipKeyBoundary
 	}
 	stats, err := snap.Scan(ctx, scan, x.block)
 	if err != nil && !errors.Is(err, errEnough) {
@@ -324,19 +336,19 @@ func Run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options) 
 		if sinks, err = x.finishAggregate(active); err != nil {
 			return nil, err
 		}
-	} else {
+	} else if q.dedup == nil {
 		for _, w := range active {
 			sinks = append(sinks, &w.sink)
 		}
 	}
-	res := &Result{MatchedAll: recentSkipped == 0 && stats.Limited == 0 && err == nil}
+	res := &Result{MatchedAll: q.dedup == nil && recentSkipped == 0 && stats.Limited == 0 && err == nil}
 	if res.Columns, res.Rows, err = x.finish(snap, sinks); err != nil {
 		return nil, err
 	}
-	res.HasMore = x.hasMore || x.pageRows > 0 && !x.first.waitExtra
+	res.HasMore = x.hasMore || x.pageRows > 0 && x.first != nil && !x.first.waitExtra
 	res.Stats = Stats{
 		Blocks:         stats.Blocks,
-		SkippedByKey:   stats.SkippedByKey,
+		SkippedByKey:   stats.SkippedByKey + x.skippedByKey.Load(),
 		SkippedByToken: stats.SkippedByToken,
 		SkippedByTime:  stats.SkippedByTime + recentSkipped,
 		SkippedAsEmpty: stats.SkippedAsEmpty,
@@ -375,6 +387,9 @@ func Run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options) 
 // held returns the bytes the execution holds in arenas and buffers.
 func (x *execution) held() int64 {
 	n := 0
+	if x.dedup != nil {
+		n += x.dedup.held()
+	}
 	for _, s := range []*sharedGroups{x.shared, x.others} {
 		if s != nil {
 			n += s.arena.Size() + s.table.Retained()
@@ -412,6 +427,9 @@ func (x *execution) held() int64 {
 func (x *execution) release() {
 	x.releaseCoded()
 	x.releaseVerdicts()
+	if x.dedup != nil {
+		x.dedup.release()
+	}
 	for _, s := range []*sharedGroups{x.shared, x.others} {
 		if s != nil {
 			s.release()
@@ -457,7 +475,7 @@ func (x *execution) block(n int, p *part.Part, b *part.Block) error {
 	// before it first reads their index. A plan that returns rows reads the
 	// columns of its rows in the few blocks it opens: they are asked for
 	// with the filter's, in the same requests where they lie near.
-	if q := x.q; q.agg == nil {
+	if q := x.q; q.agg == nil && q.dedup == nil {
 		b.Ahead(w.wants)
 	} else {
 		b.Ahead(w.wants[:w.early])
@@ -561,6 +579,9 @@ func (x *execution) block(n int, p *part.Part, b *part.Block) error {
 		}
 		w.timeMissed[miss]++
 	}
+	if q.dedup != nil {
+		return x.dedupBlock(w, count, idx)
+	}
 	// What the block's rows read beyond the filter is asked for once the
 	// block is known to decode them.
 	b.Ahead(w.wants[w.filtered:])
@@ -612,6 +633,8 @@ func (x *execution) leastBlock(w *worker, slot, count int, idx []uint32) error {
 func (x *execution) kept() (have, want int) {
 	q := x.q
 	switch {
+	case x.dedup != nil:
+		return x.dedup.kept(), q.limit
 	case x.least != nil:
 		return len(x.least.kept.heap), q.limit
 	case x.first != nil:
