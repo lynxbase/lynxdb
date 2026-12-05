@@ -113,6 +113,10 @@ type Expr struct {
 	// for every goroutine that computes the node, so a function may keep
 	// memory of its own.
 	NewFunc func() Func
+	// Name identifies the function of an OpFunc node: the executor computes
+	// once the nodes of one name whose arguments are the same. A node
+	// without a name is computed on its own.
+	Name string
 	// Set holds the strings of an OpIn node; nothing writes to it once the
 	// node is made.
 	Set  map[string]struct{}
