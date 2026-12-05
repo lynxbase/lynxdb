@@ -982,7 +982,7 @@ func refHaving(e *exec.Expr, row refRow) bool {
 		}
 
 		return held >= e.Value.Int
-	case exec.OpFunc:
+	case exec.OpFunc, exec.OpIsNull, exec.OpIsMissing:
 		v := refPost(e, row)
 
 		return v.Kind == vec.KindBool && v.Bool
