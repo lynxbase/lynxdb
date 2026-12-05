@@ -643,7 +643,12 @@ func (c *compiler) trendline(st *pipe, n *ast.TrendlineCommand) error {
 		}
 		node = &ir.Sort{Input: node, Keys: keys}
 	}
-	for _, t := range n.Terms {
+	// Every average reads the fields of the command's input, and a row
+	// counts only where all the averaged fields hold a value.
+	refs := make([]*ir.FieldRef, len(n.Terms))
+	names := make([]string, len(n.Terms))
+	filtered := map[string]bool{}
+	for i, t := range n.Terms {
 		if t.N < 1 {
 			return semanticErr(n, "the number of data points must be greater than zero")
 		}
@@ -651,18 +656,41 @@ func (c *compiler) trendline(st *pipe, n *ast.TrendlineCommand) error {
 		if err != nil {
 			return err
 		}
-		node = &ir.Filter{Input: node, Cond: &ir.Unary{Op: ir.OpNot, X: callIR("is_null", ref), T: ir.Bool}}
-		name := t.Alias
-		if name == "" {
-			name = ref.Name + "_trendline"
+		refs[i], names[i] = ref, t.Alias
+		if names[i] == "" {
+			names[i] = ref.Name + "_trendline"
 		}
+		if !filtered[ref.Name] {
+			filtered[ref.Name] = true
+			node = &ir.Filter{Input: node, Cond: &ir.Unary{Op: ir.OpNot, X: callIR("is_null", ref), T: ir.Bool}}
+		}
+	}
+	// An average reads a copy of a field that an earlier average replaces.
+	var copies []ir.Assign
+	var temps []string
+	written := map[string]bool{}
+	for i, ref := range refs {
+		if written[ref.Name] {
+			tmp := "__trendline_" + strconv.Itoa(i)
+			copies = append(copies, ir.Assign{Name: tmp, Expr: ref})
+			temps = append(temps, tmp)
+			refs[i] = &ir.FieldRef{Name: tmp, T: ref.T}
+		}
+		written[names[i]] = true
+	}
+	if len(copies) > 0 {
+		node = &ir.Compute{Input: node, Assigns: copies}
+	}
+	for i, t := range n.Terms {
 		fn := "moving_avg"
 		if t.Kind == "wma" {
 			fn = "weighted_moving_avg"
 		}
 		node = &ir.Window{Input: node, Frame: ir.Frame{Kind: ir.FrameRunning, Rows: int(t.N)},
-			Funcs: []ir.NamedAgg{{Name: name, Agg: &ir.AggCall{Func: ir.MustFunc(fn), Args: []ir.Expr{ref}, T: ir.Float}}}}
-		s = node.Schema()
+			Funcs: []ir.NamedAgg{{Name: names[i], Agg: &ir.AggCall{Func: ir.MustFunc(fn), Args: []ir.Expr{refs[i]}, T: ir.Float}}}}
+	}
+	if len(temps) > 0 {
+		node = &ir.Project{Input: node, Names: temps, Drop: true}
 	}
 	st.node = node
 	return nil

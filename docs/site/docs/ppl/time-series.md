@@ -105,9 +105,12 @@ source=main | streamstats window=10 avg(response_time) as moving
 source=main | streamstats window=5 global=false avg(response_time) as moving by host
 ```
 
-`trendline` emits NULL until a window is full; LynxDB drops rows where the
-averaged field is NULL before computing it. `streamstats window=N` covers
-the current row and the N - 1 before it.
+`trendline` emits NULL until a window is full. LynxDB drops the rows where
+any averaged field is NULL before it computes the averages, and every
+average reads the command's input:
+`trendline sma(2, x) as x sma(3, x) as y` averages the input values of `x`
+into `y`. `streamstats window=N` covers the current row and the N - 1
+before it.
 
 ## Time functions
 
