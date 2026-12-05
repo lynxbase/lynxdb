@@ -1,9 +1,13 @@
 package exec
 
 import (
+	"bytes"
 	"testing"
 
+	"github.com/lynxbase/lynxdb/pkg/colstore"
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
+	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
+	"github.com/lynxbase/lynxdb/pkg/vec"
 )
 
 // query.use returns UsePresence when a filter path reads neither values nor
@@ -56,4 +60,107 @@ func TestQueryUsePresence(t *testing.T) {
 			t.Fatalf("wantedAhead uses=%v, want 10=UsePresence 14=UsePresence 15=UseValues", got)
 		}
 	}
+}
+
+func TestCompiledPresencePathsUsePresence(t *testing.T) {
+	batch := shred.NewBatch(shred.Options{})
+	for _, doc := range []string{
+		`{"ts":1,"leaf":"a","reply":{"parent":{"uri":"u1","cid":"c1"}}}`,
+		`{"ts":2}`,
+	} {
+		if err := batch.AddJSON([]byte(doc), 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var buf bytes.Buffer
+	pw := part.NewWriter(&buf, part.Options{})
+	if err := pw.WriteBatch(batch); err != nil {
+		t.Fatal(err)
+	}
+	if err := pw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	p, err := part.Open(buf.Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tbl := colstore.NewTable()
+	t.Cleanup(tbl.Close)
+	if err := tbl.Apply([]*colstore.Handle{colstore.NewHandle(p, nil)}, nil); err != nil {
+		t.Fatal(err)
+	}
+	snap := tbl.Snapshot()
+	t.Cleanup(snap.Release)
+
+	notNull := func(path string) *Expr {
+		col := Col(path, KindAny)
+		return Not(Or(IsNull(col), IsMissing(col)))
+	}
+	assertUse := func(t *testing.T, plan Node, want map[string]part.Use) {
+		t.Helper()
+		q, err := compile(snap, plan)
+		if err != nil {
+			t.Fatalf("compile: %v", err)
+		}
+		w := newWorker(&execution{q: q})
+		defer w.release()
+		for i, name := range q.paths {
+			w.pathID[i], w.pathOK[i] = p.PathID(name)
+		}
+		wants := w.wantedAhead(nil)
+		got := map[string]part.Use{}
+		for _, want := range wants {
+			got[p.Paths()[want.ID]] = want.Use
+		}
+		for path, exp := range want {
+			if got[path] != exp {
+				t.Fatalf("path %q: got Use=%d, want %d (all=%v)", path, got[path], exp, got)
+			}
+		}
+	}
+
+	t.Run("leaf presence filter", func(t *testing.T) {
+		plan := &Aggregate{
+			Input: &Scan{Filter: notNull("leaf")},
+			Aggs:  []Agg{{Name: "n", Func: Count}},
+		}
+		assertUse(t, plan, map[string]part.Use{"leaf": part.UsePresence})
+	})
+
+	t.Run("object member presence filter", func(t *testing.T) {
+		plan := &Aggregate{
+			Input: &Scan{Filter: notNull("reply")},
+			Aggs:  []Agg{{Name: "n", Func: Count}},
+		}
+		assertUse(t, plan, map[string]part.Use{
+			"reply.parent.uri": part.UsePresence,
+			"reply.parent.cid": part.UsePresence,
+		})
+	})
+
+	t.Run("presence plus value read", func(t *testing.T) {
+		plan := &Aggregate{
+			Input: &Scan{Filter: notNull("leaf")},
+			Keys:  []Named{{Name: "leaf", Expr: Col("leaf", KindAny)}},
+			Aggs:  []Agg{{Name: "n", Func: Count}},
+		}
+		assertUse(t, plan, map[string]part.Use{"leaf": part.UseValues})
+	})
+
+	t.Run("scalar presence eval", func(t *testing.T) {
+		plan := &Project{
+			Input: &Scan{},
+			Exprs: []Named{
+				{Name: "has_leaf", Expr: notNull("leaf")},
+				{Name: "has_reply", Expr: notNull("reply")},
+				{Name: "ts", Expr: Col("ts", vec.KindInt)},
+			},
+		}
+		assertUse(t, plan, map[string]part.Use{
+			"leaf":             part.UsePresence,
+			"reply.parent.uri": part.UsePresence,
+			"reply.parent.cid": part.UsePresence,
+			"ts":               part.UseValues,
+		})
+	})
 }
