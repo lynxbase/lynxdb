@@ -92,6 +92,8 @@ type DB struct {
 	// retention, and told how many of them the log has reported.
 	expired atomic.Int64
 	told    int64
+	// panics counts the query panics that were recovered into errors.
+	panics atomic.Int64
 
 	stop chan struct{}
 	wg   sync.WaitGroup
@@ -301,7 +303,7 @@ func (db *DB) Query(ctx context.Context, c *query.Compiled, opts QueryOptions) (
 			ctx = mem.WithBudget(ctx, budget)
 		}
 	}
-	res, err := db.query(ctx, c, opts)
+	res, err := db.queryRecovered(ctx, newJobID(), c, opts)
 	err = budget.Check(err)
 	if err == nil && res != nil && budget != nil {
 		if resBytes := res.RetainedBytes(); resBytes > 0 {

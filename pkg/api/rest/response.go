@@ -36,6 +36,7 @@ const (
 	ErrCodeUnsupportedFeature  ErrorCode = "UNSUPPORTED_FEATURE"
 	ErrCodePlanningError       ErrorCode = "PLANNING_ERROR"
 	ErrCodeExecutionError      ErrorCode = "EXECUTION_ERROR"
+	ErrCodeQueryInternal       ErrorCode = "QUERY_INTERNAL_ERROR"
 )
 
 // errorBody is the structured error envelope.
