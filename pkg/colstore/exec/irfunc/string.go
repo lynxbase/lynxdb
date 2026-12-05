@@ -389,7 +389,7 @@ func replacementTemplate(r string) string {
 	if !strings.Contains(r, `\`) {
 		return r
 	}
-	b := make([]byte, 0, len(r)+8)
+	b := make([]byte, 0, len(r))
 	for i := 0; i < len(r); i++ {
 		if r[i] != '\\' || i+1 == len(r) {
 			b = append(b, r[i])
