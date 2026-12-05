@@ -84,6 +84,18 @@ func TestRexSed(t *testing.T) {
 		{"foo1\nfoo2", `s/foo/bar/`, "bar1\nfoo2"},
 		{"foo1\nfoo2", `s/o\d$/x/`, "foo1\nfox"},
 		{"a/b c", `s#/#-#`, "a-b c"},
+		{"price 123 total", `s/123/$USD/g`, "price $USD total"},
+		{"price 123 total", `s/123/$5/g`, "price $5 total"},
+		{"price 123 total", `s/123/$/`, "price $ total"},
+		{"price 123 total", `s/(\d+)/\1$/`, "price 123$ total"},
+		{"price 123 total", `s/123/\$/`, "price $ total"},
+		{"price 123 total", `s/123/a\\b/`, `price a\b total`},
+		{"price 123 total", `s/123/\\1/`, `price \1 total`},
+		{"GET /api/v1/items 200", `s/\/api/\/v2/`, "GET /v2/v1/items 200"},
+		{"a|b c", `s|a\|b|X|`, "X c"},
+		{"axb.c", `s.\..-.`, "axb-c"},
+		{"a/b c", `s#/#\##g`, "a#b c"},
+		{"a2b", `s$2$\$$`, "a$b"},
 	} {
 		doc, err := json.Marshal(map[string]any{"ts": 1, "_raw": c.raw})
 		if err != nil {
