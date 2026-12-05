@@ -1208,13 +1208,13 @@ type Use uint8
 const (
 	// UseValues reads the values of the column.
 	UseValues Use = iota
-	// UseLists reads the lists of the words of an indexed column, with the
-	// codes of a dictionary that map its entries to rows, and the values of
-	// a column without an index.
+	// UseLists reads the lists of the words of an indexed string column,
+	// with the codes of a dictionary that map its entries to rows, and the
+	// values of a string column without an index.
 	UseLists
 	// UseCounts reads the numbers of rows of the words of an indexed
-	// column, which its directory holds, and the values of a column without
-	// an index.
+	// string column, which its directory holds, and the values of a string
+	// column without an index.
 	UseCounts
 	// UseBoth reads the values and the lists of the words.
 	UseBoth
@@ -1241,7 +1241,7 @@ func (b *Block) Ahead(wants []Want) {
 	for _, want := range wants {
 		for i := b.seek(uint64(want.ID) << 8); i < len(b.cols) && b.dirKey(i)>>8 == uint64(want.ID); i++ {
 			ref := b.col(i)
-			if ref.bad {
+			if ref.bad || ((want.Use == UseLists || want.Use == UseCounts) && ref.Kind != vec.KindString) {
 				continue
 			}
 			if want.Use == UsePresence {

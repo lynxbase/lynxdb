@@ -248,7 +248,7 @@ func TestAStoreWithoutWordIndexListsNoWordsAtAnyTier(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		for run := range 4 {
+		for run := range 3 {
 			var b strings.Builder
 			for i := range 8192 {
 				fmt.Fprintf(&b, `{"ts":%d,"msg":"%s %s %s request %x"}`+"\n", 1_700_000_000_000+run*10_000+i,
@@ -260,6 +260,11 @@ func TestAStoreWithoutWordIndexListsNoWordsAtAnyTier(t *testing.T) {
 			if err := s.Sync(); err != nil {
 				t.Fatal(err)
 			}
+		}
+		// Let the fan-in-2 tier merge finish before compaction so both a tier
+		// merge (tier 1) and the final compaction (tier 2) are exercised.
+		if err := s.Settle(); err != nil {
+			t.Fatal(err)
 		}
 		if err := s.Compact(); err != nil {
 			t.Fatal(err)
