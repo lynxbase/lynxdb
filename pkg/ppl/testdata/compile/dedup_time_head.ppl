@@ -1,0 +1,1 @@
+source=logs | sort - _time | dedup 2 host, level keepempty=true | head 10 | fields _time, host, msg

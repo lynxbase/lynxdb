@@ -186,6 +186,10 @@ func TestQueries(t *testing.T) {
 		{"sort and head", `source=logs | fields status, host | sort host, - status | head 3`, "500 a; 200 a; 200 a"},
 		{"fields above a sort and a head", `source=logs | sort - status | head 2 | fields status`, "503; 500"},
 		{"eval above a sort", `source=logs | stats count() as n by host | sort - n | head 1 | eval twice = n * 2`, "3 a 6"},
+		{"dedup latest with head", `source=logs | sort - _time | dedup host | head 2 | fields host, status`, "a 500; b 503"},
+		{"dedup earliest with head", `source=logs | sort _time | dedup host | head 2 | fields host, status`, "a 200; b 404"},
+		{"dedup count with head", `source=logs | sort - _time | dedup 2 host | head 3 | fields host, status`, "a 500; a 200; b 503"},
+		{"dedup keepempty with head", `source=logs | sort - _time | dedup nope keepempty=true | head 2 | fields host, status`, "a 500; a 200"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			if got := answer(t, snap, c.text); got != c.want {
@@ -299,6 +303,39 @@ func TestTimeRangesCountFromNow(t *testing.T) {
 	}
 }
 
+func TestTimeOrderedDedupPlanShape(t *testing.T) {
+	cases := []struct {
+		text      string
+		desc      bool
+		count     int
+		keepNull  bool
+		keys      int
+		limit     int
+		hideCount int
+	}{
+		{`source=logs | sort - _time | dedup host | head 5 | fields _time, host, msg`, true, 1, false, 1, 5, 0},
+		{`source=logs | sort - _time | dedup 2 host, level keepempty=true | head 10 | fields host, msg`, true, 2, true, 2, 10, 1},
+		{`source=logs | sort _time | fields host, msg | dedup host | head 3`, false, 1, false, 1, 3, 1},
+	}
+	for _, tc := range cases {
+		plan, err := compile(tc.text)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.text, err)
+		}
+		srt, ok := plan.(*exec.Sort)
+		if !ok || srt.Dedup == nil {
+			t.Fatalf("%s: got %T (Dedup=%v), want *exec.Sort with Dedup", tc.text, plan, srt)
+		}
+		if len(srt.By) != 1 || srt.By[0].Desc != tc.desc {
+			t.Errorf("%s: sort by = %+v, want single _time desc=%v", tc.text, srt.By, tc.desc)
+		}
+		if srt.Dedup.Count != tc.count || srt.Dedup.KeepNull != tc.keepNull || len(srt.Dedup.Keys) != tc.keys || srt.Limit != tc.limit || len(srt.Hide) != tc.hideCount {
+			t.Errorf("%s: got Dedup{Count:%d KeepNull:%v Keys:%d} Limit:%d Hide:%v",
+				tc.text, srt.Dedup.Count, srt.Dedup.KeepNull, len(srt.Dedup.Keys), srt.Limit, srt.Hide)
+		}
+	}
+}
+
 func TestRefusedPlans(t *testing.T) {
 	for text, want := range map[string]string{
 		`source=logs | stats count() as n by host | eventstats avg(n) as m`:                   "the window function avg(n)",
@@ -307,6 +344,11 @@ func TestRefusedPlans(t *testing.T) {
 		`source=logs | stats count() by host | stats count()`:                                 "above an aggregate",
 		`source=logs | dedup host | stats count()`:                                            "above the first rows of keys",
 		`source=logs | dedup 2 host | fields host`:                                            "Dedup(host, count=2)",
+		`source=logs | sort - _time | dedup host | fields host`:                               "Dedup above a sort without a limit",
+		`source=logs | sort - status | dedup host | head 2`:                                   "above a sort or a limit",
+		`source=logs | sort - _time | head 3 | dedup host | head 2`:                           "above a sort or a limit",
+		`source=logs | sort - _time | dedup host consecutive=true | head 2`:                   "above a sort or a limit",
+		`source=logs | sort - _time | dedup host | where status > 200 | head 2`:               "above a sort or a limit",
 		`source=logs | dedup host | where status > 1 | fields host`:                           "a filter above the first rows of keys",
 		`source=logs | where rand() > 2 | stats count()`:                                      "the function rand",
 		`source=logs | sort - status | head 2 | where status > 1`:                             "above a sort or a limit",
