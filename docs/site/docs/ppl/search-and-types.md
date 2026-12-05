@@ -81,8 +81,9 @@ case-insensitively with no per-index configuration:
   other.
 - A wildcard within one token (`Body=charg*`, `Body=c?che`, `Body=*tion`)
   matches any token of the field matching the pattern, case-insensitively.
-- A wildcard that contains punctuation (`host=web-*`, `host=WEB-*`) matches
-  the whole field value case-insensitively.
+- A wildcard that contains punctuation (`host=web-*`, `host=WEB-*`,
+  `path=/usr/*`, `SpanName=*/*`) matches the whole field value
+  case-insensitively.
 - `field=*` matches events where the field is present (`isnotnull(field)`).
 - A numeric or boolean literal (`status=500`, `ok=true`) matches either the
   token in a string value or the typed number or boolean; negative numbers
