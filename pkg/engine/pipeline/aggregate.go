@@ -67,8 +67,9 @@ func (a *aggregator) group(row map[string]event.Value) int {
 	return g
 }
 
-// add adds row to group g, or for a reset group, the rows of window.
-func (a *aggregator) add(g int, row map[string]event.Value) {
+// read sets args to the arguments of the aggregates for row and returns the
+// time of row; the bytes of args stay valid until the next read.
+func (a *aggregator) read(row map[string]event.Value) int64 {
 	for i, f := range a.aggs {
 		switch {
 		case f.Agg.Rows, f.Cond != nil && !f.Cond.True(row):
@@ -77,10 +78,16 @@ func (a *aggregator) add(g int, row map[string]event.Value) {
 			a.args[i] = f.Arg.Exec(row)
 		}
 	}
-	at := int64(math.MinInt64)
 	if t, ok := row[ir.TimeColumn]; ok && t.Type() == event.FieldTypeTimestamp {
-		at = t.AsTimestamp().UnixNano()
+		return t.AsTimestamp().UnixNano()
 	}
+
+	return math.MinInt64
+}
+
+// add adds row to group g.
+func (a *aggregator) add(g int, row map[string]event.Value) {
+	at := a.read(row)
 	a.acc.Add(g, a.args, at)
 }
 
@@ -246,8 +253,16 @@ type StreamStatsIterator struct {
 	agg     *aggregator
 	window  int
 	current bool
-	// recent holds, for a window, the last rows of every group.
-	recent map[int][]map[string]event.Value
+	// recent holds, for a window, what the aggregates read of the last rows
+	// of every group.
+	recent map[int][]windowRow
+}
+
+// windowRow is what the aggregates read of a row of a window: their
+// arguments, with bytes of their own, and the time of the row.
+type windowRow struct {
+	args []exec.Value
+	at   int64
 }
 
 // NewStreamStatsIterator returns the operator of running aggregates over
@@ -259,7 +274,7 @@ func NewStreamStatsIterator(child Iterator, aggs []AggFunc, groupBy []string, wi
 		return nil, err
 	}
 
-	return &StreamStatsIterator{child: child, agg: agg, window: window, current: current, recent: map[int][]map[string]event.Value{}}, nil
+	return &StreamStatsIterator{child: child, agg: agg, window: window, current: current, recent: map[int][]windowRow{}}, nil
 }
 
 func (s *StreamStatsIterator) Init(ctx context.Context) error { return s.child.Init(ctx) }
@@ -279,13 +294,16 @@ func (s *StreamStatsIterator) Next(ctx context.Context) (*Batch, error) {
 	for i := range rows {
 		row := batch.Row(i)
 		g := s.agg.group(row)
+		// The aggregates read the row before it gets their values, which
+		// may replace the fields that they read.
+		at := s.agg.read(row)
 		if s.window <= 0 {
 			if s.current {
-				s.agg.add(g, row)
+				s.agg.acc.Add(g, s.agg.args, at)
 			}
 			s.agg.set(g, row)
 			if !s.current {
-				s.agg.add(g, row)
+				s.agg.acc.Add(g, s.agg.args, at)
 			}
 			rows[i] = row
 
@@ -294,23 +312,41 @@ func (s *StreamStatsIterator) Next(ctx context.Context) (*Batch, error) {
 		// A window of rows is aggregated anew for every row.
 		recent := s.recent[g]
 		if s.current {
-			if recent = append(recent, row); len(recent) > s.window {
-				recent = recent[1:]
-			}
+			recent = s.keep(recent, at)
 		}
 		s.agg.acc.Reset(g)
 		for _, r := range recent {
-			s.agg.add(g, r)
+			s.agg.acc.Add(g, r.args, r.at)
 		}
 		s.agg.set(g, row)
 		if !s.current {
-			if recent = append(recent, row); len(recent) > s.window {
-				recent = recent[1:]
-			}
+			recent = s.keep(recent, at)
 		}
 		s.recent[g] = recent
 		rows[i] = row
 	}
 
 	return BatchFromRows(rows), nil
+}
+
+// keep appends to recent a copy of the arguments of the last read, of a row
+// at time at, after dropping the oldest row when recent holds a full window.
+func (s *StreamStatsIterator) keep(recent []windowRow, at int64) []windowRow {
+	var r windowRow
+	if len(recent) == s.window {
+		// The row that leaves the window gives its memory to the new one.
+		r = recent[0]
+		recent = append(recent[:0], recent[1:]...)
+	} else {
+		r.args = make([]exec.Value, len(s.agg.args))
+	}
+	for i, v := range s.agg.args {
+		if v.Bytes != nil {
+			v.Bytes = append(r.args[i].Bytes[:0], v.Bytes...)
+		}
+		r.args[i] = v
+	}
+	r.at = at
+
+	return append(recent, r)
 }
