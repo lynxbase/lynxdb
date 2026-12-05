@@ -1,6 +1,7 @@
 package exec
 
 import (
+	"errors"
 	"math"
 	"math/bits"
 
@@ -157,6 +158,10 @@ func (o *operand) only() *vec.Column {
 	return one
 }
 
+// errComputedStrings fails a query whose expression gives the rows of one
+// block more bytes of strings than 32-bit offsets address.
+var errComputedStrings = errors.New("exec: the strings an expression gives for one block pass 4 GiB")
+
 // builder collects the values of rows, each of any kind, into an operand
 // indexed by selected row.
 type builder struct {
@@ -164,10 +169,13 @@ type builder struct {
 	count  [kindSlots + 1]int
 	filled [kindSlots + 1]int
 	n      int
+	// long is set when the strings of a kind would pass what the offsets of
+	// a column address.
+	long bool
 }
 
 func (b *builder) begin(n int) {
-	b.n, b.count, b.filled = n, [kindSlots + 1]int{}, [kindSlots + 1]int{}
+	b.n, b.count, b.filled, b.long = n, [kindSlots + 1]int{}, [kindSlots + 1]int{}, false
 }
 
 func (b *builder) held() int {
@@ -214,6 +222,11 @@ func (b *builder) put(j int, v Value) {
 			c.Bools.Set(j)
 		}
 	case vec.KindString, vec.KindVariant:
+		if uint64(len(c.Data))+uint64(len(v.Bytes)) > math.MaxUint32 {
+			b.long = true
+
+			return
+		}
 		end := uint32(len(c.Data))
 		for r := b.filled[k]; r <= j; r++ {
 			c.Offsets[r] = end
@@ -223,7 +236,10 @@ func (b *builder) put(j int, v Value) {
 	}
 }
 
-func (b *builder) finish() operand {
+func (b *builder) finish() (operand, error) {
+	if b.long {
+		return operand{}, errComputedStrings
+	}
 	o := operand{dense: true, computed: true}
 	for k := vec.KindNull; k <= vec.KindVariant; k++ {
 		if b.count[k] == 0 {
@@ -242,7 +258,7 @@ func (b *builder) finish() operand {
 		o.cols[k] = c
 	}
 
-	return o
+	return o, nil
 }
 
 // scalarOut is the memory of one computed node of an expression.
@@ -339,13 +355,13 @@ func (w *worker) operand(e *sexpr, n int, idx []uint32) (operand, error) {
 	}
 	args := w.opers[base:]
 	if k := loneDictionary(e, args, n); k >= 0 {
-		return w.overEntries(e, args, k, n, idx), nil
+		return w.overEntries(e, args, k, n, idx)
 	}
 	if o, ok := w.numeric(e, args, n, idx); ok {
 		return o, nil
 	}
 
-	return w.byRow(e, args, n, idx, &w.outs[e.slot].row), nil
+	return w.byRow(e, args, n, idx, &w.outs[e.slot].row)
 }
 
 // kindOperand computes a function of what kind of value a column holds in
@@ -436,7 +452,7 @@ func loneDictionary(e *sexpr, args []operand, n int) int {
 
 // overEntries computes e once per entry of the dictionary of argument k and
 // maps the outcome to the rows.
-func (w *worker) overEntries(e *sexpr, args []operand, k, n int, idx []uint32) operand {
+func (w *worker) overEntries(e *sexpr, args []operand, k, n int, idx []uint32) (operand, error) {
 	s := &w.outs[e.slot]
 	src, dense := args[k].cols[vec.KindString], args[k].dense
 	entries := src.DictLen()
@@ -444,7 +460,10 @@ func (w *worker) overEntries(e *sexpr, args []operand, k, n int, idx []uint32) o
 	at := operand{dense: true, computed: args[k].computed}
 	at.cols[vec.KindString] = &s.entries
 	args[k] = at
-	res := w.byRow(e, args, entries, nil, &s.ent)
+	res, err := w.byRow(e, args, entries, nil, &s.ent)
+	if err != nil {
+		return operand{}, err
+	}
 
 	// What the function gives where the column has no value.
 	var absent Value
@@ -484,7 +503,7 @@ func (w *worker) overEntries(e *sexpr, args []operand, k, n int, idx []uint32) o
 		o := operand{dense: dense, computed: true}
 		o.cols[vec.KindBool] = &s.dict
 
-		return o
+		return o, nil
 	}
 	if c := res.cols[vec.KindString]; c != nil && c.Valid == nil && res.only() == c && absent.IsNull() {
 		s.dict = vec.Column{Kind: vec.KindString, Layout: src.Layout, Rows: src.Rows, Valid: src.Valid,
@@ -492,7 +511,7 @@ func (w *worker) overEntries(e *sexpr, args []operand, k, n int, idx []uint32) o
 		o := operand{dense: dense, computed: true}
 		o.cols[vec.KindString] = &s.dict
 
-		return o
+		return o, nil
 	}
 	b := &s.row
 	b.begin(n)
@@ -522,7 +541,7 @@ func (w *worker) values(n int) []Value {
 }
 
 // byRow computes e row by row from the values of its arguments.
-func (w *worker) byRow(e *sexpr, args []operand, n int, idx []uint32, b *builder) operand {
+func (w *worker) byRow(e *sexpr, args []operand, n int, idx []uint32, b *builder) (operand, error) {
 	s := &w.outs[e.slot]
 	base := len(w.vals)
 	vals := w.values(len(args))
