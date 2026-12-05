@@ -66,6 +66,9 @@ func (t *TopNIterator) buildTopN(ctx context.Context) error {
 	t.h = &topNHeap{keys: sortKeys{fields: t.fields}}
 	// The keys of the row offered go after those of the rows the heap holds.
 	cand := sortKeys{fields: t.fields}
+	rowLookup := make([]bool, len(t.fields))
+	var row map[string]event.Value
+	var rowFields fields
 	seq := 0
 	for {
 		if err := ctx.Err(); err != nil {
@@ -78,14 +81,34 @@ func (t *TopNIterator) buildTopN(ctx context.Context) error {
 		if batch == nil {
 			break
 		}
+		anyRowLookup := false
+		for f, field := range t.fields {
+			rowLookup[f] = batchNeedsRowLookup(batch, field.Name)
+			anyRowLookup = anyRowLookup || rowLookup[f]
+		}
+		if anyRowLookup && row == nil {
+			row = make(map[string]event.Value, len(batch.Columns))
+		}
 		for i := 0; i < batch.Len; i++ {
 			seq++
 			if t.limit <= 0 {
 				continue
 			}
 			cand.vals, cand.buf = cand.vals[:0], cand.buf[:0]
-			for _, f := range t.fields {
-				cand.add(batch.Value(f.Name, i))
+			if anyRowLookup {
+				batch.RowInto(i, row)
+				rowFields.row = row
+			}
+			for f, field := range t.fields {
+				if rowLookup[f] {
+					rowFields.buf = cand.buf
+					v := rowFields.Field(field.Name)
+					cand.buf = rowFields.buf
+					cand.vals = append(cand.vals, v)
+
+					continue
+				}
+				cand.add(batch.Value(field.Name, i))
 			}
 			switch {
 			case t.h.Len() < t.limit:

@@ -67,8 +67,19 @@ func appendElem(dst []byte, x any) []byte {
 		return variant.End(dst, mark)
 	case map[string]any:
 		dst, mark := variant.BeginObject(dst)
-		for k, e := range t {
-			dst = appendElem(variant.AppendKey(dst, stringBytes(k)), e)
+		if len(t) <= 1 {
+			for k, e := range t {
+				dst = appendElem(variant.AppendKey(dst, stringBytes(k)), e)
+			}
+			return variant.End(dst, mark)
+		}
+		keys := make([]string, 0, len(t))
+		for k := range t {
+			keys = append(keys, k)
+		}
+		sortStrings(keys)
+		for _, k := range keys {
+			dst = appendElem(variant.AppendKey(dst, stringBytes(k)), t[k])
 		}
 		return variant.End(dst, mark)
 	}

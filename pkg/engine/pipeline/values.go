@@ -3,6 +3,8 @@ package pipeline
 import (
 	"bytes"
 	"encoding/json"
+	"maps"
+	"slices"
 	"strings"
 	"time"
 	"unsafe"
@@ -67,9 +69,17 @@ func appendVariant(dst []byte, v event.Value) []byte {
 
 		return variant.End(dst, mark)
 	case event.FieldTypeObject:
+		m := v.AsObject()
 		dst, mark := variant.BeginObject(dst)
-		for k, e := range v.AsObject() {
-			dst = appendVariant(variant.AppendKey(dst, []byte(k)), e)
+		if len(m) <= 1 {
+			for k, e := range m {
+				dst = appendVariant(variant.AppendKey(dst, []byte(k)), e)
+			}
+
+			return variant.End(dst, mark)
+		}
+		for _, k := range slices.Sorted(maps.Keys(m)) {
+			dst = appendVariant(variant.AppendKey(dst, []byte(k)), m[k])
 		}
 
 		return variant.End(dst, mark)
@@ -165,7 +175,9 @@ func (f *fields) Field(path string) exec.Value {
 	v, ok := f.row[path]
 	if !ok {
 		if v, ok = member(f.row, path); !ok {
-			return exec.Value{}
+			if v, ok = objectFromMembers(f.row, path); !ok {
+				return exec.Value{}
+			}
 		}
 	}
 	var x exec.Value
@@ -209,4 +221,66 @@ func member(row map[string]event.Value, path string) (event.Value, bool) {
 	}
 
 	return event.Value{}, false
+}
+
+func hasObjectPrefix(name, prefix string) bool {
+	return len(name) > len(prefix) && name[len(prefix)] == '.' && strings.HasPrefix(name, prefix)
+}
+
+// objectFromMembers reconstructs the object at path from flattened member
+// columns path.* in row.
+func objectFromMembers(row map[string]event.Value, path string) (event.Value, bool) {
+	var root map[string]event.Value
+	for k, v := range row {
+		if !hasObjectPrefix(k, path) {
+			continue
+		}
+		if root == nil {
+			root = map[string]event.Value{}
+		}
+		rel := k[len(path)+1:]
+		cur := root
+		for {
+			dot := strings.IndexByte(rel, '.')
+			if dot < 0 {
+				cur[rel] = v
+				break
+			}
+			head := rel[:dot]
+			rel = rel[dot+1:]
+			var next map[string]event.Value
+			if existing, ok := cur[head]; ok && existing.Type() == event.FieldTypeObject {
+				next = existing.AsObject()
+			} else {
+				next = map[string]event.Value{}
+				cur[head] = event.ObjectValue(next)
+			}
+			cur = next
+		}
+	}
+	if root == nil {
+		return event.Value{}, false
+	}
+
+	return event.ObjectValue(root), true
+}
+
+// batchNeedsRowLookup reports whether resolving name in b requires row-level
+// object reconstruction or member extraction rather than reading b.Columns[name].
+func batchNeedsRowLookup(b *Batch, name string) bool {
+	for col := range b.Columns {
+		if hasObjectPrefix(col, name) {
+			return true
+		}
+	}
+	if _, ok := b.Columns[name]; ok {
+		return false
+	}
+	for dot := strings.LastIndexByte(name, '.'); dot > 0; dot = strings.LastIndexByte(name[:dot], '.') {
+		if _, ok := b.Columns[name[:dot]]; ok {
+			return true
+		}
+	}
+
+	return false
 }

@@ -146,13 +146,37 @@ func (s *SortIterator) sortColumnar(ctx context.Context) error {
 	n := s.mergedBatch.Len
 	keys := &sortKeys{fields: s.fields, vals: make([]exec.Value, 0, n*len(s.fields))}
 	cols := make([][]event.Value, len(s.fields))
+	rowLookup := make([]bool, len(s.fields))
+	anyRowLookup := false
 	for f, field := range s.fields {
-		cols[f] = s.mergedBatch.Columns[field.Name]
+		if batchNeedsRowLookup(s.mergedBatch, field.Name) {
+			rowLookup[f] = true
+			anyRowLookup = true
+		} else {
+			cols[f] = s.mergedBatch.Columns[field.Name]
+		}
+	}
+	var row map[string]event.Value
+	var rowFields fields
+	if anyRowLookup {
+		row = make(map[string]event.Value, len(s.mergedBatch.Columns))
 	}
 	s.sortedIndices = make([]int, n)
 	for i := range s.sortedIndices {
 		s.sortedIndices[i] = i
-		for _, col := range cols {
+		if anyRowLookup {
+			s.mergedBatch.RowInto(i, row)
+			rowFields.row = row
+		}
+		for f, col := range cols {
+			if rowLookup[f] {
+				rowFields.buf = keys.buf
+				v := rowFields.Field(s.fields[f].Name)
+				keys.buf = rowFields.buf
+				keys.vals = append(keys.vals, v)
+
+				continue
+			}
 			var v event.Value
 			if i < len(col) {
 				v = col[i]

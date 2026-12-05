@@ -106,13 +106,42 @@ func sortByTimeDesc(rows []map[string]event.Value) []map[string]event.Value {
 	return rows
 }
 
+func hasObjectPrefix(name, prefix string) bool {
+	return len(name) > len(prefix) && name[len(prefix)] == '.' && strings.HasPrefix(name, prefix)
+}
+
 func newRenameIterator(child pipeline.Iterator, renames []ir.Rename) pipeline.Iterator {
 	return newMapIterator(child, 0, func(row map[string]event.Value) []map[string]event.Value {
 		for _, rn := range renames {
 			if !ir.IsNamePattern(rn.From) {
-				if v, ok := row[rn.From]; ok {
+				if rn.From == rn.To {
+					continue
+				}
+				v, hasExact := row[rn.From]
+				var moved map[string]event.Value
+				for k, mv := range row {
+					if hasObjectPrefix(k, rn.From) {
+						if moved == nil {
+							moved = map[string]event.Value{}
+						}
+						moved[rn.To+k[len(rn.From):]] = mv
+						delete(row, k)
+					}
+				}
+				if hasExact || len(moved) > 0 {
 					delete(row, rn.From)
-					row[rn.To] = v
+					delete(row, rn.To)
+					for k := range row {
+						if hasObjectPrefix(k, rn.To) {
+							delete(row, k)
+						}
+					}
+					if hasExact {
+						row[rn.To] = v
+					}
+					for k, mv := range moved {
+						row[k] = mv
+					}
 				}
 				continue
 			}

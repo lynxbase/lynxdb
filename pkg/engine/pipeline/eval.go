@@ -38,7 +38,13 @@ func (e *EvalIterator) Next(ctx context.Context) (*Batch, error) {
 	for i := range rows {
 		row := batch.Row(i)
 		for _, a := range e.assignments {
-			if v, ok := a.Expr.Value(row); ok {
+			v, ok := a.Expr.Value(row)
+			for k := range row {
+				if hasObjectPrefix(k, a.Field) {
+					delete(row, k)
+				}
+			}
+			if ok {
 				row[a.Field] = v
 			} else {
 				delete(row, a.Field)

@@ -133,6 +133,19 @@ func shownValue(v event.Value) string {
 		}
 
 		return "array:[" + strings.Join(out, ",") + "]"
+	case event.FieldTypeObject:
+		obj := v.AsObject()
+		keys := make([]string, 0, len(obj))
+		for k := range obj {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		out := make([]string, len(keys))
+		for i, k := range keys {
+			out[i] = k + ":" + shownValue(obj[k])
+		}
+
+		return "object:{" + strings.Join(out, ",") + "}"
 	}
 
 	return v.Type().String() + ":" + v.String()
@@ -248,7 +261,7 @@ func TestExecutorsAgreeOnExpressions(t *testing.T) {
 }
 
 var (
-	randomFields = []string{"s", "n", "f", "v", "k", "a", "host", "msg", "ok", "ms", "nothing", "http.status"}
+	randomFields = []string{"s", "n", "f", "v", "k", "a", "host", "msg", "ok", "ms", "nothing", "http", "http.status"}
 	randomLits   = []string{"0", "1", "-2", "2.5", "'10'", "'9'", "'1z'", "'web-01'", "''", "true", "false", "null", "'2.5'"}
 	randomBinary = []string{"+", "-", "*", "/", "%", "=", "!=", "<", "<=", ">", ">=", "AND", "OR"}
 	randomCalls  = []struct {
@@ -287,4 +300,100 @@ func randomExpr(r *rand.Rand, depth int) string {
 	}
 
 	return c.name + "(" + strings.Join(args, ", ") + ")"
+}
+
+func TestNestedObjectOperations(t *testing.T) {
+	db, err := Open(Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if _, _, err := db.Create("posts", Settings{}); err != nil {
+		t.Fatal(err)
+	}
+	docs := []string{
+		`{"id":1,"reply":{"parent":{"uri":"at://1","cid":"c1"}}}`,
+		`{"id":2,"reply":{}}`,
+		`{"id":3,"reply":null}`,
+		`{"id":4}`,
+		`{"id":5,"reply":{"parent":{"cid":"c1","uri":"at://1"}}}`,
+		`{"id":6,"reply":{"parent":null}}`,
+	}
+	if rejected, err := appendTo(db, "posts", []byte(strings.Join(docs, "\n")+"\n")); err != nil || rejected != 0 {
+		t.Fatalf("append: %d rejected, %v", rejected, err)
+	}
+	if err := db.Sync(); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		query string
+		want  []string
+	}{
+		{`source=posts | where isnotnull(reply) | stats count() as c`, []string{"c=int:4"}},
+		{`source=posts | where ispresent(reply) | stats count() as c`, []string{"c=int:4"}},
+		{`source=posts | where isnull(reply) | stats count() as c`, []string{"c=int:2"}},
+		{`source=posts | stats count(reply) as c`, []string{"c=int:4"}},
+		{`source=posts | stats dc(reply) as dc`, []string{"dc=int:3"}},
+		{
+			`source=posts | stats count() as c by reply`,
+			[]string{
+				"c=int:1 reply=object:{parent:null:<null>}",
+				"c=int:1 reply=object:{}",
+				"c=int:2 reply=null:<null>",
+				"c=int:2 reply=object:{parent:object:{cid:string:c1,uri:string:at://1}}",
+			},
+		},
+		{
+			`source=posts | dedup reply | fields id | sort id`,
+			[]string{"id=int:1", "id=int:2", "id=int:6"},
+		},
+		{
+			`source=posts | where id <= 4 | eval k = json_keys(reply), u = json_extract(reply, '$.parent.uri'), s = tostring(reply), t = typeof(reply), e = isempty(reply), b = isblank(reply) | fields id, k, u, s, t, e, b | sort id`,
+			[]string{
+				`b=bool:false e=bool:false id=int:1 k=string:["parent"] s=string:{"parent":{"cid":"c1","uri":"at://1"}} t=string:object u=string:at://1`,
+				`b=bool:false e=bool:false id=int:2 k=string:[] s=string:{} t=string:object u=null:<null>`,
+				`b=bool:true e=bool:true id=int:3 k=null:<null> s=null:<null> t=string:null u=null:<null>`,
+				`b=bool:true e=bool:true id=int:4 k=null:<null> s=null:<null> t=string:null u=null:<null>`,
+			},
+		},
+		{
+			`source=posts | where id <= 4 | rename reply as r | fields id, r | sort id`,
+			[]string{
+				"id=int:1 r.parent.cid=string:c1 r.parent.uri=string:at://1",
+				"id=int:2 r=object:{}",
+				"id=int:3 r=null:<null>",
+				"id=int:4",
+			},
+		},
+		{
+			`source=posts | where isnotnull(reply) | sort reply, id | fields id`,
+			[]string{"id=int:2", "id=int:6", "id=int:1", "id=int:5"},
+		},
+		{
+			`source=posts | where isnotnull(reply) | sort reply, id | head 2 | fields id`,
+			[]string{"id=int:2", "id=int:6"},
+		},
+	}
+
+	for _, tc := range cases {
+		if diff := agree(db, tc.query); diff != "" {
+			t.Fatalf("%s disagreed:\n%s", tc.query, diff)
+		}
+		compiled, err := query.Compile(tc.query)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.query, err)
+		}
+		res, err := Run(context.Background(), compiled.Plan, db, Options{Now: testNow, Workers: 2})
+		if err != nil {
+			t.Fatalf("%s: %v", tc.query, err)
+		}
+		got := shownRows(res.Maps())
+		if !ordered(compiled.Plan.Root) {
+			sort.Strings(got)
+		}
+		if strings.Join(got, "\n") != strings.Join(tc.want, "\n") {
+			t.Fatalf("%s:\ngot:\n  %s\nwant:\n  %s", tc.query, strings.Join(got, "\n  "), strings.Join(tc.want, "\n  "))
+		}
+	}
 }
