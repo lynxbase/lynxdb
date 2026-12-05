@@ -46,6 +46,10 @@ func havingPred(e *Expr, in []string, slots, ids *int) (*hpred, error) {
 			h.args = append(h.args, arg)
 		}
 
+		if e.Op == OpNot && h.args[0].op == OpNot {
+			return h.args[0].args[0], nil
+		}
+
 		return h, nil
 	case OpEq, OpNe, OpLt, OpLe, OpGt, OpGe:
 		if len(e.Args) != 2 {
@@ -64,10 +68,10 @@ func havingPred(e *Expr, in []string, slots, ids *int) (*hpred, error) {
 		return &hpred{op: e.Op, left: left, right: right, id: *ids - 1}, nil
 	}
 
-	if e.Op != OpFunc {
+	if e.Op != OpFunc && e.Op != OpIsNull && e.Op != OpIsMissing {
 		return nil, unsupported("filter over an aggregate")
 	}
-	// A function passes the rows it gives true for.
+	// A function or presence test passes the rows it gives true for.
 	left, err := postExpr(e, in, slots)
 	if err != nil {
 		return nil, err

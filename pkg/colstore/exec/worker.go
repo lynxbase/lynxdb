@@ -330,7 +330,7 @@ func (w *worker) open(p *part.Part, b *part.Block) {
 	if w.x.ords != nil {
 		w.place = int64(w.x.ords[p])<<44 | int64(b.Index())<<16
 	}
-	w.b, w.rows, w.decoded, w.fault = b, b.Rows, false, nil
+	w.b, w.shared, w.rows, w.decoded, w.fault = b, nil, b.Rows, false, nil
 	clear(w.probed)
 	clear(w.wordAt)
 	clear(w.entryColsOK)

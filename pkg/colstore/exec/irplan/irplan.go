@@ -1558,13 +1558,16 @@ func (t *translator) pred(e ir.Expr, not bool) (*exec.Expr, error) {
 	case *ir.Call:
 		switch e.Func.Name {
 		case "is_null":
-			if len(e.Args) == 1 && not {
+			if len(e.Args) == 1 {
 				a, err := t.expr(e.Args[0])
 				if err != nil {
 					return nil, err
 				}
+				if not {
+					return present(a), nil
+				}
 
-				return present(a), nil
+				return exec.Not(present(a)), nil
 			}
 		case "at_least":
 			if p, err := t.atLeast(e, not); p != nil || err != nil {
