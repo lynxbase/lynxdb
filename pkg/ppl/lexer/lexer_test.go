@@ -20,6 +20,72 @@ func TestEveryWhiteSpaceSeparatesTokens(t *testing.T) {
 	}
 }
 
+// spaced joins the token texts of src, putting one space before each token
+// that follows white space or a comment, so a comment shows as a space and
+// a search term the parser joins from adjacent tokens shows whole. A
+// lexical error is returned in place of the tokens.
+func spaced(src string) string {
+	toks, errs := Tokenize(src)
+	if len(errs) > 0 {
+		return "error " + errs[0].Error()
+	}
+	var b strings.Builder
+	for i, tok := range toks[:len(toks)-1] {
+		if i > 0 && tok.SpaceBefore {
+			b.WriteByte(' ')
+		}
+		b.WriteString(tok.Text)
+	}
+	return b.String()
+}
+
+func TestSlashesInSearchTerms(t *testing.T) {
+	for _, src := range []string{
+		"path=/usr/*",
+		"SpanName=*/*",
+		"path=/usr/* AND other=*/bin",
+		"path=/usr/* AND span=*/items",
+		"url=https://example.com/a",
+		"url=http://10.0.0.1:8080//*",
+		"path=/var/log/2024/*",
+		"path=//share/*",
+		"path=/*/bin",
+		"path!=/tmp/*",
+		"search usr/* /tmp/*",
+		"path IN (/usr/*, /var/*)",
+		"x=1/*c*/",
+		"a//b",
+	} {
+		if got := spaced(src); got != src {
+			t.Errorf("%q tokenizes as %q", src, got)
+		}
+	}
+}
+
+func TestComments(t *testing.T) {
+	for _, c := range []struct{ src, want string }{
+		{"/* c */ a", "a"},
+		{"// c\na", "a"},
+		{"a /* c */ b", "a b"},
+		{"a // c\nb", "a b"},
+		{"path=/usr/* /* c */ | stats count() // c", "path=/usr/* | stats count()"},
+		{"x=1 /* c */", "x=1"},
+		{"(/* c */a)", "( a)"},
+		{"f(a,// c\nb)", "f(a, b)"},
+		{"count()/* c */", "count()"},
+		{"'s'// c", "'s'"},
+		{"a |// c\nb", "a | b"},
+		{"[/* c */a]", "[ a]"},
+	} {
+		if got := spaced(c.src); got != c.want {
+			t.Errorf("%q tokenizes as %q, want %q", c.src, got, c.want)
+		}
+	}
+	if _, errs := Tokenize("a /* open"); len(errs) != 1 || errs[0].Msg != "unterminated block comment" {
+		t.Errorf("an unterminated comment after white space gives %v", errs)
+	}
+}
+
 // posAt computes the position of a byte offset from the text before it.
 func posAt(src string, off int) Pos {
 	before := src[:off]
@@ -70,6 +136,7 @@ var lexerSeeds = []string{
 	"", " ", "a.b", "x.5", "(a).5", ".5", "1e5", "1e5x", "1.5d", "1.5F", "5m", "5M", "1.5h", "10Seconds",
 	"@d", "@W3", "@w9", "*a", "a- b", "'it''s'", `"a\"b"`, `'a\é'`, "`f``g`", "'open", "/* open",
 	"a /* c */ b", "a // c\nb", "a\vb", "\xff", "'\xff'", "aé", "<> != == <= >= -> !", "'a\nb'\n c",
+	"path=/usr/*", "span=*/*", "url=https://a/b", "x=1/*c*/",
 }
 
 func TestTokenPositions(t *testing.T) {

@@ -1,0 +1,4 @@
+Project(`count()`, path)
+└─ Aggregate(`count()` = count() BY path)
+   └─ Filter(((like(path, "/usr/%", FALSE) AND like(SpanName, "%/%", FALSE)) AND SEARCH_PHRASE(url, "https example com a")) AND NOT coalesce(like(path, "/var/log/2024/%", FALSE), FALSE))
+      └─ Scan(logs)

@@ -253,6 +253,8 @@ func (p *parser) isSearchFieldStart() bool {
 
 // searchValue reads a search literal: a quoted string, or a run of adjacent
 // term characters (letters, digits, '-', '_', '.', ':', '*', '?', '@', '/').
+// The lexer's continuesTerm lists the same token kinds, so that '//' and
+// '/*' inside the run are term characters rather than comments.
 func (p *parser) searchValue() ast.SearchCompare {
 	t := p.peek()
 	var c ast.SearchCompare

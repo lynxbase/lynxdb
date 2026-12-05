@@ -1,0 +1,2 @@
+search source=logs path=/usr/* SpanName=*/* /* a comment */ url=https://example.com/a path!=/var/log/2024/* // a line comment
+| stats count() by path

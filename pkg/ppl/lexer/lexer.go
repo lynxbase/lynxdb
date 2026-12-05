@@ -5,7 +5,9 @@
 // keyword the grammar allows as an identifier stays usable as a field name;
 // identifiers may contain '-', '*' and digits after the first character and
 // may start with '@' or '*'; strings use single or double quotes; backticks
-// delimit identifiers; '//' and '/* */' are comments.
+// delimit identifiers; '//' and '/* */' are comments, except directly after
+// a token that can be part of an unquoted search term, where they continue
+// the term (path=/usr/*).
 //
 // Token texts and, where no unescaping is needed, token values are slices of
 // the input, so tokenizing allocates only the token slice.
@@ -176,7 +178,8 @@ func AppendTokens(dst []Token, src string) ([]Token, []*Error) {
 	l := lexer{src: src, base: base, line: 1, col: 1, toks: dst}
 	space := false
 	for {
-		if l.skipSpaceAndComments() {
+		inTerm := len(l.toks) > base && continuesTerm(l.toks[len(l.toks)-1].Kind)
+		if l.skipSpaceAndComments(inTerm) {
 			space = true
 		}
 		if l.off >= len(l.src) {
@@ -229,7 +232,28 @@ func (l *lexer) advanceASCII(n int) {
 	l.col += n
 }
 
-func (l *lexer) skipSpaceAndComments() bool {
+// continuesTerm reports whether a '/' written directly after a token of kind
+// k belongs to an unquoted search term: the parser joins adjacent tokens of
+// these kinds into one search value, and a comparison operator starts one.
+func continuesTerm(k Kind) bool {
+	switch k {
+	case Ident, NumericIdent, Integer, Decimal, Double, Float, Span, TimeSnap,
+		Dot, Minus, Plus, Colon, Star, Question, Slash,
+		Eq, EqEq, NotEq, Lt, Le, Gt, Ge:
+		return true
+	}
+	return false
+}
+
+// skipSpaceAndComments skips white space and comments and reports whether
+// it skipped any. inTerm reports that the previous token ends here and can
+// be part of a search term; a '/' then continues the term instead of
+// starting a comment, so path=/usr/*, SpanName=*/* and
+// url=https://example.com stay whole.
+func (l *lexer) skipSpaceAndComments(inTerm bool) bool {
+	if inTerm && l.off < len(l.src) && l.src[l.off] == '/' {
+		return false
+	}
 	skipped := false
 	for l.off < len(l.src) {
 		c := l.src[l.off]
