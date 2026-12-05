@@ -13,7 +13,7 @@ same events on a server and query them again.
 ## Install
 
 These examples use the PPL syntax in the current source tree. Build from
-the [LynxDB repository](https://github.com/lynxbase/lynxdb) with Go 1.26 or later.
+the [LynxDB repository](https://github.com/lynxbase/lynxdb) with Go 1.27 or later.
 
 ```bash
 go build -o lynxdb ./cmd/lynxdb

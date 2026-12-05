@@ -33,7 +33,7 @@ the benchmarks kept in this repository.
 
 ## Install
 
-Build the CLI from this checkout with Go 1.26 or later.
+Build the CLI from this checkout with Go 1.27 or later.
 
 ```bash
 go build -o lynxdb ./cmd/lynxdb

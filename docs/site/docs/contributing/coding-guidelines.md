@@ -8,7 +8,7 @@ description: Go coding standards, error handling, context usage, testing, query-
 
 ## Go Version and Style
 
-LynxDB builds with the Go version pinned in `mise.toml` (1.26.3). Use current Go idioms.
+LynxDB builds with the Go version pinned in `mise.toml` (1.27). Use current Go idioms.
 
 ### Formatting
 

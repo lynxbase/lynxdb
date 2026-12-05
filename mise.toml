@@ -8,9 +8,9 @@ lockfile_platforms = ["linux-arm64", "linux-x64", "macos-arm64", "macos-x64"]
 actionlint = "1"
 gh = "2"
 git-cliff = "2"
-go = "1.26"
+go = "1.27"
 # Findings differ between releases, so the exact version is part of the lint.
-golangci-lint = "2.12.2"
+golangci-lint = "2.15.0"
 node = "20"
 rclone = "1"
 shellcheck = "0.11"

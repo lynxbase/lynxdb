@@ -147,7 +147,7 @@ See [Docker deployment](../deployment/docker.md) for more examples.
 
 ## From source
 
-Requires Go 1.26 or later:
+Requires Go 1.27 or later:
 
 ```bash
 # The tip of main
@@ -173,7 +173,7 @@ lynxdb version
   Version        26.11.1.80
   Commit         abc1234def56
   Built          2026-11-24T10:00:00Z
-  Go             go1.26.3 linux/amd64
+  Go             go1.27.4 linux/amd64
 ```
 
 `lynxdb version --short` prints only the version; `--json` prints the same
@@ -211,7 +211,8 @@ PowerShell is supported too: `lynxdb completion powershell`.
 | macOS | Apple Silicon (arm64) | `darwin-arm64.tar.gz` |
 | Windows | x86_64 (amd64) | `windows-amd64.zip` |
 
-The Linux binaries are static and run on glibc and musl systems alike.
+The Linux binaries are static and run on glibc and musl systems alike. The
+macOS binaries need macOS 13 Ventura or later.
 
 ## Next steps
 
