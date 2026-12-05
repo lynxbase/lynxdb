@@ -38,8 +38,13 @@ import (
 // written in.
 const (
 	fileMagic     = 0x5450584c // "LXPT"
-	formatVersion = 31
-	plainVersion  = 30
+	formatVersion = 33
+	plainVersion  = 32
+	// prevFormatVersion and prevPlainVersion are the versions before sparse
+	// columns recorded independent presence checksums in their directory
+	// statistics; Open still reads both with full chunk verification.
+	prevFormatVersion = 31
+	prevPlainVersion  = 30
 
 	headerSize  = 8
 	trailerSize = 28
@@ -90,11 +95,15 @@ const (
 	// The chunk of a dictionary column is checked in two pieces, so that the
 	// dictionary is read without the codes: its statistics hold the length
 	// and the checksum of the chunk up to the codes, and the chunk checksum
-	// is that of the codes. The statistics of a paged chunk also hold the
-	// length and checksum of its front, the bytes before its pages, and
-	// those of a chunk that ends in an index of words the index's length,
-	// which the chunk length counts and the chunk checksum leaves out: the
-	// index has checksums of its own.
+	// is that of the codes. The statistics of a sparse column also hold the
+	// length and checksum of its presence section (plus its block offset
+	// when flagSharedPresence is set; inline encNone and encConst columns
+	// reuse the chunk length and checksum), so DecodePresence verifies
+	// presence without reading value bytes. The statistics of a paged chunk
+	// also hold the length and checksum of its front, the bytes before its
+	// pages, and those of a chunk that ends in an index of words the
+	// index's length, which the chunk length counts and the chunk checksum
+	// leaves out: the index has checksums of its own.
 	dirEntrySize = 28
 )
 
@@ -124,6 +133,10 @@ const (
 	// flagIndexed marks a column whose chunk ends in an index of its words
 	// (index.go).
 	flagIndexed = 16
+	// flagSharedPresence marks a sparse column whose presence lies in a
+	// shared section ahead of the block's chunks, located and checksummed by
+	// its directory statistics instead of prefixed to its chunk.
+	flagSharedPresence = 32
 )
 
 // maxCounted is the most entries of a dictionary whose rows are counted.
@@ -134,10 +147,11 @@ const (
 	presenceBitmap = 0 // one bit per row
 	presenceList   = 1 // 16-bit row numbers of the present rows
 	presenceHoles  = 2 // 16-bit row numbers of the absent rows
-	// presenceShared is the presence of several columns of the block,
-	// which lies once ahead of the block's chunks, where a copy of the
-	// block keeps it: the payload is the offset of that section in the
-	// block and its checksum, which no chunk's checksum covers.
+	// presenceShared is the version 30 and 31 in-chunk reference to a
+	// shared presence section ahead of the block's chunks: the payload is
+	// the offset of that section in the block and its checksum, which no
+	// chunk's checksum covers. Versions 32 and 33 record the shared section
+	// in directory statistics with flagSharedPresence instead.
 	presenceShared = 3
 )
 

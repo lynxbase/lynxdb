@@ -197,10 +197,7 @@ func (b *Block) toShred(ref *ColumnRef, col *vec.Column, c *shred.Column) error 
 // storedBytes returns the bytes of the chunk of ref but for its presence.
 func (b *Block) storedBytes(ref *ColumnRef) int {
 	chunk := b.data[ref.off : ref.off+ref.length]
-	if ref.flags&flagSparse == 0 || len(chunk) == 0 {
-		return len(chunk)
-	}
-	if rest, _, ok := skipBlob(chunk[1:]); ok {
+	if rest, ok := skipInlinePresence(ref, chunk); ok {
 		return len(rest)
 	}
 
