@@ -33,8 +33,14 @@ func TestFilterAboveAggregate(t *testing.T) {
 		"expression":  exec.Gt(exec.Sub(col("last"), col("first")), exec.Mul(exec.Int(1_000_000_000), exec.Int(100_000))),
 		"logic": exec.Or(exec.And(exec.Gt(col("rows"), exec.Int(50)), exec.Lt(col("rows"), exec.Int(300))),
 			exec.Eq(col("coll"), exec.Str("graph.block"))),
-		"kinds differ": exec.Eq(col("coll"), exec.Int(1)),
-		"nothing":      exec.Lt(col("rows"), exec.Int(0)),
+		"kinds differ":      exec.Eq(col("coll"), exec.Int(1)),
+		"nothing":           exec.Lt(col("rows"), exec.Int(0)),
+		"isnotnull sum":     exec.Not(exec.Or(exec.IsNull(col("sum_n")), exec.IsMissing(col("sum_n")))),
+		"isnull sum":        exec.Not(exec.Not(exec.Or(exec.IsNull(col("sum_n")), exec.IsMissing(col("sum_n"))))),
+		"isnotnull key":     exec.Not(exec.Or(exec.IsNull(col("coll")), exec.IsMissing(col("coll")))),
+		"isnull key":        exec.Or(exec.IsNull(col("coll")), exec.IsMissing(col("coll"))),
+		"is_null direct":    exec.IsNull(col("sum_n")),
+		"is_missing direct": exec.IsMissing(col("sum_n")),
 	}
 	eachLayout(t, 3000, func(t *testing.T, snap *colstore.Snapshot, rows []refRow, workers int) {
 		for name, cond := range conds {

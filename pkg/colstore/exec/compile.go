@@ -870,6 +870,10 @@ func (q *query) pred(e *Expr, depth int) (*pred, error) {
 			return nil, err
 		}
 
+		if arg.kind == predNot && !arg.within {
+			return arg.args[0], nil
+		}
+
 		return &pred{kind: predNot, args: []*pred{arg}, cost: arg.cost}, nil
 	case OpAtLeast:
 		if len(e.Args) > MaxAtLeast {

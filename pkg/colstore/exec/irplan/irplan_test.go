@@ -624,3 +624,79 @@ func TestNumberEqualsReadsNumbersAlone(t *testing.T) {
 		}
 	}
 }
+
+func TestIsNullAndPostAggregateHaving(t *testing.T) {
+	batch := shred.NewBatch(shred.Options{TimeField: "ts"})
+	docs := []string{
+		`{"ts":1700000000000000,"host":"a","x":10,"tag":"ok"}`,
+		`{"ts":1700000060000000,"host":"a","x":20}`,
+		`{"ts":1700000120000000,"host":"b","x":null}`,
+		`{"ts":1700000180000000,"host":"c"}`,
+		`{"ts":1700000240000000,"x":30}`,
+	}
+	for _, doc := range docs {
+		if err := batch.AddJSON([]byte(doc), 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var buf bytes.Buffer
+	w := part.NewWriter(&buf, part.Options{})
+	if err := w.WriteBatch(batch); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	p, err := part.Open(buf.Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tbl := colstore.NewTable()
+	t.Cleanup(tbl.Close)
+	if err := tbl.Apply([]*colstore.Handle{colstore.NewHandle(p, nil)}, nil); err != nil {
+		t.Fatal(err)
+	}
+	snap := tbl.Snapshot()
+	t.Cleanup(snap.Release)
+
+	// Cond translates is_null to Not(present(a)) and NOT is_null to present(a).
+	call := &ir.Call{Func: ir.MustFunc("is_null"), Args: []ir.Expr{ir.Field("x")}, T: ir.Bool}
+	isNullCond, err := Cond(call, Options{Now: testNow})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if isNullCond.Op != exec.OpNot || len(isNullCond.Args) != 1 || isNullCond.Args[0].Op != exec.OpNot {
+		t.Fatalf("is_null cond = %v, want Not(present(x))", isNullCond.Op)
+	}
+	isNotNullCond, err := Cond(&ir.Unary{Op: ir.OpNot, X: call, T: ir.Bool}, Options{Now: testNow})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if isNotNullCond.Op != exec.OpNot || len(isNotNullCond.Args) != 1 || isNotNullCond.Args[0].Op != exec.OpOr {
+		t.Fatalf("not is_null cond = %v, want present(x)", isNotNullCond.Op)
+	}
+
+	for _, c := range []struct{ name, ppl, want string }{
+		{"scan isnull", `source=logs | where isnull(x) | stats count()`, "2"},
+		{"scan isnotnull", `source=logs | where isnotnull(x) | stats count()`, "3"},
+		{"having isnotnull agg", `source=logs | stats max(x) as m by host | where isnotnull(m) | sort host`, "30 null; 20 a"},
+		{"having isnull agg", `source=logs | stats max(x) as m by host | where isnull(m) | sort host`, "null b; null c"},
+		{"having isnotnull key", `source=logs | stats count() as n by host | where isnotnull(host) | sort host`, "2 a; 1 b; 1 c"},
+		{"having isnull key", `source=logs | stats count() as n by host | where isnull(host)`, "1 null"},
+		{"having isnotnull picked", `source=logs | stats latest(tag) as t by host | where isnotnull(t) | sort host`, "ok a"},
+		{"having isnull picked", `source=logs | stats latest(tag) as t by host | where isnull(t) | sort host`, "null null; null b; null c"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			plan, err := compile(c.ppl)
+			if err != nil {
+				t.Fatalf("compile %s: %v", c.ppl, err)
+			}
+			if err := exec.Supports(snap, plan); err != nil {
+				t.Fatalf("exec.Supports %s: %v", c.ppl, err)
+			}
+			if got := answer(t, snap, c.ppl); got != c.want {
+				t.Fatalf("%s: got %q, want %q", c.ppl, got, c.want)
+			}
+		})
+	}
+}
