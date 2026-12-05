@@ -1,1 +1,2 @@
-ERROR syntax error at line 1, column 44: unterminated block comment
+Filter((SEARCH_WORD(service, "api") OR SEARCH_WORD(service, "web")) AND like(path, "/api/%", FALSE))
+└─ Scan(logs)

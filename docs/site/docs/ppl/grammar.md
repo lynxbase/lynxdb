@@ -205,6 +205,7 @@ float         = decimal ( "f" | "F" ) ;
 span_literal  = ( integer | decimal ) span_unit | integer | decimal | string ;
 snap          = "@" snap_unit ;                            (* @d, @mon, @w0 .. @w7 *)
 comment       = "//" { char } newline | "/*" { char } "*/" ;
+                (* not directly after a word, number, * ? . : - + / or comparison operator *)
 ```
 
 The parser stops at the first syntax error and reports its line, column and

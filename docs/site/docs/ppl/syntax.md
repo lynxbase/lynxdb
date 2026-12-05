@@ -130,6 +130,16 @@ source=main /* web tier only */ host=web-*
 | stats count() by status // per status code
 ```
 
+A comment starts at the start of the query, after white space, or after a
+token that cannot be part of a search term, such as `|`, `(`, `,` or a
+quoted string. Directly after a word, a number, one of `* ? . : - + /` or a
+comparison operator, `//` and `/*` are part of the search term, so
+`path=/usr/*`, `SpanName=*/*` and `url=https://example.com/a` need no
+quotes. Put white space before a comment that follows such a token:
+`head 10 // ten rows`, not `head 10// ten rows`. After white space, `(` or
+`,` a search term cannot start with `//` or `/*`; quote it there:
+`search "//fileserver/share"`.
+
 ## Limits
 
 The parser rejects with a syntax error a query longer than 256 KiB, nesting
