@@ -1155,16 +1155,7 @@ type timedValues struct {
 // an exception.
 // timedChunk returns the chunk of the timed column ref after its presence.
 func (b *Block) timedChunk(ref *ColumnRef) ([]byte, bool) {
-	chunk := b.data[ref.off : ref.off+ref.length]
-	if ref.flags&flagSparse == 0 {
-		return chunk, true
-	}
-	if len(chunk) == 0 {
-		return nil, false
-	}
-	chunk, _, ok := skipBlob(chunk[1:])
-
-	return chunk, ok
+	return skipInlinePresence(ref, b.data[ref.off:ref.off+ref.length])
 }
 
 // readTimedHead reads the shape, the reference and the exceptions of a
@@ -1507,7 +1498,7 @@ func (v *timedValues) readLow(src []byte, count int, d *decodeScratch) ([]byte, 
 // gaps.
 func (b *Block) valueRows(ref *ColumnRef) ([]uint32, error) {
 	chunk := b.data[ref.off : ref.off+ref.length]
-	if _, err := b.readPresence(chunk, ref.Count, &b.present); err != nil {
+	if _, err := b.readColPresence(ref, chunk, ref.Count, &b.present); err != nil {
 		return nil, err
 	}
 	rows := b.positions(b.present.Valid)

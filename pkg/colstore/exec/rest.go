@@ -47,6 +47,20 @@ func inside(path string, objects []string) bool {
 	return false
 }
 
+// skip reports whether path is hidden or outside under.
+func (f *fieldNames) skip(path string) bool {
+	if f.under != nil {
+		return !inside(path, f.under) || slices.Contains(f.hidden, path)
+	}
+	for _, h := range f.hidden {
+		if path == h || (strings.HasPrefix(path, h) && path[len(h)] == '.') {
+			return true
+		}
+	}
+
+	return false
+}
+
 // id returns the number of the field at path, or -1 for one that the plan
 // hides: a hidden path, or a member of one.
 func (f *fieldNames) id(path string) int32 {
@@ -56,20 +70,9 @@ func (f *fieldNames) id(path string) int32 {
 		return id
 	}
 	id := int32(len(f.names))
-	switch {
-	case f.under != nil:
-		// A member that the plan names is a column of its own already.
-		if !inside(path, f.under) || slices.Contains(f.hidden, path) {
-			id = -1
-		}
-	default:
-		for _, h := range f.hidden {
-			if path == h || (strings.HasPrefix(path, h) && path[len(h)] == '.') {
-				id = -1
-			}
-		}
-	}
-	if id >= 0 {
+	if f.skip(path) {
+		id = -1
+	} else {
 		f.names = append(f.names, path)
 	}
 	f.ids[path] = id
@@ -88,23 +91,31 @@ func (r *resolver) fields(parts []*colstore.Handle, names *fieldNames, block int
 	}
 	paths := p.Paths()
 	refs := r.b.Columns()
-	// The chunks of the fields are asked for together, in one request for
-	// each run of them: one read for which rows hold a field and another for
-	// its values would each wait for the device.
+	// Ask for dense non-hidden columns in full (every picked row holds them)
+	// and only the presence bytes of sparse columns first, so unheld sparse
+	// fields never fault in their value chunks.
 	r.wants = r.wants[:0]
 	for i := range refs {
-		if id := refs[i].PathID; (len(r.wants) == 0 || r.wants[len(r.wants)-1].ID != id) &&
-			(names.under == nil || inside(paths[id], names.under)) {
-			r.wants = append(r.wants, part.Want{ID: id})
+		ref := &refs[i]
+		id := ref.PathID
+		if (len(r.wants) > 0 && r.wants[len(r.wants)-1].ID == id) || names.skip(paths[id]) {
+			continue
 		}
+		use := part.UsePresence
+		if ref.Count == r.b.Rows && ref.Kind != vec.KindNull {
+			use = part.UseValues
+		}
+		r.wants = append(r.wants, part.Want{ID: id, Use: use})
 	}
 	r.b.Ahead(r.wants)
+	r.held = r.held[:0]
+	r.wants = r.wants[:0]
 	for i := range refs {
 		ref := &refs[i]
 		if ref.Count == 0 || ref.Kind < vec.KindNull || ref.Kind > vec.KindVariant {
 			continue
 		}
-		if names.under != nil && !inside(paths[ref.PathID], names.under) {
+		if names.skip(paths[ref.PathID]) {
 			continue
 		}
 		// Most fields of a wide table are in few rows: which rows hold the
@@ -123,10 +134,21 @@ func (r *resolver) fields(parts []*colstore.Handle, names *fieldNames, block int
 		if id < 0 {
 			continue
 		}
-		if ref.Kind != vec.KindNull {
-			if err := r.decode(ref, picks); err != nil {
+		r.held = append(r.held, heldField{ref: int32(i), field: id})
+		if ref.Count < r.b.Rows && ref.Kind != vec.KindNull &&
+			(len(r.wants) == 0 || r.wants[len(r.wants)-1].ID != ref.PathID) {
+			r.wants = append(r.wants, part.Want{ID: ref.PathID, Use: part.UseValues})
+		}
+	}
+	r.b.Ahead(r.wants)
+	for _, h := range r.held {
+		ref := &refs[h.ref]
+		if ref.Kind == vec.KindNull {
+			if err := r.b.DecodePresence(ref, &r.col); err != nil {
 				return err
 			}
+		} else if err := r.decode(ref, picks); err != nil {
+			return err
 		}
 		from := len(r.cells)
 		for _, pk := range picks {
@@ -148,7 +170,7 @@ func (r *resolver) fields(parts []*colstore.Handle, names *fieldNames, block int
 			}
 			r.cells = append(r.cells, cell{pk.row, v})
 		}
-		r.spans = append(r.spans, fieldSpan{field: id, block: block, from: int32(from), to: int32(len(r.cells))})
+		r.spans = append(r.spans, fieldSpan{field: h.field, block: block, from: int32(from), to: int32(len(r.cells))})
 	}
 
 	return nil
@@ -158,7 +180,7 @@ func (r *resolver) fields(parts []*colstore.Handle, names *fieldNames, block int
 // the rows of picks, all of which are in one block, takes: those of every
 // column that the block stores as codes, before any of them is read, so
 // that they come together and not column after column.
-func (r *resolver) ahead(parts []*colstore.Handle, picks []placed) {
+func (r *resolver) ahead(parts []*colstore.Handle, names *fieldNames, picks []placed) {
 	loc := picks[0].loc >> 16
 	p := parts[loc>>28].Part
 	if !p.Shares() || p.OpenBlock(int(loc&(1<<28-1)), &r.b) != nil {
@@ -168,10 +190,11 @@ func (r *resolver) ahead(parts []*colstore.Handle, picks []placed) {
 	for _, pk := range picks {
 		r.rows = append(r.rows, uint32(pk.loc&0xFFFF))
 	}
+	paths := p.Paths()
 	refs := r.b.Columns()
 	for i := range refs {
 		// A column that cannot be asked for fails when it is read.
-		if refs[i].Shared() && r.b.AheadRows(&refs[i], r.rows) != nil {
+		if refs[i].Shared() && !names.skip(paths[refs[i].PathID]) && r.b.AheadRows(&refs[i], r.rows) != nil {
 			return
 		}
 	}
@@ -260,7 +283,7 @@ func rest(snap *colstore.Snapshot, q *query, at *colVec, n, workers int) ([]stri
 		shares = parts[picks[starts[i]].loc>>44].Shares()
 	}
 	if shares {
-		if err := forEach(blocks, len(rs), func(slot, i int) { rs[slot].ahead(parts, picks[starts[i]:starts[i+1]]) }); err != nil {
+		if err := forEach(blocks, len(rs), func(slot, i int) { rs[slot].ahead(parts, names, picks[starts[i]:starts[i+1]]) }); err != nil {
 			return nil, nil, err
 		}
 	}

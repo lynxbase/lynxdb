@@ -801,6 +801,9 @@ func (c *ColumnRef) splitIndex() bool {
 		c.flags&flagPaged == 0 {
 		return false
 	}
+	if c.hasInlinePresence() && c.presence > c.length-c.index {
+		return false
+	}
 	c.length -= c.index
 
 	return true

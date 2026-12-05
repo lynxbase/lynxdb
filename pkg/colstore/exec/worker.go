@@ -474,7 +474,11 @@ func (w *worker) wantedAhead(wants []part.Want) []part.Want {
 	w.filtered = len(wants)
 	for i := q.filtered; i < len(q.paths); i++ {
 		if w.pathOK[i] && (q.ahead == nil || q.ahead[i]) {
-			wants = append(wants, part.Want{ID: w.pathID[i]})
+			use := part.UseValues
+			if !q.values[i] {
+				use = part.UsePresence
+			}
+			wants = append(wants, part.Want{ID: w.pathID[i], Use: use})
 		}
 	}
 
@@ -554,6 +558,8 @@ func (w *worker) markOpen(p *pred) bool {
 // it may need them.
 func (q *query) use(i int, scanText bool) (part.Use, bool) {
 	switch {
+	case !q.words[i] && !q.values[i]:
+		return part.UsePresence, q.agg == nil && q.dedup == nil
 	case !q.words[i] || scanText:
 		return part.UseValues, q.agg == nil && q.dedup == nil
 	case q.values[i]:

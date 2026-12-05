@@ -388,15 +388,9 @@ func (r *packedReader) open(src []byte, rawLen int, s *packScratch) error {
 // Both halves of the column are checksummed before any value is returned.
 func (b *Block) pickedDictionaryRows(ref *ColumnRef, rows []uint32, dst *vec.Column) (bool, error) {
 	whole := b.data[ref.off : ref.off+ref.length]
-	dict := whole[:ref.head]
-	if ref.flags&flagSparse != 0 {
-		if len(dict) == 0 {
-			return false, ErrCorrupt
-		}
-		var ok bool
-		if dict, _, ok = skipBlob(dict[1:]); !ok {
-			return false, ErrCorrupt
-		}
+	dict, ok := skipInlinePresence(ref, whole[:ref.head])
+	if !ok {
+		return false, ErrCorrupt
 	}
 	size, n := binary.Uvarint(dict)
 	if n <= 0 || size < 2 || size > maxDictSize {
@@ -429,6 +423,9 @@ func (b *Block) pickedDictionaryRows(ref *ColumnRef, rows []uint32, dst *vec.Col
 // are given, the entries of a dictionary, of which the section may leave out
 // the first, which is then empty.
 func (b *Block) decodePackedRows(ref *ColumnRef, rows []uint32, dst *vec.Column, body []byte, rawLen, entries int, codes []uint16) error {
+	if !b.checked(ref, b.data[ref.off:ref.off+ref.length]) {
+		return ErrCorrupt
+	}
 	if err := b.DecodePresence(ref, dst); err != nil {
 		return err
 	}

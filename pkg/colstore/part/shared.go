@@ -1321,7 +1321,7 @@ func (w *Writer) copyChunks(src *Part, i int, data, ents []byte) error {
 			return ErrCorrupt
 		}
 		rest := chunk
-		if e[6]&flagSparse != 0 {
+		if e[6]&flagSparse != 0 && e[6]&flagSharedPresence == 0 {
 			if len(chunk) == 0 {
 				return ErrCorrupt
 			}
@@ -1370,34 +1370,53 @@ func (w *Writer) copyChunks(src *Part, i int, data, ents []byte) error {
 func (w *Writer) patchCopied(ents, stats []byte) []byte {
 	converted := false
 	for _, rc := range w.recoded {
+		if rc.shared {
+			// The zero byte of the entry marks it until its turn below.
+			ents[rc.at*dirEntrySize+7], converted = 1, true
+		}
+	}
+	if converted {
+		// Rebuild statistics before overwriting entry offsets, lengths and
+		// checksums so inline encConst columns converted to encShared keep
+		// their presence length and checksum from the original entry.
+		w.stats = w.stats[:0]
+		for at := 0; at < len(ents); at += dirEntrySize {
+			e := ents[at:]
+			old := binary.LittleEndian.Uint32(e[24:])
+			binary.LittleEndian.PutUint32(e[24:], uint32(len(w.stats)))
+			if e[7] != 0 {
+				ref := ColumnRef{
+					Kind:   vec.Kind(e[4]),
+					enc:    e[5],
+					flags:  e[6],
+					off:    binary.LittleEndian.Uint32(e[12:]),
+					length: binary.LittleEndian.Uint32(e[16:]),
+					crc:    binary.LittleEndian.Uint32(e[20:]),
+				}
+				readStats(stats, old, &ref, true)
+				e[5], e[6], e[7] = encShared, e[6]&(flagSparse|flagSharedPresence), 0
+				if e[6]&flagSparse != 0 {
+					if e[6]&flagSharedPresence != 0 {
+						w.stats = binary.AppendUvarint(w.stats, uint64(ref.presenceOff))
+					}
+					w.stats = binary.AppendUvarint(w.stats, uint64(ref.presence))
+					w.stats = binary.LittleEndian.AppendUint32(w.stats, ref.presenceCRC)
+				}
+
+				continue
+			}
+			if n := statSize(stats, old, vec.Kind(e[4]), e[5], e[6], true); n > 0 {
+				w.stats = append(w.stats, stats[old:int(old)+n]...)
+			}
+		}
+		stats = w.stats
+	}
+	for _, rc := range w.recoded {
 		e := ents[rc.at*dirEntrySize:]
 		binary.LittleEndian.PutUint32(e[12:], rc.off)
 		binary.LittleEndian.PutUint32(e[16:], rc.length)
 		binary.LittleEndian.PutUint32(e[20:], rc.crc)
-		if rc.shared {
-			// The zero byte of the entry marks it until its turn below.
-			e[7], converted = 1, true
-		}
-	}
-	if !converted {
-		return stats
-	}
-	// What an entry holds among the statistics follows from its encoding,
-	// so each is copied before the entry takes the other.
-	w.stats = w.stats[:0]
-	for at := 0; at < len(ents); at += dirEntrySize {
-		e := ents[at:]
-		old := binary.LittleEndian.Uint32(e[24:])
-		binary.LittleEndian.PutUint32(e[24:], uint32(len(w.stats)))
-		if e[7] != 0 {
-			e[5], e[6], e[7] = encShared, e[6]&flagSparse, 0
-
-			continue
-		}
-		if n := statSize(stats, old, vec.Kind(e[4]), e[5], e[6]); n > 0 {
-			w.stats = append(w.stats, stats[old:int(old)+n]...)
-		}
 	}
 
-	return w.stats
+	return stats
 }

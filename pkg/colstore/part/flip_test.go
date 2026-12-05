@@ -217,7 +217,7 @@ func TestFlippedBytesOfIndexedPartsFailOrReadTheSame(t *testing.T) {
 				at := b.start + int(ref.off+ref.length)
 				hot = append(hot, [2]int{at, at + int(ref.index)})
 			}
-			if ref.flags&flagSparse != 0 && len(chunk) > 0 && chunk[0] == presenceShared {
+			if ref.flags&flagSharedPresence != 0 || (ref.flags&flagSparse != 0 && len(chunk) > 0 && chunk[0] == presenceShared) {
 				shared++
 			}
 		}

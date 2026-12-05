@@ -27,6 +27,7 @@ func TestWholeRowsAskForTheirFieldsTogether(t *testing.T) {
 		h.Part.SetReadAhead(func(_, _ int) { asked.Add(1) })
 		h.Part.ForgetReadAhead()
 	}
+	asked.Store(0)
 	plan, err := pplPlan(`source=x | where kind = 'k1' | sort - _time | head 20`, time.Time{})
 	if err != nil {
 		t.Fatal(err)
@@ -118,5 +119,77 @@ func TestRowPlansAskForTheirColumnsAsBlocksOpen(t *testing.T) {
 	}
 	if n := asked.Load(); n != least {
 		t.Errorf("%d requests for the rows of one block, whose columns take %d", n, least)
+	}
+}
+
+// Whole rows on a wide block skip value read-ahead for sparse fields absent
+// from the picked rows, advising only their presence bytes.
+func TestWholeRowsSkipUnheldSparseValues(t *testing.T) {
+	const rows = 4096
+	docs := make([][]byte, rows)
+	r := rand.New(rand.NewSource(71))
+	for i := range docs {
+		if i < 10 {
+			docs[i] = fmt.Appendf(nil, `{"ts":%d,"k":"hit","keep":"row-%d"}`, 1_700_000_000_000_000+int64(i)*1000, i)
+			continue
+		}
+		if i%3 == 0 {
+			// Large inline sparse field and large shared sparse fields, all absent in the "hit" rows.
+			docs[i] = fmt.Appendf(nil,
+				`{"ts":%d,"k":"miss","shared_a":"%016x%016x%016x%016x","shared_b":"%016x%016x%016x%016x"}`,
+				1_700_000_000_000_000+int64(i)*1000,
+				r.Uint64(), r.Uint64(), r.Uint64(), r.Uint64(),
+				r.Uint64(), r.Uint64(), r.Uint64(), r.Uint64())
+		} else if i%2 == 1 {
+			docs[i] = fmt.Appendf(nil,
+				`{"ts":%d,"k":"miss","inline_big":"%016x%016x%016x%016x"}`,
+				1_700_000_000_000_000+int64(i)*1000,
+				r.Uint64(), r.Uint64(), r.Uint64(), r.Uint64())
+		} else {
+			docs[i] = fmt.Appendf(nil, `{"ts":%d,"k":"miss"}`, 1_700_000_000_000_000+int64(i)*1000)
+		}
+	}
+	snap := diffStore(t, docs, nil, "a", false, rows)
+	var advisedBytes atomic.Int64
+	for _, h := range snap.Parts() {
+		h.Part.SetReadAhead(func(_, n int) { advisedBytes.Add(int64(n)) })
+		h.Part.ForgetReadAhead()
+	}
+	advisedBytes.Store(0)
+
+	// Measure total size of the three unheld sparse value chunks.
+	var unheldBytes int64
+	for _, h := range snap.Parts() {
+		var b part.Block
+		if err := h.Part.OpenBlock(0, &b); err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range []string{"shared_a", "shared_b", "inline_big"} {
+			id, ok := h.Part.PathID(name)
+			if !ok {
+				t.Fatalf("missing %s", name)
+			}
+			for _, ref := range b.Path(id) {
+				unheldBytes += int64(ref.Size())
+			}
+		}
+	}
+	if unheldBytes < 64<<10 {
+		t.Fatalf("unheld sparse chunks are only %d bytes, want >= 64 KiB", unheldBytes)
+	}
+
+	plan, err := pplPlan(`source=x | where k = 'hit' | head 5`, time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := exec.Run(context.Background(), snap, plan, exec.Options{Workers: 1, Forgetful: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Rows != 5 {
+		t.Fatalf("got %d rows, want 5", res.Rows)
+	}
+	if got := advisedBytes.Load(); got >= unheldBytes/2 {
+		t.Errorf("advised %d bytes for 5 rows whose unheld sparse chunks total %d bytes", got, unheldBytes)
 	}
 }

@@ -164,8 +164,11 @@ func (p *Part) AddUsage(u *Usage, sections func(path string) bool) error {
 				return ErrCorrupt
 			}
 			lead = min(lead, off)
-			ref := ColumnRef{Kind: kind, enc: enc, flags: flags, length: length}
-			stat := readStats(stats, binary.LittleEndian.Uint32(ent[24:]), &ref)
+			ref := ColumnRef{Kind: kind, enc: enc, flags: flags, off: off, length: length, crc: binary.LittleEndian.Uint32(ent[20:])}
+			stat := readStats(stats, binary.LittleEndian.Uint32(ent[24:]), &ref, p.presenceStats)
+			if ref.bad || (ref.flags&flagSharedPresence != 0 && uint64(ref.presenceOff)+uint64(ref.presence) > uint64(len(data))) {
+				return ErrCorrupt
+			}
 			statBytes += stat
 			c := column(pathID, kind)
 			c.Blocks++
@@ -241,8 +244,8 @@ func (a *Amount) add(blocks, values int, bytes, raw int64) *Amount {
 
 // statSize returns the bytes of the statistics and constant value of a
 // directory entry at offset at of stats.
-func statSize(stats []byte, at uint32, kind vec.Kind, enc, flags uint8) int {
-	return readStats(stats, at, &ColumnRef{Kind: kind, enc: enc, flags: flags, length: math.MaxUint32})
+func statSize(stats []byte, at uint32, kind vec.Kind, enc, flags uint8, presenceStats bool) int {
+	return readStats(stats, at, &ColumnRef{Kind: kind, enc: enc, flags: flags, length: math.MaxUint32}, presenceStats)
 }
 
 // addFooter adds the sections of the footer to the regions of u and returns
@@ -323,7 +326,7 @@ func walkChunk(c *ColumnUsage, ref *ColumnRef, count int, chunk []byte) {
 		chunk = chunk[:len(chunk)-int(ref.index)]
 	}
 	s := sectionWalk{c: c, src: chunk, ok: true}
-	if flags&flagSparse != 0 {
+	if flags&flagSparse != 0 && flags&flagSharedPresence == 0 {
 		mode := uint8(len(presenceNames))
 		if len(chunk) > 0 {
 			mode = chunk[0]
