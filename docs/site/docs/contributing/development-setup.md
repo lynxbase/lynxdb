@@ -10,7 +10,7 @@ description: Clone, build, test, and run LynxDB from source. Toolchain, mise tas
 
 | Requirement | Version | Check |
 |------------|---------|-------|
-| **Go** | 1.26 (the exact release is in `mise.lock`) | `go version` |
+| **Go** | 1.27 (the exact release is in `mise.lock`) | `go version` |
 | **Git** | 2.x | `git --version` |
 | **mise** | 2026.11 or later | `mise --version` |
 | **Docker** | Optional: shipper, conformance, installer and image tests | `docker version` |

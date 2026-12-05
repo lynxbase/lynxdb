@@ -16,7 +16,7 @@ mise run build
 mise run test
 ```
 
-For quick local Go-only checks, with Go 1.26 or later:
+For quick local Go-only checks, with Go 1.27 or later:
 
 ```bash
 go build -o lynxdb ./cmd/lynxdb/

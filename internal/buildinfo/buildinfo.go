@@ -26,7 +26,7 @@ var (
 )
 
 // Runtime returns Go version and platform info,
-// e.g. "go1.26.3 linux/amd64".
+// e.g. "go1.27.4 linux/amd64".
 func Runtime() string {
 	return fmt.Sprintf("%s %s/%s", runtime.Version(), runtime.GOOS, runtime.GOARCH)
 }
