@@ -409,6 +409,36 @@ func TestWindowStatisticsOfExpressions(t *testing.T) {
 	}
 }
 
+// TestStreamStatsOutputsNamedAsInputs requires streamstats to aggregate the
+// values that rows came with when an output takes the name of a field that
+// its aggregates read: in a window, without the current row, and in the
+// other aggregates of the command.
+func TestStreamStatsOutputsNamedAsInputs(t *testing.T) {
+	tables := testData(t)
+	for _, c := range []struct{ text, want string }{
+		{`source=logs | sort _time | streamstats window=2 sum(status) as status, max(status) as m | fields status, m`,
+			"m=200 status=200; m=404 status=604; m=503 status=907; m=503 status=703; m=500 status=700"},
+		{`source=logs | sort _time | streamstats current=false sum(status) as status, count(eval(status >= 500)) as e | fields status, e`,
+			"e=0 status=<null>; e=0 status=200; e=0 status=604; e=1 status=1107; e=1 status=1307"},
+		{`source=logs | sort _time | streamstats current=false window=2 global=false sum(status) as status by host | fields host, status`,
+			"host=a status=<null>; host=b status=<null>; host=b status=404; host=a status=200; host=a status=400"},
+		{`source=logs | sort _time | streamstats window=2 list(upper(host)) as host | fields host`,
+			`host=["A"]; host=["A","B"]; host=["B","B"]; host=["B","A"]; host=["A","A"]`},
+	} {
+		compiled, err := query.Compile(c.text)
+		if err != nil {
+			t.Fatalf("%s: %v", c.text, err)
+		}
+		res, err := Run(context.Background(), compiled.Plan, tables, Options{Now: testNow})
+		if err != nil {
+			t.Fatalf("%s: %v", c.text, err)
+		}
+		if got := render(res.Maps()); got != c.want {
+			t.Errorf("%s\n got  %s\n want %s", c.text, got, c.want)
+		}
+	}
+}
+
 // TestTrendlineAveragesReadInput requires every average of a trendline to
 // read the fields of the command's input, also where another average of it
 // replaces them, and over the rows where all the averaged fields hold a

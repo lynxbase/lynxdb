@@ -215,7 +215,9 @@ source=main | rare 3 method
 ```
 
 The most or least frequent values with a `count` column (and `percent` with
-`showperc=true`). The default is 10 values.
+`showperc=true`). The default is 10 values. With `by` the limit applies to
+each group, and a NULL `by` value forms a group of its own; `usenull=false`
+drops the rows where a counted or `by` field is NULL.
 
 ### timechart, chart, bin, trendline
 

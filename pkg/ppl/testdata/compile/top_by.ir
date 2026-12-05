@@ -1,5 +1,5 @@
 Project(host, status, count)
-└─ Dedup(host, count=3, keep_null)
+└─ Dedup(host, count=3, null_groups)
    └─ Sort(host NULLS FIRST, count DESC NULLS LAST, status NULLS FIRST)
       └─ Aggregate(count = count() BY host, status)
          └─ Scan(logs)

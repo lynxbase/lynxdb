@@ -162,7 +162,7 @@ c6366b0d8ba2ae20	source=apache | patterns message method=brain variable_count_th
 692523c81c995e21	source=apache | patterns message method=brain mode=aggregation variable_count_threshold=2 | fields patterns_field, pattern_count, sample_logs
 0835c23d1f42beee	source=apache | patterns message method=brain mode=aggregation show_numbered_token=true variable_count_threshold=2 | fields patterns_field, pattern_count, tokens
 b4c823b1ab7f885c	source=otellogs | rare showcount=false severityText
-d82f7b6e5d9fd44f	source=otellogs | rare showcount=false severityText by `resource.attributes.service.name`
+d723e3ca104cf457	source=otellogs | rare showcount=false severityText by `resource.attributes.service.name`
 90a76d7a8826d6b6	source=otellogs | rare severityText
 49642492e3961c85	source=otellogs | rare countfield='cnt' severityText
 8488c3453f60cac1	source=otellogs | rare showperc=true severityText
@@ -339,7 +339,7 @@ e113ccf99b4298f6	source=otellogs | top severityText
 5a66d0ec00255f68	source=otellogs | top showcount=false severityText
 512c06771cafb56d	source=otellogs | top countfield='cnt' severityText
 52d7f518f840afb2	source=otellogs | top 1 showcount=false severityText
-87c024725d4320e1	source=otellogs | top 1 showcount=false severityText by `resource.attributes.service.name`
+e18ce9b1fd2eddd7	source=otellogs | top 1 showcount=false severityText by `resource.attributes.service.name`
 0f2f8b3f9f564059	source=otellogs | top showperc=true severityText
 c6d5f44192e5ffd6	source=otellogs | top showperc=true percentfield='pct' severityText
 dbcb9933de62f997	source=otellogs | top usenull=false instrumentationScope.name

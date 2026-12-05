@@ -126,7 +126,7 @@ func (c *compiler) top(st *pipe, n *ast.TopCommand) error {
 			for _, b := range by {
 				dk = append(dk, &ir.FieldRef{Name: b.Name, T: b.Expr.Type()})
 			}
-			node = &ir.Dedup{Input: node, Keys: dk, Count: n.Count, KeepNull: true}
+			node = &ir.Dedup{Input: node, Keys: dk, Count: n.Count, Nulls: ir.DedupNullGroups}
 		}
 	}
 	var names []string

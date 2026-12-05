@@ -233,27 +233,26 @@ func (z *zipIterator) Next(ctx context.Context) (*pipeline.Batch, error) {
 }
 
 // keyOf returns the key of the values of exprs for row, which two rows
-// share when the values group alike; null reports a null value.
-func keyOf(exprs []*pipeline.Expr, row map[string]event.Value) (string, bool) {
-	var key []byte
+// share when the values group alike, a NULL grouping with a NULL; null
+// reports a null value.
+func keyOf(exprs []*pipeline.Expr, row map[string]event.Value) (key string, null bool) {
+	var b []byte
 	for _, e := range exprs {
 		v := e.Exec(row)
-		if v.IsNull() {
-			return "", true
-		}
-		key = exec.AppendKey(key, v)
+		null = null || v.IsNull()
+		b = exec.AppendKey(b, v)
 	}
-	return string(key), false
+	return string(b), null
 }
 
-func newDedupIterator(child pipeline.Iterator, keys []*pipeline.Expr, count int64, keepNull, consecutive bool, batch int) pipeline.Iterator {
+func newDedupIterator(child pipeline.Iterator, keys []*pipeline.Expr, count int64, nulls ir.DedupNulls, consecutive bool, batch int) pipeline.Iterator {
 	seen := map[string]int64{}
 	last := ""
 	run := int64(0)
 	return newMapIterator(child, batch, func(row map[string]event.Value) []map[string]event.Value {
 		k, null := keyOf(keys, row)
-		if null {
-			if keepNull {
+		if null && nulls != ir.DedupNullGroups {
+			if nulls == ir.DedupKeepNulls {
 				return []map[string]event.Value{row}
 			}
 			return nil
