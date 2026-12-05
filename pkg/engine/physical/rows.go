@@ -246,14 +246,14 @@ func keyOf(exprs []*pipeline.Expr, row map[string]event.Value) (string, bool) {
 	return string(key), false
 }
 
-func newDedupIterator(child pipeline.Iterator, keys []*pipeline.Expr, count int64, keepNull, consecutive bool, batch int) pipeline.Iterator {
+func newDedupIterator(child pipeline.Iterator, keys []*pipeline.Expr, count int64, nulls ir.DedupNulls, consecutive bool, batch int) pipeline.Iterator {
 	seen := map[string]int64{}
 	last := ""
 	run := int64(0)
 	return newMapIterator(child, batch, func(row map[string]event.Value) []map[string]event.Value {
 		k, null := keyOf(keys, row)
 		if null {
-			if keepNull {
+			if nulls == ir.DedupKeepNulls {
 				return []map[string]event.Value{row}
 			}
 			return nil

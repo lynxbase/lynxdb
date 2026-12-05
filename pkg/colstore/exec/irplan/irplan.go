@@ -207,7 +207,7 @@ func (t *translator) node(n ir.Node) error {
 	case *ir.Window:
 		return t.total(n)
 	case *ir.Dedup:
-		if n.Count != 1 || n.Consecutive || n.KeepNull || t.agg != nil || t.dedup != nil {
+		if n.Count != 1 || n.Consecutive || n.Nulls != ir.DedupDropNulls || t.agg != nil || t.dedup != nil {
 			return unsupported("%s", n.Label())
 		}
 		for _, k := range n.Keys {
