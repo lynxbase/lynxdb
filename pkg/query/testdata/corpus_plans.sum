@@ -199,7 +199,7 @@ dfc1e5ba5d444288	source=otellogs | reverse | reverse | fields severityText, `res
 a82cc8cf3079c20b	source=otellogs | where severityText = 'ERROR' | fields severityText, `resource.attributes.service.name` | reverse
 7ee8417f15217659	source=otellogs | where severityText = 'ERROR' | fields body, errtype | head 3
 d2f2c48aa8cd4d94	source=otellogs | where severityText = 'WARN' | fields body, word
-c4897135b5698512	source=otellogs | where LIKE(body, '%authenticated%') OR LIKE(body, '%credentials%') | rex field=body mode=sed "s/[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+/xxx.xxx.xxx.xxx/" | fields body
+2781ef093effed50	source=otellogs | where LIKE(body, '%authenticated%') OR LIKE(body, '%credentials%') | rex field=body mode=sed "s/[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+/xxx.xxx.xxx.xxx/" | fields body
 58f7deb9327e09ca	source=otellogs | where severityText = 'ERROR' | where NOT ISNULL(errtype) | fields body, errtype, pos
 7e108dbc5047978c	source=otellogs | head 3
 0750b1840b4cdebf	search ERROR source=otellogs | sort `resource.attributes.service.name` | fields severityText, body | head 1

@@ -280,7 +280,7 @@ func sedExpr(n ast.Node, ref ir.Expr, script string) (ir.Expr, error) {
 	case "g":
 		return callIR("regexp_replace", ref, ir.StringLit(parts[0]), ir.StringLit(repl)), nil
 	case "":
-		return callIR("regexp_replace", ref, ir.StringLit(`^((?s:.*?))`+parts[0]+`((?s:.*))$`), ir.StringLit("${1}"+repl+"${"+strconv.Itoa(2+strings.Count(parts[0], "("))+"}")), nil
+		return callIR("regexp_replace_first", ref, ir.StringLit(parts[0]), ir.StringLit(repl)), nil
 	}
 	return nil, unsupportedFeature(n, "sed flags %q are not supported; use g or none", parts[2])
 }
