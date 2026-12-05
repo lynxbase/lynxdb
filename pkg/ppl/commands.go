@@ -673,7 +673,10 @@ func (c *compiler) dedup(st *pipe, n *ast.DedupCommand) error {
 		return semanticErr(n, "dedup count must be greater than 0")
 	}
 	s := st.schema()
-	d := &ir.Dedup{Input: st.node, Count: n.Count, KeepNull: n.KeepEmpty, Consecutive: n.Consecutive}
+	d := &ir.Dedup{Input: st.node, Count: n.Count, Consecutive: n.Consecutive}
+	if n.KeepEmpty {
+		d.Nulls = ir.DedupKeepNulls
+	}
 	for _, f := range n.Fields {
 		ref, err := resolve(f, s)
 		if err != nil {

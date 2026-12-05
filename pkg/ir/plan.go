@@ -765,14 +765,27 @@ func (r *Reverse) Schema() Schema { return r.Input.Schema() }
 func (*Reverse) isNode()          {}
 func (*Reverse) Label() string    { return "Reverse()" }
 
+// DedupNulls says what Dedup does with a row where any key is NULL.
+type DedupNulls uint8
+
+const (
+	// DedupDropNulls drops the row.
+	DedupDropNulls DedupNulls = iota
+	// DedupKeepNulls passes the row without counting it.
+	DedupKeepNulls
+	// DedupNullGroups counts the row like any other, a NULL key value
+	// forming a group of its own.
+	DedupNullGroups
+)
+
 // Dedup keeps the first Count rows for each distinct combination of Keys.
-// Rows where any key is NULL are dropped unless KeepNull is set, in which
-// case they all pass. With Consecutive only adjacent duplicates collapse.
+// Nulls decides what happens to rows where any key is NULL. With Consecutive
+// only adjacent duplicates collapse.
 type Dedup struct {
 	Input       Node
 	Keys        []Expr
 	Count       int64
-	KeepNull    bool
+	Nulls       DedupNulls
 	Consecutive bool
 }
 
@@ -787,8 +800,11 @@ func (d *Dedup) Schema() Schema { return d.Input.Schema() }
 func (*Dedup) isNode()          {}
 func (d *Dedup) Label() string {
 	s := fmt.Sprintf("Dedup(%s, count=%d", joinExprs(d.Keys), d.Count)
-	if d.KeepNull {
+	switch d.Nulls {
+	case DedupKeepNulls:
 		s += ", keep_null"
+	case DedupNullGroups:
+		s += ", null_groups"
 	}
 	if d.Consecutive {
 		s += ", consecutive"

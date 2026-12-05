@@ -119,6 +119,41 @@ func TestRexSed(t *testing.T) {
 	}
 }
 
+// TestTopRareNullGroups requires top and rare with by to keep at most N rows
+// of each group, a NULL by value forming a group of its own, and dedup
+// keepempty=true to keep passing every row with a NULL key, by the columnar
+// executor and by the row operators.
+func TestTopRareNullGroups(t *testing.T) {
+	tables := testTables{"hits": tableOf(t,
+		`{"ts":1,"dc":"eu","host":"web","status":200}`,
+		`{"ts":2,"dc":"eu","host":"web","status":200}`,
+		`{"ts":3,"dc":"eu","host":"web","status":404}`,
+		`{"ts":4,"dc":"eu","host":null,"status":201}`,
+		`{"ts":5,"dc":"eu","status":201}`,
+		`{"ts":6,"dc":"eu","status":500}`,
+		`{"ts":7,"status":503}`,
+		`{"ts":8,"status":504}`)}
+	for _, c := range []struct{ text, want string }{
+		{`source=hits | top 1 status by host`, "count=2 host=<null> status=201; count=2 host=web status=200"},
+		{`source=hits | rare 1 status by host`, "count=1 host=<null> status=500; count=1 host=web status=404"},
+		{`source=hits | top 2 status by host`,
+			"count=2 host=<null> status=201; count=1 host=<null> status=500; count=2 host=web status=200; count=1 host=web status=404"},
+		{`source=hits | top 1 status by dc, host`,
+			"count=1 dc=<null> host=<null> status=503; count=2 dc=eu host=<null> status=201; count=2 dc=eu host=web status=200"},
+		{`source=hits | top 1 showperc=true status by host`,
+			"count=2 host=<null> percent=40 status=201; count=2 host=web percent=66.67 status=200"},
+		{`source=hits | top 1 usenull=false status by host`, "count=2 host=web status=200"},
+		{`source=hits | sort ts | dedup host keepempty=true | fields ts`, "ts=1; ts=4; ts=5; ts=6; ts=7; ts=8"},
+		{`source=hits | sort ts | dedup host | fields ts`, "ts=1"},
+	} {
+		for _, rows := range []bool{false, true} {
+			if got := runSemantics(t, tables, c.text, rows); got != c.want {
+				t.Errorf("%s (row operators %v)\n got  %s\n want %s", c.text, rows, got, c.want)
+			}
+		}
+	}
+}
+
 func runSemantics(t *testing.T, tables testTables, text string, rows bool) string {
 	t.Helper()
 	compiled, err := query.Compile(text)
