@@ -120,3 +120,36 @@ func runSemantics(t *testing.T, tables testTables, text string, rows bool) strin
 
 	return render(res.Maps(), "_time")
 }
+
+// TestReplaceReplacement requires $N, ${N} and \N in the replacement of
+// replace() to insert a group, \$ a dollar sign and \\ a backslash, whether
+// the replacement is a constant or a field, by the columnar executor and by
+// the row operators.
+func TestReplaceReplacement(t *testing.T) {
+	for _, c := range []struct{ repl, want string }{
+		{`<$1>`, "price <123> total"},
+		{`<\1>`, "price <123> total"},
+		{`${1}5`, "price 1235 total"},
+		{`\$USD`, "price $USD total"},
+		{`$$`, "price $ total"},
+		{`5$`, "price 5$ total"},
+		{`a\\b`, `price a\b total`},
+		{`\\1`, `price \1 total`},
+		{`\x`, `price \x total`},
+	} {
+		doc, err := json.Marshal(map[string]any{"ts": 1, "_raw": "price 123 total", "r": c.repl})
+		if err != nil {
+			t.Fatal(err)
+		}
+		tables := testTables{"lines": tableOf(t, string(doc))}
+		constant := `"` + strings.ReplaceAll(c.repl, `\`, `\\`) + `"`
+		for _, repl := range []string{constant, "r"} {
+			text := `source=lines | eval x = replace(_raw, "(\\d+)", ` + repl + `) | fields x`
+			for _, rows := range []bool{false, true} {
+				if got := runSemantics(t, tables, text, rows); got != "x="+c.want {
+					t.Errorf("%s (row operators %v)\n got  %s\n want x=%s", text, rows, got, c.want)
+				}
+			}
+		}
+	}
+}

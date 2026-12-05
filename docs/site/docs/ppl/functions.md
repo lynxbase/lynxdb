@@ -146,7 +146,7 @@ Every PPL scalar function name. A name maps onto an IR registry function, is low
 | `rand` | math | full | Uniform random float in [0, 1); with a seed the sequence is reproducible within one query. |
 | `reduce` | collection | full | Left fold of the elements starting at init, finished by the optional one-parameter lambda. |
 | `regexp_match` | string | full | TRUE when the RE2 pattern matches anywhere in s. |
-| `regexp_replace` | string | full | s with every match of the RE2 pattern replaced; $1 or \1 in the replacement inserts a group. |
+| `regexp_replace` | string | full | s with every match of the RE2 pattern replaced; in the replacement $1 or \\1 inserts a group, \\$ a dollar sign and \\\\ a backslash. |
 | `replace` |  | full | lowered to regexp_replace |
 | `reverse` | string | full | s with its characters in reverse order. |
 | `right` | string | full | The last n characters of s. |
