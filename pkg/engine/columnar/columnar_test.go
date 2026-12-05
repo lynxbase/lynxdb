@@ -409,6 +409,34 @@ func TestWindowStatisticsOfExpressions(t *testing.T) {
 	}
 }
 
+// TestTrendlineAveragesReadInput requires every average of a trendline to
+// read the fields of the command's input, also where another average of it
+// replaces them, and over the rows where all the averaged fields hold a
+// value.
+func TestTrendlineAveragesReadInput(t *testing.T) {
+	tables := testData(t)
+	for _, c := range []struct{ text, want string }{
+		{`source=logs | sort _time | trendline sma(2, status) as status sma(2, status) as s | fields status, s`,
+			"s=<null> status=<null>; s=302 status=302; s=453.5 status=453.5; s=351.5 status=351.5; s=350 status=350"},
+		{`source=logs | sort _time | trendline sma(2, status) as dur wma(2, dur) as status | fields dur, status`,
+			"dur=<null> status=<null>; dur=302 status=0.5; dur=453.5 status=1.75; dur=351.5 status=1.1666666666666667; dur=350 status=1.1666666666666667"},
+		{`source=logs | sort _time | eval s = nullif(status, 404) | trendline sma(2, dur) as d sma(2, s) as a | fields status, d, a`,
+			"a=<null> d=<null> status=200; a=351.5 d=1.75 status=503; a=351.5 d=1.5 status=200; a=350 d=1 status=500"},
+	} {
+		compiled, err := query.Compile(c.text)
+		if err != nil {
+			t.Fatalf("%s: %v", c.text, err)
+		}
+		res, err := Run(context.Background(), compiled.Plan, tables, Options{Now: testNow})
+		if err != nil {
+			t.Fatalf("%s: %v", c.text, err)
+		}
+		if got := render(res.Maps()); got != c.want {
+			t.Errorf("%s\n got  %s\n want %s", c.text, got, c.want)
+		}
+	}
+}
+
 // TestBooleanArgumentsOfAggregates requires the row operators to take a
 // FALSE argument of an aggregate as a value, as the columnar executor does.
 func TestBooleanArgumentsOfAggregates(t *testing.T) {
