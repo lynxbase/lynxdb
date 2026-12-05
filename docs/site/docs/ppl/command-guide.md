@@ -259,6 +259,9 @@ source=main | rex field=msg mode=sed "s/completed/done/"
 Extract mode, with `max_match` collecting several matches into an array, and
 sed mode: `s/regex/replacement/` replaces the first match, `s/regex/replacement/g`
 every match, and `\1` to `\9` in the replacement insert the groups of the regex.
+In the replacement `$` is literal and `\\` inserts a backslash. Any character
+but a backslash or a newline can take the place of `/`, as in `s|/api|/v2|`;
+preceded by a backslash it stands for itself, as in `s/\/api/\/v2/`.
 `offset_field` fails with `UNSUPPORTED_FEATURE`.
 
 ### regex

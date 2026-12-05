@@ -70,8 +70,9 @@ eval r = replace(path, '/api/v[0-9]+', ''), m = regexp_match(path, 'users$')
 ```
 
 `substring` and `locate` count from 1. `replace(s, regex, replacement)` uses
-a regular expression; `like(s, pattern [, case_sensitive])` and `ilike` match
-SQL patterns. Regular expressions are RE2.
+a regular expression; in its replacement `$1` and `\1` insert a group, `\$` a
+dollar sign and `\\` a backslash. `like(s, pattern [, case_sensitive])` and
+`ilike` match SQL patterns. Regular expressions are RE2.
 
 ## Conditions
 
