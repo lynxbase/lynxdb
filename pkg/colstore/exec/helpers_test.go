@@ -312,8 +312,10 @@ func fn(name string, args ...*exec.Expr) *exec.Expr {
 	if err != nil {
 		panic(err)
 	}
+	e := exec.Call(newFunc, args...)
+	e.Name = name
 
-	return exec.Call(newFunc, args...)
+	return e
 }
 
 // cast converts a to the IR type to.

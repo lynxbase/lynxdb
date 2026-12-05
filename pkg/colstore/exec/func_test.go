@@ -55,6 +55,52 @@ func longer() exec.Func {
 	}
 }
 
+// TestAggregatesOfFunctionsOfOneArgument requires that aggregates of
+// different functions of one argument each compute their own, and that
+// calls of one name with the same arguments are computed once.
+func TestAggregatesOfFunctionsOfOneArgument(t *testing.T) {
+	plan := func(aggs ...exec.Agg) exec.Node {
+		return &exec.Aggregate{Input: &exec.Scan{}, Keys: keys("kind"), Aggs: aggs}
+	}
+	eachLayout(t, 3000, func(t *testing.T, snap *colstore.Snapshot, rows []refRow, workers int) {
+		check(t, snap, rows, plan(
+			exec.Agg{Name: "lo", Func: exec.Min, Arg: fn("lower", anyOf("user"))},
+			exec.Agg{Name: "hi", Func: exec.Max, Arg: fn("upper", anyOf("user"))},
+			exec.Agg{Name: "loud", Func: exec.Max, Arg: exec.Call(shout(nil), anyOf("user"))},
+			exec.Agg{Name: "len", Func: exec.Sum, Arg: fn("length", anyOf("user"))},
+			exec.Agg{Name: "first", Func: exec.Sum, Arg: fn("ascii", anyOf("user"))}), false, workers)
+	})
+
+	tbl := buildTable(t, synthDocs(300, 1), "ts", layout{blockRows: 64, parts: 1})
+	snap := tbl.Snapshot()
+	defer snap.Release()
+	// made counts the functions made for the calls of shout in the plan.
+	made := func(name string, calls int) int64 {
+		var n atomic.Int64
+		aggs := make([]exec.Agg, calls)
+		for i := range aggs {
+			arg := exec.Call(shout(&n), anyOf("user"))
+			arg.Name = name
+			aggs[i] = exec.Agg{Name: strconv.Itoa(i), Func: exec.Max, Arg: arg}
+		}
+		if _, err := exec.Run(context.Background(), snap, plan(aggs...), exec.Options{Workers: 1}); err != nil {
+			t.Fatal(err)
+		}
+
+		return n.Load()
+	}
+	once := made("shout", 1)
+	if once == 0 {
+		t.Fatal("the function was never made")
+	}
+	if twice := made("shout", 2); twice != once {
+		t.Errorf("two calls of one name made %d functions, one call %d", twice, once)
+	}
+	if twice := made("", 2); twice != 2*once {
+		t.Errorf("two calls without a name made %d functions, one call %d", twice, once)
+	}
+}
+
 func TestFunctionsOfTheCaller(t *testing.T) {
 	var made atomic.Int64
 	count := []exec.Agg{{Name: "n", Func: exec.Count}}

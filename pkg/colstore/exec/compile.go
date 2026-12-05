@@ -134,9 +134,10 @@ type sexpr struct {
 	// slot numbers the buffers of a computed node or a literal.
 	slot int
 	// newFunc makes the function of an OpFunc node, which fn numbers among
-	// those of the query.
+	// those of the query and name identifies, as Expr.Name does.
 	newFunc func() Func
 	fn      int
+	name    string
 }
 
 func compile(snap *colstore.Snapshot, plan Node) (*query, error) {
@@ -409,7 +410,7 @@ func (q *query) scanExpr(e *Expr, depth int) (*sexpr, error) {
 		if e.NewFunc == nil || len(e.Args) == 0 {
 			return nil, unsupported("a function without an implementation or without arguments")
 		}
-		s := &sexpr{op: OpFunc, newFunc: e.NewFunc, fn: q.funcs, depth: depth, slot: q.slots, kinds: allKinds}
+		s := &sexpr{op: OpFunc, newFunc: e.NewFunc, fn: q.funcs, name: e.Name, depth: depth, slot: q.slots, kinds: allKinds}
 		q.slots++
 		q.funcs++
 		for i, a := range e.Args {

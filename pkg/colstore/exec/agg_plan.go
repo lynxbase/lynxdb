@@ -221,6 +221,9 @@ func sameExpr(a, b *sexpr) bool {
 	if a.op == OpMatch {
 		return false
 	}
+	if a.op == OpFunc && (a.name == "" || a.name != b.name) {
+		return false
+	}
 	for i := range a.args {
 		if !sameExpr(a.args[i], b.args[i]) {
 			return false
