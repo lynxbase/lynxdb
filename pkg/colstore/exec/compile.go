@@ -479,7 +479,7 @@ func (q *query) objectMembers(name string) []int {
 	for _, h := range q.snap.Parts() {
 		paths := h.Paths()
 		for _, id := range h.ObjectPaths(name) {
-			p := q.path(paths[id])
+			p := q.pathAt(paths[id])
 			if !seen[p] {
 				seen[p] = true
 				ids = append(ids, p)
@@ -510,6 +510,18 @@ func (q *query) columnExpr(e *Expr, depth int, allowObject bool) (*sexpr, error)
 	s := &sexpr{op: OpColumn, path: q.path(e.Path), kind: e.Kind, kinds: kindBit(e.Kind), ints: e.Kind == vec.KindInt, depth: depth}
 	if e.Kind == KindAny {
 		s.kinds = allKinds
+	}
+
+	return s, nil
+}
+
+func (q *query) presenceColumnExpr(e *Expr, depth int) (*sexpr, error) {
+	if e.Kind > vec.KindVariant {
+		return nil, unsupported("column %q of unknown kind", e.Path)
+	}
+	s := &sexpr{op: OpColumn, path: q.pathAt(e.Path), kind: e.Kind, kinds: kindBit(e.Kind), depth: depth}
+	if e.Kind == KindAny {
+		s.kinds = allKinds | nullBit
 	}
 
 	return s, nil
@@ -608,13 +620,9 @@ func (q *query) scanExpr(e *Expr, depth int, readsObject bool) (*sexpr, error) {
 		var err error
 		if (e.Op == OpIsNull || e.Op == OpIsMissing) && a != nil && a.Op == OpColumn {
 			q.deeper(depth + 1 + i)
-			arg, err = q.columnExpr(a, depth+1+i, true)
+			arg, err = q.presenceColumnExpr(a, depth+1+i)
 			if err != nil {
 				return nil, err
-			}
-			// A reference to every kind sees nulls apart from missing values.
-			if arg.kind == KindAny {
-				arg.kinds |= nullBit
 			}
 			if e.Op == OpIsMissing && (arg.kind == KindAny || arg.kind == vec.KindVariant) {
 				arg.members = q.objectMembers(a.Path)
@@ -800,15 +808,16 @@ func (q *query) presence(e *Expr) *pred {
 	if len(e.Args) != 1 || col == nil || col.Op != OpColumn || col.Kind > vec.KindVariant {
 		return nil
 	}
-	p := &pred{kind: predHas, path: q.path(col.Path), kinds: kindBit(col.Kind), ne: e.Op == OpIsMissing, cost: 1}
+	if e.Op == OpIsNull && col.Kind != KindAny {
+		return &pred{kind: predConst}
+	}
+	p := &pred{kind: predHas, path: q.pathAt(col.Path), kinds: kindBit(col.Kind), ne: e.Op == OpIsMissing, cost: 1}
 	switch {
 	case col.Kind == KindAny && e.Op == OpIsNull:
 		p.kinds = nullBit
 	case col.Kind == KindAny:
 		p.kinds = allKinds | nullBit
 		p.members = q.objectMembers(col.Path)
-	case e.Op == OpIsNull:
-		return &pred{kind: predConst}
 	case col.Kind == vec.KindVariant:
 		p.members = q.objectMembers(col.Path)
 	}
