@@ -83,7 +83,7 @@ type Stats struct {
 	HashedFor string
 }
 
-// Column is one column of a result.
+// Column is one column of a result, whose rows Result.Value reads.
 type Column struct {
 	Name string
 	// Kind is the kind of every value, or KindAny when rows differ in kind
@@ -91,10 +91,10 @@ type Column struct {
 	// KindAny.
 	Kind  vec.Kind
 	Kinds []vec.Kind
-	// Values holds the rows in the flat layout; a row uses the buffer of its
+	// values holds the rows in the flat layout; a row uses the buffer of its
 	// own kind.
-	Values vec.Column
-	// ends[i] is where the bytes of row i end in Values.Data; row i starts
+	values vec.Column
+	// ends[i] is where the bytes of row i end in values.Data; row i starts
 	// where row i-1 ends. They are 64-bit, so the strings of a column may
 	// total more than 4 GiB.
 	ends []uint64
@@ -122,22 +122,22 @@ func (r *Result) Value(row, col int) Value {
 	if c.Kinds != nil {
 		kind = c.Kinds[row]
 	}
-	if !c.Values.IsValid(row) {
+	if !c.values.IsValid(row) {
 		return Value{}
 	}
 	switch kind {
 	case vec.KindBool:
-		return Value{Kind: kind, Bool: c.Values.Bools.Get(row)}
+		return Value{Kind: kind, Bool: c.values.Bools.Get(row)}
 	case vec.KindInt:
-		return Value{Kind: kind, Int: c.Values.Ints[row]}
+		return Value{Kind: kind, Int: c.values.Ints[row]}
 	case vec.KindFloat:
-		return Value{Kind: kind, Float: c.Values.Floats[row]}
+		return Value{Kind: kind, Float: c.values.Floats[row]}
 	case vec.KindString, vec.KindVariant:
 		start := uint64(0)
 		if row > 0 {
 			start = c.ends[row-1]
 		}
-		return Value{Kind: kind, Bytes: c.Values.Data[start:c.ends[row]]}
+		return Value{Kind: kind, Bytes: c.values.Data[start:c.ends[row]]}
 	case vec.KindNull:
 		return Value{Kind: kind}
 	}
@@ -436,7 +436,7 @@ func (c *colVec) appendAll(src *colVec) {
 func (c *colVec) column(name string) Column {
 	n := c.len()
 	out := Column{Name: name, Kind: c.kind}
-	v := &out.Values
+	v := &out.values
 	v.Rows, v.Layout = n, vec.Flat
 	nulls, bools := false, false
 	seen := KindAny

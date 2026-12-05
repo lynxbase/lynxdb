@@ -271,8 +271,8 @@ func TestLimitWithoutOrder(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.Rows != 17 || len(res.Columns[0].Values.Ints) != 17 {
-		t.Fatalf("got %d rows and %d values, want 17", res.Rows, len(res.Columns[0].Values.Ints))
+	if res.Rows != 17 || exec.HeldInts(&res.Columns[0]) != 17 {
+		t.Fatalf("got %d rows and %d values, want 17", res.Rows, exec.HeldInts(&res.Columns[0]))
 	}
 }
 

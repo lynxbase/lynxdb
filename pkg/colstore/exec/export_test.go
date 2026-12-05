@@ -62,6 +62,9 @@ func SetRangeGroups(groups int) (restore func()) {
 	return func() { minRangeGroups = old }
 }
 
+// HeldInts returns the number of integers that a column of a result holds.
+func HeldInts(c *Column) int { return len(c.values.Ints) }
+
 // DistinctHash returns the hash that ApproxDistinct gives a value.
 func DistinctHash(v Value) uint64 {
 	switch v.Kind {
