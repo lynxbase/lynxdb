@@ -121,7 +121,7 @@ func (r *Receiver) Start(ctx context.Context) error {
 		r.wg.Add(1)
 		go func() {
 			defer r.wg.Done()
-			if err := r.serveTCP(ln); err != nil && !isClosedNetworkError(err) {
+			if err := r.serveTCP(ln); !isClosedNetworkError(err) {
 				r.logger.Error("syslog TCP receiver stopped with error", "error", err)
 			}
 		}()
