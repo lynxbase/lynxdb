@@ -1,6 +1,7 @@
 package part
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/lynxbase/lynxdb/pkg/vec"
@@ -115,5 +116,52 @@ func TestAheadAsksForWhatIsRead(t *testing.T) {
 	}
 	if !tried[true] || !tried[false] {
 		t.Fatalf("indexed columns tried, by dictionary: %v", tried)
+	}
+}
+
+// UseLists and UseCounts advise only string columns of a multi-kind path, so
+// non-string sibling kinds are not read ahead or merged across aheadGap.
+func TestAheadWordUsesSkipNonStringKinds(t *testing.T) {
+	words := []string{"error", "failed", "timeout", "order", "cache", "retry"}
+	docs := make([]string, 8192)
+	for i := range docs {
+		switch i % 8 {
+		case 0:
+			docs[i] = fmt.Sprintf(`{"ts":%d,"msg":null,"pad":"padding value %x"}`, 1_700_000_000_000_000+i, i)
+		case 1:
+			docs[i] = fmt.Sprintf(`{"ts":%d,"msg":%d,"pad":"padding value %x"}`, 1_700_000_000_000_000+i, i%100, i)
+		case 2:
+			docs[i] = fmt.Sprintf(`{"ts":%d,"msg":["%s","other"],"pad":"padding value %x"}`, 1_700_000_000_000_000+i, words[i%len(words)], i)
+		default:
+			docs[i] = fmt.Sprintf(`{"ts":%d,"msg":"%s %s request id%d payload text %x","pad":"padding value %x"}`,
+				1_700_000_000_000_000+i, words[i%len(words)], words[(i*3)%len(words)], i, i*2654435761, i)
+		}
+	}
+	p := buildTuned(t, docs, 8192, Options{}, smallPages)
+	var asked [][2]int
+	p.SetReadAhead(func(off, n int) { asked = append(asked, [2]int{off, off + n}) })
+	var b Block
+	if err := p.OpenBlock(0, &b); err != nil {
+		t.Fatal(err)
+	}
+	id, ok := p.PathID("msg")
+	if !ok {
+		t.Fatal("missing msg path")
+	}
+	if len(b.Path(id)) < 4 {
+		t.Fatalf("expected multi-kind msg path, got %d columns", len(b.Path(id)))
+	}
+	strRef, ok := b.Column(id, vec.KindString)
+	if !ok || strRef.index == 0 {
+		t.Fatalf("expected indexed string column for msg, ok=%v ref=%+v", ok, strRef)
+	}
+	idxStart, idxEnd := b.start+int(strRef.off+strRef.length), b.start+int(strRef.off+strRef.length+strRef.index)
+	for _, use := range []Use{UseLists, UseCounts} {
+		p.ForgetReadAhead()
+		asked = asked[:0]
+		b.Ahead([]Want{{ID: id, Use: use}})
+		if len(asked) != 1 || asked[0] != [2]int{idxStart, idxEnd} {
+			t.Fatalf("use %d advised %v, want [[%d %d]]", use, asked, idxStart, idxEnd)
+		}
 	}
 }
