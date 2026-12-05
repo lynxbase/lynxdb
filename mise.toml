@@ -10,7 +10,7 @@ gh = "2"
 git-cliff = "2"
 go = "1.26"
 # Findings differ between releases, so the exact version is part of the lint.
-golangci-lint = "2.12.2"
+golangci-lint = "2.15.0"
 node = "20"
 rclone = "1"
 shellcheck = "0.11"
