@@ -104,6 +104,10 @@ func queryErrorCode(err error) (ErrorCode, int) {
 	case errors.Is(err, columnar.ErrNoIndex):
 		return ErrCodeNotFound, http.StatusNotFound
 	}
+	var panicErr *database.PanicError
+	if errors.As(err, &panicErr) {
+		return ErrCodeQueryInternal, http.StatusInternalServerError
+	}
 
 	return ErrCodeExecutionError, http.StatusInternalServerError
 }

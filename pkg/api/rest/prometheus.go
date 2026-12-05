@@ -160,6 +160,15 @@ func (pm *PrometheusMetrics) CountExpired(total func() int64) {
 	}, func() float64 { return float64(total()) }))
 }
 
+// CountPanics exposes the query panics that the database recovered, as
+// total gives them.
+func (pm *PrometheusMetrics) CountPanics(total func() int64) {
+	pm.registry.MustRegister(prometheus.NewCounterFunc(prometheus.CounterOpts{
+		Name: "lynxdb_panics_recovered_total",
+		Help: "Total query panics recovered; each one failed only its query.",
+	}, func() float64 { return float64(total()) }))
+}
+
 // RecordIngestError counts a batch the database refused.
 func (pm *PrometheusMetrics) RecordIngestError() {
 	pm.ingestErrorsTotal.Inc()
