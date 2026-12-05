@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"runtime"
 	"strconv"
 	"sync/atomic"
 	"testing"
@@ -93,6 +94,41 @@ func TestFunctionsOfTheCaller(t *testing.T) {
 		plan := &exec.Project{Input: &exec.Scan{}, Exprs: []exec.Named{named("x", e)}}
 		if _, err := exec.Run(context.Background(), snap, plan, exec.Options{}); !errors.Is(err, exec.ErrUnsupported) {
 			t.Errorf("a function %s: %v", name, err)
+		}
+	}
+}
+
+// TestComputedStringsPastFourGiB requires that a query whose expression gives
+// the rows of one block more than 4 GiB of strings fails with an error that
+// names the limit.
+func TestComputedStringsPastFourGiB(t *testing.T) {
+	if strconv.IntSize < 64 {
+		t.Skip("needs an int of 64 bits")
+	}
+	// 1 << 32 bytes, written so that the test compiles where int has 32
+	// bits. Nothing writes them, so their memory stays unused.
+	huge := make([]byte, 1<<(strconv.IntSize/2))
+	t.Cleanup(func() {
+		huge = nil
+		runtime.GC()
+	})
+	giant := func() exec.Func {
+		return func(_ []exec.Value, buf []byte) (exec.Value, []byte) {
+			return exec.Value{Kind: vec.KindString, Bytes: huge}, buf
+		}
+	}
+	tbl := buildTable(t, synthDocs(200, 1), "ts", layout{blockRows: 64, parts: 1})
+	snap := tbl.Snapshot()
+	defer snap.Release()
+	count := []exec.Agg{{Name: "n", Func: exec.Count}}
+	for name, plan := range map[string]exec.Node{
+		"a key":                   &exec.Aggregate{Input: &exec.Scan{}, Keys: []exec.Named{named("k", exec.Call(giant, anyOf("user")))}, Aggs: count},
+		"a key over a dictionary": &exec.Aggregate{Input: &exec.Scan{}, Keys: []exec.Named{named("k", exec.Call(giant, anyOf("kind")))}, Aggs: count},
+		"an argument":             &exec.Aggregate{Input: &exec.Scan{}, Aggs: []exec.Agg{{Name: "m", Func: exec.Max, Arg: exec.Call(giant, anyOf("user"))}}},
+		"a filter":                &exec.Aggregate{Input: &exec.Scan{Filter: exec.Eq(exec.Call(giant, anyOf("user")), exec.Str("x"))}, Aggs: count},
+	} {
+		if _, err := exec.Run(context.Background(), snap, plan, exec.Options{Workers: 2}); !errors.Is(err, exec.ErrComputedStrings) {
+			t.Errorf("%s: got %v, want %v", name, err, exec.ErrComputedStrings)
 		}
 	}
 }

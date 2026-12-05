@@ -62,6 +62,10 @@ func SetRangeGroups(groups int) (restore func()) {
 	return func() { minRangeGroups = old }
 }
 
+// ErrComputedStrings fails a query whose expression gives one block more
+// than 4 GiB of strings.
+var ErrComputedStrings = errComputedStrings
+
 // HeldInts returns the number of integers that a column of a result holds.
 func HeldInts(c *Column) int { return len(c.values.Ints) }
 
