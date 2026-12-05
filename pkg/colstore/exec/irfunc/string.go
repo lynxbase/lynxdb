@@ -264,13 +264,18 @@ func init() {
 		if err != nil {
 			return nil, err
 		}
+		if repl, ok := constString(call, 2); ok {
+			template := replacementTemplate(repl)
+			f := strFn(func(_ *ctx, s string) val { return strVal(re.ReplaceAllString(s, template)) })
+			return func() impl { return first(f) }, nil
+		}
 		f := strict(func(c *ctx, a []val) val {
 			s, ok := c.str(a[0])
 			r, ok2 := c.str(a[1])
 			if !ok || !ok2 {
 				return null
 			}
-			return strVal(re.ReplaceAllString(s, javaGroupRefs(r)))
+			return strVal(re.ReplaceAllString(s, replacementTemplate(r)))
 		})
 		return func() impl {
 			var two [2]val
@@ -290,7 +295,7 @@ func init() {
 		if err != nil {
 			return nil, err
 		}
-		template := javaGroupRefs(repl)
+		template := replacementTemplate(repl)
 		f := strFn(func(c *ctx, s string) val {
 			m := re.FindStringSubmatchIndex(s)
 			if m == nil {
@@ -376,15 +381,42 @@ func (c *ctx) runes(s string, from, to int64) val {
 	return strVal(s[start:end])
 }
 
-var backslashGroup = regexp.MustCompile(`\\(\d+)`)
-
-// javaGroupRefs converts \1 group references to Go's ${1} form.
-func javaGroupRefs(r string) string {
+// replacementTemplate turns the replacement of regexp_replace into a
+// template of Regexp.Expand: \N inserts group N, \$ a dollar sign and \\ a
+// backslash; $N, ${N}, ${name} and $$ are Expand's own. A backslash before
+// any other character is kept.
+func replacementTemplate(r string) string {
 	if !strings.Contains(r, `\`) {
 		return r
 	}
+	b := make([]byte, 0, len(r))
+	for i := 0; i < len(r); i++ {
+		if r[i] != '\\' || i+1 == len(r) {
+			b = append(b, r[i])
+			continue
+		}
+		switch next := r[i+1]; {
+		case next >= '0' && next <= '9':
+			j := i + 1
+			for j < len(r) && r[j] >= '0' && r[j] <= '9' {
+				j++
+			}
+			b = append(b, "${"...)
+			b = append(b, r[i+1:j]...)
+			b = append(b, '}')
+			i = j - 1
+		case next == '$':
+			b = append(b, "$$"...)
+			i++
+		case next == '\\':
+			b = append(b, '\\')
+			i++
+		default:
+			b = append(b, '\\')
+		}
+	}
 
-	return backslashGroup.ReplaceAllString(r, `$${$1}`)
+	return string(b)
 }
 
 // likeToRegex converts a SQL LIKE pattern to an anchored regular expression.

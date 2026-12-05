@@ -4,6 +4,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/lynxbase/lynxdb/pkg/ir"
 	"github.com/lynxbase/lynxdb/pkg/ppl/ast"
@@ -262,27 +263,108 @@ func (c *compiler) rex(st *pipe, n *ast.RexCommand) error {
 	return nil
 }
 
-// sedExpr compiles a sed s/regex/replacement/flags or y/from/to/ script.
+// sedExpr compiles a sed s/regex/replacement/flags script. Any character but
+// a backslash or a newline can take the place of the slashes; preceded by a
+// backslash it stands for itself in the regex and in the replacement.
 func sedExpr(n ast.Node, ref ir.Expr, script string) (ir.Expr, error) {
 	if len(script) < 2 || script[0] != 's' {
 		return nil, unsupportedFeature(n, "rex sed mode supports only s/regex/replacement/[g] substitutions")
 	}
-	sep := string(script[1])
-	parts := strings.Split(script[2:], sep)
-	if len(parts) != 3 {
+	delim, size := utf8.DecodeRuneInString(script[1:])
+	parts := splitSed(script[1+size:], delim)
+	if delim == '\\' || delim == '\n' || delim == utf8.RuneError || len(parts) != 3 {
 		return nil, semanticErr(n, "invalid sed expression %q", script)
 	}
-	if _, err := regexp.Compile(parts[0]); err != nil {
+	pattern := sedPattern(parts[0], delim)
+	if _, err := regexp.Compile(pattern); err != nil {
 		return nil, semanticErr(n, "invalid regular expression: %v", err)
 	}
-	repl := regexp.MustCompile(`\\(\d)`).ReplaceAllString(parts[1], `$${$1}`)
+	repl := sedReplacement(parts[1], delim)
 	switch parts[2] {
 	case "g":
-		return callIR("regexp_replace", ref, ir.StringLit(parts[0]), ir.StringLit(repl)), nil
+		return callIR("regexp_replace", ref, ir.StringLit(pattern), ir.StringLit(repl)), nil
 	case "":
-		return callIR("regexp_replace_first", ref, ir.StringLit(parts[0]), ir.StringLit(repl)), nil
+		return callIR("regexp_replace_first", ref, ir.StringLit(pattern), ir.StringLit(repl)), nil
 	}
 	return nil, unsupportedFeature(n, "sed flags %q are not supported; use g or none", parts[2])
+}
+
+// splitSed splits s at the delimiters that no backslash escapes, and keeps
+// the escapes.
+func splitSed(s string, delim rune) []string {
+	var parts []string
+	start := 0
+	for i := 0; i < len(s); {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r == '\\' {
+			_, next := utf8.DecodeRuneInString(s[i+1:])
+			i += 1 + next
+			continue
+		}
+		if r == delim {
+			parts = append(parts, s[start:i])
+			start = i + size
+		}
+		i += size
+	}
+
+	return append(parts, s[start:])
+}
+
+// sedPattern returns the regex of a sed script with every escaped delimiter
+// matching the delimiter.
+func sedPattern(s string, delim rune) string {
+	var b strings.Builder
+	for i := 0; i < len(s); {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r == '\\' && i+1 < len(s) {
+			next, nextSize := utf8.DecodeRuneInString(s[i+1:])
+			if next == delim {
+				b.WriteString(regexp.QuoteMeta(string(delim)))
+			} else {
+				b.WriteString(s[i : i+1+nextSize])
+			}
+			i += 1 + nextSize
+			continue
+		}
+		b.WriteString(s[i : i+size])
+		i += size
+	}
+
+	return b.String()
+}
+
+// sedReplacement turns the replacement of a sed script into one of
+// regexp_replace: \1 to \9 insert a group, \\ a backslash and an escaped
+// delimiter the delimiter, and $ is literal.
+func sedReplacement(s string, delim rune) string {
+	var b strings.Builder
+	for i := 0; i < len(s); {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		switch {
+		case r == '$':
+			b.WriteString(`\$`)
+		case r == '\\' && i+1 < len(s):
+			next, nextSize := utf8.DecodeRuneInString(s[i+1:])
+			switch {
+			case next == delim && delim == '$':
+				b.WriteString(`\$`)
+			case next == delim:
+				b.WriteRune(delim)
+			case next >= '0' && next <= '9':
+				b.WriteString("${" + string(next) + "}")
+			default:
+				b.WriteString(s[i : i+1+nextSize])
+			}
+			i += 1 + nextSize
+			continue
+		default:
+			b.WriteString(s[i : i+size])
+		}
+		i += size
+	}
+
+	return b.String()
 }
 
 func (c *compiler) regex(st *pipe, n *ast.RegexCommand) error {

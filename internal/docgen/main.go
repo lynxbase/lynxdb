@@ -76,7 +76,7 @@ func header(title, label, position, description, intro string) string {
 
 // cell makes s the text of a table cell that MDX reads as text.
 func cell(s string) string {
-	s = strings.NewReplacer("|", `\|`, "<", "&lt;", "{", "&#123;").Replace(s)
+	s = strings.NewReplacer(`\`, `\\`, "|", `\|`, "<", "&lt;", "{", "&#123;").Replace(s)
 	return strings.ReplaceAll(s, "\n", " ")
 }
 

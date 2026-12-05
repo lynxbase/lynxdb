@@ -168,7 +168,7 @@ func constValues(f *ir.Func, p ir.Param) []any {
 	case "regexp_match.pattern", "regexp_extract.pattern", "regexp_replace.pattern", "regexp_replace_first.pattern":
 		return []any{"a(b+)", `(\d+)-?(\d*)`, "^$", "(?i)abc", `[a-z]+`, "é|ö", `(x)?y`}
 	case "regexp_replace_first.replacement":
-		return []any{"<$1>", `\2-\1`, "", "$$", "${9}"}
+		return []any{"<$1>", `\2-\1`, "", "$$", "${9}", `\$x`, `a\\b`}
 	case "regexp_extract.group":
 		return []any{int64(0), int64(1), int64(2), int64(5), int64(-1)}
 	case "wildcard_replace.pattern":
