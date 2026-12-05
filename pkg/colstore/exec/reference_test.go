@@ -54,7 +54,7 @@ func flattenInto(row refRow, prefix string, obj map[string]any) {
 		switch v := v.(type) {
 		case map[string]any:
 			if len(v) == 0 {
-				row[path] = exec.Value{Kind: vec.KindVariant}
+				row[path] = exec.Value{Kind: vec.KindVariant, Bytes: appendVariant(nil, v)}
 
 				continue
 			}
@@ -99,14 +99,27 @@ func appendVariant(dst []byte, v any) []byte {
 		return variant.End(dst, mark)
 	case map[string]any:
 		dst, mark := variant.BeginObject(dst)
-		for k, e := range v {
-			dst = appendVariant(variant.AppendKey(dst, []byte(k)), e)
+		for _, k := range slices.Sorted(maps.Keys(v)) {
+			dst = appendVariant(variant.AppendKey(dst, []byte(k)), v[k])
 		}
 
 		return variant.End(dst, mark)
 	}
 
 	return dst
+}
+
+var refEmptyObject = appendVariant(nil, map[string]any{})
+
+func refHasMember(row refRow, path string) bool {
+	prefix := path + "."
+	for k := range row {
+		if strings.HasPrefix(k, prefix) {
+			return true
+		}
+	}
+
+	return false
 }
 
 // refValue evaluates a value expression for a row of the table.
@@ -130,10 +143,26 @@ func refValue(e *exec.Expr, row refRow) exec.Value {
 			args[i].Kind = vec.KindNull
 		}
 		switch e.Op {
-		case exec.OpIsNull, exec.OpIsMissing, exec.OpFunc:
+		case exec.OpIsNull:
 			// A reference to every kind tells a null from a missing value.
 			if a.Op == exec.OpColumn && a.Kind == exec.KindAny {
 				args[i] = row[a.Path]
+			}
+		case exec.OpIsMissing:
+			if a.Op == exec.OpColumn {
+				if a.Kind == exec.KindAny {
+					args[i] = row[a.Path]
+				}
+				if args[i].Kind == exec.KindAny && (a.Kind == exec.KindAny || a.Kind == vec.KindVariant) && refHasMember(row, a.Path) {
+					args[i] = exec.Value{Kind: vec.KindVariant, Bytes: refEmptyObject}
+				}
+			}
+		case exec.OpFunc:
+			if a.Op == exec.OpColumn && a.Kind == exec.KindAny {
+				args[i] = row[a.Path]
+				if args[i].Kind == exec.KindAny && refHasMember(row, a.Path) {
+					args[i] = exec.Value{Kind: vec.KindVariant, Bytes: refEmptyObject}
+				}
 			}
 		}
 	}
@@ -1042,6 +1071,9 @@ func refAggregate(rows []refRow, agg *exec.Aggregate) ([][]exec.Value, []string)
 				continue
 			}
 			v := refValue(a.Arg, row)
+			if a.Func == exec.Count {
+				v = refCountValue(a.Arg, row)
+			}
 			if st.rows == 1 {
 				st.firstRow = v
 			}
@@ -1130,6 +1162,33 @@ func refAggregate(rows []refRow, agg *exec.Aggregate) ([][]exec.Value, []string)
 	}
 
 	return out, names
+}
+
+func refCountValue(e *exec.Expr, row refRow) exec.Value {
+	if e.Op == exec.OpColumn && (e.Kind == exec.KindAny || e.Kind == vec.KindVariant) {
+		v, ok := row[e.Path]
+		if !ok && refHasMember(row, e.Path) {
+			return exec.Value{Kind: vec.KindVariant, Bytes: refEmptyObject}
+		}
+		if !ok || v.Kind == vec.KindNull || (e.Kind != exec.KindAny && v.Kind != e.Kind) {
+			return exec.Value{}
+		}
+
+		return v
+	}
+	if e.Op == exec.OpIf && len(e.Args) == 3 {
+		cond := refValue(e.Args[0], row)
+		if cond.Kind != vec.KindBool {
+			return exec.Value{}
+		}
+		if cond.Bool {
+			return refCountValue(e.Args[1], row)
+		}
+
+		return refCountValue(e.Args[2], row)
+	}
+
+	return refValue(e, row)
 }
 
 func refFinish(a exec.Agg, st *refAgg, float bool) exec.Value {

@@ -116,3 +116,29 @@ func TestFields_List(t *testing.T) {
 		t.Errorf("prefix=pa = %v, want only path", prefixed)
 	}
 }
+
+func TestFieldValues_NestedObject(t *testing.T) {
+	srv, cleanup := startTestServer(t)
+	defer cleanup()
+
+	ingestNDJSON(t, srv.Addr(), "main",
+		"{\"id\":1,\"reply\":{\"parent\":{\"uri\":\"at://1\"}}}\n"+
+			"{\"id\":2,\"reply\":{\"parent\":{\"uri\":\"at://1\"}}}\n"+
+			"{\"id\":3,\"reply\":{}}\n"+
+			"{\"id\":4,\"reply\":null}\n"+
+			"{\"id\":5}\n")
+
+	data := getData(t, fmt.Sprintf("http://%s/api/v1/fields/reply/values", srv.Addr()))
+	values := data["values"].([]interface{})
+	if len(values) != 2 {
+		t.Fatalf("values = %v, want 2 non-null object groups", values)
+	}
+	top := values[0].(map[string]interface{})
+	if top["count"] != float64(2) {
+		t.Fatalf("top entry = %v, want count=2", top)
+	}
+	second := values[1].(map[string]interface{})
+	if second["count"] != float64(1) {
+		t.Fatalf("second entry = %v, want count=1", second)
+	}
+}

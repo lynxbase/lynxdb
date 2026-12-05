@@ -318,6 +318,9 @@ func (w *worker) literal(e *sexpr, n int) operand {
 	return o
 }
 
+// emptyObjectBytes is the variant encoding of {}.
+var emptyObjectBytes = []byte{0x07, 0, 0, 0, 0}
+
 // operand computes e for the n selected rows of the open block, the rows
 // listed in idx or the first n when idx is nil.
 func (w *worker) operand(e *sexpr, n int, idx []uint32) (operand, error) {
@@ -334,14 +337,18 @@ func (w *worker) operand(e *sexpr, n int, idx []uint32) (operand, error) {
 			}
 			o.cols[kind] = c
 		}
+		if len(e.members) > 0 {
+			if err := w.memberObjects(e, &o); err != nil {
+				return o, err
+			}
+		}
 
 		return o, nil
 	case e.op == OpLiteral:
 		return w.literal(e, n), nil
 	case e.ints:
 		return w.intOperand(e, n, idx)
-	case w.shared == nil && e.args[0].op == OpColumn &&
-		(e.op == OpIsNull || e.op == OpIsMissing):
+	case e.args[0].op == OpColumn && (e.op == OpIsNull || e.op == OpIsMissing):
 		return w.kindOperand(e)
 	}
 	base := len(w.opers)
@@ -364,6 +371,87 @@ func (w *worker) operand(e *sexpr, n int, idx []uint32) (operand, error) {
 	return w.byRow(e, args, n, idx, &w.outs[e.slot].row)
 }
 
+// memberObjects marks rows that hold a member of the object at e.path as
+// holding an object in o.cols[vec.KindVariant], keeping any variant stored at
+// e.path itself.
+func (w *worker) memberObjects(e *sexpr, o *operand) error {
+	existing := o.cols[vec.KindVariant]
+	if existing != nil && existing.Valid == nil {
+		return nil
+	}
+	s, rows := &w.outs[e.slot], w.rows
+	words := vec.BitmapWords(rows)
+	s.bools = sized(s.bools, words)
+	have, every := false, false
+	for i := 0; i < len(e.members) && !every; i++ {
+		m := e.members[i]
+		for kind := vec.KindNull; kind <= vec.KindVariant && !every; kind++ {
+			if !w.has(m, kind) {
+				continue
+			}
+			var valid vec.Bitmap
+			switch {
+			case w.shared != nil:
+				valid = w.sharedColumn(m, kind).Valid
+			case w.ref(m, kind).Count < rows:
+				var err error
+				if valid, err = w.presence(m, kind); err != nil {
+					return err
+				}
+			}
+			switch {
+			case valid == nil:
+				every = true
+			case !have:
+				copy(s.bools, valid[:words])
+				have = true
+			default:
+				for wi, word := range valid[:words] {
+					s.bools[wi] |= word
+				}
+			}
+		}
+	}
+	if !every && !have {
+		return nil
+	}
+	if rem := rows & 63; have && rem != 0 {
+		s.bools[words-1] &= uint64(1)<<rem - 1
+	}
+	if existing == nil {
+		c := &s.lit
+		*c = vec.Column{
+			Kind:    vec.KindVariant,
+			Layout:  vec.Const,
+			Rows:    rows,
+			Offsets: append(c.Offsets[:0], 0, uint32(len(emptyObjectBytes))),
+			Data:    emptyObjectBytes,
+		}
+		if !every {
+			c.Valid = s.bools
+		}
+		o.cols[vec.KindVariant] = c
+
+		return nil
+	}
+	b := &s.row
+	b.begin(rows)
+	for r := 0; r < rows; r++ {
+		if existing.IsValid(r) {
+			b.put(r, Value{Kind: vec.KindVariant, Bytes: existing.Bytes(r)})
+		} else if every || s.bools.Get(r) {
+			b.put(r, Value{Kind: vec.KindVariant, Bytes: emptyObjectBytes})
+		}
+	}
+	res, err := b.finish()
+	if err != nil {
+		return err
+	}
+	o.cols[vec.KindVariant] = res.cols[vec.KindVariant]
+
+	return nil
+}
+
 // kindOperand computes a function of what kind of value a column holds in
 // each row of the block, from which rows hold one and without their values.
 func (w *worker) kindOperand(e *sexpr) (operand, error) {
@@ -372,28 +460,51 @@ func (w *worker) kindOperand(e *sexpr) (operand, error) {
 	s.codes = sized(s.codes, rows)
 	codes := s.codes
 	clear(codes)
-	// A row that holds values of several kinds counts as the lowest.
-	for kind := vec.KindVariant; kind >= vec.KindNull; kind-- {
-		if arg.kinds&kindBit(kind) == 0 || !w.has(arg.path, kind) {
-			continue
+	mark := func(path int, kind, code uint8) error {
+		if !w.has(path, vec.Kind(kind)) {
+			return nil
 		}
-		if w.ref(arg.path, kind).Count == rows {
+		var valid vec.Bitmap
+		switch {
+		case w.shared != nil:
+			valid = w.sharedColumn(path, vec.Kind(kind)).Valid
+		case w.ref(path, vec.Kind(kind)).Count < rows:
+			var err error
+			if valid, err = w.presence(path, vec.Kind(kind)); err != nil {
+				return err
+			}
+		}
+		if valid == nil {
 			for i := range codes {
-				codes[i] = uint8(kind)
+				codes[i] = code
 			}
 
-			continue
-		}
-		valid, err := w.presence(arg.path, kind)
-		if err != nil {
-			return o, err
+			return nil
 		}
 		for wi, word := range valid {
 			for ; word != 0; word &= word - 1 {
 				if r := wi<<6 + bits.TrailingZeros64(word); r < rows {
-					codes[r] = uint8(kind)
+					codes[r] = code
 				}
 			}
+		}
+
+		return nil
+	}
+	for _, m := range arg.members {
+		for kind := uint8(vec.KindNull); kind <= uint8(vec.KindVariant); kind++ {
+			if err := mark(m, kind, uint8(vec.KindVariant)); err != nil {
+				return o, err
+			}
+		}
+	}
+	// A row that holds values of several kinds counts as the lowest.
+	for kind := uint8(vec.KindVariant); kind >= uint8(vec.KindNull); kind-- {
+		if arg.kinds&kindBit(vec.Kind(kind)) == 0 {
+			continue
+		}
+		if err := mark(arg.path, kind, kind); err != nil {
+			return o, err
 		}
 	}
 	c := &s.dict

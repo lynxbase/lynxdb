@@ -56,3 +56,31 @@ func TestAggregateGroupByObjectPath(t *testing.T) {
 		}
 	}
 }
+
+func TestAggregateGroupByShreddedNestedObject(t *testing.T) {
+	rows := []map[string]event.Value{
+		{"reply.parent.uri": event.StringValue("at://1"), "reply.parent.cid": event.StringValue("c1")},
+		{"reply.parent.cid": event.StringValue("c1"), "reply.parent.uri": event.StringValue("at://1")},
+		{"reply": event.ObjectValue(map[string]event.Value{})},
+		{"reply": event.NullValue()},
+		{"other": event.IntValue(1)},
+	}
+
+	iter, err := NewAggregateIterator(
+		NewRowScanIterator(rows, 2),
+		[]AggFunc{{Alias: "n", Agg: exec.RowAgg{Func: exec.Count, Rows: true}, Kind: ir.KindInt}},
+		[]string{"reply"},
+		[]ir.Kind{ir.KindAny},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	result, err := CollectAll(context.Background(), iter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result) != 3 {
+		t.Fatalf("expected 3 groups (non-empty object, empty object, null/missing), got %d: %v", len(result), result)
+	}
+}

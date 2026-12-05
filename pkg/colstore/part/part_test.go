@@ -867,3 +867,38 @@ func TestDecodePresenceMarksTheRowsThatDecodeGivesValues(t *testing.T) {
 		t.Fatal("no column has gaps")
 	}
 }
+
+func TestObjectPathsReturnsMemberIDsInOrder(t *testing.T) {
+	docs := []string{
+		`{"id":1,"reply":{"parent":{"uri":"at://1","cid":"c1"},"root":{"uri":"at://0"}},"reply_other":"x"}`,
+		`{"id":2,"reply":{}}`,
+		`{"id":3,"reply":null}`,
+	}
+	p := buildPart(t, docs, 16, Options{})
+	paths := p.Paths()
+	namesOf := func(ids []uint32) []string {
+		out := make([]string, len(ids))
+		for i, id := range ids {
+			if i > 0 && ids[i-1] >= id {
+				t.Fatalf("object path ids are not strictly ascending: %v", ids)
+			}
+			out[i] = paths[id]
+		}
+
+		return out
+	}
+
+	got := namesOf(p.ObjectPaths("reply"))
+	want := []string{"reply.parent.uri", "reply.parent.cid", "reply.root.uri"}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("ObjectPaths(reply) = %v, want %v", got, want)
+	}
+	if !p.HasObject("reply") || !p.HasObject("reply.parent") {
+		t.Fatal("expected HasObject to report true for reply and reply.parent")
+	}
+	for _, leaf := range []string{"reply.parent.uri", "reply_other", "rep", "missing"} {
+		if ids := p.ObjectPaths(leaf); len(ids) != 0 || p.HasObject(leaf) {
+			t.Fatalf("ObjectPaths(%q) = %v, want empty", leaf, ids)
+		}
+	}
+}

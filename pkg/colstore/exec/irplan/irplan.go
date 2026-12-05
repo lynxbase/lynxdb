@@ -399,6 +399,15 @@ func (t *translator) project(n *ir.Project) error {
 		}
 	}
 	if n.Drop {
+		if t.named {
+			for _, name := range n.Names {
+				for _, c := range t.cols {
+					if hasObjectPrefix(name, c.Name) {
+						return unsupported("dropping %s from projected object %s", name, c.Name)
+					}
+				}
+			}
+		}
 		for _, name := range n.Names {
 			t.drop(name)
 		}
@@ -509,15 +518,27 @@ func (t *translator) rename(n *ir.RenameColumns) error {
 	return nil
 }
 
+func hasObjectPrefix(name, prefix string) bool {
+	return len(name) > len(prefix) && name[len(prefix)] == '.' && strings.HasPrefix(name, prefix)
+}
+
 // drop removes the column name from the output.
 func (t *translator) drop(name string) {
 	if t.named {
-		t.cols = slices.DeleteFunc(t.cols, func(c exec.Named) bool { return c.Name == name })
+		t.cols = slices.DeleteFunc(t.cols, func(c exec.Named) bool {
+			return c.Name == name || hasObjectPrefix(c.Name, name)
+		})
 
 		return
 	}
-	delete(t.env, name)
-	t.assigned = slices.DeleteFunc(t.assigned, func(a string) bool { return a == name })
+	for k := range t.env {
+		if k == name || hasObjectPrefix(k, name) {
+			delete(t.env, k)
+		}
+	}
+	t.assigned = slices.DeleteFunc(t.assigned, func(a string) bool {
+		return a == name || hasObjectPrefix(a, name)
+	})
 	if !slices.Contains(t.gone, name) {
 		t.gone = append(t.gone, name)
 	}
@@ -804,12 +825,39 @@ func (t *translator) field(name string) (*exec.Expr, error) {
 			return nil, unsupported("%s, a member of a computed column", name)
 		}
 	}
-	switch {
-	case t.agg != nil:
+	if t.agg != nil {
 		return nil, unsupported("the column %s, which the aggregate does not have", name)
-	case slices.Contains(t.gone, name):
-		return &exec.Expr{Op: exec.OpLiteral}, nil
-	case name == part.TimePath:
+	}
+	if t.named {
+		kept := false
+		partial := false
+		for _, c := range t.cols {
+			if c.Name == name || hasObjectPrefix(name, c.Name) {
+				kept = true
+				break
+			}
+			if hasObjectPrefix(c.Name, name) {
+				partial = true
+			}
+		}
+		if !kept {
+			if partial {
+				return nil, unsupported("%s, of which only chosen members remain", name)
+			}
+
+			return &exec.Expr{Op: exec.OpLiteral}, nil
+		}
+	} else {
+		for _, g := range t.gone {
+			if g == name || hasObjectPrefix(name, g) {
+				return &exec.Expr{Op: exec.OpLiteral}, nil
+			}
+			if hasObjectPrefix(g, name) {
+				return nil, unsupported("%s, after dropping its member %s", name, g)
+			}
+		}
+	}
+	if name == part.TimePath {
 		return exec.Time(), nil
 	}
 
@@ -1472,6 +1520,15 @@ func (t *translator) pred(e ir.Expr, not bool) (*exec.Expr, error) {
 		}
 	case *ir.Call:
 		switch e.Func.Name {
+		case "is_null":
+			if len(e.Args) == 1 && not {
+				a, err := t.expr(e.Args[0])
+				if err != nil {
+					return nil, err
+				}
+
+				return present(a), nil
+			}
 		case "at_least":
 			if p, err := t.atLeast(e, not); p != nil || err != nil {
 				return p, err

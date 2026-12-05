@@ -252,17 +252,13 @@ func (w *worker) decide(p *pred) verdict {
 			return none
 		}
 	case predHas:
-		v := none
-		for kind := vec.KindNull; kind <= vec.KindVariant; kind++ {
-			if p.kinds&kindBit(kind) == 0 {
-				continue
-			}
-			if ref := w.ref(p.path, kind); ref != nil {
-				if v = some; ref.Count == w.rows {
-					v = all
-
-					break
-				}
+		v := w.decidePath(p.path, p.kinds)
+		for i := 0; i < len(p.members) && v != all; i++ {
+			switch w.decidePath(p.members[i], allKinds|nullBit) {
+			case all:
+				v = all
+			case some:
+				v = some
 			}
 		}
 		switch {
@@ -275,6 +271,22 @@ func (w *worker) decide(p *pred) verdict {
 	}
 
 	return some
+}
+
+func (w *worker) decidePath(path int, kinds uint8) verdict {
+	v := none
+	for kind := vec.KindNull; kind <= vec.KindVariant; kind++ {
+		if kinds&kindBit(kind) == 0 {
+			continue
+		}
+		if ref := w.ref(path, kind); ref != nil {
+			if v = some; ref.Count == w.rows {
+				return all
+			}
+		}
+	}
+
+	return v
 }
 
 // settled returns how many more of its arguments p, a predAtLeast, needs
@@ -615,30 +627,42 @@ func (w *worker) anyNumber(n int64, cols []part.ColumnRef, m []uint8) (bool, err
 func (w *worker) evalHas(p *pred, depth int) (verdict, error) {
 	m := w.mask(depth)
 	have, every := false, false
-	for kind := vec.KindNull; kind <= vec.KindVariant && !every; kind++ {
-		if p.kinds&kindBit(kind) == 0 || !w.has(p.path, kind) {
-			continue
-		}
-		var valid vec.Bitmap
-		switch {
-		case w.shared != nil:
-			valid = w.sharedColumn(p.path, kind).Valid
-		case w.ref(p.path, kind).Count < w.rows:
-			var err error
-			if valid, err = w.presence(p.path, kind); err != nil {
-				return none, err
+	addPath := func(path int, kinds uint8) error {
+		for kind := vec.KindNull; kind <= vec.KindVariant && !every; kind++ {
+			if kinds&kindBit(kind) == 0 || !w.has(path, kind) {
+				continue
+			}
+			var valid vec.Bitmap
+			switch {
+			case w.shared != nil:
+				valid = w.sharedColumn(path, kind).Valid
+			case w.ref(path, kind).Count < w.rows:
+				var err error
+				if valid, err = w.presence(path, kind); err != nil {
+					return err
+				}
+			}
+			switch {
+			case valid == nil:
+				every = true
+			case !have:
+				vec.MaskFromBitmap(m, valid)
+				have = true
+			default:
+				other := w.mask(depth + 1)
+				vec.MaskFromBitmap(other, valid)
+				vec.MaskOr(m, m, other)
 			}
 		}
-		switch {
-		case valid == nil:
-			every = true
-		case !have:
-			vec.MaskFromBitmap(m, valid)
-			have = true
-		default:
-			other := w.mask(depth + 1)
-			vec.MaskFromBitmap(other, valid)
-			vec.MaskOr(m, m, other)
+
+		return nil
+	}
+	if err := addPath(p.path, p.kinds); err != nil {
+		return none, err
+	}
+	for i := 0; i < len(p.members) && !every; i++ {
+		if err := addPath(p.members[i], allKinds|nullBit); err != nil {
+			return none, err
 		}
 	}
 	switch {

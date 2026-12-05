@@ -2,6 +2,7 @@ package opt
 
 import (
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/lynxbase/lynxdb/pkg/ir"
@@ -81,12 +82,18 @@ func prune(n ir.Node, req colSet) ir.Node {
 				in[name] = true
 			}
 		default:
-			in = req
-			for c := range in {
-				if !containsName(x.Names, c) {
-					delete(in, c)
+			next := make(colSet, len(req))
+			for c := range req {
+				for _, name := range x.Names {
+					switch {
+					case c == name || hasObjectPrefix(c, name):
+						next[c] = true
+					case hasObjectPrefix(name, c):
+						next[name] = true
+					}
 				}
 			}
+			in = next
 		}
 	case *ir.Aggregate:
 		in = colSet{}
@@ -128,11 +135,26 @@ func prune(n ir.Node, req colSet) ir.Node {
 	case *ir.RenameColumns:
 		if !req.all() && !hasPatternRename(x.Renames) {
 			in = req
-			for _, rn := range x.Renames {
-				if in[rn.To] {
-					delete(in, rn.To)
-					in[rn.From] = true
+			for i := len(x.Renames) - 1; i >= 0; i-- {
+				rn := x.Renames[i]
+				if rn.From == rn.To {
+					continue
 				}
+				next := make(colSet, len(in))
+				for c := range in {
+					switch {
+					case c == rn.To:
+						next[rn.From] = true
+					case hasObjectPrefix(c, rn.To) && !renamedBefore(x.Renames[:i], c):
+						next[rn.From+c[len(rn.To):]] = true
+					case hasObjectPrefix(rn.To, c):
+						next[c] = true
+						next[rn.From] = true
+					default:
+						next[c] = true
+					}
+				}
+				in = next
 			}
 		}
 	case *ir.Extract:
@@ -180,12 +202,17 @@ func hasPattern(names []string) bool {
 	return false
 }
 
-func containsName(names []string, name string) bool {
-	for _, n := range names {
-		if n == name {
+func hasObjectPrefix(name, prefix string) bool {
+	return len(name) > len(prefix) && name[len(prefix)] == '.' && strings.HasPrefix(name, prefix)
+}
+
+func renamedBefore(renames []ir.Rename, target string) bool {
+	for _, rn := range renames {
+		if rn.To == target {
 			return true
 		}
 	}
+
 	return false
 }
 
