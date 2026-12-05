@@ -5,6 +5,8 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"fmt"
+	"runtime/debug"
 	"sort"
 	"sync"
 	"time"
@@ -142,12 +144,42 @@ func (db *DB) Submit(c *query.Compiled, src string, opts QueryOptions) (*Job, er
 		defer close(j.done)
 		defer cancel()
 		defer release()
-		res, err := db.query(ctx, c, opts)
+		res, err := db.queryRecovered(ctx, j.ID, c, opts)
 		j.finish(res, err)
 	}()
 
 	return j, nil
 }
+
+// PanicError is the error of a query that panicked. The panic fails that
+// query only; the database and the other queries go on.
+type PanicError struct {
+	QueryID string
+	Value   any
+	Stack   []byte
+}
+
+func (e *PanicError) Error() string {
+	return fmt.Sprintf("query %s failed with an internal error: %v", e.QueryID, e.Value)
+}
+
+// queryRecovered runs db.query and turns a panic on the calling goroutine
+// into a PanicError, which it logs with the stack. The defers of the query
+// run while the panic unwinds, before this one recovers it.
+func (db *DB) queryRecovered(ctx context.Context, id string, c *query.Compiled, opts QueryOptions) (res *columnar.Result, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			stack := debug.Stack()
+			db.panics.Add(1)
+			db.log.Error("query panicked", "query_id", id, "panic", fmt.Sprint(r), "stack", string(stack))
+			res, err = nil, &PanicError{QueryID: id, Value: r, Stack: stack}
+		}
+	}()
+	return db.query(ctx, c, opts)
+}
+
+// Panics is the number of query panics recovered since the database opened.
+func (db *DB) Panics() int64 { return db.panics.Load() }
 
 // Job returns the job with an id.
 func (db *DB) Job(id string) (*Job, bool) { return db.jobs.get(id) }

@@ -88,6 +88,8 @@ type DB struct {
 	// retention, and told how many of them the log has reported.
 	expired atomic.Int64
 	told    int64
+	// panics counts the query panics that were recovered into errors.
+	panics atomic.Int64
 
 	stop chan struct{}
 	wg   sync.WaitGroup
@@ -263,7 +265,7 @@ func (db *DB) Query(ctx context.Context, c *query.Compiled, opts QueryOptions) (
 	}
 	defer release()
 
-	return db.query(ctx, c, opts)
+	return db.queryRecovered(ctx, newJobID(), c, opts)
 }
 
 // acquire takes a query slot and returns its release.
