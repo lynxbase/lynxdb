@@ -94,6 +94,10 @@ type Column struct {
 	// Values holds the rows in the flat layout; a row uses the buffer of its
 	// own kind.
 	Values vec.Column
+	// ends[i] is where the bytes of row i end in Values.Data; row i starts
+	// where row i-1 ends. They are 64-bit, so the strings of a column may
+	// total more than 4 GiB.
+	ends []uint64
 	// Field is set for a column that holds a field of the events as it is
 	// stored: a row without a value there does not hold the field, where in
 	// any other column it holds null.
@@ -129,7 +133,11 @@ func (r *Result) Value(row, col int) Value {
 	case vec.KindFloat:
 		return Value{Kind: kind, Float: c.Values.Floats[row]}
 	case vec.KindString, vec.KindVariant:
-		return Value{Kind: kind, Bytes: c.Values.Data[c.Values.Offsets[row]:c.Values.Offsets[row+1]]}
+		start := uint64(0)
+		if row > 0 {
+			start = c.ends[row-1]
+		}
+		return Value{Kind: kind, Bytes: c.Values.Data[start:c.ends[row]]}
 	case vec.KindNull:
 		return Value{Kind: kind}
 	}
@@ -158,7 +166,7 @@ type colVec struct {
 	ints   []int64
 	floats []float64
 	// ends[i] is where the bytes of row i end in data.
-	ends []uint32
+	ends []uint64
 	data []byte
 	// kind is the kind of every row, KindAny while there is none, or
 	// kindMixed.
@@ -190,7 +198,7 @@ func (c *colVec) len() int {
 }
 
 func (c *colVec) held() int {
-	return used(c.kinds) + 8*used(c.ints) + 8*used(c.floats) + 4*used(c.ends) + used(c.data)
+	return used(c.kinds) + 8*used(c.ints) + 8*used(c.floats) + 8*used(c.ends) + used(c.data)
 }
 
 // push adds a row of kind and keeps the buffers in use aligned.
@@ -209,7 +217,7 @@ func (c *colVec) push(kind vec.Kind) {
 		c.floats = append(c.floats, 0)
 	}
 	if len(c.ends) != 0 {
-		c.ends = append(c.ends, uint32(len(c.data)))
+		c.ends = append(c.ends, uint64(len(c.data)))
 	}
 }
 
@@ -241,10 +249,10 @@ func (c *colVec) appendBytes(kind vec.Kind, v []byte) {
 	c.push(kind)
 	n := len(c.kinds)
 	if len(c.ends) != n {
-		c.ends = append(c.ends, make([]uint32, n-len(c.ends))...)
+		c.ends = append(c.ends, make([]uint64, n-len(c.ends))...)
 	}
 	c.data = append(c.data, v...)
-	c.ends[n-1] = uint32(len(c.data))
+	c.ends[n-1] = uint64(len(c.data))
 }
 
 func (c *colVec) appendValue(v Value) {
@@ -315,7 +323,7 @@ func (c *colVec) setNull(i int) {
 }
 
 func (c *colVec) bytes(i int) []byte {
-	start := uint32(0)
+	start := uint64(0)
 	if i > 0 {
 		start = c.ends[i-1]
 	}
@@ -404,7 +412,7 @@ func (c *colVec) appendAll(src *colVec) {
 	}
 	if src.keys == nil && src.kind == vec.KindString && c.kind == vec.KindString && len(c.ends) == len(c.kinds) {
 		// Strings after strings move as one run of bytes.
-		base := uint32(len(c.data))
+		base := uint64(len(c.data))
 		c.kinds, c.data = append(c.kinds, src.kinds...), append(c.data, src.data...)
 		for _, end := range src.ends {
 			c.ends = append(c.ends, base+end)
@@ -472,8 +480,7 @@ func (c *colVec) column(name string) Column {
 		v.Floats = c.floats
 	}
 	if len(c.ends) != 0 {
-		v.Offsets = make([]uint32, n+1)
-		copy(v.Offsets[1:], c.ends)
+		out.ends = c.ends
 		v.Data = c.data
 	}
 
