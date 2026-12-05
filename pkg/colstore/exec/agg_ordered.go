@@ -76,7 +76,9 @@ type orderedPlan struct {
 	// of whole blocks: no block is then shared by readers that wait for one
 	// another, and the token filters rule a block out before it is decoded.
 	// byIndex is set when counts can also come from the part index.
-	blocks, byIndex bool
+	// byPresence is set when a count-only residual filter may take whole
+	// single-group block counts from ColumnRef.Count.
+	blocks, byIndex, byPresence bool
 	// entries is set when a plan with several streams only counts rows and
 	// distinct values: a block inside one group then gives its rows from the
 	// part index and its distinct values from the dictionary of the column
@@ -389,6 +391,7 @@ func (q *query) planOrdered(snap *colstore.Snapshot, filter *Expr) *orderedPlan 
 		counts = counts && (w.op == wordRows || w.op == wordGroup || (o.estimated >= 0 && i == ap.hllWord(o.estimated)))
 	}
 	o.byIndex = counts && key.Streams() == 1
+	o.byPresence = residual != nil && ap.rowsOnly && len(o.parts) == o.groups
 	if o.entries = counts && key.Streams() > 1 && len(o.parts) > o.groups; o.entries {
 		o.distinct = sortKey[prefix+o.groups]
 	}
@@ -794,6 +797,65 @@ func (ow *orderedWorker) fromIndex(c *orderedCursor, p *part.Part, i int) bool {
 	return true
 }
 
+// fromPresence takes a whole single-group block i of p from its column
+// directory when o.residual settles or counts from a single non-overlapping
+// predHas column without decoding columns or materializing a row mask.
+func (ow *orderedWorker) fromPresence(c *orderedCursor, p *part.Part, i int, b *part.Block) (handled, hasRun bool, err error) {
+	w, o := ow.w, ow.o
+	depth := o.prefix + o.groups
+	if p.KeyRuns(i, depth) != 1 {
+		return false, false, nil
+	}
+	first := p.FirstKey(i)
+	for pos := o.prefix; pos < depth; pos++ {
+		if part.KeyKind(first, pos) != vec.KindString {
+			return false, false, nil
+		}
+	}
+	if err := p.OpenBlock(i, b); err != nil {
+		return false, false, err
+	}
+	w.open(p, b)
+	var rows int
+	switch w.decide(o.residual) {
+	case none:
+		if err := w.faulted(nil); err != nil {
+			return false, false, err
+		}
+		w.undecoded++
+
+		return true, false, nil
+	case all:
+		if err := w.faulted(nil); err != nil {
+			return false, false, err
+		}
+		rows = b.Rows
+	default:
+		n, ok := w.presenceCount(o.residual)
+		if err := w.faulted(nil); err != nil {
+			return false, false, err
+		}
+		if !ok {
+			return false, false, nil
+		}
+		rows = n
+	}
+	c.key = fit(c.key, o.groups)
+	for g := 0; g < o.groups; g++ {
+		c.key[g], _ = part.KeyString(c.key[g][:0], first, o.prefix+g)
+		c.cur[g] = c.key[g]
+	}
+	c.words = append(c.words[:0], w.q.agg.init...)
+	c.words[w.q.agg.rows] = int64(rows)
+	c.starts, c.group = append(c.starts[:0], 0), append(c.group[:0], 0)
+	c.at, c.to = 0, 0
+	c.i, c.n, c.counted, c.listed = 0, 1, true, false
+	w.blocks++
+	w.matched += int64(rows)
+
+	return true, true, nil
+}
+
 // fromEntries takes block i of p as one run for each distinct value of the
 // distinct argument inside the range lo to hi, reading through b only the
 // argument's column, and only its dictionary when it has one, and reports
@@ -945,6 +1007,20 @@ func (ow *orderedWorker) next(c *orderedCursor, b *part.Block) (bool, error) {
 				c.r.Skip()
 
 				continue
+			}
+		}
+		if o.byPresence && whole {
+			handled, hasRun, err := ow.fromPresence(c, p, i, b)
+			if err != nil {
+				return false, err
+			}
+			if handled {
+				c.r.Skip()
+				if !hasRun {
+					continue
+				}
+
+				return true, nil
 			}
 		}
 		if ok, err := c.r.Read(b); err != nil {
@@ -1501,6 +1577,7 @@ func (x *execution) runOrdered(ctx context.Context, snap *colstore.Snapshot) (*R
 		held += w.arena.Size() + w.held() + w.sink.held() + ows[i].held()
 		res.Stats.CountedByIndex += ows[i].byIndex
 		res.Stats.CountedByEntries += ows[i].byEntries
+		res.Stats.SkippedByStats += w.undecoded
 		res.Stats.SkippedByToken += ows[i].byToken
 	}
 	if res.Columns, res.Rows, err = x.finish(snap, sinks); err != nil {
