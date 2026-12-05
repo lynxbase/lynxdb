@@ -361,6 +361,9 @@ func (w *worker) operand(e *sexpr, n int, idx []uint32) (operand, error) {
 		w.opers = append(w.opers, o)
 	}
 	args := w.opers[base:]
+	if o, ok := w.boolean(e, args, n, idx); ok {
+		return o, nil
+	}
 	if k := loneDictionary(e, args, n); k >= 0 {
 		return w.overEntries(e, args, k, n, idx)
 	}
@@ -795,6 +798,493 @@ func (num *numbers) asFloats(s *scalarOut, slot int) []float64 {
 	}
 
 	return out
+}
+
+// boolOnly reports whether o holds no non-boolean values in any row.
+func boolOnly(o *operand) bool {
+	for k := vec.KindNull; k <= vec.KindVariant; k++ {
+		if k != vec.KindBool && o.cols[k] != nil {
+			return false
+		}
+	}
+
+	return true
+}
+
+// boolWordAt gathers 64 rows starting at base of an indexed non-dense boolean
+// column into known-true (t) and known-false (f) bitmasks.
+func boolWordAt(c *vec.Column, idx []uint32, base, end int) (t, f uint64) {
+	if c.Layout == vec.Const {
+		isTrue := c.Bools.Get(0)
+		var vld uint64
+		valid := c.Valid
+		for j := base; j < end; j++ {
+			r := idx[j]
+			if valid[r>>6]&(1<<(r&63)) != 0 {
+				vld |= 1 << uint(j-base)
+			}
+		}
+		if isTrue {
+			return vld, 0
+		}
+
+		return 0, vld
+	}
+	bools, valid := c.Bools, c.Valid
+	if valid == nil {
+		for j := base; j < end; j++ {
+			r := idx[j]
+			bit := uint64(1) << uint(j-base)
+			if bools[r>>6]&(1<<(r&63)) != 0 {
+				t |= bit
+			} else {
+				f |= bit
+			}
+		}
+
+		return t, f
+	}
+	for j := base; j < end; j++ {
+		r := idx[j]
+		if valid[r>>6]&(1<<(r&63)) == 0 {
+			continue
+		}
+		bit := uint64(1) << uint(j-base)
+		if bools[r>>6]&(1<<(r&63)) != 0 {
+			t |= bit
+		} else {
+			f |= bit
+		}
+	}
+
+	return t, f
+}
+
+// loadBoolArg loads the three-valued boolean state of o for n rows into dstT
+// (known true) and dstF (known false); dstT and dstF are disjoint and masked
+// to n bits.
+func loadBoolArg(o *operand, n int, idx []uint32, dstT, dstF []uint64) {
+	words := len(dstT)
+	c := o.cols[vec.KindBool]
+	if c == nil {
+		clear(dstT)
+		clear(dstF)
+
+		return
+	}
+	tail := ^uint64(0)
+	if rem := uint(n) & 63; rem != 0 {
+		tail = (uint64(1) << rem) - 1
+	}
+	if o.dense {
+		idx = nil
+	}
+	if c.Layout == vec.Const {
+		isTrue := c.Bools.Get(0)
+		if c.Valid == nil {
+			if isTrue {
+				for w := 0; w < words; w++ {
+					dstT[w] = ^uint64(0)
+					dstF[w] = 0
+				}
+				dstT[words-1] &= tail
+			} else {
+				for w := 0; w < words; w++ {
+					dstT[w] = 0
+					dstF[w] = ^uint64(0)
+				}
+				dstF[words-1] &= tail
+			}
+
+			return
+		}
+		if idx == nil {
+			if isTrue {
+				copy(dstT, c.Valid[:words])
+				dstT[words-1] &= tail
+				clear(dstF)
+			} else {
+				clear(dstT)
+				copy(dstF, c.Valid[:words])
+				dstF[words-1] &= tail
+			}
+
+			return
+		}
+		for w := 0; w < words; w++ {
+			base := w << 6
+			dstT[w], dstF[w] = boolWordAt(c, idx, base, min(base+64, n))
+		}
+
+		return
+	}
+	if idx == nil {
+		if c.Valid == nil {
+			for w := 0; w < words; w++ {
+				v := c.Bools[w]
+				dstT[w] = v
+				dstF[w] = ^v
+			}
+			dstT[words-1] &= tail
+			dstF[words-1] &= tail
+
+			return
+		}
+		for w := 0; w < words; w++ {
+			vld, v := c.Valid[w], c.Bools[w]
+			dstT[w] = vld & v
+			dstF[w] = vld & ^v
+		}
+		dstT[words-1] &= tail
+		dstF[words-1] &= tail
+
+		return
+	}
+	for w := 0; w < words; w++ {
+		base := w << 6
+		dstT[w], dstF[w] = boolWordAt(c, idx, base, min(base+64, n))
+	}
+}
+
+// combineBoolArg folds o into (accT, accF) for OpAnd (isOr == false) or OpOr
+// (isOr == true) under three-valued logic. It returns true when every row is
+// settled to the absorbing truth value so remaining arguments can be skipped.
+func combineBoolArg(isOr bool, o *operand, n int, idx []uint32, accT, accF []uint64) bool {
+	words := len(accT)
+	c := o.cols[vec.KindBool]
+	if c == nil {
+		if isOr {
+			clear(accF)
+		} else {
+			clear(accT)
+		}
+
+		return false
+	}
+	tail := ^uint64(0)
+	if rem := uint(n) & 63; rem != 0 {
+		tail = (uint64(1) << rem) - 1
+	}
+	if o.dense {
+		idx = nil
+	}
+	if c.Layout == vec.Const {
+		isTrue := c.Bools.Get(0)
+		if c.Valid == nil {
+			if isTrue == isOr {
+				if isOr {
+					for w := 0; w < words; w++ {
+						accT[w] = ^uint64(0)
+						accF[w] = 0
+					}
+					accT[words-1] &= tail
+				} else {
+					for w := 0; w < words; w++ {
+						accT[w] = 0
+						accF[w] = ^uint64(0)
+					}
+					accF[words-1] &= tail
+				}
+
+				return true
+			}
+
+			return false
+		}
+		if idx == nil {
+			valid := c.Valid
+			switch {
+			case isOr && isTrue:
+				clear(accF)
+				for w := 0; w < words; w++ {
+					accT[w] |= valid[w]
+				}
+				accT[words-1] &= tail
+			case isOr:
+				for w := 0; w < words; w++ {
+					accF[w] &= valid[w]
+				}
+			case isTrue:
+				for w := 0; w < words; w++ {
+					accT[w] &= valid[w]
+				}
+			default:
+				clear(accT)
+				for w := 0; w < words; w++ {
+					accF[w] |= valid[w]
+				}
+				accF[words-1] &= tail
+			}
+
+			return false
+		}
+		for w := 0; w < words; w++ {
+			base := w << 6
+			t, f := boolWordAt(c, idx, base, min(base+64, n))
+			if isOr {
+				accT[w] |= t
+				accF[w] &= f
+			} else {
+				accT[w] &= t
+				accF[w] |= f
+			}
+		}
+
+		return false
+	}
+	if idx == nil {
+		if c.Valid == nil {
+			if isOr {
+				for w := 0; w < words; w++ {
+					v := c.Bools[w]
+					accT[w] |= v
+					accF[w] &= ^v
+				}
+				accT[words-1] &= tail
+			} else {
+				for w := 0; w < words; w++ {
+					v := c.Bools[w]
+					accT[w] &= v
+					accF[w] |= ^v
+				}
+				accF[words-1] &= tail
+			}
+
+			return false
+		}
+		if isOr {
+			for w := 0; w < words; w++ {
+				vld, v := c.Valid[w], c.Bools[w]
+				accT[w] |= vld & v
+				accF[w] &= vld & ^v
+			}
+			accT[words-1] &= tail
+		} else {
+			for w := 0; w < words; w++ {
+				vld, v := c.Valid[w], c.Bools[w]
+				accT[w] &= vld & v
+				accF[w] |= vld & ^v
+			}
+			accF[words-1] &= tail
+		}
+
+		return false
+	}
+	for w := 0; w < words; w++ {
+		base := w << 6
+		t, f := boolWordAt(c, idx, base, min(base+64, n))
+		if isOr {
+			accT[w] |= t
+			accF[w] &= f
+		} else {
+			accT[w] &= t
+			accF[w] |= f
+		}
+	}
+
+	return false
+}
+
+// eqBoolArg compares (accT, accF) against o for OpEq (ne == false) or OpNe
+// (ne == true), leaving the three-valued result in (accT, accF).
+func eqBoolArg(ne bool, o *operand, n int, idx []uint32, accT, accF []uint64) {
+	words := len(accT)
+	c := o.cols[vec.KindBool]
+	if o.dense {
+		idx = nil
+	}
+	if c.Layout == vec.Const {
+		isTrue := c.Bools.Get(0)
+		flip := isTrue == ne
+		if c.Valid == nil {
+			if flip {
+				for w := 0; w < words; w++ {
+					accT[w], accF[w] = accF[w], accT[w]
+				}
+			}
+
+			return
+		}
+		if idx == nil {
+			valid := c.Valid
+			if flip {
+				for w := 0; w < words; w++ {
+					vld := valid[w]
+					accT[w], accF[w] = accF[w]&vld, accT[w]&vld
+				}
+			} else {
+				for w := 0; w < words; w++ {
+					vld := valid[w]
+					accT[w] &= vld
+					accF[w] &= vld
+				}
+			}
+
+			return
+		}
+		for w := 0; w < words; w++ {
+			base := w << 6
+			bt, bf := boolWordAt(c, idx, base, min(base+64, n))
+			vld := bt | bf
+			if flip {
+				accT[w], accF[w] = accF[w]&vld, accT[w]&vld
+			} else {
+				accT[w] &= vld
+				accF[w] &= vld
+			}
+		}
+
+		return
+	}
+	if idx == nil {
+		if c.Valid == nil {
+			if ne {
+				for w := 0; w < words; w++ {
+					at, af, v := accT[w], accF[w], c.Bools[w]
+					accT[w] = (at & ^v) | (af & v)
+					accF[w] = (at & v) | (af & ^v)
+				}
+			} else {
+				for w := 0; w < words; w++ {
+					at, af, v := accT[w], accF[w], c.Bools[w]
+					accT[w] = (at & v) | (af & ^v)
+					accF[w] = (at & ^v) | (af & v)
+				}
+			}
+
+			return
+		}
+		if ne {
+			for w := 0; w < words; w++ {
+				at, af := accT[w], accF[w]
+				vld, v := c.Valid[w], c.Bools[w]
+				bt, bf := vld&v, vld&^v
+				accT[w] = (at & bf) | (af & bt)
+				accF[w] = (at & bt) | (af & bf)
+			}
+		} else {
+			for w := 0; w < words; w++ {
+				at, af := accT[w], accF[w]
+				vld, v := c.Valid[w], c.Bools[w]
+				bt, bf := vld&v, vld&^v
+				accT[w] = (at & bt) | (af & bf)
+				accF[w] = (at & bf) | (af & bt)
+			}
+		}
+
+		return
+	}
+	for w := 0; w < words; w++ {
+		base := w << 6
+		at, af := accT[w], accF[w]
+		bt, bf := boolWordAt(c, idx, base, min(base+64, n))
+		if ne {
+			accT[w] = (at & bf) | (af & bt)
+			accF[w] = (at & bt) | (af & bf)
+		} else {
+			accT[w] = (at & bt) | (af & bf)
+			accF[w] = (at & bf) | (af & bt)
+		}
+	}
+}
+
+// boolean computes three-valued boolean operators (OpAnd, OpOr, OpNot) and
+// boolean equality/inequality (OpEq, OpNe) directly on bitmaps; ok is false
+// when e is not handled here.
+func (w *worker) boolean(e *sexpr, args []operand, n int, idx []uint32) (o operand, ok bool) {
+	switch e.op {
+	case OpAnd, OpOr, OpNot:
+		for i := range args {
+			if args[i].cols[vec.KindNull] != nil {
+				return o, false
+			}
+		}
+	case OpEq, OpNe:
+		if (!boolOnly(&args[0]) && !boolOnly(&args[1])) ||
+			args[0].cols[vec.KindNull] != nil || args[1].cols[vec.KindNull] != nil {
+			return o, false
+		}
+		if args[0].cols[vec.KindBool] == nil || args[1].cols[vec.KindBool] == nil {
+			return operand{dense: true, computed: true}, true
+		}
+	default:
+		return o, false
+	}
+	if n == 0 {
+		return operand{dense: true, computed: true}, true
+	}
+	s := &w.outs[e.slot]
+	words := vec.BitmapWords(n)
+	c := &s.row.cols[vec.KindBool]
+	c.Bools = sized(c.Bools, words)
+	s.bools = sized(s.bools, words)
+	accT, accF := c.Bools, s.bools
+
+	switch e.op {
+	case OpNot:
+		loadBoolArg(&args[0], n, idx, accF, accT)
+	case OpAnd, OpOr:
+		isOr := e.op == OpOr
+		loadBoolArg(&args[0], n, idx, accT, accF)
+		for i := 1; i < len(args); i++ {
+			if combineBoolArg(isOr, &args[i], n, idx, accT, accF) {
+				break
+			}
+		}
+	case OpEq, OpNe:
+		loadBoolArg(&args[0], n, idx, accT, accF)
+		eqBoolArg(e.op == OpNe, &args[1], n, idx, accT, accF)
+	}
+
+	tail := ^uint64(0)
+	if rem := uint(n) & 63; rem != 0 {
+		tail = (uint64(1) << rem) - 1
+	}
+	outVld := c.UseValid(n)
+	anyValid, allValid, anyTrue, allTrue := false, true, false, true
+	for wi := 0; wi < words; wi++ {
+		mask := ^uint64(0)
+		if wi == words-1 {
+			mask = tail
+		}
+		t, f := accT[wi]&mask, accF[wi]&mask
+		accT[wi] = t
+		vld := t | f
+		outVld[wi] = vld
+		if vld != 0 {
+			anyValid = true
+		}
+		if vld != mask {
+			allValid = false
+		}
+		if t != 0 {
+			anyTrue = true
+		}
+		if t != mask {
+			allTrue = false
+		}
+	}
+	o = operand{dense: true, computed: true}
+	if !anyValid {
+		return o, true
+	}
+	if allValid && (allTrue || !anyTrue) {
+		lc := &s.lit
+		s.lits[0] = uint64(btoi(allTrue))
+		*lc = vec.Column{Kind: vec.KindBool, Layout: vec.Const, Rows: n, Bools: s.lits[:]}
+		o.cols[vec.KindBool] = lc
+
+		return o, true
+	}
+	c.Kind, c.Layout, c.Rows = vec.KindBool, vec.Flat, n
+	if allValid {
+		c.Valid = nil
+	} else {
+		c.Valid = outVld
+	}
+	o.cols[vec.KindBool] = c
+
+	return o, true
 }
 
 // numeric computes arithmetic and comparisons of two operands that each hold

@@ -679,6 +679,104 @@ func (w *worker) evalHas(p *pred, depth int) (verdict, error) {
 	return some, nil
 }
 
+// presenceCount returns the matching row count of p in the open block from
+// ColumnRef.Count alone when p reduces in this block to a single predHas on
+// one non-overlapping leaf column. It reports false when the block is already
+// settled (none/all) or when another open predicate or multiple columns can
+// narrow or overlap the rows.
+func (w *worker) presenceCount(p *pred) (int, bool) {
+	if w.shared != nil || p == nil {
+		return 0, false
+	}
+	neg := false
+	for {
+		switch p.kind {
+		case predNot:
+			if p.within {
+				return 0, false
+			}
+			neg = !neg
+			p = p.args[0]
+		case predAnd:
+			var open *pred
+			for _, a := range p.args {
+				switch w.decide(a) {
+				case none:
+					return 0, false
+				case all:
+					continue
+				default:
+					if open != nil {
+						return 0, false
+					}
+					open = a
+				}
+			}
+			if open == nil {
+				return 0, false
+			}
+			p = open
+		case predOr:
+			var open *pred
+			for _, a := range p.args {
+				switch w.decide(a) {
+				case all:
+					return 0, false
+				case none:
+					continue
+				default:
+					if open != nil {
+						return 0, false
+					}
+					open = a
+				}
+			}
+			if open == nil {
+				return 0, false
+			}
+			p = open
+		case predHas:
+			return w.predHasCount(p, neg)
+		default:
+			return 0, false
+		}
+	}
+}
+
+func (w *worker) predHasCount(p *pred, neg bool) (int, bool) {
+	var only *part.ColumnRef
+	for kind := vec.KindNull; kind <= vec.KindVariant; kind++ {
+		if p.kinds&kindBit(kind) == 0 {
+			continue
+		}
+		if ref := w.ref(p.path, kind); ref != nil {
+			if only != nil {
+				return 0, false
+			}
+			only = ref
+		}
+	}
+	for _, m := range p.members {
+		for kind := vec.KindNull; kind <= vec.KindVariant; kind++ {
+			if ref := w.ref(m, kind); ref != nil {
+				if only != nil {
+					return 0, false
+				}
+				only = ref
+			}
+		}
+	}
+	if only == nil || only.Count == 0 || only.Count >= w.rows {
+		return 0, false
+	}
+	count := only.Count
+	if neg != p.ne {
+		count = w.rows - count
+	}
+
+	return count, true
+}
+
 // evalExpr selects the rows where a scalar expression gives true.
 func (w *worker) evalExpr(p *pred, depth int) (verdict, error) {
 	o, err := w.operand(p.left, w.rows, nil)
