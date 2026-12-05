@@ -523,8 +523,19 @@ func (w *worker) markOpen(p *pred) bool {
 		}
 
 		return true
-	case predStrEq, predStr, predNum, predBool, predHas:
+	case predStrEq, predStr, predNum, predBool:
 		w.unset[p.path] = true
+
+		return true
+	case predHas:
+		if w.decidePath(p.path, p.kinds) == some {
+			w.unset[p.path] = true
+		}
+		for _, m := range p.members {
+			if w.decidePath(m, allKinds|nullBit) == some {
+				w.unset[m] = true
+			}
+		}
 
 		return true
 	}

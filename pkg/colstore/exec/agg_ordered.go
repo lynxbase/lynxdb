@@ -133,8 +133,9 @@ func (q *query) planRunTimes(o *orderedPlan) *runTimes {
 	return rt
 }
 
-// columns calls need for every column a filter node reads.
-func (p *pred) columns(need func(path int, kinds uint8), exprs func(e *sexpr)) {
+// columns calls need for every column whose values a filter node reads and
+// present for every column whose presence alone it reads.
+func (p *pred) columns(need, present func(path int, kinds uint8), exprs func(e *sexpr)) {
 	switch p.kind {
 	case predStrEq, predStr:
 		need(p.path, kindBit(vec.KindString))
@@ -153,10 +154,13 @@ func (p *pred) columns(need func(path int, kinds uint8), exprs func(e *sexpr)) {
 	case predExpr:
 		exprs(p.left)
 	case predHas:
-		need(p.path, p.kinds)
+		present(p.path, p.kinds)
+		for _, m := range p.members {
+			present(m, allKinds|nullBit)
+		}
 	}
 	for _, a := range p.args {
-		a.columns(need, exprs)
+		a.columns(need, present, exprs)
 	}
 }
 
@@ -311,17 +315,35 @@ func (q *query) planOrdered(snap *colstore.Snapshot, filter *Expr) *orderedPlan 
 			o.columns = append(o.columns, colstore.ColumnID{Path: q.paths[path], Kind: kind})
 		}
 	}
+	presentKinds := make([]uint8, len(q.paths))
+	present := func(path int, kinds uint8) {
+		presentKinds[path] |= kinds
+	}
 	var need func(e *sexpr)
 	need = func(e *sexpr) {
+		if (e.op == OpIsNull || e.op == OpIsMissing) && e.args[0].op == OpColumn {
+			arg := e.args[0]
+			present(arg.path, arg.kinds)
+			for _, m := range arg.members {
+				present(m, allKinds|nullBit)
+			}
+
+			return
+		}
 		if e.op == OpColumn {
 			slot(e.path, e.kinds)
+			for _, m := range e.members {
+				present(m, allKinds|nullBit)
+			}
+
+			return
 		}
 		for _, a := range e.args {
 			need(a)
 		}
 	}
 	if residual != nil {
-		residual.columns(slot, need)
+		residual.columns(slot, present, need)
 	}
 	for i := range ap.args {
 		if arg := &ap.args[i]; (len(arg.words) != 0 || len(arg.states) != 0) && !arg.placed {
@@ -334,17 +356,22 @@ func (q *query) planOrdered(snap *colstore.Snapshot, filter *Expr) *orderedPlan 
 	if ap.timePath >= 0 {
 		slot(ap.timePath, kindBit(vec.KindInt))
 	}
-	// A pick and a count need the rows that hold a value, not the values.
-	o.rowsOnly = make([]bool, len(o.slotCol))
+	// A pick, a count and a presence test need the rows that hold a value,
+	// not the values.
 	for i := range ap.args {
-		arg := &ap.args[i]
-		for kind := vec.KindBool; arg.placed && kind <= vec.KindVariant; kind++ {
-			s := arg.expr.path*kindSlots + int(kind) - 1
-			if arg.kinds&kindBit(kind) == 0 || o.slotKey[s] >= 0 || o.slotCol[s] >= 0 {
+		if arg := &ap.args[i]; arg.placed {
+			present(arg.expr.path, arg.kinds&allKinds)
+		}
+	}
+	o.rowsOnly = make([]bool, len(o.slotCol))
+	for path, kinds := range presentKinds {
+		for kind := vec.KindNull; kinds != 0 && kind <= vec.KindVariant; kind++ {
+			s := path*kindSlots + int(kind) - 1
+			if kinds&kindBit(kind) == 0 || o.slotKey[s] >= 0 || o.slotCol[s] >= 0 {
 				continue
 			}
 			o.slotCol[s], o.rowsOnly[s] = int16(len(o.columns)), true
-			o.columns = append(o.columns, colstore.ColumnID{Path: q.paths[arg.expr.path], Kind: kind, Presence: true})
+			o.columns = append(o.columns, colstore.ColumnID{Path: q.paths[path], Kind: kind, Presence: true})
 		}
 	}
 

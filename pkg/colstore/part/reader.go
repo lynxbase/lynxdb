@@ -80,10 +80,10 @@ type Part struct {
 	// readAhead, when set, is told which bytes of data are about to be
 	// read.
 	readAhead func(off, n int)
-	// objects holds the paths of the objects whose members have columns,
-	// once objectsOnce has listed them.
+	// objects maps each object path to the path ids of the columns that hold
+	// its members, once objectsOnce has listed them.
 	objectsOnce sync.Once
-	objects     map[string]struct{}
+	objects     map[string][]uint32
 	// misses holds, by condition, the blocks found to hold no row passing
 	// it; missClock orders the uses of the conditions.
 	missMu    sync.RWMutex
@@ -567,22 +567,48 @@ func (p *Part) NoWords(pathID uint32) bool {
 // Paths returns the column paths; a path's position is its id in this part.
 func (p *Part) Paths() []string { return p.paths }
 
-// HasObject reports whether a column of the part holds a member of the
-// object at path.
-func (p *Part) HasObject(path string) bool {
+func (p *Part) buildObjects() {
 	p.objectsOnce.Do(func() {
-		p.objects = map[string]struct{}{}
+		counts := map[string]int{}
+		total := 0
 		for _, full := range p.paths {
 			for i := 0; i < len(full); i++ {
 				if full[i] == '.' {
-					p.objects[full[:i]] = struct{}{}
+					counts[full[:i]]++
+					total++
+				}
+			}
+		}
+		ids := make([]uint32, total)
+		p.objects = make(map[string][]uint32, len(counts))
+		off := 0
+		for prefix, n := range counts {
+			p.objects[prefix] = ids[off : off : off+n]
+			off += n
+		}
+		for id, full := range p.paths {
+			for i := 0; i < len(full); i++ {
+				if full[i] == '.' {
+					prefix := full[:i]
+					p.objects[prefix] = append(p.objects[prefix], uint32(id))
 				}
 			}
 		}
 	})
-	_, ok := p.objects[path]
+}
 
-	return ok
+// ObjectPaths returns the path ids of the columns that hold members of the
+// object at path, in ascending order.
+func (p *Part) ObjectPaths(path string) []uint32 {
+	p.buildObjects()
+
+	return p.objects[path]
+}
+
+// HasObject reports whether a column of the part holds a member of the
+// object at path.
+func (p *Part) HasObject(path string) bool {
+	return len(p.ObjectPaths(path)) > 0
 }
 
 // PathID returns the id of path in this part.

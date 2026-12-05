@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sort"
 	"testing"
+	"time"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore"
 	"github.com/lynxbase/lynxdb/pkg/colstore/exec"
@@ -131,7 +132,7 @@ func TestScalarFunctions(t *testing.T) {
 func TestPresenceFilters(t *testing.T) {
 	count := []exec.Agg{{Name: "rows", Func: exec.Count}}
 	eachLayout(t, 2500, func(t *testing.T, snap *colstore.Snapshot, rows []refRow, workers int) {
-		for _, path := range []string{"n", "kind", "op", "msg", "flag", "tags", "nope", "nested.x"} {
+		for _, path := range []string{"n", "kind", "op", "msg", "flag", "tags", "nope", "nested", "nested.x"} {
 			for name, e := range map[string]*exec.Expr{
 				"exists": exists(anyOf(path)), "null": exec.IsNull(anyOf(path)), "missing": exec.IsMissing(anyOf(path)),
 				"exists as int": exists(num(path)), "missing as string": exec.IsMissing(str(path)), "null as int": exec.IsNull(num(path)),
@@ -264,5 +265,97 @@ func TestTotalsOverGroups(t *testing.T) {
 		if _, err := exec.Run(context.Background(), colstore.NewTable().Snapshot(), plan, exec.Options{}); !errors.Is(err, exec.ErrUnsupported) {
 			t.Errorf("%s: got %v, want ErrUnsupported", name, err)
 		}
+	}
+}
+
+func TestNestedObjectPresenceAndScalars(t *testing.T) {
+	var docs [][]byte
+	for round := 0; round < 40; round++ {
+		base := round * 8
+		docs = append(docs,
+			[]byte(fmt.Sprintf(`{"id":%d,"kind":"commit","coll":"feed.post","reply":{"parent":{"uri":"at://1"}}}`, base+1)),
+			[]byte(fmt.Sprintf(`{"id":%d,"kind":"commit","coll":"feed.post","reply":{}}`, base+2)),
+			[]byte(fmt.Sprintf(`{"id":%d,"kind":"commit","coll":"feed.like","reply":null}`, base+3)),
+			[]byte(fmt.Sprintf(`{"id":%d,"kind":"commit","coll":"feed.like"}`, base+4)),
+			[]byte(fmt.Sprintf(`{"id":%d,"kind":"commit","coll":"feed.repost","reply":{"parent":null}}`, base+5)),
+			[]byte(fmt.Sprintf(`{"id":%d,"kind":"identity","coll":"actor.profile","reply_other":"x"}`, base+6)),
+			[]byte(fmt.Sprintf(`{"id":%d,"kind":"identity","coll":"actor.profile","reply":["x"]}`, base+7)),
+			[]byte(fmt.Sprintf(`{"id":%d,"kind":"account","coll":"actor.profile","reply":""}`, base+8)),
+		)
+	}
+	// Trailing rows without any reply fields form whole blocks that stats can skip.
+	for i := 0; i < 128; i++ {
+		docs = append(docs, []byte(fmt.Sprintf(`{"id":%d,"kind":"account","coll":"graph.follow","reply_other":"only"}`, 1000+i)))
+	}
+	rows := referenceRows(t, docs, "")
+
+	queries := []struct {
+		name string
+		ppl  string
+		want string
+	}{
+		{"isnotnull filter", `source=logs | where isnotnull(reply) | stats count() as c`, `[200]`},
+		{"ispresent filter", `source=logs | where ispresent(reply) | stats count() as c`, `[200]`},
+		{"isnull filter", `source=logs | where isnull(reply) | stats count() as c`, `[248]`},
+		{"exists wildcard", `source=logs reply=* | stats count() as c`, `[200]`},
+		{"query_string exists", `source=logs | where query_string('_exists_:reply') | stats count() as c`, `[200]`},
+		{"count reply", `source=logs | stats count(reply) as c`, `[200]`},
+		{"ordered key scan", `source=logs | where kind = 'commit' and isnotnull(reply) | stats count(reply) as c by coll | fields coll, c | sort coll`,
+			`["feed.post" | 80 "feed.repost" | 40]`},
+		{"scalar eval", `source=logs | where id <= 8 | eval nn = isnotnull(reply), nl = isnull(reply), tp = typeof(reply), emp = isempty(reply), blk = isblank(reply) | fields id, nn, nl, tp, emp, blk | sort id`,
+			`[1 | true | false | "object" | false | false ` +
+				`2 | true | false | "object" | false | false ` +
+				`3 | false | true | "null" | true | true ` +
+				`4 | false | true | "null" | true | true ` +
+				`5 | true | false | "object" | false | false ` +
+				`6 | false | true | "null" | true | true ` +
+				`7 | true | false | "array" | false | false ` +
+				`8 | true | false | "string" | true | true]`},
+	}
+
+	testLayouts := []layout{
+		{name: "multi-part", blockRows: 32, parts: 3},
+		{name: "ordered", blockRows: 32, parts: 2, sortKey: []string{"kind", "coll"}, shared: true},
+	}
+	for _, l := range testLayouts {
+		tbl := buildTable(t, docs, "", l)
+		snap := tbl.Snapshot()
+		for _, q := range queries {
+			t.Run(l.name+"/"+q.name, func(t *testing.T) {
+				plan, err := pplPlan(q.ppl, time.Time{})
+				if err != nil {
+					t.Fatalf("%s: %v", q.ppl, err)
+				}
+				_, sorted := plan.(*exec.Sort)
+				res := check(t, snap, rows, plan, sorted, 2)
+				if got := fmt.Sprint(resultRows(res)); got != q.want {
+					t.Fatalf("got %s, want %s", got, q.want)
+				}
+				if l.name == "multi-part" && q.name == "isnotnull filter" && res.Stats.SkippedByStats == 0 {
+					t.Fatalf("expected SkippedByStats > 0 on blocks without reply, got %+v", res.Stats)
+				}
+				if l.name == "ordered" && q.name == "ordered key scan" && !res.Stats.Ordered {
+					t.Fatalf("expected ordered aggregation, got %+v", res.Stats)
+				}
+			})
+		}
+
+		for _, unsupportedPPL := range []string{
+			`source=logs | stats count() by reply`,
+			`source=logs | stats dc(reply)`,
+			`source=logs | eval r = reply`,
+			`source=logs | eval s = tostring(reply)`,
+			`source=logs | eval c = coalesce(reply, 'none')`,
+			`source=logs | sort reply`,
+		} {
+			plan, err := pplPlan(unsupportedPPL, time.Time{})
+			if err != nil {
+				t.Fatalf("%s: %v", unsupportedPPL, err)
+			}
+			if _, err := exec.Run(context.Background(), snap, plan, exec.Options{}); !errors.Is(err, exec.ErrUnsupported) {
+				t.Fatalf("%s: got err=%v, want ErrUnsupported", unsupportedPPL, err)
+			}
+		}
+		snap.Release()
 	}
 }

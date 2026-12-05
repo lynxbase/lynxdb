@@ -26,6 +26,8 @@ const kindSlots = 6
 
 // query is a plan bound to the snapshot it runs over.
 type query struct {
+	snap    *colstore.Snapshot
+	objects map[string][]int
 	paths   []string
 	pathIdx map[string]int
 	// values and words mark, by path, the paths whose values the plan reads
@@ -119,12 +121,13 @@ type orderSpec struct {
 
 // sexpr is a scalar expression over the columns of a block.
 type sexpr struct {
-	op   Op
-	path int
-	kind vec.Kind
-	lit  Value
-	pat  tokenfilter.Pattern
-	args []*sexpr
+	op      Op
+	path    int
+	members []int
+	kind    vec.Kind
+	lit     Value
+	pat     tokenfilter.Pattern
+	args    []*sexpr
 	// kinds is the set of kinds the expression can give, a bit per kind.
 	kinds uint8
 	// ints is set for a tree of integer columns, integer literals and
@@ -141,7 +144,7 @@ type sexpr struct {
 }
 
 func compile(snap *colstore.Snapshot, plan Node) (*query, error) {
-	q := &query{pathIdx: map[string]int{}}
+	q := &query{snap: snap, pathIdx: map[string]int{}}
 	n := plan
 	srt, _ := n.(*Sort)
 	if srt != nil {
@@ -211,8 +214,19 @@ func compile(snap *colstore.Snapshot, plan Node) (*query, error) {
 		if len(prj.Exprs) == 0 && !prj.Rest {
 			return nil, unsupported("a projection of no columns")
 		}
+		sortsBy := func(name string) bool {
+			return srt != nil && slices.ContainsFunc(srt.By, func(o Order) bool { return o.Column == name })
+		}
 		for _, e := range prj.Exprs {
-			s, err := q.scanExpr(e.Expr, 0)
+			var s *sexpr
+			var err error
+			if prj.Rest && e.Expr != nil && e.Expr.Op == OpColumn && e.Expr.Path == e.Name &&
+				slices.Contains(prj.Under, e.Name) && !sortsBy(e.Name) {
+				q.deeper(0)
+				s, err = q.columnExpr(e.Expr, 0, true)
+			} else {
+				s, err = q.scanExpr(e.Expr, 0, true)
+			}
 			if err != nil {
 				return nil, err
 			}
@@ -371,32 +385,100 @@ func (q *query) pathAt(name string) int {
 	return i
 }
 
+// hasObject reports whether a part of the snapshot holds a member of the
+// object at name.
+func (q *query) hasObject(name string) bool {
+	if q.snap == nil {
+		return false
+	}
+	for _, h := range q.snap.Parts() {
+		if h.HasObject(name) {
+			return true
+		}
+	}
+
+	return false
+}
+
+// objectMembers returns the plan path numbers of every stored member of the
+// object at name across the snapshot.
+func (q *query) objectMembers(name string) []int {
+	if q.snap == nil {
+		return nil
+	}
+	if ids, ok := q.objects[name]; ok {
+		return ids
+	}
+	var ids []int
+	seen := map[int]bool{}
+	for _, h := range q.snap.Parts() {
+		paths := h.Paths()
+		for _, id := range h.ObjectPaths(name) {
+			p := q.path(paths[id])
+			if !seen[p] {
+				seen[p] = true
+				ids = append(ids, p)
+			}
+		}
+	}
+	if q.objects == nil {
+		q.objects = map[string][]int{}
+	}
+	q.objects[name] = ids
+
+	return ids
+}
+
 func (q *query) deeper(depth int) {
 	if depth+1 > q.depth {
 		q.depth = depth + 1
 	}
 }
 
-// scanExpr binds a value expression to the table's paths.
-func (q *query) scanExpr(e *Expr, depth int) (*sexpr, error) {
+func (q *query) columnExpr(e *Expr, depth int, allowObject bool) (*sexpr, error) {
+	if e.Kind > vec.KindVariant {
+		return nil, unsupported("column %q of unknown kind", e.Path)
+	}
+	if !allowObject && (e.Kind == KindAny || e.Kind == vec.KindVariant) && q.hasObject(e.Path) {
+		return nil, unsupported("column %q holds an object", e.Path)
+	}
+	s := &sexpr{op: OpColumn, path: q.path(e.Path), kind: e.Kind, kinds: kindBit(e.Kind), ints: e.Kind == vec.KindInt, depth: depth}
+	if e.Kind == KindAny {
+		s.kinds = allKinds
+	}
+
+	return s, nil
+}
+
+// objectPresenceFunc reports whether the named IR function gives the same
+// result for every object, so member presence suffices without reconstructing
+// the object's fields.
+func objectPresenceFunc(name string) bool {
+	switch name {
+	case "typeof", "typeof(any)", "typeof(object)",
+		"is_empty", "is_empty(any)", "is_empty(object)",
+		"is_blank", "is_blank(any)", "is_blank(object)",
+		"is_null", "is_null(any)", "is_null(object)":
+		return true
+	}
+
+	return false
+}
+
+// scanExpr binds a value expression to the table's paths; readsObject is set
+// when the caller inspects object values rather than scalars alone.
+func (q *query) scanExpr(e *Expr, depth int, readsObject bool) (*sexpr, error) {
 	if e == nil {
 		return nil, unsupported("missing expression")
 	}
-	if e.Op == OpIn {
+	inOp := e.Op == OpIn
+	if inOp {
 		e = inCall(e)
 	}
 	q.deeper(depth)
 	switch e.Op {
 	case OpColumn:
-		if e.Kind > vec.KindVariant {
-			return nil, unsupported("column %q of unknown kind", e.Path)
-		}
-		s := &sexpr{op: OpColumn, path: q.path(e.Path), kind: e.Kind, kinds: kindBit(e.Kind), ints: e.Kind == vec.KindInt, depth: depth}
-		if e.Kind == KindAny {
-			s.kinds = allKinds
-		}
-
-		return s, nil
+		return q.columnExpr(e, depth, !readsObject)
 	case OpLiteral:
 		s := &sexpr{op: OpLiteral, lit: e.Value, ints: e.Value.Kind == vec.KindInt, depth: depth, slot: q.slots}
 		if !e.Value.IsNull() {
@@ -414,13 +496,29 @@ func (q *query) scanExpr(e *Expr, depth int) (*sexpr, error) {
 		q.slots++
 		q.funcs++
 		for i, a := range e.Args {
-			arg, err := q.scanExpr(a, depth+1+i)
-			if err != nil {
-				return nil, err
-			}
-			// The function tells a null from a field that is not there.
-			if arg.op == OpColumn && arg.kind == KindAny {
+			var arg *sexpr
+			var err error
+			if i == 0 && len(e.Args) == 1 && a != nil && a.Op == OpColumn && a.Kind == KindAny && objectPresenceFunc(e.Name) {
+				q.deeper(depth + 1 + i)
+				arg, err = q.columnExpr(a, depth+1+i, true)
+				if err != nil {
+					return nil, err
+				}
 				arg.kinds |= nullBit
+				arg.members = q.objectMembers(a.Path)
+				if len(arg.members) > 0 {
+					arg.slot = q.slots
+					q.slots++
+				}
+			} else {
+				arg, err = q.scanExpr(a, depth+1+i, !inOp)
+				if err != nil {
+					return nil, err
+				}
+				// The function tells a null from a field that is not there.
+				if arg.op == OpColumn && arg.kind == KindAny {
+					arg.kinds |= nullBit
+				}
 			}
 			s.args = append(s.args, arg)
 		}
@@ -441,18 +539,39 @@ func (q *query) scanExpr(e *Expr, depth int) (*sexpr, error) {
 		s.ints = true
 	}
 	for i, a := range e.Args {
-		arg, err := q.scanExpr(a, depth+1+i)
-		if err != nil {
-			return nil, err
-		}
-		s.ints = s.ints && arg.ints
-		switch e.Op {
-		case OpIsNull, OpIsMissing:
+		var arg *sexpr
+		var err error
+		if (e.Op == OpIsNull || e.Op == OpIsMissing) && a != nil && a.Op == OpColumn {
+			q.deeper(depth + 1 + i)
+			arg, err = q.columnExpr(a, depth+1+i, true)
+			if err != nil {
+				return nil, err
+			}
 			// A reference to every kind sees nulls apart from missing values.
-			if arg.op == OpColumn && arg.kind == KindAny {
+			if arg.kind == KindAny {
 				arg.kinds |= nullBit
 			}
+			if e.Op == OpIsMissing && (arg.kind == KindAny || arg.kind == vec.KindVariant) {
+				arg.members = q.objectMembers(a.Path)
+			}
+		} else {
+			childReadsObject := false
+			switch e.Op {
+			case OpIsNull, OpIsMissing:
+				childReadsObject = true
+			case OpIf:
+				childReadsObject = i > 0 && readsObject
+			case OpCase:
+				childReadsObject = (i%2 == 1 || i == len(e.Args)-1) && readsObject
+			case OpCoalesce:
+				childReadsObject = readsObject
+			}
+			arg, err = q.scanExpr(a, depth+1+i, childReadsObject)
+			if err != nil {
+				return nil, err
+			}
 		}
+		s.ints = s.ints && arg.ints
 		s.args = append(s.args, arg)
 	}
 	s.kinds = resultKinds(e.Op, s.args)
@@ -492,11 +611,12 @@ const (
 
 // pred is a filter node bound to the table's paths.
 type pred struct {
-	kind predKind
-	op   Op
-	path int
-	lit  Value
-	pat  tokenfilter.Pattern
+	kind    predKind
+	op      Op
+	path    int
+	members []int
+	lit     Value
+	pat     tokenfilter.Pattern
 	// tokens holds the hashes of the tokens that a string matching the
 	// pattern has, and tokenWords their words, the bytes that an index of
 	// words keys them by; numbered is set when the pattern is a word of
@@ -621,8 +741,11 @@ func (q *query) presence(e *Expr) *pred {
 		p.kinds = nullBit
 	case col.Kind == KindAny:
 		p.kinds = allKinds | nullBit
+		p.members = q.objectMembers(col.Path)
 	case e.Op == OpIsNull:
 		return &pred{kind: predConst}
+	case col.Kind == vec.KindVariant:
+		p.members = q.objectMembers(col.Path)
 	}
 
 	return p
@@ -803,7 +926,7 @@ func falseMatch(e *Expr) *Expr {
 // predExpr returns the filter node that is true where the scalar expression
 // e gives true.
 func (q *query) predExpr(e *Expr, depth int) (*pred, error) {
-	s, err := q.scanExpr(e, depth+1)
+	s, err := q.scanExpr(e, depth+1, false)
 	if err != nil {
 		return nil, err
 	}
@@ -860,11 +983,11 @@ func (q *query) comparison(op Op, a, b *Expr, depth int) (*pred, error) {
 		a, b, op = b, a, flip(op)
 	}
 	if a.Op != OpColumn || b.Op != OpLiteral {
-		left, err := q.scanExpr(a, depth+1)
+		left, err := q.scanExpr(a, depth+1, false)
 		if err != nil {
 			return nil, err
 		}
-		right, err := q.scanExpr(b, depth+2)
+		right, err := q.scanExpr(b, depth+2, false)
 		if err != nil {
 			return nil, err
 		}

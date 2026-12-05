@@ -265,7 +265,7 @@ func (q *query) aggregate(a *Aggregate) error {
 		return unsupported("an aggregate needs a key or an aggregate function")
 	}
 	for _, k := range a.Keys {
-		e, err := q.scanExpr(k.Expr, 0)
+		e, err := q.scanExpr(k.Expr, 0, true)
 		if err != nil {
 			return err
 		}
@@ -287,7 +287,16 @@ func (q *query) aggregate(a *Aggregate) error {
 
 			continue
 		}
-		e, err := q.scanExpr(g.Arg, 0)
+		arg := g.Arg
+		readsObject := false
+		switch g.Func {
+		case Count:
+			arg = q.countArg(arg)
+			readsObject = true
+		case FirstRow, First, Last, Earliest, Latest, AnyValue, ArgMin, ArgMax, CountDistinct, ApproxDistinct:
+			readsObject = true
+		}
+		e, err := q.scanExpr(arg, 0, readsObject)
 		if err != nil {
 			return err
 		}
@@ -323,7 +332,7 @@ func (q *query) aggregate(a *Aggregate) error {
 			if e.op != OpColumn {
 				return unsupported("aggregate %q takes a column", g.Name)
 			}
-			by, err := q.scanExpr(g.By, 0)
+			by, err := q.scanExpr(g.By, 0, false)
 			if err != nil {
 				return err
 			}
@@ -349,6 +358,30 @@ func (q *query) aggregate(a *Aggregate) error {
 	q.agg = ap
 
 	return nil
+}
+
+// countArg rewrites object columns in the value position of a Count to test
+// member presence without reading member values.
+func (q *query) countArg(e *Expr) *Expr {
+	if e == nil {
+		return nil
+	}
+	if e.Op == OpColumn && (e.Kind == KindAny || e.Kind == vec.KindVariant) && q.hasObject(e.Path) {
+		cond := Not(IsMissing(e))
+		if e.Kind == KindAny {
+			cond = Not(Or(IsNull(e), IsMissing(e)))
+		}
+
+		return If(cond, Bool(true), &Expr{Op: OpLiteral})
+	}
+	if e.Op == OpIf && len(e.Args) == 3 {
+		a, b := q.countArg(e.Args[1]), q.countArg(e.Args[2])
+		if a != e.Args[1] || b != e.Args[2] {
+			return If(e.Args[0], a, b)
+		}
+	}
+
+	return e
 }
 
 // allocate gives aggregate g of argument out.arg the words and the states
