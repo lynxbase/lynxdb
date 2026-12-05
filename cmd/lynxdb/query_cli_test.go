@@ -821,3 +821,94 @@ func TestCLI_BareWordIsACommandName(t *testing.T) {
 		t.Errorf("lynxdb staus: error %v, want a suggestion of status", err)
 	}
 }
+
+func runCmdWithStdin(t *testing.T, input string, args ...string) (stdout, stderr string, err error) {
+	t.Helper()
+	r, w, pipeErr := os.Pipe()
+	if pipeErr != nil {
+		t.Fatal(pipeErr)
+	}
+	if _, writeErr := w.WriteString(input); writeErr != nil {
+		_ = r.Close()
+		_ = w.Close()
+		t.Fatal(writeErr)
+	}
+	_ = w.Close()
+
+	origStdin := os.Stdin
+	os.Stdin = r
+	defer func() {
+		os.Stdin = origStdin
+		_ = r.Close()
+	}()
+
+	return runCmd(t, args...)
+}
+
+func TestQueryStdin_NestedObjectPresence_Issue275(t *testing.T) {
+	fourRows := strings.Join([]string{
+		`{"id":1,"reply":{"parent":{"uri":"at://1"}}}`,
+		`{"id":2,"reply":{}}`,
+		`{"id":3,"reply":null}`,
+		`{"id":4}`,
+	}, "\n") + "\n"
+
+	threeRows := strings.Join([]string{
+		`{"id":1,"reply":{"parent":{"uri":"at://1"}}}`,
+		`{"id":2,"reply":null}`,
+		`{"id":3}`,
+	}, "\n") + "\n"
+
+	cases := []struct {
+		name  string
+		stdin string
+		query string
+		want  int
+	}{
+		{"isnotnull", fourRows, "where isnotnull(reply) | stats count()", 2},
+		{"ispresent", fourRows, "where ispresent(reply) | stats count()", 2},
+		{"isnull", threeRows, "where isnull(reply) | stats count()", 2},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			stdout, _, err := runCmdWithStdin(t, tc.stdin, "query", "-f", "-", "--format", "json", tc.query)
+			if err != nil {
+				t.Fatalf("query failed: %v", err)
+			}
+			rows := mustParseJSON(t, stdout)
+			if len(rows) != 1 {
+				t.Fatalf("expected 1 row, got %d: %s", len(rows), stdout)
+			}
+			if got := int(rows[0]["count()"].(float64)); got != tc.want {
+				t.Fatalf("count() = %d, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestQueryFile_ParquetNestedObjectPresence(t *testing.T) {
+	pqPath := filepath.Join(cliProjectRoot(), "pkg", "ingest", "parquet", "testdata", "duckdb.parquet")
+	cases := []struct {
+		query string
+		want  int
+	}{
+		{"where isnotnull(st) | stats count()", 1},
+		{"where ispresent(st.b) | stats count()", 1},
+		{"where isnull(st) | stats count()", 2},
+		{"where isnotnull(m) | stats count()", 2},
+	}
+	for _, tc := range cases {
+		stdout, _, err := runCmd(t, "query", "-f", pqPath, "--format", "json", tc.query)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.query, err)
+		}
+		rows := mustParseJSON(t, stdout)
+		if len(rows) != 1 {
+			t.Fatalf("%s: expected 1 row, got %d", tc.query, len(rows))
+		}
+		if got := int(rows[0]["count()"].(float64)); got != tc.want {
+			t.Fatalf("%s: count() = %d, want %d", tc.query, got, tc.want)
+		}
+	}
+}

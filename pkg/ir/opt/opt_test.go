@@ -72,3 +72,82 @@ func TestPruneScanFieldSearches(t *testing.T) {
 		})
 	}
 }
+
+func TestColumnPruningNestedObjectProjectAndRename(t *testing.T) {
+	baseScan := func() *ir.Scan {
+		return &ir.Scan{Out: ir.OpenSchema()}
+	}
+
+	t.Run("member read above object projection", func(t *testing.T) {
+		plan := &ir.Plan{
+			Root: &ir.Aggregate{
+				Input: &ir.Filter{
+					Input: &ir.Project{Input: baseScan(), Names: []string{"http"}},
+					Cond: &ir.Binary{
+						Op: ir.OpEq,
+						L:  &ir.FieldRef{Name: "http.status", T: ir.Any},
+						R:  ir.IntLit(200),
+						T:  ir.Bool,
+					},
+				},
+			},
+		}
+		optPlan, _ := Optimize(plan, Options{})
+		var scan *ir.Scan
+		ir.WalkPlan(optPlan.Root, func(n ir.Node) bool {
+			if s, ok := n.(*ir.Scan); ok {
+				scan = s
+			}
+			return true
+		})
+		want := []string{"_time", "http.status"}
+		if !slices.Equal(scan.Columns, want) {
+			t.Fatalf("scan.Columns = %v, want %v", scan.Columns, want)
+		}
+	})
+
+	t.Run("object read above member projection", func(t *testing.T) {
+		plan := &ir.Plan{
+			Root: &ir.Aggregate{
+				Input:  &ir.Project{Input: baseScan(), Names: []string{"http.status", "host"}},
+				Groups: []ir.NamedExpr{{Name: "http", Expr: &ir.FieldRef{Name: "http", T: ir.Object}}},
+			},
+		}
+		optPlan, _ := Optimize(plan, Options{})
+		var scan *ir.Scan
+		ir.WalkPlan(optPlan.Root, func(n ir.Node) bool {
+			if s, ok := n.(*ir.Scan); ok {
+				scan = s
+			}
+			return true
+		})
+		want := []string{"_time", "http.status"}
+		if !slices.Equal(scan.Columns, want) {
+			t.Fatalf("scan.Columns = %v, want %v", scan.Columns, want)
+		}
+	})
+
+	t.Run("member read above object rename", func(t *testing.T) {
+		plan := &ir.Plan{
+			Root: &ir.Aggregate{
+				Input: &ir.RenameColumns{
+					Input:   baseScan(),
+					Renames: []ir.Rename{{From: "reply", To: "r"}},
+				},
+				Groups: []ir.NamedExpr{{Name: "u", Expr: &ir.FieldRef{Name: "r.parent.uri", T: ir.Any}}},
+			},
+		}
+		optPlan, _ := Optimize(plan, Options{})
+		var scan *ir.Scan
+		ir.WalkPlan(optPlan.Root, func(n ir.Node) bool {
+			if s, ok := n.(*ir.Scan); ok {
+				scan = s
+			}
+			return true
+		})
+		want := []string{"_time", "reply.parent.uri"}
+		if !slices.Equal(scan.Columns, want) {
+			t.Fatalf("scan.Columns = %v, want %v", scan.Columns, want)
+		}
+	})
+}

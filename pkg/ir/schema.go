@@ -47,7 +47,7 @@ func (s Schema) Resolve(name string) (Type, bool) {
 	if s.Open {
 		return Any, true
 	}
-	if dot := strings.IndexByte(name, '.'); dot > 0 {
+	for dot := strings.LastIndexByte(name, '.'); dot > 0; dot = strings.LastIndexByte(name[:dot], '.') {
 		if c, ok := s.Lookup(name[:dot]); ok && (c.Type.Kind == KindObject || c.Type.Kind == KindAny) {
 			return Any, true
 		}

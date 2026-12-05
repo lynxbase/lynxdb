@@ -374,6 +374,30 @@ func TestNestedObjectOperations(t *testing.T) {
 			`source=posts | where isnotnull(reply) | sort reply, id | head 2 | fields id`,
 			[]string{"id=int:2", "id=int:6"},
 		},
+		{
+			`source=posts | fields reply | where isnotnull(reply.parent) | stats count() as c`,
+			[]string{"c=int:2"},
+		},
+		{
+			`source=posts | fields reply.parent | where isnotnull(reply.parent.uri) | stats count() as c`,
+			[]string{"c=int:2"},
+		},
+		{
+			`source=posts | fields - reply | where isnotnull(reply.parent.uri) | stats count() as c`,
+			[]string{"c=int:0"},
+		},
+		{
+			`source=posts | fields - reply.parent.cid, reply.parent.uri | where isnotnull(reply) | stats count() as c`,
+			[]string{"c=int:2"},
+		},
+		{
+			`source=posts | rename reply as r | where isnotnull(r.parent.uri) | stats count() as c`,
+			[]string{"c=int:2"},
+		},
+		{
+			`source=posts | where id = 1 | eval raw = '{"c":42}' | spath input=raw output=a.b | fields a.b.c`,
+			[]string{"a.b.c=int:42"},
+		},
 	}
 
 	for _, tc := range cases {

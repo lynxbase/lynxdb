@@ -377,15 +377,15 @@ func (c *compiler) fields(st *pipe, n *ast.FieldsCommand) error {
 
 // memberOfColumn reports whether name reads a member of an object column of s.
 func memberOfColumn(s ir.Schema, name string) bool {
-	dot := strings.IndexByte(name, '.')
-	if dot <= 0 {
-		return false
-	}
 	if _, column := s.Lookup(name); column {
 		return false
 	}
-	root, ok := s.Lookup(name[:dot])
-	return ok && (root.Type.Kind == ir.KindObject || root.Type.Kind == ir.KindAny)
+	for dot := strings.LastIndexByte(name, '.'); dot > 0; dot = strings.LastIndexByte(name[:dot], '.') {
+		if root, ok := s.Lookup(name[:dot]); ok && (root.Type.Kind == ir.KindObject || root.Type.Kind == ir.KindAny) {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *compiler) rename(st *pipe, n *ast.RenameCommand) error {

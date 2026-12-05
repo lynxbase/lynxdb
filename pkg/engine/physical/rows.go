@@ -131,9 +131,11 @@ func newRenameIterator(child pipeline.Iterator, renames []ir.Rename) pipeline.It
 				if hasExact || len(moved) > 0 {
 					delete(row, rn.From)
 					delete(row, rn.To)
-					for k := range row {
-						if hasObjectPrefix(k, rn.To) {
-							delete(row, k)
+					if len(moved) > 0 {
+						for k := range row {
+							if hasObjectPrefix(k, rn.To) {
+								delete(row, k)
+							}
 						}
 					}
 					if hasExact {

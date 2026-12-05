@@ -284,3 +284,21 @@ func TestUnionSchemasNullability(t *testing.T) {
 		t.Fatalf("union = %+v", u)
 	}
 }
+
+func TestClosedSchemaResolveNestedObjectPrefix(t *testing.T) {
+	s := ClosedSchema(
+		Column{Name: "commit.record", Type: Object},
+		Column{Name: "meta", Type: Any},
+		Column{Name: "count", Type: Int},
+	)
+	for _, okName := range []string{"commit.record", "commit.record.reply", "commit.record.reply.parent.uri", "meta.a.b"} {
+		if _, ok := s.Resolve(okName); !ok {
+			t.Errorf("Resolve(%q) = false, want true", okName)
+		}
+	}
+	for _, badName := range []string{"commit", "count.sub", "unknown.a"} {
+		if _, ok := s.Resolve(badName); ok {
+			t.Errorf("Resolve(%q) = true, want false", badName)
+		}
+	}
+}
