@@ -267,7 +267,7 @@ func Run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options) 
 	// hashedFor says why a plan that could run in key order did not.
 	hashedFor := ""
 	if q.ordered != nil {
-		x := &execution{q: q, workers: make([]*worker, n), streaming: true, ords: ords}
+		x := &execution{q: q, workers: make([]*worker, n), streaming: true, ords: ords, scanText: opts.ScanText}
 		res, err := x.runOrdered(ctx, snap)
 		x.release()
 		if !errors.Is(err, errUnordered) {
@@ -497,6 +497,17 @@ func (x *execution) block(n int, p *part.Part, b *part.Block) error {
 			}
 			if ok {
 				w.byDirectory++
+				w.agg.words[q.agg.rows] += int64(n)
+				w.blocks++
+				w.matched += int64(n)
+
+				return nil
+			}
+			n, ok = w.presenceCount(q.filter)
+			if err = w.faulted(nil); err != nil {
+				return err
+			}
+			if ok {
 				w.agg.words[q.agg.rows] += int64(n)
 				w.blocks++
 				w.matched += int64(n)
