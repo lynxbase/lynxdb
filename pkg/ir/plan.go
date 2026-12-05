@@ -773,6 +773,9 @@ const (
 	DedupDropNulls DedupNulls = iota
 	// DedupKeepNulls passes the row without counting it.
 	DedupKeepNulls
+	// DedupNullGroups counts the row like any other, a NULL key value
+	// forming a group of its own.
+	DedupNullGroups
 )
 
 // Dedup keeps the first Count rows for each distinct combination of Keys.
@@ -797,8 +800,11 @@ func (d *Dedup) Schema() Schema { return d.Input.Schema() }
 func (*Dedup) isNode()          {}
 func (d *Dedup) Label() string {
 	s := fmt.Sprintf("Dedup(%s, count=%d", joinExprs(d.Keys), d.Count)
-	if d.Nulls == DedupKeepNulls {
+	switch d.Nulls {
+	case DedupKeepNulls:
 		s += ", keep_null"
+	case DedupNullGroups:
+		s += ", null_groups"
 	}
 	if d.Consecutive {
 		s += ", consecutive"
