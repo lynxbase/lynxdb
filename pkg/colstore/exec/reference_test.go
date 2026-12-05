@@ -831,6 +831,13 @@ func refRun(rows []refRow, plan exec.Node) ([][]exec.Value, []string) {
 	if srt == nil {
 		return rest(out, names)
 	}
+	var rowOrder []int
+	if prj != nil && agg == nil {
+		rowOrder = make([]int, len(kept))
+		for i := range rowOrder {
+			rowOrder[i] = i
+		}
+	}
 	if len(srt.By) > 0 {
 		cols := make([]int, len(srt.By))
 		for i, o := range srt.By {
@@ -840,15 +847,64 @@ func refRun(rows []refRow, plan exec.Node) ([][]exec.Value, []string) {
 				}
 			}
 		}
-		sort.SliceStable(out, func(i, j int) bool {
+		perm := make([]int, len(out))
+		for i := range perm {
+			perm[i] = i
+		}
+		sort.SliceStable(perm, func(i, j int) bool {
+			a, b := perm[i], perm[j]
 			for k, o := range srt.By {
-				if c := refOrder(out[i][cols[k]], out[j][cols[k]], o); c != 0 {
+				if c := refOrder(out[a][cols[k]], out[b][cols[k]], o); c != 0 {
 					return c < 0
 				}
 			}
 
 			return false
 		})
+		sortedOut := make([][]exec.Value, len(out))
+		for i, p := range perm {
+			sortedOut[i] = out[p]
+		}
+		out = sortedOut
+		if rowOrder != nil {
+			sortedOrder := make([]int, len(rowOrder))
+			for i, p := range perm {
+				sortedOrder[i] = rowOrder[p]
+			}
+			rowOrder = sortedOrder
+		}
+	}
+	if srt.Dedup != nil {
+		seen := map[string]int{}
+		var keyBuf []byte
+		deduped := out[:0]
+		for i, row := range out {
+			src := kept[rowOrder[i]]
+			keyBuf = keyBuf[:0]
+			nullKey := false
+			for _, k := range srt.Dedup.Keys {
+				v := refValue(k, src)
+				if v.IsNull() {
+					nullKey = true
+
+					break
+				}
+				keyBuf = exec.AppendKey(keyBuf, v)
+			}
+			if nullKey {
+				if srt.Dedup.KeepNull {
+					deduped = append(deduped, row)
+				}
+
+				continue
+			}
+			ks := string(keyBuf)
+			if seen[ks] < srt.Dedup.Count {
+				seen[ks]++
+				deduped = append(deduped, row)
+			}
+		}
+		out = deduped
 	}
 	if srt.Limit > 0 && len(out) > srt.Limit {
 		out = out[:srt.Limit]
