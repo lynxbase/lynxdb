@@ -176,7 +176,7 @@ func (b *builder) dedup(x *ir.Dedup) (pipeline.Iterator, error) {
 			return nil, err
 		}
 	}
-	return newDedupIterator(child, keys, x.Count, x.KeepNull, x.Consecutive, b.batchSize()), nil
+	return newDedupIterator(child, keys, x.Count, x.Nulls, x.Consecutive, b.batchSize()), nil
 }
 
 func (b *builder) join(x *ir.Join) (pipeline.Iterator, error) {
