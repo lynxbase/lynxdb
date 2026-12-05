@@ -98,6 +98,21 @@ func TestStringsPastFourGiB(t *testing.T) {
 		}
 		check(t, c, want)
 	})
+	t.Run("appended after a truncation", func(t *testing.T) {
+		c, want := first(four - 40)
+		for i := 1; i <= 3; i++ {
+			c.appendValue(text(vec.KindString, i, 16))
+		}
+		// The row that passed 4 GiB goes, and the rows after it pass again.
+		c.truncate(2)
+		want = append(want, text(vec.KindString, 1, 16))
+		for i := 4; i <= 5; i++ {
+			v := text(vec.KindString, i, 16)
+			c.appendValue(v)
+			want = append(want, v)
+		}
+		check(t, c, want)
+	})
 	t.Run("merged", func(t *testing.T) {
 		c, want := first(four - 40)
 		// The rows of the first sink end 24 and 8 bytes before 4 GiB and 8
