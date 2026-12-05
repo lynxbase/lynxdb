@@ -29,9 +29,12 @@ func (c *mergeCursor) openLazy(j int) (bool, error) {
 		return false, nil
 	}
 	chunk := c.blk.data[ref.off : ref.off+ref.length]
-	body, _, rawLen, stride, ok := packedBody(chunk, ref.flags&flagSparse != 0)
+	body, _, rawLen, stride, ok := packedBody(chunk, ref.hasInlinePresence())
 	if !ok {
 		return false, nil
+	}
+	if !c.blk.checked(ref, chunk) {
+		return false, ErrCorrupt
 	}
 	col := c.cols[j]
 	col.release()

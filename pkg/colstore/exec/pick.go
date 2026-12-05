@@ -18,6 +18,13 @@ type placed struct {
 	row int32
 }
 
+// heldField records a block column that at least one picked row holds and
+// its assigned output field id.
+type heldField struct {
+	ref   int32
+	field int32
+}
+
 // resolver is what one goroutine keeps while it reads located rows.
 type resolver struct {
 	b   part.Block
@@ -29,10 +36,11 @@ type resolver struct {
 	// cells and spans are what the resolver read of whole rows.
 	cells []cell
 	spans []fieldSpan
-	// rows holds the rows of the picks of one block, and wants its fields
-	// for Block.Ahead.
+	// rows holds the rows of the picks of one block, wants its fields for
+	// Block.Ahead, and held the fields present in the picked rows.
 	rows  []uint32
 	wants []part.Want
+	held  []heldField
 }
 
 func (r *resolver) resetBytes() {

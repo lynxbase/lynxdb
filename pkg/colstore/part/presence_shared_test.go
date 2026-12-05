@@ -78,15 +78,26 @@ func presenceBytes(u *Usage) int64 {
 	return n
 }
 
-// referringBlocks returns the blocks of u in which the column at path of
+// referringBlocks returns the blocks of p in which the column at path of
 // kind refers to a presence section that it shares with other columns.
-func referringBlocks(u *Usage, path string, kind vec.Kind) int {
-	c := u.Columns[ColumnKey{Path: path, Kind: kind}]
-	if c == nil || c.Sections["presence.reference.stored"] == nil {
+func referringBlocks(t testing.TB, p *Part, path string, kind vec.Kind) int {
+	t.Helper()
+	id, ok := p.PathID(path)
+	if !ok {
 		return 0
 	}
+	var b Block
+	n := 0
+	for i := 0; i < p.NumBlocks(); i++ {
+		if err := p.OpenBlock(i, &b); err != nil {
+			t.Fatal(err)
+		}
+		if ref, ok := b.Column(id, kind); ok && ref.flags&flagSharedPresence != 0 {
+			n++
+		}
+	}
 
-	return c.Sections["presence.reference.stored"].Blocks
+	return n
 }
 
 // TestColumnsInTheSameRowsShareOnePresence requires the sparse columns of a
@@ -116,14 +127,14 @@ func TestColumnsInTheSameRowsShareOnePresence(t *testing.T) {
 		{"e", vec.KindString, 2}, {"f", vec.KindInt, 2},
 		{"g", vec.KindString, 1}, {"d", vec.KindString, 0},
 	} {
-		if n := referringBlocks(u, c.path, c.kind); n != c.blocks {
+		if n := referringBlocks(t, p, c.path, c.kind); n != c.blocks {
 			t.Errorf("%s shares its presence in %d blocks, want %d", c.path, n, c.blocks)
 		}
 	}
-	// Each column more that holds values in the rows of a takes a reference
-	// and nothing else.
+	// Each column more that holds values in the rows of a takes only a
+	// directory reference and no inline presence bytes.
 	wide := presenceUsage(t, buildPart(t, presenceDocs(16), presenceBlockRows, Options{}))
-	if more := presenceBytes(wide) - presenceBytes(u); more > 16*2*12 {
+	if more := presenceBytes(wide) - presenceBytes(u); more != 0 {
 		t.Errorf("16 more columns in the rows of a take %d bytes of presence more", more)
 	}
 
@@ -272,9 +283,9 @@ func TestMergesKeepSharedPresence(t *testing.T) {
 	}
 	for name, p := range map[string]*Part{"copied": copied, "encoded again": again} {
 		sameRows(t, p, want)
-		u := presenceUsage(t, p)
+		_ = presenceUsage(t, p)
 		for _, path := range []string{"x", "y"} {
-			if n := referringBlocks(u, path, vec.KindString); n != p.NumBlocks() {
+			if n := referringBlocks(t, p, path, vec.KindString); n != p.NumBlocks() {
 				t.Errorf("%s: %s shares its presence in %d of %d blocks", name, path, n, p.NumBlocks())
 			}
 		}
@@ -323,8 +334,8 @@ func TestCopiesThatRecodeAColumnKeepSharedPresence(t *testing.T) {
 		t.Fatalf("the merged part stores the second account as codes in %d blocks and otherwise in %d", shared, own)
 	}
 	holdRows(t, []*Part{merged}, docs...)
-	u := presenceUsage(t, merged)
-	if n := referringBlocks(u, "along", vec.KindInt); n != merged.NumBlocks() {
+	_ = presenceUsage(t, merged)
+	if n := referringBlocks(t, merged, "along", vec.KindInt); n != merged.NumBlocks() {
 		t.Fatalf("along shares its presence in %d of %d blocks", n, merged.NumBlocks())
 	}
 	again := mergeKeyRange(t, []*Part{merged}, opts, 4096, nil, nil)

@@ -331,6 +331,10 @@ type dirEntry struct {
 	// dictEnd is where the codes begin in the block being built.
 	head, headCRC uint32
 	dictEnd       int
+	// presenceOff, presence and presenceCRC locate and check the presence
+	// section of a sparse column: at off for inline presence, or ahead of
+	// the block's chunks when flagSharedPresence is set.
+	presenceOff, presence, presenceCRC uint32
 	// front and frontCRC are, for a column whose text is paged, the bytes of
 	// its chunk before the pages and their checksum, which reads of some of
 	// the pages, or of the codes alone, check in place of the whole chunk.
@@ -683,7 +687,7 @@ func (w *Writer) writePages(pages []byte) {
 // another level. A block that stores columns as codes of the dictionaries of
 // src is copied with the codes of w's, when w shares those columns too.
 func (w *Writer) copies(src *Part, i int) bool {
-	return w.opts.Level != LevelCompact && w.opts.Codec == CodecZstd &&
+	return src.presenceStats && w.opts.Level != LevelCompact && w.opts.Codec == CodecZstd &&
 		(w.opts.NoTokenFilter || len(src.groups) > 0) && (w.opts.Stored == nil || w.opts.Stored(src)) &&
 		((w.planned == 0 && src.dicts == nil) || w.sharesAlike(src, i))
 }
@@ -891,11 +895,12 @@ func (w *Writer) encodeColumn(c *shred.Column, rows int, shared int32) {
 	if c.Count != rows {
 		ent.flags |= flagSparse
 		if g := w.sharedPresence(shared); g != nil {
-			w.e.tmp = binary.AppendUvarint(w.e.tmp[:0], uint64(g.at))
-			w.e.tmp = binary.LittleEndian.AppendUint32(w.e.tmp, g.crc)
-			w.block = w.blobs.appendBlob(append(w.block, presenceShared), w.e.tmp, &w.e.zbuf)
+			ent.flags |= flagSharedPresence
+			ent.presenceOff, ent.presence, ent.presenceCRC = g.at, g.size, g.crc
 		} else {
 			w.appendPresence(c, rows)
+			ent.presence = uint32(len(w.block) - start)
+			ent.presenceCRC = crc32.Checksum(w.block[start:], castagnoli)
 		}
 	}
 	w.pathSum(ent.pathID).values += uint64(c.Count)
@@ -994,11 +999,11 @@ type presenceKey struct {
 // at in the block when they share it, with checksum crc, and next is the
 // group of the same key after this one, or -1.
 type presenceGroup struct {
-	col     *shred.Column
-	n       int
-	at, crc uint32
-	shared  bool
-	next    int32
+	col           *shred.Column
+	n             int
+	at, size, crc uint32
+	shared        bool
+	next          int32
 }
 
 // sharePresence groups the sparse columns of cols that hold values in the
@@ -1038,15 +1043,17 @@ func (w *Writer) sharePresence(cols []*shred.Column, rows int) {
 		}
 		at := len(w.block)
 		w.appendPresence(g.col, rows)
-		// A column that shares the section holds its mode, a blob head, the
-		// offset and the checksum.
-		size, ref := len(w.block)-at, 2+uvarintLen(uint64(at))+4
+		// A column that shares the section records its block offset, length
+		// and checksum in its directory statistics instead of repeating the
+		// section inline.
+		size := len(w.block) - at
+		ref := uvarintLen(uint64(at)) + uvarintLen(uint64(size)) + 4
 		if size+g.n*ref >= g.n*size {
 			w.block = w.block[:at]
 
 			continue
 		}
-		g.at, g.crc, g.shared = uint32(at), crc32.Checksum(w.block[at:], castagnoli), true
+		g.at, g.size, g.crc, g.shared = uint32(at), uint32(size), crc32.Checksum(w.block[at:], castagnoli), true
 	}
 	w.presenceGroups = groups
 }
@@ -1716,6 +1723,17 @@ func (w *Writer) appendDirectory() {
 		case vec.KindFloat:
 			w.stats = binary.LittleEndian.AppendUint64(w.stats, math.Float64bits(e.minF))
 			w.stats = binary.LittleEndian.AppendUint64(w.stats, math.Float64bits(e.maxF))
+		}
+		if e.flags&flagSparse != 0 {
+			switch {
+			case e.flags&flagSharedPresence != 0:
+				w.stats = binary.AppendUvarint(w.stats, uint64(e.presenceOff))
+				w.stats = binary.AppendUvarint(w.stats, uint64(e.presence))
+				w.stats = binary.LittleEndian.AppendUint32(w.stats, e.presenceCRC)
+			case e.enc != encNone && e.enc != encConst:
+				w.stats = binary.AppendUvarint(w.stats, uint64(e.presence))
+				w.stats = binary.LittleEndian.AppendUint32(w.stats, e.presenceCRC)
+			}
 		}
 		if e.enc == encDict {
 			w.stats = binary.AppendUvarint(w.stats, uint64(e.head))

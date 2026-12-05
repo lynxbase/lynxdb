@@ -37,7 +37,7 @@ func (b *Block) DecodeShared(ref *ColumnRef, dst *vec.Column, codes []uint32) ([
 	dst.Kind, dst.Rows, dst.Layout, dst.Valid = ref.Kind, b.Rows, vec.Flat, nil
 	if ref.flags&flagSparse != 0 {
 		var err error
-		if chunk, err = b.readPresence(chunk, ref.Count, dst); err != nil {
+		if chunk, err = b.readColPresence(ref, chunk, ref.Count, dst); err != nil {
 			return codes, err
 		}
 	}
@@ -154,7 +154,7 @@ func (b *Block) pickedCodes(ref *ColumnRef, d *Dictionary, rows []uint32, dst *v
 	}
 	dst.Kind, dst.Rows, dst.Layout, dst.Valid = ref.Kind, b.Rows, vec.Flat, nil
 	if ref.flags&flagSparse != 0 {
-		if chunk, err = b.readPresence(chunk, ref.Count, dst); err != nil {
+		if chunk, err = b.readColPresence(ref, chunk, ref.Count, dst); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -251,6 +251,22 @@ func (b *Block) AheadRows(ref *ColumnRef, rows []uint32) error {
 	if d.readAhead == nil || d.asked.Load() {
 		return nil
 	}
+	if ref.flags&flagSparse != 0 {
+		if err := b.DecodePresence(ref, &b.present); err != nil {
+			return err
+		}
+		held := false
+		for _, row := range rows {
+			if int(row) < b.Rows && b.present.IsValid(int(row)) {
+				held = true
+
+				break
+			}
+		}
+		if !held {
+			return nil
+		}
+	}
 	_, codes, err := b.pickedCodes(ref, d, rows, &b.present)
 	if err != nil {
 		return err
@@ -276,7 +292,7 @@ func (b *Block) DecodeRows(ref *ColumnRef, rows []uint32, dst *vec.Column) error
 				return err
 			}
 		case encFlat:
-			body, _, rawLen, _, ok := packedBody(b.data[ref.off:ref.off+ref.length], ref.flags&flagSparse != 0)
+			body, _, rawLen, _, ok := packedBody(b.data[ref.off:ref.off+ref.length], ref.hasInlinePresence())
 			if ok {
 				return b.decodePackedRows(ref, rows, dst, body, rawLen, ref.Count, nil)
 			}
