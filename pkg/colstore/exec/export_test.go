@@ -1,11 +1,19 @@
 package exec
 
 import (
+	"context"
+
 	"github.com/lynxbase/lynxdb/pkg/colstore"
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
 	"github.com/lynxbase/lynxdb/pkg/mem"
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
+
+// RunNoRowTop runs plan over snap with the dynamic numeric top-N bound disabled,
+// for differential testing against Run.
+func RunNoRowTop(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options) (*Result, error) {
+	return run(ctx, snap, plan, opts, false)
+}
 
 // Pushdown exposes the scan options derived from a filter.
 var Pushdown = pushdown

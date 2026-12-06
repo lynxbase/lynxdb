@@ -9,12 +9,14 @@ import (
 // rowScratch is the memory a worker keeps between queries for plans that
 // return rows.
 type rowScratch struct {
-	batch []colVec
-	cols  [kindSlots + 1]*vec.Column
+	batch   []colVec
+	topIdx  []uint32
+	topMask []uint8
+	cols    [kindSlots + 1]*vec.Column
 }
 
 func (s *rowScratch) held() int {
-	n := 0
+	n := 4*used(s.topIdx) + used(s.topMask)
 	for i := range s.batch {
 		n += s.batch[i].held()
 	}
@@ -54,7 +56,14 @@ func (w *worker) project(n int, idx []uint32) error {
 			}
 		}
 	}
-	w.sink.add(s.batch)
+	publishRowTop := w.x.rowTop != nil
+	if publishRowTop && w.leadNonConstString() {
+		if w.x.rowTop.snap.Load() == nil {
+			w.x.rowTop.unbounded.Store(true)
+		}
+		publishRowTop = false
+	}
+	w.sink.addBatch(s.batch, publishRowTop)
 
 	return nil
 }

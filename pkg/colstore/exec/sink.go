@@ -59,6 +59,10 @@ func (s *sink) held() int {
 
 // add takes the rows of batch, one colVec per output column.
 func (s *sink) add(batch []colVec) {
+	s.addBatch(batch, false)
+}
+
+func (s *sink) addBatch(batch []colVec, publishRowTop bool) {
 	n := batch[0].len()
 	switch {
 	case s.raw:
@@ -69,7 +73,7 @@ func (s *sink) add(batch []colVec) {
 		if s.first != nil {
 			s.first.offer(&batch[s.q.timeCol], n)
 		}
-		s.top.offer(batch, n)
+		s.top.offer(batch, n, publishRowTop)
 	case s.q.limit > 0 && s.cols[0].len()+n > s.q.limit:
 		take := s.q.limit - s.cols[0].len()
 		for c := range batch {
@@ -311,6 +315,13 @@ type topK struct {
 	// bound, when set, is the value of the first sort column that no row
 	// kept lies beyond, which the rows of other goroutines give as well.
 	bound *atomic.Int64
+	// rowTop, when set, shares the K-th best numeric lead value across workers.
+	rowTop *rowTopState
+	// gen and slotGen tag heap slots accepted during the current offer call so
+	// rowTop is updated only from rows that moved the local heap.
+	gen     uint64
+	slotGen []uint64
+	pending []topBoundEntry
 }
 
 func (t *topK) compare(a, b []Value) int {
@@ -334,17 +345,60 @@ func (t *topK) before(batch []colVec, i int, row []Value) bool {
 	return false
 }
 
-func (t *topK) offer(batch []colVec, n int) {
+func (t *topK) offer(batch []colVec, n int, publishRowTop bool) {
 	first := t.order[0]
 	lead := &batch[first.col]
 	bounded, worst := t.bound != nil && lead.kind == vec.KindInt, int64(0)
 	if bounded {
 		worst = t.bound.Load()
 	}
+	var snap *topBoundSnap
+	var exactTie bool
+	var places []int64
+	var snapInt bool
+	var snapWorstInt int64
+	if t.rowTop != nil && publishRowTop {
+		snap = t.rowTop.snap.Load()
+		if t.rowTop.plan.placeCol >= 0 {
+			exactTie = true
+			places = batch[t.rowTop.plan.placeCol].ints
+		}
+		if snap != nil && lead.kind == vec.KindInt && snap.worst.Kind == vec.KindInt {
+			snapInt = true
+			snapWorstInt = snap.worst.Int
+		}
+	}
+	const maxPending = 256
+	changed, overflow := false, false
+	var batchGen uint64
+	if publishRowTop && t.rowTop != nil {
+		t.gen++
+		batchGen = t.gen
+		t.pending = t.pending[:0]
+	}
 	for i := 0; i < n; i++ {
 		if bounded {
 			if v := lead.ints[i]; v != worst && (v > worst) != first.desc {
 				continue
+			}
+		}
+		if snap != nil {
+			if snapInt {
+				if v := lead.ints[i]; v != snapWorstInt {
+					if (v > snapWorstInt) != first.desc {
+						continue
+					}
+				} else if exactTie && places[i] >= snap.worstPlace {
+					continue
+				}
+			} else {
+				pl := int64(0)
+				if exactTie {
+					pl = places[i]
+				}
+				if !beatsTopSnap(lead.value(i), pl, snap, first, exactTie) {
+					continue
+				}
 			}
 		}
 		if len(t.rows) < t.k {
@@ -353,6 +407,28 @@ func (t *topK) offer(batch []colVec, n int) {
 				copyValue(&row[c], batch[c].value(i))
 			}
 			t.rows = append(t.rows, row)
+			if len(t.slotGen) > 0 || (publishRowTop && t.rowTop != nil) {
+				for len(t.slotGen) < len(t.rows)-1 {
+					t.slotGen = append(t.slotGen, 0)
+				}
+				if publishRowTop && t.rowTop != nil {
+					t.slotGen = append(t.slotGen, batchGen)
+					changed = true
+					if !overflow {
+						if len(t.pending) < maxPending {
+							pl := int64(0)
+							if exactTie {
+								pl = places[i]
+							}
+							t.pending = append(t.pending, topBoundEntry{val: lead.value(i), place: pl})
+						} else {
+							overflow = true
+						}
+					}
+				} else {
+					t.slotGen = append(t.slotGen, 0)
+				}
+			}
 			t.up(len(t.rows) - 1)
 
 			continue
@@ -370,7 +446,36 @@ func (t *topK) offer(batch []colVec, n int) {
 		for c := range batch {
 			copyValue(&root[c], batch[c].value(i))
 		}
+		if publishRowTop && t.rowTop != nil {
+			if len(t.slotGen) < len(t.rows) {
+				t.slotGen = make([]uint64, len(t.rows))
+			}
+			t.slotGen[0] = batchGen
+			changed = true
+			if !overflow {
+				if len(t.pending) < maxPending {
+					pl := int64(0)
+					if exactTie {
+						pl = places[i]
+					}
+					t.pending = append(t.pending, topBoundEntry{val: lead.value(i), place: pl})
+				} else {
+					overflow = true
+				}
+			}
+		} else if len(t.slotGen) > 0 {
+			t.slotGen[0] = 0
+		}
 		t.down(0)
+	}
+	if changed && publishRowTop && t.rowTop != nil {
+		if !overflow {
+			t.rowTop.publishEntries(t.pending)
+		} else {
+			t.rowTop.publishFromHeap(t.rows, t.slotGen, batchGen)
+		}
+		clear(t.pending)
+		t.pending = t.pending[:0]
 	}
 }
 
@@ -408,6 +513,9 @@ func (t *topK) up(i int) {
 			return
 		}
 		t.rows[i], t.rows[parent] = t.rows[parent], t.rows[i]
+		if len(t.slotGen) > 0 {
+			t.slotGen[i], t.slotGen[parent] = t.slotGen[parent], t.slotGen[i]
+		}
 		i = parent
 	}
 }
@@ -425,6 +533,9 @@ func (t *topK) down(i int) {
 			return
 		}
 		t.rows[i], t.rows[child] = t.rows[child], t.rows[i]
+		if len(t.slotGen) > 0 {
+			t.slotGen[i], t.slotGen[child] = t.slotGen[child], t.slotGen[i]
+		}
 		i = child
 	}
 }

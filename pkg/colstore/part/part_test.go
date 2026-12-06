@@ -902,3 +902,63 @@ func TestObjectPathsReturnsMemberIDsInOrder(t *testing.T) {
 		}
 	}
 }
+
+func TestFloatColumnRefNoNaN(t *testing.T) {
+	cases := []struct {
+		name      string
+		vals      []float64
+		wantNoNaN bool
+		wantAll   bool // min > max (all NaN)
+	}{
+		{"finite", []float64{-1.5, 0.0, 2.5}, true, false},
+		{"neg_and_pos_zero", []float64{math.Copysign(0, -1), 0.0}, true, false},
+		{"infinities", []float64{math.Inf(-1), math.Inf(1)}, true, false},
+		{"const_finite", []float64{3.25, 3.25}, true, false},
+		{"const_inf", []float64{math.Inf(1), math.Inf(1)}, true, false},
+		{"mixed_nan", []float64{1.0, math.NaN(), 2.0}, false, false},
+		{"const_nan", []float64{math.NaN(), math.NaN()}, false, true},
+		{"distinct_nan", []float64{math.Float64frombits(0x7ff8000000000001), math.Float64frombits(0x7ff8000000000002)}, false, true},
+	}
+
+	var buf bytes.Buffer
+	w := NewWriter(&buf, Options{})
+	for _, tc := range cases {
+		batch := shred.NewBatch(shred.Options{})
+		times := make([]int64, len(tc.vals))
+		for i, v := range tc.vals {
+			batch.Col("f", vec.KindFloat).AppendFloat(i, v)
+			times[i] = int64(i + 1)
+		}
+		batch.AppendRows(times, 0)
+		if err := w.WriteBatch(batch); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	p, err := Open(buf.Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, ok := p.PathID("f")
+	if !ok {
+		t.Fatal("missing path f")
+	}
+	var b Block
+	for i, tc := range cases {
+		if err := p.OpenBlock(i, &b); err != nil {
+			t.Fatal(err)
+		}
+		ref, ok := b.Column(id, vec.KindFloat)
+		if !ok {
+			t.Fatalf("%s: missing float column", tc.name)
+		}
+		if got := ref.NoNaN(); got != tc.wantNoNaN {
+			t.Errorf("%s: NoNaN()=%v, want %v (min=%g max=%g const=%v)", tc.name, got, tc.wantNoNaN, ref.MinFloat, ref.MaxFloat, ref.Const())
+		}
+		if got := ref.MinFloat > ref.MaxFloat; got != tc.wantAll {
+			t.Errorf("%s: MinFloat>MaxFloat=%v, want %v (min=%g max=%g)", tc.name, got, tc.wantAll, ref.MinFloat, ref.MaxFloat)
+		}
+	}
+}

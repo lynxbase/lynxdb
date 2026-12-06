@@ -64,6 +64,9 @@ type ScanOptions struct {
 	// for a caller that expects to end the scan after few blocks by an
 	// error from its function.
 	Ramp bool
+	// NewestFirst scans blocks from latest to earliest MaxTime when Bound is
+	// unset, so monotonic descending top-N bounds converge on the first block.
+	NewestFirst bool
 	// Kept, when set, tells a scan that starts with few blocks how many
 	// rows its caller has and how many it wants; the scan then takes as
 	// many blocks next as the rows so far say are needed. It is asked while
@@ -650,6 +653,18 @@ func (s *Snapshot) scanParts(ctx context.Context, parts []*Handle, opts ScanOpti
 				r.units = append(r.units, units[i])
 			}
 		}
+	}
+	if opts.NewestFirst && opts.Bound == nil && len(units) > 1 {
+		slices.SortFunc(units, func(a, b scanUnit) int {
+			if c := cmp.Compare(b.last, a.last); c != 0 {
+				return c
+			}
+			if c := cmp.Compare(b.part, a.part); c != 0 {
+				return c
+			}
+
+			return cmp.Compare(b.block, a.block)
+		})
 	}
 	one := func(worker int, b *part.Block, i int) bool { return r.one(worker, b, i, &units[i]) }
 	switch n := len(units); {
