@@ -7,10 +7,14 @@ description: Send OpenTelemetry Collector logs to LynxDB using OTLP HTTP or OTLP
 
 ## If you already run the Collector
 
-Point the OTLP/HTTP exporter at LynxDB. The server's OTLP/HTTP receiver
-listens on `localhost:4318` by default; to take OTLP from other hosts, start
-the server with `--otlp-http-listen 0.0.0.0:4318` (or set
-`ingest.otlp.http_listen`).
+Both OTLP receivers are off by default. Start the server with an OTLP/HTTP
+listen address (or set `ingest.otlp.http_listen`):
+
+```bash
+lynxdb server --otlp-http-listen 0.0.0.0:4318
+```
+
+Then point the OTLP/HTTP exporter at LynxDB:
 
 ```diff
  exporters:
@@ -19,8 +23,8 @@ the server with `--otlp-http-listen 0.0.0.0:4318` (or set
 +    endpoint: "http://lynxdb:4318"
 ```
 
-The OTLP/gRPC receiver is off by default. Start the server with an address
-for it, then use the `otlp` exporter:
+For OTLP/gRPC, start the server with an address for it and use the `otlp`
+exporter:
 
 ```bash
 lynxdb server --otlp-grpc-listen 0.0.0.0:4317

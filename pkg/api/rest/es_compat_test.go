@@ -1299,8 +1299,6 @@ func TestESStub_IndexTemplatePut(t *testing.T) {
 
 func TestESBulk_DisabledByReload_Returns503(t *testing.T) {
 	runtimeCfg := config.DefaultConfig()
-	runtimeCfg.Ingest.OTLP.HTTPListen = ""
-	runtimeCfg.Ingest.OTLP.GRPCListen = ""
 	srv, cleanup := startTestServerWithConfig(t, Config{
 		RuntimeConfig: runtimeCfg,
 		Ingest:        runtimeCfg.Ingest,

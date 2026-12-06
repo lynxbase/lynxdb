@@ -13,7 +13,7 @@ LynxDB accepts logs over three shipper protocols, so existing Filebeat, Logstash
 |---|---|---|
 | Elasticsearch bulk | `http://lynxdb:3100` | Filebeat, Logstash, Vector, Fluent Bit, Fluentd |
 | Splunk HEC | `http://lynxdb:3100/services/collector` | Splunk forwarders, HEC clients |
-| OTLP/HTTP | `http://lynxdb:4318/v1/logs` | OpenTelemetry Collector and SDKs |
+| OTLP/HTTP | `http://lynxdb:4318/v1/logs` (when `ingest.otlp.http_listen` is set) | OpenTelemetry Collector and SDKs |
 
 These are ingest protocols only. Read the data back with [PPL](../ppl/overview.md) through the [Query API](./query.md):
 
@@ -207,7 +207,7 @@ Events are written in batches of `ingest.max_batch_size`. A line longer than `in
 
 ### OTLP listener
 
-The OTLP/HTTP listener runs on its own port, `ingest.otlp.http_listen` (default `localhost:4318`; empty turns it off). With authentication on, it needs `Authorization: Bearer <key>` with a key that has the `ingest` scope; without a valid key it answers `401`, and with a key that lacks the scope `403`.
+The OTLP/HTTP listener runs on its own port when `ingest.otlp.http_listen` is set (empty by default). With authentication on, it needs `Authorization: Bearer <key>` with a key that has the `ingest` scope; without a valid key it answers `401`, and with a key that lacks the scope `403`.
 
 | Route | Behavior |
 |---|---|
@@ -248,6 +248,8 @@ Records go to the `main` index as one flat JSON object each:
 | Log record attributes | Fields of the same name, as text |
 
 A JSON body follows the OTLP/JSON encoding: field names in lowerCamelCase, trace and span IDs in hex, 64-bit integers as decimal strings, and enums as integers. Fields the protocol version does not know are ignored; an ID that is not hex answers `400`.
+
+With `--otlp-http-listen localhost:4318`:
 
 ```bash
 curl -s -X POST localhost:4318/v1/logs \

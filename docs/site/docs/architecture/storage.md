@@ -201,7 +201,7 @@ To query a buffered event before its first scheduled flush, run a test server wi
 data_dir=$(mktemp -d)
 printf '%s\n' "$data_dir"
 LYNXDB_STORAGE_FLUSH_INTERVAL=1h \
-  lynxdb server --data-dir "$data_dir" --addr 127.0.0.1:3101 --otlp-http-listen ''
+  lynxdb server --data-dir "$data_dir" --addr 127.0.0.1:3101
 ```
 
 From another terminal, ingest one row and query it:

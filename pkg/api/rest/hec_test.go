@@ -14,10 +14,7 @@ import (
 func startHECTestServer(t *testing.T) (*Server, func()) {
 	t.Helper()
 
-	ingestCfg := config.DefaultConfig().Ingest
-	ingestCfg.OTLP.HTTPListen = ""
-	ingestCfg.OTLP.GRPCListen = ""
-	return startTestServerWithConfig(t, Config{Ingest: ingestCfg})
+	return startTestServerWithConfig(t, Config{Ingest: config.DefaultConfig().Ingest})
 }
 
 // storedRows returns the rows the indexes hold now, without a Sync.

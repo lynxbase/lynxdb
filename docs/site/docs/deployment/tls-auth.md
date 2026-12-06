@@ -168,10 +168,6 @@ tls:
 
 auth:
   enabled: true
-
-ingest:
-  otlp:
-    http_listen: ""
 ```
 
 ```bash
