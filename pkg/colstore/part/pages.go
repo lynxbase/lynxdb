@@ -450,6 +450,52 @@ func (b *Block) TextOf(ref *ColumnRef, ids []uint32, dst *vec.Column) (read, pag
 	return read, len(t.values), nil
 }
 
+// decodePagedRows decodes only the pages of a paged flat string column that
+// hold rows, laying the strings out at their original row positions in dst.
+func (b *Block) decodePagedRows(ref *ColumnRef, rows []uint32, dst *vec.Column) error {
+	if err := b.DecodePresence(ref, dst); err != nil {
+		return err
+	}
+	b.pos = append(b.pos[:0], rows...)
+	slices.Sort(b.pos)
+	b.pos = slices.Compact(b.pos)
+	n := 0
+	for _, row := range b.pos {
+		if int(row) < b.Rows && dst.IsValid(int(row)) {
+			b.pos[n] = row
+			n++
+		}
+	}
+	b.pos = b.pos[:n]
+	dst.Codes8, dst.Codes16 = dst.Codes8[:0], dst.Codes16[:0]
+	dst.Offsets = grow(dst.Offsets, b.Rows+1)
+	if len(b.pos) == 0 {
+		dst.Data = dst.Data[:0]
+		clear(dst.Offsets)
+
+		return nil
+	}
+	if _, _, err := b.TextOf(ref, b.pos, &b.present); err != nil {
+		return err
+	}
+	src := &b.present
+	data := dst.Data[:0]
+	at := 0
+	for k, row := range b.pos {
+		r := int(row)
+		for ; at <= r; at++ {
+			dst.Offsets[at] = uint32(len(data))
+		}
+		data = append(data, src.Data[src.Offsets[k]:src.Offsets[k+1]]...)
+	}
+	for ; at <= b.Rows; at++ {
+		dst.Offsets[at] = uint32(len(data))
+	}
+	dst.Data = data
+
+	return nil
+}
+
 // bitsBetween returns the set bits of b from lo up to hi.
 func bitsBetween(b vec.Bitmap, lo, hi int) int {
 	n := 0
