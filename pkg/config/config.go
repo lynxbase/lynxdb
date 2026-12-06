@@ -91,6 +91,10 @@ type QueryConfig struct {
 	// Requests exceeding this limit are rejected with HTTP 400.
 	// Default: 1048576 (1MB). Set to 0 to disable the limit.
 	MaxQueryLength int `yaml:"max_query_length" json:"max_query_length"`
+
+	// MaxMemory caps the memory a single query (including subqueries and
+	// retained job results) may hold. Set to 0 to disable the limit.
+	MaxMemory ByteSize `yaml:"max_memory" json:"max_memory"`
 }
 
 // IngestConfig holds ingestion parameters.
@@ -190,6 +194,7 @@ func DefaultConfig() *Config {
 			DefaultResultLimit: 1000,
 			MaxResultLimit:     50000,
 			MaxQueryLength:     1 << 20, // 1 MB
+			MaxMemory:          32 * GB,
 		},
 
 		Ingest: IngestConfig{

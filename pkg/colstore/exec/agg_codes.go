@@ -130,7 +130,8 @@ type codeTable struct {
 }
 
 type codeRange struct {
-	mu sync.Mutex
+	mu   sync.Mutex
+	acct mem.Account
 	codeTable
 	// The padding keeps the ranges that two workers hold out of each
 	// other's cache lines.
@@ -160,6 +161,7 @@ type codedBits struct {
 // workers share for a group; a group has bits once a row of it was merged.
 type bitRange struct {
 	mu   sync.Mutex
+	acct mem.Account
 	maps [][]uint64
 	_    [64]byte
 }
@@ -168,12 +170,13 @@ type bitRange struct {
 // turned into strings: the groups of range r of its codes, or the bits that
 // the groups of a distinct count have for range r.
 type handover struct {
-	groups *codedGroups
-	table  codeTable
-	r      int
-	bits   *codedBits
-	maps   [][]uint64
-	bytes  int64
+	groups  *codedGroups
+	table   codeTable
+	r       int
+	bits    *codedBits
+	maps    [][]uint64
+	bytes   int64
+	charged int64
 }
 
 // codedWorker is what one worker aggregates by the codes of the part it
@@ -385,7 +388,7 @@ func (c *codedWorker) groupsFor(d *part.Dictionary, key int) *codedGroups {
 		a := c.a
 		cp.mu.Lock()
 		if cp.groups == nil {
-			cp.groups = newCodedGroups(d, a.plan, key, len(a.w.x.workers))
+			cp.groups = newCodedGroups(d, a.plan, key, len(a.w.x.workers), a.w.x.budget, a.w.x.op)
 		}
 		c.groups = cp.groups
 		cp.mu.Unlock()
@@ -416,13 +419,16 @@ func (c *codedWorker) groupsFor(d *part.Dictionary, key int) *codedGroups {
 	return c.groups
 }
 
-func newCodedGroups(d *part.Dictionary, plan *aggPlan, key, workers int) *codedGroups {
+func newCodedGroups(d *part.Dictionary, plan *aggPlan, key, workers int, budget *mem.Budget, op string) *codedGroups {
 	// The codes and the one that stands for no value take width bits.
 	width := bits.Len32(uint32(d.Len()))
 	ranges := min(max(width-rangeBits, bits.Len(uint(4*workers-1))), maxRangeBits, width)
 	cg := &codedGroups{
 		dict: d, plan: plan, key: key, last: key == len(plan.keys)-1, single: len(plan.keys) == 1,
 		shift: uint(width - ranges), spread: uint(maxRangeBits - ranges), ranges: make([]codeRange, 1<<ranges),
+	}
+	for i := range cg.ranges {
+		cg.ranges[i].acct = mem.NewAccount(budget, op)
 	}
 	cg.limit = max(minRangeGroups, stageBudget/4/len(cg.ranges)/(16+8*len(plan.words)))
 	share := stageBudget / workers / logShare
@@ -525,6 +531,7 @@ func (cg *codedGroups) merge(t *codeTable, r int, chunk []byte) {
 		}
 		g, fresh := t.group(key)
 		switch {
+		case stride == 0:
 		case fresh:
 			t.words = wordPool.Grow(t.words, stride)
 			for i := 0; i < stride; i++ {
@@ -536,7 +543,7 @@ func (cg *codedGroups) merge(t *codeTable, r int, chunk []byte) {
 			plan.mergeRecord(t.words[g*stride:(g+1)*stride], state)
 		}
 	}
-	if cg.single && !t.dense && t.n*denseFill >= 1<<cg.shift {
+	if cg.single && !t.dense && stride > 0 && t.n*denseFill >= 1<<cg.shift {
 		cg.fill(t, base)
 	}
 }
@@ -575,13 +582,17 @@ func (c *codedWorker) drain() {
 	}
 	c.logged = 0
 	a.drain(log, func(p int) *sync.Mutex { return &cg.ranges[p>>cg.spread].mu }, func(p int) {
+		if a.w.x.budget.Err() != nil {
+			return
+		}
 		r := p >> cg.spread
 		cr := &cg.ranges[r]
-		if cg.single && !cr.dense && cr.n == 0 && log.Len(p) >= 1<<cg.shift {
+		if cg.single && !cr.dense && len(cg.plan.words) > 0 && cr.n == 0 && log.Len(p) >= 1<<cg.shift {
 			// As many groups as the range has codes: most codes have one.
 			cg.fill(&cr.codeTable, uint32(r)<<cg.shift)
 		}
 		log.Drain(p, func(chunk []byte) { cg.merge(&cr.codeTable, r, chunk) })
+		_ = cr.acct.Set(cr.bytes())
 		cg.handOn(a.w.x, r)
 	})
 }
@@ -590,7 +601,13 @@ func (c *codedWorker) drain() {
 // turned into strings once they reach the limit.
 func (cg *codedGroups) handOn(x *execution, r int) {
 	if cr := &cg.ranges[r]; !cr.dense && cr.n >= cg.limit {
-		x.push(handover{groups: cg, table: cr.codeTable, r: r, bytes: cr.bytes()})
+		bytes := cr.bytes()
+		cr.acct.ReleaseAll()
+		var charged int64
+		if x.budget != nil && x.budget.Reserve(bytes, x.op) == nil {
+			charged = bytes
+		}
+		x.push(handover{groups: cg, table: cr.codeTable, r: r, bytes: bytes, charged: charged})
 		cr.codeTable = codeTable{}
 	}
 }
@@ -620,8 +637,15 @@ func (c *codedWorker) tally(cg *codedGroups, codes []uint32) {
 func (c *codedWorker) counts(cg *codedGroups) {
 	x := c.a.w.x
 	c.each(len(cg.ranges), func(r int) bool { return len(c.tallies[r]) != 0 }, func(r int) *sync.Mutex { return &cg.ranges[r].mu }, func(r int) {
-		cg.count(&cg.ranges[r].codeTable, r, c.tallies[r])
+		if x.budget.Err() != nil {
+			c.tallies[r] = c.tallies[r][:0]
+
+			return
+		}
+		cr := &cg.ranges[r]
+		cg.count(&cr.codeTable, r, c.tallies[r])
 		c.tallies[r] = c.tallies[r][:0]
+		_ = cr.acct.Set(cr.bytes())
 		cg.handOn(x, r)
 	})
 	c.tallied = 0
@@ -630,6 +654,13 @@ func (c *codedWorker) counts(cg *codedGroups) {
 // count adds a row to the group of each of codes, which are of range r, in
 // the table of the range.
 func (cg *codedGroups) count(t *codeTable, r int, codes []uint32) {
+	if len(cg.plan.words) == 0 {
+		for _, code := range codes {
+			t.group(uint64(code))
+		}
+
+		return
+	}
 	base := uint32(r) << cg.shift
 	if !t.dense && t.n == 0 && len(codes) >= 1<<cg.shift {
 		// As many rows as the range has codes: most codes have one.
@@ -731,12 +762,14 @@ func (a *aggWorker) codedBlock(n int, idx []uint32, domain int) (bool, error) {
 		return true, err
 	}
 	stride := a.stride
-	s.lwords = sized(s.lwords, len(keys)*stride)
-	for g := range keys {
-		copy(s.lwords[g*stride:], a.plan.init)
-	}
-	if err := a.feed(&target{words: s.lwords, gid: gid}, n, idx); err != nil {
-		return true, err
+	if stride > 0 {
+		s.lwords = sized(s.lwords, len(keys)*stride)
+		for g := range keys {
+			copy(s.lwords[g*stride:], a.plan.init)
+		}
+		if err := a.feed(&target{words: s.lwords, gid: gid}, n, idx); err != nil {
+			return true, err
+		}
 	}
 	c.byCode()
 	var other [4]byte
@@ -747,7 +780,11 @@ func (a *aggWorker) codedBlock(n int, idx []uint32, domain int) (bool, error) {
 	for g, key := range keys {
 		code := uint32(key)
 		binary.LittleEndian.PutUint32(other[:], uint32(key>>32))
-		c.log.AddKey(uint64(code>>cg.shift<<cg.spread)<<32|uint64(code), 0, false, held, s.lwords[g*stride:(g+1)*stride], nil)
+		var state []int64
+		if stride > 0 {
+			state = s.lwords[g*stride : (g+1)*stride]
+		}
+		c.log.AddKey(uint64(code>>cg.shift<<cg.spread)<<32|uint64(code), 0, false, held, state, nil)
 	}
 	if c.logged += len(keys); c.logged > cg.held {
 		c.drain()
@@ -843,7 +880,7 @@ func (c *codedWorker) bitsFor(d int, dict *part.Dictionary) *codedBits {
 	}
 	cb := cp.bits[d]
 	if cb == nil {
-		cb = newCodedBits(dict, d, len(c.a.w.x.workers))
+		cb = newCodedBits(dict, d, len(c.a.w.x.workers), c.a.w.x.budget, c.a.w.x.op)
 		cp.bits[d] = cb
 	}
 	cp.mu.Unlock()
@@ -864,11 +901,14 @@ func (c *codedWorker) bitsFor(d int, dict *part.Dictionary) *codedBits {
 	return cb
 }
 
-func newCodedBits(dict *part.Dictionary, d, workers int) *codedBits {
+func newCodedBits(dict *part.Dictionary, d, workers int, budget *mem.Budget, op string) *codedBits {
 	// A range has the bits of a word of codes at least.
 	width := bits.Len32(uint32(dict.Len()))
 	ranges := min(max(width-bitRangeBits, bits.Len(uint(4*workers-1))), maxRangeBits, max(width-6, 0))
 	cb := &codedBits{dict: dict, d: d, shift: uint(width - ranges), ranges: make([]bitRange, 1<<ranges)}
+	for i := range cb.ranges {
+		cb.ranges[i].acct = mem.NewAccount(budget, op)
+	}
 	used := dict.Len()>>cb.shift + 1
 	// A few groups in every range hold their bits without an allocation
 	// of the range's own.
@@ -953,6 +993,7 @@ func (cb *codedBits) set(r int, marks []uint64) {
 	br := &cb.ranges[r]
 	base := uint32(r) << cb.shift
 	group, held := ^uint32(0), []uint64(nil)
+	grew := false
 	for _, m := range marks {
 		if id := uint32(m >> 32); id != group {
 			for int(id) >= len(br.maps) {
@@ -961,11 +1002,15 @@ func (cb *codedBits) set(r int, marks []uint64) {
 			if br.maps[id] == nil {
 				br.maps[id] = bitWords.Get(cb.words())
 				clear(br.maps[id])
+				grew = true
 			}
 			group, held = id, br.maps[id]
 		}
 		at := uint32(m) - base
 		held[at>>6] |= 1 << (at & 63)
+	}
+	if grew {
+		_ = br.acct.Set(bitBytes(br.maps))
 	}
 }
 
@@ -973,13 +1018,21 @@ func (cb *codedBits) set(r int, marks []uint64) {
 func (x *execution) hand(cg *codedGroups, marked []*codedBits) {
 	if cg != nil {
 		for r := range cg.ranges {
-			t := &cg.ranges[r].codeTable
+			cr := &cg.ranges[r]
+			t := &cr.codeTable
 			if !t.dense && t.n == 0 {
 				t.release()
+				cr.acct.ReleaseAll()
 
 				continue
 			}
-			x.push(handover{groups: cg, table: *t, r: r, bytes: t.bytes()})
+			bytes := t.bytes()
+			cr.acct.ReleaseAll()
+			var charged int64
+			if x.budget != nil && x.budget.Reserve(bytes, x.op) == nil {
+				charged = bytes
+			}
+			x.push(handover{groups: cg, table: *t, r: r, bytes: bytes, charged: charged})
 			*t = codeTable{}
 		}
 	}
@@ -988,9 +1041,18 @@ func (x *execution) hand(cg *codedGroups, marked []*codedBits) {
 			continue
 		}
 		for r := range cb.ranges {
-			if maps := cb.ranges[r].maps; len(maps) != 0 {
-				x.push(handover{bits: cb, maps: maps, r: r, bytes: bitBytes(maps)})
-				cb.ranges[r].maps = nil
+			br := &cb.ranges[r]
+			if maps := br.maps; len(maps) != 0 {
+				bytes := bitBytes(maps)
+				br.acct.ReleaseAll()
+				var charged int64
+				if x.budget != nil && x.budget.Reserve(bytes, x.op) == nil {
+					charged = bytes
+				}
+				x.push(handover{bits: cb, maps: maps, r: r, bytes: bytes, charged: charged})
+				br.maps = nil
+			} else {
+				br.acct.ReleaseAll()
 			}
 		}
 	}
@@ -1041,6 +1103,9 @@ func (x *execution) pop() (handover, bool) {
 func (c *codedWorker) help() error {
 	x := c.a.w.x
 	for {
+		if err := x.budget.Err(); err != nil {
+			return err
+		}
 		u, ok := x.pop()
 		if !ok {
 			return nil
@@ -1057,16 +1122,22 @@ func (c *codedWorker) help() error {
 // resolve turns what u holds into strings and stages it for the merges of
 // the query, as the worker's own.
 func (c *codedWorker) resolve(u *handover) error {
+	x := c.a.w.x
 	if u.groups != nil {
 		err := c.resolveGroups(u.groups, &u.table, u.r)
 		u.table.release()
+		x.budget.Release(u.charged)
+		u.charged = 0
 
-		return err
+		return x.budget.Check(err)
 	}
 	err := c.resolveBits(u.bits, u.maps, u.r)
 	releaseBits(u.maps)
+	u.maps = nil
+	x.budget.Release(u.charged)
+	u.charged = 0
 
-	return err
+	return x.budget.Check(err)
 }
 
 // resolveGroups stages the groups of t, the table of range r, under the
@@ -1088,7 +1159,11 @@ func (c *codedWorker) resolveGroups(cg *codedGroups, t *codeTable, r int) error 
 		return nil
 	}
 	for g, key := range t.keys {
-		if err := c.resolveGroup(cg, key, t.words[g*stride:(g+1)*stride]); err != nil {
+		var state []int64
+		if stride > 0 {
+			state = t.words[g*stride : (g+1)*stride]
+		}
+		if err := c.resolveGroup(cg, key, state); err != nil {
 			return err
 		}
 	}
@@ -1174,11 +1249,14 @@ func (c *codedWorker) resolveBits(cb *codedBits, maps [][]uint64, r int) error {
 		}
 		if i&63 == 63 {
 			a.settle(cb.d)
+			if err := a.w.x.budget.Err(); err != nil {
+				return err
+			}
 		}
 	}
 	a.settle(cb.d)
 
-	return nil
+	return a.w.x.budget.Err()
 }
 
 // finishCoded turns into strings what the parts still hold by code when the
@@ -1187,24 +1265,28 @@ func (x *execution) finishCoded(ws []*worker) error {
 	if x.coded == nil {
 		return nil
 	}
-	if err := forEach(len(ws), len(ws), func(_, i int) { ws[i].agg.coded.leave() }); err != nil {
+	if err := forEachChecked(x.ctx, x.budget, len(ws), len(ws), func(_, i int) error {
+		ws[i].agg.coded.leave()
+
+		return x.budget.Err()
+	}); err != nil {
 		return err
 	}
 	units := x.queue
 	x.queue = nil
 	x.queued.Store(0)
 	x.waiting.Store(0)
-	var failed atomic.Pointer[error]
-	err := forEach(len(units), len(ws), func(slot, i int) {
-		if err := ws[slot].agg.coded.resolve(&units[i]); err != nil {
-			failed.CompareAndSwap(nil, &err)
-		}
+	err := forEachChecked(x.ctx, x.budget, len(units), len(ws), func(slot, i int) error {
+		return ws[slot].agg.coded.resolve(&units[i])
 	})
-	if e := failed.Load(); e != nil {
-		return *e
+	if err != nil {
+		// Re-attach any unpopped units so releaseCoded releases them.
+		x.queue = units
+
+		return err
 	}
 
-	return err
+	return nil
 }
 
 // releaseCoded returns the memory of what parts hold by code, which a query
@@ -1214,6 +1296,7 @@ func (x *execution) releaseCoded() {
 		if cg := cp.groups; cg != nil {
 			for r := range cg.ranges {
 				cg.ranges[r].release()
+				cg.ranges[r].acct.ReleaseAll()
 			}
 		}
 		for _, cb := range cp.bits {
@@ -1222,12 +1305,14 @@ func (x *execution) releaseCoded() {
 			}
 			for r := range cb.ranges {
 				releaseBits(cb.ranges[r].maps)
+				cb.ranges[r].acct.ReleaseAll()
 			}
 		}
 	}
 	for i := range x.queue {
 		x.queue[i].table.release()
 		releaseBits(x.queue[i].maps)
+		x.budget.Release(x.queue[i].charged)
 	}
 	x.coded, x.queue = nil, nil
 }

@@ -2,11 +2,13 @@ package exec
 
 import (
 	"bytes"
+	"context"
 	"math"
 	"sort"
 	"sync"
 	"sync/atomic"
 
+	"github.com/lynxbase/lynxdb/pkg/mem"
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
 
@@ -21,7 +23,12 @@ type sink struct {
 	first *firstTimes
 	// raw is set when the sink takes every group as the aggregate leaves
 	// it, for what the plan does above the aggregate to run afterwards.
-	raw bool
+	raw  bool
+	acct mem.Account
+}
+
+func (s *sink) initBudget(b *mem.Budget, op string) {
+	s.acct.Init(b, op)
 }
 
 func (s *sink) init(q *query) {
@@ -58,11 +65,11 @@ func (s *sink) held() int {
 }
 
 // add takes the rows of batch, one colVec per output column.
-func (s *sink) add(batch []colVec) {
-	s.addBatch(batch, false)
+func (s *sink) add(batch []colVec) error {
+	return s.addBatch(batch, false)
 }
 
-func (s *sink) addBatch(batch []colVec, publishRowTop bool) {
+func (s *sink) addBatch(batch []colVec, publishRowTop bool) error {
 	n := batch[0].len()
 	switch {
 	case s.raw:
@@ -86,6 +93,8 @@ func (s *sink) addBatch(batch []colVec, publishRowTop bool) {
 			s.cols[c].appendAll(&batch[c])
 		}
 	}
+
+	return s.acct.Set(int64(s.held()))
 }
 
 // firstTimes holds the times of the first rows by time that the goroutines
@@ -544,7 +553,9 @@ func (t *topK) down(i int) {
 // result.
 // gather returns the rows of the result that the sinks hold, in the plan's
 // order and within its limit.
-func gather(q *query, sinks []*sink) ([]colVec, int) {
+func gather(ctx context.Context, q *query, sinks []*sink, budget *mem.Budget, op string) ([]colVec, int, error) {
+	acct := mem.NewAccount(budget, op)
+	defer acct.ReleaseAll()
 	out := make([]colVec, len(q.names))
 	switch {
 	case q.limit > 0 && len(q.order) > 0:
@@ -560,18 +571,37 @@ func gather(q *query, sinks []*sink) ([]colVec, int) {
 				out[c].appendValue(row[c])
 			}
 		}
+		if err := acct.Set(colVecsHeld(out)); err != nil {
+			return nil, 0, err
+		}
 	case len(sinks) == 1 && len(q.order) == 0:
 		out = sinks[0].cols
 	default:
+		if need := estimateMergedBytes(len(out), sinks); need > 0 {
+			if err := acct.ReserveNow(need); err != nil {
+				return nil, 0, err
+			}
+		}
 		reserveAll(out, sinks)
 		for _, s := range sinks {
+			if ctx != nil {
+				if err := ctx.Err(); err != nil {
+					return nil, 0, budget.Check(err)
+				}
+			}
 			for c := range out {
 				out[c].appendAll(&s.cols[c])
 			}
 		}
+		if err := acct.SetNow(colVecsHeld(out)); err != nil {
+			return nil, 0, err
+		}
 	}
 	if len(q.order) > 0 && q.limit == 0 {
-		out = sorted(q, out)
+		var err error
+		if out, err = sorted(ctx, q, out, &acct, budget); err != nil {
+			return nil, 0, err
+		}
 	}
 	n := 0
 	if len(out) > 0 {
@@ -584,12 +614,55 @@ func gather(q *query, sinks []*sink) ([]colVec, int) {
 		}
 	}
 
-	return out, n
+	return out, n, nil
+}
+
+func colVecsHeld(cols []colVec) int64 {
+	var n int64
+	for i := range cols {
+		n += int64(cols[i].held())
+	}
+
+	return n
+}
+
+func estimateMergedBytes(cols int, sinks []*sink) int64 {
+	var total int64
+	for c := 0; c < cols; c++ {
+		var rows, strBytes int64
+		var hasInts, hasFloats, hasStrs bool
+		for _, s := range sinks {
+			sc := &s.cols[c]
+			rows += int64(sc.len())
+			strBytes += int64(len(sc.data))
+			hasInts = hasInts || len(sc.ints) != 0
+			hasFloats = hasFloats || len(sc.floats) != 0
+			hasStrs = hasStrs || len(sc.ends) != 0
+		}
+		total += rows
+		if hasInts {
+			total += 8 * rows
+		}
+		if hasFloats {
+			total += 8 * rows
+		}
+		if hasStrs {
+			total += 4*(rows+1) + strBytes
+		}
+	}
+
+	return total
 }
 
 // sorted returns the rows of cols in the query's order.
-func sorted(q *query, cols []colVec) []colVec {
+func sorted(ctx context.Context, q *query, cols []colVec, acct *mem.Account, budget *mem.Budget) ([]colVec, error) {
 	n := cols[0].len()
+	permBytes := 8 * int64(n)
+	copyBytes := colVecsHeld(cols)
+	if err := acct.ReserveNow(permBytes + copyBytes); err != nil {
+		return nil, err
+	}
+	defer acct.Release(permBytes)
 	perm := make([]int, n)
 	for i := range perm {
 		perm[i] = i
@@ -604,6 +677,11 @@ func sorted(q *query, cols []colVec) []colVec {
 
 		return false
 	})
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, budget.Check(err)
+		}
+	}
 	out := make([]colVec, len(cols))
 	for c := range cols {
 		for _, i := range perm {
@@ -611,5 +689,5 @@ func sorted(q *query, cols []colVec) []colVec {
 		}
 	}
 
-	return out
+	return out, nil
 }

@@ -34,6 +34,8 @@ func havingPred(e *Expr, in []string, slots, ids *int) (*hpred, error) {
 		e = inCall(e)
 	case OpInNum:
 		e = inNumCall(e)
+	case OpInSet:
+		e = inSetCall(e)
 	}
 	switch e.Op {
 	case OpAnd, OpOr, OpNot, OpAtLeast:

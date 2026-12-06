@@ -1090,6 +1090,27 @@ func (p *Part) MayContainTokensIn(i int, pathID uint32, kind vec.Kind, hashes []
 	return p.holds(g, f, hashes)
 }
 
+// MayContainAnyTokenIn reports whether the strings of block i's column with
+// this path and kind may contain at least one token of hashes.
+func (p *Part) MayContainAnyTokenIn(i int, pathID uint32, kind vec.Kind, hashes []uint64) (bool, error) {
+	if len(hashes) == 0 {
+		return true, nil
+	}
+	if len(p.groups) == 0 || p.NoWords(pathID) {
+		return true, nil
+	}
+	g, first, end := p.blockFilters(i)
+	f, _ := p.columnFilter(first, end, pathID, kind)
+	if f < 0 {
+		return false, nil
+	}
+	if p.readAhead != nil {
+		p.aheadColumn(p.groupOf(i), pathID, kind, hashes[0])
+	}
+
+	return p.holdsAny(g, f, hashes)
+}
+
 // ForgetReadAhead makes the lookups in the token filters ask for their
 // pages again, and every read check what it reads again, after the pages
 // of the part were let go of.
@@ -1406,6 +1427,30 @@ func (p *Part) holds(g *filterGroup, f int, hashes []uint64) (bool, error) {
 	return true, nil
 }
 
+// holdsAny reports whether filter f of group g may hold at least one token of
+// hashes.
+func (p *Part) holdsAny(g *filterGroup, f int, hashes []uint64) (bool, error) {
+	cells := p.filterCells(f)
+	for _, h := range hashes {
+		n, size := p.cellOf(g, f, h)
+		if err := p.checkPages(g, n, size); err != nil {
+			return false, err
+		}
+		may := false
+		if at := n % pageBlocks; at+size <= pageBlocks {
+			from := g.off + n/pageBlocks*filterPage + (1+at)*tokenfilter.BlockBytes
+			may = tokenfilter.CellMayContain(p.blocks[from:from+size*tokenfilter.BlockBytes], h, cells)
+		} else {
+			may = p.splitCellMayContain(g, n, size, h, cells)
+		}
+		if may {
+			return true, nil
+		}
+	}
+
+	return false, nil
+}
+
 // checkPages checks the pages that hold the size filter blocks of group g
 // from block n on against their checksums, each the first time it is read.
 func (p *Part) checkPages(g *filterGroup, n, size uint64) error {
@@ -1479,6 +1524,23 @@ func (p *Part) MayContainTokens(i int, hashes []uint64) (bool, error) {
 	p.aheadStripe(p.groupOf(i), hashes)
 	for ; f < end; f++ {
 		if may, err := p.holds(g, f, hashes); may || err != nil {
+			return may, err
+		}
+	}
+
+	return false, nil
+}
+
+// MayContainAnyToken reports whether the strings of any column of block i may
+// contain at least one token of hashes.
+func (p *Part) MayContainAnyToken(i int, hashes []uint64) (bool, error) {
+	if len(hashes) == 0 || len(p.groups) == 0 {
+		return true, nil
+	}
+	g, f, end := p.blockFilters(i)
+	p.aheadStripe(p.groupOf(i), hashes)
+	for ; f < end; f++ {
+		if may, err := p.holdsAny(g, f, hashes); may || err != nil {
 			return may, err
 		}
 	}

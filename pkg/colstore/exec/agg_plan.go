@@ -469,9 +469,12 @@ func (ap *aggPlan) finish() {
 	if ap.distinct > 0 && len(ap.keys) > 0 {
 		ap.group = ap.word(wordGroup, -1)
 	}
-	// A state has at least one word, so that groups without aggregates exist.
-	ap.rows = ap.word(wordRows, -1)
-	ap.rowsOnly = len(ap.words) == 1 && ap.distinct == 0
+	// Grouped plans with no aggregates need only the set of keys; skip wordRows
+	// so group states carry zero words.
+	if len(ap.outs) > 0 || len(ap.keys) == 0 || len(ap.words) > 0 || ap.distinct > 0 {
+		ap.rows = ap.word(wordRows, -1)
+	}
+	ap.rowsOnly = ap.distinct == 0 && (len(ap.words) == 0 || (len(ap.words) == 1 && ap.words[0].op == wordRows))
 	for i := range ap.args {
 		arg := &ap.args[i]
 		arg.counted = len(arg.distinct) == 0 && len(arg.states) == 0

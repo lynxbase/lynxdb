@@ -9,6 +9,7 @@ import "arena"
 type Arena struct {
 	a    *arena.Arena
 	size int
+	acct Account
 }
 
 // NewArena returns an empty arena backed by the runtime arena allocator.
@@ -16,10 +17,29 @@ func NewArena() *Arena {
 	return &Arena{a: arena.NewArena()}
 }
 
+// NewArenaWithBudget returns an arena that charges allocations against b under
+// operator op and releases them on Free or Reset.
+func NewArenaWithBudget(b *Budget, op string) *Arena {
+	return &Arena{a: arena.NewArena(), acct: NewAccount(b, op)}
+}
+
+// SetBudget attaches b to a so future allocations charge against it under op
+// and Free releases every charged byte.
+func (a *Arena) SetBudget(b *Budget, op string) {
+	a.acct.Init(b, op)
+}
+
+// Budget returns the Budget attached to a, or nil.
+func (a *Arena) Budget() *Budget { return a.acct.budget }
+
 // Slice returns a zeroed slice owned by a.
 func Slice[T Scalar](a *Arena, length, capacity int) []T {
 	var zero T
-	a.size += capacity * sizeOf(zero)
+	n := capacity * sizeOf(zero)
+	a.size += n
+	if a.acct.budget != nil && n > 0 {
+		_ = a.acct.Add(int64(n))
+	}
 
 	return arena.MakeSlice[T](a.a, length, capacity)
 }
@@ -36,6 +56,7 @@ func (a *Arena) Free() {
 		a.a = nil
 	}
 	a.size = 0
+	a.acct.ReleaseAll()
 }
 
 // Reset frees every allocation and makes a usable again.
