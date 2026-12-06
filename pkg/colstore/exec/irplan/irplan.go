@@ -1318,14 +1318,16 @@ func pattern(c *ir.Call) (tokenfilter.Pattern, error) {
 
 		return p, nil
 	}
-	// like: any case unless its third argument is true.
-	exact := false
+	// like: case-sensitive unless its third argument is false.
+	exact := true
 	if len(c.Args) == 3 {
 		lit, isLit := c.Args[2].(*ir.Literal)
 		if !isLit {
 			return tokenfilter.Pattern{}, refused
 		}
-		exact, _ = lit.V.(bool)
+		if b, ok := lit.V.(bool); ok {
+			exact = b
+		}
 	}
 	if inner, ok := likeSubstring(term); ok {
 		p := tokenfilter.Substring(inner)

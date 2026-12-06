@@ -1,0 +1,1 @@
+source=t | where a LIKE 'foo%' and b ILIKE 'bar%' and like(c, '%baz%') and like(d, '%qux%', false) and like(e, '%quux%', true) and ilike(f, '%corge%')

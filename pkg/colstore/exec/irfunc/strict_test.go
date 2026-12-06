@@ -514,3 +514,42 @@ func TestAllStrictFunctionsAcrossColumnLayouts(t *testing.T) {
 		t.Fatalf("expected >= 80 strict functions tested across layouts, got %d", tested)
 	}
 }
+
+func TestLikeCaseSensitivityDefault(t *testing.T) {
+	b, ok := irfunc.Lookup("like")
+	if !ok {
+		t.Fatal("missing like builder")
+	}
+	f := ir.MustFunc("like")
+	field := &ir.FieldRef{Name: "s", T: ir.String}
+	pat := ir.StringLit("%google%")
+
+	for _, tc := range []struct {
+		name  string
+		args  []ir.Expr
+		input string
+		want  bool
+	}{
+		{"default matches exact case", []ir.Expr{field, pat}, "https://google.com", true},
+		{"default rejects different case", []ir.Expr{field, pat}, "https://Google.com", false},
+		{"explicit true rejects different case", []ir.Expr{field, pat, ir.BoolLit(true)}, "https://Google.com", false},
+		{"explicit false matches different case", []ir.Expr{field, pat, ir.BoolLit(false)}, "https://Google.com", true},
+		{"null third arg uses case-sensitive default", []ir.Expr{field, pat, ir.NullLit()}, "https://Google.com", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mk, err := b(&ir.Call{Func: f, Args: tc.args, T: ir.Bool}, irfunc.Env{})
+			if err != nil {
+				t.Fatalf("build: %v", err)
+			}
+			fn := mk()
+			vals := []exec.Value{{Kind: vec.KindString, Bytes: []byte(tc.input)}, {Kind: vec.KindString, Bytes: []byte("%google%")}}
+			if len(tc.args) == 3 {
+				vals = append(vals, exec.Value{Kind: vec.KindNull})
+			}
+			got, _ := fn(vals, nil)
+			if got.Kind != vec.KindBool || got.Bool != tc.want {
+				t.Fatalf("got %+v, want bool %v", got, tc.want)
+			}
+		})
+	}
+}
