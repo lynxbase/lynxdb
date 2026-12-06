@@ -23,6 +23,23 @@ func (r *Result) Len() int {
 	return len(r.rows)
 }
 
+// RetainedBytes returns the approximate heap bytes held by the result's
+// columns and materialized row maps.
+func (r *Result) RetainedBytes() int64 {
+	if r == nil {
+		return 0
+	}
+	var n int64
+	if r.table != nil {
+		n += r.table.RetainedBytes()
+	}
+	if r.rows != nil {
+		n += pipeline.RowsBytes(r.rows)
+	}
+
+	return n
+}
+
 // Stats reports what the columnar executor read to produce the rows; ok is
 // false when it did not run the whole plan.
 func (r *Result) Stats() (stats exec.Stats, ok bool) {

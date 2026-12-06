@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lynxbase/lynxdb/pkg/mem"
 	"github.com/lynxbase/lynxdb/pkg/query"
 )
 
@@ -298,5 +299,82 @@ func TestAppendRefusesEventsOlderThanTheRetention(t *testing.T) {
 	st, ok := db.Index("web")
 	if !ok || st.Rows != 3 {
 		t.Fatalf("index holds %+v after a retention pass, want the 3 events", st)
+	}
+}
+
+func TestQueryMemoryLimitAndJobRetention(t *testing.T) {
+	db := openTest(t, Config{MaxMemory: 1 << 20})
+	var lines strings.Builder
+	for i := 0; i < 64; i++ {
+		fmt.Fprintf(&lines, `{"msg":"payload-%04d-%s"}`+"\n", i, strings.Repeat("a", 64))
+	}
+	if _, err := db.AppendLines("main", []byte(lines.String())); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	c, err := query.Compile("source=main | fields msg")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Under the limit, an async job keeps its result charged until Answered.
+	j1, err := db.Submit(c, "source=main | fields msg", QueryOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-j1.Done()
+	if st := j1.Status(); st.State != JobDone || st.Rows != 64 {
+		t.Fatalf("j1 status: %+v", st)
+	}
+	if used := j1.MemoryUsed(); used <= 0 {
+		t.Fatalf("j1 MemoryUsed = %d while holding result, want > 0", used)
+	}
+	db.Answered(j1)
+	if used := j1.MemoryUsed(); used != 0 {
+		t.Fatalf("j1 MemoryUsed = %d after Answered, want 0", used)
+	}
+
+	// Expiry also releases retained result memory.
+	j2, err := db.Submit(c, "source=main | fields msg", QueryOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-j2.Done()
+	if used := j2.MemoryUsed(); used <= 0 {
+		t.Fatalf("j2 MemoryUsed = %d while holding result, want > 0", used)
+	}
+	db.jobs.expire(time.Now().Add(time.Second))
+	if used := j2.MemoryUsed(); used != 0 {
+		t.Fatalf("j2 MemoryUsed = %d after expire, want 0", used)
+	}
+
+	// Lowering the limit causes both inline queries and async jobs to fail with LimitError.
+	db.SetMaxMemory(512)
+	if _, err := db.Query(context.Background(), c, QueryOptions{}); err == nil {
+		t.Fatal("expected inline query to fail over memory limit")
+	} else {
+		var le *mem.LimitError
+		if !errors.As(err, &le) {
+			t.Fatalf("inline query err = %T %v, want *mem.LimitError", err, err)
+		}
+	}
+
+	j3, err := db.Submit(c, "source=main | fields msg", QueryOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-j3.Done()
+	st := j3.Status()
+	if st.State != JobFailed {
+		t.Fatalf("j3 state = %q, want %q (err=%v)", st.State, JobFailed, st.Err)
+	}
+	var le *mem.LimitError
+	if !errors.As(st.Err, &le) {
+		t.Fatalf("j3 err = %T %v, want *mem.LimitError", st.Err, st.Err)
+	}
+	if used := j3.MemoryUsed(); used != 0 {
+		t.Fatalf("j3 MemoryUsed = %d after error, want 0", used)
 	}
 }
