@@ -80,6 +80,8 @@ func DeriveSchema(n Node, inputs ...Schema) Schema {
 		return x.schemaFrom(inputs[0])
 	case *CombineValues:
 		return x.schemaFrom(inputs[0])
+	case *ChartSeries:
+		return x.schemaFrom(inputs[0])
 	case *Join:
 		return x.schemaFrom(inputs[0], inputs[1])
 	case *ZipColumns:
@@ -1374,4 +1376,54 @@ func (c *CombineValues) schemaFrom(in Schema) Schema {
 		t = col.Type
 	}
 	return s.With(Column{Name: c.Field, Type: ArrayOf(t), Nullable: true})
+}
+
+// ChartSeries formats the Series group column of an Aggregate as text, ranks
+// series by the sum of Value across row keys, and folds series beyond Limit
+// into OtherStr when UseOther is set, or drops them otherwise. When UseNull
+// is false, null series groups are dropped after aggregation; when UseNull is
+// true, null series map to NullStr.
+type ChartSeries struct {
+	Input    Node
+	Series   string
+	Value    string
+	Limit    int64
+	Bottom   bool
+	UseOther bool
+	UseNull  bool
+	NullStr  string
+	OtherStr string
+}
+
+func (c *ChartSeries) Inputs() []Node { return []Node{c.Input} }
+func (c *ChartSeries) input() Node    { return c.Input }
+func (c *ChartSeries) WithInputs(in []Node) Node {
+	cc := *c
+	cc.Input = one(in, "ChartSeries")
+	return &cc
+}
+func (*ChartSeries) isNode() {}
+func (c *ChartSeries) Label() string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "ChartSeries(%s, value=%s", QuoteName(c.Series), QuoteName(c.Value))
+	if c.Limit > 0 {
+		dir := "top"
+		if c.Bottom {
+			dir = "bottom"
+		}
+		fmt.Fprintf(&b, ", limit=%s %d", dir, c.Limit)
+		if c.UseOther {
+			fmt.Fprintf(&b, ", other=%s", strconv.Quote(c.OtherStr))
+		}
+	}
+	if c.UseNull {
+		fmt.Fprintf(&b, ", null=%s", strconv.Quote(c.NullStr))
+	}
+	b.WriteByte(')')
+	return b.String()
+}
+func (c *ChartSeries) Schema() Schema { return c.schemaFrom(c.Input.Schema()) }
+
+func (c *ChartSeries) schemaFrom(in Schema) Schema {
+	return in.With(Column{Name: c.Series, Type: String, Nullable: true})
 }

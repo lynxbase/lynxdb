@@ -134,6 +134,8 @@ func (b *builder) node(n ir.Node) (pipeline.Iterator, error) {
 		return newRenameIterator(child, x.Renames), nil
 	case *ir.Aggregate:
 		return b.aggregate(x)
+	case *ir.ChartSeries:
+		return b.chartSeries(x)
 	case *ir.Window:
 		return b.window(x)
 	case *ir.Sort:
@@ -383,7 +385,7 @@ func literalValue(v any) event.Value {
 func aggregated(n ir.Node) bool {
 	for {
 		switch n.(type) {
-		case *ir.Aggregate:
+		case *ir.Aggregate, *ir.ChartSeries:
 			return true
 		case *ir.Compute, *ir.Project, *ir.Filter, *ir.RenameColumns:
 			n = n.Inputs()[0]

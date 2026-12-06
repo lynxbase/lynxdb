@@ -151,6 +151,9 @@ type aggPlan struct {
 	orders   []pickOrder
 	// firstRow is the word of the pick among all rows, -1 without one.
 	firstRow int
+	// chart, when set, formats, ranks and folds the series key after
+	// aggregation.
+	chart *ChartSeries
 }
 
 func (ap *aggPlan) order(by *sexpr) int {
@@ -354,6 +357,20 @@ func (q *query) aggregate(a *Aggregate) error {
 		for i, o := range ap.outs {
 			q.located[len(ap.keys)+i] = o.located
 		}
+	}
+	if a.Chart != nil {
+		cs := a.Chart
+		if cs.SeriesKey < 0 || cs.SeriesKey >= len(ap.keys) {
+			return unsupported("chart series key %d out of range", cs.SeriesKey)
+		}
+		if cs.ValueAgg < 0 || cs.ValueAgg >= len(ap.outs) {
+			return unsupported("chart value aggregate %d out of range", cs.ValueAgg)
+		}
+		if cs.Limit < 0 {
+			return unsupported("negative chart limit %d", cs.Limit)
+		}
+		cp := *cs
+		ap.chart = &cp
 	}
 	q.agg = ap
 
