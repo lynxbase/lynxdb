@@ -2,6 +2,7 @@ package exec
 
 import (
 	"math"
+	"math/bits"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
 	"github.com/lynxbase/lynxdb/pkg/mem"
@@ -1396,6 +1397,23 @@ func (a *aggWorker) pick(arg *aggArg, t *target, gid, rows []uint32, n int) {
 // selected rows.
 func (a *aggWorker) feedValues(i int, kind vec.Kind, c *vec.Column, t *target, n int, idx []uint32) {
 	arg := &a.plan.args[i]
+	if kind == vec.KindInt && c.Layout == vec.Const && t.gid == nil && !arg.picks &&
+		len(arg.distinct) == 0 && len(arg.states) == 0 && !arg.sketched {
+		count := n
+		if c.Valid != nil {
+			if idx == nil {
+				count = c.Valid.Rank(n)
+			} else {
+				count = 0
+				for _, r := range idx[:n] {
+					count += int(c.Valid[r>>6] >> (r & 63) & 1)
+				}
+			}
+		}
+		a.constIntWords(arg, t, c.Ints[0], count)
+
+		return
+	}
 	gid, rows, count := t.gid, idx, n
 	if c.Valid != nil {
 		gid, rows = a.compactValid(c.Valid, t.gid, n, idx)
@@ -1406,6 +1424,11 @@ func (a *aggWorker) feedValues(i int, kind vec.Kind, c *vec.Column, t *target, n
 	}
 	switch kind {
 	case vec.KindInt:
+		if c.Layout == vec.Const && t.gid == nil && len(arg.distinct) == 0 && len(arg.states) == 0 && !arg.sketched {
+			a.constIntWords(arg, t, c.Ints[0], count)
+
+			return
+		}
 		vals := c.Ints
 		if c.Layout == vec.Const {
 			a.s.dense = sized(a.s.dense, count)
@@ -1625,11 +1648,9 @@ func (a *aggWorker) intWords(arg *aggArg, t *target, gid []uint32, vals []int64,
 				s := sumInts(vals, rows, n)
 				addInt128Words(t.words[t.one*stride+i:t.one*stride+i+2], int64(s.Lo), s.Hi)
 			case wordMinInt:
-				lo, _ := minMaxInts(vals, rows, n)
-				*word = min(*word, lo)
+				*word = min(*word, minIntSlice(vals, rows, n))
 			case wordMaxInt:
-				_, hi := minMaxInts(vals, rows, n)
-				*word = max(*word, hi)
+				*word = max(*word, maxIntSlice(vals, rows, n))
 			case wordVarN:
 				for j := 0; j < n; j++ {
 					r := j
@@ -1918,15 +1939,72 @@ func sumInts(vals []int64, rows []uint32, n int) vec.Int128 {
 	return s
 }
 
-func minMaxInts(vals []int64, rows []uint32, n int) (lo, hi int64) {
+func minIntSlice(vals []int64, rows []uint32, n int) int64 {
 	if rows == nil {
-		return vec.MinMaxInt64(vals[:n])
+		return vec.MinInt64(vals[:n])
 	}
-	lo, hi = math.MaxInt64, math.MinInt64
+	lo := int64(math.MaxInt64)
 	for _, r := range rows[:n] {
-		v := vals[r]
-		lo, hi = min(lo, v), max(hi, v)
+		if v := vals[r]; v < lo {
+			lo = v
+		}
 	}
 
-	return lo, hi
+	return lo
+}
+
+func maxIntSlice(vals []int64, rows []uint32, n int) int64 {
+	if rows == nil {
+		return vec.MaxInt64(vals[:n])
+	}
+	hi := int64(math.MinInt64)
+	for _, r := range rows[:n] {
+		if v := vals[r]; v > hi {
+			hi = v
+		}
+	}
+
+	return hi
+}
+
+func mulInt128(v int64, count int) vec.Int128 {
+	neg := v < 0
+	uv := uint64(v)
+	if neg {
+		uv = -uv
+	}
+	hi, lo := bits.Mul64(uv, uint64(count))
+	if neg {
+		var borrow uint64
+		lo, borrow = bits.Sub64(0, lo, 0)
+		hi, _ = bits.Sub64(0, hi, borrow)
+	}
+
+	return vec.Int128{Lo: lo, Hi: int64(hi)}
+}
+
+// constIntWords folds n identical integer values v into the ungrouped target t.
+func (a *aggWorker) constIntWords(arg *aggArg, t *target, v int64, n int) {
+	if n == 0 {
+		return
+	}
+	stride := a.stride
+	for _, i := range arg.words {
+		op := a.plan.words[i].op
+		word := &t.words[t.one*stride+i]
+		switch op {
+		case wordCount, wordCountInt:
+			*word += int64(n)
+		case wordSumInt:
+			s := mulInt128(v, n)
+			addInt128Words(t.words[t.one*stride+i:t.one*stride+i+2], int64(s.Lo), s.Hi)
+		case wordMinInt:
+			*word = min(*word, v)
+		case wordMaxInt:
+			*word = max(*word, v)
+		case wordVarN:
+			src := [3]int64{int64(n), floatWord(float64(v)), floatWord(0)}
+			mergeSpread(t.words[t.one*stride+i:t.one*stride+i+3], src[:])
+		}
+	}
 }
