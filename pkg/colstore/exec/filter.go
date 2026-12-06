@@ -168,7 +168,7 @@ const (
 // tokens of p, a text match on one column or on any. It asks them once per
 // block; an error it meets goes to w.fault.
 func (w *worker) filtersRuleOut(p *pred) bool {
-	if p.probe == 0 || w.shared != nil || w.x.scanText {
+	if p.probe == 0 || len(p.tokens) == 0 || w.shared != nil || w.x.scanText {
 		return false
 	}
 	switch w.probed[p.probe] {
@@ -283,11 +283,8 @@ func (w *worker) decide(p *pred) verdict {
 			if w.filtersRuleOut(p) {
 				return none
 			}
-			if w.listedAll(p) {
-				return all
-			}
 
-			return some
+			return w.listedDecide(p)
 		case !p.test(ref.ConstBytes()):
 			return none
 		case ref.Count == w.rows:
@@ -561,10 +558,10 @@ func (w *worker) evalAny(p *pred, depth int) (verdict, error) {
 
 			continue
 		}
-		if listed, every, err := w.anyListed(p, ref, m, depth); err != nil || every {
+		if handled, matched, every, err := w.anyListed(p, ref, m, depth); err != nil || every {
 			return all, err
-		} else if listed {
-			hit = true
+		} else if handled {
+			hit = hit || matched
 
 			continue
 		}

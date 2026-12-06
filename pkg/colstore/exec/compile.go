@@ -835,9 +835,15 @@ type pred struct {
 	number     int64
 	numbered   bool
 	// word, when exact is set, is the one word that a string holds exactly
-	// when it matches, a whole word: lists of its rows answer it.
-	word  []byte
-	exact bool
+	// when it matches, a whole word: lists of its rows answer it. prefix,
+	// when prefixed is set, is the folded single-token prefix that a string
+	// holds when it matches; prefixIK marks an all-ASCII prefix containing
+	// 'i' or 'k', which falls back to text if matched words are non-ASCII.
+	word     []byte
+	exact    bool
+	prefix   []byte
+	prefixed bool
+	prefixIK bool
 	args  []*pred
 	// onInt and onFloat say which numeric columns a predNum reads; lo, hi
 	// and ne state the comparison for integers, and none that no integer
@@ -1084,11 +1090,15 @@ func (q *query) pred(e *Expr, depth int) (*pred, error) {
 		if len(p.tokens) != 0 {
 			p.probe = q.newProbe()
 			p.word, p.exact = e.Pattern.AppendWord(nil)
+		} else if pre, ok := e.Pattern.AppendPrefix(nil); ok {
+			p.prefix, p.prefixed, p.prefixIK = pre, true, e.Pattern.PrefixHasIK()
+			p.probe = q.newProbe()
 		}
-		// A whole word is looked up in the lists; another match with
-		// tokens, as a phrase, narrows the values to test by their lists.
+		// A whole word or single-token prefix is looked up in the lists;
+		// another match with tokens, as a phrase, narrows the values to test
+		// by their lists.
 		switch {
-		case p.exact:
+		case p.exact, p.prefixed:
 			p.path = q.wordPath(col.Path)
 		case len(p.tokens) != 0:
 			p.path = q.path(col.Path)
@@ -1173,6 +1183,11 @@ func (q *query) pred(e *Expr, depth int) (*pred, error) {
 		p := &pred{kind: predAny, pat: e.Pattern, tokens: e.Pattern.Tokens(nil), cost: 64}
 		p.number, p.numbered = e.Pattern.Number()
 		p.word, p.exact = e.Pattern.AppendWord(nil)
+		if !p.exact {
+			if pre, ok := e.Pattern.AppendPrefix(nil); ok {
+				p.prefix, p.prefixed, p.prefixIK = pre, true, e.Pattern.PrefixHasIK()
+			}
+		}
 		if len(p.tokens) != 0 && !p.numbered {
 			p.probe = q.newProbe()
 		}

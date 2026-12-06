@@ -80,19 +80,25 @@ func TestListedBlocksAskForTheirIndexAlone(t *testing.T) {
 	if stats.WordsByList == 0 || stats.WordsByText != 0 || stats.CountedByDirectory != 0 {
 		t.Fatalf("the words were not answered from their lists: %+v", stats)
 	}
-	searched, searchedAsks, stats := count(tokenfilter.Prefix("erro").IgnoreCase())
+	// "erro*" matches only "error" in every block: settled from the directory
+	// alone without reading lists or text.
+	prefixed, prefixedAsks, stats := count(tokenfilter.Prefix("erro").IgnoreCase())
+	if stats.WordsByList == 0 || stats.WordsByText != 0 || stats.CountedByDirectory == 0 {
+		t.Fatalf("the prefix was not answered from the directory: %+v", stats)
+	}
+	searched, searchedAsks, stats := count(tokenfilter.Substring("erro").IgnoreCase())
 	if stats.WordsByText == 0 {
-		t.Fatalf("the prefix was not searched in the text: %+v", stats)
+		t.Fatalf("the substring was not searched in the text: %+v", stats)
 	}
 	// The order of a block's chunks follows the order in which its batch
 	// met the columns, which a batch from the pool keeps from earlier rows,
 	// and a block asks for nearby ranges together: the bytes asked depend on
 	// that order, and the listed words' stay a small share of a search's.
-	if listed*2 > searched || searched < text {
-		t.Errorf("asked for %d bytes for listed words and %d for a prefix, of %d bytes of text; asks (offset, bytes) %v, then %v",
-			listed, searched, text, listedAsks, searchedAsks)
+	if listed*2 > searched || prefixed*2 > searched || searched < text {
+		t.Errorf("asked for %d bytes for listed words, %d for a prefix, and %d for a substring, of %d bytes of text; asks %v, %v, %v",
+			listed, prefixed, searched, text, listedAsks, prefixedAsks, searchedAsks)
 	}
-	t.Logf("asked for %d bytes for listed words and %d for a prefix, of %d bytes of text", listed, searched, text)
+	t.Logf("asked for %d bytes for listed words, %d for a prefix, and %d for a substring, of %d bytes of text", listed, prefixed, searched, text)
 }
 
 // A plan asks for what it reads of the paths of its filter: the counts of a
@@ -115,7 +121,10 @@ func TestPlansAskForWhatTheyRead(t *testing.T) {
 		{`source=x | where match(msg, 'error failed', operator='AND') | stats count()`, map[string]part.Use{"msg": part.UseLists}},
 		{`source=x | where match(msg, 'error') AND NOT match(msg, 'failed') | stats count()`, map[string]part.Use{"msg": part.UseLists}},
 		{`source=x | where match(msg, 'error') | stats count() by kind`, map[string]part.Use{"msg": part.UseLists}},
-		{`source=x | where match_phrase_prefix(msg, 'erro') | stats count()`, map[string]part.Use{"msg": part.UseValues}},
+		{`source=x | where match_phrase_prefix(msg, 'erro') | stats count()`, map[string]part.Use{"msg": part.UseCounts}},
+		{`source=x | where match_phrase_prefix(msg, 'erro') | stats count() by kind`, map[string]part.Use{"msg": part.UseLists}},
+		{`source=x | where match_phrase_prefix(msg, 'erro') | fields msg`, map[string]part.Use{"msg": part.UseBoth}},
+		{`source=x | where like(msg, '%erro%') | stats count()`, map[string]part.Use{"msg": part.UseValues}},
 		{`source=x | where match(msg, 'error') | fields msg`, map[string]part.Use{"msg": part.UseBoth}},
 		{`source=x | where match_phrase(msg, 'error failed') | stats count()`, map[string]part.Use{"msg": part.UseBoth}},
 	} {
