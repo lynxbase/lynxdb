@@ -1,0 +1,837 @@
+package exec
+
+import (
+	"context"
+	"errors"
+	"runtime"
+
+	"github.com/lynxbase/lynxdb/pkg/colstore"
+	"github.com/lynxbase/lynxdb/pkg/colstore/part"
+	"github.com/lynxbase/lynxdb/pkg/mem"
+	"github.com/lynxbase/lynxdb/pkg/vec"
+)
+
+// ValueSetOptions configures CollectValueSet and IntersectValueSet.
+type ValueSetOptions struct {
+	Workers   int
+	Forgetful bool
+	ScanText  bool
+	Budget    *mem.Budget
+	// MaxKeys caps distinct string keys before returning ErrValueSetTooLarge.
+	// Zero disables the cardinality cap.
+	MaxKeys int
+	// DropNulls skips NULL and missing values instead of recording HasNull.
+	DropNulls bool
+	// Op names the operator in memory-limit errors (defaults to "subquery").
+	Op string
+	// ShardStart and ShardEnd restrict string keys collected to shards in
+	// [ShardStart, ShardEnd) when ShardEnd > 0.
+	ShardStart int
+	ShardEnd   int
+	// Filter, when non-nil, retains only values matching Filter while still
+	// preserving full metadata flags for exact IN/NOT IN semantics.
+	Filter *ValueSet
+}
+
+func valueSetWorkers(workers int) (int, func()) {
+	if workers > 0 {
+		return workers, func() {}
+	}
+	cpus := runtime.GOMAXPROCS(0)
+	n := max(1, min(cpus, 2*cpus/int(running.Add(1))))
+
+	return n, func() { running.Add(-1) }
+}
+
+func onlyStringInBlock(w *worker, path int, kind vec.Kind) bool {
+	if kind == vec.KindString {
+		return true
+	}
+	if kind != KindAny {
+		return false
+	}
+
+	return w.ref(path, vec.KindInt) == nil &&
+		w.ref(path, vec.KindFloat) == nil &&
+		w.ref(path, vec.KindBool) == nil &&
+		w.ref(path, vec.KindVariant) == nil
+}
+
+// CollectValueSet streams the single column of plan (a 1-column Project over a
+// Scan) directly from scan workers into a frozen ValueSet.
+func CollectValueSet(ctx context.Context, snap *colstore.Snapshot, plan Node, opts ValueSetOptions) (out *ValueSet, retErr error) {
+	q, err := compile(snap, plan)
+	if err != nil {
+		return nil, err
+	}
+	if q.agg != nil || len(q.order) != 0 || q.limit != 0 || q.rest || len(q.rowExprs) != 1 {
+		return nil, unsupported("value set requires a single-column scan projection")
+	}
+	n, done := valueSetWorkers(opts.Workers)
+	defer done()
+
+	budget := opts.Budget
+	if budget == nil {
+		budget = mem.BudgetFrom(ctx)
+	}
+	op := opts.Op
+	if op == "" {
+		op = "subquery"
+	}
+	vs := NewValueSet(budget, op)
+	defer func() {
+		if retErr != nil {
+			vs.Release()
+		}
+	}()
+
+	x := &execution{ctx: ctx, budget: budget, op: op, q: q, workers: make([]*worker, n)}
+	defer x.release()
+
+	writers := make([]*ValueSetWriter, n)
+	hexBufs := make([][][2]uint64, n)
+	sawAny := make([]bool, n)
+	keyExpr := q.rowExprs[0]
+	filter := opts.Filter
+	sharded := opts.ShardEnd > 0
+	sStart, sEnd := opts.ShardStart, opts.ShardEnd
+
+	scan := q.opts
+	scan.Workers = n
+	if opts.Forgetful {
+		scan.Condition = ""
+	}
+	if x.scanText = opts.ScanText; x.scanText {
+		scanText(q, &scan)
+	}
+	x.condition = scan.Condition
+
+	addHex := func(wr *ValueSetWriter, lo, hi uint64, id int) error {
+		sawAny[id] = true
+		if sharded {
+			si := int(hashHex16(lo, hi) & valueSetMask)
+			if si < sStart || si >= sEnd {
+				if sStart == 0 && !wr.hasNonNumeric {
+					if !hexMayBeNumeric(lo, hi) {
+						wr.hasNonNumeric = true
+					} else {
+						buf := part.FormatHex32Array(lo, hi)
+						if _, ok := numberText(buf[:]); !ok {
+							wr.hasNonNumeric = true
+						}
+					}
+				}
+
+				return nil
+			}
+		}
+		if filter != nil {
+			matched := filter.ContainsHex16(lo, hi)
+			if matched {
+				return wr.AddHex16(lo, hi)
+			}
+			if !hexMayBeNumeric(lo, hi) {
+				wr.hasNonNumeric = true
+
+				return nil
+			}
+			buf := part.FormatHex32Array(lo, hi)
+			if num, ok := numberText(buf[:]); ok {
+				if filter.HasNumber() && filter.Numbers().HasValue(num) {
+					return vs.addNumericText(num)
+				}
+			} else {
+				wr.hasNonNumeric = true
+			}
+
+			return nil
+		}
+
+		return wr.AddHex16(lo, hi)
+	}
+
+	addBytes := func(wr *ValueSetWriter, b []byte, id int) error {
+		sawAny[id] = true
+		if len(b) == 32 {
+			if lo, hi, ok := part.ParseHex32(b); ok {
+				return addHex(wr, lo, hi, id)
+			}
+		}
+		if sharded {
+			si := int(vec.Hash(b) & valueSetMask)
+			if si < sStart || si >= sEnd {
+				if sStart == 0 && !wr.hasNonNumeric {
+					if _, ok := numberText(b); !ok {
+						wr.hasNonNumeric = true
+					}
+				}
+
+				return nil
+			}
+		}
+		if filter != nil {
+			if filter.ContainsBytes(b) {
+				return wr.AddBytes(b)
+			}
+			if num, ok := numberText(b); ok {
+				if filter.HasNumber() && filter.Numbers().HasValue(num) {
+					return vs.addNumericText(num)
+				}
+			} else {
+				wr.hasNonNumeric = true
+			}
+
+			return nil
+		}
+
+		return wr.AddBytes(b)
+	}
+
+	addVal := func(wr *ValueSetWriter, v Value, id int) error {
+		if v.IsNull() {
+			if !opts.DropNulls {
+				sawAny[id] = true
+				wr.AddNull()
+			}
+
+			return nil
+		}
+		if v.Kind == vec.KindVariant {
+			return unsupported("subquery value of variant kind")
+		}
+		sawAny[id] = true
+		if v.Kind == vec.KindString {
+			return addBytes(wr, v.Bytes, id)
+		}
+		if sharded && sStart != 0 {
+			return nil
+		}
+		if filter != nil {
+			switch v.Kind {
+			case vec.KindInt, vec.KindFloat:
+				vs.metaMu.Lock()
+				vs.hasNumber = true
+				if v.Kind == vec.KindFloat && v.Float != v.Float {
+					vs.hasNaN = true
+				}
+				vs.metaMu.Unlock()
+				if filter.Numbers().HasValue(v) || filter.NumericTexts().HasValue(v) {
+					return wr.AddValue(v)
+				}
+
+				return nil
+			case vec.KindBool:
+				vs.metaMu.Lock()
+				vs.hasBool = true
+				vs.metaMu.Unlock()
+				if is, known := filter.Holds(v); is && known {
+					return wr.AddValue(v)
+				}
+
+				return nil
+			}
+		}
+
+		return wr.AddValue(v)
+	}
+
+	blockFn := func(id int, p *part.Part, b *part.Block) error {
+		if err := ctx.Err(); err != nil {
+			return budget.Check(err)
+		}
+		if err := budget.Err(); err != nil {
+			return err
+		}
+		w := x.workers[id]
+		if w == nil {
+			w = newWorker(x)
+			x.workers[id] = w
+			writers[id] = vs.NewWriter(ctx, opts.MaxKeys)
+		}
+		wr := writers[id]
+		w.open(p, b)
+
+		var idx []uint32
+		rows := w.rows
+		if q.filter != nil {
+			v, _, err := w.evalBlock()
+			if err != nil {
+				return err
+			}
+			switch v {
+			case none:
+				return nil
+			case some:
+				s := &w.sels[0]
+				if s.listed {
+					idx = s.list
+				} else {
+					idx = vec.MaskIndexes(w.idx[:0], s.mask)
+					w.idx = idx
+				}
+				rows = len(idx)
+				if rows == 0 {
+					return nil
+				}
+			}
+		}
+
+		// Fast paths for direct column reads when this block holds only strings.
+		if keyExpr.op == OpColumn && onlyStringInBlock(w, keyExpr.path, keyExpr.kind) {
+			ref := w.ref(keyExpr.path, vec.KindString)
+			if ref == nil {
+				if !opts.DropNulls {
+					sawAny[id] = true
+					wr.AddNull()
+				}
+
+				return nil
+			}
+			if idx == nil {
+				if !opts.DropNulls && ref.Count < w.rows {
+					sawAny[id] = true
+					wr.AddNull()
+				}
+				vals, hasEmpty, ok, err := b.DecodePackedHex16Values(ref, hexBufs[id])
+				if err != nil {
+					return err
+				}
+				if ok {
+					hexBufs[id] = vals
+					if hasEmpty {
+						if err := addBytes(wr, nil, id); err != nil {
+							return err
+						}
+					}
+					if !sharded && filter == nil {
+						if len(vals) > 0 {
+							sawAny[id] = true
+						}
+
+						return wr.AddHex16Batch(vals)
+					}
+					for _, k := range vals {
+						if err := addHex(wr, k[0], k[1], id); err != nil {
+							return err
+						}
+					}
+
+					return nil
+				}
+				c, err := w.column(keyExpr.path, vec.KindString)
+				if err != nil || c == nil {
+					return err
+				}
+				switch c.Layout {
+				case vec.Const:
+					return addBytes(wr, c.DictValue(0), id)
+				case vec.Dict:
+					dn := c.DictLen()
+					for code := 0; code < dn; code++ {
+						if err := addBytes(wr, c.DictValue(code), id); err != nil {
+							return err
+						}
+					}
+
+					return nil
+				default:
+					for r := 0; r < w.rows; r++ {
+						if c.IsValid(r) {
+							if err := addBytes(wr, c.Bytes(r), id); err != nil {
+								return err
+							}
+						}
+					}
+
+					return nil
+				}
+			}
+
+			// Filtered block (idx != nil): try packed hex16 decode if not already decoded.
+			slot := keyExpr.path*kindSlots + int(vec.KindString) - 1
+			if w.state[slot] != slotDecoded {
+				ok, err := b.DecodePackedHex16(ref, &w.hexCol)
+				if err != nil {
+					return err
+				}
+				if ok {
+					hc := &w.hexCol
+					switch hc.Layout {
+					case vec.Const:
+						gotVal, gotNull := false, false
+						for _, r := range idx {
+							if hc.IsValid(int(r)) {
+								if !gotVal {
+									gotVal = true
+									if hc.HasEmpty {
+										if err := addBytes(wr, nil, id); err != nil {
+											return err
+										}
+									} else if err := addHex(wr, hc.Values[0][0], hc.Values[0][1], id); err != nil {
+										return err
+									}
+								}
+							} else if !opts.DropNulls && !gotNull {
+								gotNull = true
+								sawAny[id] = true
+								wr.AddNull()
+							}
+							if gotVal && (gotNull || opts.DropNulls) {
+								break
+							}
+						}
+
+						return nil
+					case vec.Dict:
+						for _, r := range idx {
+							ri := int(r)
+							if !hc.IsValid(ri) {
+								if !opts.DropNulls {
+									sawAny[id] = true
+									wr.AddNull()
+								}
+
+								continue
+							}
+							code := hc.Code(ri)
+							if hc.HasEmpty {
+								if code == 0 {
+									if err := addBytes(wr, nil, id); err != nil {
+										return err
+									}
+								} else {
+									k := hc.Values[code-1]
+									if err := addHex(wr, k[0], k[1], id); err != nil {
+										return err
+									}
+								}
+							} else {
+								k := hc.Values[code]
+								if err := addHex(wr, k[0], k[1], id); err != nil {
+									return err
+								}
+							}
+						}
+
+						return nil
+					default:
+						for _, r := range idx {
+							ri := int(r)
+							if !hc.IsValid(ri) {
+								if !opts.DropNulls {
+									sawAny[id] = true
+									wr.AddNull()
+								}
+
+								continue
+							}
+							if hc.Empty != nil && hc.Empty.Get(ri) {
+								if err := addBytes(wr, nil, id); err != nil {
+									return err
+								}
+							} else {
+								k := hc.Values[ri]
+								if err := addHex(wr, k[0], k[1], id); err != nil {
+									return err
+								}
+							}
+						}
+
+						return nil
+					}
+				}
+			}
+
+			c, err := w.column(keyExpr.path, vec.KindString)
+			if err != nil {
+				return err
+			}
+			for _, r := range idx {
+				ri := int(r)
+				if c == nil || !c.IsValid(ri) {
+					if !opts.DropNulls {
+						sawAny[id] = true
+						wr.AddNull()
+					}
+
+					continue
+				}
+				if err := addBytes(wr, c.Bytes(ri), id); err != nil {
+					return err
+				}
+			}
+
+			return nil
+		}
+
+		// General path: computed expressions or mixed-kind columns.
+		o, err := w.operand(keyExpr, rows, idx)
+		if err != nil {
+			return err
+		}
+		for j := 0; j < rows; j++ {
+			r := j
+			if idx != nil && !o.dense {
+				r = int(idx[j])
+			}
+			if err := addVal(wr, o.at(r), id); err != nil {
+				return err
+			}
+		}
+
+		return nil
+	}
+
+	if _, err := snap.Scan(ctx, scan, blockFn); err != nil {
+		return nil, budget.Check(err)
+	}
+	for id, wr := range writers {
+		if wr == nil {
+			continue
+		}
+		if err := wr.Flush(); err != nil {
+			return nil, budget.Check(err)
+		}
+		if sawAny[id] {
+			vs.metaMu.Lock()
+			vs.hasAny = true
+			vs.metaMu.Unlock()
+		}
+	}
+	if err := vs.Freeze(ctx); err != nil {
+		return nil, budget.Check(err)
+	}
+
+	return vs, nil
+}
+
+// IntersectValueSet scans plan (a 1-column Project over a Scan) over snap,
+// probes each row's value against frozen probe (covering shards
+// [shardStart, shardEnd)), and writes matching values into dst.
+func IntersectValueSet(ctx context.Context, snap *colstore.Snapshot, plan Node, opts ValueSetOptions, probe, dst *ValueSet, shardStart, shardEnd int) error {
+	q, err := compile(snap, plan)
+	if err != nil {
+		return err
+	}
+	if q.agg != nil || len(q.order) != 0 || q.limit != 0 || q.rest || len(q.rowExprs) != 1 {
+		return unsupported("semi-join probe requires a single-column scan projection")
+	}
+	n, done := valueSetWorkers(opts.Workers)
+	defer done()
+
+	budget := opts.Budget
+	if budget == nil {
+		budget = mem.BudgetFrom(ctx)
+	}
+	op := opts.Op
+	if op == "" {
+		op = "subquery"
+	}
+
+	x := &execution{ctx: ctx, budget: budget, op: op, q: q, workers: make([]*worker, n)}
+	defer x.release()
+
+	writers := make([]*ValueSetWriter, n)
+	hexBufs := make([][][2]uint64, n)
+	keyExpr := q.rowExprs[0]
+	sharded := shardEnd > 0
+
+	scan := q.opts
+	scan.Workers = n
+	if opts.Forgetful {
+		scan.Condition = ""
+	}
+	if x.scanText = opts.ScanText; x.scanText {
+		scanText(q, &scan)
+	}
+	x.condition = scan.Condition
+
+	probeHex := func(wr *ValueSetWriter, lo, hi uint64) error {
+		inShard := !sharded
+		if sharded {
+			si := int(hashHex16(lo, hi) & valueSetMask)
+			inShard = si >= shardStart && si < shardEnd
+		}
+		if inShard && probe.ContainsHex16(lo, hi) {
+			if err := wr.AddHex16(lo, hi); err != nil {
+				return err
+			}
+		}
+		if (!sharded || shardStart == 0) && probe.HasNumber() && hexMayBeNumeric(lo, hi) {
+			buf := part.FormatHex32Array(lo, hi)
+			if num, ok := numberText(buf[:]); ok && probe.Numbers().HasValue(num) {
+				return dst.AddValue(num)
+			}
+		}
+
+		return nil
+	}
+
+	probeBytes := func(wr *ValueSetWriter, b []byte) error {
+		if len(b) == 32 {
+			if lo, hi, ok := part.ParseHex32(b); ok {
+				return probeHex(wr, lo, hi)
+			}
+		}
+		inShard := !sharded
+		if sharded {
+			si := int(vec.Hash(b) & valueSetMask)
+			inShard = si >= shardStart && si < shardEnd
+		}
+		if inShard && probe.ContainsBytes(b) {
+			if err := wr.AddBytes(b); err != nil {
+				return err
+			}
+		}
+		if (!sharded || shardStart == 0) && probe.HasNumber() {
+			if num, ok := numberText(b); ok && probe.Numbers().HasValue(num) {
+				return dst.AddValue(num)
+			}
+		}
+
+		return nil
+	}
+
+	probeVal := func(wr *ValueSetWriter, v Value) error {
+		switch v.Kind {
+		case KindAny, vec.KindNull, vec.KindVariant:
+			return nil
+		case vec.KindString:
+			return probeBytes(wr, v.Bytes)
+		case vec.KindInt, vec.KindFloat:
+			if probe.NumericTexts().HasValue(v) {
+				if err := dst.addNumericText(v); err != nil {
+					return err
+				}
+			}
+			if (!sharded || shardStart == 0) && probe.Numbers().HasValue(v) {
+				return dst.AddValue(v)
+			}
+
+			return nil
+		case vec.KindBool:
+			if (!sharded || shardStart == 0) && probe.HasBool() {
+				if is, known := probe.Holds(v); is && known {
+					return dst.AddValue(v)
+				}
+			}
+
+			return nil
+		}
+
+		return nil
+	}
+
+	blockFn := func(id int, p *part.Part, b *part.Block) error {
+		if err := ctx.Err(); err != nil {
+			return budget.Check(err)
+		}
+		if err := budget.Err(); err != nil {
+			return err
+		}
+		w := x.workers[id]
+		if w == nil {
+			w = newWorker(x)
+			x.workers[id] = w
+			writers[id] = dst.NewWriter(ctx, 0)
+		}
+		wr := writers[id]
+		w.open(p, b)
+
+		var idx []uint32
+		rows := w.rows
+		if q.filter != nil {
+			v, _, err := w.evalBlock()
+			if err != nil {
+				return err
+			}
+			switch v {
+			case none:
+				return nil
+			case some:
+				s := &w.sels[0]
+				if s.listed {
+					idx = s.list
+				} else {
+					idx = vec.MaskIndexes(w.idx[:0], s.mask)
+					w.idx = idx
+				}
+				rows = len(idx)
+				if rows == 0 {
+					return nil
+				}
+			}
+		}
+
+		if keyExpr.op == OpColumn && onlyStringInBlock(w, keyExpr.path, keyExpr.kind) {
+			ref := w.ref(keyExpr.path, vec.KindString)
+			if ref == nil {
+				return nil
+			}
+			if idx == nil {
+				vals, hasEmpty, ok, err := b.DecodePackedHex16Values(ref, hexBufs[id])
+				if err != nil {
+					return err
+				}
+				if ok {
+					hexBufs[id] = vals
+					if hasEmpty {
+						if err := probeBytes(wr, nil); err != nil {
+							return err
+						}
+					}
+					for _, k := range vals {
+						if err := probeHex(wr, k[0], k[1]); err != nil {
+							return err
+						}
+					}
+
+					return nil
+				}
+				c, err := w.column(keyExpr.path, vec.KindString)
+				if err != nil || c == nil {
+					return err
+				}
+				switch c.Layout {
+				case vec.Const:
+					return probeBytes(wr, c.DictValue(0))
+				case vec.Dict:
+					dn := c.DictLen()
+					for code := 0; code < dn; code++ {
+						if err := probeBytes(wr, c.DictValue(code)); err != nil {
+							return err
+						}
+					}
+
+					return nil
+				default:
+					for r := 0; r < w.rows; r++ {
+						if c.IsValid(r) {
+							if err := probeBytes(wr, c.Bytes(r)); err != nil {
+								return err
+							}
+						}
+					}
+
+					return nil
+				}
+			}
+
+			slot := keyExpr.path*kindSlots + int(vec.KindString) - 1
+			if w.state[slot] != slotDecoded {
+				ok, err := b.DecodePackedHex16(ref, &w.hexCol)
+				if err != nil {
+					return err
+				}
+				if ok {
+					hc := &w.hexCol
+					switch hc.Layout {
+					case vec.Const:
+						for _, r := range idx {
+							if hc.IsValid(int(r)) {
+								if hc.HasEmpty {
+									return probeBytes(wr, nil)
+								}
+
+								return probeHex(wr, hc.Values[0][0], hc.Values[0][1])
+							}
+						}
+
+						return nil
+					case vec.Dict:
+						for _, r := range idx {
+							ri := int(r)
+							if !hc.IsValid(ri) {
+								continue
+							}
+							code := hc.Code(ri)
+							if hc.HasEmpty {
+								if code == 0 {
+									if err := probeBytes(wr, nil); err != nil {
+										return err
+									}
+								} else {
+									k := hc.Values[code-1]
+									if err := probeHex(wr, k[0], k[1]); err != nil {
+										return err
+									}
+								}
+							} else {
+								k := hc.Values[code]
+								if err := probeHex(wr, k[0], k[1]); err != nil {
+									return err
+								}
+							}
+						}
+
+						return nil
+					default:
+						for _, r := range idx {
+							ri := int(r)
+							if !hc.IsValid(ri) {
+								continue
+							}
+							if hc.Empty != nil && hc.Empty.Get(ri) {
+								if err := probeBytes(wr, nil); err != nil {
+									return err
+								}
+							} else {
+								k := hc.Values[ri]
+								if err := probeHex(wr, k[0], k[1]); err != nil {
+									return err
+								}
+							}
+						}
+
+						return nil
+					}
+				}
+			}
+
+			c, err := w.column(keyExpr.path, vec.KindString)
+			if err != nil || c == nil {
+				return err
+			}
+			for _, r := range idx {
+				ri := int(r)
+				if c.IsValid(ri) {
+					if err := probeBytes(wr, c.Bytes(ri)); err != nil {
+						return err
+					}
+				}
+			}
+
+			return nil
+		}
+
+		o, err := w.operand(keyExpr, rows, idx)
+		if err != nil {
+			return err
+		}
+		for j := 0; j < rows; j++ {
+			r := j
+			if idx != nil && !o.dense {
+				r = int(idx[j])
+			}
+			if err := probeVal(wr, o.at(r)); err != nil {
+				return err
+			}
+		}
+
+		return nil
+	}
+
+	if _, err := snap.Scan(ctx, scan, blockFn); err != nil && !errors.Is(err, errEnough) {
+		return budget.Check(err)
+	}
+	for _, wr := range writers {
+		if wr == nil {
+			continue
+		}
+		if err := wr.Flush(); err != nil {
+			return budget.Check(err)
+		}
+	}
+
+	return budget.Err()
+}

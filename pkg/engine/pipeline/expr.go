@@ -20,7 +20,12 @@ type Expr struct {
 
 // NewExpr prepares a value; now is the time that relative times count from.
 func NewExpr(e ir.Expr, now time.Time) (*Expr, error) {
-	x, err := irplan.Expr(e, irplan.Options{Now: now})
+	return NewExprWithOptions(e, irplan.Options{Now: now})
+}
+
+// NewExprWithOptions prepares a value using the provided translation options.
+func NewExprWithOptions(e ir.Expr, opts irplan.Options) (*Expr, error) {
+	x, err := irplan.Expr(e, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -31,7 +36,12 @@ func NewExpr(e ir.Expr, now time.Time) (*Expr, error) {
 // NewCond prepares a condition, which a row passes as it passes the filter
 // of a scan.
 func NewCond(e ir.Expr, now time.Time) (*Expr, error) {
-	x, err := irplan.Cond(e, irplan.Options{Now: now})
+	return NewCondWithOptions(e, irplan.Options{Now: now})
+}
+
+// NewCondWithOptions prepares a condition using the provided translation options.
+func NewCondWithOptions(e ir.Expr, opts irplan.Options) (*Expr, error) {
+	x, err := irplan.Cond(e, opts)
 	if err != nil {
 		return nil, err
 	}

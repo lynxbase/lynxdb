@@ -47,8 +47,11 @@ func TestDefaultConfig(t *testing.T) {
 	if cfg.Ingest.ESCompat.ClusterName != "lynxdb" {
 		t.Errorf("expected ES cluster name lynxdb, got %q", cfg.Ingest.ESCompat.ClusterName)
 	}
-	if cfg.Ingest.OTLP.HTTPListen != "localhost:4318" {
-		t.Errorf("expected OTLP HTTP listen localhost:4318, got %q", cfg.Ingest.OTLP.HTTPListen)
+	if cfg.Ingest.OTLP.HTTPListen != "" {
+		t.Errorf("expected OTLP HTTP listen empty by default, got %q", cfg.Ingest.OTLP.HTTPListen)
+	}
+	if cfg.Ingest.OTLP.GRPCListen != "" {
+		t.Errorf("expected OTLP gRPC listen empty by default, got %q", cfg.Ingest.OTLP.GRPCListen)
 	}
 	if cfg.Ingest.OTLP.GRPCMaxRecvBytes != 16*MB {
 		t.Errorf("expected OTLP gRPC max recv 16mb, got %s", cfg.Ingest.OTLP.GRPCMaxRecvBytes)

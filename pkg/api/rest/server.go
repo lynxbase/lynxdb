@@ -89,6 +89,7 @@ func NewServer(cfg Config) (*Server, error) {
 		PartDictionary: cfg.Storage.PartDictionary,
 		NoWordIndex:    !cfg.Storage.WordIndexOn(),
 		MaxConcurrent:  cfg.Query.MaxConcurrent,
+		MaxMemory:      int64(cfg.Query.MaxMemory),
 		JobTTL:         cfg.Query.JobTTL,
 		Logger:         cfg.Logger,
 	})
@@ -119,6 +120,8 @@ func newServer(cfg Config, db *database.DB) (*Server, error) {
 		}
 		if cfg.Query.SyncTimeout > 0 {
 			runtimeCfg.Query = cfg.Query
+		} else if cfg.Query.MaxMemory > 0 {
+			runtimeCfg.Query.MaxMemory = cfg.Query.MaxMemory
 		}
 		if cfg.Ingest.MaxBodySize > 0 {
 			runtimeCfg.Ingest = cfg.Ingest

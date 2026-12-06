@@ -332,7 +332,7 @@ func (t *ByteTable) IDs(ids []uint32, hashes []uint64, keys *Keys, warm []int64,
 		}
 		loc := uint32(s >> 32)
 		touched ^= uint64(t.pages[loc>>tablePageBits][loc&(tablePage-1)])
-		if warm != nil {
+		if stride > 0 && len(warm) > 0 {
 			touched ^= uint64(warm[int(uint32(s)&idMask-1)*stride])
 		}
 	}

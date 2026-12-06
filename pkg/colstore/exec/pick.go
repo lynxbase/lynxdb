@@ -314,7 +314,10 @@ func (x *execution) finish(snap *colstore.Snapshot, sinks []*sink) ([]Column, in
 	}
 	q := x.q
 	if !q.early {
-		out, n := gather(q, sinks)
+		out, n, err := gather(x.ctx, q, sinks, x.budget, x.op)
+		if err != nil {
+			return nil, 0, err
+		}
 		if x.pageRows > 0 && n > x.pageRows {
 			n, x.hasMore = x.pageRows, true
 			for i := range out {
@@ -330,15 +333,25 @@ func (x *execution) finish(snap *colstore.Snapshot, sinks []*sink) ([]Column, in
 	// The sinks hold every group as the aggregate left it: the located
 	// values are read first, and what the plan does above the aggregate
 	// runs over all groups at once.
+	rawAcct := mem.NewAccount(x.budget, x.op)
+	defer rawAcct.ReleaseAll()
 	raw := make([]colVec, len(q.agg.names))
 	if len(sinks) == 1 {
 		raw = sinks[0].cols
 	} else {
+		if need := estimateMergedBytes(len(raw), sinks); need > 0 {
+			if err := rawAcct.ReserveNow(need); err != nil {
+				return nil, 0, err
+			}
+		}
 		reserveAll(raw, sinks)
 		for _, s := range sinks {
 			for c := range raw {
 				raw[c].appendAll(&s.cols[c])
 			}
+		}
+		if err := rawAcct.SetNow(colVecsHeld(raw)); err != nil {
+			return nil, 0, err
 		}
 	}
 	n := raw[0].len()
@@ -357,10 +370,18 @@ func (x *execution) finish(snap *colstore.Snapshot, sinks []*sink) ([]Column, in
 	}
 	var last sink
 	last.initFinal(q)
+	last.initBudget(x.budget, x.op)
+	defer last.acct.ReleaseAll()
 	if n > 0 {
-		last.add(out)
+		if err := last.add(out); err != nil {
+			return nil, 0, err
+		}
 	}
-	out, n = gather(q, []*sink{&last})
+	var err error
+	out, n, err = gather(x.ctx, q, []*sink{&last}, x.budget, x.op)
+	if err != nil {
+		return nil, 0, err
+	}
 
 	return x.shown(snap, out, n)
 }

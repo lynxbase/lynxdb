@@ -53,8 +53,8 @@ const (
 	// LYNXDB_INGEST_OTLP_GRPC_MAX_RECV_BYTES is the OTLP/gRPC max receive message size.
 	// YAML key: ingest.otlp.grpc_max_recv_bytes. Default: 16mb.
 	LYNXDB_INGEST_OTLP_GRPC_MAX_RECV_BYTES = "LYNXDB_INGEST_OTLP_GRPC_MAX_RECV_BYTES"
-	// LYNXDB_INGEST_OTLP_HTTP_LISTEN is the canonical OTLP/HTTP listen address (empty = disabled).
-	// YAML key: ingest.otlp.http_listen. Default: localhost:4318.
+	// LYNXDB_INGEST_OTLP_HTTP_LISTEN is the OTLP/HTTP listen address (empty = disabled).
+	// YAML key: ingest.otlp.http_listen. Default: "".
 	LYNXDB_INGEST_OTLP_HTTP_LISTEN = "LYNXDB_INGEST_OTLP_HTTP_LISTEN"
 	// LYNXDB_INGEST_SPLUNK_HEC_ENABLED is the enable Splunk HEC-compatible routes.
 	// YAML key: ingest.splunk_hec.enabled. Default: true.
@@ -74,6 +74,9 @@ const (
 	// LYNXDB_QUERY_MAX_CONCURRENT is the max concurrent queries.
 	// YAML key: query.max_concurrent. Default: 32.
 	LYNXDB_QUERY_MAX_CONCURRENT = "LYNXDB_QUERY_MAX_CONCURRENT"
+	// LYNXDB_QUERY_MAX_MEMORY is the max memory one query may hold (0 = unlimited).
+	// YAML key: query.max_memory. Default: 32gb.
+	LYNXDB_QUERY_MAX_MEMORY = "LYNXDB_QUERY_MAX_MEMORY"
 	// LYNXDB_QUERY_MAX_RESULT_LIMIT is the maximum allowed result row limit.
 	// YAML key: query.max_result_limit. Default: 50000.
 	LYNXDB_QUERY_MAX_RESULT_LIMIT = "LYNXDB_QUERY_MAX_RESULT_LIMIT"

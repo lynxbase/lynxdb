@@ -647,7 +647,8 @@ type refGroup struct {
 
 type refAgg struct {
 	rows, values, ints, floats int64
-	sumInt, minInt, maxInt     int64
+	sumInt                     vec.Int128
+	minInt, maxInt             int64
 	sumFloat, minFloat, maxFlt float64
 	distinct                   map[string]struct{}
 	numbers                    []float64
@@ -930,28 +931,36 @@ func refRun(rows []refRow, plan exec.Node) ([][]exec.Value, []string) {
 // over rows.
 func refTotals(e *exec.Expr, rows [][]exec.Value, names []string) *exec.Expr {
 	if e.Op == exec.OpTotal {
-		sum, floats, any := 0.0, false, false
-		whole := int64(0)
+		var whole vec.Int128
+		fsum, floats, any := 0.0, false, false
 		for _, row := range rows {
 			for c, name := range names {
 				if name != e.Args[0].Path {
 					continue
 				}
-				if x, ok := refNumber(row[c]); ok {
-					sum, any = sum+x, true
-					whole += row[c].Int
-					floats = floats || row[c].Kind == vec.KindFloat
+				switch row[c].Kind {
+				case vec.KindInt:
+					whole.AddInt64(row[c].Int)
+					any = true
+				case vec.KindFloat:
+					fsum, floats, any = fsum+row[c].Float, true, true
+				default:
+					if x, ok := refNumber(row[c]); ok {
+						fsum, floats, any = fsum+x, true, true
+					}
 				}
 			}
 		}
 		switch {
 		case !any:
 			return &exec.Expr{Op: exec.OpLiteral}
-		case floats:
-			return exec.Float(sum)
+		case !floats:
+			if v, ok := whole.Int64(); ok {
+				return exec.Int(v)
+			}
 		}
 
-		return exec.Int(whole)
+		return exec.Float(whole.Float64() + fsum)
 	}
 	if len(e.Args) == 0 {
 		return e
@@ -1183,7 +1192,7 @@ func refAggregate(rows []refRow, agg *exec.Aggregate) ([][]exec.Value, []string)
 			case vec.KindInt:
 				st.numbers = append(st.numbers, float64(v.Int))
 				st.ints++
-				st.sumInt += v.Int
+				st.sumInt.AddInt64(v.Int)
 				st.minInt, st.maxInt = min(st.minInt, v.Int), max(st.maxInt, v.Int)
 			case vec.KindFloat:
 				st.numbers = append(st.numbers, v.Float)
@@ -1196,7 +1205,7 @@ func refAggregate(rows []refRow, agg *exec.Aggregate) ([][]exec.Value, []string)
 				if n, ok := refNumeric(v); ok && n.Kind == vec.KindInt {
 					st.numbers = append(st.numbers, float64(n.Int))
 					st.ints++
-					st.sumInt += n.Int
+					st.sumInt.AddInt64(n.Int)
 					st.minInt, st.maxInt = min(st.minInt, n.Int), max(st.maxInt, n.Int)
 
 					break
@@ -1322,7 +1331,7 @@ func refFinish(a exec.Agg, st *refAgg, float bool) exec.Value {
 	}
 	switch a.Func {
 	case exec.Avg:
-		return floatValue((float64(st.sumInt) + st.sumFloat) / float64(n))
+		return floatValue((st.sumInt.Float64() + st.sumFloat) / float64(n))
 	case exec.Var, exec.Stdev, exec.VarPop, exec.StdevPop:
 		div := n
 		if a.Func == exec.Var || a.Func == exec.Stdev {
@@ -1346,10 +1355,12 @@ func refFinish(a exec.Agg, st *refAgg, float bool) exec.Value {
 		return floatValue(math.Sqrt(spread / float64(div)))
 	case exec.Sum:
 		if !float {
-			return intValue(st.sumInt)
+			if v, ok := st.sumInt.Int64(); ok {
+				return intValue(v)
+			}
 		}
 
-		return floatValue(float64(st.sumInt) + st.sumFloat)
+		return floatValue(st.sumInt.Float64() + st.sumFloat)
 	case exec.Min:
 		switch {
 		case !float:

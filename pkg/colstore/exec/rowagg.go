@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"math"
 	"sort"
+	"unsafe"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore/variant"
 	"github.com/lynxbase/lynxdb/pkg/mem"
@@ -36,8 +37,9 @@ type Accumulator struct {
 	// floats tells, per argument, whether a float was read.
 	floats []bool
 	// seq numbers every row added to break ties when merging pick states.
-	seq int64
-	col colVec
+	seq  int64
+	col  colVec
+	acct mem.Account
 }
 
 // accSlot is the state of one aggregate of one group that holds values:
@@ -87,17 +89,33 @@ func NewAccumulator(aggs []RowAgg) (*Accumulator, error) {
 	return a, nil
 }
 
+// SetBudget attaches b to the accumulator's arena and state buffers under op.
+func (a *Accumulator) SetBudget(b *mem.Budget, op string) {
+	a.arena.SetBudget(b, op)
+	a.acct.Init(b, op)
+}
+
 // Release gives up the memory of the states.
-func (a *Accumulator) Release() { a.arena.Free() }
+func (a *Accumulator) Release() {
+	a.arena.Free()
+	a.words = nil
+	a.slots = nil
+	a.acct.ReleaseAll()
+}
 
 // group returns the words of group g, which it adds with every group below
 // it.
 func (a *Accumulator) group(g int) []int64 {
 	stride := len(a.plan.words)
+	prevWords, prevSlots := cap(a.words), cap(a.slots)
 	for a.groups <= g {
 		a.words = append(a.words, a.plan.init...)
 		a.slots = append(a.slots, make([]accSlot, len(a.aggs))...)
 		a.groups++
+	}
+	if cap(a.words) != prevWords || cap(a.slots) != prevSlots {
+		delta := 8*int64(cap(a.words)-prevWords) + int64(cap(a.slots)-prevSlots)*int64(unsafe.Sizeof(accSlot{}))
+		_ = a.acct.Add(delta)
 	}
 
 	return a.words[g*stride : (g+1)*stride]
@@ -132,7 +150,11 @@ func (a *Accumulator) Add(g int, args []Value, at int64) {
 				most = a.aggs[i].Size
 			}
 			if len(s.values) < most {
-				s.values = append(s.values, ownValue(Value{}, v))
+				prevCap := cap(s.values)
+				v := ownValue(Value{}, v)
+				s.values = append(s.values, v)
+				delta := int64(len(v.Bytes)) + int64(cap(s.values)-prevCap)*int64(unsafe.Sizeof(Value{}))
+				_ = a.acct.Add(delta)
 			}
 		case Values:
 			at := sort.Search(len(s.values), func(j int) bool { return compareValues(s.values[j], v) >= 0 })
@@ -142,14 +164,23 @@ func (a *Accumulator) Add(g int, args []Value, at int64) {
 			if len(s.values) == MaxListed {
 				s.values = s.values[:MaxListed-1]
 			}
+			prevCap := cap(s.values)
 			s.values = append(s.values, Value{})
 			copy(s.values[at+1:], s.values[at:])
-			s.values[at] = ownValue(Value{}, v)
+			ov := ownValue(Value{}, v)
+			s.values[at] = ov
+			delta := int64(len(ov.Bytes)) + int64(cap(s.values)-prevCap)*int64(unsafe.Sizeof(Value{}))
+			_ = a.acct.Add(delta)
 		case CountDistinct:
 			if s.distinct == nil {
 				s.distinct = map[[2]uint64]struct{}{}
+				_ = a.acct.Add(64)
 			}
+			before := len(s.distinct)
 			s.distinct[distinctHash128(v)] = struct{}{}
+			if len(s.distinct) > before {
+				_ = a.acct.Add(24)
+			}
 		default:
 			a.feed(o.arg, w, v)
 		}
@@ -269,7 +300,7 @@ func (a *Accumulator) number(arg *aggArg, w []int64, v Value, text bool) {
 			case wordCountInt:
 				*word++
 			case wordSumInt:
-				*word += v.Int
+				addInt64Words(w[wi:wi+2], v.Int)
 			case wordMinInt:
 				*word = min(*word, v.Int)
 			case wordMaxInt:

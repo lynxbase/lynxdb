@@ -11,6 +11,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/engine/pipeline"
 	"github.com/lynxbase/lynxdb/pkg/event"
 	"github.com/lynxbase/lynxdb/pkg/ir"
+	"github.com/lynxbase/lynxdb/pkg/mem"
 )
 
 // mapIterator streams rows through f, which returns zero or more rows per
@@ -52,29 +53,60 @@ type blockingIterator struct {
 	out   []map[string]event.Value
 	off   int
 	done  bool
+	acct  mem.Account
 }
 
 func newBlockingIterator(child pipeline.Iterator, batch int, f func([]map[string]event.Value) []map[string]event.Value) *blockingIterator {
 	return &blockingIterator{child: child, batch: batch, f: f}
 }
 
-func (b *blockingIterator) Init(ctx context.Context) error { return b.child.Init(ctx) }
-func (b *blockingIterator) Close() error                   { return b.child.Close() }
+func (b *blockingIterator) Init(ctx context.Context) error {
+	b.acct.Init(mem.BudgetFrom(ctx), "query")
+
+	return b.child.Init(ctx)
+}
+
+func (b *blockingIterator) Close() error {
+	b.out = nil
+	b.acct.ReleaseAll()
+
+	return b.child.Close()
+}
 
 func (b *blockingIterator) Next(ctx context.Context) (*pipeline.Batch, error) {
 	if !b.done {
+		budget := mem.BudgetFrom(ctx)
 		var rows []map[string]event.Value
 		for {
+			if err := ctx.Err(); err != nil {
+				b.acct.ReleaseAll()
+
+				return nil, budget.Check(err)
+			}
 			in, err := b.child.Next(ctx)
 			if err != nil {
-				return nil, err
+				b.acct.ReleaseAll()
+
+				return nil, budget.Check(err)
 			}
 			if in == nil {
 				break
 			}
 			for i := 0; i < in.Len; i++ {
-				rows = append(rows, in.Row(i))
+				prevCap := cap(rows)
+				r := in.Row(i)
+				rows = append(rows, r)
+				if err := b.acct.Add(pipeline.RowBytes(r) + 8*int64(cap(rows)-prevCap)); err != nil {
+					b.acct.ReleaseAll()
+
+					return nil, err
+				}
 			}
+		}
+		if err := b.acct.Flush(); err != nil {
+			b.acct.ReleaseAll()
+
+			return nil, err
 		}
 		b.out = b.f(rows)
 		b.done = true
@@ -171,6 +203,7 @@ type zipIterator struct {
 	loaded      bool
 	pos         int
 	leftDone    bool
+	acct        mem.Account
 }
 
 func newZipIterator(left, right pipeline.Iterator, override bool, batch int) *zipIterator {
@@ -178,6 +211,7 @@ func newZipIterator(left, right pipeline.Iterator, override bool, batch int) *zi
 }
 
 func (z *zipIterator) Init(ctx context.Context) error {
+	z.acct.Init(mem.BudgetFrom(ctx), "appendcols")
 	if err := z.left.Init(ctx); err != nil {
 		return err
 	}
@@ -185,6 +219,8 @@ func (z *zipIterator) Init(ctx context.Context) error {
 }
 
 func (z *zipIterator) Close() error {
+	z.rightRows = nil
+	z.acct.ReleaseAll()
 	err := z.left.Close()
 	if e := z.right.Close(); err == nil {
 		err = e
@@ -194,7 +230,7 @@ func (z *zipIterator) Close() error {
 
 func (z *zipIterator) Next(ctx context.Context) (*pipeline.Batch, error) {
 	if !z.loaded {
-		rows, err := pipeline.CollectAll(ctx, z.right)
+		rows, err := pipeline.CollectAllInto(ctx, z.right, &z.acct)
 		if err != nil {
 			return nil, err
 		}
@@ -245,35 +281,90 @@ func keyOf(exprs []*pipeline.Expr, row map[string]event.Value) (key string, null
 	return string(b), null
 }
 
+type dedupIterator struct {
+	child       pipeline.Iterator
+	keys        []*pipeline.Expr
+	count       int64
+	nulls       ir.DedupNulls
+	consecutive bool
+	batch       int
+	seen        map[string]int64
+	last        string
+	run         int64
+	acct        mem.Account
+}
+
 func newDedupIterator(child pipeline.Iterator, keys []*pipeline.Expr, count int64, nulls ir.DedupNulls, consecutive bool, batch int) pipeline.Iterator {
-	seen := map[string]int64{}
-	last := ""
-	run := int64(0)
-	return newMapIterator(child, batch, func(row map[string]event.Value) []map[string]event.Value {
-		k, null := keyOf(keys, row)
-		if null && nulls != ir.DedupNullGroups {
-			if nulls == ir.DedupKeepNulls {
-				return []map[string]event.Value{row}
-			}
-			return nil
+	return &dedupIterator{
+		child:       child,
+		keys:        keys,
+		count:       count,
+		nulls:       nulls,
+		consecutive: consecutive,
+		batch:       batch,
+		seen:        map[string]int64{},
+	}
+}
+
+func (d *dedupIterator) Init(ctx context.Context) error {
+	d.acct.Init(mem.BudgetFrom(ctx), "dedup")
+
+	return d.child.Init(ctx)
+}
+
+func (d *dedupIterator) Close() error {
+	d.seen = nil
+	d.acct.ReleaseAll()
+
+	return d.child.Close()
+}
+
+func (d *dedupIterator) Next(ctx context.Context) (*pipeline.Batch, error) {
+	budget := mem.BudgetFrom(ctx)
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, budget.Check(err)
 		}
-		if consecutive {
-			if k == last {
-				run++
-			} else {
-				last, run = k, 1
-			}
-			if run > count {
-				return nil
-			}
-			return []map[string]event.Value{row}
+		in, err := d.child.Next(ctx)
+		if err != nil || in == nil {
+			return nil, budget.Check(err)
 		}
-		seen[k]++
-		if seen[k] > count {
-			return nil
+		var out []map[string]event.Value
+		for i := 0; i < in.Len; i++ {
+			row := in.Row(i)
+			k, null := keyOf(d.keys, row)
+			if null && d.nulls != ir.DedupNullGroups {
+				if d.nulls == ir.DedupKeepNulls {
+					out = append(out, row)
+				}
+				continue
+			}
+			if d.consecutive {
+				if k == d.last {
+					d.run++
+				} else {
+					d.last, d.run = k, 1
+				}
+				if d.run <= d.count {
+					out = append(out, row)
+				}
+				continue
+			}
+			prev := d.seen[k]
+			if prev == 0 {
+				if err := d.acct.Add(int64(len(k)) + 32); err != nil {
+					return nil, err
+				}
+			}
+			d.seen[k] = prev + 1
+			if prev+1 <= d.count {
+				out = append(out, row)
+			}
 		}
-		return []map[string]event.Value{row}
-	})
+		if len(out) > 0 {
+			return pipeline.BatchFromRows(out), nil
+		}
+	}
 }
 
 // joinIterator is a hash join: it builds a table of the right input keyed
@@ -290,9 +381,11 @@ type joinIterator struct {
 	matched  []bool
 	built    bool
 	tailDone bool
+	acct     mem.Account
 }
 
 func (j *joinIterator) Init(ctx context.Context) error {
+	j.acct.Init(mem.BudgetFrom(ctx), "join")
 	if err := j.left.Init(ctx); err != nil {
 		return err
 	}
@@ -300,6 +393,10 @@ func (j *joinIterator) Init(ctx context.Context) error {
 }
 
 func (j *joinIterator) Close() error {
+	j.rows = nil
+	j.matched = nil
+	j.table = nil
+	j.acct.ReleaseAll()
 	err := j.left.Close()
 	if e := j.right.Close(); err == nil {
 		err = e
@@ -308,19 +405,55 @@ func (j *joinIterator) Close() error {
 }
 
 func (j *joinIterator) build(ctx context.Context) error {
-	rows, err := pipeline.CollectAll(ctx, j.right)
+	budget := mem.BudgetFrom(ctx)
+	rows, err := pipeline.CollectAllInto(ctx, j.right, &j.acct)
 	if err != nil {
 		return err
 	}
 	j.rows = rows
+	// Reserve matched slice and initial hash table bucket capacity before allocating.
+	baseBytes := int64(len(rows)) + int64(len(rows))*48
+	if err := j.acct.ReserveNow(baseBytes); err != nil {
+		j.rows = nil
+		j.acct.ReleaseAll()
+
+		return err
+	}
 	j.matched = make([]bool, len(rows))
 	j.table = make(map[string][]int, len(rows))
 	for i, r := range rows {
+		if i&0x3FF == 0 {
+			if err := ctx.Err(); err != nil {
+				j.rows, j.matched, j.table = nil, nil, nil
+				j.acct.ReleaseAll()
+
+				return budget.Check(err)
+			}
+		}
 		k, null := keyOf(j.rightKeys, r)
 		if null {
 			continue
 		}
-		j.table[k] = append(j.table[k], i)
+		prev := j.table[k]
+		prevCap := cap(prev)
+		next := append(prev, i)
+		j.table[k] = next
+		delta := 8 * int64(cap(next)-prevCap)
+		if prev == nil {
+			delta += int64(len(k))
+		}
+		if err := j.acct.Add(delta); err != nil {
+			j.rows, j.matched, j.table = nil, nil, nil
+			j.acct.ReleaseAll()
+
+			return err
+		}
+	}
+	if err := j.acct.Flush(); err != nil {
+		j.rows, j.matched, j.table = nil, nil, nil
+		j.acct.ReleaseAll()
+
+		return err
 	}
 	j.built = true
 	return nil

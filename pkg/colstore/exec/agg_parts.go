@@ -76,5 +76,7 @@ func (x *execution) countParts(snap *colstore.Snapshot) *countedParts {
 // addRows adds rows to the group of key.
 func (a *aggWorker) addRows(key []byte, rows uint64) {
 	g := a.group(key, keyHash(key))
-	a.words[g*a.stride+a.plan.rows] += int64(rows)
+	if a.plan.rows >= 0 {
+		a.words[g*a.stride+a.plan.rows] += int64(rows)
+	}
 }

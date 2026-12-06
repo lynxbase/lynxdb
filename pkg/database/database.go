@@ -17,6 +17,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
 	"github.com/lynxbase/lynxdb/pkg/engine/columnar"
 	"github.com/lynxbase/lynxdb/pkg/ir"
+	"github.com/lynxbase/lynxdb/pkg/mem"
 	"github.com/lynxbase/lynxdb/pkg/query"
 )
 
@@ -67,6 +68,8 @@ type Config struct {
 	// MaxConcurrent bounds the queries that run at once; zero means no
 	// bound.
 	MaxConcurrent int
+	// MaxMemory caps the memory a single query may hold; zero means no limit.
+	MaxMemory int64
 	// JobTTL is how long a finished job stays; zero means five minutes.
 	JobTTL time.Duration
 	Logger *slog.Logger
@@ -82,8 +85,9 @@ type DB struct {
 	core *columnar.DB
 	log  *slog.Logger
 
-	slots chan struct{}
-	jobs  jobs
+	slots     chan struct{}
+	jobs      jobs
+	maxMemory atomic.Int64
 	// expired counts the events refused for being older than the
 	// retention, and told how many of them the log has reported.
 	expired atomic.Int64
@@ -126,6 +130,7 @@ func Open(cfg Config) (*DB, error) {
 		return nil, errors.Join(err, core.Close())
 	}
 	db := &DB{cfg: cfg, core: core, log: cfg.Logger, stop: make(chan struct{})}
+	db.maxMemory.Store(cfg.MaxMemory)
 	db.jobs.byID = map[string]*Job{}
 	if cfg.MaxConcurrent > 0 {
 		db.slots = make(chan struct{}, cfg.MaxConcurrent)
@@ -253,6 +258,29 @@ type QueryOptions struct {
 	// Now is the time that relative times count from; zero means the time
 	// of the call.
 	Now time.Time
+	// MaxMemory overrides the database's per-query memory limit for this
+	// query: > 0 sets the limit in bytes, < 0 disables it, 0 uses the
+	// database default.
+	MaxMemory int64
+}
+
+// SetMaxMemory updates the per-query memory limit used for subsequent queries;
+// zero disables the limit.
+func (db *DB) SetMaxMemory(limit int64) { db.maxMemory.Store(limit) }
+
+// MaxMemory returns the current per-query memory limit in bytes, or 0 if
+// unlimited.
+func (db *DB) MaxMemory() int64 { return db.maxMemory.Load() }
+
+func (db *DB) queryMemoryLimit(opts QueryOptions) int64 {
+	if opts.MaxMemory < 0 {
+		return 0
+	}
+	if opts.MaxMemory > 0 {
+		return opts.MaxMemory
+	}
+
+	return db.maxMemory.Load()
 }
 
 // Query runs a compiled query and returns its rows.
@@ -263,7 +291,28 @@ func (db *DB) Query(ctx context.Context, c *query.Compiled, opts QueryOptions) (
 	}
 	defer release()
 
-	return db.query(ctx, c, opts)
+	budget := mem.BudgetFrom(ctx)
+	if budget == nil {
+		if limit := db.queryMemoryLimit(opts); limit > 0 {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithCancel(ctx)
+			defer cancel()
+			budget = mem.NewBudget(limit, cancel)
+			ctx = mem.WithBudget(ctx, budget)
+		}
+	}
+	res, err := db.query(ctx, c, opts)
+	err = budget.Check(err)
+	if err == nil && res != nil && budget != nil {
+		if resBytes := res.RetainedBytes(); resBytes > 0 {
+			if err2 := budget.Reserve(resBytes, "result"); err2 != nil {
+				return nil, err2
+			}
+			budget.Release(resBytes)
+		}
+	}
+
+	return res, err
 }
 
 // acquire takes a query slot and returns its release.

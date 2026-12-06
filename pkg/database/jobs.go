@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/lynxbase/lynxdb/pkg/engine/columnar"
+	"github.com/lynxbase/lynxdb/pkg/mem"
 	"github.com/lynxbase/lynxdb/pkg/query"
 )
 
@@ -31,13 +32,16 @@ type Job struct {
 
 	cancel context.CancelFunc
 	done   chan struct{}
+	budget *mem.Budget
 
 	mu                     sync.Mutex
 	detached, pageAccepted bool
+	answered               bool
 	rowsPartial            bool
 	state                  JobState
 	finished               time.Time
 	result                 *columnar.Result
+	resultBytes            int64
 	// rows is the number of rows of a result that the job gave up.
 	rows int
 	err  error
@@ -109,11 +113,37 @@ func (j *Job) acceptPage() bool {
 // Cancel stops the job.
 func (j *Job) Cancel() { j.cancel() }
 
-func (j *Job) finish(res *columnar.Result, err error) {
+// MemoryUsed returns the bytes currently charged to the job's memory budget.
+func (j *Job) MemoryUsed() int64 { return j.budget.Used() }
+
+// MemoryPeak returns the peak bytes charged to the job's memory budget.
+func (j *Job) MemoryPeak() int64 { return j.budget.Peak() }
+
+func (j *Job) releaseResultLocked() {
+	if j.result != nil {
+		total, exact := j.result.Total()
+		j.rows, j.rowsPartial, j.result = total, !exact, nil
+	}
+	if j.resultBytes > 0 {
+		j.budget.Release(j.resultBytes)
+		j.resultBytes = 0
+	}
+}
+
+func (j *Job) finish(res *columnar.Result, resBytes int64, err error) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	j.finished = time.Now()
-	j.result, j.err = res, err
+	j.err = err
+	if err == nil && res != nil {
+		if j.answered {
+			total, exact := res.Total()
+			j.rows, j.rowsPartial = total, !exact
+			j.budget.Release(resBytes)
+		} else {
+			j.result, j.resultBytes = res, resBytes
+		}
+	}
 	switch {
 	case err == nil:
 		j.state = JobDone
@@ -132,8 +162,13 @@ func (db *DB) Submit(c *query.Compiled, src string, opts QueryOptions) (*Job, er
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(context.Background())
+	var budget *mem.Budget
+	if limit := db.queryMemoryLimit(opts); limit > 0 {
+		budget = mem.NewBudget(limit, cancel)
+		ctx = mem.WithBudget(ctx, budget)
+	}
 	j := &Job{ID: newJobID(), Query: src, Started: time.Now(), cancel: cancel,
-		done: make(chan struct{}), state: JobRunning}
+		done: make(chan struct{}), state: JobRunning, budget: budget}
 	db.jobs.add(j)
 	if opts.PageBound > 0 {
 		opts.acceptPage = j.acceptPage
@@ -143,7 +178,15 @@ func (db *DB) Submit(c *query.Compiled, src string, opts QueryOptions) (*Job, er
 		defer cancel()
 		defer release()
 		res, err := db.query(ctx, c, opts)
-		j.finish(res, err)
+		err = budget.Check(err)
+		var resBytes int64
+		if err == nil && res != nil && budget != nil {
+			resBytes = res.RetainedBytes()
+			if err2 := budget.Reserve(resBytes, "result"); err2 != nil {
+				res, err, resBytes = nil, err2, 0
+			}
+		}
+		j.finish(res, resBytes, err)
 	}()
 
 	return j, nil
@@ -158,10 +201,8 @@ func (db *DB) Job(id string) (*Job, bool) { return db.jobs.get(id) }
 // second would hold millions otherwise.
 func (db *DB) Answered(j *Job) {
 	j.mu.Lock()
-	if j.result != nil {
-		total, exact := j.result.Total()
-		j.rows, j.rowsPartial, j.result = total, !exact, nil
-	}
+	j.answered = true
+	j.releaseResultLocked()
 	j.mu.Unlock()
 	db.jobs.answered(j.ID)
 }
@@ -228,6 +269,9 @@ func (js *jobs) expire(t time.Time) {
 	for id, j := range js.byID {
 		j.mu.Lock()
 		old := j.state != JobRunning && j.finished.Before(t)
+		if old {
+			j.releaseResultLocked()
+		}
 		j.mu.Unlock()
 		if old {
 			delete(js.byID, id)

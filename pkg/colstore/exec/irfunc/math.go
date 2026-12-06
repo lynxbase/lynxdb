@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/lynxbase/lynxdb/pkg/ir"
+	"github.com/lynxbase/lynxdb/pkg/vec"
 )
 
 func floatFn(f func(float64) float64) impl {
@@ -197,11 +198,10 @@ func init() {
 		return strict(func(_ *ctx, a []val) val {
 			allInt := true
 			var fsum float64
-			var isum int64
+			var isum vec.Int128
 			for _, v := range a {
 				if v.k == kInt {
-					isum += v.n
-					fsum += float64(v.n)
+					isum.AddInt64(v.n)
 					continue
 				}
 				f, ok := numFloat(v)
@@ -212,12 +212,14 @@ func init() {
 				fsum += f
 			}
 			if avg {
-				return floatVal(fsum / float64(len(a)))
+				return floatVal((isum.Float64() + fsum) / float64(len(a)))
 			}
 			if allInt {
-				return intVal(isum)
+				if n, ok := isum.Int64(); ok {
+					return intVal(n)
+				}
 			}
-			return floatVal(fsum)
+			return floatVal(isum.Float64() + fsum)
 		})
 	}
 	fixed("scalar_sum", sumAvg(false))
