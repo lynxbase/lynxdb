@@ -99,6 +99,7 @@ type ValueSet struct {
 	hasBool      bool
 	hasOther     bool
 	hasNaN       bool
+	hasAny       bool
 	extraBytes   int64
 	metaCharged  int64
 	tokenCharged int64
@@ -703,10 +704,10 @@ type ValueSetWriter struct {
 	hexHash  [valueSetShards][writerBatchCap]uint64
 	hexCount [valueSetShards]uint8
 
-	genData   []byte
-	genItems  [valueSetShards][writerBatchCap]genItem
-	genCount  [valueSetShards]uint8
-	genTotal  int
+	genData  []byte
+	genItems [valueSetShards][writerBatchCap]genItem
+	genCount [valueSetShards]uint8
+	genTotal int
 
 	hasNull       bool
 	hasEmpty      bool
@@ -1377,9 +1378,32 @@ func (s *ValueSet) Len() int {
 	return n
 }
 
+// CopyMetadataFrom propagates type-presence and null metadata from src into
+// s without copying src's keys. Used by partitioned semi-join intersections so
+// three-valued IN/NOT IN semantics remain exact even when the intersection is
+// empty.
+func (s *ValueSet) CopyMetadataFrom(src *ValueSet) {
+	if s == nil || src == nil || src.IsEmpty() {
+		return
+	}
+	if src.hasNullFlag || src.hasNull.Load() {
+		setFlag(&s.hasNull)
+	}
+	if src.hasNonNumericFlag || src.hasNonNumeric.Load() {
+		setFlag(&s.hasNonNumeric)
+	}
+	s.metaMu.Lock()
+	s.hasAny = true
+	s.hasNumber = s.hasNumber || src.hasNumber
+	s.hasBool = s.hasBool || src.hasBool
+	s.hasOther = s.hasOther || src.hasOther
+	s.hasNaN = s.hasNaN || src.hasNaN
+	s.metaMu.Unlock()
+}
+
 // IsEmpty reports whether s contains no values at all (not even NULL or other).
 func (s *ValueSet) IsEmpty() bool {
-	return s == nil || (s.Len() == 0 && !s.hasNullFlag && !s.hasOther && !s.hasNaN)
+	return s == nil || (!s.hasAny && s.Len() == 0 && !s.hasNullFlag && !s.hasOther && !s.hasNaN && s.texts.Empty())
 }
 
 // StringLen returns the number of distinct string keys in s.

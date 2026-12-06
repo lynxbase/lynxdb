@@ -287,7 +287,7 @@ func StringInFilter(col, strIn *Expr, nums *NumberSet) *Expr {
 // NOT IN in a two-valued filter.
 func StringNotInFilter(col, strNotIn *Expr, nums *NumberSet, hasNonNumeric bool) *Expr {
 	allowStr := col.Kind == KindAny || col.Kind == vec.KindString
-	if hasNonNumeric || nums == nil || nums.Empty() {
+	if hasNonNumeric {
 		if !allowStr || strNotIn == nil {
 			return Bool(false)
 		}

@@ -50,6 +50,9 @@ type Options struct {
 	// rows leaves every operator above the scans to the row operators, for
 	// the tests that require both ways of running a plan to agree.
 	rows bool
+	// noValueSet disables the IN-subquery ValueSet streaming path, for
+	// differential tests against the legacy InList path.
+	noValueSet bool
 	// pageRows is the visible prefix of a bounded event result.
 	pageRows int
 }
@@ -153,6 +156,8 @@ type run struct {
 	ran map[string]*pushed
 	// snaps are the tables' rows that the query reads until it ends.
 	snaps []*colstore.Snapshot
+	// sets are the IN-subquery ValueSets held alive until the outer query ends.
+	sets []*exec.ValueSet
 }
 
 // pushed is a part of the plan that the columnar executor runs: its rows,
@@ -166,6 +171,10 @@ type pushed struct {
 }
 
 func (r *run) release() {
+	for _, vs := range r.sets {
+		vs.Release()
+	}
+	r.sets = nil
 	r.acct.ReleaseAll()
 	for _, snap := range r.snaps {
 		snap.Release()

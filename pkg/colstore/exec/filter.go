@@ -1790,6 +1790,60 @@ func (w *worker) evalStr(p *pred, depth int) (verdict, error) {
 	if d, ref := w.dictionary(p.path); d != nil {
 		return w.evalCodes(p, d, ref, depth)
 	}
+	if p.op == OpNe && p.lit.Kind == vec.KindString && w.shared == nil {
+		if s := p.path*kindSlots + int(vec.KindString) - 1; w.state[s] != slotDecoded {
+			if ref := w.ref(p.path, vec.KindString); ref != nil && !ref.Const() {
+				found, ok, err := w.b.FindEqual(ref, p.lit.Bytes, w.idx2[:0])
+				if err != nil {
+					return none, err
+				}
+				if w.idx2 = found; ok {
+					w.decoded = true
+					if len(found) == 0 {
+						if ref.Count == w.rows {
+							return all, nil
+						}
+						valid, err := w.presence(p.path, vec.KindString)
+						if err != nil {
+							return none, err
+						}
+						if valid == nil {
+							return all, nil
+						}
+						vec.MaskFromBitmap(w.mask(depth), valid)
+
+						return some, nil
+					}
+					if len(found) == ref.Count {
+						return none, nil
+					}
+					m := w.mask(depth)
+					if ref.Count == w.rows {
+						for i := range m {
+							m[i] = 0xFF
+						}
+					} else {
+						valid, err := w.presence(p.path, vec.KindString)
+						if err != nil {
+							return none, err
+						}
+						if valid == nil {
+							for i := range m {
+								m[i] = 0xFF
+							}
+						} else {
+							vec.MaskFromBitmap(m, valid)
+						}
+					}
+					for _, row := range found {
+						m[row] = 0
+					}
+
+					return some, nil
+				}
+			}
+		}
+	}
 	if p.op == OpInSet && w.shared == nil {
 		s := p.path*kindSlots + int(vec.KindString) - 1
 		if w.state[s] != slotDecoded {

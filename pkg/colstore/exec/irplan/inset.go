@@ -28,18 +28,22 @@ func (t *translator) inSet(x ir.Expr, set ir.ValueSet, not, twoValued bool) (*ex
 					return exec.InSet(arg, vs), nil
 				}
 				if twoValued {
-					if !vs.HasStrings() {
+					var strIn *exec.Expr
+					if vs.HasStrings() {
+						strIn = exec.InSet(arg, vs)
+					}
+					if strIn == nil && vs.NumericTexts().Empty() {
 						return exec.Bool(false), nil
 					}
 
-					return exec.StringInFilter(arg, exec.InSet(arg, vs), vs.NumericTexts()), nil
+					return exec.StringInFilter(arg, strIn, vs.NumericTexts()), nil
 				}
 			}
 		} else if twoValued {
 			if vs.HasNull() || vs.HasOther() {
 				return exec.Bool(false), nil
 			}
-			if !vs.HasNumber() && !vs.HasBool() && vs.HasStrings() {
+			if !vs.HasNumber() && !vs.HasBool() {
 				return exec.StringNotInFilter(arg, exec.NotInSet(arg, vs), vs.NumericTexts(), vs.HasNonNumericText()), nil
 			}
 		}
