@@ -472,12 +472,9 @@ func (x *execution) block(n int, p *part.Part, b *part.Block) error {
 	}
 	w.open(p, b)
 	// What the filter reads of the paths it looks words up in is asked for
-	// before it first reads their index. A plan that returns rows reads the
-	// columns of its rows in the few blocks it opens: they are asked for
-	// with the filter's, in the same requests where they lie near.
-	if q := x.q; q.agg == nil && q.dedup == nil {
-		b.Ahead(w.wants)
-	} else {
+	// before it first reads their index. The filter's other paths wait for
+	// aheadOpen, and the rest of the plan waits until a block matches rows.
+	if w.early > 0 {
 		b.Ahead(w.wants[:w.early])
 	}
 	q := x.q
@@ -593,9 +590,15 @@ func (x *execution) block(n int, p *part.Part, b *part.Block) error {
 	if q.dedup != nil {
 		return x.dedupBlock(w, count, idx)
 	}
+	limited := q.agg == nil && q.limit > 0 && len(q.order) == 0
+	if limited && x.taken.Load() >= int64(q.limit) {
+		return errEnough
+	}
 	// What the block's rows read beyond the filter is asked for once the
 	// block is known to decode them.
-	b.Ahead(w.wants[w.filtered:])
+	if w.filtered < len(w.wants) {
+		b.Ahead(w.wants[w.filtered:])
+	}
 	if q.agg != nil && x.least != nil {
 		return x.leastBlock(w, n, count, idx)
 	}
@@ -603,10 +606,6 @@ func (x *execution) block(n int, p *part.Part, b *part.Block) error {
 		return w.agg.block(count, idx)
 	}
 
-	limited := q.limit > 0 && len(q.order) == 0
-	if limited && x.taken.Load() >= int64(q.limit) {
-		return errEnough
-	}
 	if err := w.project(count, idx); err != nil {
 		return err
 	}
