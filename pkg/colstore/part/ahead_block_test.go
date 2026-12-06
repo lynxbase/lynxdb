@@ -2,6 +2,7 @@ package part
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/lynxbase/lynxdb/pkg/vec"
@@ -162,6 +163,174 @@ func TestAheadWordUsesSkipNonStringKinds(t *testing.T) {
 		b.Ahead([]Want{{ID: id, Use: use}})
 		if len(asked) != 1 || asked[0] != [2]int{idxStart, idxEnd} {
 			t.Fatalf("use %d advised %v, want [[%d %d]]", use, asked, idxStart, idxEnd)
+		}
+	}
+}
+
+// TestAheadSearchCoalescesAndSelectsPerColumnSpans verifies that AheadSearch
+// coalesces small (< 8 KiB) candidate spans across aheadGap, requests word
+// indexes on indexed columns according to indexStrings/indexVariants, requests
+// only head bytes on encDict columns, requests presence on sparse encConst
+// columns, and prevents duplicate read-ahead on subsequent reads.
+func TestAheadSearchCoalescesAndSelectsPerColumnSpans(t *testing.T) {
+	words := []string{"error", "failed", "timeout", "order", "cache", "retry", "alpha", "beta"}
+	docs := make([]string, 8192)
+	for i := range docs {
+		var sb strings.Builder
+		fmt.Fprintf(&sb, `{"ts":%d,"dense_const":"always"`, 1_700_000_000_000_000+i)
+		if i%4 == 0 {
+			sb.WriteString(`,"sparse_const":"sometimes"`)
+		}
+		for k := range 8 {
+			fmt.Fprintf(&sb, `,"d%d":"v%d-%c"`, k, k, 'a'+(i+k)%6)
+		}
+		if i%32 == 0 {
+			fmt.Fprintf(&sb, `,"small_flat":"row-%x"`, uint64(i)*2654435761)
+		}
+		h1, h2 := uint64(i)*0x9e3779b97f4a7c15, uint64(i+1)*0xbf58476d1ce4e5b9
+		fmt.Fprintf(&sb, `,"body":"%s %s %s %s req %016x %016x"`,
+			words[i%len(words)], words[(i*3)%len(words)], words[(i*5)%len(words)],
+			words[(i*7)%len(words)], h1, h2)
+		fmt.Fprintf(&sb, `,"tags":["%s","%s","%s","%016x %016x"]}`,
+			words[i%len(words)], words[(i+1)%len(words)], words[(i+2)%len(words)], h2, h1^h2)
+		docs[i] = sb.String()
+	}
+	p := buildTuned(t, docs, 8192, Options{}, smallPages)
+	var asked [][2]int
+	p.SetReadAhead(func(off, n int) { asked = append(asked, [2]int{off, off + n}) })
+	var b Block
+	if err := p.OpenBlock(0, &b); err != nil {
+		t.Fatal(err)
+	}
+	col := func(name string, kind vec.Kind) *ColumnRef {
+		id, ok := p.PathID(name)
+		if !ok {
+			t.Fatalf("missing path %q", name)
+		}
+		ref, ok := b.Column(id, kind)
+		if !ok {
+			t.Fatalf("missing column %q/%v", name, kind)
+		}
+
+		return ref
+	}
+
+	denseConst := col("dense_const", vec.KindString)
+	sparseConst := col("sparse_const", vec.KindString)
+	smallFlat := col("small_flat", vec.KindString)
+	body := col("body", vec.KindString)
+	tags := col("tags", vec.KindVariant)
+	if !denseConst.Const() || !sparseConst.Const() || sparseConst.flags&flagSparse == 0 {
+		t.Fatalf("unexpected const encodings: dense=%+v sparse=%+v", denseConst, sparseConst)
+	}
+	if body.index == 0 || tags.index == 0 {
+		t.Fatalf("expected word indexes on body (%d) and tags (%d)", body.index, tags.index)
+	}
+	if smallFlat.enc != encFlat || smallFlat.index != 0 || smallFlat.length >= minReadAhead {
+		t.Fatalf("expected small unindexed encFlat for small_flat, got enc=%d idx=%d len=%d",
+			smallFlat.enc, smallFlat.index, smallFlat.length)
+	}
+
+	var dictRefs []*ColumnRef
+	for k := range 8 {
+		r := col(fmt.Sprintf("d%d", k), vec.KindString)
+		if r.enc != encDict || r.length >= minReadAhead {
+			t.Fatalf("d%d: want small (<8KiB) encDict, got enc=%d len=%d", k, r.enc, r.length)
+		}
+		dictRefs = append(dictRefs, r)
+	}
+
+	// 1. Coalescing 8 small (< 8 KiB) encDict columns produces fewer requests
+	// than columns, advises every dict head, and subsequent DecodeEntries asks
+	// for nothing more.
+	p.ForgetReadAhead()
+	asked = asked[:0]
+	b.AheadSearch(dictRefs, true, true)
+	if len(asked) == 0 || len(asked) >= len(dictRefs) {
+		t.Fatalf("8 small dicts produced %d requests (%v), want coalesced", len(asked), asked)
+	}
+	for _, r := range dictRefs {
+		from, to := b.start+int(r.off), b.start+int(r.off+r.head)
+		covered := false
+		for _, a := range asked {
+			covered = covered || (a[0] <= from && to <= a[1])
+		}
+		if !covered {
+			t.Fatalf("dict head [%d %d] not covered by %v", from, to, asked)
+		}
+	}
+	asked = asked[:0]
+	var dst vec.Column
+	for _, r := range dictRefs {
+		if ok, err := b.DecodeEntries(r, &dst); err != nil || !ok {
+			t.Fatalf("DecodeEntries: ok=%v err=%v", ok, err)
+		}
+	}
+	if len(asked) != 0 {
+		t.Fatalf("DecodeEntries after AheadSearch asked for %v more", asked)
+	}
+
+	// 2. Single non-indexed encDict asks only for head, never codes; flat asks
+	// for full chunk.
+	p.ForgetReadAhead()
+	asked = asked[:0]
+	b.AheadSearch([]*ColumnRef{dictRefs[0]}, true, true)
+	wantHead := [2]int{b.start + int(dictRefs[0].off), b.start + int(dictRefs[0].off+dictRefs[0].head)}
+	if len(asked) != 1 || asked[0] != wantHead {
+		t.Fatalf("single dict AheadSearch asked %v, want [%v]", asked, wantHead)
+	}
+	p.ForgetReadAhead()
+	asked = asked[:0]
+	b.AheadSearch([]*ColumnRef{smallFlat}, true, true)
+	wantFlat := [2]int{b.start + int(smallFlat.off), b.start + int(smallFlat.off+smallFlat.length)}
+	if len(asked) != 1 || asked[0] != wantFlat {
+		t.Fatalf("flat AheadSearch asked %v, want [%v]", asked, wantFlat)
+	}
+	asked = asked[:0]
+	if err := b.DecodeValues(smallFlat, &dst); err != nil {
+		t.Fatalf("DecodeValues small_flat: %v", err)
+	}
+	if len(asked) != 0 {
+		t.Fatalf("DecodeValues small_flat asked %v after AheadSearch", asked)
+	}
+
+	// 3. Dense const asks for nothing; sparse const asks for presence only.
+	p.ForgetReadAhead()
+	asked = asked[:0]
+	b.AheadSearch([]*ColumnRef{denseConst}, true, true)
+	if len(asked) != 0 {
+		t.Fatalf("dense const asked %v, want none", asked)
+	}
+	b.AheadSearch([]*ColumnRef{sparseConst}, true, true)
+	wantPres := [2]int{b.start + int(sparseConst.presenceOff), b.start + int(sparseConst.presenceOff+sparseConst.presence)}
+	if len(asked) != 1 || asked[0] != wantPres {
+		t.Fatalf("sparse const asked %v, want [%v]", asked, wantPres)
+	}
+
+	// 4. Indexed string and variant columns obey indexStrings / indexVariants.
+	bodyIdx := [2]int{b.start + int(body.off+body.length), b.start + int(body.off+body.length+body.index)}
+	bodyChunk := [2]int{b.start + int(body.off), b.start + int(body.off+body.length)}
+	tagsIdx := [2]int{b.start + int(tags.off+tags.length), b.start + int(tags.off+tags.length+tags.index)}
+	tagsChunk := [2]int{b.start + int(tags.off), b.start + int(tags.off+tags.length)}
+
+	for _, tc := range []struct {
+		name                        string
+		ref                         *ColumnRef
+		indexStrings, indexVariants bool
+		want                        [2]int
+	}{
+		{"string exact", body, true, true, bodyIdx},
+		{"string multi-word", body, true, false, bodyIdx},
+		{"string scanText", body, false, false, bodyChunk},
+		{"variant exact", tags, true, true, tagsIdx},
+		{"variant multi-word", tags, true, false, tagsChunk},
+		{"variant scanText", tags, false, false, tagsChunk},
+	} {
+		p.ForgetReadAhead()
+		asked = asked[:0]
+		b.AheadSearch([]*ColumnRef{tc.ref}, tc.indexStrings, tc.indexVariants)
+		if len(asked) != 1 || asked[0] != tc.want {
+			t.Fatalf("%s: asked %v, want [%v]", tc.name, asked, tc.want)
 		}
 	}
 }

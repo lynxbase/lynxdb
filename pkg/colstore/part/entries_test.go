@@ -3,6 +3,8 @@ package part
 import (
 	"bytes"
 	"errors"
+	"fmt"
+	"slices"
 	"testing"
 
 	"github.com/lynxbase/lynxdb/internal/benchdata"
@@ -152,4 +154,130 @@ func TestDamageToADictionaryOrItsCodesIsFound(t *testing.T) {
 			t.Fatalf("damaged %s: rows decoded with %v", c.name, err)
 		}
 	}
+}
+
+// TestDecodeCodesUnpagedDictionary verifies DecodeCodes on unpaged encDict
+// columns (dense, sparse inline, sparse shared, codes8 and codes16, and v30/v32
+// formats), including corruption detection and read-ahead behavior after
+// DecodeEntries.
+func TestDecodeCodesUnpagedDictionary(t *testing.T) {
+	// Dense codes8 (4 entries), dense codes16 (300 entries), sparse inline, and
+	// two columns sharing sparse presence (shared_a / shared_b).
+	docs := make([]string, 2048)
+	for i := range docs {
+		var s string
+		if i%3 == 0 {
+			s = fmt.Sprintf(`,"inline_dict":"iv-%d"`, i%12)
+		}
+		if i%5 == 0 {
+			s += fmt.Sprintf(`,"shared_dict":"sv-%d","shared_peer":%d`, i%10, i)
+		}
+		k := i % 300
+		if i%16 == 0 {
+			k = 0
+		}
+		docs[i] = fmt.Sprintf(`{"ts":%d,"small_dict":"d-%c","wide_dict":"w-%c%c-val"%s}`,
+			1_700_000_000_000_000+i, 'a'+i%4, 'a'+k/26, 'a'+k%26, s)
+	}
+	v32 := buildPart(t, docs, 2048, Options{})
+	v30 := openFixture(t, "format30.part", prevPlainVersion)
+
+	checkPart := func(t *testing.T, p *Part, wantPaths []string) {
+		t.Helper()
+		var b Block
+		if err := p.OpenBlock(0, &b); err != nil {
+			t.Fatal(err)
+		}
+		var asked [][2]int
+		p.SetReadAhead(func(off, n int) { asked = append(asked, [2]int{off, off + n}) })
+		checked := 0
+		for _, path := range wantPaths {
+			id, ok := p.PathID(path)
+			if !ok {
+				t.Fatalf("missing path %q", path)
+			}
+			ref, ok := b.Column(id, vec.KindString)
+			if !ok || ref.enc != encDict || ref.flags&flagPaged != 0 {
+				t.Fatalf("%s: want unpaged encDict, got ok=%v enc=%d flags=%d", path, ok, ref.enc, ref.flags)
+			}
+			var full, entries, codes vec.Column
+			if err := b.Decode(ref, &full); err != nil {
+				t.Fatalf("%s Decode: %v", path, err)
+			}
+			p.ForgetReadAhead()
+			asked = asked[:0]
+			if ok, err := b.DecodeEntries(ref, &entries); err != nil || !ok || entries.Rows != full.DictLen() {
+				t.Fatalf("%s DecodeEntries: ok=%v err=%v rows=%d want=%d", path, ok, err, entries.Rows, full.DictLen())
+			}
+			// Simulate coalesced head read-ahead, then DecodeCodes must ask
+			// only for the codes range and not re-advise the head.
+			p.ForgetReadAhead()
+			asked = asked[:0]
+			b.AheadSearch([]*ColumnRef{ref}, false, false)
+			headWant := [2]int{b.start + int(ref.off), b.start + int(ref.off+ref.head)}
+			if len(asked) != 1 || asked[0] != headWant {
+				t.Fatalf("%s AheadSearch asked %v, want [%v]", path, asked, headWant)
+			}
+			asked = asked[:0]
+			if ok, err := b.DecodeEntries(ref, &entries); err != nil || !ok {
+				t.Fatalf("%s DecodeEntries after AheadSearch: ok=%v err=%v", path, ok, err)
+			}
+			if len(asked) != 0 {
+				t.Fatalf("%s DecodeEntries asked %v after AheadSearch", path, asked)
+			}
+			n, ok, err := b.DecodeCodes(ref, &codes)
+			if err != nil || !ok {
+				t.Fatalf("%s DecodeCodes: n=%d ok=%v err=%v", path, n, ok, err)
+			}
+			codesWant := [2]int{b.start + int(ref.off+ref.head), b.start + int(ref.off+ref.length)}
+			if len(asked) != 1 || asked[0] != codesWant {
+				t.Fatalf("%s DecodeCodes asked %v, want [%v]", path, asked, codesWant)
+			}
+			if n != full.DictLen() || !slices.Equal(codes.Codes8, full.Codes8) ||
+				!slices.Equal(codes.Codes16, full.Codes16) || !slices.Equal(codes.Valid, full.Valid) {
+				t.Fatalf("%s DecodeCodes mismatch: n=%d want=%d", path, n, full.DictLen())
+			}
+			if path == "wide_dict" && len(codes.Codes16) != b.Rows {
+				t.Fatalf("wide_dict: want Codes16 of len %d, got %d", b.Rows, len(codes.Codes16))
+			}
+			if path == "small_dict" && len(codes.Codes8) != b.Rows {
+				t.Fatalf("small_dict: want Codes8 of len %d, got %d", b.Rows, len(codes.Codes8))
+			}
+			// Corruption in head or codes fails DecodeCodes.
+			for _, tc := range []struct {
+				name string
+				off  int
+			}{
+				{"head", b.start + int(ref.off+ref.head) - 1},
+				{"codes", b.start + int(ref.off+ref.length) - 1},
+			} {
+				bad := bytes.Clone(p.data)
+				bad[tc.off] ^= 0x40
+				bp, err := Open(bad)
+				if err != nil {
+					t.Fatalf("%s %s open: %v", path, tc.name, err)
+				}
+				var bb Block
+				if err := bp.OpenBlock(0, &bb); err != nil {
+					t.Fatalf("%s %s open block: %v", path, tc.name, err)
+				}
+				bref, _ := bb.Column(id, vec.KindString)
+				var dst vec.Column
+				if _, _, err := bb.DecodeCodes(bref, &dst); !errors.Is(err, ErrCorrupt) {
+					t.Fatalf("%s damaged %s: DecodeCodes=%v, want ErrCorrupt", path, tc.name, err)
+				}
+			}
+			checked++
+		}
+		if checked == 0 {
+			t.Fatal("checked no columns")
+		}
+	}
+
+	t.Run("v32", func(t *testing.T) {
+		checkPart(t, v32, []string{"small_dict", "wide_dict", "inline_dict", "shared_dict"})
+	})
+	t.Run("v30", func(t *testing.T) {
+		checkPart(t, v30, []string{"shared_unpaged_a", "shared_holes_a"})
+	})
 }

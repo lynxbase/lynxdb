@@ -270,7 +270,8 @@ func (b *Block) checkedPresence(ref *ColumnRef, section []byte) bool {
 		return true
 	}
 	if ref.flags&flagSharedPresence == 0 &&
-		(b.part.sound[ref.slot>>6].Load()&bit != 0 || b.part.soundFront[ref.slot>>6].Load()&bit != 0) {
+		(b.part.sound[ref.slot>>6].Load()&bit != 0 || b.part.soundFront[ref.slot>>6].Load()&bit != 0 ||
+			b.part.soundHead[ref.slot>>6].Load()&bit != 0) {
 		return true
 	}
 	if crc32.Checksum(section, castagnoli) != ref.presenceCRC {
@@ -526,13 +527,21 @@ func (b *Block) indexSpans(spans [][2]uint32, ref *ColumnRef) [][2]uint32 {
 
 // codesSpans appends to spans, once, what maps the entries of the
 // dictionary column of ref to rows: its codes, which end where its index
-// begins, and the front of the chunk where it holds which rows have a value.
+// begins, and what before them DecodeCodes reads (the front of a paged chunk
+// when sparse or unindexed, or the dictionary head of an unpaged chunk).
 func (b *Block) codesSpans(spans [][2]uint32, ref *ColumnRef) [][2]uint32 {
 	if ref.enc != encDict {
 		return spans
 	}
-	if ref.flags&flagSparse != 0 {
-		spans = b.frontSpans(spans, ref)
+	if ref.flags&flagPaged != 0 {
+		if ref.flags&flagSparse != 0 || ref.index == 0 {
+			spans = b.frontSpans(spans, ref)
+		}
+	} else {
+		spans = b.headSpans(spans, ref)
+	}
+	if ref.head >= ref.length {
+		return spans
 	}
 	word, bit := soundBit(b.part.advisedCodes, ref.slot)
 	if word.Load()&bit != 0 || b.part.advised[ref.slot>>6].Load()&bit != 0 {
@@ -541,6 +550,22 @@ func (b *Block) codesSpans(spans [][2]uint32, ref *ColumnRef) [][2]uint32 {
 	word.Or(bit)
 
 	return append(spans, [2]uint32{ref.off + ref.head, ref.off + ref.length})
+}
+
+// headSpans appends to spans, once, the dictionary at the start of the
+// chunk of the dictionary column of ref.
+func (b *Block) headSpans(spans [][2]uint32, ref *ColumnRef) [][2]uint32 {
+	if ref.enc != encDict || ref.head == 0 {
+		return spans
+	}
+	p := b.part
+	word, bit := soundBit(p.advisedHead, ref.slot)
+	if word.Load()&bit != 0 || p.advised[ref.slot>>6].Load()&bit != 0 {
+		return spans
+	}
+	word.Or(bit)
+
+	return append(spans, [2]uint32{ref.off, ref.off + ref.head})
 }
 
 // presenceSpans appends to spans, once, the presence bytes of the sparse
@@ -552,7 +577,8 @@ func (b *Block) presenceSpans(spans [][2]uint32, ref *ColumnRef) [][2]uint32 {
 		return spans
 	}
 	if ref.flags&flagSharedPresence == 0 &&
-		(p.advised[ref.slot>>6].Load()&bit != 0 || p.advisedFront[ref.slot>>6].Load()&bit != 0) {
+		(p.advised[ref.slot>>6].Load()&bit != 0 || p.advisedFront[ref.slot>>6].Load()&bit != 0 ||
+			p.advisedHead[ref.slot>>6].Load()&bit != 0) {
 		return spans
 	}
 	word.Or(bit)
@@ -564,12 +590,63 @@ func (b *Block) presenceSpans(spans [][2]uint32, ref *ColumnRef) [][2]uint32 {
 func (b *Block) frontSpans(spans [][2]uint32, ref *ColumnRef) [][2]uint32 {
 	p := b.part
 	word, bit := soundBit(p.advisedFront, ref.slot)
-	if word.Load()&bit != 0 || p.advised[ref.slot>>6].Load()&bit != 0 {
+	if word.Load()&bit != 0 || p.advised[ref.slot>>6].Load()&bit != 0 ||
+		ref.front <= ref.head && p.advisedHead[ref.slot>>6].Load()&bit != 0 {
 		return spans
 	}
 	word.Or(bit)
 
 	return append(spans, [2]uint32{ref.off, ref.off + ref.front})
+}
+
+// AheadSearch asks for the bytes that searching the columns in refs reads
+// first, in one request for each run of ranges that lie less than aheadGap
+// apart, whatever their size: the index of words of an indexed column when its
+// index will be consulted (string columns when indexStrings is set, and
+// variant columns too when indexVariants is set), the dictionary at the start
+// of a block-dictionary column, the presence of a sparse constant column, and
+// the full chunk otherwise.
+func (b *Block) AheadSearch(refs []*ColumnRef, indexStrings, indexVariants bool) {
+	p := b.part
+	if p.readAhead == nil || len(refs) == 0 {
+		return
+	}
+	b.spans = b.spans[:0]
+	for _, ref := range refs {
+		if ref == nil || ref.bad {
+			continue
+		}
+		if ref.index > 0 && (ref.Kind == vec.KindString && indexStrings || ref.Kind == vec.KindVariant && indexVariants) {
+			b.spans = b.indexSpans(b.spans, ref)
+
+			continue
+		}
+		if ref.enc == encDict {
+			b.spans = b.headSpans(b.spans, ref)
+
+			continue
+		}
+		if ref.enc == encConst {
+			if ref.flags&flagSparse == 0 {
+				continue
+			}
+			if ref.presence > 0 {
+				b.spans = b.presenceSpans(b.spans, ref)
+
+				continue
+			}
+		}
+		if ref.length == 0 {
+			continue
+		}
+		word, bit := soundBit(p.advised, ref.slot)
+		if word.Load()&bit != 0 {
+			continue
+		}
+		word.Or(bit)
+		b.spans = append(b.spans, [2]uint32{ref.off, ref.off + ref.length})
+	}
+	b.advise(b.spans)
 }
 
 // advise asks for the spans of the block, sorted and joined across small
