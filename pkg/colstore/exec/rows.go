@@ -63,9 +63,7 @@ func (w *worker) project(n int, idx []uint32) error {
 		}
 		publishRowTop = false
 	}
-	w.sink.addBatch(s.batch, publishRowTop)
-
-	return nil
+	return w.sink.addBatch(s.batch, publishRowTop)
 }
 
 // gather stores the value of e for each selected row in dst.

@@ -1,0 +1,2 @@
+Filter(((((like(a, "foo%", TRUE) AND like(b, "bar%", FALSE)) AND like(c, "%baz%", TRUE)) AND like(d, "%qux%", FALSE)) AND like(e, "%quux%", TRUE)) AND like(f, "%corge%", FALSE))
+└─ Scan(t)

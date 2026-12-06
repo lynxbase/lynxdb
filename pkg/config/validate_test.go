@@ -97,6 +97,7 @@ func TestValidateQuery(t *testing.T) {
 		{"result limit inversion", func(q *QueryConfig) { q.MaxResultLimit = 10; q.DefaultResultLimit = 100 }, "query.max_result_limit"},
 		{"zero job ttl", func(q *QueryConfig) { q.JobTTL = 0 }, "query.job_ttl"},
 		{"negative max query length", func(q *QueryConfig) { q.MaxQueryLength = -1 }, "query.max_query_length"},
+		{"negative max memory", func(q *QueryConfig) { q.MaxMemory = -1 }, "query.max_memory"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

@@ -363,7 +363,7 @@ func (x *ectx) binary(n *ast.Binary) (ir.Expr, error) {
 		if err != nil {
 			return nil, err
 		}
-		return x.likeCall(n, s, p, false)
+		return x.likeCall(n, s, p, n.Op == "like")
 	case "regexp":
 		return x.callNamed(n, "regexp_match", []ast.Expr{n.L, n.R})
 	case "contains":
@@ -431,8 +431,8 @@ func toStringArg(e ir.Expr) ir.Expr {
 	return &ir.Cast{X: e, To: ir.String}
 }
 
-// likeCall builds like(s, pattern, case_sensitive); PPL's default is
-// case-insensitive matching.
+// likeCall builds like(s, pattern, case_sensitive); LIKE matches case by
+// default and ILIKE matches without regard to case.
 func (x *ectx) likeCall(n ast.Node, s, p ir.Expr, caseSensitive bool) (ir.Expr, error) {
 	if _, ok := p.(*ir.Literal); !ok {
 		return nil, semanticErr(n, "the LIKE pattern must be a string literal")

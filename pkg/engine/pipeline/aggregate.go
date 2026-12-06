@@ -7,6 +7,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/colstore/exec"
 	"github.com/lynxbase/lynxdb/pkg/event"
 	"github.com/lynxbase/lynxdb/pkg/ir"
+	"github.com/lynxbase/lynxdb/pkg/mem"
 )
 
 // AggFunc is one aggregate of rows, which the columnar executor's states
@@ -34,6 +35,19 @@ type aggregator struct {
 	groups map[string]int
 	// order holds the key of every group in the order the groups came.
 	order []string
+	acct  mem.Account
+}
+
+func (a *aggregator) setBudget(b *mem.Budget, op string) {
+	a.acct.Init(b, op)
+	a.acc.SetBudget(b, op)
+}
+
+func (a *aggregator) release() {
+	a.groups = nil
+	a.order = nil
+	a.acc.Release()
+	a.acct.ReleaseAll()
 }
 
 func newAggregator(aggs []AggFunc, keys []string, kinds []ir.Kind) (*aggregator, error) {
@@ -60,8 +74,11 @@ func (a *aggregator) group(row map[string]event.Value) int {
 	g, ok := a.groups[string(a.key)]
 	if !ok {
 		g = len(a.order)
-		a.groups[string(a.key)] = g
-		a.order = append(a.order, string(a.key))
+		ks := string(a.key)
+		a.groups[ks] = g
+		prevCap := cap(a.order)
+		a.order = append(a.order, ks)
+		_ = a.acct.Add(int64(len(ks)) + 32 + 16*int64(cap(a.order)-prevCap))
 	}
 
 	return g
@@ -131,10 +148,14 @@ func NewAggregateIterator(child Iterator, aggs []AggFunc, groupBy []string, kind
 	return &AggregateIterator{child: child, agg: agg}, nil
 }
 
-func (a *AggregateIterator) Init(ctx context.Context) error { return a.child.Init(ctx) }
+func (a *AggregateIterator) Init(ctx context.Context) error {
+	a.agg.setBudget(mem.BudgetFrom(ctx), "stats")
+
+	return a.child.Init(ctx)
+}
 
 func (a *AggregateIterator) Close() error {
-	a.agg.acc.Release()
+	a.agg.release()
 
 	return a.child.Close()
 }
@@ -143,14 +164,15 @@ func (a *AggregateIterator) Next(ctx context.Context) (*Batch, error) {
 	if a.emitted {
 		return nil, nil
 	}
+	budget := mem.BudgetFrom(ctx)
 	row := map[string]event.Value{}
 	for {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return nil, budget.Check(err)
 		}
 		batch, err := a.child.Next(ctx)
 		if err != nil {
-			return nil, err
+			return nil, budget.Check(err)
 		}
 		if batch == nil {
 			break
@@ -159,6 +181,12 @@ func (a *AggregateIterator) Next(ctx context.Context) (*Batch, error) {
 			batch.RowInto(i, row)
 			a.agg.add(a.agg.group(row), row)
 		}
+		if err := budget.Err(); err != nil {
+			return nil, err
+		}
+	}
+	if err := a.agg.acct.Flush(); err != nil {
+		return nil, err
 	}
 	a.emitted = true
 	groups := len(a.agg.order)
@@ -186,6 +214,7 @@ type EventStatsIterator struct {
 	batchSize int
 	offset    int
 	emitted   bool
+	acct      mem.Account
 }
 
 // NewEventStatsIterator returns the operator that gives each row of child
@@ -202,23 +231,33 @@ func NewEventStatsIterator(child Iterator, aggs []AggFunc, groupBy []string, bat
 	return &EventStatsIterator{child: child, agg: agg, batchSize: batchSize}, nil
 }
 
-func (e *EventStatsIterator) Init(ctx context.Context) error { return e.child.Init(ctx) }
+func (e *EventStatsIterator) Init(ctx context.Context) error {
+	b := mem.BudgetFrom(ctx)
+	e.agg.setBudget(b, "eventstats")
+	e.acct.Init(b, "eventstats")
+
+	return e.child.Init(ctx)
+}
 
 func (e *EventStatsIterator) Close() error {
-	e.agg.acc.Release()
+	e.rows = nil
+	e.group = nil
+	e.agg.release()
+	e.acct.ReleaseAll()
 
 	return e.child.Close()
 }
 
 func (e *EventStatsIterator) Next(ctx context.Context) (*Batch, error) {
 	if !e.emitted {
+		budget := mem.BudgetFrom(ctx)
 		for {
 			if err := ctx.Err(); err != nil {
-				return nil, err
+				return nil, budget.Check(err)
 			}
 			batch, err := e.child.Next(ctx)
 			if err != nil {
-				return nil, err
+				return nil, budget.Check(err)
 			}
 			if batch == nil {
 				break
@@ -227,8 +266,18 @@ func (e *EventStatsIterator) Next(ctx context.Context) (*Batch, error) {
 				row := batch.Row(i)
 				g := e.agg.group(row)
 				e.agg.add(g, row)
+				prevCap := cap(e.rows)
 				e.rows, e.group = append(e.rows, row), append(e.group, g)
+				if err := e.acct.Add(RowBytes(row) + 16*int64(cap(e.rows)-prevCap)); err != nil {
+					return nil, err
+				}
 			}
+			if err := budget.Err(); err != nil {
+				return nil, err
+			}
+		}
+		if err := e.acct.Flush(); err != nil {
+			return nil, err
 		}
 		e.emitted = true
 	}
@@ -277,18 +326,27 @@ func NewStreamStatsIterator(child Iterator, aggs []AggFunc, groupBy []string, wi
 	return &StreamStatsIterator{child: child, agg: agg, window: window, current: current, recent: map[int][]windowRow{}}, nil
 }
 
-func (s *StreamStatsIterator) Init(ctx context.Context) error { return s.child.Init(ctx) }
+func (s *StreamStatsIterator) Init(ctx context.Context) error {
+	s.agg.setBudget(mem.BudgetFrom(ctx), "streamstats")
+
+	return s.child.Init(ctx)
+}
 
 func (s *StreamStatsIterator) Close() error {
-	s.agg.acc.Release()
+	s.recent = nil
+	s.agg.release()
 
 	return s.child.Close()
 }
 
 func (s *StreamStatsIterator) Next(ctx context.Context) (*Batch, error) {
+	budget := mem.BudgetFrom(ctx)
+	if err := budget.Err(); err != nil {
+		return nil, err
+	}
 	batch, err := s.child.Next(ctx)
 	if batch == nil || err != nil {
-		return nil, err
+		return nil, budget.Check(err)
 	}
 	rows := make([]map[string]event.Value, batch.Len)
 	for i := range rows {

@@ -151,3 +151,112 @@ func TestColumnPruningNestedObjectProjectAndRename(t *testing.T) {
 		}
 	})
 }
+
+func TestPruneUnreferencedAggregates(t *testing.T) {
+	baseScan := func() *ir.Scan {
+		return &ir.Scan{Out: ir.OpenSchema()}
+	}
+	countAgg := func() *ir.AggCall {
+		return &ir.AggCall{Func: &ir.Func{Name: "count", Kind: ir.AggregateFunc}, T: ir.Int}
+	}
+	sumAgg := func(col string) *ir.AggCall {
+		return &ir.AggCall{Func: &ir.Func{Name: "sum", Kind: ir.AggregateFunc}, Args: []ir.Expr{&ir.FieldRef{Name: col, T: ir.Any}}, T: ir.Float}
+	}
+
+	t.Run("drops all aggs when downstream project keeps only group key", func(t *testing.T) {
+		agg := &ir.Aggregate{
+			Input:  baseScan(),
+			Groups: []ir.NamedExpr{{Name: "TraceId", Expr: &ir.FieldRef{Name: "TraceId", T: ir.Any}}},
+			Aggs: []ir.NamedAgg{
+				{Name: "c", Agg: countAgg()},
+				{Name: "s", Agg: sumAgg("Duration")},
+			},
+		}
+		plan := &ir.Plan{
+			Root: &ir.Project{
+				Input: &ir.Project{Input: agg, Names: []string{"c", "s", "TraceId"}},
+				Names: []string{"TraceId"},
+			},
+		}
+		optPlan, _ := Optimize(plan, Options{})
+		if err := ir.Validate(optPlan); err != nil {
+			t.Fatalf("Validate: %v", err)
+		}
+		var gotAgg *ir.Aggregate
+		var gotScan *ir.Scan
+		ir.WalkPlan(optPlan.Root, func(n ir.Node) bool {
+			switch x := n.(type) {
+			case *ir.Aggregate:
+				gotAgg = x
+			case *ir.Scan:
+				gotScan = x
+			}
+			return true
+		})
+		if len(gotAgg.Aggs) != 0 {
+			t.Fatalf("Aggs = %v, want empty", gotAgg.Aggs)
+		}
+		wantCols := []string{"TraceId", "_time"}
+		if !slices.Equal(gotScan.Columns, wantCols) {
+			t.Fatalf("scan.Columns = %v, want %v", gotScan.Columns, wantCols)
+		}
+	})
+
+	t.Run("keeps agg referenced by filter and drops unused sibling agg", func(t *testing.T) {
+		agg := &ir.Aggregate{
+			Input:  baseScan(),
+			Groups: []ir.NamedExpr{{Name: "TraceId", Expr: &ir.FieldRef{Name: "TraceId", T: ir.Any}}},
+			Aggs: []ir.NamedAgg{
+				{Name: "c", Agg: countAgg()},
+				{Name: "s", Agg: sumAgg("Duration")},
+			},
+		}
+		plan := &ir.Plan{
+			Root: &ir.Project{
+				Input: &ir.Filter{
+					Input: agg,
+					Cond:  &ir.Binary{Op: ir.OpGt, L: &ir.FieldRef{Name: "c", T: ir.Int}, R: ir.IntLit(1), T: ir.Bool},
+				},
+				Names: []string{"TraceId"},
+			},
+		}
+		optPlan, _ := Optimize(plan, Options{})
+		if err := ir.Validate(optPlan); err != nil {
+			t.Fatalf("Validate: %v", err)
+		}
+		var gotAgg *ir.Aggregate
+		ir.WalkPlan(optPlan.Root, func(n ir.Node) bool {
+			if x, ok := n.(*ir.Aggregate); ok {
+				gotAgg = x
+			}
+			return true
+		})
+		if len(gotAgg.Aggs) != 1 || gotAgg.Aggs[0].Name != "c" {
+			t.Fatalf("Aggs = %v, want only c", gotAgg.Aggs)
+		}
+	})
+
+	t.Run("does not prune ungrouped aggregate", func(t *testing.T) {
+		agg := &ir.Aggregate{
+			Input: baseScan(),
+			Aggs:  []ir.NamedAgg{{Name: "c", Agg: countAgg()}},
+		}
+		plan := &ir.Plan{
+			Root: &ir.Project{Input: agg, Names: []string{"c"}},
+		}
+		optPlan, _ := Optimize(plan, Options{})
+		if err := ir.Validate(optPlan); err != nil {
+			t.Fatalf("Validate: %v", err)
+		}
+		var gotAgg *ir.Aggregate
+		ir.WalkPlan(optPlan.Root, func(n ir.Node) bool {
+			if x, ok := n.(*ir.Aggregate); ok {
+				gotAgg = x
+			}
+			return true
+		})
+		if len(gotAgg.Aggs) != 1 {
+			t.Fatalf("ungrouped Aggs = %d, want 1", len(gotAgg.Aggs))
+		}
+	})
+}

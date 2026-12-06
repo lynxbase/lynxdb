@@ -2,12 +2,12 @@
 ea97d4d9c7a4dbd4	source=nyc_taxi | fields category, value, timestamp | AD time_field='timestamp' category_field='category' | where value=10844.0 or value=6526.0
 01b35b2b6643990d	source=nyc_taxi | fields value | AD | where value=10844.0
 9e58f99532398b15	source=nyc_taxi | fields category, value | AD category_field='category' | where value=10844.0 or value=6526.0
-4cef0804bc83d631	source=otellogs | stats count() as log_count by severityText | sort severityText | fields severityText, log_count | addcoltotals labelfield='severityText'
+da90f7fc632bcf1a	source=otellogs | stats count() as log_count by severityText | sort severityText | fields severityText, log_count | addcoltotals labelfield='severityText'
 a348ee0b39ebef36	source=otellogs | where severityText = 'ERROR' | stats count() as errors by `resource.attributes.service.name` | sort `resource.attributes.service.name` | addcoltotals errors label='Grand Total' labelfield='Summary'
 1c2d17dc341c18c8	source=otellogs | where severityText IN ('ERROR', 'WARN') | eval error_count = IF(severityText = 'ERROR', 1, 0), warn_count = IF(severityText = 'WARN', 1, 0) | stats sum(error_count) as errors, sum(warn_count) as warnings by `resource.attributes.service.name` | sort `resource.attributes.service.name` | addcoltotals errors, warnings label='Sum' labelfield='Column Total'
-7a893e6cf8770ac1	source=otellogs | where severityText IN ('ERROR', 'WARN') | eval error_count = IF(severityText = 'ERROR', 1, 0), warn_count = IF(severityText = 'WARN', 1, 0) | stats sum(error_count) as errors, sum(warn_count) as warnings by `resource.attributes.service.name` | sort `resource.attributes.service.name` | fields `resource.attributes.service.name`, errors, warnings | addtotals col=true labelfield='resource.attributes.service.name' label='Total'
-43c0df04a478ef57	source=otellogs | where severityText IN ('ERROR', 'WARN') | eval error_count = IF(severityText = 'ERROR', 1, 0), warn_count = IF(severityText = 'WARN', 1, 0) | stats sum(error_count) as errors, sum(warn_count) as warnings by `resource.attributes.service.name` | sort `resource.attributes.service.name` | fields `resource.attributes.service.name`, errors, warnings | addtotals row=true fieldname='total_issues'
-3d22a04817df12c5	source=otellogs | where severityText IN ('ERROR', 'WARN') | eval error_count = IF(severityText = 'ERROR', 1, 0), warn_count = IF(severityText = 'WARN', 1, 0) | stats sum(error_count) as errors, sum(warn_count) as warnings by `resource.attributes.service.name` | sort `resource.attributes.service.name` | fields `resource.attributes.service.name`, errors, warnings | addtotals errors, warnings row=true col=true fieldname='Row Total' label='Sum' labelfield='Column Total'
+5a536273d9bf5e0a	source=otellogs | where severityText IN ('ERROR', 'WARN') | eval error_count = IF(severityText = 'ERROR', 1, 0), warn_count = IF(severityText = 'WARN', 1, 0) | stats sum(error_count) as errors, sum(warn_count) as warnings by `resource.attributes.service.name` | sort `resource.attributes.service.name` | fields `resource.attributes.service.name`, errors, warnings | addtotals col=true labelfield='resource.attributes.service.name' label='Total'
+ec41452843a682a8	source=otellogs | where severityText IN ('ERROR', 'WARN') | eval error_count = IF(severityText = 'ERROR', 1, 0), warn_count = IF(severityText = 'WARN', 1, 0) | stats sum(error_count) as errors, sum(warn_count) as warnings by `resource.attributes.service.name` | sort `resource.attributes.service.name` | fields `resource.attributes.service.name`, errors, warnings | addtotals row=true fieldname='total_issues'
+62654dae6a87baec	source=otellogs | where severityText IN ('ERROR', 'WARN') | eval error_count = IF(severityText = 'ERROR', 1, 0), warn_count = IF(severityText = 'WARN', 1, 0) | stats sum(error_count) as errors, sum(warn_count) as warnings by `resource.attributes.service.name` | sort `resource.attributes.service.name` | fields `resource.attributes.service.name`, errors, warnings | addtotals errors, warnings row=true col=true fieldname='Row Total' label='Sum' labelfield='Column Total'
 acc402a6ba7f8135	source=otellogs | where severityText = 'ERROR' | stats count() as error_count by `resource.attributes.service.name` | sort - error_count | append [ source=otellogs | where severityText = 'WARN' | stats count() as warn_count by `resource.attributes.service.name` ] | sort `resource.attributes.service.name` | fields `resource.attributes.service.name`, error_count, warn_count
 bc976dd852e1b10d	source=otellogs | stats count() as log_count by severityText | sort - log_count | append [ source=otellogs | stats count() as log_count | eval severityText = 'ALL' ] | fields severityText, log_count
 72ebf7df664aec26	source=otellogs | stats count() as total_logs by `resource.attributes.service.name` | sort `resource.attributes.service.name` | appendcol [ where severityText = 'ERROR' | stats count() as error_count by `resource.attributes.service.name` | sort `resource.attributes.service.name` ] | fields `resource.attributes.service.name`, total_logs, error_count
@@ -107,8 +107,8 @@ ae8e0549420600fc	graphLookup employees start='Eliot' edge=reportsTo-->name as re
 8760379616b2624a	graphLookup employees start='Eliot', 'Andrew' edge=reportsTo-->name as reportingHierarchy
 f54e1ef1c959af4d	graphLookup employees start='Eliot' edge=reportsTo-->name depthField=level as reportingHierarchy
 2e0a2f4d2a8bec40	source=apache | grok message '%{COMMONAPACHELOG}' | fields COMMONAPACHELOG, timestamp, response, bytes
-8cab7690d7275076	source=otellogs | where LIKE(body, '%HTTP/1.1%') | grok body '\[%{DATA:ts}\] \"%{WORD:method} %{DATA:path} HTTP/%{DATA:ver}\" %{POSINT:status}' | fields method, path, status
-06e99909ac77d39e	source=otellogs | where LIKE(body, '%ms%') | grok body '%{NUMBER:duration}ms' | fields body, duration | head 3
+fb282a602b124e58	source=otellogs | where LIKE(body, '%HTTP/1.1%') | grok body '\[%{DATA:ts}\] \"%{WORD:method} %{DATA:path} HTTP/%{DATA:ver}\" %{POSINT:status}' | fields method, path, status
+c8b3ac800719a46e	source=otellogs | where LIKE(body, '%ms%') | grok body '%{NUMBER:duration}ms' | fields body, duration | head 3
 92a6d62478cc1da9	source=otellogs | where severityText IN ('ERROR', 'WARN') | sort - severityNumber, `resource.attributes.service.name` | fields severityText, `resource.attributes.service.name`, body | head
 5469a42368b55eb2	source=otellogs | where severityText IN ('ERROR', 'WARN') | sort - severityNumber, `resource.attributes.service.name` | fields severityText, `resource.attributes.service.name`, body | head 3
 a44c239ecaf46ce8	source=otellogs | where severityText IN ('ERROR', 'WARN') | sort - severityNumber, `resource.attributes.service.name` | fields severityText, `resource.attributes.service.name`, body | head 3 from 2
@@ -183,7 +183,7 @@ b50b163102f366f4	source=otellogs | replace "product-catalog" WITH "product catal
 30df40d567f7d914	source=otellogs | replace "ERROR" WITH "Error", "WARN" WITH "Warning" IN severityText | fields severityText, `resource.attributes.service.name` | head 5
 e09a29874a7b2bf1	source=otellogs | where severityText = 'ERROR' | replace "frontend-proxy" WITH "frontend proxy" IN `resource.attributes.service.name` | fields `resource.attributes.service.name`, body | head 3
 f069ad7a25ec9e92	source=accounts | replace "IL" WITH "Illinois", "TN" WITH "Tennessee" IN state | fields state
-c7da343d9c2f53df	source=accounts | where LIKE(address, '%Holmes%') | replace "Holmes" WITH "HOLMES" IN address | fields address, state, gender, age, city
+8f14625a4f8e6bb9	source=accounts | where LIKE(address, '%Holmes%') | replace "Holmes" WITH "HOLMES" IN address | fields address, state, gender, age, city
 b012467fbc2c29d3	source=accounts | replace "*IL" WITH "Illinois" IN state | fields state
 01f7c79f623b32bb	source=accounts | replace "IL*" WITH "Illinois" IN state | fields state
 a8b0b55584da7250	source=accounts | replace "* Lane" WITH "Lane *" IN address | fields address
@@ -199,7 +199,7 @@ dfc1e5ba5d444288	source=otellogs | reverse | reverse | fields severityText, `res
 a82cc8cf3079c20b	source=otellogs | where severityText = 'ERROR' | fields severityText, `resource.attributes.service.name` | reverse
 7ee8417f15217659	source=otellogs | where severityText = 'ERROR' | fields body, errtype | head 3
 d2f2c48aa8cd4d94	source=otellogs | where severityText = 'WARN' | fields body, word
-2781ef093effed50	source=otellogs | where LIKE(body, '%authenticated%') OR LIKE(body, '%credentials%') | rex field=body mode=sed "s/[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+/xxx.xxx.xxx.xxx/" | fields body
+f589311e4df47fb0	source=otellogs | where LIKE(body, '%authenticated%') OR LIKE(body, '%credentials%') | rex field=body mode=sed "s/[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+/xxx.xxx.xxx.xxx/" | fields body
 58f7deb9327e09ca	source=otellogs | where severityText = 'ERROR' | where NOT ISNULL(errtype) | fields body, errtype, pos
 7e108dbc5047978c	source=otellogs | head 3
 0750b1840b4cdebf	search ERROR source=otellogs | sort `resource.attributes.service.name` | fields severityText, body | head 1
@@ -312,7 +312,7 @@ ad5e45ba56e3ef93	source = outer | where a = [ source = inner | stats max(c) | so
 08d39ee4b57d2c96	source = outer | where a = [ source = inner | where c = [ source = nested | stats max(e) by f | sort f ] | stats max(d) by c | sort c | head 1 ]
 f793e7f72589e15e	source = table1 | join left = l right = r on condition [ source = table2 | where d > 10 | head 5 ]
 f433e89db1bcc3b3	source = [ source = table1 | join left = l right = r [ source = table2 | where d > 10 | head 5 ] | stats count(a) by b ] as outer | head 1
-0d1eae7f4fa471a6	source = supplier | join ON s_nationkey = n_nationkey nation | where n_name = 'CANADA' and s_suppkey in [ source = partsupp | where ps_partkey in [ source = part | where like(p_name, 'forest%') | fields p_partkey ] and ps_availqty > [ source = lineitem | where l_partkey = ps_partkey and l_suppkey = ps_suppkey and l_shipdate >= date('1994-01-01') and l_shipdate < date_add(date('1994-01-01'), interval 1 year) | stats sum(l_quantity) as sum_l_quantity | eval half_sum_l_quantity = 0.5 * sum_l_quantity | fields half_sum_l_quantity ] | fields ps_suppkey ]
+8f016867218d1658	source = supplier | join ON s_nationkey = n_nationkey nation | where n_name = 'CANADA' and s_suppkey in [ source = partsupp | where ps_partkey in [ source = part | where like(p_name, 'forest%') | fields p_partkey ] and ps_availqty > [ source = lineitem | where l_partkey = ps_partkey and l_suppkey = ps_suppkey and l_shipdate >= date('1994-01-01') and l_shipdate < date_add(date('1994-01-01'), interval 1 year) | stats sum(l_quantity) as sum_l_quantity | eval half_sum_l_quantity = 0.5 * sum_l_quantity | fields half_sum_l_quantity ] | fields ps_suppkey ]
 fe224eb6d72860ed	source = [ source = customer | where substring(c_phone, 1, 2) in ('13', '31', '23', '29', '30', '18', '17') and c_acctbal > [ source = customer | where c_acctbal > 0.00 and substring(c_phone, 1, 2) in ('13', '31', '23', '29', '30', '18', '17') | stats avg(c_acctbal) ] and not exists [ source = orders | where o_custkey = c_custkey ] | eval cntrycode = substring(c_phone, 1, 2) | fields cntrycode, c_acctbal ] as custsale | stats count() as numcust, sum(c_acctbal) as totacctbal by cntrycode | sort cntrycode
 3b836aa723deb1ec	search source=otellogs | where severityText = 'ERROR' | fields severityText, `resource.attributes.service.name`
 c5cb9ef0984cf662	source=otellogs | head 5 | fields severityText, `resource.attributes.service.name`, body
@@ -356,14 +356,14 @@ fb319d4dadb2af01	| union [search source=accounts | where balance > 20000 | eval 
 2accb5a626ef9b39	source=otellogs | where severityNumber > 9 | sort severityNumber, `resource.attributes.service.name` | fields severityText, severityNumber, `resource.attributes.service.name`
 e9ace3d4a2352611	source=otellogs | where severityNumber >= 17 AND `resource.attributes.service.name` = 'payment' | fields severityText, severityNumber, `resource.attributes.service.name`
 97211dcab624ec82	source=otellogs | where severityText = 'WARN' or severityText = 'ERROR' | fields severityText, `resource.attributes.service.name`, body | head 5
-29ad4fb17ef66274	source=otellogs | where LIKE(`resource.attributes.service.name`, 'frontend%') | fields severityText, `resource.attributes.service.name`, body | head 3
-28492b97f3dfd054	source=otellogs | where LIKE(`resource.attributes.service.name`, '%product%') | fields severityText, `resource.attributes.service.name`, body | head 3
+14463a1a6ba56d5c	source=otellogs | where LIKE(`resource.attributes.service.name`, 'frontend%') | fields severityText, `resource.attributes.service.name`, body | head 3
+b4292fdf2b7f5b44	source=otellogs | where LIKE(`resource.attributes.service.name`, '%product%') | fields severityText, `resource.attributes.service.name`, body | head 3
 16d2e2d153939eb0	source=otellogs | where NOT severityText IN ('INFO', 'DEBUG') | sort severityNumber, `resource.attributes.service.name` | fields severityText, `resource.attributes.service.name`, body | head 4
 4ad8c89bf798861f	source=otellogs | where severityText IN ('ERROR', 'WARN') | sort severityNumber, `resource.attributes.service.name` | fields severityText, `resource.attributes.service.name`, body
 4db9c05f9291cde1	source=otellogs | where NOT ISNULL(instrumentationScope.name) | fields severityText, instrumentationScope.name
 51708cbaa31f2e03	source=otellogs | where (severityText = 'ERROR' OR severityText = 'WARN') AND `resource.attributes.service.name` = 'payment' | sort severityNumber | fields severityText, `resource.attributes.service.name`, body
 6c94761c076e29c6	source=weblogs | stats count(host) as host_cnt by url, response | xyseries url response in ("200", "404", "500") host_cnt
-74748809dcd79372	source=weblogs | stats count(host) as host_cnt, count(method) as method_cnt by url, response | xyseries url response in ("200", "404", "500") host_cnt, method_cnt
+c3783b9529727a9b	source=weblogs | stats count(host) as host_cnt, count(method) as method_cnt by url, response | xyseries url response in ("200", "404", "500") host_cnt, method_cnt
 daaac5fa6a3e1e0f	source=weblogs | stats count(host) as host_cnt by url, response | xyseries sep="-" url response in ("200", "404") host_cnt
 38c779a0a5118c55	source=weblogs | stats count(host) as host_cnt by url, response | xyseries format="$VAL$_$AGG$" url response in ("200", "404") host_cnt
 d2b1978ee99ed737	source=accounts | stats avg(balance) as avg_balance by gender, state | xyseries state gender in ("F") avg_balance
@@ -701,7 +701,7 @@ b20012131ad1d57c	source=accounts | eval result = MIN(age, 35, firstname) | field
 fed9b38499938ce6	source=people | eval `CONCAT('hello', 'world')` = CONCAT('hello', 'world'), `CONCAT('hello ', 'whole ', 'world', '!')` = CONCAT('hello ', 'whole ', 'world', '!') | fields `CONCAT('hello', 'world')`, `CONCAT('hello ', 'whole ', 'world', '!')`
 596a5f0fbbbaf6f2	source=people | eval `CONCAT_WS(',', 'hello', 'world')` = CONCAT_WS(',', 'hello', 'world') | fields `CONCAT_WS(',', 'hello', 'world')`
 324dd4ae3bc0a46c	source=people | eval `LENGTH('helloworld')` = LENGTH('helloworld') | fields `LENGTH('helloworld')`
-3360300ce3b2046e	source=people | eval `LIKE('hello world', '_ello%')` = LIKE('hello world', '_ello%'), `LIKE('hello world', '_ELLo%', true)` = LIKE('hello world', '_ELLo%', true), `LIKE('hello world', '_ELLo%', false)` = LIKE('hello world', '_ELLo%', false) | fields `LIKE('hello world', '_ello%')`, `LIKE('hello world', '_ELLo%', true)`, `LIKE('hello world', '_ELLo%', false)`
+b0d5538a127aabb7	source=people | eval `LIKE('hello world', '_ello%')` = LIKE('hello world', '_ello%'), `LIKE('hello world', '_ELLo%', true)` = LIKE('hello world', '_ELLo%', true), `LIKE('hello world', '_ELLo%', false)` = LIKE('hello world', '_ELLo%', false) | fields `LIKE('hello world', '_ello%')`, `LIKE('hello world', '_ELLo%', true)`, `LIKE('hello world', '_ELLo%', false)`
 946c70fb91200490	source=people | eval `ILIKE('hello world', '_ELLo%')` = ILIKE('hello world', '_ELLo%') | fields `ILIKE('hello world', '_ELLo%')`
 d73f9c200c34ec24	source=people | eval `LOCATE('world', 'helloworld')` = LOCATE('world', 'helloworld'), `LOCATE('invalid', 'helloworld')` = LOCATE('invalid', 'helloworld'), `LOCATE('world', 'helloworld', 6)` = LOCATE('world', 'helloworld', 6) | fields `LOCATE('world', 'helloworld')`, `LOCATE('invalid', 'helloworld')`, `LOCATE('world', 'helloworld', 6)`
 529b9e5b2cc61022	source=people | eval `LOWER('helloworld')` = LOWER('helloworld'), `LOWER('HELLOWORLD')` = LOWER('HELLOWORLD') | fields `LOWER('helloworld')`, `LOWER('HELLOWORLD')`
@@ -732,7 +732,7 @@ af13471a388e2838	source=`accounts` | fields `account_number`
 decde111487b2466	source=`accounts,account2` | stats count()
 2c6b5b2191287342	source=accounts | fields firstname, lastname, _index, _sort
 5c18298eea58966f	search source=main error timeout host=web-1
-cddd7a81d1c21877	source=main | where (status >= 500 or status = 404) and host != 'web-3' and not like(uri, '/health%')
+7859abc7d97b5dfb	source=main | where (status >= 500 or status = 404) and host != 'web-3' and not like(uri, '/health%')
 ccd372c8431443ff	source=main | stats count() as c, avg(bytes) as avg_b, max(latency) as max_l, dc(user) as users by host, status
 fd73c5ee4f389cc1	source=main | timechart span=1m count() by host
 8d794112f2560639	source=main | eval kb = bytes / 1024, mb = kb / 1024 | eval slow = if(latency > 1000, 'yes', 'no') | eval tag = concat(host, '-', status)

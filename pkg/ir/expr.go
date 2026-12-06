@@ -355,6 +355,37 @@ func (*RelativeTime) Type() Type       { return Timestamp }
 func (*RelativeTime) isExpr()          {}
 func (r *RelativeTime) String() string { return "TIME(" + r.Bound.String() + ")" }
 
+// ValueSet is an immutable set of scalar values produced by an IN subquery
+// and tested by InSet.
+type ValueSet interface {
+	Len() int
+	Release()
+}
+
+// InSet tests membership in a pre-built ValueSet with InList NULL semantics:
+// TRUE on a match, NULL when there is no match and X or any element is NULL,
+// FALSE otherwise. Not negates the result under three-valued logic.
+type InSet struct {
+	X   Expr
+	Set ValueSet
+	Not bool
+}
+
+func (*InSet) Type() Type { return Bool }
+func (*InSet) isExpr()    {}
+func (in *InSet) String() string {
+	op := " IN ("
+	if in.Not {
+		op = " NOT IN ("
+	}
+	n := 0
+	if in.Set != nil {
+		n = in.Set.Len()
+	}
+
+	return fmt.Sprintf("%s%s%d values)", paren(in.X), op, n)
+}
+
 // InList tests membership in a list of values with = semantics: TRUE on a
 // match, NULL when there is no match and X or any element is NULL, FALSE
 // otherwise. Not negates the result under three-valued logic.
@@ -543,7 +574,7 @@ func joinExprs(es []Expr) string {
 
 func paren(e Expr) string {
 	switch e.(type) {
-	case *Binary, *InList:
+	case *Binary, *InList, *InSet:
 		return "(" + e.String() + ")"
 	}
 	return e.String()

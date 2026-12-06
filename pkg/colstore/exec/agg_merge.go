@@ -15,8 +15,10 @@ var serialGroups = 4096
 // aggregated.
 type merger struct {
 	*mergeScratch
-	arena *mem.Arena
-	set   *vec.HashSet128
+	arena     *mem.Arena
+	set       *vec.HashSet128
+	setAcct   mem.Account
+	usersAcct mem.Account
 	// own holds the groups that the merger is merging: those of one
 	// partition after another that no worker merged groups into.
 	own groupPartition
@@ -66,10 +68,14 @@ func (x *execution) merger(slot int) *merger {
 			m.post.tmp[i].reset()
 		}
 		m.post.rows = x.rows
-		m.arena = mem.NewArena()
+		m.arena = mem.NewArenaWithBudget(x.budget, x.op)
+		m.setAcct = mem.NewAccount(x.budget, x.op)
+		m.usersAcct = mem.NewAccount(x.budget, x.op)
+		m.own.acct = mem.NewAccount(x.budget, x.op)
 		m.own.heap.init(m.arena)
 		m.own.table = vec.NewByteTable(m.arena)
 		m.sink.init(x.q)
+		m.sink.initBudget(x.budget, x.op)
 	}
 
 	return m
@@ -114,10 +120,17 @@ func (x *execution) finishAggregate(ws []*worker) ([]*sink, error) {
 		for _, w := range ws {
 			plan.merge(&own.heap, words, &w.agg.heap, w.agg.words[:stride])
 		}
-		m.emit(x, nil, words, &own.heap, 1, floats, distinct)
+		if err := m.emit(x, nil, words, &own.heap, 1, floats, distinct); err != nil {
+			return nil, err
+		}
 	case !staged && total <= serialGroups && x.shared != nil:
 		// The shared ids number the groups of every worker alike.
 		groups := x.shared.table.Len()
+		wordsAcct := mem.NewAccount(x.budget, x.op)
+		defer wordsAcct.ReleaseAll()
+		if err := wordsAcct.ReserveNow(8 * int64(groups*stride)); err != nil {
+			return nil, err
+		}
 		words := make([]int64, 0, groups*stride)
 		for g := 0; g < groups; g++ {
 			words = append(words, plan.init...)
@@ -129,37 +142,55 @@ func (x *execution) finishAggregate(ws []*worker) ([]*sink, error) {
 			}
 		}
 		if groups > 0 {
-			m.emit(x, x.shared.table, words, &own.heap, groups, floats, distinct)
+			if err := m.emit(x, x.shared.table, words, &own.heap, groups, floats, distinct); err != nil {
+				return nil, err
+			}
 		}
 	case !staged && total <= serialGroups:
 		for _, w := range ws {
 			for g := 0; g < w.agg.groups; g++ {
-				state := w.agg.words[g*stride : (g+1)*stride]
+				var state []int64
+				if stride > 0 {
+					state = w.agg.words[g*stride : (g+1)*stride]
+				}
 				id := own.table.IDHashed(w.agg.table.Key(g), w.agg.table.KeyHash(g))
 				if id == own.n {
 					own.n++
-					own.words = append(wordPool.Grow(own.words, stride), state...)
-					if len(plan.states) != 0 {
-						plan.adoptStates(&own.heap, own.words[id*stride:], &stateSource{heap: &w.agg.heap, words: state})
+					if stride > 0 {
+						own.words = append(wordPool.Grow(own.words, stride), state...)
+						if len(plan.states) != 0 {
+							plan.adoptStates(&own.heap, own.words[id*stride:], &stateSource{heap: &w.agg.heap, words: state})
+						}
 					}
 
 					continue
 				}
-				plan.merge(&own.heap, own.words[id*stride:(id+1)*stride], &w.agg.heap, state)
+				if stride > 0 {
+					plan.merge(&own.heap, own.words[id*stride:(id+1)*stride], &w.agg.heap, state)
+				}
+			}
+			if err := own.acct.Set(int64(own.held())); err != nil {
+				return nil, err
 			}
 		}
 		if own.n > 0 {
-			m.emit(x, own.table, own.words, &own.heap, own.n, floats, distinct)
+			if err := m.emit(x, own.table, own.words, &own.heap, own.n, floats, distinct); err != nil {
+				return nil, err
+			}
 		}
 	default:
-		if err := forEach(len(ws), slots, func(_, i int) { ws[i].agg.spill() }); err != nil {
+		if err := forEachChecked(x.ctx, x.budget, len(ws), slots, func(_, i int) error {
+			ws[i].agg.spill()
+
+			return x.budget.Err()
+		}); err != nil {
 			return nil, err
 		}
 		// A key lives in one partition, so a partition is complete once it
 		// has what the workers left staged for it. The groups of a partition
 		// that no worker merged any into while it scanned live no longer
 		// than it takes to hand them on.
-		err := forEach(1<<x.partBits, slots, func(slot, p int) {
+		err := forEachChecked(x.ctx, x.budget, 1<<x.partBits, slots, func(slot, p int) error {
 			m := x.merger(slot)
 			gp, cold := &m.own, false
 			if x.parts != nil && x.parts[p].table != nil {
@@ -167,14 +198,34 @@ func (x *execution) finishAggregate(ws []*worker) ([]*sink, error) {
 			} else {
 				gp.reset()
 			}
+			var mergeErr error
 			for _, w := range ws {
 				if w.agg.staged != nil {
-					w.agg.staged.Chunks(p, func(chunk []byte) { gp.merge(plan, chunk, m.arena, &m.lookup, cold) })
+					w.agg.staged.Chunks(p, func(chunk []byte) {
+						if mergeErr != nil {
+							return
+						}
+						mergeErr = gp.merge(plan, chunk, m.arena, &m.lookup, cold, x.budget)
+					})
+					if mergeErr != nil {
+						return mergeErr
+					}
 				}
 			}
 			if gp.n > 0 {
-				m.emit(x, gp.table, gp.words, &gp.heap, gp.n, floats, distinct)
+				if err := m.emit(x, gp.table, gp.words, &gp.heap, gp.n, floats, distinct); err != nil {
+					if cold {
+						gp.release()
+					}
+
+					return err
+				}
 			}
+			if cold {
+				gp.release()
+			}
+
+			return x.budget.Err()
 		})
 		if err != nil {
 			return nil, err
@@ -222,7 +273,7 @@ func (ap *aggPlan) mergeRecord(dst []int64, state []byte) {
 // emit computes the plan's columns for n groups, whose keys table numbers
 // and whose states are in words and in h, and hands them to the merger's
 // sink.
-func (m *merger) emit(x *execution, table *vec.ByteTable, words []int64, h *stateHeap, n int, floats []bool, distinct [][]int64) {
+func (m *merger) emit(x *execution, table *vec.ByteTable, words []int64, h *stateHeap, n int, floats []bool, distinct [][]int64) error {
 	plan := x.q.agg
 	keys := len(plan.keys)
 	m.batch = fit(m.batch, len(plan.names))
@@ -250,7 +301,13 @@ func (m *merger) emit(x *execution, table *vec.ByteTable, words []int64, h *stat
 	if x.q.post != nil && !x.q.early {
 		out = m.post.run(x.q, out, n)
 	}
-	m.sink.add(out)
+
+	err := m.sink.add(out)
+	for i := range m.batch[:keys] {
+		m.batch[i].keys = nil
+	}
+
+	return err
 }
 
 // distinctRecord is the size of a record of a log of distinct values: one
@@ -261,7 +318,7 @@ const distinctRecord = vec.PairSize
 // countDistinct adds the values of a chunk of a log of distinct values to
 // set and counts those it did not hold by their groups in users, which it
 // returns with room for every group it met.
-func countDistinct(set *vec.HashSet128, chunk []byte, users []int64) []int64 {
+func countDistinct(set *vec.HashSet128, chunk []byte, users []int64, acct *mem.Account, budget *mem.Budget) ([]int64, error) {
 	const batch = 256 * distinctRecord
 	for at := 0; at < len(chunk); {
 		end := min(at+batch, len(chunk))
@@ -280,9 +337,19 @@ func countDistinct(set *vec.HashSet128, chunk []byte, users []int64) []int64 {
 			}
 			users[group]++
 		}
+		if budget != nil {
+			if r := int64(set.Retained()); r != acct.Held() {
+				if err := acct.SetNow(r); err != nil {
+					return users, err
+				}
+			}
+			if err := budget.Err(); err != nil {
+				return users, err
+			}
+		}
 	}
 
-	return users
+	return users, nil
 }
 
 // mergeDistinct counts the distinct values that the workers logged, per
@@ -295,10 +362,13 @@ func (x *execution) mergeDistinct(ws []*worker) ([][]int64, error) {
 	}
 	// Equal values of a group land in the same partition, so partitions
 	// count independently and their counts add up.
-	err := forEach(plan.distinct<<partitionBits, len(x.mergers), func(slot, i int) {
+	err := forEachChecked(x.ctx, x.budget, plan.distinct<<partitionBits, len(x.mergers), func(slot, i int) error {
 		m := x.merger(slot)
 		if m.set == nil {
 			m.set = vec.NewHashSet128()
+			if err := m.usersAcct.ReserveNow(int64(plan.distinct * groups * 8)); err != nil {
+				return err
+			}
 			m.users = make([][]int64, plan.distinct)
 			for d := range m.users {
 				m.users[d] = make([]int64, groups)
@@ -307,15 +377,31 @@ func (x *execution) mergeDistinct(ws []*worker) ([][]int64, error) {
 		d, partition := i>>partitionBits, i&(1<<partitionBits-1)
 		// The values that workers counted while they scanned are in the
 		// set they shared; the others last no longer than their count.
-		set := m.set
+		set, setAcct, sharedPart := m.set, &m.setAcct, false
 		if x.dparts != nil && x.dparts[i].set != nil {
-			set = x.dparts[i].set
+			set, setAcct, sharedPart = x.dparts[i].set, &x.dparts[i].acct, true
 		} else {
 			set.Clear()
 		}
+		var countErr error
 		for _, w := range ws {
-			w.agg.dlogs[d].Chunks(partition, func(chunk []byte) { m.users[d] = countDistinct(set, chunk, m.users[d]) })
+			w.agg.dlogs[d].Chunks(partition, func(chunk []byte) {
+				if countErr != nil {
+					return
+				}
+				m.users[d], countErr = countDistinct(set, chunk, m.users[d], setAcct, x.budget)
+			})
+			if countErr != nil {
+				return countErr
+			}
 		}
+		if sharedPart {
+			x.dparts[i].set.Release()
+			x.dparts[i].set = nil
+			x.dparts[i].acct.ReleaseAll()
+		}
+
+		return nil
 	})
 	if err != nil {
 		return nil, err
