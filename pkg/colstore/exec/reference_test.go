@@ -188,6 +188,19 @@ func refApply(e *exec.Expr, args []exec.Value) exec.Value {
 		_, found := e.Set[string(args[0].Bytes)]
 
 		return refBool(found)
+	case exec.OpInNum:
+		switch args[0].Kind {
+		case vec.KindInt:
+			return refBool(e.Nums.HasInt(args[0].Int))
+		case vec.KindFloat:
+			if args[0].Float != args[0].Float {
+				return exec.Value{Kind: vec.KindNull}
+			}
+
+			return refBool(e.Nums.HasFloat(args[0].Float))
+		}
+
+		return exec.Value{Kind: vec.KindNull}
 	}
 	null := exec.Value{}
 	isString := func(v exec.Value) bool { return v.Kind == vec.KindString }

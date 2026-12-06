@@ -420,7 +420,7 @@ func markPredAhead(p *pred, ahead, values []bool) {
 		for _, a := range p.args {
 			markPredAhead(a, ahead, values)
 		}
-	case predStrEq, predNum, predBool:
+	case predStrEq, predNum, predNumIn, predBool:
 		ahead[p.path] = true
 		values[p.path] = true
 	case predStr:
@@ -626,9 +626,12 @@ func (q *query) scanExpr(e *Expr, depth int, readsObject bool) (*sexpr, error) {
 	if e == nil {
 		return nil, unsupported("missing expression")
 	}
-	inOp := e.Op == OpIn
-	if inOp {
+	inOp := e.Op == OpIn || e.Op == OpInNum
+	switch e.Op {
+	case OpIn:
 		e = inCall(e)
+	case OpInNum:
+		e = inNumCall(e)
 	}
 	q.deeper(depth)
 	switch e.Op {
@@ -748,6 +751,8 @@ const (
 	// predStr applies any other string comparison or a text match.
 	predStr
 	predNum
+	// predNumIn tests whether an integer or float column matches a NumberSet.
+	predNumIn
 	predBool
 	// predInts compares two integer expressions row by row.
 	predInts
@@ -799,6 +804,8 @@ type pred struct {
 	cost int
 	// set holds the strings of a predStr for OpIn.
 	set map[string]struct{}
+	// nums holds the numbers of a predNumIn for OpInNum.
+	nums *NumberSet
 	// words holds, for a predOr, its arguments that search one column for an
 	// ASCII word, by column, for a block to search in one pass.
 	words []wordPass
@@ -810,6 +817,37 @@ type pred struct {
 	// its column's dictionary answers it for less than the filter pages
 	// cost to read.
 	probe int
+}
+
+// stringInOr reports whether args is a per-kind string IN disjunction on one
+// column path: one OpIn plus numeric-set checks on the same path. Only one
+// kind matches per row, and on string-only blocks decide settles the numeric
+// branches in O(1), so the Or keeps OpIn's cost.
+func stringInOr(args []*pred) bool {
+	if len(args) < 2 {
+		return false
+	}
+	path := -1
+	hasStr := false
+	for _, a := range args {
+		switch {
+		case a.kind == predStr && a.op == OpIn:
+			if hasStr {
+				return false
+			}
+			hasStr = true
+		case a.kind == predNumIn:
+		default:
+			return false
+		}
+		if path < 0 {
+			path = a.path
+		} else if a.path != path {
+			return false
+		}
+	}
+
+	return hasStr
 }
 
 // longestToken returns the length of the longest token that a text match
@@ -935,8 +973,13 @@ func (q *query) pred(e *Expr, depth int) (*pred, error) {
 				// other.
 				return longestToken(p.args[i]) > longestToken(p.args[j])
 			})
-		} else if len(p.args) <= 64 {
-			p.words = wordGroups(p.args)
+		} else {
+			if stringInOr(p.args) {
+				p.cost = 2
+			}
+			if len(p.args) <= 64 {
+				p.words = wordGroups(p.args)
+			}
 		}
 
 		return p, nil
@@ -1010,6 +1053,22 @@ func (q *query) pred(e *Expr, depth int) (*pred, error) {
 		}
 
 		return &pred{kind: predStr, op: OpIn, path: q.path(col.Path), set: e.Set, cost: 2}, nil
+	case OpInNum:
+		if len(e.Args) != 1 || e.Args[0] == nil || e.Args[0].Op != OpColumn {
+			return nil, unsupported("a numeric list holds a column")
+		}
+		col := e.Args[0]
+		if e.Nums == nil || e.Nums.Empty() {
+			return &pred{kind: predConst}, nil
+		}
+		any := col.Kind == KindAny
+		onInt := (col.Kind == vec.KindInt || any) && e.Nums.HasInts()
+		onFloat := (col.Kind == vec.KindFloat || any) && e.Nums.HasFloats()
+		if !onInt && !onFloat {
+			return &pred{kind: predConst}, nil
+		}
+
+		return &pred{kind: predNumIn, path: q.path(col.Path), onInt: onInt, onFloat: onFloat, nums: e.Nums, cost: 3}, nil
 	case OpEq, OpNe, OpLt, OpLe, OpGt, OpGe:
 		if len(e.Args) != 2 || e.Args[0] == nil || e.Args[1] == nil {
 			return nil, unsupported("a comparison takes two arguments")
@@ -1459,18 +1518,48 @@ func tokenTest(e *Expr) (colstore.TokenTest, bool) {
 
 // inList returns the path and the strings, ascending, of an OpIn of a
 // string column of at most maxTestLeaves strings, which a scan can look up
-// in token filters or a sort key; a longer list costs more to look up than
-// reading the blocks.
+// in token filters; a longer list costs more to probe per block than reading
+// the blocks.
 func inList(e *Expr) (path string, values [][]byte, ok bool) {
-	if e.Op != OpIn || len(e.Args) != 1 || e.Args[0] == nil || e.Args[0].Op != OpColumn ||
-		(e.Args[0].Kind != vec.KindString && e.Args[0].Kind != KindAny) || len(e.Set) == 0 || len(e.Set) > maxTestLeaves {
+	path, ok = inColumnPath(e)
+	if !ok || len(e.Set) > maxTestLeaves {
 		return "", nil, false
 	}
 	for _, v := range slices.Sorted(maps.Keys(e.Set)) {
 		values = append(values, []byte(v))
 	}
 
-	return e.Args[0].Path, values, true
+	return path, values, true
+}
+
+// inColumnPath returns the column path of an OpIn over a string or KindAny
+// column with a non-empty set, regardless of list length.
+func inColumnPath(e *Expr) (string, bool) {
+	if e == nil || e.Op != OpIn || len(e.Args) != 1 || e.Args[0] == nil || e.Args[0].Op != OpColumn ||
+		(e.Args[0].Kind != vec.KindString && e.Args[0].Kind != KindAny) || len(e.Set) == 0 {
+		return "", false
+	}
+
+	return e.Args[0].Path, true
+}
+
+// inKeyValues packs the string keys of an OpIn set into one contiguous byte
+// buffer for sort-key range pruning. KeyFilter.ranges sorts and deduplicates
+// the encoded keys, so keys are not sorted here.
+func inKeyValues(e *Expr) [][]byte {
+	total := 0
+	for v := range e.Set {
+		total += len(v)
+	}
+	buf := make([]byte, 0, total)
+	values := make([][]byte, 0, len(e.Set))
+	for v := range e.Set {
+		off := len(buf)
+		buf = append(buf, v...)
+		values = append(values, buf[off:len(buf):len(buf)])
+	}
+
+	return values
 }
 
 // timeBound returns the row times that a comparison with a time allows.
@@ -1517,6 +1606,7 @@ func pushdown(snap *colstore.Snapshot, filter *Expr) colstore.ScanOptions {
 	minT, maxT := int64(math.MinInt64), int64(math.MaxInt64)
 	equal := map[string][]byte{}
 	lists := map[string][][]byte{}
+	inExprs := map[string]*Expr{}
 	matchers := map[string][]func([]byte) bool{}
 	for _, c := range conjuncts(filter, nil) {
 		opts.ColumnTokens = conjunctTokens(c, opts.ColumnTokens)
@@ -1524,6 +1614,13 @@ func pushdown(snap *colstore.Snapshot, filter *Expr) colstore.ScanOptions {
 			if t, ok := tokenTest(c); ok && t.Leaves() <= maxTestLeaves {
 				opts.Either = append(opts.Either, t)
 			}
+		}
+		if path, ok := inColumnPath(c); ok {
+			if prev, dup := inExprs[path]; !dup || len(c.Set) < len(prev.Set) {
+				inExprs[path] = c
+			}
+
+			continue
 		}
 		if path, values, ok := stringList(c); ok {
 			if _, dup := lists[path]; !dup {
@@ -1582,12 +1679,17 @@ func pushdown(snap *colstore.Snapshot, filter *Expr) colstore.ScanOptions {
 			}
 		}
 	}
-	if (len(equal) == 0 && len(lists) == 0) || snap == nil {
+	if (len(equal) == 0 && len(lists) == 0 && len(inExprs) == 0) || snap == nil {
 		return opts
 	}
 	// The longest sort key prefix that the equalities cover prunes the most,
-	// and more with a list on the path after it.
+	// and more with a list on the path after it. OpIn keys are materialized
+	// only for the winning sort-key path so large IN lists on non-key columns
+	// allocate nothing here.
 	best := 0
+	var bestKey []string
+	bestN := 0
+	bestInPath := ""
 	for _, h := range snap.Parts() {
 		if !h.Ordered() {
 			continue
@@ -1600,25 +1702,32 @@ func pushdown(snap *colstore.Snapshot, filter *Expr) colstore.ScanOptions {
 			}
 			n++
 		}
-		var in [][]byte
-		if n < len(key) {
-			in = lists[key[n]]
+		inPath := ""
+		if n < len(key) && (lists[key[n]] != nil || inExprs[key[n]] != nil) {
+			inPath = key[n]
 		}
 		score := 2 * n
-		if in != nil {
+		if inPath != "" {
 			score++
 		}
 		if score <= best {
 			continue
 		}
-		best = score
-		opts.Key = colstore.KeyFilter{Paths: key[:n]}
-		for _, path := range key[:n] {
-			opts.Key.Values = append(opts.Key.Values, equal[path])
+		best, bestKey, bestN, bestInPath = score, key, n, inPath
+	}
+	if best == 0 {
+		return opts
+	}
+	opts.Key = colstore.KeyFilter{Paths: bestKey[:bestN]}
+	for _, path := range bestKey[:bestN] {
+		opts.Key.Values = append(opts.Key.Values, equal[path])
+	}
+	if bestInPath != "" {
+		in := lists[bestInPath]
+		if e := inExprs[bestInPath]; e != nil && (in == nil || len(e.Set) < len(in)) {
+			in = inKeyValues(e)
 		}
-		if in != nil {
-			opts.Key.InPath, opts.Key.In = key[n], in
-		}
+		opts.Key.InPath, opts.Key.In = bestInPath, in
 	}
 
 	return opts
@@ -1628,9 +1737,6 @@ func pushdown(snap *colstore.Snapshot, filter *Expr) colstore.ScanOptions {
 // where the string at the path is one of them: string equalities on one
 // column joined by or, as a list of values becomes.
 func stringList(c *Expr) (path string, values [][]byte, ok bool) {
-	if c != nil && c.Op == OpIn {
-		return inList(c)
-	}
 	if c == nil || c.Op != OpOr {
 		return "", nil, false
 	}

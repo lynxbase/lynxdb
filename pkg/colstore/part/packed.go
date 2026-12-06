@@ -455,6 +455,204 @@ func (b *Block) decodePackedRows(ref *ColumnRef, rows []uint32, dst *vec.Column,
 	return nil
 }
 
+// DecodePackedCodes reads the presence and codes of a non-paged encDict string
+// column whose dictionary is stored as blobPacked, without unpacking the
+// dictionary entries. It returns (entries, true, nil) when ref is stored that
+// way, or (0, false, nil) otherwise.
+func (b *Block) DecodePackedCodes(ref *ColumnRef, dst *vec.Column) (int, bool, error) {
+	if ref.bad {
+		return 0, false, ErrCorrupt
+	}
+	if ref.Kind != vec.KindString || ref.enc != encDict || ref.flags&flagPaged != 0 {
+		return 0, false, nil
+	}
+	whole := b.data[ref.off : ref.off+ref.length]
+	dict, ok := skipInlinePresence(ref, whole[:ref.head])
+	if !ok {
+		return 0, false, ErrCorrupt
+	}
+	size, n := binary.Uvarint(dict)
+	if n <= 0 || size < 2 || size > maxDictSize {
+		return 0, false, ErrCorrupt
+	}
+	_, rest, _, ok := packedSection(dict[n:], int(size))
+	if !ok {
+		return 0, false, nil
+	}
+	if ref.flags&flagCounts != 0 {
+		rest, ok = skipCounts(rest, int(size))
+	}
+	if !ok || len(rest) != 0 || !b.checked(ref, whole) {
+		return 0, true, ErrCorrupt
+	}
+	dst.Kind, dst.Rows, dst.Layout, dst.Valid = ref.Kind, b.Rows, vec.Dict, nil
+	dst.Data, dst.Offsets, dst.Codes8, dst.Codes16 = dst.Data[:0], dst.Offsets[:0], dst.Codes8[:0], dst.Codes16[:0]
+	sparse := ref.flags&flagSparse != 0
+	if sparse {
+		if _, err := b.readColPresence(ref, whole, ref.Count, dst); err != nil {
+			return 0, true, err
+		}
+	}
+
+	return int(size), true, b.readDictCodes(whole[ref.head:], size, ref.Count, sparse, b.Rows, dst)
+}
+
+// PackedTextOf fills dst densely with the strings of ids from a blobPacked
+// string column (encFlat or encDict) without unpacking unselected values.
+// For encFlat, ids must be strictly ascending row indices that hold a value;
+// for encDict, ids must be strictly ascending dictionary entry indices. It
+// reports false when ref is not stored as a packed section.
+func (b *Block) PackedTextOf(ref *ColumnRef, ids []uint32, dst *vec.Column) (bool, error) {
+	if ref.bad {
+		return false, ErrCorrupt
+	}
+	if ref.Kind != vec.KindString || (ref.enc != encFlat && ref.enc != encDict) || ref.flags&flagPaged != 0 {
+		return false, nil
+	}
+	whole := b.data[ref.off : ref.off+ref.length]
+	chunk, ok := skipInlinePresence(ref, whole)
+	texts := ref.Count
+	if ok && ref.enc == encDict {
+		entries, n := binary.Uvarint(chunk)
+		if n <= 0 || entries < 2 || entries > maxDictSize {
+			return false, ErrCorrupt
+		}
+		chunk, texts = chunk[n:], int(entries)
+	}
+	lengths := chunk
+	if ok {
+		chunk, ok = skipInts(chunk, texts)
+	}
+	head, n := binary.Uvarint(chunk)
+	if !ok || n <= 0 || head&3 != blobPacked {
+		return false, nil
+	}
+	size := head >> 2
+	rawLen, m := binary.Uvarint(chunk[n:])
+	if m <= 0 || size > uint64(len(chunk)-n-m) || rawLen > maxSectionSize {
+		return true, ErrCorrupt
+	}
+	b.ahead(ref)
+	if !b.checked(ref, whole) {
+		return true, ErrCorrupt
+	}
+	body := chunk[n+m : n+m+int(size)]
+	scratch := unpackers.Get().(*packScratch)
+	defer unpackers.Put(scratch)
+	var r packedReader
+	if err := r.open(body, int(rawLen), scratch); err != nil {
+		return true, err
+	}
+	empty := texts - r.count
+	if empty < 0 || (ref.enc == encDict && empty > 1) {
+		return true, ErrCorrupt
+	}
+	dst.Kind, dst.Rows, dst.Layout, dst.Valid = ref.Kind, len(ids), vec.Flat, nil
+	dst.Data = dst.Data[:0]
+	dst.Offsets = append(dst.Offsets[:0], 0)
+	if len(ids) == 0 {
+		return true, nil
+	}
+	stride := r.stride
+	if ref.enc == encDict {
+		if need := len(ids) * stride; cap(dst.Data) < need {
+			dst.Data = make([]byte, 0, need)
+		}
+		for k, id := range ids {
+			if (k > 0 && id <= ids[k-1]) || int(id) >= texts {
+				return true, ErrCorrupt
+			}
+			idx := int(id) - empty
+			if idx >= 0 {
+				off := len(dst.Data)
+				dst.Data = dst.Data[:off+stride]
+				r.put(dst.Data[off:], idx, idx+1)
+			}
+			dst.Offsets = append(dst.Offsets, uint32(len(dst.Data)))
+		}
+
+		return true, nil
+	}
+	var valid vec.Bitmap
+	if ref.flags&flagSparse != 0 {
+		if err := b.DecodePresence(ref, &b.present); err != nil {
+			return true, err
+		}
+		valid = b.present.Valid
+	}
+	if empty == 0 {
+		if need := len(ids) * stride; cap(dst.Data) < need {
+			dst.Data = make([]byte, 0, need)
+		}
+		dst.Offsets = grow(dst.Offsets, len(ids)+1)
+		dst.Offsets[0] = 0
+		data := dst.Data[:len(ids)*stride]
+		v, prevRow := 0, 0
+		for k, id := range ids {
+			if (k > 0 && id <= ids[k-1]) || int(id) >= b.Rows {
+				return true, ErrCorrupt
+			}
+			valIdx := int(id)
+			if valid != nil {
+				v += bitsBetween(valid, prevRow, valIdx)
+				prevRow = valIdx
+				valIdx = v
+			}
+			if valIdx >= r.count {
+				return true, ErrCorrupt
+			}
+			off := k * stride
+			r.put(data[off:], valIdx, valIdx+1)
+			dst.Offsets[k+1] = uint32(off + stride)
+		}
+		dst.Data = data
+
+		return true, nil
+	}
+	lens, _, err := readInts(b.d.ints, lengths, texts, b.d)
+	b.d.ints = lens
+	if err != nil {
+		return true, err
+	}
+	if need := len(ids) * stride; cap(dst.Data) < need {
+		dst.Data = make([]byte, 0, need)
+	}
+	v, prevRow := 0, 0
+	scanAt, packedIdx := 0, 0
+	for k, id := range ids {
+		if (k > 0 && id <= ids[k-1]) || int(id) >= b.Rows {
+			return true, ErrCorrupt
+		}
+		valIdx := int(id)
+		if valid != nil {
+			v += bitsBetween(valid, prevRow, valIdx)
+			prevRow = valIdx
+			valIdx = v
+		}
+		if valIdx >= len(lens) {
+			return true, ErrCorrupt
+		}
+		for ; scanAt < valIdx; scanAt++ {
+			if lens[scanAt] != 0 {
+				packedIdx++
+			}
+		}
+		if lens[valIdx] != 0 {
+			if packedIdx >= r.count {
+				return true, ErrCorrupt
+			}
+			off := len(dst.Data)
+			dst.Data = dst.Data[:off+stride]
+			r.put(dst.Data[off:], packedIdx, packedIdx+1)
+			packedIdx++
+		}
+		scanAt = valIdx + 1
+		dst.Offsets = append(dst.Offsets, uint32(len(dst.Data)))
+	}
+
+	return true, nil
+}
+
 // readHead readies r for strings laid out as the head of a packed section
 // body at the start of src tells, keeping its tables in s, and returns the
 // bytes after the head. It leaves the codes and their count to the caller.

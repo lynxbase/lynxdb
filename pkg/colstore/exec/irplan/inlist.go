@@ -1,8 +1,6 @@
 package irplan
 
 import (
-	"math"
-
 	"github.com/lynxbase/lynxdb/pkg/colstore/exec"
 	"github.com/lynxbase/lynxdb/pkg/ir"
 	"github.com/lynxbase/lynxdb/pkg/vec"
@@ -18,51 +16,44 @@ const listedComparisons = 16
 // when it holds a number, the numbers equal to that.
 type listed struct {
 	strs    map[string]struct{}
-	numbers map[numberKey]struct{}
+	numbers map[exec.NumberKey]struct{}
 	// texts holds the numbers that strings of the list hold.
-	texts map[numberKey]struct{}
+	texts *exec.NumberSet
 	bools [2]bool
 	// What a value compares with as unknown: a null, a string that holds
 	// no number, a number, a boolean, an array or an object.
 	null, text, number, string, boolean, other bool
 }
 
-// numberKey is a number as an integer when it is one, else as the bits of
-// the float.
-type numberKey struct {
-	n     int64
-	float bool
-}
-
-func keyOf(v exec.Value) (numberKey, bool) {
-	switch v.Kind {
-	case vec.KindInt:
-		return numberKey{n: v.Int}, true
-	case vec.KindFloat:
-		if v.Float != v.Float {
-			return numberKey{}, false
-		}
-		if v.Float == math.Trunc(v.Float) && math.Abs(v.Float) < 1<<63 {
-			return numberKey{n: int64(v.Float)}, true
-		}
-
-		return numberKey{n: int64(math.Float64bits(v.Float)), float: true}, true
-	}
-
-	return numberKey{}, false
-}
-
 // inList returns the test of x for membership among the literals of list,
 // or nil for a list that is short or holds more than literals.
-func (t *translator) inList(x ir.Expr, list []ir.Expr, not bool) (*exec.Expr, error) {
+func (t *translator) inList(x ir.Expr, list []ir.Expr, not, twoValued bool) (*exec.Expr, error) {
 	if len(list) <= listedComparisons {
 		return nil, nil
 	}
-	l := &listed{strs: map[string]struct{}{}, numbers: map[numberKey]struct{}{}, texts: map[numberKey]struct{}{}}
+	l := &listed{}
 	for _, e := range list {
 		lit, ok := e.(*ir.Literal)
 		if !ok {
 			return nil, nil
+		}
+		if s, ok := lit.V.(string); ok {
+			if l.strs == nil {
+				l.strs = make(map[string]struct{}, len(list))
+			}
+			l.strs[s], l.string = struct{}{}, true
+			if l.texts == nil {
+				if n, ok := exec.NumberTextString(s); ok {
+					l.texts = exec.NewNumberSet()
+					l.texts.Add(n)
+				} else {
+					l.text = true
+				}
+			} else if !l.texts.AddString(s) {
+				l.text = true
+			}
+
+			continue
 		}
 		c, err := literal(lit)
 		if err != nil {
@@ -74,19 +65,13 @@ func (t *translator) inList(x ir.Expr, list []ir.Expr, not bool) (*exec.Expr, er
 		case vec.KindBool:
 			l.bools[btoi(v.Bool)], l.boolean = true, true
 		case vec.KindInt, vec.KindFloat:
-			if k, ok := keyOf(v); ok {
+			if k, ok := exec.KeyOf(v); ok {
+				if l.numbers == nil {
+					l.numbers = make(map[exec.NumberKey]struct{}, len(list))
+				}
 				l.numbers[k] = struct{}{}
 			}
 			l.number = true
-		case vec.KindString:
-			l.strs[string(v.Bytes)], l.string = struct{}{}, true
-			if n, ok := exec.NumberText(v.Bytes); ok {
-				if k, ok := keyOf(n); ok {
-					l.texts[k] = struct{}{}
-				}
-			} else {
-				l.text = true
-			}
 		default:
 			l.other = true
 		}
@@ -95,10 +80,19 @@ func (t *translator) inList(x ir.Expr, list []ir.Expr, not bool) (*exec.Expr, er
 	if err != nil {
 		return nil, err
 	}
-	// A list of strings that hold no number holds exactly the strings it
-	// lists, and a column's token filters can tell the blocks without them.
-	if !not && arg.Op == exec.OpColumn && l.text && len(l.texts) == 0 && !l.number && !l.boolean && !l.null && !l.other {
-		return exec.In(arg, l.strs), nil
+	// A list of strings without numbers, booleans or nulls stays on OpIn. When
+	// no string parses as a number, OpIn is exact in both two-valued and
+	// three-valued contexts. When some strings parse as numbers, a two-valued
+	// scan filter splits onto OpIn plus numeric checks on KindInt/KindFloat so
+	// string-only blocks settle the numeric branches in O(1) via decide.
+	if !not && arg.Op == exec.OpColumn && l.string && !l.number && !l.boolean && !l.null && !l.other {
+		if l.texts.Empty() {
+			if l.text {
+				return exec.In(arg, l.strs), nil
+			}
+		} else if twoValued {
+			return exec.StringInFilter(arg, exec.In(arg, l.strs), l.texts), nil
+		}
 	}
 
 	call := exec.Call(func() exec.Func {
@@ -131,14 +125,14 @@ func (l *listed) holds(v exec.Value) (is, known bool) {
 	unknown := l.null || l.other
 	switch v.Kind {
 	case vec.KindInt, vec.KindFloat:
-		k, ok := keyOf(v)
+		k, ok := exec.KeyOf(v)
 		if !ok {
 			return false, false
 		}
 		if _, hit := l.numbers[k]; hit {
 			return true, true
 		}
-		if _, hit := l.texts[k]; hit {
+		if l.texts.HasValue(v) {
 			return true, true
 		}
 		unknown = unknown || l.text || l.boolean
@@ -146,13 +140,16 @@ func (l *listed) holds(v exec.Value) (is, known bool) {
 		if _, hit := l.strs[string(v.Bytes)]; hit {
 			return true, true
 		}
-		n, number := exec.NumberText(v.Bytes)
-		if k, ok := keyOf(n); number && ok {
-			if _, hit := l.numbers[k]; hit {
-				return true, true
+		if l.number {
+			n, number := exec.NumberText(v.Bytes)
+			if k, ok := exec.KeyOf(n); number && ok {
+				if _, hit := l.numbers[k]; hit {
+					return true, true
+				}
 			}
+			unknown = unknown || !number
 		}
-		unknown = unknown || l.boolean || (l.number && !number)
+		unknown = unknown || l.boolean
 	case vec.KindBool:
 		if l.bools[btoi(v.Bool)] {
 			return true, true

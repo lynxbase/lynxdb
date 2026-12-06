@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math/rand"
+	"slices"
 	"strings"
 	"testing"
 
@@ -257,5 +259,77 @@ func TestScanCountedMatchMixedParts(t *testing.T) {
 	}}}, rareWord)
 	if rows != 2 || stats.SkippedByToken < 6 {
 		t.Fatalf("word match across mixed parts: rows=%d stats=%+v", rows, stats)
+	}
+}
+
+func TestKeyBlocksMatchesNaive(t *testing.T) {
+	tags := make([]string, 0, 200)
+	tags = append(tags, "", "a", "a\x00", "a\x00b", "aa", "ab", "\xff", "\xff\xff")
+	for i := range 192 {
+		tags = append(tags, fmt.Sprintf("svc-%04d", i*3))
+	}
+	p := orderedByTag(t, 6000, 64, tags)
+
+	naive := func(ranges []keyRange) [][2]int {
+		var dst [][2]int
+		for _, r := range ranges {
+			first, end := p.BlocksInKeyRange(r.lo, r.hi)
+			if first == end {
+				continue
+			}
+			if last := len(dst) - 1; last >= 0 && first <= dst[last][1] {
+				dst[last][1] = max(dst[last][1], end)
+			} else {
+				dst = append(dst, [2]int{first, end})
+			}
+		}
+
+		return dst
+	}
+
+	rng := rand.New(rand.NewSource(25103))
+	candidates := make([][]byte, 0, len(tags)+80)
+	for _, s := range tags {
+		candidates = append(candidates, []byte(s))
+	}
+	for i := range 80 {
+		candidates = append(candidates,
+			fmt.Appendf(nil, "000-before-%03d", i),
+			fmt.Appendf(nil, "svc-%04d", i*3+1),
+			fmt.Appendf(nil, "zzz-after-%03d", i),
+		)
+	}
+
+	for trial := range 60 {
+		var in [][]byte
+		switch trial {
+		case 0: // all before part
+			for i := range 50 {
+				in = append(in, fmt.Appendf(nil, "000-%03d", i))
+			}
+		case 1: // all after part
+			for i := range 50 {
+				in = append(in, fmt.Appendf(nil, "zzz-%03d", i))
+			}
+		case 2: // every candidate (covers whole part)
+			in = candidates
+		case 3: // tail of part only
+			for i := 170; i < 192; i++ {
+				in = append(in, fmt.Appendf(nil, "svc-%04d", i*3))
+			}
+			in = append(in, []byte("\xff"), []byte("\xff\xff"))
+		default:
+			n := 1 + rng.Intn(len(candidates))
+			in = make([][]byte, n)
+			for i := range n {
+				in[i] = candidates[rng.Intn(len(candidates))]
+			}
+		}
+		ranges := (KeyFilter{InPath: "tag", In: in}).ranges()
+		got := keyBlocks(nil, p, ranges)
+		want := naive(ranges)
+		if !slices.Equal(got, want) {
+			t.Fatalf("trial %d: keyBlocks=%v, want %v", trial, got, want)
+		}
 	}
 }
