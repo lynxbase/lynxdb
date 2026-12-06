@@ -20,9 +20,9 @@ type chartOptions struct {
 }
 
 // chart and timechart aggregate by a row key (the time bucket for
-// timechart) and an optional series key. Series beyond the limit, ranked by
-// the sum of the aggregate over all rows, merge into the OTHER series; the
-// ranking runs as an uncorrelated subquery over the same input.
+// timechart) and an optional series key. For mergeable aggregates, series
+// beyond the limit fold into the OTHER series in a single pass via
+// ChartSeries; non-mergeable aggregates keep the two-pass subquery plan.
 func (c *compiler) chart(st *pipe, n *ast.ChartCommand) error {
 	s := st.schema()
 	opt := chartOptions{limit: 10, useOther: true, useNull: true, nullStr: "NULL", otherStr: "OTHER", span: "1m", timeField: ir.TimeColumn}
@@ -111,6 +111,33 @@ func (c *compiler) chart(st *pipe, n *ast.ChartCommand) error {
 		return err
 	}
 	seriesName := series.Name
+	if chartMergeable(aggs) {
+		groups := append(append([]ir.NamedExpr(nil), rowKeys...), series)
+		var node ir.Node = &ir.ChartSeries{
+			Input:    &ir.Aggregate{Input: input, Groups: groups, Aggs: aggs},
+			Series:   seriesName,
+			Value:    valueName,
+			Limit:    opt.limit,
+			Bottom:   opt.bottom,
+			UseOther: opt.useOther,
+			UseNull:  opt.useNull,
+			NullStr:  opt.nullStr,
+			OtherStr: opt.otherStr,
+		}
+		if len(scaled) > 0 {
+			node = &ir.Compute{Input: node, Assigns: scaled}
+		}
+		var keys []ir.SortKey
+		for _, g := range groups {
+			t := g.Expr.Type()
+			if g.Name == seriesName {
+				t = ir.String
+			}
+			keys = append(keys, ir.SortKey{Expr: &ir.FieldRef{Name: g.Name, T: t}, NullsFirst: true})
+		}
+		st.node = &ir.Sort{Input: node, Keys: keys}
+		return nil
+	}
 	var label ir.Expr = &ir.Cast{X: series.Expr, To: ir.String}
 	if opt.useNull {
 		label = callIR("coalesce", label, ir.StringLit(opt.nullStr))
@@ -147,6 +174,23 @@ func (c *compiler) chart(st *pipe, n *ast.ChartCommand) error {
 	}
 	st.node = &ir.Sort{Input: node, Keys: keys}
 	return nil
+}
+
+// chartMergeable reports whether every aggregate in aggs has a state that
+// ChartSeries can merge when folding non-top series into OTHER.
+func chartMergeable(aggs []ir.NamedAgg) bool {
+	for _, a := range aggs {
+		switch a.Agg.Func.Name {
+		case "count", "sum", "avg", "min", "max",
+			"var_samp", "var_pop", "stddev_samp", "stddev_pop",
+			"distinct_count", "distinct_count_approx",
+			"percentile",
+			"earliest", "latest", "first", "last":
+		default:
+			return false
+		}
+	}
+	return len(aggs) > 0
 }
 
 // splitKey compiles a chart row or column split with its bin options.
