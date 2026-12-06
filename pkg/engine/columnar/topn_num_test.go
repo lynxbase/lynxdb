@@ -10,7 +10,9 @@ import (
 )
 
 func TestSortNumCastRunsColumnarAndPageTotalNotExactOnSkip(t *testing.T) {
-	db, err := Open(Config{})
+	cfg := testConfig(t.TempDir())
+	cfg.Store.MergeFanIn = -1
+	db, err := Open(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -20,7 +22,7 @@ func TestSortNumCastRunsColumnarAndPageTotalNotExactOnSkip(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Write multiple flushed parts so multiple blocks exist and top-N bound skips blocks.
-	for p := 0; p < 8; p++ {
+	for p := 0; p < 12; p++ {
 		var sb strings.Builder
 		for r := 0; r < 64; r++ {
 			sev := 9 + (r % 8)
@@ -86,8 +88,12 @@ func TestSortNumCastRunsColumnarAndPageTotalNotExactOnSkip(t *testing.T) {
 	if pageRes.Len() != 10 {
 		t.Fatalf("got %d rows, want 10", pageRes.Len())
 	}
+	if pageRes.table == nil || pageRes.table.Stats.SkippedByStats == 0 {
+		t.Fatalf("expected skipped_by_stats > 0, got table=%v", pageRes.table)
+	}
 	if total, exact := pageRes.Total(); exact || total < 11 {
-		t.Fatalf("expected partial total >= 11 with exact=false when blocks skipped, got total=%d exact=%v", total, exact)
+		t.Fatalf("expected partial total >= 11 with exact=false when blocks skipped (skipped=%d), got total=%d exact=%v",
+			pageRes.table.Stats.SkippedByStats, total, exact)
 	}
 	fullRes, err := db.Query(ctx, compiled.Plan, Options{Now: testNow, Workers: 1, rows: true})
 	if err != nil {
