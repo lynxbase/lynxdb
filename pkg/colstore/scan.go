@@ -416,9 +416,25 @@ func appendSuccessor(dst, key []byte) ([]byte, keyRange) {
 // part that can hold rows in ranges, in order and apart from one another.
 func keyBlocks(dst [][2]int, p *part.Part, ranges []keyRange) [][2]int {
 	numBlocks := p.NumBlocks()
-	for _, r := range ranges {
+	firstKey, lastKey := p.KeyRange()
+	if numBlocks == 0 || firstKey == nil || len(ranges) == 0 {
+		return dst
+	}
+	// ranges is strictly ascending and non-overlapping, so skip every range
+	// ending at or before the part's first key and jump past any range already
+	// covered by the last emitted block.
+	i := sort.Search(len(ranges), func(j int) bool {
+		return len(ranges[j].hi) == 0 || bytes.Compare(ranges[j].hi, firstKey) > 0
+	})
+	for i < len(ranges) {
+		r := ranges[i]
+		if bytes.Compare(lastKey, r.lo) < 0 {
+			break
+		}
 		first, end := p.BlocksInKeyRange(r.lo, r.hi)
 		if first == end {
+			i++
+
 			continue
 		}
 		if last := len(dst) - 1; last >= 0 && first <= dst[last][1] {
@@ -426,9 +442,15 @@ func keyBlocks(dst [][2]int, p *part.Part, ranges []keyRange) [][2]int {
 		} else {
 			dst = append(dst, [2]int{first, end})
 		}
-		if len(dst) == 1 && dst[0][0] == 0 && dst[0][1] == numBlocks {
+		covered := dst[len(dst)-1][1]
+		if covered == numBlocks {
 			break
 		}
+		nextKey := p.FirstKey(covered)
+		rest := ranges[i+1:]
+		i += 1 + sort.Search(len(rest), func(j int) bool {
+			return len(rest[j].hi) == 0 || bytes.Compare(rest[j].hi, nextKey) > 0
+		})
 	}
 
 	return dst
