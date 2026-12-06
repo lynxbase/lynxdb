@@ -831,6 +831,7 @@ type pred struct {
 	// digits, which the numbers of a row match as well, and number is what
 	// it spells.
 	tokens     []uint64
+	prefixes   []uint64
 	tokenWords [][]byte
 	number     int64
 	numbered   bool
@@ -844,7 +845,7 @@ type pred struct {
 	prefix   []byte
 	prefixed bool
 	prefixIK bool
-	args  []*pred
+	args     []*pred
 	// onInt and onFloat say which numeric columns a predNum reads; lo, hi
 	// and ne state the comparison for integers, and none that no integer
 	// satisfies it.
@@ -1086,12 +1087,14 @@ func (q *query) pred(e *Expr, depth int) (*pred, error) {
 		}
 
 		p := &pred{kind: predStr, op: OpMatch, pat: e.Pattern, tokens: e.Pattern.Tokens(nil),
-			tokenWords: e.Pattern.AppendTokenWords(nil), cost: 16}
+			prefixes: e.Pattern.PrefixHashes(nil), tokenWords: e.Pattern.AppendTokenWords(nil), cost: 16}
 		if len(p.tokens) != 0 {
 			p.probe = q.newProbe()
 			p.word, p.exact = e.Pattern.AppendWord(nil)
 		} else if pre, ok := e.Pattern.AppendPrefix(nil); ok {
 			p.prefix, p.prefixed, p.prefixIK = pre, true, e.Pattern.PrefixHasIK()
+			p.probe = q.newProbe()
+		} else if len(p.prefixes) != 0 {
 			p.probe = q.newProbe()
 		}
 		// A whole word or single-token prefix is looked up in the lists;
@@ -1180,7 +1183,8 @@ func (q *query) pred(e *Expr, depth int) (*pred, error) {
 
 		return &pred{kind: predConst, lit: e.Value}, nil
 	case OpMatchAny:
-		p := &pred{kind: predAny, pat: e.Pattern, tokens: e.Pattern.Tokens(nil), cost: 64}
+		p := &pred{kind: predAny, pat: e.Pattern, tokens: e.Pattern.Tokens(nil),
+			prefixes: e.Pattern.PrefixHashes(nil), cost: 64}
 		p.number, p.numbered = e.Pattern.Number()
 		p.word, p.exact = e.Pattern.AppendWord(nil)
 		if !p.exact {
@@ -1188,7 +1192,7 @@ func (q *query) pred(e *Expr, depth int) (*pred, error) {
 				p.prefix, p.prefixed, p.prefixIK = pre, true, e.Pattern.PrefixHasIK()
 			}
 		}
-		if len(p.tokens) != 0 && !p.numbered {
+		if len(p.tokens) != 0 || len(p.prefixes) != 0 || p.numbered {
 			p.probe = q.newProbe()
 		}
 
@@ -1505,15 +1509,20 @@ func conjunctTokens(c *Expr, dst []colstore.ColumnTokens) []colstore.ColumnToken
 	var set colstore.ColumnTokens
 	switch c.Op {
 	case OpMatchAny:
-		// A word of digits is also a number of a row, which no token
-		// filter knows of.
-		if _, number := c.Pattern.Number(); !number {
+		if n, number := c.Pattern.Number(); number {
 			set.Hashes = c.Pattern.Tokens(nil)
+			set.Numbered, set.Number = true, n
+		} else {
+			set.Hashes = c.Pattern.Tokens(nil)
+			set.Prefixes = c.Pattern.PrefixHashes(nil)
 		}
 	case OpMatch:
 		if len(c.Args) == 1 && c.Args[0] != nil && c.Args[0].Op == OpColumn &&
 			(c.Args[0].Kind == vec.KindString || c.Args[0].Kind == KindAny) {
-			set.Path, set.Hashes, set.Match = c.Args[0].Path, c.Pattern.Tokens(nil), c.Pattern.Match
+			set.Path = c.Args[0].Path
+			set.Hashes = c.Pattern.Tokens(nil)
+			set.Prefixes = c.Pattern.PrefixHashes(nil)
+			set.Match = c.Pattern.Match
 		}
 	case OpEq:
 		col, lit, op, ok := columnLiteral(c)
@@ -1521,7 +1530,7 @@ func conjunctTokens(c *Expr, dst []colstore.ColumnTokens) []colstore.ColumnToken
 			set.Path, set.Hashes, set.Value = col.Path, tokenfilter.AppendHashesLongestFirst(nil, lit.Bytes), lit.Bytes
 		}
 	}
-	if len(set.Hashes) == 0 && set.Match == nil {
+	if len(set.Hashes) == 0 && len(set.Prefixes) == 0 && !set.Numbered && set.Match == nil {
 		return dst
 	}
 
@@ -1609,7 +1618,7 @@ func tokenTest(e *Expr) (colstore.TokenTest, bool) {
 		return t, true
 	}
 	sets := conjunctTokens(e, nil)
-	if len(sets) == 0 || len(sets[0].Hashes) == 0 {
+	if len(sets) == 0 || (len(sets[0].Hashes) == 0 && len(sets[0].Prefixes) == 0 && !sets[0].Numbered) {
 		return colstore.TokenTest{}, false
 	}
 

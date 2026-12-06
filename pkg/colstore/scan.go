@@ -80,20 +80,31 @@ const rampFrom = 4
 
 // ColumnTokens holds token hashes that the strings of one column of a block
 // must possibly contain: the string column at Path, or any one column when
-// Path is empty. By default every hash of Hashes must be present; when Any is
-// set, at least one hash of Hashes must be present.
+// Path is empty. By default every hash of Hashes and Prefixes must be present;
+// when Any is set, at least one hash of Hashes must be present. When Numbered
+// is set, a block passes if any string column holds Hashes or any numeric
+// column may hold Number.
 type ColumnTokens struct {
-	Path   string
-	Hashes []uint64
+	Path     string
+	Hashes   []uint64
+	Prefixes []uint64
 	// Any makes the filter check whether at least one hash of Hashes may be
 	// present instead of requiring every hash.
 	Any bool
+	// Numbered is set for a free-text whole word of digits, which matches
+	// either Hashes in a string column or Number in a numeric column.
+	Numbered bool
+	Number   int64
 	// Value, when set, is the string that the column of every matching
 	// row equals, which the counts in a part's footer decide alone.
 	Value []byte
 	// Match, when set, reports whether a value of a counted column
 	// satisfies the pattern that requires these tokens.
 	Match func([]byte) bool
+}
+
+func (c *ColumnTokens) hasProbe() bool {
+	return len(c.Hashes) > 0 || len(c.Prefixes) > 0 || c.Numbered
 }
 
 // TokenTest is a test of a block's token filters that every block with a
@@ -143,7 +154,7 @@ func decideCounted(ids []uint32, p *part.Part, sets []ColumnTokens) bool {
 		}
 		counts, ok := p.Counts(ids[k])
 		if !ok || (sets[k].Value == nil && sets[k].Match == nil) {
-			if len(sets[k].Hashes) == 0 {
+			if !sets[k].hasProbe() {
 				ids[k] = unprobed
 			}
 			continue
@@ -168,7 +179,7 @@ func decideCounted(ids []uint32, p *part.Part, sets []ColumnTokens) bool {
 		if !matched {
 			return false
 		}
-		if len(sets[k].Hashes) == 0 {
+		if !sets[k].hasProbe() {
 			ids[k] = unprobed
 		}
 	}
@@ -197,21 +208,31 @@ func resolveTokens(dst []uint32, p *part.Part, sets []ColumnTokens) ([]uint32, b
 }
 
 // mayContainSet reports whether the strings of the column of block i of p
-// with the path id, or of any one column, may contain every hash (or at least
-// one hash when any is set).
-func mayContainSet(p *part.Part, i int, id uint32, hashes []uint64, any bool) (bool, error) {
-	if any {
-		if id == anyColumn {
-			return p.MayContainAnyToken(i, hashes)
+// with the path id, or of any one column, may satisfy set (including numeric
+// columns when set.Numbered is set).
+func mayContainSet(p *part.Part, i int, id uint32, set *ColumnTokens) (bool, error) {
+	if set.Numbered {
+		if may, err := p.MayContainNumber(i, set.Number); may || err != nil {
+			return may, err
+		}
+		if len(set.Hashes) == 0 {
+			return false, nil
 		}
 
-		return p.MayContainAnyTokenIn(i, id, vec.KindString, hashes)
+		return p.MayContainTokens(i, set.Hashes)
+	}
+	if set.Any {
+		if id == anyColumn {
+			return p.MayContainAnyToken(i, set.Hashes)
+		}
+
+		return p.MayContainAnyTokenIn(i, id, vec.KindString, set.Hashes)
 	}
 	if id == anyColumn {
-		return p.MayContainTokens(i, hashes)
+		return p.MayContainWithPrefixes(i, set.Hashes, set.Prefixes)
 	}
 
-	return p.MayContainTokensIn(i, id, vec.KindString, hashes)
+	return p.MayContainIn(i, id, vec.KindString, set.Hashes, set.Prefixes)
 }
 
 // resolveTests appends the path id of every leaf of the tests, in the order
@@ -288,7 +309,7 @@ func passTest(p *part.Part, i int, t *TokenTest, ids []uint32, probe bool) (bool
 		case id == unprobed:
 			return true, ids, nil
 		}
-		may, err := mayContainSet(p, i, id, t.Set.Hashes, t.Set.Any)
+		may, err := mayContainSet(p, i, id, &t.Set)
 
 		return may, ids, err
 	}
@@ -318,7 +339,7 @@ func passTest(p *part.Part, i int, t *TokenTest, ids []uint32, probe bool) (bool
 // in the column it names.
 func BlockMayContain(p *part.Part, i int, sets []ColumnTokens) (bool, error) {
 	for s := range sets {
-		if len(sets[s].Hashes) == 0 {
+		if !sets[s].hasProbe() {
 			continue
 		}
 		id := anyColumn
@@ -328,7 +349,7 @@ func BlockMayContain(p *part.Part, i int, sets []ColumnTokens) (bool, error) {
 				return false, nil
 			}
 		}
-		if may, err := mayContainSet(p, i, id, sets[s].Hashes, sets[s].Any); !may || err != nil {
+		if may, err := mayContainSet(p, i, id, &sets[s]); !may || err != nil {
 			return false, err
 		}
 	}
@@ -819,7 +840,7 @@ func (r *scanRun) admit(u *scanUnit) bool {
 	may, err := mayContainAll(p, int(u.block), r.opts.Tokens)
 	for k := 0; k < len(sets) && may && err == nil; k++ {
 		if id := r.ids[int(u.ids)+k]; id != unprobed {
-			may, err = mayContainSet(p, int(u.block), id, sets[k].Hashes, sets[k].Any)
+			may, err = mayContainSet(p, int(u.block), id, &sets[k])
 		}
 	}
 	if may && err == nil && len(r.opts.Either) > 0 {

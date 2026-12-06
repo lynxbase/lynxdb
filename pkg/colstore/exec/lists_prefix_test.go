@@ -79,34 +79,53 @@ func TestWordIndexPrefixSettlement(t *testing.T) {
 			}
 		}
 
-		// 1. Absent prefix on both blocks -> settled empty via summary, skipped_by_stats == 2.
-		s := agreeCompare(t, snap, countOf(pfx("zzzz")), false, "absent count")
+		// 1a. Short (< 4B) absent prefix -> not in prefix filter, settled empty via WordIndex summary (SkippedByStats == 2).
+		s := agreeCompare(t, snap, countOf(pfx("zzz")), false, "short absent count")
 		if s.SkippedByStats != 2 || s.WordsByText != 0 || s.BlocksMatched != 0 {
-			t.Errorf("absent prefix stats: %+v, want SkippedByStats=2 WordsByText=0 BlocksMatched=0", s)
+			t.Errorf("short absent prefix stats: %+v, want SkippedByStats=2 WordsByText=0 BlocksMatched=0", s)
+		}
+		agreeCompare(t, snap, rowsOf(pfx("zzz")), false, "short absent rows")
+
+		// 1b. >= 4B absent prefix -> skipped before opening blocks by prefix token filter (SkippedByToken == 2).
+		s = agreeCompare(t, snap, countOf(pfx("zzzz")), false, "absent count")
+		if s.SkippedByToken != 2 || s.WordsByText != 0 || s.BlocksMatched != 0 {
+			t.Errorf("absent prefix stats: %+v, want SkippedByToken=2 WordsByText=0 BlocksMatched=0", s)
 		}
 		agreeCompare(t, snap, rowsOf(pfx("zzzz")), false, "absent rows")
 
 		// 2. Single matching word ("password") on block 0, absent on block 1.
-		// Block 0 counted from directory, block 1 skipped by stats.
-		s = agreeCompare(t, snap, countOf(pfx("passw")), false, "single word count")
+		// Short "pas" skips block 1 via WordIndex summary; "passw" skips block 1 via prefix token filter.
+		s = agreeCompare(t, snap, countOf(pfx("pas")), false, "short single word count")
 		if s.CountedByDirectory != 1 || s.SkippedByStats != 1 || s.WordsByText != 0 {
-			t.Errorf("single-word prefix stats: %+v, want CountedByDirectory=1 SkippedByStats=1 WordsByText=0", s)
+			t.Errorf("short single-word prefix stats: %+v, want CountedByDirectory=1 SkippedByStats=1 WordsByText=0", s)
+		}
+		s = agreeCompare(t, snap, countOf(pfx("passw")), false, "single word count")
+		if s.CountedByDirectory != 1 || s.SkippedByToken+s.SkippedByStats != 1 || s.WordsByText != 0 {
+			t.Errorf("single-word prefix stats: %+v, want CountedByDirectory=1 skipped=1 WordsByText=0", s)
 		}
 		agreeCompare(t, snap, rowsOf(pfx("passw")), false, "single word rows")
 
 		// 3. Multi-word prefix ("charg*" -> charge, charged, charging) on block 0, absent on block 1.
 		// Rows with both "charge" and "charging" must be counted once.
-		s = agreeCompare(t, snap, countOf(pfx("charg")), false, "multi-word count")
+		s = agreeCompare(t, snap, countOf(pfx("cha")), false, "short multi-word count")
 		if s.WordsByList == 0 || s.WordsByText != 0 || s.SkippedByStats != 1 {
-			t.Errorf("multi-word prefix stats: %+v, want WordsByList>0 WordsByText=0 SkippedByStats=1", s)
+			t.Errorf("short multi-word prefix stats: %+v, want WordsByList>0 WordsByText=0 SkippedByStats=1", s)
+		}
+		s = agreeCompare(t, snap, countOf(pfx("charg")), false, "multi-word count")
+		if s.WordsByList == 0 || s.WordsByText != 0 || s.SkippedByToken+s.SkippedByStats != 1 {
+			t.Errorf("multi-word prefix stats: %+v, want WordsByList>0 WordsByText=0 skipped=1", s)
 		}
 		agreeCompare(t, snap, byKind(pfx("charg")), false, "multi-word by kind")
 		agreeCompare(t, snap, rowsOf(pfx("charg")), false, "multi-word rows")
 
 		// 4. Multi-word prefix ("conn*" -> connect, connected, connecting) on block 1, absent on block 0.
-		s = agreeCompare(t, snap, countOf(pfx("conn")), false, "conn count")
+		s = agreeCompare(t, snap, countOf(pfx("con")), false, "short conn count")
 		if s.WordsByList == 0 || s.WordsByText != 0 || s.SkippedByStats != 1 {
-			t.Errorf("conn prefix stats: %+v, want WordsByList>0 WordsByText=0 SkippedByStats=1", s)
+			t.Errorf("short conn prefix stats: %+v, want WordsByList>0 WordsByText=0 SkippedByStats=1", s)
+		}
+		s = agreeCompare(t, snap, countOf(pfx("conn")), false, "conn count")
+		if s.WordsByList == 0 || s.WordsByText != 0 || s.SkippedByToken+s.SkippedByStats != 1 {
+			t.Errorf("conn prefix stats: %+v, want WordsByList>0 WordsByText=0 skipped=1", s)
 		}
 		agreeCompare(t, snap, rowsOf(pfx("conn")), false, "conn rows")
 
@@ -182,7 +201,7 @@ func TestWordIndexPrefixSettlement(t *testing.T) {
 		}
 
 		for _, col := range []string{"msg", "note"} {
-			for _, pre := range []string{"charg", "uniqueon", "zzzz", "other1"} {
+			for _, pre := range []string{"charg", "uniqueon", "zzz", "zzzz", "other1"} {
 				f := exec.Match(anyOf(col), tokenfilter.Prefix(pre).IgnoreCase())
 				count := &exec.Aggregate{Input: &exec.Scan{Filter: f}, Aggs: []exec.Agg{{Name: "n", Func: exec.Count}}}
 				rows := &exec.Sort{
@@ -190,7 +209,11 @@ func TestWordIndexPrefixSettlement(t *testing.T) {
 					By:    []exec.Order{{Column: "ts"}},
 				}
 				st := agreeCompare(t, snap, count, false, col+"/"+pre+"/count")
-				if st.WordsByList == 0 {
+				if pre == "zzzz" {
+					if st.SkippedByToken != 1 || st.WordsByText != 0 {
+						t.Errorf("%s/%s: expected prefix token filter skip, got %+v", col, pre, st)
+					}
+				} else if st.WordsByList == 0 {
 					t.Errorf("%s/%s: expected WordIndex settlement, got %+v", col, pre, st)
 				}
 				agreeCompare(t, snap, rows, false, col+"/"+pre+"/rows")

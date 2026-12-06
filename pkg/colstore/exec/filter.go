@@ -168,7 +168,7 @@ const (
 // tokens of p, a text match on one column or on any. It asks them once per
 // block; an error it meets goes to w.fault.
 func (w *worker) filtersRuleOut(p *pred) bool {
-	if p.probe == 0 || len(p.tokens) == 0 || w.shared != nil || w.x.scanText {
+	if p.probe == 0 || (len(p.tokens) == 0 && len(p.prefixes) == 0 && !p.numbered) || w.shared != nil || w.x.scanText {
 		return false
 	}
 	switch w.probed[p.probe] {
@@ -181,7 +181,7 @@ func (w *worker) filtersRuleOut(p *pred) bool {
 	if p.kind == predAny {
 		may, err = w.anyMayHold(p)
 	} else if w.pathOK[p.path] {
-		may, err = w.b.MayContainTokensIn(w.pathID[p.path], vec.KindString, p.tokens)
+		may, err = w.b.MayContainIn(w.pathID[p.path], vec.KindString, p.tokens, p.prefixes)
 	}
 	if err != nil {
 		w.fault, may = err, true
@@ -195,11 +195,19 @@ func (w *worker) filtersRuleOut(p *pred) bool {
 	return !may
 }
 
-// anyMayHold reports whether a string column of the open block that a
-// search of every column reads may hold every token of p.
+// anyMayHold reports whether a string or numeric column of the open block that
+// a search of every column reads may hold p.
 func (w *worker) anyMayHold(p *pred) (bool, error) {
+	if p.numbered {
+		if may, err := w.b.MayContainNumber(p.number); may || err != nil {
+			return true, err
+		}
+	}
+	if len(p.tokens) == 0 && len(p.prefixes) == 0 {
+		return false, nil
+	}
 	var err error
-	if w.anyMay, err = w.b.ColumnsMayContain(w.anyMay, p.tokens); err != nil {
+	if w.anyMay, err = w.b.ColumnsMayContainWithPrefixes(w.anyMay, p.tokens, p.prefixes); err != nil {
 		return true, err
 	}
 	cols := w.b.Columns()
@@ -534,10 +542,10 @@ func (w *worker) evalAny(p *pred, depth int) (verdict, error) {
 	clear(m)
 	hit := false
 	cols := w.b.Columns()
-	filtered := len(p.tokens) != 0 && !w.x.scanText
+	filtered := (len(p.tokens) != 0 || len(p.prefixes) != 0) && !w.x.scanText
 	if filtered {
 		var err error
-		if w.anyMay, err = w.b.ColumnsMayContain(w.anyMay, p.tokens); err != nil {
+		if w.anyMay, err = w.b.ColumnsMayContainWithPrefixes(w.anyMay, p.tokens, p.prefixes); err != nil {
 			return none, err
 		}
 	}
@@ -641,11 +649,20 @@ func (w *worker) evalAny(p *pred, depth int) (verdict, error) {
 		}
 	}
 	if p.numbered {
-		found, err := w.anyNumber(p.number, cols, m)
-		if err != nil {
-			return none, err
+		may := true
+		if !w.x.scanText {
+			var err error
+			if may, err = w.b.MayContainNumber(p.number); err != nil {
+				return none, err
+			}
 		}
-		hit = hit || found
+		if may {
+			found, err := w.anyNumber(p.number, cols, m)
+			if err != nil {
+				return none, err
+			}
+			hit = hit || found
+		}
 	}
 	if !hit {
 		return none, nil
