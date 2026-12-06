@@ -1077,6 +1077,27 @@ func (w *worker) byRow(e *sexpr, args []operand, n int, idx []uint32, b *builder
 		}
 	}
 	buf := s.buf
+	if !isStrict {
+		for j := 0; j < n; j++ {
+			r := j
+			if idx != nil {
+				r = int(idx[j])
+			}
+			for i := range args {
+				if args[i].dense {
+					vals[i] = args[i].at(j)
+				} else {
+					vals[i] = args[i].at(r)
+				}
+			}
+			var v Value
+			v, buf = w.value(e, vals, buf[:0])
+			b.put(j, v)
+		}
+		s.buf, w.vals = buf, w.vals[:base]
+
+		return b.finish()
+	}
 	if idx == nil && sparse != nil {
 		words := vec.BitmapWords(n)
 		for wi := 0; wi < words; wi++ {
@@ -1126,7 +1147,7 @@ func (w *worker) byRow(e *sexpr, args []operand, n int, idx []uint32, b *builder
 			} else {
 				vals[i] = args[i].at(r)
 			}
-			if isStrict && vals[i].IsNull() {
+			if vals[i].IsNull() {
 				nullArg = true
 
 				break
@@ -2262,9 +2283,10 @@ func (m *branchMerger) add(b *builder, dstPos, srcIdx []uint32, val operand) {
 
 				return
 			}
+			outCodes, valid := m.codes, m.valid
 			for _, pos := range dstPos {
-				m.codes[pos] = code
-				m.valid.Set(int(pos))
+				outCodes[pos] = code
+				valid[pos>>6] |= 1 << (pos & 63)
 			}
 			m.written += len(dstPos)
 
@@ -2272,6 +2294,8 @@ func (m *branchMerger) add(b *builder, dstPos, srcIdx []uint32, val operand) {
 		}
 		interned := false
 		var code uint8
+		outCodes, valid := m.codes, m.valid
+		written := 0
 		for t, pos := range dstPos {
 			r := t
 			if srcIdx != nil {
@@ -2287,6 +2311,7 @@ func (m *branchMerger) add(b *builder, dstPos, srcIdx []uint32, val operand) {
 					if m.long {
 						return
 					}
+					m.written += written
 					m.spillDictToFlat(b)
 					m.addFlat(b, dstPos[t:], sliceFrom(srcIdx, t), t, val)
 
@@ -2294,20 +2319,75 @@ func (m *branchMerger) add(b *builder, dstPos, srcIdx []uint32, val operand) {
 				}
 				interned = true
 			}
-			m.codes[pos] = code
-			m.valid.Set(int(pos))
-			m.written++
+			outCodes[pos] = code
+			valid[pos>>6] |= 1 << (pos & 63)
+			written++
 		}
+		m.written += written
 	case vec.Dict:
 		if len(c.Codes8) != 0 {
 			var remap [256]uint16
 			codes := c.Codes8
+			outCodes, valid := m.codes, m.valid
+			if c.Valid == nil {
+				if srcIdx == nil {
+					for t, pos := range dstPos {
+						sc := codes[t]
+						dst := remap[sc]
+						if dst == 0 {
+							code, ok := m.intern(c.DictValue(int(sc)))
+							if !ok {
+								if m.long {
+									return
+								}
+								m.written += t
+								m.spillDictToFlat(b)
+								m.addFlat(b, dstPos[t:], nil, t, val)
+
+								return
+							}
+							dst = uint16(code) + 1
+							remap[sc] = dst
+						}
+						outCodes[pos] = uint8(dst - 1)
+						valid[pos>>6] |= 1 << (pos & 63)
+					}
+				} else {
+					srcIdx = srcIdx[:len(dstPos)]
+					for t, pos := range dstPos {
+						sc := codes[srcIdx[t]]
+						dst := remap[sc]
+						if dst == 0 {
+							code, ok := m.intern(c.DictValue(int(sc)))
+							if !ok {
+								if m.long {
+									return
+								}
+								m.written += t
+								m.spillDictToFlat(b)
+								m.addFlat(b, dstPos[t:], srcIdx[t:], t, val)
+
+								return
+							}
+							dst = uint16(code) + 1
+							remap[sc] = dst
+						}
+						outCodes[pos] = uint8(dst - 1)
+						valid[pos>>6] |= 1 << (pos & 63)
+					}
+				}
+				m.written += len(dstPos)
+
+				return
+			}
+			cValid := c.Valid
+			written := 0
 			for t, pos := range dstPos {
 				r := t
 				if srcIdx != nil {
 					r = int(srcIdx[t])
 				}
-				if c.Valid != nil && !c.Valid.Get(r) {
+				if cValid[r>>6]&(1<<(uint(r)&63)) == 0 {
 					continue
 				}
 				sc := codes[r]
@@ -2318,6 +2398,7 @@ func (m *branchMerger) add(b *builder, dstPos, srcIdx []uint32, val operand) {
 						if m.long {
 							return
 						}
+						m.written += written
 						m.spillDictToFlat(b)
 						m.addFlat(b, dstPos[t:], sliceFrom(srcIdx, t), t, val)
 
@@ -2326,10 +2407,11 @@ func (m *branchMerger) add(b *builder, dstPos, srcIdx []uint32, val operand) {
 					dst = uint16(code) + 1
 					remap[sc] = dst
 				}
-				m.codes[pos] = uint8(dst - 1)
-				m.valid.Set(int(pos))
-				m.written++
+				outCodes[pos] = uint8(dst - 1)
+				valid[pos>>6] |= 1 << (pos & 63)
+				written++
 			}
+			m.written += written
 
 			return
 		}
@@ -2886,8 +2968,7 @@ func (w *worker) evalLazyCase(e *sexpr, n int, idx []uint32) (operand, error) {
 			}
 		}
 
-		matchPos := s.matchPos[:0]
-		nextRem := s.nextRem[:0]
+		var matchPos, nextRem []uint32
 		if allUndecided {
 			if condOp.dense || idx == nil {
 				words := vec.BitmapWords(n)
@@ -2914,8 +2995,9 @@ func (w *worker) evalLazyCase(e *sexpr, n int, idx []uint32) (operand, error) {
 
 					return finishSingleBranch(res), nil
 				}
-				matchPos = sized(s.matchPos, matchCount)[:0]
-				nextRem = sized(s.nextRem, n-matchCount)[:0]
+				matchPos = sized(s.matchPos, matchCount)
+				nextRem = sized(s.nextRem, n-matchCount)
+				mi, ri := 0, 0
 				for wi := 0; wi < words; wi++ {
 					mask := ^uint64(0)
 					if wi == words-1 {
@@ -2925,27 +3007,48 @@ func (w *worker) evalLazyCase(e *sexpr, n int, idx []uint32) (operand, error) {
 					fw := mask & ^tw
 					base := uint32(wi) << 6
 					for tw != 0 {
-						matchPos = append(matchPos, base+uint32(bits.TrailingZeros64(tw)))
+						matchPos[mi] = base + uint32(bits.TrailingZeros64(tw))
+						mi++
 						tw &= tw - 1
 					}
 					for fw != 0 {
-						nextRem = append(nextRem, base+uint32(bits.TrailingZeros64(fw)))
+						nextRem[ri] = base + uint32(bits.TrailingZeros64(fw))
+						ri++
 						fw &= fw - 1
 					}
 				}
 			} else {
-				for j := 0; j < n; j++ {
-					r := int(idx[j])
-					if c.IsValid(r) && c.Bool(r) {
-						matchPos = append(matchPos, uint32(j))
-					} else {
-						nextRem = append(nextRem, uint32(j))
+				matchPos = sized(s.matchPos, n)
+				nextRem = sized(s.nextRem, n)
+				mi, ri := 0, 0
+				if c.Valid == nil && c.Layout != vec.Const {
+					bools := c.Bools
+					for j, r := range idx[:n] {
+						if bools[r>>6]&(1<<(r&63)) != 0 {
+							matchPos[mi] = uint32(j)
+							mi++
+						} else {
+							nextRem[ri] = uint32(j)
+							ri++
+						}
+					}
+				} else {
+					for j, r := range idx[:n] {
+						if c.IsValid(int(r)) && c.Bool(int(r)) {
+							matchPos[mi] = uint32(j)
+							mi++
+						} else {
+							nextRem[ri] = uint32(j)
+							ri++
+						}
 					}
 				}
-				if len(matchPos) == 0 {
+				matchPos, nextRem = matchPos[:mi], nextRem[:ri]
+				s.matchPos, s.nextRem = matchPos, nextRem
+				if mi == 0 {
 					continue
 				}
-				if len(nextRem) == 0 {
+				if ri == 0 {
 					res, err := w.operand(valExpr, n, idx)
 					if err != nil {
 						return operand{}, err
@@ -2983,8 +3086,9 @@ func (w *worker) evalLazyCase(e *sexpr, n int, idx []uint32) (operand, error) {
 
 					break
 				}
-				matchPos = sized(s.matchPos, matchCount)[:0]
-				nextRem = sized(s.nextRem, rem-matchCount)[:0]
+				matchPos = sized(s.matchPos, matchCount)
+				nextRem = sized(s.nextRem, rem-matchCount)
+				mi, ri := 0, 0
 				for wi := 0; wi < words; wi++ {
 					mask := ^uint64(0)
 					if wi == words-1 {
@@ -2994,27 +3098,51 @@ func (w *worker) evalLazyCase(e *sexpr, n int, idx []uint32) (operand, error) {
 					fw := mask & ^tw
 					base := wi << 6
 					for tw != 0 {
-						matchPos = append(matchPos, remPos[base+bits.TrailingZeros64(tw)])
+						matchPos[mi] = remPos[base+bits.TrailingZeros64(tw)]
+						mi++
 						tw &= tw - 1
 					}
 					for fw != 0 {
-						nextRem = append(nextRem, remPos[base+bits.TrailingZeros64(fw)])
+						nextRem[ri] = remPos[base+bits.TrailingZeros64(fw)]
+						ri++
 						fw &= fw - 1
 					}
 				}
 			} else {
-				for k, pos := range remPos {
-					r := int(remBlockIdx[k])
-					if c.IsValid(r) && c.Bool(r) {
-						matchPos = append(matchPos, pos)
-					} else {
-						nextRem = append(nextRem, pos)
+				rem := len(remPos)
+				matchPos = sized(s.matchPos, rem)
+				nextRem = sized(s.nextRem, rem)
+				mi, ri := 0, 0
+				if c.Valid == nil && c.Layout != vec.Const {
+					bools := c.Bools
+					for k, pos := range remPos {
+						r := remBlockIdx[k]
+						if bools[r>>6]&(1<<(r&63)) != 0 {
+							matchPos[mi] = pos
+							mi++
+						} else {
+							nextRem[ri] = pos
+							ri++
+						}
+					}
+				} else {
+					for k, pos := range remPos {
+						r := int(remBlockIdx[k])
+						if c.IsValid(r) && c.Bool(r) {
+							matchPos[mi] = pos
+							mi++
+						} else {
+							nextRem[ri] = pos
+							ri++
+						}
 					}
 				}
-				if len(matchPos) == 0 {
+				matchPos, nextRem = matchPos[:mi], nextRem[:ri]
+				s.matchPos, s.nextRem = matchPos, nextRem
+				if mi == 0 {
 					continue
 				}
-				if len(nextRem) == 0 {
+				if ri == 0 {
 					if err := evalBranch(valExpr, remPos, remBlockIdx); err != nil {
 						return operand{}, err
 					}
