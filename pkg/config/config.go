@@ -207,7 +207,7 @@ func DefaultConfig() *Config {
 				ClusterName:       "lynxdb",
 			},
 			OTLP: OTLPConfig{
-				HTTPListen:       "localhost:4318",
+				HTTPListen:       "",
 				GRPCListen:       "",
 				GRPCMaxRecvBytes: 16 * MB,
 			},

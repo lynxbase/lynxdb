@@ -85,7 +85,7 @@ Publish only the listeners you use:
 | Port | Listener | Setting |
 |------|----------|---------|
 | 3100 | HTTP API | `listen` |
-| 4318 | OTLP/HTTP; it listens on `localhost` inside the container unless the server runs with `--otlp-http-listen 0.0.0.0:4318` | `ingest.otlp.http_listen` |
+| 4318 | OTLP/HTTP, when enabled with `--otlp-http-listen 0.0.0.0:4318` | `ingest.otlp.http_listen` |
 | 5514, 6514 | Syslog | `syslog.udp`, `syslog.tcp` |
 
 ## Docker Compose
