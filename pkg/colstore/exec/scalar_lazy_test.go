@@ -921,7 +921,115 @@ func TestBranchMergerLayoutsAndOverflow(t *testing.T) {
 		}
 	})
 
-	// 6. errComputedStrings propagation when m.long is set.
+	// 6. Monotonic single-branch Flat writes directly to builder without staging.
+	t.Run("monotonic_flat_skips_staging", func(t *testing.T) {
+		const n = 120
+		var m branchMerger
+		var b builder
+		var dictCol vec.Column
+		m.begin(n)
+
+		pos := make([]uint32, 80)
+		vals := make([]string, 80)
+		for i := range pos {
+			pos[i] = uint32(i + 10)
+			vals[i] = fmt.Sprintf("mono_%03d", i)
+		}
+		op := operand{dense: true}
+		op.cols[vec.KindString] = makeFlatStringCol(len(pos), vals, nil)
+		m.add(&b, pos, nil, op)
+		if m.stageInit {
+			t.Fatalf("monotonic single-branch Flat unexpectedly initialized staging buffers")
+		}
+		out, err := m.finish(&b, &dictCol)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := 0; i < n; i++ {
+			v := out.at(i)
+			if i >= 10 && i < 90 {
+				want := fmt.Sprintf("mono_%03d", i-10)
+				if v.Kind != vec.KindString || string(v.Bytes) != want {
+					t.Fatalf("row %d: got %v, want %q", i, v, want)
+				}
+			} else if !v.IsNull() {
+				t.Fatalf("row %d: got %v, want null", i, v)
+			}
+		}
+	})
+
+	// 7. Two-dictionary strict function evaluates once per occurring pair into Dict/Const.
+	t.Run("pair_dictionary_over_pair_entries", func(t *testing.T) {
+		const n = 200
+		w := makeTestWorker(4)
+		defer w.release()
+		w.q.funcs = 2
+
+		d0 := []string{"svc-a", "svc-b", "svc-c"}
+		d1 := []string{"err", "warn"}
+		c0, c1 := make([]int, n), make([]int, n)
+		v0, v1 := make([]bool, n), make([]bool, n)
+		for i := 0; i < n; i++ {
+			c0[i] = i % 3
+			c1[i] = i % 2
+			v0[i] = i%7 != 0
+			v1[i] = i%11 != 0
+		}
+		op0 := operand{dense: true}
+		op0.cols[vec.KindString] = makeDictStringCol(n, d0, c0, v0, false)
+		op1 := operand{dense: true}
+		op1.cols[vec.KindString] = makeDictStringCol(n, d1, c1, v1, false)
+
+		var calls int
+		e := &sexpr{
+			op:     OpFunc,
+			strict: true,
+			slot:   0,
+			fn:     0,
+			args:   []*sexpr{{op: OpColumn}, {op: OpColumn}},
+			newFunc: func() Func {
+				return func(args []Value, b []byte) (Value, []byte) {
+					calls++
+					start := len(b)
+					b = append(b, args[0].Bytes...)
+					b = append(b, ':')
+					b = append(b, args[1].Bytes...)
+
+					return Value{Kind: vec.KindString, Bytes: b[start:]}, b
+				}
+			},
+		}
+		k0, k1 := pairDictionary(e, []operand{op0, op1}, n)
+		if k0 != 0 || k1 != 1 {
+			t.Fatalf("pairDictionary = (%d, %d), want (0, 1)", k0, k1)
+		}
+		out, err := w.overPairEntries(e, []operand{op0, op1}, k0, k1, n, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if calls != 6 {
+			t.Fatalf("pair calls = %d, want 6", calls)
+		}
+		sc := out.cols[vec.KindString]
+		if sc == nil || sc.Layout != vec.Dict || len(sc.Codes8) != n || sc.DictLen() != 6 {
+			t.Fatalf("overPairEntries layout=%v codes8=%d dictLen=%d", sc.Layout, len(sc.Codes8), sc.DictLen())
+		}
+		for i := 0; i < n; i++ {
+			v := out.at(i)
+			if v0[i] && v1[i] {
+				want := d0[c0[i]] + ":" + d1[c1[i]]
+				if v.Kind != vec.KindString || string(v.Bytes) != want {
+					t.Fatalf("row %d: got %v, want %q", i, v, want)
+				}
+			} else {
+				if !v.IsNull() || sc.Codes8[i] != 0 {
+					t.Fatalf("null row %d: val=%v code=%d, want null & code 0", i, v, sc.Codes8[i])
+				}
+			}
+		}
+	})
+
+	// 8. errComputedStrings propagation when m.long is set.
 	t.Run("err_computed_strings", func(t *testing.T) {
 		var m branchMerger
 		var b builder
@@ -1039,7 +1147,7 @@ func makeSyntheticBlockWorker(rng *rand.Rand, rows int, numPaths, maxSlots, maxF
 			w.refs[s] = &part.ColumnRef{Count: rows}
 			w.cols[s] = *c
 		}
-		profile := p % 12
+		profile := p % 13
 		switch profile {
 		case 0:
 			// Absent column.
@@ -1179,6 +1287,14 @@ func makeSyntheticBlockWorker(rng *rand.Rand, rows int, numPaths, maxSlots, maxF
 			putCol(vec.KindFloat, makeFloatCol(vec.Flat, rows, fvals, vf))
 			putCol(vec.KindBool, makeBoolCol(vec.Flat, rows, bvals, vb))
 			putCol(vec.KindNull, makeNullCol(rows, vn))
+		case 12:
+			// Dense Dict Codes8 string (3 entries) to pair with profile 4 in pairDictionary.
+			dict := []string{"err", "warn", "info"}
+			codes := make([]int, rows)
+			for i := range codes {
+				codes[i] = rng.Intn(3)
+			}
+			putCol(vec.KindString, makeDictStringCol(rows, dict, codes, nil, false))
 		}
 	}
 
@@ -1187,7 +1303,7 @@ func makeSyntheticBlockWorker(rng *rand.Rand, rows int, numPaths, maxSlots, maxF
 
 func TestDifferentialLazyAndStrictAgainstEagerByRow(t *testing.T) {
 	const (
-		numPaths = 12
+		numPaths = 13
 		maxSlots = 128
 		maxFuncs = 64
 	)

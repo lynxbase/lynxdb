@@ -422,6 +422,9 @@ func (w *worker) operand(e *sexpr, n int, idx []uint32) (operand, error) {
 	if k := loneDictionary(e, args, n); k >= 0 {
 		return w.overEntries(e, args, k, n, idx)
 	}
+	if k0, k1 := pairDictionary(e, args, n); k0 >= 0 {
+		return w.overPairEntries(e, args, k0, k1, n, idx)
+	}
 	if o, ok := w.numeric(e, args, n, idx); ok {
 		return o, nil
 	}
@@ -821,6 +824,220 @@ func (w *worker) overEntries(e *sexpr, args []operand, k, n int, idx []uint32) (
 		default:
 			b.put(j, res.at(src.Code(r)))
 		}
+	}
+
+	return b.finish()
+}
+
+// pairDictionary returns the indices of two Codes8 dictionary string arguments
+// when e is strict, every other argument is a literal or non-null constant, and
+// the Cartesian product of their dictionaries fits in Codes8 (< n).
+func pairDictionary(e *sexpr, args []operand, n int) (int, int) {
+	if n == 0 || !e.isStrict() {
+		return -1, -1
+	}
+	k0, k1 := -1, -1
+	for i := range args {
+		if e.args[i].op == OpLiteral {
+			continue
+		}
+		only := args[i].onlyNonNull()
+		if only == nil {
+			return -1, -1
+		}
+		if only.Layout == vec.Const && only.Valid == nil {
+			continue
+		}
+		c := args[i].cols[vec.KindString]
+		if c == nil || only != c || c.Layout != vec.Dict || len(c.Codes8) == 0 || c.DictLen() == 0 {
+			return -1, -1
+		}
+		if k0 < 0 {
+			k0 = i
+		} else if k1 < 0 {
+			k1 = i
+		} else {
+			return -1, -1
+		}
+	}
+	if k1 < 0 {
+		return -1, -1
+	}
+	d0, d1 := args[k0].cols[vec.KindString], args[k1].cols[vec.KindString]
+	prod := d0.DictLen() * d1.DictLen()
+	if prod > maxMergedDictEntries || prod >= n {
+		return -1, -1
+	}
+
+	return k0, k1
+}
+
+// overPairEntries evaluates a strict node once per occurring (code0, code1)
+// pair of two small Codes8 dictionary arguments and returns vec.Const or
+// vec.Dict (Codes8) for string outputs.
+func (w *worker) overPairEntries(e *sexpr, args []operand, k0, k1, n int, idx []uint32) (operand, error) {
+	for i := range args {
+		if args[i].emptyNonNull() {
+			return operand{dense: true, computed: true}, nil
+		}
+	}
+	d0, d1 := args[k0].cols[vec.KindString], args[k1].cols[vec.KindString]
+	dense0, dense1 := args[k0].dense, args[k1].dense
+	codes0, codes1 := d0.Codes8, d1.Codes8
+	len1 := d1.DictLen()
+	s := &w.outs[e.slot]
+	s.codes = sized(s.codes, n)
+	outCodes := s.codes
+
+	var seen [maxMergedDictEntries]uint16
+	var pair0, pair1 [maxMergedDictEntries]uint8
+	numPairs := 0
+	var outValid vec.Bitmap
+
+	if d0.Valid == nil && d1.Valid == nil {
+		for j := 0; j < n; j++ {
+			r0, r1 := j, j
+			if !dense0 && idx != nil {
+				r0 = int(idx[j])
+			}
+			if !dense1 && idx != nil {
+				r1 = int(idx[j])
+			}
+			c0, c1 := codes0[r0], codes1[r1]
+			key := int(c0)*len1 + int(c1)
+			slot := seen[key]
+			if slot == 0 {
+				pair0[numPairs] = c0
+				pair1[numPairs] = c1
+				numPairs++
+				slot = uint16(numPairs)
+				seen[key] = slot
+			}
+			outCodes[j] = uint8(slot - 1)
+		}
+	} else {
+		s.bools = sized(s.bools, vec.BitmapWords(n))
+		clear(s.bools)
+		outValid = s.bools
+		validCount := 0
+		for j := 0; j < n; j++ {
+			r0, r1 := j, j
+			if !dense0 && idx != nil {
+				r0 = int(idx[j])
+			}
+			if !dense1 && idx != nil {
+				r1 = int(idx[j])
+			}
+			if (d0.Valid != nil && !d0.Valid.Get(r0)) || (d1.Valid != nil && !d1.Valid.Get(r1)) {
+				outCodes[j] = 0
+
+				continue
+			}
+			c0, c1 := codes0[r0], codes1[r1]
+			key := int(c0)*len1 + int(c1)
+			slot := seen[key]
+			if slot == 0 {
+				pair0[numPairs] = c0
+				pair1[numPairs] = c1
+				numPairs++
+				slot = uint16(numPairs)
+				seen[key] = slot
+			}
+			outCodes[j] = uint8(slot - 1)
+			outValid.Set(j)
+			validCount++
+		}
+		if validCount == n {
+			outValid = nil
+		}
+	}
+	if numPairs == 0 {
+		return operand{dense: true, computed: true}, nil
+	}
+
+	base := len(w.vals)
+	vals := w.values(len(args))
+	for i := range args {
+		if i != k0 && i != k1 {
+			vals[i] = args[i].at(0)
+		}
+	}
+	s.ent.begin(numPairs)
+	buf := s.buf
+	for p := 0; p < numPairs; p++ {
+		vals[k0] = Value{Kind: vec.KindString, Bytes: d0.DictValue(int(pair0[p]))}
+		vals[k1] = Value{Kind: vec.KindString, Bytes: d1.DictValue(int(pair1[p]))}
+		var v Value
+		v, buf = w.value(e, vals, buf[:0])
+		s.ent.put(p, v)
+	}
+	s.buf, w.vals = buf, w.vals[:base]
+	res, err := s.ent.finish()
+	if err != nil {
+		return operand{}, err
+	}
+	if res.empty() {
+		return operand{dense: true, computed: true}, nil
+	}
+	if c := res.cols[vec.KindString]; c != nil && c.Valid == nil && res.only() == c {
+		if numPairs == 1 {
+			s.dict = vec.Column{
+				Kind:    vec.KindString,
+				Layout:  vec.Const,
+				Rows:    n,
+				Valid:   outValid,
+				Offsets: c.Offsets[:2],
+				Data:    c.Data,
+			}
+		} else {
+			s.dict = vec.Column{
+				Kind:    vec.KindString,
+				Layout:  vec.Dict,
+				Rows:    n,
+				Valid:   outValid,
+				Offsets: c.Offsets,
+				Data:    c.Data,
+				Codes8:  outCodes,
+			}
+		}
+		o := operand{dense: true, computed: true}
+		o.cols[vec.KindString] = &s.dict
+
+		return o, nil
+	}
+	if numPairs == 1 {
+		v := res.at(0)
+		if v.IsNull() {
+			return operand{dense: true, computed: true}, nil
+		}
+		c := &s.dict
+		*c = vec.Column{Kind: v.Kind, Layout: vec.Const, Rows: n, Valid: outValid}
+		switch v.Kind {
+		case vec.KindBool:
+			s.lits[0] = uint64(btoi(v.Bool))
+			c.Bools = s.lits[:]
+		case vec.KindInt:
+			s.constInt[0] = v.Int
+			c.Ints = s.constInt[:]
+		case vec.KindFloat:
+			s.constFloat[0] = v.Float
+			c.Floats = s.constFloat[:]
+		case vec.KindString, vec.KindVariant:
+			rc := res.cols[v.Kind]
+			c.Offsets, c.Data = rc.Offsets[:2], rc.Data
+		}
+		o := operand{dense: true, computed: true}
+		o.cols[v.Kind] = c
+
+		return o, nil
+	}
+	b := &s.row
+	b.begin(n)
+	for j := 0; j < n; j++ {
+		if outValid != nil && !outValid.Get(j) {
+			continue
+		}
+		b.put(j, res.at(int(outCodes[j])))
 	}
 
 	return b.finish()
@@ -2165,6 +2382,37 @@ func (m *branchMerger) add(b *builder, dstPos, srcIdx []uint32, val operand) {
 	}
 }
 
+func (m *branchMerger) spillBuilderToStage(b *builder) {
+	if m.stageInit {
+		return
+	}
+	m.initStage()
+	for _, k := range [2]vec.Kind{vec.KindString, vec.KindVariant} {
+		if b.count[k] == 0 {
+			continue
+		}
+		c := &b.cols[k]
+		base := uint32(len(m.stageData))
+		if uint64(base)+uint64(len(c.Data)) > math.MaxUint32 {
+			m.long = true
+
+			return
+		}
+		c.Offsets[b.filled[k]] = uint32(len(c.Data))
+		m.stageData = append(m.stageData, c.Data...)
+		for j := 0; j < b.filled[k]; j++ {
+			if c.Valid.Get(j) {
+				off := c.Offsets[j]
+				m.stageKind[j] = uint8(k)
+				m.stageOff[j] = base + off
+				m.stageLen[j] = c.Offsets[j+1] - off
+				m.stageCount++
+			}
+		}
+		b.count[k], b.filled[k] = 0, 0
+	}
+}
+
 func (m *branchMerger) addFlat(b *builder, dstPos, srcIdx []uint32, srcBase int, val operand) {
 	if c := val.onlyNonNull(); c != nil {
 		switch c.Kind {
@@ -2202,7 +2450,29 @@ func (m *branchMerger) addFlat(b *builder, dstPos, srcIdx []uint32, srcBase int,
 				b.put(int(pos), Value{Kind: vec.KindBool, Bool: c.Bool(r)})
 			}
 		case vec.KindString, vec.KindVariant:
-			m.initStage()
+			if !m.stageInit && int(dstPos[0]) >= b.filled[c.Kind] {
+				for t, pos := range dstPos {
+					r := srcBase + t
+					if srcIdx != nil {
+						r = int(srcIdx[t])
+					}
+					if c.Valid != nil && !c.Valid.Get(r) {
+						continue
+					}
+					b.put(int(pos), Value{Kind: c.Kind, Bytes: c.Bytes(r)})
+					if b.long {
+						m.long = true
+
+						return
+					}
+				}
+
+				return
+			}
+			m.spillBuilderToStage(b)
+			if m.long {
+				return
+			}
 			if c.Layout == vec.Const {
 				v := c.DictValue(0)
 				var off, vlen uint32
@@ -2260,8 +2530,18 @@ func (m *branchMerger) addFlat(b *builder, dstPos, srcIdx []uint32, srcBase int,
 			continue
 		}
 		if v.Kind == vec.KindString || v.Kind == vec.KindVariant {
-			m.initStage()
-			if !m.stageBytes(pos, v.Kind, v.Bytes) {
+			if !m.stageInit && int(pos) >= b.filled[v.Kind] {
+				b.put(int(pos), v)
+				if b.long {
+					m.long = true
+
+					return
+				}
+
+				continue
+			}
+			m.spillBuilderToStage(b)
+			if m.long || !m.stageBytes(pos, v.Kind, v.Bytes) {
 				return
 			}
 		} else {
@@ -2615,24 +2895,18 @@ func (w *worker) evalLazyCase(e *sexpr, n int, idx []uint32) (operand, error) {
 				if rem := uint(n) & 63; rem != 0 {
 					tail = (uint64(1) << rem) - 1
 				}
-				anyTrue, allTrue := false, true
+				matchCount := 0
 				for wi := 0; wi < words; wi++ {
 					mask := ^uint64(0)
 					if wi == words-1 {
 						mask = tail
 					}
-					tw := boolTrueWord(c, wi, mask)
-					if tw != 0 {
-						anyTrue = true
-					}
-					if tw != mask {
-						allTrue = false
-					}
+					matchCount += bits.OnesCount64(boolTrueWord(c, wi, mask))
 				}
-				if !anyTrue {
+				if matchCount == 0 {
 					continue
 				}
-				if allTrue {
+				if matchCount == n {
 					res, err := w.operand(valExpr, n, idx)
 					if err != nil {
 						return operand{}, err
@@ -2640,6 +2914,8 @@ func (w *worker) evalLazyCase(e *sexpr, n int, idx []uint32) (operand, error) {
 
 					return finishSingleBranch(res), nil
 				}
+				matchPos = sized(s.matchPos, matchCount)[:0]
+				nextRem = sized(s.nextRem, n-matchCount)[:0]
 				for wi := 0; wi < words; wi++ {
 					mask := ^uint64(0)
 					if wi == words-1 {
@@ -2688,24 +2964,18 @@ func (w *worker) evalLazyCase(e *sexpr, n int, idx []uint32) (operand, error) {
 				if r := uint(rem) & 63; r != 0 {
 					tail = (uint64(1) << r) - 1
 				}
-				anyTrue, allTrue := false, true
+				matchCount := 0
 				for wi := 0; wi < words; wi++ {
 					mask := ^uint64(0)
 					if wi == words-1 {
 						mask = tail
 					}
-					tw := boolTrueWord(c, wi, mask)
-					if tw != 0 {
-						anyTrue = true
-					}
-					if tw != mask {
-						allTrue = false
-					}
+					matchCount += bits.OnesCount64(boolTrueWord(c, wi, mask))
 				}
-				if !anyTrue {
+				if matchCount == 0 {
 					continue
 				}
-				if allTrue {
+				if matchCount == rem {
 					if err := evalBranch(valExpr, remPos, remBlockIdx); err != nil {
 						return operand{}, err
 					}
@@ -2713,6 +2983,8 @@ func (w *worker) evalLazyCase(e *sexpr, n int, idx []uint32) (operand, error) {
 
 					break
 				}
+				matchPos = sized(s.matchPos, matchCount)[:0]
+				nextRem = sized(s.nextRem, rem-matchCount)[:0]
 				for wi := 0; wi < words; wi++ {
 					mask := ^uint64(0)
 					if wi == words-1 {
@@ -2756,7 +3028,7 @@ func (w *worker) evalLazyCase(e *sexpr, n int, idx []uint32) (operand, error) {
 		s.matchPos, s.nextRem = matchPos, nextRem
 		var matchBlockIdx []uint32
 		if valExpr.op != OpLiteral {
-			matchBlockIdx = buildSubIdx(&s.matchIdx, matchPos, idx)
+			matchBlockIdx = buildSubIdx(&s.subIdx, matchPos, idx)
 		}
 		if err := evalBranch(valExpr, matchPos, matchBlockIdx); err != nil {
 			return operand{}, err
@@ -2875,26 +3147,22 @@ func (w *worker) evalLazyCoalesce(e *sexpr, n int, idx []uint32) (operand, error
 					tail = (uint64(1) << rem) - 1
 				}
 				vld := only.Valid
-				anyValid, allValid := false, true
+				matchCount := 0
 				for wi := 0; wi < words; wi++ {
 					mask := ^uint64(0)
 					if wi == words-1 {
 						mask = tail
 					}
-					vw := vld[wi] & mask
-					if vw != 0 {
-						anyValid = true
-					}
-					if vw != mask {
-						allValid = false
-					}
+					matchCount += bits.OnesCount64(vld[wi] & mask)
 				}
-				if !anyValid {
+				if matchCount == 0 {
 					continue
 				}
-				if allValid {
+				if matchCount == n {
 					return finishSingleBranch(argOp), nil
 				}
+				matchPos = sized(s.matchPos, matchCount)[:0]
+				nextRem = sized(s.nextRem, n-matchCount)[:0]
 				for wi := 0; wi < words; wi++ {
 					mask := ^uint64(0)
 					if wi == words-1 {
@@ -2950,28 +3218,25 @@ func (w *worker) evalLazyCoalesce(e *sexpr, n int, idx []uint32) (operand, error
 					tail = (uint64(1) << r) - 1
 				}
 				vld := only.Valid
-				anyValid, allValid := false, true
+				matchCount := 0
 				for wi := 0; wi < words; wi++ {
 					mask := ^uint64(0)
 					if wi == words-1 {
 						mask = tail
 					}
-					vw := vld[wi] & mask
-					if vw != 0 {
-						anyValid = true
-					}
-					if vw != mask {
-						allValid = false
-					}
+					matchCount += bits.OnesCount64(vld[wi] & mask)
 				}
-				if !anyValid {
+				if matchCount == 0 {
 					continue
 				}
-				if allValid {
+				if matchCount == rem {
 					m.add(&s.row, remPos, nil, argOp)
 
 					break
 				}
+				matchPos = sized(s.matchPos, matchCount)[:0]
+				nextRem = sized(s.nextRem, rem-matchCount)[:0]
+				matchSrc = sized(s.matchIdx, matchCount)[:0]
 				for wi := 0; wi < words; wi++ {
 					mask := ^uint64(0)
 					if wi == words-1 {
