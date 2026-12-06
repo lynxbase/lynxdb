@@ -227,6 +227,10 @@ func sameExpr(a, b *sexpr) bool {
 	if a.op == OpFunc && (a.name == "" || a.name != b.name) {
 		return false
 	}
+	if a.op == OpExtract && (a.regex == nil || b.regex == nil ||
+		a.regex.Pattern != b.regex.Pattern || a.group != b.group || a.emptyOnMiss != b.emptyOnMiss) {
+		return false
+	}
 	for i := range a.args {
 		if !sameExpr(a.args[i], b.args[i]) {
 			return false

@@ -108,14 +108,15 @@ type scratch struct {
 	// one row of them; dictRemap and dictHT deduplicate dictionary entries.
 	// blockGen versions each opened block or shared window; selGen versions
 	// the active row selection (with nextSelGen allocating unique ids).
-	outs       []scalarOut
-	opers      []operand
-	vals       []Value
-	dictRemap  []uint32
-	dictHT     []uint32
-	blockGen   uint64
-	selGen     uint64
-	nextSelGen uint64
+	outs        []scalarOut
+	opers       []operand
+	vals        []Value
+	dictRemap   []uint32
+	dictHT      []uint32
+	regexGroups []regexGroupState
+	blockGen    uint64
+	selGen      uint64
+	nextSelGen  uint64
 
 	agg   aggScratch
 	row   rowScratch
@@ -204,6 +205,11 @@ func newWorker(x *execution) *worker {
 	}
 	s.outs, s.opers, s.vals = fit(s.outs, q.slots), s.opers[:0], s.vals[:0]
 	s.dictRemap, s.dictHT = s.dictRemap[:0], s.dictHT[:0]
+	s.regexGroups = fit(s.regexGroups, len(q.regexGroups))
+	for i := range s.regexGroups {
+		s.regexGroups[i].blockGen = 0
+		clear(s.regexGroups[i].outs)
+	}
 	s.blockGen++
 	s.nextSelGen++
 	s.selGen = s.nextSelGen
@@ -261,6 +267,11 @@ func (w *worker) release() {
 	for i := range w.outs {
 		w.outs[i].entries, w.outs[i].dict, w.outs[i].lit.Data = vec.Column{}, vec.Column{}, nil
 		w.outs[i].memoOp = operand{}
+		w.outs[i].memoIdx, w.outs[i].intIdx = nil, nil
+	}
+	for i := range w.regexGroups {
+		w.regexGroups[i].idxPtr = nil
+		clear(w.regexGroups[i].outs)
 	}
 	clear(w.opers[:cap(w.opers)])
 	clear(w.vals[:cap(w.vals)])

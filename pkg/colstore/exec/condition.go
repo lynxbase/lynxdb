@@ -41,6 +41,13 @@ func condition(dst []byte, e *Expr) ([]byte, bool) {
 		if dst, ok = e.Nums.appendKey(dst); !ok {
 			return dst, false
 		}
+	case OpExtract:
+		if e.Regex == nil {
+			return dst, false
+		}
+		dst = append(dst, byte(btoi(e.EmptyOnMiss)))
+		dst = binary.AppendVarint(dst, int64(e.Group))
+		dst = append(binary.AppendUvarint(dst, uint64(len(e.Regex.Pattern))), e.Regex.Pattern...)
 	}
 	dst = binary.AppendUvarint(dst, uint64(len(e.Args)))
 	for _, a := range e.Args {

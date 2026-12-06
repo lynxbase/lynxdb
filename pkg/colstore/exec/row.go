@@ -43,12 +43,42 @@ type rowNode struct {
 	refs   int
 	gen    uint64
 	cached Value
+	// reMatch shares one regex match per row across sibling OpExtract nodes.
+	reMatch *rowRegexMatch
+}
+
+type rowRegexMatch struct {
+	src   *rowNode
+	spec  *RegexSpec
+	gen   uint64
+	text  []byte
+	buf   []byte
+	match []int
+}
+
+func (m *rowRegexMatch) eval(row Row, gen uint64) ([]byte, []int) {
+	if m.gen == gen {
+		return m.text, m.match
+	}
+	m.gen = gen
+	text, buf, ok := extractText(m.src.value(row, gen), m.buf[:0])
+	m.buf = buf
+	if !ok {
+		m.text, m.match = nil, nil
+
+		return nil, nil
+	}
+	m.text = text
+	m.match = m.spec.Re.FindSubmatchIndex(text)
+
+	return m.text, m.match
 }
 
 // NewRowExpr prepares e for rows, deduplicating pure repeated subexpressions
 // so each computes at most once per row.
 func NewRowExpr(e *Expr) *RowExpr {
 	memo := map[string]*rowNode{}
+	reMatches := map[string]*rowRegexMatch{}
 	structIDs := map[string]int{}
 	nextID := 0
 	intern := func(k []byte) int {
@@ -109,6 +139,11 @@ func NewRowExpr(e *Expr) *RowExpr {
 				keyBuf = append(keyBuf, patKey...)
 			case OpAtLeast:
 				keyBuf = binary.LittleEndian.AppendUint64(keyBuf, uint64(e.Value.Int))
+			case OpExtract:
+				keyBuf = append(keyBuf, byte(btoi(e.EmptyOnMiss)))
+				keyBuf = binary.AppendVarint(keyBuf, int64(e.Group))
+				keyBuf = binary.AppendUvarint(keyBuf, uint64(len(e.Regex.Pattern)))
+				keyBuf = append(keyBuf, e.Regex.Pattern...)
 			}
 			keyBuf = binary.AppendUvarint(keyBuf, uint64(len(cids)))
 			for _, cid := range cids {
@@ -127,6 +162,19 @@ func NewRowExpr(e *Expr) *RowExpr {
 			n.fn = e.NewFunc()
 		case OpMatchAny:
 			n.number, n.numbered = e.Pattern.Number()
+		case OpExtract:
+			if pure {
+				var gk []byte
+				gk = binary.AppendUvarint(gk, uint64(cids[0]))
+				gk = binary.AppendUvarint(gk, uint64(len(e.Regex.Pattern)))
+				gk = append(gk, e.Regex.Pattern...)
+				rm, ok := reMatches[string(gk)]
+				if !ok {
+					rm = &rowRegexMatch{src: args[0], spec: e.Regex}
+					reMatches[string(gk)] = rm
+				}
+				n.reMatch = rm
+			}
 		}
 		if pure {
 			memo[key] = n
@@ -258,6 +306,28 @@ func (n *rowNode) value(row Row, gen uint64) Value {
 			}
 		default:
 			v = Value{Kind: vec.KindNull}
+		}
+	case OpExtract:
+		if n.reMatch != nil {
+			text, m := n.reMatch.eval(row, gen)
+			if m == nil {
+				if e.EmptyOnMiss {
+					v = Value{Kind: vec.KindString}
+				} else {
+					v = Value{Kind: vec.KindNull}
+				}
+			} else {
+				gi := e.Group * 2
+				if gi+1 >= len(m) || m[gi] < 0 {
+					v = Value{Kind: vec.KindString}
+				} else {
+					n.buf = append(n.buf[:0], text[m[gi]:m[gi+1]]...)
+					v = Value{Kind: vec.KindString, Bytes: n.buf}
+				}
+			}
+		} else {
+			arg := n.args[0].value(row, gen)
+			v, n.buf = evalExtractValue(e.Regex, e.Group, e.EmptyOnMiss, arg, n.buf[:0])
 		}
 	default:
 		for i, a := range n.args {

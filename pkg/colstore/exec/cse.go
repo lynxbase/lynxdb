@@ -10,6 +10,13 @@ type branchMemoKey struct {
 	structID int
 }
 
+type regexGroupKey struct {
+	branch      int
+	srcStruct   int
+	pattern     string
+	emptyOnMiss bool
+}
+
 // optimizeScalars deduplicates pure scalar subexpressions across the query's
 // scan-side trees, links narrowed conditional branches to top-level full-block
 // caches, compacts slot/func indices, and bounds evalInt recursion depth.
@@ -31,6 +38,7 @@ func (q *query) optimizeScalars() {
 	topByStruct := map[int]*sexpr{}
 	nodeStruct := map[*sexpr]int{}
 	nodeBranch := map[*sexpr]int{}
+	srcStruct := map[*sexpr]int{}
 	var keyBuf []byte
 	var childIDs []int
 
@@ -91,6 +99,11 @@ func (q *query) optimizeScalars() {
 			patKey := s.pat.AppendKey(nil)
 			keyBuf = binary.AppendUvarint(keyBuf, uint64(len(patKey)))
 			keyBuf = append(keyBuf, patKey...)
+		case OpExtract:
+			keyBuf = append(keyBuf, byte(btoi(s.emptyOnMiss)))
+			keyBuf = binary.AppendVarint(keyBuf, int64(s.group))
+			keyBuf = binary.AppendUvarint(keyBuf, uint64(len(s.regex.Pattern)))
+			keyBuf = append(keyBuf, s.regex.Pattern...)
 		}
 		keyBuf = binary.AppendUvarint(keyBuf, uint64(len(cids)))
 		for _, cid := range cids {
@@ -104,6 +117,9 @@ func (q *query) optimizeScalars() {
 		byBranch[bk] = s
 		nodeStruct[s] = sid
 		nodeBranch[s] = branch
+		if s.op == OpExtract {
+			srcStruct[s] = cids[0]
+		}
 		if branch == 0 {
 			topByStruct[sid] = s
 		}
@@ -159,10 +175,11 @@ func (q *query) optimizeScalars() {
 	}
 
 	// Pass 2: count DAG edges, link narrowed-branch nodes to top-level caches,
-	// compact slot/func indices, and ensure q.depth covers every shared evalInt
-	// subtree at every call site.
+	// compact slot/func indices, coalesce OpExtract siblings into regexGroups,
+	// and ensure q.depth covers every shared evalInt subtree at every call site.
 	visited := make(map[*sexpr]bool, len(byBranch))
 	newSlots, newFuncs := 0, 0
+	regexGroupIdx := map[regexGroupKey]int{}
 	var visitExpr func(s *sexpr, depth int)
 	visitExpr = func(s *sexpr, depth int) {
 		if s == nil {
@@ -192,10 +209,55 @@ func (q *query) optimizeScalars() {
 			s.fn = newFuncs
 			newFuncs++
 		}
+		if s.op == OpExtract {
+			if srcID, ok := srcStruct[s]; ok {
+				gk := regexGroupKey{
+					branch:      nodeBranch[s],
+					srcStruct:   srcID,
+					pattern:     s.regex.Pattern,
+					emptyOnMiss: s.emptyOnMiss,
+				}
+				gid, exists := regexGroupIdx[gk]
+				if !exists {
+					gid = len(q.regexGroups)
+					q.regexGroups = append(q.regexGroups, regexGroup{
+						src:         s.args[0],
+						spec:        s.regex,
+						emptyOnMiss: s.emptyOnMiss,
+					})
+					regexGroupIdx[gk] = gid
+				}
+				g := &q.regexGroups[gid]
+				outIdx := -1
+				for i, out := range g.outputs {
+					if out.group == s.group {
+						outIdx = i
+
+						break
+					}
+				}
+				if outIdx < 0 {
+					outIdx = len(g.outputs)
+					g.outputs = append(g.outputs, regexGroupOut{group: s.group, slot: s.slot})
+				}
+				s.extractGroup, s.extractOut = gid, outIdx
+			} else {
+				gid := len(q.regexGroups)
+				q.regexGroups = append(q.regexGroups, regexGroup{
+					src:         s.args[0],
+					spec:        s.regex,
+					emptyOnMiss: s.emptyOnMiss,
+					outputs:     []regexGroupOut{{group: s.group, slot: s.slot}},
+				})
+				s.extractGroup, s.extractOut = gid, 0
+			}
+		}
 		if br, ok := nodeBranch[s]; ok && br > 0 && (q.dedup == nil || br != rowBranch) {
 			if top := topByStruct[nodeStruct[s]]; top != nil && top != s {
 				s.parentMemo = top
-				top.memoize = true
+				if top.op != OpExtract {
+					top.memoize = true
+				}
 			}
 		}
 	}
@@ -247,7 +309,7 @@ func (q *query) optimizeScalars() {
 	}
 
 	for s := range visited {
-		if s.refs > 1 && s.op != OpColumn && s.op != OpLiteral && s.op != opPlace {
+		if s.refs > 1 && s.op != OpColumn && s.op != OpLiteral && s.op != opPlace && s.op != OpExtract {
 			s.memoize = true
 		}
 	}

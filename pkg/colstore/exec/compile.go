@@ -82,6 +82,10 @@ type query struct {
 	slots int
 	// funcs counts the OpFunc nodes of the scalar expressions.
 	funcs int
+	// regexGroups coalesces OpExtract nodes that share a source, pattern,
+	// miss behavior, and evaluation branch so the regex runs once per row
+	// or dictionary entry across all captured groups.
+	regexGroups []regexGroup
 	// located holds, per column of the aggregate, the column whose value in
 	// a row that the aggregate picked it stands for, or nil; nil when none
 	// does. The values are read for the rows of the result alone, which
@@ -156,6 +160,13 @@ type sexpr struct {
 	memoize    bool
 	parentMemo *sexpr
 	height     int
+	// regex, group, emptyOnMiss configure an OpExtract node; extractGroup
+	// and extractOut link it to query.regexGroups.
+	regex        *RegexSpec
+	group        int
+	emptyOnMiss  bool
+	extractGroup int
+	extractOut   int
 }
 
 func compile(snap *colstore.Snapshot, plan Node) (*query, error) {
@@ -691,6 +702,30 @@ func (q *query) scanExpr(e *Expr, depth int, readsObject bool) (*sexpr, error) {
 			}
 			s.args = append(s.args, arg)
 		}
+
+		return s, nil
+	}
+	if e.Op == OpExtract {
+		if e.Regex == nil || e.Regex.Re == nil || len(e.Args) != 1 || e.Args[0] == nil ||
+			e.Group < 0 || e.Group > e.Regex.Re.NumSubexp() {
+			return nil, unsupported("invalid regex extract expression")
+		}
+		arg, err := q.scanExpr(e.Args[0], depth+1, true)
+		if err != nil {
+			return nil, err
+		}
+		s := &sexpr{
+			op:          OpExtract,
+			regex:       e.Regex,
+			group:       e.Group,
+			emptyOnMiss: e.EmptyOnMiss,
+			strict:      !e.EmptyOnMiss,
+			depth:       depth,
+			slot:        q.slots,
+			kinds:       kindBit(vec.KindString),
+			args:        []*sexpr{arg},
+		}
+		q.slots++
 
 		return s, nil
 	}
