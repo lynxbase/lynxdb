@@ -300,3 +300,34 @@ func TestAppendRefusesEventsOlderThanTheRetention(t *testing.T) {
 		t.Fatalf("index holds %+v after a retention pass, want the 3 events", st)
 	}
 }
+
+func TestSubmitPanicFailsOnlyTheQuery(t *testing.T) {
+	db := openTest(t, Config{MaxConcurrent: 1})
+	if _, err := db.AppendLines("main", []byte(`{"a":1}`+"\n")); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	// A query without a plan panics in db.query once it has a time range.
+	j, err := db.Submit(&query.Compiled{}, "broken", QueryOptions{From: time.Now()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-j.Done()
+	if st := j.Status(); st.State != JobFailed || st.Err == nil || !strings.Contains(st.Err.Error(), "internal error") {
+		t.Fatalf("status after panic: %+v", st)
+	}
+	c, err := query.Compile("source=main | stats count()")
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, err := db.Submit(c, "source=main | stats count()", QueryOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-next.Done()
+	if st := next.Status(); st.State != JobDone || st.Rows != 1 {
+		t.Fatalf("query after panic: %+v", st)
+	}
+}
