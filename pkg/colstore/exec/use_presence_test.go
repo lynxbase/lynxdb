@@ -31,16 +31,16 @@ func TestQueryUsePresence(t *testing.T) {
 			agg:      tc.agg,
 			dedup:    tc.dedup,
 		}
-		wantEarly := tc.agg == nil && tc.dedup == nil
 		for _, scanText := range []bool{false, true} {
 			use, early := q.use(0, scanText)
-			if use != part.UsePresence || early != wantEarly {
-				t.Fatalf("agg=%v dedup=%v scanText=%v: use(0)=(%d, %v), want (%d, %v)",
-					tc.agg != nil, tc.dedup != nil, scanText, use, early, part.UsePresence, wantEarly)
+			if use != part.UsePresence || early {
+				t.Fatalf("agg=%v dedup=%v scanText=%v: use(0)=(%d, %v), want (%d, false)",
+					tc.agg != nil, tc.dedup != nil, scanText, use, early, part.UsePresence)
 			}
-			use, _ = q.use(1, scanText)
-			if use != part.UseValues {
-				t.Fatalf("agg=%v dedup=%v scanText=%v: use(1)=%d, want UseValues", tc.agg != nil, tc.dedup != nil, scanText, use)
+			use, early = q.use(1, scanText)
+			if use != part.UseValues || early {
+				t.Fatalf("agg=%v dedup=%v scanText=%v: use(1)=(%d, %v), want (%d, false)",
+					tc.agg != nil, tc.dedup != nil, scanText, use, early, part.UseValues)
 			}
 		}
 		w := &worker{

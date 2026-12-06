@@ -462,6 +462,9 @@ func (w *worker) wantedAhead(wants []part.Want) []part.Want {
 	w.wantAt = w.wantAt[:0]
 	for pass := range 2 {
 		for i := range q.filtered {
+			if q.filterAhead != nil && !q.filterAhead[i] {
+				continue
+			}
 			if use, early := q.use(i, w.x.scanText); w.pathOK[i] && early == (pass == 0) {
 				wants = append(wants, part.Want{ID: w.pathID[i], Use: use})
 				w.wantAt = append(w.wantAt, i)
@@ -472,14 +475,24 @@ func (w *worker) wantedAhead(wants []part.Want) []part.Want {
 		}
 	}
 	w.filtered = len(wants)
-	for i := q.filtered; i < len(q.paths); i++ {
-		if w.pathOK[i] && (q.ahead == nil || q.ahead[i]) {
-			use := part.UseValues
-			if !q.values[i] {
-				use = part.UsePresence
-			}
-			wants = append(wants, part.Want{ID: w.pathID[i], Use: use})
+	start := q.filtered
+	if q.agg == nil && q.ahead != nil {
+		start = 0
+	}
+	for i := start; i < len(q.paths); i++ {
+		if !w.pathOK[i] || (q.ahead != nil && !q.ahead[i]) {
+			continue
 		}
+		use := part.UseValues
+		if !q.values[i] {
+			use = part.UsePresence
+		}
+		if i < q.filtered && (q.filterAhead == nil || q.filterAhead[i]) {
+			if fUse, early := q.use(i, w.x.scanText); early && (fUse == part.UseBoth || fUse == use) {
+				continue
+			}
+		}
+		wants = append(wants, part.Want{ID: w.pathID[i], Use: use})
 	}
 
 	return wants
@@ -552,16 +565,15 @@ func (w *worker) markOpen(p *pred) bool {
 
 // use returns what the plan reads of the path numbered i, one of the
 // filter's, and whether a block asks for that as it opens: of a path that
-// the filter looks up words in, before the filter reads its index, and of
-// every path of the filter of a plan that returns rows, which reads them in
-// the few blocks it opens. The other paths of the filter are asked for once
-// it may need them.
+// the filter looks up words in, before the filter reads its index. The
+// other paths of the filter are asked for once decide leaves their leaf
+// open.
 func (q *query) use(i int, scanText bool) (part.Use, bool) {
 	switch {
 	case !q.words[i] && !q.values[i]:
-		return part.UsePresence, q.agg == nil && q.dedup == nil
+		return part.UsePresence, false
 	case !q.words[i] || scanText:
-		return part.UseValues, q.agg == nil && q.dedup == nil
+		return part.UseValues, false
 	case q.values[i]:
 		return part.UseBoth, true
 	case countsWords(q):

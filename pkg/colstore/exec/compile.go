@@ -31,12 +31,13 @@ type query struct {
 	paths   []string
 	pathIdx map[string]int
 	// values and words mark, by path, the paths whose values the plan reads
-	// and those whose words the filter looks up in an index: whole words,
-	// which the lists answer, and the tokens of phrases and other matches,
-	// whose lists narrow the values to test. ahead marks the paths read
-	// while scanning blocks.
-	values, words, ahead []bool
-	filter               *pred
+	// while scanning blocks and those whose words the filter looks up in an
+	// index: whole words, which the lists answer, and the tokens of phrases
+	// and other matches, whose lists narrow the values to test. filterAhead
+	// and ahead mark the paths read by the surviving filter and by the
+	// post-filter block scan.
+	values, words, filterAhead, ahead []bool
+	filter                            *pred
 	// filtered is the number of paths, first among paths, that the filter
 	// reads.
 	filtered int
@@ -312,54 +313,123 @@ func compile(snap *colstore.Snapshot, plan Node) (*query, error) {
 	return q, nil
 }
 
-// markScanAhead records which paths are read during block scanning, leaving out
-// columns whose values are materialized only for the final rows.
+// markScanAhead records which paths the surviving filter and post-filter block
+// scan read, recomputing q.values so late-projected (opPlace) or located-only
+// columns never enter read-ahead during block scanning.
 func (q *query) markScanAhead() {
-	if q.dedup == nil && q.located == nil && q.final == nil {
+	if q.agg != nil && q.located == nil {
+		return
+	}
+	if q.agg == nil && q.filter == nil && q.dedup == nil && q.final == nil {
 		return
 	}
 	q.ahead = make([]bool, len(q.paths))
-	var mark func(e *sexpr)
-	mark = func(e *sexpr) {
-		if e == nil {
-			return
-		}
-		if e.op == OpColumn {
-			q.ahead[e.path] = true
-			for _, m := range e.members {
-				q.ahead[m] = true
-			}
-		}
-		for _, a := range e.args {
-			mark(a)
-		}
+	clear(q.values)
+	if q.filter != nil {
+		q.filterAhead = make([]bool, len(q.paths))
+		markPredAhead(q.filter, q.filterAhead, q.values)
 	}
 	switch {
 	case q.dedup != nil:
 		q.ahead[q.dedup.timePath] = true
+		q.values[q.dedup.timePath] = true
 		for _, k := range q.dedup.keys {
-			mark(k)
+			markExprAhead(k, q.ahead, q.values)
 		}
 	case q.agg != nil:
 		for _, k := range q.agg.keys {
-			mark(k)
+			markExprAhead(k, q.ahead, q.values)
 		}
 		for _, a := range q.agg.args {
-			mark(a.expr)
+			markExprAhead(a.expr, q.ahead, q.values)
 		}
 		for _, o := range q.agg.orders {
-			mark(o.expr)
+			markExprAhead(o.expr, q.ahead, q.values)
 		}
 		if q.agg.timePath >= 0 {
 			q.ahead[q.agg.timePath] = true
+			q.values[q.agg.timePath] = true
 		}
 		if q.least != nil {
 			q.ahead[q.least.path] = true
+			q.values[q.least.path] = true
+		}
+		if q.cut != nil {
+			q.ahead[q.cut.path] = true
+			q.values[q.cut.path] = true
 		}
 	default:
 		for _, e := range q.rowExprs {
-			mark(e)
+			markExprAhead(e, q.ahead, q.values)
 		}
+	}
+}
+
+func markExprAhead(e *sexpr, ahead, values []bool) {
+	if e == nil {
+		return
+	}
+	switch e.op {
+	case opPlace, OpLiteral:
+		return
+	case OpColumn:
+		ahead[e.path] = true
+		values[e.path] = true
+		for _, m := range e.members {
+			ahead[m] = true
+		}
+		return
+	case OpIsNull, OpIsMissing:
+		if len(e.args) == 1 && e.args[0] != nil && e.args[0].op == OpColumn {
+			col := e.args[0]
+			ahead[col.path] = true
+			for _, m := range col.members {
+				ahead[m] = true
+			}
+			return
+		}
+	}
+	for _, a := range e.args {
+		markExprAhead(a, ahead, values)
+	}
+}
+
+func markPredAhead(p *pred, ahead, values []bool) {
+	if p == nil {
+		return
+	}
+	switch p.kind {
+	case predConst, predAny:
+		return
+	case predAnd, predOr, predAtLeast:
+		for _, a := range p.args {
+			markPredAhead(a, ahead, values)
+		}
+	case predNot:
+		if p.within {
+			ahead[p.path] = true
+		}
+		for _, a := range p.args {
+			markPredAhead(a, ahead, values)
+		}
+	case predStrEq, predNum, predBool:
+		ahead[p.path] = true
+		values[p.path] = true
+	case predStr:
+		ahead[p.path] = true
+		if p.op != OpMatch || !p.exact {
+			values[p.path] = true
+		}
+	case predHas:
+		ahead[p.path] = true
+		for _, m := range p.members {
+			ahead[m] = true
+		}
+	case predInts:
+		markExprAhead(p.left, ahead, values)
+		markExprAhead(p.right, ahead, values)
+	case predExpr:
+		markExprAhead(p.left, ahead, values)
 	}
 }
 
