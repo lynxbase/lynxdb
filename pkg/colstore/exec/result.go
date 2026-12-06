@@ -235,11 +235,15 @@ type colVec struct {
 	keys        *vec.ByteTable
 	part, parts int
 	rows        int
+	// isConst, when set, makes the column a view of constVal repeated rows
+	// times without allocating per-row buffers.
+	isConst  bool
+	constVal Value
 }
 
 func (c *colVec) reset() {
 	c.kinds, c.ints, c.floats, c.ends, c.wraps, c.data = c.kinds[:0], c.ints[:0], c.floats[:0], c.ends[:0], c.wraps[:0], c.data[:0]
-	c.kind, c.keys = KindAny, nil
+	c.kind, c.keys, c.isConst, c.constVal = KindAny, nil, false, Value{}
 }
 
 // view makes the column the values that the keys of table hold at part.
@@ -248,8 +252,36 @@ func (c *colVec) view(table *vec.ByteTable, part, parts, rows int) {
 	c.kind, c.keys, c.part, c.parts, c.rows = kindMixed, table, part, parts, rows
 }
 
+// viewConst makes the column a lazy view of v repeated rows times.
+func (c *colVec) viewConst(v Value, rows int) {
+	c.reset()
+	c.kind, c.isConst, c.constVal, c.rows = kindMixed, true, v, rows
+}
+
+// fillConst materializes n copies of v into c.
+func (c *colVec) fillConst(v Value, n int) {
+	switch v.Kind {
+	case vec.KindInt:
+		out := c.bulkInts(n)
+		for i := range out {
+			out[i] = v.Int
+		}
+	case vec.KindFloat:
+		out := c.bulkFloats(n)
+		for i := range out {
+			out[i] = v.Float
+		}
+	default:
+		c.reset()
+		c.reserve(n, n*len(v.Bytes))
+		for i := 0; i < n; i++ {
+			c.appendValue(v)
+		}
+	}
+}
+
 func (c *colVec) len() int {
-	if c.keys != nil {
+	if c.keys != nil || c.isConst {
 		return c.rows
 	}
 
@@ -366,6 +398,11 @@ func (c *colVec) bulkFloats(n int) []float64 {
 
 // truncate keeps the first n rows.
 func (c *colVec) truncate(n int) {
+	if c.keys != nil || c.isConst {
+		c.rows = n
+
+		return
+	}
 	c.kinds = c.kinds[:n]
 	if len(c.ints) != 0 {
 		c.ints = c.ints[:n]
@@ -390,6 +427,9 @@ func (c *colVec) setNull(i int) {
 
 // value returns row i; its bytes alias the column.
 func (c *colVec) value(i int) Value {
+	if c.isConst {
+		return c.constVal
+	}
 	if c.keys != nil {
 		return keyValue(c.keys.Key(i), c.part, c.parts)
 	}
@@ -411,7 +451,7 @@ func (c *colVec) value(i int) Value {
 
 // appendFrom adds row i of src.
 func (c *colVec) appendFrom(src *colVec, i int) {
-	if src.keys != nil {
+	if src.keys != nil || src.isConst {
 		c.appendValue(src.value(i))
 
 		return
@@ -457,7 +497,7 @@ func (c *colVec) appendAll(src *colVec) {
 	if n == 0 {
 		return
 	}
-	if src.keys == nil && c.len() == 0 && len(c.ints) == 0 && len(c.floats) == 0 && len(c.ends) == 0 {
+	if src.keys == nil && !src.isConst && c.len() == 0 && len(c.ints) == 0 && len(c.floats) == 0 && len(c.ends) == 0 {
 		c.kinds = append(c.kinds[:0], src.kinds...)
 		c.ints = append(c.ints[:0], src.ints...)
 		c.floats = append(c.floats[:0], src.floats...)
@@ -468,7 +508,7 @@ func (c *colVec) appendAll(src *colVec) {
 
 		return
 	}
-	if src.keys == nil && src.kind == vec.KindString && c.kind == vec.KindString && len(c.ends) == len(c.kinds)+1 {
+	if src.keys == nil && !src.isConst && src.kind == vec.KindString && c.kind == vec.KindString && len(c.ends) == len(c.kinds)+1 {
 		// Strings after strings move as one run of bytes.
 		base, from := uint64(len(c.data)), len(c.kinds)
 		c.kinds, c.data = append(c.kinds, src.kinds...), append(c.data, src.data...)

@@ -234,7 +234,7 @@ func (t *translator) node(n ir.Node) error {
 			if err != nil {
 				return err
 			}
-			t.filter = append(t.filter, present(e))
+			t.addPresent(e)
 			t.dedup = append(t.dedup, exec.Named{Name: fmt.Sprintf("\x00key%d", len(t.dedup)), Expr: e})
 		}
 	case *ir.Sort:
@@ -310,7 +310,7 @@ func (t *translator) aboveSort(n ir.Node) error {
 				return err
 			}
 			if !keepNull {
-				t.filter = append(t.filter, present(keys[i]))
+				t.addPresent(keys[i])
 			}
 		}
 		t.sort.Dedup = &exec.Dedup{Keys: keys, Count: int(min(n.Count, math.MaxInt)), KeepNull: keepNull}
@@ -424,6 +424,19 @@ func (t *translator) total(n *ir.Window) error {
 	t.totals = true
 
 	return nil
+}
+
+// addPresent appends a filter requiring e to be non-null and present, omitting
+// tautological non-null literals and collapsing null literals to false.
+func (t *translator) addPresent(e *exec.Expr) {
+	if e.Op == exec.OpLiteral {
+		if e.Value.IsNull() {
+			t.filter = append(t.filter, exec.Bool(false))
+		}
+
+		return
+	}
+	t.filter = append(t.filter, present(e))
 }
 
 // present is true for the rows in which e has a value that is not null.
@@ -661,7 +674,7 @@ func (t *translator) aggregate(n *ir.Aggregate) error {
 			return err
 		}
 		if n.DropNullGroups {
-			t.filter = append(t.filter, present(e))
+			t.addPresent(e)
 		}
 		agg.Keys = append(agg.Keys, exec.Named{Name: g.Name, Expr: e})
 		add(g.Name)

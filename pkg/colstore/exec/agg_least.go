@@ -40,7 +40,7 @@ func (q *query) planLeast() *leastPlan {
 	if by.desc != (out.fn == Max) {
 		return nil
 	}
-	col := len(ap.keys)
+	col := len(ap.keyCols)
 	if q.post != nil {
 		for _, pe := range q.post {
 			if postUses(pe, OpTotal) {

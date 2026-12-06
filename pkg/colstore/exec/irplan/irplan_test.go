@@ -709,3 +709,68 @@ func TestIsNullAndPostAggregateHaving(t *testing.T) {
 		})
 	}
 }
+
+func TestConstGroupKeys(t *testing.T) {
+	snap := testSnapshot(t)
+	nowNano := fmt.Sprint(testNow.UnixNano())
+
+	for _, c := range []struct{ name, text, want string }{
+		{"q35 shape", `source=logs | eval one = 1 | stats count() as c by one, host | sort - c, host | head 2 | fields one, host, c`, "1 a 3; 1 b 2"},
+		{"const only non-empty", `source=logs | eval one = 1 | stats count() as c by one`, "5 1"},
+		{"const only filtered empty", `source=logs | where status < 0 | eval one = 1 | stats count() as c by one`, ""},
+		{"chained eval", `source=logs | eval a = 1 | eval b = a + 2 | stats count() as c by b, host | sort host | fields b, host, c`, "3 a 3; 3 b 2"},
+		{"now as key", `source=logs | eval ts = now() | stats count() as c by ts, host | sort host | fields ts, host, c`, fmt.Sprintf("%s a 3; %s b 2", nowNano, nowNano)},
+		{"dropped field as key", `source=logs | fields - host | stats count() as c by host, level | sort level | fields host, level, c`, "null error 2; null info 2; null warn 1"},
+		{"bucket_nullable=false non-null const", `source=logs | eval one = 1 | stats bucket_nullable=false count() as c by one, host | sort host | fields one, host, c`, "1 a 3; 1 b 2"},
+		{"bucket_nullable=false null const", `source=logs | eval one = null | stats bucket_nullable=false count() as c by one, host | fields one, host, c`, ""},
+		{"dedup const only", `source=logs | eval one = 1 | dedup one | fields one`, "1"},
+		{"dedup const and host", `source=logs | eval one = 1 | dedup one, host | sort host | fields one, host`, "1 a; 1 b"},
+		{"sorted dedup const and host", `source=logs | eval one = 1 | sort - _time | dedup one, host | head 2 | fields one, host, status`, "1 a 500; 1 b 503"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			plan, err := compile(c.text)
+			if err != nil {
+				t.Fatalf("%s: compile: %v", c.text, err)
+			}
+			if err := exec.Supports(snap, plan); err != nil {
+				t.Fatalf("%s: exec.Supports: %v", c.text, err)
+			}
+			if got := answer(t, snap, c.text); got != c.want {
+				t.Fatalf("%s\n got  %q\n want %q", c.text, got, c.want)
+			}
+		})
+	}
+
+	// Non-null literal under bucket_nullable=false must not emit a scan filter,
+	// so Part.Counts / ordered / byTime fast paths stay eligible.
+	t.Run("bucket_nullable=false omits tautological filter", func(t *testing.T) {
+		plan, err := compile(`source=logs | eval one = 1 | stats bucket_nullable=false count() as c by one`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var scan *exec.Scan
+		for n := plan; n != nil; {
+			switch x := n.(type) {
+			case *exec.Scan:
+				scan = x
+				n = nil
+			case *exec.Aggregate:
+				n = x.Input
+			case *exec.Project:
+				n = x.Input
+			case *exec.Sort:
+				n = x.Input
+			case *exec.Filter:
+				n = x.Input
+			default:
+				n = nil
+			}
+		}
+		if scan == nil {
+			t.Fatal("missing Scan node")
+		}
+		if scan.Filter != nil {
+			t.Fatalf("scan.Filter = %+v, want nil", scan.Filter)
+		}
+	})
+}
