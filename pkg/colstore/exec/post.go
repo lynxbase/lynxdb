@@ -94,35 +94,43 @@ func (q *query) totals(e *pexpr) {
 }
 
 // total makes dst n rows of the sum of the numbers in col: an integer when
-// all of them are, a null when there is none.
+// all of them are and the sum fits in int64, a float otherwise, and null when
+// there is none.
 func total(dst, col *colVec, n int) {
-	var ints int64
+	var ints vec.Int128
 	var floats float64
 	isFloat, any := false, false
 	for i := 0; i < n; i++ {
 		switch v := col.value(i); v.Kind {
 		case vec.KindInt:
-			ints, any = ints+v.Int, true
+			ints.AddInt64(v.Int)
+			any = true
 		case vec.KindFloat:
 			floats, isFloat, any = floats+v.Float, true, true
 		}
 	}
-	switch {
-	case !any:
+	if !any {
 		dst.reset()
 		for i := 0; i < n; i++ {
 			dst.appendNull()
 		}
-	case isFloat:
-		out := dst.bulkFloats(n)
-		for i := range out {
-			out[i] = floats + float64(ints)
+
+		return
+	}
+	if !isFloat {
+		if sum, ok := ints.Int64(); ok {
+			out := dst.bulkInts(n)
+			for i := range out {
+				out[i] = sum
+			}
+
+			return
 		}
-	default:
-		out := dst.bulkInts(n)
-		for i := range out {
-			out[i] = ints
-		}
+	}
+	sum := ints.Float64() + floats
+	out := dst.bulkFloats(n)
+	for i := range out {
+		out[i] = sum
 	}
 }
 

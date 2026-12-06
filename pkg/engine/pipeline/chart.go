@@ -40,7 +40,7 @@ type chartGroup struct {
 type chartRank struct {
 	id       int32
 	label    string
-	ints     int64
+	ints     vec.Int128
 	floats   float64
 	hasFloat bool
 	hasVal   bool
@@ -49,7 +49,7 @@ type chartRank struct {
 func (r *chartRank) add(v exec.Value) {
 	switch v.Kind {
 	case vec.KindInt:
-		r.ints += v.Int
+		r.ints.AddInt64(v.Int)
 		r.hasVal = true
 	case vec.KindFloat:
 		r.floats += v.Float
@@ -66,11 +66,13 @@ func (r *chartRank) value() exec.Value {
 	if !r.hasVal {
 		return exec.Value{}
 	}
-	if r.hasFloat {
-		return exec.Value{Kind: vec.KindFloat, Float: float64(r.ints) + r.floats}
+	if !r.hasFloat {
+		if n, ok := r.ints.Int64(); ok {
+			return exec.Value{Kind: vec.KindInt, Int: n}
+		}
 	}
 
-	return exec.Value{Kind: vec.KindInt, Int: r.ints}
+	return exec.Value{Kind: vec.KindFloat, Float: r.ints.Float64() + r.floats}
 }
 
 // ChartSeriesIterator aggregates rows by (rowKeys, formatted series), ranks
