@@ -53,8 +53,8 @@ const (
 	// LYNXDB_INGEST_OTLP_GRPC_MAX_RECV_BYTES is the OTLP/gRPC max receive message size.
 	// YAML key: ingest.otlp.grpc_max_recv_bytes. Default: 16mb.
 	LYNXDB_INGEST_OTLP_GRPC_MAX_RECV_BYTES = "LYNXDB_INGEST_OTLP_GRPC_MAX_RECV_BYTES"
-	// LYNXDB_INGEST_OTLP_HTTP_LISTEN is the canonical OTLP/HTTP listen address (empty = disabled).
-	// YAML key: ingest.otlp.http_listen. Default: localhost:4318.
+	// LYNXDB_INGEST_OTLP_HTTP_LISTEN is the OTLP/HTTP listen address (empty = disabled).
+	// YAML key: ingest.otlp.http_listen. Default: "".
 	LYNXDB_INGEST_OTLP_HTTP_LISTEN = "LYNXDB_INGEST_OTLP_HTTP_LISTEN"
 	// LYNXDB_INGEST_SPLUNK_HEC_ENABLED is the enable Splunk HEC-compatible routes.
 	// YAML key: ingest.splunk_hec.enabled. Default: true.

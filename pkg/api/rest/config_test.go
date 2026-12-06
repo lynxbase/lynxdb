@@ -382,6 +382,43 @@ func TestReloadConfigAppliesQueryMaxLength(t *testing.T) {
 	}
 }
 
+func TestServer_OTLPHTTPOptIn(t *testing.T) {
+	// Two servers using DefaultConfig() start concurrently without claiming
+	// an OTLP/HTTP port.
+	srv1, cleanup1 := startTestServerWithConfig(t, Config{Ingest: config.DefaultConfig().Ingest})
+	defer cleanup1()
+	srv2, cleanup2 := startTestServerWithConfig(t, Config{Ingest: config.DefaultConfig().Ingest})
+	defer cleanup2()
+
+	if addr := srv1.OTLPHTTPAddr(); addr != "" {
+		t.Fatalf("srv1 OTLPHTTPAddr = %q, want empty by default", addr)
+	}
+	if addr := srv2.OTLPHTTPAddr(); addr != "" {
+		t.Fatalf("srv2 OTLPHTTPAddr = %q, want empty by default", addr)
+	}
+
+	// Explicitly configuring HTTPListen enables the OTLP/HTTP receiver.
+	ingestCfg := config.DefaultConfig().Ingest
+	ingestCfg.OTLP.HTTPListen = "127.0.0.1:0"
+	otlpSrv, cleanupOTLP := startTestServerWithConfig(t, Config{Ingest: ingestCfg})
+	defer cleanupOTLP()
+
+	if otlpSrv.OTLPHTTPAddr() == "" {
+		t.Fatal("OTLPHTTPAddr is empty when ingest.otlp.http_listen is set")
+	}
+
+	body := `{"resourceLogs":[{"scopeLogs":[{"logRecords":[{"body":{"stringValue":"otlp opt-in"}}]}]}]}`
+	resp, err := http.Post("http://"+otlpSrv.OTLPHTTPAddr()+"/v1/logs", "application/json", strings.NewReader(body))
+	if err != nil {
+		t.Fatalf("POST /v1/logs: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		out, _ := io.ReadAll(resp.Body)
+		t.Fatalf("POST /v1/logs: status %d, body %s", resp.StatusCode, out)
+	}
+}
+
 func TestReloadConfigAppliesQueryMaxMemory(t *testing.T) {
 	srv, cleanup := startTestServer(t)
 	defer cleanup()

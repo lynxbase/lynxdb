@@ -6,6 +6,8 @@ import (
 	"encoding/csv"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"net/http"
 	"strings"
 	"syscall"
 	"testing"
@@ -18,6 +20,41 @@ func TestServer_StartAndHealth(t *testing.T) {
 	r := runLynxDB(t, "--server", srv.BaseURL, "status")
 	if r.ExitCode != 0 {
 		t.Errorf("expected exit 0, got %d\nstderr: %s", r.ExitCode, r.Stderr)
+	}
+}
+
+func TestServer_TwoInstancesStartWithoutOTLPConflict(t *testing.T) {
+	srv1 := startServer(t)
+	srv2 := startServer(t)
+
+	for _, srv := range []*Server{srv1, srv2} {
+		r := runLynxDB(t, "--server", srv.BaseURL, "status")
+		if r.ExitCode != 0 {
+			t.Errorf("server %s status exit %d\nstderr: %s", srv.BaseURL, r.ExitCode, r.Stderr)
+		}
+	}
+}
+
+func TestServer_OTLPHTTPOptInFlag(t *testing.T) {
+	otlpAddr := fmt.Sprintf("127.0.0.1:%d", getFreePort(t))
+	srv := startServerWithDataDir(t, t.TempDir(), "--otlp-http-listen", otlpAddr)
+
+	body := `{"resourceLogs":[{"scopeLogs":[{"logRecords":[{"body":{"stringValue":"otlp cli opt-in"}}]}]}]}`
+	resp, err := http.Post("http://"+otlpAddr+"/v1/logs", "application/json", strings.NewReader(body))
+	if err != nil {
+		t.Fatalf("POST /v1/logs: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /v1/logs: status %d, want 200", resp.StatusCode)
+	}
+
+	r := runLynxDB(t, "--server", srv.BaseURL, "query", "--format", "json", "source=main | stats count() as count")
+	if r.ExitCode != 0 {
+		t.Fatalf("query exit %d, stderr: %s", r.ExitCode, r.Stderr)
+	}
+	if got := jsonCount(t, r.Stdout); got != 1 {
+		t.Errorf("expected count=1, got %d", got)
 	}
 }
 
