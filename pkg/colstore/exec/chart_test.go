@@ -498,3 +498,138 @@ func TestChartSeriesMissingFormatterErrorsUnsupported(t *testing.T) {
 		t.Fatal("unexpected empty snapshot")
 	}
 }
+
+func TestChartSeriesStagedDirectAbsorb(t *testing.T) {
+	// Wide integer key range (> maxCodes) forces aggWorker.byRow -> w.agg.staged
+	// while x.parts stays nil, exercising finishChart's direct staged record
+	// absorption with both word-only and variable-size (DDSketch/HLL) states.
+	var docs [][]byte
+	base := int64(1_700_000_000_000_000)
+	for i := 0; i < 600; i++ {
+		k := int64((i % 20) * 100_000)
+		s := fmt.Sprintf("s%02d", i%15)
+		if i%30 == 0 {
+			docs = append(docs, []byte(fmt.Sprintf(`{"ts":%d,"k":%d,"v":%d}`, base+int64(i)*1000, k, (i%50)+1)))
+		} else {
+			docs = append(docs, []byte(fmt.Sprintf(`{"ts":%d,"k":%d,"s":%q,"v":%d}`, base+int64(i)*1000, k, s, (i%50)+1)))
+		}
+	}
+	tbl := buildTable(t, docs, "ts", layout{name: "wide", blockRows: 150, parts: 2})
+	snap := tbl.Snapshot()
+	defer snap.Release()
+
+	for _, tc := range []struct {
+		name     string
+		useOther bool
+		useNull  bool
+	}{
+		{"useother_true_usenull_true", true, true},
+		{"useother_false_usenull_false", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			plan := &exec.Sort{
+				By: []exec.Order{
+					{Column: "k", NullsFirst: true},
+					{Column: "s", NullsFirst: true},
+				},
+				Input: &exec.Aggregate{
+					Input: &exec.Scan{},
+					Keys: []exec.Named{
+						{Name: "k", Expr: exec.Col("k", exec.KindAny)},
+						{Name: "s", Expr: exec.Col("s", exec.KindAny)},
+					},
+					Aggs: []exec.Agg{
+						{Name: "c", Func: exec.Count},
+						{Name: "p95", Func: exec.Percentile, Arg: exec.Col("v", exec.KindAny), P: 95},
+						{Name: "est", Func: exec.ApproxDistinct, Arg: exec.Col("v", exec.KindAny)},
+					},
+					Chart: &exec.ChartSeries{
+						SeriesKey: 1,
+						ValueAgg:  0,
+						Limit:     5,
+						UseOther:  tc.useOther,
+						UseNull:   tc.useNull,
+						NullStr:   "NULL",
+						OtherStr:  "OTHER",
+						Format:    castStringFunc(t, ir.Any),
+					},
+				},
+			}
+			res1, err := exec.Run(context.Background(), snap, plan, exec.Options{Workers: 1})
+			if err != nil {
+				t.Fatal(err)
+			}
+			res4, err := exec.Run(context.Background(), snap, plan, exec.Options{Workers: 4})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got1, got4 := resultRows(res1), resultRows(res4); fmt.Sprint(got1) != fmt.Sprint(got4) {
+				t.Fatalf("worker 1 vs 4 mismatch:\nw1=%v\nw4=%v", got1, got4)
+			}
+		})
+	}
+}
+
+func TestChartSeriesCountedDictTrailingKey(t *testing.T) {
+	// Sort by leading key ServiceName so blocks have encConst ServiceName +
+	// encDict (counted) SeverityText (including blocks with nulls), exercising
+	// classifyKey's DecodeCounts path on multi-key count aggregations.
+	var docs [][]byte
+	base := int64(1_700_000_000_000_000)
+	sevs := []string{"INFO", "WARN", "ERROR", "DEBUG"}
+	for s := 0; s < 4; s++ {
+		for i := 0; i < 400; i++ {
+			ts := base + int64(s*400+i)*1000
+			if s == 3 && i%5 == 0 {
+				docs = append(docs, []byte(fmt.Sprintf(`{"ts":%d,"ServiceName":"svc-%d"}`, ts, s)))
+			} else {
+				docs = append(docs, []byte(fmt.Sprintf(`{"ts":%d,"ServiceName":"svc-%d","SeverityText":%q}`, ts, s, sevs[i%len(sevs)])))
+			}
+		}
+	}
+	tbl := buildTable(t, docs, "ts", layout{name: "sorted", blockRows: 200, parts: 1, sortKey: []string{"ServiceName"}})
+	snap := tbl.Snapshot()
+	defer snap.Release()
+
+	for _, useNull := range []bool{false, true} {
+		plan := &exec.Sort{
+			By: []exec.Order{
+				{Column: "ServiceName", NullsFirst: true},
+				{Column: "SeverityText", NullsFirst: true},
+			},
+			Input: &exec.Aggregate{
+				Input: &exec.Scan{},
+				Keys: []exec.Named{
+					{Name: "ServiceName", Expr: exec.Col("ServiceName", exec.KindAny)},
+					{Name: "SeverityText", Expr: exec.Col("SeverityText", exec.KindAny)},
+				},
+				Aggs: []exec.Agg{{Name: "n", Func: exec.Count}},
+				Chart: &exec.ChartSeries{
+					SeriesKey: 1,
+					ValueAgg:  0,
+					Limit:     10,
+					UseOther:  true,
+					UseNull:   useNull,
+					NullStr:   "NULL",
+					OtherStr:  "OTHER",
+					Format:    castStringFunc(t, ir.Any),
+				},
+			},
+		}
+		res, err := exec.Run(context.Background(), snap, plan, exec.Options{Workers: 4})
+		if err != nil {
+			t.Fatalf("usenull=%v: %v", useNull, err)
+		}
+		var total int64
+		for i := 0; i < res.Rows; i++ {
+			total += res.Value(i, 2).Int
+		}
+		want := int64(1600)
+		if !useNull {
+			want = 1600 - 80
+		}
+		if total != want {
+			t.Fatalf("usenull=%v: total=%d, want %d", useNull, total, want)
+		}
+	}
+}
