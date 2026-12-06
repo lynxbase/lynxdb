@@ -23,7 +23,7 @@ type chartSeriesEntry struct {
 type seriesRank struct {
 	id         int32
 	labelBytes []byte
-	ints       int64
+	ints       vec.Int128
 	floats     float64
 	hasFloat   bool
 	hasVal     bool
@@ -32,7 +32,7 @@ type seriesRank struct {
 func (r *seriesRank) add(v Value) {
 	switch v.Kind {
 	case vec.KindInt:
-		r.ints += v.Int
+		r.ints.AddInt64(v.Int)
 		r.hasVal = true
 	case vec.KindFloat:
 		r.floats += v.Float
@@ -49,11 +49,13 @@ func (r *seriesRank) value() Value {
 	if !r.hasVal {
 		return Value{}
 	}
-	if r.hasFloat {
-		return Value{Kind: vec.KindFloat, Float: float64(r.ints) + r.floats}
+	if !r.hasFloat {
+		if n, ok := r.ints.Int64(); ok {
+			return Value{Kind: vec.KindInt, Int: n}
+		}
 	}
 
-	return Value{Kind: vec.KindInt, Int: r.ints}
+	return Value{Kind: vec.KindFloat, Float: r.ints.Float64() + r.floats}
 }
 
 // chartSerialGroups, chartSerialStateGroups, and chartStagedBytes bound direct
@@ -384,7 +386,7 @@ func (x *execution) finishChart(ws []*worker, floats []bool, staged bool, total 
 		}
 		for g := 0; g < labeled.n; g++ {
 			r := &ranks[groupSeries[g]]
-			r.ints += labeled.words[g*stride+idx]
+			r.ints.AddInt64(labeled.words[g*stride+idx])
 			r.hasVal = true
 		}
 	} else {

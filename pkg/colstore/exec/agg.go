@@ -1572,7 +1572,8 @@ func (a *aggWorker) intWords(arg *aggArg, t *target, gid []uint32, vals []int64,
 			case wordCount, wordCountInt:
 				*word += int64(n)
 			case wordSumInt:
-				*word += sumInts(vals, rows, n)
+				s := sumInts(vals, rows, n)
+				addInt128Words(t.words[t.one*stride+i:t.one*stride+i+2], int64(s.Lo), s.Hi)
 			case wordMinInt:
 				lo, _ := minMaxInts(vals, rows, n)
 				*word = min(*word, lo)
@@ -1809,13 +1810,15 @@ func addRows(words []int64, stride, off int, gid []uint32) {
 func addInts(words []int64, stride, off int, gid []uint32, vals []int64, rows []uint32) {
 	if rows == nil {
 		for j, g := range gid {
-			words[int(g)*stride+off] += vals[j]
+			base := int(g)*stride + off
+			addInt64Words(words[base:base+2], vals[j])
 		}
 
 		return
 	}
 	for j, g := range gid {
-		words[int(g)*stride+off] += vals[rows[j]]
+		base := int(g)*stride + off
+		addInt64Words(words[base:base+2], vals[rows[j]])
 	}
 }
 
@@ -1853,13 +1856,13 @@ func maxInts(words []int64, stride, off int, gid []uint32, vals []int64, rows []
 	}
 }
 
-func sumInts(vals []int64, rows []uint32, n int) int64 {
+func sumInts(vals []int64, rows []uint32, n int) vec.Int128 {
 	if rows == nil {
-		return vec.SumInt64(vals[:n])
+		return vec.SumInt128(vals[:n])
 	}
-	var s int64
+	var s vec.Int128
 	for _, r := range rows[:n] {
-		s += vals[r]
+		s.AddInt64(vals[r])
 	}
 
 	return s

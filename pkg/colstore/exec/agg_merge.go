@@ -195,6 +195,8 @@ func (ap *aggPlan) mergeRecord(dst []int64, state []byte) {
 	for i, w := range ap.words {
 		v := int64(binary.LittleEndian.Uint64(state[8*i:]))
 		switch w.op {
+		case wordSumInt:
+			addInt128Words(dst[i:i+2], v, int64(binary.LittleEndian.Uint64(state[8*i+8:])))
 		case wordMinInt:
 			dst[i] = min(dst[i], v)
 		case wordMaxInt:
@@ -212,7 +214,7 @@ func (ap *aggPlan) mergeRecord(dst []int64, state []byte) {
 			mergeSpread(dst[i:i+3], src[:])
 		case wordFirst, wordLast, wordEarliest, wordLatest, wordArgMin, wordArgMax, wordFirstRow:
 			mergePick(dst[i:i+2], v, int64(binary.LittleEndian.Uint64(state[8*i+8:])), w.op.least())
-		case wordVarMean, wordVarM2, wordPickLoc, wordState:
+		case wordSumIntHi, wordVarMean, wordVarM2, wordPickLoc, wordState:
 		default:
 			dst[i] += v
 		}

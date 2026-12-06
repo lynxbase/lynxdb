@@ -269,7 +269,7 @@ func (a *Accumulator) number(arg *aggArg, w []int64, v Value, text bool) {
 			case wordCountInt:
 				*word++
 			case wordSumInt:
-				*word += v.Int
+				addInt64Words(w[wi:wi+2], v.Int)
 			case wordMinInt:
 				*word = min(*word, v.Int)
 			case wordMaxInt:
