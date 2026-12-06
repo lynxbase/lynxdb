@@ -1147,19 +1147,27 @@ func (w *Writer) encodeInts(ent *dirEntry, vals []int64) {
 
 func (w *Writer) encodeFloats(ent *dirEntry, vals []float64) {
 	same := true
+	hasNaN := false
 	ent.minF, ent.maxF = math.Inf(1), math.Inf(-1)
 	first := math.Float64bits(vals[0])
 	for _, v := range vals {
 		if math.Float64bits(v) != first {
 			same = false
 		}
-		// NaN fails both comparisons and stays out of the range.
+		if v != v {
+			hasNaN = true
+
+			continue
+		}
 		if v < ent.minF {
 			ent.minF = v
 		}
 		if v > ent.maxF {
 			ent.maxF = v
 		}
+	}
+	if !hasNaN {
+		ent.flags |= flagNoNaN
 	}
 	if same {
 		ent.enc = encConst

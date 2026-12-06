@@ -137,6 +137,9 @@ const (
 	// shared section ahead of the block's chunks, located and checksummed by
 	// its directory statistics instead of prefixed to its chunk.
 	flagSharedPresence = 32
+	// flagNoNaN marks a float column whose stored values contain no NaN, so
+	// [MinFloat, MaxFloat] bounds every value in the column.
+	flagNoNaN = 64
 )
 
 // maxCounted is the most entries of a dictionary whose rows are counted.
