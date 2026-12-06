@@ -1364,7 +1364,10 @@ func (ow *orderedWorker) flush() {
 	if q.post != nil && !q.early {
 		out = ow.post.run(q, out, n)
 	}
-	ow.w.sink.add(out)
+	if err := ow.w.sink.add(out); err != nil {
+		// Error is recorded on the query budget and checked at merge boundaries.
+		_ = err
+	}
 	if len(plan.states) != 0 {
 		stride := len(plan.words)
 		for g := 0; g < ow.count; g++ {
@@ -1409,6 +1412,9 @@ func (ow *orderedWorker) merge(kr *colstore.KeyRange, edges *orderedEdges, b *pa
 		ow.down(i)
 	}
 	for len(ow.heap) > 0 {
+		if err := ow.w.x.budget.Err(); err != nil {
+			return err
+		}
 		c := ow.heap[0]
 		ow.take(c, edges)
 		if whole && len(ow.heap) == 1 && c.i == 0 && c.n > 2 {
@@ -1441,7 +1447,7 @@ func (ow *orderedWorker) merge(kr *colstore.KeyRange, edges *orderedEdges, b *pa
 	}
 	ow.flush()
 
-	return nil
+	return ow.w.x.budget.Err()
 }
 
 // runOrdered executes an aggregation in key order; it fails with errUnordered
@@ -1528,6 +1534,9 @@ func (x *execution) runOrdered(ctx context.Context, snap *colstore.Snapshot) (*R
 		last.emit(carry)
 	}
 	for i := range edges {
+		if err := x.budget.Err(); err != nil {
+			return nil, err
+		}
 		for _, e := range []*orderedGroup{&edges[i].first, &edges[i].last} {
 			if !e.set {
 				continue
@@ -1563,6 +1572,9 @@ func (x *execution) runOrdered(ctx context.Context, snap *colstore.Snapshot) (*R
 		last.emit(&orderedGroup{words: append([]int64(nil), plan.init...)})
 	}
 	last.flush()
+	if err := x.budget.Err(); err != nil {
+		return nil, err
+	}
 
 	res := &Result{}
 	var sinks []*sink

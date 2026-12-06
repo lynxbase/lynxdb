@@ -7,6 +7,7 @@
 package irplan
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math"
@@ -20,6 +21,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
 	"github.com/lynxbase/lynxdb/pkg/colstore/tokenfilter"
 	"github.com/lynxbase/lynxdb/pkg/ir"
+	"github.com/lynxbase/lynxdb/pkg/mem"
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
 
@@ -32,6 +34,11 @@ type Options struct {
 	// Now is the time that relative times count from; the zero time means
 	// the time of the call.
 	Now time.Time
+	// Ctx is checked while building large literal sets.
+	Ctx context.Context
+	// Account receives charges for sets held by the compiled plan (such as
+	// literal IN maps); the caller releases it when the query ends.
+	Account *mem.Account
 }
 
 func unsupported(format string, args ...any) error {
@@ -40,7 +47,13 @@ func unsupported(format string, args ...any) error {
 
 // newTranslator returns a translator of the operators of one plan.
 func newTranslator(opts Options) *translator {
-	t := &translator{now: opts.Now, env: map[string]*exec.Expr{}, params: map[*ir.LambdaParam]string{}}
+	t := &translator{
+		now:    opts.Now,
+		ctx:    opts.Ctx,
+		acct:   opts.Account,
+		env:    map[string]*exec.Expr{},
+		params: map[*ir.LambdaParam]string{},
+	}
 	if t.now.IsZero() {
 		t.now = time.Now()
 	}
@@ -128,7 +141,9 @@ func Rows(scan *ir.Scan, opts Options) (exec.Node, error) {
 // translator builds a plan from the operators of a query from its scan
 // upwards.
 type translator struct {
-	now time.Time
+	now  time.Time
+	ctx  context.Context
+	acct *mem.Account
 	// rows is set for an expression computed one row at a time, in the
 	// order the rows come, which a function that gives another value each
 	// time it is called needs.

@@ -226,11 +226,13 @@ type aggWorker struct {
 	coded codedWorker
 	// err is what kept a string of a dictionary from being read where
 	// nothing returns an error.
-	err error
+	err  error
+	acct mem.Account
 }
 
 func (a *aggWorker) init(w *worker) {
 	a.w, a.s, a.plan = w, &w.scratch.agg, w.q.agg
+	a.acct.Init(w.x.budget, w.x.op)
 	a.stride = len(a.plan.words)
 	a.heap.init(w.arena)
 	a.floats = make([]bool, len(a.plan.args))
@@ -284,6 +286,26 @@ func (a *aggWorker) spill() {
 	a.words, a.global, a.groups = a.words[:0], a.global[:0], 0
 }
 
+// charge syncs non-arena aggregation buffers against the query budget.
+func (a *aggWorker) charge() error {
+	b := a.w.x.budget
+	if b == nil {
+		return nil
+	}
+	n := int64(a.coded.held())
+	if a.table != nil {
+		n += int64(a.table.Retained())
+	}
+	for _, u := range a.users {
+		n += 8 * int64(cap(u))
+	}
+	if err := a.acct.Set(n); err != nil {
+		return err
+	}
+
+	return b.Err()
+}
+
 // block aggregates the n selected rows of the open block, the rows listed
 // in idx or every row when idx is nil.
 func (a *aggWorker) block(n int, idx []uint32) error {
@@ -291,7 +313,11 @@ func (a *aggWorker) block(n int, idx []uint32) error {
 		return err
 	}
 	if len(a.plan.keys) == 0 {
-		return a.feed(&target{words: a.words, global: a.one[:]}, n, idx)
+		if err := a.feed(&target{words: a.words, global: a.one[:]}, n, idx); err != nil {
+			return err
+		}
+
+		return a.charge()
 	}
 	if a.skipNullSeries() {
 		return nil
@@ -305,7 +331,11 @@ func (a *aggWorker) block(n int, idx []uint32) error {
 	}
 	if a.s.wide >= 0 && codes {
 		if done, err := a.codedBlock(n, idx, domain); done || err != nil {
-			return err
+			if err != nil {
+				return err
+			}
+
+			return a.charge()
 		}
 	}
 	if a.s.wide >= 0 || !codes {
@@ -317,8 +347,11 @@ func (a *aggWorker) block(n int, idx []uint32) error {
 				}
 			}
 		}
+		if err := a.byRow(n, idx); err != nil {
+			return err
+		}
 
-		return a.byRow(n, idx)
+		return a.charge()
 	}
 	switch {
 	case domain == 1:
@@ -352,6 +385,9 @@ func (a *aggWorker) block(n int, idx []uint32) error {
 	}
 	if err == nil {
 		err, a.err = a.err, nil
+	}
+	if err == nil {
+		err = a.charge()
 	}
 
 	return err

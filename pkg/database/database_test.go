@@ -377,4 +377,19 @@ func TestQueryMemoryLimitAndJobRetention(t *testing.T) {
 	if used := j3.MemoryUsed(); used != 0 {
 		t.Fatalf("j3 MemoryUsed = %d after error, want 0", used)
 	}
+
+	// Canceling a job releases its memory charge once execution stops.
+	db.SetMaxMemory(16 << 20)
+	j4, err := db.Submit(c, "source=main | fields msg", QueryOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	j4.Cancel()
+	<-j4.Done()
+	if j4.Status().State == JobDone {
+		db.Answered(j4)
+	}
+	if used := j4.MemoryUsed(); used != 0 {
+		t.Fatalf("j4 MemoryUsed = %d after cancel/finish, want 0", used)
+	}
 }

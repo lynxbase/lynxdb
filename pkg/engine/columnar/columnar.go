@@ -21,6 +21,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/engine/pipeline"
 	"github.com/lynxbase/lynxdb/pkg/event"
 	"github.com/lynxbase/lynxdb/pkg/ir"
+	"github.com/lynxbase/lynxdb/pkg/mem"
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
 
@@ -88,15 +89,22 @@ func Run(ctx context.Context, plan *ir.Plan, tables Tables, opts Options) (*Resu
 	if opts.Now.IsZero() {
 		opts.Now = time.Now()
 	}
-	r := &run{ctx: ctx, tables: tables, opts: opts}
+	budget := mem.BudgetFrom(ctx)
+	r := &run{
+		ctx:    ctx,
+		budget: budget,
+		acct:   mem.NewAccount(budget, "query"),
+		tables: tables,
+		opts:   opts,
+	}
 	defer r.release()
-	root, warnings, err := resolved(ctx, plan.Root, tables, opts)
+	root, warnings, err := resolved(r, plan.Root)
 	if err != nil {
-		return nil, err
+		return nil, budget.Check(err)
 	}
 	warnings = append(warnings, r.absentFields(root)...)
 	if root, err = r.push(prepareAggs(root), true); err != nil {
-		return nil, err
+		return nil, budget.Check(err)
 	}
 	out := &Result{Warnings: warnings}
 	if schema := plan.Root.Schema(); !schema.Open {
@@ -120,12 +128,14 @@ func Run(ctx context.Context, plan *ir.Plan, tables Tables, opts Options) (*Resu
 		Describe:  r.describe,
 		BatchSize: opts.BatchSize,
 		Now:       opts.Now,
+		Ctx:       ctx,
+		Account:   &r.acct,
 	})
 	if err != nil {
-		return nil, err
+		return nil, budget.Check(err)
 	}
 	if out.rows, err = pipeline.CollectAll(ctx, iter); err != nil {
-		return nil, err
+		return nil, budget.Check(err)
 	}
 
 	return out, nil
@@ -134,6 +144,8 @@ func Run(ctx context.Context, plan *ir.Plan, tables Tables, opts Options) (*Resu
 // run is the state of one query.
 type run struct {
 	ctx    context.Context
+	budget *mem.Budget
+	acct   mem.Account
 	tables Tables
 	opts   Options
 	// ran holds the parts of the plan that the columnar executor runs, by
@@ -154,6 +166,7 @@ type pushed struct {
 }
 
 func (r *run) release() {
+	r.acct.ReleaseAll()
 	for _, snap := range r.snaps {
 		snap.Release()
 	}
@@ -238,32 +251,49 @@ func (r *run) columnar(n ir.Node, root bool) (*pushed, error) {
 			at = ins[0]
 		}
 	}
-	plan, err := irplan.Plan(&ir.Plan{Root: n}, irplan.Options{Now: r.opts.Now})
+	before := r.acct.Held()
+	plan, err := irplan.Plan(&ir.Plan{Root: n}, irplan.Options{Now: r.opts.Now, Ctx: r.ctx, Account: &r.acct})
 	if err != nil {
+		_ = r.acct.Set(before)
+		var le *mem.LimitError
+		if errors.As(err, &le) || r.budget.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return nil, r.budget.Check(err)
+		}
 		// What the planner does not take, or takes for an error, is for the
 		// row operators to run or to refuse.
 		return nil, nil
 	}
 	snap, err := r.snapshot(scan)
 	if err != nil {
+		_ = r.acct.Set(before)
+
 		return nil, err
 	}
 	if !root && handsOver(plan) {
 		if exec.Supports(snap, plan) != nil {
+			_ = r.acct.Set(before)
+
 			return nil, nil
 		}
 
 		return &pushed{plan: plan, snap: snap, schema: n.Schema()}, nil
 	}
-	opts := exec.Options{Workers: r.opts.Workers}
+	opts := exec.Options{Workers: r.opts.Workers, Budget: r.budget}
 	if root {
 		opts.PageRows = r.opts.pageRows
 	}
 	res, err := exec.Run(r.ctx, snap, plan, opts)
 	switch {
 	case errors.Is(err, exec.ErrUnsupported):
+		_ = r.acct.Set(before)
+
 		return nil, nil
 	case err != nil:
+		_ = r.acct.Set(before)
+
+		return nil, r.budget.Check(err)
+	}
+	if err := r.acct.ReserveNow(res.RetainedBytes()); err != nil {
 		return nil, err
 	}
 
@@ -356,12 +386,17 @@ func (r *run) source(scan *ir.Scan) (pipeline.Iterator, error) {
 				return &stream{r: r, snap: part.snap, plan: part.plan, schema: part.schema}, nil
 			}
 
-			return pipeline.NewRowScanIterator(rowsOf(part.table, part.schema), r.opts.BatchSize), nil
+			rows, err := rowsOfChecked(r.ctx, part.table, part.schema, &r.acct)
+			if err != nil {
+				return nil, r.budget.Check(err)
+			}
+
+			return pipeline.NewRowScanIterator(rows, r.opts.BatchSize), nil
 		}
 	}
-	plan, err := irplan.Rows(scan, irplan.Options{Now: r.opts.Now})
+	plan, err := irplan.Rows(scan, irplan.Options{Now: r.opts.Now, Ctx: r.ctx, Account: &r.acct})
 	if err != nil {
-		return nil, err
+		return nil, r.budget.Check(err)
 	}
 	snap, err := r.snapshot(scan)
 	if err != nil {
@@ -370,12 +405,16 @@ func (r *run) source(scan *ir.Scan) (pipeline.Iterator, error) {
 	if handsOver(plan) {
 		return &stream{r: r, snap: snap, plan: plan, schema: ir.Schema{Open: true}}, nil
 	}
-	res, err := exec.Run(r.ctx, snap, plan, exec.Options{Workers: r.opts.Workers})
+	res, err := exec.Run(r.ctx, snap, plan, exec.Options{Workers: r.opts.Workers, Budget: r.budget})
 	if err != nil {
-		return nil, err
+		return nil, r.budget.Check(err)
+	}
+	rows, err := rowsOfChecked(r.ctx, res, ir.Schema{Open: true}, &r.acct)
+	if err != nil {
+		return nil, r.budget.Check(err)
 	}
 
-	return pipeline.NewRowScanIterator(rowsOf(res, ir.Schema{Open: true}), r.opts.BatchSize), nil
+	return pipeline.NewRowScanIterator(rows, r.opts.BatchSize), nil
 }
 
 // stream hands the rows of a plan to the row operators as the columnar
@@ -407,7 +446,7 @@ func (s *stream) Init(ctx context.Context) error {
 	go func() {
 		defer close(s.done)
 		defer close(s.batches)
-		s.err = exec.Each(ctx, s.snap, s.plan, exec.Options{Workers: s.r.opts.Workers}, func(res *exec.Result) error {
+		s.err = exec.Each(ctx, s.snap, s.plan, exec.Options{Workers: s.r.opts.Workers, Budget: s.r.budget}, func(res *exec.Result) error {
 			batch := batchOf(res, s.schema)
 			for from := 0; from < batch.Len; from += size {
 				select {
@@ -436,13 +475,13 @@ func (s *stream) Next(ctx context.Context) (*pipeline.Batch, error) {
 			return batch, nil
 		}
 		<-s.done
-		if s.err != nil && !errors.Is(s.err, context.Canceled) {
-			return nil, s.err
+		if err := s.r.budget.Check(s.err); err != nil && !errors.Is(err, context.Canceled) {
+			return nil, err
 		}
 
 		return nil, nil
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return nil, s.r.budget.Check(ctx.Err())
 	}
 }
 
@@ -593,6 +632,42 @@ func typeName(path string, kinds uint8) string {
 	}
 
 	return "string"
+}
+
+// rowsOfChecked turns the columns of a result into rows while charging their
+// memory to acct and checking ctx for cancellation.
+func rowsOfChecked(ctx context.Context, res *exec.Result, schema ir.Schema, acct *mem.Account) ([]map[string]event.Value, error) {
+	if acct != nil && res.Rows > 0 {
+		perRow := int64(64 + len(res.Columns)*48)
+		if err := acct.ReserveNow(int64(res.Rows)*perRow + res.RetainedBytes()); err != nil {
+			return nil, err
+		}
+	}
+	rows := make([]map[string]event.Value, res.Rows)
+	for i := range rows {
+		if i&4095 == 0 && ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		rows[i] = make(map[string]event.Value, len(res.Columns))
+	}
+	for c := range res.Columns {
+		name := res.Columns[c].Name
+		kind := kindOf(schema, name)
+		for i := range rows {
+			if i&4095 == 0 && ctx != nil {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
+			if v := res.Value(i, c); v.Kind != exec.KindAny || !res.Columns[c].Field {
+				rows[i][name] = pipeline.RowValue(v, kind)
+			}
+		}
+	}
+
+	return rows, nil
 }
 
 // rowsOf turns the columns of a result into rows. A row has no entry for a

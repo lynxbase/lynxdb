@@ -88,7 +88,7 @@ func TestBudgetConcurrent(t *testing.T) {
 			defer wg.Done()
 			acct := NewAccount(b, "stats")
 			defer acct.ReleaseAll()
-			for range 128 {
+			for range 256 {
 				if err := acct.Add(32 << 10); err != nil {
 					return
 				}

@@ -64,6 +64,7 @@ type groupPartition struct {
 	words []int64
 	heap  stateHeap
 	n     int
+	acct  mem.Account
 	// The padding keeps the partitions that two workers hold out of each
 	// other's cache lines.
 	_ [128]byte
@@ -92,7 +93,11 @@ func (gp *groupPartition) release() {
 	if gp.table != nil {
 		gp.table.Release()
 		wordPool.Put(gp.words)
+		gp.table = nil
+		gp.words = nil
+		gp.n = 0
 	}
+	gp.acct.ReleaseAll()
 }
 
 // reset drops the groups and keeps the memory for the next ones.
@@ -108,7 +113,7 @@ func (gp *groupPartition) reset() {
 // a partition too large for the cache. What the partition allocates
 // meanwhile comes from a, the arena of that goroutine, which must hold the
 // partition unless every worker is done.
-func (gp *groupPartition) merge(plan *aggPlan, chunk []byte, a *mem.Arena, l *lookup, cold bool) {
+func (gp *groupPartition) merge(plan *aggPlan, chunk []byte, a *mem.Arena, l *lookup, cold bool, budget *mem.Budget) error {
 	if gp.table == nil {
 		gp.table = vec.NewByteTable(a)
 	}
@@ -118,6 +123,7 @@ func (gp *groupPartition) merge(plan *aggPlan, chunk []byte, a *mem.Arena, l *lo
 	// What follows the key of a record: the words, and for a plan with
 	// states of variable size those and their length.
 	fixed, states := 8*stride, len(plan.states) != 0
+	warm := 0
 	for at := 0; at < len(chunk); {
 		if !cold && gp.n <= warmGroups {
 			h, start, end := vec.RecordAt(chunk, at)
@@ -127,6 +133,14 @@ func (gp *groupPartition) merge(plan *aggPlan, chunk []byte, a *mem.Arena, l *lo
 			}
 			end -= fixed
 			gp.fold(plan, gp.table.IDHashed(chunk[start:end], h), chunk[end:])
+			if warm++; warm&4095 == 0 && budget != nil {
+				if err := gp.acct.Set(int64(gp.held())); err != nil {
+					return err
+				}
+				if err := budget.Err(); err != nil {
+					return err
+				}
+			}
 
 			continue
 		}
@@ -145,7 +159,24 @@ func (gp *groupPartition) merge(plan *aggPlan, chunk []byte, a *mem.Arena, l *lo
 		for j, id := range ids {
 			gp.fold(plan, int(id), chunk[l.bounds[2*j+1]:])
 		}
+		if budget != nil {
+			if err := gp.acct.Set(int64(gp.held())); err != nil {
+				return err
+			}
+			if err := budget.Err(); err != nil {
+				return err
+			}
+		}
 	}
+	if budget != nil {
+		if err := gp.acct.Set(int64(gp.held())); err != nil {
+			return err
+		}
+
+		return budget.Err()
+	}
+
+	return nil
 }
 
 // fold merges a state as a record holds it, the words and then the states
@@ -201,8 +232,16 @@ func (a *aggWorker) stage(h uint64, tag byte, tagged bool, key []byte, words []i
 func (a *aggWorker) unstage() {
 	x := a.w.x
 	a.drain(a.staged, func(p int) *sync.Mutex { return &x.partition(p).mu }, func(p int) {
+		if x.budget.Err() != nil {
+			return
+		}
 		gp := x.partition(p)
-		a.staged.Drain(p, func(chunk []byte) { gp.merge(a.plan, chunk, a.w.arena, &a.s.lookup, true) })
+		a.staged.Drain(p, func(chunk []byte) {
+			if x.budget.Err() != nil {
+				return
+			}
+			_ = gp.merge(a.plan, chunk, a.w.arena, &a.s.lookup, true, x.budget)
+		})
 	})
 }
 
@@ -247,9 +286,10 @@ func locked(mu *sync.Mutex, take func(p int), p int) {
 // one partition, of every group and for all workers of a query: a worker
 // takes it to count the values it has logged for it.
 type distinctPartition struct {
-	mu  sync.Mutex
-	set *vec.HashSet128
-	_   [128]byte
+	mu   sync.Mutex
+	set  *vec.HashSet128
+	acct mem.Account
+	_    [128]byte
 }
 
 // settle counts the values that the worker has logged for distinct count d
@@ -265,24 +305,42 @@ func (a *aggWorker) settle(d int) {
 		a.users = make([][]int64, a.plan.distinct)
 	}
 	a.drain(log, func(p int) *sync.Mutex { return &x.distinct(d, p).mu }, func(p int) {
+		if x.budget.Err() != nil {
+			return
+		}
 		dp := x.distinct(d, p)
 		if dp.set == nil {
 			dp.set = vec.NewHashSet128()
 		}
-		log.Drain(p, func(chunk []byte) { a.users[d] = countDistinct(dp.set, chunk, a.users[d]) })
+		log.Drain(p, func(chunk []byte) {
+			if x.budget.Err() != nil {
+				return
+			}
+			a.users[d], _ = countDistinct(dp.set, chunk, a.users[d], &dp.acct, x.budget)
+		})
 	})
 }
 
 // distinct returns partition p of distinct count d of the query.
 func (x *execution) distinct(d, p int) *distinctPartition {
-	x.dpartsOnce.Do(func() { x.dparts = make([]distinctPartition, x.q.agg.distinct<<partitionBits) })
+	x.dpartsOnce.Do(func() {
+		x.dparts = make([]distinctPartition, x.q.agg.distinct<<partitionBits)
+		for i := range x.dparts {
+			x.dparts[i].acct = mem.NewAccount(x.budget, x.op)
+		}
+	})
 
 	return &x.dparts[d<<partitionBits|p]
 }
 
 // partition returns partition p of the query's groups.
 func (x *execution) partition(p int) *groupPartition {
-	x.partsOnce.Do(func() { x.parts = make([]groupPartition, 1<<x.partBits) })
+	x.partsOnce.Do(func() {
+		x.parts = make([]groupPartition, 1<<x.partBits)
+		for i := range x.parts {
+			x.parts[i].acct = mem.NewAccount(x.budget, x.op)
+		}
+	})
 
 	return &x.parts[p]
 }

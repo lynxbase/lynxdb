@@ -215,11 +215,12 @@ func newWorker(x *execution) *worker {
 	}
 	s.row.topIdx = s.row.topIdx[:0]
 	s.row.topMask = s.row.topMask[:0]
-	w := &worker{scratch: s, q: q, x: x, arena: mem.NewArena()}
+	w := &worker{scratch: s, q: q, x: x, arena: mem.NewArenaWithBudget(x.budget, x.op)}
 	if s.anyString == nil {
 		s.anyString = func(v []byte) { s.anyHit = s.anyHit || s.anyPat.Match(v) }
 	}
 	w.sink.init(q)
+	w.sink.initBudget(x.budget, x.op)
 	if x.first != nil {
 		w.sink.first, w.sink.top.bound = x.first, &x.first.bound
 	}
@@ -240,6 +241,8 @@ func (w *worker) release() {
 		w.agg.table.Release()
 	}
 	w.agg.coded.release()
+	w.agg.acct.ReleaseAll()
+	w.sink.acct.ReleaseAll()
 	w.arena.Free()
 	clear(w.refs)
 	for i := range w.views {
