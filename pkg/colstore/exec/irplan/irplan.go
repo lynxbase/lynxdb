@@ -154,7 +154,7 @@ type translator struct {
 	agg       *exec.Aggregate
 	aggGroups []ir.NamedExpr
 	having    []*exec.Expr
-	sort   *exec.Sort
+	sort      *exec.Sort
 	// dedup holds the keys whose every combination keeps its first row.
 	dedup []exec.Named
 	// totals is set once a column stands for a total over the groups, which

@@ -77,11 +77,11 @@ func (r *chartRank) value() exec.Value {
 // series by the sum of ValueAgg across row keys, and folds or drops series
 // outside Limit without buffering input rows.
 type ChartSeriesIterator struct {
-	child   Iterator
-	spec    ChartSeriesSpec
-	acc     *exec.Accumulator
-	args    []exec.Value
-	vals    []exec.Value
+	child     Iterator
+	spec      ChartSeriesSpec
+	acc       *exec.Accumulator
+	args      []exec.Value
+	vals      []exec.Value
 	fields    fields
 	key       []byte
 	nullBytes []byte
