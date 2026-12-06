@@ -330,7 +330,7 @@ func (ix *indexBuffers) held() int {
 		cap(ix.spans)) +
 		4*cap(ix.scales) + int(unsafe.Sizeof(indexToken{}))*cap(ix.tokens) +
 		int(unsafe.Sizeof(wordRep{}))*cap(ix.reps) + int(unsafe.Sizeof(wordSlot{}))*cap(ix.wordSet.slots) +
-		8*cap(ix.wordSet.keys) + cap(ix.words) +
+		8*cap(ix.wordSet.keys) + 8*cap(ix.wordSet.overflowPrefixes) + cap(ix.words) +
 		int(unsafe.Sizeof(rankKey{}))*cap(ix.rankKeys) +
 		cap(ix.lists) + cap(ix.encoded) + cap(ix.section) + cap(ix.index) + cap(ix.tail) + cap(ix.foldBuf) +
 		8*cap(ix.listed) + int(unsafe.Sizeof(indexColumn{}))*cap(ix.cols)
@@ -350,12 +350,13 @@ func (w *Writer) collects(c *shred.Column) bool {
 }
 
 // hashTokens adds the tokens of text to the column's set, with their spans
-// while the column is collected.
+// while the column is collected, and with MinPrefixLen-byte prefix hashes
+// otherwise.
 func (w *Writer) hashTokens(text []byte) {
 	if w.ix.collecting {
 		w.hashes, w.ix.spans = tokenfilter.AppendHashesSpans(w.hashes[:0], w.ix.spans[:0], text)
 	} else {
-		w.hashes = tokenfilter.AppendHashes(w.hashes[:0], text)
+		w.hashes = tokenfilter.AppendHashesWithPrefixes(w.hashes[:0], text)
 	}
 	w.addTokens(text)
 }
@@ -382,10 +383,19 @@ func (w *Writer) collectWords() {
 	w.ix.wordsFrom = len(w.ix.words)
 }
 
-// columnKeys returns the distinct tokens of the column being written.
+// columnKeys returns the distinct token and prefix hashes of the column being
+// written.
 func (w *Writer) columnKeys() []uint64 {
 	if w.ix.collecting {
-		return w.ix.wordSet.keys
+		s := &w.ix.wordSet
+		w.column.Add(s.keys)
+		for i := range s.slots {
+			sl := &s.slots[i]
+			if sl.hash != 0 && !sl.unlisted && sl.n >= tokenfilter.MinPrefixLen {
+				w.column.AddOne(tokenfilter.PrefixHashWord(sl.head))
+			}
+		}
+		w.column.Add(s.overflowPrefixes)
 	}
 
 	return w.column.Keys()

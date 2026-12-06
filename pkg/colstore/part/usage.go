@@ -219,6 +219,8 @@ func (p *Part) AddUsage(u *Usage, sections func(path string) bool) error {
 			fe := p.filters[f*filterEntrySize:]
 			if path := binary.LittleEndian.Uint32(fe); path != noPath {
 				column(path, vec.Kind(fe[4])).FilterBytes += bytes
+			} else if vec.Kind(fe[4]) == vec.KindInt {
+				u.Regions["filters.numbers"] += bytes
 			} else {
 				u.Regions["filters.shared"] += bytes
 			}
@@ -299,12 +301,15 @@ func (p *Part) addFooter(u *Usage) int {
 	if r.bad {
 		u.Regions["footer.unparsed"] += int64(mark)
 	} else {
-		// The rows of the blocks by time and the dictionaries close the
-		// footer.
+		// The rows of the blocks by time, the dictionaries, and per-block
+		// numeric fallback ranges close the footer.
 		times := len(p.timeCounts) + len(binary.AppendUvarint(nil, uint64(len(p.timeCounts))))
-		u.Regions["footer.counted_values"] += int64(mark - times - p.dictFooter)
+		u.Regions["footer.counted_values"] += int64(mark - times - p.dictFooter - p.numRangesFooter)
 		u.Regions["footer.time_counts"] += int64(times)
 		u.Regions["footer.dictionaries"] += int64(p.dictFooter)
+		if p.numRangesFooter > 0 {
+			u.Regions["footer.number_ranges"] += int64(p.numRangesFooter)
+		}
 	}
 
 	return size

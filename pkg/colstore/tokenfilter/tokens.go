@@ -544,24 +544,29 @@ func (s *Set) Keys() []uint64 { return s.keys }
 // Add inserts every hash in hashes.
 func (s *Set) Add(hashes []uint64) {
 	for _, h := range hashes {
-		// Zero marks an empty slot.
-		if h == 0 {
-			h = 1
-		}
-		if 2*(len(s.keys)+1) > len(s.slots) {
-			s.grow()
-		}
-		mask := uint64(len(s.slots) - 1)
-		for i := h & mask; ; i = (i + 1) & mask {
-			if s.slots[i] == h {
-				break
-			}
-			if s.slots[i] == 0 {
-				s.slots[i] = h
-				s.keys = append(s.keys, h)
+		s.AddOne(h)
+	}
+}
 
-				break
-			}
+// AddOne inserts a single hash into the set.
+func (s *Set) AddOne(h uint64) {
+	// Zero marks an empty slot.
+	if h == 0 {
+		h = 1
+	}
+	if 2*(len(s.keys)+1) > len(s.slots) {
+		s.grow()
+	}
+	mask := uint64(len(s.slots) - 1)
+	for i := h & mask; ; i = (i + 1) & mask {
+		if s.slots[i] == h {
+			return
+		}
+		if s.slots[i] == 0 {
+			s.slots[i] = h
+			s.keys = append(s.keys, h)
+
+			return
 		}
 	}
 }

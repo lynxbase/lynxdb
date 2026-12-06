@@ -88,6 +88,9 @@ type Writer struct {
 	timeCounts  []byte
 	timeRecord  []byte
 	timeBuckets bucketScratch
+	// numRanges holds the per-block fallback numeric ranges written to the
+	// footer.
+	numRanges []byte
 	// keyStats holds, per block, the leading key columns its first row
 	// shares with the row before it, then the number of distinct key
 	// prefixes of every length.
@@ -246,11 +249,14 @@ type writerBuffers struct {
 	// those of the block's columns without a filter of their own. The
 	// columns of the block that get one have their tokens in tokenKeys, where
 	// owned locates them, until the block's filters are built.
-	column    tokenfilter.Set
-	tokens    tokenfilter.Set
-	hashes    []uint64
-	tokenKeys []uint64
-	owned     []ownedTokens
+	column         tokenfilter.Set
+	tokens         tokenfilter.Set
+	numTokens      tokenfilter.Set
+	colNums        tokenfilter.Set
+	blockNumRanges [][2]uint64
+	hashes         []uint64
+	tokenKeys      []uint64
+	owned          []ownedTokens
 	// filterData holds the filters of the group being built, end to end, and
 	// pages the group as it is written.
 	filterData []byte
@@ -374,6 +380,7 @@ func (w *Writer) Reset(out io.Writer, opts Options) {
 	clear(w.ids)
 	w.index, w.dirs, w.keys, w.lastKey, w.keyStats = w.index[:0], w.dirs[:0], w.keys[:0], w.lastKey[:0], w.keyStats[:0]
 	w.timeCounts = w.timeCounts[:0]
+	w.numRanges = w.numRanges[:0]
 	w.rows, w.raw, w.minT, w.maxT = 0, 0, 0, 0
 	clear(w.sums)
 	w.sums = w.sums[:0]
@@ -435,6 +442,8 @@ func (w *Writer) WriteBatch(b *shred.Batch) error {
 	w.block = w.block[:0]
 	w.ents = w.ents[:0]
 	w.tokens.Reset()
+	w.numTokens.Reset()
+	w.blockNumRanges = w.blockNumRanges[:0]
 	w.tokenKeys, w.owned = w.tokenKeys[:0], w.owned[:0]
 	w.timedRefs = w.timedRefs[:0]
 
@@ -444,6 +453,7 @@ func (w *Writer) WriteBatch(b *shred.Batch) error {
 	ent := dirEntry{pathID: 0, kind: vec.KindInt, count: rows}
 	start := len(w.block)
 	w.encodeInts(&ent, b.Times)
+	w.indexInts(&ent, b.Times)
 	w.finish(&ent, start)
 	w.times = b.Times
 	w.findAnchors(w.ownColumns(b), b.Times)
@@ -480,6 +490,7 @@ func (w *Writer) WriteBatch(b *shred.Batch) error {
 	if !w.opts.NoTokenFilter {
 		w.filterBlock(entry[:])
 	}
+	w.appendNumRanges(mergeNumRanges(w.blockNumRanges))
 	// The block lies behind the group that its filters may have closed.
 	binary.LittleEndian.PutUint64(entry[20:], w.off)
 	binary.LittleEndian.PutUint32(entry[40:], uint32(len(w.dirs)))
@@ -539,11 +550,16 @@ func (w *Writer) filterColumn(path uint32, kind vec.Kind, encoded int) {
 // block's index entry.
 func (w *Writer) filterBlock(entry []byte) {
 	shared := w.tokens.Keys()
-	// A block without tokens has an empty filter, so that it has one.
+	numKeys := w.numTokens.Keys()
+	// A block without string tokens still carries an empty shared string
+	// filter when no column has its own filter.
 	rest := len(shared) > 0 || len(w.owned) == 0
 	total, start := 0, 0
 	if rest {
 		total = singleStripe(len(shared), tokenfilter.SharedFalse)
+	}
+	if len(numKeys) > 0 {
+		total += singleStripe(len(numKeys), tokenfilter.SharedFalse)
 	}
 	for _, o := range w.owned {
 		total += singleStripe(o.end-start, tokenfilter.ColumnFalse)
@@ -564,11 +580,14 @@ func (w *Writer) filterBlock(entry []byte) {
 	w.startFilters(entry, len(w.filters)/filterEntrySize)
 	start = 0
 	for _, o := range w.owned {
-		w.appendFilter(o.path, o.kind, w.tokenKeys[start:o.end])
+		w.appendFilter(o.path, o.kind, w.tokenKeys[start:o.end], filterPrefix4)
 		start = o.end
 	}
 	if rest {
-		w.appendFilter(noPath, 0, shared)
+		w.appendFilter(noPath, 0, shared, filterPrefix4)
+	}
+	if len(numKeys) > 0 {
+		w.appendFilter(noPath, vec.KindInt, numKeys, 0)
 	}
 }
 
@@ -582,8 +601,8 @@ func singleStripe(tokens int, rate float64) int {
 
 // appendFilter adds the filter of keys to the group being built, as that of
 // a column of the block being written or with noPath as that of its columns
-// that have none.
-func (w *Writer) appendFilter(path uint32, kind vec.Kind, keys []uint64) {
+// that have none (kind 0) or its numeric columns (kind KindInt).
+func (w *Writer) appendFilter(path uint32, kind vec.Kind, keys []uint64, flags uint8) {
 	rate := tokenfilter.ColumnFalse
 	if path == noPath {
 		rate = tokenfilter.SharedFalse
@@ -591,15 +610,15 @@ func (w *Writer) appendFilter(path uint32, kind vec.Kind, keys []uint64) {
 	cells := tokenfilter.Cells(len(keys), w.stripes)
 	per := tokenfilter.Blocks(len(keys), cells, rate)
 	w.filterData = tokenfilter.AppendFilter(w.filterData, keys, cells, per, &w.cells)
-	w.addFilter(path, kind, uint8(bits.TrailingZeros(uint(cells))), cells*per)
+	w.addFilter(path, kind, uint8(bits.TrailingZeros(uint(cells))), cells*per, flags)
 }
 
 // addFilter records the filter of 1<<cells cells and blocks filter blocks
 // that was appended to w.filterData for the block being written.
-func (w *Writer) addFilter(path uint32, kind vec.Kind, cells uint8, blocks int) {
+func (w *Writer) addFilter(path uint32, kind vec.Kind, cells uint8, blocks int, flags uint8) {
 	pieces := uint32(blocks / w.stripes)
 	w.filters = binary.LittleEndian.AppendUint32(w.filters, path)
-	w.filters = append(w.filters, byte(kind), cells, 0, 0)
+	w.filters = append(w.filters, byte(kind), cells, flags, 0)
 	w.filters = binary.LittleEndian.AppendUint32(w.filters, pieces)
 	w.filters = binary.LittleEndian.AppendUint32(w.filters, w.stripe)
 	w.stripe += pieces
@@ -687,7 +706,7 @@ func (w *Writer) writePages(pages []byte) {
 // another level. A block that stores columns as codes of the dictionaries of
 // src is copied with the codes of w's, when w shares those columns too.
 func (w *Writer) copies(src *Part, i int) bool {
-	return src.presenceStats && w.opts.Level != LevelCompact && w.opts.Codec == CodecZstd &&
+	return src.hasNumPruning && w.opts.Level != LevelCompact && w.opts.Codec == CodecZstd &&
 		(w.opts.NoTokenFilter || len(src.groups) > 0) && (w.opts.Stored == nil || w.opts.Stored(src)) &&
 		((w.planned == 0 && src.dicts == nil) || w.sharesAlike(src, i))
 }
@@ -805,8 +824,12 @@ func (w *Writer) copyBlock(src *Part, i int, pathMap []uint32, raw int, follows 
 			if path != noPath {
 				path = pathMap[path]
 			}
-			w.addFilter(path, vec.Kind(src.filters[f*filterEntrySize+4]), src.filters[f*filterEntrySize+5], src.filterBlocks(g, f))
+			w.addFilter(path, vec.Kind(src.filters[f*filterEntrySize+4]), src.filters[f*filterEntrySize+5],
+				src.filterBlocks(g, f), src.filters[f*filterEntrySize+6])
 		}
+		w.appendNumRanges(src.blockNumRanges(i))
+	} else {
+		w.appendNumRanges(nil)
 	}
 	copy(entry[:20], e[:20])
 	binary.LittleEndian.PutUint64(entry[20:], w.off)
@@ -921,8 +944,10 @@ func (w *Writer) encodeColumn(c *shred.Column, rows int, shared int32) {
 		} else {
 			w.encodeInts(&ent, c.Ints)
 		}
+		w.indexInts(&ent, c.Ints)
 	case vec.KindFloat:
 		w.encodeFloats(&ent, c.Floats)
+		w.indexFloats(&ent, c.Floats)
 	case vec.KindString, vec.KindVariant:
 		w.column.Reset()
 		w.wordless = w.noWords[ent.pathID]
@@ -1899,6 +1924,7 @@ func (w *Writer) Close() error {
 	footer = binary.AppendUvarint(footer, uint64(len(w.timeCounts)))
 	footer = append(footer, w.timeCounts...)
 	footer = append(footer, dicts...)
+	footer = append(footer, w.numRanges...)
 
 	footerOff := w.off
 	w.write(footer)

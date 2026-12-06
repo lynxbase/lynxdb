@@ -13,10 +13,11 @@ import (
 // them in the writer's words. A token is told from another of its hash in
 // the slot that the lookup reads anyway.
 type wordSet struct {
-	slots       []wordSlot
-	keys        []uint64
-	overflow    UnlistedSummary
-	hasOverflow bool
+	slots            []wordSlot
+	keys             []uint64
+	overflow         UnlistedSummary
+	hasOverflow      bool
+	overflowPrefixes []uint64
 }
 
 // wordSlot is one token of a wordSet: a hash of 0 marks an empty slot, so
@@ -34,6 +35,7 @@ type wordSlot struct {
 func (s *wordSet) reset() {
 	s.overflow = UnlistedSummary{}
 	s.hasOverflow = false
+	s.overflowPrefixes = s.overflowPrefixes[:0]
 	if len(s.keys) == 0 {
 		return
 	}
@@ -140,6 +142,9 @@ func (w *Writer) addWords(s *wordSet, hashes []uint64, spans []uint32, text []by
 func (w *Writer) markUnlisted(s *wordSet, sl *wordSlot, token []byte) {
 	sl.unlisted = true
 	s.overflow.Add(w.ix.words[sl.at : sl.at+uint32(sl.n)])
+	if sl.n >= tokenfilter.MinPrefixLen {
+		s.overflowPrefixes = append(s.overflowPrefixes, tokenfilter.PrefixHashWord(sl.head))
+	}
 	w.addOverflow(s, token)
 }
 
@@ -147,6 +152,9 @@ func (w *Writer) markUnlisted(s *wordSet, sl *wordSlot, token []byte) {
 func (w *Writer) addOverflow(s *wordSet, token []byte) {
 	w.ix.foldBuf = tokenfilter.AppendFolded(w.ix.foldBuf[:0], token)
 	s.overflow.Add(w.ix.foldBuf)
+	if len(w.ix.foldBuf) >= tokenfilter.MinPrefixLen {
+		s.overflowPrefixes = append(s.overflowPrefixes, tokenfilter.PrefixHash(w.ix.foldBuf))
+	}
 	s.hasOverflow = true
 }
 
@@ -158,6 +166,7 @@ func (w *Writer) newWord(s *wordSet, sl *wordSlot, token []byte) {
 	n := len(ix.words) - at
 	if n > maxWordBytes {
 		s.overflow.Add(ix.words[at:])
+		s.overflowPrefixes = append(s.overflowPrefixes, tokenfilter.PrefixHash(ix.words[at:]))
 		s.hasOverflow = true
 		ix.words = ix.words[:at]
 
