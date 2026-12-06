@@ -702,6 +702,10 @@ func skipInlinePresence(ref *ColumnRef, chunk []byte) ([]byte, bool) {
 // Size returns the number of bytes the column takes in its block.
 func (c *ColumnRef) Size() int { return int(c.length + c.index) }
 
+// DataSize returns the number of bytes the column's chunk takes in its block,
+// excluding any trailing WordIndex.
+func (c *ColumnRef) DataSize() int { return int(c.length) }
+
 // Const reports whether every present row holds the same value.
 func (c *ColumnRef) Const() bool { return c.enc == encConst }
 

@@ -374,8 +374,22 @@ func (p Pattern) Tokens(dst []uint64) []uint64 {
 // one token, the pattern's own: whether it is a whole word of one token that
 // ignores case.
 func (p Pattern) oneToken() bool {
-	if p.re != nil || !p.fold || !p.wordStart || !p.wordEnd || !p.startInToken || !p.endInToken ||
-		!utf8.Valid(p.needle) {
+	if p.re != nil || p.phrase != nil || p.token != nil || !p.fold || !p.wordStart || !p.wordEnd ||
+		!p.startInToken || !p.endInToken || !utf8.Valid(p.needle) {
+		return false
+	}
+	if tokens := splitTokens(nil, p.needle); len(tokens) != 1 || len(tokens[0]) != len(p.needle) {
+		return false
+	}
+
+	return len(AppendHashes(nil, p.needle)) == 1
+}
+
+// onePrefix reports whether a text holds the pattern exactly when one of its
+// tokens starts with the pattern's single token, ignoring case.
+func (p Pattern) onePrefix() bool {
+	if p.re != nil || p.phrase != nil || p.token != nil || !p.fold || !p.wordStart || p.wordEnd ||
+		!p.startInToken || !p.endInToken || !utf8.Valid(p.needle) {
 		return false
 	}
 	if tokens := splitTokens(nil, p.needle); len(tokens) != 1 || len(tokens[0]) != len(p.needle) {

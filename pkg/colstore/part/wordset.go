@@ -13,8 +13,10 @@ import (
 // them in the writer's words. A token is told from another of its hash in
 // the slot that the lookup reads anyway.
 type wordSet struct {
-	slots []wordSlot
-	keys  []uint64
+	slots       []wordSlot
+	keys        []uint64
+	overflow    UnlistedSummary
+	hasOverflow bool
 }
 
 // wordSlot is one token of a wordSet: a hash of 0 marks an empty slot, so
@@ -30,6 +32,8 @@ type wordSlot struct {
 // token fills a slot only with a key of its own, so that the many columns
 // that keep no words leave the slots of a large one alone.
 func (s *wordSet) reset() {
+	s.overflow = UnlistedSummary{}
+	s.hasOverflow = false
 	if len(s.keys) == 0 {
 		return
 	}
@@ -61,6 +65,10 @@ func (w *Writer) addWords(s *wordSet, hashes []uint64, spans []uint32, text []by
 	// The hasher bounds a token for each hash; should the two ever differ,
 	// none of these words gets a list.
 	bounded := len(spans) == 2*len(hashes)
+	if !bounded {
+		s.overflow.AddAll()
+		s.hasOverflow = true
+	}
 	for k, h := range hashes {
 		if h == 0 {
 			h = 1
@@ -78,7 +86,7 @@ func (w *Writer) addWords(s *wordSet, hashes []uint64, spans []uint32, text []by
 			*sl = wordSlot{hash: h, place: uint32(len(s.keys)), unlisted: true}
 			s.keys = append(s.keys, h)
 			if bounded {
-				w.newWord(sl, text[spans[2*k]:spans[2*k+1]])
+				w.newWord(s, sl, text[spans[2*k]:spans[2*k+1]])
 			}
 			dst = append(dst, sl.place)
 
@@ -86,6 +94,10 @@ func (w *Writer) addWords(s *wordSet, hashes []uint64, spans []uint32, text []by
 		}
 		dst = append(dst, sl.place)
 		if sl.unlisted {
+			if bounded {
+				w.addOverflow(s, text[spans[2*k]:spans[2*k+1]])
+			}
+
 			continue
 		}
 		if !bounded {
@@ -98,7 +110,9 @@ func (w *Writer) addWords(s *wordSet, hashes []uint64, spans []uint32, text []by
 		// when it folds to the word's first eight bytes and is as long.
 		if n := to - from; n <= 8 && int(from)+8 <= len(text) {
 			if v := binary.LittleEndian.Uint64(text[from:]) & (^uint64(0) >> (64 - 8*n)); v&asciiHigh == 0 {
-				sl.unlisted = uint32(sl.n) != n || tokenfilter.FoldASCII(v) != sl.head
+				if uint32(sl.n) != n || tokenfilter.FoldASCII(v) != sl.head {
+					w.markUnlisted(s, sl, text[from:to])
+				}
 
 				continue
 			}
@@ -107,25 +121,44 @@ func (w *Writer) addWords(s *wordSet, hashes []uint64, spans []uint32, text []by
 		word := w.ix.words[sl.at : sl.at+uint32(sl.n)]
 		switch f, ok := tokenfilter.FoldedWord(token); {
 		case ok:
-			sl.unlisted = int(sl.n) != len(token) || f != sl.head
+			if int(sl.n) != len(token) || f != sl.head {
+				w.markUnlisted(s, sl, token)
+			}
 		case bytes.Equal(token, word):
 			// A token that is its word's bytes, as one without case is,
 			// folds to them: folding a folded word gives it again.
 		case !tokenfilter.FoldsTo(token, word):
-			sl.unlisted = true
+			w.markUnlisted(s, sl, token)
 		}
 	}
 
 	return dst
 }
 
+// markUnlisted marks a colliding slot unlisted and records both its existing
+// word and the colliding token in the column's overflow summary.
+func (w *Writer) markUnlisted(s *wordSet, sl *wordSlot, token []byte) {
+	sl.unlisted = true
+	s.overflow.Add(w.ix.words[sl.at : sl.at+uint32(sl.n)])
+	w.addOverflow(s, token)
+}
+
+// addOverflow folds token and records it in s.overflow.
+func (w *Writer) addOverflow(s *wordSet, token []byte) {
+	w.ix.foldBuf = tokenfilter.AppendFolded(w.ix.foldBuf[:0], token)
+	s.overflow.Add(w.ix.foldBuf)
+	s.hasOverflow = true
+}
+
 // newWord keeps the folded bytes of token as the word of the slot.
-func (w *Writer) newWord(sl *wordSlot, token []byte) {
+func (w *Writer) newWord(s *wordSet, sl *wordSlot, token []byte) {
 	ix := &w.ix
 	at := len(ix.words)
 	ix.words = tokenfilter.AppendFolded(ix.words, token)
 	n := len(ix.words) - at
 	if n > maxWordBytes {
+		s.overflow.Add(ix.words[at:])
+		s.hasOverflow = true
 		ix.words = ix.words[:at]
 
 		return

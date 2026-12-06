@@ -189,11 +189,22 @@ func (w *Writer) appendWordDirectory(c *indexColumn, section []byte, byWord []in
 		out = binary.LittleEndian.AppendUint32(out, at)
 	}
 	ix.buckets = buckets
+	complete := !c.hasOverflow && len(byWord) == c.keysTo-c.keysFrom
+	groupsWord := uint32(groups)
+	if complete {
+		groupsWord |= flagIndexComplete
+	} else {
+		// Reserve space for the 80-byte summary; fillUnlistedSummary populates
+		// it and updates the directory checksum once the winning index is chosen.
+		var zero [unlistedSummarySize]byte
+		out = append(out, zero[:]...)
+		groupsWord |= flagIndexSummary
+	}
 	out = binary.LittleEndian.AppendUint32(out, uint32(len(byWord)))
 	out = binary.LittleEndian.AppendUint32(out, uint32(len(section)))
 	out = binary.LittleEndian.AppendUint32(out, uint32(words))
 	out = binary.LittleEndian.AppendUint32(out, uint32(universe))
-	out = binary.LittleEndian.AppendUint32(out, uint32(groups))
+	out = binary.LittleEndian.AppendUint32(out, groupsWord)
 	out = binary.LittleEndian.AppendUint32(out, crc32.Checksum(section, castagnoli))
 	out = binary.LittleEndian.AppendUint32(out, crc32.Checksum(out[len(section):], castagnoli))
 	ix.index = out
