@@ -121,7 +121,9 @@ type RegexSpec struct {
 // Expr is a node of an expression tree; which fields it uses depends on Op.
 type Expr struct {
 	Op Op
-	// Path and Kind name the column of an OpColumn node.
+	// Path and Kind name the column of an OpColumn node. On an OpFunc
+	// node, Kind narrows the result kind when non-zero (KindAny leaves it
+	// unconstrained).
 	Path string
 	Kind vec.Kind
 	// Value is the constant of an OpLiteral node.
@@ -213,6 +215,7 @@ func inNumCall(e *Expr) *Expr {
 		}
 	}, e.Args...)
 	c.Strict = true
+	c.Kind = vec.KindBool
 
 	return c
 }
@@ -233,6 +236,7 @@ func inSetCall(e *Expr) *Expr {
 		}
 	}, e.Args...)
 	c.Strict = true
+	c.Kind = vec.KindBool
 
 	return c
 }
@@ -254,6 +258,7 @@ func inCall(e *Expr) *Expr {
 		}
 	}, e.Args...)
 	c.Strict = true
+	c.Kind = vec.KindBool
 
 	return c
 }

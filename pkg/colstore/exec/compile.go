@@ -676,7 +676,11 @@ func (q *query) scanExpr(e *Expr, depth int, readsObject bool) (*sexpr, error) {
 		if e.NewFunc == nil || len(e.Args) == 0 {
 			return nil, unsupported("a function without an implementation or without arguments")
 		}
-		s := &sexpr{op: OpFunc, newFunc: e.NewFunc, fn: q.funcs, name: e.Name, strict: e.Strict, depth: depth, slot: q.slots, kinds: allKinds}
+		kinds := uint8(allKinds)
+		if e.Kind >= vec.KindBool && e.Kind <= vec.KindVariant {
+			kinds = kindBit(e.Kind)
+		}
+		s := &sexpr{op: OpFunc, newFunc: e.NewFunc, fn: q.funcs, name: e.Name, strict: e.Strict, depth: depth, slot: q.slots, kinds: kinds}
 		q.slots++
 		q.funcs++
 		for i, a := range e.Args {

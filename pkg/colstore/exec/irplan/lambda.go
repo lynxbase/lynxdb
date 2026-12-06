@@ -63,7 +63,7 @@ func (t *translator) lambdaCall(c *ir.Call) (*exec.Expr, error) {
 		return nil, fmt.Errorf("irplan: %s takes an array and a lambda", c)
 	}
 
-	return exec.Call(func() exec.Func {
+	call := exec.Call(func() exec.Func {
 		l := &lambdas{outer: outer}
 		for i, b := range bodies {
 			l.bodies = append(l.bodies, exec.NewRowExpr(b))
@@ -75,7 +75,12 @@ func (t *translator) lambdaCall(c *ir.Call) (*exec.Expr, error) {
 
 			return l.call(name, vals[:own], buf)
 		}
-	}, args...), nil
+	}, args...)
+	if name == "forall" || name == "exists" {
+		call.Kind = vec.KindBool
+	}
+
+	return call, nil
 }
 
 // lambdas computes the lambdas of one call; it is the row of their

@@ -130,7 +130,7 @@ func NewRowExpr(e *Expr) *RowExpr {
 			keyBuf = append(keyBuf[:0], byte(e.Op))
 			switch e.Op {
 			case OpFunc:
-				keyBuf = append(keyBuf, byte(btoi(e.Strict)))
+				keyBuf = append(keyBuf, byte(btoi(e.Strict)), byte(e.Kind))
 				keyBuf = binary.AppendUvarint(keyBuf, uint64(len(e.Name)))
 				keyBuf = append(keyBuf, e.Name...)
 			case OpMatch, OpMatchAny:

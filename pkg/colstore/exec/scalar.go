@@ -884,6 +884,16 @@ func (w *worker) overEntries(e *sexpr, args []operand, k, n int, idx []uint32) (
 		(absent.IsNull() || absent.Kind == vec.KindString) {
 		return w.compactStringDict(s, src, dense, c, !absent.IsNull(), absent.Bytes, n, idx)
 	}
+	if src.Layout == vec.Dict {
+		if c := res.cols[vec.KindInt]; c != nil && res.only() == c &&
+			(absent.IsNull() || absent.Kind == vec.KindInt) {
+			return gatherDictInts(s, src, dense, c, !absent.IsNull(), absent.Int, n, idx), nil
+		}
+		if c := res.cols[vec.KindFloat]; c != nil && res.only() == c &&
+			(absent.IsNull() || absent.Kind == vec.KindFloat) {
+			return gatherDictFloats(s, src, dense, c, !absent.IsNull(), absent.Float, n, idx), nil
+		}
+	}
 	b := &s.row
 	b.begin(n)
 	for j := 0; j < n; j++ {
@@ -902,6 +912,363 @@ func (w *worker) overEntries(e *sexpr, args []operand, k, n int, idx []uint32) (
 	}
 
 	return b.finish()
+}
+
+// gatherDictInts gathers per-entry int64 results of a Dict column by code into
+// a vec.Const (when all entries share one value) or a dense vec.Flat column.
+func gatherDictInts(
+	s *scalarOut,
+	src *vec.Column,
+	dense bool,
+	ent *vec.Column,
+	absentValid bool,
+	absentVal int64,
+	n int,
+	idx []uint32,
+) operand {
+	entries := src.DictLen()
+	entVals := ent.Ints[:entries]
+	if ent.Valid == nil && (src.Valid == nil || !absentValid || absentVal == entVals[0]) {
+		first := entVals[0]
+		same := true
+		for i := 1; i < entries; i++ {
+			if entVals[i] != first {
+				same = false
+
+				break
+			}
+		}
+		if same {
+			s.constInt[0] = first
+			if src.Valid == nil || absentValid {
+				s.dict = vec.Column{Kind: vec.KindInt, Layout: vec.Const, Rows: n, Ints: s.constInt[:]}
+				o := operand{dense: true, computed: true}
+				o.cols[vec.KindInt] = &s.dict
+
+				return o
+			}
+			s.dict = vec.Column{Kind: vec.KindInt, Layout: vec.Const, Rows: src.Rows, Valid: src.Valid, Ints: s.constInt[:]}
+			o := operand{dense: dense, computed: true}
+			o.cols[vec.KindInt] = &s.dict
+
+			return o
+		}
+	}
+	dstCol := &s.row.cols[vec.KindInt]
+	out := sized(dstCol.Ints, n)
+	dstCol.Ints = out
+	outValid, empty := gatherDictNumeric(out, dstCol, src, dense, entVals, ent.Valid, absentValid, absentVal, n, idx)
+	if empty {
+		return operand{dense: true, computed: true}
+	}
+	s.dict = vec.Column{Kind: vec.KindInt, Layout: vec.Flat, Rows: n, Valid: outValid, Ints: out}
+	o := operand{dense: true, computed: true}
+	o.cols[vec.KindInt] = &s.dict
+
+	return o
+}
+
+// gatherDictFloats gathers per-entry float64 results of a Dict column by code
+// into a vec.Const (when all entries share one bit-identical value) or a dense
+// vec.Flat column.
+func gatherDictFloats(
+	s *scalarOut,
+	src *vec.Column,
+	dense bool,
+	ent *vec.Column,
+	absentValid bool,
+	absentVal float64,
+	n int,
+	idx []uint32,
+) operand {
+	entries := src.DictLen()
+	entVals := ent.Floats[:entries]
+	firstBits := math.Float64bits(entVals[0])
+	if ent.Valid == nil && (src.Valid == nil || !absentValid || math.Float64bits(absentVal) == firstBits) {
+		same := true
+		for i := 1; i < entries; i++ {
+			if math.Float64bits(entVals[i]) != firstBits {
+				same = false
+
+				break
+			}
+		}
+		if same {
+			s.constFloat[0] = entVals[0]
+			if src.Valid == nil || absentValid {
+				s.dict = vec.Column{Kind: vec.KindFloat, Layout: vec.Const, Rows: n, Floats: s.constFloat[:]}
+				o := operand{dense: true, computed: true}
+				o.cols[vec.KindFloat] = &s.dict
+
+				return o
+			}
+			s.dict = vec.Column{Kind: vec.KindFloat, Layout: vec.Const, Rows: src.Rows, Valid: src.Valid, Floats: s.constFloat[:]}
+			o := operand{dense: dense, computed: true}
+			o.cols[vec.KindFloat] = &s.dict
+
+			return o
+		}
+	}
+	dstCol := &s.row.cols[vec.KindFloat]
+	out := sized(dstCol.Floats, n)
+	dstCol.Floats = out
+	outValid, empty := gatherDictNumeric(out, dstCol, src, dense, entVals, ent.Valid, absentValid, absentVal, n, idx)
+	if empty {
+		return operand{dense: true, computed: true}
+	}
+	s.dict = vec.Column{Kind: vec.KindFloat, Layout: vec.Flat, Rows: n, Valid: outValid, Floats: out}
+	o := operand{dense: true, computed: true}
+	o.cols[vec.KindFloat] = &s.dict
+
+	return o
+}
+
+// gatherDictNumeric fills out[0:n] from entVals indexed by src's dictionary
+// codes, returning the output validity bitmap (nil when all rows are valid)
+// and whether zero rows produced a value.
+func gatherDictNumeric[T int64 | float64](
+	out []T,
+	dstCol *vec.Column,
+	src *vec.Column,
+	dense bool,
+	entVals []T,
+	entValid vec.Bitmap,
+	absentValid bool,
+	absentVal T,
+	n int,
+	idx []uint32,
+) (outValid vec.Bitmap, empty bool) {
+	var zero T
+	srcValid := src.Valid != nil
+	gather := idx != nil && !dense
+
+	// Fast path: every dictionary entry is valid and absent rows stay null.
+	if entValid == nil && !absentValid {
+		if len(src.Codes8) != 0 {
+			var lut [256]T
+			copy(lut[:], entVals)
+			codes := src.Codes8
+			switch {
+			case !gather:
+				c := codes[:n]
+				i := 0
+				for ; i+4 <= n; i += 4 {
+					out[i] = lut[c[i]]
+					out[i+1] = lut[c[i+1]]
+					out[i+2] = lut[c[i+2]]
+					out[i+3] = lut[c[i+3]]
+				}
+				for ; i < n; i++ {
+					out[i] = lut[c[i]]
+				}
+
+				return src.Valid, false
+			case !srcValid:
+				sel := idx[:n]
+				i := 0
+				for ; i+4 <= n; i += 4 {
+					out[i] = lut[codes[sel[i]]]
+					out[i+1] = lut[codes[sel[i+1]]]
+					out[i+2] = lut[codes[sel[i+2]]]
+					out[i+3] = lut[codes[sel[i+3]]]
+				}
+				for ; i < n; i++ {
+					out[i] = lut[codes[sel[i]]]
+				}
+
+				return nil, false
+			default:
+				dstValid := dstCol.UseValid(n)
+				sv := src.Valid
+				validCount := 0
+				for j, r := range idx[:n] {
+					if sv[r>>6]&(1<<(r&63)) != 0 {
+						out[j] = lut[codes[r]]
+						dstValid[j>>6] |= 1 << (uint(j) & 63)
+						validCount++
+					} else {
+						out[j] = zero
+					}
+				}
+				if validCount == 0 {
+					return nil, true
+				}
+				if validCount < n {
+					return dstValid, false
+				}
+
+				return nil, false
+			}
+		}
+
+		codes := src.Codes16
+		switch {
+		case !gather && !srcValid:
+			c := codes[:n]
+			i := 0
+			for ; i+4 <= n; i += 4 {
+				out[i] = entVals[c[i]]
+				out[i+1] = entVals[c[i+1]]
+				out[i+2] = entVals[c[i+2]]
+				out[i+3] = entVals[c[i+3]]
+			}
+			for ; i < n; i++ {
+				out[i] = entVals[c[i]]
+			}
+
+			return nil, false
+		case !gather:
+			sv := src.Valid
+			c := codes[:n]
+			for i := 0; i < n; i++ {
+				if sv[i>>6]&(1<<(uint(i)&63)) != 0 {
+					out[i] = entVals[c[i]]
+				} else {
+					out[i] = zero
+				}
+			}
+
+			return src.Valid, false
+		case !srcValid:
+			sel := idx[:n]
+			i := 0
+			for ; i+4 <= n; i += 4 {
+				out[i] = entVals[codes[sel[i]]]
+				out[i+1] = entVals[codes[sel[i+1]]]
+				out[i+2] = entVals[codes[sel[i+2]]]
+				out[i+3] = entVals[codes[sel[i+3]]]
+			}
+			for ; i < n; i++ {
+				out[i] = entVals[codes[sel[i]]]
+			}
+
+			return nil, false
+		default:
+			dstValid := dstCol.UseValid(n)
+			sv := src.Valid
+			validCount := 0
+			for j, r := range idx[:n] {
+				if sv[r>>6]&(1<<(r&63)) != 0 {
+					out[j] = entVals[codes[r]]
+					dstValid[j>>6] |= 1 << (uint(j) & 63)
+					validCount++
+				} else {
+					out[j] = zero
+				}
+			}
+			if validCount == 0 {
+				return nil, true
+			}
+			if validCount < n {
+				return dstValid, false
+			}
+
+			return nil, false
+		}
+	}
+
+	// General path: some entries produced null or absent rows have a value.
+	dstValid := dstCol.UseValid(n)
+	validCount := 0
+	if len(src.Codes8) != 0 {
+		var lut [256]T
+		var vmap [256]uint8
+		for code, v := range entVals {
+			if entValid == nil || entValid.Get(code) {
+				lut[code] = v
+				vmap[code] = 1
+			}
+		}
+		codes := src.Codes8
+		if !gather && !srcValid {
+			fullWords := n >> 6
+			for wi := 0; wi < fullWords; wi++ {
+				base := wi << 6
+				sc := codes[base : base+64]
+				do := out[base : base+64]
+				var word uint64
+				for k := uint(0); k < 64; k++ {
+					c := sc[k]
+					do[k] = lut[c]
+					word |= uint64(vmap[c]) << k
+				}
+				dstValid[wi] = word
+				validCount += bits.OnesCount64(word)
+			}
+			if rem := n & 63; rem != 0 {
+				base := fullWords << 6
+				var word uint64
+				for k := uint(0); k < uint(rem); k++ {
+					c := codes[base+int(k)]
+					out[base+int(k)] = lut[c]
+					word |= uint64(vmap[c]) << k
+				}
+				dstValid[fullWords] = word
+				validCount += bits.OnesCount64(word)
+			}
+		} else {
+			for j := 0; j < n; j++ {
+				r := j
+				if gather {
+					r = int(idx[j])
+				}
+				if srcValid && !src.Valid.Get(r) {
+					if absentValid {
+						out[j] = absentVal
+						dstValid[j>>6] |= 1 << (uint(j) & 63)
+						validCount++
+					} else {
+						out[j] = zero
+					}
+
+					continue
+				}
+				sc := codes[r]
+				if vmap[sc] != 0 {
+					out[j] = lut[sc]
+					dstValid[j>>6] |= 1 << (uint(j) & 63)
+					validCount++
+				} else {
+					out[j] = zero
+				}
+			}
+		}
+	} else {
+		codes := src.Codes16
+		for j := 0; j < n; j++ {
+			r := j
+			if gather {
+				r = int(idx[j])
+			}
+			if srcValid && !src.Valid.Get(r) {
+				if absentValid {
+					out[j] = absentVal
+					dstValid[j>>6] |= 1 << (uint(j) & 63)
+					validCount++
+				} else {
+					out[j] = zero
+				}
+
+				continue
+			}
+			sc := int(codes[r])
+			if entValid == nil || entValid.Get(sc) {
+				out[j] = entVals[sc]
+				dstValid[j>>6] |= 1 << (uint(j) & 63)
+				validCount++
+			} else {
+				out[j] = zero
+			}
+		}
+	}
+	if validCount == 0 {
+		return nil, true
+	}
+	if validCount < n {
+		return dstValid, false
+	}
+
+	return nil, false
 }
 
 // pairDictionary returns the indices of two Codes8 dictionary string arguments
