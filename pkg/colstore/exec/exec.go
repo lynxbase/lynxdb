@@ -325,17 +325,21 @@ func run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options, 
 		x.least = newLeastScan(q.least, n)
 		scan.ByTime, scan.Bound = x.least.byTime(), &x.least.bound
 	}
-	counted := x.countParts(snap)
-	switch {
-	case counted != nil:
-		scan.Skip = counted.skip
-	case (q.firstRowSkip != nil || (q.dedup != nil && q.dedup.skipBySortKey)) &&
-		slices.ContainsFunc(snap.Parts(), func(h *colstore.Handle) bool { return h.Ordered() }):
-		scan.Skip = x.skipKeyBoundary
-	}
-	stats, err := snap.Scan(ctx, scan, x.block)
-	if err != nil && !errors.Is(err, errEnough) {
-		return nil, err
+	var stats colstore.ScanStats
+	var counted *countedParts
+	if q.agg == nil || !q.agg.chartDrop {
+		counted = x.countParts(snap)
+		switch {
+		case counted != nil:
+			scan.Skip = counted.skip
+		case (q.firstRowSkip != nil || (q.dedup != nil && q.dedup.skipBySortKey)) &&
+			slices.ContainsFunc(snap.Parts(), func(h *colstore.Handle) bool { return h.Ordered() }):
+			scan.Skip = x.skipKeyBoundary
+		}
+		stats, err = snap.Scan(ctx, scan, x.block)
+		if err != nil && !errors.Is(err, errEnough) {
+			return nil, err
+		}
 	}
 	active := x.workers[:0:0]
 	for _, w := range x.workers {
@@ -468,8 +472,9 @@ func (x *execution) release() {
 			}
 			m.arena.Free()
 			for c := range m.batch {
-				m.batch[c].keys = nil
+				m.batch[c].keys, m.batch[c].isConst, m.batch[c].constVal = nil, false, Value{}
 			}
+			clear(m.post.out)
 			mergeScratchPool.Put(m.mergeScratch)
 		}
 	}

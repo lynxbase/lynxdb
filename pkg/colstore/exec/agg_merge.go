@@ -95,6 +95,9 @@ func (x *execution) finishAggregate(ws []*worker) ([]*sink, error) {
 		staged = staged || w.agg.staged != nil
 		total += w.agg.groups
 	}
+	if plan.chartDrop {
+		return nil, nil
+	}
 	if plan.chart != nil {
 		return x.finishChart(ws, floats, staged, total)
 	}
@@ -114,7 +117,9 @@ func (x *execution) finishAggregate(ws []*worker) ([]*sink, error) {
 		for _, w := range ws {
 			plan.merge(&own.heap, words, &w.agg.heap, w.agg.words[:stride])
 		}
-		m.emit(x, nil, words, &own.heap, 1, floats, distinct)
+		if len(plan.keyCols) == 0 || words[plan.rows] > 0 {
+			m.emit(x, nil, words, &own.heap, 1, floats, distinct)
+		}
 	case !staged && total <= serialGroups && x.shared != nil:
 		// The shared ids number the groups of every worker alike.
 		groups := x.shared.table.Len()
@@ -224,23 +229,35 @@ func (ap *aggPlan) mergeRecord(dst []int64, state []byte) {
 // sink.
 func (m *merger) emit(x *execution, table *vec.ByteTable, words []int64, h *stateHeap, n int, floats []bool, distinct [][]int64) {
 	plan := x.q.agg
-	keys := len(plan.keys)
+	keyCols := len(plan.keyCols)
+	varKeys := len(plan.keys)
 	m.batch = fit(m.batch, len(plan.names))
-	for i := range m.batch[:keys] {
+	for i, kc := range plan.keyCols {
 		// A sink that keeps few rows reads the keys of those alone.
-		if m.sink.top.k > 0 {
-			m.batch[i].view(table, i, keys, n)
-		} else {
+		switch {
+		case kc.varIdx < 0 && m.sink.top.k > 0:
+			m.batch[i].viewConst(kc.val, n)
+		case kc.varIdx < 0:
+			m.batch[i].fillConst(kc.val, n)
+		case m.sink.top.k > 0:
+			m.batch[i].view(table, kc.varIdx, varKeys, n)
+		default:
 			m.batch[i].reset()
 		}
 	}
-	if keys > 0 && m.sink.top.k == 0 {
-		for g := 0; g < n; g++ {
-			decodeKey(table.Key(g), m.batch[:keys])
+	if varKeys > 0 && m.sink.top.k == 0 {
+		if varKeys == keyCols {
+			for g := 0; g < n; g++ {
+				decodeKey(table.Key(g), m.batch[:varKeys])
+			}
+		} else {
+			for g := 0; g < n; g++ {
+				decodeKeyAt(table.Key(g), m.batch, plan.varCol)
+			}
 		}
 	}
 	for i := range plan.outs {
-		plan.column(&plan.outs[i], words, h, n, floats, distinct, &m.batch[keys+i])
+		plan.column(&plan.outs[i], words, h, n, floats, distinct, &m.batch[keyCols+i])
 	}
 	out := m.batch
 	if x.q.having != nil && !x.q.early {

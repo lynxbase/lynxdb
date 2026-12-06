@@ -52,7 +52,7 @@ func (q *query) project(p *Project) error {
 				// The first rows of keys are events, whose fields are
 				// sparse; what an aggregate picks is null where it has no
 				// value.
-				q.fields[i] = q.final[i] != nil && q.agg.outs[pe.col-len(q.agg.keys)].fn == FirstRow
+				q.fields[i] = q.final[i] != nil && q.agg.outs[pe.col-len(q.agg.keyCols)].fn == FirstRow
 			} else if pe.locates(q.located) {
 				q.early = true
 			}
@@ -84,7 +84,7 @@ func (q *query) totals(e *pexpr) {
 	if e.op != OpTotal {
 		return
 	}
-	if out := e.col - len(q.agg.keys); q.having == nil && q.agg.chart == nil && out >= 0 && q.agg.outs[out].fn == Count && q.agg.outs[out].rows >= 0 {
+	if out := e.col - len(q.agg.keyCols); q.having == nil && q.agg.chart == nil && !q.agg.chartDrop && out >= 0 && q.agg.outs[out].fn == Count && q.agg.outs[out].rows >= 0 {
 		// Rows are counted as they are scanned, not in key order.
 		e.rows, q.ordered = true, nil
 
