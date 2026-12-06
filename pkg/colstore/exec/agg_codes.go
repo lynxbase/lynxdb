@@ -531,6 +531,7 @@ func (cg *codedGroups) merge(t *codeTable, r int, chunk []byte) {
 		}
 		g, fresh := t.group(key)
 		switch {
+		case stride == 0:
 		case fresh:
 			t.words = wordPool.Grow(t.words, stride)
 			for i := 0; i < stride; i++ {
@@ -542,7 +543,7 @@ func (cg *codedGroups) merge(t *codeTable, r int, chunk []byte) {
 			plan.mergeRecord(t.words[g*stride:(g+1)*stride], state)
 		}
 	}
-	if cg.single && !t.dense && t.n*denseFill >= 1<<cg.shift {
+	if cg.single && !t.dense && stride > 0 && t.n*denseFill >= 1<<cg.shift {
 		cg.fill(t, base)
 	}
 }
@@ -586,7 +587,7 @@ func (c *codedWorker) drain() {
 		}
 		r := p >> cg.spread
 		cr := &cg.ranges[r]
-		if cg.single && !cr.dense && cr.n == 0 && log.Len(p) >= 1<<cg.shift {
+		if cg.single && !cr.dense && len(cg.plan.words) > 0 && cr.n == 0 && log.Len(p) >= 1<<cg.shift {
 			// As many groups as the range has codes: most codes have one.
 			cg.fill(&cr.codeTable, uint32(r)<<cg.shift)
 		}
@@ -653,6 +654,13 @@ func (c *codedWorker) counts(cg *codedGroups) {
 // count adds a row to the group of each of codes, which are of range r, in
 // the table of the range.
 func (cg *codedGroups) count(t *codeTable, r int, codes []uint32) {
+	if len(cg.plan.words) == 0 {
+		for _, code := range codes {
+			t.group(uint64(code))
+		}
+
+		return
+	}
 	base := uint32(r) << cg.shift
 	if !t.dense && t.n == 0 && len(codes) >= 1<<cg.shift {
 		// As many rows as the range has codes: most codes have one.
@@ -754,12 +762,14 @@ func (a *aggWorker) codedBlock(n int, idx []uint32, domain int) (bool, error) {
 		return true, err
 	}
 	stride := a.stride
-	s.lwords = sized(s.lwords, len(keys)*stride)
-	for g := range keys {
-		copy(s.lwords[g*stride:], a.plan.init)
-	}
-	if err := a.feed(&target{words: s.lwords, gid: gid}, n, idx); err != nil {
-		return true, err
+	if stride > 0 {
+		s.lwords = sized(s.lwords, len(keys)*stride)
+		for g := range keys {
+			copy(s.lwords[g*stride:], a.plan.init)
+		}
+		if err := a.feed(&target{words: s.lwords, gid: gid}, n, idx); err != nil {
+			return true, err
+		}
 	}
 	c.byCode()
 	var other [4]byte
@@ -770,7 +780,11 @@ func (a *aggWorker) codedBlock(n int, idx []uint32, domain int) (bool, error) {
 	for g, key := range keys {
 		code := uint32(key)
 		binary.LittleEndian.PutUint32(other[:], uint32(key>>32))
-		c.log.AddKey(uint64(code>>cg.shift<<cg.spread)<<32|uint64(code), 0, false, held, s.lwords[g*stride:(g+1)*stride], nil)
+		var state []int64
+		if stride > 0 {
+			state = s.lwords[g*stride : (g+1)*stride]
+		}
+		c.log.AddKey(uint64(code>>cg.shift<<cg.spread)<<32|uint64(code), 0, false, held, state, nil)
 	}
 	if c.logged += len(keys); c.logged > cg.held {
 		c.drain()
@@ -1145,7 +1159,11 @@ func (c *codedWorker) resolveGroups(cg *codedGroups, t *codeTable, r int) error 
 		return nil
 	}
 	for g, key := range t.keys {
-		if err := c.resolveGroup(cg, key, t.words[g*stride:(g+1)*stride]); err != nil {
+		var state []int64
+		if stride > 0 {
+			state = t.words[g*stride : (g+1)*stride]
+		}
+		if err := c.resolveGroup(cg, key, state); err != nil {
 			return err
 		}
 	}

@@ -262,11 +262,13 @@ func (a *aggWorker) group(key []byte, h uint64) int {
 		return id
 	}
 	a.groups++
-	a.words = append(mem.Grow(a.w.arena, a.words, a.stride), a.plan.init...)
-	if a.plan.group >= 0 {
-		shared := a.w.x.shared.id(key, h)
-		a.global = append(mem.Grow(a.w.arena, a.global, 1), shared)
-		a.words[id*a.stride+a.plan.group] = int64(shared)
+	if a.stride > 0 {
+		a.words = append(mem.Grow(a.w.arena, a.words, a.stride), a.plan.init...)
+		if a.plan.group >= 0 {
+			shared := a.w.x.shared.id(key, h)
+			a.global = append(mem.Grow(a.w.arena, a.global, 1), shared)
+			a.words[id*a.stride+a.plan.group] = int64(shared)
+		}
 	}
 
 	return id
@@ -919,7 +921,9 @@ func (a *aggWorker) histogram(n int, idx []uint32, domain int) {
 	for code, count := range hist[:domain] {
 		if count != 0 {
 			g := a.group(a.codeKey(code))
-			a.words[g*a.stride+a.plan.rows] += int64(count)
+			if a.plan.rows >= 0 {
+				a.words[g*a.stride+a.plan.rows] += int64(count)
+			}
 		}
 	}
 }
@@ -940,27 +944,32 @@ func (a *aggWorker) byRow(n int, idx []uint32) error {
 		a.runsOfKeys(gid, idx)
 	}
 	groups := len(s.lhash)
-	s.lwords = sized(s.lwords, groups*a.stride)
-	for g := 0; g < groups; g++ {
-		copy(s.lwords[g*a.stride:], a.plan.init)
-	}
-	t := target{words: s.lwords, gid: gid}
-	if a.plan.distinct > 0 {
-		s.lglobal = sized(s.lglobal, groups)
+	if a.stride > 0 {
+		s.lwords = sized(s.lwords, groups*a.stride)
 		for g := 0; g < groups; g++ {
-			shared := a.w.x.shared.id(a.localKey(p, inPlace, g), s.lhash[g])
-			s.lglobal[g] = shared
-			s.lwords[g*a.stride+a.plan.group] = int64(shared)
+			copy(s.lwords[g*a.stride:], a.plan.init)
 		}
-		t.global = s.lglobal
-	}
-	if err := a.feed(&t, n, idx); err != nil {
-		return err
+		t := target{words: s.lwords, gid: gid}
+		if a.plan.distinct > 0 {
+			s.lglobal = sized(s.lglobal, groups)
+			for g := 0; g < groups; g++ {
+				shared := a.w.x.shared.id(a.localKey(p, inPlace, g), s.lhash[g])
+				s.lglobal[g] = shared
+				s.lwords[g*a.stride+a.plan.group] = int64(shared)
+			}
+			t.global = s.lglobal
+		}
+		if err := a.feed(&t, n, idx); err != nil {
+			return err
+		}
 	}
 	// A group takes its key from where the block has it.
 	start := uint32(0)
 	for g := 0; g < groups; g++ {
-		state := s.lwords[g*a.stride : (g+1)*a.stride]
+		var state []int64
+		if a.stride > 0 {
+			state = s.lwords[g*a.stride : (g+1)*a.stride]
+		}
 		switch {
 		case !inPlace:
 			a.stage(s.lhash[g], 0, false, s.lkeys[start:s.lends[g]], state)
@@ -1140,10 +1149,12 @@ func (a *aggWorker) feed(t *target, n int, idx []uint32) error {
 	if n == 0 {
 		return nil
 	}
-	if t.gid == nil {
-		t.words[t.one*a.stride+a.plan.rows] += int64(n)
-	} else {
-		addRows(t.words, a.stride, a.plan.rows, t.gid)
+	if a.plan.rows >= 0 {
+		if t.gid == nil {
+			t.words[t.one*a.stride+a.plan.rows] += int64(n)
+		} else {
+			addRows(t.words, a.stride, a.plan.rows, t.gid)
+		}
 	}
 	if err := a.orderKeys(n, idx); err != nil {
 		return err

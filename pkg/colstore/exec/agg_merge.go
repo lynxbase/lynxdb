@@ -149,18 +149,25 @@ func (x *execution) finishAggregate(ws []*worker) ([]*sink, error) {
 	case !staged && total <= serialGroups:
 		for _, w := range ws {
 			for g := 0; g < w.agg.groups; g++ {
-				state := w.agg.words[g*stride : (g+1)*stride]
+				var state []int64
+				if stride > 0 {
+					state = w.agg.words[g*stride : (g+1)*stride]
+				}
 				id := own.table.IDHashed(w.agg.table.Key(g), w.agg.table.KeyHash(g))
 				if id == own.n {
 					own.n++
-					own.words = append(wordPool.Grow(own.words, stride), state...)
-					if len(plan.states) != 0 {
-						plan.adoptStates(&own.heap, own.words[id*stride:], &stateSource{heap: &w.agg.heap, words: state})
+					if stride > 0 {
+						own.words = append(wordPool.Grow(own.words, stride), state...)
+						if len(plan.states) != 0 {
+							plan.adoptStates(&own.heap, own.words[id*stride:], &stateSource{heap: &w.agg.heap, words: state})
+						}
 					}
 
 					continue
 				}
-				plan.merge(&own.heap, own.words[id*stride:(id+1)*stride], &w.agg.heap, state)
+				if stride > 0 {
+					plan.merge(&own.heap, own.words[id*stride:(id+1)*stride], &w.agg.heap, state)
+				}
 			}
 			if err := own.acct.Set(int64(own.held())); err != nil {
 				return nil, err
@@ -207,8 +214,15 @@ func (x *execution) finishAggregate(ws []*worker) ([]*sink, error) {
 			}
 			if gp.n > 0 {
 				if err := m.emit(x, gp.table, gp.words, &gp.heap, gp.n, floats, distinct); err != nil {
+					if cold {
+						gp.release()
+					}
+
 					return err
 				}
+			}
+			if cold {
+				gp.release()
 			}
 
 			return x.budget.Err()
@@ -288,7 +302,12 @@ func (m *merger) emit(x *execution, table *vec.ByteTable, words []int64, h *stat
 		out = m.post.run(x.q, out, n)
 	}
 
-	return m.sink.add(out)
+	err := m.sink.add(out)
+	for i := range m.batch[:keys] {
+		m.batch[i].keys = nil
+	}
+
+	return err
 }
 
 // distinctRecord is the size of a record of a log of distinct values: one

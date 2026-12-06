@@ -155,7 +155,11 @@ func (gp *groupPartition) merge(plan *aggPlan, chunk []byte, a *mem.Arena, l *lo
 			l.hashes[n], l.bounds[2*n], l.bounds[2*n+1] = h, uint32(start), uint32(end-fixed)
 		}
 		ids := l.ids[:n]
-		gp.table.IDs(ids, l.hashes[:n], &vec.Keys{Data: chunk, Offsets: l.bounds, Rows: evenRows[:n]}, gp.words, stride)
+		var warm []int64
+		if stride > 0 {
+			warm = gp.words
+		}
+		gp.table.IDs(ids, l.hashes[:n], &vec.Keys{Data: chunk, Offsets: l.bounds, Rows: evenRows[:n]}, warm, stride)
 		for j, id := range ids {
 			gp.fold(plan, int(id), chunk[l.bounds[2*j+1]:])
 		}
@@ -185,14 +189,19 @@ func (gp *groupPartition) merge(plan *aggPlan, chunk []byte, a *mem.Arena, l *lo
 func (gp *groupPartition) fold(plan *aggPlan, g int, state []byte) {
 	stride := len(plan.words)
 	if g != gp.n {
-		plan.mergeRecord(gp.words[g*stride:(g+1)*stride], state)
-		if len(plan.states) != 0 {
-			plan.mergeStates(&gp.heap, gp.words[g*stride:(g+1)*stride], &stateSource{tail: state[8*stride:]})
+		if stride > 0 {
+			plan.mergeRecord(gp.words[g*stride:(g+1)*stride], state)
+			if len(plan.states) != 0 {
+				plan.mergeStates(&gp.heap, gp.words[g*stride:(g+1)*stride], &stateSource{tail: state[8*stride:]})
+			}
 		}
 
 		return
 	}
 	gp.n++
+	if stride == 0 {
+		return
+	}
 	gp.words = wordPool.Grow(gp.words, stride)
 	for i := 0; i < stride; i++ {
 		gp.words = append(gp.words, int64(binary.LittleEndian.Uint64(state[8*i:])))
