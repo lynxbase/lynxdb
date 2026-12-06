@@ -265,4 +265,37 @@ func TestRowExprMemoization(t *testing.T) {
 	if got := unnamedCalls.Load(); got != 2 {
 		t.Fatalf("unnamed func called %d times, want 2", got)
 	}
+
+	// Distinct OpInSet nodes over the same column must not be deduplicated.
+	setA := exec.NewValueSet(nil, "")
+	defer setA.Release()
+	if err := setA.AddBytes([]byte("alpha")); err != nil {
+		t.Fatal(err)
+	}
+	if err := setA.Freeze(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	setB := exec.NewValueSet(nil, "")
+	defer setB.Release()
+	if err := setB.AddBytes([]byte("beta")); err != nil {
+		t.Fatal(err)
+	}
+	if err := setB.Freeze(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	inA := exec.InSet(exec.Col("s", exec.KindAny), setA)
+	inB := exec.InSet(exec.Col("s", exec.KindAny), setB)
+	notInB := exec.NotInSet(exec.Col("s", exec.KindAny), setB)
+	rxIn := exec.NewRowExpr(exec.And(inA, notInB))
+	rxBoth := exec.NewRowExpr(exec.And(inA, inB))
+	rowAlpha := mapRow{"s": {Kind: vec.KindString, Bytes: []byte("alpha")}}
+	rowBeta := mapRow{"s": {Kind: vec.KindString, Bytes: []byte("beta")}}
+	if !rxIn.True(rowAlpha) || rxIn.True(rowBeta) {
+		t.Fatalf("InSet(A) AND NotInSet(B): alpha=%v beta=%v, want true false", rxIn.True(rowAlpha), rxIn.True(rowBeta))
+	}
+	if rxBoth.True(rowAlpha) || rxBoth.True(rowBeta) {
+		t.Fatalf("InSet(A) AND InSet(B): alpha=%v beta=%v, want false false", rxBoth.True(rowAlpha), rxBoth.True(rowBeta))
+	}
 }

@@ -340,6 +340,7 @@ type dedupScan struct {
 	mu       sync.Mutex
 	arena    *mem.Arena
 	table    *vec.ByteTable
+	acct     mem.Account
 	heap     []dedupRow
 	keyU     []int64
 	keyLoc   []int64
@@ -347,12 +348,13 @@ type dedupScan struct {
 	keySlots [][]dedupKeySlot
 }
 
-func newDedupScan(plan *dedupPlan) *dedupScan {
-	a := mem.NewArena()
+func newDedupScan(plan *dedupPlan, budget *mem.Budget, op string) *dedupScan {
+	a := mem.NewArenaWithBudget(budget, op)
 	d := &dedupScan{
 		plan:  plan,
 		arena: a,
 		table: vec.NewByteTable(a),
+		acct:  mem.NewAccount(budget, op),
 		heap:  make([]dedupRow, 0, min(plan.limit, 1024)),
 	}
 	if plan.latest {
@@ -366,13 +368,11 @@ func newDedupScan(plan *dedupPlan) *dedupScan {
 func (d *dedupScan) release() {
 	d.table.Release()
 	d.arena.Free()
+	d.acct.ReleaseAll()
 }
 
-func (d *dedupScan) held() int {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-
-	n := d.arena.Size() + d.table.Retained() +
+func (d *dedupScan) heldNonArenaLocked() int {
+	n := d.table.Retained() +
 		int(unsafe.Sizeof(dedupRow{}))*cap(d.heap) +
 		8*cap(d.keyU) + 8*cap(d.keyLoc) + 4*cap(d.keyPos) +
 		int(unsafe.Sizeof([]dedupKeySlot(nil)))*cap(d.keySlots)
@@ -381,6 +381,13 @@ func (d *dedupScan) held() int {
 	}
 
 	return n
+}
+
+func (d *dedupScan) held() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	return d.arena.Size() + d.heldNonArenaLocked()
 }
 
 func (d *dedupScan) kept() int {
@@ -660,9 +667,9 @@ func probeSinkDown(h []dedupProbeItem, i int) {
 	}
 }
 
-func (d *dedupScan) offerCands(s *dedupWorkerScratch) {
+func (d *dedupScan) offerCands(s *dedupWorkerScratch) error {
 	if len(s.cands) == 0 {
-		return
+		return nil
 	}
 	d.mu.Lock()
 	for _, c := range s.cands {
@@ -673,7 +680,10 @@ func (d *dedupScan) offerCands(s *dedupWorkerScratch) {
 		d.offerLocked(key, c.hash, c.nullKey, c.u, c.loc)
 	}
 	d.publishBoundLocked()
+	err := d.acct.Set(int64(d.heldNonArenaLocked()))
 	d.mu.Unlock()
+
+	return err
 }
 
 // selectBestRows fills s.probeHeap with the k rows in rows (or 0..count-1 when
@@ -746,7 +756,9 @@ func (x *execution) trySingleKeyConst(w *worker, tc *vec.Column, count int, rows
 		for _, it := range s.probeHeap {
 			s.cands = append(s.cands, dedupCand{u: it.u, loc: w.place | int64(it.r), nullKey: true})
 		}
-		d.offerCands(s)
+		if err := d.offerCands(s); err != nil {
+			return true, err
+		}
 
 		return true, nil
 	}
@@ -772,7 +784,9 @@ func (x *execution) trySingleKeyConst(w *worker, tc *vec.Column, count int, rows
 	for _, it := range s.probeHeap {
 		s.cands = append(s.cands, dedupCand{u: it.u, loc: w.place | int64(it.r), hash: h, off: 0, end: end})
 	}
-	d.offerCands(s)
+	if err := d.offerCands(s); err != nil {
+		return true, err
+	}
 
 	return true, nil
 }
@@ -962,7 +976,11 @@ func (x *execution) dedupBlock(w *worker, count int, idx []uint32) error {
 		if len(d.heap) == d.plan.limit {
 			boundU = d.heap[0].u
 		}
+		probeErr := d.acct.Set(int64(d.heldNonArenaLocked()))
 		d.mu.Unlock()
+		if probeErr != nil {
+			return probeErr
+		}
 		if settled {
 			return nil
 		}
@@ -1004,9 +1022,8 @@ func (x *execution) dedupBlock(w *worker, count int, idx []uint32) error {
 		if err := x.stageSparseRows(w, tc, rows); err != nil {
 			return err
 		}
-		d.offerCands(s)
 
-		return nil
+		return d.offerCands(s)
 	}
 
 	w.b.Ahead(w.wants[w.filtered:])
@@ -1081,9 +1098,7 @@ func (x *execution) dedupBlock(w *worker, count int, idx []uint32) error {
 					end:  end,
 				})
 			}
-			d.offerCands(s)
-
-			return nil
+			return d.offerCands(s)
 		}
 	}
 
@@ -1131,9 +1146,7 @@ func (x *execution) dedupBlock(w *worker, count int, idx []uint32) error {
 			end:  end,
 		})
 	}
-	d.offerCands(s)
-
-	return nil
+	return d.offerCands(s)
 }
 
 // finishDedup materializes the winning rows of x.dedup in final output order.

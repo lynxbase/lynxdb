@@ -7,6 +7,7 @@
 package irplan
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math"
@@ -20,6 +21,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
 	"github.com/lynxbase/lynxdb/pkg/colstore/tokenfilter"
 	"github.com/lynxbase/lynxdb/pkg/ir"
+	"github.com/lynxbase/lynxdb/pkg/mem"
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
 
@@ -32,6 +34,11 @@ type Options struct {
 	// Now is the time that relative times count from; the zero time means
 	// the time of the call.
 	Now time.Time
+	// Ctx is checked while building large literal sets.
+	Ctx context.Context
+	// Account receives charges for sets held by the compiled plan (such as
+	// literal IN maps); the caller releases it when the query ends.
+	Account *mem.Account
 }
 
 func unsupported(format string, args ...any) error {
@@ -40,7 +47,13 @@ func unsupported(format string, args ...any) error {
 
 // newTranslator returns a translator of the operators of one plan.
 func newTranslator(opts Options) *translator {
-	t := &translator{now: opts.Now, env: map[string]*exec.Expr{}, params: map[*ir.LambdaParam]string{}}
+	t := &translator{
+		now:    opts.Now,
+		ctx:    opts.Ctx,
+		acct:   opts.Account,
+		env:    map[string]*exec.Expr{},
+		params: map[*ir.LambdaParam]string{},
+	}
 	if t.now.IsZero() {
 		t.now = time.Now()
 	}
@@ -128,7 +141,9 @@ func Rows(scan *ir.Scan, opts Options) (exec.Node, error) {
 // translator builds a plan from the operators of a query from its scan
 // upwards.
 type translator struct {
-	now time.Time
+	now  time.Time
+	ctx  context.Context
+	acct *mem.Account
 	// rows is set for an expression computed one row at a time, in the
 	// order the rows come, which a function that gives another value each
 	// time it is called needs.
@@ -219,7 +234,7 @@ func (t *translator) node(n ir.Node) error {
 			if err != nil {
 				return err
 			}
-			t.filter = append(t.filter, present(e))
+			t.addPresent(e)
 			t.dedup = append(t.dedup, exec.Named{Name: fmt.Sprintf("\x00key%d", len(t.dedup)), Expr: e})
 		}
 	case *ir.Sort:
@@ -295,7 +310,7 @@ func (t *translator) aboveSort(n ir.Node) error {
 				return err
 			}
 			if !keepNull {
-				t.filter = append(t.filter, present(keys[i]))
+				t.addPresent(keys[i])
 			}
 		}
 		t.sort.Dedup = &exec.Dedup{Keys: keys, Count: int(min(n.Count, math.MaxInt)), KeepNull: keepNull}
@@ -409,6 +424,19 @@ func (t *translator) total(n *ir.Window) error {
 	t.totals = true
 
 	return nil
+}
+
+// addPresent appends a filter requiring e to be non-null and present, omitting
+// tautological non-null literals and collapsing null literals to false.
+func (t *translator) addPresent(e *exec.Expr) {
+	if e.Op == exec.OpLiteral {
+		if e.Value.IsNull() {
+			t.filter = append(t.filter, exec.Bool(false))
+		}
+
+		return
+	}
+	t.filter = append(t.filter, present(e))
 }
 
 // present is true for the rows in which e has a value that is not null.
@@ -674,7 +702,7 @@ func (t *translator) aggregate(n *ir.Aggregate) error {
 			return err
 		}
 		if n.DropNullGroups {
-			t.filter = append(t.filter, present(e))
+			t.addPresent(e)
 		}
 		agg.Keys = append(agg.Keys, exec.Named{Name: g.Name, Expr: e})
 		add(g.Name)
@@ -1121,7 +1149,7 @@ func (t *translator) operations(e ir.Expr) (*exec.Expr, error) {
 		}
 
 		return t.native(newFunc, "cast to "+e.To.String(), []ir.Expr{e.X}, true)
-	case *ir.InList, *ir.Search:
+	case *ir.InList, *ir.InSet, *ir.Search:
 		return t.pred(e, false, false)
 	case *ir.Call:
 		return t.call(e)
@@ -1346,14 +1374,16 @@ func pattern(c *ir.Call) (tokenfilter.Pattern, error) {
 
 		return p, nil
 	}
-	// like: any case unless its third argument is true.
-	exact := false
+	// like: case-sensitive unless its third argument is false.
+	exact := true
 	if len(c.Args) == 3 {
 		lit, isLit := c.Args[2].(*ir.Literal)
 		if !isLit {
 			return tokenfilter.Pattern{}, refused
 		}
-		exact, _ = lit.V.(bool)
+		if b, ok := lit.V.(bool); ok {
+			exact = b
+		}
 	}
 	if inner, ok := likeSubstring(term); ok {
 		p := tokenfilter.Substring(inner)
@@ -1579,9 +1609,10 @@ func join(op exec.Op, a, b *exec.Expr) *exec.Expr {
 	return out
 }
 
-// pred translates a condition; not asks for the rows where it is false, and
+// pred translates a condition; not asks for the rows where it is false.
 // twoValued is set in a scan filter context where null and false both reject a
-// row.
+// row, allowing string IN filters to split onto OpIn/OpInSet plus numeric side
+// checks.
 func (t *translator) pred(e ir.Expr, not, twoValued bool) (*exec.Expr, error) {
 	switch e := e.(type) {
 	case *ir.Unary:
@@ -1633,6 +1664,8 @@ func (t *translator) pred(e ir.Expr, not, twoValued bool) (*exec.Expr, error) {
 		}
 
 		return exec.Or(any...), nil
+	case *ir.InSet:
+		return t.inSet(e.X, e.Set, e.Not != not, twoValued)
 	case *ir.Search:
 		p, err := t.search(e)
 		if err != nil || !not {

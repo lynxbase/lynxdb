@@ -93,6 +93,7 @@ type scratch struct {
 	// anyRows holds the rows of the values of a column with gaps.
 	anyCol  vec.Column
 	anyCode vec.Column
+	hexCol  part.Hex16Column
 	idx2    []uint32
 	anyMay  vec.Bitmap
 	anyRows []uint32
@@ -232,11 +233,12 @@ func newWorker(x *execution) *worker {
 	}
 	s.row.topIdx = s.row.topIdx[:0]
 	s.row.topMask = s.row.topMask[:0]
-	w := &worker{scratch: s, q: q, x: x, arena: mem.NewArena()}
+	w := &worker{scratch: s, q: q, x: x, arena: mem.NewArenaWithBudget(x.budget, x.op)}
 	if s.anyString == nil {
 		s.anyString = func(v []byte) { s.anyHit = s.anyHit || s.anyPat.Match(v) }
 	}
 	w.sink.init(q)
+	w.sink.initBudget(x.budget, x.op)
 	if x.first != nil {
 		w.sink.first, w.sink.top.bound = x.first, &x.first.bound
 	}
@@ -257,6 +259,8 @@ func (w *worker) release() {
 		w.agg.table.Release()
 	}
 	w.agg.coded.release()
+	w.agg.acct.ReleaseAll()
+	w.sink.acct.ReleaseAll()
 	w.arena.Free()
 	clear(w.refs)
 	for i := range w.views {
@@ -343,7 +347,7 @@ func (w *worker) held() int {
 
 	n += 4*cap(w.cands) + 4*cap(w.other) + w.candText.Retained() + 4*used(w.dictRemap) + 4*used(w.dictHT)
 
-	return n + used(w.table) + 4*used(w.idx) + w.anyCol.Retained() + w.anyCode.Retained() + 4*cap(w.idx2) + 8*cap(w.anyMay) + 4*cap(w.anyRows) + w.scratch.agg.held() + w.row.held() + w.dedup.held()
+	return n + used(w.table) + 4*used(w.idx) + w.anyCol.Retained() + w.anyCode.Retained() + w.hexCol.Retained() + 4*cap(w.idx2) + 8*cap(w.anyMay) + 4*cap(w.anyRows) + w.scratch.agg.held() + w.row.held() + w.dedup.held()
 }
 
 // open points the worker at a block.

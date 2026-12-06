@@ -270,6 +270,18 @@ func TestExtractDictAndFlatParity(t *testing.T) {
 		}
 		check(t, snap, rows, plan, true, 2)
 	})
+
+	t.Run("const_extract_group_key", func(t *testing.T) {
+		plan := &exec.Aggregate{
+			Input: &exec.Scan{},
+			Keys: []exec.Named{
+				{Name: "m", Expr: exec.Extract(exec.Str("GET /items"), routeSpec, 1, false)},
+				{Name: "miss", Expr: exec.Extract(exec.Str("nomatch"), routeSpec, 1, true)},
+			},
+			Aggs: []exec.Agg{{Name: "n", Func: exec.Count}},
+		}
+		check(t, snap, rows, plan, false, 2)
+	})
 }
 
 func TestRowExprExtractSinglePass(t *testing.T) {

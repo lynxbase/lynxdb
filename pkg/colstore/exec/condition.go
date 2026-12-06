@@ -10,12 +10,15 @@ import (
 // condition returns bytes that two filters share only when they pass the
 // same rows, or false for a filter with a function, which has no name.
 func condition(dst []byte, e *Expr) ([]byte, bool) {
-	if e.Op == OpFunc {
+	if e.Op == OpFunc || e.Op == OpInSet {
 		return dst, false
 	}
 	dst = append(dst, byte(e.Op), byte(e.Kind), byte(e.Value.Kind), 0)
 	if e.Value.Bool {
 		dst[len(dst)-1] = 1
+	}
+	if e.Not {
+		dst[len(dst)-1] |= 2
 	}
 	dst = binary.LittleEndian.AppendUint64(dst, uint64(e.Value.Int))
 	dst = binary.LittleEndian.AppendUint64(dst, math.Float64bits(e.Value.Float))

@@ -7,14 +7,17 @@
 package physical
 
 import (
+	"context"
 	"fmt"
 	"slices"
 	"strconv"
 	"time"
 
+	"github.com/lynxbase/lynxdb/pkg/colstore/exec/irplan"
 	"github.com/lynxbase/lynxdb/pkg/engine/pipeline"
 	"github.com/lynxbase/lynxdb/pkg/event"
 	"github.com/lynxbase/lynxdb/pkg/ir"
+	"github.com/lynxbase/lynxdb/pkg/mem"
 )
 
 // Options configures Build.
@@ -27,6 +30,10 @@ type Options struct {
 	BatchSize int
 	// Now is the query's reference time; zero means the time of Build.
 	Now time.Time
+	// Ctx is checked while compiling large literal sets.
+	Ctx context.Context
+	// Account receives charges for sets held by compiled row expressions.
+	Account *mem.Account
 }
 
 // UnsupportedError reports an IR construct this engine cannot execute.
@@ -70,12 +77,12 @@ func (b *builder) temp() string {
 
 // compile prepares a value expression for the rows.
 func (b *builder) compile(e ir.Expr) (*pipeline.Expr, error) {
-	return pipeline.NewExpr(e, b.opts.Now)
+	return pipeline.NewExprWithOptions(e, irplan.Options{Now: b.opts.Now, Ctx: b.opts.Ctx, Account: b.opts.Account})
 }
 
 // cond prepares a condition for the rows.
 func (b *builder) cond(e ir.Expr) (*pipeline.Expr, error) {
-	return pipeline.NewCond(e, b.opts.Now)
+	return pipeline.NewCondWithOptions(e, irplan.Options{Now: b.opts.Now, Ctx: b.opts.Ctx, Account: b.opts.Account})
 }
 
 func (b *builder) input(n ir.Node) (pipeline.Iterator, error) {

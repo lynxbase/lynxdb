@@ -5,6 +5,7 @@ import (
 	"math"
 	"slices"
 
+	"github.com/lynxbase/lynxdb/pkg/mem"
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
 
@@ -23,7 +24,7 @@ type chartSeriesEntry struct {
 type seriesRank struct {
 	id         int32
 	labelBytes []byte
-	ints       int64
+	ints       vec.Int128
 	floats     float64
 	hasFloat   bool
 	hasVal     bool
@@ -32,7 +33,7 @@ type seriesRank struct {
 func (r *seriesRank) add(v Value) {
 	switch v.Kind {
 	case vec.KindInt:
-		r.ints += v.Int
+		r.ints.AddInt64(v.Int)
 		r.hasVal = true
 	case vec.KindFloat:
 		r.floats += v.Float
@@ -49,11 +50,13 @@ func (r *seriesRank) value() Value {
 	if !r.hasVal {
 		return Value{}
 	}
-	if r.hasFloat {
-		return Value{Kind: vec.KindFloat, Float: float64(r.ints) + r.floats}
+	if !r.hasFloat {
+		if n, ok := r.ints.Int64(); ok {
+			return Value{Kind: vec.KindInt, Int: n}
+		}
 	}
 
-	return Value{Kind: vec.KindInt, Int: r.ints}
+	return Value{Kind: vec.KindFloat, Float: r.ints.Float64() + r.floats}
 }
 
 // chartSerialGroups, chartSerialStateGroups, and chartStagedBytes bound direct
@@ -182,15 +185,20 @@ func (x *execution) finishChart(ws []*worker, floats []bool, staged bool, total 
 				plan.adoptStates(&labeled.heap, labeled.words[id*stride:], &stateSource{heap: fromHeap, words: state})
 			}
 			groupSeries = append(groupSeries, entry.id)
+			if labeled.n&4095 == 0 {
+				if err := labeled.acct.Set(int64(labeled.held())); err != nil {
+					return err
+				}
+			}
 
-			return nil
+			return x.budget.Err()
 		}
 		if plan.distinct > 0 {
 			collided = true
 		}
 		plan.merge(&labeled.heap, labeled.words[id*stride:(id+1)*stride], fromHeap, state)
 
-		return nil
+		return x.budget.Err()
 	}
 
 	absorbRecord := func(rawKey []byte, rawHash uint64, rec []byte) error {
@@ -218,15 +226,20 @@ func (x *execution) finishChart(ws []*worker, floats []bool, staged bool, total 
 				plan.adoptStates(&labeled.heap, labeled.words[id*stride:], &stateSource{tail: rec[8*stride:]})
 			}
 			groupSeries = append(groupSeries, entry.id)
+			if labeled.n&4095 == 0 {
+				if err := labeled.acct.Set(int64(labeled.held())); err != nil {
+					return err
+				}
+			}
 
-			return nil
+			return x.budget.Err()
 		}
 		plan.mergeRecord(labeled.words[id*stride:(id+1)*stride], rec)
 		if len(plan.states) != 0 {
 			plan.mergeStates(&labeled.heap, labeled.words[id*stride:(id+1)*stride], &stateSource{tail: rec[8*stride:]})
 		}
 
-		return nil
+		return x.budget.Err()
 	}
 
 	stagedBytes := 0
@@ -296,27 +309,45 @@ func (x *execution) finishChart(ws []*worker, floats []bool, staged bool, total 
 			}
 		}
 	default:
-		if err := forEach(len(ws), slots, func(_, i int) { ws[i].agg.spill() }); err != nil {
+		if err := forEachChecked(x.ctx, x.budget, len(ws), slots, func(_, i int) error {
+			ws[i].agg.spill()
+
+			return x.budget.Err()
+		}); err != nil {
 			return nil, err
 		}
 		nParts := 1 << x.partBits
 		localParts := make([]groupPartition, nParts)
+		for i := range localParts {
+			localParts[i].acct = mem.NewAccount(x.budget, x.op)
+		}
 		defer func() {
 			for i := range localParts {
 				localParts[i].release()
 			}
 		}()
-		err := forEach(nParts, slots, func(slot, p int) {
+		err := forEachChecked(x.ctx, x.budget, nParts, slots, func(slot, p int) error {
 			m := x.merger(slot)
 			gp, cold := &localParts[p], false
 			if x.parts != nil && x.parts[p].table != nil {
 				gp, cold = &x.parts[p], true
 			}
+			var mergeErr error
 			for _, w := range ws {
 				if w.agg.staged != nil {
-					w.agg.staged.Chunks(p, func(chunk []byte) { gp.merge(plan, chunk, m.arena, &m.lookup, cold) })
+					w.agg.staged.Chunks(p, func(chunk []byte) {
+						if mergeErr != nil {
+							return
+						}
+						mergeErr = gp.merge(plan, chunk, m.arena, &m.lookup, cold, x.budget)
+					})
+					if mergeErr != nil {
+						return mergeErr
+					}
 				}
 			}
+
+			return x.budget.Err()
 		})
 		if err != nil {
 			return nil, err
@@ -333,8 +364,10 @@ func (x *execution) finishChart(ws []*worker, floats []bool, staged bool, total 
 				}
 			}
 			localParts[p].release()
-			localParts[p].table = nil
 		}
+	}
+	if err := labeled.acct.Set(int64(labeled.held())); err != nil {
+		return nil, err
 	}
 
 	if labeled.n == 0 {
@@ -368,7 +401,9 @@ func (x *execution) finishChart(ws []*worker, floats []bool, staged bool, total 
 
 	if !folding {
 		finalFloats := chartFloats(plan, labeled.words, labeled.n, floats)
-		m0.emit(x, labeled.table, labeled.words, &labeled.heap, labeled.n, finalFloats, labeledDistinct)
+		if err := m0.emit(x, labeled.table, labeled.words, &labeled.heap, labeled.n, finalFloats, labeledDistinct); err != nil {
+			return nil, err
+		}
 
 		return []*sink{&m0.sink}, nil
 	}
@@ -384,7 +419,7 @@ func (x *execution) finishChart(ws []*worker, floats []bool, staged bool, total 
 		}
 		for g := 0; g < labeled.n; g++ {
 			r := &ranks[groupSeries[g]]
-			r.ints += labeled.words[g*stride+idx]
+			r.ints.AddInt64(labeled.words[g*stride+idx])
 			r.hasVal = true
 		}
 	} else {
@@ -421,6 +456,7 @@ func (x *execution) finishChart(ws []*worker, floats []bool, staged bool, total 
 
 	var final groupPartition
 	final.table = vec.NewByteTable(m0.arena)
+	final.acct = mem.NewAccount(x.budget, x.op)
 	defer final.release()
 
 	var labeledToFinal []int32
@@ -495,7 +531,9 @@ func (x *execution) finishChart(ws []*worker, floats []bool, staged bool, total 
 	}
 
 	finalFloats := chartFloats(plan, final.words, final.n, floats)
-	m0.emit(x, final.table, final.words, &labeled.heap, final.n, finalFloats, finalDistinct)
+	if err := m0.emit(x, final.table, final.words, &labeled.heap, final.n, finalFloats, finalDistinct); err != nil {
+		return nil, err
+	}
 
 	return []*sink{&m0.sink}, nil
 }
@@ -545,7 +583,7 @@ func (x *execution) countDistinctRemapped(ws []*worker, remap []int32, outGroups
 		return out, nil
 	}
 	nParts := 1 << partitionBits
-	err := forEach(plan.distinct, len(x.mergers), func(slot, d int) {
+	err := forEachChecked(x.ctx, x.budget, plan.distinct, len(x.mergers), func(slot, d int) error {
 		m := x.merger(slot)
 		if m.set == nil {
 			m.set = vec.NewHashSet128()
@@ -554,13 +592,17 @@ func (x *execution) countDistinctRemapped(ws []*worker, remap []int32, outGroups
 		}
 		set := m.set
 		counts := out[d]
+		var loopErr error
 		for _, w := range ws {
 			if d >= len(w.agg.dlogs) || w.agg.dlogs[d] == nil {
 				continue
 			}
 			log := w.agg.dlogs[d]
-			for p := 0; p < nParts; p++ {
+			for p := 0; p < nParts && loopErr == nil; p++ {
 				log.Chunks(p, func(chunk []byte) {
+					if loopErr != nil {
+						return
+					}
 					for at := 0; at < len(chunk); at += distinctRecord {
 						oldGroup := binary.LittleEndian.Uint32(chunk[at+17:])
 						if int(oldGroup) >= len(active) {
@@ -578,9 +620,21 @@ func (x *execution) countDistinctRemapped(ws []*worker, remap []int32, outGroups
 							counts[ng]++
 						}
 					}
+					if x.budget != nil {
+						if r := int64(set.Retained()); r != m.setAcct.Held() {
+							if err := m.setAcct.SetNow(r); err != nil {
+								loopErr = err
+
+								return
+							}
+						}
+						loopErr = x.budget.Err()
+					}
 				})
 			}
 		}
+
+		return loopErr
 	})
 	if err != nil {
 		return nil, err

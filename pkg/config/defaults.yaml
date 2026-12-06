@@ -30,6 +30,7 @@
 #   default_result_limit: 1000       # Default result row limit
 #   max_result_limit: 50000          # Maximum allowed result row limit
 #   max_query_length: 1048576        # Max query text length, bytes (1 MiB)
+#   max_memory: 32gb                 # Max memory one query may hold (0 = unlimited)
 
 # Ingestion configuration.
 # ingest:
@@ -41,7 +42,7 @@
 #     advertised_version: 8.15.0     # Version shown to Filebeat/Fluent Bit/Vector
 #     cluster_name: lynxdb           # Cluster name in Elasticsearch handshake
 #   otlp:
-#     http_listen: localhost:4318    # Canonical OTLP/HTTP listen address (empty = disabled)
+#     http_listen:                   # OTLP/HTTP listen address (empty = disabled)
 #     grpc_listen:                   # OTLP/gRPC listen address (empty = disabled)
 #     grpc_max_recv_bytes: 16mb      # OTLP/gRPC max receive message size
 #   splunk_hec:

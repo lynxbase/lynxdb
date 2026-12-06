@@ -278,3 +278,38 @@ func StringInFilter(col, strIn *Expr, nums *NumberSet) *Expr {
 		return Or(branches...)
 	}
 }
+
+// StringNotInFilter returns a two-valued scan filter testing whether col fails
+// to match a string-only set without nulls or other kinds: strNotIn on string
+// columns, plus NotInNum on integer/float columns when every string in the set
+// parsed as a number (!hasNonNumeric). When any string in the set did not
+// parse as a number, numeric values compare with it as unknown and never pass
+// NOT IN in a two-valued filter.
+func StringNotInFilter(col, strNotIn *Expr, nums *NumberSet, hasNonNumeric bool) *Expr {
+	allowStr := col.Kind == KindAny || col.Kind == vec.KindString
+	if hasNonNumeric {
+		if !allowStr || strNotIn == nil {
+			return Bool(false)
+		}
+
+		return strNotIn
+	}
+	var branches []*Expr
+	if allowStr && strNotIn != nil {
+		branches = append(branches, strNotIn)
+	}
+	if col.Kind == KindAny || col.Kind == vec.KindInt {
+		branches = append(branches, NotInNum(Col(col.Path, vec.KindInt), nums))
+	}
+	if col.Kind == KindAny || col.Kind == vec.KindFloat {
+		branches = append(branches, NotInNum(Col(col.Path, vec.KindFloat), nums))
+	}
+	switch len(branches) {
+	case 0:
+		return Bool(false)
+	case 1:
+		return branches[0]
+	default:
+		return Or(branches...)
+	}
+}

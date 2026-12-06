@@ -369,6 +369,10 @@ func (v *validator) expr(n Node, e Expr, in Schema, inLambdaArg bool, scope []*L
 				v.fail(n, "IN subquery returns %d columns for %d values", len(s.Columns), len(x.Args))
 			}
 		}
+	case *InSet:
+		if x.Set == nil {
+			v.fail(n, "InSet without a set")
+		}
 	case *Search:
 		if x.Pattern == "" {
 			v.fail(n, "empty search pattern")

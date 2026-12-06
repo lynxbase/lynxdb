@@ -92,9 +92,14 @@ const (
 	// OpIn is true where its argument is a string of Set, and gives no
 	// value where it holds no string.
 	OpIn
-	// OpInNum is true where its argument is an integer or float of Nums,
-	// and gives no value where it holds no number.
+	// OpInNum is true where its argument is an integer or float of Nums
+	// (or not in Nums when Not is set), and gives no value where it holds
+	// no finite number.
 	OpInNum
+	// OpInSet is true where its argument is a string of ValueSet (or not
+	// in ValueSet when Not is set), and gives no value where it holds no
+	// string.
+	OpInSet
 	// OpAtLeast is true where at least Value.Int of its arguments are. It
 	// is a filter, two-valued as And and Or are there.
 	OpAtLeast
@@ -140,6 +145,10 @@ type Expr struct {
 	// Nums holds the numbers of an OpInNum node; nothing writes to it once
 	// the node is made.
 	Nums *NumberSet
+	// ValueSet holds the immutable set of an OpInSet node.
+	ValueSet *ValueSet
+	// Not negates membership in OpInNum and OpInSet (for non-null values).
+	Not bool
 	// Regex, Group, and EmptyOnMiss configure an OpExtract node.
 	Regex       *RegexSpec
 	Group       int
@@ -165,27 +174,62 @@ func InNum(x *Expr, set *NumberSet) *Expr {
 	return &Expr{Op: OpInNum, Nums: set, Args: []*Expr{x}}
 }
 
+// NotInNum tests whether x is a finite number not in set, which it keeps.
+func NotInNum(x *Expr, set *NumberSet) *Expr {
+	return &Expr{Op: OpInNum, Nums: set, Not: true, Args: []*Expr{x}}
+}
+
+// InSet tests whether x is one of the strings of set, which it keeps.
+func InSet(x *Expr, set *ValueSet) *Expr {
+	return &Expr{Op: OpInSet, ValueSet: set, Args: []*Expr{x}}
+}
+
+// NotInSet tests whether x is a string not in set, which it keeps.
+func NotInSet(x *Expr, set *ValueSet) *Expr {
+	return &Expr{Op: OpInSet, ValueSet: set, Not: true, Args: []*Expr{x}}
+}
+
 // inNumCall returns the OpInNum e as the function it is where it gives a value
-// rather than filters: true where its argument is a number of its set, and no
-// value where it holds no number.
+// rather than filters: true where its argument matches its numeric set, and no
+// value where it holds no finite number.
 func inNumCall(e *Expr) *Expr {
-	nums := e.Nums
+	nums, neg := e.Nums, e.Not
 
 	c := Call(func() Func {
 		return func(args []Value, buf []byte) (Value, []byte) {
 			v := args[0]
 			switch v.Kind {
 			case vec.KindInt:
-				return boolValue(nums.HasInt(v.Int)), buf
+				return boolValue(nums.HasInt(v.Int) != neg), buf
 			case vec.KindFloat:
 				if v.Float != v.Float {
 					return Value{Kind: vec.KindNull}, buf
 				}
 
-				return boolValue(nums.HasFloat(v.Float)), buf
+				return boolValue(nums.HasFloat(v.Float) != neg), buf
 			}
 
 			return Value{Kind: vec.KindNull}, buf
+		}
+	}, e.Args...)
+	c.Strict = true
+
+	return c
+}
+
+// inSetCall returns the OpInSet e as the function it is where it gives a value
+// rather than filters: true where its argument matches its string set, and no
+// value where it holds no string.
+func inSetCall(e *Expr) *Expr {
+	set, neg := e.ValueSet, e.Not
+
+	c := Call(func() Func {
+		return func(args []Value, buf []byte) (Value, []byte) {
+			if args[0].Kind != vec.KindString {
+				return Value{Kind: vec.KindNull}, buf
+			}
+
+			return boolValue(set.ContainsBytes(args[0].Bytes) != neg), buf
 		}
 	}, e.Args...)
 	c.Strict = true

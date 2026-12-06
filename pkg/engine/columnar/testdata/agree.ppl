@@ -290,7 +290,12 @@ source=events s>9
 
 # Text and functions.
 source=events | where like(host, 'web%') | fields k
+source=events | where like(host, 'WEB%') | fields k
+source=events | where like(host, 'WEB%', false) | fields k
+source=events | where like(host, 'WEB%', true) | fields k
+source=events | where ilike(host, 'WEB%') | fields k
 source=events | where host LIKE 'WEB%' | fields k
+source=events | where host ILIKE 'WEB%' | fields k
 source=events | where contains(msg, 'fused') | fields k
 source=events | where regexp_match(msg, '^[dD]isk') | fields k
 source=events | where match(msg, 'fused') | fields k
@@ -405,3 +410,17 @@ source=events | eval hit = query_string(['msg'], 'disk AND (fused OR full)'), ne
 source=events | eval m = match(msg, 'disk fused node', minimum_should_match=2), a2 = match(a, 'x y z', minimum_should_match=2) | fields k, m, a2
 source=events | stats count() as c by level | where query_string(['level'], 'err* OR /inf./')
 source=events | stats count() as c by host | where match(host, 'web 01 db', minimum_should_match=2)
+
+# Constant group-by keys.
+source=events | eval one = 1 | stats count() as c by one, host | sort - c, host | head 3 | fields one, host, c
+source=events | eval one = 1 | stats count() as c by one
+source=events | where n > 999999 | eval one = 1 | stats count() as c by one
+source=events | eval host = 'fixed' | stats count() as c by host, level | sort level
+source=events | eval one = 1, tag = 'k' | stats bucket_nullable=false count() as c, sum(n) as s by one, level, tag | sort level
+source=events | eval one = null | stats bucket_nullable=false count() as c by one, host
+source=events | eval one = 1 | chart count() as c by one, level
+source=events | eval one = 1.0 | chart count() as c by host, one
+source=events | eval one = null | chart usenull=false count() as c by host, one
+source=events | eval one = null | chart usenull=true count() as c by host, one
+source=events | eval one = 1 | stats count() as c by one, level | eventstats sum(c) as total | sort level
+source=events | eval one = 1 | dedup one, host | sort host | fields one, host

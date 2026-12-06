@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/lynxbase/lynxdb/pkg/event"
+	"github.com/lynxbase/lynxdb/pkg/mem"
 )
 
 // FilterIterator keeps the rows that pass a condition.
@@ -156,25 +157,59 @@ func compactBatch(batch *Batch, mask []bool, matchCount int) *Batch {
 }
 
 func CollectAll(ctx context.Context, iter Iterator) (rows []map[string]event.Value, err error) {
+	acct := mem.NewAccount(mem.BudgetFrom(ctx), "query")
+	defer acct.ReleaseAll()
+
+	return CollectAllInto(ctx, iter, &acct)
+}
+
+// CollectAllInto reads every row from iter and charges the collected rows to
+// acct. On error the collected rows are dropped and acct is released.
+func CollectAllInto(ctx context.Context, iter Iterator, acct *mem.Account) (rows []map[string]event.Value, err error) {
+	budget := mem.BudgetFrom(ctx)
 	if err := iter.Init(ctx); err != nil {
-		return nil, err
+		return nil, budget.Check(err)
 	}
 	defer func() {
 		if e := iter.Close(); e != nil {
 			err = errors.Join(err, e)
 		}
+		err = budget.Check(err)
+		if err != nil {
+			rows = nil
+			if acct != nil {
+				acct.ReleaseAll()
+			}
+		}
 	}()
 	for {
+		if err := ctx.Err(); err != nil {
+			return nil, budget.Check(err)
+		}
 		batch, err := iter.Next(ctx)
 		if err != nil {
-			return nil, err
+			return nil, budget.Check(err)
 		}
 		if batch == nil {
 			break
 		}
 		for i := 0; i < batch.Len; i++ {
-			rows = append(rows, batch.Row(i))
+			prevCap := cap(rows)
+			r := batch.Row(i)
+			rows = append(rows, r)
+			if acct != nil {
+				delta := RowBytes(r) + 8*int64(cap(rows)-prevCap)
+				if err := acct.Add(delta); err != nil {
+					return nil, err
+				}
+			}
 		}
 	}
+	if acct != nil {
+		if err := acct.Flush(); err != nil {
+			return nil, err
+		}
+	}
+
 	return rows, nil
 }

@@ -114,7 +114,7 @@ func NewRowExpr(e *Expr) *RowExpr {
 
 		base := len(childIDs)
 		args := make([]*rowNode, len(e.Args))
-		pure := (e.Op != OpFunc || e.Name != "") && e.Op != OpIn && e.Op != OpInNum
+		pure := (e.Op != OpFunc || e.Name != "") && e.Op != OpIn && e.Op != OpInNum && e.Op != OpInSet
 		for i, a := range e.Args {
 			cn, cid, cpure := build(a)
 			args[i] = cn
@@ -297,15 +297,22 @@ func (n *rowNode) value(row Row, gen uint64) Value {
 		arg := n.args[0].value(row, gen)
 		switch arg.Kind {
 		case vec.KindInt:
-			v = boolValue(e.Nums.HasInt(arg.Int))
+			v = boolValue(e.Nums.HasInt(arg.Int) != e.Not)
 		case vec.KindFloat:
 			if arg.Float != arg.Float {
 				v = Value{Kind: vec.KindNull}
 			} else {
-				v = boolValue(e.Nums.HasFloat(arg.Float))
+				v = boolValue(e.Nums.HasFloat(arg.Float) != e.Not)
 			}
 		default:
 			v = Value{Kind: vec.KindNull}
+		}
+	case OpInSet:
+		arg := n.args[0].value(row, gen)
+		if arg.Kind != vec.KindString {
+			v = Value{Kind: vec.KindNull}
+		} else {
+			v = boolValue(e.ValueSet.ContainsBytes(arg.Bytes) != e.Not)
 		}
 	case OpExtract:
 		if n.reMatch != nil {

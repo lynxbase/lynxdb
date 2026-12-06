@@ -63,6 +63,8 @@ func TestPPLQueries(t *testing.T) {
 				Exprs: []exec.Named{named("user", anyOf("user")), named("span", exec.Div(exec.Sub(anyOf("last"), anyOf("first")), exec.Int(1_000_000)))}},
 				By: []exec.Order{desc("span"), asc("user")}, Limit: 5}},
 		{"text in a field", `source=logs | where like(msg, '%LOVE%') | stats count()`,
+			&exec.Aggregate{Input: &exec.Scan{Filter: exec.Match(anyOf("msg"), tokenfilter.Substring("LOVE"))}, Aggs: []exec.Agg{{Name: "count()", Func: exec.Count}}}},
+		{"text in a field, any case", `source=logs | where ilike(msg, '%LOVE%') | stats count()`,
 			&exec.Aggregate{Input: &exec.Scan{Filter: exec.Match(anyOf("msg"), tokenfilter.Substring("LOVE").IgnoreCase())}, Aggs: []exec.Agg{{Name: "count()", Func: exec.Count}}}},
 		{"word anywhere", `source=logs love | stats count() as count`,
 			&exec.Aggregate{Input: &exec.Scan{Filter: any(tokenfilter.Word("love"))}, Aggs: []exec.Agg{count}}},
@@ -78,7 +80,7 @@ func TestPPLQueries(t *testing.T) {
 				By: []exec.Order{desc("at"), asc("id")}, Limit: 20}},
 		{"negations", `source=logs | where not (n > 50 or kind = 'identity') and not like(msg, '%love%') and isnull(tags) and flag != true | stats count() as count`,
 			&exec.Aggregate{Input: &exec.Scan{Filter: exec.And(exec.Le(n, exec.Int(50)), exec.Ne(anyOf("kind"), exec.Str("identity")),
-				exec.Eq(exec.Match(anyOf("msg"), tokenfilter.Substring("love").IgnoreCase()), exec.Bool(false)),
+				exec.Eq(exec.Match(anyOf("msg"), tokenfilter.Substring("love")), exec.Bool(false)),
 				exec.Or(exec.IsNull(anyOf("tags")), exec.IsMissing(anyOf("tags"))), exec.Ne(anyOf("flag"), exec.Bool(true)))}, Aggs: []exec.Agg{count}}},
 		{"functions", `source=logs | eval size = case(n < 10, 'low', n between 10 and 60, 'mid' else 'high'), label = concat(upper(kind), ':', coalesce(coll, '-')) ` +
 			`| stats count() as count, avg(n * 1.5) as mean, stddev_samp(n) as spread by size, label, span(_time, 1h) as hour | where count > 2 ` +

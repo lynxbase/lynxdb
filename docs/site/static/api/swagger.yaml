@@ -1386,7 +1386,7 @@ paths:
   /v1/logs:
     servers:
       - url: http://localhost:4318
-        description: OTLP/HTTP listener (`ingest.otlp.http_listen`)
+        description: OTLP/HTTP listener (`ingest.otlp.http_listen`, off by default)
     post:
       operationId: otlpLogs
       tags: [OTLP]
