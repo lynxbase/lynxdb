@@ -150,7 +150,7 @@ func registerString() {
 	scalar(c, "locate", 2, []Param{p("sub", String), p("s", String), p("start", Int)}, Returns(Int), "1-based position of the first occurrence of sub in s at or after start, or 0.")
 	scalar(c, "ascii", 1, s, Returns(Int), "Code point of the first character of s, 0 for the empty string.")
 	scalar(c, "strcmp", 2, []Param{p("a", String), p("b", String)}, Returns(Int), "-1, 0 or 1 comparing a and b by code points.")
-	errs(scalar(c, "like", 2, []Param{p("s", String), pc("pattern", String), pc("case_sensitive", Bool)}, Returns(Bool), "TRUE when s matches the SQL LIKE pattern (% any run, _ one character, \\ escapes); case-insensitive unless case_sensitive is TRUE."), errPlanTime)
+	errs(scalar(c, "like", 2, []Param{p("s", String), pc("pattern", String), pc("case_sensitive", Bool)}, Returns(Bool), "TRUE when s matches the SQL LIKE pattern (% any run, _ one character, \\ escapes); case-sensitive unless case_sensitive is FALSE."), errPlanTime)
 	errs(scalar(c, "regexp_match", 2, []Param{p("s", String), pc("pattern", String)}, Returns(Bool), "TRUE when the RE2 pattern matches anywhere in s."), errPlanTime)
 	errs(scalar(c, "regexp_replace", 3, []Param{p("s", String), pc("pattern", String), p("replacement", String)}, Returns(String), "s with every match of the RE2 pattern replaced; in the replacement $1 or \\1 inserts a group, \\$ a dollar sign and \\\\ a backslash."), errPlanTime)
 	errs(scalar(c, "regexp_replace_first", 3, []Param{p("s", String), pc("pattern", String), pc("replacement", String)}, Returns(String), "s with the first match of the RE2 pattern replaced; in the replacement $1 or \\1 inserts a group, \\$ a dollar sign and \\\\ a backslash."), errPlanTime)

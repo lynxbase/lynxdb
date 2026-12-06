@@ -200,3 +200,38 @@ func TestReplaceReplacement(t *testing.T) {
 		}
 	}
 }
+
+// TestLikeAndILikeCaseSensitivity requires LIKE and like() to match case by
+// default, and ILIKE, ilike(), and like(..., false) to ignore case, across
+// filter and eval positions on both executors.
+func TestLikeAndILikeCaseSensitivity(t *testing.T) {
+	tables := testTables{
+		"urls": tableOf(t,
+			`{"ts":1,"k":1,"url":"https://google.com/search","host":"web-01"}`,
+			`{"ts":2,"k":2,"url":"https://Google.com/search","host":"WEB-02"}`,
+			`{"ts":3,"k":3,"url":"https://GOOGLE.com/search","host":"api-01"}`,
+		),
+	}
+	for _, c := range []struct{ text, want string }{
+		{`source=urls | where url LIKE '%google%' | sort k | fields k`, "k=1"},
+		{`source=urls | where url ILIKE '%google%' | sort k | fields k`, "k=1; k=2; k=3"},
+		{`source=urls | where like(url, '%google%') | sort k | fields k`, "k=1"},
+		{`source=urls | where like(url, '%google%', true) | sort k | fields k`, "k=1"},
+		{`source=urls | where like(url, '%google%', false) | sort k | fields k`, "k=1; k=2; k=3"},
+		{`source=urls | where ilike(url, '%google%') | sort k | fields k`, "k=1; k=2; k=3"},
+		{`source=urls | where url LIKE 'https://google%' | sort k | fields k`, "k=1"},
+		{`source=urls | where url ILIKE 'https://google%' | sort k | fields k`, "k=1; k=2; k=3"},
+		{`source=urls | where not like(url, '%google%') | sort k | fields k`, "k=2; k=3"},
+		{`source=urls | where not ilike(url, '%google%') | sort k | fields k`, ""},
+		{`source=urls | eval a = (url LIKE '%google%'), b = (url ILIKE '%google%'), c = like(url, '%google%'), d = ilike(url, '%google%'), e = like(url, '%google%', false) | sort k | fields k, a, b, c, d, e`,
+			"a=true b=true c=true d=true e=true k=1; a=false b=true c=false d=true e=true k=2; a=false b=true c=false d=true e=true k=3"},
+		{`search source=urls host=web-* | sort k | fields k`, "k=1; k=2"},
+		{`search source=urls host=WEB-* | sort k | fields k`, "k=1; k=2"},
+	} {
+		for _, rows := range []bool{false, true} {
+			if got := runSemantics(t, tables, c.text, rows); got != c.want {
+				t.Errorf("%s (row operators %v)\n got  %s\n want %s", c.text, rows, got, c.want)
+			}
+		}
+	}
+}

@@ -95,7 +95,8 @@ that is not JSON.
 | literal | `Literal` with its IR type |
 | `+ - * / %`, comparisons, `AND OR XOR NOT` | `Binary`, `Unary` |
 | `IN (...)`, `BETWEEN` | `InList`, two comparisons |
-| `LIKE`, `ILIKE` | `like(s, p, FALSE)` |
+| `LIKE` | `like(s, p, TRUE)` |
+| `ILIKE` | `like(s, p, FALSE)` |
 | `REGEXP` | `regexp_match` |
 | `CONTAINS` | `contains(lower(s), lower(t))` |
 | `case(...)`, `if(...)`, `nullif(...)` | `Case` |

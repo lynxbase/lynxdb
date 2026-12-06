@@ -145,7 +145,7 @@ func init() {
 		if err != nil {
 			return nil, err
 		}
-		cs := false
+		cs := true
 		if len(n.Args) == 3 {
 			v, err := x.expr(n.Args[2])
 			if err != nil {

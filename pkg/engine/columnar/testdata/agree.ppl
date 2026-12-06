@@ -290,7 +290,12 @@ source=events s>9
 
 # Text and functions.
 source=events | where like(host, 'web%') | fields k
+source=events | where like(host, 'WEB%') | fields k
+source=events | where like(host, 'WEB%', false) | fields k
+source=events | where like(host, 'WEB%', true) | fields k
+source=events | where ilike(host, 'WEB%') | fields k
 source=events | where host LIKE 'WEB%' | fields k
+source=events | where host ILIKE 'WEB%' | fields k
 source=events | where contains(msg, 'fused') | fields k
 source=events | where regexp_match(msg, '^[dD]isk') | fields k
 source=events | where match(msg, 'fused') | fields k
