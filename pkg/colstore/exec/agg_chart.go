@@ -62,9 +62,9 @@ func (r *seriesRank) value() Value {
 // so avoiding per-worker KeyPartitions spills saves tens of MiB on timechart
 // queries (including when a small tail block staged rows via byRow).
 var (
-	chartSerialGroups      = 1 << 18
+	chartSerialGroups      = 1 << 20
 	chartSerialStateGroups = 1 << 16
-	chartStagedBytes       = 8 << 20
+	chartStagedBytes       = 32 << 20
 )
 
 // finishChart merges worker states for an Aggregate carrying ChartSeries,
@@ -332,6 +332,8 @@ func (x *execution) finishChart(ws []*worker, floats []bool, staged bool, total 
 					return nil, err
 				}
 			}
+			localParts[p].release()
+			localParts[p].table = nil
 		}
 	}
 
