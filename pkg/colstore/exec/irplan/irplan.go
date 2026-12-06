@@ -418,12 +418,23 @@ func present(e *exec.Expr) *exec.Expr {
 
 func (t *translator) order(keys []ir.SortKey, limit int64) error {
 	t.sort = &exec.Sort{Limit: int(limit)}
-	for _, k := range keys {
-		ref, ok := k.Expr.(*ir.FieldRef)
-		if !ok {
+	for i, k := range keys {
+		if ref, ok := k.Expr.(*ir.FieldRef); ok {
+			t.sort.By = append(t.sort.By, exec.Order{Column: ref.Name, Desc: k.Desc, NullsFirst: k.NullsFirst})
+
+			continue
+		}
+		cast, ok := k.Expr.(*ir.Cast)
+		if !ok || !cast.To.IsNumeric() {
 			return unsupported("a sort by %s; compute it as a column first", k.Expr)
 		}
-		t.sort.By = append(t.sort.By, exec.Order{Column: ref.Name, Desc: k.Desc, NullsFirst: k.NullsFirst})
+		e, err := t.expr(cast)
+		if err != nil {
+			return err
+		}
+		name := fmt.Sprintf("\x00sort%d", i)
+		t.unseen = append(t.unseen, exec.Named{Name: name, Expr: e})
+		t.sort.By = append(t.sort.By, exec.Order{Column: name, Desc: k.Desc, NullsFirst: k.NullsFirst})
 	}
 
 	return nil

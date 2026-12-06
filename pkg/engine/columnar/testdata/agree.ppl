@@ -198,6 +198,13 @@ source=events | sort ok, k | fields k, ok
 source=events | sort http.status, k | fields k, http.status
 source=events | sort s | head 3 | fields s
 source=events | sort - s | head 2 | fields s
+source=events | sort num(s) | head 4 | fields k, s
+source=events | sort - num(s) | head 4 | fields k, s
+source=events | sort - num(n) | head 3 | fields k, n
+source=events | sort num(v) | head 5 | fields k, v
+source=events | sort - num(v) | head 5 | fields k, v
+source=events | sort - num(f), k | head 4 | fields k, f
+source=events | stats count() as c by host | sort - num(c), host | head 2
 source=events | stats min(v) as a, max(v) as b
 source=events | stats min(host) as a, max(host) as b, min(msg) as c
 source=events | eval x = s | sort x | fields x
