@@ -65,7 +65,7 @@ func Cond(e ir.Expr, opts Options) (*exec.Expr, error) {
 	t := newTranslator(opts)
 	t.rows = true
 
-	return t.pred(e, false)
+	return t.pred(e, false, false)
 }
 
 // Plan returns the executor's plan for p.
@@ -104,7 +104,7 @@ func Rows(scan *ir.Scan, opts Options) (exec.Node, error) {
 		return nil, err
 	}
 	for _, hint := range scan.Prune {
-		if p, err := t.pred(hint, false); err == nil {
+		if p, err := t.pred(hint, false, true); err == nil {
 			t.filter = append(t.filter, p)
 		}
 	}
@@ -179,7 +179,7 @@ func (t *translator) node(n ir.Node) error {
 		if t.dedup != nil || t.totals {
 			return unsupported("a filter above the first rows of keys or above a total of the groups")
 		}
-		p, err := t.pred(n.Cond, false)
+		p, err := t.pred(n.Cond, false, t.agg == nil)
 		if err != nil {
 			return err
 		}
@@ -273,7 +273,7 @@ func (t *translator) aboveSort(n ir.Node) error {
 		if t.sort.Limit != 0 || t.sort.Dedup != nil || t.agg != nil || t.dedup != nil {
 			return refused
 		}
-		p, err := t.pred(n.Cond, false)
+		p, err := t.pred(n.Cond, false, true)
 		if err != nil {
 			return err
 		}
@@ -1094,7 +1094,7 @@ func (t *translator) operations(e ir.Expr) (*exec.Expr, error) {
 
 		return t.native(newFunc, "cast to "+e.To.String(), []ir.Expr{e.X}, true)
 	case *ir.InList, *ir.Search:
-		return t.pred(e, false)
+		return t.pred(e, false, false)
 	case *ir.Call:
 		return t.call(e)
 	}
@@ -1472,7 +1472,7 @@ func (t *translator) search(s *ir.Search) (*exec.Expr, error) {
 // that is not a constant, or more conditions than the filter takes. The
 // count is false where too many of the conditions are false for the rest
 // to make it up, which not asks for.
-func (t *translator) atLeast(c *ir.Call, not bool) (*exec.Expr, error) {
+func (t *translator) atLeast(c *ir.Call, not, twoValued bool) (*exec.Expr, error) {
 	if len(c.Args) < 2 || len(c.Args)-1 > exec.MaxAtLeast {
 		return nil, nil
 	}
@@ -1486,7 +1486,7 @@ func (t *translator) atLeast(c *ir.Call, not bool) (*exec.Expr, error) {
 	}
 	args := make([]*exec.Expr, 0, len(c.Args)-1)
 	for _, a := range c.Args[1:] {
-		p, err := t.pred(a, not)
+		p, err := t.pred(a, not, twoValued)
 		if err != nil {
 			return nil, err
 		}
@@ -1551,21 +1551,23 @@ func join(op exec.Op, a, b *exec.Expr) *exec.Expr {
 	return out
 }
 
-// pred translates a condition; not asks for the rows where it is false.
-func (t *translator) pred(e ir.Expr, not bool) (*exec.Expr, error) {
+// pred translates a condition; not asks for the rows where it is false, and
+// twoValued is set in a scan filter context where null and false both reject a
+// row.
+func (t *translator) pred(e ir.Expr, not, twoValued bool) (*exec.Expr, error) {
 	switch e := e.(type) {
 	case *ir.Unary:
 		if e.Op == ir.OpNot {
-			return t.pred(e.X, !not)
+			return t.pred(e.X, !not, twoValued)
 		}
 	case *ir.Binary:
 		switch e.Op {
 		case ir.OpAnd, ir.OpOr:
-			a, err := t.pred(e.L, not)
+			a, err := t.pred(e.L, not, twoValued)
 			if err != nil {
 				return nil, err
 			}
-			b, err := t.pred(e.R, not)
+			b, err := t.pred(e.R, not, twoValued)
 			if err != nil {
 				return nil, err
 			}
@@ -1583,7 +1585,7 @@ func (t *translator) pred(e ir.Expr, not bool) (*exec.Expr, error) {
 			return nil, unsupported("%s", e)
 		}
 		negated := e.Not != not
-		if in, err := t.inList(e.X, e.List, negated); err != nil || in != nil {
+		if in, err := t.inList(e.X, e.List, negated, twoValued); err != nil || in != nil {
 			return in, err
 		}
 		any := make([]*exec.Expr, 0, len(e.List))
@@ -1633,7 +1635,7 @@ func (t *translator) pred(e ir.Expr, not bool) (*exec.Expr, error) {
 				return exec.Not(present(a)), nil
 			}
 		case "at_least":
-			if p, err := t.atLeast(e, not); p != nil || err != nil {
+			if p, err := t.atLeast(e, not, twoValued); p != nil || err != nil {
 				return p, err
 			}
 		case "number_equals":
@@ -1645,7 +1647,7 @@ func (t *translator) pred(e ir.Expr, not bool) (*exec.Expr, error) {
 		// is true, or the rest of them.
 		if e.Func.Name == "coalesce" && len(e.Args) == 2 {
 			if lit, ok := e.Args[1].(*ir.Literal); ok && lit.V == false {
-				p, err := t.pred(e.Args[0], false)
+				p, err := t.pred(e.Args[0], false, twoValued)
 				if err != nil || !not {
 					return p, err
 				}

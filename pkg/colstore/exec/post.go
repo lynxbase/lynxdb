@@ -141,8 +141,11 @@ func postExpr(e *Expr, in []string, slots *int) (*pexpr, error) {
 	if e == nil {
 		return nil, unsupported("missing expression")
 	}
-	if e.Op == OpIn {
+	switch e.Op {
+	case OpIn:
 		e = inCall(e)
+	case OpInNum:
+		e = inNumCall(e)
 	}
 	switch e.Op {
 	case OpColumn:

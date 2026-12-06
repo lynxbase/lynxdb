@@ -318,6 +318,32 @@ func (w *worker) decide(p *pred) verdict {
 		}
 
 		return v
+	case predNumIn:
+		v := none
+		if p.onInt {
+			if ref := w.ref(p.path, vec.KindInt); ref != nil {
+				v = p.nums.decideInts(ref.MinInt, ref.MaxInt)
+				if v == all && ref.Count != w.rows {
+					v = some
+				}
+			}
+		}
+		if v != all && p.onFloat {
+			if ref := w.ref(p.path, vec.KindFloat); ref != nil {
+				f := p.nums.decideFloats(ref.MinFloat, ref.MaxFloat, ref.NoNaN())
+				if f == all && ref.Count != w.rows {
+					f = some
+				}
+				switch {
+				case f == all:
+					return all
+				case f == some:
+					v = some
+				}
+			}
+		}
+
+		return v
 	case predBool:
 		if w.ref(p.path, vec.KindBool) == nil {
 			return none
@@ -921,6 +947,8 @@ func (w *worker) eval(p *pred, depth int) (verdict, error) {
 		return w.evalStr(p, depth)
 	case predNum:
 		return w.evalNum(p, depth)
+	case predNumIn:
+		return w.evalNumIn(p, depth)
 	case predBool:
 		return w.evalBool(p, depth)
 	case predInts:
@@ -1644,6 +1672,143 @@ func (w *worker) evalFloatColumn(p *pred, depth int) (verdict, error) {
 	}
 	m := w.mask(depth)
 	compareFloatsTo(m, p.op, c.Floats[:w.rows], p.f)
+	if c.Valid != nil {
+		vec.MaskAndBitmap(m, c.Valid)
+	}
+
+	return some, nil
+}
+
+func (w *worker) evalNumIn(p *pred, depth int) (verdict, error) {
+	v := none
+	if p.onInt {
+		var err error
+		if v, err = w.evalIntInColumn(p, depth); err != nil || v == all {
+			return v, err
+		}
+	}
+	if !p.onFloat {
+		return v, nil
+	}
+	f, err := w.evalFloatInColumn(p, depth+1)
+	switch {
+	case err != nil || f == none:
+		return v, err
+	case f == all:
+		return all, nil
+	case v == none:
+		w.sels[depth], w.sels[depth+1] = w.sels[depth+1], w.sels[depth]
+
+		return some, nil
+	}
+	w.unite(&w.sels[depth], &w.sels[depth+1])
+
+	return some, nil
+}
+
+func (w *worker) evalIntInColumn(p *pred, depth int) (verdict, error) {
+	if w.shared == nil {
+		ref := w.ref(p.path, vec.KindInt)
+		if ref == nil {
+			return none, nil
+		}
+		v := p.nums.decideInts(ref.MinInt, ref.MaxInt)
+		if v == none || (v == all && ref.Count == w.rows) {
+			return v, nil
+		}
+		if v == all {
+			valid, err := w.presence(p.path, vec.KindInt)
+			if err != nil {
+				return none, err
+			}
+			if valid == nil {
+				return all, nil
+			}
+			vec.MaskFromBitmap(w.mask(depth), valid)
+
+			return some, nil
+		}
+	}
+	c, err := w.column(p.path, vec.KindInt)
+	if err != nil || c == nil {
+		return none, err
+	}
+	if c.Layout == vec.Const {
+		if !p.nums.HasInt(c.Ints[0]) {
+			return none, nil
+		}
+
+		return w.present(c, depth), nil
+	}
+	m := w.mask(depth)
+	hit := uint8(0)
+	nums := p.nums.ints
+	for i, n := range c.Ints[:w.rows] {
+		var b uint8
+		if _, ok := nums[n]; ok {
+			b = 0xFF
+		}
+		m[i] = b
+		hit |= b
+	}
+	if hit == 0 {
+		return none, nil
+	}
+	if c.Valid != nil {
+		vec.MaskAndBitmap(m, c.Valid)
+	}
+
+	return some, nil
+}
+
+func (w *worker) evalFloatInColumn(p *pred, depth int) (verdict, error) {
+	if w.shared == nil {
+		ref := w.ref(p.path, vec.KindFloat)
+		if ref == nil {
+			return none, nil
+		}
+		v := p.nums.decideFloats(ref.MinFloat, ref.MaxFloat, ref.NoNaN())
+		if v == none || (v == all && ref.Count == w.rows) {
+			return v, nil
+		}
+		if v == all {
+			valid, err := w.presence(p.path, vec.KindFloat)
+			if err != nil {
+				return none, err
+			}
+			if valid == nil {
+				return all, nil
+			}
+			vec.MaskFromBitmap(w.mask(depth), valid)
+
+			return some, nil
+		}
+	}
+	c, err := w.column(p.path, vec.KindFloat)
+	if err != nil || c == nil {
+		return none, err
+	}
+	if c.Layout == vec.Const {
+		if !p.nums.HasFloat(c.Floats[0]) {
+			return none, nil
+		}
+
+		return w.present(c, depth), nil
+	}
+	m := w.mask(depth)
+	hit := uint8(0)
+	nums := p.nums
+	for i, f := range c.Floats[:w.rows] {
+		var b uint8
+		if nums.HasFloat(f) {
+			b = 0xFF
+		}
+		m[i] = b
+		hit |= b
+	}
+	if hit == 0 {
+		return none, nil
+	}
 	if c.Valid != nil {
 		vec.MaskAndBitmap(m, c.Valid)
 	}

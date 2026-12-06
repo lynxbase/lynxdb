@@ -141,7 +141,7 @@ func (p *pred) columns(need, present func(path int, kinds uint8), exprs func(e *
 	switch p.kind {
 	case predStrEq, predStr:
 		need(p.path, kindBit(vec.KindString))
-	case predNum:
+	case predNum, predNumIn:
 		if p.onInt {
 			need(p.path, kindBit(vec.KindInt))
 		}

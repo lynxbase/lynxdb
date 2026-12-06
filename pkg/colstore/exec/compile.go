@@ -420,7 +420,7 @@ func markPredAhead(p *pred, ahead, values []bool) {
 		for _, a := range p.args {
 			markPredAhead(a, ahead, values)
 		}
-	case predStrEq, predNum, predBool:
+	case predStrEq, predNum, predNumIn, predBool:
 		ahead[p.path] = true
 		values[p.path] = true
 	case predStr:
@@ -626,9 +626,12 @@ func (q *query) scanExpr(e *Expr, depth int, readsObject bool) (*sexpr, error) {
 	if e == nil {
 		return nil, unsupported("missing expression")
 	}
-	inOp := e.Op == OpIn
-	if inOp {
+	inOp := e.Op == OpIn || e.Op == OpInNum
+	switch e.Op {
+	case OpIn:
 		e = inCall(e)
+	case OpInNum:
+		e = inNumCall(e)
 	}
 	q.deeper(depth)
 	switch e.Op {
@@ -748,6 +751,8 @@ const (
 	// predStr applies any other string comparison or a text match.
 	predStr
 	predNum
+	// predNumIn tests whether an integer or float column matches a NumberSet.
+	predNumIn
 	predBool
 	// predInts compares two integer expressions row by row.
 	predInts
@@ -799,6 +804,8 @@ type pred struct {
 	cost int
 	// set holds the strings of a predStr for OpIn.
 	set map[string]struct{}
+	// nums holds the numbers of a predNumIn for OpInNum.
+	nums *NumberSet
 	// words holds, for a predOr, its arguments that search one column for an
 	// ASCII word, by column, for a block to search in one pass.
 	words []wordPass
@@ -810,6 +817,37 @@ type pred struct {
 	// its column's dictionary answers it for less than the filter pages
 	// cost to read.
 	probe int
+}
+
+// stringInOr reports whether args is a per-kind string IN disjunction on one
+// column path: one OpIn plus numeric-set checks on the same path. Only one
+// kind matches per row, and on string-only blocks decide settles the numeric
+// branches in O(1), so the Or keeps OpIn's cost.
+func stringInOr(args []*pred) bool {
+	if len(args) < 2 {
+		return false
+	}
+	path := -1
+	hasStr := false
+	for _, a := range args {
+		switch {
+		case a.kind == predStr && a.op == OpIn:
+			if hasStr {
+				return false
+			}
+			hasStr = true
+		case a.kind == predNumIn:
+		default:
+			return false
+		}
+		if path < 0 {
+			path = a.path
+		} else if a.path != path {
+			return false
+		}
+	}
+
+	return hasStr
 }
 
 // longestToken returns the length of the longest token that a text match
@@ -935,8 +973,13 @@ func (q *query) pred(e *Expr, depth int) (*pred, error) {
 				// other.
 				return longestToken(p.args[i]) > longestToken(p.args[j])
 			})
-		} else if len(p.args) <= 64 {
-			p.words = wordGroups(p.args)
+		} else {
+			if stringInOr(p.args) {
+				p.cost = 2
+			}
+			if len(p.args) <= 64 {
+				p.words = wordGroups(p.args)
+			}
 		}
 
 		return p, nil
@@ -1010,6 +1053,22 @@ func (q *query) pred(e *Expr, depth int) (*pred, error) {
 		}
 
 		return &pred{kind: predStr, op: OpIn, path: q.path(col.Path), set: e.Set, cost: 2}, nil
+	case OpInNum:
+		if len(e.Args) != 1 || e.Args[0] == nil || e.Args[0].Op != OpColumn {
+			return nil, unsupported("a numeric list holds a column")
+		}
+		col := e.Args[0]
+		if e.Nums == nil || e.Nums.Empty() {
+			return &pred{kind: predConst}, nil
+		}
+		any := col.Kind == KindAny
+		onInt := (col.Kind == vec.KindInt || any) && e.Nums.HasInts()
+		onFloat := (col.Kind == vec.KindFloat || any) && e.Nums.HasFloats()
+		if !onInt && !onFloat {
+			return &pred{kind: predConst}, nil
+		}
+
+		return &pred{kind: predNumIn, path: q.path(col.Path), onInt: onInt, onFloat: onFloat, nums: e.Nums, cost: 3}, nil
 	case OpEq, OpNe, OpLt, OpLe, OpGt, OpGe:
 		if len(e.Args) != 2 || e.Args[0] == nil || e.Args[1] == nil {
 			return nil, unsupported("a comparison takes two arguments")

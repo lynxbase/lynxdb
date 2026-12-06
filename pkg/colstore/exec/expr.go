@@ -90,6 +90,9 @@ const (
 	// OpIn is true where its argument is a string of Set, and gives no
 	// value where it holds no string.
 	OpIn
+	// OpInNum is true where its argument is an integer or float of Nums,
+	// and gives no value where it holds no number.
+	OpInNum
 	// OpAtLeast is true where at least Value.Int of its arguments are. It
 	// is a filter, two-valued as And and Or are there.
 	OpAtLeast
@@ -122,7 +125,10 @@ type Expr struct {
 	Strict bool
 	// Set holds the strings of an OpIn node; nothing writes to it once the
 	// node is made.
-	Set  map[string]struct{}
+	Set map[string]struct{}
+	// Nums holds the numbers of an OpInNum node; nothing writes to it once
+	// the node is made.
+	Nums *NumberSet
 	Args []*Expr
 }
 
@@ -137,6 +143,36 @@ type Func func(args []Value, buf []byte) (Value, []byte)
 // In tests whether x is one of the strings of set, which it keeps.
 func In(x *Expr, set map[string]struct{}) *Expr {
 	return &Expr{Op: OpIn, Set: set, Args: []*Expr{x}}
+}
+
+// InNum tests whether x is one of the numbers of set, which it keeps.
+func InNum(x *Expr, set *NumberSet) *Expr {
+	return &Expr{Op: OpInNum, Nums: set, Args: []*Expr{x}}
+}
+
+// inNumCall returns the OpInNum e as the function it is where it gives a value
+// rather than filters: true where its argument is a number of its set, and no
+// value where it holds no number.
+func inNumCall(e *Expr) *Expr {
+	nums := e.Nums
+
+	return Call(func() Func {
+		return func(args []Value, buf []byte) (Value, []byte) {
+			v := args[0]
+			switch v.Kind {
+			case vec.KindInt:
+				return boolValue(nums.HasInt(v.Int)), buf
+			case vec.KindFloat:
+				if v.Float != v.Float {
+					return Value{Kind: vec.KindNull}, buf
+				}
+
+				return boolValue(nums.HasFloat(v.Float)), buf
+			}
+
+			return Value{Kind: vec.KindNull}, buf
+		}
+	}, e.Args...)
 }
 
 // inCall returns the OpIn e as the function it is where it gives a value

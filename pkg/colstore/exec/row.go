@@ -133,6 +133,20 @@ func (n *rowNode) value(row Row) Value {
 		_, found := e.Set[string(v.Bytes)]
 
 		return boolValue(found)
+	case OpInNum:
+		v := n.args[0].value(row)
+		switch v.Kind {
+		case vec.KindInt:
+			return boolValue(e.Nums.HasInt(v.Int))
+		case vec.KindFloat:
+			if v.Float != v.Float {
+				return Value{Kind: vec.KindNull}
+			}
+
+			return boolValue(e.Nums.HasFloat(v.Float))
+		}
+
+		return Value{Kind: vec.KindNull}
 	}
 	for i, a := range n.args {
 		n.vals[i] = a.value(row)

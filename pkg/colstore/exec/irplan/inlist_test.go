@@ -49,7 +49,7 @@ func TestListsAsSets(t *testing.T) {
 		}
 		for _, not := range []bool{false, true} {
 			tr := newTranslator(Options{})
-			set, err := tr.inList(x, list, not)
+			set, err := tr.inList(x, list, not, false)
 			if err != nil || set == nil {
 				t.Fatalf("%s: %v", name, err)
 			}
