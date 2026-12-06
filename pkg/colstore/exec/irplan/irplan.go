@@ -654,7 +654,7 @@ func (t *translator) aggregate(n *ir.Aggregate) error {
 }
 
 func (t *translator) chartSeries(n *ir.ChartSeries) error {
-	if t.agg == nil || t.agg.Chart != nil || len(t.having) != 0 || t.totals {
+	if _, ok := n.Input.(*ir.Aggregate); !ok || t.agg == nil || t.agg.Chart != nil || len(t.having) != 0 || t.totals {
 		return unsupported("%s requires an aggregate directly beneath it", n.Label())
 	}
 	if n.Limit < 0 || n.Limit > math.MaxInt {

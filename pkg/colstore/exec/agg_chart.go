@@ -419,11 +419,6 @@ func (x *execution) finishChart(ws []*worker, floats []bool, staged bool, total 
 
 	var final groupPartition
 	final.table = vec.NewByteTable(m0.arena)
-	finalHeap := &labeled.heap
-	if cs.UseOther {
-		final.heap.init(m0.arena)
-		finalHeap = &final.heap
-	}
 	defer final.release()
 
 	var labeledToFinal []int32
@@ -452,13 +447,10 @@ func (x *execution) finishChart(ws []*worker, floats []bool, staged bool, total 
 		if fid == final.n {
 			final.n++
 			final.words = append(wordPool.Grow(final.words, stride), state...)
-			if cs.UseOther && len(plan.states) != 0 {
-				plan.adoptStates(finalHeap, final.words[fid*stride:], &stateSource{heap: &labeled.heap, words: state})
-			}
 
 			continue
 		}
-		plan.merge(finalHeap, final.words[fid*stride:(fid+1)*stride], &labeled.heap, state)
+		plan.merge(&labeled.heap, final.words[fid*stride:(fid+1)*stride], &labeled.heap, state)
 	}
 
 	if final.n == 0 {
@@ -501,7 +493,7 @@ func (x *execution) finishChart(ws []*worker, floats []bool, staged bool, total 
 	}
 
 	finalFloats := chartFloats(plan, final.words, final.n, floats)
-	m0.emit(x, final.table, final.words, finalHeap, final.n, finalFloats, finalDistinct)
+	m0.emit(x, final.table, final.words, &labeled.heap, final.n, finalFloats, finalDistinct)
 
 	return []*sink{&m0.sink}, nil
 }
