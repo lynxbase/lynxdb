@@ -64,7 +64,7 @@ func (x *execution) countParts(snap *colstore.Snapshot) *countedParts {
 				a.addRows(a.s.key, counts.Rows[i])
 			}
 		}
-		if missing != 0 {
+		if missing != 0 && (ap.chart == nil || ap.chart.UseNull) {
 			a.s.key = append(a.s.key[:0], tagNull)
 			a.addRows(a.s.key, missing)
 		}

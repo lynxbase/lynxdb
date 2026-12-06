@@ -35,7 +35,9 @@ type Accumulator struct {
 	groups int
 	// floats tells, per argument, whether a float was read.
 	floats []bool
-	col    colVec
+	// seq numbers every row added to break ties when merging pick states.
+	seq int64
+	col colVec
 }
 
 // accSlot is the state of one aggregate of one group that holds values:
@@ -44,6 +46,7 @@ type Accumulator struct {
 type accSlot struct {
 	value    Value
 	at       int64
+	seq      int64
 	held     bool
 	values   []Value
 	distinct map[[2]uint64]struct{}
@@ -106,6 +109,8 @@ func (a *Accumulator) Add(g int, args []Value, at int64) {
 	w := a.group(g)
 	ap := &a.plan
 	w[ap.rows]++
+	seq := a.seq
+	a.seq++
 	slots := a.slots[g*len(a.aggs) : (g+1)*len(a.aggs)]
 	for i := range a.aggs {
 		o := &ap.outs[i]
@@ -119,7 +124,7 @@ func (a *Accumulator) Add(g int, args []Value, at int64) {
 			// Of rows that tie, the earliest keeps the first and the
 			// latest the last.
 			if !s.held || fn == Last || (fn == Earliest && at < s.at) || (fn == Latest && at >= s.at) {
-				s.value, s.at, s.held = ownValue(s.value, v), at, true
+				s.value, s.at, s.seq, s.held = ownValue(s.value, v), at, seq, true
 			}
 		case List, Take:
 			most := MaxListed
@@ -307,9 +312,115 @@ func (a *Accumulator) Reset(g int) {
 	}
 }
 
+// Merge folds group src into group dst and reports false when an aggregate
+// in the accumulator cannot merge group states (List or Take).
+func (a *Accumulator) Merge(dst, src int) bool {
+	for _, g := range a.aggs {
+		if g.Func == List || g.Func == Take {
+			return false
+		}
+	}
+	if dst == src {
+		return true
+	}
+	// Ensure both groups exist before slicing a.words and a.slots.
+	a.group(max(dst, src))
+	stride := len(a.plan.words)
+	dstW := a.words[dst*stride : (dst+1)*stride]
+	srcW := a.words[src*stride : (src+1)*stride]
+	a.plan.merge(&a.heap, dstW, &a.heap, srcW)
+
+	nAggs := len(a.aggs)
+	dstSlots := a.slots[dst*nAggs : (dst+1)*nAggs]
+	srcSlots := a.slots[src*nAggs : (src+1)*nAggs]
+	for i := range a.aggs {
+		ds, ss := &dstSlots[i], &srcSlots[i]
+		switch a.aggs[i].Func {
+		case First:
+			if ss.held && (!ds.held || ss.seq < ds.seq) {
+				ds.value, ds.at, ds.seq, ds.held = ownValue(ds.value, ss.value), ss.at, ss.seq, true
+			}
+		case Last:
+			if ss.held && (!ds.held || ss.seq > ds.seq) {
+				ds.value, ds.at, ds.seq, ds.held = ownValue(ds.value, ss.value), ss.at, ss.seq, true
+			}
+		case Earliest:
+			if ss.held && (!ds.held || ss.at < ds.at || (ss.at == ds.at && ss.seq < ds.seq)) {
+				ds.value, ds.at, ds.seq, ds.held = ownValue(ds.value, ss.value), ss.at, ss.seq, true
+			}
+		case Latest:
+			if ss.held && (!ds.held || ss.at > ds.at || (ss.at == ds.at && ss.seq > ds.seq)) {
+				ds.value, ds.at, ds.seq, ds.held = ownValue(ds.value, ss.value), ss.at, ss.seq, true
+			}
+		case CountDistinct:
+			if len(ss.distinct) == 0 {
+				continue
+			}
+			if ds.distinct == nil {
+				ds.distinct = make(map[[2]uint64]struct{}, len(ss.distinct))
+			}
+			for h := range ss.distinct {
+				ds.distinct[h] = struct{}{}
+			}
+		case Values:
+			for _, v := range ss.values {
+				at := sort.Search(len(ds.values), func(j int) bool { return compareValues(ds.values[j], v) >= 0 })
+				if (at < len(ds.values) && compareValues(ds.values[at], v) == 0) || at >= MaxListed {
+					continue
+				}
+				if len(ds.values) == MaxListed {
+					ds.values = ds.values[:MaxListed-1]
+				}
+				ds.values = append(ds.values, Value{})
+				copy(ds.values[at+1:], ds.values[at:])
+				ds.values[at] = ownValue(Value{}, v)
+			}
+		}
+	}
+
+	return true
+}
+
+// ArgFloats reports, per argument index, whether any group in groups read a
+// float value. Pass the returned slice to ResultWithFloats when a subset of
+// groups survives so dropped float-bearing groups do not force float output.
+func (a *Accumulator) ArgFloats(groups []int) []bool {
+	floats := make([]bool, len(a.plan.args))
+	stride := len(a.plan.words)
+	for i := range a.plan.outs {
+		o := &a.plan.outs[i]
+		if o.arg < 0 || floats[o.arg] || !a.floats[o.arg] {
+			continue
+		}
+		if o.countFloat < 0 {
+			floats[o.arg] = true
+
+			continue
+		}
+		for _, g := range groups {
+			if a.words[g*stride+o.countFloat] > 0 {
+				floats[o.arg] = true
+
+				break
+			}
+		}
+	}
+
+	return floats
+}
+
 // Result appends to dst the value of every aggregate for group g; the bytes
 // of a value stay valid until the next call of a method.
 func (a *Accumulator) Result(g int, dst []Value) []Value {
+	return a.ResultWithFloats(g, dst, a.floats)
+}
+
+// ResultWithFloats is Result using floats to decide whether numeric
+// aggregates emit floats or integers.
+func (a *Accumulator) ResultWithFloats(g int, dst []Value, floats []bool) []Value {
+	if floats == nil {
+		floats = a.floats
+	}
 	w := a.group(g)
 	ap := &a.plan
 	slots := a.slots[g*len(a.aggs) : (g+1)*len(a.aggs)]
@@ -334,7 +445,7 @@ func (a *Accumulator) Result(g int, dst []Value) []Value {
 			dst = append(dst, Value{Kind: vec.KindInt, Int: int64(len(s.distinct))})
 		default:
 			a.col.reset()
-			ap.column(o, w, &a.heap, 1, a.floats, nil, &a.col)
+			ap.column(o, w, &a.heap, 1, floats, nil, &a.col)
 			v := a.col.value(0)
 			if v.Kind == KindAny {
 				v.Kind = vec.KindNull

@@ -590,6 +590,9 @@ func (x *execution) block(n int, p *part.Part, b *part.Block) error {
 	if q.dedup != nil {
 		return x.dedupBlock(w, count, idx)
 	}
+	if q.agg != nil && w.agg.skipNullSeries() {
+		return nil
+	}
 	limited := q.agg == nil && q.limit > 0 && len(q.order) == 0
 	if limited && x.taken.Load() >= int64(q.limit) {
 		return errEnough

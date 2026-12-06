@@ -218,6 +218,31 @@ func (a *aggWorker) byTime(p *part.Part, i int, lo, hi int64) (uint64, timeMiss,
 			return 0, missKeys, nil
 		}
 	}
+	if cs := a.plan.chart; cs != nil && !cs.UseNull && keys[cs.SeriesKey].op == 0 && s.parts[cs.SeriesKey].mode == partNull {
+		if lo == math.MinInt64 && hi == math.MaxInt64 {
+			return 0, timeCounted, nil
+		}
+		var total uint64
+		for _, c := range ts.counts {
+			start, end := c.Bucket*width, c.Bucket*width+width-1
+			if end < lo {
+				continue
+			}
+			if start > hi {
+				break
+			}
+			n := uint64(c.Rows)
+			if start < lo || end > hi {
+				var err error
+				if n, err = a.w.timesWithin(max(lo, start), min(hi, end)); err != nil {
+					return 0, missRecord, err
+				}
+			}
+			total += n
+		}
+
+		return total, timeCounted, nil
+	}
 	// Buckets come in order, and those next to one another often give the
 	// time keys the same values, whose rows are added at once.
 	ts.prev, ts.cur = fit(ts.prev, len(keys)), fit(ts.cur, len(keys))

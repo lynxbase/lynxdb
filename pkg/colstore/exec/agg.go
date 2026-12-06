@@ -82,6 +82,9 @@ type keyPart struct {
 	codes []uint32
 	dict  *part.Dictionary
 	wide  bool
+	// rawFloat keeps floats tagged as tagFloat even when they equal integers,
+	// preserving Cast formatting on chart series keys.
+	rawFloat bool
 
 	buf  []int64
 	vbuf []uint8
@@ -290,9 +293,15 @@ func (a *aggWorker) block(n int, idx []uint32) error {
 	if len(a.plan.keys) == 0 {
 		return a.feed(&target{words: a.words, global: a.one[:]}, n, idx)
 	}
+	if a.skipNullSeries() {
+		return nil
+	}
 	codes, domain, err := a.classify(n, idx)
 	if err != nil {
 		return err
+	}
+	if cs := a.plan.chart; cs != nil && !cs.UseNull && a.s.parts[cs.SeriesKey].mode == partNull {
+		return nil
 	}
 	if a.s.wide >= 0 && codes {
 		if done, err := a.codedBlock(n, idx, domain); done || err != nil {
@@ -348,6 +357,35 @@ func (a *aggWorker) block(n int, idx []uint32) error {
 	return err
 }
 
+// skipNullSeries reports whether the open block can be skipped because
+// ChartSeries drops null series and the series column has no non-null values.
+func (a *aggWorker) skipNullSeries() bool {
+	cs := a.plan.chart
+	if cs == nil || cs.UseNull {
+		return false
+	}
+	e := a.plan.keys[cs.SeriesKey]
+
+	return e.op == OpColumn && a.columnAbsent(e)
+}
+
+// columnAbsent reports whether column e holds no non-null value in the open
+// block.
+func (a *aggWorker) columnAbsent(e *sexpr) bool {
+	w := a.w
+	if e.kind == KindAny {
+		for k := vec.KindBool; k <= vec.KindVariant; k++ {
+			if w.ref(e.path, k) != nil {
+				return false
+			}
+		}
+
+		return true
+	}
+
+	return e.kind == vec.KindNull || w.ref(e.path, e.kind) == nil
+}
+
 // classify works out how each key presents itself in the block. It reports
 // whether every combination of key values has a small code, and how many
 // such codes there are.
@@ -356,6 +394,7 @@ func (a *aggWorker) classify(n int, idx []uint32) (codes bool, domain int, err e
 	a.s.wide = -1
 	for k, e := range a.plan.keys {
 		p := &a.s.parts[k]
+		p.rawFloat = a.plan.chart != nil && k == a.plan.chart.SeriesKey
 		if err := a.classifyKey(e, p, n, idx); err != nil {
 			return false, 0, err
 		}
@@ -1046,6 +1085,10 @@ func appendRowKey(dst []byte, p *keyPart, j, r int, last bool) []byte {
 		case vec.KindInt:
 			return appendKeyInt(dst, c.Int(r))
 		case vec.KindFloat:
+			if p.rawFloat {
+				return appendKeyFloatRaw(dst, c.Float(r))
+			}
+
 			return appendKeyFloat(dst, c.Float(r))
 		}
 

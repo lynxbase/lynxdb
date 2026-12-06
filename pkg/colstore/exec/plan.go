@@ -92,6 +92,27 @@ type Agg struct {
 	Size int
 }
 
+// ChartSeries formats the series key of an Aggregate as text, ranks series
+// by the sum of the value aggregate across row keys, and folds series beyond
+// Limit into OtherStr when UseOther is set, or drops them otherwise. When
+// UseNull is false, groups with a null series key are dropped after
+// aggregation; when UseNull is true, null series keys map to NullStr.
+type ChartSeries struct {
+	// SeriesKey indexes the series key in Aggregate.Keys.
+	SeriesKey int
+	// ValueAgg indexes the ranking aggregate in Aggregate.Aggs.
+	ValueAgg int
+	Limit    int
+	Bottom   bool
+	UseOther bool
+	UseNull  bool
+	NullStr  string
+	OtherStr string
+	// Format converts a non-null, non-string series key value to a string
+	// using the IR cast rules.
+	Format func() Func
+}
+
 // Aggregate groups its input by Keys and computes Aggs per group; its
 // columns are the keys followed by the aggregates. Without keys it produces
 // one row.
@@ -99,6 +120,7 @@ type Aggregate struct {
 	Input Node
 	Keys  []Named
 	Aggs  []Agg
+	Chart *ChartSeries
 }
 
 // Filter keeps the rows of an aggregate for which Cond is true: an And, Or

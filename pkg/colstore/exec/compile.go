@@ -191,7 +191,9 @@ func compile(snap *colstore.Snapshot, plan Node) (*query, error) {
 		if err := q.aggregate(agg); err != nil {
 			return nil, err
 		}
-		q.ordered = q.planOrdered(snap, scan.Filter)
+		if q.agg.chart == nil {
+			q.ordered = q.planOrdered(snap, scan.Filter)
+		}
 		if keys := timeKeysOf(q); keys != nil {
 			if err := q.planTimeCut(scan.Filter); err != nil {
 				return nil, err
@@ -265,8 +267,10 @@ func compile(snap *colstore.Snapshot, plan Node) (*query, error) {
 	q.ranked = q.order
 	if agg != nil && q.limit > 0 && len(q.order) > 0 {
 		q.ranked = tiesBroken(q.order, len(q.names))
-		if q.least = q.planLeast(); q.least != nil {
-			q.ordered = nil
+		if q.agg.chart == nil {
+			if q.least = q.planLeast(); q.least != nil {
+				q.ordered = nil
+			}
 		}
 	}
 	if agg == nil {
@@ -305,7 +309,7 @@ func compile(snap *colstore.Snapshot, plan Node) (*query, error) {
 		}
 		q.hide = srt.Hide
 	}
-	if q.agg != nil {
+	if q.agg != nil && q.agg.chart == nil {
 		q.firstRowSkip = q.planFirstRowSkip(scan.Filter)
 	}
 	q.markScanAhead()
