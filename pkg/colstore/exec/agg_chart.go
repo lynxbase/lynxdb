@@ -56,6 +56,17 @@ func (r *seriesRank) value() Value {
 	return Value{Kind: vec.KindInt, Int: r.ints}
 }
 
+// chartSerialGroups, chartSerialStateGroups, and chartStagedBytes bound direct
+// worker absorption into m0.own before finishChart spills to 256 partitions.
+// Unlike general aggregates, finishChart must fold all series into m0 anyway,
+// so avoiding per-worker KeyPartitions spills saves tens of MiB on timechart
+// queries (including when a small tail block staged rows via byRow).
+var (
+	chartSerialGroups      = 1 << 18
+	chartSerialStateGroups = 1 << 16
+	chartStagedBytes       = 8 << 20
+)
+
 // finishChart merges worker states for an Aggregate carrying ChartSeries,
 // formats the series key to text, ranks series by the sum of the value
 // aggregate across row keys, folds or drops series beyond Limit, and emits
@@ -182,13 +193,80 @@ func (x *execution) finishChart(ws []*worker, floats []bool, staged bool, total 
 		return nil
 	}
 
+	absorbRecord := func(rawKey []byte, rawHash uint64, rec []byte) error {
+		prefix, seriesRaw, suffix := splitChartKey(rawKey, cs.SeriesKey, numKeys)
+		entry, err := resolveSeries(seriesRaw)
+		if err != nil {
+			return err
+		}
+		if entry.drop {
+			return nil
+		}
+		key, h := rawKey, rawHash
+		if !entry.sameKey {
+			keyBuf = rebuildChartKey(keyBuf, prefix, entry.label, suffix, seriesLast)
+			key, h = keyBuf, keyHash(keyBuf)
+		}
+		id := labeled.table.IDHashed(key, h)
+		if id == labeled.n {
+			labeled.n++
+			labeled.words = wordPool.Grow(labeled.words, stride)
+			for i := 0; i < stride; i++ {
+				labeled.words = append(labeled.words, int64(binary.LittleEndian.Uint64(rec[8*i:])))
+			}
+			if len(plan.states) != 0 {
+				plan.adoptStates(&labeled.heap, labeled.words[id*stride:], &stateSource{tail: rec[8*stride:]})
+			}
+			groupSeries = append(groupSeries, entry.id)
+
+			return nil
+		}
+		plan.mergeRecord(labeled.words[id*stride:(id+1)*stride], rec)
+		if len(plan.states) != 0 {
+			plan.mergeStates(&labeled.heap, labeled.words[id*stride:(id+1)*stride], &stateSource{tail: rec[8*stride:]})
+		}
+
+		return nil
+	}
+
+	stagedBytes := 0
+	for _, w := range ws {
+		if w.agg.staged != nil {
+			stagedBytes += w.agg.staged.Size()
+		}
+	}
+	chartLimit := chartSerialGroups
+	if len(plan.states) != 0 {
+		chartLimit = chartSerialStateGroups
+	}
 	switch {
-	case plan.distinct == 0 && !staged && total <= serialGroups && x.shared == nil:
+	case plan.distinct == 0 && x.shared == nil && x.parts == nil &&
+		(len(ws) == 1 || (total <= chartLimit && stagedBytes <= chartStagedBytes)):
+		fixed, hasStates := 8*stride, len(plan.states) != 0
 		for _, w := range ws {
 			for g := 0; g < w.agg.groups; g++ {
 				state := w.agg.words[g*stride : (g+1)*stride]
 				if err := absorb(w.agg.table.Key(g), w.agg.table.KeyHash(g), state, &w.agg.heap); err != nil {
 					return nil, err
+				}
+			}
+			if w.agg.staged != nil {
+				var recErr error
+				for p := 0; p < w.agg.staged.Partitions() && recErr == nil; p++ {
+					w.agg.staged.Chunks(p, func(chunk []byte) {
+						for at := 0; at < len(chunk) && recErr == nil; {
+							h, start, end := vec.RecordAt(chunk, at)
+							at = end
+							if hasStates {
+								end -= 4 + int(binary.LittleEndian.Uint32(chunk[end-4:]))
+							}
+							end -= fixed
+							recErr = absorbRecord(chunk[start:end], h, chunk[end:])
+						}
+					})
+				}
+				if recErr != nil {
+					return nil, recErr
 				}
 			}
 		}
@@ -341,7 +419,11 @@ func (x *execution) finishChart(ws []*worker, floats []bool, staged bool, total 
 
 	var final groupPartition
 	final.table = vec.NewByteTable(m0.arena)
-	final.heap.init(m0.arena)
+	finalHeap := &labeled.heap
+	if cs.UseOther {
+		final.heap.init(m0.arena)
+		finalHeap = &final.heap
+	}
 	defer final.release()
 
 	var labeledToFinal []int32
@@ -370,13 +452,13 @@ func (x *execution) finishChart(ws []*worker, floats []bool, staged bool, total 
 		if fid == final.n {
 			final.n++
 			final.words = append(wordPool.Grow(final.words, stride), state...)
-			if len(plan.states) != 0 {
-				plan.adoptStates(&final.heap, final.words[fid*stride:], &stateSource{heap: &labeled.heap, words: state})
+			if cs.UseOther && len(plan.states) != 0 {
+				plan.adoptStates(finalHeap, final.words[fid*stride:], &stateSource{heap: &labeled.heap, words: state})
 			}
 
 			continue
 		}
-		plan.merge(&final.heap, final.words[fid*stride:(fid+1)*stride], &labeled.heap, state)
+		plan.merge(finalHeap, final.words[fid*stride:(fid+1)*stride], &labeled.heap, state)
 	}
 
 	if final.n == 0 {
@@ -419,7 +501,7 @@ func (x *execution) finishChart(ws []*worker, floats []bool, staged bool, total 
 	}
 
 	finalFloats := chartFloats(plan, final.words, final.n, floats)
-	m0.emit(x, final.table, final.words, &final.heap, final.n, finalFloats, finalDistinct)
+	m0.emit(x, final.table, final.words, finalHeap, final.n, finalFloats, finalDistinct)
 
 	return []*sink{&m0.sink}, nil
 }
