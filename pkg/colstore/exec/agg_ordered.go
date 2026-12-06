@@ -1315,10 +1315,11 @@ func (ow *orderedWorker) close(edges *orderedEdges) {
 // emitRuns queues runs from to end of c, each of which is a whole group.
 func (ow *orderedWorker) emitRuns(c *orderedCursor, from, end int) {
 	stride := ow.w.agg.stride
+	varCol := ow.w.q.agg.varCol
 	for from < end {
 		to := min(end, from+orderedBatch-ow.count)
 		for i, k := range ow.o.keyOf {
-			col, dst := c.cols[k], &ow.batch[i]
+			col, dst := c.cols[k], &ow.batch[varCol[i]]
 			for run := from; run < to; run++ {
 				dst.appendBytes(vec.KindString, col.Bytes(int(c.starts[run])))
 			}
@@ -1337,7 +1338,7 @@ func (ow *orderedWorker) emitRuns(c *orderedCursor, from, end int) {
 func (ow *orderedWorker) emit(g *orderedGroup) {
 	plan := ow.w.q.agg
 	for i, k := range ow.o.keyOf {
-		ow.batch[i].appendBytes(vec.KindString, g.key[k])
+		ow.batch[plan.varCol[i]].appendBytes(vec.KindString, g.key[k])
 	}
 	ow.states = append(ow.states, g.words...)
 	if plan.group >= 0 {
@@ -1356,18 +1357,27 @@ func (ow *orderedWorker) flush() {
 	}
 	q := ow.w.q
 	plan := q.agg
-	keys := len(plan.keys)
+	keyCols := len(plan.keyCols)
+	for i, kc := range plan.keyCols {
+		if kc.varIdx < 0 {
+			if ow.w.sink.top.k > 0 {
+				ow.batch[i].viewConst(kc.val, ow.count)
+			} else {
+				ow.batch[i].fillConst(kc.val, ow.count)
+			}
+		}
+	}
 	distinct := make([][]int64, plan.distinct)
 	for i := range distinct {
 		distinct[i] = ow.users
 	}
 	for i := range plan.outs {
 		if out := &plan.outs[i]; out.fn == ApproxDistinct && out.arg == ow.o.estimated {
-			copy(ow.batch[keys+i].bulkInts(ow.count), ow.users)
+			copy(ow.batch[keyCols+i].bulkInts(ow.count), ow.users)
 
 			continue
 		}
-		plan.column(&plan.outs[i], ow.states, &ow.w.agg.heap, ow.count, ow.o.floats, distinct, &ow.batch[keys+i])
+		plan.column(&plan.outs[i], ow.states, &ow.w.agg.heap, ow.count, ow.o.floats, distinct, &ow.batch[keyCols+i])
 	}
 	out, n := ow.batch, ow.count
 	if q.having != nil && !q.early {
@@ -1387,7 +1397,7 @@ func (ow *orderedWorker) flush() {
 			plan.releaseStates(&ow.w.agg.heap, ow.states[g*stride:(g+1)*stride])
 		}
 	}
-	for i := range ow.batch[:keys] {
+	for i := range ow.batch[:keyCols] {
 		ow.batch[i].reset()
 	}
 	ow.states, ow.users, ow.count = ow.states[:0], ow.users[:0], 0
@@ -1581,7 +1591,7 @@ func (x *execution) runOrdered(ctx context.Context, snap *colstore.Snapshot) (*R
 	switch {
 	case carry != nil:
 		emit()
-	case len(plan.keys) == 0:
+	case len(plan.keyCols) == 0:
 		last.emit(&orderedGroup{words: append([]int64(nil), plan.init...)})
 	}
 	last.flush()

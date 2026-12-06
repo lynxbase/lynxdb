@@ -110,36 +110,49 @@ func appendKeyBool(dst []byte, v bool) []byte {
 // expression.
 func decodeKey(key []byte, cols []colVec) {
 	for i := range cols {
-		c := &cols[i]
-		tag := key[0]
-		key = key[1:]
-		switch tag {
-		case tagFalse:
-			c.appendInt(vec.KindBool, 0)
-		case tagTrue:
-			c.appendInt(vec.KindBool, 1)
-		case tagInt:
-			c.appendInt(vec.KindInt, int64(binary.LittleEndian.Uint64(key)))
-			key = key[8:]
-		case tagFloat:
-			c.appendFloat(math.Float64frombits(binary.LittleEndian.Uint64(key)))
-			key = key[8:]
-		case tagString, tagVariant:
-			kind := vec.KindString
-			if tag == tagVariant {
-				kind = vec.KindVariant
-			}
-			size := len(key)
-			if i != len(cols)-1 {
-				n, used := binary.Uvarint(key)
-				key, size = key[used:], int(n)
-			}
-			c.appendBytes(kind, key[:size])
-			key = key[size:]
-		default:
-			c.appendNull()
-		}
+		key = decodeKeyPart(key, &cols[i], i == len(cols)-1)
 	}
+}
+
+// decodeKeyAt appends the values of an encoded key to cols[at[i]], one per
+// variable key expression.
+func decodeKeyAt(key []byte, cols []colVec, at []int) {
+	for i, col := range at {
+		key = decodeKeyPart(key, &cols[col], i == len(at)-1)
+	}
+}
+
+func decodeKeyPart(key []byte, c *colVec, last bool) []byte {
+	tag := key[0]
+	key = key[1:]
+	switch tag {
+	case tagFalse:
+		c.appendInt(vec.KindBool, 0)
+	case tagTrue:
+		c.appendInt(vec.KindBool, 1)
+	case tagInt:
+		c.appendInt(vec.KindInt, int64(binary.LittleEndian.Uint64(key)))
+		key = key[8:]
+	case tagFloat:
+		c.appendFloat(math.Float64frombits(binary.LittleEndian.Uint64(key)))
+		key = key[8:]
+	case tagString, tagVariant:
+		kind := vec.KindString
+		if tag == tagVariant {
+			kind = vec.KindVariant
+		}
+		size := len(key)
+		if !last {
+			n, used := binary.Uvarint(key)
+			key, size = key[used:], int(n)
+		}
+		c.appendBytes(kind, key[:size])
+		key = key[size:]
+	default:
+		c.appendNull()
+	}
+
+	return key
 }
 
 // keyValue returns value part of an encoded key of parts values; its bytes

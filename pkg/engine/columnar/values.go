@@ -88,7 +88,7 @@ func premapped(n ir.Node) ir.Node {
 	var mapped []string
 	for _, c := range chain {
 		for _, a := range c.Assigns {
-			if read := ir.ColumnsRead(a.Expr); len(read) > 1 || (len(read) == 1 && read[0] != a.Name) || varies(a.Expr) {
+			if read := ir.ColumnsRead(a.Expr); len(read) != 1 || read[0] != a.Name || varies(a.Expr) {
 				return n
 			}
 			mapped = append(mapped, a.Name)

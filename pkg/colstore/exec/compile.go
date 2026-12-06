@@ -194,16 +194,18 @@ func compile(snap *colstore.Snapshot, plan Node) (*query, error) {
 		if err := q.aggregate(agg); err != nil {
 			return nil, err
 		}
-		if q.agg.chart == nil {
+		if q.agg.chart == nil && !q.agg.chartDrop {
 			q.ordered = q.planOrdered(snap, scan.Filter)
 		}
-		if keys := timeKeysOf(q); keys != nil {
-			if err := q.planTimeCut(scan.Filter); err != nil {
-				return nil, err
-			}
-			// Without a time key the records only serve a time range.
-			if q.timeGranule != 0 || q.cut != nil {
-				q.timeKeys = keys
+		if !q.agg.chartDrop {
+			if keys := timeKeysOf(q); keys != nil {
+				if err := q.planTimeCut(scan.Filter); err != nil {
+					return nil, err
+				}
+				// Without a time key the records only serve a time range.
+				if q.timeGranule != 0 || q.cut != nil {
+					q.timeKeys = keys
+				}
 			}
 		}
 		q.names, q.final = q.agg.names, q.located
@@ -270,7 +272,7 @@ func compile(snap *colstore.Snapshot, plan Node) (*query, error) {
 	q.ranked = q.order
 	if agg != nil && q.limit > 0 && len(q.order) > 0 {
 		q.ranked = tiesBroken(q.order, len(q.names))
-		if q.agg.chart == nil {
+		if q.agg.chart == nil && !q.agg.chartDrop {
 			if q.least = q.planLeast(); q.least != nil {
 				q.ordered = nil
 			}
@@ -313,7 +315,7 @@ func compile(snap *colstore.Snapshot, plan Node) (*query, error) {
 		}
 		q.hide = srt.Hide
 	}
-	if q.agg != nil && q.agg.chart == nil {
+	if q.agg != nil && q.agg.chart == nil && !q.agg.chartDrop {
 		q.firstRowSkip = q.planFirstRowSkip(scan.Filter)
 	}
 	q.markScanAhead()
