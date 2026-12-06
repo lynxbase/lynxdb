@@ -367,41 +367,55 @@ type keyRange struct{ lo, hi []byte }
 // ranges returns the encoded sort keys of the rows that the strings of
 // k.In allow, as ranges in ascending order that do not overlap.
 func (k KeyFilter) ranges() []keyRange {
+	if len(k.In) == 0 {
+		return nil
+	}
 	prefix := k.prefix()
+	est := 0
+	for _, v := range k.In {
+		est += len(prefix) + len(v) + 3
+	}
+	buf := make([]byte, 0, est)
 	keys := make([][]byte, 0, len(k.In))
 	for _, v := range k.In {
-		keys = append(keys, part.AppendKeyString(append([]byte(nil), prefix...), v))
+		off := len(buf)
+		buf = append(buf, prefix...)
+		buf = part.AppendKeyString(buf, v)
+		keys = append(keys, buf[off:len(buf):len(buf)])
 	}
 	slices.SortFunc(keys, bytes.Compare)
 	keys = slices.CompactFunc(keys, bytes.Equal)
 	// The encoding of a string ends with two bytes that end no other, so no
 	// key of one value starts with the key of another.
+	hiBuf := make([]byte, 0, len(buf))
 	out := make([]keyRange, len(keys))
 	for i, key := range keys {
-		out[i] = keyRange{key, successor(key)}
+		hiBuf, out[i] = appendSuccessor(hiBuf, key)
 	}
 
 	return out
 }
 
-// successor returns the shortest key above every key that starts with key;
-// a key that starts with the encoding of a value has one.
-func successor(key []byte) []byte {
-	out := append([]byte(nil), key...)
-	for i := len(out) - 1; i >= 0; i-- {
-		if out[i] != 0xFF {
-			out[i]++
+// appendSuccessor appends the shortest key above every key that starts with
+// key into dst and returns the resulting half-open range.
+func appendSuccessor(dst, key []byte) ([]byte, keyRange) {
+	for i := len(key) - 1; i >= 0; i-- {
+		if key[i] != 0xFF {
+			off := len(dst)
+			dst = append(dst, key[:i+1]...)
+			dst[len(dst)-1]++
 
-			return out[:i+1]
+			return dst, keyRange{lo: key, hi: dst[off:len(dst):len(dst)]}
 		}
 	}
 
-	return nil
+	return dst, keyRange{lo: key}
 }
 
 // keyBlocks appends to dst the runs of blocks, first to end, of an ordered
 // part that can hold rows in ranges, in order and apart from one another.
 func keyBlocks(dst [][2]int, p *part.Part, ranges []keyRange) [][2]int {
+	numBlocks := p.NumBlocks()
 	for _, r := range ranges {
 		first, end := p.BlocksInKeyRange(r.lo, r.hi)
 		if first == end {
@@ -409,10 +423,12 @@ func keyBlocks(dst [][2]int, p *part.Part, ranges []keyRange) [][2]int {
 		}
 		if last := len(dst) - 1; last >= 0 && first <= dst[last][1] {
 			dst[last][1] = max(dst[last][1], end)
-
-			continue
+		} else {
+			dst = append(dst, [2]int{first, end})
 		}
-		dst = append(dst, [2]int{first, end})
+		if len(dst) == 1 && dst[0][0] == 0 && dst[0][1] == numBlocks {
+			break
+		}
 	}
 
 	return dst
