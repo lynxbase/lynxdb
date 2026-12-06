@@ -27,9 +27,18 @@ func (s *rowScratch) held() int {
 func (w *worker) project(n int, idx []uint32) error {
 	s := &w.row
 	s.batch = fit(s.batch, len(w.q.rowExprs))
+	placeCol := -1
 	for i, e := range w.q.rowExprs {
+		if e.op == opPlace && placeCol >= 0 {
+			copy(s.batch[i].bulkInts(n), s.batch[placeCol].ints[:n])
+
+			continue
+		}
 		if err := w.gather(e, n, idx, &s.batch[i]); err != nil {
 			return err
+		}
+		if e.op == opPlace {
+			placeCol = i
 		}
 	}
 	if w.x.emit != nil {
