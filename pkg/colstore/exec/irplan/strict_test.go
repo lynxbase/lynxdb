@@ -1,0 +1,137 @@
+package irplan
+
+import (
+	"testing"
+
+	"github.com/lynxbase/lynxdb/pkg/colstore/exec"
+	"github.com/lynxbase/lynxdb/pkg/ir"
+	"github.com/lynxbase/lynxdb/pkg/ppl"
+)
+
+func TestExprStrictFlags(t *testing.T) {
+	mustExpr := func(pplText string) *exec.Expr {
+		t.Helper()
+		res, err := ppl.Compile(pplText)
+		if err != nil {
+			t.Fatalf("compile %q: %v", pplText, err)
+		}
+		compute, ok := res.Plan.Root.(*ir.Compute)
+		if !ok || len(compute.Assigns) == 0 {
+			t.Fatalf("expected Compute root for %q, got %T", pplText, res.Plan.Root)
+		}
+		e, err := Expr(compute.Assigns[0].Expr, Options{Now: testNow})
+		if err != nil {
+			t.Fatalf("irplan.Expr %q: %v", pplText, err)
+		}
+
+		return e
+	}
+
+	strictQueries := []struct {
+		name string
+		ppl  string
+	}{
+		{"length", `source=logs | eval v = length(msg)`},
+		{"lower", `source=logs | eval v = lower(msg)`},
+		{"upper", `source=logs | eval v = upper(msg)`},
+		{"substring", `source=logs | eval v = substr(msg, 1, 4)`},
+		{"concat", `source=logs | eval v = concat(host, ':', msg)`},
+		{"abs", `source=logs | eval v = abs(status)`},
+		{"json_extract", `source=logs | eval v = json_extract(msg, '$.a')`},
+		{"json_delete", `source=logs | eval v = json_delete(msg, '$.a')`},
+		{"cast", `source=logs | eval v = cast(status as string)`},
+		{"inlist_scalar", `source=logs | eval v = status in (1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17)`},
+		{"unix_timestamp_1arg", `source=logs | eval v = unix_timestamp(ts)`},
+	}
+	for _, tc := range strictQueries {
+		t.Run("strict/"+tc.name, func(t *testing.T) {
+			e := mustExpr(tc.ppl)
+			if e.Op != exec.OpFunc {
+				t.Fatalf("got op %v, want OpFunc", e.Op)
+			}
+			if !e.Strict {
+				t.Fatalf("%s: expected Strict=true", tc.name)
+			}
+		})
+	}
+
+	// Direct ir.Index check.
+	idxExpr, err := Expr(&ir.Index{X: &ir.FieldRef{Name: "a", T: ir.Any}, Key: ir.IntLit(0), T: ir.Any}, Options{Now: testNow})
+	if err != nil {
+		t.Fatalf("ir.Index: %v", err)
+	}
+	if idxExpr.Op != exec.OpFunc || !idxExpr.Strict {
+		t.Fatalf("ir.Index: got op=%v strict=%v, want OpFunc strict=true", idxExpr.Op, idxExpr.Strict)
+	}
+
+	nonStrictQueries := []struct {
+		name string
+		ppl  string
+	}{
+		{"json_set", `source=logs | eval v = json_set(msg, '$.a', missing_field)`},
+		{"json_append", `source=logs | eval v = json_append(msg, '$.a', missing_field)`},
+		{"json_extend", `source=logs | eval v = json_extend(msg, '$.a', missing_field)`},
+		{"rand", `source=logs | eval v = rand()`},
+		{"sysdate", `source=logs | eval v = sysdate()`},
+		{"typeof", `source=logs | eval v = typeof(msg)`},
+		{"concat_ws", `source=logs | eval v = concat_ws(',', host, msg)`},
+		{"greatest", `source=logs | eval v = max(status, dur)`},
+		{"json_valid", `source=logs | eval v = json_valid(msg)`},
+		{"json_object", `source=logs | eval v = json_object('k', msg)`},
+		{"json_array", `source=logs | eval v = json_array(msg)`},
+		{"pi", `source=logs | eval v = pi()`},
+		{"e", `source=logs | eval v = e()`},
+		{"curdate", `source=logs | eval v = curdate()`},
+		{"unix_timestamp_0arg", `source=logs | eval v = unix_timestamp()`},
+	}
+	for _, tc := range nonStrictQueries {
+		t.Run("non_strict/"+tc.name, func(t *testing.T) {
+			e := mustExpr(tc.ppl)
+			if e.Op == exec.OpFunc && e.Strict {
+				t.Fatalf("%s: expected Strict=false", tc.name)
+			}
+		})
+	}
+}
+
+func TestStrictEvalNullSemanticsAndJsonMutators(t *testing.T) {
+	snap := testSnapshot(t)
+	cases := []struct {
+		name string
+		ppl  string
+		want string
+	}{
+		{
+			"isnull_on_strict_absent",
+			`source=logs | eval l = length(nope) | where isnull(l) | stats count()`,
+			"5",
+		},
+		{
+			"ispresent_on_strict_absent",
+			`source=logs | eval l = length(nope) | where ispresent(l) | stats count()`,
+			"0",
+		},
+		{
+			"json_set_with_missing_value",
+			`source=logs | eval j = json_set('{"a":1}', '$.a', nope) | stats count() by j`,
+			`5 {"a":null}`,
+		},
+		{
+			"json_append_with_missing_value",
+			`source=logs | eval j = json_append('{"a":[1]}', '$.a', nope) | stats count() by j`,
+			`5 {"a":[1,null]}`,
+		},
+		{
+			"json_extend_with_missing_value",
+			`source=logs | eval j = json_extend('{"a":[1]}', '$.a', nope) | stats count() by j`,
+			`5 {"a":[1,null]}`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := answer(t, snap, tc.ppl); got != tc.want {
+				t.Fatalf("%s: got %q, want %q", tc.ppl, got, tc.want)
+			}
+		})
+	}
+}

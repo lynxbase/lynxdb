@@ -82,8 +82,8 @@ func resultKinds(op Op, args []*sexpr) uint8 {
 	return kindBit(vec.KindBool)
 }
 
-// strict reports whether a function gives no value when an argument has
-// none.
+// strict reports whether a built-in operation gives no value when an argument
+// has none.
 func strict(op Op) bool {
 	switch op {
 	case OpIf, OpCase, OpCoalesce, OpIsNull, OpIsMissing, OpAnd, OpOr, OpFunc:
@@ -92,6 +92,10 @@ func strict(op Op) bool {
 
 	return true
 }
+
+// isStrict reports whether e gives no value when any argument is null or
+// missing.
+func (e *sexpr) isStrict() bool { return e.strict || strict(e.op) }
 
 // operand is what an expression holds in the selected rows of a block: at
 // most one column per kind, a row having a value in at most one of them.
@@ -142,10 +146,38 @@ func (o *operand) empty() bool {
 	return true
 }
 
+// emptyNonNull reports whether no row of the operand holds a non-null value.
+func (o *operand) emptyNonNull() bool {
+	for k := vec.KindBool; k <= vec.KindVariant; k++ {
+		if o.cols[k] != nil {
+			return false
+		}
+	}
+
+	return true
+}
+
 // only returns the column of an operand that holds values of one kind.
 func (o *operand) only() *vec.Column {
 	var one *vec.Column
 	for _, c := range o.cols {
+		if c == nil {
+			continue
+		}
+		if one != nil {
+			return nil
+		}
+		one = c
+	}
+
+	return one
+}
+
+// onlyNonNull returns the single non-null column of o, or nil.
+func (o *operand) onlyNonNull() *vec.Column {
+	var one *vec.Column
+	for k := vec.KindBool; k <= vec.KindVariant; k++ {
+		c := o.cols[k]
 		if c == nil {
 			continue
 		}
@@ -274,10 +306,12 @@ type scalarOut struct {
 	// boolean outcome.
 	codes  []uint8
 	bools  vec.Bitmap
-	ints   [2][]int64
-	floats [2][]float64
-	valid  [3][]uint8
-	lits   [1]uint64
+	ints       [2][]int64
+	floats     [2][]float64
+	valid      [3][]uint8
+	lits       [1]uint64
+	constInt   [1]int64
+	constFloat [1]float64
 }
 
 func (s *scalarOut) held() int {
@@ -545,28 +579,58 @@ func (w *worker) intOperand(e *sexpr, n int, idx []uint32) (operand, error) {
 	return o, nil
 }
 
-// loneDictionary returns the argument that is a dictionary column of strings
-// with fewer entries than rows while every other argument is a constant, or
-// -1.
+// loneDictionary returns the argument that is a dictionary or constant column
+// of strings while every other argument is a constant, or -1. A Dict column
+// requires fewer entries than rows; a Const column is accepted for any n > 0.
 func loneDictionary(e *sexpr, args []operand, n int) int {
-	at := -1
+	if n == 0 {
+		return -1
+	}
+	at, constAt := -1, -1
+	isStrict := e.isStrict()
 	for i := range args {
 		if e.args[i].op == OpLiteral {
 			continue
 		}
+		only := args[i].only()
+		if isStrict {
+			only = args[i].onlyNonNull()
+		}
 		c := args[i].cols[vec.KindString]
-		if at >= 0 || c == nil || args[i].only() != c || c.Layout == vec.Flat || c.DictLen() >= n {
+		if only != nil && only.Layout == vec.Const && only.Valid == nil {
+			if c != nil && only == c && c.DictLen() > 0 && constAt < 0 {
+				constAt = i
+			}
+
+			continue
+		}
+		if only == nil && args[i].empty() {
+			continue
+		}
+		if at >= 0 || c == nil || only != c || c.Layout == vec.Flat || c.DictLen() == 0 ||
+			(c.Layout != vec.Const && c.DictLen() >= n) {
 			return -1
 		}
 		at = i
 	}
+	if at >= 0 {
+		return at
+	}
 
-	return at
+	return constAt
 }
 
 // overEntries computes e once per entry of the dictionary of argument k and
 // maps the outcome to the rows.
 func (w *worker) overEntries(e *sexpr, args []operand, k, n int, idx []uint32) (operand, error) {
+	isStrict := e.isStrict()
+	if isStrict {
+		for i := range args {
+			if args[i].emptyNonNull() {
+				return operand{dense: true, computed: true}, nil
+			}
+		}
+	}
 	s := &w.outs[e.slot]
 	src, dense := args[k].cols[vec.KindString], args[k].dense
 	entries := src.DictLen()
@@ -581,7 +645,7 @@ func (w *worker) overEntries(e *sexpr, args []operand, k, n int, idx []uint32) (
 
 	// What the function gives where the column has no value.
 	var absent Value
-	if src.Valid != nil {
+	if src.Valid != nil && !isStrict {
 		base := len(w.vals)
 		vals := w.values(len(args))
 		defer func() { w.vals = w.vals[:base] }()
@@ -597,12 +661,106 @@ func (w *worker) overEntries(e *sexpr, args []operand, k, n int, idx []uint32) (
 			absent.Bytes = s.absent
 		}
 	}
+	if res.empty() && absent.IsNull() {
+		return operand{dense: true, computed: true}, nil
+	}
+	if src.Layout == vec.Const && absent.IsNull() {
+		v := res.at(0)
+		if v.IsNull() {
+			return operand{dense: true, computed: true}, nil
+		}
+		rows, outDense := src.Rows, dense
+		if src.Valid == nil && idx != nil && !dense {
+			rows, outDense = n, true
+		}
+		c := &s.dict
+		*c = vec.Column{Kind: v.Kind, Layout: vec.Const, Rows: rows, Valid: src.Valid}
+		switch v.Kind {
+		case vec.KindBool:
+			s.lits[0] = uint64(btoi(v.Bool))
+			c.Bools = s.lits[:]
+		case vec.KindInt:
+			s.constInt[0] = v.Int
+			c.Ints = s.constInt[:]
+		case vec.KindFloat:
+			s.constFloat[0] = v.Float
+			c.Floats = s.constFloat[:]
+		case vec.KindString, vec.KindVariant:
+			rc := res.cols[v.Kind]
+			c.Offsets, c.Data = rc.Offsets[:2], rc.Data
+		}
+		o := operand{dense: outDense, computed: true}
+		o.cols[v.Kind] = c
+
+		return o, nil
+	}
 	if c := res.cols[vec.KindBool]; c != nil && c.Valid == nil && res.only() == c && absent.IsNull() && src.Layout == vec.Dict {
+		firstBit := c.Bools.Get(0)
+		same := true
+		for code := 1; code < entries; code++ {
+			if c.Bools.Get(code) != firstBit {
+				same = false
+
+				break
+			}
+		}
+		if same {
+			s.lits[0] = uint64(btoi(firstBit))
+			rows, outDense := src.Rows, dense
+			if src.Valid == nil && idx != nil && !dense {
+				rows, outDense = n, true
+			}
+			s.dict = vec.Column{Kind: vec.KindBool, Layout: vec.Const, Rows: rows, Valid: src.Valid, Bools: s.lits[:]}
+			o := operand{dense: outDense, computed: true}
+			o.cols[vec.KindBool] = &s.dict
+
+			return o, nil
+		}
 		// The outcome of each entry goes to the rows through their codes.
 		table := sized(s.buf, max(entries, 256))
 		s.buf = table
 		for code := 0; code < entries; code++ {
 			table[code] = uint8(0) - uint8(c.Bools[code>>6]>>(uint(code)&63)&1)
+		}
+		if idx != nil && !dense && n < src.Rows/4 {
+			s.bools = sized(s.bools, vec.BitmapWords(n))
+			clear(s.bools)
+			var outValid vec.Bitmap
+			if src.Valid != nil {
+				outValid = s.row.cols[vec.KindBool].UseValid(n)
+			}
+			if len(src.Codes8) != 0 {
+				codes := src.Codes8
+				for j, r := range idx[:n] {
+					if outValid != nil {
+						if !src.Valid.Get(int(r)) {
+							continue
+						}
+						outValid.Set(j)
+					}
+					if table[codes[r]] != 0 {
+						s.bools.Set(j)
+					}
+				}
+			} else {
+				codes := src.Codes16
+				for j, r := range idx[:n] {
+					if outValid != nil {
+						if !src.Valid.Get(int(r)) {
+							continue
+						}
+						outValid.Set(j)
+					}
+					if table[codes[r]] != 0 {
+						s.bools.Set(j)
+					}
+				}
+			}
+			s.dict = vec.Column{Kind: vec.KindBool, Layout: vec.Flat, Rows: n, Valid: outValid, Bools: s.bools}
+			o := operand{dense: true, computed: true}
+			o.cols[vec.KindBool] = &s.dict
+
+			return o, nil
 		}
 		mask := sized(s.valid[2], src.Rows)
 		s.valid[2] = mask
@@ -656,27 +814,65 @@ func (w *worker) values(n int) []Value {
 
 // byRow computes e row by row from the values of its arguments.
 func (w *worker) byRow(e *sexpr, args []operand, n int, idx []uint32, b *builder) (operand, error) {
+	b.begin(n)
+	if n == 0 {
+		return b.finish()
+	}
 	s := &w.outs[e.slot]
 	base := len(w.vals)
 	vals := w.values(len(args))
-	b.begin(n)
 	// A function that needs every argument skips the rows that an argument
 	// with few values does not have.
 	var sparse vec.Bitmap
 	sparseDense := false
-	if strict(e.op) {
+	isStrict := e.isStrict()
+	if isStrict {
 		for i := range args {
-			if args[i].empty() {
+			if args[i].emptyNonNull() {
 				w.vals = w.vals[:base]
 
 				return b.finish()
 			}
-			if c := args[i].only(); c != nil && c.Valid != nil && sparse == nil {
+			if c := args[i].onlyNonNull(); c != nil && c.Valid != nil && sparse == nil {
 				sparse, sparseDense = c.Valid, args[i].dense
 			}
 		}
 	}
 	buf := s.buf
+	if idx == nil && sparse != nil {
+		words := vec.BitmapWords(n)
+		for wi := 0; wi < words; wi++ {
+			word := sparse[wi]
+			if word == 0 {
+				continue
+			}
+			baseRow := wi << 6
+			for ; word != 0; word &= word - 1 {
+				j := baseRow + bits.TrailingZeros64(word)
+				if j >= n {
+					break
+				}
+				nullArg := false
+				for i := range args {
+					vals[i] = args[i].at(j)
+					if vals[i].IsNull() {
+						nullArg = true
+
+						break
+					}
+				}
+				if nullArg {
+					continue
+				}
+				var v Value
+				v, buf = w.value(e, vals, buf[:0])
+				b.put(j, v)
+			}
+		}
+		s.buf, w.vals = buf, w.vals[:base]
+
+		return b.finish()
+	}
 	for j := 0; j < n; j++ {
 		r := j
 		if idx != nil {
@@ -685,12 +881,21 @@ func (w *worker) byRow(e *sexpr, args []operand, n int, idx []uint32, b *builder
 		if sparse != nil && ((sparseDense && !sparse.Get(j)) || (!sparseDense && !sparse.Get(r))) {
 			continue
 		}
+		nullArg := false
 		for i := range args {
 			if args[i].dense {
 				vals[i] = args[i].at(j)
 			} else {
 				vals[i] = args[i].at(r)
 			}
+			if isStrict && vals[i].IsNull() {
+				nullArg = true
+
+				break
+			}
+		}
+		if nullArg {
+			continue
 		}
 		var v Value
 		v, buf = w.value(e, vals, buf[:0])
