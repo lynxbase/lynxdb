@@ -27,9 +27,42 @@ const (
 	hashSeed = 14695981039346656037
 	hashMul  = 0x9e3779b97f4a7c15
 
+	// MinPrefixLen is the shortest folded token prefix in bytes indexed in a
+	// token filter.
+	MinPrefixLen = 4
+
+	prefix4Seed = 0x517cc1b727220a95
+	numberSeed  = 0x2545f4914f6cdd1d
+	numberMul   = 0xbf58476d1ce4e5b9
+
 	lowBits  = 0x0101010101010101
 	highBits = 0x8080808080808080
 )
+
+// PrefixHash returns the filter hash for the first MinPrefixLen folded bytes
+// of prefix, or 0 if prefix is shorter than MinPrefixLen.
+func PrefixHash(prefix []byte) uint64 {
+	if len(prefix) < MinPrefixLen {
+		return 0
+	}
+
+	return prefix4Hash(uint64(binary.LittleEndian.Uint32(prefix)))
+}
+
+// PrefixHashWord returns the filter hash for the first MinPrefixLen folded
+// bytes stored in the low 32 bits of head (little-endian).
+func PrefixHashWord(head uint64) uint64 {
+	return prefix4Hash(uint64(uint32(head)))
+}
+
+func prefix4Hash(first4 uint64) uint64 {
+	return mum(prefix4Seed^first4, hashMul)
+}
+
+// NumberHash returns the filter hash for a non-negative integer value.
+func NumberHash(n uint64) uint64 {
+	return mum(mum(numberSeed^n, hashMul), numberMul)
+}
 
 // mum folds the 128-bit product of a and b into 64 bits.
 func mum(a, b uint64) uint64 {
@@ -144,13 +177,20 @@ func loadTail(text []byte, rem int) uint64 {
 }
 
 // AppendHashes appends the hash of every token of text to dst.
-func AppendHashes(dst []uint64, text []byte) []uint64 { return appendHashes(dst, text, nil) }
+func AppendHashes(dst []uint64, text []byte) []uint64 { return appendHashes(dst, text, nil, false) }
+
+// AppendHashesWithPrefixes appends the hash of every token of text to dst,
+// together with the MinPrefixLen-byte prefix hash of every token whose folded
+// form is at least MinPrefixLen bytes long.
+func AppendHashesWithPrefixes(dst []uint64, text []byte) []uint64 {
+	return appendHashes(dst, text, nil, true)
+}
 
 // AppendHashesSpans is AppendHashes that also appends to spans the start
 // and the end of each token in text, a pair for each hash.
 func AppendHashesSpans(dst []uint64, spans []uint32, text []byte) ([]uint64, []uint32) {
 	sp := spanSink{out: spans}
-	dst = appendHashes(dst, text, &sp)
+	dst = appendHashes(dst, text, &sp, false)
 
 	return dst, sp.out
 }
@@ -166,10 +206,14 @@ type spanSink struct {
 func (sp *spanSink) end(to int) { sp.out = append(sp.out, uint32(sp.from), uint32(to)) }
 
 // appendHashes is AppendHashes, keeping the spans of the tokens in sp when
-// it is not nil.
-func appendHashes(dst []uint64, text []byte, sp *spanSink) []uint64 {
+// it is not nil and emitting MinPrefixLen-byte prefix hashes when withPrefix
+// is set.
+func appendHashes(dst []uint64, text []byte, sp *spanSink, withPrefix bool) []uint64 {
 	// The token in progress: h has absorbed its full words, acc holds the
-	// n%8 bytes after them.
+	// n%8 bytes after them. While n < 8, acc holds the token's first n folded
+	// bytes in little-endian order, so emitting the 4-byte prefix hash on the
+	// first 8-byte flush (n < 8) or at token end (4 <= n < 8) captures every
+	// token of length >= 4 exactly once.
 	var (
 		h      uint64 = hashSeed
 		acc    uint64
@@ -191,8 +235,13 @@ func appendHashes(dst []uint64, text []byte, sp *spanSink) []uint64 {
 					sp.from = 0
 					sp.end(len(text))
 				}
+				fw := w | letter>>2
+				dst = append(dst, mum(hashSeed^fw, hashMul))
+				if withPrefix && len(text) >= MinPrefixLen {
+					dst = append(dst, prefix4Hash(uint64(uint32(fw))))
+				}
 
-				return append(dst, mum(hashSeed^(w|letter>>2), hashMul))
+				return dst
 			}
 		}
 	}
@@ -209,7 +258,7 @@ func appendHashes(dst []uint64, text []byte, sp *spanSink) []uint64 {
 			// Walk up to the last byte of this window that is outside ASCII.
 			limit := i + (bits.Len64(w&highBits)+7)>>3
 			var m bool
-			dst, i, h, acc, n, m = appendRunes(dst, text, i, limit, h, acc, n, sp)
+			dst, i, h, acc, n, m = appendRunes(dst, text, i, limit, h, acc, n, sp, withPrefix)
 			marked = marked || m
 
 			continue
@@ -227,7 +276,11 @@ func appendHashes(dst []uint64, text []byte, sp *spanSink) []uint64 {
 				sp.from = at
 			}
 			k := (n & 7) * 8
-			h = mum(h^(acc|w<<k), hashMul)
+			word := acc | w<<k
+			if withPrefix && n < 8 {
+				dst = append(dst, prefix4Hash(uint64(uint32(word))))
+			}
+			h = mum(h^word, hashMul)
 			// A shift by 64 when k is 0 must give 0, hence the two steps.
 			acc = (w >> 1) >> (63 - k)
 			n += 8
@@ -236,6 +289,9 @@ func appendHashes(dst []uint64, text []byte, sp *spanSink) []uint64 {
 		}
 		if alnum&0x80 == 0 && n != 0 {
 			dst = append(dst, mum(h^acc, hashMul))
+			if withPrefix && n >= MinPrefixLen && n < 8 {
+				dst = append(dst, prefix4Hash(uint64(uint32(acc))))
+			}
 			if sp != nil {
 				sp.end(at)
 			}
@@ -258,6 +314,9 @@ func appendHashes(dst []uint64, text []byte, sp *spanSink) []uint64 {
 			k := (n & 7) * 8
 			acc |= seg << k
 			if k+run >= 64 {
+				if withPrefix && n < 8 {
+					dst = append(dst, prefix4Hash(uint64(uint32(acc))))
+				}
 				h = mum(h^acc, hashMul)
 				acc = (seg >> 1) >> (63 - k)
 			}
@@ -267,6 +326,9 @@ func appendHashes(dst []uint64, text []byte, sp *spanSink) []uint64 {
 				break
 			}
 			dst = append(dst, mum(h^acc, hashMul))
+			if withPrefix && n >= MinPrefixLen && n < 8 {
+				dst = append(dst, prefix4Hash(uint64(uint32(acc))))
+			}
 			if sp != nil {
 				sp.end(at + int(last>>3) + 1)
 			}
@@ -275,6 +337,9 @@ func appendHashes(dst []uint64, text []byte, sp *spanSink) []uint64 {
 	}
 	if n != 0 {
 		dst = append(dst, mum(h^acc, hashMul))
+		if withPrefix && n >= MinPrefixLen && n < 8 {
+			dst = append(dst, prefix4Hash(uint64(uint32(acc))))
+		}
 		if sp != nil {
 			sp.end(len(text))
 		}
@@ -286,7 +351,7 @@ func appendHashes(dst []uint64, text []byte, sp *spanSink) []uint64 {
 			sp.out = sp.out[:spanStart]
 		}
 
-		return appendHashesSlowly(dst[:start], text, sp)
+		return appendHashesSlowly(dst[:start], text, sp, withPrefix)
 	}
 
 	return dst
@@ -295,7 +360,7 @@ func appendHashes(dst []uint64, text []byte, sp *spanSink) []uint64 {
 // appendHashesSlowly is AppendHashes one rune at a time, with the folding
 // of U+0130 and U+212A decided per token, keeping spans in sp as
 // appendHashes does.
-func appendHashesSlowly(dst []uint64, text []byte, sp *spanSink) []uint64 {
+func appendHashesSlowly(dst []uint64, text []byte, sp *spanSink, withPrefix bool) []uint64 {
 	var folded, kept []byte
 	wide := false
 	flush := func(to int) {
@@ -307,6 +372,9 @@ func appendHashesSlowly(dst []uint64, text []byte, sp *spanSink) []uint64 {
 			token = kept
 		}
 		dst = append(dst, hashToken(token))
+		if withPrefix && len(token) >= MinPrefixLen {
+			dst = append(dst, PrefixHash(token))
+		}
 		if sp != nil {
 			sp.end(to)
 		}
@@ -364,7 +432,7 @@ func hashToken(token []byte) uint64 {
 // rune at a time, until the next eight bytes are ASCII again, keeping
 // spans in sp as appendHashes does. It reports whether it met U+0130 or
 // U+212A.
-func appendRunes(dst []uint64, text []byte, i, limit int, h, acc uint64, n uint, sp *spanSink) ([]uint64, int, uint64, uint64, uint, bool) {
+func appendRunes(dst []uint64, text []byte, i, limit int, h, acc uint64, n uint, sp *spanSink, withPrefix bool) ([]uint64, int, uint64, uint64, uint, bool) {
 	marked := false
 	for {
 		if i >= limit {
@@ -411,6 +479,9 @@ func appendRunes(dst []uint64, text []byte, i, limit int, h, acc uint64, n uint,
 			k := (n & 7) * 8
 			acc |= seg << k
 			if k+8*m >= 64 {
+				if withPrefix && n < 8 {
+					dst = append(dst, prefix4Hash(uint64(uint32(acc))))
+				}
 				h = mum(h^acc, hashMul)
 				acc = (seg >> 1) >> (63 - k)
 			}
@@ -424,6 +495,9 @@ func appendRunes(dst []uint64, text []byte, i, limit int, h, acc uint64, n uint,
 		if entry == 0 {
 			if n != 0 {
 				dst = append(dst, mum(h^acc, hashMul))
+				if withPrefix && n >= MinPrefixLen && n < 8 {
+					dst = append(dst, prefix4Hash(uint64(uint32(acc))))
+				}
 				if sp != nil {
 					sp.end(at)
 				}
@@ -437,6 +511,9 @@ func appendRunes(dst []uint64, text []byte, i, limit int, h, acc uint64, n uint,
 		k := (n & 7) * 8
 		acc |= seg << k
 		if k+8*m >= 64 {
+			if withPrefix && n < 8 {
+				dst = append(dst, prefix4Hash(uint64(uint32(acc))))
+			}
 			h = mum(h^acc, hashMul)
 			acc = (seg >> 1) >> (63 - k)
 		}

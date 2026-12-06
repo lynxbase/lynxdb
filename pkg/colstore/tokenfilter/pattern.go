@@ -370,6 +370,62 @@ func (p Pattern) Tokens(dst []uint64) []uint64 {
 	return appendLongestFirst(dst, p.tokens())
 }
 
+// PrefixHashes appends the MinPrefixLen-byte prefix hashes required by any
+// text holding p, which a token filter carrying prefix hashes can rule out.
+func (p Pattern) PrefixHashes(dst []uint64) []uint64 {
+	if p.phrase != nil {
+		if p.phrase.prefix && len(p.phrase.words) > 0 {
+			if last := p.phrase.words[len(p.phrase.words)-1].text; len(last) >= MinPrefixLen {
+				dst = append(dst, PrefixHash(last))
+			}
+		}
+
+		return dst
+	}
+	if p.token != nil {
+		if p.token.glob != nil {
+			pat := p.token.glob.pat
+			end := bytes.IndexAny(pat, "*?")
+			if end < 0 {
+				end = len(pat)
+			}
+			if end >= MinPrefixLen {
+				dst = append(dst, PrefixHash(pat[:end]))
+			}
+		}
+
+		return dst
+	}
+	if p.re != nil || !p.endInToken || p.wordEnd || pieceAfter(p.needle) != 0 {
+		return dst
+	}
+	tokens := splitTokens(nil, p.needle)
+	if len(tokens) == 0 {
+		return dst
+	}
+	last := tokens[len(tokens)-1]
+	if len(tokens) == 1 && (!p.wordStart || !p.startInToken || pieceBefore(p.needle) != 0) {
+		return dst
+	}
+	if !p.fold {
+		for i := 0; i < len(last); {
+			r, sz := utf8.DecodeRune(last[i:])
+			if foldsToASCII(r) {
+				return dst
+			}
+			i += sz
+		}
+		last = appendLower(nil, last)
+	} else if p.foldMask == nil && len(tokens) > 1 && isASCII(last) && bytes.ContainsAny(last, "ik") {
+		return dst
+	}
+	if len(last) >= MinPrefixLen {
+		dst = append(dst, PrefixHash(last))
+	}
+
+	return dst
+}
+
 // oneToken reports whether a text holds the pattern exactly when it holds
 // one token, the pattern's own: whether it is a whole word of one token that
 // ignores case.
