@@ -2,6 +2,7 @@ package pipeline
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
 	"math"
 	"slices"
@@ -28,11 +29,6 @@ type ChartSeriesSpec struct {
 	UseNull    bool
 	NullStr    string
 	OtherStr   string
-}
-
-type chartGroupKey struct {
-	rowKey   string
-	seriesID int32
 }
 
 type chartGroup struct {
@@ -86,9 +82,10 @@ type ChartSeriesIterator struct {
 	acc     *exec.Accumulator
 	args    []exec.Value
 	vals    []exec.Value
-	fields  fields
-	key     []byte
-	emitted bool
+	fields    fields
+	key       []byte
+	nullBytes []byte
+	emitted   bool
 }
 
 // NewChartSeriesIterator returns the row-pipeline operator for ChartSeries.
@@ -103,10 +100,11 @@ func NewChartSeriesIterator(child Iterator, spec ChartSeriesSpec) (*ChartSeriesI
 	}
 
 	return &ChartSeriesIterator{
-		child: child,
-		spec:  spec,
-		acc:   acc,
-		args:  make([]exec.Value, len(spec.Aggs)),
+		child:     child,
+		spec:      spec,
+		acc:       acc,
+		args:      make([]exec.Value, len(spec.Aggs)),
+		nullBytes: []byte(spec.NullStr),
 	}, nil
 }
 
@@ -141,7 +139,7 @@ func (c *ChartSeriesIterator) Next(ctx context.Context) (*Batch, error) {
 
 	seriesMap := map[string]int32{}
 	var seriesLabels []string
-	groups := map[chartGroupKey]int{}
+	groups := map[string]int{}
 	var meta []chartGroup
 
 	row := map[string]event.Value{}
@@ -158,27 +156,30 @@ func (c *ChartSeriesIterator) Next(ctx context.Context) (*Batch, error) {
 		}
 		for i := 0; i < batch.Len; i++ {
 			batch.RowInto(i, row)
-			label, ok := c.formatSeries(row)
+			labelBytes, ok := c.formatSeries(row)
 			if !ok {
 				continue
 			}
-			sid, seen := seriesMap[label]
+			sid, seen := seriesMap[string(labelBytes)]
 			if !seen {
+				lbl := string(labelBytes)
 				sid = int32(len(seriesLabels))
-				seriesMap[label] = sid
-				seriesLabels = append(seriesLabels, label)
+				seriesMap[lbl] = sid
+				seriesLabels = append(seriesLabels, lbl)
 			}
 			c.fields.reset(row)
 			c.key = c.key[:0]
 			for _, k := range c.spec.RowKeys {
 				c.key = exec.AppendKey(c.key, c.fields.Field(k))
 			}
-			gk := chartGroupKey{rowKey: string(c.key), seriesID: sid}
-			g, exists := groups[gk]
+			rowKeyEnd := len(c.key)
+			c.key = binary.LittleEndian.AppendUint32(c.key, uint32(sid))
+			g, exists := groups[string(c.key)]
 			if !exists {
+				fullKey := string(c.key)
 				g = len(meta)
-				groups[gk] = g
-				meta = append(meta, chartGroup{rowKey: gk.rowKey, seriesID: sid})
+				groups[fullKey] = g
+				meta = append(meta, chartGroup{rowKey: fullKey[:rowKeyEnd], seriesID: sid})
 			}
 			at := c.readArgs(row)
 			c.acc.Add(g, c.args, at)
@@ -284,26 +285,26 @@ func (c *ChartSeriesIterator) Next(ctx context.Context) (*Batch, error) {
 	return out, nil
 }
 
-func (c *ChartSeriesIterator) formatSeries(row map[string]event.Value) (string, bool) {
+func (c *ChartSeriesIterator) formatSeries(row map[string]event.Value) ([]byte, bool) {
 	sv := c.spec.SeriesExpr.Exec(row)
 	if sv.IsNull() {
 		if !c.spec.UseNull {
-			return "", false
+			return nil, false
 		}
 
-		return c.spec.NullStr, true
+		return c.nullBytes, true
 	}
 	if sv.Kind == vec.KindString {
-		return string(sv.Bytes), true
+		return sv.Bytes, true
 	}
 	lv := c.spec.LabelExpr.Exec(row)
 	if lv.IsNull() {
 		if !c.spec.UseNull {
-			return "", false
+			return nil, false
 		}
 
-		return c.spec.NullStr, true
+		return c.nullBytes, true
 	}
 
-	return string(lv.Bytes), true
+	return lv.Bytes, true
 }
