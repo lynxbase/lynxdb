@@ -566,7 +566,7 @@ func (w *worker) markOpen(p *pred) bool {
 		}
 
 		return true
-	case predStrEq, predStr, predNum, predBool:
+	case predStrEq, predStr, predNum, predNumIn, predBool:
 		w.unset[p.path] = true
 
 		return true

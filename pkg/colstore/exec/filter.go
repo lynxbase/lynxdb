@@ -3,6 +3,7 @@ package exec
 import (
 	"bytes"
 	"math"
+	"slices"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
 	"github.com/lynxbase/lynxdb/pkg/colstore/variant"
@@ -305,6 +306,32 @@ func (w *worker) decide(p *pred) verdict {
 		if v != all && p.onFloat {
 			if ref := w.ref(p.path, vec.KindFloat); ref != nil {
 				f := p.floats(ref.MinFloat, ref.MaxFloat, ref.NoNaN())
+				if f == all && ref.Count != w.rows {
+					f = some
+				}
+				switch {
+				case f == all:
+					return all
+				case f == some:
+					v = some
+				}
+			}
+		}
+
+		return v
+	case predNumIn:
+		v := none
+		if p.onInt {
+			if ref := w.ref(p.path, vec.KindInt); ref != nil {
+				v = p.nums.decideInts(ref.MinInt, ref.MaxInt)
+				if v == all && ref.Count != w.rows {
+					v = some
+				}
+			}
+		}
+		if v != all && p.onFloat {
+			if ref := w.ref(p.path, vec.KindFloat); ref != nil {
+				f := p.nums.decideFloats(ref.MinFloat, ref.MaxFloat, ref.NoNaN())
 				if f == all && ref.Count != w.rows {
 					f = some
 				}
@@ -921,6 +948,8 @@ func (w *worker) eval(p *pred, depth int) (verdict, error) {
 		return w.evalStr(p, depth)
 	case predNum:
 		return w.evalNum(p, depth)
+	case predNumIn:
+		return w.evalNumIn(p, depth)
 	case predBool:
 		return w.evalBool(p, depth)
 	case predInts:
@@ -961,13 +990,26 @@ func (w *worker) evalAnd(p *pred, depth int, have bool) (verdict, error) {
 			// Once the arguments before leave a few rows, the strings of those
 			// rows are searched one by one: cheaper than a pass over all of
 			// them.
-			if have && a.kind == predStr && a.op == OpMatch && !listed {
-				used, err := w.matchSelected(a, acc, w.selectedShare(a))
-				if err != nil || used && len(acc.list) == 0 {
-					return none, err
-				}
-				if used {
-					continue
+			if have && !listed {
+				if sp := w.openStrPred(a); sp != nil {
+					var used bool
+					var err error
+					switch sp.op {
+					case OpMatch:
+						used, err = w.matchSelected(sp, acc, w.selectedShare(sp))
+					case OpIn:
+						used, err = w.inSelected(sp, acc)
+					default:
+						if acc.listed && len(acc.list) <= w.rows/4 {
+							used, err = w.filterSelectedStrings(sp.path, acc, sp.test)
+						}
+					}
+					if err != nil || used && len(acc.list) == 0 {
+						return none, err
+					}
+					if used {
+						continue
+					}
 				}
 			}
 			v, err := w.eval(a, depth+1)
@@ -1148,6 +1190,334 @@ func (w *worker) matchSelected(p *pred, s *selection, share int) (bool, error) {
 	}
 	s.list = out
 	return true, nil
+}
+
+// openStrPred returns the single predStr that a reduces to on the open block,
+// or nil when a is not a predStr or has another branch left open by decide.
+// This lets evalAnd narrow per-kind Or(OpIn, OpInNum) filters on string-only
+// blocks without altering mixed-kind blocks.
+func (w *worker) openStrPred(a *pred) *pred {
+	if a.kind == predStr {
+		return a
+	}
+	if a.kind != predOr {
+		return nil
+	}
+	var open *pred
+	for _, b := range a.args {
+		switch w.decide(b) {
+		case none:
+			continue
+		case all:
+			return nil
+		default:
+			if open != nil || b.kind != predStr || b.op == OpMatch {
+				return nil
+			}
+			open = b
+		}
+	}
+
+	return open
+}
+
+// inSelected narrows a sparse selection s in place for an OpIn predicate
+// when at most a quarter of the block survives. It reports whether it handled p.
+func (w *worker) inSelected(p *pred, s *selection) (bool, error) {
+	if !s.listed {
+		if vec.MaskCount(s.mask) > w.rows/4 {
+			return false, nil
+		}
+		s.list = vec.MaskIndexes(s.list[:0], s.mask)
+		s.listed = true
+	}
+	if len(s.list) > w.rows/4 {
+		return false, nil
+	}
+	set := p.set
+
+	return w.filterSelectedStrings(p.path, s, func(v []byte) bool {
+		_, ok := set[string(v)]
+
+		return ok
+	})
+}
+
+// filterSelectedStrings refines an ascending listed selection s in place
+// against the string column at path using match, reading only the selected
+// rows where the column's encoding supports it (const, shared, paged,
+// blobPacked, timed, and dictionary codes).
+func (w *worker) filterSelectedStrings(path int, s *selection, match func([]byte) bool) (bool, error) {
+	if len(s.list) == 0 {
+		return true, nil
+	}
+	if w.shared != nil {
+		c := w.sharedColumn(path, vec.KindString)
+		if c == nil {
+			s.list = s.list[:0]
+
+			return true, nil
+		}
+		w.filterDecodedStrings(c, s, match)
+
+		return true, nil
+	}
+	ref := w.ref(path, vec.KindString)
+	if ref == nil {
+		s.list = s.list[:0]
+
+		return true, nil
+	}
+	if slot := path*kindSlots + int(vec.KindString) - 1; w.state[slot] == slotDecoded {
+		w.filterDecodedStrings(&w.cols[slot], s, match)
+
+		return true, nil
+	}
+	if ref.Const() {
+		if !match(ref.ConstBytes()) {
+			s.list = s.list[:0]
+
+			return true, nil
+		}
+		if ref.Count < w.rows {
+			valid, err := w.presence(path, vec.KindString)
+			if err != nil {
+				return false, err
+			}
+			if valid != nil {
+				s.list = vec.IndexesAndBitmap(s.list, valid)
+			}
+		}
+
+		return true, nil
+	}
+	if ref.Shared() || ref.Timed() {
+		if err := w.b.DecodeRows(ref, s.list, &w.candText); err != nil {
+			return false, err
+		}
+		w.decoded = true
+		w.filterDecodedStrings(&w.candText, s, match)
+
+		return true, nil
+	}
+	if ref.Dict() {
+		return w.filterSelectedDict(path, ref, s, match)
+	}
+	if ref.Paged() {
+		if ref.Count < w.rows {
+			valid, err := w.presence(path, vec.KindString)
+			if err != nil {
+				return false, err
+			}
+			if valid != nil {
+				s.list = vec.IndexesAndBitmap(s.list, valid)
+				if len(s.list) == 0 {
+					return true, nil
+				}
+			}
+		}
+		read, pages, err := w.b.TextOf(ref, s.list, &w.candText)
+		if err != nil {
+			return false, err
+		}
+		w.decoded = true
+		w.pagesRead += int64(read)
+		w.pagesSkipped += int64(pages - read)
+		t := &w.candText
+		out := s.list[:0]
+		for k, r := range s.list {
+			if match(t.Data[t.Offsets[k]:t.Offsets[k+1]]) {
+				out = append(out, r)
+			}
+		}
+		s.list = out
+
+		return true, nil
+	}
+	// Try indexed packed reads on encFlat + blobPacked without decoding the
+	// entire column.
+	if ref.Count < w.rows {
+		valid, err := w.presence(path, vec.KindString)
+		if err != nil {
+			return false, err
+		}
+		if valid != nil {
+			s.list = vec.IndexesAndBitmap(s.list, valid)
+			if len(s.list) == 0 {
+				return true, nil
+			}
+		}
+	}
+	if used, err := w.b.PackedTextOf(ref, s.list, &w.candText); err != nil {
+		return false, err
+	} else if used {
+		w.decoded = true
+		t := &w.candText
+		out := s.list[:0]
+		for k, r := range s.list {
+			if match(t.Data[t.Offsets[k]:t.Offsets[k+1]]) {
+				out = append(out, r)
+			}
+		}
+		s.list = out
+
+		return true, nil
+	}
+	c, err := w.column(path, vec.KindString)
+	if err != nil {
+		return false, err
+	}
+	if c == nil {
+		s.list = s.list[:0]
+
+		return true, nil
+	}
+	w.filterDecodedStrings(c, s, match)
+
+	return true, nil
+}
+
+// filterSelectedDict refines s in place against a block-local dictionary
+// column, decoding and probing only the dictionary entries referenced by s.
+func (w *worker) filterSelectedDict(path int, ref *part.ColumnRef, s *selection, match func([]byte) bool) (bool, error) {
+	var c *vec.Column
+	var packed bool
+	if ref.Paged() {
+		var err error
+		if c, err = w.entryCodes(path); err != nil {
+			return false, err
+		}
+	} else {
+		ec := &w.entryCols[path]
+		if w.entryColsOK[path] {
+			c, packed = ec, true
+		} else {
+			_, ok, err := w.b.DecodePackedCodes(ref, ec)
+			if err != nil {
+				return false, err
+			}
+			if ok {
+				w.entryColsOK[path] = true
+				c, packed = ec, true
+			}
+		}
+	}
+	if c == nil {
+		var err error
+		if c, err = w.column(path, vec.KindString); err != nil {
+			return false, err
+		}
+		if c == nil {
+			s.list = s.list[:0]
+
+			return true, nil
+		}
+		w.filterDecodedStrings(c, s, match)
+
+		return true, nil
+	}
+	if c.Valid != nil {
+		s.list = vec.IndexesAndBitmap(s.list, c.Valid)
+		if len(s.list) == 0 {
+			w.decoded = true
+
+			return true, nil
+		}
+	}
+	cands := w.cands[:0]
+	for _, r := range s.list {
+		cands = append(cands, uint32(c.Code(int(r))))
+	}
+	slices.Sort(cands)
+	cands = slices.Compact(cands)
+	w.cands = cands
+	if packed {
+		used, err := w.b.PackedTextOf(ref, cands, &w.candText)
+		if err != nil {
+			return false, err
+		}
+		if !used {
+			return false, part.ErrCorrupt
+		}
+	} else {
+		read, pages, err := w.b.TextOf(ref, cands, &w.candText)
+		if err != nil {
+			return false, err
+		}
+		w.pagesRead += int64(read)
+		w.pagesSkipped += int64(pages - read)
+	}
+	w.decoded = true
+	w.table = sized(w.table, max(int(cands[len(cands)-1])+1, 256))
+	tab := w.table
+	t := &w.candText
+	for k, code := range cands {
+		if match(t.Data[t.Offsets[k]:t.Offsets[k+1]]) {
+			tab[code] = 1
+		} else {
+			tab[code] = 0
+		}
+	}
+	out := s.list[:0]
+	for _, r := range s.list {
+		if tab[c.Code(int(r))] != 0 {
+			out = append(out, r)
+		}
+	}
+	s.list = out
+
+	return true, nil
+}
+
+// filterDecodedStrings refines s in place against an already-decoded string
+// column, probing each referenced dictionary code at most once.
+func (w *worker) filterDecodedStrings(c *vec.Column, s *selection, match func([]byte) bool) {
+	switch c.Layout {
+	case vec.Const:
+		if !match(c.DictValue(0)) {
+			s.list = s.list[:0]
+
+			return
+		}
+		if c.Valid != nil {
+			s.list = vec.IndexesAndBitmap(s.list, c.Valid)
+		}
+	case vec.Dict:
+		n := c.DictLen()
+		w.table = sized(w.table, max(n, 256))
+		tab := w.table[:n]
+		clear(tab)
+		out := s.list[:0]
+		for _, r := range s.list {
+			ri := int(r)
+			if !c.IsValid(ri) {
+				continue
+			}
+			code := c.Code(ri)
+			st := tab[code]
+			if st == 0 {
+				if match(c.DictValue(code)) {
+					st = 2
+				} else {
+					st = 1
+				}
+				tab[code] = st
+			}
+			if st == 2 {
+				out = append(out, r)
+			}
+		}
+		s.list = out
+	default:
+		out := s.list[:0]
+		for _, r := range s.list {
+			ri := int(r)
+			if c.IsValid(ri) && match(c.Data[c.Offsets[ri]:c.Offsets[ri+1]]) {
+				out = append(out, r)
+			}
+		}
+		s.list = out
+	}
 }
 
 // intersect keeps in acc the rows that other selects too.
@@ -1644,6 +2014,143 @@ func (w *worker) evalFloatColumn(p *pred, depth int) (verdict, error) {
 	}
 	m := w.mask(depth)
 	compareFloatsTo(m, p.op, c.Floats[:w.rows], p.f)
+	if c.Valid != nil {
+		vec.MaskAndBitmap(m, c.Valid)
+	}
+
+	return some, nil
+}
+
+func (w *worker) evalNumIn(p *pred, depth int) (verdict, error) {
+	v := none
+	if p.onInt {
+		var err error
+		if v, err = w.evalIntInColumn(p, depth); err != nil || v == all {
+			return v, err
+		}
+	}
+	if !p.onFloat {
+		return v, nil
+	}
+	f, err := w.evalFloatInColumn(p, depth+1)
+	switch {
+	case err != nil || f == none:
+		return v, err
+	case f == all:
+		return all, nil
+	case v == none:
+		w.sels[depth], w.sels[depth+1] = w.sels[depth+1], w.sels[depth]
+
+		return some, nil
+	}
+	w.unite(&w.sels[depth], &w.sels[depth+1])
+
+	return some, nil
+}
+
+func (w *worker) evalIntInColumn(p *pred, depth int) (verdict, error) {
+	if w.shared == nil {
+		ref := w.ref(p.path, vec.KindInt)
+		if ref == nil {
+			return none, nil
+		}
+		v := p.nums.decideInts(ref.MinInt, ref.MaxInt)
+		if v == none || (v == all && ref.Count == w.rows) {
+			return v, nil
+		}
+		if v == all {
+			valid, err := w.presence(p.path, vec.KindInt)
+			if err != nil {
+				return none, err
+			}
+			if valid == nil {
+				return all, nil
+			}
+			vec.MaskFromBitmap(w.mask(depth), valid)
+
+			return some, nil
+		}
+	}
+	c, err := w.column(p.path, vec.KindInt)
+	if err != nil || c == nil {
+		return none, err
+	}
+	if c.Layout == vec.Const {
+		if !p.nums.HasInt(c.Ints[0]) {
+			return none, nil
+		}
+
+		return w.present(c, depth), nil
+	}
+	m := w.mask(depth)
+	hit := uint8(0)
+	nums := p.nums.ints
+	for i, n := range c.Ints[:w.rows] {
+		var b uint8
+		if _, ok := nums[n]; ok {
+			b = 0xFF
+		}
+		m[i] = b
+		hit |= b
+	}
+	if hit == 0 {
+		return none, nil
+	}
+	if c.Valid != nil {
+		vec.MaskAndBitmap(m, c.Valid)
+	}
+
+	return some, nil
+}
+
+func (w *worker) evalFloatInColumn(p *pred, depth int) (verdict, error) {
+	if w.shared == nil {
+		ref := w.ref(p.path, vec.KindFloat)
+		if ref == nil {
+			return none, nil
+		}
+		v := p.nums.decideFloats(ref.MinFloat, ref.MaxFloat, ref.NoNaN())
+		if v == none || (v == all && ref.Count == w.rows) {
+			return v, nil
+		}
+		if v == all {
+			valid, err := w.presence(p.path, vec.KindFloat)
+			if err != nil {
+				return none, err
+			}
+			if valid == nil {
+				return all, nil
+			}
+			vec.MaskFromBitmap(w.mask(depth), valid)
+
+			return some, nil
+		}
+	}
+	c, err := w.column(p.path, vec.KindFloat)
+	if err != nil || c == nil {
+		return none, err
+	}
+	if c.Layout == vec.Const {
+		if !p.nums.HasFloat(c.Floats[0]) {
+			return none, nil
+		}
+
+		return w.present(c, depth), nil
+	}
+	m := w.mask(depth)
+	hit := uint8(0)
+	nums := p.nums
+	for i, f := range c.Floats[:w.rows] {
+		var b uint8
+		if nums.HasFloat(f) {
+			b = 0xFF
+		}
+		m[i] = b
+		hit |= b
+	}
+	if hit == 0 {
+		return none, nil
+	}
 	if c.Valid != nil {
 		vec.MaskAndBitmap(m, c.Valid)
 	}

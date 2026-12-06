@@ -708,6 +708,16 @@ func (c *ColumnRef) Const() bool { return c.enc == encConst }
 // ConstBytes returns the single value of a const string or variant column.
 func (c *ColumnRef) ConstBytes() []byte { return c.constVal }
 
+// Paged reports whether the column's text or dictionary entries are stored in
+// independently decodable pages.
+func (c *ColumnRef) Paged() bool { return !c.bad && c.flags&flagPaged != 0 }
+
+// Dict reports whether the block stores the column as a block-local dictionary.
+func (c *ColumnRef) Dict() bool { return !c.bad && c.enc == encDict }
+
+// Timed reports whether the block stores strings as integer-encoded values.
+func (c *ColumnRef) Timed() bool { return !c.bad && c.enc == encTimed }
+
 // NoNaN reports whether c is a float column known to hold no NaN values, so
 // [MinFloat, MaxFloat] bounds every value it stores.
 func (c *ColumnRef) NoNaN() bool {

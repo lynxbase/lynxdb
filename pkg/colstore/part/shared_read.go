@@ -283,7 +283,7 @@ func (b *Block) AheadRows(ref *ColumnRef, rows []uint32) error {
 // together before it reads the first. For a small selection, timed and
 // packed columns spell only the requested strings.
 func (b *Block) DecodeRows(ref *ColumnRef, rows []uint32, dst *vec.Column) error {
-	if !ref.bad && len(rows) <= b.Rows/8 && (ref.Kind == vec.KindString || ref.Kind == vec.KindVariant) {
+	if !ref.bad && len(rows) <= b.Rows/4 && (ref.Kind == vec.KindString || ref.Kind == vec.KindVariant) {
 		switch ref.enc {
 		case encTimed:
 			return b.decodeTimedRows(ref, rows, dst)
@@ -292,6 +292,9 @@ func (b *Block) DecodeRows(ref *ColumnRef, rows []uint32, dst *vec.Column) error
 				return err
 			}
 		case encFlat:
+			if ref.flags&flagPaged != 0 && ref.Kind == vec.KindString {
+				return b.decodePagedRows(ref, rows, dst)
+			}
 			body, _, rawLen, _, ok := packedBody(b.data[ref.off:ref.off+ref.length], ref.hasInlinePresence())
 			if ok {
 				return b.decodePackedRows(ref, rows, dst, body, rawLen, ref.Count, nil)

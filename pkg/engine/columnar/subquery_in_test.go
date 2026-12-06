@@ -38,3 +38,88 @@ func TestLongInSubqueriesAboveStatsRunColumnar(t *testing.T) {
 		}
 	}
 }
+
+// Subsearch IN and NOT IN lists containing all-digit and scientific-notation
+// hex TraceIds stay on the columnar path and match exact row counts across
+// list sizes below 16, above 16, and above 256.
+func TestSubqueryInWithNumericTraceIds(t *testing.T) {
+	var docs []string
+	// Build 320 distinct TraceIds including an all-digit 32-char ID, a
+	// scientific-notation hex ID, and an out-of-range sci-notation ID.
+	traces := make([]string, 320)
+	traces[0] = "12345678901234567890123456789012"
+	traces[1] = "1234567890123456789012345678e012"
+	traces[2] = "1234567890123456789012345678e308"
+	traces[3] = "00000000000000000000000000000123"
+	for i := 4; i < len(traces); i++ {
+		traces[i] = fmt.Sprintf("abcdef0123456789abcdef012345%04x", i)
+	}
+	baseMicro := testNow.Add(-1e9).UnixMicro()
+	idx := 0
+	for i, tid := range traces {
+		// payment holds all 320 TraceIds; frontend holds even-indexed TraceIds,
+		// half with "failed" in Body.
+		docs = append(docs, fmt.Sprintf(`{"ts":%d,"ServiceName":"payment","TraceId":%q,"Body":"payment ok","n":%d}`, baseMicro+int64(idx), tid, i))
+		idx++
+		if i%2 == 0 {
+			body := "frontend ok"
+			if i%4 == 0 {
+				body = "frontend request failed"
+			}
+			docs = append(docs, fmt.Sprintf(`{"ts":%d,"ServiceName":"frontend","TraceId":%q,"Body":%q,"n":%d}`, baseMicro+int64(idx), tid, body, i))
+			idx++
+		}
+	}
+	// Also add empty TraceId rows in frontend to exercise TraceId != ''.
+	for range 10 {
+		docs = append(docs, fmt.Sprintf(`{"ts":%d,"ServiceName":"frontend","TraceId":"","Body":"frontend request failed","n":999}`, baseMicro+int64(idx)))
+		idx++
+	}
+	tables := testTables{"otel_logs": tableOf(t, docs...)}
+
+	cases := []struct {
+		name string
+		ppl  string
+		want int64
+	}{
+		{
+			name: "subsearch_small_10_with_numeric_ids",
+			ppl:  `source=otel_logs | where TraceId != '' AND ServiceName = 'frontend' AND match(Body, 'failed') AND TraceId IN [ source=otel_logs | where ServiceName = 'payment' AND n < 10 | stats count() by TraceId | fields TraceId ] | stats dc(TraceId) as c`,
+			want: 3, // n = 0, 4, 8
+		},
+		{
+			name: "subsearch_30_with_numeric_ids",
+			ppl:  `source=otel_logs | where TraceId != '' AND ServiceName = 'frontend' AND match(Body, 'failed') AND TraceId IN [ source=otel_logs | where ServiceName = 'payment' AND n < 30 | stats count() by TraceId | fields TraceId ] | stats dc(TraceId) as c`,
+			want: 8, // n = 0, 4, 8, 12, 16, 20, 24, 28
+		},
+		{
+			name: "subsearch_320_with_numeric_ids",
+			ppl:  `source=otel_logs | where TraceId != '' AND ServiceName = 'frontend' AND match(Body, 'failed') AND TraceId IN [ source=otel_logs | where TraceId != '' AND ServiceName = 'payment' | stats count() by TraceId | fields TraceId ] | stats dc(TraceId) as c`,
+			want: 80, // 320 / 4
+		},
+		{
+			name: "subsearch_not_in_30_with_numeric_ids",
+			ppl:  `source=otel_logs | where TraceId != '' AND ServiceName = 'frontend' AND match(Body, 'failed') AND TraceId NOT IN [ source=otel_logs | where ServiceName = 'payment' AND n < 30 | stats count() by TraceId | fields TraceId ] | stats dc(TraceId) as c`,
+			want: 72, // 80 - 8
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			compiled, err := query.Compile(tc.ppl)
+			if err != nil {
+				t.Fatal(err)
+			}
+			res, err := Run(context.Background(), compiled.Plan, tables, Options{Now: testNow})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !res.Columnar {
+				t.Fatalf("expected columnar execution")
+			}
+			rows := res.Maps()
+			if len(rows) != 1 || rows[0]["c"].AsInt() != tc.want {
+				t.Fatalf("got %v, want %d", rows, tc.want)
+			}
+		})
+	}
+}
