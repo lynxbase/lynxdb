@@ -160,28 +160,63 @@ func (w *worker) columnWords(p *pred) (*part.WordIndex, *part.ColumnRef, error) 
 }
 
 // candidates sets w.cands to the values of the column of x that hold every
-// token of p that x lists, ascending, and reports false when it lists none.
-func (w *worker) candidates(p *pred, x *part.WordIndex) (bool, error) {
-	found := false
+// token of p that x lists, ascending, and reports false when it lists none
+// or when the directory already shows a single listed word in a flat column
+// exceeds one in share of ref.Count.
+func (w *worker) candidates(p *pred, ref *part.ColumnRef, x *part.WordIndex, share int) (bool, error) {
+	type hit struct{ id, rows int }
+	var buf [8]hit
+	hits := buf[:0]
 	for _, word := range p.tokenWords {
 		i, ok := x.Find(word)
 		if !ok {
 			continue
 		}
-		var err error
-		if !found {
-			w.cands, err = x.AppendList(i, w.cands[:0])
-			found = true
-		} else {
-			w.other, err = x.AppendList(i, w.other[:0])
-			w.cands = intersectLists(w.cands, w.other)
+		rows := x.Rows(i)
+		if rows >= w.rows {
+			continue
 		}
-		if err != nil || len(w.cands) == 0 {
-			return found, err
+		dup := false
+		for _, h := range hits {
+			if h.id == i {
+				dup = true
+
+				break
+			}
+		}
+		if !dup {
+			hits = append(hits, hit{id: i, rows: rows})
+		}
+	}
+	if len(hits) == 0 {
+		return false, nil
+	}
+	if len(hits) == 1 && !x.Entries() && hits[0].rows*share > ref.Count {
+		return false, nil
+	}
+	// Intersect rarest words first so empty or tiny intersections stop early.
+	for i := 1; i < len(hits); i++ {
+		h := hits[i]
+		j := i
+		for ; j > 0 && hits[j-1].rows > h.rows; j-- {
+			hits[j] = hits[j-1]
+		}
+		hits[j] = h
+	}
+	var err error
+	if w.cands, err = x.AppendList(hits[0].id, w.cands[:0]); err != nil || len(w.cands) == 0 {
+		return true, err
+	}
+	for _, h := range hits[1:] {
+		if w.other, err = x.AppendList(h.id, w.other[:0]); err != nil {
+			return true, err
+		}
+		if w.cands = intersectLists(w.cands, w.other); len(w.cands) == 0 {
+			return true, nil
 		}
 	}
 
-	return found, nil
+	return true, nil
 }
 
 // evalCandidates selects the rows that match p, a text match whose tokens
@@ -192,7 +227,7 @@ func (w *worker) evalCandidates(p *pred, depth int) (verdict, bool, error) {
 	if x == nil || err != nil {
 		return none, false, err
 	}
-	if ok, err := w.candidates(p, x); !ok || err != nil {
+	if ok, err := w.candidates(p, ref, x, 2); !ok || err != nil {
 		return none, false, err
 	}
 	// Candidates that are most of the values, as those of a word in every
@@ -316,55 +351,97 @@ func intersectLists(a, b []uint32) []uint32 {
 }
 
 // anyListed marks in m the rows of the open block whose value in the column
-// of ref holds p, a whole word searched in every column, when the column
-// lists it, and reports whether it did and whether every row holds it.
-func (w *worker) anyListed(p *pred, ref *part.ColumnRef, m []uint8, depth int) (listed, every bool, err error) {
-	if !p.exact || w.x.scanText {
-		return false, false, nil
+// of ref holds p, searched in every column, when the column's index of words
+// settles it or narrows a non-exact pattern with token words to a sparse set
+// of candidates; it reports whether it handled the column, whether any row
+// matched, and whether every row did.
+func (w *worker) anyListed(p *pred, ref *part.ColumnRef, inside bool, m []uint8, depth int) (handled, found, every bool, err error) {
+	if w.x.scanText || (!p.exact && (inside || len(p.tokenWords) == 0)) {
+		return false, false, false, nil
 	}
 	x, err := w.b.Words(ref)
 	if x == nil || err != nil {
-		return false, false, err
+		return false, false, false, err
 	}
-	i, ok := x.Find(p.word)
-	if !ok {
-		return false, false, nil
+	if p.exact {
+		i, ok := x.Find(p.word)
+		if !ok {
+			return false, false, false, nil
+		}
+		w.wordsByList++
+		w.decoded = true
+		if x.Rows(i) == w.rows {
+			return true, true, true, nil
+		}
+		if w.idx2, err = x.AppendList(i, w.idx2[:0]); err != nil {
+			return true, false, false, err
+		}
+		if len(w.idx2) == 0 {
+			return true, false, false, nil
+		}
+		if !x.Entries() {
+			for _, r := range w.idx2 {
+				m[r] = 0xFF
+			}
+
+			return true, true, false, nil
+		}
+		c := &w.anyCode
+		if _, ok, err := w.b.DecodeCodes(ref, c); err != nil || !ok {
+			return true, false, false, cmp.Or(err, part.ErrCorrupt)
+		}
+		w.markEntryRows(c, x.Universe(), w.idx2, m, depth)
+
+		return true, true, false, nil
 	}
-	w.wordsByList++
+	ok, err := w.candidates(p, ref, x, 8)
+	if !ok || err != nil {
+		return false, false, false, err
+	}
+	if len(w.cands) == 0 {
+		w.wordsByList++
+		w.decoded = true
+
+		return true, false, false, nil
+	}
+	values := ref.Count
+	if x.Entries() {
+		values = x.Universe()
+	}
+	if len(w.cands)*8 > values {
+		return false, false, false, nil
+	}
+	read, pages, err := w.b.TextOf(ref, w.cands, &w.candText)
+	if err != nil {
+		return true, false, false, err
+	}
 	w.decoded = true
-	if x.Rows(i) == w.rows {
-		return true, true, nil
+	w.wordsByText++
+	w.pagesRead += int64(read)
+	w.pagesSkipped += int64(pages - read)
+	t := &w.candText
+	out := w.cands[:0]
+	for k, v := range w.cands {
+		if p.pat.Match(t.Data[t.Offsets[k]:t.Offsets[k+1]]) {
+			out = append(out, v)
+		}
 	}
-	if w.idx2, err = x.AppendList(i, w.idx2[:0]); err != nil {
-		return true, false, err
+	w.cands = out
+	if len(w.cands) == 0 {
+		return true, false, false, nil
 	}
 	if !x.Entries() {
-		for _, r := range w.idx2 {
+		for _, r := range w.cands {
 			m[r] = 0xFF
 		}
 
-		return true, false, nil
+		return true, true, false, nil
 	}
 	c := &w.anyCode
 	if _, ok, err := w.b.DecodeCodes(ref, c); err != nil || !ok {
-		return true, false, cmp.Or(err, part.ErrCorrupt)
+		return true, false, false, cmp.Or(err, part.ErrCorrupt)
 	}
-	w.table = sized(w.table, max(x.Universe(), 256))
-	clear(w.table)
-	for _, e := range w.idx2 {
-		w.table[e] = 0xFF
-	}
-	other := w.mask(depth + 1)
-	if len(c.Codes8) != 0 {
-		vec.MaskLookup8(other, c.Codes8, w.table)
-	} else {
-		vec.MaskLookup16(other, c.Codes16, w.table)
-	}
-	// Rows without a value are decoded as code 0.
-	if c.Valid != nil && w.table[0] != 0 {
-		vec.MaskAndBitmap(other, c.Valid)
-	}
-	vec.MaskOr(m, m, other)
+	w.markEntryRows(c, x.Universe(), w.cands, m, depth)
 
-	return true, false, nil
+	return true, true, false, nil
 }

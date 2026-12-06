@@ -2,6 +2,7 @@ package exec
 
 import (
 	"bytes"
+	"cmp"
 	"math"
 	"slices"
 
@@ -195,17 +196,36 @@ func (w *worker) filtersRuleOut(p *pred) bool {
 	return !may
 }
 
+// anyColumnsMayContain returns the bitmap of open-block columns whose token
+// filters admit every token of p, caching the result per (block, probe) so
+// decide and evalAny probe the block's token filters once.
+func (w *worker) anyColumnsMayContain(p *pred) (vec.Bitmap, error) {
+	if p.probe > 0 && w.anyMayOK[p.probe] {
+		return w.anyMay[p.probe], nil
+	}
+	var err error
+	w.anyMay[p.probe], err = w.b.ColumnsMayContain(w.anyMay[p.probe], p.tokens)
+	if err != nil {
+		return nil, err
+	}
+	if p.probe > 0 {
+		w.anyMayOK[p.probe] = true
+	}
+
+	return w.anyMay[p.probe], nil
+}
+
 // anyMayHold reports whether a string column of the open block that a
 // search of every column reads may hold every token of p.
 func (w *worker) anyMayHold(p *pred) (bool, error) {
-	var err error
-	if w.anyMay, err = w.b.ColumnsMayContain(w.anyMay, p.tokens); err != nil {
+	may, err := w.anyColumnsMayContain(p)
+	if err != nil {
 		return true, err
 	}
 	cols := w.b.Columns()
 	for i := range cols {
 		ref := &cols[i]
-		if (ref.Kind == vec.KindString || ref.Kind == vec.KindVariant) && ref.Count != 0 && !w.b.NoWords(ref.PathID) && w.anyMay.Get(i) {
+		if (ref.Kind == vec.KindString || ref.Kind == vec.KindVariant) && ref.Count != 0 && !w.b.NoWords(ref.PathID) && may.Get(i) {
 			return true, nil
 		}
 	}
@@ -525,45 +545,110 @@ func (w *worker) holders(p *pred, inside bool, dst, offsets []uint32, data []byt
 	return dst
 }
 
+// markEntryRows marks in m the rows of c, a dictionary column of entries
+// entries, whose code is among matched.
+func (w *worker) markEntryRows(c *vec.Column, entries int, matched []uint32, m []uint8, depth int) {
+	w.table = sized(w.table, max(entries, 256))
+	clear(w.table)
+	for _, e := range matched {
+		w.table[e] = 0xFF
+	}
+	other := w.mask(depth + 1)
+	if len(c.Codes8) != 0 {
+		vec.MaskLookup8(other, c.Codes8, w.table)
+	} else {
+		vec.MaskLookup16(other, c.Codes16, w.table)
+	}
+	// Rows without a value are decoded as code 0.
+	if c.Valid != nil && w.table[0] != 0 {
+		vec.MaskAndBitmap(other, c.Valid)
+	}
+	vec.MaskOr(m, m, other)
+}
+
 // evalAny selects the rows in which a string column of the block, whatever
-// its path, holds the pattern. A column whose index lists the word gives its
-// rows from the list; of every other string column that is not a constant
-// and whose token filter admits the pattern, it decodes the values, tests a
-// dictionary once per entry, and finds the rows of the values that match.
-// Paths that the token filters leave out, the time fields of a store, are
-// not searched.
+// its path, holds the pattern. Candidate columns are collected first so their
+// initial reads coalesce across small gaps; word-indexed columns answer or
+// narrow from their lists, block dictionaries test entries before unpacking
+// codes, and remaining columns decode their values. Paths that the token
+// filters leave out, the time fields of a store, are not searched.
 func (w *worker) evalAny(p *pred, depth int) (verdict, error) {
-	m := w.mask(depth)
-	clear(m)
-	hit := false
 	cols := w.b.Columns()
+	var anyMay vec.Bitmap
 	filtered := len(p.tokens) != 0 && !w.x.scanText
 	if filtered {
 		var err error
-		if w.anyMay, err = w.b.ColumnsMayContain(w.anyMay, p.tokens); err != nil {
+		if anyMay, err = w.anyColumnsMayContain(p); err != nil {
 			return none, err
 		}
 	}
+	cands := w.anyRefs[:0]
 	for i := range cols {
 		ref := &cols[i]
 		// A variant holds strings too: the elements of an array, the
 		// members of an object.
 		inside := ref.Kind == vec.KindVariant
-		if (ref.Kind != vec.KindString && !inside) || ref.Count == 0 || w.b.NoWords(ref.PathID) ||
-			(!inside && ref.Const() && !p.pat.Match(ref.ConstBytes())) {
+		if (ref.Kind != vec.KindString && !inside) || ref.Count == 0 || w.b.NoWords(ref.PathID) {
 			continue
 		}
-		if !inside && ref.Const() && ref.Count == w.rows {
-			return all, nil
+		if ref.Const() {
+			if !w.holds(p, inside, ref.ConstBytes()) {
+				continue
+			}
+			if ref.Count == w.rows {
+				return all, nil
+			}
 		}
-		if filtered && !w.anyMay.Get(i) {
+		if filtered && !anyMay.Get(i) {
 			w.unsearched++
 
 			continue
 		}
-		if listed, every, err := w.anyListed(p, ref, m, depth); err != nil || every {
-			return all, err
-		} else if listed {
+		if !inside && ref.Shared() {
+			if d, ok := w.p.Dictionary(ref.PathID); ok && w.verdictsOf(p, d).none {
+				w.ruledOut++
+
+				continue
+			}
+		}
+		cands = append(cands, ref)
+	}
+	w.anyRefs = cands
+	if len(cands) == 0 && !p.numbered {
+		return none, nil
+	}
+	if len(cands) > 0 {
+		indexStrings := !w.x.scanText && (p.exact || len(p.tokenWords) > 0)
+		indexVariants := !w.x.scanText && p.exact
+		w.b.AheadSearch(cands, indexStrings, indexVariants)
+	}
+	m := w.mask(depth)
+	clear(m)
+	hit := false
+	for _, ref := range cands {
+		inside := ref.Kind == vec.KindVariant
+		if handled, found, every, err := w.anyListed(p, ref, inside, m, depth); err != nil {
+			return none, err
+		} else if every {
+			return all, nil
+		} else if handled {
+			hit = hit || found
+
+			continue
+		}
+		if ref.Const() {
+			w.searched++
+			c := &w.anyCol
+			if err := w.b.DecodePresence(ref, c); err != nil {
+				return none, err
+			}
+			w.decoded = true
+			if c.Valid == nil {
+				return all, nil
+			}
+			other := w.mask(depth + 1)
+			vec.MaskFromBitmap(other, c.Valid)
+			vec.MaskOr(m, m, other)
 			hit = true
 
 			continue
@@ -579,68 +664,59 @@ func (w *worker) evalAny(p *pred, depth int) (verdict, error) {
 		}
 		w.searched++
 		c := &w.anyCol
-		if err := w.b.DecodeValues(ref, c); err != nil {
-			return none, err
-		}
-		w.decoded = true
-		switch c.Layout {
-		case vec.Const:
-			if !w.holds(p, inside, c.DictValue(0)) {
-				continue
+		if ref.Dict() {
+			if ok, err := w.b.DecodeEntries(ref, c); err != nil || !ok {
+				return none, cmp.Or(err, part.ErrCorrupt)
 			}
-			if c.Valid == nil {
-				return all, nil
-			}
-			other := w.mask(depth + 1)
-			vec.MaskFromBitmap(other, c.Valid)
-			vec.MaskOr(m, m, other)
-			hit = true
-		case vec.Dict:
-			entries := c.DictLen()
+			w.decoded = true
+			entries := c.Rows
 			w.idx2 = w.holders(p, inside, w.idx2[:0], c.Offsets[:entries+1], c.Data)
 			if len(w.idx2) == 0 {
 				continue
 			}
-			w.table = sized(w.table, max(entries, 256))
-			clear(w.table)
-			for _, code := range w.idx2 {
-				w.table[code] = 0xFF
-			}
-			hit = true
-			if c.Valid != nil {
-				w.anyRows = c.Valid.AppendSet(w.anyRows[:0])
-				for v, r := range w.anyRows {
-					if w.table[c.Code(v)] != 0 {
-						m[r] = 0xFF
-					}
+			if len(w.idx2) == entries {
+				if ref.Count == w.rows {
+					return all, nil
 				}
+				if err := w.b.DecodePresence(ref, &w.anyCode); err != nil {
+					return none, err
+				}
+				other := w.mask(depth + 1)
+				vec.MaskFromBitmap(other, w.anyCode.Valid)
+				vec.MaskOr(m, m, other)
+				hit = true
 
 				continue
 			}
-			other := w.mask(depth + 1)
-			if len(c.Codes8) != 0 {
-				vec.MaskLookup8(other, c.Codes8, w.table)
-			} else {
-				vec.MaskLookup16(other, c.Codes16, w.table)
+			codeCol := &w.anyCode
+			size, ok, err := w.b.DecodeCodes(ref, codeCol)
+			if err != nil || !ok || size != entries {
+				return none, cmp.Or(err, part.ErrCorrupt)
 			}
-			vec.MaskOr(m, m, other)
-		default:
-			w.idx2 = w.holders(p, inside, w.idx2[:0], c.Offsets[:ref.Count+1], c.Data)
-			if len(w.idx2) == 0 {
-				continue
-			}
+			w.markEntryRows(codeCol, entries, w.idx2, m, depth)
 			hit = true
-			if c.Valid != nil {
-				w.anyRows = c.Valid.AppendSet(w.anyRows[:0])
-				for _, v := range w.idx2 {
-					m[w.anyRows[v]] = 0xFF
-				}
 
-				continue
+			continue
+		}
+		if err := w.b.DecodeValues(ref, c); err != nil {
+			return none, err
+		}
+		w.decoded = true
+		w.idx2 = w.holders(p, inside, w.idx2[:0], c.Offsets[:ref.Count+1], c.Data)
+		if len(w.idx2) == 0 {
+			continue
+		}
+		hit = true
+		if c.Valid != nil {
+			w.anyRows = c.Valid.AppendSet(w.anyRows[:0])
+			for _, v := range w.idx2 {
+				m[w.anyRows[v]] = 0xFF
 			}
-			for _, r := range w.idx2 {
-				m[r] = 0xFF
-			}
+
+			continue
+		}
+		for _, r := range w.idx2 {
+			m[r] = 0xFF
 		}
 	}
 	if p.numbered {

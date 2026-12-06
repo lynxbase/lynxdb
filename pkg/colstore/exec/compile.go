@@ -1170,7 +1170,8 @@ func (q *query) pred(e *Expr, depth int) (*pred, error) {
 
 		return &pred{kind: predConst, lit: e.Value}, nil
 	case OpMatchAny:
-		p := &pred{kind: predAny, pat: e.Pattern, tokens: e.Pattern.Tokens(nil), cost: 64}
+		p := &pred{kind: predAny, pat: e.Pattern, tokens: e.Pattern.Tokens(nil),
+			tokenWords: e.Pattern.AppendTokenWords(nil), cost: 64}
 		p.number, p.numbered = e.Pattern.Number()
 		p.word, p.exact = e.Pattern.AppendWord(nil)
 		if len(p.tokens) != 0 && !p.numbered {
