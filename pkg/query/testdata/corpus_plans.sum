@@ -36,11 +36,11 @@ f0abc309adef4227	source=time_test | bin @timestamp span=1h | fields @timestamp, 
 494178f0c428e551	source=accounts | bin age | fields age, account_number | head 3
 e89fd048d28382d1	source=accounts | eval age_str = CAST(age AS STRING) | bin age_str bins=3 | stats count() by age_str | sort age_str
 4ca933468928c084	source=otellogs | chart count() as total_logs
-9a7b4add6c5e1fb6	source=otellogs | chart count() by severityText
-846aa94172994153	source=otellogs | chart limit=2 count() over severityText by `resource.attributes.service.name`
-4fb52ec28ea1f1b3	source=otellogs | chart limit=top1 useother=true otherstr='other_services' count() over severityText by `resource.attributes.service.name`
-d79c08a5932f7caa	source=otellogs | chart usenull=true nullstr='not instrumented' count() over `resource.attributes.service.name` by instrumentationScope.name
-1eb9ccf6cdbe27e8	source=otellogs | chart max(severityNumber) by severityNumber span=10, `resource.attributes.host.name`
+f8e25f750167ca9c	source=otellogs | chart count() by severityText
+f36f75d7256670c3	source=otellogs | chart limit=2 count() over severityText by `resource.attributes.service.name`
+0849379ee3cb6dc1	source=otellogs | chart limit=top1 useother=true otherstr='other_services' count() over severityText by `resource.attributes.service.name`
+1f938d62baa79428	source=otellogs | chart usenull=true nullstr='not instrumented' count() over `resource.attributes.service.name` by instrumentationScope.name
+d7d30837ce0653a2	source=otellogs | chart max(severityNumber) by severityNumber span=10, `resource.attributes.host.name`
 5b29e2bcb512f56a	source=accounts | convert auto(balance) | fields account_number, balance | head 3
 61566fb68523140a	source=accounts | eval price='1,234' | convert num(price) | fields price
 00686a3fde26b187	source=system_metrics | eval memory='100m' | convert memk(memory) | fields memory
@@ -319,17 +319,17 @@ c5cb9ef0984cf662	source=otellogs | head 5 | fields severityText, `resource.attri
 fd83785d6a1651d4	source=otellogs severityText = 'ERROR' AND `resource.attributes.service.name` = 'payment' | fields severityText, `resource.attributes.service.name`, body
 257799821b0b2cb4	source=otellogs | where severityText IN ('ERROR', 'WARN') | sort - severityNumber, `resource.attributes.service.name` | table severityText `resource.attributes.service.name` body | head 3
 4736fbe694b4b91f	source=otellogs | timechart timefield=@timestamp span=5m count()
-44d9079641c5f22d	source=otellogs | where severityText = 'ERROR' | timechart timefield=@timestamp span=10m count() by `resource.attributes.service.name`
-4293a460d920a93a	source=otellogs | timechart timefield=@timestamp span=15m limit=3 count() by `resource.attributes.service.name`
-3b9d52806e34f558	source=otellogs | timechart timefield=@timestamp span=30m limit=2 useother=false count() by `resource.attributes.service.name`
-850e693ad243642b	source=otellogs | where severityNumber >= 13 | timechart timefield=@timestamp span=2m per_second(severityNumber) by severityText
+539dcbfe98cd084d	source=otellogs | where severityText = 'ERROR' | timechart timefield=@timestamp span=10m count() by `resource.attributes.service.name`
+e23dcf3dbd5e1912	source=otellogs | timechart timefield=@timestamp span=15m limit=3 count() by `resource.attributes.service.name`
+964563c0d1022ba4	source=otellogs | timechart timefield=@timestamp span=30m limit=2 useother=false count() by `resource.attributes.service.name`
+8ba6f688f8f9d1d9	source=otellogs | where severityNumber >= 13 | timechart timefield=@timestamp span=2m per_second(severityNumber) by severityText
 a7be4ae1835404a6	source=otellogs | timechart timefield=@timestamp span=1h distinct_count(`resource.attributes.service.name`)
-496703db518e393f	source=events_many_hosts | timechart span=1h limit=0 count() by host
-d9bc8d50242c9eff	source=events_many_hosts | timechart span=1h useother=false count() by host
-408e40f104746731	source=events_many_hosts | timechart span=1h limit=3 avg(cpu_usage) by host
-eb0ab181c00a7cbf	source=events_many_hosts | timechart span=1h limit=3 useother=false avg(cpu_usage) by host
-e8e5385cbd1183b9	source=events_null | timechart span=1h count() by host
-b58f3c50276e72d7	source=events | timechart span=30m per_second(packets) by host
+059ada5ac26b206d	source=events_many_hosts | timechart span=1h limit=0 count() by host
+dcb8771edf9f3ff7	source=events_many_hosts | timechart span=1h useother=false count() by host
+ca25a462ac0aa361	source=events_many_hosts | timechart span=1h limit=3 avg(cpu_usage) by host
+d0ded37730ee8c1f	source=events_many_hosts | timechart span=1h limit=3 useother=false avg(cpu_usage) by host
+3bc5cea8a8873cd9	source=events_null | timechart span=1h count() by host
+57745f335d7738e7	source=events | timechart span=30m per_second(packets) by host
 e35eef1543c8215c	source=timewrap_test | where @timestamp >= '2024-07-01 00:00:00' and @timestamp <= '2024-07-03 18:00:00' | timechart span=6h sum(requests) | timewrap 1day
 1688ec20a4359a57	source=timewrap_test | where @timestamp >= '2024-07-01 00:00:00' and @timestamp <= '2024-07-02 18:00:00' | timechart span=6h avg(requests) | timewrap 1day
 83fa973f27aadb60	source=timewrap_test | where @timestamp >= '2024-07-01 00:00:00' and @timestamp <= '2024-07-01 18:00:00' | timechart span=6h sum(requests) | timewrap 1day
@@ -734,6 +734,6 @@ decde111487b2466	source=`accounts,account2` | stats count()
 5c18298eea58966f	search source=main error timeout host=web-1
 cddd7a81d1c21877	source=main | where (status >= 500 or status = 404) and host != 'web-3' and not like(uri, '/health%')
 ccd372c8431443ff	source=main | stats count() as c, avg(bytes) as avg_b, max(latency) as max_l, dc(user) as users by host, status
-c7be77597d163b45	source=main | timechart span=1m count() by host
+fd73c5ee4f389cc1	source=main | timechart span=1m count() by host
 8d794112f2560639	source=main | eval kb = bytes / 1024, mb = kb / 1024 | eval slow = if(latency > 1000, 'yes', 'no') | eval tag = concat(host, '-', status)
 c196223bdb63ee3f	source=main | where status >= 400 | eval kb = bytes / 1024 | fields host, status, kb, uri | rename uri as path | where kb > 1 | stats count() as c, sum(kb) as total by host, status | sort - c | head 20 | eval share = total / c | fields host, status, c, share

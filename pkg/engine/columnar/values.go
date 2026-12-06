@@ -7,6 +7,35 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/ir"
 )
 
+// prepareAggs rewrites aggregates bottom-up with collected and premapped,
+// leaving an aggregate directly inside ChartSeries intact so ChartSeries owns
+// series formatting and reduction.
+func prepareAggs(n ir.Node) ir.Node {
+	if cs, ok := n.(*ir.ChartSeries); ok {
+		if agg, ok := cs.Input.(*ir.Aggregate); ok {
+			if nin := prepareAggs(agg.Input); nin != agg.Input {
+				return cs.WithInputs([]ir.Node{agg.WithInputs([]ir.Node{nin})})
+			}
+
+			return n
+		}
+	}
+	ins := n.Inputs()
+	if len(ins) > 0 {
+		changed := false
+		nins := make([]ir.Node, len(ins))
+		for i, in := range ins {
+			nins[i] = prepareAggs(in)
+			changed = changed || nins[i] != in
+		}
+		if changed {
+			n = n.WithInputs(nins)
+		}
+	}
+
+	return premapped(collected(n))
+}
+
 // collected rewrites an aggregate that collects the distinct values of one
 // expression in each group as two aggregates: one over the events, by the
 // groups and the expression, which the executor takes, and one over its

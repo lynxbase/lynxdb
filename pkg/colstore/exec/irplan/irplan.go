@@ -150,10 +150,11 @@ type translator struct {
 	gone     []string
 	// unseen holds the columns that order the rows and that an operator
 	// above the sort left out of the output.
-	unseen []exec.Named
-	agg    *exec.Aggregate
-	having []*exec.Expr
-	sort   *exec.Sort
+	unseen    []exec.Named
+	agg       *exec.Aggregate
+	aggGroups []ir.NamedExpr
+	having    []*exec.Expr
+	sort      *exec.Sort
 	// dedup holds the keys whose every combination keeps its first row.
 	dedup []exec.Named
 	// totals is set once a column stands for a total over the groups, which
@@ -205,6 +206,8 @@ func (t *translator) node(n ir.Node) error {
 		return t.rename(n)
 	case *ir.Aggregate:
 		return t.aggregate(n)
+	case *ir.ChartSeries:
+		return t.chartSeries(n)
 	case *ir.Window:
 		return t.total(n)
 	case *ir.Dedup:
@@ -645,7 +648,55 @@ func (t *translator) aggregate(n *ir.Aggregate) error {
 		agg.Aggs = append(agg.Aggs, out)
 		add(out.Name)
 	}
-	t.agg, t.env, t.cols, t.named = agg, env, cols, true
+	t.agg, t.aggGroups, t.env, t.cols, t.named = agg, n.Groups, env, cols, true
+
+	return nil
+}
+
+func (t *translator) chartSeries(n *ir.ChartSeries) error {
+	if _, ok := n.Input.(*ir.Aggregate); !ok || t.agg == nil || t.agg.Chart != nil || len(t.having) != 0 || t.totals {
+		return unsupported("%s requires an aggregate directly beneath it", n.Label())
+	}
+	if n.Limit < 0 || n.Limit > math.MaxInt {
+		return unsupported("%s limit %d out of range", n.Label(), n.Limit)
+	}
+	seriesKey := -1
+	for i, k := range t.agg.Keys {
+		if k.Name == n.Series {
+			seriesKey = i
+
+			break
+		}
+	}
+	if seriesKey < 0 {
+		return unsupported("%s unknown series key %s", n.Label(), n.Series)
+	}
+	valueAgg := -1
+	for i, a := range t.agg.Aggs {
+		if a.Name == n.Value {
+			valueAgg = i
+
+			break
+		}
+	}
+	if valueAgg < 0 {
+		return unsupported("%s unknown value aggregate %s", n.Label(), n.Value)
+	}
+	format, err := irfunc.Cast(&ir.Cast{X: t.aggGroups[seriesKey].Expr, To: ir.String})
+	if err != nil {
+		return err
+	}
+	t.agg.Chart = &exec.ChartSeries{
+		SeriesKey: seriesKey,
+		ValueAgg:  valueAgg,
+		Limit:     int(n.Limit),
+		Bottom:    n.Bottom,
+		UseOther:  n.UseOther,
+		UseNull:   n.UseNull,
+		NullStr:   n.NullStr,
+		OtherStr:  n.OtherStr,
+		Format:    format,
+	}
 
 	return nil
 }

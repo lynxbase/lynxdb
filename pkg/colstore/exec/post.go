@@ -84,7 +84,7 @@ func (q *query) totals(e *pexpr) {
 	if e.op != OpTotal {
 		return
 	}
-	if out := e.col - len(q.agg.keys); q.having == nil && out >= 0 && q.agg.outs[out].fn == Count && q.agg.outs[out].rows >= 0 {
+	if out := e.col - len(q.agg.keys); q.having == nil && q.agg.chart == nil && out >= 0 && q.agg.outs[out].fn == Count && q.agg.outs[out].rows >= 0 {
 		// Rows are counted as they are scanned, not in key order.
 		e.rows, q.ordered = true, nil
 

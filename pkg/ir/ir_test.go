@@ -302,3 +302,47 @@ func TestClosedSchemaResolveNestedObjectPrefix(t *testing.T) {
 		}
 	}
 }
+
+func TestChartSeriesValidateAndSchema(t *testing.T) {
+	agg := &Aggregate{
+		Input: scan(),
+		Groups: []NamedExpr{
+			{Name: "status", Expr: &FieldRef{Name: "status", T: Int}},
+		},
+		Aggs: []NamedAgg{
+			{Name: "c", Agg: &AggCall{Func: MustFunc("count"), T: Int}},
+		},
+	}
+	cs := &ChartSeries{
+		Input:    agg,
+		Series:   "status",
+		Value:    "c",
+		Limit:    10,
+		UseOther: true,
+		UseNull:  true,
+		NullStr:  "NULL",
+		OtherStr: "OTHER",
+	}
+	if err := Validate(&Plan{Root: cs}); err != nil {
+		t.Fatalf("Validate valid ChartSeries: %v", err)
+	}
+	col, ok := cs.Schema().Lookup("status")
+	if !ok || !col.Type.Equal(String) {
+		t.Fatalf("series schema = %+v, want string", col)
+	}
+	if got := DeriveSchema(cs, agg.Schema()); !got.Columns[0].Type.Equal(String) {
+		t.Fatalf("DeriveSchema = %+v, want string series", got)
+	}
+
+	bad := []Node{
+		&ChartSeries{Input: scan(), Series: "status", Value: "c"},
+		&ChartSeries{Input: agg, Series: "status", Value: "c", Limit: -1},
+		&ChartSeries{Input: agg, Series: "c", Value: "c"},
+		&ChartSeries{Input: agg, Series: "status", Value: "status"},
+	}
+	for _, n := range bad {
+		if err := Validate(&Plan{Root: n}); err == nil {
+			t.Errorf("Validate(%s) = nil, want error", n.Label())
+		}
+	}
+}

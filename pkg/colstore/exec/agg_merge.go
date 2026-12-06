@@ -95,6 +95,9 @@ func (x *execution) finishAggregate(ws []*worker) ([]*sink, error) {
 		staged = staged || w.agg.staged != nil
 		total += w.agg.groups
 	}
+	if plan.chart != nil {
+		return x.finishChart(ws, floats, staged, total)
+	}
 	var distinct [][]int64
 	if plan.distinct > 0 {
 		var err error

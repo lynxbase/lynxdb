@@ -37,7 +37,7 @@ func DetectResultType(plan *ir.Plan) ResultType {
 	}
 	for n := plan.Root; ; {
 		switch x := n.(type) {
-		case *ir.Aggregate, *ir.SourceSchema, *ir.Transpose:
+		case *ir.Aggregate, *ir.ChartSeries, *ir.SourceSchema, *ir.Transpose:
 			return ResultTypeAggregate
 		case *ir.Filter, *ir.Project, *ir.RenameColumns, *ir.Compute, *ir.Sort,
 			*ir.Limit, *ir.TopN, *ir.Reverse, *ir.Dedup, *ir.FillNull, *ir.Totals:

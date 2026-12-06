@@ -52,6 +52,15 @@ func appendKeyBytes(dst []byte, tag byte, v []byte, last bool) []byte {
 	return append(dst, v...)
 }
 
+func appendKeyString(dst []byte, v string, last bool) []byte {
+	dst = append(dst, tagString)
+	if !last {
+		dst = binary.AppendUvarint(dst, uint64(len(v)))
+	}
+
+	return append(dst, v...)
+}
+
 func appendKeyInt(dst []byte, v int64) []byte {
 	return binary.LittleEndian.AppendUint64(append(dst, tagInt), uint64(v))
 }
@@ -64,6 +73,18 @@ func appendKeyFloat(dst []byte, v float64) []byte {
 	}
 
 	return binary.LittleEndian.AppendUint64(append(dst, tagFloat), math.Float64bits(v))
+}
+
+// appendKeyFloatRaw appends a float without collapsing whole numbers to
+// integers so chart series formatting preserves float text such as "1.0".
+// NaNs share one canonical bit pattern so they group together.
+func appendKeyFloatRaw(dst []byte, v float64) []byte {
+	bits := math.Float64bits(v)
+	if v != v {
+		bits = math.Float64bits(math.NaN())
+	}
+
+	return binary.LittleEndian.AppendUint64(append(dst, tagFloat), bits)
 }
 
 // whole returns the integer that v equals, if it equals one.
