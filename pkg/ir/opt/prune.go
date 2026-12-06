@@ -127,6 +127,12 @@ func prune(n ir.Node, req colSet) ir.Node {
 		}
 	case *ir.Limit, *ir.Reverse:
 		in = req
+	case *ir.ChartSeries:
+		if !req.all() {
+			req[x.Series] = true
+			req[x.Value] = true
+		}
+		in = req
 	case *ir.Dedup:
 		in = req
 		for _, k := range x.Keys {

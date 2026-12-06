@@ -217,6 +217,35 @@ func (v *validator) check(n Node, in Schema, inputs []Schema) {
 		if x.MaxRows < 1 {
 			v.fail(n, "max rows must be positive")
 		}
+	case *ChartSeries:
+		if x.Limit < 0 {
+			v.fail(n, "negative limit %d", x.Limit)
+		}
+		agg, ok := x.Input.(*Aggregate)
+		if !ok {
+			v.fail(n, "input must be Aggregate, got %s", x.Input.Label())
+			return
+		}
+		hasSeries := false
+		for _, g := range agg.Groups {
+			if g.Name == x.Series {
+				hasSeries = true
+				break
+			}
+		}
+		if !hasSeries {
+			v.fail(n, "unknown series column %s", QuoteName(x.Series))
+		}
+		hasValue := false
+		for _, a := range agg.Aggs {
+			if a.Name == x.Value {
+				hasValue = true
+				break
+			}
+		}
+		if !hasValue {
+			v.fail(n, "unknown value column %s", QuoteName(x.Value))
+		}
 	}
 }
 
