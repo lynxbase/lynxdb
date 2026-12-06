@@ -4,6 +4,7 @@ import (
 	"errors"
 	"math"
 	"math/bits"
+	"unsafe"
 
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
@@ -323,6 +324,19 @@ type scalarOut struct {
 	subIdx   []uint32
 	matchIdx []uint32
 	merger   branchMerger
+	// Per-block memoization state for shared expressions (operand and evalInt).
+	memoGen    uint64
+	memoSelGen uint64
+	memoFull   bool
+	memoN      int
+	memoIdx    *uint32
+	memoOp     operand
+	intGen     uint64
+	intSelGen  uint64
+	intFull    bool
+	intN       int
+	intIdx     *uint32
+	intValid   bool
 }
 
 // empty truncates the query-scoped lazy buffers so held counts only what the
@@ -332,6 +346,8 @@ func (s *scalarOut) empty() {
 	s.remPos, s.nextRem, s.matchPos = s.remPos[:0], s.nextRem[:0], s.matchPos[:0]
 	s.subIdx, s.matchIdx = s.subIdx[:0], s.matchIdx[:0]
 	s.merger.empty()
+	s.memoGen, s.intGen = 0, 0
+	s.memoOp = operand{}
 }
 
 func (s *scalarOut) held() int {
@@ -378,11 +394,23 @@ func (w *worker) literal(e *sexpr, n int) operand {
 // emptyObjectBytes is the variant encoding of {}.
 var emptyObjectBytes = []byte{0x07, 0, 0, 0, 0}
 
+// fullBlockOperand reports whether every non-nil column in o covers all rows
+// of the open block, so it can be indexed directly by block row.
+func fullBlockOperand(o *operand, rows int) bool {
+	for k := vec.KindNull; k <= vec.KindVariant; k++ {
+		if c := o.cols[k]; c != nil && c.Rows != rows {
+			return false
+		}
+	}
+
+	return true
+}
+
 // operand computes e for the n selected rows of the open block, the rows
 // listed in idx or the first n when idx is nil.
 func (w *worker) operand(e *sexpr, n int, idx []uint32) (operand, error) {
-	switch {
-	case e.op == OpColumn:
+	switch e.op {
+	case OpColumn:
 		var o operand
 		for kind := vec.KindNull; kind <= vec.KindVariant; kind++ {
 			if e.kinds&kindBit(kind) == 0 {
@@ -401,8 +429,49 @@ func (w *worker) operand(e *sexpr, n int, idx []uint32) (operand, error) {
 		}
 
 		return o, nil
-	case e.op == OpLiteral:
+	case OpLiteral:
 		return w.literal(e, n), nil
+	}
+	if n == 0 {
+		return operand{dense: true, computed: true}, nil
+	}
+	if e.memoize {
+		s := &w.outs[e.slot]
+		if s.memoGen == w.blockGen {
+			if s.memoFull || (s.memoSelGen == w.selGen && s.memoN == n && s.memoIdx == unsafe.SliceData(idx)) {
+				return s.memoOp, nil
+			}
+		}
+	}
+	if e.parentMemo != nil {
+		ps := &w.outs[e.parentMemo.slot]
+		if ps.memoGen == w.blockGen && ps.memoFull {
+			return ps.memoOp, nil
+		}
+	}
+	o, err := w.evalOperand(e, n, idx)
+	if err != nil {
+		return operand{}, err
+	}
+	if e.memoize {
+		s := &w.outs[e.slot]
+		full := idx == nil && n == w.rows && fullBlockOperand(&o, w.rows)
+		if full && !o.empty() {
+			o.dense = false
+		}
+		s.memoGen = w.blockGen
+		s.memoSelGen = w.selGen
+		s.memoFull = full
+		s.memoN = n
+		s.memoIdx = unsafe.SliceData(idx)
+		s.memoOp = o
+	}
+
+	return o, nil
+}
+
+func (w *worker) evalOperand(e *sexpr, n int, idx []uint32) (operand, error) {
+	switch {
 	case e.ints:
 		return w.intOperand(e, n, idx)
 	case e.args[0].op == OpColumn && (e.op == OpIsNull || e.op == OpIsMissing):
@@ -592,7 +661,7 @@ func (w *worker) kindOperand(e *sexpr) (operand, error) {
 
 // intOperand wraps what evalInt computes for a tree of integers.
 func (w *worker) intOperand(e *sexpr, n int, idx []uint32) (operand, error) {
-	vals, valid, err := w.evalInt(e, n, idx, e.depth)
+	vals, valid, err := w.evalInt(e, n, idx, 0)
 	if err != nil {
 		return operand{}, err
 	}
@@ -2691,6 +2760,19 @@ func (m *branchMerger) finish(b *builder, dictCol *vec.Column) (operand, error) 
 	}
 }
 
+// evalSub evaluates e on a narrowed sub-selection subIdx under a fresh lexical
+// selection generation so memo caches never alias reused subIdx buffers while
+// preserving the caller's selection generation on return.
+func (w *worker) evalSub(e *sexpr, subIdx []uint32) (operand, error) {
+	saved := w.selGen
+	w.nextSelGen++
+	w.selGen = w.nextSelGen
+	o, err := w.operand(e, len(subIdx), subIdx)
+	w.selGen = saved
+
+	return o, err
+}
+
 // buildSubIdx maps output positions pos into block row indices, reusing pos
 // directly when idx is nil.
 func buildSubIdx(buf *[]uint32, pos, idx []uint32) []uint32 {
@@ -2852,7 +2934,7 @@ func (w *worker) evalLazyIf(e *sexpr, n int, idx []uint32) (operand, error) {
 	m.begin(n)
 	if len(truePos) > 0 {
 		subIdx := buildSubIdx(&s.subIdx, truePos, idx)
-		val, err := w.operand(e.args[1], len(truePos), subIdx)
+		val, err := w.evalSub(e.args[1], subIdx)
 		if err != nil {
 			return operand{}, err
 		}
@@ -2864,7 +2946,7 @@ func (w *worker) evalLazyIf(e *sexpr, n int, idx []uint32) (operand, error) {
 	}
 	if len(falsePos) > 0 {
 		subIdx := buildSubIdx(&s.subIdx, falsePos, idx)
-		val, err := w.operand(e.args[2], len(falsePos), subIdx)
+		val, err := w.evalSub(e.args[2], subIdx)
 		if err != nil {
 			return operand{}, err
 		}
@@ -2892,7 +2974,7 @@ func (w *worker) evalLazyCase(e *sexpr, n int, idx []uint32) (operand, error) {
 		if valExpr.op == OpLiteral {
 			val = w.literal(valExpr, len(dstPos))
 		} else {
-			val, err = w.operand(valExpr, len(dstPos), blockIdx)
+			val, err = w.evalSub(valExpr, blockIdx)
 			if err != nil {
 				return err
 			}
@@ -2939,7 +3021,7 @@ func (w *worker) evalLazyCase(e *sexpr, n int, idx []uint32) (operand, error) {
 			condOp, err = w.operand(condExpr, n, idx)
 		} else {
 			remBlockIdx = buildSubIdx(&s.subIdx, remPos, idx)
-			condOp, err = w.operand(condExpr, len(remPos), remBlockIdx)
+			condOp, err = w.evalSub(condExpr, remBlockIdx)
 		}
 		if err != nil {
 			return operand{}, err
@@ -3243,7 +3325,7 @@ func (w *worker) evalLazyCoalesce(e *sexpr, n int, idx []uint32) (operand, error
 			argOp = w.literal(argExpr, len(remPos))
 		} else {
 			remBlockIdx = buildSubIdx(&s.subIdx, remPos, idx)
-			argOp, err = w.operand(argExpr, len(remPos), remBlockIdx)
+			argOp, err = w.evalSub(argExpr, remBlockIdx)
 		}
 		if err != nil {
 			return operand{}, err

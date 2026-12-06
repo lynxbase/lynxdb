@@ -147,6 +147,15 @@ type sexpr struct {
 	fn      int
 	name    string
 	strict  bool
+	// refs counts incoming DAG edges to this node; memoize is set when the
+	// worker should cache this node's output per block/selection. parentMemo
+	// links a narrowed-branch copy to the top-level canonical node so it can
+	// reuse a full-block result without aliasing top-level buffers. height
+	// bounds evalInt recursion depth beneath this node.
+	refs       int
+	memoize    bool
+	parentMemo *sexpr
+	height     int
 }
 
 func compile(snap *colstore.Snapshot, plan Node) (*query, error) {
@@ -316,6 +325,7 @@ func compile(snap *colstore.Snapshot, plan Node) (*query, error) {
 	if q.agg != nil && q.agg.chart == nil {
 		q.firstRowSkip = q.planFirstRowSkip(scan.Filter)
 	}
+	q.optimizeScalars()
 	q.markScanAhead()
 
 	return q, nil

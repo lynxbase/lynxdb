@@ -106,11 +106,16 @@ type scratch struct {
 	// outs holds the buffers of the computed nodes of scalar expressions,
 	// opers the operands of the nodes being computed and vals the values of
 	// one row of them; dictRemap and dictHT deduplicate dictionary entries.
-	outs      []scalarOut
-	opers     []operand
-	vals      []Value
-	dictRemap []uint32
-	dictHT    []uint32
+	// blockGen versions each opened block or shared window; selGen versions
+	// the active row selection (with nextSelGen allocating unique ids).
+	outs       []scalarOut
+	opers      []operand
+	vals       []Value
+	dictRemap  []uint32
+	dictHT     []uint32
+	blockGen   uint64
+	selGen     uint64
+	nextSelGen uint64
 
 	agg   aggScratch
 	row   rowScratch
@@ -199,6 +204,9 @@ func newWorker(x *execution) *worker {
 	}
 	s.outs, s.opers, s.vals = fit(s.outs, q.slots), s.opers[:0], s.vals[:0]
 	s.dictRemap, s.dictHT = s.dictRemap[:0], s.dictHT[:0]
+	s.blockGen++
+	s.nextSelGen++
+	s.selGen = s.nextSelGen
 	for i := range s.outs {
 		s.outs[i].empty()
 	}
@@ -252,6 +260,7 @@ func (w *worker) release() {
 	w.dedup.release()
 	for i := range w.outs {
 		w.outs[i].entries, w.outs[i].dict, w.outs[i].lit.Data = vec.Column{}, vec.Column{}, nil
+		w.outs[i].memoOp = operand{}
 	}
 	clear(w.opers[:cap(w.opers)])
 	clear(w.vals[:cap(w.vals)])
@@ -342,6 +351,9 @@ func (w *worker) open(p *part.Part, b *part.Block) {
 		w.place = int64(w.x.ords[p])<<44 | int64(b.Index())<<16
 	}
 	w.b, w.shared, w.rows, w.decoded, w.fault = b, nil, b.Rows, false, nil
+	w.blockGen++
+	w.nextSelGen++
+	w.selGen = w.nextSelGen
 	clear(w.probed)
 	clear(w.wordAt)
 	clear(w.entryColsOK)
@@ -695,8 +707,8 @@ func hourOfDay(t int64) int64 {
 
 // evalInt computes an integer expression for n selected rows, the rows
 // listed in idx or the first n when idx is nil. It returns one value per
-// selected row, which may alias a decoded column, and a mask of the rows that
-// have a value, nil when all do.
+// selected row, which may alias a decoded column or a memoized slot buffer,
+// and a mask of the rows that have a value, nil when all do.
 func (w *worker) evalInt(e *sexpr, n int, idx []uint32, depth int) (vals []int64, valid []uint8, err error) {
 	switch e.op {
 	case OpLiteral:
@@ -709,63 +721,157 @@ func (w *worker) evalInt(e *sexpr, n int, idx []uint32, depth int) (vals []int64
 		return out, nil, nil
 	case OpColumn:
 		return w.intColumn(e, n, idx, depth)
-	case OpHourOfDay:
-		a, valid, err := w.evalInt(e.args[0], n, idx, depth+1)
+	}
+	if n == 0 {
+		return nil, nil, nil
+	}
+	if e.memoize {
+		if vals, valid, ok := w.lookupCachedInt(&w.outs[e.slot], n, idx, depth); ok {
+			return vals, valid, nil
+		}
+	}
+	if e.parentMemo != nil {
+		if ps := &w.outs[e.parentMemo.slot]; ps.intGen == w.blockGen && ps.intFull {
+			return w.readFullCachedInt(ps, n, idx, depth)
+		}
+	}
+	var out []int64
+	if e.op == OpHourOfDay {
+		a, v, err := w.evalInt(e.args[0], n, idx, depth+1)
 		if err != nil {
 			return nil, nil, err
 		}
-		out := sized(w.ints[depth], n)
-		w.ints[depth] = out
+		if e.memoize {
+			s := &w.outs[e.slot]
+			out = sized(s.ints[0], n)
+			s.ints[0] = out
+		} else {
+			out = sized(w.ints[depth], n)
+			w.ints[depth] = out
+		}
 		for i, t := range a[:n] {
 			out[i] = hourOfDay(t)
 		}
+		valid = v
+	} else {
+		a, va, err := w.evalInt(e.args[0], n, idx, depth+1)
+		if err != nil {
+			return nil, nil, err
+		}
+		// The second argument is computed in the buffers below the first one's,
+		// which hold the mask the first got from an argument of its own.
+		va = w.ownValid(va, depth+1)
+		b, vb, err := w.evalInt(e.args[1], n, idx, depth+2)
+		if err != nil {
+			return nil, nil, err
+		}
+		if e.memoize {
+			s := &w.outs[e.slot]
+			out = sized(s.ints[0], n)
+			s.ints[0] = out
+		} else {
+			out = sized(w.ints[depth], n)
+			w.ints[depth] = out
+		}
+		a, b = a[:n], b[:n]
+		switch {
+		case va != nil && vb != nil:
+			valid = sized(w.valids[depth], n)
+			w.valids[depth] = valid
+			vec.MaskAnd(valid, va, vb)
+		case va != nil:
+			valid = va
+		default:
+			valid = vb
+		}
+		switch e.op {
+		case OpAdd:
+			for i := range out {
+				out[i] = a[i] + b[i]
+			}
+		case OpSub:
+			for i := range out {
+				out[i] = a[i] - b[i]
+			}
+		case OpMul:
+			for i := range out {
+				out[i] = a[i] * b[i]
+			}
+		case OpDiv:
+			valid = w.divide(out, a, b, valid, depth, false)
+		case OpMod:
+			valid = w.divide(out, a, b, valid, depth, true)
+		}
+	}
+	if e.memoize {
+		s := &w.outs[e.slot]
+		if valid != nil {
+			s.valid[0] = sized(s.valid[0], n)
+			copy(s.valid[0], valid[:n])
+			s.intValid = true
+			valid = s.valid[0][:n]
+		} else {
+			s.intValid = false
+		}
+		s.intGen = w.blockGen
+		s.intSelGen = w.selGen
+		s.intFull = idx == nil && n == w.rows
+		s.intN = n
+		s.intIdx = unsafe.SliceData(idx)
 
-		return out, w.ownValid(valid, depth), nil
-	}
-	a, va, err := w.evalInt(e.args[0], n, idx, depth+1)
-	if err != nil {
-		return nil, nil, err
-	}
-	// The second argument is computed in the buffers below the first one's,
-	// which hold the mask the first got from an argument of its own.
-	va = w.ownValid(va, depth+1)
-	b, vb, err := w.evalInt(e.args[1], n, idx, depth+2)
-	if err != nil {
-		return nil, nil, err
-	}
-	out := sized(w.ints[depth], n)
-	w.ints[depth] = out
-	a, b = a[:n], b[:n]
-	switch {
-	case va != nil && vb != nil:
-		valid = sized(w.valids[depth], n)
-		w.valids[depth] = valid
-		vec.MaskAnd(valid, va, vb)
-	case va != nil:
-		valid = va
-	default:
-		valid = vb
-	}
-	switch e.op {
-	case OpAdd:
-		for i := range out {
-			out[i] = a[i] + b[i]
-		}
-	case OpSub:
-		for i := range out {
-			out[i] = a[i] - b[i]
-		}
-	case OpMul:
-		for i := range out {
-			out[i] = a[i] * b[i]
-		}
-	case OpDiv:
-		valid = w.divide(out, a, b, valid, depth, false)
-	case OpMod:
-		valid = w.divide(out, a, b, valid, depth, true)
+		return out, valid, nil
 	}
 
 	return out, w.ownValid(valid, depth), nil
+}
+
+func (w *worker) lookupCachedInt(s *scalarOut, n int, idx []uint32, depth int) ([]int64, []uint8, bool) {
+	if s.intGen != w.blockGen {
+		return nil, nil, false
+	}
+	if s.intFull {
+		vals, valid, _ := w.readFullCachedInt(s, n, idx, depth)
+
+		return vals, valid, true
+	}
+	if s.intSelGen == w.selGen && s.intN == n && s.intIdx == unsafe.SliceData(idx) {
+		var valid []uint8
+		if s.intValid {
+			valid = s.valid[0][:n]
+		}
+
+		return s.ints[0][:n], valid, true
+	}
+
+	return nil, nil, false
+}
+
+func (w *worker) readFullCachedInt(s *scalarOut, n int, idx []uint32, depth int) ([]int64, []uint8, error) {
+	if idx == nil {
+		var valid []uint8
+		if s.intValid {
+			valid = s.valid[0][:n]
+		}
+
+		return s.ints[0][:n], valid, nil
+	}
+	out := sized(w.ints[depth], n)
+	w.ints[depth] = out
+	src := s.ints[0]
+	for j, r := range idx[:n] {
+		out[j] = src[r]
+	}
+	if !s.intValid {
+		return out, nil, nil
+	}
+	valid := sized(w.valids[depth], n)
+	w.valids[depth] = valid
+	sv := s.valid[0]
+	for j, r := range idx[:n] {
+		valid[j] = sv[r]
+	}
+
+	return out, valid, nil
 }
 
 // ownValid returns valid in the buffer of depth, which the expressions

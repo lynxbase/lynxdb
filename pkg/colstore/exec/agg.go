@@ -654,8 +654,11 @@ func (a *aggWorker) classifyComputed(e *sexpr, p *keyPart, n int, idx []uint32) 
 	if err != nil {
 		return err
 	}
-	// The values live in a buffer of the evaluator; the part takes it over.
-	p.buf, w.ints[0] = vals, p.buf
+	// The values live in a buffer of the evaluator; the part takes it over
+	// unless it belongs to a shared memoized scalar slot.
+	if len(vals) > 0 && len(w.ints[0]) > 0 && &vals[0] == &w.ints[0][0] {
+		p.buf, w.ints[0] = vals, p.buf
+	}
 	p.kind, p.ints, p.dense, p.computed, p.absent = vec.KindInt, vals, true, true, tagNull
 	if valid != nil {
 		p.vbuf = append(p.vbuf[:0], valid...)
