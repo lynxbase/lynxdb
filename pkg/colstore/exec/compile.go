@@ -1550,8 +1550,8 @@ const maxTestLeaves = 256
 // arguments that have a test, an Or needs one of its arguments and has no
 // test when one of them has none, an AtLeast needs its number of them less
 // those that have no test, and a leaf is what conjunctTokens finds.
-// Anything else, negations, regular expressions without a literal,
-// prefixes and numbers among them, passes every block.
+// Anything else, negations, short prefixes, leading wildcards and
+// regular expressions without a literal among them, passes every block.
 func tokenTest(e *Expr) (colstore.TokenTest, bool) {
 	if e == nil {
 		return colstore.TokenTest{}, false

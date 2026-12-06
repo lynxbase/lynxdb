@@ -363,8 +363,10 @@ some of the matching words, fails. `analyzer`, `quote_analyzer`,
 does an option on a function that OpenSearch does not give it.
 
 A search of named fields lets the scan leave out the blocks whose token
-filters rule its words out. A wildcard, a regular expression and a word
-with edits name no whole word, and read every block in the time range.
+filters rule its words or four-byte prefixes out. A leading wildcard, a
+shorter prefix on a column without a word index, a regular expression without
+a mandatory literal and a word with edits name no filterable token, and read
+every block in the time range.
 
 ## How search terms narrow a scan
 
@@ -376,11 +378,16 @@ range and, before it opens one, leaves it out when:
 - the block lies outside the time range of `earliest`/`latest`, of a
   comparison of `_time` with a constant, or of the request's `from`/`to`;
 - the token filters of the block show that no string field can hold every
-  token of a free-text word or phrase;
-- the token filter of a field shows that the field cannot hold the token or
-  phrase a search term (`Body=payment`, `Body="failed to place order"`), a
-  `where` string equality (`where host = 'web-01'`) or a `match` /
-  `match_phrase` asks for;
+  token or four-byte prefix of a free-text word, phrase, prefix (`conn*`), or
+  glob with a leading four-byte token;
+- for a free-text digit word of up to 18 digits (`7925976`, `0042`), both the
+  string token filters and the block's numeric filter and fallback intervals
+  rule it out;
+- the token filter of a field shows that the field cannot hold the token,
+  phrase, or four-byte prefix a search term (`Body=payment`, `Body=charg*`,
+  `Body="failed to place order"`), a `where` string equality
+  (`where host = 'web-01'`), or a `match` / `match_phrase` /
+  `match_phrase_prefix` asks for;
 - the token filters show that the fields hold fewer of the words than a
   search requires: none of the alternatives of an `OR` or `IN`, or fewer
   than the number of `minimum_should_match`;
@@ -389,11 +396,13 @@ range and, before it opens one, leaves it out when:
   `host=web-*`) rules out parts with no matching value and narrows `sort_key`
   block ranges before blocks are opened.
 
-An opened block can still be rejected from its column directory, for
-example by the bounds of an integer field compared with a number. Every
-other condition is evaluated per row. A word of digits, a prefix of one
-word (`conn*`), a wildcard pattern, a regular expression and a word with
-edits have no tokens a filter can rule out.
+An opened block can still be rejected from its column directory or a column's
+word index, for example by the bounds of an integer field compared with a
+number or by a prefix that matches no listed or unlisted word. Every other
+condition is evaluated per row. A prefix shorter than four folded bytes (on a
+column without a word index), a leading wildcard (`*foo`), a regular
+expression without a mandatory literal and a word with edits have no tokens a
+filter can rule out.
 
 The optimizer also copies the predicates it calls indexable into the scan
 (`prune=` in a plan): free-text and field word or phrase searches
