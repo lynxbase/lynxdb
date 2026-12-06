@@ -1108,7 +1108,7 @@ func (t *translator) operations(e ir.Expr) (*exec.Expr, error) {
 		}
 
 		return t.native(newFunc, "cast to "+e.To.String(), []ir.Expr{e.X}, true)
-	case *ir.InList, *ir.Search:
+	case *ir.InList, *ir.InSet, *ir.Search:
 		return t.pred(e, false, false)
 	case *ir.Call:
 		return t.call(e)
@@ -1566,9 +1566,10 @@ func join(op exec.Op, a, b *exec.Expr) *exec.Expr {
 	return out
 }
 
-// pred translates a condition; not asks for the rows where it is false, and
+// pred translates a condition; not asks for the rows where it is false.
 // twoValued is set in a scan filter context where null and false both reject a
-// row.
+// row, allowing string IN filters to split onto OpIn/OpInSet plus numeric side
+// checks.
 func (t *translator) pred(e ir.Expr, not, twoValued bool) (*exec.Expr, error) {
 	switch e := e.(type) {
 	case *ir.Unary:
@@ -1620,6 +1621,8 @@ func (t *translator) pred(e ir.Expr, not, twoValued bool) (*exec.Expr, error) {
 		}
 
 		return exec.Or(any...), nil
+	case *ir.InSet:
+		return t.inSet(e.X, e.Set, e.Not != not, twoValued)
 	case *ir.Search:
 		p, err := t.search(e)
 		if err != nil || !not {

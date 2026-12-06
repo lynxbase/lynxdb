@@ -93,6 +93,7 @@ type scratch struct {
 	// anyRows holds the rows of the values of a column with gaps.
 	anyCol  vec.Column
 	anyCode vec.Column
+	hexCol  part.Hex16Column
 	idx2    []uint32
 	anyMay  vec.Bitmap
 	anyRows []uint32
@@ -323,7 +324,7 @@ func (w *worker) held() int {
 
 	n += 4*cap(w.cands) + 4*cap(w.other) + w.candText.Retained()
 
-	return n + used(w.table) + 4*used(w.idx) + w.anyCol.Retained() + w.anyCode.Retained() + 4*cap(w.idx2) + 8*cap(w.anyMay) + 4*cap(w.anyRows) + w.scratch.agg.held() + w.row.held() + w.dedup.held()
+	return n + used(w.table) + 4*used(w.idx) + w.anyCol.Retained() + w.anyCode.Retained() + w.hexCol.Retained() + 4*cap(w.idx2) + 8*cap(w.anyMay) + 4*cap(w.anyRows) + w.scratch.agg.held() + w.row.held() + w.dedup.held()
 }
 
 // open points the worker at a block.

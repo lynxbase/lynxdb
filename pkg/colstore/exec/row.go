@@ -137,16 +137,23 @@ func (n *rowNode) value(row Row) Value {
 		v := n.args[0].value(row)
 		switch v.Kind {
 		case vec.KindInt:
-			return boolValue(e.Nums.HasInt(v.Int))
+			return boolValue(e.Nums.HasInt(v.Int) != e.Not)
 		case vec.KindFloat:
 			if v.Float != v.Float {
 				return Value{Kind: vec.KindNull}
 			}
 
-			return boolValue(e.Nums.HasFloat(v.Float))
+			return boolValue(e.Nums.HasFloat(v.Float) != e.Not)
 		}
 
 		return Value{Kind: vec.KindNull}
+	case OpInSet:
+		v := n.args[0].value(row)
+		if v.Kind != vec.KindString {
+			return Value{Kind: vec.KindNull}
+		}
+
+		return boolValue(e.ValueSet.ContainsBytes(v.Bytes) != e.Not)
 	}
 	for i, a := range n.args {
 		n.vals[i] = a.value(row)
