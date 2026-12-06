@@ -207,7 +207,7 @@ func (a *aggWorker) byTime(p *part.Part, i int, lo, hi int64) (uint64, timeMiss,
 			continue
 		}
 		pt := &s.parts[k]
-		if err := a.classifyKey(e, pt, a.w.rows, nil); err != nil {
+		if err := a.classifyKey(e, pt, a.w.rows, nil, false); err != nil {
 			return 0, missKeys, err
 		}
 		switch {

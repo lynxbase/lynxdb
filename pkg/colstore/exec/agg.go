@@ -395,7 +395,8 @@ func (a *aggWorker) classify(n int, idx []uint32) (codes bool, domain int, err e
 	for k, e := range a.plan.keys {
 		p := &a.s.parts[k]
 		p.rawFloat = a.plan.chart != nil && k == a.plan.chart.SeriesKey
-		if err := a.classifyKey(e, p, n, idx); err != nil {
+		onlyVar := k == len(a.plan.keys)-1 && codes && domain == 1 && a.s.wide < 0
+		if err := a.classifyKey(e, p, n, idx, onlyVar); err != nil {
 			return false, 0, err
 		}
 		if p.wide {
@@ -427,7 +428,7 @@ func (a *aggWorker) classify(n int, idx []uint32) (codes bool, domain int, err e
 	return codes, domain, nil
 }
 
-func (a *aggWorker) classifyKey(e *sexpr, p *keyPart, n int, idx []uint32) error {
+func (a *aggWorker) classifyKey(e *sexpr, p *keyPart, n int, idx []uint32, onlyVar bool) error {
 	w := a.w
 	p.mode, p.col, p.val, p.card, p.nullable, p.one, p.valid, p.dense, p.computed = partRows, nil, nil, 1, false, false, nil, false, false
 	p.counts, p.codes, p.dict, p.wide = p.counts[:0], nil, nil, false
@@ -479,8 +480,8 @@ func (a *aggWorker) classifyKey(e *sexpr, p *keyPart, n int, idx []uint32) error
 		}
 		// A count of the rows of every value needs no more of a column
 		// than its dictionary, where that says how many rows hold each
-		// entry.
-		if a.plan.rowsOnly && len(a.plan.keys) == 1 && idx == nil && w.shared == nil && n == w.rows && ref.Counted() &&
+		// entry, whenever every other key is constant in the block.
+		if a.plan.rowsOnly && onlyVar && idx == nil && w.shared == nil && n == w.rows && ref.Counted() &&
 			w.state[e.path*kindSlots+int(kind)-1] != slotDecoded {
 			var err error
 			if p.counts, err = w.b.DecodeCounts(ref, &p.held, p.counts); err != nil {
