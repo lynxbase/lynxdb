@@ -1,11 +1,19 @@
 package irfunc_test
 
 import (
+	"bytes"
+	"context"
+	"fmt"
+	"math"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/lynxbase/lynxdb/pkg/colstore"
 	"github.com/lynxbase/lynxdb/pkg/colstore/exec"
 	"github.com/lynxbase/lynxdb/pkg/colstore/exec/irfunc"
+	"github.com/lynxbase/lynxdb/pkg/colstore/part"
+	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
 	"github.com/lynxbase/lynxdb/pkg/ir"
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
@@ -301,5 +309,208 @@ func TestStrictExclusionsAndEdgeCases(t *testing.T) {
 		if got, _ := idxFn([]exec.Value{pair[0], pair[1]}, nil); !got.IsNull() {
 			t.Errorf("Index(%v, %v) = %+v, want null", pair[0].Kind, pair[1].Kind, got)
 		}
+	}
+}
+
+func TestAllStrictFunctionsAcrossColumnLayouts(t *testing.T) {
+	// Build a table with absent, sparse, const, dict, and flat columns across
+	// string, int, float, bool, timestamp, and json-string types, including
+	// null, missing, and present rows.
+	const rows = 40
+	batch := shred.NewBatch(shred.Options{})
+	baseTS := time.Date(2024, 1, 2, 3, 4, 5, 0, time.UTC).UnixNano()
+	for i := 0; i < rows; i++ {
+		var fields []string
+		fields = append(fields,
+			fmt.Sprintf(`"id":%d`, i),
+			`"const_s":"abc"`,
+			`"const_i":2`,
+			`"const_f":2.5`,
+			`"const_b":true`,
+			fmt.Sprintf(`"const_ts":%d`, baseTS),
+			fmt.Sprintf(`"dict_s":"d_%d"`, i%3),
+			fmt.Sprintf(`"flat_s":"val_%02d"`, i),
+			fmt.Sprintf(`"flat_i":%d`, i+1),
+			fmt.Sprintf(`"flat_f":%d.25`, i+1),
+			fmt.Sprintf(`"flat_b":%t`, i%2 == 0),
+			fmt.Sprintf(`"flat_ts":%d`, baseTS+int64(i)*int64(time.Second)),
+		)
+		// Add nulls on some rows for dict/flat.
+		switch {
+		case i%5 == 0:
+			fields = append(fields,
+				fmt.Sprintf(`"sparse_s":"sp_%d"`, i),
+				fmt.Sprintf(`"sparse_i":%d`, i+2),
+				fmt.Sprintf(`"sparse_f":%d.5`, i+2),
+				fmt.Sprintf(`"sparse_b":%t`, i%2 == 0),
+				fmt.Sprintf(`"sparse_ts":%d`, baseTS+int64(i)*int64(time.Minute)),
+			)
+		case i%5 == 1:
+			fields = append(fields,
+				`"sparse_s":null`,
+				`"sparse_i":null`,
+				`"sparse_f":null`,
+				`"sparse_b":null`,
+				`"sparse_ts":null`,
+			)
+		}
+		if err := batch.AddJSON([]byte("{"+strings.Join(fields, ",")+"}"), 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var buf bytes.Buffer
+	pw := part.NewWriter(&buf, part.Options{})
+	if err := pw.WriteBatch(batch); err != nil {
+		t.Fatal(err)
+	}
+	if err := pw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	p, err := part.Open(buf.Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tbl := colstore.NewTable()
+	if err := tbl.Apply([]*colstore.Handle{colstore.NewHandle(p, nil)}, nil); err != nil {
+		t.Fatal(err)
+	}
+	defer tbl.Close()
+	snap := tbl.Snapshot()
+	defer snap.Release()
+
+	now := time.Date(2025, 1, 15, 12, 0, 0, 0, time.UTC)
+	layouts := []string{"absent", "sparse", "const", "dict", "flat"}
+	colFor := func(layout string, pt ir.Type) string {
+		if layout == "absent" {
+			return "no_such_col"
+		}
+		switch pt.Kind {
+		case ir.KindInt:
+			if layout == "dict" {
+				return "dict_s"
+			}
+
+			return layout + "_i"
+		case ir.KindFloat:
+			if layout == "dict" {
+				return "dict_s"
+			}
+
+			return layout + "_f"
+		case ir.KindBool:
+			if layout == "dict" {
+				return "dict_s"
+			}
+
+			return layout + "_b"
+		case ir.KindTimestamp:
+			if layout == "dict" {
+				return "dict_s"
+			}
+
+			return layout + "_ts"
+		default:
+			return layout + "_s"
+		}
+	}
+	valEq := func(a, b exec.Value) bool {
+		if a.Kind != b.Kind {
+			return false
+		}
+		switch a.Kind {
+		case exec.KindAny, vec.KindNull:
+			return true
+		case vec.KindBool:
+			return a.Bool == b.Bool
+		case vec.KindInt:
+			return a.Int == b.Int
+		case vec.KindFloat:
+			return a.Float == b.Float || (math.IsNaN(a.Float) && math.IsNaN(b.Float))
+		default:
+			return bytes.Equal(a.Bytes, b.Bytes)
+		}
+	}
+
+	tested := 0
+	for _, f := range ir.Funcs() {
+		if f.Kind != ir.ScalarFunc || len(f.Params) == 0 {
+			continue
+		}
+		builder, ok := irfunc.Lookup(f.Name)
+		if !ok {
+			continue
+		}
+		arity := max(f.MinArgs, 1)
+		irArgs := make([]ir.Expr, arity)
+		for i := 0; i < arity; i++ {
+			p, _ := f.ParamFor(i)
+			if p.Lambda > 0 {
+				irArgs[i] = &ir.Lambda{Body: ir.BoolLit(true)}
+			} else if p.Const {
+				litV, _ := sampleConst(f.Name, p)
+				irArgs[i] = &ir.Literal{V: litV, T: p.Type}
+			} else {
+				irArgs[i] = &ir.FieldRef{Name: p.Name, T: p.Type}
+			}
+		}
+		call := &ir.Call{Func: f, Args: irArgs, T: ir.Any}
+		if !irfunc.Strict(call) {
+			continue
+		}
+		mk, err := builder(call, irfunc.Env{Now: now})
+		if err != nil {
+			t.Fatalf("%s build: %v", f.Name, err)
+		}
+		tested++
+
+		for _, layout := range layouts {
+			execArgs := make([]*exec.Expr, arity)
+			for i := 0; i < arity; i++ {
+				p, _ := f.ParamFor(i)
+				if p.Const {
+					_, ev := sampleConst(f.Name, p)
+					execArgs[i] = &exec.Expr{Op: exec.OpLiteral, Value: ev}
+				} else if i == 0 {
+					execArgs[i] = exec.Col(colFor(layout, p.Type), exec.KindAny)
+				} else {
+					execArgs[i] = &exec.Expr{Op: exec.OpLiteral, Value: sampleRuntimeVal(f.Name, i, p)}
+				}
+			}
+			strictExpr := exec.Call(mk, execArgs...)
+			strictExpr.Strict = true
+			eagerExpr := exec.Call(mk, execArgs...)
+			eagerExpr.Strict = false
+
+			runPlan := func(e *exec.Expr) *exec.Result {
+				res, err := exec.Run(context.Background(), snap, &exec.Project{
+					Input: &exec.Scan{},
+					Exprs: []exec.Named{
+						{Name: "v", Expr: e},
+						{Name: "is_null", Expr: exec.IsNull(e)},
+						{Name: "is_miss", Expr: exec.IsMissing(e)},
+					},
+				}, exec.Options{Workers: 1})
+				if err != nil {
+					t.Fatalf("%s (%s): %v", f.Name, layout, err)
+				}
+
+				return res
+			}
+			got, want := runPlan(strictExpr), runPlan(eagerExpr)
+			if got.Rows != want.Rows {
+				t.Fatalf("%s (%s): rows %d != %d", f.Name, layout, got.Rows, want.Rows)
+			}
+			for r := 0; r < got.Rows; r++ {
+				gr, wr := got.Row(r, nil), want.Row(r, nil)
+				for c := range gr {
+					if !valEq(gr[c], wr[c]) {
+						t.Fatalf("%s (%s) row %d col %d: strict=%+v eager=%+v", f.Name, layout, r, c, gr[c], wr[c])
+					}
+				}
+			}
+		}
+	}
+	if tested < 80 {
+		t.Fatalf("expected >= 80 strict functions tested across layouts, got %d", tested)
 	}
 }

@@ -126,6 +126,31 @@ func TestStrictEvalNullSemanticsAndJsonMutators(t *testing.T) {
 			`source=logs | eval j = json_extend('{"a":[1]}', '$.a', nope) | stats count() by j`,
 			`5 {"a":[1,null]}`,
 		},
+		{
+			"if_null_cond_falls_through_in_ppl_case",
+			`source=logs | eval v = if(nope = 'x', 'a', 'b') | stats count() by v`,
+			"5 b",
+		},
+		{
+			"if_missing_else_is_null_not_missing",
+			`source=logs | eval v = if(nope = 'x', 'a', nope) | where isnull(v) and not ispresent(v) | stats count()`,
+			"5",
+		},
+		{
+			"case_no_match_is_null_not_missing",
+			`source=logs | eval v = case(nope = 'x', 'a') | where isnull(v) and not ispresent(v) | stats count()`,
+			"5",
+		},
+		{
+			"coalesce_all_missing_is_null_not_missing",
+			`source=logs | eval v = coalesce(nope, also_nope) | where isnull(v) and not ispresent(v) | stats count()`,
+			"5",
+		},
+		{
+			"dead_branch_runtime_div_zero_returns_ok",
+			`source=logs | eval v = if(false, 1 / 0, 'ok') | stats count() by v`,
+			"5 ok",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -134,4 +159,16 @@ func TestStrictEvalNullSemanticsAndJsonMutators(t *testing.T) {
 			}
 		})
 	}
+
+	// Plan-time errors inside dead branches must still fail at plan time.
+	t.Run("dead_branch_plan_time_error_still_fails", func(t *testing.T) {
+		res, err := ppl.Compile(`source=logs | eval v = if(false, regexp_extract(msg, '['), 'ok')`)
+		if err != nil {
+			// Rejected already by ppl.Compile.
+			return
+		}
+		if _, err := Plan(res.Plan, Options{Now: testNow}); err == nil {
+			t.Fatalf("expected plan-time error for invalid regex in dead branch, got nil")
+		}
+	})
 }
