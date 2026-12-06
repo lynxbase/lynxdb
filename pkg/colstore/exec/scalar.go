@@ -303,8 +303,12 @@ type scalarOut struct {
 	absent []byte
 	buf    []byte
 	// codes holds the kind of each block row and bools the bits of a
-	// boolean outcome.
+	// boolean outcome; codes16, dictData, and dictOffs hold compacted
+	// string dictionaries.
 	codes      []uint8
+	codes16    []uint16
+	dictData   []byte
+	dictOffs   []uint32
 	bools      vec.Bitmap
 	ints       [2][]int64
 	floats     [2][]float64
@@ -324,6 +328,7 @@ type scalarOut struct {
 // empty truncates the query-scoped lazy buffers so held counts only what the
 // current query uses.
 func (s *scalarOut) empty() {
+	s.codes16, s.dictData, s.dictOffs = s.codes16[:0], s.dictData[:0], s.dictOffs[:0]
 	s.remPos, s.nextRem, s.matchPos = s.remPos[:0], s.nextRem[:0], s.matchPos[:0]
 	s.subIdx, s.matchIdx = s.subIdx[:0], s.matchIdx[:0]
 	s.merger.empty()
@@ -331,6 +336,7 @@ func (s *scalarOut) empty() {
 
 func (s *scalarOut) held() int {
 	n := s.row.held() + s.ent.held() + cap(s.absent) + cap(s.buf) + cap(s.codes) + 8*cap(s.bools) +
+		2*used(s.codes16) + used(s.dictData) + 4*used(s.dictOffs) +
 		4*(used(s.remPos)+used(s.nextRem)+used(s.matchPos)+used(s.subIdx)+used(s.matchIdx)) +
 		s.merger.held()
 	for i := range s.ints {
@@ -801,13 +807,9 @@ func (w *worker) overEntries(e *sexpr, args []operand, k, n int, idx []uint32) (
 
 		return o, nil
 	}
-	if c := res.cols[vec.KindString]; c != nil && c.Valid == nil && res.only() == c && absent.IsNull() {
-		s.dict = vec.Column{Kind: vec.KindString, Layout: src.Layout, Rows: src.Rows, Valid: src.Valid,
-			Offsets: c.Offsets, Data: c.Data, Codes8: src.Codes8, Codes16: src.Codes16}
-		o := operand{dense: dense, computed: true}
-		o.cols[vec.KindString] = &s.dict
-
-		return o, nil
+	if c := res.cols[vec.KindString]; (res.empty() || (c != nil && res.only() == c)) &&
+		(absent.IsNull() || absent.Kind == vec.KindString) {
+		return w.compactStringDict(s, src, dense, c, !absent.IsNull(), absent.Bytes, n, idx)
 	}
 	b := &s.row
 	b.begin(n)

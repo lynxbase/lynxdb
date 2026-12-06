@@ -105,10 +105,12 @@ type scratch struct {
 
 	// outs holds the buffers of the computed nodes of scalar expressions,
 	// opers the operands of the nodes being computed and vals the values of
-	// one row of them.
-	outs  []scalarOut
-	opers []operand
-	vals  []Value
+	// one row of them; dictRemap and dictHT deduplicate dictionary entries.
+	outs      []scalarOut
+	opers     []operand
+	vals      []Value
+	dictRemap []uint32
+	dictHT    []uint32
 
 	agg   aggScratch
 	row   rowScratch
@@ -196,6 +198,7 @@ func newWorker(x *execution) *worker {
 		s.codes[i] = s.codes[i][:0]
 	}
 	s.outs, s.opers, s.vals = fit(s.outs, q.slots), s.opers[:0], s.vals[:0]
+	s.dictRemap, s.dictHT = s.dictRemap[:0], s.dictHT[:0]
 	for i := range s.outs {
 		s.outs[i].empty()
 	}
@@ -318,7 +321,7 @@ func (w *worker) held() int {
 		n += 8*used(w.ints[i]) + used(w.valids[i])
 	}
 
-	n += 4*cap(w.cands) + 4*cap(w.other) + w.candText.Retained()
+	n += 4*cap(w.cands) + 4*cap(w.other) + w.candText.Retained() + 4*used(w.dictRemap) + 4*used(w.dictHT)
 
 	return n + used(w.table) + 4*used(w.idx) + w.anyCol.Retained() + w.anyCode.Retained() + 4*cap(w.idx2) + 8*cap(w.anyMay) + 4*cap(w.anyRows) + w.scratch.agg.held() + w.row.held() + w.dedup.held()
 }
