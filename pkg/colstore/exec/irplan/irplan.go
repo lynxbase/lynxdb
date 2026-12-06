@@ -1022,7 +1022,7 @@ func (t *translator) operations(e ir.Expr) (*exec.Expr, error) {
 
 		return exec.Col(path, exec.KindAny), nil
 	case *ir.Index:
-		return t.native(irfunc.Index(e), "[]", []ir.Expr{e.X, e.Key})
+		return t.native(irfunc.Index(e), "[]", []ir.Expr{e.X, e.Key}, true)
 	case *ir.RelativeTime:
 		return exec.Int(e.Bound.Resolve(t.now).UnixNano()), nil
 	case *ir.Unary:
@@ -1092,7 +1092,7 @@ func (t *translator) operations(e ir.Expr) (*exec.Expr, error) {
 			return nil, unsupported("a cast to %s", e.To)
 		}
 
-		return t.native(newFunc, "cast to "+e.To.String(), []ir.Expr{e.X})
+		return t.native(newFunc, "cast to "+e.To.String(), []ir.Expr{e.X}, true)
 	case *ir.InList, *ir.Search:
 		return t.pred(e, false)
 	case *ir.Call:
@@ -1140,14 +1140,14 @@ func (t *translator) call(c *ir.Call) (*exec.Expr, error) {
 		name = ""
 	}
 
-	return t.native(newFunc, name, c.Args)
+	return t.native(newFunc, name, c.Args, irfunc.Strict(c))
 }
 
 // native translates the arguments of a native function. The function is
 // known by its name and the IR types of its arguments, which it may
 // specialize on, and an empty name leaves it unknown, as for a function
 // that gives another value each time.
-func (t *translator) native(newFunc func() exec.Func, name string, in []ir.Expr) (*exec.Expr, error) {
+func (t *translator) native(newFunc func() exec.Func, name string, in []ir.Expr, strict bool) (*exec.Expr, error) {
 	args := make([]*exec.Expr, 0, max(len(in), 1))
 	for _, a := range in {
 		e, err := t.expr(a)
@@ -1161,6 +1161,7 @@ func (t *translator) native(newFunc func() exec.Func, name string, in []ir.Expr)
 		args = append(args, exec.Bool(true))
 	}
 	call := exec.Call(newFunc, args...)
+	call.Strict = strict && len(in) > 0
 	if name != "" {
 		types := make([]string, len(in))
 		for i, a := range in {
