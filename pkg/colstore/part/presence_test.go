@@ -373,7 +373,7 @@ func TestDecodePresenceBitFlips(t *testing.T) {
 							t.Fatalf("presence flip at %d: DecodeShared=%v, want ErrCorrupt", off, err)
 						}
 					}
-					if bref.enc == encDict && bref.flags&flagPaged != 0 {
+					if bref.enc == encDict {
 						if _, _, err := bb.DecodeCodes(bref, &c); err != ErrCorrupt {
 							t.Fatalf("presence flip at %d: DecodeCodes=%v, want ErrCorrupt", off, err)
 						}
@@ -433,7 +433,7 @@ func TestDecodePresenceBitFlips(t *testing.T) {
 							}
 						}
 					}
-					if bref.enc == encDict && bref.flags&flagPaged != 0 && off >= b.start+int(ref.off+ref.head) {
+					if bref.enc == encDict && off >= b.start+int(ref.off+ref.head) {
 						if _, _, err := bb.DecodeCodes(bref, &c); err != ErrCorrupt {
 							t.Fatalf("codes flip at %d: DecodeCodes=%v, want ErrCorrupt", off, err)
 						}

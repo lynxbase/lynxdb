@@ -1188,7 +1188,7 @@ func (b *Block) checked(ref *ColumnRef, chunk []byte) bool {
 	if ref.head > 0 && !b.checkedHead(ref, chunk) {
 		return false
 	}
-	if crc32.Checksum(chunk[ref.head:], castagnoli) != ref.crc {
+	if b.part.soundCodes[ref.slot>>6].Load()&bit == 0 && crc32.Checksum(chunk[ref.head:], castagnoli) != ref.crc {
 		return false
 	}
 	word.Or(bit)
@@ -1674,18 +1674,18 @@ func (b *Block) DecodePresence(ref *ColumnRef, dst *vec.Column) error {
 	return err
 }
 
-// DecodeCodes fills dst with the codes of a dictionary column whose entries
-// are paged, and with which rows hold a value, without reading the entries:
-// dst gets Layout Dict and its codes, and no Data or Offsets. It returns the
-// number of entries, and reports false, leaving dst as it was, for a column
-// held otherwise. A column that every row holds and that has an index of
-// its words takes the number of entries from the index, whose lists range
-// over them, and reads nothing before its codes.
+// DecodeCodes fills dst with the codes of a dictionary column and with which
+// rows hold a value, without reading the entries: dst gets Layout Dict and its
+// codes, and no Data or Offsets. It returns the number of entries, and reports
+// false, leaving dst as it was, for a column held otherwise. A paged column
+// that every row holds and that has an index of its words takes the number of
+// entries from the index, whose lists range over them, and reads nothing before
+// its codes.
 func (b *Block) DecodeCodes(ref *ColumnRef, dst *vec.Column) (int, bool, error) {
 	if ref.bad {
 		return 0, false, ErrCorrupt
 	}
-	if ref.enc != encDict || ref.flags&flagPaged == 0 {
+	if ref.enc != encDict {
 		return 0, false, nil
 	}
 	b.aheadCodes(ref)
@@ -1704,13 +1704,21 @@ func (b *Block) DecodeCodes(ref *ColumnRef, dst *vec.Column) (int, bool, error) 
 		}
 		size = uint64(x.Universe())
 	} else {
-		if !b.checkedFront(ref, chunk) {
-			return 0, true, ErrCorrupt
+		var rest []byte
+		if ref.flags&flagPaged != 0 {
+			if !b.checkedFront(ref, chunk) {
+				return 0, true, ErrCorrupt
+			}
+			rest = chunk[:ref.front]
+		} else {
+			if !b.checkedHead(ref, chunk) {
+				return 0, true, ErrCorrupt
+			}
+			rest = chunk[:ref.head]
 		}
-		rest := chunk
 		if sparse {
 			var err error
-			if rest, err = b.readColPresence(ref, chunk, ref.Count, dst); err != nil {
+			if rest, err = b.readColPresence(ref, rest, ref.Count, dst); err != nil {
 				return 0, true, err
 			}
 		}
