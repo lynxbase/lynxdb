@@ -156,7 +156,7 @@ func InNum(x *Expr, set *NumberSet) *Expr {
 func inNumCall(e *Expr) *Expr {
 	nums := e.Nums
 
-	return Call(func() Func {
+	c := Call(func() Func {
 		return func(args []Value, buf []byte) (Value, []byte) {
 			v := args[0]
 			switch v.Kind {
@@ -173,6 +173,9 @@ func inNumCall(e *Expr) *Expr {
 			return Value{Kind: vec.KindNull}, buf
 		}
 	}, e.Args...)
+	c.Strict = true
+
+	return c
 }
 
 // inCall returns the OpIn e as the function it is where it gives a value
