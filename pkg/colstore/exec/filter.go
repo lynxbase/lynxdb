@@ -1211,7 +1211,7 @@ func (w *worker) openStrPred(a *pred) *pred {
 		case all:
 			return nil
 		default:
-			if open != nil || b.kind != predStr {
+			if open != nil || b.kind != predStr || b.op == OpMatch {
 				return nil
 			}
 			open = b
@@ -1221,9 +1221,8 @@ func (w *worker) openStrPred(a *pred) *pred {
 	return open
 }
 
-// inSelected narrows a sparse selection s in place for a set membership
-// predicate (OpIn, and future OpInSet) when at most a quarter of the block
-// survives. It reports whether it handled p.
+// inSelected narrows a sparse selection s in place for an OpIn predicate
+// when at most a quarter of the block survives. It reports whether it handled p.
 func (w *worker) inSelected(p *pred, s *selection) (bool, error) {
 	if !s.listed {
 		if vec.MaskCount(s.mask) > w.rows/4 {

@@ -1737,9 +1737,6 @@ func pushdown(snap *colstore.Snapshot, filter *Expr) colstore.ScanOptions {
 // where the string at the path is one of them: string equalities on one
 // column joined by or, as a list of values becomes.
 func stringList(c *Expr) (path string, values [][]byte, ok bool) {
-	if path, ok := inColumnPath(c); ok {
-		return path, inKeyValues(c), true
-	}
 	if c == nil || c.Op != OpOr {
 		return "", nil, false
 	}
