@@ -6,6 +6,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/colstore/exec"
 	"github.com/lynxbase/lynxdb/pkg/ir"
 	"github.com/lynxbase/lynxdb/pkg/ppl"
+	"github.com/lynxbase/lynxdb/pkg/vec"
 )
 
 func TestExprStrictFlags(t *testing.T) {
@@ -31,7 +32,7 @@ func TestExprStrictFlags(t *testing.T) {
 		name string
 		ppl  string
 	}{
-		{"length", `source=logs | eval v = length(msg)`},
+		{"ascii", `source=logs | eval v = ascii(msg)`},
 		{"lower", `source=logs | eval v = lower(msg)`},
 		{"upper", `source=logs | eval v = upper(msg)`},
 		{"substring", `source=logs | eval v = substr(msg, 1, 4)`},
@@ -62,6 +63,21 @@ func TestExprStrictFlags(t *testing.T) {
 	}
 	if idxExpr.Op != exec.OpFunc || !idxExpr.Strict {
 		t.Fatalf("ir.Index: got op=%v strict=%v, want OpFunc strict=true", idxExpr.Op, idxExpr.Strict)
+	}
+
+	if lenExpr := mustExpr(`source=logs | eval v = length(msg)`); lenExpr.Op != exec.OpLength {
+		t.Fatalf("length(msg): got op=%v, want OpLength", lenExpr.Op)
+	}
+	timeLen, err := Expr(&ir.Call{
+		Func: ir.MustFunc("length"),
+		Args: []ir.Expr{&ir.FieldRef{Name: "_time", T: ir.Timestamp}},
+		T:    ir.Int,
+	}, Options{Now: testNow})
+	if err != nil {
+		t.Fatalf("length(timestamp): %v", err)
+	}
+	if timeLen.Op != exec.OpFunc || !timeLen.Strict || timeLen.Kind != vec.KindInt {
+		t.Fatalf("length(timestamp): got op=%v strict=%v kind=%v, want OpFunc strict=true KindInt", timeLen.Op, timeLen.Strict, timeLen.Kind)
 	}
 
 	nonStrictQueries := []struct {

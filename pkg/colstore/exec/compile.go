@@ -767,7 +767,7 @@ func (q *query) scanExpr(e *Expr, depth int, readsObject bool) (*sexpr, error) {
 		} else {
 			childReadsObject := false
 			switch e.Op {
-			case OpIsNull, OpIsMissing:
+			case OpIsNull, OpIsMissing, OpLength:
 				childReadsObject = true
 			case OpIf:
 				childReadsObject = i > 0 && readsObject
@@ -785,6 +785,10 @@ func (q *query) scanExpr(e *Expr, depth int, readsObject bool) (*sexpr, error) {
 		s.args = append(s.args, arg)
 	}
 	s.kinds = resultKinds(e.Op, s.args)
+	if e.Op == OpLength {
+		a := s.args[0]
+		s.ints = a.op == OpColumn || a.op == OpLiteral || a.ints
+	}
 	if s.ints {
 		s.kinds = kindBit(vec.KindInt)
 	}

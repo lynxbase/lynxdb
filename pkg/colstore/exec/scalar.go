@@ -25,7 +25,7 @@ const (
 // unbounded when negative, and zero for an operation that is not one.
 func arity(op Op) (least, most int) {
 	switch op {
-	case OpHourOfDay, OpIsNull, OpIsMissing, OpNot, OpMatch, OpExtract:
+	case OpHourOfDay, OpIsNull, OpIsMissing, OpNot, OpMatch, OpExtract, OpLength:
 		return 1, 1
 	case OpAdd, OpSub, OpMul, OpDiv, OpMod, OpBin, OpEq, OpNe, OpLt, OpLe, OpGt, OpGe, OpIndexOf:
 		return 2, 2
@@ -70,7 +70,7 @@ func resultKinds(op Op, args []*sexpr) uint8 {
 		}
 
 		return k
-	case OpHourOfDay, OpIndexOf:
+	case OpHourOfDay, OpIndexOf, OpLength:
 		return kindBit(vec.KindInt)
 	case OpExtract:
 		return kindBit(vec.KindString)
@@ -476,6 +476,8 @@ func (w *worker) operand(e *sexpr, n int, idx []uint32) (operand, error) {
 
 func (w *worker) evalOperand(e *sexpr, n int, idx []uint32) (operand, error) {
 	switch {
+	case e.op == OpLength && (!e.ints || (!e.memoize && e.parentMemo == nil)):
+		return w.evalLength(e, n, idx)
 	case e.ints:
 		return w.intOperand(e, n, idx)
 	case e.args[0].op == OpColumn && (e.op == OpIsNull || e.op == OpIsMissing):

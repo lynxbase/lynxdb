@@ -768,6 +768,19 @@ func (w *worker) evalInt(e *sexpr, n int, idx []uint32, depth int) (vals []int64
 			out[i] = hourOfDay(t)
 		}
 		valid = v
+	} else if e.op == OpLength {
+		if e.memoize {
+			s := &w.outs[e.slot]
+			out = sized(s.ints[0], n)
+			s.ints[0] = out
+		} else {
+			out = sized(w.ints[depth], n)
+			w.ints[depth] = out
+		}
+		valid, err = w.evalLengthInt(e, out, n, idx, depth)
+		if err != nil {
+			return nil, nil, err
+		}
 	} else {
 		a, va, err := w.evalInt(e.args[0], n, idx, depth+1)
 		if err != nil {

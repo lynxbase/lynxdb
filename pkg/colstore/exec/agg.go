@@ -680,7 +680,7 @@ func (a *aggWorker) classifyOperand(e *sexpr, o *operand, p *keyPart) {
 
 func (a *aggWorker) classifyComputed(e *sexpr, p *keyPart, n int, idx []uint32) error {
 	w := a.w
-	if !e.ints {
+	if !e.ints || (e.op == OpLength && !e.memoize && e.parentMemo == nil) {
 		o, err := w.operand(e, n, idx)
 		if err != nil {
 			return err
@@ -1181,7 +1181,8 @@ func (a *aggWorker) feed(t *target, n int, idx []uint32) error {
 func (a *aggWorker) feedArg(i int, t *target, n int, idx []uint32) error {
 	w := a.w
 	arg := &a.plan.args[i]
-	if arg.expr.op != OpColumn && !arg.expr.ints {
+	if (arg.expr.op == OpLength && !arg.expr.memoize && arg.expr.parentMemo == nil) ||
+		(arg.expr.op != OpColumn && !arg.expr.ints) {
 		o, err := w.operand(arg.expr, n, idx)
 		if err != nil {
 			return err

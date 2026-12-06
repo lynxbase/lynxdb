@@ -1329,6 +1329,14 @@ func (t *translator) operationCall(c *ir.Call) (*exec.Expr, error) {
 		}
 
 		return exec.Div(exec.Sub(to, from), exec.Int(int64(width))), nil
+	case (name == "length" || name == "char_length") && len(c.Args) == 1 &&
+		c.Args[0].Type().Kind != ir.KindTimestamp && c.Args[0].Type().Kind != ir.KindDuration:
+		a, err := t.expr(c.Args[0])
+		if err != nil {
+			return nil, err
+		}
+
+		return exec.Length(a), nil
 	case name == "locate" && len(c.Args) == 2:
 		sub, err := t.expr(c.Args[0])
 		if err != nil {

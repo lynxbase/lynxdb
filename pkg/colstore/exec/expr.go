@@ -106,6 +106,9 @@ const (
 	// OpExtract extracts capture group Group of Regex from its argument,
 	// giving null on no match or "" when EmptyOnMiss is set.
 	OpExtract
+	// OpLength returns the number of Unicode code points in the text form of
+	// its argument, and gives no value where the argument is null or missing.
+	OpLength
 
 	// opPlace is where a row is in the table, for reading its fields once
 	// the rows of the result are known.
@@ -401,6 +404,9 @@ func IndexOf(s, needle *Expr) *Expr { return call(OpIndexOf, s, needle) }
 func Extract(x *Expr, spec *RegexSpec, group int, emptyOnMiss bool) *Expr {
 	return &Expr{Op: OpExtract, Regex: spec, Group: group, EmptyOnMiss: emptyOnMiss, Args: []*Expr{x}}
 }
+
+// Length returns the number of Unicode code points in the text form of x.
+func Length(x *Expr) *Expr { return call(OpLength, x) }
 
 // Total is the sum of the numbers that a column of an aggregate holds over
 // its groups: all of them in the filter above the aggregate, and those that
