@@ -1,0 +1,1 @@
+source=logs | sort - num(latency_ms) | head 10 | fields _time, latency_ms

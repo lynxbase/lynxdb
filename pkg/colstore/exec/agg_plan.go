@@ -2,6 +2,7 @@ package exec
 
 import (
 	"math"
+	"math/bits"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
 	"github.com/lynxbase/lynxdb/pkg/vec"
@@ -17,7 +18,11 @@ const (
 	wordCount
 	wordCountInt
 	wordCountFloat
+	// wordSumInt and wordSumIntHi are two words in a row: the low 64 bits
+	// and high signed 64 bits of an exact signed 128-bit integer sum, fed
+	// and merged together at wordSumInt.
 	wordSumInt
+	wordSumIntHi
 	wordMinInt
 	wordMaxInt
 	wordSumFloat
@@ -126,15 +131,27 @@ type aggOut struct {
 	p float64
 }
 
+// aggKeyCol describes one output key column of an aggregation: either a
+// variable key stored at varIdx in aggPlan.keys, or a constant value when
+// varIdx is negative.
+type aggKeyCol struct {
+	varIdx int
+	val    Value
+}
+
 // aggPlan is an aggregation bound to the table: a group's state is a row of
 // words, fed per block and merged word by word.
 type aggPlan struct {
-	keys  []*sexpr
-	names []string
-	args  []aggArg
-	words []wordSpec
-	init  []int64
-	outs  []aggOut
+	keys []*sexpr
+	// keyCols describes every output key column in output order, and varCol
+	// maps each variable key in keys back to its output column index.
+	keyCols []aggKeyCol
+	varCol  []int
+	names   []string
+	args    []aggArg
+	words   []wordSpec
+	init    []int64
+	outs    []aggOut
 	// states are the states of variable size.
 	states []stateSpec
 	// distinct is the number of distinct counts.
@@ -151,6 +168,11 @@ type aggPlan struct {
 	orders   []pickOrder
 	// firstRow is the word of the pick among all rows, -1 without one.
 	firstRow int
+	// chart, when set, formats, ranks and folds the series key after
+	// aggregation. chartDrop is set when a constant series key resolves to
+	// null and UseNull is false, so no group survives.
+	chart     *ChartSeries
+	chartDrop bool
 }
 
 func (ap *aggPlan) order(by *sexpr) int {
@@ -259,20 +281,156 @@ func (ap *aggPlan) word(op wordOp, arg int) int {
 	return i
 }
 
+// sumIntWord returns the first of the two words holding the exact signed
+// 128-bit integer sum of arg, adding the pair when it is not there.
+func (ap *aggPlan) sumIntWord(arg int) int {
+	for i, w := range ap.words {
+		if w.op == wordSumInt && w.arg == arg {
+			return i
+		}
+	}
+	ap.words = append(ap.words, wordSpec{op: wordSumInt, arg: arg}, wordSpec{op: wordSumIntHi, arg: -1})
+	i := len(ap.words) - 2
+	ap.args[arg].words = append(ap.args[arg].words, i)
+
+	return i
+}
+
+// evalConst reports whether e depends on no table columns and evaluates it
+// once to its scalar value. Null literals and null results carry vec.KindNull
+// (matching operand.computed in scalar.go) so parent ops distinguish null from
+// a missing column.
+func evalConst(e *sexpr) (Value, bool) {
+	switch e.op {
+	case OpLiteral:
+		if e.lit.IsNull() {
+			return Value{Kind: vec.KindNull}, true
+		}
+
+		return e.lit, true
+	case OpColumn, OpMatchAny, opPlace:
+		return Value{}, false
+	}
+	var stack [4]Value
+	vals := stack[:0]
+	if len(e.args) > len(stack) {
+		vals = make([]Value, 0, len(e.args))
+	}
+	for _, a := range e.args {
+		v, ok := evalConst(a)
+		if !ok {
+			return Value{}, false
+		}
+		vals = append(vals, v)
+	}
+	var v Value
+	if e.op == OpFunc {
+		if e.strict {
+			for _, a := range vals {
+				if a.IsNull() {
+					return Value{Kind: vec.KindNull}, true
+				}
+			}
+		}
+		fn := e.newFunc()
+		v, _ = fn(vals, nil)
+	} else {
+		v, _ = scalarValue(e.op, &e.pat, vals, nil)
+	}
+	if v.IsNull() {
+		return Value{Kind: vec.KindNull}, true
+	}
+
+	return v, true
+}
+
+// canonicalKeyValue normalizes a constant group key as AppendKey and
+// appendRowKey do: nulls become the zero Value, whole-number floats become
+// integers, and byte slices are copied so they do not alias scratch memory.
+func canonicalKeyValue(v Value) Value {
+	switch v.Kind {
+	case vec.KindBool:
+		return Value{Kind: vec.KindBool, Bool: v.Bool}
+	case vec.KindInt:
+		return Value{Kind: vec.KindInt, Int: v.Int}
+	case vec.KindFloat:
+		if i, ok := whole(v.Float); ok {
+			return Value{Kind: vec.KindInt, Int: i}
+		}
+
+		return Value{Kind: vec.KindFloat, Float: v.Float}
+	case vec.KindString, vec.KindVariant:
+		b := make([]byte, len(v.Bytes))
+		copy(b, v.Bytes)
+
+		return Value{Kind: v.Kind, Bytes: b}
+	}
+
+	return Value{}
+}
+
+// resolveChartConstSeries formats a constant chart series key using the rules
+// of finishChart.
+func resolveChartConstSeries(cs *ChartSeries, v Value) (label string, drop bool, err error) {
+	switch {
+	case v.IsNull():
+		if !cs.UseNull {
+			return "", true, nil
+		}
+
+		return cs.NullStr, false, nil
+	case v.Kind == vec.KindString:
+		return string(v.Bytes), false, nil
+	}
+	if cs.Format == nil {
+		return "", false, unsupported("chart series formatter missing for non-string key")
+	}
+	var arg [1]Value
+	arg[0] = v
+	out, _ := cs.Format()(arg[:], nil)
+	if out.IsNull() {
+		if !cs.UseNull {
+			return "", true, nil
+		}
+
+		return cs.NullStr, false, nil
+	}
+
+	return string(out.Bytes), false, nil
+}
+
 func (q *query) aggregate(a *Aggregate) error {
 	ap := &aggPlan{rows: -1, group: -1, timePath: -1, firstRow: -1}
 	if len(a.Keys) == 0 && len(a.Aggs) == 0 {
 		return unsupported("an aggregate needs a key or an aggregate function")
 	}
-	for _, k := range a.Keys {
+	if a.Chart != nil {
+		cs := a.Chart
+		if cs.SeriesKey < 0 || cs.SeriesKey >= len(a.Keys) {
+			return unsupported("chart series key %d out of range", cs.SeriesKey)
+		}
+		if cs.ValueAgg < 0 || cs.ValueAgg >= len(a.Aggs) {
+			return unsupported("chart value aggregate %d out of range", cs.ValueAgg)
+		}
+		if cs.Limit < 0 {
+			return unsupported("negative chart limit %d", cs.Limit)
+		}
+	}
+	for i, k := range a.Keys {
 		e, err := q.scanExpr(k.Expr, 0, true)
 		if err != nil {
 			return err
 		}
-		if e.op == OpLiteral {
-			return unsupported("a group key must not be a literal")
+		if v, ok := evalConst(e); ok {
+			if a.Chart == nil || i != a.Chart.SeriesKey {
+				v = canonicalKeyValue(v)
+			}
+			ap.keyCols = append(ap.keyCols, aggKeyCol{varIdx: -1, val: v})
+		} else {
+			ap.keyCols = append(ap.keyCols, aggKeyCol{varIdx: len(ap.keys)})
+			ap.keys = append(ap.keys, e)
+			ap.varCol = append(ap.varCol, i)
 		}
-		ap.keys = append(ap.keys, e)
 		ap.names = append(ap.names, k.Name)
 	}
 	for _, g := range a.Aggs {
@@ -352,7 +510,28 @@ func (q *query) aggregate(a *Aggregate) error {
 	if ap.picks {
 		q.located = make([]*sexpr, len(ap.names))
 		for i, o := range ap.outs {
-			q.located[len(ap.keys)+i] = o.located
+			q.located[len(ap.keyCols)+i] = o.located
+		}
+	}
+	if a.Chart != nil {
+		cs := a.Chart
+		kc := &ap.keyCols[cs.SeriesKey]
+		if kc.varIdx < 0 {
+			label, drop, err := resolveChartConstSeries(cs, kc.val)
+			if err != nil {
+				return err
+			}
+			if drop {
+				ap.chartDrop = true
+			} else {
+				b := make([]byte, len(label))
+				copy(b, label)
+				kc.val = Value{Kind: vec.KindString, Bytes: b}
+			}
+		} else {
+			cp := *cs
+			cp.SeriesKey = kc.varIdx
+			ap.chart = &cp
 		}
 	}
 	q.agg = ap
@@ -436,7 +615,12 @@ func (ap *aggPlan) allocate(out *aggOut, g Agg) error {
 	}
 	// A string may hold a number of either kind.
 	if kinds&(kindBit(vec.KindInt)|kindBit(vec.KindString)) != 0 {
-		out.countInt, out.ints = ap.word(wordCountInt, out.arg), ap.word(ints, out.arg)
+		out.countInt = ap.word(wordCountInt, out.arg)
+		if ints == wordSumInt {
+			out.ints = ap.sumIntWord(out.arg)
+		} else {
+			out.ints = ap.word(ints, out.arg)
+		}
 	}
 	if kinds&(kindBit(vec.KindFloat)|kindBit(vec.KindString)) != 0 {
 		out.countFloat, out.floats = ap.word(wordCountFloat, out.arg), ap.word(floats, out.arg)
@@ -452,9 +636,12 @@ func (ap *aggPlan) finish() {
 	if ap.distinct > 0 && len(ap.keys) > 0 {
 		ap.group = ap.word(wordGroup, -1)
 	}
-	// A state has at least one word, so that groups without aggregates exist.
-	ap.rows = ap.word(wordRows, -1)
-	ap.rowsOnly = len(ap.words) == 1 && ap.distinct == 0
+	// Grouped plans with no aggregates need only the set of keys; skip wordRows
+	// so group states carry zero words.
+	if len(ap.outs) > 0 || len(ap.keys) == 0 || len(ap.words) > 0 || ap.distinct > 0 {
+		ap.rows = ap.word(wordRows, -1)
+	}
+	ap.rowsOnly = ap.distinct == 0 && (len(ap.words) == 0 || (len(ap.words) == 1 && ap.words[0].op == wordRows))
 	for i := range ap.args {
 		arg := &ap.args[i]
 		arg.counted = len(arg.distinct) == 0 && len(arg.states) == 0
@@ -538,6 +725,20 @@ func mergeSpread(dst, src []int64) {
 
 func floatWord(f float64) int64 { return int64(math.Float64bits(f)) }
 
+// addInt64Words adds signed v into the two-word signed 128-bit sum dst[0:2].
+func addInt64Words(dst []int64, v int64) {
+	lo, carry := bits.Add64(uint64(dst[0]), uint64(v), 0)
+	dst[0] = int64(lo)
+	dst[1] += (v >> 63) + int64(carry)
+}
+
+// addInt128Words adds signed 128-bit (lo, hi) into dst[0:2].
+func addInt128Words(dst []int64, lo, hi int64) {
+	sumLo, carry := bits.Add64(uint64(dst[0]), uint64(lo), 0)
+	dst[0] = int64(sumLo)
+	dst[1] += hi + int64(carry)
+}
+
 // merge folds the group src, whose states of variable size are in from, into
 // dst, whose are in h.
 func (ap *aggPlan) merge(h *stateHeap, dst []int64, from *stateHeap, src []int64) {
@@ -551,6 +752,8 @@ func (ap *aggPlan) merge(h *stateHeap, dst []int64, from *stateHeap, src []int64
 func (ap *aggPlan) mergeWords(dst, src []int64) {
 	for i, w := range ap.words {
 		switch w.op {
+		case wordSumInt:
+			addInt128Words(dst[i:i+2], src[i], src[i+1])
 		case wordMinInt:
 			dst[i] = min(dst[i], src[i])
 		case wordMaxInt:
@@ -567,7 +770,7 @@ func (ap *aggPlan) mergeWords(dst, src []int64) {
 			mergeSpread(dst[i:i+3], src[i:i+3])
 		case wordFirst, wordLast, wordEarliest, wordLatest, wordArgMin, wordArgMax, wordFirstRow:
 			mergePick(dst[i:i+2], src[i], src[i+1], w.op.least())
-		case wordVarMean, wordVarM2, wordPickLoc, wordState:
+		case wordSumIntHi, wordVarMean, wordVarM2, wordPickLoc, wordState:
 		default:
 			dst[i] += src[i]
 		}
@@ -656,6 +859,44 @@ func (ap *aggPlan) column(o *aggOut, words []int64, h *stateHeap, n int, floats 
 	if o.state >= 0 && ap.extremes(o, words, h, n, floats[o.arg], dst) {
 		return
 	}
+	sumInt := func(g int) vec.Int128 {
+		if o.ints < 0 {
+			return vec.Int128{}
+		}
+		base := g*stride + o.ints
+
+		return vec.Int128{Lo: uint64(words[base]), Hi: words[base+1]}
+	}
+	if o.fn == Sum && !floats[o.arg] && o.ints >= 0 {
+		overflow := false
+		for g := 0; g < n; g++ {
+			if words[g*stride+o.countInt] != 0 {
+				if _, ok := sumInt(g).Int64(); !ok {
+					overflow = true
+
+					break
+				}
+			}
+		}
+		if overflow {
+			dst.reset()
+			for g := 0; g < n; g++ {
+				if words[g*stride+o.countInt] == 0 {
+					dst.appendNull()
+
+					continue
+				}
+				s := sumInt(g)
+				if v, ok := s.Int64(); ok {
+					dst.appendInt(vec.KindInt, v)
+				} else {
+					dst.appendFloat(s.Float64())
+				}
+			}
+
+			return
+		}
+	}
 	if o.fn != Avg && !floats[o.arg] {
 		out := dst.bulkInts(n)
 		for g := range out {
@@ -676,7 +917,13 @@ func (ap *aggPlan) column(o *aggOut, words []int64, h *stateHeap, n int, floats 
 
 			continue
 		}
-		i, f := float64(word(g, o.ints)), 0.0
+		var i float64
+		if o.fn == Sum || o.fn == Avg {
+			i = sumInt(g).Float64()
+		} else {
+			i = float64(word(g, o.ints))
+		}
+		f := 0.0
 		if o.floats >= 0 {
 			f = wordFloat(words[g*stride+o.floats])
 		}

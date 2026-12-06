@@ -31,6 +31,22 @@ type Options struct {
 	// rest of its filter admits, as if the parts had no token filters, and
 	// forget as Forgetful does. Tests hold the other paths to its answers.
 	ScanText bool
+	// Budget caps the working memory of the query; nil falls back to any
+	// budget attached to ctx.
+	Budget *mem.Budget
+}
+
+func (q *query) memOp() string {
+	switch {
+	case q.agg != nil:
+		return "stats"
+	case q.dedup != nil:
+		return "dedup"
+	case len(q.order) > 0:
+		return "sort"
+	default:
+		return "search"
+	}
 }
 
 // scanText strips from scan and from the ordered plan of q what the token
@@ -48,21 +64,26 @@ type sharedGroups struct {
 	mu    sync.Mutex
 	arena *mem.Arena
 	table *vec.ByteTable
+	acct  mem.Account
 	// full is set once the table numbers as many keys as its users take.
 	full atomic.Bool
 }
 
-func newSharedGroups() *sharedGroups {
-	a := mem.NewArena()
+func newSharedGroups(b *mem.Budget, op string) *sharedGroups {
+	a := mem.NewArenaWithBudget(b, op)
 
-	return &sharedGroups{arena: a, table: vec.NewByteTable(a)}
+	return &sharedGroups{arena: a, table: vec.NewByteTable(a), acct: mem.NewAccount(b, op)}
 }
 
 func (s *sharedGroups) id(key []byte, h uint64) uint32 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	id := uint32(s.table.IDHashed(key, h))
+	if r := int64(s.table.Retained()); r != s.acct.Held() {
+		_ = s.acct.Set(r)
+	}
 
-	return uint32(s.table.IDHashed(key, h))
+	return id
 }
 
 // key appends the key with the given id to dst.
@@ -76,10 +97,14 @@ func (s *sharedGroups) key(dst []byte, id uint32) []byte {
 func (s *sharedGroups) release() {
 	s.table.Release()
 	s.arena.Free()
+	s.acct.ReleaseAll()
 }
 
 // execution is one run of a query.
 type execution struct {
+	ctx      context.Context
+	budget   *mem.Budget
+	op       string
 	pageRows int
 	hasMore  bool
 	// scanText is Options.ScanText: no token filter rules text out.
@@ -126,9 +151,12 @@ type execution struct {
 	ords map[*part.Part]int
 	// first holds the times of the first rows by time that the plan keeps,
 	// of those the goroutines have found.
-	first *firstTimes
+	first  *firstTimes
+	rowTop *rowTopState
 	// least holds the groups that a leastPlan found so far.
-	least *leastScan
+	least        *leastScan
+	dedup        *dedupScan
+	skippedByKey atomic.Int64
 	// taken counts the rows that a plan with a limit and no order has
 	// produced.
 	taken atomic.Int64
@@ -174,7 +202,11 @@ func Each(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options,
 		n = max(1, min(cpus, 2*cpus/int(running.Add(1))))
 		defer running.Add(-1)
 	}
-	x := &execution{q: q, workers: make([]*worker, n)}
+	budget := opts.Budget
+	if budget == nil {
+		budget = mem.BudgetFrom(ctx)
+	}
+	x := &execution{ctx: ctx, budget: budget, op: q.memOp(), q: q, workers: make([]*worker, n)}
 	if q.places {
 		x.ords = map[*part.Part]int{}
 		for i, h := range snap.Parts() {
@@ -222,17 +254,24 @@ func Each(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options,
 	scan.Ramp = q.limit > 0 && len(q.order) == 0
 	scan.Kept = x.kept
 	if _, err := snap.Scan(ctx, scan, x.block); err != nil && !errors.Is(err, errEnough) {
-		return err
+		return budget.Check(err)
 	}
 
-	return nil
+	return budget.Err()
 }
 
 // Run executes plan over snap and returns its rows.
 func Run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options) (*Result, error) {
+	return run(ctx, snap, plan, opts, true)
+}
+
+func run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options, allowRowTop bool) (*Result, error) {
 	q, err := compile(snap, plan)
 	if err != nil {
 		return nil, err
+	}
+	if !allowRowTop {
+		q.rowTop = nil
 	}
 	n := opts.Workers
 	if n <= 0 {
@@ -244,7 +283,7 @@ func Run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options) 
 		defer running.Add(-1)
 	}
 	var recentSkipped int64
-	if q.byTime < 0 && q.filter == nil && len(q.order) == 2 && q.opts.MinTime == 0 && q.opts.MaxTime == 0 &&
+	if q.dedup == nil && q.byTime < 0 && q.filter == nil && len(q.order) == 2 && q.opts.MinTime == 0 && q.opts.MaxTime == 0 &&
 		q.rowExprs[q.timeCol].kind == vec.KindInt && !slices.ContainsFunc(q.rowExprs, func(e *sexpr) bool { return e.op != OpColumn && e.op != opPlace }) {
 		view, skipped, err := snap.Recent(ctx, q.limit)
 		if err != nil {
@@ -262,23 +301,29 @@ func Run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options) 
 			ords[h.Part] = i
 		}
 	}
+	budget := opts.Budget
+	if budget == nil {
+		budget = mem.BudgetFrom(ctx)
+	}
+	op := q.memOp()
 	// hashedFor says why a plan that could run in key order did not.
 	hashedFor := ""
 	if q.ordered != nil {
-		x := &execution{q: q, workers: make([]*worker, n), streaming: true, ords: ords}
+		x := &execution{ctx: ctx, budget: budget, op: op, q: q, workers: make([]*worker, n), streaming: true, ords: ords, scanText: opts.ScanText}
 		res, err := x.runOrdered(ctx, snap)
 		x.release()
+		err = budget.Check(err)
 		if !errors.Is(err, errUnordered) {
 			return res, err
 		}
 		hashedFor = err.Error()
 	}
-	x := &execution{q: q, workers: make([]*worker, n), ords: ords, partBits: partitionBitsFor(n)}
+	x := &execution{ctx: ctx, budget: budget, op: op, q: q, workers: make([]*worker, n), ords: ords, partBits: partitionBitsFor(n)}
 	if q.agg != nil && q.agg.group >= 0 {
-		x.shared = newSharedGroups()
+		x.shared = newSharedGroups(budget, op)
 	}
 	if q.agg != nil && len(q.agg.keys) > 1 {
-		x.others = newSharedGroups()
+		x.others = newSharedGroups(budget, op)
 	}
 	defer x.release()
 	scan := q.opts
@@ -290,9 +335,19 @@ func Run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options) 
 		scanText(q, &scan)
 	}
 	x.condition = scan.Condition
-	scan.Ramp = q.agg == nil && q.limit > 0 && len(q.order) == 0
+	if q.rowTop != nil {
+		x.rowTop = newRowTopState(q)
+		scan.NewestFirst = q.rowTop.newestFirst
+	}
+	scan.Ramp = q.agg == nil && q.limit > 0 && (len(q.order) == 0 || x.rowTop != nil)
 	scan.Kept = x.kept
-	if q.byTime != 0 {
+	if q.dedup != nil {
+		if opts.PageRows > 0 && opts.PageRows == q.limit-1 {
+			x.pageRows = opts.PageRows
+		}
+		x.dedup = newDedupScan(q.dedup, budget, op)
+		scan.ByTime, scan.Bound = q.byTime, &x.dedup.bound
+	} else if q.byTime != 0 {
 		rank := q.limit
 		if opts.PageRows > 0 && opts.PageRows == q.limit-1 {
 			rank, x.pageRows = opts.PageRows, opts.PageRows
@@ -305,13 +360,24 @@ func Run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options) 
 		x.least = newLeastScan(q.least, n)
 		scan.ByTime, scan.Bound = x.least.byTime(), &x.least.bound
 	}
-	counted := x.countParts(snap)
-	if counted != nil {
-		scan.Skip = counted.skip
-	}
-	stats, err := snap.Scan(ctx, scan, x.block)
-	if err != nil && !errors.Is(err, errEnough) {
-		return nil, err
+	var stats colstore.ScanStats
+	var counted *countedParts
+	if q.agg == nil || !q.agg.chartDrop {
+		counted = x.countParts(snap)
+		switch {
+		case counted != nil:
+			scan.Skip = counted.skip
+		case (q.firstRowSkip != nil || (q.dedup != nil && q.dedup.skipBySortKey)) &&
+			slices.ContainsFunc(snap.Parts(), func(h *colstore.Handle) bool { return h.Ordered() }):
+			scan.Skip = x.skipKeyBoundary
+		}
+		stats, err = snap.Scan(ctx, scan, x.block)
+		if err != nil && !errors.Is(err, errEnough) {
+			return nil, budget.Check(err)
+		}
+		if err := budget.Err(); err != nil {
+			return nil, err
+		}
 	}
 	active := x.workers[:0:0]
 	for _, w := range x.workers {
@@ -322,21 +388,21 @@ func Run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options) 
 	var sinks []*sink
 	if q.agg != nil {
 		if sinks, err = x.finishAggregate(active); err != nil {
-			return nil, err
+			return nil, budget.Check(err)
 		}
-	} else {
+	} else if q.dedup == nil {
 		for _, w := range active {
 			sinks = append(sinks, &w.sink)
 		}
 	}
-	res := &Result{MatchedAll: recentSkipped == 0 && stats.Limited == 0 && err == nil}
+	res := &Result{MatchedAll: q.dedup == nil && recentSkipped == 0 && stats.Limited == 0 && err == nil}
 	if res.Columns, res.Rows, err = x.finish(snap, sinks); err != nil {
-		return nil, err
+		return nil, budget.Check(err)
 	}
-	res.HasMore = x.hasMore || x.pageRows > 0 && !x.first.waitExtra
+	res.HasMore = x.hasMore || x.pageRows > 0 && x.first != nil && !x.first.waitExtra
 	res.Stats = Stats{
 		Blocks:         stats.Blocks,
-		SkippedByKey:   stats.SkippedByKey,
+		SkippedByKey:   stats.SkippedByKey + x.skippedByKey.Load(),
 		SkippedByToken: stats.SkippedByToken,
 		SkippedByTime:  stats.SkippedByTime + recentSkipped,
 		SkippedAsEmpty: stats.SkippedAsEmpty,
@@ -375,6 +441,9 @@ func Run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options) 
 // held returns the bytes the execution holds in arenas and buffers.
 func (x *execution) held() int64 {
 	n := 0
+	if x.dedup != nil {
+		n += x.dedup.held()
+	}
 	for _, s := range []*sharedGroups{x.shared, x.others} {
 		if s != nil {
 			n += s.arena.Size() + s.table.Retained()
@@ -412,6 +481,9 @@ func (x *execution) held() int64 {
 func (x *execution) release() {
 	x.releaseCoded()
 	x.releaseVerdicts()
+	if x.dedup != nil {
+		x.dedup.release()
+	}
 	for _, s := range []*sharedGroups{x.shared, x.others} {
 		if s != nil {
 			s.release()
@@ -428,7 +500,9 @@ func (x *execution) release() {
 	for i := range x.dparts {
 		if set := x.dparts[i].set; set != nil {
 			set.Release()
+			x.dparts[i].set = nil
 		}
+		x.dparts[i].acct.ReleaseAll()
 	}
 	for i := range x.mergers {
 		if m := &x.mergers[i]; m.arena != nil {
@@ -436,10 +510,14 @@ func (x *execution) release() {
 			if m.set != nil {
 				m.set.Release()
 			}
+			m.setAcct.ReleaseAll()
+			m.usersAcct.ReleaseAll()
+			m.sink.acct.ReleaseAll()
 			m.arena.Free()
 			for c := range m.batch {
-				m.batch[c].keys = nil
+				m.batch[c].keys, m.batch[c].isConst, m.batch[c].constVal = nil, false, Value{}
 			}
+			clear(m.post.out)
 			mergeScratchPool.Put(m.mergeScratch)
 		}
 	}
@@ -447,19 +525,22 @@ func (x *execution) release() {
 
 // block runs the plan's scan-side operators over one block.
 func (x *execution) block(n int, p *part.Part, b *part.Block) error {
+	if err := x.budget.Err(); err != nil {
+		return err
+	}
 	w := x.workers[n]
 	if w == nil {
 		w = newWorker(x)
 		x.workers[n] = w
 	}
 	w.open(p, b)
+	if x.skipByTopBound(w) {
+		return nil
+	}
 	// What the filter reads of the paths it looks words up in is asked for
-	// before it first reads their index. A plan that returns rows reads the
-	// columns of its rows in the few blocks it opens: they are asked for
-	// with the filter's, in the same requests where they lie near.
-	if q := x.q; q.agg == nil {
-		b.Ahead(w.wants)
-	} else {
+	// before it first reads their index. The filter's other paths wait for
+	// aheadOpen, and the rest of the plan waits until a block matches rows.
+	if w.early > 0 {
 		b.Ahead(w.wants[:w.early])
 	}
 	q := x.q
@@ -479,6 +560,17 @@ func (x *execution) block(n int, p *part.Part, b *part.Block) error {
 			}
 			if ok {
 				w.byDirectory++
+				w.agg.words[q.agg.rows] += int64(n)
+				w.blocks++
+				w.matched += int64(n)
+
+				return nil
+			}
+			n, ok = w.presenceCount(q.filter)
+			if err = w.faulted(nil); err != nil {
+				return err
+			}
+			if ok {
 				w.agg.words[q.agg.rows] += int64(n)
 				w.blocks++
 				w.matched += int64(n)
@@ -561,9 +653,41 @@ func (x *execution) block(n int, p *part.Part, b *part.Block) error {
 		}
 		w.timeMissed[miss]++
 	}
+	if q.dedup != nil {
+		return x.dedupBlock(w, count, idx)
+	}
+	if q.agg != nil && w.agg.skipNullSeries() {
+		return nil
+	}
+	if x.rowTop != nil {
+		if x.rowTop.snap.Load() != nil {
+			var filtered bool
+			var err error
+			if count, idx, filtered, err = w.filterByTopBound(count, idx); err != nil || (filtered && count == 0) {
+				return err
+			}
+			if !filtered {
+				if w.filtered < len(w.wants) {
+					b.Ahead(w.wants[w.filtered:])
+				}
+			} else if w.afterLead < len(w.wants) {
+				b.Ahead(w.wants[w.afterLead:])
+			}
+		} else if w.filtered < len(w.wants) {
+			b.Ahead(w.wants[w.filtered:])
+		}
+
+		return w.project(count, idx)
+	}
+	limited := q.agg == nil && q.limit > 0 && len(q.order) == 0
+	if limited && x.taken.Load() >= int64(q.limit) {
+		return errEnough
+	}
 	// What the block's rows read beyond the filter is asked for once the
 	// block is known to decode them.
-	b.Ahead(w.wants[w.filtered:])
+	if w.filtered < len(w.wants) {
+		b.Ahead(w.wants[w.filtered:])
+	}
 	if q.agg != nil && x.least != nil {
 		return x.leastBlock(w, n, count, idx)
 	}
@@ -571,10 +695,6 @@ func (x *execution) block(n int, p *part.Part, b *part.Block) error {
 		return w.agg.block(count, idx)
 	}
 
-	limited := q.limit > 0 && len(q.order) == 0
-	if limited && x.taken.Load() >= int64(q.limit) {
-		return errEnough
-	}
 	if err := w.project(count, idx); err != nil {
 		return err
 	}
@@ -612,10 +732,18 @@ func (x *execution) leastBlock(w *worker, slot, count int, idx []uint32) error {
 func (x *execution) kept() (have, want int) {
 	q := x.q
 	switch {
+	case x.dedup != nil:
+		return x.dedup.kept(), q.limit
 	case x.least != nil:
 		return len(x.least.kept.heap), q.limit
 	case x.first != nil:
 		return len(x.first.heap), q.limit
+	case x.rowTop != nil:
+		if x.rowTop.snap.Load() != nil || x.rowTop.unbounded.Load() {
+			return 1, math.MaxInt
+		}
+
+		return x.rowTop.kept(), q.limit
 	case len(q.order) == 0:
 		return int(min(x.taken.Load(), int64(q.limit))), q.limit
 	}
@@ -629,6 +757,82 @@ func (x *execution) empty(p *part.Part, b *part.Block) {
 	if x.condition != "" {
 		p.Misses(x.condition).Add(b.Index())
 	}
+}
+
+// forEachChecked calls fn for every i below n from up to workers goroutines,
+// stopping early on error, cancellation, or an exceeded memory budget.
+func forEachChecked(ctx context.Context, budget *mem.Budget, n, workers int, fn func(slot, i int) error) error {
+	workers = min(workers, n)
+	if workers <= 1 {
+		for i := 0; i < n; i++ {
+			if err := budget.Err(); err != nil {
+				return err
+			}
+			if ctx != nil {
+				if err := ctx.Err(); err != nil {
+					return budget.Check(err)
+				}
+			}
+			if err := fn(0, i); err != nil {
+				return budget.Check(err)
+			}
+		}
+
+		return budget.Err()
+	}
+	var next atomic.Int64
+	var failed atomic.Bool
+	var failMu sync.Mutex
+	var failErr error
+	setFailed := func(err error) {
+		failMu.Lock()
+		if failErr == nil {
+			failErr = err
+		}
+		failMu.Unlock()
+		failed.Store(true)
+	}
+	var wg sync.WaitGroup
+	for slot := 0; slot < workers; slot++ {
+		wg.Add(1)
+		go func(slot int) {
+			defer wg.Done()
+			defer func() {
+				if r := recover(); r != nil {
+					setFailed(fmt.Errorf("exec: merge failed: %v", r))
+				}
+			}()
+			for !failed.Load() {
+				if err := budget.Err(); err != nil {
+					setFailed(err)
+
+					return
+				}
+				if ctx != nil {
+					if err := ctx.Err(); err != nil {
+						setFailed(err)
+
+						return
+					}
+				}
+				i := int(next.Add(1)) - 1
+				if i >= n {
+					return
+				}
+				if err := fn(slot, i); err != nil {
+					setFailed(err)
+
+					return
+				}
+			}
+		}(slot)
+	}
+	wg.Wait()
+	if failErr != nil {
+		return budget.Check(failErr)
+	}
+
+	return budget.Err()
 }
 
 // forEach calls fn for every i below n from up to workers goroutines,

@@ -145,7 +145,7 @@ func TestRun(t *testing.T) {
 			`source=logs | eval r = rand() | where r >= 0 and status = 503 | fields - http, ts, _time, tags, r`,
 			"dur=2.5 host=b level=error msg=Disk failure status=503", false},
 		{"a count over time for each value of a field", `source=logs | where status >= 500 | timechart span=1h limit=1 count() as n by level`,
-			"_time=" + event.TimestampValue(testNow.Add(-3*time.Hour)).String() + " level=error n=1; _time=" + event.TimestampValue(testNow.Add(-time.Hour)).String() + " level=error n=1", false},
+			"_time=" + event.TimestampValue(testNow.Add(-3*time.Hour)).String() + " level=error n=1; _time=" + event.TimestampValue(testNow.Add(-time.Hour)).String() + " level=error n=1", true},
 		{"rows whose field is among the rows of another query", `source=logs | where host in [ source=hosts | where dc = 'east' | fields host ] | stats count() as n`, "n=3", true},
 		{"rows whose field is not among them", `source=logs | where host not in [ source=hosts | where dc = 'east' | fields host ] | stats count() as n`, "n=2", true},
 		{"rows whose field is among the rows of an aggregate", `source=logs | where status in [ source=logs | stats max(status) as top | fields top ] | fields msg`, "msg=Disk failure", true},
@@ -394,6 +394,64 @@ func TestWindowStatisticsOfExpressions(t *testing.T) {
 			"e=0 f=<null> late=<null> sd=<null> status=200; e=0 f=200 late=200 sd=<null> status=404; " +
 				"e=0 f=200 late=404 sd=0.5303300858899106 status=503; e=1 f=200 late=503 sd=1.14564392373896 status=200; " +
 				"e=1 f=200 late=200 sd=1.0077822185373186 status=500"},
+	} {
+		compiled, err := query.Compile(c.text)
+		if err != nil {
+			t.Fatalf("%s: %v", c.text, err)
+		}
+		res, err := Run(context.Background(), compiled.Plan, tables, Options{Now: testNow})
+		if err != nil {
+			t.Fatalf("%s: %v", c.text, err)
+		}
+		if got := render(res.Maps()); got != c.want {
+			t.Errorf("%s\n got  %s\n want %s", c.text, got, c.want)
+		}
+	}
+}
+
+// TestStreamStatsOutputsNamedAsInputs requires streamstats to aggregate the
+// values that rows came with when an output takes the name of a field that
+// its aggregates read: in a window, without the current row, and in the
+// other aggregates of the command.
+func TestStreamStatsOutputsNamedAsInputs(t *testing.T) {
+	tables := testData(t)
+	for _, c := range []struct{ text, want string }{
+		{`source=logs | sort _time | streamstats window=2 sum(status) as status, max(status) as m | fields status, m`,
+			"m=200 status=200; m=404 status=604; m=503 status=907; m=503 status=703; m=500 status=700"},
+		{`source=logs | sort _time | streamstats current=false sum(status) as status, count(eval(status >= 500)) as e | fields status, e`,
+			"e=0 status=<null>; e=0 status=200; e=0 status=604; e=1 status=1107; e=1 status=1307"},
+		{`source=logs | sort _time | streamstats current=false window=2 global=false sum(status) as status by host | fields host, status`,
+			"host=a status=<null>; host=b status=<null>; host=b status=404; host=a status=200; host=a status=400"},
+		{`source=logs | sort _time | streamstats window=2 list(upper(host)) as host | fields host`,
+			`host=["A"]; host=["A","B"]; host=["B","B"]; host=["B","A"]; host=["A","A"]`},
+	} {
+		compiled, err := query.Compile(c.text)
+		if err != nil {
+			t.Fatalf("%s: %v", c.text, err)
+		}
+		res, err := Run(context.Background(), compiled.Plan, tables, Options{Now: testNow})
+		if err != nil {
+			t.Fatalf("%s: %v", c.text, err)
+		}
+		if got := render(res.Maps()); got != c.want {
+			t.Errorf("%s\n got  %s\n want %s", c.text, got, c.want)
+		}
+	}
+}
+
+// TestTrendlineAveragesReadInput requires every average of a trendline to
+// read the fields of the command's input, also where another average of it
+// replaces them, and over the rows where all the averaged fields hold a
+// value.
+func TestTrendlineAveragesReadInput(t *testing.T) {
+	tables := testData(t)
+	for _, c := range []struct{ text, want string }{
+		{`source=logs | sort _time | trendline sma(2, status) as status sma(2, status) as s | fields status, s`,
+			"s=<null> status=<null>; s=302 status=302; s=453.5 status=453.5; s=351.5 status=351.5; s=350 status=350"},
+		{`source=logs | sort _time | trendline sma(2, status) as dur wma(2, dur) as status | fields dur, status`,
+			"dur=<null> status=<null>; dur=302 status=0.5; dur=453.5 status=1.75; dur=351.5 status=1.1666666666666667; dur=350 status=1.1666666666666667"},
+		{`source=logs | sort _time | eval s = nullif(status, 404) | trendline sma(2, dur) as d sma(2, s) as a | fields status, d, a`,
+			"a=<null> d=<null> status=200; a=351.5 d=1.75 status=503; a=351.5 d=1.5 status=200; a=350 d=1 status=500"},
 	} {
 		compiled, err := query.Compile(c.text)
 		if err != nil {

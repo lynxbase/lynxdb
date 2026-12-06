@@ -238,7 +238,7 @@ func pagedSize(src []byte) uint32 {
 // after their number.
 func pagesFront(chunk []byte, enc, flags uint8, count int) int {
 	rest, ok := chunk, true
-	if flags&flagSparse != 0 && len(rest) > 0 {
+	if flags&flagSparse != 0 && flags&flagSharedPresence == 0 && len(rest) > 0 {
 		rest, _, ok = skipBlob(rest[1:])
 	}
 	values := count
@@ -259,6 +259,26 @@ func pagesFront(chunk []byte, enc, flags uint8, count int) int {
 // column of slot.
 func soundBit(bits []atomic.Uint64, slot uint32) (word *atomic.Uint64, bit uint64) {
 	return &bits[slot>>6], uint64(1) << (slot & 63)
+}
+
+// checkedPresence reports whether the presence section of a sparse column
+// matches its checksum, which it takes when it was not seen to since the
+// last Recheck.
+func (b *Block) checkedPresence(ref *ColumnRef, section []byte) bool {
+	word, bit := soundBit(b.part.soundPresence, ref.slot)
+	if word.Load()&bit != 0 {
+		return true
+	}
+	if ref.flags&flagSharedPresence == 0 &&
+		(b.part.sound[ref.slot>>6].Load()&bit != 0 || b.part.soundFront[ref.slot>>6].Load()&bit != 0) {
+		return true
+	}
+	if crc32.Checksum(section, castagnoli) != ref.presenceCRC {
+		return false
+	}
+	word.Or(bit)
+
+	return true
 }
 
 // checkedFront reports whether the front of the chunk of a paged column
@@ -315,10 +335,17 @@ func (b *Block) TextOf(ref *ColumnRef, ids []uint32, dst *vec.Column) (read, pag
 	rest, values := chunk, ref.Count
 	var valid vec.Bitmap
 	if ref.flags&flagSparse != 0 {
-		if rest, err = b.readPresence(chunk, ref.Count, &d.valid); err != nil {
-			return 0, 0, err
+		if ref.enc == encDict {
+			var ok bool
+			if rest, ok = skipInlinePresence(ref, chunk); !ok {
+				return 0, 0, ErrCorrupt
+			}
+		} else {
+			if rest, err = b.readColPresence(ref, chunk, ref.Count, &d.valid); err != nil {
+				return 0, 0, err
+			}
+			valid = d.valid.Valid
 		}
-		valid = d.valid.Valid
 	}
 	if ref.enc == encDict {
 		size, n := binary.Uvarint(rest)
@@ -423,6 +450,52 @@ func (b *Block) TextOf(ref *ColumnRef, ids []uint32, dst *vec.Column) (read, pag
 	return read, len(t.values), nil
 }
 
+// decodePagedRows decodes only the pages of a paged flat string column that
+// hold rows, laying the strings out at their original row positions in dst.
+func (b *Block) decodePagedRows(ref *ColumnRef, rows []uint32, dst *vec.Column) error {
+	if err := b.DecodePresence(ref, dst); err != nil {
+		return err
+	}
+	b.pos = append(b.pos[:0], rows...)
+	slices.Sort(b.pos)
+	b.pos = slices.Compact(b.pos)
+	n := 0
+	for _, row := range b.pos {
+		if int(row) < b.Rows && dst.IsValid(int(row)) {
+			b.pos[n] = row
+			n++
+		}
+	}
+	b.pos = b.pos[:n]
+	dst.Codes8, dst.Codes16 = dst.Codes8[:0], dst.Codes16[:0]
+	dst.Offsets = grow(dst.Offsets, b.Rows+1)
+	if len(b.pos) == 0 {
+		dst.Data = dst.Data[:0]
+		clear(dst.Offsets)
+
+		return nil
+	}
+	if _, _, err := b.TextOf(ref, b.pos, &b.present); err != nil {
+		return err
+	}
+	src := &b.present
+	data := dst.Data[:0]
+	at := 0
+	for k, row := range b.pos {
+		r := int(row)
+		for ; at <= r; at++ {
+			dst.Offsets[at] = uint32(len(data))
+		}
+		data = append(data, src.Data[src.Offsets[k]:src.Offsets[k+1]]...)
+	}
+	for ; at <= b.Rows; at++ {
+		dst.Offsets[at] = uint32(len(data))
+	}
+	dst.Data = data
+
+	return nil
+}
+
 // bitsBetween returns the set bits of b from lo up to hi.
 func bitsBetween(b vec.Bitmap, lo, hi int) int {
 	n := 0
@@ -468,6 +541,23 @@ func (b *Block) codesSpans(spans [][2]uint32, ref *ColumnRef) [][2]uint32 {
 	word.Or(bit)
 
 	return append(spans, [2]uint32{ref.off + ref.head, ref.off + ref.length})
+}
+
+// presenceSpans appends to spans, once, the presence bytes of the sparse
+// column of ref.
+func (b *Block) presenceSpans(spans [][2]uint32, ref *ColumnRef) [][2]uint32 {
+	p := b.part
+	word, bit := soundBit(p.advisedPresence, ref.slot)
+	if word.Load()&bit != 0 {
+		return spans
+	}
+	if ref.flags&flagSharedPresence == 0 &&
+		(p.advised[ref.slot>>6].Load()&bit != 0 || p.advisedFront[ref.slot>>6].Load()&bit != 0) {
+		return spans
+	}
+	word.Or(bit)
+
+	return append(spans, [2]uint32{ref.presenceOff, ref.presenceOff + ref.presence})
 }
 
 // frontSpans appends to spans, once, the front of the chunk of ref.

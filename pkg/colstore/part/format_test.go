@@ -28,7 +28,7 @@ func TestWritersNameTheVersionOfTheirDictionaries(t *testing.T) {
 
 func TestOpenRefusesOtherVersions(t *testing.T) {
 	data := buildPart(t, accountDocs(50, 5, 0, 0), 128, Options{}).data
-	for _, version := range []uint32{plainVersion - 1, formatVersion + 1} {
+	for _, version := range []uint32{prevPlainVersion - 1, formatVersion + 1} {
 		other := append([]byte(nil), data...)
 		binary.LittleEndian.PutUint32(other[4:], version)
 		binary.LittleEndian.PutUint32(other[len(other)-8:], version)
@@ -37,9 +37,11 @@ func TestOpenRefusesOtherVersions(t *testing.T) {
 		}
 	}
 	// The trailer names the version of the header.
-	mixed := append([]byte(nil), data...)
-	binary.LittleEndian.PutUint32(mixed[4:], formatVersion)
-	if _, err := Open(mixed); err != ErrCorrupt {
-		t.Fatalf("a part whose header and trailer name two versions: %v", err)
+	for _, header := range []uint32{formatVersion, prevPlainVersion, prevFormatVersion} {
+		mixed := append([]byte(nil), data...)
+		binary.LittleEndian.PutUint32(mixed[4:], header)
+		if _, err := Open(mixed); err != ErrCorrupt {
+			t.Fatalf("a part whose header names %d and trailer names %d: %v", header, plainVersion, err)
+		}
 	}
 }

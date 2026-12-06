@@ -57,15 +57,16 @@ type Part struct {
 	// without its codes.
 	sound, soundHead     []atomic.Uint64
 	advised, advisedHead []atomic.Uint64
-	// advisedIndex, advisedCodes and advisedFront mark the columns whose
-	// index, whose codes of a dictionary and whose front were asked for
-	// apart from their text.
-	advisedIndex, advisedCodes, advisedFront []atomic.Uint64
-	// soundFront and soundCodes mark the fronts of paged chunks and the
-	// codes of dictionaries checked on their own, and soundIndex and
-	// soundLists the directories and lists of the indexes of words.
-	soundFront, soundCodes []atomic.Uint64
-	soundIndex, soundLists []atomic.Uint64
+	// advisedIndex, advisedCodes, advisedFront and advisedPresence mark the
+	// columns whose index, whose codes of a dictionary, whose front and
+	// whose presence were asked for apart from their text.
+	advisedIndex, advisedCodes, advisedFront, advisedPresence []atomic.Uint64
+	// soundFront, soundCodes and soundPresence mark the fronts of paged
+	// chunks, the codes of dictionaries and the presence sections of sparse
+	// columns checked on their own, and soundIndex and soundLists the
+	// directories and lists of the indexes of words.
+	soundFront, soundCodes, soundPresence []atomic.Uint64
+	soundIndex, soundLists                []atomic.Uint64
 	// soundPages holds, per column, the pages of its text that TextOf
 	// checked on their own.
 	soundPages []atomic.Uint64
@@ -90,8 +91,11 @@ type Part struct {
 	misses    map[string]*Misses
 	missClock atomic.Uint64
 
-	ordered bool
-	sortKey []string
+	// presenceStats is set for parts whose directory statistics carry
+	// independent presence checksums (versions 32 and 33).
+	presenceStats bool
+	ordered       bool
+	sortKey       []string
 	// firstKeys holds the encoded sort key of each block's first row.
 	firstKeys [][]byte
 	// lastKey holds the encoded sort key of the last row.
@@ -189,15 +193,14 @@ const aheadGroups = 8
 // hash to them stays within 64 bits.
 const maxFilterBlocks = 1 << 32
 
-// Open validates the footer of a part held in data, of formatVersion or of
-// plainVersion.
+// Open validates the footer of a part held in data, of versions 30 to 33.
 func Open(data []byte) (*Part, error) {
 	if len(data) < headerSize+trailerSize || binary.LittleEndian.Uint32(data) != fileMagic {
 		return nil, ErrCorrupt
 	}
 	version := binary.LittleEndian.Uint32(data[4:])
 	trailer := data[len(data)-trailerSize:]
-	if (version != formatVersion && version != plainVersion) ||
+	if (version != formatVersion && version != plainVersion && version != prevFormatVersion && version != prevPlainVersion) ||
 		binary.LittleEndian.Uint32(trailer[24:]) != fileMagic ||
 		binary.LittleEndian.Uint32(trailer[20:]) != version {
 		return nil, ErrCorrupt
@@ -212,7 +215,7 @@ func Open(data []byte) (*Part, error) {
 		return nil, ErrCorrupt
 	}
 
-	p := &Part{data: data, blocks: data}
+	p := &Part{data: data, blocks: data, presenceStats: version == formatVersion || version == plainVersion}
 	r := reader{buf: footer}
 	nPaths := r.uvarint()
 	if nPaths > uint64(len(footer)) {
@@ -263,6 +266,7 @@ func Open(data []byte) (*Part, error) {
 	p.soundHead = make([]atomic.Uint64, len(p.sound))
 	p.soundFront = make([]atomic.Uint64, len(p.sound))
 	p.soundCodes = make([]atomic.Uint64, len(p.sound))
+	p.soundPresence = make([]atomic.Uint64, len(p.sound))
 	p.soundIndex = make([]atomic.Uint64, len(p.sound))
 	p.soundLists = make([]atomic.Uint64, len(p.sound))
 	p.soundPages = make([]atomic.Uint64, 64*len(p.sound))
@@ -271,6 +275,7 @@ func Open(data []byte) (*Part, error) {
 	p.advisedIndex = make([]atomic.Uint64, len(p.sound))
 	p.advisedCodes = make([]atomic.Uint64, len(p.sound))
 	p.advisedFront = make([]atomic.Uint64, len(p.sound))
+	p.advisedPresence = make([]atomic.Uint64, len(p.sound))
 	p.groups = make([]filterGroup, nGroups)
 	for g, end := 0, uint64(headerSize); g < len(p.groups); g++ {
 		e := groups[g*groupEntrySize:]
@@ -305,8 +310,9 @@ func Open(data []byte) (*Part, error) {
 	p.RawBytes = r.uvarint()
 	p.MinTime = unzigzag(r.uvarint())
 	p.MaxTime = unzigzag(r.uvarint())
+	hasDict := version == formatVersion || version == prevFormatVersion
 	if r.bad || len(p.paths) == 0 || p.paths[0] != TimePath || !p.readCounts(&r) || !p.readTimeCounts(&r) ||
-		(version == formatVersion && !p.readDictionaries(&r, dirsOff)) || !p.readRecent(&r, dirsOff+dirsLen, off) {
+		(hasDict && !p.readDictionaries(&r, dirsOff)) || !p.readRecent(&r, dirsOff+dirsLen, off) {
 		return nil, ErrCorrupt
 	}
 	// The filters of a group's blocks fill every stripe, those of one
@@ -657,8 +663,40 @@ type ColumnRef struct {
 	// front and frontCRC are, for a paged column, the bytes of the chunk
 	// before its pages and their checksum.
 	front, frontCRC uint32
-	slot            uint32
-	constVal        []byte
+	// presenceOff, presence and presenceCRC locate and check the presence
+	// section of a sparse column in versions 32 and 33: at off for inline
+	// presence, or ahead of the block's chunks when flagSharedPresence is
+	// set. Zero in versions 30 and 31.
+	presenceOff, presence, presenceCRC uint32
+	slot                               uint32
+	constVal                           []byte
+}
+
+// hasInlinePresence reports whether the column's chunk starts with a
+// presence section (or a version 30/31 presenceShared reference).
+func (c *ColumnRef) hasInlinePresence() bool {
+	return c.flags&flagSparse != 0 && c.flags&flagSharedPresence == 0
+}
+
+// skipInlinePresence returns the bytes of chunk after its inline presence
+// section, or chunk itself when the column has none.
+func skipInlinePresence(ref *ColumnRef, chunk []byte) ([]byte, bool) {
+	if !ref.hasInlinePresence() {
+		return chunk, true
+	}
+	if ref.presence > 0 {
+		if uint64(ref.presence) > uint64(len(chunk)) {
+			return nil, false
+		}
+
+		return chunk[ref.presence:], true
+	}
+	if len(chunk) == 0 {
+		return nil, false
+	}
+	rest, _, ok := skipBlob(chunk[1:])
+
+	return rest, ok
 }
 
 // Size returns the number of bytes the column takes in its block.
@@ -669,6 +707,22 @@ func (c *ColumnRef) Const() bool { return c.enc == encConst }
 
 // ConstBytes returns the single value of a const string or variant column.
 func (c *ColumnRef) ConstBytes() []byte { return c.constVal }
+
+// Paged reports whether the column's text or dictionary entries are stored in
+// independently decodable pages.
+func (c *ColumnRef) Paged() bool { return !c.bad && c.flags&flagPaged != 0 }
+
+// Dict reports whether the block stores the column as a block-local dictionary.
+func (c *ColumnRef) Dict() bool { return !c.bad && c.enc == encDict }
+
+// Timed reports whether the block stores strings as integer-encoded values.
+func (c *ColumnRef) Timed() bool { return !c.bad && c.enc == encTimed }
+
+// NoNaN reports whether c is a float column known to hold no NaN values, so
+// [MinFloat, MaxFloat] bounds every value it stores.
+func (c *ColumnRef) NoNaN() bool {
+	return !c.bad && c.Kind == vec.KindFloat && (c.flags&flagNoNaN != 0 || (c.enc == encConst && c.MinFloat <= c.MaxFloat))
+}
 
 // Block reads the columns of one block and reuses its buffers between blocks,
 // so it serves one goroutine at a time.
@@ -775,7 +829,7 @@ func (b *Block) seek(key uint64) int {
 // readStats fills the statistics of c from those at offset at of stats,
 // as the kind, encoding and flags of c call for, and returns their bytes; it
 // marks c bad when they run short.
-func readStats(stats []byte, at uint32, c *ColumnRef) int {
+func readStats(stats []byte, at uint32, c *ColumnRef, presenceStats bool) int {
 	r := reader{}
 	if uint64(at) <= uint64(len(stats)) {
 		r.buf = stats[at:]
@@ -789,6 +843,36 @@ func readStats(stats []byte, at uint32, c *ColumnRef) int {
 		c.MinFloat, c.MaxFloat = math.Float64frombits(r.uint64()), math.Float64frombits(r.uint64())
 	case vec.KindNull, vec.KindBool, vec.KindString, vec.KindVariant:
 	default:
+		r.bad = true
+	}
+	if !presenceStats {
+		if c.flags&flagSharedPresence != 0 {
+			r.bad = true
+		}
+	} else if c.flags&flagSparse != 0 {
+		switch {
+		case c.flags&flagSharedPresence != 0:
+			off, size := r.uvarint(), r.uvarint()
+			if crc := r.bytes(4); crc != nil && size > 0 && off <= math.MaxUint32 && size <= math.MaxUint32 {
+				c.presenceOff, c.presence, c.presenceCRC = uint32(off), uint32(size), binary.LittleEndian.Uint32(crc)
+			} else {
+				r.bad = true
+			}
+		case c.enc == encNone || c.enc == encConst:
+			if c.length == 0 {
+				r.bad = true
+			} else {
+				c.presenceOff, c.presence, c.presenceCRC = c.off, c.length, c.crc
+			}
+		default:
+			size := r.uvarint()
+			if crc := r.bytes(4); crc != nil && size > 0 && size <= uint64(c.length) {
+				c.presenceOff, c.presence, c.presenceCRC = c.off, uint32(size), binary.LittleEndian.Uint32(crc)
+			} else {
+				r.bad = true
+			}
+		}
+	} else if c.flags&flagSharedPresence != 0 {
 		r.bad = true
 	}
 	if c.enc == encDict {
@@ -845,9 +929,12 @@ func (b *Block) col(i int) *ColumnRef {
 		crc:    binary.LittleEndian.Uint32(e[20:]),
 		slot:   b.slot + uint32(i),
 	}
-	readStats(b.stats, binary.LittleEndian.Uint32(e[24:]), c)
+	readStats(b.stats, binary.LittleEndian.Uint32(e[24:]), c, b.part.presenceStats)
 	if c.bad || c.Count <= 0 || c.Count > b.Rows || uint64(c.off)+uint64(c.length) > uint64(len(b.data)) ||
 		int(c.PathID) >= len(b.part.paths) || (c.flags&flagSparse == 0) != (c.Count == b.Rows) ||
+		(c.flags&flagSharedPresence != 0 && uint64(c.presenceOff)+uint64(c.presence) > uint64(len(b.data))) ||
+		(c.hasInlinePresence() && c.presence > 0 &&
+			(c.enc == encDict && c.presence > c.head || c.flags&flagPaged != 0 && c.presence > c.front)) ||
 		c.flags&flagIndexed != 0 && !c.splitIndex() {
 		*c = ColumnRef{PathID: c.PathID, Kind: c.Kind, bad: true}
 	}
@@ -1003,6 +1090,27 @@ func (p *Part) MayContainTokensIn(i int, pathID uint32, kind vec.Kind, hashes []
 	return p.holds(g, f, hashes)
 }
 
+// MayContainAnyTokenIn reports whether the strings of block i's column with
+// this path and kind may contain at least one token of hashes.
+func (p *Part) MayContainAnyTokenIn(i int, pathID uint32, kind vec.Kind, hashes []uint64) (bool, error) {
+	if len(hashes) == 0 {
+		return true, nil
+	}
+	if len(p.groups) == 0 || p.NoWords(pathID) {
+		return true, nil
+	}
+	g, first, end := p.blockFilters(i)
+	f, _ := p.columnFilter(first, end, pathID, kind)
+	if f < 0 {
+		return false, nil
+	}
+	if p.readAhead != nil {
+		p.aheadColumn(p.groupOf(i), pathID, kind, hashes[0])
+	}
+
+	return p.holdsAny(g, f, hashes)
+}
+
 // ForgetReadAhead makes the lookups in the token filters ask for their
 // pages again, and every read check what it reads again, after the pages
 // of the part were let go of.
@@ -1021,6 +1129,7 @@ func (p *Part) ForgetReadAhead() {
 		p.advisedIndex[i].Store(0)
 		p.advisedCodes[i].Store(0)
 		p.advisedFront[i].Store(0)
+		p.advisedPresence[i].Store(0)
 	}
 	for _, d := range p.dicts {
 		if d != nil {
@@ -1049,6 +1158,7 @@ func (p *Part) Recheck() {
 		p.soundHead[i].Store(0)
 		p.soundFront[i].Store(0)
 		p.soundCodes[i].Store(0)
+		p.soundPresence[i].Store(0)
 		p.soundIndex[i].Store(0)
 		p.soundLists[i].Store(0)
 	}
@@ -1135,16 +1245,19 @@ type Use uint8
 const (
 	// UseValues reads the values of the column.
 	UseValues Use = iota
-	// UseLists reads the lists of the words of an indexed column, with the
-	// codes of a dictionary that map its entries to rows, and the values of
-	// a column without an index.
+	// UseLists reads the lists of the words of an indexed string column,
+	// with the codes of a dictionary that map its entries to rows, and the
+	// values of a string column without an index.
 	UseLists
 	// UseCounts reads the numbers of rows of the words of an indexed
-	// column, which its directory holds, and the values of a column without
-	// an index.
+	// string column, which its directory holds, and the values of a string
+	// column without an index.
 	UseCounts
 	// UseBoth reads the values and the lists of the words.
 	UseBoth
+	// UsePresence reads only which rows hold a value of the column, and
+	// nothing when every row holds one.
+	UsePresence
 )
 
 // Want names the columns at a path id and what a query reads of them.
@@ -1165,10 +1278,28 @@ func (b *Block) Ahead(wants []Want) {
 	for _, want := range wants {
 		for i := b.seek(uint64(want.ID) << 8); i < len(b.cols) && b.dirKey(i)>>8 == uint64(want.ID); i++ {
 			ref := b.col(i)
-			if ref.bad || ref.length == 0 {
+			if ref.bad || ((want.Use == UseLists || want.Use == UseCounts) && ref.Kind != vec.KindString) {
 				continue
 			}
-			if ref.index > 0 && want.Use != UseValues {
+			if want.Use == UsePresence {
+				if ref.flags&flagSparse == 0 {
+					continue
+				}
+				if ref.presence > 0 {
+					b.spans = b.presenceSpans(b.spans, ref)
+
+					continue
+				}
+				if ref.flags&flagPaged != 0 {
+					b.spans = b.frontSpans(b.spans, ref)
+
+					continue
+				}
+			}
+			if ref.length == 0 {
+				continue
+			}
+			if ref.index > 0 && want.Use != UseValues && want.Use != UsePresence {
 				b.spans = b.indexSpans(b.spans, ref)
 				if want.Use == UseLists {
 					b.spans = b.codesSpans(b.spans, ref)
@@ -1296,6 +1427,30 @@ func (p *Part) holds(g *filterGroup, f int, hashes []uint64) (bool, error) {
 	return true, nil
 }
 
+// holdsAny reports whether filter f of group g may hold at least one token of
+// hashes.
+func (p *Part) holdsAny(g *filterGroup, f int, hashes []uint64) (bool, error) {
+	cells := p.filterCells(f)
+	for _, h := range hashes {
+		n, size := p.cellOf(g, f, h)
+		if err := p.checkPages(g, n, size); err != nil {
+			return false, err
+		}
+		may := false
+		if at := n % pageBlocks; at+size <= pageBlocks {
+			from := g.off + n/pageBlocks*filterPage + (1+at)*tokenfilter.BlockBytes
+			may = tokenfilter.CellMayContain(p.blocks[from:from+size*tokenfilter.BlockBytes], h, cells)
+		} else {
+			may = p.splitCellMayContain(g, n, size, h, cells)
+		}
+		if may {
+			return true, nil
+		}
+	}
+
+	return false, nil
+}
+
 // checkPages checks the pages that hold the size filter blocks of group g
 // from block n on against their checksums, each the first time it is read.
 func (p *Part) checkPages(g *filterGroup, n, size uint64) error {
@@ -1369,6 +1524,23 @@ func (p *Part) MayContainTokens(i int, hashes []uint64) (bool, error) {
 	p.aheadStripe(p.groupOf(i), hashes)
 	for ; f < end; f++ {
 		if may, err := p.holds(g, f, hashes); may || err != nil {
+			return may, err
+		}
+	}
+
+	return false, nil
+}
+
+// MayContainAnyToken reports whether the strings of any column of block i may
+// contain at least one token of hashes.
+func (p *Part) MayContainAnyToken(i int, hashes []uint64) (bool, error) {
+	if len(hashes) == 0 || len(p.groups) == 0 {
+		return true, nil
+	}
+	g, f, end := p.blockFilters(i)
+	p.aheadStripe(p.groupOf(i), hashes)
+	for ; f < end; f++ {
+		if may, err := p.holdsAny(g, f, hashes); may || err != nil {
 			return may, err
 		}
 	}
@@ -1467,8 +1639,28 @@ func (b *Block) DecodePresence(ref *ColumnRef, dst *vec.Column) error {
 	if ref.bad {
 		return ErrCorrupt
 	}
-	// The front of a paged chunk, which holds its presence, has a checksum
-	// of its own.
+	dst.Kind, dst.Rows, dst.Layout, dst.Valid = ref.Kind, b.Rows, vec.Flat, nil
+	if ref.flags&flagSparse == 0 {
+		return nil
+	}
+	if ref.presence > 0 {
+		if b.part.readAhead != nil && ref.presence >= minReadAhead {
+			b.spans = b.presenceSpans(b.spans[:0], ref)
+			b.advise(b.spans)
+		}
+		section := b.data[ref.presenceOff : ref.presenceOff+ref.presence]
+		if !b.checkedPresence(ref, section) {
+			return ErrCorrupt
+		}
+		rest, err := b.readInlinePresence(section, ref.Count, dst)
+		if err != nil || len(rest) != 0 {
+			return ErrCorrupt
+		}
+
+		return nil
+	}
+	// Versions 30 and 31 have no per-presence checksum in directory stats:
+	// paged chunks verify their front, and unpaged chunks verify in full.
 	if ref.flags&flagPaged != 0 && b.part.readAhead != nil {
 		b.spans = b.frontSpans(b.spans[:0], ref)
 		b.advise(b.spans)
@@ -1476,10 +1668,6 @@ func (b *Block) DecodePresence(ref *ColumnRef, dst *vec.Column) error {
 	chunk := b.data[ref.off : ref.off+ref.length]
 	if ref.flags&flagPaged != 0 && !b.checkedFront(ref, chunk) || ref.flags&flagPaged == 0 && !b.checked(ref, chunk) {
 		return ErrCorrupt
-	}
-	dst.Kind, dst.Rows, dst.Layout, dst.Valid = ref.Kind, b.Rows, vec.Flat, nil
-	if ref.flags&flagSparse == 0 {
-		return nil
 	}
 	_, err := b.readPresence(chunk, ref.Count, dst)
 
@@ -1522,7 +1710,7 @@ func (b *Block) DecodeCodes(ref *ColumnRef, dst *vec.Column) (int, bool, error) 
 		rest := chunk
 		if sparse {
 			var err error
-			if rest, err = b.readPresence(chunk, ref.Count, dst); err != nil {
+			if rest, err = b.readColPresence(ref, chunk, ref.Count, dst); err != nil {
 				return 0, true, err
 			}
 		}
@@ -1563,11 +1751,9 @@ func (b *Block) DecodeEntries(ref *ColumnRef, dst *vec.Column) (bool, error) {
 		return false, ErrCorrupt
 	}
 	chunk = chunk[:ref.head]
-	if ref.flags&flagSparse != 0 {
-		rest, _, ok := skipBlob(chunk[min(1, len(chunk)):])
-		if !ok || len(chunk) == 0 {
-			return false, ErrCorrupt
-		}
+	if rest, ok := skipInlinePresence(ref, chunk); !ok {
+		return false, ErrCorrupt
+	} else {
 		chunk = rest
 	}
 	size, _, err := b.readEntries(chunk, dst, ref.flags&flagPaged != 0)
@@ -1612,7 +1798,7 @@ func (b *Block) decode(ref *ColumnRef, dst *vec.Column, byValue bool) error {
 	sparse := ref.flags&flagSparse != 0
 	if sparse {
 		var err error
-		if chunk, err = b.readPresence(chunk, count, dst); err != nil {
+		if chunk, err = b.readColPresence(ref, chunk, count, dst); err != nil {
 			return err
 		}
 	}
@@ -1660,6 +1846,55 @@ func (b *Block) decode(ref *ColumnRef, dst *vec.Column, byValue bool) error {
 	return b.decodeBytes(ref, chunk, sparse, slots, dst)
 }
 
+// readColPresence fills dst.Valid from the presence of ref, which lies in
+// the block's shared-presence region when flagSharedPresence is set and at
+// the start of chunk otherwise, and returns what follows it in chunk.
+func (b *Block) readColPresence(ref *ColumnRef, chunk []byte, count int, dst *vec.Column) ([]byte, error) {
+	if ref.flags&flagSharedPresence != 0 {
+		section := b.data[ref.presenceOff : ref.presenceOff+ref.presence]
+		if !b.checkedPresence(ref, section) {
+			return nil, ErrCorrupt
+		}
+		rest, err := b.readInlinePresence(section, count, dst)
+		if err != nil || len(rest) != 0 {
+			return nil, ErrCorrupt
+		}
+
+		return chunk, nil
+	}
+	if ref.presence > 0 {
+		if uint64(ref.presence) > uint64(len(chunk)) {
+			return nil, ErrCorrupt
+		}
+		rest, err := b.readInlinePresence(chunk[:ref.presence], count, dst)
+		if err != nil || len(rest) != 0 {
+			return nil, ErrCorrupt
+		}
+
+		return chunk[ref.presence:], nil
+	}
+
+	return b.readPresence(chunk, count, dst)
+}
+
+// readInlinePresence fills dst.Valid from a non-shared presence section
+// (bitmap, list or holes) at the start of section and returns what follows.
+func (b *Block) readInlinePresence(section []byte, count int, dst *vec.Column) ([]byte, error) {
+	if len(section) == 0 || section[0] == presenceShared {
+		return nil, ErrCorrupt
+	}
+	mode := section[0]
+	payload, rest, _, err := readBlob(section[1:], &b.d.zbuf)
+	if err != nil {
+		return nil, err
+	}
+	if err := b.decodePresence(mode, payload, count, dst); err != nil {
+		return nil, err
+	}
+
+	return rest, nil
+}
+
 // readPresence fills dst.Valid from the presence section at the start of
 // chunk, which must mark count rows, and returns what follows the section.
 func (b *Block) readPresence(chunk []byte, count int, dst *vec.Column) ([]byte, error) {
@@ -1676,6 +1911,14 @@ func (b *Block) readPresence(chunk []byte, count int, dst *vec.Column) ([]byte, 
 			return nil, err
 		}
 	}
+	if err := b.decodePresence(mode, payload, count, dst); err != nil {
+		return nil, err
+	}
+
+	return rest, nil
+}
+
+func (b *Block) decodePresence(mode byte, payload []byte, count int, dst *vec.Column) error {
 	rows := b.Rows
 	valid := dst.UseValid(rows)
 	switch mode {
@@ -1686,35 +1929,35 @@ func (b *Block) readPresence(chunk []byte, count int, dst *vec.Column) ([]byte, 
 			valid.SetAll(rows)
 		}
 		if len(payload) != 2*listed {
-			return nil, ErrCorrupt
+			return ErrCorrupt
 		}
 		prev := -1
 		for i := 0; i < listed; i++ {
 			r := int(binary.LittleEndian.Uint16(payload[2*i:]))
 			if r <= prev || r >= rows {
-				return nil, ErrCorrupt
+				return ErrCorrupt
 			}
 			prev = r
 			valid[r>>6] ^= 1 << (uint(r) & 63)
 		}
 	case presenceBitmap:
 		if len(payload) != (rows+7)/8 {
-			return nil, ErrCorrupt
+			return ErrCorrupt
 		}
 		for i, v := range payload {
 			valid[i>>3] |= uint64(v) << (8 * (uint(i) & 7))
 		}
 		if tail := uint(rows) & 63; tail != 0 && valid[len(valid)-1]>>tail != 0 {
-			return nil, ErrCorrupt
+			return ErrCorrupt
 		}
 		if valid.Count() != count {
-			return nil, ErrCorrupt
+			return ErrCorrupt
 		}
 	default:
-		return nil, ErrCorrupt
+		return ErrCorrupt
 	}
 
-	return rest, nil
+	return nil
 }
 
 // sharedPresence returns the mode and the payload of the presence section
@@ -1891,10 +2134,7 @@ func (b *Block) dataSize(ref *ColumnRef) uint32 {
 		return 0
 	}
 	chunk := b.data[ref.off : ref.off+ref.length]
-	ok := true
-	if ref.flags&flagSparse != 0 && len(chunk) > 0 {
-		chunk, _, ok = skipBlob(chunk[1:])
-	}
+	chunk, ok := skipInlinePresence(ref, chunk)
 	values := ref.Count
 	if ok && ref.enc == encDict {
 		size, n := binary.Uvarint(chunk)
@@ -2131,14 +2371,10 @@ func (b *Block) DecodeCounts(ref *ColumnRef, dst *vec.Column, counts []uint32) (
 		return counts, ErrCorrupt
 	}
 	chunk = chunk[:ref.head]
-	if ref.flags&flagSparse != 0 {
-		ok := len(chunk) > 0
-		if ok {
-			chunk, _, ok = skipBlob(chunk[1:])
-		}
-		if !ok {
-			return counts, ErrCorrupt
-		}
+	if rest, ok := skipInlinePresence(ref, chunk); !ok {
+		return counts, ErrCorrupt
+	} else {
+		chunk = rest
 	}
 	dst.Kind, dst.Rows, dst.Valid = ref.Kind, b.Rows, nil
 	dst.Codes8, dst.Codes16 = dst.Codes8[:0], dst.Codes16[:0]
@@ -2305,11 +2541,8 @@ func (b *Block) FindEqual(ref *ColumnRef, want []byte, dst []uint32) ([]uint32, 
 	}
 	whole := b.data[ref.off : ref.off+ref.length]
 	b.ahead(ref)
-	chunk, ok := whole, true
 	sparse := ref.flags&flagSparse != 0
-	if sparse && len(chunk) > 0 {
-		chunk, _, ok = skipBlob(chunk[1:])
-	}
+	chunk, ok := skipInlinePresence(ref, whole)
 	// The strings are the values, or the entries of their dictionary.
 	texts := ref.Count
 	if ok && ref.enc == encDict {
@@ -2382,7 +2615,7 @@ func (b *Block) FindEqual(ref *ColumnRef, want []byte, dst []uint32) ([]uint32, 
 		return dst, true, nil
 	}
 	// The values found are numbered among the rows that hold one.
-	if _, err := b.readPresence(whole, ref.Count, &b.present); err != nil {
+	if _, err := b.readColPresence(ref, whole, ref.Count, &b.present); err != nil {
 		return dst[:from], false, err
 	}
 	rows := b.positions(b.present.Valid)

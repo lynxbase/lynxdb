@@ -49,8 +49,8 @@ type scratch struct {
 	// of the filter's paths that a block asks for as it opens (query.use),
 	// up to early; then of the filter's other paths, up to filtered; then
 	// of the paths of the rest of the plan.
-	wants           []part.Want
-	early, filtered int
+	wants                      []part.Want
+	early, filtered, afterLead int
 	// wantAt numbers the path of each of the filter's wants, up to
 	// filtered, among the plan's, and unset
 	// marks the paths that a leaf of the filter reads in the open block.
@@ -93,6 +93,7 @@ type scratch struct {
 	// anyRows holds the rows of the values of a column with gaps.
 	anyCol  vec.Column
 	anyCode vec.Column
+	hexCol  part.Hex16Column
 	idx2    []uint32
 	anyMay  vec.Bitmap
 	anyRows []uint32
@@ -110,9 +111,10 @@ type scratch struct {
 	opers []operand
 	vals  []Value
 
-	agg aggScratch
-	row rowScratch
-	ord orderedScratch
+	agg   aggScratch
+	row   rowScratch
+	ord   orderedScratch
+	dedup dedupWorkerScratch
 }
 
 // worker is the state one scan goroutine owns for one query.
@@ -195,6 +197,9 @@ func newWorker(x *execution) *worker {
 		s.codes[i] = s.codes[i][:0]
 	}
 	s.outs, s.opers, s.vals = fit(s.outs, q.slots), s.opers[:0], s.vals[:0]
+	for i := range s.outs {
+		s.outs[i].empty()
+	}
 	s.sels = fit(s.sels, q.depth+3)
 	s.ints = fit(s.ints, q.depth+3)
 	s.valids = fit(s.valids, q.depth+3)
@@ -205,16 +210,23 @@ func newWorker(x *execution) *worker {
 	}
 	s.table, s.idx = s.table[:0], s.idx[:0]
 	s.agg.empty()
+	s.dedup.empty()
 	for i := range s.row.batch {
 		s.row.batch[i].reset()
 	}
-	w := &worker{scratch: s, q: q, x: x, arena: mem.NewArena()}
+	s.row.topIdx = s.row.topIdx[:0]
+	s.row.topMask = s.row.topMask[:0]
+	w := &worker{scratch: s, q: q, x: x, arena: mem.NewArenaWithBudget(x.budget, x.op)}
 	if s.anyString == nil {
 		s.anyString = func(v []byte) { s.anyHit = s.anyHit || s.anyPat.Match(v) }
 	}
 	w.sink.init(q)
+	w.sink.initBudget(x.budget, x.op)
 	if x.first != nil {
 		w.sink.first, w.sink.top.bound = x.first, &x.first.bound
+	}
+	if x.rowTop != nil {
+		w.sink.top.rowTop = x.rowTop
 	}
 	if q.agg != nil {
 		w.agg.init(w)
@@ -230,12 +242,15 @@ func (w *worker) release() {
 		w.agg.table.Release()
 	}
 	w.agg.coded.release()
+	w.agg.acct.ReleaseAll()
+	w.sink.acct.ReleaseAll()
 	w.arena.Free()
 	clear(w.refs)
 	for i := range w.views {
 		w.views[i].Drop()
 	}
 	w.ord.drop()
+	w.dedup.release()
 	for i := range w.outs {
 		w.outs[i].entries, w.outs[i].dict, w.outs[i].lit.Data = vec.Column{}, vec.Column{}, nil
 	}
@@ -309,7 +324,7 @@ func (w *worker) held() int {
 
 	n += 4*cap(w.cands) + 4*cap(w.other) + w.candText.Retained()
 
-	return n + used(w.table) + 4*used(w.idx) + w.anyCol.Retained() + w.anyCode.Retained() + 4*cap(w.idx2) + 8*cap(w.anyMay) + 4*cap(w.anyRows) + w.scratch.agg.held() + w.row.held()
+	return n + used(w.table) + 4*used(w.idx) + w.anyCol.Retained() + w.anyCode.Retained() + w.hexCol.Retained() + 4*cap(w.idx2) + 8*cap(w.anyMay) + 4*cap(w.anyRows) + w.scratch.agg.held() + w.row.held() + w.dedup.held()
 }
 
 // open points the worker at a block.
@@ -327,7 +342,7 @@ func (w *worker) open(p *part.Part, b *part.Block) {
 	if w.x.ords != nil {
 		w.place = int64(w.x.ords[p])<<44 | int64(b.Index())<<16
 	}
-	w.b, w.rows, w.decoded, w.fault = b, b.Rows, false, nil
+	w.b, w.shared, w.rows, w.decoded, w.fault = b, nil, b.Rows, false, nil
 	clear(w.probed)
 	clear(w.wordAt)
 	clear(w.entryColsOK)
@@ -459,6 +474,9 @@ func (w *worker) wantedAhead(wants []part.Want) []part.Want {
 	w.wantAt = w.wantAt[:0]
 	for pass := range 2 {
 		for i := range q.filtered {
+			if q.filterAhead != nil && !q.filterAhead[i] {
+				continue
+			}
 			if use, early := q.use(i, w.x.scanText); w.pathOK[i] && early == (pass == 0) {
 				wants = append(wants, part.Want{ID: w.pathID[i], Use: use})
 				w.wantAt = append(w.wantAt, i)
@@ -469,10 +487,39 @@ func (w *worker) wantedAhead(wants []part.Want) []part.Want {
 		}
 	}
 	w.filtered = len(wants)
-	for i := q.filtered; i < len(q.paths); i++ {
-		if w.pathOK[i] {
-			wants = append(wants, part.Want{ID: w.pathID[i]})
+	start := q.filtered
+	if q.agg == nil && q.ahead != nil {
+		start = 0
+	}
+	appendPost := func(i int) bool {
+		if !w.pathOK[i] || (q.ahead != nil && !q.ahead[i]) {
+			return false
 		}
+		use := part.UseValues
+		if !q.values[i] {
+			use = part.UsePresence
+		}
+		if i < q.filtered && (q.filterAhead == nil || q.filterAhead[i]) {
+			if fUse, early := q.use(i, w.x.scanText); early && (fUse == part.UseBoth || fUse == use) {
+				return false
+			}
+		}
+		wants = append(wants, part.Want{ID: w.pathID[i], Use: use})
+
+		return true
+	}
+	leadPath := -1
+	if q.rowTop != nil && q.rowTop.path >= start {
+		if appendPost(q.rowTop.path) {
+			leadPath = q.rowTop.path
+		}
+	}
+	w.afterLead = len(wants)
+	for i := start; i < len(q.paths); i++ {
+		if i == leadPath {
+			continue
+		}
+		appendPost(i)
 	}
 
 	return wants
@@ -523,7 +570,7 @@ func (w *worker) markOpen(p *pred) bool {
 		}
 
 		return true
-	case predStrEq, predStr, predNum, predBool:
+	case predStrEq, predStr, predNum, predNumIn, predBool:
 		w.unset[p.path] = true
 
 		return true
@@ -545,14 +592,15 @@ func (w *worker) markOpen(p *pred) bool {
 
 // use returns what the plan reads of the path numbered i, one of the
 // filter's, and whether a block asks for that as it opens: of a path that
-// the filter looks up words in, before the filter reads its index, and of
-// every path of the filter of a plan that returns rows, which reads them in
-// the few blocks it opens. The other paths of the filter are asked for once
-// it may need them.
+// the filter looks up words in, before the filter reads its index. The
+// other paths of the filter are asked for once decide leaves their leaf
+// open.
 func (q *query) use(i int, scanText bool) (part.Use, bool) {
 	switch {
+	case !q.words[i] && !q.values[i]:
+		return part.UsePresence, false
 	case !q.words[i] || scanText:
-		return part.UseValues, q.agg == nil
+		return part.UseValues, false
 	case q.values[i]:
 		return part.UseBoth, true
 	case countsWords(q):

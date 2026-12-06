@@ -9,6 +9,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/database"
 	"github.com/lynxbase/lynxdb/pkg/engine/columnar"
 	"github.com/lynxbase/lynxdb/pkg/engine/physical"
+	"github.com/lynxbase/lynxdb/pkg/mem"
 	"github.com/lynxbase/lynxdb/pkg/ppl"
 	"github.com/lynxbase/lynxdb/pkg/query"
 	"github.com/lynxbase/lynxdb/pkg/timerange"
@@ -96,7 +97,10 @@ func queryErrorCode(err error) (ErrorCode, int) {
 		return code, http.StatusBadRequest
 	}
 	var ue *physical.UnsupportedError
+	var me *mem.LimitError
 	switch {
+	case errors.As(err, &me):
+		return ErrCodeQueryMemoryLimit, http.StatusUnprocessableEntity
 	case errors.As(err, &ue):
 		return ErrCodeUnsupportedFeature, http.StatusUnprocessableEntity
 	case errors.Is(err, database.ErrTooManyQueries):

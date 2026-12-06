@@ -89,6 +89,8 @@ func cleanEnv() []string {
 		"LYNXDB_CONFIG=",
 		"LYNXDB_SERVER=",
 		"LYNXDB_TOKEN=",
+		"LYNXDB_INGEST_OTLP_HTTP_LISTEN=",
+		"LYNXDB_INGEST_OTLP_GRPC_LISTEN=",
 		"HOME="+testHomeDir,
 		"XDG_CONFIG_HOME="+filepath.Join(testHomeDir, ".config"),
 		"XDG_DATA_HOME="+filepath.Join(testHomeDir, ".local", "share"),
@@ -142,7 +144,7 @@ func startServer(t *testing.T) *Server {
 
 // startServerWithDataDir starts a lynxdb server using a caller-supplied data directory.
 // The server is automatically stopped when the test finishes.
-func startServerWithDataDir(t *testing.T, dataDir string) *Server {
+func startServerWithDataDir(t *testing.T, dataDir string, extraArgs ...string) *Server {
 	t.Helper()
 
 	port := getFreePort(t)
@@ -150,16 +152,13 @@ func startServerWithDataDir(t *testing.T, dataDir string) *Server {
 
 	ctx, cancel := context.WithCancel(context.Background())
 
-	// The OTLP receivers listen on fixed ports; a second server on the machine
-	// would fail to bind them and never become healthy.
-	cmd := exec.CommandContext(ctx, lynxdbBin,
+	args := append([]string{
 		"server",
 		"--addr", addr,
 		"--data-dir", dataDir,
 		"--log-level", "error",
-		"--otlp-http-listen=",
-		"--otlp-grpc-listen=",
-	)
+	}, extraArgs...)
+	cmd := exec.CommandContext(ctx, lynxdbBin, args...)
 	// The fixtures are older than the default retention, which would drop
 	// them when the database opens and every minute after.
 	cmd.Env = append(cleanEnv(), "LYNXDB_RETENTION=0s")

@@ -2,11 +2,13 @@ package exec
 
 import (
 	"bytes"
+	"context"
 	"math"
 	"sort"
 	"sync"
 	"sync/atomic"
 
+	"github.com/lynxbase/lynxdb/pkg/mem"
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
 
@@ -21,7 +23,12 @@ type sink struct {
 	first *firstTimes
 	// raw is set when the sink takes every group as the aggregate leaves
 	// it, for what the plan does above the aggregate to run afterwards.
-	raw bool
+	raw  bool
+	acct mem.Account
+}
+
+func (s *sink) initBudget(b *mem.Budget, op string) {
+	s.acct.Init(b, op)
 }
 
 func (s *sink) init(q *query) {
@@ -58,7 +65,11 @@ func (s *sink) held() int {
 }
 
 // add takes the rows of batch, one colVec per output column.
-func (s *sink) add(batch []colVec) {
+func (s *sink) add(batch []colVec) error {
+	return s.addBatch(batch, false)
+}
+
+func (s *sink) addBatch(batch []colVec, publishRowTop bool) error {
 	n := batch[0].len()
 	switch {
 	case s.raw:
@@ -69,7 +80,7 @@ func (s *sink) add(batch []colVec) {
 		if s.first != nil {
 			s.first.offer(&batch[s.q.timeCol], n)
 		}
-		s.top.offer(batch, n)
+		s.top.offer(batch, n, publishRowTop)
 	case s.q.limit > 0 && s.cols[0].len()+n > s.q.limit:
 		take := s.q.limit - s.cols[0].len()
 		for c := range batch {
@@ -82,6 +93,8 @@ func (s *sink) add(batch []colVec) {
 			s.cols[c].appendAll(&batch[c])
 		}
 	}
+
+	return s.acct.Set(int64(s.held()))
 }
 
 // firstTimes holds the times of the first rows by time that the goroutines
@@ -311,6 +324,13 @@ type topK struct {
 	// bound, when set, is the value of the first sort column that no row
 	// kept lies beyond, which the rows of other goroutines give as well.
 	bound *atomic.Int64
+	// rowTop, when set, shares the K-th best numeric lead value across workers.
+	rowTop *rowTopState
+	// gen and slotGen tag heap slots accepted during the current offer call so
+	// rowTop is updated only from rows that moved the local heap.
+	gen     uint64
+	slotGen []uint64
+	pending []topBoundEntry
 }
 
 func (t *topK) compare(a, b []Value) int {
@@ -334,17 +354,60 @@ func (t *topK) before(batch []colVec, i int, row []Value) bool {
 	return false
 }
 
-func (t *topK) offer(batch []colVec, n int) {
+func (t *topK) offer(batch []colVec, n int, publishRowTop bool) {
 	first := t.order[0]
 	lead := &batch[first.col]
 	bounded, worst := t.bound != nil && lead.kind == vec.KindInt, int64(0)
 	if bounded {
 		worst = t.bound.Load()
 	}
+	var snap *topBoundSnap
+	var exactTie bool
+	var places []int64
+	var snapInt bool
+	var snapWorstInt int64
+	if t.rowTop != nil && publishRowTop {
+		snap = t.rowTop.snap.Load()
+		if t.rowTop.plan.placeCol >= 0 {
+			exactTie = true
+			places = batch[t.rowTop.plan.placeCol].ints
+		}
+		if snap != nil && lead.kind == vec.KindInt && snap.worst.Kind == vec.KindInt {
+			snapInt = true
+			snapWorstInt = snap.worst.Int
+		}
+	}
+	const maxPending = 256
+	changed, overflow := false, false
+	var batchGen uint64
+	if publishRowTop && t.rowTop != nil {
+		t.gen++
+		batchGen = t.gen
+		t.pending = t.pending[:0]
+	}
 	for i := 0; i < n; i++ {
 		if bounded {
 			if v := lead.ints[i]; v != worst && (v > worst) != first.desc {
 				continue
+			}
+		}
+		if snap != nil {
+			if snapInt {
+				if v := lead.ints[i]; v != snapWorstInt {
+					if (v > snapWorstInt) != first.desc {
+						continue
+					}
+				} else if exactTie && places[i] >= snap.worstPlace {
+					continue
+				}
+			} else {
+				pl := int64(0)
+				if exactTie {
+					pl = places[i]
+				}
+				if !beatsTopSnap(lead.value(i), pl, snap, first, exactTie) {
+					continue
+				}
 			}
 		}
 		if len(t.rows) < t.k {
@@ -353,6 +416,28 @@ func (t *topK) offer(batch []colVec, n int) {
 				copyValue(&row[c], batch[c].value(i))
 			}
 			t.rows = append(t.rows, row)
+			if len(t.slotGen) > 0 || (publishRowTop && t.rowTop != nil) {
+				for len(t.slotGen) < len(t.rows)-1 {
+					t.slotGen = append(t.slotGen, 0)
+				}
+				if publishRowTop && t.rowTop != nil {
+					t.slotGen = append(t.slotGen, batchGen)
+					changed = true
+					if !overflow {
+						if len(t.pending) < maxPending {
+							pl := int64(0)
+							if exactTie {
+								pl = places[i]
+							}
+							t.pending = append(t.pending, topBoundEntry{val: lead.value(i), place: pl})
+						} else {
+							overflow = true
+						}
+					}
+				} else {
+					t.slotGen = append(t.slotGen, 0)
+				}
+			}
 			t.up(len(t.rows) - 1)
 
 			continue
@@ -370,7 +455,36 @@ func (t *topK) offer(batch []colVec, n int) {
 		for c := range batch {
 			copyValue(&root[c], batch[c].value(i))
 		}
+		if publishRowTop && t.rowTop != nil {
+			if len(t.slotGen) < len(t.rows) {
+				t.slotGen = make([]uint64, len(t.rows))
+			}
+			t.slotGen[0] = batchGen
+			changed = true
+			if !overflow {
+				if len(t.pending) < maxPending {
+					pl := int64(0)
+					if exactTie {
+						pl = places[i]
+					}
+					t.pending = append(t.pending, topBoundEntry{val: lead.value(i), place: pl})
+				} else {
+					overflow = true
+				}
+			}
+		} else if len(t.slotGen) > 0 {
+			t.slotGen[0] = 0
+		}
 		t.down(0)
+	}
+	if changed && publishRowTop && t.rowTop != nil {
+		if !overflow {
+			t.rowTop.publishEntries(t.pending)
+		} else {
+			t.rowTop.publishFromHeap(t.rows, t.slotGen, batchGen)
+		}
+		clear(t.pending)
+		t.pending = t.pending[:0]
 	}
 }
 
@@ -408,6 +522,9 @@ func (t *topK) up(i int) {
 			return
 		}
 		t.rows[i], t.rows[parent] = t.rows[parent], t.rows[i]
+		if len(t.slotGen) > 0 {
+			t.slotGen[i], t.slotGen[parent] = t.slotGen[parent], t.slotGen[i]
+		}
 		i = parent
 	}
 }
@@ -425,6 +542,9 @@ func (t *topK) down(i int) {
 			return
 		}
 		t.rows[i], t.rows[child] = t.rows[child], t.rows[i]
+		if len(t.slotGen) > 0 {
+			t.slotGen[i], t.slotGen[child] = t.slotGen[child], t.slotGen[i]
+		}
 		i = child
 	}
 }
@@ -433,7 +553,9 @@ func (t *topK) down(i int) {
 // result.
 // gather returns the rows of the result that the sinks hold, in the plan's
 // order and within its limit.
-func gather(q *query, sinks []*sink) ([]colVec, int) {
+func gather(ctx context.Context, q *query, sinks []*sink, budget *mem.Budget, op string) ([]colVec, int, error) {
+	acct := mem.NewAccount(budget, op)
+	defer acct.ReleaseAll()
 	out := make([]colVec, len(q.names))
 	switch {
 	case q.limit > 0 && len(q.order) > 0:
@@ -449,18 +571,37 @@ func gather(q *query, sinks []*sink) ([]colVec, int) {
 				out[c].appendValue(row[c])
 			}
 		}
+		if err := acct.Set(colVecsHeld(out)); err != nil {
+			return nil, 0, err
+		}
 	case len(sinks) == 1 && len(q.order) == 0:
 		out = sinks[0].cols
 	default:
+		if need := estimateMergedBytes(len(out), sinks); need > 0 {
+			if err := acct.ReserveNow(need); err != nil {
+				return nil, 0, err
+			}
+		}
 		reserveAll(out, sinks)
 		for _, s := range sinks {
+			if ctx != nil {
+				if err := ctx.Err(); err != nil {
+					return nil, 0, budget.Check(err)
+				}
+			}
 			for c := range out {
 				out[c].appendAll(&s.cols[c])
 			}
 		}
+		if err := acct.SetNow(colVecsHeld(out)); err != nil {
+			return nil, 0, err
+		}
 	}
 	if len(q.order) > 0 && q.limit == 0 {
-		out = sorted(q, out)
+		var err error
+		if out, err = sorted(ctx, q, out, &acct, budget); err != nil {
+			return nil, 0, err
+		}
 	}
 	n := 0
 	if len(out) > 0 {
@@ -473,12 +614,55 @@ func gather(q *query, sinks []*sink) ([]colVec, int) {
 		}
 	}
 
-	return out, n
+	return out, n, nil
+}
+
+func colVecsHeld(cols []colVec) int64 {
+	var n int64
+	for i := range cols {
+		n += int64(cols[i].held())
+	}
+
+	return n
+}
+
+func estimateMergedBytes(cols int, sinks []*sink) int64 {
+	var total int64
+	for c := 0; c < cols; c++ {
+		var rows, strBytes int64
+		var hasInts, hasFloats, hasStrs bool
+		for _, s := range sinks {
+			sc := &s.cols[c]
+			rows += int64(sc.len())
+			strBytes += int64(len(sc.data))
+			hasInts = hasInts || len(sc.ints) != 0
+			hasFloats = hasFloats || len(sc.floats) != 0
+			hasStrs = hasStrs || len(sc.ends) != 0
+		}
+		total += rows
+		if hasInts {
+			total += 8 * rows
+		}
+		if hasFloats {
+			total += 8 * rows
+		}
+		if hasStrs {
+			total += 4*(rows+1) + strBytes
+		}
+	}
+
+	return total
 }
 
 // sorted returns the rows of cols in the query's order.
-func sorted(q *query, cols []colVec) []colVec {
+func sorted(ctx context.Context, q *query, cols []colVec, acct *mem.Account, budget *mem.Budget) ([]colVec, error) {
 	n := cols[0].len()
+	permBytes := 8 * int64(n)
+	copyBytes := colVecsHeld(cols)
+	if err := acct.ReserveNow(permBytes + copyBytes); err != nil {
+		return nil, err
+	}
+	defer acct.Release(permBytes)
 	perm := make([]int, n)
 	for i := range perm {
 		perm[i] = i
@@ -493,6 +677,11 @@ func sorted(q *query, cols []colVec) []colVec {
 
 		return false
 	})
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, budget.Check(err)
+		}
+	}
 	out := make([]colVec, len(cols))
 	for c := range cols {
 		for _, i := range perm {
@@ -500,5 +689,5 @@ func sorted(q *query, cols []colVec) []colVec {
 		}
 	}
 
-	return out
+	return out, nil
 }

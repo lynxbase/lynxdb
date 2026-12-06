@@ -76,7 +76,9 @@ type orderedPlan struct {
 	// of whole blocks: no block is then shared by readers that wait for one
 	// another, and the token filters rule a block out before it is decoded.
 	// byIndex is set when counts can also come from the part index.
-	blocks, byIndex bool
+	// byPresence is set when a count-only residual filter may take whole
+	// single-group block counts from ColumnRef.Count.
+	blocks, byIndex, byPresence bool
 	// entries is set when a plan with several streams only counts rows and
 	// distinct values: a block inside one group then gives its rows from the
 	// part index and its distinct values from the dictionary of the column
@@ -139,7 +141,7 @@ func (p *pred) columns(need, present func(path int, kinds uint8), exprs func(e *
 	switch p.kind {
 	case predStrEq, predStr:
 		need(p.path, kindBit(vec.KindString))
-	case predNum:
+	case predNum, predNumIn:
 		if p.onInt {
 			need(p.path, kindBit(vec.KindInt))
 		}
@@ -389,6 +391,7 @@ func (q *query) planOrdered(snap *colstore.Snapshot, filter *Expr) *orderedPlan 
 		counts = counts && (w.op == wordRows || w.op == wordGroup || (o.estimated >= 0 && i == ap.hllWord(o.estimated)))
 	}
 	o.byIndex = counts && key.Streams() == 1
+	o.byPresence = residual != nil && ap.rowsOnly && len(o.parts) == o.groups
 	if o.entries = counts && key.Streams() > 1 && len(o.parts) > o.groups; o.entries {
 		o.distinct = sortKey[prefix+o.groups]
 	}
@@ -784,7 +787,9 @@ func (ow *orderedWorker) fromIndex(c *orderedCursor, p *part.Part, i int) bool {
 	}
 	rows, _, _ := p.BlockStats(i)
 	c.words = append(c.words[:0], w.q.agg.init...)
-	c.words[w.q.agg.rows] = int64(rows)
+	if w.q.agg.rows >= 0 {
+		c.words[w.q.agg.rows] = int64(rows)
+	}
 	c.starts, c.group = append(c.starts[:0], 0), append(c.group[:0], 0)
 	c.i, c.n, c.counted, c.listed = 0, 1, true, false
 	w.blocks++
@@ -792,6 +797,67 @@ func (ow *orderedWorker) fromIndex(c *orderedCursor, p *part.Part, i int) bool {
 	ow.byIndex++
 
 	return true
+}
+
+// fromPresence takes a whole single-group block i of p from its column
+// directory when o.residual settles or counts from a single non-overlapping
+// predHas column without decoding columns or materializing a row mask.
+func (ow *orderedWorker) fromPresence(c *orderedCursor, p *part.Part, i int, b *part.Block) (handled, hasRun bool, err error) {
+	w, o := ow.w, ow.o
+	depth := o.prefix + o.groups
+	if p.KeyRuns(i, depth) != 1 {
+		return false, false, nil
+	}
+	first := p.FirstKey(i)
+	for pos := o.prefix; pos < depth; pos++ {
+		if part.KeyKind(first, pos) != vec.KindString {
+			return false, false, nil
+		}
+	}
+	if err := p.OpenBlock(i, b); err != nil {
+		return false, false, err
+	}
+	w.open(p, b)
+	var rows int
+	switch w.decide(o.residual) {
+	case none:
+		if err := w.faulted(nil); err != nil {
+			return false, false, err
+		}
+		w.undecoded++
+
+		return true, false, nil
+	case all:
+		if err := w.faulted(nil); err != nil {
+			return false, false, err
+		}
+		rows = b.Rows
+	default:
+		n, ok := w.presenceCount(o.residual)
+		if err := w.faulted(nil); err != nil {
+			return false, false, err
+		}
+		if !ok {
+			return false, false, nil
+		}
+		rows = n
+	}
+	c.key = fit(c.key, o.groups)
+	for g := 0; g < o.groups; g++ {
+		c.key[g], _ = part.KeyString(c.key[g][:0], first, o.prefix+g)
+		c.cur[g] = c.key[g]
+	}
+	c.words = append(c.words[:0], w.q.agg.init...)
+	if w.q.agg.rows >= 0 {
+		c.words[w.q.agg.rows] = int64(rows)
+	}
+	c.starts, c.group = append(c.starts[:0], 0), append(c.group[:0], 0)
+	c.at, c.to = 0, 0
+	c.i, c.n, c.counted, c.listed = 0, 1, true, false
+	w.blocks++
+	w.matched += int64(rows)
+
+	return true, true, nil
 }
 
 // fromEntries takes block i of p as one run for each distinct value of the
@@ -880,7 +946,9 @@ func (ow *orderedWorker) fromEntries(c *orderedCursor, p *part.Part, i int, b *p
 	}
 	n := max(0, to-from)
 	c.words = append(c.words[:0], w.q.agg.init...)
-	c.words[w.q.agg.rows] = int64(rows)
+	if w.q.agg.rows >= 0 {
+		c.words[w.q.agg.rows] = int64(rows)
+	}
 	c.group = sized(c.group, n)
 	clear(c.group)
 	c.at, c.to = 0, 0
@@ -945,6 +1013,20 @@ func (ow *orderedWorker) next(c *orderedCursor, b *part.Block) (bool, error) {
 				c.r.Skip()
 
 				continue
+			}
+		}
+		if o.byPresence && whole {
+			handled, hasRun, err := ow.fromPresence(c, p, i, b)
+			if err != nil {
+				return false, err
+			}
+			if handled {
+				c.r.Skip()
+				if !hasRun {
+					continue
+				}
+
+				return true, nil
 			}
 		}
 		if ok, err := c.r.Read(b); err != nil {
@@ -1058,9 +1140,11 @@ func (ow *orderedWorker) chunk(c *orderedCursor) (bool, error) {
 		c.starts = append(c.starts, row)
 		c.group = append(c.group, gid[j])
 	}
-	c.words = sized(c.words, int(g)*stride)
-	for i := 0; i < int(g); i++ {
-		copy(c.words[i*stride:], w.q.agg.init)
+	if stride > 0 {
+		c.words = sized(c.words, int(g)*stride)
+		for i := 0; i < int(g); i++ {
+			copy(c.words[i*stride:], w.q.agg.init)
+		}
 	}
 	w.matched += int64(n)
 	fed := false
@@ -1164,7 +1248,10 @@ func (ow *orderedWorker) take(c *orderedCursor, edges *orderedEdges) {
 		for p := 0; same && p < o.groups; p++ {
 			same = string(c.cur[p]) == string(open.key[p])
 		}
-		state := c.words[int(run)*stride : (int(run)+1)*stride]
+		var state []int64
+		if stride > 0 {
+			state = c.words[int(run)*stride : (int(run)+1)*stride]
+		}
 		if same {
 			heap := &ow.w.agg.heap
 			plan.merge(heap, open.words, heap, state)
@@ -1228,15 +1315,18 @@ func (ow *orderedWorker) close(edges *orderedEdges) {
 // emitRuns queues runs from to end of c, each of which is a whole group.
 func (ow *orderedWorker) emitRuns(c *orderedCursor, from, end int) {
 	stride := ow.w.agg.stride
+	varCol := ow.w.q.agg.varCol
 	for from < end {
 		to := min(end, from+orderedBatch-ow.count)
 		for i, k := range ow.o.keyOf {
-			col, dst := c.cols[k], &ow.batch[i]
+			col, dst := c.cols[k], &ow.batch[varCol[i]]
 			for run := from; run < to; run++ {
 				dst.appendBytes(vec.KindString, col.Bytes(int(c.starts[run])))
 			}
 		}
-		ow.states = append(ow.states, c.words[from*stride:to*stride]...)
+		if stride > 0 {
+			ow.states = append(ow.states, c.words[from*stride:to*stride]...)
+		}
 		if ow.count += to - from; ow.count >= orderedBatch {
 			ow.flush()
 		}
@@ -1248,7 +1338,7 @@ func (ow *orderedWorker) emitRuns(c *orderedCursor, from, end int) {
 func (ow *orderedWorker) emit(g *orderedGroup) {
 	plan := ow.w.q.agg
 	for i, k := range ow.o.keyOf {
-		ow.batch[i].appendBytes(vec.KindString, g.key[k])
+		ow.batch[plan.varCol[i]].appendBytes(vec.KindString, g.key[k])
 	}
 	ow.states = append(ow.states, g.words...)
 	if plan.group >= 0 {
@@ -1267,18 +1357,27 @@ func (ow *orderedWorker) flush() {
 	}
 	q := ow.w.q
 	plan := q.agg
-	keys := len(plan.keys)
+	keyCols := len(plan.keyCols)
+	for i, kc := range plan.keyCols {
+		if kc.varIdx < 0 {
+			if ow.w.sink.top.k > 0 {
+				ow.batch[i].viewConst(kc.val, ow.count)
+			} else {
+				ow.batch[i].fillConst(kc.val, ow.count)
+			}
+		}
+	}
 	distinct := make([][]int64, plan.distinct)
 	for i := range distinct {
 		distinct[i] = ow.users
 	}
 	for i := range plan.outs {
 		if out := &plan.outs[i]; out.fn == ApproxDistinct && out.arg == ow.o.estimated {
-			copy(ow.batch[keys+i].bulkInts(ow.count), ow.users)
+			copy(ow.batch[keyCols+i].bulkInts(ow.count), ow.users)
 
 			continue
 		}
-		plan.column(&plan.outs[i], ow.states, &ow.w.agg.heap, ow.count, ow.o.floats, distinct, &ow.batch[keys+i])
+		plan.column(&plan.outs[i], ow.states, &ow.w.agg.heap, ow.count, ow.o.floats, distinct, &ow.batch[keyCols+i])
 	}
 	out, n := ow.batch, ow.count
 	if q.having != nil && !q.early {
@@ -1288,14 +1387,17 @@ func (ow *orderedWorker) flush() {
 	if q.post != nil && !q.early {
 		out = ow.post.run(q, out, n)
 	}
-	ow.w.sink.add(out)
+	if err := ow.w.sink.add(out); err != nil {
+		// Error is recorded on the query budget and checked at merge boundaries.
+		_ = err
+	}
 	if len(plan.states) != 0 {
 		stride := len(plan.words)
 		for g := 0; g < ow.count; g++ {
 			plan.releaseStates(&ow.w.agg.heap, ow.states[g*stride:(g+1)*stride])
 		}
 	}
-	for i := range ow.batch[:keys] {
+	for i := range ow.batch[:keyCols] {
 		ow.batch[i].reset()
 	}
 	ow.states, ow.users, ow.count = ow.states[:0], ow.users[:0], 0
@@ -1333,6 +1435,9 @@ func (ow *orderedWorker) merge(kr *colstore.KeyRange, edges *orderedEdges, b *pa
 		ow.down(i)
 	}
 	for len(ow.heap) > 0 {
+		if err := ow.w.x.budget.Err(); err != nil {
+			return err
+		}
 		c := ow.heap[0]
 		ow.take(c, edges)
 		if whole && len(ow.heap) == 1 && c.i == 0 && c.n > 2 {
@@ -1365,7 +1470,7 @@ func (ow *orderedWorker) merge(kr *colstore.KeyRange, edges *orderedEdges, b *pa
 	}
 	ow.flush()
 
-	return nil
+	return ow.w.x.budget.Err()
 }
 
 // runOrdered executes an aggregation in key order; it fails with errUnordered
@@ -1452,6 +1557,9 @@ func (x *execution) runOrdered(ctx context.Context, snap *colstore.Snapshot) (*R
 		last.emit(carry)
 	}
 	for i := range edges {
+		if err := x.budget.Err(); err != nil {
+			return nil, err
+		}
 		for _, e := range []*orderedGroup{&edges[i].first, &edges[i].last} {
 			if !e.set {
 				continue
@@ -1483,10 +1591,13 @@ func (x *execution) runOrdered(ctx context.Context, snap *colstore.Snapshot) (*R
 	switch {
 	case carry != nil:
 		emit()
-	case len(plan.keys) == 0:
+	case len(plan.keyCols) == 0:
 		last.emit(&orderedGroup{words: append([]int64(nil), plan.init...)})
 	}
 	last.flush()
+	if err := x.budget.Err(); err != nil {
+		return nil, err
+	}
 
 	res := &Result{}
 	var sinks []*sink
@@ -1501,6 +1612,7 @@ func (x *execution) runOrdered(ctx context.Context, snap *colstore.Snapshot) (*R
 		held += w.arena.Size() + w.held() + w.sink.held() + ows[i].held()
 		res.Stats.CountedByIndex += ows[i].byIndex
 		res.Stats.CountedByEntries += ows[i].byEntries
+		res.Stats.SkippedByStats += w.undecoded
 		res.Stats.SkippedByToken += ows[i].byToken
 	}
 	if res.Columns, res.Rows, err = x.finish(snap, sinks); err != nil {

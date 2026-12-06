@@ -138,8 +138,12 @@ func TestQueries(t *testing.T) {
 		{"words and a prefix", `source=logs | where match_bool_prefix(msg, 'request ser', operator='and') | stats count()`, "2"},
 		{"a term that is not there", `source=logs NOT nope=1 | stats count()`, "5"},
 		{"where", `source=logs | where status >= 500 and not like(msg, '%node%') | stats count()`, "1"},
-		{"like at the start", `source=logs | where like(msg, 'disk%') | stats count()`, "2"},
+		{"like at the start", `source=logs | where like(msg, 'disk%') | stats count()`, "1"},
 		{"like in the given case", `source=logs | where like(msg, 'disk%', true) | stats count()`, "1"},
+		{"like ignoring case", `source=logs | where like(msg, 'disk%', false) | stats count()`, "2"},
+		{"ilike at the start", `source=logs | where ilike(msg, 'disk%') | stats count()`, "2"},
+		{"like infix", `source=logs | where msg LIKE 'disk%' | stats count()`, "1"},
+		{"ilike infix", `source=logs | where msg ILIKE 'disk%' | stats count()`, "2"},
 		{"like of one character", `source=logs | where like(host, '_') and like(msg, 'not_found') | stats count()`, "1"},
 		{"regular expression", `source=logs | where regexp_match(msg, '[Dd]isk f(ull|ailure)') | stats count()`, "2"},
 		{"replace", `source=logs | eval m = replace(msg, 'disk', 'tape') | fields m, status | sort - status | head 2`, "Disk failure 503; tape full on node 500"},
@@ -184,8 +188,15 @@ func TestQueries(t *testing.T) {
 		{"buckets of time", `source=logs | stats count() as n by span(_time, 2h) as at | sort at | head 1`,
 			fmt.Sprintf("1 %d", testNow.Add(-400*time.Minute).Truncate(2*time.Hour).UnixNano())},
 		{"sort and head", `source=logs | fields status, host | sort host, - status | head 3`, "500 a; 200 a; 200 a"},
+		{"sort num cast", `source=logs | sort - num(dur) | head 2 | fields host, dur`, "b 2.5; a 1.5"},
+		{"sort num cast asc", `source=logs | sort num(status) | head 2 | fields host, status`, "a 200; a 200"},
+		{"sort num cast above stats", `source=logs | stats count() as n by host | sort - num(n) | head 1`, "3 a"},
 		{"fields above a sort and a head", `source=logs | sort - status | head 2 | fields status`, "503; 500"},
 		{"eval above a sort", `source=logs | stats count() as n by host | sort - n | head 1 | eval twice = n * 2`, "3 a 6"},
+		{"dedup latest with head", `source=logs | sort - _time | dedup host | head 2 | fields host, status`, "a 500; b 503"},
+		{"dedup earliest with head", `source=logs | sort _time | dedup host | head 2 | fields host, status`, "a 200; b 404"},
+		{"dedup count with head", `source=logs | sort - _time | dedup 2 host | head 3 | fields host, status`, "a 500; a 200; b 503"},
+		{"dedup keepempty with head", `source=logs | sort - _time | dedup nope keepempty=true | head 2 | fields host, status`, "a 500; a 200"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			if got := answer(t, snap, c.text); got != c.want {
@@ -206,6 +217,8 @@ func TestWholeEvents(t *testing.T) {
 			fmt.Sprintf("_time=%d dur=0.25 host=b level=warn msg=not found status=404 ts=%d", at(210), at(210)/1000)},
 		{"the first rows of a sort", `source=logs | sort - status | head 2 | fields - _time, ts, msg`,
 			"status=503 dur=2.5 host=b level=error; status=500 dur=1.5 host=a level=error"},
+		{"the first rows of a num sort", `source=logs | sort - num(dur) | head 2 | fields - _time, ts, msg`,
+			"dur=2.5 host=b level=error status=503; dur=1.5 host=a level=error status=500"},
 		{"computed and dropped fields", `source=logs | eval slow = dur > 1.0, level = upper(level) | fields - msg, _time, ts | sort - status | head 1`,
 			"slow=true level=ERROR status=503 dur=2.5 host=b"},
 		{"a renamed field", `source=logs | rename host as node | where status = 500 | fields - _time, ts, msg`, "node=a dur=1.5 level=error status=500"},
@@ -299,6 +312,39 @@ func TestTimeRangesCountFromNow(t *testing.T) {
 	}
 }
 
+func TestTimeOrderedDedupPlanShape(t *testing.T) {
+	cases := []struct {
+		text      string
+		desc      bool
+		count     int
+		keepNull  bool
+		keys      int
+		limit     int
+		hideCount int
+	}{
+		{`source=logs | sort - _time | dedup host | head 5 | fields _time, host, msg`, true, 1, false, 1, 5, 0},
+		{`source=logs | sort - _time | dedup 2 host, level keepempty=true | head 10 | fields host, msg`, true, 2, true, 2, 10, 1},
+		{`source=logs | sort _time | fields host, msg | dedup host | head 3`, false, 1, false, 1, 3, 1},
+	}
+	for _, tc := range cases {
+		plan, err := compile(tc.text)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.text, err)
+		}
+		srt, ok := plan.(*exec.Sort)
+		if !ok || srt.Dedup == nil {
+			t.Fatalf("%s: got %T (Dedup=%v), want *exec.Sort with Dedup", tc.text, plan, srt)
+		}
+		if len(srt.By) != 1 || srt.By[0].Desc != tc.desc {
+			t.Errorf("%s: sort by = %+v, want single _time desc=%v", tc.text, srt.By, tc.desc)
+		}
+		if srt.Dedup.Count != tc.count || srt.Dedup.KeepNull != tc.keepNull || len(srt.Dedup.Keys) != tc.keys || srt.Limit != tc.limit || len(srt.Hide) != tc.hideCount {
+			t.Errorf("%s: got Dedup{Count:%d KeepNull:%v Keys:%d} Limit:%d Hide:%v",
+				tc.text, srt.Dedup.Count, srt.Dedup.KeepNull, len(srt.Dedup.Keys), srt.Limit, srt.Hide)
+		}
+	}
+}
+
 func TestRefusedPlans(t *testing.T) {
 	for text, want := range map[string]string{
 		`source=logs | stats count() as n by host | eventstats avg(n) as m`:                   "the window function avg(n)",
@@ -307,6 +353,11 @@ func TestRefusedPlans(t *testing.T) {
 		`source=logs | stats count() by host | stats count()`:                                 "above an aggregate",
 		`source=logs | dedup host | stats count()`:                                            "above the first rows of keys",
 		`source=logs | dedup 2 host | fields host`:                                            "Dedup(host, count=2)",
+		`source=logs | sort - _time | dedup host | fields host`:                               "Dedup above a sort without a limit",
+		`source=logs | sort - status | dedup host | head 2`:                                   "above a sort or a limit",
+		`source=logs | sort - _time | head 3 | dedup host | head 2`:                           "above a sort or a limit",
+		`source=logs | sort - _time | dedup host consecutive=true | head 2`:                   "above a sort or a limit",
+		`source=logs | sort - _time | dedup host | where status > 200 | head 2`:               "above a sort or a limit",
 		`source=logs | dedup host | where status > 1 | fields host`:                           "a filter above the first rows of keys",
 		`source=logs | where rand() > 2 | stats count()`:                                      "the function rand",
 		`source=logs | sort - status | head 2 | where status > 1`:                             "above a sort or a limit",
@@ -581,4 +632,145 @@ func TestNumberEqualsReadsNumbersAlone(t *testing.T) {
 			t.Errorf("not %v as a filter: %v", c.row, got)
 		}
 	}
+}
+
+func TestIsNullAndPostAggregateHaving(t *testing.T) {
+	batch := shred.NewBatch(shred.Options{TimeField: "ts"})
+	docs := []string{
+		`{"ts":1700000000000000,"host":"a","x":10,"tag":"ok"}`,
+		`{"ts":1700000060000000,"host":"a","x":20}`,
+		`{"ts":1700000120000000,"host":"b","x":null}`,
+		`{"ts":1700000180000000,"host":"c"}`,
+		`{"ts":1700000240000000,"x":30}`,
+	}
+	for _, doc := range docs {
+		if err := batch.AddJSON([]byte(doc), 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var buf bytes.Buffer
+	w := part.NewWriter(&buf, part.Options{})
+	if err := w.WriteBatch(batch); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	p, err := part.Open(buf.Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tbl := colstore.NewTable()
+	t.Cleanup(tbl.Close)
+	if err := tbl.Apply([]*colstore.Handle{colstore.NewHandle(p, nil)}, nil); err != nil {
+		t.Fatal(err)
+	}
+	snap := tbl.Snapshot()
+	t.Cleanup(snap.Release)
+
+	// Cond translates is_null to Not(present(a)) and NOT is_null to present(a).
+	call := &ir.Call{Func: ir.MustFunc("is_null"), Args: []ir.Expr{ir.Field("x")}, T: ir.Bool}
+	isNullCond, err := Cond(call, Options{Now: testNow})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if isNullCond.Op != exec.OpNot || len(isNullCond.Args) != 1 || isNullCond.Args[0].Op != exec.OpNot {
+		t.Fatalf("is_null cond = %v, want Not(present(x))", isNullCond.Op)
+	}
+	isNotNullCond, err := Cond(&ir.Unary{Op: ir.OpNot, X: call, T: ir.Bool}, Options{Now: testNow})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if isNotNullCond.Op != exec.OpNot || len(isNotNullCond.Args) != 1 || isNotNullCond.Args[0].Op != exec.OpOr {
+		t.Fatalf("not is_null cond = %v, want present(x)", isNotNullCond.Op)
+	}
+
+	for _, c := range []struct{ name, ppl, want string }{
+		{"scan isnull", `source=logs | where isnull(x) | stats count()`, "2"},
+		{"scan isnotnull", `source=logs | where isnotnull(x) | stats count()`, "3"},
+		{"having isnotnull agg", `source=logs | stats max(x) as m by host | where isnotnull(m) | sort host`, "30 null; 20 a"},
+		{"having isnull agg", `source=logs | stats max(x) as m by host | where isnull(m) | sort host`, "null b; null c"},
+		{"having isnotnull key", `source=logs | stats count() as n by host | where isnotnull(host) | sort host`, "2 a; 1 b; 1 c"},
+		{"having isnull key", `source=logs | stats count() as n by host | where isnull(host)`, "1 null"},
+		{"having isnotnull picked", `source=logs | stats latest(tag) as t by host | where isnotnull(t) | sort host`, "ok a"},
+		{"having isnull picked", `source=logs | stats latest(tag) as t by host | where isnull(t) | sort host`, "null null; null b; null c"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			plan, err := compile(c.ppl)
+			if err != nil {
+				t.Fatalf("compile %s: %v", c.ppl, err)
+			}
+			if err := exec.Supports(snap, plan); err != nil {
+				t.Fatalf("exec.Supports %s: %v", c.ppl, err)
+			}
+			if got := answer(t, snap, c.ppl); got != c.want {
+				t.Fatalf("%s: got %q, want %q", c.ppl, got, c.want)
+			}
+		})
+	}
+}
+
+func TestConstGroupKeys(t *testing.T) {
+	snap := testSnapshot(t)
+	nowNano := fmt.Sprint(testNow.UnixNano())
+
+	for _, c := range []struct{ name, text, want string }{
+		{"q35 shape", `source=logs | eval one = 1 | stats count() as c by one, host | sort - c, host | head 2 | fields one, host, c`, "1 a 3; 1 b 2"},
+		{"const only non-empty", `source=logs | eval one = 1 | stats count() as c by one`, "5 1"},
+		{"const only filtered empty", `source=logs | where status < 0 | eval one = 1 | stats count() as c by one`, ""},
+		{"chained eval", `source=logs | eval a = 1 | eval b = a + 2 | stats count() as c by b, host | sort host | fields b, host, c`, "3 a 3; 3 b 2"},
+		{"now as key", `source=logs | eval ts = now() | stats count() as c by ts, host | sort host | fields ts, host, c`, fmt.Sprintf("%s a 3; %s b 2", nowNano, nowNano)},
+		{"dropped field as key", `source=logs | fields - host | stats count() as c by host, level | sort level | fields host, level, c`, "null error 2; null info 2; null warn 1"},
+		{"bucket_nullable=false non-null const", `source=logs | eval one = 1 | stats bucket_nullable=false count() as c by one, host | sort host | fields one, host, c`, "1 a 3; 1 b 2"},
+		{"bucket_nullable=false null const", `source=logs | eval one = null | stats bucket_nullable=false count() as c by one, host | fields one, host, c`, ""},
+		{"dedup const only", `source=logs | eval one = 1 | dedup one | fields one`, "1"},
+		{"dedup const and host", `source=logs | eval one = 1 | dedup one, host | sort host | fields one, host`, "1 a; 1 b"},
+		{"sorted dedup const and host", `source=logs | eval one = 1 | sort - _time | dedup one, host | head 2 | fields one, host, status`, "1 a 500; 1 b 503"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			plan, err := compile(c.text)
+			if err != nil {
+				t.Fatalf("%s: compile: %v", c.text, err)
+			}
+			if err := exec.Supports(snap, plan); err != nil {
+				t.Fatalf("%s: exec.Supports: %v", c.text, err)
+			}
+			if got := answer(t, snap, c.text); got != c.want {
+				t.Fatalf("%s\n got  %q\n want %q", c.text, got, c.want)
+			}
+		})
+	}
+
+	// Non-null literal under bucket_nullable=false must not emit a scan filter,
+	// so Part.Counts / ordered / byTime fast paths stay eligible.
+	t.Run("bucket_nullable=false omits tautological filter", func(t *testing.T) {
+		plan, err := compile(`source=logs | eval one = 1 | stats bucket_nullable=false count() as c by one`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var scan *exec.Scan
+		for n := plan; n != nil; {
+			switch x := n.(type) {
+			case *exec.Scan:
+				scan = x
+				n = nil
+			case *exec.Aggregate:
+				n = x.Input
+			case *exec.Project:
+				n = x.Input
+			case *exec.Sort:
+				n = x.Input
+			case *exec.Filter:
+				n = x.Input
+			default:
+				n = nil
+			}
+		}
+		if scan == nil {
+			t.Fatal("missing Scan node")
+		}
+		if scan.Filter != nil {
+			t.Fatalf("scan.Filter = %+v, want nil", scan.Filter)
+		}
+	})
 }

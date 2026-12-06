@@ -230,10 +230,12 @@ func init() {
 		if !ok {
 			return nil, errorf("like needs a constant pattern")
 		}
-		cs := false
+		cs := true
 		if len(call.Args) > 2 {
 			if lit, ok := call.Args[2].(*ir.Literal); ok {
-				cs, _ = lit.V.(bool)
+				if b, isBool := lit.V.(bool); isBool {
+					cs = b
+				}
 			}
 		}
 		re, err := regexp.Compile(likeToRegex(pattern, cs))

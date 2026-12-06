@@ -252,7 +252,7 @@ Starts the server. Settings come from the config file, then `LYNXDB_*` environme
 | `--syslog-index` | | Index for syslog events |
 | `--ingest-es-enabled` | `true` | Elasticsearch-compatible `_bulk` endpoint |
 | `--ingest-es-version` | | Elasticsearch version advertised to clients |
-| `--otlp-http-listen` | `0.0.0.0:4318` | OTLP/HTTP address; empty disables |
+| `--otlp-http-listen` | | OTLP/HTTP address; empty disables |
 | `--otlp-grpc-listen` | | OTLP/gRPC address; empty disables |
 | `--otlp-grpc-max-recv-bytes` | | Largest OTLP/gRPC message |
 | `--ingest-max-compressed-body-bytes` | | Largest compressed shipper body |

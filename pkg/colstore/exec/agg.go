@@ -82,6 +82,9 @@ type keyPart struct {
 	codes []uint32
 	dict  *part.Dictionary
 	wide  bool
+	// rawFloat keeps floats tagged as tagFloat even when they equal integers,
+	// preserving Cast formatting on chart series keys.
+	rawFloat bool
 
 	buf  []int64
 	vbuf []uint8
@@ -223,11 +226,13 @@ type aggWorker struct {
 	coded codedWorker
 	// err is what kept a string of a dictionary from being read where
 	// nothing returns an error.
-	err error
+	err  error
+	acct mem.Account
 }
 
 func (a *aggWorker) init(w *worker) {
 	a.w, a.s, a.plan = w, &w.scratch.agg, w.q.agg
+	a.acct.Init(w.x.budget, w.x.op)
 	a.stride = len(a.plan.words)
 	a.heap.init(w.arena)
 	a.floats = make([]bool, len(a.plan.args))
@@ -257,11 +262,13 @@ func (a *aggWorker) group(key []byte, h uint64) int {
 		return id
 	}
 	a.groups++
-	a.words = append(mem.Grow(a.w.arena, a.words, a.stride), a.plan.init...)
-	if a.plan.group >= 0 {
-		shared := a.w.x.shared.id(key, h)
-		a.global = append(mem.Grow(a.w.arena, a.global, 1), shared)
-		a.words[id*a.stride+a.plan.group] = int64(shared)
+	if a.stride > 0 {
+		a.words = append(mem.Grow(a.w.arena, a.words, a.stride), a.plan.init...)
+		if a.plan.group >= 0 {
+			shared := a.w.x.shared.id(key, h)
+			a.global = append(mem.Grow(a.w.arena, a.global, 1), shared)
+			a.words[id*a.stride+a.plan.group] = int64(shared)
+		}
 	}
 
 	return id
@@ -281,6 +288,26 @@ func (a *aggWorker) spill() {
 	a.words, a.global, a.groups = a.words[:0], a.global[:0], 0
 }
 
+// charge syncs non-arena aggregation buffers against the query budget.
+func (a *aggWorker) charge() error {
+	b := a.w.x.budget
+	if b == nil {
+		return nil
+	}
+	n := int64(a.coded.held())
+	if a.table != nil {
+		n += int64(a.table.Retained())
+	}
+	for _, u := range a.users {
+		n += 8 * int64(cap(u))
+	}
+	if err := a.acct.Set(n); err != nil {
+		return err
+	}
+
+	return b.Err()
+}
+
 // block aggregates the n selected rows of the open block, the rows listed
 // in idx or every row when idx is nil.
 func (a *aggWorker) block(n int, idx []uint32) error {
@@ -288,15 +315,29 @@ func (a *aggWorker) block(n int, idx []uint32) error {
 		return err
 	}
 	if len(a.plan.keys) == 0 {
-		return a.feed(&target{words: a.words, global: a.one[:]}, n, idx)
+		if err := a.feed(&target{words: a.words, global: a.one[:]}, n, idx); err != nil {
+			return err
+		}
+
+		return a.charge()
+	}
+	if a.skipNullSeries() {
+		return nil
 	}
 	codes, domain, err := a.classify(n, idx)
 	if err != nil {
 		return err
 	}
+	if cs := a.plan.chart; cs != nil && !cs.UseNull && a.s.parts[cs.SeriesKey].mode == partNull {
+		return nil
+	}
 	if a.s.wide >= 0 && codes {
 		if done, err := a.codedBlock(n, idx, domain); done || err != nil {
-			return err
+			if err != nil {
+				return err
+			}
+
+			return a.charge()
 		}
 	}
 	if a.s.wide >= 0 || !codes {
@@ -308,8 +349,11 @@ func (a *aggWorker) block(n int, idx []uint32) error {
 				}
 			}
 		}
+		if err := a.byRow(n, idx); err != nil {
+			return err
+		}
 
-		return a.byRow(n, idx)
+		return a.charge()
 	}
 	switch {
 	case domain == 1:
@@ -344,8 +388,40 @@ func (a *aggWorker) block(n int, idx []uint32) error {
 	if err == nil {
 		err, a.err = a.err, nil
 	}
+	if err == nil {
+		err = a.charge()
+	}
 
 	return err
+}
+
+// skipNullSeries reports whether the open block can be skipped because
+// ChartSeries drops null series and the series column has no non-null values.
+func (a *aggWorker) skipNullSeries() bool {
+	cs := a.plan.chart
+	if cs == nil || cs.UseNull {
+		return false
+	}
+	e := a.plan.keys[cs.SeriesKey]
+
+	return e.op == OpColumn && a.columnAbsent(e)
+}
+
+// columnAbsent reports whether column e holds no non-null value in the open
+// block.
+func (a *aggWorker) columnAbsent(e *sexpr) bool {
+	w := a.w
+	if e.kind == KindAny {
+		for k := vec.KindBool; k <= vec.KindVariant; k++ {
+			if w.ref(e.path, k) != nil {
+				return false
+			}
+		}
+
+		return true
+	}
+
+	return e.kind == vec.KindNull || w.ref(e.path, e.kind) == nil
 }
 
 // classify works out how each key presents itself in the block. It reports
@@ -356,7 +432,9 @@ func (a *aggWorker) classify(n int, idx []uint32) (codes bool, domain int, err e
 	a.s.wide = -1
 	for k, e := range a.plan.keys {
 		p := &a.s.parts[k]
-		if err := a.classifyKey(e, p, n, idx); err != nil {
+		p.rawFloat = a.plan.chart != nil && k == a.plan.chart.SeriesKey
+		onlyVar := k == len(a.plan.keys)-1 && codes && domain == 1 && a.s.wide < 0
+		if err := a.classifyKey(e, p, n, idx, onlyVar); err != nil {
 			return false, 0, err
 		}
 		if p.wide {
@@ -388,7 +466,7 @@ func (a *aggWorker) classify(n int, idx []uint32) (codes bool, domain int, err e
 	return codes, domain, nil
 }
 
-func (a *aggWorker) classifyKey(e *sexpr, p *keyPart, n int, idx []uint32) error {
+func (a *aggWorker) classifyKey(e *sexpr, p *keyPart, n int, idx []uint32, onlyVar bool) error {
 	w := a.w
 	p.mode, p.col, p.val, p.card, p.nullable, p.one, p.valid, p.dense, p.computed = partRows, nil, nil, 1, false, false, nil, false, false
 	p.counts, p.codes, p.dict, p.wide = p.counts[:0], nil, nil, false
@@ -440,8 +518,8 @@ func (a *aggWorker) classifyKey(e *sexpr, p *keyPart, n int, idx []uint32) error
 		}
 		// A count of the rows of every value needs no more of a column
 		// than its dictionary, where that says how many rows hold each
-		// entry.
-		if a.plan.rowsOnly && len(a.plan.keys) == 1 && idx == nil && w.shared == nil && n == w.rows && ref.Counted() &&
+		// entry, whenever every other key is constant in the block.
+		if a.plan.rowsOnly && onlyVar && idx == nil && w.shared == nil && n == w.rows && ref.Counted() &&
 			w.state[e.path*kindSlots+int(kind)-1] != slotDecoded {
 			var err error
 			if p.counts, err = w.b.DecodeCounts(ref, &p.held, p.counts); err != nil {
@@ -843,7 +921,9 @@ func (a *aggWorker) histogram(n int, idx []uint32, domain int) {
 	for code, count := range hist[:domain] {
 		if count != 0 {
 			g := a.group(a.codeKey(code))
-			a.words[g*a.stride+a.plan.rows] += int64(count)
+			if a.plan.rows >= 0 {
+				a.words[g*a.stride+a.plan.rows] += int64(count)
+			}
 		}
 	}
 }
@@ -864,27 +944,32 @@ func (a *aggWorker) byRow(n int, idx []uint32) error {
 		a.runsOfKeys(gid, idx)
 	}
 	groups := len(s.lhash)
-	s.lwords = sized(s.lwords, groups*a.stride)
-	for g := 0; g < groups; g++ {
-		copy(s.lwords[g*a.stride:], a.plan.init)
-	}
-	t := target{words: s.lwords, gid: gid}
-	if a.plan.distinct > 0 {
-		s.lglobal = sized(s.lglobal, groups)
+	if a.stride > 0 {
+		s.lwords = sized(s.lwords, groups*a.stride)
 		for g := 0; g < groups; g++ {
-			shared := a.w.x.shared.id(a.localKey(p, inPlace, g), s.lhash[g])
-			s.lglobal[g] = shared
-			s.lwords[g*a.stride+a.plan.group] = int64(shared)
+			copy(s.lwords[g*a.stride:], a.plan.init)
 		}
-		t.global = s.lglobal
-	}
-	if err := a.feed(&t, n, idx); err != nil {
-		return err
+		t := target{words: s.lwords, gid: gid}
+		if a.plan.distinct > 0 {
+			s.lglobal = sized(s.lglobal, groups)
+			for g := 0; g < groups; g++ {
+				shared := a.w.x.shared.id(a.localKey(p, inPlace, g), s.lhash[g])
+				s.lglobal[g] = shared
+				s.lwords[g*a.stride+a.plan.group] = int64(shared)
+			}
+			t.global = s.lglobal
+		}
+		if err := a.feed(&t, n, idx); err != nil {
+			return err
+		}
 	}
 	// A group takes its key from where the block has it.
 	start := uint32(0)
 	for g := 0; g < groups; g++ {
-		state := s.lwords[g*a.stride : (g+1)*a.stride]
+		var state []int64
+		if a.stride > 0 {
+			state = s.lwords[g*a.stride : (g+1)*a.stride]
+		}
 		switch {
 		case !inPlace:
 			a.stage(s.lhash[g], 0, false, s.lkeys[start:s.lends[g]], state)
@@ -1046,6 +1131,10 @@ func appendRowKey(dst []byte, p *keyPart, j, r int, last bool) []byte {
 		case vec.KindInt:
 			return appendKeyInt(dst, c.Int(r))
 		case vec.KindFloat:
+			if p.rawFloat {
+				return appendKeyFloatRaw(dst, c.Float(r))
+			}
+
 			return appendKeyFloat(dst, c.Float(r))
 		}
 
@@ -1060,10 +1149,12 @@ func (a *aggWorker) feed(t *target, n int, idx []uint32) error {
 	if n == 0 {
 		return nil
 	}
-	if t.gid == nil {
-		t.words[t.one*a.stride+a.plan.rows] += int64(n)
-	} else {
-		addRows(t.words, a.stride, a.plan.rows, t.gid)
+	if a.plan.rows >= 0 {
+		if t.gid == nil {
+			t.words[t.one*a.stride+a.plan.rows] += int64(n)
+		} else {
+			addRows(t.words, a.stride, a.plan.rows, t.gid)
+		}
 	}
 	if err := a.orderKeys(n, idx); err != nil {
 		return err
@@ -1528,7 +1619,8 @@ func (a *aggWorker) intWords(arg *aggArg, t *target, gid []uint32, vals []int64,
 			case wordCount, wordCountInt:
 				*word += int64(n)
 			case wordSumInt:
-				*word += sumInts(vals, rows, n)
+				s := sumInts(vals, rows, n)
+				addInt128Words(t.words[t.one*stride+i:t.one*stride+i+2], int64(s.Lo), s.Hi)
 			case wordMinInt:
 				lo, _ := minMaxInts(vals, rows, n)
 				*word = min(*word, lo)
@@ -1765,13 +1857,15 @@ func addRows(words []int64, stride, off int, gid []uint32) {
 func addInts(words []int64, stride, off int, gid []uint32, vals []int64, rows []uint32) {
 	if rows == nil {
 		for j, g := range gid {
-			words[int(g)*stride+off] += vals[j]
+			base := int(g)*stride + off
+			addInt64Words(words[base:base+2], vals[j])
 		}
 
 		return
 	}
 	for j, g := range gid {
-		words[int(g)*stride+off] += vals[rows[j]]
+		base := int(g)*stride + off
+		addInt64Words(words[base:base+2], vals[rows[j]])
 	}
 }
 
@@ -1809,13 +1903,13 @@ func maxInts(words []int64, stride, off int, gid []uint32, vals []int64, rows []
 	}
 }
 
-func sumInts(vals []int64, rows []uint32, n int) int64 {
+func sumInts(vals []int64, rows []uint32, n int) vec.Int128 {
 	if rows == nil {
-		return vec.SumInt64(vals[:n])
+		return vec.SumInt128(vals[:n])
 	}
-	var s int64
+	var s vec.Int128
 	for _, r := range rows[:n] {
-		s += vals[r]
+		s.AddInt64(vals[r])
 	}
 
 	return s

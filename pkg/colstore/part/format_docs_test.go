@@ -20,4 +20,8 @@ func TestStoragePageNamesTheFormatVersions(t *testing.T) {
 	if !strings.Contains(string(text), want) {
 		t.Fatalf("%s does not say %q", page, want)
 	}
+	compat := fmt.Sprintf("The reader opens versions %d to %d", prevPlainVersion, formatVersion)
+	if !strings.Contains(string(text), compat) {
+		t.Fatalf("%s does not say %q", page, compat)
+	}
 }

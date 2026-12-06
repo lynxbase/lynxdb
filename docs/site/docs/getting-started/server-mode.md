@@ -38,8 +38,8 @@ time=2026-11-17T16:41:03.287+01:00 level=INFO msg="API server started" addr=127.
 ```
 
 An `Overrides` line lists the environment variables and flags that changed
-settings. The server also starts an OTLP/HTTP log receiver on port 4318. See
-[Server configuration](../configuration/server.md) for every flag and setting.
+settings. See [Server configuration](../configuration/server.md) for every flag
+and setting.
 
 Each index is a directory under `indexes/` in the data directory, created with the
 index's first events. See [Storage](../architecture/storage.md) for what the

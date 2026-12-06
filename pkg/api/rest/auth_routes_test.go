@@ -63,7 +63,6 @@ func send(t *testing.T, method, url, authorization, body string) (int, http.Head
 
 func TestAuth_SplunkHECChecksKeys(t *testing.T) {
 	ingestCfg := config.DefaultConfig().Ingest
-	ingestCfg.OTLP.HTTPListen = ""
 	srv, ks, rootToken, cleanup := startAuthServerWithConfig(t, Config{Ingest: ingestCfg})
 	defer cleanup()
 	ingest, query := scopedKeys(t, ks)

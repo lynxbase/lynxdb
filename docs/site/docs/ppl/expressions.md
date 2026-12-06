@@ -43,7 +43,7 @@ and `divide` are function forms of the same operators.
 | `=`, `==` | equal |
 | `!=`, `<>` | not equal |
 | `<`, `<=`, `>`, `>=` | ordering; numbers numerically, strings lexically, a string and a number numerically, timestamps by time |
-| `x LIKE 'a%b_'` | SQL pattern: `%` any run, `_` one character; case-insensitive |
+| `x LIKE 'a%b_'` | SQL pattern: `%` any run, `_` one character; case-sensitive |
 | `x ILIKE 'a%'` | case-insensitive `LIKE` |
 | `x REGEXP 're'` | RE2 regular expression matches anywhere in `x` |
 | `x CONTAINS 'text'` | `x` contains the substring, case-insensitive |
@@ -51,7 +51,7 @@ and `divide` are function forms of the same operators.
 | `x BETWEEN lo AND hi`, `NOT BETWEEN` | `lo <= x AND x <= hi` |
 | `x IS NULL`, `x IS NOT NULL` | NULL test |
 
-`like(x, pattern, true)` is the case-sensitive form of `LIKE`.
+`like(x, pattern)` is case-sensitive; `ilike(x, pattern)` and `like(x, pattern, false)` are case-insensitive.
 
 ### LynxDB behavior
 

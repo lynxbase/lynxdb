@@ -31,12 +31,13 @@ type query struct {
 	paths   []string
 	pathIdx map[string]int
 	// values and words mark, by path, the paths whose values the plan reads
-	// and those whose words the filter looks up in an index: whole words,
-	// which the lists answer, and the tokens of phrases and other matches,
-	// whose lists narrow the values to test. A block asks for what it reads
-	// of them as it opens.
-	values, words []bool
-	filter        *pred
+	// while scanning blocks and those whose words the filter looks up in an
+	// index: whole words, which the lists answer, and the tokens of phrases
+	// and other matches, whose lists narrow the values to test. filterAhead
+	// and ahead mark the paths read by the surviving filter and by the
+	// post-filter block scan.
+	values, words, filterAhead, ahead []bool
+	filter                            *pred
 	// filtered is the number of paths, first among paths, that the filter
 	// reads.
 	filtered int
@@ -104,9 +105,12 @@ type query struct {
 	// and leaves out those that the rows kept so far rule out.
 	byTime  int
 	timeCol int
+	rowTop  *rowTopPlan
 	// least is set for an aggregate that a sort with a limit orders by its
 	// groups' earliest or latest times.
-	least *leastPlan
+	least        *leastPlan
+	dedup        *dedupPlan
+	firstRowSkip *firstRowSkipPlan
 	// ranked is the order that a sort with a limit keeps its rows in: the
 	// sort's, then for an aggregate its other columns in turn, so that the
 	// groups kept do not depend on the order they are found in.
@@ -137,10 +141,12 @@ type sexpr struct {
 	// slot numbers the buffers of a computed node or a literal.
 	slot int
 	// newFunc makes the function of an OpFunc node, which fn numbers among
-	// those of the query and name identifies, as Expr.Name does.
+	// those of the query and name identifies, as Expr.Name does. strict is
+	// set when the node gives no value if any argument has none.
 	newFunc func() Func
 	fn      int
 	name    string
+	strict  bool
 }
 
 func compile(snap *colstore.Snapshot, plan Node) (*query, error) {
@@ -188,14 +194,18 @@ func compile(snap *colstore.Snapshot, plan Node) (*query, error) {
 		if err := q.aggregate(agg); err != nil {
 			return nil, err
 		}
-		q.ordered = q.planOrdered(snap, scan.Filter)
-		if keys := timeKeysOf(q); keys != nil {
-			if err := q.planTimeCut(scan.Filter); err != nil {
-				return nil, err
-			}
-			// Without a time key the records only serve a time range.
-			if q.timeGranule != 0 || q.cut != nil {
-				q.timeKeys = keys
+		if q.agg.chart == nil && !q.agg.chartDrop {
+			q.ordered = q.planOrdered(snap, scan.Filter)
+		}
+		if !q.agg.chartDrop {
+			if keys := timeKeysOf(q); keys != nil {
+				if err := q.planTimeCut(scan.Filter); err != nil {
+					return nil, err
+				}
+				// Without a time key the records only serve a time range.
+				if q.timeGranule != 0 || q.cut != nil {
+					q.timeKeys = keys
+				}
 			}
 		}
 		q.names, q.final = q.agg.names, q.located
@@ -241,6 +251,9 @@ func compile(snap *colstore.Snapshot, plan Node) (*query, error) {
 		if srt.Limit < 0 {
 			return nil, unsupported("negative limit")
 		}
+		if srt.Dedup != nil && agg != nil {
+			return nil, unsupported("dedup on a sort with an aggregate")
+		}
 		q.limit = srt.Limit
 		for _, o := range srt.By {
 			col := -1
@@ -259,8 +272,10 @@ func compile(snap *colstore.Snapshot, plan Node) (*query, error) {
 	q.ranked = q.order
 	if agg != nil && q.limit > 0 && len(q.order) > 0 {
 		q.ranked = tiesBroken(q.order, len(q.names))
-		if q.least = q.planLeast(); q.least != nil {
-			q.ordered = nil
+		if q.agg.chart == nil && !q.agg.chartDrop {
+			if q.least = q.planLeast(); q.least != nil {
+				q.ordered = nil
+			}
 		}
 	}
 	if agg == nil {
@@ -271,6 +286,11 @@ func compile(snap *colstore.Snapshot, plan Node) (*query, error) {
 				if by.desc {
 					q.byTime = -1
 				}
+			}
+		}
+		if srt != nil && srt.Dedup != nil {
+			if err := q.planDedup(scan.Filter, srt.Dedup); err != nil {
+				return nil, err
 			}
 		}
 		q.lateRows(snap, prj)
@@ -285,6 +305,7 @@ func compile(snap *colstore.Snapshot, plan Node) (*query, error) {
 			q.order = append(q.order, orderSpec{col: len(q.names) - 1})
 			q.ranked = q.order
 		}
+		q.planRowTop()
 	}
 	if srt != nil {
 		for _, name := range srt.Hide {
@@ -294,8 +315,132 @@ func compile(snap *colstore.Snapshot, plan Node) (*query, error) {
 		}
 		q.hide = srt.Hide
 	}
+	if q.agg != nil && q.agg.chart == nil && !q.agg.chartDrop {
+		q.firstRowSkip = q.planFirstRowSkip(scan.Filter)
+	}
+	q.markScanAhead()
 
 	return q, nil
+}
+
+// markScanAhead records which paths the surviving filter and post-filter block
+// scan read, recomputing q.values so late-projected (opPlace) or located-only
+// columns never enter read-ahead during block scanning.
+func (q *query) markScanAhead() {
+	if q.agg != nil && q.located == nil {
+		return
+	}
+	if q.agg == nil && q.filter == nil && q.dedup == nil && q.final == nil {
+		return
+	}
+	q.ahead = make([]bool, len(q.paths))
+	clear(q.values)
+	if q.filter != nil {
+		q.filterAhead = make([]bool, len(q.paths))
+		markPredAhead(q.filter, q.filterAhead, q.values)
+	}
+	switch {
+	case q.dedup != nil:
+		q.ahead[q.dedup.timePath] = true
+		q.values[q.dedup.timePath] = true
+		for _, k := range q.dedup.keys {
+			markExprAhead(k, q.ahead, q.values)
+		}
+	case q.agg != nil:
+		for _, k := range q.agg.keys {
+			markExprAhead(k, q.ahead, q.values)
+		}
+		for _, a := range q.agg.args {
+			markExprAhead(a.expr, q.ahead, q.values)
+		}
+		for _, o := range q.agg.orders {
+			markExprAhead(o.expr, q.ahead, q.values)
+		}
+		if q.agg.timePath >= 0 {
+			q.ahead[q.agg.timePath] = true
+			q.values[q.agg.timePath] = true
+		}
+		if q.least != nil {
+			q.ahead[q.least.path] = true
+			q.values[q.least.path] = true
+		}
+		if q.cut != nil {
+			q.ahead[q.cut.path] = true
+			q.values[q.cut.path] = true
+		}
+	default:
+		for _, e := range q.rowExprs {
+			markExprAhead(e, q.ahead, q.values)
+		}
+	}
+}
+
+func markExprAhead(e *sexpr, ahead, values []bool) {
+	if e == nil {
+		return
+	}
+	switch e.op {
+	case opPlace, OpLiteral:
+		return
+	case OpColumn:
+		ahead[e.path] = true
+		values[e.path] = true
+		for _, m := range e.members {
+			ahead[m] = true
+		}
+		return
+	case OpIsNull, OpIsMissing:
+		if len(e.args) == 1 && e.args[0] != nil && e.args[0].op == OpColumn {
+			col := e.args[0]
+			ahead[col.path] = true
+			for _, m := range col.members {
+				ahead[m] = true
+			}
+			return
+		}
+	}
+	for _, a := range e.args {
+		markExprAhead(a, ahead, values)
+	}
+}
+
+func markPredAhead(p *pred, ahead, values []bool) {
+	if p == nil {
+		return
+	}
+	switch p.kind {
+	case predConst, predAny:
+		return
+	case predAnd, predOr, predAtLeast:
+		for _, a := range p.args {
+			markPredAhead(a, ahead, values)
+		}
+	case predNot:
+		if p.within {
+			ahead[p.path] = true
+		}
+		for _, a := range p.args {
+			markPredAhead(a, ahead, values)
+		}
+	case predStrEq, predNum, predNumIn, predBool:
+		ahead[p.path] = true
+		values[p.path] = true
+	case predStr:
+		ahead[p.path] = true
+		if p.op != OpMatch || !p.exact {
+			values[p.path] = true
+		}
+	case predHas:
+		ahead[p.path] = true
+		for _, m := range p.members {
+			ahead[m] = true
+		}
+	case predInts:
+		markExprAhead(p.left, ahead, values)
+		markExprAhead(p.right, ahead, values)
+	case predExpr:
+		markExprAhead(p.left, ahead, values)
+	}
 }
 
 // tiesBroken returns order followed by the other columns of n, ascending.
@@ -414,7 +559,7 @@ func (q *query) objectMembers(name string) []int {
 	for _, h := range q.snap.Parts() {
 		paths := h.Paths()
 		for _, id := range h.ObjectPaths(name) {
-			p := q.path(paths[id])
+			p := q.pathAt(paths[id])
 			if !seen[p] {
 				seen[p] = true
 				ids = append(ids, p)
@@ -450,6 +595,18 @@ func (q *query) columnExpr(e *Expr, depth int, allowObject bool) (*sexpr, error)
 	return s, nil
 }
 
+func (q *query) presenceColumnExpr(e *Expr, depth int) (*sexpr, error) {
+	if e.Kind > vec.KindVariant {
+		return nil, unsupported("column %q of unknown kind", e.Path)
+	}
+	s := &sexpr{op: OpColumn, path: q.pathAt(e.Path), kind: e.Kind, kinds: kindBit(e.Kind), depth: depth}
+	if e.Kind == KindAny {
+		s.kinds = allKinds | nullBit
+	}
+
+	return s, nil
+}
+
 // objectPresenceFunc reports whether the named IR function gives the same
 // result for every object, so member presence suffices without reconstructing
 // the object's fields.
@@ -471,9 +628,14 @@ func (q *query) scanExpr(e *Expr, depth int, readsObject bool) (*sexpr, error) {
 	if e == nil {
 		return nil, unsupported("missing expression")
 	}
-	inOp := e.Op == OpIn
-	if inOp {
+	inOp := e.Op == OpIn || e.Op == OpInNum || e.Op == OpInSet
+	switch e.Op {
+	case OpIn:
 		e = inCall(e)
+	case OpInNum:
+		e = inNumCall(e)
+	case OpInSet:
+		e = inSetCall(e)
 	}
 	q.deeper(depth)
 	switch e.Op {
@@ -492,7 +654,7 @@ func (q *query) scanExpr(e *Expr, depth int, readsObject bool) (*sexpr, error) {
 		if e.NewFunc == nil || len(e.Args) == 0 {
 			return nil, unsupported("a function without an implementation or without arguments")
 		}
-		s := &sexpr{op: OpFunc, newFunc: e.NewFunc, fn: q.funcs, name: e.Name, depth: depth, slot: q.slots, kinds: allKinds}
+		s := &sexpr{op: OpFunc, newFunc: e.NewFunc, fn: q.funcs, name: e.Name, strict: e.Strict, depth: depth, slot: q.slots, kinds: allKinds}
 		q.slots++
 		q.funcs++
 		for i, a := range e.Args {
@@ -515,8 +677,9 @@ func (q *query) scanExpr(e *Expr, depth int, readsObject bool) (*sexpr, error) {
 				if err != nil {
 					return nil, err
 				}
-				// The function tells a null from a field that is not there.
-				if arg.op == OpColumn && arg.kind == KindAny {
+				// A non-strict function may tell a null from a field that is
+				// not there.
+				if !e.Strict && arg.op == OpColumn && arg.kind == KindAny {
 					arg.kinds |= nullBit
 				}
 			}
@@ -532,7 +695,7 @@ func (q *query) scanExpr(e *Expr, depth int, readsObject bool) (*sexpr, error) {
 	if len(e.Args) < least || (most >= 0 && len(e.Args) > most) {
 		return nil, unsupported("wrong number of arguments")
 	}
-	s := &sexpr{op: e.Op, pat: e.Pattern, depth: depth, slot: q.slots}
+	s := &sexpr{op: e.Op, pat: e.Pattern, strict: strict(e.Op), depth: depth, slot: q.slots}
 	q.slots++
 	switch e.Op {
 	case OpHourOfDay, OpAdd, OpSub, OpMul, OpDiv, OpMod:
@@ -543,13 +706,9 @@ func (q *query) scanExpr(e *Expr, depth int, readsObject bool) (*sexpr, error) {
 		var err error
 		if (e.Op == OpIsNull || e.Op == OpIsMissing) && a != nil && a.Op == OpColumn {
 			q.deeper(depth + 1 + i)
-			arg, err = q.columnExpr(a, depth+1+i, true)
+			arg, err = q.presenceColumnExpr(a, depth+1+i)
 			if err != nil {
 				return nil, err
-			}
-			// A reference to every kind sees nulls apart from missing values.
-			if arg.kind == KindAny {
-				arg.kinds |= nullBit
 			}
 			if e.Op == OpIsMissing && (arg.kind == KindAny || arg.kind == vec.KindVariant) {
 				arg.members = q.objectMembers(a.Path)
@@ -596,6 +755,8 @@ const (
 	// predStr applies any other string comparison or a text match.
 	predStr
 	predNum
+	// predNumIn tests integer and float columns against a NumberSet.
+	predNumIn
 	predBool
 	// predInts compares two integer expressions row by row.
 	predInts
@@ -647,6 +808,12 @@ type pred struct {
 	cost int
 	// set holds the strings of a predStr for OpIn.
 	set map[string]struct{}
+	// nums holds the numbers of a predNumIn for OpInNum.
+	nums *NumberSet
+	// vset holds the immutable set of a predStr for OpInSet.
+	vset *ValueSet
+	// not negates membership in predNumIn and OpInSet.
+	not bool
 	// words holds, for a predOr, its arguments that search one column for an
 	// ASCII word, by column, for a block to search in one pass.
 	words []wordPass
@@ -658,6 +825,37 @@ type pred struct {
 	// its column's dictionary answers it for less than the filter pages
 	// cost to read.
 	probe int
+}
+
+// stringInOr reports whether args is a per-kind string IN disjunction on one
+// column path: one OpIn plus numeric-set checks on the same path. Only one
+// kind matches per row, and on string-only blocks decide settles the numeric
+// branches in O(1), so the Or keeps OpIn's cost.
+func stringInOr(args []*pred) bool {
+	if len(args) < 2 {
+		return false
+	}
+	path := -1
+	hasStr := false
+	for _, a := range args {
+		switch {
+		case a.kind == predStr && (a.op == OpIn || a.op == OpInSet):
+			if hasStr {
+				return false
+			}
+			hasStr = true
+		case a.kind == predNumIn:
+		default:
+			return false
+		}
+		if path < 0 {
+			path = a.path
+		} else if a.path != path {
+			return false
+		}
+	}
+
+	return hasStr
 }
 
 // longestToken returns the length of the longest token that a text match
@@ -735,15 +933,16 @@ func (q *query) presence(e *Expr) *pred {
 	if len(e.Args) != 1 || col == nil || col.Op != OpColumn || col.Kind > vec.KindVariant {
 		return nil
 	}
-	p := &pred{kind: predHas, path: q.path(col.Path), kinds: kindBit(col.Kind), ne: e.Op == OpIsMissing, cost: 1}
+	if e.Op == OpIsNull && col.Kind != KindAny {
+		return &pred{kind: predConst}
+	}
+	p := &pred{kind: predHas, path: q.pathAt(col.Path), kinds: kindBit(col.Kind), ne: e.Op == OpIsMissing, cost: 1}
 	switch {
 	case col.Kind == KindAny && e.Op == OpIsNull:
 		p.kinds = nullBit
 	case col.Kind == KindAny:
 		p.kinds = allKinds | nullBit
 		p.members = q.objectMembers(col.Path)
-	case e.Op == OpIsNull:
-		return &pred{kind: predConst}
 	case col.Kind == vec.KindVariant:
 		p.members = q.objectMembers(col.Path)
 	}
@@ -782,8 +981,13 @@ func (q *query) pred(e *Expr, depth int) (*pred, error) {
 				// other.
 				return longestToken(p.args[i]) > longestToken(p.args[j])
 			})
-		} else if len(p.args) <= 64 {
-			p.words = wordGroups(p.args)
+		} else {
+			if stringInOr(p.args) {
+				p.cost = 2
+			}
+			if len(p.args) <= 64 {
+				p.words = wordGroups(p.args)
+			}
 		}
 
 		return p, nil
@@ -794,6 +998,10 @@ func (q *query) pred(e *Expr, depth int) (*pred, error) {
 		arg, err := q.pred(e.Args[0], depth)
 		if err != nil {
 			return nil, err
+		}
+
+		if arg.kind == predNot && !arg.within {
+			return arg.args[0], nil
 		}
 
 		return &pred{kind: predNot, args: []*pred{arg}, cost: arg.cost}, nil
@@ -853,6 +1061,41 @@ func (q *query) pred(e *Expr, depth int) (*pred, error) {
 		}
 
 		return &pred{kind: predStr, op: OpIn, path: q.path(col.Path), set: e.Set, cost: 2}, nil
+	case OpInNum:
+		if len(e.Args) != 1 || e.Args[0] == nil || e.Args[0].Op != OpColumn {
+			return nil, unsupported("a numeric list holds a column")
+		}
+		col := e.Args[0]
+		if !e.Not && (e.Nums == nil || e.Nums.Empty()) {
+			return &pred{kind: predConst}, nil
+		}
+		onInt := (col.Kind == vec.KindInt || col.Kind == KindAny) && (e.Not || e.Nums.HasInts())
+		onFloat := (col.Kind == vec.KindFloat || col.Kind == KindAny) && (e.Not || e.Nums.HasFloats())
+		if !onInt && !onFloat {
+			return &pred{kind: predConst}, nil
+		}
+
+		return &pred{
+			kind: predNumIn, op: OpInNum, path: q.path(col.Path),
+			onInt: onInt, onFloat: onFloat, nums: e.Nums, not: e.Not, cost: 3,
+		}, nil
+	case OpInSet:
+		if len(e.Args) != 1 || e.Args[0] == nil || e.Args[0].Op != OpColumn {
+			return nil, unsupported("a value set holds a column")
+		}
+		col := e.Args[0]
+		if col.Kind != vec.KindString && col.Kind != KindAny {
+			return &pred{kind: predConst}, nil
+		}
+		if e.ValueSet == nil || e.ValueSet.StringLen() == 0 {
+			if !e.Not {
+				return &pred{kind: predConst}, nil
+			}
+
+			return &pred{kind: predHas, path: q.pathAt(col.Path), kinds: kindBit(vec.KindString), cost: 1}, nil
+		}
+
+		return &pred{kind: predStr, op: OpInSet, path: q.path(col.Path), vset: e.ValueSet, not: e.Not, cost: 2}, nil
 	case OpEq, OpNe, OpLt, OpLe, OpGt, OpGe:
 		if len(e.Args) != 2 || e.Args[0] == nil || e.Args[1] == nil {
 			return nil, unsupported("a comparison takes two arguments")
@@ -1276,6 +1519,17 @@ func tokenTest(e *Expr) (colstore.TokenTest, bool) {
 
 		return t, true
 	}
+	if e.Op == OpInSet && !e.Not && len(e.Args) == 1 && e.Args[0] != nil && e.Args[0].Op == OpColumn &&
+		(e.Args[0].Kind == vec.KindString || e.Args[0].Kind == KindAny) && e.ValueSet != nil {
+		if hashes := e.ValueSet.TokenHashes(); len(hashes) > 0 {
+			return colstore.TokenTest{Set: colstore.ColumnTokens{
+				Path:   e.Args[0].Path,
+				Hashes: hashes,
+				Match:  e.ValueSet.ContainsBytes,
+				Any:    true,
+			}}, true
+		}
+	}
 	if path, values, ok := inList(e); ok {
 		// A string of the list holds its tokens.
 		t := colstore.TokenTest{Or: true}
@@ -1302,18 +1556,48 @@ func tokenTest(e *Expr) (colstore.TokenTest, bool) {
 
 // inList returns the path and the strings, ascending, of an OpIn of a
 // string column of at most maxTestLeaves strings, which a scan can look up
-// in token filters or a sort key; a longer list costs more to look up than
-// reading the blocks.
+// in token filters; a longer list costs more to probe per block than reading
+// the blocks.
 func inList(e *Expr) (path string, values [][]byte, ok bool) {
-	if e.Op != OpIn || len(e.Args) != 1 || e.Args[0] == nil || e.Args[0].Op != OpColumn ||
-		(e.Args[0].Kind != vec.KindString && e.Args[0].Kind != KindAny) || len(e.Set) == 0 || len(e.Set) > maxTestLeaves {
+	path, ok = inColumnPath(e)
+	if !ok || len(e.Set) > maxTestLeaves {
 		return "", nil, false
 	}
 	for _, v := range slices.Sorted(maps.Keys(e.Set)) {
 		values = append(values, []byte(v))
 	}
 
-	return e.Args[0].Path, values, true
+	return path, values, true
+}
+
+// inColumnPath returns the column path of an OpIn over a string or KindAny
+// column with a non-empty set, regardless of list length.
+func inColumnPath(e *Expr) (string, bool) {
+	if e == nil || e.Op != OpIn || len(e.Args) != 1 || e.Args[0] == nil || e.Args[0].Op != OpColumn ||
+		(e.Args[0].Kind != vec.KindString && e.Args[0].Kind != KindAny) || len(e.Set) == 0 {
+		return "", false
+	}
+
+	return e.Args[0].Path, true
+}
+
+// inKeyValues packs the string keys of an OpIn set into one contiguous byte
+// buffer for sort-key range pruning. KeyFilter.ranges sorts and deduplicates
+// the encoded keys, so keys are not sorted here.
+func inKeyValues(e *Expr) [][]byte {
+	total := 0
+	for v := range e.Set {
+		total += len(v)
+	}
+	buf := make([]byte, 0, total)
+	values := make([][]byte, 0, len(e.Set))
+	for v := range e.Set {
+		off := len(buf)
+		buf = append(buf, v...)
+		values = append(values, buf[off:len(buf):len(buf)])
+	}
+
+	return values
 }
 
 // timeBound returns the row times that a comparison with a time allows.
@@ -1360,13 +1644,42 @@ func pushdown(snap *colstore.Snapshot, filter *Expr) colstore.ScanOptions {
 	minT, maxT := int64(math.MinInt64), int64(math.MaxInt64)
 	equal := map[string][]byte{}
 	lists := map[string][][]byte{}
+	inExprs := map[string]*Expr{}
+	ranges := map[string][2][]byte{}
 	matchers := map[string][]func([]byte) bool{}
 	for _, c := range conjuncts(filter, nil) {
 		opts.ColumnTokens = conjunctTokens(c, opts.ColumnTokens)
-		if c.Op == OpOr || c.Op == OpIn || c.Op == OpAtLeast {
+		if c.Op == OpOr || c.Op == OpIn || c.Op == OpInSet || c.Op == OpAtLeast {
 			if t, ok := tokenTest(c); ok && t.Leaves() <= maxTestLeaves {
 				opts.Either = append(opts.Either, t)
 			}
+		}
+		if path, ok := inColumnPath(c); ok {
+			if prev, dup := inExprs[path]; !dup || len(c.Set) < len(prev.Set) {
+				inExprs[path] = c
+			}
+
+			continue
+		}
+		if c.Op == OpInSet && !c.Not && len(c.Args) == 1 && c.Args[0] != nil && c.Args[0].Op == OpColumn &&
+			(c.Args[0].Kind == vec.KindString || c.Args[0].Kind == KindAny) && c.ValueSet != nil && c.ValueSet.StringLen() > 0 {
+			path := c.Args[0].Path
+			if len(c.ValueSet.TokenHashes()) == 0 {
+				opts.ColumnTokens = append(opts.ColumnTokens, colstore.ColumnTokens{
+					Path:  path,
+					Match: c.ValueSet.ContainsBytes,
+					Any:   true,
+				})
+			}
+			if c.ValueSet.StringLen() <= maxTestLeaves {
+				if _, dup := lists[path]; !dup {
+					lists[path] = c.ValueSet.AllKeys()
+				}
+			} else if _, dup := ranges[path]; !dup {
+				ranges[path] = [2][]byte{c.ValueSet.MinKey(), c.ValueSet.MaxKey()}
+			}
+
+			continue
 		}
 		if path, values, ok := stringList(c); ok {
 			if _, dup := lists[path]; !dup {
@@ -1425,12 +1738,17 @@ func pushdown(snap *colstore.Snapshot, filter *Expr) colstore.ScanOptions {
 			}
 		}
 	}
-	if (len(equal) == 0 && len(lists) == 0) || snap == nil {
+	if (len(equal) == 0 && len(lists) == 0 && len(inExprs) == 0 && len(ranges) == 0) || snap == nil {
 		return opts
 	}
 	// The longest sort key prefix that the equalities cover prunes the most,
-	// and more with a list on the path after it.
+	// and more with a list or range on the path after it. OpIn keys are
+	// materialized only for the winning sort-key path so large IN lists on
+	// non-key columns allocate nothing here.
 	best := 0
+	var bestKey []string
+	bestN := 0
+	bestInPath := ""
 	for _, h := range snap.Parts() {
 		if !h.Ordered() {
 			continue
@@ -1443,24 +1761,38 @@ func pushdown(snap *colstore.Snapshot, filter *Expr) colstore.ScanOptions {
 			}
 			n++
 		}
-		var in [][]byte
+		inPath := ""
 		if n < len(key) {
-			in = lists[key[n]]
+			_, hasRng := ranges[key[n]]
+			if lists[key[n]] != nil || inExprs[key[n]] != nil || hasRng {
+				inPath = key[n]
+			}
 		}
 		score := 2 * n
-		if in != nil {
+		if inPath != "" {
 			score++
 		}
 		if score <= best {
 			continue
 		}
-		best = score
-		opts.Key = colstore.KeyFilter{Paths: key[:n]}
-		for _, path := range key[:n] {
-			opts.Key.Values = append(opts.Key.Values, equal[path])
+		best, bestKey, bestN, bestInPath = score, key, n, inPath
+	}
+	if best == 0 {
+		return opts
+	}
+	opts.Key = colstore.KeyFilter{Paths: bestKey[:bestN]}
+	for _, path := range bestKey[:bestN] {
+		opts.Key.Values = append(opts.Key.Values, equal[path])
+	}
+	if bestInPath != "" {
+		in := lists[bestInPath]
+		if e := inExprs[bestInPath]; e != nil && (in == nil || len(e.Set) < len(in)) {
+			in = inKeyValues(e)
 		}
 		if in != nil {
-			opts.Key.InPath, opts.Key.In = key[n], in
+			opts.Key.InPath, opts.Key.In = bestInPath, in
+		} else if rng, ok := ranges[bestInPath]; ok {
+			opts.Key.InPath, opts.Key.InMin, opts.Key.InMax, opts.Key.InRange = bestInPath, rng[0], rng[1], true
 		}
 	}
 
@@ -1471,9 +1803,6 @@ func pushdown(snap *colstore.Snapshot, filter *Expr) colstore.ScanOptions {
 // where the string at the path is one of them: string equalities on one
 // column joined by or, as a list of values becomes.
 func stringList(c *Expr) (path string, values [][]byte, ok bool) {
-	if c != nil && c.Op == OpIn {
-		return inList(c)
-	}
 	if c == nil || c.Op != OpOr {
 		return "", nil, false
 	}

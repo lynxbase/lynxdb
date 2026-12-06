@@ -28,6 +28,34 @@ func Lookup(name string) (Builder, bool) {
 	return b, ok
 }
 
+// Strict reports whether call returns NULL whenever any of its arguments is
+// NULL or missing, so the executor may skip absent and sparse rows without
+// invoking the function.
+func Strict(call *ir.Call) bool {
+	if call == nil || call.Func == nil || call.Func.Nulls != ir.NullStrict || call.Func.Volatile || len(call.Args) == 0 {
+		return false
+	}
+	if _, ok := builders[call.Func.Name]; !ok {
+		return false
+	}
+	switch call.Func.Name {
+	case "json_set", "json_append", "json_extend":
+		return false
+	}
+	// Functions whose optional Const parameter is baked at build time via
+	// first(...) fall back to a default when that literal is NULL rather than
+	// returning NULL (e.g. tonumber, sha2, regexp_extract, like).
+	for i, a := range call.Args {
+		if p, ok := call.Func.ParamFor(i); ok && p.Const {
+			if lit, isLit := a.(*ir.Literal); isLit && lit.V == nil {
+				return false
+			}
+		}
+	}
+
+	return true
+}
+
 var builders = map[string]Builder{}
 
 // ctx is the memory of one function: text forms of its arguments and the

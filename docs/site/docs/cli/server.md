@@ -45,7 +45,7 @@ The server loads its config file (see [config](./config-cmd.md) for the search o
 | `--syslog-tls` | `false` | Wrap TCP syslog in the server's TLS |
 | `--syslog-parser` | | `auto`, `rfc5424`, `rfc3164` or `raw` |
 | `--syslog-index` | | Index for syslog events |
-| `--otlp-http-listen` | `localhost:4318` | OTLP/HTTP logs listener address; empty disables |
+| `--otlp-http-listen` | | OTLP/HTTP logs listener address; empty disables |
 | `--otlp-grpc-listen` | | OTLP/gRPC logs listener address; empty disables |
 | `--otlp-grpc-max-recv-bytes` | | Largest OTLP/gRPC message |
 | `--ingest-es-enabled` | `true` | Serve the Elasticsearch-compatible `_bulk` endpoint |

@@ -198,6 +198,13 @@ source=events | sort ok, k | fields k, ok
 source=events | sort http.status, k | fields k, http.status
 source=events | sort s | head 3 | fields s
 source=events | sort - s | head 2 | fields s
+source=events | sort num(s) | head 4 | fields k, s
+source=events | sort - num(s) | head 4 | fields k, s
+source=events | sort - num(n) | head 3 | fields k, n
+source=events | sort num(v) | head 5 | fields k, v
+source=events | sort - num(v) | head 5 | fields k, v
+source=events | sort - num(f), k | head 4 | fields k, f
+source=events | stats count() as c by host | sort - num(c), host | head 2
 source=events | stats min(v) as a, max(v) as b
 source=events | stats min(host) as a, max(host) as b, min(msg) as c
 source=events | eval x = s | sort x | fields x
@@ -221,6 +228,13 @@ source=events | dedup a | fields k, a
 source=events | dedup a keepempty=true | fields k, a
 source=events | dedup 2 level | fields k, level
 source=events | dedup level consecutive=true | fields k, level
+source=events | dedup host | head 2 | fields _time, host, msg
+source=events | sort - _time | dedup 2 level | head 4 | fields _time, k, level, msg
+source=events | sort _time | dedup 1 host | head 3 | fields _time, k, host, msg
+source=events | sort _time | dedup 2 level, ok keepempty=true | head 6 | fields _time, k, level, ok
+source=events | dedup v | head 20 | fields _time, k, v, msg
+source=events | dedup a keepempty=true | head 5 | fields _time, k, a, msg
+source=events | where k = 999 | dedup host | head 5 | fields _time, host, msg
 source=events | stats dc(v) as a, dc(s) as b, dc(a) as c, dc(host) as d, distinct_count_approx(v) as e
 source=events | stats dc(f) as a by level
 source=events | eventstats count() as c by a | fields k, a, c
@@ -276,7 +290,12 @@ source=events s>9
 
 # Text and functions.
 source=events | where like(host, 'web%') | fields k
+source=events | where like(host, 'WEB%') | fields k
+source=events | where like(host, 'WEB%', false) | fields k
+source=events | where like(host, 'WEB%', true) | fields k
+source=events | where ilike(host, 'WEB%') | fields k
 source=events | where host LIKE 'WEB%' | fields k
+source=events | where host ILIKE 'WEB%' | fields k
 source=events | where contains(msg, 'fused') | fields k
 source=events | where regexp_match(msg, '^[dD]isk') | fields k
 source=events | where match(msg, 'fused') | fields k
@@ -391,3 +410,17 @@ source=events | eval hit = query_string(['msg'], 'disk AND (fused OR full)'), ne
 source=events | eval m = match(msg, 'disk fused node', minimum_should_match=2), a2 = match(a, 'x y z', minimum_should_match=2) | fields k, m, a2
 source=events | stats count() as c by level | where query_string(['level'], 'err* OR /inf./')
 source=events | stats count() as c by host | where match(host, 'web 01 db', minimum_should_match=2)
+
+# Constant group-by keys.
+source=events | eval one = 1 | stats count() as c by one, host | sort - c, host | head 3 | fields one, host, c
+source=events | eval one = 1 | stats count() as c by one
+source=events | where n > 999999 | eval one = 1 | stats count() as c by one
+source=events | eval host = 'fixed' | stats count() as c by host, level | sort level
+source=events | eval one = 1, tag = 'k' | stats bucket_nullable=false count() as c, sum(n) as s by one, level, tag | sort level
+source=events | eval one = null | stats bucket_nullable=false count() as c by one, host
+source=events | eval one = 1 | chart count() as c by one, level
+source=events | eval one = 1.0 | chart count() as c by host, one
+source=events | eval one = null | chart usenull=false count() as c by host, one
+source=events | eval one = null | chart usenull=true count() as c by host, one
+source=events | eval one = 1 | stats count() as c by one, level | eventstats sum(c) as total | sort level
+source=events | eval one = 1 | dedup one, host | sort host | fields one, host

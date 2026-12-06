@@ -177,7 +177,7 @@ func ordered(n ir.Node) bool {
 		switch x := n.(type) {
 		case *ir.Sort, *ir.TopN:
 			return true
-		case *ir.Project, *ir.Limit, *ir.Compute, *ir.RenameColumns, *ir.FillNull:
+		case *ir.Project, *ir.Limit, *ir.Compute, *ir.RenameColumns, *ir.FillNull, *ir.Dedup:
 			n = x.Inputs()[0]
 		default:
 			return false

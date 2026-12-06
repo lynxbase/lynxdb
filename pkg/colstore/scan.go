@@ -64,6 +64,9 @@ type ScanOptions struct {
 	// for a caller that expects to end the scan after few blocks by an
 	// error from its function.
 	Ramp bool
+	// NewestFirst scans blocks from latest to earliest MaxTime when Bound is
+	// unset, so monotonic descending top-N bounds converge on the first block.
+	NewestFirst bool
 	// Kept, when set, tells a scan that starts with few blocks how many
 	// rows its caller has and how many it wants; the scan then takes as
 	// many blocks next as the rows so far say are needed. It is asked while
@@ -76,11 +79,15 @@ type ScanOptions struct {
 const rampFrom = 4
 
 // ColumnTokens holds token hashes that the strings of one column of a block
-// must all possibly contain: the string column at Path, or any one column
-// when Path is empty.
+// must possibly contain: the string column at Path, or any one column when
+// Path is empty. By default every hash of Hashes must be present; when Any is
+// set, at least one hash of Hashes must be present.
 type ColumnTokens struct {
 	Path   string
 	Hashes []uint64
+	// Any makes the filter check whether at least one hash of Hashes may be
+	// present instead of requiring every hash.
+	Any bool
 	// Value, when set, is the string that the column of every matching
 	// row equals, which the counts in a part's footer decide alone.
 	Value []byte
@@ -190,8 +197,16 @@ func resolveTokens(dst []uint32, p *part.Part, sets []ColumnTokens) ([]uint32, b
 }
 
 // mayContainSet reports whether the strings of the column of block i of p
-// with the path id, or of any one column, may contain every hash.
-func mayContainSet(p *part.Part, i int, id uint32, hashes []uint64) (bool, error) {
+// with the path id, or of any one column, may contain every hash (or at least
+// one hash when any is set).
+func mayContainSet(p *part.Part, i int, id uint32, hashes []uint64, any bool) (bool, error) {
+	if any {
+		if id == anyColumn {
+			return p.MayContainAnyToken(i, hashes)
+		}
+
+		return p.MayContainAnyTokenIn(i, id, vec.KindString, hashes)
+	}
 	if id == anyColumn {
 		return p.MayContainTokens(i, hashes)
 	}
@@ -273,7 +288,7 @@ func passTest(p *part.Part, i int, t *TokenTest, ids []uint32, probe bool) (bool
 		case id == unprobed:
 			return true, ids, nil
 		}
-		may, err := mayContainSet(p, i, id, t.Set.Hashes)
+		may, err := mayContainSet(p, i, id, t.Set.Hashes, t.Set.Any)
 
 		return may, ids, err
 	}
@@ -313,7 +328,7 @@ func BlockMayContain(p *part.Part, i int, sets []ColumnTokens) (bool, error) {
 				return false, nil
 			}
 		}
-		if may, err := mayContainSet(p, i, id, sets[s].Hashes); !may || err != nil {
+		if may, err := mayContainSet(p, i, id, sets[s].Hashes, sets[s].Any); !may || err != nil {
 			return false, err
 		}
 	}
@@ -322,17 +337,21 @@ func BlockMayContain(p *part.Part, i int, sets []ColumnTokens) (bool, error) {
 }
 
 // KeyFilter names what rows must hold at the leading sort key paths: the
-// string Values at Paths and, when In is not empty, one of the strings it
-// lists at InPath, the path that follows them. It prunes blocks of parts
-// ordered by those paths and nothing else, so callers still filter rows.
+// string Values at Paths and, when In is not empty (or InRange is set), one
+// of the strings in In (or within [InMin, InMax] inclusive) at InPath, the
+// path that follows them. It prunes blocks of parts ordered by those paths
+// and nothing else, so callers still filter rows.
 type KeyFilter struct {
-	Paths  []string
-	Values [][]byte
-	InPath string
-	In     [][]byte
+	Paths   []string
+	Values  [][]byte
+	InPath  string
+	In      [][]byte
+	InMin   []byte
+	InMax   []byte
+	InRange bool
 }
 
-func (k KeyFilter) empty() bool { return len(k.Paths) == 0 && len(k.In) == 0 }
+func (k KeyFilter) empty() bool { return len(k.Paths) == 0 && len(k.In) == 0 && !k.InRange }
 
 func (k KeyFilter) prefix() []byte {
 	var out []byte
@@ -346,7 +365,8 @@ func (k KeyFilter) prefix() []byte {
 // covers reports whether a part ordered by key can be pruned with k.
 func (k KeyFilter) covers(key []string) bool {
 	n := len(k.Paths)
-	if k.empty() || n != len(k.Values) || n > len(key) || (len(k.In) > 0 && (n == len(key) || key[n] != k.InPath)) {
+	hasNext := len(k.In) > 0 || k.InRange
+	if k.empty() || n != len(k.Values) || n > len(key) || (hasNext && (n == len(key) || key[n] != k.InPath)) {
 		return false
 	}
 	for i, p := range k.Paths {
@@ -361,55 +381,101 @@ func (k KeyFilter) covers(key []string) bool {
 // keyRange is the encoded sort keys from lo up to hi, hi excluded.
 type keyRange struct{ lo, hi []byte }
 
-// ranges returns the encoded sort keys of the rows that the strings of
-// k.In allow, as ranges in ascending order that do not overlap.
+// ranges returns the encoded sort keys of the rows that k.In or [k.InMin,
+// k.InMax] allow, as ranges in ascending order that do not overlap.
 func (k KeyFilter) ranges() []keyRange {
+	if len(k.In) == 0 {
+		if !k.InRange {
+			return nil
+		}
+		prefix := k.prefix()
+		lo := part.AppendKeyString(append([]byte(nil), prefix...), k.InMin)
+		hiKey := part.AppendKeyString(append([]byte(nil), prefix...), k.InMax)
+		_, hiRange := appendSuccessor(nil, hiKey)
+
+		return []keyRange{{lo: lo, hi: hiRange.hi}}
+	}
 	prefix := k.prefix()
+	est := 0
+	for _, v := range k.In {
+		est += len(prefix) + len(v) + 3
+	}
+	buf := make([]byte, 0, est)
 	keys := make([][]byte, 0, len(k.In))
 	for _, v := range k.In {
-		keys = append(keys, part.AppendKeyString(append([]byte(nil), prefix...), v))
+		off := len(buf)
+		buf = append(buf, prefix...)
+		buf = part.AppendKeyString(buf, v)
+		keys = append(keys, buf[off:len(buf):len(buf)])
 	}
 	slices.SortFunc(keys, bytes.Compare)
 	keys = slices.CompactFunc(keys, bytes.Equal)
 	// The encoding of a string ends with two bytes that end no other, so no
 	// key of one value starts with the key of another.
+	hiBuf := make([]byte, 0, len(buf))
 	out := make([]keyRange, len(keys))
 	for i, key := range keys {
-		out[i] = keyRange{key, successor(key)}
+		hiBuf, out[i] = appendSuccessor(hiBuf, key)
 	}
 
 	return out
 }
 
-// successor returns the shortest key above every key that starts with key;
-// a key that starts with the encoding of a value has one.
-func successor(key []byte) []byte {
-	out := append([]byte(nil), key...)
-	for i := len(out) - 1; i >= 0; i-- {
-		if out[i] != 0xFF {
-			out[i]++
+// appendSuccessor appends the shortest key above every key that starts with
+// key into dst and returns the resulting half-open range.
+func appendSuccessor(dst, key []byte) ([]byte, keyRange) {
+	for i := len(key) - 1; i >= 0; i-- {
+		if key[i] != 0xFF {
+			off := len(dst)
+			dst = append(dst, key[:i+1]...)
+			dst[len(dst)-1]++
 
-			return out[:i+1]
+			return dst, keyRange{lo: key, hi: dst[off:len(dst):len(dst)]}
 		}
 	}
 
-	return nil
+	return dst, keyRange{lo: key}
 }
 
 // keyBlocks appends to dst the runs of blocks, first to end, of an ordered
 // part that can hold rows in ranges, in order and apart from one another.
 func keyBlocks(dst [][2]int, p *part.Part, ranges []keyRange) [][2]int {
-	for _, r := range ranges {
+	numBlocks := p.NumBlocks()
+	firstKey, lastKey := p.KeyRange()
+	if numBlocks == 0 || firstKey == nil || len(ranges) == 0 {
+		return dst
+	}
+	// ranges is strictly ascending and non-overlapping, so skip every range
+	// ending at or before the part's first key and jump past any range already
+	// covered by the last emitted block.
+	i := sort.Search(len(ranges), func(j int) bool {
+		return len(ranges[j].hi) == 0 || bytes.Compare(ranges[j].hi, firstKey) > 0
+	})
+	for i < len(ranges) {
+		r := ranges[i]
+		if bytes.Compare(lastKey, r.lo) < 0 {
+			break
+		}
 		first, end := p.BlocksInKeyRange(r.lo, r.hi)
 		if first == end {
+			i++
+
 			continue
 		}
 		if last := len(dst) - 1; last >= 0 && first <= dst[last][1] {
 			dst[last][1] = max(dst[last][1], end)
-
-			continue
+		} else {
+			dst = append(dst, [2]int{first, end})
 		}
-		dst = append(dst, [2]int{first, end})
+		covered := dst[len(dst)-1][1]
+		if covered == numBlocks {
+			break
+		}
+		nextKey := p.FirstKey(covered)
+		rest := ranges[i+1:]
+		i += 1 + sort.Search(len(rest), func(j int) bool {
+			return len(rest[j].hi) == 0 || bytes.Compare(rest[j].hi, nextKey) > 0
+		})
 	}
 
 	return dst
@@ -569,7 +635,7 @@ func (s *Snapshot) scanParts(ctx context.Context, parts []*Handle, opts ScanOpti
 		}
 		runs := append(lists.runs[:0], [2]int{0, h.NumBlocks()})
 		if h.Ordered() && key.covers(h.SortKey()) {
-			if len(key.In) == 0 {
+			if len(key.In) == 0 && !key.InRange {
 				first, end := h.BlocksWithKeyPrefix(keyPrefix)
 				runs[0] = [2]int{first, end}
 			} else {
@@ -650,6 +716,18 @@ func (s *Snapshot) scanParts(ctx context.Context, parts []*Handle, opts ScanOpti
 				r.units = append(r.units, units[i])
 			}
 		}
+	}
+	if opts.NewestFirst && opts.Bound == nil && len(units) > 1 {
+		slices.SortFunc(units, func(a, b scanUnit) int {
+			if c := cmp.Compare(b.last, a.last); c != 0 {
+				return c
+			}
+			if c := cmp.Compare(b.part, a.part); c != 0 {
+				return c
+			}
+
+			return cmp.Compare(b.block, a.block)
+		})
 	}
 	one := func(worker int, b *part.Block, i int) bool { return r.one(worker, b, i, &units[i]) }
 	switch n := len(units); {
@@ -741,7 +819,7 @@ func (r *scanRun) admit(u *scanUnit) bool {
 	may, err := mayContainAll(p, int(u.block), r.opts.Tokens)
 	for k := 0; k < len(sets) && may && err == nil; k++ {
 		if id := r.ids[int(u.ids)+k]; id != unprobed {
-			may, err = mayContainSet(p, int(u.block), id, sets[k].Hashes)
+			may, err = mayContainSet(p, int(u.block), id, sets[k].Hashes, sets[k].Any)
 		}
 	}
 	if may && err == nil && len(r.opts.Either) > 0 {

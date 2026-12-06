@@ -1,0 +1,5 @@
+Project(_time, host, msg)
+└─ Limit(10)
+   └─ Dedup(host, level, count=2, keep_null)
+      └─ Sort(_time DESC NULLS LAST)
+         └─ Scan(logs)

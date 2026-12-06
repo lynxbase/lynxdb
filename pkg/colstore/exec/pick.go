@@ -18,6 +18,13 @@ type placed struct {
 	row int32
 }
 
+// heldField records a block column that at least one picked row holds and
+// its assigned output field id.
+type heldField struct {
+	ref   int32
+	field int32
+}
+
 // resolver is what one goroutine keeps while it reads located rows.
 type resolver struct {
 	b   part.Block
@@ -29,10 +36,11 @@ type resolver struct {
 	// cells and spans are what the resolver read of whole rows.
 	cells []cell
 	spans []fieldSpan
-	// rows holds the rows of the picks of one block, and wants its fields
-	// for Block.Ahead.
+	// rows holds the rows of the picks of one block, wants its fields for
+	// Block.Ahead, and held the fields present in the picked rows.
 	rows  []uint32
 	wants []part.Want
+	held  []heldField
 }
 
 func (r *resolver) resetBytes() {
@@ -145,7 +153,7 @@ func resolve(snap *colstore.Snapshot, q *query, located []*sexpr, cols []colVec,
 	if located == nil || n == 0 {
 		return nil
 	}
-	if q.byTime < 0 && n <= largePageRows && workers >= 12 && len(located) > 1 {
+	if (q.byTime < 0 || q.rowTop != nil) && n <= largePageRows && workers >= 12 && len(located) > 1 {
 		var fields []int
 		for i, e := range located {
 			if e != nil {
@@ -178,7 +186,7 @@ func resolveColumns(snap *colstore.Snapshot, q *query, located []*sexpr, cols []
 	defer resolvePool.Put(s)
 	workers = max(workers, 1)
 	var shared [pageDecoders]*resolver
-	pooled := q.agg == nil && (n > largePageRows || q.byTime < 0)
+	pooled := q.agg == nil && (n > largePageRows || q.byTime < 0 || q.rowTop != nil)
 	if pooled {
 		workers = min(workers, len(shared))
 		defer func() {
@@ -301,9 +309,15 @@ func reads(e *Expr, names []string, located []*sexpr) bool {
 
 // finish turns what the sinks hold into the columns of the result.
 func (x *execution) finish(snap *colstore.Snapshot, sinks []*sink) ([]Column, int, error) {
+	if x.dedup != nil {
+		return x.finishDedup(snap)
+	}
 	q := x.q
 	if !q.early {
-		out, n := gather(q, sinks)
+		out, n, err := gather(x.ctx, q, sinks, x.budget, x.op)
+		if err != nil {
+			return nil, 0, err
+		}
 		if x.pageRows > 0 && n > x.pageRows {
 			n, x.hasMore = x.pageRows, true
 			for i := range out {
@@ -319,15 +333,25 @@ func (x *execution) finish(snap *colstore.Snapshot, sinks []*sink) ([]Column, in
 	// The sinks hold every group as the aggregate left it: the located
 	// values are read first, and what the plan does above the aggregate
 	// runs over all groups at once.
+	rawAcct := mem.NewAccount(x.budget, x.op)
+	defer rawAcct.ReleaseAll()
 	raw := make([]colVec, len(q.agg.names))
 	if len(sinks) == 1 {
 		raw = sinks[0].cols
 	} else {
+		if need := estimateMergedBytes(len(raw), sinks); need > 0 {
+			if err := rawAcct.ReserveNow(need); err != nil {
+				return nil, 0, err
+			}
+		}
 		reserveAll(raw, sinks)
 		for _, s := range sinks {
 			for c := range raw {
 				raw[c].appendAll(&s.cols[c])
 			}
+		}
+		if err := rawAcct.SetNow(colVecsHeld(raw)); err != nil {
+			return nil, 0, err
 		}
 	}
 	n := raw[0].len()
@@ -346,10 +370,18 @@ func (x *execution) finish(snap *colstore.Snapshot, sinks []*sink) ([]Column, in
 	}
 	var last sink
 	last.initFinal(q)
+	last.initBudget(x.budget, x.op)
+	defer last.acct.ReleaseAll()
 	if n > 0 {
-		last.add(out)
+		if err := last.add(out); err != nil {
+			return nil, 0, err
+		}
 	}
-	out, n = gather(q, []*sink{&last})
+	var err error
+	out, n, err = gather(x.ctx, q, []*sink{&last}, x.budget, x.op)
+	if err != nil {
+		return nil, 0, err
+	}
 
 	return x.shown(snap, out, n)
 }

@@ -143,7 +143,7 @@ only needs LynxDB's address:
 | [Filebeat](./ingest-data/filebeat.md) | Elasticsearch bulk | `http://lynxdb:3100` |
 | [Fluent Bit](./ingest-data/fluent-bit.md) | Elasticsearch bulk | `http://lynxdb:3100` |
 | [Vector](./ingest-data/vector.md) | Elasticsearch bulk | `http://lynxdb:3100` |
-| [OpenTelemetry Collector](./ingest-data/opentelemetry.md) | OTLP/HTTP, OTLP/gRPC | `http://lynxdb:4318`; gRPC on the address set with `--otlp-grpc-listen` |
+| [OpenTelemetry Collector](./ingest-data/opentelemetry.md) | OTLP/HTTP, OTLP/gRPC | Address set with `--otlp-http-listen` or `--otlp-grpc-listen` |
 | [Splunk HEC senders](./ingest-data/splunk-hec.md) | HTTP Event Collector | `http://lynxdb:3100/services/collector/event` |
 
 With authentication on, each shipper needs a key with the `ingest` scope;
@@ -178,10 +178,10 @@ of indexes; `lynxdb indexes` lists the names. `POST /_bulk`,
 
 ### OpenTelemetry (OTLP)
 
-The OTLP/HTTP receiver listens on `localhost:4318` by default;
-`--otlp-http-listen 0.0.0.0:4318` takes OTLP from other hosts. OTLP/gRPC is
-off until `--otlp-grpc-listen` (or `ingest.otlp.grpc_listen`) sets an
-address.
+Both OTLP receivers are off by default. Start the server with
+`--otlp-http-listen` (or `ingest.otlp.http_listen`, for example `0.0.0.0:4318`)
+for OTLP/HTTP, or `--otlp-grpc-listen` (or `ingest.otlp.grpc_listen`) for
+OTLP/gRPC.
 
 ```yaml
 # otel-collector-config.yaml

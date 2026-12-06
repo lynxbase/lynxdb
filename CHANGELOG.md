@@ -2,6 +2,20 @@
 
 Every release of LynxDB, newest first. A version reads year.month.patch.build.
 
+## 26.12.2.9 (2026-12-05)
+
+### Backward Incompatible Change
+
+- Stop reading paths and URLs in search terms as comments (#276) ([86abd6c](https://github.com/lynxbase/lynxdb/commit/86abd6c17125931d5e847b75c31775bc497e6497))
+
+### Bug Fix
+
+- Replace only the first match in rex sed mode without g (#255) ([85096b6](https://github.com/lynxbase/lynxdb/commit/85096b6f176c9358a9747faf43ab61a3cc390826))
+- Keep dollar signs and escaped delimiters in replacements (#257) ([24819c2](https://github.com/lynxbase/lynxdb/commit/24819c2842b3c20c9a67d8873e01266b108e2f74))
+- Keep different scalar functions apart in stats arguments (#267) ([2bc415a](https://github.com/lynxbase/lynxdb/commit/2bc415a6b1d0e675aaa6ed2666f9eb12122cddf0))
+- Address result string offsets past 4 GiB (#258) ([c117dc5](https://github.com/lynxbase/lynxdb/commit/c117dc571716b0835ea8c472812211f01dd9e43e))
+- Check shredded member columns for nested object presence (#277) ([e394d3a](https://github.com/lynxbase/lynxdb/commit/e394d3ab395c9349a2d738b6d3d7fcd45acdf3be))
+
 ## 26.12.1.106 (2026-12-04)
 
 ### Backward Incompatible Change

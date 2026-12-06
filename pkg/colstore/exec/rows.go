@@ -9,12 +9,14 @@ import (
 // rowScratch is the memory a worker keeps between queries for plans that
 // return rows.
 type rowScratch struct {
-	batch []colVec
-	cols  [kindSlots + 1]*vec.Column
+	batch   []colVec
+	topIdx  []uint32
+	topMask []uint8
+	cols    [kindSlots + 1]*vec.Column
 }
 
 func (s *rowScratch) held() int {
-	n := 0
+	n := 4*used(s.topIdx) + used(s.topMask)
 	for i := range s.batch {
 		n += s.batch[i].held()
 	}
@@ -27,9 +29,18 @@ func (s *rowScratch) held() int {
 func (w *worker) project(n int, idx []uint32) error {
 	s := &w.row
 	s.batch = fit(s.batch, len(w.q.rowExprs))
+	placeCol := -1
 	for i, e := range w.q.rowExprs {
+		if e.op == opPlace && placeCol >= 0 {
+			copy(s.batch[i].bulkInts(n), s.batch[placeCol].ints[:n])
+
+			continue
+		}
 		if err := w.gather(e, n, idx, &s.batch[i]); err != nil {
 			return err
+		}
+		if e.op == opPlace {
+			placeCol = i
 		}
 	}
 	if w.x.emit != nil {
@@ -45,9 +56,14 @@ func (w *worker) project(n int, idx []uint32) error {
 			}
 		}
 	}
-	w.sink.add(s.batch)
-
-	return nil
+	publishRowTop := w.x.rowTop != nil
+	if publishRowTop && w.leadNonConstString() {
+		if w.x.rowTop.snap.Load() == nil {
+			w.x.rowTop.unbounded.Store(true)
+		}
+		publishRowTop = false
+	}
+	return w.sink.addBatch(s.batch, publishRowTop)
 }
 
 // gather stores the value of e for each selected row in dst.

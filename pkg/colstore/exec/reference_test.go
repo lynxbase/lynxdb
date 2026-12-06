@@ -188,6 +188,19 @@ func refApply(e *exec.Expr, args []exec.Value) exec.Value {
 		_, found := e.Set[string(args[0].Bytes)]
 
 		return refBool(found)
+	case exec.OpInNum:
+		switch args[0].Kind {
+		case vec.KindInt:
+			return refBool(e.Nums.HasInt(args[0].Int))
+		case vec.KindFloat:
+			if args[0].Float != args[0].Float {
+				return exec.Value{Kind: vec.KindNull}
+			}
+
+			return refBool(e.Nums.HasFloat(args[0].Float))
+		}
+
+		return exec.Value{Kind: vec.KindNull}
 	}
 	null := exec.Value{}
 	isString := func(v exec.Value) bool { return v.Kind == vec.KindString }
@@ -634,7 +647,8 @@ type refGroup struct {
 
 type refAgg struct {
 	rows, values, ints, floats int64
-	sumInt, minInt, maxInt     int64
+	sumInt                     vec.Int128
+	minInt, maxInt             int64
 	sumFloat, minFloat, maxFlt float64
 	distinct                   map[string]struct{}
 	numbers                    []float64
@@ -831,6 +845,13 @@ func refRun(rows []refRow, plan exec.Node) ([][]exec.Value, []string) {
 	if srt == nil {
 		return rest(out, names)
 	}
+	var rowOrder []int
+	if prj != nil && agg == nil {
+		rowOrder = make([]int, len(kept))
+		for i := range rowOrder {
+			rowOrder[i] = i
+		}
+	}
 	if len(srt.By) > 0 {
 		cols := make([]int, len(srt.By))
 		for i, o := range srt.By {
@@ -840,15 +861,64 @@ func refRun(rows []refRow, plan exec.Node) ([][]exec.Value, []string) {
 				}
 			}
 		}
-		sort.SliceStable(out, func(i, j int) bool {
+		perm := make([]int, len(out))
+		for i := range perm {
+			perm[i] = i
+		}
+		sort.SliceStable(perm, func(i, j int) bool {
+			a, b := perm[i], perm[j]
 			for k, o := range srt.By {
-				if c := refOrder(out[i][cols[k]], out[j][cols[k]], o); c != 0 {
+				if c := refOrder(out[a][cols[k]], out[b][cols[k]], o); c != 0 {
 					return c < 0
 				}
 			}
 
 			return false
 		})
+		sortedOut := make([][]exec.Value, len(out))
+		for i, p := range perm {
+			sortedOut[i] = out[p]
+		}
+		out = sortedOut
+		if rowOrder != nil {
+			sortedOrder := make([]int, len(rowOrder))
+			for i, p := range perm {
+				sortedOrder[i] = rowOrder[p]
+			}
+			rowOrder = sortedOrder
+		}
+	}
+	if srt.Dedup != nil {
+		seen := map[string]int{}
+		var keyBuf []byte
+		deduped := out[:0]
+		for i, row := range out {
+			src := kept[rowOrder[i]]
+			keyBuf = keyBuf[:0]
+			nullKey := false
+			for _, k := range srt.Dedup.Keys {
+				v := refValue(k, src)
+				if v.IsNull() {
+					nullKey = true
+
+					break
+				}
+				keyBuf = exec.AppendKey(keyBuf, v)
+			}
+			if nullKey {
+				if srt.Dedup.KeepNull {
+					deduped = append(deduped, row)
+				}
+
+				continue
+			}
+			ks := string(keyBuf)
+			if seen[ks] < srt.Dedup.Count {
+				seen[ks]++
+				deduped = append(deduped, row)
+			}
+		}
+		out = deduped
 	}
 	if srt.Limit > 0 && len(out) > srt.Limit {
 		out = out[:srt.Limit]
@@ -861,28 +931,36 @@ func refRun(rows []refRow, plan exec.Node) ([][]exec.Value, []string) {
 // over rows.
 func refTotals(e *exec.Expr, rows [][]exec.Value, names []string) *exec.Expr {
 	if e.Op == exec.OpTotal {
-		sum, floats, any := 0.0, false, false
-		whole := int64(0)
+		var whole vec.Int128
+		fsum, floats, any := 0.0, false, false
 		for _, row := range rows {
 			for c, name := range names {
 				if name != e.Args[0].Path {
 					continue
 				}
-				if x, ok := refNumber(row[c]); ok {
-					sum, any = sum+x, true
-					whole += row[c].Int
-					floats = floats || row[c].Kind == vec.KindFloat
+				switch row[c].Kind {
+				case vec.KindInt:
+					whole.AddInt64(row[c].Int)
+					any = true
+				case vec.KindFloat:
+					fsum, floats, any = fsum+row[c].Float, true, true
+				default:
+					if x, ok := refNumber(row[c]); ok {
+						fsum, floats, any = fsum+x, true, true
+					}
 				}
 			}
 		}
 		switch {
 		case !any:
 			return &exec.Expr{Op: exec.OpLiteral}
-		case floats:
-			return exec.Float(sum)
+		case !floats:
+			if v, ok := whole.Int64(); ok {
+				return exec.Int(v)
+			}
 		}
 
-		return exec.Int(whole)
+		return exec.Float(whole.Float64() + fsum)
 	}
 	if len(e.Args) == 0 {
 		return e
@@ -926,7 +1004,7 @@ func refHaving(e *exec.Expr, row refRow) bool {
 		}
 
 		return held >= e.Value.Int
-	case exec.OpFunc:
+	case exec.OpFunc, exec.OpIsNull, exec.OpIsMissing:
 		v := refPost(e, row)
 
 		return v.Kind == vec.KindBool && v.Bool
@@ -1114,7 +1192,7 @@ func refAggregate(rows []refRow, agg *exec.Aggregate) ([][]exec.Value, []string)
 			case vec.KindInt:
 				st.numbers = append(st.numbers, float64(v.Int))
 				st.ints++
-				st.sumInt += v.Int
+				st.sumInt.AddInt64(v.Int)
 				st.minInt, st.maxInt = min(st.minInt, v.Int), max(st.maxInt, v.Int)
 			case vec.KindFloat:
 				st.numbers = append(st.numbers, v.Float)
@@ -1127,7 +1205,7 @@ func refAggregate(rows []refRow, agg *exec.Aggregate) ([][]exec.Value, []string)
 				if n, ok := refNumeric(v); ok && n.Kind == vec.KindInt {
 					st.numbers = append(st.numbers, float64(n.Int))
 					st.ints++
-					st.sumInt += n.Int
+					st.sumInt.AddInt64(n.Int)
 					st.minInt, st.maxInt = min(st.minInt, n.Int), max(st.maxInt, n.Int)
 
 					break
@@ -1253,7 +1331,7 @@ func refFinish(a exec.Agg, st *refAgg, float bool) exec.Value {
 	}
 	switch a.Func {
 	case exec.Avg:
-		return floatValue((float64(st.sumInt) + st.sumFloat) / float64(n))
+		return floatValue((st.sumInt.Float64() + st.sumFloat) / float64(n))
 	case exec.Var, exec.Stdev, exec.VarPop, exec.StdevPop:
 		div := n
 		if a.Func == exec.Var || a.Func == exec.Stdev {
@@ -1277,10 +1355,12 @@ func refFinish(a exec.Agg, st *refAgg, float bool) exec.Value {
 		return floatValue(math.Sqrt(spread / float64(div)))
 	case exec.Sum:
 		if !float {
-			return intValue(st.sumInt)
+			if v, ok := st.sumInt.Int64(); ok {
+				return intValue(v)
+			}
 		}
 
-		return floatValue(float64(st.sumInt) + st.sumFloat)
+		return floatValue(st.sumInt.Float64() + st.sumFloat)
 	case exec.Min:
 		switch {
 		case !float:

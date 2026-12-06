@@ -228,7 +228,7 @@ A body over its limit is refused with `413`, and the message names the setting t
 {"error":{"reason":"compressed body exceeds limit 1024 set by ingest.max_body_size","type":"request_body_too_large"},"status":413}
 ```
 
-`POST /api/v1/ingest` and `/api/v1/ingest/raw` are bounded by `ingest.max_body_size`, compressed or not. The other routes (Elasticsearch bulk, Splunk HEC, OTLP on the API port) are bounded by `ingest.limits.max_compressed_body_bytes` and `ingest.limits.max_decompressed_body_bytes`. A raw body sent without a length that runs past the limit part-way keeps the lines already stored and answers with `"truncated": true`. Send smaller batches, or raise the setting and restart.
+`POST /api/v1/ingest` and `/api/v1/ingest/raw` are bounded by `ingest.max_body_size`, compressed or not. The other routes (Elasticsearch bulk, Splunk HEC, OTLP) are bounded by `ingest.limits.max_compressed_body_bytes` and `ingest.limits.max_decompressed_body_bytes`. A raw body sent without a length that runs past the limit part-way keeps the lines already stored and answers with `"truncated": true`. Send smaller batches, or raise the setting and restart.
 
 ## Storage Issues
 

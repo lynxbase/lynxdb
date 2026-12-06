@@ -51,7 +51,6 @@ echo "=== Start server (profile-runtime) ==="
 GODEBUG=gctrace=1 LYNXDB_RETENTION=0s ./lynxdb server \
     --addr "$ADDR" \
     --data-dir "$OUTDIR/data" \
-    --otlp-http-listen "" \
     --log-level info \
     --profile-runtime \
     >"$OUTDIR/server-stdout.log" \

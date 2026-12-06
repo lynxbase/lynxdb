@@ -7,8 +7,10 @@
 package irplan
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"math"
 	"regexp"
 	"slices"
 	"strings"
@@ -19,6 +21,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
 	"github.com/lynxbase/lynxdb/pkg/colstore/tokenfilter"
 	"github.com/lynxbase/lynxdb/pkg/ir"
+	"github.com/lynxbase/lynxdb/pkg/mem"
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
 
@@ -31,6 +34,11 @@ type Options struct {
 	// Now is the time that relative times count from; the zero time means
 	// the time of the call.
 	Now time.Time
+	// Ctx is checked while building large literal sets.
+	Ctx context.Context
+	// Account receives charges for sets held by the compiled plan (such as
+	// literal IN maps); the caller releases it when the query ends.
+	Account *mem.Account
 }
 
 func unsupported(format string, args ...any) error {
@@ -39,7 +47,13 @@ func unsupported(format string, args ...any) error {
 
 // newTranslator returns a translator of the operators of one plan.
 func newTranslator(opts Options) *translator {
-	t := &translator{now: opts.Now, env: map[string]*exec.Expr{}, params: map[*ir.LambdaParam]string{}}
+	t := &translator{
+		now:    opts.Now,
+		ctx:    opts.Ctx,
+		acct:   opts.Account,
+		env:    map[string]*exec.Expr{},
+		params: map[*ir.LambdaParam]string{},
+	}
 	if t.now.IsZero() {
 		t.now = time.Now()
 	}
@@ -64,7 +78,7 @@ func Cond(e ir.Expr, opts Options) (*exec.Expr, error) {
 	t := newTranslator(opts)
 	t.rows = true
 
-	return t.pred(e, false)
+	return t.pred(e, false, false)
 }
 
 // Plan returns the executor's plan for p.
@@ -103,7 +117,7 @@ func Rows(scan *ir.Scan, opts Options) (exec.Node, error) {
 		return nil, err
 	}
 	for _, hint := range scan.Prune {
-		if p, err := t.pred(hint, false); err == nil {
+		if p, err := t.pred(hint, false, true); err == nil {
 			t.filter = append(t.filter, p)
 		}
 	}
@@ -127,7 +141,9 @@ func Rows(scan *ir.Scan, opts Options) (exec.Node, error) {
 // translator builds a plan from the operators of a query from its scan
 // upwards.
 type translator struct {
-	now time.Time
+	now  time.Time
+	ctx  context.Context
+	acct *mem.Account
 	// rows is set for an expression computed one row at a time, in the
 	// order the rows come, which a function that gives another value each
 	// time it is called needs.
@@ -149,10 +165,11 @@ type translator struct {
 	gone     []string
 	// unseen holds the columns that order the rows and that an operator
 	// above the sort left out of the output.
-	unseen []exec.Named
-	agg    *exec.Aggregate
-	having []*exec.Expr
-	sort   *exec.Sort
+	unseen    []exec.Named
+	agg       *exec.Aggregate
+	aggGroups []ir.NamedExpr
+	having    []*exec.Expr
+	sort      *exec.Sort
 	// dedup holds the keys whose every combination keeps its first row.
 	dedup []exec.Named
 	// totals is set once a column stands for a total over the groups, which
@@ -177,7 +194,7 @@ func (t *translator) node(n ir.Node) error {
 		if t.dedup != nil || t.totals {
 			return unsupported("a filter above the first rows of keys or above a total of the groups")
 		}
-		p, err := t.pred(n.Cond, false)
+		p, err := t.pred(n.Cond, false, t.agg == nil)
 		if err != nil {
 			return err
 		}
@@ -204,10 +221,12 @@ func (t *translator) node(n ir.Node) error {
 		return t.rename(n)
 	case *ir.Aggregate:
 		return t.aggregate(n)
+	case *ir.ChartSeries:
+		return t.chartSeries(n)
 	case *ir.Window:
 		return t.total(n)
 	case *ir.Dedup:
-		if n.Count != 1 || n.Consecutive || n.KeepNull || t.agg != nil || t.dedup != nil {
+		if n.Count != 1 || n.Consecutive || n.Nulls != ir.DedupDropNulls || t.agg != nil || t.dedup != nil {
 			return unsupported("%s", n.Label())
 		}
 		for _, k := range n.Keys {
@@ -215,7 +234,7 @@ func (t *translator) node(n ir.Node) error {
 			if err != nil {
 				return err
 			}
-			t.filter = append(t.filter, present(e))
+			t.addPresent(e)
 			t.dedup = append(t.dedup, exec.Named{Name: fmt.Sprintf("\x00key%d", len(t.dedup)), Expr: e})
 		}
 	case *ir.Sort:
@@ -266,14 +285,35 @@ func (t *translator) aboveSort(n ir.Node) error {
 	case *ir.Limit:
 		return t.limit(n)
 	case *ir.Filter:
-		if t.sort.Limit != 0 || t.agg != nil || t.dedup != nil {
+		if t.sort.Limit != 0 || t.sort.Dedup != nil || t.agg != nil || t.dedup != nil {
 			return refused
 		}
-		p, err := t.pred(n.Cond, false)
+		p, err := t.pred(n.Cond, false, true)
 		if err != nil {
 			return err
 		}
 		t.filter = append(t.filter, p)
+		return nil
+	case *ir.Dedup:
+		if n.Count < 1 || n.Consecutive || n.Nulls == ir.DedupNullGroups || len(n.Keys) == 0 || t.sort.Limit != 0 || t.sort.Dedup != nil || t.agg != nil || t.dedup != nil || len(t.sort.By) != 1 {
+			return refused
+		}
+		by, err := t.ordering(t.sort.By[0].Column)
+		if err != nil || by.Op != exec.OpColumn || by.Path != part.TimePath || by.Kind != vec.KindInt {
+			return refused
+		}
+		keepNull := n.Nulls == ir.DedupKeepNulls
+		keys := make([]*exec.Expr, len(n.Keys))
+		for i, k := range n.Keys {
+			keys[i], err = t.expr(k)
+			if err != nil {
+				return err
+			}
+			if !keepNull {
+				t.addPresent(keys[i])
+			}
+		}
+		t.sort.Dedup = &exec.Dedup{Keys: keys, Count: int(min(n.Count, math.MaxInt)), KeepNull: keepNull}
 		return nil
 	case *ir.Extract:
 		for _, c := range n.Outputs {
@@ -333,6 +373,18 @@ func (t *translator) aboveSort(n ir.Node) error {
 	return refused
 }
 
+// ordering returns the expression that orders by name, whether name is still
+// among the output columns or was hidden by a projection above the sort.
+func (t *translator) ordering(name string) (*exec.Expr, error) {
+	for _, c := range t.unseen {
+		if c.Name == name {
+			return c.Expr, nil
+		}
+	}
+
+	return t.shown(name)
+}
+
 // shown returns what the output column name holds; it is an error for a
 // name that the named columns do not have.
 func (t *translator) shown(name string) (*exec.Expr, error) {
@@ -374,6 +426,19 @@ func (t *translator) total(n *ir.Window) error {
 	return nil
 }
 
+// addPresent appends a filter requiring e to be non-null and present, omitting
+// tautological non-null literals and collapsing null literals to false.
+func (t *translator) addPresent(e *exec.Expr) {
+	if e.Op == exec.OpLiteral {
+		if e.Value.IsNull() {
+			t.filter = append(t.filter, exec.Bool(false))
+		}
+
+		return
+	}
+	t.filter = append(t.filter, present(e))
+}
+
 // present is true for the rows in which e has a value that is not null.
 func present(e *exec.Expr) *exec.Expr {
 	return exec.Not(exec.Or(exec.IsNull(e), exec.IsMissing(e)))
@@ -381,12 +446,23 @@ func present(e *exec.Expr) *exec.Expr {
 
 func (t *translator) order(keys []ir.SortKey, limit int64) error {
 	t.sort = &exec.Sort{Limit: int(limit)}
-	for _, k := range keys {
-		ref, ok := k.Expr.(*ir.FieldRef)
-		if !ok {
+	for i, k := range keys {
+		if ref, ok := k.Expr.(*ir.FieldRef); ok {
+			t.sort.By = append(t.sort.By, exec.Order{Column: ref.Name, Desc: k.Desc, NullsFirst: k.NullsFirst})
+
+			continue
+		}
+		cast, ok := k.Expr.(*ir.Cast)
+		if !ok || !cast.To.IsNumeric() {
 			return unsupported("a sort by %s; compute it as a column first", k.Expr)
 		}
-		t.sort.By = append(t.sort.By, exec.Order{Column: ref.Name, Desc: k.Desc, NullsFirst: k.NullsFirst})
+		e, err := t.expr(cast)
+		if err != nil {
+			return err
+		}
+		name := fmt.Sprintf("\x00sort%d", i)
+		t.unseen = append(t.unseen, exec.Named{Name: name, Expr: e})
+		t.sort.By = append(t.sort.By, exec.Order{Column: name, Desc: k.Desc, NullsFirst: k.NullsFirst})
 	}
 
 	return nil
@@ -598,7 +674,7 @@ func (t *translator) aggregate(n *ir.Aggregate) error {
 			return err
 		}
 		if n.DropNullGroups {
-			t.filter = append(t.filter, present(e))
+			t.addPresent(e)
 		}
 		agg.Keys = append(agg.Keys, exec.Named{Name: g.Name, Expr: e})
 		add(g.Name)
@@ -611,7 +687,55 @@ func (t *translator) aggregate(n *ir.Aggregate) error {
 		agg.Aggs = append(agg.Aggs, out)
 		add(out.Name)
 	}
-	t.agg, t.env, t.cols, t.named = agg, env, cols, true
+	t.agg, t.aggGroups, t.env, t.cols, t.named = agg, n.Groups, env, cols, true
+
+	return nil
+}
+
+func (t *translator) chartSeries(n *ir.ChartSeries) error {
+	if _, ok := n.Input.(*ir.Aggregate); !ok || t.agg == nil || t.agg.Chart != nil || len(t.having) != 0 || t.totals {
+		return unsupported("%s requires an aggregate directly beneath it", n.Label())
+	}
+	if n.Limit < 0 || n.Limit > math.MaxInt {
+		return unsupported("%s limit %d out of range", n.Label(), n.Limit)
+	}
+	seriesKey := -1
+	for i, k := range t.agg.Keys {
+		if k.Name == n.Series {
+			seriesKey = i
+
+			break
+		}
+	}
+	if seriesKey < 0 {
+		return unsupported("%s unknown series key %s", n.Label(), n.Series)
+	}
+	valueAgg := -1
+	for i, a := range t.agg.Aggs {
+		if a.Name == n.Value {
+			valueAgg = i
+
+			break
+		}
+	}
+	if valueAgg < 0 {
+		return unsupported("%s unknown value aggregate %s", n.Label(), n.Value)
+	}
+	format, err := irfunc.Cast(&ir.Cast{X: t.aggGroups[seriesKey].Expr, To: ir.String})
+	if err != nil {
+		return err
+	}
+	t.agg.Chart = &exec.ChartSeries{
+		SeriesKey: seriesKey,
+		ValueAgg:  valueAgg,
+		Limit:     int(n.Limit),
+		Bottom:    n.Bottom,
+		UseOther:  n.UseOther,
+		UseNull:   n.UseNull,
+		NullStr:   n.NullStr,
+		OtherStr:  n.OtherStr,
+		Format:    format,
+	}
 
 	return nil
 }
@@ -757,6 +881,9 @@ func (t *translator) plan() (exec.Node, error) {
 		node = &exec.Project{Input: scan, Exprs: cols, Rest: len(objects) > 0, Under: objects}
 	}
 	if t.sort != nil {
+		if t.sort.Dedup != nil && t.sort.Limit <= 0 {
+			return nil, unsupported("%s above a sort without a limit", "Dedup")
+		}
 		for _, by := range t.sort.By {
 			if !slices.ContainsFunc(cols, func(c exec.Named) bool { return c.Name == by.Column }) {
 				return nil, unsupported("a sort by %s, which is not among the columns", by.Column)
@@ -923,7 +1050,7 @@ func (t *translator) operations(e ir.Expr) (*exec.Expr, error) {
 
 		return exec.Col(path, exec.KindAny), nil
 	case *ir.Index:
-		return t.native(irfunc.Index(e), "[]", []ir.Expr{e.X, e.Key})
+		return t.native(irfunc.Index(e), "[]", []ir.Expr{e.X, e.Key}, true)
 	case *ir.RelativeTime:
 		return exec.Int(e.Bound.Resolve(t.now).UnixNano()), nil
 	case *ir.Unary:
@@ -993,9 +1120,9 @@ func (t *translator) operations(e ir.Expr) (*exec.Expr, error) {
 			return nil, unsupported("a cast to %s", e.To)
 		}
 
-		return t.native(newFunc, "cast to "+e.To.String(), []ir.Expr{e.X})
-	case *ir.InList, *ir.Search:
-		return t.pred(e, false)
+		return t.native(newFunc, "cast to "+e.To.String(), []ir.Expr{e.X}, true)
+	case *ir.InList, *ir.InSet, *ir.Search:
+		return t.pred(e, false, false)
 	case *ir.Call:
 		return t.call(e)
 	}
@@ -1041,14 +1168,14 @@ func (t *translator) call(c *ir.Call) (*exec.Expr, error) {
 		name = ""
 	}
 
-	return t.native(newFunc, name, c.Args)
+	return t.native(newFunc, name, c.Args, irfunc.Strict(c))
 }
 
 // native translates the arguments of a native function. The function is
 // known by its name and the IR types of its arguments, which it may
 // specialize on, and an empty name leaves it unknown, as for a function
 // that gives another value each time.
-func (t *translator) native(newFunc func() exec.Func, name string, in []ir.Expr) (*exec.Expr, error) {
+func (t *translator) native(newFunc func() exec.Func, name string, in []ir.Expr, strict bool) (*exec.Expr, error) {
 	args := make([]*exec.Expr, 0, max(len(in), 1))
 	for _, a := range in {
 		e, err := t.expr(a)
@@ -1062,6 +1189,7 @@ func (t *translator) native(newFunc func() exec.Func, name string, in []ir.Expr)
 		args = append(args, exec.Bool(true))
 	}
 	call := exec.Call(newFunc, args...)
+	call.Strict = strict && len(in) > 0
 	if name != "" {
 		types := make([]string, len(in))
 		for i, a := range in {
@@ -1218,14 +1346,16 @@ func pattern(c *ir.Call) (tokenfilter.Pattern, error) {
 
 		return p, nil
 	}
-	// like: any case unless its third argument is true.
-	exact := false
+	// like: case-sensitive unless its third argument is false.
+	exact := true
 	if len(c.Args) == 3 {
 		lit, isLit := c.Args[2].(*ir.Literal)
 		if !isLit {
 			return tokenfilter.Pattern{}, refused
 		}
-		exact, _ = lit.V.(bool)
+		if b, ok := lit.V.(bool); ok {
+			exact = b
+		}
 	}
 	if inner, ok := likeSubstring(term); ok {
 		p := tokenfilter.Substring(inner)
@@ -1372,7 +1502,7 @@ func (t *translator) search(s *ir.Search) (*exec.Expr, error) {
 // that is not a constant, or more conditions than the filter takes. The
 // count is false where too many of the conditions are false for the rest
 // to make it up, which not asks for.
-func (t *translator) atLeast(c *ir.Call, not bool) (*exec.Expr, error) {
+func (t *translator) atLeast(c *ir.Call, not, twoValued bool) (*exec.Expr, error) {
 	if len(c.Args) < 2 || len(c.Args)-1 > exec.MaxAtLeast {
 		return nil, nil
 	}
@@ -1386,7 +1516,7 @@ func (t *translator) atLeast(c *ir.Call, not bool) (*exec.Expr, error) {
 	}
 	args := make([]*exec.Expr, 0, len(c.Args)-1)
 	for _, a := range c.Args[1:] {
-		p, err := t.pred(a, not)
+		p, err := t.pred(a, not, twoValued)
 		if err != nil {
 			return nil, err
 		}
@@ -1452,20 +1582,23 @@ func join(op exec.Op, a, b *exec.Expr) *exec.Expr {
 }
 
 // pred translates a condition; not asks for the rows where it is false.
-func (t *translator) pred(e ir.Expr, not bool) (*exec.Expr, error) {
+// twoValued is set in a scan filter context where null and false both reject a
+// row, allowing string IN filters to split onto OpIn/OpInSet plus numeric side
+// checks.
+func (t *translator) pred(e ir.Expr, not, twoValued bool) (*exec.Expr, error) {
 	switch e := e.(type) {
 	case *ir.Unary:
 		if e.Op == ir.OpNot {
-			return t.pred(e.X, !not)
+			return t.pred(e.X, !not, twoValued)
 		}
 	case *ir.Binary:
 		switch e.Op {
 		case ir.OpAnd, ir.OpOr:
-			a, err := t.pred(e.L, not)
+			a, err := t.pred(e.L, not, twoValued)
 			if err != nil {
 				return nil, err
 			}
-			b, err := t.pred(e.R, not)
+			b, err := t.pred(e.R, not, twoValued)
 			if err != nil {
 				return nil, err
 			}
@@ -1483,7 +1616,7 @@ func (t *translator) pred(e ir.Expr, not bool) (*exec.Expr, error) {
 			return nil, unsupported("%s", e)
 		}
 		negated := e.Not != not
-		if in, err := t.inList(e.X, e.List, negated); err != nil || in != nil {
+		if in, err := t.inList(e.X, e.List, negated, twoValued); err != nil || in != nil {
 			return in, err
 		}
 		any := make([]*exec.Expr, 0, len(e.List))
@@ -1503,6 +1636,8 @@ func (t *translator) pred(e ir.Expr, not bool) (*exec.Expr, error) {
 		}
 
 		return exec.Or(any...), nil
+	case *ir.InSet:
+		return t.inSet(e.X, e.Set, e.Not != not, twoValued)
 	case *ir.Search:
 		p, err := t.search(e)
 		if err != nil || !not {
@@ -1521,16 +1656,19 @@ func (t *translator) pred(e ir.Expr, not bool) (*exec.Expr, error) {
 	case *ir.Call:
 		switch e.Func.Name {
 		case "is_null":
-			if len(e.Args) == 1 && not {
+			if len(e.Args) == 1 {
 				a, err := t.expr(e.Args[0])
 				if err != nil {
 					return nil, err
 				}
+				if not {
+					return present(a), nil
+				}
 
-				return present(a), nil
+				return exec.Not(present(a)), nil
 			}
 		case "at_least":
-			if p, err := t.atLeast(e, not); p != nil || err != nil {
+			if p, err := t.atLeast(e, not, twoValued); p != nil || err != nil {
 				return p, err
 			}
 		case "number_equals":
@@ -1542,7 +1680,7 @@ func (t *translator) pred(e ir.Expr, not bool) (*exec.Expr, error) {
 		// is true, or the rest of them.
 		if e.Func.Name == "coalesce" && len(e.Args) == 2 {
 			if lit, ok := e.Args[1].(*ir.Literal); ok && lit.V == false {
-				p, err := t.pred(e.Args[0], false)
+				p, err := t.pred(e.Args[0], false, twoValued)
 				if err != nil || !not {
 					return p, err
 				}

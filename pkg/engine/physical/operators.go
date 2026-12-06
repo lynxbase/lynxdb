@@ -122,6 +122,112 @@ func (b *builder) aggregate(x *ir.Aggregate) (pipeline.Iterator, error) {
 	return it, nil
 }
 
+func (b *builder) chartSeries(x *ir.ChartSeries) (pipeline.Iterator, error) {
+	agg, ok := x.Input.(*ir.Aggregate)
+	if !ok {
+		return nil, unsupported("ChartSeries input must be Aggregate, got %s", x.Input.Label())
+	}
+	child, err := b.input(agg)
+	if err != nil {
+		return nil, err
+	}
+	var temps []ir.Assign
+	var rowKeys []string
+	var rowKinds []ir.Kind
+	var renames []ir.Rename
+	var nullChecks []ir.Expr
+	var seriesRef *ir.FieldRef
+	for _, g := range agg.Groups {
+		if g.Name == x.Series {
+			if fr, isRef := g.Expr.(*ir.FieldRef); isRef {
+				seriesRef = fr
+			} else {
+				t := b.temp()
+				temps = append(temps, ir.Assign{Name: t, Expr: g.Expr})
+				seriesRef = &ir.FieldRef{Name: t, T: g.Expr.Type()}
+			}
+			if agg.DropNullGroups {
+				nullChecks = append(nullChecks, &ir.Unary{Op: ir.OpNot, X: &ir.Call{Func: ir.MustFunc("is_null"),
+					Args: []ir.Expr{seriesRef}, T: ir.Bool}, T: ir.Bool})
+			}
+			continue
+		}
+		rowKinds = append(rowKinds, g.Expr.Type().Kind)
+		col := g.Name
+		if fr, isRef := g.Expr.(*ir.FieldRef); !isRef || fr.Name != g.Name {
+			t := b.temp()
+			temps = append(temps, ir.Assign{Name: t, Expr: g.Expr})
+			col = t
+			renames = append(renames, ir.Rename{From: t, To: g.Name})
+		}
+		rowKeys = append(rowKeys, col)
+		if agg.DropNullGroups {
+			nullChecks = append(nullChecks, &ir.Unary{Op: ir.OpNot, X: &ir.Call{Func: ir.MustFunc("is_null"),
+				Args: []ir.Expr{&ir.FieldRef{Name: col, T: ir.Any}}, T: ir.Bool}, T: ir.Bool})
+		}
+	}
+	if seriesRef == nil {
+		return nil, unsupported("ChartSeries unknown series column %s", x.Series)
+	}
+	valueAgg := -1
+	for i, a := range agg.Aggs {
+		if a.Name == x.Value {
+			valueAgg = i
+			break
+		}
+	}
+	if valueAgg < 0 {
+		return nil, unsupported("ChartSeries unknown value column %s", x.Value)
+	}
+	it := child
+	if len(temps) > 0 {
+		if it, err = b.compute(it, temps); err != nil {
+			return nil, err
+		}
+	}
+	if len(nullChecks) > 0 {
+		cond, err := b.cond(ir.And(nullChecks...))
+		if err != nil {
+			return nil, err
+		}
+		it = pipeline.NewFilterIterator(it, cond)
+	}
+	seriesExpr, err := b.compile(seriesRef)
+	if err != nil {
+		return nil, err
+	}
+	labelExpr, err := b.compile(&ir.Cast{X: seriesRef, To: ir.String})
+	if err != nil {
+		return nil, err
+	}
+	aggs, err := b.aggFuncs(agg.Aggs)
+	if err != nil {
+		return nil, err
+	}
+	it, err = pipeline.NewChartSeriesIterator(it, pipeline.ChartSeriesSpec{
+		RowKeys:    rowKeys,
+		RowKinds:   rowKinds,
+		SeriesKey:  x.Series,
+		SeriesExpr: seriesExpr,
+		LabelExpr:  labelExpr,
+		Aggs:       aggs,
+		ValueAgg:   valueAgg,
+		Limit:      int(x.Limit),
+		Bottom:     x.Bottom,
+		UseOther:   x.UseOther,
+		UseNull:    x.UseNull,
+		NullStr:    x.NullStr,
+		OtherStr:   x.OtherStr,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if len(renames) > 0 {
+		it = newRenameIterator(it, renames)
+	}
+	return it, nil
+}
+
 func (b *builder) window(x *ir.Window) (pipeline.Iterator, error) {
 	child, err := b.input(x)
 	if err != nil {
@@ -176,7 +282,7 @@ func (b *builder) dedup(x *ir.Dedup) (pipeline.Iterator, error) {
 			return nil, err
 		}
 	}
-	return newDedupIterator(child, keys, x.Count, x.KeepNull, x.Consecutive, b.batchSize()), nil
+	return newDedupIterator(child, keys, x.Count, x.Nulls, x.Consecutive, b.batchSize()), nil
 }
 
 func (b *builder) join(x *ir.Join) (pipeline.Iterator, error) {
