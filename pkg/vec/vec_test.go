@@ -1,6 +1,7 @@
 package vec
 
 import (
+	"math"
 	"math/rand"
 	"testing"
 )
@@ -108,8 +109,37 @@ func TestAggregateKernels(t *testing.T) {
 	if got := SumInt64(ints); got != sum {
 		t.Fatalf("SumInt64 = %d, want %d", got, sum)
 	}
+	if gl := MinInt64(ints); gl != lo {
+		t.Fatalf("MinInt64 = %d want %d", gl, lo)
+	}
+	if gh := MaxInt64(ints); gh != hi {
+		t.Fatalf("MaxInt64 = %d want %d", gh, hi)
+	}
 	if gl, gh := MinMaxInt64(ints); gl != lo || gh != hi {
 		t.Fatalf("MinMaxInt64 = %d,%d want %d,%d", gl, gh, lo, hi)
+	}
+	for _, n := range []int{1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 17} {
+		sub := make([]int64, n)
+		for i := range sub {
+			sub[i] = r.Int63n(1000) - 500
+		}
+		for pos := 0; pos < n; pos++ {
+			sub[pos] = math.MinInt64
+			if got := MinInt64(sub); got != math.MinInt64 {
+				t.Fatalf("n=%d pos=%d MinInt64 = %d, want MinInt64", n, pos, got)
+			}
+			if gl, _ := MinMaxInt64(sub); gl != math.MinInt64 {
+				t.Fatalf("n=%d pos=%d MinMaxInt64 lo = %d, want MinInt64", n, pos, gl)
+			}
+			sub[pos] = math.MaxInt64
+			if got := MaxInt64(sub); got != math.MaxInt64 {
+				t.Fatalf("n=%d pos=%d MaxInt64 = %d, want MaxInt64", n, pos, got)
+			}
+			if _, gh := MinMaxInt64(sub); gh != math.MaxInt64 {
+				t.Fatalf("n=%d pos=%d MinMaxInt64 hi = %d, want MaxInt64", n, pos, gh)
+			}
+			sub[pos] = 0
+		}
 	}
 	var got [256]uint32
 	Histogram8(&got, codes)
@@ -148,9 +178,41 @@ var (
 
 		return b
 	}()
-	benchMask = make([]uint8, 1<<16)
-	benchSink int
+	benchInts = func() []int64 {
+		b := make([]int64, 1<<14)
+		r := rand.New(rand.NewSource(2))
+		for i := range b {
+			b[i] = r.Int63n(1_000_000) - 500_000
+		}
+
+		return b
+	}()
+	benchMask  = make([]uint8, 1<<16)
+	benchSink  int
+	benchSinkI int64
 )
+
+func BenchmarkMinInt64(b *testing.B) {
+	b.SetBytes(int64(len(benchInts) * 8))
+	for i := 0; i < b.N; i++ {
+		benchSinkI = MinInt64(benchInts)
+	}
+}
+
+func BenchmarkMaxInt64(b *testing.B) {
+	b.SetBytes(int64(len(benchInts) * 8))
+	for i := 0; i < b.N; i++ {
+		benchSinkI = MaxInt64(benchInts)
+	}
+}
+
+func BenchmarkMinMaxInt64(b *testing.B) {
+	b.SetBytes(int64(len(benchInts) * 8))
+	for i := 0; i < b.N; i++ {
+		lo, hi := MinMaxInt64(benchInts)
+		benchSinkI = lo ^ hi
+	}
+}
 
 func BenchmarkMaskEq8(b *testing.B) {
 	b.SetBytes(int64(len(benchCodes)))

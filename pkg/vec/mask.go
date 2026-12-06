@@ -153,19 +153,141 @@ func SumInt64(src []int64) int64 {
 	return s0 + s1 + s2 + s3
 }
 
-// MinMaxInt64 returns the smallest and largest element of a non-empty src.
-func MinMaxInt64(src []int64) (lo, hi int64) {
-	lo, hi = src[0], src[0]
-	for _, v := range src[1:] {
-		if v < lo {
-			lo = v
+// MinInt64 returns the smallest element of a non-empty src.
+func MinInt64(src []int64) int64 {
+	lo0 := src[0]
+	if len(src) < 4 {
+		for _, v := range src[1:] {
+			if v < lo0 {
+				lo0 = v
+			}
 		}
-		if v > hi {
-			hi = v
+
+		return lo0
+	}
+	lo1, lo2, lo3 := src[1], src[2], src[3]
+	s := src[4:]
+	for len(s) >= 4 {
+		v0, v1, v2, v3 := s[0], s[1], s[2], s[3]
+		if v0 < lo0 {
+			lo0 = v0
+		}
+		if v1 < lo1 {
+			lo1 = v1
+		}
+		if v2 < lo2 {
+			lo2 = v2
+		}
+		if v3 < lo3 {
+			lo3 = v3
+		}
+		s = s[4:]
+	}
+	for _, v := range s {
+		if v < lo0 {
+			lo0 = v
 		}
 	}
 
-	return lo, hi
+	return min(min(lo0, lo1), min(lo2, lo3))
+}
+
+// MaxInt64 returns the largest element of a non-empty src.
+func MaxInt64(src []int64) int64 {
+	hi0 := src[0]
+	if len(src) < 4 {
+		for _, v := range src[1:] {
+			if v > hi0 {
+				hi0 = v
+			}
+		}
+
+		return hi0
+	}
+	hi1, hi2, hi3 := src[1], src[2], src[3]
+	s := src[4:]
+	for len(s) >= 4 {
+		v0, v1, v2, v3 := s[0], s[1], s[2], s[3]
+		if v0 > hi0 {
+			hi0 = v0
+		}
+		if v1 > hi1 {
+			hi1 = v1
+		}
+		if v2 > hi2 {
+			hi2 = v2
+		}
+		if v3 > hi3 {
+			hi3 = v3
+		}
+		s = s[4:]
+	}
+	for _, v := range s {
+		if v > hi0 {
+			hi0 = v
+		}
+	}
+
+	return max(max(hi0, hi1), max(hi2, hi3))
+}
+
+// MinMaxInt64 returns the smallest and largest element of a non-empty src.
+func MinMaxInt64(src []int64) (lo, hi int64) {
+	lo0, hi0 := src[0], src[0]
+	if len(src) < 4 {
+		for _, v := range src[1:] {
+			if v < lo0 {
+				lo0 = v
+			}
+			if v > hi0 {
+				hi0 = v
+			}
+		}
+
+		return lo0, hi0
+	}
+	lo1, hi1 := src[1], src[1]
+	lo2, hi2 := src[2], src[2]
+	lo3, hi3 := src[3], src[3]
+	s := src[4:]
+	for len(s) >= 4 {
+		v0, v1, v2, v3 := s[0], s[1], s[2], s[3]
+		if v0 < lo0 {
+			lo0 = v0
+		}
+		if v0 > hi0 {
+			hi0 = v0
+		}
+		if v1 < lo1 {
+			lo1 = v1
+		}
+		if v1 > hi1 {
+			hi1 = v1
+		}
+		if v2 < lo2 {
+			lo2 = v2
+		}
+		if v2 > hi2 {
+			hi2 = v2
+		}
+		if v3 < lo3 {
+			lo3 = v3
+		}
+		if v3 > hi3 {
+			hi3 = v3
+		}
+		s = s[4:]
+	}
+	for _, v := range s {
+		if v < lo0 {
+			lo0 = v
+		}
+		if v > hi0 {
+			hi0 = v
+		}
+	}
+
+	return min(min(lo0, lo1), min(lo2, lo3)), max(max(hi0, hi1), max(hi2, hi3))
 }
 
 // Histogram8 adds the number of occurrences of each code to counts.

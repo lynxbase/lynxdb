@@ -573,7 +573,7 @@ func (t *translator) extractSource(e ir.Expr) (*exec.Expr, error) {
 
 				return exec.Value{Kind: vec.KindString, Bytes: buf[start:]}, buf
 			}
-		}, "extract_timestamp", []ir.Expr{e}, true)
+		}, "extract_timestamp", []ir.Expr{e}, true, vec.KindString)
 	case ir.KindDuration:
 		return t.native(func() exec.Func {
 			return func(args []exec.Value, buf []byte) (exec.Value, []byte) {
@@ -585,7 +585,7 @@ func (t *translator) extractSource(e ir.Expr) (*exec.Expr, error) {
 
 				return exec.Value{Kind: vec.KindString, Bytes: buf[start:]}, buf
 			}
-		}, "extract_duration", []ir.Expr{e}, true)
+		}, "extract_duration", []ir.Expr{e}, true, vec.KindString)
 	}
 
 	return t.expr(e)
@@ -1078,7 +1078,7 @@ func (t *translator) operations(e ir.Expr) (*exec.Expr, error) {
 
 		return exec.Col(path, exec.KindAny), nil
 	case *ir.Index:
-		return t.native(irfunc.Index(e), "[]", []ir.Expr{e.X, e.Key}, true)
+		return t.native(irfunc.Index(e), "[]", []ir.Expr{e.X, e.Key}, true, exec.KindAny)
 	case *ir.RelativeTime:
 		return exec.Int(e.Bound.Resolve(t.now).UnixNano()), nil
 	case *ir.Unary:
@@ -1148,7 +1148,7 @@ func (t *translator) operations(e ir.Expr) (*exec.Expr, error) {
 			return nil, unsupported("a cast to %s", e.To)
 		}
 
-		return t.native(newFunc, "cast to "+e.To.String(), []ir.Expr{e.X}, true)
+		return t.native(newFunc, "cast to "+e.To.String(), []ir.Expr{e.X}, true, vecKind(e.To))
 	case *ir.InList, *ir.InSet, *ir.Search:
 		return t.pred(e, false, false)
 	case *ir.Call:
@@ -1196,14 +1196,45 @@ func (t *translator) call(c *ir.Call) (*exec.Expr, error) {
 		name = ""
 	}
 
-	return t.native(newFunc, name, c.Args, irfunc.Strict(c))
+	return t.native(newFunc, name, c.Args, irfunc.Strict(c), funcReturnKind(c))
+}
+
+func vecKind(t ir.Type) vec.Kind {
+	switch t.Kind {
+	case ir.KindBool:
+		return vec.KindBool
+	case ir.KindInt, ir.KindTimestamp, ir.KindDuration:
+		return vec.KindInt
+	case ir.KindFloat:
+		return vec.KindFloat
+	case ir.KindString:
+		return vec.KindString
+	}
+
+	return exec.KindAny
+}
+
+// funcReturnKind returns the executor column kind that call always produces
+// when non-null, or exec.KindAny when the runtime kind may vary from call.T.
+func funcReturnKind(c *ir.Call) vec.Kind {
+	if c == nil || c.Func == nil {
+		return exec.KindAny
+	}
+	switch c.Func.Name {
+	case "addtime", "subtime", "mod":
+		return vec.KindInt
+	case "scalar_sum", "greatest", "least", "abs", "round", "mvdedup":
+		return exec.KindAny
+	}
+
+	return vecKind(c.T)
 }
 
 // native translates the arguments of a native function. The function is
 // known by its name and the IR types of its arguments, which it may
 // specialize on, and an empty name leaves it unknown, as for a function
 // that gives another value each time.
-func (t *translator) native(newFunc func() exec.Func, name string, in []ir.Expr, strict bool) (*exec.Expr, error) {
+func (t *translator) native(newFunc func() exec.Func, name string, in []ir.Expr, strict bool, retKind vec.Kind) (*exec.Expr, error) {
 	args := make([]*exec.Expr, 0, max(len(in), 1))
 	for _, a := range in {
 		e, err := t.expr(a)
@@ -1218,6 +1249,7 @@ func (t *translator) native(newFunc func() exec.Func, name string, in []ir.Expr,
 	}
 	call := exec.Call(newFunc, args...)
 	call.Strict = strict && len(in) > 0
+	call.Kind = retKind
 	if name != "" {
 		types := make([]string, len(in))
 		for i, a := range in {
@@ -1297,6 +1329,14 @@ func (t *translator) operationCall(c *ir.Call) (*exec.Expr, error) {
 		}
 
 		return exec.Div(exec.Sub(to, from), exec.Int(int64(width))), nil
+	case (name == "length" || name == "char_length") && len(c.Args) == 1 &&
+		c.Args[0].Type().Kind != ir.KindTimestamp && c.Args[0].Type().Kind != ir.KindDuration:
+		a, err := t.expr(c.Args[0])
+		if err != nil {
+			return nil, err
+		}
+
+		return exec.Length(a), nil
 	case name == "locate" && len(c.Args) == 2:
 		sub, err := t.expr(c.Args[0])
 		if err != nil {
