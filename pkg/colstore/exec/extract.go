@@ -537,9 +537,12 @@ func (w *worker) compactStringDict(
 	if u == 1 {
 		return compactConstString(s, src, srcDense, remap, allEntriesValid, srcValid, absentValid, outRows, outDense, gather, idx)
 	}
-	// When every entry produced a distinct valid string and absent rows stay
-	// null, reuse src's code vector and validity bitmap without scanning rows.
-	if src.Layout == vec.Dict && allEntriesValid && u == entries && (!srcValid || !absentValid) && (gather || n == src.Rows) {
+	// When every entry produced a valid string, absent rows stay null, and the
+	// source is already Codes8 without meaningful dictionary shrinkage, reuse
+	// src's code vector and validity bitmap without scanning rows or allocating
+	// a new code buffer.
+	noShrink := u == entries || (len(src.Codes8) != 0 && u*2 > entries)
+	if src.Layout == vec.Dict && allEntriesValid && noShrink && (!srcValid || !absentValid) && (gather || n == src.Rows) {
 		s.dictData, s.dictOffs = s.dictData[:0], s.dictOffs[:0]
 		s.dict = vec.Column{
 			Kind:    vec.KindString,

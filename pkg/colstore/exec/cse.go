@@ -21,7 +21,10 @@ type regexGroupKey struct {
 // scan-side trees, links narrowed conditional branches to top-level full-block
 // caches, compacts slot/func indices, and bounds evalInt recursion depth.
 func (q *query) optimizeScalars() {
-	structIDs := map[string]int{}
+	if q.slots == 0 || (q.slots == 1 && !q.hasExtract) {
+		return
+	}
+	structIDs := make(map[string]int, q.slots*2)
 	nextStructID := 0
 	internKey := func(k []byte) int {
 		if id, ok := structIDs[string(k)]; ok {
@@ -34,11 +37,17 @@ func (q *query) optimizeScalars() {
 	}
 
 	nextBranch := 1
-	byBranch := map[branchMemoKey]*sexpr{}
-	topByStruct := map[int]*sexpr{}
-	nodeStruct := map[*sexpr]int{}
-	nodeBranch := map[*sexpr]int{}
-	srcStruct := map[*sexpr]int{}
+	byBranch := make(map[branchMemoKey]*sexpr, q.slots)
+	topByStruct := make(map[int]*sexpr, q.slots)
+	var nodeStruct map[*sexpr]int
+	var nodeBranch map[*sexpr]int
+	var srcStruct map[*sexpr]int
+	if q.hasExtract {
+		nodeBranch = make(map[*sexpr]int, q.slots)
+		srcStruct = make(map[*sexpr]int)
+	}
+	deduped := false
+	branchHitTop := false
 	var keyBuf []byte
 	var childIDs []int
 
@@ -112,16 +121,29 @@ func (q *query) optimizeScalars() {
 		sid := internKey(keyBuf)
 		bk := branchMemoKey{branch: branch, structID: sid}
 		if prev, ok := byBranch[bk]; ok {
+			deduped = true
+
 			return prev, sid, true
 		}
 		byBranch[bk] = s
-		nodeStruct[s] = sid
-		nodeBranch[s] = branch
-		if s.op == OpExtract {
-			srcStruct[s] = cids[0]
-		}
 		if branch == 0 {
 			topByStruct[sid] = s
+		} else {
+			if nodeStruct == nil {
+				nodeStruct = make(map[*sexpr]int, q.slots)
+			}
+			if nodeBranch == nil {
+				nodeBranch = make(map[*sexpr]int, q.slots)
+			}
+			nodeStruct[s] = sid
+			nodeBranch[s] = branch
+			if topByStruct[sid] != nil {
+				branchHitTop = true
+			}
+		}
+		if s.op == OpExtract {
+			nodeBranch[s] = branch
+			srcStruct[s] = cids[0]
 		}
 
 		return s, sid, true
@@ -173,13 +195,28 @@ func (q *query) optimizeScalars() {
 	for i, e := range q.rowExprs {
 		q.rowExprs[i], _, _ = canonExpr(e, rowBranch)
 	}
+	if !branchHitTop && len(nodeStruct) > 0 {
+		for s, sid := range nodeStruct {
+			if top := topByStruct[sid]; top != nil && top != s {
+				branchHitTop = true
+
+				break
+			}
+		}
+	}
+	if !deduped && !q.hasExtract && !branchHitTop {
+		return
+	}
 
 	// Pass 2: count DAG edges, link narrowed-branch nodes to top-level caches,
 	// compact slot/func indices, coalesce OpExtract siblings into regexGroups,
 	// and ensure q.depth covers every shared evalInt subtree at every call site.
 	visited := make(map[*sexpr]bool, len(byBranch))
 	newSlots, newFuncs := 0, 0
-	regexGroupIdx := map[regexGroupKey]int{}
+	var regexGroupIdx map[regexGroupKey]int
+	if q.hasExtract {
+		regexGroupIdx = make(map[regexGroupKey]int)
+	}
 	var visitExpr func(s *sexpr, depth int)
 	visitExpr = func(s *sexpr, depth int) {
 		if s == nil {

@@ -85,6 +85,7 @@ type query struct {
 	// regexGroups coalesces OpExtract nodes that share a source, pattern,
 	// miss behavior, and evaluation branch so the regex runs once per row
 	// or dictionary entry across all captured groups.
+	hasExtract  bool
 	regexGroups []regexGroup
 	// located holds, per column of the aggregate, the column whose value in
 	// a row that the aggregate picked it stands for, or nil; nil when none
@@ -726,6 +727,7 @@ func (q *query) scanExpr(e *Expr, depth int, readsObject bool) (*sexpr, error) {
 			args:        []*sexpr{arg},
 		}
 		q.slots++
+		q.hasExtract = true
 
 		return s, nil
 	}
