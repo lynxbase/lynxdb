@@ -573,6 +573,8 @@ func TestRowTopBoundSkipsBlocksAndDefersReadAhead(t *testing.T) {
 					rng.Uint32(), rng.Uint32(), rng.Uint32(), gb, r, rng.Uint64())
 				batch.Col("SeverityNumber", vec.KindInt).AppendInt(r, sev)
 				batch.Col("latency", vec.KindFloat).AppendFloat(r, lat)
+				batch.Col("time_us", vec.KindInt).AppendInt(r, int64(1_732_200_000_000_000)+int64(gb*rowsBlock+r)*200)
+				batch.Col("countdown", vec.KindInt).AppendInt(r, int64(10_000_000)-int64(gb*rowsBlock+r))
 				batch.Col("ServiceName", vec.KindString).AppendBytes(r, []byte(svc))
 				batch.Col("Body", vec.KindString).AppendBytes(r, []byte(body))
 				times[r] = int64(1_700_000_000_000_000_000) + int64(gb*rowsBlock+r)*1_000_000
@@ -711,4 +713,31 @@ func TestRowTopBoundSkipsBlocksAndDefersReadAhead(t *testing.T) {
 			t.Fatalf("expected num(SeverityNumber) to skip >= %d blocks, got %d", totalBlocks-6, got.Stats.SkippedByStats)
 		}
 	})
+
+	// 5. Monotonic increasing column DESC (e.g. Bluesky time_us) and monotonic
+	//    decreasing column ASC scan newest-first and skip almost all blocks.
+	for _, tc := range []struct {
+		name  string
+		query string
+	}{
+		{"monotonic_inc_desc", `source=otel | sort - time_us | head 100 | fields _time, time_us, ServiceName, Body`},
+		{"monotonic_inc_num_desc", `source=otel | sort - num(time_us) | head 10 | fields _time, time_us, ServiceName, Body`},
+		{"monotonic_dec_asc", `source=otel | sort countdown | head 100 | fields _time, countdown, ServiceName, Body`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			plan := compilePPL(t, tc.query)
+			want, err := exec.RunNoRowTop(ctx, snap, plan, exec.Options{Workers: 4, Forgetful: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := exec.Run(ctx, snap, plan, exec.Options{Workers: 4, Forgetful: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			assertResultsMatchRowForRow(t, got, want)
+			if got.Stats.SkippedByStats < totalBlocks-4 {
+				t.Fatalf("expected %s to skip >= %d blocks, got %d (blocks=%d)", tc.name, totalBlocks-4, got.Stats.SkippedByStats, got.Stats.Blocks)
+			}
+		})
+	}
 }

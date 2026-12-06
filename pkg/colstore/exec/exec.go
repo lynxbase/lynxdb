@@ -302,6 +302,7 @@ func run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options, 
 	x.condition = scan.Condition
 	if q.rowTop != nil {
 		x.rowTop = newRowTopState(q)
+		scan.NewestFirst = q.rowTop.newestFirst
 	}
 	scan.Ramp = q.agg == nil && q.limit > 0 && (len(q.order) == 0 || x.rowTop != nil)
 	scan.Kept = x.kept

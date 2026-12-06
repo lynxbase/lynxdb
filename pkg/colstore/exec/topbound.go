@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/lynxbase/lynxdb/pkg/colstore"
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
 	"github.com/lynxbase/lynxdb/pkg/mem"
 	"github.com/lynxbase/lynxdb/pkg/vec"
@@ -24,6 +25,9 @@ type rowTopPlan struct {
 	// placeCol is the column holding snapshot places when the order is
 	// [leadCol, placeName ASC], or -1 when secondary sort keys exist.
 	placeCol int
+	// newestFirst scans blocks latest-first when the lead column's bounds
+	// show a monotonic trend toward the newest blocks (such as sort - time_us).
+	newestFirst bool
 }
 
 // planRowTop enables dynamic N-th bound pruning on row-level top-N plans
@@ -38,9 +42,6 @@ func (q *query) planRowTop() {
 	switch {
 	case lead.op == OpColumn:
 		if lead.kind != KindAny && lead.kind != vec.KindInt && lead.kind != vec.KindFloat {
-			return
-		}
-		if lead.kind == KindAny && q.leadLooksString(lead.path) {
 			return
 		}
 		path, wantKind = lead.path, lead.kind
@@ -61,32 +62,42 @@ func (q *query) planRowTop() {
 	default:
 		return
 	}
+	looksString, newestFirst := q.probeLeadColumn(path, wantKind, castKind, q.order[0])
+	if looksString {
+		return
+	}
 	placeCol := -1
 	if len(q.order) == 2 && q.rowExprs[q.order[1].col].op == opPlace && !q.order[1].desc {
 		placeCol = q.order[1].col
 	}
 	q.rowTop = &rowTopPlan{
-		path:     path,
-		wantKind: wantKind,
-		castKind: castKind,
-		order:    q.order[0],
-		placeCol: placeCol,
+		path:        path,
+		wantKind:    wantKind,
+		castKind:    castKind,
+		order:       q.order[0],
+		placeCol:    placeCol,
+		newestFirst: newestFirst,
 	}
 }
 
 var probeBlockPool mem.Pool[part.Block]
 
-// leadLooksString reports whether the snapshot metadata for the first
-// overlapping part holding path shows non-constant strings without numbers,
-// avoiding scan ramping and bound state overhead on pure string top-N queries
-// (such as sort - commit.rkey).
-func (q *query) leadLooksString(path int) bool {
+// probeLeadColumn inspects footer metadata and at most the earliest and newest
+// block directories for path to report:
+//   - looksString: the lead column holds non-constant strings without numbers,
+//     avoiding scan ramping and bound state overhead on pure string top-N sorts;
+//   - newestFirst: the newest block's numeric range lies strictly past the
+//     earliest block's range in sort order, so scanning newest-first establishes
+//     a tight bound on the first block (e.g. sort - time_us | head N).
+func (q *query) probeLeadColumn(path int, wantKind, castKind vec.Kind, o orderSpec) (looksString, newestFirst bool) {
 	if q.snap == nil {
-		return false
+		return false, false
 	}
 	name := q.paths[path]
 	minT, maxT := q.opts.MinTime, q.opts.MaxTime
 	hasRange := minT != 0 || maxT != 0
+	var earliest, newest *colstore.Handle
+	var earlyID, newID uint32
 	for _, h := range q.snap.Parts() {
 		if hasRange && (h.MaxTime < minT || h.MinTime > maxT) {
 			continue
@@ -95,40 +106,118 @@ func (q *query) leadLooksString(path int) bool {
 		if !ok {
 			continue
 		}
-		if _, ok := h.Counts(id); ok {
-			return true
+		if castKind == 0 && wantKind == KindAny && earliest == nil {
+			if _, ok := h.Counts(id); ok {
+				return true, false
+			}
+			if h.NumBlocks() > 0 && h.OwnFilter(0, id, vec.KindString) {
+				return true, false
+			}
 		}
 		if h.NumBlocks() == 0 {
 			continue
 		}
-		if h.OwnFilter(0, id, vec.KindString) {
-			return true
+		if earliest == nil || h.MinTime < earliest.MinTime {
+			earliest, earlyID = h, id
 		}
-		blk := probeBlockPool.Get()
-		err := h.OpenBlock(0, blk)
-		if err != nil {
-			probeBlockPool.Put(blk)
+		if newest == nil || h.MaxTime >= newest.MaxTime {
+			newest, newID = h, id
+		}
+	}
+	if earliest == nil {
+		return false, false
+	}
 
-			return false
-		}
-		refs := blk.Path(id)
+	blk := probeBlockPool.Get()
+	defer probeBlockPool.Put(blk)
+
+	if err := earliest.OpenBlock(0, blk); err != nil {
+		return false, false
+	}
+	earlyRefs := blk.Path(earlyID)
+	if castKind == 0 && wantKind == KindAny {
 		hasNonConstStr, hasNum := false, false
-		for i := range refs {
-			switch refs[i].Kind {
+		for i := range earlyRefs {
+			switch earlyRefs[i].Kind {
 			case vec.KindString:
-				if !refs[i].Const() {
+				if !earlyRefs[i].Const() {
 					hasNonConstStr = true
 				}
 			case vec.KindInt, vec.KindFloat:
 				hasNum = true
 			}
 		}
-		probeBlockPool.Put(blk)
-
-		return hasNonConstStr && !hasNum
+		if hasNonConstStr && !hasNum {
+			return true, false
+		}
+	}
+	earlyRef, ok := singleNumericRef(earlyRefs, wantKind, castKind, o.desc)
+	if !ok || (newest == earliest && newest.NumBlocks() <= 1) {
+		return false, false
 	}
 
-	return false
+	if err := newest.OpenBlock(newest.NumBlocks()-1, blk); err != nil {
+		return false, false
+	}
+	newRef, ok := singleNumericRef(blk.Path(newID), wantKind, castKind, o.desc)
+	if !ok {
+		return false, false
+	}
+
+	return false, disjointBetter(earlyRef, newRef, castKind, o.desc)
+}
+
+func singleNumericRef(refs []part.ColumnRef, wantKind, castKind vec.Kind, desc bool) (part.ColumnRef, bool) {
+	var found part.ColumnRef
+	seen := false
+	for i := range refs {
+		ref := refs[i]
+		if ref.Count == 0 {
+			return part.ColumnRef{}, false
+		}
+		if wantKind != KindAny && ref.Kind != wantKind {
+			continue
+		}
+		if ref.Kind == vec.KindNull {
+			continue
+		}
+		if seen || (ref.Kind != vec.KindInt && ref.Kind != vec.KindFloat) {
+			return part.ColumnRef{}, false
+		}
+		if ref.Kind == vec.KindFloat {
+			if castKind == vec.KindInt || math.IsNaN(ref.MinFloat) || math.IsNaN(ref.MaxFloat) || ref.MinFloat > ref.MaxFloat || (desc && !ref.NoNaN()) {
+				return part.ColumnRef{}, false
+			}
+		}
+		found, seen = ref, true
+	}
+
+	return found, seen
+}
+
+// disjointBetter reports whether every value in newer strictly beats every
+// value in older in the sort direction desc.
+func disjointBetter(older, newer part.ColumnRef, castKind vec.Kind, desc bool) bool {
+	if older.Kind == vec.KindInt && newer.Kind == vec.KindInt && castKind != vec.KindFloat {
+		if desc {
+			return newer.MinInt > older.MaxInt
+		}
+
+		return newer.MaxInt < older.MinInt
+	}
+	oMin, oMax := older.MinFloat, older.MaxFloat
+	if older.Kind == vec.KindInt {
+		oMin, oMax = float64(older.MinInt), float64(older.MaxInt)
+	}
+	nMin, nMax := newer.MinFloat, newer.MaxFloat
+	if newer.Kind == vec.KindInt {
+		nMin, nMax = float64(newer.MinInt), float64(newer.MaxInt)
+	}
+	if desc {
+		return nMin > oMax
+	}
+
+	return nMax < oMin
 }
 
 type topBoundSnap struct {
