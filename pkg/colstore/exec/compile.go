@@ -105,6 +105,7 @@ type query struct {
 	// and leaves out those that the rows kept so far rule out.
 	byTime  int
 	timeCol int
+	rowTop  *rowTopPlan
 	// least is set for an aggregate that a sort with a limit orders by its
 	// groups' earliest or latest times.
 	least        *leastPlan
@@ -300,6 +301,7 @@ func compile(snap *colstore.Snapshot, plan Node) (*query, error) {
 			q.order = append(q.order, orderSpec{col: len(q.names) - 1})
 			q.ranked = q.order
 		}
+		q.planRowTop()
 	}
 	if srt != nil {
 		for _, name := range srt.Hide {

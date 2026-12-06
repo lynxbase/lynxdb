@@ -126,7 +126,8 @@ type execution struct {
 	ords map[*part.Part]int
 	// first holds the times of the first rows by time that the plan keeps,
 	// of those the goroutines have found.
-	first *firstTimes
+	first  *firstTimes
+	rowTop *rowTopState
 	// least holds the groups that a leastPlan found so far.
 	least        *leastScan
 	dedup        *dedupScan
@@ -232,9 +233,16 @@ func Each(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options,
 
 // Run executes plan over snap and returns its rows.
 func Run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options) (*Result, error) {
+	return run(ctx, snap, plan, opts, true)
+}
+
+func run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options, allowRowTop bool) (*Result, error) {
 	q, err := compile(snap, plan)
 	if err != nil {
 		return nil, err
+	}
+	if !allowRowTop {
+		q.rowTop = nil
 	}
 	n := opts.Workers
 	if n <= 0 {
@@ -292,7 +300,10 @@ func Run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options) 
 		scanText(q, &scan)
 	}
 	x.condition = scan.Condition
-	scan.Ramp = q.agg == nil && q.limit > 0 && len(q.order) == 0
+	if q.rowTop != nil {
+		x.rowTop = newRowTopState(q)
+	}
+	scan.Ramp = q.agg == nil && q.limit > 0 && (len(q.order) == 0 || x.rowTop != nil)
 	scan.Kept = x.kept
 	if q.dedup != nil {
 		if opts.PageRows > 0 && opts.PageRows == q.limit-1 {
@@ -471,6 +482,9 @@ func (x *execution) block(n int, p *part.Part, b *part.Block) error {
 		x.workers[n] = w
 	}
 	w.open(p, b)
+	if x.skipByTopBound(w) {
+		return nil
+	}
 	// What the filter reads of the paths it looks words up in is asked for
 	// before it first reads their index. The filter's other paths wait for
 	// aheadOpen, and the rest of the plan waits until a block matches rows.
@@ -593,6 +607,26 @@ func (x *execution) block(n int, p *part.Part, b *part.Block) error {
 	if q.agg != nil && w.agg.skipNullSeries() {
 		return nil
 	}
+	if x.rowTop != nil {
+		if x.rowTop.snap.Load() != nil {
+			var filtered bool
+			var err error
+			if count, idx, filtered, err = w.filterByTopBound(count, idx); err != nil || (filtered && count == 0) {
+				return err
+			}
+			if !filtered {
+				if w.filtered < len(w.wants) {
+					b.Ahead(w.wants[w.filtered:])
+				}
+			} else if w.afterLead < len(w.wants) {
+				b.Ahead(w.wants[w.afterLead:])
+			}
+		} else if w.filtered < len(w.wants) {
+			b.Ahead(w.wants[w.filtered:])
+		}
+
+		return w.project(count, idx)
+	}
 	limited := q.agg == nil && q.limit > 0 && len(q.order) == 0
 	if limited && x.taken.Load() >= int64(q.limit) {
 		return errEnough
@@ -652,6 +686,12 @@ func (x *execution) kept() (have, want int) {
 		return len(x.least.kept.heap), q.limit
 	case x.first != nil:
 		return len(x.first.heap), q.limit
+	case x.rowTop != nil:
+		if x.rowTop.snap.Load() != nil || x.rowTop.unbounded.Load() {
+			return 1, math.MaxInt
+		}
+
+		return x.rowTop.kept(), q.limit
 	case len(q.order) == 0:
 		return int(min(x.taken.Load(), int64(q.limit))), q.limit
 	}

@@ -49,8 +49,8 @@ type scratch struct {
 	// of the filter's paths that a block asks for as it opens (query.use),
 	// up to early; then of the filter's other paths, up to filtered; then
 	// of the paths of the rest of the plan.
-	wants           []part.Want
-	early, filtered int
+	wants                      []part.Want
+	early, filtered, afterLead int
 	// wantAt numbers the path of each of the filter's wants, up to
 	// filtered, among the plan's, and unset
 	// marks the paths that a leaf of the filter reads in the open block.
@@ -210,6 +210,8 @@ func newWorker(x *execution) *worker {
 	for i := range s.row.batch {
 		s.row.batch[i].reset()
 	}
+	s.row.topIdx = s.row.topIdx[:0]
+	s.row.topMask = s.row.topMask[:0]
 	w := &worker{scratch: s, q: q, x: x, arena: mem.NewArena()}
 	if s.anyString == nil {
 		s.anyString = func(v []byte) { s.anyHit = s.anyHit || s.anyPat.Match(v) }
@@ -217,6 +219,9 @@ func newWorker(x *execution) *worker {
 	w.sink.init(q)
 	if x.first != nil {
 		w.sink.first, w.sink.top.bound = x.first, &x.first.bound
+	}
+	if x.rowTop != nil {
+		w.sink.top.rowTop = x.rowTop
 	}
 	if q.agg != nil {
 		w.agg.init(w)
@@ -479,9 +484,9 @@ func (w *worker) wantedAhead(wants []part.Want) []part.Want {
 	if q.agg == nil && q.ahead != nil {
 		start = 0
 	}
-	for i := start; i < len(q.paths); i++ {
+	appendPost := func(i int) bool {
 		if !w.pathOK[i] || (q.ahead != nil && !q.ahead[i]) {
-			continue
+			return false
 		}
 		use := part.UseValues
 		if !q.values[i] {
@@ -489,10 +494,25 @@ func (w *worker) wantedAhead(wants []part.Want) []part.Want {
 		}
 		if i < q.filtered && (q.filterAhead == nil || q.filterAhead[i]) {
 			if fUse, early := q.use(i, w.x.scanText); early && (fUse == part.UseBoth || fUse == use) {
-				continue
+				return false
 			}
 		}
 		wants = append(wants, part.Want{ID: w.pathID[i], Use: use})
+
+		return true
+	}
+	leadPath := -1
+	if q.rowTop != nil && q.rowTop.path >= start {
+		if appendPost(q.rowTop.path) {
+			leadPath = q.rowTop.path
+		}
+	}
+	w.afterLead = len(wants)
+	for i := start; i < len(q.paths); i++ {
+		if i == leadPath {
+			continue
+		}
+		appendPost(i)
 	}
 
 	return wants
