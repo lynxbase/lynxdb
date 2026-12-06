@@ -95,7 +95,7 @@ func Run(ctx context.Context, plan *ir.Plan, tables Tables, opts Options) (*Resu
 		return nil, err
 	}
 	warnings = append(warnings, r.absentFields(root)...)
-	if root, err = r.push(ir.Transform(ir.Transform(root, collected), premapped), true); err != nil {
+	if root, err = r.push(prepareAggs(root), true); err != nil {
 		return nil, err
 	}
 	out := &Result{Warnings: warnings}
@@ -188,6 +188,19 @@ func (r *run) push(n ir.Node, root bool) (ir.Node, error) {
 		r.ran[name] = part
 
 		return &ir.Scan{Sources: []ir.Source{{Name: name}}, Out: n.Schema()}, nil
+	}
+	if cs, ok := n.(*ir.ChartSeries); ok {
+		if agg, ok := cs.Input.(*ir.Aggregate); ok {
+			out, err := r.push(agg.Input, false)
+			if err != nil {
+				return nil, err
+			}
+			if out != agg.Input {
+				return cs.WithInputs([]ir.Node{agg.WithInputs([]ir.Node{out})}), nil
+			}
+
+			return n, nil
+		}
 	}
 	ins := n.Inputs()
 	if len(ins) == 0 {

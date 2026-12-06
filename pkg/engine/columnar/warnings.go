@@ -123,7 +123,7 @@ func readFrom(in ir.Node, above []ir.Node) []string {
 			}
 
 			return read
-		case *ir.Limit, *ir.Reverse:
+		case *ir.Limit, *ir.Reverse, *ir.ChartSeries:
 		default:
 			return read
 		}
