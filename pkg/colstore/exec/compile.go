@@ -82,6 +82,11 @@ type query struct {
 	slots int
 	// funcs counts the OpFunc nodes of the scalar expressions.
 	funcs int
+	// regexGroups coalesces OpExtract nodes that share a source, pattern,
+	// miss behavior, and evaluation branch so the regex runs once per row
+	// or dictionary entry across all captured groups.
+	hasExtract  bool
+	regexGroups []regexGroup
 	// located holds, per column of the aggregate, the column whose value in
 	// a row that the aggregate picked it stands for, or nil; nil when none
 	// does. The values are read for the rows of the result alone, which
@@ -147,6 +152,22 @@ type sexpr struct {
 	fn      int
 	name    string
 	strict  bool
+	// refs counts incoming DAG edges to this node; memoize is set when the
+	// worker should cache this node's output per block/selection. parentMemo
+	// links a narrowed-branch copy to the top-level canonical node so it can
+	// reuse a full-block result without aliasing top-level buffers. height
+	// bounds evalInt recursion depth beneath this node.
+	refs       int
+	memoize    bool
+	parentMemo *sexpr
+	height     int
+	// regex, group, emptyOnMiss configure an OpExtract node; extractGroup
+	// and extractOut link it to query.regexGroups.
+	regex        *RegexSpec
+	group        int
+	emptyOnMiss  bool
+	extractGroup int
+	extractOut   int
 }
 
 func compile(snap *colstore.Snapshot, plan Node) (*query, error) {
@@ -318,6 +339,7 @@ func compile(snap *colstore.Snapshot, plan Node) (*query, error) {
 	if q.agg != nil && q.agg.chart == nil && !q.agg.chartDrop {
 		q.firstRowSkip = q.planFirstRowSkip(scan.Filter)
 	}
+	q.optimizeScalars()
 	q.markScanAhead()
 
 	return q, nil
@@ -685,6 +707,31 @@ func (q *query) scanExpr(e *Expr, depth int, readsObject bool) (*sexpr, error) {
 			}
 			s.args = append(s.args, arg)
 		}
+
+		return s, nil
+	}
+	if e.Op == OpExtract {
+		if e.Regex == nil || e.Regex.Re == nil || len(e.Args) != 1 || e.Args[0] == nil ||
+			e.Group < 0 || e.Group > e.Regex.Re.NumSubexp() {
+			return nil, unsupported("invalid regex extract expression")
+		}
+		arg, err := q.scanExpr(e.Args[0], depth+1, true)
+		if err != nil {
+			return nil, err
+		}
+		s := &sexpr{
+			op:          OpExtract,
+			regex:       e.Regex,
+			group:       e.Group,
+			emptyOnMiss: e.EmptyOnMiss,
+			strict:      !e.EmptyOnMiss,
+			depth:       depth,
+			slot:        q.slots,
+			kinds:       kindBit(vec.KindString),
+			args:        []*sexpr{arg},
+		}
+		q.slots++
+		q.hasExtract = true
 
 		return s, nil
 	}

@@ -23,6 +23,10 @@ type pexpr struct {
 	rows bool
 	// newFunc makes the function of an OpFunc node.
 	newFunc func() Func
+	// regex, group, and emptyOnMiss configure an OpExtract node.
+	regex       *RegexSpec
+	group       int
+	emptyOnMiss bool
 }
 
 func (q *query) project(p *Project) error {
@@ -209,8 +213,23 @@ func postExpr(e *Expr, in []string, slots *int) (*pexpr, error) {
 	if least == 0 || len(e.Args) < least || (most >= 0 && len(e.Args) > most) {
 		return nil, unsupported("expression over an aggregate")
 	}
+	if e.Op == OpExtract {
+		if e.Regex == nil || e.Regex.Re == nil || len(e.Args) != 1 || e.Args[0] == nil ||
+			e.Group < 0 || e.Group > e.Regex.Re.NumSubexp() {
+			return nil, unsupported("invalid regex extract expression")
+		}
+	}
 	*slots++
-	pe := &pexpr{op: e.Op, pat: e.Pattern, slot: *slots - 1, byValue: true, newFunc: e.NewFunc}
+	pe := &pexpr{
+		op:          e.Op,
+		pat:         e.Pattern,
+		slot:        *slots - 1,
+		byValue:     true,
+		newFunc:     e.NewFunc,
+		regex:       e.Regex,
+		group:       e.Group,
+		emptyOnMiss: e.EmptyOnMiss,
+	}
 	for _, a := range e.Args {
 		arg, err := postExpr(a, in, slots)
 		if err != nil {
@@ -404,9 +423,12 @@ func (p *postEval) byValue(e *pexpr, in []colVec, n int) *colVec {
 			}
 		}
 		var v Value
-		if fn != nil {
+		switch {
+		case fn != nil:
 			v, p.text = fn(p.vals, p.text[:0])
-		} else {
+		case e.op == OpExtract:
+			v, p.text = evalExtractValue(e.regex, e.group, e.emptyOnMiss, p.vals[0], p.text[:0])
+		default:
 			v, p.text = scalarValue(e.op, &e.pat, p.vals, p.text[:0])
 		}
 		out.appendValue(v)

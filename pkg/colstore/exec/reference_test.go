@@ -201,6 +201,43 @@ func refApply(e *exec.Expr, args []exec.Value) exec.Value {
 		}
 
 		return exec.Value{Kind: vec.KindNull}
+	case exec.OpExtract:
+		var text []byte
+		switch a := args[0]; a.Kind {
+		case vec.KindString:
+			text = a.Bytes
+		case vec.KindInt:
+			text = strconv.AppendInt(nil, a.Int, 10)
+		case vec.KindFloat:
+			text = strconv.AppendFloat(nil, a.Float, 'g', -1, 64)
+		case vec.KindBool:
+			text = strconv.AppendBool(nil, a.Bool)
+		case vec.KindVariant:
+			if len(a.Bytes) > 0 && a.Bytes[0] != 0x00 {
+				text, _ = variant.AppendJSON(nil, a.Bytes)
+			}
+		}
+		if text == nil {
+			if e.EmptyOnMiss {
+				return refText("")
+			}
+
+			return exec.Value{Kind: vec.KindNull}
+		}
+		m := e.Regex.Re.FindSubmatchIndex(text)
+		if m == nil {
+			if e.EmptyOnMiss {
+				return refText("")
+			}
+
+			return exec.Value{Kind: vec.KindNull}
+		}
+		gi := e.Group * 2
+		if gi+1 >= len(m) || m[gi] < 0 {
+			return refText("")
+		}
+
+		return refText(string(text[m[gi]:m[gi+1]]))
 	}
 	null := exec.Value{}
 	isString := func(v exec.Value) bool { return v.Kind == vec.KindString }

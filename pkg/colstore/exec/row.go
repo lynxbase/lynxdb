@@ -25,6 +25,7 @@ type Row interface {
 // safe for concurrent use.
 type RowExpr struct {
 	root *rowNode
+	gen  uint64
 }
 
 // rowNode is a node of an expression with the memory of its function.
@@ -38,40 +39,193 @@ type rowNode struct {
 	// spells, which the numbers of a row match as well.
 	number   int64
 	numbered bool
+	// refs counts incoming DAG edges; shared nodes cache one Value per row.
+	refs   int
+	gen    uint64
+	cached Value
+	// reMatch shares one regex match per row across sibling OpExtract nodes.
+	reMatch *rowRegexMatch
 }
 
-// NewRowExpr prepares e for rows.
-func NewRowExpr(e *Expr) *RowExpr { return &RowExpr{root: newRowNode(e)} }
+type rowRegexMatch struct {
+	src   *rowNode
+	spec  *RegexSpec
+	gen   uint64
+	text  []byte
+	buf   []byte
+	match []int
+}
 
-func newRowNode(e *Expr) *rowNode {
-	n := &rowNode{e: e, vals: make([]Value, len(e.Args))}
-	for _, a := range e.Args {
-		n.args = append(n.args, newRowNode(a))
+func (m *rowRegexMatch) eval(row Row, gen uint64) ([]byte, []int) {
+	if m.gen == gen {
+		return m.text, m.match
 	}
-	switch e.Op {
-	case OpFunc:
-		n.fn = e.NewFunc()
-	case OpMatchAny:
-		n.number, n.numbered = e.Pattern.Number()
+	m.gen = gen
+	text, buf, ok := extractText(m.src.value(row, gen), m.buf[:0])
+	m.buf = buf
+	if !ok {
+		m.text, m.match = nil, nil
+
+		return nil, nil
+	}
+	m.text = text
+	m.match = m.spec.Re.FindSubmatchIndex(text)
+
+	return m.text, m.match
+}
+
+// NewRowExpr prepares e for rows, deduplicating pure repeated subexpressions
+// so each computes at most once per row.
+func NewRowExpr(e *Expr) *RowExpr {
+	memo := map[string]*rowNode{}
+	reMatches := map[string]*rowRegexMatch{}
+	structIDs := map[string]int{}
+	nextID := 0
+	intern := func(k []byte) int {
+		if id, ok := structIDs[string(k)]; ok {
+			return id
+		}
+		nextID++
+		structIDs[string(k)] = nextID
+
+		return nextID
+	}
+	var keyBuf []byte
+	var childIDs []int
+
+	var build func(e *Expr) (*rowNode, int, bool)
+	build = func(e *Expr) (*rowNode, int, bool) {
+		switch e.Op {
+		case OpColumn:
+			keyBuf = append(keyBuf[:0], byte(OpColumn), byte(e.Kind))
+			keyBuf = binary.AppendUvarint(keyBuf, uint64(len(e.Path)))
+			keyBuf = append(keyBuf, e.Path...)
+
+			return &rowNode{e: e}, intern(keyBuf), true
+		case OpLiteral:
+			keyBuf = append(keyBuf[:0], byte(OpLiteral), byte(e.Value.Kind), byte(btoi(e.Value.Bool)))
+			keyBuf = binary.LittleEndian.AppendUint64(keyBuf, uint64(e.Value.Int))
+			keyBuf = binary.LittleEndian.AppendUint64(keyBuf, math.Float64bits(e.Value.Float))
+			keyBuf = binary.AppendUvarint(keyBuf, uint64(len(e.Value.Bytes)))
+			keyBuf = append(keyBuf, e.Value.Bytes...)
+
+			return &rowNode{e: e}, intern(keyBuf), true
+		}
+
+		base := len(childIDs)
+		args := make([]*rowNode, len(e.Args))
+		pure := (e.Op != OpFunc || e.Name != "") && e.Op != OpIn && e.Op != OpInNum && e.Op != OpInSet
+		for i, a := range e.Args {
+			cn, cid, cpure := build(a)
+			args[i] = cn
+			childIDs = append(childIDs, cid)
+			pure = pure && cpure
+		}
+		cids := childIDs[base:]
+		defer func() { childIDs = childIDs[:base] }()
+
+		var key string
+		var sid int
+		if pure {
+			keyBuf = append(keyBuf[:0], byte(e.Op))
+			switch e.Op {
+			case OpFunc:
+				keyBuf = append(keyBuf, byte(btoi(e.Strict)))
+				keyBuf = binary.AppendUvarint(keyBuf, uint64(len(e.Name)))
+				keyBuf = append(keyBuf, e.Name...)
+			case OpMatch, OpMatchAny:
+				patKey := e.Pattern.AppendKey(nil)
+				keyBuf = binary.AppendUvarint(keyBuf, uint64(len(patKey)))
+				keyBuf = append(keyBuf, patKey...)
+			case OpAtLeast:
+				keyBuf = binary.LittleEndian.AppendUint64(keyBuf, uint64(e.Value.Int))
+			case OpExtract:
+				keyBuf = append(keyBuf, byte(btoi(e.EmptyOnMiss)))
+				keyBuf = binary.AppendVarint(keyBuf, int64(e.Group))
+				keyBuf = binary.AppendUvarint(keyBuf, uint64(len(e.Regex.Pattern)))
+				keyBuf = append(keyBuf, e.Regex.Pattern...)
+			}
+			keyBuf = binary.AppendUvarint(keyBuf, uint64(len(cids)))
+			for _, cid := range cids {
+				keyBuf = binary.AppendUvarint(keyBuf, uint64(cid))
+			}
+			key = string(keyBuf)
+			sid = intern(keyBuf)
+			if prev, ok := memo[key]; ok {
+				return prev, sid, true
+			}
+		}
+
+		n := &rowNode{e: e, args: args, vals: make([]Value, len(e.Args))}
+		switch e.Op {
+		case OpFunc:
+			n.fn = e.NewFunc()
+		case OpMatchAny:
+			n.number, n.numbered = e.Pattern.Number()
+		case OpExtract:
+			if pure {
+				var gk []byte
+				gk = binary.AppendUvarint(gk, uint64(cids[0]))
+				gk = binary.AppendUvarint(gk, uint64(len(e.Regex.Pattern)))
+				gk = append(gk, e.Regex.Pattern...)
+				rm, ok := reMatches[string(gk)]
+				if !ok {
+					rm = &rowRegexMatch{src: args[0], spec: e.Regex}
+					reMatches[string(gk)] = rm
+				}
+				n.reMatch = rm
+			}
+		}
+		if pure {
+			memo[key] = n
+		}
+
+		return n, sid, pure
 	}
 
-	return n
+	root, _, _ := build(e)
+	visited := map[*rowNode]bool{}
+	var countRefs func(n *rowNode)
+	countRefs = func(n *rowNode) {
+		if n == nil {
+			return
+		}
+		n.refs++
+		if visited[n] {
+			return
+		}
+		visited[n] = true
+		for _, a := range n.args {
+			countRefs(a)
+		}
+	}
+	countRefs(root)
+
+	return &RowExpr{root: root}
 }
 
 // Value returns what the expression computes for row: the zero Value where
 // it reads a field the row does not hold, and a Value of vec.KindNull where
 // it gives no value. The bytes of the value stay valid until the next call.
-func (x *RowExpr) Value(row Row) Value { return x.root.value(row) }
+func (x *RowExpr) Value(row Row) Value {
+	x.gen++
+
+	return x.root.value(row, x.gen)
+}
 
 // True reports whether row passes the expression as a filter: And, Or and
 // Not are two-valued there, and anything else passes where it is true.
-func (x *RowExpr) True(row Row) bool { return x.root.test(row) }
+func (x *RowExpr) True(row Row) bool {
+	x.gen++
 
-func (n *rowNode) test(row Row) bool {
+	return x.root.test(row, x.gen)
+}
+
+func (n *rowNode) test(row Row, gen uint64) bool {
 	switch n.e.Op {
 	case OpAnd:
 		for _, a := range n.args {
-			if !a.test(row) {
+			if !a.test(row, gen) {
 				return false
 			}
 		}
@@ -79,33 +233,33 @@ func (n *rowNode) test(row Row) bool {
 		return true
 	case OpOr:
 		for _, a := range n.args {
-			if a.test(row) {
+			if a.test(row, gen) {
 				return true
 			}
 		}
 
 		return false
 	case OpNot:
-		return !n.args[0].test(row)
+		return !n.args[0].test(row, gen)
 	case OpAtLeast:
 		need := n.e.Value.Int
 		for _, a := range n.args {
 			if need <= 0 {
 				break
 			}
-			if a.test(row) {
+			if a.test(row, gen) {
 				need--
 			}
 		}
 
 		return need <= 0
 	}
-	v := n.value(row)
+	v := n.value(row, gen)
 
 	return v.Kind == vec.KindBool && v.Bool
 }
 
-func (n *rowNode) value(row Row) Value {
+func (n *rowNode) value(row Row, gen uint64) Value {
 	e := n.e
 	switch e.Op {
 	case OpColumn:
@@ -121,52 +275,83 @@ func (n *rowNode) value(row Row) Value {
 		}
 
 		return e.Value
-	case OpMatchAny:
-		return boolValue(n.matchAny(row))
-	case OpAtLeast:
-		return boolValue(n.test(row))
-	case OpIn:
-		v := n.args[0].value(row)
-		if v.Kind != vec.KindString {
-			return Value{Kind: vec.KindNull}
-		}
-		_, found := e.Set[string(v.Bytes)]
-
-		return boolValue(found)
-	case OpInNum:
-		v := n.args[0].value(row)
-		switch v.Kind {
-		case vec.KindInt:
-			return boolValue(e.Nums.HasInt(v.Int) != e.Not)
-		case vec.KindFloat:
-			if v.Float != v.Float {
-				return Value{Kind: vec.KindNull}
-			}
-
-			return boolValue(e.Nums.HasFloat(v.Float) != e.Not)
-		}
-
-		return Value{Kind: vec.KindNull}
-	case OpInSet:
-		v := n.args[0].value(row)
-		if v.Kind != vec.KindString {
-			return Value{Kind: vec.KindNull}
-		}
-
-		return boolValue(e.ValueSet.ContainsBytes(v.Bytes) != e.Not)
 	}
-	for i, a := range n.args {
-		n.vals[i] = a.value(row)
+	if n.refs > 1 && n.gen == gen {
+		return n.cached
 	}
 	var v Value
-	if e.Op == OpFunc {
-		v, n.buf = n.fn(n.vals, n.buf[:0])
-	} else {
-		v, n.buf = scalarValue(e.Op, &e.Pattern, n.vals, n.buf[:0])
+	switch e.Op {
+	case OpMatchAny:
+		v = boolValue(n.matchAny(row))
+	case OpAtLeast:
+		v = boolValue(n.test(row, gen))
+	case OpIn:
+		arg := n.args[0].value(row, gen)
+		if arg.Kind != vec.KindString {
+			v = Value{Kind: vec.KindNull}
+		} else {
+			_, found := e.Set[string(arg.Bytes)]
+			v = boolValue(found)
+		}
+	case OpInNum:
+		arg := n.args[0].value(row, gen)
+		switch arg.Kind {
+		case vec.KindInt:
+			v = boolValue(e.Nums.HasInt(arg.Int) != e.Not)
+		case vec.KindFloat:
+			if arg.Float != arg.Float {
+				v = Value{Kind: vec.KindNull}
+			} else {
+				v = boolValue(e.Nums.HasFloat(arg.Float) != e.Not)
+			}
+		default:
+			v = Value{Kind: vec.KindNull}
+		}
+	case OpInSet:
+		arg := n.args[0].value(row, gen)
+		if arg.Kind != vec.KindString {
+			v = Value{Kind: vec.KindNull}
+		} else {
+			v = boolValue(e.ValueSet.ContainsBytes(arg.Bytes) != e.Not)
+		}
+	case OpExtract:
+		if n.reMatch != nil {
+			text, m := n.reMatch.eval(row, gen)
+			if m == nil {
+				if e.EmptyOnMiss {
+					v = Value{Kind: vec.KindString}
+				} else {
+					v = Value{Kind: vec.KindNull}
+				}
+			} else {
+				gi := e.Group * 2
+				if gi+1 >= len(m) || m[gi] < 0 {
+					v = Value{Kind: vec.KindString}
+				} else {
+					n.buf = append(n.buf[:0], text[m[gi]:m[gi+1]]...)
+					v = Value{Kind: vec.KindString, Bytes: n.buf}
+				}
+			}
+		} else {
+			arg := n.args[0].value(row, gen)
+			v, n.buf = evalExtractValue(e.Regex, e.Group, e.EmptyOnMiss, arg, n.buf[:0])
+		}
+	default:
+		for i, a := range n.args {
+			n.vals[i] = a.value(row, gen)
+		}
+		if e.Op == OpFunc {
+			v, n.buf = n.fn(n.vals, n.buf[:0])
+		} else {
+			v, n.buf = scalarValue(e.Op, &e.Pattern, n.vals, n.buf[:0])
+		}
+		// What a function computes is a null where it has no value.
+		if v.Kind == KindAny {
+			v.Kind = vec.KindNull
+		}
 	}
-	// What a function computes is a null where it has no value.
-	if v.Kind == KindAny {
-		v.Kind = vec.KindNull
+	if n.refs > 1 {
+		n.gen, n.cached = gen, v
 	}
 
 	return v

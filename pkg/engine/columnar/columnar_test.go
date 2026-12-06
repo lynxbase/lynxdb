@@ -606,3 +606,42 @@ func TestLatestUsesVerifiedTimesAcrossOverlappingBlocks(t *testing.T) {
 		}
 	}
 }
+
+func TestExtractAndSharedEvalParity(t *testing.T) {
+	tables := testData(t)
+	queries := []string{
+		`source=logs | rex field=msg "(?<first>\w+) (?<second>\w+)" | where first != 'not' | stats count() as n by first, second | sort first, second`,
+		`source=logs | parse msg '(?<head>[a-z]+) (?<tail>full|found)' | where head != '' | stats count() as n by head, tail | sort head, tail`,
+		`source=logs | grok msg '%{WORD:w1} %{WORD:w2}' | where w1 != 'not' | stats count() as n by w1, w2 | sort w1, w2`,
+		`source=logs | grok msg '%{WORD:w1} %{WORD:w2} %{WORD:w3}' | stats count() as n by w1, w2, w3 | sort w1, w2, w3`,
+		`source=logs | rex field=dur "(?<whole>\d+)(?:\.(?<frac>\d+))?" | stats count() as n by whole, frac | sort whole, frac`,
+		`source=logs | rex field=_time "(?<year>\d{4})-(?<month>\d{2})" | stats count() as n by year, month | sort year, month`,
+		`source=logs | stats count() as n by msg | rex field=msg "(?<w1>\w+) (?<w2>\w+)" | where w1 != 'not' | sort w1, w2, n`,
+		`source=logs | eval tag = concat(lower(host), ':', substr(msg, 1, 3)) | where tag != 'a:ser' | stats count() as n by tag | sort tag`,
+		`source=logs | eval r = replace(msg, 'o', 'O') | where r != '' | stats count() as n by r | sort r`,
+		`source=logs | eval r = upper(host) | eval r2 = r | stats count() as n by r, r2 | sort r, r2`,
+		`source=logs | eval x = if(status >= 400, concat(host, ':', level), 'ok') | where x != 'ok' | stats count() as n by x | sort x`,
+	}
+	for _, q := range queries {
+		compiled, err := query.Compile(q)
+		if err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+		colRes, err := Run(context.Background(), compiled.Plan, tables, Options{Now: testNow, Workers: 2})
+		if err != nil {
+			t.Fatalf("%s (columnar): %v", q, err)
+		}
+		if !colRes.Columnar {
+			t.Fatalf("%s: expected columnar execution", q)
+		}
+		rowRes, err := Run(context.Background(), compiled.Plan, tables, Options{Now: testNow, rows: true})
+		if err != nil {
+			t.Fatalf("%s (rows): %v", q, err)
+		}
+		got := render(colRes.Maps())
+		want := render(rowRes.Maps())
+		if got != want {
+			t.Errorf("%s\n columnar: %s\n rows:     %s", q, got, want)
+		}
+	}
+}

@@ -526,8 +526,8 @@ func (t *translator) fill(n *ir.FillNull) error {
 }
 
 // extract takes the columns that a regular expression captures in a text
-// as functions of the text, one for each column; a text without a match
-// gives them null, or the empty string where the node asks for it.
+// as OpExtract expressions sharing one compiled regex; a text without a
+// match gives them null, or the empty string where the node asks for it.
 func (t *translator) extract(n *ir.Extract) error {
 	if n.MaxMatches > 1 {
 		return unsupported("%s", n.Label())
@@ -536,11 +536,11 @@ func (t *translator) extract(n *ir.Extract) error {
 	if err != nil {
 		return unsupported("%s: %v", n.Label(), err)
 	}
-	capture, ok := ir.LookupFunc("regexp_extract")
-	otherwise, ok2 := ir.LookupFunc("coalesce")
-	if !ok || !ok2 {
-		return unsupported("%s", n.Label())
+	src, err := t.extractSource(n.Source)
+	if err != nil {
+		return err
 	}
+	spec := &exec.RegexSpec{Pattern: n.Pattern, Re: re}
 	// The columns are read from the text as it is before any of them is set.
 	cols := make([]*exec.Expr, len(n.Outputs))
 	for i, c := range n.Outputs {
@@ -548,19 +548,47 @@ func (t *translator) extract(n *ir.Extract) error {
 		if group < 0 {
 			return unsupported("%s, which has no group %s", n.Label(), c.Name)
 		}
-		var e ir.Expr = &ir.Call{Func: capture, Args: []ir.Expr{n.Source, ir.StringLit(n.Pattern), ir.IntLit(int64(group))}, T: ir.String}
-		if n.NoMatchEmpty {
-			e = &ir.Call{Func: otherwise, Args: []ir.Expr{e, ir.StringLit("")}, T: ir.String}
-		}
-		if cols[i], err = t.expr(e); err != nil {
-			return err
-		}
+		cols[i] = exec.Extract(src, spec, group, n.NoMatchEmpty)
 	}
 	for i, c := range n.Outputs {
 		t.set(c.Name, cols[i])
 	}
 
 	return nil
+}
+
+// extractSource translates the input of an ir.Extract, formatting timestamps
+// and durations as event.Value.String does since exec stores them as int64
+// nanoseconds.
+func (t *translator) extractSource(e ir.Expr) (*exec.Expr, error) {
+	switch e.Type().Kind {
+	case ir.KindTimestamp:
+		return t.native(func() exec.Func {
+			return func(args []exec.Value, buf []byte) (exec.Value, []byte) {
+				if args[0].Kind != vec.KindInt {
+					return exec.Value{Kind: vec.KindNull}, buf
+				}
+				start := len(buf)
+				buf = time.Unix(0, args[0].Int).UTC().AppendFormat(buf, time.RFC3339Nano)
+
+				return exec.Value{Kind: vec.KindString, Bytes: buf[start:]}, buf
+			}
+		}, "extract_timestamp", []ir.Expr{e}, true)
+	case ir.KindDuration:
+		return t.native(func() exec.Func {
+			return func(args []exec.Value, buf []byte) (exec.Value, []byte) {
+				if args[0].Kind != vec.KindInt {
+					return exec.Value{Kind: vec.KindNull}, buf
+				}
+				start := len(buf)
+				buf = append(buf, time.Duration(args[0].Int).String()...)
+
+				return exec.Value{Kind: vec.KindString, Bytes: buf[start:]}, buf
+			}
+		}, "extract_duration", []ir.Expr{e}, true)
+	}
+
+	return t.expr(e)
 }
 
 func (t *translator) rename(n *ir.RenameColumns) error {

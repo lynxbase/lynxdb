@@ -46,6 +46,8 @@
 package exec
 
 import (
+	"regexp"
+
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
 	"github.com/lynxbase/lynxdb/pkg/colstore/tokenfilter"
 	"github.com/lynxbase/lynxdb/pkg/vec"
@@ -101,11 +103,20 @@ const (
 	// OpAtLeast is true where at least Value.Int of its arguments are. It
 	// is a filter, two-valued as And and Or are there.
 	OpAtLeast
+	// OpExtract extracts capture group Group of Regex from its argument,
+	// giving null on no match or "" when EmptyOnMiss is set.
+	OpExtract
 
 	// opPlace is where a row is in the table, for reading its fields once
 	// the rows of the result are known.
 	opPlace
 )
+
+// RegexSpec holds a compiled regular expression shared by OpExtract nodes.
+type RegexSpec struct {
+	Pattern string
+	Re      *regexp.Regexp
+}
 
 // Expr is a node of an expression tree; which fields it uses depends on Op.
 type Expr struct {
@@ -137,8 +148,12 @@ type Expr struct {
 	// ValueSet holds the immutable set of an OpInSet node.
 	ValueSet *ValueSet
 	// Not negates membership in OpInNum and OpInSet (for non-null values).
-	Not  bool
-	Args []*Expr
+	Not bool
+	// Regex, Group, and EmptyOnMiss configure an OpExtract node.
+	Regex       *RegexSpec
+	Group       int
+	EmptyOnMiss bool
+	Args        []*Expr
 }
 
 // Func computes a value from the values of its arguments in one row; an
@@ -375,6 +390,12 @@ func IsMissing(a *Expr) *Expr { return call(OpIsMissing, a) }
 // IndexOf is how many characters precede the first occurrence of the string
 // needle in s, and has no value when there is none.
 func IndexOf(s, needle *Expr) *Expr { return call(OpIndexOf, s, needle) }
+
+// Extract returns capture group group of spec from x, or null on no match
+// (or "" when emptyOnMiss is set).
+func Extract(x *Expr, spec *RegexSpec, group int, emptyOnMiss bool) *Expr {
+	return &Expr{Op: OpExtract, Regex: spec, Group: group, EmptyOnMiss: emptyOnMiss, Args: []*Expr{x}}
+}
 
 // Total is the sum of the numbers that a column of an aggregate holds over
 // its groups: all of them in the filter above the aggregate, and those that

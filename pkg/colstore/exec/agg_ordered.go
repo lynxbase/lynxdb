@@ -453,6 +453,9 @@ func (w *worker) window(sb *colstore.SharedBlock, from, to int) {
 	w.shared, w.rows, w.from, w.whole = sb, to-from, from, from == 0 && to == sb.Rows
 	w.views, w.viewed = fit(w.views, len(w.state)), fit(w.viewed, len(w.state))
 	clear(w.viewed)
+	w.blockGen++
+	w.nextSelGen++
+	w.selGen = w.nextSelGen
 }
 
 // sharedColumn returns the rows of the open window that a column slot holds
