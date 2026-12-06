@@ -141,10 +141,12 @@ type sexpr struct {
 	// slot numbers the buffers of a computed node or a literal.
 	slot int
 	// newFunc makes the function of an OpFunc node, which fn numbers among
-	// those of the query and name identifies, as Expr.Name does.
+	// those of the query and name identifies, as Expr.Name does. strict is
+	// set when the node gives no value if any argument has none.
 	newFunc func() Func
 	fn      int
 	name    string
+	strict  bool
 }
 
 func compile(snap *colstore.Snapshot, plan Node) (*query, error) {
@@ -645,7 +647,7 @@ func (q *query) scanExpr(e *Expr, depth int, readsObject bool) (*sexpr, error) {
 		if e.NewFunc == nil || len(e.Args) == 0 {
 			return nil, unsupported("a function without an implementation or without arguments")
 		}
-		s := &sexpr{op: OpFunc, newFunc: e.NewFunc, fn: q.funcs, name: e.Name, depth: depth, slot: q.slots, kinds: allKinds}
+		s := &sexpr{op: OpFunc, newFunc: e.NewFunc, fn: q.funcs, name: e.Name, strict: e.Strict, depth: depth, slot: q.slots, kinds: allKinds}
 		q.slots++
 		q.funcs++
 		for i, a := range e.Args {
@@ -668,8 +670,9 @@ func (q *query) scanExpr(e *Expr, depth int, readsObject bool) (*sexpr, error) {
 				if err != nil {
 					return nil, err
 				}
-				// The function tells a null from a field that is not there.
-				if arg.op == OpColumn && arg.kind == KindAny {
+				// A non-strict function may tell a null from a field that is
+				// not there.
+				if !e.Strict && arg.op == OpColumn && arg.kind == KindAny {
 					arg.kinds |= nullBit
 				}
 			}
@@ -685,7 +688,7 @@ func (q *query) scanExpr(e *Expr, depth int, readsObject bool) (*sexpr, error) {
 	if len(e.Args) < least || (most >= 0 && len(e.Args) > most) {
 		return nil, unsupported("wrong number of arguments")
 	}
-	s := &sexpr{op: e.Op, pat: e.Pattern, depth: depth, slot: q.slots}
+	s := &sexpr{op: e.Op, pat: e.Pattern, strict: strict(e.Op), depth: depth, slot: q.slots}
 	q.slots++
 	switch e.Op {
 	case OpHourOfDay, OpAdd, OpSub, OpMul, OpDiv, OpMod:

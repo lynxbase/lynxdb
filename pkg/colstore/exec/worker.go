@@ -196,6 +196,9 @@ func newWorker(x *execution) *worker {
 		s.codes[i] = s.codes[i][:0]
 	}
 	s.outs, s.opers, s.vals = fit(s.outs, q.slots), s.opers[:0], s.vals[:0]
+	for i := range s.outs {
+		s.outs[i].empty()
+	}
 	s.sels = fit(s.sels, q.depth+3)
 	s.ints = fit(s.ints, q.depth+3)
 	s.valids = fit(s.valids, q.depth+3)

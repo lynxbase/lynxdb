@@ -101,7 +101,7 @@ func (t *translator) inList(x ir.Expr, list []ir.Expr, not bool) (*exec.Expr, er
 		return exec.In(arg, l.strs), nil
 	}
 
-	return exec.Call(func() exec.Func {
+	call := exec.Call(func() exec.Func {
 		return func(args []exec.Value, buf []byte) (exec.Value, []byte) {
 			is, known := l.holds(args[0])
 			if !known {
@@ -110,7 +110,10 @@ func (t *translator) inList(x ir.Expr, list []ir.Expr, not bool) (*exec.Expr, er
 
 			return exec.Value{Kind: vec.KindBool, Bool: is != not}, buf
 		}
-	}, arg), nil
+	}, arg)
+	call.Strict = true
+
+	return call, nil
 }
 
 func btoi(b bool) int {

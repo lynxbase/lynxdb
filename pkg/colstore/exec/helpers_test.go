@@ -300,6 +300,8 @@ func fn(name string, args ...*exec.Expr) *exec.Expr {
 				arg = ir.StringLit(string(v.Bytes))
 			case vec.KindBool:
 				arg = ir.BoolLit(v.Bool)
+			case vec.KindNull, exec.KindAny:
+				arg = ir.NullLit()
 			}
 		}
 		call.Args = append(call.Args, arg)
@@ -314,6 +316,7 @@ func fn(name string, args ...*exec.Expr) *exec.Expr {
 	}
 	e := exec.Call(newFunc, args...)
 	e.Name = name
+	e.Strict = irfunc.Strict(call)
 
 	return e
 }
@@ -325,7 +328,10 @@ func cast(to ir.Type, a *exec.Expr) *exec.Expr {
 		panic(err)
 	}
 
-	return exec.Call(newFunc, a)
+	e := exec.Call(newFunc, a)
+	e.Strict = true
+
+	return e
 }
 
 // nullIf is a unless it equals b.

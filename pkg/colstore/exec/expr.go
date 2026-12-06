@@ -117,6 +117,9 @@ type Expr struct {
 	// once the nodes of one name whose arguments are the same. A node
 	// without a name is computed on its own.
 	Name string
+	// Strict is set for an OpFunc node that gives no value when any argument
+	// has none, allowing the executor to skip absent and sparse rows.
+	Strict bool
 	// Set holds the strings of an OpIn node; nothing writes to it once the
 	// node is made.
 	Set  map[string]struct{}
@@ -142,7 +145,7 @@ func In(x *Expr, set map[string]struct{}) *Expr {
 func inCall(e *Expr) *Expr {
 	set := e.Set
 
-	return Call(func() Func {
+	c := Call(func() Func {
 		return func(args []Value, buf []byte) (Value, []byte) {
 			if args[0].Kind != vec.KindString {
 				return Value{Kind: vec.KindNull}, buf
@@ -152,6 +155,9 @@ func inCall(e *Expr) *Expr {
 			return boolValue(found), buf
 		}
 	}, e.Args...)
+	c.Strict = true
+
+	return c
 }
 
 // Call computes a function of at least one argument row by row.
