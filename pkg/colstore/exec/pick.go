@@ -153,7 +153,7 @@ func resolve(snap *colstore.Snapshot, q *query, located []*sexpr, cols []colVec,
 	if located == nil || n == 0 {
 		return nil
 	}
-	if q.byTime < 0 && n <= largePageRows && workers >= 12 && len(located) > 1 {
+	if (q.byTime < 0 || q.rowTop != nil) && n <= largePageRows && workers >= 12 && len(located) > 1 {
 		var fields []int
 		for i, e := range located {
 			if e != nil {
@@ -186,7 +186,7 @@ func resolveColumns(snap *colstore.Snapshot, q *query, located []*sexpr, cols []
 	defer resolvePool.Put(s)
 	workers = max(workers, 1)
 	var shared [pageDecoders]*resolver
-	pooled := q.agg == nil && (n > largePageRows || q.byTime < 0)
+	pooled := q.agg == nil && (n > largePageRows || q.byTime < 0 || q.rowTop != nil)
 	if pooled {
 		workers = min(workers, len(shared))
 		defer func() {

@@ -708,6 +708,12 @@ func (c *ColumnRef) Const() bool { return c.enc == encConst }
 // ConstBytes returns the single value of a const string or variant column.
 func (c *ColumnRef) ConstBytes() []byte { return c.constVal }
 
+// NoNaN reports whether c is a float column known to hold no NaN values, so
+// [MinFloat, MaxFloat] bounds every value it stores.
+func (c *ColumnRef) NoNaN() bool {
+	return !c.bad && c.Kind == vec.KindFloat && (c.flags&flagNoNaN != 0 || (c.enc == encConst && c.MinFloat <= c.MaxFloat))
+}
+
 // Block reads the columns of one block and reuses its buffers between blocks,
 // so it serves one goroutine at a time.
 type Block struct {

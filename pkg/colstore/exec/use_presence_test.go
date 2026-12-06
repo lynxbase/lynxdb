@@ -15,12 +15,14 @@ import (
 // non-filter paths that do not read values.
 func TestQueryUsePresence(t *testing.T) {
 	cases := []struct {
-		agg   *aggPlan
-		dedup *dedupPlan
+		agg    *aggPlan
+		dedup  *dedupPlan
+		rowTop *rowTopPlan
 	}{
-		{nil, nil},
-		{&aggPlan{}, nil},
-		{nil, &dedupPlan{}},
+		{nil, nil, nil},
+		{&aggPlan{}, nil, nil},
+		{nil, &dedupPlan{}, nil},
+		{nil, nil, &rowTopPlan{}},
 	}
 	for _, tc := range cases {
 		q := &query{
@@ -30,6 +32,7 @@ func TestQueryUsePresence(t *testing.T) {
 			filtered: 4,
 			agg:      tc.agg,
 			dedup:    tc.dedup,
+			rowTop:   tc.rowTop,
 		}
 		for _, scanText := range []bool{false, true} {
 			use, early := q.use(0, scanText)

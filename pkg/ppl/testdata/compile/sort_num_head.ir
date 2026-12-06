@@ -1,0 +1,4 @@
+Project(_time, latency_ms)
+└─ Limit(10)
+   └─ Sort(CAST(latency_ms AS float) DESC NULLS LAST)
+      └─ Scan(logs)

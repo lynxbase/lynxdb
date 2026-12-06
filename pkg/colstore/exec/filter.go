@@ -73,6 +73,70 @@ func (p *pred) ints(lo, hi int64) verdict {
 	return some
 }
 
+// floats is the verdict of a numeric comparison over float values whose
+// non-NaN entries lie in [lo, hi]; noNaN reports that the column holds no NaN.
+func (p *pred) floats(lo, hi float64, noNaN bool) verdict {
+	if math.IsNaN(lo) || math.IsNaN(hi) {
+		return some
+	}
+	f := p.f
+	if math.IsNaN(f) || lo > hi {
+		// Either the literal is NaN or every value in the column is NaN.
+		// Row-level IEEE-754 comparisons evaluate != to true and all others to false.
+		if p.op == OpNe {
+			return all
+		}
+
+		return none
+	}
+	switch p.op {
+	case OpEq:
+		if f < lo || f > hi {
+			return none
+		}
+		if noNaN && lo == hi && lo == f {
+			return all
+		}
+	case OpNe:
+		if f < lo || f > hi {
+			return all
+		}
+		if noNaN && lo == hi && lo == f {
+			return none
+		}
+	case OpLt:
+		if lo >= f {
+			return none
+		}
+		if noNaN && hi < f {
+			return all
+		}
+	case OpLe:
+		if lo > f {
+			return none
+		}
+		if noNaN && hi <= f {
+			return all
+		}
+	case OpGt:
+		if hi <= f {
+			return none
+		}
+		if noNaN && lo > f {
+			return all
+		}
+	case OpGe:
+		if hi < f {
+			return none
+		}
+		if noNaN && lo >= f {
+			return all
+		}
+	}
+
+	return some
+}
+
 func compareFloat(op Op, a, b float64) bool {
 	switch op {
 	case OpEq:
@@ -238,8 +302,19 @@ func (w *worker) decide(p *pred) verdict {
 				}
 			}
 		}
-		if v == none && p.onFloat && w.ref(p.path, vec.KindFloat) != nil {
-			return some
+		if v != all && p.onFloat {
+			if ref := w.ref(p.path, vec.KindFloat); ref != nil {
+				f := p.floats(ref.MinFloat, ref.MaxFloat, ref.NoNaN())
+				if f == all && ref.Count != w.rows {
+					f = some
+				}
+				switch {
+				case f == all:
+					return all
+				case f == some:
+					v = some
+				}
+			}
 		}
 
 		return v
@@ -1534,6 +1609,28 @@ func (w *worker) evalIntColumn(p *pred, depth int) (verdict, error) {
 }
 
 func (w *worker) evalFloatColumn(p *pred, depth int) (verdict, error) {
+	if w.shared == nil {
+		ref := w.ref(p.path, vec.KindFloat)
+		if ref == nil {
+			return none, nil
+		}
+		v := p.floats(ref.MinFloat, ref.MaxFloat, ref.NoNaN())
+		if v == none || (v == all && ref.Count == w.rows) {
+			return v, nil
+		}
+		if v == all {
+			valid, err := w.presence(p.path, vec.KindFloat)
+			if err != nil {
+				return none, err
+			}
+			if valid == nil {
+				return all, nil
+			}
+			vec.MaskFromBitmap(w.mask(depth), valid)
+
+			return some, nil
+		}
+	}
 	c, err := w.column(p.path, vec.KindFloat)
 	if err != nil || c == nil {
 		return none, err
