@@ -381,3 +381,60 @@ func TestReloadConfigAppliesQueryMaxLength(t *testing.T) {
 		t.Fatalf("code: got %v, want QUERY_TOO_LARGE", errObj["code"])
 	}
 }
+
+func TestReloadConfigAppliesQueryMaxMemory(t *testing.T) {
+	srv, cleanup := startTestServer(t)
+	defer cleanup()
+
+	var lines bytes.Buffer
+	for i := 0; i < 64; i++ {
+		fmt.Fprintf(&lines, `{"msg":"payload-%04d-%s"}`+"\n", i, strings.Repeat("x", 64))
+	}
+	if _, err := srv.db.AppendLines("main", lines.Bytes()); err != nil {
+		t.Fatalf("append: %v", err)
+	}
+	if err := srv.db.Sync(); err != nil {
+		t.Fatalf("sync: %v", err)
+	}
+
+	srv.cfgMu.RLock()
+	updated := *srv.runtimeCfg
+	srv.cfgMu.RUnlock()
+	updated.Query.MaxMemory = 512
+
+	restartRequired, err := srv.ReloadConfig(&updated)
+	if err != nil {
+		t.Fatalf("ReloadConfig: %v", err)
+	}
+	if slices.Contains(restartRequired, "query.max_memory") {
+		t.Fatalf("query.max_memory unexpectedly requires restart: %v", restartRequired)
+	}
+
+	body, _ := json.Marshal(map[string]interface{}{
+		"q": "source=main | fields msg",
+	})
+	resp, err := http.Post(fmt.Sprintf("http://%s/api/v1/query", srv.Addr()), "application/json", bytes.NewReader(body))
+	if err != nil {
+		t.Fatalf("POST: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusUnprocessableEntity {
+		t.Fatalf("status: got %d, want 422", resp.StatusCode)
+	}
+	var result map[string]interface{}
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	errObj, ok := result["error"].(map[string]interface{})
+	if !ok {
+		t.Fatalf("expected structured error, got %v", result)
+	}
+	if errObj["code"] != string(ErrCodeQueryMemoryLimit) {
+		t.Fatalf("code: got %v, want %s", errObj["code"], ErrCodeQueryMemoryLimit)
+	}
+	msg, _ := errObj["message"].(string)
+	if !strings.Contains(msg, "query.max_memory") {
+		t.Fatalf("message %q does not name query.max_memory", msg)
+	}
+}

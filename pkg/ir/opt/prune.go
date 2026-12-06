@@ -96,6 +96,20 @@ func prune(n ir.Node, req colSet) ir.Node {
 			in = next
 		}
 	case *ir.Aggregate:
+		if !req.all() && len(x.Groups) > 0 && len(x.Aggs) > 0 {
+			var kept []ir.NamedAgg
+			for _, a := range x.Aggs {
+				if colNeeded(req, a.Name) {
+					kept = append(kept, a)
+				}
+			}
+			if len(kept) < len(x.Aggs) {
+				cp := *x
+				cp.Aggs = kept
+				x = &cp
+				n = x
+			}
+		}
 		in = colSet{}
 		for _, g := range x.Groups {
 			in = in.addCols(g.Expr)
@@ -177,10 +191,50 @@ func prune(n ir.Node, req colSet) ir.Node {
 	case 0:
 		return n
 	case 1:
-		if pruned := prune(ins[0], in); pruned != ins[0] {
-			return n.WithInputs([]ir.Node{pruned})
+		pruned := prune(ins[0], in)
+		if pruned == ins[0] {
+			return n
 		}
-		return n
+		out := n.WithInputs([]ir.Node{pruned})
+		// If a child Aggregate dropped unreferenced aggregates, drop those
+		// removed columns from intermediate Project and RenameColumns nodes so
+		// closed-schema validation and columnar translation stay valid.
+		if s := pruned.Schema(); !s.Open {
+			switch p := out.(type) {
+			case *ir.Project:
+				if !p.Drop && !hasPattern(p.Names) {
+					kept := make([]string, 0, len(p.Names))
+					for _, name := range p.Names {
+						if _, ok := s.Resolve(name); ok {
+							kept = append(kept, name)
+						}
+					}
+					if len(kept) > 0 && len(kept) < len(p.Names) {
+						cp := *p
+						cp.Names = kept
+						out = &cp
+					}
+				}
+			case *ir.RenameColumns:
+				if !hasPatternRename(p.Renames) {
+					kept := make([]ir.Rename, 0, len(p.Renames))
+					for _, rn := range p.Renames {
+						if _, ok := s.Resolve(rn.From); ok {
+							kept = append(kept, rn)
+						}
+					}
+					if len(kept) == 0 {
+						out = pruned
+					} else if len(kept) < len(p.Renames) {
+						cp := *p
+						cp.Renames = kept
+						out = &cp
+					}
+				}
+			}
+		}
+
+		return out
 	}
 	var nins []ir.Node
 	for i, c := range ins {
@@ -197,6 +251,19 @@ func prune(n ir.Node, req colSet) ir.Node {
 		return n
 	}
 	return n.WithInputs(nins)
+}
+
+func colNeeded(req colSet, name string) bool {
+	if req[name] {
+		return true
+	}
+	for c := range req {
+		if hasObjectPrefix(c, name) {
+			return true
+		}
+	}
+
+	return false
 }
 
 func hasPattern(names []string) bool {

@@ -787,7 +787,9 @@ func (ow *orderedWorker) fromIndex(c *orderedCursor, p *part.Part, i int) bool {
 	}
 	rows, _, _ := p.BlockStats(i)
 	c.words = append(c.words[:0], w.q.agg.init...)
-	c.words[w.q.agg.rows] = int64(rows)
+	if w.q.agg.rows >= 0 {
+		c.words[w.q.agg.rows] = int64(rows)
+	}
 	c.starts, c.group = append(c.starts[:0], 0), append(c.group[:0], 0)
 	c.i, c.n, c.counted, c.listed = 0, 1, true, false
 	w.blocks++
@@ -846,7 +848,9 @@ func (ow *orderedWorker) fromPresence(c *orderedCursor, p *part.Part, i int, b *
 		c.cur[g] = c.key[g]
 	}
 	c.words = append(c.words[:0], w.q.agg.init...)
-	c.words[w.q.agg.rows] = int64(rows)
+	if w.q.agg.rows >= 0 {
+		c.words[w.q.agg.rows] = int64(rows)
+	}
 	c.starts, c.group = append(c.starts[:0], 0), append(c.group[:0], 0)
 	c.at, c.to = 0, 0
 	c.i, c.n, c.counted, c.listed = 0, 1, true, false
@@ -942,7 +946,9 @@ func (ow *orderedWorker) fromEntries(c *orderedCursor, p *part.Part, i int, b *p
 	}
 	n := max(0, to-from)
 	c.words = append(c.words[:0], w.q.agg.init...)
-	c.words[w.q.agg.rows] = int64(rows)
+	if w.q.agg.rows >= 0 {
+		c.words[w.q.agg.rows] = int64(rows)
+	}
 	c.group = sized(c.group, n)
 	clear(c.group)
 	c.at, c.to = 0, 0
@@ -1134,9 +1140,11 @@ func (ow *orderedWorker) chunk(c *orderedCursor) (bool, error) {
 		c.starts = append(c.starts, row)
 		c.group = append(c.group, gid[j])
 	}
-	c.words = sized(c.words, int(g)*stride)
-	for i := 0; i < int(g); i++ {
-		copy(c.words[i*stride:], w.q.agg.init)
+	if stride > 0 {
+		c.words = sized(c.words, int(g)*stride)
+		for i := 0; i < int(g); i++ {
+			copy(c.words[i*stride:], w.q.agg.init)
+		}
 	}
 	w.matched += int64(n)
 	fed := false
@@ -1240,7 +1248,10 @@ func (ow *orderedWorker) take(c *orderedCursor, edges *orderedEdges) {
 		for p := 0; same && p < o.groups; p++ {
 			same = string(c.cur[p]) == string(open.key[p])
 		}
-		state := c.words[int(run)*stride : (int(run)+1)*stride]
+		var state []int64
+		if stride > 0 {
+			state = c.words[int(run)*stride : (int(run)+1)*stride]
+		}
 		if same {
 			heap := &ow.w.agg.heap
 			plan.merge(heap, open.words, heap, state)
@@ -1312,7 +1323,9 @@ func (ow *orderedWorker) emitRuns(c *orderedCursor, from, end int) {
 				dst.appendBytes(vec.KindString, col.Bytes(int(c.starts[run])))
 			}
 		}
-		ow.states = append(ow.states, c.words[from*stride:to*stride]...)
+		if stride > 0 {
+			ow.states = append(ow.states, c.words[from*stride:to*stride]...)
+		}
 		if ow.count += to - from; ow.count >= orderedBatch {
 			ow.flush()
 		}
@@ -1364,7 +1377,10 @@ func (ow *orderedWorker) flush() {
 	if q.post != nil && !q.early {
 		out = ow.post.run(q, out, n)
 	}
-	ow.w.sink.add(out)
+	if err := ow.w.sink.add(out); err != nil {
+		// Error is recorded on the query budget and checked at merge boundaries.
+		_ = err
+	}
 	if len(plan.states) != 0 {
 		stride := len(plan.words)
 		for g := 0; g < ow.count; g++ {
@@ -1409,6 +1425,9 @@ func (ow *orderedWorker) merge(kr *colstore.KeyRange, edges *orderedEdges, b *pa
 		ow.down(i)
 	}
 	for len(ow.heap) > 0 {
+		if err := ow.w.x.budget.Err(); err != nil {
+			return err
+		}
 		c := ow.heap[0]
 		ow.take(c, edges)
 		if whole && len(ow.heap) == 1 && c.i == 0 && c.n > 2 {
@@ -1441,7 +1460,7 @@ func (ow *orderedWorker) merge(kr *colstore.KeyRange, edges *orderedEdges, b *pa
 	}
 	ow.flush()
 
-	return nil
+	return ow.w.x.budget.Err()
 }
 
 // runOrdered executes an aggregation in key order; it fails with errUnordered
@@ -1528,6 +1547,9 @@ func (x *execution) runOrdered(ctx context.Context, snap *colstore.Snapshot) (*R
 		last.emit(carry)
 	}
 	for i := range edges {
+		if err := x.budget.Err(); err != nil {
+			return nil, err
+		}
 		for _, e := range []*orderedGroup{&edges[i].first, &edges[i].last} {
 			if !e.set {
 				continue
@@ -1563,6 +1585,9 @@ func (x *execution) runOrdered(ctx context.Context, snap *colstore.Snapshot) (*R
 		last.emit(&orderedGroup{words: append([]int64(nil), plan.init...)})
 	}
 	last.flush()
+	if err := x.budget.Err(); err != nil {
+		return nil, err
+	}
 
 	res := &Result{}
 	var sinks []*sink

@@ -23,12 +23,28 @@ type Arena struct {
 	large [][]uint64
 	off   int // byte offset into the last slab
 	size  int
+	acct  Account
 }
 
 // NewArena returns an empty arena backed by pooled slabs.
 func NewArena() *Arena {
 	return &Arena{off: slabSize}
 }
+
+// NewArenaWithBudget returns an arena that charges carved allocations against
+// b under operator op and releases them on Free or Reset.
+func NewArenaWithBudget(b *Budget, op string) *Arena {
+	return &Arena{off: slabSize, acct: NewAccount(b, op)}
+}
+
+// SetBudget attaches b to a so future allocations charge against it under op
+// and Free releases every charged byte.
+func (a *Arena) SetBudget(b *Budget, op string) {
+	a.acct.Init(b, op)
+}
+
+// Budget returns the Budget attached to a, or nil.
+func (a *Arena) Budget() *Budget { return a.acct.budget }
 
 // Slice returns a zeroed slice owned by a.
 func Slice[T Scalar](a *Arena, length, capacity int) []T {
@@ -47,6 +63,9 @@ func carve[T Scalar](a *Arena, length, capacity int, zero bool) []T {
 		return nil
 	}
 	a.size += n
+	if a.acct.budget != nil {
+		_ = a.acct.Add(int64(n))
+	}
 	p := a.alloc(n, zero)
 
 	return unsafe.Slice((*T)(p), capacity)[:length]
@@ -85,6 +104,7 @@ func (a *Arena) Free() {
 	a.large = a.large[:0]
 	a.off = slabSize
 	a.size = 0
+	a.acct.ReleaseAll()
 }
 
 // Reset frees every allocation and makes a usable again.

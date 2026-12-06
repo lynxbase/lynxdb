@@ -11,6 +11,7 @@ func TestClassifyReloadChanges(t *testing.T) {
 
 	newCfg.Retention = Duration(14 * 24 * time.Hour)
 	newCfg.Query.MaxQueryLength = 256
+	newCfg.Query.MaxMemory = 512 * MB
 	newCfg.Query.MaxConcurrent = 64
 	newCfg.Query.JobTTL = time.Hour
 	newCfg.Ingest.Mode = "lightweight"
@@ -28,6 +29,7 @@ func TestClassifyReloadChanges(t *testing.T) {
 	changes := ClassifyReloadChanges(oldCfg, &newCfg)
 
 	assertContains(t, changes.HotReloaded, "query.max_query_length")
+	assertContains(t, changes.HotReloaded, "query.max_memory")
 	assertContains(t, changes.HotReloaded, "ingest.max_line_bytes")
 	assertContains(t, changes.HotReloaded, "ingest.splunk_hec.enabled")
 

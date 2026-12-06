@@ -112,6 +112,23 @@ type Result struct {
 	Stats      Stats
 }
 
+// RetainedBytes returns the heap capacity, in bytes, retained by the result's
+// columns.
+func (r *Result) RetainedBytes() int64 {
+	if r == nil {
+		return 0
+	}
+	var n int64
+	for i := range r.Columns {
+		c := &r.Columns[i]
+		n += int64(cap(c.Kinds))
+		n += 8 * int64(cap(c.values.Ints)+cap(c.values.Floats)+cap(c.values.Bools)+cap(c.values.Valid))
+		n += 4*int64(cap(c.strs.ends)) + 8*int64(cap(c.strs.wraps)) + int64(cap(c.strs.data))
+	}
+
+	return n
+}
+
 // Value returns the value at a row and column.
 func (r *Result) Value(row, col int) Value {
 	c := &r.Columns[col]

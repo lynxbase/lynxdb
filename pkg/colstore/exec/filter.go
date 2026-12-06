@@ -30,6 +30,8 @@ func (p *pred) test(v []byte) bool {
 		_, ok := p.set[string(v)]
 
 		return ok
+	case OpInSet:
+		return p.vset.ContainsBytes(v) != p.not
 	}
 	if p.lit.Kind != vec.KindString {
 		// A string compared with a number reads as the number it holds.
@@ -320,31 +322,7 @@ func (w *worker) decide(p *pred) verdict {
 
 		return v
 	case predNumIn:
-		v := none
-		if p.onInt {
-			if ref := w.ref(p.path, vec.KindInt); ref != nil {
-				v = p.nums.decideInts(ref.MinInt, ref.MaxInt)
-				if v == all && ref.Count != w.rows {
-					v = some
-				}
-			}
-		}
-		if v != all && p.onFloat {
-			if ref := w.ref(p.path, vec.KindFloat); ref != nil {
-				f := p.nums.decideFloats(ref.MinFloat, ref.MaxFloat, ref.NoNaN())
-				if f == all && ref.Count != w.rows {
-					f = some
-				}
-				switch {
-				case f == all:
-					return all
-				case f == some:
-					v = some
-				}
-			}
-		}
-
-		return v
+		return w.decideNumIn(p)
 	case predBool:
 		if w.ref(p.path, vec.KindBool) == nil {
 			return none
@@ -999,6 +977,9 @@ func (w *worker) evalAnd(p *pred, depth int, have bool) (verdict, error) {
 						used, err = w.matchSelected(sp, acc, w.selectedShare(sp))
 					case OpIn:
 						used, err = w.inSelected(sp, acc)
+					case OpInSet:
+						// Selected-row probing for OpInSet stays on evalStr /
+						// evalHex16InSet; packed selected-row probing is #284.
 					default:
 						if acc.listed && len(acc.list) <= w.rows/4 {
 							used, err = w.filterSelectedStrings(sp.path, acc, sp.test)
@@ -1809,6 +1790,70 @@ func (w *worker) evalStr(p *pred, depth int) (verdict, error) {
 	if d, ref := w.dictionary(p.path); d != nil {
 		return w.evalCodes(p, d, ref, depth)
 	}
+	if p.op == OpNe && p.lit.Kind == vec.KindString && w.shared == nil {
+		if s := p.path*kindSlots + int(vec.KindString) - 1; w.state[s] != slotDecoded {
+			if ref := w.ref(p.path, vec.KindString); ref != nil && !ref.Const() {
+				found, ok, err := w.b.FindEqual(ref, p.lit.Bytes, w.idx2[:0])
+				if err != nil {
+					return none, err
+				}
+				if w.idx2 = found; ok {
+					w.decoded = true
+					if len(found) == 0 {
+						if ref.Count == w.rows {
+							return all, nil
+						}
+						valid, err := w.presence(p.path, vec.KindString)
+						if err != nil {
+							return none, err
+						}
+						if valid == nil {
+							return all, nil
+						}
+						vec.MaskFromBitmap(w.mask(depth), valid)
+
+						return some, nil
+					}
+					if len(found) == ref.Count {
+						return none, nil
+					}
+					m := w.mask(depth)
+					if ref.Count == w.rows {
+						for i := range m {
+							m[i] = 0xFF
+						}
+					} else {
+						valid, err := w.presence(p.path, vec.KindString)
+						if err != nil {
+							return none, err
+						}
+						if valid == nil {
+							for i := range m {
+								m[i] = 0xFF
+							}
+						} else {
+							vec.MaskFromBitmap(m, valid)
+						}
+					}
+					for _, row := range found {
+						m[row] = 0
+					}
+
+					return some, nil
+				}
+			}
+		}
+	}
+	if p.op == OpInSet && w.shared == nil {
+		s := p.path*kindSlots + int(vec.KindString) - 1
+		if w.state[s] != slotDecoded {
+			if ref := w.ref(p.path, vec.KindString); ref != nil && !ref.Const() {
+				if v, ok, err := w.evalHex16InSet(p, ref, depth); ok || err != nil {
+					return v, err
+				}
+			}
+		}
+	}
 	c, err := w.column(p.path, vec.KindString)
 	if err != nil || c == nil {
 		return none, err
@@ -1884,6 +1929,30 @@ func (w *worker) evalDict(p *pred, c *vec.Column, depth int) verdict {
 			table[code] = 0xFF
 		}
 		matched = len(w.idx)
+	} else if p.op == OpInSet {
+		vs, neg := p.vset, p.not
+		minKey, maxKey := vs.MinKey(), vs.MaxKey()
+		for code := 0; code < n; code++ {
+			v := c.DictValue(code)
+			var hit bool
+			if bytes.Compare(v, minKey) >= 0 {
+				if bytes.Compare(v, maxKey) > 0 {
+					if neg {
+						for k := code; k < n; k++ {
+							table[k] = 0xFF
+						}
+						matched += n - code
+					}
+
+					break
+				}
+				hit = vs.ContainsBytes(v)
+			}
+			if hit != neg {
+				table[code] = 0xFF
+				matched++
+			}
+		}
 	} else {
 		for code := 0; code < n; code++ {
 			if p.test(c.DictValue(code)) {
@@ -2021,6 +2090,244 @@ func (w *worker) evalFloatColumn(p *pred, depth int) (verdict, error) {
 	return some, nil
 }
 
+// evalHex16InSet evaluates OpInSet directly over a packed 16-byte lowercase
+// hex string column without expanding 32-byte ASCII strings. It returns
+// ok == false when ref is not stored in a compatible packed hex format.
+func (w *worker) evalHex16InSet(p *pred, ref *part.ColumnRef, depth int) (verdict, bool, error) {
+	ok, err := w.b.DecodePackedHex16(ref, &w.hexCol)
+	if err != nil || !ok {
+		return none, false, err
+	}
+	w.decoded = true
+	hc := &w.hexCol
+	vs, neg := p.vset, p.not
+	switch hc.Layout {
+	case vec.Const:
+		var hit bool
+		if hc.HasEmpty {
+			hit = vs.ContainsEmpty()
+		} else {
+			hit = vs.ContainsHex16(hc.Values[0][0], hc.Values[0][1])
+		}
+		if hit == neg {
+			return none, true, nil
+		}
+		if hc.Valid == nil {
+			return all, true, nil
+		}
+		vec.MaskFromBitmap(w.mask(depth), hc.Valid)
+
+		return some, true, nil
+	case vec.Dict:
+		off := 0
+		if hc.HasEmpty {
+			off = 1
+		}
+		n := len(hc.Values) + off
+		w.table = sized(w.table, max(n, 256))
+		table := w.table
+		clear(table[:n])
+		matched := 0
+		if hc.HasEmpty && (vs.ContainsEmpty() != neg) {
+			table[0] = 0xFF
+			matched++
+		}
+		if !vs.HasHex() {
+			if neg {
+				for j := range hc.Values {
+					table[j+off] = 0xFF
+				}
+				matched += len(hc.Values)
+			}
+		} else {
+			minHex, maxHex := vs.MinHex(), vs.MaxHex()
+			for j, k := range hc.Values {
+				var hit bool
+				if part.CompareHex16(k, minHex) >= 0 {
+					if part.CompareHex16(k, maxHex) > 0 {
+						if neg {
+							for rem := j; rem < len(hc.Values); rem++ {
+								table[rem+off] = 0xFF
+							}
+							matched += len(hc.Values) - j
+						}
+
+						break
+					}
+					hit = vs.ContainsHex16(k[0], k[1])
+				}
+				if hit != neg {
+					table[j+off] = 0xFF
+					matched++
+				}
+			}
+		}
+		switch {
+		case matched == 0:
+			return none, true, nil
+		case matched == n && hc.Valid == nil:
+			return all, true, nil
+		case matched == n:
+			vec.MaskFromBitmap(w.mask(depth), hc.Valid)
+
+			return some, true, nil
+		}
+		m := w.mask(depth)
+		if len(hc.Codes8) != 0 {
+			vec.MaskLookup8(m, hc.Codes8, table)
+		} else {
+			vec.MaskLookup16(m, hc.Codes16, table)
+		}
+		if hc.Valid != nil && table[0] != 0 {
+			vec.MaskAndBitmap(m, hc.Valid)
+		}
+
+		return some, true, nil
+	}
+
+	// vec.Flat
+	if !vs.HasHex() {
+		if !neg {
+			if hc.Empty == nil || !vs.ContainsEmpty() {
+				return none, true, nil
+			}
+			vec.MaskFromBitmap(w.mask(depth), hc.Empty)
+
+			return some, true, nil
+		}
+		if hc.Empty == nil || !vs.ContainsEmpty() {
+			if hc.Valid == nil {
+				return all, true, nil
+			}
+			vec.MaskFromBitmap(w.mask(depth), hc.Valid)
+
+			return some, true, nil
+		}
+		m := w.mask(depth)
+		vec.MaskFromBitmap(m, hc.Empty)
+		vec.MaskNot(m, m)
+		if hc.Valid != nil {
+			vec.MaskAndBitmap(m, hc.Valid)
+		}
+
+		return some, true, nil
+	}
+
+	m := w.mask(depth)
+	vals := hc.Values[:w.rows]
+	hit := uint8(0)
+	switch {
+	case hc.Empty == nil && !neg:
+		for i, k := range vals {
+			var b uint8
+			if vs.ContainsHex16(k[0], k[1]) {
+				b = 0xFF
+			}
+			m[i] = b
+			hit |= b
+		}
+	case hc.Empty == nil && neg:
+		for i, k := range vals {
+			var b uint8
+			if !vs.ContainsHex16(k[0], k[1]) {
+				b = 0xFF
+			}
+			m[i] = b
+			hit |= b
+		}
+	default:
+		emptyMask := uint8(0)
+		if vs.ContainsEmpty() != neg {
+			emptyMask = 0xFF
+		}
+		for i, k := range vals {
+			var b uint8
+			if hc.Empty.Get(i) {
+				b = emptyMask
+			} else if vs.ContainsHex16(k[0], k[1]) != neg {
+				b = 0xFF
+			}
+			m[i] = b
+			hit |= b
+		}
+	}
+	if hit == 0 {
+		return none, true, nil
+	}
+	if hc.Valid != nil {
+		vec.MaskAndBitmap(m, hc.Valid)
+	}
+
+	return some, true, nil
+}
+
+func (p *pred) decideNumInInt(lo, hi int64) verdict {
+	v := p.nums.decideInts(lo, hi)
+	if !p.not {
+		return v
+	}
+	switch v {
+	case none:
+		return all
+	case all:
+		return none
+	default:
+		return some
+	}
+}
+
+func (p *pred) decideNumInFloat(lo, hi float64, noNaN bool) verdict {
+	if !p.not {
+		return p.nums.decideFloats(lo, hi, noNaN)
+	}
+	if math.IsNaN(lo) || math.IsNaN(hi) {
+		return some
+	}
+	if lo > hi {
+		// Every value in the column is NaN, which fails NOT IN.
+		return none
+	}
+	if !p.nums.HasFloats() || p.nums.maxFloat < lo || p.nums.minFloat > hi {
+		if noNaN {
+			return all
+		}
+
+		return some
+	}
+	if lo == hi && p.nums.HasFloat(lo) {
+		return none
+	}
+
+	return some
+}
+
+func (w *worker) decideNumIn(p *pred) verdict {
+	v := none
+	if p.onInt {
+		if ref := w.ref(p.path, vec.KindInt); ref != nil {
+			v = p.decideNumInInt(ref.MinInt, ref.MaxInt)
+			if v == all && ref.Count != w.rows {
+				v = some
+			}
+		}
+	}
+	if v != all && p.onFloat {
+		if ref := w.ref(p.path, vec.KindFloat); ref != nil {
+			f := p.decideNumInFloat(ref.MinFloat, ref.MaxFloat, ref.NoNaN())
+			if f == all && ref.Count != w.rows {
+				f = some
+			}
+			switch {
+			case f == all:
+				return all
+			case f == some:
+				v = some
+			}
+		}
+	}
+
+	return v
+}
 func (w *worker) evalNumIn(p *pred, depth int) (verdict, error) {
 	v := none
 	if p.onInt {
@@ -2054,7 +2361,7 @@ func (w *worker) evalIntInColumn(p *pred, depth int) (verdict, error) {
 		if ref == nil {
 			return none, nil
 		}
-		v := p.nums.decideInts(ref.MinInt, ref.MaxInt)
+		v := p.decideNumInInt(ref.MinInt, ref.MaxInt)
 		if v == none || (v == all && ref.Count == w.rows) {
 			return v, nil
 		}
@@ -2076,7 +2383,7 @@ func (w *worker) evalIntInColumn(p *pred, depth int) (verdict, error) {
 		return none, err
 	}
 	if c.Layout == vec.Const {
-		if !p.nums.HasInt(c.Ints[0]) {
+		if p.nums.HasInt(c.Ints[0]) == p.not {
 			return none, nil
 		}
 
@@ -2084,10 +2391,15 @@ func (w *worker) evalIntInColumn(p *pred, depth int) (verdict, error) {
 	}
 	m := w.mask(depth)
 	hit := uint8(0)
-	nums := p.nums.ints
+	neg := p.not
+	var nums map[int64]struct{}
+	if p.nums != nil {
+		nums = p.nums.ints
+	}
 	for i, n := range c.Ints[:w.rows] {
 		var b uint8
-		if _, ok := nums[n]; ok {
+		_, ok := nums[n]
+		if ok != neg {
 			b = 0xFF
 		}
 		m[i] = b
@@ -2109,7 +2421,7 @@ func (w *worker) evalFloatInColumn(p *pred, depth int) (verdict, error) {
 		if ref == nil {
 			return none, nil
 		}
-		v := p.nums.decideFloats(ref.MinFloat, ref.MaxFloat, ref.NoNaN())
+		v := p.decideNumInFloat(ref.MinFloat, ref.MaxFloat, ref.NoNaN())
 		if v == none || (v == all && ref.Count == w.rows) {
 			return v, nil
 		}
@@ -2131,7 +2443,8 @@ func (w *worker) evalFloatInColumn(p *pred, depth int) (verdict, error) {
 		return none, err
 	}
 	if c.Layout == vec.Const {
-		if !p.nums.HasFloat(c.Floats[0]) {
+		f := c.Floats[0]
+		if f != f || p.nums.HasFloat(f) == p.not {
 			return none, nil
 		}
 
@@ -2139,10 +2452,10 @@ func (w *worker) evalFloatInColumn(p *pred, depth int) (verdict, error) {
 	}
 	m := w.mask(depth)
 	hit := uint8(0)
-	nums := p.nums
+	nums, neg := p.nums, p.not
 	for i, f := range c.Floats[:w.rows] {
 		var b uint8
-		if nums.HasFloat(f) {
+		if f == f && nums.HasFloat(f) != neg {
 			b = 0xFF
 		}
 		m[i] = b

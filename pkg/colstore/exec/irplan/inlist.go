@@ -27,30 +27,69 @@ type listed struct {
 
 // inList returns the test of x for membership among the literals of list,
 // or nil for a list that is short or holds more than literals.
-func (t *translator) inList(x ir.Expr, list []ir.Expr, not, twoValued bool) (*exec.Expr, error) {
+func (t *translator) inList(x ir.Expr, list []ir.Expr, not, twoValued bool) (res *exec.Expr, err error) {
 	if len(list) <= listedComparisons {
 		return nil, nil
 	}
+	var before int64
+	if t.acct != nil {
+		before = t.acct.Held()
+		defer func() {
+			if err != nil || res == nil {
+				_ = t.acct.Set(before)
+			}
+		}()
+	}
 	l := &listed{}
-	for _, e := range list {
+	for i, e := range list {
+		if i&4095 == 0 && t.ctx != nil {
+			if err := t.ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
 		lit, ok := e.(*ir.Literal)
 		if !ok {
 			return nil, nil
 		}
 		if s, ok := lit.V.(string); ok {
 			if l.strs == nil {
+				if t.acct != nil {
+					if err := t.acct.ReserveNow(int64(len(list)) * 32); err != nil {
+						return nil, err
+					}
+				}
 				l.strs = make(map[string]struct{}, len(list))
 			}
-			l.strs[s], l.string = struct{}{}, true
+			if _, dup := l.strs[s]; !dup {
+				l.strs[s] = struct{}{}
+				if t.acct != nil {
+					if err := t.acct.Add(int64(len(s))); err != nil {
+						return nil, err
+					}
+				}
+			}
+			l.string = true
 			if l.texts == nil {
 				if n, ok := exec.NumberTextString(s); ok {
 					l.texts = exec.NewNumberSet()
 					l.texts.Add(n)
+					if t.acct != nil {
+						if err := t.acct.Add(32); err != nil {
+							return nil, err
+						}
+					}
 				} else {
 					l.text = true
 				}
-			} else if !l.texts.AddString(s) {
-				l.text = true
+			} else {
+				prev := l.texts.Len()
+				if !l.texts.AddString(s) {
+					l.text = true
+				} else if t.acct != nil && l.texts.Len() > prev {
+					if err := t.acct.Add(32); err != nil {
+						return nil, err
+					}
+				}
 			}
 
 			continue
@@ -67,6 +106,11 @@ func (t *translator) inList(x ir.Expr, list []ir.Expr, not, twoValued bool) (*ex
 		case vec.KindInt, vec.KindFloat:
 			if k, ok := exec.KeyOf(v); ok {
 				if l.numbers == nil {
+					if t.acct != nil {
+						if err := t.acct.ReserveNow(int64(len(list)) * 32); err != nil {
+							return nil, err
+						}
+					}
 					l.numbers = make(map[exec.NumberKey]struct{}, len(list))
 				}
 				l.numbers[k] = struct{}{}
@@ -74,6 +118,11 @@ func (t *translator) inList(x ir.Expr, list []ir.Expr, not, twoValued bool) (*ex
 			l.number = true
 		default:
 			l.other = true
+		}
+	}
+	if t.acct != nil {
+		if err := t.acct.Flush(); err != nil {
+			return nil, err
 		}
 	}
 	arg, err := t.expr(x)
