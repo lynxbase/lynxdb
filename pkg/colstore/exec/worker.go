@@ -665,38 +665,239 @@ func (q *query) use(i int, scanText bool) (part.Use, bool) {
 		return part.UseValues, false
 	case q.values[i]:
 		return part.UseBoth, true
-	case countsWords(q):
+	case q.countsWords:
 		return part.UseCounts, true
 	}
 
 	return part.UseLists, true
 }
 
+type earlyMode uint8
+
+const (
+	earlySkip earlyMode = iota
+	earlyCounts
+	earlyLists
+)
+
+// aheadEarly advises the filter's word-index paths when a block opens. For a
+// row-count query that may settle from WordIndex directories (q.countsWords),
+// it inspects block stats and token filters first so single-survivor blocks
+// advise UseCounts (skipping dictionary codes) while multi-survivor or
+// partially-filtered blocks upgrade to UseLists in one coalesced request.
+func (w *worker) aheadEarly() {
+	if !w.q.countsWords {
+		w.b.Ahead(w.wants[:w.early])
+
+		return
+	}
+	switch w.earlyWordMode(w.q.filter) {
+	case earlySkip:
+		return
+	case earlyCounts:
+		w.b.Ahead(w.wants[:w.early])
+	default:
+		var stack [8]part.Want
+		var buf []part.Want
+		if w.early <= len(stack) {
+			buf = stack[:w.early]
+		} else {
+			buf = make([]part.Want, w.early)
+		}
+		copy(buf, w.wants[:w.early])
+		for i := range buf {
+			if buf[i].Use == part.UseCounts {
+				buf[i].Use = part.UseLists
+			}
+		}
+		w.b.Ahead(buf)
+	}
+}
+
+// decideCheap settles p from block statistics, constants, and token filters
+// alone, without reading any block's WordIndex.
+func (w *worker) decideCheap(p *pred) verdict {
+	if w.shared != nil && p.kind >= predStrEq {
+		return some
+	}
+	switch p.kind {
+	case predAnd:
+		v := all
+		for _, a := range p.args {
+			switch w.decideCheap(a) {
+			case none:
+				return none
+			case some:
+				v = some
+			}
+		}
+
+		return v
+	case predOr:
+		v := none
+		for _, a := range p.args {
+			switch w.decideCheap(a) {
+			case all:
+				return all
+			case some:
+				v = some
+			}
+		}
+
+		return v
+	case predNot:
+		if p.within {
+			ref := w.ref(p.path, vec.KindString)
+			if ref == nil {
+				return none
+			}
+			switch w.decideCheap(p.args[0]) {
+			case none:
+				if ref.Count == w.rows {
+					return all
+				}
+			case all:
+				return none
+			}
+
+			return some
+		}
+		switch w.decideCheap(p.args[0]) {
+		case none:
+			return all
+		case all:
+			return none
+		}
+
+		return some
+	case predStrEq, predStr:
+		ref := w.ref(p.path, vec.KindString)
+		switch {
+		case ref == nil:
+			return none
+		case !ref.Const():
+			if w.filtersRuleOut(p) {
+				return none
+			}
+
+			return some
+		case !p.test(ref.ConstBytes()):
+			return none
+		case ref.Count == w.rows:
+			return all
+		}
+
+		return some
+	}
+
+	return w.decide(p)
+}
+
+// earlyWordMode reports whether the open block can skip early word-index
+// read-ahead, advise UseCounts (at most one surviving word branch), or upgrade
+// to UseLists (two or more surviving branches or an open non-word conjunct).
+func (w *worker) earlyWordMode(p *pred) earlyMode {
+	for {
+		switch p.kind {
+		case predAnd:
+			var open *pred
+			for _, a := range p.args {
+				switch w.decideCheap(a) {
+				case none:
+					return earlySkip
+				case all:
+					continue
+				default:
+					if open != nil {
+						return earlyLists
+					}
+					open = a
+				}
+			}
+			if open == nil {
+				return earlySkip
+			}
+			p = open
+		case predOr:
+			var open *pred
+			for _, a := range p.args {
+				switch w.decideCheap(a) {
+				case all:
+					return earlySkip
+				case none:
+					continue
+				default:
+					if open != nil {
+						return earlyLists
+					}
+					open = a
+				}
+			}
+			if open == nil {
+				return earlySkip
+			}
+			p = open
+		case predStr:
+			switch w.decideCheap(p) {
+			case none, all:
+				return earlySkip
+			}
+			if p.exact || p.prefixed {
+				return earlyCounts
+			}
+
+			return earlyLists
+		default:
+			return earlyLists
+		}
+	}
+}
+
 // countsWords reports whether a count of rows of q may take its number from
 // the directory of an index of words: whether it counts the rows of one
-// whole word or single-token prefix, alone or with conditions that may hold
-// for every row of a block.
+// whole word, single-token prefix, or disjunction of them, alone or with
+// conditions that may hold for every row of a block.
 func countsWords(q *query) bool {
 	if q.agg == nil || !q.agg.rowsOnly || len(q.agg.keys) != 0 || q.filter == nil {
 		return false
 	}
-	p := q.filter
-	if p.kind == predAnd {
-		p = nil
-		for _, a := range q.filter.args {
-			switch {
-			case a.kind == predStr && (a.exact || a.prefixed):
-				if p != nil {
-					return false
-				}
-				p = a
-			case looksUpWords(a):
+
+	return countsWordsPred(q.filter)
+}
+
+func countsWordsPred(p *pred) bool {
+	switch p.kind {
+	case predStr:
+		return p.exact || p.prefixed
+	case predAnd:
+		var word *pred
+		for _, a := range p.args {
+			if !looksUpWords(a) {
+				continue
+			}
+			if word != nil {
 				return false
 			}
+			word = a
 		}
+
+		return word != nil && countsWordsPred(word)
+	case predOr:
+		anyWord := false
+		for _, a := range p.args {
+			if !looksUpWords(a) {
+				continue
+			}
+			if !countsWordsPred(a) {
+				return false
+			}
+			anyWord = true
+		}
+
+		return anyWord
 	}
 
-	return p != nil && p.kind == predStr && (p.exact || p.prefixed)
+	return false
 }
 
 // looksUpWords reports whether p or a node under it looks up a word or prefix.

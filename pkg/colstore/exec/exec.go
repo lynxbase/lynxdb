@@ -541,7 +541,10 @@ func (x *execution) block(n int, p *part.Part, b *part.Block) error {
 	// before it first reads their index. The filter's other paths wait for
 	// aheadOpen, and the rest of the plan waits until a block matches rows.
 	if w.early > 0 {
-		b.Ahead(w.wants[:w.early])
+		w.aheadEarly()
+		if err := w.faulted(nil); err != nil {
+			return err
+		}
 	}
 	q := x.q
 	cut, miss := x.cuts(p, b), missFilter

@@ -45,6 +45,9 @@ type query struct {
 	// timed is set when the filter asks only for a time from minT to maxT.
 	timed      bool
 	minT, maxT int64
+	// countsWords is set when a row-count query can reduce its filter to a
+	// single WordIndex directory count on some or all blocks.
+	countsWords bool
 	agg        *aggPlan
 	// ordered is set when the aggregation can run in key order.
 	ordered *orderedPlan
@@ -341,6 +344,7 @@ func compile(snap *colstore.Snapshot, plan Node) (*query, error) {
 	}
 	q.optimizeScalars()
 	q.markScanAhead()
+	q.countsWords = countsWords(q)
 
 	return q, nil
 }
