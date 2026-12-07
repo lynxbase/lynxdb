@@ -508,7 +508,11 @@ func (q *query) aggregate(a *Aggregate) error {
 			}
 			out.pick, out.located = ap.pickWord(wordArgMin+wordOp(g.Func-ArgMin), out.arg, ap.order(by)), e
 		default:
-			if err := ap.allocate(&out, g); err != nil {
+			kinds := ap.args[out.arg].kinds
+			if (g.Func == Sum || g.Func == Avg) && e.op == OpColumn && e.kind == KindAny {
+				kinds = q.numericColumnKinds(q.paths[e.path], kinds)
+			}
+			if err := ap.allocate(&out, g, kinds); err != nil {
 				return err
 			}
 		}
@@ -573,10 +577,33 @@ func (q *query) countArg(e *Expr) *Expr {
 	return e
 }
 
+// numericColumnKinds narrows the sum or average accumulators only when
+// every part containing the path can account for all its stored kinds.
+func (q *query) numericColumnKinds(path string, fallback uint8) uint8 {
+	if q.snap == nil {
+		return fallback
+	}
+	var kinds uint8
+	for _, h := range q.snap.Parts() {
+		id, ok := h.PathID(path)
+		if !ok {
+			continue
+		}
+		stored, ok := h.CachedKinds(id)
+		if !ok {
+			return fallback
+		}
+		kinds |= stored
+	}
+	if kinds&textKinds == 0 {
+		return fallback
+	}
+	return kinds
+}
+
 // allocate gives aggregate g of argument out.arg the words and the states
 // that its function keeps; the functions that pick a row have theirs.
-func (ap *aggPlan) allocate(out *aggOut, g Agg) error {
-	kinds := ap.args[out.arg].kinds
+func (ap *aggPlan) allocate(out *aggOut, g Agg, kinds uint8) error {
 	var ints, floats wordOp
 	switch g.Func {
 	case Count:
