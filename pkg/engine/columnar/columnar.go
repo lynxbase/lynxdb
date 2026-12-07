@@ -410,7 +410,7 @@ func (r *run) source(scan *ir.Scan) (pipeline.Iterator, error) {
 		return nil, err
 	}
 	rowScan := scan
-	if scan.Columns != nil && len(scan.Columns) > 0 && !slices.Contains(scan.Columns, shred.RestPath) && snapshotHasPath(snap, shred.RestPath) {
+	if len(scan.Columns) > 0 && !slices.Contains(scan.Columns, shred.RestPath) && snapshotHasPath(snap, shred.RestPath) {
 		copied := *scan
 		copied.Columns = append(slices.Clone(scan.Columns), shred.RestPath)
 		rowScan = &copied
