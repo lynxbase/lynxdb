@@ -926,3 +926,65 @@ func BenchmarkUnlistedSummaryMayMatch(b *testing.B) {
 		}
 	})
 }
+
+func TestWordIndexOrWords(t *testing.T) {
+	paged := buildTuned(t, pagedDocs(16384), 16384, Options{}, smallPages)
+	grouped := buildPart(t, templatedDocs(4096), 4096, Options{})
+	for _, tc := range []struct {
+		name    string
+		p       *Part
+		col     string
+		grouped bool
+		entries bool
+	}{
+		{"flat", paged, "text", false, false},
+		{"dict", paged, "dict", false, true},
+		{"grouped", grouped, "line", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var blk Block
+			if err := tc.p.OpenBlock(0, &blk); err != nil {
+				t.Fatal(err)
+			}
+			id, ok := tc.p.PathID(tc.col)
+			if !ok {
+				t.Fatalf("missing %s column", tc.col)
+			}
+			ref, ok := blk.Column(id, vec.KindString)
+			if !ok {
+				t.Fatalf("missing %s ref", tc.col)
+			}
+			var x WordIndex
+			if ok, err := blk.WordIndex(ref, &x); err != nil || !ok {
+				t.Fatalf("WordIndex: ok=%v err=%v", ok, err)
+			}
+			if (x.groups != 0) != tc.grouped || x.Entries() != tc.entries {
+				t.Fatalf("groups=%d entries=%v, want grouped=%v entries=%v", x.groups, x.Entries(), tc.grouped, tc.entries)
+			}
+			if x.Words() < 4 {
+				t.Fatalf("too few listed words: %d", x.Words())
+			}
+			ids := []int{0, x.Words() / 3, (2 * x.Words()) / 3, x.Words() - 1}
+			want := make(vec.Bitmap, vec.BitmapWords(x.Universe()))
+			// Pre-populate one bit to verify OrWords preserves existing bits.
+			want.Set(0)
+			for _, wi := range ids {
+				rows, err := x.AppendList(wi, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, r := range rows {
+					want.Set(int(r))
+				}
+			}
+			got := make(vec.Bitmap, vec.BitmapWords(x.Universe()))
+			got.Set(0)
+			if err := x.OrWords(ids, got); err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(got, want) {
+				t.Fatalf("OrWords mismatch: got count %d, want %d", got.Count(), want.Count())
+			}
+		})
+	}
+}

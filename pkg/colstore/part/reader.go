@@ -169,24 +169,31 @@ func (g *filterGroup) keepSpan(key, from, to uint64) {
 	e.key.Store(key + 1)
 }
 
+// advisePages asks for pages [first, end) of the group through readAhead,
+// unless all of them were asked for since the pages were last let go of, and
+// reports whether it asked.
+func (g *filterGroup) advisePages(first, end uint64, readAhead func(off, n int)) bool {
+	for page := first; page < end; page++ {
+		if g.advised[page>>6].Load()>>(page&63)&1 == 0 {
+			from := first * filterPage
+			to := min(end*filterPage, g.size)
+			readAhead(int(g.off+from), int(to-from))
+			for p := first; p < end; p++ {
+				g.advised[p>>6].Or(1 << (p & 63))
+			}
+
+			return true
+		}
+	}
+
+	return false
+}
+
 // advise asks for the pages that hold the bytes from to of the group
 // through readAhead, unless all of them were asked for since the pages were
 // last let go of, and reports whether it asked.
 func (g *filterGroup) advise(from, to uint64, readAhead func(off, n int)) bool {
-	first, end := from/filterPage, (to+filterPage-1)/filterPage
-	all := true
-	for page := first; page < end && all; page++ {
-		all = g.advised[page>>6].Load()>>(page&63)&1 != 0
-	}
-	if all {
-		return false
-	}
-	readAhead(int(g.off+from), int(to-from))
-	for page := first; page < end; page++ {
-		g.advised[page>>6].Or(1 << (page & 63))
-	}
-
-	return true
+	return g.advisePages(from/filterPage, (to+filterPage-1)/filterPage, readAhead)
 }
 
 // aheadGroups is the number of groups after the one a lookup reads whose
@@ -1151,7 +1158,7 @@ func (p *Part) MayContainAnyTokenIn(i int, pathID uint32, kind vec.Kind, hashes 
 		return false, nil
 	}
 	if p.readAhead != nil {
-		p.aheadColumn(p.groupOf(i), pathID, kind, hashes[0])
+		p.aheadColumnHashes(p.groupOf(i), pathID, kind, hashes)
 	}
 
 	return p.holdsAny(g, f, hashes)
@@ -1365,6 +1372,35 @@ func (b *Block) Ahead(wants []Want) {
 	b.advise(b.spans)
 }
 
+// columnSpan returns the [from, to) filter-block span of (pathID, kind) inside
+// group g, populating g's span cache on first lookup.
+func (p *Part) columnSpan(g *filterGroup, key uint64, pathID uint32, kind vec.Kind) (from, to uint64) {
+	var known bool
+	from, to, known = g.span(key)
+	if known {
+		return from, to
+	}
+	from, to = math.MaxUint32, 0
+	for b := int(g.first); b < int(g.first+g.blocks); b++ {
+		_, first, end := p.blockFilters(b)
+		var f int
+		if pathID == noPath && kind == vec.KindInt {
+			f = p.numberFilter(first, end)
+		} else {
+			f, _ = p.columnFilter(first, end, pathID, kind)
+		}
+		if f >= 0 {
+			e := p.filters[f*filterEntrySize:]
+			pieces, before := uint64(binary.LittleEndian.Uint32(e[8:])), uint64(binary.LittleEndian.Uint32(e[12:]))
+			from, to = min(from, before), max(to, before+pieces)
+		}
+	}
+	from = min(from, to)
+	g.keepSpan(key, from, to)
+
+	return from, to
+}
+
 // aheadColumn asks for the pages that lookups of hash in the filters of one
 // column read in group gi and in the groups after it. The pieces of the
 // column's filters lie side by side in a stripe, block after block.
@@ -1372,34 +1408,68 @@ func (p *Part) aheadColumn(gi int, pathID uint32, kind vec.Kind, hash uint64) {
 	key := uint64(pathID)<<8 | uint64(kind)
 	ask := func(j int) bool {
 		g := &p.groups[j]
-		from, to, known := g.span(key)
-		if !known {
-			from, to = math.MaxUint32, 0
-			for b := int(g.first); b < int(g.first+g.blocks); b++ {
-				_, first, end := p.blockFilters(b)
-				var f int
-				if pathID == noPath && kind == vec.KindInt {
-					f = p.numberFilter(first, end)
-				} else {
-					f, _ = p.columnFilter(first, end, pathID, kind)
-				}
-				if f >= 0 {
-					e := p.filters[f*filterEntrySize:]
-					pieces, before := uint64(binary.LittleEndian.Uint32(e[8:])), uint64(binary.LittleEndian.Uint32(e[12:]))
-					from, to = min(from, before), max(to, before+pieces)
-				}
-			}
-			from = min(from, to)
-			g.keepSpan(key, from, to)
-		}
+		from, to := p.columnSpan(g, key, pathID, kind)
 		// A group without the column has nothing to ask for, and the
 		// groups after it are looked at.
 		if to == 0 {
 			return true
 		}
 		at := uint64(tokenfilter.Block(hash, int(g.stripes))) * g.stripe
+		lo := at + from
+		first := lo / pageBlocks
+		end := first + 1
+		if lo-first*pageBlocks+(to-from) > pageBlocks {
+			end = (at+to-1)/pageBlocks + 1
+		}
 
-		return g.advise((at+from)/pageBlocks*filterPage, min(((at+to-1)/pageBlocks+1)*filterPage, g.size), p.readAhead)
+		return g.advisePages(first, end, p.readAhead)
+	}
+	p.aheadFrom(gi, ask)
+}
+
+// aheadColumnHashes asks for the pages that lookups of hashes in one column
+// read in group gi and the groups after it, deduplicating stripes per group.
+func (p *Part) aheadColumnHashes(gi int, pathID uint32, kind vec.Kind, hashes []uint64) {
+	if len(hashes) == 1 {
+		p.aheadColumn(gi, pathID, kind, hashes[0])
+
+		return
+	}
+	key := uint64(pathID)<<8 | uint64(kind)
+	ask := func(j int) bool {
+		g := &p.groups[j]
+		from, to := p.columnSpan(g, key, pathID, kind)
+		if to == 0 {
+			return true
+		}
+		var seen [4]uint64
+		asked := false
+		stripes := int(g.stripes)
+		span := to - from
+		for _, h := range hashes {
+			stripe := uint64(tokenfilter.Block(h, stripes))
+			if stripe < 256 {
+				word, bit := stripe>>6, uint64(1)<<(stripe&63)
+				if seen[word]&bit != 0 {
+					continue
+				}
+				seen[word] |= bit
+			}
+			at := stripe * g.stripe
+			lo := at + from
+			first := lo / pageBlocks
+			end := first + 1
+			if lo-first*pageBlocks+span > pageBlocks {
+				end = (at+to-1)/pageBlocks + 1
+			} else if g.advised[first>>6].Load()>>(first&63)&1 != 0 {
+				continue
+			}
+			if g.advisePages(first, end, p.readAhead) {
+				asked = true
+			}
+		}
+
+		return asked
 	}
 	p.aheadFrom(gi, ask)
 }
@@ -1419,12 +1489,6 @@ func (p *Part) aheadFrom(gi int, ask func(group int) bool) {
 	for j := gi + 1; j <= last; j++ {
 		ask(j)
 	}
-}
-
-// aheadStripe asks for the stripe that lookups of hashes in every filter of
-// the blocks read in group gi and in the groups after it.
-func (p *Part) aheadStripe(gi int, hashes []uint64) {
-	p.aheadStripeFirst(gi, hashes, nil)
 }
 
 func firstHash(hashes, prefixes []uint64) (uint64, bool) {
@@ -1453,6 +1517,42 @@ func (p *Part) aheadStripeFirst(gi int, hashes, prefixes []uint64) {
 		to := min(((stripe+1)*g.stripe+pageBlocks-1)/pageBlocks*filterPage, g.size)
 
 		return g.advise(from, to, p.readAhead)
+	})
+}
+
+// aheadStripes asks for the stripes that lookups of hashes read in group gi
+// and the groups after it, deduplicating stripes per group.
+func (p *Part) aheadStripes(gi int, hashes []uint64) {
+	if p.readAhead == nil || len(hashes) == 0 {
+		return
+	}
+	if len(hashes) == 1 {
+		p.aheadStripeFirst(gi, hashes, nil)
+
+		return
+	}
+	p.aheadFrom(gi, func(j int) bool {
+		g := &p.groups[j]
+		var seen [4]uint64
+		asked := false
+		stripes := int(g.stripes)
+		for _, h := range hashes {
+			stripe := uint64(tokenfilter.Block(h, stripes))
+			if stripe < 256 {
+				word, bit := stripe>>6, uint64(1)<<(stripe&63)
+				if seen[word]&bit != 0 {
+					continue
+				}
+				seen[word] |= bit
+			}
+			from := stripe * g.stripe / pageBlocks * filterPage
+			to := min(((stripe+1)*g.stripe+pageBlocks-1)/pageBlocks*filterPage, g.size)
+			if g.advise(from, to, p.readAhead) {
+				asked = true
+			}
+		}
+
+		return asked
 	})
 }
 
@@ -1495,17 +1595,31 @@ func (p *Part) holdsWithPrefixes(g *filterGroup, f int, hashes, prefixes []uint6
 
 // holds reports whether filter f of group g may hold every token of hashes.
 func (p *Part) holds(g *filterGroup, f int, hashes []uint64) (bool, error) {
+	e := p.filters[f*filterEntrySize:]
+	pieces, before := uint64(binary.LittleEndian.Uint32(e[8:])), uint64(binary.LittleEndian.Uint32(e[12:]))
 	cells := p.filterCells(f)
+	stripes := int(g.stripes)
+	perStripe := uint64(cells) / g.stripes
+	size := pieces / perStripe
 	for _, h := range hashes {
-		n, size := p.cellOf(g, f, h)
-		if err := p.checkPages(g, n, size); err != nil {
-			return false, err
-		}
-		may := false
-		if at := n % pageBlocks; at+size <= pageBlocks {
-			from := g.off + n/pageBlocks*filterPage + (1+at)*tokenfilter.BlockBytes
+		stripe := uint64(tokenfilter.Block(h, stripes))
+		cell := uint64(tokenfilter.Block(h, cells))
+		n := stripe*g.stripe + before + (cell-stripe*perStripe)*size
+		pg := n / pageBlocks
+		at := n - pg*pageBlocks
+		var may bool
+		if at+size <= pageBlocks {
+			if g.sound[pg>>6].Load()>>(pg&63)&1 == 0 {
+				if err := p.checkPages(g, n, size); err != nil {
+					return false, err
+				}
+			}
+			from := g.off + pg*filterPage + (1+at)*tokenfilter.BlockBytes
 			may = tokenfilter.CellMayContain(p.blocks[from:from+size*tokenfilter.BlockBytes], h, cells)
 		} else {
+			if err := p.checkPages(g, n, size); err != nil {
+				return false, err
+			}
 			may = p.splitCellMayContain(g, n, size, h, cells)
 		}
 		if !may {
@@ -1519,17 +1633,31 @@ func (p *Part) holds(g *filterGroup, f int, hashes []uint64) (bool, error) {
 // holdsAny reports whether filter f of group g may hold at least one token of
 // hashes.
 func (p *Part) holdsAny(g *filterGroup, f int, hashes []uint64) (bool, error) {
+	e := p.filters[f*filterEntrySize:]
+	pieces, before := uint64(binary.LittleEndian.Uint32(e[8:])), uint64(binary.LittleEndian.Uint32(e[12:]))
 	cells := p.filterCells(f)
+	stripes := int(g.stripes)
+	perStripe := uint64(cells) / g.stripes
+	size := pieces / perStripe
 	for _, h := range hashes {
-		n, size := p.cellOf(g, f, h)
-		if err := p.checkPages(g, n, size); err != nil {
-			return false, err
-		}
-		may := false
-		if at := n % pageBlocks; at+size <= pageBlocks {
-			from := g.off + n/pageBlocks*filterPage + (1+at)*tokenfilter.BlockBytes
+		stripe := uint64(tokenfilter.Block(h, stripes))
+		cell := uint64(tokenfilter.Block(h, cells))
+		n := stripe*g.stripe + before + (cell-stripe*perStripe)*size
+		pg := n / pageBlocks
+		at := n - pg*pageBlocks
+		var may bool
+		if at+size <= pageBlocks {
+			if g.sound[pg>>6].Load()>>(pg&63)&1 == 0 {
+				if err := p.checkPages(g, n, size); err != nil {
+					return false, err
+				}
+			}
+			from := g.off + pg*filterPage + (1+at)*tokenfilter.BlockBytes
 			may = tokenfilter.CellMayContain(p.blocks[from:from+size*tokenfilter.BlockBytes], h, cells)
 		} else {
+			if err := p.checkPages(g, n, size); err != nil {
+				return false, err
+			}
 			may = p.splitCellMayContain(g, n, size, h, cells)
 		}
 		if may {
@@ -1636,7 +1764,7 @@ func (p *Part) MayContainAnyToken(i int, hashes []uint64) (bool, error) {
 		return true, nil
 	}
 	g, f, end := p.blockFilters(i)
-	p.aheadStripe(p.groupOf(i), hashes)
+	p.aheadStripes(p.groupOf(i), hashes)
 	for ; f < end; f++ {
 		if e := p.filters[f*filterEntrySize:]; binary.LittleEndian.Uint32(e) == noPath && vec.Kind(e[4]) == vec.KindInt {
 			continue

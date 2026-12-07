@@ -45,7 +45,10 @@ type query struct {
 	// timed is set when the filter asks only for a time from minT to maxT.
 	timed      bool
 	minT, maxT int64
-	agg        *aggPlan
+	// countsWords is set when a row-count query can reduce its filter to a
+	// single WordIndex directory count on some or all blocks.
+	countsWords bool
+	agg         *aggPlan
 	// ordered is set when the aggregation can run in key order.
 	ordered *orderedPlan
 	// timeKeys is set when a block can count its rows from its rows by
@@ -341,6 +344,7 @@ func compile(snap *colstore.Snapshot, plan Node) (*query, error) {
 	}
 	q.optimizeScalars()
 	q.markScanAhead()
+	q.countsWords = countsWords(q)
 
 	return q, nil
 }
@@ -930,14 +934,14 @@ func longestToken(p *pred) int {
 	return p.pat.LongestToken()
 }
 
-// minPass is the fewest words of one column that an Or may search in one
-// pass rather than a pass per word, which it does in a block where the
-// first word is in more than one row in eight. A pass per word runs at about
-// 6 GB/s for a word in no value and 4 GB/s for one in many, one pass for all
-// at about 2 GB/s (BenchmarkWords, log-like values of 80 bytes). On Hacker
-// News comments, 8 frequent words took 13.7 ms in one pass against 59.3 ms,
-// and 3 words of 0.1 to 1% of rows 25.2 ms against 15.3 ms.
-const minPass = 4
+// minPass is the fewest surviving unlisted words of one column that an Or
+// searches in a single tokenfilter.Words pass rather than per-word passes.
+// On BenchmarkWords (16,384 log-like 80-byte values, scalar SWAR), one pass
+// beats per-word from k=2 upward for both rare (12.4 vs 2.5 GB/s at k=2,
+// 5.3 vs 0.8 GB/s at k=8) and frequent sets (4.8 vs 1.9 GB/s at k=2, 2.3 vs
+// 0.4 GB/s at k=8), and grouping from k=2 also enables listed-first entry
+// bitset accumulation on indexed blocks.
+const minPass = 2
 
 // wordPass is the arguments of an Or that search the string column at
 // path for an ASCII word each, and the matcher of their words.
@@ -1589,7 +1593,10 @@ func tokenTest(e *Expr) (colstore.TokenTest, bool) {
 		switch {
 		case len(t.Args) == 0 || t.Or && need < 1:
 			return colstore.TokenTest{}, false
-		case len(t.Args) == 1 && (!t.Or || need == 1):
+		case t.Or && need == 1 && len(t.Args) >= 2 && len(t.Args) <= maxTestLeaves:
+			t.Args = collapseOrTokens(t.Args)
+		}
+		if len(t.Args) == 1 && (!t.Or || need == 1) {
 			return t.Args[0], true
 		}
 		if t.Or {
@@ -1631,6 +1638,128 @@ func tokenTest(e *Expr) (colstore.TokenTest, bool) {
 	}
 
 	return colstore.TokenTest{Set: sets[0]}, true
+}
+
+// collapsibleOrLeaf reports whether t can merge into a same-path Any-token
+// leaf without changing counted-column or prefix-filter semantics.
+func collapsibleOrLeaf(t *colstore.TokenTest) bool {
+	if len(t.Args) != 0 || t.Set.Numbered || len(t.Set.Prefixes) != 0 || t.Set.Value != nil {
+		return false
+	}
+
+	return len(t.Set.Hashes) == 1 || (t.Set.Any && len(t.Set.Hashes) > 0)
+}
+
+// collapseOrTokens merges collapsible leaves of a Need==1 OpOr that target the
+// same column path into one ColumnTokens{Any: true} leaf per path so block
+// admission calls MayContainAnyTokenIn once instead of MayContainTokensIn per
+// leaf.
+func collapseOrTokens(args []colstore.TokenTest) []colstore.TokenTest {
+	type group struct {
+		path      string
+		first     int
+		leaves    int
+		hashes    []uint64
+		matches   []func([]byte) bool
+		allMatch  bool
+		overLimit bool
+	}
+	var groups []group
+	for i := range args {
+		a := &args[i]
+		if !collapsibleOrLeaf(a) {
+			continue
+		}
+		g := -1
+		for k := range groups {
+			if groups[k].path == a.Set.Path {
+				g = k
+
+				break
+			}
+		}
+		if g < 0 {
+			g = len(groups)
+			groups = append(groups, group{path: a.Set.Path, first: i, allMatch: true})
+		}
+		gr := &groups[g]
+		gr.leaves++
+		if gr.overLimit {
+			continue
+		}
+		for _, h := range a.Set.Hashes {
+			if !slices.Contains(gr.hashes, h) {
+				if len(gr.hashes) >= maxTestLeaves {
+					gr.overLimit = true
+
+					break
+				}
+				gr.hashes = append(gr.hashes, h)
+			}
+		}
+		if a.Set.Match == nil {
+			gr.allMatch = false
+		} else if gr.allMatch {
+			gr.matches = append(gr.matches, a.Set.Match)
+		}
+	}
+	merged := false
+	for k := range groups {
+		if groups[k].leaves >= 2 && !groups[k].overLimit {
+			merged = true
+
+			break
+		}
+	}
+	if !merged {
+		return args
+	}
+	out := make([]colstore.TokenTest, 0, len(args))
+	for i := range args {
+		a := &args[i]
+		if !collapsibleOrLeaf(a) {
+			out = append(out, *a)
+
+			continue
+		}
+		var gr *group
+		for k := range groups {
+			if groups[k].path == a.Set.Path {
+				gr = &groups[k]
+
+				break
+			}
+		}
+		if gr.leaves < 2 || gr.overLimit {
+			out = append(out, *a)
+
+			continue
+		}
+		if i != gr.first {
+			continue
+		}
+		var match func([]byte) bool
+		if gr.allMatch && len(gr.matches) > 0 {
+			fns := gr.matches
+			match = func(v []byte) bool {
+				for _, fn := range fns {
+					if fn(v) {
+						return true
+					}
+				}
+
+				return false
+			}
+		}
+		out = append(out, colstore.TokenTest{Set: colstore.ColumnTokens{
+			Path:   gr.path,
+			Hashes: gr.hashes,
+			Match:  match,
+			Any:    true,
+		}})
+	}
+
+	return out
 }
 
 // inList returns the path and the strings, ascending, of an OpIn of a

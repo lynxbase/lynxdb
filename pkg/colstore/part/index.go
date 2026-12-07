@@ -1533,6 +1533,46 @@ func (x *WordIndex) AppendRange(lo, hi int, dst []uint32) ([]uint32, error) {
 	return union.AppendSet(dst), nil
 }
 
+// OrWords sets in dst every value holding any word in ids: rows of the block
+// for a flat chunk, entries of a dictionary. dst must hold at least
+// vec.BitmapWords(x.Universe()) words; pre-existing bits in dst are preserved.
+func (x *WordIndex) OrWords(ids []int, dst vec.Bitmap) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	if err := x.loadLists(); err != nil {
+		return err
+	}
+	if x.groups != 0 {
+		member := grow(x.member, (x.groups+63)/64)
+		clear(member)
+		x.member = member
+		for _, i := range ids {
+			meta := binary.LittleEndian.Uint16(x.meta[i*wordEntry+2:])
+			list := x.decoded[x.offs[i] : x.offs[i]+uint32(meta&maxListBytes)]
+			if err := orListBitmap(member, list, uint16(meta>>14), x.groups); err != nil {
+				return err
+			}
+		}
+		for r, k := range x.codes {
+			if member[k>>6]&(1<<(k&63)) != 0 {
+				dst[r>>6] |= 1 << (uint(r) & 63)
+			}
+		}
+
+		return nil
+	}
+	for _, i := range ids {
+		meta := binary.LittleEndian.Uint16(x.meta[i*wordEntry+2:])
+		list := x.decoded[x.offs[i] : x.offs[i]+uint32(meta&maxListBytes)]
+		if err := orListBitmap(dst, list, uint16(meta>>14), x.universe); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
 // orListBitmap sets in dst every value of a list in form among universe values.
 func orListBitmap(dst []uint64, list []byte, form uint16, universe int) error {
 	switch form {

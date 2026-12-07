@@ -73,7 +73,6 @@ func (w *worker) listedPrefix(p *pred) (*part.WordIndex, *part.ColumnRef, int, i
 		return nil, nil, 0, 0, false, nil
 	}
 	e.state, e.lo, e.hi = prefixRange, int32(lo), int32(hi)
-	w.wordsByList++
 
 	return x, ref, lo, hi, true, nil
 }
@@ -108,7 +107,6 @@ func (w *worker) listedWord(p *pred) (*part.WordIndex, int, bool, error) {
 		return nil, 0, false, nil
 	}
 	w.wordAt[p.probe] = int32(i + 1)
-	w.wordsByList++
 
 	return x, i, true, nil
 }
@@ -171,6 +169,7 @@ func (w *worker) evalListed(p *pred, depth int) (verdict, bool, error) {
 		if lo == hi {
 			return none, true, nil
 		}
+		w.wordsByList++
 		w.decoded = true
 		if hi-lo == 1 && x.Rows(lo) == w.rows {
 			return all, true, nil
@@ -186,7 +185,7 @@ func (w *worker) evalListed(p *pred, depth int) (verdict, bool, error) {
 			if len(s.list) == w.rows {
 				return all, true, nil
 			}
-			s.listed = true
+			s.kind = selList
 
 			return some, true, nil
 		}
@@ -204,6 +203,7 @@ func (w *worker) evalListed(p *pred, depth int) (verdict, bool, error) {
 	if !ok || err != nil {
 		return none, false, err
 	}
+	w.wordsByList++
 	w.decoded = true
 	if x.Rows(i) == w.rows {
 		return all, true, nil
@@ -213,7 +213,7 @@ func (w *worker) evalListed(p *pred, depth int) (verdict, bool, error) {
 		if s.list, err = x.AppendList(i, s.list[:0]); err != nil {
 			return none, true, err
 		}
-		s.listed = true
+		s.kind = selList
 
 		return some, true, nil
 	}
@@ -247,39 +247,109 @@ func (w *worker) entryCodes(path int) (*vec.Column, error) {
 }
 
 // directoryCount returns the rows of the open block that p passes when the
-// directory of an index of words holds their number: p a whole word that it
-// lists, alone or beside nodes that pass every row.
+// directory of an index of words holds their number: p reduces, after peeling
+// settled branches of And and Or, to a single listed whole word or single-word
+// settled prefix.
 func (w *worker) directoryCount(p *pred) (int, bool, error) {
-	if p.kind == predAnd {
-		var word *pred
-		for _, a := range p.args {
-			if w.decide(a) == all {
-				continue
+	if w.shared != nil || p == nil || w.x.scanText {
+		return 0, false, nil
+	}
+	for {
+		switch p.kind {
+		case predAnd:
+			var open *pred
+			byDir := false
+			for _, a := range p.args {
+				switch w.decide(a) {
+				case none:
+					return 0, false, nil
+				case all:
+					if !byDir && w.settledByDirectory(a) {
+						byDir = true
+					}
+
+					continue
+				default:
+					if open != nil {
+						return 0, false, nil
+					}
+					open = a
+				}
 			}
-			if word != nil {
+			if open == nil {
+				if byDir {
+					return w.rows, true, nil
+				}
+
 				return 0, false, nil
 			}
-			word = a
-		}
-		if word == nil {
+			p = open
+		case predOr:
+			var open *pred
+			for _, a := range p.args {
+				switch w.decide(a) {
+				case all:
+					if w.settledByDirectory(a) {
+						return w.rows, true, nil
+					}
+
+					return 0, false, nil
+				case none:
+					continue
+				default:
+					if open != nil {
+						return 0, false, nil
+					}
+					open = a
+				}
+			}
+			if open == nil {
+				return 0, false, nil
+			}
+			p = open
+		case predStr:
+			if p.prefixed {
+				x, _, lo, hi, ok, err := w.listedPrefix(p)
+				if !ok || err != nil || hi-lo != 1 {
+					return 0, false, err
+				}
+
+				return x.Rows(lo), true, nil
+			}
+			x, i, ok, err := w.listedWord(p)
+			if !ok || err != nil {
+				return 0, false, err
+			}
+
+			return x.Rows(i), true, nil
+		default:
 			return 0, false, nil
 		}
-		p = word
 	}
-	if p.prefixed {
-		x, _, lo, hi, ok, err := w.listedPrefix(p)
-		if !ok || err != nil || hi-lo != 1 {
-			return 0, false, err
+}
+
+// settledByDirectory reports whether p, already known to decide all in the
+// open block, reached all via a WordIndex directory count.
+func (w *worker) settledByDirectory(p *pred) bool {
+	switch p.kind {
+	case predStr:
+		if (!p.exact && !p.prefixed) || p.probe == 0 {
+			return false
+		}
+		if w.wordAt[p.probe] <= 0 && w.prefixAt[p.probe].state != prefixRange {
+			return false
 		}
 
-		return x.Rows(lo), true, nil
-	}
-	x, i, ok, err := w.listedWord(p)
-	if !ok || err != nil {
-		return 0, false, err
+		return w.listedDecide(p) == all
+	case predOr, predAnd:
+		for _, a := range p.args {
+			if w.settledByDirectory(a) {
+				return true
+			}
+		}
 	}
 
-	return x.Rows(i), true, nil
+	return false
 }
 
 // columnWords returns the index of the words of the string column at the
@@ -392,7 +462,7 @@ func (w *worker) evalCandidates(p *pred, depth int) (verdict, bool, error) {
 			return none, true, nil
 		}
 		s := &w.sels[depth]
-		s.list, s.listed = append(s.list[:0], w.cands...), true
+		s.list, s.kind = append(s.list[:0], w.cands...), selList
 
 		return some, true, nil
 	}

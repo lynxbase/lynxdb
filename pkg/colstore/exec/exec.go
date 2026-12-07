@@ -541,7 +541,10 @@ func (x *execution) block(n int, p *part.Part, b *part.Block) error {
 	// before it first reads their index. The filter's other paths wait for
 	// aheadOpen, and the rest of the plan waits until a block matches rows.
 	if w.early > 0 {
-		b.Ahead(w.wants[:w.early])
+		w.aheadEarly()
+		if err := w.faulted(nil); err != nil {
+			return err
+		}
 	}
 	q := x.q
 	cut, miss := x.cuts(p, b), missFilter
@@ -602,9 +605,7 @@ func (x *execution) block(n int, p *part.Part, b *part.Block) error {
 		case v == all:
 		case q.agg != nil && q.agg.rowsOnly && len(q.agg.keys) == 0:
 			// A count of rows needs their number alone.
-			if count = len(s.list); !s.listed {
-				count = vec.MaskCount(s.mask)
-			}
+			count = w.count(s)
 			w.agg.words[q.agg.rows] += int64(count)
 			if count > 0 {
 				w.blocks++
@@ -614,11 +615,9 @@ func (x *execution) block(n int, p *part.Part, b *part.Block) error {
 			}
 
 			return nil
-		case s.listed:
-			idx, count = s.list, len(s.list)
 		default:
-			w.idx = vec.MaskIndexes(w.idx[:0], s.mask)
-			idx, count = w.idx, len(w.idx)
+			idx = w.toIndexes(s)
+			count = len(idx)
 		}
 		switch count {
 		case 0:

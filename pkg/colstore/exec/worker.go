@@ -18,12 +18,20 @@ const (
 	slotDecoded
 )
 
-// selection is the rows of a block that a filter node selects, marked in
-// mask or, when listed is set, listed in ascending order in list.
+const (
+	selMask uint8 = iota
+	selList
+	selBits
+)
+
+// selection is the rows of a block that a filter node selects, stored as a
+// byte mask (selMask), ascending row indices (selList), or a compact uint64
+// bitset (selBits, with bits >= w.rows clear).
 type selection struct {
-	listed bool
-	mask   []uint8
-	list   []uint32
+	kind uint8
+	mask []uint8
+	list []uint32
+	bits vec.Bitmap
 }
 
 // prefixEntry caches the open block's WordIndex prefix lookup for one probe.
@@ -99,11 +107,12 @@ type scratch struct {
 	views  []vec.Window
 	viewed []bool
 
-	sels   []selection
-	ints   [][]int64
-	valids [][]uint8
-	table  []uint8
-	idx    []uint32
+	sels      []selection
+	ints      [][]int64
+	valids    [][]uint8
+	table     []uint8
+	idx       []uint32
+	entryBits vec.Bitmap
 	// anyCol and idx2 serve a match over every string column of a block;
 	// anyMay holds, per probe of the filter, which columns of the open block
 	// may contain its pattern when anyMayOK marks it (slot 0 is uncached
@@ -250,10 +259,10 @@ func newWorker(x *execution) *worker {
 	s.valids = fit(s.valids, q.depth+3)
 	// Emptied buffers tell held which of them the query went on to use.
 	for i := range s.sels {
-		s.sels[i].mask, s.sels[i].list = s.sels[i].mask[:0], s.sels[i].list[:0]
+		s.sels[i].mask, s.sels[i].list, s.sels[i].bits = s.sels[i].mask[:0], s.sels[i].list[:0], s.sels[i].bits[:0]
 		s.ints[i], s.valids[i] = s.ints[i][:0], s.valids[i][:0]
 	}
-	s.table, s.idx = s.table[:0], s.idx[:0]
+	s.table, s.idx, s.entryBits = s.table[:0], s.idx[:0], s.entryBits[:0]
 	s.agg.empty()
 	s.dedup.empty()
 	for i := range s.row.batch {
@@ -369,7 +378,7 @@ func (w *worker) held() int {
 		n += w.outs[i].held()
 	}
 	for i := range w.sels {
-		n += used(w.sels[i].mask) + 4*used(w.sels[i].list)
+		n += used(w.sels[i].mask) + 4*used(w.sels[i].list) + 8*used(w.sels[i].bits)
 	}
 	for i := range w.ints {
 		n += 8*used(w.ints[i]) + used(w.valids[i])
@@ -381,7 +390,7 @@ func (w *worker) held() int {
 	n += 4*cap(w.cands) + 4*cap(w.other) + w.candText.Retained() + 4*used(w.dictRemap) + 4*used(w.dictHT) +
 		int(unsafe.Sizeof((*part.ColumnRef)(nil)))*used(w.anyRefs)
 
-	return n + used(w.table) + 4*used(w.idx) + w.anyCol.Retained() + w.anyCode.Retained() + w.hexCol.Retained() + 4*cap(w.idx2) + 4*cap(w.anyRows) + w.scratch.agg.held() + w.row.held() + w.dedup.held()
+	return n + used(w.table) + 4*used(w.idx) + 8*used(w.entryBits) + w.anyCol.Retained() + w.anyCode.Retained() + w.hexCol.Retained() + 4*cap(w.idx2) + 4*cap(w.anyRows) + w.scratch.agg.held() + w.row.held() + w.dedup.held()
 }
 
 // open points the worker at a block.
@@ -665,38 +674,239 @@ func (q *query) use(i int, scanText bool) (part.Use, bool) {
 		return part.UseValues, false
 	case q.values[i]:
 		return part.UseBoth, true
-	case countsWords(q):
+	case q.countsWords:
 		return part.UseCounts, true
 	}
 
 	return part.UseLists, true
 }
 
+type earlyMode uint8
+
+const (
+	earlySkip earlyMode = iota
+	earlyCounts
+	earlyLists
+)
+
+// aheadEarly advises the filter's word-index paths when a block opens. For a
+// row-count query that may settle from WordIndex directories (q.countsWords),
+// it inspects block stats and token filters first so single-survivor blocks
+// advise UseCounts (skipping dictionary codes) while multi-survivor or
+// partially-filtered blocks upgrade to UseLists in one coalesced request.
+func (w *worker) aheadEarly() {
+	if !w.q.countsWords {
+		w.b.Ahead(w.wants[:w.early])
+
+		return
+	}
+	switch w.earlyWordMode(w.q.filter) {
+	case earlySkip:
+		return
+	case earlyCounts:
+		w.b.Ahead(w.wants[:w.early])
+	default:
+		var stack [8]part.Want
+		var buf []part.Want
+		if w.early <= len(stack) {
+			buf = stack[:w.early]
+		} else {
+			buf = make([]part.Want, w.early)
+		}
+		copy(buf, w.wants[:w.early])
+		for i := range buf {
+			if buf[i].Use == part.UseCounts {
+				buf[i].Use = part.UseLists
+			}
+		}
+		w.b.Ahead(buf)
+	}
+}
+
+// decideCheap settles p from block statistics, constants, and token filters
+// alone, without reading any block's WordIndex.
+func (w *worker) decideCheap(p *pred) verdict {
+	if w.shared != nil && p.kind >= predStrEq {
+		return some
+	}
+	switch p.kind {
+	case predAnd:
+		v := all
+		for _, a := range p.args {
+			switch w.decideCheap(a) {
+			case none:
+				return none
+			case some:
+				v = some
+			}
+		}
+
+		return v
+	case predOr:
+		v := none
+		for _, a := range p.args {
+			switch w.decideCheap(a) {
+			case all:
+				return all
+			case some:
+				v = some
+			}
+		}
+
+		return v
+	case predNot:
+		if p.within {
+			ref := w.ref(p.path, vec.KindString)
+			if ref == nil {
+				return none
+			}
+			switch w.decideCheap(p.args[0]) {
+			case none:
+				if ref.Count == w.rows {
+					return all
+				}
+			case all:
+				return none
+			}
+
+			return some
+		}
+		switch w.decideCheap(p.args[0]) {
+		case none:
+			return all
+		case all:
+			return none
+		}
+
+		return some
+	case predStrEq, predStr:
+		ref := w.ref(p.path, vec.KindString)
+		switch {
+		case ref == nil:
+			return none
+		case !ref.Const():
+			if w.filtersRuleOut(p) {
+				return none
+			}
+
+			return some
+		case !p.test(ref.ConstBytes()):
+			return none
+		case ref.Count == w.rows:
+			return all
+		}
+
+		return some
+	}
+
+	return w.decide(p)
+}
+
+// earlyWordMode reports whether the open block can skip early word-index
+// read-ahead, advise UseCounts (at most one surviving word branch), or upgrade
+// to UseLists (two or more surviving branches or an open non-word conjunct).
+func (w *worker) earlyWordMode(p *pred) earlyMode {
+	for {
+		switch p.kind {
+		case predAnd:
+			var open *pred
+			for _, a := range p.args {
+				switch w.decideCheap(a) {
+				case none:
+					return earlySkip
+				case all:
+					continue
+				default:
+					if open != nil {
+						return earlyLists
+					}
+					open = a
+				}
+			}
+			if open == nil {
+				return earlySkip
+			}
+			p = open
+		case predOr:
+			var open *pred
+			for _, a := range p.args {
+				switch w.decideCheap(a) {
+				case all:
+					return earlySkip
+				case none:
+					continue
+				default:
+					if open != nil {
+						return earlyLists
+					}
+					open = a
+				}
+			}
+			if open == nil {
+				return earlySkip
+			}
+			p = open
+		case predStr:
+			switch w.decideCheap(p) {
+			case none, all:
+				return earlySkip
+			}
+			if p.exact || p.prefixed {
+				return earlyCounts
+			}
+
+			return earlyLists
+		default:
+			return earlyLists
+		}
+	}
+}
+
 // countsWords reports whether a count of rows of q may take its number from
 // the directory of an index of words: whether it counts the rows of one
-// whole word or single-token prefix, alone or with conditions that may hold
-// for every row of a block.
+// whole word, single-token prefix, or disjunction of them, alone or with
+// conditions that may hold for every row of a block.
 func countsWords(q *query) bool {
 	if q.agg == nil || !q.agg.rowsOnly || len(q.agg.keys) != 0 || q.filter == nil {
 		return false
 	}
-	p := q.filter
-	if p.kind == predAnd {
-		p = nil
-		for _, a := range q.filter.args {
-			switch {
-			case a.kind == predStr && (a.exact || a.prefixed):
-				if p != nil {
-					return false
-				}
-				p = a
-			case looksUpWords(a):
+
+	return countsWordsPred(q.filter)
+}
+
+func countsWordsPred(p *pred) bool {
+	switch p.kind {
+	case predStr:
+		return p.exact || p.prefixed
+	case predAnd:
+		var word *pred
+		for _, a := range p.args {
+			if !looksUpWords(a) {
+				continue
+			}
+			if word != nil {
 				return false
 			}
+			word = a
 		}
+
+		return word != nil && countsWordsPred(word)
+	case predOr:
+		anyWord := false
+		for _, a := range p.args {
+			if !looksUpWords(a) {
+				continue
+			}
+			if !countsWordsPred(a) {
+				return false
+			}
+			anyWord = true
+		}
+
+		return anyWord
 	}
 
-	return p != nil && p.kind == predStr && (p.exact || p.prefixed)
+	return false
 }
 
 // looksUpWords reports whether p or a node under it looks up a word or prefix.
@@ -726,19 +936,93 @@ func (w *worker) has(path int, kind vec.Kind) bool {
 func (w *worker) mask(depth int) []uint8 {
 	s := &w.sels[depth]
 	s.mask = sized(s.mask, w.rows)
-	s.listed = false
+	s.kind = selMask
 
 	return s.mask
 }
 
+// bits returns the compact bitset buffer of a filter depth, one bit per row.
+func (w *worker) bits(depth int) vec.Bitmap {
+	s := &w.sels[depth]
+	s.bits = sized(s.bits, vec.BitmapWords(w.rows))
+	s.kind = selBits
+
+	return s.bits
+}
+
 // toMask makes s mark its rows in its mask.
 func (w *worker) toMask(s *selection) {
-	if !s.listed {
+	switch s.kind {
+	case selMask:
+		return
+	case selList:
+		s.mask = sized(s.mask, w.rows)
+		vec.MaskFromIndexes(s.mask, s.list)
+	case selBits:
+		s.mask = sized(s.mask, w.rows)
+		vec.MaskFromBitmap(s.mask, s.bits)
+	}
+	s.kind = selMask
+}
+
+// toBits converts s to its compact uint64 bitset representation.
+func (w *worker) toBits(s *selection) {
+	if s.kind == selBits {
 		return
 	}
-	s.mask = sized(s.mask, w.rows)
-	vec.MaskFromIndexes(s.mask, s.list)
-	s.listed = false
+	s.bits = sized(s.bits, vec.BitmapWords(w.rows))
+	clear(s.bits)
+	switch s.kind {
+	case selList:
+		for _, r := range s.list {
+			s.bits[r>>6] |= 1 << (r & 63)
+		}
+	case selMask:
+		vec.BitmapFromMask(s.bits, s.mask)
+	}
+	s.kind = selBits
+}
+
+// toIndexes returns the selected row indices of s in ascending order, reusing
+// w.idx when s is stored as a mask or bitset.
+func (w *worker) toIndexes(s *selection) []uint32 {
+	switch s.kind {
+	case selList:
+		return s.list
+	case selBits:
+		w.idx = s.bits.AppendSet(w.idx[:0])
+
+		return w.idx
+	default:
+		w.idx = vec.MaskIndexes(w.idx[:0], s.mask)
+
+		return w.idx
+	}
+}
+
+// toSparseList converts s into selList in place when it selects at most
+// maxRows rows, reporting whether s is sparse enough.
+func (w *worker) toSparseList(s *selection, maxRows int) bool {
+	switch s.kind {
+	case selList:
+		return len(s.list) <= maxRows
+	case selBits:
+		if s.bits.Count() > maxRows {
+			return false
+		}
+		s.list = s.bits.AppendSet(s.list[:0])
+		s.kind = selList
+
+		return true
+	default:
+		if vec.MaskCount(s.mask) > maxRows {
+			return false
+		}
+		s.list = vec.MaskIndexes(s.list[:0], s.mask)
+		s.kind = selList
+
+		return true
+	}
 }
 
 // hourNanos is the length of an hour in the unit of the row time.

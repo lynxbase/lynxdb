@@ -262,13 +262,7 @@ func CollectValueSet(ctx context.Context, snap *colstore.Snapshot, plan Node, op
 			case none:
 				return nil
 			case some:
-				s := &w.sels[0]
-				if s.listed {
-					idx = s.list
-				} else {
-					idx = vec.MaskIndexes(w.idx[:0], s.mask)
-					w.idx = idx
-				}
+				idx = w.toIndexes(&w.sels[0])
 				rows = len(idx)
 				if rows == 0 {
 					return nil
@@ -649,13 +643,7 @@ func IntersectValueSet(ctx context.Context, snap *colstore.Snapshot, plan Node, 
 			case none:
 				return nil
 			case some:
-				s := &w.sels[0]
-				if s.listed {
-					idx = s.list
-				} else {
-					idx = vec.MaskIndexes(w.idx[:0], s.mask)
-					w.idx = idx
-				}
+				idx = w.toIndexes(&w.sels[0])
 				rows = len(idx)
 				if rows == 0 {
 					return nil

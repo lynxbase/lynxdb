@@ -742,12 +742,7 @@ func (ow *orderedWorker) selected() (rows []uint32, every bool, err error) {
 	if v == all {
 		return nil, true, nil
 	}
-	s := &w.sels[0]
-	rows = s.list
-	if !s.listed {
-		w.idx = vec.MaskIndexes(w.idx[:0], s.mask)
-		rows = w.idx
-	}
+	rows = w.toIndexes(&w.sels[0])
 
 	return rows, len(rows) == w.rows, nil
 }

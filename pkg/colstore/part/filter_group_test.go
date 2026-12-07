@@ -831,3 +831,139 @@ func TestColumnLookupsAskForTheirPagesAhead(t *testing.T) {
 		p.ForgetReadAhead()
 	}
 }
+
+// TestMayContainAnyTokenInAsksForAllHashesAhead verifies that multi-hash
+// MayContainAnyTokenIn advises every hash's stripe pages ahead (deduplicated
+// by stripe per group) and agrees with per-hash MayContainTokenIn.
+func TestMayContainAnyTokenInAsksForAllHashesAhead(t *testing.T) {
+	r := rand.New(rand.NewSource(11))
+	word := func() string {
+		b := make([]byte, 6+r.Intn(6))
+		for i := range b {
+			b[i] = byte('a' + r.Intn(26))
+		}
+
+		return string(b)
+	}
+	var buf bytes.Buffer
+	w := NewWriter(&buf, Options{})
+	w.groupBlocks = 4
+	batch := shred.NewBatch(shred.Options{})
+	const blocks, rows = 48, 600
+	for i := 0; i < blocks*rows; i++ {
+		doc := fmt.Sprintf(`{"a":"%s %s %s %s %s %s","b":"%s %s %s %s %s %s","n":%d}`,
+			word(), word(), word(), word(), word(), word(), word(), word(), word(), word(), word(), word(), i)
+		if err := batch.AddJSON([]byte(doc), int64(i)); err != nil {
+			t.Fatal(err)
+		}
+		if batch.Rows == rows {
+			if err := w.WriteBatch(batch); err != nil {
+				t.Fatal(err)
+			}
+			batch.Reset()
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	p, err := Open(buf.Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, _ := p.PathID("a")
+	hashes := make([]uint64, 8)
+	for i := range hashes {
+		hashes[i] = r.Uint64()
+	}
+	// Duplicate the first hash to check stripe deduplication.
+	hashes = append(hashes, hashes[0])
+
+	var asked [][2]uint64
+	p.SetReadAhead(func(off, n int) { asked = append(asked, [2]uint64{uint64(off), uint64(off + n)}) })
+	for i := 0; i < blocks; i++ {
+		gi := p.groupOf(i)
+		_, first, end := p.blockFilters(i)
+		f, own := p.columnFilter(first, end, a, vec.KindString)
+		if !own {
+			t.Fatalf("block %d has no own filter for column a", i)
+		}
+		got, err := p.MayContainAnyTokenIn(i, a, vec.KindString, hashes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := false
+		for _, h := range hashes {
+			_, page, pageEnd := p.probe(&p.groups[gi], f, h)
+			covered := false
+			for _, span := range asked {
+				covered = covered || (span[0] <= page && pageEnd <= span[1])
+			}
+			if !covered {
+				t.Fatalf("block %d of group %d: hash %x page [%d,%d) was not advised", i, gi, h, page, pageEnd)
+			}
+			may, err := p.MayContainTokenIn(i, a, vec.KindString, h)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want = want || may
+		}
+		if got != want {
+			t.Fatalf("block %d: MayContainAnyTokenIn=%v, per-hash OR=%v", i, got, want)
+		}
+	}
+}
+
+// BenchmarkMayContainAnyTokenIn compares an 8-word same-column OR probe via
+// batched MayContainAnyTokenIn against 8 separate MayContainTokensIn calls.
+func BenchmarkMayContainAnyTokenIn(b *testing.B) {
+	r := rand.New(rand.NewSource(7))
+	batch := shred.NewBatch(shred.Options{})
+	for i := 0; i < 2000; i++ {
+		doc := fmt.Sprintf(`{"body":"w%d w%d w%d w%d w%d w%d","svc":"s%d","host":"h%d","n":%d}`,
+			r.Intn(50000), r.Intn(50000), r.Intn(50000), r.Intn(50000), r.Intn(50000), r.Intn(50000),
+			i%20, i%50, i)
+		if err := batch.AddJSON([]byte(doc), int64(i)); err != nil {
+			b.Fatal(err)
+		}
+	}
+	p := repeatedBlocks(b, batch, 320, Options{})
+	bodyID, ok := p.PathID("body")
+	if !ok {
+		b.Fatal("missing body path")
+	}
+	hashes := tokenfilter.AppendHashes(nil, []byte("absent1 absent2 absent3 absent4 absent5 absent6 absent7 absent8"))
+	if len(hashes) != 8 {
+		b.Fatalf("got %d hashes, want 8", len(hashes))
+	}
+	singles := make([][]uint64, len(hashes))
+	for i, h := range hashes {
+		singles[i] = []uint64{h}
+	}
+	blocks := p.NumBlocks()
+	b.Run("batched", func(b *testing.B) {
+		for b.Loop() {
+			for i := 0; i < blocks; i++ {
+				if _, err := p.MayContainAnyTokenIn(i, bodyID, vec.KindString, hashes); err != nil {
+					b.Fatal(err)
+				}
+			}
+		}
+		b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*blocks), "ns/block")
+	})
+	b.Run("separate", func(b *testing.B) {
+		for b.Loop() {
+			for i := 0; i < blocks; i++ {
+				for _, s := range singles {
+					may, err := p.MayContainTokensIn(i, bodyID, vec.KindString, s)
+					if err != nil {
+						b.Fatal(err)
+					}
+					if may {
+						break
+					}
+				}
+			}
+		}
+		b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*blocks), "ns/block")
+	})
+}

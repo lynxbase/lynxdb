@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"math"
+	"math/bits"
 	"slices"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
@@ -439,9 +440,17 @@ func (w *worker) evalAtLeast(p *pred, depth int) (verdict, error) {
 				return all, nil
 			}
 		case v == none:
-		case next.listed:
+		case next.kind == selList:
 			for _, r := range next.list {
 				counts[r]++
+			}
+		case next.kind == selBits:
+			for wi, word := range next.bits {
+				base := wi << 6
+				for word != 0 {
+					counts[base+bits.TrailingZeros64(word)]++
+					word &= word - 1
+				}
 			}
 		default:
 			// A row of the mask is 0xFF, which taken away adds one.
@@ -1071,7 +1080,7 @@ func (w *worker) evalAnd(p *pred, depth int, have bool) (verdict, error) {
 						// Selected-row probing for OpInSet stays on evalStr /
 						// evalHex16InSet; packed selected-row probing is #284.
 					default:
-						if acc.listed && len(acc.list) <= w.rows/4 {
+						if acc.kind != selMask && w.toSparseList(acc, w.rows/4) {
 							used, err = w.filterSelectedStrings(sp.path, acc, sp.test)
 						}
 					}
@@ -1115,7 +1124,7 @@ func (w *worker) evalBlock() (v verdict, floor int64, err error) {
 	if w.pageMisses != nil {
 		if rows := w.pageMisses.MatchingRows(w.b.Index()); len(rows) != 0 {
 			s := &w.sels[0]
-			s.list, s.listed = append(s.list[:0], rows...), true
+			s.list, s.kind = append(s.list[:0], rows...), selList
 			return some, math.MinInt64, nil
 		}
 	}
@@ -1183,7 +1192,7 @@ func (w *worker) timeCandidates(floor int64, s *selection) (bool, error) {
 			}
 		}
 	}
-	s.listed = true
+	s.kind = selList
 	return true, nil
 }
 
@@ -1206,14 +1215,7 @@ func (w *worker) selectedShare(p *pred) int {
 // matchSelected refines a sparse selection in place, of at most one row in
 // share. Dense input and shared dictionaries use the block matcher.
 func (w *worker) matchSelected(p *pred, s *selection, share int) (bool, error) {
-	if !s.listed {
-		if vec.MaskCount(s.mask) > w.rows/share {
-			return false, nil
-		}
-		s.list = vec.MaskIndexes(s.list[:0], s.mask)
-		s.listed = true
-	}
-	if len(s.list) > w.rows/share {
+	if !w.toSparseList(s, w.rows/share) {
 		return false, nil
 	}
 	if d, _ := w.dictionary(p.path); d != nil {
@@ -1295,14 +1297,7 @@ func (w *worker) openStrPred(a *pred) *pred {
 // inSelected narrows a sparse selection s in place for an OpIn predicate
 // when at most a quarter of the block survives. It reports whether it handled p.
 func (w *worker) inSelected(p *pred, s *selection) (bool, error) {
-	if !s.listed {
-		if vec.MaskCount(s.mask) > w.rows/4 {
-			return false, nil
-		}
-		s.list = vec.MaskIndexes(s.list[:0], s.mask)
-		s.listed = true
-	}
-	if len(s.list) > w.rows/4 {
+	if !w.toSparseList(s, w.rows/4) {
 		return false, nil
 	}
 	set := p.set
@@ -1594,14 +1589,7 @@ func (w *worker) filterDecodedStrings(c *vec.Column, s *selection, match func([]
 // intersect keeps in acc the rows that other selects too.
 func (w *worker) intersect(acc, other *selection) {
 	switch {
-	case !acc.listed && !other.listed:
-		vec.MaskAnd(acc.mask, acc.mask, other.mask)
-	case acc.listed && !other.listed:
-		acc.list = vec.IndexesAndMask(acc.list, other.mask)
-	case !acc.listed:
-		other.list = vec.IndexesAndMask(other.list, acc.mask)
-		*acc, *other = *other, *acc
-	default:
+	case acc.kind == selList && other.kind == selList:
 		n, j := 0, 0
 		for _, r := range acc.list {
 			for j < len(other.list) && other.list[j] < r {
@@ -1613,15 +1601,45 @@ func (w *worker) intersect(acc, other *selection) {
 			}
 		}
 		acc.list = acc.list[:n]
+	case acc.kind == selList && other.kind == selBits:
+		acc.list = vec.IndexesAndBitmap(acc.list, other.bits)
+	case acc.kind == selBits && other.kind == selList:
+		other.list = vec.IndexesAndBitmap(other.list, acc.bits)
+		*acc, *other = *other, *acc
+	case acc.kind == selBits && other.kind == selBits:
+		for i, word := range other.bits {
+			acc.bits[i] &= word
+		}
+	case acc.kind == selList && other.kind == selMask:
+		acc.list = vec.IndexesAndMask(acc.list, other.mask)
+	case acc.kind == selMask && other.kind == selList:
+		other.list = vec.IndexesAndMask(other.list, acc.mask)
+		*acc, *other = *other, *acc
+	case acc.kind == selMask && other.kind == selBits:
+		vec.MaskAndBitmap(acc.mask, other.bits)
+	case acc.kind == selBits && other.kind == selMask:
+		vec.MaskAndBitmap(other.mask, acc.bits)
+		*acc, *other = *other, *acc
+	default:
+		vec.MaskAnd(acc.mask, acc.mask, other.mask)
 	}
 }
 
 func (w *worker) empty(s *selection) bool {
-	if s.listed {
+	switch s.kind {
+	case selList:
 		return len(s.list) == 0
-	}
+	case selBits:
+		for _, word := range s.bits {
+			if word != 0 {
+				return false
+			}
+		}
 
-	return vec.MaskCount(s.mask) == 0
+		return true
+	default:
+		return vec.MaskCount(s.mask) == 0
+	}
 }
 
 func (w *worker) evalOr(p *pred, depth int) (verdict, error) {
@@ -1634,53 +1652,49 @@ func (w *worker) evalOr(p *pred, depth int) (verdict, error) {
 	have := false
 	// done marks the arguments evaluated with their group of words.
 	var done uint64
-	add := func(v verdict) {
-		switch {
-		case v == none:
-		case !have:
-			*acc, *next = *next, *acc
-			have = true
-		default:
-			w.unite(acc, next)
-		}
-	}
 	for g := range p.words {
-		first, ok := w.passFirst(p, &p.words[g])
-		if !ok {
-			continue
+		target := depth
+		if have {
+			target = depth + 1
 		}
-		// The first word, searched alone, tells whether the words are
-		// frequent in the block: one pass pays only for those.
-		done |= 1 << first
-		v, err := w.eval(p.args[first], depth+1)
+		v, ok, err := w.evalWordGroup(p, &p.words[g], target)
 		if err != nil || v == all {
 			return v, err
 		}
-		dense := v == some && w.count(next) > w.rows/8
-		add(v)
-		if !dense {
+		if !ok {
 			continue
 		}
 		for _, i := range p.words[g].args {
 			done |= 1 << i
 		}
-		if v, err = w.evalWords(&p.words[g], depth+1); err != nil || v == all {
-			return v, err
+		switch {
+		case v == none:
+		case !have:
+			have = true
+		default:
+			w.unite(acc, next)
 		}
-		add(v)
 	}
 	for i, a := range p.args {
 		if done&(1<<i) != 0 || w.decide(a) == none {
 			continue
 		}
-		v, err := w.eval(a, depth+1)
+		target := depth
+		if have {
+			target = depth + 1
+		}
+		v, err := w.eval(a, target)
 		switch {
 		case err != nil:
 			return none, err
 		case v == all:
 			return all, nil
+		case v == none:
+		case !have:
+			have = true
+		default:
+			w.unite(acc, next)
 		}
-		add(v)
 	}
 	if !have {
 		return none, nil
@@ -1691,78 +1705,217 @@ func (w *worker) evalOr(p *pred, depth int) (verdict, error) {
 
 // count returns the number of rows s selects.
 func (w *worker) count(s *selection) int {
-	if s.listed {
+	switch s.kind {
+	case selList:
 		return len(s.list)
+	case selBits:
+		return s.bits.Count()
+	default:
+		return vec.MaskCount(s.mask)
 	}
-
-	return vec.MaskCount(s.mask)
 }
 
-// passFirst returns the first argument of g that the open block may match
-// and does not list, when the block may search the words of g in one pass:
-// when at least minPass of the words it does not list may be in it, by its
-// token filters, and its column is a block's own. The pass then takes the
-// listed words too, as the text it reads holds them.
-func (w *worker) passFirst(p *pred, g *wordPass) (int, bool) {
+// evalWordGroup evaluates a same-column ASCII word disjunction group g of p.
+// It evaluates listed (WordIndex) words first into a compact entry or row
+// bitset, skips text decoding when listed words already cover the block, and
+// scans only the surviving unlisted words (liveMask) in one pass while skipping
+// already-matched entries or rows.
+func (w *worker) evalWordGroup(p *pred, g *wordPass, depth int) (verdict, bool, error) {
 	if w.shared != nil {
-		return 0, false
+		return none, false, nil
 	}
 	if d, _ := w.dictionary(g.path); d != nil {
-		return 0, false
+		return none, false, nil
 	}
-	live, first := 0, -1
-	for _, i := range g.args {
-		if w.decide(p.args[i]) == none {
+	var listedBuf [16]int
+	listedIDs := listedBuf[:0]
+	var x *part.WordIndex
+	var liveMask uint64
+	listedArgs, liveCount := 0, 0
+	for k, i := range g.args {
+		a := p.args[i]
+		if w.decide(a) == none {
 			continue
 		}
-		// A listed word costs less from its list than in a pass of its own.
-		if listed, err := w.isListed(p.args[i]); listed || err != nil {
-			if err != nil {
-				w.fault = err
+		wx, id, ok, err := w.listedWord(a)
+		if err != nil {
+			return none, true, err
+		}
+		if ok {
+			if wx.Rows(id) == w.rows {
+				return all, true, nil
+			}
+			x = wx
+			listedArgs++
+			if !slices.Contains(listedIDs, id) {
+				listedIDs = append(listedIDs, id)
 			}
 
 			continue
 		}
-		if live++; first < 0 {
-			first = i
+		liveMask |= uint64(1) << k
+		liveCount++
+	}
+	if listedArgs == 0 && liveCount == 0 {
+		return none, true, nil
+	}
+	if listedArgs+liveCount == 1 {
+		return none, false, nil
+	}
+	if len(listedIDs) > 0 {
+		if x.Entries() {
+			n := x.Universe()
+			w.entryBits = sized(w.entryBits, vec.BitmapWords(n))
+			clear(w.entryBits)
+			w.wordsByList += int64(listedArgs)
+			w.decoded = true
+			if err := x.OrWords(listedIDs, w.entryBits); err != nil {
+				return none, true, err
+			}
+			if w.entryBits.Count() == n {
+				if ref := w.ref(g.path, vec.KindString); ref != nil && ref.Count == w.rows {
+					return all, true, nil
+				}
+				valid, err := w.presence(g.path, vec.KindString)
+				if err != nil {
+					return none, true, err
+				}
+				if valid == nil {
+					return all, true, nil
+				}
+				vec.MaskFromBitmap(w.mask(depth), valid)
+
+				return some, true, nil
+			}
+			if liveCount == 0 {
+				c, err := w.entryCodes(g.path)
+				if err != nil {
+					return none, true, err
+				}
+
+				return w.entryBitsRows(c, n, w.entryBits, depth), true, nil
+			}
+			c, err := w.column(g.path, vec.KindString)
+			if err != nil || c == nil {
+				return none, true, err
+			}
+			if c.Layout != vec.Dict || c.DictLen() != n {
+				return none, true, part.ErrCorrupt
+			}
+			w.wordsByText += int64(liveCount)
+			g.words.OrHoldersMask(w.entryBits, c.Offsets[:n+1], c.Data, liveMask)
+
+			return w.entryBitsRows(c, n, w.entryBits, depth), true, nil
 		}
+		rowBits := w.bits(depth)
+		clear(rowBits)
+		w.wordsByList += int64(listedArgs)
+		w.decoded = true
+		if err := x.OrWords(listedIDs, rowBits); err != nil {
+			return none, true, err
+		}
+		if liveCount > 0 {
+			matched := rowBits.Count()
+			if matched == w.rows {
+				return all, true, nil
+			}
+			if ref := w.ref(g.path, vec.KindString); ref == nil || matched < ref.Count {
+				c, err := w.column(g.path, vec.KindString)
+				if err != nil || c == nil {
+					return none, true, err
+				}
+				if c.Layout != vec.Flat {
+					return none, true, part.ErrCorrupt
+				}
+				w.wordsByText += int64(liveCount)
+				g.words.OrHoldersMask(rowBits, c.Offsets[:c.Rows+1], c.Data, liveMask)
+				if c.Valid != nil {
+					for i, v := range c.Valid {
+						rowBits[i] &= v
+					}
+				}
+			}
+		}
+		switch rowBits.Count() {
+		case 0:
+			return none, true, nil
+		case w.rows:
+			return all, true, nil
+		}
+
+		return some, true, nil
 	}
 
-	return first, live >= minPass
-}
-
-// evalWords selects the rows whose string at the path of g holds one of
-// its words.
-func (w *worker) evalWords(g *wordPass, depth int) (verdict, error) {
 	c, err := w.column(g.path, vec.KindString)
 	if err != nil || c == nil {
-		return none, err
+		return none, true, err
 	}
-	w.wordsByText += int64(len(g.args))
+	w.wordsByText += int64(liveCount)
 	switch c.Layout {
 	case vec.Const:
-		if g.words.Holds(c.DictValue(0), ^uint64(0)) == 0 {
-			return none, nil
+		if g.words.Holds(c.DictValue(0), liveMask, liveMask) == 0 {
+			return none, true, nil
 		}
 
-		return w.present(c, depth), nil
+		return w.present(c, depth), true, nil
 	case vec.Dict:
 		n := c.DictLen()
-		w.idx = g.words.AppendHolders(w.idx[:0], c.Offsets[:n+1], c.Data)
+		w.entryBits = sized(w.entryBits, vec.BitmapWords(n))
+		clear(w.entryBits)
+		g.words.OrHoldersMask(w.entryBits, c.Offsets[:n+1], c.Data, liveMask)
 
-		return w.entryRows(c, n, w.idx, depth), nil
+		return w.entryBitsRows(c, n, w.entryBits, depth), true, nil
 	}
-	s := &w.sels[depth]
-	s.list = g.words.AppendHolders(s.list[:0], c.Offsets[:c.Rows+1], c.Data)
+	rowBits := w.bits(depth)
+	clear(rowBits)
+	g.words.OrHoldersMask(rowBits, c.Offsets[:c.Rows+1], c.Data, liveMask)
 	if c.Valid != nil {
-		s.list = vec.IndexesAndBitmap(s.list, c.Valid)
+		for i, v := range c.Valid {
+			rowBits[i] &= v
+		}
 	}
-	if len(s.list) == 0 {
-		return none, nil
+	switch rowBits.Count() {
+	case 0:
+		return none, true, nil
+	case w.rows:
+		return all, true, nil
 	}
-	s.listed = true
 
-	return some, nil
+	return some, true, nil
+}
+
+// entryBitsRows selects the rows of c, a column with a dictionary of n entries,
+// whose code is set in entries (bits >= n must be clear).
+func (w *worker) entryBitsRows(c *vec.Column, n int, entries vec.Bitmap, depth int) verdict {
+	matched := entries.Count()
+	switch {
+	case matched == 0:
+		return none
+	case matched == n:
+		return w.present(c, depth)
+	}
+	w.table = sized(w.table, max(n, 256))
+	table := w.table
+	clear(table)
+	for wi, word := range entries {
+		base := wi << 6
+		for word != 0 {
+			table[base+bits.TrailingZeros64(word)] = 0xFF
+			word &= word - 1
+		}
+	}
+	m := w.mask(depth)
+	if len(c.Codes8) != 0 {
+		vec.MaskLookup8(m, c.Codes8, table)
+	} else {
+		vec.MaskLookup16(m, c.Codes16, table)
+	}
+	// Rows without a value are decoded as code 0.
+	if c.Valid != nil && table[0] != 0 {
+		vec.MaskAndBitmap(m, c.Valid)
+	}
+
+	return some
 }
 
 // entryRows selects the rows of c, a column with a dictionary of n entries,
@@ -1796,6 +1949,23 @@ func (w *worker) entryRows(c *vec.Column, n int, entries []uint32, depth int) ve
 
 // unite adds to acc the rows that other selects.
 func (w *worker) unite(acc, other *selection) {
+	if acc.kind != selMask && other.kind != selMask {
+		if acc.kind == selList && other.kind == selBits {
+			*acc, *other = *other, *acc
+		}
+		w.toBits(acc)
+		if other.kind == selList {
+			for _, r := range other.list {
+				acc.bits[r>>6] |= 1 << (r & 63)
+			}
+		} else {
+			for i, word := range other.bits {
+				acc.bits[i] |= word
+			}
+		}
+
+		return
+	}
 	w.toMask(acc)
 	w.toMask(other)
 	vec.MaskOr(acc.mask, acc.mask, other.mask)
@@ -1986,7 +2156,7 @@ func (w *worker) evalStr(p *pred, depth int) (verdict, error) {
 		if len(s.list) == 0 {
 			return none, nil
 		}
-		s.listed = true
+		s.kind = selList
 
 		return some, nil
 	}

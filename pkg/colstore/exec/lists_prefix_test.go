@@ -213,7 +213,7 @@ func TestWordIndexPrefixSettlement(t *testing.T) {
 					if st.SkippedByToken != 1 || st.WordsByText != 0 {
 						t.Errorf("%s/%s: expected prefix token filter skip, got %+v", col, pre, st)
 					}
-				} else if st.WordsByList == 0 {
+				} else if st.WordsByList == 0 && st.CountedByDirectory == 0 {
 					t.Errorf("%s/%s: expected WordIndex settlement, got %+v", col, pre, st)
 				}
 				agreeCompare(t, snap, rows, false, col+"/"+pre+"/rows")
