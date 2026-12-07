@@ -1589,7 +1589,10 @@ func tokenTest(e *Expr) (colstore.TokenTest, bool) {
 		switch {
 		case len(t.Args) == 0 || t.Or && need < 1:
 			return colstore.TokenTest{}, false
-		case len(t.Args) == 1 && (!t.Or || need == 1):
+		case t.Or && need == 1 && len(t.Args) >= 2 && len(t.Args) <= maxTestLeaves:
+			t.Args = collapseOrTokens(t.Args)
+		}
+		if len(t.Args) == 1 && (!t.Or || need == 1) {
 			return t.Args[0], true
 		}
 		if t.Or {
@@ -1631,6 +1634,128 @@ func tokenTest(e *Expr) (colstore.TokenTest, bool) {
 	}
 
 	return colstore.TokenTest{Set: sets[0]}, true
+}
+
+// collapsibleOrLeaf reports whether t can merge into a same-path Any-token
+// leaf without changing counted-column or prefix-filter semantics.
+func collapsibleOrLeaf(t *colstore.TokenTest) bool {
+	if len(t.Args) != 0 || t.Set.Numbered || len(t.Set.Prefixes) != 0 || t.Set.Value != nil {
+		return false
+	}
+
+	return len(t.Set.Hashes) == 1 || (t.Set.Any && len(t.Set.Hashes) > 0)
+}
+
+// collapseOrTokens merges collapsible leaves of a Need==1 OpOr that target the
+// same column path into one ColumnTokens{Any: true} leaf per path so block
+// admission calls MayContainAnyTokenIn once instead of MayContainTokensIn per
+// leaf.
+func collapseOrTokens(args []colstore.TokenTest) []colstore.TokenTest {
+	type group struct {
+		path      string
+		first     int
+		leaves    int
+		hashes    []uint64
+		matches   []func([]byte) bool
+		allMatch  bool
+		overLimit bool
+	}
+	var groups []group
+	for i := range args {
+		a := &args[i]
+		if !collapsibleOrLeaf(a) {
+			continue
+		}
+		g := -1
+		for k := range groups {
+			if groups[k].path == a.Set.Path {
+				g = k
+
+				break
+			}
+		}
+		if g < 0 {
+			g = len(groups)
+			groups = append(groups, group{path: a.Set.Path, first: i, allMatch: true})
+		}
+		gr := &groups[g]
+		gr.leaves++
+		if gr.overLimit {
+			continue
+		}
+		for _, h := range a.Set.Hashes {
+			if !slices.Contains(gr.hashes, h) {
+				if len(gr.hashes) >= maxTestLeaves {
+					gr.overLimit = true
+
+					break
+				}
+				gr.hashes = append(gr.hashes, h)
+			}
+		}
+		if a.Set.Match == nil {
+			gr.allMatch = false
+		} else if gr.allMatch {
+			gr.matches = append(gr.matches, a.Set.Match)
+		}
+	}
+	merged := false
+	for k := range groups {
+		if groups[k].leaves >= 2 && !groups[k].overLimit {
+			merged = true
+
+			break
+		}
+	}
+	if !merged {
+		return args
+	}
+	out := make([]colstore.TokenTest, 0, len(args))
+	for i := range args {
+		a := &args[i]
+		if !collapsibleOrLeaf(a) {
+			out = append(out, *a)
+
+			continue
+		}
+		var gr *group
+		for k := range groups {
+			if groups[k].path == a.Set.Path {
+				gr = &groups[k]
+
+				break
+			}
+		}
+		if gr.leaves < 2 || gr.overLimit {
+			out = append(out, *a)
+
+			continue
+		}
+		if i != gr.first {
+			continue
+		}
+		var match func([]byte) bool
+		if gr.allMatch && len(gr.matches) > 0 {
+			fns := gr.matches
+			match = func(v []byte) bool {
+				for _, fn := range fns {
+					if fn(v) {
+						return true
+					}
+				}
+
+				return false
+			}
+		}
+		out = append(out, colstore.TokenTest{Set: colstore.ColumnTokens{
+			Path:   gr.path,
+			Hashes: gr.hashes,
+			Match:  match,
+			Any:    true,
+		}})
+	}
+
+	return out
 }
 
 // inList returns the path and the strings, ascending, of an OpIn of a

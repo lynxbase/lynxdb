@@ -95,6 +95,25 @@ func TestAlternativesSkipBlocks(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("same-column OR collapses into Any leaf", func(t *testing.T) {
+		f := exec.Or(word("alpha"), word("beta"), word("delta"), word("gamma"))
+		opts := exec.Pushdown(snap, f)
+		if len(opts.Either) != 1 || len(opts.Either[0].Args) != 0 || !opts.Either[0].Set.Any ||
+			opts.Either[0].Set.Path != "msg" || len(opts.Either[0].Set.Hashes) != 4 || opts.Either[0].Set.Match == nil {
+			t.Fatalf("unexpected pushed down Either: %+v", opts.Either)
+		}
+		// Counted column part pruning must still reject parts holding none of the words.
+		absent := exec.Or(
+			exec.Match(str("extra"), tokenfilter.Word("noone1").IgnoreCase()),
+			exec.Match(str("extra"), tokenfilter.Word("noone2").IgnoreCase()),
+		)
+		plan := &exec.Aggregate{Input: &exec.Scan{Filter: absent}, Aggs: []exec.Agg{{Name: "count", Func: exec.Count}}}
+		res := check(t, snap, rows, plan, false, 2)
+		if res.Stats.Blocks != 0 || res.Stats.SkippedByToken != 64 {
+			t.Fatalf("counted OR should skip all 64 blocks, got %+v", res.Stats)
+		}
+	})
 }
 
 // A field search under NOT holds where the field holds a string without the
