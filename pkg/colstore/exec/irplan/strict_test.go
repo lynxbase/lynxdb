@@ -68,16 +68,29 @@ func TestExprStrictFlags(t *testing.T) {
 	if lenExpr := mustExpr(`source=logs | eval v = length(msg)`); lenExpr.Op != exec.OpLength {
 		t.Fatalf("length(msg): got op=%v, want OpLength", lenExpr.Op)
 	}
-	timeLen, err := Expr(&ir.Call{
-		Func: ir.MustFunc("length"),
-		Args: []ir.Expr{&ir.FieldRef{Name: "_time", T: ir.Timestamp}},
-		T:    ir.Int,
-	}, Options{Now: testNow})
-	if err != nil {
-		t.Fatalf("length(timestamp): %v", err)
+	if charLenExpr := mustExpr(`source=logs | eval v = char_length(msg)`); charLenExpr.Op != exec.OpLength {
+		t.Fatalf("char_length(msg): got op=%v, want OpLength", charLenExpr.Op)
 	}
-	if timeLen.Op != exec.OpFunc || !timeLen.Strict || timeLen.Kind != vec.KindInt {
-		t.Fatalf("length(timestamp): got op=%v strict=%v kind=%v, want OpFunc strict=true KindInt", timeLen.Op, timeLen.Strict, timeLen.Kind)
+	if octExpr := mustExpr(`source=logs | eval v = octet_length(msg)`); octExpr.Op != exec.OpByteLength {
+		t.Fatalf("octet_length(msg): got op=%v, want OpByteLength", octExpr.Op)
+	}
+	if byteExpr := mustExpr(`source=logs | eval v = byte_length(msg)`); byteExpr.Op != exec.OpByteLength {
+		t.Fatalf("byte_length(msg): got op=%v, want OpByteLength", byteExpr.Op)
+	}
+	for _, fnName := range []string{"length", "octet_length"} {
+		for _, typ := range []ir.Type{ir.Timestamp, ir.Duration} {
+			e, err := Expr(&ir.Call{
+				Func: ir.MustFunc(fnName),
+				Args: []ir.Expr{&ir.FieldRef{Name: "t", T: typ}},
+				T:    ir.Int,
+			}, Options{Now: testNow})
+			if err != nil {
+				t.Fatalf("%s(%s): %v", fnName, typ, err)
+			}
+			if e.Op != exec.OpFunc || !e.Strict || e.Kind != vec.KindInt {
+				t.Fatalf("%s(%s): got op=%v strict=%v kind=%v, want OpFunc strict=true KindInt", fnName, typ, e.Op, e.Strict, e.Kind)
+			}
+		}
 	}
 
 	nonStrictQueries := []struct {

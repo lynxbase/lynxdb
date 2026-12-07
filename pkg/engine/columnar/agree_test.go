@@ -238,6 +238,16 @@ func TestExecutorsAgree(t *testing.T) {
 			t.Errorf("%s\n%s", text, diff)
 		}
 	}
+	for _, text := range []string{
+		`source=events | eval a = octet_length(msg), b = byte_length(msg), c = char_length(msg), d = length(msg) | fields k, a, b, c, d`,
+		`source=events | where msg != '' | stats avg(octet_length(msg)) as l, count() as c by host | sort host`,
+		`source=events | where msg = '' | stats count() as c, sum(byte_length(msg)) as s`,
+		`source=events | eval l = octet_length(msg) | stats count() as c by l | sort l`,
+	} {
+		if diff := agree(db, text); diff != "" {
+			t.Errorf("%s\n%s", text, diff)
+		}
+	}
 }
 
 // TestExecutorsAgreeOnExpressions requires both ways of running a plan to
@@ -268,7 +278,7 @@ var (
 		name  string
 		arity int
 	}{
-		{"abs", 1}, {"round", 1}, {"floor", 1}, {"ceil", 1}, {"length", 1}, {"lower", 1}, {"upper", 1},
+		{"abs", 1}, {"round", 1}, {"floor", 1}, {"ceil", 1}, {"length", 1}, {"char_length", 1}, {"octet_length", 1}, {"byte_length", 1}, {"lower", 1}, {"upper", 1},
 		{"trim", 1}, {"isnull", 1}, {"isnotnull", 1}, {"typeof", 1}, {"tostring", 1}, {"tonumber", 1},
 		{"coalesce", 2}, {"concat", 2}, {"if", 3}, {"nullif", 2}, {"substring", 2}, {"locate", 2}, {"pow", 2},
 		{"greatest", 2}, {"least", 2}, {"isempty", 1}, {"sqrt", 1}, {"ln", 1}, {"mod", 2},

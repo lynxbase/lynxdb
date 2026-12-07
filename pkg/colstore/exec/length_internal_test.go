@@ -231,6 +231,69 @@ func TestLengthValueEdgeCases(t *testing.T) {
 	}
 }
 
+func TestByteLengthValueEdgeCases(t *testing.T) {
+	var arr, obj, objUTF8, vnull, vstr, vint, vflt []byte
+	arr, mark := variant.BeginArray(arr)
+	arr = variant.AppendInt(arr, 1)
+	arr = variant.AppendString(arr, []byte("é"))
+	arr = variant.End(arr, mark)
+
+	obj, mark = variant.BeginObject(obj)
+	obj = variant.AppendKey(obj, []byte("a"))
+	obj = variant.AppendString(obj, []byte("<x>"))
+	obj = variant.End(obj, mark)
+
+	objUTF8, mark = variant.BeginObject(objUTF8)
+	objUTF8 = variant.AppendKey(objUTF8, []byte("k"))
+	objUTF8 = variant.AppendString(objUTF8, []byte("日本語🚀"))
+	objUTF8 = variant.End(objUTF8, mark)
+
+	vnull = variant.AppendNull(vnull)
+	vstr = variant.AppendString(vstr, []byte("hello🚀"))
+	vint = variant.AppendInt(vint, -42)
+	vflt = variant.AppendFloat(vflt, 2.5)
+
+	cases := []struct {
+		name string
+		v    Value
+		want int64
+		ok   bool
+	}{
+		{"missing", Value{}, 0, false},
+		{"null", Value{Kind: vec.KindNull}, 0, false},
+		{"empty_str", Value{Kind: vec.KindString}, 0, true},
+		{"utf8_str", Value{Kind: vec.KindString, Bytes: []byte("héllo🚀")}, 10, true},
+		{"invalid_utf8", Value{Kind: vec.KindString, Bytes: []byte{0xff, 0xfe, 0xe0, 0xa0, 'x'}}, 5, true},
+		{"int_zero", Value{Kind: vec.KindInt, Int: 0}, 1, true},
+		{"int_neg", Value{Kind: vec.KindInt, Int: -12345}, 6, true},
+		{"int_max", Value{Kind: vec.KindInt, Int: math.MaxInt64}, 19, true},
+		{"int_min", Value{Kind: vec.KindInt, Int: math.MinInt64}, 20, true},
+		{"float_whole", Value{Kind: vec.KindFloat, Float: 2.0}, 3, true},
+		{"float_frac", Value{Kind: vec.KindFloat, Float: 2.5}, 3, true},
+		{"float_nan", Value{Kind: vec.KindFloat, Float: math.NaN()}, 3, true},
+		{"float_pos_inf", Value{Kind: vec.KindFloat, Float: math.Inf(1)}, 4, true},
+		{"float_neg_inf", Value{Kind: vec.KindFloat, Float: math.Inf(-1)}, 4, true},
+		{"bool_true", Value{Kind: vec.KindBool, Bool: true}, 4, true},
+		{"bool_false", Value{Kind: vec.KindBool, Bool: false}, 5, true},
+		{"variant_null", Value{Kind: vec.KindVariant, Bytes: vnull}, 0, false},
+		{"variant_str", Value{Kind: vec.KindVariant, Bytes: vstr}, 9, true},
+		{"variant_int", Value{Kind: vec.KindVariant, Bytes: vint}, 3, true},
+		{"variant_float", Value{Kind: vec.KindVariant, Bytes: vflt}, 3, true},
+		{"variant_arr", Value{Kind: vec.KindVariant, Bytes: arr}, int64(len(`[1,"é"]`)), true},
+		// json.Marshal escapes '<' and '>' as \u003c / \u003e, matching irfunc.
+		{"variant_obj", Value{Kind: vec.KindVariant, Bytes: obj}, int64(len(`{"a":"\u003cx\u003e"}`)), true},
+		{"variant_obj_utf8", Value{Kind: vec.KindVariant, Bytes: objUTF8}, int64(len(`{"k":"日本語🚀"}`)), true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := byteLengthValue(tc.v)
+			if ok != tc.ok || got != tc.want {
+				t.Fatalf("byteLengthValue(%+v) = (%d, %v), want (%d, %v)", tc.v, got, ok, tc.want, tc.ok)
+			}
+		})
+	}
+}
+
 func TestEvalLengthAndEvalLengthIntLayouts(t *testing.T) {
 	makeFlat := func(vals []string, valid []bool) vec.Column {
 		var data []byte
@@ -274,7 +337,7 @@ func TestEvalLengthAndEvalLengthIntLayouts(t *testing.T) {
 		return c
 	}
 
-	makeWorkerForCol := func(col vec.Column) (*worker, *sexpr) {
+	makeWorkerForCol := func(col vec.Column, op Op) (*worker, *sexpr) {
 		slot := int(vec.KindString - 1)
 		w := &worker{
 			q:    &query{paths: []string{"s"}, slots: 1, depth: 4},
@@ -293,7 +356,7 @@ func TestEvalLengthAndEvalLengthIntLayouts(t *testing.T) {
 		w.state[slot] = slotDecoded
 		w.cols[slot] = col
 		arg := &sexpr{op: OpColumn, path: 0, kind: vec.KindString, kinds: kindBit(vec.KindString)}
-		e := &sexpr{op: OpLength, slot: 0, strict: true, ints: true, kinds: kindBit(vec.KindInt), args: []*sexpr{arg}}
+		e := &sexpr{op: op, slot: 0, strict: true, ints: true, kinds: kindBit(vec.KindInt), args: []*sexpr{arg}}
 
 		return w, e
 	}
@@ -313,8 +376,9 @@ func TestEvalLengthAndEvalLengthIntLayouts(t *testing.T) {
 	allValidSel := []uint32{1, 2, 3, 5, 6, 7, 9}
 	allNullSel := []uint32{0, 4, 8, 12}
 
-	// Dictionary setups: uniform-length, ASCII Codes8, UTF-8+invalid Codes8, Codes16.
-	uniformDict := []string{"aaaa", "bbbb", "éééé", "日本語!"}
+	// Dictionary setups: uniform-rune, uniform-byte, ASCII Codes8, UTF-8+invalid Codes8, Codes16.
+	uniformRuneDict := []string{"aaaa", "bbbb", "éééé", "日本語!"}
+	uniformByteDict := []string{"0123456789", "ééééé", "日本語a", "🚀🔥ab"}
 	asciiDict8 := []string{"", "a", "hello", "longer ascii message 1234567890"}
 	utf8Dict8 := []string{"", "ascii", "héllo", "🚀🎉✨", string([]byte{0xE0, 0x80, 0x80, 'x'})}
 	dict16 := make([]string, 300)
@@ -331,7 +395,7 @@ func TestEvalLengthAndEvalLengthIntLayouts(t *testing.T) {
 	flatASCII := make([]string, rows)
 	flatUTF8 := make([]string, rows)
 	for i := 0; i < rows; i++ {
-		codesUniform[i] = i % len(uniformDict)
+		codesUniform[i] = i % len(uniformRuneDict)
 		codes8[i] = i % len(asciiDict8)
 		codes16[i] = (i * 13) % len(dict16)
 		flatASCII[i] = strings.Repeat("a", i%50)
@@ -339,26 +403,35 @@ func TestEvalLengthAndEvalLengthIntLayouts(t *testing.T) {
 	}
 
 	cols := []struct {
-		name      string
-		col       vec.Column
-		wantConst bool
-		values    func(r int) (string, bool)
+		name          string
+		col           vec.Column
+		wantConstRune bool
+		wantConstByte bool
+		values        func(r int) (string, bool)
 	}{
 		{
-			name: "Const/ASCII", col: makeConst(rows, "hello world", nil), wantConst: true,
+			name: "Const/ASCII", col: makeConst(rows, "hello world", nil), wantConstRune: true, wantConstByte: true,
 			values: func(int) (string, bool) { return "hello world", true },
 		},
 		{
-			name: "Const/UTF8Nullable", col: makeConst(rows, "🚀日本語", valid), wantConst: true,
+			name: "Const/UTF8Nullable", col: makeConst(rows, "🚀日本語", valid), wantConstRune: true, wantConstByte: true,
 			values: func(r int) (string, bool) { return "🚀日本語", valid[r] },
 		},
 		{
-			name: "Dict8/UniformConst", col: makeStringDictCol(rows, uniformDict, codesUniform, nil), wantConst: true,
-			values: func(r int) (string, bool) { return uniformDict[codesUniform[r]], true },
+			name: "Dict8/UniformRuneConst", col: makeStringDictCol(rows, uniformRuneDict, codesUniform, nil), wantConstRune: true,
+			values: func(r int) (string, bool) { return uniformRuneDict[codesUniform[r]], true },
 		},
 		{
-			name: "Dict8/UniformConstNullable", col: makeStringDictCol(rows, uniformDict, codesUniform, valid), wantConst: true,
-			values: func(r int) (string, bool) { return uniformDict[codesUniform[r]], valid[r] },
+			name: "Dict8/UniformRuneConstNullable", col: makeStringDictCol(rows, uniformRuneDict, codesUniform, valid), wantConstRune: true,
+			values: func(r int) (string, bool) { return uniformRuneDict[codesUniform[r]], valid[r] },
+		},
+		{
+			name: "Dict8/UniformByteConst", col: makeStringDictCol(rows, uniformByteDict, codesUniform, nil), wantConstByte: true,
+			values: func(r int) (string, bool) { return uniformByteDict[codesUniform[r]], true },
+		},
+		{
+			name: "Dict8/UniformByteConstNullable", col: makeStringDictCol(rows, uniformByteDict, codesUniform, valid), wantConstByte: true,
+			values: func(r int) (string, bool) { return uniformByteDict[codesUniform[r]], valid[r] },
 		},
 		{
 			name: "Dict8/ASCII", col: makeStringDictCol(rows, asciiDict8, codes8, nil),
@@ -406,52 +479,71 @@ func TestEvalLengthAndEvalLengthIntLayouts(t *testing.T) {
 		{"allNullSel", allNullSel, len(allNullSel)},
 	}
 
-	for _, cc := range cols {
-		for _, sc := range sels {
-			t.Run(cc.name+"/"+sc.name, func(t *testing.T) {
-				w, e := makeWorkerForCol(cc.col)
+	ops := []struct {
+		name    string
+		op      Op
+		byteLen bool
+	}{
+		{"length", OpLength, false},
+		{"byte_length", OpByteLength, true},
+	}
 
-				// Check evalLength (operand path).
-				o, err := w.evalLength(e, sc.n, sc.idx)
-				if err != nil {
-					t.Fatalf("evalLength: %v", err)
-				}
-				if cc.wantConst && sc.n > cc.col.DictLen() {
-					if c := o.cols[vec.KindInt]; c != nil && c.Layout != vec.Const {
-						t.Fatalf("expected vec.Const layout, got %v", c.Layout)
-					}
-				}
-				want := make([]Value, sc.n)
-				for j := 0; j < sc.n; j++ {
-					r := j
-					if sc.idx != nil {
-						r = int(sc.idx[j])
-					}
-					if s, ok := cc.values(r); ok {
-						want[j] = Value{Kind: vec.KindInt, Int: int64(utf8.RuneCountInString(s))}
-					}
-				}
-				assertOperandMatches(t, o, sc.n, sc.idx, want)
+	for _, oc := range ops {
+		for _, cc := range cols {
+			for _, sc := range sels {
+				t.Run(oc.name+"/"+cc.name+"/"+sc.name, func(t *testing.T) {
+					w, e := makeWorkerForCol(cc.col, oc.op)
 
-				// Check evalLengthInt (evalInt path).
-				vals, vmask, err := w.evalInt(e, sc.n, sc.idx, 0)
-				if err != nil {
-					t.Fatalf("evalInt: %v", err)
-				}
-				for j := 0; j < sc.n; j++ {
-					gotValid := vmask == nil || vmask[j] != 0
-					if want[j].IsNull() {
-						if gotValid {
-							t.Fatalf("evalInt row %d: got valid (%d), want null", j, vals[j])
+					// Check evalLength (operand path).
+					o, err := w.evalLength(e, sc.n, sc.idx)
+					if err != nil {
+						t.Fatalf("evalLength: %v", err)
+					}
+					wantConst := cc.wantConstRune
+					if oc.byteLen {
+						wantConst = cc.wantConstByte
+					}
+					if wantConst && sc.n > cc.col.DictLen() {
+						if c := o.cols[vec.KindInt]; c != nil && c.Layout != vec.Const {
+							t.Fatalf("expected vec.Const layout, got %v", c.Layout)
 						}
+					}
+					want := make([]Value, sc.n)
+					for j := 0; j < sc.n; j++ {
+						r := j
+						if sc.idx != nil {
+							r = int(sc.idx[j])
+						}
+						if s, ok := cc.values(r); ok {
+							n := int64(utf8.RuneCountInString(s))
+							if oc.byteLen {
+								n = int64(len(s))
+							}
+							want[j] = Value{Kind: vec.KindInt, Int: n}
+						}
+					}
+					assertOperandMatches(t, o, sc.n, sc.idx, want)
 
-						continue
+					// Check evalLengthInt (evalInt path).
+					vals, vmask, err := w.evalInt(e, sc.n, sc.idx, 0)
+					if err != nil {
+						t.Fatalf("evalInt: %v", err)
 					}
-					if !gotValid || vals[j] != want[j].Int {
-						t.Fatalf("evalInt row %d: got (%d, valid=%v), want %d", j, vals[j], gotValid, want[j].Int)
+					for j := 0; j < sc.n; j++ {
+						gotValid := vmask == nil || vmask[j] != 0
+						if want[j].IsNull() {
+							if gotValid {
+								t.Fatalf("evalInt row %d: got valid (%d), want null", j, vals[j])
+							}
+
+							continue
+						}
+						if !gotValid || vals[j] != want[j].Int {
+							t.Fatalf("evalInt row %d: got (%d, valid=%v), want %d", j, vals[j], gotValid, want[j].Int)
+						}
 					}
-				}
-			})
+				})
+			}
 		}
 	}
 }
