@@ -48,7 +48,7 @@ type query struct {
 	// countsWords is set when a row-count query can reduce its filter to a
 	// single WordIndex directory count on some or all blocks.
 	countsWords bool
-	agg        *aggPlan
+	agg         *aggPlan
 	// ordered is set when the aggregation can run in key order.
 	ordered *orderedPlan
 	// timeKeys is set when a block can count its rows from its rows by
@@ -934,14 +934,14 @@ func longestToken(p *pred) int {
 	return p.pat.LongestToken()
 }
 
-// minPass is the fewest words of one column that an Or may search in one
-// pass rather than a pass per word, which it does in a block where the
-// first word is in more than one row in eight. A pass per word runs at about
-// 6 GB/s for a word in no value and 4 GB/s for one in many, one pass for all
-// at about 2 GB/s (BenchmarkWords, log-like values of 80 bytes). On Hacker
-// News comments, 8 frequent words took 13.7 ms in one pass against 59.3 ms,
-// and 3 words of 0.1 to 1% of rows 25.2 ms against 15.3 ms.
-const minPass = 4
+// minPass is the fewest surviving unlisted words of one column that an Or
+// searches in a single tokenfilter.Words pass rather than per-word passes.
+// On BenchmarkWords (16,384 log-like 80-byte values, scalar SWAR), one pass
+// beats per-word from k=2 upward for both rare (12.4 vs 2.5 GB/s at k=2,
+// 5.3 vs 0.8 GB/s at k=8) and frequent sets (4.8 vs 1.9 GB/s at k=2, 2.3 vs
+// 0.4 GB/s at k=8), and grouping from k=2 also enables listed-first entry
+// bitset accumulation on indexed blocks.
+const minPass = 2
 
 // wordPass is the arguments of an Or that search the string column at
 // path for an ASCII word each, and the matcher of their words.

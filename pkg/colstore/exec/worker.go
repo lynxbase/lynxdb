@@ -18,12 +18,20 @@ const (
 	slotDecoded
 )
 
-// selection is the rows of a block that a filter node selects, marked in
-// mask or, when listed is set, listed in ascending order in list.
+const (
+	selMask uint8 = iota
+	selList
+	selBits
+)
+
+// selection is the rows of a block that a filter node selects, stored as a
+// byte mask (selMask), ascending row indices (selList), or a compact uint64
+// bitset (selBits, with bits >= w.rows clear).
 type selection struct {
-	listed bool
-	mask   []uint8
-	list   []uint32
+	kind uint8
+	mask []uint8
+	list []uint32
+	bits vec.Bitmap
 }
 
 // prefixEntry caches the open block's WordIndex prefix lookup for one probe.
@@ -99,11 +107,12 @@ type scratch struct {
 	views  []vec.Window
 	viewed []bool
 
-	sels   []selection
-	ints   [][]int64
-	valids [][]uint8
-	table  []uint8
-	idx    []uint32
+	sels      []selection
+	ints      [][]int64
+	valids    [][]uint8
+	table     []uint8
+	idx       []uint32
+	entryBits vec.Bitmap
 	// anyCol and idx2 serve a match over every string column of a block;
 	// anyMay holds, per probe of the filter, which columns of the open block
 	// may contain its pattern when anyMayOK marks it (slot 0 is uncached
@@ -250,10 +259,10 @@ func newWorker(x *execution) *worker {
 	s.valids = fit(s.valids, q.depth+3)
 	// Emptied buffers tell held which of them the query went on to use.
 	for i := range s.sels {
-		s.sels[i].mask, s.sels[i].list = s.sels[i].mask[:0], s.sels[i].list[:0]
+		s.sels[i].mask, s.sels[i].list, s.sels[i].bits = s.sels[i].mask[:0], s.sels[i].list[:0], s.sels[i].bits[:0]
 		s.ints[i], s.valids[i] = s.ints[i][:0], s.valids[i][:0]
 	}
-	s.table, s.idx = s.table[:0], s.idx[:0]
+	s.table, s.idx, s.entryBits = s.table[:0], s.idx[:0], s.entryBits[:0]
 	s.agg.empty()
 	s.dedup.empty()
 	for i := range s.row.batch {
@@ -369,7 +378,7 @@ func (w *worker) held() int {
 		n += w.outs[i].held()
 	}
 	for i := range w.sels {
-		n += used(w.sels[i].mask) + 4*used(w.sels[i].list)
+		n += used(w.sels[i].mask) + 4*used(w.sels[i].list) + 8*used(w.sels[i].bits)
 	}
 	for i := range w.ints {
 		n += 8*used(w.ints[i]) + used(w.valids[i])
@@ -381,7 +390,7 @@ func (w *worker) held() int {
 	n += 4*cap(w.cands) + 4*cap(w.other) + w.candText.Retained() + 4*used(w.dictRemap) + 4*used(w.dictHT) +
 		int(unsafe.Sizeof((*part.ColumnRef)(nil)))*used(w.anyRefs)
 
-	return n + used(w.table) + 4*used(w.idx) + w.anyCol.Retained() + w.anyCode.Retained() + w.hexCol.Retained() + 4*cap(w.idx2) + 4*cap(w.anyRows) + w.scratch.agg.held() + w.row.held() + w.dedup.held()
+	return n + used(w.table) + 4*used(w.idx) + 8*used(w.entryBits) + w.anyCol.Retained() + w.anyCode.Retained() + w.hexCol.Retained() + 4*cap(w.idx2) + 4*cap(w.anyRows) + w.scratch.agg.held() + w.row.held() + w.dedup.held()
 }
 
 // open points the worker at a block.
@@ -927,19 +936,93 @@ func (w *worker) has(path int, kind vec.Kind) bool {
 func (w *worker) mask(depth int) []uint8 {
 	s := &w.sels[depth]
 	s.mask = sized(s.mask, w.rows)
-	s.listed = false
+	s.kind = selMask
 
 	return s.mask
 }
 
+// bits returns the compact bitset buffer of a filter depth, one bit per row.
+func (w *worker) bits(depth int) vec.Bitmap {
+	s := &w.sels[depth]
+	s.bits = sized(s.bits, vec.BitmapWords(w.rows))
+	s.kind = selBits
+
+	return s.bits
+}
+
 // toMask makes s mark its rows in its mask.
 func (w *worker) toMask(s *selection) {
-	if !s.listed {
+	switch s.kind {
+	case selMask:
+		return
+	case selList:
+		s.mask = sized(s.mask, w.rows)
+		vec.MaskFromIndexes(s.mask, s.list)
+	case selBits:
+		s.mask = sized(s.mask, w.rows)
+		vec.MaskFromBitmap(s.mask, s.bits)
+	}
+	s.kind = selMask
+}
+
+// toBits converts s to its compact uint64 bitset representation.
+func (w *worker) toBits(s *selection) {
+	if s.kind == selBits {
 		return
 	}
-	s.mask = sized(s.mask, w.rows)
-	vec.MaskFromIndexes(s.mask, s.list)
-	s.listed = false
+	s.bits = sized(s.bits, vec.BitmapWords(w.rows))
+	clear(s.bits)
+	switch s.kind {
+	case selList:
+		for _, r := range s.list {
+			s.bits[r>>6] |= 1 << (r & 63)
+		}
+	case selMask:
+		vec.BitmapFromMask(s.bits, s.mask)
+	}
+	s.kind = selBits
+}
+
+// toIndexes returns the selected row indices of s in ascending order, reusing
+// w.idx when s is stored as a mask or bitset.
+func (w *worker) toIndexes(s *selection) []uint32 {
+	switch s.kind {
+	case selList:
+		return s.list
+	case selBits:
+		w.idx = s.bits.AppendSet(w.idx[:0])
+
+		return w.idx
+	default:
+		w.idx = vec.MaskIndexes(w.idx[:0], s.mask)
+
+		return w.idx
+	}
+}
+
+// toSparseList converts s into selList in place when it selects at most
+// maxRows rows, reporting whether s is sparse enough.
+func (w *worker) toSparseList(s *selection, maxRows int) bool {
+	switch s.kind {
+	case selList:
+		return len(s.list) <= maxRows
+	case selBits:
+		if s.bits.Count() > maxRows {
+			return false
+		}
+		s.list = s.bits.AppendSet(s.list[:0])
+		s.kind = selList
+
+		return true
+	default:
+		if vec.MaskCount(s.mask) > maxRows {
+			return false
+		}
+		s.list = vec.MaskIndexes(s.list[:0], s.mask)
+		s.kind = selList
+
+		return true
+	}
 }
 
 // hourNanos is the length of an hour in the unit of the row time.

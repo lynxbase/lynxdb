@@ -185,7 +185,7 @@ func (w *worker) evalListed(p *pred, depth int) (verdict, bool, error) {
 			if len(s.list) == w.rows {
 				return all, true, nil
 			}
-			s.listed = true
+			s.kind = selList
 
 			return some, true, nil
 		}
@@ -213,7 +213,7 @@ func (w *worker) evalListed(p *pred, depth int) (verdict, bool, error) {
 		if s.list, err = x.AppendList(i, s.list[:0]); err != nil {
 			return none, true, err
 		}
-		s.listed = true
+		s.kind = selList
 
 		return some, true, nil
 	}
@@ -462,7 +462,7 @@ func (w *worker) evalCandidates(p *pred, depth int) (verdict, bool, error) {
 			return none, true, nil
 		}
 		s := &w.sels[depth]
-		s.list, s.listed = append(s.list[:0], w.cands...), true
+		s.list, s.kind = append(s.list[:0], w.cands...), selList
 
 		return some, true, nil
 	}

@@ -1,12 +1,16 @@
 package exec_test
 
 import (
+	"context"
 	"fmt"
 	"math/rand"
+	"slices"
 	"strings"
 	"testing"
 
+	"github.com/lynxbase/lynxdb/pkg/colstore"
 	"github.com/lynxbase/lynxdb/pkg/colstore/exec"
+	"github.com/lynxbase/lynxdb/pkg/colstore/part"
 	"github.com/lynxbase/lynxdb/pkg/colstore/tokenfilter"
 )
 
@@ -206,7 +210,7 @@ func TestLongListsSkipBlocks(t *testing.T) {
 	}
 }
 
-// An Or of four words or more of one column, which a block may search in
+// An Or of two words or more of one column, which a block may search in
 // one pass, answers as a pass per word does: over flat values and over a
 // dictionary, with rows that hold no string, a null or a number.
 func TestOrsOfManyWordsAnswerAsTheirWords(t *testing.T) {
@@ -234,7 +238,7 @@ func TestOrsOfManyWordsAnswerAsTheirWords(t *testing.T) {
 		tbl := buildTable(t, docs, "ts", l)
 		snap := tbl.Snapshot()
 		for _, col := range []string{"flat", "dict"} {
-			for n := 4; n <= 9; n++ {
+			for n := 2; n <= 9; n++ {
 				args := make([]*exec.Expr, n)
 				for i := range args {
 					args[i] = exec.Match(anyOf(col), tokenfilter.Word(words[(i*3)%len(words)]).IgnoreCase())
@@ -247,5 +251,213 @@ func TestOrsOfManyWordsAnswerAsTheirWords(t *testing.T) {
 			}
 		}
 		snap.Release()
+	}
+}
+
+func TestOrWordGroupListedFirstAndLiveMask(t *testing.T) {
+	const blockRows = 4096
+	filler := []string{"alpha", "beta", "gamma", "delta", "service", "worker", "status", "handler"}
+	word := func(col, w string) *exec.Expr {
+		return exec.Match(anyOf(col), tokenfilter.Word(w).IgnoreCase())
+	}
+
+	// 1. Paged encDict with WordIndex:
+	// - Block 0: "payment" (even entries) and "exception" (odd entries) are both
+	//   listed and together cover every dictionary entry; "rareone" appears in 1
+	//   entry so it stays unlisted. Listed-first must short-circuit without
+	//   scanning text for "rareone".
+	// - Block 1: "payment" is listed (1/4 of entries), "rareone" and "raretwo"
+	//   appear in 1 entry each (unlisted), "absentword" is absent.
+	dictDocs := make([][]byte, 2*blockRows)
+	for i := range dictDocs {
+		b := i / blockRows
+		entry := i % 1500
+		tpl := fmt.Sprintf("template %04d %s %s service payload details entry %08x %08x",
+			entry, filler[entry%len(filler)], filler[(entry/3)%len(filler)], entry*2654435761, entry*2246822519)
+		if b == 0 {
+			if entry%2 == 0 {
+				tpl += " payment"
+			} else {
+				tpl += " exception"
+			}
+			if entry == 1 {
+				tpl += " rareone"
+			}
+		} else {
+			if entry%4 == 0 {
+				tpl += " payment"
+			}
+			if entry == 3 {
+				tpl += " rareone"
+			}
+			if entry == 5 {
+				tpl += " raretwo"
+			}
+		}
+		if i%17 == 0 {
+			dictDocs[i] = []byte(fmt.Sprintf(`{"ts":%d,"other":"hit"}`, 1_700_000_000_000_000+int64(i)*1000))
+		} else {
+			dictDocs[i] = []byte(fmt.Sprintf(`{"ts":%d,"msg":%q,"other":"miss"}`, 1_700_000_000_000_000+int64(i)*1000, tpl))
+		}
+	}
+	dictSnap := diffStore(t, dictDocs, nil, "asasasc", false, blockRows)
+
+	t.Run("encDict mixed listed and unlisted", func(t *testing.T) {
+		f := exec.Or(
+			word("msg", "payment"),
+			word("msg", "exception"),
+			word("msg", "rareone"),
+			word("msg", "raretwo"),
+			word("msg", "absentword"),
+		)
+		// Count only over block 0 (first half timestamps): payment + exception cover
+		// all 1500 dictionary entries, so rareone must not trigger text scanning.
+		midTS := (1_700_000_000_000_000 + int64(blockRows-1)*1000) * 1000
+		b0Plan := &exec.Aggregate{
+			Input: &exec.Scan{Filter: exec.And(exec.Le(exec.Time(), exec.Int(midTS)), f)},
+			Aggs:  []exec.Agg{{Name: "count", Func: exec.Count}},
+		}
+		got0, err := exec.Run(context.Background(), dictSnap, b0Plan, exec.Options{Workers: 1, Forgetful: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		want0, err := exec.Run(context.Background(), dictSnap, b0Plan, exec.Options{Workers: 1, Forgetful: true, ScanText: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(resultRows(got0), resultRows(want0)) {
+			t.Fatalf("block 0 count got %v, want %v", resultRows(got0), resultRows(want0))
+		}
+		if got0.Stats.WordsByList != 2 || got0.Stats.WordsByText != 0 {
+			t.Fatalf("block 0 expected WordsByList=2 WordsByText=0 (full-dict listed early exit), got %+v", got0.Stats)
+		}
+
+		// Block 1: payment is listed (1), rareone and raretwo are unlisted (2),
+		// exception and absentword are ruled out by token filters.
+		b1Plan := &exec.Aggregate{
+			Input: &exec.Scan{Filter: exec.And(exec.Gt(exec.Time(), exec.Int(midTS)), f)},
+			Aggs:  []exec.Agg{{Name: "count", Func: exec.Count}},
+		}
+		got1, err := exec.Run(context.Background(), dictSnap, b1Plan, exec.Options{Workers: 1, Forgetful: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		want1, err := exec.Run(context.Background(), dictSnap, b1Plan, exec.Options{Workers: 1, Forgetful: true, ScanText: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(resultRows(got1), resultRows(want1)) {
+			t.Fatalf("block 1 count got %v, want %v", resultRows(got1), resultRows(want1))
+		}
+		if got1.Stats.WordsByList != 1 || got1.Stats.WordsByText != 2 {
+			t.Fatalf("block 1 expected WordsByList=1 WordsByText=2 (live unlisted only), got %+v", got1.Stats)
+		}
+
+		// Verify parity across Project, Not, And, Or, AtLeast.
+		for _, tc := range []struct {
+			name string
+			plan exec.Node
+		}{
+			{"project", &exec.Project{Input: &exec.Scan{Filter: f}, Exprs: []exec.Named{named("ts", num("ts"))}}},
+			{"not", &exec.Aggregate{Input: &exec.Scan{Filter: exec.Not(f)}, Aggs: []exec.Agg{{Name: "count", Func: exec.Count}}}},
+			{"and_other", &exec.Aggregate{Input: &exec.Scan{Filter: exec.And(f, exec.Eq(str("other"), exec.Str("miss")))}, Aggs: []exec.Agg{{Name: "count", Func: exec.Count}}}},
+			{"or_other", &exec.Aggregate{Input: &exec.Scan{Filter: exec.Or(f, exec.Eq(str("other"), exec.Str("hit")))}, Aggs: []exec.Agg{{Name: "count", Func: exec.Count}}}},
+			{"atleast", &exec.Aggregate{Input: &exec.Scan{Filter: exec.AtLeast(2, f, exec.Eq(str("other"), exec.Str("miss")), word("msg", "service"))}, Aggs: []exec.Agg{{Name: "count", Func: exec.Count}}}},
+		} {
+			got, err := exec.Run(context.Background(), dictSnap, tc.plan, exec.Options{Forgetful: true})
+			if err != nil {
+				t.Fatalf("%s: %v", tc.name, err)
+			}
+			want, err := exec.Run(context.Background(), dictSnap, tc.plan, exec.Options{Forgetful: true, ScanText: true})
+			if err != nil {
+				t.Fatalf("%s scanText: %v", tc.name, err)
+			}
+			if !slices.Equal(resultRows(got), resultRows(want)) {
+				t.Fatalf("%s mismatch: got %d rows, want %d", tc.name, len(resultRows(got)), len(resultRows(want)))
+			}
+		}
+	})
+
+	// 2. Flat column with WordIndex + nulls, and unindexed store (NoWordIndex)
+	// with rare ~1% selectivity OR well below rows/8.
+	r := rand.New(rand.NewSource(47))
+	flatDocs := make([][]byte, 2*blockRows)
+	rareWords := []string{"rarealpha", "rarebeta", "raregamma", "raredelta", "rareeps", "rarezeta", "rareeta", "raretheta"}
+	for i := range flatDocs {
+		var extra strings.Builder
+		if i%5 == 0 {
+			extra.WriteString(" commonlisted")
+		}
+		if i%7 == 0 {
+			extra.WriteString(" secondlisted")
+		}
+		if i%100 < 8 {
+			extra.WriteByte(' ')
+			extra.WriteString(rareWords[i%len(rareWords)])
+		}
+		if i%19 == 0 {
+			flatDocs[i] = []byte(fmt.Sprintf(`{"ts":%d,"other":"hit"}`, 1_700_000_000_000_000+int64(i)*1000))
+		} else {
+			flatDocs[i] = []byte(fmt.Sprintf(`{"ts":%d,"msg":"%s %s %s request %x%s","other":"miss"}`,
+				1_700_000_000_000_000+int64(i)*1000,
+				filler[r.Intn(len(filler))], filler[r.Intn(len(filler))], filler[r.Intn(len(filler))],
+				r.Uint64(), extra.String()))
+		}
+	}
+	flatIndexed := diffStore(t, flatDocs, nil, "asasasc", false, blockRows)
+	flatUnindexed := diffStoreWith(t, flatDocs, nil, "asasasc", part.Options{NoWordIndex: true}, blockRows)
+
+	for _, tc := range []struct {
+		name string
+		snap *colstore.Snapshot
+	}{
+		{"flat indexed", flatIndexed},
+		{"flat unindexed", flatUnindexed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			args := []*exec.Expr{word("msg", "commonlisted"), word("msg", "secondlisted")}
+			for _, rw := range rareWords {
+				args = append(args, word("msg", rw))
+			}
+			args = append(args, word("msg", "neverpresent"))
+			f := exec.Or(args...)
+			rareOnly := make([]*exec.Expr, 0, len(rareWords)+1)
+			for _, rw := range rareWords {
+				rareOnly = append(rareOnly, word("msg", rw))
+			}
+			rareOnly = append(rareOnly, word("msg", "neverpresent"))
+			fRare := exec.Or(rareOnly...)
+
+			for _, sub := range []struct {
+				name string
+				plan exec.Node
+			}{
+				{"mixed_count", &exec.Aggregate{Input: &exec.Scan{Filter: f}, Aggs: []exec.Agg{{Name: "count", Func: exec.Count}}}},
+				{"rare_count", &exec.Aggregate{Input: &exec.Scan{Filter: fRare}, Aggs: []exec.Agg{{Name: "count", Func: exec.Count}}}},
+				{"rare_project", &exec.Project{Input: &exec.Scan{Filter: fRare}, Exprs: []exec.Named{named("ts", num("ts"))}}},
+				{"rare_and_time", &exec.Aggregate{Input: &exec.Scan{Filter: exec.And(exec.Ge(exec.Time(), exec.Int((1_700_000_000_000_000+int64(blockRows/2)*1000)*1000)), fRare)}, Aggs: []exec.Agg{{Name: "count", Func: exec.Count}}}},
+				{"rare_or_other", &exec.Aggregate{Input: &exec.Scan{Filter: exec.Or(fRare, exec.Eq(str("other"), exec.Str("hit")))}, Aggs: []exec.Agg{{Name: "count", Func: exec.Count}}}},
+				{"rare_not", &exec.Aggregate{Input: &exec.Scan{Filter: exec.Not(fRare)}, Aggs: []exec.Agg{{Name: "count", Func: exec.Count}}}},
+				{"rare_atleast", &exec.Aggregate{Input: &exec.Scan{Filter: exec.AtLeast(2, fRare, exec.Eq(str("other"), exec.Str("miss")), word("msg", "request"))}, Aggs: []exec.Agg{{Name: "count", Func: exec.Count}}}},
+			} {
+				got, err := exec.Run(context.Background(), tc.snap, sub.plan, exec.Options{Workers: 1, Forgetful: true})
+				if err != nil {
+					t.Fatalf("%s: %v", sub.name, err)
+				}
+				want, err := exec.Run(context.Background(), tc.snap, sub.plan, exec.Options{Workers: 1, Forgetful: true, ScanText: true})
+				if err != nil {
+					t.Fatalf("%s scanText: %v", sub.name, err)
+				}
+				if !slices.Equal(resultRows(got), resultRows(want)) {
+					t.Fatalf("%s mismatch: got %v, want %v", sub.name, resultRows(got), resultRows(want))
+				}
+				if sub.name == "rare_count" && tc.name == "flat unindexed" {
+					// 8 live rare words per block (2 blocks) = 16; "neverpresent" ruled out by token filter.
+					if got.Stats.WordsByText != 16 {
+						t.Fatalf("expected WordsByText=16 (excluding ruled-out neverpresent), got %+v", got.Stats)
+					}
+				}
+			}
+		})
 	}
 }
