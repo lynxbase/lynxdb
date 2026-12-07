@@ -58,9 +58,9 @@ func scanText(q *query, scan *colstore.ScanOptions) {
 	}
 }
 
-// sharedGroups gives every worker the same id for a group key, so that the
-// ids can stand for the groups in what workers hand to a merge.
-type sharedGroups struct {
+// otherGroups numbers the companion keys of a part-dictionary group and
+// resolves those IDs back to keys while other workers are still scanning.
+type otherGroups struct {
 	mu    sync.Mutex
 	arena *mem.Arena
 	table *vec.ByteTable
@@ -69,13 +69,13 @@ type sharedGroups struct {
 	full atomic.Bool
 }
 
-func newSharedGroups(b *mem.Budget, op string) *sharedGroups {
+func newOtherGroups(b *mem.Budget, op string) *otherGroups {
 	a := mem.NewArenaWithBudget(b, op)
 
-	return &sharedGroups{arena: a, table: vec.NewByteTable(a), acct: mem.NewAccount(b, op)}
+	return &otherGroups{arena: a, table: vec.NewByteTable(a), acct: mem.NewAccount(b, op)}
 }
 
-func (s *sharedGroups) id(key []byte, h uint64) uint32 {
+func (s *otherGroups) id(key []byte, h uint64) uint32 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	id := uint32(s.table.IDHashed(key, h))
@@ -87,14 +87,14 @@ func (s *sharedGroups) id(key []byte, h uint64) uint32 {
 }
 
 // key appends the key with the given id to dst.
-func (s *sharedGroups) key(dst []byte, id uint32) []byte {
+func (s *otherGroups) key(dst []byte, id uint32) []byte {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	return append(dst, s.table.Key(int(id))...)
 }
 
-func (s *sharedGroups) release() {
+func (s *otherGroups) release() {
 	s.table.Release()
 	s.arena.Free()
 	s.acct.ReleaseAll()
@@ -138,7 +138,7 @@ type execution struct {
 	waiting atomic.Int64
 	// others numbers, for the groups of a key of codes, what the other
 	// keys of the plan hold.
-	others *sharedGroups
+	others *otherGroups
 	// verdicts holds what the predicates of the filter give for the
 	// strings of part dictionaries.
 	verdictMu sync.Mutex
@@ -320,10 +320,13 @@ func run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options, 
 	}
 	x := &execution{ctx: ctx, budget: budget, op: op, q: q, workers: make([]*worker, n), ords: ords, partBits: partitionBitsFor(n)}
 	if q.agg != nil && q.agg.group >= 0 {
-		x.shared = newSharedGroups(budget, op)
+		if err := budget.Reserve(sharedGroupBytes, op); err != nil {
+			return nil, err
+		}
+		x.shared = &sharedGroups{}
 	}
 	if q.agg != nil && len(q.agg.keys) > 1 {
-		x.others = newSharedGroups(budget, op)
+		x.others = newOtherGroups(budget, op)
 	}
 	defer x.release()
 	scan := q.opts
@@ -444,10 +447,11 @@ func (x *execution) held() int64 {
 	if x.dedup != nil {
 		n += x.dedup.held()
 	}
-	for _, s := range []*sharedGroups{x.shared, x.others} {
-		if s != nil {
-			n += s.arena.Size() + s.table.Retained()
-		}
+	if x.shared != nil {
+		n += x.shared.held()
+	}
+	if s := x.others; s != nil {
+		n += s.arena.Size() + s.table.Retained()
 	}
 	for _, w := range x.workers {
 		if w != nil {
@@ -484,10 +488,12 @@ func (x *execution) release() {
 	if x.dedup != nil {
 		x.dedup.release()
 	}
-	for _, s := range []*sharedGroups{x.shared, x.others} {
-		if s != nil {
-			s.release()
-		}
+	if x.shared != nil {
+		x.shared.release()
+		x.budget.Release(sharedGroupBytes)
+	}
+	if x.others != nil {
+		x.others.release()
 	}
 	for _, w := range x.workers {
 		if w != nil {

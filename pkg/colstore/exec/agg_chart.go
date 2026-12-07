@@ -152,7 +152,7 @@ func (x *execution) finishChart(ws []*worker, floats []bool, staged bool, total 
 	if plan.distinct > 0 {
 		rawGroups := 0
 		if x.shared != nil {
-			rawGroups = x.shared.table.Len()
+			rawGroups = int(x.shared.count.Load())
 		}
 		rawToLabeled = make([]int32, rawGroups)
 		for i := range rawToLabeled {
@@ -284,7 +284,7 @@ func (x *execution) finishChart(ws []*worker, floats []bool, staged bool, total 
 			}
 		}
 	case !staged && total <= serialGroups && x.shared != nil:
-		groups := x.shared.table.Len()
+		groups := int(x.shared.count.Load())
 		if groups > 0 {
 			rawWords := make([]int64, 0, groups*stride)
 			for g := 0; g < groups; g++ {
@@ -298,13 +298,17 @@ func (x *execution) finishChart(ws []*worker, floats []bool, staged bool, total 
 					plan.merge(&rawHeap, rawWords[id*stride:(id+1)*stride], &w.agg.heap, w.agg.words[g*stride:(g+1)*stride])
 				}
 			}
-			for g := 0; g < groups; g++ {
-				state := rawWords[g*stride : (g+1)*stride]
-				if state[plan.rows] == 0 {
-					continue
-				}
-				if err := absorb(x.shared.table.Key(g), x.shared.table.KeyHash(g), state, &rawHeap); err != nil {
-					return nil, err
+			for i := range x.shared.shards {
+				sh := &x.shared.shards[i]
+				for local, id := range sh.ids {
+					g := int(id)
+					state := rawWords[g*stride : (g+1)*stride]
+					if state[plan.rows] == 0 {
+						continue
+					}
+					if err := absorb(sh.table.Key(local), sh.table.KeyHash(local), state, &rawHeap); err != nil {
+						return nil, err
+					}
 				}
 			}
 		}

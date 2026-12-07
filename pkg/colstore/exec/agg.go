@@ -266,7 +266,7 @@ func (a *aggWorker) group(key []byte, h uint64) int {
 	if a.stride > 0 {
 		a.words = append(mem.Grow(a.w.arena, a.words, a.stride), a.plan.init...)
 		if a.plan.group >= 0 {
-			shared := a.w.x.shared.id(key, h)
+			shared := a.w.x.shared.id(a.w, key, h)
 			a.global = append(mem.Grow(a.w.arena, a.global, 1), shared)
 			a.words[id*a.stride+a.plan.group] = int64(shared)
 		}
@@ -957,7 +957,7 @@ func (a *aggWorker) byRow(n int, idx []uint32) error {
 		if a.plan.distinct > 0 {
 			s.lglobal = sized(s.lglobal, groups)
 			for g := 0; g < groups; g++ {
-				shared := a.w.x.shared.id(a.localKey(p, inPlace, g), s.lhash[g])
+				shared := a.w.x.shared.id(a.w, a.localKey(p, inPlace, g), s.lhash[g])
 				s.lglobal[g] = shared
 				s.lwords[g*a.stride+a.plan.group] = int64(shared)
 			}

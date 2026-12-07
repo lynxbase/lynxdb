@@ -128,29 +128,6 @@ func (x *execution) finishAggregate(ws []*worker) ([]*sink, error) {
 				return nil, err
 			}
 		}
-	case !staged && total <= serialGroups && x.shared != nil:
-		// The shared ids number the groups of every worker alike.
-		groups := x.shared.table.Len()
-		wordsAcct := mem.NewAccount(x.budget, x.op)
-		defer wordsAcct.ReleaseAll()
-		if err := wordsAcct.ReserveNow(8 * int64(groups*stride)); err != nil {
-			return nil, err
-		}
-		words := make([]int64, 0, groups*stride)
-		for g := 0; g < groups; g++ {
-			words = append(words, plan.init...)
-		}
-		for _, w := range ws {
-			for g := 0; g < w.agg.groups; g++ {
-				id := int(w.agg.global[g])
-				plan.merge(&own.heap, words[id*stride:(id+1)*stride], &w.agg.heap, w.agg.words[g*stride:(g+1)*stride])
-			}
-		}
-		if groups > 0 {
-			if err := m.emit(x, x.shared.table, words, &own.heap, groups, floats, distinct); err != nil {
-				return nil, err
-			}
-		}
 	case !staged && total <= serialGroups:
 		for _, w := range ws {
 			for g := 0; g < w.agg.groups; g++ {
@@ -377,7 +354,7 @@ func (x *execution) mergeDistinct(ws []*worker) ([][]int64, error) {
 	plan := x.q.agg
 	groups := 1
 	if x.shared != nil {
-		groups = x.shared.table.Len()
+		groups = int(x.shared.count.Load())
 	}
 	// Equal values of a group land in the same partition, so partitions
 	// count independently and their counts add up.
