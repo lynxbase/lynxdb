@@ -41,6 +41,35 @@ func TestWordsAgreeWithWord(t *testing.T) {
 			t.Fatalf("stop mask %b on %q disagreed", stop, v)
 		}
 	}
+	// Also test Holds on a Words matcher without 1-byte words (uses holdsDirect, ws.t == nil).
+	longWords := []string{"error", "err", "or", "b1", "200", "errors"}
+	longWS := NewWords(longWords)
+	if longWS.t != nil {
+		t.Fatal("expected compact Words without 6 KiB token-start table")
+	}
+	longPats := make([]Pattern, len(longWords))
+	for j, w := range longWords {
+		longPats[j] = Word(w).IgnoreCase()
+	}
+	for range 50000 {
+		var v []byte
+		for k := r.Intn(12); k > 0; k-- {
+			v = append(v, pieces[r.Intn(len(pieces))]...)
+		}
+		got := longWS.Holds(v, ^uint64(0), 0)
+		for j := range longWords {
+			if want := longPats[j].Match(v); want != (got>>j&1 == 1) {
+				t.Fatalf("holdsDirect %q in %q: got %v, want %v", longWords[j], v, !want, want)
+			}
+		}
+		live := uint64(0b101010)
+		if gotLive := longWS.Holds(v, live, 0); gotLive != got&live {
+			t.Fatalf("holdsDirect live %b on %q: got %b, want %b", live, v, gotLive, got&live)
+		}
+		if stop := uint64(0b001010); (longWS.Holds(v, live, stop)&stop != 0) != (got&live&stop != 0) {
+			t.Fatalf("holdsDirect stop %b on %q disagreed", stop, v)
+		}
+	}
 	for _, p := range []Pattern{Word("Error"), Word("two words").IgnoreCase(), Prefix("err").IgnoreCase(), Word("café").IgnoreCase()} {
 		if w, ok := p.ASCIIWord(); ok {
 			t.Errorf("%q is no ASCII word", w)

@@ -1461,6 +1461,8 @@ func (p *Part) aheadColumnHashes(gi int, pathID uint32, kind vec.Kind, hashes []
 			end := first + 1
 			if lo-first*pageBlocks+span > pageBlocks {
 				end = (at+to-1)/pageBlocks + 1
+			} else if g.advised[first>>6].Load()>>(first&63)&1 != 0 {
+				continue
 			}
 			if g.advisePages(first, end, p.readAhead) {
 				asked = true

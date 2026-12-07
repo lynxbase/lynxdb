@@ -51,7 +51,9 @@ type wordBigram struct {
 // NSDI'19) on amd64 builds with AVX2 or AVX-512, verifying candidate words
 // within each entry's bounds.
 type Words struct {
-	t     [3][256]uint64
+	// t is allocated only when short1 != 0 or len(bigrams) > 16 (fallback
+	// token-start scanner), keeping compiled OR queries small.
+	t     *[3][256]uint64
 	words [][]byte
 	// masks has 0x20 under each letter of a word, for equalFold.
 	masks  [][]byte
@@ -61,8 +63,8 @@ type Words struct {
 
 	fp2Off   []int
 	bigrams  []wordBigram
-	bigramC0 [256]uint64
-	bigramC1 [256]uint64
+	bigramC0 [256]uint16
+	bigramC1 [256]uint16
 
 	bucketWords [8]uint64
 	fp3Off      []int
@@ -195,14 +197,16 @@ func NewWords(words []string) *Words {
 			}
 			if !found {
 				r := len(ws.bigrams)
-				rbit := uint64(1) << r
-				ws.bigramC0[c0] |= rbit
-				if c0 >= 'a' && c0 <= 'z' {
-					ws.bigramC0[c0-0x20] |= rbit
-				}
-				ws.bigramC1[c1] |= rbit
-				if c1 >= 'a' && c1 <= 'z' {
-					ws.bigramC1[c1-0x20] |= rbit
+				if r < 16 {
+					rbit := uint16(1) << r
+					ws.bigramC0[c0] |= rbit
+					if c0 >= 'a' && c0 <= 'z' {
+						ws.bigramC0[c0-0x20] |= rbit
+					}
+					ws.bigramC1[c1] |= rbit
+					if c1 >= 'a' && c1 <= 'z' {
+						ws.bigramC1[c1-0x20] |= rbit
+					}
 				}
 				ws.bigrams = append(ws.bigrams, wordBigram{
 					ca:    lowBits * uint64(c0),
@@ -239,22 +243,29 @@ func NewWords(words []string) *Words {
 			}
 		}
 
-		for k := range ws.t {
-			if k >= len(lw) {
-				// A word shorter than three bytes matches whatever follows
-				// it in the table; the comparison checks its end.
-				for c := range ws.t[k] {
-					ws.t[k][c] |= bit
-				}
+	}
+	if ws.short1 != 0 || len(ws.bigrams) > 16 {
+		var t [3][256]uint64
+		for j, lw := range ws.words {
+			bit := uint64(1) << j
+			for k := range t {
+				if k >= len(lw) {
+					// A word shorter than three bytes matches whatever follows
+					// it in the table; the comparison checks its end.
+					for c := range t[k] {
+						t[k][c] |= bit
+					}
 
-				continue
-			}
-			c := lw[k]
-			ws.t[k][c] |= bit
-			if c >= 'a' && c <= 'z' {
-				ws.t[k][c-'a'+'A'] |= bit
+					continue
+				}
+				c := lw[k]
+				t[k][c] |= bit
+				if c >= 'a' && c <= 'z' {
+					t[k][c-'a'+'A'] |= bit
+				}
 			}
 		}
+		ws.t = &t
 	}
 
 	return ws
@@ -336,6 +347,9 @@ func (ws *Words) Holds(value []byte, live, stop uint64) uint64 {
 		return 0
 	}
 	stop &= live
+	if ws.t == nil {
+		return ws.holdsDirect(value, live, stop)
+	}
 	var found uint64
 	n := len(value)
 	var prev uint64 // 0x80 when the byte before the window is a letter or digit
@@ -361,6 +375,34 @@ func (ws *Words) Holds(value []byte, live, stop uint64) uint64 {
 			}
 			if m = ws.candidates(value, at, m); m != 0 {
 				if found |= ws.verify(value, at, m); found == live || found&stop != 0 {
+					return found
+				}
+			}
+		}
+	}
+
+	return found
+}
+
+// holdsDirect runs Holds without the 6 KiB token-start table when every word
+// in ws has length >= 2 and len(ws.bigrams) <= 16.
+func (ws *Words) holdsDirect(value []byte, live, stop uint64) uint64 {
+	var found uint64
+	n := len(value)
+	for i := 0; i+1 < n; i++ {
+		rm := ws.bigramC0[value[i]] & ws.bigramC1[value[i+1]]
+		if rm == 0 {
+			continue
+		}
+		cand := ws.bigrams[bits.TrailingZeros16(rm)].words & (live &^ found)
+		for ; cand != 0; cand &= cand - 1 {
+			j := bits.TrailingZeros64(cand)
+			start := i - ws.fp2Off[j]
+			w := ws.words[j]
+			if start >= 0 && start+len(w) <= n && equalFold(value[start:start+len(w)], w, ws.masks[j]) &&
+				!tokenRuneBefore(value, start) && !tokenRuneAt(value, start+len(w)) {
+				found |= 1 << j
+				if found == live || found&stop != 0 {
 					return found
 				}
 			}
@@ -466,18 +508,18 @@ func (ws *Words) scanRange(dst []uint32, outBits []uint64, offsets []uint32, dat
 	if out, ok := ws.scanRangeSIMD(dst, outBits, offsets, data, startEntry, endEntry, live, skip); ok {
 		return out
 	}
+	if len(ws.bigrams) > 16 {
+		return ws.scanTokenStart(dst, outBits, offsets, data, startEntry, endEntry, live, skip)
+	}
 	var active [16]wordBigram
-	var activeMask uint64
+	var activeMask uint16
 	m := 0
 	for r := range ws.bigrams {
 		w := ws.bigrams[r].words & live
 		if w == 0 {
 			continue
 		}
-		if m == len(active) {
-			return ws.scanTokenStart(dst, outBits, offsets, data, startEntry, endEntry, live, skip)
-		}
-		activeMask |= uint64(1) << r
+		activeMask |= uint16(1) << r
 		active[m] = ws.bigrams[r]
 		m++
 	}
@@ -528,7 +570,7 @@ func advanceEntry(offsets []uint32, entry, endEntry, at int) int {
 	return lo
 }
 
-func (ws *Words) scanBigramsSWAR(dst []uint32, outBits []uint64, offsets []uint32, data []byte, startEntry, endEntry int, active *[16]wordBigram, m int, activeMask, live uint64, skip []uint64) []uint32 {
+func (ws *Words) scanBigramsSWAR(dst []uint32, outBits []uint64, offsets []uint32, data []byte, startEntry, endEntry int, active *[16]wordBigram, m int, activeMask uint16, live uint64, skip []uint64) []uint32 {
 	entry := startEntry
 	if skip != nil {
 		for entry < endEntry && skipBit(skip, entry) {
@@ -551,7 +593,7 @@ func (ws *Words) scanBigramsSWAR(dst []uint32, outBits []uint64, offsets []uint3
 				if rm == 0 {
 					continue
 				}
-				b := &ws.bigrams[bits.TrailingZeros64(rm)]
+				b := &ws.bigrams[bits.TrailingZeros16(rm)]
 				if b.hasC2 {
 					p2 := at + b.delta
 					if p2 < 0 || p2 >= end || buf[p2]|0x20 != b.c2 {
@@ -608,7 +650,7 @@ func (ws *Words) scanBigramsSWAR(dst []uint32, outBits []uint64, offsets []uint3
 			if rm == 0 {
 				continue
 			}
-			b := &ws.bigrams[bits.TrailingZeros64(rm)]
+			b := &ws.bigrams[bits.TrailingZeros16(rm)]
 			if b.hasC2 {
 				p2 := at + b.delta
 				if p2 < 0 || p2 >= end || buf[p2]|0x20 != b.c2 {
