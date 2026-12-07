@@ -173,6 +173,9 @@ type sexpr struct {
 	irText       bool
 	extractGroup int
 	extractOut   int
+	// replace and replacer configure an OpRegexpReplace node.
+	replace  *ReplaceSpec
+	replacer *regex.Replacer
 }
 
 func compile(snap *colstore.Snapshot, plan Node) (*query, error) {
@@ -805,6 +808,32 @@ func (q *query) scanExpr(e *Expr, depth int, readsObject bool) (*sexpr, error) {
 		}
 		q.slots++
 		q.hasExtract = true
+
+		return s, nil
+	}
+	if e.Op == OpRegexpReplace {
+		if e.Replace == nil || len(e.Args) != 1 || e.Args[0] == nil {
+			return nil, unsupported("invalid regexp replace expression")
+		}
+		rc, err := ensureReplacer(e.Replace)
+		if err != nil {
+			return nil, unsupported("invalid regexp replace expression")
+		}
+		arg, err := q.scanExpr(e.Args[0], depth+1, true)
+		if err != nil {
+			return nil, err
+		}
+		s := &sexpr{
+			op:       OpRegexpReplace,
+			replace:  e.Replace,
+			replacer: rc,
+			strict:   true,
+			depth:    depth,
+			slot:     q.slots,
+			kinds:    kindBit(vec.KindString),
+			args:     []*sexpr{arg},
+		}
+		q.slots++
 
 		return s, nil
 	}

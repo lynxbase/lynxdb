@@ -114,6 +114,13 @@ func (q *query) optimizeScalars() {
 			keyBuf = binary.AppendVarint(keyBuf, int64(s.group))
 			keyBuf = binary.AppendUvarint(keyBuf, uint64(len(s.regex.Pattern)))
 			keyBuf = append(keyBuf, s.regex.Pattern...)
+		case OpRegexpReplace:
+			keyBuf = append(keyBuf, byte(btoi(s.replace.FirstOnly)))
+			keyBuf = binary.AppendUvarint(keyBuf, uint64(len(s.replace.Pattern)))
+			keyBuf = append(keyBuf, s.replace.Pattern...)
+			tmpl := s.replacer.Template()
+			keyBuf = binary.AppendUvarint(keyBuf, uint64(len(tmpl)))
+			keyBuf = append(keyBuf, tmpl...)
 		}
 		keyBuf = binary.AppendUvarint(keyBuf, uint64(len(cids)))
 		for _, cid := range cids {

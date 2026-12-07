@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore/exec"
+	"github.com/lynxbase/lynxdb/pkg/colstore/regex"
 	"github.com/lynxbase/lynxdb/pkg/ir"
 )
 
@@ -61,9 +62,10 @@ var builders = map[string]Builder{}
 // ctx is the memory of one function: text forms of its arguments and the
 // bytes of a result it builds. Both are reset for every row.
 type ctx struct {
-	text []byte
-	out  []byte
-	rs   []rune
+	text    []byte
+	out     []byte
+	rs      []rune
+	reState regex.State
 }
 
 // impl computes a function from the values of its arguments.

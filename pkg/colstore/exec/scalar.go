@@ -25,7 +25,7 @@ const (
 // unbounded when negative, and zero for an operation that is not one.
 func arity(op Op) (least, most int) {
 	switch op {
-	case OpHourOfDay, OpIsNull, OpIsMissing, OpNot, OpMatch, OpExtract, OpLength, OpByteLength:
+	case OpHourOfDay, OpIsNull, OpIsMissing, OpNot, OpMatch, OpExtract, OpLength, OpByteLength, OpRegexpReplace:
 		return 1, 1
 	case OpAdd, OpSub, OpMul, OpDiv, OpMod, OpBin, OpEq, OpNe, OpLt, OpLe, OpGt, OpGe, OpIndexOf:
 		return 2, 2
@@ -72,7 +72,7 @@ func resultKinds(op Op, args []*sexpr) uint8 {
 		return k
 	case OpHourOfDay, OpIndexOf, OpLength, OpByteLength:
 		return kindBit(vec.KindInt)
-	case OpExtract:
+	case OpExtract, OpRegexpReplace:
 		return kindBit(vec.KindString)
 	case OpIf:
 		return union(1, 1)
@@ -478,6 +478,8 @@ func (w *worker) evalOperand(e *sexpr, n int, idx []uint32) (operand, error) {
 	switch {
 	case (e.op == OpLength || e.op == OpByteLength) && (!e.ints || (!e.memoize && e.parentMemo == nil)):
 		return w.evalLength(e, n, idx)
+	case e.op == OpRegexpReplace:
+		return w.evalRegexpReplace(e, n, idx)
 	case e.op == OpMatch:
 		return w.evalMatch(e, n, idx)
 	case e.ints:
@@ -2452,6 +2454,26 @@ func (w *worker) numeric(e *sexpr, args []operand, n int, idx []uint32) (o opera
 	// value.
 	if args[0].cols[vec.KindString] != nil || args[1].cols[vec.KindString] != nil {
 		return o, false
+	}
+	if e.op == OpAdd && !e.memoize {
+		if ci0 := args[0].cols[vec.KindInt]; ci0 != nil && args[0].onlyNonNull() == ci0 &&
+			ci0.Layout == vec.Const && ci0.Valid == nil && ci0.Ints[0] == 0 {
+			if ci1 := args[1].cols[vec.KindInt]; ci1 != nil && args[1].onlyNonNull() == ci1 {
+				res := operand{dense: args[1].dense, computed: true}
+				res.cols[vec.KindInt] = ci1
+
+				return res, true
+			}
+		}
+		if ci1 := args[1].cols[vec.KindInt]; ci1 != nil && args[1].onlyNonNull() == ci1 &&
+			ci1.Layout == vec.Const && ci1.Valid == nil && ci1.Ints[0] == 0 {
+			if ci0 := args[0].cols[vec.KindInt]; ci0 != nil && args[0].onlyNonNull() == ci0 {
+				res := operand{dense: args[0].dense, computed: true}
+				res.cols[vec.KindInt] = ci0
+
+				return res, true
+			}
+		}
 	}
 	s := &w.outs[e.slot]
 	a, okA := w.dense(&args[0], s, 0, n, idx)

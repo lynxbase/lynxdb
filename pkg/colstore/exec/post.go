@@ -30,6 +30,9 @@ type pexpr struct {
 	group       int
 	emptyOnMiss bool
 	irText      bool
+	// replace and replacer configure an OpRegexpReplace node.
+	replace  *ReplaceSpec
+	replacer *regex.Replacer
 }
 
 func (q *query) project(p *Project) error {
@@ -226,6 +229,16 @@ func postExpr(e *Expr, in []string, slots *int) (*pexpr, error) {
 			return nil, unsupported("invalid regex extract expression")
 		}
 	}
+	var replacer *regex.Replacer
+	if e.Op == OpRegexpReplace {
+		if e.Replace == nil || len(e.Args) != 1 || e.Args[0] == nil {
+			return nil, unsupported("invalid regexp replace expression")
+		}
+		var err error
+		if replacer, err = ensureReplacer(e.Replace); err != nil {
+			return nil, unsupported("invalid regexp replace expression")
+		}
+	}
 	*slots++
 	pe := &pexpr{
 		op:          e.Op,
@@ -238,6 +251,8 @@ func postExpr(e *Expr, in []string, slots *int) (*pexpr, error) {
 		group:       e.Group,
 		emptyOnMiss: e.EmptyOnMiss,
 		irText:      e.IRText,
+		replace:     e.Replace,
+		replacer:    replacer,
 	}
 	for _, a := range e.Args {
 		arg, err := postExpr(a, in, slots)
@@ -443,6 +458,8 @@ func (p *postEval) byValue(e *pexpr, in []colVec, n int) *colVec {
 			v, p.text = fn(p.vals, p.text[:0])
 		case e.op == OpExtract:
 			v, p.text = evalExtractValue(e.regex, e.regexProg, e.group, e.emptyOnMiss, e.irText, p.vals[0], p.text[:0], &p.reState)
+		case e.op == OpRegexpReplace:
+			v, p.text = evalReplaceValue(e.replace, e.replacer, p.vals[0], p.text[:0], &p.reState)
 		case e.op == OpMatch:
 			if p.vals[0].Kind == vec.KindString {
 				v = boolValue(pm.Match(p.vals[0].Bytes))

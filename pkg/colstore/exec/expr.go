@@ -113,6 +113,9 @@ const (
 	// OpByteLength returns the number of UTF-8 bytes in the text form of its
 	// argument, and gives no value where the argument is null or missing.
 	OpByteLength
+	// OpRegexpReplace replaces matches of Replace in the canonical text form of
+	// its argument, and gives no value where the argument is null or missing.
+	OpRegexpReplace
 
 	// opPlace is where a row is in the table, for reading its fields once
 	// the rows of the result are known.
@@ -139,6 +142,34 @@ func NewRegexSpec(pattern string) (*RegexSpec, error) {
 		Pattern: pattern,
 		Re:      prog.Regexp(),
 		Prog:    prog,
+	}, nil
+}
+
+// ReplaceSpec holds a compiled regular-expression replacer shared by
+// OpRegexpReplace nodes.
+type ReplaceSpec struct {
+	Pattern     string
+	Replacement string
+	Template    string
+	FirstOnly   bool
+	Replacer    *regex.Replacer
+	onCall      func()
+}
+
+// NewReplaceSpec compiles pattern and LynxDB replacement syntax into a
+// ReplaceSpec backed by the zero-alloc colstore regex engine.
+func NewReplaceSpec(pattern, replacement string, firstOnly bool) (*ReplaceSpec, error) {
+	rc, err := regex.CompileReplacer(pattern, replacement, firstOnly)
+	if err != nil {
+		return nil, err
+	}
+
+	return &ReplaceSpec{
+		Pattern:     pattern,
+		Replacement: replacement,
+		Template:    rc.Template(),
+		FirstOnly:   firstOnly,
+		Replacer:    rc,
 	}, nil
 }
 
@@ -180,7 +211,9 @@ type Expr struct {
 	Group       int
 	EmptyOnMiss bool
 	IRText      bool
-	Args        []*Expr
+	// Replace configures an OpRegexpReplace node.
+	Replace *ReplaceSpec
+	Args    []*Expr
 }
 
 // Func computes a value from the values of its arguments in one row; an
@@ -438,6 +471,11 @@ func Length(x *Expr) *Expr { return call(OpLength, x) }
 
 // ByteLength returns the number of UTF-8 bytes in the text form of x.
 func ByteLength(x *Expr) *Expr { return call(OpByteLength, x) }
+
+// RegexpReplace replaces matches of spec in the canonical text form of x.
+func RegexpReplace(x *Expr, spec *ReplaceSpec) *Expr {
+	return &Expr{Op: OpRegexpReplace, Replace: spec, Args: []*Expr{x}}
+}
 
 // Total is the sum of the numbers that a column of an aggregate holds over
 // its groups: all of them in the filter above the aggregate, and those that

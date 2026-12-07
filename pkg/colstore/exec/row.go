@@ -45,10 +45,11 @@ type rowNode struct {
 	gen    uint64
 	cached Value
 	// reMatch shares one regex match per row across sibling OpExtract nodes;
-	// reProg and reState serve unshared OpExtract nodes.
-	reMatch *rowRegexMatch
-	reProg  *regex.Program
-	reState regex.State
+	// reProg, replacer, and reState serve OpExtract and OpRegexpReplace nodes.
+	reMatch  *rowRegexMatch
+	reProg   *regex.Program
+	replacer *regex.Replacer
+	reState  regex.State
 }
 
 type rowRegexMatch struct {
@@ -154,6 +155,16 @@ func NewRowExpr(e *Expr) *RowExpr {
 				keyBuf = binary.AppendVarint(keyBuf, int64(e.Group))
 				keyBuf = binary.AppendUvarint(keyBuf, uint64(len(e.Regex.Pattern)))
 				keyBuf = append(keyBuf, e.Regex.Pattern...)
+			case OpRegexpReplace:
+				tmpl := regex.ReplacementTemplate(e.Replace.Replacement)
+				if e.Replace.Replacer != nil {
+					tmpl = e.Replace.Replacer.Template()
+				}
+				keyBuf = append(keyBuf, byte(btoi(e.Replace.FirstOnly)))
+				keyBuf = binary.AppendUvarint(keyBuf, uint64(len(e.Replace.Pattern)))
+				keyBuf = append(keyBuf, e.Replace.Pattern...)
+				keyBuf = binary.AppendUvarint(keyBuf, uint64(len(tmpl)))
+				keyBuf = append(keyBuf, tmpl...)
 			}
 			keyBuf = binary.AppendUvarint(keyBuf, uint64(len(cids)))
 			for _, cid := range cids {
@@ -188,6 +199,9 @@ func NewRowExpr(e *Expr) *RowExpr {
 				}
 				n.reMatch = rm
 			}
+		case OpRegexpReplace:
+			rc, _ := ensureReplacer(e.Replace)
+			n.replacer = rc
 		}
 		if pure {
 			memo[key] = n
@@ -349,6 +363,9 @@ func (n *rowNode) value(row Row, gen uint64) Value {
 			arg := n.args[0].value(row, gen)
 			v, n.buf = evalExtractValue(e.Regex, n.reProg, e.Group, e.EmptyOnMiss, e.IRText, arg, n.buf[:0], &n.reState)
 		}
+	case OpRegexpReplace:
+		arg := n.args[0].value(row, gen)
+		v, n.buf = evalReplaceValue(e.Replace, n.replacer, arg, n.buf[:0], &n.reState)
 	default:
 		for i, a := range n.args {
 			n.vals[i] = a.value(row, gen)

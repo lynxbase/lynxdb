@@ -1343,6 +1343,23 @@ func (t *translator) operationCall(c *ir.Call) (*exec.Expr, error) {
 		}
 
 		return exec.ByteLength(a), nil
+	case (name == "regexp_replace" || name == "regexp_replace_first") && len(c.Args) == 3 &&
+		c.Args[0].Type().Kind != ir.KindTimestamp && c.Args[0].Type().Kind != ir.KindDuration:
+		pat, ok := text(c.Args[1])
+		repl, ok2 := text(c.Args[2])
+		if !ok || !ok2 {
+			return nil, refused
+		}
+		spec, err := exec.NewReplaceSpec(pat, repl, name == "regexp_replace_first")
+		if err != nil {
+			return nil, fmt.Errorf("irplan: %s: %w", c, err)
+		}
+		a, err := t.expr(c.Args[0])
+		if err != nil {
+			return nil, err
+		}
+
+		return exec.RegexpReplace(a, spec), nil
 	case name == "regexp_extract" && (len(c.Args) == 2 || len(c.Args) == 3) &&
 		c.Args[0].Type().Kind != ir.KindTimestamp && c.Args[0].Type().Kind != ir.KindDuration:
 		pat, ok := text(c.Args[1])

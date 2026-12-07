@@ -251,6 +251,11 @@ func sameExpr(a, b *sexpr) bool {
 		a.regex.Pattern != b.regex.Pattern || a.group != b.group || a.emptyOnMiss != b.emptyOnMiss || a.irText != b.irText) {
 		return false
 	}
+	if a.op == OpRegexpReplace && (a.replace == nil || b.replace == nil ||
+		a.replace.Pattern != b.replace.Pattern || a.replacer.Template() != b.replacer.Template() ||
+		a.replace.FirstOnly != b.replace.FirstOnly) {
+		return false
+	}
 	for i := range a.args {
 		if !sameExpr(a.args[i], b.args[i]) {
 			return false
@@ -343,6 +348,9 @@ func evalConst(e *sexpr) (Value, bool) {
 	case OpExtract:
 		var st regex.State
 		v, _ = evalExtractValue(e.regex, e.regexProg, e.group, e.emptyOnMiss, e.irText, vals[0], nil, &st)
+	case OpRegexpReplace:
+		var st regex.State
+		v, _ = evalReplaceValue(e.replace, e.replacer, vals[0], nil, &st)
 	default:
 		v, _ = scalarValue(e.op, &e.pat, vals, nil)
 	}
