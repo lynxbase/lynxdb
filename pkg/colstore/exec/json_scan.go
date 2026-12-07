@@ -299,8 +299,21 @@ type jsonTarget struct {
 }
 
 type jsonKeyEdge struct {
-	key  string
-	node *jsonTrieNode
+	key   string
+	node  *jsonTrieNode
+	small uint64 // little-endian bytes of key when 1 <= len(key) <= 8
+}
+
+var smallKeyMask = [9]uint64{
+	0,
+	0x00000000000000ff,
+	0x000000000000ffff,
+	0x0000000000ffffff,
+	0x00000000ffffffff,
+	0x000000ffffffffff,
+	0x0000ffffffffffff,
+	0x00ffffffffffffff,
+	0xffffffffffffffff,
 }
 
 type jsonIndexEdge struct {
@@ -553,7 +566,8 @@ func compileJSONTrie(specs []*JSONSpec) *jsonTrie {
 }
 
 func finalizeTrieNode(n *jsonTrieNode) {
-	for i, e := range n.keys {
+	for i := range n.keys {
+		e := &n.keys[i]
 		kl := len(e.key)
 		if kl < 63 {
 			n.keyLenMask |= uint64(1) << kl
@@ -563,6 +577,11 @@ func finalizeTrieNode(n *jsonTrieNode) {
 		if kl > 0 {
 			b0 := e.key[0]
 			n.keyFirstMask[b0>>6] |= uint64(1) << (b0 & 63)
+			if kl <= 8 {
+				var buf [8]byte
+				copy(buf[:], e.key)
+				e.small = binary.LittleEndian.Uint64(buf[:])
+			}
 		}
 		if len(n.keys) > 8 {
 			if n.keyEdgeIdx == nil {
@@ -1232,91 +1251,169 @@ func parseJSONNumber(raw []byte, isFloat bool) (vec.Kind, int64, float64) {
 
 // skipJSONValue validates and skips one JSON value starting at p.
 func skipJSONValue(src []byte, p, depth int) (int, bool) {
-	if p >= len(src) || depth > maxJSONDepth {
+	n := len(src)
+	if p >= n || depth > maxJSONDepth {
 		return 0, false
 	}
 	switch src[p] {
 	case '"':
 		return skipJSONString(src, p)
 	case '{':
-		p = skipJSONSpace(src, p+1)
-		if p < len(src) && src[p] == '}' {
+		p++
+		if p < n && src[p] <= ' ' {
+			p = skipJSONBlanks(src, p)
+		}
+		if p < n && src[p] == '}' {
 			return p + 1, true
 		}
+		if depth >= maxJSONDepth {
+			return 0, false
+		}
 		for {
-			if p >= len(src) || src[p] != '"' {
+			if p >= n || src[p] != '"' {
 				return 0, false
 			}
 			var ok bool
 			if p, ok = skipJSONString(src, p); !ok {
 				return 0, false
 			}
-			p = skipJSONSpace(src, p)
-			if p >= len(src) || src[p] != ':' {
+			if p >= n {
 				return 0, false
 			}
-			p = skipJSONSpace(src, p+1)
-			if p < len(src) && src[p] == '"' {
-				if p, ok = skipJSONString(src, p); !ok {
+			if src[p] != ':' {
+				p = skipJSONBlanks(src, p)
+				if p >= n || src[p] != ':' {
 					return 0, false
 				}
-			} else if p, ok = skipJSONValue(src, p, depth+1); !ok {
-				return 0, false
 			}
-			p = skipJSONSpace(src, p)
-			if p >= len(src) {
+			p++
+			if p < n && src[p] <= ' ' {
+				p = skipJSONBlanks(src, p)
+			}
+			if p >= n {
 				return 0, false
 			}
 			switch src[p] {
-			case ',':
-				p = skipJSONSpace(src, p+1)
-			case '}':
-				return p + 1, true
+			case '"':
+				p, ok = skipJSONString(src, p)
+			case '{', '[':
+				p, ok = skipJSONValue(src, p, depth+1)
+			case 't':
+				ok = p+4 <= n && string(src[p:p+4]) == "true"
+				p += 4
+			case 'f':
+				ok = p+5 <= n && string(src[p:p+5]) == "false"
+				p += 5
+			case 'n':
+				ok = p+4 <= n && string(src[p:p+4]) == "null"
+				p += 4
 			default:
+				p, _, ok = skipJSONNumber(src, p)
+			}
+			if !ok {
 				return 0, false
 			}
+			if p >= n {
+				return 0, false
+			}
+			c := src[p]
+			if c <= ' ' {
+				p = skipJSONBlanks(src, p)
+				if p >= n {
+					return 0, false
+				}
+				c = src[p]
+			}
+			if c == ',' {
+				p++
+				if p < n && src[p] == '"' {
+					continue
+				}
+				p = skipJSONSpace(src, p)
+
+				continue
+			}
+			if c == '}' {
+				return p + 1, true
+			}
+
+			return 0, false
 		}
 	case '[':
-		p = skipJSONSpace(src, p+1)
-		if p < len(src) && src[p] == ']' {
+		p++
+		if p < n && src[p] <= ' ' {
+			p = skipJSONBlanks(src, p)
+		}
+		if p < n && src[p] == ']' {
 			return p + 1, true
 		}
+		if depth >= maxJSONDepth {
+			return 0, false
+		}
 		for {
+			if p >= n {
+				return 0, false
+			}
 			var ok bool
-			if p < len(src) && src[p] == '"' {
-				if p, ok = skipJSONString(src, p); !ok {
+			switch src[p] {
+			case '"':
+				p, ok = skipJSONString(src, p)
+			case '{', '[':
+				p, ok = skipJSONValue(src, p, depth+1)
+			case 't':
+				ok = p+4 <= n && string(src[p:p+4]) == "true"
+				p += 4
+			case 'f':
+				ok = p+5 <= n && string(src[p:p+5]) == "false"
+				p += 5
+			case 'n':
+				ok = p+4 <= n && string(src[p:p+4]) == "null"
+				p += 4
+			default:
+				p, _, ok = skipJSONNumber(src, p)
+			}
+			if !ok {
+				return 0, false
+			}
+			if p >= n {
+				return 0, false
+			}
+			c := src[p]
+			if c <= ' ' {
+				p = skipJSONBlanks(src, p)
+				if p >= n {
 					return 0, false
 				}
-			} else if p, ok = skipJSONValue(src, p, depth+1); !ok {
-				return 0, false
+				c = src[p]
 			}
-			p = skipJSONSpace(src, p)
-			if p >= len(src) {
-				return 0, false
+			if c == ',' {
+				p++
+				if p < n && src[p] <= ' ' {
+					p = skipJSONBlanks(src, p)
+				}
+
+				continue
 			}
-			switch src[p] {
-			case ',':
-				p = skipJSONSpace(src, p+1)
-			case ']':
+			if c == ']' {
 				return p + 1, true
-			default:
-				return 0, false
 			}
+
+			return 0, false
 		}
 	case 't':
-		if p+4 <= len(src) && string(src[p:p+4]) == "true" {
+		if p+4 <= n && string(src[p:p+4]) == "true" {
 			return p + 4, true
 		}
 
 		return 0, false
 	case 'f':
-		if p+5 <= len(src) && string(src[p:p+5]) == "false" {
+		if p+5 <= n && string(src[p:p+5]) == "false" {
 			return p + 5, true
 		}
 
 		return 0, false
 	case 'n':
-		if p+4 <= len(src) && string(src[p:p+4]) == "null" {
+		if p+4 <= n && string(src[p:p+4]) == "null" {
 			return p + 4, true
 		}
 
@@ -1369,33 +1466,77 @@ func (s *jsonScratch) clearSubtreeSlots(n *jsonTrieNode) {
 }
 
 func (s *jsonScratch) scanJSONObject(src []byte, p int, n *jsonTrieNode, depth int) (int, bool) {
-	p = skipJSONSpace(src, p+1)
-	if p < len(src) && src[p] == '}' {
+	slen := len(src)
+	p++
+	if p < slen && src[p] <= ' ' {
+		p = skipJSONBlanks(src, p)
+	}
+	if p < slen && src[p] == '}' {
 		return p + 1, true
 	}
 	if n.wild != nil || n.hasWildDescendant {
 		return s.scanJSONObjectCollected(src, p, n, depth)
 	}
+	if depth >= maxJSONDepth {
+		return 0, false
+	}
 	var seenMask uint64
+	keyLenMask := n.keyLenMask
+	keyFirstMask := n.keyFirstMask
+	keys := n.keys
+	hasMap := n.keyEdgeIdx != nil
 	for {
-		if p >= len(src) || src[p] != '"' {
+		if p >= slen || src[p] != '"' {
 			return 0, false
 		}
 		ks, ke, nextP, esc, nonASCII, ok := scanJSONStringBounds(src, p)
 		if !ok {
 			return 0, false
 		}
-		p = skipJSONSpace(src, nextP)
-		if p >= len(src) || src[p] != ':' {
+		p = nextP
+		if p >= slen {
 			return 0, false
 		}
-		p = skipJSONSpace(src, p+1)
+		if src[p] != ':' {
+			p = skipJSONBlanks(src, p)
+			if p >= slen || src[p] != ':' {
+				return 0, false
+			}
+		}
+		p++
+		if p < slen && src[p] <= ' ' {
+			p = skipJSONBlanks(src, p)
+		}
 		key := src[ks:ke]
+		rawKey := true
 		if esc || (nonASCII && !utf8.Valid(key)) {
 			s.keyBuf = unescapeJSON(s.keyBuf[:0], key)
 			key = s.keyBuf
+			rawKey = false
 		}
-		if edgeIdx, child := n.lookupKeyIndex(key); child != nil {
+		var edgeIdx int
+		var child *jsonTrieNode
+		klen := len(key)
+		lenBit := klen
+		if lenBit > 63 {
+			lenBit = 63
+		}
+		if keyLenMask&(uint64(1)<<lenBit) != 0 &&
+			(klen == 0 || keyFirstMask[key[0]>>6]&(uint64(1)<<(key[0]&63)) != 0) {
+			if !hasMap && rawKey && klen > 0 && klen <= 8 && ks+8 <= slen {
+				kw := binary.LittleEndian.Uint64(src[ks:]) & smallKeyMask[klen]
+				for i := range keys {
+					if len(keys[i].key) == klen && keys[i].small == kw {
+						edgeIdx, child = i, keys[i].node
+
+						break
+					}
+				}
+			} else {
+				edgeIdx, child = n.lookupKeyMatch(key)
+			}
+		}
+		if child != nil {
 			if edgeIdx < 64 {
 				bit := uint64(1) << edgeIdx
 				if seenMask&bit != 0 {
@@ -1406,26 +1547,56 @@ func (s *jsonScratch) scanJSONObject(src []byte, p int, n *jsonTrieNode, depth i
 				s.clearSubtreeSlots(child)
 			}
 			p, ok = s.scanJSONValue(src, p, child, depth+1)
-		} else if p < len(src) && src[p] == '"' {
-			p, ok = skipJSONString(src, p)
 		} else {
-			p, ok = skipJSONValue(src, p, depth+1)
+			if p >= slen {
+				return 0, false
+			}
+			switch src[p] {
+			case '"':
+				p, ok = skipJSONString(src, p)
+			case '{', '[':
+				p, ok = skipJSONValue(src, p, depth+1)
+			case 't':
+				ok = p+4 <= slen && string(src[p:p+4]) == "true"
+				p += 4
+			case 'f':
+				ok = p+5 <= slen && string(src[p:p+5]) == "false"
+				p += 5
+			case 'n':
+				ok = p+4 <= slen && string(src[p:p+4]) == "null"
+				p += 4
+			default:
+				p, _, ok = skipJSONNumber(src, p)
+			}
 		}
 		if !ok {
 			return 0, false
 		}
-		p = skipJSONSpace(src, p)
-		if p >= len(src) {
+		if p >= slen {
 			return 0, false
 		}
-		switch src[p] {
-		case ',':
-			p = skipJSONSpace(src, p+1)
-		case '}':
+		c := src[p]
+		if c <= ' ' {
+			p = skipJSONBlanks(src, p)
+			if p >= slen {
+				return 0, false
+			}
+			c = src[p]
+		}
+		if c == ',' {
+			p++
+			if p < slen && src[p] == '"' {
+				continue
+			}
+			p = skipJSONSpace(src, p)
+
+			continue
+		}
+		if c == '}' {
 			return p + 1, true
-		default:
-			return 0, false
 		}
+
+		return 0, false
 	}
 }
 
