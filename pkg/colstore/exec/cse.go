@@ -17,11 +17,16 @@ type regexGroupKey struct {
 	emptyOnMiss bool
 }
 
+type jsonGroupKey struct {
+	branch    int
+	srcStruct int
+}
+
 // optimizeScalars deduplicates pure scalar subexpressions across the query's
 // scan-side trees, links narrowed conditional branches to top-level full-block
 // caches, compacts slot/func indices, and bounds evalInt recursion depth.
 func (q *query) optimizeScalars() {
-	if q.slots == 0 || (q.slots == 1 && !q.hasExtract) {
+	if q.slots == 0 || (q.slots == 1 && !q.hasExtract && !q.hasJSONExtract) {
 		return
 	}
 	structIDs := make(map[string]int, q.slots*2)
@@ -42,7 +47,7 @@ func (q *query) optimizeScalars() {
 	var nodeStruct map[*sexpr]int
 	var nodeBranch map[*sexpr]int
 	var srcStruct map[*sexpr]int
-	if q.hasExtract {
+	if q.hasExtract || q.hasJSONExtract {
 		nodeBranch = make(map[*sexpr]int, q.slots)
 		srcStruct = make(map[*sexpr]int)
 	}
@@ -113,6 +118,9 @@ func (q *query) optimizeScalars() {
 			keyBuf = binary.AppendVarint(keyBuf, int64(s.group))
 			keyBuf = binary.AppendUvarint(keyBuf, uint64(len(s.regex.Pattern)))
 			keyBuf = append(keyBuf, s.regex.Pattern...)
+		case OpJSONExtract:
+			keyBuf = binary.AppendUvarint(keyBuf, uint64(len(s.json.Key)))
+			keyBuf = append(keyBuf, s.json.Key...)
 		}
 		keyBuf = binary.AppendUvarint(keyBuf, uint64(len(cids)))
 		for _, cid := range cids {
@@ -141,7 +149,7 @@ func (q *query) optimizeScalars() {
 				branchHitTop = true
 			}
 		}
-		if s.op == OpExtract {
+		if s.op == OpExtract || s.op == OpJSONExtract {
 			nodeBranch[s] = branch
 			srcStruct[s] = cids[0]
 		}
@@ -204,18 +212,22 @@ func (q *query) optimizeScalars() {
 			}
 		}
 	}
-	if !deduped && !q.hasExtract && !branchHitTop {
+	if !deduped && !q.hasExtract && !q.hasJSONExtract && !branchHitTop {
 		return
 	}
 
 	// Pass 2: count DAG edges, link narrowed-branch nodes to top-level caches,
-	// compact slot/func indices, coalesce OpExtract siblings into regexGroups,
+	// compact slot/func indices, coalesce OpExtract/OpJSONExtract siblings,
 	// and ensure q.depth covers every shared evalInt subtree at every call site.
 	visited := make(map[*sexpr]bool, len(byBranch))
 	newSlots, newFuncs := 0, 0
 	var regexGroupIdx map[regexGroupKey]int
 	if q.hasExtract {
 		regexGroupIdx = make(map[regexGroupKey]int)
+	}
+	var jsonGroupIdx map[jsonGroupKey]int
+	if q.hasJSONExtract {
+		jsonGroupIdx = make(map[jsonGroupKey]int)
 	}
 	var visitExpr func(s *sexpr, depth int)
 	visitExpr = func(s *sexpr, depth int) {
@@ -289,10 +301,42 @@ func (q *query) optimizeScalars() {
 				s.extractGroup, s.extractOut = gid, 0
 			}
 		}
+		if s.op == OpJSONExtract {
+			if srcID, ok := srcStruct[s]; ok {
+				gk := jsonGroupKey{branch: nodeBranch[s], srcStruct: srcID}
+				gid, exists := jsonGroupIdx[gk]
+				if !exists {
+					gid = len(q.jsonGroups)
+					q.jsonGroups = append(q.jsonGroups, jsonGroup{src: s.args[0]})
+					jsonGroupIdx[gk] = gid
+				}
+				g := &q.jsonGroups[gid]
+				outIdx := -1
+				for i, out := range g.outputs {
+					if out.spec.Key == s.json.Key {
+						outIdx = i
+
+						break
+					}
+				}
+				if outIdx < 0 {
+					outIdx = len(g.outputs)
+					g.outputs = append(g.outputs, jsonGroupOut{spec: s.json, slot: s.slot})
+				}
+				s.jsonGroup, s.jsonOut = gid, outIdx
+			} else {
+				gid := len(q.jsonGroups)
+				q.jsonGroups = append(q.jsonGroups, jsonGroup{
+					src:     s.args[0],
+					outputs: []jsonGroupOut{{spec: s.json, slot: s.slot}},
+				})
+				s.jsonGroup, s.jsonOut = gid, 0
+			}
+		}
 		if br, ok := nodeBranch[s]; ok && br > 0 && (q.dedup == nil || br != rowBranch) {
 			if top := topByStruct[nodeStruct[s]]; top != nil && top != s {
 				s.parentMemo = top
-				if top.op != OpExtract {
+				if top.op != OpExtract && top.op != OpJSONExtract {
 					top.memoize = true
 				}
 			}
@@ -346,8 +390,23 @@ func (q *query) optimizeScalars() {
 	}
 
 	for s := range visited {
-		if s.refs > 1 && s.op != OpColumn && s.op != OpLiteral && s.op != opPlace && s.op != OpExtract {
+		if s.refs > 1 && s.op != OpColumn && s.op != OpLiteral && s.op != opPlace && s.op != OpExtract && s.op != OpJSONExtract {
 			s.memoize = true
+		}
+	}
+	for i := range q.jsonGroups {
+		g := &q.jsonGroups[i]
+		specs := make([]*JSONSpec, len(g.outputs))
+		allInvalid := true
+		for oi, out := range g.outputs {
+			specs[oi] = out.spec
+			if out.spec != nil && !out.spec.Invalid {
+				allInvalid = false
+			}
+		}
+		g.allInvalid = allInvalid
+		if !allInvalid {
+			g.trie = compileJSONTrie(specs)
 		}
 	}
 	q.slots = newSlots

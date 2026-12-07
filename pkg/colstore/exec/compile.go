@@ -90,6 +90,10 @@ type query struct {
 	// or dictionary entry across all captured groups.
 	hasExtract  bool
 	regexGroups []regexGroup
+	// jsonGroups coalesces OpJSONExtract nodes sharing a source and branch so
+	// each JSON text or binary variant value is scanned once across all paths.
+	hasJSONExtract bool
+	jsonGroups     []jsonGroup
 	// located holds, per column of the aggregate, the column whose value in
 	// a row that the aggregate picked it stands for, or nil; nil when none
 	// does. The values are read for the rows of the result alone, which
@@ -171,6 +175,11 @@ type sexpr struct {
 	emptyOnMiss  bool
 	extractGroup int
 	extractOut   int
+	// json configures an OpJSONExtract node; jsonGroup and jsonOut link it to
+	// query.jsonGroups.
+	json      *JSONSpec
+	jsonGroup int
+	jsonOut   int
 }
 
 func compile(snap *colstore.Snapshot, plan Node) (*query, error) {
@@ -265,7 +274,8 @@ func compile(snap *colstore.Snapshot, plan Node) (*query, error) {
 				return nil, err
 			}
 			q.rowExprs = append(q.rowExprs, s)
-			q.names, q.fields = append(q.names, e.Name), append(q.fields, e.Expr.Op == OpColumn)
+			isField := e.Expr.Op == OpColumn || (e.Expr.Op == OpJSONExtract && e.Expr.JSON != nil && e.Expr.JSON.AsVariant)
+			q.names, q.fields = append(q.names, e.Name), append(q.fields, isField)
 		}
 	default:
 		return nil, unsupported("a plan without an aggregate needs a projection")
@@ -740,6 +750,28 @@ func (q *query) scanExpr(e *Expr, depth int, readsObject bool) (*sexpr, error) {
 		}
 		q.slots++
 		q.hasExtract = true
+
+		return s, nil
+	}
+	if e.Op == OpJSONExtract {
+		if e.JSON == nil || len(e.Args) != 1 || e.Args[0] == nil {
+			return nil, unsupported("invalid json_extract expression")
+		}
+		arg, err := q.scanExpr(e.Args[0], depth+1, true)
+		if err != nil {
+			return nil, err
+		}
+		s := &sexpr{
+			op:     OpJSONExtract,
+			json:   e.JSON,
+			strict: true,
+			depth:  depth,
+			slot:   q.slots,
+			kinds:  e.JSON.resultKinds(),
+			args:   []*sexpr{arg},
+		}
+		q.slots++
+		q.hasJSONExtract = true
 
 		return s, nil
 	}

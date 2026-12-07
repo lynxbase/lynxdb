@@ -109,6 +109,9 @@ const (
 	// OpLength returns the number of Unicode code points in the text form of
 	// its argument, and gives no value where the argument is null or missing.
 	OpLength
+	// OpJSONExtract extracts one or more constant JSON or spath paths from a
+	// JSON string or binary variant operand.
+	OpJSONExtract
 
 	// opPlace is where a row is in the table, for reading its fields once
 	// the rows of the result are known.
@@ -158,7 +161,9 @@ type Expr struct {
 	Regex       *RegexSpec
 	Group       int
 	EmptyOnMiss bool
-	Args        []*Expr
+	// JSON configures an OpJSONExtract node.
+	JSON *JSONSpec
+	Args []*Expr
 }
 
 // Func computes a value from the values of its arguments in one row; an
@@ -407,6 +412,11 @@ func Extract(x *Expr, spec *RegexSpec, group int, emptyOnMiss bool) *Expr {
 
 // Length returns the number of Unicode code points in the text form of x.
 func Length(x *Expr) *Expr { return call(OpLength, x) }
+
+// JSONExtract extracts the paths compiled in spec from x.
+func JSONExtract(x *Expr, spec *JSONSpec) *Expr {
+	return &Expr{Op: OpJSONExtract, JSON: spec, Args: []*Expr{x}}
+}
 
 // Total is the sum of the numbers that a column of an aggregate holds over
 // its groups: all of them in the filter above the aggregate, and those that

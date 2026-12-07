@@ -301,6 +301,11 @@ func refApply(e *exec.Expr, args []exec.Value) exec.Value {
 		}
 
 		return refText(string(text[m[gi]:m[gi+1]]))
+	case exec.OpJSONExtract:
+		var ev exec.JSONEvaluator
+		v, _ := ev.EvalSpec(e.JSON, args[0], nil)
+
+		return v
 	}
 	null := exec.Value{}
 	isString := func(v exec.Value) bool { return v.Kind == vec.KindString }

@@ -1329,6 +1329,24 @@ func (t *translator) operationCall(c *ir.Call) (*exec.Expr, error) {
 		}
 
 		return exec.Div(exec.Sub(to, from), exec.Int(int64(width))), nil
+	case name == "json_extract" && len(c.Args) >= 1:
+		var rawPaths []string
+		if len(c.Args) > 1 {
+			rawPaths = make([]string, len(c.Args)-1)
+			for i, a := range c.Args[1:] {
+				p, ok := text(a)
+				if !ok {
+					return nil, refused
+				}
+				rawPaths[i] = p
+			}
+		}
+		src, err := t.expr(c.Args[0])
+		if err != nil {
+			return nil, err
+		}
+
+		return exec.JSONExtract(src, exec.CompileJSONSpec(rawPaths, false)), nil
 	case (name == "length" || name == "char_length") && len(c.Args) == 1 &&
 		c.Args[0].Type().Kind != ir.KindTimestamp && c.Args[0].Type().Kind != ir.KindDuration:
 		a, err := t.expr(c.Args[0])

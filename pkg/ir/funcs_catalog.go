@@ -260,7 +260,7 @@ func registerJSON() {
 	MustFunc("json_object").Nulls = NullAware
 	aware(variadic(scalar(c, "json_array", 0, []Param{p("element", Any)}, Returns(String), "JSON array text of the arguments.")))
 	scalar(c, "json_array_length", 1, []Param{p("s", Any)}, Returns(Int), "Number of elements of the JSON array s; NULL when s is not a JSON array.")
-	variadic(scalar(c, "json_extract", 2, []Param{p("s", Any), p("path", String)}, Returns(Any), "The value at a JSON path in s; with several paths a JSON array of the values."))
+	variadic(scalar(c, "json_extract", 1, []Param{p("s", Any), p("path", String)}, Returns(Any), "The value at a JSON path in s; with several paths a JSON array of the values."))
 	variadic(scalar(c, "json_delete", 2, []Param{p("s", Any), p("path", String)}, Returns(String), "s without the members at the paths."))
 	variadic(scalar(c, "json_set", 3, []Param{p("s", Any), p("path", String), p("value", Any)}, Returns(String), "s with the value at each path replaced or created."))
 	variadic(scalar(c, "json_append", 3, []Param{p("s", Any), p("path", String), p("value", Any)}, Returns(String), "s with each value appended to the array at its path."))
