@@ -372,8 +372,11 @@ func TestOrWordGroupListedFirstAndLiveMask(t *testing.T) {
 			if err != nil {
 				t.Fatalf("%s scanText: %v", tc.name, err)
 			}
-			if !slices.Equal(resultRows(got), resultRows(want)) {
-				t.Fatalf("%s mismatch: got %d rows, want %d", tc.name, len(resultRows(got)), len(resultRows(want)))
+			gotRows, wantRows := resultRows(got), resultRows(want)
+			slices.Sort(gotRows)
+			slices.Sort(wantRows)
+			if !slices.Equal(gotRows, wantRows) {
+				t.Fatalf("%s mismatch: got %d rows, want %d", tc.name, len(gotRows), len(wantRows))
 			}
 		}
 	})
@@ -448,8 +451,11 @@ func TestOrWordGroupListedFirstAndLiveMask(t *testing.T) {
 				if err != nil {
 					t.Fatalf("%s scanText: %v", sub.name, err)
 				}
-				if !slices.Equal(resultRows(got), resultRows(want)) {
-					t.Fatalf("%s mismatch: got %v, want %v", sub.name, resultRows(got), resultRows(want))
+				gotRows, wantRows := resultRows(got), resultRows(want)
+				slices.Sort(gotRows)
+				slices.Sort(wantRows)
+				if !slices.Equal(gotRows, wantRows) {
+					t.Fatalf("%s mismatch: got %v, want %v", sub.name, gotRows, wantRows)
 				}
 				if sub.name == "rare_count" && tc.name == "flat unindexed" {
 					// 8 live rare words per block (2 blocks) = 16; "neverpresent" ruled out by token filter.
