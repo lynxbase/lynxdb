@@ -560,7 +560,7 @@ func (p *Part) CachedKinds(pathID uint32) (uint8, bool) {
 		}
 	}
 	p.kindsOnce.Do(p.collectKinds)
-	if int(pathID) >= len(p.kinds) {
+	if uint64(pathID) >= uint64(len(p.kinds)) {
 		return 0, false
 	}
 	return p.kinds[pathID], true
