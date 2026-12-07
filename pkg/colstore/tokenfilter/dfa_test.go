@@ -24,7 +24,7 @@ func TestAutomatonAgreesWithTheLibrary(t *testing.T) {
 		`\d{5}`, `[Gg]ood (morning|night)`, `(?i)crypto\w*`, `^abc`, `abc$`, `^abc$`, `^$`, `a.c`, `(?s)a.c`, `a.*c`, `x*`,
 		`(ab|cd)+e`, `[^a-c]x`, `\p{Greek}+z`, `(?i)stra\x{df}e`, `(?i)k`, `(?i)s1`, `\x{e9}+a`, `a{2,4}b`, `(a|b)*abb`,
 		`[\x{4e00}-\x{9fff}]{2}`, `\x{fffd}`, `a|^b|c$`, `(^a|b)c`, `a(b$|c)`, `(?i)[k-s]+z`, `\w+@\w+\.com`, `\s\S\s`,
-		`^(a|b)$`, `(a$)|(^b)`, `(?U)a+b`, `a*?b`, `[[:upper:]][[:lower:]]+ `, `(|a)b`, `()`, `a()b`, `\Aab\z`,
+		`^(a|b)$`, `(a$)|(^b)`, `(?U)a+b`, `a*?b`, `[[:upper:]][[:lower:]]+ `, `(|a)b`, `()`, `a()b`, `\Aab\z`, `$^`, `\z\A`, `(?:$|^)`,
 	}
 	pieces := []string{
 		"a", "b", "c", "d", "e", "x", "z", "G", "g", "K", "k", "K", "ß", "é", "É", "α", "Ω", "中", "文",
@@ -46,8 +46,8 @@ func TestAutomatonAgreesWithTheLibrary(t *testing.T) {
 		}
 		re := regexp.MustCompile(expr)
 		c := newStates(a)
-		if _, decided := c.match(nil); decided {
-			t.Fatalf("%s: the empty text was decided", expr)
+		if got, decided := c.match(nil); !decided || got != re.Match(nil) {
+			t.Fatalf("%s on empty: %v (decided %v), the library says %v", expr, got, decided, re.Match(nil))
 		}
 		matches := 0
 		for _, text := range texts {
@@ -127,6 +127,16 @@ func BenchmarkRegexpWithoutLiteral(b *testing.B) {
 			b.SetBytes(int64(len(text)))
 			for b.Loop() {
 				if p.Match(text) {
+					b.Fatal("match")
+				}
+			}
+		})
+		b.Run("matcher "+expr, func(b *testing.B) {
+			m := p.Matcher()
+			defer m.Close()
+			b.SetBytes(int64(len(text)))
+			for b.Loop() {
+				if m.Match(text) {
 					b.Fatal("match")
 				}
 			}

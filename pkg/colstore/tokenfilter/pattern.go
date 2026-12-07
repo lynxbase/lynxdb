@@ -277,6 +277,73 @@ func (p Pattern) bounded(text []byte, at int) bool {
 	return !p.wordEnd || !p.endInToken || !tokenRuneAt(text, at+len(p.needle))
 }
 
+// Matcher holds per-goroutine scratch for repeated Pattern.Match calls without
+// touching sync.Pool on every value. Acquire with Pattern.Matcher and release
+// with Close when the batch ends.
+type Matcher struct {
+	p       Pattern
+	st      *states
+	lowered *[]byte
+}
+
+// Matcher returns a reusable matcher for repeated evaluations of p on one
+// goroutine. Call Close when finished to return pooled state.
+func (p Pattern) Matcher() Matcher {
+	m := Matcher{p: p}
+	if p.re != nil {
+		m.st = p.states()
+	} else if p.phrase == nil && p.token == nil && p.fold && p.foldMask == nil {
+		m.lowered = lowered.Get().(*[]byte)
+	}
+
+	return m
+}
+
+// Close releases any pooled scratch held by m.
+func (m *Matcher) Close() {
+	if m.st != nil {
+		m.p.release(m.st)
+		m.st = nil
+	}
+	if m.lowered != nil {
+		lowered.Put(m.lowered)
+		m.lowered = nil
+	}
+}
+
+// Match reports whether text holds the pattern, reusing m's scratch state.
+func (m *Matcher) Match(text []byte) bool {
+	p := &m.p
+	if p.phrase != nil {
+		return p.phrase.match(text)
+	}
+	if p.token != nil {
+		return p.token.match(text)
+	}
+	if p.re != nil {
+		if len(p.needle) != 0 && p.index(text, 0) < 0 {
+			return false
+		}
+
+		return p.matchRegexp(m.st, text)
+	}
+	if len(p.needle) == 0 {
+		return false
+	}
+	if m.lowered != nil {
+		*m.lowered = appendLower((*m.lowered)[:0], text)
+		text = *m.lowered
+	}
+	for pos := 0; ; pos++ {
+		if pos = p.index(text, pos); pos < 0 {
+			return false
+		}
+		if p.bounded(text, pos) {
+			return true
+		}
+	}
+}
+
 // Match reports whether text holds the pattern.
 func (p Pattern) Match(text []byte) bool {
 	if p.phrase != nil {
