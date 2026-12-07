@@ -1311,6 +1311,10 @@ const (
 	// UsePresence reads only which rows hold a value of the column, and
 	// nothing when every row holds one.
 	UsePresence
+	// UseLengths reads only the byte lengths (and presence) of a string column
+	// without reading its paged text, falling back to full values for other
+	// kinds or encodings.
+	UseLengths
 )
 
 // Want names the columns at a path id and what a query reads of them.
@@ -1349,10 +1353,53 @@ func (b *Block) Ahead(wants []Want) {
 					continue
 				}
 			}
+			if want.Use == UseLengths && ref.Kind == vec.KindString {
+				switch ref.enc {
+				case encConst:
+					if ref.flags&flagSparse == 0 {
+						continue
+					}
+					if ref.presence > 0 {
+						b.spans = b.presenceSpans(b.spans, ref)
+
+						continue
+					}
+				case encFlat:
+					if ref.flags&flagPaged != 0 {
+						if ref.flags&flagSharedPresence != 0 && ref.presence > 0 {
+							b.spans = b.presenceSpans(b.spans, ref)
+						}
+						b.spans = b.frontSpans(b.spans, ref)
+
+						continue
+					}
+				case encDict:
+					if ref.flags&flagPaged != 0 {
+						if ref.flags&flagSharedPresence != 0 && ref.presence > 0 {
+							b.spans = b.presenceSpans(b.spans, ref)
+						}
+						b.spans = b.frontSpans(b.spans, ref)
+						b.spans = b.codesSpans(b.spans, ref)
+
+						continue
+					}
+				case encShared:
+					if d, ok := p.Dictionary(ref.PathID); ok && !d.Odd() {
+						if ref.flags&flagSparse == 0 {
+							continue
+						}
+						if ref.presence > 0 {
+							b.spans = b.presenceSpans(b.spans, ref)
+
+							continue
+						}
+					}
+				}
+			}
 			if ref.length == 0 {
 				continue
 			}
-			if ref.index > 0 && want.Use != UseValues && want.Use != UsePresence {
+			if ref.index > 0 && want.Use != UseValues && want.Use != UsePresence && want.Use != UseLengths {
 				b.spans = b.indexSpans(b.spans, ref)
 				if want.Use == UseLists {
 					b.spans = b.codesSpans(b.spans, ref)
@@ -1901,6 +1948,304 @@ func (b *Block) DecodePresence(ref *ColumnRef, dst *vec.Column) error {
 	_, err := b.readPresence(chunk, ref.Count, dst)
 
 	return err
+}
+
+// DecodeLengths fills dst with the UTF-8 byte lengths of a string column (as
+// KindInt, Layout Const or Flat, with Valid set iff sparse) without reading or
+// decompressing string text blobs or pages. It reports ok == false for
+// non-string columns and encodings that must be decoded in full so callers can
+// fall back to Decode.
+func (b *Block) DecodeLengths(ref *ColumnRef, dst *vec.Column) (bool, error) {
+	if ref.bad {
+		return false, ErrCorrupt
+	}
+	if ref.Kind != vec.KindString {
+		return false, nil
+	}
+	switch ref.enc {
+	case encConst:
+		if ref.flags&flagSparse != 0 {
+			if err := b.DecodePresence(ref, dst); err != nil {
+				return false, err
+			}
+		} else {
+			dst.Valid = nil
+		}
+		dst.Kind, dst.Rows, dst.Layout = vec.KindInt, b.Rows, vec.Const
+		dst.Codes8, dst.Codes16 = dst.Codes8[:0], dst.Codes16[:0]
+		dst.Ints = append(dst.Ints[:0], int64(len(ref.constVal)))
+
+		return true, nil
+	case encFlat:
+		chunk := b.data[ref.off : ref.off+ref.length]
+		paged := ref.flags&flagPaged != 0
+		var src []byte
+		if paged {
+			if b.part.readAhead != nil {
+				b.spans = b.spans[:0]
+				if ref.flags&flagSharedPresence != 0 && ref.presence >= minReadAhead {
+					b.spans = b.presenceSpans(b.spans, ref)
+				}
+				if ref.front >= minReadAhead {
+					b.spans = b.frontSpans(b.spans, ref)
+				}
+				b.advise(b.spans)
+			}
+			if !b.checkedFront(ref, chunk) {
+				return false, ErrCorrupt
+			}
+			src = chunk[:ref.front]
+		} else {
+			if !b.checked(ref, chunk) {
+				return false, ErrCorrupt
+			}
+			src = chunk
+		}
+		dst.Kind, dst.Rows, dst.Layout, dst.Valid = vec.KindInt, b.Rows, vec.Flat, nil
+		dst.Codes8, dst.Codes16 = dst.Codes8[:0], dst.Codes16[:0]
+		sparse := ref.flags&flagSparse != 0
+		if sparse {
+			var err error
+			if src, err = b.readColPresence(ref, src, ref.Count, dst); err != nil {
+				return false, err
+			}
+		}
+		if len(src) > 0 && src[0] == intConst {
+			at, n := binary.Uvarint(src[1:])
+			if n <= 0 || (paged && len(src) != 1+n) {
+				return false, ErrCorrupt
+			}
+			v := unzigzag(at)
+			if v < 0 {
+				return false, ErrCorrupt
+			}
+			dst.Layout = vec.Const
+			dst.Ints = append(dst.Ints[:0], v)
+
+			return true, nil
+		}
+		if !sparse {
+			lens, rest, err := readInts(dst.Ints, src, ref.Count, b.d)
+			if err != nil {
+				return false, err
+			}
+			if !nonNegative(lens) || (paged && len(rest) != 0) {
+				return false, ErrCorrupt
+			}
+			dst.Ints = lens
+
+			return true, nil
+		}
+		lens, rest, err := readInts(b.d.ints, src, ref.Count, b.d)
+		if err != nil {
+			return false, err
+		}
+		b.d.ints = lens
+		if !nonNegative(lens) || (paged && len(rest) != 0) {
+			return false, ErrCorrupt
+		}
+		dst.Ints = grow(dst.Ints, b.Rows)
+		clear(dst.Ints)
+		spread(dst.Ints, lens, dst.Valid)
+
+		return true, nil
+	case encDict:
+		chunk := b.data[ref.off : ref.off+ref.length]
+		paged := ref.flags&flagPaged != 0
+		var front []byte
+		if paged {
+			if b.part.readAhead != nil {
+				b.spans = b.spans[:0]
+				if ref.flags&flagSharedPresence != 0 && ref.presence >= minReadAhead {
+					b.spans = b.presenceSpans(b.spans, ref)
+				}
+				if ref.front >= minReadAhead {
+					b.spans = b.frontSpans(b.spans, ref)
+				}
+				b.advise(b.spans)
+			}
+			if !b.checkedFront(ref, chunk) {
+				return false, ErrCorrupt
+			}
+			front = chunk[:ref.front]
+		} else {
+			if !b.checkedHead(ref, chunk) {
+				return false, ErrCorrupt
+			}
+			front = chunk[:ref.head]
+		}
+		dst.Kind, dst.Rows, dst.Layout, dst.Valid = vec.KindInt, b.Rows, vec.Flat, nil
+		dst.Codes8, dst.Codes16 = dst.Codes8[:0], dst.Codes16[:0]
+		sparse := ref.flags&flagSparse != 0
+		rest := front
+		if sparse {
+			var err error
+			if rest, err = b.readColPresence(ref, rest, ref.Count, dst); err != nil {
+				return false, err
+			}
+		}
+		size, n := binary.Uvarint(rest)
+		if n <= 0 || size < 2 || size > maxDictSize {
+			return false, ErrCorrupt
+		}
+		rest = rest[n:]
+		if len(rest) > 0 && rest[0] == intConst {
+			at, m := binary.Uvarint(rest[1:])
+			if m <= 0 || (paged && len(rest) != 1+m) {
+				return false, ErrCorrupt
+			}
+			v := unzigzag(at)
+			if v < 0 {
+				return false, ErrCorrupt
+			}
+			dst.Layout = vec.Const
+			dst.Ints = append(dst.Ints[:0], v)
+
+			return true, nil
+		}
+		entryLens, restAfter, err := readInts(b.d.ints, rest, int(size), b.d)
+		if err != nil {
+			return false, err
+		}
+		b.d.ints = entryLens
+		if !nonNegative(entryLens) || (paged && len(restAfter) != 0) {
+			return false, ErrCorrupt
+		}
+		first := entryLens[0]
+		allEqual := true
+		for _, l := range entryLens[1:] {
+			if l != first {
+				allEqual = false
+
+				break
+			}
+		}
+		if allEqual {
+			dst.Layout = vec.Const
+			dst.Ints = append(dst.Ints[:0], first)
+
+			return true, nil
+		}
+		if b.part.readAhead != nil && ref.length > ref.head && ref.length-ref.head >= minReadAhead {
+			word, bit := soundBit(b.part.advisedCodes, ref.slot)
+			if word.Load()&bit == 0 && b.part.advised[ref.slot>>6].Load()&bit == 0 {
+				word.Or(bit)
+				b.spans = append(b.spans[:0], [2]uint32{ref.off + ref.head, ref.off + ref.length})
+				b.advise(b.spans)
+			}
+		}
+		if !b.checkedCodes(ref, chunk) {
+			return false, ErrCorrupt
+		}
+		if err := b.gatherDictLengths(chunk[ref.head:], size, ref.Count, sparse, entryLens, dst); err != nil {
+			return false, err
+		}
+
+		return true, nil
+	case encShared:
+		d, ok := b.part.Dictionary(ref.PathID)
+		if !ok {
+			return false, ErrCorrupt
+		}
+		if d.Odd() {
+			return false, nil
+		}
+		if ref.flags&flagSparse != 0 {
+			if err := b.DecodePresence(ref, dst); err != nil {
+				return false, err
+			}
+		} else {
+			dst.Valid = nil
+		}
+		dst.Kind, dst.Rows, dst.Layout = vec.KindInt, b.Rows, vec.Const
+		dst.Codes8, dst.Codes16 = dst.Codes8[:0], dst.Codes16[:0]
+		dst.Ints = append(dst.Ints[:0], int64(d.reader.stride))
+
+		return true, nil
+	}
+
+	return false, nil
+}
+
+// gatherDictLengths unpacks the codes section src of a dictionary column and
+// gathers entryLens[code] directly into dst.Ints.
+func (b *Block) gatherDictLengths(src []byte, size uint64, count int, sparse bool, entryLens []int64, dst *vec.Column) error {
+	if len(src) == 0 {
+		return ErrCorrupt
+	}
+	mode, codes := src[0], src[1:]
+	width := uint(bits.Len64(size - 1))
+	if mode == codesPacked && len(codes) != packedSize(count, width) || mode > codesRuns {
+		return ErrCorrupt
+	}
+	dst.Ints = grow(dst.Ints, b.Rows)
+	out := dst.Ints[:b.Rows]
+	if size <= 256 {
+		b.d.codes8 = grow(b.d.codes8, count)
+		cs := b.d.codes8[:count]
+		if !readCodes(cs, codes, mode, width, int(size), unpack8) {
+			return ErrCorrupt
+		}
+		var lut [256]int64
+		copy(lut[:], entryLens)
+		if !sparse {
+			c := cs[:b.Rows]
+			i := 0
+			for ; i+4 <= len(out); i += 4 {
+				out[i] = lut[c[i]]
+				out[i+1] = lut[c[i+1]]
+				out[i+2] = lut[c[i+2]]
+				out[i+3] = lut[c[i+3]]
+			}
+			for ; i < len(out); i++ {
+				out[i] = lut[c[i]]
+			}
+
+			return nil
+		}
+		clear(out)
+		k := 0
+		for wi, w := range dst.Valid {
+			base := wi << 6
+			for ; w != 0; w &= w - 1 {
+				out[base+bits.TrailingZeros64(w)] = lut[cs[k]]
+				k++
+			}
+		}
+
+		return nil
+	}
+	b.d.codes16 = grow(b.d.codes16, count)
+	cs := b.d.codes16[:count]
+	if !readCodes(cs, codes, mode, width, int(size), unpack16) {
+		return ErrCorrupt
+	}
+	if !sparse {
+		c := cs[:b.Rows]
+		i := 0
+		for ; i+4 <= len(out); i += 4 {
+			out[i] = entryLens[c[i]]
+			out[i+1] = entryLens[c[i+1]]
+			out[i+2] = entryLens[c[i+2]]
+			out[i+3] = entryLens[c[i+3]]
+		}
+		for ; i < len(out); i++ {
+			out[i] = entryLens[c[i]]
+		}
+
+		return nil
+	}
+	clear(out)
+	k := 0
+	for wi, w := range dst.Valid {
+		base := wi << 6
+		for ; w != 0; w &= w - 1 {
+			out[base+bits.TrailingZeros64(w)] = entryLens[cs[k]]
+			k++
+		}
+	}
+
+	return nil
 }
 
 // DecodeCodes fills dst with the codes of a dictionary column and with which
