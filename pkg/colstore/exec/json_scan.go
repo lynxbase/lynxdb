@@ -2211,13 +2211,21 @@ func (s *jsonScratch) captureVariantValue(val []byte, targets []jsonTarget) bool
 			return false
 		}
 		raw := val[1+n : 1+n+int(u)]
-		f, _ := strconv.ParseFloat(unsafe.String(unsafe.SliceData(raw), len(raw)), 64)
+		ns := unsafe.String(unsafe.SliceData(raw), len(raw))
+		i64, err := strconv.ParseInt(ns, 10, 64)
+		isInt := err == nil
+		var f float64
+		if !isInt {
+			f, _ = strconv.ParseFloat(ns, 64)
+		}
 		for _, tgt := range targets {
 			if tgt.asJSON {
 				if !ensureJSON() {
 					return false
 				}
 				s.recordJSONTarget(tgt, jsonOff, jsonLen)
+			} else if isInt {
+				s.single[tgt.slot] = jsonCaptured{kind: vec.KindInt, i: i64}
 			} else {
 				s.single[tgt.slot] = jsonCaptured{kind: vec.KindFloat, f: f}
 			}
@@ -2730,7 +2738,11 @@ func (s *jsonScratch) decodeVariantScalarOrJSON(val []byte, asVariant bool) (Val
 			return Value{}, false
 		}
 		raw := val[1+n : 1+n+int(u)]
-		f, _ := strconv.ParseFloat(unsafe.String(unsafe.SliceData(raw), len(raw)), 64)
+		ns := unsafe.String(unsafe.SliceData(raw), len(raw))
+		if i64, err := strconv.ParseInt(ns, 10, 64); err == nil {
+			return Value{Kind: vec.KindInt, Int: i64}, true
+		}
+		f, _ := strconv.ParseFloat(ns, 64)
 
 		return Value{Kind: vec.KindFloat, Float: f}, true
 	case 0x06, 0x07:
