@@ -5,6 +5,7 @@ import (
 	"math/bits"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
+	"github.com/lynxbase/lynxdb/pkg/colstore/regex"
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
 
@@ -247,7 +248,7 @@ func sameExpr(a, b *sexpr) bool {
 		return false
 	}
 	if a.op == OpExtract && (a.regex == nil || b.regex == nil ||
-		a.regex.Pattern != b.regex.Pattern || a.group != b.group || a.emptyOnMiss != b.emptyOnMiss) {
+		a.regex.Pattern != b.regex.Pattern || a.group != b.group || a.emptyOnMiss != b.emptyOnMiss || a.irText != b.irText) {
 		return false
 	}
 	for i := range a.args {
@@ -340,7 +341,8 @@ func evalConst(e *sexpr) (Value, bool) {
 		fn := e.newFunc()
 		v, _ = fn(vals, nil)
 	case OpExtract:
-		v, _ = evalExtractValue(e.regex, e.group, e.emptyOnMiss, vals[0], nil)
+		var st regex.State
+		v, _ = evalExtractValue(e.regex, e.regexProg, e.group, e.emptyOnMiss, e.irText, vals[0], nil, &st)
 	default:
 		v, _ = scalarValue(e.op, &e.pat, vals, nil)
 	}

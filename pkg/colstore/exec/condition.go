@@ -48,7 +48,7 @@ func condition(dst []byte, e *Expr) ([]byte, bool) {
 		if e.Regex == nil {
 			return dst, false
 		}
-		dst = append(dst, byte(btoi(e.EmptyOnMiss)))
+		dst = append(dst, byte(btoi(e.EmptyOnMiss)), byte(btoi(e.IRText)))
 		dst = binary.AppendVarint(dst, int64(e.Group))
 		dst = append(binary.AppendUvarint(dst, uint64(len(e.Regex.Pattern))), e.Regex.Pattern...)
 	}

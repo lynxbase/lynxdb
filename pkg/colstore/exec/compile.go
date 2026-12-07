@@ -10,6 +10,7 @@ import (
 
 	"github.com/lynxbase/lynxdb/pkg/colstore"
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
+	"github.com/lynxbase/lynxdb/pkg/colstore/regex"
 	"github.com/lynxbase/lynxdb/pkg/colstore/tokenfilter"
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
@@ -163,11 +164,13 @@ type sexpr struct {
 	memoize    bool
 	parentMemo *sexpr
 	height     int
-	// regex, group, emptyOnMiss configure an OpExtract node; extractGroup
-	// and extractOut link it to query.regexGroups.
+	// regex, regexProg, group, emptyOnMiss, irText configure an OpExtract node;
+	// extractGroup and extractOut link it to query.regexGroups.
 	regex        *RegexSpec
+	regexProg    *regex.Program
 	group        int
 	emptyOnMiss  bool
+	irText       bool
 	extractGroup int
 	extractOut   int
 }
@@ -776,8 +779,11 @@ func (q *query) scanExpr(e *Expr, depth int, readsObject bool) (*sexpr, error) {
 		return s, nil
 	}
 	if e.Op == OpExtract {
-		if e.Regex == nil || e.Regex.Re == nil || len(e.Args) != 1 || e.Args[0] == nil ||
-			e.Group < 0 || e.Group > e.Regex.Re.NumSubexp() {
+		if e.Regex == nil || (e.Regex.Re == nil && e.Regex.Prog == nil) || len(e.Args) != 1 || e.Args[0] == nil {
+			return nil, unsupported("invalid regex extract expression")
+		}
+		prog, err := ensureRegexProg(e.Regex)
+		if err != nil || e.Group < 0 || e.Group > prog.NumSubexp() {
 			return nil, unsupported("invalid regex extract expression")
 		}
 		arg, err := q.scanExpr(e.Args[0], depth+1, true)
@@ -787,8 +793,10 @@ func (q *query) scanExpr(e *Expr, depth int, readsObject bool) (*sexpr, error) {
 		s := &sexpr{
 			op:          OpExtract,
 			regex:       e.Regex,
+			regexProg:   prog,
 			group:       e.Group,
 			emptyOnMiss: e.EmptyOnMiss,
+			irText:      e.IRText,
 			strict:      !e.EmptyOnMiss,
 			depth:       depth,
 			slot:        q.slots,

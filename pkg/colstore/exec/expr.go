@@ -49,6 +49,7 @@ import (
 	"regexp"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
+	"github.com/lynxbase/lynxdb/pkg/colstore/regex"
 	"github.com/lynxbase/lynxdb/pkg/colstore/tokenfilter"
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
@@ -122,6 +123,23 @@ const (
 type RegexSpec struct {
 	Pattern string
 	Re      *regexp.Regexp
+	Prog    *regex.Program
+	onCall  func()
+}
+
+// NewRegexSpec compiles pattern into a RegexSpec backed by the zero-alloc
+// colstore regex engine.
+func NewRegexSpec(pattern string) (*RegexSpec, error) {
+	prog, err := regex.Compile(pattern)
+	if err != nil {
+		return nil, err
+	}
+
+	return &RegexSpec{
+		Pattern: pattern,
+		Re:      prog.Regexp(),
+		Prog:    prog,
+	}, nil
 }
 
 // Expr is a node of an expression tree; which fields it uses depends on Op.
@@ -157,10 +175,11 @@ type Expr struct {
 	ValueSet *ValueSet
 	// Not negates membership in OpInNum and OpInSet (for non-null values).
 	Not bool
-	// Regex, Group, and EmptyOnMiss configure an OpExtract node.
+	// Regex, Group, EmptyOnMiss, and IRText configure an OpExtract node.
 	Regex       *RegexSpec
 	Group       int
 	EmptyOnMiss bool
+	IRText      bool
 	Args        []*Expr
 }
 
@@ -406,6 +425,12 @@ func IndexOf(s, needle *Expr) *Expr { return call(OpIndexOf, s, needle) }
 // (or "" when emptyOnMiss is set).
 func Extract(x *Expr, spec *RegexSpec, group int, emptyOnMiss bool) *Expr {
 	return &Expr{Op: OpExtract, Regex: spec, Group: group, EmptyOnMiss: emptyOnMiss, Args: []*Expr{x}}
+}
+
+// ExtractIR returns capture group group of spec from x using canonical IR text
+// formatting for non-string inputs (matching irfunc regexp_extract).
+func ExtractIR(x *Expr, spec *RegexSpec, group int) *Expr {
+	return &Expr{Op: OpExtract, Regex: spec, Group: group, IRText: true, Args: []*Expr{x}}
 }
 
 // Length returns the number of Unicode code points in the text form of x.

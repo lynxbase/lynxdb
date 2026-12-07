@@ -11,7 +11,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -532,7 +531,7 @@ func (t *translator) extract(n *ir.Extract) error {
 	if n.MaxMatches > 1 {
 		return unsupported("%s", n.Label())
 	}
-	re, err := regexp.Compile(n.Pattern)
+	spec, err := exec.NewRegexSpec(n.Pattern)
 	if err != nil {
 		return unsupported("%s: %v", n.Label(), err)
 	}
@@ -540,11 +539,10 @@ func (t *translator) extract(n *ir.Extract) error {
 	if err != nil {
 		return err
 	}
-	spec := &exec.RegexSpec{Pattern: n.Pattern, Re: re}
 	// The columns are read from the text as it is before any of them is set.
 	cols := make([]*exec.Expr, len(n.Outputs))
 	for i, c := range n.Outputs {
-		group := re.SubexpIndex(c.Name)
+		group := spec.Re.SubexpIndex(c.Name)
 		if group < 0 {
 			return unsupported("%s, which has no group %s", n.Label(), c.Name)
 		}
@@ -1345,6 +1343,42 @@ func (t *translator) operationCall(c *ir.Call) (*exec.Expr, error) {
 		}
 
 		return exec.ByteLength(a), nil
+	case name == "regexp_extract" && (len(c.Args) == 2 || len(c.Args) == 3) &&
+		c.Args[0].Type().Kind != ir.KindTimestamp && c.Args[0].Type().Kind != ir.KindDuration:
+		pat, ok := text(c.Args[1])
+		if !ok {
+			return nil, refused
+		}
+		spec, err := exec.NewRegexSpec(pat)
+		if err != nil {
+			return nil, fmt.Errorf("irplan: %s: %w", c, err)
+		}
+		group := 0
+		if len(c.Args) == 3 {
+			lit, isLit := c.Args[2].(*ir.Literal)
+			if !isLit {
+				return nil, refused
+			}
+			switch v := lit.V.(type) {
+			case nil:
+				group = 0
+			case int64:
+				group = int(v)
+			case float64:
+				group = int(int64(v))
+			default:
+				return nil, refused
+			}
+		}
+		if group < 0 || group > spec.Re.NumSubexp() {
+			return nil, refused
+		}
+		a, err := t.expr(c.Args[0])
+		if err != nil {
+			return nil, err
+		}
+
+		return exec.ExtractIR(a, spec, group), nil
 	case name == "locate" && len(c.Args) == 2:
 		sub, err := t.expr(c.Args[0])
 		if err != nil {

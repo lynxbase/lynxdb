@@ -1,24 +1,39 @@
 package exec
 
 import (
+	"bytes"
 	"encoding/binary"
+	"encoding/json"
 	"math"
 	"math/bits"
 	"strconv"
 	"unsafe"
 
+	"github.com/lynxbase/lynxdb/pkg/colstore/regex"
 	"github.com/lynxbase/lynxdb/pkg/colstore/variant"
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
 
 // regexGroup coalesces OpExtract nodes in the same evaluation context that
-// share a source expression, pattern, and miss behavior so the regular
-// expression runs once per row or dictionary entry across all captured groups.
+// share a source expression, pattern, miss behavior, and text formatting mode
+// so the regular expression runs once per row or dictionary entry across all
+// captured groups.
 type regexGroup struct {
 	src         *sexpr
 	spec        *RegexSpec
+	prog        *regex.Program
 	emptyOnMiss bool
+	irText      bool
+	maxCap      int
 	outputs     []regexGroupOut
+}
+
+func ensureRegexProg(spec *RegexSpec) (*regex.Program, error) {
+	if spec.Prog != nil {
+		return spec.Prog, nil
+	}
+
+	return regex.Compile(spec.Pattern)
 }
 
 type regexGroupOut struct {
@@ -35,9 +50,12 @@ type regexGroupState struct {
 	outs      []operand
 }
 
-// extractText returns the text representation of v for regex extraction,
-// appending formatted non-string scalars into buf without copying strings.
-func extractText(v Value, buf []byte) ([]byte, []byte, bool) {
+// appendCanonicalText returns the text representation of v for regex
+// extraction or replacement, appending formatted non-string scalars into buf
+// without copying strings. When irText is true, floats and variants follow
+// irfunc canonical formatting (appending ".0" to whole finite floats and JSON
+// marshaling arrays/objects); when false, they follow event.Value.String().
+func appendCanonicalText(v Value, buf []byte, irText bool) ([]byte, []byte, bool) {
 	switch v.Kind {
 	case vec.KindString:
 		return v.Bytes, buf, true
@@ -49,6 +67,10 @@ func extractText(v Value, buf []byte) ([]byte, []byte, bool) {
 	case vec.KindFloat:
 		start := len(buf)
 		buf = strconv.AppendFloat(buf, v.Float, 'g', -1, 64)
+		if irText && !math.IsInf(v.Float, 0) && !math.IsNaN(v.Float) &&
+			bytes.IndexByte(buf[start:], 'e') < 0 && bytes.IndexByte(buf[start:], '.') < 0 {
+			buf = append(buf, ".0"...)
+		}
 
 		return buf[start:], buf, true
 	case vec.KindBool:
@@ -68,22 +90,68 @@ func extractText(v Value, buf []byte) ([]byte, []byte, bool) {
 
 			return v.Bytes[1+n : 1+n+int(u)], buf, true
 		}
-		start := len(buf)
-		out, err := variant.AppendJSON(buf, v.Bytes)
+		if !irText {
+			start := len(buf)
+			out, err := variant.AppendJSON(buf, v.Bytes)
+			if err != nil {
+				return nil, buf, false
+			}
+
+			return out[start:], out, true
+		}
+		text, err := variant.AppendJSON(nil, v.Bytes)
 		if err != nil {
 			return nil, buf, false
 		}
+		dec := json.NewDecoder(bytes.NewReader(text))
+		dec.UseNumber()
+		var x any
+		if dec.Decode(&x) != nil {
+			return nil, buf, false
+		}
+		start := len(buf)
+		if v.Bytes[0] == 0x06 || v.Bytes[0] == 0x07 {
+			j, err := json.Marshal(plainVariant(x))
+			if err != nil {
+				return buf[start:], buf, true
+			}
+			buf = append(buf, j...)
 
-		return out[start:], out, true
+			return buf[start:], buf, true
+		}
+		switch t := x.(type) {
+		case nil:
+			return nil, buf, false
+		case bool:
+			buf = strconv.AppendBool(buf, t)
+		case string:
+			buf = append(buf, t...)
+		case json.Number:
+			if n, err := t.Int64(); err == nil {
+				buf = strconv.AppendInt(buf, n, 10)
+			} else if f, err := t.Float64(); err == nil {
+				buf = strconv.AppendFloat(buf, f, 'g', -1, 64)
+				if !math.IsInf(f, 0) && !math.IsNaN(f) &&
+					bytes.IndexByte(buf[start:], 'e') < 0 && bytes.IndexByte(buf[start:], '.') < 0 {
+					buf = append(buf, ".0"...)
+				}
+			} else {
+				buf = append(buf, t.String()...)
+			}
+		default:
+			return nil, buf, false
+		}
+
+		return buf[start:], buf, true
 	}
 
 	return nil, buf, false
 }
 
 // evalExtractValue computes a single OpExtract node for one scalar value,
-// used by post-aggregation projections and RowExpr.
-func evalExtractValue(spec *RegexSpec, group int, emptyOnMiss bool, arg Value, buf []byte) (Value, []byte) {
-	text, buf, ok := extractText(arg, buf)
+// used by post-aggregation projections, RowExpr, and constant folding.
+func evalExtractValue(spec *RegexSpec, prog *regex.Program, group int, emptyOnMiss, irText bool, arg Value, buf []byte, st *regex.State) (Value, []byte) {
+	text, buf, ok := appendCanonicalText(arg, buf, irText)
 	if !ok {
 		if emptyOnMiss {
 			return Value{Kind: vec.KindString}, buf
@@ -91,12 +159,17 @@ func evalExtractValue(spec *RegexSpec, group int, emptyOnMiss bool, arg Value, b
 
 		return Value{Kind: vec.KindNull}, buf
 	}
-	var m []int
-	if group == 0 {
-		m = spec.Re.FindIndex(text)
-	} else {
-		m = spec.Re.FindSubmatchIndex(text)
+	if len(text) < prog.MinInputLen() {
+		if emptyOnMiss {
+			return Value{Kind: vec.KindString}, buf
+		}
+
+		return Value{Kind: vec.KindNull}, buf
 	}
+	if spec != nil && spec.onCall != nil {
+		spec.onCall()
+	}
+	m := prog.FindSubmatchFrom(text, 0, 2*(group+1), st)
 	if m == nil {
 		if emptyOnMiss {
 			return Value{Kind: vec.KindString}, buf
@@ -205,9 +278,12 @@ func (w *worker) evalExtract(e *sexpr, n int, idx []uint32) (operand, error) {
 func (w *worker) evalExtractDict(g *regexGroup, st *regexGroupState, src *vec.Column, srcDense bool, n int, idx []uint32) error {
 	entries := src.DictLen()
 	outs := g.outputs
-	re := g.spec.Re
+	prog := g.prog
+	spec := g.spec
 	emptyOnMiss := g.emptyOnMiss
-	wholeOnly := len(outs) == 1 && outs[0].group == 0
+	maxCap := g.maxCap
+	minLen := prog.MinInputLen()
+	reState := &w.reState
 
 	for _, out := range outs {
 		w.outs[out.slot].ent.begin(entries)
@@ -215,12 +291,19 @@ func (w *worker) evalExtractDict(g *regexGroup, st *regexGroupState, src *vec.Co
 	offs, data := src.Offsets, src.Data
 	for code := 0; code < entries; code++ {
 		v := data[offs[code]:offs[code+1]]
-		var m []int
-		if wholeOnly {
-			m = re.FindIndex(v)
-		} else {
-			m = re.FindSubmatchIndex(v)
+		if len(v) < minLen {
+			if emptyOnMiss {
+				for _, out := range outs {
+					w.outs[out.slot].ent.put(code, Value{Kind: vec.KindString})
+				}
+			}
+
+			continue
 		}
+		if spec != nil && spec.onCall != nil {
+			spec.onCall()
+		}
+		m := prog.FindSubmatchFrom(v, 0, maxCap, reState)
 		if m == nil {
 			if emptyOnMiss {
 				for _, out := range outs {
@@ -255,40 +338,288 @@ func (w *worker) evalExtractDict(g *regexGroup, st *regexGroupState, src *vec.Co
 	return nil
 }
 
+const (
+	flatDictMax    = 256
+	flatDictHTSize = 512 // 2 * flatDictMax, power of 2
+	flatDictHTMask = flatDictHTSize - 1
+)
+
+// flatStrOut builds a dense n-row string column in a single pass, starting in
+// compact Const/Dict (Codes8, <= 256 distinct values) mode and spilling
+// seamlessly into Flat mode if distinct values exceed maxDict. Invalid rows
+// receive code 0 so aggWorker.histogram can subtract missing counts from hist[0].
+type flatStrOut struct {
+	s          *scalarOut
+	n          int
+	maxDict    int
+	dictMode   bool
+	long       bool
+	validCount int
+	filled     int
+	ht         [flatDictHTSize]uint16
+	dictData   []byte
+	dictOffs   []uint32
+	codes      []uint8
+	valid      vec.Bitmap
+	flatCol    *vec.Column
+}
+
+func (f *flatStrOut) begin(s *scalarOut, n int, tryDict, nullable bool) {
+	f.s = s
+	f.n = n
+	f.long = false
+	f.validCount = 0
+	f.filled = 0
+	if nullable {
+		v := vec.Bitmap(sized(s.bools, vec.BitmapWords(n)))
+		clear(v)
+		s.bools = v
+		f.valid = v
+	} else {
+		f.valid = nil
+	}
+	if tryDict && n >= 16 {
+		f.dictMode = true
+		f.maxDict = min(flatDictMax, max(1, n/2))
+		clear(f.ht[:])
+		f.dictData = s.dictData[:0]
+		f.dictOffs = append(s.dictOffs[:0], 0)
+		f.codes = sized(s.codes, n)
+		s.codes = f.codes
+		if nullable {
+			clear(f.codes)
+		}
+		f.flatCol = nil
+
+		return
+	}
+	f.dictMode = false
+	f.initFlat()
+}
+
+func (f *flatStrOut) initFlat() {
+	c := &f.s.row.cols[vec.KindString]
+	c.Kind, c.Layout, c.Rows, c.Valid = vec.KindString, vec.Flat, f.n, nil
+	c.Offsets = sized(c.Offsets, f.n+1)
+	c.Data = c.Data[:0]
+	f.flatCol = c
+}
+
+func (f *flatStrOut) put(j int, v []byte) {
+	f.validCount++
+	if f.valid != nil {
+		f.valid[j>>6] |= 1 << (uint(j) & 63)
+	}
+	if f.dictMode {
+		u := len(f.dictOffs) - 1
+		// Fast path for repeated empty strings or single constant value (avoids hashing).
+		if u == 1 {
+			o1 := f.dictOffs[1]
+			if len(v) == int(o1) && (o1 == 0 || bytes.Equal(f.dictData[:o1], v)) {
+				f.codes[j] = 0
+
+				return
+			}
+		}
+		slot := vec.Hash(v) & flatDictHTMask
+		for {
+			e := f.ht[slot]
+			if e == 0 {
+				if u >= f.maxDict {
+					f.spillToFlat(j, v)
+
+					return
+				}
+				if uint64(len(f.dictData))+uint64(len(v)) > math.MaxUint32 {
+					f.long = true
+
+					return
+				}
+				f.dictData = append(f.dictData, v...)
+				f.dictOffs = append(f.dictOffs, uint32(len(f.dictData)))
+				f.ht[slot] = uint16(u + 1)
+				f.codes[j] = uint8(u)
+
+				return
+			}
+			code := int(e - 1)
+			if string(f.dictData[f.dictOffs[code]:f.dictOffs[code+1]]) == string(v) {
+				f.codes[j] = uint8(code)
+
+				return
+			}
+			slot = (slot + 1) & flatDictHTMask
+		}
+	}
+	f.appendFlat(j, v)
+}
+
+func (f *flatStrOut) appendFlat(j int, v []byte) {
+	c := f.flatCol
+	if uint64(len(c.Data))+uint64(len(v)) > math.MaxUint32 {
+		f.long = true
+
+		return
+	}
+	end := uint32(len(c.Data))
+	for r := f.filled; r <= j; r++ {
+		c.Offsets[r] = end
+	}
+	f.filled = j + 1
+	c.Data = append(c.Data, v...)
+}
+
+func (f *flatStrOut) spillToFlat(j int, v []byte) {
+	f.dictMode = false
+	f.initFlat()
+	c := f.flatCol
+	dictData, dictOffs, codes, vld := f.dictData, f.dictOffs, f.codes, f.valid
+	for k := 0; k < j; k++ {
+		if vld != nil && vld[k>>6]&(1<<(uint(k)&63)) == 0 {
+			continue
+		}
+		code := int(codes[k])
+		val := dictData[dictOffs[code]:dictOffs[code+1]]
+		if uint64(len(c.Data))+uint64(len(val)) > math.MaxUint32 {
+			f.long = true
+
+			return
+		}
+		end := uint32(len(c.Data))
+		for r := f.filled; r <= k; r++ {
+			c.Offsets[r] = end
+		}
+		f.filled = k + 1
+		c.Data = append(c.Data, val...)
+	}
+	f.s.dictData = f.dictData[:0]
+	f.s.dictOffs = f.dictOffs[:0]
+	f.appendFlat(j, v)
+}
+
+func (f *flatStrOut) finish() (operand, error) {
+	if f.long {
+		return operand{}, errComputedStrings
+	}
+	if f.validCount == 0 {
+		return operand{dense: true, computed: true}, nil
+	}
+	var outValid vec.Bitmap
+	if f.validCount < f.n {
+		outValid = f.valid
+	}
+	s := f.s
+	if f.dictMode {
+		s.dictData, s.dictOffs = f.dictData, f.dictOffs
+		u := len(s.dictOffs) - 1
+		if u == 1 {
+			s.dict = vec.Column{
+				Kind:    vec.KindString,
+				Layout:  vec.Const,
+				Rows:    f.n,
+				Valid:   outValid,
+				Offsets: s.dictOffs[:2],
+				Data:    s.dictData,
+			}
+		} else {
+			s.dict = vec.Column{
+				Kind:    vec.KindString,
+				Layout:  vec.Dict,
+				Rows:    f.n,
+				Valid:   outValid,
+				Offsets: s.dictOffs,
+				Data:    s.dictData,
+				Codes8:  f.codes,
+			}
+		}
+		o := operand{dense: true, computed: true}
+		o.cols[vec.KindString] = &s.dict
+
+		return o, nil
+	}
+	c := f.flatCol
+	end := uint32(len(c.Data))
+	for r := f.filled; r <= f.n; r++ {
+		c.Offsets[r] = end
+	}
+	if len(c.Data) == 0 {
+		s.dictOffs = append(s.dictOffs[:0], 0, 0)
+		s.dictData = s.dictData[:0]
+		s.dict = vec.Column{
+			Kind:    vec.KindString,
+			Layout:  vec.Const,
+			Rows:    f.n,
+			Valid:   outValid,
+			Offsets: s.dictOffs[:2],
+		}
+	} else {
+		s.dict = vec.Column{
+			Kind:    vec.KindString,
+			Layout:  vec.Flat,
+			Rows:    f.n,
+			Valid:   outValid,
+			Offsets: c.Offsets,
+			Data:    c.Data,
+		}
+	}
+	o := operand{dense: true, computed: true}
+	o.cols[vec.KindString] = &s.dict
+
+	return o, nil
+}
+
 func (w *worker) evalExtractStringRows(g *regexGroup, st *regexGroupState, src *vec.Column, srcDense bool, n int, idx []uint32) error {
 	outs := g.outputs
-	re := g.spec.Re
+	prog := g.prog
+	spec := g.spec
 	emptyOnMiss := g.emptyOnMiss
-	wholeOnly := len(outs) == 1 && outs[0].group == 0
+	maxCap := g.maxCap
+	minLen := prog.MinInputLen()
+	reState := &w.reState
 	flat := src.Layout == vec.Flat
 	offs, data := src.Offsets, src.Data
 
-	for _, out := range outs {
-		w.outs[out.slot].row.begin(n)
+	var stackFB [4]flatStrOut
+	var fbs []flatStrOut
+	if len(outs) <= len(stackFB) {
+		fbs = stackFB[:len(outs)]
+	} else {
+		fbs = make([]flatStrOut, len(outs))
+	}
+	nullable := !emptyOnMiss
+	for oi, out := range outs {
+		fbs[oi].begin(&w.outs[out.slot], n, true, nullable)
 	}
 
 	matchRow := func(j int, v []byte) {
-		var m []int
-		if wholeOnly {
-			m = re.FindIndex(v)
-		} else {
-			m = re.FindSubmatchIndex(v)
-		}
-		if m == nil {
+		if len(v) < minLen {
 			if emptyOnMiss {
-				for _, out := range outs {
-					w.outs[out.slot].row.put(j, Value{Kind: vec.KindString})
+				for oi := range outs {
+					fbs[oi].put(j, nil)
 				}
 			}
 
 			return
 		}
-		for _, out := range outs {
+		if spec != nil && spec.onCall != nil {
+			spec.onCall()
+		}
+		m := prog.FindSubmatchFrom(v, 0, maxCap, reState)
+		if m == nil {
+			if emptyOnMiss {
+				for oi := range outs {
+					fbs[oi].put(j, nil)
+				}
+			}
+
+			return
+		}
+		for oi, out := range outs {
 			gi := out.group * 2
 			if gi+1 < len(m) && m[gi] >= 0 {
-				w.outs[out.slot].row.put(j, Value{Kind: vec.KindString, Bytes: v[m[gi]:m[gi+1]]})
+				fbs[oi].put(j, v[m[gi]:m[gi+1]])
 			} else {
-				w.outs[out.slot].row.put(j, Value{Kind: vec.KindString})
+				fbs[oi].put(j, nil)
 			}
 		}
 	}
@@ -324,8 +655,8 @@ func (w *worker) evalExtractStringRows(g *regexGroup, st *regexGroupState, src *
 			}
 			if src.Valid != nil && !src.Valid.Get(r) {
 				if emptyOnMiss {
-					for _, out := range outs {
-						w.outs[out.slot].row.put(j, Value{Kind: vec.KindString})
+					for oi := range outs {
+						fbs[oi].put(j, nil)
 					}
 				}
 
@@ -341,8 +672,8 @@ func (w *worker) evalExtractStringRows(g *regexGroup, st *regexGroupState, src *
 		}
 	}
 
-	for oi, out := range outs {
-		o, err := w.outs[out.slot].row.finish()
+	for oi := range outs {
+		o, err := fbs[oi].finish()
 		if err != nil {
 			return err
 		}
@@ -354,9 +685,13 @@ func (w *worker) evalExtractStringRows(g *regexGroup, st *regexGroupState, src *
 
 func (w *worker) evalExtractGeneral(g *regexGroup, st *regexGroupState, srcOp *operand, n int, idx []uint32) error {
 	outs := g.outputs
-	re := g.spec.Re
+	prog := g.prog
+	spec := g.spec
 	emptyOnMiss := g.emptyOnMiss
-	wholeOnly := len(outs) == 1 && outs[0].group == 0
+	irText := g.irText
+	maxCap := g.maxCap
+	minLen := prog.MinInputLen()
+	reState := &w.reState
 	for _, out := range outs {
 		w.outs[out.slot].row.begin(n)
 	}
@@ -366,9 +701,9 @@ func (w *worker) evalExtractGeneral(g *regexGroup, st *regexGroupState, srcOp *o
 		if !srcOp.dense && idx != nil {
 			r = int(idx[j])
 		}
-		text, nextBuf, ok := extractText(srcOp.at(r), buf[:0])
+		text, nextBuf, ok := appendCanonicalText(srcOp.at(r), buf[:0], irText)
 		buf = nextBuf
-		if !ok {
+		if !ok || len(text) < minLen {
 			if emptyOnMiss {
 				for _, out := range outs {
 					w.outs[out.slot].row.put(j, Value{Kind: vec.KindString})
@@ -377,12 +712,10 @@ func (w *worker) evalExtractGeneral(g *regexGroup, st *regexGroupState, srcOp *o
 
 			continue
 		}
-		var m []int
-		if wholeOnly {
-			m = re.FindIndex(text)
-		} else {
-			m = re.FindSubmatchIndex(text)
+		if spec != nil && spec.onCall != nil {
+			spec.onCall()
 		}
+		m := prog.FindSubmatchFrom(text, 0, maxCap, reState)
 		if m == nil {
 			if emptyOnMiss {
 				for _, out := range outs {
