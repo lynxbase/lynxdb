@@ -97,6 +97,7 @@ func init() {
 		return c.result(start)
 	})
 	fixed("length", strFn(func(_ *ctx, s string) val { return intVal(int64(utf8.RuneCountInString(s))) }))
+	fixed("octet_length", strFn(func(_ *ctx, s string) val { return intVal(int64(len(s))) }))
 	fixed("lower", strFn(func(c *ctx, s string) val {
 		start := len(c.out)
 		c.out = changeCase(c.out, s, false)

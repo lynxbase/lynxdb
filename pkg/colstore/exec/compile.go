@@ -32,14 +32,13 @@ type query struct {
 	objects map[string][]int
 	paths   []string
 	pathIdx map[string]int
-	// values and words mark, by path, the paths whose values the plan reads
-	// while scanning blocks and those whose words the filter looks up in an
-	// index: whole words, which the lists answer, and the tokens of phrases
-	// and other matches, whose lists narrow the values to test. filterAhead
-	// and ahead mark the paths read by the surviving filter and by the
-	// post-filter block scan.
-	values, words, filterAhead, ahead []bool
-	filter                            *pred
+	// values, words, and lengths mark, by path, the paths whose values the plan
+	// reads while scanning blocks, those whose words the filter looks up in an
+	// index, and those whose string byte lengths alone suffice. filterAhead and
+	// ahead mark the paths read by the surviving filter and by the post-filter
+	// block scan.
+	values, words, lengths, filterAhead, ahead []bool
+	filter                                     *pred
 	// filtered is the number of paths, first among paths, that the filter
 	// reads.
 	filtered int
@@ -375,26 +374,27 @@ func (q *query) markScanAhead() {
 	}
 	q.ahead = make([]bool, len(q.paths))
 	clear(q.values)
+	clear(q.lengths)
 	if q.filter != nil {
 		q.filterAhead = make([]bool, len(q.paths))
-		markPredAhead(q.filter, q.filterAhead, q.values)
+		markPredAhead(q.filter, q.filterAhead, q.values, q.lengths)
 	}
 	switch {
 	case q.dedup != nil:
 		q.ahead[q.dedup.timePath] = true
 		q.values[q.dedup.timePath] = true
 		for _, k := range q.dedup.keys {
-			markExprAhead(k, q.ahead, q.values)
+			markExprAhead(k, q.ahead, q.values, q.lengths)
 		}
 	case q.agg != nil:
 		for _, k := range q.agg.keys {
-			markExprAhead(k, q.ahead, q.values)
+			markExprAhead(k, q.ahead, q.values, q.lengths)
 		}
 		for _, a := range q.agg.args {
-			markExprAhead(a.expr, q.ahead, q.values)
+			markExprAhead(a.expr, q.ahead, q.values, q.lengths)
 		}
 		for _, o := range q.agg.orders {
-			markExprAhead(o.expr, q.ahead, q.values)
+			markExprAhead(o.expr, q.ahead, q.values, q.lengths)
 		}
 		if q.agg.timePath >= 0 {
 			q.ahead[q.agg.timePath] = true
@@ -410,12 +410,12 @@ func (q *query) markScanAhead() {
 		}
 	default:
 		for _, e := range q.rowExprs {
-			markExprAhead(e, q.ahead, q.values)
+			markExprAhead(e, q.ahead, q.values, q.lengths)
 		}
 	}
 }
 
-func markExprAhead(e *sexpr, ahead, values []bool) {
+func markExprAhead(e *sexpr, ahead, values, lengths []bool) {
 	if e == nil {
 		return
 	}
@@ -428,6 +428,7 @@ func markExprAhead(e *sexpr, ahead, values []bool) {
 		for _, m := range e.members {
 			ahead[m] = true
 		}
+
 		return
 	case opShredJSON:
 		if e.shred.target >= 0 {
@@ -450,15 +451,28 @@ func markExprAhead(e *sexpr, ahead, values []bool) {
 			for _, m := range col.members {
 				ahead[m] = true
 			}
+
+			return
+		}
+	case OpByteLength:
+		if len(e.args) == 1 && e.args[0] != nil && e.args[0].op == OpColumn {
+			col := e.args[0]
+			ahead[col.path] = true
+			if col.kind == KindAny || col.kind == vec.KindString {
+				lengths[col.path] = true
+			} else {
+				values[col.path] = true
+			}
+
 			return
 		}
 	}
 	for _, a := range e.args {
-		markExprAhead(a, ahead, values)
+		markExprAhead(a, ahead, values, lengths)
 	}
 }
 
-func markPredAhead(p *pred, ahead, values []bool) {
+func markPredAhead(p *pred, ahead, values, lengths []bool) {
 	if p == nil {
 		return
 	}
@@ -467,21 +481,30 @@ func markPredAhead(p *pred, ahead, values []bool) {
 		return
 	case predAnd, predOr, predAtLeast:
 		for _, a := range p.args {
-			markPredAhead(a, ahead, values)
+			markPredAhead(a, ahead, values, lengths)
 		}
 	case predNot:
 		if p.within {
 			ahead[p.path] = true
 		}
 		for _, a := range p.args {
-			markPredAhead(a, ahead, values)
+			markPredAhead(a, ahead, values, lengths)
 		}
-	case predStrEq, predNum, predNumIn, predBool:
+	case predStrEq:
+		ahead[p.path] = true
+		if len(p.lit.Bytes) == 0 {
+			lengths[p.path] = true
+		} else {
+			values[p.path] = true
+		}
+	case predNum, predNumIn, predBool:
 		ahead[p.path] = true
 		values[p.path] = true
 	case predStr:
 		ahead[p.path] = true
-		if p.op != OpMatch || !p.exact {
+		if p.op == OpNe && p.lit.Kind == vec.KindString && len(p.lit.Bytes) == 0 {
+			lengths[p.path] = true
+		} else if p.op != OpMatch || !p.exact {
 			values[p.path] = true
 		}
 	case predHas:
@@ -490,10 +513,10 @@ func markPredAhead(p *pred, ahead, values []bool) {
 			ahead[m] = true
 		}
 	case predInts:
-		markExprAhead(p.left, ahead, values)
-		markExprAhead(p.right, ahead, values)
+		markExprAhead(p.left, ahead, values, lengths)
+		markExprAhead(p.right, ahead, values, lengths)
 	case predExpr:
-		markExprAhead(p.left, ahead, values)
+		markExprAhead(p.left, ahead, values, lengths)
 	}
 }
 
@@ -571,6 +594,19 @@ func (q *query) wordPath(name string) int {
 	return i
 }
 
+// lengthPath returns the number of the path name, of which the plan reads
+// string byte lengths without requiring full string text.
+func (q *query) lengthPath(name string) int {
+	i := q.pathAt(name)
+	q.lengths[i] = true
+
+	return i
+}
+
+func (q *query) wantsLengths(i int) bool {
+	return i < len(q.lengths) && q.lengths[i]
+}
+
 // pathAt returns the number of the path name among the paths of the plan.
 func (q *query) pathAt(name string) int {
 	if i, ok := q.pathIdx[name]; ok {
@@ -578,7 +614,7 @@ func (q *query) pathAt(name string) int {
 	}
 	i := len(q.paths)
 	q.paths = append(q.paths, name)
-	q.values, q.words = append(q.values, false), append(q.words, false)
+	q.values, q.words, q.lengths = append(q.values, false), append(q.words, false), append(q.lengths, false)
 	q.pathIdx[name] = i
 
 	return i
@@ -927,6 +963,27 @@ func (q *query) presenceColumnExpr(e *Expr, depth int) (*sexpr, error) {
 	return s, nil
 }
 
+func (q *query) lengthColumnExpr(e *Expr, depth int) (*sexpr, error) {
+	if e.Kind > vec.KindVariant {
+		return nil, unsupported("column %q of unknown kind", e.Path)
+	}
+	if (e.Kind == KindAny || e.Kind == vec.KindVariant) && q.hasObject(e.Path) {
+		return nil, unsupported("column %q holds an object", e.Path)
+	}
+	var p int
+	if e.Kind == KindAny || e.Kind == vec.KindString {
+		p = q.lengthPath(e.Path)
+	} else {
+		p = q.path(e.Path)
+	}
+	s := &sexpr{op: OpColumn, path: p, kind: e.Kind, kinds: kindBit(e.Kind), ints: e.Kind == vec.KindInt, depth: depth}
+	if e.Kind == KindAny {
+		s.kinds = allKinds
+	}
+
+	return s, nil
+}
+
 // objectPresenceFunc reports whether the named IR function gives the same
 // result for every object, so member presence suffices without reconstructing
 // the object's fields.
@@ -1088,10 +1145,16 @@ func (q *query) scanExpr(e *Expr, depth int, readsObject bool) (*sexpr, error) {
 			if e.Op == OpIsMissing && (arg.kind == KindAny || arg.kind == vec.KindVariant) {
 				arg.members = q.objectMembers(a.Path)
 			}
+		} else if e.Op == OpByteLength && a != nil && a.Op == OpColumn {
+			q.deeper(depth + 1 + i)
+			arg, err = q.lengthColumnExpr(a, depth+1+i)
+			if err != nil {
+				return nil, err
+			}
 		} else {
 			childReadsObject := false
 			switch e.Op {
-			case OpIsNull, OpIsMissing, OpLength:
+			case OpIsNull, OpIsMissing, OpLength, OpByteLength:
 				childReadsObject = true
 			case OpIf:
 				childReadsObject = i > 0 && readsObject
@@ -1109,7 +1172,7 @@ func (q *query) scanExpr(e *Expr, depth int, readsObject bool) (*sexpr, error) {
 		s.args = append(s.args, arg)
 	}
 	s.kinds = resultKinds(e.Op, s.args)
-	if e.Op == OpLength {
+	if e.Op == OpLength || e.Op == OpByteLength {
 		a := s.args[0]
 		s.ints = a.op == OpColumn || a.op == OpLiteral || a.ints
 	}
@@ -1652,7 +1715,13 @@ func (q *query) comparison(op Op, a, b *Expr, depth int) (*pred, error) {
 	case vec.KindString:
 		var p *pred
 		if a.Kind == vec.KindString || any {
-			p = &pred{kind: predStr, op: op, path: q.path(a.Path), lit: b.Value, cost: 4}
+			var path int
+			if (op == OpEq || op == OpNe) && len(b.Value.Bytes) == 0 {
+				path = q.lengthPath(a.Path)
+			} else {
+				path = q.path(a.Path)
+			}
+			p = &pred{kind: predStr, op: op, path: path, lit: b.Value, cost: 4}
 			if op == OpEq {
 				p.kind, p.cost = predStrEq, 1
 			}

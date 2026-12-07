@@ -109,6 +109,9 @@ const (
 	// OpLength returns the number of Unicode code points in the text form of
 	// its argument, and gives no value where the argument is null or missing.
 	OpLength
+	// OpByteLength returns the number of UTF-8 bytes in the text form of its
+	// argument, and gives no value where the argument is null or missing.
+	OpByteLength
 	// OpJSONExtract extracts one or more constant JSON or spath paths from a
 	// JSON string or binary variant operand.
 	OpJSONExtract
@@ -416,6 +419,9 @@ func Extract(x *Expr, spec *RegexSpec, group int, emptyOnMiss bool) *Expr {
 
 // Length returns the number of Unicode code points in the text form of x.
 func Length(x *Expr) *Expr { return call(OpLength, x) }
+
+// ByteLength returns the number of UTF-8 bytes in the text form of x.
+func ByteLength(x *Expr) *Expr { return call(OpByteLength, x) }
 
 // JSONExtract extracts the paths compiled in spec from x.
 func JSONExtract(x *Expr, spec *JSONSpec) *Expr {

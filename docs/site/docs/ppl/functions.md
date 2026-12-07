@@ -25,9 +25,11 @@ Every PPL scalar function name. A name maps onto an IR registry function, is low
 | `atan` | math | full | Arc tangent of x, or with two arguments of y/x using the signs of both to pick the quadrant. |
 | `atan2` | math | full | Arc tangent of y/x using the signs of both to pick the quadrant. |
 | `avg` | math | full | Arithmetic mean of the arguments. |
+| `byte_length` | string | full | Number of UTF-8 bytes in s. |
 | `cbrt` | math | full | Cube root. |
 | `ceil` | math | full | Smallest integer not less than x. |
 | `ceiling` | math | full | Smallest integer not less than x. |
+| `char_length` | string | full | Number of characters (Unicode code points) in s. |
 | `cidrmatch` | ip | full | TRUE when the IPv4 or IPv6 address ip is inside the CIDR block cidr; NULL when either does not parse. |
 | `coalesce` | condition | full | The first argument that is not NULL, or NULL. |
 | `concat` | string | full | Concatenation of the arguments' string forms; NULL when any argument is NULL. |
@@ -134,6 +136,7 @@ Every PPL scalar function name. A name maps onto an IR registry function, is low
 | `mvzip` | collection | full | Pairwise string concatenation of a and b joined by sep (default comma), as long as the shorter. |
 | `now` | datetime | full | The query's reference time. |
 | `nullif` |  | full | lowered to CASE |
+| `octet_length` | string | full | Number of UTF-8 bytes in s. |
 | `period_add` | datetime | full | Period YYMM or YYYYMM plus n months, as YYYYMM. |
 | `period_diff` | datetime | full | Months from period b to period a. |
 | `pi` | math | full | The constant pi. |

@@ -138,6 +138,7 @@ func registerString() {
 	MustFunc("concat").Nulls = NullStrict
 	aware(variadic(scalar(c, "concat_ws", 2, []Param{p("sep", String), p("s", Any)}, Returns(String), "Concatenation of the non-NULL arguments separated by sep.")))
 	scalar(c, "length", 1, s, Returns(Int), "Number of characters (Unicode code points) in s.")
+	scalar(c, "octet_length", 1, s, Returns(Int), "Number of UTF-8 bytes in s.")
 	scalar(c, "lower", 1, s, Returns(String), "s in lower case.")
 	scalar(c, "upper", 1, s, Returns(String), "s in upper case.")
 	scalar(c, "trim", 1, s, Returns(String), "s without leading and trailing white space.")

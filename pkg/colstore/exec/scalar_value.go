@@ -269,6 +269,12 @@ func scalarValue(op Op, pat *tokenfilter.Pattern, args []Value, buf []byte) (Val
 		}
 
 		return Value{}, buf
+	case OpByteLength:
+		if l, ok := byteLengthValue(a); ok {
+			return Value{Kind: vec.KindInt, Int: l}, buf
+		}
+
+		return Value{}, buf
 	}
 	// The rest are functions of strings.
 	if a.Kind != vec.KindString {
