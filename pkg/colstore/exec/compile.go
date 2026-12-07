@@ -839,14 +839,21 @@ type pred struct {
 	// digits, which the numbers of a row match as well, and number is what
 	// it spells.
 	tokens     []uint64
+	prefixes   []uint64
 	tokenWords [][]byte
 	number     int64
 	numbered   bool
 	// word, when exact is set, is the one word that a string holds exactly
-	// when it matches, a whole word: lists of its rows answer it.
-	word  []byte
-	exact bool
-	args  []*pred
+	// when it matches, a whole word: lists of its rows answer it. prefix,
+	// when prefixed is set, is the folded single-token prefix that a string
+	// holds when it matches; prefixIK marks an all-ASCII prefix containing
+	// 'i' or 'k', which falls back to text if matched words are non-ASCII.
+	word     []byte
+	exact    bool
+	prefix   []byte
+	prefixed bool
+	prefixIK bool
+	args     []*pred
 	// onInt and onFloat say which numeric columns a predNum reads; lo, hi
 	// and ne state the comparison for integers, and none that no integer
 	// satisfies it.
@@ -1088,15 +1095,21 @@ func (q *query) pred(e *Expr, depth int) (*pred, error) {
 		}
 
 		p := &pred{kind: predStr, op: OpMatch, pat: e.Pattern, tokens: e.Pattern.Tokens(nil),
-			tokenWords: e.Pattern.AppendTokenWords(nil), cost: 16}
+			prefixes: e.Pattern.PrefixHashes(nil), tokenWords: e.Pattern.AppendTokenWords(nil), cost: 16}
 		if len(p.tokens) != 0 {
 			p.probe = q.newProbe()
 			p.word, p.exact = e.Pattern.AppendWord(nil)
+		} else if pre, ok := e.Pattern.AppendPrefix(nil); ok {
+			p.prefix, p.prefixed, p.prefixIK = pre, true, e.Pattern.PrefixHasIK()
+			p.probe = q.newProbe()
+		} else if len(p.prefixes) != 0 {
+			p.probe = q.newProbe()
 		}
-		// A whole word is looked up in the lists; another match with
-		// tokens, as a phrase, narrows the values to test by their lists.
+		// A whole word or single-token prefix is looked up in the lists;
+		// another match with tokens, as a phrase, narrows the values to test
+		// by their lists.
 		switch {
-		case p.exact:
+		case p.exact, p.prefixed:
 			p.path = q.wordPath(col.Path)
 		case len(p.tokens) != 0:
 			p.path = q.path(col.Path)
@@ -1179,10 +1192,15 @@ func (q *query) pred(e *Expr, depth int) (*pred, error) {
 		return &pred{kind: predConst, lit: e.Value}, nil
 	case OpMatchAny:
 		p := &pred{kind: predAny, pat: e.Pattern, tokens: e.Pattern.Tokens(nil),
-			tokenWords: e.Pattern.AppendTokenWords(nil), cost: 64}
+			prefixes: e.Pattern.PrefixHashes(nil), tokenWords: e.Pattern.AppendTokenWords(nil), cost: 64}
 		p.number, p.numbered = e.Pattern.Number()
 		p.word, p.exact = e.Pattern.AppendWord(nil)
-		if len(p.tokens) != 0 && !p.numbered {
+		if !p.exact {
+			if pre, ok := e.Pattern.AppendPrefix(nil); ok {
+				p.prefix, p.prefixed, p.prefixIK = pre, true, e.Pattern.PrefixHasIK()
+			}
+		}
+		if len(p.tokens) != 0 || len(p.prefixes) != 0 || p.numbered {
 			p.probe = q.newProbe()
 		}
 
@@ -1499,15 +1517,20 @@ func conjunctTokens(c *Expr, dst []colstore.ColumnTokens) []colstore.ColumnToken
 	var set colstore.ColumnTokens
 	switch c.Op {
 	case OpMatchAny:
-		// A word of digits is also a number of a row, which no token
-		// filter knows of.
-		if _, number := c.Pattern.Number(); !number {
+		if n, number := c.Pattern.Number(); number {
 			set.Hashes = c.Pattern.Tokens(nil)
+			set.Numbered, set.Number = true, n
+		} else {
+			set.Hashes = c.Pattern.Tokens(nil)
+			set.Prefixes = c.Pattern.PrefixHashes(nil)
 		}
 	case OpMatch:
 		if len(c.Args) == 1 && c.Args[0] != nil && c.Args[0].Op == OpColumn &&
 			(c.Args[0].Kind == vec.KindString || c.Args[0].Kind == KindAny) {
-			set.Path, set.Hashes, set.Match = c.Args[0].Path, c.Pattern.Tokens(nil), c.Pattern.Match
+			set.Path = c.Args[0].Path
+			set.Hashes = c.Pattern.Tokens(nil)
+			set.Prefixes = c.Pattern.PrefixHashes(nil)
+			set.Match = c.Pattern.Match
 		}
 	case OpEq:
 		col, lit, op, ok := columnLiteral(c)
@@ -1515,7 +1538,7 @@ func conjunctTokens(c *Expr, dst []colstore.ColumnTokens) []colstore.ColumnToken
 			set.Path, set.Hashes, set.Value = col.Path, tokenfilter.AppendHashesLongestFirst(nil, lit.Bytes), lit.Bytes
 		}
 	}
-	if len(set.Hashes) == 0 && set.Match == nil {
+	if len(set.Hashes) == 0 && len(set.Prefixes) == 0 && !set.Numbered && set.Match == nil {
 		return dst
 	}
 
@@ -1535,8 +1558,8 @@ const maxTestLeaves = 256
 // arguments that have a test, an Or needs one of its arguments and has no
 // test when one of them has none, an AtLeast needs its number of them less
 // those that have no test, and a leaf is what conjunctTokens finds.
-// Anything else, negations, regular expressions without a literal,
-// prefixes and numbers among them, passes every block.
+// Anything else, negations, short prefixes, leading wildcards and
+// regular expressions without a literal among them, passes every block.
 func tokenTest(e *Expr) (colstore.TokenTest, bool) {
 	if e == nil {
 		return colstore.TokenTest{}, false
@@ -1603,7 +1626,7 @@ func tokenTest(e *Expr) (colstore.TokenTest, bool) {
 		return t, true
 	}
 	sets := conjunctTokens(e, nil)
-	if len(sets) == 0 || len(sets[0].Hashes) == 0 {
+	if len(sets) == 0 || (len(sets[0].Hashes) == 0 && len(sets[0].Prefixes) == 0 && !sets[0].Numbered) {
 		return colstore.TokenTest{}, false
 	}
 

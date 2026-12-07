@@ -8,9 +8,75 @@ import (
 )
 
 // A block's large text columns list the rows of their frequent words (see
-// part.WordIndex). A whole word that a column lists is answered from its
-// list, which reads no text, and a count of its rows from the directory,
+// part.WordIndex). A whole word that a column lists, or a prefix settled by a
+// complete directory or its unlisted-word summary, is answered from its lists,
+// which reads no text, and a count of a single word's rows from the directory,
 // which reads no list.
+
+// maxUnionLists is the word-range size up to which prefix searches always
+// union WordIndex lists before falling back on a list-vs-text cost check.
+const maxUnionLists = 64
+
+func prefixUseLists(x *part.WordIndex, ref *part.ColumnRef, lo, hi int) bool {
+	if hi-lo <= maxUnionLists {
+		return true
+	}
+	textBytes := ref.DataSize()
+
+	return textBytes > 0 && x.ListBytes(lo, hi)*4 < textBytes
+}
+
+// listedPrefix returns the WordIndex and matching word range [lo, hi) for p
+// when the open block's directory can settle p's prefix without reading text.
+// Results are cached per probe for the open block.
+func (w *worker) listedPrefix(p *pred) (*part.WordIndex, *part.ColumnRef, int, int, bool, error) {
+	if !p.prefixed || p.kind != predStr || w.shared != nil || w.x.scanText {
+		return nil, nil, 0, 0, false, nil
+	}
+	e := &w.prefixAt[p.probe]
+	if e.state == prefixFallback {
+		return nil, nil, 0, 0, false, nil
+	}
+	ref := w.ref(p.path, vec.KindString)
+	if ref == nil {
+		e.state = prefixFallback
+
+		return nil, nil, 0, 0, false, nil
+	}
+	x, err := w.b.Words(ref)
+	if err != nil || x == nil {
+		e.state = prefixFallback
+
+		return nil, nil, 0, 0, false, err
+	}
+	switch e.state {
+	case prefixEmpty:
+		return x, ref, 0, 0, true, nil
+	case prefixRange:
+		return x, ref, int(e.lo), int(e.hi), true, nil
+	}
+	if !x.CanSettlePrefix(p.prefix) {
+		e.state = prefixFallback
+
+		return nil, nil, 0, 0, false, nil
+	}
+	lo, hi := x.FindPrefix(p.prefix)
+	if lo == hi {
+		e.state = prefixEmpty
+		w.wordsByList++
+
+		return x, ref, 0, 0, true, nil
+	}
+	if (p.prefixIK && x.HasNonASCIIWord(lo, hi)) || !prefixUseLists(x, ref, lo, hi) {
+		e.state = prefixFallback
+
+		return nil, nil, 0, 0, false, nil
+	}
+	e.state, e.lo, e.hi = prefixRange, int32(lo), int32(hi)
+	w.wordsByList++
+
+	return x, ref, lo, hi, true, nil
+}
 
 // listedWord returns the index of the words of the column that p, a match
 // of one column, searches in the open block, and the number of p's word in
@@ -47,28 +113,93 @@ func (w *worker) listedWord(p *pred) (*part.WordIndex, int, bool, error) {
 	return x, i, true, nil
 }
 
-// isListed reports whether the open block lists the word of p.
+// isListed reports whether the open block's WordIndex settles p.
 func (w *worker) isListed(p *pred) (bool, error) {
+	if p.prefixed {
+		_, _, _, _, ok, err := w.listedPrefix(p)
+
+		return ok, err
+	}
 	_, _, ok, err := w.listedWord(p)
 
 	return ok, err
 }
 
-// listedAll reports whether p is a whole word that every row of the open
-// block holds, by the directory of its index of words; an error it meets
-// goes to w.fault.
-func (w *worker) listedAll(p *pred) bool {
-	x, i, ok, err := w.listedWord(p)
-	if err != nil {
-		w.fault = err
+// listedDecide settles p from its column's WordIndex directory alone: all for
+// a single word held by every row, none for a settled prefix with no matching
+// listed word, and some otherwise. Any error goes to w.fault.
+func (w *worker) listedDecide(p *pred) verdict {
+	if p.exact {
+		x, i, ok, err := w.listedWord(p)
+		if err != nil {
+			w.fault = err
+		}
+		if ok && x.Rows(i) == w.rows {
+			return all
+		}
+
+		return some
+	}
+	if p.prefixed {
+		x, _, lo, hi, ok, err := w.listedPrefix(p)
+		if err != nil {
+			w.fault = err
+		}
+		if !ok {
+			return some
+		}
+		if lo == hi {
+			return none
+		}
+		if hi-lo == 1 && x.Rows(lo) == w.rows {
+			return all
+		}
 	}
 
-	return ok && x.Rows(i) == w.rows
+	return some
 }
 
-// evalListed selects the rows that hold p, a whole word that the open block
-// lists, from its list; it reports false for another node.
+// evalListed selects the rows that hold p, a whole word or settled prefix that
+// the open block's WordIndex answers, from its lists; it reports false for
+// another node.
 func (w *worker) evalListed(p *pred, depth int) (verdict, bool, error) {
+	if p.prefixed {
+		x, _, lo, hi, ok, err := w.listedPrefix(p)
+		if !ok || err != nil {
+			return none, false, err
+		}
+		if lo == hi {
+			return none, true, nil
+		}
+		w.decoded = true
+		if hi-lo == 1 && x.Rows(lo) == w.rows {
+			return all, true, nil
+		}
+		if !x.Entries() {
+			s := &w.sels[depth]
+			if s.list, err = x.AppendRange(lo, hi, s.list[:0]); err != nil {
+				return none, true, err
+			}
+			if len(s.list) == 0 {
+				return none, true, nil
+			}
+			if len(s.list) == w.rows {
+				return all, true, nil
+			}
+			s.listed = true
+
+			return some, true, nil
+		}
+		c, err := w.entryCodes(p.path)
+		if err != nil {
+			return none, true, err
+		}
+		if w.idx, err = x.AppendRange(lo, hi, w.idx[:0]); err != nil {
+			return none, true, err
+		}
+
+		return w.entryRows(c, x.Universe(), w.idx, depth), true, nil
+	}
 	x, i, ok, err := w.listedWord(p)
 	if !ok || err != nil {
 		return none, false, err
@@ -135,6 +266,14 @@ func (w *worker) directoryCount(p *pred) (int, bool, error) {
 		}
 		p = word
 	}
+	if p.prefixed {
+		x, _, lo, hi, ok, err := w.listedPrefix(p)
+		if !ok || err != nil || hi-lo != 1 {
+			return 0, false, err
+		}
+
+		return x.Rows(lo), true, nil
+	}
 	x, i, ok, err := w.listedWord(p)
 	if !ok || err != nil {
 		return 0, false, err
@@ -147,7 +286,7 @@ func (w *worker) directoryCount(p *pred) (int, bool, error) {
 // path of p in the open block, nil when it has none or the lists may not
 // answer for it.
 func (w *worker) columnWords(p *pred) (*part.WordIndex, *part.ColumnRef, error) {
-	if p.kind != predStr || p.op != OpMatch || len(p.tokens) == 0 || w.shared != nil || w.x.scanText {
+	if p.kind != predStr || p.op != OpMatch || (len(p.tokens) == 0 && !p.prefixed) || w.shared != nil || w.x.scanText {
 		return nil, nil, nil
 	}
 	ref := w.ref(p.path, vec.KindString)
@@ -314,6 +453,18 @@ func (w *worker) narrowRows(p *pred, x *part.WordIndex, rows []uint32) ([]uint32
 			return intersectLists(rows, w.other), true, err
 		}
 	}
+	if p.prefixed {
+		if _, _, lo, hi, ok, err := w.listedPrefix(p); err != nil {
+			return rows, false, err
+		} else if ok {
+			if lo == hi {
+				return rows[:0], true, nil
+			}
+			w.other, err = x.AppendRange(lo, hi, w.other[:0])
+
+			return intersectLists(rows, w.other), true, err
+		}
+	}
 	for _, word := range p.tokenWords {
 		i, ok := x.Find(word)
 		if !ok {
@@ -352,34 +503,54 @@ func intersectLists(a, b []uint32) []uint32 {
 
 // anyListed marks in m the rows of the open block whose value in the column
 // of ref holds p, searched in every column, when the column's index of words
-// settles it or narrows a non-exact pattern with token words to a sparse set
-// of candidates; it reports whether it handled the column, whether any row
-// matched, and whether every row did.
+// settles an exact word or single-token prefix or narrows a non-exact pattern
+// with token words to a sparse set of candidates; it reports whether it
+// handled the column, whether any row matched, and whether every row did.
 func (w *worker) anyListed(p *pred, ref *part.ColumnRef, inside bool, m []uint8, depth int) (handled, found, every bool, err error) {
-	if w.x.scanText || (!p.exact && (inside || len(p.tokenWords) == 0)) {
+	if w.x.scanText || (!p.exact && !p.prefixed && (inside || len(p.tokenWords) == 0)) {
 		return false, false, false, nil
 	}
 	x, err := w.b.Words(ref)
 	if x == nil || err != nil {
 		return false, false, false, err
 	}
-	if p.exact {
-		i, ok := x.Find(p.word)
-		if !ok {
-			return false, false, false, nil
+	if p.exact || p.prefixed {
+		var lo, hi int
+		if p.exact {
+			i, ok := x.Find(p.word)
+			if !ok {
+				return false, false, false, nil
+			}
+			lo, hi = i, i+1
+		} else {
+			if !x.CanSettlePrefix(p.prefix) {
+				return false, false, false, nil
+			}
+			lo, hi = x.FindPrefix(p.prefix)
+			if lo == hi {
+				w.wordsByList++
+
+				return true, false, false, nil
+			}
+			if (p.prefixIK && x.HasNonASCIIWord(lo, hi)) || !prefixUseLists(x, ref, lo, hi) {
+				return false, false, false, nil
+			}
 		}
 		w.wordsByList++
 		w.decoded = true
-		if x.Rows(i) == w.rows {
+		if hi-lo == 1 && x.Rows(lo) == w.rows {
 			return true, true, true, nil
 		}
-		if w.idx2, err = x.AppendList(i, w.idx2[:0]); err != nil {
+		if w.idx2, err = x.AppendRange(lo, hi, w.idx2[:0]); err != nil {
 			return true, false, false, err
 		}
 		if len(w.idx2) == 0 {
 			return true, false, false, nil
 		}
 		if !x.Entries() {
+			if len(w.idx2) == w.rows {
+				return true, true, true, nil
+			}
 			for _, r := range w.idx2 {
 				m[r] = 0xFF
 			}

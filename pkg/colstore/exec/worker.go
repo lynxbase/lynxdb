@@ -26,6 +26,20 @@ type selection struct {
 	list   []uint32
 }
 
+// prefixEntry caches the open block's WordIndex prefix lookup for one probe.
+type prefixEntry struct {
+	state uint8
+	lo    int32
+	hi    int32
+}
+
+const (
+	prefixUnknown uint8 = iota
+	prefixFallback
+	prefixEmpty
+	prefixRange
+)
+
 // scratch is the memory a worker keeps between queries.
 type scratch struct {
 	pathID []uint32
@@ -34,8 +48,10 @@ type scratch struct {
 	// filters said of its tokens: probeNot when not asked yet. wordAt holds
 	// what the index of words of the open block said of the probe's word:
 	// 0 when not asked yet, -1 when it lists none, its number plus 1 else.
-	probed []uint8
-	wordAt []int32
+	// prefixAt caches the WordIndex prefix range for a prefixed probe.
+	probed   []uint8
+	wordAt   []int32
+	prefixAt []prefixEntry
 	// entryCols holds, per path, the codes of the dictionary of the open
 	// block's string column there, read without its entries when
 	// entryColsOK marks them.
@@ -196,6 +212,7 @@ func newWorker(x *execution) *worker {
 	s.pathOK = fit(s.pathOK, len(q.paths))
 	s.probed = fit(s.probed, q.probes+1)
 	s.wordAt = fit(s.wordAt, q.probes+1)
+	s.prefixAt = fit(s.prefixAt, q.probes+1)
 	s.anyMay, s.anyMayOK = fit(s.anyMay, q.probes+1), fit(s.anyMayOK, q.probes+1)
 	clear(s.anyMayOK)
 	for i := range s.anyMay {
@@ -388,6 +405,7 @@ func (w *worker) open(p *part.Part, b *part.Block) {
 	w.selGen = w.nextSelGen
 	clear(w.probed)
 	clear(w.wordAt)
+	clear(w.prefixAt)
 	clear(w.anyMayOK)
 	clear(w.entryColsOK)
 	clear(w.state)
@@ -656,8 +674,8 @@ func (q *query) use(i int, scanText bool) (part.Use, bool) {
 
 // countsWords reports whether a count of rows of q may take its number from
 // the directory of an index of words: whether it counts the rows of one
-// whole word, alone or with conditions that may hold for every row of a
-// block.
+// whole word or single-token prefix, alone or with conditions that may hold
+// for every row of a block.
 func countsWords(q *query) bool {
 	if q.agg == nil || !q.agg.rowsOnly || len(q.agg.keys) != 0 || q.filter == nil {
 		return false
@@ -667,7 +685,7 @@ func countsWords(q *query) bool {
 		p = nil
 		for _, a := range q.filter.args {
 			switch {
-			case a.kind == predStr && a.exact:
+			case a.kind == predStr && (a.exact || a.prefixed):
 				if p != nil {
 					return false
 				}
@@ -678,12 +696,12 @@ func countsWords(q *query) bool {
 		}
 	}
 
-	return p != nil && p.kind == predStr && p.exact
+	return p != nil && p.kind == predStr && (p.exact || p.prefixed)
 }
 
-// looksUpWords reports whether p or a node under it looks up a whole word.
+// looksUpWords reports whether p or a node under it looks up a word or prefix.
 func looksUpWords(p *pred) bool {
-	if p.kind == predStr && p.exact {
+	if p.kind == predStr && (p.exact || p.prefixed) {
 		return true
 	}
 	for _, a := range p.args {

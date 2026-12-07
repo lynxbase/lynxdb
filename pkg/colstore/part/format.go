@@ -38,11 +38,12 @@ import (
 // written in.
 const (
 	fileMagic     = 0x5450584c // "LXPT"
-	formatVersion = 33
-	plainVersion  = 32
-	// prevFormatVersion and prevPlainVersion are the versions before sparse
-	// columns recorded independent presence checksums in their directory
-	// statistics; Open still reads both with full chunk verification.
+	formatVersion = 35
+	plainVersion  = 34
+	// prevPlainVersion and prevFormatVersion are the oldest format versions
+	// Open still reads (30 to 35). Versions 30 and 31 lack independent
+	// presence checksums; versions 32 and 33 lack prefix filter hashes and
+	// numeric pruning data.
 	prevFormatVersion = 31
 	prevPlainVersion  = 30
 
@@ -53,9 +54,10 @@ const (
 	// offset among the directories, its length and its checksum; column
 	// chunks and filter pages carry their own checksums.
 	indexEntrySize = 52
-	// path id or noPath for the columns without a filter of their own,
-	// kind, the power of two of its cells, two zero bytes, filter blocks
-	// per stripe, those of the group's earlier filters.
+	// path id or noPath for shared string (kind 0) and block numeric
+	// (kind KindInt) filters, kind, the power of two of its cells, filter
+	// flags (filterPrefix4), a zero byte, filter blocks per stripe, those of
+	// the group's earlier filters.
 	filterEntrySize = 16
 	// offset and length of the group's stripes, and their number.
 	groupEntrySize = 20
@@ -140,6 +142,13 @@ const (
 	// flagNoNaN marks a float column whose stored values contain no NaN, so
 	// [MinFloat, MaxFloat] bounds every value in the column.
 	flagNoNaN = 64
+)
+
+// Filter entry flags stored in byte 6 of each filterEntry.
+const (
+	// filterPrefix4 marks a string/shared filter that holds MinPrefixLen-byte
+	// prefix hashes alongside whole-token hashes.
+	filterPrefix4 uint8 = 1 << 0
 )
 
 // maxCounted is the most entries of a dictionary whose rows are counted.

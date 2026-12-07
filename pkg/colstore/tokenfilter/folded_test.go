@@ -109,6 +109,59 @@ func TestPatternsGiveTheirFoldedWords(t *testing.T) {
 	}
 }
 
+func TestPatternsGiveTheirFoldedPrefixes(t *testing.T) {
+	globDead, err := Glob("dead*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	globWild, err := Glob("dead*lock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	globLead, err := Glob("*dead")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []struct {
+		p      Pattern
+		prefix string
+		ik     bool
+	}{
+		{Prefix("erro").IgnoreCase(), "erro", false},
+		{Prefix("ERROR").IgnoreCase(), "error", false},
+		{globDead, "dead", false},
+		{PhrasePrefix("charg", 0), "charg", false},
+		{Prefix("café").IgnoreCase(), "café", false},
+		{Prefix("ist").IgnoreCase(), "ist", true},
+		{Prefix("kel").IgnoreCase(), "kel", true},
+		{Prefix("İst").IgnoreCase(), "ist", true},
+		{Prefix("Kel").IgnoreCase(), "kel", true},
+		{Prefix("istü").IgnoreCase(), "istü", false},
+		{Prefix("İstü").IgnoreCase(), "istü", false},
+	}
+	for _, c := range want {
+		got, ok := c.p.AppendPrefix(nil)
+		if !ok || string(got) != c.prefix || c.p.PrefixHasIK() != c.ik {
+			t.Errorf("prefix(%q): got %q ok=%v ik=%v, want %q ok=true ik=%v", c.prefix, got, ok, c.p.PrefixHasIK(), c.prefix, c.ik)
+		}
+	}
+	for _, p := range []Pattern{
+		Word("error").IgnoreCase(),
+		Substring("erro").IgnoreCase(),
+		Prefix("erro"),
+		Prefix("alpha err").IgnoreCase(),
+		PhrasePrefix("alpha err", 0),
+		globWild,
+		globLead,
+		Prefix("").IgnoreCase(),
+		Prefix("a\xffb").IgnoreCase(),
+	} {
+		if got, ok := p.AppendPrefix(nil); ok {
+			t.Errorf("unexpected prefix %q for %+v", got, p)
+		}
+	}
+}
+
 // FoldsTo tells a token from another as their folded bytes do.
 func TestFoldsToComparesFoldedBytes(t *testing.T) {
 	r := rand.New(rand.NewSource(2))

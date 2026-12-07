@@ -169,7 +169,7 @@ const (
 // tokens of p, a text match on one column or on any. It asks them once per
 // block; an error it meets goes to w.fault.
 func (w *worker) filtersRuleOut(p *pred) bool {
-	if p.probe == 0 || w.shared != nil || w.x.scanText {
+	if p.probe == 0 || (len(p.tokens) == 0 && len(p.prefixes) == 0 && !p.numbered) || w.shared != nil || w.x.scanText {
 		return false
 	}
 	switch w.probed[p.probe] {
@@ -182,7 +182,7 @@ func (w *worker) filtersRuleOut(p *pred) bool {
 	if p.kind == predAny {
 		may, err = w.anyMayHold(p)
 	} else if w.pathOK[p.path] {
-		may, err = w.b.MayContainTokensIn(w.pathID[p.path], vec.KindString, p.tokens)
+		may, err = w.b.MayContainIn(w.pathID[p.path], vec.KindString, p.tokens, p.prefixes)
 	}
 	if err != nil {
 		w.fault, may = err, true
@@ -197,14 +197,14 @@ func (w *worker) filtersRuleOut(p *pred) bool {
 }
 
 // anyColumnsMayContain returns the bitmap of open-block columns whose token
-// filters admit every token of p, caching the result per (block, probe) so
-// decide and evalAny probe the block's token filters once.
+// filters admit every token and prefix of p, caching the result per (block,
+// probe) so decide and evalAny probe the block's token filters once.
 func (w *worker) anyColumnsMayContain(p *pred) (vec.Bitmap, error) {
 	if p.probe > 0 && w.anyMayOK[p.probe] {
 		return w.anyMay[p.probe], nil
 	}
 	var err error
-	w.anyMay[p.probe], err = w.b.ColumnsMayContain(w.anyMay[p.probe], p.tokens)
+	w.anyMay[p.probe], err = w.b.ColumnsMayContainWithPrefixes(w.anyMay[p.probe], p.tokens, p.prefixes)
 	if err != nil {
 		return nil, err
 	}
@@ -215,9 +215,17 @@ func (w *worker) anyColumnsMayContain(p *pred) (vec.Bitmap, error) {
 	return w.anyMay[p.probe], nil
 }
 
-// anyMayHold reports whether a string column of the open block that a
-// search of every column reads may hold every token of p.
+// anyMayHold reports whether a string or numeric column of the open block that
+// a search of every column reads may hold p.
 func (w *worker) anyMayHold(p *pred) (bool, error) {
+	if p.numbered {
+		if may, err := w.b.MayContainNumber(p.number); may || err != nil {
+			return true, err
+		}
+	}
+	if len(p.tokens) == 0 && len(p.prefixes) == 0 {
+		return false, nil
+	}
 	may, err := w.anyColumnsMayContain(p)
 	if err != nil {
 		return true, err
@@ -303,11 +311,8 @@ func (w *worker) decide(p *pred) verdict {
 			if w.filtersRuleOut(p) {
 				return none
 			}
-			if w.listedAll(p) {
-				return all
-			}
 
-			return some
+			return w.listedDecide(p)
 		case !p.test(ref.ConstBytes()):
 			return none
 		case ref.Count == w.rows:
@@ -575,7 +580,7 @@ func (w *worker) markEntryRows(c *vec.Column, entries int, matched []uint32, m [
 func (w *worker) evalAny(p *pred, depth int) (verdict, error) {
 	cols := w.b.Columns()
 	var anyMay vec.Bitmap
-	filtered := len(p.tokens) != 0 && !w.x.scanText
+	filtered := (len(p.tokens) != 0 || len(p.prefixes) != 0) && !w.x.scanText
 	if filtered {
 		var err error
 		if anyMay, err = w.anyColumnsMayContain(p); err != nil {
@@ -618,8 +623,8 @@ func (w *worker) evalAny(p *pred, depth int) (verdict, error) {
 		return none, nil
 	}
 	if len(cands) > 0 {
-		indexStrings := !w.x.scanText && (p.exact || len(p.tokenWords) > 0)
-		indexVariants := !w.x.scanText && p.exact
+		indexStrings := !w.x.scanText && (p.exact || p.prefixed || len(p.tokenWords) > 0)
+		indexVariants := !w.x.scanText && (p.exact || p.prefixed)
 		w.b.AheadSearch(cands, indexStrings, indexVariants)
 	}
 	m := w.mask(depth)
@@ -720,11 +725,20 @@ func (w *worker) evalAny(p *pred, depth int) (verdict, error) {
 		}
 	}
 	if p.numbered {
-		found, err := w.anyNumber(p.number, cols, m)
-		if err != nil {
-			return none, err
+		may := true
+		if !w.x.scanText {
+			var err error
+			if may, err = w.b.MayContainNumber(p.number); err != nil {
+				return none, err
+			}
 		}
-		hit = hit || found
+		if may {
+			found, err := w.anyNumber(p.number, cols, m)
+			if err != nil {
+				return none, err
+			}
+			hit = hit || found
+		}
 	}
 	if !hit {
 		return none, nil

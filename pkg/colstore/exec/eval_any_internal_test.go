@@ -55,27 +55,33 @@ func TestAnyColumnsMayContainCachesPerBlockAndProbe(t *testing.T) {
 		MatchAny(tokenfilter.Word("alpha").IgnoreCase()),
 		MatchAny(tokenfilter.Word("beta").IgnoreCase()),
 		MatchAny(tokenfilter.Word("42").IgnoreCase()),
+		MatchAny(tokenfilter.Prefix("ab").IgnoreCase()),
 	)
 	q, err := compile(snap, &Aggregate{Input: &Scan{Filter: filter}, Aggs: []Agg{{Name: "n", Func: Count}}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if q.filter.kind != predAnd || len(q.filter.args) != 3 {
+	if q.filter.kind != predAnd || len(q.filter.args) != 4 {
 		t.Fatalf("unexpected compiled filter: %+v", q.filter)
 	}
-	var pAlpha, pBeta, pNum *pred
+	var pAlpha, pBeta, pNum, pShort *pred
 	for _, a := range q.filter.args {
 		switch {
 		case a.numbered:
 			pNum = a
+		case a.prefixed:
+			pShort = a
 		case string(a.word) == "alpha":
 			pAlpha = a
 		case string(a.word) == "beta":
 			pBeta = a
 		}
 	}
-	if pAlpha == nil || pBeta == nil || pNum == nil || pAlpha.probe == 0 || pBeta.probe == 0 || pAlpha.probe == pBeta.probe || pNum.probe != 0 {
-		t.Fatalf("unexpected probe assignments: alpha=%+v beta=%+v num=%+v", pAlpha, pBeta, pNum)
+	if pAlpha == nil || pBeta == nil || pNum == nil || pShort == nil ||
+		pAlpha.probe == 0 || pBeta.probe == 0 || pNum.probe == 0 ||
+		pAlpha.probe == pBeta.probe || pAlpha.probe == pNum.probe || pBeta.probe == pNum.probe ||
+		pShort.probe != 0 {
+		t.Fatalf("unexpected probe assignments: alpha=%+v beta=%+v num=%+v short=%+v", pAlpha, pBeta, pNum, pShort)
 	}
 	if len(pAlpha.tokenWords) != 1 || string(pAlpha.tokenWords[0]) != "alpha" {
 		t.Fatalf("expected tokenWords populated on OpMatchAny, got %q", pAlpha.tokenWords)
@@ -105,11 +111,18 @@ func TestAnyColumnsMayContainCachesPerBlockAndProbe(t *testing.T) {
 		t.Fatalf("probe 0 must remain uncached")
 	}
 
-	// Numbered predicate uses slot 0 without clobbering cached probes or marking slot 0 valid.
+	// Numbered predicate caches under its own probe, while unprobed short
+	// prefix uses slot 0 without clobbering cached probes or marking slot 0 valid.
 	if _, err := wk.anyColumnsMayContain(pNum); err != nil {
 		t.Fatal(err)
 	}
-	if wk.anyMayOK[0] || !wk.anyMayOK[pAlpha.probe] || !wk.anyMayOK[pBeta.probe] {
+	if !wk.anyMayOK[pNum.probe] {
+		t.Fatalf("expected numbered probe cached: %v", wk.anyMayOK)
+	}
+	if _, err := wk.anyColumnsMayContain(pShort); err != nil {
+		t.Fatal(err)
+	}
+	if wk.anyMayOK[0] || !wk.anyMayOK[pAlpha.probe] || !wk.anyMayOK[pBeta.probe] || !wk.anyMayOK[pNum.probe] {
 		t.Fatalf("slot 0 polluted cache state: %v", wk.anyMayOK)
 	}
 

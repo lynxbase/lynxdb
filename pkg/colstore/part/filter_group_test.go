@@ -37,7 +37,7 @@ func filterSize(p *Part, i int) int {
 	return p.filterBlocks(g, f)
 }
 
-// tokensOf returns the distinct token hashes of the string values of docs.
+// tokensOf returns the distinct token and prefix hashes of the string values of docs.
 func tokensOf(t testing.TB, docs []string) []uint64 {
 	t.Helper()
 	var set tokenfilter.Set
@@ -48,7 +48,7 @@ func tokensOf(t testing.TB, docs []string) []uint64 {
 			t.Fatal(err)
 		}
 		for _, s := range stringsIn(v, nil) {
-			hashes = tokenfilter.AppendHashes(hashes[:0], []byte(s))
+			hashes = tokenfilter.AppendHashesWithPrefixes(hashes[:0], []byte(s))
 			set.Add(hashes)
 		}
 	}
@@ -101,7 +101,8 @@ func sameAnswers(t testing.TB, p *Part, r *rand.Rand) {
 	for i, own := range filters {
 		g, f, end := p.blockFilters(i)
 		got, ok := p.appendFilter(nil, g, f, make(vec.Bitmap, vec.BitmapWords(g.pages())))
-		if !ok || !bytes.Equal(got, own) || end != f+1 || binary.LittleEndian.Uint32(p.filters[f*filterEntrySize:]) != noPath {
+		hasOnlyShared := end == f+1 || (end == f+2 && binary.LittleEndian.Uint32(p.filters[(f+1)*filterEntrySize:]) == noPath && vec.Kind(p.filters[(f+1)*filterEntrySize+4]) == vec.KindInt)
+		if !ok || !bytes.Equal(got, own) || !hasOnlyShared || binary.LittleEndian.Uint32(p.filters[f*filterEntrySize:]) != noPath || vec.Kind(p.filters[f*filterEntrySize+4]) != 0 {
 			t.Fatalf("block %d: the pieces make another filter than the block's own (intact %v)", i, ok)
 		}
 		if err := p.OpenBlock(i, &b); err != nil {
@@ -612,7 +613,7 @@ func TestTokenLookupReadsOneStripeOfEveryGroup(t *testing.T) {
 	const blocks = 90
 	p := repeatedBlocks(t, batch, blocks, Options{})
 	runs := groupRuns(p)
-	if tokens != 80000 || len(runs) != 2 || runs[0][1] >= filterGroupBlocks-1 {
+	if tokens < 80000 || len(runs) < 2 || runs[0][1] >= filterGroupBlocks-1 {
 		t.Fatalf("%d tokens a block, groups %v: the first is to close for its size", tokens, runs)
 	}
 	r := rand.New(rand.NewSource(7))

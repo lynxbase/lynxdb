@@ -135,6 +135,25 @@ func (p Pattern) AppendWord(dst []byte) ([]byte, bool) {
 	return AppendFolded(dst, p.needle), true
 }
 
+// AppendPrefix appends to dst the folded bytes of the single token prefix that
+// a text holds when one of its tokens starts with it, ignoring case, and
+// reports whether p is such a prefix pattern.
+func (p Pattern) AppendPrefix(dst []byte) ([]byte, bool) {
+	if !p.onePrefix() {
+		return dst, false
+	}
+
+	return AppendFolded(dst, p.needle), true
+}
+
+// PrefixHasIK reports whether p is an all-ASCII case-insensitive prefix
+// containing 'i' or 'k'. In a WordIndex, non-ASCII words containing U+0130 (İ)
+// or U+212A (K) alongside another non-ASCII rune fold to 'i' or 'k' even
+// though an ASCII-only matcher does not fold them.
+func (p Pattern) PrefixHasIK() bool {
+	return p.foldMask != nil && bytes.ContainsAny(p.needle, "ik")
+}
+
 // AppendTokenWords appends to dst the folded bytes of each token whose hash
 // Tokens gives, in its order.
 func (p Pattern) AppendTokenWords(dst [][]byte) [][]byte {

@@ -524,3 +524,405 @@ func TestIndexesOfAnotherUniverseAreCorrupt(t *testing.T) {
 	}
 	t.Fatal("no indexed flat column")
 }
+
+func TestUnlistedSummary(t *testing.T) {
+	r := rand.New(rand.NewSource(11))
+	var s UnlistedSummary
+	words := []string{
+		"a", "ab", "abc", "abcd", "abcdef", "0", "0042", "café", "ошибка", "日本語",
+		strings.Repeat("x", 300),
+	}
+	for range 500 {
+		buf := make([]byte, 8)
+		r.Read(buf)
+		words = append(words, hex.EncodeToString(buf))
+	}
+	for _, w := range words {
+		s.Add([]byte(w))
+	}
+	var raw [unlistedSummarySize]byte
+	s.put(raw[:])
+	var rt UnlistedSummary
+	rt.readFrom(raw[:])
+	if rt != s {
+		t.Fatal("UnlistedSummary roundtrip mismatch")
+	}
+	// Every prefix of every added word must match (zero false negatives).
+	for _, w := range words {
+		for k := 1; k <= len(w); k++ {
+			if !rt.MayMatchPrefix([]byte(w[:k])) {
+				t.Fatalf("false negative for prefix %q of %q", w[:k], w)
+			}
+		}
+	}
+	// Hex-only unlisted summary must reject English letter prefixes with g-z.
+	var hexOnly UnlistedSummary
+	for range 10000 {
+		buf := make([]byte, 8)
+		r.Read(buf)
+		hexOnly.Add([]byte(hex.EncodeToString(buf)))
+	}
+	for _, miss := range []string{"charg", "conn", "error", "timeout", "lock", "zzz", "g", "z"} {
+		if hexOnly.MayMatchPrefix([]byte(miss)) {
+			t.Errorf("hex-only summary matched %q", miss)
+		}
+	}
+	var sat UnlistedSummary
+	sat.AddAll()
+	for _, p := range []string{"a", "charg", "日本語", strings.Repeat("z", 100)} {
+		if !sat.MayMatchPrefix([]byte(p)) {
+			t.Errorf("saturated summary rejected %q", p)
+		}
+	}
+}
+
+func TestWordIndexFindPrefixAndRange(t *testing.T) {
+	// 1. Complete index (small vocabulary of 40 words across 3 buckets -> complete=true).
+	const nRows = 4096
+	vocab := make([]string, 40)
+	for i := range vocab {
+		switch {
+		case i < 10:
+			vocab[i] = fmt.Sprintf("alpha%02d", i)
+		case i < 20:
+			vocab[i] = fmt.Sprintf("charge%02d", i-10)
+		case i < 30:
+			vocab[i] = fmt.Sprintf("conn%02d", i-20)
+		default:
+			vocab[i] = fmt.Sprintf("zebra%02d", i-30)
+		}
+	}
+	completeDocs := make([]string, nRows)
+	r := rand.New(rand.NewSource(17))
+	for i := range completeDocs {
+		w1 := vocab[r.Intn(len(vocab))]
+		w2 := vocab[r.Intn(len(vocab))]
+		w3 := vocab[r.Intn(len(vocab))]
+		w4 := vocab[r.Intn(len(vocab))]
+		completeDocs[i] = fmt.Sprintf(`{"text":"%s %s %s %s %s"}`, w1, w2, w3, w4, strings.Repeat("common ", 8))
+	}
+	lowThreshold := func(w *Writer) { w.pagedFrom, w.columnBytes = 4096, 1024 }
+	p := buildTuned(t, completeDocs, nRows, Options{Codec: CodecNone}, lowThreshold)
+	var b Block
+	var x WordIndex
+	if err := p.OpenBlock(0, &b); err != nil {
+		t.Fatal(err)
+	}
+	id, _ := p.PathID("text")
+	ref, ok := b.Column(id, vec.KindString)
+	if !ok {
+		t.Fatal("missing text column")
+	}
+	if ok, err := b.WordIndex(ref, &x); err != nil || !ok {
+		t.Fatalf("WordIndex: ok=%v err=%v", ok, err)
+	}
+	if !x.Complete() {
+		t.Fatalf("expected complete index, got complete=%v hasSummary=%v (words=%d)", x.Complete(), x.hasSummary, x.Words())
+	}
+	if !x.CanSettlePrefix([]byte("anything")) {
+		t.Fatal("complete index must settle any prefix")
+	}
+	// Verify FindPrefix and AppendRange against brute-force over all words.
+	allWords := make([]string, x.Words())
+	for i := range allWords {
+		allWords[i] = string(x.AppendWord(i, nil))
+	}
+	checkPrefix := func(t *testing.T, x *WordIndex, all []string, prefix string) {
+		t.Helper()
+		lo, hi := x.FindPrefix([]byte(prefix))
+		wantLo, wantHi := len(all), len(all)
+		for i, w := range all {
+			if strings.HasPrefix(w, prefix) {
+				if wantLo == len(all) {
+					wantLo = i
+				}
+				wantHi = i + 1
+			}
+		}
+		if wantLo == len(all) {
+			if lo != hi {
+				t.Fatalf("prefix %q: got [%d,%d), want empty", prefix, lo, hi)
+			}
+		} else if lo != wantLo || hi != wantHi {
+			t.Fatalf("prefix %q: got [%d,%d), want [%d,%d)", prefix, lo, hi, wantLo, wantHi)
+		}
+		got, err := x.AppendRange(lo, hi, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Compare against union of AppendList for each i in [lo, hi).
+		seen := map[uint32]struct{}{}
+		for i := lo; i < hi; i++ {
+			ids, err := x.AppendList(i, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, v := range ids {
+				seen[v] = struct{}{}
+			}
+		}
+		want := make([]uint32, 0, len(seen))
+		for v := range seen {
+			want = append(want, v)
+		}
+		slices.Sort(want)
+		if !slices.Equal(got, want) {
+			t.Fatalf("prefix %q: AppendRange len=%d, want len=%d", prefix, len(got), len(want))
+		}
+	}
+	for _, pre := range []string{
+		"", "a", "alpha", "alpha00", "alpha09", "alpha1", "b", "c", "charg", "charge", "charge05",
+		"comm", "conn", "conn0", "conn09", "d", "padd", "z", "zebra", "zebra09", "zz",
+		"a\xff", "\xff", strings.Repeat("a", maxWordBytes+1),
+	} {
+		checkPrefix(t, &x, allWords, pre)
+	}
+	// Check exact bucket boundaries.
+	for _, idx := range []int{0, 15, 16, 17, 31, 32, len(allWords) - 1} {
+		if idx < len(allWords) {
+			checkPrefix(t, &x, allWords, allWords[idx])
+		}
+	}
+
+	// 2. Grouped templated index + incomplete summary (high-cardinality hex/req tokens omitted).
+	gp := buildPart(t, templatedDocs(16384), 16384, Options{})
+	if err := gp.OpenBlock(0, &b); err != nil {
+		t.Fatal(err)
+	}
+	gid, _ := gp.PathID("line")
+	gref, ok := b.Column(gid, vec.KindString)
+	if !ok {
+		t.Fatal("missing line column")
+	}
+	if ok, err := b.WordIndex(gref, &x); err != nil || !ok || x.groups == 0 {
+		t.Fatalf("expected grouped WordIndex, ok=%v err=%v groups=%d", ok, err, x.groups)
+	}
+	if x.Complete() || !x.hasSummary {
+		t.Fatalf("expected incomplete grouped index with summary, complete=%v hasSummary=%v", x.Complete(), x.hasSummary)
+	}
+	gWords := make([]string, x.Words())
+	for i := range gWords {
+		gWords[i] = string(x.AppendWord(i, nil))
+	}
+	for _, pre := range []string{"a", "auth", "conn", "disc", "err", "fail", "p", "pass", "port", "ssh", "u", "zzzz"} {
+		checkPrefix(t, &x, gWords, pre)
+	}
+	// Omitted req tokens must NOT be ruled out by summary; absent prefix with 'z' MUST be ruled out.
+	if x.CanSettlePrefix([]byte("req")) {
+		t.Error("incomplete index falsely settled prefix of omitted req* tokens")
+	}
+	if !x.CanSettlePrefix([]byte("zzzz")) {
+		t.Error("summary failed to rule out absent prefix zzzz")
+	}
+
+	// 3. Overflow: hash-colliding words and >255-byte words are captured in summary.
+	const collideA, collideB = "collidea00a04aa0", "9j2fjxoz16zw9ruj"
+	longWord := "longprefix" + strings.Repeat("q", 260)
+	overDocs := make([]string, nRows)
+	for i := range overDocs {
+		extra := ""
+		switch i {
+		case 1:
+			extra = collideA
+		case 2:
+			extra = collideB
+		case 3:
+			extra = longWord
+		}
+		overDocs[i] = fmt.Sprintf(`{"text":"%s %s %s %s %s"}`,
+			vocab[r.Intn(10)], vocab[10+r.Intn(10)], vocab[20+r.Intn(10)], extra, strings.Repeat("pad ", 12))
+	}
+	op := buildTuned(t, overDocs, nRows, Options{Codec: CodecNone}, lowThreshold)
+	if err := op.OpenBlock(0, &b); err != nil {
+		t.Fatal(err)
+	}
+	oid, _ := op.PathID("text")
+	oref, _ := b.Column(oid, vec.KindString)
+	if ok, err := b.WordIndex(oref, &x); err != nil || !ok {
+		t.Fatalf("overflow WordIndex: ok=%v err=%v", ok, err)
+	}
+	if x.Complete() || !x.hasSummary {
+		t.Fatalf("overflow index must be incomplete with summary: complete=%v hasSummary=%v", x.Complete(), x.hasSummary)
+	}
+	for _, omitted := range []string{collideA[:6], collideB[:6], longWord[:8]} {
+		if x.CanSettlePrefix([]byte(omitted)) {
+			t.Errorf("overflow summary falsely ruled out %q", omitted)
+		}
+	}
+	if !x.CanSettlePrefix([]byte("zzz")) {
+		t.Error("overflow summary failed to rule out zzz")
+	}
+}
+
+func TestDamagedUnlistedSummaryAndLegacyIndex(t *testing.T) {
+	p := buildPart(t, templatedDocs(16384), 16384, Options{})
+	var b Block
+	if err := p.OpenBlock(0, &b); err != nil {
+		t.Fatal(err)
+	}
+	id, _ := p.PathID("line")
+	ref, _ := b.Column(id, vec.KindString)
+	if ref.index == 0 {
+		t.Fatal("expected indexed line column")
+	}
+
+	// Flipping a byte in the 80-byte summary fails the directory CRC.
+	corruptSummary := slices.Clone(p.data)
+	sumAt := b.start + int(ref.off+ref.length+ref.index) - indexTrailer - unlistedSummarySize/2
+	corruptSummary[sumAt] ^= 0x01
+	q, err := Open(corruptSummary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := q.OpenBlock(0, &b); err != nil {
+		t.Fatal(err)
+	}
+	badRef, _ := b.Column(id, vec.KindString)
+	if _, err := b.WordIndex(badRef, new(WordIndex)); err != ErrCorrupt {
+		t.Fatalf("damaged summary returned %v, want ErrCorrupt", err)
+	}
+
+	// Setting both flagIndexComplete and flagIndexSummary fails even with a valid CRC.
+	bothFlags := slices.Clone(p.data)
+	ixb := bothFlags[b.start+int(ref.off+ref.length) : b.start+int(ref.off+ref.length+ref.index)]
+	_, lists, _, _ := ref.indexShape(ixb)
+	tr := ixb[len(ixb)-indexTrailer:]
+	raw := binary.LittleEndian.Uint32(tr[16:])
+	binary.LittleEndian.PutUint32(tr[16:], raw|flagIndexComplete|flagIndexSummary)
+	binary.LittleEndian.PutUint32(tr[24:], crc32.Checksum(ixb[lists:len(ixb)-4], castagnoli))
+	q2, err := Open(bothFlags)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := q2.OpenBlock(0, &b); err != nil {
+		t.Fatal(err)
+	}
+	badRef2, _ := b.Column(id, vec.KindString)
+	if _, err := b.WordIndex(badRef2, new(WordIndex)); err != ErrCorrupt {
+		t.Fatalf("conflicting index flags returned %v, want ErrCorrupt", err)
+	}
+
+	// Legacy WordIndex (flags == 0, no summary) opens cleanly and refuses prefix settlement.
+	var x WordIndex
+	if err := p.OpenBlock(0, &b); err != nil {
+		t.Fatal(err)
+	}
+	// Build a complete index first, then clear flagIndexComplete and recompute CRC.
+	docs := make([]string, 4096)
+	r := rand.New(rand.NewSource(19))
+	words := []string{"alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta"}
+	for i := range docs {
+		docs[i] = fmt.Sprintf(`{"text":"%s %s %s %s %s"}`,
+			words[r.Intn(len(words))], words[r.Intn(len(words))], words[r.Intn(len(words))], words[r.Intn(len(words))],
+			strings.Repeat("payload ", 12))
+	}
+	cp := buildTuned(t, docs, 4096, Options{Codec: CodecNone}, func(w *Writer) { w.pagedFrom, w.columnBytes = 4096, 1024 })
+	if err := cp.OpenBlock(0, &b); err != nil {
+		t.Fatal(err)
+	}
+	cid, _ := cp.PathID("text")
+	cref, _ := b.Column(cid, vec.KindString)
+	if ok, err := b.WordIndex(cref, &x); err != nil || !ok || !x.Complete() {
+		t.Fatalf("expected complete WordIndex: ok=%v err=%v complete=%v", ok, err, x.Complete())
+	}
+	legacy := slices.Clone(cp.data)
+	lixb := legacy[b.start+int(cref.off+cref.length) : b.start+int(cref.off+cref.length+cref.index)]
+	_, llists, _, _ := cref.indexShape(lixb)
+	ltr := lixb[len(lixb)-indexTrailer:]
+	binary.LittleEndian.PutUint32(ltr[16:], binary.LittleEndian.Uint32(ltr[16:])&indexGroupsMask)
+	binary.LittleEndian.PutUint32(ltr[24:], crc32.Checksum(lixb[llists:len(lixb)-4], castagnoli))
+	lp, err := Open(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := lp.OpenBlock(0, &b); err != nil {
+		t.Fatal(err)
+	}
+	lref, _ := b.Column(cid, vec.KindString)
+	if ok, err := b.WordIndex(lref, &x); err != nil || !ok {
+		t.Fatalf("legacy WordIndex: ok=%v err=%v", ok, err)
+	}
+	if x.Complete() || x.CanSettlePrefix([]byte("zzz")) {
+		t.Fatalf("legacy index must not settle prefixes: complete=%v canSettle=%v", x.Complete(), x.CanSettlePrefix([]byte("zzz")))
+	}
+}
+
+func BenchmarkWordIndexFindPrefix(b *testing.B) {
+	p := buildPart(b, templatedDocs(16384), 16384, Options{})
+	var blk Block
+	if err := p.OpenBlock(0, &blk); err != nil {
+		b.Fatal(err)
+	}
+	id, _ := p.PathID("line")
+	ref, _ := blk.Column(id, vec.KindString)
+	var x WordIndex
+	if ok, err := blk.WordIndex(ref, &x); err != nil || !ok {
+		b.Fatalf("WordIndex: ok=%v err=%v", ok, err)
+	}
+	for _, tc := range []struct {
+		name   string
+		prefix []byte
+	}{
+		{"miss", []byte("zzzz")},
+		{"single", []byte("passw")},
+		{"multi", []byte("d")},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				x.FindPrefix(tc.prefix)
+			}
+		})
+	}
+}
+
+func BenchmarkWordIndexAppendRange(b *testing.B) {
+	p := buildPart(b, templatedDocs(16384), 16384, Options{})
+	var blk Block
+	if err := p.OpenBlock(0, &blk); err != nil {
+		b.Fatal(err)
+	}
+	id, _ := p.PathID("line")
+	ref, _ := blk.Column(id, vec.KindString)
+	var x WordIndex
+	if ok, err := blk.WordIndex(ref, &x); err != nil || !ok {
+		b.Fatalf("WordIndex: ok=%v err=%v", ok, err)
+	}
+	lo, hi := x.FindPrefix([]byte("d"))
+	if hi-lo < 2 {
+		b.Fatalf("expected multi-word prefix range, got [%d,%d)", lo, hi)
+	}
+	var dst []uint32
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		var err error
+		dst, err = x.AppendRange(lo, hi, dst[:0])
+		if err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkUnlistedSummaryMayMatch(b *testing.B) {
+	var s UnlistedSummary
+	r := rand.New(rand.NewSource(7))
+	for range 10000 {
+		buf := make([]byte, 8)
+		r.Read(buf)
+		s.Add([]byte(hex.EncodeToString(buf)))
+	}
+	hit, miss := []byte("dead"), []byte("charg")
+	b.Run("miss", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			s.MayMatchPrefix(miss)
+		}
+	})
+	b.Run("hit", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			s.MayMatchPrefix(hit)
+		}
+	})
+}
