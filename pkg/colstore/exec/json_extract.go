@@ -382,7 +382,6 @@ type shredPrefix struct {
 }
 
 type shredJSONPlan struct {
-	spec      *JSONSpec
 	target    int
 	targetKey string
 	tail      []JSONPathStep

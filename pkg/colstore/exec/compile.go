@@ -690,7 +690,6 @@ func (q *query) compileShreddedJSON(col *Expr, spec *JSONSpec, depth int) (*sexp
 	s := &sexpr{
 		op: opShredJSON,
 		shred: &shredJSONPlan{
-			spec:      spec,
 			target:    targetIdx,
 			targetKey: targetName,
 			tail:      tail,
