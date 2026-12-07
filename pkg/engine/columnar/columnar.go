@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"time"
@@ -17,6 +18,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/colstore/exec"
 	"github.com/lynxbase/lynxdb/pkg/colstore/exec/irplan"
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
+	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
 	"github.com/lynxbase/lynxdb/pkg/engine/physical"
 	"github.com/lynxbase/lynxdb/pkg/engine/pipeline"
 	"github.com/lynxbase/lynxdb/pkg/event"
@@ -403,13 +405,19 @@ func (r *run) source(scan *ir.Scan) (pipeline.Iterator, error) {
 			return pipeline.NewRowScanIterator(rows, r.opts.BatchSize), nil
 		}
 	}
-	plan, err := irplan.Rows(scan, irplan.Options{Now: r.opts.Now, Ctx: r.ctx, Account: &r.acct})
-	if err != nil {
-		return nil, r.budget.Check(err)
-	}
 	snap, err := r.snapshot(scan)
 	if err != nil {
 		return nil, err
+	}
+	rowScan := scan
+	if len(scan.Columns) > 0 && !slices.Contains(scan.Columns, shred.RestPath) && snapshotHasPath(snap, shred.RestPath) {
+		copied := *scan
+		copied.Columns = append(slices.Clone(scan.Columns), shred.RestPath)
+		rowScan = &copied
+	}
+	plan, err := irplan.Rows(rowScan, irplan.Options{Now: r.opts.Now, Ctx: r.ctx, Account: &r.acct})
+	if err != nil {
+		return nil, r.budget.Check(err)
 	}
 	if handsOver(plan) {
 		return &stream{r: r, snap: snap, plan: plan, schema: ir.Schema{Open: true}}, nil
@@ -424,6 +432,19 @@ func (r *run) source(scan *ir.Scan) (pipeline.Iterator, error) {
 	}
 
 	return pipeline.NewRowScanIterator(rows, r.opts.BatchSize), nil
+}
+
+func snapshotHasPath(snap *colstore.Snapshot, name string) bool {
+	if snap == nil {
+		return false
+	}
+	for _, h := range snap.Parts() {
+		if _, ok := h.PathID(name); ok {
+			return true
+		}
+	}
+
+	return false
 }
 
 // stream hands the rows of a plan to the row operators as the columnar

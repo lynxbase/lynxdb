@@ -232,9 +232,9 @@ type colVec struct {
 	kind vec.Kind
 	// keys, when set, makes the column a view of one value of the encoded
 	// keys that a table numbers: value part of parts, for rows rows.
-	keys        *vec.ByteTable
-	part, parts int
-	rows        int
+	keys                 *vec.ByteTable
+	part, parts, keyBase int
+	rows                 int
 	// isConst, when set, makes the column a view of constVal repeated rows
 	// times without allocating per-row buffers.
 	isConst  bool
@@ -247,8 +247,9 @@ func (c *colVec) reset() {
 }
 
 // view makes the column the values that the keys of table hold at part.
-func (c *colVec) view(table *vec.ByteTable, part, parts, rows int) {
+func (c *colVec) view(table *vec.ByteTable, base, part, parts, rows int) {
 	c.reset()
+	c.keyBase = base
 	c.kind, c.keys, c.part, c.parts, c.rows = kindMixed, table, part, parts, rows
 }
 
@@ -431,7 +432,7 @@ func (c *colVec) value(i int) Value {
 		return c.constVal
 	}
 	if c.keys != nil {
-		return keyValue(c.keys.Key(i), c.part, c.parts)
+		return keyValue(c.keys.Key(c.keyBase+i), c.part, c.parts)
 	}
 	switch kind := c.kinds[i]; kind {
 	case vec.KindBool:

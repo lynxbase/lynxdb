@@ -3,11 +3,11 @@ package irfunc
 import (
 	"bytes"
 	"encoding/json"
-	"regexp"
-	"strconv"
 	"strings"
 
+	"github.com/lynxbase/lynxdb/pkg/colstore/exec"
 	"github.com/lynxbase/lynxdb/pkg/ir"
+	"github.com/lynxbase/lynxdb/pkg/vec"
 )
 
 // encodeJSON writes x as JSON text without escaping HTML, as the row engine
@@ -56,98 +56,21 @@ type pathStep struct {
 	isKey bool
 }
 
-var pathToken = regexp.MustCompile(`^(?:\.([A-Za-z0-9_@$-]+)|\.\*|\[\*\]|\[(-?\d+)\]|\['([^']*)'\]|\["([^"]*)"\])`)
-
-// parsePath parses a JSONPath subset: $, .name, ['name'], [n], [*], .*; a
-// path without a leading $ is read relative to the root.
+// parsePath parses a JSONPath or Splunk/spath path into pathStep slices.
 func parsePath(p string) ([]pathStep, bool) {
-	p = strings.TrimSpace(p)
-	if strings.HasPrefix(p, "$") {
-		p = p[1:]
-	} else if p != "" && p[0] != '.' && p[0] != '[' {
-		p = "." + p
+	parsed, ok := exec.ParseJSONPath(p)
+	if !ok {
+		return nil, false
 	}
-	var steps []pathStep
-	for p != "" {
-		m := pathToken.FindStringSubmatch(p)
-		if m == nil {
-			return nil, false
-		}
-		switch {
-		case m[1] != "":
-			steps = append(steps, pathStep{key: m[1], isKey: true})
-		case m[2] != "":
-			n, _ := strconv.Atoi(m[2])
-			steps = append(steps, pathStep{index: n})
-		case strings.HasPrefix(m[0], "['") || strings.HasPrefix(m[0], "[\""):
-			steps = append(steps, pathStep{key: m[3] + m[4], isKey: true})
-		default:
-			steps = append(steps, pathStep{all: true})
-		}
-		p = p[len(m[0]):]
+	if len(parsed.Steps) == 0 {
+		return nil, true
+	}
+	steps := make([]pathStep, len(parsed.Steps))
+	for i, st := range parsed.Steps {
+		steps[i] = pathStep{key: st.Key, index: st.Index, all: st.All, isKey: st.IsKey}
 	}
 
 	return steps, true
-}
-
-// evalPath returns the values a path selects and whether it used a
-// wildcard.
-func evalPath(root any, steps []pathStep) ([]any, bool) {
-	cur := []any{root}
-	wild := false
-	for _, s := range steps {
-		var next []any
-		for _, x := range cur {
-			switch {
-			case s.all:
-				wild = true
-				switch t := x.(type) {
-				case []any:
-					next = append(next, t...)
-				case map[string]any:
-					// The row engine takes the members in random order.
-					keys := make([]string, 0, len(t))
-					for k := range t {
-						keys = append(keys, k)
-					}
-					sortStrings(keys)
-					for _, k := range keys {
-						next = append(next, t[k])
-					}
-				}
-			case s.isKey:
-				if m, ok := x.(map[string]any); ok {
-					if v, ok := m[s.key]; ok {
-						next = append(next, v)
-					}
-				}
-			default:
-				if a, ok := x.([]any); ok {
-					i := s.index
-					if i < 0 {
-						i += len(a)
-					}
-					if i >= 0 && i < len(a) {
-						next = append(next, a[i])
-					}
-				}
-			}
-		}
-		cur = next
-	}
-
-	return cur, wild
-}
-
-// scalarOrJSON gives strings, numbers and booleans as values and objects
-// and arrays as JSON text.
-func (c *ctx) scalarOrJSON(x any) val {
-	switch x.(type) {
-	case map[string]any, []any:
-		return c.encodeJSON(x)
-	}
-
-	return c.fromInterface(x)
 }
 
 // mutatePath applies f to the parent container of the path's last step,
@@ -283,7 +206,9 @@ func init() {
 		}
 		return c.encodeJSON(out)
 	}))
-	def("json_extract", func(*ir.Call) (func() impl, error) { return func() impl { return jsonExtract(paths{}) }, nil })
+	def("json_extract", func(*ir.Call) (func() impl, error) {
+		return func() impl { return jsonExtract() }, nil
+	})
 	fixed("json_delete", jsonEditor(func(parent any, last pathStep, _ any) any {
 		switch t := parent.(type) {
 		case map[string]any:
@@ -352,57 +277,28 @@ func init() {
 	fixed("json_extend", appendTo(true))
 }
 
-// paths keeps the steps of the paths a function parsed last.
-type paths map[string][]pathStep
-
-func (p paths) parse(text string) ([]pathStep, bool) {
-	if steps, ok := p[text]; ok {
-		return steps, steps != nil
-	}
-	steps, ok := parsePath(text)
-	if len(p) >= 16 {
-		clear(p)
-	}
-	if ok && steps == nil {
-		steps = []pathStep{}
-	}
-	p[strings.Clone(text)] = steps
-
-	return steps, ok
-}
-
-func jsonExtract(cache paths) impl {
+func jsonExtract() impl {
+	var ev exec.JSONEvaluator
+	var pathArgs []string
 	return strict(func(c *ctx, a []val) val {
-		root, ok := decodeJSON(a[0])
-		if !ok {
+		var src exec.Value
+		switch a[0].k {
+		case kStr:
+			src = exec.Value{Kind: vec.KindString, Bytes: stringBytes(a[0].s)}
+		case kArray, kObject:
+			src = exec.Value{Kind: vec.KindVariant, Bytes: stringBytes(a[0].s)}
+		default:
 			return null
 		}
-		var results []any
+		pathArgs = pathArgs[:0]
 		for _, pv := range a[1:] {
 			p, _ := c.str(pv)
-			steps, ok := cache.parse(p)
-			if !ok {
-				return null
-			}
-			vals, wild := evalPath(root, steps)
-			switch {
-			case len(a) == 2 && !wild:
-				if len(vals) == 0 {
-					return null
-				}
-				return c.scalarOrJSON(vals[0])
-			case len(a) == 2:
-				return c.encodeJSON(vals)
-			}
-			if len(vals) == 1 && !wild {
-				results = append(results, vals[0])
-			} else if len(vals) > 0 {
-				results = append(results, vals)
-			} else {
-				results = append(results, nil)
-			}
+			pathArgs = append(pathArgs, p)
 		}
-		return c.encodeJSON(results)
+		var v exec.Value
+		v, c.out = ev.EvalDynamic(src, pathArgs, c.out)
+
+		return in(v, argPlain)
 	})
 }
 

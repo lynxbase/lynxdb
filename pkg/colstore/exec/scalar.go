@@ -25,7 +25,7 @@ const (
 // unbounded when negative, and zero for an operation that is not one.
 func arity(op Op) (least, most int) {
 	switch op {
-	case OpHourOfDay, OpIsNull, OpIsMissing, OpNot, OpMatch, OpExtract, OpLength, OpByteLength, OpRegexpReplace:
+	case OpHourOfDay, OpIsNull, OpIsMissing, OpNot, OpMatch, OpExtract, OpLength, OpByteLength, OpRegexpReplace, OpJSONExtract:
 		return 1, 1
 	case OpAdd, OpSub, OpMul, OpDiv, OpMod, OpBin, OpEq, OpNe, OpLt, OpLe, OpGt, OpGe, OpIndexOf:
 		return 2, 2
@@ -220,6 +220,16 @@ func (b *builder) held() int {
 	}
 
 	return n
+}
+
+func (b *builder) putNull(j int) {
+	c := &b.cols[vec.KindNull]
+	if b.count[vec.KindNull] == 0 {
+		c.Kind, c.Layout, c.Rows = vec.KindNull, vec.Flat, b.n
+		c.UseValid(b.n)
+	}
+	b.count[vec.KindNull]++
+	c.Valid.Set(j)
 }
 
 func (b *builder) put(j int, v Value) {
@@ -435,6 +445,8 @@ func (w *worker) operand(e *sexpr, n int, idx []uint32) (operand, error) {
 		return w.literal(e, n), nil
 	case OpExtract:
 		return w.evalExtract(e, n, idx)
+	case OpJSONExtract:
+		return w.evalJSONExtract(e, n, idx)
 	}
 	if n == 0 {
 		return operand{dense: true, computed: true}, nil
@@ -482,6 +494,8 @@ func (w *worker) evalOperand(e *sexpr, n int, idx []uint32) (operand, error) {
 		return w.evalRegexpReplace(e, n, idx)
 	case e.op == OpMatch:
 		return w.evalMatch(e, n, idx)
+	case e.op == opShredJSON:
+		return w.evalShreddedJSON(e, n, idx)
 	case e.ints:
 		return w.intOperand(e, n, idx)
 	case e.args[0].op == OpColumn && (e.op == OpIsNull || e.op == OpIsMissing):

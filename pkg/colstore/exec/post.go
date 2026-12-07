@@ -33,6 +33,8 @@ type pexpr struct {
 	// replace and replacer configure an OpRegexpReplace node.
 	replace  *ReplaceSpec
 	replacer *regex.Replacer
+	// json configures an OpJSONExtract node.
+	json *JSONSpec
 }
 
 func (q *query) project(p *Project) error {
@@ -239,6 +241,11 @@ func postExpr(e *Expr, in []string, slots *int) (*pexpr, error) {
 			return nil, unsupported("invalid regexp replace expression")
 		}
 	}
+	if e.Op == OpJSONExtract {
+		if e.JSON == nil || len(e.Args) != 1 || e.Args[0] == nil {
+			return nil, unsupported("invalid json_extract expression")
+		}
+	}
 	*slots++
 	pe := &pexpr{
 		op:          e.Op,
@@ -253,6 +260,7 @@ func postExpr(e *Expr, in []string, slots *int) (*pexpr, error) {
 		irText:      e.IRText,
 		replace:     e.Replace,
 		replacer:    replacer,
+		json:        e.JSON,
 	}
 	for _, a := range e.Args {
 		arg, err := postExpr(a, in, slots)
@@ -273,11 +281,12 @@ type postEval struct {
 	rows int64
 	tmp  []colVec
 	out  []colVec
-	// args, vals, text, and reState serve functions computed from values.
-	args    []*colVec
-	vals    []Value
-	text    []byte
-	reState regex.State
+	// args, vals, text, reState, and jsonEval serve functions computed from values.
+	args     []*colVec
+	vals     []Value
+	text     []byte
+	reState  regex.State
+	jsonEval JSONEvaluator
 }
 
 func (p *postEval) held() int {
@@ -464,6 +473,8 @@ func (p *postEval) byValue(e *pexpr, in []colVec, n int) *colVec {
 			if p.vals[0].Kind == vec.KindString {
 				v = boolValue(pm.Match(p.vals[0].Bytes))
 			}
+		case e.op == OpJSONExtract:
+			v, p.text = p.jsonEval.EvalSpec(e.json, p.vals[0], p.text[:0])
 		default:
 			v, p.text = scalarValue(e.op, &e.pat, p.vals, p.text[:0])
 		}

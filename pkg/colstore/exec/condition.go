@@ -62,6 +62,11 @@ func condition(dst []byte, e *Expr) ([]byte, bool) {
 			tmpl = e.Replace.Replacer.Template()
 		}
 		dst = append(binary.AppendUvarint(dst, uint64(len(tmpl))), tmpl...)
+	case OpJSONExtract:
+		if e.JSON == nil {
+			return dst, false
+		}
+		dst = append(binary.AppendUvarint(dst, uint64(len(e.JSON.Key))), e.JSON.Key...)
 	}
 	dst = binary.AppendUvarint(dst, uint64(len(e.Args)))
 	for _, a := range e.Args {

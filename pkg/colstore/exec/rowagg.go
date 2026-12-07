@@ -78,7 +78,7 @@ func NewAccumulator(aggs []RowAgg) (*Accumulator, error) {
 		switch g.Func {
 		case First, Last, Earliest, Latest, List, Take, Values, CountDistinct:
 		default:
-			if err := ap.allocate(&out, Agg{Func: g.Func, P: g.P}); err != nil {
+			if err := ap.allocate(&out, Agg{Func: g.Func, P: g.P}, allKinds); err != nil {
 				return nil, err
 			}
 		}

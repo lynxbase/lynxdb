@@ -50,6 +50,41 @@ type rowNode struct {
 	reProg   *regex.Program
 	replacer *regex.Replacer
 	reState  regex.State
+	// jsonGrp shares one JSON/variant scan per row across sibling OpJSONExtract nodes.
+	jsonGrp *rowJSONGroup
+	jsonOut int
+	jsonEv  *JSONEvaluator
+}
+
+type rowJSONGroup struct {
+	src     *rowNode
+	specs   []*JSONSpec
+	trie    *jsonTrie
+	scratch jsonScratch
+	gen     uint64
+	ok      bool
+	vals    []Value
+}
+
+func (g *rowJSONGroup) eval(row Row, gen uint64) ([]Value, bool) {
+	if g.gen == gen {
+		return g.vals, g.ok
+	}
+	g.gen = gen
+	if g.trie == nil {
+		g.trie = compileJSONTrie(g.specs)
+	}
+	v := g.src.value(row, gen)
+	switch v.Kind {
+	case vec.KindString:
+		g.vals, g.ok = g.scratch.scanJSONPaths(v.Bytes, g.trie)
+	case vec.KindVariant:
+		g.vals, g.ok = g.scratch.scanVariantPaths(v.Bytes, g.trie)
+	default:
+		g.vals, g.ok = nil, false
+	}
+
+	return g.vals, g.ok
 }
 
 type rowRegexMatch struct {
@@ -90,6 +125,7 @@ func (m *rowRegexMatch) eval(row Row, gen uint64) ([]byte, []int) {
 func NewRowExpr(e *Expr) *RowExpr {
 	memo := map[string]*rowNode{}
 	reMatches := map[string]*rowRegexMatch{}
+	jsonGroups := map[int]*rowJSONGroup{}
 	structIDs := map[string]int{}
 	nextID := 0
 	intern := func(k []byte) int {
@@ -165,6 +201,9 @@ func NewRowExpr(e *Expr) *RowExpr {
 				keyBuf = append(keyBuf, e.Replace.Pattern...)
 				keyBuf = binary.AppendUvarint(keyBuf, uint64(len(tmpl)))
 				keyBuf = append(keyBuf, tmpl...)
+			case OpJSONExtract:
+				keyBuf = binary.AppendUvarint(keyBuf, uint64(len(e.JSON.Key)))
+				keyBuf = append(keyBuf, e.JSON.Key...)
 			}
 			keyBuf = binary.AppendUvarint(keyBuf, uint64(len(cids)))
 			for _, cid := range cids {
@@ -202,6 +241,19 @@ func NewRowExpr(e *Expr) *RowExpr {
 		case OpRegexpReplace:
 			rc, _ := ensureReplacer(e.Replace)
 			n.replacer = rc
+		case OpJSONExtract:
+			if pure {
+				jg, ok := jsonGroups[cids[0]]
+				if !ok {
+					jg = &rowJSONGroup{src: args[0]}
+					jsonGroups[cids[0]] = jg
+				}
+				n.jsonOut = len(jg.specs)
+				jg.specs = append(jg.specs, e.JSON)
+				n.jsonGrp = jg
+			} else {
+				n.jsonEv = &JSONEvaluator{}
+			}
 		}
 		if pure {
 			memo[key] = n
@@ -366,6 +418,26 @@ func (n *rowNode) value(row Row, gen uint64) Value {
 	case OpRegexpReplace:
 		arg := n.args[0].value(row, gen)
 		v, n.buf = evalReplaceValue(e.Replace, n.replacer, arg, n.buf[:0], &n.reState)
+	case OpJSONExtract:
+		if n.jsonGrp != nil {
+			vals, ok := n.jsonGrp.eval(row, gen)
+			if !ok || n.jsonOut >= len(vals) || vals[n.jsonOut].Kind == KindAny {
+				if e.JSON.AsVariant {
+					v = Value{}
+				} else {
+					v = Value{Kind: vec.KindNull}
+				}
+			} else {
+				v = vals[n.jsonOut]
+				if v.Kind == vec.KindString || v.Kind == vec.KindVariant {
+					n.buf = append(n.buf[:0], v.Bytes...)
+					v.Bytes = n.buf
+				}
+			}
+		} else {
+			arg := n.args[0].value(row, gen)
+			v, n.buf = n.jsonEv.EvalSpec(e.JSON, arg, n.buf[:0])
+		}
 	default:
 		for i, a := range n.args {
 			n.vals[i] = a.value(row, gen)

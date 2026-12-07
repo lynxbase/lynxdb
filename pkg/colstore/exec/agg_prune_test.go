@@ -137,3 +137,48 @@ func TestZeroAggGroupedSkipsWordRowsAndReleasesPartitions(t *testing.T) {
 		})
 	}
 }
+
+func TestSumWordsFollowAllParts(t *testing.T) {
+	store, err := colstore.OpenStore(t.TempDir(), colstore.StoreOptions{MergeFanIn: -1, FlushInterval: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	plan := &Aggregate{Input: &Scan{}, Keys: []Named{{Name: "k", Expr: Col("k", KindAny)}}, Aggs: []Agg{{Name: "s", Func: Sum, Arg: Col("v", KindAny)}}}
+	for _, tc := range []struct {
+		doc    string
+		floats bool
+		total  float64
+	}{
+		{`{"k":0,"v":1}`, false, 1},
+		{`{"k":0,"v":1.5}`, true, 2.5},
+		{`{"k":0,"v":"2.25"}`, true, 4.75},
+	} {
+		if _, err := store.Append([]byte(tc.doc + "\n")); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Sync(); err != nil {
+			t.Fatal(err)
+		}
+		snap := store.Table().Snapshot()
+		defer snap.Release()
+		for pass := 0; pass < 2; pass++ {
+			q, err := compile(snap, plan)
+			if err != nil {
+				t.Fatal(err)
+			}
+			out := q.agg.outs[0]
+			if pass == 1 && ((out.countFloat >= 0) != tc.floats || out.countInt < 0) {
+				t.Fatalf("sum layout after %s: %+v", tc.doc, out)
+			}
+			res, err := Run(t.Context(), snap, plan, Options{Workers: 4})
+			if err != nil {
+				t.Fatal(err)
+			}
+			v := res.Value(0, 1)
+			if tc.floats && (v.Kind != vec.KindFloat || v.Float != tc.total) || !tc.floats && (v.Kind != vec.KindInt || float64(v.Int) != tc.total) {
+				t.Fatalf("sum after %s: %+v", tc.doc, v)
+			}
+		}
+	}
+}

@@ -7,10 +7,12 @@ import (
 	"math"
 	"slices"
 	"sort"
+	"strings"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore"
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
 	"github.com/lynxbase/lynxdb/pkg/colstore/regex"
+	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
 	"github.com/lynxbase/lynxdb/pkg/colstore/tokenfilter"
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
@@ -90,6 +92,10 @@ type query struct {
 	// or dictionary entry across all captured groups.
 	hasExtract  bool
 	regexGroups []regexGroup
+	// jsonGroups coalesces OpJSONExtract nodes sharing a source and branch so
+	// each JSON text or binary variant value is scanned once across all paths.
+	hasJSONExtract bool
+	jsonGroups     []jsonGroup
 	// located holds, per column of the aggregate, the column whose value in
 	// a row that the aggregate picked it stands for, or nil; nil when none
 	// does. The values are read for the rows of the result alone, which
@@ -176,6 +182,12 @@ type sexpr struct {
 	// replace and replacer configure an OpRegexpReplace node.
 	replace  *ReplaceSpec
 	replacer *regex.Replacer
+	// json configures an OpJSONExtract node; jsonGroup and jsonOut link it to
+	// query.jsonGroups. shred configures an opShredJSON node.
+	json      *JSONSpec
+	jsonGroup int
+	jsonOut   int
+	shred     *shredJSONPlan
 }
 
 func compile(snap *colstore.Snapshot, plan Node) (*query, error) {
@@ -204,16 +216,17 @@ func compile(snap *colstore.Snapshot, plan Node) (*query, error) {
 	if !ok || scan == nil {
 		return nil, unsupported("a plan is a scan, then an optional aggregate, projection and sort")
 	}
-	q.minT, q.maxT, q.timed = timeRange(scan.Filter)
-	if scan.Filter != nil {
-		p, err := q.pred(scan.Filter, 0)
+	filter := q.rewriteShreddedFilter(scan.Filter)
+	q.minT, q.maxT, q.timed = timeRange(filter)
+	if filter != nil {
+		p, err := q.pred(filter, 0)
 		if err != nil {
 			return nil, err
 		}
 		q.filter, q.filtered = p, len(q.paths)
-		q.opts = pushdown(snap, scan.Filter)
+		q.opts = pushdown(snap, filter)
 		// A filter with a long name costs more to look up than it saves.
-		if name, ok := condition(nil, scan.Filter); ok && len(name) <= maxCondition {
+		if name, ok := condition(nil, filter); ok && len(name) <= maxCondition {
 			q.opts.Condition = string(name)
 		}
 	}
@@ -224,11 +237,11 @@ func compile(snap *colstore.Snapshot, plan Node) (*query, error) {
 			return nil, err
 		}
 		if q.agg.chart == nil && !q.agg.chartDrop {
-			q.ordered = q.planOrdered(snap, scan.Filter)
+			q.ordered = q.planOrdered(snap, filter)
 		}
 		if !q.agg.chartDrop {
 			if keys := timeKeysOf(q); keys != nil {
-				if err := q.planTimeCut(scan.Filter); err != nil {
+				if err := q.planTimeCut(filter); err != nil {
 					return nil, err
 				}
 				// Without a time key the records only serve a time range.
@@ -270,7 +283,8 @@ func compile(snap *colstore.Snapshot, plan Node) (*query, error) {
 				return nil, err
 			}
 			q.rowExprs = append(q.rowExprs, s)
-			q.names, q.fields = append(q.names, e.Name), append(q.fields, e.Expr.Op == OpColumn)
+			isField := e.Expr.Op == OpColumn || (e.Expr.Op == OpJSONExtract && e.Expr.JSON != nil && e.Expr.JSON.AsVariant)
+			q.names, q.fields = append(q.names, e.Name), append(q.fields, isField)
 		}
 	default:
 		return nil, unsupported("a plan without an aggregate needs a projection")
@@ -421,6 +435,20 @@ func markExprAhead(e *sexpr, ahead, values, lengths []bool) {
 			ahead[m] = true
 		}
 
+		return
+	case opShredJSON:
+		if e.shred.target >= 0 {
+			ahead[e.shred.target] = true
+			values[e.shred.target] = true
+		}
+		for _, pref := range e.shred.prefixes {
+			ahead[pref.path] = true
+			values[pref.path] = true
+		}
+		if e.shred.restPath >= 0 {
+			ahead[e.shred.restPath] = true
+			values[e.shred.restPath] = true
+		}
 		return
 	case OpIsNull, OpIsMissing:
 		if len(e.args) == 1 && e.args[0] != nil && e.args[0].op == OpColumn {
@@ -611,6 +639,272 @@ func (q *query) hasObject(name string) bool {
 	}
 
 	return false
+}
+
+// hasColumn reports whether any part of the snapshot holds a column at name.
+func (q *query) hasColumn(name string) bool {
+	if q.snap == nil {
+		return false
+	}
+	for _, h := range q.snap.Parts() {
+		if _, ok := h.PathID(name); ok {
+			return true
+		}
+	}
+
+	return false
+}
+
+// shredDirectColumn reports whether e is an OpJSONExtract over a shredded
+// object column that resolves directly to a single stored leaf column with no
+// prefix columns, no _rest overflow, and no trailing array/wildcard steps.
+func (q *query) shredDirectColumn(e *Expr) (col *Expr, asVariant bool, ok bool) {
+	if e == nil || e.Op != OpJSONExtract || e.JSON == nil || len(e.Args) != 1 || e.Args[0] == nil {
+		return nil, false, false
+	}
+	src := e.Args[0]
+	if src.Op != OpColumn || (src.Kind != KindAny && src.Kind != vec.KindVariant) || !q.hasObject(src.Path) {
+		return nil, false, false
+	}
+	if q.hasColumn(shred.RestPath) {
+		return nil, false, false
+	}
+	spec := e.JSON
+	if spec.Invalid || len(spec.Paths) != 1 || spec.Paths[0].Wildcard {
+		return nil, false, false
+	}
+	steps := spec.Paths[0].Steps
+	if len(steps) == 0 {
+		return nil, false, false
+	}
+	cur := src.Path
+	for _, st := range steps {
+		if !st.IsKey || st.Key == "" || strings.ContainsRune(st.Key, '.') {
+			return nil, false, false
+		}
+		if q.hasColumn(cur) {
+			return nil, false, false
+		}
+		cur += "." + st.Key
+	}
+	if q.hasObject(cur) || !q.hasColumn(cur) {
+		return nil, false, false
+	}
+
+	return Col(cur, KindAny), spec.AsVariant, true
+}
+
+// nonContainerJSONString reports whether b cannot equal a JSON array or object
+// serialized from a shredded KindVariant leaf.
+func nonContainerJSONString(b []byte) bool {
+	return len(b) == 0 || (b[0] != '[' && b[0] != '{')
+}
+
+// rewriteShreddedFilter replaces filter predicates over directly-addressable
+// shredded-object OpJSONExtract leaves with direct OpColumn references so both
+// scan-level pushdown (sort key, token filters) and block-level predicates
+// (predStrEq, predNum, predBool, predNumIn) apply without changing semantics.
+func (q *query) rewriteShreddedFilter(e *Expr) *Expr {
+	if e == nil || q.snap == nil {
+		return e
+	}
+	switch e.Op {
+	case OpAnd, OpOr, OpNot, OpAtLeast:
+		var args []*Expr
+		for i, a := range e.Args {
+			ra := q.rewriteShreddedFilter(a)
+			if ra != a && args == nil {
+				args = make([]*Expr, len(e.Args))
+				copy(args[:i], e.Args[:i])
+			}
+			if args != nil {
+				args[i] = ra
+			}
+		}
+		if args == nil {
+			return e
+		}
+		cp := *e
+		cp.Args = args
+
+		return &cp
+	case OpJSONExtract:
+		if col, _, ok := q.shredDirectColumn(e); ok {
+			return col
+		}
+
+		return e
+	case OpIn:
+		if len(e.Args) == 1 {
+			if col, asVar, ok := q.shredDirectColumn(e.Args[0]); ok {
+				if !asVar {
+					for s := range e.Set {
+						if !nonContainerJSONString([]byte(s)) {
+							return e
+						}
+					}
+				}
+				cp := *e
+				cp.Args = []*Expr{col}
+
+				return &cp
+			}
+		}
+
+		return e
+	case OpInNum:
+		if len(e.Args) == 1 {
+			if col, _, ok := q.shredDirectColumn(e.Args[0]); ok {
+				cp := *e
+				cp.Args = []*Expr{col}
+
+				return &cp
+			}
+		}
+
+		return e
+	case OpInSet:
+		if len(e.Args) == 1 {
+			if col, asVar, ok := q.shredDirectColumn(e.Args[0]); ok && asVar {
+				cp := *e
+				cp.Args = []*Expr{col}
+
+				return &cp
+			}
+		}
+
+		return e
+	case OpEq, OpNe, OpLt, OpLe, OpGt, OpGe:
+		if len(e.Args) != 2 || e.Args[0] == nil || e.Args[1] == nil {
+			return e
+		}
+		a, b, op, flipped := e.Args[0], e.Args[1], e.Op, false
+		if a.Op == OpLiteral && b.Op == OpJSONExtract {
+			a, b, op, flipped = b, a, flip(op), true
+		}
+		if a.Op != OpJSONExtract || b.Op != OpLiteral {
+			return e
+		}
+		col, asVar, ok := q.shredDirectColumn(a)
+		if !ok {
+			return e
+		}
+		safe := asVar ||
+			b.Value.Kind == vec.KindBool ||
+			b.Value.Kind == vec.KindInt ||
+			b.Value.Kind == vec.KindFloat ||
+			(b.Value.Kind == vec.KindString && op == OpEq && nonContainerJSONString(b.Value.Bytes))
+		if !safe {
+			return e
+		}
+		cp := *e
+		if flipped {
+			cp.Args = []*Expr{e.Args[0], col}
+		} else {
+			cp.Args = []*Expr{col, e.Args[1]}
+		}
+
+		return &cp
+	}
+
+	return e
+}
+
+// compileShreddedJSON resolves an OpJSONExtract over a shredded object column
+// directly to its stored leaf subcolumn, plus any prefix columns or _rest
+// overflow present in the snapshot.
+func (q *query) compileShreddedJSON(col *Expr, spec *JSONSpec, depth int) (*sexpr, error) {
+	if spec.Invalid {
+		s := &sexpr{op: OpLiteral, depth: depth, slot: q.slots}
+		q.slots++
+
+		return s, nil
+	}
+	if len(spec.Paths) != 1 || spec.Paths[0].Wildcard {
+		return nil, unsupported("column %q holds an object", col.Path)
+	}
+	steps := spec.Paths[0].Steps
+	k := 0
+	for k < len(steps) && steps[k].IsKey {
+		if steps[k].Key == "" || strings.ContainsRune(steps[k].Key, '.') {
+			return nil, unsupported("column %q holds an object", col.Path)
+		}
+		k++
+	}
+	if k == 0 {
+		return nil, unsupported("column %q holds an object", col.Path)
+	}
+	prefixNames := make([]string, k)
+	cur := col.Path
+	for i := 0; i < k; i++ {
+		prefixNames[i] = cur
+		cur += "." + steps[i].Key
+	}
+	targetName := cur
+	if q.hasObject(targetName) {
+		return nil, unsupported("column %q holds an object", col.Path)
+	}
+
+	targetIdx := -1
+	if q.hasColumn(targetName) {
+		targetIdx = q.path(targetName)
+	}
+	var prefixes []shredPrefix
+	for i := k - 1; i >= 0; i-- {
+		if !q.hasColumn(prefixNames[i]) {
+			continue
+		}
+		subSpec := &JSONSpec{
+			Paths:     []JSONPath{{Steps: steps[i:]}},
+			AsVariant: spec.AsVariant,
+		}
+		subSpec.Key = buildJSONSpecKey(subSpec)
+		prefixes = append(prefixes, shredPrefix{
+			path:   q.path(prefixNames[i]),
+			isRoot: i == 0,
+			trie:   compileJSONTrie([]*JSONSpec{subSpec}),
+		})
+	}
+	restIdx := -1
+	if q.hasColumn(shred.RestPath) {
+		restIdx = q.path(shred.RestPath)
+	}
+	if targetIdx < 0 && len(prefixes) == 0 && restIdx < 0 {
+		s := &sexpr{op: OpLiteral, depth: depth, slot: q.slots}
+		q.slots++
+
+		return s, nil
+	}
+	tail := steps[k:]
+	var tailTrie *jsonTrie
+	if len(tail) > 0 {
+		tailSpec := &JSONSpec{
+			Paths:     []JSONPath{{Steps: tail}},
+			AsVariant: spec.AsVariant,
+		}
+		tailSpec.Key = buildJSONSpecKey(tailSpec)
+		tailTrie = compileJSONTrie([]*JSONSpec{tailSpec})
+	}
+	s := &sexpr{
+		op: opShredJSON,
+		shred: &shredJSONPlan{
+			target:    targetIdx,
+			targetKey: targetName,
+			tail:      tail,
+			tailTrie:  tailTrie,
+			prefixes:  prefixes,
+			restPath:  restIdx,
+			asVariant: spec.AsVariant,
+		},
+		json:   spec,
+		strict: true,
+		depth:  depth,
+		slot:   q.slots,
+		kinds:  spec.resultKinds(),
+	}
+	q.slots++
+
+	return s, nil
 }
 
 // objectMembers returns the plan path numbers of every stored member of the
@@ -834,6 +1128,32 @@ func (q *query) scanExpr(e *Expr, depth int, readsObject bool) (*sexpr, error) {
 			args:     []*sexpr{arg},
 		}
 		q.slots++
+
+		return s, nil
+	}
+	if e.Op == OpJSONExtract {
+		if e.JSON == nil || len(e.Args) != 1 || e.Args[0] == nil {
+			return nil, unsupported("invalid json_extract expression")
+		}
+		if col := e.Args[0]; col.Op == OpColumn && (col.Kind == KindAny || col.Kind == vec.KindVariant) &&
+			(q.hasObject(col.Path) || (!q.hasColumn(col.Path) && q.hasColumn(shred.RestPath))) {
+			return q.compileShreddedJSON(col, e.JSON, depth)
+		}
+		arg, err := q.scanExpr(e.Args[0], depth+1, true)
+		if err != nil {
+			return nil, err
+		}
+		s := &sexpr{
+			op:     OpJSONExtract,
+			json:   e.JSON,
+			strict: true,
+			depth:  depth,
+			slot:   q.slots,
+			kinds:  e.JSON.resultKinds(),
+			args:   []*sexpr{arg},
+		}
+		q.slots++
+		q.hasJSONExtract = true
 
 		return s, nil
 	}
@@ -1224,6 +1544,9 @@ func (q *query) pred(e *Expr, depth int) (*pred, error) {
 
 		return p, nil
 	case OpIn:
+		if len(e.Args) == 1 && e.Args[0] != nil && e.Args[0].Op == OpJSONExtract {
+			return q.predExpr(e, depth)
+		}
 		if len(e.Args) != 1 || e.Args[0] == nil || e.Args[0].Op != OpColumn {
 			return nil, unsupported("a list holds a column")
 		}
@@ -1234,6 +1557,9 @@ func (q *query) pred(e *Expr, depth int) (*pred, error) {
 
 		return &pred{kind: predStr, op: OpIn, path: q.path(col.Path), set: e.Set, cost: 2}, nil
 	case OpInNum:
+		if len(e.Args) == 1 && e.Args[0] != nil && e.Args[0].Op == OpJSONExtract {
+			return q.predExpr(e, depth)
+		}
 		if len(e.Args) != 1 || e.Args[0] == nil || e.Args[0].Op != OpColumn {
 			return nil, unsupported("a numeric list holds a column")
 		}
@@ -1252,6 +1578,9 @@ func (q *query) pred(e *Expr, depth int) (*pred, error) {
 			onInt: onInt, onFloat: onFloat, nums: e.Nums, not: e.Not, cost: 3,
 		}, nil
 	case OpInSet:
+		if len(e.Args) == 1 && e.Args[0] != nil && e.Args[0].Op == OpJSONExtract {
+			return q.predExpr(e, depth)
+		}
 		if len(e.Args) != 1 || e.Args[0] == nil || e.Args[0].Op != OpColumn {
 			return nil, unsupported("a value set holds a column")
 		}

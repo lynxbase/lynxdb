@@ -162,6 +162,8 @@ type aggPlan struct {
 	group int
 	// rowsOnly is set when the groups only count their rows.
 	rowsOnly bool
+	// sharedOnly means the shared key tables and distinct counts contain the whole result.
+	sharedOnly bool
 	// picks is set when an aggregate picks a row per group, and timePath is
 	// the path of the row time when one picks by it, else -1.
 	picks    bool
@@ -256,6 +258,14 @@ func sameExpr(a, b *sexpr) bool {
 		a.replace.FirstOnly != b.replace.FirstOnly) {
 		return false
 	}
+	if a.op == OpJSONExtract && (a.json == nil || b.json == nil || a.json.Key != b.json.Key) {
+		return false
+	}
+	if a.op == opShredJSON && (a.shred == nil || b.shred == nil ||
+		a.shred.target != b.shred.target || a.shred.restPath != b.shred.restPath ||
+		a.shred.targetKey != b.shred.targetKey || a.json.Key != b.json.Key) {
+		return false
+	}
 	for i := range a.args {
 		if !sameExpr(a.args[i], b.args[i]) {
 			return false
@@ -318,7 +328,7 @@ func evalConst(e *sexpr) (Value, bool) {
 		}
 
 		return e.lit, true
-	case OpColumn, OpMatchAny, opPlace:
+	case OpColumn, OpMatchAny, opPlace, opShredJSON:
 		return Value{}, false
 	}
 	var stack [4]Value
@@ -351,6 +361,8 @@ func evalConst(e *sexpr) (Value, bool) {
 	case OpRegexpReplace:
 		var st regex.State
 		v, _ = evalReplaceValue(e.replace, e.replacer, vals[0], nil, &st)
+	case OpJSONExtract:
+		v, _ = evalJSONExtractValue(e.json, vals[0], nil)
 	default:
 		v, _ = scalarValue(e.op, &e.pat, vals, nil)
 	}
@@ -516,7 +528,11 @@ func (q *query) aggregate(a *Aggregate) error {
 			}
 			out.pick, out.located = ap.pickWord(wordArgMin+wordOp(g.Func-ArgMin), out.arg, ap.order(by)), e
 		default:
-			if err := ap.allocate(&out, g); err != nil {
+			kinds := ap.args[out.arg].kinds
+			if (g.Func == Sum || g.Func == Avg) && e.op == OpColumn && e.kind == KindAny {
+				kinds = q.numericColumnKinds(q.paths[e.path], kinds)
+			}
+			if err := ap.allocate(&out, g, kinds); err != nil {
 				return err
 			}
 		}
@@ -551,6 +567,7 @@ func (q *query) aggregate(a *Aggregate) error {
 			ap.chart = &cp
 		}
 	}
+	ap.sharedOnly = ap.group >= 0 && ap.distinct == len(ap.outs) && a.Chart == nil
 	q.agg = ap
 
 	return nil
@@ -580,10 +597,33 @@ func (q *query) countArg(e *Expr) *Expr {
 	return e
 }
 
+// numericColumnKinds narrows the sum or average accumulators only when
+// every part containing the path can account for all its stored kinds.
+func (q *query) numericColumnKinds(path string, fallback uint8) uint8 {
+	if q.snap == nil {
+		return fallback
+	}
+	var kinds uint8
+	for _, h := range q.snap.Parts() {
+		id, ok := h.PathID(path)
+		if !ok {
+			continue
+		}
+		stored, ok := h.CachedKinds(id)
+		if !ok {
+			return fallback
+		}
+		kinds |= stored
+	}
+	if kinds&textKinds == 0 {
+		return fallback
+	}
+	return kinds
+}
+
 // allocate gives aggregate g of argument out.arg the words and the states
 // that its function keeps; the functions that pick a row have theirs.
-func (ap *aggPlan) allocate(out *aggOut, g Agg) error {
-	kinds := ap.args[out.arg].kinds
+func (ap *aggPlan) allocate(out *aggOut, g Agg, kinds uint8) error {
 	var ints, floats wordOp
 	switch g.Func {
 	case Count:

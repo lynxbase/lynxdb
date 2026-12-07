@@ -153,6 +153,8 @@ type scratch struct {
 	dictHT      []uint32
 	regexGroups []regexGroupState
 	reState     regex.State
+	jsonGroups  []jsonGroupState
+	jsonScratch jsonScratch
 	blockGen    uint64
 	selGen      uint64
 	nextSelGen  uint64
@@ -260,6 +262,12 @@ func newWorker(x *execution) *worker {
 		s.regexGroups[i].blockGen = 0
 		clear(s.regexGroups[i].outs)
 	}
+	s.jsonGroups = fit(s.jsonGroups, len(q.jsonGroups))
+	for i := range s.jsonGroups {
+		s.jsonGroups[i].blockGen = 0
+		clear(s.jsonGroups[i].outs)
+	}
+	s.jsonScratch.empty()
 	s.blockGen++
 	s.nextSelGen++
 	s.selGen = s.nextSelGen
@@ -306,6 +314,7 @@ func newWorker(x *execution) *worker {
 func (w *worker) release() {
 	if w.agg.table != nil {
 		w.agg.table.Release()
+		wordPool.Put(w.agg.words)
 	}
 	w.agg.coded.release()
 	w.agg.acct.ReleaseAll()
@@ -328,6 +337,11 @@ func (w *worker) release() {
 		w.regexGroups[i].idxPtr = nil
 		clear(w.regexGroups[i].outs)
 	}
+	for i := range w.jsonGroups {
+		w.jsonGroups[i].idxPtr = nil
+		clear(w.jsonGroups[i].outs)
+	}
+	w.jsonScratch.release()
 	clear(w.opers[:cap(w.opers)])
 	clear(w.vals[:cap(w.vals)])
 	scratchPool.Put(w.scratch)
@@ -408,7 +422,7 @@ func (w *worker) held() int {
 		w.reState.HeldBytes() +
 		int(unsafe.Sizeof((*part.ColumnRef)(nil)))*used(w.anyRefs)
 
-	return n + used(w.table) + 4*used(w.idx) + 8*used(w.entryBits) + w.anyCol.Retained() + w.anyCode.Retained() + w.hexCol.Retained() + 4*cap(w.idx2) + 4*cap(w.anyRows) + w.scratch.agg.held() + w.row.held() + w.dedup.held()
+	return n + used(w.table) + 4*used(w.idx) + 8*used(w.entryBits) + w.anyCol.Retained() + w.anyCode.Retained() + w.hexCol.Retained() + 4*cap(w.idx2) + 4*cap(w.anyRows) + w.jsonScratch.held() + w.scratch.agg.held() + w.row.held() + w.dedup.held()
 }
 
 // open points the worker at a block.

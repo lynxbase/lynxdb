@@ -384,14 +384,15 @@ func decodeJSON(v val) (any, bool) {
 
 // fromInterface converts decoded JSON to a value: a scalar as itself, an
 // array or object in the variant encoding in c.out. Numbers keep the int
-// form when they have no fraction; an int64, which only an array or object
-// argument holds, is a null, as in the row engine.
+// form when they have no fraction.
 func (c *ctx) fromInterface(x any) val {
 	switch t := x.(type) {
 	case nil:
 		return null
 	case bool:
 		return boolVal(t)
+	case int64:
+		return intVal(t)
 	case string:
 		return strVal(t)
 	case json.Number:
@@ -423,6 +424,8 @@ func appendVariant(dst []byte, x any) []byte {
 		return variant.AppendNull(dst)
 	case bool:
 		return variant.AppendBool(dst, t)
+	case int64:
+		return variant.AppendInt(dst, t)
 	case string:
 		return variant.AppendString(dst, stringBytes(t))
 	case json.Number:
