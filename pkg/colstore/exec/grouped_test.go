@@ -84,3 +84,29 @@ func TestDistinctOnlyOutputBatches(t *testing.T) {
 		check(t, snap, rows, top, true, workers)
 	}
 }
+
+func TestSelectedSparseIntegerGroups(t *testing.T) {
+	defer exec.SetLimits(16, 8)()
+	defer exec.SetStageBudget(4 << 10)()
+	var docs [][]byte
+	for i := range 4096 {
+		k := int64(i%67-33) << 40
+		if i%5 < 3 {
+			k = -1
+		}
+		docs = append(docs, fmt.Appendf(nil, `{"k":%d,"v":%d,"pick":%d}`, k, i%23, i%7))
+	}
+	snap := buildTable(t, docs, "", layout{blockRows: 256, parts: 3}).Snapshot()
+	defer snap.Release()
+	rows := referenceRows(t, docs, "")
+	input := &exec.Scan{Filter: exec.Gt(anyOf("pick"), exec.Int(2))}
+	for _, aggs := range [][]exec.Agg{
+		{{Name: "rows", Func: exec.Count}},
+		{{Name: "users", Func: exec.CountDistinct, Arg: anyOf("v")}, {Name: "total", Func: exec.Sum, Arg: anyOf("v")}},
+	} {
+		plan := &exec.Aggregate{Input: input, Keys: keys("k"), Aggs: aggs}
+		for _, workers := range []int{1, 4} {
+			check(t, snap, rows, plan, false, workers)
+		}
+	}
+}
