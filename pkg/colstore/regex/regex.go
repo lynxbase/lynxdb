@@ -225,7 +225,7 @@ func Compile(pattern string) (*Program, error) {
 		re:        re,
 		syntax:    simp,
 		prog:      prog,
-		numCap:    prog.NumCap,
+		numCap:    max(prog.NumCap, 2*(re.NumSubexp()+1)),
 		start:     uint32(prog.Start),
 		startCond: prog.StartCond(),
 	}

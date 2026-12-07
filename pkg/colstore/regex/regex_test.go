@@ -153,6 +153,9 @@ func TestExtractMatchesStdlib(t *testing.T) {
 		`[\x00-\x7F]+`,
 		`[\x{80}-\x{7FF}]+`,
 		`(?P<x>foo)|(?P<x>bar)`,
+		`(){0}`,
+		`a(x){0}b`,
+		`(x){0}(y)`,
 	}
 	inputs := []string{
 		``, `a`, `ab`, `abc`, `c`, `ac`, `bc`, `trace-ab1234`, `xx-00-trace-ff0123`,
