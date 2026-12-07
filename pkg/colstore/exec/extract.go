@@ -339,34 +339,55 @@ func (w *worker) evalExtractDict(g *regexGroup, st *regexGroupState, src *vec.Co
 }
 
 const (
-	flatDictMax    = 256
-	flatDictHTSize = 512 // 2 * flatDictMax, power of 2
-	flatDictHTMask = flatDictHTSize - 1
+	flatDictMax          = 256
+	flatDictHTSize       = 512 // 2 * flatDictMax, power of 2
+	flatDictHTMask       = flatDictHTSize - 1
+	flatDictWideMax      = 2048
+	flatDictWideHTSize   = 4096 // 2 * flatDictWideMax, power of 2
+	flatDictWideHTMask   = flatDictWideHTSize - 1
+	flatDictWideMinRows  = 4096
+	flatDictWideMinValid = 1024
 )
 
 // flatStrOut builds a dense n-row string column in a single pass, starting in
-// compact Const/Dict (Codes8, <= 256 distinct values) mode and spilling
-// seamlessly into Flat mode if distinct values exceed maxDict. Invalid rows
+// compact Const/Dict (Codes8, <= 256 distinct values) mode. When wideHT is
+// supplied and distinct cardinality stays below 25% on large blocks (>=4096
+// rows), it promotes to Codes16 (<= 2048 distinct values) instead of spilling
+// to Flat; high-cardinality inputs spill to Flat at 257 distincts. Invalid rows
 // receive code 0 so aggWorker.histogram can subtract missing counts from hist[0].
 type flatStrOut struct {
 	s          *scalarOut
 	n          int
 	maxDict    int
+	emptyCode  int32
 	dictMode   bool
+	wide       bool
 	long       bool
 	validCount int
 	filled     int
 	ht         [flatDictHTSize]uint16
+	wideHT     *[]uint32
+	htWide     []uint32
 	dictData   []byte
 	dictOffs   []uint32
 	codes      []uint8
+	codes16    []uint16
 	valid      vec.Bitmap
 	flatCol    *vec.Column
 }
 
 func (f *flatStrOut) begin(s *scalarOut, n int, tryDict, nullable bool) {
+	f.beginWide(s, nil, n, tryDict, nullable)
+}
+
+func (f *flatStrOut) beginWide(s *scalarOut, wideHT *[]uint32, n int, tryDict, nullable bool) {
 	f.s = s
 	f.n = n
+	f.emptyCode = -1
+	f.wide = false
+	f.wideHT = wideHT
+	f.htWide = nil
+	f.codes16 = nil
 	f.long = false
 	f.validCount = 0
 	f.filled = 0
@@ -411,19 +432,71 @@ func (f *flatStrOut) put(j int, v []byte) {
 		f.valid[j>>6] |= 1 << (uint(j) & 63)
 	}
 	if f.dictMode {
-		u := len(f.dictOffs) - 1
-		// Fast path for repeated empty strings or single constant value (avoids hashing).
-		if u == 1 {
-			o1 := f.dictOffs[1]
-			if len(v) == int(o1) && (o1 == 0 || bytes.Equal(f.dictData[:o1], v)) {
-				f.codes[j] = 0
+		// Fast path for repeated empty strings (avoids hashing and table probes).
+		if len(v) == 0 && f.emptyCode >= 0 {
+			if f.wide {
+				f.codes16[j] = uint16(f.emptyCode)
+			} else {
+				f.codes[j] = uint8(f.emptyCode)
+			}
 
-				return
+			return
+		}
+		u := len(f.dictOffs) - 1
+		if !f.wide {
+			// Fast path for single constant value (avoids hashing).
+			if u == 1 {
+				o1 := f.dictOffs[1]
+				if len(v) == int(o1) && (o1 == 0 || bytes.Equal(f.dictData[:o1], v)) {
+					f.codes[j] = 0
+
+					return
+				}
+			}
+			slot := vec.Hash(v) & flatDictHTMask
+			for {
+				e := f.ht[slot]
+				if e == 0 {
+					if u >= f.maxDict {
+						if f.wideHT != nil && f.n >= flatDictWideMinRows && f.validCount >= flatDictWideMinValid && f.maxDict == flatDictMax {
+							f.promoteToWide(j, v)
+
+							return
+						}
+						f.spillToFlat(j, v)
+
+						return
+					}
+					if uint64(len(f.dictData))+uint64(len(v)) > math.MaxUint32 {
+						f.long = true
+
+						return
+					}
+					f.dictData = append(f.dictData, v...)
+					f.dictOffs = append(f.dictOffs, uint32(len(f.dictData)))
+					f.ht[slot] = uint16(u + 1)
+					f.codes[j] = uint8(u)
+					if len(v) == 0 {
+						f.emptyCode = int32(u)
+					}
+
+					return
+				}
+				code := int(e - 1)
+				if string(f.dictData[f.dictOffs[code]:f.dictOffs[code+1]]) == string(v) {
+					f.codes[j] = uint8(code)
+
+					return
+				}
+				slot = (slot + 1) & flatDictHTMask
 			}
 		}
-		slot := vec.Hash(v) & flatDictHTMask
+
+		// Wide Codes16 mode (up to flatDictWideMax entries).
+		ht := f.htWide
+		slot := vec.Hash(v) & flatDictWideHTMask
 		for {
-			e := f.ht[slot]
+			e := ht[slot]
 			if e == 0 {
 				if u >= f.maxDict {
 					f.spillToFlat(j, v)
@@ -437,21 +510,72 @@ func (f *flatStrOut) put(j int, v []byte) {
 				}
 				f.dictData = append(f.dictData, v...)
 				f.dictOffs = append(f.dictOffs, uint32(len(f.dictData)))
-				f.ht[slot] = uint16(u + 1)
-				f.codes[j] = uint8(u)
+				ht[slot] = uint32(u + 1)
+				f.codes16[j] = uint16(u)
+				if len(v) == 0 {
+					f.emptyCode = int32(u)
+				}
 
 				return
 			}
 			code := int(e - 1)
 			if string(f.dictData[f.dictOffs[code]:f.dictOffs[code+1]]) == string(v) {
-				f.codes[j] = uint8(code)
+				f.codes16[j] = uint16(code)
 
 				return
 			}
-			slot = (slot + 1) & flatDictHTMask
+			slot = (slot + 1) & flatDictWideHTMask
 		}
 	}
 	f.appendFlat(j, v)
+}
+
+func (f *flatStrOut) promoteToWide(j int, v []byte) {
+	codes16 := sized(f.s.codes16, f.n)
+	f.s.codes16 = codes16
+	f.codes16 = codes16
+	for k, c := range f.codes[:j] {
+		codes16[k] = uint16(c)
+	}
+	if f.valid != nil && j < len(codes16) {
+		clear(codes16[j:])
+	}
+
+	ht := sized(*f.wideHT, flatDictWideHTSize)
+	clear(ht)
+	*f.wideHT = ht
+	f.htWide = ht
+
+	dictData, dictOffs := f.dictData, f.dictOffs
+	u := len(dictOffs) - 1
+	for code := 0; code < u; code++ {
+		val := dictData[dictOffs[code]:dictOffs[code+1]]
+		slot := vec.Hash(val) & flatDictWideHTMask
+		for ht[slot] != 0 {
+			slot = (slot + 1) & flatDictWideHTMask
+		}
+		ht[slot] = uint32(code + 1)
+	}
+
+	f.wide = true
+	f.maxDict = min(flatDictWideMax, f.n/4)
+
+	if uint64(len(f.dictData))+uint64(len(v)) > math.MaxUint32 {
+		f.long = true
+
+		return
+	}
+	slot := vec.Hash(v) & flatDictWideHTMask
+	for ht[slot] != 0 {
+		slot = (slot + 1) & flatDictWideHTMask
+	}
+	f.dictData = append(f.dictData, v...)
+	f.dictOffs = append(f.dictOffs, uint32(len(f.dictData)))
+	ht[slot] = uint32(u + 1)
+	codes16[j] = uint16(u)
+	if len(v) == 0 {
+		f.emptyCode = int32(u)
+	}
 }
 
 func (f *flatStrOut) appendFlat(j int, v []byte) {
@@ -473,24 +597,48 @@ func (f *flatStrOut) spillToFlat(j int, v []byte) {
 	f.dictMode = false
 	f.initFlat()
 	c := f.flatCol
-	dictData, dictOffs, codes, vld := f.dictData, f.dictOffs, f.codes, f.valid
-	for k := 0; k < j; k++ {
-		if vld != nil && vld[k>>6]&(1<<(uint(k)&63)) == 0 {
-			continue
-		}
-		code := int(codes[k])
-		val := dictData[dictOffs[code]:dictOffs[code+1]]
-		if uint64(len(c.Data))+uint64(len(val)) > math.MaxUint32 {
-			f.long = true
+	dictData, dictOffs, vld := f.dictData, f.dictOffs, f.valid
+	if f.wide {
+		codes16 := f.codes16
+		for k := 0; k < j; k++ {
+			if vld != nil && vld[k>>6]&(1<<(uint(k)&63)) == 0 {
+				continue
+			}
+			code := int(codes16[k])
+			val := dictData[dictOffs[code]:dictOffs[code+1]]
+			if uint64(len(c.Data))+uint64(len(val)) > math.MaxUint32 {
+				f.long = true
 
-			return
+				return
+			}
+			end := uint32(len(c.Data))
+			for r := f.filled; r <= k; r++ {
+				c.Offsets[r] = end
+			}
+			f.filled = k + 1
+			c.Data = append(c.Data, val...)
 		}
-		end := uint32(len(c.Data))
-		for r := f.filled; r <= k; r++ {
-			c.Offsets[r] = end
+		f.s.codes16 = f.s.codes16[:0]
+	} else {
+		codes := f.codes
+		for k := 0; k < j; k++ {
+			if vld != nil && vld[k>>6]&(1<<(uint(k)&63)) == 0 {
+				continue
+			}
+			code := int(codes[k])
+			val := dictData[dictOffs[code]:dictOffs[code+1]]
+			if uint64(len(c.Data))+uint64(len(val)) > math.MaxUint32 {
+				f.long = true
+
+				return
+			}
+			end := uint32(len(c.Data))
+			for r := f.filled; r <= k; r++ {
+				c.Offsets[r] = end
+			}
+			f.filled = k + 1
+			c.Data = append(c.Data, val...)
 		}
-		f.filled = k + 1
-		c.Data = append(c.Data, val...)
 	}
 	f.s.dictData = f.dictData[:0]
 	f.s.dictOffs = f.dictOffs[:0]
@@ -512,7 +660,8 @@ func (f *flatStrOut) finish() (operand, error) {
 	if f.dictMode {
 		s.dictData, s.dictOffs = f.dictData, f.dictOffs
 		u := len(s.dictOffs) - 1
-		if u == 1 {
+		switch {
+		case u == 1:
 			s.dict = vec.Column{
 				Kind:    vec.KindString,
 				Layout:  vec.Const,
@@ -521,7 +670,17 @@ func (f *flatStrOut) finish() (operand, error) {
 				Offsets: s.dictOffs[:2],
 				Data:    s.dictData,
 			}
-		} else {
+		case f.wide:
+			s.dict = vec.Column{
+				Kind:    vec.KindString,
+				Layout:  vec.Dict,
+				Rows:    f.n,
+				Valid:   outValid,
+				Offsets: s.dictOffs,
+				Data:    s.dictData,
+				Codes16: f.codes16,
+			}
+		default:
 			s.dict = vec.Column{
 				Kind:    vec.KindString,
 				Layout:  vec.Dict,

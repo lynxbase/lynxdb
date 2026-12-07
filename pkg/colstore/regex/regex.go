@@ -42,24 +42,25 @@ func (s *asciiSet) count() int {
 
 // HasHighBit reports whether b contains any byte >= 0x80 using 32-byte SWAR.
 func HasHighBit(b []byte) bool {
-	n := len(b)
-	i := 0
-	for ; i+32 <= n; i += 32 {
-		w0 := binary.LittleEndian.Uint64(b[i:])
-		w1 := binary.LittleEndian.Uint64(b[i+8:])
-		w2 := binary.LittleEndian.Uint64(b[i+16:])
-		w3 := binary.LittleEndian.Uint64(b[i+24:])
+	for len(b) >= 32 {
+		_ = b[31]
+		w0 := binary.LittleEndian.Uint64(b[0:8])
+		w1 := binary.LittleEndian.Uint64(b[8:16])
+		w2 := binary.LittleEndian.Uint64(b[16:24])
+		w3 := binary.LittleEndian.Uint64(b[24:32])
 		if (w0|w1|w2|w3)&highBit64 != 0 {
 			return true
 		}
+		b = b[32:]
 	}
-	for ; i+8 <= n; i += 8 {
-		if binary.LittleEndian.Uint64(b[i:])&highBit64 != 0 {
+	for len(b) >= 8 {
+		if binary.LittleEndian.Uint64(b)&highBit64 != 0 {
 			return true
 		}
+		b = b[8:]
 	}
-	for ; i < n; i++ {
-		if b[i] >= utf8.RuneSelf {
+	for _, c := range b {
+		if c >= utf8.RuneSelf {
 			return true
 		}
 	}

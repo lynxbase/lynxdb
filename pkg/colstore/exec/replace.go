@@ -270,17 +270,19 @@ func (w *worker) evalRegexpReplaceRows(
 	gather := idx != nil && !srcDense
 
 	var fb flatStrOut
-	fb.begin(s, n, true, src.Valid != nil)
+	fb.beginWide(s, &w.dictHT, n, true, src.Valid != nil)
 	tmpBuf := s.buf
 
-	// processRow runs either in compact dict mode (zero-copy via Replace) or
-	// directly appends into flatCol.Data once spilled to Flat mode.
-	processRow := func(j int, v []byte) {
-		if fb.dictMode {
+	switch {
+	case !gather && src.Valid == nil && flat:
+		_ = offs[n]
+		j := 0
+		for ; j < n && fb.dictMode; j++ {
+			v := data[offs[j]:offs[j+1]]
 			if len(v) < minLen {
 				fb.put(j, v)
 
-				return
+				continue
 			}
 			if onCall != nil {
 				onCall()
@@ -288,43 +290,92 @@ func (w *worker) evalRegexpReplaceRows(
 			res, nextBuf, _ := rc.Replace(tmpBuf[:0], v, reState)
 			tmpBuf = nextBuf
 			fb.put(j, res)
+		}
+		if j < n && !fb.long {
+			c := fb.flatCol
+			outOffs := c.Offsets
+			_ = outOffs[n]
+			outData := c.Data
+			for ; j < n; j++ {
+				outOffs[j] = uint32(len(outData))
+				v := data[offs[j]:offs[j+1]]
+				if len(v) < minLen {
+					if uint64(len(outData))+uint64(len(v)) > math.MaxUint32 {
+						fb.long = true
 
-			return
-		}
-		fb.validCount++
-		if fb.valid != nil {
-			fb.valid[j>>6] |= 1 << (uint(j) & 63)
-		}
-		c := fb.flatCol
-		end := uint32(len(c.Data))
-		for r := fb.filled; r <= j; r++ {
-			c.Offsets[r] = end
-		}
-		fb.filled = j + 1
-		if len(v) < minLen {
-			if uint64(len(c.Data))+uint64(len(v)) > math.MaxUint32 {
-				fb.long = true
+						break
+					}
+					outData = append(outData, v...)
 
-				return
+					continue
+				}
+				if onCall != nil {
+					onCall()
+				}
+				outData = rc.AppendReplace(outData, v, reState)
+				if uint64(len(outData)) > math.MaxUint32 {
+					fb.long = true
+
+					break
+				}
 			}
-			c.Data = append(c.Data, v...)
+			c.Data = outData
+			fb.filled = j
+			fb.validCount = j
+		}
 
-			return
-		}
-		if onCall != nil {
-			onCall()
-		}
-		c.Data = rc.AppendReplace(c.Data, v, reState)
-		if uint64(len(c.Data)) > math.MaxUint32 {
-			fb.long = true
-		}
-	}
+	case gather && src.Valid == nil && flat:
+		sel := idx[:n]
+		j := 0
+		for ; j < n && fb.dictMode; j++ {
+			r := sel[j]
+			v := data[offs[r]:offs[r+1]]
+			if len(v) < minLen {
+				fb.put(j, v)
 
-	switch {
-	case !gather && src.Valid == nil && flat:
-		for j := 0; j < n; j++ {
-			processRow(j, data[offs[j]:offs[j+1]])
+				continue
+			}
+			if onCall != nil {
+				onCall()
+			}
+			res, nextBuf, _ := rc.Replace(tmpBuf[:0], v, reState)
+			tmpBuf = nextBuf
+			fb.put(j, res)
 		}
+		if j < n && !fb.long {
+			c := fb.flatCol
+			outOffs := c.Offsets
+			_ = outOffs[n]
+			outData := c.Data
+			for ; j < n; j++ {
+				outOffs[j] = uint32(len(outData))
+				r := sel[j]
+				v := data[offs[r]:offs[r+1]]
+				if len(v) < minLen {
+					if uint64(len(outData))+uint64(len(v)) > math.MaxUint32 {
+						fb.long = true
+
+						break
+					}
+					outData = append(outData, v...)
+
+					continue
+				}
+				if onCall != nil {
+					onCall()
+				}
+				outData = rc.AppendReplace(outData, v, reState)
+				if uint64(len(outData)) > math.MaxUint32 {
+					fb.long = true
+
+					break
+				}
+			}
+			c.Data = outData
+			fb.filled = j
+			fb.validCount = j
+		}
+
 	case !gather && src.Valid != nil:
 		words := vec.BitmapWords(n)
 		vld := src.Valid
@@ -345,13 +396,10 @@ func (w *worker) evalRegexpReplaceRows(
 				} else {
 					v = src.Bytes(j)
 				}
-				processRow(j, v)
+				tmpBuf = evalReplaceFlatRow(&fb, rc, onCall, minLen, reState, tmpBuf, j, v)
 			}
 		}
-	case gather && src.Valid == nil && flat:
-		for j, r := range idx[:n] {
-			processRow(j, data[offs[r]:offs[r+1]])
-		}
+
 	default:
 		for j := 0; j < n; j++ {
 			r := j
@@ -367,13 +415,68 @@ func (w *worker) evalRegexpReplaceRows(
 			} else {
 				v = src.Bytes(r)
 			}
-			processRow(j, v)
+			tmpBuf = evalReplaceFlatRow(&fb, rc, onCall, minLen, reState, tmpBuf, j, v)
 		}
 	}
 
 	s.buf = tmpBuf
 
 	return fb.finish()
+}
+
+func evalReplaceFlatRow(
+	fb *flatStrOut,
+	rc *regex.Replacer,
+	onCall func(),
+	minLen int,
+	reState *regex.State,
+	tmpBuf []byte,
+	j int,
+	v []byte,
+) []byte {
+	if fb.dictMode {
+		if len(v) < minLen {
+			fb.put(j, v)
+
+			return tmpBuf
+		}
+		if onCall != nil {
+			onCall()
+		}
+		res, nextBuf, _ := rc.Replace(tmpBuf[:0], v, reState)
+		fb.put(j, res)
+
+		return nextBuf
+	}
+	fb.validCount++
+	if fb.valid != nil {
+		fb.valid[j>>6] |= 1 << (uint(j) & 63)
+	}
+	c := fb.flatCol
+	end := uint32(len(c.Data))
+	for r := fb.filled; r <= j; r++ {
+		c.Offsets[r] = end
+	}
+	fb.filled = j + 1
+	if len(v) < minLen {
+		if uint64(len(c.Data))+uint64(len(v)) > math.MaxUint32 {
+			fb.long = true
+
+			return tmpBuf
+		}
+		c.Data = append(c.Data, v...)
+
+		return tmpBuf
+	}
+	if onCall != nil {
+		onCall()
+	}
+	c.Data = rc.AppendReplace(c.Data, v, reState)
+	if uint64(len(c.Data)) > math.MaxUint32 {
+		fb.long = true
+	}
+
+	return tmpBuf
 }
 
 func (w *worker) evalRegexpReplaceGeneral(

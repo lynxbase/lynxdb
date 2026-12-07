@@ -701,23 +701,19 @@ func (r *Replacer) appendDeleteAllASCII(dst, src []byte) []byte {
 // appendNonASCIIBytes appends every byte >= 0x80 of src to dst, skipping pure
 // ASCII 8-byte words in one SWAR check.
 func appendNonASCIIBytes(dst, src []byte) []byte {
-	n := len(src)
-	i := 0
-	for ; i+8 <= n; i += 8 {
-		w := binary.LittleEndian.Uint64(src[i:])
-		if w&highBit64 == 0 {
-			continue
-		}
-		// Copy high-bit bytes from this 8-byte chunk.
-		chunk := src[i : i+8]
-		for k := 0; k < 8; k++ {
-			if c := chunk[k]; c >= utf8.RuneSelf {
-				dst = append(dst, c)
+	for len(src) >= 8 {
+		_ = src[7]
+		if binary.LittleEndian.Uint64(src)&highBit64 != 0 {
+			for k := 0; k < 8; k++ {
+				if c := src[k]; c >= utf8.RuneSelf {
+					dst = append(dst, c)
+				}
 			}
 		}
+		src = src[8:]
 	}
-	for ; i < n; i++ {
-		if c := src[i]; c >= utf8.RuneSelf {
+	for _, c := range src {
+		if c >= utf8.RuneSelf {
 			dst = append(dst, c)
 		}
 	}
@@ -1150,12 +1146,43 @@ func (r *Replacer) replaceGeneralClass(dst, src []byte, plus bool) ([]byte, []by
 
 func (r *Replacer) replaceAnchoredWhole(dst, src []byte, st *State) ([]byte, []byte, bool) {
 	p := r.prog
-	if len(p.anchorPfx) > 0 && !hasPrefixFold(src, p.anchorPfx, p.anchorPfxMask) {
+	lp := p.linear
+	if !lp.anchoredLit && len(p.anchorPfx) > 0 && !hasPrefixFold(src, p.anchorPfx, p.anchorPfxMask) {
 		return src, dst, false
 	}
-	m := p.linear.find(src, 0, r.needCaps, st)
-	if m == nil {
-		return src, dst, false
+	// Fast stack-allocated capture path for common small capture counts (e.g. Q29 "$1").
+	var stackCaps [8]int
+	var m []int
+	if r.needCaps <= len(stackCaps) {
+		startPC, pos0 := 0, 0
+		if lp.anchoredLit {
+			inst0 := &lp.ops[0]
+			if !matchLitInst(src, 0, inst0) {
+				return src, dst, false
+			}
+			startPC = 1
+			pos0 = len(inst0.litStr)
+		}
+		caps := stackCaps[:r.needCaps]
+		for i := range caps {
+			caps[i] = -1
+		}
+		endPos, _, ok := lp.execFrom(src, startPC, pos0, caps)
+		if !ok {
+			return src, dst, false
+		}
+		if r.needCaps > 0 {
+			caps[0] = 0
+			if r.needCaps > 1 {
+				caps[1] = endPos
+			}
+		}
+		m = caps
+	} else {
+		m = lp.find(src, 0, r.needCaps, st)
+		if m == nil {
+			return src, dst, false
+		}
 	}
 	// Single group reference (e.g. Q29 "$1"): zero-copy subslice of src!
 	if g := r.singleGroup; g >= 0 {

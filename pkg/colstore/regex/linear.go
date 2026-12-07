@@ -2,6 +2,7 @@ package regex
 
 import (
 	"bytes"
+	"encoding/binary"
 	"regexp/syntax"
 	"unicode"
 	"unicode/utf8"
@@ -29,8 +30,10 @@ const (
 type linInst struct {
 	op          linOp
 	lit         []byte
+	litStr      string
+	litVal      uint32   // packed little-endian bytes for len(lit) == 4
 	ascii       asciiSet // matching set for linASCII*, excluded set for linNegASCII*
-	excl        byte     // excluded byte for linNegByte*
+	excl        byte     // excluded byte for linNegByte* (and lit[0] for len==1)
 	count       int      // min count for linASCIIPlus (>=1) or exact count for linASCIIExact
 	capSlot     int      // slot index in caps for linCapStart / linCapEnd
 	noBacktrack bool     // for linOptLit: true when skipping cannot match next inst
@@ -46,13 +49,14 @@ const (
 )
 
 type linearProg struct {
-	ops       []linInst
-	entry     linEntry
-	numCap    int
-	firstOp   int      // index of first non-capture instruction
-	prefix    []byte   // ops[firstOp].lit for linEntryPrefix
-	leadASCII asciiSet // ops[firstOp].ascii for linEntryLeadClass
-	hasOptLit bool
+	ops         []linInst
+	entry       linEntry
+	numCap      int
+	firstOp     int      // index of first non-capture instruction
+	prefix      []byte   // ops[firstOp].lit for linEntryPrefix
+	leadASCII   asciiSet // ops[firstOp].ascii for linEntryLeadClass
+	hasOptLit   bool
+	anchoredLit bool // true when entry==linEntryAnchored && firstOp==0 && ops[0].op==linLit
 }
 
 const maxLinearOptLits = 4
@@ -228,10 +232,12 @@ func compileLinear(re *syntax.Regexp, numCap int) *linearProg {
 		}
 	}
 
-	// Verify barrier-disjointness for every variable-length repeat so intra-run
-	// backtracking is never needed.
+	// Precompute packed literal match fields and verify barrier-disjointness for
+	// every variable-length repeat so intra-run backtracking is never needed.
 	for i := range ops {
 		switch ops[i].op {
+		case linLit:
+			initLitInst(&ops[i])
 		case linASCIIPlus, linASCIIStar, linNegBytePlus, linNegByteStar,
 			linNegASCIIPlus, linNegASCIIStar, linAnyPlus, linAnyStar:
 			next := nextNonCap(ops, i+1)
@@ -239,6 +245,7 @@ func compileLinear(re *syntax.Regexp, numCap int) *linearProg {
 				return nil
 			}
 		case linOptLit:
+			initLitInst(&ops[i])
 			// Check whether taking the optional literal can ever overlap with
 			// skipping it; if next is a literal starting with a different byte,
 			// skipping cannot succeed where the optional literal matched.
@@ -262,13 +269,25 @@ func compileLinear(re *syntax.Regexp, numCap int) *linearProg {
 	}
 
 	return &linearProg{
-		ops:       ops,
-		entry:     entry,
-		numCap:    numCap,
-		firstOp:   firstOp,
-		prefix:    prefix,
-		leadASCII: leadASCII,
-		hasOptLit: optCount > 0,
+		ops:         ops,
+		entry:       entry,
+		numCap:      numCap,
+		firstOp:     firstOp,
+		prefix:      prefix,
+		leadASCII:   leadASCII,
+		hasOptLit:   optCount > 0,
+		anchoredLit: entry == linEntryAnchored && firstOp == 0 && ops[0].op == linLit,
+	}
+}
+
+func initLitInst(inst *linInst) {
+	lit := inst.lit
+	inst.litStr = string(lit)
+	switch len(lit) {
+	case 1:
+		inst.excl = lit[0]
+	case 4:
+		inst.litVal = binary.LittleEndian.Uint32(lit)
 	}
 }
 
@@ -509,6 +528,47 @@ type linFrame struct {
 }
 
 func (lp *linearProg) find(src []byte, startPos, ncap int, st *State) []int {
+	if lp.entry == linEntryAnchored {
+		if startPos != 0 {
+			return nil
+		}
+		startPC, pos0 := 0, 0
+		if lp.anchoredLit {
+			inst0 := &lp.ops[0]
+			if !matchLitInst(src, 0, inst0) {
+				return nil
+			}
+			startPC = 1
+			pos0 = len(inst0.lit)
+		}
+		var caps []int
+		if ncap > 0 {
+			if cap(st.matchCap) < ncap {
+				st.matchCap = make([]int, ncap)
+			} else {
+				st.matchCap = st.matchCap[:ncap]
+			}
+			caps = st.matchCap[:ncap]
+			for i := range caps {
+				caps[i] = -1
+			}
+		}
+		endPos, _, ok := lp.execFrom(src, startPC, pos0, caps)
+		if !ok {
+			return nil
+		}
+		if ncap > 0 {
+			caps[0] = 0
+			if ncap > 1 {
+				caps[1] = endPos
+			}
+
+			return caps
+		}
+
+		return emptyMatchSentinel
+	}
+
 	var caps []int
 	if ncap > 0 {
 		if cap(st.matchCap) < ncap {
@@ -523,25 +583,6 @@ func (lp *linearProg) find(src []byte, startPos, ncap int, st *State) []int {
 	}
 
 	switch lp.entry {
-	case linEntryAnchored:
-		if startPos != 0 {
-			return nil
-		}
-		endPos, _, ok := lp.execFrom(src, 0, caps)
-		if !ok {
-			return nil
-		}
-		if ncap > 0 {
-			caps[0] = 0
-			if ncap > 1 {
-				caps[1] = endPos
-			}
-
-			return caps
-		}
-
-		return emptyMatchSentinel
-
 	case linEntryPrefix:
 		pfx := lp.prefix
 		end := len(src)
@@ -552,7 +593,7 @@ func (lp *linearProg) find(src []byte, startPos, ncap int, st *State) []int {
 				return nil
 			}
 			pos += adv
-			endPos, _, ok := lp.execFrom(src, pos, caps)
+			endPos, _, ok := lp.execFrom(src, 0, pos, caps)
 			if ok {
 				if ncap > 0 {
 					caps[0] = pos
@@ -604,7 +645,7 @@ func (lp *linearProg) find(src []byte, startPos, ncap int, st *State) []int {
 			if pos >= end {
 				return nil
 			}
-			endPos, leadEnd, ok := lp.execFrom(src, pos, caps)
+			endPos, leadEnd, ok := lp.execFrom(src, 0, pos, caps)
 			if ok {
 				if ncap > 0 {
 					caps[0] = pos
@@ -638,28 +679,27 @@ func (lp *linearProg) find(src []byte, startPos, ncap int, st *State) []int {
 	return nil
 }
 
-func matchLit(src []byte, pos int, lit []byte) bool {
-	n := len(lit)
-	if pos+n > len(src) {
+// matchLitInst checks whether src[pos:] begins with inst's literal. Kept under
+// Go's inline cost budget (80) so it inlines directly into execFrom and find.
+func matchLitInst(src []byte, pos int, inst *linInst) bool {
+	rem := src[pos:]
+	n := len(inst.litStr)
+	if len(rem) < n {
 		return false
 	}
-	switch n {
-	case 1:
-		return src[pos] == lit[0]
-	case 2:
-		return src[pos] == lit[0] && src[pos+1] == lit[1]
-	case 3:
-		return src[pos] == lit[0] && src[pos+1] == lit[1] && src[pos+2] == lit[2]
-	case 4:
-		return src[pos] == lit[0] && src[pos+1] == lit[1] && src[pos+2] == lit[2] && src[pos+3] == lit[3]
-	default:
-		return bytes.Equal(src[pos:pos+n], lit)
+	if n == 1 {
+		return rem[0] == inst.excl
 	}
+	if n == 4 {
+		return binary.LittleEndian.Uint32(rem) == inst.litVal
+	}
+
+	return string(rem[:n]) == inst.litStr
 }
 
-// execFrom executes lp starting at startPos in src. On failure it also returns
-// leadEnd (the end of ops[firstOp]'s run for linEntryLeadClass).
-func (lp *linearProg) execFrom(src []byte, startPos int, caps []int) (endPos, leadEnd int, ok bool) {
+// execFrom executes lp starting at (startPC, startPos) in src. On failure it
+// also returns leadEnd (the end of ops[firstOp]'s run for linEntryLeadClass).
+func (lp *linearProg) execFrom(src []byte, startPC, startPos int, caps []int) (endPos, leadEnd int, ok bool) {
 	ops := lp.ops
 	nops := len(ops)
 	end := len(src)
@@ -668,27 +708,25 @@ func (lp *linearProg) execFrom(src []byte, startPos int, caps []int) (endPos, le
 	var frames [maxLinearOptLits]linFrame
 	sp := 0
 
-	pc := 0
+	pc := startPC
 	pos := startPos
 
 	for pc < nops {
 		inst := &ops[pc]
 		switch inst.op {
 		case linLit:
-			lit := inst.lit
-			if !matchLit(src, pos, lit) {
+			if !matchLitInst(src, pos, inst) {
 				goto Fail
 			}
-			pos += len(lit)
+			pos += len(inst.litStr)
 
 		case linOptLit:
-			lit := inst.lit
-			if matchLit(src, pos, lit) {
+			if matchLitInst(src, pos, inst) {
 				if !inst.noBacktrack {
 					frames[sp] = linFrame{pc: pc + 1, pos: pos, resetCaps: inst.resetCaps}
 					sp++
 				}
-				pos += len(lit)
+				pos += len(inst.litStr)
 			}
 
 		case linASCIIPlus:

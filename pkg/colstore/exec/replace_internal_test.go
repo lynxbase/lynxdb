@@ -316,3 +316,99 @@ func TestOpRegexpReplaceCSESeparation(t *testing.T) {
 		t.Fatalf("negative held bytes: %d", w.held())
 	}
 }
+
+func TestFlatStrOutWideDictAndSpill(t *testing.T) {
+	t.Run("promotes_to_codes16_with_nulls_and_empty_fastpath", func(t *testing.T) {
+		const n = 4096
+		var s scalarOut
+		var wideHT []uint32
+		var fb flatStrOut
+		fb.beginWide(&s, &wideHT, n, true, true)
+
+		want := make([]string, n)
+		valid := make([]bool, n)
+		for j := 0; j < n; j++ {
+			if j%17 == 0 {
+				continue
+			}
+			valid[j] = true
+			if j%5 == 0 {
+				// Distinct value every 5 rows (~400 total < 2048, crossing 256 after row 1280 >= 1024).
+				want[j] = fmt.Sprintf("dom-%04d.example.com", (j/5)%400)
+			} else {
+				want[j] = ""
+			}
+			fb.put(j, []byte(want[j]))
+		}
+		op, err := fb.finish()
+		if err != nil {
+			t.Fatal(err)
+		}
+		col := op.cols[vec.KindString]
+		if col == nil || col.Layout != vec.Dict || len(col.Codes8) != 0 || len(col.Codes16) != n {
+			t.Fatalf("expected Codes16 Dict, got layout=%v codes8=%d codes16=%d", col.Layout, len(col.Codes8), len(col.Codes16))
+		}
+		if col.DictLen() != 401 {
+			t.Fatalf("DictLen = %d, want 401", col.DictLen())
+		}
+		for j := 0; j < n; j++ {
+			if col.IsValid(j) != valid[j] {
+				t.Fatalf("row %d valid = %v, want %v", j, col.IsValid(j), valid[j])
+			}
+			if !valid[j] {
+				if col.Codes16[j] != 0 {
+					t.Fatalf("null row %d code16 = %d, want 0", j, col.Codes16[j])
+				}
+				continue
+			}
+			if got := string(col.Bytes(j)); got != want[j] {
+				t.Fatalf("row %d = %q, want %q", j, got, want[j])
+			}
+		}
+	})
+
+	t.Run("promotes_to_codes16_then_spills_to_flat_with_nulls", func(t *testing.T) {
+		const n = 16384
+		var s scalarOut
+		var wideHT []uint32
+		var fb flatStrOut
+		fb.beginWide(&s, &wideHT, n, true, true)
+
+		want := make([]string, n)
+		valid := make([]bool, n)
+		uniq := 0
+		for j := 0; j < n; j++ {
+			if j%23 == 0 {
+				continue
+			}
+			valid[j] = true
+			if j%6 == 0 {
+				// ~2730 unique strings: crosses 256 at j~1536 (>=1024 -> promotes to Codes16),
+				// then crosses 2048 at j~12288 -> spills from Codes16 to Flat.
+				want[j] = fmt.Sprintf("uniq-%05d", uniq)
+				uniq++
+			} else {
+				want[j] = "common"
+			}
+			fb.put(j, []byte(want[j]))
+		}
+		op, err := fb.finish()
+		if err != nil {
+			t.Fatal(err)
+		}
+		col := op.cols[vec.KindString]
+		if col == nil || col.Layout != vec.Flat {
+			t.Fatalf("expected Flat after wide spill, got layout=%v", col.Layout)
+		}
+		for j := 0; j < n; j++ {
+			if col.IsValid(j) != valid[j] {
+				t.Fatalf("row %d valid = %v, want %v", j, col.IsValid(j), valid[j])
+			}
+			if valid[j] {
+				if got := string(col.Bytes(j)); got != want[j] {
+					t.Fatalf("row %d = %q, want %q", j, got, want[j])
+				}
+			}
+		}
+	})
+}
