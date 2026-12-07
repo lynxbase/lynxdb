@@ -452,3 +452,96 @@ func TestScanJSONPathsZeroAlloc(t *testing.T) {
 		t.Fatalf("scanVariantPaths allocated %.1f times per call, want 0", varAllocs)
 	}
 }
+
+func TestScanJSONOptimizerEdgeCases(t *testing.T) {
+	t.Run("non_ascii_and_invalid_utf8_across_word_alignments", func(t *testing.T) {
+		for pad := 0; pad < 10; pad++ {
+			pbytes := make([]byte, pad)
+			for i := range pbytes {
+				pbytes[i] = 'a'
+			}
+			prefix := string(pbytes)
+			// Invalid UTF-8 byte 0xff at every mod-8 alignment inside a string value
+			// must be replaced with U+FFFD, matching encoding/json.
+			doc := append([]byte(`{"k":"`+prefix), 0xff)
+			doc = append(doc, []byte(`","ascii":"`+prefix+`","юникод":"привет"}`)...)
+			specs := []*JSONSpec{
+				CompileJSONSpec([]string{"$.k"}, false),
+				CompileJSONSpec([]string{"$.ascii"}, false),
+				CompileJSONSpec([]string{"$['юникод']"}, false),
+			}
+			trie := compileJSONTrie(specs)
+			var sc jsonScratch
+			vals, ok := sc.scanJSONPaths(doc, trie)
+			if !ok {
+				t.Fatalf("pad=%d: scanJSONPaths failed", pad)
+			}
+			assertValEq(t, "k", vals[0], Value{Kind: vec.KindString, Bytes: []byte(prefix + "\ufffd")})
+			assertValEq(t, "ascii", vals[1], Value{Kind: vec.KindString, Bytes: []byte(prefix)})
+			assertValEq(t, "unicode", vals[2], Value{Kind: vec.KindString, Bytes: []byte("привет")})
+		}
+	})
+
+	t.Run("long_keys_empty_key_and_many_keys_map", func(t *testing.T) {
+		lk := make([]byte, 72)
+		lk[0], lk[1] = 'k', '_'
+		for i := 2; i < len(lk); i++ {
+			lk[i] = 'x'
+		}
+		longKey := string(lk)
+		doc := []byte(`{"":"empty","k0":0,"k1":1,"k2":2,"k3":3,"k4":4,"k5":5,"k6":6,"k7":7,"k8":8,"k9":9,"` + longKey + `":"long","skip":"no"}`)
+		paths := []string{"$['']", "$.k0", "$.k1", "$.k2", "$.k3", "$.k4", "$.k5", "$.k6", "$.k7", "$.k8", "$.k9", "$['" + longKey + "']"}
+		specs := make([]*JSONSpec, len(paths))
+		for i, p := range paths {
+			specs[i] = CompileJSONSpec([]string{p}, false)
+		}
+		trie := compileJSONTrie(specs)
+		var sc jsonScratch
+		vals, ok := sc.scanJSONPaths(doc, trie)
+		if !ok {
+			t.Fatal("scanJSONPaths failed")
+		}
+		assertValEq(t, "empty", vals[0], Value{Kind: vec.KindString, Bytes: []byte("empty")})
+		assertValEq(t, "k9", vals[10], Value{Kind: vec.KindInt, Int: 9})
+		assertValEq(t, "long", vals[11], Value{Kind: vec.KindString, Bytes: []byte("long")})
+	})
+
+	t.Run("nested_duplicate_object_clears_previous_children", func(t *testing.T) {
+		doc := []byte(`{"u":{"a":"old","b":"keep_no"},"u":{"b":"new"}}`)
+		specs := []*JSONSpec{
+			CompileJSONSpec([]string{"$.u.a"}, false),
+			CompileJSONSpec([]string{"$.u.b"}, false),
+		}
+		trie := compileJSONTrie(specs)
+		var sc jsonScratch
+		vals, ok := sc.scanJSONPaths(doc, trie)
+		if !ok {
+			t.Fatal("scanJSONPaths failed")
+		}
+		assertValEq(t, "u.a", vals[0], Value{})
+		assertValEq(t, "u.b", vals[1], Value{Kind: vec.KindString, Bytes: []byte("new")})
+	})
+}
+
+func BenchmarkScanJSONPaths(b *testing.B) {
+	smallDoc := []byte(`{"req_id":"req-000123","svc":"api-gw","status":200,"latency_ms":12.25,"ok":true,"user":{"id":"u-42","plan":"create","region":"us-east"},"headers":{"ua":"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36","accept":"application/json","x_forwarded_for":"10.0.1.7","trace":"00-0000007b00000ee3-01"},"tags":["t1","t2","t3"],"debug":{"build":"2026.12.3","host":"node-023","pod":"pod-0123","pad":"abcdefghijklmnopqrstuvwxyz0123456789"}}`)
+	specs := []*JSONSpec{
+		CompileJSONSpec([]string{"$.svc"}, false),
+		CompileJSONSpec([]string{"$.status"}, false),
+		CompileJSONSpec([]string{"$.user.region"}, false),
+		CompileJSONSpec([]string{"$.ok"}, false),
+	}
+	trie := compileJSONTrie(specs)
+	var sc jsonScratch
+	if _, ok := sc.scanJSONPaths(smallDoc, trie); !ok {
+		b.Fatal("warmup failed")
+	}
+	b.SetBytes(int64(len(smallDoc)))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, ok := sc.scanJSONPaths(smallDoc, trie); !ok {
+			b.Fatal("scan failed")
+		}
+	}
+}

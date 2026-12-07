@@ -311,7 +311,9 @@ type jsonIndexEdge struct {
 type jsonTrieNode struct {
 	targets           []jsonTarget
 	keys              []jsonKeyEdge
-	keyMap            map[string]*jsonTrieNode
+	keyEdgeIdx        map[string]int
+	keyLenMask        uint64          // bit min(len(key), 63) set for each key in keys
+	keyFirstMask      [4]uint64       // bitmask over first byte for non-empty keys
 	indices           []jsonIndexEdge // sorted ascending non-negative indices
 	negIdx            []jsonIndexEdge // negative indices
 	wild              *jsonTrieNode
@@ -323,18 +325,59 @@ func (n *jsonTrieNode) hasChildren() bool {
 	return len(n.keys) > 0 || len(n.indices) > 0 || len(n.negIdx) > 0 || n.wild != nil
 }
 
-func (n *jsonTrieNode) lookupKey(k []byte) *jsonTrieNode {
-	if n.keyMap != nil {
-		return n.keyMap[string(k)]
-	}
+func (n *jsonTrieNode) lookupKeyIndex(k []byte) (int, *jsonTrieNode) {
 	klen := len(k)
-	for i := range n.keys {
-		if len(n.keys[i].key) == klen && string(k) == n.keys[i].key {
-			return n.keys[i].node
+	if klen < 63 {
+		if n.keyLenMask&(uint64(1)<<klen) == 0 {
+			return -1, nil
+		}
+	} else if n.keyLenMask&(uint64(1)<<63) == 0 {
+		return -1, nil
+	}
+	if klen > 0 {
+		b0 := k[0]
+		if n.keyFirstMask[b0>>6]&(uint64(1)<<(b0&63)) == 0 {
+			return -1, nil
 		}
 	}
 
-	return nil
+	return n.lookupKeyMatch(k)
+}
+
+func (n *jsonTrieNode) lookupKeyMatch(k []byte) (int, *jsonTrieNode) {
+	klen := len(k)
+	if n.keyEdgeIdx != nil {
+		if idx, ok := n.keyEdgeIdx[string(k)]; ok {
+			return idx, n.keys[idx].node
+		}
+
+		return -1, nil
+	}
+	if klen > 0 {
+		b0 := k[0]
+		bLast := k[klen-1]
+		for i := range n.keys {
+			ek := n.keys[i].key
+			if len(ek) == klen && ek[0] == b0 && ek[klen-1] == bLast && string(k) == ek {
+				return i, n.keys[i].node
+			}
+		}
+
+		return -1, nil
+	}
+	for i := range n.keys {
+		if len(n.keys[i].key) == 0 {
+			return i, n.keys[i].node
+		}
+	}
+
+	return -1, nil
+}
+
+func (n *jsonTrieNode) lookupKey(k []byte) *jsonTrieNode {
+	_, node := n.lookupKeyIndex(k)
+
+	return node
 }
 
 type jsonOutMode uint8
@@ -361,10 +404,11 @@ type jsonOutPlan struct {
 // jsonTrie is a compiled multi-path extraction plan shared across all outputs
 // of a jsonGroup.
 type jsonTrie struct {
-	root          jsonTrieNode
-	outputs       []jsonOutPlan
-	numSingle     int
-	numCollectors int
+	root            jsonTrieNode
+	outputs         []jsonOutPlan
+	numSingle       int
+	numCollectors   int
+	allDirectSingle bool
 }
 
 // compileJSONTrie compiles the specs of all outputs in a jsonGroup into a
@@ -495,15 +539,36 @@ func compileJSONTrie(specs []*JSONSpec) *jsonTrie {
 	}
 
 	finalizeTrieNode(&t.root)
+	direct := true
+	for i, op := range t.outputs {
+		if op.mode != outSingle || op.slot != i {
+			direct = false
+
+			break
+		}
+	}
+	t.allDirectSingle = direct
 
 	return t
 }
 
 func finalizeTrieNode(n *jsonTrieNode) {
-	if len(n.keys) > 8 {
-		n.keyMap = make(map[string]*jsonTrieNode, len(n.keys))
-		for _, e := range n.keys {
-			n.keyMap[e.key] = e.node
+	for i, e := range n.keys {
+		kl := len(e.key)
+		if kl < 63 {
+			n.keyLenMask |= uint64(1) << kl
+		} else {
+			n.keyLenMask |= uint64(1) << 63
+		}
+		if kl > 0 {
+			b0 := e.key[0]
+			n.keyFirstMask[b0>>6] |= uint64(1) << (b0 & 63)
+		}
+		if len(n.keys) > 8 {
+			if n.keyEdgeIdx == nil {
+				n.keyEdgeIdx = make(map[string]int, len(n.keys))
+			}
+			n.keyEdgeIdx[e.key] = i
 		}
 	}
 	if len(n.indices) > 1 {
@@ -617,7 +682,9 @@ func (s *jsonScratch) resetForRow(trie *jsonTrie) {
 		s.single = make([]jsonCaptured, trie.numSingle)
 	} else {
 		s.single = s.single[:trie.numSingle]
-		clear(s.single)
+		for i := range s.single {
+			s.single[i].kind = KindAny
+		}
 	}
 	if trie.numCollectors > 0 {
 		if cap(s.collectors) < trie.numCollectors {
@@ -697,6 +764,29 @@ func (s *jsonScratch) materializeOutputs(trie *jsonTrie) []Value {
 		s.results = make([]Value, len(outs))
 	} else {
 		s.results = s.results[:len(outs)]
+	}
+	if trie.allDirectSingle {
+		single := s.single
+		valBuf := s.valBuf
+		results := s.results
+		for i := range outs {
+			c := &single[i]
+			if c.kind == KindAny {
+				results[i] = Value{}
+				continue
+			}
+			v := Value{Kind: c.kind, Bool: c.b, Int: c.i, Float: c.f}
+			if c.kind == vec.KindString || c.kind == vec.KindVariant {
+				if c.fromScratch {
+					v.Bytes = valBuf[c.scratchOff : c.scratchOff+c.scratchLen]
+				} else {
+					v.Bytes = c.raw
+				}
+			}
+			results[i] = v
+		}
+
+		return results
 	}
 	for i, op := range outs {
 		switch op.mode {
@@ -786,6 +876,11 @@ func skipJSONSpace(src []byte, p int) int {
 	if p < len(src) && src[p] > ' ' {
 		return p
 	}
+
+	return skipJSONBlanks(src, p)
+}
+
+func skipJSONBlanks(src []byte, p int) int {
 	for p < len(src) {
 		c := src[p]
 		if c != ' ' && c != '\n' && c != '\r' && c != '\t' {
@@ -797,81 +892,161 @@ func skipJSONSpace(src []byte, p int) int {
 	return p
 }
 
-// scanJSONStringBounds scans a JSON string starting at the opening '"' at p,
-// returning the inner byte bounds [start:end], next position after closing '"',
-// whether backslash escapes were seen, and syntax validity.
-func scanJSONStringBounds(src []byte, p int) (start, end, next int, escaped, ok bool) {
+// skipJSONString validates and skips a JSON string starting at the opening '"'
+// at p, returning the offset immediately after the closing '"'.
+func skipJSONString(src []byte, p int) (int, bool) {
 	p++ // consume '"'
-	start = p
 	for p+8 <= len(src) {
 		w := binary.LittleEndian.Uint64(src[p:])
 		q := w ^ (jsonLowBits * '"')
 		e := w ^ (jsonLowBits * '\\')
-		m := ((w - jsonLowBits*0x20) &^ w & jsonHighBits) |
-			((q - jsonLowBits) &^ q & jsonHighBits) |
-			((e - jsonLowBits) &^ e & jsonHighBits)
+		m := (((w - jsonLowBits*0x20) &^ w) | ((q - jsonLowBits) &^ q) | ((e - jsonLowBits) &^ e)) & jsonHighBits
 		if m != 0 {
-			p += bits.TrailingZeros64(m) >> 3
-			c := src[p]
+			shift := uint(bits.TrailingZeros64(m) &^ 7)
+			byteOff := int(shift >> 3)
+			c := byte(w >> shift)
 			if c == '"' {
-				return start, p, p + 1, false, true
+				return p + byteOff + 1, true
 			}
 			if c == '\\' {
-				return scanJSONEscapedString(src, start, p)
+				return skipJSONEscapedString(src, p+byteOff)
 			}
 
-			return 0, 0, 0, false, false
+			return 0, false
 		}
 		p += 8
 	}
 	for p < len(src) {
 		c := src[p]
 		if c == '"' {
-			return start, p, p + 1, false, true
+			return p + 1, true
 		}
 		if c == '\\' {
-			return scanJSONEscapedString(src, start, p)
+			return skipJSONEscapedString(src, p)
 		}
 		if c < 0x20 {
-			return 0, 0, 0, false, false
+			return 0, false
 		}
 		p++
 	}
 
-	return 0, 0, 0, false, false
+	return 0, false
 }
 
-func scanJSONEscapedString(src []byte, start, p int) (int, int, int, bool, bool) {
+func skipJSONEscapedString(src []byte, p int) (int, bool) {
 	for p < len(src) {
 		c := src[p]
 		if c == '"' {
-			return start, p, p + 1, true, true
+			return p + 1, true
 		}
 		if c == '\\' {
 			if p+1 >= len(src) {
-				return 0, 0, 0, false, false
+				return 0, false
 			}
 			switch src[p+1] {
 			case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
 				p += 2
 			case 'u':
 				if p+6 > len(src) || !isHex4(src[p+2:p+6]) {
-					return 0, 0, 0, false, false
+					return 0, false
 				}
 				p += 6
 			default:
-				return 0, 0, 0, false, false
+				return 0, false
 			}
 
 			continue
 		}
 		if c < 0x20 {
-			return 0, 0, 0, false, false
+			return 0, false
 		}
 		p++
 	}
 
-	return 0, 0, 0, false, false
+	return 0, false
+}
+
+// scanJSONStringBounds scans a JSON string starting at the opening '"' at p,
+// returning the inner byte bounds [start:end], next position after closing '"',
+// whether backslash escapes were seen, whether any non-ASCII byte (>= 0x80) was
+// seen inside an unescaped string, and syntax validity.
+func scanJSONStringBounds(src []byte, p int) (start, end, next int, escaped, nonASCII, ok bool) {
+	p++ // consume '"'
+	start = p
+	var asciiOr uint64
+	for p+8 <= len(src) {
+		w := binary.LittleEndian.Uint64(src[p:])
+		q := w ^ (jsonLowBits * '"')
+		e := w ^ (jsonLowBits * '\\')
+		m := (((w - jsonLowBits*0x20) &^ w) | ((q - jsonLowBits) &^ q) | ((e - jsonLowBits) &^ e)) & jsonHighBits
+		if m != 0 {
+			shift := uint(bits.TrailingZeros64(m) &^ 7)
+			byteOff := int(shift >> 3)
+			c := byte(w >> shift)
+			if c == '"' {
+				prefixMask := (uint64(1) << shift) - 1
+
+				return start, p + byteOff, p + byteOff + 1, false, ((asciiOr | (w & prefixMask)) & jsonHighBits) != 0, true
+			}
+			if c == '\\' {
+				return scanJSONEscapedString(src, start, p+byteOff)
+			}
+
+			return 0, 0, 0, false, false, false
+		}
+		asciiOr |= w
+		p += 8
+	}
+	var tailOr byte
+	for p < len(src) {
+		c := src[p]
+		if c == '"' {
+			return start, p, p + 1, false, (asciiOr&jsonHighBits) != 0 || tailOr >= 0x80, true
+		}
+		if c == '\\' {
+			return scanJSONEscapedString(src, start, p)
+		}
+		if c < 0x20 {
+			return 0, 0, 0, false, false, false
+		}
+		tailOr |= c
+		p++
+	}
+
+	return 0, 0, 0, false, false, false
+}
+
+func scanJSONEscapedString(src []byte, start, p int) (int, int, int, bool, bool, bool) {
+	for p < len(src) {
+		c := src[p]
+		if c == '"' {
+			return start, p, p + 1, true, false, true
+		}
+		if c == '\\' {
+			if p+1 >= len(src) {
+				return 0, 0, 0, false, false, false
+			}
+			switch src[p+1] {
+			case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
+				p += 2
+			case 'u':
+				if p+6 > len(src) || !isHex4(src[p+2:p+6]) {
+					return 0, 0, 0, false, false, false
+				}
+				p += 6
+			default:
+				return 0, 0, 0, false, false, false
+			}
+
+			continue
+		}
+		if c < 0x20 {
+			return 0, 0, 0, false, false, false
+		}
+		p++
+	}
+
+	return 0, 0, 0, false, false, false
 }
 
 func isHex4(b []byte) bool {
@@ -1062,9 +1237,7 @@ func skipJSONValue(src []byte, p, depth int) (int, bool) {
 	}
 	switch src[p] {
 	case '"':
-		_, _, next, _, ok := scanJSONStringBounds(src, p)
-
-		return next, ok
+		return skipJSONString(src, p)
 	case '{':
 		p = skipJSONSpace(src, p+1)
 		if p < len(src) && src[p] == '}' {
@@ -1075,7 +1248,7 @@ func skipJSONValue(src []byte, p, depth int) (int, bool) {
 				return 0, false
 			}
 			var ok bool
-			if _, _, p, _, ok = scanJSONStringBounds(src, p); !ok {
+			if p, ok = skipJSONString(src, p); !ok {
 				return 0, false
 			}
 			p = skipJSONSpace(src, p)
@@ -1083,7 +1256,11 @@ func skipJSONValue(src []byte, p, depth int) (int, bool) {
 				return 0, false
 			}
 			p = skipJSONSpace(src, p+1)
-			if p, ok = skipJSONValue(src, p, depth+1); !ok {
+			if p < len(src) && src[p] == '"' {
+				if p, ok = skipJSONString(src, p); !ok {
+					return 0, false
+				}
+			} else if p, ok = skipJSONValue(src, p, depth+1); !ok {
 				return 0, false
 			}
 			p = skipJSONSpace(src, p)
@@ -1106,7 +1283,11 @@ func skipJSONValue(src []byte, p, depth int) (int, bool) {
 		}
 		for {
 			var ok bool
-			if p, ok = skipJSONValue(src, p, depth+1); !ok {
+			if p < len(src) && src[p] == '"' {
+				if p, ok = skipJSONString(src, p); !ok {
+					return 0, false
+				}
+			} else if p, ok = skipJSONValue(src, p, depth+1); !ok {
 				return 0, false
 			}
 			p = skipJSONSpace(src, p)
@@ -1183,7 +1364,7 @@ func (s *jsonScratch) scanJSONValue(src []byte, p int, n *jsonTrieNode, depth in
 
 func (s *jsonScratch) clearSubtreeSlots(n *jsonTrieNode) {
 	for _, slot := range n.subtreeSlots {
-		s.single[slot] = jsonCaptured{}
+		s.single[slot].kind = KindAny
 	}
 }
 
@@ -1195,11 +1376,12 @@ func (s *jsonScratch) scanJSONObject(src []byte, p int, n *jsonTrieNode, depth i
 	if n.wild != nil || n.hasWildDescendant {
 		return s.scanJSONObjectCollected(src, p, n, depth)
 	}
+	var seenMask uint64
 	for {
 		if p >= len(src) || src[p] != '"' {
 			return 0, false
 		}
-		ks, ke, nextP, esc, ok := scanJSONStringBounds(src, p)
+		ks, ke, nextP, esc, nonASCII, ok := scanJSONStringBounds(src, p)
 		if !ok {
 			return 0, false
 		}
@@ -1209,13 +1391,23 @@ func (s *jsonScratch) scanJSONObject(src []byte, p int, n *jsonTrieNode, depth i
 		}
 		p = skipJSONSpace(src, p+1)
 		key := src[ks:ke]
-		if esc || !utf8.Valid(key) {
+		if esc || (nonASCII && !utf8.Valid(key)) {
 			s.keyBuf = unescapeJSON(s.keyBuf[:0], key)
 			key = s.keyBuf
 		}
-		if child := n.lookupKey(key); child != nil {
-			s.clearSubtreeSlots(child)
+		if edgeIdx, child := n.lookupKeyIndex(key); child != nil {
+			if edgeIdx < 64 {
+				bit := uint64(1) << edgeIdx
+				if seenMask&bit != 0 {
+					s.clearSubtreeSlots(child)
+				}
+				seenMask |= bit
+			} else {
+				s.clearSubtreeSlots(child)
+			}
 			p, ok = s.scanJSONValue(src, p, child, depth+1)
+		} else if p < len(src) && src[p] == '"' {
+			p, ok = skipJSONString(src, p)
 		} else {
 			p, ok = skipJSONValue(src, p, depth+1)
 		}
@@ -1251,7 +1443,7 @@ func (s *jsonScratch) scanJSONObjectCollected(src []byte, p int, n *jsonTrieNode
 		if p >= len(src) || src[p] != '"' {
 			return 0, false
 		}
-		ks, ke, nextP, esc, ok := scanJSONStringBounds(src, p)
+		ks, ke, nextP, esc, nonASCII, ok := scanJSONStringBounds(src, p)
 		if !ok {
 			return 0, false
 		}
@@ -1266,7 +1458,7 @@ func (s *jsonScratch) scanJSONObjectCollected(src []byte, p int, n *jsonTrieNode
 		}
 		valEnd := p
 		f := jsonObjField{valStart: valStart, valEnd: valEnd}
-		if esc || !utf8.Valid(src[ks:ke]) {
+		if esc || (nonASCII && !utf8.Valid(src[ks:ke])) {
 			off := len(s.keyPool)
 			s.keyPool = unescapeJSON(s.keyPool, src[ks:ke])
 			f.keyStart, f.keyEnd, f.keyPool = off, len(s.keyPool), true
@@ -1459,12 +1651,12 @@ func (s *jsonScratch) captureJSONLeaf(src []byte, p int, targets []jsonTarget, d
 	}
 	switch src[p] {
 	case '"':
-		ks, ke, next, esc, ok := scanJSONStringBounds(src, p)
+		ks, ke, next, esc, nonASCII, ok := scanJSONStringBounds(src, p)
 		if !ok {
 			return 0, false
 		}
 		raw := src[ks:ke]
-		needUnescape := esc || !utf8.Valid(raw)
+		needUnescape := esc || (nonASCII && !utf8.Valid(raw))
 		var decodedOff, decodedLen int
 		var decodedReady bool
 		var jsonOff, jsonLen int
@@ -1644,9 +1836,9 @@ func (s *jsonScratch) appendCanonicalJSONAt(dst, src []byte, p int) ([]byte, int
 	p = skipJSONSpace(src, p)
 	switch src[p] {
 	case '"':
-		ks, ke, next, esc, _ := scanJSONStringBounds(src, p)
+		ks, ke, next, esc, nonASCII, _ := scanJSONStringBounds(src, p)
 		raw := src[ks:ke]
-		if !esc && utf8.Valid(raw) {
+		if !esc && (!nonASCII || utf8.Valid(raw)) {
 			return append(dst, src[p:next]...), next
 		}
 		s.keyBuf = unescapeJSON(s.keyBuf[:0], raw)
@@ -1664,13 +1856,13 @@ func (s *jsonScratch) appendCanonicalJSONAt(dst, src []byte, p int) ([]byte, int
 			s.keyPool = s.keyPool[:keyBase]
 		}()
 		for {
-			ks, ke, nextP, esc, _ := scanJSONStringBounds(src, p)
+			ks, ke, nextP, esc, nonASCII, _ := scanJSONStringBounds(src, p)
 			p = skipJSONSpace(src, nextP)
 			p = skipJSONSpace(src, p+1) // skip ':'
 			valStart := p
 			p, _ = skipJSONValue(src, p, 0)
 			f := jsonObjField{valStart: valStart, valEnd: p}
-			if esc || !utf8.Valid(src[ks:ke]) {
+			if esc || (nonASCII && !utf8.Valid(src[ks:ke])) {
 				off := len(s.keyPool)
 				s.keyPool = unescapeJSON(s.keyPool, src[ks:ke])
 				f.keyStart, f.keyEnd, f.keyPool = off, len(s.keyPool), true
@@ -1743,9 +1935,9 @@ func (s *jsonScratch) appendCanonicalVariantFromJSONAt(dst, src []byte, p int) (
 	p = skipJSONSpace(src, p)
 	switch src[p] {
 	case '"':
-		ks, ke, next, esc, _ := scanJSONStringBounds(src, p)
+		ks, ke, next, esc, nonASCII, _ := scanJSONStringBounds(src, p)
 		raw := src[ks:ke]
-		if !esc && utf8.Valid(raw) {
+		if !esc && (!nonASCII || utf8.Valid(raw)) {
 			return variant.AppendString(dst, raw), next
 		}
 		s.keyBuf = unescapeJSON(s.keyBuf[:0], raw)
@@ -1764,13 +1956,13 @@ func (s *jsonScratch) appendCanonicalVariantFromJSONAt(dst, src []byte, p int) (
 			s.keyPool = s.keyPool[:keyBase]
 		}()
 		for {
-			ks, ke, nextP, esc, _ := scanJSONStringBounds(src, p)
+			ks, ke, nextP, esc, nonASCII, _ := scanJSONStringBounds(src, p)
 			p = skipJSONSpace(src, nextP)
 			p = skipJSONSpace(src, p+1)
 			valStart := p
 			p, _ = skipJSONValue(src, p, 0)
 			f := jsonObjField{valStart: valStart, valEnd: p}
-			if esc || !utf8.Valid(src[ks:ke]) {
+			if esc || (nonASCII && !utf8.Valid(src[ks:ke])) {
 				off := len(s.keyPool)
 				s.keyPool = unescapeJSON(s.keyPool, src[ks:ke])
 				f.keyStart, f.keyEnd, f.keyPool = off, len(s.keyPool), true
@@ -1925,6 +2117,7 @@ func (s *jsonScratch) scanVariantNode(val []byte, n *jsonTrieNode, depth int) bo
 		if n.wild != nil || n.hasWildDescendant {
 			return s.scanVariantObjectCollected(body, n, depth)
 		}
+		var seenMask uint64
 		for len(body) > 0 {
 			u, kn := binary.Uvarint(body)
 			if kn <= 0 || u > uint64(len(body)-kn) {
@@ -1937,8 +2130,16 @@ func (s *jsonScratch) scanVariantNode(val []byte, n *jsonTrieNode, depth int) bo
 				return false
 			}
 			vSlice := vStart[:len(vStart)-len(next)]
-			if child := n.lookupKey(key); child != nil {
-				s.clearSubtreeSlots(child)
+			if edgeIdx, child := n.lookupKeyIndex(key); child != nil {
+				if edgeIdx < 64 {
+					bit := uint64(1) << edgeIdx
+					if seenMask&bit != 0 {
+						s.clearSubtreeSlots(child)
+					}
+					seenMask |= bit
+				} else {
+					s.clearSubtreeSlots(child)
+				}
 				if !s.scanVariantNode(vSlice, child, depth+1) {
 					return false
 				}

@@ -259,24 +259,22 @@ func (w *worker) evalJSONBytesRows(g *jsonGroup, st *jsonGroupState, src *vec.Co
 	sc := &w.jsonScratch
 	flat := src.Layout == vec.Flat
 	offs, data := src.Offsets, src.Data
-	for _, out := range outs {
-		w.outs[out.slot].row.begin(n)
+	var bStack [8]*builder
+	var asVarStack [8]bool
+	var builders []*builder
+	var asVars []bool
+	if len(outs) <= len(bStack) {
+		builders = bStack[:len(outs)]
+		asVars = asVarStack[:len(outs)]
+	} else {
+		builders = make([]*builder, len(outs))
+		asVars = make([]bool, len(outs))
 	}
-
-	scanRow := func(j int, raw []byte) {
-		var vals []Value
-		var ok bool
-		if isVariant {
-			vals, ok = sc.scanVariantPaths(raw, trie)
-		} else {
-			vals, ok = sc.scanJSONPaths(raw, trie)
-		}
-		if !ok {
-			return
-		}
-		for oi, out := range outs {
-			putJSONResult(&w.outs[out.slot].row, j, vals[oi], out.spec.AsVariant)
-		}
+	for oi, out := range outs {
+		b := &w.outs[out.slot].row
+		b.begin(n)
+		builders[oi] = b
+		asVars[oi] = out.spec.AsVariant
 	}
 
 	if src.Valid != nil && (srcDense || idx == nil) {
@@ -299,7 +297,28 @@ func (w *worker) evalJSONBytesRows(g *jsonGroup, st *jsonGroupState, src *vec.Co
 				} else {
 					raw = src.Bytes(j)
 				}
-				scanRow(j, raw)
+				var vals []Value
+				var ok bool
+				if isVariant {
+					vals, ok = sc.scanVariantPaths(raw, trie)
+				} else {
+					vals, ok = sc.scanJSONPaths(raw, trie)
+				}
+				if !ok {
+					continue
+				}
+				for oi, v := range vals {
+					if v.Kind == KindAny {
+						continue
+					}
+					if v.Kind == vec.KindNull {
+						if asVars[oi] {
+							builders[oi].putNull(j)
+						}
+						continue
+					}
+					builders[oi].put(j, v)
+				}
 			}
 		}
 	} else {
@@ -317,12 +336,33 @@ func (w *worker) evalJSONBytesRows(g *jsonGroup, st *jsonGroupState, src *vec.Co
 			} else {
 				raw = src.Bytes(r)
 			}
-			scanRow(j, raw)
+			var vals []Value
+			var ok bool
+			if isVariant {
+				vals, ok = sc.scanVariantPaths(raw, trie)
+			} else {
+				vals, ok = sc.scanJSONPaths(raw, trie)
+			}
+			if !ok {
+				continue
+			}
+			for oi, v := range vals {
+				if v.Kind == KindAny {
+					continue
+				}
+				if v.Kind == vec.KindNull {
+					if asVars[oi] {
+						builders[oi].putNull(j)
+					}
+					continue
+				}
+				builders[oi].put(j, v)
+			}
 		}
 	}
 
 	for oi, out := range outs {
-		o, err := w.outs[out.slot].row.finish()
+		o, err := builders[oi].finish()
 		if err != nil {
 			return err
 		}
