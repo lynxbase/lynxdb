@@ -141,6 +141,9 @@ func (x *execution) finishAggregate(ws []*worker) ([]*sink, error) {
 			// emit reads just the global ID from each group's words.
 			own := &m.own
 			for base := 0; base < sh.table.Len(); base += mergeBatch {
+				if err := x.ctx.Err(); err != nil {
+					return err
+				}
 				groups := min(mergeBatch, sh.table.Len()-base)
 				n := groups * stride
 				own.words = wordPool.Grow(own.words[:0], n)[:n]
