@@ -294,6 +294,7 @@ func newWorker(x *execution) *worker {
 func (w *worker) release() {
 	if w.agg.table != nil {
 		w.agg.table.Release()
+		wordPool.Put(w.agg.words)
 	}
 	w.agg.coded.release()
 	w.agg.acct.ReleaseAll()

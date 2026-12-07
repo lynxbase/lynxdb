@@ -267,7 +267,12 @@ func (a *aggWorker) group(key []byte, h uint64) int {
 	}
 	a.groups++
 	if a.stride > 0 {
-		a.words = append(mem.Grow(a.w.arena, a.words, a.stride), a.plan.init...)
+		if cap(a.words)-len(a.words) < a.stride {
+			old := cap(a.words)
+			a.words = wordPool.Grow(a.words, a.stride)
+			_ = a.acct.ReserveNow(8 * int64(cap(a.words)-old))
+		}
+		a.words = append(a.words, a.plan.init...)
 		if a.plan.group >= 0 {
 			shared := a.w.x.shared.id(a.w, key, h)
 			a.global = append(mem.Grow(a.w.arena, a.global, 1), shared)
@@ -302,7 +307,7 @@ func (a *aggWorker) charge() error {
 	}
 	n := int64(a.coded.held())
 	if a.table != nil {
-		n += int64(a.table.Retained())
+		n += int64(a.table.Retained()) + 8*int64(cap(a.words))
 	}
 	for _, u := range a.users {
 		n += 8 * int64(cap(u))

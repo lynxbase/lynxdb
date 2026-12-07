@@ -457,7 +457,7 @@ func (x *execution) held() int64 {
 		if w != nil {
 			n += w.arena.Size() + w.held() + w.sink.held() + w.agg.coded.held()
 			if w.agg.table != nil {
-				n += w.agg.table.Retained()
+				n += w.agg.table.Retained() + 8*cap(w.agg.words)
 			}
 			for _, users := range w.agg.users {
 				n += 8 * cap(users)
