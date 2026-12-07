@@ -426,6 +426,68 @@ func TestShreddedJSONPredicatePushdownVariantParity(t *testing.T) {
 	}
 }
 
+func TestJSONExtractAdaptiveDictSpillParity(t *testing.T) {
+	// Exercise every jsonOutSink transition (Const, Dict, nullable Dict,
+	// cardinality spill >128, mixed-kind spill, AsVariant explicit-null spill,
+	// and byte-cap spill) across multi-block flat JSON.
+	const n = 220
+	pad := make([]byte, 200)
+	for i := range pad {
+		pad[i] = 'a' + byte(i%26)
+	}
+	docs := make([][]byte, n)
+	for i := 0; i < n; i++ {
+		mix := fmt.Sprintf(`"m%d"`, i%4)
+		if i == 140 {
+			mix = `777`
+		}
+		opt := fmt.Sprintf(`"o%d"`, i%3)
+		if i%9 == 0 {
+			opt = `null`
+		}
+		payload := fmt.Sprintf(
+			`{"const":"same","low":"l%d","opt":%s,"high":"h-%04d","mix":%s,"big":"%s-%04d"}`,
+			i%6, opt, i, mix, string(pad), i,
+		)
+		docs[i] = fmt.Appendf(nil, `{"ts":%d,"payload":%q}`, 1_700_000_000+i, payload)
+	}
+	tbl := buildTable(t, docs, "ts", layout{name: "one", blockRows: 256, parts: 1})
+	snap := tbl.Snapshot()
+	defer snap.Release()
+	rows := make([]refRow, n)
+	for i, d := range docs {
+		rows[i] = flatten(t, d, "ts")
+	}
+
+	src := exec.Col("payload", exec.KindAny)
+	plan := &exec.Project{
+		Input: &exec.Scan{},
+		Exprs: []exec.Named{
+			{Name: "_time", Expr: exec.Time()},
+			{Name: "c", Expr: exec.JSONExtract(src, exec.CompileJSONSpec([]string{"$.const"}, false))},
+			{Name: "low", Expr: exec.JSONExtract(src, exec.CompileJSONSpec([]string{"$.low"}, false))},
+			{Name: "opt", Expr: exec.JSONExtract(src, exec.CompileJSONSpec([]string{"$.opt"}, false))},
+			{Name: "opt_var", Expr: exec.JSONExtract(src, exec.CompileLiteralKeyJSONSpec([]string{"opt"}, true))},
+			{Name: "high", Expr: exec.JSONExtract(src, exec.CompileJSONSpec([]string{"$.high"}, false))},
+			{Name: "mix", Expr: exec.JSONExtract(src, exec.CompileJSONSpec([]string{"$.mix"}, false))},
+			{Name: "big", Expr: exec.JSONExtract(src, exec.CompileJSONSpec([]string{"$.big"}, false))},
+		},
+	}
+	check(t, snap, rows, plan, false, 1)
+	check(t, snap, rows, plan, false, 4)
+
+	aggPlan := &exec.Aggregate{
+		Input: &exec.Scan{
+			Filter: exec.Eq(exec.JSONExtract(src, exec.CompileJSONSpec([]string{"$.low"}, false)), exec.Str("l2")),
+		},
+		Keys: []exec.Named{
+			{Name: "opt", Expr: exec.JSONExtract(src, exec.CompileJSONSpec([]string{"$.opt"}, false))},
+		},
+		Aggs: []exec.Agg{{Name: "n", Func: exec.Count}},
+	}
+	check(t, snap, rows, aggPlan, false, 2)
+}
+
 func TestRowExprJSONExtractSinglePass(t *testing.T) {
 	src := exec.Col("s", exec.KindAny)
 	specA := exec.CompileJSONSpec([]string{"$.a"}, false)

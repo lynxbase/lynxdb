@@ -253,28 +253,242 @@ func (w *worker) evalJSONDict(g *jsonGroup, st *jsonGroupState, src *vec.Column,
 	return nil
 }
 
+const (
+	jsonDictMinRows    = 32
+	jsonDictMaxEntries = 128 // fits in uint8 Codes8 with load factor <= 0.5 in 256-slot table
+	jsonDictHTSize     = 256
+	jsonDictHTMask     = jsonDictHTSize - 1
+	jsonDictMaxBytes   = 16 << 10
+)
+
+type jsonSinkMode uint8
+
+const (
+	sinkInit jsonSinkMode = iota
+	sinkDict
+	sinkFlat
+)
+
+// jsonOutSink collects one output of evalJSONBytesRows, opportunistically
+// building a compact per-block vec.Dict/vec.Const for low-cardinality string
+// outputs and spilling cleanly to scalarOut.row when distinct count, byte
+// volume, or value kinds exceed the dictionary envelope.
+type jsonOutSink struct {
+	s          *scalarOut
+	n          int
+	asVariant  bool
+	mode       jsonSinkMode
+	entries    int
+	validCount int
+	codes      []uint8
+	valid      vec.Bitmap
+	dictData   []byte
+	dictOffs   []uint32
+	ht         [jsonDictHTSize]uint16
+}
+
+func (k *jsonOutSink) begin(s *scalarOut, n int, asVariant bool) {
+	k.s = s
+	k.n = n
+	k.asVariant = asVariant
+	k.entries = 0
+	k.validCount = 0
+	if n < jsonDictMinRows {
+		k.mode = sinkFlat
+		s.row.begin(n)
+
+		return
+	}
+	k.mode = sinkInit
+}
+
+func (k *jsonOutSink) put(j int, v Value) {
+	if v.Kind == KindAny {
+		return
+	}
+	if v.Kind == vec.KindNull {
+		if !k.asVariant {
+			return
+		}
+		switch k.mode {
+		case sinkInit:
+			k.mode = sinkFlat
+			k.s.row.begin(k.n)
+			k.s.row.putNull(j)
+		case sinkDict:
+			k.spillToFlat(j, v)
+		default:
+			k.s.row.putNull(j)
+		}
+
+		return
+	}
+	switch k.mode {
+	case sinkFlat:
+		k.s.row.put(j, v)
+
+		return
+	case sinkInit:
+		if v.Kind != vec.KindString || len(v.Bytes) > jsonDictMaxBytes {
+			k.mode = sinkFlat
+			k.s.row.begin(k.n)
+			k.s.row.put(j, v)
+
+			return
+		}
+		k.mode = sinkDict
+		k.codes = sized(k.s.codes, k.n)
+		clear(k.codes)
+		k.valid = vec.Bitmap(sized(k.s.bools, vec.BitmapWords(k.n)))
+		clear(k.valid)
+		k.dictData = append(k.s.dictData[:0], v.Bytes...)
+		k.dictOffs = append(append(k.s.dictOffs[:0], 0), uint32(len(k.dictData)))
+		clear(k.ht[:])
+		k.ht[vec.Hash(v.Bytes)&jsonDictHTMask] = 1
+		k.entries = 1
+		k.codes[j] = 0
+		k.valid.Set(j)
+		k.validCount = 1
+
+		return
+	case sinkDict:
+		if v.Kind != vec.KindString {
+			k.spillToFlat(j, v)
+
+			return
+		}
+		slot := vec.Hash(v.Bytes) & jsonDictHTMask
+		data, offs := k.dictData, k.dictOffs
+		for {
+			entry := k.ht[slot]
+			if entry == 0 {
+				if k.entries >= jsonDictMaxEntries || len(data)+len(v.Bytes) > jsonDictMaxBytes {
+					k.spillToFlat(j, v)
+
+					return
+				}
+				code := k.entries
+				k.dictData = append(data, v.Bytes...)
+				k.dictOffs = append(offs, uint32(len(k.dictData)))
+				k.ht[slot] = uint16(code + 1)
+				k.entries = code + 1
+				k.codes[j] = uint8(code)
+				k.valid.Set(j)
+				k.validCount++
+
+				return
+			}
+			code := int(entry - 1)
+			if string(data[offs[code]:offs[code+1]]) == string(v.Bytes) {
+				k.codes[j] = uint8(code)
+				k.valid.Set(j)
+				k.validCount++
+
+				return
+			}
+			slot = (slot + 1) & jsonDictHTMask
+		}
+	}
+}
+
+func (k *jsonOutSink) spillToFlat(j int, v Value) {
+	b := &k.s.row
+	b.begin(k.n)
+	data, offs, codes := k.dictData, k.dictOffs, k.codes
+	for wi := range k.valid {
+		word := k.valid[wi]
+		if word == 0 {
+			continue
+		}
+		base := wi << 6
+		for ; word != 0; word &= word - 1 {
+			r := base + bits.TrailingZeros64(word)
+			if r >= k.n {
+				break
+			}
+			c := codes[r]
+			b.put(r, Value{Kind: vec.KindString, Bytes: data[offs[c]:offs[c+1]]})
+		}
+	}
+	k.s.codes = k.codes
+	k.s.bools = k.valid
+	k.s.dictData = k.dictData[:0]
+	k.s.dictOffs = k.dictOffs[:0]
+	k.mode = sinkFlat
+	if v.Kind == vec.KindNull {
+		if k.asVariant {
+			b.putNull(j)
+		}
+
+		return
+	}
+	b.put(j, v)
+}
+
+func (k *jsonOutSink) finish() (operand, error) {
+	computed := !k.asVariant
+	switch k.mode {
+	case sinkInit:
+		return operand{dense: true, computed: computed}, nil
+	case sinkFlat:
+		o, err := k.s.row.finish()
+		if err != nil {
+			return operand{}, err
+		}
+		o.computed = computed
+
+		return o, nil
+	}
+	s := k.s
+	s.codes = k.codes
+	s.bools = k.valid
+	s.dictData = k.dictData
+	s.dictOffs = k.dictOffs
+	var outValid vec.Bitmap
+	if k.validCount < k.n {
+		outValid = k.valid
+	}
+	if k.entries == 1 {
+		s.dict = vec.Column{
+			Kind:    vec.KindString,
+			Layout:  vec.Const,
+			Rows:    k.n,
+			Valid:   outValid,
+			Offsets: k.dictOffs[:2],
+			Data:    k.dictData,
+		}
+	} else {
+		s.dict = vec.Column{
+			Kind:    vec.KindString,
+			Layout:  vec.Dict,
+			Rows:    k.n,
+			Valid:   outValid,
+			Offsets: k.dictOffs,
+			Data:    k.dictData,
+			Codes8:  k.codes,
+		}
+	}
+	o := operand{dense: true, computed: computed}
+	o.cols[vec.KindString] = &s.dict
+
+	return o, nil
+}
+
 func (w *worker) evalJSONBytesRows(g *jsonGroup, st *jsonGroupState, src *vec.Column, srcDense, isVariant bool, n int, idx []uint32) error {
 	outs := g.outputs
 	trie := g.trie
 	sc := &w.jsonScratch
 	flat := src.Layout == vec.Flat
 	offs, data := src.Offsets, src.Data
-	var bStack [8]*builder
-	var asVarStack [8]bool
-	var builders []*builder
-	var asVars []bool
-	if len(outs) <= len(bStack) {
-		builders = bStack[:len(outs)]
-		asVars = asVarStack[:len(outs)]
+	var sinkStack [8]jsonOutSink
+	var sinks []jsonOutSink
+	if len(outs) <= len(sinkStack) {
+		sinks = sinkStack[:len(outs)]
 	} else {
-		builders = make([]*builder, len(outs))
-		asVars = make([]bool, len(outs))
+		sinks = make([]jsonOutSink, len(outs))
 	}
 	for oi, out := range outs {
-		b := &w.outs[out.slot].row
-		b.begin(n)
-		builders[oi] = b
-		asVars[oi] = out.spec.AsVariant
+		sinks[oi].begin(&w.outs[out.slot], n, out.spec.AsVariant)
 	}
 
 	if src.Valid != nil && (srcDense || idx == nil) {
@@ -308,16 +522,9 @@ func (w *worker) evalJSONBytesRows(g *jsonGroup, st *jsonGroupState, src *vec.Co
 					continue
 				}
 				for oi, v := range vals {
-					if v.Kind == KindAny {
-						continue
+					if v.Kind != KindAny {
+						sinks[oi].put(j, v)
 					}
-					if v.Kind == vec.KindNull {
-						if asVars[oi] {
-							builders[oi].putNull(j)
-						}
-						continue
-					}
-					builders[oi].put(j, v)
 				}
 			}
 		}
@@ -347,26 +554,18 @@ func (w *worker) evalJSONBytesRows(g *jsonGroup, st *jsonGroupState, src *vec.Co
 				continue
 			}
 			for oi, v := range vals {
-				if v.Kind == KindAny {
-					continue
+				if v.Kind != KindAny {
+					sinks[oi].put(j, v)
 				}
-				if v.Kind == vec.KindNull {
-					if asVars[oi] {
-						builders[oi].putNull(j)
-					}
-					continue
-				}
-				builders[oi].put(j, v)
 			}
 		}
 	}
 
-	for oi, out := range outs {
-		o, err := builders[oi].finish()
+	for oi := range outs {
+		o, err := sinks[oi].finish()
 		if err != nil {
 			return err
 		}
-		o.computed = !out.spec.AsVariant
 		st.outs[oi] = o
 	}
 

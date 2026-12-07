@@ -417,3 +417,106 @@ func TestShreddedJSONCompileAndScanAhead(t *testing.T) {
 		}
 	})
 }
+
+func TestJSONBytesRowsAdaptiveDictLayouts(t *testing.T) {
+	const rows = 200
+	docs := make([][]byte, rows)
+	longPad := make([]byte, 200)
+	for i := range longPad {
+		longPad[i] = 'a' + byte(i%26)
+	}
+	for i := 0; i < rows; i++ {
+		mix := fmt.Sprintf(`"s%d"`, i%3)
+		if i == 150 {
+			mix = `42`
+		}
+		var payload string
+		if i%10 == 0 {
+			payload = fmt.Sprintf(`{"const":"only","low":"v%d","high":"u-%04d","mix":%s,"big":"%s-%04d"}`,
+				i%5, i, mix, string(longPad), i)
+		} else {
+			payload = fmt.Sprintf(`{"const":"only","low":"v%d","opt":"p%d","high":"u-%04d","mix":%s,"big":"%s-%04d"}`,
+				i%5, i%4, i, mix, string(longPad), i)
+		}
+		docs[i] = fmt.Appendf(nil, `{"ts":%d,"payload":%q}`, 1_700_000_000+i, payload)
+	}
+	batch := shred.NewBatch(shred.Options{TimeField: "ts"})
+	for _, d := range docs {
+		if err := batch.AddJSON(d, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var buf bytes.Buffer
+	pw := part.NewWriter(&buf, part.Options{})
+	if err := pw.WriteBatch(batch); err != nil {
+		t.Fatal(err)
+	}
+	if err := pw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	p, err := part.Open(buf.Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tbl := colstore.NewTable()
+	if err := tbl.Apply([]*colstore.Handle{colstore.NewHandle(p, nil)}, nil); err != nil {
+		t.Fatal(err)
+	}
+	defer tbl.Close()
+	snap := tbl.Snapshot()
+	defer snap.Release()
+
+	src := Col("payload", KindAny)
+	plan := &Project{
+		Input: &Scan{},
+		Exprs: []Named{
+			{Name: "c", Expr: JSONExtract(src, CompileJSONSpec([]string{"$.const"}, false))},
+			{Name: "low", Expr: JSONExtract(src, CompileJSONSpec([]string{"$.low"}, false))},
+			{Name: "opt", Expr: JSONExtract(src, CompileJSONSpec([]string{"$.opt"}, false))},
+			{Name: "high", Expr: JSONExtract(src, CompileJSONSpec([]string{"$.high"}, false))},
+			{Name: "mix", Expr: JSONExtract(src, CompileJSONSpec([]string{"$.mix"}, false))},
+			{Name: "big", Expr: JSONExtract(src, CompileJSONSpec([]string{"$.big"}, false))},
+		},
+	}
+	q, err := compile(snap, plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	x := &execution{q: q}
+	w := newWorker(x)
+	defer w.release()
+	var blk part.Block
+	if err := p.OpenBlock(0, &blk); err != nil {
+		t.Fatal(err)
+	}
+	w.open(p, &blk)
+
+	wantLayouts := []struct {
+		name      string
+		layout    vec.Layout
+		wantValid bool
+	}{
+		{"const", vec.Const, false},
+		{"low", vec.Dict, false},
+		{"opt_nullable", vec.Dict, true},
+		{"high_spill", vec.Flat, false},
+		{"mix_spill", vec.Flat, true},
+		{"big_spill", vec.Flat, false},
+	}
+	for i, tc := range wantLayouts {
+		o, err := w.operand(q.rowExprs[i], rows, nil)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		sc := o.cols[vec.KindString]
+		if sc == nil {
+			t.Fatalf("%s: expected string column", tc.name)
+		}
+		if sc.Layout != tc.layout {
+			t.Fatalf("%s: layout = %v, want %v", tc.name, sc.Layout, tc.layout)
+		}
+		if (sc.Valid != nil) != tc.wantValid {
+			t.Fatalf("%s: Valid!=nil is %v, want %v", tc.name, sc.Valid != nil, tc.wantValid)
+		}
+	}
+}
