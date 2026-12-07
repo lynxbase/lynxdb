@@ -133,12 +133,12 @@ type scratch struct {
 	anyMayOK []bool
 	anyRefs  []*part.ColumnRef
 	anyRows  []uint32
-	// anyString tests one string inside a variant against anyPat and
+	// anyString tests one string inside a variant against anyMatcher and
 	// notes a match in anyHit; it is made once, so a value costs no
 	// closure.
-	anyString func(s []byte)
-	anyPat    *tokenfilter.Pattern
-	anyHit    bool
+	anyString  func(s []byte)
+	anyMatcher tokenfilter.Matcher
+	anyHit     bool
 
 	// outs holds the buffers of the computed nodes of scalar expressions,
 	// opers the operands of the nodes being computed and vals the values of
@@ -281,7 +281,7 @@ func newWorker(x *execution) *worker {
 	s.row.topMask = s.row.topMask[:0]
 	w := &worker{scratch: s, q: q, x: x, arena: mem.NewArenaWithBudget(x.budget, x.op)}
 	if s.anyString == nil {
-		s.anyString = func(v []byte) { s.anyHit = s.anyHit || s.anyPat.Match(v) }
+		s.anyString = func(v []byte) { s.anyHit = s.anyHit || s.anyMatcher.Match(v) }
 	}
 	w.sink.init(q)
 	w.sink.initBudget(x.budget, x.op)

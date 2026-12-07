@@ -485,8 +485,10 @@ func (w *worker) testCandidates(p *pred, ref *part.ColumnRef, entries bool) erro
 		if entries {
 			value = c.DictValue
 		}
+		m := p.pat.Matcher()
+		defer m.Close()
 		for _, v := range w.cands {
-			if p.pat.Match(value(int(v))) {
+			if m.Match(value(int(v))) {
 				out = append(out, v)
 			}
 		}
@@ -501,8 +503,10 @@ func (w *worker) testCandidates(p *pred, ref *part.ColumnRef, entries bool) erro
 	w.pagesRead += int64(read)
 	w.pagesSkipped += int64(pages - read)
 	t := &w.candText
+	m := p.pat.Matcher()
+	defer m.Close()
 	for k, v := range w.cands {
-		if p.pat.Match(t.Data[t.Offsets[k]:t.Offsets[k+1]]) {
+		if m.Match(t.Data[t.Offsets[k]:t.Offsets[k+1]]) {
 			out = append(out, v)
 		}
 	}
@@ -662,8 +666,10 @@ func (w *worker) anyListed(p *pred, ref *part.ColumnRef, inside bool, m []uint8,
 	w.pagesSkipped += int64(pages - read)
 	t := &w.candText
 	out := w.cands[:0]
+	pm := p.pat.Matcher()
+	defer pm.Close()
 	for k, v := range w.cands {
-		if p.pat.Match(t.Data[t.Offsets[k]:t.Offsets[k+1]]) {
+		if pm.Match(t.Data[t.Offsets[k]:t.Offsets[k+1]]) {
 			out = append(out, v)
 		}
 	}

@@ -539,8 +539,10 @@ func (w *worker) holds(p *pred, inside bool, value []byte) bool {
 	if !inside {
 		return p.pat.Match(value)
 	}
-	w.anyPat, w.anyHit = &p.pat, false
+	w.anyMatcher = p.pat.Matcher()
+	w.anyHit = false
 	variant.ForEachString(value, w.anyString)
+	w.anyMatcher.Close()
 
 	return w.anyHit
 }
@@ -550,8 +552,12 @@ func (w *worker) holders(p *pred, inside bool, dst, offsets []uint32, data []byt
 	if !inside {
 		return p.pat.AppendMatches(dst, offsets, data)
 	}
+	w.anyMatcher = p.pat.Matcher()
+	defer w.anyMatcher.Close()
 	for i := 0; i+1 < len(offsets); i++ {
-		if w.holds(p, true, data[offsets[i]:offsets[i+1]]) {
+		w.anyHit = false
+		variant.ForEachString(data[offsets[i]:offsets[i+1]], w.anyString)
+		if w.anyHit {
 			dst = append(dst, uint32(i))
 		}
 	}
@@ -1260,8 +1266,10 @@ func (w *worker) matchSelected(p *pred, s *selection, share int) (bool, error) {
 	w.wordsByText++
 	out := s.list[:0]
 	if c != nil {
+		m := p.pat.Matcher()
+		defer m.Close()
 		for _, i := range s.list {
-			if c.IsValid(int(i)) && p.pat.Match(c.Bytes(int(i))) {
+			if c.IsValid(int(i)) && m.Match(c.Bytes(int(i))) {
 				out = append(out, i)
 			}
 		}
@@ -2295,12 +2303,24 @@ func (w *worker) evalStr(p *pred, depth int) (verdict, error) {
 			return w.evalDict(p, c, depth), nil
 		}
 		m := w.mask(depth)
-		for i := range m {
-			var b uint8
-			if p.test(c.DictValue(c.Code(i))) {
-				b = 0xFF
+		if p.op == OpMatch {
+			pm := p.pat.Matcher()
+			defer pm.Close()
+			for i := range m {
+				var b uint8
+				if pm.Match(c.DictValue(c.Code(i))) {
+					b = 0xFF
+				}
+				m[i] = b
 			}
-			m[i] = b
+		} else {
+			for i := range m {
+				var b uint8
+				if p.test(c.DictValue(c.Code(i))) {
+					b = 0xFF
+				}
+				m[i] = b
+			}
 		}
 		if c.Valid != nil {
 			vec.MaskAndBitmap(m, c.Valid)

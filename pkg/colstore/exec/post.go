@@ -415,6 +415,11 @@ func (p *postEval) byValue(e *pexpr, in []colVec, n int) *colVec {
 			p.fns[e] = fn
 		}
 	}
+	var pm tokenfilter.Matcher
+	if e.op == OpMatch {
+		pm = e.pat.Matcher()
+		defer pm.Close()
+	}
 	for i := 0; i < n; i++ {
 		for k, a := range args {
 			// A column of an aggregate holds a value or a null.
@@ -428,6 +433,10 @@ func (p *postEval) byValue(e *pexpr, in []colVec, n int) *colVec {
 			v, p.text = fn(p.vals, p.text[:0])
 		case e.op == OpExtract:
 			v, p.text = evalExtractValue(e.regex, e.group, e.emptyOnMiss, p.vals[0], p.text[:0])
+		case e.op == OpMatch:
+			if p.vals[0].Kind == vec.KindString {
+				v = boolValue(pm.Match(p.vals[0].Bytes))
+			}
 		default:
 			v, p.text = scalarValue(e.op, &e.pat, p.vals, p.text[:0])
 		}

@@ -478,6 +478,8 @@ func (w *worker) evalOperand(e *sexpr, n int, idx []uint32) (operand, error) {
 	switch {
 	case (e.op == OpLength || e.op == OpByteLength) && (!e.ints || (!e.memoize && e.parentMemo == nil)):
 		return w.evalLength(e, n, idx)
+	case e.op == OpMatch:
+		return w.evalMatch(e, n, idx)
 	case e.ints:
 		return w.intOperand(e, n, idx)
 	case e.args[0].op == OpColumn && (e.op == OpIsNull || e.op == OpIsMissing):
@@ -511,6 +513,246 @@ func (w *worker) evalOperand(e *sexpr, n int, idx []uint32) (operand, error) {
 	}
 
 	return w.byRow(e, args, n, idx, &w.outs[e.slot].row)
+}
+
+// evalMatch evaluates OpMatch (regexp_match / like / contains) directly on
+// string columns using batch AppendMatches or a single reusable pattern Matcher,
+// eliminating per-row Value boxing and per-row sync.Pool acquisition.
+func (w *worker) evalMatch(e *sexpr, n int, idx []uint32) (operand, error) {
+	if n == 0 {
+		return operand{dense: true, computed: true}, nil
+	}
+	srcOp, err := w.operand(e.args[0], n, idx)
+	if err != nil {
+		return operand{}, err
+	}
+	src := srcOp.cols[vec.KindString]
+	if src == nil {
+		return operand{dense: true, computed: true}, nil
+	}
+	s := &w.outs[e.slot]
+	gather := idx != nil && !srcOp.dense
+
+	switch src.Layout {
+	case vec.Const:
+		if src.DictLen() == 0 {
+			return operand{dense: true, computed: true}, nil
+		}
+		s.lits[0] = uint64(btoi(e.pat.Match(src.DictValue(0))))
+		if src.Valid == nil {
+			s.dict = vec.Column{Kind: vec.KindBool, Layout: vec.Const, Rows: n, Bools: s.lits[:]}
+			o := operand{dense: true, computed: true}
+			o.cols[vec.KindBool] = &s.dict
+
+			return o, nil
+		}
+		s.dict = vec.Column{Kind: vec.KindBool, Layout: vec.Const, Rows: src.Rows, Valid: src.Valid, Bools: s.lits[:]}
+		o := operand{dense: srcOp.dense, computed: true}
+		o.cols[vec.KindBool] = &s.dict
+
+		return o, nil
+
+	case vec.Dict:
+		entries := src.DictLen()
+		if entries == 0 {
+			return operand{dense: true, computed: true}, nil
+		}
+		if entries < n {
+			matched := e.pat.AppendMatches(s.remPos[:0], src.Offsets[:entries+1], src.Data)
+			s.remPos = matched
+			if len(matched) == 0 || len(matched) == entries {
+				s.lits[0] = uint64(btoi(len(matched) == entries))
+				if src.Valid == nil {
+					s.dict = vec.Column{Kind: vec.KindBool, Layout: vec.Const, Rows: n, Bools: s.lits[:]}
+					o := operand{dense: true, computed: true}
+					o.cols[vec.KindBool] = &s.dict
+
+					return o, nil
+				}
+				s.dict = vec.Column{Kind: vec.KindBool, Layout: vec.Const, Rows: src.Rows, Valid: src.Valid, Bools: s.lits[:]}
+				o := operand{dense: srcOp.dense, computed: true}
+				o.cols[vec.KindBool] = &s.dict
+
+				return o, nil
+			}
+			table := sized(s.buf, max(entries, 256))
+			s.buf = table
+			clear(table)
+			for _, code := range matched {
+				table[code] = 0xFF
+			}
+			if gather && n < src.Rows/4 {
+				s.bools = sized(s.bools, vec.BitmapWords(n))
+				clear(s.bools)
+				var outValid vec.Bitmap
+				validCount := 0
+				if src.Valid != nil {
+					outValid = s.row.cols[vec.KindBool].UseValid(n)
+				}
+				if len(src.Codes8) != 0 {
+					codes := src.Codes8
+					for j, r := range idx[:n] {
+						if outValid != nil {
+							if !src.Valid.Get(int(r)) {
+								continue
+							}
+							outValid.Set(j)
+							validCount++
+						}
+						if table[codes[r]] != 0 {
+							s.bools.Set(j)
+						}
+					}
+				} else {
+					codes := src.Codes16
+					for j, r := range idx[:n] {
+						if outValid != nil {
+							if !src.Valid.Get(int(r)) {
+								continue
+							}
+							outValid.Set(j)
+							validCount++
+						}
+						if table[codes[r]] != 0 {
+							s.bools.Set(j)
+						}
+					}
+				}
+				if outValid != nil {
+					if validCount == 0 {
+						return operand{dense: true, computed: true}, nil
+					}
+					if validCount == n {
+						outValid = nil
+					}
+				}
+				s.dict = vec.Column{Kind: vec.KindBool, Layout: vec.Flat, Rows: n, Valid: outValid, Bools: s.bools}
+				o := operand{dense: true, computed: true}
+				o.cols[vec.KindBool] = &s.dict
+
+				return o, nil
+			}
+			mask := sized(s.valid[2], src.Rows)
+			s.valid[2] = mask
+			if len(src.Codes8) != 0 {
+				vec.MaskLookup8(mask, src.Codes8, table)
+			} else {
+				vec.MaskLookup16(mask, src.Codes16, table)
+			}
+			s.bools = sized(s.bools, vec.BitmapWords(src.Rows))
+			vec.BitmapFromMask(s.bools, mask)
+			s.dict = vec.Column{Kind: vec.KindBool, Layout: vec.Flat, Rows: src.Rows, Valid: src.Valid, Bools: s.bools}
+			o := operand{dense: srcOp.dense, computed: true}
+			o.cols[vec.KindBool] = &s.dict
+
+			return o, nil
+		}
+		// Fewer rows than dictionary entries: test only selected rows with one Matcher.
+		pm := e.pat.Matcher()
+		defer pm.Close()
+		s.bools = sized(s.bools, vec.BitmapWords(n))
+		clear(s.bools)
+		var outValid vec.Bitmap
+		validCount := 0
+		if src.Valid != nil {
+			outValid = s.row.cols[vec.KindBool].UseValid(n)
+		}
+		for j := 0; j < n; j++ {
+			r := j
+			if gather {
+				r = int(idx[j])
+			}
+			if outValid != nil {
+				if !src.Valid.Get(r) {
+					continue
+				}
+				outValid.Set(j)
+				validCount++
+			}
+			if pm.Match(src.DictValue(src.Code(r))) {
+				s.bools.Set(j)
+			}
+		}
+		if outValid != nil {
+			if validCount == 0 {
+				return operand{dense: true, computed: true}, nil
+			}
+			if validCount == n {
+				outValid = nil
+			}
+		}
+		s.dict = vec.Column{Kind: vec.KindBool, Layout: vec.Flat, Rows: n, Valid: outValid, Bools: s.bools}
+		o := operand{dense: true, computed: true}
+		o.cols[vec.KindBool] = &s.dict
+
+		return o, nil
+
+	default: // vec.Flat
+		if !gather {
+			matched := e.pat.AppendMatches(s.remPos[:0], src.Offsets[:n+1], src.Data)
+			s.remPos = matched
+			if len(matched) == 0 || (src.Valid == nil && len(matched) == n) {
+				s.lits[0] = uint64(btoi(len(matched) == n && src.Valid == nil))
+				if src.Valid == nil {
+					s.dict = vec.Column{Kind: vec.KindBool, Layout: vec.Const, Rows: n, Bools: s.lits[:]}
+					o := operand{dense: true, computed: true}
+					o.cols[vec.KindBool] = &s.dict
+
+					return o, nil
+				}
+				s.dict = vec.Column{Kind: vec.KindBool, Layout: vec.Const, Rows: src.Rows, Valid: src.Valid, Bools: s.lits[:]}
+				o := operand{dense: srcOp.dense, computed: true}
+				o.cols[vec.KindBool] = &s.dict
+
+				return o, nil
+			}
+			s.bools = sized(s.bools, vec.BitmapWords(n))
+			clear(s.bools)
+			for _, r := range matched {
+				s.bools.Set(int(r))
+			}
+			s.dict = vec.Column{Kind: vec.KindBool, Layout: vec.Flat, Rows: n, Valid: src.Valid, Bools: s.bools}
+			o := operand{dense: srcOp.dense || n != src.Rows, computed: true}
+			o.cols[vec.KindBool] = &s.dict
+
+			return o, nil
+		}
+		pm := e.pat.Matcher()
+		defer pm.Close()
+		s.bools = sized(s.bools, vec.BitmapWords(n))
+		clear(s.bools)
+		var outValid vec.Bitmap
+		validCount := 0
+		if src.Valid != nil {
+			outValid = s.row.cols[vec.KindBool].UseValid(n)
+		}
+		offs, data := src.Offsets, src.Data
+		for j, r := range idx[:n] {
+			if outValid != nil {
+				if !src.Valid.Get(int(r)) {
+					continue
+				}
+				outValid.Set(j)
+				validCount++
+			}
+			if pm.Match(data[offs[r]:offs[r+1]]) {
+				s.bools.Set(j)
+			}
+		}
+		if outValid != nil {
+			if validCount == 0 {
+				return operand{dense: true, computed: true}, nil
+			}
+			if validCount == n {
+				outValid = nil
+			}
+		}
+		s.dict = vec.Column{Kind: vec.KindBool, Layout: vec.Flat, Rows: n, Valid: outValid, Bools: s.bools}
+		o := operand{dense: true, computed: true}
+		o.cols[vec.KindBool] = &s.dict
+
+		return o, nil
+	}
 }
 
 // memberObjects marks rows that hold a member of the object at e.path as
