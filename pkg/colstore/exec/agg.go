@@ -131,6 +131,7 @@ type aggScratch struct {
 	lhash   []uint64
 	lwords  []int64
 	lglobal []uint32
+	lstarts []uint32 // first selected row of each count-only run, followed by n
 	// lookup serves the merges of the worker's groups into the partitions,
 	// and busy lists the partitions that another worker held meanwhile.
 	lookup lookup
@@ -150,6 +151,7 @@ type aggScratch struct {
 func (s *aggScratch) empty() {
 	s.gid, s.gid2, s.idx2, s.hist, s.cache = s.gid[:0], s.gid2[:0], s.idx2[:0], s.hist[:0], s.cache[:0]
 	s.codes, s.tmp, s.key, s.rec, s.dense, s.fl = s.codes[:0], s.tmp[:0], s.key[:0], s.rec[:0], s.dense[:0], s.fl[:0]
+	s.lstarts = s.lstarts[:0]
 	s.hashes = s.hashes[:0]
 	s.lkeys, s.lends, s.lrows, s.lhash, s.lwords, s.lglobal = s.lkeys[:0], s.lends[:0], s.lrows[:0], s.lhash[:0], s.lwords[:0], s.lglobal[:0]
 	s.picked, s.ckeys, s.value = s.picked[:0], s.ckeys[:0], s.value[:0]
@@ -162,7 +164,7 @@ func (s *aggScratch) empty() {
 }
 
 func (s *aggScratch) held() int {
-	n := 4*(used(s.gid)+used(s.gid2)+used(s.idx2)+used(s.hist)+used(s.cache)+used(s.lends)+used(s.lrows)+used(s.lglobal)) +
+	n := 4*(used(s.gid)+used(s.gid2)+used(s.idx2)+used(s.hist)+used(s.cache)+used(s.lends)+used(s.lrows)+used(s.lglobal)+used(s.lstarts)) +
 		2*(used(s.codes)+used(s.tmp)) + used(s.key) + used(s.rec) + used(s.lkeys) +
 		8*(used(s.dense)+used(s.fl)+used(s.lhash)+used(s.lwords)+used(s.hashes)) + s.lookup.held() + 4*cap(s.busy) +
 		4*used(s.picked) + 8*used(s.ckeys) + used(s.value)
@@ -932,13 +934,13 @@ func (a *aggWorker) histogram(n int, idx []uint32, domain int) {
 	}
 }
 
-// byRow aggregates a block whose keys rarely repeat: every run of rows with
-// one key becomes a group of the block, and the groups go to the partitions
-// that all workers share, where equal keys meet.
+// byRow folds repeating keys into the worker table. Blocks with little
+// reuse stream their runs directly to the merge partitions.
 func (a *aggWorker) byRow(n int, idx []uint32) error {
 	s := a.s
 	s.lkeys, s.lends, s.lrows, s.lhash = s.lkeys[:0], s.lends[:0], s.lrows[:0], s.lhash[:0]
 	s.gid = sized(s.gid, n)
+	s.lstarts = s.lstarts[:0]
 	gid := s.gid
 	p := &s.parts[0]
 	inPlace := len(s.parts) == 1 && p.mode == partBytes
@@ -947,8 +949,21 @@ func (a *aggWorker) byRow(n int, idx []uint32) error {
 	} else {
 		a.runsOfKeys(gid, idx)
 	}
+	if a.plan.rowsOnly {
+		s.lstarts = append(s.lstarts, uint32(n))
+	}
 	groups := len(s.lhash)
-	if a.stride > 0 {
+	if groups == 0 {
+		return nil
+	}
+	if repeatingRuns(s.lhash) {
+		err := a.foldRuns(p, inPlace, n, idx)
+		if a.groups >= min(warmGroups, maxTableGroups) || a.table.Full() {
+			a.spill()
+		}
+		return err
+	}
+	if a.stride > 0 && !a.plan.rowsOnly {
 		s.lwords = sized(s.lwords, groups*a.stride)
 		for g := 0; g < groups; g++ {
 			copy(s.lwords[g*a.stride:], a.plan.init)
@@ -971,7 +986,11 @@ func (a *aggWorker) byRow(n int, idx []uint32) error {
 	start := uint32(0)
 	for g := 0; g < groups; g++ {
 		var state []int64
-		if a.stride > 0 {
+		var count [1]int64
+		if a.plan.rowsOnly && a.stride == 1 {
+			count[0] = int64(s.lstarts[g+1] - s.lstarts[g])
+			state = count[:]
+		} else if a.stride > 0 {
 			state = s.lwords[g*a.stride : (g+1)*a.stride]
 		}
 		switch {
@@ -990,6 +1009,49 @@ func (a *aggWorker) byRow(n int, idx []uint32) error {
 	}
 
 	return nil
+}
+
+// repeatingRuns samples non-adjacent runs. Reconsider each block so a worker
+// can keep folding frequent keys even after a large tail causes a spill.
+func repeatingRuns(hashes []uint64) bool {
+	const sample = 512
+	if len(hashes) < sample {
+		return true
+	}
+	var last [256]uint64
+	repeats := 0
+	for _, h := range hashes[:sample] {
+		slot := &last[uint8(h)]
+		if *slot == h {
+			repeats++
+			if repeats == 4 {
+				return true
+			}
+		}
+		*slot = h
+	}
+	return false
+}
+
+func (a *aggWorker) foldRuns(p *keyPart, inPlace bool, n int, idx []uint32) error {
+	s := a.s
+	if a.plan.rowsOnly {
+		for g, h := range s.lhash {
+			id := a.group(a.localKey(p, inPlace, g), h)
+			if a.plan.rows >= 0 {
+				a.words[id] += int64(s.lstarts[g+1] - s.lstarts[g])
+			}
+		}
+		return nil
+	}
+	s.lglobal = sized(s.lglobal, len(s.lhash))
+	for g, h := range s.lhash {
+		s.lglobal[g] = uint32(a.group(a.localKey(p, inPlace, g), h))
+	}
+	for j, g := range s.gid {
+		s.gid[j] = s.lglobal[g]
+	}
+	return a.feed(&target{words: a.words, gid: s.gid, global: a.global}, n, idx)
 }
 
 // localKey returns the encoded key of a group of the block.
@@ -1033,6 +1095,9 @@ func (a *aggWorker) runsOfBytes(p *keyPart, gid, idx []uint32) {
 		if valid != nil && !valid.Get(int(r)) {
 			if cur < 0 || !prevNull {
 				cur = len(s.lhash)
+				if a.plan.rowsOnly {
+					s.lstarts = append(s.lstarts, uint32(j))
+				}
 				s.lrows = append(s.lrows, r)
 				s.lhash = append(s.lhash, keyHash([]byte{p.absent}))
 				prevNull = true
@@ -1044,6 +1109,9 @@ func (a *aggWorker) runsOfBytes(p *keyPart, gid, idx []uint32) {
 		v := data[offs[r]:offs[r+1]]
 		if cur < 0 || prevNull || string(v) != string(prev) {
 			cur = len(s.lhash)
+			if a.plan.rowsOnly {
+				s.lstarts = append(s.lstarts, uint32(j))
+			}
 			s.lrows = append(s.lrows, r)
 			s.lhash = append(s.lhash, vec.Hash(v)^seed)
 			prev, prevNull = v, false
@@ -1070,6 +1138,9 @@ func (a *aggWorker) runsOfKeys(gid, idx []uint32) {
 		s.key = key
 		if cur < 0 || string(key) != string(prev) {
 			cur = len(s.lhash)
+			if a.plan.rowsOnly {
+				s.lstarts = append(s.lstarts, uint32(j))
+			}
 			start := len(s.lkeys)
 			s.lkeys = append(s.lkeys, key...)
 			s.lends = append(s.lends, uint32(len(s.lkeys)))
