@@ -11,6 +11,8 @@ import (
 
 	"github.com/lynxbase/lynxdb/pkg/colstore"
 	"github.com/lynxbase/lynxdb/pkg/colstore/exec"
+	"github.com/lynxbase/lynxdb/pkg/colstore/part"
+	"github.com/lynxbase/lynxdb/pkg/vec"
 )
 
 // groupedStore keeps sessions in sort-key order, with two frequent regions and
@@ -23,7 +25,7 @@ func groupedStore(b *testing.B, flat bool) *colstore.Snapshot {
 	}
 	name := "hits"
 	if flat {
-		name = "flat"
+		name = "flat-keys"
 	}
 	s, err := colstore.OpenStore(filepath.Join(dir, fmt.Sprintf("%s-%d", name, rows)), colstore.StoreOptions{
 		TimeField: "ts", SortKey: []string{"CounterID", "EventDate", "UserID"}, Partition: 366 * 24 * time.Hour,
@@ -51,13 +53,17 @@ func groupedStore(b *testing.B, flat bool) *colstore.Snapshot {
 				region, wide = 2, 2
 			}
 			phrase := ""
-			if i%5 != 0 {
+			if !flat && i%5 != 0 {
 				phrase = fmt.Sprintf("search-%d", rng.IntN(rows/4+1))
 			}
 			// The selected rows of a flat string column have only 52 keys;
 			// other rows keep the block dictionary from encoding them.
-			if flat && i%7 < 3 {
-				phrase = fmt.Sprintf("service-%d", i%52)
+			if flat {
+				if i%7 < 3 {
+					phrase = fmt.Sprintf("service-%d", i%52)
+				} else {
+					phrase = fmt.Sprintf("event-%d", i)
+				}
 			}
 			lines = fmt.Appendf(lines, `{"ts":1700000000,"CounterID":%d,"EventDate":%d,"UserID":%d,"RegionID":%d,"RegionWide":%d,"SearchPhrase":%q,"AdvEngineID":%d,"ResolutionWidth":%d}`+"\n", i/(1<<17), i/(1<<16), int64(i/5)*1000003, region, wide, phrase, i%7, 640+i%1300)
 			if (i+1)%16384 == 0 || i+1 == rows {
@@ -109,6 +115,16 @@ func BenchmarkGrouped(b *testing.B) {
 // selected rows have low cardinality.
 func BenchmarkGroupedFlat(b *testing.B) {
 	snap := groupedStore(b, true)
+	var usage part.Usage
+	for _, h := range snap.Parts() {
+		if err := h.AddUsage(&usage, nil); err != nil {
+			b.Fatal(err)
+		}
+	}
+	col := usage.Columns[part.ColumnKey{Path: "SearchPhrase", Kind: vec.KindString}]
+	if col == nil || col.Encodings["flat"] == nil || col.Encodings["flat"].Values < col.Values*9/10 {
+		b.Fatal("expected at least 90% of SearchPhrase values in flat blocks")
+	}
 	benchGroupedQuery(b, snap, "where AdvEngineID < 3 | stats count() as c by SearchPhrase | sort - c | head 10")
 }
 
