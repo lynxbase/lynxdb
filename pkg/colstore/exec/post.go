@@ -27,6 +27,8 @@ type pexpr struct {
 	regex       *RegexSpec
 	group       int
 	emptyOnMiss bool
+	// json configures an OpJSONExtract node.
+	json *JSONSpec
 }
 
 func (q *query) project(p *Project) error {
@@ -219,6 +221,11 @@ func postExpr(e *Expr, in []string, slots *int) (*pexpr, error) {
 			return nil, unsupported("invalid regex extract expression")
 		}
 	}
+	if e.Op == OpJSONExtract {
+		if e.JSON == nil || len(e.Args) != 1 || e.Args[0] == nil {
+			return nil, unsupported("invalid json_extract expression")
+		}
+	}
 	*slots++
 	pe := &pexpr{
 		op:          e.Op,
@@ -229,6 +236,7 @@ func postExpr(e *Expr, in []string, slots *int) (*pexpr, error) {
 		regex:       e.Regex,
 		group:       e.Group,
 		emptyOnMiss: e.EmptyOnMiss,
+		json:        e.JSON,
 	}
 	for _, a := range e.Args {
 		arg, err := postExpr(a, in, slots)
@@ -250,9 +258,10 @@ type postEval struct {
 	tmp  []colVec
 	out  []colVec
 	// args, vals and text serve functions computed from values.
-	args []*colVec
-	vals []Value
-	text []byte
+	args     []*colVec
+	vals     []Value
+	text     []byte
+	jsonEval JSONEvaluator
 }
 
 func (p *postEval) held() int {
@@ -428,6 +437,8 @@ func (p *postEval) byValue(e *pexpr, in []colVec, n int) *colVec {
 			v, p.text = fn(p.vals, p.text[:0])
 		case e.op == OpExtract:
 			v, p.text = evalExtractValue(e.regex, e.group, e.emptyOnMiss, p.vals[0], p.text[:0])
+		case e.op == OpJSONExtract:
+			v, p.text = p.jsonEval.EvalSpec(e.json, p.vals[0], p.text[:0])
 		default:
 			v, p.text = scalarValue(e.op, &e.pat, p.vals, p.text[:0])
 		}

@@ -123,6 +123,72 @@ func refHasMember(row refRow, path string) bool {
 	return false
 }
 
+// refObjectFromMembers reconstructs a shredded object at path from flattened
+// row members into a canonical variant Value.
+func refObjectFromMembers(row refRow, path string) (exec.Value, bool) {
+	prefix := path + "."
+	var root map[string]any
+	for k, v := range row {
+		if !strings.HasPrefix(k, prefix) {
+			continue
+		}
+		if root == nil {
+			root = map[string]any{}
+		}
+		rel := k[len(prefix):]
+		cur := root
+		for {
+			dot := strings.IndexByte(rel, '.')
+			if dot < 0 {
+				cur[rel] = refExecValueToGo(v)
+
+				break
+			}
+			head := rel[:dot]
+			rel = rel[dot+1:]
+			next, ok := cur[head].(map[string]any)
+			if !ok {
+				next = map[string]any{}
+				cur[head] = next
+			}
+			cur = next
+		}
+	}
+	if root == nil {
+		return exec.Value{}, false
+	}
+
+	return exec.Value{Kind: vec.KindVariant, Bytes: appendVariant(nil, root)}, true
+}
+
+func refExecValueToGo(v exec.Value) any {
+	switch v.Kind {
+	case vec.KindBool:
+		return v.Bool
+	case vec.KindInt:
+		return json.Number(strconv.FormatInt(v.Int, 10))
+	case vec.KindFloat:
+		return json.Number(strconv.FormatFloat(v.Float, 'g', -1, 64))
+	case vec.KindString:
+		return string(v.Bytes)
+	case vec.KindVariant:
+		text, err := variant.AppendJSON(nil, v.Bytes)
+		if err != nil {
+			return nil
+		}
+		dec := json.NewDecoder(bytes.NewReader(text))
+		dec.UseNumber()
+		var out any
+		if dec.Decode(&out) != nil {
+			return nil
+		}
+
+		return out
+	}
+
+	return nil
+}
+
 // refValue evaluates a value expression for a row of the table.
 func refValue(e *exec.Expr, row refRow) exec.Value {
 	switch e.Op {
@@ -163,6 +229,12 @@ func refValue(e *exec.Expr, row refRow) exec.Value {
 				args[i] = row[a.Path]
 				if args[i].Kind == exec.KindAny && refHasMember(row, a.Path) {
 					args[i] = exec.Value{Kind: vec.KindVariant, Bytes: refEmptyObject}
+				}
+			}
+		case exec.OpJSONExtract:
+			if a.Op == exec.OpColumn && (a.Kind == exec.KindAny || a.Kind == vec.KindVariant) && args[i].Kind == exec.KindAny {
+				if obj, ok := refObjectFromMembers(row, a.Path); ok {
+					args[i] = obj
 				}
 			}
 		}
@@ -316,6 +388,11 @@ func refApply(e *exec.Expr, args []exec.Value) exec.Value {
 		}
 
 		return refText(string(text[m[gi]:m[gi+1]]))
+	case exec.OpJSONExtract:
+		var ev exec.JSONEvaluator
+		v, _ := ev.EvalSpec(e.JSON, args[0], nil)
+
+		return v
 	}
 	null := exec.Value{}
 	isString := func(v exec.Value) bool { return v.Kind == vec.KindString }

@@ -38,7 +38,7 @@ func TestExprStrictFlags(t *testing.T) {
 		{"substring", `source=logs | eval v = substr(msg, 1, 4)`},
 		{"concat", `source=logs | eval v = concat(host, ':', msg)`},
 		{"abs", `source=logs | eval v = abs(status)`},
-		{"json_extract", `source=logs | eval v = json_extract(msg, '$.a')`},
+		{"json_extract_dynamic", `source=logs | eval v = json_extract(msg, host)`},
 		{"json_delete", `source=logs | eval v = json_delete(msg, '$.a')`},
 		{"cast", `source=logs | eval v = cast(status as string)`},
 		{"inlist_scalar", `source=logs | eval v = status in (1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17)`},
@@ -70,6 +70,9 @@ func TestExprStrictFlags(t *testing.T) {
 	}
 	if charLenExpr := mustExpr(`source=logs | eval v = char_length(msg)`); charLenExpr.Op != exec.OpLength {
 		t.Fatalf("char_length(msg): got op=%v, want OpLength", charLenExpr.Op)
+	}
+	if jeExpr := mustExpr(`source=logs | eval v = json_extract(msg, '$.a')`); jeExpr.Op != exec.OpJSONExtract {
+		t.Fatalf("json_extract(msg, '$.a'): got op=%v, want OpJSONExtract", jeExpr.Op)
 	}
 	if octExpr := mustExpr(`source=logs | eval v = octet_length(msg)`); octExpr.Op != exec.OpByteLength {
 		t.Fatalf("octet_length(msg): got op=%v, want OpByteLength", octExpr.Op)

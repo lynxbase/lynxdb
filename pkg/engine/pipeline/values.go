@@ -10,6 +10,7 @@ import (
 	"unsafe"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore/exec"
+	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
 	"github.com/lynxbase/lynxdb/pkg/colstore/variant"
 	"github.com/lynxbase/lynxdb/pkg/event"
 	"github.com/lynxbase/lynxdb/pkg/ir"
@@ -228,22 +229,19 @@ func hasObjectPrefix(name, prefix string) bool {
 }
 
 // objectFromMembers reconstructs the object at path from flattened member
-// columns path.* in row.
+// columns path.* in row and any overflow members kept in _rest.
 func objectFromMembers(row map[string]event.Value, path string) (event.Value, bool) {
 	var root map[string]event.Value
-	for k, v := range row {
-		if !hasObjectPrefix(k, path) {
-			continue
-		}
+	insert := func(rel string, v event.Value) {
 		if root == nil {
 			root = map[string]event.Value{}
 		}
-		rel := k[len(path)+1:]
 		cur := root
 		for {
 			dot := strings.IndexByte(rel, '.')
 			if dot < 0 {
 				cur[rel] = v
+
 				break
 			}
 			head := rel[:dot]
@@ -258,6 +256,26 @@ func objectFromMembers(row map[string]event.Value, path string) (event.Value, bo
 			cur = next
 		}
 	}
+	for k, v := range row {
+		if !hasObjectPrefix(k, path) {
+			continue
+		}
+		insert(k[len(path)+1:], v)
+	}
+	if rest, ok := row[shred.RestPath]; ok && rest.Type() == event.FieldTypeObject {
+		for k, v := range rest.AsObject() {
+			if k == path && v.Type() == event.FieldTypeObject {
+				if root == nil {
+					root = map[string]event.Value{}
+				}
+				for mk, mv := range v.AsObject() {
+					root[mk] = mv
+				}
+			} else if hasObjectPrefix(k, path) {
+				insert(k[len(path)+1:], v)
+			}
+		}
+	}
 	if root == nil {
 		return event.Value{}, false
 	}
@@ -268,6 +286,9 @@ func objectFromMembers(row map[string]event.Value, path string) (event.Value, bo
 // batchNeedsRowLookup reports whether resolving name in b requires row-level
 // object reconstruction or member extraction rather than reading b.Columns[name].
 func batchNeedsRowLookup(b *Batch, name string) bool {
+	if _, ok := b.Columns[shred.RestPath]; ok {
+		return true
+	}
 	for col := range b.Columns {
 		if hasObjectPrefix(col, name) {
 			return true

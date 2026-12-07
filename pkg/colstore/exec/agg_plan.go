@@ -252,6 +252,14 @@ func sameExpr(a, b *sexpr) bool {
 		a.regex.Pattern != b.regex.Pattern || a.group != b.group || a.emptyOnMiss != b.emptyOnMiss) {
 		return false
 	}
+	if a.op == OpJSONExtract && (a.json == nil || b.json == nil || a.json.Key != b.json.Key) {
+		return false
+	}
+	if a.op == opShredJSON && (a.shred == nil || b.shred == nil ||
+		a.shred.target != b.shred.target || a.shred.restPath != b.shred.restPath ||
+		a.shred.targetKey != b.shred.targetKey || a.json.Key != b.json.Key) {
+		return false
+	}
 	for i := range a.args {
 		if !sameExpr(a.args[i], b.args[i]) {
 			return false
@@ -314,7 +322,7 @@ func evalConst(e *sexpr) (Value, bool) {
 		}
 
 		return e.lit, true
-	case OpColumn, OpMatchAny, opPlace:
+	case OpColumn, OpMatchAny, opPlace, opShredJSON:
 		return Value{}, false
 	}
 	var stack [4]Value
@@ -343,6 +351,8 @@ func evalConst(e *sexpr) (Value, bool) {
 		v, _ = fn(vals, nil)
 	case OpExtract:
 		v, _ = evalExtractValue(e.regex, e.group, e.emptyOnMiss, vals[0], nil)
+	case OpJSONExtract:
+		v, _ = evalJSONExtractValue(e.json, vals[0], nil)
 	default:
 		v, _ = scalarValue(e.op, &e.pat, vals, nil)
 	}
