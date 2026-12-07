@@ -1987,7 +1987,8 @@ func (w *worker) present(c *vec.Column, depth int) verdict {
 }
 
 // evalEmptyStr evaluates path == "" (wantEq) or path != "" (!wantEq) from
-// length-only string decoding without decompressing text pages.
+// length-only string decoding without decompressing text pages, emitting
+// selList directly so downstream consumers skip MaskIndexes.
 func (w *worker) evalEmptyStr(path int, wantEq bool, depth int) (verdict, bool, error) {
 	lc, err := w.stringLengths(path)
 	if err != nil || lc == nil {
@@ -2004,45 +2005,63 @@ func (w *worker) evalEmptyStr(path int, wantEq bool, depth int) (verdict, bool, 
 	if len(lens) == 0 {
 		return none, true, nil
 	}
-	m := w.mask(depth)
-	_ = m[len(lens)-1]
-	hit := uint8(0)
-	allHit := uint8(0xFF)
-	if wantEq {
-		for i, l := range lens {
-			var b uint8
-			if l == 0 {
-				b = 0xFF
+	s := &w.sels[depth]
+	list := sized(s.list, len(lens))
+	s.list = list
+	k := 0
+	if lc.Valid == nil {
+		if wantEq {
+			for i, l := range lens {
+				list[k] = uint32(i)
+				if l == 0 {
+					k++
+				}
 			}
-			m[i] = b
-			hit |= b
-			allHit &= b
+		} else {
+			for i, l := range lens {
+				list[k] = uint32(i)
+				if l != 0 {
+					k++
+				}
+			}
 		}
 	} else {
-		for i, l := range lens {
-			var b uint8
-			if l != 0 {
-				b = 0xFF
+		sv := lc.Valid
+		for wi, word := range sv {
+			base := wi << 6
+			if wantEq {
+				for word != 0 {
+					r := base + bits.TrailingZeros64(word)
+					word &= word - 1
+					list[k] = uint32(r)
+					if lens[r] == 0 {
+						k++
+					}
+				}
+			} else {
+				for word != 0 {
+					r := base + bits.TrailingZeros64(word)
+					word &= word - 1
+					list[k] = uint32(r)
+					if lens[r] != 0 {
+						k++
+					}
+				}
 			}
-			m[i] = b
-			hit |= b
-			allHit &= b
 		}
 	}
-	if hit == 0 {
+	if k == 0 {
+		s.list = list[:0]
+
 		return none, true, nil
 	}
-	if lc.Valid != nil {
-		vec.MaskAndBitmap(m, lc.Valid)
-		if vec.MaskCount(m) == 0 {
-			return none, true, nil
-		}
+	if k == len(lens) {
+		s.list = list[:0]
 
-		return some, true, nil
-	}
-	if allHit != 0 {
 		return all, true, nil
 	}
+	s.list = list[:k]
+	s.kind = selList
 
 	return some, true, nil
 }

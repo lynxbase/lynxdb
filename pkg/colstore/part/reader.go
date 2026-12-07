@@ -2189,15 +2189,18 @@ func (b *Block) gatherDictLengths(src []byte, size uint64, count int, sparse boo
 		var lut [256]int64
 		copy(lut[:], entryLens)
 		if !sparse {
-			c := cs[:b.Rows]
+			n := len(out)
+			c := cs[:n]
 			i := 0
-			for ; i+4 <= len(out); i += 4 {
-				out[i] = lut[c[i]]
-				out[i+1] = lut[c[i+1]]
-				out[i+2] = lut[c[i+2]]
-				out[i+3] = lut[c[i+3]]
+			for ; i+3 < n; i += 4 {
+				o := out[i : i+4 : i+4]
+				w := c[i : i+4 : i+4]
+				o[0] = lut[w[0]]
+				o[1] = lut[w[1]]
+				o[2] = lut[w[2]]
+				o[3] = lut[w[3]]
 			}
-			for ; i < len(out); i++ {
+			for ; i < n; i++ {
 				out[i] = lut[c[i]]
 			}
 
@@ -2221,15 +2224,18 @@ func (b *Block) gatherDictLengths(src []byte, size uint64, count int, sparse boo
 		return ErrCorrupt
 	}
 	if !sparse {
-		c := cs[:b.Rows]
+		n := len(out)
+		c := cs[:n]
 		i := 0
-		for ; i+4 <= len(out); i += 4 {
-			out[i] = entryLens[c[i]]
-			out[i+1] = entryLens[c[i+1]]
-			out[i+2] = entryLens[c[i+2]]
-			out[i+3] = entryLens[c[i+3]]
+		for ; i+3 < n; i += 4 {
+			o := out[i : i+4 : i+4]
+			w := c[i : i+4 : i+4]
+			o[0] = entryLens[w[0]]
+			o[1] = entryLens[w[1]]
+			o[2] = entryLens[w[2]]
+			o[3] = entryLens[w[3]]
 		}
-		for ; i < len(out); i++ {
+		for ; i < n; i++ {
 			out[i] = entryLens[c[i]]
 		}
 
@@ -2813,13 +2819,21 @@ func skipInts(src []byte, count int) ([]byte, bool) {
 }
 
 func nonNegative(vals []int64) bool {
-	for _, v := range vals {
-		if v < 0 {
-			return false
-		}
+	var a0, a1, a2, a3 int64
+	i := 0
+	for ; i+3 < len(vals); i += 4 {
+		w := vals[i : i+4 : i+4]
+		a0 |= w[0]
+		a1 |= w[1]
+		a2 |= w[2]
+		a3 |= w[3]
+	}
+	acc := a0 | a1 | a2 | a3
+	for ; i < len(vals); i++ {
+		acc |= vals[i]
 	}
 
-	return true
+	return acc >= 0
 }
 
 // readData decodes the section at the start of src, paged or not, into

@@ -313,7 +313,7 @@ func lengthDictEntries(s *scalarOut, src *vec.Column, byteLen bool) (entryLen []
 	entries := src.DictLen()
 	entryLen = sized(s.ints[1], entries)
 	s.ints[1] = entryLen
-	offs, data := src.Offsets, src.Data
+	offs, data := src.Offsets[:entries+1], src.Data
 	if byteLen || !hasHighBit(data) {
 		first := int64(offs[1] - offs[0])
 		entryLen[0] = first
@@ -361,13 +361,16 @@ func lengthFlatStrings(
 	if ascii {
 		switch {
 		case !gather:
+			offs := offs[:n+1]
+			out := out[:n]
 			i := 0
-			for ; i+4 <= n; i += 4 {
-				o0, o1, o2, o3, o4 := offs[i], offs[i+1], offs[i+2], offs[i+3], offs[i+4]
-				out[i] = int64(o1 - o0)
-				out[i+1] = int64(o2 - o1)
-				out[i+2] = int64(o3 - o2)
-				out[i+3] = int64(o4 - o3)
+			for ; i+3 < n; i += 4 {
+				os := offs[i : i+5 : i+5]
+				ds := out[i : i+4 : i+4]
+				ds[0] = int64(os[1] - os[0])
+				ds[1] = int64(os[2] - os[1])
+				ds[2] = int64(os[3] - os[2])
+				ds[3] = int64(os[4] - os[3])
 			}
 			for ; i < n; i++ {
 				out[i] = int64(offs[i+1] - offs[i])
@@ -376,13 +379,16 @@ func lengthFlatStrings(
 			return src.Valid, false
 		case !srcValid:
 			sel := idx[:n]
+			out := out[:n]
 			i := 0
-			for ; i+4 <= n; i += 4 {
-				r0, r1, r2, r3 := sel[i], sel[i+1], sel[i+2], sel[i+3]
-				out[i] = int64(offs[r0+1] - offs[r0])
-				out[i+1] = int64(offs[r1+1] - offs[r1])
-				out[i+2] = int64(offs[r2+1] - offs[r2])
-				out[i+3] = int64(offs[r3+1] - offs[r3])
+			for ; i+3 < n; i += 4 {
+				ss := sel[i : i+4 : i+4]
+				ds := out[i : i+4 : i+4]
+				r0, r1, r2, r3 := ss[0], ss[1], ss[2], ss[3]
+				ds[0] = int64(offs[r0+1] - offs[r0])
+				ds[1] = int64(offs[r1+1] - offs[r1])
+				ds[2] = int64(offs[r2+1] - offs[r2])
+				ds[3] = int64(offs[r3+1] - offs[r3])
 			}
 			for ; i < n; i++ {
 				r := sel[i]
@@ -844,15 +850,17 @@ func (w *worker) evalLengthInt(e *sexpr, out []int64, n int, idx []uint32, depth
 
 					return out, valid, nil
 				default:
-					out = alloc()
+					out = alloc()[:n]
 					src := lc.Ints
 					sel := idx[:n]
 					i := 0
-					for ; i+4 <= n; i += 4 {
-						out[i] = src[sel[i]]
-						out[i+1] = src[sel[i+1]]
-						out[i+2] = src[sel[i+2]]
-						out[i+3] = src[sel[i+3]]
+					for ; i+3 < n; i += 4 {
+						ss := sel[i : i+4 : i+4]
+						ds := out[i : i+4 : i+4]
+						ds[0] = src[ss[0]]
+						ds[1] = src[ss[1]]
+						ds[2] = src[ss[2]]
+						ds[3] = src[ss[3]]
 					}
 					for ; i < n; i++ {
 						out[i] = src[sel[i]]
