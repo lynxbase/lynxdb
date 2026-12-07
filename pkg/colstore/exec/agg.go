@@ -3,6 +3,7 @@ package exec
 import (
 	"math"
 	"math/bits"
+	"slices"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
 	"github.com/lynxbase/lynxdb/pkg/mem"
@@ -563,6 +564,7 @@ func (a *aggWorker) classifyKey(e *sexpr, p *keyPart, n int, idx []uint32, onlyV
 		if err != nil {
 			return err
 		}
+		p.col = c
 		p.cols = [kindSlots + 1]*vec.Column{}
 		p.cols[kind] = c
 
@@ -946,10 +948,20 @@ func (a *aggWorker) byRow(n int, idx []uint32) error {
 	gid := s.gid
 	p := &s.parts[0]
 	inPlace := len(s.parts) == 1 && p.mode == partBytes
-	if inPlace {
-		a.runsOfBytes(p, gid, idx)
+	var fold bool
+	if len(s.parts) == 1 && p.mode == partRows && p.col != nil && p.col.Kind == vec.KindInt && p.col.Valid == nil && p.col.Layout != vec.Const {
+		rows := idx
+		if p.dense {
+			rows = nil
+		}
+		fold = a.integerGroups(p.col.Ints, gid, rows)
 	} else {
-		a.runsOfKeys(gid, idx)
+		if inPlace {
+			a.runsOfBytes(p, gid, idx)
+		} else {
+			a.runsOfKeys(gid, idx)
+		}
+		fold = repeatingRuns(s.lhash)
 	}
 	if a.plan.rowsOnly {
 		s.lstarts = append(s.lstarts, uint32(n))
@@ -958,7 +970,7 @@ func (a *aggWorker) byRow(n int, idx []uint32) error {
 	if groups == 0 {
 		return nil
 	}
-	if repeatingRuns(s.lhash) {
+	if fold {
 		err := a.foldRuns(p, inPlace, n, idx)
 		if a.groups >= min(warmGroups, maxTableGroups) || a.table.Full() {
 			a.spill()
@@ -1021,6 +1033,73 @@ func (a *aggWorker) byRow(n int, idx []uint32) error {
 	}
 
 	return nil
+}
+
+// integerGroups numbers the integers of one block without encoding a key
+// per row. Slots index representative rows so collisions compare the full int64.
+func (a *aggWorker) integerGroups(vals []int64, gid, idx []uint32) bool {
+	s := a.s
+	// A subsequence of a sorted column has one run per key.
+	sorted := slices.IsSorted(vals)
+	var slots []int32
+	if !sorted {
+		size := 1 << bits.Len(uint(max(1, 2*len(gid))-1))
+		s.cache = sized(s.cache, size)
+		slots = s.cache
+		clear(slots)
+	}
+	var prev int64
+	var g uint32
+	runs := 0
+	for j := range gid {
+		r := uint32(j)
+		if idx != nil {
+			r = idx[j]
+		}
+		v := vals[r]
+		if j == 0 || v != prev {
+			prev = v
+			runs++
+			g = uint32(len(s.lends))
+			if !sorted {
+				mask := len(slots) - 1
+				for slot := int(vec.Mix64(uint64(v))) & mask; ; slot = (slot + 1) & mask {
+					entry := slots[slot]
+					if entry == 0 {
+						slots[slot] = int32(g + 1)
+						break
+					}
+					id := uint32(entry - 1)
+					if vals[s.lends[id]] == v {
+						g = id
+						break
+					}
+				}
+			}
+			if int(g) == len(s.lends) {
+				s.lends = append(s.lends, r)
+				if a.plan.rowsOnly {
+					s.lstarts = append(s.lstarts, 0)
+				}
+			}
+		}
+		gid[j] = g
+		if a.plan.rowsOnly {
+			s.lstarts[g]++
+		}
+	}
+	var start uint32
+	// Replace representative rows with the boundaries used by localKey.
+	for i, r := range s.lends {
+		at := len(s.lkeys)
+		s.lkeys = appendKeyInt(s.lkeys, vals[r])
+		s.lends[i] = uint32(len(s.lkeys))
+		s.lhash = append(s.lhash, keyHash(s.lkeys[at:]))
+		if a.plan.rowsOnly {
+			s.lstarts[i], start = start, start+s.lstarts[i]
+		}
+	}
+	return len(s.lends) < 512 || runs-len(s.lends) > runs/8
 }
 
 // repeatingRuns samples non-adjacent runs. Reconsider each block so a worker
