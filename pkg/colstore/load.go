@@ -41,9 +41,8 @@ func (s *Store) loadGroupBytes() int { return max(s.opts.BufferBytes/4, 1) }
 // stagedRun holds the disjoint-key Tier-0 part files produced for one
 // partition by a single writeRuns call.
 type stagedRun struct {
-	partition int64
-	run       uint64
-	files     []*PartFile
+	run   uint64
+	files []*PartFile
 }
 
 // mappedPart owns an open file descriptor and read-only memory mapping for a
@@ -96,7 +95,7 @@ func abortFiles(files []*PartFile) {
 }
 
 func closeUnparkedFiles(files []*PartFile) error {
-	errs := make([]error, 0)
+	var errs []error
 	for _, pf := range files {
 		if err := pf.closeUnparked(); err != nil {
 			errs = append(errs, err)
@@ -332,7 +331,7 @@ func (l *Loader) stageWrittenLocked(files []*PartFile) {
 		for j < len(files) && files[j].Meta.Partition == p && files[j].Meta.Run == run {
 			j++
 		}
-		l.staged[p] = append(l.staged[p], stagedRun{partition: p, run: run, files: slices.Clone(files[i:j])})
+		l.staged[p] = append(l.staged[p], stagedRun{run: run, files: slices.Clone(files[i:j])})
 		for len(l.staged[p]) >= l.fanIn {
 			batch := slices.Clone(l.staged[p][:l.fanIn])
 			rem := l.staged[p][l.fanIn:]
