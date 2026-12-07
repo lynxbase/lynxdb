@@ -971,10 +971,9 @@ func (a *aggWorker) byRow(n int, idx []uint32) error {
 		t := target{words: s.lwords, gid: gid}
 		if a.plan.distinct > 0 {
 			s.lglobal = sized(s.lglobal, groups)
-			for g := 0; g < groups; g++ {
-				shared := a.w.x.shared.id(a.w, a.localKey(p, inPlace, g), s.lhash[g])
-				s.lglobal[g] = shared
-				s.lwords[g*a.stride+a.plan.group] = int64(shared)
+			a.sharedRunIDs(p, inPlace)
+			for g, id := range s.lglobal {
+				s.lwords[g*a.stride+a.plan.group] = int64(id)
 			}
 			t.global = s.lglobal
 		}

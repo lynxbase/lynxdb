@@ -28,9 +28,19 @@ type groupShard struct {
 }
 
 func (s *sharedGroups) id(w *worker, key []byte, hash uint64) uint32 {
+	if len(w.x.workers) == 1 {
+		sh := &s.shards[0]
+		sh.use(w)
+		return sh.id(s, w, key, hash)
+	}
 	sh := &s.shards[hash>>58]
 	sh.mu.Lock()
 	defer sh.mu.Unlock()
+	sh.use(w)
+	return sh.id(s, w, key, hash)
+}
+
+func (sh *groupShard) use(w *worker) {
 	if sh.table == nil {
 		sh.table = vec.NewByteTable(w.arena)
 		sh.acct.Init(w.x.budget, w.x.op)
@@ -39,6 +49,9 @@ func (s *sharedGroups) id(w *worker, key []byte, hash uint64) uint32 {
 		// touching a shard does not require a separate slab for its first key.
 		sh.table.SetArena(w.arena)
 	}
+}
+
+func (sh *groupShard) id(s *sharedGroups, w *worker, key []byte, hash uint64) uint32 {
 	local := sh.table.IDHashed(key, hash)
 	if local == len(sh.ids) {
 		sh.ids = append(mem.Grow(w.arena, sh.ids, 1), s.count.Add(1)-1)
@@ -66,5 +79,40 @@ func (s *sharedGroups) release() {
 			sh.table.Release()
 			sh.acct.ReleaseAll()
 		}
+	}
+}
+
+// sharedRunIDs groups the block's lookups by shard so one lock acquisition
+// resolves all the runs of that shard.
+func (a *aggWorker) sharedRunIDs(p *keyPart, inPlace bool) {
+	shared, s := a.w.x.shared, a.s
+	if len(a.w.x.workers) == 1 {
+		sh := &shared.shards[0]
+		sh.use(a.w)
+		for g, h := range s.lhash {
+			s.lglobal[g] = sh.id(shared, a.w, a.localKey(p, inPlace, g), h)
+		}
+		return
+	}
+	// Before a run receives its ID, its slot links to the next run of
+	// this shard (one-based so zero ends the list).
+	var heads [64]uint32
+	for g := len(s.lhash) - 1; g >= 0; g-- {
+		i := s.lhash[g] >> 58
+		s.lglobal[g], heads[i] = heads[i], uint32(g+1)
+	}
+	for i, head := range heads {
+		if head == 0 {
+			continue
+		}
+		sh := &shared.shards[i]
+		sh.mu.Lock()
+		sh.use(a.w)
+		for head != 0 {
+			g := int(head - 1)
+			head = s.lglobal[g]
+			s.lglobal[g] = sh.id(shared, a.w, a.localKey(p, inPlace, g), s.lhash[g])
+		}
+		sh.mu.Unlock()
 	}
 }
