@@ -544,6 +544,11 @@ type PartFile struct {
 	size int64
 	// begun is how much of the file the device was asked to start on.
 	begun int64
+	// synced records that syncFile has completed for this file.
+	synced bool
+	// noWriteback skips background writeback for disposable staged files
+	// that are expected to be merged and unlinked before Commit.
+	noWriteback bool
 	// before, when set, runs ahead of every write, which fails with what it
 	// returns.
 	before func() error
@@ -566,6 +571,18 @@ func (d *Dir) Create() (*PartFile, error) {
 	return &PartFile{Meta: PartMeta{Run: d.NewRun()}, f: f, name: name, tmp: tmp}, nil
 }
 
+// createStaged starts a disposable part file whose writes stay in the OS page
+// cache without triggering background writeback.
+func (d *Dir) createStaged() (*PartFile, error) {
+	pf, err := d.Create()
+	if err != nil {
+		return nil, err
+	}
+	pf.noWriteback = true
+
+	return pf, nil
+}
+
 // Write appends part bytes to the file.
 func (pf *PartFile) Write(p []byte) (int, error) {
 	if pf.before != nil {
@@ -575,7 +592,7 @@ func (pf *PartFile) Write(p []byte) (int, error) {
 	}
 	n, err := pf.f.Write(p)
 	pf.size += int64(n)
-	if pf.size-pf.begun >= writebackStep {
+	if !pf.noWriteback && pf.size-pf.begun >= writebackStep {
 		startWriteback(pf.f, pf.begun, pf.size-pf.begun)
 		pf.begun = pf.size
 	}
@@ -616,20 +633,52 @@ func (pf *PartFile) BeforeWrite(fn func() error) { pf.before = fn }
 func (pf *PartFile) Abort() {
 	if pf.f != nil {
 		pf.f.Close()
+		pf.f = nil
 	}
 	os.Remove(pf.tmp)
 }
 
-// park makes the written file durable and closes it, so that a load of many
-// parts holds no descriptor for each until Commit publishes them.
-func (pf *PartFile) park() error {
-	if err := syncFile(pf.f); err != nil {
-		return err
+// closeUnparked closes the descriptor without syncing so staged files hold no
+// open descriptor while waiting to merge or be parked before Commit.
+func (pf *PartFile) closeUnparked() error {
+	if pf.f == nil {
+		return nil
 	}
 	err := pf.f.Close()
 	pf.f = nil
 
 	return err
+}
+
+// park makes the written file durable and closes it, so that a load of many
+// parts holds no descriptor for each until Commit publishes them. If the file
+// was previously closed unparked, park reopens it read-write to sync it.
+func (pf *PartFile) park() error {
+	if pf.synced && pf.f == nil {
+		return nil
+	}
+	if pf.f != nil {
+		if err := syncFile(pf.f); err != nil {
+			return err
+		}
+		pf.synced = true
+		err := pf.f.Close()
+		pf.f = nil
+
+		return err
+	}
+	f, err := os.OpenFile(pf.tmp, os.O_RDWR, 0)
+	if err != nil {
+		return err
+	}
+	if err := syncFile(f); err != nil {
+		_ = f.Close()
+
+		return err
+	}
+	pf.synced = true
+
+	return f.Close()
 }
 
 var _ io.Writer = (*PartFile)(nil)
@@ -773,7 +822,7 @@ func (d *Dir) appendLog(record []byte) error {
 
 // seal makes the file durable under its final name.
 func (pf *PartFile) seal(name string) error {
-	if pf.f != nil {
+	if !pf.synced || pf.f != nil {
 		if err := pf.park(); err != nil {
 			return err
 		}

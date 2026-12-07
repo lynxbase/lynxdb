@@ -667,7 +667,7 @@ func (s *Store) writeBuffers(age time.Duration, full bool) error {
 	if len(taken) > 0 {
 		s.flushWrites.Add(1)
 		var files []*PartFile
-		if files, err = s.writeRuns(taken, rec.sorted, nil); err == nil {
+		if files, err = s.writeRuns(taken, rec.sorted, nil, false); err == nil {
 			// The arrival is noted before the runs show in the table, so
 			// that a merge that sees them does not find their closed
 			// partitions quiet and merge them whole while rows arrive.
@@ -1150,6 +1150,40 @@ func (b *blockBudget) acquire(n int) bool {
 	return true
 }
 
+// acquireCtx takes n units, or the whole budget when n exceeds it, returning
+// ErrClosed if the budget closes or ctx.Err() if ctx is canceled.
+func (b *blockBudget) acquireCtx(ctx context.Context, n int) error {
+	n = min(n, b.total)
+	b.mu.Lock()
+	if b.free >= n && !b.closed && ctx.Err() == nil {
+		b.free -= n
+		b.mu.Unlock()
+
+		return nil
+	}
+	b.mu.Unlock()
+	stop := context.AfterFunc(ctx, func() {
+		b.mu.Lock()
+		b.freed.Broadcast()
+		b.mu.Unlock()
+	})
+	defer stop()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for b.free < n && !b.closed && ctx.Err() == nil {
+		b.freed.Wait()
+	}
+	if b.closed {
+		return ErrClosed
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	b.free -= n
+
+	return nil
+}
+
 // close makes the callers that wait, and all later ones, take nothing.
 func (b *blockBudget) close() {
 	b.mu.Lock()
@@ -1242,6 +1276,18 @@ func pickMerges(parts []*Handle, fanIn int, compact bool) [][]sortedRun {
 // by side under the block budget.
 func (s *Store) widest() int {
 	return max(s.opts.MergeFanIn, 4, s.opts.MergeBlocks/runtime.GOMAXPROCS(0))
+}
+
+// maxLoadFanIn caps how many staged Tier-0 runs a single-hop load merge takes
+// at once so temporary disk usage and open mappings stay bounded on large
+// loads without cascading across tiers.
+const maxLoadFanIn = 64
+
+// loadFanIn returns the single-hop fan-in for staged load merges, clamped so
+// it never merges a single run into itself and never exceeds maxLoadFanIn or
+// MergeBlocks.
+func (s *Store) loadFanIn() int {
+	return max(2, min(maxLoadFanIn, max(s.opts.MergeFanIn, s.widest()), s.opts.MergeBlocks))
 }
 
 // narrowed cuts every set of more than twice most runs into sets of at most
@@ -1623,6 +1669,12 @@ type rangeMerges struct {
 	samples *part.KeySamples
 	opts    part.Options
 	meta    PartMeta
+	// before, stop, onError and unparked customize staged load merges; zero
+	// values keep the background merger's giveWay and open-file defaults.
+	before   func() error
+	stop     func() bool
+	onError  func(error)
+	unparked bool
 
 	// mu guards ranges, the ends of the ranges and started, which is set
 	// once every first range has begun. A thief holds it while the range
@@ -1644,6 +1696,9 @@ func (rm *rangeMerges) work(r *mergeRange) {
 			rm.filesMu.Lock()
 			rm.errs = append(rm.errs, err)
 			rm.filesMu.Unlock()
+			if rm.onError != nil {
+				rm.onError(err)
+			}
 
 			return
 		}
@@ -1661,7 +1716,11 @@ func (rm *rangeMerges) merge(r *mergeRange) error {
 		return err
 	}
 	pf.Meta = rm.meta
-	pf.BeforeWrite(rm.s.giveWay)
+	before := rm.before
+	if before == nil {
+		before = rm.s.giveWay
+	}
+	pf.BeforeWrite(before)
 	rm.filesMu.Lock()
 	rm.files = append(rm.files, pf)
 	rm.filesMu.Unlock()
@@ -1675,8 +1734,14 @@ func (rm *rangeMerges) merge(r *mergeRange) error {
 	}
 	rm.s.countWrites(rm.meta.Tier, w)
 	if len(rm.opts.SortKey) > 0 && pf.size >= 64<<20 {
-		return pf.writeRecentFields()
+		if err := pf.writeRecentFields(); err != nil {
+			return err
+		}
 	}
+	if rm.unparked {
+		return pf.closeUnparked()
+	}
+
 	return nil
 }
 
@@ -1699,7 +1764,7 @@ func (rm *rangeMerges) steal() *mergeRange {
 	// A range merge refuses a key it has passed, and has passed more of its
 	// range at the next try.
 	for range len(rm.ranges) {
-		if rm.s.closed.Load() {
+		if rm.s.closed.Load() || (rm.stop != nil && rm.stop()) {
 			return nil
 		}
 		var victim *mergeRange

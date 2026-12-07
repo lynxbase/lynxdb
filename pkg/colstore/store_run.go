@@ -40,9 +40,10 @@ const (
 
 // writeRuns writes the rows of batches as one run per partition they fall
 // in, cut into parts of disjoint key ranges that are written side by side,
-// and returns the files, which the caller commits. It sorts the batches; a
-// part merges the sorted rows of several by key.
-func (s *Store) writeRuns(batches []*shred.Batch, sorted chan struct{}, cores coreGate) ([]*PartFile, error) {
+// and returns the files, which the caller commits. When staged is true, parts
+// are created as disposable staged files without background writeback. It
+// sorts the batches; a part merges the sorted rows of several by key.
+func (s *Store) writeRuns(batches []*shred.Batch, sorted chan struct{}, cores coreGate, staged bool) ([]*PartFile, error) {
 	buckets := make([][]shred.TimeBucket, len(batches))
 	// Each of the flushes that write at once sorts and writes on half of
 	// the CPUs, which bounds the buffers of sorting and encoding they hold.
@@ -82,7 +83,7 @@ func (s *Store) writeRuns(batches []*shred.Batch, sorted chan struct{}, cores co
 	sideBySide(len(parts), workers, func(i int) {
 		cores.enter()
 		defer cores.leave()
-		files[i], errs[i] = s.writeRunPart(&parts[i])
+		files[i], errs[i] = s.writeRunPart(&parts[i], staged)
 	})
 	if err := errors.Join(errs...); err != nil {
 		for _, pf := range files {
@@ -171,8 +172,14 @@ var runWriters sync.Pool
 // writeRunPart writes one part of a run and returns its file: the rows of
 // its segments in the order of their keys and times, and those equal in
 // both in the order of the segments.
-func (s *Store) writeRunPart(p *runPart) (*PartFile, error) {
-	pf, err := s.dir.Create()
+func (s *Store) writeRunPart(p *runPart, staged bool) (*PartFile, error) {
+	var pf *PartFile
+	var err error
+	if staged {
+		pf, err = s.dir.createStaged()
+	} else {
+		pf, err = s.dir.Create()
+	}
 	if err != nil {
 		return nil, err
 	}
