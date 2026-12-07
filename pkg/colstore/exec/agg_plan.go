@@ -253,6 +253,11 @@ func sameExpr(a, b *sexpr) bool {
 	if a.op == OpJSONExtract && (a.json == nil || b.json == nil || a.json.Key != b.json.Key) {
 		return false
 	}
+	if a.op == opShredJSON && (a.shred == nil || b.shred == nil ||
+		a.shred.target != b.shred.target || a.shred.restPath != b.shred.restPath ||
+		a.shred.targetKey != b.shred.targetKey || a.json.Key != b.json.Key) {
+		return false
+	}
 	for i := range a.args {
 		if !sameExpr(a.args[i], b.args[i]) {
 			return false
@@ -315,7 +320,7 @@ func evalConst(e *sexpr) (Value, bool) {
 		}
 
 		return e.lit, true
-	case OpColumn, OpMatchAny, opPlace:
+	case OpColumn, OpMatchAny, opPlace, opShredJSON:
 		return Value{}, false
 	}
 	var stack [4]Value

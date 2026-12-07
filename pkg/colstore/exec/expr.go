@@ -116,6 +116,10 @@ const (
 	// opPlace is where a row is in the table, for reading its fields once
 	// the rows of the result are known.
 	opPlace
+	// opShredJSON reads a constant key path of a shredded object column
+	// directly from its stored subcolumn, falling back to any prefix column
+	// or _rest variant overflow present in the block.
+	opShredJSON
 )
 
 // RegexSpec holds a compiled regular expression shared by OpExtract nodes.

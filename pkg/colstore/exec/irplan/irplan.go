@@ -968,15 +968,38 @@ func (t *translator) firstRows(scan *exec.Scan, cols []exec.Named, whole bool) e
 	return first
 }
 
+// parseJSONSource returns the input expression when e is a parse_json(x) call.
+func parseJSONSource(e *exec.Expr) (*exec.Expr, bool) {
+	if e != nil && e.Op == exec.OpFunc && len(e.Args) == 1 && strings.HasPrefix(e.Name, "parse_json(") {
+		return e.Args[0], true
+	}
+
+	return nil, false
+}
+
 // field returns what a column name stands for.
 func (t *translator) field(name string) (*exec.Expr, error) {
 	if e, ok := t.env[name]; ok {
 		return e, nil
 	}
 	// A member of a value that the query computed is inside that value,
-	// and no stored column holds it.
+	// and no stored column holds it. Members of parse_json(x) (from spath
+	// without path=) lower directly to OpJSONExtract so they run on the
+	// columnar executor and coalesce with sibling extractions.
 	for i := strings.LastIndexByte(name, '.'); i > 0; i = strings.LastIndexByte(name[:i], '.') {
 		if e, ok := t.env[name[:i]]; ok && (e.Op != exec.OpColumn || e.Path != name[:i]) {
+			if src, ok := parseJSONSource(e); ok {
+				keys := strings.Split(name[i+1:], ".")
+
+				return exec.JSONExtract(src, exec.CompileLiteralKeyJSONSpec(keys, true)), nil
+			}
+			if e.Op == exec.OpJSONExtract && e.JSON != nil && e.JSON.AsVariant &&
+				!e.JSON.Invalid && len(e.JSON.Paths) == 1 && !e.JSON.Paths[0].Wildcard {
+				keys := strings.Split(name[i+1:], ".")
+
+				return exec.JSONExtract(e.Args[0], e.JSON.AppendLiteralKeys(keys)), nil
+			}
+
 			return nil, unsupported("%s, a member of a computed column", name)
 		}
 	}

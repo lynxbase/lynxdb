@@ -2463,6 +2463,7 @@ func (s *jsonScratch) scanVariantRestPath(rest []byte, targetPath string, tail [
 	body := rest[5 : 5+size]
 	var matched []byte
 	var remPath string
+	hasChildren := false
 	for len(body) > 0 {
 		u, kn := binary.Uvarint(body)
 		if kn <= 0 || u > uint64(len(body)-kn) {
@@ -2479,25 +2480,36 @@ func (s *jsonScratch) scanVariantRestPath(rest []byte, targetPath string, tail [
 			matched, remPath = vSlice, ""
 		} else if len(targetPath) > len(key) && targetPath[len(key)] == '.' && string(key) == targetPath[:len(key)] {
 			matched, remPath = vSlice, targetPath[len(key)+1:]
+		} else if len(key) > len(targetPath) && key[len(targetPath)] == '.' && string(key[:len(targetPath)]) == targetPath {
+			hasChildren = true
 		}
 		body = next
 	}
-	if matched == nil {
-		return Value{}, false
-	}
-	// Walk any remaining dotted key segments inside matched.
-	cur := matched
-	for remPath != "" {
-		var seg string
-		if dot := strings.IndexByte(remPath, '.'); dot >= 0 {
-			seg, remPath = remPath[:dot], remPath[dot+1:]
-		} else {
-			seg, remPath = remPath, ""
-		}
+	var cur []byte
+	if hasChildren {
 		var ok bool
-		cur, ok = variantObjectLookup(cur, seg)
+		cur, ok = s.buildRestSubobject(rest[5:5+size], targetPath, matched, remPath)
 		if !ok {
 			return Value{}, false
+		}
+	} else {
+		if matched == nil {
+			return Value{}, false
+		}
+		// Walk any remaining dotted key segments inside matched.
+		cur = matched
+		for remPath != "" {
+			var seg string
+			if dot := strings.IndexByte(remPath, '.'); dot >= 0 {
+				seg, remPath = remPath[:dot], remPath[dot+1:]
+			} else {
+				seg, remPath = remPath, ""
+			}
+			var ok bool
+			cur, ok = variantObjectLookup(cur, seg)
+			if !ok {
+				return Value{}, false
+			}
 		}
 	}
 	// Walk optional tail steps (e.g. array indices).
@@ -2517,6 +2529,96 @@ func (s *jsonScratch) scanVariantRestPath(rest []byte, targetPath string, tail [
 	}
 
 	return s.decodeVariantScalarOrJSON(cur, asVariant)
+}
+
+// buildRestSubobject reconstructs a variant object at targetPath from flattened
+// targetPath.* entries (and any matched object at targetPath) in a _rest body.
+func (s *jsonScratch) buildRestSubobject(body []byte, targetPath string, matched []byte, remPath string) ([]byte, bool) {
+	type node struct {
+		raw      []byte
+		children map[string]*node
+	}
+	root := &node{children: map[string]*node{}}
+	insert := func(rel string, raw []byte) {
+		cur := root
+		for {
+			dot := strings.IndexByte(rel, '.')
+			if dot < 0 {
+				cur.children[rel] = &node{raw: raw}
+
+				return
+			}
+			head := rel[:dot]
+			rel = rel[dot+1:]
+			next := cur.children[head]
+			if next == nil || next.children == nil {
+				next = &node{children: map[string]*node{}}
+				cur.children[head] = next
+			}
+			cur = next
+		}
+	}
+	if matched != nil && remPath == "" && len(matched) >= 5 && matched[0] == 0x07 {
+		msize := int(binary.LittleEndian.Uint32(matched[1:5]))
+		if msize <= len(matched)-5 {
+			mb := matched[5 : 5+msize]
+			for len(mb) > 0 {
+				u, kn := binary.Uvarint(mb)
+				if kn <= 0 || u > uint64(len(mb)-kn) {
+					break
+				}
+				mk := string(mb[kn : kn+int(u)])
+				vs := mb[kn+int(u):]
+				next, ok := skipVariantValue(vs)
+				if !ok {
+					break
+				}
+				root.children[mk] = &node{raw: vs[:len(vs)-len(next)]}
+				mb = next
+			}
+		}
+	}
+	for len(body) > 0 {
+		u, kn := binary.Uvarint(body)
+		if kn <= 0 || u > uint64(len(body)-kn) {
+			return nil, false
+		}
+		key := body[kn : kn+int(u)]
+		vStart := body[kn+int(u):]
+		next, ok := skipVariantValue(vStart)
+		if !ok {
+			return nil, false
+		}
+		if len(key) > len(targetPath) && key[len(targetPath)] == '.' && string(key[:len(targetPath)]) == targetPath {
+			insert(string(key[len(targetPath)+1:]), vStart[:len(vStart)-len(next)])
+		}
+		body = next
+	}
+	if len(root.children) == 0 {
+		return nil, false
+	}
+	var encode func(dst []byte, n *node) []byte
+	encode = func(dst []byte, n *node) []byte {
+		if n.children == nil {
+			return append(dst, n.raw...)
+		}
+		keys := make([]string, 0, len(n.children))
+		for k := range n.children {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		var mark int
+		dst, mark = variant.BeginObject(dst)
+		for _, k := range keys {
+			dst = variant.AppendKey(dst, []byte(k))
+			dst = encode(dst, n.children[k])
+		}
+
+		return variant.End(dst, mark)
+	}
+	s.outBuf = encode(s.outBuf[:0], root)
+
+	return s.outBuf, true
 }
 
 func variantObjectLookup(val []byte, want string) ([]byte, bool) {

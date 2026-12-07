@@ -374,3 +374,162 @@ func (w *worker) evalJSONGeneral(g *jsonGroup, st *jsonGroupState, srcOp *operan
 
 	return nil
 }
+
+type shredPrefix struct {
+	path   int
+	isRoot bool // true for the top-level object column (parse KindString as JSON as well as KindVariant)
+	trie   *jsonTrie
+}
+
+type shredJSONPlan struct {
+	spec      *JSONSpec
+	target    int
+	targetKey string
+	tail      []JSONPathStep
+	tailTrie  *jsonTrie
+	prefixes  []shredPrefix
+	restPath  int
+	asVariant bool
+}
+
+// evalShreddedJSON evaluates an OpJSONExtract that compiled against a shredded
+// object column. When the open block holds no active prefix columns, _rest
+// overflow, tail steps, or variant leaf values, it returns the leaf column's
+// operand directly without copying or scanning rows.
+func (w *worker) evalShreddedJSON(e *sexpr, n int, idx []uint32) (operand, error) {
+	p := e.shred
+	computed := !p.asVariant
+	if n == 0 {
+		return operand{dense: true, computed: computed}, nil
+	}
+	hasActivePrefix := false
+	for _, pref := range p.prefixes {
+		if w.has(pref.path, vec.KindVariant) || (pref.isRoot && w.has(pref.path, vec.KindString)) {
+			hasActivePrefix = true
+
+			break
+		}
+	}
+	hasActiveRest := p.restPath >= 0 && w.has(p.restPath, vec.KindVariant)
+
+	var targetOp operand
+	if p.target >= 0 {
+		for kind := vec.KindNull; kind <= vec.KindVariant; kind++ {
+			c, err := w.column(p.target, kind)
+			if err != nil {
+				return operand{}, err
+			}
+			targetOp.cols[kind] = c
+		}
+	}
+
+	// Zero-copy fast path: directly return the leaf column (preserving vec.Dict / vec.Const).
+	if len(p.tail) == 0 && !hasActivePrefix && !hasActiveRest &&
+		(p.asVariant || targetOp.cols[vec.KindVariant] == nil) {
+		if !p.asVariant {
+			targetOp.cols[vec.KindNull] = nil
+			targetOp.computed = true
+		}
+		if targetOp.empty() {
+			return operand{dense: true, computed: computed}, nil
+		}
+
+		return targetOp, nil
+	}
+
+	type activePrefixCols struct {
+		pref shredPrefix
+		vCol *vec.Column
+		sCol *vec.Column
+	}
+	var activePrefixes [8]activePrefixCols
+	prefCols := activePrefixes[:0]
+	if hasActivePrefix {
+		for _, pref := range p.prefixes {
+			var vCol, sCol *vec.Column
+			var err error
+			if w.has(pref.path, vec.KindVariant) {
+				if vCol, err = w.column(pref.path, vec.KindVariant); err != nil {
+					return operand{}, err
+				}
+			}
+			if pref.isRoot && w.has(pref.path, vec.KindString) {
+				if sCol, err = w.column(pref.path, vec.KindString); err != nil {
+					return operand{}, err
+				}
+			}
+			if vCol != nil || sCol != nil {
+				prefCols = append(prefCols, activePrefixCols{pref: pref, vCol: vCol, sCol: sCol})
+			}
+		}
+	}
+	var restCol *vec.Column
+	if hasActiveRest {
+		var err error
+		if restCol, err = w.column(p.restPath, vec.KindVariant); err != nil {
+			return operand{}, err
+		}
+	}
+
+	b := &w.outs[e.slot].row
+	b.begin(n)
+	sc := &w.jsonScratch
+	hasTarget := p.target >= 0 && !targetOp.empty()
+	for j := 0; j < n; j++ {
+		r := j
+		if idx != nil {
+			r = int(idx[j])
+		}
+		if hasTarget {
+			if tv := targetOp.at(r); tv.Kind != KindAny {
+				if len(p.tail) == 0 {
+					if tv.Kind == vec.KindVariant && !p.asVariant {
+						sc.valBuf = sc.valBuf[:0]
+						if dv, ok := sc.decodeVariantScalarOrJSON(tv.Bytes, false); ok {
+							putJSONResult(b, j, dv, false)
+						}
+					} else {
+						putJSONResult(b, j, tv, p.asVariant)
+					}
+				} else if tv.Kind == vec.KindVariant {
+					if vals, ok := sc.scanVariantPaths(tv.Bytes, p.tailTrie); ok {
+						putJSONResult(b, j, vals[0], p.asVariant)
+					}
+				}
+
+				continue
+			}
+		}
+		matched := false
+		for _, ap := range prefCols {
+			if ap.vCol != nil && ap.vCol.IsValid(r) {
+				if vals, ok := sc.scanVariantPaths(ap.vCol.Bytes(r), ap.pref.trie); ok && vals[0].Kind != KindAny {
+					putJSONResult(b, j, vals[0], p.asVariant)
+					matched = true
+
+					break
+				}
+			}
+			if ap.sCol != nil && ap.sCol.IsValid(r) {
+				if vals, ok := sc.scanJSONPaths(ap.sCol.Bytes(r), ap.pref.trie); ok && vals[0].Kind != KindAny {
+					putJSONResult(b, j, vals[0], p.asVariant)
+					matched = true
+
+					break
+				}
+			}
+		}
+		if !matched && restCol != nil && restCol.IsValid(r) {
+			if rv, ok := sc.scanVariantRestPath(restCol.Bytes(r), p.targetKey, p.tail, p.asVariant); ok {
+				putJSONResult(b, j, rv, p.asVariant)
+			}
+		}
+	}
+	o, err := b.finish()
+	if err != nil {
+		return operand{}, err
+	}
+	o.computed = computed
+
+	return o, nil
+}

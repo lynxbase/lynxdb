@@ -121,6 +121,13 @@ func (q *query) optimizeScalars() {
 		case OpJSONExtract:
 			keyBuf = binary.AppendUvarint(keyBuf, uint64(len(s.json.Key)))
 			keyBuf = append(keyBuf, s.json.Key...)
+		case opShredJSON:
+			keyBuf = binary.AppendVarint(keyBuf, int64(s.shred.target))
+			keyBuf = binary.AppendVarint(keyBuf, int64(s.shred.restPath))
+			keyBuf = binary.AppendUvarint(keyBuf, uint64(len(s.shred.targetKey)))
+			keyBuf = append(keyBuf, s.shred.targetKey...)
+			keyBuf = binary.AppendUvarint(keyBuf, uint64(len(s.json.Key)))
+			keyBuf = append(keyBuf, s.json.Key...)
 		}
 		keyBuf = binary.AppendUvarint(keyBuf, uint64(len(cids)))
 		for _, cid := range cids {

@@ -7,9 +7,11 @@ import (
 	"math"
 	"slices"
 	"sort"
+	"strings"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore"
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
+	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
 	"github.com/lynxbase/lynxdb/pkg/colstore/tokenfilter"
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
@@ -176,10 +178,11 @@ type sexpr struct {
 	extractGroup int
 	extractOut   int
 	// json configures an OpJSONExtract node; jsonGroup and jsonOut link it to
-	// query.jsonGroups.
+	// query.jsonGroups. shred configures an opShredJSON node.
 	json      *JSONSpec
 	jsonGroup int
 	jsonOut   int
+	shred     *shredJSONPlan
 }
 
 func compile(snap *colstore.Snapshot, plan Node) (*query, error) {
@@ -425,6 +428,20 @@ func markExprAhead(e *sexpr, ahead, values []bool) {
 			ahead[m] = true
 		}
 		return
+	case opShredJSON:
+		if e.shred.target >= 0 {
+			ahead[e.shred.target] = true
+			values[e.shred.target] = true
+		}
+		for _, pref := range e.shred.prefixes {
+			ahead[pref.path] = true
+			values[pref.path] = true
+		}
+		if e.shred.restPath >= 0 {
+			ahead[e.shred.restPath] = true
+			values[e.shred.restPath] = true
+		}
+		return
 	case OpIsNull, OpIsMissing:
 		if len(e.args) == 1 && e.args[0] != nil && e.args[0].op == OpColumn {
 			col := e.args[0]
@@ -579,6 +596,118 @@ func (q *query) hasObject(name string) bool {
 	}
 
 	return false
+}
+
+// hasColumn reports whether any part of the snapshot holds a column at name.
+func (q *query) hasColumn(name string) bool {
+	if q.snap == nil {
+		return false
+	}
+	for _, h := range q.snap.Parts() {
+		if _, ok := h.PathID(name); ok {
+			return true
+		}
+	}
+
+	return false
+}
+
+// compileShreddedJSON resolves an OpJSONExtract over a shredded object column
+// directly to its stored leaf subcolumn, plus any prefix columns or _rest
+// overflow present in the snapshot.
+func (q *query) compileShreddedJSON(col *Expr, spec *JSONSpec, depth int) (*sexpr, error) {
+	if spec.Invalid {
+		s := &sexpr{op: OpLiteral, depth: depth, slot: q.slots}
+		q.slots++
+
+		return s, nil
+	}
+	if len(spec.Paths) != 1 || spec.Paths[0].Wildcard {
+		return nil, unsupported("column %q holds an object", col.Path)
+	}
+	steps := spec.Paths[0].Steps
+	k := 0
+	for k < len(steps) && steps[k].IsKey {
+		if steps[k].Key == "" || strings.ContainsRune(steps[k].Key, '.') {
+			return nil, unsupported("column %q holds an object", col.Path)
+		}
+		k++
+	}
+	if k == 0 {
+		return nil, unsupported("column %q holds an object", col.Path)
+	}
+	prefixNames := make([]string, k)
+	cur := col.Path
+	for i := 0; i < k; i++ {
+		prefixNames[i] = cur
+		cur += "." + steps[i].Key
+	}
+	targetName := cur
+	if q.hasObject(targetName) {
+		return nil, unsupported("column %q holds an object", col.Path)
+	}
+
+	targetIdx := -1
+	if q.hasColumn(targetName) {
+		targetIdx = q.path(targetName)
+	}
+	var prefixes []shredPrefix
+	for i := k - 1; i >= 0; i-- {
+		if !q.hasColumn(prefixNames[i]) {
+			continue
+		}
+		subSpec := &JSONSpec{
+			Paths:     []JSONPath{{Steps: steps[i:]}},
+			AsVariant: spec.AsVariant,
+		}
+		subSpec.Key = buildJSONSpecKey(subSpec)
+		prefixes = append(prefixes, shredPrefix{
+			path:   q.path(prefixNames[i]),
+			isRoot: i == 0,
+			trie:   compileJSONTrie([]*JSONSpec{subSpec}),
+		})
+	}
+	restIdx := -1
+	if q.hasColumn(shred.RestPath) {
+		restIdx = q.path(shred.RestPath)
+	}
+	if targetIdx < 0 && len(prefixes) == 0 && restIdx < 0 {
+		s := &sexpr{op: OpLiteral, depth: depth, slot: q.slots}
+		q.slots++
+
+		return s, nil
+	}
+	tail := steps[k:]
+	var tailTrie *jsonTrie
+	if len(tail) > 0 {
+		tailSpec := &JSONSpec{
+			Paths:     []JSONPath{{Steps: tail}},
+			AsVariant: spec.AsVariant,
+		}
+		tailSpec.Key = buildJSONSpecKey(tailSpec)
+		tailTrie = compileJSONTrie([]*JSONSpec{tailSpec})
+	}
+	s := &sexpr{
+		op: opShredJSON,
+		shred: &shredJSONPlan{
+			spec:      spec,
+			target:    targetIdx,
+			targetKey: targetName,
+			tail:      tail,
+			tailTrie:  tailTrie,
+			prefixes:  prefixes,
+			restPath:  restIdx,
+			asVariant: spec.AsVariant,
+		},
+		json:   spec,
+		strict: true,
+		depth:  depth,
+		slot:   q.slots,
+		kinds:  spec.resultKinds(),
+	}
+	q.slots++
+
+	return s, nil
 }
 
 // objectMembers returns the plan path numbers of every stored member of the
@@ -756,6 +885,10 @@ func (q *query) scanExpr(e *Expr, depth int, readsObject bool) (*sexpr, error) {
 	if e.Op == OpJSONExtract {
 		if e.JSON == nil || len(e.Args) != 1 || e.Args[0] == nil {
 			return nil, unsupported("invalid json_extract expression")
+		}
+		if col := e.Args[0]; col.Op == OpColumn && (col.Kind == KindAny || col.Kind == vec.KindVariant) &&
+			(q.hasObject(col.Path) || (!q.hasColumn(col.Path) && q.hasColumn(shred.RestPath))) {
+			return q.compileShreddedJSON(col, e.JSON, depth)
 		}
 		arg, err := q.scanExpr(e.Args[0], depth+1, true)
 		if err != nil {

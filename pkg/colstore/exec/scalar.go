@@ -490,6 +490,8 @@ func (w *worker) evalOperand(e *sexpr, n int, idx []uint32) (operand, error) {
 	switch {
 	case e.op == OpLength && (!e.ints || (!e.memoize && e.parentMemo == nil)):
 		return w.evalLength(e, n, idx)
+	case e.op == opShredJSON:
+		return w.evalShreddedJSON(e, n, idx)
 	case e.ints:
 		return w.intOperand(e, n, idx)
 	case e.args[0].op == OpColumn && (e.op == OpIsNull || e.op == OpIsMissing):
