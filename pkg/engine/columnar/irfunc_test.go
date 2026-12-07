@@ -14,6 +14,7 @@ import (
 
 	"github.com/lynxbase/lynxdb/pkg/colstore/exec"
 	"github.com/lynxbase/lynxdb/pkg/colstore/exec/irfunc"
+	"github.com/lynxbase/lynxdb/pkg/colstore/exec/irplan"
 	"github.com/lynxbase/lynxdb/pkg/colstore/variant"
 	"github.com/lynxbase/lynxdb/pkg/ir"
 	"github.com/lynxbase/lynxdb/pkg/vec"
@@ -650,4 +651,55 @@ func FuzzNativeStrings(f *testing.F) {
 func mustLookup(name string) irfunc.Builder {
 	b, _ := irfunc.Lookup(name)
 	return b
+}
+
+// TestOpFuncReturnKindsSound verifies that whenever irplan narrows an OpFunc
+// node's Kind, every non-null runtime output of that function matches Kind.
+func TestOpFuncReturnKindsSound(t *testing.T) {
+	r := rand.New(rand.NewPCG(19, 23))
+	for _, f := range ir.Funcs() {
+		if f.Kind != ir.ScalarFunc || f.Volatile {
+			continue
+		}
+		if _, listed := notNative[f.Name]; listed {
+			continue
+		}
+		for _, s := range shapes(f) {
+			call := s.call(f)
+			e, err := irplan.Expr(call, irplan.Options{Now: testNow})
+			if err != nil || e.Op != exec.OpFunc || e.Kind == exec.KindAny {
+				continue
+			}
+			fn := e.NewFunc()
+			var buf []byte
+			for _, args := range tuples(s, 500, r) {
+				v, nextBuf := fn(args, buf[:0])
+				buf = nextBuf
+				if !v.IsNull() && v.Kind != e.Kind {
+					t.Fatalf("%s: narrowed Kind=%v, but returned Kind=%v on %v", call, e.Kind, v.Kind, args)
+				}
+			}
+		}
+	}
+	for _, to := range []ir.Type{ir.Int, ir.Float, ir.String, ir.Bool, ir.Timestamp, ir.Duration} {
+		for _, from := range []ir.Type{ir.Any, ir.Timestamp, ir.Duration} {
+			cast := &ir.Cast{X: &ir.FieldRef{Name: "a0", T: from}, To: to}
+			e, err := irplan.Expr(cast, irplan.Options{Now: testNow})
+			if err != nil {
+				t.Fatalf("cast %s->%s: %v", from, to, err)
+			}
+			if e.Op != exec.OpFunc || e.Kind == exec.KindAny {
+				t.Fatalf("cast %s->%s: expected narrowed OpFunc, got op=%v kind=%v", from, to, e.Op, e.Kind)
+			}
+			fn := e.NewFunc()
+			var buf []byte
+			for _, val := range valuesFor(from) {
+				v, nextBuf := fn([]exec.Value{val}, buf[:0])
+				buf = nextBuf
+				if !v.IsNull() && v.Kind != e.Kind {
+					t.Fatalf("cast %s->%s: narrowed Kind=%v, but returned Kind=%v on %v", from, to, e.Kind, v.Kind, val)
+				}
+			}
+		}
+	}
 }

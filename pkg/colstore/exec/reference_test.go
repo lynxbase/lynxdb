@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore/exec"
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
@@ -198,6 +199,68 @@ func refApply(e *exec.Expr, args []exec.Value) exec.Value {
 			}
 
 			return refBool(e.Nums.HasFloat(args[0].Float))
+		}
+
+		return exec.Value{Kind: vec.KindNull}
+	case exec.OpLength:
+		switch a := args[0]; a.Kind {
+		case vec.KindString:
+			return exec.Value{Kind: vec.KindInt, Int: int64(utf8.RuneCount(a.Bytes))}
+		case vec.KindInt:
+			return exec.Value{Kind: vec.KindInt, Int: int64(len(strconv.FormatInt(a.Int, 10)))}
+		case vec.KindFloat:
+			s := strconv.FormatFloat(a.Float, 'g', -1, 64)
+			if !math.IsInf(a.Float, 0) && !math.IsNaN(a.Float) && !strings.ContainsAny(s, "e.") {
+				s += ".0"
+			}
+
+			return exec.Value{Kind: vec.KindInt, Int: int64(len(s))}
+		case vec.KindBool:
+			return exec.Value{Kind: vec.KindInt, Int: int64(len(strconv.FormatBool(a.Bool)))}
+		case vec.KindVariant:
+			if len(a.Bytes) == 0 || a.Bytes[0] == 0x00 {
+				return exec.Value{Kind: vec.KindNull}
+			}
+			text, err := variant.AppendJSON(nil, a.Bytes)
+			if err != nil {
+				return exec.Value{Kind: vec.KindNull}
+			}
+			dec := json.NewDecoder(bytes.NewReader(text))
+			dec.UseNumber()
+			var x any
+			if dec.Decode(&x) != nil {
+				return exec.Value{Kind: vec.KindNull}
+			}
+			if a.Bytes[0] == 0x06 || a.Bytes[0] == 0x07 {
+				j, err := json.Marshal(x)
+				if err != nil {
+					return exec.Value{Kind: vec.KindInt, Int: 0}
+				}
+
+				return exec.Value{Kind: vec.KindInt, Int: int64(utf8.RuneCount(j))}
+			}
+			switch v := x.(type) {
+			case nil:
+				return exec.Value{Kind: vec.KindNull}
+			case bool:
+				return exec.Value{Kind: vec.KindInt, Int: int64(len(strconv.FormatBool(v)))}
+			case string:
+				return exec.Value{Kind: vec.KindInt, Int: int64(utf8.RuneCountInString(v))}
+			case json.Number:
+				if n, err := v.Int64(); err == nil {
+					return exec.Value{Kind: vec.KindInt, Int: int64(len(strconv.FormatInt(n, 10)))}
+				}
+				if f, err := v.Float64(); err == nil {
+					s := strconv.FormatFloat(f, 'g', -1, 64)
+					if !math.IsInf(f, 0) && !math.IsNaN(f) && !strings.ContainsAny(s, "e.") {
+						s += ".0"
+					}
+
+					return exec.Value{Kind: vec.KindInt, Int: int64(len(s))}
+				}
+
+				return exec.Value{Kind: vec.KindInt, Int: int64(utf8.RuneCountInString(v.String()))}
+			}
 		}
 
 		return exec.Value{Kind: vec.KindNull}

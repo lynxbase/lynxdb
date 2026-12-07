@@ -101,7 +101,7 @@ func (q *query) optimizeScalars() {
 		keyBuf = append(keyBuf[:0], byte(s.op))
 		switch s.op {
 		case OpFunc:
-			keyBuf = append(keyBuf, byte(btoi(s.strict)))
+			keyBuf = append(keyBuf, byte(btoi(s.strict)), s.kinds)
 			keyBuf = binary.AppendUvarint(keyBuf, uint64(len(s.name)))
 			keyBuf = append(keyBuf, s.name...)
 		case OpMatch:

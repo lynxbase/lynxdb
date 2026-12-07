@@ -243,7 +243,7 @@ func sameExpr(a, b *sexpr) bool {
 	if a.op == OpMatch {
 		return false
 	}
-	if a.op == OpFunc && (a.name == "" || a.name != b.name) {
+	if a.op == OpFunc && (a.name == "" || a.name != b.name || a.kinds != b.kinds) {
 		return false
 	}
 	if a.op == OpExtract && (a.regex == nil || b.regex == nil ||

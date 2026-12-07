@@ -105,14 +105,19 @@ type scratch struct {
 	table  []uint8
 	idx    []uint32
 	// anyCol and idx2 serve a match over every string column of a block;
-	// anyMay marks the columns whose token filter admits its pattern, and
-	// anyRows holds the rows of the values of a column with gaps.
-	anyCol  vec.Column
-	anyCode vec.Column
-	hexCol  part.Hex16Column
-	idx2    []uint32
-	anyMay  vec.Bitmap
-	anyRows []uint32
+	// anyMay holds, per probe of the filter, which columns of the open block
+	// may contain its pattern when anyMayOK marks it (slot 0 is uncached
+	// scratch for unprobed predicates), anyRefs holds the candidate columns
+	// passed to read-ahead and decoded, and anyRows holds the rows of the
+	// values of a column with gaps.
+	anyCol   vec.Column
+	anyCode  vec.Column
+	hexCol   part.Hex16Column
+	idx2     []uint32
+	anyMay   []vec.Bitmap
+	anyMayOK []bool
+	anyRefs  []*part.ColumnRef
+	anyRows  []uint32
 	// anyString tests one string inside a variant against anyPat and
 	// notes a match in anyHit; it is made once, so a value costs no
 	// closure.
@@ -208,6 +213,12 @@ func newWorker(x *execution) *worker {
 	s.probed = fit(s.probed, q.probes+1)
 	s.wordAt = fit(s.wordAt, q.probes+1)
 	s.prefixAt = fit(s.prefixAt, q.probes+1)
+	s.anyMay, s.anyMayOK = fit(s.anyMay, q.probes+1), fit(s.anyMayOK, q.probes+1)
+	clear(s.anyMayOK)
+	for i := range s.anyMay {
+		s.anyMay[i] = s.anyMay[i][:0]
+	}
+	s.anyRefs = s.anyRefs[:0]
 	s.entryCols, s.entryColsOK = fit(s.entryCols, len(q.paths)), fit(s.entryColsOK, len(q.paths))
 	s.refs = fit(s.refs, slots)
 	s.state = fit(s.state, slots)
@@ -280,6 +291,8 @@ func (w *worker) release() {
 	w.sink.acct.ReleaseAll()
 	w.arena.Free()
 	clear(w.refs)
+	clear(w.anyRefs[:cap(w.anyRefs)])
+	w.anyRefs = w.anyRefs[:0]
 	for i := range w.views {
 		w.views[i].Drop()
 	}
@@ -362,9 +375,13 @@ func (w *worker) held() int {
 		n += 8*used(w.ints[i]) + used(w.valids[i])
 	}
 
-	n += 4*cap(w.cands) + 4*cap(w.other) + w.candText.Retained() + 4*used(w.dictRemap) + 4*used(w.dictHT)
+	for i := range w.anyMay {
+		n += 8 * used(w.anyMay[i])
+	}
+	n += 4*cap(w.cands) + 4*cap(w.other) + w.candText.Retained() + 4*used(w.dictRemap) + 4*used(w.dictHT) +
+		int(unsafe.Sizeof((*part.ColumnRef)(nil)))*used(w.anyRefs)
 
-	return n + used(w.table) + 4*used(w.idx) + w.anyCol.Retained() + w.anyCode.Retained() + w.hexCol.Retained() + 4*cap(w.idx2) + 8*cap(w.anyMay) + 4*cap(w.anyRows) + w.scratch.agg.held() + w.row.held() + w.dedup.held()
+	return n + used(w.table) + 4*used(w.idx) + w.anyCol.Retained() + w.anyCode.Retained() + w.hexCol.Retained() + 4*cap(w.idx2) + 4*cap(w.anyRows) + w.scratch.agg.held() + w.row.held() + w.dedup.held()
 }
 
 // open points the worker at a block.
@@ -389,6 +406,7 @@ func (w *worker) open(p *part.Part, b *part.Block) {
 	clear(w.probed)
 	clear(w.wordAt)
 	clear(w.prefixAt)
+	clear(w.anyMayOK)
 	clear(w.entryColsOK)
 	clear(w.state)
 	clear(w.seenOK)
@@ -786,6 +804,19 @@ func (w *worker) evalInt(e *sexpr, n int, idx []uint32, depth int) (vals []int64
 			out[i] = hourOfDay(t)
 		}
 		valid = v
+	} else if e.op == OpLength {
+		if e.memoize {
+			s := &w.outs[e.slot]
+			out = sized(s.ints[0], n)
+			s.ints[0] = out
+		} else {
+			out = sized(w.ints[depth], n)
+			w.ints[depth] = out
+		}
+		valid, err = w.evalLengthInt(e, out, n, idx, depth)
+		if err != nil {
+			return nil, nil, err
+		}
 	} else {
 		a, va, err := w.evalInt(e.args[0], n, idx, depth+1)
 		if err != nil {

@@ -676,7 +676,11 @@ func (q *query) scanExpr(e *Expr, depth int, readsObject bool) (*sexpr, error) {
 		if e.NewFunc == nil || len(e.Args) == 0 {
 			return nil, unsupported("a function without an implementation or without arguments")
 		}
-		s := &sexpr{op: OpFunc, newFunc: e.NewFunc, fn: q.funcs, name: e.Name, strict: e.Strict, depth: depth, slot: q.slots, kinds: allKinds}
+		kinds := uint8(allKinds)
+		if e.Kind >= vec.KindBool && e.Kind <= vec.KindVariant {
+			kinds = kindBit(e.Kind)
+		}
+		s := &sexpr{op: OpFunc, newFunc: e.NewFunc, fn: q.funcs, name: e.Name, strict: e.Strict, depth: depth, slot: q.slots, kinds: kinds}
 		q.slots++
 		q.funcs++
 		for i, a := range e.Args {
@@ -763,7 +767,7 @@ func (q *query) scanExpr(e *Expr, depth int, readsObject bool) (*sexpr, error) {
 		} else {
 			childReadsObject := false
 			switch e.Op {
-			case OpIsNull, OpIsMissing:
+			case OpIsNull, OpIsMissing, OpLength:
 				childReadsObject = true
 			case OpIf:
 				childReadsObject = i > 0 && readsObject
@@ -781,6 +785,10 @@ func (q *query) scanExpr(e *Expr, depth int, readsObject bool) (*sexpr, error) {
 		s.args = append(s.args, arg)
 	}
 	s.kinds = resultKinds(e.Op, s.args)
+	if e.Op == OpLength {
+		a := s.args[0]
+		s.ints = a.op == OpColumn || a.op == OpLiteral || a.ints
+	}
 	if s.ints {
 		s.kinds = kindBit(vec.KindInt)
 	}
@@ -1184,7 +1192,7 @@ func (q *query) pred(e *Expr, depth int) (*pred, error) {
 		return &pred{kind: predConst, lit: e.Value}, nil
 	case OpMatchAny:
 		p := &pred{kind: predAny, pat: e.Pattern, tokens: e.Pattern.Tokens(nil),
-			prefixes: e.Pattern.PrefixHashes(nil), cost: 64}
+			prefixes: e.Pattern.PrefixHashes(nil), tokenWords: e.Pattern.AppendTokenWords(nil), cost: 64}
 		p.number, p.numbered = e.Pattern.Number()
 		p.word, p.exact = e.Pattern.AppendWord(nil)
 		if !p.exact {
