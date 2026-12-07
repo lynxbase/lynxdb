@@ -52,12 +52,25 @@ func (sh *groupShard) use(w *worker) {
 }
 
 func (sh *groupShard) id(s *sharedGroups, w *worker, key []byte, hash uint64) uint32 {
+	before := sh.table.Len()
 	local := sh.table.IDHashed(key, hash)
-	if local == len(sh.ids) {
-		sh.ids = append(mem.Grow(w.arena, sh.ids, 1), s.count.Add(1)-1)
+	if local == before {
+		if len(w.x.workers) == 1 {
+			s.count.Store(uint32(local + 1))
+		} else {
+			sh.ids = append(mem.Grow(w.arena, sh.ids, 1), s.count.Add(1)-1)
+		}
 		if r := int64(sh.table.Retained()); r != sh.acct.Held() {
 			_ = sh.acct.SetNow(r)
 		}
+	}
+	return sh.global(local)
+}
+
+// With one worker a single table numbers all keys in global order.
+func (sh *groupShard) global(local int) uint32 {
+	if sh.ids == nil {
+		return uint32(local)
 	}
 	return sh.ids[local]
 }

@@ -300,8 +300,11 @@ func (x *execution) finishChart(ws []*worker, floats []bool, staged bool, total 
 			}
 			for i := range x.shared.shards {
 				sh := &x.shared.shards[i]
-				for local, id := range sh.ids {
-					g := int(id)
+				if sh.table == nil {
+					continue
+				}
+				for local := range sh.table.Len() {
+					g := int(sh.global(local))
 					state := rawWords[g*stride : (g+1)*stride]
 					if state[plan.rows] == 0 {
 						continue

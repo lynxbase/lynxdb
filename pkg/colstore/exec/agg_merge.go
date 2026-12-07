@@ -131,23 +131,23 @@ func (x *execution) finishAggregate(ws []*worker) ([]*sink, error) {
 	case plan.sharedOnly:
 		err := forEachChecked(x.ctx, x.budget, len(x.shared.shards), slots, func(slot, i int) error {
 			sh := &x.shared.shards[i]
-			if len(sh.ids) == 0 {
+			if sh.table == nil {
 				return nil
 			}
 			m := x.merger(slot)
 			// emit reads just the global ID from each group's words.
 			own := &m.own
-			for base := 0; base < len(sh.ids); base += mergeBatch {
-				ids := sh.ids[base:min(base+mergeBatch, len(sh.ids))]
-				n := len(ids) * stride
+			for base := 0; base < sh.table.Len(); base += mergeBatch {
+				groups := min(mergeBatch, sh.table.Len()-base)
+				n := groups * stride
 				own.words = wordPool.Grow(own.words[:0], n)[:n]
 				if err := own.acct.SetNow(int64(own.held())); err != nil {
 					return err
 				}
-				for g, id := range ids {
-					own.words[g*stride+plan.group] = int64(id)
+				for g := range groups {
+					own.words[g*stride+plan.group] = int64(sh.global(base + g))
 				}
-				if err := m.emit(x, sh.table, own.words, &own.heap, base, len(ids), floats, distinct); err != nil {
+				if err := m.emit(x, sh.table, own.words, &own.heap, base, groups, floats, distinct); err != nil {
 					return err
 				}
 			}
