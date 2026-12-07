@@ -2,7 +2,9 @@ package exec
 
 import (
 	"bytes"
+	"context"
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore"
@@ -272,6 +274,146 @@ func TestShreddedJSONCompileAndScanAhead(t *testing.T) {
 			if !errors.Is(err, ErrUnsupported) {
 				t.Fatalf("case %d (%s): err = %v, want ErrUnsupported", i, sp.Key, err)
 			}
+		}
+	})
+
+	t.Run("predicate_pushdown_and_block_skipping", func(t *testing.T) {
+		const blocks = 8
+		const perBlock = 128
+		all := shred.NewBatch(shred.Options{TimeField: "ts"})
+		for b := 0; b < blocks; b++ {
+			for i := 0; i < perBlock; i++ {
+				op := "common"
+				if i%2 == 1 {
+					op = "other"
+				}
+				seq := b*100 + i%50
+				ok := false
+				if b == blocks-1 && i < 5 {
+					op = "rare_op"
+					seq = 9000 + i
+					ok = true
+				}
+				doc := fmt.Appendf(nil, `{"ts":%d,"commit":{"op":%q,"seq":%d,"ok":%t}}`, 1_700_000_000+b*perBlock+i, op, seq, ok)
+				if err := all.AddJSON(doc, 0); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		var buf bytes.Buffer
+		all.SortBy([]string{"commit.op"})
+		pw := part.NewWriter(&buf, part.Options{Ordered: true, SortKey: []string{"commit.op"}})
+		blk := shred.NewBatch(shred.Options{})
+		for row := 0; row < all.Rows; row += perBlock {
+			blk.Reset()
+			all.CopyRows(blk, row, min(row+perBlock, all.Rows))
+			if err := pw.WriteBatch(blk); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := pw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		partMulti, err := part.Open(buf.Bytes())
+		if err != nil {
+			t.Fatal(err)
+		}
+		tblMulti := colstore.NewTable()
+		if err := tblMulti.Apply([]*colstore.Handle{colstore.NewHandle(partMulti, nil)}, nil); err != nil {
+			t.Fatal(err)
+		}
+		defer tblMulti.Close()
+		sMulti := tblMulti.Snapshot()
+		defer sMulti.Release()
+
+		commit := Col("commit", KindAny)
+		opSpec := CompileJSONSpec([]string{"$.op"}, false)
+		seqSpec := CompileJSONSpec([]string{"$.seq"}, false)
+		okSpec := CompileJSONSpec([]string{"$.ok"}, false)
+		opVarSpec := CompileLiteralKeyJSONSpec([]string{"op"}, true)
+
+		// Equality on non-container string pushes down to predStrEq and skips blocks by sort key.
+		qEq, err := compile(sMulti, &Aggregate{
+			Input: &Scan{Filter: Eq(JSONExtract(commit, opSpec), Str("rare_op"))},
+			Aggs:  []Agg{{Name: "n", Func: Count}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if qEq.filter.kind != predStrEq {
+			t.Fatalf("eq filter kind = %v, want predStrEq", qEq.filter.kind)
+		}
+		resEq, err := Run(context.Background(), sMulti, &Aggregate{
+			Input: &Scan{Filter: Eq(JSONExtract(commit, opSpec), Str("rare_op"))},
+			Aggs:  []Agg{{Name: "n", Func: Count}},
+		}, Options{Workers: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := resEq.Value(0, 0).Int; got != 5 {
+			t.Fatalf("rare_op count = %d, want 5", got)
+		}
+		if resEq.Stats.SkippedByKey != blocks-1 {
+			t.Fatalf("rare_op SkippedByKey = %d, want %d (stats=%+v)", resEq.Stats.SkippedByKey, blocks-1, resEq.Stats)
+		}
+
+		// Numeric comparison pushes down to predNum (inside predOr with predStr) and skips blocks via min/max.
+		resNum, err := Run(context.Background(), sMulti, &Aggregate{
+			Input: &Scan{Filter: Ge(JSONExtract(commit, seqSpec), Int(9000))},
+			Aggs:  []Agg{{Name: "n", Func: Count}},
+		}, Options{Workers: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := resNum.Value(0, 0).Int; got != 5 {
+			t.Fatalf("seq >= 9000 count = %d, want 5", got)
+		}
+		if resNum.Stats.SkippedByStats != blocks-1 {
+			t.Fatalf("seq >= 9000 SkippedByStats = %d, want %d (stats=%+v)", resNum.Stats.SkippedByStats, blocks-1, resNum.Stats)
+		}
+
+		// Bare boolean and bool equality push down to predBool.
+		qBool, err := compile(sMulti, &Aggregate{
+			Input: &Scan{Filter: JSONExtract(commit, okSpec)},
+			Aggs:  []Agg{{Name: "n", Func: Count}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if qBool.filter.kind != predBool {
+			t.Fatalf("bare bool filter kind = %v, want predBool", qBool.filter.kind)
+		}
+
+		// Inequality on json_extract string stays predExpr (variant safety), while AsVariant pushes down to predStr.
+		qNe, err := compile(sMulti, &Aggregate{
+			Input: &Scan{Filter: Ne(JSONExtract(commit, opSpec), Str("common"))},
+			Aggs:  []Agg{{Name: "n", Func: Count}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if qNe.filter.kind != predExpr {
+			t.Fatalf("json_extract != string kind = %v, want predExpr", qNe.filter.kind)
+		}
+		qNeVar, err := compile(sMulti, &Aggregate{
+			Input: &Scan{Filter: Ne(JSONExtract(commit, opVarSpec), Str("common"))},
+			Aggs:  []Agg{{Name: "n", Func: Count}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if qNeVar.filter.kind != predStr {
+			t.Fatalf("AsVariant != string kind = %v, want predStr", qNeVar.filter.kind)
+		}
+		qContainer, err := compile(sMulti, &Aggregate{
+			Input: &Scan{Filter: Eq(JSONExtract(commit, opSpec), Str(`["a"]`))},
+			Aggs:  []Agg{{Name: "n", Func: Count}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if qContainer.filter.kind != predExpr {
+			t.Fatalf("json_extract = container string kind = %v, want predExpr", qContainer.filter.kind)
 		}
 	})
 }

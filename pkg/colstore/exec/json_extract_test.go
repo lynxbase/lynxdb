@@ -376,6 +376,56 @@ func TestShreddedJSONOverflowRestParity(t *testing.T) {
 	check(t, snap, rows, plan, false, 2)
 }
 
+func TestShreddedJSONPredicatePushdownVariantParity(t *testing.T) {
+	// Mix string, int, bool, null, and KindVariant array values in the same
+	// shredded leaf column commit.val to verify pushdown never diverges on variants.
+	docs := [][]byte{
+		[]byte(`{"ts":1700000001,"commit":{"val":"create","seq":10,"ok":true}}`),
+		[]byte(`{"ts":1700000002,"commit":{"val":"delete","seq":20,"ok":false}}`),
+		[]byte(`{"ts":1700000003,"commit":{"val":["a"],"seq":["x"],"ok":["y"]}}`),
+		[]byte(`{"ts":1700000004,"commit":{"val":null,"seq":null,"ok":null}}`),
+		[]byte(`{"ts":1700000005,"commit":{"val":10,"seq":"20","ok":true}}`),
+	}
+	tbl := buildTable(t, docs, "ts", layout{name: "mixed-leaf", blockRows: 2, parts: 1})
+	snap := tbl.Snapshot()
+	defer snap.Release()
+	rows := make([]refRow, len(docs))
+	for i, d := range docs {
+		rows[i] = flatten(t, d, "ts")
+	}
+
+	commit := exec.Col("commit", exec.KindAny)
+	valSpec := exec.CompileJSONSpec([]string{"$.val"}, false)
+	seqSpec := exec.CompileJSONSpec([]string{"$.seq"}, false)
+	okSpec := exec.CompileJSONSpec([]string{"$.ok"}, false)
+
+	filters := []struct {
+		name string
+		cond *exec.Expr
+	}{
+		{"eq_str", exec.Eq(exec.JSONExtract(commit, valSpec), exec.Str("create"))},
+		{"ne_str", exec.Ne(exec.JSONExtract(commit, valSpec), exec.Str("create"))},
+		{"eq_container_str", exec.Eq(exec.JSONExtract(commit, valSpec), exec.Str(`["a"]`))},
+		{"ge_int", exec.Ge(exec.JSONExtract(commit, seqSpec), exec.Int(15))},
+		{"ne_int", exec.Ne(exec.JSONExtract(commit, seqSpec), exec.Int(10))},
+		{"eq_bool", exec.Eq(exec.JSONExtract(commit, okSpec), exec.Bool(true))},
+		{"ne_bool", exec.Ne(exec.JSONExtract(commit, okSpec), exec.Bool(true))},
+		{"bare_bool", exec.JSONExtract(commit, okSpec)},
+		{"in_str", exec.In(exec.JSONExtract(commit, valSpec), map[string]struct{}{"create": {}, "delete": {}})},
+		{"in_container_str", exec.In(exec.JSONExtract(commit, valSpec), map[string]struct{}{"create": {}, `["a"]`: {}})},
+	}
+	for _, tc := range filters {
+		t.Run(tc.name, func(t *testing.T) {
+			plan := &exec.Project{
+				Input: &exec.Scan{Filter: tc.cond},
+				Exprs: []exec.Named{{Name: "_time", Expr: exec.Time()}},
+			}
+			check(t, snap, rows, plan, false, 1)
+			check(t, snap, rows, plan, false, 2)
+		})
+	}
+}
+
 func TestRowExprJSONExtractSinglePass(t *testing.T) {
 	src := exec.Col("s", exec.KindAny)
 	specA := exec.CompileJSONSpec([]string{"$.a"}, false)
