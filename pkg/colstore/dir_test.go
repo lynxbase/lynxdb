@@ -448,3 +448,139 @@ func TestReleasedSnapshotKeepsFileOfRecreatedDirectory(t *testing.T) {
 		t.Fatalf("reopened directory has %d rows, sum %d", rows, sum)
 	}
 }
+
+func TestPartFileStagedLifecycle(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "table")
+	d, err := OpenDir(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	var mu sync.Mutex
+	synced := map[string]int{}
+	replaceSyncFile(t, func(f *os.File) error {
+		mu.Lock()
+		synced[f.Name()]++
+		mu.Unlock()
+
+		return nil
+	})
+
+	// closeUnparked closes without syncing; a subsequent park syncs once, and
+	// seal after park does not sync again.
+	pf1 := writePartFile(t, d, 0, 10, "a")
+	if err := pf1.closeUnparked(); err != nil {
+		t.Fatal(err)
+	}
+	if err := pf1.closeUnparked(); err != nil {
+		t.Fatalf("second closeUnparked: %v", err)
+	}
+	if got := synced[pf1.tmp]; got != 0 {
+		t.Fatalf("closeUnparked called syncFile %d times, want 0", got)
+	}
+	if err := pf1.park(); err != nil {
+		t.Fatal(err)
+	}
+	if got := synced[pf1.tmp]; got != 1 {
+		t.Fatalf("park after closeUnparked called syncFile %d times, want 1", got)
+	}
+	if err := pf1.park(); err != nil {
+		t.Fatal(err)
+	}
+	if got := synced[pf1.tmp]; got != 1 {
+		t.Fatalf("second park called syncFile %d times, want 1", got)
+	}
+	if err := pf1.seal(filepath.Join(path, pf1.name)); err != nil {
+		t.Fatal(err)
+	}
+	if got := synced[pf1.tmp]; got != 1 {
+		t.Fatalf("seal after park called syncFile %d times, want 1", got)
+	}
+
+	// seal directly after closeUnparked still syncs once before rename.
+	pf2 := writePartFile(t, d, 10, 10, "b")
+	if err := pf2.closeUnparked(); err != nil {
+		t.Fatal(err)
+	}
+	if got := synced[pf2.tmp]; got != 0 {
+		t.Fatalf("closeUnparked called syncFile %d times, want 0", got)
+	}
+	if err := pf2.seal(filepath.Join(path, pf2.name)); err != nil {
+		t.Fatal(err)
+	}
+	if got := synced[pf2.tmp]; got != 1 {
+		t.Fatalf("seal after closeUnparked called syncFile %d times, want 1", got)
+	}
+
+	// park on an open file then seal syncs once total.
+	pf3 := writePartFile(t, d, 20, 10, "c")
+	if err := pf3.park(); err != nil {
+		t.Fatal(err)
+	}
+	if got := synced[pf3.tmp]; got != 1 {
+		t.Fatalf("park on open file called syncFile %d times, want 1", got)
+	}
+	if err := pf3.seal(filepath.Join(path, pf3.name)); err != nil {
+		t.Fatal(err)
+	}
+	if got := synced[pf3.tmp]; got != 1 {
+		t.Fatalf("seal after open park called syncFile %d times, want 1", got)
+	}
+
+	// A failed sync on an unparked file leaves synced false so a retry syncs.
+	pf4 := writePartFile(t, d, 30, 10, "d")
+	if err := pf4.closeUnparked(); err != nil {
+		t.Fatal(err)
+	}
+	failOnce := true
+	replaceSyncFile(t, func(f *os.File) error {
+		mu.Lock()
+		synced[f.Name()]++
+		shouldFail := failOnce && f.Name() == pf4.tmp
+		if shouldFail {
+			failOnce = false
+		}
+		mu.Unlock()
+		if shouldFail {
+			return errInjected
+		}
+
+		return nil
+	})
+	if err := pf4.park(); !errors.Is(err, errInjected) {
+		t.Fatalf("first park = %v, want errInjected", err)
+	}
+	if err := pf4.seal(filepath.Join(path, pf4.name)); err != nil {
+		t.Fatalf("seal retry = %v", err)
+	}
+	if got := synced[pf4.tmp]; got != 2 {
+		t.Fatalf("syncFile attempts after failure and retry = %d, want 2", got)
+	}
+
+	// createStaged skips writeback tracking while Create advances begun.
+	buf := make([]byte, writebackStep+1)
+	staged, err := d.createStaged()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := staged.Write(buf); err != nil {
+		t.Fatal(err)
+	}
+	if staged.begun != 0 {
+		t.Fatalf("staged file started writeback (%d bytes), want 0", staged.begun)
+	}
+	staged.Abort()
+
+	normal, err := d.Create()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := normal.Write(buf); err != nil {
+		t.Fatal(err)
+	}
+	if normal.begun < writebackStep {
+		t.Fatalf("normal file begun = %d, want >= %d", normal.begun, writebackStep)
+	}
+	normal.Abort()
+}
