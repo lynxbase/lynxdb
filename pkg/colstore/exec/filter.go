@@ -1741,7 +1741,7 @@ func (w *worker) evalWords(g *wordPass, depth int) (verdict, error) {
 	w.wordsByText += int64(len(g.args))
 	switch c.Layout {
 	case vec.Const:
-		if g.words.Holds(c.DictValue(0), ^uint64(0)) == 0 {
+		if g.words.Holds(c.DictValue(0), ^uint64(0), ^uint64(0)) == 0 {
 			return none, nil
 		}
 

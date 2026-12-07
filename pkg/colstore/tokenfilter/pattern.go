@@ -223,6 +223,12 @@ func equalFold(text, needle, mask []byte) bool {
 			return false
 		}
 	}
+	if i+4 <= len(needle) {
+		if binary.LittleEndian.Uint32(text[i:])|binary.LittleEndian.Uint32(mask[i:]) != binary.LittleEndian.Uint32(needle[i:]) {
+			return false
+		}
+		i += 4
+	}
 	for ; i < len(needle); i++ {
 		if text[i]|mask[i] != needle[i] {
 			return false
