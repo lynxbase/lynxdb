@@ -202,9 +202,14 @@ func refApply(e *exec.Expr, args []exec.Value) exec.Value {
 		}
 
 		return exec.Value{Kind: vec.KindNull}
-	case exec.OpLength:
+	case exec.OpLength, exec.OpByteLength:
+		byteLen := e.Op == exec.OpByteLength
 		switch a := args[0]; a.Kind {
 		case vec.KindString:
+			if byteLen {
+				return exec.Value{Kind: vec.KindInt, Int: int64(len(a.Bytes))}
+			}
+
 			return exec.Value{Kind: vec.KindInt, Int: int64(utf8.RuneCount(a.Bytes))}
 		case vec.KindInt:
 			return exec.Value{Kind: vec.KindInt, Int: int64(len(strconv.FormatInt(a.Int, 10)))}
@@ -236,6 +241,9 @@ func refApply(e *exec.Expr, args []exec.Value) exec.Value {
 				if err != nil {
 					return exec.Value{Kind: vec.KindInt, Int: 0}
 				}
+				if byteLen {
+					return exec.Value{Kind: vec.KindInt, Int: int64(len(j))}
+				}
 
 				return exec.Value{Kind: vec.KindInt, Int: int64(utf8.RuneCount(j))}
 			}
@@ -245,6 +253,10 @@ func refApply(e *exec.Expr, args []exec.Value) exec.Value {
 			case bool:
 				return exec.Value{Kind: vec.KindInt, Int: int64(len(strconv.FormatBool(v)))}
 			case string:
+				if byteLen {
+					return exec.Value{Kind: vec.KindInt, Int: int64(len(v))}
+				}
+
 				return exec.Value{Kind: vec.KindInt, Int: int64(utf8.RuneCountInString(v))}
 			case json.Number:
 				if n, err := v.Int64(); err == nil {
@@ -257,6 +269,9 @@ func refApply(e *exec.Expr, args []exec.Value) exec.Value {
 					}
 
 					return exec.Value{Kind: vec.KindInt, Int: int64(len(s))}
+				}
+				if byteLen {
+					return exec.Value{Kind: vec.KindInt, Int: int64(len(v.String()))}
 				}
 
 				return exec.Value{Kind: vec.KindInt, Int: int64(utf8.RuneCountInString(v.String()))}

@@ -201,9 +201,9 @@ func plainVariant(x any) any {
 	return x
 }
 
-// lengthVariant returns the rune length of a variant value's canonical IR text
-// form, matching irfunc's length(variant).
-func lengthVariant(b []byte) (int64, bool) {
+// lengthVariant returns the rune length (or UTF-8 byte length when byteLen is
+// set) of a variant value's canonical IR text form, matching irfunc.
+func lengthVariant(b []byte, byteLen bool) (int64, bool) {
 	if len(b) == 0 {
 		return 0, false
 	}
@@ -222,6 +222,9 @@ func lengthVariant(b []byte) (int64, bool) {
 		if err != nil {
 			return 0, true
 		}
+		if byteLen {
+			return int64(len(j)), true
+		}
 
 		return countRunes(j), true
 	}
@@ -235,6 +238,10 @@ func lengthVariant(b []byte) (int64, bool) {
 
 		return 5, true
 	case string:
+		if byteLen {
+			return int64(len(v)), true
+		}
+
 		return countRunes([]byte(v)), true
 	case json.Number:
 		if n, err := v.Int64(); err == nil {
@@ -242,6 +249,9 @@ func lengthVariant(b []byte) (int64, bool) {
 		}
 		if f, err := v.Float64(); err == nil {
 			return lengthFloat(f), true
+		}
+		if byteLen {
+			return int64(len(v.String())), true
 		}
 
 		return countRunes([]byte(v.String())), true
@@ -267,20 +277,44 @@ func lengthValue(v Value) (int64, bool) {
 
 		return 5, true
 	case vec.KindVariant:
-		return lengthVariant(v.Bytes)
+		return lengthVariant(v.Bytes, false)
 	}
 
 	return 0, false
 }
 
-// lengthDictEntries computes the rune length of each entry of a Dict string
-// column in s.ints[1] and reports whether every entry has the same length.
-func lengthDictEntries(s *scalarOut, src *vec.Column) (entryLen []int64, allEqual bool) {
+// byteLengthValue returns the UTF-8 byte length of v's canonical text form, or
+// false when v is null or missing.
+func byteLengthValue(v Value) (int64, bool) {
+	switch v.Kind {
+	case vec.KindString:
+		return int64(len(v.Bytes)), true
+	case vec.KindInt:
+		return lengthInt(v.Int), true
+	case vec.KindFloat:
+		return lengthFloat(v.Float), true
+	case vec.KindBool:
+		if v.Bool {
+			return 4, true
+		}
+
+		return 5, true
+	case vec.KindVariant:
+		return lengthVariant(v.Bytes, true)
+	}
+
+	return 0, false
+}
+
+// lengthDictEntries computes the rune or byte length of each entry of a Dict
+// string column in s.ints[1] and reports whether every entry has the same
+// length.
+func lengthDictEntries(s *scalarOut, src *vec.Column, byteLen bool) (entryLen []int64, allEqual bool) {
 	entries := src.DictLen()
 	entryLen = sized(s.ints[1], entries)
 	s.ints[1] = entryLen
 	offs, data := src.Offsets, src.Data
-	if !hasHighBit(data) {
+	if byteLen || !hasHighBit(data) {
 		first := int64(offs[1] - offs[0])
 		entryLen[0] = first
 		allEqual = true
@@ -308,9 +342,9 @@ func lengthDictEntries(s *scalarOut, src *vec.Column) (entryLen []int64, allEqua
 	return entryLen, allEqual
 }
 
-// lengthFlatStrings fills out[0:n] with rune counts of a Flat string column,
-// returning the output validity bitmap (nil when all rows are valid) and
-// whether zero rows produced a value.
+// lengthFlatStrings fills out[0:n] with rune or UTF-8 byte counts of a Flat
+// string column, returning the output validity bitmap (nil when all rows are
+// valid) and whether zero rows produced a value.
 func lengthFlatStrings(
 	out []int64,
 	dstCol *vec.Column,
@@ -318,10 +352,11 @@ func lengthFlatStrings(
 	gather bool,
 	n int,
 	idx []uint32,
+	byteLen bool,
 ) (outValid vec.Bitmap, empty bool) {
 	offs, data := src.Offsets, src.Data
 	srcValid := src.Valid != nil
-	ascii := (!gather || n >= src.Rows/2) && !hasHighBit(data)
+	ascii := byteLen || ((!gather || n >= src.Rows/2) && !hasHighBit(data))
 
 	if ascii {
 		switch {
@@ -436,12 +471,41 @@ func lengthFlatStrings(
 	}
 }
 
-// evalLength evaluates OpLength into a KindInt operand using layout-specific
-// fast paths (Const, Dict with equal-length Const collapse and code gather,
-// and Flat with whole-buffer ASCII offset differences).
+// evalLength evaluates OpLength and OpByteLength into a KindInt operand using
+// length-only storage decoding (for OpByteLength on string-only columns) and
+// layout-specific fast paths (Const, Dict with equal-length Const collapse and
+// code gather, and Flat with offset differences).
 func (w *worker) evalLength(e *sexpr, n int, idx []uint32) (operand, error) {
 	if n == 0 {
 		return operand{dense: true, computed: true}, nil
+	}
+	byteLen := e.op == OpByteLength
+	if byteLen && e.args[0].op == OpColumn {
+		arg := e.args[0]
+		hasStr := arg.kinds&kindBit(vec.KindString) != 0 && w.has(arg.path, vec.KindString)
+		hasOther := false
+		for kind := vec.KindBool; kind <= vec.KindVariant; kind++ {
+			if kind != vec.KindString && arg.kinds&kindBit(kind) != 0 && w.has(arg.path, kind) {
+				hasOther = true
+
+				break
+			}
+		}
+		if !hasStr && !hasOther {
+			return operand{dense: true, computed: true}, nil
+		}
+		if hasStr && !hasOther && w.useLengths(arg.path) {
+			lc, err := w.stringLengths(arg.path)
+			if err != nil {
+				return operand{}, err
+			}
+			if lc != nil {
+				o := operand{dense: false, computed: true}
+				o.cols[vec.KindInt] = lc
+
+				return o, nil
+			}
+		}
 	}
 	srcOp, err := w.operand(e.args[0], n, idx)
 	if err != nil {
@@ -460,7 +524,11 @@ func (w *worker) evalLength(e *sexpr, n int, idx []uint32) (operand, error) {
 			if src.DictLen() == 0 {
 				return operand{dense: true, computed: true}, nil
 			}
-			s.constInt[0] = countRunes(src.DictValue(0))
+			if byteLen {
+				s.constInt[0] = int64(len(src.DictValue(0)))
+			} else {
+				s.constInt[0] = countRunes(src.DictValue(0))
+			}
 			if src.Valid == nil {
 				s.dict = vec.Column{Kind: vec.KindInt, Layout: vec.Const, Rows: n, Ints: s.constInt[:]}
 				o := operand{dense: true, computed: true}
@@ -479,7 +547,7 @@ func (w *worker) evalLength(e *sexpr, n int, idx []uint32) (operand, error) {
 				return operand{dense: true, computed: true}, nil
 			}
 			if entries < n {
-				entryLen, allEqual := lengthDictEntries(s, src)
+				entryLen, allEqual := lengthDictEntries(s, src, byteLen)
 				if allEqual {
 					s.constInt[0] = entryLen[0]
 					if src.Valid == nil {
@@ -513,13 +581,25 @@ func (w *worker) evalLength(e *sexpr, n int, idx []uint32) (operand, error) {
 			dstCol := &s.row.cols[vec.KindInt]
 			out := sized(dstCol.Ints, n)
 			dstCol.Ints = out
+			offs := src.Offsets
 			if src.Valid == nil {
-				for j := 0; j < n; j++ {
-					r := j
-					if gather {
-						r = int(idx[j])
+				if byteLen {
+					for j := 0; j < n; j++ {
+						r := j
+						if gather {
+							r = int(idx[j])
+						}
+						code := src.Code(r)
+						out[j] = int64(offs[code+1] - offs[code])
 					}
-					out[j] = countRunes(src.DictValue(src.Code(r)))
+				} else {
+					for j := 0; j < n; j++ {
+						r := j
+						if gather {
+							r = int(idx[j])
+						}
+						out[j] = countRunes(src.DictValue(src.Code(r)))
+					}
 				}
 				s.dict = vec.Column{Kind: vec.KindInt, Layout: vec.Flat, Rows: n, Ints: out}
 				o := operand{dense: true, computed: true}
@@ -535,7 +615,12 @@ func (w *worker) evalLength(e *sexpr, n int, idx []uint32) (operand, error) {
 					r = int(idx[j])
 				}
 				if src.Valid.Get(r) {
-					out[j] = countRunes(src.DictValue(src.Code(r)))
+					if byteLen {
+						code := src.Code(r)
+						out[j] = int64(offs[code+1] - offs[code])
+					} else {
+						out[j] = countRunes(src.DictValue(src.Code(r)))
+					}
 					dstValid.Set(j)
 					validCount++
 				} else {
@@ -558,7 +643,7 @@ func (w *worker) evalLength(e *sexpr, n int, idx []uint32) (operand, error) {
 			dstCol := &s.row.cols[vec.KindInt]
 			out := sized(dstCol.Ints, n)
 			dstCol.Ints = out
-			outValid, empty := lengthFlatStrings(out, dstCol, src, gather, n, idx)
+			outValid, empty := lengthFlatStrings(out, dstCol, src, gather, n, idx, byteLen)
 			if empty {
 				return operand{dense: true, computed: true}, nil
 			}
@@ -613,7 +698,14 @@ func (w *worker) evalLength(e *sexpr, n int, idx []uint32) (operand, error) {
 		if gather {
 			r = int(idx[j])
 		}
-		if l, ok := lengthValue(srcOp.at(r)); ok {
+		var l int64
+		var ok bool
+		if byteLen {
+			l, ok = byteLengthValue(srcOp.at(r))
+		} else {
+			l, ok = lengthValue(srcOp.at(r))
+		}
+		if ok {
 			out[j] = l
 			dstValid.Set(j)
 			validCount++
@@ -635,38 +727,58 @@ func (w *worker) evalLength(e *sexpr, n int, idx []uint32) (operand, error) {
 	return o, nil
 }
 
-// evalLengthInt computes OpLength directly into out[0:n] for evalInt callers
+// evalLengthInt computes OpLength or OpByteLength for evalInt callers
 // (predInts, integer arithmetic, memoized shared expressions, and row gather).
-// Callers only invoke this when e.ints is true, meaning e.args[0] is OpColumn,
-// OpLiteral, or an integer subtree (never calling w.operand).
-func (w *worker) evalLengthInt(e *sexpr, out []int64, n int, idx []uint32, depth int) ([]uint8, error) {
+// When out is nil (unmemoized caller), it may return a direct slice into a
+// length-only buffer to avoid copying. Callers only invoke this when e.ints is
+// true, meaning e.args[0] is OpColumn, OpLiteral, or an integer subtree (never
+// calling w.operand).
+func (w *worker) evalLengthInt(e *sexpr, out []int64, n int, idx []uint32, depth int) ([]int64, []uint8, error) {
+	alloc := func() []int64 {
+		if out != nil {
+			return out
+		}
+		out = sized(w.ints[depth], n)
+		w.ints[depth] = out
+
+		return out
+	}
+	byteLen := e.op == OpByteLength
 	arg := e.args[0]
 	switch {
 	case arg.op == OpLiteral:
-		l, ok := lengthValue(arg.lit)
+		out = alloc()
+		var l int64
+		var ok bool
+		if byteLen {
+			l, ok = byteLengthValue(arg.lit)
+		} else {
+			l, ok = lengthValue(arg.lit)
+		}
 		if !ok {
 			clear(out)
 			valid := sized(w.valids[depth], n)
 			w.valids[depth] = valid
 			clear(valid)
 
-			return valid, nil
+			return out, valid, nil
 		}
 		for i := range out {
 			out[i] = l
 		}
 
-		return nil, nil
+		return out, nil, nil
 	case arg.op != OpColumn:
 		a, va, err := w.evalInt(arg, n, idx, depth+1)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
+		out = alloc()
 		for i, v := range a[:n] {
 			out[i] = lengthInt(v)
 		}
 
-		return va, nil
+		return out, va, nil
 	}
 
 	// OpColumn: check whether only KindString is present in this block.
@@ -680,28 +792,91 @@ func (w *worker) evalLengthInt(e *sexpr, out []int64, n int, idx []uint32, depth
 		}
 	}
 	if !hasStr && !hasOther {
+		out = alloc()
 		clear(out)
 		valid := sized(w.valids[depth], n)
 		w.valids[depth] = valid
 		clear(valid)
 
-		return valid, nil
+		return out, valid, nil
 	}
 	if hasStr && !hasOther {
+		if byteLen && w.useLengths(arg.path) {
+			lc, err := w.stringLengths(arg.path)
+			if err != nil {
+				return nil, nil, err
+			}
+			if lc != nil {
+				var valid []uint8
+				if lc.Valid != nil {
+					valid = sized(w.valids[depth], n)
+					w.valids[depth] = valid
+					if idx == nil {
+						vec.MaskFromBitmap(valid, lc.Valid)
+					} else {
+						sv := lc.Valid
+						allValid := true
+						for j, r := range idx[:n] {
+							m := uint8(0) - uint8(sv[r>>6]>>(r&63)&1)
+							valid[j] = m
+							if m == 0 {
+								allValid = false
+							}
+						}
+						if allValid {
+							valid = nil
+						}
+					}
+				}
+				switch {
+				case lc.Layout == vec.Const:
+					out = alloc()
+					l := lc.Ints[0]
+					for i := range out {
+						out[i] = l
+					}
+
+					return out, valid, nil
+				case idx == nil && out == nil:
+					return lc.Ints[:n], valid, nil
+				case idx == nil:
+					copy(out, lc.Ints[:n])
+
+					return out, valid, nil
+				default:
+					out = alloc()
+					src := lc.Ints
+					sel := idx[:n]
+					i := 0
+					for ; i+4 <= n; i += 4 {
+						out[i] = src[sel[i]]
+						out[i+1] = src[sel[i+1]]
+						out[i+2] = src[sel[i+2]]
+						out[i+3] = src[sel[i+3]]
+					}
+					for ; i < n; i++ {
+						out[i] = src[sel[i]]
+					}
+
+					return out, valid, nil
+				}
+			}
+		}
 		src, err := w.column(arg.path, vec.KindString)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
+		out = alloc()
 		if src == nil {
 			clear(out)
 			valid := sized(w.valids[depth], n)
 			w.valids[depth] = valid
 			clear(valid)
 
-			return valid, nil
+			return out, valid, nil
 		}
 
-		return w.evalLengthStringInt(&w.outs[e.slot], src, out, n, idx, depth), nil
+		return out, w.evalLengthStringInt(&w.outs[e.slot], src, out, n, idx, depth, byteLen), nil
 	}
 
 	// Mixed-kind or non-string column: decode present kinds directly without
@@ -713,10 +888,11 @@ func (w *worker) evalLengthInt(e *sexpr, out []int64, n int, idx []uint32, depth
 		}
 		c, err := w.column(arg.path, kind)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		o.cols[kind] = c
 	}
+	out = alloc()
 	valid := sized(w.valids[depth], n)
 	w.valids[depth] = valid
 	allValid := true
@@ -725,7 +901,14 @@ func (w *worker) evalLengthInt(e *sexpr, out []int64, n int, idx []uint32, depth
 		if idx != nil {
 			r = int(idx[j])
 		}
-		if l, ok := lengthValue(o.at(r)); ok {
+		var l int64
+		var ok bool
+		if byteLen {
+			l, ok = byteLengthValue(o.at(r))
+		} else {
+			l, ok = lengthValue(o.at(r))
+		}
+		if ok {
 			out[j] = l
 			valid[j] = 0xFF
 		} else {
@@ -735,13 +918,13 @@ func (w *worker) evalLengthInt(e *sexpr, out []int64, n int, idx []uint32, depth
 		}
 	}
 	if allValid {
-		return nil, nil
+		return out, nil, nil
 	}
 
-	return valid, nil
+	return out, valid, nil
 }
 
-func (w *worker) evalLengthStringInt(s *scalarOut, src *vec.Column, out []int64, n int, idx []uint32, depth int) []uint8 {
+func (w *worker) evalLengthStringInt(s *scalarOut, src *vec.Column, out []int64, n int, idx []uint32, depth int, byteLen bool) []uint8 {
 	var valid []uint8
 	if src.Valid != nil {
 		valid = sized(w.valids[depth], n)
@@ -774,7 +957,12 @@ func (w *worker) evalLengthStringInt(s *scalarOut, src *vec.Column, out []int64,
 
 			return valid
 		}
-		l := countRunes(src.DictValue(0))
+		var l int64
+		if byteLen {
+			l = int64(len(src.DictValue(0)))
+		} else {
+			l = countRunes(src.DictValue(0))
+		}
 		for i := range out {
 			out[i] = l
 		}
@@ -791,7 +979,7 @@ func (w *worker) evalLengthStringInt(s *scalarOut, src *vec.Column, out []int64,
 			return valid
 		}
 		if entries < n {
-			entryLen, allEqual := lengthDictEntries(s, src)
+			entryLen, allEqual := lengthDictEntries(s, src, byteLen)
 			if allEqual {
 				l := entryLen[0]
 				for i := range out {
@@ -880,13 +1068,19 @@ func (w *worker) evalLengthStringInt(s *scalarOut, src *vec.Column, out []int64,
 
 			return valid
 		}
+		offs := src.Offsets
 		for j := 0; j < n; j++ {
 			r := j
 			if idx != nil {
 				r = int(idx[j])
 			}
 			if src.IsValid(r) {
-				out[j] = countRunes(src.DictValue(src.Code(r)))
+				if byteLen {
+					code := src.Code(r)
+					out[j] = int64(offs[code+1] - offs[code])
+				} else {
+					out[j] = countRunes(src.DictValue(src.Code(r)))
+				}
 			} else {
 				out[j] = 0
 			}
@@ -895,7 +1089,7 @@ func (w *worker) evalLengthStringInt(s *scalarOut, src *vec.Column, out []int64,
 		return valid
 	default:
 		offs, data := src.Offsets, src.Data
-		ascii := (idx == nil || n >= src.Rows/2) && !hasHighBit(data)
+		ascii := byteLen || ((idx == nil || n >= src.Rows/2) && !hasHighBit(data))
 		if ascii {
 			if idx == nil {
 				i := 0
