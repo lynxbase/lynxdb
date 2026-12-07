@@ -6,6 +6,7 @@ import (
 
 	"github.com/lynxbase/lynxdb/pkg/colstore"
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
+	"github.com/lynxbase/lynxdb/pkg/colstore/regex"
 	"github.com/lynxbase/lynxdb/pkg/colstore/tokenfilter"
 	"github.com/lynxbase/lynxdb/pkg/mem"
 	"github.com/lynxbase/lynxdb/pkg/vec"
@@ -133,12 +134,12 @@ type scratch struct {
 	anyMayOK []bool
 	anyRefs  []*part.ColumnRef
 	anyRows  []uint32
-	// anyString tests one string inside a variant against anyPat and
+	// anyString tests one string inside a variant against anyMatcher and
 	// notes a match in anyHit; it is made once, so a value costs no
 	// closure.
-	anyString func(s []byte)
-	anyPat    *tokenfilter.Pattern
-	anyHit    bool
+	anyString  func(s []byte)
+	anyMatcher tokenfilter.Matcher
+	anyHit     bool
 
 	// outs holds the buffers of the computed nodes of scalar expressions,
 	// opers the operands of the nodes being computed and vals the values of
@@ -151,6 +152,7 @@ type scratch struct {
 	dictRemap   []uint32
 	dictHT      []uint32
 	regexGroups []regexGroupState
+	reState     regex.State
 	jsonGroups  []jsonGroupState
 	jsonScratch jsonScratch
 	blockGen    uint64
@@ -254,6 +256,7 @@ func newWorker(x *execution) *worker {
 	}
 	s.outs, s.opers, s.vals = fit(s.outs, q.slots), s.opers[:0], s.vals[:0]
 	s.dictRemap, s.dictHT = s.dictRemap[:0], s.dictHT[:0]
+	s.reState.Empty()
 	s.regexGroups = fit(s.regexGroups, len(q.regexGroups))
 	for i := range s.regexGroups {
 		s.regexGroups[i].blockGen = 0
@@ -289,7 +292,7 @@ func newWorker(x *execution) *worker {
 	s.row.topMask = s.row.topMask[:0]
 	w := &worker{scratch: s, q: q, x: x, arena: mem.NewArenaWithBudget(x.budget, x.op)}
 	if s.anyString == nil {
-		s.anyString = func(v []byte) { s.anyHit = s.anyHit || s.anyPat.Match(v) }
+		s.anyString = func(v []byte) { s.anyHit = s.anyHit || s.anyMatcher.Match(v) }
 	}
 	w.sink.init(q)
 	w.sink.initBudget(x.budget, x.op)
@@ -416,6 +419,7 @@ func (w *worker) held() int {
 		n += 8 * used(w.anyMay[i])
 	}
 	n += 4*cap(w.cands) + 4*cap(w.other) + w.candText.Retained() + 4*used(w.dictRemap) + 4*used(w.dictHT) +
+		w.reState.HeldBytes() +
 		int(unsafe.Sizeof((*part.ColumnRef)(nil)))*used(w.anyRefs)
 
 	return n + used(w.table) + 4*used(w.idx) + 8*used(w.entryBits) + w.anyCol.Retained() + w.anyCode.Retained() + w.hexCol.Retained() + 4*cap(w.idx2) + 4*cap(w.anyRows) + w.jsonScratch.held() + w.scratch.agg.held() + w.row.held() + w.dedup.held()

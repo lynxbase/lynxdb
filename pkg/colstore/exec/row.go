@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"math"
 
+	"github.com/lynxbase/lynxdb/pkg/colstore/regex"
 	"github.com/lynxbase/lynxdb/pkg/colstore/variant"
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
@@ -43,8 +44,12 @@ type rowNode struct {
 	refs   int
 	gen    uint64
 	cached Value
-	// reMatch shares one regex match per row across sibling OpExtract nodes.
-	reMatch *rowRegexMatch
+	// reMatch shares one regex match per row across sibling OpExtract nodes;
+	// reProg, replacer, and reState serve OpExtract and OpRegexpReplace nodes.
+	reMatch  *rowRegexMatch
+	reProg   *regex.Program
+	replacer *regex.Replacer
+	reState  regex.State
 	// jsonGrp shares one JSON/variant scan per row across sibling OpJSONExtract nodes.
 	jsonGrp *rowJSONGroup
 	jsonOut int
@@ -83,12 +88,15 @@ func (g *rowJSONGroup) eval(row Row, gen uint64) ([]Value, bool) {
 }
 
 type rowRegexMatch struct {
-	src   *rowNode
-	spec  *RegexSpec
-	gen   uint64
-	text  []byte
-	buf   []byte
-	match []int
+	src     *rowNode
+	spec    *RegexSpec
+	prog    *regex.Program
+	irText  bool
+	gen     uint64
+	text    []byte
+	buf     []byte
+	match   []int
+	reState regex.State
 }
 
 func (m *rowRegexMatch) eval(row Row, gen uint64) ([]byte, []int) {
@@ -96,15 +104,18 @@ func (m *rowRegexMatch) eval(row Row, gen uint64) ([]byte, []int) {
 		return m.text, m.match
 	}
 	m.gen = gen
-	text, buf, ok := extractText(m.src.value(row, gen), m.buf[:0])
+	text, buf, ok := appendCanonicalText(m.src.value(row, gen), m.buf[:0], m.irText)
 	m.buf = buf
-	if !ok {
+	if !ok || len(text) < m.prog.MinInputLen() {
 		m.text, m.match = nil, nil
 
 		return nil, nil
 	}
+	if m.spec != nil && m.spec.onCall != nil {
+		m.spec.onCall()
+	}
 	m.text = text
-	m.match = m.spec.Re.FindSubmatchIndex(text)
+	m.match = m.prog.FindSubmatch(text, &m.reState)
 
 	return m.text, m.match
 }
@@ -176,10 +187,20 @@ func NewRowExpr(e *Expr) *RowExpr {
 			case OpAtLeast:
 				keyBuf = binary.LittleEndian.AppendUint64(keyBuf, uint64(e.Value.Int))
 			case OpExtract:
-				keyBuf = append(keyBuf, byte(btoi(e.EmptyOnMiss)))
+				keyBuf = append(keyBuf, byte(btoi(e.EmptyOnMiss)), byte(btoi(e.IRText)))
 				keyBuf = binary.AppendVarint(keyBuf, int64(e.Group))
 				keyBuf = binary.AppendUvarint(keyBuf, uint64(len(e.Regex.Pattern)))
 				keyBuf = append(keyBuf, e.Regex.Pattern...)
+			case OpRegexpReplace:
+				tmpl := regex.ReplacementTemplate(e.Replace.Replacement)
+				if e.Replace.Replacer != nil {
+					tmpl = e.Replace.Replacer.Template()
+				}
+				keyBuf = append(keyBuf, byte(btoi(e.Replace.FirstOnly)))
+				keyBuf = binary.AppendUvarint(keyBuf, uint64(len(e.Replace.Pattern)))
+				keyBuf = append(keyBuf, e.Replace.Pattern...)
+				keyBuf = binary.AppendUvarint(keyBuf, uint64(len(tmpl)))
+				keyBuf = append(keyBuf, tmpl...)
 			case OpJSONExtract:
 				keyBuf = binary.AppendUvarint(keyBuf, uint64(len(e.JSON.Key)))
 				keyBuf = append(keyBuf, e.JSON.Key...)
@@ -202,18 +223,24 @@ func NewRowExpr(e *Expr) *RowExpr {
 		case OpMatchAny:
 			n.number, n.numbered = e.Pattern.Number()
 		case OpExtract:
-			if pure {
+			prog, _ := ensureRegexProg(e.Regex)
+			n.reProg = prog
+			if pure && prog != nil {
 				var gk []byte
+				gk = append(gk, byte(btoi(e.IRText)))
 				gk = binary.AppendUvarint(gk, uint64(cids[0]))
 				gk = binary.AppendUvarint(gk, uint64(len(e.Regex.Pattern)))
 				gk = append(gk, e.Regex.Pattern...)
 				rm, ok := reMatches[string(gk)]
 				if !ok {
-					rm = &rowRegexMatch{src: args[0], spec: e.Regex}
+					rm = &rowRegexMatch{src: args[0], spec: e.Regex, prog: prog, irText: e.IRText}
 					reMatches[string(gk)] = rm
 				}
 				n.reMatch = rm
 			}
+		case OpRegexpReplace:
+			rc, _ := ensureReplacer(e.Replace)
+			n.replacer = rc
 		case OpJSONExtract:
 			if pure {
 				jg, ok := jsonGroups[cids[0]]
@@ -386,8 +413,11 @@ func (n *rowNode) value(row Row, gen uint64) Value {
 			}
 		} else {
 			arg := n.args[0].value(row, gen)
-			v, n.buf = evalExtractValue(e.Regex, e.Group, e.EmptyOnMiss, arg, n.buf[:0])
+			v, n.buf = evalExtractValue(e.Regex, n.reProg, e.Group, e.EmptyOnMiss, e.IRText, arg, n.buf[:0], &n.reState)
 		}
+	case OpRegexpReplace:
+		arg := n.args[0].value(row, gen)
+		v, n.buf = evalReplaceValue(e.Replace, n.replacer, arg, n.buf[:0], &n.reState)
 	case OpJSONExtract:
 		if n.jsonGrp != nil {
 			vals, ok := n.jsonGrp.eval(row, gen)

@@ -161,6 +161,57 @@ func TestCompiledLengthPathsUseLengths(t *testing.T) {
 		assertUse(t, plan, map[string]part.Use{"URL": part.UseValues})
 	})
 
+	t.Run("regexp_replace on URL upgrades URL to UseValues", func(t *testing.T) {
+		spec, err := NewReplaceSpec(`[\x00-\x7F]+`, "", false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		plan := &Aggregate{
+			Input: &Scan{Filter: Ne(Col("URL", KindAny), Str(""))},
+			Keys:  []Named{{Name: "CounterID", Expr: Col("CounterID", KindAny)}},
+			Aggs: []Agg{
+				{Name: "l", Func: Avg, Arg: ByteLength(RegexpReplace(Col("URL", KindAny), spec))},
+				{Name: "c", Func: Count},
+			},
+		}
+		assertUse(t, plan, map[string]part.Use{
+			"URL":       part.UseValues,
+			"CounterID": part.UseValues,
+		})
+	})
+
+	t.Run("regexp_extract on URL upgrades URL to UseValues", func(t *testing.T) {
+		spec, err := NewRegexSpec(`^https?://([^/]+)/`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		plan := &Aggregate{
+			Input: &Scan{Filter: Ne(Col("URL", KindAny), Str(""))},
+			Keys:  []Named{{Name: "k", Expr: ExtractIR(Col("URL", KindAny), spec, 1)}},
+			Aggs:  []Agg{{Name: "c", Func: Count}},
+		}
+		assertUse(t, plan, map[string]part.Use{"URL": part.UseValues})
+	})
+
+	t.Run("octet_length on URL keeps UseLengths alongside regexp_replace on CounterID", func(t *testing.T) {
+		spec, err := NewReplaceSpec(`[0-9]+`, "N", false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		plan := &Aggregate{
+			Input: &Scan{Filter: Ne(Col("URL", KindAny), Str(""))},
+			Keys:  []Named{{Name: "k", Expr: RegexpReplace(Col("CounterID", KindAny), spec)}},
+			Aggs: []Agg{
+				{Name: "l", Func: Avg, Arg: ByteLength(Col("URL", KindAny))},
+				{Name: "c", Func: Count},
+			},
+		}
+		assertUse(t, plan, map[string]part.Use{
+			"URL":       part.UseLengths,
+			"CounterID": part.UseValues,
+		})
+	})
+
 	t.Run("late-projected URL under sort head keeps UseLengths during scan", func(t *testing.T) {
 		plan := &Sort{
 			Input: &Project{

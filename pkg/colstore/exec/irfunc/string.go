@@ -7,6 +7,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/lynxbase/lynxdb/pkg/colstore/regex"
 	"github.com/lynxbase/lynxdb/pkg/ir"
 )
 
@@ -239,11 +240,11 @@ func init() {
 				}
 			}
 		}
-		re, err := regexp.Compile(likeToRegex(pattern, cs))
+		prog, err := regex.Compile(likeToRegex(pattern, cs))
 		if err != nil {
 			return nil, err
 		}
-		f := strFn(func(_ *ctx, s string) val { return boolVal(re.MatchString(s)) })
+		f := strFn(func(c *ctx, s string) val { return boolVal(prog.Match(stringBytes(s), &c.reState)) })
 		return func() impl { return first(f) }, nil
 	})
 	def("regexp_match", func(call *ir.Call) (func() impl, error) {
@@ -251,11 +252,11 @@ func init() {
 		if !ok {
 			return nil, errorf("regexp_match needs a constant pattern")
 		}
-		re, err := regexp.Compile(pattern)
+		prog, err := regex.Compile(pattern)
 		if err != nil {
 			return nil, err
 		}
-		f := strFn(func(_ *ctx, s string) val { return boolVal(re.MatchString(s)) })
+		f := strFn(func(c *ctx, s string) val { return boolVal(prog.Match(stringBytes(s), &c.reState)) })
 		return func() impl { return first(f) }, nil
 	})
 	def("regexp_replace", func(call *ir.Call) (func() impl, error) {
@@ -263,25 +264,51 @@ func init() {
 		if !ok {
 			return nil, errorf("regexp_replace needs a constant pattern")
 		}
-		re, err := regexp.Compile(pattern)
+		prog, err := regex.Compile(pattern)
 		if err != nil {
 			return nil, err
 		}
 		if repl, ok := constString(call, 2); ok {
-			template := replacementTemplate(repl)
-			f := strFn(func(_ *ctx, s string) val { return strVal(re.ReplaceAllString(s, template)) })
+			rc := regex.CompileReplacerTemplate(prog, regex.ReplacementTemplate(repl), false)
+			f := strFn(func(c *ctx, s string) val {
+				start := len(c.out)
+				res, nextOut, changed := rc.Replace(c.out, stringBytes(s), &c.reState)
+				if !changed {
+					return strVal(s)
+				}
+				if len(nextOut) == start && len(res) > 0 {
+					return strVal(bytesString(res))
+				}
+				c.out = nextOut
+				return c.result(start)
+			})
 			return func() impl { return first(f) }, nil
 		}
-		f := strict(func(c *ctx, a []val) val {
-			s, ok := c.str(a[0])
-			r, ok2 := c.str(a[1])
-			if !ok || !ok2 {
-				return null
-			}
-			return strVal(re.ReplaceAllString(s, replacementTemplate(r)))
-		})
 		return func() impl {
 			var two [2]val
+			var lastRepl string
+			var lastRC *regex.Replacer
+			f := strict(func(c *ctx, a []val) val {
+				s, ok := c.str(a[0])
+				r, ok2 := c.str(a[1])
+				if !ok || !ok2 {
+					return null
+				}
+				if lastRC == nil || r != lastRepl {
+					lastRepl = strings.Clone(r)
+					lastRC = regex.CompileReplacerTemplate(prog, regex.ReplacementTemplate(lastRepl), false)
+				}
+				start := len(c.out)
+				res, nextOut, changed := lastRC.Replace(c.out, stringBytes(s), &c.reState)
+				if !changed {
+					return strVal(s)
+				}
+				if len(nextOut) == start && len(res) > 0 {
+					return strVal(bytesString(res))
+				}
+				c.out = nextOut
+				return c.result(start)
+			})
 			return func(c *ctx, a []val) val {
 				two[0], two[1] = a[0], a[2]
 				return f(c, two[:])
@@ -294,20 +321,20 @@ func init() {
 		if !ok || !ok2 {
 			return nil, errorf("regexp_replace_first needs a constant pattern and replacement")
 		}
-		re, err := regexp.Compile(pattern)
+		rc, err := regex.CompileReplacer(pattern, repl, true)
 		if err != nil {
 			return nil, err
 		}
-		template := replacementTemplate(repl)
 		f := strFn(func(c *ctx, s string) val {
-			m := re.FindStringSubmatchIndex(s)
-			if m == nil {
+			start := len(c.out)
+			res, nextOut, changed := rc.Replace(c.out, stringBytes(s), &c.reState)
+			if !changed {
 				return strVal(s)
 			}
-			start := len(c.out)
-			c.out = append(c.out, s[:m[0]]...)
-			c.out = re.ExpandString(c.out, template, s, m)
-			c.out = append(c.out, s[m[1]:]...)
+			if len(nextOut) == start && len(res) > 0 {
+				return strVal(bytesString(res))
+			}
+			c.out = nextOut
 			return c.result(start)
 		})
 		return func() impl { return first(f) }, nil
@@ -317,20 +344,28 @@ func init() {
 		if !ok {
 			return nil, errorf("regexp_extract needs a constant pattern")
 		}
-		re, err := regexp.Compile(pattern)
+		prog, err := regex.Compile(pattern)
 		if err != nil {
 			return nil, err
 		}
 		group, _ := constInt(call, 2)
-		f := strFn(func(_ *ctx, s string) val {
-			m := re.FindStringSubmatchIndex(s)
-			if m == nil || group < 0 || int(group) >= len(m)/2 {
+		f := strFn(func(c *ctx, s string) val {
+			if group < 0 || int(group) > prog.NumSubexp() {
 				return null
 			}
-			if m[2*group] < 0 {
+			src := stringBytes(s)
+			if len(src) < prog.MinInputLen() {
+				return null
+			}
+			m := prog.FindSubmatch(src, &c.reState)
+			if m == nil {
+				return null
+			}
+			gi := int(group) * 2
+			if gi+1 >= len(m) || m[gi] < 0 {
 				return strVal("")
 			}
-			return strVal(s[m[2*group]:m[2*group+1]])
+			return strVal(s[m[gi]:m[gi+1]])
 		})
 		return func() impl { return first(f) }, nil
 	})
@@ -382,44 +417,6 @@ func (c *ctx) runes(s string, from, to int64) val {
 	}
 
 	return strVal(s[start:end])
-}
-
-// replacementTemplate turns the replacement of regexp_replace into a
-// template of Regexp.Expand: \N inserts group N, \$ a dollar sign and \\ a
-// backslash; $N, ${N}, ${name} and $$ are Expand's own. A backslash before
-// any other character is kept.
-func replacementTemplate(r string) string {
-	if !strings.Contains(r, `\`) {
-		return r
-	}
-	b := make([]byte, 0, len(r))
-	for i := 0; i < len(r); i++ {
-		if r[i] != '\\' || i+1 == len(r) {
-			b = append(b, r[i])
-			continue
-		}
-		switch next := r[i+1]; {
-		case next >= '0' && next <= '9':
-			j := i + 1
-			for j < len(r) && r[j] >= '0' && r[j] <= '9' {
-				j++
-			}
-			b = append(b, "${"...)
-			b = append(b, r[i+1:j]...)
-			b = append(b, '}')
-			i = j - 1
-		case next == '$':
-			b = append(b, "$$"...)
-			i++
-		case next == '\\':
-			b = append(b, '\\')
-			i++
-		default:
-			b = append(b, '\\')
-		}
-	}
-
-	return string(b)
 }
 
 // likeToRegex converts a SQL LIKE pattern to an anchored regular expression.

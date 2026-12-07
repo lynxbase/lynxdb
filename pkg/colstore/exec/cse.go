@@ -15,6 +15,7 @@ type regexGroupKey struct {
 	srcStruct   int
 	pattern     string
 	emptyOnMiss bool
+	irText      bool
 }
 
 type jsonGroupKey struct {
@@ -114,10 +115,17 @@ func (q *query) optimizeScalars() {
 			keyBuf = binary.AppendUvarint(keyBuf, uint64(len(patKey)))
 			keyBuf = append(keyBuf, patKey...)
 		case OpExtract:
-			keyBuf = append(keyBuf, byte(btoi(s.emptyOnMiss)))
+			keyBuf = append(keyBuf, byte(btoi(s.emptyOnMiss)), byte(btoi(s.irText)))
 			keyBuf = binary.AppendVarint(keyBuf, int64(s.group))
 			keyBuf = binary.AppendUvarint(keyBuf, uint64(len(s.regex.Pattern)))
 			keyBuf = append(keyBuf, s.regex.Pattern...)
+		case OpRegexpReplace:
+			keyBuf = append(keyBuf, byte(btoi(s.replace.FirstOnly)))
+			keyBuf = binary.AppendUvarint(keyBuf, uint64(len(s.replace.Pattern)))
+			keyBuf = append(keyBuf, s.replace.Pattern...)
+			tmpl := s.replacer.Template()
+			keyBuf = binary.AppendUvarint(keyBuf, uint64(len(tmpl)))
+			keyBuf = append(keyBuf, tmpl...)
 		case OpJSONExtract:
 			keyBuf = binary.AppendUvarint(keyBuf, uint64(len(s.json.Key)))
 			keyBuf = append(keyBuf, s.json.Key...)
@@ -272,6 +280,7 @@ func (q *query) optimizeScalars() {
 					srcStruct:   srcID,
 					pattern:     s.regex.Pattern,
 					emptyOnMiss: s.emptyOnMiss,
+					irText:      s.irText,
 				}
 				gid, exists := regexGroupIdx[gk]
 				if !exists {
@@ -279,7 +288,9 @@ func (q *query) optimizeScalars() {
 					q.regexGroups = append(q.regexGroups, regexGroup{
 						src:         s.args[0],
 						spec:        s.regex,
+						prog:        s.regexProg,
 						emptyOnMiss: s.emptyOnMiss,
+						irText:      s.irText,
 					})
 					regexGroupIdx[gk] = gid
 				}
@@ -295,6 +306,9 @@ func (q *query) optimizeScalars() {
 				if outIdx < 0 {
 					outIdx = len(g.outputs)
 					g.outputs = append(g.outputs, regexGroupOut{group: s.group, slot: s.slot})
+					if need := 2 * (s.group + 1); need > g.maxCap {
+						g.maxCap = need
+					}
 				}
 				s.extractGroup, s.extractOut = gid, outIdx
 			} else {
@@ -302,7 +316,10 @@ func (q *query) optimizeScalars() {
 				q.regexGroups = append(q.regexGroups, regexGroup{
 					src:         s.args[0],
 					spec:        s.regex,
+					prog:        s.regexProg,
 					emptyOnMiss: s.emptyOnMiss,
+					irText:      s.irText,
+					maxCap:      2 * (s.group + 1),
 					outputs:     []regexGroupOut{{group: s.group, slot: s.slot}},
 				})
 				s.extractGroup, s.extractOut = gid, 0

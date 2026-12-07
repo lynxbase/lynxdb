@@ -7,6 +7,7 @@ import (
 	"maps"
 	"math"
 	"math/big"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -360,11 +361,48 @@ func refApply(e *exec.Expr, args []exec.Value) exec.Value {
 			text = strconv.AppendInt(nil, a.Int, 10)
 		case vec.KindFloat:
 			text = strconv.AppendFloat(nil, a.Float, 'g', -1, 64)
+			if e.IRText && !math.IsInf(a.Float, 0) && !math.IsNaN(a.Float) &&
+				bytes.IndexByte(text, 'e') < 0 && bytes.IndexByte(text, '.') < 0 {
+				text = append(text, ".0"...)
+			}
 		case vec.KindBool:
 			text = strconv.AppendBool(nil, a.Bool)
 		case vec.KindVariant:
 			if len(a.Bytes) > 0 && a.Bytes[0] != 0x00 {
-				text, _ = variant.AppendJSON(nil, a.Bytes)
+				if e.IRText {
+					raw, err := variant.AppendJSON(nil, a.Bytes)
+					if err == nil {
+						dec := json.NewDecoder(bytes.NewReader(raw))
+						dec.UseNumber()
+						var x any
+						if dec.Decode(&x) == nil {
+							if a.Bytes[0] == 0x06 || a.Bytes[0] == 0x07 {
+								text, _ = json.Marshal(x)
+							} else {
+								switch v := x.(type) {
+								case bool:
+									text = strconv.AppendBool(nil, v)
+								case string:
+									text = []byte(v)
+								case json.Number:
+									if n, err := v.Int64(); err == nil {
+										text = strconv.AppendInt(nil, n, 10)
+									} else if f, err := v.Float64(); err == nil {
+										s := strconv.FormatFloat(f, 'g', -1, 64)
+										if !math.IsInf(f, 0) && !math.IsNaN(f) && !strings.ContainsAny(s, "e.") {
+											s += ".0"
+										}
+										text = []byte(s)
+									} else {
+										text = []byte(v.String())
+									}
+								}
+							}
+						}
+					}
+				} else {
+					text, _ = variant.AppendJSON(nil, a.Bytes)
+				}
 			}
 		}
 		if text == nil {
@@ -388,6 +426,77 @@ func refApply(e *exec.Expr, args []exec.Value) exec.Value {
 		}
 
 		return refText(string(text[m[gi]:m[gi+1]]))
+	case exec.OpRegexpReplace:
+		var text []byte
+		switch a := args[0]; a.Kind {
+		case vec.KindString:
+			text = a.Bytes
+		case vec.KindInt:
+			text = strconv.AppendInt(nil, a.Int, 10)
+		case vec.KindFloat:
+			text = strconv.AppendFloat(nil, a.Float, 'g', -1, 64)
+			if !math.IsInf(a.Float, 0) && !math.IsNaN(a.Float) &&
+				bytes.IndexByte(text, 'e') < 0 && bytes.IndexByte(text, '.') < 0 {
+				text = append(text, ".0"...)
+			}
+		case vec.KindBool:
+			text = strconv.AppendBool(nil, a.Bool)
+		case vec.KindVariant:
+			if len(a.Bytes) > 0 && a.Bytes[0] != 0x00 {
+				raw, err := variant.AppendJSON(nil, a.Bytes)
+				if err == nil {
+					dec := json.NewDecoder(bytes.NewReader(raw))
+					dec.UseNumber()
+					var x any
+					if dec.Decode(&x) == nil {
+						if a.Bytes[0] == 0x06 || a.Bytes[0] == 0x07 {
+							text, _ = json.Marshal(x)
+						} else {
+							switch v := x.(type) {
+							case bool:
+								text = strconv.AppendBool(nil, v)
+							case string:
+								text = []byte(v)
+							case json.Number:
+								if n, err := v.Int64(); err == nil {
+									text = strconv.AppendInt(nil, n, 10)
+								} else if f, err := v.Float64(); err == nil {
+									s := strconv.FormatFloat(f, 'g', -1, 64)
+									if !math.IsInf(f, 0) && !math.IsNaN(f) && !strings.ContainsAny(s, "e.") {
+										s += ".0"
+									}
+									text = []byte(s)
+								} else {
+									text = []byte(v.String())
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+		if text == nil {
+			return exec.Value{Kind: vec.KindNull}
+		}
+		re := regexp.MustCompile(e.Replace.Pattern)
+		tmpl := e.Replace.Template
+		if tmpl == "" && e.Replace.Replacer != nil {
+			tmpl = e.Replace.Replacer.Template()
+		}
+		if e.Replace.FirstOnly {
+			m := re.FindSubmatchIndex(text)
+			if m == nil {
+				return refText(string(text))
+			}
+			var out []byte
+			out = append(out, text[:m[0]]...)
+			out = re.Expand(out, []byte(tmpl), text, m)
+			out = append(out, text[m[1]:]...)
+
+			return refText(string(out))
+		}
+
+		return refText(string(re.ReplaceAll(text, []byte(tmpl))))
 	case exec.OpJSONExtract:
 		var ev exec.JSONEvaluator
 		v, _ := ev.EvalSpec(e.JSON, args[0], nil)

@@ -96,8 +96,10 @@ type states struct {
 	sets     [][]uint32
 	endMatch []bool
 	ids      map[string]int32
-	// startMatch is set when the expression matches the empty string.
+	// startMatch is set when the expression matches at the start without
+	// consuming input; emptyMatch is set when it matches the empty text.
 	startMatch bool
+	emptyMatch bool
 	// restart is what every position adds: a match may start anywhere.
 	restart []uint32
 
@@ -121,6 +123,18 @@ func newStates(a *automaton) *states {
 	c.sets[1], c.endMatch[1] = start, c.matchesAtEnd(start)
 	for _, pc := range start {
 		c.startMatch = c.startMatch || c.prog.Inst[pc].Op == syntax.InstMatch
+	}
+	if c.startMatch || c.endMatch[1] {
+		c.emptyMatch = true
+	} else {
+		c.begin()
+		for _, pc := range c.closure(nil, uint32(c.prog.Start), true, true) {
+			if c.prog.Inst[pc].Op == syntax.InstMatch {
+				c.emptyMatch = true
+
+				break
+			}
+		}
 	}
 
 	return c
@@ -245,7 +259,7 @@ func (c *states) step(s int32, r rune) int32 {
 // when the cache ran out of room and the answer has to come from elsewhere.
 func (c *states) match(text []byte) (matched, decided bool) {
 	if len(text) == 0 {
-		return false, false
+		return c.emptyMatch, true
 	}
 	if c.startMatch {
 		return true, true

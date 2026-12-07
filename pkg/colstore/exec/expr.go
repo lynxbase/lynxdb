@@ -49,6 +49,7 @@ import (
 	"regexp"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
+	"github.com/lynxbase/lynxdb/pkg/colstore/regex"
 	"github.com/lynxbase/lynxdb/pkg/colstore/tokenfilter"
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
@@ -112,6 +113,9 @@ const (
 	// OpByteLength returns the number of UTF-8 bytes in the text form of its
 	// argument, and gives no value where the argument is null or missing.
 	OpByteLength
+	// OpRegexpReplace replaces matches of Replace in the canonical text form of
+	// its argument, and gives no value where the argument is null or missing.
+	OpRegexpReplace
 	// OpJSONExtract extracts one or more constant JSON or spath paths from a
 	// JSON string or binary variant operand.
 	OpJSONExtract
@@ -129,6 +133,51 @@ const (
 type RegexSpec struct {
 	Pattern string
 	Re      *regexp.Regexp
+	Prog    *regex.Program
+	onCall  func()
+}
+
+// NewRegexSpec compiles pattern into a RegexSpec backed by the zero-alloc
+// colstore regex engine.
+func NewRegexSpec(pattern string) (*RegexSpec, error) {
+	prog, err := regex.Compile(pattern)
+	if err != nil {
+		return nil, err
+	}
+
+	return &RegexSpec{
+		Pattern: pattern,
+		Re:      prog.Regexp(),
+		Prog:    prog,
+	}, nil
+}
+
+// ReplaceSpec holds a compiled regular-expression replacer shared by
+// OpRegexpReplace nodes.
+type ReplaceSpec struct {
+	Pattern     string
+	Replacement string
+	Template    string
+	FirstOnly   bool
+	Replacer    *regex.Replacer
+	onCall      func()
+}
+
+// NewReplaceSpec compiles pattern and LynxDB replacement syntax into a
+// ReplaceSpec backed by the zero-alloc colstore regex engine.
+func NewReplaceSpec(pattern, replacement string, firstOnly bool) (*ReplaceSpec, error) {
+	rc, err := regex.CompileReplacer(pattern, replacement, firstOnly)
+	if err != nil {
+		return nil, err
+	}
+
+	return &ReplaceSpec{
+		Pattern:     pattern,
+		Replacement: replacement,
+		Template:    rc.Template(),
+		FirstOnly:   firstOnly,
+		Replacer:    rc,
+	}, nil
 }
 
 // Expr is a node of an expression tree; which fields it uses depends on Op.
@@ -164,10 +213,13 @@ type Expr struct {
 	ValueSet *ValueSet
 	// Not negates membership in OpInNum and OpInSet (for non-null values).
 	Not bool
-	// Regex, Group, and EmptyOnMiss configure an OpExtract node.
+	// Regex, Group, EmptyOnMiss, and IRText configure an OpExtract node.
 	Regex       *RegexSpec
 	Group       int
 	EmptyOnMiss bool
+	IRText      bool
+	// Replace configures an OpRegexpReplace node.
+	Replace *ReplaceSpec
 	// JSON configures an OpJSONExtract node.
 	JSON *JSONSpec
 	Args []*Expr
@@ -417,11 +469,22 @@ func Extract(x *Expr, spec *RegexSpec, group int, emptyOnMiss bool) *Expr {
 	return &Expr{Op: OpExtract, Regex: spec, Group: group, EmptyOnMiss: emptyOnMiss, Args: []*Expr{x}}
 }
 
+// ExtractIR returns capture group group of spec from x using canonical IR text
+// formatting for non-string inputs (matching irfunc regexp_extract).
+func ExtractIR(x *Expr, spec *RegexSpec, group int) *Expr {
+	return &Expr{Op: OpExtract, Regex: spec, Group: group, IRText: true, Args: []*Expr{x}}
+}
+
 // Length returns the number of Unicode code points in the text form of x.
 func Length(x *Expr) *Expr { return call(OpLength, x) }
 
 // ByteLength returns the number of UTF-8 bytes in the text form of x.
 func ByteLength(x *Expr) *Expr { return call(OpByteLength, x) }
+
+// RegexpReplace replaces matches of spec in the canonical text form of x.
+func RegexpReplace(x *Expr, spec *ReplaceSpec) *Expr {
+	return &Expr{Op: OpRegexpReplace, Replace: spec, Args: []*Expr{x}}
+}
 
 // JSONExtract extracts the paths compiled in spec from x.
 func JSONExtract(x *Expr, spec *JSONSpec) *Expr {

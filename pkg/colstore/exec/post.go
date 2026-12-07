@@ -3,6 +3,7 @@ package exec
 import (
 	"math"
 
+	"github.com/lynxbase/lynxdb/pkg/colstore/regex"
 	"github.com/lynxbase/lynxdb/pkg/colstore/tokenfilter"
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
@@ -23,10 +24,15 @@ type pexpr struct {
 	rows bool
 	// newFunc makes the function of an OpFunc node.
 	newFunc func() Func
-	// regex, group, and emptyOnMiss configure an OpExtract node.
+	// regex, regexProg, group, emptyOnMiss, irText configure an OpExtract node.
 	regex       *RegexSpec
+	regexProg   *regex.Program
 	group       int
 	emptyOnMiss bool
+	irText      bool
+	// replace and replacer configure an OpRegexpReplace node.
+	replace  *ReplaceSpec
+	replacer *regex.Replacer
 	// json configures an OpJSONExtract node.
 	json *JSONSpec
 }
@@ -215,10 +221,24 @@ func postExpr(e *Expr, in []string, slots *int) (*pexpr, error) {
 	if least == 0 || len(e.Args) < least || (most >= 0 && len(e.Args) > most) {
 		return nil, unsupported("expression over an aggregate")
 	}
+	var regexProg *regex.Program
 	if e.Op == OpExtract {
-		if e.Regex == nil || e.Regex.Re == nil || len(e.Args) != 1 || e.Args[0] == nil ||
-			e.Group < 0 || e.Group > e.Regex.Re.NumSubexp() {
+		if e.Regex == nil || (e.Regex.Re == nil && e.Regex.Prog == nil) || len(e.Args) != 1 || e.Args[0] == nil {
 			return nil, unsupported("invalid regex extract expression")
+		}
+		var err error
+		if regexProg, err = ensureRegexProg(e.Regex); err != nil || e.Group < 0 || e.Group > regexProg.NumSubexp() {
+			return nil, unsupported("invalid regex extract expression")
+		}
+	}
+	var replacer *regex.Replacer
+	if e.Op == OpRegexpReplace {
+		if e.Replace == nil || len(e.Args) != 1 || e.Args[0] == nil {
+			return nil, unsupported("invalid regexp replace expression")
+		}
+		var err error
+		if replacer, err = ensureReplacer(e.Replace); err != nil {
+			return nil, unsupported("invalid regexp replace expression")
 		}
 	}
 	if e.Op == OpJSONExtract {
@@ -234,8 +254,12 @@ func postExpr(e *Expr, in []string, slots *int) (*pexpr, error) {
 		byValue:     true,
 		newFunc:     e.NewFunc,
 		regex:       e.Regex,
+		regexProg:   regexProg,
 		group:       e.Group,
 		emptyOnMiss: e.EmptyOnMiss,
+		irText:      e.IRText,
+		replace:     e.Replace,
+		replacer:    replacer,
 		json:        e.JSON,
 	}
 	for _, a := range e.Args {
@@ -257,15 +281,16 @@ type postEval struct {
 	rows int64
 	tmp  []colVec
 	out  []colVec
-	// args, vals and text serve functions computed from values.
+	// args, vals, text, reState, and jsonEval serve functions computed from values.
 	args     []*colVec
 	vals     []Value
 	text     []byte
+	reState  regex.State
 	jsonEval JSONEvaluator
 }
 
 func (p *postEval) held() int {
-	n := 0
+	n := p.reState.HeldBytes()
 	for i := range p.tmp {
 		n += p.tmp[i].held()
 	}
@@ -424,6 +449,11 @@ func (p *postEval) byValue(e *pexpr, in []colVec, n int) *colVec {
 			p.fns[e] = fn
 		}
 	}
+	var pm tokenfilter.Matcher
+	if e.op == OpMatch {
+		pm = e.pat.Matcher()
+		defer pm.Close()
+	}
 	for i := 0; i < n; i++ {
 		for k, a := range args {
 			// A column of an aggregate holds a value or a null.
@@ -436,7 +466,13 @@ func (p *postEval) byValue(e *pexpr, in []colVec, n int) *colVec {
 		case fn != nil:
 			v, p.text = fn(p.vals, p.text[:0])
 		case e.op == OpExtract:
-			v, p.text = evalExtractValue(e.regex, e.group, e.emptyOnMiss, p.vals[0], p.text[:0])
+			v, p.text = evalExtractValue(e.regex, e.regexProg, e.group, e.emptyOnMiss, e.irText, p.vals[0], p.text[:0], &p.reState)
+		case e.op == OpRegexpReplace:
+			v, p.text = evalReplaceValue(e.replace, e.replacer, p.vals[0], p.text[:0], &p.reState)
+		case e.op == OpMatch:
+			if p.vals[0].Kind == vec.KindString {
+				v = boolValue(pm.Match(p.vals[0].Bytes))
+			}
 		case e.op == OpJSONExtract:
 			v, p.text = p.jsonEval.EvalSpec(e.json, p.vals[0], p.text[:0])
 		default:
