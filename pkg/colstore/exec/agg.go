@@ -282,8 +282,10 @@ func (a *aggWorker) spill() {
 	if a.groups == 0 || a.table == nil {
 		return
 	}
-	for g := 0; g < a.groups; g++ {
-		a.stage(a.table.KeyHash(g), 0, false, a.table.Key(g), a.words[g*a.stride:(g+1)*a.stride])
+	if !a.plan.sharedOnly {
+		for g := 0; g < a.groups; g++ {
+			a.stage(a.table.KeyHash(g), 0, false, a.table.Key(g), a.words[g*a.stride:(g+1)*a.stride])
+		}
 	}
 	// Every state the heap holds belonged to a group of the table.
 	a.heap.reset()
@@ -963,6 +965,19 @@ func (a *aggWorker) byRow(n int, idx []uint32) error {
 		}
 		return err
 	}
+	if a.plan.distinct > 0 {
+		s.lglobal = sized(s.lglobal, groups)
+		a.sharedRunIDs(p, inPlace)
+		if a.plan.sharedOnly {
+			t := target{gid: gid, global: s.lglobal}
+			for i := range a.plan.args {
+				if err := a.feedArg(i, &t, n, idx); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+	}
 	if a.stride > 0 && !a.plan.rowsOnly {
 		s.lwords = sized(s.lwords, groups*a.stride)
 		for g := 0; g < groups; g++ {
@@ -970,8 +985,6 @@ func (a *aggWorker) byRow(n int, idx []uint32) error {
 		}
 		t := target{words: s.lwords, gid: gid}
 		if a.plan.distinct > 0 {
-			s.lglobal = sized(s.lglobal, groups)
-			a.sharedRunIDs(p, inPlace)
 			for g, id := range s.lglobal {
 				s.lwords[g*a.stride+a.plan.group] = int64(id)
 			}

@@ -124,9 +124,37 @@ func (x *execution) finishAggregate(ws []*worker) ([]*sink, error) {
 			plan.merge(&own.heap, words, &w.agg.heap, w.agg.words[:stride])
 		}
 		if len(plan.keyCols) == 0 || words[plan.rows] > 0 {
-			if err := m.emit(x, nil, words, &own.heap, 1, floats, distinct); err != nil {
+			if err := m.emit(x, nil, words, &own.heap, 0, 1, floats, distinct); err != nil {
 				return nil, err
 			}
+		}
+	case plan.sharedOnly:
+		err := forEachChecked(x.ctx, x.budget, len(x.shared.shards), slots, func(slot, i int) error {
+			sh := &x.shared.shards[i]
+			if len(sh.ids) == 0 {
+				return nil
+			}
+			m := x.merger(slot)
+			// emit reads just the global ID from each group's words.
+			own := &m.own
+			for base := 0; base < len(sh.ids); base += mergeBatch {
+				ids := sh.ids[base:min(base+mergeBatch, len(sh.ids))]
+				n := len(ids) * stride
+				own.words = wordPool.Grow(own.words[:0], n)[:n]
+				if err := own.acct.SetNow(int64(own.held())); err != nil {
+					return err
+				}
+				for g, id := range ids {
+					own.words[g*stride+plan.group] = int64(id)
+				}
+				if err := m.emit(x, sh.table, own.words, &own.heap, base, len(ids), floats, distinct); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
 		}
 	case !staged && total <= serialGroups:
 		for _, w := range ws {
@@ -156,7 +184,7 @@ func (x *execution) finishAggregate(ws []*worker) ([]*sink, error) {
 			}
 		}
 		if own.n > 0 {
-			if err := m.emit(x, own.table, own.words, &own.heap, own.n, floats, distinct); err != nil {
+			if err := m.emit(x, own.table, own.words, &own.heap, 0, own.n, floats, distinct); err != nil {
 				return nil, err
 			}
 		}
@@ -195,7 +223,7 @@ func (x *execution) finishAggregate(ws []*worker) ([]*sink, error) {
 				}
 			}
 			if gp.n > 0 {
-				if err := m.emit(x, gp.table, gp.words, &gp.heap, gp.n, floats, distinct); err != nil {
+				if err := m.emit(x, gp.table, gp.words, &gp.heap, 0, gp.n, floats, distinct); err != nil {
 					if cold {
 						gp.release()
 					}
@@ -257,7 +285,7 @@ func (ap *aggPlan) mergeRecord(dst []int64, state []byte) {
 // emit computes the plan's columns for n groups, whose keys table numbers
 // and whose states are in words and in h, and hands them to the merger's
 // sink.
-func (m *merger) emit(x *execution, table *vec.ByteTable, words []int64, h *stateHeap, n int, floats []bool, distinct [][]int64) error {
+func (m *merger) emit(x *execution, table *vec.ByteTable, words []int64, h *stateHeap, base, n int, floats []bool, distinct [][]int64) error {
 	plan := x.q.agg
 	keyCols := len(plan.keyCols)
 	varKeys := len(plan.keys)
@@ -270,7 +298,7 @@ func (m *merger) emit(x *execution, table *vec.ByteTable, words []int64, h *stat
 		case kc.varIdx < 0:
 			m.batch[i].fillConst(kc.val, n)
 		case m.sink.top.k > 0:
-			m.batch[i].view(table, kc.varIdx, varKeys, n)
+			m.batch[i].view(table, base, kc.varIdx, varKeys, n)
 		default:
 			m.batch[i].reset()
 		}
@@ -278,11 +306,11 @@ func (m *merger) emit(x *execution, table *vec.ByteTable, words []int64, h *stat
 	if varKeys > 0 && m.sink.top.k == 0 {
 		if varKeys == keyCols {
 			for g := 0; g < n; g++ {
-				decodeKey(table.Key(g), m.batch[:varKeys])
+				decodeKey(table.Key(base+g), m.batch[:varKeys])
 			}
 		} else {
 			for g := 0; g < n; g++ {
-				decodeKeyAt(table.Key(g), m.batch, plan.varCol)
+				decodeKeyAt(table.Key(base+g), m.batch, plan.varCol)
 			}
 		}
 	}

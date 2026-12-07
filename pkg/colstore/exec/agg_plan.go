@@ -161,6 +161,8 @@ type aggPlan struct {
 	group int
 	// rowsOnly is set when the groups only count their rows.
 	rowsOnly bool
+	// sharedOnly means the shared key tables and distinct counts contain the whole result.
+	sharedOnly bool
 	// picks is set when an aggregate picks a row per group, and timePath is
 	// the path of the row time when one picks by it, else -1.
 	picks    bool
@@ -541,6 +543,7 @@ func (q *query) aggregate(a *Aggregate) error {
 			ap.chart = &cp
 		}
 	}
+	ap.sharedOnly = ap.group >= 0 && ap.distinct == len(ap.outs) && a.Chart == nil
 	q.agg = ap
 
 	return nil

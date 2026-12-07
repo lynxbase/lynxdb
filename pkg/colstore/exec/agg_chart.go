@@ -405,7 +405,7 @@ func (x *execution) finishChart(ws []*worker, floats []bool, staged bool, total 
 
 	if !folding {
 		finalFloats := chartFloats(plan, labeled.words, labeled.n, floats)
-		if err := m0.emit(x, labeled.table, labeled.words, &labeled.heap, labeled.n, finalFloats, labeledDistinct); err != nil {
+		if err := m0.emit(x, labeled.table, labeled.words, &labeled.heap, 0, labeled.n, finalFloats, labeledDistinct); err != nil {
 			return nil, err
 		}
 
@@ -535,7 +535,7 @@ func (x *execution) finishChart(ws []*worker, floats []bool, staged bool, total 
 	}
 
 	finalFloats := chartFloats(plan, final.words, final.n, floats)
-	if err := m0.emit(x, final.table, final.words, &labeled.heap, final.n, finalFloats, finalDistinct); err != nil {
+	if err := m0.emit(x, final.table, final.words, &labeled.heap, 0, final.n, finalFloats, finalDistinct); err != nil {
 		return nil, err
 	}
 

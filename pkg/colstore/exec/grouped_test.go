@@ -64,3 +64,23 @@ func TestGroupedDistinctAcrossSpills(t *testing.T) {
 		snap.Release()
 	}
 }
+
+func TestDistinctOnlyOutputBatches(t *testing.T) {
+	var docs [][]byte
+	for i := range 3200 {
+		docs = append(docs, fmt.Appendf(nil, `{"k":%d,"v":%d}`, i*100003, i%7))
+		docs = append(docs, fmt.Appendf(nil, `{"k":%d}`, i*100003))
+	}
+	snap := buildTable(t, docs, "", layout{blockRows: 2048, parts: 2}).Snapshot()
+	defer snap.Release()
+	rows := referenceRows(t, docs, "")
+	agg := &exec.Aggregate{Input: &exec.Scan{}, Keys: keys("k"), Aggs: []exec.Agg{
+		{Name: "users", Func: exec.CountDistinct, Arg: anyOf("v")},
+		{Name: "empty", Func: exec.CountDistinct, Arg: anyOf("absent")},
+	}}
+	top := &exec.Sort{Input: &exec.Filter{Input: agg, Cond: exec.Gt(anyOf("users"), exec.Int(0))}, By: []exec.Order{{Column: "k", Desc: true}}, Limit: 10}
+	for _, workers := range []int{1, 4} {
+		check(t, snap, rows, agg, false, workers)
+		check(t, snap, rows, top, true, workers)
+	}
+}
