@@ -1081,7 +1081,12 @@ func (w *worker) evalAnd(p *pred, depth int, have bool) (verdict, error) {
 						// evalHex16InSet; packed selected-row probing is #284.
 					default:
 						if acc.kind != selMask && w.toSparseList(acc, w.rows/4) {
-							used, err = w.filterSelectedStrings(sp.path, acc, sp.test)
+							if (sp.op == OpEq || sp.op == OpNe) && sp.lit.Kind == vec.KindString && len(sp.lit.Bytes) == 0 {
+								used, err = w.filterSelectedEmptyStr(sp.path, sp.op == OpEq, acc)
+							}
+							if err == nil && !used {
+								used, err = w.filterSelectedStrings(sp.path, acc, sp.test)
+							}
 						}
 					}
 					if err != nil || used && len(acc.list) == 0 {
@@ -1981,8 +1986,157 @@ func (w *worker) present(c *vec.Column, depth int) verdict {
 	return some
 }
 
+// evalEmptyStr evaluates path == "" (wantEq) or path != "" (!wantEq) from
+// length-only string decoding without decompressing text pages, emitting
+// selList directly so downstream consumers skip MaskIndexes.
+func (w *worker) evalEmptyStr(path int, wantEq bool, depth int) (verdict, bool, error) {
+	lc, err := w.stringLengths(path)
+	if err != nil || lc == nil {
+		return none, false, err
+	}
+	if lc.Layout == vec.Const {
+		if (lc.Ints[0] == 0) == wantEq {
+			return w.present(lc, depth), true, nil
+		}
+
+		return none, true, nil
+	}
+	lens := lc.Ints[:w.rows]
+	if len(lens) == 0 {
+		return none, true, nil
+	}
+	s := &w.sels[depth]
+	list := sized(s.list, len(lens))
+	s.list = list
+	k := 0
+	if lc.Valid == nil {
+		if wantEq {
+			for i, l := range lens {
+				list[k] = uint32(i)
+				if l == 0 {
+					k++
+				}
+			}
+		} else {
+			for i, l := range lens {
+				list[k] = uint32(i)
+				if l != 0 {
+					k++
+				}
+			}
+		}
+	} else {
+		sv := lc.Valid
+		for wi, word := range sv {
+			base := wi << 6
+			if wantEq {
+				for word != 0 {
+					r := base + bits.TrailingZeros64(word)
+					word &= word - 1
+					list[k] = uint32(r)
+					if lens[r] == 0 {
+						k++
+					}
+				}
+			} else {
+				for word != 0 {
+					r := base + bits.TrailingZeros64(word)
+					word &= word - 1
+					list[k] = uint32(r)
+					if lens[r] != 0 {
+						k++
+					}
+				}
+			}
+		}
+	}
+	if k == 0 {
+		s.list = list[:0]
+
+		return none, true, nil
+	}
+	if k == len(lens) {
+		s.list = list[:0]
+
+		return all, true, nil
+	}
+	s.list = list[:k]
+	s.kind = selList
+
+	return some, true, nil
+}
+
+// filterSelectedEmptyStr narrows an ascending listed selection s in place for
+// path == "" (wantEq) or path != "" (!wantEq) using length-only decoding.
+func (w *worker) filterSelectedEmptyStr(path int, wantEq bool, s *selection) (bool, error) {
+	if w.shared != nil || !w.useLengths(path) {
+		return false, nil
+	}
+	if slot := path*kindSlots + int(vec.KindString) - 1; w.state[slot] == slotDecoded {
+		return false, nil
+	}
+	lc, err := w.stringLengths(path)
+	if err != nil || lc == nil {
+		return false, err
+	}
+	if lc.Layout == vec.Const {
+		if (lc.Ints[0] == 0) != wantEq {
+			s.list = s.list[:0]
+
+			return true, nil
+		}
+		if lc.Valid != nil {
+			s.list = vec.IndexesAndBitmap(s.list, lc.Valid)
+		}
+
+		return true, nil
+	}
+	lens := lc.Ints
+	out := s.list[:0]
+	if lc.Valid == nil {
+		if wantEq {
+			for _, r := range s.list {
+				if lens[r] == 0 {
+					out = append(out, r)
+				}
+			}
+		} else {
+			for _, r := range s.list {
+				if lens[r] != 0 {
+					out = append(out, r)
+				}
+			}
+		}
+	} else {
+		sv := lc.Valid
+		if wantEq {
+			for _, r := range s.list {
+				if sv[r>>6]&(1<<(r&63)) != 0 && lens[r] == 0 {
+					out = append(out, r)
+				}
+			}
+		} else {
+			for _, r := range s.list {
+				if sv[r>>6]&(1<<(r&63)) != 0 && lens[r] != 0 {
+					out = append(out, r)
+				}
+			}
+		}
+	}
+	s.list = out
+
+	return true, nil
+}
+
 func (w *worker) evalStrEq(p *pred, depth int) (verdict, error) {
 	want := p.lit.Bytes
+	if len(want) == 0 && w.shared == nil && w.useLengths(p.path) {
+		if s := p.path*kindSlots + int(vec.KindString) - 1; w.state[s] != slotDecoded {
+			if v, ok, err := w.evalEmptyStr(p.path, true, depth); ok || err != nil {
+				return v, err
+			}
+		}
+	}
 	// A column of identifiers that is not decoded yet is searched in the
 	// form it is stored in.
 	if s := p.path*kindSlots + int(vec.KindString) - 1; w.shared == nil && w.state[s] != slotDecoded {
@@ -2046,6 +2200,13 @@ func (w *worker) evalStr(p *pred, depth int) (verdict, error) {
 	}
 	if v, ok, err := w.evalCandidates(p, depth); ok || err != nil {
 		return v, err
+	}
+	if p.op == OpNe && p.lit.Kind == vec.KindString && len(p.lit.Bytes) == 0 && w.shared == nil && w.useLengths(p.path) {
+		if s := p.path*kindSlots + int(vec.KindString) - 1; w.state[s] != slotDecoded {
+			if v, ok, err := w.evalEmptyStr(p.path, false, depth); ok || err != nil {
+				return v, err
+			}
+		}
 	}
 	if d, ref := w.dictionary(p.path); d != nil {
 		return w.evalCodes(p, d, ref, depth)

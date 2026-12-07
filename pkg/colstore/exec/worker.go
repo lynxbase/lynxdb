@@ -89,6 +89,12 @@ type scratch struct {
 	// when that was decoded without the values, as seenOK marks.
 	seen   []vec.Column
 	seenOK []bool
+	// lens holds, per path, the byte lengths of the open block's string column
+	// when decoded without text via DecodeLengths, as lensOK marks; lensUsed
+	// marks paths whose length buffer the current query used for held().
+	lens     []vec.Column
+	lensOK   []bool
+	lensUsed []bool
 	// codes holds, per path, the codes that the open block stores of the
 	// string column at the path where it stores codes of the dictionary of
 	// its part, one per row, as codesOK marks; packed holds the codes of a
@@ -236,6 +242,9 @@ func newWorker(x *execution) *worker {
 	clear(s.used)
 	s.seen, s.seenOK = fit(s.seen, slots), fit(s.seenOK, slots)
 	clear(s.seenOK)
+	s.lens, s.lensOK, s.lensUsed = fit(s.lens, len(q.paths)), fit(s.lensOK, len(q.paths)), fit(s.lensUsed, len(q.paths))
+	clear(s.lensOK)
+	clear(s.lensUsed)
 	s.codes, s.codesOK, s.packed = fit(s.codes, len(q.paths)), fit(s.codesOK, len(q.paths)), s.packed[:0]
 	clear(s.codesOK)
 	for i := range s.codes {
@@ -367,6 +376,11 @@ func (w *worker) held() int {
 	for i := range w.seen {
 		n += w.seen[i].Retained()
 	}
+	for i := range w.lens {
+		if w.lensUsed[i] {
+			n += w.lens[i].Retained()
+		}
+	}
 	for i := range w.entryCols {
 		n += w.entryCols[i].Retained()
 	}
@@ -419,6 +433,7 @@ func (w *worker) open(p *part.Part, b *part.Block) {
 	clear(w.entryColsOK)
 	clear(w.state)
 	clear(w.seenOK)
+	clear(w.lensOK)
 	clear(w.codesOK)
 }
 
@@ -528,6 +543,9 @@ func (w *worker) presence(path int, kind vec.Kind) (vec.Bitmap, error) {
 	if w.state[s] == slotDecoded {
 		return w.cols[s].Valid, nil
 	}
+	if kind == vec.KindString && path < len(w.lensOK) && w.lensOK[path] {
+		return w.lens[path].Valid, nil
+	}
 	if !w.seenOK[s] {
 		if err := w.b.DecodePresence(w.refs[s], &w.seen[s]); err != nil {
 			return nil, err
@@ -536,6 +554,45 @@ func (w *worker) presence(path int, kind vec.Kind) (vec.Bitmap, error) {
 	}
 
 	return w.seen[s].Valid, nil
+}
+
+// useLengths reports whether path should use length-only decoding: either its
+// lengths are already cached for this block or the query never reads full text
+// values of path.
+func (w *worker) useLengths(path int) bool {
+	if path < len(w.lensOK) && w.lensOK[path] {
+		return true
+	}
+
+	return path >= len(w.q.values) || !w.q.values[path]
+}
+
+// stringLengths decodes and caches the UTF-8 byte lengths of the open block's
+// string column at path without decompressing its text. It returns (nil, nil)
+// when the column is absent, already decoded, lives in a shared window, or uses
+// an encoding DecodeLengths does not handle, so callers fall back cleanly.
+func (w *worker) stringLengths(path int) (*vec.Column, error) {
+	if w.shared != nil || w.b == nil {
+		return nil, nil
+	}
+	s := path*kindSlots + int(vec.KindString) - 1
+	if w.state[s] == slotDecoded {
+		return nil, nil
+	}
+	if w.lensOK[path] {
+		return &w.lens[path], nil
+	}
+	ref := w.ref(path, vec.KindString)
+	if ref == nil {
+		return nil, nil
+	}
+	ok, err := w.b.DecodeLengths(ref, &w.lens[path])
+	if err != nil || !ok {
+		return nil, err
+	}
+	w.lensOK[path], w.lensUsed[path], w.decoded = true, true, true
+
+	return &w.lens[path], nil
 }
 
 // wantedAhead appends to wants what the plan reads of the paths of the open
@@ -568,7 +625,11 @@ func (w *worker) wantedAhead(wants []part.Want) []part.Want {
 		}
 		use := part.UseValues
 		if !q.values[i] {
-			use = part.UsePresence
+			if q.wantsLengths(i) {
+				use = part.UseLengths
+			} else {
+				use = part.UsePresence
+			}
 		}
 		if i < q.filtered && (q.filterAhead == nil || q.filterAhead[i]) {
 			if fUse, early := q.use(i, w.x.scanText); early && (fUse == part.UseBoth || fUse == use) {
@@ -668,6 +729,8 @@ func (w *worker) markOpen(p *pred) bool {
 // open.
 func (q *query) use(i int, scanText bool) (part.Use, bool) {
 	switch {
+	case !q.words[i] && !q.values[i] && q.wantsLengths(i):
+		return part.UseLengths, false
 	case !q.words[i] && !q.values[i]:
 		return part.UsePresence, false
 	case !q.words[i] || scanText:
@@ -1088,16 +1151,13 @@ func (w *worker) evalInt(e *sexpr, n int, idx []uint32, depth int) (vals []int64
 			out[i] = hourOfDay(t)
 		}
 		valid = v
-	} else if e.op == OpLength {
+	} else if e.op == OpLength || e.op == OpByteLength {
 		if e.memoize {
 			s := &w.outs[e.slot]
 			out = sized(s.ints[0], n)
 			s.ints[0] = out
-		} else {
-			out = sized(w.ints[depth], n)
-			w.ints[depth] = out
 		}
-		valid, err = w.evalLengthInt(e, out, n, idx, depth)
+		out, valid, err = w.evalLengthInt(e, out, n, idx, depth)
 		if err != nil {
 			return nil, nil, err
 		}

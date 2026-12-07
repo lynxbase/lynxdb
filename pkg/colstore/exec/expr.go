@@ -109,6 +109,9 @@ const (
 	// OpLength returns the number of Unicode code points in the text form of
 	// its argument, and gives no value where the argument is null or missing.
 	OpLength
+	// OpByteLength returns the number of UTF-8 bytes in the text form of its
+	// argument, and gives no value where the argument is null or missing.
+	OpByteLength
 
 	// opPlace is where a row is in the table, for reading its fields once
 	// the rows of the result are known.
@@ -407,6 +410,9 @@ func Extract(x *Expr, spec *RegexSpec, group int, emptyOnMiss bool) *Expr {
 
 // Length returns the number of Unicode code points in the text form of x.
 func Length(x *Expr) *Expr { return call(OpLength, x) }
+
+// ByteLength returns the number of UTF-8 bytes in the text form of x.
+func ByteLength(x *Expr) *Expr { return call(OpByteLength, x) }
 
 // Total is the sum of the numbers that a column of an aggregate holds over
 // its groups: all of them in the filter above the aggregate, and those that

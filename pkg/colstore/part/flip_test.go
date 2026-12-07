@@ -108,6 +108,19 @@ func readEverything(data []byte) (map[string]uint64, bool) {
 			} else {
 				digest(key+"presence", ids(vec.MaskIndexes(nil, presenceMask(&c))))
 			}
+			if ok, err := b.DecodeLengths(ref, &c); err != nil {
+				failed = true
+			} else if ok {
+				var ls []byte
+				for r := 0; r < c.Rows; r++ {
+					if c.IsValid(r) {
+						ls = fmt.Appendf(ls, "%d,", c.Int(r))
+					} else {
+						ls = append(ls, '-')
+					}
+				}
+				digest(key+"lengths", ls)
+			}
 			if size, ok, err := b.DecodeCodes(ref, &c); err != nil {
 				failed = true
 			} else if ok {

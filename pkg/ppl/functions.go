@@ -58,7 +58,7 @@ func init() {
 		"abs", "ceil", "floor", "round", "rint", "sqrt", "cbrt", "pow", "exp", "expm1", "ln", "log", "log2", "log10",
 		"mod", "sign", "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "cot", "sinh", "cosh", "degrees",
 		"radians", "pi", "e", "rand", "conv", "crc32",
-		"concat", "concat_ws", "length", "lower", "upper", "trim", "ltrim", "rtrim", "reverse", "left", "right",
+		"concat", "concat_ws", "length", "octet_length", "lower", "upper", "trim", "ltrim", "rtrim", "reverse", "left", "right",
 		"substring", "locate", "ascii", "strcmp", "regexp_match", "regexp_replace",
 		"coalesce", "tostring", "tonumber", "md5", "sha1", "sha2",
 		"now", "sysdate", "curdate", "curtime", "date", "time", "timestamp", "datetime", "addtime", "subtime",
@@ -76,6 +76,7 @@ func init() {
 	}
 	for alias, target := range map[string]string{
 		"ceiling": "ceil", "power": "pow", "signum": "sign", "modulus": "mod", "substr": "substring",
+		"byte_length": "octet_length", "char_length": "length",
 		"dayofmonth": "day", "day_of_month": "day", "day_of_week": "dayofweek", "day_of_year": "dayofyear",
 		"hour_of_day": "hour", "minute_of_hour": "minute", "second_of_minute": "second",
 		"month_of_year": "month", "week_of_year": "week",
