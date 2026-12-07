@@ -36,7 +36,7 @@ type query struct {
 	// ahead mark the paths read by the surviving filter and by the post-filter
 	// block scan.
 	values, words, lengths, filterAhead, ahead []bool
-	filter                            *pred
+	filter                                     *pred
 	// filtered is the number of paths, first among paths, that the filter
 	// reads.
 	filtered int
