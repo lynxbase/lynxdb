@@ -129,6 +129,9 @@ func (x *execution) finishAggregate(ws []*worker) ([]*sink, error) {
 			}
 		}
 	case plan.sharedOnly:
+		if x.shared.count.Load() <= mergeBatch {
+			slots = 1
+		}
 		err := forEachChecked(x.ctx, x.budget, len(x.shared.shards), slots, func(slot, i int) error {
 			sh := &x.shared.shards[i]
 			if sh.table == nil {
