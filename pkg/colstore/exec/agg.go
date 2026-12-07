@@ -3,6 +3,7 @@ package exec
 import (
 	"math"
 	"math/bits"
+	"slices"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
 	"github.com/lynxbase/lynxdb/pkg/mem"
@@ -131,6 +132,7 @@ type aggScratch struct {
 	lhash   []uint64
 	lwords  []int64
 	lglobal []uint32
+	lstarts []uint32 // first selected row of each count-only run, followed by n
 	// lookup serves the merges of the worker's groups into the partitions,
 	// and busy lists the partitions that another worker held meanwhile.
 	lookup lookup
@@ -150,6 +152,7 @@ type aggScratch struct {
 func (s *aggScratch) empty() {
 	s.gid, s.gid2, s.idx2, s.hist, s.cache = s.gid[:0], s.gid2[:0], s.idx2[:0], s.hist[:0], s.cache[:0]
 	s.codes, s.tmp, s.key, s.rec, s.dense, s.fl = s.codes[:0], s.tmp[:0], s.key[:0], s.rec[:0], s.dense[:0], s.fl[:0]
+	s.lstarts = s.lstarts[:0]
 	s.hashes = s.hashes[:0]
 	s.lkeys, s.lends, s.lrows, s.lhash, s.lwords, s.lglobal = s.lkeys[:0], s.lends[:0], s.lrows[:0], s.lhash[:0], s.lwords[:0], s.lglobal[:0]
 	s.picked, s.ckeys, s.value = s.picked[:0], s.ckeys[:0], s.value[:0]
@@ -162,7 +165,7 @@ func (s *aggScratch) empty() {
 }
 
 func (s *aggScratch) held() int {
-	n := 4*(used(s.gid)+used(s.gid2)+used(s.idx2)+used(s.hist)+used(s.cache)+used(s.lends)+used(s.lrows)+used(s.lglobal)) +
+	n := 4*(used(s.gid)+used(s.gid2)+used(s.idx2)+used(s.hist)+used(s.cache)+used(s.lends)+used(s.lrows)+used(s.lglobal)+used(s.lstarts)) +
 		2*(used(s.codes)+used(s.tmp)) + used(s.key) + used(s.rec) + used(s.lkeys) +
 		8*(used(s.dense)+used(s.fl)+used(s.lhash)+used(s.lwords)+used(s.hashes)) + s.lookup.held() + 4*cap(s.busy) +
 		4*used(s.picked) + 8*used(s.ckeys) + used(s.value)
@@ -264,9 +267,14 @@ func (a *aggWorker) group(key []byte, h uint64) int {
 	}
 	a.groups++
 	if a.stride > 0 {
-		a.words = append(mem.Grow(a.w.arena, a.words, a.stride), a.plan.init...)
+		if cap(a.words)-len(a.words) < a.stride {
+			old := cap(a.words)
+			a.words = wordPool.Grow(a.words, a.stride)
+			_ = a.acct.ReserveNow(8 * int64(cap(a.words)-old))
+		}
+		a.words = append(a.words, a.plan.init...)
 		if a.plan.group >= 0 {
-			shared := a.w.x.shared.id(key, h)
+			shared := a.w.x.shared.id(a.w, key, h)
 			a.global = append(mem.Grow(a.w.arena, a.global, 1), shared)
 			a.words[id*a.stride+a.plan.group] = int64(shared)
 		}
@@ -280,8 +288,10 @@ func (a *aggWorker) spill() {
 	if a.groups == 0 || a.table == nil {
 		return
 	}
-	for g := 0; g < a.groups; g++ {
-		a.stage(a.table.KeyHash(g), 0, false, a.table.Key(g), a.words[g*a.stride:(g+1)*a.stride])
+	if !a.plan.sharedOnly {
+		for g := 0; g < a.groups; g++ {
+			a.stage(a.table.KeyHash(g), 0, false, a.table.Key(g), a.words[g*a.stride:(g+1)*a.stride])
+		}
 	}
 	// Every state the heap holds belonged to a group of the table.
 	a.heap.reset()
@@ -297,7 +307,7 @@ func (a *aggWorker) charge() error {
 	}
 	n := int64(a.coded.held())
 	if a.table != nil {
-		n += int64(a.table.Retained())
+		n += int64(a.table.Retained()) + 8*int64(cap(a.words))
 	}
 	for _, u := range a.users {
 		n += 8 * int64(cap(u))
@@ -559,6 +569,7 @@ func (a *aggWorker) classifyKey(e *sexpr, p *keyPart, n int, idx []uint32, onlyV
 		if err != nil {
 			return err
 		}
+		p.col = c
 		p.cols = [kindSlots + 1]*vec.Column{}
 		p.cols[kind] = c
 
@@ -932,34 +943,67 @@ func (a *aggWorker) histogram(n int, idx []uint32, domain int) {
 	}
 }
 
-// byRow aggregates a block whose keys rarely repeat: every run of rows with
-// one key becomes a group of the block, and the groups go to the partitions
-// that all workers share, where equal keys meet.
+// byRow folds repeating keys into the worker table. Blocks with little
+// reuse stream their runs directly to the merge partitions.
 func (a *aggWorker) byRow(n int, idx []uint32) error {
 	s := a.s
 	s.lkeys, s.lends, s.lrows, s.lhash = s.lkeys[:0], s.lends[:0], s.lrows[:0], s.lhash[:0]
 	s.gid = sized(s.gid, n)
+	s.lstarts = s.lstarts[:0]
 	gid := s.gid
 	p := &s.parts[0]
 	inPlace := len(s.parts) == 1 && p.mode == partBytes
-	if inPlace {
-		a.runsOfBytes(p, gid, idx)
+	var fold bool
+	if len(s.parts) == 1 && p.mode == partRows && p.col != nil && p.col.Kind == vec.KindInt && p.col.Valid == nil && p.col.Layout != vec.Const {
+		rows := idx
+		if p.dense {
+			rows = nil
+		}
+		fold = a.integerGroups(p.col.Ints, gid, rows)
 	} else {
-		a.runsOfKeys(gid, idx)
+		if inPlace {
+			a.runsOfBytes(p, gid, idx)
+		} else {
+			a.runsOfKeys(gid, idx)
+		}
+		fold = repeatingRuns(s.lhash)
+	}
+	if a.plan.rowsOnly {
+		s.lstarts = append(s.lstarts, uint32(n))
 	}
 	groups := len(s.lhash)
-	if a.stride > 0 {
+	if groups == 0 {
+		return nil
+	}
+	if fold {
+		err := a.foldRuns(p, inPlace, n, idx)
+		if a.groups >= min(warmGroups, maxTableGroups) || a.table.Full() {
+			a.spill()
+		}
+		return err
+	}
+	if a.plan.distinct > 0 {
+		s.lglobal = sized(s.lglobal, groups)
+		a.sharedRunIDs(p, inPlace)
+		if a.plan.sharedOnly {
+			t := target{gid: gid, global: s.lglobal}
+			for i := range a.plan.args {
+				if err := a.feedArg(i, &t, n, idx); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+	}
+	if a.stride > 0 && !a.plan.rowsOnly {
 		s.lwords = sized(s.lwords, groups*a.stride)
 		for g := 0; g < groups; g++ {
 			copy(s.lwords[g*a.stride:], a.plan.init)
 		}
 		t := target{words: s.lwords, gid: gid}
 		if a.plan.distinct > 0 {
-			s.lglobal = sized(s.lglobal, groups)
-			for g := 0; g < groups; g++ {
-				shared := a.w.x.shared.id(a.localKey(p, inPlace, g), s.lhash[g])
-				s.lglobal[g] = shared
-				s.lwords[g*a.stride+a.plan.group] = int64(shared)
+			for g, id := range s.lglobal {
+				s.lwords[g*a.stride+a.plan.group] = int64(id)
 			}
 			t.global = s.lglobal
 		}
@@ -971,7 +1015,11 @@ func (a *aggWorker) byRow(n int, idx []uint32) error {
 	start := uint32(0)
 	for g := 0; g < groups; g++ {
 		var state []int64
-		if a.stride > 0 {
+		var count [1]int64
+		if a.plan.rowsOnly && a.stride == 1 {
+			count[0] = int64(s.lstarts[g+1] - s.lstarts[g])
+			state = count[:]
+		} else if a.stride > 0 {
 			state = s.lwords[g*a.stride : (g+1)*a.stride]
 		}
 		switch {
@@ -990,6 +1038,116 @@ func (a *aggWorker) byRow(n int, idx []uint32) error {
 	}
 
 	return nil
+}
+
+// integerGroups numbers the integers of one block without encoding a key
+// per row. Slots index representative rows so collisions compare the full int64.
+func (a *aggWorker) integerGroups(vals []int64, gid, idx []uint32) bool {
+	s := a.s
+	// A subsequence of a sorted column has one run per key.
+	sorted := slices.IsSorted(vals)
+	var slots []int32
+	if !sorted {
+		size := 1 << bits.Len(uint(max(1, 2*len(gid))-1))
+		s.cache = sized(s.cache, size)
+		slots = s.cache
+		clear(slots)
+	}
+	var prev int64
+	var g uint32
+	runs := 0
+	for j := range gid {
+		r := uint32(j)
+		if idx != nil {
+			r = idx[j]
+		}
+		v := vals[r]
+		if j == 0 || v != prev {
+			prev = v
+			runs++
+			g = uint32(len(s.lends))
+			if !sorted {
+				mask := len(slots) - 1
+				for slot := int(vec.Mix64(uint64(v))) & mask; ; slot = (slot + 1) & mask {
+					entry := slots[slot]
+					if entry == 0 {
+						slots[slot] = int32(g + 1)
+						break
+					}
+					id := uint32(entry - 1)
+					if vals[s.lends[id]] == v {
+						g = id
+						break
+					}
+				}
+			}
+			if int(g) == len(s.lends) {
+				s.lends = append(s.lends, r)
+				if a.plan.rowsOnly {
+					s.lstarts = append(s.lstarts, 0)
+				}
+			}
+		}
+		gid[j] = g
+		if a.plan.rowsOnly {
+			s.lstarts[g]++
+		}
+	}
+	var start uint32
+	// Replace representative rows with the boundaries used by localKey.
+	for i, r := range s.lends {
+		at := len(s.lkeys)
+		s.lkeys = appendKeyInt(s.lkeys, vals[r])
+		s.lends[i] = uint32(len(s.lkeys))
+		s.lhash = append(s.lhash, keyHash(s.lkeys[at:]))
+		if a.plan.rowsOnly {
+			s.lstarts[i], start = start, start+s.lstarts[i]
+		}
+	}
+	return len(s.lends) < 512 || runs-len(s.lends) > runs/8
+}
+
+// repeatingRuns samples non-adjacent runs. Reconsider each block so a worker
+// can keep folding frequent keys even after a large tail causes a spill.
+func repeatingRuns(hashes []uint64) bool {
+	const sample = 512
+	if len(hashes) < sample {
+		return true
+	}
+	var last [256]uint64
+	repeats := 0
+	for _, h := range hashes[:sample] {
+		slot := &last[uint8(h)]
+		if *slot == h {
+			repeats++
+			if repeats == 4 {
+				return true
+			}
+		}
+		*slot = h
+	}
+	return false
+}
+
+func (a *aggWorker) foldRuns(p *keyPart, inPlace bool, n int, idx []uint32) error {
+	s := a.s
+	if a.plan.rowsOnly {
+		for g, h := range s.lhash {
+			id := a.group(a.localKey(p, inPlace, g), h)
+			if a.plan.rows >= 0 {
+				a.words[id] += int64(s.lstarts[g+1] - s.lstarts[g])
+			}
+		}
+		return nil
+	}
+	s.lglobal = sized(s.lglobal, len(s.lhash))
+	for g, h := range s.lhash {
+		s.lglobal[g] = uint32(a.group(a.localKey(p, inPlace, g), h))
+	}
+	for j, g := range s.gid {
+		s.gid[j] = s.lglobal[g]
+	}
+	return a.feed(&target{words: a.words, gid: s.gid, global: a.global}, n, idx)
 }
 
 // localKey returns the encoded key of a group of the block.
@@ -1033,6 +1191,9 @@ func (a *aggWorker) runsOfBytes(p *keyPart, gid, idx []uint32) {
 		if valid != nil && !valid.Get(int(r)) {
 			if cur < 0 || !prevNull {
 				cur = len(s.lhash)
+				if a.plan.rowsOnly {
+					s.lstarts = append(s.lstarts, uint32(j))
+				}
 				s.lrows = append(s.lrows, r)
 				s.lhash = append(s.lhash, keyHash([]byte{p.absent}))
 				prevNull = true
@@ -1044,6 +1205,9 @@ func (a *aggWorker) runsOfBytes(p *keyPart, gid, idx []uint32) {
 		v := data[offs[r]:offs[r+1]]
 		if cur < 0 || prevNull || string(v) != string(prev) {
 			cur = len(s.lhash)
+			if a.plan.rowsOnly {
+				s.lstarts = append(s.lstarts, uint32(j))
+			}
 			s.lrows = append(s.lrows, r)
 			s.lhash = append(s.lhash, vec.Hash(v)^seed)
 			prev, prevNull = v, false
@@ -1070,6 +1234,9 @@ func (a *aggWorker) runsOfKeys(gid, idx []uint32) {
 		s.key = key
 		if cur < 0 || string(key) != string(prev) {
 			cur = len(s.lhash)
+			if a.plan.rowsOnly {
+				s.lstarts = append(s.lstarts, uint32(j))
+			}
 			start := len(s.lkeys)
 			s.lkeys = append(s.lkeys, key...)
 			s.lends = append(s.lends, uint32(len(s.lkeys)))

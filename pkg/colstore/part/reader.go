@@ -72,6 +72,8 @@ type Part struct {
 	soundPages []atomic.Uint64
 	dirMu      sync.Mutex
 	dirHeap    []byte
+	kindsOnce  sync.Once
+	kinds      []uint8 // union of column kinds per path across all cached directories
 	dirHeld    []atomic.Uint64
 	// filters holds an entry for every token filter, block after block,
 	// and groups locates them; every block names its group and its first
@@ -542,6 +544,49 @@ func (p *Part) directory(i int, e []byte) ([]byte, error) {
 	}
 
 	return p.dirHeap[off:end], nil
+}
+
+// CachedKinds reports the physical kinds of pathID (one bit per vec.Kind)
+// once all block directories are in memory. Planning a query never has to
+// read a cold directory to discover a column type.
+func (p *Part) CachedKinds(pathID uint32) (uint8, bool) {
+	if !p.detached {
+		return 0, false
+	}
+	for i := range p.dirHeld {
+		n := min(64, p.NumBlocks()-64*i)
+		if p.dirHeld[i].Load() != ^uint64(0)>>(64-n) {
+			return 0, false
+		}
+	}
+	p.kindsOnce.Do(p.collectKinds)
+	if uint64(pathID) >= uint64(len(p.kinds)) {
+		return 0, false
+	}
+	return p.kinds[pathID], true
+}
+
+func (p *Part) collectKinds() {
+	kinds := make([]uint8, len(p.paths))
+	for i := range p.NumBlocks() {
+		e := p.index[i*indexEntrySize:]
+		off := binary.LittleEndian.Uint32(e[40:])
+		dir := p.dirHeap[off : off+binary.LittleEndian.Uint32(e[44:])]
+		n, head := binary.Uvarint(dir)
+		if head <= 0 || n > uint64(len(dir)-head)/dirEntrySize {
+			return
+		}
+		entries := dir[head:]
+		for range n {
+			path, kind := binary.LittleEndian.Uint32(entries), vec.Kind(entries[4])
+			if uint64(path) >= uint64(len(kinds)) || kind > vec.KindVariant {
+				return
+			}
+			kinds[path] |= 1 << kind
+			entries = entries[dirEntrySize:]
+		}
+	}
+	p.kinds = kinds
 }
 
 // SetReadAhead makes the part announce the bytes it is about to read, as an
