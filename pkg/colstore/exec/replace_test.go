@@ -169,6 +169,11 @@ func TestOpRegexpReplaceQueriesMatchReference(t *testing.T) {
 			ordered: false,
 		},
 		{
+			name:    "octet_length_with_regexp_replace",
+			ppl:     `source=hits | where Referer != '' | eval k = regexp_replace(Referer, '^https?://(?:www\.)?([^/]+)/.*$', '$1'), bl = octet_length(Referer), kl = octet_length(k) | stats avg(bl) as ab, avg(kl) as ak, count() as c by k | sort k`,
+			ordered: true,
+		},
+		{
 			name:    "regexp_match_and_like",
 			ppl:     `source=hits | where regexp_match(URL, '^https?://') and like(code16, 'grp-0%') | stats count() as c by cid`,
 			ordered: false,
