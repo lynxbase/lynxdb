@@ -981,6 +981,11 @@ func TestLoadWithSmallMergeBlocksBudget(t *testing.T) {
 			if rows, sum := rowsAndSumOf(t, s.Table()); rows != totalRows || sum != wantSum {
 				t.Fatalf("rows=%d sum=%d, want %d and %d", rows, sum, totalRows, wantSum)
 			}
+			// The commit of the load kicks the merger, whose merge of the
+			// load's runs may still hold units of the budget.
+			if err := s.Settle(); err != nil {
+				t.Fatal(err)
+			}
 			s.blocks.mu.Lock()
 			free, total := s.blocks.free, s.blocks.total
 			s.blocks.mu.Unlock()
