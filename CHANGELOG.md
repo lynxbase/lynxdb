@@ -2,6 +2,47 @@
 
 Every release of LynxDB, newest first. A version reads year.month.patch.build.
 
+## 26.12.3.29 (2026-12-07)
+
+### Backward Incompatible Change
+
+- Compute every trendline average over the command's input (#291) ([f1c9b0c](https://github.com/lynxbase/lynxdb/commit/f1c9b0cf5defa573061a06661a26409ef69e9485))
+- Make like case-sensitive and keep ilike case-insensitive (#315) ([855aee9](https://github.com/lynxbase/lynxdb/commit/855aee9c17b91b470cd036ac6d90dd9b8650e7ff))
+- Make the OTLP/HTTP listener opt-in (#317) ([1347e9e](https://github.com/lynxbase/lynxdb/commit/1347e9e73214d3edc666316d66ce1b371a1086a9))
+
+### New Feature
+
+- Add octet_length with length-only columnar decoding (#327) ([c7d0645](https://github.com/lynxbase/lynxdb/commit/c7d0645480ebe964506311bf58d49bacfadd8990))
+
+### Performance Improvement
+
+- Stop time-ordered dedup with head early and defer projection (#294) ([c9f3969](https://github.com/lynxbase/lynxdb/commit/c9f3969374fd6a8f900f811e967d4140ee56f9ae))
+- Read sparse field presence without fetching values (#295) ([9ac3d57](https://github.com/lynxbase/lynxdb/commit/9ac3d57dbcaa3b832c24b5d4acef3a1a7427a60b))
+- Keep presence filters and boolean expressions columnar (#303) ([63403cf](https://github.com/lynxbase/lynxdb/commit/63403cf3b1b64267b62b6fdd76291b52067a63e9))
+- Defer read-ahead of late-projected and stats-settled row columns (#306) ([e4abf62](https://github.com/lynxbase/lynxdb/commit/e4abf62b1c7565f11899358e1dd4c812d38ca2c1))
+- Run chart and timechart split-by aggregations in one pass (#304) ([340bdb3](https://github.com/lynxbase/lynxdb/commit/340bdb34ea378d8d9e4a6150a26b195abda9d676))
+- Prune numeric top-n blocks and float filters using block stats (#305) ([d5d628d](https://github.com/lynxbase/lynxdb/commit/d5d628d22bbf612ad2cc9aad22c002cafba4eb05))
+- Skip nulls in strict functions and evaluate conditionals lazily (#307) ([22f70d8](https://github.com/lynxbase/lynxdb/commit/22f70d871ed62b1e4f2193406facb178198c9f47))
+- Keep numeric-looking string IN filters on the columnar path (#308) ([0a693a0](https://github.com/lynxbase/lynxdb/commit/0a693a0a1c15aa9193e7e92b2873cccff344d328))
+- Hold IN subquery values in a compact set and cap query memory (#309) ([f1d7677](https://github.com/lynxbase/lynxdb/commit/f1d7677679b40b03e2682026fc3c43131e54df44))
+- Support constant group-by keys on the columnar path (#319) ([e449350](https://github.com/lynxbase/lynxdb/commit/e44935090011233fab2722aebaa1004d4bfc0c00))
+- Coalesce regex extraction and memoize shared scalars (#320) ([56495e1](https://github.com/lynxbase/lynxdb/commit/56495e1c951017c66c7f015d266da006b2676d9b))
+- Coalesce read-ahead, prune dicts, and narrow free-text search (#321) ([ce7a200](https://github.com/lynxbase/lynxdb/commit/ce7a200bfeec8bc122bc9494459c1388bf866613))
+- Evaluate length natively and gather numeric dict results (#322) ([359132f](https://github.com/lynxbase/lynxdb/commit/359132f2f915b5af20653fedcd1a1d11d658f20c))
+- Prune prefix and digit scans and settle prefixes in word indexes (#323) ([e26fcd7](https://github.com/lynxbase/lynxdb/commit/e26fcd7917169610f4456670e762368e27424a4c))
+- Merge staged runs in single wide hop during store load (#324) ([38e02bb](https://github.com/lynxbase/lynxdb/commit/38e02bbb83f8804ca2328b8caa12a33a89b7c984))
+- Accelerate multi-term OR word searches (#325) ([c5550bf](https://github.com/lynxbase/lynxdb/commit/c5550bfcfc1637ae28017eadc362c9f4d1045e05))
+- Accelerate grouped exact distinct counts (#328) ([bf8cca4](https://github.com/lynxbase/lynxdb/commit/bf8cca4fd0db949befe34fe540b076a651399e25))
+- Stream multi-path json_extract and spath in columnar execution (#326) ([3e9b943](https://github.com/lynxbase/lynxdb/commit/3e9b94328f7aa3e36058ec23295586ceb1ddb5a3))
+- Accelerate regexp_replace and regex execution in columnar executor (#329) ([e388e8e](https://github.com/lynxbase/lynxdb/commit/e388e8ec9277a493fce02b0ec69041f48ef42ba4))
+
+### Bug Fix
+
+- Read streamstats inputs before outputs replace them (#289) ([ba03917](https://github.com/lynxbase/lynxdb/commit/ba03917c5f938b1779dc71cf7c895cf7f15a53f3))
+- Limit top and rare per group when a by value is null (#290) ([9551917](https://github.com/lynxbase/lynxdb/commit/955191791dcf4ea52a858e54f07547f8adf589db))
+- Limit word list read-ahead to strings and stabilize CI (#302) ([effd931](https://github.com/lynxbase/lynxdb/commit/effd9318d432d81db0d3d078ddfacec2f1049ad1))
+- Prevent int64 overflow in sum and avg aggregations (#318) ([cca62e7](https://github.com/lynxbase/lynxdb/commit/cca62e75eb5cbf51da84c86d24e185e2f05c1a4c))
+
 ## 26.12.2.9 (2026-12-05)
 
 ### Backward Incompatible Change
