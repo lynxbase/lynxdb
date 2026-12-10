@@ -156,7 +156,7 @@ See the [Filebeat](../guides/ingest-data/filebeat.md), [Vector](../guides/ingest
 
 | Route | Body |
 |---|---|
-| `POST /services/collector`, `POST /services/collector/event` | HEC event objects, one per line |
+| `POST /services/collector`, `POST /services/collector/event`, `POST /services/collector/event/1.0` | HEC event objects, one after another, separated by nothing, spaces or newlines |
 | `POST /services/collector/raw` | Raw text, one event per line |
 | `POST /services/collector/ack` | `{"acks": [1, 2]}` |
 | `GET /services/collector/health` | |
@@ -179,7 +179,7 @@ The event reads back as:
 {"_time": "2025-11-17T09:00:00Z", "_raw": "user login succeeded", "host": "web-01", "source": "auth-service", "sourcetype": "json", "level": "info"}
 ```
 
-Lines that are not valid JSON are skipped and counted in `skipped_lines`. Events go to the `main` index.
+Text that is not valid JSON is skipped and counted in `skipped_lines`; reading resumes on the next line. `ingest.max_line_bytes` limits the size of one event object. `OPTIONS` on the event routes answers `200` without a token. Events go to the `main` index.
 
 | HEC field | Event |
 |---|---|

@@ -141,7 +141,8 @@ func KeyAuthMiddleware(ks *auth.KeyStore, next http.Handler) http.Handler {
 func keyAuthExempt(path string) bool {
 	switch path {
 	case "/health", "/metrics",
-		"/services/collector", "/services/collector/event", "/services/collector/raw",
+		"/services/collector", "/services/collector/event", "/services/collector/event/1.0",
+		"/services/collector/raw",
 		"/services/collector/ack", "/services/collector/health":
 		return true
 	}

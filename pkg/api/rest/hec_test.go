@@ -198,3 +198,33 @@ func TestIntegration_HEC_AckMode_RoundTrip(t *testing.T) {
 		t.Fatalf("ack %d = false, want true", int(ackID))
 	}
 }
+
+func TestIntegration_HEC_ConcatenatedObjects_AllStored(t *testing.T) {
+	for _, path := range []string{"/services/collector", "/services/collector/event", "/services/collector/event/1.0"} {
+		t.Run(path, func(t *testing.T) {
+			srv, cleanup := startHECTestServer(t)
+			defer cleanup()
+
+			resp, err := http.Post(
+				fmt.Sprintf("http://%s%s", srv.Addr(), path),
+				"application/json",
+				bytes.NewBufferString(`{"event":"a"}{"event":"b"}`),
+			)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+
+			body, _ := io.ReadAll(resp.Body)
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("status = %d, want 200, body=%s", resp.StatusCode, body)
+			}
+			if bytes.Contains(body, []byte("skipped_lines")) {
+				t.Fatalf("body = %s, want no skipped_lines", body)
+			}
+			if events := queryEvents(t, srv.Addr(), `{"q":"source=*"}`); len(events) != 2 {
+				t.Fatalf("events = %v, want two", events)
+			}
+		})
+	}
+}

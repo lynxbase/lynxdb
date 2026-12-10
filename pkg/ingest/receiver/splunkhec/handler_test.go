@@ -248,3 +248,98 @@ func TestHandler_Event_TimeNotANumber_Skipped(t *testing.T) {
 		}
 	}
 }
+
+// HEC senders such as Docker's Splunk logging driver write a batch as JSON
+// objects one after another, with nothing or only spaces between them.
+func TestHandler_Event_ConcatenatedObjects_AllStored(t *testing.T) {
+	bodies := map[string]string{
+		"nothing":  `{"event":"a"}{"event":"b"}{"event":"c"}`,
+		"spaces":   `{"event":"a"} {"event":"b"}   {"event":"c"}`,
+		"newlines": "{\"event\":\"a\"}\n{\"event\":\"b\"}\n\n{\"event\":\"c\"}\n",
+		"mixed":    "{\"event\":\"a\"}{\"event\":\"b\"}\n{\"event\":\"c\"}",
+	}
+	for name, body := range bodies {
+		t.Run(name, func(t *testing.T) {
+			var stored []*event.Event
+			h := NewHandler(Config{Auth: AuthConfig{Check: acceptAll}}, func(_ context.Context, events []*event.Event) error {
+				stored = append(stored, events...)
+				return nil
+			})
+			rr := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, "/services/collector/event", strings.NewReader(body))
+			req.Header.Set("Authorization", "Splunk token")
+
+			h.HandleEvent(rr, req)
+
+			if rr.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200", rr.Code)
+			}
+			var resp map[string]interface{}
+			if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+				t.Fatal(err)
+			}
+			if n, ok := resp["skipped_lines"]; ok {
+				t.Fatalf("skipped_lines = %v, want none", n)
+			}
+			if len(stored) != 3 {
+				t.Fatalf("stored %d events, want 3", len(stored))
+			}
+		})
+	}
+}
+
+// Text that is not JSON is counted, and reading resumes on the next line.
+func TestHandler_Event_InvalidText_SkippedAndCounted(t *testing.T) {
+	for name, tc := range map[string]struct {
+		body    string
+		stored  int
+		skipped float64
+	}{
+		"bad line between good ones": {"{\"event\":\"a\"}\nnot json\n{\"event\":\"b\"}\n", 2, 1},
+		"truncated last object":      {`{"event":"a"}{"event":"b"`, 1, 1},
+		"not an object":              {`{"event":"a"}[1,2]{"event":"b"}`, 2, 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			stored := 0
+			h := NewHandler(Config{Auth: AuthConfig{Check: acceptAll}}, func(_ context.Context, events []*event.Event) error {
+				stored += len(events)
+				return nil
+			})
+			rr := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, "/services/collector/event", strings.NewReader(tc.body))
+			req.Header.Set("Authorization", "Splunk token")
+
+			h.HandleEvent(rr, req)
+
+			var resp map[string]interface{}
+			if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+				t.Fatal(err)
+			}
+			if stored != tc.stored || resp["skipped_lines"] != tc.skipped {
+				t.Errorf("stored %d, skipped_lines = %v; want %d and %v", stored, resp["skipped_lines"], tc.stored, tc.skipped)
+			}
+		})
+	}
+}
+
+func TestHandler_Event_ObjectOverMaxLineBytes_Fails(t *testing.T) {
+	var failed error
+	h := NewHandler(Config{
+		Auth:         AuthConfig{Check: acceptAll},
+		MaxLineBytes: 100,
+		RespondIngestError: func(w http.ResponseWriter, err error) {
+			failed = err
+			w.WriteHeader(http.StatusRequestEntityTooLarge)
+		},
+	}, func(context.Context, []*event.Event) error { return nil })
+	rr := httptest.NewRecorder()
+	body := `{"event":"ok"}{"event":"` + strings.Repeat("x", 1<<20) + `"}`
+	req := httptest.NewRequest(http.MethodPost, "/services/collector/event", strings.NewReader(body))
+	req.Header.Set("Authorization", "Splunk token")
+
+	h.HandleEvent(rr, req)
+
+	if rr.Code != http.StatusRequestEntityTooLarge || failed == nil {
+		t.Fatalf("status = %d, err = %v; want 413 and an error", rr.Code, failed)
+	}
+}

@@ -256,3 +256,17 @@ func TestRoutes_PrefixedDuplicatesAreGone(t *testing.T) {
 		}
 	}
 }
+
+// Docker's Splunk logging driver checks the connection with an OPTIONS
+// request that carries no token.
+func TestAuth_SplunkHECOptionsNeedsNoKey(t *testing.T) {
+	srv, _, _, cleanup := startAuthServerWithConfig(t, Config{Ingest: config.DefaultConfig().Ingest})
+	defer cleanup()
+
+	for _, path := range []string{"/services/collector", "/services/collector/event", "/services/collector/event/1.0"} {
+		status, _, body := send(t, http.MethodOptions, "http://"+srv.Addr()+path, "", "")
+		if status != http.StatusOK {
+			t.Errorf("OPTIONS %s: status = %d, want 200, body %s", path, status, body)
+		}
+	}
+}
