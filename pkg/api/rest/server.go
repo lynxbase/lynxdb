@@ -290,6 +290,10 @@ func newServer(cfg Config, db *database.DB) (*Server, error) {
 	mux.HandleFunc("POST /api/v1/ingest/raw", s.handleIngestRaw)
 	mux.HandleFunc("POST /services/collector/event", s.handleSplunkHECEvent)
 	mux.HandleFunc("POST /services/collector", s.handleSplunkHECEvent)
+	mux.HandleFunc("POST /services/collector/event/1.0", s.handleSplunkHECEvent)
+	mux.HandleFunc("OPTIONS /services/collector", s.handleSplunkHECOptions)
+	mux.HandleFunc("OPTIONS /services/collector/event", s.handleSplunkHECOptions)
+	mux.HandleFunc("OPTIONS /services/collector/event/1.0", s.handleSplunkHECOptions)
 	mux.HandleFunc("POST /services/collector/raw", s.handleSplunkHECRaw)
 	mux.HandleFunc("POST /services/collector/ack", s.handleSplunkHECAck)
 	mux.HandleFunc("GET /services/collector/health", s.handleSplunkHECHealth)
@@ -598,6 +602,17 @@ func (s *Server) handleSplunkHECEvent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.splunkHECHandler().HandleEvent(w, r)
+}
+
+// handleSplunkHECOptions answers the connection check that Docker's Splunk
+// logging driver sends without a token before it posts events.
+func (s *Server) handleSplunkHECOptions(w http.ResponseWriter, r *http.Request) {
+	if !s.currentIngestConfig().SplunkHEC.Enabled {
+		respondJSON(w, http.StatusNotFound, map[string]interface{}{"text": "HEC is disabled", "code": 4})
+		return
+	}
+	w.Header().Set("Allow", "POST, OPTIONS")
+	w.WriteHeader(http.StatusOK)
 }
 
 func (s *Server) handleSplunkHECRaw(w http.ResponseWriter, r *http.Request) {
