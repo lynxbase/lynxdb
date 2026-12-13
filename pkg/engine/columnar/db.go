@@ -43,12 +43,16 @@ type DB struct {
 	mu       sync.RWMutex
 	stores   map[string]*colstore.Store
 	settings map[string]Settings
+	creating map[string]chan struct{}
 	closed   bool
 }
 
 // Open opens the database in cfg.Dir with the indexes it holds.
 func Open(cfg Config) (*DB, error) {
-	db := &DB{cfg: cfg, stores: map[string]*colstore.Store{}, settings: map[string]Settings{}}
+	db := &DB{
+		cfg: cfg, stores: map[string]*colstore.Store{}, settings: map[string]Settings{},
+		creating: map[string]chan struct{}{},
+	}
 	if cfg.Dir == "" {
 		dir, err := os.MkdirTemp("", "lynxdb-")
 		if err != nil {
@@ -84,9 +88,11 @@ func Open(cfg Config) (*DB, error) {
 		if !validIndex(name) {
 			continue
 		}
-		if _, err := db.open(name); err != nil {
+		s, settings, err := db.open(name)
+		if err != nil {
 			return nil, errors.Join(err, db.Close())
 		}
+		db.stores[name], db.settings[name] = s, settings
 	}
 
 	return db, nil
@@ -107,34 +113,95 @@ func validIndex(name string) bool {
 	return true
 }
 
-// open opens the store of an index with the settings its directory holds;
-// a directory without them is not an index. The caller holds the lock for
-// writing or is the only user of the database.
-func (db *DB) open(index string) (*colstore.Store, error) {
+// open opens the store with the settings its directory holds.
+func (db *DB) open(index string) (*colstore.Store, Settings, error) {
 	dir := filepath.Join(db.cfg.Dir, index)
 	settings, err := readSettings(dir)
 	if err != nil {
-		return nil, fmt.Errorf("columnar: index %s: %w", index, err)
+		return nil, Settings{}, fmt.Errorf("columnar: index %s: %w", index, err)
 	}
 	s, err := colstore.OpenStore(dir, settings.options(db.cfg.Store))
 	if err != nil {
-		return nil, fmt.Errorf("columnar: index %s: %w", index, err)
+		return nil, Settings{}, fmt.Errorf("columnar: index %s: %w", index, err)
 	}
-	db.stores[index], db.settings[index] = s, settings
+
+	return s, settings, nil
+}
+
+// create opens a new store after its settings and any initial load are
+// in place. The caller publishes it once the first write has finished.
+func (db *DB) create(index string, settings Settings, load func(string) (bool, error)) (*colstore.Store, Settings, error) {
+	created, err := makeIndexDir(db.cfg.Dir, index, settings, load)
+	if err != nil {
+		err = fmt.Errorf("columnar: index %s: %w", index, err)
+	}
+	if !created {
+		return nil, Settings{}, err
+	}
+	var s *colstore.Store
+	if err == nil {
+		s, settings, err = db.open(index)
+	}
+	if err != nil && load == nil {
+		// Only an empty directory can be discarded after the rename.
+		err = errors.Join(err, os.RemoveAll(filepath.Join(db.cfg.Dir, index)))
+	}
+
+	return s, settings, err
+}
+
+// lockCreate takes the write lock once any first write to this name has
+// finished. Readers see no index until that write publishes it.
+func (db *DB) lockCreate(ctx context.Context, index string) error {
+	if !validIndex(index) {
+		return fmt.Errorf("%w: %q", ErrIndexName, index)
+	}
+	for {
+		db.mu.Lock()
+		if db.closed {
+			db.mu.Unlock()
+			return ErrClosed
+		}
+		ready := db.creating[index]
+		if ready == nil {
+			return nil
+		}
+		db.mu.Unlock()
+		select {
+		case <-ready:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+// forWrite returns an existing store or reserves the name for its first
+// write. In the latter case the caller must call finishCreate, even when
+// the write keeps no rows. Other indexes remain available during a load.
+func (db *DB) forWrite(ctx context.Context, index string) (*colstore.Store, error) {
+	if s, err := db.store(index); s != nil || err != nil {
+		return s, err
+	}
+	if err := db.lockCreate(ctx, index); err != nil {
+		return nil, err
+	}
+	defer db.mu.Unlock()
+	s := db.stores[index]
+	if s == nil {
+		db.creating[index] = make(chan struct{})
+	}
 
 	return s, nil
 }
 
-// create makes an index with the settings of want, those that want leaves
-// unset taken from the store options, and opens it: its directory comes
-// into being with the settings in it, made durable, or not at all. The
-// caller holds the lock for writing.
-func (db *DB) create(index string, want Settings) (*colstore.Store, error) {
-	if err := makeIndexDir(db.cfg.Dir, index, want.fill(storeSettings(db.cfg.Store))); err != nil {
-		return nil, fmt.Errorf("columnar: index %s: %w", index, err)
+func (db *DB) finishCreate(index string, s *colstore.Store, settings Settings) {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	if s != nil {
+		db.stores[index], db.settings[index] = s, settings
 	}
-
-	return db.open(index)
+	close(db.creating[index])
+	delete(db.creating, index)
 }
 
 // Create creates an index with the settings of want, those that want
@@ -147,14 +214,10 @@ func (db *DB) Create(index string, want Settings) (Settings, bool, error) {
 	if err := want.Validate(); err != nil {
 		return Settings{}, false, err
 	}
-	if !validIndex(index) {
-		return Settings{}, false, fmt.Errorf("%w: %q", ErrIndexName, index)
+	if err := db.lockCreate(context.Background(), index); err != nil {
+		return Settings{}, false, err
 	}
-	db.mu.Lock()
 	defer db.mu.Unlock()
-	if db.closed {
-		return Settings{}, false, ErrClosed
-	}
 	if db.stores[index] != nil {
 		has := db.settings[index]
 		if c := want.conflict(has); c != "" {
@@ -163,62 +226,86 @@ func (db *DB) Create(index string, want Settings) (Settings, bool, error) {
 
 		return has, false, nil
 	}
-	if _, err := db.create(index, want); err != nil {
+	s, settings, err := db.create(index, want.fill(storeSettings(db.cfg.Store)), nil)
+	if err != nil {
 		return Settings{}, false, err
 	}
+	db.stores[index], db.settings[index] = s, settings
 
-	return db.settings[index], true, nil
+	return settings, true, nil
 }
 
-// store returns the store of an index, which it creates when create is set
-// and there is none.
-func (db *DB) store(index string, create bool) (*colstore.Store, error) {
+// store returns the store of an index, or nil if it does not exist.
+func (db *DB) store(index string) (*colstore.Store, error) {
 	db.mu.RLock()
-	s, closed := db.stores[index], db.closed
-	db.mu.RUnlock()
-	switch {
-	case closed:
-		return nil, ErrClosed
-	case s != nil || !create:
-		return s, nil
-	case !validIndex(index):
-		return nil, fmt.Errorf("%w: %q", ErrIndexName, index)
-	}
-	db.mu.Lock()
-	defer db.mu.Unlock()
+	defer db.mu.RUnlock()
 	if db.closed {
 		return nil, ErrClosed
 	}
-	if s := db.stores[index]; s != nil {
-		return s, nil
-	}
 
-	return db.create(index, Settings{})
+	return db.stores[index], nil
 }
 
-// AppendRows adds the events of lines, one per line, to an index, which it
-// creates when there is none, and returns what became of the lines; in says
-// which lines are kept. An event that carries no time gets the time of the
-// call. The events are durable after Sync or the flush interval of the store.
+// AppendRows adds the events of lines, one per line, creating an index
+// with the first event kept. An event that carries no time gets the time
+// of the call. The events are durable after Sync or the flush interval of
+// the store.
 func (db *DB) AppendRows(index string, lines []byte, in colstore.Intake) (colstore.Appended, error) {
-	s, err := db.store(index, true)
+	s, err := db.forWrite(context.Background(), index)
 	if err != nil {
 		return colstore.Appended{}, err
 	}
+	at := time.Now().UnixNano()
+	if s != nil {
+		return s.AppendRows(lines, at, in)
+	}
 
-	return s.AppendRows(lines, time.Now().UnixNano(), in)
+	settings := storeSettings(db.cfg.Store)
+	defer func() { db.finishCreate(index, s, settings) }()
+	opts := settings.options(db.cfg.Store)
+	rest, skipped := opts.FirstRow(lines, at, in)
+	if len(rest) == 0 {
+		return skipped, nil
+	}
+	s, settings, err = db.create(index, settings, nil)
+	if err != nil {
+		return colstore.Appended{}, err
+	}
+	done, err := s.AppendRows(rest, at, in)
+	done.Rejected += skipped.Rejected
+	done.Expired += skipped.Expired
+
+	return done, err
 }
 
-// Load writes the rows that fill puts to an index, which it creates when
-// there is none, and makes them visible together once fill returns; see
-// colstore.Store.Load.
+// Load makes the rows of fill visible together, creating a missing index
+// only if the load commits rows. See colstore.Store.Load.
 func (db *DB) Load(ctx context.Context, index string, since int64, cores int, fill func(*colstore.Loader) error) error {
-	s, err := db.store(index, true)
+	s, err := db.forWrite(ctx, index)
 	if err != nil {
 		return err
 	}
+	if s != nil {
+		return s.Load(ctx, since, cores, fill)
+	}
 
-	return s.Load(ctx, since, cores, fill)
+	settings := storeSettings(db.cfg.Store)
+	defer func() { db.finishCreate(index, s, settings) }()
+	opts := settings.options(db.cfg.Store)
+	s, settings, err = db.create(index, settings, func(dir string) (bool, error) {
+		staged, err := colstore.OpenStore(dir, opts)
+		if err != nil {
+			return false, err
+		}
+		err = staged.Load(ctx, since, cores, fill)
+		snap := staged.Table().Snapshot()
+		kept := len(snap.Parts()) != 0
+		snap.Release()
+
+		return kept, errors.Join(err, staged.Close())
+	})
+
+	return err
 }
 
 // Dir returns the directory that holds the indexes.
@@ -236,7 +323,7 @@ func (db *DB) Sync() error {
 
 // SyncIndex makes the events appended to index so far durable.
 func (db *DB) SyncIndex(index string) error {
-	s, err := db.store(index, false)
+	s, err := db.store(index)
 	if err != nil || s == nil {
 		return err
 	}
@@ -258,7 +345,7 @@ func (db *DB) all() []*colstore.Store {
 // Snapshot returns the events that an index holds now, for the caller to
 // release.
 func (db *DB) Snapshot(name string) (*colstore.Snapshot, bool) {
-	s, err := db.store(name, false)
+	s, err := db.store(name)
 	if err != nil || s == nil {
 		return nil, false
 	}
@@ -324,7 +411,7 @@ func (db *DB) querySources(ctx context.Context, plan *ir.Plan, defaultSource str
 			if _, seen := tables.parts[name]; seen {
 				continue
 			}
-			s, err := db.store(name, false)
+			s, err := db.store(name)
 			if err != nil || s == nil {
 				tables.parts[name] = nil
 				continue
@@ -471,7 +558,7 @@ type Compaction struct {
 // its partitions into one sorted run, and returns once that is done; it
 // reports false when there is no such index.
 func (db *DB) Compact(index string) (Compaction, bool, error) {
-	s, err := db.store(index, false)
+	s, err := db.store(index)
 	if err != nil || s == nil {
 		return Compaction{}, false, err
 	}
@@ -572,6 +659,13 @@ func (db *DB) Close() error {
 		return nil
 	}
 	db.closed = true
+	// No more names can be reserved. Let the first writes publish their
+	// stores before closing them or removing the temporary directory.
+	for _, ready := range db.creating {
+		db.mu.Unlock()
+		<-ready
+		db.mu.Lock()
+	}
 	var errs []error
 	for _, s := range db.stores {
 		errs = append(errs, s.Close())
