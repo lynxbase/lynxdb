@@ -131,7 +131,12 @@ func (db *DB) open(index string) (*colstore.Store, Settings, error) {
 // create opens a new store after its settings and any initial load are
 // in place. The caller publishes it once the first write has finished.
 func (db *DB) create(index string, settings Settings, load func(string) (bool, error)) (*colstore.Store, Settings, error) {
-	created, err := makeIndexDir(db.cfg.Dir, index, settings, load)
+	root, err := os.OpenRoot(db.cfg.Dir)
+	if err != nil {
+		return nil, Settings{}, fmt.Errorf("columnar: index %s: %w", index, err)
+	}
+	defer root.Close()
+	created, err := makeIndexDir(root, index, settings, load)
 	if err != nil {
 		err = fmt.Errorf("columnar: index %s: %w", index, err)
 	}
@@ -144,7 +149,7 @@ func (db *DB) create(index string, settings Settings, load func(string) (bool, e
 	}
 	if err != nil && load == nil {
 		// Only an empty directory can be discarded after the rename.
-		err = errors.Join(err, os.RemoveAll(filepath.Join(db.cfg.Dir, index)))
+		err = errors.Join(err, root.RemoveAll(index))
 	}
 
 	return s, settings, err
