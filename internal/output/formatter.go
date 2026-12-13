@@ -10,6 +10,7 @@ import (
 	"os"
 	"reflect"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -261,7 +262,7 @@ func (f *CSVFormatter) Format(w io.Writer, rows []map[string]interface{}) error 
 	record := make([]string, len(cols))
 	for _, row := range rows {
 		for i, col := range cols {
-			record[i] = formatValue(row[col])
+			record[i] = formatExactValue(row[col])
 		}
 		if err := cw.Write(record); err != nil {
 			return err
@@ -291,7 +292,7 @@ func (f *TSVFormatter) Format(w io.Writer, rows []map[string]interface{}) error 
 	vals := make([]string, len(cols))
 	for _, row := range rows {
 		for i, col := range cols {
-			vals[i] = formatValue(row[col])
+			vals[i] = formatExactValue(row[col])
 		}
 
 		if _, err := fmt.Fprintln(w, strings.Join(vals, "\t")); err != nil {
@@ -308,7 +309,7 @@ type RawFormatter struct{}
 func (f *RawFormatter) Format(w io.Writer, rows []map[string]interface{}) error {
 	for _, row := range rows {
 		if raw, ok := row["_raw"]; ok {
-			s := formatValue(raw)
+			s := formatExactValue(raw)
 			if s != "" {
 				fmt.Fprintln(w, s)
 			} else {
@@ -328,7 +329,7 @@ func (f *RawFormatter) Format(w io.Writer, rows []map[string]interface{}) error 
 func writeFieldValueLine(w io.Writer, row map[string]interface{}) {
 	parts := make([]string, 0, len(row))
 	for k, v := range row {
-		parts = append(parts, k+"="+formatValue(v))
+		parts = append(parts, k+"="+formatExactValue(v))
 	}
 	sort.Strings(parts)
 	fmt.Fprintln(w, strings.Join(parts, "\t"))
@@ -408,6 +409,18 @@ func collectColumns(rows []map[string]interface{}) []string {
 	sort.Strings(user)
 
 	return append(builtins, user...)
+}
+
+// formatExactValue formats a value for the machine formats (CSV, TSV, raw).
+// A float prints every digit it holds, in the shortest form that reads back as
+// the same value, instead of the four significant digits that formatValue
+// uses for table output.
+func formatExactValue(v interface{}) string {
+	if val, ok := v.(float64); ok && !math.IsNaN(val) && !math.IsInf(val, 0) {
+		return strconv.FormatFloat(val, 'f', -1, 64)
+	}
+
+	return formatValue(v)
 }
 
 func formatValue(v interface{}) string {

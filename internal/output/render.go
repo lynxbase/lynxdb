@@ -125,7 +125,7 @@ func renderDelimited(w io.Writer, cols []string, rows [][]any, sep string) error
 			vals := make([]string, len(cols))
 			for i := range cols {
 				if i < len(row) {
-					vals[i] = formatValue(row[i])
+					vals[i] = formatExactValue(row[i])
 				}
 			}
 			if err := cw.Write(vals); err != nil {
@@ -144,7 +144,7 @@ func renderDelimited(w io.Writer, cols []string, rows [][]any, sep string) error
 		vals := make([]string, len(cols))
 		for i := range cols {
 			if i < len(row) {
-				vals[i] = formatValue(row[i])
+				vals[i] = formatExactValue(row[i])
 			}
 		}
 		if _, err := fmt.Fprintln(w, strings.Join(vals, sep)); err != nil {
@@ -159,7 +159,7 @@ func renderRaw(w io.Writer, rows [][]any) error {
 	for _, row := range rows {
 		vals := make([]string, len(row))
 		for i := range row {
-			vals[i] = formatValue(row[i])
+			vals[i] = formatExactValue(row[i])
 		}
 		if _, err := fmt.Fprintln(w, strings.Join(vals, "\t")); err != nil {
 			return err

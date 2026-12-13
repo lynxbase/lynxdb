@@ -420,3 +420,24 @@ func TestDetectFormat_Raw(t *testing.T) {
 		t.Errorf("expected *RawFormatter, got %T", f)
 	}
 }
+
+// CSV is read by scripts, so it must print every digit of a float.
+func TestCSVFormatter_KeepsFloatDigits(t *testing.T) {
+	rows := []map[string]interface{}{{"avg_latency": 1.4671858486291203}}
+
+	var buf bytes.Buffer
+	if err := (&CSVFormatter{}).Format(&buf, rows); err != nil {
+		t.Fatalf("Format: %v", err)
+	}
+
+	records, err := csv.NewReader(strings.NewReader(buf.String())).ReadAll()
+	if err != nil {
+		t.Fatalf("parse CSV: %v", err)
+	}
+	if len(records) != 2 {
+		t.Fatalf("got %d records, want 2: %q", len(records), buf.String())
+	}
+	if got, want := records[1][0], "1.4671858486291203"; got != want {
+		t.Errorf("avg_latency in CSV = %q, want %q", got, want)
+	}
+}
