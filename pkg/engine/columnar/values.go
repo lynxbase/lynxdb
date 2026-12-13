@@ -126,12 +126,17 @@ func premapped(n ir.Node) ir.Node {
 		return first
 	}
 	// The executor groups by the columns as stored, whatever type the
-	// computed ones have.
+	// computed ones have. A time or a duration is stored as its nanoseconds
+	// and keeps its type, so that the group's values come out as times.
 	stored := *agg
 	stored.Groups = slices.Clone(agg.Groups)
 	for i, g := range stored.Groups {
 		if slices.Contains(mapped, g.Name) {
-			stored.Groups[i].Expr = &ir.FieldRef{Name: g.Name, T: ir.Any}
+			t := ir.Type{Kind: ir.KindAny}
+			if k := g.Expr.Type().Kind; k == ir.KindTimestamp || k == ir.KindDuration {
+				t = g.Expr.Type()
+			}
+			stored.Groups[i].Expr = &ir.FieldRef{Name: g.Name, T: t}
 		}
 	}
 	if two, ok := inTwo(&stored, input, nil, between); ok {

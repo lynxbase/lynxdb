@@ -3,6 +3,7 @@ package regression
 import (
 	"fmt"
 	"testing"
+	"time"
 )
 
 // SSH Dataset: OpenSSH_2k.log (1999 non-blank lines → 2000 events)
@@ -277,6 +278,39 @@ func TestRegression_SSH(t *testing.T) {
 		t.Run("Span1m_Top5", func(t *testing.T) {
 			rows := mustQuery(t, eng, `source=main | bin _time span=1m as minute_bucket | stats count() as count by minute_bucket | sort - count | head 5`)
 			requireRowCount(t, rows, 5)
+		})
+		t.Run("Span5m_GroupByBucketKeepsTime", func(t *testing.T) {
+			rows := mustQuery(t, eng, `source=main | bin _time span=5m | stats count() as count by _time`)
+			if len(rows) == 0 {
+				t.Fatal("expected time buckets, got none")
+			}
+			for _, row := range rows {
+				if _, ok := row["_time"].(time.Time); !ok {
+					t.Fatalf("expected _time to be a time, got %T %v", row["_time"], row["_time"])
+				}
+			}
+		})
+		t.Run("ComputedTime_GroupByKeepsTime", func(t *testing.T) {
+			rows := mustQuery(t, eng, `source=main | bin _time span=5m | eval _time = _time + 1h | stats count() as count by _time`)
+			if len(rows) == 0 {
+				t.Fatal("expected computed time groups, got none")
+			}
+			for _, row := range rows {
+				if _, ok := row["_time"].(time.Time); !ok {
+					t.Fatalf("expected _time to be a time, got %T %v", row["_time"], row["_time"])
+				}
+			}
+		})
+		t.Run("Duration_GroupByKeepsDuration", func(t *testing.T) {
+			rows := mustQuery(t, eng, `source=main | eval _time = _time - _time + 5m | stats count() as count by _time`)
+			if len(rows) == 0 {
+				t.Fatal("expected duration groups, got none")
+			}
+			for _, row := range rows {
+				if d, ok := row["_time"].(time.Duration); !ok || d != 5*time.Minute {
+					t.Fatalf("expected _time to be the duration 5m, got %T %v", row["_time"], row["_time"])
+				}
+			}
 		})
 	})
 
