@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -28,6 +29,66 @@ func indexRows(t *testing.T, srv *Server, index string) uint64 {
 	st, _ := srv.DB().Index(index)
 
 	return st.Rows
+}
+
+func TestIngestCreatesOnlyIndexesThatKeepEvents(t *testing.T) {
+	cfg := Config{DataDir: t.TempDir(), Retention: 24 * time.Hour, Ingest: config.DefaultConfig().Ingest}
+	cfg.Ingest.OTLP.HTTPListen = "127.0.0.1:0"
+	srv, cleanup := startTestServerWithConfig(t, cfg)
+	defer cleanup()
+	base := "http://" + srv.Addr()
+	const old = `{"_time":"2000-01-01T00:00:00Z"}`
+	for _, tc := range []struct {
+		url, body string
+		status    int
+	}{
+		{base + "/api/v1/ingest", "not json {", http.StatusBadRequest},
+		{base + "/api/v1/ingest?index=blank", " \n\t", http.StatusOK},
+		{base + "/api/v1/ingest?index=expired", old, http.StatusOK},
+		{base + "/api/v1/ingest/raw?index=raw", old, http.StatusOK},
+		{base + "/doc/_doc", old, http.StatusCreated},
+		{base + "/_bulk", `{"index":{"_index":"bulk"}}` + "\n" + old + "\n", http.StatusOK},
+		{base + "/services/collector/event", `{"index":"hec","event":"old","time":946684800}`, http.StatusOK},
+		{"http://" + srv.OTLPHTTPAddr() + "/v1/logs", `{"resourceLogs":[{"scopeLogs":[{"logRecords":[{"timeUnixNano":"946684800000000000","body":{"stringValue":"old"}}]}]}]}`, http.StatusOK},
+	} {
+		req, err := http.NewRequest(http.MethodPost, tc.url, strings.NewReader(tc.body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		if tc.url == base+"/api/v1/ingest" {
+			req.Header.Set("X-Index", "typo")
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != tc.status {
+			t.Fatalf("POST %s: %d %s", tc.url, resp.StatusCode, out)
+		}
+	}
+	if got := srv.DB().Expired(); got != 6 {
+		t.Errorf("expired events: got %d, want one from each of the six routes", got)
+	}
+	_, list := call(t, http.MethodGet, base+"/api/v1/indexes", "")
+	if indexes := list["data"].(map[string]any)["indexes"].([]any); len(indexes) != 0 {
+		t.Errorf("indexes without events: %v", indexes)
+	}
+	if entries, err := os.ReadDir(indexDir(cfg.DataDir)); err != nil || len(entries) != 0 {
+		t.Errorf("index directory: %v, %v", entries, err)
+	}
+
+	body := "bad\n" + old + "\n{}"
+	status, reply := call(t, http.MethodPost, base+"/api/v1/ingest?index=typo", body)
+	data, _ := reply["data"].(map[string]any)
+	if status != http.StatusOK || data["accepted"] != 1.0 || data["failed"] != 1.0 || data["expired"] != 1.0 {
+		t.Fatalf("mixed ingest: %d %v", status, reply)
+	}
+	if rows := indexRows(t, srv, "typo"); rows != 1 {
+		t.Fatalf("stored %d rows, want 1", rows)
+	}
 }
 
 func TestIngestRefusesOrTellsOfABodyThatDoesNotDecode(t *testing.T) {

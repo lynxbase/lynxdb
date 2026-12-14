@@ -56,6 +56,9 @@ func TestLoadParquetFromABody(t *testing.T) {
 	if done.Rows != 0 || done.Expired != 3 || db.Expired() != 3 {
 		t.Fatalf("loaded %+v, expired %d", done, db.Expired())
 	}
+	if names := db.Names(); len(names) != 0 {
+		t.Fatalf("expired rows created indexes %v", names)
+	}
 	entries, _ := os.ReadDir(filepath.Join(db.core.Dir(), spoolDir))
 	if len(entries) != 0 {
 		t.Fatalf("the body stayed: %v", entries)
@@ -74,8 +77,8 @@ func TestDamagedParquetStoresNothing(t *testing.T) {
 	if !errors.Is(err, ErrBody) || !errors.Is(err, broken) {
 		t.Fatalf("a body cut short: %v", err)
 	}
-	if st, ok := db.Index("pq"); ok && st.Rows != 0 {
-		t.Fatalf("%d rows of failed loads are stored", st.Rows)
+	if _, ok := db.Index("pq"); ok {
+		t.Fatal("failed loads created an index")
 	}
 }
 
