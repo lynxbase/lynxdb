@@ -634,7 +634,7 @@ func TestESBulk_PartialFailure(t *testing.T) {
 not-json
 {"index":{"_index":"logs"}}
 {"message":"ok2"}
-{"index":{"_index":"logs"}}
+{"index":{"_index":"rejected"}}
 also-not-json
 {"index":{"_index":"logs"}}
 {"message":"ok3"}
@@ -654,6 +654,9 @@ also-not-json
 		if item.Index == nil || item.Index.Status != wantStatus[i] {
 			t.Fatalf("item %d = %+v, want status %d", i, item.Index, wantStatus[i])
 		}
+	}
+	if _, ok := srv.DB().Index("rejected"); ok {
+		t.Fatal("bulk created an index for a rejected item")
 	}
 	if n := queryEventCount(t, srv.Addr(), `{"q":"source=logs"}`); n != 3 {
 		t.Fatalf("logs events: got %d, want 3", n)

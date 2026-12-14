@@ -6,7 +6,7 @@ import "time"
 // before t and returns the number of events removed; an index that does not
 // exist or is not partitioned by time keeps everything.
 func (db *DB) DropIndexBefore(index string, t time.Time) (uint64, error) {
-	s, err := db.store(index, false)
+	s, err := db.store(index)
 	if err != nil || s == nil {
 		return 0, err
 	}
