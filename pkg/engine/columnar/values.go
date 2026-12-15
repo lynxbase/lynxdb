@@ -118,28 +118,24 @@ func premapped(n ir.Node) ir.Node {
 			}
 		}
 	}
+	// The executor groups by the columns as stored, whatever type the
+	// computed ones have, so the first aggregate reads them untyped. The
+	// second aggregate keeps the type of each computed group.
 	between := func(first ir.Node) ir.Node {
+		if fa, ok := first.(*ir.Aggregate); ok {
+			for i, g := range fa.Groups {
+				if slices.Contains(mapped, g.Name) {
+					fa.Groups[i].Expr = &ir.FieldRef{Name: g.Name, T: ir.Any}
+				}
+			}
+		}
 		for i := len(chain) - 1; i >= 0; i-- {
 			first = &ir.Compute{Input: first, Assigns: chain[i].Assigns}
 		}
 
 		return first
 	}
-	// The executor groups by the columns as stored, whatever type the
-	// computed ones have. A time or a duration is stored as its nanoseconds
-	// and keeps its type, so that the group's values come out as times.
-	stored := *agg
-	stored.Groups = slices.Clone(agg.Groups)
-	for i, g := range stored.Groups {
-		if slices.Contains(mapped, g.Name) {
-			t := ir.Type{Kind: ir.KindAny}
-			if k := g.Expr.Type().Kind; k == ir.KindTimestamp || k == ir.KindDuration {
-				t = g.Expr.Type()
-			}
-			stored.Groups[i].Expr = &ir.FieldRef{Name: g.Name, T: t}
-		}
-	}
-	if two, ok := inTwo(&stored, input, nil, between); ok {
+	if two, ok := inTwo(agg, input, nil, between); ok {
 		return two
 	}
 
