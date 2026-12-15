@@ -3,6 +3,7 @@ package output
 import (
 	"bytes"
 	"encoding/csv"
+	"encoding/json"
 	"strings"
 	"testing"
 )
@@ -418,5 +419,76 @@ func TestDetectFormat_Raw(t *testing.T) {
 	f := detectFormat(FormatRaw, nil)
 	if _, ok := f.(*RawFormatter); !ok {
 		t.Errorf("expected *RawFormatter, got %T", f)
+	}
+}
+
+// CSV is read by scripts, so it must print every digit of a float.
+func TestCSVFormatter_KeepsFloatDigits(t *testing.T) {
+	rows := []map[string]interface{}{{"avg_latency": 1.4671858486291203}}
+
+	var buf bytes.Buffer
+	if err := (&CSVFormatter{}).Format(&buf, rows); err != nil {
+		t.Fatalf("Format: %v", err)
+	}
+
+	records, err := csv.NewReader(strings.NewReader(buf.String())).ReadAll()
+	if err != nil {
+		t.Fatalf("parse CSV: %v", err)
+	}
+	if len(records) != 2 {
+		t.Fatalf("got %d records, want 2: %q", len(records), buf.String())
+	}
+	if got, want := records[1][0], "1.4671858486291203"; got != want {
+		t.Errorf("avg_latency in CSV = %q, want %q", got, want)
+	}
+}
+
+// TestMachineFormats_PrintNumberText pins the exact text CSV, TSV and raw print
+// for a number. The output text is compared, not a parsed value, so a digit lost
+// in formatting cannot hide behind a float that parses back to the same number.
+func TestMachineFormats_PrintNumberText(t *testing.T) {
+	cases := []struct {
+		name  string
+		value interface{}
+		want  string
+	}{
+		{"integer 2^60 from server", json.Number("1152921504606846976"), "1152921504606846976"},
+		{"integer beyond float64 from server", json.Number("9007199254740993"), "9007199254740993"},
+		{"avg from server", json.Number("1.4671858486291203"), "1.4671858486291203"},
+		{"max from server", json.Number("2.999976229474902"), "2.999976229474902"},
+		{"fraction from server", json.Number("123456.789012"), "123456.789012"},
+		{"avg float64", 1.4671858486291203, "1.4671858486291203"},
+		{"max float64", 2.999976229474902, "2.999976229474902"},
+		{"fraction float64", 123456.789012, "123456.789012"},
+		{"integer 2^60 local", int64(1152921504606846976), "1152921504606846976"},
+	}
+	formats := []struct {
+		name   string
+		f      Formatter
+		header string
+		row    func(v string) string
+	}{
+		{"csv", &CSVFormatter{}, "v\n", func(v string) string { return v + "\n" }},
+		{"tsv", &TSVFormatter{}, "v\n", func(v string) string { return v + "\n" }},
+		{"raw", &RawFormatter{}, "", func(v string) string { return v + "\n" }},
+	}
+	for _, format := range formats {
+		for _, c := range cases {
+			t.Run(format.name+"/"+c.name, func(t *testing.T) {
+				key := "v"
+				if format.name == "raw" {
+					key = "_raw"
+				}
+				rows := []map[string]interface{}{{key: c.value}}
+
+				var buf bytes.Buffer
+				if err := format.f.Format(&buf, rows); err != nil {
+					t.Fatalf("Format: %v", err)
+				}
+				if want := format.header + format.row(c.want); buf.String() != want {
+					t.Errorf("output = %q, want %q", buf.String(), want)
+				}
+			})
+		}
 	}
 }
