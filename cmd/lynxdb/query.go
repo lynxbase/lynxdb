@@ -583,7 +583,8 @@ func runQueryServer(query string, tr timeRange, timeout, outputFile string, fail
 func doQueryPlain(ctx context.Context, query, since, earliest, latest, outputFile string, failEmpty, analyze bool) error {
 	start := time.Now()
 
-	c := queryClient()
+	// Decoding integer fields as float64 would lose digits before formatting.
+	c := newAPIClient(client.WithUseNumber())
 	result, err := c.Query(ctx, client.QueryRequest{
 		Q:    query,
 		From: earliest,
@@ -688,20 +689,6 @@ func checkParquetStdout(outputFile string) error {
 func printStringFields(f output.Formatter) {
 	if pf, ok := f.(*output.ParquetFormatter); ok && len(pf.StringFields) > 0 {
 		printWarning("fields written as strings: %s", strings.Join(pf.StringFields, ", "))
-	}
-}
-
-// queryClient returns the client that runs a server query. The machine formats
-// decode numbers as json.Number, so they print the digits the server sent: a
-// float64 does not hold every int64, and the shortest float text can differ
-// from an integer's digits. Parquet also needs it, to tell an integer from a
-// float. Table output keeps float64, which it rounds for reading.
-func queryClient() *client.Client {
-	switch output.Format(globalFormat) {
-	case output.FormatParquet, output.FormatCSV, output.FormatTSV, output.FormatRaw:
-		return newAPIClient(client.WithUseNumber())
-	default:
-		return apiClient()
 	}
 }
 

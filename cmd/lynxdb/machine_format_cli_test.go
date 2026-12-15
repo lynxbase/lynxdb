@@ -4,14 +4,12 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 )
 
-// TestQueryServerMachineFormatsKeepDigits pins the exact stdout of a server
-// query written as CSV, TSV and raw. The server decodes to json.Number for
-// these formats, so 2^60 and 2^53+1 keep every digit and the fractions print
-// as the server sent them. Events and an aggregate job are both covered.
+// The CLI must preserve 2^60 and 2^53+1 in both events and aggregate jobs.
 func TestQueryServerMachineFormatsKeepDigits(t *testing.T) {
 	const aggregate = `{"type":"aggregate","columns":["host","id","avg"],"rows":[` +
 		`["web-01",1152921504606846976,1.4671858486291203],` +
@@ -33,12 +31,18 @@ func TestQueryServerMachineFormatsKeepDigits(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
+	const eventsJSON = `{"id":1152921504606846976,"latency":1.4671858486291203,"n":9007199254740993}
+{"id":2,"latency":2.999976229474902,"n":123456.789012}
+`
 	cases := []struct {
 		name  string
 		query string
 		fmt   string
 		want  string
 	}{
+		{"events json", "source=main", "json", eventsJSON},
+		{"events ndjson", "source=main", "ndjson", eventsJSON},
+		{"events auto", "source=main", "auto", eventsJSON},
 		{"events csv", "source=main", "csv",
 			"id,latency,n\n" +
 				"1152921504606846976,1.4671858486291203,9007199254740993\n" +
@@ -69,6 +73,21 @@ func TestQueryServerMachineFormatsKeepDigits(t *testing.T) {
 			}
 			if stdout != c.want {
 				t.Errorf("stdout = %q, want %q", stdout, c.want)
+			}
+		})
+	}
+	for _, format := range []string{"table", "markdown"} {
+		t.Run("aggregate "+format, func(t *testing.T) {
+			out, _, err := runCmd(t, "--server", srv.URL, "--quiet", "query", "--format", format,
+				"source=main | stats avg(latency) as avg by host, id")
+			if err != nil {
+				t.Fatal(err)
+			}
+			cells := strings.Fields(out)
+			for _, want := range []string{"9,007,199,254,740,993", "1.467", "1,152,921,504,606,846,976"} {
+				if !slices.Contains(cells, want) {
+					t.Errorf("missing %q in %s", want, out)
+				}
 			}
 		})
 	}
