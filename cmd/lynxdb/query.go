@@ -691,15 +691,18 @@ func printStringFields(f output.Formatter) {
 	}
 }
 
-// queryClient returns the client that runs a server query. For Parquet it
-// decodes numbers as json.Number: a column needs to tell an integer from a
-// float, and a float64 does not hold every int64.
+// queryClient returns the client that runs a server query. The machine formats
+// decode numbers as json.Number, so they print the digits the server sent: a
+// float64 does not hold every int64, and the shortest float text can differ
+// from an integer's digits. Parquet also needs it, to tell an integer from a
+// float. Table output keeps float64, which it rounds for reading.
 func queryClient() *client.Client {
-	if output.Format(globalFormat) == output.FormatParquet {
+	switch output.Format(globalFormat) {
+	case output.FormatParquet, output.FormatCSV, output.FormatTSV, output.FormatRaw:
 		return newAPIClient(client.WithUseNumber())
+	default:
+		return apiClient()
 	}
-
-	return apiClient()
 }
 
 func printQueryInsightFooter(st *stats.QueryStats) {
