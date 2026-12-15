@@ -9,7 +9,7 @@ import (
 )
 
 func (db *DB) partitionStore(index string) (*colstore.Store, error) {
-	s, err := db.store(index, false)
+	s, err := db.store(index)
 	if s == nil && err == nil {
 		return nil, fmt.Errorf("%w: %s", ErrNoIndex, index)
 	}
