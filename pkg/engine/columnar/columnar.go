@@ -9,6 +9,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
+	"runtime/debug"
 	"slices"
 	"sort"
 	"strconv"
@@ -476,6 +478,14 @@ func (s *stream) Init(ctx context.Context) error {
 	go func() {
 		defer close(s.done)
 		defer close(s.batches)
+		// A panic here would otherwise end the process; it fails this scan.
+		defer func() {
+			if r := recover(); r != nil {
+				stack := debug.Stack()
+				slog.Error("columnar stream panicked", "panic", fmt.Sprint(r), "stack", string(stack))
+				s.err = fmt.Errorf("columnar stream failed: %v", r)
+			}
+		}()
 		s.err = exec.Each(ctx, s.snap, s.plan, exec.Options{Workers: s.r.opts.Workers, Budget: s.r.budget}, func(res *exec.Result) error {
 			batch := batchOf(res, s.schema)
 			for from := 0; from < batch.Len; from += size {
