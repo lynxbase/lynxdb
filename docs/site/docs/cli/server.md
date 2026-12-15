@@ -89,6 +89,8 @@ lynxdb server --otlp-http-listen :4318 --otlp-grpc-listen :4317
 
 The data directory holds `indexes/`, with one directory per index, each with the store that keeps that index's events. An index comes into being with its first events. Next to `indexes/` are `auth/` (API keys, with `--auth`), `tls/` (the self-signed certificate, with `--tls`) and the PID file `lynxdb.pid`. [Storage settings](../configuration/storage.md) describe how events are written, partitioned by time and dropped by retention.
 
+Each running server needs its own data directory. At startup the server takes an exclusive lock on `lynxdb.lock` in the data directory. A second server on a directory that a running server holds exits with code 1, and its error names the directory and the PID of the holder. If the filesystem does not support file locks, the server does not start. To feed two servers from one shipper, give each server its own data directory; see [#165](https://github.com/lynxbase/lynxdb/issues/165).
+
 With `--data-dir ""` the server keeps its indexes in a temporary directory and removes it at shutdown. The startup banner shows `Data (in-memory)`. Features that keep files next to the data are not available: the server refuses to start with `--auth`, or with `--tls` and no certificate. The PID file goes to `$XDG_RUNTIME_DIR`, or the system temp directory.
 
 ## Startup output

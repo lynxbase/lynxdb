@@ -9,6 +9,10 @@ import (
 	"syscall"
 )
 
+// flockFn takes the lock. It is a variable so a test can make it fail with the
+// errors that some NFS and FUSE mounts return.
+var flockFn = syscall.Flock
+
 // lockFile opens path and takes a non-blocking exclusive flock on it.
 // flock is per open file description and is released when the descriptor
 // closes or the process exits.
@@ -17,18 +21,15 @@ func lockFile(path string) (*os.File, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	if err := flockFn(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		_ = f.Close()
 		if errors.Is(err, syscall.EWOULDBLOCK) {
 			return nil, errDataDirHeld
 		}
-		// NFS without a lock manager returns ENOLCK, FUSE mounts without
-		// flock return ENOSYS, and some filesystems return ENOTSUP.
-		if errors.Is(err, syscall.ENOLCK) || errors.Is(err, syscall.ENOSYS) ||
-			errors.Is(err, syscall.ENOTSUP) || errors.Is(err, syscall.EOPNOTSUPP) {
-			return nil, fmt.Errorf("%w: flock: %w", errLockUnsupported, err)
-		}
 
+		// Any other failure, including ENOLCK, ENOSYS and ENOTSUP from
+		// filesystems without lock support, leaves the lock not held, so the
+		// server does not start.
 		return nil, fmt.Errorf("flock: %w", err)
 	}
 

@@ -129,6 +129,7 @@ Notes:
 
 - `/health` needs no API key, so the probes work with auth on. With TLS on, set `scheme: HTTPS` on both probes.
 - Every index lives in its own directory on the volume; the server opens them all at startup.
+- Each running server needs its own data directory. The `volumeClaimTemplates` entry gives each pod its own volume. Do not point two servers at one data directory: the second one exits at startup with an error naming the directory. To feed several servers from one shipper, with each server on its own data directory, see [#165](https://github.com/lynxbase/lynxdb/issues/165).
 - On the first start with auth on, the root key is printed once to the pod log. Keys live in the volume under `/data/auth`.
 - The image has no shell. Use `kubectl -n lynxdb exec lynxdb-0 -- lynxdb status` or `kubectl -n lynxdb port-forward svc/lynxdb 3100` to reach the server.
 - With auth on, the OTLP listener needs a key with the `ingest` scope, sent as `Authorization: Bearer <key>`. It has no TLS; keep the `otlp-http` port on an internal Service if the cluster network is shared, or omit `ingest.otlp.http_listen` and the `otlp-http` port when OTLP is not used.
