@@ -895,8 +895,10 @@ func TestLoadParkFailureLeavesNothing(t *testing.T) {
 
 func TestLoadOnOneCoreWithStagedMerges(t *testing.T) {
 	skipSyncs(t)
+	// MergeBlocks limits each staged merge to four runs. Keep the eight
+	// resulting runs below the background merge threshold after commit.
 	s, err := OpenStore(filepath.Join(t.TempDir(), "store"), StoreOptions{
-		SortKey: []string{"svc"}, BlockRows: 64, BufferBytes: 8 << 10, MergeFanIn: 8, MergeBlocks: 4, FlushInterval: -1,
+		SortKey: []string{"svc"}, BlockRows: 64, BufferBytes: 8 << 10, MergeFanIn: 16, MergeBlocks: 4, FlushInterval: -1,
 	})
 	if err != nil {
 		t.Fatal(err)

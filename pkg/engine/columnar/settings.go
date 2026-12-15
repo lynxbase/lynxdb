@@ -220,18 +220,29 @@ func readSettings(dir string) (Settings, error) {
 	return s, nil
 }
 
-// makeIndexDir makes the directory of index under root with s as its
-// settings: it writes them in a directory aside, named for the index with
-// a dot before and newSuffix after, syncs them and renames that directory
-// into place.
-func makeIndexDir(root, index string, s Settings) error {
-	aside := filepath.Join(root, "."+index+newSuffix)
-	if err := os.RemoveAll(aside); err != nil {
-		return err
+// makeIndexDir publishes the settings and an optional first load in one
+// rename. A failed or empty load leaves no index to open after a restart.
+func makeIndexDir(root *os.Root, index string, s Settings, load func(string) (bool, error)) (bool, error) {
+	aside := "." + index + newSuffix
+	if err := root.Mkdir(aside, 0o755); err != nil {
+		return false, err
 	}
-	if err := os.Mkdir(aside, 0o755); err != nil {
-		return err
+	if load != nil {
+		if kept, err := load(filepath.Join(root.Name(), aside)); err != nil || !kept {
+			return false, errors.Join(err, root.RemoveAll(aside))
+		}
 	}
+	if err := writeSettings(root, aside, s); err != nil {
+		return false, errors.Join(err, root.RemoveAll(aside))
+	}
+	if err := root.Rename(aside, index); err != nil {
+		return false, errors.Join(err, root.RemoveAll(aside))
+	}
+
+	return true, syncDir(root, ".")
+}
+
+func writeSettings(root *os.Root, aside string, s Settings) error {
 	wordIndex := s.wordIndex()
 	data, err := json.MarshalIndent(settingsFile{
 		SortKey: s.SortKey, TimeFields: s.TimeFields, Partition: s.Partition.String(), PartDictionary: s.partDictionary(),
@@ -240,7 +251,7 @@ func makeIndexDir(root, index string, s Settings) error {
 	if err != nil {
 		return err
 	}
-	f, err := os.Create(filepath.Join(aside, settingsName))
+	f, err := root.Create(filepath.Join(aside, settingsName))
 	if err != nil {
 		return err
 	}
@@ -248,18 +259,11 @@ func makeIndexDir(root, index string, s Settings) error {
 	if err == nil {
 		err = f.Sync()
 	}
-	if err = errors.Join(err, f.Close(), syncDir(aside)); err != nil {
-		return err
-	}
-	if err := os.Rename(aside, filepath.Join(root, index)); err != nil {
-		return err
-	}
-
-	return syncDir(root)
+	return errors.Join(err, f.Close(), syncDir(root, aside))
 }
 
-func syncDir(path string) error {
-	d, err := os.Open(path)
+func syncDir(root *os.Root, path string) error {
+	d, err := root.Open(path)
 	if err != nil {
 		return err
 	}

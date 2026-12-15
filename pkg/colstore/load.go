@@ -654,7 +654,7 @@ func (s *Store) Load(ctx context.Context, since int64, cores int, fill func(*Loa
 		staged:   map[int64][]stagedRun{},
 	}
 	if since != 0 {
-		l.Since = s.partitionStart(since)
+		l.Since = s.opts.partitionStart(since)
 	}
 	l.cond = sync.NewCond(&l.mu)
 	stopCtx := context.AfterFunc(ctx, func() {
