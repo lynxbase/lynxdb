@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"math"
 	"os"
 	"reflect"
 	"sort"
@@ -411,32 +410,34 @@ func collectColumns(rows []map[string]interface{}) []string {
 	return append(builtins, user...)
 }
 
-// formatExactValue formats a value for the machine formats (CSV, TSV, raw).
-// A float prints every digit it holds, in the shortest form that reads back as
-// the same value, instead of the four significant digits that formatValue
-// uses for table output.
+// formatExactValue preserves the server's number text and writes local
+// floats with enough digits to read back as the same value.
 func formatExactValue(v interface{}) string {
-	if val, ok := v.(float64); ok && !math.IsNaN(val) && !math.IsInf(val, 0) {
-		return strconv.FormatFloat(val, 'f', -1, 64)
-	}
-
-	return formatValue(v)
-}
-
-func formatValue(v interface{}) string {
 	if v == nil {
 		return ""
 	}
-	switch val := v.(type) {
-	case float64:
-		if val == float64(int64(val)) {
-			return fmt.Sprintf("%d", int64(val))
+	if f, ok := v.(float64); ok {
+		return strconv.FormatFloat(f, 'f', -1, 64)
+	}
+
+	return fmt.Sprint(v)
+}
+
+func formatValue(v interface{}) string {
+	if n, ok := v.(json.Number); ok && strings.ContainsAny(n.String(), ".eE") {
+		if f, err := n.Float64(); err == nil {
+			v = f
+		}
+	}
+	if f, ok := v.(float64); ok {
+		if f == float64(int64(f)) {
+			return strconv.FormatInt(int64(f), 10)
 		}
 
-		return fmt.Sprintf("%.4g", val)
-	default:
-		return fmt.Sprint(v)
+		return fmt.Sprintf("%.4g", f)
 	}
+
+	return formatExactValue(v)
 }
 
 func inferColumnKinds(rows []map[string]interface{}, cols []string) []ui.ColumnKind {
@@ -471,7 +472,7 @@ func isNumericValue(v interface{}) bool {
 	switch v.(type) {
 	case int, int8, int16, int32, int64,
 		uint, uint8, uint16, uint32, uint64,
-		float32, float64:
+		float32, float64, json.Number:
 		return true
 	default:
 		return false
@@ -479,20 +480,18 @@ func isNumericValue(v interface{}) bool {
 }
 
 func formatHumanValue(v interface{}, kind ui.ColumnKind, theme *ui.Theme, nullValue string) string {
-	if (v == nil || formatValue(v) == "") && nullValue != "" {
+	s := formatValue(v)
+	if s == "" && nullValue != "" {
 		return nullValue
 	}
-	s := formatValue(v)
 	if s == "" || theme == nil {
 		return s
 	}
 
 	switch kind {
 	case ui.ColumnNumber:
-		if n, ok := numericFloat(v); ok {
-			if math.Trunc(n) == n {
-				s = formatCommaInt64(int64(n))
-			}
+		if isNumericValue(v) {
+			s = groupInteger(s)
 		}
 
 		return theme.JSONNum.Render(s)
@@ -514,6 +513,10 @@ func formatHumanValue(v interface{}, kind ui.ColumnKind, theme *ui.Theme, nullVa
 }
 
 func numericFloat(v interface{}) (float64, bool) {
+	if n, ok := v.(json.Number); ok {
+		f, err := n.Float64()
+		return f, err == nil
+	}
 	rv := reflect.ValueOf(v)
 	switch rv.Kind() {
 	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
@@ -527,24 +530,24 @@ func numericFloat(v interface{}) (float64, bool) {
 	}
 }
 
-func formatCommaInt64(n int64) string {
-	if n < 0 {
-		return "-" + formatCommaInt64(-n)
-	}
-	s := fmt.Sprintf("%d", n)
+// Group the decimal digits directly so large integers never pass through float64.
+func groupInteger(text string) string {
+	s, negative := strings.CutPrefix(text, "-")
 	if len(s) <= 3 {
-		return s
+		return text
 	}
 	var b strings.Builder
-	offset := len(s) % 3
-	if offset > 0 {
-		b.WriteString(s[:offset])
+	if negative {
+		b.WriteByte('-')
 	}
-	for i := offset; i < len(s); i += 3 {
-		if b.Len() > 0 {
+	for i := range len(s) {
+		if s[i] < '0' || s[i] > '9' {
+			return text
+		}
+		if i > 0 && (len(s)-i)%3 == 0 {
 			b.WriteByte(',')
 		}
-		b.WriteString(s[i : i+3])
+		b.WriteByte(s[i])
 	}
 
 	return b.String()
