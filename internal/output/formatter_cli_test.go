@@ -492,3 +492,19 @@ func TestMachineFormats_PrintNumberText(t *testing.T) {
 		}
 	}
 }
+
+func TestTableFormatter_NumberPrecision(t *testing.T) {
+	rows := []map[string]any{
+		{"id": int64(-9223372036854775808), "bytes": json.Number("2048"), "took_ms": json.Number("1250")},
+		{"id": json.Number("9223372036854775807"), "bytes": json.Number("1024"), "took_ms": json.Number("1.2e3")},
+	}
+	var buf bytes.Buffer
+	if err := (&TableFormatter{Width: 120}).Format(&buf, rows); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"-9,223,372,036,854,775,808", "9,223,372,036,854,775,807", "2.0 KB", "1.25s", "1.2s"} {
+		if !strings.Contains(buf.String(), want) {
+			t.Errorf("missing %q in %s", want, buf.String())
+		}
+	}
+}
