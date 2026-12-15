@@ -179,9 +179,22 @@ func (db *DB) Submit(c *query.Compiled, src string, opts QueryOptions) (*Job, er
 		defer close(j.done)
 		defer cancel()
 		defer release()
-		res, err := db.queryRecovered(ctx, j.ID, c, opts)
-		err = budget.Check(err)
+		var res *columnar.Result
 		var resBytes int64
+		var err error
+		// The outer recovery covers result accounting too. It runs before
+		// j.done closes, so the failed job is recorded before waiters wake.
+		defer func() {
+			if r := recover(); r != nil {
+				stack := debug.Stack()
+				db.panics.Add(1)
+				db.log.Error("job panicked", "query_id", j.ID, "panic", fmt.Sprint(r), "stack", string(stack))
+				res, resBytes, err = nil, 0, &PanicError{QueryID: j.ID, Value: r, Stack: stack}
+				j.finish(res, resBytes, err)
+			}
+		}()
+		res, err = db.queryRecovered(ctx, j.ID, c, opts)
+		err = budget.Check(err)
 		if err == nil && res != nil && budget != nil {
 			resBytes = res.RetainedBytes()
 			if err2 := budget.Reserve(resBytes, "result"); err2 != nil {
@@ -203,7 +216,8 @@ type PanicError struct {
 }
 
 func (e *PanicError) Error() string {
-	return fmt.Sprintf("query %s failed with an internal error: %v", e.QueryID, e.Value)
+	// The panic value stays in the server log; clients see only the query ID.
+	return fmt.Sprintf("query %s failed with an internal error", e.QueryID)
 }
 
 // queryRecovered runs db.query and turns a panic on the calling goroutine
