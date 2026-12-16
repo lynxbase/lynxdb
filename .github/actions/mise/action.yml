@@ -1,7 +1,10 @@
 name: Set up mise
-description: Installs the tools pinned in mise.lock, reusing downloads that mise verifies against it, and restores what Go downloaded and built for the same go.sum
+description: Installs the tools pinned in mise.lock, reusing downloads that mise verifies against it, and restores what Go downloaded and built
 
 inputs:
+  go-cache-key:
+    description: Go cache namespace for jobs with multiple shards
+    default: ${{ github.job }}
   go-cache:
     description: Whether to reuse the Go module and build caches. The job that builds what is released turns it off.
     default: "true"
@@ -24,4 +27,7 @@ runs:
         path: |
           ~/go/pkg/mod
           ${{ runner.os == 'macOS' && '~/Library/Caches/go-build' || '~/.cache/go-build' }}
-        key: go-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.sum') }}
+        key: go-${{ inputs.go-cache-key }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('mise.lock', 'go.sum') }}
+        restore-keys: |
+          go-${{ inputs.go-cache-key }}-${{ runner.os }}-${{ runner.arch }}-
+          go-test-${{ runner.os }}-${{ runner.arch }}-

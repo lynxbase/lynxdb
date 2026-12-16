@@ -68,6 +68,11 @@ jobs:
           elif [ -n "$BEFORE" ] && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
               echo "LYNXDB_COMMIT_RANGE=$BEFORE..HEAD" >>"$GITHUB_ENV"
           fi
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/golangci-lint
+          key: golangci-lint-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('mise.lock', 'go.sum') }}
+          restore-keys: golangci-lint-${{ runner.os }}-${{ runner.arch }}-
       - run: mise run lint
 
   test:
@@ -91,9 +96,15 @@ jobs:
           persist-credentials: false
       - uses: $/.github/actions/mise
       - run: mise run test
+      - if: matrix.platform != 'linux arm64'
+        run: mise run test:e2e
 
   race:
-    name: Race detector
+    name: Race detector (${{ matrix.shard }})
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [exec, storage, rest]
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -102,27 +113,11 @@ jobs:
           ref: ${{ inputs.ref }}
           persist-credentials: false
       - uses: $/.github/actions/mise
-      - run: mise run test:race
-
-  test-e2e:
-    name: End to end (${{ matrix.platform }})
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: linux
-            runner: ubuntu-24.04
-          - platform: macos
-            runner: macos-15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.ref }}
-          persist-credentials: false
-      - uses: $/.github/actions/mise
-      - run: mise run test:e2e
+          go-cache-key: race-${{ matrix.shard }}
+      - run: mise run test:race
+        env:
+          RACE_SHARD: ${{ matrix.shard }}
 
   test-cli:
     name: Command line
@@ -160,6 +155,11 @@ jobs:
       - uses: $/.github/actions/mise
         with:
           go-cache: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.npm
+          key: npm-${{ hashFiles('docs/site/package-lock.json') }}
+          restore-keys: npm-
       - run: mise run docs
 
   dist:
@@ -175,10 +175,10 @@ jobs:
         with:
           ref: ${{ inputs.ref }}
           persist-credentials: false
-      # What is released is built from the sources and go.sum alone.
+      # Reusable workflows inherit the caller event. Releases supply a version.
       - uses: $/.github/actions/mise
         with:
-          go-cache: false
+          go-cache: ${{ !inputs.version && (github.event_name == 'pull_request' || github.event_name == 'push') }}
       - run: mise run dist
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -255,7 +255,7 @@ jobs:
   ci-ok:
     name: CI
     if: always()
-    needs: [lint, test, race, test-e2e, test-cli, test-compat, docs, dist, package, test-packages]
+    needs: [lint, test, race, test-cli, test-compat, docs, dist, package, test-packages]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

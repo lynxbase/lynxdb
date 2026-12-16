@@ -32,7 +32,7 @@ run = "go test -count=1 -timeout 600s ./..."
 
 [tasks."test:race"]
 description = "Run the unit tests under the race detector"
-run = "go test -race -count=1 -timeout 1800s ./..."
+run = "tools/dev/race.sh"
 
 [tasks."test:e2e"]
 description = "Run the end-to-end tests of the server"
