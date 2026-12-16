@@ -16,7 +16,9 @@ func (h HiddenFields) Validate() error {
 		if wildcard {
 			base = strings.TrimSuffix(base, ".")
 		}
-		if base == "" || strings.HasPrefix(base, ".") || strings.HasSuffix(base, ".") || strings.Contains(base, "..") || strings.ContainsAny(base, "*?[]") || strings.IndexFunc(base, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) >= 0 {
+		if base == "" || strings.HasPrefix(base, ".") || strings.HasSuffix(base, ".") ||
+			strings.Contains(base, "..") || strings.ContainsAny(base, "*?[]") ||
+			strings.IndexFunc(base, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) >= 0 {
 			return fmt.Errorf("invalid hide pattern %q", pattern)
 		}
 	}

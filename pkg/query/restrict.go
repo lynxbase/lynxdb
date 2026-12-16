@@ -36,7 +36,7 @@ func (p Policy) Narrow(filter string, hide []string) (Policy, error) {
 	if len(hide) == 0 {
 		hide = nil
 	}
-	if slices.Contains(hide, ppl.TimestampAlias) {
+	if ir.HiddenFields(hide).Hides(ppl.TimestampAlias) {
 		return Policy{}, fmt.Errorf("cannot hide %s", ppl.TimestampAlias)
 	}
 	l := layer{hide: slices.Clone(hide)}

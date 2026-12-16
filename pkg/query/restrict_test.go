@@ -45,7 +45,7 @@ func TestRestrictedPlans(t *testing.T) {
 }
 
 func TestHidePatterns(t *testing.T) {
-	for _, name := range []string{"", "a.b*.*", "a..b", "a.", "*.a", "*", "_time", "_t*", "a?", " a"} {
+	for _, name := range []string{"", "a.b*.*", "a..b", "a.", "*.a", "*", "_time", "_t*", "@timestamp", "@time*", "a?", " a"} {
 		if _, err := (Policy{}).Narrow("", []string{name}); err == nil {
 			t.Errorf("accepted %q", name)
 		}
