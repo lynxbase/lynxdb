@@ -3,10 +3,11 @@ package physical
 import (
 	"context"
 	"fmt"
-	"slices"
 	"sort"
 	"strings"
+	"unsafe"
 
+	"github.com/lynxbase/lynxdb/internal/querysort"
 	"github.com/lynxbase/lynxdb/pkg/colstore/exec"
 	"github.com/lynxbase/lynxdb/pkg/engine/pipeline"
 	"github.com/lynxbase/lynxdb/pkg/event"
@@ -37,6 +38,9 @@ func (m *mapIterator) Next(ctx context.Context) (*pipeline.Batch, error) {
 		}
 		var out []map[string]event.Value
 		for i := 0; i < in.Len; i++ {
+			if i&255 == 0 && ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			out = append(out, m.f(in.Row(i))...)
 		}
 		if len(out) > 0 {
@@ -45,18 +49,20 @@ func (m *mapIterator) Next(ctx context.Context) (*pipeline.Batch, error) {
 	}
 }
 
+type blockingOp func(context.Context, *mem.Account, []map[string]event.Value) ([]map[string]event.Value, error)
+
 // blockingIterator collects its whole input and emits f's result.
 type blockingIterator struct {
 	child pipeline.Iterator
 	batch int
-	f     func([]map[string]event.Value) []map[string]event.Value
+	f     blockingOp
 	out   []map[string]event.Value
 	off   int
 	done  bool
 	acct  mem.Account
 }
 
-func newBlockingIterator(child pipeline.Iterator, batch int, f func([]map[string]event.Value) []map[string]event.Value) *blockingIterator {
+func newBlockingIterator(child pipeline.Iterator, batch int, f blockingOp) *blockingIterator {
 	return &blockingIterator{child: child, batch: batch, f: f}
 }
 
@@ -108,8 +114,18 @@ func (b *blockingIterator) Next(ctx context.Context) (*pipeline.Batch, error) {
 
 			return nil, err
 		}
-		b.out = b.f(rows)
+		var err error
+		b.out, err = b.f(ctx, &b.acct, rows)
+		if err != nil {
+			return nil, budget.Check(err)
+		}
+		if err := b.acct.Flush(); err != nil {
+			return nil, err
+		}
 		b.done = true
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	if b.off >= len(b.out) {
 		return nil, nil
@@ -120,22 +136,35 @@ func (b *blockingIterator) Next(ctx context.Context) (*pipeline.Batch, error) {
 	return batch, nil
 }
 
-func sortByTimeDesc(rows []map[string]event.Value) []map[string]event.Value {
+func sortByTimeDesc(ctx context.Context, acct *mem.Account, rows []map[string]event.Value) ([]map[string]event.Value, error) {
 	// The times are converted once per row, and the rows sorted with them.
 	type timed struct {
 		at  exec.Value
 		row map[string]event.Value
 	}
+	size := int64(len(rows)) * int64(unsafe.Sizeof(timed{}))
+	if err := acct.ReserveNow(size); err != nil {
+		return nil, err
+	}
+	defer acct.Release(size)
 	byTime := make([]timed, len(rows))
 	for i, r := range rows {
+		if i&1023 == 0 && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		byTime[i].at, _ = pipeline.ExecValue(r[ir.TimeColumn], nil)
 		byTime[i].row = r
 	}
-	slices.SortStableFunc(byTime, func(a, b timed) int { return exec.Compare(a.at, b.at, true, false) })
+	if err := querysort.Stable(ctx, byTime, func(a, b timed) int { return exec.Compare(a.at, b.at, true, false) }); err != nil {
+		return nil, err
+	}
 	for i := range byTime {
+		if i&4095 == 0 && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		rows[i] = byTime[i].row
 	}
-	return rows
+	return rows, nil
 }
 
 func hasObjectPrefix(name, prefix string) bool {
@@ -633,38 +662,79 @@ func (j *joinIterator) Next(ctx context.Context) (*pipeline.Batch, error) {
 	return out, nil
 }
 
-func unnestRow(x *ir.Unnest) func(map[string]event.Value) []map[string]event.Value {
-	target := x.Field
-	if x.As != "" {
-		target = x.As
+// unnestIterator keeps the remainder of an array across output batches.
+type unnestIterator struct {
+	child      pipeline.Iterator
+	spec       *ir.Unnest
+	batch, pos int
+	input      *pipeline.Batch
+	row        map[string]event.Value
+	elems      []event.Value
+	acct       mem.Account
+}
+
+func (u *unnestIterator) Init(ctx context.Context) error {
+	u.acct.Init(mem.BudgetFrom(ctx), "unnest")
+	u.row = make(map[string]event.Value)
+	return u.child.Init(ctx)
+}
+func (u *unnestIterator) Close() error {
+	u.input, u.row, u.elems = nil, nil, nil
+	u.acct.ReleaseAll()
+	return u.child.Close()
+}
+func (u *unnestIterator) Next(ctx context.Context) (*pipeline.Batch, error) {
+	target := u.spec.As
+	if target == "" {
+		target = u.spec.Field
 	}
-	return func(row map[string]event.Value) []map[string]event.Value {
-		v := row[x.Field]
-		if v.Type() != event.FieldTypeArray {
-			if x.As != "" && x.As != x.Field {
-				row[target] = v
+	out := pipeline.NewBatch(u.batch)
+	for out.Len < u.batch {
+		if out.Len&255 == 0 && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if len(u.elems) == 0 {
+			if u.input == nil || u.pos == u.input.Len {
+				if out.Len > 0 {
+					break
+				}
+				in, err := u.child.Next(ctx)
+				if err != nil || in == nil {
+					return nil, err
+				}
+				u.input, u.pos = in, 0
+				if mem.BudgetFrom(ctx) != nil {
+					if err := u.acct.SetNow(pipeline.BatchBytes(in)); err != nil {
+						return nil, err
+					}
+				}
+				continue
 			}
-			return []map[string]event.Value{row}
-		}
-		elems := v.AsArray()
-		if len(elems) == 0 {
-			row[target] = event.NullValue()
-			return []map[string]event.Value{row}
-		}
-		if x.Limit > 0 && len(elems) > x.Limit {
-			elems = elems[:x.Limit]
-		}
-		out := make([]map[string]event.Value, len(elems))
-		for i, e := range elems {
-			r := make(map[string]event.Value, len(row))
-			for k, val := range row {
-				r[k] = val
+			u.input.RowInto(u.pos, u.row)
+			u.pos++
+			v := u.row[u.spec.Field]
+			if v.Type() != event.FieldTypeArray {
+				if target != u.spec.Field {
+					u.row[target] = v
+				}
+				out.AddRow(u.row)
+				continue
 			}
-			r[target] = e
-			out[i] = r
+			u.elems = v.AsArray()
+			if limit := u.spec.Limit; limit > 0 && len(u.elems) > limit {
+				u.elems = u.elems[:limit]
+			}
+			if len(u.elems) == 0 {
+				u.row[target] = event.NullValue()
+				out.AddRow(u.row)
+				continue
+			}
 		}
-		return out
+		u.row[target] = u.elems[0]
+		u.elems = u.elems[1:]
+		out.AddRow(u.row)
 	}
+	return out, nil
 }
 
 func flattenRow(x *ir.FlattenObject) func(map[string]event.Value) []map[string]event.Value {
@@ -723,10 +793,13 @@ func flattenRow(x *ir.FlattenObject) func(map[string]event.Value) []map[string]e
 	}
 }
 
-func columnsOf(rows []map[string]event.Value) []string {
+func columnsOf(ctx context.Context, rows []map[string]event.Value) ([]string, error) {
 	seen := map[string]bool{}
 	var out []string
-	for _, r := range rows {
+	for indexRow, r := range rows {
+		if indexRow&255 == 0 && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		keys := make([]string, 0, len(r))
 		for k := range r {
 			keys = append(keys, k)
@@ -739,19 +812,28 @@ func columnsOf(rows []map[string]event.Value) []string {
 			}
 		}
 	}
-	return out
+	return out, nil
 }
 
-func transposeRows(x *ir.Transpose) func([]map[string]event.Value) []map[string]event.Value {
-	return func(rows []map[string]event.Value) []map[string]event.Value {
+func transposeRows(x *ir.Transpose) blockingOp {
+	return func(ctx context.Context, acct *mem.Account, rows []map[string]event.Value) ([]map[string]event.Value, error) {
 		if len(rows) > x.MaxRows {
 			rows = rows[:x.MaxRows]
 		}
-		cols := columnsOf(rows)
+		cols, err := columnsOf(ctx, rows)
+		if err != nil {
+			return nil, err
+		}
 		out := make([]map[string]event.Value, 0, len(cols))
 		for _, c := range cols {
 			r := map[string]event.Value{x.HeaderColumn: event.StringValue(c)}
 			for i, in := range rows {
+				if i&1023 == 0 && ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				if err := acct.Add(96); err != nil {
+					return nil, err
+				}
 				v, ok := in[c]
 				if !ok {
 					v = event.NullValue()
@@ -760,7 +842,7 @@ func transposeRows(x *ir.Transpose) func([]map[string]event.Value) []map[string]
 			}
 			out = append(out, r)
 		}
-		return out
+		return out, nil
 	}
 }
 
@@ -773,7 +855,7 @@ func numeric(v event.Value) (float64, bool) {
 	return exec.Number(x)
 }
 
-func totalsRows(x *ir.Totals) func([]map[string]event.Value) []map[string]event.Value {
+func totalsRows(x *ir.Totals) blockingOp {
 	include := func(name string) bool {
 		if len(x.Fields) == 0 {
 			return !strings.HasPrefix(name, "_")
@@ -785,10 +867,13 @@ func totalsRows(x *ir.Totals) func([]map[string]event.Value) []map[string]event.
 		}
 		return false
 	}
-	return func(rows []map[string]event.Value) []map[string]event.Value {
+	return func(ctx context.Context, acct *mem.Account, rows []map[string]event.Value) ([]map[string]event.Value, error) {
 		colSums := map[string]float64{}
 		colInt := map[string]bool{}
-		for _, r := range rows {
+		for indexRow, r := range rows {
+			if indexRow&255 == 0 && ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			var rowSum float64
 			has := false
 			for k, v := range r {
@@ -802,12 +887,18 @@ func totalsRows(x *ir.Totals) func([]map[string]event.Value) []map[string]event.
 				rowSum += f
 				has = true
 				if _, seen := colInt[k]; !seen {
+					if err := acct.Add(96); err != nil {
+						return nil, err
+					}
 					colInt[k] = true
 				}
 				colInt[k] = colInt[k] && v.Type() == event.FieldTypeInt
 				colSums[k] += f
 			}
 			if x.RowTotals && has {
+				if err := acct.Add(64); err != nil {
+					return nil, err
+				}
 				r[x.RowColumn] = numberValue(rowSum)
 			}
 		}
@@ -825,7 +916,7 @@ func totalsRows(x *ir.Totals) func([]map[string]event.Value) []map[string]event.
 			}
 			rows = append(rows, total)
 		}
-		return rows
+		return rows, nil
 	}
 }
 
@@ -836,12 +927,15 @@ func numberValue(f float64) event.Value {
 	return event.FloatValue(f)
 }
 
-func combineRows(field string) func([]map[string]event.Value) []map[string]event.Value {
-	return func(rows []map[string]event.Value) []map[string]event.Value {
+func combineRows(field string) blockingOp {
+	return func(ctx context.Context, acct *mem.Account, rows []map[string]event.Value) ([]map[string]event.Value, error) {
 		index := map[string]int{}
 		var out []map[string]event.Value
 		var vals [][]event.Value
-		for _, r := range rows {
+		for indexRow, r := range rows {
+			if indexRow&255 == 0 && ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			keys := make([]string, 0, len(r))
 			for k := range r {
 				if k != field {
@@ -857,11 +951,15 @@ func combineRows(field string) func([]map[string]event.Value) []map[string]event
 			i, ok := index[key]
 			if !ok {
 				i = len(out)
+				if err := acct.Add(int64(len(key)) + 80); err != nil {
+					return nil, err
+				}
 				index[key] = i
 				out = append(out, r)
 				vals = append(vals, nil)
 			}
 			v := r[field]
+			prev := cap(vals[i])
 			switch v.Type() {
 			case event.FieldTypeNull:
 			case event.FieldTypeArray:
@@ -869,11 +967,17 @@ func combineRows(field string) func([]map[string]event.Value) []map[string]event
 			default:
 				vals[i] = append(vals[i], v)
 			}
+			if err := acct.Add(int64(cap(vals[i])-prev) * int64(unsafe.Sizeof(v))); err != nil {
+				return nil, err
+			}
 		}
 		for i, r := range out {
+			if i&1023 == 0 && ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			r[field] = event.ArrayValue(vals[i])
 		}
-		return out
+		return out, nil
 	}
 }
 
