@@ -485,7 +485,7 @@ func (x *execution) finishChart(ws []*worker, floats []bool, staged bool, total 
 		valCols := m0.batch[:1]
 		plan.column(valOut, labeled.words, &labeled.heap, labeled.n, labeledFloats, labeledDistinct, &valCols[0])
 		if valOut.located != nil {
-			if err := resolve(x.q.snap, x.q, []*sexpr{valOut.located}, valCols, labeled.n, slots); err != nil {
+			if err := x.resolve(x.q.snap, x.q, []*sexpr{valOut.located}, valCols, labeled.n, slots); err != nil {
 				return nil, err
 			}
 		}
