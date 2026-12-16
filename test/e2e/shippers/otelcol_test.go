@@ -13,6 +13,7 @@ import (
 )
 
 func TestE2E_Shipper_OtelCol(t *testing.T) {
+	t.Parallel()
 	for _, encoding := range []string{"proto", "json"} {
 		t.Run(encoding, func(t *testing.T) {
 			rig := StartLynxDB(t)
@@ -58,6 +59,7 @@ func otlpFixtureCount() string {
 }
 
 func TestE2E_Shipper_OtelCol_GRPC(t *testing.T) {
+	t.Parallel()
 	rig := StartLynxDB(t)
 	fixture := writeFixture(t, 100)
 	config := fmt.Sprintf(`

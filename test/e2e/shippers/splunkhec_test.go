@@ -14,6 +14,7 @@ import (
 )
 
 func TestE2E_Shipper_SplunkHEC(t *testing.T) {
+	t.Parallel()
 	rig := StartLynxDB(t)
 	fixture := writeHECFixture(t, 100)
 	cmd := fmt.Sprintf(
