@@ -117,6 +117,13 @@ func prune(n ir.Node, req colSet) ir.Node {
 		for _, a := range x.Aggs {
 			in = in.addCols(a.Agg)
 		}
+	case *ir.Hide:
+		for name := range req {
+			if x.Fields.Hides(name) {
+				delete(req, name)
+			}
+		}
+		in = req
 	case *ir.Filter:
 		in = req.addCols(x.Cond)
 	case *ir.Compute:

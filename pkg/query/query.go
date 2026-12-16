@@ -17,6 +17,8 @@ import (
 
 // Compiled is an optimized plan ready for execution.
 type Compiled struct {
+	// PolicyID identifies the ordered restrictions bound to this plan.
+	PolicyID [32]byte
 	// Source is the query text.
 	Source string
 	// Logical is the plan as the frontend produced it.
