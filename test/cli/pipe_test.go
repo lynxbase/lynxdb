@@ -25,6 +25,7 @@ func generateJSONLines(n int) string {
 }
 
 func TestPipe_StatsCount(t *testing.T) {
+	t.Parallel()
 	input := generateJSONLines(10)
 
 	r := runLynxDBWithStdin(t, input, "query", "--file", "-", "--format", "json", "source=main | stats count() as count")
@@ -39,6 +40,7 @@ func TestPipe_StatsCount(t *testing.T) {
 }
 
 func TestPipe_StatsCountByLevel(t *testing.T) {
+	t.Parallel()
 	// 12 events: 4 info, 4 error, 4 warn (evenly distributed by modulo 3).
 	input := generateJSONLines(12)
 
@@ -67,6 +69,7 @@ func TestPipe_StatsCountByLevel(t *testing.T) {
 }
 
 func TestPipe_WhereFilter(t *testing.T) {
+	t.Parallel()
 	// 12 events: 4 error events (indices 1,4,7,10).
 	input := generateJSONLines(12)
 
@@ -83,6 +86,7 @@ func TestPipe_WhereFilter(t *testing.T) {
 }
 
 func TestPipe_Head_LimitsResults(t *testing.T) {
+	t.Parallel()
 	input := generateJSONLines(20)
 
 	r := runLynxDBWithStdin(t, input, "query", "--file", "-", "--format", "json", "source=main | head 5")
@@ -97,6 +101,7 @@ func TestPipe_Head_LimitsResults(t *testing.T) {
 }
 
 func TestPipe_SortDescending(t *testing.T) {
+	t.Parallel()
 	input := generateJSONLines(12)
 
 	r := runLynxDBWithStdin(t, input, "query", "--file", "-", "--format", "json",
@@ -120,6 +125,7 @@ func TestPipe_SortDescending(t *testing.T) {
 }
 
 func TestPipe_EvalComputedField(t *testing.T) {
+	t.Parallel()
 	input := generateJSONLines(12)
 
 	r := runLynxDBWithStdin(t, input, "query", "--file", "-", "--format", "json",
@@ -149,6 +155,7 @@ func TestPipe_EvalComputedField(t *testing.T) {
 }
 
 func TestPipe_Dedup_UniqueRows(t *testing.T) {
+	t.Parallel()
 	input := generateJSONLines(12)
 
 	r := runLynxDBWithStdin(t, input, "query", "--file", "-", "--format", "json", "source=main | dedup level")
@@ -173,6 +180,7 @@ func TestPipe_Dedup_UniqueRows(t *testing.T) {
 }
 
 func TestPipe_Rename(t *testing.T) {
+	t.Parallel()
 	input := generateJSONLines(6)
 
 	r := runLynxDBWithStdin(t, input, "query", "--file", "-", "--format", "json",
@@ -198,6 +206,7 @@ func TestPipe_Rename(t *testing.T) {
 }
 
 func TestPipe_FormatJSON_ValidNDJSON(t *testing.T) {
+	t.Parallel()
 	input := generateJSONLines(5)
 
 	r := runLynxDBWithStdin(t, input, "query", "--file", "-", "--format", "json", "source=main | head 5")
@@ -220,6 +229,7 @@ func TestPipe_FormatJSON_ValidNDJSON(t *testing.T) {
 }
 
 func TestPipe_FormatCSV(t *testing.T) {
+	t.Parallel()
 	input := generateJSONLines(6)
 
 	r := runLynxDBWithStdin(t, input, "query", "--file", "-", "--format", "csv",
@@ -247,6 +257,7 @@ func TestPipe_FormatCSV(t *testing.T) {
 }
 
 func TestPipe_FormatTable(t *testing.T) {
+	t.Parallel()
 	input := generateJSONLines(6)
 
 	r := runLynxDBWithStdin(t, input, "query", "--file", "-", "--format", "table",
@@ -265,6 +276,7 @@ func TestPipe_FormatTable(t *testing.T) {
 }
 
 func TestPipe_FormatTSV(t *testing.T) {
+	t.Parallel()
 	input := generateJSONLines(6)
 
 	r := runLynxDBWithStdin(t, input, "query", "--file", "-", "--format", "tsv",
@@ -287,6 +299,7 @@ func TestPipe_FormatTSV(t *testing.T) {
 }
 
 func TestPipe_FormatRaw(t *testing.T) {
+	t.Parallel()
 	input := generateJSONLines(5)
 
 	r := runLynxDBWithStdin(t, input, "query", "--file", "-", "--format", "raw", "source=main | head 5")
@@ -307,6 +320,7 @@ func TestPipe_FormatRaw(t *testing.T) {
 }
 
 func TestPipe_LargeInput_1000Events(t *testing.T) {
+	t.Parallel()
 	input := generateJSONLines(1000)
 
 	r := runLynxDBWithStdin(t, input, "query", "--file", "-", "--format", "json", "source=main | stats count() as count")
@@ -321,6 +335,7 @@ func TestPipe_LargeInput_1000Events(t *testing.T) {
 }
 
 func TestPipe_ParseError_Stderr(t *testing.T) {
+	t.Parallel()
 	input := generateJSONLines(5)
 
 	r := runLynxDBWithStdin(t, input, "query", "--file", "-", "--format", "json", "source=main | where")
@@ -337,6 +352,7 @@ func TestPipe_ParseError_Stderr(t *testing.T) {
 // TestPipe_BareQueryReadsStdin pins the root command with a query: it reads
 // standard input, and the query may omit the source.
 func TestPipe_BareQueryReadsStdin(t *testing.T) {
+	t.Parallel()
 	r := runLynxDBWithStdin(t, generateJSONLines(12), "--format", "json",
 		`where level = "error" | stats count() as count`)
 	if r.ExitCode != 0 {
@@ -351,6 +367,7 @@ func TestPipe_BareQueryReadsStdin(t *testing.T) {
 // TestPipe_BareWithoutQueryShowsWelcome pins that the root command without
 // arguments never reads standard input.
 func TestPipe_BareWithoutQueryShowsWelcome(t *testing.T) {
+	t.Parallel()
 	r := runLynxDBWithStdin(t, generateJSONLines(3))
 	if r.ExitCode != 0 {
 		t.Fatalf("exit code %d, stderr: %s", r.ExitCode, r.Stderr)
@@ -364,6 +381,7 @@ func TestPipe_BareWithoutQueryShowsWelcome(t *testing.T) {
 // TestPipe_DefaultSource pins the forms of a local query that names no
 // source: each reads the index main.
 func TestPipe_DefaultSource(t *testing.T) {
+	t.Parallel()
 	input := generateJSONLines(12)
 
 	for _, q := range []string{
@@ -384,6 +402,7 @@ func TestPipe_DefaultSource(t *testing.T) {
 }
 
 func TestPipe_LeadingPipeNeedsCommand(t *testing.T) {
+	t.Parallel()
 	r := runLynxDBWithStdin(t, generateJSONLines(3), "query", "--file", "-", "| tstats count where index=main by host")
 
 	if r.ExitCode != 4 {
@@ -407,6 +426,7 @@ func minuteLines(n int) string {
 // TestPipe_TimeRange pins that --from and --to bound a local query to
 // [from, to).
 func TestPipe_TimeRange(t *testing.T) {
+	t.Parallel()
 	r := runLynxDBWithStdin(t, minuteLines(10), "query", "--file", "-", "--format", "json",
 		"--from", "2025-01-15T08:02:00Z", "--to", "2025-01-15T08:05:00Z",
 		"stats count() as count, min(n) as lo, max(n) as hi")
@@ -424,6 +444,7 @@ func TestPipe_TimeRange(t *testing.T) {
 // input loaded, so lines without a timestamp, which take their load time,
 // fall inside it.
 func TestPipe_SinceCountsFromAfterLoad(t *testing.T) {
+	t.Parallel()
 	r := runLynxDBWithStdin(t, "first\nsecond\n", "query", "--file", "-", "--format", "json",
 		"--since", "1m", "stats count() as count")
 	if r.ExitCode != 0 {
@@ -439,6 +460,7 @@ func TestPipe_SinceCountsFromAfterLoad(t *testing.T) {
 // now and --to alone reads every event before that time: an event at from
 // is in the range, an event at to is not.
 func TestPipe_FromOrToAlone(t *testing.T) {
+	t.Parallel()
 	for _, c := range []struct {
 		flag, value   string
 		count, lo, hi float64
@@ -461,6 +483,7 @@ func TestPipe_FromOrToAlone(t *testing.T) {
 // TestPipe_FromCountsFromAfterLoad pins that a relative --from alone counts
 // from after the input loaded, as --since does.
 func TestPipe_FromCountsFromAfterLoad(t *testing.T) {
+	t.Parallel()
 	r := runLynxDBWithStdin(t, "first\nsecond\n", "query", "--file", "-", "--format", "json",
 		"--from", "-1m", "stats count() as count")
 	if r.ExitCode != 0 {
@@ -475,6 +498,7 @@ func TestPipe_FromCountsFromAfterLoad(t *testing.T) {
 // TestPipe_ExplainPrefixPrintsPlan pins that a local query starting with
 // explain prints its plan instead of rows.
 func TestPipe_ExplainPrefixPrintsPlan(t *testing.T) {
+	t.Parallel()
 	r := runLynxDBWithStdin(t, generateJSONLines(3), "query", "--file", "-", "explain level=error | stats count()")
 	if r.ExitCode != 0 {
 		t.Fatalf("exit code %d, stderr: %s", r.ExitCode, r.Stderr)

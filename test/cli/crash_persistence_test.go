@@ -20,6 +20,7 @@ import (
 // written, and writes the lone flushed run of the closed partition again,
 // as it writes every closed partition's flushed runs once it goes quiet.
 func TestServer_ForcedCrash_FlushedPartSurvivesRestart(t *testing.T) {
+	t.Parallel()
 	dataDir := t.TempDir()
 	srv := startServerWithDataDir(t, dataDir)
 

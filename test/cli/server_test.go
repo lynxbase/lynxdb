@@ -15,6 +15,7 @@ import (
 )
 
 func TestServer_StartAndHealth(t *testing.T) {
+	t.Parallel()
 	srv := startServer(t)
 
 	r := runLynxDB(t, "--server", srv.BaseURL, "status")
@@ -24,6 +25,7 @@ func TestServer_StartAndHealth(t *testing.T) {
 }
 
 func TestServer_TwoInstancesStartWithoutOTLPConflict(t *testing.T) {
+	t.Parallel()
 	srv1 := startServer(t)
 	srv2 := startServer(t)
 
@@ -36,6 +38,7 @@ func TestServer_TwoInstancesStartWithoutOTLPConflict(t *testing.T) {
 }
 
 func TestServer_OTLPHTTPOptInFlag(t *testing.T) {
+	t.Parallel()
 	otlpAddr := fmt.Sprintf("127.0.0.1:%d", getFreePort(t))
 	srv := startServerWithDataDir(t, t.TempDir(), "--otlp-http-listen", otlpAddr)
 
@@ -59,6 +62,7 @@ func TestServer_OTLPHTTPOptInFlag(t *testing.T) {
 }
 
 func TestServer_IngestAndQuery_Count(t *testing.T) {
+	t.Parallel()
 	srv := startServer(t)
 	ingestFile(t, srv, testdataLog("access.log"))
 
@@ -75,6 +79,7 @@ func TestServer_IngestAndQuery_Count(t *testing.T) {
 }
 
 func TestServer_IngestWithIndex(t *testing.T) {
+	t.Parallel()
 	srv := startServer(t)
 	ingestFileWithIndex(t, srv, testdataLog("backend_server.log"), "custom")
 
@@ -104,8 +109,8 @@ func TestServer_IngestWithIndex(t *testing.T) {
 }
 
 func TestServer_Query_CountByLevel(t *testing.T) {
-	srv := startServer(t)
-	ingestFile(t, srv, testdataLog("access.log"))
+	t.Parallel()
+	srv := access.get(t)
 
 	r := runLynxDB(t, "--server", srv.BaseURL, "query", "--format", "json",
 		"source=main | stats count() as count by level")
@@ -134,8 +139,8 @@ func TestServer_Query_CountByLevel(t *testing.T) {
 }
 
 func TestServer_Query_WhereFilter(t *testing.T) {
-	srv := startServer(t)
-	ingestFile(t, srv, testdataLog("access.log"))
+	t.Parallel()
+	srv := access.get(t)
 
 	r := runLynxDB(t, "--server", srv.BaseURL, "query", "--format", "json",
 		`source=main | where level = "ERROR" | stats count() as count`)
@@ -150,8 +155,8 @@ func TestServer_Query_WhereFilter(t *testing.T) {
 }
 
 func TestServer_Query_SortDescHead(t *testing.T) {
-	srv := startServer(t)
-	ingestFile(t, srv, testdataLog("access.log"))
+	t.Parallel()
+	srv := access.get(t)
 
 	r := runLynxDB(t, "--server", srv.BaseURL, "query", "--format", "json",
 		"source=main | stats count() as count by level | sort - count | head 3")
@@ -174,8 +179,8 @@ func TestServer_Query_SortDescHead(t *testing.T) {
 }
 
 func TestServer_Query_EvalComputedField(t *testing.T) {
-	srv := startServer(t)
-	ingestFile(t, srv, testdataLog("access.log"))
+	t.Parallel()
+	srv := access.get(t)
 
 	r := runLynxDB(t, "--server", srv.BaseURL, "query", "--format", "json",
 		`source=main | eval is_error = if(level = "ERROR", "yes", "no") | stats count() as count by is_error`)
@@ -204,8 +209,8 @@ func TestServer_Query_EvalComputedField(t *testing.T) {
 }
 
 func TestServer_Query_Dedup(t *testing.T) {
-	srv := startServer(t)
-	ingestFile(t, srv, testdataLog("access.log"))
+	t.Parallel()
+	srv := access.get(t)
 
 	r := runLynxDB(t, "--server", srv.BaseURL, "query", "--format", "json",
 		"source=main | dedup level")
@@ -230,8 +235,8 @@ func TestServer_Query_Dedup(t *testing.T) {
 }
 
 func TestServer_Query_Top3(t *testing.T) {
-	srv := startServer(t)
-	ingestFile(t, srv, testdataLog("access.log"))
+	t.Parallel()
+	srv := access.get(t)
 
 	r := runLynxDB(t, "--server", srv.BaseURL, "query", "--format", "json",
 		"source=main | top 3 level")
@@ -265,8 +270,8 @@ func TestServer_Query_Top3(t *testing.T) {
 }
 
 func TestServer_Format_JSON(t *testing.T) {
-	srv := startServer(t)
-	ingestFile(t, srv, testdataLog("access.log"))
+	t.Parallel()
+	srv := access.get(t)
 
 	r := runLynxDB(t, "--server", srv.BaseURL, "query", "--format", "json",
 		"source=main | head 10")
@@ -293,8 +298,8 @@ func TestServer_Format_JSON(t *testing.T) {
 }
 
 func TestServer_Format_CSV(t *testing.T) {
-	srv := startServer(t)
-	ingestFile(t, srv, testdataLog("access.log"))
+	t.Parallel()
+	srv := access.get(t)
 
 	r := runLynxDB(t, "--server", srv.BaseURL, "query", "--format", "csv",
 		"source=main | stats count() as count by level")
@@ -320,8 +325,8 @@ func TestServer_Format_CSV(t *testing.T) {
 }
 
 func TestServer_Format_Table(t *testing.T) {
-	srv := startServer(t)
-	ingestFile(t, srv, testdataLog("access.log"))
+	t.Parallel()
+	srv := access.get(t)
 
 	r := runLynxDB(t, "--server", srv.BaseURL, "query", "--format", "table",
 		"source=main | stats count() as count by level")
@@ -345,6 +350,7 @@ func TestServer_Format_Table(t *testing.T) {
 }
 
 func TestServer_Status_JSON(t *testing.T) {
+	t.Parallel()
 	srv := startServer(t)
 
 	r := runLynxDB(t, "--server", srv.BaseURL, "status", "--format", "json")
@@ -366,6 +372,7 @@ func TestServer_Status_JSON(t *testing.T) {
 }
 
 func TestServer_GracefulShutdown(t *testing.T) {
+	t.Parallel()
 	srv := startServer(t)
 
 	// Verify server is up.

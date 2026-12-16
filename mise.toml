@@ -40,7 +40,8 @@ run = "go test -tags e2e -count=1 -timeout 180s ./test/e2e/"
 
 [tasks."test:cli"]
 description = "Run the command line tests against a binary they build, golden files included"
-run = "go test -tags clitest -count=1 -timeout 600s ./test/cli/"
+# Most of each process lifetime is spent waiting for the race runtime to exit.
+run = "go test -tags clitest -parallel 12 -count=1 -timeout 600s ./test/cli/"
 
 [tasks."test:compat"]
 description = "Run the shipper compatibility tests; needs Docker"

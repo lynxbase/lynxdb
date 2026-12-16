@@ -78,6 +78,7 @@ func jsonFieldFloat(t *testing.T, stdout, field string) float64 {
 // Subquery Tests
 
 func TestComplex_Subquery_InFilter_MatchesDirectWhere(t *testing.T) {
+	t.Parallel()
 	// generateBackendEvents gives every ERROR event status 500, so the IN
 	// subquery selects exactly the ERROR level: n/5 events.
 	input := generateBackendEvents(50)
@@ -105,6 +106,7 @@ func TestComplex_Subquery_InFilter_MatchesDirectWhere(t *testing.T) {
 }
 
 func TestComplex_Subquery_Scalar_MatchesEventstats(t *testing.T) {
+	t.Parallel()
 	input := generateBackendEvents(50)
 
 	sub := runLynxDBWithStdin(t, input, "query", "--file", "-", "--format", "json",
@@ -132,6 +134,7 @@ func TestComplex_Subquery_Scalar_MatchesEventstats(t *testing.T) {
 // JOIN Tests
 
 func TestComplex_Join_ByField_Count(t *testing.T) {
+	t.Parallel()
 	// The left side has one row per service with its total; the right side one
 	// row per service with its errors. Every service of the fixture has ERROR
 	// events, so the inner join keeps all four services.
@@ -153,6 +156,7 @@ func TestComplex_Join_ByField_Count(t *testing.T) {
 // APPEND and UNION Tests
 
 func TestComplex_Append_TotalIsSum(t *testing.T) {
+	t.Parallel()
 	// Two one-row aggregates concatenated via append must emit both rows.
 	input := generateBackendEvents(50)
 
@@ -177,6 +181,7 @@ func TestComplex_Append_TotalIsSum(t *testing.T) {
 }
 
 func TestComplex_Union_CountIsSum(t *testing.T) {
+	t.Parallel()
 	input := generateBackendEvents(50)
 
 	r := runLynxDBWithStdin(t, input, "query", "--file", "-", "--format", "json",
@@ -195,6 +200,7 @@ func TestComplex_Union_CountIsSum(t *testing.T) {
 // Deep Pipeline Tests
 
 func TestComplex_DeepPipeline_CountsAddUp(t *testing.T) {
+	t.Parallel()
 	// where -> eval -> stats -> sort -> head -> eval -> fields; the groups of
 	// the non-INFO events must add up to the 40 WARN and ERROR events.
 	input := generateBackendEvents(100)
@@ -230,6 +236,7 @@ func TestComplex_DeepPipeline_CountsAddUp(t *testing.T) {
 }
 
 func TestComplex_DeepPipeline_SortOrderCorrect(t *testing.T) {
+	t.Parallel()
 	// stats -> eval -> sort desc -> head: error_rate must come out descending.
 	input := generateBackendEvents(50)
 
@@ -260,6 +267,7 @@ func TestComplex_DeepPipeline_SortOrderCorrect(t *testing.T) {
 // Nested Aggregation Tests
 
 func TestComplex_NestedAgg_TwoPhaseConsistent(t *testing.T) {
+	t.Parallel()
 	// stats -> eval -> stats: the second stats groups the services of the first.
 	input := generateBackendEvents(50)
 
@@ -288,6 +296,7 @@ func TestComplex_NestedAgg_TwoPhaseConsistent(t *testing.T) {
 // Eval Function Tests
 
 func TestComplex_EvalReplace_OutputIsValid(t *testing.T) {
+	t.Parallel()
 	input := generateBackendEvents(20)
 
 	r := runLynxDBWithStdin(t, input, "query", "--file", "-", "--format", "json",
@@ -317,6 +326,7 @@ func TestComplex_EvalReplace_OutputIsValid(t *testing.T) {
 }
 
 func TestComplex_EvalLike_PrefixAndSubstring(t *testing.T) {
+	t.Parallel()
 	input := generateBackendEvents(20)
 
 	r := runLynxDBWithStdin(t, input, "query", "--file", "-", "--format", "json",
@@ -340,6 +350,7 @@ func TestComplex_EvalLike_PrefixAndSubstring(t *testing.T) {
 }
 
 func TestComplex_EvalIsNotNull_NullHandling(t *testing.T) {
+	t.Parallel()
 	// Some events have error/amount_cents, others don't.
 	input := generateBackendEvents(20)
 
@@ -365,6 +376,7 @@ func TestComplex_EvalIsNotNull_NullHandling(t *testing.T) {
 }
 
 func TestComplex_EvalCoalesce(t *testing.T) {
+	t.Parallel()
 	input := generateBackendEvents(20)
 
 	r := runLynxDBWithStdin(t, input, "query", "--file", "-", "--format", "json",
@@ -393,6 +405,7 @@ func TestComplex_EvalCoalesce(t *testing.T) {
 // Percentile Aggregation Tests
 
 func TestComplex_Percentiles_Ordered(t *testing.T) {
+	t.Parallel()
 	input := generateBackendEvents(100)
 
 	r := runLynxDBWithStdin(t, input, "query", "--file", "-", "--format", "json",
@@ -417,6 +430,7 @@ func TestComplex_Percentiles_Ordered(t *testing.T) {
 // Search Expression Tests (AND, OR, NOT)
 
 func TestComplex_SearchTerms_CountMatchesRegexpWhere(t *testing.T) {
+	t.Parallel()
 	input := generateBackendEvents(50)
 
 	searchResult := runLynxDBWithStdin(t, input, "query", "--file", "-", "--format", "json",
@@ -443,6 +457,7 @@ func TestComplex_SearchTerms_CountMatchesRegexpWhere(t *testing.T) {
 }
 
 func TestComplex_SearchOR_ReturnsAtLeastOnePart(t *testing.T) {
+	t.Parallel()
 	input := generateBackendEvents(50)
 
 	onlyErrors := runLynxDBWithStdin(t, input, "query", "--file", "-", "--format", "json",
@@ -467,6 +482,7 @@ func TestComplex_SearchOR_ReturnsAtLeastOnePart(t *testing.T) {
 // WHERE BETWEEN Tests
 
 func TestComplex_WhereBetween_MinMaxInRange(t *testing.T) {
+	t.Parallel()
 	input := generateBackendEvents(50)
 
 	r := runLynxDBWithStdin(t, input, "query", "--file", "-", "--format", "json",
@@ -490,6 +506,7 @@ func TestComplex_WhereBetween_MinMaxInRange(t *testing.T) {
 // Streamstats Monotonicity Tests
 
 func TestComplex_Streamstats_CumulativeMonotonic(t *testing.T) {
+	t.Parallel()
 	input := generateBackendEvents(20)
 
 	r := runLynxDBWithStdin(t, input, "query", "--file", "-", "--format", "json",
@@ -520,6 +537,7 @@ func TestComplex_Streamstats_CumulativeMonotonic(t *testing.T) {
 // Dedup Multi-Field Tests
 
 func TestComplex_DedupMulti_CountMatchesDistinctGroups(t *testing.T) {
+	t.Parallel()
 	input := generateBackendEvents(50)
 
 	dedupResult := runLynxDBWithStdin(t, input, "query", "--file", "-", "--format", "json",
@@ -551,6 +569,7 @@ func TestComplex_DedupMulti_CountMatchesDistinctGroups(t *testing.T) {
 // CASE Eval -- No Null Buckets
 
 func TestComplex_EvalCase_NoNullBuckets(t *testing.T) {
+	t.Parallel()
 	// CASE with an else branch puts every event in a bucket.
 	input := generateBackendEvents(50)
 
@@ -583,6 +602,7 @@ func TestComplex_EvalCase_NoNullBuckets(t *testing.T) {
 // earliest/latest Aggregation Tests
 
 func TestComplex_EarliestLatest_ByGroup(t *testing.T) {
+	t.Parallel()
 	input := generateBackendEvents(50)
 
 	r := runLynxDBWithStdin(t, input, "query", "--file", "-", "--format", "json",
@@ -613,6 +633,7 @@ func TestComplex_EarliestLatest_ByGroup(t *testing.T) {
 // Large Input Stress Tests
 
 func TestComplex_LargeInput_5000Events_DeepPipeline(t *testing.T) {
+	t.Parallel()
 	input := generateBackendEvents(5000)
 
 	r := runLynxDBWithStdin(t, input, "query", "--file", "-", "--format", "json",
@@ -646,6 +667,7 @@ func TestComplex_LargeInput_5000Events_DeepPipeline(t *testing.T) {
 // String Function Tests
 
 func TestComplex_EvalStringFunctions_Chained(t *testing.T) {
+	t.Parallel()
 	input := generateBackendEvents(30)
 
 	r := runLynxDBWithStdin(t, input, "query", "--file", "-", "--format", "json",
@@ -676,6 +698,7 @@ func TestComplex_EvalStringFunctions_Chained(t *testing.T) {
 }
 
 func TestComplex_EvalStrftime_HourExtraction(t *testing.T) {
+	t.Parallel()
 	input := generateBackendEvents(30)
 
 	r := runLynxDBWithStdin(t, input, "query", "--file", "-", "--format", "json",
@@ -703,6 +726,7 @@ func TestComplex_EvalStrftime_HourExtraction(t *testing.T) {
 }
 
 func TestComplex_EvalCIDRMatch(t *testing.T) {
+	t.Parallel()
 	input := generateBackendEvents(20)
 
 	r := runLynxDBWithStdin(t, input, "query", "--file", "-", "--format", "json",
@@ -726,6 +750,7 @@ func TestComplex_EvalCIDRMatch(t *testing.T) {
 }
 
 func TestComplex_EvalTypeof(t *testing.T) {
+	t.Parallel()
 	input := generateBackendEvents(20)
 
 	r := runLynxDBWithStdin(t, input, "query", "--file", "-", "--format", "json",
@@ -748,6 +773,7 @@ func TestComplex_EvalTypeof(t *testing.T) {
 }
 
 func TestComplex_EvalTypeof_MessageIsString(t *testing.T) {
+	t.Parallel()
 	input := generateBackendEvents(20)
 
 	r := runLynxDBWithStdin(t, input, "query", "--file", "-", "--format", "json",
@@ -764,6 +790,7 @@ func TestComplex_EvalTypeof_MessageIsString(t *testing.T) {
 }
 
 func TestComplex_EvalConcat(t *testing.T) {
+	t.Parallel()
 	input := generateBackendEvents(20)
 
 	r := runLynxDBWithStdin(t, input, "query", "--file", "-", "--format", "json",
@@ -792,6 +819,7 @@ func TestComplex_EvalConcat(t *testing.T) {
 // Aggregation Shapes
 
 func TestComplex_SlowestServices(t *testing.T) {
+	t.Parallel()
 	input := generateBackendEvents(50)
 
 	r := runLynxDBWithStdin(t, input, "query", "--file", "-", "--format", "json",
@@ -813,6 +841,7 @@ func TestComplex_SlowestServices(t *testing.T) {
 }
 
 func TestComplex_ErrorsByService(t *testing.T) {
+	t.Parallel()
 	input := generateBackendEvents(50)
 
 	r := runLynxDBWithStdin(t, input, "query", "--file", "-", "--format", "json",
@@ -832,6 +861,7 @@ func TestComplex_ErrorsByService(t *testing.T) {
 }
 
 func TestComplex_Describe(t *testing.T) {
+	t.Parallel()
 	input := generateBackendEvents(30)
 
 	r := runLynxDBWithStdin(t, input, "query", "--file", "-", "--format", "json", `describe main`)
@@ -852,6 +882,7 @@ func TestComplex_Describe(t *testing.T) {
 }
 
 func TestComplex_XYseries_AllCellsPresent(t *testing.T) {
+	t.Parallel()
 	input := generateBackendEvents(50)
 
 	r := runLynxDBWithStdin(t, input, "query", "--file", "-", "--format", "json",
@@ -880,11 +911,8 @@ func TestComplex_XYseries_AllCellsPresent(t *testing.T) {
 // Server-Mode Cross-Index Tests
 
 func TestComplex_Server_CrossIndexCount_SumMatches(t *testing.T) {
-	srv := startServer(t)
-
-	ingestFileWithIndex(t, srv, testdataLog("backend_server.log"), "idx_backend")
-	ingestFileWithIndex(t, srv, testdataLog("frontend_console.log"), "idx_frontend")
-	ingestFileWithIndex(t, srv, testdataLog("nginx_access.log"), "idx_nginx")
+	t.Parallel()
+	srv := crossIndex.get(t)
 
 	backendCount := serverQueryCount(t, srv, "source=idx_backend | stats count() as count")
 	frontendCount := serverQueryCount(t, srv, "source=idx_frontend | stats count() as count")
@@ -900,11 +928,8 @@ func TestComplex_Server_CrossIndexCount_SumMatches(t *testing.T) {
 }
 
 func TestComplex_Server_CrossIndexAppend(t *testing.T) {
-	srv := startServer(t)
-
-	ingestFileWithIndex(t, srv, testdataLog("backend_server.log"), "idx_backend")
-	ingestFileWithIndex(t, srv, testdataLog("frontend_console.log"), "idx_frontend")
-	ingestFileWithIndex(t, srv, testdataLog("nginx_access.log"), "idx_nginx")
+	t.Parallel()
+	srv := crossIndex.get(t)
 
 	r := runLynxDB(t, "--server", srv.BaseURL, "query", "--format", "json",
 		`source=idx_backend | stats count() as backend_events | append [ source=idx_frontend | stats count() as frontend_events ] | append [ source=idx_nginx | stats count() as nginx_events ]`)
@@ -932,10 +957,9 @@ func TestComplex_Server_CrossIndexAppend(t *testing.T) {
 }
 
 func TestComplex_Server_CrossIndexUnion(t *testing.T) {
+	t.Parallel()
 	// backend_server.log = 26 events, audit_security.log = 27.
-	srv := startServer(t)
-	ingestFileWithIndex(t, srv, testdataLog("backend_server.log"), "idx_backend")
-	ingestFileWithIndex(t, srv, testdataLog("audit_security.log"), "idx_audit")
+	srv := audit.get(t)
 
 	r := runLynxDB(t, "--server", srv.BaseURL, "query", "--format", "json",
 		`union [ search source=idx_backend | stats count() as n ] [ search source=idx_audit | stats count() as n ]`)
@@ -958,9 +982,9 @@ func TestComplex_Server_CrossIndexUnion(t *testing.T) {
 }
 
 func TestComplex_Server_ScalarSubquery(t *testing.T) {
+	t.Parallel()
 	// backend_server.log has 6 events slower than its average duration.
-	srv := startServer(t)
-	ingestFileWithIndex(t, srv, testdataLog("backend_server.log"), "idx_backend")
+	srv := crossIndex.get(t)
 
 	r := runLynxDB(t, "--server", srv.BaseURL, "query", "--format", "json",
 		`source=idx_backend | where duration_ms > [ source=idx_backend | stats avg(duration_ms) ] | stats count() as n`)
@@ -976,10 +1000,8 @@ func TestComplex_Server_ScalarSubquery(t *testing.T) {
 }
 
 func TestComplex_Server_Join_CrossIndex(t *testing.T) {
-	srv := startServer(t)
-
-	ingestFileWithIndex(t, srv, testdataLog("backend_server.log"), "idx_backend")
-	ingestFileWithIndex(t, srv, testdataLog("audit_security.log"), "idx_audit")
+	t.Parallel()
+	srv := audit.get(t)
 
 	r := runLynxDB(t, "--server", srv.BaseURL, "query", "--format", "json",
 		`source=idx_backend | join type=inner service [ source=idx_audit | stats count() as audit_events by service ] | head 5`)
@@ -992,8 +1014,8 @@ func TestComplex_Server_Join_CrossIndex(t *testing.T) {
 // Server-Mode Query Patterns
 
 func TestComplex_Server_NestedAggregation(t *testing.T) {
-	srv := startServer(t)
-	ingestFile(t, srv, testdataLog("backend_server.log"))
+	t.Parallel()
+	srv := backend.get(t)
 
 	r := runLynxDB(t, "--server", srv.BaseURL, "query", "--format", "json",
 		`source=main | stats count() as events, avg(duration_ms) as avg_dur by service | eval is_slow = if(avg_dur > 500, "slow", "fast") | stats count() as svc_count by is_slow`)
@@ -1009,8 +1031,8 @@ func TestComplex_Server_NestedAggregation(t *testing.T) {
 }
 
 func TestComplex_Server_Percentiles(t *testing.T) {
-	srv := startServer(t)
-	ingestFile(t, srv, testdataLog("backend_server.log"))
+	t.Parallel()
+	srv := backend.get(t)
 
 	r := runLynxDB(t, "--server", srv.BaseURL, "query", "--format", "json",
 		`source=main | stats p50(duration_ms) as p50, p90(duration_ms) as p90, p99(duration_ms) as p99`)
@@ -1032,8 +1054,8 @@ func TestComplex_Server_Percentiles(t *testing.T) {
 }
 
 func TestComplex_Server_DeepPipeline(t *testing.T) {
-	srv := startServer(t)
-	ingestFile(t, srv, testdataLog("access.log"))
+	t.Parallel()
+	srv := access.get(t)
 
 	r := runLynxDB(t, "--server", srv.BaseURL, "query", "--format", "json",
 		`source=main | where level != "INFO" | eval host_prefix = lower(substring(host, 1, 4)) | stats count() as n, avg(response_time) as avg_rt by level, host_prefix | sort - n | eval quality = concat(level, "-", host_prefix) | fields quality, n, avg_rt`)
@@ -1057,8 +1079,8 @@ func TestComplex_Server_DeepPipeline(t *testing.T) {
 }
 
 func TestComplex_Server_EvalReplace(t *testing.T) {
-	srv := startServer(t)
-	ingestFile(t, srv, testdataLog("backend_server.log"))
+	t.Parallel()
+	srv := backend.get(t)
 
 	r := runLynxDB(t, "--server", srv.BaseURL, "query", "--format", "json",
 		`source=main | eval clean = replace(message, "[aeiou]", "*") | eval has_star = if(like(clean, "%*%"), "yes", "no") | stats count() by has_star`)
@@ -1074,8 +1096,8 @@ func TestComplex_Server_EvalReplace(t *testing.T) {
 }
 
 func TestComplex_Server_SearchAND(t *testing.T) {
-	srv := startServer(t)
-	ingestFile(t, srv, testdataLog("backend_server.log"))
+	t.Parallel()
+	srv := backend.get(t)
 
 	r := runLynxDB(t, "--server", srv.BaseURL, "query", "--format", "json",
 		`search source=main payment failed | stats count() as count`)
@@ -1091,8 +1113,8 @@ func TestComplex_Server_SearchAND(t *testing.T) {
 }
 
 func TestComplex_Server_SearchNOT(t *testing.T) {
-	srv := startServer(t)
-	ingestFile(t, srv, testdataLog("backend_server.log"))
+	t.Parallel()
+	srv := backend.get(t)
 
 	r := runLynxDB(t, "--server", srv.BaseURL, "query", "--format", "json",
 		`search source=main payment NOT success | stats count() as count`)
@@ -1108,8 +1130,8 @@ func TestComplex_Server_SearchNOT(t *testing.T) {
 }
 
 func TestComplex_Server_WhereBetween(t *testing.T) {
-	srv := startServer(t)
-	ingestFile(t, srv, testdataLog("backend_server.log"))
+	t.Parallel()
+	srv := backend.get(t)
 
 	r := runLynxDB(t, "--server", srv.BaseURL, "query", "--format", "json",
 		`source=main | where duration_ms between 50 and 6000 | stats min(duration_ms) as min_dur, max(duration_ms) as max_dur, count() as count`)
@@ -1147,8 +1169,8 @@ func TestComplex_Server_WhereBetween(t *testing.T) {
 }
 
 func TestComplex_Server_Patterns(t *testing.T) {
-	srv := startServer(t)
-	ingestFile(t, srv, testdataLog("backend_server.log"))
+	t.Parallel()
+	srv := backend.get(t)
 
 	r := runLynxDB(t, "--server", srv.BaseURL, "query", "--format", "json",
 		`source=main | patterns message | fields message, patterns_field | head 10`)

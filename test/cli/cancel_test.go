@@ -18,6 +18,7 @@ import (
 )
 
 func TestQueryInterruption(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name         string
 		poll, signal bool
@@ -69,7 +70,7 @@ func TestQueryInterruption(t *testing.T) {
 				ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 				defer cancel()
 				cmd := exec.CommandContext(ctx, lynxdbBin, args...)
-				cmd.Env = cleanEnv()
+				cmd.Env = cleanEnv(t.TempDir())
 				var stderr strings.Builder
 				cmd.Stderr = &stderr
 				if err := cmd.Start(); err != nil {
@@ -102,6 +103,7 @@ func TestQueryInterruption(t *testing.T) {
 }
 
 func TestJobsCancelResult(t *testing.T) {
+	t.Parallel()
 	for status, want := range map[string]string{"canceling": "still stopping", "done": "already finished (done)", "error": "already finished (error)", "canceled": "was canceled"} {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			fmt.Fprintf(w, `{"data":{"job_id":"qry_test","status":%q,"canceled":%t}}`, status, status == "canceled")
@@ -115,10 +117,11 @@ func TestJobsCancelResult(t *testing.T) {
 }
 
 func TestInterruptIdleQueryInput(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, lynxdbBin, "query", "source=main | stats count()", "--file", "-")
-	cmd.Env = cleanEnv()
+	cmd.Env = cleanEnv(t.TempDir())
 	in, err := cmd.StdinPipe()
 	if err != nil {
 		t.Fatal(err)
