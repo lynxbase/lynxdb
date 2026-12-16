@@ -55,7 +55,7 @@ func TestStatus_FailsWhenNotHealthy(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"uptime_seconds": 14, "total_events": 3}})
 	})
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"status": "degraded"}})
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"status": "degraded", "reasons": []string{"merges falling behind ingest"}}})
 	})
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
@@ -64,9 +64,14 @@ func TestStatus_FailsWhenNotHealthy(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "server is degraded") {
 		t.Fatalf("got %v, want a degraded server error", err)
 	}
-	var result map[string]any
-	if err := json.Unmarshal([]byte(stdout), &result); err != nil || result["health"] != "degraded" {
+	var result statusJSON
+	if err := json.Unmarshal([]byte(stdout), &result); err != nil || result.Health != "degraded" ||
+		len(result.Reasons) != 1 || result.Reasons[0] != "merges falling behind ingest" {
 		t.Errorf("status printed no status before failing: %q", stdout)
+	}
+	stdout, _, err = runCmd(t, "--server", srv.URL, "status", "--format", "table")
+	if err == nil || !strings.Contains(stdout, "merges falling behind ingest") {
+		t.Errorf("missing reason in table: %q", stdout)
 	}
 }
 

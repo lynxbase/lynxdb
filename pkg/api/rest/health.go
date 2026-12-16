@@ -1,0 +1,60 @@
+package rest
+
+import (
+	"github.com/prometheus/client_golang/prometheus"
+
+	"github.com/lynxbase/lynxdb/pkg/database"
+)
+
+type healthCheck struct {
+	reason, message string
+	active          bool
+}
+
+func healthChecks(h database.Health) []healthCheck {
+	return []healthCheck{
+		{"low_disk_space", "free disk space below the minimum", h.LowSpace},
+		{"disk_space_unknown", "cannot check free disk space", h.SpaceUnknown},
+		{"index_unavailable", "index set aside at startup", h.IndexUnavailable},
+		{"write_failed", "failed to write buffered events", h.WriteFailed},
+		{"retention_failed", "last retention pass failed", h.RetentionFailed},
+		{"merge_backlog", "merges falling behind ingest", h.MergesBehind},
+	}
+}
+
+func healthStatus(h database.Health) (string, []string) {
+	reasons := []string{}
+	for _, check := range healthChecks(h) {
+		if check.active {
+			reasons = append(reasons, check.message)
+		}
+	}
+	switch {
+	case h.WriteFailed:
+		return "unhealthy", reasons
+	case len(reasons) > 0:
+		return "degraded", reasons
+	default:
+		return "healthy", reasons
+	}
+}
+
+// Sample all reasons together at scrape time, even if nobody calls /health.
+type healthCollector struct {
+	db   *database.DB
+	desc *prometheus.Desc
+}
+
+func (c healthCollector) Describe(ch chan<- *prometheus.Desc) {
+	ch <- c.desc
+}
+
+func (c healthCollector) Collect(ch chan<- prometheus.Metric) {
+	for _, check := range healthChecks(c.db.Health()) {
+		var value float64
+		if check.active {
+			value = 1
+		}
+		ch <- prometheus.MustNewConstMetric(c.desc, prometheus.GaugeValue, value, check.reason)
+	}
+}

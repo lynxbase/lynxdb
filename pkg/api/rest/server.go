@@ -15,6 +15,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+
 	"github.com/lynxbase/lynxdb/pkg/auth"
 	"github.com/lynxbase/lynxdb/pkg/config"
 	"github.com/lynxbase/lynxdb/pkg/database"
@@ -162,6 +164,9 @@ func newServer(cfg Config, db *database.DB) (*Server, error) {
 
 	promMetrics := NewPrometheusMetrics()
 	promMetrics.CountExpired(db.Expired)
+	promMetrics.registry.MustRegister(healthCollector{db: db, desc: prometheus.NewDesc(
+		"lynxdb_health_reason", "Whether a server health problem is active.", []string{"reason"}, nil,
+	)})
 	s.promMetrics = promMetrics
 	promMetrics.SetListenerUp("es", false)
 	promMetrics.SetListenerUp("otlp_http", false)

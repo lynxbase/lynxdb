@@ -91,11 +91,13 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 // indexes and the jobs.
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	totals := sumStats(s.db.Stats())
+	status, reasons := healthStatus(s.db.Health())
 
 	data := map[string]interface{}{
 		"version":        buildinfo.Version,
 		"uptime_seconds": int(time.Since(s.started).Seconds()),
-		"health":         "healthy",
+		"health":         status,
+		"reasons":        reasons,
 		"storage": map[string]interface{}{
 			"used_bytes": totals.bytes,
 		},
@@ -123,8 +125,10 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	status, reasons := healthStatus(s.db.Health())
 	respondData(w, http.StatusOK, map[string]interface{}{
-		"status":  "healthy",
+		"status":  status,
+		"reasons": reasons,
 		"version": buildinfo.Version,
 	})
 }

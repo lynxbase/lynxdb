@@ -240,6 +240,7 @@ type ServerStatus struct {
 	Version       string           `json:"version"`
 	UptimeSeconds int              `json:"uptime_seconds"`
 	Health        string           `json:"health"`
+	Reasons       []string         `json:"reasons"`
 	Storage       StatusStorage    `json:"storage"`
 	Events        StatusEvents     `json:"events"`
 	Queries       StatusQueries    `json:"queries"`
@@ -269,7 +270,9 @@ type StatusRetention struct {
 
 // HealthResult is the response from Health().
 type HealthResult struct {
-	Status string `json:"status"`
+	Status  string   `json:"status"`
+	Reasons []string `json:"reasons"`
+	Version string   `json:"version,omitempty"`
 }
 
 // StatsResult is the response from Stats().
