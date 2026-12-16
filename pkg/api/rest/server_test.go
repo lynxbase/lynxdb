@@ -1158,14 +1158,11 @@ func TestQuery_ListJobs_FilterByStatus(t *testing.T) {
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
-	resp, err := http.Get(fmt.Sprintf("http://%s/api/v1/query/jobs?status=done", srv.Addr()))
-	if err != nil {
-		t.Fatalf("GET jobs: %v", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("status: got %d, want 200", resp.StatusCode)
+	for _, state := range []string{"done", "canceling"} {
+		url := fmt.Sprintf("http://%s/api/v1/query/jobs?status=%s", srv.Addr(), state)
+		if code, data := call(t, "GET", url, ""); code != 200 {
+			t.Fatalf("filter %s: %d %v", state, code, data)
+		}
 	}
 }
 
