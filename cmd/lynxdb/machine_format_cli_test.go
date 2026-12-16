@@ -78,7 +78,7 @@ func TestQueryServerMachineFormatsKeepDigits(t *testing.T) {
 	}
 	for _, format := range []string{"table", "markdown"} {
 		t.Run("aggregate "+format, func(t *testing.T) {
-			out, _, err := runCmd(t, "--server", srv.URL, "--quiet", "query", "--format", format,
+			out, _, err := runCmd(t, "--server", srv.URL, "--quiet", "--no-color", "query", "--format", format,
 				"source=main | stats avg(latency) as avg by host, id")
 			if err != nil {
 				t.Fatal(err)
