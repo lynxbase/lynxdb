@@ -3,6 +3,7 @@ package pipeline
 import (
 	"context"
 	"math"
+	"unsafe"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore/exec"
 	"github.com/lynxbase/lynxdb/pkg/event"
@@ -134,6 +135,7 @@ func (a *aggregator) keyRow(g int) map[string]event.Value {
 type AggregateIterator struct {
 	child   Iterator
 	agg     *aggregator
+	offset  int
 	emitted bool
 }
 
@@ -161,46 +163,57 @@ func (a *AggregateIterator) Close() error {
 }
 
 func (a *AggregateIterator) Next(ctx context.Context) (*Batch, error) {
-	if a.emitted {
-		return nil, nil
-	}
 	budget := mem.BudgetFrom(ctx)
-	row := map[string]event.Value{}
-	for {
-		if err := ctx.Err(); err != nil {
-			return nil, budget.Check(err)
-		}
-		batch, err := a.child.Next(ctx)
-		if err != nil {
-			return nil, budget.Check(err)
-		}
-		if batch == nil {
-			break
-		}
-		for i := 0; i < batch.Len; i++ {
-			batch.RowInto(i, row)
-			a.agg.add(a.agg.group(row), row)
-		}
-		if err := budget.Err(); err != nil {
-			return nil, err
-		}
-	}
-	if err := a.agg.acct.Flush(); err != nil {
+	if err := budget.Check(ctx.Err()); err != nil {
 		return nil, err
 	}
-	a.emitted = true
-	groups := len(a.agg.order)
-	if groups == 0 && len(a.agg.keys) == 0 {
-		// Without keys there is one group, also of no rows.
-		a.agg.order, groups = append(a.agg.order, ""), 1
+	if !a.emitted {
+		row := map[string]event.Value{}
+		for {
+			if err := ctx.Err(); err != nil {
+				return nil, budget.Check(err)
+			}
+			batch, err := a.child.Next(ctx)
+			if err != nil {
+				return nil, budget.Check(err)
+			}
+			if batch == nil {
+				break
+			}
+			for i := 0; i < batch.Len; i++ {
+				if i&1023 == 0 {
+					if err := budget.Check(ctx.Err()); err != nil {
+						return nil, err
+					}
+				}
+				batch.RowInto(i, row)
+				a.agg.add(a.agg.group(row), row)
+			}
+			if err := budget.Err(); err != nil {
+				return nil, err
+			}
+		}
+		if err := a.agg.acct.Flush(); err != nil {
+			return nil, err
+		}
+		a.emitted = true
+		groups := len(a.agg.order)
+		if groups == 0 && len(a.agg.keys) == 0 {
+			// Without keys there is one group, also of no rows.
+			a.agg.order = append(a.agg.order, "")
+		}
 	}
-	out := NewBatch(groups)
-	for g := 0; g < groups; g++ {
+	if a.offset == len(a.agg.order) {
+		return nil, nil
+	}
+	end := min(len(a.agg.order), a.offset+DefaultBatchSize)
+	out := NewBatch(end - a.offset)
+	for g := a.offset; g < end; g++ {
 		r := a.agg.keyRow(g)
 		a.agg.set(g, r)
 		out.AddRow(r)
 	}
-
+	a.offset = end
 	return out, nil
 }
 
@@ -249,6 +262,9 @@ func (e *EventStatsIterator) Close() error {
 }
 
 func (e *EventStatsIterator) Next(ctx context.Context) (*Batch, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if !e.emitted {
 		budget := mem.BudgetFrom(ctx)
 		for {
@@ -263,6 +279,11 @@ func (e *EventStatsIterator) Next(ctx context.Context) (*Batch, error) {
 				break
 			}
 			for i := 0; i < batch.Len; i++ {
+				if i&1023 == 0 {
+					if err := budget.Check(ctx.Err()); err != nil {
+						return nil, err
+					}
+				}
 				row := batch.Row(i)
 				g := e.agg.group(row)
 				e.agg.add(g, row)
@@ -350,6 +371,11 @@ func (s *StreamStatsIterator) Next(ctx context.Context) (*Batch, error) {
 	}
 	rows := make([]map[string]event.Value, batch.Len)
 	for i := range rows {
+		if i&1023 == 0 {
+			if err := budget.Check(ctx.Err()); err != nil {
+				return nil, err
+			}
+		}
 		row := batch.Row(i)
 		g := s.agg.group(row)
 		// The aggregates read the row before it gets their values, which
@@ -373,7 +399,12 @@ func (s *StreamStatsIterator) Next(ctx context.Context) (*Batch, error) {
 			recent = s.keep(recent, at)
 		}
 		s.agg.acc.Reset(g)
-		for _, r := range recent {
+		for j, r := range recent {
+			if j&1023 == 1023 {
+				if err := budget.Check(ctx.Err()); err != nil {
+					return nil, err
+				}
+			}
 			s.agg.acc.Add(g, r.args, r.at)
 		}
 		s.agg.set(g, row)
@@ -396,11 +427,14 @@ func (s *StreamStatsIterator) keep(recent []windowRow, at int64) []windowRow {
 		r = recent[0]
 		recent = append(recent[:0], recent[1:]...)
 	} else {
+		_ = s.agg.acct.Add(32 + int64(len(s.agg.args))*int64(unsafe.Sizeof(exec.Value{})))
 		r.args = make([]exec.Value, len(s.agg.args))
 	}
 	for i, v := range s.agg.args {
 		if v.Bytes != nil {
+			prev := cap(r.args[i].Bytes)
 			v.Bytes = append(r.args[i].Bytes[:0], v.Bytes...)
+			_ = s.agg.acct.Add(int64(cap(v.Bytes) - prev))
 		}
 		r.args[i] = v
 	}

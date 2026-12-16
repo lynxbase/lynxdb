@@ -5,11 +5,12 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
-	"slices"
 
+	"github.com/lynxbase/lynxdb/internal/querysort"
 	"github.com/lynxbase/lynxdb/pkg/colstore/exec"
 	"github.com/lynxbase/lynxdb/pkg/event"
 	"github.com/lynxbase/lynxdb/pkg/ir"
+	"github.com/lynxbase/lynxdb/pkg/mem"
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
 
@@ -79,6 +80,7 @@ func (r *chartRank) value() exec.Value {
 // series by the sum of ValueAgg across row keys, and folds or drops series
 // outside Limit without buffering input rows.
 type ChartSeriesIterator struct {
+	acct      mem.Account
 	child     Iterator
 	spec      ChartSeriesSpec
 	acc       *exec.Accumulator
@@ -110,9 +112,15 @@ func NewChartSeriesIterator(child Iterator, spec ChartSeriesSpec) (*ChartSeriesI
 	}, nil
 }
 
-func (c *ChartSeriesIterator) Init(ctx context.Context) error { return c.child.Init(ctx) }
+func (c *ChartSeriesIterator) Init(ctx context.Context) error {
+	b := mem.BudgetFrom(ctx)
+	c.acct.Init(b, "chart")
+	c.acc.SetBudget(b, "chart")
+	return c.child.Init(ctx)
+}
 
 func (c *ChartSeriesIterator) Close() error {
+	c.acct.ReleaseAll()
 	c.acc.Release()
 
 	return c.child.Close()
@@ -164,6 +172,9 @@ func (c *ChartSeriesIterator) Next(ctx context.Context) (*Batch, error) {
 			}
 			sid, seen := seriesMap[string(labelBytes)]
 			if !seen {
+				if err := c.acct.Add(128 + int64(len(labelBytes))); err != nil {
+					return nil, err
+				}
 				lbl := string(labelBytes)
 				sid = int32(len(seriesLabels))
 				seriesMap[lbl] = sid
@@ -178,6 +189,9 @@ func (c *ChartSeriesIterator) Next(ctx context.Context) (*Batch, error) {
 			c.key = binary.LittleEndian.AppendUint32(c.key, uint32(sid))
 			g, exists := groups[string(c.key)]
 			if !exists {
+				if err := c.acct.Add(96 + int64(len(c.key))); err != nil {
+					return nil, err
+				}
 				fullKey := string(c.key)
 				g = len(meta)
 				groups[fullKey] = g
@@ -186,6 +200,9 @@ func (c *ChartSeriesIterator) Next(ctx context.Context) (*Batch, error) {
 			at := c.readArgs(row)
 			c.acc.Add(g, c.args, at)
 		}
+	}
+	if err := c.acct.Flush(); err != nil {
+		return nil, err
 	}
 	c.emitted = true
 
@@ -201,10 +218,13 @@ func (c *ChartSeriesIterator) Next(ctx context.Context) (*Batch, error) {
 			ranks[i] = chartRank{id: int32(i), label: lbl}
 		}
 		for g := range meta {
+			if g&1023 == 0 && ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			c.vals = c.acc.Result(g, c.vals[:0])
 			ranks[meta[g].seriesID].add(c.vals[c.spec.ValueAgg])
 		}
-		slices.SortFunc(ranks, func(a, b chartRank) int {
+		if err := querysort.Sort(ctx, ranks, func(a, b chartRank) int {
 			if cmp := exec.Compare(a.value(), b.value(), !c.spec.Bottom, false); cmp != 0 {
 				return cmp
 			}
@@ -214,7 +234,9 @@ func (c *ChartSeriesIterator) Next(ctx context.Context) (*Batch, error) {
 				exec.Value{Kind: vec.KindString, Bytes: []byte(b.label)},
 				false, true,
 			)
-		})
+		}); err != nil {
+			return nil, err
+		}
 		kept := make([]bool, len(seriesLabels))
 		for i := 0; i < c.spec.Limit; i++ {
 			kept[ranks[i].id] = true
@@ -223,6 +245,9 @@ func (c *ChartSeriesIterator) Next(ctx context.Context) (*Batch, error) {
 		if !c.spec.UseOther {
 			surviving = make([]int, 0, len(meta))
 			for g := range meta {
+				if g&1023 == 0 && ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
 				if kept[meta[g].seriesID] {
 					surviving = append(surviving, g)
 				}
@@ -232,6 +257,9 @@ func (c *ChartSeriesIterator) Next(ctx context.Context) (*Batch, error) {
 			otherGroup := map[string]int{}
 			surviving = make([]int, 0, len(meta))
 			for g := range meta {
+				if g&1023 == 0 && ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
 				if kept[meta[g].seriesID] {
 					surviving = append(surviving, g)
 					if hasOther && meta[g].seriesID == otherSID {
@@ -240,6 +268,9 @@ func (c *ChartSeriesIterator) Next(ctx context.Context) (*Batch, error) {
 				}
 			}
 			for g := range meta {
+				if g&1023 == 0 && ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
 				if kept[meta[g].seriesID] {
 					continue
 				}
@@ -258,12 +289,18 @@ func (c *ChartSeriesIterator) Next(ctx context.Context) (*Batch, error) {
 	} else {
 		surviving = make([]int, len(meta))
 		for g := range meta {
+			if g&1023 == 0 && ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			surviving[g] = g
 		}
 	}
 
 	out := NewBatch(len(surviving))
-	for _, g := range surviving {
+	for i, g := range surviving {
+		if i&1023 == 0 && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		m := &meta[g]
 		r := make(map[string]event.Value, len(c.spec.RowKeys)+1+len(c.spec.Aggs))
 		key := []byte(m.rowKey)
