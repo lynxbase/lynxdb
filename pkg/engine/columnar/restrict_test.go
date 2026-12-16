@@ -28,11 +28,59 @@ func TestRestrictionAgreement(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	queries := []string{"describe a", "multisearch [search source=a] [search source=b]", "| union [search source=a] [search source=b]", "source=a", "source=a pinsecret", "source=a 4111", "source=a pinse*", "source=a \"pinsecret 4111\"", "source=a *nsec*", "source=a card=4111", "source=a ok", "source=a card!=4111"}
+	queries := []string{
+		"makeresults | eval card=1",
+		"describe a",
+		"multisearch [search source=a] [search source=b]",
+		"| union [search source=a] [search source=b]",
+		"source=a",
+		"source=a pinsecret",
+		"source=a 4111",
+		"source=a pinse*",
+		"source=a \"pinsecret 4111\"",
+		"source=a *nsec*",
+		"source=a card=4111",
+		"source=a ok",
+		"source=a card!=4111",
+	}
 	for _, cmd := range []string{
-		"fields *", "fields card", "fields user", "table *", "rename card as cc", "eval cc=card", "eval cc=json_extract(user,'$.email')", "spath input=user path=email output=cc", "flatten user",
-		"stats count() by card", "stats count()", "stats dc(card)", "stats values(card)", "timechart span=1h count() by card", "chart count() by card", "eventstats count(card) as n", "streamstats count(card) as n", "top card", "rare card", "dedup card", "sort card", "parse card '(?<cc>.*)'", "rex field=card \"(?<cc>.*)\"", "expand tags as tag", "fillnull with 'none' in card", "fields k,card | transpose", "addtotals", "regex card='pin.*'",
-		"append [search source=b]", "appendcol [stats count() as n]", "appendpipe [stats count() as n]", "lookup b k OUTPUT name", "where k in [source=b | fields k]", "where k not in [source=b | fields k]", "where exists [source=b | where k='z']", "where k = [source=b | fields k]", "where k in [source=b | where k in [source=a | fields k] | fields k]",
+		"fields *",
+		"fields card",
+		"fields user",
+		"table *",
+		"rename card as cc",
+		"eval cc=card",
+		"eval cc=json_extract(user,'$.email')",
+		"spath input=user path=email output=cc",
+		"flatten user",
+		"stats count() by card",
+		"stats count()",
+		"stats dc(card)",
+		"stats values(card)",
+		"timechart span=1h count() by card",
+		"chart count() by card",
+		"eventstats count(card) as n",
+		"streamstats count(card) as n",
+		"top card",
+		"rare card",
+		"dedup card",
+		"sort card",
+		"parse card '(?<cc>.*)'",
+		"rex field=card \"(?<cc>.*)\"",
+		"expand tags as tag",
+		"fillnull with 'none' in card",
+		"fields k,card | transpose",
+		"addtotals",
+		"regex card='pin.*'",
+		"append [search source=b]",
+		"appendcol [stats count() as n]",
+		"appendpipe [stats count() as n]",
+		"lookup b k OUTPUT name",
+		"where k in [source=b | fields k]",
+		"where k not in [source=b | fields k]",
+		"where exists [source=b | where k='z']",
+		"where k = [source=b | fields k]",
+		"where k in [source=b | where k in [source=a | fields k] | fields k]",
 	} {
 		queries = append(queries, "source=a | "+cmd)
 	}
@@ -133,7 +181,18 @@ func TestRestrictedPartitionedSubquery(t *testing.T) {
 	old := valueSetCardinalityThreshold
 	valueSetCardinalityThreshold = 1
 	defer func() { valueSetCardinalityThreshold = old }()
-	data := tableOf(t, `{"ts":1700000001000000,"team":"blue","k":"a"}`, `{"ts":1700000002000000,"team":"blue","k":"b"}`, `{"ts":1700000003000000,"team":"red","k":"c"}`)
+	tables := testTables{
+		"a": tableOf(t,
+			`{"ts":1700000001000000,"team":"blue","k":"a"}`,
+			`{"ts":1700000002000000,"team":"blue","k":"b"}`,
+			`{"ts":1700000003000000,"team":"blue","k":"c"}`,
+			`{"ts":1700000004000000,"team":"red","k":"d"}`),
+		"b": tableOf(t,
+			`{"ts":1700000001000000,"team":"blue","k":"a"}`,
+			`{"ts":1700000002000000,"team":"blue","k":"b"}`,
+			`{"ts":1700000003000000,"team":"red","k":"c"}`,
+			`{"ts":1700000004000000,"team":"blue","k":"d"}`),
+	}
 	p, err := (query.Policy{}).Narrow("team='blue'", []string{"team"})
 	if err != nil {
 		t.Fatal(err)
@@ -142,11 +201,45 @@ func TestRestrictedPartitionedSubquery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	res, err := Run(t.Context(), c.Plan, testTables{"a": data, "b": data}, Options{})
+	res, err := Run(t.Context(), c.Plan, tables, Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.Len() != 2 {
+	if res.Len() != 2 || res.Values("k")[0].AsString() != "b" || res.Values("k")[1].AsString() != "a" {
 		t.Fatal(res.Maps())
+	}
+}
+
+func TestRestrictedPage(t *testing.T) {
+	db, err := Open(testConfig(t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := appendTo(db, "a", []byte(`{"ts":1700000001000000,"team":"blue","k":"first"}
+{"ts":1700000002000000,"team":"blue","k":"second"}
+{"ts":1700000003000000,"team":"red","k":"denied"}
+`)); err != nil {
+		t.Fatal(err)
+	}
+	p, err := (query.Policy{}).Narrow("team='blue'", []string{"team"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := p.Compile("source=a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, accept := range []bool{true, false} {
+		res, err := db.QueryPage(t.Context(), c.Plan, Options{}, 1, func() bool { return accept })
+		if err != nil {
+			t.Fatal(err)
+		}
+		total, _ := res.Total()
+		rows := render(res.Maps())
+		if total != 2 || accept != (res.Len() == 1) || !strings.Contains(rows, "second") ||
+			strings.Contains(rows, "denied") || strings.Contains(rows, "team") {
+			t.Fatalf("accept=%t total=%d rows=%s", accept, total, rows)
+		}
 	}
 }

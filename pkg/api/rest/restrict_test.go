@@ -114,7 +114,22 @@ func TestRestrictionValidation(t *testing.T) {
 	defer stop()
 	base := "http://" + srv.Addr() + "/api/v1/query"
 	for _, route := range []string{base, base + "/stream"} {
-		for _, field := range []string{`"restrict":{"filtr":"true"}`, `"restrict":{"filter":"a ="}`, `"restrict":{"filter":"oops(x)=1"}`, `"restrict":{"filter":"x"}`, `"restrict":{"filter":"exists [source=x]"}`, `"restrict":{"hide":["a*b"]}`, `"restrict":null`, `"restrict":{}`, `"restrict":{"filter":null,"hide":["x"]}`, `"restrict":{"hide":["x"],"hide":[]}`, `"restrict":{"hide":["x"]},"restrict":{"filter":"true"}`, `"restrict":{"hide":["x"]},"reſtrict":{"filter":"true"}`, `"restric":{}`, `"extra_filters":"true"`} {
+		for _, field := range []string{
+			`"restrict":{"filtr":"true"}`,
+			`"restrict":{"filter":"a ="}`,
+			`"restrict":{"filter":"oops(x)=1"}`,
+			`"restrict":{"filter":"x"}`,
+			`"restrict":{"filter":"exists [source=x]"}`,
+			`"restrict":{"hide":["a*b"]}`,
+			`"restrict":null`,
+			`"restrict":{}`,
+			`"restrict":{"filter":null,"hide":["x"]}`,
+			`"restrict":{"hide":["x"],"hide":[]}`,
+			`"restrict":{"hide":["x"]},"restrict":{"filter":"true"}`,
+			`"restrict":{"hide":["x"]},"reſtrict":{"filter":"true"}`,
+			`"restric":{}`,
+			`"extra_filters":"true"`,
+		} {
 			code, obj := call(t, "POST", route, `{"q":"source=main",`+field+`}`)
 			if code != 400 || !strings.Contains(fmt.Sprint(obj), "VALIDATION_ERROR") || strings.Contains(field, "filtr") && !strings.Contains(fmt.Sprint(obj), "filtr") {
 				t.Errorf("%s: %d %v", field, code, obj)
