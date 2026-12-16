@@ -141,6 +141,9 @@ func TestQueryGet(t *testing.T) {
 			t.Errorf("method = %s, want GET", r.Method)
 		}
 
+		if r.URL.Query().Get("timeout") != "500ms" {
+			t.Errorf("timeout: %s", r.URL)
+		}
 		q := r.URL.Query().Get("q")
 		if q != "search source=main error" {
 			t.Errorf("q = %q, want search source=main error", q)
@@ -158,7 +161,7 @@ func TestQueryGet(t *testing.T) {
 	defer srv.Close()
 
 	c := NewClient(WithBaseURL(srv.URL))
-	result, err := c.QueryGet(context.Background(), "search source=main error", "-1h", "", 100)
+	result, err := c.QueryGetWithTimeout(context.Background(), "search source=main error", "-1h", "", 100, "500ms")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -71,6 +71,9 @@ func (c *Client) PollJob(ctx context.Context, jobID string, progressFn func(*Job
 		case "done":
 			return c.jobResultToQueryResult(job)
 		case "error":
+			if e := job.Error; e != nil && e.Code != "" {
+				return nil, &APIError{HTTPStatus: http.StatusOK, Code: ErrorCode(e.Code), Message: e.Message, Suggestion: e.Suggestion}
+			}
 			msg := "query failed"
 			if job.Error != nil {
 				msg = job.Error.Message

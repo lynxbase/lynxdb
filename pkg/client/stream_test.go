@@ -110,10 +110,11 @@ func TestQueryStream_StripsUnsupportedFields(t *testing.T) {
 
 	c := NewClient(WithBaseURL(srv.URL))
 	meta, err := c.QueryStream(context.Background(), QueryRequest{
-		Q:      "source=main | head 10",
-		Limit:  10,
-		Offset: 20,
-		Format: "json",
+		Q:       "source=main | head 10",
+		Limit:   10,
+		Offset:  20,
+		Timeout: "500ms",
+		Format:  "json",
 	}, func(_ json.RawMessage) error {
 		return nil
 	})
@@ -122,6 +123,9 @@ func TestQueryStream_StripsUnsupportedFields(t *testing.T) {
 	}
 	if meta == nil || meta.Total != 1 {
 		t.Fatalf("meta = %+v, want total=1", meta)
+	}
+	if rawBody["timeout"] != "500ms" {
+		t.Fatalf("timeout: %v", rawBody)
 	}
 	if _, ok := rawBody["limit"]; ok {
 		t.Fatalf("request body unexpectedly included limit: %v", rawBody)

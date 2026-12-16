@@ -42,6 +42,7 @@ type QueryRequest struct {
 	ExactTotal bool         `json:"exact_total,omitempty"`
 	Offset     int          `json:"offset,omitempty"`
 	Format     string       `json:"format,omitempty"`
+	Timeout    string       `json:"timeout,omitempty"`
 	Wait       *float64     `json:"wait,omitempty"`
 }
 
