@@ -3,10 +3,11 @@ package physical
 import (
 	"context"
 	"fmt"
-	"slices"
 	"sort"
 	"strings"
+	"unsafe"
 
+	"github.com/lynxbase/lynxdb/internal/querysort"
 	"github.com/lynxbase/lynxdb/pkg/colstore/exec"
 	"github.com/lynxbase/lynxdb/pkg/engine/pipeline"
 	"github.com/lynxbase/lynxdb/pkg/event"
@@ -37,6 +38,9 @@ func (m *mapIterator) Next(ctx context.Context) (*pipeline.Batch, error) {
 		}
 		var out []map[string]event.Value
 		for i := 0; i < in.Len; i++ {
+			if i&255 == 0 && ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			out = append(out, m.f(in.Row(i))...)
 		}
 		if len(out) > 0 {
@@ -45,18 +49,20 @@ func (m *mapIterator) Next(ctx context.Context) (*pipeline.Batch, error) {
 	}
 }
 
+type blockingOp func(context.Context, *mem.Account, []map[string]event.Value) ([]map[string]event.Value, error)
+
 // blockingIterator collects its whole input and emits f's result.
 type blockingIterator struct {
 	child pipeline.Iterator
 	batch int
-	f     func([]map[string]event.Value) []map[string]event.Value
+	f     blockingOp
 	out   []map[string]event.Value
 	off   int
 	done  bool
 	acct  mem.Account
 }
 
-func newBlockingIterator(child pipeline.Iterator, batch int, f func([]map[string]event.Value) []map[string]event.Value) *blockingIterator {
+func newBlockingIterator(child pipeline.Iterator, batch int, f blockingOp) *blockingIterator {
 	return &blockingIterator{child: child, batch: batch, f: f}
 }
 
@@ -76,40 +82,21 @@ func (b *blockingIterator) Close() error {
 func (b *blockingIterator) Next(ctx context.Context) (*pipeline.Batch, error) {
 	if !b.done {
 		budget := mem.BudgetFrom(ctx)
-		var rows []map[string]event.Value
-		for {
-			if err := ctx.Err(); err != nil {
-				b.acct.ReleaseAll()
-
-				return nil, budget.Check(err)
-			}
-			in, err := b.child.Next(ctx)
-			if err != nil {
-				b.acct.ReleaseAll()
-
-				return nil, budget.Check(err)
-			}
-			if in == nil {
-				break
-			}
-			for i := 0; i < in.Len; i++ {
-				prevCap := cap(rows)
-				r := in.Row(i)
-				rows = append(rows, r)
-				if err := b.acct.Add(pipeline.RowBytes(r) + 8*int64(cap(rows)-prevCap)); err != nil {
-					b.acct.ReleaseAll()
-
-					return nil, err
-				}
-			}
-		}
-		if err := b.acct.Flush(); err != nil {
-			b.acct.ReleaseAll()
-
+		rows, err := pipeline.DrainInto(ctx, b.child, &b.acct)
+		if err != nil {
 			return nil, err
 		}
-		b.out = b.f(rows)
+		b.out, err = b.f(ctx, &b.acct, rows)
+		if err != nil {
+			return nil, budget.Check(err)
+		}
+		if err := b.acct.Flush(); err != nil {
+			return nil, err
+		}
 		b.done = true
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	if b.off >= len(b.out) {
 		return nil, nil
@@ -120,22 +107,35 @@ func (b *blockingIterator) Next(ctx context.Context) (*pipeline.Batch, error) {
 	return batch, nil
 }
 
-func sortByTimeDesc(rows []map[string]event.Value) []map[string]event.Value {
+func sortByTimeDesc(ctx context.Context, acct *mem.Account, rows []map[string]event.Value) ([]map[string]event.Value, error) {
 	// The times are converted once per row, and the rows sorted with them.
 	type timed struct {
 		at  exec.Value
 		row map[string]event.Value
 	}
+	size := int64(len(rows)) * int64(unsafe.Sizeof(timed{}))
+	if err := acct.ReserveNow(size); err != nil {
+		return nil, err
+	}
+	defer acct.Release(size)
 	byTime := make([]timed, len(rows))
 	for i, r := range rows {
+		if i&1023 == 0 && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		byTime[i].at, _ = pipeline.ExecValue(r[ir.TimeColumn], nil)
 		byTime[i].row = r
 	}
-	slices.SortStableFunc(byTime, func(a, b timed) int { return exec.Compare(a.at, b.at, true, false) })
+	if err := querysort.Stable(ctx, byTime, func(a, b timed) int { return exec.Compare(a.at, b.at, true, false) }); err != nil {
+		return nil, err
+	}
 	for i := range byTime {
+		if i&4095 == 0 && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		rows[i] = byTime[i].row
 	}
-	return rows
+	return rows, nil
 }
 
 func hasObjectPrefix(name, prefix string) bool {
@@ -215,7 +215,11 @@ func (z *zipIterator) Init(ctx context.Context) error {
 	if err := z.left.Init(ctx); err != nil {
 		return err
 	}
-	return z.right.Init(ctx)
+	if err := z.right.Init(ctx); err != nil {
+		z.left.Close()
+		return err
+	}
+	return nil
 }
 
 func (z *zipIterator) Close() error {
@@ -229,8 +233,11 @@ func (z *zipIterator) Close() error {
 }
 
 func (z *zipIterator) Next(ctx context.Context) (*pipeline.Batch, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if !z.loaded {
-		rows, err := pipeline.CollectAllInto(ctx, z.right, &z.acct)
+		rows, err := pipeline.DrainInto(ctx, z.right, &z.acct)
 		if err != nil {
 			return nil, err
 		}
@@ -376,12 +383,20 @@ type joinIterator struct {
 	cond                *pipeline.Expr
 	batch               int
 
-	table    map[string][]int
-	rows     []map[string]event.Value
-	matched  []bool
-	built    bool
-	tailDone bool
-	acct     mem.Account
+	table   map[string][]int
+	rows    []map[string]event.Value
+	matched []bool
+	built   bool
+	// A left row can span many output batches. A cross join uses the
+	// candidate offset directly as a right row number.
+	input                     *pipeline.Batch
+	leftRow, scratch          map[string]event.Value
+	candidates                []int
+	pos, candidate, end, tail int
+	hits                      int64
+	leftDone                  bool
+	buildBytes, probeBytes    int64
+	acct                      mem.Account
 }
 
 func (j *joinIterator) Init(ctx context.Context) error {
@@ -389,10 +404,17 @@ func (j *joinIterator) Init(ctx context.Context) error {
 	if err := j.left.Init(ctx); err != nil {
 		return err
 	}
-	return j.right.Init(ctx)
+	if err := j.right.Init(ctx); err != nil {
+		j.left.Close()
+		return err
+	}
+	j.leftRow = make(map[string]event.Value)
+	j.scratch = make(map[string]event.Value)
+	return nil
 }
 
 func (j *joinIterator) Close() error {
+	j.input, j.leftRow, j.scratch, j.candidates = nil, nil, nil, nil
 	j.rows = nil
 	j.matched = nil
 	j.table = nil
@@ -406,13 +428,16 @@ func (j *joinIterator) Close() error {
 
 func (j *joinIterator) build(ctx context.Context) error {
 	budget := mem.BudgetFrom(ctx)
-	rows, err := pipeline.CollectAllInto(ctx, j.right, &j.acct)
+	rows, err := pipeline.DrainInto(ctx, j.right, &j.acct)
 	if err != nil {
 		return err
 	}
 	j.rows = rows
 	// Reserve matched slice and initial hash table bucket capacity before allocating.
-	baseBytes := int64(len(rows)) + int64(len(rows))*48
+	baseBytes := int64(len(rows))
+	if len(j.leftKeys) > 0 {
+		baseBytes += int64(len(rows)) * 48
+	}
 	if err := j.acct.ReserveNow(baseBytes); err != nil {
 		j.rows = nil
 		j.acct.ReleaseAll()
@@ -420,6 +445,10 @@ func (j *joinIterator) build(ctx context.Context) error {
 		return err
 	}
 	j.matched = make([]bool, len(rows))
+	if len(j.leftKeys) == 0 {
+		j.built = true
+		return nil
+	}
 	j.table = make(map[string][]int, len(rows))
 	for i, r := range rows {
 		if i&0x3FF == 0 {
@@ -460,7 +489,8 @@ func (j *joinIterator) build(ctx context.Context) error {
 }
 
 func (j *joinIterator) combine(l, r map[string]event.Value) map[string]event.Value {
-	out := make(map[string]event.Value, len(l)+len(r))
+	out := j.scratch
+	clear(out)
 	for k, v := range l {
 		out[k] = v
 	}
@@ -490,114 +520,194 @@ func (j *joinIterator) condTrue(row map[string]event.Value) bool {
 	return j.cond.True(row)
 }
 
-func (j *joinIterator) candidates(l map[string]event.Value) []int {
+func (j *joinIterator) startRow() {
+	j.input.RowInto(j.pos, j.leftRow)
+	j.pos++
+	j.hits, j.candidate = 0, 0
 	if len(j.leftKeys) == 0 {
-		all := make([]int, len(j.rows))
-		for i := range all {
-			all[i] = i
-		}
-		return all
+		j.end = len(j.rows)
+		return
 	}
-	k, null := keyOf(j.leftKeys, l)
-	if null {
-		return nil
+	j.candidates = nil
+	if key, null := keyOf(j.leftKeys, j.leftRow); !null {
+		j.candidates = j.table[key]
 	}
-	return j.table[k]
+	j.end = len(j.candidates)
 }
 
 func (j *joinIterator) Next(ctx context.Context) (*pipeline.Batch, error) {
+	budget := mem.BudgetFrom(ctx)
+	if err := budget.Check(ctx.Err()); err != nil {
+		return nil, err
+	}
 	if !j.built {
 		if err := j.build(ctx); err != nil {
 			return nil, err
 		}
+		j.buildBytes = j.acct.Held()
 	}
+	// The consumer owns the preceding output from here on.
+	if err := j.acct.SetNow(j.buildBytes + j.probeBytes); err != nil {
+		return nil, err
+	}
+	out := pipeline.NewBatch(j.batch)
+	charged := 0
 	kind := j.spec.Kind
-	for {
-		in, err := j.left.Next(ctx)
-		if err != nil {
-			return nil, err
-		}
-		if in == nil {
-			break
-		}
-		var out []map[string]event.Value
-		for i := 0; i < in.Len; i++ {
-			l := in.Row(i)
-			hits := int64(0)
-			for _, ri := range j.candidates(l) {
-				combined := j.combine(l, j.rows[ri])
-				if !j.condTrue(combined) {
-					continue
+	for steps := 0; out.Len < j.batch; steps++ {
+		if steps&255 == 0 {
+			if err := budget.Check(ctx.Err()); err != nil {
+				return nil, err
+			}
+			if budget != nil && out.Len != charged {
+				charged = out.Len
+				if err := j.acct.SetNow(j.buildBytes + j.probeBytes + pipeline.BatchBytes(out)); err != nil {
+					return nil, err
 				}
+			}
+		}
+		if j.leftDone {
+			if (kind != ir.JoinRight && kind != ir.JoinFull) || j.tail == len(j.rows) {
+				break
+			}
+			i := j.tail
+			j.tail++
+			if !j.matched[i] {
+				out.AddRow(j.combine(nil, j.rows[i]))
+			}
+			continue
+		}
+		if j.candidate == j.end {
+			if j.input == nil || j.pos == j.input.Len {
+				in, err := j.left.Next(ctx)
+				if err != nil {
+					return nil, err
+				}
+				j.input, j.pos = in, 0
+				j.leftDone = in == nil
+				if budget != nil {
+					j.probeBytes = pipeline.BatchBytes(in)
+					if err := j.acct.SetNow(j.buildBytes + j.probeBytes + pipeline.BatchBytes(out)); err != nil {
+						return nil, err
+					}
+				}
+				continue
+			}
+			j.startRow()
+		}
+		if j.candidate < j.end {
+			ri := j.candidate
+			if len(j.leftKeys) > 0 {
+				ri = j.candidates[ri]
+			}
+			j.candidate++
+			combined := j.combine(j.leftRow, j.rows[ri])
+			if j.condTrue(combined) {
 				j.matched[ri] = true
-				hits++
+				j.hits++
 				switch kind {
 				case ir.JoinSemi, ir.JoinAnti:
+					j.candidate = j.end
 				default:
-					out = append(out, combined)
-				}
-				if kind == ir.JoinSemi || kind == ir.JoinAnti || (j.spec.MaxMatches > 0 && hits >= j.spec.MaxMatches) {
-					break
+					out.AddRow(combined)
+					if j.spec.MaxMatches > 0 && j.hits >= j.spec.MaxMatches {
+						j.candidate = j.end
+					}
 				}
 			}
+		}
+		if j.candidate == j.end {
 			switch {
-			case kind == ir.JoinSemi && hits > 0, kind == ir.JoinAnti && hits == 0:
-				out = append(out, l)
-			case hits == 0 && (kind == ir.JoinLeft || kind == ir.JoinFull):
-				out = append(out, j.combine(l, nil))
+			case kind == ir.JoinSemi && j.hits > 0, kind == ir.JoinAnti && j.hits == 0:
+				out.AddRow(j.leftRow)
+			case j.hits == 0 && (kind == ir.JoinLeft || kind == ir.JoinFull):
+				out.AddRow(j.combine(j.leftRow, nil))
 			}
 		}
-		if len(out) > 0 {
-			return pipeline.BatchFromRows(out), nil
+	}
+	if out.Len == 0 {
+		return nil, nil
+	}
+	if budget != nil {
+		if err := j.acct.SetNow(j.buildBytes + j.probeBytes + pipeline.BatchBytes(out)); err != nil {
+			return nil, err
 		}
 	}
-	if !j.tailDone && (kind == ir.JoinRight || kind == ir.JoinFull) {
-		j.tailDone = true
-		var out []map[string]event.Value
-		for i, r := range j.rows {
-			if !j.matched[i] {
-				out = append(out, j.combine(nil, r))
-			}
-		}
-		if len(out) > 0 {
-			return pipeline.BatchFromRows(out), nil
-		}
-	}
-	return nil, nil
+	return out, nil
 }
 
-func unnestRow(x *ir.Unnest) func(map[string]event.Value) []map[string]event.Value {
-	target := x.Field
-	if x.As != "" {
-		target = x.As
+// unnestIterator keeps the remainder of an array across output batches.
+type unnestIterator struct {
+	child      pipeline.Iterator
+	spec       *ir.Unnest
+	batch, pos int
+	input      *pipeline.Batch
+	row        map[string]event.Value
+	elems      []event.Value
+	acct       mem.Account
+}
+
+func (u *unnestIterator) Init(ctx context.Context) error {
+	u.acct.Init(mem.BudgetFrom(ctx), "unnest")
+	u.row = make(map[string]event.Value)
+	return u.child.Init(ctx)
+}
+func (u *unnestIterator) Close() error {
+	u.input, u.row, u.elems = nil, nil, nil
+	u.acct.ReleaseAll()
+	return u.child.Close()
+}
+func (u *unnestIterator) Next(ctx context.Context) (*pipeline.Batch, error) {
+	target := u.spec.As
+	if target == "" {
+		target = u.spec.Field
 	}
-	return func(row map[string]event.Value) []map[string]event.Value {
-		v := row[x.Field]
-		if v.Type() != event.FieldTypeArray {
-			if x.As != "" && x.As != x.Field {
-				row[target] = v
+	out := pipeline.NewBatch(u.batch)
+	for out.Len < u.batch {
+		if out.Len&255 == 0 && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if len(u.elems) == 0 {
+			if u.input == nil || u.pos == u.input.Len {
+				if out.Len > 0 {
+					break
+				}
+				in, err := u.child.Next(ctx)
+				if err != nil || in == nil {
+					return nil, err
+				}
+				u.input, u.pos = in, 0
+				if mem.BudgetFrom(ctx) != nil {
+					if err := u.acct.SetNow(pipeline.BatchBytes(in)); err != nil {
+						return nil, err
+					}
+				}
+				continue
 			}
-			return []map[string]event.Value{row}
-		}
-		elems := v.AsArray()
-		if len(elems) == 0 {
-			row[target] = event.NullValue()
-			return []map[string]event.Value{row}
-		}
-		if x.Limit > 0 && len(elems) > x.Limit {
-			elems = elems[:x.Limit]
-		}
-		out := make([]map[string]event.Value, len(elems))
-		for i, e := range elems {
-			r := make(map[string]event.Value, len(row))
-			for k, val := range row {
-				r[k] = val
+			u.input.RowInto(u.pos, u.row)
+			u.pos++
+			v := u.row[u.spec.Field]
+			if v.Type() != event.FieldTypeArray {
+				if target != u.spec.Field {
+					u.row[target] = v
+				}
+				out.AddRow(u.row)
+				continue
 			}
-			r[target] = e
-			out[i] = r
+			u.elems = v.AsArray()
+			if limit := u.spec.Limit; limit > 0 && len(u.elems) > limit {
+				u.elems = u.elems[:limit]
+			}
+			if len(u.elems) == 0 {
+				u.row[target] = event.NullValue()
+				out.AddRow(u.row)
+				continue
+			}
 		}
-		return out
+		u.row[target] = u.elems[0]
+		u.elems = u.elems[1:]
+		out.AddRow(u.row)
 	}
+	return out, nil
 }
 
 func flattenRow(x *ir.FlattenObject) func(map[string]event.Value) []map[string]event.Value {
@@ -656,10 +766,13 @@ func flattenRow(x *ir.FlattenObject) func(map[string]event.Value) []map[string]e
 	}
 }
 
-func columnsOf(rows []map[string]event.Value) []string {
+func columnsOf(ctx context.Context, rows []map[string]event.Value) ([]string, error) {
 	seen := map[string]bool{}
 	var out []string
-	for _, r := range rows {
+	for indexRow, r := range rows {
+		if indexRow&255 == 0 && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		keys := make([]string, 0, len(r))
 		for k := range r {
 			keys = append(keys, k)
@@ -672,19 +785,28 @@ func columnsOf(rows []map[string]event.Value) []string {
 			}
 		}
 	}
-	return out
+	return out, nil
 }
 
-func transposeRows(x *ir.Transpose) func([]map[string]event.Value) []map[string]event.Value {
-	return func(rows []map[string]event.Value) []map[string]event.Value {
+func transposeRows(x *ir.Transpose) blockingOp {
+	return func(ctx context.Context, acct *mem.Account, rows []map[string]event.Value) ([]map[string]event.Value, error) {
 		if len(rows) > x.MaxRows {
 			rows = rows[:x.MaxRows]
 		}
-		cols := columnsOf(rows)
+		cols, err := columnsOf(ctx, rows)
+		if err != nil {
+			return nil, err
+		}
 		out := make([]map[string]event.Value, 0, len(cols))
 		for _, c := range cols {
 			r := map[string]event.Value{x.HeaderColumn: event.StringValue(c)}
 			for i, in := range rows {
+				if i&1023 == 0 && ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				if err := acct.Add(96); err != nil {
+					return nil, err
+				}
 				v, ok := in[c]
 				if !ok {
 					v = event.NullValue()
@@ -693,7 +815,7 @@ func transposeRows(x *ir.Transpose) func([]map[string]event.Value) []map[string]
 			}
 			out = append(out, r)
 		}
-		return out
+		return out, nil
 	}
 }
 
@@ -706,7 +828,7 @@ func numeric(v event.Value) (float64, bool) {
 	return exec.Number(x)
 }
 
-func totalsRows(x *ir.Totals) func([]map[string]event.Value) []map[string]event.Value {
+func totalsRows(x *ir.Totals) blockingOp {
 	include := func(name string) bool {
 		if len(x.Fields) == 0 {
 			return !strings.HasPrefix(name, "_")
@@ -718,10 +840,13 @@ func totalsRows(x *ir.Totals) func([]map[string]event.Value) []map[string]event.
 		}
 		return false
 	}
-	return func(rows []map[string]event.Value) []map[string]event.Value {
+	return func(ctx context.Context, acct *mem.Account, rows []map[string]event.Value) ([]map[string]event.Value, error) {
 		colSums := map[string]float64{}
 		colInt := map[string]bool{}
-		for _, r := range rows {
+		for indexRow, r := range rows {
+			if indexRow&255 == 0 && ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			var rowSum float64
 			has := false
 			for k, v := range r {
@@ -735,12 +860,18 @@ func totalsRows(x *ir.Totals) func([]map[string]event.Value) []map[string]event.
 				rowSum += f
 				has = true
 				if _, seen := colInt[k]; !seen {
+					if err := acct.Add(96); err != nil {
+						return nil, err
+					}
 					colInt[k] = true
 				}
 				colInt[k] = colInt[k] && v.Type() == event.FieldTypeInt
 				colSums[k] += f
 			}
 			if x.RowTotals && has {
+				if err := acct.Add(64); err != nil {
+					return nil, err
+				}
 				r[x.RowColumn] = numberValue(rowSum)
 			}
 		}
@@ -758,7 +889,7 @@ func totalsRows(x *ir.Totals) func([]map[string]event.Value) []map[string]event.
 			}
 			rows = append(rows, total)
 		}
-		return rows
+		return rows, nil
 	}
 }
 
@@ -769,12 +900,15 @@ func numberValue(f float64) event.Value {
 	return event.FloatValue(f)
 }
 
-func combineRows(field string) func([]map[string]event.Value) []map[string]event.Value {
-	return func(rows []map[string]event.Value) []map[string]event.Value {
+func combineRows(field string) blockingOp {
+	return func(ctx context.Context, acct *mem.Account, rows []map[string]event.Value) ([]map[string]event.Value, error) {
 		index := map[string]int{}
 		var out []map[string]event.Value
 		var vals [][]event.Value
-		for _, r := range rows {
+		for indexRow, r := range rows {
+			if indexRow&255 == 0 && ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			keys := make([]string, 0, len(r))
 			for k := range r {
 				if k != field {
@@ -790,11 +924,15 @@ func combineRows(field string) func([]map[string]event.Value) []map[string]event
 			i, ok := index[key]
 			if !ok {
 				i = len(out)
+				if err := acct.Add(int64(len(key)) + 80); err != nil {
+					return nil, err
+				}
 				index[key] = i
 				out = append(out, r)
 				vals = append(vals, nil)
 			}
 			v := r[field]
+			prev := cap(vals[i])
 			switch v.Type() {
 			case event.FieldTypeNull:
 			case event.FieldTypeArray:
@@ -802,11 +940,17 @@ func combineRows(field string) func([]map[string]event.Value) []map[string]event
 			default:
 				vals[i] = append(vals[i], v)
 			}
+			if err := acct.Add(int64(cap(vals[i])-prev) * int64(unsafe.Sizeof(v))); err != nil {
+				return nil, err
+			}
 		}
 		for i, r := range out {
+			if i&1023 == 0 && ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			r[field] = event.ArrayValue(vals[i])
 		}
-		return out
+		return out, nil
 	}
 }
 

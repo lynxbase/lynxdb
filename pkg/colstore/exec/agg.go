@@ -290,6 +290,9 @@ func (a *aggWorker) spill() {
 	}
 	if !a.plan.sharedOnly {
 		for g := 0; g < a.groups; g++ {
+			if g&1023 == 0 && a.w.x.check() != nil {
+				return
+			}
 			a.stage(a.table.KeyHash(g), 0, false, a.table.Key(g), a.words[g*a.stride:(g+1)*a.stride])
 		}
 	}

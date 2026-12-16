@@ -113,6 +113,9 @@ func (h *havingEval) run(q *query, in []colVec, n int) []colVec {
 		h.out[c].reset()
 	}
 	for i := 0; i < n; i++ {
+		if i&1023 == 0 && h.post.x.check() != nil {
+			return nil
+		}
 		if !h.test(q.having, i) {
 			continue
 		}

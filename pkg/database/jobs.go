@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/lynxbase/lynxdb/pkg/engine/columnar"
+	"github.com/lynxbase/lynxdb/pkg/ir"
 	"github.com/lynxbase/lynxdb/pkg/mem"
 	"github.com/lynxbase/lynxdb/pkg/query"
 )
@@ -20,17 +21,22 @@ import (
 type JobState string
 
 const (
-	JobRunning  JobState = "running"
-	JobDone     JobState = "done"
-	JobFailed   JobState = "error"
-	JobCanceled JobState = "canceled"
+	JobCanceling JobState = "canceling"
+	JobRunning   JobState = "running"
+	JobDone      JobState = "done"
+	JobFailed    JobState = "error"
+	JobCanceled  JobState = "canceled"
 )
 
 // Job is a query that runs apart from the request that started it.
 type Job struct {
-	ID      string
-	Query   string
-	Started time.Time
+	// Plan and PolicyID are fixed at submission, including for detached jobs.
+	Plan     *ir.Plan
+	PolicyID [32]byte
+	KeyID    string
+	ID       string
+	Query    string
+	Started  time.Time
 
 	cancel context.CancelFunc
 	done   chan struct{}
@@ -71,7 +77,7 @@ func (j *Job) Status() JobStatus {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	st := JobStatus{ID: j.ID, Query: j.Query, State: j.state, Started: j.Started, Err: j.err}
-	if j.state == JobRunning {
+	if j.finished.IsZero() {
 		st.Elapsed = time.Since(j.Started)
 	} else {
 		st.Elapsed = j.finished.Sub(j.Started)
@@ -112,8 +118,15 @@ func (j *Job) acceptPage() bool {
 	return j.pageAccepted
 }
 
-// Cancel stops the job.
-func (j *Job) Cancel() { j.cancel() }
+// Cancel requests a stop. Done closes after the workers and their slot are released.
+func (j *Job) Cancel() {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.state == JobRunning {
+		j.state = JobCanceling
+		j.cancel()
+	}
+}
 
 // MemoryUsed returns the bytes currently charged to the job's memory budget.
 func (j *Job) MemoryUsed() int64 { return j.budget.Used() }
@@ -132,9 +145,14 @@ func (j *Job) releaseResultLocked() {
 	}
 }
 
-func (j *Job) finish(res *columnar.Result, resBytes int64, err error) {
+func (j *Job) finish(ctx context.Context, release func(), res *columnar.Result, resBytes int64, err error) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
+	// Serialize the last cancellation check with Cancel and terminal publication.
+	err = queryError(ctx, j.budget, err)
+	if err != nil {
+		j.budget.Release(resBytes)
+	}
 	j.finished = time.Now()
 	j.err = err
 	if err == nil && res != nil {
@@ -154,6 +172,8 @@ func (j *Job) finish(res *columnar.Result, resBytes int64, err error) {
 	default:
 		j.state = JobFailed
 	}
+	release()
+	close(j.done)
 }
 
 // Submit starts a query as a job that runs until it finishes, Cancel stops
@@ -163,45 +183,18 @@ func (db *DB) Submit(c *query.Compiled, src string, opts QueryOptions) (*Job, er
 	if err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	var budget *mem.Budget
-	if limit := db.queryMemoryLimit(opts); limit > 0 {
-		budget = mem.NewBudget(limit, cancel)
-		ctx = mem.WithBudget(ctx, budget)
-	}
-	j := &Job{ID: newJobID(), Query: src, Started: time.Now(), cancel: cancel,
+	ctx, cancel, budget := db.queryContext(context.Background(), opts)
+	j := &Job{Plan: c.Plan, PolicyID: c.PolicyID, KeyID: opts.KeyID, ID: newJobID(), Query: src, Started: time.Now(), cancel: cancel,
 		done: make(chan struct{}), state: JobRunning, budget: budget}
 	db.jobs.add(j)
 	if opts.PageBound > 0 {
 		opts.acceptPage = j.acceptPage
 	}
 	go func() {
-		defer close(j.done)
-		defer cancel()
-		defer release()
-		var res *columnar.Result
-		var resBytes int64
-		var err error
-		// The outer recovery covers result accounting too. It runs before
-		// j.done closes, so the failed job is recorded before waiters wake.
-		defer func() {
-			if r := recover(); r != nil {
-				stack := debug.Stack()
-				db.panics.Add(1)
-				db.log.Error("job panicked", "query_id", j.ID, "panic", fmt.Sprint(r), "stack", string(stack))
-				res, resBytes, err = nil, 0, &PanicError{QueryID: j.ID, Value: r, Stack: stack}
-				j.finish(res, resBytes, err)
-			}
-		}()
-		res, err = db.queryRecovered(ctx, j.ID, c, opts)
-		err = budget.Check(err)
-		if err == nil && res != nil && budget != nil {
-			resBytes = res.RetainedBytes()
-			if err2 := budget.Reserve(resBytes, "result"); err2 != nil {
-				res, err, resBytes = nil, err2, 0
-			}
-		}
-		j.finish(res, resBytes, err)
+		// queryRecovered turns a panic into a PanicError, so the failure is
+		// recorded before finish closes done and wakes the waiters.
+		res, resBytes, err := db.queryRecovered(ctx, j.ID, c, opts, budget)
+		j.finish(ctx, release, res, resBytes, err)
 	}()
 
 	return j, nil
@@ -223,16 +216,16 @@ func (e *PanicError) Error() string {
 // queryRecovered runs db.query and turns a panic on the calling goroutine
 // into a PanicError, which it logs with the stack. The defers of the query
 // run while the panic unwinds, before this one recovers it.
-func (db *DB) queryRecovered(ctx context.Context, id string, c *query.Compiled, opts QueryOptions) (res *columnar.Result, err error) {
+func (db *DB) queryRecovered(ctx context.Context, id string, c *query.Compiled, opts QueryOptions, budget *mem.Budget) (res *columnar.Result, held int64, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			stack := debug.Stack()
 			db.panics.Add(1)
 			db.log.Error("query panicked", "query_id", id, "panic", fmt.Sprint(r), "stack", string(stack))
-			res, err = nil, &PanicError{QueryID: id, Value: r, Stack: stack}
+			res, held, err = nil, 0, &PanicError{QueryID: id, Value: r, Stack: stack}
 		}
 	}()
-	return db.query(ctx, c, opts)
+	return db.query(ctx, c, opts, budget)
 }
 
 // Panics is the number of query panics recovered since the database opened.
@@ -314,7 +307,7 @@ func (js *jobs) expire(t time.Time) {
 	defer js.mu.Unlock()
 	for id, j := range js.byID {
 		j.mu.Lock()
-		old := j.state != JobRunning && j.finished.Before(t)
+		old := !j.finished.IsZero() && j.finished.Before(t)
 		if old {
 			j.releaseResultLocked()
 		}

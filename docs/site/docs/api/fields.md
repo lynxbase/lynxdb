@@ -9,6 +9,8 @@ description: The field catalog and the top values of a field.
 
 These endpoints describe stored data for field lists and completion. Any valid key can call them when authentication is on. Listing fields first syncs the open stores. Field-value queries also see buffered events.
 
+Both routes accept the [`restrict` URL parameter](./query.md#row-and-field-restrictions). Listing restricted fields scans visible events to exclude names found only in denied rows. A hidden field returns an empty values list.
+
 ## GET /fields
 
 Lists the fields the indexes hold, each with the indexes that hold it, sorted by name.

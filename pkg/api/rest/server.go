@@ -351,7 +351,7 @@ func newServer(cfg Config, db *database.DB) (*Server, error) {
 	// Build middleware chain (execution order, outer → inner):
 	// Recovery → RequestID → Logging → Auth → RateLimit → MaxBody → DualLimit → mux.
 	// Auth runs before rate limiting so unauthenticated requests don't consume quota.
-	var handler http.Handler = mux
+	var handler http.Handler = restrictRoutes(mux)
 	handler = s.esIndexHeadMiddleware(handler)
 	handler = bodyLimits(cfg.Ingest, promMetrics, handler)
 	handler = MaxBodyMiddleware(int64(cfg.Ingest.MaxBodySize), handler)

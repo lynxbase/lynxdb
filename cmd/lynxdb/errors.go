@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/lynxbase/lynxdb/internal/ui"
 	"github.com/lynxbase/lynxdb/pkg/client"
@@ -131,6 +132,11 @@ func renderErrorWithLynx(err error, showLynx bool) {
 		renderSadLynxForError()
 	}
 
+	var stopped *queryStopError
+	if errors.As(err, &stopped) {
+		ui.Stderr.RenderError(stopped)
+		return
+	}
 	var qe *queryError
 	if errors.As(err, &qe) {
 		var apiErr *client.APIError
@@ -367,4 +373,32 @@ func extractPositionFromError(msg string) int {
 	}
 
 	return col - 1
+}
+
+type queryStopError struct {
+	cause   error
+	message string
+}
+
+func (e *queryStopError) Error() string { return e.message }
+func (e *queryStopError) Unwrap() error { return e.cause }
+
+func interruptedQuery(cause error, timeout time.Duration, id string, c *client.Client) error {
+	msg := "query interrupted"
+	if errors.Is(cause, context.DeadlineExceeded) {
+		msg = "query timed out after " + timeout.String()
+	}
+	if id != "" {
+		// The polling deadline has expired. Give DELETE its own time for
+		// the server's one-second wait and the round trip.
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		result, err := c.CancelJob(ctx, id)
+		if err != nil {
+			msg += fmt.Sprintf("; could not confirm cancellation of job %s: %v", id, err)
+		} else {
+			msg += "; job " + id + " " + cancelMessage(result)
+		}
+	}
+	return &queryStopError{cause: cause, message: msg}
 }

@@ -118,23 +118,24 @@ func premapped(n ir.Node) ir.Node {
 			}
 		}
 	}
+	// The executor groups by the columns as stored, whatever type the
+	// computed ones have, so the first aggregate reads them untyped. The
+	// second aggregate keeps the type of each computed group.
 	between := func(first ir.Node) ir.Node {
+		if fa, ok := first.(*ir.Aggregate); ok {
+			for i, g := range fa.Groups {
+				if slices.Contains(mapped, g.Name) {
+					fa.Groups[i].Expr = &ir.FieldRef{Name: g.Name, T: ir.Any}
+				}
+			}
+		}
 		for i := len(chain) - 1; i >= 0; i-- {
 			first = &ir.Compute{Input: first, Assigns: chain[i].Assigns}
 		}
 
 		return first
 	}
-	// The executor groups by the columns as stored, whatever type the
-	// computed ones have.
-	stored := *agg
-	stored.Groups = slices.Clone(agg.Groups)
-	for i, g := range stored.Groups {
-		if slices.Contains(mapped, g.Name) {
-			stored.Groups[i].Expr = &ir.FieldRef{Name: g.Name, T: ir.Any}
-		}
-	}
-	if two, ok := inTwo(&stored, input, nil, between); ok {
+	if two, ok := inTwo(agg, input, nil, between); ok {
 		return two
 	}
 

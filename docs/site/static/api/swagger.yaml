@@ -71,6 +71,8 @@ paths:
   # QUERY
 
   /api/v1/query:
+    parameters:
+      - $ref: '#/components/parameters/Restrict'
     post:
       operationId: queryPost
       tags: [Query]
@@ -247,6 +249,8 @@ paths:
           $ref: '#/components/responses/ExecutionError'
 
   /api/v1/query/stream:
+    parameters:
+      - $ref: '#/components/parameters/Restrict'
     post:
       operationId: queryStream
       tags: [Query]
@@ -256,7 +260,7 @@ paths:
         `{"__meta": {"total", "took_ms"}}`. A query that fails, at compile time or while running,
         answers with the normal error envelope and status. Needs `query` scope.
 
-        Accepts `q`/`query`, `from`/`earliest` and `to`/`latest`.
+        Accepts `q`/`query`, `from`/`earliest`, `to`/`latest` and `restrict`.
         `limit`, `offset`, `wait`, and `format` are rejected with `400 VALIDATION_ERROR`.
         No row cap applies; use `head` in the query.
         Closing the connection while the query runs cancels it.
@@ -290,6 +294,8 @@ paths:
           $ref: '#/components/responses/ExecutionError'
 
   /api/v1/query/explain:
+    parameters:
+      - $ref: '#/components/parameters/Restrict'
     get:
       operationId: queryExplain
       tags: [Query]
@@ -355,6 +361,8 @@ paths:
           description: The catalog has not changed
 
   /api/v1/query/jobs:
+    parameters:
+      - $ref: '#/components/parameters/Restrict'
     get:
       operationId: listJobs
       tags: [Query]
@@ -366,7 +374,7 @@ paths:
           in: query
           schema:
             type: string
-            enum: [running, done, error, canceled]
+            enum: [running, canceling, done, error, canceled]
       responses:
         '200':
           description: Jobs
@@ -379,13 +387,14 @@ paths:
 
   /api/v1/query/jobs/{id}:
     parameters:
+      - $ref: '#/components/parameters/Restrict'
       - $ref: '#/components/parameters/JobID'
     get:
       operationId: getJob
       tags: [Query]
       summary: State and result of a job
       description: |
-        A running job carries `progress`; a done job carries `results`, limited to `query.default_result_limit` rows,
+        A running or canceling job carries `progress`; a done job carries `results`, limited to `query.default_result_limit` rows,
         unless its own request took the whole answer (a sync or hybrid query answered in time), when it keeps none;
         a failed or canceled job carries `error`. Needs `query` scope.
       responses:
@@ -402,8 +411,9 @@ paths:
       tags: [Query]
       summary: Cancel a job
       description: |
-        Cancels the job and waits up to a second for it to stop. `canceled` is `true` when the job was running.
-        Needs `admin` scope.
+        Waits up to one second for workers to stop. If still stopping, the job reports
+        `canceling` without `completed_at`. Only a terminal `canceled` job returns `canceled: true`.
+        A query key can cancel its own jobs. Admin, full and root keys can cancel any job.
       responses:
         '200':
           description: The job after the request
@@ -411,12 +421,16 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/CancelJobResponse'
+        '403':
+          $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
 
   # SCHEMA
 
   /api/v1/histogram:
+    parameters:
+      - $ref: '#/components/parameters/Restrict'
     get:
       operationId: histogram
       tags: [Schema]
@@ -458,6 +472,8 @@ paths:
           $ref: '#/components/responses/ValidationError'
 
   /api/v1/fields:
+    parameters:
+      - $ref: '#/components/parameters/Restrict'
     get:
       operationId: listFields
       tags: [Schema]
@@ -486,6 +502,8 @@ paths:
                 $ref: '#/components/schemas/FieldsResponse'
 
   /api/v1/fields/{name}/values:
+    parameters:
+      - $ref: '#/components/parameters/Restrict'
     get:
       operationId: fieldValues
       tags: [Schema]
@@ -1443,6 +1461,16 @@ components:
       description: '`Splunk <token>`, with an API key of `ingest` scope'
 
   parameters:
+    Restrict:
+      in: query
+      name: restrict
+      description: |
+        URL-encoded JSON applied before the body restriction. Job list and status requests require the original
+        layers in order, repeating this parameter for a second layer. Other routes accept one.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Restriction'
     From:
       name: from
       in: query
@@ -1837,9 +1865,38 @@ components:
             hashed_for:
               type: string
               description: What kept a plan laid out for sort key order from running in it
+    Restriction:
+      type: object
+      additionalProperties: false
+      description: |
+        Each index read filters before hiding. A missing comparison operand gives unknown.
+        Invalid restrictions and unknown fields return `400 VALIDATION_ERROR`.
+      anyOf:
+        - required: [filter]
+        - required: [hide]
+          properties:
+            hide:
+              minItems: 1
+      properties:
+        filter:
+          type: string
+          minLength: 1
+          description: Boolean PPL where condition without subqueries
+        hide:
+          type: array
+          description: Exact names include descendants. A trailing star matches a prefix. _time must remain visible.
+          items:
+            type: string
+            minLength: 1
+      example:
+        filter: 'team="payments"'
+        hide: [team, card, 'user.*']
     QueryRequest:
       type: object
+      additionalProperties: false
       properties:
+        restrict:
+          $ref: '#/components/schemas/Restriction'
         q:
           type: string
           description: The PPL query; required unless `query` is set
@@ -1876,7 +1933,10 @@ components:
     QueryStreamRequest:
       type: object
       description: '`limit`, `offset`, `wait`, and `format` are rejected with `400 VALIDATION_ERROR`.'
+      additionalProperties: false
       properties:
+        restrict:
+          $ref: '#/components/schemas/Restriction'
         q:
           type: string
         query:
@@ -1942,7 +2002,7 @@ components:
       properties:
         status:
           type: string
-          enum: [running, done, error, canceled]
+          enum: [running, canceling, done, error, canceled]
         elapsed_ms:
           type: integer
     JobHandleResponse:
@@ -1958,7 +2018,7 @@ components:
               type: string
             status:
               type: string
-              enum: [running]
+              enum: [running, canceling, done, error, canceled]
             progress:
               $ref: '#/components/schemas/JobProgress'
         meta:
@@ -1984,7 +2044,7 @@ components:
               type: string
             status:
               type: string
-              enum: [running, done, error, canceled]
+              enum: [running, canceling, done, error, canceled]
             query:
               type: string
             created_at:
@@ -2040,9 +2100,12 @@ components:
               type: string
             status:
               type: string
+              enum: [canceling, canceled, done, error]
             canceled:
               type: boolean
+              description: True only after cancellation has completed
             completed_at:
+              description: Absent while workers are stopping
               type: string
               format: date-time
     ExplainResponse:
@@ -2514,6 +2577,7 @@ components:
               properties:
                 active:
                   type: integer
+                  description: Admitted queries including streams and jobs still stopping
             retention:
               type: object
               properties:
@@ -2556,6 +2620,8 @@ components:
               type: object
               properties:
                 running:
+                  type: integer
+                canceling:
                   type: integer
                 done:
                   type: integer

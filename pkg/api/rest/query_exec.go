@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/lynxbase/lynxdb/pkg/auth"
 	"github.com/lynxbase/lynxdb/pkg/database"
 	"github.com/lynxbase/lynxdb/pkg/engine/columnar"
 	"github.com/lynxbase/lynxdb/pkg/engine/physical"
@@ -24,22 +25,34 @@ type compiledQuery struct {
 
 // compileQuery compiles src and parses the from and to of its request; it
 // writes the error response and reports false when either fails.
-func compileQuery(w http.ResponseWriter, src, from, to string) (*compiledQuery, bool) {
-	c, err := query.Compile(src)
+func compileQuery(w http.ResponseWriter, r *http.Request, src string, req QueryRequest) (*compiledQuery, bool) {
+	p := requestPolicy(r)
+	if req.Restrict != nil {
+		var err error
+		p, err = narrowPolicy(p, req.Restrict)
+		if err != nil {
+			respondError(w, ErrCodeValidationError, http.StatusBadRequest, err.Error())
+			return nil, false
+		}
+	}
+	c, err := p.Compile(src)
 	if err != nil {
 		if _, ok := ppl.AsError(err); ok {
-			respondQueryFailure(w, err)
+			respondQueryFailure(w, err, p.Active())
 		} else {
 			respondError(w, ErrCodePlanningError, http.StatusBadRequest, err.Error())
 		}
 		return nil, false
 	}
-	opts, err := queryTimeRange(from, to)
+	opts, err := queryTimeRange(req.effectiveFrom(), req.effectiveTo())
 	if err != nil {
 		respondError(w, ErrCodeValidationError, http.StatusBadRequest, err.Error())
 		return nil, false
 	}
 
+	if key := auth.KeyInfoFromContext(r.Context()); key != nil {
+		opts.KeyID = key.ID
+	}
 	return &compiledQuery{src: src, c: c, opts: opts}, true
 }
 
@@ -99,6 +112,8 @@ func queryErrorCode(err error) (ErrorCode, int) {
 	var ue *physical.UnsupportedError
 	var me *mem.LimitError
 	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return ErrCodeQueryTimeout, http.StatusUnprocessableEntity
 	case errors.As(err, &me):
 		return ErrCodeQueryMemoryLimit, http.StatusUnprocessableEntity
 	case errors.As(err, &ue):
@@ -118,7 +133,7 @@ func queryErrorCode(err error) (ErrorCode, int) {
 
 // respondQueryFailure writes the error response for an error a query
 // compiled or ran into.
-func respondQueryFailure(w http.ResponseWriter, err error) {
+func respondQueryFailure(w http.ResponseWriter, err error, restricted bool) {
 	if pe, ok := ppl.AsError(err); ok {
 		respondCompileError(w, pe)
 		return
@@ -128,7 +143,23 @@ func respondQueryFailure(w http.ResponseWriter, err error) {
 		// A query slot frees the instant any running query finishes.
 		w.Header().Set("Retry-After", "1")
 	}
-	respondError(w, code, status, err.Error())
+	respondError(w, code, status, queryErrorMessage(code, err, restricted))
+}
+
+// Storage errors can include raw column names, values and block locations.
+// A restricted caller can only see diagnostics with a known public format.
+func queryErrorMessage(code ErrorCode, err error, restricted bool) string {
+	if restricted {
+		switch code {
+		case ErrCodeQueryTimeout:
+			return "restricted query timed out"
+		case ErrCodeExecutionError:
+			return "restricted query execution failed"
+		case ErrCodeQueryMemoryLimit:
+			return "restricted query exceeded query.max_memory"
+		}
+	}
+	return err.Error()
 }
 
 // respondCompileError writes a PPL compile error with its kind, position,

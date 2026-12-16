@@ -138,7 +138,7 @@ Every command prints its flags and examples with `lynxdb <command> --help`.
 | 5 | The query timed out (`--timeout`, the CLI's 6-minute default, or a server timeout) |
 | 6 | The query returned no rows and `--fail-on-empty` was set |
 | 7 | The API key is missing, invalid or lacks the scope for the request |
-| 130 | Interrupted with Ctrl+C (the shell reports a process stopped by `SIGINT` as 130) |
+| 130 | Interrupted with Ctrl+C or, for queries, `SIGTERM` |
 
 [PPL errors](../ppl/errors.md) lists the compile error codes and their messages.
 

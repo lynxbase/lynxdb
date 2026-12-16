@@ -9,6 +9,7 @@ import (
 
 	"github.com/lynxbase/lynxdb/internal/output"
 	"github.com/lynxbase/lynxdb/internal/ui"
+	"github.com/lynxbase/lynxdb/pkg/client"
 )
 
 func init() {
@@ -45,7 +46,7 @@ func newJobsCmd() *cobra.Command {
 	}
 
 	f := cmd.Flags()
-	f.StringVar(&status, "status", "", "Filter by status: running, done, error")
+	f.StringVar(&status, "status", "", "Filter by status: running, canceling, canceled, done, error")
 	f.BoolVar(&cancel, "cancel", false, "Cancel a running job")
 
 	return cmd
@@ -142,11 +143,28 @@ func runJobDetail(jobID string) error {
 func runJobCancel(jobID string) error {
 	ctx := context.Background()
 
-	if err := apiClient().CancelJob(ctx, jobID); err != nil {
+	result, err := apiClient().CancelJob(ctx, jobID)
+	if err != nil {
 		return err
 	}
 
-	printSuccess("Canceled job %s", jobID)
+	if isJSONFormat() {
+		return printJSON(result)
+	}
+	printMeta("Job %s %s", jobID, cancelMessage(result))
 
 	return nil
+}
+
+func cancelMessage(result *client.CancelJobResult) string {
+	switch result.Status {
+	case "canceled":
+		return "was canceled"
+	case "running", "canceling":
+		return "is still stopping"
+	case "done", "error":
+		return "already finished (" + result.Status + ")"
+	default:
+		return "has an unknown cancellation status"
+	}
 }

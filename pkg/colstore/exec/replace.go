@@ -225,6 +225,11 @@ func (w *worker) evalRegexpReplaceDict(
 
 	offs, data := src.Offsets, src.Data
 	for code := 0; code < entries; code++ {
+		if code&1023 == 0 {
+			if err := w.x.check(); err != nil {
+				return operand{}, err
+			}
+		}
 		entOffs[code] = uint32(len(entData))
 		v := data[offs[code]:offs[code+1]]
 		if len(v) < minLen {
@@ -278,6 +283,11 @@ func (w *worker) evalRegexpReplaceRows(
 		_ = offs[n]
 		j := 0
 		for ; j < n && fb.dictMode; j++ {
+			if j&1023 == 0 {
+				if err := w.x.check(); err != nil {
+					return operand{}, err
+				}
+			}
 			v := data[offs[j]:offs[j+1]]
 			if len(v) < minLen {
 				fb.put(j, v)
@@ -297,6 +307,11 @@ func (w *worker) evalRegexpReplaceRows(
 			_ = outOffs[n]
 			outData := c.Data
 			for ; j < n; j++ {
+				if j&1023 == 0 {
+					if err := w.x.check(); err != nil {
+						return operand{}, err
+					}
+				}
 				outOffs[j] = uint32(len(outData))
 				v := data[offs[j]:offs[j+1]]
 				if len(v) < minLen {
@@ -328,6 +343,11 @@ func (w *worker) evalRegexpReplaceRows(
 		sel := idx[:n]
 		j := 0
 		for ; j < n && fb.dictMode; j++ {
+			if j&1023 == 0 {
+				if err := w.x.check(); err != nil {
+					return operand{}, err
+				}
+			}
 			r := sel[j]
 			v := data[offs[r]:offs[r+1]]
 			if len(v) < minLen {
@@ -348,6 +368,11 @@ func (w *worker) evalRegexpReplaceRows(
 			_ = outOffs[n]
 			outData := c.Data
 			for ; j < n; j++ {
+				if j&1023 == 0 {
+					if err := w.x.check(); err != nil {
+						return operand{}, err
+					}
+				}
 				outOffs[j] = uint32(len(outData))
 				r := sel[j]
 				v := data[offs[r]:offs[r+1]]
@@ -380,6 +405,11 @@ func (w *worker) evalRegexpReplaceRows(
 		words := vec.BitmapWords(n)
 		vld := src.Valid
 		for wi := 0; wi < words; wi++ {
+			if wi&15 == 0 {
+				if err := w.x.check(); err != nil {
+					return operand{}, err
+				}
+			}
 			word := vld[wi]
 			if word == 0 {
 				continue
@@ -402,6 +432,11 @@ func (w *worker) evalRegexpReplaceRows(
 
 	default:
 		for j := 0; j < n; j++ {
+			if j&1023 == 0 {
+				if err := w.x.check(); err != nil {
+					return operand{}, err
+				}
+			}
 			r := j
 			if gather {
 				r = int(idx[j])
@@ -497,6 +532,11 @@ func (w *worker) evalRegexpReplaceGeneral(
 	buf := s.buf
 
 	for j := 0; j < n; j++ {
+		if j&1023 == 0 {
+			if err := w.x.check(); err != nil {
+				return operand{}, err
+			}
+		}
 		r := j
 		if gather {
 			r = int(idx[j])

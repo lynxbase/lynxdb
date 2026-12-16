@@ -14,8 +14,15 @@ func NewUnionIterator(children []Iterator) *UnionIterator {
 }
 
 func (u *UnionIterator) Init(ctx context.Context) error {
-	for _, c := range u.children {
-		if err := c.Init(ctx); err != nil {
+	for i, c := range u.children {
+		err := ctx.Err()
+		if err == nil {
+			err = c.Init(ctx)
+		}
+		if err != nil {
+			for _, child := range u.children[:i] {
+				child.Close()
+			}
 			return err
 		}
 	}
@@ -25,6 +32,9 @@ func (u *UnionIterator) Init(ctx context.Context) error {
 
 func (u *UnionIterator) Next(ctx context.Context) (*Batch, error) {
 	for u.current < len(u.children) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		batch, err := u.children[u.current].Next(ctx)
 		if err != nil {
 			return nil, err

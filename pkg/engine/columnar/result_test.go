@@ -256,7 +256,7 @@ func BenchmarkResultAsJSON(b *testing.B) {
 					b.Fatal(err, res.Len())
 				}
 				if form == "from maps" {
-					res.rows, res.table = rowsOf(res.table, res.schema), nil
+					res.rows, res.table = res.Maps(), nil
 				}
 				for i := 0; i < res.Len(); i++ {
 					buf = res.AppendJSON(buf[:0], i)

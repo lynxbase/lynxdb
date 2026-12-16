@@ -8,10 +8,13 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
+	"github.com/muesli/cancelreader"
 	"github.com/spf13/cobra"
 
 	"github.com/lynxbase/lynxdb/internal/output"
@@ -99,11 +102,20 @@ main, and a local query that names no source reads main.`,
 				return err
 			}
 
+			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
+			defer stop()
+			dur := defaultQueryTimeout
+			if timeout != "" {
+				dur, err = time.ParseDuration(timeout)
+				if err != nil || dur <= 0 {
+					return usageError("--timeout requires a positive duration")
+				}
+			}
 			if file == "" {
 				if explain {
 					return runLocalExplain(query, serverQueryOptions)
 				}
-				err := runQueryServer(query, tr, timeout, outputFile, failEmpty, analyze)
+				err := runQueryServer(ctx, query, tr, dur, outputFile, failEmpty, analyze)
 				if err != nil {
 					return err
 				}
@@ -131,10 +143,20 @@ main, and a local query that names no source reads main.`,
 				raw:            rawMode,
 				binaryAsString: binaryAsString,
 			}
-			if file == "-" {
-				return runQueryStdin(lq)
+			if timeout != "" {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, dur)
+				defer cancel()
 			}
-			return runQueryFile(lq, file)
+			if file == "-" {
+				err = runQueryStdin(ctx, lq)
+			} else {
+				err = runQueryFile(ctx, lq, file)
+			}
+			if ctx.Err() != nil {
+				return interruptedQuery(ctx.Err(), dur, "", nil)
+			}
+			return err
 		},
 	}
 
@@ -181,7 +203,7 @@ type localQuery struct {
 	binaryAsString bool
 }
 
-func runQueryFile(lq localQuery, file string) error {
+func runQueryFile(ctx context.Context, lq localQuery, file string) error {
 	matches, err := filepath.Glob(file)
 	if err != nil {
 		return fmt.Errorf("invalid file pattern: %w", err)
@@ -203,6 +225,9 @@ func runQueryFile(lq localQuery, file string) error {
 
 	format, detected := "", false
 	for _, path := range matches {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		src := lq.source
 		if src == "" {
 			src = path
@@ -212,12 +237,12 @@ func runQueryFile(lq localQuery, file string) error {
 			return fmt.Errorf("open %s: %w", path, err)
 		}
 		if startsAsParquet(f) {
-			err = loadLocalParquet(db, f, lq)
+			err = loadLocalParquet(ctx, db, f, lq)
 		} else {
 			if !lq.raw && !detected {
 				format, detected = detectFileFormat(path), true
 			}
-			err = loadLocal(db, f, src, lq.sourcetype, format)
+			err = loadLocal(ctx, db, f, src, lq.sourcetype, format)
 		}
 		if closeErr := f.Close(); closeErr != nil && err == nil {
 			err = closeErr
@@ -227,7 +252,7 @@ func runQueryFile(lq localQuery, file string) error {
 		}
 	}
 
-	return runLocalQuery(db, lq, start)
+	return runLocalQuery(ctx, db, lq, start)
 }
 
 // startsAsParquet reports whether f starts as a Parquet file, and leaves it
@@ -241,12 +266,12 @@ func startsAsParquet(f *os.File) bool {
 
 // loadLocalParquet loads a Parquet file into the index main, reading only
 // the columns that the query of lq can use.
-func loadLocalParquet(db *database.DB, f *os.File, lq localQuery) error {
+func loadLocalParquet(ctx context.Context, db *database.DB, f *os.File, lq localQuery) error {
 	st, err := f.Stat()
 	if err != nil {
 		return err
 	}
-	_, err = db.LoadParquet(context.Background(), database.DefaultSource, f, st.Size(), lq.parquetOptions())
+	_, err = db.LoadParquet(ctx, database.DefaultSource, f, st.Size(), lq.parquetOptions())
 
 	return err
 }
@@ -289,7 +314,7 @@ func scannedFields(plan *ir.Plan) []string {
 const garbageAllowance = 512 << 20
 
 // loadLocal appends the lines of r to the index main of a local database.
-func loadLocal(db *database.DB, r io.Reader, source, sourcetype, format string) error {
+func loadLocal(ctx context.Context, db *database.DB, r io.Reader, source, sourcetype, format string) error {
 	conv, err := ndjson.NewText(format)
 	if err != nil {
 		return err
@@ -297,12 +322,15 @@ func loadLocal(db *database.DB, r io.Reader, source, sourcetype, format string) 
 	conv.Source, conv.SourceType = source, sourcetype
 
 	return conv.Read(r, func(b []byte) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		_, err := db.AppendLines(database.DefaultSource, b)
 		return err
 	})
 }
 
-func runQueryStdin(lq localQuery) error {
+func runQueryStdin(ctx context.Context, lq localQuery) error {
 	if done, err := checkLocalQuery(lq.query); done || err != nil {
 		return err
 	}
@@ -320,13 +348,37 @@ func runQueryStdin(lq localQuery) error {
 		src = "stdin"
 	}
 
-	in := bufio.NewReaderSize(os.Stdin, 64*1024)
+	// Close alone cannot wake a blocking read on an inherited pipe.
+	var input io.Reader = os.Stdin
+	info, err := os.Stdin.Stat()
+	if err != nil {
+		return err
+	}
+	if info.Mode()&(os.ModeNamedPipe|os.ModeSocket) != 0 || isStdinTTY() {
+		reader, err := cancelreader.NewReader(os.Stdin)
+		if err != nil {
+			return err
+		}
+		defer reader.Close()
+		done := make(chan struct{})
+		stop := context.AfterFunc(ctx, func() {
+			reader.Cancel()
+			close(done)
+		})
+		defer func() {
+			if !stop() {
+				<-done
+			}
+		}()
+		input = reader
+	}
+	in := bufio.NewReaderSize(input, 64*1024)
 	if head, _ := in.Peek(len(parquet.Magic)); parquet.IsParquet(head) {
-		if _, err := db.LoadParquetFrom(context.Background(), database.DefaultSource, in, lq.parquetOptions()); err != nil {
+		if _, err := db.LoadParquetFrom(ctx, database.DefaultSource, in, lq.parquetOptions()); err != nil {
 			return fmt.Errorf("load stdin: %w", err)
 		}
 
-		return runLocalQuery(db, lq, start)
+		return runLocalQuery(ctx, db, lq, start)
 	}
 	var reader io.Reader = in
 	format := ""
@@ -334,11 +386,11 @@ func runQueryStdin(lq localQuery) error {
 		format, reader = detectReaderFormat(in)
 	}
 
-	if err := loadLocal(db, reader, src, lq.sourcetype, format); err != nil {
+	if err := loadLocal(ctx, db, reader, src, lq.sourcetype, format); err != nil {
 		return fmt.Errorf("load stdin: %w", err)
 	}
 
-	return runLocalQuery(db, lq, start)
+	return runLocalQuery(ctx, db, lq, start)
 }
 
 // checkLocalQuery compiles a local query before any input is read, so a bad
@@ -371,7 +423,10 @@ func (lq localQuery) options() (database.QueryOptions, error) {
 
 // runLocalQuery runs a query over the events loaded into a local database
 // and prints the result.
-func runLocalQuery(db *database.DB, lq localQuery, start time.Time) error {
+func runLocalQuery(ctx context.Context, db *database.DB, lq localQuery, start time.Time) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := db.Sync(); err != nil {
 		return err
 	}
@@ -390,15 +445,21 @@ func runLocalQuery(db *database.DB, lq localQuery, start time.Time) error {
 	if err != nil {
 		return err
 	}
-	res, err := db.Query(context.Background(), c, opts)
+	res, err := db.Query(ctx, c, opts)
 	if err != nil {
 		return compileError(lq.query, err)
 	}
 	st.ExecDuration = time.Since(execStart)
 	st.TotalDuration = time.Since(start)
-	maps := res.Maps()
+	maps, err := res.MapsContext(ctx)
+	if err != nil {
+		return err
+	}
 	rows := make([]map[string]interface{}, len(maps))
 	for i, m := range maps {
+		if i&1023 == 0 && ctx.Err() != nil {
+			return ctx.Err()
+		}
 		row := make(map[string]interface{}, len(m))
 		for k, v := range m {
 			row[k] = v.Interface()
@@ -561,43 +622,31 @@ func printLocalResults(rows []map[string]interface{}, warnings []string, st *sta
 	return nil
 }
 
-func runQueryServer(query string, tr timeRange, timeout, outputFile string, failEmpty, analyze bool) error {
-	ctx := context.Background()
-	if timeout != "" {
-		dur, err := time.ParseDuration(timeout)
-		if err != nil {
-			return fmt.Errorf("invalid --timeout: %w", err)
-		}
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, dur)
-		defer cancel()
-	} else {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, defaultQueryTimeout)
-		defer cancel()
-	}
-
-	return doQueryPlain(ctx, query, tr.since, tr.from, tr.to, outputFile, failEmpty, analyze)
-}
-
-func doQueryPlain(ctx context.Context, query, since, earliest, latest, outputFile string, failEmpty, analyze bool) error {
+func runQueryServer(parent context.Context, query string, tr timeRange, timeout time.Duration, outputFile string, failEmpty, analyze bool) error {
 	start := time.Now()
-
-	c := queryClient()
-	result, err := c.Query(ctx, client.QueryRequest{
-		Q:    query,
-		From: earliest,
-		To:   latest,
-	})
+	deadline := start.Add(timeout)
+	// Allow the handle to arrive even when wait reaches the CLI deadline.
+	// Signals still abort the HTTP request immediately.
+	request, cancel := context.WithDeadline(parent, deadline.Add(250*time.Millisecond))
+	defer cancel()
+	c := newAPIClient(client.WithUseNumber(), client.WithTimeout(0))
+	wait := min(timeout, 30*time.Second).Seconds()
+	result, err := c.Query(request, client.QueryRequest{Q: query, From: tr.from, To: tr.to, Wait: &wait})
 	if err != nil {
+		if request.Err() != nil {
+			return interruptedQuery(request.Err(), timeout, "", c)
+		}
 		return &queryError{inner: err, query: query}
 	}
-
-	// Handle async fallback (HTTP 202 → job).
+	ctx, stop := context.WithDeadline(parent, deadline)
+	defer stop()
 	if result.Type == client.ResultTypeJob && result.Job != nil {
-		return handleAsyncFallback(ctx, c, result.Job.JobID, outputFile, failEmpty, analyze)
+		return handleAsyncFallback(ctx, c, result.Job.JobID, timeout, outputFile, failEmpty, analyze)
 	}
-
+	if ctx.Err() != nil {
+		return interruptedQuery(ctx.Err(), timeout, result.Meta.QueryID, c)
+	}
+	since := tr.since
 	rows := queryResultToRows(result)
 	if len(rows) == 0 {
 		printQueryWarnings(result.Meta.Warnings)
@@ -691,17 +740,6 @@ func printStringFields(f output.Formatter) {
 	}
 }
 
-// queryClient returns the client that runs a server query. For Parquet it
-// decodes numbers as json.Number: a column needs to tell an integer from a
-// float, and a float64 does not hold every int64.
-func queryClient() *client.Client {
-	if output.Format(globalFormat) == output.FormatParquet {
-		return newAPIClient(client.WithUseNumber())
-	}
-
-	return apiClient()
-}
-
 func printQueryInsightFooter(st *stats.QueryStats) {
 	if globalQuiet || st == nil {
 		return
@@ -771,10 +809,13 @@ func buildQueryStatsFromMeta(meta client.Meta, rowsReturned int64, totalDuration
 	return st
 }
 
-func handleAsyncFallback(ctx context.Context, c *client.Client, jobID, outputFile string, failEmpty, analyze bool) error {
+func handleAsyncFallback(ctx context.Context, c *client.Client, jobID string, timeout time.Duration, outputFile string, failEmpty, analyze bool) error {
 	start := time.Now()
 
 	result, err := c.PollJob(ctx, jobID, nil)
+	if ctx.Err() != nil {
+		return interruptedQuery(ctx.Err(), timeout, jobID, c)
+	}
 	if err != nil {
 		var apiErr *client.APIError
 		if errors.As(err, &apiErr) {

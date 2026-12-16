@@ -633,3 +633,19 @@ func TestChartSeriesCountedDictTrailingKey(t *testing.T) {
 		}
 	}
 }
+
+func TestCancelDistinctSeriesMerge(t *testing.T) {
+	acc, err := exec.NewAccumulator([]exec.RowAgg{{Func: exec.CountDistinct}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer acc.Release()
+	for i := range 4096 {
+		acc.Add(1, []exec.Value{{Kind: vec.KindInt, Int: int64(i)}}, 0)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if ok, err := acc.MergeContext(ctx, 0, 1); ok || !errors.Is(err, context.Canceled) {
+		t.Fatalf("merge after cancellation: %v, %v", ok, err)
+	}
+}

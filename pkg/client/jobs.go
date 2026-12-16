@@ -31,8 +31,12 @@ func (c *Client) GetJob(ctx context.Context, jobID string) (*JobResult, error) {
 }
 
 // CancelJob cancels a running query job.
-func (c *Client) CancelJob(ctx context.Context, jobID string) error {
-	return c.doNoContent(ctx, http.MethodDelete, "/query/jobs/"+url.PathEscape(jobID))
+func (c *Client) CancelJob(ctx context.Context, jobID string) (*CancelJobResult, error) {
+	var result CancelJobResult
+	if _, err := c.doJSON(ctx, http.MethodDelete, "/query/jobs/"+url.PathEscape(jobID), nil, &result); err != nil {
+		return nil, err
+	}
+	return &result, nil
 }
 
 // PollJob polls a job until it completes, calling progressFn on each progress update.

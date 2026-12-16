@@ -100,10 +100,23 @@ type Options struct {
 func Parse(src string) (*ast.Query, error) { return ParseWith(src, Options{}) }
 
 // ParseWith parses one PPL statement with opts.
-func ParseWith(src string, opts Options) (q *ast.Query, err error) {
+func ParseWith(src string, opts Options) (*ast.Query, error) {
+	return parse(src, opts, (*parser).query)
+}
+
+// ParseCondition parses one expression, requiring the entire input.
+func ParseCondition(src string) (ast.Expr, error) {
+	return parse(src, Options{}, func(p *parser) ast.Expr {
+		e := p.expr()
+		p.expect(lexer.EOF)
+		return e
+	})
+}
+
+func parse[T any](src string, opts Options, read func(*parser) T) (q T, err error) {
 	if len(src) > MaxQueryBytes {
 		start := lexer.Pos{Line: 1, Col: 1}
-		return nil, &SyntaxError{Pos: start, End: start, Msg: "the query is longer than " + strconv.Itoa(MaxQueryBytes) + " bytes"}
+		return q, &SyntaxError{Pos: start, End: start, Msg: "the query is longer than " + strconv.Itoa(MaxQueryBytes) + " bytes"}
 	}
 	p := parsers.Get().(*parser)
 	toks, lexErrs := lexer.AppendTokens(p.toks[:0], src)
@@ -111,7 +124,7 @@ func ParseWith(src string, opts Options) (q *ast.Query, err error) {
 	if len(lexErrs) > 0 {
 		e := lexErrs[0]
 		p.release()
-		return nil, &SyntaxError{Pos: e.Pos, End: e.Pos, Msg: e.Msg}
+		return q, &SyntaxError{Pos: e.Pos, End: e.Pos, Msg: e.Msg}
 	}
 	defer func() {
 		r := recover()
@@ -121,10 +134,10 @@ func ParseWith(src string, opts Options) (q *ast.Query, err error) {
 			if !ok {
 				panic(r)
 			}
-			q, err = nil, b.err
+			err = b.err
 		}
 	}()
-	q = p.query()
+	q = read(p)
 	return q, nil
 }
 

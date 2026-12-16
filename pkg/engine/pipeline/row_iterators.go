@@ -31,8 +31,10 @@ func (f *FilterIterator) Next(ctx context.Context) (*Batch, error) {
 		}
 		mask := make([]bool, batch.Len)
 		matchCount := 0
+		row := make(map[string]event.Value, len(batch.Columns))
 		for i := 0; i < batch.Len; i++ {
-			if f.predicate.True(batch.Row(i)) {
+			batch.RowInto(i, row)
+			if f.predicate.True(row) {
 				mask[i] = true
 				matchCount++
 			}
@@ -182,6 +184,14 @@ func CollectAllInto(ctx context.Context, iter Iterator, acct *mem.Account) (rows
 			}
 		}
 	}()
+	return DrainInto(ctx, iter, acct)
+}
+
+// DrainInto collects the remaining rows of an initialized iterator. The
+// caller owns the account and must close the iterator, including on error.
+func DrainInto(ctx context.Context, iter Iterator, acct *mem.Account) ([]map[string]event.Value, error) {
+	budget := mem.BudgetFrom(ctx)
+	var rows []map[string]event.Value
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, budget.Check(err)
@@ -194,6 +204,9 @@ func CollectAllInto(ctx context.Context, iter Iterator, acct *mem.Account) (rows
 			break
 		}
 		for i := 0; i < batch.Len; i++ {
+			if i&1023 == 0 && ctx.Err() != nil {
+				return nil, budget.Check(ctx.Err())
+			}
 			prevCap := cap(rows)
 			r := batch.Row(i)
 			rows = append(rows, r)

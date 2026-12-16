@@ -9,13 +9,14 @@ import (
 
 	"github.com/lynxbase/lynxdb/pkg/auth"
 	"github.com/lynxbase/lynxdb/pkg/database"
-	"github.com/lynxbase/lynxdb/pkg/query"
 )
 
 func normalizeJobStatusFilter(raw string) (database.JobState, error) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "":
 		return "", nil
+	case "canceling":
+		return database.JobCanceling, nil
 	case "running":
 		return database.JobRunning, nil
 	case "done":
@@ -25,18 +26,8 @@ func normalizeJobStatusFilter(raw string) (database.JobState, error) {
 	case "canceled":
 		return database.JobCanceled, nil
 	default:
-		return "", fmt.Errorf("invalid job status %q; expected one of running, done, error, canceled", raw)
+		return "", fmt.Errorf("invalid job status %q; expected one of running, canceling, done, error, canceled", raw)
 	}
-}
-
-// jobResultType returns the shape of the rows of a job's query.
-func jobResultType(job *database.Job) ResultType {
-	c, err := query.Compile(job.Query)
-	if err != nil {
-		return ResultTypeEvents
-	}
-
-	return DetectResultType(c.Plan)
 }
 
 func (s *Server) jobResultLimit() int {
@@ -47,10 +38,10 @@ func (s *Server) jobResultLimit() int {
 	return defaultResultLimit
 }
 
-func jobError(err error) map[string]interface{} {
+func jobError(err error, restricted bool) map[string]interface{} {
 	code, _ := queryErrorCode(err)
 
-	return map[string]interface{}{"code": string(code), "message": err.Error()}
+	return map[string]interface{}{"code": string(code), "message": queryErrorMessage(code, err, restricted)}
 }
 
 // handleGetJob returns the state of a job and, once it is done, its result.
@@ -65,7 +56,7 @@ func (s *Server) handleGetJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	job, ok := s.db.Job(jobID)
-	if !ok {
+	if !ok || job.PolicyID != requestPolicy(r).ID() {
 		respondError(w, ErrCodeNotFound, http.StatusNotFound, "job not found")
 
 		return
@@ -80,17 +71,18 @@ func (s *Server) handleGetJob(w http.ResponseWriter, r *http.Request) {
 		"created_at": st.Started.UTC(),
 	}
 	switch st.State {
-	case database.JobRunning:
+	case database.JobRunning, database.JobCanceling:
 		data["progress"] = jobProgress(st)
 		respondData(w, http.StatusOK, data, WithQueryID(st.ID))
 	case database.JobFailed, database.JobCanceled:
-		data["error"] = jobError(st.Err)
+		data["completed_at"] = st.Started.Add(st.Elapsed).UTC()
+		data["error"] = jobError(st.Err, job.PolicyID != [32]byte{})
 		respondData(w, http.StatusOK, data, WithQueryID(st.ID), WithTook(st.Elapsed))
 	default:
 		data["completed_at"] = st.Started.Add(st.Elapsed).UTC()
 		meta := []MetaOpt{WithTook(st.Elapsed), WithQueryID(st.ID), WithRowCount(st.Rows, st.RowsPartial)}
 		if res, _ := job.Result(); res != nil {
-			data["results"] = json.RawMessage(appendResultData(nil, res, jobResultType(job), s.jobResultLimit(), 0))
+			data["results"] = json.RawMessage(appendResultData(nil, res, DetectResultType(job.Plan), s.jobResultLimit(), 0))
 			meta = append(meta, WithWarnings(res.Warnings))
 		}
 		respondData(w, http.StatusOK, data, meta...)
@@ -99,7 +91,7 @@ func (s *Server) handleGetJob(w http.ResponseWriter, r *http.Request) {
 
 // handleCancelJob cancels a running job.
 func (s *Server) handleCancelJob(w http.ResponseWriter, r *http.Request) {
-	if !s.requireScope(w, r, auth.ScopeAdmin) {
+	if !s.requireScope(w, r, auth.ScopeAdmin, auth.ScopeQuery) {
 		return
 	}
 	jobID, ok := requirePathValue(r, w, "id")
@@ -109,23 +101,31 @@ func (s *Server) handleCancelJob(w http.ResponseWriter, r *http.Request) {
 	job, ok := s.db.Job(jobID)
 	if !ok {
 		respondError(w, ErrCodeNotFound, http.StatusNotFound, "job not found")
-
 		return
 	}
-
-	running := job.Status().State == database.JobRunning
+	// Cancel returns no query text or rows. Ownership follows the key even
+	// when the submission narrowed its policy for this request.
+	if s.keyStore != nil {
+		key := auth.KeyInfoFromContext(r.Context())
+		if !key.Allows(auth.ScopeAdmin) && (key.ID == "" || key.ID != job.KeyID) {
+			respondError(w, ErrCodeForbidden, http.StatusForbidden, "cannot cancel another key's query")
+			return
+		}
+	}
 	job.Cancel()
 	select {
 	case <-job.Done():
+	case <-r.Context().Done():
+		return
 	case <-time.After(time.Second):
 	}
 	st := job.Status()
 	data := map[string]interface{}{
 		"job_id":   jobID,
 		"status":   string(st.State),
-		"canceled": running,
+		"canceled": st.State == database.JobCanceled,
 	}
-	if st.State != database.JobRunning {
+	if st.State != database.JobCanceling {
 		data["completed_at"] = st.Started.Add(st.Elapsed).UTC()
 	}
 	respondData(w, http.StatusOK, data)
@@ -143,7 +143,11 @@ func (s *Server) handleListJobs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	entries := []map[string]interface{}{}
+	policy := requestPolicy(r)
 	for _, job := range s.db.Jobs() {
+		if job.PolicyID != policy.ID() {
+			continue
+		}
 		st := job.Status()
 		if state != "" && st.State != state {
 			continue
