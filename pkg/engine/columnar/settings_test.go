@@ -39,6 +39,7 @@ func sortKeysOf(t *testing.T, db *DB, index string) [][]string {
 }
 
 func TestCreateGivesAnIndexSettingsOfItsOwnThatOutliveTheConfig(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	db, err := Open(testConfig(dir))
 	if err != nil {
@@ -105,6 +106,7 @@ func TestCreateGivesAnIndexSettingsOfItsOwnThatOutliveTheConfig(t *testing.T) {
 }
 
 func TestADirectoryWithoutSettingsIsNotAnIndex(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	s, err := colstore.OpenStore(filepath.Join(dir, "bare"), testConfig(dir).Store)
 	if err != nil {
@@ -125,6 +127,7 @@ func TestADirectoryWithoutSettingsIsNotAnIndex(t *testing.T) {
 }
 
 func TestAnIndexWhoseCreationDidNotFinishIsGone(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(dir, ".web"+newSuffix), 0o755); err != nil {
 		t.Fatal(err)
@@ -143,6 +146,7 @@ func TestAnIndexWhoseCreationDidNotFinishIsGone(t *testing.T) {
 }
 
 func TestCreateRefusesSettingsAnIndexCannotTake(t *testing.T) {
+	t.Parallel()
 	db, err := Open(testConfig(t.TempDir()))
 	if err != nil {
 		t.Fatal(err)
@@ -219,6 +223,7 @@ func blocksConfig(dir string) Config {
 }
 
 func TestPartDictionaryIsASettingOfAnIndex(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	db, err := Open(blocksConfig(dir))
 	if err != nil {
@@ -343,6 +348,7 @@ func TestPartDictionaryIsASettingOfAnIndex(t *testing.T) {
 }
 
 func TestSettingsFileWithoutPartDictionaryIsAnIndexWithoutThem(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	if err := os.Mkdir(filepath.Join(dir, "old"), 0o755); err != nil {
 		t.Fatal(err)
@@ -410,6 +416,7 @@ func listedBlocks(t *testing.T, db *DB, index string) (listed, blocks int64) {
 }
 
 func TestWordIndexIsASettingOfAnIndex(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	db, err := Open(testConfig(dir))
 	if err != nil {

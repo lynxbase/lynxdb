@@ -43,6 +43,7 @@ func lines(index string, from, n int) []byte {
 }
 
 func TestDatabaseKeepsIndexesAcrossOpens(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	db, err := Open(testConfig(dir))
 	if err != nil {
@@ -122,6 +123,7 @@ func TestDatabaseKeepsIndexesAcrossOpens(t *testing.T) {
 }
 
 func TestDatabaseTakesAppendsAndQueriesAtOnce(t *testing.T) {
+	t.Parallel()
 	db, err := Open(testConfig(""))
 	if err != nil {
 		t.Fatal(err)
@@ -165,6 +167,7 @@ func appendTo(db *DB, index string, lines []byte) (int64, error) {
 }
 
 func TestQueryReadsBufferedIndexes(t *testing.T) {
+	t.Parallel()
 	db, err := Open(testConfig(t.TempDir()))
 	if err != nil {
 		t.Fatal(err)
@@ -195,6 +198,7 @@ func TestQueryReadsBufferedIndexes(t *testing.T) {
 }
 
 func TestFirstLoadPublishesOnlyCommittedRows(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	db, err := Open(testConfig(dir))
 	if err != nil {

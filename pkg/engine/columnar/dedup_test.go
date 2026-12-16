@@ -13,6 +13,7 @@ import (
 )
 
 func TestDefaultEventOrderDedupPlanShape(t *testing.T) {
+	t.Parallel()
 	c, err := query.Compile(`source=logs | dedup 2 service, trace keepempty=true | head 25 | fields _time, service, body`)
 	if err != nil {
 		t.Fatal(err)
@@ -32,6 +33,7 @@ func TestDefaultEventOrderDedupPlanShape(t *testing.T) {
 }
 
 func TestDedupHeadMatchesRowPipelineOracle(t *testing.T) {
+	t.Parallel()
 	db, err := Open(Config{})
 	if err != nil {
 		t.Fatal(err)

@@ -14,6 +14,7 @@ import (
 // (usenull=false and usenull=true), trendline, presenceCount with/without time
 // bounds and extra predicates, and three-valued compound boolean expressions.
 func TestPresenceAndBooleanAgreement(t *testing.T) {
+	t.Parallel()
 	db := agreeDB(t)
 
 	// Add a multi-block sorted index with sparse leaves, nested objects,

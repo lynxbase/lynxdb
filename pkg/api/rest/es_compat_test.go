@@ -50,6 +50,7 @@ type esClusterInfo struct {
 }
 
 func TestESBulk_BasicIndex(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -98,6 +99,7 @@ func TestESBulk_BasicIndex(t *testing.T) {
 }
 
 func TestESBulk_DurableBeforeSuccess(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServerWithConfig(t, Config{Storage: config.StorageConfig{FlushInterval: config.Duration(time.Hour)}})
 	defer cleanup()
 
@@ -131,6 +133,7 @@ func TestESBulk_DurableBeforeSuccess(t *testing.T) {
 }
 
 func TestESBulk_PathIndexFallback(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -160,6 +163,7 @@ func TestESBulk_PathIndexFallback(t *testing.T) {
 }
 
 func TestESBulk_DataStreamRouteUsesPathName(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -190,6 +194,7 @@ func TestESBulk_DataStreamRouteUsesPathName(t *testing.T) {
 }
 
 func TestESBulk_CreateAction(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -217,6 +222,7 @@ func TestESBulk_CreateAction(t *testing.T) {
 }
 
 func TestESBulk_UpdateRejected(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -254,6 +260,7 @@ func TestESBulk_UpdateRejected(t *testing.T) {
 }
 
 func TestESBulk_DeleteRejected(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -280,6 +287,7 @@ func TestESBulk_DeleteRejected(t *testing.T) {
 }
 
 func TestESBulk_MalformedAction(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -309,6 +317,7 @@ func TestESBulk_MalformedAction(t *testing.T) {
 }
 
 func TestESBulk_MalformedData(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -343,6 +352,7 @@ not-valid-json
 }
 
 func TestESBulk_InvalidIndexNames(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -395,6 +405,7 @@ func TestESBulk_InvalidIndexNames(t *testing.T) {
 }
 
 func TestESBulk_OrphanAction(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -415,6 +426,7 @@ func TestESBulk_OrphanAction(t *testing.T) {
 }
 
 func TestESBulk_EmptyBody(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -433,6 +445,7 @@ func TestESBulk_EmptyBody(t *testing.T) {
 }
 
 func TestESBulk_TimestampIsEventTime(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -464,6 +477,7 @@ func TestESBulk_TimestampIsEventTime(t *testing.T) {
 }
 
 func TestESBulk_IndexMapping(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -486,6 +500,7 @@ func TestESBulk_IndexMapping(t *testing.T) {
 }
 
 func TestESBulk_DocumentKeepsItsFields(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -526,6 +541,7 @@ func TestESBulk_DocumentKeepsItsFields(t *testing.T) {
 }
 
 func TestESBulk_NestedHost(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -546,6 +562,7 @@ func TestESBulk_NestedHost(t *testing.T) {
 }
 
 func TestESBulk_FieldFilterBeforeParse(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -596,6 +613,7 @@ func TestESBulk_FieldFilterBeforeParse(t *testing.T) {
 }
 
 func TestESBulk_LargeBatch(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -625,6 +643,7 @@ func TestESBulk_LargeBatch(t *testing.T) {
 }
 
 func TestESBulk_PartialFailure(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -664,6 +683,7 @@ also-not-json
 }
 
 func TestESBulk_ItemsKeepRequestOrderAcrossIndexes(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -691,6 +711,7 @@ func TestESBulk_ItemsKeepRequestOrderAcrossIndexes(t *testing.T) {
 }
 
 func TestESBulk_ClientProvidedID(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -709,6 +730,7 @@ func TestESBulk_ClientProvidedID(t *testing.T) {
 }
 
 func TestESBulk_BlankLinesBetweenPairs(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -731,6 +753,7 @@ func TestESBulk_BlankLinesBetweenPairs(t *testing.T) {
 }
 
 func TestESBulk_RejectsUnsupportedContentType(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -757,6 +780,7 @@ func TestESBulk_RejectsUnsupportedContentType(t *testing.T) {
 }
 
 func TestESBulk_BodyOverLimit_Returns413(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServerWithConfig(t, Config{Ingest: config.IngestConfig{
 		Limits: config.IngestLimitsConfig{MaxCompressedBodyBytes: 1024},
 	}})
@@ -778,6 +802,7 @@ func TestESBulk_BodyOverLimit_Returns413(t *testing.T) {
 }
 
 func TestESBulk_RecordsMetrics(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -812,6 +837,7 @@ not-json
 }
 
 func TestESIndexDoc_Basic(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -856,6 +882,7 @@ func TestESIndexDoc_Basic(t *testing.T) {
 }
 
 func TestESIndexDoc_InvalidJSON(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -875,6 +902,7 @@ func TestESIndexDoc_InvalidJSON(t *testing.T) {
 }
 
 func TestESIndexDoc_InvalidIndexName(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -906,6 +934,7 @@ func TestESIndexDoc_InvalidIndexName(t *testing.T) {
 }
 
 func TestESIndexDoc_PathIndex(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -934,6 +963,7 @@ func TestESIndexDoc_PathIndex(t *testing.T) {
 }
 
 func TestESClusterInfo_Basic(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -967,6 +997,7 @@ func TestESClusterInfo_Basic(t *testing.T) {
 }
 
 func TestESClusterInfo_Head(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -992,6 +1023,7 @@ func TestESClusterInfo_Head(t *testing.T) {
 }
 
 func TestESBulk_QueryAfterIngest(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -1014,6 +1046,7 @@ func TestESBulk_QueryAfterIngest(t *testing.T) {
 }
 
 func TestESBulk_GzipCompressed(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -1069,6 +1102,7 @@ func TestESBulk_GzipCompressed(t *testing.T) {
 }
 
 func TestESBulk_ZstdCompressed(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -1112,6 +1146,7 @@ func TestESBulk_ZstdCompressed(t *testing.T) {
 }
 
 func TestESBulk_InvalidGzip(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -1133,6 +1168,7 @@ func TestESBulk_InvalidGzip(t *testing.T) {
 }
 
 func TestESStub_ILMPolicy(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -1158,6 +1194,7 @@ func TestESStub_ILMPolicy(t *testing.T) {
 }
 
 func TestESStub_IndexTemplate(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -1180,6 +1217,7 @@ func TestESStub_IndexTemplate(t *testing.T) {
 }
 
 func TestESStub_ExpandedProbeRoutes(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -1215,6 +1253,7 @@ func TestESStub_ExpandedProbeRoutes(t *testing.T) {
 }
 
 func TestESStub_IndexHeadProbe_DoesNotShadowTopLevelRoutes(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -1237,6 +1276,7 @@ func TestESStub_IndexHeadProbe_DoesNotShadowTopLevelRoutes(t *testing.T) {
 }
 
 func TestESStub_IngestPipeline(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -1252,6 +1292,7 @@ func TestESStub_IngestPipeline(t *testing.T) {
 }
 
 func TestESStub_License(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -1275,6 +1316,7 @@ func TestESStub_License(t *testing.T) {
 }
 
 func TestESStub_IndexTemplatePut(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -1301,6 +1343,7 @@ func TestESStub_IndexTemplatePut(t *testing.T) {
 }
 
 func TestESBulk_DisabledByReload_Returns503(t *testing.T) {
+	t.Parallel()
 	runtimeCfg := config.DefaultConfig()
 	srv, cleanup := startTestServerWithConfig(t, Config{
 		RuntimeConfig: runtimeCfg,
@@ -1337,6 +1380,7 @@ func TestESBulk_DisabledByReload_Returns503(t *testing.T) {
 }
 
 func TestESIndexDoc_GzipCompressed(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 

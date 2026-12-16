@@ -15,6 +15,7 @@ import (
 )
 
 func TestIntegration_QueryExplain_RangePredicateInPlan(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 	appendStatusRangeEvents(t, srv, 1024)
@@ -60,6 +61,7 @@ func TestIntegration_QueryExplain_RangePredicateInPlan(t *testing.T) {
 }
 
 func TestIntegration_Query_RangePredicate(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 	appendStatusRangeEvents(t, srv, 1024)

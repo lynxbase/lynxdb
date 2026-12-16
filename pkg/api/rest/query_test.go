@@ -10,6 +10,7 @@ import (
 )
 
 func TestDetectResultType(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		query string
 		want  ResultType
@@ -40,6 +41,7 @@ func TestDetectResultType(t *testing.T) {
 }
 
 func TestEventPageLookahead(t *testing.T) {
+	t.Parallel()
 	srv, closeServer := startTestServer(t)
 	defer closeServer()
 	appendStatusRangeEvents(t, srv, 5)
@@ -74,6 +76,7 @@ func TestEventPageLookahead(t *testing.T) {
 }
 
 func TestEventPageReportsLowerBoundAndExactCount(t *testing.T) {
+	t.Parallel()
 	srv, stop := startTestServer(t)
 	defer stop()
 	for i := 1; i <= 4; i++ {
@@ -110,6 +113,7 @@ func TestEventPageReportsLowerBoundAndExactCount(t *testing.T) {
 }
 
 func TestDefaultEventPage(t *testing.T) {
+	t.Parallel()
 	srv, stop := startTestServerWithQueryConfig(t, config.DefaultConfig().Query)
 	defer stop()
 	appendStatusRangeEvents(t, srv, 1010)

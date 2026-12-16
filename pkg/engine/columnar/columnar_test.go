@@ -116,6 +116,7 @@ func render(rows []map[string]event.Value, skip ...string) string {
 }
 
 func TestRun(t *testing.T) {
+	t.Parallel()
 	tables := testData(t)
 	for _, c := range []struct {
 		name, text, want string
@@ -204,6 +205,7 @@ func TestRun(t *testing.T) {
 // TestFieldsTakenOutOfText requires the executor to take fields out of text
 // by a regular expression as the row operators do, whatever the text holds.
 func TestFieldsTakenOutOfText(t *testing.T) {
+	t.Parallel()
 	tables := testData(t)
 	for _, extract := range []string{
 		`rex field=msg "(?<first>\\w+) (?<second>\\w+)"`,
@@ -242,6 +244,7 @@ func TestFieldsTakenOutOfText(t *testing.T) {
 // TestGroupsOfEventsWithoutTheKey requires both engines to give the events
 // that do not hold a group key one group whose key is null.
 func TestGroupsOfEventsWithoutTheKey(t *testing.T) {
+	t.Parallel()
 	tables := testData(t)
 	for prefix, columnar := range map[string]bool{`source=logs | `: true, `source=logs | eval r = rand() | where r >= 0 | `: false} {
 		compiled, err := query.Compile(prefix + "stats count() as n by `http.path` | sort n")
@@ -266,6 +269,7 @@ func TestGroupsOfEventsWithoutTheKey(t *testing.T) {
 // named columns as the row operators do: where an event holds a null and
 // where it does not hold the field.
 func TestNullsFilledInNamedColumns(t *testing.T) {
+	t.Parallel()
 	tables := testData(t)
 	for _, fill := range []string{
 		`fillnull with 0 in dur, nope`,
@@ -301,6 +305,7 @@ func TestNullsFilledInNamedColumns(t *testing.T) {
 // values of a field to give what the row operators give over the events,
 // though the executor first counts each value in each group.
 func TestValuesCollectedFromCounts(t *testing.T) {
+	t.Parallel()
 	tables := testData(t)
 	for text, want := range map[string]string{
 		`source=logs | stats values(level) as levels by host | sort host`: `{"levels":["error","info"],"host":"a"} {"levels":["error","warn"],"host":"b"}`,
@@ -342,6 +347,7 @@ func TestValuesCollectedFromCounts(t *testing.T) {
 // for events without the field, though the executor aggregates by the field
 // as it is stored and the labels are set on its rows.
 func TestSeriesOfAChart(t *testing.T) {
+	t.Parallel()
 	tables := testData(t)
 	for text, want := range map[string]string{
 		`source=logs | timechart span=1h count() by level`: `{"_time":"2023-11-14T18:00:00Z","level":"info","count()":1} {"_time":"2023-11-14T21:00:00Z","level":"warn","count()":1} ` +
@@ -379,6 +385,7 @@ func TestSeriesOfAChart(t *testing.T) {
 // aggregate computed arguments and conditions, and to give the spread and
 // the positional and timed values of their windows.
 func TestWindowStatisticsOfExpressions(t *testing.T) {
+	t.Parallel()
 	tables := testData(t)
 	for _, c := range []struct{ text, want string }{
 		{`source=logs | sort _time | eventstats sum(dur * 2) as s, count(eval(status >= 500)) as e, stddev_samp(status) as sd, ` +
@@ -419,6 +426,7 @@ func TestWindowStatisticsOfExpressions(t *testing.T) {
 // its aggregates read: in a window, without the current row, and in the
 // other aggregates of the command.
 func TestStreamStatsOutputsNamedAsInputs(t *testing.T) {
+	t.Parallel()
 	tables := testData(t)
 	for _, c := range []struct{ text, want string }{
 		{`source=logs | sort _time | streamstats window=2 sum(status) as status, max(status) as m | fields status, m`,
@@ -449,6 +457,7 @@ func TestStreamStatsOutputsNamedAsInputs(t *testing.T) {
 // replaces them, and over the rows where all the averaged fields hold a
 // value.
 func TestTrendlineAveragesReadInput(t *testing.T) {
+	t.Parallel()
 	tables := testData(t)
 	for _, c := range []struct{ text, want string }{
 		{`source=logs | sort _time | trendline sma(2, status) as status sma(2, status) as s | fields status, s`,
@@ -475,6 +484,7 @@ func TestTrendlineAveragesReadInput(t *testing.T) {
 // TestBooleanArgumentsOfAggregates requires the row operators to take a
 // FALSE argument of an aggregate as a value, as the columnar executor does.
 func TestBooleanArgumentsOfAggregates(t *testing.T) {
+	t.Parallel()
 	tables := testData(t)
 	for _, c := range []struct {
 		text, want string
@@ -505,6 +515,7 @@ func TestBooleanArgumentsOfAggregates(t *testing.T) {
 // TestIndexThatIsNotThere requires a query that names an index there is not
 // to fail with an error that names it, wherever the query names it.
 func TestIndexThatIsNotThere(t *testing.T) {
+	t.Parallel()
 	tables := testData(t)
 	for _, text := range []string{
 		`source=nope | stats count() as n`,
@@ -529,6 +540,7 @@ func TestIndexThatIsNotThere(t *testing.T) {
 // reads from a scan whose indexes hold none of it, and none for the fields
 // that the query makes.
 func TestFieldsNoIndexHolds(t *testing.T) {
+	t.Parallel()
 	tables := testData(t)
 	tables["empty"] = tableOf(t)
 	for text, want := range map[string]string{
@@ -559,6 +571,7 @@ func TestFieldsNoIndexHolds(t *testing.T) {
 }
 
 func TestNewestTiesFollowSnapshotOrder(t *testing.T) {
+	t.Parallel()
 	tables := testTables{
 		"a": tableOf(t, `{"ts":1700000000,"id":1}`, `{"ts":1700000000,"id":2}`, `{"ts":1690000000,"id":3}`),
 		"b": tableOf(t, `{"ts":1700000001,"id":4}`, `{"ts":1700000000,"id":5}`),
@@ -586,6 +599,7 @@ func TestNewestTiesFollowSnapshotOrder(t *testing.T) {
 }
 
 func TestLatestUsesVerifiedTimesAcrossOverlappingBlocks(t *testing.T) {
+	t.Parallel()
 	tables := testTables{}
 	for i := range 24 {
 		name := fmt.Sprintf("logs%02d", i)
@@ -613,6 +627,7 @@ func TestLatestUsesVerifiedTimesAcrossOverlappingBlocks(t *testing.T) {
 }
 
 func TestExtractAndSharedEvalParity(t *testing.T) {
+	t.Parallel()
 	tables := testData(t)
 	queries := []string{
 		`source=logs | rex field=msg "(?<first>\w+) (?<second>\w+)" | where first != 'not' | stats count() as n by first, second | sort first, second`,
@@ -652,6 +667,7 @@ func TestExtractAndSharedEvalParity(t *testing.T) {
 }
 
 func TestCancelBlockedStreamReleasesSnapshot(t *testing.T) {
+	t.Parallel()
 	docs := make([]string, 128)
 	for i := range docs {
 		docs[i] = fmt.Sprintf(`{"k":%d}`, i)
@@ -718,6 +734,7 @@ func (t cancelOnSnapshot) Snapshot(name string) (*colstore.Snapshot, bool) {
 }
 
 func TestCancelReleasesQuerySnapshots(t *testing.T) {
+	t.Parallel()
 	snap := tableOf(t, `{"k":"hot","n":1}`).Snapshot()
 	defer snap.Release()
 	for _, src := range []string{

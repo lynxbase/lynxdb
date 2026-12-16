@@ -59,6 +59,7 @@ func storageConfig(sortKey []string, partition time.Duration) Config {
 }
 
 func TestIndexSettingsAreCreatedRepeatedRefusedAndKept(t *testing.T) {
+	t.Parallel()
 	cfg := storageConfig([]string{"host"}, time.Hour)
 	cfg.DataDir = t.TempDir()
 	srv, stop := startTestServerWithConfig(t, cfg)
@@ -136,6 +137,7 @@ func TestIndexSettingsAreCreatedRepeatedRefusedAndKept(t *testing.T) {
 }
 
 func TestPartDictionaryIsSetWithAnIndexShownAndKept(t *testing.T) {
+	t.Parallel()
 	cfg := storageConfig(nil, time.Hour)
 	cfg.DataDir = t.TempDir()
 	srv, stop := startTestServerWithConfig(t, cfg)
@@ -201,6 +203,7 @@ func TestPartDictionaryIsSetWithAnIndexShownAndKept(t *testing.T) {
 }
 
 func TestWordIndexIsSetWithAnIndexShownAndKept(t *testing.T) {
+	t.Parallel()
 	cfg := storageConfig(nil, time.Hour)
 	cfg.DataDir = t.TempDir()
 	srv, stop := startTestServerWithConfig(t, cfg)
@@ -300,6 +303,7 @@ func writtenAt(t *testing.T, root, index string, tier int) (parts, rows float64)
 }
 
 func TestAnIndexWithPartDictionariesStoresAndAnswersByCodes(t *testing.T) {
+	t.Parallel()
 	srv, stop := startTestServerWithConfig(t, untimed)
 	defer stop()
 	root := "http://" + srv.Addr() + "/api/v1/"
@@ -385,6 +389,7 @@ func TestAnIndexWithPartDictionariesStoresAndAnswersByCodes(t *testing.T) {
 // A first flush too small for a part dictionary leaves none to the flushes
 // after it that are large enough, and the merge of them all has one.
 func TestAPartDictionaryAfterASmallFirstFlush(t *testing.T) {
+	t.Parallel()
 	srv, stop := startTestServerWithConfig(t, untimed)
 	defer stop()
 	root := "http://" + srv.Addr() + "/api/v1/"

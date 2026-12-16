@@ -364,6 +364,7 @@ func hasChartSeries(n ir.Node) bool {
 // plan (in both columnar and row-pipeline modes), and checks exact parity plus
 // columnar ScanStats presence.
 func TestChartSeriesDifferential(t *testing.T) {
+	t.Parallel()
 	db := chartTestDB(t)
 	now := time.Unix(1_700_000_500, 0).UTC()
 
@@ -514,6 +515,7 @@ func TestChartSeriesDifferential(t *testing.T) {
 // min, max, dc, p95, earliest) matches the old two-pass plan in both columnar
 // and row-pipeline execution.
 func TestChartSeriesMultipleMetricsDifferential(t *testing.T) {
+	t.Parallel()
 	db := chartTestDB(t)
 	now := time.Unix(1_700_000_500, 0).UTC()
 

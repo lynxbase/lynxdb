@@ -21,6 +21,7 @@ func ndjsonBody(lines int) []byte {
 }
 
 func TestNativeIngestTakesBodiesUpToMaxBodySize(t *testing.T) {
+	t.Parallel()
 	var cfg Config
 	cfg.Ingest.MaxBodySize = config.ByteSize(1 << 20)
 	cfg.Ingest.Limits.MaxCompressedBodyBytes = config.ByteSize(4 << 10)

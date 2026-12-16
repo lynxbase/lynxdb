@@ -12,6 +12,7 @@ import (
 )
 
 func TestQueryStream_Basic(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -76,6 +77,7 @@ func TestQueryStream_Basic(t *testing.T) {
 }
 
 func TestQueryStream_EmptyResult(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -111,6 +113,7 @@ func TestQueryStream_EmptyResult(t *testing.T) {
 }
 
 func TestQueryStream_StatsQuery(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -157,6 +160,7 @@ func TestQueryStream_StatsQuery(t *testing.T) {
 }
 
 func TestQueryStream_ParseError(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -176,6 +180,7 @@ func TestQueryStream_ParseError(t *testing.T) {
 }
 
 func TestQueryStream_MissingQuery(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -195,6 +200,7 @@ func TestQueryStream_MissingQuery(t *testing.T) {
 }
 
 func TestQueryStream_RejectsUnsupportedFields(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -236,6 +242,7 @@ func (w disconnectOnFlush) Flush() {
 }
 
 func TestQueryStreamDisconnectDuringFlush(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 	line := fmt.Sprintf("{\"message\":%q}\n", strings.Repeat("x", 4096))

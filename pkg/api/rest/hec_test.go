@@ -43,6 +43,7 @@ func requireSingleEvent(t *testing.T, srv *Server, raw string) map[string]interf
 }
 
 func TestIntegration_HEC_Health_Returns200(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startHECTestServer(t)
 	defer cleanup()
 
@@ -65,6 +66,7 @@ func TestIntegration_HEC_Health_Returns200(t *testing.T) {
 }
 
 func TestIntegration_HEC_AuthOffAcceptsMissingToken(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startHECTestServer(t)
 	defer cleanup()
 
@@ -86,6 +88,7 @@ func TestIntegration_HEC_AuthOffAcceptsMissingToken(t *testing.T) {
 }
 
 func TestIntegration_HEC_CanonicalIngestsWithSplunkToken(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startHECTestServer(t)
 	defer cleanup()
 
@@ -112,6 +115,7 @@ func TestIntegration_HEC_CanonicalIngestsWithSplunkToken(t *testing.T) {
 }
 
 func TestIntegration_HEC_CompressedBodies_Decoded(t *testing.T) {
+	t.Parallel()
 	for _, encoding := range []string{"gzip", "zstd"} {
 		t.Run(encoding, func(t *testing.T) {
 			srv, cleanup := startHECTestServer(t)
@@ -141,6 +145,7 @@ func TestIntegration_HEC_CompressedBodies_Decoded(t *testing.T) {
 }
 
 func TestIntegration_HEC_AckMode_RoundTrip(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startHECTestServer(t)
 	defer cleanup()
 

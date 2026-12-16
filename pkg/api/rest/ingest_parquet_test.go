@@ -50,6 +50,7 @@ func postParquet(t *testing.T, srv *Server, query, contentType string, body []by
 }
 
 func TestIngestTakesAParquetBody(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 	data := parquetFixture(t, "duckdb.parquet")
@@ -73,6 +74,7 @@ func TestIngestTakesAParquetBody(t *testing.T) {
 }
 
 func TestIngestTakesTheOptionsOfAParquetLoad(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 	data := parquetFixture(t, "parquet-testing/alltypes_plain.parquet")
@@ -94,6 +96,7 @@ func TestIngestTakesTheOptionsOfAParquetLoad(t *testing.T) {
 }
 
 func TestIngestRefusesAParquetBodyThatDoesNotLoad(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServerWithConfig(t, Config{Ingest: config.IngestConfig{MaxBodySize: 6 << 10}})
 	defer cleanup()
 	data := parquetFixture(t, "duckdb.parquet")

@@ -16,6 +16,7 @@ import (
 )
 
 func TestConfig_Get(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -38,6 +39,7 @@ func TestConfig_Get(t *testing.T) {
 }
 
 func TestConfig_GetReportsAuth(t *testing.T) {
+	t.Parallel()
 	srv, _, rootToken, cleanup := startAuthServer(t)
 	defer cleanup()
 
@@ -63,6 +65,7 @@ func TestConfig_GetReportsAuth(t *testing.T) {
 }
 
 func TestNewServer_AuthWithoutKeyStoreFails(t *testing.T) {
+	t.Parallel()
 	cfg := config.DefaultConfig()
 	cfg.Auth.Enabled = true
 	cfg.DataDir = t.TempDir()
@@ -75,6 +78,7 @@ func TestNewServer_AuthWithoutKeyStoreFails(t *testing.T) {
 }
 
 func TestConfig_Patch(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -122,6 +126,7 @@ func patchConfig(t *testing.T, srv *Server, body string) (int, map[string]interf
 }
 
 func TestConfig_PatchRestartRequiredRejected(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -160,6 +165,7 @@ func TestConfig_PatchRestartRequiredRejected(t *testing.T) {
 }
 
 func TestConfig_PatchUnknownNestedKey(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -169,6 +175,7 @@ func TestConfig_PatchUnknownNestedKey(t *testing.T) {
 }
 
 func TestConfig_PatchEmpty(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -186,6 +193,7 @@ func TestConfig_PatchEmpty(t *testing.T) {
 }
 
 func TestConfig_PatchAppliesLogLevel(t *testing.T) {
+	t.Parallel()
 	var levelVar slog.LevelVar
 	levelVar.Set(slog.LevelInfo)
 
@@ -215,6 +223,7 @@ func TestConfig_PatchAppliesLogLevel(t *testing.T) {
 }
 
 func TestConfig_PatchUnknownKey(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -235,6 +244,7 @@ func TestConfig_PatchUnknownKey(t *testing.T) {
 }
 
 func TestReloadConfigReportsStartupTimeFields(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -269,6 +279,7 @@ func TestReloadConfigReportsStartupTimeFields(t *testing.T) {
 }
 
 func TestServerTakesStorageTimeFields(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServerWithConfig(t, Config{Storage: config.StorageConfig{
 		Partition:  config.Duration(time.Hour),
 		TimeFields: []string{"ts"},
@@ -287,6 +298,7 @@ func TestServerTakesStorageTimeFields(t *testing.T) {
 }
 
 func TestServerWritesPartsInSortKeyOrder(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServerWithConfig(t, Config{Storage: config.StorageConfig{
 		SortKey: []string{"kind", "did"},
 	}})
@@ -312,6 +324,7 @@ func TestServerWritesPartsInSortKeyOrder(t *testing.T) {
 }
 
 func TestReloadConfigReportsDatabaseFields(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -344,6 +357,7 @@ func TestReloadConfigReportsDatabaseFields(t *testing.T) {
 }
 
 func TestReloadConfigAppliesQueryMaxLength(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -383,6 +397,7 @@ func TestReloadConfigAppliesQueryMaxLength(t *testing.T) {
 }
 
 func TestServer_OTLPHTTPOptIn(t *testing.T) {
+	t.Parallel()
 	// Two servers using DefaultConfig() start concurrently without claiming
 	// an OTLP/HTTP port.
 	srv1, cleanup1 := startTestServerWithConfig(t, Config{Ingest: config.DefaultConfig().Ingest})
@@ -420,6 +435,7 @@ func TestServer_OTLPHTTPOptIn(t *testing.T) {
 }
 
 func TestReloadConfigAppliesQueryMaxMemory(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 

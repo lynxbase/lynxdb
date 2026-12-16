@@ -30,6 +30,7 @@ func getData(t *testing.T, url string) map[string]interface{} {
 }
 
 func TestStatus_Unified(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServerWithConfig(t, Config{Storage: config.StorageConfig{FlushInterval: config.Duration(time.Hour)}})
 	defer cleanup()
 
@@ -65,6 +66,7 @@ func TestStatus_Unified(t *testing.T) {
 }
 
 func TestStats_IndexesAndJobs(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServerWithConfig(t, Config{Storage: config.StorageConfig{FlushInterval: config.Duration(time.Hour)}})
 	defer cleanup()
 

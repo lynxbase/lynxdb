@@ -53,6 +53,7 @@ func explainParsed(t *testing.T, data map[string]interface{}) map[string]interfa
 }
 
 func TestQueryExplain_Valid(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -80,6 +81,7 @@ func TestQueryExplain_Valid(t *testing.T) {
 }
 
 func TestQueryExplain_MissingSource(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -105,6 +107,7 @@ func TestQueryExplain_MissingSource(t *testing.T) {
 }
 
 func TestQueryExplain_InvalidQuery(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -119,6 +122,7 @@ func TestQueryExplain_InvalidQuery(t *testing.T) {
 }
 
 func TestQueryExplain_MissingQuery(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -134,6 +138,7 @@ func TestQueryExplain_MissingQuery(t *testing.T) {
 }
 
 func TestQueryExplain_Analyze(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -168,6 +173,7 @@ func TestQueryExplain_Analyze(t *testing.T) {
 }
 
 func TestQueryExplain_StatsQuery(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -187,6 +193,7 @@ func TestQueryExplain_StatsQuery(t *testing.T) {
 }
 
 func TestSearchFieldTermsAndExplain(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 

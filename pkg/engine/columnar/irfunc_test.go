@@ -529,12 +529,17 @@ func against(_ testing.TB, call *ir.Call, b irfunc.Builder, s shape, rows [][]ex
 }
 
 func TestNativeFunctions(t *testing.T) {
-	r := rand.New(rand.NewPCG(7, 11))
-	for _, f := range ir.Funcs() {
+	count := 4000
+	if raceDetector {
+		count = 400
+	}
+	for i, f := range ir.Funcs() {
 		if f.Kind != ir.ScalarFunc {
 			continue
 		}
 		t.Run(f.Category+"/"+f.Name, func(t *testing.T) {
+			t.Parallel()
+			r := rand.New(rand.NewPCG(7, uint64(i)))
 			b, ok := irfunc.Lookup(f.Name)
 			if reason, listed := notNative[f.Name]; listed {
 				if ok {
@@ -548,7 +553,7 @@ func TestNativeFunctions(t *testing.T) {
 			built := 0
 			for _, s := range shapes(f) {
 				call := s.call(f)
-				diff, ok := against(t, call, b, s, tuples(s, 4000, r))
+				diff, ok := against(t, call, b, s, tuples(s, count, r))
 				if diff != "" {
 					t.Fatal(diff)
 				}
@@ -566,6 +571,7 @@ func TestNativeFunctions(t *testing.T) {
 }
 
 func TestNativeCasts(t *testing.T) {
+	t.Parallel()
 	for _, to := range []ir.Type{ir.Int, ir.Float, ir.String, ir.Bool, ir.Timestamp, ir.Duration, ir.ArrayOf(ir.Any), ir.Object} {
 		for _, from := range []ir.Type{ir.Any, ir.Timestamp, ir.Duration} {
 			t.Run(to.String()+"/"+from.String(), func(t *testing.T) {
@@ -656,6 +662,7 @@ func mustLookup(name string) irfunc.Builder {
 // TestOpFuncReturnKindsSound verifies that whenever irplan narrows an OpFunc
 // node's Kind, every non-null runtime output of that function matches Kind.
 func TestOpFuncReturnKindsSound(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewPCG(19, 23))
 	for _, f := range ir.Funcs() {
 		if f.Kind != ir.ScalarFunc || f.Volatile {
