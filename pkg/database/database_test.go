@@ -423,3 +423,76 @@ func TestCancelRacesCompletion(t *testing.T) {
 		t.Fatalf("deadline cause: %v", err)
 	}
 }
+
+func TestCancelReclaimsQueryResources(t *testing.T) {
+	db := openTest(t, Config{MaxConcurrent: 1, MaxMemory: 128 << 20})
+	var data bytes.Buffer
+	for n := range 16000 {
+		fmt.Fprintf(&data, "{\"k\":\"key%d\",\"n\":%d,\"hot\":\"same\"}\n", n%20, n)
+	}
+	if _, err := db.AppendLines("logs", data.Bytes()); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	const join = "source=logs | join left=l right=r on l.k=r.k logs"
+	for _, tc := range []struct{ name, src string }{
+		{"no hits", "source=logs | where tostring(n) = 'absent' | stats count()"},
+		{"sort", "source=logs | sort - n, k | stats count()"},
+		{"row sort", "source=logs | reverse | sort - n, k | stats count()"},
+		{"distinct", "source=logs | stats dc(tostring(n)) by hot"},
+		{"chart", "source=logs | chart count() by n, k"},
+		{"subquery", "source=logs | where n in [source=logs | fields n] | stats count()"},
+		{"join", join + " | stats count()"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, err := query.Compile(tc.src)
+			if err != nil {
+				t.Fatal(err)
+			}
+			job, err := db.Submit(c, tc.src, QueryOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Wait for some work, allowing cheap plans to finish first.
+			until := time.Now().Add(10 * time.Millisecond)
+			for job.MemoryPeak() == 0 && job.Status().State == JobRunning && time.Now().Before(until) {
+				time.Sleep(10 * time.Microsecond)
+			}
+			job.Cancel()
+			select {
+			case <-job.Done():
+			case <-time.After(2 * time.Second):
+				t.Fatal("workers still running")
+			}
+			st := job.Status()
+			if st.State == JobDone && tc.name != "join" {
+				db.Answered(job)
+			} else if st.State != JobCanceled {
+				t.Fatalf("state=%s: %v", st.State, st.Err)
+			}
+			if job.MemoryUsed() != 0 || db.ActiveQueries() != 0 {
+				t.Fatalf("held %d bytes, %d slots", job.MemoryUsed(), db.ActiveQueries())
+			}
+			run(t, db, "source=logs | stats count()", QueryOptions{})
+		})
+	}
+	c, err := query.Compile(join)
+	if err != nil {
+		t.Fatal(err)
+	}
+	job, err := db.Submit(c, join, QueryOptions{MaxMemory: 24 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-job.Done()
+	var limit *mem.LimitError
+	st := job.Status()
+	if st.State != JobFailed || !errors.As(st.Err, &limit) || job.MemoryUsed() != 0 {
+		t.Fatalf("join: %+v, held=%d", st, job.MemoryUsed())
+	}
+	if ok, err := db.Drop("logs"); err != nil || !ok {
+		t.Fatalf("drop: %v", err)
+	}
+}
