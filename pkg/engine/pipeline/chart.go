@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
+	"unsafe"
 
 	"github.com/lynxbase/lynxdb/internal/querysort"
 	"github.com/lynxbase/lynxdb/pkg/colstore/exec"
@@ -147,6 +148,7 @@ func (c *ChartSeriesIterator) Next(ctx context.Context) (*Batch, error) {
 		return nil, nil
 	}
 
+	budget := mem.BudgetFrom(ctx)
 	seriesMap := map[string]int32{}
 	var seriesLabels []string
 	groups := map[string]int{}
@@ -165,6 +167,11 @@ func (c *ChartSeriesIterator) Next(ctx context.Context) (*Batch, error) {
 			break
 		}
 		for i := 0; i < batch.Len; i++ {
+			if i&1023 == 0 {
+				if err := budget.Check(ctx.Err()); err != nil {
+					return nil, err
+				}
+			}
 			batch.RowInto(i, row)
 			labelBytes, ok := c.formatSeries(row)
 			if !ok {
@@ -210,11 +217,20 @@ func (c *ChartSeriesIterator) Next(ctx context.Context) (*Batch, error) {
 		return NewBatch(0), nil
 	}
 
+	if err := c.acct.ReserveNow(int64(len(meta)) * 8); err != nil {
+		return nil, err
+	}
 	var surviving []int
 	var floats []bool
 	if c.spec.Limit > 0 && len(seriesLabels) > c.spec.Limit {
+		if err := c.acct.ReserveNow(int64(len(seriesLabels)) * (int64(unsafe.Sizeof(chartRank{})) + 1)); err != nil {
+			return nil, err
+		}
 		ranks := make([]chartRank, len(seriesLabels))
 		for i, lbl := range seriesLabels {
+			if i&1023 == 0 && ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			ranks[i] = chartRank{id: int32(i), label: lbl}
 		}
 		for g := range meta {
@@ -275,7 +291,11 @@ func (c *ChartSeriesIterator) Next(ctx context.Context) (*Batch, error) {
 					continue
 				}
 				if dst, ok := otherGroup[meta[g].rowKey]; ok {
-					if !c.acc.Merge(dst, g) {
+					ok, err := c.acc.MergeContext(ctx, dst, g)
+					if err != nil {
+						return nil, budget.Check(err)
+					}
+					if !ok {
 						return nil, fmt.Errorf("pipeline: chart series cannot merge aggregate state")
 					}
 				} else {
@@ -296,13 +316,17 @@ func (c *ChartSeriesIterator) Next(ctx context.Context) (*Batch, error) {
 		}
 	}
 
+	width := len(c.spec.RowKeys) + 1 + len(c.spec.Aggs)
+	if err := c.acct.ReserveNow(int64(len(surviving)) * int64(width) * eventValueSize); err != nil {
+		return nil, err
+	}
 	out := NewBatch(len(surviving))
+	r := make(map[string]event.Value, width)
 	for i, g := range surviving {
 		if i&1023 == 0 && ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
 		m := &meta[g]
-		r := make(map[string]event.Value, len(c.spec.RowKeys)+1+len(c.spec.Aggs))
 		key := []byte(m.rowKey)
 		for i, k := range c.spec.RowKeys {
 			var v exec.Value

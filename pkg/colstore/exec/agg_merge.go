@@ -396,7 +396,6 @@ func countDistinct(set *vec.HashSet128, chunk []byte, users []int64, acct *mem.A
 					return users, err
 				}
 			}
-
 		}
 	}
 
