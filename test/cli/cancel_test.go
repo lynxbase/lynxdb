@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -110,5 +111,31 @@ func TestJobsCancelResult(t *testing.T) {
 		if got.ExitCode != 0 || !strings.Contains(got.Stderr, want) {
 			t.Errorf("%s: %+v", status, got)
 		}
+	}
+}
+
+func TestInterruptIdleQueryInput(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, lynxdbBin, "query", "source=main | stats count()", "--file", "-")
+	cmd.Env = cleanEnv()
+	in, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer in.Close()
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	// Fill more than a pipe buffer so the child must start reading. Leave
+	// the write end open and send no more data.
+	if _, err := io.WriteString(in, strings.Repeat("{\"n\":1}\n", 65536)); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Process.Signal(os.Interrupt); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Wait(); err == nil || cmd.ProcessState.ExitCode() != 130 {
+		t.Fatalf("signal while waiting for input: %v", err)
 	}
 }

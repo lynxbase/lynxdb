@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/muesli/cancelreader"
 	"github.com/spf13/cobra"
 
 	"github.com/lynxbase/lynxdb/internal/output"
@@ -347,9 +348,31 @@ func runQueryStdin(ctx context.Context, lq localQuery) error {
 		src = "stdin"
 	}
 
-	stop := context.AfterFunc(ctx, func() { _ = os.Stdin.Close() })
-	defer stop()
-	in := bufio.NewReaderSize(os.Stdin, 64*1024)
+	// Close alone cannot wake a blocking read on an inherited pipe.
+	var input io.Reader = os.Stdin
+	info, err := os.Stdin.Stat()
+	if err != nil {
+		return err
+	}
+	if info.Mode()&(os.ModeNamedPipe|os.ModeSocket) != 0 || isStdinTTY() {
+		reader, err := cancelreader.NewReader(os.Stdin)
+		if err != nil {
+			return err
+		}
+		defer reader.Close()
+		done := make(chan struct{})
+		stop := context.AfterFunc(ctx, func() {
+			reader.Cancel()
+			close(done)
+		})
+		defer func() {
+			if !stop() {
+				<-done
+			}
+		}()
+		input = reader
+	}
+	in := bufio.NewReaderSize(input, 64*1024)
 	if head, _ := in.Peek(len(parquet.Magic)); parquet.IsParquet(head) {
 		if _, err := db.LoadParquetFrom(ctx, database.DefaultSource, in, lq.parquetOptions()); err != nil {
 			return fmt.Errorf("load stdin: %w", err)
