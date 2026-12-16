@@ -40,6 +40,9 @@ func sharedColumns(t *testing.T, s *Store) map[string]int {
 // whose options do not: both hold the same rows after every step, the
 // first stores the columns that repeat as codes and the second none.
 func TestStoreKeepsItsRowsWithPartDictionaries(t *testing.T) {
+	skipSyncs(t)
+	const blockRows = 2048
+	const runRows = 4 * blockRows
 	for _, tc := range []struct {
 		name   string
 		key    []string
@@ -49,7 +52,7 @@ func TestStoreKeepsItsRowsWithPartDictionaries(t *testing.T) {
 		{"keyed", []string{"kind", "commit.operation", "commit.collection", "did"}, []string{"commit.record.subject", "commit.record.subject.cid"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			plain := StoreOptions{SortKey: tc.key, TimeFields: []string{"time_us"}, Partition: 24 * time.Hour, MergeFanIn: 3, FlushInterval: -1}
+			plain := StoreOptions{BlockRows: blockRows, SortKey: tc.key, TimeFields: []string{"time_us"}, Partition: 24 * time.Hour, MergeFanIn: 3, FlushInterval: -1}
 			opts := plain
 			opts.Part.Dictionary = true
 			both := []StoreOptions{opts, plain}
@@ -77,6 +80,7 @@ func TestStoreKeepsItsRowsWithPartDictionaries(t *testing.T) {
 			}
 			open()
 			defer shut()
+			var written int
 			sums := func(step string) {
 				t.Helper()
 				var got [2]rowSum
@@ -89,7 +93,7 @@ func TestStoreKeepsItsRowsWithPartDictionaries(t *testing.T) {
 					got[i] = sumRows(t, parts)
 					snap.Release()
 				}
-				if got[0] != got[1] || got[0].rows == 0 {
+				if got[0] != got[1] || got[0].rows != written {
 					t.Fatalf("%s: the store with dictionaries holds %d rows of sum %x, the other %d of sum %x",
 						step, got[0].rows, got[0].sum, got[1].rows, got[1].sum)
 				}
@@ -97,7 +101,8 @@ func TestStoreKeepsItsRowsWithPartDictionaries(t *testing.T) {
 			g := benchdata.New(3, 8000).Posts(6000)
 			var lines []byte
 			for run := range 9 {
-				lines = g.Append(lines[:0], 45000)
+				lines = g.Append(lines[:0], runRows)
+				written += runRows
 				for _, s := range stores {
 					if _, err := s.Append(lines); err != nil {
 						t.Fatal(err)
@@ -123,8 +128,8 @@ func TestStoreKeepsItsRowsWithPartDictionaries(t *testing.T) {
 			sums("after the compaction")
 			has := sharedColumns(t, stores[0])
 			for _, path := range tc.shared {
-				if has[path] == 0 {
-					t.Errorf("no block stores %s as codes; shared columns: %v", path, has)
+				if has[path] < 2 {
+					t.Errorf("fewer than two blocks store %s as codes; shared columns: %v", path, has)
 				}
 			}
 			for _, path := range tc.key {

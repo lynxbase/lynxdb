@@ -45,6 +45,7 @@ func orderedTable(t testing.TB, data []byte, runs, blockRows int, key []string, 
 }
 
 func TestRangeScanReadsMatchingRowsOnce(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewSource(1))
 	var data bytes.Buffer
 	var want []int64
@@ -145,6 +146,7 @@ func TestRangeScanReadsMatchingRowsOnce(t *testing.T) {
 }
 
 func TestRangeReaderTellsSharedKeyColumns(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewSource(3))
 	var data bytes.Buffer
 	for i := 0; i < 5000; i++ {
@@ -204,6 +206,7 @@ func TestRangeReaderTellsSharedKeyColumns(t *testing.T) {
 }
 
 func TestPlanKeyRangesNeedsOrderedParts(t *testing.T) {
+	t.Parallel()
 	tbl := NewTable()
 	defer tbl.Close()
 	if err := tbl.Apply([]*Handle{
@@ -220,6 +223,7 @@ func TestPlanKeyRangesNeedsOrderedParts(t *testing.T) {
 }
 
 func TestCancelRangeScan(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	scan := &RangeScan{Ranges: make([]KeyRange, 64)}

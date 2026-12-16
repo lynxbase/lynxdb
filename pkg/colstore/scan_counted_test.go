@@ -16,6 +16,7 @@ import (
 // token filters unprobed for a value in every block, and to probe them for
 // a value of a few rows.
 func TestScanDecidesCountedValuesFromTheFooter(t *testing.T) {
+	t.Parallel()
 	const blocks, blockRows = 3, 2000
 	var buf bytes.Buffer
 	w := part.NewWriter(&buf, part.Options{})

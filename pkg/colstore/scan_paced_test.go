@@ -104,6 +104,7 @@ func scanFirst(t *testing.T, snap *Snapshot, opts ScanOptions, want int, keep fu
 // they are few more than one goroutine opens, which opens none that the
 // rows before it rule out, and that the rows kept are the first of all.
 func TestScanByTimeOpensTheSameBlocksHoweverItsGoroutinesFall(t *testing.T) {
+	t.Parallel()
 	const partRows, blockRows, workers, want = 4000, 50, 8, 60
 	tbl := NewTable()
 	defer tbl.Close()
@@ -215,6 +216,7 @@ func TestScanByTimeOpensTheSameBlocksHoweverItsGoroutinesFall(t *testing.T) {
 // key do within a day: no block lies wholly beyond the one that the scan
 // takes first, and yet the rows kept rule most of them out.
 func TestScanByTimeOpensTheSameBlocksWhereNoneLiesBeyondTheFirst(t *testing.T) {
+	t.Parallel()
 	const blocks, blockRows, top, workers, want = 48, 80, 4000, 8, 60
 	for _, c := range []struct {
 		name   string
@@ -293,6 +295,7 @@ func TestScanByTimeOpensTheSameBlocksWhereNoneLiesBeyondTheFirst(t *testing.T) {
 // TestScanByTimeTakesEveryBlockThatNoBoundRulesOut requires a scan by time
 // whose blocks all hold the same times to open each of them.
 func TestScanByTimeTakesEveryBlockThatNoBoundRulesOut(t *testing.T) {
+	t.Parallel()
 	tbl := NewTable()
 	defer tbl.Close()
 	var handles []*Handle
@@ -318,6 +321,7 @@ func TestScanByTimeTakesEveryBlockThatNoBoundRulesOut(t *testing.T) {
 // every row the caller keeps, that it opens that block and no other,
 // however its goroutines fall.
 func TestScanByTimeOpensOnlyAFirstBlockThatFillsTheResult(t *testing.T) {
+	t.Parallel()
 	const top, workers, want = 1_000_000, 32, 100
 	// span returns n times from from up, kept by keep when match is set.
 	matches := map[int64]bool{}

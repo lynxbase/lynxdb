@@ -10,6 +10,7 @@ import (
 // the buffers it wrote for the buffers to fill again, one per buffer at
 // most, and to give them up once nothing has been appended for a while.
 func TestWrittenBatchesAreFilledAgain(t *testing.T) {
+	t.Parallel()
 	s, err := OpenStore(filepath.Join(t.TempDir(), "store"), StoreOptions{MergeFanIn: -1, FlushInterval: -1})
 	if err != nil {
 		t.Fatal(err)

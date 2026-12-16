@@ -24,6 +24,7 @@ func sortUnits(units []scanUnit, latest bool) []scanUnit {
 // parts in order of time and not, with many units sharing a time, however
 // many units the scan asks for at a time.
 func TestUnitsComeAsAStableSortOrdersThem(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(61, 62))
 	var q unitQueue
 	for round := 0; round < 400; round++ {

@@ -10,6 +10,7 @@ import (
 )
 
 func TestRunPartsTakeTheRowsOfTheirBatchesInTheOrderOfAllOfThemSorted(t *testing.T) {
+	t.Parallel()
 	key := []string{"svc", "user"}
 	opts := StoreOptions{SortKey: key, TimeField: "ts", BlockRows: 128, MergeFanIn: -1, FlushInterval: -1, Partition: time.Hour}
 	s, err := OpenStore(t.TempDir(), opts)
