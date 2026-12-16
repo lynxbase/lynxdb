@@ -1158,14 +1158,11 @@ func TestQuery_ListJobs_FilterByStatus(t *testing.T) {
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
-	resp, err := http.Get(fmt.Sprintf("http://%s/api/v1/query/jobs?status=done", srv.Addr()))
-	if err != nil {
-		t.Fatalf("GET jobs: %v", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("status: got %d, want 200", resp.StatusCode)
+	for _, state := range []string{"done", "canceling"} {
+		url := fmt.Sprintf("http://%s/api/v1/query/jobs?status=%s", srv.Addr(), state)
+		if code, data := call(t, "GET", url, ""); code != 200 {
+			t.Fatalf("filter %s: %d %v", state, code, data)
+		}
 	}
 }
 
@@ -1598,5 +1595,71 @@ func TestServer_IngestRefusesEventsOlderThanTheRetention(t *testing.T) {
 	metrics, _ := io.ReadAll(resp.Body)
 	if !strings.Contains(string(metrics), "lynxdb_ingest_events_expired_total 2") {
 		t.Fatalf("metrics lack lynxdb_ingest_events_expired_total 2")
+	}
+}
+
+func TestCancelReturnsSlotAndStopsDisconnectedQueries(t *testing.T) {
+	srv, stop := startTestServerWithConfig(t, Config{Query: config.QueryConfig{MaxConcurrent: 1, MaxMemory: 128 << 20}})
+	defer stop()
+	ingestTestEvents(t, srv.Addr(), 3000, 1)
+	base := "http://" + srv.Addr() + "/api/v1"
+	const q = "source=main | join left=l right=r on l.host=r.host main | stats count()"
+	body := fmt.Sprintf(`{"q":%q}`, q)
+	waitActive := func(want float64) {
+		t.Helper()
+		until := time.Now().Add(3 * time.Second)
+		for {
+			code, obj := call(t, "GET", base+"/status", "")
+			if code == 200 && obj["data"].(map[string]any)["queries"].(map[string]any)["active"] == want {
+				return
+			}
+			if time.Now().After(until) {
+				t.Fatalf("want %v active: %v", want, obj)
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+	follow := func() {
+		t.Helper()
+		if code, obj := call(t, "POST", base+"/query", `{"q":"source=main | stats count()"}`); code != 200 {
+			t.Fatalf("next query: %d %v", code, obj)
+		}
+	}
+	code, obj := call(t, "POST", base+"/query", fmt.Sprintf(`{"q":%q,"wait":0}`, q))
+	if code != 202 {
+		t.Fatal(obj)
+	}
+	id := obj["data"].(map[string]any)["job_id"].(string)
+	waitActive(1)
+	code, obj = call(t, "DELETE", base+"/query/jobs/"+id, "")
+	data := obj["data"].(map[string]any)
+	if code != 200 || data["status"] != "canceled" || data["canceled"] != true || data["completed_at"] == nil {
+		t.Fatalf("delete: %d %v", code, obj)
+	}
+	follow()
+	for _, tc := range []struct{ method, path, body string }{
+		{"POST", "/query", body}, {"GET", "/query?q=" + url.QueryEscape(q), ""}, {"POST", "/query/stream", body},
+	} {
+		t.Run(tc.method+tc.path, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			req, err := http.NewRequestWithContext(ctx, tc.method, base+tc.path, strings.NewReader(tc.body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Content-Type", "application/json")
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				if resp, err := http.DefaultClient.Do(req); err == nil {
+					resp.Body.Close()
+				}
+			}()
+			waitActive(1)
+			cancel()
+			<-done
+			waitActive(0)
+			follow()
+		})
 	}
 }

@@ -3,8 +3,8 @@ package exec
 import (
 	"cmp"
 	"slices"
-	"sync/atomic"
 
+	"github.com/lynxbase/lynxdb/internal/querysort"
 	"github.com/lynxbase/lynxdb/pkg/colstore"
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
 	"github.com/lynxbase/lynxdb/pkg/mem"
@@ -149,7 +149,7 @@ func (r *resolver) read(parts []*colstore.Handle, q *query, e *sexpr, picks []pl
 // the columns located names by the values the rows at those places hold. It
 // opens each block that holds such a row once per column, on every worker,
 // so its cost follows the rows it is given.
-func resolve(snap *colstore.Snapshot, q *query, located []*sexpr, cols []colVec, n, workers int) error {
+func (x *execution) resolve(snap *colstore.Snapshot, q *query, located []*sexpr, cols []colVec, n, workers int) error {
 	if located == nil || n == 0 {
 		return nil
 	}
@@ -164,23 +164,16 @@ func resolve(snap *colstore.Snapshot, q *query, located []*sexpr, cols []colVec,
 			// A small page may occupy fewer blocks than there are workers.
 			// Decode independent fields together within the scan's worker budget.
 			perField := workers / len(fields)
-			var failure atomic.Pointer[error]
-			err := forEach(len(fields), workers, func(_, i int) {
+			return forEachChecked(x.ctx, x.budget, len(fields), workers, func(_, i int) error {
 				c := fields[i]
-				if err := resolveColumns(snap, q, located[c:c+1], cols[c:c+1], n, perField); err != nil {
-					failure.CompareAndSwap(nil, &err)
-				}
+				return x.resolveColumns(snap, q, located[c:c+1], cols[c:c+1], n, perField)
 			})
-			if e := failure.Load(); e != nil {
-				return *e
-			}
-			return err
 		}
 	}
-	return resolveColumns(snap, q, located, cols, n, workers)
+	return x.resolveColumns(snap, q, located, cols, n, workers)
 }
 
-func resolveColumns(snap *colstore.Snapshot, q *query, located []*sexpr, cols []colVec, n, workers int) error {
+func (x *execution) resolveColumns(snap *colstore.Snapshot, q *query, located []*sexpr, cols []colVec, n, workers int) error {
 	parts := snap.Parts()
 	s := resolvePool.Get()
 	defer resolvePool.Put(s)
@@ -203,16 +196,26 @@ func resolveColumns(snap *colstore.Snapshot, q *query, located []*sexpr, cols []
 		s.picks, s.starts = picks, starts
 	}()
 	for c, e := range located {
+		if err := x.check(); err != nil {
+			return err
+		}
 		if e == nil {
 			continue
 		}
 		picks, starts = picks[:0], starts[:0]
 		for r := 0; r < n; r++ {
+			if r&4095 == 0 {
+				if err := x.check(); err != nil {
+					return err
+				}
+			}
 			if v := cols[c].value(r); v.Kind == vec.KindInt {
 				picks = append(picks, placed{v.Int, int32(r)})
 			}
 		}
-		slices.SortFunc(picks, func(a, b placed) int { return cmp.Compare(a.loc, b.loc) })
+		if err := querysort.Sort(x.ctx, picks, func(a, b placed) int { return cmp.Compare(a.loc, b.loc) }); err != nil {
+			return err
+		}
 		for i := range picks {
 			if i == 0 || picks[i].loc>>16 != picks[i-1].loc>>16 {
 				starts = append(starts, i)
@@ -236,8 +239,7 @@ func resolveColumns(snap *colstore.Snapshot, q *query, located []*sexpr, cols []
 			}
 		}
 		clear(vals)
-		var failed atomic.Pointer[error]
-		err := forEach(len(starts)-1, slots, func(slot, i int) {
+		err := forEachChecked(x.ctx, x.budget, len(starts)-1, slots, func(slot, i int) error {
 			var r *resolver
 			if separate {
 				if shared[slot] == nil {
@@ -248,23 +250,28 @@ func resolveColumns(snap *colstore.Snapshot, q *query, located []*sexpr, cols []
 			} else {
 				r = &s.rs[slot]
 			}
-			if err := r.read(parts, q, e, picks[starts[i]:starts[i+1]], vals); err != nil {
-				failed.CompareAndSwap(nil, &err)
-			}
+			return r.read(parts, q, e, picks[starts[i]:starts[i+1]], vals)
 		})
-		if e := failed.Load(); e != nil {
-			err = *e
-		}
 		if err != nil {
 			return err
 		}
 		total := 0
 		for i := range vals {
+			if i&4095 == 0 {
+				if err := x.check(); err != nil {
+					return err
+				}
+			}
 			total += len(vals[i].Bytes)
 		}
 		cols[c].reset()
 		cols[c].reserve(n, total)
-		for _, v := range vals {
+		for i, v := range vals {
+			if i&4095 == 0 {
+				if err := x.check(); err != nil {
+					return err
+				}
+			}
 			cols[c].appendValue(v)
 		}
 	}
@@ -324,7 +331,7 @@ func (x *execution) finish(snap *colstore.Snapshot, sinks []*sink) ([]Column, in
 				out[i].truncate(n)
 			}
 		}
-		if err := resolve(snap, q, q.final, out, n, len(x.workers)); err != nil {
+		if err := x.resolve(snap, q, q.final, out, n, len(x.workers)); err != nil {
 			return nil, 0, err
 		}
 
@@ -347,6 +354,9 @@ func (x *execution) finish(snap *colstore.Snapshot, sinks []*sink) ([]Column, in
 		reserveAll(raw, sinks)
 		for _, s := range sinks {
 			for c := range raw {
+				if err := x.check(); err != nil {
+					return nil, 0, err
+				}
 				raw[c].appendAll(&s.cols[c])
 			}
 		}
@@ -355,18 +365,25 @@ func (x *execution) finish(snap *colstore.Snapshot, sinks []*sink) ([]Column, in
 		}
 	}
 	n := raw[0].len()
-	if err := resolve(snap, q, q.located, raw, n, len(x.workers)); err != nil {
+	if err := x.resolve(snap, q, q.located, raw, n, len(x.workers)); err != nil {
 		return nil, 0, err
 	}
 	var having havingEval
-	post := postEval{rows: x.rows}
+	having.post.x = x
+	post := postEval{x: x, rows: x.rows}
 	out := raw
 	if q.having != nil && n > 0 {
 		out = having.run(q, out, n)
+		if err := x.check(); err != nil {
+			return nil, 0, err
+		}
 		n = out[0].len()
 	}
 	if q.post != nil {
 		out = post.run(q, out, n)
+		if err := x.check(); err != nil {
+			return nil, 0, err
+		}
 	}
 	var last sink
 	last.initFinal(q)
@@ -394,7 +411,7 @@ func (x *execution) shown(snap *colstore.Snapshot, out []colVec, n int) ([]Colum
 	names, named := q.names, len(q.names)
 	if q.rest {
 		named--
-		others, cols, err := rest(snap, q, &out[named], n, len(x.workers))
+		others, cols, err := x.rest(snap, q, &out[named], n, len(x.workers))
 		if err != nil {
 			return nil, 0, err
 		}
@@ -402,6 +419,9 @@ func (x *execution) shown(snap *colstore.Snapshot, out []colVec, n int) ([]Colum
 	}
 	shown := make([]Column, 0, len(out))
 	for c, name := range names {
+		if err := x.check(); err != nil {
+			return nil, 0, err
+		}
 		if name == placeName || slices.Contains(q.hide, name) {
 			continue
 		}

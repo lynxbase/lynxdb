@@ -100,6 +100,18 @@ func (s *otherGroups) release() {
 	s.acct.ReleaseAll()
 }
 
+// check runs at block and merge batch boundaries. A memory limit can
+// cancel the context too, so report the budget error first.
+func (x *execution) check() error {
+	if x == nil {
+		return nil
+	}
+	if x.ctx != nil {
+		return x.budget.Check(x.ctx.Err())
+	}
+	return x.budget.Err()
+}
+
 // execution is one run of a query.
 type execution struct {
 	ctx      context.Context
@@ -189,7 +201,7 @@ func Supports(snap *colstore.Snapshot, plan Node) error {
 // limit ends the scan once that many rows were handed over, and so does an
 // error of fn, which Each returns.
 func Each(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options, fn func(*Result) error) error {
-	q, err := compile(snap, plan)
+	q, err := compileContext(ctx, snap, plan)
 	if err != nil {
 		return err
 	}
@@ -266,7 +278,7 @@ func Run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options) 
 }
 
 func run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options, allowRowTop bool) (*Result, error) {
-	q, err := compile(snap, plan)
+	q, err := compileContext(ctx, snap, plan)
 	if err != nil {
 		return nil, err
 	}
@@ -531,7 +543,7 @@ func (x *execution) release() {
 
 // block runs the plan's scan-side operators over one block.
 func (x *execution) block(n int, p *part.Part, b *part.Block) error {
-	if err := x.budget.Err(); err != nil {
+	if err := x.check(); err != nil {
 		return err
 	}
 	w := x.workers[n]
@@ -838,46 +850,4 @@ func forEachChecked(ctx context.Context, budget *mem.Budget, n, workers int, fn 
 	}
 
 	return budget.Err()
-}
-
-// forEach calls fn for every i below n from up to workers goroutines,
-// passing each goroutine's number so that it can own a state; a panic in fn
-// becomes the returned error.
-func forEach(n, workers int, fn func(slot, i int)) (err error) {
-	workers = min(workers, n)
-	if workers <= 1 {
-		for i := 0; i < n; i++ {
-			fn(0, i)
-		}
-
-		return nil
-	}
-	var next atomic.Int64
-	var failed atomic.Pointer[error]
-	var wg sync.WaitGroup
-	for slot := 0; slot < workers; slot++ {
-		wg.Add(1)
-		go func(slot int) {
-			defer wg.Done()
-			defer func() {
-				if r := recover(); r != nil {
-					e := fmt.Errorf("exec: merge failed: %v", r)
-					failed.CompareAndSwap(nil, &e)
-				}
-			}()
-			for failed.Load() == nil {
-				i := int(next.Add(1)) - 1
-				if i >= n {
-					return
-				}
-				fn(slot, i)
-			}
-		}(slot)
-	}
-	wg.Wait()
-	if e := failed.Load(); e != nil {
-		return *e
-	}
-
-	return nil
 }

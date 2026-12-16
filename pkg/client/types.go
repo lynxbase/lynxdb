@@ -72,6 +72,14 @@ type AggregateResult struct {
 	HasMore   bool            `json:"has_more"`
 }
 
+// CancelJobResult reports the state after the server's bounded wait.
+type CancelJobResult struct {
+	JobID       string `json:"job_id"`
+	Status      string `json:"status"`
+	Canceled    bool   `json:"canceled"`
+	CompletedAt string `json:"completed_at,omitempty"`
+}
+
 // JobHandle is returned for async/hybrid queries (HTTP 202).
 type JobHandle struct {
 	JobID    string       `json:"job_id"`

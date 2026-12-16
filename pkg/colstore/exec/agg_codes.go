@@ -361,6 +361,9 @@ func (c *codedWorker) each(n int, has func(r int) bool, lock func(r int) *sync.M
 	first := (a.order - 1) * n / len(x.workers)
 	busy := a.s.busy[:0]
 	for i := 0; i < n; i++ {
+		if x.check() != nil {
+			return
+		}
 		r := (first + i) % n
 		if !has(r) {
 			continue
@@ -372,6 +375,9 @@ func (c *codedWorker) each(n int, has func(r int) bool, lock func(r int) *sync.M
 		}
 	}
 	for _, r := range busy {
+		if x.check() != nil {
+			return
+		}
 		mu := lock(int(r))
 		mu.Lock()
 		locked(mu, take, int(r))
@@ -582,7 +588,7 @@ func (c *codedWorker) drain() {
 	}
 	c.logged = 0
 	a.drain(log, func(p int) *sync.Mutex { return &cg.ranges[p>>cg.spread].mu }, func(p int) {
-		if a.w.x.budget.Err() != nil {
+		if a.w.x.check() != nil {
 			return
 		}
 		r := p >> cg.spread
@@ -591,7 +597,11 @@ func (c *codedWorker) drain() {
 			// As many groups as the range has codes: most codes have one.
 			cg.fill(&cr.codeTable, uint32(r)<<cg.shift)
 		}
-		log.Drain(p, func(chunk []byte) { cg.merge(&cr.codeTable, r, chunk) })
+		log.Drain(p, func(chunk []byte) {
+			if a.w.x.check() == nil {
+				cg.merge(&cr.codeTable, r, chunk)
+			}
+		})
 		_ = cr.acct.Set(cr.bytes())
 		cg.handOn(a.w.x, r)
 	})
@@ -637,7 +647,7 @@ func (c *codedWorker) tally(cg *codedGroups, codes []uint32) {
 func (c *codedWorker) counts(cg *codedGroups) {
 	x := c.a.w.x
 	c.each(len(cg.ranges), func(r int) bool { return len(c.tallies[r]) != 0 }, func(r int) *sync.Mutex { return &cg.ranges[r].mu }, func(r int) {
-		if x.budget.Err() != nil {
+		if x.check() != nil {
 			c.tallies[r] = c.tallies[r][:0]
 
 			return
@@ -981,6 +991,9 @@ func (c *codedWorker) mark(d int, t *target, codes, gid, rows []uint32, count in
 func (c *codedWorker) set(d int) {
 	cb, marks := c.bits[d], c.marks[d]
 	c.each(len(cb.ranges), func(r int) bool { return len(marks[r]) != 0 }, func(r int) *sync.Mutex { return &cb.ranges[r].mu }, func(r int) {
+		if c.a.w.x.check() != nil {
+			return
+		}
 		cb.set(r, marks[r])
 		marks[r] = marks[r][:0]
 	})
@@ -1103,7 +1116,7 @@ func (x *execution) pop() (handover, bool) {
 func (c *codedWorker) help() error {
 	x := c.a.w.x
 	for {
-		if err := x.budget.Err(); err != nil {
+		if err := x.check(); err != nil {
 			return err
 		}
 		u, ok := x.pop()
@@ -1148,6 +1161,11 @@ func (c *codedWorker) resolveGroups(cg *codedGroups, t *codeTable, r int) error 
 	if t.dense {
 		base, rows := uint32(r)<<cg.shift, a.plan.rows
 		for i := 0; i < len(t.words); i += stride {
+			if i&1023 == 0 {
+				if err := a.w.x.check(); err != nil {
+					return err
+				}
+			}
 			if t.words[i+rows] == 0 {
 				continue
 			}
@@ -1159,6 +1177,11 @@ func (c *codedWorker) resolveGroups(cg *codedGroups, t *codeTable, r int) error 
 		return nil
 	}
 	for g, key := range t.keys {
+		if g&1023 == 0 {
+			if err := a.w.x.check(); err != nil {
+				return err
+			}
+		}
 		var state []int64
 		if stride > 0 {
 			state = t.words[g*stride : (g+1)*stride]
@@ -1249,14 +1272,14 @@ func (c *codedWorker) resolveBits(cb *codedBits, maps [][]uint64, r int) error {
 		}
 		if i&63 == 63 {
 			a.settle(cb.d)
-			if err := a.w.x.budget.Err(); err != nil {
+			if err := a.w.x.check(); err != nil {
 				return err
 			}
 		}
 	}
 	a.settle(cb.d)
 
-	return a.w.x.budget.Err()
+	return a.w.x.check()
 }
 
 // finishCoded turns into strings what the parts still hold by code when the
@@ -1268,7 +1291,7 @@ func (x *execution) finishCoded(ws []*worker) error {
 	if err := forEachChecked(x.ctx, x.budget, len(ws), len(ws), func(_, i int) error {
 		ws[i].agg.coded.leave()
 
-		return x.budget.Err()
+		return x.check()
 	}); err != nil {
 		return err
 	}

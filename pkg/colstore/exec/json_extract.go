@@ -142,6 +142,11 @@ func (w *worker) evalJSONDict(g *jsonGroup, st *jsonGroupState, src *vec.Column,
 	}
 	offs, data := src.Offsets, src.Data
 	for code := 0; code < entries; code++ {
+		if code&1023 == 0 {
+			if err := w.x.check(); err != nil {
+				return err
+			}
+		}
 		raw := data[offs[code]:offs[code+1]]
 		var vals []Value
 		var ok bool
@@ -233,6 +238,11 @@ func (w *worker) evalJSONDict(g *jsonGroup, st *jsonGroupState, src *vec.Column,
 		b := &s.row
 		b.begin(n)
 		for j := 0; j < n; j++ {
+			if j&1023 == 0 {
+				if err := w.x.check(); err != nil {
+					return err
+				}
+			}
 			r := j
 			if !srcDense && idx != nil {
 				r = int(idx[j])
@@ -495,6 +505,11 @@ func (w *worker) evalJSONBytesRows(g *jsonGroup, st *jsonGroupState, src *vec.Co
 		words := vec.BitmapWords(n)
 		vld := src.Valid
 		for wi := 0; wi < words; wi++ {
+			if wi&15 == 0 {
+				if err := w.x.check(); err != nil {
+					return err
+				}
+			}
 			word := vld[wi]
 			if word == 0 {
 				continue
@@ -530,6 +545,11 @@ func (w *worker) evalJSONBytesRows(g *jsonGroup, st *jsonGroupState, src *vec.Co
 		}
 	} else {
 		for j := 0; j < n; j++ {
+			if j&1023 == 0 {
+				if err := w.x.check(); err != nil {
+					return err
+				}
+			}
 			r := j
 			if !srcDense && idx != nil {
 				r = int(idx[j])
@@ -580,6 +600,11 @@ func (w *worker) evalJSONGeneral(g *jsonGroup, st *jsonGroupState, srcOp *operan
 		w.outs[out.slot].row.begin(n)
 	}
 	for j := 0; j < n; j++ {
+		if j&1023 == 0 {
+			if err := w.x.check(); err != nil {
+				return err
+			}
+		}
 		r := j
 		if !srcOp.dense && idx != nil {
 			r = int(idx[j])
@@ -714,6 +739,11 @@ func (w *worker) evalShreddedJSON(e *sexpr, n int, idx []uint32) (operand, error
 	sc := &w.jsonScratch
 	hasTarget := p.target >= 0 && !targetOp.empty()
 	for j := 0; j < n; j++ {
+		if j&1023 == 0 {
+			if err := w.x.check(); err != nil {
+				return operand{}, err
+			}
+		}
 		r := j
 		if idx != nil {
 			r = int(idx[j])

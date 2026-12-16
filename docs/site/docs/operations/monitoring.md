@@ -51,7 +51,7 @@ curl -s http://localhost:3100/api/v1/status
 |-------|---------|
 | `events.total` | Events held by all indexes |
 | `storage.used_bytes` | Bytes of the part files of all indexes |
-| `queries.active` | Query jobs running now |
+| `queries.active` | Admitted queries, including streams and jobs still stopping |
 | `retention.policy` | The `retention` setting, such as `168h0m0s`; absent when retention is `0` |
 | `retention.oldest_event` | Time of the oldest event held |
 
@@ -71,7 +71,7 @@ curl -s http://localhost:3100/api/v1/stats
       {"name": "nginx", "events": 34, "bytes": 2825, "parts": 1,
        "first_event": "2026-11-17T15:43:19.088137Z", "last_event": "2026-11-17T15:43:19.088137Z"}
     ],
-    "jobs": {"canceled": 0, "done": 0, "error": 0, "running": 0},
+    "jobs": {"canceling": 0, "canceled": 0, "done": 0, "error": 0, "running": 0},
     "newest_event": "2026-11-17T15:43:19Z",
     "oldest_event": "2026-02-10T08:12:03Z",
     "part_count": 2,

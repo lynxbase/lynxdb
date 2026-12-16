@@ -188,12 +188,23 @@ func (s *Server) executeQuery(w http.ResponseWriter, r *http.Request, req QueryR
 		s.db.Answered(job)
 		return
 	case <-timer.C:
+		if r.Context().Err() != nil {
+			job.Cancel()
+			s.db.Answered(job)
+			return
+		}
 		// A job that ended as the timer fired is answered in full.
 		if job.Detach() {
 			writeJobHandle(w, job)
 			return
 		}
-		<-job.Done()
+		select {
+		case <-job.Done():
+		case <-r.Context().Done():
+			job.Cancel()
+			s.db.Answered(job)
+			return
+		}
 	}
 	res, err := job.Result()
 	// The request takes the whole answer, so nothing reads the job later.
@@ -225,11 +236,12 @@ func respondExplainCommand(w http.ResponseWriter, c *query.Compiled) {
 
 // writeJobHandle writes 202 Accepted with the handle of a running job.
 func writeJobHandle(w http.ResponseWriter, job *database.Job) {
+	st := job.Status()
 	respondData(w, http.StatusAccepted, map[string]interface{}{
 		"type":     "job",
 		"job_id":   job.ID,
-		"status":   string(database.JobRunning),
-		"progress": jobProgress(job.Status()),
+		"status":   string(st.State),
+		"progress": jobProgress(st),
 	}, WithQueryID(job.ID))
 }
 

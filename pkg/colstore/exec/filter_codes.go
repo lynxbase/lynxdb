@@ -96,7 +96,12 @@ func (w *worker) judge(p *pred, d *part.Dictionary, v *verdicts, codes []uint32)
 			return err
 		}
 		next := 0
-		for _, code := range fresh {
+		for i, code := range fresh {
+			if i&1023 == 0 {
+				if err := w.x.check(); err != nil {
+					return err
+				}
+			}
 			if next < len(odd) && odd[next] == code {
 				next++
 
@@ -112,7 +117,12 @@ func (w *worker) judge(p *pred, d *part.Dictionary, v *verdicts, codes []uint32)
 	c := &w.spelled
 	c.Offsets, c.Data = c.Offsets[:0], c.Data[:0]
 	var err error
-	for _, code := range fresh {
+	for i, code := range fresh {
+		if i&1023 == 0 {
+			if err := w.x.check(); err != nil {
+				return err
+			}
+		}
 		c.Offsets = append(c.Offsets, uint32(len(c.Data)))
 		if c.Data, err = d.Value(c.Data, code); err != nil {
 			return err
@@ -125,6 +135,11 @@ func (w *worker) judge(p *pred, d *part.Dictionary, v *verdicts, codes []uint32)
 	}
 	if !p.patterned() {
 		for i := range fresh {
+			if i&1023 == 0 {
+				if err := w.x.check(); err != nil {
+					return err
+				}
+			}
 			pass := uint64(0)
 			if p.test(c.Data[c.Offsets[i]:c.Offsets[i+1]]) {
 				pass = 1

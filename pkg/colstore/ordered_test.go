@@ -218,3 +218,13 @@ func TestPlanKeyRangesNeedsOrderedParts(t *testing.T) {
 		t.Fatal("planned key ranges over a part in arrival order")
 	}
 }
+
+func TestCancelRangeScan(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	scan := &RangeScan{Ranges: make([]KeyRange, 64)}
+	err := scan.Run(ctx, 1, func(_ int, _ *KeyRange, _ *part.Block) error { cancel(); return nil })
+	if err != context.Canceled || scan.next != 1 {
+		t.Fatalf("took %d ranges: %v", scan.next, err)
+	}
+}

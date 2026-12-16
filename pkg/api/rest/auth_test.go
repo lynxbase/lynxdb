@@ -913,3 +913,40 @@ func TestAuth_RoutesRequireTheirScope(t *testing.T) {
 		}
 	}
 }
+
+func TestCancelJobScope(t *testing.T) {
+	srv, ks, root, cleanup := startAuthServer(t)
+	defer cleanup()
+	create := func(name string, scope auth.Scope) string {
+		k, err := ks.CreateKeyWithOpts(auth.CreateKeyOpts{Name: name, Scope: scope})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return k.Token
+	}
+	owner := create("owner", auth.ScopeQuery)
+	base := "http://" + srv.Addr() + "/api/v1/query"
+	code, _, body := send(t, "POST", base, "Bearer "+owner, `{"q":"source=main | stats count()","wait":0}`)
+	var response struct {
+		Data struct {
+			ID string `json:"job_id"`
+		}
+	}
+	if code != 202 || json.Unmarshal([]byte(body), &response) != nil || response.Data.ID == "" {
+		t.Fatalf("submit: %d %s", code, body)
+	}
+	for _, tc := range []struct {
+		name, token string
+		want        int
+	}{
+		{"other", create("other", auth.ScopeQuery), 403},
+		{"ingest", create("writer", auth.ScopeIngest), 403},
+		{"owner", owner, 200}, {"admin", create("admin", auth.ScopeAdmin), 200},
+		{"full", create("full", auth.ScopeFull), 200}, {"root", root, 200},
+	} {
+		code, _, body := send(t, "DELETE", base+"/jobs/"+response.Data.ID, "Bearer "+tc.token, "")
+		if code != tc.want || (code == 403 && !strings.Contains(body, "FORBIDDEN")) {
+			t.Errorf("%s: %d %s", tc.name, code, body)
+		}
+	}
+}

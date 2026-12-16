@@ -1,6 +1,7 @@
 package physical
 
 import (
+	"context"
 	"regexp"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore/exec"
@@ -8,6 +9,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/engine/pipeline"
 	"github.com/lynxbase/lynxdb/pkg/event"
 	"github.com/lynxbase/lynxdb/pkg/ir"
+	"github.com/lynxbase/lynxdb/pkg/mem"
 )
 
 // aggFuncs prepares the aggregates of rows.
@@ -419,7 +421,7 @@ func (b *builder) patterns(x *ir.Patterns) (pipeline.Iterator, error) {
 			groupNames[i] = fr.Name
 		}
 	}
-	return newBlockingIterator(child, b.batchSize(), func(rows []map[string]event.Value) []map[string]event.Value {
+	return newBlockingIterator(child, b.batchSize(), func(ctx context.Context, acct *mem.Account, rows []map[string]event.Value) ([]map[string]event.Value, error) {
 		type agg struct {
 			row     map[string]event.Value
 			count   int64
@@ -427,13 +429,17 @@ func (b *builder) patterns(x *ir.Patterns) (pipeline.Iterator, error) {
 		}
 		index := map[string]*agg{}
 		var order []string
-		for _, r := range rows {
+		groupVals := make([]event.Value, len(groupExprs))
+		for i, r := range rows {
+			if i&255 == 0 && ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			p, text, ok := label(r)
 			if !ok {
 				continue
 			}
 			key := []byte(p)
-			groupVals := make([]event.Value, len(groupExprs))
+
 			for i, ge := range groupExprs {
 				key = exec.AppendKey(key, ge.Exec(r))
 				groupVals[i], _ = ge.Value(r)
@@ -446,23 +452,32 @@ func (b *builder) patterns(x *ir.Patterns) (pipeline.Iterator, error) {
 						out[n] = groupVals[i]
 					}
 				}
+				if err := acct.Add(pipeline.RowBytes(out) + int64(len(key)) + 128); err != nil {
+					return nil, err
+				}
 				a = &agg{row: out}
 				index[string(key)] = a
 				order = append(order, string(key))
 			}
 			a.count++
 			if len(a.samples) < x.MaxSamples {
+				if err := acct.Add(48); err != nil {
+					return nil, err
+				}
 				a.samples = append(a.samples, event.StringValue(text))
 			}
 		}
 		out := make([]map[string]event.Value, 0, len(order))
-		for _, k := range order {
+		for i, k := range order {
+			if i&1023 == 0 && ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			a := index[k]
 			a.row[ir.PatternCountColumn] = event.IntValue(a.count)
 			a.row[ir.PatternSamplesColumn] = event.ArrayValue(a.samples)
 			out = append(out, a.row)
 		}
-		return out
+		return out, nil
 	}), nil
 }
 

@@ -4,10 +4,10 @@ import (
 	"bytes"
 	"context"
 	"math"
-	"sort"
 	"sync"
 	"sync/atomic"
 
+	"github.com/lynxbase/lynxdb/internal/querysort"
 	"github.com/lynxbase/lynxdb/pkg/mem"
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
@@ -561,12 +561,20 @@ func gather(ctx context.Context, q *query, sinks []*sink, budget *mem.Budget, op
 	case q.limit > 0 && len(q.order) > 0:
 		top := topK{k: q.limit, order: q.ranked}
 		for _, s := range sinks {
-			for _, row := range s.top.rows {
+			for i, row := range s.top.rows {
+				if i&1023 == 0 && ctx != nil && ctx.Err() != nil {
+					return nil, 0, budget.Check(ctx.Err())
+				}
 				top.offerRow(row)
 			}
 		}
-		sort.Slice(top.rows, func(i, j int) bool { return top.compare(top.rows[i], top.rows[j]) < 0 })
-		for _, row := range top.rows {
+		if err := querysort.Sort(ctx, top.rows, top.compare); err != nil {
+			return nil, 0, budget.Check(err)
+		}
+		for i, row := range top.rows {
+			if i&1023 == 0 && ctx != nil && ctx.Err() != nil {
+				return nil, 0, budget.Check(ctx.Err())
+			}
 			for c := range out {
 				out[c].appendValue(row[c])
 			}
@@ -590,6 +598,9 @@ func gather(ctx context.Context, q *query, sinks []*sink, budget *mem.Budget, op
 				}
 			}
 			for c := range out {
+				if ctx != nil && ctx.Err() != nil {
+					return nil, 0, budget.Check(ctx.Err())
+				}
 				out[c].appendAll(&s.cols[c])
 			}
 		}
@@ -665,26 +676,28 @@ func sorted(ctx context.Context, q *query, cols []colVec, acct *mem.Account, bud
 	defer acct.Release(permBytes)
 	perm := make([]int, n)
 	for i := range perm {
+		if i&4095 == 0 && ctx != nil && ctx.Err() != nil {
+			return nil, budget.Check(ctx.Err())
+		}
 		perm[i] = i
 	}
-	sort.SliceStable(perm, func(i, j int) bool {
-		a, b := perm[i], perm[j]
+	err := querysort.Indices(ctx, perm, func(a, b int) int {
 		for _, o := range q.order {
 			if c := compareOrdered(cols[o.col].value(a), cols[o.col].value(b), o); c != 0 {
-				return c < 0
+				return c
 			}
 		}
-
-		return false
+		return 0
 	})
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			return nil, budget.Check(err)
-		}
+	if err != nil {
+		return nil, budget.Check(err)
 	}
 	out := make([]colVec, len(cols))
 	for c := range cols {
-		for _, i := range perm {
+		for at, i := range perm {
+			if at&4095 == 0 && ctx != nil && ctx.Err() != nil {
+				return nil, budget.Check(ctx.Err())
+			}
 			out[c].appendFrom(&cols[c], i)
 		}
 	}

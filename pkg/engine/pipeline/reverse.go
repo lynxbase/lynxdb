@@ -4,11 +4,13 @@ import (
 	"context"
 
 	"github.com/lynxbase/lynxdb/pkg/event"
+	"github.com/lynxbase/lynxdb/pkg/mem"
 )
 
 // ReverseIterator materializes input rows and emits them in reverse order.
 type ReverseIterator struct {
 	child     Iterator
+	acct      mem.Account
 	rows      []map[string]event.Value
 	emitted   bool
 	offset    int
@@ -26,9 +28,15 @@ func NewReverseIterator(child Iterator, batchSize int) *ReverseIterator {
 	}
 }
 
-func (r *ReverseIterator) Init(ctx context.Context) error { return r.child.Init(ctx) }
+func (r *ReverseIterator) Init(ctx context.Context) error {
+	r.acct.Init(mem.BudgetFrom(ctx), "reverse")
+	return r.child.Init(ctx)
+}
 
 func (r *ReverseIterator) Next(ctx context.Context) (*Batch, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if !r.emitted {
 		if err := r.materialize(ctx); err != nil {
 			return nil, err
@@ -60,20 +68,24 @@ func (r *ReverseIterator) materialize(ctx context.Context) error {
 			break
 		}
 		for i := 0; i < batch.Len; i++ {
-			r.rows = append(r.rows, batch.Row(i))
+			row := batch.Row(i)
+			if err := r.acct.Add(RowBytes(row) + 8); err != nil {
+				return err
+			}
+			r.rows = append(r.rows, row)
 		}
 	}
-	reverseRows(r.rows)
-
-	return nil
-}
-
-func reverseRows(rows []map[string]event.Value) {
-	for i, j := 0, len(rows)-1; i < j; i, j = i+1, j-1 {
-		rows[i], rows[j] = rows[j], rows[i]
+	for i, j := 0, len(r.rows)-1; i < j; i, j = i+1, j-1 {
+		if i&4095 == 0 && ctx.Err() != nil {
+			return ctx.Err()
+		}
+		r.rows[i], r.rows[j] = r.rows[j], r.rows[i]
 	}
+	return r.acct.Flush()
 }
 
 func (r *ReverseIterator) Close() error {
+	r.rows = nil
+	r.acct.ReleaseAll()
 	return r.child.Close()
 }

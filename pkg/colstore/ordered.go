@@ -7,10 +7,11 @@ import (
 	"fmt"
 	"runtime"
 	"runtime/debug"
-	"sort"
+
 	"sync"
 	"sync/atomic"
 
+	"github.com/lynxbase/lynxdb/internal/querysort"
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
 	"github.com/lynxbase/lynxdb/pkg/mem"
 	"github.com/lynxbase/lynxdb/pkg/vec"
@@ -37,6 +38,7 @@ type KeyRange struct {
 // KeyPlan is how the rows matching a key filter lie in the ordered parts of a
 // snapshot: in streams of parts whose key ranges follow one another.
 type KeyPlan struct {
+	ctx    context.Context
 	prefix []byte
 	// columns is the number of sort key columns of the filter and the
 	// group, the ones rows must share to belong together.
@@ -54,12 +56,21 @@ type KeyPlan struct {
 // by group. It lays out every row that holds the values of key at its paths,
 // whatever key.In lists.
 func (s *Snapshot) PlanKeyRanges(key KeyFilter, group []string) (*KeyPlan, bool) {
+	return s.PlanKeyRangesContext(context.Background(), key, group)
+}
+
+// PlanKeyRangesContext binds planning and range construction to ctx.
+// Cancellation makes planning report false or range construction return nil.
+func (s *Snapshot) PlanKeyRangesContext(ctx context.Context, key KeyFilter, group []string) (*KeyPlan, bool) {
 	if len(key.Paths) != len(key.Values) {
 		return nil, false
 	}
 	paths := append(append([]string(nil), key.Paths...), group...)
-	plan := &KeyPlan{prefix: key.prefix(), columns: len(paths)}
+	plan := &KeyPlan{ctx: ctx, prefix: key.prefix(), columns: len(paths)}
 	for _, h := range s.v.parts {
+		if ctx.Err() != nil {
+			return nil, false
+		}
 		sk := h.SortKey()
 		if !h.Ordered() || len(sk) < len(paths) {
 			return nil, false
@@ -75,23 +86,30 @@ func (s *Snapshot) PlanKeyRanges(key KeyFilter, group []string) (*KeyPlan, bool)
 		}
 		plan.Blocks += end - first
 		for i := first; i < end; i++ {
+			if i&255 == 0 && ctx.Err() != nil {
+				return nil, false
+			}
 			rows, _, _ := h.BlockStats(i)
 			plan.Rows += rows
 		}
 		plan.parts = append(plan.parts, h.Part)
 		plan.spans = append(plan.spans, BlockSpan{Part: h.Part, First: first, End: end})
 	}
-	sort.SliceStable(plan.parts, func(i, j int) bool {
-		a, _ := plan.parts[i].KeyRange()
-		b, _ := plan.parts[j].KeyRange()
-
-		return bytes.Compare(a, b) < 0
-	})
+	if querysort.Stable(ctx, plan.parts, func(a, b *part.Part) int {
+		ka, _ := a.KeyRange()
+		kb, _ := b.KeyRange()
+		return bytes.Compare(ka, kb)
+	}) != nil {
+		return nil, false
+	}
 	// A part joins the first stream that ends at or before its first key.
 	for _, p := range plan.parts {
 		first, _ := p.KeyRange()
 		placed := false
 		for i, st := range plan.streams {
+			if i&255 == 0 && ctx.Err() != nil {
+				return nil, false
+			}
 			if _, last := st[len(st)-1].KeyRange(); bytes.Compare(last, first) <= 0 {
 				plan.streams[i] = append(st, p)
 				placed = true
@@ -125,7 +143,7 @@ type ColumnID struct {
 // whose readers also get the listed columns of every block.
 func (p *KeyPlan) Ranges(n int, columns ...ColumnID) *RangeScan {
 	bounds := [][]byte{p.prefix}
-	bounds = append(bounds, part.SplitKeysWithPrefix(p.parts, n, p.prefix, p.columns)...)
+	bounds = append(bounds, part.SplitKeysWithPrefixContext(p.ctx, p.parts, n, p.prefix, p.columns)...)
 	// Every key that starts with the prefix is below the prefix followed by
 	// 0xFF, which no value kind starts with.
 	bounds = append(bounds, append(append([]byte(nil), p.prefix...), 0xFF))
@@ -138,6 +156,9 @@ func (p *KeyPlan) Ranges(n int, columns ...ColumnID) *RangeScan {
 		for _, st := range p.streams {
 			var spans []BlockSpan
 			for at, pt := range st {
+				if p.ctx.Err() != nil {
+					return nil
+				}
 				first, end := pt.BlocksInKeyRange(r.Lo, r.Hi)
 				if first == end {
 					continue
@@ -148,6 +169,9 @@ func (p *KeyPlan) Ranges(n int, columns ...ColumnID) *RangeScan {
 				}
 				spans = append(spans, span)
 				for b := first; b < end; b++ {
+					if b&255 == 0 && p.ctx.Err() != nil {
+						return nil
+					}
 					n, _, _ := pt.BlockStats(b)
 					held += n
 				}
@@ -172,7 +196,9 @@ func (p *KeyPlan) Ranges(n int, columns ...ColumnID) *RangeScan {
 
 			continue
 		}
-		scan.expect(r)
+		if !scan.expect(p.ctx, r) {
+			return nil
+		}
 	}
 
 	return scan
@@ -201,6 +227,9 @@ func (p *KeyPlan) BlockRanges(n int, columns ...ColumnID) *RangeScan {
 	for _, pt := range p.streams[0] {
 		first, end := pt.BlocksInKeyRange(lo, hi)
 		for b := first; b < end; b++ {
+			if b&255 == 0 && p.ctx.Err() != nil {
+				return nil
+			}
 			if last := len(spans) - 1; last >= 0 && spans[last].Part == pt {
 				spans[last].End = b + 1
 			} else {
@@ -215,7 +244,9 @@ func (p *KeyPlan) BlockRanges(n int, columns ...ColumnID) *RangeScan {
 	}
 	flush()
 	for i := range scan.Ranges {
-		scan.expect(&scan.Ranges[i])
+		if !scan.expect(p.ctx, &scan.Ranges[i]) {
+			return nil
+		}
 	}
 
 	return scan
@@ -253,6 +284,7 @@ func (b *SharedBlock) Column(i int) *vec.Column {
 // RangeScan is a set of key ranges over blocks that are decoded once each,
 // however many ranges they have rows in.
 type RangeScan struct {
+	ctx    context.Context
 	Ranges []KeyRange
 	// Decoded counts the blocks decoded so far.
 	Decoded atomic.Int64
@@ -284,14 +316,18 @@ var sharedBlockPool mem.Pool[SharedBlock]
 var errBlockNotDecoded = errors.New("colstore: block was not decoded")
 
 // expect counts a reader for every block of r.
-func (s *RangeScan) expect(r *KeyRange) {
+func (s *RangeScan) expect(ctx context.Context, r *KeyRange) bool {
 	for _, spans := range r.Streams {
 		for _, span := range spans {
 			for b := span.First; b < span.End; b++ {
+				if b&255 == 0 && ctx.Err() != nil {
+					return false
+				}
 				s.left[blockID{span.Part, b}]++
 			}
 		}
 	}
+	return ctx.Err() == nil
 }
 
 // take returns the next range to read, waiting while a worker may still add
@@ -299,10 +335,10 @@ func (s *RangeScan) expect(r *KeyRange) {
 func (s *RangeScan) take() *KeyRange {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for s.next == len(s.queue) && s.splitting > 0 {
+	for s.next == len(s.queue) && s.splitting > 0 && s.ctx.Err() == nil {
 		s.more.Wait()
 	}
-	if s.next == len(s.queue) {
+	if s.ctx.Err() != nil || s.next == len(s.queue) {
 		return nil
 	}
 	r := s.queue[s.next]
@@ -336,6 +372,9 @@ func (s *RangeScan) cut(r *KeyRange, b *part.Block) error {
 	err := func() error {
 		for _, span := range r.Streams[0] {
 			for i := span.First; i < span.End && len(samples) < 16*r.split; i++ {
+				if err := s.ctx.Err(); err != nil {
+					return err
+				}
 				id := blockID{span.Part, i}
 				s.mu.Lock()
 				s.left[id]++
@@ -347,6 +386,9 @@ func (s *RangeScan) cut(r *KeyRange, b *part.Block) error {
 				held = append(held, hold{id, sb})
 				from, to := sb.Keys.Search(r.Lo, &scratch), sb.Keys.Search(r.Hi, &scratch)
 				for j := 1; j < 4*r.split && from < to; j++ {
+					if j&255 == 0 && s.ctx.Err() != nil {
+						return s.ctx.Err()
+					}
 					row := from + j*(to-from)/(4*r.split)
 					samples = append(samples, part.KeyPrefix(sb.Keys.AppendKey(nil, row), s.keyColumns))
 				}
@@ -371,6 +413,10 @@ func (s *RangeScan) cut(r *KeyRange, b *part.Block) error {
 		for _, spans := range r.Streams {
 			var in []BlockSpan
 			for _, span := range spans {
+				if err := s.ctx.Err(); err != nil {
+					s.mu.Unlock()
+					return err
+				}
 				first, end := span.Part.BlocksInKeyRange(sub.Lo, sub.Hi)
 				if first, end = max(first, span.First), min(end, span.End); first < end {
 					in = append(in, BlockSpan{Part: span.Part, First: first, End: end, prev: span.prev})
@@ -381,7 +427,10 @@ func (s *RangeScan) cut(r *KeyRange, b *part.Block) error {
 			}
 		}
 		if len(sub.Streams) > 0 {
-			s.expect(sub)
+			if !s.expect(s.ctx, sub) {
+				s.mu.Unlock()
+				return s.ctx.Err()
+			}
 			s.queue = append(s.queue, sub)
 		}
 	}
@@ -438,6 +487,9 @@ func (s *RangeScan) acquireFor(id blockID, b *part.Block, wait bool) (*SharedBlo
 }
 
 func (s *RangeScan) decode(id blockID, b *part.Block, sb *SharedBlock) error {
+	if err := s.ctx.Err(); err != nil {
+		return err
+	}
 	if err := id.part.OpenBlock(id.block, b); err != nil {
 		return err
 	}
@@ -447,6 +499,9 @@ func (s *RangeScan) decode(id blockID, b *part.Block, sb *SharedBlock) error {
 		return err
 	}
 	for i, c := range s.columns {
+		if err := s.ctx.Err(); err != nil {
+			return err
+		}
 		sb.present[i] = false
 		pathID, ok := id.part.PathID(c.Path)
 		if !ok {
@@ -532,12 +587,22 @@ func (s *RangeScan) Run(ctx context.Context, workers int, fn func(worker int, r 
 	s.more = sync.NewCond(&s.mu)
 	tasks := 0
 	for i := range s.Ranges {
+		if i&255 == 0 && ctx.Err() != nil {
+			return ctx.Err()
+		}
 		s.queue = append(s.queue, &s.Ranges[i])
 		tasks += max(1, s.Ranges[i].split)
 	}
 	workers = min(workers, tasks)
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
+	s.ctx = ctx
+	stop := context.AfterFunc(ctx, func() {
+		s.mu.Lock()
+		s.more.Broadcast()
+		s.mu.Unlock()
+	})
+	defer stop()
 	var wg sync.WaitGroup
 	for w := 0; w < workers; w++ {
 		wg.Add(1)

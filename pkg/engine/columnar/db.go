@@ -413,6 +413,9 @@ func (db *DB) querySources(ctx context.Context, plan *ir.Plan, defaultSource str
 	pin := func(sources []ir.Source) {
 		names, _ := sourceNames(sources, defaultSource, tables.Names)
 		for _, name := range names {
+			if pinErr = ctx.Err(); pinErr != nil {
+				return
+			}
 			if _, seen := tables.parts[name]; seen {
 				continue
 			}

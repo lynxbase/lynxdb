@@ -650,3 +650,108 @@ func TestExtractAndSharedEvalParity(t *testing.T) {
 		}
 	}
 }
+
+func TestCancelBlockedStreamReleasesSnapshot(t *testing.T) {
+	docs := make([]string, 128)
+	for i := range docs {
+		docs[i] = fmt.Sprintf(`{"k":%d}`, i)
+	}
+	source := tableOf(t, docs...)
+	snap := source.Snapshot()
+	defer snap.Release()
+	tbl := colstore.NewTable()
+	defer tbl.Close()
+	released := make(chan struct{})
+	h := colstore.NewHandle(snap.Parts()[0].Part, func() { close(released) })
+	if err := tbl.Apply([]*colstore.Handle{h}, nil); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	r := &run{ctx: ctx, tables: testTables{"logs": tbl}, opts: Options{BatchSize: 1}}
+	it, err := r.source(&ir.Scan{Sources: []ir.Source{{Name: "logs"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := it.(*stream)
+	if err := s.Init(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if _, err := s.Next(ctx); err != nil {
+		t.Fatal(err)
+	}
+	tbl.Close()
+	select {
+	case <-released:
+		t.Fatal("snapshot released before consumer stopped")
+	default:
+	}
+	cancel()
+	select {
+	case <-s.done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("producer stuck behind consumer")
+	}
+	if _, err := s.Next(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled stream: %v", err)
+	}
+	s.Close()
+	r.release()
+	select {
+	case <-released:
+	default:
+		t.Fatal("snapshot retained after cancellation")
+	}
+}
+
+// cancelOnSnapshot interrupts a query while it owns a table version.
+type cancelOnSnapshot struct {
+	testTables
+	cancel context.CancelFunc
+}
+
+func (t cancelOnSnapshot) Snapshot(name string) (*colstore.Snapshot, bool) {
+	snap, ok := t.testTables.Snapshot(name)
+	t.cancel()
+	return snap, ok
+}
+
+func TestCancelReleasesQuerySnapshots(t *testing.T) {
+	snap := tableOf(t, `{"k":"hot","n":1}`).Snapshot()
+	defer snap.Release()
+	for _, src := range []string{
+		"source=logs | where n < 0",
+		"source=logs | sort - n | stats count()",
+		"source=logs | reverse | sort - n",
+		"source=logs | stats dc(n) by k",
+		"source=logs | chart count() by k,n",
+		"source=logs | where n in [source=logs | fields n]",
+		"source=logs | join left=l right=r on l.k=r.k logs",
+	} {
+		t.Run(src, func(t *testing.T) {
+			c, err := query.Compile(src)
+			if err != nil {
+				t.Fatal(err)
+			}
+			released := make(chan struct{})
+			h := colstore.NewHandle(snap.Parts()[0].Part, func() { close(released) })
+			tbl := colstore.NewTable()
+			if err := tbl.Apply([]*colstore.Handle{h}, nil); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			_, err = Run(ctx, c.Plan, cancelOnSnapshot{testTables{"logs": tbl}, cancel}, Options{})
+			tbl.Close()
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("cancel: %v", err)
+			}
+			select {
+			case <-released:
+			default:
+				t.Fatal("snapshot still pinned after Run returned")
+			}
+		})
+	}
+}
