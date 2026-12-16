@@ -36,10 +36,10 @@ func (s *Server) jobResultLimit() int {
 	return defaultResultLimit
 }
 
-func jobError(err error) map[string]interface{} {
+func jobError(err error, restricted bool) map[string]interface{} {
 	code, _ := queryErrorCode(err)
 
-	return map[string]interface{}{"code": string(code), "message": err.Error()}
+	return map[string]interface{}{"code": string(code), "message": queryErrorMessage(code, err, restricted)}
 }
 
 // handleGetJob returns the state of a job and, once it is done, its result.
@@ -73,7 +73,7 @@ func (s *Server) handleGetJob(w http.ResponseWriter, r *http.Request) {
 		data["progress"] = jobProgress(st)
 		respondData(w, http.StatusOK, data, WithQueryID(st.ID))
 	case database.JobFailed, database.JobCanceled:
-		data["error"] = jobError(st.Err)
+		data["error"] = jobError(st.Err, job.PolicyID != [32]byte{})
 		respondData(w, http.StatusOK, data, WithQueryID(st.ID), WithTook(st.Elapsed))
 	default:
 		data["completed_at"] = st.Started.Add(st.Elapsed).UTC()

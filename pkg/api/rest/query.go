@@ -161,7 +161,7 @@ func (s *Server) executeQuery(w http.ResponseWriter, r *http.Request, req QueryR
 
 	job, err := s.submit(cq)
 	if err != nil {
-		respondQueryFailure(w, err)
+		respondQueryFailure(w, err, cq.c.PolicyID != [32]byte{})
 		return
 	}
 
@@ -199,7 +199,7 @@ func (s *Server) executeQuery(w http.ResponseWriter, r *http.Request, req QueryR
 	// The request takes the whole answer, so nothing reads the job later.
 	s.db.Answered(job)
 	if err != nil {
-		respondQueryFailure(w, err)
+		respondQueryFailure(w, err, cq.c.PolicyID != [32]byte{})
 		return
 	}
 	st := job.Status()

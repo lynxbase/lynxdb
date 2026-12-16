@@ -119,7 +119,7 @@ func (s *Server) handleQueryStream(w http.ResponseWriter, r *http.Request) {
 	}
 	s.promMetrics.RecordQuery(string(DetectResultType(cq.c.Plan)), took, errType)
 	if err != nil {
-		respondQueryFailure(w, err)
+		respondQueryFailure(w, err, cq.c.PolicyID != [32]byte{})
 		return
 	}
 

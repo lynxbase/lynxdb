@@ -66,7 +66,7 @@ func (s *Server) handleQueryExplain(w http.ResponseWriter, r *http.Request) {
 		runStart := time.Now()
 		res, err := s.db.Query(r.Context(), c, opts)
 		if err != nil {
-			respondQueryFailure(w, err)
+			respondQueryFailure(w, err, requestPolicy(r).Active())
 			return
 		}
 		resp["execution"] = map[string]interface{}{

@@ -37,7 +37,7 @@ func compileQuery(w http.ResponseWriter, r *http.Request, src string, req QueryR
 	c, err := p.Compile(src)
 	if err != nil {
 		if _, ok := ppl.AsError(err); ok {
-			respondQueryFailure(w, err)
+			respondQueryFailure(w, err, p.Active())
 		} else {
 			respondError(w, ErrCodePlanningError, http.StatusBadRequest, err.Error())
 		}
@@ -123,7 +123,7 @@ func queryErrorCode(err error) (ErrorCode, int) {
 
 // respondQueryFailure writes the error response for an error a query
 // compiled or ran into.
-func respondQueryFailure(w http.ResponseWriter, err error) {
+func respondQueryFailure(w http.ResponseWriter, err error, restricted bool) {
 	if pe, ok := ppl.AsError(err); ok {
 		respondCompileError(w, pe)
 		return
@@ -133,7 +133,21 @@ func respondQueryFailure(w http.ResponseWriter, err error) {
 		// A query slot frees the instant any running query finishes.
 		w.Header().Set("Retry-After", "1")
 	}
-	respondError(w, code, status, err.Error())
+	respondError(w, code, status, queryErrorMessage(code, err, restricted))
+}
+
+// Storage errors can include raw column names, values and block locations.
+// A restricted caller can only see diagnostics with a known public format.
+func queryErrorMessage(code ErrorCode, err error, restricted bool) string {
+	if restricted {
+		switch code {
+		case ErrCodeExecutionError:
+			return "restricted query execution failed"
+		case ErrCodeQueryMemoryLimit:
+			return "restricted query exceeded query.max_memory"
+		}
+	}
+	return err.Error()
 }
 
 // respondCompileError writes a PPL compile error with its kind, position,

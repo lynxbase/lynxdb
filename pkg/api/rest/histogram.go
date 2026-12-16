@@ -83,7 +83,7 @@ func (s *Server) handleHistogram(w http.ResponseWriter, r *http.Request) {
 	src := fmt.Sprintf("source=%s | stats count() as count by span(_time, %s) as _time", index, span)
 	res, err := s.runInternalQuery(r, src, tr.Earliest, tr.Latest)
 	if err != nil {
-		respondQueryFailure(w, err)
+		respondQueryFailure(w, err, requestPolicy(r).Active())
 		return
 	}
 	counts := map[int64]int64{}

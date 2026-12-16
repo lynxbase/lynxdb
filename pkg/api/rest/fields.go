@@ -65,7 +65,7 @@ func (s *Server) handleListFields(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			if err != nil {
-				respondQueryFailure(w, err)
+				respondQueryFailure(w, err, requestPolicy(r).Active())
 				return
 			}
 			for _, v := range res.Values("COLUMN_NAME") {
@@ -133,7 +133,7 @@ func (s *Server) handleFieldValues(w http.ResponseWriter, r *http.Request) {
 		index, field, field, limit)
 	res, err := s.runInternalQuery(r, src, from, to)
 	if err != nil {
-		respondQueryFailure(w, err)
+		respondQueryFailure(w, err, requestPolicy(r).Active())
 		return
 	}
 	values := make([]map[string]interface{}, 0, res.Len())

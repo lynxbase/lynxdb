@@ -144,6 +144,15 @@ func TestRestrictionValidation(t *testing.T) {
 	}
 }
 
+func TestRestrictedExecutionError(t *testing.T) {
+	base := restrictedServer(t)
+	const body = `{"q":"source=main | where msg = [source=main | fields msg]","restrict":{"hide":["card"]}}`
+	code, obj := call(t, "POST", base+"/query", body)
+	if code != http.StatusInternalServerError || !strings.Contains(fmt.Sprint(obj), "restricted query execution failed") {
+		t.Fatal(code, obj)
+	}
+}
+
 func TestRestrictedJobIdentity(t *testing.T) {
 	base := restrictedServer(t) + "/query"
 	outer := "?restrict=" + url.QueryEscape(payments)
