@@ -121,3 +121,33 @@ func TestJobTimeout(t *testing.T) {
 		t.Fatalf("drop: %v", err)
 	}
 }
+
+// Hold a result past the deadline to exercise the window between the
+// last worker returning and publication of the terminal job state.
+func TestDeadlineDuringJobCleanup(t *testing.T) {
+	db := openTest(t, Config{MaxConcurrent: 1, MaxMemory: 1024, QueryTimeout: time.Millisecond})
+	release, err := db.acquire()
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	limit := db.executionLimit(0)
+	ctx, cancel, budget := db.queryContext(t.Context(), QueryOptions{}, start, limit)
+	defer cancel()
+	j := &Job{ID: "qry_test", Started: start, limit: limit, budget: budget, cancel: cancel, done: make(chan struct{}), state: JobRunning}
+	if err := budget.Reserve(512, "result"); err != nil {
+		t.Fatal(err)
+	}
+	<-ctx.Done()
+	j.Cancel()
+	if j.Status().State != JobCanceling || j.Detach() || db.ActiveQueries() != 1 || j.MemoryUsed() != 512 {
+		t.Fatalf("during cleanup: %+v, slots %d, bytes %d", j.Status(), db.ActiveQueries(), j.MemoryUsed())
+	}
+	j.finish(ctx, release, &columnar.Result{}, 512, nil)
+	<-j.Done()
+	res, err := j.Result()
+	var timeout *TimeoutError
+	if res != nil || !errors.As(err, &timeout) || j.Status().State != JobFailed || db.ActiveQueries() != 0 || j.MemoryUsed() != 0 {
+		t.Fatalf("after cleanup: %+v, slots %d, bytes %d", j.Status(), db.ActiveQueries(), j.MemoryUsed())
+	}
+}
