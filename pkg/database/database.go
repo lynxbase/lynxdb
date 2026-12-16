@@ -43,6 +43,8 @@ type Config struct {
 	DataDir string
 	// Retention is how long events are kept; zero keeps them all.
 	Retention time.Duration
+	// MinFreeSpace sets the health threshold in bytes. Zero disables the check.
+	MinFreeSpace int64
 	// Partition, TimeFields, SortKey, PartDictionary and NoWordIndex are
 	// the settings that an index created by ingest, or with a request that
 	// leaves them out, takes; an index keeps its settings from then on.
@@ -87,11 +89,12 @@ type DB struct {
 	core *columnar.DB
 	log  *slog.Logger
 
-	slots        chan struct{}
-	active       atomic.Int64
-	jobs         jobs
-	maxMemory    atomic.Int64
-	queryTimeout atomic.Int64
+	slots           chan struct{}
+	active          atomic.Int64
+	jobs            jobs
+	maxMemory       atomic.Int64
+	queryTimeout    atomic.Int64
+	retentionFailed atomic.Bool
 	// expired counts the events refused for being older than the
 	// retention, and told how many of them the log has reported.
 	expired atomic.Int64
@@ -487,10 +490,12 @@ func (db *DB) expire(now time.Time) {
 		db.told = n
 	}
 	if db.cfg.Retention > 0 {
+		failed := false
 		cutoff := now.Add(-db.cfg.Retention)
 		for _, index := range db.core.Names() {
 			n, err := db.core.DropIndexBefore(index, cutoff)
 			if err != nil {
+				failed = true
 				db.log.Warn("retention failed", "index", index, "error", err)
 			}
 			if n > 0 {
@@ -498,6 +503,7 @@ func (db *DB) expire(now time.Time) {
 					"index", index, "events", n, "cutoff", cutoff.UTC().Format(time.RFC3339))
 			}
 		}
+		db.retentionFailed.Store(failed)
 	}
 	db.jobs.expire(now.Add(-db.cfg.JobTTL))
 }

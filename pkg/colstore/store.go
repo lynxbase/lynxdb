@@ -292,6 +292,19 @@ func (s *Store) Table() *Table { return s.dir.Table() }
 // Lost is Dir.Lost for the store's directory.
 func (s *Store) Lost() []string { return s.dir.Lost() }
 
+// FlushFailed reports whether rows from a failed flush still await a successful write.
+func (s *Store) FlushFailed() bool {
+	s.roomMu.Lock()
+	defer s.roomMu.Unlock()
+	return s.flushErr != nil
+}
+
+// MergesBehind reports whether the runs due for merging have reached
+// the threshold at which merges stop yielding to ingest.
+func (s *Store) MergesBehind() bool {
+	return s.opts.MergeBacklog > 0 && int(s.due.Load()) >= s.opts.MergeBacklog
+}
+
 // Written is Dir.Written for the store's directory.
 func (s *Store) Written() (flushed, merged int64) { return s.dir.Written() }
 

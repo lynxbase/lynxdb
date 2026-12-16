@@ -104,6 +104,9 @@ func TestFlushThatFailsKeepsItsRowsForTheNextTry(t *testing.T) {
 				if err := s.Sync(); err == nil {
 					t.Fatal("a Sync that could not be written returned no error")
 				}
+				if !s.FlushFailed() {
+					t.Fatal("failed flush reported as durable")
+				}
 				snap, err := s.ReadSnapshot(context.Background())
 				if err != nil {
 					t.Fatal(err)
@@ -121,6 +124,9 @@ func TestFlushThatFailsKeepsItsRowsForTheNextTry(t *testing.T) {
 			checkDirMatchesManifest(t, s.dir, "after the failed flushes")
 			if err := s.Sync(); err != nil {
 				t.Fatalf("the Sync after the failed ones: %v", err)
+			}
+			if s.FlushFailed() {
+				t.Fatal("successful retry left a failure")
 			}
 			check := func(when string) {
 				t.Helper()

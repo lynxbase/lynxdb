@@ -29,7 +29,7 @@ func TestUnavailableIndex(t *testing.T) {
 		t.Fatal(err)
 	}
 	db = openTest(t, cfg)
-	if !db.core.HasUnavailableIndexes() {
+	if !db.Health().IndexUnavailable {
 		t.Fatal("missing part went unnoticed")
 	}
 	if _, err := db.AppendLines("broken", []byte("two")); err == nil {
@@ -57,7 +57,7 @@ func TestUnavailableIndex(t *testing.T) {
 		t.Fatal(err)
 	}
 	db = openTest(t, cfg)
-	if db.core.HasUnavailableIndexes() || len(run(t, db, "source=broken", QueryOptions{})) != 1 {
+	if db.Health().IndexUnavailable || len(run(t, db, "source=broken", QueryOptions{})) != 1 {
 		t.Fatal("index unavailable after repair")
 	}
 }

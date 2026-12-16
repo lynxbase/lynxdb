@@ -331,6 +331,17 @@ func (db *DB) Load(ctx context.Context, index string, since int64, cores int, fi
 // Dir returns the directory that holds the indexes.
 func (db *DB) Dir() string { return db.cfg.Dir }
 
+// WriteHealth reports outstanding flush failures and merge backlogs
+// across all open indexes without taking snapshots or flushing rows.
+func (db *DB) WriteHealth() (failed, behind bool) {
+	for _, s := range db.all() {
+		failed = failed || s.FlushFailed()
+		behind = behind || s.MergesBehind()
+	}
+
+	return failed, behind
+}
+
 // Sync makes the events appended so far durable.
 func (db *DB) Sync() error {
 	var errs []error

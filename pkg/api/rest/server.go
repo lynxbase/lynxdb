@@ -82,6 +82,7 @@ func NewServer(cfg Config) (*Server, error) {
 		Dir:            indexDir(cfg.DataDir),
 		DataDir:        cfg.DataDir,
 		Retention:      cfg.Retention,
+		MinFreeSpace:   cfg.Storage.MinFreeSpace.Int64(),
 		Partition:      cfg.Storage.Partition.Duration(),
 		FlushInterval:  cfg.Storage.FlushInterval.Duration(),
 		TimeFields:     cfg.Storage.TimeFields,
@@ -116,6 +117,7 @@ func newServer(cfg Config, db *database.DB) (*Server, error) {
 		runtimeCfg.Listen = cfg.Addr
 		runtimeCfg.DataDir = cfg.DataDir
 		runtimeCfg.Retention = config.Duration(cfg.Retention)
+		runtimeCfg.Storage.MinFreeSpace = cfg.Storage.MinFreeSpace
 		if cfg.Storage.Partition > 0 {
 			runtimeCfg.Storage = cfg.Storage
 		}
