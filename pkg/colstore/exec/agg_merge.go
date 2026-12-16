@@ -9,7 +9,7 @@ import (
 
 // serialGroups is the number of groups up to which the tables of the
 // workers are merged on one goroutine.
-var serialGroups = 4096
+const serialGroups = 4096
 
 // merger is the state one goroutine owns while it merges what the workers
 // aggregated.
@@ -162,7 +162,7 @@ func (x *execution) finishAggregate(ws []*worker) ([]*sink, error) {
 		if err != nil {
 			return nil, err
 		}
-	case !staged && total <= serialGroups:
+	case !staged && total <= x.limits.SerialGroups:
 		for _, w := range ws {
 			for g := 0; g < w.agg.groups; g++ {
 				if g&1023 == 0 {

@@ -112,8 +112,24 @@ func (x *execution) check() error {
 	return x.budget.Err()
 }
 
+// aggLimits controls when an aggregation hands work to other workers.
+type aggLimits struct {
+	TableGroups, SerialGroups int
+	StageBudget, RangeGroups  int
+	OrderedChunk              int
+}
+
+func defaultLimits() aggLimits {
+	return aggLimits{
+		TableGroups: maxTableGroups, SerialGroups: serialGroups,
+		StageBudget: stageBudget, RangeGroups: minRangeGroups,
+		OrderedChunk: orderedChunk,
+	}
+}
+
 // execution is one run of a query.
 type execution struct {
+	limits   aggLimits
 	ctx      context.Context
 	budget   *mem.Budget
 	op       string
@@ -274,10 +290,10 @@ func Each(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options,
 
 // Run executes plan over snap and returns its rows.
 func Run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options) (*Result, error) {
-	return run(ctx, snap, plan, opts, true)
+	return run(ctx, snap, plan, opts, true, defaultLimits())
 }
 
-func run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options, allowRowTop bool) (*Result, error) {
+func run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options, allowRowTop bool, limits aggLimits) (*Result, error) {
 	q, err := compileContext(ctx, snap, plan)
 	if err != nil {
 		return nil, err
@@ -321,7 +337,7 @@ func run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options, 
 	// hashedFor says why a plan that could run in key order did not.
 	hashedFor := ""
 	if q.ordered != nil {
-		x := &execution{ctx: ctx, budget: budget, op: op, q: q, workers: make([]*worker, n), streaming: true, ords: ords, scanText: opts.ScanText}
+		x := &execution{limits: limits, ctx: ctx, budget: budget, op: op, q: q, workers: make([]*worker, n), streaming: true, ords: ords, scanText: opts.ScanText}
 		res, err := x.runOrdered(ctx, snap)
 		x.release()
 		err = budget.Check(err)
@@ -330,7 +346,7 @@ func run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options, 
 		}
 		hashedFor = err.Error()
 	}
-	x := &execution{ctx: ctx, budget: budget, op: op, q: q, workers: make([]*worker, n), ords: ords, partBits: partitionBitsFor(n)}
+	x := &execution{limits: limits, ctx: ctx, budget: budget, op: op, q: q, workers: make([]*worker, n), ords: ords, partBits: partitionBitsFor(n)}
 	if q.agg != nil && q.agg.group >= 0 {
 		if err := budget.Reserve(sharedGroupBytes, op); err != nil {
 			return nil, err

@@ -385,7 +385,8 @@ func TestConstGroupKeysEmptySnapshot(t *testing.T) {
 }
 
 func TestConstGroupKeysSpilled(t *testing.T) {
-	defer exec.SetLimits(32, 64)()
+	bounds := exec.DefaultLimits()
+	bounds.TableGroups, bounds.SerialGroups = 32, 64
 	docs := synthDocs(4000, 7)
 	rows := referenceRows(t, docs, "ts")
 	tbl := buildTable(t, docs, "ts", layout{name: "arrival", blockRows: 200, parts: 2})
@@ -407,8 +408,8 @@ func TestConstGroupKeysSpilled(t *testing.T) {
 		By:    []exec.Order{{Column: "c", Desc: true}, {Column: "user"}},
 		Limit: 10,
 	}
-	check(t, snap, rows, base, false, 4)
-	check(t, snap, rows, topK, true, 4)
+	checkLimits(t, snap, rows, base, base, false, 4, bounds)
+	checkLimits(t, snap, rows, topK, topK, true, 4, bounds)
 }
 
 func TestConstGroupKeysFastPaths(t *testing.T) {

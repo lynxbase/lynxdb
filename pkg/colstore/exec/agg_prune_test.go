@@ -87,12 +87,9 @@ func TestZeroAggGroupedSkipsWordRowsAndReleasesPartitions(t *testing.T) {
 		{name: "multi_key_parallel", spill: true, multi: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			limits := defaultLimits()
 			if tc.spill {
-				prevMax, prevStage, prevSerial := maxTableGroups, stageBudget, serialGroups
-				maxTableGroups, stageBudget, serialGroups = 16, 1024, 8
-				t.Cleanup(func() {
-					maxTableGroups, stageBudget, serialGroups = prevMax, prevStage, prevSerial
-				})
+				limits.TableGroups, limits.StageBudget, limits.SerialGroups = 16, 1024, 8
 			}
 			snap := open(t, tc.sortKey, tc.dict, 2000)
 
@@ -116,11 +113,11 @@ func TestZeroAggGroupedSkipsWordRowsAndReleasesPartitions(t *testing.T) {
 					q.agg.rows, len(q.agg.words), q.agg.rowsOnly)
 			}
 
-			gotRes, err := Run(context.Background(), snap, zeroPlan, Options{Workers: 4})
+			gotRes, err := limits.Run(context.Background(), snap, zeroPlan, Options{Workers: 4})
 			if err != nil {
 				t.Fatalf("Run zeroPlan: %v", err)
 			}
-			wantRes, err := Run(context.Background(), snap, countPlan, Options{Workers: 4})
+			wantRes, err := limits.Run(context.Background(), snap, countPlan, Options{Workers: 4})
 			if err != nil {
 				t.Fatalf("Run countPlan: %v", err)
 			}

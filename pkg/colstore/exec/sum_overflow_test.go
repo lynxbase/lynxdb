@@ -204,10 +204,9 @@ func TestSumAvgInt64Overflow(t *testing.T) {
 	})
 
 	t.Run("spilled_partition_merge", func(t *testing.T) {
-		restoreLimits := exec.SetLimits(1, 1)
-		defer restoreLimits()
-		restoreBudget := exec.SetStageBudget(1)
-		defer restoreBudget()
+		bounds := exec.DefaultLimits()
+		bounds.TableGroups, bounds.SerialGroups = 1, 1
+		bounds.StageBudget = 1
 
 		tbl := buildTable(t, docs, "ts", layout{name: "spill", blockRows: 2, parts: 4})
 		snap := tbl.Snapshot()
@@ -224,7 +223,7 @@ func TestSumAvgInt64Overflow(t *testing.T) {
 				},
 			},
 		}
-		res, err := exec.Run(context.Background(), snap, plan, exec.Options{Workers: 4})
+		res, err := bounds.Run(context.Background(), snap, plan, exec.Options{Workers: 4})
 		if err != nil {
 			t.Fatal(err)
 		}

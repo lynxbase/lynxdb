@@ -206,15 +206,15 @@ func TestSpilledAggregates(t *testing.T) {
 		"by mixed": &exec.Aggregate{Input: &exec.Scan{}, Keys: keys("n", "kind"), Aggs: aggs},
 	}
 	for _, limits := range [][2]int{{4, 0}, {1 << 16, 0}, {4, 1 << 20}} {
-		restore := exec.SetLimits(limits[0], limits[1])
+		bounds := exec.DefaultLimits()
+		bounds.TableGroups, bounds.SerialGroups = limits[0], limits[1]
 		eachLayout(t, 3000, func(t *testing.T, snap *colstore.Snapshot, rows []refRow, workers int) {
 			for name, plan := range plans {
 				t.Run(fmt.Sprintf("%s/%d-%d", name, limits[0], limits[1]), func(t *testing.T) {
-					check(t, snap, rows, plan, false, workers)
+					checkLimits(t, snap, rows, plan, plan, false, workers, bounds)
 				})
 			}
 		})
-		restore()
 	}
 }
 
@@ -251,13 +251,13 @@ func TestSortAndProject(t *testing.T) {
 		}}, By: []exec.Order{{Column: "n"}, {Column: "id", Desc: true}}},
 	}
 	for _, limits := range [][2]int{{1 << 16, 4096}, {8, 0}} {
-		restore := exec.SetLimits(limits[0], limits[1])
+		bounds := exec.DefaultLimits()
+		bounds.TableGroups, bounds.SerialGroups = limits[0], limits[1]
 		eachLayout(t, 3000, func(t *testing.T, snap *colstore.Snapshot, rows []refRow, workers int) {
 			for name, plan := range plans {
-				t.Run(name, func(t *testing.T) { check(t, snap, rows, plan, true, workers) })
+				t.Run(name, func(t *testing.T) { checkLimits(t, snap, rows, plan, plan, true, workers, bounds) })
 			}
 		})
-		restore()
 	}
 }
 
@@ -631,16 +631,16 @@ func TestPickedRows(t *testing.T) {
 		}
 		tbl := buildTable(t, docs, "ts", l)
 		snap := tbl.Snapshot()
-		restore := exec.SetLimits(64, 1)
+		bounds := exec.DefaultLimits()
+		bounds.TableGroups, bounds.SerialGroups = 64, 1
 		for name, plan := range plans {
 			for _, workers := range []int{1, 4} {
 				t.Run(fmt.Sprintf("%s/%s/%d", l.name, name, workers), func(t *testing.T) {
 					_, sorted := plan.(*exec.Sort)
-					check(t, snap, rows, plan, sorted, workers)
+					checkLimits(t, snap, rows, plan, plan, sorted, workers, bounds)
 				})
 			}
 		}
-		restore()
 		snap.Release()
 	}
 	scan := &exec.Scan{}

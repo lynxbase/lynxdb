@@ -247,16 +247,16 @@ func TestTotalsOverGroups(t *testing.T) {
 			Cond: exec.Gt(exec.Mul(anyOf("rows"), exec.Int(200)), exec.Total(anyOf("rows")))}, Exprs: shares}, By: top},
 	}
 	for _, limits := range [][2]int{{1 << 16, 4096}, {4, 0}} {
-		restore := exec.SetLimits(limits[0], limits[1])
+		bounds := exec.DefaultLimits()
+		bounds.TableGroups, bounds.SerialGroups = limits[0], limits[1]
 		eachLayout(t, 3000, func(t *testing.T, snap *colstore.Snapshot, rows []refRow, workers int) {
 			for name, plan := range plans {
 				t.Run(fmt.Sprintf("%s/%d", name, limits[0]), func(t *testing.T) {
 					_, sorted := plan.(*exec.Sort)
-					check(t, snap, rows, plan, sorted, workers)
+					checkLimits(t, snap, rows, plan, plan, sorted, workers, bounds)
 				})
 			}
 		})
-		restore()
 	}
 	for name, plan := range map[string]exec.Node{
 		"a total of rows":       &exec.Project{Input: &exec.Scan{}, Exprs: []exec.Named{named("x", exec.Total(anyOf("n")))}},

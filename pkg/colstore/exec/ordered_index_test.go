@@ -120,7 +120,8 @@ func TestCountsFromThePartIndex(t *testing.T) {
 		chunk int
 	}{{false, 4096}, {true, 4096}, {false, 5}, {true, 5}} {
 		odd := c.odd
-		t.Cleanup(exec.SetOrderedChunk(c.chunk))
+		bounds := exec.DefaultLimits()
+		bounds.OrderedChunk = c.chunk
 		docs := keyedDocs(9000, 3, odd)
 		rows := referenceRows(t, docs, "ts")
 		for _, tbl := range indexTables(t, docs, key) {
@@ -128,7 +129,7 @@ func TestCountsFromThePartIndex(t *testing.T) {
 				for _, workers := range []int{1, 5} {
 					t.Run(fmt.Sprintf("odd=%v/chunks of %d/%s/%s/%d", odd, c.chunk, tbl.name, q.name, workers), func(t *testing.T) {
 						_, sorted := q.plan.(*exec.Sort)
-						res := check(t, tbl.snap, rows, q.plan, sorted, workers)
+						res := checkLimits(t, tbl.snap, rows, q.plan, q.plan, sorted, workers, bounds)
 						if odd {
 							return
 						}

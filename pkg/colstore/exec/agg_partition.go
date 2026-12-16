@@ -33,7 +33,7 @@ const (
 // partitions while it scans, which costs more per group, since the
 // partitions are then in no one's cache, and bounds the memory of the query
 // by its groups and distinct values instead of its rows.
-var stageBudget = 1 << 30
+const stageBudget = 1 << 30
 
 // wordPool holds the states of the groups of partitions between queries.
 var wordPool mem.Sized[int64]
@@ -233,7 +233,7 @@ func (a *aggWorker) stage(h uint64, tag byte, tagged bool, key []byte, words []i
 	if a.coded.part != nil {
 		held += a.coded.waiting()
 	}
-	if held > stageBudget/len(x.workers) {
+	if held > x.limits.StageBudget/len(x.workers) {
 		a.unstage()
 	}
 }
@@ -315,7 +315,7 @@ type distinctPartition struct {
 func (a *aggWorker) settle(d int) {
 	x := a.w.x
 	log := a.dlogs[d]
-	if log.Size() <= stageBudget/len(x.workers) {
+	if log.Size() <= x.limits.StageBudget/len(x.workers) {
 		return
 	}
 	if a.users == nil {

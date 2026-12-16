@@ -37,16 +37,15 @@ func TestGroupsMergedWhileScanning(t *testing.T) {
 		plans["states "+name] = plan
 	}
 	for _, c := range []struct{ budget, tableGroups int }{{1, 1 << 16}, {1, 4}, {2000, 1 << 16}, {2000, 4}} {
-		restoreBudget, restoreLimits := exec.SetStageBudget(c.budget), exec.SetLimits(c.tableGroups, 0)
+		bounds := exec.DefaultLimits()
+		bounds.StageBudget, bounds.TableGroups, bounds.SerialGroups = c.budget, c.tableGroups, 0
 		eachLayout(t, 3000, func(t *testing.T, snap *colstore.Snapshot, rows []refRow, workers int) {
 			for name, plan := range plans {
 				t.Run(fmt.Sprintf("%s/%d-%d", name, c.budget, c.tableGroups), func(t *testing.T) {
 					_, sorted := plan.(*exec.Sort)
-					check(t, snap, rows, plan, sorted, workers)
+					checkLimits(t, snap, rows, plan, plan, sorted, workers, bounds)
 				})
 			}
 		})
-		restoreLimits()
-		restoreBudget()
 	}
 }

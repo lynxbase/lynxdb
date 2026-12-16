@@ -293,7 +293,7 @@ func (x *execution) finishChart(ws []*worker, floats []bool, staged bool, total 
 				}
 			}
 		}
-	case !staged && total <= serialGroups && x.shared != nil:
+	case !staged && total <= x.limits.SerialGroups && x.shared != nil:
 		groups := int(x.shared.count.Load())
 		if groups > 0 {
 			rawWords := make([]int64, 0, groups*stride)

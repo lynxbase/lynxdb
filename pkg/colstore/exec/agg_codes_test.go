@@ -246,15 +246,16 @@ func TestCodesAggregateAsStringsDo(t *testing.T) {
 				{"groups handed on at once", 64, 16, 1 << 20, 8},
 				{"no memory to wait in", 64, 16, 1 << 10, 8},
 			} {
+				bounds := exec.DefaultLimits()
 				if limits.budget != 0 {
-					defer exec.SetLimits(limits.table, limits.serial)()
-					defer exec.SetStageBudget(limits.budget)()
-					defer exec.SetRangeGroups(limits.codes)()
+					bounds.TableGroups, bounds.SerialGroups = limits.table, limits.serial
+					bounds.StageBudget = limits.budget
+					bounds.RangeGroups = limits.codes
 				}
 				for _, p := range codedPlans() {
 					for _, workers := range []int{1, 5} {
 						answer := func(snap *colstore.Snapshot) ([]string, *exec.Result) {
-							res, err := exec.Run(context.Background(), snap, p.plan, exec.Options{Workers: workers})
+							res, err := bounds.Run(context.Background(), snap, p.plan, exec.Options{Workers: workers})
 							if err != nil {
 								t.Fatalf("%s: %v", p.name, err)
 							}
@@ -303,8 +304,8 @@ func TestCodesOfAQueryThatStops(t *testing.T) {
 	tbl := codedTable(t, docs, 2048, []codedPart{{shared: true}, {shared: true}, {shared: true}})
 	snap := tbl.Snapshot()
 	defer snap.Release()
-	defer exec.SetStageBudget(1 << 16)()
-	defer exec.SetRangeGroups(64)()
+	bounds := exec.DefaultLimits()
+	bounds.StageBudget, bounds.RangeGroups = 1<<16, 64
 	plans := []exec.Node{
 		&exec.Aggregate{Input: &exec.Scan{}, Keys: keys("acct"), Aggs: []exec.Agg{{Name: "rows", Func: exec.Count}}},
 		&exec.Aggregate{Input: &exec.Scan{}, Keys: keys("kind", "acct"), Aggs: []exec.Agg{{Name: "sum", Func: exec.Sum, Arg: num("n")}}},
@@ -312,7 +313,7 @@ func TestCodesOfAQueryThatStops(t *testing.T) {
 	}
 	var want [][]string
 	for _, plan := range plans {
-		res, err := exec.Run(context.Background(), snap, plan, exec.Options{Workers: 4})
+		res, err := bounds.Run(context.Background(), snap, plan, exec.Options{Workers: 4})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -328,7 +329,7 @@ func TestCodesOfAQueryThatStops(t *testing.T) {
 			time.Sleep(time.Duration(round*40) * time.Microsecond)
 			cancel()
 		}()
-		res, err := exec.Run(ctx, snap, plans[i], exec.Options{Workers: 4})
+		res, err := bounds.Run(ctx, snap, plans[i], exec.Options{Workers: 4})
 		cancel()
 		switch {
 		case errors.Is(err, context.Canceled):

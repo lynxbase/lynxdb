@@ -140,13 +140,18 @@ func check(t *testing.T, snap *colstore.Snapshot, rows []refRow, plan exec.Node,
 // as without token filters, and both runs must give those rows.
 func checkAgainst(t *testing.T, snap *colstore.Snapshot, rows []refRow, plan, like exec.Node, ordered bool, workers int) *exec.Result {
 	t.Helper()
+	return checkLimits(t, snap, rows, plan, like, ordered, workers, exec.DefaultLimits())
+}
+
+func checkLimits(t *testing.T, snap *colstore.Snapshot, rows []refRow, plan, like exec.Node, ordered bool, workers int, limits exec.Limits) *exec.Result {
+	t.Helper()
 	wantRows, names := refRun(rows, like)
-	text, err := exec.Run(context.Background(), snap, plan, exec.Options{Workers: workers, ScanText: true})
+	text, err := limits.Run(context.Background(), snap, plan, exec.Options{Workers: workers, ScanText: true})
 	if err != nil {
 		t.Fatalf("run searching the text: %v", err)
 	}
 	compareRows(t, text, wantRows, names, ordered)
-	res, err := exec.Run(context.Background(), snap, plan, exec.Options{Workers: workers})
+	res, err := limits.Run(context.Background(), snap, plan, exec.Options{Workers: workers})
 	if err != nil {
 		t.Fatalf("run: %v", err)
 	}

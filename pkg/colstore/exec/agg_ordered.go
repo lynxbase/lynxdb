@@ -44,7 +44,7 @@ const (
 
 // orderedChunk is the number of rows of a block that are split into groups
 // at once, which bounds the states a cursor holds.
-var orderedChunk = 4096
+const orderedChunk = 4096
 
 // orderedPlan says how a query's aggregation maps onto the sort key.
 type orderedPlan struct {
@@ -1085,7 +1085,7 @@ func (c *orderedCursor) sameKey(a, b int) bool {
 func (ow *orderedWorker) chunk(c *orderedCursor) (bool, error) {
 	w, o := ow.w, ow.o
 	stride := w.agg.stride
-	from, to := c.at, min(c.to, c.at+orderedChunk)
+	from, to := c.at, min(c.to, c.at+w.x.limits.OrderedChunk)
 	// The index speaks for the first row of a block; a later chunk looks at
 	// the row before it.
 	if o.byIndex && from > c.r.From {

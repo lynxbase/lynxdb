@@ -57,14 +57,14 @@ func statePlans(aggs []exec.Agg) map[string]exec.Node {
 func TestStatesOfVariableSize(t *testing.T) {
 	plans := statePlans(stateAggs())
 	for _, limits := range [][2]int{{1 << 16, 4096}, {4, 0}, {1 << 16, 0}, {4, 1 << 20}} {
-		restore := exec.SetLimits(limits[0], limits[1])
+		bounds := exec.DefaultLimits()
+		bounds.TableGroups, bounds.SerialGroups = limits[0], limits[1]
 		eachLayout(t, 3000, func(t *testing.T, snap *colstore.Snapshot, rows []refRow, workers int) {
 			for name, plan := range plans {
 				t.Run(fmt.Sprintf("%s/%d-%d", name, limits[0], limits[1]), func(t *testing.T) {
-					check(t, snap, rows, plan, false, workers)
+					checkLimits(t, snap, rows, plan, plan, false, workers, bounds)
 				})
 			}
 		})
-		restore()
 	}
 }

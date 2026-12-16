@@ -122,15 +122,16 @@ func TestOrderedAggregation(t *testing.T) {
 		{name: "small chunks", blockRows: 200, parts: 1, sortKey: key},
 		{name: "small chunks of runs", blockRows: 1 << 16, parts: 2, sortKey: key},
 	} {
+		bounds := exec.DefaultLimits()
 		if strings.HasPrefix(l.name, "small chunks") {
-			t.Cleanup(exec.SetOrderedChunk(7))
+			bounds.OrderedChunk = 7
 		}
 		tbl := buildTable(t, docs, "ts", l)
 		snap := tbl.Snapshot()
 		for _, c := range cases {
 			for _, workers := range []int{1, 5} {
 				t.Run(fmt.Sprintf("%s/%s/%d", l.name, c.name, workers), func(t *testing.T) {
-					res := check(t, snap, rows, c.plan, c.sorted, workers)
+					res := checkLimits(t, snap, rows, c.plan, c.plan, c.sorted, workers, bounds)
 					if res.Stats.Ordered != c.ordered {
 						t.Fatalf("ordered aggregation: %v, want %v", res.Stats.Ordered, c.ordered)
 					}
