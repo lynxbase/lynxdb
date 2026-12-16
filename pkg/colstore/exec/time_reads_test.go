@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lynxbase/lynxdb/internal/benchdata"
 	"github.com/lynxbase/lynxdb/pkg/colstore"
 	"github.com/lynxbase/lynxdb/pkg/colstore/exec"
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
@@ -105,9 +106,13 @@ func (a *asked) blocks() int {
 }
 
 func TestCountsByTimeReadNoColumnOfTheBlocksTheyCount(t *testing.T) {
-	const rows, days = 1 << 20, 2
-	step := int64(days) * int64(24*time.Hour/time.Microsecond) / rows
-	s := blueskyPartitions(t, filepath.Join(t.TempDir(), "store"), rows, rows/64, step, 366*24*time.Hour)
+	const days = 2
+	rows := 1 << 17
+	if raceDetector {
+		rows = 1 << 16
+	}
+	step := int64(days) * int64(24*time.Hour/time.Microsecond) / int64(rows)
+	s := blueskyBlocks(t, filepath.Join(t.TempDir(), "store"), rows, benchdata.New(1, rows/64).Spread(step), 366*24*time.Hour, rows/64)
 	defer s.Close()
 	snap := s.Table().Snapshot()
 	defer snap.Release()

@@ -222,15 +222,17 @@ func TestForgedHashesAgreeWithText(t *testing.T) {
 	}
 	for _, st := range stores {
 		mode := st.mode
-		r := rand.New(rand.NewSource(int64(len(mode))))
-		entries := forgedEntries(r, mode == "together")
-		n := 3 * st.rows
-		docs := make([][]byte, n)
-		for i := range docs {
-			docs[i] = forgedDoc(r, i, n, st.rows, mode, entries)
-		}
-		snap := diffStore(t, docs, st.sortKey, st.steps, false, st.rows)
 		t.Run(fmt.Sprintf("%s %s %v %d", mode, st.steps, st.sortKey, st.rows), func(t *testing.T) {
+			t.Parallel()
+			r := rand.New(rand.NewSource(int64(len(mode))))
+			entries := forgedEntries(r, mode == "together")
+			n := 3 * st.rows
+			docs := make([][]byte, n)
+			for i := range docs {
+				docs[i] = forgedDoc(r, i, n, st.rows, mode, entries)
+			}
+			snap := diffStore(t, docs, st.sortKey, st.steps, false, st.rows)
+
 			var used exec.Stats
 			listedFirst, listedOther := 0, 0
 			for i, set := range forgedSets {

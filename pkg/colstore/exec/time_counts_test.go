@@ -2,6 +2,9 @@ package exec_test
 
 import (
 	"context"
+	"fmt"
+	"os"
+	"sync"
 	"testing"
 	"time"
 
@@ -11,13 +14,51 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
 )
 
+var (
+	timeStoreOnce sync.Once
+	timeStore     *colstore.Store
+	timeDir       string
+)
+
+func TestMain(m *testing.M) {
+	code := m.Run()
+	if timeStore != nil {
+		if err := timeStore.Close(); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			code = 1
+		}
+	}
+	if timeDir != "" {
+		if err := os.RemoveAll(timeDir); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			code = 1
+		}
+	}
+	os.Exit(code)
+}
+
 // timeCountStore holds generated events over four days in daily partitions,
 // in small blocks ordered as the server orders the Bluesky benchmark, and
 // events without a time of their own, which take the time they arrived at;
 // some of it is merged, the rest left as flushed.
 func timeCountStore(t *testing.T) *colstore.Store {
 	t.Helper()
-	s, err := colstore.OpenStore(t.TempDir(), colstore.StoreOptions{
+	timeStoreOnce.Do(func() {
+		dir, err := os.MkdirTemp("", "lynxdb-time-*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		timeDir = dir
+		timeStore = buildTimeStore(t, dir)
+	})
+	if timeStore == nil {
+		t.Fatal("time store setup failed")
+	}
+	return timeStore
+}
+
+func buildTimeStore(t *testing.T, dir string) *colstore.Store {
+	s, err := colstore.OpenStore(dir, colstore.StoreOptions{
 		SortKey:       []string{"kind", "commit.operation", "commit.collection", "did"},
 		TimeFields:    []string{"time_us"},
 		Partition:     24 * time.Hour,
@@ -29,6 +70,11 @@ func timeCountStore(t *testing.T) *colstore.Store {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer func() {
+		if t.Failed() {
+			s.Close()
+		}
+	}()
 	const rows = 120_000
 	g := benchdata.New(7, 3000).Spread(4 * int64(24*time.Hour/time.Microsecond) / rows)
 	var lines []byte
@@ -87,9 +133,7 @@ func within(n exec.Node, from, to time.Time) exec.Node {
 }
 
 func TestCountsByTimeAnswerAsTheTimesOfTheRowsDo(t *testing.T) {
-	s := timeCountStore(t)
-	defer s.Close()
-	snap := s.Table().Snapshot()
+	snap := timeCountStore(t).Table().Snapshot()
 	defer snap.Release()
 	created := `where kind = 'commit' and commit.operation = 'create' and commit.collection in ('app.bsky.feed.post', 'app.bsky.feed.repost', 'app.bsky.feed.like')`
 	const (

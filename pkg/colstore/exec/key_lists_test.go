@@ -70,9 +70,7 @@ func hideLists(e *exec.Expr) *exec.Expr {
 }
 
 func TestKeyListsNarrowTheScanToTheRowsTheyHold(t *testing.T) {
-	s := timeCountStore(t)
-	defer s.Close()
-	snap := s.Table().Snapshot()
+	snap := timeCountStore(t).Table().Snapshot()
 	defer snap.Release()
 	created := `kind = 'commit' and commit.operation = 'create'`
 	cases := []struct {
@@ -130,9 +128,7 @@ func TestKeyListsNarrowTheScanToTheRowsTheyHold(t *testing.T) {
 }
 
 func TestSearchFieldTermsNarrowTheScan(t *testing.T) {
-	s := timeCountStore(t)
-	defer s.Close()
-	snap := s.Table().Snapshot()
+	snap := timeCountStore(t).Table().Snapshot()
 	defer snap.Release()
 
 	run := func(t *testing.T, plan exec.Node) *exec.Result {
