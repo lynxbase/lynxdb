@@ -147,7 +147,7 @@ See [auth](./auth.md) and [TLS & Authentication](../deployment/tls-auth.md).
 A reload reads the config file and the environment again; it does not re-apply the flags the server started with. It applies these settings without a restart:
 
 - `log_level`
-- `query.sync_timeout`, `query.default_result_limit`, `query.max_result_limit`, `query.max_query_length`
+- `query.timeout` (new queries only), `query.sync_timeout`, `query.max_memory`, `query.default_result_limit`, `query.max_result_limit`, `query.max_query_length`
 - `ingest.max_batch_size`, `ingest.max_line_bytes`
 - `ingest.es_compat.enabled`, `ingest.splunk_hec.enabled`
 - `http.shutdown_timeout`

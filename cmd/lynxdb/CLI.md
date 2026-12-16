@@ -86,7 +86,7 @@ lynxdb query '<PPL query>' [flags]
 
 Alias `q`. Runs a PPL query. Arguments are joined with spaces.
 
-Ctrl+C and `SIGTERM` cancel a running query and exit with code 130. A timeout exits with code 5. The CLI closes an outstanding request or, once it has a job ID, requests cancellation and reports the ID and outcome. If the connection fails before the handle arrives, the CLI cannot confirm the final job state.
+Ctrl+C and `SIGTERM` cancel a running query and exit with code 130. Both server and client timeouts exit with code 5. The CLI prints the server’s `QUERY_TIMEOUT` message for inline and polled queries. If the CLI deadline expires first, it closes the request or cancels the job by ID and reports the outcome. If the connection fails before the handle arrives, the CLI cannot confirm the final job state.
 
 **Modes**
 
@@ -103,7 +103,7 @@ Ctrl+C and `SIGTERM` cancel a running query and exit with code 130. A timeout ex
 | `--sourcetype` | | | `sourcetype` of loaded text lines; local mode |
 | `--source` | | | `source` of loaded text lines; local mode |
 | `--output` | `-o` | | Write results to a file |
-| `--timeout` | | `6m` | Query timeout (`10s`, `5m`). Local queries have no default timeout |
+| `--timeout` | | `6m` | Client deadline. Only an explicit value also limits server execution, capped by `query.timeout` (default `5m`). Local queries have no default timeout |
 | `--analyze` | | `false` | Execution profile in place of the statistics |
 | `--fail-on-empty` | | `false` | Exit with code 6 when there are no rows |
 | `--copy` | | `false` | Copy results to the clipboard as TSV; server mode |

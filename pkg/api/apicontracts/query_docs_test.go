@@ -21,6 +21,9 @@ func TestQueryContractsStayInDocsAndOpenAPI(t *testing.T) {
 			snippets: []string{
 				"Unknown or duplicate body fields return `400 VALIDATION_ERROR`",
 				"## Row and field restrictions",
+				"### Execution timeout",
+				"`QUERY_TIMEOUT` | 422",
+				"`timeout` and `restrict`",
 				"`json` or empty. Any other value is a `400 VALIDATION_ERROR`",
 				fieldList + " are rejected with `400 VALIDATION_ERROR`.",
 			},
@@ -29,6 +32,7 @@ func TestQueryContractsStayInDocsAndOpenAPI(t *testing.T) {
 			path: "docs/site/docs/operations/troubleshooting.md",
 			snippets: []string{
 				"is rejected",
+				QueryStreamUnsupportedFieldsSuggestion,
 				"`limit`",
 				"`offset`",
 				"`wait`",
@@ -40,6 +44,10 @@ func TestQueryContractsStayInDocsAndOpenAPI(t *testing.T) {
 			snippets: []string{
 				"enum: [json]",
 				"name: restrict",
+				"name: timeout",
+				"$ref: '#/components/schemas/QueryTimeout'",
+				"422 QUERY_TIMEOUT",
+				"`timeout` and `restrict`",
 				"$ref: '#/components/schemas/Restriction'",
 				"Invalid restrictions and unknown fields return `400 VALIDATION_ERROR`",
 				fieldList + " are rejected with `400 VALIDATION_ERROR`.",

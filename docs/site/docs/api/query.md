@@ -67,6 +67,7 @@ A proxy must enforce its own URL layer on every read, prevent direct access to t
 | `offset` | integer | Rows to skip before `limit` applies |
 | `exact_total` | boolean | Count all result rows before paging. Defaults to `false` |
 | `restrict` | object | [Row and field restrictions](#row-and-field-restrictions) |
+| `timeout` | string | [Execution timeout](#execution-timeout), such as `500ms` or `2m` |
 | `wait` | number | Execution mode, see [below](#execution-modes) |
 | `format` | string | `json` or empty. Any other value is a `400 VALIDATION_ERROR`; use [`/query/stream`](#post-querystream) for NDJSON |
 
@@ -152,6 +153,26 @@ Queries that start with `explain` (`explain source=main | stats count() by host`
 | `query_id` | Job ID, also sent as the `X-Query-ID` header |
 | `rows` | Rows the query produced, before `offset` and `limit` |
 | `warnings` | Present when a query reads a field absent from the indexes it scans, for example `no event of the index main holds the field nosuchfield` |
+
+### Execution timeout
+
+Send a positive Go duration to bound execution, including subqueries and background work.
+
+```bash
+curl -s localhost:3100/api/v1/query \
+  -H 'Content-Type: application/json' \
+  -d '{"q":"source=main | stats count() by host","timeout":"10s"}'
+```
+
+The server uses the shorter of `timeout` and [`query.timeout`](../configuration/query.md) (default `5m`). A longer request is clamped to the server limit. With `query.timeout: 0`, only an explicit request limit applies. Omit `timeout` to inherit the server setting. A malformed, zero or negative request duration returns `400 VALIDATION_ERROR`.
+
+If the deadline expires while the caller waits, including a tie with `wait`, the server waits for worker cleanup and returns HTTP `422`.
+
+```json
+{"error":{"code":"QUERY_TIMEOUT","message":"the query ran for 10.002s, exceeding the 10s limit of timeout; job qry_1f2e3d4c5b6a7988 was canceled"}}
+```
+
+A restricted query reports `restricted query timed out`. If the caller already received a handle, poll it for `status: "error"` and `error.code: "QUERY_TIMEOUT"`. Returning a handle never resets the deadline. The same server limit applies to queries behind field values, restricted field listings and histograms.
 
 ### Execution modes
 
@@ -261,6 +282,7 @@ That second error comes from `source=main | stats count() as n by host | where s
 | `SEMANTIC_ERROR` | 400 | The query is well formed but refers to a field that does not exist at that point, or uses a command inconsistently (invalid regex, a parse pattern without named groups, a negative count) |
 | `TYPE_ERROR` | 400 | Operand types do not fit: `where 1 + 2`, a malformed `DATE` literal, comparing incompatible types |
 | `PLANNING_ERROR` | 400 | The query parsed but no plan could be built for it |
+| `QUERY_TIMEOUT` | 422 | The query reached its execution limit |
 | `UNSUPPORTED_COMMAND` | 422 | A PPL command LynxDB does not run, such as `ml` or `kmeans` |
 | `UNSUPPORTED_FUNCTION` | 422 | A PPL function LynxDB does not run, such as `geoip` |
 | `UNSUPPORTED_FEATURE` | 422 | A command option or language feature LynxDB does not run, such as `patterns method=brain` or `bin ... bins=10`. A construct that compiles but that the executor cannot run answers the same when it runs |
@@ -299,6 +321,7 @@ Runs a query from query-string parameters, in sync mode, and returns the same en
 | `from`, `to` | Time range |
 | `limit`, `offset` | Rows to return and rows to skip |
 | `exact_total` | Set to `true` to count all matches |
+| `timeout` | [Execution timeout](#execution-timeout) |
 | `format` | `json` or empty |
 
 ```bash
@@ -324,7 +347,7 @@ curl -s -G localhost:3100/api/v1/query \
 
 Runs a query and writes one JSON object per row as NDJSON (`Content-Type: application/x-ndjson`), then a `__meta` line with the row count, the time the query took and its `warnings`, if any.
 
-The body accepts `q` or `query`, `from` or `earliest`, `to` or `latest`, and `restrict`. `limit`, `offset`, `wait`, and `format` are rejected with `400 VALIDATION_ERROR`. There is no row cap: limit the output with `head` in the query.
+The body accepts `q` or `query`, `from` or `earliest`, `to` or `latest`, `timeout` and `restrict`. `limit`, `offset`, `wait`, and `format` are rejected with `400 VALIDATION_ERROR`. There is no row cap: limit the output with `head` in the query.
 
 ```bash
 curl -s localhost:3100/api/v1/query/stream \
@@ -340,6 +363,7 @@ curl -s localhost:3100/api/v1/query/stream \
 ```
 
 - The query runs to the end before the first row is written, so a query that fails, at compile time or while it runs, answers with the normal error envelope and HTTP status.
+- The [execution timeout](#execution-timeout) ends before the first write. A timeout returns JSON with `422 QUERY_TIMEOUT`. A slow client can hold the slot and result memory past this limit until delivery finishes or the connection closes.
 - `took_ms` is a whole number of milliseconds.
 - Closing the connection while the query runs cancels it.
 
@@ -351,6 +375,7 @@ Compiles a query and returns its logical plan, optimized plan and scan hints wit
 |---|---|
 | `q` or `query` | The PPL query (required) |
 | `from`, `to` | Time range; it counts toward `has_time_bounds` and `estimated_cost` |
+| `timeout` | [Execution timeout](#execution-timeout) for `analyze=true` |
 | `analyze` | `true` also runs the query and adds its time and row count as `execution` |
 
 ```bash

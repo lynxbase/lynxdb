@@ -53,6 +53,7 @@ lynxdb query 'source=main level=ERROR | stats count() by host'
 
 | Variable | Key | Default |
 |----------|-----|---------|
+| `LYNXDB_QUERY_TIMEOUT` | `query.timeout` | `5m` |
 | `LYNXDB_QUERY_SYNC_TIMEOUT` | `query.sync_timeout` | `30s` |
 | `LYNXDB_QUERY_JOB_TTL` | `query.job_ttl` | `5m` |
 | `LYNXDB_QUERY_MAX_CONCURRENT` | `query.max_concurrent` | `32` |
