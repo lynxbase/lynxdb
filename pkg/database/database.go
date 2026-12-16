@@ -288,28 +288,30 @@ func (db *DB) queryMemoryLimit(opts QueryOptions) int64 {
 
 // Query runs a compiled query and returns its rows.
 func (db *DB) Query(ctx context.Context, c *query.Compiled, opts QueryOptions) (*columnar.Result, error) {
+	var result *columnar.Result
+	err := db.QueryInto(ctx, c, opts, func(res *columnar.Result) {
+		result = res
+	})
+	return result, err
+}
+
+// QueryInto runs a query and calls consume on success. Its slot and result
+// reservation stay held until consume returns, including during stream writes.
+func (db *DB) QueryInto(ctx context.Context, c *query.Compiled, opts QueryOptions, consume func(*columnar.Result)) error {
 	release, err := db.acquire()
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer release()
-
 	ctx, cancel, budget := db.queryContext(ctx, opts)
 	defer cancel()
-	res, err := db.query(ctx, c, opts)
-	if err = queryError(ctx, budget, err); err != nil {
-		return nil, err
+	res, held, err := db.query(ctx, c, opts, budget)
+	if err != nil {
+		return err
 	}
-	if res != nil && budget != nil {
-		if resBytes := res.RetainedBytes(); resBytes > 0 {
-			if err2 := budget.Reserve(resBytes, "result"); err2 != nil {
-				return nil, err2
-			}
-			budget.Release(resBytes)
-		}
-	}
-
-	return res, err
+	defer budget.Release(held)
+	consume(res)
+	return nil
 }
 
 // Jobs have an independent lifetime, while direct queries inherit their caller's deadline.
@@ -352,7 +354,7 @@ func (db *DB) acquire() (func(), error) {
 	}
 }
 
-func (db *DB) query(ctx context.Context, c *query.Compiled, opts QueryOptions) (*columnar.Result, error) {
+func (db *DB) query(ctx context.Context, c *query.Compiled, opts QueryOptions, budget *mem.Budget) (*columnar.Result, int64, error) {
 	if opts.Now.IsZero() {
 		opts.Now = time.Now()
 	}
@@ -361,7 +363,18 @@ func (db *DB) query(ctx context.Context, c *query.Compiled, opts QueryOptions) (
 		plan = &ir.Plan{Root: narrow(plan.Root, opts.From, opts.To, opts.Now)}
 	}
 
-	return db.core.QueryPage(ctx, plan, columnar.Options{DefaultSource: DefaultSource, Now: opts.Now}, opts.PageBound, opts.acceptPage)
+	res, err := db.core.QueryPage(ctx, plan, columnar.Options{DefaultSource: DefaultSource, Now: opts.Now}, opts.PageBound, opts.acceptPage)
+	if err = queryError(ctx, budget, err); err != nil {
+		return nil, 0, err
+	}
+	var held int64
+	if budget != nil && res != nil {
+		held = res.RetainedBytes()
+		if err := budget.Reserve(held, "result"); err != nil {
+			return nil, 0, err
+		}
+	}
+	return res, held, nil
 }
 
 // narrow returns the plan under n with every scan restricted to [from, to),

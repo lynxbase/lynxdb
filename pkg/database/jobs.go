@@ -190,15 +190,7 @@ func (db *DB) Submit(c *query.Compiled, src string, opts QueryOptions) (*Job, er
 	}
 	go func() {
 		defer cancel()
-		res, err := db.query(ctx, c, opts)
-		err = budget.Check(err)
-		var resBytes int64
-		if err == nil && res != nil && budget != nil {
-			resBytes = res.RetainedBytes()
-			if err2 := budget.Reserve(resBytes, "result"); err2 != nil {
-				res, err, resBytes = nil, err2, 0
-			}
-		}
+		res, resBytes, err := db.query(ctx, c, opts, budget)
 		j.finish(ctx, release, res, resBytes, err)
 	}()
 

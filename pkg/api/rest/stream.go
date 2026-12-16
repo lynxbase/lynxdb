@@ -9,6 +9,7 @@ import (
 
 	"github.com/lynxbase/lynxdb/pkg/api/apicontracts"
 	"github.com/lynxbase/lynxdb/pkg/auth"
+	"github.com/lynxbase/lynxdb/pkg/engine/columnar"
 	"github.com/lynxbase/lynxdb/pkg/query"
 )
 
@@ -110,19 +111,20 @@ func (s *Server) handleQueryStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	start := time.Now()
-	res, err := s.db.Query(r.Context(), cq.c, cq.opts)
-	took := time.Since(start)
-	errType := ""
+	rt := string(DetectResultType(cq.c.Plan))
+	err := s.db.QueryInto(r.Context(), cq.c, cq.opts, func(res *columnar.Result) {
+		took := time.Since(start)
+		s.promMetrics.RecordQuery(rt, took, "")
+		writeQueryStream(w, r, res, took)
+	})
 	if err != nil {
 		code, _ := queryErrorCode(err)
-		errType = string(code)
-	}
-	s.promMetrics.RecordQuery(string(DetectResultType(cq.c.Plan)), took, errType)
-	if err != nil {
+		s.promMetrics.RecordQuery(rt, time.Since(start), string(code))
 		respondQueryFailure(w, err, cq.c.PolicyID != [32]byte{})
-		return
 	}
+}
 
+func writeQueryStream(w http.ResponseWriter, r *http.Request, res *columnar.Result, took time.Duration) {
 	startStream(w)
 
 	controller := http.NewResponseController(w)
