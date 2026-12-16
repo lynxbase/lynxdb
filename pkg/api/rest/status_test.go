@@ -139,6 +139,7 @@ func TestHealthReportsStorageFailures(t *testing.T) {
 	}
 	const low = "free disk space below the minimum"
 	check("degraded", 0, low)
+	checkReady(t, base, low)
 	if ix, ok := srv.db.Index("web"); !ok || ix.Parts != 0 {
 		t.Fatal("health checks flushed buffered rows")
 	}
@@ -150,6 +151,7 @@ func TestHealthReportsStorageFailures(t *testing.T) {
 		t.Fatal("write to missing directory succeeded")
 	}
 	check("unhealthy", 1, low, "storage write failed")
+	checkReady(t, base, low, "storage write failed")
 	if err := os.Rename(index+".offline", index); err != nil {
 		t.Fatal(err)
 	}
@@ -157,6 +159,7 @@ func TestHealthReportsStorageFailures(t *testing.T) {
 		t.Fatal(err)
 	}
 	check("degraded", 0, low)
+	checkReady(t, base, low)
 }
 
 func TestHealthReasons(t *testing.T) {

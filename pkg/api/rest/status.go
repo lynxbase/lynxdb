@@ -126,6 +126,10 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	status, reasons := healthStatus(s.db.Health())
+	respondHealth(w, status, reasons)
+}
+
+func respondHealth(w http.ResponseWriter, status string, reasons []string) {
 	respondData(w, http.StatusOK, map[string]interface{}{
 		"status":  status,
 		"reasons": reasons,

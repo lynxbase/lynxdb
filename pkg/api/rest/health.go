@@ -6,6 +6,11 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/database"
 )
 
+const (
+	lowSpaceReason    = "free disk space below the minimum"
+	writeFailedReason = "storage write failed"
+)
+
 type healthCheck struct {
 	reason, message string
 	active          bool
@@ -13,10 +18,10 @@ type healthCheck struct {
 
 func healthChecks(h database.Health) []healthCheck {
 	return []healthCheck{
-		{"low_disk_space", "free disk space below the minimum", h.LowSpace},
+		{"low_disk_space", lowSpaceReason, h.LowSpace},
 		{"disk_space_unknown", "cannot check free disk space", h.SpaceUnknown},
 		{"index_unavailable", "index set aside at startup", h.IndexUnavailable},
-		{"write_failed", "storage write failed", h.WriteFailed},
+		{"write_failed", writeFailedReason, h.WriteFailed},
 		{"retention_failed", "last retention pass failed", h.RetentionFailed},
 		{"merge_backlog", "merges falling behind ingest", h.MergesBehind},
 	}
