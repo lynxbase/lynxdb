@@ -28,17 +28,27 @@ func TestStable(t *testing.T) {
 }
 
 func TestCancelDuringSort(t *testing.T) {
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	comparisons := 0
-	err := Stable(ctx, make([]int, 1000000), func(a, b int) int {
-		comparisons++
-		if comparisons == 5000 {
-			cancel()
-		}
-		return cmp.Compare(a, b)
-	})
-	if !errors.Is(err, context.Canceled) || comparisons > 10000 {
-		t.Fatalf("%v after %d comparisons", err, comparisons)
+	for name, order := range map[string]func(context.Context, []int, func(int, int) int) error{
+		"stable": Stable[int], "indices": Indices,
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			rows := make([]int, 100000)
+			for i := range rows {
+				rows[i] = i
+			}
+			comparisons := 0
+			err := order(ctx, rows, func(i, j int) int {
+				comparisons++
+				if comparisons == 5000 {
+					cancel()
+				}
+				return cmp.Compare(i, j)
+			})
+			if !errors.Is(err, context.Canceled) || comparisons > 10000 {
+				t.Fatalf("%v after %d comparisons", err, comparisons)
+			}
+		})
 	}
 }

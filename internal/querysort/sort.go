@@ -26,7 +26,7 @@ func Indices(ctx context.Context, rows []int, compare func(int, int) int) error 
 			return c
 		}
 		return a - b
-	}, false, 2048)
+	}, false, 4096)
 }
 
 func order[T any](ctx context.Context, a []T, cmp func(T, T) int, stable bool, run int) error {
