@@ -86,8 +86,10 @@ func answered(r *run, sq *ir.Subquery, outer ir.Node) (ir.Expr, []string, error)
 	}
 	sqAcct := mem.NewAccount(r.budget, "subquery")
 	defer sqAcct.ReleaseAll()
-	if err := sqAcct.ReserveNow(res.RetainedBytes()); err != nil {
-		return nil, nil, err
+	if r.budget != nil {
+		if err := sqAcct.ReserveNow(res.RetainedBytes()); err != nil {
+			return nil, nil, err
+		}
 	}
 	switch sq.Mode {
 	case ir.SubqueryExists:
@@ -110,7 +112,10 @@ func answered(r *run, sq *ir.Subquery, outer ir.Node) (ir.Expr, []string, error)
 		if err := sqAcct.ReserveNow(int64(res.Len()) * 32); err != nil {
 			return nil, nil, err
 		}
-		values := res.Values(names[0])
+		values, err := res.values(r.ctx, names[0])
+		if err != nil {
+			return nil, nil, err
+		}
 		if err := r.acct.ReserveNow(int64(len(values)) * 16); err != nil {
 			return nil, nil, err
 		}
@@ -139,12 +144,14 @@ func answered(r *run, sq *ir.Subquery, outer ir.Node) (ir.Expr, []string, error)
 	}
 	// Multi-column (a, b) IN [...] stays on the literal disjunction path
 	// because partial-NULL tuples require per-column three-valued comparisons.
-	if err := sqAcct.ReserveNow(int64(res.Len()) * int64(64+len(names)*48)); err != nil {
-		return nil, nil, err
-	}
-	rows := res.Maps()
-	if err := sqAcct.SetNow(res.RetainedBytes() + pipeline.RowsBytes(rows)); err != nil {
-		return nil, nil, err
+	rows := res.rows
+	if res.table != nil {
+		// rowsOfChecked accounts for the table as well as the new maps.
+		sqAcct.ReleaseAll()
+		rows, err = rowsOfChecked(r.ctx, res.table, res.schema, &sqAcct)
+		if err != nil {
+			return nil, nil, err
+		}
 	}
 	if err := r.acct.ReserveNow(int64(len(rows)) * 16); err != nil {
 		return nil, nil, err

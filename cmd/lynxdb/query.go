@@ -451,7 +451,10 @@ func runLocalQuery(ctx context.Context, db *database.DB, lq localQuery, start ti
 	}
 	st.ExecDuration = time.Since(execStart)
 	st.TotalDuration = time.Since(start)
-	maps := res.Maps()
+	maps, err := res.MapsContext(ctx)
+	if err != nil {
+		return err
+	}
 	rows := make([]map[string]interface{}, len(maps))
 	for i, m := range maps {
 		if i&1023 == 0 && ctx.Err() != nil {

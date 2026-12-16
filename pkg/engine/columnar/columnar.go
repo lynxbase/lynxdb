@@ -73,11 +73,12 @@ type Result struct {
 	// error, such as a field that none of the indexes it reads holds.
 	Warnings []string
 
-	total   int
-	partial bool
-	rows    []map[string]event.Value
-	table   *exec.Result
-	schema  ir.Schema
+	total    int
+	partial  bool
+	rows     []map[string]event.Value
+	rowBytes int64
+	table    *exec.Result
+	schema   ir.Schema
 }
 
 // pushedSource starts the name of the source that stands for a part of a
@@ -134,9 +135,14 @@ func Run(ctx context.Context, plan *ir.Plan, tables Tables, opts Options) (*Resu
 	if err != nil {
 		return nil, budget.Check(err)
 	}
-	if out.rows, err = pipeline.CollectAll(ctx, iter); err != nil {
+	// Transfer the estimate with the rows. Recounting all fields at job
+	// completion would delay cancellation after the last batch.
+	rows := mem.NewAccount(budget, "query")
+	defer rows.ReleaseAll()
+	if out.rows, err = pipeline.CollectAllInto(ctx, iter, &rows); err != nil {
 		return nil, budget.Check(err)
 	}
+	out.rowBytes = rows.Held()
 
 	return out, nil
 }
@@ -711,27 +717,6 @@ func rowsOfChecked(ctx context.Context, res *exec.Result, schema ir.Schema, acct
 	}
 
 	return rows, nil
-}
-
-// rowsOf turns the columns of a result into rows. A row has no entry for a
-// field it does not hold; the columns that schema lists hold a null there,
-// and those it types as times hold times.
-func rowsOf(res *exec.Result, schema ir.Schema) []map[string]event.Value {
-	rows := make([]map[string]event.Value, res.Rows)
-	for i := range rows {
-		rows[i] = make(map[string]event.Value, len(res.Columns))
-	}
-	for c := range res.Columns {
-		name := res.Columns[c].Name
-		kind := kindOf(schema, name)
-		for i := range rows {
-			if v := res.Value(i, c); v.Kind != exec.KindAny || !res.Columns[c].Field {
-				rows[i][name] = pipeline.RowValue(v, kind)
-			}
-		}
-	}
-
-	return rows
 }
 
 // kindOf returns the IR kind of the values of a column: that of the time

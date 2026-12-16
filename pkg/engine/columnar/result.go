@@ -1,6 +1,7 @@
 package columnar
 
 import (
+	"context"
 	"slices"
 	"sort"
 	"strconv"
@@ -33,7 +34,9 @@ func (r *Result) RetainedBytes() int64 {
 	if r.table != nil {
 		n += r.table.RetainedBytes()
 	}
-	if r.rows != nil {
+	if r.rowBytes > 0 {
+		n += r.rowBytes
+	} else if r.rows != nil {
 		n += pipeline.RowsBytes(r.rows)
 	}
 
@@ -53,29 +56,50 @@ func (r *Result) Stats() (stats exec.Stats, ok bool) {
 // Maps returns the rows as maps of their fields; a row has no entry for a
 // field it does not hold.
 func (r *Result) Maps() []map[string]event.Value {
+	rows, _ := r.MapsContext(context.Background())
+	return rows
+}
+
+// MapsContext materializes rows like Maps but discards partial work on cancellation.
+func (r *Result) MapsContext(ctx context.Context) ([]map[string]event.Value, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if r.rows == nil && r.table != nil {
-		r.rows = rowsOf(r.table, r.schema)
+		rows, err := rowsOfChecked(ctx, r.table, r.schema, nil)
+		if err != nil {
+			return nil, err
+		}
+		r.rows = rows
 	}
 	if r.rows == nil {
 		r.rows = []map[string]event.Value{}
 	}
 
-	return r.rows
+	return r.rows, nil
 }
 
 // Values returns the values of the field name in the order of the rows,
 // the zero value where a row does not hold it, as the rows of Maps hold
 // them, without a map for each row.
 func (r *Result) Values(name string) []event.Value {
+	values, _ := r.values(context.Background(), name)
+	return values
+}
+
+func (r *Result) values(ctx context.Context, name string) ([]event.Value, error) {
 	t := r.table
 	if r.rows != nil || t == nil {
 		rows := r.Maps()
 		out := make([]event.Value, len(rows))
 		for i, row := range rows {
+			if i&4095 == 0 && ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			out[i] = row[name]
 		}
 
-		return out
+		return out, nil
 	}
 	out := make([]event.Value, t.Rows)
 	kind := kindOf(r.schema, name)
@@ -84,13 +108,16 @@ func (r *Result) Values(name string) []event.Value {
 			continue
 		}
 		for i := range out {
+			if i&4095 == 0 && ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			if v := t.Value(i, c); v.Kind != exec.KindAny || !t.Columns[c].Field {
 				out[i] = pipeline.RowValue(v, kind)
 			}
 		}
 	}
 
-	return out
+	return out, nil
 }
 
 // AppendJSON appends row i as a JSON object: the columns the plan fixes in
