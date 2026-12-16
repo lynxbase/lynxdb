@@ -100,6 +100,15 @@ func (s *otherGroups) release() {
 	s.acct.ReleaseAll()
 }
 
+// check runs at block and merge batch boundaries. A memory limit can
+// cancel the context too, so report the budget error first.
+func (x *execution) check() error {
+	if x.ctx != nil {
+		return x.budget.Check(x.ctx.Err())
+	}
+	return x.budget.Err()
+}
+
 // execution is one run of a query.
 type execution struct {
 	ctx      context.Context
@@ -531,7 +540,7 @@ func (x *execution) release() {
 
 // block runs the plan's scan-side operators over one block.
 func (x *execution) block(n int, p *part.Part, b *part.Block) error {
-	if err := x.budget.Err(); err != nil {
+	if err := x.check(); err != nil {
 		return err
 	}
 	w := x.workers[n]

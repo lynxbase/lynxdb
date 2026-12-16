@@ -2,11 +2,13 @@ package exec
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"sort"
 
+	"github.com/lynxbase/lynxdb/internal/querysort"
 	"github.com/lynxbase/lynxdb/pkg/colstore"
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
 	"github.com/lynxbase/lynxdb/pkg/vec"
@@ -968,6 +970,9 @@ func (ow *orderedWorker) fromEntries(c *orderedCursor, p *part.Part, i int, b *p
 func (ow *orderedWorker) next(c *orderedCursor, b *part.Block) (bool, error) {
 	o := ow.o
 	for {
+		if err := ow.w.x.check(); err != nil {
+			return false, err
+		}
 		if c.at < c.to {
 			if ok, err := ow.chunk(c); ok || err != nil {
 				return ok, err
@@ -1315,6 +1320,9 @@ func (ow *orderedWorker) emitRuns(c *orderedCursor, from, end int) {
 	stride := ow.w.agg.stride
 	varCol := ow.w.q.agg.varCol
 	for from < end {
+		if ow.w.x.check() != nil {
+			return
+		}
 		to := min(end, from+orderedBatch-ow.count)
 		for i, k := range ow.o.keyOf {
 			col, dst := c.cols[k], &ow.batch[varCol[i]]
@@ -1350,7 +1358,7 @@ func (ow *orderedWorker) emit(g *orderedGroup) {
 
 // flush computes the columns of the queued groups and hands them on.
 func (ow *orderedWorker) flush() {
-	if ow.count == 0 {
+	if ow.count == 0 || ow.w.x.check() != nil {
 		return
 	}
 	q := ow.w.q
@@ -1432,9 +1440,11 @@ func (ow *orderedWorker) merge(kr *colstore.KeyRange, edges *orderedEdges, b *pa
 	for i := len(ow.heap)/2 - 1; i >= 0; i-- {
 		ow.down(i)
 	}
-	for len(ow.heap) > 0 {
-		if err := ow.w.x.budget.Err(); err != nil {
-			return err
+	for groups := 0; len(ow.heap) > 0; groups++ {
+		if groups&1023 == 0 {
+			if err := ow.w.x.check(); err != nil {
+				return err
+			}
 		}
 		c := ow.heap[0]
 		ow.take(c, edges)
@@ -1468,7 +1478,7 @@ func (ow *orderedWorker) merge(kr *colstore.KeyRange, edges *orderedEdges, b *pa
 	}
 	ow.flush()
 
-	return ow.w.x.budget.Err()
+	return ow.w.x.check()
 }
 
 // runOrdered executes an aggregation in key order; it fails with errUnordered
@@ -1537,13 +1547,14 @@ func (x *execution) runOrdered(ctx context.Context, snap *colstore.Snapshot) (*R
 			edges = append(edges, ow.edges[:ow.ranges]...)
 		}
 	}
-	sort.Slice(edges, func(i, j int) bool {
-		if c := bytes.Compare(edges[i].lo, edges[j].lo); c != 0 {
-			return c < 0
+	if err := querysort.Sort(ctx, edges, func(a, b *orderedEdges) int {
+		if c := bytes.Compare(a.lo, b.lo); c != 0 {
+			return c
 		}
-
-		return edges[i].seq < edges[j].seq
-	})
+		return cmp.Compare(a.seq, b.seq)
+	}); err != nil {
+		return nil, err
+	}
 	var carry *orderedGroup
 	var carried *stateHeap
 	// A group is emitted from the heap of the worker that emits it.
@@ -1561,7 +1572,7 @@ func (x *execution) runOrdered(ctx context.Context, snap *colstore.Snapshot) (*R
 		last.emit(carry)
 	}
 	for i := range edges {
-		if err := x.budget.Err(); err != nil {
+		if err := x.check(); err != nil {
 			return nil, err
 		}
 		for _, e := range []*orderedGroup{&edges[i].first, &edges[i].last} {
@@ -1599,7 +1610,7 @@ func (x *execution) runOrdered(ctx context.Context, snap *colstore.Snapshot) (*R
 		last.emit(&orderedGroup{words: append([]int64(nil), plan.init...)})
 	}
 	last.flush()
-	if err := x.budget.Err(); err != nil {
+	if err := x.check(); err != nil {
 		return nil, err
 	}
 

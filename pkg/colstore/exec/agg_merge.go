@@ -165,6 +165,11 @@ func (x *execution) finishAggregate(ws []*worker) ([]*sink, error) {
 	case !staged && total <= serialGroups:
 		for _, w := range ws {
 			for g := 0; g < w.agg.groups; g++ {
+				if g&1023 == 0 {
+					if err := x.check(); err != nil {
+						return nil, err
+					}
+				}
 				var state []int64
 				if stride > 0 {
 					state = w.agg.words[g*stride : (g+1)*stride]
@@ -198,7 +203,7 @@ func (x *execution) finishAggregate(ws []*worker) ([]*sink, error) {
 		if err := forEachChecked(x.ctx, x.budget, len(ws), slots, func(_, i int) error {
 			ws[i].agg.spill()
 
-			return x.budget.Err()
+			return x.check()
 		}); err != nil {
 			return nil, err
 		}
@@ -221,7 +226,7 @@ func (x *execution) finishAggregate(ws []*worker) ([]*sink, error) {
 						if mergeErr != nil {
 							return
 						}
-						mergeErr = gp.merge(plan, chunk, m.arena, &m.lookup, cold, x.budget)
+						mergeErr = gp.merge(plan, chunk, m.arena, &m.lookup, cold, x)
 					})
 					if mergeErr != nil {
 						return mergeErr
@@ -241,7 +246,7 @@ func (x *execution) finishAggregate(ws []*worker) ([]*sink, error) {
 				gp.release()
 			}
 
-			return x.budget.Err()
+			return x.check()
 		})
 		if err != nil {
 			return nil, err
@@ -293,6 +298,21 @@ func (ap *aggPlan) mergeRecord(dst []int64, state []byte) {
 // sink.
 func (m *merger) emit(x *execution, table *vec.ByteTable, words []int64, h *stateHeap, base, n int, floats []bool, distinct [][]int64) error {
 	plan := x.q.agg
+	// Keep decoding, post-projection and sink insertion bounded even for
+	// a partition containing most of the groups.
+	const batch = 4096
+	for n > batch {
+		cut := batch * len(plan.words)
+		if err := m.emit(x, table, words[:cut], h, base, batch, floats, distinct); err != nil {
+			return err
+		}
+		n -= batch
+		base += batch
+		words = words[cut:]
+	}
+	if err := x.check(); err != nil {
+		return err
+	}
 	keyCols := len(plan.keyCols)
 	varKeys := len(plan.keys)
 	m.batch = fit(m.batch, len(plan.names))
@@ -348,9 +368,12 @@ const distinctRecord = vec.PairSize
 // countDistinct adds the values of a chunk of a log of distinct values to
 // set and counts those it did not hold by their groups in users, which it
 // returns with room for every group it met.
-func countDistinct(set *vec.HashSet128, chunk []byte, users []int64, acct *mem.Account, budget *mem.Budget) ([]int64, error) {
+func countDistinct(set *vec.HashSet128, chunk []byte, users []int64, acct *mem.Account, x *execution) ([]int64, error) {
 	const batch = 256 * distinctRecord
 	for at := 0; at < len(chunk); {
+		if err := x.check(); err != nil {
+			return users, err
+		}
 		end := min(at+batch, len(chunk))
 		if set.Large() {
 			for i := at; i < end; i += distinctRecord {
@@ -367,15 +390,13 @@ func countDistinct(set *vec.HashSet128, chunk []byte, users []int64, acct *mem.A
 			}
 			users[group]++
 		}
-		if budget != nil {
+		if x.budget != nil {
 			if r := int64(set.Retained()); r != acct.Held() {
 				if err := acct.SetNow(r); err != nil {
 					return users, err
 				}
 			}
-			if err := budget.Err(); err != nil {
-				return users, err
-			}
+
 		}
 	}
 
@@ -419,7 +440,7 @@ func (x *execution) mergeDistinct(ws []*worker) ([][]int64, error) {
 				if countErr != nil {
 					return
 				}
-				m.users[d], countErr = countDistinct(set, chunk, m.users[d], setAcct, x.budget)
+				m.users[d], countErr = countDistinct(set, chunk, m.users[d], setAcct, x)
 			})
 			if countErr != nil {
 				return countErr
@@ -444,6 +465,11 @@ func (x *execution) mergeDistinct(ws []*worker) ([][]int64, error) {
 				continue
 			}
 			for g, n := range x.mergers[i].users[d] {
+				if g&4095 == 0 {
+					if err := x.check(); err != nil {
+						return nil, err
+					}
+				}
 				out[d][g] += n
 			}
 		}
@@ -452,6 +478,11 @@ func (x *execution) mergeDistinct(ws []*worker) ([][]int64, error) {
 				continue
 			}
 			for g, n := range w.agg.users[d] {
+				if g&4095 == 0 {
+					if err := x.check(); err != nil {
+						return nil, err
+					}
+				}
 				out[d][g] += n
 			}
 		}
