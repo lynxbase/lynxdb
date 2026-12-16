@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"sync"
 	"time"
 )
@@ -42,6 +43,7 @@ func WithBaseURL(url string) Option {
 // job polls. Repeat in order to poll a job with both URL and body layers.
 // Routes without restriction support reject requests from this client.
 func WithRestriction(layer Restriction) Option {
+	layer.Hide = slices.Clone(layer.Hide)
 	return func(c *Client) { c.restrictions = append(c.restrictions, layer) }
 }
 

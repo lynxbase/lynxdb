@@ -21,7 +21,9 @@ func TestE2E_RequestRestriction(t *testing.T) {
 		}
 	}
 	policy := client.Restriction{Filter: "team='payments'", Hide: []string{"card", "team"}}
-	proxy := client.NewClient(client.WithBaseURL(h.BaseURL()), client.WithRestriction(policy))
+	outer := client.Restriction{Filter: policy.Filter, Hide: []string{"card", "team"}}
+	proxy := client.NewClient(client.WithBaseURL(h.BaseURL()), client.WithRestriction(outer))
+	outer.Hide[0] = "k" // An option must not retain caller-owned policy storage.
 	for _, tc := range []struct {
 		src  string
 		want int
@@ -52,7 +54,7 @@ func TestE2E_RequestRestriction(t *testing.T) {
 		}
 		return nil
 	})
-	if err != nil || meta.Total != 1 {
+	if err != nil || meta == nil || meta.Total != 1 {
 		t.Fatalf("%+v %v", meta, err)
 	}
 	wait := 0.0
