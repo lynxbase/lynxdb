@@ -265,6 +265,7 @@ func filterOf(hashes []uint64, cells int, rate float64) []byte {
 }
 
 func TestFilterHasNoFalseNegativesAndFewFalsePositives(t *testing.T) {
+	t.Parallel()
 	largest, probes := 50_000, 200_000
 	if raceDetector {
 		largest, probes = 5000, 20_000

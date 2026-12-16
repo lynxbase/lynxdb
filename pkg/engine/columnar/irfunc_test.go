@@ -529,6 +529,7 @@ func against(_ testing.TB, call *ir.Call, b irfunc.Builder, s shape, rows [][]ex
 }
 
 func TestNativeFunctions(t *testing.T) {
+	t.Parallel()
 	count := 4000
 	if raceDetector {
 		count = 400
