@@ -20,7 +20,7 @@ func TestRespondQueryFailure_TooManyQueriesSetsRetryAfter(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			rec := httptest.NewRecorder()
-			respondQueryFailure(rec, err)
+			respondQueryFailure(rec, err, false)
 
 			if rec.Code != http.StatusTooManyRequests {
 				t.Fatalf("status = %d, want %d", rec.Code, http.StatusTooManyRequests)

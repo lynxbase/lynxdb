@@ -26,16 +26,23 @@ const (
 	ResultTypeJob       QueryResultType = "job"
 )
 
+// Restriction filters each index read before hiding fields.
+type Restriction struct {
+	Filter string   `json:"filter,omitempty"`
+	Hide   []string `json:"hide,omitempty"`
+}
+
 // QueryRequest is the request body for POST /api/v1/query.
 type QueryRequest struct {
-	Q          string   `json:"q"`
-	From       string   `json:"from,omitempty"`
-	To         string   `json:"to,omitempty"`
-	Limit      int      `json:"limit,omitempty"`
-	ExactTotal bool     `json:"exact_total,omitempty"`
-	Offset     int      `json:"offset,omitempty"`
-	Format     string   `json:"format,omitempty"`
-	Wait       *float64 `json:"wait,omitempty"`
+	Restrict   *Restriction `json:"restrict,omitempty"`
+	Q          string       `json:"q"`
+	From       string       `json:"from,omitempty"`
+	To         string       `json:"to,omitempty"`
+	Limit      int          `json:"limit,omitempty"`
+	ExactTotal bool         `json:"exact_total,omitempty"`
+	Offset     int          `json:"offset,omitempty"`
+	Format     string       `json:"format,omitempty"`
+	Wait       *float64     `json:"wait,omitempty"`
 }
 
 // QueryResult is the polymorphic response from Query().

@@ -234,6 +234,9 @@ func (w *worker) anyMayHold(p *pred) (bool, error) {
 	cols := w.b.Columns()
 	for i := range cols {
 		ref := &cols[i]
+		if len(w.q.excluded) > 0 && w.q.excluded.Hides(w.p.Paths()[ref.PathID]) {
+			continue
+		}
 		if (ref.Kind == vec.KindString || ref.Kind == vec.KindVariant) && ref.Count != 0 && !w.b.NoWords(ref.PathID) && may.Get(i) {
 			return true, nil
 		}
@@ -605,6 +608,9 @@ func (w *worker) evalAny(p *pred, depth int) (verdict, error) {
 	cands := w.anyRefs[:0]
 	for i := range cols {
 		ref := &cols[i]
+		if len(w.q.excluded) > 0 && w.q.excluded.Hides(w.p.Paths()[ref.PathID]) {
+			continue
+		}
 		// A variant holds strings too: the elements of an array, the
 		// members of an object.
 		inside := ref.Kind == vec.KindVariant
@@ -770,6 +776,9 @@ func (w *worker) anyNumber(n int64, cols []part.ColumnRef, m []uint8) (bool, err
 	whole := float64(n)
 	for i := range cols {
 		ref := &cols[i]
+		if len(w.q.excluded) > 0 && w.q.excluded.Hides(w.p.Paths()[ref.PathID]) {
+			continue
+		}
 		if ref.Count == 0 || w.b.NoWords(ref.PathID) {
 			continue
 		}

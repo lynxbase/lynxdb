@@ -34,7 +34,7 @@ func (s *Server) handleQueryExplain(w http.ResponseWriter, r *http.Request) {
 	from, to := r.URL.Query().Get("from"), r.URL.Query().Get("to")
 
 	start := time.Now()
-	c, err := query.Compile(q)
+	c, err := requestPolicy(r).Compile(q)
 	compileTook := time.Since(start)
 	if err != nil {
 		pe, ok := ppl.AsError(err)
@@ -66,7 +66,7 @@ func (s *Server) handleQueryExplain(w http.ResponseWriter, r *http.Request) {
 		runStart := time.Now()
 		res, err := s.db.Query(r.Context(), c, opts)
 		if err != nil {
-			respondQueryFailure(w, err)
+			respondQueryFailure(w, err, requestPolicy(r).Active())
 			return
 		}
 		resp["execution"] = map[string]interface{}{
@@ -124,8 +124,10 @@ func (s *Server) explainParsed(c *query.Compiled, opts database.QueryOptions, co
 	}
 	if hints.SourceScopeType != "" {
 		scope := map[string]interface{}{
-			"type":                    hints.SourceScopeType,
-			"total_sources_available": len(s.db.Names()),
+			"type": hints.SourceScopeType,
+		}
+		if c.PolicyID == [32]byte{} {
+			scope["total_sources_available"] = len(s.db.Names())
 		}
 		if len(hints.SourceScopeSources) > 0 {
 			scope["sources"] = hints.SourceScopeSources

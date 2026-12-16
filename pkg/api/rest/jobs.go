@@ -9,7 +9,6 @@ import (
 
 	"github.com/lynxbase/lynxdb/pkg/auth"
 	"github.com/lynxbase/lynxdb/pkg/database"
-	"github.com/lynxbase/lynxdb/pkg/query"
 )
 
 func normalizeJobStatusFilter(raw string) (database.JobState, error) {
@@ -29,16 +28,6 @@ func normalizeJobStatusFilter(raw string) (database.JobState, error) {
 	}
 }
 
-// jobResultType returns the shape of the rows of a job's query.
-func jobResultType(job *database.Job) ResultType {
-	c, err := query.Compile(job.Query)
-	if err != nil {
-		return ResultTypeEvents
-	}
-
-	return DetectResultType(c.Plan)
-}
-
 func (s *Server) jobResultLimit() int {
 	if limit := s.currentQueryConfig().DefaultResultLimit; limit > 0 {
 		return limit
@@ -47,10 +36,10 @@ func (s *Server) jobResultLimit() int {
 	return defaultResultLimit
 }
 
-func jobError(err error) map[string]interface{} {
+func jobError(err error, restricted bool) map[string]interface{} {
 	code, _ := queryErrorCode(err)
 
-	return map[string]interface{}{"code": string(code), "message": err.Error()}
+	return map[string]interface{}{"code": string(code), "message": queryErrorMessage(code, err, restricted)}
 }
 
 // handleGetJob returns the state of a job and, once it is done, its result.
@@ -65,7 +54,7 @@ func (s *Server) handleGetJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	job, ok := s.db.Job(jobID)
-	if !ok {
+	if !ok || job.PolicyID != requestPolicy(r).ID() {
 		respondError(w, ErrCodeNotFound, http.StatusNotFound, "job not found")
 
 		return
@@ -84,13 +73,13 @@ func (s *Server) handleGetJob(w http.ResponseWriter, r *http.Request) {
 		data["progress"] = jobProgress(st)
 		respondData(w, http.StatusOK, data, WithQueryID(st.ID))
 	case database.JobFailed, database.JobCanceled:
-		data["error"] = jobError(st.Err)
+		data["error"] = jobError(st.Err, job.PolicyID != [32]byte{})
 		respondData(w, http.StatusOK, data, WithQueryID(st.ID), WithTook(st.Elapsed))
 	default:
 		data["completed_at"] = st.Started.Add(st.Elapsed).UTC()
 		meta := []MetaOpt{WithTook(st.Elapsed), WithQueryID(st.ID), WithRowCount(st.Rows, st.RowsPartial)}
 		if res, _ := job.Result(); res != nil {
-			data["results"] = json.RawMessage(appendResultData(nil, res, jobResultType(job), s.jobResultLimit(), 0))
+			data["results"] = json.RawMessage(appendResultData(nil, res, DetectResultType(job.Plan), s.jobResultLimit(), 0))
 			meta = append(meta, WithWarnings(res.Warnings))
 		}
 		respondData(w, http.StatusOK, data, meta...)
@@ -107,7 +96,7 @@ func (s *Server) handleCancelJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	job, ok := s.db.Job(jobID)
-	if !ok {
+	if !ok || job.PolicyID != requestPolicy(r).ID() {
 		respondError(w, ErrCodeNotFound, http.StatusNotFound, "job not found")
 
 		return
@@ -143,7 +132,11 @@ func (s *Server) handleListJobs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	entries := []map[string]interface{}{}
+	policy := requestPolicy(r)
 	for _, job := range s.db.Jobs() {
+		if job.PolicyID != policy.ID() {
+			continue
+		}
 		st := job.Status()
 		if state != "" && st.State != state {
 			continue

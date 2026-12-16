@@ -231,6 +231,7 @@ func answeredValueSet(r *run, sq *ir.Subquery, outer ir.Node) (ir.Expr, []string
 	}
 
 	vs, err := exec.CollectValueSet(r.ctx, innerSnap, innerExecPlan, exec.ValueSetOptions{
+		ScanText:  r.opts.scanText,
 		Workers:   r.opts.Workers,
 		Budget:    r.budget,
 		MaxKeys:   maxKeys,
@@ -246,6 +247,7 @@ func answeredValueSet(r *run, sq *ir.Subquery, outer ir.Node) (ir.Expr, []string
 		vs, err = r.partitionedSemiJoin(innerSnap, innerExecPlan, dropNulls, outerScan, outerKeyPlan, threshold)
 		if errors.Is(err, exec.ErrUnsupported) {
 			vs, err = exec.CollectValueSet(r.ctx, innerSnap, innerExecPlan, exec.ValueSetOptions{
+				ScanText:  r.opts.scanText,
 				Workers:   r.opts.Workers,
 				Budget:    r.budget,
 				DropNulls: dropNulls,
@@ -368,7 +370,7 @@ func linearScanOf(n ir.Node) (*ir.Scan, bool) {
 		switch x := cur.(type) {
 		case *ir.Scan:
 			return x, true
-		case *ir.Filter, *ir.Compute, *ir.Project, *ir.RenameColumns, *ir.Extract, *ir.FillNull:
+		case *ir.Filter, *ir.Compute, *ir.Project, *ir.RenameColumns, *ir.Extract, *ir.FillNull, *ir.Hide:
 			ins := cur.Inputs()
 			if len(ins) != 1 {
 				return nil, false
@@ -522,6 +524,7 @@ func (r *run) partitionedSemiJoin(innerSnap *colstore.Snapshot, innerExecPlan ex
 
 	// Step 1: check if the outer side's filtered keys fit below threshold.
 	outerSet, err := exec.CollectValueSet(r.ctx, outerSnap, outerExecPlan, exec.ValueSetOptions{
+		ScanText:  r.opts.scanText,
 		Workers:   r.opts.Workers,
 		Budget:    r.budget,
 		MaxKeys:   threshold,
@@ -532,6 +535,7 @@ func (r *run) partitionedSemiJoin(innerSnap *colstore.Snapshot, innerExecPlan ex
 		defer outerSet.Release()
 
 		return exec.CollectValueSet(r.ctx, innerSnap, innerExecPlan, exec.ValueSetOptions{
+			ScanText:  r.opts.scanText,
 			Workers:   r.opts.Workers,
 			Budget:    r.budget,
 			DropNulls: dropNulls,
@@ -559,6 +563,7 @@ func (r *run) partitionedSemiJoin(innerSnap *colstore.Snapshot, innerExecPlan ex
 				capKeys = 0
 			}
 			partInner, err := exec.CollectValueSet(r.ctx, innerSnap, innerExecPlan, exec.ValueSetOptions{
+				ScanText:   r.opts.scanText,
 				Workers:    r.opts.Workers,
 				Budget:     r.budget,
 				MaxKeys:    capKeys,
@@ -579,9 +584,10 @@ func (r *run) partitionedSemiJoin(innerSnap *colstore.Snapshot, innerExecPlan ex
 			}
 			dst.CopyMetadataFrom(partInner)
 			err = exec.IntersectValueSet(r.ctx, outerSnap, outerExecPlan, exec.ValueSetOptions{
-				Workers: r.opts.Workers,
-				Budget:  r.budget,
-				Op:      "subquery",
+				ScanText: r.opts.scanText,
+				Workers:  r.opts.Workers,
+				Budget:   r.budget,
+				Op:       "subquery",
 			}, partInner, dst, start, end)
 			partInner.Release()
 			if err != nil {

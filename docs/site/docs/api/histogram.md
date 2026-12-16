@@ -9,13 +9,14 @@ description: GET /histogram returns event counts per time bucket.
 
 ## GET /histogram
 
-Returns the number of events per time bucket over a time range, the shape a time picker or an event-volume chart needs. It counts every event of the range; it takes no query. Any valid key can call it when authentication is on.
+Returns the number of events per time bucket over a time range, the shape a time picker or an event-volume chart needs. It counts the visible events in the range. Any valid key can call it when authentication is on.
 
 | Parameter | Default | Description |
 |---|---|---|
 | `from` | `-1h` | Start of the range, inclusive: relative (`-30m`) or absolute (`2026-11-17T08:00:00Z`) |
 | `to` | `now` | End of the range, exclusive |
 | `buckets` | `60` | Number of buckets asked for, at most 1000; zero or less means 60 |
+| `restrict` | none | [Row and field restrictions](./query.md#row-and-field-restrictions) apply before counting |
 | `index` | all indexes | Count only this index |
 
 The interval is the range divided by `buckets`, snapped to the nearest of 1s, 5s, 30s, 1m, 5m, 15m, 1h, 6h and 1d; an interval above a day becomes a whole number of days. It is reported as a Go duration (`15m0s`). Buckets start at multiples of the interval since the Unix epoch: the first is the one that holds `from`, the last is the last one that starts before `to`, and buckets without events count zero. Snapping can make the interval shorter than asked, so a response can hold more buckets than `buckets`.

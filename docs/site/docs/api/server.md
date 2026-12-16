@@ -7,6 +7,8 @@ description: Health checks, Prometheus metrics, status and stats snapshots, runt
 
 # Server API
 
+Server statistics and index metadata describe the whole store. These routes reject the [`restrict` parameter](./query.md#row-and-field-restrictions) with `400 VALIDATION_ERROR`.
+
 ## GET /health
 
 The health check lives at `/health`, outside `/api/v1`. It never requires authentication and is not rate limited.

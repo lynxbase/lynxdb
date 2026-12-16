@@ -1,5 +1,7 @@
 package exec
 
+import "github.com/lynxbase/lynxdb/pkg/ir"
+
 // Node is an operator of a logical plan: *Scan, *Aggregate, *Filter, *Project
 // or *Sort. A plan is a chain that starts at a Scan, optionally aggregates and
 // filters the groups, then optionally projects and sorts; a chain without an
@@ -8,6 +10,9 @@ type Node interface{ node() }
 
 // Scan reads the rows for which Filter is true, every row when it is nil.
 type Scan struct {
+	// Hidden excludes storage paths from implicit reads (MatchAny and Rest).
+	// The IR translator resolves explicit references at their layer.
+	Hidden ir.HiddenFields
 	Filter *Expr
 }
 

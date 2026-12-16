@@ -71,6 +71,8 @@ paths:
   # QUERY
 
   /api/v1/query:
+    parameters:
+      - $ref: '#/components/parameters/Restrict'
     post:
       operationId: queryPost
       tags: [Query]
@@ -247,6 +249,8 @@ paths:
           $ref: '#/components/responses/ExecutionError'
 
   /api/v1/query/stream:
+    parameters:
+      - $ref: '#/components/parameters/Restrict'
     post:
       operationId: queryStream
       tags: [Query]
@@ -256,7 +260,7 @@ paths:
         `{"__meta": {"total", "took_ms"}}`. A query that fails, at compile time or while running,
         answers with the normal error envelope and status. Needs `query` scope.
 
-        Accepts `q`/`query`, `from`/`earliest` and `to`/`latest`.
+        Accepts `q`/`query`, `from`/`earliest`, `to`/`latest` and `restrict`.
         `limit`, `offset`, `wait`, and `format` are rejected with `400 VALIDATION_ERROR`.
         No row cap applies; use `head` in the query.
         Closing the connection while the query runs cancels it.
@@ -290,6 +294,8 @@ paths:
           $ref: '#/components/responses/ExecutionError'
 
   /api/v1/query/explain:
+    parameters:
+      - $ref: '#/components/parameters/Restrict'
     get:
       operationId: queryExplain
       tags: [Query]
@@ -355,6 +361,8 @@ paths:
           description: The catalog has not changed
 
   /api/v1/query/jobs:
+    parameters:
+      - $ref: '#/components/parameters/Restrict'
     get:
       operationId: listJobs
       tags: [Query]
@@ -379,6 +387,7 @@ paths:
 
   /api/v1/query/jobs/{id}:
     parameters:
+      - $ref: '#/components/parameters/Restrict'
       - $ref: '#/components/parameters/JobID'
     get:
       operationId: getJob
@@ -417,6 +426,8 @@ paths:
   # SCHEMA
 
   /api/v1/histogram:
+    parameters:
+      - $ref: '#/components/parameters/Restrict'
     get:
       operationId: histogram
       tags: [Schema]
@@ -458,6 +469,8 @@ paths:
           $ref: '#/components/responses/ValidationError'
 
   /api/v1/fields:
+    parameters:
+      - $ref: '#/components/parameters/Restrict'
     get:
       operationId: listFields
       tags: [Schema]
@@ -486,6 +499,8 @@ paths:
                 $ref: '#/components/schemas/FieldsResponse'
 
   /api/v1/fields/{name}/values:
+    parameters:
+      - $ref: '#/components/parameters/Restrict'
     get:
       operationId: fieldValues
       tags: [Schema]
@@ -1443,6 +1458,16 @@ components:
       description: '`Splunk <token>`, with an API key of `ingest` scope'
 
   parameters:
+    Restrict:
+      in: query
+      name: restrict
+      description: |
+        URL-encoded JSON applied before the body restriction. Job routes require the original
+        layers in order, repeating this parameter for a second layer. Other routes accept one.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Restriction'
     From:
       name: from
       in: query
@@ -1837,9 +1862,38 @@ components:
             hashed_for:
               type: string
               description: What kept a plan laid out for sort key order from running in it
+    Restriction:
+      type: object
+      additionalProperties: false
+      description: |
+        Each index read filters before hiding. A missing comparison operand gives unknown.
+        Invalid restrictions and unknown fields return `400 VALIDATION_ERROR`.
+      anyOf:
+        - required: [filter]
+        - required: [hide]
+          properties:
+            hide:
+              minItems: 1
+      properties:
+        filter:
+          type: string
+          minLength: 1
+          description: Boolean PPL where condition without subqueries
+        hide:
+          type: array
+          description: Exact names include descendants. A trailing star matches a prefix. _time must remain visible.
+          items:
+            type: string
+            minLength: 1
+      example:
+        filter: 'team="payments"'
+        hide: [team, card, 'user.*']
     QueryRequest:
       type: object
+      additionalProperties: false
       properties:
+        restrict:
+          $ref: '#/components/schemas/Restriction'
         q:
           type: string
           description: The PPL query; required unless `query` is set
@@ -1876,7 +1930,10 @@ components:
     QueryStreamRequest:
       type: object
       description: '`limit`, `offset`, `wait`, and `format` are rejected with `400 VALIDATION_ERROR`.'
+      additionalProperties: false
       properties:
+        restrict:
+          $ref: '#/components/schemas/Restriction'
         q:
           type: string
         query:

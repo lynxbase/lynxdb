@@ -207,3 +207,33 @@ func (c *compiler) unsupportedCommand(cmd ast.Command) *Error {
 	}
 	return errAt(ErrUnsupportedCommand, cmd, "the %s command is not supported: %s", cmd.Name(), reason)
 }
+
+// CompileCondition compiles a boolean where condition on one stored event.
+// A restriction cannot read another source, even in a scalar expression.
+func CompileCondition(src string) (ir.Expr, error) {
+	e, err := parser.ParseCondition(src)
+	if err != nil {
+		return nil, err
+	}
+	c := &compiler{st: &pipe{node: &ir.Scan{Out: EventSchema()}}}
+	cond, err := c.ectx(c.st.schema()).expr(e)
+	if err != nil {
+		return nil, err
+	}
+	if cond.Type().Kind != ir.KindBool {
+		return nil, semanticErr(e, "expected a boolean condition")
+	}
+	ir.WalkExpr(cond, func(x ir.Expr) bool {
+		if _, ok := x.(*ir.Subquery); ok {
+			err = semanticErr(e, "subqueries are not allowed in a restriction")
+		}
+		return err == nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if err = ir.Validate(&ir.Plan{Root: &ir.Filter{Input: c.st.node, Cond: cond}}); err != nil {
+		return nil, err
+	}
+	return cond, nil
+}

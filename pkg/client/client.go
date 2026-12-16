@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"sync"
 	"time"
 )
@@ -21,12 +22,13 @@ const (
 
 // Client is a typed HTTP client for the LynxDB API.
 type Client struct {
-	baseURL    string
-	httpClient *http.Client
-	authToken  string
-	userAgent  string
-	bufPool    sync.Pool
-	useNumber  bool
+	restrictions []Restriction
+	baseURL      string
+	httpClient   *http.Client
+	authToken    string
+	userAgent    string
+	bufPool      sync.Pool
+	useNumber    bool
 }
 
 // Option configures a Client.
@@ -35,6 +37,14 @@ type Option func(*Client)
 // WithBaseURL sets the base URL (e.g. "http://localhost:3100").
 func WithBaseURL(url string) Option {
 	return func(c *Client) { c.baseURL = url }
+}
+
+// WithRestriction adds a URL restriction to every request, including
+// job polls. Repeat in order to poll a job with both URL and body layers.
+// Routes without restriction support reject requests from this client.
+func WithRestriction(layer Restriction) Option {
+	layer.Hide = slices.Clone(layer.Hide)
+	return func(c *Client) { c.restrictions = append(c.restrictions, layer) }
 }
 
 // WithAuthToken sets the Bearer token for authentication.
@@ -139,6 +149,17 @@ func (c *Client) newRequest(ctx context.Context, method, url string, body io.Rea
 		return nil, err
 	}
 
+	if len(c.restrictions) > 0 {
+		params := req.URL.Query()
+		for _, layer := range c.restrictions {
+			raw, err := json.Marshal(layer)
+			if err != nil {
+				return nil, err
+			}
+			params.Add("restrict", string(raw))
+		}
+		req.URL.RawQuery = params.Encode()
+	}
 	req.Header.Set("User-Agent", c.userAgent)
 	if c.authToken != "" {
 		req.Header.Set("Authorization", "Bearer "+c.authToken)
