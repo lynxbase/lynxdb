@@ -155,7 +155,7 @@ func startServerWithDataDir(t *testing.T, dataDir string, extraArgs ...string) *
 		}
 	})
 
-	waitForHealth(t, srv.BaseURL, 60*time.Second)
+	waitForReady(t, srv.BaseURL, 60*time.Second)
 	return srv
 }
 
@@ -185,7 +185,7 @@ func (f *queryFixture) get(t *testing.T) *Server {
 			t.Fatal(err)
 		}
 		f.server = launchServer(t, dir)
-		waitForHealth(t, f.server.BaseURL, 60*time.Second)
+		waitForReady(t, f.server.BaseURL, 60*time.Second)
 		for index, file := range f.files {
 			if index == "main" {
 				ingestFile(t, f.server, testdataLog(file))
@@ -358,9 +358,9 @@ func getFreePort(t *testing.T) int {
 	}
 }
 
-// waitForHealth polls the server's /health endpoint until it responds HTTP 200
+// waitForReady polls the server's /ready endpoint until it responds HTTP 200
 // or the timeout expires. Uses exponential backoff (10ms → 500ms cap).
-func waitForHealth(t *testing.T, baseURL string, timeout time.Duration) {
+func waitForReady(t *testing.T, baseURL string, timeout time.Duration) {
 	t.Helper()
 
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
@@ -370,9 +370,9 @@ func waitForHealth(t *testing.T, baseURL string, timeout time.Duration) {
 	maxBackoff := 500 * time.Millisecond
 
 	for {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/health", http.NoBody)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/ready", http.NoBody)
 		if err != nil {
-			t.Fatalf("create health request: %v", err)
+			t.Fatalf("create readiness request: %v", err)
 		}
 
 		resp, err := http.DefaultClient.Do(req)
@@ -384,7 +384,7 @@ func waitForHealth(t *testing.T, baseURL string, timeout time.Duration) {
 		}
 
 		if ctx.Err() != nil {
-			t.Fatalf("server at %s did not become healthy within %s", baseURL, timeout)
+			t.Fatalf("server at %s did not become ready within %s", baseURL, timeout)
 		}
 
 		timer := time.NewTimer(backoff)
@@ -392,7 +392,7 @@ func waitForHealth(t *testing.T, baseURL string, timeout time.Duration) {
 		case <-timer.C:
 		case <-ctx.Done():
 			timer.Stop()
-			t.Fatalf("server at %s did not become healthy within %s", baseURL, timeout)
+			t.Fatalf("server at %s did not become ready within %s", baseURL, timeout)
 		}
 
 		backoff *= 2

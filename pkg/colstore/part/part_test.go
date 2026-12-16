@@ -741,6 +741,15 @@ func TestDecodeValuesHoldsTheValuesOfMarkedRowsInOrder(t *testing.T) {
 	}
 }
 
+// Tests that call appendValues directly bypass appendFlat, which sets
+// valuesPaged for each column on the pooled buffers.
+func newUnpagedWriter(opts Options) *Writer {
+	w := NewWriter(&bytes.Buffer{}, opts)
+	w.valuesPaged = false
+
+	return w
+}
+
 func TestWriterEncodesFlatValuesAtTheLevelThatWonTheLastTrial(t *testing.T) {
 	t.Parallel()
 	r := rand.New(rand.NewSource(41))
@@ -761,7 +770,7 @@ func TestWriterEncodesFlatValuesAtTheLevelThatWonTheLastTrial(t *testing.T) {
 
 		return len(bc.appendBlob(nil, data, &scratch))
 	}
-	w := NewWriter(&bytes.Buffer{}, Options{})
+	w := newUnpagedWriter(Options{})
 	var decoded []byte
 	for slot, data := range [][]byte{hashes, text} {
 		want := min(size(LevelFast, data), size(LevelFastest, data))
@@ -783,7 +792,7 @@ func TestWriterEncodesFlatValuesAtTheLevelThatWonTheLastTrial(t *testing.T) {
 
 	// Another level is the caller's choice, and small values are not worth
 	// a trial.
-	compact := NewWriter(&bytes.Buffer{}, Options{Level: LevelCompact})
+	compact := newUnpagedWriter(Options{Level: LevelCompact})
 	// The block buffer comes from a pool and may hold a block already.
 	start := len(compact.block)
 	compact.appendValues(0, text, 4000)
@@ -827,8 +836,8 @@ func TestWriterTakesTheFasterCodecForLongValuesWithinTheSlack(t *testing.T) {
 
 		return head & 3, len(w.block) - start
 	}
-	plain := NewWriter(&bytes.Buffer{}, Options{})
-	loose := NewWriter(&bytes.Buffer{}, Options{ValueSlack: 50})
+	plain := newUnpagedWriter(Options{})
+	loose := newUnpagedWriter(Options{ValueSlack: 50})
 	for round := 0; round < trialEvery+2; round++ {
 		_, zstdSize := section(plain, 0, prose, 3000)
 		kind, size := section(loose, 0, prose, 3000)

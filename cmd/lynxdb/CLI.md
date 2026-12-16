@@ -272,13 +272,21 @@ lynxdb server --syslog :514 --otlp-grpc-listen :4317
 
 ---
 
+## health
+
+```
+lynxdb health [--ready] [--timeout 5s] [--quiet]
+```
+
+Checks `GET /health` or, with `--ready`, `GET /ready` without an API key. Prints the status and reasons unless `--quiet` is set. Exits 0 for healthy or ready, 3 if unreachable, 5 on timeout and 1 for any other response.
+
 ## status
 
 ```
 lynxdb status
 ```
 
-Alias `st`. Version, uptime, health, storage, event count, parts, indexes with their share of events, and the times of the oldest and newest events. `--format json`, `ndjson`, or stdout that is not a terminal prints one JSON object with `uptime_seconds`, `storage_bytes`, `total_events`, `index_count`, `part_count`, `oldest_event`, `newest_event`, `health` and `indexes`. Exits 3 when the server cannot be reached and 1, after printing, when its health is not `healthy`.
+Alias `st`. Version, uptime, health, storage, event count, parts, indexes with their share of events, and the times of the oldest and newest events. `--format json`, `ndjson`, or stdout that is not a terminal prints one JSON object with `uptime_seconds`, `storage_bytes`, `total_events`, `index_count`, `part_count`, `oldest_event`, `newest_event`, `health`, `reasons` and `indexes`. Exits 3 when the server cannot be reached and 1, after printing, when its health is not `healthy`.
 
 ## indexes
 

@@ -55,21 +55,20 @@ func runStatus(_ *cobra.Command, _ []string) error {
 		return err
 	}
 
-	healthStatus := "unknown"
 	h, healthErr := c.Health(ctx)
-	if healthErr == nil {
-		healthStatus = h.Status
+	if healthErr != nil {
+		h = &client.HealthResult{Status: "unknown"}
 	}
 
 	stopAnimation()
-	if err := printStatus(stats, healthStatus); err != nil {
+	if err := printStatus(stats, h); err != nil {
 		return err
 	}
 	if healthErr != nil {
 		return fmt.Errorf("health check: %w", healthErr)
 	}
-	if healthStatus != "healthy" {
-		return fmt.Errorf("server is %s", healthStatus)
+	if h.Status != "healthy" {
+		return fmt.Errorf("server is %s", h.Status)
 	}
 
 	return nil
@@ -85,11 +84,12 @@ type statusJSON struct {
 	OldestEvent   string             `json:"oldest_event"`
 	NewestEvent   string             `json:"newest_event"`
 	Health        string             `json:"health"`
+	Reasons       []string           `json:"reasons"`
 	Indexes       []client.IndexInfo `json:"indexes"`
 }
 
 // printStatus prints the statistics and health of the server.
-func printStatus(stats *client.StatsResult, healthStatus string) error {
+func printStatus(stats *client.StatsResult, h *client.HealthResult) error {
 	if jsonOutput() {
 		indexes := stats.Indexes
 		if indexes == nil {
@@ -103,7 +103,8 @@ func printStatus(stats *client.StatsResult, healthStatus string) error {
 			PartCount:     stats.PartCount,
 			OldestEvent:   stats.OldestEvent,
 			NewestEvent:   stats.NewestEvent,
-			Health:        healthStatus,
+			Health:        h.Status,
+			Reasons:       h.Reasons,
 			Indexes:       indexes,
 		})
 	}
@@ -117,7 +118,8 @@ func printStatus(stats *client.StatsResult, healthStatus string) error {
 			{"part_count", stats.PartCount},
 			{"oldest_event", stats.OldestEvent},
 			{"newest_event", stats.NewestEvent},
-			{"health", healthStatus},
+			{"health", h.Status},
+			{"reasons", strings.Join(h.Reasons, ", ")},
 		}
 		return renderKeyValues(os.Stdout, rows, ui.Stdout)
 	}
@@ -129,7 +131,7 @@ func printStatus(stats *client.StatsResult, healthStatus string) error {
 	fmt.Printf("\n  %s — uptime %s — %s\n\n",
 		t.Bold.Render(fmt.Sprintf("LynxDB %s", buildinfo.Version)),
 		uptimeStr,
-		colorizeHealthStatus(t, healthStatus))
+		healthLine(t, h.Status, h.Reasons))
 
 	metrics := []ui.Metric{
 		{Label: "Storage", Value: formatBytes(stats.StorageBytes)},
@@ -259,14 +261,23 @@ func startStatusLynxAnimation() func() {
 	}
 }
 
+func healthLine(t *ui.Theme, status string, reasons []string) string {
+	line := colorizeHealthStatus(t, status)
+	if len(reasons) > 0 {
+		line += " (" + strings.Join(reasons, ", ") + ")"
+	}
+
+	return line
+}
+
 // colorizeHealthStatus applies color to the health status string.
 func colorizeHealthStatus(t *ui.Theme, status string) string {
 	switch status {
-	case "healthy":
+	case "healthy", "ready":
 		return t.Success.Render(status)
 	case "degraded":
 		return t.Warning.Render(status)
-	case "unhealthy":
+	case "unhealthy", "not ready":
 		return t.Error.Render(status)
 	default:
 		return t.Dim.Render(status)

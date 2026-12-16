@@ -9,6 +9,8 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore"
@@ -25,6 +27,9 @@ type Config struct {
 	// partition span and the dictionaries of its parts are the settings of
 	// an index created without its own.
 	Store colstore.StoreOptions
+	// OnDamagedIndex sets aside indexes with a damaged manifest at open
+	// and reports each one. With nil, Open returns the first error.
+	OnDamagedIndex func(name string, err error)
 }
 
 // ErrClosed reports the use of a database after Close.
@@ -37,21 +42,23 @@ var ErrIndexName = errors.New("columnar: index names hold letters, digits, dots,
 // their own under one directory. An index comes into being with its first
 // events or with Create; its directory holds its settings.
 type DB struct {
-	cfg       Config
-	temporary bool
+	cfg          Config
+	temporary    bool
+	createFailed atomic.Bool
 
-	mu       sync.RWMutex
-	stores   map[string]*colstore.Store
-	settings map[string]Settings
-	creating map[string]chan struct{}
-	closed   bool
+	mu          sync.RWMutex
+	stores      map[string]*colstore.Store
+	settings    map[string]Settings
+	creating    map[string]chan struct{}
+	closed      bool
+	unavailable map[string]error // immutable after Open
 }
 
 // Open opens the database in cfg.Dir with the indexes it holds.
 func Open(cfg Config) (*DB, error) {
 	db := &DB{
 		cfg: cfg, stores: map[string]*colstore.Store{}, settings: map[string]Settings{},
-		creating: map[string]chan struct{}{},
+		creating: map[string]chan struct{}{}, unavailable: map[string]error{},
 	}
 	if cfg.Dir == "" {
 		dir, err := os.MkdirTemp("", "lynxdb-")
@@ -89,6 +96,11 @@ func Open(cfg Config) (*DB, error) {
 			continue
 		}
 		s, settings, err := db.open(name)
+		if cfg.OnDamagedIndex != nil && errors.Is(err, colstore.ErrManifest) {
+			db.unavailable[name] = fmt.Errorf("columnar: index %s is unavailable", name)
+			cfg.OnDamagedIndex(name, err)
+			continue
+		}
 		if err != nil {
 			return nil, errors.Join(err, db.Close())
 		}
@@ -97,6 +109,9 @@ func Open(cfg Config) (*DB, error) {
 
 	return db, nil
 }
+
+// HasUnavailableIndexes reports whether Open set any indexes aside.
+func (db *DB) HasUnavailableIndexes() bool { return len(db.unavailable) != 0 }
 
 func validIndex(name string) bool {
 	if name == "" || len(name) > 255 || name[0] == '.' {
@@ -133,11 +148,16 @@ func (db *DB) open(index string) (*colstore.Store, Settings, error) {
 func (db *DB) create(index string, settings Settings, load func(string) (bool, error)) (*colstore.Store, Settings, error) {
 	root, err := os.OpenRoot(db.cfg.Dir)
 	if err != nil {
+		db.createFailed.Store(true)
 		return nil, Settings{}, fmt.Errorf("columnar: index %s: %w", index, err)
 	}
 	defer root.Close()
 	created, err := makeIndexDir(root, index, settings, load)
 	if err != nil {
+		// A rejected load or an invalid name says nothing about the volume.
+		if errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EIO) || errors.Is(err, syscall.EROFS) || errors.Is(err, os.ErrPermission) {
+			db.createFailed.Store(true)
+		}
 		err = fmt.Errorf("columnar: index %s: %w", index, err)
 	}
 	if !created {
@@ -146,6 +166,7 @@ func (db *DB) create(index string, settings Settings, load func(string) (bool, e
 	var s *colstore.Store
 	if err == nil {
 		s, settings, err = db.open(index)
+		db.createFailed.Store(err != nil)
 	}
 	if err != nil && load == nil {
 		// Only an empty directory can be discarded after the rename.
@@ -160,6 +181,9 @@ func (db *DB) create(index string, settings Settings, load func(string) (bool, e
 func (db *DB) lockCreate(ctx context.Context, index string) error {
 	if !validIndex(index) {
 		return fmt.Errorf("%w: %q", ErrIndexName, index)
+	}
+	if err := db.unavailable[index]; err != nil {
+		return err
 	}
 	for {
 		db.mu.Lock()
@@ -248,7 +272,7 @@ func (db *DB) store(index string) (*colstore.Store, error) {
 		return nil, ErrClosed
 	}
 
-	return db.stores[index], nil
+	return db.stores[index], db.unavailable[index]
 }
 
 // AppendRows adds the events of lines, one per line, creating an index
@@ -315,6 +339,18 @@ func (db *DB) Load(ctx context.Context, index string, since int64, cores int, fi
 
 // Dir returns the directory that holds the indexes.
 func (db *DB) Dir() string { return db.cfg.Dir }
+
+// WriteHealth reports outstanding write failures and merge backlogs
+// across all open indexes without taking snapshots or flushing rows.
+func (db *DB) WriteHealth() (failed, behind bool) {
+	failed = db.createFailed.Load()
+	for _, s := range db.all() {
+		failed = failed || s.WriteFailed()
+		behind = behind || s.MergesBehind()
+	}
+
+	return failed, behind
+}
 
 // Sync makes the events appended so far durable.
 func (db *DB) Sync() error {
@@ -408,7 +444,14 @@ func (t queryTables) release() {
 }
 
 func (db *DB) querySources(ctx context.Context, plan *ir.Plan, defaultSource string) (queryTables, error) {
-	tables := queryTables{parts: make(map[string]*colstore.Snapshot), names: sync.OnceValue(db.Names)}
+	tables := queryTables{parts: make(map[string]*colstore.Snapshot), names: sync.OnceValue(func() []string {
+		// A wildcard must not silently return incomplete results.
+		names := db.Names()
+		for name := range db.unavailable {
+			names = append(names, name)
+		}
+		return names
+	})}
 	var pinErr error
 	pin := func(sources []ir.Source) {
 		names, _ := sourceNames(sources, defaultSource, tables.Names)
@@ -420,7 +463,11 @@ func (db *DB) querySources(ctx context.Context, plan *ir.Plan, defaultSource str
 				continue
 			}
 			s, err := db.store(name)
-			if err != nil || s == nil {
+			if err != nil {
+				pinErr = err
+				return
+			}
+			if s == nil {
 				tables.parts[name] = nil
 				continue
 			}

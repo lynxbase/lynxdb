@@ -9,6 +9,24 @@ description: Inspect a LynxDB server - status and health, indexes, query jobs, t
 
 These commands use the server named by `--server`. With `--format json` or `ndjson`, and when stdout is not a terminal, `status` and a single field or job print one JSON object, and the lists (`indexes`, `partitions list`, `fields`, `jobs`, `auth list`, `config list-profiles`) print one JSON object per item, keyed by lowercase snake_case names. `table` and `markdown` print tables, and `csv` and `tsv` rows under the table headers.
 
+## health
+
+```bash
+lynxdb health
+lynxdb health --ready --quiet --timeout 3s
+```
+
+Check [`GET /health`](../api/server.md#get-health) without sending an API key. The command uses the usual [connection settings](./overview.md), including `--server`, profiles and TLS. It prints the status and reasons, or one JSON object with `--format json`, `ndjson` or redirected stdout. `--quiet` suppresses all output.
+
+With `--ready`, the command checks [`GET /ready`](../api/server.md#get-ready) and prints `ready` or `not ready` with any reasons. JSON output contains `ready` and `reasons`.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | The server reports `healthy`, or `ready: true` with `--ready`. |
+| 1 | The check failed or the response was invalid. |
+| 3 | The CLI cannot connect to the server. |
+| 5 | The server did not respond within `--timeout` (default `5s`). |
+
 ## status
 
 ```
@@ -19,11 +37,7 @@ lynxdb status
 
 Server version, uptime and health, then the storage size, the number of events, parts and indexes, each index with its share of the events, and the times of the oldest and newest events. Event counts and time ranges include buffered rows. Parts and bytes measure data committed to disk.
 
-`status` exits with code 3 when the server cannot be reached, and with code 1, after printing the status, when the server reports a health other than `healthy`. That makes it a readiness check for scripts:
-
-```bash
-lynxdb status --quiet > /dev/null || echo "lynxdb is down"
-```
+`status` exits with code 3 when the server cannot be reached, and with code 1, after printing the status, when the server reports a health other than `healthy`. The health line lists the reasons. With authentication on, `status` needs a key with query or admin scope to read statistics.
 
 With `--format json` or `ndjson`, and when stdout is not a terminal, it prints one JSON object:
 
@@ -32,7 +46,7 @@ lynxdb status --format json
 ```
 
 ```json
-{"uptime_seconds":1,"storage_bytes":66407,"total_events":1002,"index_count":2,"part_count":3,"oldest_event":"2025-01-15T08:00:00Z","newest_event":"2026-11-23T11:19:25Z","health":"healthy","indexes":[{"name":"main","events":1000,"bytes":65772,"parts":2,"first_event":"2025-01-15T08:00:00.105Z","last_event":"2026-11-23T11:19:25.207039Z"},{"name":"web","events":2,"bytes":635,"parts":1,"first_event":"2026-01-15T08:00:00Z","last_event":"2026-01-15T08:00:05Z"}]}
+{"uptime_seconds":1,"storage_bytes":66407,"total_events":1002,"index_count":2,"part_count":3,"oldest_event":"2025-01-15T08:00:00Z","newest_event":"2026-11-23T11:19:25Z","health":"healthy","reasons":[],"indexes":[{"name":"main","events":1000,"bytes":65772,"parts":2,"first_event":"2025-01-15T08:00:00.105Z","last_event":"2026-11-23T11:19:25.207039Z"},{"name":"web","events":2,"bytes":635,"parts":1,"first_event":"2026-01-15T08:00:00Z","last_event":"2026-01-15T08:00:05Z"}]}
 ```
 
 `parts` counts the immutable column files that hold an index's events on disk; see [Storage settings](../configuration/storage.md).

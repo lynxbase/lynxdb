@@ -9,7 +9,7 @@ description: LynxDB HTTP API base paths, authentication and scopes, response and
 
 The HTTP API listens on `http://localhost:3100` by default. Most endpoints live under `/api/v1`; the exceptions are:
 
-- `GET /health` and `GET /metrics`
+- `GET /health`, `GET /ready` and `GET /metrics`
 - the Elasticsearch compatibility routes at the root (`/`, `/_bulk`, `/{index}/_bulk`, ...)
 - the Splunk HEC routes under `/services/collector`
 
@@ -64,12 +64,12 @@ Compatibility endpoints answer in the format of the protocol they implement (Ela
 | `FORBIDDEN` | 403 | The key lacks the scope the endpoint needs |
 | `NOT_FOUND` | 404 | No such job or key, or authentication is off on an `/auth` route |
 | `LAST_ROOT_KEY` | 409 | Revoking the only root key; rotate it instead |
-| `SHUTTING_DOWN` | 503 | The server is stopping; see `Retry-After` |
+| `STARTING_UP`, `SHUTTING_DOWN` | 503 | The server is starting or stopping. See `Retry-After`. |
 | `INTERNAL_ERROR` | 500 | An unexpected server failure |
 
 ## Authentication and scopes
 
-Authentication is off by default (`lynxdb server --auth` turns it on). When it is on, every route on the API port needs credentials, the Elasticsearch routes at the root and unknown paths included, except `GET /health`, `GET /metrics` and `GET /services/collector/health`. The Splunk HEC routes take the key in their own `Authorization: Splunk <key>` header, and the OTLP listeners as `Authorization: Bearer <key>` or the gRPC `authorization` metadata.
+Authentication is off by default (`lynxdb server --auth` turns it on). When it is on, every route on the API port needs credentials, the Elasticsearch routes at the root and unknown paths included, except `GET /health`, `GET /ready`, `GET /metrics` and `GET /services/collector/health`. The Splunk HEC routes take the key in their own `Authorization: Splunk <key>` header, and the OTLP listeners as `Authorization: Bearer <key>` or the gRPC `authorization` metadata.
 
 Accepted `Authorization` schemes:
 
@@ -139,7 +139,7 @@ The `type` is `request_body_too_large` with status `413` for a body over a limit
 
 ## Endpoint map
 
-Paths below are relative to `/api/v1` unless they start with `/health`, `/metrics`, `/_`, `/{index}` or `/services`.
+Paths below are relative to `/api/v1` unless they start with `/health`, `/ready`, `/metrics`, `/_`, `/{index}` or `/services`.
 
 | Method | Path | Description | Page |
 |---|---|---|---|
@@ -166,7 +166,8 @@ Paths below are relative to `/api/v1` unless they start with `/health`, `/metric
 | `POST` | `/services/collector`, `/services/collector/event`, `/services/collector/raw` | Splunk HEC ingest | [Compatibility](./compatibility.md#splunk-hec) |
 | `POST` | `/services/collector/ack` | Splunk HEC acknowledgements | [Compatibility](./compatibility.md#splunk-hec) |
 | `GET` | `/services/collector/health` | Splunk HEC health | [Compatibility](./compatibility.md#splunk-hec) |
-| `GET` | `/health` | Health check | [Server](./server.md) |
+| `GET` | `/health` | Liveness and storage health | [Server](./server.md#get-health) |
+| `GET` | `/ready` | Readiness for traffic | [Server](./server.md#get-ready) |
 | `GET` | `/metrics` | Prometheus metrics | [Server](./server.md#get-metrics) |
 | `GET` | `/status` | Server snapshot | [Server](./server.md#get-apiv1status) |
 | `GET` | `/stats` | Indexes, storage and job counters | [Server](./server.md#get-apiv1stats) |

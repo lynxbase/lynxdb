@@ -3,11 +3,16 @@ package rest
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
+	"os"
+	"path/filepath"
+	"reflect"
 	"testing"
 	"time"
 
 	"github.com/lynxbase/lynxdb/pkg/config"
+	"github.com/lynxbase/lynxdb/pkg/database"
 )
 
 func getData(t *testing.T, url string) map[string]interface{} {
@@ -103,5 +108,67 @@ func TestStats_IndexesAndJobs(t *testing.T) {
 	jobs, _ := data["jobs"].(map[string]interface{})
 	if jobs["done"] != float64(1) || jobs["running"] != float64(0) {
 		t.Errorf("jobs = %v, want one done", data["jobs"])
+	}
+}
+
+func TestHealthReportsStorageFailures(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	srv, cleanup := startTestServerWithConfig(t, Config{DataDir: dir, Storage: config.StorageConfig{
+		MinFreeSpace: math.MaxInt64, FlushInterval: config.Duration(time.Hour),
+	}})
+	defer cleanup()
+	base := "http://" + srv.Addr()
+	ingestNDJSON(t, srv.Addr(), "web", "{\"n\":1}\n")
+	check := func(status string, failed float64, reasons ...any) {
+		t.Helper()
+		metrics := gatherMetrics(t, srv.promMetrics)
+		got := map[string]float64{}
+		for _, m := range metrics["lynxdb_health_reason"].GetMetric() {
+			got[m.Label[0].GetValue()] = m.GetGauge().GetValue()
+		}
+		if v, ok := got["write_failed"]; !ok || v != failed || got["low_disk_space"] != 1 {
+			t.Fatalf("health metrics: %v", got)
+		}
+		for path, key := range map[string]string{"/health": "status", "/api/v1/status": "health"} {
+			data := getData(t, base+path)
+			if data[key] != status || !reflect.DeepEqual(data["reasons"], reasons) {
+				t.Fatalf("%s: %v", path, data)
+			}
+		}
+	}
+	const low = "free disk space below the minimum"
+	check("degraded", 0, low)
+	checkReady(t, base, low)
+	if ix, ok := srv.db.Index("web"); !ok || ix.Parts != 0 {
+		t.Fatal("health checks flushed buffered rows")
+	}
+	index := filepath.Join(indexDir(dir), "web")
+	if err := os.Rename(index, index+".offline"); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.db.Sync(); err == nil {
+		t.Fatal("write to missing directory succeeded")
+	}
+	check("unhealthy", 1, low, "storage write failed")
+	checkReady(t, base, low, "storage write failed")
+	if err := os.Rename(index+".offline", index); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.db.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	check("degraded", 0, low)
+	checkReady(t, base, low)
+}
+
+func TestHealthReasons(t *testing.T) {
+	status, reasons := healthStatus(database.Health{})
+	if status != "healthy" || reasons == nil || len(reasons) != 0 {
+		t.Fatalf("healthy: %s %v", status, reasons)
+	}
+	status, reasons = healthStatus(database.Health{IndexUnavailable: true, RetentionFailed: true, MergesBehind: true})
+	if status != "degraded" || len(reasons) != 3 {
+		t.Fatalf("degraded: %s %v", status, reasons)
 	}
 }

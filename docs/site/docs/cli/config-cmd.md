@@ -25,6 +25,7 @@ Without a subcommand, `config` prints every setting with its value and where the
   log_level:                               info                      (default)
 
   Storage
+  storage.min_free_space:                  0                         (default)
   storage.partition:                       1d                        (default)
   storage.flush_interval:                  0s                        (default)
   storage.time_fields:                     _time,timestamp,@timestamp,time,ts (default)

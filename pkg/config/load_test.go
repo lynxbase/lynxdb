@@ -111,6 +111,7 @@ func TestLoadEnvOverrides(t *testing.T) {
 	t.Setenv("LYNXDB_LISTEN", "0.0.0.0:4000")
 	t.Setenv("LYNXDB_LOG_LEVEL", "debug")
 	t.Setenv("LYNXDB_QUERY_MAX_CONCURRENT", "50")
+	t.Setenv("LYNXDB_STORAGE_MIN_FREE_SPACE", "2gb")
 	t.Setenv("LYNXDB_STORAGE_PARTITION", "6h")
 	t.Setenv("LYNXDB_STORAGE_FLUSH_INTERVAL", "2s")
 	t.Setenv("LYNXDB_STORAGE_TIME_FIELDS", "ts, @timestamp")
@@ -138,6 +139,9 @@ func TestLoadEnvOverrides(t *testing.T) {
 	}
 	if cfg.Query.MaxConcurrent != 50 {
 		t.Errorf("MaxConcurrent: got %d", cfg.Query.MaxConcurrent)
+	}
+	if cfg.Storage.MinFreeSpace != 2*GB {
+		t.Errorf("MinFreeSpace: got %v", cfg.Storage.MinFreeSpace)
 	}
 	if cfg.Storage.Partition != Duration(6*time.Hour) {
 		t.Errorf("Partition: got %v", cfg.Storage.Partition)

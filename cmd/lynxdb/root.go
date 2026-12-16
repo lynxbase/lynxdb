@@ -111,6 +111,7 @@ func init() {
 func initTheme() {
 	ui.InitEnvWithMode(globalNoColor, globalTheme)
 	applyProjectRC()
+	applyProfile()
 }
 
 // applyProjectRC loads the nearest .lynxdbrc and applies its values
@@ -137,9 +138,6 @@ func applyProjectRC() {
 	if rc.Profile != "" && !pf.Changed("profile") {
 		globalProfile = rc.Profile
 	}
-
-	// Resolve profile → server URL.
-	applyProfile()
 }
 
 // applyProfile resolves the --profile flag to a server URL.
@@ -258,7 +256,10 @@ func Execute() {
 		code := exitGeneral
 		var unknown unknownCommandError
 		var usage usageError
+		var health healthResponseError
 		switch {
+		case errors.As(err, &health):
+			code = exitGeneral
 		case errors.Is(err, context.Canceled):
 			code = exitInterrupted
 		case errors.Is(err, context.DeadlineExceeded):
@@ -304,22 +305,25 @@ func apiClient() *client.Client {
 }
 
 func newAPIClient(options ...client.Option) *client.Client {
-	token := resolveToken()
-	opts := []client.Option{
-		client.WithBaseURL(globalServer),
-		client.WithAuthToken(token),
-	}
+	opts := append(connectionOptions(), client.WithAuthToken(resolveToken()))
+	return client.NewClient(append(opts, options...)...)
+}
+
+func connectionOptions() []client.Option {
+	opts := []client.Option{client.WithBaseURL(globalServer)}
 
 	if globalTLSSkipVerify {
 		opts = append(opts, client.WithInsecureSkipVerify())
-		fmt.Fprintln(os.Stderr, "Warning: TLS verification disabled. Connection is encrypted but not authenticated.")
+		if !globalQuiet {
+			fmt.Fprintln(os.Stderr, "Warning: TLS verification disabled. Connection is encrypted but not authenticated.")
+		}
 	} else if strings.HasPrefix(globalServer, "https://") {
 		if tc := buildTOFUTLSConfig(globalServer); tc != nil {
 			opts = append(opts, client.WithTLSConfig(tc))
 		}
 	}
 
-	return client.NewClient(append(opts, options...)...)
+	return opts
 }
 
 // resolveToken determines the auth token using the precedence cascade:

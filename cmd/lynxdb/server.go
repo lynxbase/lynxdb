@@ -204,7 +204,7 @@ func runServer(cmd *cobra.Command, args []string) error {
 		logger.Info("runtime profiling enabled", "mutex_fraction", 5, "block_rate_ns", 1000)
 	}
 
-	srv, err := rest.NewServer(rest.Config{
+	srv, err := rest.PrepareServer(rest.Config{
 		Addr:          cfg.Listen,
 		DataDir:       cfg.DataDir,
 		Retention:     time.Duration(cfg.Retention),
