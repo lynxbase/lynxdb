@@ -86,6 +86,7 @@ type DB struct {
 	log  *slog.Logger
 
 	slots     chan struct{}
+	active    atomic.Int64
 	jobs      jobs
 	maxMemory atomic.Int64
 	// expired counts the events refused for being older than the
@@ -249,6 +250,8 @@ func (db *DB) Compact(index string) (columnar.Compaction, bool, error) {
 
 // QueryOptions sets how a query runs.
 type QueryOptions struct {
+	// KeyID identifies the API key submitting a job.
+	KeyID string
 	// PageBound limits the retained prefix of an eligible event query.
 	PageBound  int
 	acceptPage func() bool
@@ -291,19 +294,13 @@ func (db *DB) Query(ctx context.Context, c *query.Compiled, opts QueryOptions) (
 	}
 	defer release()
 
-	budget := mem.BudgetFrom(ctx)
-	if budget == nil {
-		if limit := db.queryMemoryLimit(opts); limit > 0 {
-			var cancel context.CancelFunc
-			ctx, cancel = context.WithCancel(ctx)
-			defer cancel()
-			budget = mem.NewBudget(limit, cancel)
-			ctx = mem.WithBudget(ctx, budget)
-		}
-	}
+	ctx, cancel, budget := db.queryContext(ctx, opts)
+	defer cancel()
 	res, err := db.query(ctx, c, opts)
-	err = budget.Check(err)
-	if err == nil && res != nil && budget != nil {
+	if err = queryError(ctx, budget, err); err != nil {
+		return nil, err
+	}
+	if res != nil && budget != nil {
 		if resBytes := res.RetainedBytes(); resBytes > 0 {
 			if err2 := budget.Reserve(resBytes, "result"); err2 != nil {
 				return nil, err2
@@ -315,10 +312,37 @@ func (db *DB) Query(ctx context.Context, c *query.Compiled, opts QueryOptions) (
 	return res, err
 }
 
+// Jobs have an independent lifetime, while direct queries inherit their caller's deadline.
+func (db *DB) queryContext(parent context.Context, opts QueryOptions) (context.Context, context.CancelFunc, *mem.Budget) {
+	ctx, cancel := context.WithCancel(parent)
+	budget := mem.BudgetFrom(ctx)
+	if limit := db.queryMemoryLimit(opts); budget == nil && limit > 0 {
+		budget = mem.NewBudget(limit, cancel)
+		ctx = mem.WithBudget(ctx, budget)
+	}
+	return ctx, cancel, budget
+}
+
+func queryError(ctx context.Context, budget *mem.Budget, err error) error {
+	if cause := context.Cause(ctx); cause != nil {
+		err = cause
+	}
+	return budget.Check(err)
+}
+
+// ActiveQueries counts admitted queries, including direct callers and jobs still stopping.
+func (db *DB) ActiveQueries() int {
+	if db.slots != nil {
+		return len(db.slots)
+	}
+	return int(db.active.Load())
+}
+
 // acquire takes a query slot and returns its release.
 func (db *DB) acquire() (func(), error) {
 	if db.slots == nil {
-		return func() {}, nil
+		db.active.Add(1)
+		return func() { db.active.Add(-1) }, nil
 	}
 	select {
 	case db.slots <- struct{}{}:

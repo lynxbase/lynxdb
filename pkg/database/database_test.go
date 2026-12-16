@@ -393,3 +393,33 @@ func TestQueryMemoryLimitAndJobRetention(t *testing.T) {
 		t.Fatalf("j4 MemoryUsed = %d after cancel/finish, want 0", used)
 	}
 }
+
+func TestCancelRacesCompletion(t *testing.T) {
+	db := openTest(t, Config{MaxConcurrent: 1})
+	c, err := query.Compile("source=main | stats count()")
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := QueryOptions{MaxMemory: 1 << 20}
+	for range 100 {
+		j, err := db.Submit(c, "count", opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		j.Cancel()
+		<-j.Done()
+		st := j.Status()
+		if st.State != JobDone && (st.State != JobCanceled || !errors.Is(st.Err, context.Canceled) || j.MemoryUsed() != 0) {
+			t.Fatalf("after cancel: %+v, held %d", st, j.MemoryUsed())
+		}
+		if db.ActiveQueries() != 0 {
+			t.Fatal("slot held after Done")
+		}
+		db.Answered(j)
+	}
+	ctx, cancel := context.WithCancelCause(t.Context())
+	cancel(context.DeadlineExceeded)
+	if _, err := db.Query(ctx, c, opts); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("deadline cause: %v", err)
+	}
+}
