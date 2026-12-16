@@ -60,7 +60,7 @@ func isTimeoutError(err error) bool {
 		return false
 	}
 
-	if errors.Is(err, context.DeadlineExceeded) {
+	if client.IsQueryTimeout(err) || errors.Is(err, context.DeadlineExceeded) {
 		return true
 	}
 
@@ -165,7 +165,7 @@ func renderErrorWithLynx(err error, showLynx bool) {
 		return
 	}
 
-	if isTimeoutError(err) {
+	if isTimeoutError(err) && !client.IsQueryTimeout(err) {
 		renderTimeoutError()
 
 		return

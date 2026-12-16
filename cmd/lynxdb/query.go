@@ -104,7 +104,7 @@ main, and a local query that names no source reads main.`,
 
 			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
-			dur := defaultQueryTimeout
+			var dur time.Duration
 			if timeout != "" {
 				dur, err = time.ParseDuration(timeout)
 				if err != nil || dur <= 0 {
@@ -168,7 +168,7 @@ main, and a local query that names no source reads main.`,
 	f.StringVar(&sourcetype, "sourcetype", "", "Override source type detection")
 	f.StringVar(&source, "source", "", "Set source metadata")
 	f.StringVarP(&outputFile, "output", "o", "", "Write results to file")
-	f.StringVar(&timeout, "timeout", "", "Query timeout (e.g., 10s, 5m)")
+	f.StringVar(&timeout, "timeout", "", "Limit client wait and request a server execution limit (e.g., 10s, 5m)")
 	f.BoolVar(&analyze, "analyze", false, "Profile query execution")
 	f.BoolVar(&failEmpty, "fail-on-empty", false, "Exit with code 6 if no results")
 	f.BoolVar(&copyFlag, "copy", false, "Copy results to clipboard as TSV")
@@ -623,6 +623,12 @@ func printLocalResults(rows []map[string]interface{}, warnings []string, st *sta
 }
 
 func runQueryServer(parent context.Context, query string, tr timeRange, timeout time.Duration, outputFile string, failEmpty, analyze bool) error {
+	var requestTimeout string
+	if timeout == 0 {
+		timeout = defaultQueryTimeout
+	} else {
+		requestTimeout = timeout.String()
+	}
 	start := time.Now()
 	deadline := start.Add(timeout)
 	// Allow the handle to arrive even when wait reaches the CLI deadline.
@@ -631,7 +637,7 @@ func runQueryServer(parent context.Context, query string, tr timeRange, timeout 
 	defer cancel()
 	c := newAPIClient(client.WithUseNumber(), client.WithTimeout(0))
 	wait := min(timeout, 30*time.Second).Seconds()
-	result, err := c.Query(request, client.QueryRequest{Q: query, From: tr.from, To: tr.to, Wait: &wait})
+	result, err := c.Query(request, client.QueryRequest{Q: query, From: tr.from, To: tr.to, Wait: &wait, Timeout: requestTimeout})
 	if err != nil {
 		if request.Err() != nil {
 			return interruptedQuery(request.Err(), timeout, "", c)
