@@ -57,6 +57,16 @@ func TestE2E_RequestRestriction(t *testing.T) {
 	if err != nil || meta == nil || meta.Total != 1 {
 		t.Fatalf("%+v %v", meta, err)
 	}
+	meta, err = proxy.QueryStream(t.Context(), client.QueryRequest{Q: "explain source=leftlogs"}, func(row json.RawMessage) error {
+		var result struct{ Plan string }
+		if err := json.Unmarshal(row, &result); err != nil || !strings.Contains(result.Plan, "Hide(") {
+			t.Fatal(string(row), err)
+		}
+		return nil
+	})
+	if err != nil || meta == nil || meta.Total != 1 {
+		t.Fatalf("%+v %v", meta, err)
+	}
 	wait := 0.0
 	req.Wait = &wait
 	result, err := h.Client().Query(t.Context(), req)

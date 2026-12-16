@@ -113,7 +113,6 @@ func (s *Server) handleQuery(w http.ResponseWriter, r *http.Request) {
 	}
 	var req QueryRequest
 	if !decodeQuery(w, r, &req) {
-
 		return
 	}
 	if err := validateQueryFormat(req.Format); err != nil {

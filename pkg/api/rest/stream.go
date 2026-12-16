@@ -9,6 +9,7 @@ import (
 
 	"github.com/lynxbase/lynxdb/pkg/api/apicontracts"
 	"github.com/lynxbase/lynxdb/pkg/auth"
+	"github.com/lynxbase/lynxdb/pkg/query"
 )
 
 type queryStreamRequest struct {
@@ -72,7 +73,6 @@ func (s *Server) handleQueryStream(w http.ResponseWriter, r *http.Request) {
 
 	var rawReq queryStreamRequest
 	if !decodeQuery(w, r, &rawReq) {
-
 		return
 	}
 	if unsupported := rawReq.unsupportedFields(); len(unsupported) > 0 {
@@ -102,7 +102,11 @@ func (s *Server) handleQueryStream(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if cq.c.Explain {
-		respondExplainCommand(w, cq.c)
+		row, _ := json.Marshal(map[string]string{"plan": query.Explain(cq.c)})
+		startStream(w)
+		if _, err := w.Write(append(row, "\n{\"__meta\":{\"total\":1,\"took_ms\":0}}\n"...)); err != nil {
+			slog.Warn("rest: stream write failed", "error", err)
+		}
 		return
 	}
 	start := time.Now()
@@ -119,9 +123,7 @@ func (s *Server) handleQueryStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/x-ndjson")
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.WriteHeader(http.StatusOK)
+	startStream(w)
 
 	flusher, _ := w.(http.Flusher)
 	const flushBytes = 1 << 20
@@ -154,4 +156,10 @@ func (s *Server) handleQueryStream(w http.ResponseWriter, r *http.Request) {
 	}
 	buf = append(buf, "}}\n"...)
 	write()
+}
+
+func startStream(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/x-ndjson")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(http.StatusOK)
 }
