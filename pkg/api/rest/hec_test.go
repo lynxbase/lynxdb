@@ -228,3 +228,41 @@ func TestIntegration_HEC_ConcatenatedObjects_AllStored(t *testing.T) {
 		})
 	}
 }
+
+func TestIntegration_HEC_TruncatedGzip_FailsWithoutAck(t *testing.T) {
+	srv, cleanup := startHECTestServer(t)
+	defer cleanup()
+
+	payload := []byte("{\"event\":\"a\",\"index\":\"splunk-main\"}\n{\"event\":\"b\",\"index\":\"splunk-main\"}\n")
+	compressed, err := io.ReadAll(encodeTestBody(t, "gzip", payload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	truncated := compressed[:len(compressed)-15]
+
+	req, _ := http.NewRequest(http.MethodPost,
+		fmt.Sprintf("http://%s/services/collector/event", srv.Addr()),
+		bytes.NewReader(truncated),
+	)
+	req.Header.Set("Authorization", "Splunk token")
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Content-Encoding", "gzip")
+	req.Header.Set("X-Splunk-Request-Channel", "channel-truncated")
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		t.Fatalf("status = %d, want non-2xx; body=%s", resp.StatusCode, body)
+	}
+	if bytes.Contains(body, []byte("ackId")) {
+		t.Fatalf("body = %s, want no ackId", body)
+	}
+	if got := storedRows(srv); got != 0 {
+		t.Fatalf("stored rows = %d, want 0", got)
+	}
+}

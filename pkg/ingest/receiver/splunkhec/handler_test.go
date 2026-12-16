@@ -1,11 +1,15 @@
 package splunkhec
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -298,6 +302,7 @@ func TestHandler_Event_InvalidText_SkippedAndCounted(t *testing.T) {
 		"bad line between good ones": {"{\"event\":\"a\"}\nnot json\n{\"event\":\"b\"}\n", 2, 1},
 		"truncated last object":      {`{"event":"a"}{"event":"b"`, 1, 1},
 		"not an object":              {`{"event":"a"}[1,2]{"event":"b"}`, 2, 1},
+		"top-level null":             {`{"event":"a"}null{"event":"b"}`, 2, 1},
 	} {
 		t.Run(name, func(t *testing.T) {
 			stored := 0
@@ -341,5 +346,189 @@ func TestHandler_Event_ObjectOverMaxLineBytes_Fails(t *testing.T) {
 
 	if rr.Code != http.StatusRequestEntityTooLarge || failed == nil {
 		t.Fatalf("status = %d, err = %v; want 413 and an error", rr.Code, failed)
+	}
+}
+
+func TestHandler_Event_TruncatedGzip_ErrorsWithoutAck(t *testing.T) {
+	var gzBuf bytes.Buffer
+	zw := gzip.NewWriter(&gzBuf)
+	_, err := zw.Write([]byte("{\"event\":\"first\"}\n{\"event\":\"second\"}\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	truncated := gzBuf.Bytes()[:len(gzBuf.Bytes())-15]
+	gzReader, err := gzip.NewReader(bytes.NewReader(truncated))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gzReader.Close()
+
+	store := NewAckStore(10)
+	var stored int
+	var flushed bool
+	var ingestErr error
+	h := NewHandler(Config{
+		Auth:     AuthConfig{Check: acceptAll},
+		AckStore: store,
+		AckFlush: func(context.Context) error {
+			flushed = true
+			return nil
+		},
+		RespondIngestError: func(w http.ResponseWriter, err error) {
+			ingestErr = err
+			respond(w, http.StatusBadRequest, "bad gzip", 6)
+		},
+	}, func(_ context.Context, events []*event.Event) error {
+		stored += len(events)
+		return nil
+	})
+
+	rr := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/services/collector/event", gzReader)
+	req.Header.Set("Authorization", "Splunk token")
+	req.Header.Set("X-Splunk-Request-Channel", "chan-trunc")
+
+	h.HandleEvent(rr, req)
+
+	if rr.Code >= 200 && rr.Code < 300 {
+		t.Fatalf("status = %d, want non-2xx; body = %s", rr.Code, rr.Body.String())
+	}
+	if ingestErr == nil {
+		t.Fatal("expected ingest error for truncated gzip body")
+	}
+	if stored != 0 {
+		t.Fatalf("stored = %d, want 0", stored)
+	}
+	if flushed {
+		t.Fatal("AckFlush called on truncated gzip upload")
+	}
+	if bytes.Contains(rr.Body.Bytes(), []byte("ackId")) {
+		t.Fatalf("response contained ackId: %s", rr.Body.String())
+	}
+	if acks := store.Check("chan-trunc", []int{1}); acks[1] {
+		t.Fatal("ack was recorded for truncated gzip upload")
+	}
+}
+
+type stackDepthReader struct {
+	r        io.Reader
+	minDepth int
+	maxDepth int
+}
+
+func (s *stackDepthReader) Read(p []byte) (int, error) {
+	var pcs [256]uintptr
+	n := runtime.Callers(1, pcs[:])
+	if s.minDepth == 0 || n < s.minDepth {
+		s.minDepth = n
+	}
+	if n > s.maxDepth {
+		s.maxDepth = n
+	}
+	return s.r.Read(p)
+}
+
+func TestHandler_Event_ManyMalformedLines_BoundedStackAndCrossBuffer(t *testing.T) {
+	var sb strings.Builder
+	const badLines = 100
+	for i := 0; i < badLines; i++ {
+		if i == 50 {
+			// Exceed bufio.Reader's default 4096-byte buffer in a single bad line.
+			sb.WriteString("not-json-")
+			sb.WriteString(strings.Repeat("x", 5000))
+			sb.WriteByte('\n')
+			continue
+		}
+		sb.WriteString("not valid json line ")
+		sb.WriteString(strings.Repeat("a", 80))
+		sb.WriteByte('\n')
+	}
+	sb.WriteString(`{"event":"after-many-bad-lines"}` + "\n")
+
+	sr := &stackDepthReader{r: strings.NewReader(sb.String())}
+	var stored []*event.Event
+	h := NewHandler(Config{Auth: AuthConfig{Check: acceptAll}}, func(_ context.Context, events []*event.Event) error {
+		stored = append(stored, events...)
+		return nil
+	})
+
+	rr := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/services/collector/event", sr)
+	req.Header.Set("Authorization", "Splunk token")
+
+	h.HandleEvent(rr, req)
+
+	if rr.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200; body = %s", rr.Code, rr.Body.String())
+	}
+	var resp map[string]interface{}
+	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if len(stored) != 1 || stored[0].Raw != "after-many-bad-lines" {
+		t.Fatalf("stored = %v, want single valid event", stored)
+	}
+	if resp["skipped_lines"] != float64(badLines) {
+		t.Fatalf("skipped_lines = %v, want %d", resp["skipped_lines"], badLines)
+	}
+	// Stack depth should stay flat rather than growing by 2 frames per bad line.
+	if sr.maxDepth-sr.minDepth > 10 {
+		t.Fatalf("body reader stack depth grew from %d to %d across %d bad lines", sr.minDepth, sr.maxDepth, badLines)
+	}
+}
+
+func TestHandler_Event_LargeWhitespaceSeparator_OutsideObjectBudget(t *testing.T) {
+	var stored []*event.Event
+	h := NewHandler(Config{
+		Auth:         AuthConfig{Check: acceptAll},
+		MaxLineBytes: 1024,
+	}, func(_ context.Context, events []*event.Event) error {
+		stored = append(stored, events...)
+		return nil
+	})
+
+	body := `{"event":"a"}` + strings.Repeat("\n", 140_000) + `{"event":"b"}`
+	rr := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/services/collector/event", strings.NewReader(body))
+	req.Header.Set("Authorization", "Splunk token")
+
+	h.HandleEvent(rr, req)
+
+	if rr.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200; body = %s", rr.Code, rr.Body.String())
+	}
+	if len(stored) != 2 {
+		t.Fatalf("stored = %d, want 2", len(stored))
+	}
+
+	// Overall request body limit (http.MaxBytesReader) must still apply to separators.
+	var bodyLimitErr error
+	var storedLimited int
+	hLimited := NewHandler(Config{
+		Auth:         AuthConfig{Check: acceptAll},
+		MaxLineBytes: 1024,
+		RespondIngestError: func(w http.ResponseWriter, err error) {
+			bodyLimitErr = err
+			w.WriteHeader(http.StatusRequestEntityTooLarge)
+		},
+	}, func(_ context.Context, events []*event.Event) error {
+		storedLimited += len(events)
+		return nil
+	})
+	rr2 := httptest.NewRecorder()
+	req2 := httptest.NewRequest(http.MethodPost, "/services/collector/event", strings.NewReader(body))
+	req2.Body = http.MaxBytesReader(rr2, req2.Body, 100_000)
+	req2.Header.Set("Authorization", "Splunk token")
+
+	hLimited.HandleEvent(rr2, req2)
+
+	if rr2.Code != http.StatusRequestEntityTooLarge || bodyLimitErr == nil {
+		t.Fatalf("status = %d, err = %v; want 413 and body limit error", rr2.Code, bodyLimitErr)
+	}
+	if storedLimited != 0 {
+		t.Fatalf("storedLimited = %d, want 0", storedLimited)
 	}
 }

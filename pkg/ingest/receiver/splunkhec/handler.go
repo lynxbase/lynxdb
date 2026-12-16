@@ -2,6 +2,7 @@ package splunkhec
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -45,7 +46,7 @@ func (h *Handler) HandleEvent(w http.ResponseWriter, r *http.Request) {
 	}
 	skipped, err := h.scanObjects(r, func(obj []byte) (*event.Event, bool) {
 		var hec Event
-		if err := json.Unmarshal(obj, &hec); err != nil {
+		if len(obj) == 0 || obj[0] != '{' || json.Unmarshal(obj, &hec) != nil {
 			return nil, false
 		}
 		return hec.ToEvent(), true
@@ -186,18 +187,31 @@ func (h *Handler) scan(r *http.Request, build func(string) (*event.Event, bool))
 //
 // It returns how many objects build rejected plus how many runs of text were
 // not JSON. A JSON decoder cannot resume inside invalid text, so after one
-// reading restarts at the next line. MaxLineBytes bounds one object.
+// reading restarts at the next line. MaxLineBytes bounds one object;
+// inter-object whitespace is consumed outside that per-object budget.
 func (h *Handler) scanObjects(r *http.Request, build func([]byte) (*event.Event, bool)) (int, error) {
 	b := &batcher{h: h, ctx: r.Context(), batch: make([]*event.Event, 0, h.cfg.MaxBatchSize)}
 	skipped := 0
-	var src io.Reader = r.Body
+	src := newStreamSource(r.Body)
 	for {
+		if err := src.skipSpaces(); err != nil {
+			if src.bodyErr != nil {
+				return skipped, src.bodyErr
+			}
+			if errors.Is(err, io.EOF) {
+				return skipped, b.flush()
+			}
+			return skipped, err
+		}
 		lr := &limitedReader{r: src, limit: int64(h.cfg.MaxLineBytes) + decoderSlack}
 		dec := json.NewDecoder(lr)
 		lr.dec = dec
 		for {
 			var raw json.RawMessage
 			err := dec.Decode(&raw)
+			if src.bodyErr != nil {
+				return skipped, src.bodyErr
+			}
 			if err == nil {
 				if len(raw) > h.cfg.MaxLineBytes {
 					return skipped, bufio.ErrTooLong
@@ -216,22 +230,35 @@ func (h *Handler) scanObjects(r *http.Request, build func([]byte) (*event.Event,
 				return skipped, b.flush()
 			}
 			if errors.Is(err, io.ErrUnexpectedEOF) {
-				// The body ends inside an object.
+				// The body ended cleanly inside an unfinished JSON value.
 				return skipped + 1, b.flush()
+			}
+			if errors.Is(err, bufio.ErrTooLong) {
+				// If the unread buffer starts with whitespace, the decoder hit
+				// the read-ahead limit while scanning separators between
+				// objects. Drop the whitespace outside the per-object budget
+				// and retry from the next non-space byte.
+				src.reclaim(dec.Buffered())
+				if rem := src.unread(); len(rem) > 0 && isSpace(rem[0]) {
+					break
+				}
+				return skipped, bufio.ErrTooLong
 			}
 			var syntaxErr *json.SyntaxError
 			if !errors.As(err, &syntaxErr) {
 				return skipped, err
 			}
 			skipped++
-			br := bufio.NewReader(io.MultiReader(dec.Buffered(), lr.r))
-			if err := discardLine(br); err != nil {
+			src.reclaim(dec.Buffered())
+			if err := src.discardLine(); err != nil {
+				if src.bodyErr != nil {
+					return skipped, src.bodyErr
+				}
 				if errors.Is(err, io.EOF) {
 					return skipped, b.flush()
 				}
 				return skipped, err
 			}
-			src = br
 			break
 		}
 	}
@@ -259,6 +286,99 @@ func (l *limitedReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
+// errTrackingReader records the first non-EOF error from the underlying body
+// so scanObjects can distinguish a transport or decompression failure from an
+// unfinished JSON value at a clean EOF.
+type errTrackingReader struct {
+	r   io.Reader
+	err *error
+}
+
+func (t *errTrackingReader) Read(p []byte) (int, error) {
+	n, err := t.r.Read(p)
+	if err != nil && !errors.Is(err, io.EOF) && *t.err == nil {
+		*t.err = err
+	}
+	return n, err
+}
+
+// streamSource reads from a single bufio.Reader over the request body and
+// keeps bytes reclaimed from a discarded json.Decoder in a single flat buffer,
+// so repeated malformed lines never stack readers or grow call depth.
+type streamSource struct {
+	br      *bufio.Reader
+	buf     []byte
+	off     int
+	bodyErr error
+}
+
+func newStreamSource(r io.Reader) *streamSource {
+	s := &streamSource{}
+	s.br = bufio.NewReader(&errTrackingReader{r: r, err: &s.bodyErr})
+	return s
+}
+
+func (s *streamSource) unread() []byte {
+	return s.buf[s.off:]
+}
+
+func (s *streamSource) advance(n int) {
+	s.off += n
+	if s.off >= len(s.buf) {
+		s.buf = nil
+		s.off = 0
+	}
+}
+
+func (s *streamSource) Read(p []byte) (int, error) {
+	if rem := s.unread(); len(rem) > 0 {
+		n := copy(p, rem)
+		s.advance(n)
+		return n, nil
+	}
+	return s.br.Read(p)
+}
+
+func (s *streamSource) reclaim(buffered io.Reader) {
+	rem, _ := io.ReadAll(buffered)
+	if len(rem) == 0 {
+		return
+	}
+	if len(rem) <= s.off {
+		s.off -= len(rem)
+		copy(s.buf[s.off:], rem)
+		return
+	}
+	tail := s.unread()
+	combined := make([]byte, len(rem)+len(tail))
+	copy(combined, rem)
+	copy(combined[len(rem):], tail)
+	s.buf = combined
+	s.off = 0
+}
+
+func (s *streamSource) skipSpaces() error {
+	if rem := s.unread(); len(rem) > 0 {
+		i := 0
+		for i < len(rem) && isSpace(rem[i]) {
+			i++
+		}
+		s.advance(i)
+		if len(s.unread()) > 0 {
+			return nil
+		}
+	}
+	for {
+		c, err := s.br.ReadByte()
+		if err != nil {
+			return err
+		}
+		if !isSpace(c) {
+			return s.br.UnreadByte()
+		}
+	}
+}
+
 func isSpace(c byte) bool {
 	return strings.IndexByte(" \t\r\n", c) >= 0
 }
@@ -266,22 +386,20 @@ func isSpace(c byte) bool {
 // discardLine drops the line that holds the next non-space byte, up to and
 // including its newline. Whitespace before it, such as the newline that ends
 // the last good object, is not a line of its own.
-func discardLine(br *bufio.Reader) error {
-	for {
-		c, err := br.ReadByte()
-		if err != nil {
-			return err
+func (s *streamSource) discardLine() error {
+	if err := s.skipSpaces(); err != nil {
+		return err
+	}
+	if rem := s.unread(); len(rem) > 0 {
+		if i := bytes.IndexByte(rem, '\n'); i >= 0 {
+			s.advance(i + 1)
+			return nil
 		}
-		if !isSpace(c) {
-			if err := br.UnreadByte(); err != nil {
-				return err
-			}
-
-			break
-		}
+		s.buf = nil
+		s.off = 0
 	}
 	for {
-		_, err := br.ReadSlice('\n')
+		_, err := s.br.ReadSlice('\n')
 		if !errors.Is(err, bufio.ErrBufferFull) {
 			return err
 		}
