@@ -681,7 +681,7 @@ func sorted(ctx context.Context, q *query, cols []colVec, acct *mem.Account, bud
 		}
 		perm[i] = i
 	}
-	err := querysort.Stable(ctx, perm, func(a, b int) int {
+	err := querysort.Indices(ctx, perm, func(a, b int) int {
 		for _, o := range q.order {
 			if c := compareOrdered(cols[o.col].value(a), cols[o.col].value(b), o); c != 0 {
 				return c

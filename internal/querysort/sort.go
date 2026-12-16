@@ -9,15 +9,27 @@ import (
 
 // Sort orders a in place. Equal values need not retain their input order.
 func Sort[T any](ctx context.Context, a []T, cmp func(T, T) int) error {
-	return order(ctx, a, cmp, false)
+	return order(ctx, a, cmp, false, 65536)
 }
 
 // Stable orders a in place, preserving input order for equal values.
 func Stable[T any](ctx context.Context, a []T, cmp func(T, T) int) error {
-	return order(ctx, a, cmp, true)
+	return order(ctx, a, cmp, true, 256)
 }
 
-func order[T any](ctx context.Context, a []T, cmp func(T, T) int, stable bool) error {
+// Indices stably orders row numbers by their sort keys. Breaking ties by
+// original position gives a total order, so each run can use the faster
+// unstable sort. Keep runs small because comparing rows may read many fields.
+func Indices(ctx context.Context, rows []int, compare func(int, int) int) error {
+	return order(ctx, rows, func(a, b int) int {
+		if c := compare(a, b); c != 0 {
+			return c
+		}
+		return a - b
+	}, false, 2048)
+}
+
+func order[T any](ctx context.Context, a []T, cmp func(T, T) int, stable bool, run int) error {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -25,19 +37,22 @@ func order[T any](ctx context.Context, a []T, cmp func(T, T) int, stable bool) e
 	}
 	// Keep the standard library's fast small sorts. Merge larger runs
 	// without allocating a second copy of the input.
-	if stable && len(a) <= 256 {
-		slices.SortStableFunc(a, cmp)
-		return nil
-	}
-	if !stable && len(a) <= 65536 {
-		slices.SortFunc(a, cmp)
+	if len(a) <= run {
+		if stable {
+			slices.SortStableFunc(a, cmp)
+		} else {
+			slices.SortFunc(a, cmp)
+		}
+		if ctx != nil {
+			return ctx.Err()
+		}
 		return nil
 	}
 	m := len(a) / 2
-	if err := order(ctx, a[:m], cmp, stable); err != nil {
+	if err := order(ctx, a[:m], cmp, stable, run); err != nil {
 		return err
 	}
-	if err := order(ctx, a[m:], cmp, stable); err != nil {
+	if err := order(ctx, a[m:], cmp, stable, run); err != nil {
 		return err
 	}
 	return merge(ctx, a, m, cmp)

@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-
 	"unsafe"
 
 	"github.com/lynxbase/lynxdb/internal/querysort"
@@ -244,5 +243,5 @@ func (s *SortIterator) sortColumnar(ctx context.Context) error {
 		}
 	}
 
-	return querysort.Stable(ctx, s.sortedIndices, keys.compare)
+	return querysort.Indices(ctx, s.sortedIndices, keys.compare)
 }

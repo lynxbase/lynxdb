@@ -15,10 +15,14 @@ func TestStable(t *testing.T) {
 			a[i] = i
 		}
 		less := func(i, j int) int { return cmp.Compare((i*97)%113, (j*97)%113) }
+		indices := slices.Clone(a)
 		want := slices.Clone(a)
 		slices.SortStableFunc(want, less)
 		if err := Stable(t.Context(), a, less); err != nil || !slices.Equal(a, want) {
 			t.Fatalf("stable order of %d: %v", n, err)
+		}
+		if err := Indices(t.Context(), indices, less); err != nil || !slices.Equal(indices, want) {
+			t.Fatalf("stable row order of %d: %v", n, err)
 		}
 	}
 }
