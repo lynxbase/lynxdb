@@ -9,23 +9,26 @@ import (
 
 	"github.com/lynxbase/lynxdb/pkg/api/apicontracts"
 	"github.com/lynxbase/lynxdb/pkg/auth"
+	"github.com/lynxbase/lynxdb/pkg/query"
 )
 
 type queryStreamRequest struct {
-	Q        string   `json:"q"`
-	Query    string   `json:"query"`
-	From     string   `json:"from"`
-	To       string   `json:"to"`
-	Earliest string   `json:"earliest"`
-	Latest   string   `json:"latest"`
-	Limit    *int     `json:"limit"`
-	Offset   *int     `json:"offset"`
-	Format   *string  `json:"format"`
-	Wait     *float64 `json:"wait"`
+	Restrict json.RawMessage `json:"restrict"`
+	Q        string          `json:"q"`
+	Query    string          `json:"query"`
+	From     string          `json:"from"`
+	To       string          `json:"to"`
+	Earliest string          `json:"earliest"`
+	Latest   string          `json:"latest"`
+	Limit    *int            `json:"limit"`
+	Offset   *int            `json:"offset"`
+	Format   *string         `json:"format"`
+	Wait     *float64        `json:"wait"`
 }
 
 func (r queryStreamRequest) toQueryRequest() QueryRequest {
 	return QueryRequest{
+		Restrict: r.Restrict,
 		Q:        r.Q,
 		Query:    r.Query,
 		From:     r.From,
@@ -69,9 +72,7 @@ func (s *Server) handleQueryStream(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var rawReq queryStreamRequest
-	if err := json.NewDecoder(r.Body).Decode(&rawReq); err != nil {
-		respondError(w, ErrCodeInvalidJSON, http.StatusBadRequest, "invalid JSON")
-
+	if !decodeQuery(w, r, &rawReq) {
 		return
 	}
 	if unsupported := rawReq.unsupportedFields(); len(unsupported) > 0 {
@@ -95,11 +96,19 @@ func (s *Server) handleQueryStream(w http.ResponseWriter, r *http.Request) {
 	if !s.checkQueryLength(w, src) {
 		return
 	}
-	cq, ok := compileQuery(w, src, req.effectiveFrom(), req.effectiveTo())
+	cq, ok := compileQuery(w, r, src, req)
 	if !ok {
 		return
 	}
 
+	if cq.c.Explain {
+		row, _ := json.Marshal(map[string]string{"plan": query.Explain(cq.c)})
+		startStream(w)
+		if _, err := w.Write(append(row, "\n{\"__meta\":{\"total\":1,\"took_ms\":0}}\n"...)); err != nil {
+			slog.Warn("rest: stream write failed", "error", err)
+		}
+		return
+	}
 	start := time.Now()
 	res, err := s.db.Query(r.Context(), cq.c, cq.opts)
 	took := time.Since(start)
@@ -110,13 +119,11 @@ func (s *Server) handleQueryStream(w http.ResponseWriter, r *http.Request) {
 	}
 	s.promMetrics.RecordQuery(string(DetectResultType(cq.c.Plan)), took, errType)
 	if err != nil {
-		respondQueryFailure(w, err)
+		respondQueryFailure(w, err, cq.c.PolicyID != [32]byte{})
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/x-ndjson")
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.WriteHeader(http.StatusOK)
+	startStream(w)
 
 	flusher, _ := w.(http.Flusher)
 	const flushBytes = 1 << 20
@@ -149,4 +156,10 @@ func (s *Server) handleQueryStream(w http.ResponseWriter, r *http.Request) {
 	}
 	buf = append(buf, "}}\n"...)
 	write()
+}
+
+func startStream(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/x-ndjson")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(http.StatusOK)
 }

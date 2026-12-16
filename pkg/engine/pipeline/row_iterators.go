@@ -31,8 +31,10 @@ func (f *FilterIterator) Next(ctx context.Context) (*Batch, error) {
 		}
 		mask := make([]bool, batch.Len)
 		matchCount := 0
+		row := make(map[string]event.Value, len(batch.Columns))
 		for i := 0; i < batch.Len; i++ {
-			if f.predicate.True(batch.Row(i)) {
+			batch.RowInto(i, row)
+			if f.predicate.True(row) {
 				mask[i] = true
 				matchCount++
 			}

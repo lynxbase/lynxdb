@@ -14,6 +14,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/colstore/regex"
 	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
 	"github.com/lynxbase/lynxdb/pkg/colstore/tokenfilter"
+	"github.com/lynxbase/lynxdb/pkg/ir"
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
 
@@ -29,10 +30,11 @@ const kindSlots = 6
 
 // query is a plan bound to the snapshot it runs over.
 type query struct {
-	snap    *colstore.Snapshot
-	objects map[string][]int
-	paths   []string
-	pathIdx map[string]int
+	excluded ir.HiddenFields
+	snap     *colstore.Snapshot
+	objects  map[string][]int
+	paths    []string
+	pathIdx  map[string]int
 	// values, words, and lengths mark, by path, the paths whose values the plan
 	// reads while scanning blocks, those whose words the filter looks up in an
 	// index, and those whose string byte lengths alone suffice. filterAhead and
@@ -42,15 +44,10 @@ type query struct {
 	filter                                     *pred
 	// filtered is the number of paths, first among paths, that the filter
 	// reads.
-	filtered int
-	opts     colstore.ScanOptions
-	// timed is set when the filter asks only for a time from minT to maxT.
-	timed      bool
+	filtered   int
+	opts       colstore.ScanOptions
 	minT, maxT int64
-	// countsWords is set when a row-count query can reduce its filter to a
-	// single WordIndex directory count on some or all blocks.
-	countsWords bool
-	agg         *aggPlan
+	agg        *aggPlan
 	// ordered is set when the aggregation can run in key order.
 	ordered *orderedPlan
 	// timeKeys is set when a block can count its rows from its rows by
@@ -90,12 +87,10 @@ type query struct {
 	// regexGroups coalesces OpExtract nodes that share a source, pattern,
 	// miss behavior, and evaluation branch so the regex runs once per row
 	// or dictionary entry across all captured groups.
-	hasExtract  bool
 	regexGroups []regexGroup
 	// jsonGroups coalesces OpJSONExtract nodes sharing a source and branch so
 	// each JSON text or binary variant value is scanned once across all paths.
-	hasJSONExtract bool
-	jsonGroups     []jsonGroup
+	jsonGroups []jsonGroup
 	// located holds, per column of the aggregate, the column whose value in
 	// a row that the aggregate picked it stands for, or nil; nil when none
 	// does. The values are read for the rows of the result alone, which
@@ -104,7 +99,15 @@ type query struct {
 	// for every group before those run.
 	located []*sexpr
 	final   []*sexpr
-	early   bool
+	// Group the flags to avoid padding into a larger allocation size class.
+	early bool
+	// timed is set when the filter asks only for a time from minT to maxT.
+	timed bool
+	// countsWords is set when a row-count query can reduce its filter to a
+	// single WordIndex directory count on some or all blocks.
+	countsWords    bool
+	hasExtract     bool
+	hasJSONExtract bool
 	// places is set when a plan without an aggregate records where its rows
 	// are. rest is set when its last column is those places, which the
 	// result replaces by the rows' fields other than hidden.
@@ -216,6 +219,18 @@ func compile(snap *colstore.Snapshot, plan Node) (*query, error) {
 	if !ok || scan == nil {
 		return nil, unsupported("a plan is a scan, then an optional aggregate, projection and sort")
 	}
+	q.excluded = scan.Hidden
+	// An object with partially visible members needs recursive projection.
+	// Neither a word list nor a raw variant can answer for that object.
+	if len(scan.Hidden) > 0 && snap != nil {
+		for _, h := range snap.Parts() {
+			for _, path := range h.Paths() {
+				if path == shred.RestPath || scan.Hidden.Partial(path) {
+					return nil, unsupported("hide inside a stored object")
+				}
+			}
+		}
+	}
 	filter := q.rewriteShreddedFilter(scan.Filter)
 	q.minT, q.maxT, q.timed = timeRange(filter)
 	if filter != nil {
@@ -226,7 +241,7 @@ func compile(snap *colstore.Snapshot, plan Node) (*query, error) {
 		q.filter, q.filtered = p, len(q.paths)
 		q.opts = pushdown(snap, filter)
 		// A filter with a long name costs more to look up than it saves.
-		if name, ok := condition(nil, filter); ok && len(name) <= maxCondition {
+		if name, ok := condition(nil, filter); ok && len(scan.Hidden) == 0 && len(name) <= maxCondition {
 			q.opts.Condition = string(name)
 		}
 	}

@@ -140,9 +140,12 @@ func Rows(scan *ir.Scan, opts Options) (exec.Node, error) {
 // translator builds a plan from the operators of a query from its scan
 // upwards.
 type translator struct {
-	now  time.Time
-	ctx  context.Context
-	acct *mem.Account
+	hidden     ir.HiddenFields
+	restricted bool
+	anySearch  bool
+	now        time.Time
+	ctx        context.Context
+	acct       *mem.Account
 	// rows is set for an expression computed one row at a time, in the
 	// order the rows come, which a function that gives another value each
 	// time it is called needs.
@@ -189,7 +192,22 @@ func (t *translator) node(n ir.Node) error {
 		if !latest.IsZero() {
 			t.filter = append(t.filter, exec.Lt(exec.Time(), exec.Int(latest.UnixNano())))
 		}
+	case *ir.Hide:
+		// A predicate below Hide may itself search every field. It needs a
+		// separate pass before the visibility of those fields changes.
+		if t.anySearch {
+			return unsupported("hide after an all-field search")
+		}
+		t.restricted = true
+		t.hidden = append(t.hidden, n.Fields...)
 	case *ir.Filter:
+		if t.restricted && t.agg == nil {
+			// Only a token test can share the scan without evaluating arbitrary
+			// user expressions on rows outside the restriction.
+			if _, ok := n.Cond.(*ir.Search); !ok {
+				return unsupported("filter above hide")
+			}
+		}
 		if t.dedup != nil || t.totals {
 			return unsupported("a filter above the first rows of keys or above a total of the groups")
 		}
@@ -284,7 +302,7 @@ func (t *translator) aboveSort(n ir.Node) error {
 	case *ir.Limit:
 		return t.limit(n)
 	case *ir.Filter:
-		if t.sort.Limit != 0 || t.sort.Dedup != nil || t.agg != nil || t.dedup != nil {
+		if t.restricted || t.sort.Limit != 0 || t.sort.Dedup != nil || t.agg != nil || t.dedup != nil {
 			return refused
 		}
 		p, err := t.pred(n.Cond, false, true)
@@ -833,7 +851,7 @@ func (t *translator) aggCall(a ir.NamedAgg) (exec.Agg, error) {
 
 // plan assembles the nodes the operators asked for.
 func (t *translator) plan() (exec.Node, error) {
-	scan := &exec.Scan{}
+	scan := &exec.Scan{Hidden: t.hidden}
 	switch len(t.filter) {
 	case 0:
 	case 1:
@@ -1032,6 +1050,9 @@ func (t *translator) field(name string) (*exec.Expr, error) {
 				return nil, unsupported("%s, after dropping its member %s", name, g)
 			}
 		}
+	}
+	if t.hidden.Hides(name) || t.hidden.Partial(name) {
+		return nil, unsupported("field requires a redacted row")
 	}
 	if name == part.TimePath {
 		return exec.Time(), nil
@@ -1653,6 +1674,7 @@ func (t *translator) search(s *ir.Search) (*exec.Expr, error) {
 	out := make([]*exec.Expr, len(patterns))
 	for i, p := range patterns {
 		if field == nil {
+			t.anySearch = true
 			out[i] = exec.MatchAny(p)
 		} else {
 			out[i] = exec.Match(field, p)

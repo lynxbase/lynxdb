@@ -24,6 +24,34 @@ When authentication is on, these endpoints need a key with `query` scope, except
 
 Each query pins the buffered events and disk parts of its source indexes. It sees every event whose ingest request completed before the query started.
 
+## Row and field restrictions
+
+Send `restrict` to limit the events and fields a query can read. This request counts only payments events. A command in the query sees `team`, `card` and every member of `user` as missing.
+
+```bash
+curl -s localhost:3100/api/v1/query \
+  -H 'Content-Type: application/json' \
+  -d '{"q":"source=web | stats count() by status",
+       "restrict":{"filter":"team=\"payments\"","hide":["team","card","user.*"]}}'
+```
+
+The URL parameter takes the same object encoded as JSON. Use it on GET or POST, including `/query/stream`, `/query/explain`, the job routes, `/fields`, field values and `/histogram`.
+
+```bash
+curl -sG localhost:3100/api/v1/query \
+  --data-urlencode 'q=source=web | stats count() by status' \
+  --data-urlencode 'restrict={"filter":"team=\"payments\"","hide":["team","card","user.*"]}'
+```
+
+- `filter` takes one boolean PPL `where` condition without subqueries. Only true passes. For example, `card != "1"` drops an event missing `card`. The condition applies to every index read, including reference tables in joins and lookups. A synthetic row from `makeresults` reads no index.
+- `hide` takes an array of names or prefixes with one trailing `*`. The name `user` hides the field and all its descendants. Use `user.*` for descendants only or `user*` for all names starting with `user`. Empty names, empty path components, other wildcards and whitespace are invalid. Event order, time bounds and histograms require `_time`. Patterns matching `_time` or its alias `@timestamp` are refused.
+- Supply a filter, a nonempty hide list, or both. Invalid restrictions and unknown keys return `400 VALIDATION_ERROR`. Each layer filters before hiding. The URL layer runs first. A body filter can see only the rows and fields left by the URL layer.
+- Full-text search and field discovery see only visible data. Hide any independent copy of sensitive content too, including `_raw` when it contains the original text. Restricted responses omit storage counters and missing-field warnings. Explain shows the policy in both plans, so keep secrets out of conditions.
+- Job listing, polling and cancellation require the same filter text and ordered hide list for every layer. A mismatch omits the job from listings and returns `404` by ID. For a job submitted with both URL and body restrictions, repeat the URL parameter on the job route, outer layer first and body layer second. Other routes reject duplicate `restrict` parameters.
+- The server refuses `restrict` on other routes, including index metadata, columns, partitions and server statistics.
+
+A proxy must enforce its own URL layer on every read, prevent direct access to the server and reject client-supplied URL policies or explicitly construct the ordered job parameters itself. Allow callers to narrow the request in the JSON body. Use a PPL literal encoder for dynamic values and URL-encode the JSON separately. Keep query strings out of proxy logs. Before routing requests to a server, verify a malformed restriction returns `400 VALIDATION_ERROR`. Older servers can silently ignore it.
+
 ## POST /query
 
 ### Request body
@@ -38,10 +66,11 @@ Each query pins the buffered events and disk parts of its source indexes. It see
 | `limit` | integer | Rows to return. Default `query.default_result_limit` (1000), capped at `query.max_result_limit` (50000) |
 | `offset` | integer | Rows to skip before `limit` applies |
 | `exact_total` | boolean | Count all result rows before paging. Defaults to `false` |
+| `restrict` | object | [Row and field restrictions](#row-and-field-restrictions) |
 | `wait` | number | Execution mode, see [below](#execution-modes) |
 | `format` | string | `json` or empty. Any other value is a `400 VALIDATION_ERROR`; use [`/query/stream`](#post-querystream) for NDJSON |
 
-Other fields are ignored.
+Unknown or duplicate body fields return `400 VALIDATION_ERROR` on both query POST routes.
 
 `from` and `to` take one of these forms:
 
@@ -295,7 +324,7 @@ curl -s -G localhost:3100/api/v1/query \
 
 Runs a query and writes one JSON object per row as NDJSON (`Content-Type: application/x-ndjson`), then a `__meta` line with the row count, the time the query took and its `warnings`, if any.
 
-The body accepts `q` or `query`, `from` or `earliest`, and `to` or `latest`. `limit`, `offset`, `wait`, and `format` are rejected with `400 VALIDATION_ERROR`. There is no row cap: limit the output with `head` in the query.
+The body accepts `q` or `query`, `from` or `earliest`, `to` or `latest`, and `restrict`. `limit`, `offset`, `wait`, and `format` are rejected with `400 VALIDATION_ERROR`. There is no row cap: limit the output with `head` in the query.
 
 ```bash
 curl -s localhost:3100/api/v1/query/stream \
