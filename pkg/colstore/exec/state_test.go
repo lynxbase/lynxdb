@@ -55,12 +55,7 @@ func statePlans(aggs []exec.Agg) map[string]exec.Node {
 func TestStatesOfVariableSize(t *testing.T) {
 	t.Parallel()
 	plans := statePlans(stateAggs())
-	var configs []exec.Limits
-	for _, limits := range [][2]int{{1 << 16, 4096}, {4, 0}, {1 << 16, 0}, {4, 1 << 20}} {
-		bounds := exec.DefaultLimits()
-		bounds.TableGroups, bounds.SerialGroups = limits[0], limits[1]
-		configs = append(configs, bounds)
-	}
+	configs := []exec.Limits{groupLimits(1<<16, 4096), groupLimits(4, 0), groupLimits(1<<16, 0), groupLimits(4, 1<<20)}
 	for name, plan := range plans {
 		t.Run(name, func(t *testing.T) {
 			checkLayouts(t, 3000, plan, false, configs...)

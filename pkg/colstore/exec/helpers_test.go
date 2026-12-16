@@ -145,12 +145,7 @@ func check(t *testing.T, snap *colstore.Snapshot, rows []refRow, plan exec.Node,
 // evaluator gives for the plan like.
 func checkAgainst(t *testing.T, snap *colstore.Snapshot, rows []refRow, plan, like exec.Node, ordered bool, workers int) *exec.Result {
 	t.Helper()
-	return checkLimits(t, snap, rows, plan, like, ordered, workers, exec.DefaultLimits())
-}
-
-func checkLimits(t *testing.T, snap *colstore.Snapshot, rows []refRow, plan, like exec.Node, ordered bool, workers int, limits exec.Limits) *exec.Result {
-	t.Helper()
-	return reference(rows, like, ordered).run(t, snap, plan, workers, limits)
+	return reference(rows, like, ordered).run(t, snap, plan, workers, exec.DefaultLimits())
 }
 
 // A referenceResult can be read by all layouts, worker counts and spill limits.

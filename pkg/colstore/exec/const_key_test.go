@@ -412,8 +412,8 @@ func TestConstGroupKeysSpilled(t *testing.T) {
 		By:    []exec.Order{{Column: "c", Desc: true}, {Column: "user"}},
 		Limit: 10,
 	}
-	checkLimits(t, snap, rows, base, base, false, 4, bounds)
-	checkLimits(t, snap, rows, topK, topK, true, 4, bounds)
+	reference(rows, base, false).run(t, snap, base, 4, bounds)
+	reference(rows, topK, true).run(t, snap, topK, 4, bounds)
 }
 
 func TestConstGroupKeysFastPaths(t *testing.T) {

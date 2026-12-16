@@ -131,7 +131,6 @@ func TestEvalAnyOptimizationsParityAndPruning(t *testing.T) {
 				By:    []exec.Order{{Column: "id"}},
 			}
 			check(t, snap, rows, idPlan, true, 2)
-
 		})
 	}
 

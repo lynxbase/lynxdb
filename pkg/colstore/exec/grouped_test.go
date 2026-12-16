@@ -46,8 +46,9 @@ func TestGroupedDistinctAcrossSpills(t *testing.T) {
 	for _, n := range []int{0, 1, len(docs)} {
 		snap := buildTable(t, docs[:n], "", layout{blockRows: 128, parts: 3}).Snapshot()
 		rows := referenceRows(t, docs[:n], "")
+		want := reference(rows, plan, false)
 		for _, w := range []int{1, 4} {
-			checkLimits(t, snap, rows, plan, plan, false, w, bounds)
+			want.run(t, snap, plan, w, bounds)
 		}
 		if n == len(docs) {
 			ctx, cancel := context.WithCancel(t.Context())
@@ -110,8 +111,9 @@ func TestSelectedSparseIntegerGroups(t *testing.T) {
 		{{Name: "users", Func: exec.CountDistinct, Arg: anyOf("v")}, {Name: "total", Func: exec.Sum, Arg: anyOf("v")}},
 	} {
 		plan := &exec.Aggregate{Input: input, Keys: keys("k"), Aggs: aggs}
+		want := reference(rows, plan, false)
 		for _, workers := range []int{1, 4} {
-			checkLimits(t, snap, rows, plan, plan, false, workers, bounds)
+			want.run(t, snap, plan, workers, bounds)
 		}
 	}
 }

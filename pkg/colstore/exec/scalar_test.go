@@ -131,7 +131,6 @@ func TestScalarFunctions(t *testing.T) {
 			}
 		})
 	}
-
 }
 
 func TestPresenceFilters(t *testing.T) {
@@ -150,7 +149,6 @@ func TestPresenceFilters(t *testing.T) {
 			}
 		}
 	}
-
 }
 
 func TestScalarFunctionsOverAggregates(t *testing.T) {
@@ -168,7 +166,6 @@ func TestScalarFunctionsOverAggregates(t *testing.T) {
 		named("none", exec.IsMissing(anyOf("coll"))),
 	}}, By: []exec.Order{{Column: "kind"}, {Column: "coll"}}}
 	checkLayouts(t, 2500, plan, true)
-
 }
 
 func TestNullAndMissingKeys(t *testing.T) {
@@ -253,12 +250,7 @@ func TestTotalsOverGroups(t *testing.T) {
 		"above a share": &exec.Sort{Input: &exec.Project{Input: &exec.Filter{Input: byUser(nil),
 			Cond: exec.Gt(exec.Mul(anyOf("rows"), exec.Int(200)), exec.Total(anyOf("rows")))}, Exprs: shares}, By: top},
 	}
-	var configs []exec.Limits
-	for _, limits := range [][2]int{{1 << 16, 4096}, {4, 0}} {
-		bounds := exec.DefaultLimits()
-		bounds.TableGroups, bounds.SerialGroups = limits[0], limits[1]
-		configs = append(configs, bounds)
-	}
+	configs := []exec.Limits{groupLimits(1<<16, 4096), groupLimits(4, 0)}
 	for name, plan := range plans {
 		t.Run(name, func(t *testing.T) {
 			_, sorted := plan.(*exec.Sort)

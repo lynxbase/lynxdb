@@ -365,7 +365,6 @@ func TestFiltersAgreeAcrossStoreStates(t *testing.T) {
 				used.WordsByList += stats.WordsByList
 				used.CountedByDirectory += stats.CountedByDirectory
 				used.TextPagesRead += stats.TextPagesRead
-
 			}
 			// Rows in memory have no token filters; parts on disk do.
 			filtered := 0

@@ -72,15 +72,25 @@ func eachLayout(t *testing.T, n int, fn func(t *testing.T, snap *colstore.Snapsh
 	}
 }
 
+func groupLimits(table, serial int) exec.Limits {
+	bounds := exec.DefaultLimits()
+	bounds.TableGroups, bounds.SerialGroups = table, serial
+	return bounds
+}
+
 func checkLayouts(t *testing.T, n int, plan exec.Node, ordered bool, limits ...exec.Limits) {
 	t.Helper()
 	want := reference(syntheticData(t, n).rows, plan, ordered)
-	if len(limits) == 0 {
-		limits = []exec.Limits{exec.DefaultLimits()}
-	}
 	eachLayout(t, n, func(t *testing.T, snap *colstore.Snapshot, workers int) {
+		if len(limits) == 0 {
+			want.run(t, snap, plan, workers, exec.DefaultLimits())
+			return
+		}
 		for _, bounds := range limits {
-			want.run(t, snap, plan, workers, bounds)
+			name := fmt.Sprintf("table=%d/serial=%d/budget=%d", bounds.TableGroups, bounds.SerialGroups, bounds.StageBudget)
+			t.Run(name, func(t *testing.T) {
+				want.run(t, snap, plan, workers, bounds)
+			})
 		}
 	})
 }
@@ -163,7 +173,6 @@ func TestFilters(t *testing.T) {
 			checkLayouts(t, 3000, count, true)
 		})
 	}
-
 }
 
 func TestAggregates(t *testing.T) {
@@ -227,7 +236,6 @@ func TestAggregates(t *testing.T) {
 	for name, plan := range plans {
 		t.Run(name, func(t *testing.T) { checkLayouts(t, 3000, plan, false) })
 	}
-
 }
 
 func TestSpilledAggregates(t *testing.T) {
@@ -244,12 +252,7 @@ func TestSpilledAggregates(t *testing.T) {
 		"by dict":  &exec.Aggregate{Input: &exec.Scan{}, Keys: keys("coll", "nested.x"), Aggs: aggs},
 		"by mixed": &exec.Aggregate{Input: &exec.Scan{}, Keys: keys("n", "kind"), Aggs: aggs},
 	}
-	var configs []exec.Limits
-	for _, limits := range [][2]int{{4, 0}, {1 << 16, 0}, {4, 1 << 20}} {
-		bounds := exec.DefaultLimits()
-		bounds.TableGroups, bounds.SerialGroups = limits[0], limits[1]
-		configs = append(configs, bounds)
-	}
+	configs := []exec.Limits{groupLimits(4, 0), groupLimits(1<<16, 0), groupLimits(4, 1<<20)}
 	for name, plan := range plans {
 		t.Run(name, func(t *testing.T) {
 			checkLayouts(t, 3000, plan, false, configs...)
@@ -290,12 +293,7 @@ func TestSortAndProject(t *testing.T) {
 			named("n", anyOf("n")), named("id", num("id")), named("flag", anyOf("flag")),
 		}}, By: []exec.Order{{Column: "n"}, {Column: "id", Desc: true}}},
 	}
-	var configs []exec.Limits
-	for _, limits := range [][2]int{{1 << 16, 4096}, {8, 0}} {
-		bounds := exec.DefaultLimits()
-		bounds.TableGroups, bounds.SerialGroups = limits[0], limits[1]
-		configs = append(configs, bounds)
-	}
+	configs := []exec.Limits{groupLimits(1<<16, 4096), groupLimits(8, 0)}
 	for name, plan := range plans {
 		t.Run(name, func(t *testing.T) {
 			checkLayouts(t, 3000, plan, true, configs...)
@@ -600,7 +598,6 @@ func TestCountsOfValues(t *testing.T) {
 	for name, plan := range plans {
 		t.Run(name, func(t *testing.T) { checkLayouts(t, 3000, plan, false) })
 	}
-
 }
 
 // TestPickedRows covers First, Last, Earliest and Latest over documents whose
