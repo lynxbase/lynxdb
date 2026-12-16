@@ -116,7 +116,9 @@ func Open(cfg Config) (*DB, error) {
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
-	core, err := columnar.Open(columnar.Config{Dir: cfg.Dir, Store: colstore.StoreOptions{
+	core, err := columnar.Open(columnar.Config{Dir: cfg.Dir, OnDamagedIndex: func(name string, err error) {
+		cfg.Logger.Error("index unavailable at startup", "index", name, "error", err)
+	}, Store: colstore.StoreOptions{
 		DataDir:       cfg.DataDir,
 		TimeFields:    cfg.TimeFields,
 		SortKey:       cfg.SortKey,
