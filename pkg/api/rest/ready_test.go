@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -162,4 +164,25 @@ func TestReadyWhileDraining(t *testing.T) {
 	}
 	checkReady(t, base, "shutting down")
 	getData(t, base+"/health")
+}
+
+func TestIndexOpenFailureReleasesProbeListener(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	if err := os.WriteFile(indexDir(dir), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	srv, err := PrepareServer(Config{Addr: "127.0.0.1:0", DataDir: dir, Logger: testLogger()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Start(t.Context()); err == nil || !strings.Contains(err.Error(), "open database") {
+		t.Fatalf("startup with invalid index directory: %v", err)
+	}
+	var lc net.ListenConfig
+	ln, err := lc.Listen(t.Context(), "tcp", srv.Addr())
+	if err != nil {
+		t.Fatalf("listener still bound after startup failure: %v", err)
+	}
+	ln.Close()
 }

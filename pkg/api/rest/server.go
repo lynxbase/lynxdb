@@ -453,37 +453,33 @@ func (s *Server) Start(ctx context.Context) error {
 	}
 	s.listenAddr.Store(ln.Addr().String())
 	s.httpServer.Handler = s.admitRequests(s.httpServer.Handler)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	served := make(chan error, 1)
-	go func() { served <- s.httpServer.Serve(ln) }()
+	go func() {
+		err := s.httpServer.Serve(ln)
+		if errors.Is(err, http.ErrServerClosed) {
+			err = nil
+		}
+		served <- err
+		cancel()
+	}()
 
 	if err := s.openDatabase(); err != nil {
-		_ = s.httpServer.Close()
-		<-served
-		return err
+		return errors.Join(err, s.httpServer.Close(), <-served)
 	}
 	if ctx.Err() == nil {
 		err = s.startReceivers(ctx)
 	}
-	if err != nil || ctx.Err() != nil {
-		s.shutdown()
-		<-served
-		return err
+	if err == nil && ctx.Err() == nil {
+		s.promMetrics.SetListenerUp("es", true)
+		close(s.ready)
+		s.logger.Info("API server started", "addr", s.Addr())
+		<-ctx.Done()
 	}
-	s.promMetrics.SetListenerUp("es", true)
-	close(s.ready)
-	s.logger.Info("API server started", "addr", s.Addr())
+	s.shutdown()
 
-	select {
-	case <-ctx.Done():
-		s.shutdown()
-		err = <-served
-	case err = <-served:
-		s.shutdown()
-	}
-	if errors.Is(err, http.ErrServerClosed) {
-		return nil
-	}
-	return err
+	return errors.Join(err, <-served)
 }
 
 // startReceivers starts the syslog and OTLP listeners and waits until each
