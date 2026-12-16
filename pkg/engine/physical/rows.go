@@ -82,39 +82,10 @@ func (b *blockingIterator) Close() error {
 func (b *blockingIterator) Next(ctx context.Context) (*pipeline.Batch, error) {
 	if !b.done {
 		budget := mem.BudgetFrom(ctx)
-		var rows []map[string]event.Value
-		for {
-			if err := ctx.Err(); err != nil {
-				b.acct.ReleaseAll()
-
-				return nil, budget.Check(err)
-			}
-			in, err := b.child.Next(ctx)
-			if err != nil {
-				b.acct.ReleaseAll()
-
-				return nil, budget.Check(err)
-			}
-			if in == nil {
-				break
-			}
-			for i := 0; i < in.Len; i++ {
-				prevCap := cap(rows)
-				r := in.Row(i)
-				rows = append(rows, r)
-				if err := b.acct.Add(pipeline.RowBytes(r) + 8*int64(cap(rows)-prevCap)); err != nil {
-					b.acct.ReleaseAll()
-
-					return nil, err
-				}
-			}
-		}
-		if err := b.acct.Flush(); err != nil {
-			b.acct.ReleaseAll()
-
+		rows, err := pipeline.DrainInto(ctx, b.child, &b.acct)
+		if err != nil {
 			return nil, err
 		}
-		var err error
 		b.out, err = b.f(ctx, &b.acct, rows)
 		if err != nil {
 			return nil, budget.Check(err)
@@ -266,7 +237,7 @@ func (z *zipIterator) Next(ctx context.Context) (*pipeline.Batch, error) {
 		return nil, err
 	}
 	if !z.loaded {
-		rows, err := pipeline.CollectAllInto(ctx, z.right, &z.acct)
+		rows, err := pipeline.DrainInto(ctx, z.right, &z.acct)
 		if err != nil {
 			return nil, err
 		}
@@ -457,7 +428,7 @@ func (j *joinIterator) Close() error {
 
 func (j *joinIterator) build(ctx context.Context) error {
 	budget := mem.BudgetFrom(ctx)
-	rows, err := pipeline.CollectAllInto(ctx, j.right, &j.acct)
+	rows, err := pipeline.DrainInto(ctx, j.right, &j.acct)
 	if err != nil {
 		return err
 	}
@@ -580,13 +551,15 @@ func (j *joinIterator) Next(ctx context.Context) (*pipeline.Batch, error) {
 		return nil, err
 	}
 	out := pipeline.NewBatch(j.batch)
+	charged := 0
 	kind := j.spec.Kind
 	for steps := 0; out.Len < j.batch; steps++ {
 		if steps&255 == 0 {
 			if err := budget.Check(ctx.Err()); err != nil {
 				return nil, err
 			}
-			if budget != nil && out.Len > 0 {
+			if budget != nil && out.Len != charged {
+				charged = out.Len
 				if err := j.acct.SetNow(j.buildBytes + j.probeBytes + pipeline.BatchBytes(out)); err != nil {
 					return nil, err
 				}

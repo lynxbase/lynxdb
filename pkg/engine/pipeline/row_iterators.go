@@ -184,6 +184,14 @@ func CollectAllInto(ctx context.Context, iter Iterator, acct *mem.Account) (rows
 			}
 		}
 	}()
+	return DrainInto(ctx, iter, acct)
+}
+
+// DrainInto collects the remaining rows of an initialized iterator. The
+// caller owns the account and must close the iterator, including on error.
+func DrainInto(ctx context.Context, iter Iterator, acct *mem.Account) ([]map[string]event.Value, error) {
+	budget := mem.BudgetFrom(ctx)
+	var rows []map[string]event.Value
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, budget.Check(err)
@@ -196,6 +204,9 @@ func CollectAllInto(ctx context.Context, iter Iterator, acct *mem.Account) (rows
 			break
 		}
 		for i := 0; i < batch.Len; i++ {
+			if i&1023 == 0 && ctx.Err() != nil {
+				return nil, budget.Check(ctx.Err())
+			}
 			prevCap := cap(rows)
 			r := batch.Row(i)
 			rows = append(rows, r)
