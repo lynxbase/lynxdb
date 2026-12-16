@@ -149,6 +149,22 @@ func runServer(cmd *cobra.Command, args []string) error {
 		cliOverrides = append(cliOverrides, "--tls-key")
 	}
 
+	// Hold the data directory before touching anything in it, so a second
+	// server on the same directory exits here and leaves the PID file and
+	// the part files to the first one. An empty data_dir is a temporary
+	// directory of its own, so there is nothing to share.
+	if cfg.DataDir != "" {
+		lock, err := acquireDataDirLock(cfg.DataDir)
+		if err != nil {
+			return err
+		}
+		defer func() {
+			if err := lock.Close(); err != nil {
+				slog.Warn("failed to release the data directory lock", "path", cfg.DataDir, "error", err)
+			}
+		}()
+	}
+
 	pidPath := config.PIDFilePath(cfg.DataDir)
 	if err := writePIDFile(pidPath); err != nil {
 		return err
