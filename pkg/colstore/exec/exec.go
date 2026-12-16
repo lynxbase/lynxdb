@@ -189,7 +189,7 @@ func Supports(snap *colstore.Snapshot, plan Node) error {
 // limit ends the scan once that many rows were handed over, and so does an
 // error of fn, which Each returns.
 func Each(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options, fn func(*Result) error) error {
-	q, err := compile(snap, plan)
+	q, err := compileContext(ctx, snap, plan)
 	if err != nil {
 		return err
 	}
@@ -266,7 +266,7 @@ func Run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options) 
 }
 
 func run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options, allowRowTop bool) (*Result, error) {
-	q, err := compile(snap, plan)
+	q, err := compileContext(ctx, snap, plan)
 	if err != nil {
 		return nil, err
 	}

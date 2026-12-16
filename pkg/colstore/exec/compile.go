@@ -1,6 +1,7 @@
 package exec
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"maps"
@@ -194,6 +195,12 @@ type sexpr struct {
 }
 
 func compile(snap *colstore.Snapshot, plan Node) (*query, error) {
+	return compileContext(context.Background(), snap, plan)
+}
+func compileContext(ctx context.Context, snap *colstore.Snapshot, plan Node) (*query, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	q := &query{snap: snap, pathIdx: map[string]int{}}
 	n := plan
 	srt, _ := n.(*Sort)
@@ -252,7 +259,10 @@ func compile(snap *colstore.Snapshot, plan Node) (*query, error) {
 			return nil, err
 		}
 		if q.agg.chart == nil && !q.agg.chartDrop {
-			q.ordered = q.planOrdered(snap, filter)
+			q.ordered = q.planOrdered(ctx, snap, filter)
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 		}
 		if !q.agg.chartDrop {
 			if keys := timeKeysOf(q); keys != nil {

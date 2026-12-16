@@ -2,7 +2,10 @@ package colstore
 
 import (
 	"cmp"
+	"context"
 	"slices"
+
+	"github.com/lynxbase/lynxdb/internal/querysort"
 )
 
 // unitRun is a stretch of the units of a scan, as they are listed, that are
@@ -26,6 +29,7 @@ const heapShare = 8
 // that are in order as they are listed, which are the parts of a table kept
 // in the order of time and a block or two each of one kept in another.
 type unitQueue struct {
+	ctx    context.Context
 	units  []scanUnit
 	latest bool
 	// out holds the units given so far, in order, in room for all.
@@ -59,17 +63,26 @@ func (q *unitQueue) reset(units []scanUnit, latest bool) {
 	q.out = slices.Grow(q.out[:0], len(units))
 	runs := q.runs[:0]
 	for i, n := 0, len(units); i < n; {
+		if i&4095 == 0 && q.ctx != nil && q.ctx.Err() != nil {
+			return
+		}
 		j := i + 1
 		if j < n && q.key(j) < q.key(i) {
 			// Units of one time keep their order, so a run that is taken
 			// downwards holds none.
 			for j < n && q.key(j) < q.key(j-1) {
 				j++
+				if j&4095 == 0 && q.ctx != nil && q.ctx.Err() != nil {
+					return
+				}
 			}
 			runs = append(runs, unitRun{key: q.key(j - 1), at: int32(j - 1), end: int32(i - 1)})
 		} else {
 			for j < n && q.key(j) >= q.key(j-1) {
 				j++
+				if j&4095 == 0 && q.ctx != nil && q.ctx.Err() != nil {
+					return
+				}
 			}
 			runs = append(runs, unitRun{key: q.key(i), at: int32(i), end: int32(j)})
 		}
@@ -77,6 +90,9 @@ func (q *unitQueue) reset(units []scanUnit, latest bool) {
 	}
 	q.runs, q.short = runs, len(runs) > len(units)/4
 	for i := len(runs)/2 - 1; i >= 0; i-- {
+		if i&4095 == 0 && q.ctx != nil && q.ctx.Err() != nil {
+			return
+		}
 		q.down(i)
 	}
 }
@@ -93,6 +109,9 @@ func (q *unitQueue) fill(k int) int {
 		return q.sortRest()
 	}
 	for len(q.out) < k {
+		if len(q.out)&1023 == 0 && q.ctx != nil && q.ctx.Err() != nil {
+			return len(q.out)
+		}
 		r := &q.runs[0]
 		q.out = append(q.out, q.units[r.at])
 		if r.end > r.at {
@@ -122,13 +141,16 @@ func (q *unitQueue) sortRest() int {
 			step = -1
 		}
 		for at := r.at; at != r.end; at += step {
+			if len(q.out)&1023 == 0 && q.ctx != nil && q.ctx.Err() != nil {
+				return len(q.out)
+			}
 			q.out = append(q.out, q.units[at])
 		}
 	}
 	q.runs = q.runs[:0]
 	latest := q.latest
 	// The units are listed part by part and block by block.
-	slices.SortFunc(q.out[given:], func(a, b scanUnit) int {
+	if err := querysort.Sort(q.ctx, q.out[given:], func(a, b scanUnit) int {
 		ka, kb := a.first, b.first
 		if latest {
 			ka, kb = b.last, a.last
@@ -141,8 +163,9 @@ func (q *unitQueue) sortRest() int {
 		}
 
 		return cmp.Compare(a.block, b.block)
-	})
-
+	}); err != nil {
+		return given
+	}
 	return len(q.out)
 }
 

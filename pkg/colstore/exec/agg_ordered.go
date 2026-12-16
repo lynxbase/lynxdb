@@ -179,7 +179,7 @@ func (p *pred) anyColumn() bool {
 
 // planOrdered returns how to aggregate in key order, or nil when the plan or
 // the snapshot does not allow it.
-func (q *query) planOrdered(snap *colstore.Snapshot, filter *Expr) *orderedPlan {
+func (q *query) planOrdered(ctx context.Context, snap *colstore.Snapshot, filter *Expr) *orderedPlan {
 	ap := q.agg
 	if snap == nil || filter == nil || len(snap.Parts()) == 0 {
 		return nil
@@ -381,7 +381,7 @@ func (q *query) planOrdered(snap *colstore.Snapshot, filter *Expr) *orderedPlan 
 	for i, pos := range o.parts {
 		group[i] = sortKey[pos]
 	}
-	key, ok := snap.PlanKeyRanges(filterKey, group)
+	key, ok := snap.PlanKeyRangesContext(ctx, filterKey, group)
 	if !ok || tokenShare(key, tokens) < orderedTokenShare {
 		return nil
 	}
@@ -1494,12 +1494,18 @@ func (x *execution) runOrdered(ctx context.Context, snap *colstore.Snapshot) (*R
 			ranges = o.key.Blocks
 		}
 		scan = o.key.BlockRanges(ranges, o.columns...)
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		seq = make(map[*colstore.KeyRange]int, len(scan.Ranges))
 		for i := range scan.Ranges {
 			seq[&scan.Ranges[i]] = i
 		}
 	} else {
 		scan = o.key.Ranges(ranges, o.columns...)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	ows := make([]*orderedWorker, workers)
 	err := scan.Run(ctx, workers, func(n int, kr *colstore.KeyRange, b *part.Block) error {

@@ -325,8 +325,8 @@ func TestKeyBlocksMatchesNaive(t *testing.T) {
 				in[i] = candidates[rng.Intn(len(candidates))]
 			}
 		}
-		ranges := (KeyFilter{InPath: "tag", In: in}).ranges()
-		got := keyBlocks(nil, p, ranges)
+		ranges := (KeyFilter{InPath: "tag", In: in}).ranges(t.Context())
+		got := keyBlocks(t.Context(), nil, p, ranges)
 		want := naive(ranges)
 		if !slices.Equal(got, want) {
 			t.Fatalf("trial %d: keyBlocks=%v, want %v", trial, got, want)
