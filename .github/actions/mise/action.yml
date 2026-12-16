@@ -14,7 +14,7 @@ runs:
   steps:
     - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
-        path: ${{ runner.os == 'macOS' && '~/Library/Caches/mise/downloads-cas' || '~/.cache/mise/downloads-cas' }}
+        path: ~/.cache/mise/downloads-cas
         key: mise-downloads-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('mise.lock') }}
     - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
       with:
@@ -26,7 +26,7 @@ runs:
       with:
         path: |
           ~/go/pkg/mod
-          ${{ runner.os == 'macOS' && '~/Library/Caches/go-build' || '~/.cache/go-build' }}
+          ~/.cache/go-build
         key: go-${{ inputs.go-cache-key }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('mise.lock', 'go.sum') }}
         restore-keys: |
           go-${{ inputs.go-cache-key }}-${{ runner.os }}-${{ runner.arch }}-

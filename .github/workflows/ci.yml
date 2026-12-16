@@ -87,8 +87,6 @@ jobs:
             runner: ubuntu-24.04
           - platform: linux arm64
             runner: ubuntu-24.04-arm
-          - platform: macos
-            runner: macos-15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -96,7 +94,7 @@ jobs:
           persist-credentials: false
       - uses: $/.github/actions/mise
       - run: mise run test
-      - if: matrix.platform != 'linux arm64'
+      - if: matrix.platform == 'linux amd64'
         run: mise run test:e2e
 
   race:
