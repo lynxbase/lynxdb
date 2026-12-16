@@ -1017,6 +1017,9 @@ func (w *ValueSetWriter) Flush() error {
 // [minHex, maxHex], and builds sorted token-filter hashes when StringLen() <=
 // 65,536.
 func (s *ValueSet) Freeze(ctx context.Context) error {
+	if ctx != nil && ctx.Err() != nil {
+		return s.budget.Check(ctx.Err())
+	}
 	if s.frozen {
 		return nil
 	}
@@ -1029,6 +1032,9 @@ func (s *ValueSet) Freeze(ctx context.Context) error {
 	hasHex := false
 	var minHex, maxHex [2]uint64
 	for i := range s.hexShards {
+		if i&255 == 0 && ctx != nil && ctx.Err() != nil {
+			return s.budget.Check(ctx.Err())
+		}
 		sh := &s.hexShards[i]
 		sh.baseID = id
 		id += sh.count
@@ -1061,6 +1067,9 @@ func (s *ValueSet) Freeze(ctx context.Context) error {
 
 	if s.genShards != nil {
 		for i := range s.genShards {
+			if i&255 == 0 && ctx != nil && ctx.Err() != nil {
+				return s.budget.Check(ctx.Err())
+			}
 			sh := &s.genShards[i]
 			sh.baseID = id
 			id += sh.count

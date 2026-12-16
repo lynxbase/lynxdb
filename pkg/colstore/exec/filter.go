@@ -430,6 +430,9 @@ func (w *worker) evalAtLeast(p *pred, depth int) (verdict, error) {
 	clear(counts)
 	next := &w.sels[depth+1]
 	for _, a := range p.args {
+		if err := w.x.check(); err != nil {
+			return none, err
+		}
 		if w.decide(a) != some {
 			continue
 		}
@@ -607,6 +610,9 @@ func (w *worker) evalAny(p *pred, depth int) (verdict, error) {
 	}
 	cands := w.anyRefs[:0]
 	for i := range cols {
+		if err := w.x.check(); err != nil {
+			return none, err
+		}
 		ref := &cols[i]
 		if len(w.q.excluded) > 0 && w.q.excluded.Hides(w.p.Paths()[ref.PathID]) {
 			continue
@@ -652,6 +658,9 @@ func (w *worker) evalAny(p *pred, depth int) (verdict, error) {
 	clear(m)
 	hit := false
 	for _, ref := range cands {
+		if err := w.x.check(); err != nil {
+			return none, err
+		}
 		inside := ref.Kind == vec.KindVariant
 		if handled, found, every, err := w.anyListed(p, ref, inside, m, depth); err != nil {
 			return none, err
@@ -1063,6 +1072,9 @@ func (w *worker) eval(p *pred, depth int) (verdict, error) {
 func (w *worker) evalAnd(p *pred, depth int, have bool) (verdict, error) {
 	// A block that any argument rules out is left before a column is decoded.
 	for _, a := range p.args {
+		if err := w.x.check(); err != nil {
+			return none, err
+		}
 		if w.decide(a) == none {
 			return none, nil
 		}
@@ -1072,6 +1084,9 @@ func (w *worker) evalAnd(p *pred, depth int, have bool) (verdict, error) {
 	// the rows they leave, none at times, are all that the others search.
 	for _, first := range [2]bool{true, false} {
 		for _, a := range p.args {
+			if err := w.x.check(); err != nil {
+				return none, err
+			}
 			listed, err := w.isListed(a)
 			if err != nil {
 				return none, err
@@ -1666,6 +1681,9 @@ func (w *worker) empty(s *selection) bool {
 
 func (w *worker) evalOr(p *pred, depth int) (verdict, error) {
 	for _, a := range p.args {
+		if err := w.x.check(); err != nil {
+			return none, err
+		}
 		if w.decide(a) == all {
 			return all, nil
 		}
@@ -1675,6 +1693,9 @@ func (w *worker) evalOr(p *pred, depth int) (verdict, error) {
 	// done marks the arguments evaluated with their group of words.
 	var done uint64
 	for g := range p.words {
+		if err := w.x.check(); err != nil {
+			return none, err
+		}
 		target := depth
 		if have {
 			target = depth + 1
@@ -1698,6 +1719,9 @@ func (w *worker) evalOr(p *pred, depth int) (verdict, error) {
 		}
 	}
 	for i, a := range p.args {
+		if err := w.x.check(); err != nil {
+			return none, err
+		}
 		if done&(1<<i) != 0 || w.decide(a) == none {
 			continue
 		}

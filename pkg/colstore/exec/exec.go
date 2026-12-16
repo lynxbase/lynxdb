@@ -103,6 +103,9 @@ func (s *otherGroups) release() {
 // check runs at block and merge batch boundaries. A memory limit can
 // cancel the context too, so report the budget error first.
 func (x *execution) check() error {
+	if x == nil {
+		return nil
+	}
 	if x.ctx != nil {
 		return x.budget.Check(x.ctx.Err())
 	}

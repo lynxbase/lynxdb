@@ -369,14 +369,21 @@ func (x *execution) finish(snap *colstore.Snapshot, sinks []*sink) ([]Column, in
 		return nil, 0, err
 	}
 	var having havingEval
-	post := postEval{rows: x.rows}
+	having.post.x = x
+	post := postEval{x: x, rows: x.rows}
 	out := raw
 	if q.having != nil && n > 0 {
 		out = having.run(q, out, n)
+		if err := x.check(); err != nil {
+			return nil, 0, err
+		}
 		n = out[0].len()
 	}
 	if q.post != nil {
 		out = post.run(q, out, n)
+		if err := x.check(); err != nil {
+			return nil, 0, err
+		}
 	}
 	var last sink
 	last.initFinal(q)
