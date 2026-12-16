@@ -831,6 +831,11 @@ func TestQueryTimeout(t *testing.T) {
 		}
 	}
 	t.Setenv(LYNXDB_QUERY_TIMEOUT, "15s")
+	for _, entry := range Entries(path) {
+		if entry.Key == "query.timeout" && (entry.Source != "env var" || entry.Value != "15s") {
+			t.Fatalf("timeout entry: %+v", entry)
+		}
+	}
 	cfg, _, err := Load(path)
 	if err != nil {
 		t.Fatal(err)

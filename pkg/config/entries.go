@@ -42,11 +42,11 @@ func EntriesWithCLI(configPath string, cli []CLIOverride) []Entry {
 
 	// Load file-only config (without env overlays) to detect file sources.
 	path, _ := resolveConfigPath(configPath)
-	var fileCfg Config
+	fileCfg := DefaultConfig()
 	hasFile := false
 	if path != "" {
 		if data, err := os.ReadFile(path); err == nil {
-			if err := yaml.Unmarshal(data, &fileCfg); err == nil {
+			if err := yaml.Unmarshal(data, fileCfg); err == nil {
 				hasFile = true
 			}
 		}
