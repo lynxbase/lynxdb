@@ -90,6 +90,7 @@ func NewServer(cfg Config) (*Server, error) {
 		NoWordIndex:    !cfg.Storage.WordIndexOn(),
 		MaxConcurrent:  cfg.Query.MaxConcurrent,
 		MaxMemory:      int64(cfg.Query.MaxMemory),
+		QueryTimeout:   cfg.Query.Timeout.Duration(),
 		JobTTL:         cfg.Query.JobTTL,
 		Logger:         cfg.Logger,
 	})
@@ -118,6 +119,7 @@ func newServer(cfg Config, db *database.DB) (*Server, error) {
 		if cfg.Storage.Partition > 0 {
 			runtimeCfg.Storage = cfg.Storage
 		}
+		runtimeCfg.Query.Timeout = cfg.Query.Timeout
 		if cfg.Query.SyncTimeout > 0 {
 			runtimeCfg.Query = cfg.Query
 		} else if cfg.Query.MaxMemory > 0 {

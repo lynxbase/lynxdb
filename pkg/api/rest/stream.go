@@ -24,6 +24,7 @@ type queryStreamRequest struct {
 	Limit    *int            `json:"limit"`
 	Offset   *int            `json:"offset"`
 	Format   *string         `json:"format"`
+	Timeout  queryTimeout    `json:"timeout"`
 	Wait     *float64        `json:"wait"`
 }
 
@@ -36,6 +37,7 @@ func (r queryStreamRequest) toQueryRequest() QueryRequest {
 		To:       r.To,
 		Earliest: r.Earliest,
 		Latest:   r.Latest,
+		Timeout:  r.Timeout,
 	}
 }
 
@@ -118,8 +120,7 @@ func (s *Server) handleQueryStream(w http.ResponseWriter, r *http.Request) {
 		writeQueryStream(w, r, res, took)
 	})
 	if err != nil {
-		code, _ := queryErrorCode(err)
-		s.promMetrics.RecordQuery(rt, time.Since(start), string(code))
+		s.recordQuery(rt, time.Since(start), err)
 		respondQueryFailure(w, err, cq.c.PolicyID != [32]byte{})
 	}
 }
