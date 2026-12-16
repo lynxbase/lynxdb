@@ -63,24 +63,36 @@ func (q *unitQueue) reset(units []scanUnit, latest bool) {
 	q.out = slices.Grow(q.out[:0], len(units))
 	runs := q.runs[:0]
 	for i, n := 0, len(units); i < n; {
-		if i&4095 == 0 && q.ctx != nil && q.ctx.Err() != nil {
+		if len(runs)&4095 == 0 && q.ctx != nil && q.ctx.Err() != nil {
 			return
 		}
 		j := i + 1
 		if j < n && q.key(j) < q.key(i) {
 			// Units of one time keep their order, so a run that is taken
 			// downwards holds none.
-			for j < n && q.key(j) < q.key(j-1) {
-				j++
-				if j&4095 == 0 && q.ctx != nil && q.ctx.Err() != nil {
+			for {
+				end := min(j+8192, n)
+				for j < end && q.key(j) < q.key(j-1) {
+					j++
+				}
+				if j < end || j == n {
+					break
+				}
+				if q.ctx != nil && q.ctx.Err() != nil {
 					return
 				}
 			}
 			runs = append(runs, unitRun{key: q.key(j - 1), at: int32(j - 1), end: int32(i - 1)})
 		} else {
-			for j < n && q.key(j) >= q.key(j-1) {
-				j++
-				if j&4095 == 0 && q.ctx != nil && q.ctx.Err() != nil {
+			for {
+				end := min(j+8192, n)
+				for j < end && q.key(j) >= q.key(j-1) {
+					j++
+				}
+				if j < end || j == n {
+					break
+				}
+				if q.ctx != nil && q.ctx.Err() != nil {
 					return
 				}
 			}

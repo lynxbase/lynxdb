@@ -29,7 +29,7 @@ func order[T any](ctx context.Context, a []T, cmp func(T, T) int, stable bool) e
 		slices.SortStableFunc(a, cmp)
 		return nil
 	}
-	if !stable && len(a) <= 8192 {
+	if !stable && len(a) <= 65536 {
 		slices.SortFunc(a, cmp)
 		return nil
 	}
