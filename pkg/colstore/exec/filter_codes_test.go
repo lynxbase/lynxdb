@@ -20,6 +20,7 @@ import (
 // rows pass, a string is tested by its code, and a pattern that the layout
 // of a dictionary rules out reads none of its strings.
 func TestCodesFilterAsStringsDo(t *testing.T) {
+	t.Parallel()
 	docs := accountDocs(60000)
 	some, other := accountID(3), accountID(700)
 	word := some[len("did:plc:"):]
@@ -85,19 +86,19 @@ func TestCodesFilterAsStringsDo(t *testing.T) {
 			t.Fatal("no block stores the column with gaps as codes")
 		}
 		for _, c := range cases {
-			for _, workers := range []int{1, 4} {
-				answer := func(snap *colstore.Snapshot) ([]string, *exec.Result) {
-					res, err := exec.Run(context.Background(), snap, c.plan, exec.Options{Workers: workers, Forgetful: true})
-					if err != nil {
-						t.Fatalf("%s: %v", c.name, err)
-					}
-					out := namedRows(res)
-					slices.Sort(out)
-
-					return out, res
+			answer := func(snap *colstore.Snapshot, workers int) ([]string, *exec.Result) {
+				res, err := exec.Run(context.Background(), snap, c.plan, exec.Options{Workers: workers, Forgetful: true})
+				if err != nil {
+					t.Fatalf("%s: %v", c.name, err)
 				}
-				want, _ := answer(was)
-				got, res := answer(is)
+				out := namedRows(res)
+				slices.Sort(out)
+
+				return out, res
+			}
+			want, _ := answer(was, 1)
+			for _, workers := range []int{1, 4} {
+				got, res := answer(is, workers)
 				if empty := len(want) == 0 || (len(want) == 1 && want[0] == "rows=0"); empty != c.empty {
 					t.Fatalf("%s: the rows are %v, so the query does not test what it means to", c.name, first(want))
 				}
@@ -122,6 +123,7 @@ func TestCodesFilterAsStringsDo(t *testing.T) {
 // read: the rows are those of the same parts stored block by block, and the
 // pages of the dictionaries are asked for.
 func TestWholeRowsOfCodesAskAhead(t *testing.T) {
+	t.Parallel()
 	docs := accountDocs(60000)
 	parts := []codedPart{{shared: true}, {shared: true, first: 900}, {}}
 	plain := codedTable(t, docs, 4096, make([]codedPart, len(parts)))
@@ -181,6 +183,7 @@ func TestWholeRowsOfCodesAskAhead(t *testing.T) {
 // case: the layout of the dictionary holds their bytes as they are stored,
 // which are not those of the lowered text.
 func TestLoweredTokenTestsReadPackedStrings(t *testing.T) {
+	t.Parallel()
 	const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
 	code := func(n int) string {
 		rng := rand.New(rand.NewPCG(uint64(n), 7))
