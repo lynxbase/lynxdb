@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/lynxbase/lynxdb/pkg/auth"
 	"github.com/lynxbase/lynxdb/pkg/database"
 	"github.com/lynxbase/lynxdb/pkg/engine/columnar"
 	"github.com/lynxbase/lynxdb/pkg/engine/physical"
@@ -49,6 +50,9 @@ func compileQuery(w http.ResponseWriter, r *http.Request, src string, req QueryR
 		return nil, false
 	}
 
+	if key := auth.KeyInfoFromContext(r.Context()); key != nil {
+		opts.KeyID = key.ID
+	}
 	return &compiledQuery{src: src, c: c, opts: opts}, true
 }
 
@@ -108,6 +112,8 @@ func queryErrorCode(err error) (ErrorCode, int) {
 	var ue *physical.UnsupportedError
 	var me *mem.LimitError
 	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return ErrCodeQueryTimeout, http.StatusUnprocessableEntity
 	case errors.As(err, &me):
 		return ErrCodeQueryMemoryLimit, http.StatusUnprocessableEntity
 	case errors.As(err, &ue):
@@ -141,6 +147,8 @@ func respondQueryFailure(w http.ResponseWriter, err error, restricted bool) {
 func queryErrorMessage(code ErrorCode, err error, restricted bool) string {
 	if restricted {
 		switch code {
+		case ErrCodeQueryTimeout:
+			return "restricted query timed out"
 		case ErrCodeExecutionError:
 			return "restricted query execution failed"
 		case ErrCodeQueryMemoryLimit:

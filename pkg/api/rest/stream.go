@@ -125,22 +125,29 @@ func (s *Server) handleQueryStream(w http.ResponseWriter, r *http.Request) {
 
 	startStream(w)
 
-	flusher, _ := w.(http.Flusher)
+	controller := http.NewResponseController(w)
+	ctx := r.Context()
 	const flushBytes = 1 << 20
 	var buf []byte
 	write := func() bool {
+		if ctx.Err() != nil {
+			return false
+		}
 		if _, err := w.Write(buf); err != nil {
 			slog.Warn("rest: stream write failed", "error", err)
 			return false
 		}
-		if flusher != nil {
-			flusher.Flush()
+		if err := controller.Flush(); err != nil {
+			return false
 		}
 		buf = buf[:0]
 		return true
 	}
 	n := res.Len()
 	for i := 0; i < n; i++ {
+		if i&255 == 0 && ctx.Err() != nil {
+			return
+		}
 		buf = append(res.AppendJSON(buf, i), '\n')
 		if len(buf) >= flushBytes && !write() {
 			return
