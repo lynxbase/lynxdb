@@ -152,6 +152,18 @@ func testdataPath(rel string) string {
 func newTestServer(t *testing.T) string {
 	t.Helper()
 
+	url, stop := startTestServer(t)
+	t.Cleanup(func() {
+		if err := stop(); err != nil {
+			t.Error(err)
+		}
+	})
+
+	return url
+}
+
+func startTestServer(t *testing.T) (string, func() error) {
+	t.Helper()
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError}))
 
 	srv, err := rest.NewServer(rest.Config{
@@ -163,15 +175,13 @@ func newTestServer(t *testing.T) string {
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
-	startDone := make(chan struct{})
-
+	startDone := make(chan error, 1)
 	go func() {
-		defer close(startDone)
-		if srvErr := srv.Start(ctx); srvErr != nil {
-			if ctx.Err() == nil {
-				t.Logf("server error: %v", srvErr)
-			}
+		err := srv.Start(ctx)
+		if ctx.Err() != nil {
+			err = nil
 		}
+		startDone <- err
 	}()
 
 	srv.WaitReady()
@@ -193,22 +203,22 @@ func newTestServer(t *testing.T) string {
 		}
 
 		if healthCtx.Err() != nil {
+			cancel()
 			t.Fatalf("server did not become healthy within 10s")
 		}
 
 		runtime.Gosched()
 	}
 
-	t.Cleanup(func() {
+	return baseURL, func() error {
 		cancel()
 		select {
-		case <-startDone:
+		case err := <-startDone:
+			return err
 		case <-time.After(30 * time.Second):
-			t.Fatal("server did not shut down within 30s")
+			return fmt.Errorf("server did not shut down within 30s")
 		}
-	})
-
-	return baseURL
+	}
 }
 
 // ingestTestData reads a file and POSTs its content to the server's raw ingest
