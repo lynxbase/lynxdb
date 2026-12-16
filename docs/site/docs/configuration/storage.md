@@ -11,6 +11,7 @@ The `storage` section sets defaults for new indexes and the flush interval for a
 |-----|---------|---------|-------------|
 | `data_dir` | `LYNXDB_DATA_DIR` | `$XDG_DATA_HOME/lynxdb` or `~/.local/share/lynxdb` | Root directory of the indexes. Empty keeps them in a temporary directory that is removed at shutdown. |
 | `retention` | `LYNXDB_RETENTION` | `7d` | How long events are kept. `0` keeps them all. |
+| `storage.min_free_space` | `LYNXDB_STORAGE_MIN_FREE_SPACE` | `0` | Report degraded health below this much free space on the index volume, for example `2gb`. Zero disables the check. The threshold does not block ingest. |
 | `storage.partition` | `LYNXDB_STORAGE_PARTITION` | `24h` (shown as `1d`) | Default partition width for a new index. `0` means `24h`. |
 | `storage.flush_interval` | `LYNXDB_STORAGE_FLUSH_INTERVAL` | `0s` | Age at which buffered input becomes eligible for a timed flush. `0` means one second. |
 | `storage.time_fields` | `LYNXDB_STORAGE_TIME_FIELDS` | `[_time, timestamp, "@timestamp", time, ts]` | Default timestamp field paths for new indexes, tried in this order. Use a comma-separated list in the environment variable. |

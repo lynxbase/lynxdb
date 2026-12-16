@@ -16,13 +16,13 @@ curl http://localhost:3100/health
 ```
 
 ```json
-{"data":{"status":"healthy","version":"dev"}}
+{"data":{"status":"healthy","reasons":[],"version":"dev"}}
 ```
 
-It answers `200 OK` while the server accepts requests. Use it for load balancer health checks, Kubernetes liveness and readiness probes, and uptime monitoring. `lynxdb status` calls the same endpoint and exits non-zero when the server is unreachable or not healthy:
+The HTTP code stays `200 OK` while the server accepts requests. For a check that also fails on `degraded` or `unhealthy`, run [`lynxdb health`](../cli/status.md#health).
 
 ```bash
-lynxdb status --quiet > /dev/null || echo "lynxdb is down"
+lynxdb health --quiet --timeout 3s || echo "LynxDB health check failed"
 ```
 
 ## Server Status
@@ -38,6 +38,7 @@ curl -s http://localhost:3100/api/v1/status
   "data": {
     "events": {"total": 60},
     "health": "healthy",
+    "reasons": [],
     "queries": {"active": 0},
     "retention": {"oldest_event": "2026-02-10T08:12:03Z"},
     "storage": {"used_bytes": 6803},
@@ -112,6 +113,19 @@ lynxdb indexes                # one row per index: events, bytes, parts, first a
 ## Prometheus Metrics
 
 `GET /metrics` serves the Prometheus text format without authentication. Besides the standard `go_*` and `process_*` series, it exports these LynxDB series. A series with labels appears once it has been recorded.
+
+### Health reasons
+
+Use the PromQL expression `lynxdb_health_reason == 1` to alert on each active problem. The server samples the gauge at scrape time. Each reason returns to 0 when it clears.
+
+| `reason` | When it is active |
+|---|---|
+| `low_disk_space` | Free bytes on the index volume fall below [`storage.min_free_space`](../configuration/storage.md). |
+| `disk_space_unknown` | The free space check is configured and the volume cannot be checked. |
+| `index_unavailable` | Startup set an index aside. Check the server log for the index name, restore the files and restart. |
+| `write_failed` | A flush awaits a successful retry, a storage error prevented index creation, or the manifest cannot accept changes. A successful index creation clears the creation error. A failed manifest that cannot roll back requires a restart after repair. |
+| `retention_failed` | The last retention pass failed on at least one index. The server retries every minute. |
+| `merge_backlog` | An index has at least 64 runs due for merging, the threshold at which merges stop yielding to ingest. |
 
 ### Ingest
 

@@ -18,10 +18,16 @@ curl -s localhost:3100/health
 ```
 
 ```json
-{"data": {"status": "healthy", "version": "dev"}}
+{"data": {"status": "degraded", "reasons": ["free disk space below the minimum"], "version": "dev"}}
 ```
 
-A server that answers is healthy; `status` is always `healthy`. `version` is the version of the binary, `dev` for a build from source.
+The server answers `200 OK` while it can serve requests, including when storage is unhealthy. Use the HTTP code for liveness. Check `data.status` for storage problems or run [`lynxdb health`](../cli/status.md#health).
+
+- `healthy` means `reasons` is empty.
+- `degraded` reports low or unknown free space, an index set aside at startup, a failed retention pass or a merge backlog.
+- `unhealthy` reports a write failure. The response includes all other active reasons too.
+
+The [health metrics](../operations/monitoring.md#health-reasons) describe when each reason clears. `version` is the version of the binary, `dev` for a build from source.
 
 ## GET /metrics
 
@@ -29,6 +35,7 @@ Prometheus text metrics, outside `/api/v1` and without authentication. Besides t
 
 | Metric | Labels | Description |
 |---|---|---|
+| `lynxdb_health_reason` | `reason` | Gauge, 1 while the problem is active and 0 otherwise |
 | `lynxdb_query_duration_seconds` | `result_type` | Histogram of query durations |
 | `lynxdb_query_errors_total` | `type` | Failed queries by error code |
 | `lynxdb_ingest_events_total` | | Events ingested |
@@ -64,6 +71,7 @@ curl -s localhost:3100/api/v1/status
     "version": "dev",
     "uptime_seconds": 137,
     "health": "healthy",
+    "reasons": [],
     "storage": {"used_bytes": 53424},
     "events": {"total": 1060},
     "queries": {"active": 0},
@@ -74,6 +82,7 @@ curl -s localhost:3100/api/v1/status
 
 | Field | Description |
 |---|---|
+| `health`, `reasons` | The same status and reasons as `GET /health` |
 | `storage.used_bytes` | Size of the files of every index |
 | `events.total` | Events stored |
 | `queries.active` | Admitted queries, including streams and jobs still stopping |

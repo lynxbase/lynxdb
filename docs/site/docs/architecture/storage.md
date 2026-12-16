@@ -189,7 +189,9 @@ On startup the store reads and validates the manifest and opens the part files n
 | Damaged manifest record, manifest shorter than an applicable mark, or finished parts with no manifest | Fail to open the store. |
 | A live part is missing, has an unsupported format, or its metadata fails validation | Fail to open before removing or moving any unreferenced parts. Corruption in a data chunk can also surface later when a query reads it. |
 
-A valid index directory without a readable `settings.json` also prevents the database from opening. Backups need the whole index directory, including its settings.
+If a manifest is damaged or names a missing or unreadable part, the server logs the error and sets that index aside. It serves the other indexes and reports `index_unavailable` on [`/metrics`](../operations/monitoring.md#health-reasons). Writes to the unavailable index and queries that include it, even through a wildcard, fail until you repair the files and restart.
+
+A valid index directory without a readable `settings.json` prevents the database from opening. Backups need the whole index directory, including its settings.
 
 The end marks are updated after the manifest sync and are themselves unsynced. They help detect a manifest that lost records, including after a rewrite, while allowing a mark to lag the manifest. The recovery procedure restores the committed part set. It has no event journal from which to restore uncommitted rows.
 
