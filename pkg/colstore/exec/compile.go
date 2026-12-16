@@ -14,6 +14,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/colstore/regex"
 	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
 	"github.com/lynxbase/lynxdb/pkg/colstore/tokenfilter"
+	"github.com/lynxbase/lynxdb/pkg/ir"
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
 
@@ -29,10 +30,11 @@ const kindSlots = 6
 
 // query is a plan bound to the snapshot it runs over.
 type query struct {
-	snap    *colstore.Snapshot
-	objects map[string][]int
-	paths   []string
-	pathIdx map[string]int
+	excluded ir.HiddenFields
+	snap     *colstore.Snapshot
+	objects  map[string][]int
+	paths    []string
+	pathIdx  map[string]int
 	// values, words, and lengths mark, by path, the paths whose values the plan
 	// reads while scanning blocks, those whose words the filter looks up in an
 	// index, and those whose string byte lengths alone suffice. filterAhead and
@@ -216,6 +218,18 @@ func compile(snap *colstore.Snapshot, plan Node) (*query, error) {
 	if !ok || scan == nil {
 		return nil, unsupported("a plan is a scan, then an optional aggregate, projection and sort")
 	}
+	q.excluded = scan.Hidden
+	// An object with partially visible members needs recursive projection.
+	// Neither a word list nor a raw variant can answer for that object.
+	if len(scan.Hidden) > 0 && snap != nil {
+		for _, h := range snap.Parts() {
+			for _, path := range h.Paths() {
+				if path == shred.RestPath || scan.Hidden.Partial(path) {
+					return nil, unsupported("hide inside a stored object")
+				}
+			}
+		}
+	}
 	filter := q.rewriteShreddedFilter(scan.Filter)
 	q.minT, q.maxT, q.timed = timeRange(filter)
 	if filter != nil {
@@ -226,7 +240,7 @@ func compile(snap *colstore.Snapshot, plan Node) (*query, error) {
 		q.filter, q.filtered = p, len(q.paths)
 		q.opts = pushdown(snap, filter)
 		// A filter with a long name costs more to look up than it saves.
-		if name, ok := condition(nil, filter); ok && len(name) <= maxCondition {
+		if name, ok := condition(nil, filter); ok && len(scan.Hidden) == 0 && len(name) <= maxCondition {
 			q.opts.Condition = string(name)
 		}
 	}

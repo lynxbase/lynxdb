@@ -9,6 +9,7 @@ import (
 
 	"github.com/lynxbase/lynxdb/pkg/colstore"
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
+	"github.com/lynxbase/lynxdb/pkg/ir"
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
 
@@ -28,10 +29,11 @@ type fieldSpan struct {
 // fieldNames numbers the fields that the rows of a result hold, as the
 // goroutines that read the rows meet them.
 type fieldNames struct {
-	mu     sync.Mutex
-	ids    map[string]int32
-	names  []string
-	hidden []string
+	excluded ir.HiddenFields
+	mu       sync.Mutex
+	ids      map[string]int32
+	names    []string
+	hidden   []string
 	// under, when set, names the objects whose members alone are shown.
 	under []string
 }
@@ -49,6 +51,9 @@ func inside(path string, objects []string) bool {
 
 // skip reports whether path is hidden or outside under.
 func (f *fieldNames) skip(path string) bool {
+	if f.excluded.Hides(path) {
+		return true
+	}
 	if f.under != nil {
 		return !inside(path, f.under) || slices.Contains(f.hidden, path)
 	}
@@ -257,7 +262,7 @@ func rest(snap *colstore.Snapshot, q *query, at *colVec, n, workers int) ([]stri
 	}
 	starts = append(starts, len(picks))
 	blocks := len(starts) - 1
-	names := &fieldNames{ids: map[string]int32{}, hidden: q.hidden, under: q.under}
+	names := &fieldNames{ids: map[string]int32{}, hidden: q.hidden, excluded: q.excluded, under: q.under}
 	// The blocks and the columns decoded from them serve the next query.
 	scratch := resolvePool.Get()
 	defer resolvePool.Put(scratch)

@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"sort"
 	"strconv"
@@ -55,6 +56,7 @@ type Options struct {
 	// noValueSet disables the IN-subquery ValueSet streaming path, for
 	// differential tests against the legacy InList path.
 	noValueSet bool
+	scanText   bool
 	// pageRows is the visible prefix of a bounded event result.
 	pageRows int
 }
@@ -128,14 +130,7 @@ func Run(ctx context.Context, plan *ir.Plan, tables Tables, opts Options) (*Resu
 			r.opts.Workers = 1
 		}
 	}
-	iter, err := physical.Build(&ir.Plan{Root: root}, physical.Options{
-		Source:    r.source,
-		Describe:  r.describe,
-		BatchSize: opts.BatchSize,
-		Now:       opts.Now,
-		Ctx:       ctx,
-		Account:   &r.acct,
-	})
+	iter, err := r.build(root)
 	if err != nil {
 		return nil, budget.Check(err)
 	}
@@ -202,6 +197,9 @@ func handsOver(plan exec.Node) bool {
 // can run, from a scan upwards, replaced by a scan of that part's rows; root
 // is set for the whole plan, whose rows are the result.
 func (r *run) push(n ir.Node, root bool) (ir.Node, error) {
+	if schema, ok := n.(*ir.SourceSchema); ok && schema.Input != nil {
+		return r.visibleSchema(schema)
+	}
 	if part, err := r.columnar(n, root); err != nil {
 		return nil, err
 	} else if part != nil {
@@ -289,7 +287,7 @@ func (r *run) columnar(n ir.Node, root bool) (*pushed, error) {
 
 		return &pushed{plan: plan, snap: snap, schema: n.Schema()}, nil
 	}
-	opts := exec.Options{Workers: r.opts.Workers, Budget: r.budget}
+	opts := exec.Options{ScanText: r.opts.scanText, Workers: r.opts.Workers, Budget: r.budget}
 	if root {
 		opts.PageRows = r.opts.pageRows
 	}
@@ -422,7 +420,7 @@ func (r *run) source(scan *ir.Scan) (pipeline.Iterator, error) {
 	if handsOver(plan) {
 		return &stream{r: r, snap: snap, plan: plan, schema: ir.Schema{Open: true}}, nil
 	}
-	res, err := exec.Run(r.ctx, snap, plan, exec.Options{Workers: r.opts.Workers, Budget: r.budget})
+	res, err := exec.Run(r.ctx, snap, plan, exec.Options{ScanText: r.opts.scanText, Workers: r.opts.Workers, Budget: r.budget})
 	if err != nil {
 		return nil, r.budget.Check(err)
 	}
@@ -476,7 +474,7 @@ func (s *stream) Init(ctx context.Context) error {
 	go func() {
 		defer close(s.done)
 		defer close(s.batches)
-		s.err = exec.Each(ctx, s.snap, s.plan, exec.Options{Workers: s.r.opts.Workers, Budget: s.r.budget}, func(res *exec.Result) error {
+		s.err = exec.Each(ctx, s.snap, s.plan, exec.Options{ScanText: s.r.opts.scanText, Workers: s.r.opts.Workers, Budget: s.r.budget}, func(res *exec.Result) error {
 			batch := batchOf(res, s.schema)
 			for from := 0; from < batch.Len; from += size {
 				select {
@@ -732,4 +730,68 @@ func kindOf(schema ir.Schema, name string) ir.Kind {
 	}
 
 	return ir.KindAny
+}
+
+func (r *run) build(root ir.Node) (pipeline.Iterator, error) {
+	return physical.Build(&ir.Plan{Root: root}, physical.Options{
+		Source:    r.source,
+		Describe:  r.describe,
+		BatchSize: r.opts.BatchSize,
+		Now:       r.opts.Now,
+		Ctx:       r.ctx,
+		Account:   &r.acct,
+	})
+}
+
+// visibleSchema streams the same input as an event query. Sampling raw
+// block directories would include names and types from rejected events.
+func (r *run) visibleSchema(schema *ir.SourceSchema) (ir.Node, error) {
+	root, err := r.push(schema.Input, false)
+	if err != nil {
+		return nil, err
+	}
+	it, err := r.build(root)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = it.Close() }()
+	if err = it.Init(r.ctx); err != nil {
+		return nil, err
+	}
+	kinds := map[string]uint8{}
+	for {
+		batch, err := it.Next(r.ctx)
+		if err != nil {
+			return nil, err
+		}
+		if batch == nil {
+			break
+		}
+		for name, col := range batch.Columns {
+			for i, v := range col {
+				if !batch.IsPresent(name, i) {
+					continue
+				}
+				kind := vec.KindString
+				switch v.Type() {
+				case event.FieldTypeInt:
+					kind = vec.KindInt
+				case event.FieldTypeFloat:
+					kind = vec.KindFloat
+				case event.FieldTypeArray, event.FieldTypeObject:
+					kind = vec.KindVariant
+				case event.FieldTypeBool:
+					kind = vec.KindBool
+				case event.FieldTypeNull:
+					kind = vec.KindNull
+				}
+				kinds[name] |= 1 << kind
+			}
+		}
+	}
+	out := &ir.Values{Out: schema.Schema()}
+	for i, name := range slices.Sorted(maps.Keys(kinds)) {
+		out.Rows = append(out.Rows, []ir.Expr{ir.StringLit(schema.Source.Name), ir.StringLit(name), ir.StringLit(typeName(name, kinds[name])), ir.IntLit(int64(i + 1))})
+	}
+	return out, nil
 }

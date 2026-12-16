@@ -44,7 +44,12 @@ func (t testTables) Names() []string {
 
 func tableOf(t testing.TB, docs ...string) *colstore.Table {
 	t.Helper()
-	batch := shred.NewBatch(shred.Options{TimeField: "ts"})
+	return tableWithColumns(t, 0, docs...)
+}
+
+func tableWithColumns(t testing.TB, maxColumns int, docs ...string) *colstore.Table {
+	t.Helper()
+	batch := shred.NewBatch(shred.Options{TimeField: "ts", MaxColumns: maxColumns})
 	for _, doc := range docs {
 		if err := batch.AddJSON([]byte(doc), 0); err != nil {
 			t.Fatal(err)

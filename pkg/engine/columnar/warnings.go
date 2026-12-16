@@ -16,6 +16,11 @@ func (r *run) absentFields(n ir.Node) []string {
 	var warnings []string
 	var walk func(n ir.Node, above []ir.Node)
 	walk = func(n ir.Node, above []ir.Node) {
+		// Part directories include fields held solely by denied events.
+		// Never use them for diagnostics on a restricted branch.
+		if _, ok := n.(*ir.Hide); ok {
+			return
+		}
 		if scan, ok := n.(*ir.Scan); ok {
 			warnings = append(warnings, r.absentFrom(scan, readFrom(n, above))...)
 
