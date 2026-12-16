@@ -17,8 +17,7 @@ func (c *Client) Status(ctx context.Context) (*ServerStatus, error) {
 }
 
 // Health returns the server health check result.
-// /health is outside /api/v1, so we use doRaw and unwrap the
-// {"data": ...} envelope before decoding into HealthResult.
+// The probe lives outside /api/v1 and does not require credentials.
 func (c *Client) Health(ctx context.Context) (*HealthResult, error) {
 	req, err := c.newRequest(ctx, http.MethodGet, c.baseURL+"/health", nil)
 	if err != nil {
@@ -31,7 +30,7 @@ func (c *Client) Health(ctx context.Context) (*HealthResult, error) {
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode >= 400 {
+	if resp.StatusCode != http.StatusOK {
 		return nil, c.parseAPIError(resp)
 	}
 
@@ -40,7 +39,7 @@ func (c *Client) Health(ctx context.Context) (*HealthResult, error) {
 		return nil, err
 	}
 
-	var result HealthResult
+	result := HealthResult{Reasons: []string{}}
 	if err := json.Unmarshal(env.Data, &result); err != nil {
 		return nil, err
 	}
