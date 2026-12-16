@@ -275,10 +275,10 @@ lynxdb server --syslog :514 --otlp-grpc-listen :4317
 ## health
 
 ```
-lynxdb health [--timeout 5s] [--quiet]
+lynxdb health [--ready] [--timeout 5s] [--quiet]
 ```
 
-Checks `GET /health` without an API key. Prints the status and reasons unless `--quiet` is set. Exits 0 for healthy, 3 if unreachable, 5 on timeout and 1 for any other response.
+Checks `GET /health` or, with `--ready`, `GET /ready` without an API key. Prints the status and reasons unless `--quiet` is set. Exits 0 for healthy or ready, 3 if unreachable, 5 on timeout and 1 for any other response.
 
 ## status
 

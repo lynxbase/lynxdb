@@ -148,7 +148,7 @@ With auth on, every route on the API port needs a key, unknown paths included, e
 
 | Route | Behavior |
 |-------|----------|
-| `/health`, `/metrics` | Open, for probes and Prometheus. |
+| `/health`, `/ready`, `/metrics` | Open, for probes and Prometheus. |
 | `/services/collector/health` | Open, as in Splunk. |
 | `/services/collector`, `/event`, `/raw`, `/ack` (Splunk HEC) | Take the key as `Authorization: Splunk <key>`; it needs the `ingest` scope. A missing header answers `401` with code `2`, an unknown key `401` with code `3`, a key without the scope `403` with code `1`. |
 

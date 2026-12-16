@@ -13,15 +13,17 @@ These commands use the server named by `--server`. With `--format json` or `ndjs
 
 ```bash
 lynxdb health
-lynxdb health --quiet --timeout 3s
+lynxdb health --ready --quiet --timeout 3s
 ```
 
 Check [`GET /health`](../api/server.md#get-health) without sending an API key. The command uses the usual [connection settings](./overview.md), including `--server`, profiles and TLS. It prints the status and reasons, or one JSON object with `--format json`, `ndjson` or redirected stdout. `--quiet` suppresses all output.
 
+With `--ready`, the command checks [`GET /ready`](../api/server.md#get-ready) and prints `ready` or `not ready` with any reasons. JSON output contains `ready` and `reasons`.
+
 | Exit code | Meaning |
 |---|---|
-| 0 | The server reports `healthy`. |
-| 1 | The server reports `degraded` or `unhealthy`, or returns another unexpected response. |
+| 0 | The server reports `healthy`, or `ready: true` with `--ready`. |
+| 1 | The check failed or the response was invalid. |
 | 3 | The CLI cannot connect to the server. |
 | 5 | The server did not respond within `--timeout` (default `5s`). |
 

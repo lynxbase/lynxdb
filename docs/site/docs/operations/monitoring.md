@@ -25,6 +25,8 @@ The HTTP code stays `200 OK` while the server accepts requests. For a check that
 lynxdb health --quiet --timeout 3s || echo "LynxDB health check failed"
 ```
 
+For routing traffic, check [`GET /ready`](../api/server.md#get-ready) or run `lynxdb health --ready`. A `503` response lists the reasons to take the server out of rotation. Keep the liveness probe on `/health` so a storage problem does not cause a restart loop.
+
 ## Server Status
 
 `GET /api/v1/status` sums up the server:
@@ -200,7 +202,7 @@ spec:
 
 ## Request Log
 
-The server logs every HTTP request except `/health` at `INFO` to stdout, with its method, path, status, `duration_ms`, remote address, request ID and, for queries, the `query_id`:
+The server logs every HTTP request except `/health` and `/ready` at `INFO` to stdout, with its method, path, status, `duration_ms`, remote address, request ID and, for queries, the `query_id`:
 
 ```text
 time=2026-11-17T16:49:30.931+01:00 level=INFO msg="http request" method=POST path=/api/v1/query status=200 duration_ms=18 remote=127.0.0.1:60671 query_id=qry_0df6d3917e47b479 request_id=18e8dfd823b-0002

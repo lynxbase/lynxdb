@@ -15,7 +15,8 @@ docker run -d --name lynxdb \
   -e LYNXDB_DATA_DIR=/data \
   ghcr.io/lynxbase/lynxdb:latest
 
-curl http://localhost:3100/health
+curl -fsS http://localhost:3100/health  # liveness
+curl -fsS http://localhost:3100/ready   # readiness
 ```
 
 Set `LYNXDB_LISTEN=0.0.0.0:3100`: the default `localhost:3100` is not reachable through a published port. Set `LYNXDB_DATA_DIR` to a mounted volume, or data is written inside the container's filesystem.
@@ -108,7 +109,7 @@ services:
       LYNXDB_QUERY_MAX_CONCURRENT: "32"
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "/usr/local/bin/lynxdb", "health", "--timeout", "3s"]
+      test: ["CMD", "/usr/local/bin/lynxdb", "health", "--ready", "--timeout", "3s"]
       interval: 30s
       timeout: 5s
       retries: 3
@@ -121,7 +122,7 @@ volumes:
   lynxdb-data:
 ```
 
-Compose runs [`lynxdb health`](../cli/status.md#health) directly. It needs no shell or API key, even with `--auth`. The command checks `http://localhost:3100/health` by default. For a different container port or TLS, set `--server` to the server URL, for example `https://localhost:4100`.
+Compose runs [`lynxdb health --ready`](../cli/status.md#health) directly to check `GET /ready`. It needs no shell or API key, even with `--auth`. Use the HTTP status of `GET /health` for a separate liveness check. For a different container port or TLS, set `--server` to the server URL, for example `https://localhost:4100`.
 
 ### Log shippers
 

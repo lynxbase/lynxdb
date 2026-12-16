@@ -29,6 +29,22 @@ The server answers `200 OK` while it can serve requests, including when storage 
 
 The [health metrics](../operations/monitoring.md#health-reasons) describe when each reason clears. `version` is the version of the binary, `dev` for a build from source.
 
+## GET /ready
+
+Use `/ready` to decide whether to route traffic to a server. It needs no API key and is exempt from rate limits. A ready server answers `200 OK`.
+
+```json
+{"data":{"ready":true,"reasons":[]}}
+```
+
+The server answers `503 Service Unavailable` with the reasons while it opens indexes and starts receivers, while it drains requests and closes the database, when free space falls below [`storage.min_free_space`](../configuration/storage.md), or while it reports a storage write failure.
+
+```json
+{"data":{"ready":false,"reasons":["opening indexes"]}}
+```
+
+During startup and shutdown, `/health` answers `200` with `degraded`. Other requests receive `503`. A low-space warning changes readiness without blocking direct requests. A server with an index set aside, a failed retention pass or a merge backlog stays ready if it can still write.
+
 ## GET /metrics
 
 Prometheus text metrics, outside `/api/v1` and without authentication. Besides the Go runtime and process metrics, LynxDB exports:
