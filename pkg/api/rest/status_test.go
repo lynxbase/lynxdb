@@ -149,7 +149,7 @@ func TestHealthReportsStorageFailures(t *testing.T) {
 	if err := srv.db.Sync(); err == nil {
 		t.Fatal("write to missing directory succeeded")
 	}
-	check("unhealthy", 1, low, "failed to write buffered events")
+	check("unhealthy", 1, low, "storage write failed")
 	if err := os.Rename(index+".offline", index); err != nil {
 		t.Fatal(err)
 	}

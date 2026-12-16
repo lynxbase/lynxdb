@@ -61,3 +61,23 @@ func TestUnavailableIndex(t *testing.T) {
 		t.Fatal("index unavailable after repair")
 	}
 }
+
+func TestHealthBeforeFirstFlush(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "indexes")
+	db := openTest(t, Config{Dir: dir})
+	if _, err := db.AppendLines("../invalid", []byte("one")); err == nil || db.Health().WriteFailed {
+		t.Fatal("invalid index name should fail without affecting health")
+	}
+	if err := os.Rename(dir, dir+".offline"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.AppendLines("web", []byte("one")); err == nil || !db.Health().WriteFailed {
+		t.Fatal("missing directory did not cause a write failure")
+	}
+	if err := os.Rename(dir+".offline", dir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.AppendLines("web", []byte("one")); err != nil || db.Health().WriteFailed {
+		t.Fatalf("write after repair: %v", err)
+	}
+}

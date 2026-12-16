@@ -9,6 +9,8 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore"
@@ -40,8 +42,9 @@ var ErrIndexName = errors.New("columnar: index names hold letters, digits, dots,
 // their own under one directory. An index comes into being with its first
 // events or with Create; its directory holds its settings.
 type DB struct {
-	cfg       Config
-	temporary bool
+	cfg          Config
+	temporary    bool
+	createFailed atomic.Bool
 
 	mu          sync.RWMutex
 	stores      map[string]*colstore.Store
@@ -145,11 +148,16 @@ func (db *DB) open(index string) (*colstore.Store, Settings, error) {
 func (db *DB) create(index string, settings Settings, load func(string) (bool, error)) (*colstore.Store, Settings, error) {
 	root, err := os.OpenRoot(db.cfg.Dir)
 	if err != nil {
+		db.createFailed.Store(true)
 		return nil, Settings{}, fmt.Errorf("columnar: index %s: %w", index, err)
 	}
 	defer root.Close()
 	created, err := makeIndexDir(root, index, settings, load)
 	if err != nil {
+		// A rejected load or an invalid name says nothing about the volume.
+		if errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EIO) || errors.Is(err, syscall.EROFS) || errors.Is(err, os.ErrPermission) {
+			db.createFailed.Store(true)
+		}
 		err = fmt.Errorf("columnar: index %s: %w", index, err)
 	}
 	if !created {
@@ -158,6 +166,7 @@ func (db *DB) create(index string, settings Settings, load func(string) (bool, e
 	var s *colstore.Store
 	if err == nil {
 		s, settings, err = db.open(index)
+		db.createFailed.Store(err != nil)
 	}
 	if err != nil && load == nil {
 		// Only an empty directory can be discarded after the rename.
@@ -331,11 +340,12 @@ func (db *DB) Load(ctx context.Context, index string, since int64, cores int, fi
 // Dir returns the directory that holds the indexes.
 func (db *DB) Dir() string { return db.cfg.Dir }
 
-// WriteHealth reports outstanding flush failures and merge backlogs
+// WriteHealth reports outstanding write failures and merge backlogs
 // across all open indexes without taking snapshots or flushing rows.
 func (db *DB) WriteHealth() (failed, behind bool) {
+	failed = db.createFailed.Load()
 	for _, s := range db.all() {
-		failed = failed || s.FlushFailed()
+		failed = failed || s.WriteFailed()
 		behind = behind || s.MergesBehind()
 	}
 

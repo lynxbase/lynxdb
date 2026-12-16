@@ -16,7 +16,7 @@ func healthChecks(h database.Health) []healthCheck {
 		{"low_disk_space", "free disk space below the minimum", h.LowSpace},
 		{"disk_space_unknown", "cannot check free disk space", h.SpaceUnknown},
 		{"index_unavailable", "index set aside at startup", h.IndexUnavailable},
-		{"write_failed", "failed to write buffered events", h.WriteFailed},
+		{"write_failed", "storage write failed", h.WriteFailed},
 		{"retention_failed", "last retention pass failed", h.RetentionFailed},
 		{"merge_backlog", "merges falling behind ingest", h.MergesBehind},
 	}

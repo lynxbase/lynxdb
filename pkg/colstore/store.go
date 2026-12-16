@@ -292,11 +292,14 @@ func (s *Store) Table() *Table { return s.dir.Table() }
 // Lost is Dir.Lost for the store's directory.
 func (s *Store) Lost() []string { return s.dir.Lost() }
 
-// FlushFailed reports whether rows from a failed flush still await a successful write.
-func (s *Store) FlushFailed() bool {
+// WriteFailed reports a failed flush awaiting retry or a manifest that
+// can no longer accept writes.
+func (s *Store) WriteFailed() bool {
 	s.roomMu.Lock()
 	defer s.roomMu.Unlock()
-	return s.flushErr != nil
+	failure := s.dir.failed.Load()
+
+	return s.flushErr != nil || (failure != nil && errors.Is(*failure, ErrFailed))
 }
 
 // MergesBehind reports whether the runs due for merging have reached

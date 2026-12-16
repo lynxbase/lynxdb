@@ -104,7 +104,7 @@ func TestFlushThatFailsKeepsItsRowsForTheNextTry(t *testing.T) {
 				if err := s.Sync(); err == nil {
 					t.Fatal("a Sync that could not be written returned no error")
 				}
-				if !s.FlushFailed() {
+				if !s.WriteFailed() {
 					t.Fatal("failed flush reported as durable")
 				}
 				snap, err := s.ReadSnapshot(context.Background())
@@ -125,7 +125,7 @@ func TestFlushThatFailsKeepsItsRowsForTheNextTry(t *testing.T) {
 			if err := s.Sync(); err != nil {
 				t.Fatalf("the Sync after the failed ones: %v", err)
 			}
-			if s.FlushFailed() {
+			if s.WriteFailed() {
 				t.Fatal("successful retry left a failure")
 			}
 			check := func(when string) {
@@ -442,4 +442,26 @@ func TestReadSnapshotDuringFlush(t *testing.T) {
 	check(during, 70)
 	check(published, 70)
 	check(pin(), 90)
+}
+
+func TestWriteFailureDuringRetention(t *testing.T) {
+	failing := failSyncs(t, isManifest)
+	s, err := OpenStore(t.TempDir(), StoreOptions{Partition: time.Hour, TimeField: "ts", MergeFanIn: -1, FlushInterval: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if _, err := s.Append(timedDocs(0, 1, 1)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	failing.Store(true)
+	if _, err := s.DropBefore((firstTimedHour + 1) * int64(time.Hour)); err == nil {
+		t.Fatal("drop succeeded with an unwritable manifest")
+	}
+	if !s.WriteFailed() {
+		t.Fatal("manifest no longer accepts writes but store reports no failure")
+	}
 }
