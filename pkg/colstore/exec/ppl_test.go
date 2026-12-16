@@ -27,6 +27,7 @@ func pplPlan(text string, now time.Time) (exec.Node, error) {
 // requires the rows of the plan that states the same by hand, and of the
 // reference evaluator.
 func TestPPLQueries(t *testing.T) {
+	t.Parallel()
 	eq := func(path, v string) *exec.Expr { return exec.Eq(anyOf(path), exec.Str(v)) }
 	created := exec.And(eq("kind", "commit"), eq("op", "create"))
 	count := exec.Agg{Name: "count", Func: exec.Count}
@@ -118,6 +119,7 @@ func TestPPLQueries(t *testing.T) {
 }
 
 func TestPPLTimeRangesCountFromNow(t *testing.T) {
+	t.Parallel()
 	docs := synthDocs(3000, 9)
 	rows := referenceRows(t, docs, "ts")
 	tbl := buildTable(t, docs, "ts", layout{blockRows: 256, parts: 2})

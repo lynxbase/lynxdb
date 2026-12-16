@@ -37,6 +37,7 @@ func makeHex32Strings(rng *rand.Rand, n int) ([]string, [][2]uint64) {
 }
 
 func TestValueSetHexAndGeneral(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(7, 11))
 	hexStrs, hexVals := makeHex32Strings(rng, 2500)
 
@@ -207,6 +208,7 @@ func TestValueSetHexAndGeneral(t *testing.T) {
 }
 
 func TestValueSetBudgetAndCancel(t *testing.T) {
+	t.Parallel()
 	t.Run("budget_limit_and_release", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
@@ -281,6 +283,7 @@ func TestValueSetBudgetAndCancel(t *testing.T) {
 }
 
 func TestValueSetRetainedBytesPerKey(t *testing.T) {
+	t.Parallel()
 	const n = 200_000
 	rng := rand.New(rand.NewPCG(1, 2))
 	_, hexVals := makeHex32Strings(rng, n)
@@ -330,6 +333,7 @@ func TestValueSetRetainedBytesPerKey(t *testing.T) {
 }
 
 func TestOpInSetBlockExecution(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(42, 99))
 	hexStrs, hexVals := makeHex32Strings(rng, 200)
 

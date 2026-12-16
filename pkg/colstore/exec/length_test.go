@@ -13,6 +13,7 @@ import (
 )
 
 func TestOpLengthQueriesMatchReference(t *testing.T) {
+	t.Parallel()
 	baseDocs := [][]byte{
 		[]byte(`{"ts":1,"host":"web-01","msg":"hello world","tag":"ok","n":10,"y":99,"z":1,"u":2,"v":3}`),
 		[]byte(`{"ts":2,"host":"web-01","msg":"héllo 🚀","tag":"ok","n":-5,"y":1000,"z":0,"u":4,"v":5}`),
@@ -119,6 +120,7 @@ func TestOpLengthQueriesMatchReference(t *testing.T) {
 }
 
 func TestOpLengthRowExprAndCharLengthLowering(t *testing.T) {
+	t.Parallel()
 	// char_length in IR lowers to exec.OpLength just like length.
 	charLenFn := &ir.Func{Name: "char_length", Kind: ir.ScalarFunc, Nulls: ir.NullStrict}
 	e, err := irplan.Expr(&ir.Call{
@@ -146,6 +148,7 @@ func TestOpLengthRowExprAndCharLengthLowering(t *testing.T) {
 }
 
 func TestOpLengthRejectsShreddedObject(t *testing.T) {
+	t.Parallel()
 	tbl := buildTable(t, [][]byte{[]byte(`{"ts":1,"http":{"path":"/a","status":200}}`)}, "ts", layout{name: "one", blockRows: 16, parts: 1})
 	snap := tbl.Snapshot()
 	defer snap.Release()

@@ -41,6 +41,7 @@ func wordyDocs(n int, seed int64, extra map[int][2]string) [][]byte {
 }
 
 func TestMatchesReadTheColumnsThatMayHoldTheirTokens(t *testing.T) {
+	t.Parallel()
 	const blockRows = 1500
 	// Blocks 0 and 3 hold needle in text, blocks 2 and 5 in ref; block 3
 	// holds thread in another column than needle; blocks 0 and 3 hold love
@@ -119,6 +120,7 @@ func TestMatchesReadTheColumnsThatMayHoldTheirTokens(t *testing.T) {
 // A negated match reads the text of the blocks whose token filter leaves
 // its word open, and passes the rows of the others on the filter's word.
 func TestNegatedMatchesReadTheTextThatMayHoldTheirTokens(t *testing.T) {
+	t.Parallel()
 	const blockRows = 1500
 	// Blocks 0 and 3 hold needle in text.
 	docs := wordyDocs(6*blockRows, 3, map[int][2]string{10: {"text", "needle thread"}, 4600: {"text", "needle"}})

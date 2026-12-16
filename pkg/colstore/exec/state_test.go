@@ -53,6 +53,7 @@ func statePlans(aggs []exec.Agg) map[string]exec.Node {
 }
 
 func TestStatesOfVariableSize(t *testing.T) {
+	t.Parallel()
 	plans := statePlans(stateAggs())
 	var configs []exec.Limits
 	for _, limits := range [][2]int{{1 << 16, 4096}, {4, 0}, {1 << 16, 0}, {4, 1 << 20}} {

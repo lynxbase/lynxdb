@@ -100,6 +100,7 @@ func scalarExprs() []exec.Named {
 }
 
 func TestScalarFunctions(t *testing.T) {
+	t.Parallel()
 	exprs := scalarExprs()
 	n := 2500
 	if raceDetector {
@@ -134,6 +135,7 @@ func TestScalarFunctions(t *testing.T) {
 }
 
 func TestPresenceFilters(t *testing.T) {
+	t.Parallel()
 	count := []exec.Agg{{Name: "rows", Func: exec.Count}}
 	for _, path := range []string{"n", "kind", "op", "msg", "flag", "tags", "nope", "nested", "nested.x"} {
 		for name, e := range map[string]*exec.Expr{
@@ -152,6 +154,7 @@ func TestPresenceFilters(t *testing.T) {
 }
 
 func TestScalarFunctionsOverAggregates(t *testing.T) {
+	t.Parallel()
 	agg := &exec.Aggregate{Input: &exec.Scan{}, Keys: keys("kind", "coll"), Aggs: []exec.Agg{
 		{Name: "rows", Func: exec.Count}, {Name: "total", Func: exec.Sum, Arg: anyOf("n")}, {Name: "top", Func: exec.Max, Arg: anyOf("score")}}}
 	plan := &exec.Sort{Input: &exec.Project{Input: agg, Exprs: []exec.Named{
@@ -169,6 +172,7 @@ func TestScalarFunctionsOverAggregates(t *testing.T) {
 }
 
 func TestNullAndMissingKeys(t *testing.T) {
+	t.Parallel()
 	var docs [][]byte
 	for i := 0; i < 900; i++ {
 		switch i % 9 {
@@ -219,6 +223,7 @@ func TestNullAndMissingKeys(t *testing.T) {
 // TestTotalsOverGroups covers the share of each group in the total of a
 // column, over the groups that pass the filter above the aggregate.
 func TestTotalsOverGroups(t *testing.T) {
+	t.Parallel()
 	aggs := []exec.Agg{
 		{Name: "rows", Func: exec.Count},
 		{Name: "sum_score", Func: exec.Sum, Arg: float("score")},
@@ -271,6 +276,7 @@ func TestTotalsOverGroups(t *testing.T) {
 }
 
 func TestNestedObjectPresenceAndScalars(t *testing.T) {
+	t.Parallel()
 	var docs [][]byte
 	for round := 0; round < 40; round++ {
 		base := round * 8

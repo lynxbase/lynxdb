@@ -10,6 +10,7 @@ import (
 )
 
 func TestOrderedAggregation(t *testing.T) {
+	t.Parallel()
 	docs := synthDocs(6000, 5)
 	rows := referenceRows(t, docs, "ts")
 	eq := func(path, v string) *exec.Expr { return exec.Eq(str(path), exec.Str(v)) }
@@ -143,6 +144,7 @@ func TestOrderedAggregation(t *testing.T) {
 }
 
 func TestOrderedAggregationSkipsBlocksByToken(t *testing.T) {
+	t.Parallel()
 	docs := synthDocs(6000, 5)
 	rows := referenceRows(t, docs, "ts")
 	plan := &exec.Aggregate{
@@ -174,6 +176,7 @@ func TestOrderedAggregationSkipsBlocksByToken(t *testing.T) {
 // of the sort key column after the group keys gives the exact count, of
 // groups with more values than a set of hashes holds too.
 func TestEstimatedDistinctCountIsExactInKeyOrder(t *testing.T) {
+	t.Parallel()
 	docs := synthDocs(9000, 6)
 	rows := referenceRows(t, docs, "ts")
 	created := exec.And(exec.Eq(str("kind"), exec.Str("commit")), exec.Eq(str("op"), exec.Str("create")))

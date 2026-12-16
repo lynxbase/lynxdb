@@ -133,6 +133,7 @@ func within(n exec.Node, from, to time.Time) exec.Node {
 }
 
 func TestCountsByTimeAnswerAsTheTimesOfTheRowsDo(t *testing.T) {
+	t.Parallel()
 	snap := timeCountStore(t).Table().Snapshot()
 	defer snap.Release()
 	created := `where kind = 'commit' and commit.operation = 'create' and commit.collection in ('app.bsky.feed.post', 'app.bsky.feed.repost', 'app.bsky.feed.like')`

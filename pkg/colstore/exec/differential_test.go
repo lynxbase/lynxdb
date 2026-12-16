@@ -282,6 +282,7 @@ func diffStoreWith(t *testing.T, docs [][]byte, sortKey []string, steps string, 
 // without token filters, and with and without the lists of large blocks,
 // which a store without word index leaves out of its merges too.
 func TestFiltersAgreeAcrossStoreStates(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(23))
 	const n = 6000
 	docs := make([][]byte, n)

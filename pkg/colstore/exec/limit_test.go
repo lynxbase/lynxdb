@@ -8,6 +8,7 @@ import (
 )
 
 func TestLimitStopsTheScan(t *testing.T) {
+	t.Parallel()
 	docs := synthDocs(4000, 9)
 	tbl := buildTable(t, docs, "ts", layout{blockRows: 100, parts: 2})
 	snap := tbl.Snapshot()

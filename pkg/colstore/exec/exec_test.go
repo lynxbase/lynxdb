@@ -86,6 +86,7 @@ func checkLayouts(t *testing.T, n int, plan exec.Node, ordered bool, limits ...e
 }
 
 func TestFilters(t *testing.T) {
+	t.Parallel()
 	second := int64(1_000_000_000)
 	start := int64(1_700_000_000_000_000_000)
 	filters := map[string]*exec.Expr{
@@ -166,6 +167,7 @@ func TestFilters(t *testing.T) {
 }
 
 func TestAggregates(t *testing.T) {
+	t.Parallel()
 	all := []exec.Agg{
 		{Name: "rows", Func: exec.Count},
 		{Name: "count_n", Func: exec.Count, Arg: anyOf("n")},
@@ -229,6 +231,7 @@ func TestAggregates(t *testing.T) {
 }
 
 func TestSpilledAggregates(t *testing.T) {
+	t.Parallel()
 	aggs := []exec.Agg{
 		{Name: "rows", Func: exec.Count},
 		{Name: "sum_n", Func: exec.Sum, Arg: anyOf("n")},
@@ -255,6 +258,7 @@ func TestSpilledAggregates(t *testing.T) {
 }
 
 func TestSortAndProject(t *testing.T) {
+	t.Parallel()
 	created := exec.And(exec.Eq(str("kind"), exec.Str("commit")), exec.Eq(str("op"), exec.Str("create")))
 	spans := &exec.Aggregate{Input: &exec.Scan{Filter: created}, Keys: keys("user"), Aggs: []exec.Agg{
 		{Name: "first", Func: exec.Min, Arg: exec.Time()},
@@ -300,6 +304,7 @@ func TestSortAndProject(t *testing.T) {
 }
 
 func TestLimitWithoutOrder(t *testing.T) {
+	t.Parallel()
 	docs := synthDocs(2000, 3)
 	tbl := buildTable(t, docs, "ts", layouts[0])
 	snap := tbl.Snapshot()
@@ -315,6 +320,7 @@ func TestLimitWithoutOrder(t *testing.T) {
 }
 
 func TestEmptyTable(t *testing.T) {
+	t.Parallel()
 	tbl := colstore.NewTable()
 	defer tbl.Close()
 	snap := tbl.Snapshot()
@@ -342,6 +348,7 @@ func TestEmptyTable(t *testing.T) {
 }
 
 func TestUnsupportedPlans(t *testing.T) {
+	t.Parallel()
 	tbl := colstore.NewTable()
 	defer tbl.Close()
 	snap := tbl.Snapshot()
@@ -366,6 +373,7 @@ func TestUnsupportedPlans(t *testing.T) {
 }
 
 func TestPushdown(t *testing.T) {
+	t.Parallel()
 	docs := synthDocs(4000, 2)
 	rows := referenceRows(t, docs, "ts")
 	ordered := buildTable(t, docs, "ts", layout{blockRows: 64, parts: 2, sortKey: []string{"kind", "op", "coll", "user"}})
@@ -462,6 +470,7 @@ func TestPushdown(t *testing.T) {
 }
 
 func TestMixedKinds(t *testing.T) {
+	t.Parallel()
 	var docs [][]byte
 	for i := 0; i < 600; i++ {
 		var v string
@@ -531,6 +540,7 @@ func TestMixedKinds(t *testing.T) {
 }
 
 func TestTimeColumnIsTheRowTime(t *testing.T) {
+	t.Parallel()
 	docs := [][]byte{[]byte(`{"ts":1700000000000000,"a":1}`), []byte(`{"ts":1700003600000000,"a":2}`)}
 	tbl := buildTable(t, docs, "ts", layout{blockRows: 10, parts: 1})
 	snap := tbl.Snapshot()
@@ -548,6 +558,7 @@ func TestTimeColumnIsTheRowTime(t *testing.T) {
 }
 
 func TestConstantKeyMissingInSomeRows(t *testing.T) {
+	t.Parallel()
 	var docs [][]byte
 	for i := 0; i < 500; i++ {
 		c := ""
@@ -567,6 +578,7 @@ func TestConstantKeyMissingInSomeRows(t *testing.T) {
 }
 
 func TestCountsOfValues(t *testing.T) {
+	t.Parallel()
 	aggs := []exec.Agg{{Name: "rows", Func: exec.Count}}
 	for _, path := range []string{"n", "big", "msg", "flag", "score", "op", "tags", "nested.x"} {
 		for name, arg := range map[string]*exec.Expr{"any": anyOf(path), "int": num(path), "str": str(path),
@@ -594,6 +606,7 @@ func TestCountsOfValues(t *testing.T) {
 // TestPickedRows covers First, Last, Earliest and Latest over documents whose
 // times are all different and do not follow the order of the documents.
 func TestPickedRows(t *testing.T) {
+	t.Parallel()
 	var docs [][]byte
 	for i := 0; i < 3000; i++ {
 		var v string

@@ -70,6 +70,7 @@ func hideLists(e *exec.Expr) *exec.Expr {
 }
 
 func TestKeyListsNarrowTheScanToTheRowsTheyHold(t *testing.T) {
+	t.Parallel()
 	snap := timeCountStore(t).Table().Snapshot()
 	defer snap.Release()
 	created := `kind = 'commit' and commit.operation = 'create'`
@@ -128,6 +129,7 @@ func TestKeyListsNarrowTheScanToTheRowsTheyHold(t *testing.T) {
 }
 
 func TestSearchFieldTermsNarrowTheScan(t *testing.T) {
+	t.Parallel()
 	snap := timeCountStore(t).Table().Snapshot()
 	defer snap.Release()
 
@@ -178,6 +180,7 @@ func TestSearchFieldTermsNarrowTheScan(t *testing.T) {
 }
 
 func TestPushdownUncountedOrderedPartFallsBackSafely(t *testing.T) {
+	t.Parallel()
 	s, err := colstore.OpenStore(t.TempDir(), colstore.StoreOptions{
 		SortKey:       []string{"tag"},
 		BlockRows:     100,

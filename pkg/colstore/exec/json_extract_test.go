@@ -14,6 +14,7 @@ import (
 )
 
 func TestJSONExtractDictFlatVariantAndShreddedParity(t *testing.T) {
+	t.Parallel()
 	metas := []string{
 		`{"svc":"api","code":200,"ok":true,"lat":1.5,"opt":"v1","sub":{"x":1}}`,
 		`{"svc":"auth","code":401,"ok":false,"lat":0.25,"opt":null,"sub":{"x":2}}`,
@@ -317,6 +318,7 @@ func TestJSONExtractDictFlatVariantAndShreddedParity(t *testing.T) {
 }
 
 func TestShreddedJSONOverflowRestParity(t *testing.T) {
+	t.Parallel()
 	// Force _rest overflow with MaxColumns: 3 so commit.op gets a column, while
 	// commit.extra, commit.meta.k, and whole-object overflow live in _rest.
 	docs := [][]byte{
@@ -377,6 +379,7 @@ func TestShreddedJSONOverflowRestParity(t *testing.T) {
 }
 
 func TestShreddedJSONPredicatePushdownVariantParity(t *testing.T) {
+	t.Parallel()
 	// Mix string, int, bool, null, and KindVariant array values in the same
 	// shredded leaf column commit.val to verify pushdown never diverges on variants.
 	docs := [][]byte{
@@ -427,6 +430,7 @@ func TestShreddedJSONPredicatePushdownVariantParity(t *testing.T) {
 }
 
 func TestJSONExtractAdaptiveDictSpillParity(t *testing.T) {
+	t.Parallel()
 	// Exercise every jsonOutSink transition (Const, Dict, nullable Dict,
 	// cardinality spill >128, mixed-kind spill, AsVariant explicit-null spill,
 	// and byte-cap spill) across multi-block flat JSON.
@@ -489,6 +493,7 @@ func TestJSONExtractAdaptiveDictSpillParity(t *testing.T) {
 }
 
 func TestRowExprJSONExtractSinglePass(t *testing.T) {
+	t.Parallel()
 	src := exec.Col("s", exec.KindAny)
 	specA := exec.CompileJSONSpec([]string{"$.a"}, false)
 	specB := exec.CompileJSONSpec([]string{"$.b"}, false)

@@ -17,6 +17,7 @@ import (
 // distinct, that repeat, that come from a few, and that some rows lack, in
 // blocks small and large.
 func TestEqualityOnIdentifiersFindsTheRows(t *testing.T) {
+	t.Parallel()
 	const rows = 9000
 	rng := rand.New(rand.NewPCG(11, 12))
 	id := func(prefix string, n int) string {

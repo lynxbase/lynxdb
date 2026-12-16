@@ -13,6 +13,7 @@ import (
 // many samples stays near the standard error of 1.04/sqrt(4096) and never
 // leaves four of them.
 func TestDistinctStateIsExactThenWithinItsError(t *testing.T) {
+	t.Parallel()
 	a := mem.NewArena()
 	defer a.Free()
 	var h stateHeap
@@ -55,6 +56,7 @@ func TestDistinctStateIsExactThenWithinItsError(t *testing.T) {
 }
 
 func TestDistinctStatesMergeToTheStateOfAllValues(t *testing.T) {
+	t.Parallel()
 	a := mem.NewArena()
 	defer a.Free()
 	var h stateHeap

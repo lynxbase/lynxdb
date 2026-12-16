@@ -23,6 +23,7 @@ import (
 // time. Each plan keeps more rows than a block holds of the word: a scan
 // whose first block fills the result goes on as its goroutines fall.
 func TestFirstRowsOfAWordOpenTheSameBlocks(t *testing.T) {
+	t.Parallel()
 	const days, workers = 4, 8
 	rows, blockRows, oneIn := 96_000, 256, 40
 	if raceDetector {

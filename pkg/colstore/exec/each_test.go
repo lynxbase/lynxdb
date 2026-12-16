@@ -32,6 +32,7 @@ func namedRows(res *exec.Result) []string {
 // TestEachHandsOverTheRowsOfRun requires that the rows handed over block by
 // block are those that the plan gives when it runs to its end.
 func TestEachHandsOverTheRowsOfRun(t *testing.T) {
+	t.Parallel()
 	eq := func(path, v string) *exec.Expr { return exec.Eq(anyOf(path), exec.Str(v)) }
 	cases := map[string]exec.Node{
 		"columns":              &exec.Project{Input: &exec.Scan{Filter: eq("kind", "commit")}, Exprs: []exec.Named{named("id", num("id")), named("m", fn("upper", anyOf("msg")))}},

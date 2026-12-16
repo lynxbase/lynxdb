@@ -86,6 +86,7 @@ func edgeTimes(r *rand.Rand, around ...int64) []int64 {
 // before and after the epoch, at the edges of buckets, for ranges that every
 // comparison bounds and that cut blocks and buckets anywhere.
 func TestCountsByTimeAnswerAsRowTimesAtTheEdges(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(31))
 	epoch, recent := int64(0), time.Date(2024, 2, 29, 12, 0, 0, 0, time.UTC).UnixNano()
 	countsAsRowTimes(t, r, edgeTimes(r, epoch, recent), []int64{
@@ -113,6 +114,7 @@ var hourQueries = []string{
 // outside them. Spans of an hour or more are left out: the start of the
 // span of such a time lies outside them too.
 func TestCountsByTimeAnswerAsRowTimesAtTheEndsOfTime(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(32))
 	var times []int64
 	for n := 0; n < 2000; n++ {

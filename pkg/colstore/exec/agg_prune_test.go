@@ -12,6 +12,7 @@ import (
 )
 
 func TestZeroAggGroupedSkipsWordRowsAndReleasesPartitions(t *testing.T) {
+	t.Parallel()
 	open := func(t *testing.T, sortKey []string, dict bool, rows int) *colstore.Snapshot {
 		t.Helper()
 		store, err := colstore.OpenStore(t.TempDir(), colstore.StoreOptions{
@@ -136,6 +137,7 @@ func TestZeroAggGroupedSkipsWordRowsAndReleasesPartitions(t *testing.T) {
 }
 
 func TestSumWordsFollowAllParts(t *testing.T) {
+	t.Parallel()
 	store, err := colstore.OpenStore(t.TempDir(), colstore.StoreOptions{MergeFanIn: -1, FlushInterval: -1})
 	if err != nil {
 		t.Fatal(err)

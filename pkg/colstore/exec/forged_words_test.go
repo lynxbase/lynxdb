@@ -186,6 +186,7 @@ func listedBlocks(t *testing.T, snap *colstore.Snapshot, path, word string) (ind
 // prefixes, NOT and OR of them, any field, newest first, over flat, paged
 // dictionary and templated columns.
 func TestForgedHashesAgreeWithText(t *testing.T) {
+	t.Parallel()
 	for _, set := range forgedSets {
 		h := tokenfilter.AppendHashes(nil, []byte(strings.ToUpper(set[0])))
 		for _, w := range set[1:] {

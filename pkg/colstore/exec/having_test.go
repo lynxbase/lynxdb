@@ -10,6 +10,7 @@ import (
 )
 
 func TestFilterAboveAggregate(t *testing.T) {
+	t.Parallel()
 	eq := func(path, v string) *exec.Expr { return exec.Eq(str(path), exec.Str(v)) }
 	aggs := []exec.Agg{
 		{Name: "rows", Func: exec.Count},

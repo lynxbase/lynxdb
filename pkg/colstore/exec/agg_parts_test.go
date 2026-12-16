@@ -18,6 +18,7 @@ import (
 // values of two kinds or with many values, and for a part that the times
 // cut through.
 func TestCountByAFieldComesFromThePartsThatKnowIt(t *testing.T) {
+	t.Parallel()
 	const (
 		rows  = 6000
 		start = int64(1700000000000000)

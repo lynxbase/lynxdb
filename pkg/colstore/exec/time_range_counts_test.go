@@ -63,6 +63,7 @@ func rowRange(n exec.Node) exec.Node {
 // records of the blocks that a time range cuts, and answers as the times of
 // the rows do.
 func TestCountsUnderATimeRangeAnswerAsTheTimesOfTheRowsDo(t *testing.T) {
+	t.Parallel()
 	snap := timeCountStore(t).Table().Snapshot()
 	defer snap.Release()
 	const (
@@ -122,6 +123,7 @@ func TestCountsUnderATimeRangeAnswerAsTheTimesOfTheRowsDo(t *testing.T) {
 // A scan leaves out the blocks whose records hold no row in the time range
 // that cuts them, whatever the plan reads.
 func TestAScanLeavesOutBlocksWithoutRowsInTheRange(t *testing.T) {
+	t.Parallel()
 	snap := timeCountStore(t).Table().Snapshot()
 	defer snap.Release()
 	day := func(d, h, m, sec int) time.Time { return time.Date(2024, 11, d, h, m, sec, 0, time.UTC) }

@@ -11,6 +11,7 @@ import (
 // first rows in the order of the scan opens no more blocks than hold them,
 // however many goroutines scan, and that a limit beyond the rows gives all.
 func TestFirstRowsAsTheyComeOpenFewBlocks(t *testing.T) {
+	t.Parallel()
 	tbl := buildTable(t, synthDocs(4000, 3), "ts", layouts[0])
 	snap := tbl.Snapshot()
 	defer snap.Release()

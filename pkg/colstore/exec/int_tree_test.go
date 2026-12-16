@@ -10,6 +10,7 @@ import (
 // integer columns that some rows lack, no value in the rows where a branch
 // has none, whichever branch is computed first.
 func TestIntegerTreesKeepWhichRowsHaveNoValue(t *testing.T) {
+	t.Parallel()
 	a, b := num("n"), num("big")
 	left := exec.Add(exec.Mul(a, exec.Int(2)), b)
 	right := exec.Add(b, exec.Mul(a, exec.Int(2)))

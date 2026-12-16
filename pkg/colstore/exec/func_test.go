@@ -59,6 +59,7 @@ func longer() exec.Func {
 // different functions of one argument each compute their own, and that
 // calls of one name with the same arguments are computed once.
 func TestAggregatesOfFunctionsOfOneArgument(t *testing.T) {
+	t.Parallel()
 	plan := func(aggs ...exec.Agg) exec.Node {
 		return &exec.Aggregate{Input: &exec.Scan{}, Keys: keys("kind"), Aggs: aggs}
 	}
@@ -100,6 +101,7 @@ func TestAggregatesOfFunctionsOfOneArgument(t *testing.T) {
 }
 
 func TestFunctionsOfTheCaller(t *testing.T) {
+	t.Parallel()
 	var made atomic.Int64
 	count := []exec.Agg{{Name: "n", Func: exec.Count}}
 	cases := map[string]exec.Node{
@@ -144,6 +146,7 @@ func TestFunctionsOfTheCaller(t *testing.T) {
 // the rows of one block more than 4 GiB of strings fails with an error that
 // names the limit.
 func TestComputedStringsPastFourGiB(t *testing.T) {
+	t.Parallel()
 	if strconv.IntSize < 64 {
 		t.Skip("needs an int of 64 bits")
 	}

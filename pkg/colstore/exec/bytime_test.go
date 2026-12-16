@@ -13,6 +13,7 @@ import (
 // latest or the earliest rows gives the rows of the reference evaluator and
 // does not open the blocks whose rows the kept ones rule out.
 func TestFirstRowsByTimeLeaveBlocksOut(t *testing.T) {
+	t.Parallel()
 	docs := synthDocs(6000, 13)
 	rows := referenceRows(t, docs, "ts")
 	id := named("id", anyOf("id"))
@@ -73,6 +74,7 @@ func TestFirstRowsByTimeLeaveBlocksOut(t *testing.T) {
 // the reference evaluator however many groups share the time at the limit,
 // and that most blocks are left out where blocks follow the order of time.
 func TestEarliestGroupsLeaveBlocksOut(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewSource(5))
 	docs := make([][]byte, 4000)
 	for i := range docs {
@@ -139,6 +141,7 @@ func TestEarliestGroupsLeaveBlocksOut(t *testing.T) {
 // key in a part often does, opens the blocks the rows it still misses take,
 // not a round for each goroutine.
 func TestLatestRowsPastAShortBlock(t *testing.T) {
+	t.Parallel()
 	// 50 blocks of 64 rows and a last one of 3.
 	docs := synthDocs(64*50+3, 13)
 	rows := referenceRows(t, docs, "ts")

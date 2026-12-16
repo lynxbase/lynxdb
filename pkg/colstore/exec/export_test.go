@@ -92,3 +92,14 @@ func SketchValue(x float64) float64 {
 
 	return 0
 }
+
+// openStringColumn supplies one decoded column without a backing part.
+// A pooled worker can still have path IDs from its last real block.
+func openStringColumn(w *worker, path int, col vec.Column) {
+	clear(w.pathOK)
+	w.open(nil, &part.Block{Rows: col.Rows})
+	slot := path*kindSlots + int(vec.KindString) - 1
+	w.refs[slot] = &part.ColumnRef{Kind: vec.KindString, Count: col.Rows}
+	w.state[slot] = slotDecoded
+	w.cols[slot] = col
+}

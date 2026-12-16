@@ -9,6 +9,7 @@ import (
 )
 
 func TestMatchAnyHiddenCondition(t *testing.T) {
+	t.Parallel()
 	docs := make([][]byte, 1024)
 	for i := range docs {
 		docs[i] = []byte(fmt.Sprintf(`{"ts":%d,"card":"4111","user.n":4111,"tags":["4111"]}`, 1700000000000000+i))

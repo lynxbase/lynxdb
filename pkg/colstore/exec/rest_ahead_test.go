@@ -17,6 +17,7 @@ import (
 // in one request for each run of nearby chunks rather than one or two for
 // each field.
 func TestWholeRowsAskForTheirFieldsTogether(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(41))
 	docs := make([][]byte, 8192)
 	for i := range docs {
@@ -52,6 +53,7 @@ func TestWholeRowsAskForTheirFieldsTogether(t *testing.T) {
 // when only the last blocks hold the word, it opens no more of them than
 // the rows ask for.
 func TestFirstRowsGrowWavesByOpenedBlocks(t *testing.T) {
+	t.Parallel()
 	docs := make([][]byte, 16384)
 	for i := range docs {
 		word := "plain"
@@ -79,6 +81,7 @@ func TestFirstRowsGrowWavesByOpenedBlocks(t *testing.T) {
 // columns during block scanning, and still coalesce projected columns together
 // once a block matches.
 func TestRowPlansDeferReadAhead(t *testing.T) {
+	t.Parallel()
 	t.Run("coalesces projected columns on matching blocks without open filter", func(t *testing.T) {
 		r := rand.New(rand.NewSource(43))
 		docs := make([][]byte, 8192)
@@ -265,6 +268,7 @@ func TestRowPlansDeferReadAhead(t *testing.T) {
 }
 
 func TestRowReadAheadCorrectness(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewSource(97))
 	docs := make([][]byte, 2048)
 	for i := range docs {
@@ -389,6 +393,7 @@ func TestRowReadAheadCorrectness(t *testing.T) {
 // Whole rows on a wide block skip value read-ahead for sparse fields absent
 // from the picked rows, advising only their presence bytes.
 func TestWholeRowsSkipUnheldSparseValues(t *testing.T) {
+	t.Parallel()
 	const rows = 4096
 	docs := make([][]byte, rows)
 	r := rand.New(rand.NewSource(71))

@@ -12,6 +12,7 @@ import (
 )
 
 func TestSumAvgInt64Overflow(t *testing.T) {
+	t.Parallel()
 	const (
 		fiveE18  = int64(5_000_000_000_000_000_000)
 		exactBig = int64((1 << 53) + 1) // 9007199254740993: exact in int64, not in float64

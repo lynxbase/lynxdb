@@ -17,6 +17,7 @@ import (
 // field and with rows that lack it, over all rows, over a range of time
 // that cuts through blocks, and with a second aggregate.
 func TestCountByAFieldOfFewValues(t *testing.T) {
+	t.Parallel()
 	const rows = 7000
 	rng := rand.New(rand.NewPCG(31, 32))
 	type doc struct {

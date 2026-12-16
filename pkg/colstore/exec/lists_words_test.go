@@ -18,6 +18,7 @@ const collideA, collideB = "collidea00a04aa0", "9j2fjxoz16zw9ruj"
 // lists neither; and a word in two columns gives the rows of the column
 // searched.
 func TestWordsOfOneHashAgreeWithText(t *testing.T) {
+	t.Parallel()
 	if a, b := tokenfilter.AppendHashes(nil, []byte(collideA)), tokenfilter.AppendHashes(nil, []byte(collideB)); a[0] != b[0] {
 		t.Fatal("the words hash apart")
 	}

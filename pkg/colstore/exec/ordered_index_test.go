@@ -89,6 +89,7 @@ func indexTables(t *testing.T, docs [][]byte, key []string) []indexTable {
 }
 
 func TestCountsFromThePartIndex(t *testing.T) {
+	t.Parallel()
 	eq := func(path, v string) *exec.Expr { return exec.Eq(str(path), exec.Str(v)) }
 	created := exec.And(eq("kind", "commit"), eq("op", "create"))
 	likes := exec.And(eq("kind", "commit"), eq("op", "create"), eq("coll", "like"))
@@ -168,6 +169,7 @@ func blocksOf(snap *colstore.Snapshot) int64 {
 // TestIndexCountsOfAShortKey covers a sort key that ends with the group key,
 // where a block inside one group needs no row at all.
 func TestIndexCountsOfAShortKey(t *testing.T) {
+	t.Parallel()
 	docs := keyedDocs(6000, 11, false)
 	rows := referenceRows(t, docs, "ts")
 	plan := &exec.Aggregate{

@@ -11,6 +11,7 @@ import (
 // TestRestOfTheFields requires, of projections that end in every other
 // field of their rows, the rows of the reference evaluator.
 func TestRestOfTheFields(t *testing.T) {
+	t.Parallel()
 	eq := func(path, v string) *exec.Expr { return exec.Eq(anyOf(path), exec.Str(v)) }
 	id := named("id", anyOf("id"))
 	cases := []struct {
@@ -89,6 +90,7 @@ func TestRestOfTheFields(t *testing.T) {
 // of every group, the fields of those rows; the table keeps its rows in the
 // order they came in, which is the order a first row is told by.
 func TestFieldsOfPickedRows(t *testing.T) {
+	t.Parallel()
 	docs := synthDocs(3000, 11)
 	rows := referenceRows(t, docs, "ts")
 	first := exec.Agg{Name: "row", Func: exec.FirstRow, Arg: exec.Time()}

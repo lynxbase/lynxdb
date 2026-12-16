@@ -151,6 +151,7 @@ func agreeFilters() []*exec.Expr {
 }
 
 func TestListsAgreeWithTextOnLargeBlocks(t *testing.T) {
+	t.Parallel()
 	if raceDetector {
 		t.Skip("it checks answers, and takes minutes under the race detector")
 	}
@@ -194,6 +195,7 @@ func TestListsAgreeWithTextOnLargeBlocks(t *testing.T) {
 }
 
 func TestListsAgreeWithTextOnDecodedAndKeyedBlocks(t *testing.T) {
+	t.Parallel()
 	if raceDetector {
 		t.Skip("it checks answers, and takes minutes under the race detector")
 	}
@@ -246,6 +248,7 @@ func TestListsAgreeWithTextOnDecodedAndKeyedBlocks(t *testing.T) {
 }
 
 func TestInListsOnSortKeysAgreeWithTheRows(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(43))
 	const n = 6000
 	docs := make([][]byte, n)
@@ -321,6 +324,7 @@ func agreePhrases() []*exec.Expr {
 }
 
 func TestPhrasesAgreeWithTextOnLargeBlocks(t *testing.T) {
+	t.Parallel()
 	if raceDetector {
 		t.Skip("it checks answers, and takes minutes under the race detector")
 	}

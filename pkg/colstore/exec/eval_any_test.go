@@ -87,6 +87,7 @@ func wideLogDocs(n int) [][]byte {
 }
 
 func TestEvalAnyOptimizationsParityAndPruning(t *testing.T) {
+	t.Parallel()
 	const blockRows = 16384
 	docs := wideLogDocs(blockRows)
 	rows := referenceRows(t, docs, "ts")
@@ -228,6 +229,7 @@ func TestEvalAnyOptimizationsParityAndPruning(t *testing.T) {
 // verifies the codes section of an encDict column whose dictionary entries
 // contain zero matches, while still catching corruption in the dictionary head.
 func TestEvalAnySkipsCodesOnZeroHitDictColumns(t *testing.T) {
+	t.Parallel()
 	const blockRows = 4096
 	docs := make([][]byte, blockRows)
 	for i := range docs {
@@ -340,6 +342,7 @@ func TestEvalAnySkipsCodesOnZeroHitDictColumns(t *testing.T) {
 // TestEvalAnyIndexedDictPhrase tests WordIndex narrowing in evalAny on a
 // paged, word-indexed dictionary column (x.Entries() == true).
 func TestEvalAnyIndexedDictPhrase(t *testing.T) {
+	t.Parallel()
 	// 2200 distinct dictionary entries (~1.1 KiB each -> > 2.4 MiB raw -> 2+ pages
 	// with >= 1024 entries/page) repeated across 5000 rows so the column encodes
 	// as a multi-page indexed encDict.

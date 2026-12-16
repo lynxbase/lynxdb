@@ -225,6 +225,7 @@ func makeNullCol(rows int, valid []bool) *vec.Column {
 }
 
 func TestLazyConditionalAndCoalesceSemantics(t *testing.T) {
+	t.Parallel()
 	// 120 rows covering:
 	// - flag: true (0..39), false (40..79), explicit null (80..94), missing (95..109), non-bool int/string (110..119)
 	// - coll: "post" (0..29), "like" (30..59), "follow" (60..79), "other" (80..99), null (100..109), missing (110..119)
@@ -563,6 +564,7 @@ func TestLazyConditionalAndCoalesceSemantics(t *testing.T) {
 }
 
 func TestBranchMergerLayoutsAndOverflow(t *testing.T) {
+	t.Parallel()
 	// 1. Single unique string across multiple branches collapses to vec.Const.
 	t.Run("single_entry_collapses_to_const", func(t *testing.T) {
 		var m branchMerger
@@ -1302,6 +1304,7 @@ func makeSyntheticBlockWorker(rng *rand.Rand, rows int, numPaths, maxSlots, maxF
 }
 
 func TestDifferentialLazyAndStrictAgainstEagerByRow(t *testing.T) {
+	t.Parallel()
 	const (
 		numPaths = 13
 		maxSlots = 128

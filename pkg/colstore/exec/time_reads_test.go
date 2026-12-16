@@ -106,6 +106,7 @@ func (a *asked) blocks() int {
 }
 
 func TestCountsByTimeReadNoColumnOfTheBlocksTheyCount(t *testing.T) {
+	t.Parallel()
 	const days = 2
 	rows := 1 << 17
 	if raceDetector {

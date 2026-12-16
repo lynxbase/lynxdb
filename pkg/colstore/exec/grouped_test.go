@@ -11,6 +11,7 @@ import (
 )
 
 func TestGroupedDistinctAcrossSpills(t *testing.T) {
+	t.Parallel()
 	bounds := exec.DefaultLimits()
 	bounds.TableGroups, bounds.SerialGroups = 16, 8
 	bounds.StageBudget = 16 << 10
@@ -67,6 +68,7 @@ func TestGroupedDistinctAcrossSpills(t *testing.T) {
 }
 
 func TestDistinctOnlyOutputBatches(t *testing.T) {
+	t.Parallel()
 	var docs [][]byte
 	for i := range 3200 {
 		docs = append(docs, fmt.Appendf(nil, `{"k":%d,"v":%d}`, i*100003, i%7))
@@ -87,6 +89,7 @@ func TestDistinctOnlyOutputBatches(t *testing.T) {
 }
 
 func TestSelectedSparseIntegerGroups(t *testing.T) {
+	t.Parallel()
 	bounds := exec.DefaultLimits()
 	bounds.TableGroups, bounds.SerialGroups = 16, 8
 	bounds.StageBudget = 4 << 10

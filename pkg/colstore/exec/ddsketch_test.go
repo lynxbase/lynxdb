@@ -69,6 +69,7 @@ func heavyTailed(n int, seed int64, signed bool) []float64 {
 }
 
 func TestSketchIsWithinOnePercentOfExactQuantiles(t *testing.T) {
+	t.Parallel()
 	a := mem.NewArena()
 	defer a.Free()
 	var h stateHeap
@@ -102,6 +103,7 @@ func TestSketchIsWithinOnePercentOfExactQuantiles(t *testing.T) {
 }
 
 func TestSketchesMergeToTheSketchOfAllValues(t *testing.T) {
+	t.Parallel()
 	a := mem.NewArena()
 	defer a.Free()
 	var h stateHeap
@@ -131,6 +133,7 @@ func TestSketchesMergeToTheSketchOfAllValues(t *testing.T) {
 }
 
 func TestSketchHasAHardSizeCap(t *testing.T) {
+	t.Parallel()
 	a := mem.NewArena()
 	defer a.Free()
 	var h stateHeap
@@ -183,6 +186,7 @@ func TestSketchHasAHardSizeCap(t *testing.T) {
 // domain, such as response statuses, however many there are of each and
 // however they are split and merged.
 func TestSketchOfFewDistinctNumbersIsExact(t *testing.T) {
+	t.Parallel()
 	a := mem.NewArena()
 	defer a.Free()
 	var h stateHeap

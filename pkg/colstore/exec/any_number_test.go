@@ -12,6 +12,7 @@ import (
 // a word of digits finds the rows that hold it as a number as well as those
 // that hold it in a string.
 func TestWordOfDigitsMatchesNumbers(t *testing.T) {
+	t.Parallel()
 	word := func(s string) *exec.Expr { return exec.MatchAny(tokenfilter.Word(s).IgnoreCase()) }
 	count := []exec.Agg{{Name: "n", Func: exec.Count}}
 	cases := map[string]exec.Node{

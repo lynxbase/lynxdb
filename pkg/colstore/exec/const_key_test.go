@@ -32,6 +32,7 @@ func upperFunc() func() exec.Func {
 }
 
 func TestConstGroupKeys(t *testing.T) {
+	t.Parallel()
 	aggs := []exec.Agg{
 		{Name: "rows", Func: exec.Count},
 		{Name: "sum_n", Func: exec.Sum, Arg: anyOf("n")},
@@ -329,6 +330,7 @@ func TestConstGroupKeys(t *testing.T) {
 }
 
 func TestConstGroupKeysEmptySnapshot(t *testing.T) {
+	t.Parallel()
 	tbl := colstore.NewTable()
 	t.Cleanup(tbl.Close)
 	snap := tbl.Snapshot()
@@ -386,6 +388,7 @@ func TestConstGroupKeysEmptySnapshot(t *testing.T) {
 }
 
 func TestConstGroupKeysSpilled(t *testing.T) {
+	t.Parallel()
 	bounds := exec.DefaultLimits()
 	bounds.TableGroups, bounds.SerialGroups = 32, 64
 	docs := synthDocs(4000, 7)
@@ -414,6 +417,7 @@ func TestConstGroupKeysSpilled(t *testing.T) {
 }
 
 func TestConstGroupKeysFastPaths(t *testing.T) {
+	t.Parallel()
 	t.Run("coded groups", func(t *testing.T) {
 		docs := codedDocs(16000, 2800)
 		rows := referenceRows(t, docs, "ts")
@@ -608,6 +612,7 @@ func TestConstGroupKeysFastPaths(t *testing.T) {
 }
 
 func TestConstGroupKeysChartSeries(t *testing.T) {
+	t.Parallel()
 	var docs [][]byte
 	for i := 0; i < 600; i++ {
 		ts := 1_700_000_000_000_000 + int64(i)*1_000_000

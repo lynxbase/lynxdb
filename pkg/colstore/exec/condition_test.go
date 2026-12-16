@@ -13,6 +13,7 @@ import (
 // filter, with the same answer, and that it learns nothing for a filter
 // that differs or that calls a function.
 func TestAFilterRunAgainLeavesOutTheBlocksItFoundEmpty(t *testing.T) {
+	t.Parallel()
 	tbl := buildTable(t, synthDocs(4000, 7), "ts", layouts[0])
 	snap := tbl.Snapshot()
 	defer snap.Release()

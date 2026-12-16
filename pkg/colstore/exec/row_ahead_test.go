@@ -13,6 +13,7 @@ import (
 )
 
 func TestRowWantedAheadPaths(t *testing.T) {
+	t.Parallel()
 	batch := shred.NewBatch(shred.Options{TimeField: "ts"})
 	for _, doc := range []string{
 		`{"ts":1,"svc":"frontend","sev":17,"coll":"post","rkey":"rk1","did":"d1","trace":"t1","body":"error timeout","nested":{"a":"v1","b":2}}`,

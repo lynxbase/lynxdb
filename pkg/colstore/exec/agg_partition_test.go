@@ -11,6 +11,7 @@ import (
 // they share while they scan: after every group, and after every few
 // hundred bytes of them.
 func TestGroupsMergedWhileScanning(t *testing.T) {
+	t.Parallel()
 	aggs := []exec.Agg{
 		{Name: "rows", Func: exec.Count},
 		{Name: "sum_n", Func: exec.Sum, Arg: anyOf("n")},
