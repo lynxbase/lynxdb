@@ -66,37 +66,38 @@ func (q *unitQueue) reset(units []scanUnit, latest bool) {
 		if len(runs)&4095 == 0 && q.ctx != nil && q.ctx.Err() != nil {
 			return
 		}
+		first := q.key(i)
 		j := i + 1
-		if j < n && q.key(j) < q.key(i) {
-			// Units of one time keep their order, so a run that is taken
-			// downwards holds none.
-			for {
-				end := min(j+8192, n)
-				for j < end && q.key(j) < q.key(j-1) {
-					j++
-				}
-				if j < end || j == n {
+		desc := false
+		prev := first
+		if j < n {
+			prev = q.key(j)
+			desc = prev < first
+			j++
+		}
+		for j < n {
+			end := min(j+8192, n)
+			for j < end {
+				next := q.key(j)
+				if (next < prev) != desc {
 					break
 				}
-				if q.ctx != nil && q.ctx.Err() != nil {
-					return
-				}
+				prev = next
+				j++
 			}
-			runs = append(runs, unitRun{key: q.key(j - 1), at: int32(j - 1), end: int32(i - 1)})
+			if j < end {
+				break
+			}
+			if q.ctx != nil && q.ctx.Err() != nil {
+				return
+			}
+		}
+		// Only strictly descending runs can be reversed without
+		// changing the order of units with equal timestamps.
+		if desc {
+			runs = append(runs, unitRun{key: prev, at: int32(j - 1), end: int32(i - 1)})
 		} else {
-			for {
-				end := min(j+8192, n)
-				for j < end && q.key(j) >= q.key(j-1) {
-					j++
-				}
-				if j < end || j == n {
-					break
-				}
-				if q.ctx != nil && q.ctx.Err() != nil {
-					return
-				}
-			}
-			runs = append(runs, unitRun{key: q.key(i), at: int32(i), end: int32(j)})
+			runs = append(runs, unitRun{key: first, at: int32(i), end: int32(j)})
 		}
 		i = j
 	}
