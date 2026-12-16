@@ -2,6 +2,7 @@ package part
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"math"
 	"runtime"
@@ -10,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/lynxbase/lynxdb/internal/querysort"
 	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
@@ -518,6 +520,11 @@ func (p *Part) BlocksInKeyRange(lo, hi []byte) (first, end int) {
 // ranges of similar size. The keys hold columns key columns, so that rows
 // equal in those columns stay in one range.
 func SplitKeysWithPrefix(srcs []*Part, n int, prefix []byte, columns int) [][]byte {
+	return SplitKeysWithPrefixContext(context.Background(), srcs, n, prefix, columns)
+}
+
+// SplitKeysWithPrefixContext is SplitKeysWithPrefix but returns nil on cancellation.
+func SplitKeysWithPrefixContext(ctx context.Context, srcs []*Part, n int, prefix []byte, columns int) [][]byte {
 	type blockKey struct {
 		key  []byte
 		rows int
@@ -530,15 +537,23 @@ func SplitKeysWithPrefix(srcs []*Part, n int, prefix []byte, columns int) [][]by
 		}
 		first, end := p.BlocksWithKeyPrefix(prefix)
 		for i := first; i < end; i++ {
+			if i&255 == 0 && ctx.Err() != nil {
+				return nil
+			}
 			rows, _, _ := p.BlockStats(i)
 			blocks = append(blocks, blockKey{key: KeyPrefix(p.firstKeys[i], columns), rows: rows})
 			total += rows
 		}
 	}
-	sort.Slice(blocks, func(i, j int) bool { return bytes.Compare(blocks[i].key, blocks[j].key) < 0 })
+	if querysort.Sort(ctx, blocks, func(a, b blockKey) int { return bytes.Compare(a.key, b.key) }) != nil {
+		return nil
+	}
 	var cuts [][]byte
 	seen := 0
-	for _, b := range blocks {
+	for i, b := range blocks {
+		if i&1023 == 0 && ctx.Err() != nil {
+			return nil
+		}
 		if len(cuts) == n-1 {
 			break
 		}

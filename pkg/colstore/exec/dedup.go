@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 	"unsafe"
 
+	"github.com/lynxbase/lynxdb/internal/querysort"
 	"github.com/lynxbase/lynxdb/pkg/colstore"
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
 	"github.com/lynxbase/lynxdb/pkg/mem"
@@ -1154,7 +1155,7 @@ func (x *execution) finishDedup(snap *colstore.Snapshot) ([]Column, int, error) 
 	q := x.q
 	d := x.dedup
 	winners := d.heap
-	slices.SortFunc(winners, func(a, b dedupRow) int {
+	if err := querysort.Sort(x.ctx, winners, func(a, b dedupRow) int {
 		switch {
 		case dedupBefore(a.u, a.loc, b.u, b.loc):
 			return -1
@@ -1163,7 +1164,9 @@ func (x *execution) finishDedup(snap *colstore.Snapshot) ([]Column, int, error) 
 		default:
 			return 0
 		}
-	})
+	}); err != nil {
+		return nil, 0, err
+	}
 	if x.pageRows > 0 && len(winners) > x.pageRows {
 		winners = winners[:x.pageRows]
 		x.hasMore = true
@@ -1180,15 +1183,30 @@ func (x *execution) finishDedup(snap *colstore.Snapshot) ([]Column, int, error) 
 		case i == q.timeCol:
 			times := out[i].bulkInts(n)
 			for r, win := range winners {
+				if r&4095 == 0 {
+					if err := x.check(); err != nil {
+						return nil, 0, err
+					}
+				}
 				times[r] = win.u ^ d.flip
 			}
 		case e.op == opPlace:
 			places := out[i].bulkInts(n)
 			for r, win := range winners {
+				if r&4095 == 0 {
+					if err := x.check(); err != nil {
+						return nil, 0, err
+					}
+				}
 				places[r] = win.loc
 			}
 		case e.op == OpLiteral:
-			for range n {
+			for r := range n {
+				if r&4095 == 0 {
+					if err := x.check(); err != nil {
+						return nil, 0, err
+					}
+				}
 				out[i].appendValue(e.lit)
 			}
 		default:
@@ -1201,7 +1219,7 @@ func (x *execution) finishDedup(snap *colstore.Snapshot) ([]Column, int, error) 
 			return nil, 0, err
 		}
 	}
-	if err := resolve(snap, q, q.final, out, n, len(x.workers)); err != nil {
+	if err := x.resolve(snap, q, q.final, out, n, len(x.workers)); err != nil {
 		return nil, 0, err
 	}
 
@@ -1226,7 +1244,7 @@ func (x *execution) evalDedupComputed(snap *colstore.Snapshot, winners []dedupRo
 	for i, win := range winners {
 		picks[i] = placed{loc: win.loc, row: int32(i)}
 	}
-	slices.SortFunc(picks, func(a, b placed) int {
+	if err := querysort.Sort(x.ctx, picks, func(a, b placed) int {
 		switch {
 		case a.loc < b.loc:
 			return -1
@@ -1235,7 +1253,9 @@ func (x *execution) evalDedupComputed(snap *colstore.Snapshot, winners []dedupRo
 		default:
 			return 0
 		}
-	})
+	}); err != nil {
+		return err
+	}
 
 	parts := snap.Parts()
 	vals := make([][]Value, len(cols))
@@ -1246,6 +1266,9 @@ func (x *execution) evalDedupComputed(snap *colstore.Snapshot, winners []dedupRo
 	var rows []uint32
 	var tmp colVec
 	for start := 0; start < len(picks); {
+		if err := x.check(); err != nil {
+			return err
+		}
 		end := start + 1
 		blockID := picks[start].loc >> 16
 		for end < len(picks) && picks[end].loc>>16 == blockID {
@@ -1279,7 +1302,12 @@ func (x *execution) evalDedupComputed(snap *colstore.Snapshot, winners []dedupRo
 		start = end
 	}
 	for ci, colIdx := range cols {
-		for _, v := range vals[ci] {
+		for i, v := range vals[ci] {
+			if i&4095 == 0 {
+				if err := x.check(); err != nil {
+					return err
+				}
+			}
 			out[colIdx].appendValue(v)
 		}
 	}

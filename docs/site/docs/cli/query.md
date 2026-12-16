@@ -40,7 +40,7 @@ Both modes use descending event time for a search. Use `sort` to select another 
 | `--since` | `-s` | | all | Read events from this time until now: `15m`, `-1h`, `1d@d`, `@d`, `2026-11-24` |
 | `--from` | | | all | Start of the time range, inclusive: `-1h`, `-1d@d`, `@d`, `now`, `2026-11-24T09:00:00Z` |
 | `--to` | | | all | End of the time range, exclusive, in the forms of `--from` |
-| `--timeout` | | `6m` | server | Client-side limit for the whole query, as a Go duration: `30s`, `10m` |
+| `--timeout` | | `6m` on the server, none locally | all | Client-side limit for the whole query, as a Go duration: `30s`, `10m` |
 | `--copy` | | `false` | server | Copy the result rows to the clipboard as TSV |
 | `--file` | `-f` | | local | Load a file or glob pattern, or standard input for `-`, and query it in process |
 | `--raw` | | `false` | local | Do not detect a log format while loading |
@@ -52,7 +52,9 @@ Both modes use descending event time for a search. Use `sort` to select another 
 | `--fail-on-empty` | | `false` | all | Exit with code 6 when the query returns no rows |
 | `--explain` | | `false` | all | Print the compiled plans and exit without running the query |
 
-`--timeout` has no effect on a local query, and `--copy` fails with an error there.
+Ctrl+C and `SIGTERM` cancel a running query and exit with code 130. A timeout exits with code 5. The CLI closes an outstanding request or, once it has a job ID, requests cancellation and reports the ID and outcome. If the connection fails before the handle arrives, the CLI cannot confirm the final job state.
+
+`--copy` fails on local queries.
 
 ### Time range
 
@@ -98,7 +100,7 @@ lynxdb query 'source=main level=ERROR | stats count()' --from 2026-01-15T08:00:0
 lynxdb q 'source=main | timechart span=5m count() by level' --since 1h
 ```
 
-A query sees events acknowledged before it started, including buffered events. Every query runs on the server as a job. The server answers inline when the job finishes within its `query.sync_timeout`; otherwise it answers with the job handle, and the CLI polls the job and prints the result when it finishes, until `--timeout` expires. `lynxdb jobs` lists the jobs.
+A query sees events acknowledged before it started, including buffered events. Every query runs on the server as a job. The server answers inline when the job finishes within the requested wait (up to 30 seconds or the CLI timeout, whichever is shorter). Otherwise it answers with the job handle, and the CLI polls the job and prints the result when it finishes, until `--timeout` expires. `lynxdb jobs` lists the jobs.
 
 When the server cannot be reached and standard input is not a terminal, the connection error also shows the same query with `--file -`, in case the input was meant to be queried.
 

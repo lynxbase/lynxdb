@@ -5,8 +5,8 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 
+	"github.com/lynxbase/lynxdb/internal/querysort"
 	"github.com/lynxbase/lynxdb/pkg/colstore"
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
 	"github.com/lynxbase/lynxdb/pkg/vec"
@@ -84,7 +84,7 @@ func (f *fieldNames) id(path string) int32 {
 // fields adds to the resolver's cells the values that the rows of picks,
 // all of which are in block, hold in every field that is not hidden, one
 // span per field.
-func (r *resolver) fields(parts []*colstore.Handle, names *fieldNames, block int32, picks []placed) error {
+func (r *resolver) fields(x *execution, parts []*colstore.Handle, names *fieldNames, block int32, picks []placed) error {
 	loc := picks[0].loc >> 16
 	p := parts[loc>>28].Part
 	if err := p.OpenBlock(int(loc&(1<<28-1)), &r.b); err != nil {
@@ -97,6 +97,11 @@ func (r *resolver) fields(parts []*colstore.Handle, names *fieldNames, block int
 	// fields never fault in their value chunks.
 	r.wants = r.wants[:0]
 	for i := range refs {
+		if i&63 == 0 {
+			if err := x.check(); err != nil {
+				return err
+			}
+		}
 		ref := &refs[i]
 		id := ref.PathID
 		if (len(r.wants) > 0 && r.wants[len(r.wants)-1].ID == id) || names.skip(paths[id]) {
@@ -112,6 +117,11 @@ func (r *resolver) fields(parts []*colstore.Handle, names *fieldNames, block int
 	r.held = r.held[:0]
 	r.wants = r.wants[:0]
 	for i := range refs {
+		if i&63 == 0 {
+			if err := x.check(); err != nil {
+				return err
+			}
+		}
 		ref := &refs[i]
 		if ref.Count == 0 || ref.Kind < vec.KindNull || ref.Kind > vec.KindVariant {
 			continue
@@ -143,6 +153,9 @@ func (r *resolver) fields(parts []*colstore.Handle, names *fieldNames, block int
 	}
 	r.b.Ahead(r.wants)
 	for _, h := range r.held {
+		if err := x.check(); err != nil {
+			return err
+		}
 		ref := &refs[h.ref]
 		if ref.Kind == vec.KindNull {
 			if err := r.b.DecodePresence(ref, &r.col); err != nil {
@@ -207,7 +220,7 @@ const keptCells = 1 << 18
 // rest reads the fields of the n rows whose places at holds and returns
 // them as one column per field, in the order of the fields' names. It opens
 // each block that holds such a row once, on every worker.
-func rest(snap *colstore.Snapshot, q *query, at *colVec, n, workers int) ([]string, []colVec, error) {
+func (x *execution) rest(snap *colstore.Snapshot, q *query, at *colVec, n, workers int) ([]string, []colVec, error) {
 	if n == 0 {
 		return nil, nil, nil
 	}
@@ -216,6 +229,11 @@ func rest(snap *colstore.Snapshot, q *query, at *colVec, n, workers int) ([]stri
 	var recent map[*part.Part]int
 	var parents []*part.Part
 	for r := 0; r < n; r++ {
+		if r&4095 == 0 {
+			if err := x.check(); err != nil {
+				return nil, nil, err
+			}
+		}
 		if v := at.value(r); v.Kind == vec.KindInt {
 			loc := v.Int
 			// The upper 19 bits of a nonnegative location address its part.
@@ -249,7 +267,9 @@ func rest(snap *colstore.Snapshot, q *query, at *colVec, n, workers int) ([]stri
 	if len(picks) == 0 {
 		return nil, nil, nil
 	}
-	slices.SortFunc(picks, func(a, b placed) int { return cmp.Compare(a.loc, b.loc) })
+	if err := querysort.Sort(x.ctx, picks, func(a, b placed) int { return cmp.Compare(a.loc, b.loc) }); err != nil {
+		return nil, nil, err
+	}
 	var starts []int
 	for i := range picks {
 		if i == 0 || picks[i].loc>>16 != picks[i-1].loc>>16 {
@@ -284,19 +304,16 @@ func rest(snap *colstore.Snapshot, q *query, at *colVec, n, workers int) ([]stri
 		shares = parts[picks[starts[i]].loc>>44].Shares()
 	}
 	if shares {
-		if err := forEach(blocks, len(rs), func(slot, i int) { rs[slot].ahead(parts, names, picks[starts[i]:starts[i+1]]) }); err != nil {
+		if err := forEachChecked(x.ctx, x.budget, blocks, len(rs), func(slot, i int) error {
+			rs[slot].ahead(parts, names, picks[starts[i]:starts[i+1]])
+			return nil
+		}); err != nil {
 			return nil, nil, err
 		}
 	}
-	var failed atomic.Pointer[error]
-	err := forEach(blocks, len(rs), func(slot, i int) {
-		if err := rs[slot].fields(parts, names, int32(i), picks[starts[i]:starts[i+1]]); err != nil {
-			failed.CompareAndSwap(nil, &err)
-		}
+	err := forEachChecked(x.ctx, x.budget, blocks, len(rs), func(slot, i int) error {
+		return rs[slot].fields(x, parts, names, int32(i), picks[starts[i]:starts[i+1]])
 	})
-	if e := failed.Load(); e != nil {
-		err = *e
-	}
 	if err != nil {
 		return nil, nil, err
 	}
@@ -306,7 +323,9 @@ func rest(snap *colstore.Snapshot, q *query, at *colVec, n, workers int) ([]stri
 	for i := range order {
 		order[i] = int32(i)
 	}
-	slices.SortFunc(order, func(a, b int32) int { return strings.Compare(names.names[a], names.names[b]) })
+	if err := querysort.Sort(x.ctx, order, func(a, b int32) int { return strings.Compare(names.names[a], names.names[b]) }); err != nil {
+		return nil, nil, err
+	}
 	column := make([]int32, len(order))
 	sorted := make([]string, len(order))
 	for c, id := range order {
@@ -323,7 +342,9 @@ func rest(snap *colstore.Snapshot, q *query, at *colVec, n, workers int) ([]stri
 			first[i] = min(first[i], pk.row)
 		}
 	}
-	slices.SortFunc(rank, func(a, b int32) int { return cmp.Compare(first[a], first[b]) })
+	if err := querysort.Sort(x.ctx, rank, func(a, b int32) int { return cmp.Compare(first[a], first[b]) }); err != nil {
+		return nil, nil, err
+	}
 	for r, i := range rank {
 		first[i] = int32(r)
 	}
@@ -335,16 +356,21 @@ func rest(snap *colstore.Snapshot, q *query, at *colVec, n, workers int) ([]stri
 		}
 	}
 	scratch.spans = spans
-	slices.SortFunc(spans, func(a, b fieldSpan) int {
+	if err := querysort.Sort(x.ctx, spans, func(a, b fieldSpan) int {
 		return cmp.Or(cmp.Compare(a.field, b.field), cmp.Compare(a.block, b.block), cmp.Compare(a.from, b.from))
-	})
+	}); err != nil {
+		return nil, nil, err
+	}
 	cols := make([]colVec, len(order))
 	for i := 0; i < len(spans); {
 		end := i + 1
 		for end < len(spans) && spans[end].field == spans[i].field {
 			end++
 		}
-		scratch.cells = fill(&cols[spans[i].field], rs, spans[i:end], n, scratch.cells)
+		scratch.cells, err = x.fill(&cols[spans[i].field], rs, spans[i:end], n, scratch.cells)
+		if err != nil {
+			return nil, nil, err
+		}
 		i = end
 	}
 	if cap(scratch.cells) > keptCells {
@@ -352,6 +378,11 @@ func rest(snap *colstore.Snapshot, q *query, at *colVec, n, workers int) ([]stri
 	}
 	for c := range cols {
 		for cols[c].len() < n {
+			if cols[c].len()&4095 == 0 {
+				if err := x.check(); err != nil {
+					return nil, nil, err
+				}
+			}
 			cols[c].appendNull()
 		}
 	}
@@ -362,14 +393,19 @@ func rest(snap *colstore.Snapshot, q *query, at *colVec, n, workers int) ([]stri
 // fill makes c, which is empty, the column of n rows that hold the values
 // of the cells in spans and nothing where no cell is. It returns tmp, which
 // it uses for cells that are not in the order of their rows.
-func fill(c *colVec, rs []resolver, spans []fieldSpan, n int, tmp []cell) []cell {
+func (x *execution) fill(c *colVec, rs []resolver, spans []fieldSpan, n int, tmp []cell) ([]cell, error) {
 	cells, bytes := 0, 0
 	for _, sp := range spans {
 		cells += int(sp.to - sp.from)
 	}
 	if first := rs[spans[0].slot].cells[spans[0].from]; first.v.Kind == vec.KindString || first.v.Kind == vec.KindVariant {
 		for _, sp := range spans {
-			for _, cl := range rs[sp.slot].cells[sp.from:sp.to] {
+			for i, cl := range rs[sp.slot].cells[sp.from:sp.to] {
+				if i&4095 == 0 {
+					if err := x.check(); err != nil {
+						return tmp, err
+					}
+				}
 				bytes += len(cl.v.Bytes)
 			}
 		}
@@ -377,11 +413,21 @@ func fill(c *colVec, rs []resolver, spans []fieldSpan, n int, tmp []cell) []cell
 	c.reserve(n, bytes)
 	last, ascending := int32(-1), true
 	for _, sp := range spans {
-		for _, cl := range rs[sp.slot].cells[sp.from:sp.to] {
+		for i, cl := range rs[sp.slot].cells[sp.from:sp.to] {
+			if i&4095 == 0 {
+				if err := x.check(); err != nil {
+					return tmp, err
+				}
+			}
 			if ascending = cl.row > last; !ascending {
 				break
 			}
 			for c.len() < int(cl.row) {
+				if c.len()&4095 == 0 {
+					if err := x.check(); err != nil {
+						return tmp, err
+					}
+				}
 				c.appendNull()
 			}
 			c.appendValue(cl.v)
@@ -392,7 +438,7 @@ func fill(c *colVec, rs []resolver, spans []fieldSpan, n int, tmp []cell) []cell
 		}
 	}
 	if ascending {
-		return tmp
+		return tmp, nil
 	}
 	// The result is not in the order of the scan, or a row holds values of
 	// several kinds in the field, of which it gives the lowest.
@@ -401,16 +447,28 @@ func fill(c *colVec, rs []resolver, spans []fieldSpan, n int, tmp []cell) []cell
 	for _, sp := range spans {
 		tmp = append(tmp, rs[sp.slot].cells[sp.from:sp.to]...)
 	}
-	slices.SortFunc(tmp, func(a, b cell) int { return cmp.Or(cmp.Compare(a.row, b.row), cmp.Compare(a.v.Kind, b.v.Kind)) })
-	for _, cl := range tmp {
+	if err := querysort.Sort(x.ctx, tmp, func(a, b cell) int { return cmp.Or(cmp.Compare(a.row, b.row), cmp.Compare(a.v.Kind, b.v.Kind)) }); err != nil {
+		return tmp, err
+	}
+	for i, cl := range tmp {
+		if i&4095 == 0 {
+			if err := x.check(); err != nil {
+				return tmp, err
+			}
+		}
 		if c.len() > int(cl.row) {
 			continue
 		}
 		for c.len() < int(cl.row) {
+			if c.len()&4095 == 0 {
+				if err := x.check(); err != nil {
+					return tmp, err
+				}
+			}
 			c.appendNull()
 		}
 		c.appendValue(cl.v)
 	}
 
-	return tmp
+	return tmp, nil
 }

@@ -34,6 +34,11 @@ func (sw *statusWriter) WriteHeader(code int) {
 	sw.ResponseWriter.WriteHeader(code)
 }
 
+// FlushError preserves disconnect errors for http.ResponseController.
+func (sw *statusWriter) FlushError() error {
+	return http.NewResponseController(sw.ResponseWriter).Flush()
+}
+
 // Flush forwards to the underlying ResponseWriter if it supports http.Flusher.
 // The NDJSON stream of /api/v1/query/stream needs it.
 func (sw *statusWriter) Flush() {

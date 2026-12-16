@@ -15,6 +15,8 @@ func normalizeJobStatusFilter(raw string) (database.JobState, error) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "":
 		return "", nil
+	case "canceling":
+		return database.JobCanceling, nil
 	case "running":
 		return database.JobRunning, nil
 	case "done":
@@ -24,7 +26,7 @@ func normalizeJobStatusFilter(raw string) (database.JobState, error) {
 	case "canceled":
 		return database.JobCanceled, nil
 	default:
-		return "", fmt.Errorf("invalid job status %q; expected one of running, done, error, canceled", raw)
+		return "", fmt.Errorf("invalid job status %q; expected one of running, canceling, done, error, canceled", raw)
 	}
 }
 
@@ -69,10 +71,11 @@ func (s *Server) handleGetJob(w http.ResponseWriter, r *http.Request) {
 		"created_at": st.Started.UTC(),
 	}
 	switch st.State {
-	case database.JobRunning:
+	case database.JobRunning, database.JobCanceling:
 		data["progress"] = jobProgress(st)
 		respondData(w, http.StatusOK, data, WithQueryID(st.ID))
 	case database.JobFailed, database.JobCanceled:
+		data["completed_at"] = st.Started.Add(st.Elapsed).UTC()
 		data["error"] = jobError(st.Err, job.PolicyID != [32]byte{})
 		respondData(w, http.StatusOK, data, WithQueryID(st.ID), WithTook(st.Elapsed))
 	default:
@@ -88,7 +91,7 @@ func (s *Server) handleGetJob(w http.ResponseWriter, r *http.Request) {
 
 // handleCancelJob cancels a running job.
 func (s *Server) handleCancelJob(w http.ResponseWriter, r *http.Request) {
-	if !s.requireScope(w, r, auth.ScopeAdmin) {
+	if !s.requireScope(w, r, auth.ScopeAdmin, auth.ScopeQuery) {
 		return
 	}
 	jobID, ok := requirePathValue(r, w, "id")
@@ -96,25 +99,33 @@ func (s *Server) handleCancelJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	job, ok := s.db.Job(jobID)
-	if !ok || job.PolicyID != requestPolicy(r).ID() {
+	if !ok {
 		respondError(w, ErrCodeNotFound, http.StatusNotFound, "job not found")
-
 		return
 	}
-
-	running := job.Status().State == database.JobRunning
+	// Cancel returns no query text or rows. Ownership follows the key even
+	// when the submission narrowed its policy for this request.
+	if s.keyStore != nil {
+		key := auth.KeyInfoFromContext(r.Context())
+		if !key.Allows(auth.ScopeAdmin) && (key.ID == "" || key.ID != job.KeyID) {
+			respondError(w, ErrCodeForbidden, http.StatusForbidden, "cannot cancel another key's query")
+			return
+		}
+	}
 	job.Cancel()
 	select {
 	case <-job.Done():
+	case <-r.Context().Done():
+		return
 	case <-time.After(time.Second):
 	}
 	st := job.Status()
 	data := map[string]interface{}{
 		"job_id":   jobID,
 		"status":   string(st.State),
-		"canceled": running,
+		"canceled": st.State == database.JobCanceled,
 	}
-	if st.State != database.JobRunning {
+	if st.State != database.JobCanceling {
 		data["completed_at"] = st.Started.Add(st.Elapsed).UTC()
 	}
 	respondData(w, http.StatusOK, data)

@@ -103,7 +103,7 @@ Every query on the server runs as a job: a query that finishes within the server
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--status` | | List only jobs in this state: `running`, `done`, `error`, `canceled` |
+| `--status` | | List only jobs in this state: `running`, `canceling`, `done`, `error`, `canceled` |
 | `--cancel` | `false` | Cancel the job given as the argument |
 
 ```bash
@@ -112,6 +112,8 @@ lynxdb jobs --status running
 lynxdb jobs qry_4a30e10b34a4d6a5
 lynxdb jobs qry_4a30e10b34a4d6a5 --cancel
 ```
+
+A query key can cancel its own jobs. Admin, full and root keys can cancel any job. After waiting up to one second, `--cancel` reports whether the job was canceled, is still stopping or had already finished. Check a stopping job again with `lynxdb jobs <id>`.
 
 ```
 ┌──────────────────────┬────────┬─────────────────────────────┬─────────────────────────────────────────┐

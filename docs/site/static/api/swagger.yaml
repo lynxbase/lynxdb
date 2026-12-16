@@ -374,7 +374,7 @@ paths:
           in: query
           schema:
             type: string
-            enum: [running, done, error, canceled]
+            enum: [running, canceling, done, error, canceled]
       responses:
         '200':
           description: Jobs
@@ -394,7 +394,7 @@ paths:
       tags: [Query]
       summary: State and result of a job
       description: |
-        A running job carries `progress`; a done job carries `results`, limited to `query.default_result_limit` rows,
+        A running or canceling job carries `progress`; a done job carries `results`, limited to `query.default_result_limit` rows,
         unless its own request took the whole answer (a sync or hybrid query answered in time), when it keeps none;
         a failed or canceled job carries `error`. Needs `query` scope.
       responses:
@@ -411,8 +411,9 @@ paths:
       tags: [Query]
       summary: Cancel a job
       description: |
-        Cancels the job and waits up to a second for it to stop. `canceled` is `true` when the job was running.
-        Needs `admin` scope.
+        Waits up to one second for workers to stop. If still stopping, the job reports
+        `canceling` without `completed_at`. Only a terminal `canceled` job returns `canceled: true`.
+        A query key can cancel its own jobs. Admin, full and root keys can cancel any job.
       responses:
         '200':
           description: The job after the request
@@ -420,6 +421,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/CancelJobResponse'
+        '403':
+          $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
 
@@ -1462,7 +1465,7 @@ components:
       in: query
       name: restrict
       description: |
-        URL-encoded JSON applied before the body restriction. Job routes require the original
+        URL-encoded JSON applied before the body restriction. Job list and status requests require the original
         layers in order, repeating this parameter for a second layer. Other routes accept one.
       content:
         application/json:
@@ -1999,7 +2002,7 @@ components:
       properties:
         status:
           type: string
-          enum: [running, done, error, canceled]
+          enum: [running, canceling, done, error, canceled]
         elapsed_ms:
           type: integer
     JobHandleResponse:
@@ -2015,7 +2018,7 @@ components:
               type: string
             status:
               type: string
-              enum: [running]
+              enum: [running, canceling, done, error, canceled]
             progress:
               $ref: '#/components/schemas/JobProgress'
         meta:
@@ -2041,7 +2044,7 @@ components:
               type: string
             status:
               type: string
-              enum: [running, done, error, canceled]
+              enum: [running, canceling, done, error, canceled]
             query:
               type: string
             created_at:
@@ -2097,9 +2100,12 @@ components:
               type: string
             status:
               type: string
+              enum: [canceling, canceled, done, error]
             canceled:
               type: boolean
+              description: True only after cancellation has completed
             completed_at:
+              description: Absent while workers are stopping
               type: string
               format: date-time
     ExplainResponse:
@@ -2571,6 +2577,7 @@ components:
               properties:
                 active:
                   type: integer
+                  description: Admitted queries including streams and jobs still stopping
             retention:
               type: object
               properties:
@@ -2613,6 +2620,8 @@ components:
               type: object
               properties:
                 running:
+                  type: integer
+                canceling:
                   type: integer
                 done:
                   type: integer

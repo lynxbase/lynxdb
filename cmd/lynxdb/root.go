@@ -1,14 +1,17 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
 	"fmt"
 	"os"
+	"os/signal"
 	"regexp"
 	"strings"
+	"syscall"
 
 	"github.com/spf13/cobra"
 
@@ -214,7 +217,13 @@ func runRootCommand(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	return runQueryStdin(localQuery{query: args[0]})
+	ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	err := runQueryStdin(ctx, localQuery{query: args[0]})
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return err
 }
 
 // commandWord matches an argument that has the shape of a command name.
@@ -250,6 +259,10 @@ func Execute() {
 		var unknown unknownCommandError
 		var usage usageError
 		switch {
+		case errors.Is(err, context.Canceled):
+			code = exitInterrupted
+		case errors.Is(err, context.DeadlineExceeded):
+			code = exitQueryTimeout
 		case isRequiredFlagError(err), errors.As(err, &unknown), errors.As(err, &usage):
 			code = exitUsage
 		case isConnectionError(err):

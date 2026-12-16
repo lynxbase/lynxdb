@@ -4,15 +4,18 @@ import (
 	"container/heap"
 	"context"
 	"slices"
+	"unsafe"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore/exec"
 	"github.com/lynxbase/lynxdb/pkg/event"
+	"github.com/lynxbase/lynxdb/pkg/mem"
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
 
 // TopNIterator keeps the first rows of a sort, in O(n log k) for k rows; of
 // rows that sort alike, the earlier comes first.
 type TopNIterator struct {
+	acct      mem.Account
 	child     Iterator
 	fields    []SortField
 	limit     int
@@ -39,10 +42,14 @@ func NewTopNIterator(child Iterator, fields []SortField, limit, batchSize int) *
 }
 
 func (t *TopNIterator) Init(ctx context.Context) error {
+	t.acct.Init(mem.BudgetFrom(ctx), "top")
 	return t.child.Init(ctx)
 }
 
 func (t *TopNIterator) Next(ctx context.Context) (*Batch, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if !t.built {
 		if err := t.buildTopN(ctx); err != nil {
 			return nil, err
@@ -59,6 +66,8 @@ func (t *TopNIterator) Next(ctx context.Context) (*Batch, error) {
 }
 
 func (t *TopNIterator) Close() error {
+	t.result, t.h = nil, nil
+	t.acct.ReleaseAll()
 	return t.child.Close()
 }
 
@@ -69,6 +78,7 @@ func (t *TopNIterator) buildTopN(ctx context.Context) error {
 	rowLookup := make([]bool, len(t.fields))
 	var row map[string]event.Value
 	var rowFields fields
+	budget := mem.BudgetFrom(ctx)
 	seq := 0
 	for {
 		if err := ctx.Err(); err != nil {
@@ -112,15 +122,33 @@ func (t *TopNIterator) buildTopN(ctx context.Context) error {
 			}
 			switch {
 			case t.h.Len() < t.limit:
-				heap.Push(t.h, t.h.kept(batch.Row(i), seq, cand.vals))
+				candidate := batch.Row(i)
+				if budget != nil {
+					if err := t.acct.Add(RowBytes(candidate) + int64(unsafe.Sizeof(ranked{})) + int64(len(cand.vals))*int64(unsafe.Sizeof(exec.Value{}))); err != nil {
+						return err
+					}
+				}
+				heap.Push(t.h, t.h.kept(candidate, seq, cand.vals))
 			case t.h.beats(cand.vals, seq):
-				t.h.replace(batch.Row(i), seq, cand.vals)
+				candidate := batch.Row(i)
+				if budget != nil {
+					if err := t.acct.Set(t.acct.Held() - RowBytes(t.h.rows[0].row) + RowBytes(candidate)); err != nil {
+						return err
+					}
+				}
+				t.h.replace(candidate, seq, cand.vals)
 				heap.Fix(t.h, 0)
 			}
 		}
 	}
+	if err := t.acct.ReserveNow(int64(t.h.Len()) * 8); err != nil {
+		return err
+	}
 	t.result = make([]map[string]event.Value, t.h.Len())
 	for i := len(t.result) - 1; i >= 0; i-- {
+		if i&1023 == 0 && ctx.Err() != nil {
+			return ctx.Err()
+		}
 		t.result[i] = heap.Pop(t.h).(ranked).row
 	}
 	t.built = true

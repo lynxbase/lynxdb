@@ -121,8 +121,12 @@ func TestE2E_QueryAsync_CancelJob(t *testing.T) {
 		t.Fatalf("QueryAsync: %v", err)
 	}
 
-	if err := h.Client().CancelJob(ctx, jh.JobID); err != nil {
+	result, err := h.Client().CancelJob(ctx, jh.JobID)
+	if err != nil {
 		t.Fatalf("CancelJob: %v", err)
+	}
+	if result.JobID != jh.JobID || result.CompletedAt == "" || (result.Status == "canceled") != result.Canceled {
+		t.Fatalf("cancel result: %+v", result)
 	}
 
 	// The job may finish before the cancel reaches it.

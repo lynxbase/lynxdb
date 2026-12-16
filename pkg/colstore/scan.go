@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/lynxbase/lynxdb/internal/querysort"
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
 	"github.com/lynxbase/lynxdb/pkg/mem"
 	"github.com/lynxbase/lynxdb/pkg/vec"
@@ -404,7 +405,7 @@ type keyRange struct{ lo, hi []byte }
 
 // ranges returns the encoded sort keys of the rows that k.In or [k.InMin,
 // k.InMax] allow, as ranges in ascending order that do not overlap.
-func (k KeyFilter) ranges() []keyRange {
+func (k KeyFilter) ranges(ctx context.Context) []keyRange {
 	if len(k.In) == 0 {
 		if !k.InRange {
 			return nil
@@ -418,25 +419,40 @@ func (k KeyFilter) ranges() []keyRange {
 	}
 	prefix := k.prefix()
 	est := 0
-	for _, v := range k.In {
+	for i, v := range k.In {
+		if i&1023 == 0 && ctx.Err() != nil {
+			return nil
+		}
 		est += len(prefix) + len(v) + 3
 	}
 	buf := make([]byte, 0, est)
 	keys := make([][]byte, 0, len(k.In))
-	for _, v := range k.In {
+	for i, v := range k.In {
+		if i&1023 == 0 && ctx.Err() != nil {
+			return nil
+		}
 		off := len(buf)
 		buf = append(buf, prefix...)
 		buf = part.AppendKeyString(buf, v)
 		keys = append(keys, buf[off:len(buf):len(buf)])
 	}
-	slices.SortFunc(keys, bytes.Compare)
-	keys = slices.CompactFunc(keys, bytes.Equal)
+	if querysort.Sort(ctx, keys, bytes.Compare) != nil {
+		return nil
+	}
 	// The encoding of a string ends with two bytes that end no other, so no
 	// key of one value starts with the key of another.
 	hiBuf := make([]byte, 0, len(buf))
-	out := make([]keyRange, len(keys))
+	out := make([]keyRange, 0, len(keys))
 	for i, key := range keys {
-		hiBuf, out[i] = appendSuccessor(hiBuf, key)
+		if i&1023 == 0 && ctx.Err() != nil {
+			return nil
+		}
+		if i > 0 && bytes.Equal(key, keys[i-1]) {
+			continue
+		}
+		var r keyRange
+		hiBuf, r = appendSuccessor(hiBuf, key)
+		out = append(out, r)
 	}
 
 	return out
@@ -460,7 +476,7 @@ func appendSuccessor(dst, key []byte) ([]byte, keyRange) {
 
 // keyBlocks appends to dst the runs of blocks, first to end, of an ordered
 // part that can hold rows in ranges, in order and apart from one another.
-func keyBlocks(dst [][2]int, p *part.Part, ranges []keyRange) [][2]int {
+func keyBlocks(ctx context.Context, dst [][2]int, p *part.Part, ranges []keyRange) [][2]int {
 	numBlocks := p.NumBlocks()
 	firstKey, lastKey := p.KeyRange()
 	if numBlocks == 0 || firstKey == nil || len(ranges) == 0 {
@@ -472,7 +488,10 @@ func keyBlocks(dst [][2]int, p *part.Part, ranges []keyRange) [][2]int {
 	i := sort.Search(len(ranges), func(j int) bool {
 		return len(ranges[j].hi) == 0 || bytes.Compare(ranges[j].hi, firstKey) > 0
 	})
-	for i < len(ranges) {
+	for step := 0; i < len(ranges); step++ {
+		if step&1023 == 0 && ctx.Err() != nil {
+			return nil
+		}
 		r := ranges[i]
 		if bytes.Compare(lastKey, r.lo) < 0 {
 			break
@@ -564,7 +583,9 @@ func (s *Snapshot) Scan(ctx context.Context, opts ScanOptions, fn BlockFunc) (Sc
 	// answer. Overlapping parts share a queue and a cutoff, including
 	// late writes and buffers that span several disk partitions.
 	parts = slices.Clone(parts)
-	slices.SortStableFunc(parts, func(a, b *Handle) int { return cmp.Compare(b.MaxTime, a.MaxTime) })
+	if err := querysort.Stable(ctx, parts, func(a, b *Handle) int { return cmp.Compare(b.MaxTime, a.MaxTime) }); err != nil {
+		return ScanStats{}, err
+	}
 	// If nearly all blocks miss a literal equality, checking disjoint parts
 	// separately leaves the scan workers idle. Grow the next queue while
 	// the page is still short. Blocks in that queue retain their time order.
@@ -619,7 +640,7 @@ func (s *Snapshot) scanParts(ctx context.Context, parts []*Handle, opts ScanOpti
 	if key.empty() {
 		key = s.key
 	}
-	keyPrefix, keyRanges := key.prefix(), key.ranges()
+	keyPrefix, keyRanges := key.prefix(), key.ranges(ctx)
 	var stats ScanStats
 	lists := scanListsPool.Get().(*scanLists)
 	defer func() {
@@ -633,6 +654,9 @@ func (s *Snapshot) scanParts(ctx context.Context, parts []*Handle, opts ScanOpti
 	}
 	sets := opts.ColumnTokens
 	for n, h := range parts {
+		if err := ctx.Err(); err != nil {
+			return stats, err
+		}
 		if h.MaxTime < minT || h.MinTime > maxT {
 			stats.SkippedByTime += int64(h.NumBlocks())
 
@@ -660,7 +684,7 @@ func (s *Snapshot) scanParts(ctx context.Context, parts []*Handle, opts ScanOpti
 				first, end := h.BlocksWithKeyPrefix(keyPrefix)
 				runs[0] = [2]int{first, end}
 			} else {
-				runs = keyBlocks(runs[:0], h.Part, keyRanges)
+				runs = keyBlocks(ctx, runs[:0], h.Part, keyRanges)
 			}
 			stats.SkippedByKey += int64(h.NumBlocks())
 			for _, r := range runs {
@@ -670,6 +694,9 @@ func (s *Snapshot) scanParts(ctx context.Context, parts []*Handle, opts ScanOpti
 		lists.runs = runs
 		for _, run := range runs {
 			for i := run[0]; i < run[1]; i++ {
+				if i&255 == 0 && ctx.Err() != nil {
+					return stats, ctx.Err()
+				}
 				_, lo, hi := h.BlockStats(i)
 				if hi < minT || lo > maxT {
 					stats.SkippedByTime++
@@ -698,6 +725,9 @@ func (s *Snapshot) scanParts(ctx context.Context, parts []*Handle, opts ScanOpti
 	}
 	lists.units, lists.ids, lists.empties = units, ids, empties
 
+	if err := ctx.Err(); err != nil {
+		return stats, err
+	}
 	workers := opts.Workers
 	if workers <= 0 {
 		workers = runtime.GOMAXPROCS(0)
@@ -739,7 +769,7 @@ func (s *Snapshot) scanParts(ctx context.Context, parts []*Handle, opts ScanOpti
 		}
 	}
 	if opts.NewestFirst && opts.Bound == nil && len(units) > 1 {
-		slices.SortFunc(units, func(a, b scanUnit) int {
+		if err := querysort.Sort(ctx, units, func(a, b scanUnit) int {
 			if c := cmp.Compare(b.last, a.last); c != 0 {
 				return c
 			}
@@ -748,7 +778,9 @@ func (s *Snapshot) scanParts(ctx context.Context, parts []*Handle, opts ScanOpti
 			}
 
 			return cmp.Compare(b.block, a.block)
-		})
+		}); err != nil {
+			return stats, err
+		}
 	}
 	one := func(worker int, b *part.Block, i int) bool { return r.one(worker, b, i, &units[i]) }
 	switch n := len(units); {
@@ -871,6 +903,9 @@ func (r *scanRun) open(worker int, b *part.Block, u *scanUnit) bool {
 		return false
 	}
 	r.read.Add(1)
+	if r.ctx.Err() != nil {
+		return false
+	}
 	if err := r.fn(worker, p, b); err != nil {
 		r.cancel(err)
 
@@ -917,6 +952,9 @@ func (r *scanRun) halt(i int) {
 // until do reports that the scan ends. A panic or a memory fault in do
 // fails the scan.
 func (r *scanRun) each(g, lo, hi int, do func(worker int, b *part.Block, i int) bool) {
+	if r.ctx.Err() != nil {
+		return
+	}
 	r.next.Store(int64(lo))
 	r.stop.Store(int64(hi))
 	work := func(worker int) {
@@ -1008,6 +1046,9 @@ func (r *scanRun) byTime(lists *scanLists) {
 		near, far = r.units[0].last, r.units[0].last
 	}
 	for i := range r.units {
+		if i&4095 == 0 && r.ctx.Err() != nil {
+			return
+		}
 		if u := &r.units[i]; latest {
 			near, far = max(near, u.last), min(far, u.last)
 		} else {
@@ -1024,14 +1065,21 @@ func (r *scanRun) byTime(lists *scanLists) {
 		return
 	}
 	q := &lists.queue
+	q.ctx = r.ctx
+	defer func() { q.ctx = nil }()
 	q.reset(r.units, latest)
+	if r.ctx.Err() != nil {
+		return
+	}
 	// units holds the units in order, as far as q has given them.
 	units := q.out[:n]
 	switch {
 	case r.workers == 1:
 		// One goroutine opens no block that the rows before it rule out.
 		r.each(1, 0, n, func(worker int, b *part.Block, i int) bool {
-			q.fill(i + 1)
+			if q.fill(i+1) <= i {
+				return false
+			}
 
 			return r.one(worker, b, i, &units[i])
 		})
@@ -1041,7 +1089,9 @@ func (r *scanRun) byTime(lists *scanLists) {
 	default:
 		// A first block that holds every row the caller keeps rules out
 		// the blocks that lie wholly beyond it.
-		q.fill(1)
+		if q.fill(1) == 0 {
+			return
+		}
 		r.paced(q, lists, (latest && far < units[0].first) || (!latest && far > units[0].last))
 	}
 }
@@ -1118,6 +1168,9 @@ func (r *scanRun) paced(q *unitQueue, lists *scanLists, alone bool) {
 		}
 		if fresh && bound != unmoved && opened == 1 {
 			for len(q.out) < end {
+				if r.ctx.Err() != nil {
+					return
+				}
 				give(len(q.out) + orderedAhead)
 			}
 			rest := len(waiting) - head
@@ -1147,6 +1200,9 @@ func (r *scanRun) paced(q *unitQueue, lists *scanLists, alone bool) {
 				run += run / 2
 			}
 			give(done + run)
+			if r.ctx.Err() != nil {
+				return
+			}
 			if run = min(run, end-done); run <= 0 {
 				break
 			}

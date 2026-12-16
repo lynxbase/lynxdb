@@ -113,7 +113,7 @@ func (gp *groupPartition) reset() {
 // a partition too large for the cache. What the partition allocates
 // meanwhile comes from a, the arena of that goroutine, which must hold the
 // partition unless every worker is done.
-func (gp *groupPartition) merge(plan *aggPlan, chunk []byte, a *mem.Arena, l *lookup, cold bool, budget *mem.Budget) error {
+func (gp *groupPartition) merge(plan *aggPlan, chunk []byte, a *mem.Arena, l *lookup, cold bool, x *execution) error {
 	if gp.table == nil {
 		gp.table = vec.NewByteTable(a)
 	}
@@ -133,11 +133,13 @@ func (gp *groupPartition) merge(plan *aggPlan, chunk []byte, a *mem.Arena, l *lo
 			}
 			end -= fixed
 			gp.fold(plan, gp.table.IDHashed(chunk[start:end], h), chunk[end:])
-			if warm++; warm&4095 == 0 && budget != nil {
-				if err := gp.acct.Set(int64(gp.held())); err != nil {
-					return err
+			if warm++; warm&4095 == 0 {
+				if x.budget != nil {
+					if err := gp.acct.Set(int64(gp.held())); err != nil {
+						return err
+					}
 				}
-				if err := budget.Err(); err != nil {
+				if err := x.check(); err != nil {
 					return err
 				}
 			}
@@ -163,21 +165,21 @@ func (gp *groupPartition) merge(plan *aggPlan, chunk []byte, a *mem.Arena, l *lo
 		for j, id := range ids {
 			gp.fold(plan, int(id), chunk[l.bounds[2*j+1]:])
 		}
-		if budget != nil {
+		if err := x.check(); err != nil {
+			return err
+		}
+		if x.budget != nil {
 			if err := gp.acct.Set(int64(gp.held())); err != nil {
-				return err
-			}
-			if err := budget.Err(); err != nil {
 				return err
 			}
 		}
 	}
-	if budget != nil {
+	if x.budget != nil {
 		if err := gp.acct.Set(int64(gp.held())); err != nil {
 			return err
 		}
 
-		return budget.Err()
+		return x.check()
 	}
 
 	return nil
@@ -241,15 +243,15 @@ func (a *aggWorker) stage(h uint64, tag byte, tagged bool, key []byte, words []i
 func (a *aggWorker) unstage() {
 	x := a.w.x
 	a.drain(a.staged, func(p int) *sync.Mutex { return &x.partition(p).mu }, func(p int) {
-		if x.budget.Err() != nil {
+		if x.check() != nil {
 			return
 		}
 		gp := x.partition(p)
 		a.staged.Drain(p, func(chunk []byte) {
-			if x.budget.Err() != nil {
+			if x.check() != nil {
 				return
 			}
-			_ = gp.merge(a.plan, chunk, a.w.arena, &a.s.lookup, true, x.budget)
+			_ = gp.merge(a.plan, chunk, a.w.arena, &a.s.lookup, true, x)
 		})
 	})
 }
@@ -267,6 +269,9 @@ func (a *aggWorker) drain(log *vec.KeyPartitions, lock func(p int) *sync.Mutex, 
 	}
 	first := (a.order - 1) * parts / len(x.workers)
 	for i := 0; i < parts; i++ {
+		if x.check() != nil {
+			return
+		}
 		p := (first + i) % parts
 		if log.Len(p) == 0 {
 			continue
@@ -278,6 +283,9 @@ func (a *aggWorker) drain(log *vec.KeyPartitions, lock func(p int) *sync.Mutex, 
 		}
 	}
 	for _, p := range a.s.busy {
+		if x.check() != nil {
+			return
+		}
 		mu := lock(int(p))
 		mu.Lock()
 		locked(mu, take, int(p))
@@ -314,7 +322,7 @@ func (a *aggWorker) settle(d int) {
 		a.users = make([][]int64, a.plan.distinct)
 	}
 	a.drain(log, func(p int) *sync.Mutex { return &x.distinct(d, p).mu }, func(p int) {
-		if x.budget.Err() != nil {
+		if x.check() != nil {
 			return
 		}
 		dp := x.distinct(d, p)
@@ -322,10 +330,10 @@ func (a *aggWorker) settle(d int) {
 			dp.set = vec.NewHashSet128()
 		}
 		log.Drain(p, func(chunk []byte) {
-			if x.budget.Err() != nil {
+			if x.check() != nil {
 				return
 			}
-			a.users[d], _ = countDistinct(dp.set, chunk, a.users[d], &dp.acct, x.budget)
+			a.users[d], _ = countDistinct(dp.set, chunk, a.users[d], &dp.acct, x)
 		})
 	})
 }

@@ -213,7 +213,7 @@ func (b *builder) node(n ir.Node) (pipeline.Iterator, error) {
 		if err != nil {
 			return nil, err
 		}
-		return newMapIterator(child, b.batchSize(), unnestRow(x)), nil
+		return &unnestIterator{child: child, batch: b.batchSize(), spec: x}, nil
 	case *ir.FlattenObject:
 		child, err := b.input(x)
 		if err != nil {

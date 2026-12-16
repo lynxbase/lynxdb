@@ -76,7 +76,7 @@ curl -s localhost:3100/api/v1/status
 |---|---|
 | `storage.used_bytes` | Size of the files of every index |
 | `events.total` | Events stored |
-| `queries.active` | Jobs running |
+| `queries.active` | Admitted queries, including streams and jobs still stopping |
 | `retention.policy` | The `retention` setting, when events expire |
 | `retention.oldest_event` | Time of the oldest event, when there is one |
 
@@ -106,7 +106,7 @@ curl -s localhost:3100/api/v1/stats
       {"name": "main", "events": 1000, "bytes": 46638, "parts": 2, "merges_running": 0, "runs_to_merge": 0, "first_event": "2025-01-15T08:00:00.105Z", "last_event": "2026-11-17T15:43:40.839562Z", "sort_key": [], "time_fields": ["_time", "timestamp", "@timestamp", "time", "ts"], "partition": "1d", "part_dictionary": false, "word_index": true},
       {"name": "nginx", "events": 34, "bytes": 2808, "parts": 1, "merges_running": 0, "runs_to_merge": 0, "first_event": "2026-11-17T15:43:40.867817Z", "last_event": "2026-11-17T15:43:40.867817Z", "sort_key": [], "time_fields": ["_time", "timestamp", "@timestamp", "time", "ts"], "partition": "1d", "part_dictionary": false, "word_index": true}
     ],
-    "jobs": {"running": 0, "done": 8, "error": 0, "canceled": 0}
+    "jobs": {"running": 0, "done": 8, "error": 0, "canceling": 0, "canceled": 0}
   }
 }
 ```

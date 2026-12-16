@@ -47,7 +47,7 @@ curl -sG localhost:3100/api/v1/query \
 - `hide` takes an array of names or prefixes with one trailing `*`. The name `user` hides the field and all its descendants. Use `user.*` for descendants only or `user*` for all names starting with `user`. Empty names, empty path components, other wildcards and whitespace are invalid. Event order, time bounds and histograms require `_time`. Patterns matching `_time` or its alias `@timestamp` are refused.
 - Supply a filter, a nonempty hide list, or both. Invalid restrictions and unknown keys return `400 VALIDATION_ERROR`. Each layer filters before hiding. The URL layer runs first. A body filter can see only the rows and fields left by the URL layer.
 - Full-text search and field discovery see only visible data. Hide any independent copy of sensitive content too, including `_raw` when it contains the original text. Restricted responses omit storage counters and missing-field warnings. Explain shows the policy in both plans, so keep secrets out of conditions.
-- Job listing, polling and cancellation require the same filter text and ordered hide list for every layer. A mismatch omits the job from listings and returns `404` by ID. For a job submitted with both URL and body restrictions, repeat the URL parameter on the job route, outer layer first and body layer second. Other routes reject duplicate `restrict` parameters.
+- Job listing and polling require the same filter text and ordered hide list for every layer. A mismatch omits the job from listings and returns `404` by ID. For a job submitted with both URL and body restrictions, repeat the URL parameter on the job route, outer layer first and body layer second. Other routes reject duplicate `restrict` parameters.
 - The server refuses `restrict` on other routes, including index metadata, columns, partitions and server statistics.
 
 A proxy must enforce its own URL layer on every read, prevent direct access to the server and reject client-supplied URL policies or explicitly construct the ordered job parameters itself. Allow callers to narrow the request in the JSON body. Use a PPL literal encoder for dynamic values and URL-encode the JSON separately. Keep query strings out of proxy logs. Before routing requests to a server, verify a malformed restriction returns `400 VALIDATION_ERROR`. Older servers can silently ignore it.
@@ -468,7 +468,7 @@ Lists the jobs, the latest first. Every query run through `POST` or `GET /query`
 
 | Parameter | Description |
 |---|---|
-| `status` | `running`, `done`, `error` or `canceled` |
+| `status` | `running`, `canceling`, `done`, `error` or `canceled` |
 
 ```bash
 curl -s 'localhost:3100/api/v1/query/jobs?status=running'
@@ -491,7 +491,7 @@ curl -s 'localhost:3100/api/v1/query/jobs?status=running'
 
 ## GET /query/jobs/\{id\}
 
-Returns one job. `status` is `running`, `done`, `error` or `canceled`, and the shape depends on it. A running job reports how long it has run; that and the row count of a finished job are the only progress there is.
+Returns one job. `status` is `running`, `canceling`, `done`, `error` or `canceled`, and the shape depends on it. Running and canceling jobs report elapsed time. A canceling job still holds its query slot.
 
 Running:
 
@@ -558,17 +558,23 @@ An unknown ID answers `404 NOT_FOUND`.
 
 ## DELETE /query/jobs/\{id\}
 
-Cancels a job. Needs `admin` scope when authentication is on.
+A key with `query` scope can cancel jobs submitted with that key. Canceling another key's job returns `403 FORBIDDEN`. Admin, full and root keys can cancel any job. Cancellation checks the key ID, so you can omit the original `restrict` layers. With authentication off, anyone can cancel a job.
 
 ```bash
 curl -s -X DELETE localhost:3100/api/v1/query/jobs/qry_1dc74244284168b9
 ```
 
 ```json
-{"data": {"job_id": "qry_1dc74244284168b9", "status": "running", "canceled": true}}
+{"data": {"job_id": "qry_1dc74244284168b9", "status": "canceling", "canceled": false}}
 ```
 
-`canceled` is `true` when the job was running when the request came. The job stops at the next point where its operators check for cancellation; the server waits up to a second for that and reports the state it sees then, with `completed_at` once the job has ended. For a job that had already finished, `canceled` is `false` and `status` is its final state.
+The server waits up to one second for the job to stop. If it returns `canceling`, poll `GET /query/jobs/{id}` until the job reaches a terminal state. To list jobs still stopping, use `GET /query/jobs?status=canceling`.
+
+| Status at response time | `canceled` | `completed_at` |
+|---|---|---|
+| `canceling` | `false` | Absent |
+| `canceled` | `true` | Time the workers stopped and released the slot |
+| `done` or `error` | `false` | Time the job finished |
 
 ## Related
 

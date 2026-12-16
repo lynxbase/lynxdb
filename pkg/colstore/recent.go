@@ -26,6 +26,9 @@ func (s *Snapshot) Recent(ctx context.Context, limit int) (view *Snapshot, skipp
 			continue
 		}
 		for i := 0; i < h.NumBlocks(); i++ {
+			if i&255 == 0 && ctx.Err() != nil {
+				return nil, 0, ctx.Err()
+			}
 			rows, _, hi := h.BlockStats(i)
 			if rows == 0 || hi <= floor {
 				continue
@@ -44,6 +47,9 @@ func (s *Snapshot) Recent(ctx context.Context, limit int) (view *Snapshot, skipp
 		floor = best[len(best)-limit]
 	}
 	for _, h := range parts {
+		if err := ctx.Err(); err != nil {
+			return nil, 0, err
+		}
 		if h.MaxTime >= floor && h.RecentCount() >= limit {
 			h.AheadRecent()
 		}
@@ -52,6 +58,10 @@ func (s *Snapshot) Recent(ctx context.Context, limit int) (view *Snapshot, skipp
 	v.refs.Store(1)
 	result := &Snapshot{v: v}
 	for _, h := range parts {
+		if err := ctx.Err(); err != nil {
+			result.Release()
+			return nil, 0, err
+		}
 		n := int64(h.NumBlocks())
 		if h.MaxTime < floor {
 			skipped += n

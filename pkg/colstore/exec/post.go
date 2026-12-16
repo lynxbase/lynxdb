@@ -108,11 +108,14 @@ func (q *query) totals(e *pexpr) {
 // total makes dst n rows of the sum of the numbers in col: an integer when
 // all of them are and the sum fits in int64, a float otherwise, and null when
 // there is none.
-func total(dst, col *colVec, n int) {
+func (p *postEval) total(dst, col *colVec, n int) {
 	var ints vec.Int128
 	var floats float64
 	isFloat, any := false, false
 	for i := 0; i < n; i++ {
+		if i&1023 == 0 && p.x.check() != nil {
+			return
+		}
 		switch v := col.value(i); v.Kind {
 		case vec.KindInt:
 			ints.AddInt64(v.Int)
@@ -124,6 +127,9 @@ func total(dst, col *colVec, n int) {
 	if !any {
 		dst.reset()
 		for i := 0; i < n; i++ {
+			if i&1023 == 0 && p.x.check() != nil {
+				return
+			}
 			dst.appendNull()
 		}
 
@@ -275,6 +281,10 @@ func postExpr(e *Expr, in []string, slots *int) (*pexpr, error) {
 
 // postEval computes a projection over batches of aggregate rows.
 type postEval struct {
+	// Early field resolution evaluates all groups at once. Other calls
+	// are already bounded by the merger's batch size.
+	x *execution
+
 	// fns holds the functions of the OpFunc nodes this evaluator computed.
 	fns map[*pexpr]Func
 	// rows is the number of rows the query aggregated.
@@ -303,7 +313,11 @@ func (p *postEval) held() int {
 func (p *postEval) run(q *query, in []colVec, n int) []colVec {
 	p.out = fit(p.out, len(q.post))
 	for i, e := range q.post {
-		p.out[i] = *p.eval(e, in, n)
+		v := p.eval(e, in, n)
+		if v == nil {
+			return nil
+		}
+		p.out[i] = *v
 	}
 
 	return p.out
@@ -329,7 +343,10 @@ func (p *postEval) eval(e *pexpr, in []colVec, n int) *colVec {
 
 			return out
 		}
-		total(out, &in[e.col], n)
+		p.total(out, &in[e.col], n)
+		if p.x.check() != nil {
+			return nil
+		}
 
 		return out
 	case OpColumn:
@@ -338,12 +355,18 @@ func (p *postEval) eval(e *pexpr, in []colVec, n int) *colVec {
 		out := p.buf(e.slot)
 		out.reset()
 		for i := 0; i < n; i++ {
+			if i&1023 == 0 && p.x.check() != nil {
+				return nil
+			}
 			out.appendValue(e.lit)
 		}
 
 		return out
 	case OpHourOfDay:
 		a := p.eval(e.args[0], in, n)
+		if a == nil {
+			return nil
+		}
 		out := p.buf(e.slot)
 		if a.kind == vec.KindInt {
 			vals := out.bulkInts(n)
@@ -355,6 +378,9 @@ func (p *postEval) eval(e *pexpr, in []colVec, n int) *colVec {
 		}
 		out.reset()
 		for i := 0; i < n; i++ {
+			if i&1023 == 0 && p.x.check() != nil {
+				return nil
+			}
 			if v := a.value(i); v.Kind == vec.KindInt {
 				out.appendInt(vec.KindInt, hourOfDay(v.Int))
 			} else {
@@ -368,6 +394,9 @@ func (p *postEval) eval(e *pexpr, in []colVec, n int) *colVec {
 		return p.byValue(e, in, n)
 	}
 	a := p.eval(e.args[0], in, n)
+	if a == nil {
+		return nil
+	}
 	out := p.buf(e.slot)
 	if lit := e.args[1]; lit.op == OpLiteral && lit.lit.Kind == vec.KindInt && a.kind == vec.KindInt && (e.op != OpDiv || lit.lit.Int != 0) {
 		vals, x, y := out.bulkInts(n), a.ints[:n], lit.lit.Int
@@ -397,6 +426,9 @@ func (p *postEval) eval(e *pexpr, in []colVec, n int) *colVec {
 		return out
 	}
 	b := p.eval(e.args[1], in, n)
+	if b == nil {
+		return nil
+	}
 	if a.kind == vec.KindInt && b.kind == vec.KindInt && e.op != OpDiv {
 		vals := out.bulkInts(n)
 		x, y := a.ints[:n], b.ints[:n]
@@ -420,6 +452,9 @@ func (p *postEval) eval(e *pexpr, in []colVec, n int) *colVec {
 	out.reset()
 	var args [2]Value
 	for i := 0; i < n; i++ {
+		if i&1023 == 0 && p.x.check() != nil {
+			return nil
+		}
 		args[0], args[1] = a.value(i), b.value(i)
 		var v Value
 		v, p.text = scalarValue(e.op, nil, args[:], p.text[:0])
@@ -433,7 +468,11 @@ func (p *postEval) eval(e *pexpr, in []colVec, n int) *colVec {
 func (p *postEval) byValue(e *pexpr, in []colVec, n int) *colVec {
 	base := len(p.args)
 	for _, a := range e.args {
-		p.args = append(p.args, p.eval(a, in, n))
+		v := p.eval(a, in, n)
+		if v == nil {
+			return nil
+		}
+		p.args = append(p.args, v)
 	}
 	args := p.args[base:]
 	p.vals = fit(p.vals, len(args))
@@ -455,6 +494,9 @@ func (p *postEval) byValue(e *pexpr, in []colVec, n int) *colVec {
 		defer pm.Close()
 	}
 	for i := 0; i < n; i++ {
+		if i&1023 == 0 && p.x.check() != nil {
+			return nil
+		}
 		for k, a := range args {
 			// A column of an aggregate holds a value or a null.
 			if p.vals[k] = a.value(i); p.vals[k].Kind == KindAny {

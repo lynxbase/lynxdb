@@ -290,6 +290,11 @@ func (w *worker) evalExtractDict(g *regexGroup, st *regexGroupState, src *vec.Co
 	}
 	offs, data := src.Offsets, src.Data
 	for code := 0; code < entries; code++ {
+		if code&1023 == 0 {
+			if err := w.x.check(); err != nil {
+				return err
+			}
+		}
 		v := data[offs[code]:offs[code+1]]
 		if len(v) < minLen {
 			if emptyOnMiss {
@@ -787,6 +792,11 @@ func (w *worker) evalExtractStringRows(g *regexGroup, st *regexGroupState, src *
 		words := vec.BitmapWords(n)
 		vld := src.Valid
 		for wi := 0; wi < words; wi++ {
+			if wi&15 == 0 {
+				if err := w.x.check(); err != nil {
+					return err
+				}
+			}
 			word := vld[wi]
 			if word == 0 {
 				continue
@@ -808,6 +818,11 @@ func (w *worker) evalExtractStringRows(g *regexGroup, st *regexGroupState, src *
 		}
 	} else {
 		for j := 0; j < n; j++ {
+			if j&1023 == 0 {
+				if err := w.x.check(); err != nil {
+					return err
+				}
+			}
 			r := j
 			if !srcDense && idx != nil {
 				r = int(idx[j])
@@ -856,6 +871,11 @@ func (w *worker) evalExtractGeneral(g *regexGroup, st *regexGroupState, srcOp *o
 	}
 	buf := w.outs[outs[0].slot].buf
 	for j := 0; j < n; j++ {
+		if j&1023 == 0 {
+			if err := w.x.check(); err != nil {
+				return err
+			}
+		}
 		r := j
 		if !srcOp.dense && idx != nil {
 			r = int(idx[j])
