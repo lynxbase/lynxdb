@@ -116,41 +116,41 @@ func TestCountsFromThePartIndex(t *testing.T) {
 			Keys: keys("coll"), Aggs: []exec.Agg{count, users}}, false},
 	}
 	key := []string{"kind", "op", "coll", "user"}
-	for _, c := range []struct {
-		odd   bool
-		chunk int
-	}{{false, 4096}, {true, 4096}, {false, 5}, {true, 5}} {
-		odd := c.odd
-		bounds := exec.DefaultLimits()
-		bounds.OrderedChunk = c.chunk
+	for _, odd := range []bool{false, true} {
 		docs := keyedDocs(9000, 3, odd)
 		rows := referenceRows(t, docs, "ts")
-		for _, tbl := range indexTables(t, docs, key) {
-			for _, q := range queries {
-				for _, workers := range []int{1, 5} {
-					t.Run(fmt.Sprintf("odd=%v/chunks of %d/%s/%s/%d", odd, c.chunk, tbl.name, q.name, workers), func(t *testing.T) {
-						_, sorted := q.plan.(*exec.Sort)
-						res := checkLimits(t, tbl.snap, rows, q.plan, q.plan, sorted, workers, bounds)
-						if odd {
-							return
-						}
-						if !res.Stats.Ordered {
-							t.Fatal("not aggregated in key order")
-						}
-						want := q.index && tbl.oneStream && tbl.name != "one block"
-						if got := res.Stats.CountedByIndex > 0; got != want {
-							t.Fatalf("%d blocks counted from the index, want some: %v", res.Stats.CountedByIndex, want)
-						}
-						// Overlapping parts take the users of a block from its
-						// dictionary.
-						want = q.index && !tbl.oneStream && q.name != "rows of the last key"
-						if got := res.Stats.CountedByEntries > 0; got != want {
-							t.Fatalf("%d blocks read for their distinct values, want some: %v", res.Stats.CountedByEntries, want)
-						}
-						if res.Stats.CountedByIndex+res.Stats.Blocks > blocksOf(tbl.snap) {
-							t.Fatalf("%d blocks counted and %d opened of %d", res.Stats.CountedByIndex, res.Stats.Blocks, blocksOf(tbl.snap))
-						}
-					})
+		tables := indexTables(t, docs, key)
+		for _, q := range queries {
+			_, sorted := q.plan.(*exec.Sort)
+			answer := reference(rows, q.plan, sorted)
+			for _, chunk := range []int{4096, 5} {
+				bounds := exec.DefaultLimits()
+				bounds.OrderedChunk = chunk
+				for _, tbl := range tables {
+					for _, workers := range []int{1, 5} {
+						t.Run(fmt.Sprintf("odd=%v/chunks of %d/%s/%s/%d", odd, chunk, tbl.name, q.name, workers), func(t *testing.T) {
+							res := answer.run(t, tbl.snap, q.plan, workers, bounds)
+							if odd {
+								return
+							}
+							if !res.Stats.Ordered {
+								t.Fatal("not aggregated in key order")
+							}
+							want := q.index && tbl.oneStream && tbl.name != "one block"
+							if got := res.Stats.CountedByIndex > 0; got != want {
+								t.Fatalf("%d blocks counted from the index, want some: %v", res.Stats.CountedByIndex, want)
+							}
+							// Overlapping parts take the users of a block from its
+							// dictionary.
+							want = q.index && !tbl.oneStream && q.name != "rows of the last key"
+							if got := res.Stats.CountedByEntries > 0; got != want {
+								t.Fatalf("%d blocks read for their distinct values, want some: %v", res.Stats.CountedByEntries, want)
+							}
+							if res.Stats.CountedByIndex+res.Stats.Blocks > blocksOf(tbl.snap) {
+								t.Fatalf("%d blocks counted and %d opened of %d", res.Stats.CountedByIndex, res.Stats.Blocks, blocksOf(tbl.snap))
+							}
+						})
+					}
 				}
 			}
 		}
@@ -177,10 +177,11 @@ func TestIndexCountsOfAShortKey(t *testing.T) {
 		Keys:  keys("coll"),
 		Aggs:  []exec.Agg{{Name: "rows", Func: exec.Count}},
 	}
+	answer := reference(rows, plan, false)
 	for _, tbl := range indexTables(t, docs, []string{"kind", "op", "coll"}) {
 		for _, workers := range []int{1, 4} {
 			t.Run(fmt.Sprintf("%s/%d", tbl.name, workers), func(t *testing.T) {
-				res := check(t, tbl.snap, rows, plan, false, workers)
+				res := answer.run(t, tbl.snap, plan, workers, exec.DefaultLimits())
 				if !res.Stats.Ordered {
 					t.Fatal("not aggregated in key order")
 				}

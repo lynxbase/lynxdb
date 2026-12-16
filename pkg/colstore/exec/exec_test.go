@@ -684,10 +684,11 @@ func TestPickedRows(t *testing.T) {
 		bounds := exec.DefaultLimits()
 		bounds.TableGroups, bounds.SerialGroups = 64, 1
 		for name, plan := range plans {
+			_, sorted := plan.(*exec.Sort)
+			answer := reference(rows, plan, sorted)
 			for _, workers := range []int{1, 4} {
 				t.Run(fmt.Sprintf("%s/%s/%d", l.name, name, workers), func(t *testing.T) {
-					_, sorted := plan.(*exec.Sort)
-					checkLimits(t, snap, rows, plan, plan, sorted, workers, bounds)
+					answer.run(t, snap, plan, workers, bounds)
 				})
 			}
 		}

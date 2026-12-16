@@ -115,6 +115,10 @@ func TestOrderedAggregation(t *testing.T) {
 		{"untyped numbers", &exec.Aggregate{Input: &exec.Scan{Filter: posts}, Keys: keys("user"), Aggs: []exec.Agg{{Name: "s", Func: exec.Sum, Arg: anyOf("n")}}}, false, false},
 		{"untyped distinct", &exec.Aggregate{Input: &exec.Scan{Filter: created}, Keys: keys("coll"), Aggs: []exec.Agg{{Name: "u", Func: exec.CountDistinct, Arg: anyOf("user")}}}, true, false},
 	}
+	answers := make([]referenceResult, len(cases))
+	for i, c := range cases {
+		answers[i] = reference(rows, c.plan, c.sorted)
+	}
 	key := []string{"kind", "op", "coll", "user"}
 	for _, l := range []layout{
 		{name: "runs", blockRows: 64, parts: 3, sortKey: key},
@@ -129,10 +133,10 @@ func TestOrderedAggregation(t *testing.T) {
 		}
 		tbl := buildTable(t, docs, "ts", l)
 		snap := tbl.Snapshot()
-		for _, c := range cases {
+		for i, c := range cases {
 			for _, workers := range []int{1, 5} {
 				t.Run(fmt.Sprintf("%s/%s/%d", l.name, c.name, workers), func(t *testing.T) {
-					res := checkLimits(t, snap, rows, c.plan, c.plan, c.sorted, workers, bounds)
+					res := answers[i].run(t, snap, c.plan, workers, bounds)
 					if res.Stats.Ordered != c.ordered {
 						t.Fatalf("ordered aggregation: %v, want %v", res.Stats.Ordered, c.ordered)
 					}
