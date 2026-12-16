@@ -96,6 +96,7 @@ func EntriesWithCLI(configPath string, cli []CLIOverride) []Entry {
 	}
 
 	// Query.
+	add("query.timeout", cfg.Query.Timeout.String(), dflt.Query.Timeout.String(), fileCfg.Query.Timeout.String(), LYNXDB_QUERY_TIMEOUT)
 	durationEntry("query.sync_timeout", cfg.Query.SyncTimeout, dflt.Query.SyncTimeout, fileCfg.Query.SyncTimeout, LYNXDB_QUERY_SYNC_TIMEOUT)
 	durationEntry("query.job_ttl", cfg.Query.JobTTL, dflt.Query.JobTTL, fileCfg.Query.JobTTL, LYNXDB_QUERY_JOB_TTL)
 	add("query.max_concurrent", fmt.Sprintf("%d", cfg.Query.MaxConcurrent), fmt.Sprintf("%d", dflt.Query.MaxConcurrent), fmt.Sprintf("%d", fileCfg.Query.MaxConcurrent), LYNXDB_QUERY_MAX_CONCURRENT)

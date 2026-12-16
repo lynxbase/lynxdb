@@ -810,3 +810,37 @@ profiles:
 		}
 	}
 }
+
+func TestQueryTimeout(t *testing.T) {
+	defaults := DefaultConfig()
+	if defaults.Query.Timeout.Duration() != 5*time.Minute {
+		t.Fatalf("default query.timeout = %s", defaults.Query.Timeout)
+	}
+	t.Setenv(LYNXDB_QUERY_TIMEOUT, "")
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	for value, want := range map[string]time.Duration{"0": 0, `"0"`: 0, "0s": 0, `"5m"`: 5 * time.Minute, "500ms": 500 * time.Millisecond} {
+		if err := os.WriteFile(path, []byte("query:\n  timeout: "+value+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, _, err := Load(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := cfg.Query.Timeout.Duration(); got != want {
+			t.Errorf("%s: got %s, want %s", value, got, want)
+		}
+	}
+	t.Setenv(LYNXDB_QUERY_TIMEOUT, "15s")
+	cfg, _, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	applied, changes := Reload(defaults, cfg)
+	if applied.Query.Timeout.Duration() != 15*time.Second || strings.Join(changes.HotReloaded, ",") != "query.timeout" {
+		t.Fatalf("timeout %s, changes %+v", applied.Query.Timeout, changes)
+	}
+	cfg.Query.Timeout = -1
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "must not be negative (0 = unlimited)") {
+		t.Fatalf("negative timeout: %v", err)
+	}
+}
