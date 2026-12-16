@@ -32,6 +32,7 @@ func indexRows(t *testing.T, srv *Server, index string) uint64 {
 }
 
 func TestIngestCreatesOnlyIndexesThatKeepEvents(t *testing.T) {
+	t.Parallel()
 	cfg := Config{DataDir: t.TempDir(), Retention: 24 * time.Hour, Ingest: config.DefaultConfig().Ingest}
 	cfg.Ingest.OTLP.HTTPListen = "127.0.0.1:0"
 	srv, cleanup := startTestServerWithConfig(t, cfg)
@@ -92,6 +93,7 @@ func TestIngestCreatesOnlyIndexesThatKeepEvents(t *testing.T) {
 }
 
 func TestIngestRefusesOrTellsOfABodyThatDoesNotDecode(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 	body := ndjsonBody(20000)
@@ -139,6 +141,7 @@ func TestIngestRefusesOrTellsOfABodyThatDoesNotDecode(t *testing.T) {
 }
 
 func TestIngestRefusesABodyShorterThanItsLength(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 	conn, err := net.Dial("tcp", srv.Addr())
@@ -168,6 +171,7 @@ func TestIngestRefusesABodyShorterThanItsLength(t *testing.T) {
 }
 
 func TestIngestOverTheDecodedLimitTellsOfTheLinesTaken(t *testing.T) {
+	t.Parallel()
 	var cfg Config
 	cfg.Ingest.MaxBodySize = config.ByteSize(3 * bodyPiece)
 	srv, cleanup := startTestServerWithConfig(t, cfg)
@@ -200,6 +204,7 @@ func TestIngestOverTheDecodedLimitTellsOfTheLinesTaken(t *testing.T) {
 }
 
 func TestIngestOverTheLimitTellsHowManyLinesWereTaken(t *testing.T) {
+	t.Parallel()
 	var cfg Config
 	cfg.Ingest.MaxBodySize = config.ByteSize(3*bodyPiece + bodyPiece/2)
 	srv, cleanup := startTestServerWithConfig(t, cfg)
@@ -220,6 +225,7 @@ func TestIngestOverTheLimitTellsHowManyLinesWereTaken(t *testing.T) {
 }
 
 func TestIngestCutShortByACloseTellsOfTheLinesTaken(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	srv, cleanup := startTestServerWithConfig(t, Config{DataDir: dir})
 	defer cleanup()

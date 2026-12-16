@@ -13,6 +13,7 @@ import (
 // bytes do not match their checksum to fail the first read of it, and one
 // damaged after it was read to fail the first read after Recheck.
 func TestDamageIsFoundAtTheFirstReadAndAfterRecheck(t *testing.T) {
+	t.Parallel()
 	var buf bytes.Buffer
 	w := NewWriter(&buf, Options{})
 	batch := shred.NewBatch(shred.Options{})

@@ -39,6 +39,7 @@ archive()
         tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$SOURCE_DATE_EPOCH" \
             -C "$1" -cf "$3.tar" "$2"
     else
+        stamp "$1/$2"
         tar --no-xattrs --no-mac-metadata --uid 0 --gid 0 --numeric-owner \
             -C "$1" -cf "$3.tar" "$2"
     fi
@@ -56,10 +57,9 @@ archive_zip()
 rm -rf "$dist/work"
 rm -f "$dist"/*.tar.gz "$dist"/*.zip "$dist/install.sh" "$dist/SHA256SUMS"
 
-found=0
-for stage in "$stages"/*; do
-    [ -d "$stage" ] || continue
-    found=1
+package()
+{
+    stage=$1
     platform=$(basename "$stage")
     name=lynxdb-$version-$platform
     tree=$dist/work/$name
@@ -77,11 +77,23 @@ for stage in "$stages"/*; do
         archive "$dist/work" "$name" "$dist/$name.tar.gz"
         ;;
     esac
+}
+
+set --
+for stage in "$stages"/*; do
+    [ -d "$stage" ] || continue
+    package "$stage" &
+    set -- "$@" "$!"
 done
-if [ "$found" -eq 0 ]; then
+if [ "$#" -eq 0 ]; then
     echo "package.sh: nothing is staged under dist/stage; run tools/dist/build.sh first" >&2
     exit 1
 fi
+status=0
+for pid do
+    wait "$pid" || status=$?
+done
+[ "$status" -eq 0 ] || exit "$status"
 rm -rf "$dist/work"
 
 install -m 0755 packaging/install.sh "$dist/install.sh"

@@ -11,6 +11,7 @@ import (
 // An IN subquery of more strings than a filter takes as alternatives, in a
 // where above stats, runs in the columnar plan.
 func TestLongInSubqueriesAboveStatsRunColumnar(t *testing.T) {
+	t.Parallel()
 	var docs []string
 	for i := range 400 {
 		status := 200
@@ -43,6 +44,7 @@ func TestLongInSubqueriesAboveStatsRunColumnar(t *testing.T) {
 // hex TraceIds stay on the columnar path and match exact row counts across
 // list sizes below 16, above 16, and above 256.
 func TestSubqueryInWithNumericTraceIds(t *testing.T) {
+	t.Parallel()
 	var docs []string
 	// Build 320 distinct TraceIds including an all-digit 32-char ID, a
 	// scientific-notation hex ID, and an out-of-range sci-notation ID.

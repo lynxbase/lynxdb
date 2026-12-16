@@ -14,6 +14,7 @@ import (
 )
 
 func TestJSONExtractCoalesceCompile(t *testing.T) {
+	t.Parallel()
 	specA := CompileJSONSpec([]string{"$.a"}, false)
 	specB := CompileJSONSpec([]string{"$.b"}, false)
 	specC := CompileJSONSpec([]string{"$.c.d"}, false)
@@ -131,6 +132,7 @@ func TestJSONExtractCoalesceCompile(t *testing.T) {
 }
 
 func TestJSONExtractEmptyDictColumn(t *testing.T) {
+	t.Parallel()
 	for _, asVar := range []bool{false, true} {
 		name := "json_extract"
 		if asVar {
@@ -154,19 +156,14 @@ func TestJSONExtractEmptyDictColumn(t *testing.T) {
 			w := newWorker(x)
 			defer w.release()
 			const rows = 16
-			w.rows = rows
-			w.blockGen++
-			pathIdx := q.rowExprs[0].args[0].path
-			slot := pathIdx*kindSlots + int(vec.KindString) - 1
-			w.state[slot] = slotDecoded
-			w.cols[slot] = vec.Column{
+			openStringColumn(w, q.rowExprs[0].args[0].path, vec.Column{
 				Kind:    vec.KindString,
 				Layout:  vec.Dict,
 				Rows:    rows,
 				Valid:   make(vec.Bitmap, vec.BitmapWords(rows)),
 				Offsets: []uint32{0},
 				Codes8:  make([]uint8, rows),
-			}
+			})
 			for i, e := range q.rowExprs {
 				o, err := w.operand(e, rows, nil)
 				if err != nil {
@@ -181,6 +178,7 @@ func TestJSONExtractEmptyDictColumn(t *testing.T) {
 }
 
 func TestShreddedJSONCompileAndScanAhead(t *testing.T) {
+	t.Parallel()
 	batch := shred.NewBatch(shred.Options{TimeField: "ts"})
 	docs := []string{
 		`{"ts":1700000001,"commit":{"op":"create","collection":"app.post","unused":"big","nested":{"a":1,"b":2}}}`,
@@ -419,6 +417,7 @@ func TestShreddedJSONCompileAndScanAhead(t *testing.T) {
 }
 
 func TestJSONBytesRowsAdaptiveDictLayouts(t *testing.T) {
+	t.Parallel()
 	const rows = 200
 	docs := make([][]byte, rows)
 	longPad := make([]byte, 200)

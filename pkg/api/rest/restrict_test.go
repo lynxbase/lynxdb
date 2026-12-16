@@ -25,6 +25,7 @@ func restrictedServer(t *testing.T) string {
 }
 
 func TestRestrictedRoutes(t *testing.T) {
+	t.Parallel()
 	base := restrictedServer(t)
 	param := "restrict=" + url.QueryEscape(payments)
 	for _, tc := range []struct{ path, body, want string }{
@@ -88,6 +89,7 @@ func TestRestrictedRoutes(t *testing.T) {
 }
 
 func TestRestrictedStream(t *testing.T) {
+	t.Parallel()
 	base := restrictedServer(t)
 	for _, body := range []string{`{"q":"source=main","restrict":` + payments + `}`, `{"query":"source=main","restrict":{"hide":["msg"]}}`} {
 		resp, err := http.Post(base+"/query/stream?restrict="+url.QueryEscape(payments), "application/json", strings.NewReader(body))
@@ -110,6 +112,7 @@ func TestRestrictedStream(t *testing.T) {
 }
 
 func TestRestrictionValidation(t *testing.T) {
+	t.Parallel()
 	srv, stop := startTestServer(t)
 	defer stop()
 	base := "http://" + srv.Addr() + "/api/v1/query"
@@ -145,6 +148,7 @@ func TestRestrictionValidation(t *testing.T) {
 }
 
 func TestRestrictedExecutionError(t *testing.T) {
+	t.Parallel()
 	base := restrictedServer(t)
 	const body = `{"q":"source=main | where msg = [source=main | fields msg]","restrict":{"hide":["card"]}}`
 	code, obj := call(t, "POST", base+"/query", body)
@@ -154,6 +158,7 @@ func TestRestrictedExecutionError(t *testing.T) {
 }
 
 func TestRestrictedJobIdentity(t *testing.T) {
+	t.Parallel()
 	base := restrictedServer(t) + "/query"
 	outer := "?restrict=" + url.QueryEscape(payments)
 	inner := `{"hide":["msg"]}`

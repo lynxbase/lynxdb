@@ -17,6 +17,7 @@ import (
 // OpenTelemetry Collector Bearer over HTTP and gRPC, and HEC clients Splunk.
 
 func TestE2E_Shipper_Auth_Filebeat(t *testing.T) {
+	t.Parallel()
 	rig := StartLynxDBWithAuth(t)
 	fixture := writeFixture(t, 100)
 	config := fmt.Sprintf(`
@@ -46,6 +47,7 @@ setup.ilm.enabled: false
 }
 
 func TestE2E_Shipper_Auth_Vector(t *testing.T) {
+	t.Parallel()
 	rig := StartLynxDBWithAuth(t)
 	fixture := writeFixture(t, 100)
 	config := fmt.Sprintf(`
@@ -86,6 +88,7 @@ sinks:
 }
 
 func TestE2E_Shipper_Auth_OtelCol(t *testing.T) {
+	t.Parallel()
 	for _, tt := range []struct {
 		name     string
 		exporter func(rig *TestRig) string
@@ -141,6 +144,7 @@ service:
 }
 
 func TestE2E_Shipper_Auth_SplunkHEC(t *testing.T) {
+	t.Parallel()
 	rig := StartLynxDBWithAuth(t)
 	fixture := writeHECFixture(t, 100)
 	cmd := fmt.Sprintf(

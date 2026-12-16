@@ -62,6 +62,7 @@ func send(t *testing.T, method, url, authorization, body string) (int, http.Head
 }
 
 func TestAuth_SplunkHECChecksKeys(t *testing.T) {
+	t.Parallel()
 	ingestCfg := config.DefaultConfig().Ingest
 	srv, ks, rootToken, cleanup := startAuthServerWithConfig(t, Config{Ingest: ingestCfg})
 	defer cleanup()
@@ -104,6 +105,7 @@ func TestAuth_SplunkHECChecksKeys(t *testing.T) {
 }
 
 func TestAuth_ElasticsearchRootRoutesCheckKeys(t *testing.T) {
+	t.Parallel()
 	srv, ks, _, cleanup := startAuthServer(t)
 	defer cleanup()
 	ingest, query := scopedKeys(t, ks)
@@ -163,6 +165,7 @@ func TestAuth_ElasticsearchRootRoutesCheckKeys(t *testing.T) {
 }
 
 func TestAuth_ProbesStayOpen(t *testing.T) {
+	t.Parallel()
 	srv, _, _, cleanup := startAuthServer(t)
 	defer cleanup()
 
@@ -175,6 +178,7 @@ func TestAuth_ProbesStayOpen(t *testing.T) {
 }
 
 func TestAuth_OTLPListenersCheckKeys(t *testing.T) {
+	t.Parallel()
 	ingestCfg := config.DefaultConfig().Ingest
 	ingestCfg.OTLP.HTTPListen = "127.0.0.1:0"
 	ingestCfg.OTLP.GRPCListen = "127.0.0.1:0"
@@ -241,6 +245,7 @@ func TestAuth_OTLPListenersCheckKeys(t *testing.T) {
 }
 
 func TestRoutes_PrefixedDuplicatesAreGone(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startHECTestServer(t)
 	defer cleanup()
 

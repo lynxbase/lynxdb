@@ -30,6 +30,7 @@ func countingUpper(name string, calls *atomic.Int64, arg *exec.Expr) *exec.Expr 
 }
 
 func TestScalarCSEWhereAndStats(t *testing.T) {
+	t.Parallel()
 	// Mix flat high-cardinality (body) and dict low-cardinality (svc) columns across multiple blocks.
 	var docs [][]byte
 	services := []string{"frontend", "checkout", "payment", "auth"}
@@ -237,6 +238,7 @@ func (m mapRow) Values(fn func(exec.Value) bool) {
 }
 
 func TestRowExprMemoization(t *testing.T) {
+	t.Parallel()
 	var pureCalls, unnamedCalls atomic.Int64
 	pure := countingUpper("upper_row(string)", &pureCalls, exec.Col("s", exec.KindAny))
 	pureDup := countingUpper("upper_row(string)", &pureCalls, exec.Col("s", exec.KindAny))

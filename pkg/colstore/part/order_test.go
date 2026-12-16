@@ -62,6 +62,7 @@ func alikeWords(r *rand.Rand) [][]byte {
 // their bytes, orders words as bytes.Compare does, and its common prefix,
 // eight bytes at a time, is the bytes that two words start with alike.
 func TestSortedWordsFollowByteOrder(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(43))
 	naive := func(a, b []byte) int {
 		n := 0
@@ -126,6 +127,7 @@ func TestSortedWordsFollowByteOrder(t *testing.T) {
 // are each found by the directory's lookup at their place, and their
 // prefixes and extensions that the block does not hold are not found.
 func TestDirectoryFindsWordsOfLongCommonPrefixes(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(47))
 	letters := []string{"a", "b", "z", "0", "9", "é", "ÿ", "ā", "ω", "日"}
 	root := make([]string, 30)

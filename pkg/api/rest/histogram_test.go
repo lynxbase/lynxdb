@@ -10,6 +10,7 @@ import (
 )
 
 func TestHistogram_Basic(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -47,6 +48,7 @@ func TestHistogram_Basic(t *testing.T) {
 }
 
 func TestHistogram_Empty(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -58,6 +60,7 @@ func TestHistogram_Empty(t *testing.T) {
 }
 
 func TestHistogram_DefaultRangeWithMeta(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -86,6 +89,7 @@ func TestHistogram_DefaultRangeWithMeta(t *testing.T) {
 }
 
 func TestHistogram_InvalidRange(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 

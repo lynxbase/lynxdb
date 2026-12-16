@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -41,6 +42,13 @@ var layouts = []layout{
 
 // buildTable shreds docs into the parts and blocks of a layout.
 func buildTable(t testing.TB, docs [][]byte, timeField string, l layout) *colstore.Table {
+	t.Helper()
+	tbl := makeTable(t, docs, timeField, l)
+	t.Cleanup(tbl.Close)
+	return tbl
+}
+
+func makeTable(t testing.TB, docs [][]byte, timeField string, l layout) *colstore.Table {
 	t.Helper()
 	var handles []*colstore.Handle
 	per := (len(docs) + l.parts - 1) / max(l.parts, 1)
@@ -84,7 +92,6 @@ func buildTable(t testing.TB, docs [][]byte, timeField string, l layout) *colsto
 	if err := tbl.Apply(handles, nil); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(tbl.Close)
 
 	return tbl
 }
@@ -136,28 +143,70 @@ func check(t *testing.T, snap *colstore.Snapshot, rows []refRow, plan exec.Node,
 
 // checkAgainst runs plan on snap and requires the rows that the reference
 // evaluator gives for the plan like.
-// The plan runs twice, the second time searching the text of every block
-// as without token filters, and both runs must give those rows.
 func checkAgainst(t *testing.T, snap *colstore.Snapshot, rows []refRow, plan, like exec.Node, ordered bool, workers int) *exec.Result {
 	t.Helper()
-	wantRows, names := refRun(rows, like)
-	text, err := exec.Run(context.Background(), snap, plan, exec.Options{Workers: workers, ScanText: true})
-	if err != nil {
-		t.Fatalf("run searching the text: %v", err)
+	return reference(rows, like, ordered).run(t, snap, plan, workers, exec.DefaultLimits())
+}
+
+// A referenceResult can be read by all layouts, worker counts and spill limits.
+type referenceResult struct {
+	names, rows []string
+	ordered     bool
+}
+
+func reference(rows []refRow, plan exec.Node, ordered bool) referenceResult {
+	values, names := refRun(rows, plan)
+	want := make([]string, len(values))
+	for i, row := range values {
+		want[i] = renderRow(row)
 	}
-	compareRows(t, text, wantRows, names, ordered)
-	res, err := exec.Run(context.Background(), snap, plan, exec.Options{Workers: workers})
+	if !ordered {
+		sort.Strings(want)
+	}
+	return referenceResult{names, want, ordered}
+}
+
+func matchesText(e *exec.Expr) bool {
+	return e != nil && (e.Op == exec.OpMatch || e.Op == exec.OpMatchAny || slices.ContainsFunc(e.Args, matchesText))
+}
+
+// Only a scan predicate can use the text indexes.
+func searchesText(plan exec.Node) bool {
+	switch n := plan.(type) {
+	case *exec.Sort:
+		return searchesText(n.Input)
+	case *exec.Project:
+		return searchesText(n.Input)
+	case *exec.Filter:
+		return searchesText(n.Input)
+	case *exec.Aggregate:
+		return searchesText(n.Input)
+	case *exec.Scan:
+		return matchesText(n.Filter)
+	}
+	return false
+}
+
+func (r referenceResult) run(t *testing.T, snap *colstore.Snapshot, plan exec.Node, workers int, limits exec.Limits) *exec.Result {
+	t.Helper()
+	if searchesText(plan) && slices.ContainsFunc(snap.Parts(), func(h *colstore.Handle) bool { return h.FilterBytes() > 0 }) {
+		text, err := limits.Run(context.Background(), snap, plan, exec.Options{Workers: workers, ScanText: true})
+		if err != nil {
+			t.Fatalf("run searching the text: %v", err)
+		}
+		r.compare(t, text)
+	}
+	res, err := limits.Run(context.Background(), snap, plan, exec.Options{Workers: workers})
 	if err != nil {
 		t.Fatalf("run: %v", err)
 	}
-	compareRows(t, res, wantRows, names, ordered)
-
+	r.compare(t, res)
 	return res
 }
 
-// compareRows requires the rows and columns of the reference evaluator.
-func compareRows(t *testing.T, res *exec.Result, wantRows [][]exec.Value, names []string, ordered bool) {
+func (r referenceResult) compare(t *testing.T, res *exec.Result) {
 	t.Helper()
+	names, want := r.names, r.rows
 	if len(res.Columns) != len(names) {
 		t.Fatalf("got %d columns, want %d", len(res.Columns), len(names))
 	}
@@ -167,13 +216,8 @@ func compareRows(t *testing.T, res *exec.Result, wantRows [][]exec.Value, names 
 		}
 	}
 	got := resultRows(res)
-	want := make([]string, len(wantRows))
-	for i, row := range wantRows {
-		want[i] = renderRow(row)
-	}
-	if !ordered {
+	if !r.ordered {
 		sort.Strings(got)
-		sort.Strings(want)
 	}
 	if len(got) != len(want) {
 		t.Fatalf("got %d rows, want %d\n got  %s\n want %s", len(got), len(want), head(got), head(want))

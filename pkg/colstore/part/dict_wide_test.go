@@ -13,6 +13,7 @@ import (
 // when its entries pack, and as they are otherwise, and to read back the
 // same either way.
 func TestIdentifiersThatRepeatGoIntoADictionary(t *testing.T) {
+	t.Parallel()
 	const rows = 4096
 	base32 := func(rng *rand.Rand) string {
 		const alphabet = "abcdefghijklmnopqrstuvwxyz234567"

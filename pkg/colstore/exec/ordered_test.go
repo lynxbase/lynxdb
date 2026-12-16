@@ -10,6 +10,7 @@ import (
 )
 
 func TestOrderedAggregation(t *testing.T) {
+	t.Parallel()
 	docs := synthDocs(6000, 5)
 	rows := referenceRows(t, docs, "ts")
 	eq := func(path, v string) *exec.Expr { return exec.Eq(str(path), exec.Str(v)) }
@@ -114,6 +115,10 @@ func TestOrderedAggregation(t *testing.T) {
 		{"untyped numbers", &exec.Aggregate{Input: &exec.Scan{Filter: posts}, Keys: keys("user"), Aggs: []exec.Agg{{Name: "s", Func: exec.Sum, Arg: anyOf("n")}}}, false, false},
 		{"untyped distinct", &exec.Aggregate{Input: &exec.Scan{Filter: created}, Keys: keys("coll"), Aggs: []exec.Agg{{Name: "u", Func: exec.CountDistinct, Arg: anyOf("user")}}}, true, false},
 	}
+	answers := make([]referenceResult, len(cases))
+	for i, c := range cases {
+		answers[i] = reference(rows, c.plan, c.sorted)
+	}
 	key := []string{"kind", "op", "coll", "user"}
 	for _, l := range []layout{
 		{name: "runs", blockRows: 64, parts: 3, sortKey: key},
@@ -122,15 +127,16 @@ func TestOrderedAggregation(t *testing.T) {
 		{name: "small chunks", blockRows: 200, parts: 1, sortKey: key},
 		{name: "small chunks of runs", blockRows: 1 << 16, parts: 2, sortKey: key},
 	} {
+		bounds := exec.DefaultLimits()
 		if strings.HasPrefix(l.name, "small chunks") {
-			t.Cleanup(exec.SetOrderedChunk(7))
+			bounds.OrderedChunk = 7
 		}
 		tbl := buildTable(t, docs, "ts", l)
 		snap := tbl.Snapshot()
-		for _, c := range cases {
+		for i, c := range cases {
 			for _, workers := range []int{1, 5} {
 				t.Run(fmt.Sprintf("%s/%s/%d", l.name, c.name, workers), func(t *testing.T) {
-					res := check(t, snap, rows, c.plan, c.sorted, workers)
+					res := answers[i].run(t, snap, c.plan, workers, bounds)
 					if res.Stats.Ordered != c.ordered {
 						t.Fatalf("ordered aggregation: %v, want %v", res.Stats.Ordered, c.ordered)
 					}
@@ -142,6 +148,7 @@ func TestOrderedAggregation(t *testing.T) {
 }
 
 func TestOrderedAggregationSkipsBlocksByToken(t *testing.T) {
+	t.Parallel()
 	docs := synthDocs(6000, 5)
 	rows := referenceRows(t, docs, "ts")
 	plan := &exec.Aggregate{
@@ -173,6 +180,7 @@ func TestOrderedAggregationSkipsBlocksByToken(t *testing.T) {
 // of the sort key column after the group keys gives the exact count, of
 // groups with more values than a set of hashes holds too.
 func TestEstimatedDistinctCountIsExactInKeyOrder(t *testing.T) {
+	t.Parallel()
 	docs := synthDocs(9000, 6)
 	rows := referenceRows(t, docs, "ts")
 	created := exec.And(exec.Eq(str("kind"), exec.Str("commit")), exec.Eq(str("op"), exec.Str("create")))

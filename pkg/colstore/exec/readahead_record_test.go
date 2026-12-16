@@ -29,6 +29,7 @@ import (
 // LYNXDB_READAHEAD_IDS, a comma-separated list of names, limits the run to
 // those.
 func TestRecordReadAhead(t *testing.T) {
+	t.Parallel()
 	dir, file := os.Getenv("LYNXDB_READAHEAD_STORE"), os.Getenv("LYNXDB_READAHEAD_QUERIES")
 	if dir == "" || file == "" {
 		t.Skip("LYNXDB_READAHEAD_STORE and LYNXDB_READAHEAD_QUERIES name the store and the queries")

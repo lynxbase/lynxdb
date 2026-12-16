@@ -49,6 +49,7 @@ func eitherDocs() [][]byte {
 // count of alternatives skips the blocks that hold too few of them, and a
 // side that cannot skip counts as held.
 func TestAlternativesSkipBlocks(t *testing.T) {
+	t.Parallel()
 	docs := eitherDocs()
 	rows := referenceRows(t, docs, "ts")
 	tbl := buildTable(t, docs, "ts", layout{blockRows: 64, parts: 2})
@@ -123,6 +124,7 @@ func TestAlternativesSkipBlocks(t *testing.T) {
 // A field search under NOT holds where the field holds a string without the
 // word: not where it is missing, null, a number or an array.
 func TestFalseMatchHoldsWhereTheFieldHoldsAString(t *testing.T) {
+	t.Parallel()
 	var docs [][]byte
 	for i := 0; i < 3000; i++ {
 		doc := fmt.Sprintf(`{"ts":%d`, 1_700_000_000_000_000+int64(i)*1000)
@@ -170,6 +172,7 @@ func TestFalseMatchHoldsWhereTheFieldHoldsAString(t *testing.T) {
 // the blocks that hold none of them, and tells a string that holds a number
 // apart as before.
 func TestLongListsSkipBlocks(t *testing.T) {
+	t.Parallel()
 	docs := eitherDocs()
 	rows := referenceRows(t, docs, "ts")
 	tbl := buildTable(t, docs, "ts", layout{blockRows: 64, parts: 2})
@@ -214,6 +217,7 @@ func TestLongListsSkipBlocks(t *testing.T) {
 // one pass, answers as a pass per word does: over flat values and over a
 // dictionary, with rows that hold no string, a null or a number.
 func TestOrsOfManyWordsAnswerAsTheirWords(t *testing.T) {
+	t.Parallel()
 	words := []string{"error", "failed", "to", "order", "cache", "payment", "user", "timeout", "rare"}
 	var docs [][]byte
 	r := rand.New(rand.NewSource(31))
@@ -255,6 +259,7 @@ func TestOrsOfManyWordsAnswerAsTheirWords(t *testing.T) {
 }
 
 func TestOrWordGroupListedFirstAndLiveMask(t *testing.T) {
+	t.Parallel()
 	const blockRows = 4096
 	filler := []string{"alpha", "beta", "gamma", "delta", "service", "worker", "status", "handler"}
 	word := func(col, w string) *exec.Expr {

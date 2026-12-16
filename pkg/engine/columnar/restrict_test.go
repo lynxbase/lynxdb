@@ -11,6 +11,7 @@ import (
 // Compare with indexes that never held the denied data, including rows
 // whose join key matches an allowed event in another index.
 func TestRestrictionAgreement(t *testing.T) {
+	t.Parallel()
 	raw := testTables{
 		"a": tableOf(t,
 			`{"ts":1700000001000000,"team":"blue","k":"x","card":"pinsecret 4111","user":{"email":"pinsecret","name":"ok"},"num":4111,"tags":["pinsecret"]}`,
@@ -122,6 +123,7 @@ func TestRestrictionAgreement(t *testing.T) {
 }
 
 func TestRestrictionMissingAndLayers(t *testing.T) {
+	t.Parallel()
 	tables := testTables{"a": tableOf(t, `{"ts":1700000001000000,"card":"blue"}`, `{"ts":1700000002000000}`)}
 	for _, filter := range []string{"card!='red'", "not(card='red')", "card not in ('red')", "card < 'red'", "card like 'b%'"} {
 		p, err := (query.Policy{}).Narrow(filter, []string{"card"})
@@ -151,6 +153,7 @@ func TestRestrictionMissingAndLayers(t *testing.T) {
 }
 
 func TestRestrictedVariants(t *testing.T) {
+	t.Parallel()
 	tables := testTables{"a": tableWithColumns(t, 2, `{"ts":1700000001000000,"items":[{"secret":"privateword","ok":"publicword"}],"user.email":"privateword","user.id":"visible","card":4111,"other":{"pin":"privateword","name":"kept"}}`)}
 	p, err := (query.Policy{}).Narrow("", []string{"items.secret", "user.*", "card", "other.pin"})
 	if err != nil {
@@ -211,6 +214,7 @@ func TestRestrictedPartitionedSubquery(t *testing.T) {
 }
 
 func TestRestrictedPage(t *testing.T) {
+	t.Parallel()
 	db, err := Open(testConfig(t.TempDir()))
 	if err != nil {
 		t.Fatal(err)

@@ -53,6 +53,7 @@ func orderedByTag(t testing.TB, rows, blockRows int, tags []string) *part.Part {
 }
 
 func TestScanPrunesBlocksBySortKey(t *testing.T) {
+	t.Parallel()
 	tags := []string{"alpha", "beta", "gamma", "delta", "epsilon"}
 	tbl := NewTable()
 	defer tbl.Close()
@@ -119,6 +120,7 @@ func TestScanPrunesBlocksBySortKey(t *testing.T) {
 }
 
 func TestScanKeepsTheBlocksOfEveryListedKey(t *testing.T) {
+	t.Parallel()
 	// Values that start with one another and hold the byte the key encoding
 	// escapes sort next to one another.
 	tags := []string{"a", "a\x00", "a\x00b", "ab", "b", "b\u00ff", "c"}
@@ -179,6 +181,7 @@ func TestScanKeepsTheBlocksOfEveryListedKey(t *testing.T) {
 }
 
 func TestScanCountedMatchMixedParts(t *testing.T) {
+	t.Parallel()
 	smallTags := []string{"alpha-one", "beta-two", "gamma-three"}
 	manyTags := make([]string, 300)
 	for i := range manyTags {
@@ -263,6 +266,7 @@ func TestScanCountedMatchMixedParts(t *testing.T) {
 }
 
 func TestKeyBlocksMatchesNaive(t *testing.T) {
+	t.Parallel()
 	tags := make([]string, 0, 200)
 	tags = append(tags, "", "a", "a\x00", "a\x00b", "aa", "ab", "\xff", "\xff\xff")
 	for i := range 192 {

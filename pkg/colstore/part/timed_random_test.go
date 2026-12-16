@@ -384,12 +384,14 @@ func checkTimedColumns(t *testing.T, p *Part, values []map[string]string, cols [
 }
 
 func TestTimedColumnsRoundTripAtTheEdgesOfTheirShapes(t *testing.T) {
-	r := rand.New(rand.NewSource(20261120))
-	stats := timedStats{}
-	trials := 400
-	if testing.Short() {
-		trials = 60
+	t.Parallel()
+	seed, trials := int64(20261120), 400
+	if testing.Short() || raceDetector {
+		// This seed hits every encoding below in the first 60 trials.
+		seed, trials = 3, 60
 	}
+	r := rand.New(rand.NewSource(seed))
+	stats := timedStats{}
 	for trial := 0; trial < trials; trial++ {
 		docs, times, values, cols := timedTrial(r)
 		blockRows := []int{64, 100, 256, 1000, 4096}[r.Intn(5)]
@@ -424,9 +426,6 @@ func TestTimedColumnsRoundTripAtTheEdgesOfTheirShapes(t *testing.T) {
 			}()
 			checkTimedColumns(t, p, values, cols, stats)
 		}()
-	}
-	if testing.Short() {
-		return
 	}
 	for _, kind := range []string{"timed", "stamps", "digits", "against nothing", "against the time", "against a column",
 		"with exceptions", "with far values", "with low bits", "with tails", "sparse", "in a chain", "against an untimed column", "of one word", "of two words",
@@ -486,6 +485,7 @@ func checkTimedByRow(t *testing.T, p *Part, values []map[string]string, cols []t
 
 // A merge carries some blocks as they are stored, under other path ids.
 func TestTimedColumnsSurviveMerges(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(20261121))
 	key := []string{"g"}
 	carried := 0

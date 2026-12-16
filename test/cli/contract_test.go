@@ -13,6 +13,7 @@ import (
 )
 
 func TestContract_EnvServer_Override(t *testing.T) {
+	t.Parallel()
 	// LYNXDB_SERVER should control the target server.
 	// Point it at a non-listening port — should get connection error, not default.
 	r := runLynxDBWithEnv(t,
@@ -28,6 +29,7 @@ func TestContract_EnvServer_Override(t *testing.T) {
 }
 
 func TestContract_EnvConfig_Empty(t *testing.T) {
+	t.Parallel()
 	// LYNXDB_CONFIG="" should prevent loading any config file.
 	// This is already set in our cleanEnv(), but verify it explicitly:
 	// a successful file query proves no config file interfered.
@@ -48,6 +50,7 @@ func TestContract_EnvConfig_Empty(t *testing.T) {
 }
 
 func TestContract_NoColor_EnvVar(t *testing.T) {
+	t.Parallel()
 	// NO_COLOR=1 must suppress ANSI escapes on early error paths too, before
 	// the cobra flags are parsed.
 	r := runLynxDBWithEnv(t,
@@ -63,6 +66,7 @@ func TestContract_NoColor_EnvVar(t *testing.T) {
 }
 
 func TestContract_NoColor_Flag(t *testing.T) {
+	t.Parallel()
 	r := runLynxDB(t, "--no-color", "query", "--file", testdataLog("access.log"), "source=main | where")
 
 	if containsANSI(r.Stderr) {
@@ -71,6 +75,7 @@ func TestContract_NoColor_Flag(t *testing.T) {
 }
 
 func TestContract_Quiet_SuppressesStderr(t *testing.T) {
+	t.Parallel()
 	// --quiet should suppress non-data output on stderr.
 	r := runLynxDB(t, "--quiet", "query", "--file", testdataLog("access.log"),
 		"--format", "json", "source=main | stats count() as count")
@@ -85,6 +90,7 @@ func TestContract_Quiet_SuppressesStderr(t *testing.T) {
 }
 
 func TestContract_OutputToFile(t *testing.T) {
+	t.Parallel()
 	outFile := filepath.Join(t.TempDir(), "results.json")
 
 	r := runLynxDB(t, "query", "--file", testdataLog("access.log"),
@@ -106,6 +112,7 @@ func TestContract_OutputToFile(t *testing.T) {
 }
 
 func TestContract_Version_ContainsLynxDB(t *testing.T) {
+	t.Parallel()
 	r := runLynxDB(t, "version")
 
 	if r.ExitCode != 0 {
@@ -118,6 +125,7 @@ func TestContract_Version_ContainsLynxDB(t *testing.T) {
 }
 
 func TestContract_FailOnEmpty_FileMode(t *testing.T) {
+	t.Parallel()
 	r := runLynxDB(t, "query", "--file", testdataLog("access.log"),
 		"--format", "json", "--fail-on-empty",
 		`source=main | where level = "NONEXISTENT_LEVEL_XYZ"`)
@@ -129,6 +137,7 @@ func TestContract_FailOnEmpty_FileMode(t *testing.T) {
 }
 
 func TestNewestEventsInTimeRange(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "events.ndjson")
 	now := time.Now().UTC().Truncate(time.Second)
 	var data strings.Builder

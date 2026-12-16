@@ -1,10 +1,8 @@
 package exec_test
 
 import (
-	"fmt"
 	"testing"
 
-	"github.com/lynxbase/lynxdb/pkg/colstore"
 	"github.com/lynxbase/lynxdb/pkg/colstore/exec"
 )
 
@@ -55,16 +53,12 @@ func statePlans(aggs []exec.Agg) map[string]exec.Node {
 }
 
 func TestStatesOfVariableSize(t *testing.T) {
+	t.Parallel()
 	plans := statePlans(stateAggs())
-	for _, limits := range [][2]int{{1 << 16, 4096}, {4, 0}, {1 << 16, 0}, {4, 1 << 20}} {
-		restore := exec.SetLimits(limits[0], limits[1])
-		eachLayout(t, 3000, func(t *testing.T, snap *colstore.Snapshot, rows []refRow, workers int) {
-			for name, plan := range plans {
-				t.Run(fmt.Sprintf("%s/%d-%d", name, limits[0], limits[1]), func(t *testing.T) {
-					check(t, snap, rows, plan, false, workers)
-				})
-			}
+	configs := []exec.Limits{groupLimits(1<<16, 4096), groupLimits(4, 0), groupLimits(1<<16, 0), groupLimits(4, 1<<20)}
+	for name, plan := range plans {
+		t.Run(name, func(t *testing.T) {
+			checkLayouts(t, 3000, plan, false, configs...)
 		})
-		restore()
 	}
 }

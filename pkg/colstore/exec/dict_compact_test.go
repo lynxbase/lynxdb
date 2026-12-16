@@ -122,6 +122,7 @@ func assertOperandMatches(t *testing.T, o operand, n int, idx []uint32, want []V
 }
 
 func TestOverEntriesCompactStringDict(t *testing.T) {
+	t.Parallel()
 	// 1. Partial match on Codes8 Dict stays compact nullable Codes8 Dict and obeys Histogram8 invariant.
 	for _, rows := range []int{1, 63, 64, 65, 137} {
 		t.Run(fmt.Sprintf("partial_match_rows_%d", rows), func(t *testing.T) {

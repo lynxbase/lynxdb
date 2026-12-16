@@ -295,7 +295,7 @@ func (a *aggWorker) byTime(p *part.Part, i int, lo, hi int64) (uint64, timeMiss,
 	default:
 		a.addRows(a.timeKey(ts.prev), rows)
 	}
-	if a.groups > maxTableGroups {
+	if a.groups > a.w.x.limits.TableGroups {
 		a.spill()
 	}
 

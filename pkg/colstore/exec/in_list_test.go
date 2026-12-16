@@ -16,6 +16,7 @@ import (
 // if, and in a where above stats, with the null of a row that holds no
 // string.
 func TestLongStringListsRunColumnarOutsideAWhere(t *testing.T) {
+	t.Parallel()
 	docs := make([][]byte, 8192)
 	for i := range docs {
 		if i%10 == 9 {

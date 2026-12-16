@@ -13,6 +13,7 @@ import (
 )
 
 func TestStrictFuncSkipsAbsentAndSparseRows(t *testing.T) {
+	t.Parallel()
 	// Build a table with:
 	// - absent: never present
 	// - only_null: explicit JSON null in all rows
@@ -156,6 +157,7 @@ func (w *bytesWriter) Write(p []byte) (int, error) {
 }
 
 func TestLoneDictionaryConstAndOverEntriesO1(t *testing.T) {
+	t.Parallel()
 	w := makeTestWorker(4)
 	defer w.release()
 

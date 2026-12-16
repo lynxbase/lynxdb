@@ -232,6 +232,7 @@ func agree(db *DB, text string) string {
 // TestExecutorsAgree requires the columnar executor and the row operators to
 // give every query of the corpus the same rows.
 func TestExecutorsAgree(t *testing.T) {
+	t.Parallel()
 	db := agreeDB(t)
 	for _, text := range agreeCorpus(t) {
 		if diff := agree(db, text); diff != "" {
@@ -253,6 +254,7 @@ func TestExecutorsAgree(t *testing.T) {
 // TestExecutorsAgreeOnExpressions requires both ways of running a plan to
 // compute random expressions over the events alike.
 func TestExecutorsAgreeOnExpressions(t *testing.T) {
+	t.Parallel()
 	db := agreeDB(t)
 	r := rand.New(rand.NewPCG(3, 5))
 	for i := 0; i < 600; i++ {
@@ -313,6 +315,7 @@ func randomExpr(r *rand.Rand, depth int) string {
 }
 
 func TestNestedObjectOperations(t *testing.T) {
+	t.Parallel()
 	db, err := Open(Config{})
 	if err != nil {
 		t.Fatal(err)

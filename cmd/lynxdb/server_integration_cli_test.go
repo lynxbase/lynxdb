@@ -11,6 +11,23 @@ import (
 	"testing"
 )
 
+// Command tests reset process-wide flags and run sequentially.
+var (
+	multiIndexURL  string
+	stopMultiIndex func() error
+)
+
+func TestMain(m *testing.M) {
+	code := m.Run()
+	if stopMultiIndex != nil {
+		if err := stopMultiIndex(); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			code = 1
+		}
+	}
+	os.Exit(code)
+}
+
 // setupMultiIndexServer starts a test server and ingests data into 3 separate
 // indexes to test multi-index queries. Returns the server base URL.
 //
@@ -21,11 +38,19 @@ import (
 func setupMultiIndexServer(t *testing.T) string {
 	t.Helper()
 
-	baseURL := newTestServer(t)
+	if stopMultiIndex != nil {
+		if multiIndexURL == "" {
+			t.Fatal("multi-index server setup failed")
+		}
+		return multiIndexURL
+	}
+	baseURL, stop := startTestServer(t)
+	stopMultiIndex = stop
 	ingestTestData(t, baseURL, "idx_access", "testdata/logs/access.log")
 	ingestTestData(t, baseURL, "idx_backend", "testdata/logs/backend_server.log")
 	ingestTestData(t, baseURL, "idx_nginx", "testdata/logs/nginx_access.log")
 
+	multiIndexURL = baseURL
 	return baseURL
 }
 

@@ -15,7 +15,9 @@ version=${LYNXDB_VERSION:-$(tools/release/version.sh current)}
 ldflags="-s -w $(tools/dist/ldflags.sh)"
 host=$(go env GOHOSTOS)-$(go env GOHOSTARCH)
 
-for platform in $platforms; do
+build()
+{
+    platform=$1
     os=${platform%-*}
     arch=${platform#*-}
     case $platform in
@@ -45,6 +47,27 @@ for platform in $platforms; do
             exit 1
         fi
     fi
+}
+
+# Keep at most two compilers active. Reap both even if one fails.
+set --
+built=
+for platform in $platforms; do
+    # Repeated arguments must not write the same stage concurrently.
+    case " $built " in *" $platform "*) continue ;; esac
+    built="$built $platform"
+    build "$platform" &
+    set -- "$@" "$!"
+    if [ "$#" -eq 2 ]; then
+        status=0
+        wait "$1" || status=$?
+        wait "$2" || status=$?
+        [ "$status" -eq 0 ] || exit "$status"
+        set --
+    fi
 done
+if [ "$#" -eq 1 ]; then
+    wait "$1"
+fi
 
 ls -l dist/stage/*/

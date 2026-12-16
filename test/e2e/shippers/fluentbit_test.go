@@ -13,6 +13,7 @@ import (
 )
 
 func TestE2E_Shipper_FluentBit(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name   string
 		output string

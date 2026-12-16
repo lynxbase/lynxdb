@@ -16,6 +16,7 @@ import (
 )
 
 func TestRecentViewsMatchMixedPartsInPhysicalTieOrder(t *testing.T) {
+	t.Parallel()
 	full, indexed := colstore.NewTable(), colstore.NewTable()
 	defer full.Close()
 	defer indexed.Close()

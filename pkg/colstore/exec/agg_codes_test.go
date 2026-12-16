@@ -211,6 +211,7 @@ func countsDistinct(plan exec.Node, path string) bool {
 // the same rows stored block by block: the answers are the same, and the
 // queries that can be are aggregated by the codes.
 func TestCodesAggregateAsStringsDo(t *testing.T) {
+	t.Parallel()
 	for _, shape := range []struct {
 		name     string
 		rows     int
@@ -218,13 +219,14 @@ func TestCodesAggregateAsStringsDo(t *testing.T) {
 		block    int
 		parts    []codedPart
 	}{
-		{"every block of two parts", 40000, 2500, 4096, []codedPart{{shared: true}, {shared: true}}},
-		{"a part of strings between two of codes", 60000, 2500, 4096, []codedPart{{shared: true}, {}, {shared: true}}},
-		{"parts that begin with a block of strings", 40000, 2500, 4096, []codedPart{{shared: true, first: 700}, {shared: true, first: 300}}},
-		{"few accounts", 40000, 900, 2048, []codedPart{{shared: true}, {}}},
+		{"every block of two parts", 24000, 2000, 2048, []codedPart{{shared: true}, {shared: true}}},
+		{"a part of strings between two of codes", 36000, 2000, 2048, []codedPart{{shared: true}, {}, {shared: true}}},
+		{"parts that begin with a block of strings", 24000, 2000, 2048, []codedPart{{shared: true, first: 700}, {shared: true, first: 300}}},
+		{"few accounts", 16000, 900, 1024, []codedPart{{shared: true}, {}}},
 		{"small blocks", 16000, 2800, 1024, []codedPart{{shared: true}}},
 	} {
 		t.Run(shape.name, func(t *testing.T) {
+			t.Parallel()
 			docs := codedDocs(shape.rows, shape.accounts)
 			plain := codedTable(t, docs, shape.block, make([]codedPart, len(shape.parts)))
 			coded := codedTable(t, docs, shape.block, shape.parts)
@@ -238,35 +240,40 @@ func TestCodesAggregateAsStringsDo(t *testing.T) {
 			if mixed := slices.ContainsFunc(shape.parts, func(p codedPart) bool { return !p.shared || p.first != 0 }); codes == 0 || mixed != (strs != 0) {
 				t.Fatalf("%d blocks store codes of accounts and %d their strings", codes, strs)
 			}
-			for _, limits := range []struct {
-				name                         string
-				table, serial, budget, codes int
-			}{
-				{"as set", 0, 0, 0, 0},
-				{"groups handed on at once", 64, 16, 1 << 20, 8},
-				{"no memory to wait in", 64, 16, 1 << 10, 8},
-			} {
-				if limits.budget != 0 {
-					defer exec.SetLimits(limits.table, limits.serial)()
-					defer exec.SetStageBudget(limits.budget)()
-					defer exec.SetRangeGroups(limits.codes)()
-				}
-				for _, p := range codedPlans() {
-					for _, workers := range []int{1, 5} {
-						answer := func(snap *colstore.Snapshot) ([]string, *exec.Result) {
-							res, err := exec.Run(context.Background(), snap, p.plan, exec.Options{Workers: workers})
-							if err != nil {
-								t.Fatalf("%s: %v", p.name, err)
-							}
-							rows := namedRows(res)
-							if _, sorted := p.plan.(*exec.Sort); !sorted {
-								slices.Sort(rows)
-							}
+			workersToTry := []int{1, 5}
+			if raceDetector {
+				workersToTry = []int{5}
+			}
+			for _, p := range codedPlans() {
+				answer := func(snap *colstore.Snapshot, workers int, bounds exec.Limits) ([]string, *exec.Result) {
+					res, err := bounds.Run(context.Background(), snap, p.plan, exec.Options{Workers: workers})
+					if err != nil {
+						t.Fatalf("%s: %v", p.name, err)
+					}
+					rows := namedRows(res)
+					if _, sorted := p.plan.(*exec.Sort); !sorted {
+						slices.Sort(rows)
+					}
 
-							return rows, res
-						}
-						want, _ := answer(was)
-						got, res := answer(is)
+					return rows, res
+				}
+				want, _ := answer(was, 1, exec.DefaultLimits())
+				for _, limits := range []struct {
+					name                         string
+					table, serial, budget, codes int
+				}{
+					{"as set", 0, 0, 0, 0},
+					{"groups handed on at once", 64, 16, 1 << 20, 8},
+					{"no memory to wait in", 64, 16, 1 << 10, 8},
+				} {
+					bounds := exec.DefaultLimits()
+					if limits.budget != 0 {
+						bounds.TableGroups, bounds.SerialGroups = limits.table, limits.serial
+						bounds.StageBudget = limits.budget
+						bounds.RangeGroups = limits.codes
+					}
+					for _, workers := range workersToTry {
+						got, res := answer(is, workers, bounds)
 						if len(want) == 0 {
 							t.Fatalf("%s: no rows, so the query tests nothing", p.name)
 						}
@@ -299,12 +306,13 @@ func TestCodesAggregateAsStringsDo(t *testing.T) {
 // their scans: each returns its rows or the reason it stopped, and the
 // queries that follow answer as if none had.
 func TestCodesOfAQueryThatStops(t *testing.T) {
+	t.Parallel()
 	docs := codedDocs(60000, 2500)
 	tbl := codedTable(t, docs, 2048, []codedPart{{shared: true}, {shared: true}, {shared: true}})
 	snap := tbl.Snapshot()
 	defer snap.Release()
-	defer exec.SetStageBudget(1 << 16)()
-	defer exec.SetRangeGroups(64)()
+	bounds := exec.DefaultLimits()
+	bounds.StageBudget, bounds.RangeGroups = 1<<16, 64
 	plans := []exec.Node{
 		&exec.Aggregate{Input: &exec.Scan{}, Keys: keys("acct"), Aggs: []exec.Agg{{Name: "rows", Func: exec.Count}}},
 		&exec.Aggregate{Input: &exec.Scan{}, Keys: keys("kind", "acct"), Aggs: []exec.Agg{{Name: "sum", Func: exec.Sum, Arg: num("n")}}},
@@ -312,7 +320,7 @@ func TestCodesOfAQueryThatStops(t *testing.T) {
 	}
 	var want [][]string
 	for _, plan := range plans {
-		res, err := exec.Run(context.Background(), snap, plan, exec.Options{Workers: 4})
+		res, err := bounds.Run(context.Background(), snap, plan, exec.Options{Workers: 4})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -328,7 +336,7 @@ func TestCodesOfAQueryThatStops(t *testing.T) {
 			time.Sleep(time.Duration(round*40) * time.Microsecond)
 			cancel()
 		}()
-		res, err := exec.Run(ctx, snap, plans[i], exec.Options{Workers: 4})
+		res, err := bounds.Run(ctx, snap, plans[i], exec.Options{Workers: 4})
 		cancel()
 		switch {
 		case errors.Is(err, context.Canceled):

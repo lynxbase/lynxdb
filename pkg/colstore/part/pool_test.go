@@ -101,6 +101,7 @@ func holdsPointers(t reflect.Type) bool {
 // flat, dictionary and sparse columns with indexes of words, strings,
 // arrays, constants and numbers.
 func TestPooledWriterBuffersHoldNoBatch(t *testing.T) {
+	t.Parallel()
 	w := NewWriter(new(bytes.Buffer), Options{})
 	smallPages(w)
 	var spans []memSpan
@@ -182,6 +183,7 @@ func heldMemory(v reflect.Value) int {
 // dictionary and flat columns with indexes, made ready for the pool, held
 // is the memory its buffers reach, each byte once.
 func TestIndexBuffersCountWhatTheyHold(t *testing.T) {
+	t.Parallel()
 	w := NewWriter(new(bytes.Buffer), Options{})
 	smallPages(w)
 	docs := pagedDocs(2 * 16384)

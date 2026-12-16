@@ -19,6 +19,7 @@ import (
 // incomplete-summary fallback, Unicode İ/K fallback, compound predicates,
 // and free-text MatchAny.
 func TestWordIndexPrefixSettlement(t *testing.T) {
+	t.Parallel()
 	t.Run("flat_grouped_incomplete_and_exact_stats", func(t *testing.T) {
 		r := rand.New(rand.NewSource(41))
 		// Block 0 (rows 0..8191): has "charge", "charging", "charged", "password",

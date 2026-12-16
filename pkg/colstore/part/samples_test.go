@@ -27,11 +27,16 @@ var sampleFiles = []string{
 }
 
 func TestSampleLogsRoundTrip(t *testing.T) {
+	t.Parallel()
 	root := filepath.Join("..", "..", "..", "testdata")
 	zenc, _ := zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedDefault))
+	rows := 100_000
+	if raceDetector {
+		rows = 20_000
+	}
 	samples := map[string][]byte{
-		"generated JSON logs": benchdata.AppendJSONLogs(nil, 100000),
-		"generated text logs": benchdata.AppendTextLogs(nil, 100000),
+		"generated JSON logs": benchdata.AppendJSONLogs(nil, rows),
+		"generated text logs": benchdata.AppendTextLogs(nil, rows),
 	}
 	for _, name := range sampleFiles {
 		data, err := os.ReadFile(filepath.Join(root, name))

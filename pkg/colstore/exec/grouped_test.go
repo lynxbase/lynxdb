@@ -11,8 +11,10 @@ import (
 )
 
 func TestGroupedDistinctAcrossSpills(t *testing.T) {
-	defer exec.SetLimits(16, 8)()
-	defer exec.SetStageBudget(16 << 10)()
+	t.Parallel()
+	bounds := exec.DefaultLimits()
+	bounds.TableGroups, bounds.SerialGroups = 16, 8
+	bounds.StageBudget = 16 << 10
 	// Each part supplies a different physical kind for the same key and
 	// argument. The integer and float parts overlap at exactly one.
 	var docs [][]byte
@@ -44,19 +46,20 @@ func TestGroupedDistinctAcrossSpills(t *testing.T) {
 	for _, n := range []int{0, 1, len(docs)} {
 		snap := buildTable(t, docs[:n], "", layout{blockRows: 128, parts: 3}).Snapshot()
 		rows := referenceRows(t, docs[:n], "")
+		want := reference(rows, plan, false)
 		for _, w := range []int{1, 4} {
-			check(t, snap, rows, plan, false, w)
+			want.run(t, snap, plan, w, bounds)
 		}
 		if n == len(docs) {
 			ctx, cancel := context.WithCancel(t.Context())
 			budget := mem.NewBudget(256<<10, cancel)
-			_, err := exec.Run(ctx, snap, plan, exec.Options{Workers: 4, Budget: budget})
+			_, err := bounds.Run(ctx, snap, plan, exec.Options{Workers: 4, Budget: budget})
 			cancel()
 			var le *mem.LimitError
 			if !errors.As(err, &le) || budget.Used() != 0 {
 				t.Fatalf("budget error %v, %d bytes still charged", err, budget.Used())
 			}
-			_, err = exec.Run(ctx, snap, plan, exec.Options{Workers: 4})
+			_, err = bounds.Run(ctx, snap, plan, exec.Options{Workers: 4})
 			if !errors.Is(err, context.Canceled) {
 				t.Fatalf("canceled query returned %v", err)
 			}
@@ -66,6 +69,7 @@ func TestGroupedDistinctAcrossSpills(t *testing.T) {
 }
 
 func TestDistinctOnlyOutputBatches(t *testing.T) {
+	t.Parallel()
 	var docs [][]byte
 	for i := range 3200 {
 		docs = append(docs, fmt.Appendf(nil, `{"k":%d,"v":%d}`, i*100003, i%7))
@@ -86,8 +90,10 @@ func TestDistinctOnlyOutputBatches(t *testing.T) {
 }
 
 func TestSelectedSparseIntegerGroups(t *testing.T) {
-	defer exec.SetLimits(16, 8)()
-	defer exec.SetStageBudget(4 << 10)()
+	t.Parallel()
+	bounds := exec.DefaultLimits()
+	bounds.TableGroups, bounds.SerialGroups = 16, 8
+	bounds.StageBudget = 4 << 10
 	var docs [][]byte
 	for i := range 4096 {
 		k := int64(i%67-33) << 40
@@ -105,8 +111,9 @@ func TestSelectedSparseIntegerGroups(t *testing.T) {
 		{{Name: "users", Func: exec.CountDistinct, Arg: anyOf("v")}, {Name: "total", Func: exec.Sum, Arg: anyOf("v")}},
 	} {
 		plan := &exec.Aggregate{Input: input, Keys: keys("k"), Aggs: aggs}
+		want := reference(rows, plan, false)
 		for _, workers := range []int{1, 4} {
-			check(t, snap, rows, plan, false, workers)
+			want.run(t, snap, plan, workers, bounds)
 		}
 	}
 }

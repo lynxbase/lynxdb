@@ -129,6 +129,7 @@ func logRefusal(err error) string {
 // evaluator to every query of the logs benchmark. LYNXDB_LOGSBENCH_REFERENCE
 // turns it on and is the number of lines.
 func TestLogsBenchReference(t *testing.T) {
+	t.Parallel()
 	if os.Getenv("LYNXDB_LOGSBENCH_REFERENCE") == "" {
 		t.Skip("set LYNXDB_LOGSBENCH_REFERENCE to a number of lines")
 	}

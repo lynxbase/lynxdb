@@ -6,6 +6,7 @@ import (
 	"math/rand/v2"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore"
@@ -15,9 +16,14 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
 
+var accountIDs sync.Map
+
 // accountID returns the identifier of account n: 32 bytes, of which 24
 // differ from account to account.
 func accountID(n int) string {
+	if id, ok := accountIDs.Load(n); ok {
+		return id.(string)
+	}
 	const alphabet = "abcdefghijklmnopqrstuvwxyz234567"
 	rng := rand.New(rand.NewPCG(uint64(n), 99))
 	id := make([]byte, 24)
@@ -25,7 +31,9 @@ func accountID(n int) string {
 		id[i] = alphabet[rng.IntN(len(alphabet))]
 	}
 
-	return "did:plc:" + string(id)
+	name := "did:plc:" + string(id)
+	accountIDs.Store(n, name)
+	return name
 }
 
 // accountDocs returns n events of accounts whose identifiers repeat across
@@ -79,6 +87,7 @@ func sharedBlocks(t *testing.T, snap *colstore.Snapshot, path string) int {
 // dictionaries, and over the same rows stored block by block: the answers
 // are the same.
 func TestSharedColumnsAnswerAsOthersDo(t *testing.T) {
+	t.Parallel()
 	docs := accountDocs(14000)
 	some, other := accountID(3), accountID(700)
 	word := some[len("did:plc:"):]

@@ -10,6 +10,7 @@ import (
 func anyPath(string) bool { return true }
 
 func TestUsageAddsUpToThePartSize(t *testing.T) {
+	t.Parallel()
 	data := benchdata.New(1, 5000).Append(nil, 40000)
 	key := []string{"kind", "commit.operation", "commit.collection", "did"}
 	p, err := Open(encodeNDJSON(t, data, 4096, Options{Ordered: true, SortKey: key}, "time_us"))
@@ -53,6 +54,7 @@ func TestUsageAddsUpToThePartSize(t *testing.T) {
 }
 
 func TestUsageCountsPartDictionaries(t *testing.T) {
+	t.Parallel()
 	docs := accountDocs(20000, 1500, 97, 4)
 	p := plannedPart(t, docs, 2048, Options{})
 	var u Usage

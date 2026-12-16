@@ -11,6 +11,7 @@ import (
 // column and the pages of its token filters ahead of the first read of
 // them, and not again until its pages are let go of.
 func TestBytesAreAskedForOnce(t *testing.T) {
+	t.Parallel()
 	p := buildPart(t, sampleDocs(6000), 3000, Options{})
 	asked := 0
 	p.SetReadAhead(func(_, _ int) { asked++ })

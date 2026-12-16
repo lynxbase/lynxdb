@@ -37,6 +37,7 @@ func decodeErrorResponse(t *testing.T, resp *http.Response) (code, message strin
 // --- Query Length Validation Tests ---
 
 func TestQueryLength_POST_Query(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServerWithQueryConfig(t, config.QueryConfig{
 		MaxQueryLength: 100,
 	})
@@ -69,6 +70,7 @@ func TestQueryLength_POST_Query(t *testing.T) {
 }
 
 func TestQueryLength_GET_Query(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServerWithQueryConfig(t, config.QueryConfig{
 		MaxQueryLength: 50,
 	})
@@ -92,6 +94,7 @@ func TestQueryLength_GET_Query(t *testing.T) {
 }
 
 func TestQueryLength_GET_Explain(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServerWithQueryConfig(t, config.QueryConfig{
 		MaxQueryLength: 50,
 	})
@@ -115,6 +118,7 @@ func TestQueryLength_GET_Explain(t *testing.T) {
 }
 
 func TestQueryLength_POST_Stream(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServerWithQueryConfig(t, config.QueryConfig{
 		MaxQueryLength: 50,
 	})
@@ -143,6 +147,7 @@ func TestQueryLength_POST_Stream(t *testing.T) {
 }
 
 func TestQueryLength_UnderLimit_Succeeds(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServerWithQueryConfig(t, config.QueryConfig{
 		MaxQueryLength: 1000,
 	})
@@ -170,6 +175,7 @@ func TestQueryLength_UnderLimit_Succeeds(t *testing.T) {
 }
 
 func TestQueryLength_Unlimited_WhenZero(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServerWithQueryConfig(t, config.QueryConfig{
 		MaxQueryLength: 0, // 0 = unlimited
 	})
@@ -200,6 +206,7 @@ func TestQueryLength_Unlimited_WhenZero(t *testing.T) {
 // --- Header Validation Tests ---
 
 func TestHeaderValidation_XSource_TooLong(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -228,6 +235,7 @@ func TestHeaderValidation_XSource_TooLong(t *testing.T) {
 }
 
 func TestHeaderValidation_XSourceType_TooLong(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -256,6 +264,7 @@ func TestHeaderValidation_XSourceType_TooLong(t *testing.T) {
 }
 
 func TestHeaderValidation_XIndex_TooLong(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -284,6 +293,7 @@ func TestHeaderValidation_XIndex_TooLong(t *testing.T) {
 }
 
 func TestHeaderValidation_XSource_AtLimit_Succeeds(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -306,6 +316,7 @@ func TestHeaderValidation_XSource_AtLimit_Succeeds(t *testing.T) {
 }
 
 func TestHeaderValidation_Default_Succeeds(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -329,6 +340,7 @@ func TestHeaderValidation_Default_Succeeds(t *testing.T) {
 // --- Query parameter tokens ---
 
 func TestAuth_QueryParamTokenRejected(t *testing.T) {
+	t.Parallel()
 	srv, _, rootToken, cleanup := startAuthServer(t)
 	defer cleanup()
 
@@ -346,6 +358,7 @@ func TestAuth_QueryParamTokenRejected(t *testing.T) {
 // --- extractToken Unit Tests ---
 
 func TestExtractToken(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name      string
 		header    string

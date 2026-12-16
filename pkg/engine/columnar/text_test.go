@@ -84,6 +84,7 @@ func asked(t *testing.T, db *DB, text string) string {
 }
 
 func TestSearchMatchesFieldTokens(t *testing.T) {
+	t.Parallel()
 	db := textDB(t)
 	const count = ` | stats count() as n, values(_time) as at`
 	for _, c := range []struct {
@@ -163,6 +164,7 @@ func TestSearchMatchesFieldTokens(t *testing.T) {
 }
 
 func TestSearchLeavesWhereAndRangeComparisonsWhole(t *testing.T) {
+	t.Parallel()
 	db := textDB(t)
 	for _, c := range []struct {
 		query, want string
@@ -183,6 +185,7 @@ func TestSearchLeavesWhereAndRangeComparisonsWhole(t *testing.T) {
 }
 
 func TestSearchFieldTermsSkipTheBlocksThatMatchSkips(t *testing.T) {
+	t.Parallel()
 	db, err := Open(blocksConfig(t.TempDir()))
 	if err != nil {
 		t.Fatal(err)

@@ -11,6 +11,7 @@ import (
 )
 
 func TestPageCutsFollowOneRule(t *testing.T) {
+	t.Parallel()
 	sum := func(cuts []int) int {
 		n := 0
 		for _, c := range cuts {
@@ -120,6 +121,7 @@ func pagedDocs(n int) []string {
 func smallPages(w *Writer) { w.pageBytes = 64 << 10 }
 
 func TestPagedColumnsDecodeWhole(t *testing.T) {
+	t.Parallel()
 	docs := pagedDocs(20000)
 	p := buildTuned(t, docs, 16384, Options{}, smallPages)
 	got, _ := readAll(t, p)
@@ -184,6 +186,7 @@ func (b *Block) pages(ref *ColumnRef, t *pageTable) error {
 
 // TextOf gives the values of any rows or entries, reading their pages alone.
 func TestTextOfReadsTheValuesOfItsPages(t *testing.T) {
+	t.Parallel()
 	p := buildTuned(t, pagedDocs(20000), 16384, Options{}, smallPages)
 	r := rand.New(rand.NewSource(5))
 	seen := map[string]bool{}
@@ -244,6 +247,7 @@ func TestTextOfReadsTheValuesOfItsPages(t *testing.T) {
 
 // Damage to a page fails a read of its values and of no other page's.
 func TestTextOfChecksTheTextOfItsPages(t *testing.T) {
+	t.Parallel()
 	p := buildTuned(t, pagedDocs(20000), 16384, Options{}, smallPages)
 	var b Block
 	if err := p.OpenBlock(0, &b); err != nil {
@@ -281,6 +285,7 @@ func TestTextOfChecksTheTextOfItsPages(t *testing.T) {
 // A paged section whose head names a compressed kind, as a flipped byte
 // can make it, fails TextOf as corrupt: the section is read stored.
 func TestTextOfRejectsAPageSectionHeadOfAnotherKind(t *testing.T) {
+	t.Parallel()
 	p := buildTuned(t, pagedDocs(20000), 16384, Options{}, smallPages)
 	var b Block
 	for k := 0; k < p.NumBlocks(); k++ {
@@ -317,6 +322,7 @@ func TestTextOfRejectsAPageSectionHeadOfAnotherKind(t *testing.T) {
 
 // A paged section of more pages than a column holds is corrupt.
 func TestPagedSectionsOfMorePagesThanAColumnHoldsAreCorrupt(t *testing.T) {
+	t.Parallel()
 	for _, pages := range []int{maxPages, maxPages + 1} {
 		data, lens, cuts := make([]byte, pages), make([]int64, pages), make([]int, pages)
 		for i := range pages {

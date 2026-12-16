@@ -30,6 +30,7 @@ func mustTokenRegexp(tb testing.TB, expr string) Pattern {
 }
 
 func TestGlobMatchesATokenFromStartToEnd(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		glob, text string
 		want       bool
@@ -167,6 +168,7 @@ func randomGlob(r *rand.Rand, vocab []string) string {
 }
 
 func TestGlobAgreesWithARegexpOnEachToken(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(23))
 	matched, tested := 0, 0
 	for round := 0; round < 60000; round++ {
@@ -194,6 +196,7 @@ func TestGlobAgreesWithARegexpOnEachToken(t *testing.T) {
 }
 
 func TestTokenRegexpMatchesATokenFromStartToEnd(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		expr, text string
 		want       bool
@@ -249,6 +252,7 @@ var tokenExprs = []string{
 }
 
 func TestTokenRegexpAgreesWithTheLibraryOnEachToken(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(29))
 	patterns := make([]Pattern, len(tokenExprs))
 	for i, expr := range tokenExprs {
@@ -275,6 +279,7 @@ func TestTokenRegexpAgreesWithTheLibraryOnEachToken(t *testing.T) {
 }
 
 func TestFuzzyCountsEdits(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		word   string
 		edits  int
@@ -399,6 +404,7 @@ func mutate(r *rand.Rand, word string, n int) string {
 }
 
 func TestFuzzyAgreesWithTheTableOfDistances(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(31))
 	long := strings.Repeat("abcdefghij", 7)
 	words := append([]string{long, long[:64], long[:65], "sixtyfour" + long[:55]}, tokenVocab...)
@@ -438,6 +444,7 @@ func tokenPatterns(tb testing.TB) []Pattern {
 }
 
 func TestTokenTestsAppendMatchesAgreeWithMatchPerValue(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(37))
 	patterns := tokenPatterns(t)
 	matched := make([]int, len(patterns))
@@ -481,6 +488,7 @@ func TestTokenTestsAppendMatchesAgreeWithMatchPerValue(t *testing.T) {
 }
 
 func TestTokenTestsWithinAdmitEveryTextThatMatches(t *testing.T) {
+	t.Parallel()
 	sets := setsOf("cx", "a", "c", "h", "e", " ", "n", "a", "t", "i", "o", "n")
 	for _, c := range []struct {
 		p    Pattern
@@ -508,6 +516,7 @@ func TestTokenTestsWithinAdmitEveryTextThatMatches(t *testing.T) {
 // for a pattern that reads the text lowered, whose anchor is no byte string
 // of the text as it stands.
 func TestTokenTestsWithinAdmitEveryLayoutThatHoldsAMatch(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(41))
 	alphabet := []byte("abAB1:- .\xc3\xa9\x89")
 	patterns := append(tokenPatterns(t), mustGlob(t, "a?"), mustGlob(t, "*b"), mustGlob(t, "é?"), mustGlob(t, "*é"),
@@ -553,6 +562,7 @@ func TestTokenTestsWithinAdmitEveryLayoutThatHoldsAMatch(t *testing.T) {
 }
 
 func TestTokenTestKeysTellPatternsApart(t *testing.T) {
+	t.Parallel()
 	patterns := append(tokenPatterns(t), Word("cache").IgnoreCase(), Prefix("cache").IgnoreCase(),
 		mustRegexp(t, "c.che"), Fuzzy("cache", 2, 0, true), Fuzzy("cache", 1, 1, true), Fuzzy("cache", 1, 0, false))
 	seen := map[string]int{}
@@ -569,6 +579,7 @@ func TestTokenTestKeysTellPatternsApart(t *testing.T) {
 }
 
 func TestTokenTestsReportNoTokens(t *testing.T) {
+	t.Parallel()
 	for i, p := range tokenPatterns(t) {
 		if tokens := p.Tokens(nil); len(tokens) != 0 {
 			t.Errorf("pattern %d reports tokens %v", i, tokens)

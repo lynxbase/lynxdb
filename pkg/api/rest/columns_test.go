@@ -13,6 +13,7 @@ import (
 )
 
 func TestIndexColumnsAddUpToTheIndexSize(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServerWithConfig(t, Config{Storage: config.StorageConfig{
 		SortKey:    []string{"kind", "commit.operation", "commit.collection", "did"},
 		TimeFields: []string{"time_us"},

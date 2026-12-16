@@ -7,6 +7,7 @@ import (
 )
 
 func TestShutdownCancelsRequestsAfterDrainTimeout(t *testing.T) {
+	t.Parallel()
 	cfg := Config{Addr: "127.0.0.1:0", Logger: testLogger()}
 	cfg.HTTP.ShutdownTimeout = 50 * time.Millisecond
 	srv, err := NewServer(cfg)

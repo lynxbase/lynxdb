@@ -46,6 +46,7 @@ func packedPageColumn(t testing.TB) (*Block, *ColumnRef) {
 }
 
 func TestPickedPackedIdentifiers(t *testing.T) {
+	t.Parallel()
 	b, ref := packedPageColumn(t)
 	rows := []uint32{16383, 7, 1, 16382, 1, 3, 899, 0}
 	var all, picked vec.Column

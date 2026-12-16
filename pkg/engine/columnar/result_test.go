@@ -50,6 +50,7 @@ func plain(v event.Value) any {
 }
 
 func TestResultAsJSON(t *testing.T) {
+	t.Parallel()
 	tables := testData(t)
 	for _, c := range []struct{ text, want string }{
 		{`source=logs | stats count() as n, max(status) as top by level | sort level | head 2`,
@@ -110,6 +111,7 @@ func TestResultAsJSON(t *testing.T) {
 // holds and null only where the event holds null or the plan computed it,
 // whichever engine ran the plan.
 func TestRowsHoldOnlyTheirFields(t *testing.T) {
+	t.Parallel()
 	db, err := Open(Config{Dir: t.TempDir(), Store: colstore.StoreOptions{TimeFields: []string{"ts"}}})
 	if err != nil {
 		t.Fatal(err)
@@ -195,6 +197,7 @@ plain text line
 // count a number once, whether events hold it as an integer or as a float.
 // The row operators still tell the two kinds apart in groups.
 func TestANumberIsOneValueWhateverItsKind(t *testing.T) {
+	t.Parallel()
 	db, err := Open(Config{Dir: t.TempDir(), Store: colstore.StoreOptions{TimeFields: []string{"ts"}}})
 	if err != nil {
 		t.Fatal(err)
@@ -270,6 +273,7 @@ func BenchmarkResultAsJSON(b *testing.B) {
 // The values of a field read from its column are those that the rows hold,
 // and the zero value where a row does not hold the field.
 func TestValuesAreThoseOfTheRows(t *testing.T) {
+	t.Parallel()
 	tables := testData(t)
 	for _, text := range []string{
 		"source=logs | fields status, tags, `http.path`",

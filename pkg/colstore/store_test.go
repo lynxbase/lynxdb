@@ -401,6 +401,7 @@ func TestAppendCutsALargeRequestIntoRunsOfTheBufferSize(t *testing.T) {
 }
 
 func TestPickMergesGroupsRunsByTier(t *testing.T) {
+	t.Parallel()
 	var parts []*Handle
 	add := func(run uint64, tier, n int) {
 		for i := 0; i < n; i++ {
@@ -566,6 +567,7 @@ func TestStoreKeepsPartitionsApartAndDropsOldOnes(t *testing.T) {
 }
 
 func TestPickMergesNeverMixesPartitions(t *testing.T) {
+	t.Parallel()
 	var parts []*Handle
 	for run := uint64(1); run <= 6; run++ {
 		parts = append(parts, &Handle{PartMeta: PartMeta{Run: run, Partition: int64(run % 2)}})
@@ -642,6 +644,7 @@ func TestAppendFromManyGoroutinesLosesNothing(t *testing.T) {
 }
 
 func TestAppendedRowsBecomeVisibleWithinTheFlushInterval(t *testing.T) {
+	t.Parallel()
 	s, err := OpenStore(filepath.Join(t.TempDir(), "store"), StoreOptions{FlushInterval: 20 * time.Millisecond})
 	if err != nil {
 		t.Fatal(err)
@@ -672,6 +675,7 @@ func TestAppendedRowsBecomeVisibleWithinTheFlushInterval(t *testing.T) {
 }
 
 func TestBlockBudgetBoundsWhatIsHeldAtOnce(t *testing.T) {
+	t.Parallel()
 	var b blockBudget
 	b.init(10)
 	var held, peak atomic.Int64
@@ -767,6 +771,7 @@ func TestSyncCallersShareFlushesAndSeeTheirRows(t *testing.T) {
 }
 
 func TestSyncAfterCloseIsRefused(t *testing.T) {
+	t.Parallel()
 	store, err := OpenStore(t.TempDir(), StoreOptions{FlushInterval: -1})
 	if err != nil {
 		t.Fatal(err)
@@ -786,6 +791,7 @@ func TestSyncAfterCloseIsRefused(t *testing.T) {
 }
 
 func TestReadSnapshotAcrossSmallAppends(t *testing.T) {
+	t.Parallel()
 	s, err := OpenStore(t.TempDir(), StoreOptions{SortKey: []string{"svc"}, TimeField: "ts", BlockRows: 64, FlushInterval: -1})
 	if err != nil {
 		t.Fatal(err)

@@ -11,6 +11,7 @@ import (
 )
 
 func TestExtractDictAndFlatParity(t *testing.T) {
+	t.Parallel()
 	// Build a dataset covering:
 	// - low-cardinality dict string column ("route") with partial matches, optional groups, and nulls
 	// - >256-entry dict16 string column ("code16") collapsing to <=256 extracted values
@@ -285,6 +286,7 @@ func TestExtractDictAndFlatParity(t *testing.T) {
 }
 
 func TestRowExprExtractSinglePass(t *testing.T) {
+	t.Parallel()
 	pat := `(?P<a>\w+)-(?P<b>\w+)(?:-(?P<c>\w+))?`
 	spec := &exec.RegexSpec{Pattern: pat, Re: regexp.MustCompile(pat)}
 	src := exec.Col("s", exec.KindAny)

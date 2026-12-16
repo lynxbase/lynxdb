@@ -16,6 +16,7 @@ import (
 // predAny probes do not overwrite each other, and that opening a new block
 // invalidates the cache.
 func TestAnyColumnsMayContainCachesPerBlockAndProbe(t *testing.T) {
+	t.Parallel()
 	var buf bytes.Buffer
 	w := part.NewWriter(&buf, part.Options{})
 	for blk := range 2 {

@@ -13,6 +13,7 @@ import (
 // 4 methods: GET, POST, PUT, DELETE
 
 func TestFile_StatsCount(t *testing.T) {
+	t.Parallel()
 	r := runLynxDB(t, "query", "--file", testdataLog("access.log"),
 		"--format", "json", "source=main | stats count() as count")
 	if r.ExitCode != 0 {
@@ -26,6 +27,7 @@ func TestFile_StatsCount(t *testing.T) {
 }
 
 func TestFile_CountByLevel(t *testing.T) {
+	t.Parallel()
 	r := runLynxDB(t, "query", "--file", testdataLog("access.log"),
 		"--format", "json", "source=main | stats count() as count by level")
 	if r.ExitCode != 0 {
@@ -59,6 +61,7 @@ func TestFile_CountByLevel(t *testing.T) {
 }
 
 func TestFile_WhereFilter(t *testing.T) {
+	t.Parallel()
 	r := runLynxDB(t, "query", "--file", testdataLog("access.log"),
 		"--format", "json", `source=main | where level = "ERROR" | stats count() as count`)
 	if r.ExitCode != 0 {
@@ -72,6 +75,7 @@ func TestFile_WhereFilter(t *testing.T) {
 }
 
 func TestFile_Head5(t *testing.T) {
+	t.Parallel()
 	r := runLynxDB(t, "query", "--file", testdataLog("access.log"),
 		"--format", "json", "source=main | head 5")
 	if r.ExitCode != 0 {
@@ -85,6 +89,7 @@ func TestFile_Head5(t *testing.T) {
 }
 
 func TestFile_SortDescHead3(t *testing.T) {
+	t.Parallel()
 	r := runLynxDB(t, "query", "--file", testdataLog("access.log"),
 		"--format", "json", "source=main | stats count() as count by level | sort - count | head 3")
 	if r.ExitCode != 0 {
@@ -113,6 +118,7 @@ func TestFile_SortDescHead3(t *testing.T) {
 }
 
 func TestFile_EvalExpression(t *testing.T) {
+	t.Parallel()
 	r := runLynxDB(t, "query", "--file", testdataLog("access.log"),
 		"--format", "json",
 		`source=main | eval fast = if(response_time < 100, "yes", "no") | stats count() as count by fast`)
@@ -141,6 +147,7 @@ func TestFile_EvalExpression(t *testing.T) {
 }
 
 func TestFile_FieldsProjection(t *testing.T) {
+	t.Parallel()
 	r := runLynxDB(t, "query", "--file", testdataLog("access.log"),
 		"--format", "json", "source=main | fields host, level | head 3")
 	if r.ExitCode != 0 {
@@ -170,6 +177,7 @@ func TestFile_FieldsProjection(t *testing.T) {
 }
 
 func TestFile_Search_FullText(t *testing.T) {
+	t.Parallel()
 	r := runLynxDB(t, "query", "--file", testdataLog("access.log"),
 		"--format", "json", `search source=main ERROR | stats count() as count`)
 	if r.ExitCode != 0 {
@@ -183,6 +191,7 @@ func TestFile_Search_FullText(t *testing.T) {
 }
 
 func TestFile_GlobPattern(t *testing.T) {
+	t.Parallel()
 	r := runLynxDB(t, "query", "--file", testdataLog("access*.log"),
 		"--format", "json", "source=main | stats count() as count")
 	if r.ExitCode != 0 {
@@ -196,6 +205,7 @@ func TestFile_GlobPattern(t *testing.T) {
 }
 
 func TestFile_NginxLog(t *testing.T) {
+	t.Parallel()
 	r := runLynxDB(t, "query", "--file", testdataLog("nginx_access.log"),
 		"--format", "json", "source=main | stats count() as count")
 	if r.ExitCode != 0 {
@@ -209,6 +219,7 @@ func TestFile_NginxLog(t *testing.T) {
 }
 
 func TestFile_BackendJSON(t *testing.T) {
+	t.Parallel()
 	r := runLynxDB(t, "query", "--file", testdataLog("backend_server.log"),
 		"--format", "json", "source=main | stats count() as count")
 	if r.ExitCode != 0 {
@@ -222,6 +233,7 @@ func TestFile_BackendJSON(t *testing.T) {
 }
 
 func TestFile_NonexistentFile(t *testing.T) {
+	t.Parallel()
 	r := runLynxDB(t, "query", "--file", "/nonexistent/path/file.log",
 		"--format", "json", "source=main | stats count() as count")
 
@@ -231,6 +243,7 @@ func TestFile_NonexistentFile(t *testing.T) {
 }
 
 func TestFile_ValidNDJSON_Output(t *testing.T) {
+	t.Parallel()
 	r := runLynxDB(t, "query", "--file", testdataLog("access.log"),
 		"--format", "json", "source=main | head 10")
 	if r.ExitCode != 0 {

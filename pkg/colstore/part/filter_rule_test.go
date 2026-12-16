@@ -142,6 +142,7 @@ func ruleCost(blocks []ruleBlock, own func(rc *ruleColumn) bool, queries [][]uin
 // a search of every string column reads under several rules for giving a
 // column a filter of its own, and holds the writer's rule to its bound.
 func TestRealDataColumnFilterRules(t *testing.T) {
+	t.Parallel()
 	data := realData(t)
 	const blockRows = 16384
 	var buf bytes.Buffer
@@ -289,6 +290,7 @@ func TestRealDataColumnFilterRules(t *testing.T) {
 // the writer builds them, how large they are for their tokens and how often
 // they let a token pass that their columns do not hold.
 func TestRealDataColumnFilterAnswers(t *testing.T) {
+	t.Parallel()
 	data := realData(t)
 	p, err := Open(encodeNDJSON(t, data, 16384, Options{}, "time_us"))
 	if err != nil {

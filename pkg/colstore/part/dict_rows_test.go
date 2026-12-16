@@ -103,6 +103,7 @@ func checkRowsAskedTogether(t *testing.T, p *Part, d *Dictionary, path string, a
 }
 
 func TestStringsOfPickedRowsAreAskedForTogether(t *testing.T) {
+	t.Parallel()
 	p := plannedPart(t, accountDocs(60000, 40000, 0, 5), 8192, Options{})
 	id, _ := p.PathID("did")
 	d, ok := p.Dictionary(id)
@@ -114,6 +115,7 @@ func TestStringsOfPickedRowsAreAskedForTogether(t *testing.T) {
 }
 
 func TestStringsOfPickedRowsAreAskedForTogetherWhereCodesLackStrings(t *testing.T) {
+	t.Parallel()
 	opts := Options{Ordered: true, SortKey: sharedKey, Dictionary: true}
 	var srcs []*Part
 	for i := range 3 {

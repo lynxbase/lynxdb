@@ -49,6 +49,7 @@ func mayHold(t *testing.T, d *Dictionary, pat *tokenfilter.Pattern) bool {
 // hold a pattern: never no for a pattern that one holds, and no for the
 // words that the layout of an identifier cannot spell.
 func TestLayoutOfADictionaryRulesPatternsOut(t *testing.T) {
+	t.Parallel()
 	regexp := func(expr string) tokenfilter.Pattern {
 		p, err := tokenfilter.Regexp(expr)
 		if err != nil {

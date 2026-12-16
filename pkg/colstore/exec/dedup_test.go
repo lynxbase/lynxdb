@@ -46,6 +46,7 @@ func snapshotRefRows(t *testing.T, snap *colstore.Snapshot) []refRow {
 }
 
 func TestDedupWithHeadMatchesReferenceAndStopsEarly(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewSource(253))
 	docs := make([][]byte, 4800)
 	for i := range docs {
@@ -210,6 +211,7 @@ func TestDedupWithHeadMatchesReferenceAndStopsEarly(t *testing.T) {
 }
 
 func TestDedupWithHeadDoesNotTruncateViaRecentIndex(t *testing.T) {
+	t.Parallel()
 	full, indexed := colstore.NewTable(), colstore.NewTable()
 	defer full.Close()
 	defer indexed.Close()
@@ -295,6 +297,7 @@ func TestDedupWithHeadDoesNotTruncateViaRecentIndex(t *testing.T) {
 }
 
 func TestDedupDefersNonKeyProjectionReadAhead(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewSource(77))
 	const alpha = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
 	buf := make([]byte, 256)
@@ -399,6 +402,7 @@ func TestDedupDefersNonKeyProjectionReadAhead(t *testing.T) {
 }
 
 func TestSortKeyBoundarySkipOnTimeOrderedDedup(t *testing.T) {
+	t.Parallel()
 	docs := make([][]byte, 2048)
 	base := int64(1_700_000_000_000_000)
 	for i := range docs {
@@ -439,6 +443,7 @@ func TestSortKeyBoundarySkipOnTimeOrderedDedup(t *testing.T) {
 // (both settling and non-settling), sparse DecodeRows survivors, constant-time
 // blocks, and single-key absent/const fast paths against refRun.
 func TestDedupProbeConstTimeAndSparsePaths(t *testing.T) {
+	t.Parallel()
 	const total = 4096
 	docs := make([][]byte, total)
 	base := int64(1_700_000_000_000_000)

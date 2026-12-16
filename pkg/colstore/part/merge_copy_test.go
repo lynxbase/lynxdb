@@ -153,6 +153,7 @@ func disjointSources(t testing.TB, n, rows, blockRows int) []*Part {
 }
 
 func TestMergeCopiesBlocksOfSourcesThatDoNotInterleave(t *testing.T) {
+	t.Parallel()
 	srcs := disjointSources(t, 3, 2000, 256)
 	total := 0
 	for _, p := range srcs {
@@ -255,6 +256,7 @@ func TestMergeCopiesBlocksOfSourcesThatDoNotInterleave(t *testing.T) {
 }
 
 func TestMergeEncodesBlocksAgainWhereSourcesInterleave(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(11))
 	var srcs []*Part
 	for src := 0; src < 3; src++ {
@@ -313,6 +315,7 @@ func TestMergeEncodesBlocksAgainWhereSourcesInterleave(t *testing.T) {
 }
 
 func TestMergeCopiesBlocksOfOneKeyOnlyInTimeOrder(t *testing.T) {
+	t.Parallel()
 	source := func(src int, from, to int64) *Part {
 		var docs []string
 		var times []int64
@@ -350,6 +353,7 @@ func TestMergeCopiesBlocksOfOneKeyOnlyInTimeOrder(t *testing.T) {
 }
 
 func TestMergeKeepsShortBlocksRare(t *testing.T) {
+	t.Parallel()
 	short := func(p *Part, blockRows int) (n int) {
 		for i := 0; i < p.NumBlocks()-1; i++ {
 			if rows, _, _ := p.BlockStats(i); rows < blockRows/2 {
@@ -380,6 +384,7 @@ func TestMergeKeepsShortBlocksRare(t *testing.T) {
 }
 
 func TestMergesRunSideBySide(t *testing.T) {
+	t.Parallel()
 	srcs := disjointSources(t, 4, 3000, 128)
 	r := rand.New(rand.NewSource(23))
 	var docs []string

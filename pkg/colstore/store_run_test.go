@@ -82,6 +82,7 @@ func checkRuns(t testing.TB, snap *Snapshot, key []string) (runs, parts int) {
 }
 
 func TestAppendWritesItsBuffersAsOneRunOfPartsByKeyRange(t *testing.T) {
+	t.Parallel()
 	key := []string{"svc", "user"}
 	for _, c := range []struct {
 		name string
@@ -197,6 +198,7 @@ func TestAppendHoldsNoMoreThanItsBuffersAndARunBeingWritten(t *testing.T) {
 }
 
 func TestAppendWithoutASortKeyCutsARunByTime(t *testing.T) {
+	t.Parallel()
 	store, err := OpenStore(t.TempDir(), StoreOptions{TimeField: "ts", BufferBytes: 256 << 10, BlockRows: 64, MergeFanIn: -1, FlushInterval: -1})
 	if err != nil {
 		t.Fatal(err)
@@ -237,6 +239,7 @@ func TestAppendWithoutASortKeyCutsARunByTime(t *testing.T) {
 }
 
 func TestMergesGiveWayToFlushesBelowTheBacklog(t *testing.T) {
+	t.Parallel()
 	runsOf := func(s *Store) int {
 		snap := s.Table().Snapshot()
 		defer snap.Release()

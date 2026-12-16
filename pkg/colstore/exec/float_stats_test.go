@@ -194,6 +194,7 @@ func evalNumericRow(op exec.Op, v, lit exec.Value, wantKind vec.Kind) bool {
 }
 
 func TestFloatMinMaxPruningMatchesRowEval(t *testing.T) {
+	t.Parallel()
 	snap := buildFloatStatsSnapshot(t)
 	ops := []struct {
 		name string

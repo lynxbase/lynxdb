@@ -444,6 +444,7 @@ func TestCommitStandsWhenTheManifestRewriteFails(t *testing.T) {
 }
 
 func TestCommitInAReadOnlyDirectoryLeavesFilesForTheNextOpen(t *testing.T) {
+	t.Parallel()
 	if os.Geteuid() == 0 || runtime.GOOS == "windows" {
 		t.Skip("the directory cannot be made read-only for this user")
 	}
@@ -491,6 +492,7 @@ func TestCommitInAReadOnlyDirectoryLeavesFilesForTheNextOpen(t *testing.T) {
 }
 
 func TestClosedDirTakesNoCommit(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "table")
 	d, err := OpenDir(path)
 	if err != nil {

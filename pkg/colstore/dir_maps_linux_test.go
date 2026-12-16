@@ -13,6 +13,7 @@ import (
 // chunks and one for the rest. Advice per run of blocks within one mapping
 // would split it at every filter group, of which the larger part has three.
 func TestDirMapsAPartFileTwice(t *testing.T) {
+	t.Parallel()
 	dir := filepath.Join(t.TempDir(), "table")
 	d, err := OpenDir(dir)
 	if err != nil {

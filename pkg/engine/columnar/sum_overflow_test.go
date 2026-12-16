@@ -10,6 +10,7 @@ import (
 )
 
 func TestSumAvgInt64OverflowPPL(t *testing.T) {
+	t.Parallel()
 	db, err := Open(Config{})
 	if err != nil {
 		t.Fatal(err)

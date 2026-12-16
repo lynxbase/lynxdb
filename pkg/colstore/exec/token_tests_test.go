@@ -47,6 +47,7 @@ func sameRows(t *testing.T, snap *colstore.Snapshot, got, want *exec.Expr, label
 // the words they stand for select, in every layout of a column and beside
 // other conditions.
 func TestTokenTestsAgreeWithWhatTheyStandFor(t *testing.T) {
+	t.Parallel()
 	if raceDetector {
 		t.Skip("it checks answers, and takes minutes under the race detector")
 	}

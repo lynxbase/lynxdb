@@ -31,6 +31,7 @@ func randomText(r *rand.Rand, n int) []byte {
 // text's token hashes, so a list of the rows that hold a token answers for
 // the text matcher.
 func TestWordMatchesWhereItsHashIs(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(11))
 	checked := 0
 	for range 300000 {
@@ -59,6 +60,7 @@ func TestWordMatchesWhereItsHashIs(t *testing.T) {
 // Every token a pattern reports is held by every text it matches, so a
 // filter that lacks one rules the text out correctly.
 func TestPatternTokensAreHeldWhereItMatches(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(12))
 	for range 300000 {
 		text := randomText(r, r.Intn(12))
@@ -92,6 +94,7 @@ func TestPatternTokensAreHeldWhereItMatches(t *testing.T) {
 // A needle that ends in a piece of a rune may match where the text completes
 // the rune, so the token beside that piece is no token it requires.
 func TestPiecesOfRunesAtTheEndsOfANeedle(t *testing.T) {
+	t.Parallel()
 	cases := []struct{ needle, text string }{
 		{"é\xffxςi\xd1", "é\xffxςiя and more"},
 		{"\x8fabc", "яabc"},

@@ -19,6 +19,7 @@ import (
 // A query that the lists answer asks for the indexes of the blocks it opens
 // and not for their text; one that searches the text asks for the text.
 func TestListedBlocksAskForTheirIndexAlone(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(23))
 	// Two full blocks of 4,096 rows, both with lists.
 	docs := make([][]byte, 8192)
@@ -106,6 +107,7 @@ func TestListedBlocksAskForTheirIndexAlone(t *testing.T) {
 // values of a path it tests otherwise, and both of a word's path whose
 // values it returns.
 func TestPlansAskForWhatTheyRead(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(29))
 	docs := make([][]byte, 4096)
 	for i := range docs {
@@ -148,6 +150,7 @@ func TestPlansAskForWhatTheyRead(t *testing.T) {
 // time window that holds every block asks for nothing more than the same
 // count without it.
 func TestBlocksAskForNoSettledLeaf(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(31))
 	docs := make([][]byte, 8192)
 	for i := range docs {
@@ -190,6 +193,7 @@ func TestBlocksAskForNoSettledLeaf(t *testing.T) {
 // column, not the values picked from their pages, and answers as a search
 // of the text alone does.
 func TestPhrasesOfAWordInEveryRowDecodeTheColumn(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(37))
 	words := []string{"error", "failed", "order", "cache", "user", "retry", "timeout", "payment"}
 	docs := make([][]byte, 8192)
@@ -222,6 +226,7 @@ func TestPhrasesOfAWordInEveryRowDecodeTheColumn(t *testing.T) {
 // block (even under nested AND time bounds) is counted from the WordIndex
 // directory without reading posting lists, dictionary codes, or text.
 func TestDirectoryCountPeelsOrAndNestedAnd(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(41))
 	filler := []string{"alpha", "beta", "gamma", "delta", "epsilon", "zeta"}
 	// 4 blocks of 4,096 rows:

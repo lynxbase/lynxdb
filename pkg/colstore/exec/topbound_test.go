@@ -286,6 +286,7 @@ func buildDifferentialSnapshot(t *testing.T) *colstore.Snapshot {
 }
 
 func TestRowTopBoundDifferential(t *testing.T) {
+	t.Parallel()
 	snap := buildDifferentialSnapshot(t)
 	ctx := context.Background()
 
@@ -542,6 +543,7 @@ func TestRowTopBoundDifferential(t *testing.T) {
 }
 
 func TestRowTopBoundSkipsBlocksAndDefersReadAhead(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(105, 228))
 	const (
 		numParts   = 3

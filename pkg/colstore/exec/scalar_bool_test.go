@@ -177,6 +177,7 @@ func equalScalarValues(a, b Value) bool {
 }
 
 func TestBooleanThreeValuedTruthTables(t *testing.T) {
+	t.Parallel()
 	// Six distinct row states:
 	// 0: true, 1: false, 2: explicit null (KindNull absent, !Valid), 3: missing,
 	// 4: int(1), 5: string("true")
@@ -273,6 +274,7 @@ func TestBooleanThreeValuedTruthTables(t *testing.T) {
 }
 
 func TestBooleanVectorizedMatchesByRow(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewSource(18803))
 	w := makeTestWorker(2)
 	defer w.release()

@@ -61,6 +61,7 @@ func textEvents(n int, base time.Time, raw func(i int) string) []*event.Event {
 }
 
 func TestServer_DiskFlushAndRecover(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 
 	srv1, stop1 := startTestServerWithConfig(t, Config{DataDir: dir})
@@ -100,6 +101,7 @@ func TestServer_DiskFlushAndRecover(t *testing.T) {
 }
 
 func TestServer_DiskMode_IngestAndQuery(t *testing.T) {
+	t.Parallel()
 	srv, _, cleanup := startDiskTestServer(t)
 	defer cleanup()
 
@@ -112,6 +114,7 @@ func TestServer_DiskMode_IngestAndQuery(t *testing.T) {
 }
 
 func TestServer_DiskSearchTerm(t *testing.T) {
+	t.Parallel()
 	srv, _, cleanup := startDiskTestServer(t)
 	defer cleanup()
 
@@ -134,6 +137,7 @@ func TestServer_DiskSearchTerm(t *testing.T) {
 }
 
 func TestServer_ShutdownPersistsAppendedEvents(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 
 	srv1, stop1 := startTestServerWithConfig(t, Config{DataDir: dir})
@@ -165,6 +169,7 @@ func TestServer_ShutdownPersistsAppendedEvents(t *testing.T) {
 }
 
 func TestServer_FlushThenSearch(t *testing.T) {
+	t.Parallel()
 	srv, _, cleanup := startDiskTestServer(t)
 	defer cleanup()
 

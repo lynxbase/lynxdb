@@ -11,6 +11,7 @@ import (
 )
 
 func TestEventPagesMatchFullSortDuringFlush(t *testing.T) {
+	t.Parallel()
 	cfg := testConfig(t.TempDir())
 	cfg.Store.MergeFanIn = -1
 	db, err := Open(cfg)
@@ -81,6 +82,7 @@ func TestEventPagesMatchFullSortDuringFlush(t *testing.T) {
 }
 
 func TestPageAndFullSortShareBufferedEventsAcrossFlush(t *testing.T) {
+	t.Parallel()
 	db, err := Open(testConfig(t.TempDir()))
 	if err != nil {
 		t.Fatal(err)
@@ -147,6 +149,7 @@ func TestPageAndFullSortShareBufferedEventsAcrossFlush(t *testing.T) {
 }
 
 func TestEventPageBoundsSortBeforeHeadOffset(t *testing.T) {
+	t.Parallel()
 	c, err := query.Compile("source=main | head 1000 from 7 | fields _time")
 	if err != nil {
 		t.Fatal(err)
@@ -167,6 +170,7 @@ func TestEventPageBoundsSortBeforeHeadOffset(t *testing.T) {
 }
 
 func TestTimePagePrunesAtTheLastVisibleEvent(t *testing.T) {
+	t.Parallel()
 	for _, order := range []struct {
 		key  string
 		sign int

@@ -8,6 +8,7 @@ import (
 )
 
 func TestIntRangeForFloatBoundExact(t *testing.T) {
+	t.Parallel()
 	floats := []float64{
 		math.NaN(),
 		math.Inf(-1),

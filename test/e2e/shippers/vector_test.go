@@ -13,6 +13,7 @@ import (
 )
 
 func TestE2E_Shipper_Vector(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name        string
 		compression string

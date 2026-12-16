@@ -105,6 +105,7 @@ func assertQueriesAgree(t testing.TB, tables Tables, ppl string) *Result {
 }
 
 func TestInSubqueryRecognizedAndUnrecognizedForms(t *testing.T) {
+	t.Parallel()
 	var docs []string
 	base := testNow.Add(-1e9).UnixMicro()
 	for i := 0; i < 300; i++ {
@@ -207,6 +208,7 @@ func TestInSubqueryRecognizedAndUnrecognizedForms(t *testing.T) {
 }
 
 func TestInSubqueryEdgeCases(t *testing.T) {
+	t.Parallel()
 	base := testNow.Add(-1e9).UnixMicro()
 	docs := []string{
 		// Lowercase hex32, uppercase hex32, numeric-looking hex32, other lengths.
@@ -282,6 +284,7 @@ func TestInSubqueryEdgeCases(t *testing.T) {
 }
 
 func TestInSubqueryValueSetMemoryLimit(t *testing.T) {
+	t.Parallel()
 	base := testNow.Add(-1e9).UnixMicro()
 	var docs []string
 	for i := 0; i < 4000; i++ {

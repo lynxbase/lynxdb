@@ -48,6 +48,7 @@ func openInternalTable(t *testing.T, docs [][]byte, blockRows int) *colstore.Tab
 }
 
 func TestQ28SingleEvalAndEmptySkip(t *testing.T) {
+	t.Parallel()
 	buildQ28 := func(sASCII, s2Byte, sBMP *ReplaceSpec) Node {
 		url := Col("URL", KindAny)
 		tExpr := RegexpReplace(url, sASCII)
@@ -144,6 +145,7 @@ func TestQ28SingleEvalAndEmptySkip(t *testing.T) {
 }
 
 func TestRegexpReplaceWhereAndStatsMemoized(t *testing.T) {
+	t.Parallel()
 	const nRows = 1200
 	docs := make([][]byte, nRows)
 	for i := range docs {
@@ -177,6 +179,7 @@ func TestRegexpReplaceWhereAndStatsMemoized(t *testing.T) {
 }
 
 func TestRegexpReplaceConditionalParentMemo(t *testing.T) {
+	t.Parallel()
 	const nRows = 1200
 	docs := make([][]byte, nRows)
 	for i := range docs {
@@ -211,6 +214,7 @@ func TestRegexpReplaceConditionalParentMemo(t *testing.T) {
 }
 
 func TestOpExtractSiblingCoalesceAndMinLenSkip(t *testing.T) {
+	t.Parallel()
 	const nRows = 1200
 	docs := make([][]byte, nRows)
 	longRows := 0
@@ -255,6 +259,7 @@ func TestOpExtractSiblingCoalesceAndMinLenSkip(t *testing.T) {
 }
 
 func TestOpRegexpReplaceCSESeparation(t *testing.T) {
+	t.Parallel()
 	sAll, _ := NewReplaceSpec("a+", "X", false)
 	sFirst, _ := NewReplaceSpec("a+", "X", true)
 	sOtherT, _ := NewReplaceSpec("a+", "Y", false)
@@ -297,18 +302,13 @@ func TestOpRegexpReplaceCSESeparation(t *testing.T) {
 	x := &execution{q: q}
 	w := newWorker(x)
 	defer w.release()
-	w.rows = 1
-	w.blockGen++
-	pathIdx := q.rowExprs[0].args[0].path
-	slot := pathIdx*kindSlots + int(vec.KindString) - 1
-	w.state[slot] = slotDecoded
-	w.cols[slot] = vec.Column{
+	openStringColumn(w, q.rowExprs[0].args[0].path, vec.Column{
 		Kind:    vec.KindString,
 		Layout:  vec.Const,
 		Rows:    1,
 		Offsets: []uint32{0, 3},
 		Data:    []byte("aaa"),
-	}
+	})
 	if _, err := w.operand(q.rowExprs[0], 1, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -318,6 +318,7 @@ func TestOpRegexpReplaceCSESeparation(t *testing.T) {
 }
 
 func TestFlatStrOutWideDictAndSpill(t *testing.T) {
+	t.Parallel()
 	t.Run("promotes_to_codes16_with_nulls_and_empty_fastpath", func(t *testing.T) {
 		const n = 4096
 		var s scalarOut

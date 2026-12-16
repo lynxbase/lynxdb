@@ -16,6 +16,7 @@ import (
 )
 
 func TestStampsSpellBackAsParsed(t *testing.T) {
+	t.Parallel()
 	for _, v := range []string{
 		"2024-11-21T16:25:48.470Z", "2024-02-29T00:00:00Z", "1999-12-31T23:59:59.999999+02:00",
 		"0001-01-01T00:00:00.1Z", "2261-12-31T23:59:59.123456789-11:30", "1969-07-20T20:17:40.000Z",
@@ -74,6 +75,7 @@ func stampDocs(rows int, r *rand.Rand) []string {
 }
 
 func TestStampsRoundTripAndFollowTheirKeys(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(9))
 	docs := stampDocs(9000, r)
 	p, err := Open(encodeNDJSON(t, []byte(strings.Join(docs, "\n")+"\n"), 4096, Options{}, "us"))
@@ -154,6 +156,7 @@ func canonicalDocs(rows int, r *rand.Rand) []string {
 }
 
 func TestCanonicalStampsCostNextToNothing(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(11))
 	docs := canonicalDocs(20000, r)
 	p, err := Open(encodeNDJSON(t, []byte(strings.Join(docs, "\n")+"\n"), 4096, Options{}, "ts"))
@@ -234,6 +237,7 @@ func checkCanonicalReads(t *testing.T, p *Part) {
 }
 
 func TestDigits8SpellsEveryNumber(t *testing.T) {
+	t.Parallel()
 	var out [8]byte
 	for n := uint64(0); n < 1e8; n += 1 + n%7919 {
 		binary.LittleEndian.PutUint64(out[:], digits8(n)|asciiDigits)
@@ -247,6 +251,7 @@ func TestDigits8SpellsEveryNumber(t *testing.T) {
 // values that end in zero no canonical layout takes, though a sample of
 // them may hold none.
 func TestFixedStampsKeepTheirLayout(t *testing.T) {
+	t.Parallel()
 	base := time.Date(2025, 9, 23, 0, 0, 0, 0, time.UTC)
 	var docs []string
 	for i := range 8192 {
@@ -287,6 +292,7 @@ func TestFixedStampsKeepTheirLayout(t *testing.T) {
 }
 
 func TestCanonicalStampsSpellBackAsParsed(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(12))
 	for range 200000 {
 		ns := r.Int63n(9e18) - 4e18

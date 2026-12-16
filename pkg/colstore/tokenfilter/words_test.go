@@ -8,6 +8,7 @@ import (
 
 // A Words matcher finds a word exactly where Word(w).IgnoreCase() does.
 func TestWordsAgreeWithWord(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(5))
 	pieces := []string{"error", "Error", "ERR", "err", "or", "a", "b1", "200", "2000", "x", "é", "K", "İ",
 		"東", " ", "  ", "-", "_", ".", "=", "\xff", "\x00", "eRRor", "errors", "aé", "1"}
@@ -78,6 +79,7 @@ func TestWordsAgreeWithWord(t *testing.T) {
 }
 
 func TestWordsListHolders(t *testing.T) {
+	t.Parallel()
 	ws := NewWords([]string{"error", "timeout"})
 	values := []string{"an error", "ok", "TIMEOUT!", "errors", "", "x error timeout"}
 	var data []byte
@@ -92,6 +94,7 @@ func TestWordsListHolders(t *testing.T) {
 }
 
 func TestWordsBatchMasksAndSkipAgreeWithWord(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(13))
 	pieces := []string{"error", "Error", "ERR", "err", "or", "a", "b1", "200", "2000", "x", "é", "K", "İ",
 		"東", " ", "  ", "-", "_", ".", "=", "\xff", "\x00", "eRRor", "errors", "aé", "1",
@@ -188,6 +191,7 @@ func TestWordsBatchMasksAndSkipAgreeWithWord(t *testing.T) {
 // nibble tables and chunk-shift math against Word(w).IgnoreCase() on every
 // platform, including non-amd64 hosts.
 func TestWordsTeddyTablesBitExact(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(29))
 	words := []string{"payment", "exception", "refused", "send", "confirmation", "email", "expected", "deadline", "retry", "timeout", "ok", "id"}
 	ws := NewWords(words)

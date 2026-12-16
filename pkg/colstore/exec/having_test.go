@@ -10,6 +10,7 @@ import (
 )
 
 func TestFilterAboveAggregate(t *testing.T) {
+	t.Parallel()
 	eq := func(path, v string) *exec.Expr { return exec.Eq(str(path), exec.Str(v)) }
 	aggs := []exec.Agg{
 		{Name: "rows", Func: exec.Count},
@@ -42,26 +43,24 @@ func TestFilterAboveAggregate(t *testing.T) {
 		"is_null direct":    exec.IsNull(col("sum_n")),
 		"is_missing direct": exec.IsMissing(col("sum_n")),
 	}
-	eachLayout(t, 3000, func(t *testing.T, snap *colstore.Snapshot, rows []refRow, workers int) {
-		for name, cond := range conds {
-			t.Run(name, func(t *testing.T) {
-				filtered := &exec.Filter{Input: byColl, Cond: cond}
-				check(t, snap, rows, filtered, false, workers)
-				check(t, snap, rows, &exec.Sort{Input: &exec.Project{Input: filtered, Exprs: []exec.Named{
-					named("coll", col("coll")), named("op", col("op")), named("twice", exec.Mul(col("rows"), exec.Int(2))),
-				}}, By: []exec.Order{{Column: "twice", Desc: true}, {Column: "coll"}, {Column: "op"}}, Limit: 4}, true, workers)
-			})
-		}
-		t.Run("ordered groups", func(t *testing.T) {
-			plan := &exec.Sort{Input: &exec.Filter{Input: byUser, Cond: exec.Ge(col("rows"), exec.Int(2))},
-				By: []exec.Order{{Column: "rows", Desc: true}, {Column: "user"}}, Limit: 10}
-			check(t, snap, rows, plan, true, workers)
+	for name, cond := range conds {
+		t.Run(name, func(t *testing.T) {
+			filtered := &exec.Filter{Input: byColl, Cond: cond}
+			checkLayouts(t, 3000, filtered, false)
+			checkLayouts(t, 3000, &exec.Sort{Input: &exec.Project{Input: filtered, Exprs: []exec.Named{
+				named("coll", col("coll")), named("op", col("op")), named("twice", exec.Mul(col("rows"), exec.Int(2))),
+			}}, By: []exec.Order{{Column: "twice", Desc: true}, {Column: "coll"}, {Column: "op"}}, Limit: 4}, true)
 		})
-		t.Run("one group", func(t *testing.T) {
-			global := &exec.Aggregate{Input: &exec.Scan{}, Aggs: aggs}
-			check(t, snap, rows, &exec.Filter{Input: global, Cond: exec.Gt(col("rows"), exec.Int(1))}, false, workers)
-			check(t, snap, rows, &exec.Filter{Input: global, Cond: exec.Lt(col("rows"), exec.Int(1))}, false, workers)
-		})
+	}
+	t.Run("ordered groups", func(t *testing.T) {
+		plan := &exec.Sort{Input: &exec.Filter{Input: byUser, Cond: exec.Ge(col("rows"), exec.Int(2))},
+			By: []exec.Order{{Column: "rows", Desc: true}, {Column: "user"}}, Limit: 10}
+		checkLayouts(t, 3000, plan, true)
+	})
+	t.Run("one group", func(t *testing.T) {
+		global := &exec.Aggregate{Input: &exec.Scan{}, Aggs: aggs}
+		checkLayouts(t, 3000, &exec.Filter{Input: global, Cond: exec.Gt(col("rows"), exec.Int(1))}, false)
+		checkLayouts(t, 3000, &exec.Filter{Input: global, Cond: exec.Lt(col("rows"), exec.Int(1))}, false)
 	})
 
 	tbl := colstore.NewTable()

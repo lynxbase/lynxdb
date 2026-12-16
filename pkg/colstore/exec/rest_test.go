@@ -11,6 +11,7 @@ import (
 // TestRestOfTheFields requires, of projections that end in every other
 // field of their rows, the rows of the reference evaluator.
 func TestRestOfTheFields(t *testing.T) {
+	t.Parallel()
 	eq := func(path, v string) *exec.Expr { return exec.Eq(anyOf(path), exec.Str(v)) }
 	id := named("id", anyOf("id"))
 	cases := []struct {
@@ -54,12 +55,13 @@ func TestRestOfTheFields(t *testing.T) {
 		{"groups by a column that is not shown", &exec.Sort{Input: &exec.Aggregate{Input: &exec.Scan{}, Keys: keys("coll"),
 			Aggs: []exec.Agg{{Name: "n", Func: exec.Count}}}, By: []exec.Order{{Column: "n", Desc: true}, {Column: "coll"}}, Limit: 3, Hide: []string{"n"}}, true},
 	}...)
-	eachLayout(t, 3000, func(t *testing.T, snap *colstore.Snapshot, rows []refRow, workers int) {
-		for _, c := range cases {
-			t.Run(c.name, func(t *testing.T) {
-				check(t, snap, rows, c.plan, c.ordered, workers)
-			})
-		}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			checkLayouts(t, 3000, c.plan, c.ordered)
+		})
+	}
+
+	eachLayout(t, 3000, func(t *testing.T, snap *colstore.Snapshot, workers int) {
 		t.Run("a limit without a sort", func(t *testing.T) {
 			plan := &exec.Sort{Input: &exec.Project{Input: &exec.Scan{Filter: eq("kind", "commit")}, Rest: true}, Limit: 3}
 			res, err := exec.Run(context.Background(), snap, plan, exec.Options{Workers: workers})
@@ -88,6 +90,7 @@ func TestRestOfTheFields(t *testing.T) {
 // of every group, the fields of those rows; the table keeps its rows in the
 // order they came in, which is the order a first row is told by.
 func TestFieldsOfPickedRows(t *testing.T) {
+	t.Parallel()
 	docs := synthDocs(3000, 11)
 	rows := referenceRows(t, docs, "ts")
 	first := exec.Agg{Name: "row", Func: exec.FirstRow, Arg: exec.Time()}

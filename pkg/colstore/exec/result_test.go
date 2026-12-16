@@ -32,6 +32,7 @@ func overFourGiB(t *testing.T) []byte {
 // pass 4 GiB: the row that reaches 4 GiB, the rows after it and the rows
 // after one longer than 4 GiB, appended one by one and merged from sinks.
 func TestStringsPastFourGiB(t *testing.T) {
+	t.Parallel()
 	buf := overFourGiB(t)
 	four := len(buf) - 1<<20
 	// first returns a column whose first row is the first n bytes of buf.

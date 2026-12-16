@@ -48,6 +48,7 @@ func startTLSServer(t *testing.T) (*Server, *x509.Certificate, func()) {
 }
 
 func TestTLS_ServerListensHTTPS(t *testing.T) {
+	t.Parallel()
 	srv, _, cleanup := startTLSServer(t)
 	defer cleanup()
 
@@ -88,6 +89,7 @@ func TestTLS_ServerListensHTTPS(t *testing.T) {
 }
 
 func TestTLS_FingerprintVerification(t *testing.T) {
+	t.Parallel()
 	srv, leaf, cleanup := startTLSServer(t)
 	defer cleanup()
 
@@ -133,6 +135,7 @@ func TestTLS_FingerprintVerification(t *testing.T) {
 }
 
 func TestTLS_WrongFingerprint_Rejected(t *testing.T) {
+	t.Parallel()
 	srv, _, cleanup := startTLSServer(t)
 	defer cleanup()
 
@@ -172,6 +175,7 @@ func TestTLS_WrongFingerprint_Rejected(t *testing.T) {
 }
 
 func TestTLS_WithAuth(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 
 	// Generate TLS cert.
@@ -252,6 +256,7 @@ func TestTLS_WithAuth(t *testing.T) {
 }
 
 func TestTLS_IngestAndQuery(t *testing.T) {
+	t.Parallel()
 	srv, _, cleanup := startTLSServer(t)
 	defer cleanup()
 
@@ -338,6 +343,7 @@ func (r *readerFromString) Read(p []byte) (int, error) {
 }
 
 func TestTLS_DisabledByDefault(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 

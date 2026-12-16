@@ -13,6 +13,7 @@ import (
 // TestQuerySemantics requires the documented meaning of values of every
 // kind in one field, by the columnar executor and by the row operators.
 func TestQuerySemantics(t *testing.T) {
+	t.Parallel()
 	var many []string
 	for i := 0; i < 30000; i++ {
 		many = append(many, fmt.Sprintf(`{"ts":1,"k":"v%d"}`, i))
@@ -65,6 +66,7 @@ func TestQuerySemantics(t *testing.T) {
 // every match with g, with \1 to \9 numbered as the groups of the regex, by
 // the columnar executor and by the row operators.
 func TestRexSed(t *testing.T) {
+	t.Parallel()
 	for _, c := range []struct{ raw, script, want string }{
 		{"a(x)b foo123 tail", `s/foo/bar/`, "a(x)b bar123 tail"},
 		{"a(x)b foo123 tail", `s/\(x\)/y/`, "ayb foo123 tail"},
@@ -124,6 +126,7 @@ func TestRexSed(t *testing.T) {
 // keepempty=true to keep passing every row with a NULL key, by the columnar
 // executor and by the row operators.
 func TestTopRareNullGroups(t *testing.T) {
+	t.Parallel()
 	tables := testTables{"hits": tableOf(t,
 		`{"ts":1,"dc":"eu","host":"web","status":200}`,
 		`{"ts":2,"dc":"eu","host":"web","status":200}`,
@@ -173,6 +176,7 @@ func runSemantics(t *testing.T, tables testTables, text string, rows bool) strin
 // the replacement is a constant or a field, by the columnar executor and by
 // the row operators.
 func TestReplaceReplacement(t *testing.T) {
+	t.Parallel()
 	for _, c := range []struct{ repl, want string }{
 		{`<$1>`, "price <123> total"},
 		{`<\1>`, "price <123> total"},
@@ -205,6 +209,7 @@ func TestReplaceReplacement(t *testing.T) {
 // default, and ILIKE, ilike(), and like(..., false) to ignore case, across
 // filter and eval positions on both executors.
 func TestLikeAndILikeCaseSensitivity(t *testing.T) {
+	t.Parallel()
 	tables := testTables{
 		"urls": tableOf(t,
 			`{"ts":1,"k":1,"url":"https://google.com/search","host":"web-01"}`,

@@ -213,6 +213,7 @@ func columnSource(t testing.TB, r *rand.Rand, src, rows, blockRows, own int) *Pa
 }
 
 func TestColumnFiltersAnswerAsTheValuesOfTheirColumns(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(12))
 	const blockRows, own = 400, 250
 	srcs := []*Part{columnSource(t, r, 0, 9*blockRows, blockRows, own), columnSource(t, r, 1, 5*blockRows, blockRows, own)}
@@ -260,6 +261,7 @@ func TestColumnFiltersAnswerAsTheValuesOfTheirColumns(t *testing.T) {
 // The filters of all columns of all blocks of a group have the cells of one
 // token in one stripe.
 func TestTokenLookupInEveryColumnReadsOneStripe(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(13))
 	p := columnSource(t, r, 0, 40*400, 400, 250)
 	for n := 0; n < 300; n++ {
