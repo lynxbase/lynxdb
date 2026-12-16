@@ -65,7 +65,7 @@ lynxdb auth create --name <name> [--scope <scope>] [--expires <duration>] [--des
 | Scope | Allows |
 |-------|--------|
 | `ingest` | Ingest endpoints: `/api/v1/ingest`, `/api/v1/ingest/raw`, Elasticsearch `_bulk` and `_doc`, Splunk HEC, the OTLP listeners |
-| `query` | Queries, query streams and job status |
+| `query` | Queries, query streams, job status and canceling the key’s own jobs |
 | `admin` | Managing partitions, canceling jobs, reading the server config |
 | `full` | Everything except the key API and config changes, which take the root key |
 
