@@ -9,6 +9,7 @@ import (
 )
 
 func TestRegexpFindsTheLiteralEveryMatchHolds(t *testing.T) {
+	t.Parallel()
 	for _, c := range []struct {
 		expr, needle string
 		fold         bool
@@ -50,6 +51,7 @@ func TestRegexpFindsTheLiteralEveryMatchHolds(t *testing.T) {
 }
 
 func TestRegexpAgreesWithTheStandardLibrary(t *testing.T) {
+	t.Parallel()
 	exprs := []string{
 		`error`, `err(or)? 5\d\d`, `(?i)error`, `(?i)token=\w+`, `(?i)kelvin`, `[Gg]ood (morning|night)`,
 		`\d{3}`, `^GET `, `done$`, `a b c`, ` b `, `(?i) B `, `(ab)+c`, `\bid=\d+\b`, `(?i)stra\x{df}e`, `caf\x{e9}`,
@@ -109,6 +111,7 @@ func TestRegexpAgreesWithTheStandardLibrary(t *testing.T) {
 }
 
 func TestRegexpRequiresTheWholeTokensOfItsLiteral(t *testing.T) {
+	t.Parallel()
 	for _, c := range []struct {
 		expr   string
 		tokens []string

@@ -34,6 +34,7 @@ func identifier(head string, varying int) []ByteSet {
 }
 
 func TestWithinRulesOutWhatNoTextHolds(t *testing.T) {
+	t.Parallel()
 	regexp := func(expr string) Pattern {
 		p, err := Regexp(expr)
 		if err != nil {
@@ -83,6 +84,7 @@ func TestWithinRulesOutWhatNoTextHolds(t *testing.T) {
 // TestWithinAdmitsEveryTextThatMatches draws texts from random layouts and
 // requires that a pattern which one of them holds is not ruled out.
 func TestWithinAdmitsEveryTextThatMatches(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(3, 14))
 	alphabet := []byte("abAB1:- .\xc3\xa9")
 	text := func(n int) []byte {

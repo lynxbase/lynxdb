@@ -13,6 +13,7 @@ import (
 // of every token whose folded form has at least MinPrefixLen bytes, across
 // ASCII, Unicode, U+0130/U+212A, combining marks, and invalid UTF-8.
 func TestAppendHashesWithPrefixesMatchesReference(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(3))
 	runes := []rune("aZk9İKßσΣǅ日é́ -_/.\x00")
 	texts := slices.Clone(foldedTexts)
@@ -77,6 +78,7 @@ func FuzzAppendHashesWithPrefixes(f *testing.F) {
 // true, every hash returned by p.PrefixHashes is emitted by
 // AppendHashesWithPrefixes(nil, text) (zero false negatives).
 func TestPatternPrefixHashesSoundness(t *testing.T) {
+	t.Parallel()
 	mustGlob := func(s string) Pattern {
 		p, err := Glob(s)
 		if err != nil {
@@ -153,6 +155,7 @@ func TestPatternPrefixHashesSoundness(t *testing.T) {
 // across filter cells (high 32 bits used by Block) and remain distinct from
 // exact and prefix hashes.
 func TestNumberHashDistribution(t *testing.T) {
+	t.Parallel()
 	const cells = 64
 	var counts [cells]int
 	seen := make(map[uint64]struct{}, 10000)

@@ -85,6 +85,7 @@ func checkAgainstReference(t *testing.T, text []byte) {
 func hashesOf(s string) []uint64 { return AppendHashes(nil, []byte(s)) }
 
 func TestTokensFoldCaseAndSplitOnPunctuation(t *testing.T) {
+	t.Parallel()
 	a := hashesOf("GET /api/v1/Users?id=42 at://did:plc:AbC")
 	b := hashesOf("get api v1 users id 42 at did plc abc")
 	if len(a) != 10 || len(b) != len(a) {
@@ -110,6 +111,7 @@ func TestTokensFoldCaseAndSplitOnPunctuation(t *testing.T) {
 // takes: U+023A grows by a byte, and the Kelvin sign and U+0130 shrink to an
 // ASCII k and i in a token that keeps a letter outside ASCII.
 func TestFoldingAcrossEncodedLengths(t *testing.T) {
+	t.Parallel()
 	pairs := [][2]string{
 		{"Ⱥb", "ⱥb"}, {"ÀÉÎ", "àéî"}, {"ΑΘΗΝΑ", "αθηνα"}, {"ԱՐԱՐԱՏ", "արարատ"},
 		{"Kö", "kö"}, {"İstanbulé", "istanbulé"}, {"abcdefgKé", "abcdefgké"}, {"ÉKİ", "éki"},
@@ -133,6 +135,7 @@ func TestFoldingAcrossEncodedLengths(t *testing.T) {
 // A token must hash the same wherever it sits in the text, which the
 // word-at-a-time scanner could get wrong at any of its eight alignments.
 func TestHashIsIndependentOfPosition(t *testing.T) {
+	t.Parallel()
 	tokens := []string{"a", "ab", "abcdefg", "abcdefgh", "abcdefghi", "abcdefghijklmnop", "abcdefghijklmnopqrstuvwxyz0123456789", "я", "токен", "東京", "mixedЯзык東"}
 	for _, tok := range tokens {
 		want := hashesOf(tok)
@@ -152,6 +155,7 @@ func TestHashIsIndependentOfPosition(t *testing.T) {
 }
 
 func TestScannerMatchesReference(t *testing.T) {
+	t.Parallel()
 	cases := []string{
 		"", "a", " ", "a b", "abcdefgh", "abcdefghi", " abcdefgh ", "aaaaaaaa bbbbbbbb cccccccc",
 		"GET /api/v1/Users?id=42 at://did:plc:AbC",
@@ -187,6 +191,7 @@ func TestScannerMatchesReference(t *testing.T) {
 }
 
 func TestEveryRuneMatchesReference(t *testing.T) {
+	t.Parallel()
 	var buf []byte
 	for r := rune(0); r <= unicode.MaxRune; r++ {
 		if r >= 0xD800 && r <= 0xDFFF {
@@ -226,6 +231,7 @@ func FuzzAppendHashes(f *testing.F) {
 }
 
 func TestSetDeduplicates(t *testing.T) {
+	t.Parallel()
 	var s Set
 	s.Add([]uint64{5, 0, 5, 7, 0})
 	if len(s.Keys()) != 3 {
@@ -259,44 +265,51 @@ func filterOf(hashes []uint64, cells int, rate float64) []byte {
 }
 
 func TestFilterHasNoFalseNegativesAndFewFalsePositives(t *testing.T) {
-	for _, n := range []int{0, 1, 10, 1000, 50000} {
-		for _, cells := range []int{1, 16, 128} {
-			for _, rate := range []float64{SharedFalse, ColumnFalse} {
-				var set Set
-				for i := 0; i < n; i++ {
-					set.Add(hashesOf(fmt.Sprintf("token%d", i)))
-				}
-				filter := filterOf(set.Keys(), cells, rate)
-				if len(filter)%(cells*BlockBytes) != 0 {
-					t.Fatalf("n=%d, cells %d: %d bytes", n, cells, len(filter))
-				}
-				for i := 0; i < n; i++ {
-					if !MayContain(filter, hashesOf(fmt.Sprintf("TOKEN%d", i))[0], cells) {
-						t.Fatalf("n=%d, cells %d: token %d missing", n, cells, i)
+	largest, probes := 50_000, 200_000
+	if raceDetector {
+		largest, probes = 5000, 20_000
+	}
+	for _, n := range []int{0, 1, 10, 1000, largest} {
+		t.Run(fmt.Sprint(n), func(t *testing.T) {
+			t.Parallel()
+			for _, cells := range []int{1, 16, 128} {
+				for _, rate := range []float64{SharedFalse, ColumnFalse} {
+					var set Set
+					for i := 0; i < n; i++ {
+						set.Add(hashesOf(fmt.Sprintf("token%d", i)))
 					}
-				}
-				if n < 1000 {
-					continue
-				}
-				r := rand.New(rand.NewSource(int64(n)))
-				const probes = 200000
-				hits := 0
-				for i := 0; i < probes; i++ {
-					if MayContain(filter, mix(r.Uint64()), cells) {
-						hits++
+					filter := filterOf(set.Keys(), cells, rate)
+					if len(filter)%(cells*BlockBytes) != 0 {
+						t.Fatalf("n=%d, cells %d: %d bytes", n, cells, len(filter))
 					}
-				}
-				if got := float64(hits) / probes; got > 1.5*rate {
-					t.Errorf("n=%d, cells %d: false-positive rate %.4f at %.1f bits per token, want %.4f", n, cells, got, float64(len(filter)*8)/float64(n), rate)
+					for i := 0; i < n; i++ {
+						if !MayContain(filter, hashesOf(fmt.Sprintf("TOKEN%d", i))[0], cells) {
+							t.Fatalf("n=%d, cells %d: token %d missing", n, cells, i)
+						}
+					}
+					if n < 1000 {
+						continue
+					}
+					r := rand.New(rand.NewSource(int64(n)))
+					hits := 0
+					for i := 0; i < probes; i++ {
+						if MayContain(filter, mix(r.Uint64()), cells) {
+							hits++
+						}
+					}
+					if got := float64(hits) / float64(probes); got > 1.5*rate {
+						t.Errorf("n=%d, cells %d: false-positive rate %.4f at %.1f bits per token, want %.4f", n, cells, got, float64(len(filter)*8)/float64(n), rate)
+					}
 				}
 			}
-		}
+		})
 	}
 }
 
 // Tokens that differ in a character or two are what real columns hold, and
 // a weak hash would let them collide in the filter.
 func TestFilterSeparatesSimilarTokens(t *testing.T) {
+	t.Parallel()
 	families := map[string]func(i int) string{
 		"decimal numbers": func(i int) string { return fmt.Sprint(i) },
 		"hex ids":         func(i int) string { return fmt.Sprintf("%08x", uint32(i)*2654435761) },
@@ -332,6 +345,7 @@ func TestFilterSeparatesSimilarTokens(t *testing.T) {
 // Filters of any number of cells can be cut into the same number of pieces
 // and a hash looked up in the same piece of each.
 func TestHashFallsInTheSamePieceOfFiltersOfAnySize(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(1))
 	hashes := []uint64{0, 1, 1<<32 - 1, 1 << 32, 1<<63 - 1, 1 << 63, ^uint64(0), 0xffffffff << 32}
 	for len(hashes) < 200000 {

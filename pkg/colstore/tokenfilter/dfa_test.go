@@ -20,6 +20,7 @@ func automatonOf(t *testing.T, expr string) *automaton {
 }
 
 func TestAutomatonAgreesWithTheLibrary(t *testing.T) {
+	t.Parallel()
 	exprs := []string{
 		`\d{5}`, `[Gg]ood (morning|night)`, `(?i)crypto\w*`, `^abc`, `abc$`, `^abc$`, `^$`, `a.c`, `(?s)a.c`, `a.*c`, `x*`,
 		`(ab|cd)+e`, `[^a-c]x`, `\p{Greek}+z`, `(?i)stra\x{df}e`, `(?i)k`, `(?i)s1`, `\x{e9}+a`, `a{2,4}b`, `(a|b)*abb`,
@@ -67,6 +68,7 @@ func TestAutomatonAgreesWithTheLibrary(t *testing.T) {
 }
 
 func TestAutomatonLeavesOtherAssertionsToTheLibrary(t *testing.T) {
+	t.Parallel()
 	for _, expr := range []string{`\bfoo\b`, `(?m)^foo`, `(?m)foo$`, `a\Bb`} {
 		if automatonOf(t, expr) != nil {
 			t.Errorf("%s has an automaton", expr)
@@ -85,6 +87,7 @@ func TestAutomatonLeavesOtherAssertionsToTheLibrary(t *testing.T) {
 }
 
 func TestRegexpAnswersWhenTheAutomatonIsFull(t *testing.T) {
+	t.Parallel()
 	const expr = `(a|b)*a(a|b){14}c`
 	p, err := Regexp(expr)
 	if err != nil {
@@ -153,6 +156,7 @@ func BenchmarkRegexpWithoutLiteral(b *testing.B) {
 }
 
 func TestAutomatonBoundsItsTablesForManyClassesOfRunes(t *testing.T) {
+	t.Parallel()
 	a := automatonOf(t, `(\p{L}|\p{N})+\p{Greek}{3}\p{Han}`)
 	if a == nil {
 		t.Fatal("no automaton")
