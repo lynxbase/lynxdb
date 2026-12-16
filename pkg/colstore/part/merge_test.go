@@ -119,6 +119,7 @@ func ordered(a, b mergedRow) bool {
 }
 
 func TestMergeOrdersRowsAndKeepsEveryValue(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(9))
 	services := []string{"api", "billing", "ingest"}
 	var srcs []*Part
@@ -186,6 +187,7 @@ func TestMergeOrdersRowsAndKeepsEveryValue(t *testing.T) {
 }
 
 func TestMergeRejectsDifferentlyOrderedSources(t *testing.T) {
+	t.Parallel()
 	ordered := orderedPart(t, []string{`{"svc":"a"}`}, []int64{1})
 	unordered := buildPart(t, []string{`{"svc":"a"}`}, 10, Options{})
 	other := func() *Part {
@@ -231,6 +233,7 @@ func mergeRange(t testing.TB, srcs []*Part, blockRows int, lo, hi []byte) *Part 
 }
 
 func TestMergeRangesCutOneOrderedRunIntoDisjointParts(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(17))
 	services := []string{"api", "billing", "cache", "db", "edge", "front", "gateway", "ingest"}
 	var srcs []*Part

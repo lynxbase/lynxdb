@@ -34,6 +34,7 @@ func roundTripInts(t *testing.T, name string, vals []int64) int {
 }
 
 func TestIntCodecRoundTrip(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(1))
 	roundTripInts(t, "empty", nil)
 	roundTripInts(t, "single", []int64{-7})
@@ -57,6 +58,7 @@ func TestIntCodecRoundTrip(t *testing.T) {
 // TestIntCodecTakesOutACommonFactor requires that values that are whole
 // multiples above their least take the space of the multiples.
 func TestIntCodecTakesOutACommonFactor(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(3))
 	const n = 4096
 	for _, factor := range []int64{2, 7, 1000, 1_000_000, 1_000_000_000, 1 << 40} {
@@ -81,6 +83,7 @@ func TestIntCodecTakesOutACommonFactor(t *testing.T) {
 }
 
 func TestIntCodecPicksCompactModes(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(2))
 	const n = 16384
 
@@ -115,6 +118,7 @@ func TestIntCodecPicksCompactModes(t *testing.T) {
 }
 
 func TestReadIntsRejectsTruncatedSections(t *testing.T) {
+	t.Parallel()
 	var e encodeScratch
 	var d decodeScratch
 	vals := make([]int64, 500)

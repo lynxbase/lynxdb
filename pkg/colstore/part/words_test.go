@@ -64,6 +64,7 @@ func wordDocs(n int, extra func(i int) string) []string {
 // bytes: not a prefix of a word, a word with a byte more, a word of
 // another case or a word too long for a list.
 func TestDirectoryFindsWordsByTheirBytes(t *testing.T) {
+	t.Parallel()
 	p := buildTuned(t, wordDocs(8192, nil), 4096, Options{}, smallPages)
 	if found := checkIndexes(t, p); found["text"] == 0 {
 		t.Fatalf("text has no index: %v", found)
@@ -102,6 +103,7 @@ func TestDirectoryFindsWordsByTheirBytes(t *testing.T) {
 // A token hash that two words of a column share in a block gets no list,
 // and the word of a hash that no other word shares does.
 func TestWordsOfOneHashGetNoList(t *testing.T) {
+	t.Parallel()
 	if a, b := tokenfilter.AppendHashes(nil, []byte(collideA)), tokenfilter.AppendHashes(nil, []byte(collideB)); a[0] != b[0] {
 		t.Fatal("the words hash apart")
 	}
@@ -166,6 +168,7 @@ func textWords(t *testing.T, p *Part, b *Block) *WordIndex {
 // folded bytes, whether they are of eight bytes or fewer, longer, or
 // outside ASCII, and keeps one word in two cases together.
 func TestWriterTellsTheWordsOfOneHashApart(t *testing.T) {
+	t.Parallel()
 	for _, c := range []struct {
 		text     string
 		unlisted bool
@@ -201,6 +204,7 @@ func TestWriterTellsTheWordsOfOneHashApart(t *testing.T) {
 // lets reset leave the slots of a set without keys as they are: over sets
 // that grow, take tokens of one hash and are reset with and without keys.
 func TestResetWordSetsHaveClearSlots(t *testing.T) {
+	t.Parallel()
 	clearSlots := func(s *wordSet) bool {
 		return !slices.ContainsFunc(s.slots, func(sl wordSlot) bool { return sl != wordSlot{} })
 	}

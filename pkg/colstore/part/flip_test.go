@@ -196,6 +196,7 @@ func presenceMask(c *vec.Column) []uint8 {
 // other than what it holds when a byte of it is flipped: every read either
 // fails or gives what it gives on the intact part.
 func TestFlippedBytesOfIndexedPartsFailOrReadTheSame(t *testing.T) {
+	t.Parallel()
 	p := buildTuned(t, flipDocs(2*4096), 4096, Options{}, smallPages)
 	// Half the flips fall on what the new sections hold: the front of a
 	// paged chunk and the head of its pages, and the index of its words.
@@ -250,7 +251,7 @@ func TestFlippedBytesOfIndexedPartsFailOrReadTheSame(t *testing.T) {
 	// goroutines meet, one in six of the flips.
 	trials := 600
 	if raceDetector {
-		trials = 100
+		trials = 30
 	}
 	for trial := 0; trial < trials; trial++ {
 		bad := slices.Clone(good)

@@ -13,6 +13,7 @@ import (
 // gives it, whether every row holds a value or some do not, and a larger
 // dictionary not to.
 func TestDictionaryOfFewEntriesCountsItsRows(t *testing.T) {
+	t.Parallel()
 	const rows = 5000
 	for name, c := range map[string]struct {
 		values  int

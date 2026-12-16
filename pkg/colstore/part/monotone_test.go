@@ -6,6 +6,7 @@ import (
 )
 
 func TestMonotoneReturnsWhatWasAppended(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(1, 2))
 	var m monotone
 	for _, tc := range []struct {
@@ -33,6 +34,7 @@ func TestMonotoneReturnsWhatWasAppended(t *testing.T) {
 }
 
 func TestMonotoneTakesFewBits(t *testing.T) {
+	t.Parallel()
 	const n = 1 << 16
 	var m monotone
 	m.reset(n, 8*n)

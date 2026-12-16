@@ -124,6 +124,7 @@ func probeIndex(data []byte, probes [][]byte) (found map[string]int, err error) 
 // one written to fool the reader would be, neither panics nor reads past
 // itself: Find, AppendWord, Rows and AppendList give an error or an answer.
 func TestCraftedDirectoriesDoNotPanic(t *testing.T) {
+	t.Parallel()
 	p := indexedWordsPart(t)
 	good := p.data
 	dirs := textDirectories(t, p)
@@ -205,6 +206,7 @@ func TestCraftedDirectoriesDoNotPanic(t *testing.T) {
 // before it, a word running past its bucket, bucket starts out of order or
 // at the end, words out of order.
 func TestCraftedDirectoryCases(t *testing.T) {
+	t.Parallel()
 	p := indexedWordsPart(t)
 	good := p.data
 	d := textDirectories(t, p)[0]
@@ -254,6 +256,7 @@ func TestCraftedDirectoryCases(t *testing.T) {
 // bytes around that bound, get a list exactly when their folded bytes are
 // at most 255.
 func TestWordsListedUpToTheirBound(t *testing.T) {
+	t.Parallel()
 	words := []string{
 		strings.Repeat("a", 255), strings.Repeat("b", 256), strings.Repeat("c", 254),
 		// K, three bytes, folds to k in a token with a letter outside ASCII:

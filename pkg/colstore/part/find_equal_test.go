@@ -15,6 +15,7 @@ import (
 // codes of either width or in runs, whether every row holds a value, few
 // do, few do not, or about half.
 func TestFindEqualGivesTheRowsOfAColumnWithGaps(t *testing.T) {
+	t.Parallel()
 	const rows = 4000
 	presence := map[string]func(row int) bool{
 		"every row":       func(int) bool { return true },

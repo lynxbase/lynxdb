@@ -13,6 +13,7 @@ import (
 )
 
 func TestDetachedPartFindsItsBlocksWithoutItsFooterAndDirectories(t *testing.T) {
+	t.Parallel()
 	var buf bytes.Buffer
 	w := NewWriter(&buf, Options{Ordered: true, SortKey: []string{"svc"}})
 	batch := shred.NewBatch(shred.Options{})

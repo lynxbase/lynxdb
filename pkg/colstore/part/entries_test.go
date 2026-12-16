@@ -17,10 +17,15 @@ import (
 // checked and asked for ahead, and equal the values of its rows; it logs
 // the bytes per block that this reads against the whole chunk.
 func TestDictionaryEntriesAreReadWithoutTheCodes(t *testing.T) {
+	t.Parallel()
+	count := 1 << 17
+	if raceDetector {
+		count = 3 << 15
+	}
 	for _, users := range []int{1024, 4096, 8192} {
 		g := benchdata.New(1, users)
 		all := shred.NewBatch(shred.Options{TimeField: "time_us"})
-		if errs, _ := all.AddNDJSON(g.Append(nil, 1<<17), 0, shred.Intake{}, nil); len(errs) > 0 {
+		if errs, _ := all.AddNDJSON(g.Append(nil, count), 0, shred.Intake{}, nil); len(errs) > 0 {
 			t.Fatal(errs[0])
 		}
 		all.SortBy(blueskyKey)
@@ -107,6 +112,7 @@ func TestDictionaryEntriesAreReadWithoutTheCodes(t *testing.T) {
 // the codes of a dictionary column fails the decode of its rows and not the
 // read of its entries, and one changed in the dictionary fails both.
 func TestDamageToADictionaryOrItsCodesIsFound(t *testing.T) {
+	t.Parallel()
 	g := benchdata.New(1, 1024)
 	all := shred.NewBatch(shred.Options{TimeField: "time_us"})
 	all.AddNDJSON(g.Append(nil, 16384), 0, shred.Intake{}, nil)
@@ -161,6 +167,7 @@ func TestDamageToADictionaryOrItsCodesIsFound(t *testing.T) {
 // formats), including corruption detection and read-ahead behavior after
 // DecodeEntries.
 func TestDecodeCodesUnpagedDictionary(t *testing.T) {
+	t.Parallel()
 	// Dense codes8 (4 entries), dense codes16 (300 entries), sparse inline, and
 	// two columns sharing sparse presence (shared_a / shared_b).
 	docs := make([]string, 2048)

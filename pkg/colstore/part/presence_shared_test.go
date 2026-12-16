@@ -106,6 +106,7 @@ func referringBlocks(t testing.TB, p *Part, path string, kind vec.Kind) int {
 // read of them to give what the events hold: whole, for a few rows, the
 // presence alone and the rows of a value.
 func TestColumnsInTheSameRowsShareOnePresence(t *testing.T) {
+	t.Parallel()
 	docs := presenceDocs(0)
 	p := buildPart(t, docs, presenceBlockRows, Options{})
 	got, _ := readAll(t, p)
@@ -183,6 +184,7 @@ func TestColumnsInTheSameRowsShareOnePresence(t *testing.T) {
 // presence lies in a section ahead of the chunks to fail when a byte of that
 // section is damaged, and no read to give other rows.
 func TestDamagedSharedPresenceIsCaught(t *testing.T) {
+	t.Parallel()
 	docs := presenceDocs(0)
 	var good []byte
 	{
@@ -266,6 +268,7 @@ func presenceSources(t testing.TB, n, rows, blockRows int) []*Part {
 // columns share their presence, and one that encodes them again, to give
 // the rows a merge into another codec gives, with the presence shared.
 func TestMergesKeepSharedPresence(t *testing.T) {
+	t.Parallel()
 	const blockRows = 1024
 	srcs := presenceSources(t, 3, 3000, blockRows)
 	blocks := 0
@@ -296,6 +299,7 @@ func TestMergesKeepSharedPresence(t *testing.T) {
 // blocks and turns the strings of a column into codes of a part dictionary
 // to keep the presence that the column shares with another readable.
 func TestCopiesThatRecodeAColumnKeepSharedPresence(t *testing.T) {
+	t.Parallel()
 	opts := Options{Ordered: true, SortKey: sharedKey, Dictionary: true}
 	var srcs []*Part
 	var docs [][]string

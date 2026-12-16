@@ -62,6 +62,7 @@ func sharesPath(p *Part, path string) bool {
 // values leaves it alone in parts of fewer than twice as many, and tries it
 // again in a part of more.
 func TestAWriterTriesAColumnAgainInAPartOfTwiceItsValues(t *testing.T) {
+	t.Parallel()
 	opts := Options{Dictionary: true, Skips: new(ShareSkips)}
 	// One block holds the 8,000 values: its own dictionary is as small.
 	w := NewWriter(new(bytes.Buffer), opts)
@@ -87,6 +88,7 @@ func TestAWriterTriesAColumnAgainInAPartOfTwiceItsValues(t *testing.T) {
 // other store, even through the same writer, and no part of a writer that
 // keeps no memory from part to part.
 func TestTheColumnsSkippedInOneStoreAreTriedInAnother(t *testing.T) {
+	t.Parallel()
 	one, other := Options{Dictionary: true, Skips: new(ShareSkips)}, Options{Dictionary: true, Skips: new(ShareSkips)}
 	w := NewWriter(new(bytes.Buffer), one)
 	if p := sharePart(t, w, one, accountDocs(8000, 2000, 0, 0), 16384); sharesPath(p, "did") {
@@ -107,6 +109,7 @@ func TestTheColumnsSkippedInOneStoreAreTriedInAnother(t *testing.T) {
 // The writers of a store write its parts at once, each recording and asking
 // what the store skips under its lock.
 func TestTheWritersOfAStoreShareItsSkipsAtOnce(t *testing.T) {
+	t.Parallel()
 	opts := Options{Dictionary: true, Skips: new(ShareSkips)}
 	docs := accountDocs(8000, 2000, 0, 0)
 	var wg sync.WaitGroup

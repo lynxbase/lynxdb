@@ -16,6 +16,7 @@ import (
 // it as it is, and to store as they are random bytes and bytes that
 // entropy coding would shrink by less than an eighth.
 func TestFastLevelsCodeTextWithNothingToMatch(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(5, 6))
 	random := func(n int) []byte {
 		b := make([]byte, n)

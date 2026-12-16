@@ -16,6 +16,7 @@ func packStrings(vals []string) (payload []byte, stride int) {
 }
 
 func TestPackedRoundTripsIdentifierShapes(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(7))
 	random := func(n int, alphabet string) string {
 		b := make([]byte, n)
@@ -80,6 +81,7 @@ func TestPackedRoundTripsIdentifierShapes(t *testing.T) {
 }
 
 func TestPackedSpendsFewBitsWhereAPositionVariesLittle(t *testing.T) {
+	t.Parallel()
 	// Sortable base32 timestamps: the leading characters barely change and
 	// the trailing ones take every value.
 	const alphabet = "234567abcdefghijklmnopqrstuvwxyz"
@@ -110,6 +112,7 @@ func TestPackedSpendsFewBitsWhereAPositionVariesLittle(t *testing.T) {
 }
 
 func TestPackedLeavesOtherDataToTheGeneralCodec(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(9))
 	var s packScratch
 	text := func() string {
@@ -152,6 +155,7 @@ func TestPackedLeavesOtherDataToTheGeneralCodec(t *testing.T) {
 // runs of bytes, codes of one width in every byte, and bytes that differ in
 // width or lowest code or do not vary.
 func TestPackedStringsSpellFromAnyString(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(9))
 	random := func(n int, alphabet string) string {
 		b := make([]byte, n)

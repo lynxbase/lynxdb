@@ -135,6 +135,7 @@ func sharedBlocks(t *testing.T, p *Part, path string) (shared, own int) {
 }
 
 func TestWriterSharesAColumnThatRepeatsAcrossBlocks(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name        string
 		odd, absent int
@@ -182,6 +183,7 @@ func TestWriterSharesAColumnThatRepeatsAcrossBlocks(t *testing.T) {
 }
 
 func TestWriterWithoutTheOptionWritesNoDictionary(t *testing.T) {
+	t.Parallel()
 	docs := accountDocs(20000, 1500, 61, 5)
 	told := batchPart(t, docs, 2048, Options{}, true)
 	checkDocs(t, told, docs)
@@ -195,6 +197,7 @@ func TestWriterWithoutTheOptionWritesNoDictionary(t *testing.T) {
 }
 
 func TestSharedColumnIsNoLargerThanItsBlocksAlone(t *testing.T) {
+	t.Parallel()
 	docs := accountDocs(40000, 3000, 0, 0)
 	alone := buildPart(t, docs, 4096, Options{})
 	shared := plannedPart(t, docs, 4096, Options{})
@@ -204,6 +207,7 @@ func TestSharedColumnIsNoLargerThanItsBlocksAlone(t *testing.T) {
 }
 
 func TestSharedCodesAndRows(t *testing.T) {
+	t.Parallel()
 	docs := accountDocs(12000, 900, 41, 4)
 	p := plannedPart(t, docs, 2048, Options{})
 	id, _ := p.PathID("did")
@@ -280,6 +284,7 @@ func TestSharedCodesAndRows(t *testing.T) {
 }
 
 func TestSharedColumnKeepsItsTokens(t *testing.T) {
+	t.Parallel()
 	docs := accountDocs(9000, 700, 0, 0)
 	alone := buildPart(t, docs, 2048, Options{})
 	shared := plannedPart(t, docs, 2048, Options{})
@@ -307,6 +312,7 @@ func TestSharedColumnKeepsItsTokens(t *testing.T) {
 }
 
 func TestSharedColumnOfASortKeyIsLeftAlone(t *testing.T) {
+	t.Parallel()
 	docs := accountDocs(20000, 1500, 0, 0)
 	p := plannedPart(t, docs, 2048, Options{Ordered: true, SortKey: []string{"did"}})
 	if shared, _ := sharedBlocks(t, p, "did"); shared != 0 {
@@ -337,6 +343,7 @@ func tokenHash(word string) uint64 { return tokenfilter.AppendHashes(nil, []byte
 // dictionary, so that a word of the small column does not send a search to
 // the strings of the dictionary.
 func TestSharedColumnHasAFilterOfItsOwn(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(11))
 	docs := make([]string, 12000)
 	for i := range docs {

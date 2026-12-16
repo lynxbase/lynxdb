@@ -11,6 +11,7 @@ import (
 // A reader refuses a part of any other version, so the storage page has to
 // name the ones this build writes.
 func TestStoragePageNamesTheFormatVersions(t *testing.T) {
+	t.Parallel()
 	const page = "docs/site/docs/architecture/storage.md"
 	text, err := os.ReadFile(filepath.Join("..", "..", "..", page))
 	if err != nil {

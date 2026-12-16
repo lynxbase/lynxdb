@@ -51,6 +51,7 @@ func buildPackedFlatBlock(t *testing.T, sparse, withEmpty bool) (*Block, *Column
 }
 
 func TestPackedTextOfFlatAndMixedEmpty(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name      string
 		sparse    bool
@@ -97,6 +98,7 @@ func TestPackedTextOfFlatAndMixedEmpty(t *testing.T) {
 }
 
 func TestDecodePackedCodesAndPackedTextOfDict(t *testing.T) {
+	t.Parallel()
 	for _, sparse := range []bool{false, true} {
 		for _, withEmpty := range []bool{false, true} {
 			name := fmt.Sprintf("sparse=%v_empty=%v", sparse, withEmpty)
@@ -178,6 +180,7 @@ func TestDecodePackedCodesAndPackedTextOfDict(t *testing.T) {
 }
 
 func TestDecodeRowsPagedFlat(t *testing.T) {
+	t.Parallel()
 	for _, sparse := range []bool{false, true} {
 		t.Run(fmt.Sprintf("sparse=%v", sparse), func(t *testing.T) {
 			var lines, out bytes.Buffer

@@ -77,6 +77,7 @@ func packedStrings(sections map[string]*Amount) (bytes, raw int64) {
 // column to give the values it was given: decoded whole, for a few rows,
 // and searched for a value, the empty string included.
 func TestPackedIdentifiersKeepTheirEmptyValues(t *testing.T) {
+	t.Parallel()
 	const rows = 4096
 	cases := []struct {
 		name   string
@@ -260,6 +261,7 @@ func emptyIDSources(t testing.TB, n, rows, blockRows int) []*Part {
 // to give the rows that a merge without packing gives, with the strings
 // packed in every block and the empty values found where they are.
 func TestMergesKeepEmptyIdentifiersPacked(t *testing.T) {
+	t.Parallel()
 	const blockRows = 1024
 	srcs := emptyIDSources(t, 3, 3000, blockRows)
 	blocks := 0
@@ -324,6 +326,7 @@ func TestMergesKeepEmptyIdentifiersPacked(t *testing.T) {
 // clock, and to stay packed when it does not, as for random identifiers,
 // with every value read as it was given.
 func TestDictionaryEntriesTakeTheSmallerForm(t *testing.T) {
+	t.Parallel()
 	const rows = 4 * 4096
 	rng := rand.New(rand.NewPCG(11, 12))
 	ids := hexIDs(rng, 1000, 32)

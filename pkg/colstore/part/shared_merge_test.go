@@ -146,6 +146,7 @@ func checkDictionary(t *testing.T, p *Part, path string) *Dictionary {
 }
 
 func TestMergeMergesTheDictionariesOfItsParts(t *testing.T) {
+	t.Parallel()
 	opts := Options{Ordered: true, SortKey: sharedKey, Dictionary: true}
 	var srcs []*Part
 	var docs [][]string
@@ -177,6 +178,7 @@ func TestMergeMergesTheDictionariesOfItsParts(t *testing.T) {
 }
 
 func TestMergeSharesAColumnThatItsPartsDoNot(t *testing.T) {
+	t.Parallel()
 	opts := Options{Ordered: true, SortKey: sharedKey, Dictionary: true}
 	var srcs []*Part
 	var docs [][]string
@@ -202,6 +204,7 @@ func TestMergeSharesAColumnThatItsPartsDoNot(t *testing.T) {
 }
 
 func TestMergeOfPartsWithAndWithoutADictionary(t *testing.T) {
+	t.Parallel()
 	opts := Options{Ordered: true, SortKey: sharedKey, Dictionary: true}
 	a, b := keyedDocs(1, 12000, 400, 1200), keyedDocs(2, 12000, 400, 1200)
 	// A part of few rows has no dictionary, and one written without Share
@@ -220,6 +223,7 @@ func TestMergeOfPartsWithAndWithoutADictionary(t *testing.T) {
 }
 
 func TestRangeMergesLeaveCodesWithoutAString(t *testing.T) {
+	t.Parallel()
 	opts := Options{Ordered: true, SortKey: sharedKey, Dictionary: true}
 	var srcs []*Part
 	var docs [][]string
@@ -253,6 +257,7 @@ func TestRangeMergesLeaveCodesWithoutAString(t *testing.T) {
 }
 
 func TestMergeCopiesBlocksOfSharedColumns(t *testing.T) {
+	t.Parallel()
 	opts := Options{Ordered: true, SortKey: sharedKey, Dictionary: true}
 	// Parts whose keys follow one another: their blocks are copied. A
 	// block is not when the merge shares a column that the block does not,
@@ -295,6 +300,7 @@ func TestMergeCopiesBlocksOfSharedColumns(t *testing.T) {
 }
 
 func TestMergeIntoAWriterThatDoesNotPack(t *testing.T) {
+	t.Parallel()
 	opts := Options{Ordered: true, SortKey: sharedKey, Dictionary: true}
 	a, b := keyedDocs(1, 12000, 400, 1200), keyedDocs(2, 12000, 400, 1200)
 	srcs := []*Part{plannedPart(t, a, 2048, opts), plannedPart(t, b, 2048, opts)}
@@ -308,6 +314,7 @@ func TestMergeIntoAWriterThatDoesNotPack(t *testing.T) {
 }
 
 func TestMergeIntoAWriterWithoutDictionary(t *testing.T) {
+	t.Parallel()
 	opts := Options{Ordered: true, SortKey: sharedKey, Dictionary: true}
 	plain := opts
 	plain.Dictionary = false
@@ -340,6 +347,7 @@ func TestMergeIntoAWriterWithoutDictionary(t *testing.T) {
 }
 
 func TestPlanOutlivesItsMerge(t *testing.T) {
+	t.Parallel()
 	opts := Options{Ordered: true, SortKey: sharedKey, Dictionary: true}
 	var srcs, others []*Part
 	for i := range 3 {
@@ -375,6 +383,7 @@ func TestPlanOutlivesItsMerge(t *testing.T) {
 }
 
 func TestCopiedBlocksTakeCodesForTheStringsTheyStored(t *testing.T) {
+	t.Parallel()
 	opts := Options{Ordered: true, SortKey: sharedKey, Dictionary: true}
 	// Parts whose keys follow one another, each with too few second
 	// accounts to share them, and with a column of one value a block.
@@ -432,6 +441,7 @@ func TestCopiedBlocksTakeCodesForTheStringsTheyStored(t *testing.T) {
 }
 
 func TestMergeLeavesAColumnAloneThatWasNotWorthSharing(t *testing.T) {
+	t.Parallel()
 	opts := Options{Ordered: true, SortKey: sharedKey, Dictionary: true}
 	// A tenth of the accounts repeat: more than the merge takes for none,
 	// and fewer than a dictionary needs to pay.

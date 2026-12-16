@@ -30,6 +30,7 @@ func (s *heldSink) Write(p []byte) (int, error) {
 // its range, hold together the rows of the whole merge, and that a bound the
 // merge has passed is refused.
 func TestALoweredMergeLeavesTheRestOfItsRangeToAnother(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(5))
 	services := []string{"api", "billing", "cache", "db", "edge", "front", "gateway", "ingest"}
 	var srcs []*Part

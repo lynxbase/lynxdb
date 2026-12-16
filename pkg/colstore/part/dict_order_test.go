@@ -16,6 +16,7 @@ import (
 // are the beginning of one another, that differ only after many bytes or
 // in their length, and that hold zero and high bytes.
 func TestDictionaryEntriesAreInByteOrder(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(5, 6))
 	sets := map[string][]string{
 		"one prefix":              nil,

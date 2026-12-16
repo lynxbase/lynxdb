@@ -10,6 +10,7 @@ import (
 // TestMergeKeepsNumericTime checks that rows whose _time was sent as an
 // integer keep the time shredded from it through a merge.
 func TestMergeKeepsNumericTime(t *testing.T) {
+	t.Parallel()
 	opts := shred.Options{TimeFields: []string{"_time"}}
 	build := func(doc string) *Part {
 		var buf bytes.Buffer

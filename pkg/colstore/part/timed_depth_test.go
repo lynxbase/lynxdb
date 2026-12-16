@@ -13,6 +13,7 @@ import (
 
 // Each column is made a little before the one ahead of it, so that it follows it.
 func TestTimedColumnsFollowNoDeeperThanTheyAreRead(t *testing.T) {
+	t.Parallel()
 	const cols = 24
 	r := rand.New(rand.NewSource(3))
 	batch := shred.NewBatch(shred.Options{})

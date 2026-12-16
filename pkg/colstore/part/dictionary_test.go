@@ -30,6 +30,7 @@ func decodeAll(p *Part, path string) error {
 }
 
 func TestDamageToADictionaryIsFound(t *testing.T) {
+	t.Parallel()
 	docs := accountDocs(20000, 1500, 97, 4)
 	whole := plannedPart(t, docs, 2048, Options{})
 	id, _ := whole.PathID("did")
@@ -76,6 +77,7 @@ func TestDamageToADictionaryIsFound(t *testing.T) {
 }
 
 func TestDictionaryOfStringsThatDoNotPack(t *testing.T) {
+	t.Parallel()
 	// Strings of one length whose bytes come from more symbols than a
 	// packed section takes stay in the forms of single blocks.
 	r := rand.New(rand.NewSource(5))
@@ -99,6 +101,7 @@ func TestDictionaryOfStringsThatDoNotPack(t *testing.T) {
 }
 
 func TestDamageToADictionaryWithGapsIsFound(t *testing.T) {
+	t.Parallel()
 	opts := Options{Ordered: true, SortKey: sharedKey, Dictionary: true}
 	var srcs []*Part
 	for i := range 3 {
@@ -152,6 +155,7 @@ func pagesRead(d *Dictionary) int {
 }
 
 func TestALookupReadsFewPagesOfADictionary(t *testing.T) {
+	t.Parallel()
 	docs := accountDocs(60000, 40000, 0, 0)
 	p := plannedPart(t, docs, 8192, Options{})
 	id, _ := p.PathID("did")
