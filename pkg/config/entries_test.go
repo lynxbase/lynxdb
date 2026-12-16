@@ -37,6 +37,9 @@ func TestEntriesWithFile(t *testing.T) {
 
 	found := false
 	for _, e := range entries {
+		if e.Key == "query.timeout" && e.Source != "default" {
+			t.Errorf("omitted query.timeout source: %s", e.Source)
+		}
 		if e.Key == "listen" {
 			found = true
 			if e.Source != "config file" {

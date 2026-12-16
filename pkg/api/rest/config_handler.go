@@ -128,11 +128,11 @@ func (s *Server) ReloadConfig(updated *config.Config) ([]string, error) {
 	s.queryCfg = applied.Query
 	s.ingestCfg = applied.Ingest
 	s.shutdownTimeout = defaultShutdownTimeout(applied.HTTP.ShutdownTimeout)
-	s.cfgMu.Unlock()
-
 	if s.db != nil {
 		s.db.SetMaxMemory(int64(applied.Query.MaxMemory))
+		s.db.SetQueryTimeout(applied.Query.Timeout.Duration())
 	}
+	s.cfgMu.Unlock()
 
 	if s.levelVar != nil && old.LogLevel != applied.LogLevel {
 		s.levelVar.Set(parseLogLevel(applied.LogLevel))

@@ -28,6 +28,7 @@ const (
 	ErrCodeUnsupportedFunction ErrorCode = "UNSUPPORTED_FUNCTION"
 	ErrCodeUnsupportedFeature  ErrorCode = "UNSUPPORTED_FEATURE"
 	ErrCodePlanningError       ErrorCode = "PLANNING_ERROR"
+	ErrCodeQueryTimeout        ErrorCode = "QUERY_TIMEOUT"
 	ErrCodeQueryMemoryLimit    ErrorCode = "QUERY_MEMORY_LIMIT"
 	ErrCodeExecutionError      ErrorCode = "EXECUTION_ERROR"
 )
@@ -79,6 +80,11 @@ func IsInvalidQuery(err error) bool {
 		}
 	}
 	return false
+}
+
+// IsQueryTimeout reports whether execution exceeded the server or request limit.
+func IsQueryTimeout(err error) bool {
+	return hasCode(err, ErrCodeQueryTimeout)
 }
 
 // IsValidationError reports whether the error is a VALIDATION_ERROR API error.

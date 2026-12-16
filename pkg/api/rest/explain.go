@@ -63,8 +63,14 @@ func (s *Server) handleQueryExplain(w http.ResponseWriter, r *http.Request) {
 		"parsed":   s.explainParsed(c, opts, compileTook),
 	}
 	if r.URL.Query().Get("analyze") == "true" {
+		var timeout queryTimeout
+		if err := timeout.fromURL(r.URL.Query()); err != nil {
+			respondError(w, ErrCodeValidationError, http.StatusBadRequest, err.Error())
+			return
+		}
+		opts.Timeout = time.Duration(timeout)
 		runStart := time.Now()
-		res, err := s.db.Query(r.Context(), c, opts)
+		res, err := s.runQuery(r.Context(), c, opts)
 		if err != nil {
 			respondQueryFailure(w, err, requestPolicy(r).Active())
 			return

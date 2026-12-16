@@ -142,7 +142,7 @@ lynxdb indexes                # one row per index: events, bytes, parts, first a
 | Metric | Labels | Description |
 |--------|--------|-------------|
 | `lynxdb_query_duration_seconds` | `result_type` (`events`, `aggregate`) | Query duration (histogram) |
-| `lynxdb_query_errors_total` | `type` | Failed queries by error code, such as `EXECUTION_ERROR` |
+| `lynxdb_query_errors_total` | `type` | Failed queries by error code, including `QUERY_TIMEOUT` |
 
 ### What to Watch
 
@@ -150,6 +150,7 @@ lynxdb indexes                # one row per index: events, bytes, parts, first a
 - `lynxdb_ingest_errors_total` and `lynxdb_ingest_dropped_records_total`: any sustained increase.
 - `lynxdb_ingest_listener_up` at `0` for a listener you configured.
 - The p99 of `lynxdb_query_duration_seconds`.
+- `rate(lynxdb_query_errors_total{type="QUERY_TIMEOUT"}[5m])` counts execution timeouts per second, including background jobs, streams, analyzed plans and internal queries. Disconnects and job promotions do not count as timeouts.
 - `lynxdb_query_errors_total` by `type`: queries that compiled but failed while they ran.
 - `status=429` in the [request log](#request-log): queries refused because `query.max_concurrent` queries were running.
 

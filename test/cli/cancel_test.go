@@ -139,3 +139,63 @@ func TestInterruptIdleQueryInput(t *testing.T) {
 		t.Fatalf("signal while waiting for input: %v", err)
 	}
 }
+
+func TestServerQueryTimeout(t *testing.T) {
+	const message = "the query ran for 10.1s, exceeding the 10s limit of query.timeout; job qry_test was canceled"
+	for _, tc := range []struct {
+		name          string
+		poll, analyze bool
+		timeout       string
+	}{
+		{"inline", false, false, ""},
+		{"explicit", false, false, "30s"},
+		{"promoted", true, false, ""},
+		{"analyze", false, true, ""},
+		{"analyze promoted", true, true, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/api/v1/query/explain":
+					fmt.Fprint(w, `{"data":{"is_valid":true,"parsed":{}}}`)
+				case "/api/v1/query":
+					var req map[string]any
+					if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+						t.Error(err)
+					}
+					got, ok := req["timeout"]
+					if ok != (tc.timeout != "") || ok && got != tc.timeout {
+						t.Errorf("timeout in %v", req)
+					}
+					if tc.poll {
+						w.WriteHeader(202)
+						fmt.Fprint(w, `{"data":{"type":"job","job_id":"qry_test","status":"running"}}`)
+						return
+					}
+					w.WriteHeader(422)
+					fmt.Fprintf(w, `{"error":{"code":"QUERY_TIMEOUT","message":%q}}`, message)
+				case "/api/v1/query/jobs/qry_test":
+					if r.Method != "GET" {
+						t.Errorf("unexpected %s", r.Method)
+					}
+					fmt.Fprintf(w, `{"data":{"job_id":"qry_test","status":"error","error":{"code":"QUERY_TIMEOUT","message":%q}}}`, message)
+				default:
+					t.Errorf("unexpected %s", r.URL)
+				}
+			}))
+			defer srv.Close()
+			args := []string{"--server", srv.URL, "query", "source=main | stats count()"}
+			if tc.analyze {
+				args[2] = "explain"
+				args = append(args, "--analyze")
+			}
+			if tc.timeout != "" {
+				args = append(args, "--timeout", tc.timeout)
+			}
+			r := runLynxDB(t, args...)
+			if r.ExitCode != 5 || !strings.Contains(r.Stderr, "QUERY_TIMEOUT") || !strings.Contains(r.Stderr, message) {
+				t.Fatalf("%+v", r)
+			}
+		})
+	}
+}

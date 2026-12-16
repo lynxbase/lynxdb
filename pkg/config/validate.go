@@ -99,6 +99,9 @@ func (s *StorageConfig) validate() error {
 }
 
 func (q *QueryConfig) validate() error {
+	if q.Timeout < 0 {
+		return validationErr("query", "timeout", q.Timeout.String(), "must not be negative (0 = unlimited)")
+	}
 	if q.SyncTimeout < time.Second {
 		return validationErr("query", "sync_timeout", q.SyncTimeout.String(), "must be at least 1s")
 	}

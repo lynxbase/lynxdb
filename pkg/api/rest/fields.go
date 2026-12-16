@@ -35,7 +35,7 @@ func (s *Server) runInternalQuery(r *http.Request, src string, from, to time.Tim
 	opts, _ := queryTimeRange("", "")
 	opts.From, opts.To = from, to
 
-	return s.db.Query(r.Context(), c, opts)
+	return s.runQuery(r.Context(), c, opts)
 }
 
 // handleListFields lists the fields of the indexes, each with the indexes

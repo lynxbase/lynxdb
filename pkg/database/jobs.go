@@ -35,6 +35,7 @@ type Job struct {
 	ID       string
 	Query    string
 	Started  time.Time
+	limit    executionLimit
 
 	cancel context.CancelFunc
 	done   chan struct{}
@@ -67,6 +68,9 @@ type JobStatus struct {
 	Err         error
 }
 
+// Timeout returns the execution limit fixed at admission, or zero if unlimited.
+func (j *Job) Timeout() time.Duration { return j.limit.duration }
+
 // Done is closed when the job has finished.
 func (j *Job) Done() <-chan struct{} { return j.done }
 
@@ -79,6 +83,9 @@ func (j *Job) Status() JobStatus {
 		st.Elapsed = time.Since(j.Started)
 	} else {
 		st.Elapsed = j.finished.Sub(j.Started)
+	}
+	if st.State == JobRunning && j.limit.expired(st.Elapsed) {
+		st.State = JobCanceling
 	}
 	st.Rows, st.RowsPartial = j.rows, j.rowsPartial
 	if j.result != nil {
@@ -102,7 +109,7 @@ func (j *Job) Result() (*columnar.Result, error) {
 func (j *Job) Detach() bool {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	if j.pageAccepted || j.state != JobRunning {
+	if j.pageAccepted || j.state != JobRunning || j.limit.expired(time.Since(j.Started)) {
 		return false
 	}
 	j.detached = true
@@ -120,7 +127,7 @@ func (j *Job) acceptPage() bool {
 func (j *Job) Cancel() {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	if j.state == JobRunning {
+	if j.state == JobRunning && !j.limit.expired(time.Since(j.Started)) {
 		j.state = JobCanceling
 		j.cancel()
 	}
@@ -147,11 +154,11 @@ func (j *Job) finish(ctx context.Context, release func(), res *columnar.Result, 
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	// Serialize the last cancellation check with Cancel and terminal publication.
-	err = queryError(ctx, j.budget, err)
+	j.finished = time.Now()
+	err = j.limit.queryError(ctx, j.budget, err, j.finished.Sub(j.Started), j.ID)
 	if err != nil {
 		j.budget.Release(resBytes)
 	}
-	j.finished = time.Now()
 	j.err = err
 	if err == nil && res != nil {
 		if j.answered {
@@ -181,9 +188,11 @@ func (db *DB) Submit(c *query.Compiled, src string, opts QueryOptions) (*Job, er
 	if err != nil {
 		return nil, err
 	}
-	ctx, cancel, budget := db.queryContext(context.Background(), opts)
-	j := &Job{Plan: c.Plan, PolicyID: c.PolicyID, KeyID: opts.KeyID, ID: newJobID(), Query: src, Started: time.Now(), cancel: cancel,
-		done: make(chan struct{}), state: JobRunning, budget: budget}
+	start := time.Now()
+	limit := db.executionLimit(opts.Timeout)
+	ctx, cancel, budget := db.queryContext(context.Background(), opts, start, limit)
+	j := &Job{Plan: c.Plan, PolicyID: c.PolicyID, KeyID: opts.KeyID, ID: newJobID(), Query: src, Started: start, cancel: cancel,
+		done: make(chan struct{}), state: JobRunning, budget: budget, limit: limit}
 	db.jobs.add(j)
 	if opts.PageBound > 0 {
 		opts.acceptPage = j.acceptPage

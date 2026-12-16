@@ -43,7 +43,16 @@ func (c *Client) QueryAsync(ctx context.Context, q, from, to string) (*JobHandle
 
 // QueryGet executes a query via GET with query parameters.
 func (c *Client) QueryGet(ctx context.Context, q, from, to string, limit int) (*QueryResult, error) {
+	return c.QueryGetWithTimeout(ctx, q, from, to, limit, "")
+}
+
+// QueryGetWithTimeout requests a shorter execution limit such as "5s".
+// An empty timeout uses the server setting.
+func (c *Client) QueryGetWithTimeout(ctx context.Context, q, from, to string, limit int, timeout string) (*QueryResult, error) {
 	path := fmt.Sprintf("/query?q=%s", urlEncode(q))
+	if timeout != "" {
+		path += "&timeout=" + urlEncode(timeout)
+	}
 	if from != "" {
 		path += "&from=" + urlEncode(from)
 	}

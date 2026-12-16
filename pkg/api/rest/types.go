@@ -1,6 +1,41 @@
 package rest
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"errors"
+	"net/url"
+	"time"
+)
+
+// queryTimeout distinguishes an omitted limit from an explicit zero.
+type queryTimeout time.Duration
+
+func (t *queryTimeout) UnmarshalJSON(raw []byte) error {
+	var value string
+	if err := json.Unmarshal(raw, &value); err != nil {
+		return err
+	}
+	return t.parse(value)
+}
+
+func (t *queryTimeout) parse(value string) error {
+	d, err := time.ParseDuration(value)
+	if err != nil || d <= 0 {
+		return errors.New("timeout must be a positive duration such as 500ms or 10s")
+	}
+	*t = queryTimeout(d)
+	return nil
+}
+
+func (t *queryTimeout) fromURL(params url.Values) error {
+	if !params.Has("timeout") {
+		return nil
+	}
+	if len(params["timeout"]) != 1 {
+		return errors.New("duplicate timeout parameter")
+	}
+	return t.parse(params.Get("timeout"))
+}
 
 // QueryRequest is the request body for POST /api/v1/query.
 type QueryRequest struct {
@@ -15,7 +50,8 @@ type QueryRequest struct {
 	Limit      int             `json:"limit"`
 	Offset     int             `json:"offset"`
 	Format     string          `json:"format"` // json (default)
-	Wait       *float64        `json:"wait"`   // nil=sync, 0=async, N=hybrid
+	Timeout    queryTimeout    `json:"timeout,omitempty"`
+	Wait       *float64        `json:"wait"` // nil=sync, 0=async, N=hybrid
 }
 
 func (r *QueryRequest) effectiveQuery() string {

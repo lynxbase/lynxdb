@@ -213,6 +213,16 @@ var envBindings = []envBinding{
 		func(c *Config) string { return strconv.FormatBool(c.Storage.WordIndexOn()) }},
 
 	// Query
+	{LYNXDB_QUERY_TIMEOUT, "query.timeout",
+		func(c *Config, v string) error {
+			d, err := ParseDuration(v)
+			if err != nil {
+				return err
+			}
+			c.Query.Timeout = d
+			return nil
+		},
+		func(c *Config) string { return c.Query.Timeout.String() }},
 	{LYNXDB_QUERY_SYNC_TIMEOUT, "query.sync_timeout",
 		func(c *Config, v string) error {
 			d, err := time.ParseDuration(v)

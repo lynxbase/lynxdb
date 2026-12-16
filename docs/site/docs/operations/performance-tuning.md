@@ -96,6 +96,7 @@ The columnar executor shares the CPU cores among the queries that run, so a high
 
 | Setting | Default | Effect |
 |---------|---------|--------|
+| `query.timeout` | `5m` | Stop work after this long, including background jobs. Set a shorter request `timeout` for interactive queries. |
 | `query.sync_timeout` | `30s` | How long `POST /api/v1/query` waits before it answers with a job handle instead of the result |
 | `query.default_result_limit` | `1000` | Rows returned when the request sets no `limit` |
 | `query.max_result_limit` | `50000` | The largest `limit` a request may set |

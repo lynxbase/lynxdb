@@ -130,7 +130,7 @@ Returns the running configuration. Needs `admin` scope when authentication is on
 curl -s localhost:3100/api/v1/config
 ```
 
-The top-level keys of `data` are `listen`, `data_dir`, `retention`, `log_level`, `storage`, `query`, `ingest`, `http`, `syslog`, `tls`, `auth` and `profiles`. Durations in `query` (`sync_timeout`, `job_ttl`) and `http` are integer nanoseconds; the others are text such as `30d` or `5m0s`. See [Configuration](../configuration/overview.md) for each section.
+The top-level keys of `data` are `listen`, `data_dir`, `retention`, `log_level`, `storage`, `query`, `ingest`, `http`, `syslog`, `tls`, `auth` and `profiles`. `query.timeout` is a duration string such as `5m0s`. The server reports `query.sync_timeout`, `query.job_ttl` and HTTP durations in integer nanoseconds. See [Configuration](../configuration/overview.md) for each section.
 
 ## PATCH /api/v1/config
 
@@ -141,12 +141,12 @@ Accepted top-level keys: `listen`, `data_dir`, `retention`, `log_level`, `storag
 ```bash
 curl -s -X PATCH localhost:3100/api/v1/config \
   -H 'Content-Type: application/json' \
-  -d '{"log_level": "debug", "query": {"default_result_limit": 500}}'
+  -d '{"log_level": "debug", "query": {"timeout": "2m"}}'
 ```
 
-The response holds the resulting configuration in `data.config`.
+The response holds the resulting configuration in `data.config`. New queries use the updated `query.timeout`. Running jobs retain their deadline. Use `"0s"` to disable the server limit.
 
-A patch may change only the settings that take effect at once: `log_level`, `query.sync_timeout`, `query.default_result_limit`, `query.max_result_limit`, `query.max_query_length`, `ingest.max_batch_size`, `ingest.max_line_bytes`, `ingest.es_compat.enabled`, `ingest.splunk_hec.enabled`, `http.shutdown_timeout`, and the syslog `index`, `sourcetype`, `default_timezone`, `default_hostname`, `batch_size` and `batch_timeout`. A patch that changes any other setting answers `400 VALIDATION_ERROR` naming it and changes nothing, so `GET /api/v1/config` reports only settings in effect:
+A patch may change only the settings that take effect at once: `log_level`, `query.timeout`, `query.sync_timeout`, `query.max_memory`, `query.default_result_limit`, `query.max_result_limit`, `query.max_query_length`, `ingest.max_batch_size`, `ingest.max_line_bytes`, `ingest.es_compat.enabled`, `ingest.splunk_hec.enabled`, `http.shutdown_timeout`, and the syslog `index`, `sourcetype`, `default_timezone`, `default_hostname`, `batch_size` and `batch_timeout`. A patch that changes any other setting answers `400 VALIDATION_ERROR` naming it and changes nothing, so `GET /api/v1/config` reports only settings in effect:
 
 ```json
 {"error": {"code": "VALIDATION_ERROR", "message": "these settings take effect only at startup: listen, retention", "suggestion": "Change them in the config file and restart the server"}}

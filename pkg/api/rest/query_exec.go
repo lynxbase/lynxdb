@@ -50,6 +50,7 @@ func compileQuery(w http.ResponseWriter, r *http.Request, src string, req QueryR
 		return nil, false
 	}
 
+	opts.Timeout = time.Duration(req.Timeout)
 	if key := auth.KeyInfoFromContext(r.Context()); key != nil {
 		opts.KeyID = key.ID
 	}
@@ -77,15 +78,27 @@ func (s *Server) submit(cq *compiledQuery) (*database.Job, error) {
 	go func() {
 		<-job.Done()
 		st := job.Status()
-		errType := ""
-		if st.Err != nil && !errors.Is(st.Err, context.Canceled) {
-			code, _ := queryErrorCode(st.Err)
-			errType = string(code)
-		}
-		s.promMetrics.RecordQuery(string(rt), st.Elapsed, errType)
+		s.recordQuery(string(rt), st.Elapsed, st.Err)
 	}()
 
 	return job, nil
+}
+
+func (s *Server) runQuery(ctx context.Context, c *query.Compiled, opts database.QueryOptions) (*columnar.Result, error) {
+	start := time.Now()
+	res, err := s.db.Query(ctx, c, opts)
+	s.recordQuery(string(DetectResultType(c.Plan)), time.Since(start), err)
+	return res, err
+}
+
+func (s *Server) recordQuery(rt string, elapsed time.Duration, err error) {
+	var code ErrorCode
+	var timeout *database.TimeoutError
+	// A caller going away is not an execution failure.
+	if err != nil && !errors.Is(err, context.Canceled) && (!errors.Is(err, context.DeadlineExceeded) || errors.As(err, &timeout)) {
+		code, _ = queryErrorCode(err)
+	}
+	s.promMetrics.RecordQuery(rt, elapsed, string(code))
 }
 
 // pplErrorCodes maps PPL compile error kinds to API error codes.

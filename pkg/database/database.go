@@ -70,6 +70,8 @@ type Config struct {
 	MaxConcurrent int
 	// MaxMemory caps the memory a single query may hold; zero means no limit.
 	MaxMemory int64
+	// QueryTimeout limits execution after admission. Zero means unlimited.
+	QueryTimeout time.Duration
 	// JobTTL is how long a finished job stays; zero means five minutes.
 	JobTTL time.Duration
 	Logger *slog.Logger
@@ -85,10 +87,11 @@ type DB struct {
 	core *columnar.DB
 	log  *slog.Logger
 
-	slots     chan struct{}
-	active    atomic.Int64
-	jobs      jobs
-	maxMemory atomic.Int64
+	slots        chan struct{}
+	active       atomic.Int64
+	jobs         jobs
+	maxMemory    atomic.Int64
+	queryTimeout atomic.Int64
 	// expired counts the events refused for being older than the
 	// retention, and told how many of them the log has reported.
 	expired atomic.Int64
@@ -132,6 +135,7 @@ func Open(cfg Config) (*DB, error) {
 	}
 	db := &DB{cfg: cfg, core: core, log: cfg.Logger, stop: make(chan struct{})}
 	db.maxMemory.Store(cfg.MaxMemory)
+	db.SetQueryTimeout(cfg.QueryTimeout)
 	db.jobs.byID = map[string]*Job{}
 	if cfg.MaxConcurrent > 0 {
 		db.slots = make(chan struct{}, cfg.MaxConcurrent)
@@ -265,6 +269,9 @@ type QueryOptions struct {
 	// query: > 0 sets the limit in bytes, < 0 disables it, 0 uses the
 	// database default.
 	MaxMemory int64
+	// Timeout caps the database execution limit. Zero inherits it and a
+	// negative value exempts an internal caller from the limit.
+	Timeout time.Duration
 }
 
 // SetMaxMemory updates the per-query memory limit used for subsequent queries;
@@ -297,26 +304,36 @@ func (db *DB) Query(ctx context.Context, c *query.Compiled, opts QueryOptions) (
 
 // QueryInto runs a query and calls consume on success. Its slot and result
 // reservation stay held until consume returns, including during stream writes.
+// The execution deadline ends before consume starts.
 func (db *DB) QueryInto(ctx context.Context, c *query.Compiled, opts QueryOptions, consume func(*columnar.Result)) error {
 	release, err := db.acquire()
 	if err != nil {
 		return err
 	}
 	defer release()
-	ctx, cancel, budget := db.queryContext(ctx, opts)
-	defer cancel()
+	start := time.Now()
+	limit := db.executionLimit(opts.Timeout)
+	ctx, cancel, budget := db.queryContext(ctx, opts, start, limit)
 	res, held, err := db.query(ctx, c, opts, budget)
+	defer budget.Release(held)
+	err = limit.queryError(ctx, budget, err, time.Since(start), "")
+	cancel()
 	if err != nil {
 		return err
 	}
-	defer budget.Release(held)
 	consume(res)
 	return nil
 }
 
 // Jobs have an independent lifetime, while direct queries inherit their caller's deadline.
-func (db *DB) queryContext(parent context.Context, opts QueryOptions) (context.Context, context.CancelFunc, *mem.Budget) {
-	ctx, cancel := context.WithCancel(parent)
+func (db *DB) queryContext(parent context.Context, opts QueryOptions, start time.Time, limit executionLimit) (context.Context, context.CancelFunc, *mem.Budget) {
+	var ctx context.Context
+	var cancel context.CancelFunc
+	if limit.duration > 0 {
+		ctx, cancel = context.WithDeadlineCause(parent, start.Add(limit.duration), errExecutionTimeout)
+	} else {
+		ctx, cancel = context.WithCancel(parent)
+	}
 	budget := mem.BudgetFrom(ctx)
 	if limit := db.queryMemoryLimit(opts); budget == nil && limit > 0 {
 		budget = mem.NewBudget(limit, cancel)
@@ -325,8 +342,14 @@ func (db *DB) queryContext(parent context.Context, opts QueryOptions) (context.C
 	return ctx, cancel, budget
 }
 
-func queryError(ctx context.Context, budget *mem.Budget, err error) error {
-	if cause := context.Cause(ctx); cause != nil {
+func (l executionLimit) queryError(ctx context.Context, budget *mem.Budget, err error, elapsed time.Duration, jobID string) error {
+	// A worker can finish after the deadline but before the timer runs.
+	// A cause already recorded by the caller or memory budget wins that race.
+	cause := context.Cause(ctx)
+	if cause == errExecutionTimeout || (cause == nil && l.expired(elapsed)) {
+		return &TimeoutError{Limit: l.duration, Source: l.source, Elapsed: elapsed, JobID: jobID}
+	}
+	if cause != nil {
 		err = cause
 	}
 	return budget.Check(err)
@@ -364,7 +387,7 @@ func (db *DB) query(ctx context.Context, c *query.Compiled, opts QueryOptions, b
 	}
 
 	res, err := db.core.QueryPage(ctx, plan, columnar.Options{DefaultSource: DefaultSource, Now: opts.Now}, opts.PageBound, opts.acceptPage)
-	if err = queryError(ctx, budget, err); err != nil {
+	if err != nil {
 		return nil, 0, err
 	}
 	var held int64

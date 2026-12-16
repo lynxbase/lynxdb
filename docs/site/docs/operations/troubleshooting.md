@@ -141,14 +141,9 @@ Events whose own time is older than `retention` (default `7d`) are removed by th
 
 **Symptoms:** Exit code 5 (timeout).
 
-The server does not stop a query on its own. A query that runs longer than `query.sync_timeout` (default `30s`) becomes a job, and the CLI polls it until `--timeout` (default `6m`) expires.
+Check the message. `QUERY_TIMEOUT` means execution reached the server's `query.timeout` (default `5m`) or a shorter request limit. The message names the limit and the elapsed time unless the query was restricted. A job handle after `query.sync_timeout` (default `30s`) means execution continues.
 
-```bash
-# Raise the client-side timeout
-lynxdb query 'source=main | stats count() by host' --timeout 15m
-```
-
-**Fixes:**
+If the CLI timed out first, increase `--timeout` (default `6m` for remote queries). This cannot raise the server limit. For a server timeout, check [Query Settings](../configuration/query.md) and reduce the work.
 
 - Bound the time range: `--since 1h` or `earliest=-1h` in the search
 - End event searches with `head`: `... | head 100`
@@ -165,6 +160,7 @@ lynxdb query 'source=main | stats count() by host' --timeout 15m
 - `q` or `query`
 - `from` or `earliest`
 - `to` or `latest`
+- `timeout` and `restrict`
 
 A request that also sends `limit`, `offset`, `wait`, or `format` is rejected.
 
@@ -176,7 +172,7 @@ curl -X POST localhost:3100/api/v1/query/stream \
 ```
 
 ```json
-{"error":{"code":"VALIDATION_ERROR","message":"unsupported fields for /query/stream: limit","suggestion":"Use only q/query, from/to and earliest/latest with /query/stream."}}
+{"error":{"code":"VALIDATION_ERROR","message":"unsupported fields for /query/stream: limit","suggestion":"Use only q/query, from/to, earliest/latest, timeout and restrict with /query/stream."}}
 ```
 
 ```bash

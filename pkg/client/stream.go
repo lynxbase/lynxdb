@@ -17,6 +17,7 @@ type streamQueryRequest struct {
 	Restrict *Restriction `json:"restrict,omitempty"`
 	Q        string       `json:"q,omitempty"`
 	From     string       `json:"from,omitempty"`
+	Timeout  string       `json:"timeout,omitempty"`
 	To       string       `json:"to,omitempty"`
 }
 
@@ -28,6 +29,7 @@ func (c *Client) QueryStream(ctx context.Context, req QueryRequest, fn func(json
 		Q:        req.Q,
 		From:     req.From,
 		To:       req.To,
+		Timeout:  req.Timeout,
 	})
 	if err != nil {
 		return nil, err

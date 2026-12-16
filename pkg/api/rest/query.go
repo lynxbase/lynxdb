@@ -59,7 +59,7 @@ func validateQueryFormat(format string) error {
 	return errors.New(apicontracts.UnsupportedQueryFormatMessage(format))
 }
 
-// handleQueryGet is the GET variant for simple queries (query params: q, from, to, limit, format).
+// handleQueryGet is the GET variant for simple queries (query params: q, from, to, limit, format, timeout).
 func (s *Server) handleQueryGet(w http.ResponseWriter, r *http.Request) {
 	if !s.requireScope(w, r, auth.ScopeQuery) {
 		return
@@ -92,6 +92,10 @@ func (s *Server) handleQueryGet(w http.ResponseWriter, r *http.Request) {
 		From:   r.URL.Query().Get("from"),
 		To:     r.URL.Query().Get("to"),
 		Format: format,
+	}
+	if err := req.Timeout.fromURL(r.URL.Query()); err != nil {
+		respondError(w, ErrCodeValidationError, http.StatusBadRequest, err.Error())
+		return
 	}
 	for name, dst := range map[string]*int{"offset": &req.Offset, "limit": &req.Limit} {
 		if value := r.URL.Query().Get(name); value != "" {
@@ -179,32 +183,27 @@ func (s *Server) executeQuery(w http.ResponseWriter, r *http.Request, req QueryR
 		return
 	}
 
-	timer := time.NewTimer(wait)
-	defer timer.Stop()
+	// If the deadline comes first (including a tie), wait through cleanup
+	// so the caller receives the execution error even when the timer runs late.
+	if timeout := job.Timeout(); timeout == 0 || wait < timeout {
+		timer := time.NewTimer(wait)
+		defer timer.Stop()
+		select {
+		case <-job.Done():
+		case <-r.Context().Done():
+		case <-timer.C:
+			if r.Context().Err() == nil && job.Detach() {
+				writeJobHandle(w, job)
+				return
+			}
+		}
+	}
 	select {
 	case <-job.Done():
 	case <-r.Context().Done():
 		job.Cancel()
 		s.db.Answered(job)
 		return
-	case <-timer.C:
-		if r.Context().Err() != nil {
-			job.Cancel()
-			s.db.Answered(job)
-			return
-		}
-		// A job that ended as the timer fired is answered in full.
-		if job.Detach() {
-			writeJobHandle(w, job)
-			return
-		}
-		select {
-		case <-job.Done():
-		case <-r.Context().Done():
-			job.Cancel()
-			s.db.Answered(job)
-			return
-		}
 	}
 	res, err := job.Result()
 	// The request takes the whole answer, so nothing reads the job later.

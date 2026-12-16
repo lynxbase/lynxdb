@@ -92,8 +92,9 @@ paths:
         then the built-in fields, then the others alphabetically.
 
         Compile errors answer `400` (`SYNTAX_ERROR`, `SEMANTIC_ERROR`, `TYPE_ERROR`, `PLANNING_ERROR`) or
-        `422` (`UNSUPPORTED_COMMAND`, `UNSUPPORTED_FUNCTION`, `UNSUPPORTED_FEATURE`). Failures while running answer
-        `500 EXECUTION_ERROR`.
+        `422` (`UNSUPPORTED_COMMAND`, `UNSUPPORTED_FUNCTION`, `UNSUPPORTED_FEATURE`). A timeout while waiting (including a tie with
+        `wait`) returns `422 QUERY_TIMEOUT` after worker cleanup. A job keeps its execution deadline
+        after `202`. Other execution failures can return `500 EXECUTION_ERROR`.
       requestBody:
         required: true
         content:
@@ -187,7 +188,7 @@ paths:
         '403':
           $ref: '#/components/responses/Forbidden'
         '422':
-          $ref: '#/components/responses/UnsupportedQuery'
+          $ref: '#/components/responses/UnprocessableQuery'
         '429':
           $ref: '#/components/responses/TooManyRequests'
         '500':
@@ -206,6 +207,7 @@ paths:
           example: 'source=main status>=500 | stats count() as errors by host'
         - $ref: '#/components/parameters/From'
         - $ref: '#/components/parameters/To'
+        - $ref: '#/components/parameters/QueryTimeout'
         - name: limit
           in: query
           schema:
@@ -242,7 +244,7 @@ paths:
         '400':
           $ref: '#/components/responses/QueryError'
         '422':
-          $ref: '#/components/responses/UnsupportedQuery'
+          $ref: '#/components/responses/UnprocessableQuery'
         '429':
           $ref: '#/components/responses/TooManyRequests'
         '500':
@@ -260,7 +262,10 @@ paths:
         `{"__meta": {"total", "took_ms"}}`. A query that fails, at compile time or while running,
         answers with the normal error envelope and status. Needs `query` scope.
 
-        Accepts `q`/`query`, `from`/`earliest`, `to`/`latest` and `restrict`.
+        The execution timer ends before the first write. Timeouts return JSON with `422 QUERY_TIMEOUT`.
+        A slow reader holds the slot and result memory until the stream ends.
+
+        Accepts `q`/`query`, `from`/`earliest`, `to`/`latest`, `timeout` and `restrict`.
         `limit`, `offset`, `wait`, and `format` are rejected with `400 VALIDATION_ERROR`.
         No row cap applies; use `head` in the query.
         Closing the connection while the query runs cancels it.
@@ -287,7 +292,7 @@ paths:
         '400':
           $ref: '#/components/responses/QueryError'
         '422':
-          $ref: '#/components/responses/UnsupportedQuery'
+          $ref: '#/components/responses/UnprocessableQuery'
         '429':
           $ref: '#/components/responses/TooManyRequests'
         '500':
@@ -303,7 +308,7 @@ paths:
       description: |
         Returns the logical and optimized plans and scan hints without running the query.
         An invalid query answers `200` with `is_valid: false` and its compile errors.
-        With `analyze=true`, also runs the query and adds `execution` (`took_ms`, `rows`).
+        With `analyze=true`, applies `timeout` to execution and adds `execution` (`took_ms`, `rows`).
         Any valid key can call it.
       parameters:
         - name: q
@@ -319,6 +324,7 @@ paths:
             type: string
         - $ref: '#/components/parameters/From'
         - $ref: '#/components/parameters/To'
+        - $ref: '#/components/parameters/QueryTimeout'
         - name: analyze
           in: query
           schema:
@@ -332,6 +338,8 @@ paths:
                 $ref: '#/components/schemas/ExplainResponse'
         '400':
           $ref: '#/components/responses/ValidationError'
+        '422':
+          $ref: '#/components/responses/QueryLimit'
 
   /api/v1/catalog:
     get:
@@ -396,7 +404,8 @@ paths:
       description: |
         A running or canceling job carries `progress`; a done job carries `results`, limited to `query.default_result_limit` rows,
         unless its own request took the whole answer (a sync or hybrid query answered in time), when it keeps none;
-        a failed or canceled job carries `error`. Needs `query` scope.
+        a failed or canceled job carries `error`. A timeout ends in `status: error` with `error.code: QUERY_TIMEOUT`.
+        Needs `query` scope.
       responses:
         '200':
           description: The job
@@ -470,6 +479,8 @@ paths:
                 $ref: '#/components/schemas/HistogramResponse'
         '400':
           $ref: '#/components/responses/ValidationError'
+        '422':
+          $ref: '#/components/responses/QueryLimit'
 
   /api/v1/fields:
     parameters:
@@ -500,6 +511,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/FieldsResponse'
+        '422':
+          $ref: '#/components/responses/QueryLimit'
 
   /api/v1/fields/{name}/values:
     parameters:
@@ -541,6 +554,8 @@ paths:
                 $ref: '#/components/schemas/FieldValuesResponse'
         '400':
           $ref: '#/components/responses/ValidationError'
+        '422':
+          $ref: '#/components/responses/QueryLimit'
 
   /api/v1/indexes:
     get:
@@ -825,7 +840,8 @@ paths:
       tags: [Server]
       summary: Running configuration
       description: |
-        Needs `admin` scope. Durations in `query` and `http` are integer nanoseconds; the others are text.
+        Needs `admin` scope. `query.timeout` is a duration string. `query.sync_timeout`, `query.job_ttl` and
+        HTTP durations are integer nanoseconds.
       responses:
         '200':
           description: Configuration
@@ -844,6 +860,7 @@ paths:
         Top-level keys: `listen`, `data_dir`, `retention`, `log_level`, `storage`, `query`, `ingest`, `http`, `syslog`,
         `tls`, `auth`; unknown keys, nested ones included, answer `400`. A patch that changes a setting read only at
         startup answers `400` naming it and changes nothing. Needs a root key.
+        Set `query.timeout` to a duration string for subsequent queries (default `5m`, `0s` disables the limit).
       requestBody:
         required: true
         content:
@@ -852,7 +869,7 @@ paths:
               type: object
             example:
               log_level: debug
-              query: {default_result_limit: 500}
+              query: {timeout: '2m'}
       responses:
         '200':
           description: The resulting configuration
@@ -1471,6 +1488,11 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/Restriction'
+    QueryTimeout:
+      name: timeout
+      in: query
+      schema:
+        $ref: '#/components/schemas/QueryTimeout'
     From:
       name: from
       in: query
@@ -1573,8 +1595,20 @@ components:
                   code: VALIDATION_ERROR
                   message: 'unsupported format "csv"; only "json" is supported'
                   suggestion: Use the default JSON response, or POST /api/v1/query/stream for NDJSON exports.
-    UnsupportedQuery:
-      description: The query uses PPL that LynxDB does not run
+    QueryLimit:
+      description: |
+        Execution exceeded its time (`QUERY_TIMEOUT`) or memory (`QUERY_MEMORY_LIMIT`) limit.
+        A restricted timeout reports `restricted query timed out`.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error:
+              code: QUERY_TIMEOUT
+              message: 'the query ran for 10.002s, exceeding the 10s limit of query.timeout'
+    UnprocessableQuery:
+      description: Unsupported PPL or an execution limit (`QUERY_TIMEOUT` or `QUERY_MEMORY_LIMIT`)
       content:
         application/json:
           schema:
@@ -1891,10 +1925,20 @@ components:
       example:
         filter: 'team="payments"'
         hide: [team, card, 'user.*']
+    QueryTimeout:
+      type: string
+      example: 500ms
+      description: |
+        Positive Go duration for execution after admission, including subqueries and background work.
+        Omit to use `query.timeout` (default `5m`). Longer durations are clamped to the server limit.
+        With `query.timeout: 0` only the request limit applies. Invalid, zero and negative values return
+        `400 VALIDATION_ERROR`.
     QueryRequest:
       type: object
       additionalProperties: false
       properties:
+        timeout:
+          $ref: '#/components/schemas/QueryTimeout'
         restrict:
           $ref: '#/components/schemas/Restriction'
         q:
@@ -1935,6 +1979,8 @@ components:
       description: '`limit`, `offset`, `wait`, and `format` are rejected with `400 VALIDATION_ERROR`.'
       additionalProperties: false
       properties:
+        timeout:
+          $ref: '#/components/schemas/QueryTimeout'
         restrict:
           $ref: '#/components/schemas/Restriction'
         q:

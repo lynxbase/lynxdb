@@ -81,6 +81,8 @@ func (s StorageConfig) WordIndexOn() bool { return s.WordIndex == nil || *s.Word
 
 // QueryConfig holds query execution parameters.
 type QueryConfig struct {
+	// Timeout bounds execution, including background jobs. Zero disables it.
+	Timeout            Duration      `yaml:"timeout" json:"timeout"`
 	SyncTimeout        time.Duration `yaml:"sync_timeout"         json:"sync_timeout"`
 	JobTTL             time.Duration `yaml:"job_ttl"              json:"job_ttl"`
 	MaxConcurrent      int           `yaml:"max_concurrent"       json:"max_concurrent"`
@@ -188,6 +190,7 @@ func DefaultConfig() *Config {
 		},
 
 		Query: QueryConfig{
+			Timeout:            Duration(5 * time.Minute),
 			SyncTimeout:        30 * time.Second,
 			JobTTL:             5 * time.Minute,
 			MaxConcurrent:      defaultMaxConcurrent,
