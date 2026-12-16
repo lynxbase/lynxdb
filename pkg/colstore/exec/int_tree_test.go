@@ -3,7 +3,6 @@ package exec_test
 import (
 	"testing"
 
-	"github.com/lynxbase/lynxdb/pkg/colstore"
 	"github.com/lynxbase/lynxdb/pkg/colstore/exec"
 )
 
@@ -30,11 +29,10 @@ func TestIntegerTreesKeepWhichRowsHaveNoValue(t *testing.T) {
 		"filter by a column and a branch":  &exec.Aggregate{Input: &exec.Scan{Filter: exec.Le(b, exec.Add(exec.Mul(a, exec.Int(3)), exec.Int(-5)))}, Aggs: []exec.Agg{{Name: "n", Func: exec.Count}}},
 		"filter by branches of both sides": &exec.Aggregate{Input: &exec.Scan{Filter: exec.Ne(exec.Mod(exec.Mul(a, exec.Int(2)), exec.Int(3)), exec.Mod(exec.Add(b, exec.Int(1)), exec.Int(3)))}, Aggs: []exec.Agg{{Name: "n", Func: exec.Count}}},
 	}
-	eachLayout(t, 3000, func(t *testing.T, snap *colstore.Snapshot, rows []refRow, workers int) {
-		for name, plan := range cases {
-			t.Run(name, func(t *testing.T) {
-				check(t, snap, rows, plan, false, workers)
-			})
-		}
-	})
+	for name, plan := range cases {
+		t.Run(name, func(t *testing.T) {
+			checkLayouts(t, 3000, plan, false)
+		})
+	}
+
 }

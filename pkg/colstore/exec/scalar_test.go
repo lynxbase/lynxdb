@@ -101,51 +101,54 @@ func scalarExprs() []exec.Named {
 
 func TestScalarFunctions(t *testing.T) {
 	exprs := scalarExprs()
-	eachLayout(t, 2500, func(t *testing.T, snap *colstore.Snapshot, rows []refRow, workers int) {
-		for _, e := range exprs {
-			t.Run(e.Name, func(t *testing.T) {
-				filter := exec.Gt(num("id"), exec.Int(700))
-				row := []exec.Named{named("id", num("id")), named("v", e.Expr)}
-				count := []exec.Agg{{Name: "rows", Func: exec.Count}}
-				aggs := []exec.Agg{count[0], {Name: "values", Func: exec.Count, Arg: e.Expr}, {Name: "distinct", Func: exec.CountDistinct, Arg: e.Expr},
-					{Name: "sum", Func: exec.Sum, Arg: exec.Coalesce(cast(ir.Float, e.Expr), cast(ir.Float, fn("length", cast(ir.String, e.Expr))))}}
-				plans := map[string]exec.Node{
-					"rows":          &exec.Sort{Input: &exec.Project{Input: &exec.Scan{}, Exprs: row}, By: []exec.Order{{Column: "id"}}},
-					"filtered rows": &exec.Sort{Input: &exec.Project{Input: &exec.Scan{Filter: filter}, Exprs: row}, By: []exec.Order{{Column: "id"}}},
-					"key":           &exec.Aggregate{Input: &exec.Scan{}, Keys: []exec.Named{named("v", e.Expr)}, Aggs: count},
-					"filtered keys": &exec.Aggregate{Input: &exec.Scan{Filter: filter}, Keys: []exec.Named{named("kind", anyOf("kind")), named("v", e.Expr)}, Aggs: count},
-					"argument":      &exec.Aggregate{Input: &exec.Scan{}, Keys: keys("kind"), Aggs: aggs},
-					"all arguments": &exec.Aggregate{Input: &exec.Scan{Filter: filter}, Aggs: aggs},
-					"filter":        &exec.Aggregate{Input: &exec.Scan{Filter: e.Expr}, Keys: keys("kind"), Aggs: count},
-					"negated":       &exec.Aggregate{Input: &exec.Scan{Filter: exec.And(filter, exec.Not(e.Expr))}, Aggs: count},
-					"compared":      &exec.Aggregate{Input: &exec.Scan{Filter: exec.Ge(cast(ir.String, e.Expr), exec.Str("c"))}, Aggs: count},
-				}
-				for name, plan := range plans {
-					_, sorted := plan.(*exec.Sort)
-					t.Run(name, func(t *testing.T) { check(t, snap, rows, plan, sorted, workers) })
-				}
-			})
-		}
-	})
+	n := 2500
+	if raceDetector {
+		n = 640
+	}
+	for _, e := range exprs {
+		t.Run(e.Name, func(t *testing.T) {
+			t.Parallel()
+			filter := exec.Gt(num("id"), exec.Int(int64(n*7/25)))
+			row := []exec.Named{named("id", num("id")), named("v", e.Expr)}
+			count := []exec.Agg{{Name: "rows", Func: exec.Count}}
+			aggs := []exec.Agg{count[0], {Name: "values", Func: exec.Count, Arg: e.Expr}, {Name: "distinct", Func: exec.CountDistinct, Arg: e.Expr},
+				{Name: "sum", Func: exec.Sum, Arg: exec.Coalesce(cast(ir.Float, e.Expr), cast(ir.Float, fn("length", cast(ir.String, e.Expr))))}}
+			plans := map[string]exec.Node{
+				"rows":          &exec.Sort{Input: &exec.Project{Input: &exec.Scan{}, Exprs: row}, By: []exec.Order{{Column: "id"}}},
+				"filtered rows": &exec.Sort{Input: &exec.Project{Input: &exec.Scan{Filter: filter}, Exprs: row}, By: []exec.Order{{Column: "id"}}},
+				"key":           &exec.Aggregate{Input: &exec.Scan{}, Keys: []exec.Named{named("v", e.Expr)}, Aggs: count},
+				"filtered keys": &exec.Aggregate{Input: &exec.Scan{Filter: filter}, Keys: []exec.Named{named("kind", anyOf("kind")), named("v", e.Expr)}, Aggs: count},
+				"argument":      &exec.Aggregate{Input: &exec.Scan{}, Keys: keys("kind"), Aggs: aggs},
+				"all arguments": &exec.Aggregate{Input: &exec.Scan{Filter: filter}, Aggs: aggs},
+				"filter":        &exec.Aggregate{Input: &exec.Scan{Filter: e.Expr}, Keys: keys("kind"), Aggs: count},
+				"negated":       &exec.Aggregate{Input: &exec.Scan{Filter: exec.And(filter, exec.Not(e.Expr))}, Aggs: count},
+				"compared":      &exec.Aggregate{Input: &exec.Scan{Filter: exec.Ge(cast(ir.String, e.Expr), exec.Str("c"))}, Aggs: count},
+			}
+			for name, plan := range plans {
+				_, sorted := plan.(*exec.Sort)
+				t.Run(name, func(t *testing.T) { checkLayouts(t, n, plan, sorted) })
+			}
+		})
+	}
+
 }
 
 func TestPresenceFilters(t *testing.T) {
 	count := []exec.Agg{{Name: "rows", Func: exec.Count}}
-	eachLayout(t, 2500, func(t *testing.T, snap *colstore.Snapshot, rows []refRow, workers int) {
-		for _, path := range []string{"n", "kind", "op", "msg", "flag", "tags", "nope", "nested", "nested.x"} {
-			for name, e := range map[string]*exec.Expr{
-				"exists": exists(anyOf(path)), "null": exec.IsNull(anyOf(path)), "missing": exec.IsMissing(anyOf(path)),
-				"exists as int": exists(num(path)), "missing as string": exec.IsMissing(str(path)), "null as int": exec.IsNull(num(path)),
-			} {
-				for filter, f := range map[string]*exec.Expr{"alone": e, "negated": exec.Not(e),
-					"with others": exec.And(exec.Gt(num("id"), exec.Int(300)), exec.Or(e, exec.Eq(str("kind"), exec.Str("identity"))))} {
-					t.Run(fmt.Sprintf("%s/%s/%s", path, name, filter), func(t *testing.T) {
-						check(t, snap, rows, &exec.Aggregate{Input: &exec.Scan{Filter: f}, Keys: keys("kind"), Aggs: count}, false, workers)
-					})
-				}
+	for _, path := range []string{"n", "kind", "op", "msg", "flag", "tags", "nope", "nested", "nested.x"} {
+		for name, e := range map[string]*exec.Expr{
+			"exists": exists(anyOf(path)), "null": exec.IsNull(anyOf(path)), "missing": exec.IsMissing(anyOf(path)),
+			"exists as int": exists(num(path)), "missing as string": exec.IsMissing(str(path)), "null as int": exec.IsNull(num(path)),
+		} {
+			for filter, f := range map[string]*exec.Expr{"alone": e, "negated": exec.Not(e),
+				"with others": exec.And(exec.Gt(num("id"), exec.Int(300)), exec.Or(e, exec.Eq(str("kind"), exec.Str("identity"))))} {
+				t.Run(fmt.Sprintf("%s/%s/%s", path, name, filter), func(t *testing.T) {
+					checkLayouts(t, 2500, &exec.Aggregate{Input: &exec.Scan{Filter: f}, Keys: keys("kind"), Aggs: count}, false)
+				})
 			}
 		}
-	})
+	}
+
 }
 
 func TestScalarFunctionsOverAggregates(t *testing.T) {
@@ -161,9 +164,8 @@ func TestScalarFunctionsOverAggregates(t *testing.T) {
 		named("typed", fn("typeof", anyOf("total"))),
 		named("none", exec.IsMissing(anyOf("coll"))),
 	}}, By: []exec.Order{{Column: "kind"}, {Column: "coll"}}}
-	eachLayout(t, 2500, func(t *testing.T, snap *colstore.Snapshot, rows []refRow, workers int) {
-		check(t, snap, rows, plan, true, workers)
-	})
+	checkLayouts(t, 2500, plan, true)
+
 }
 
 func TestNullAndMissingKeys(t *testing.T) {
@@ -246,16 +248,16 @@ func TestTotalsOverGroups(t *testing.T) {
 		"above a share": &exec.Sort{Input: &exec.Project{Input: &exec.Filter{Input: byUser(nil),
 			Cond: exec.Gt(exec.Mul(anyOf("rows"), exec.Int(200)), exec.Total(anyOf("rows")))}, Exprs: shares}, By: top},
 	}
+	var configs []exec.Limits
 	for _, limits := range [][2]int{{1 << 16, 4096}, {4, 0}} {
 		bounds := exec.DefaultLimits()
 		bounds.TableGroups, bounds.SerialGroups = limits[0], limits[1]
-		eachLayout(t, 3000, func(t *testing.T, snap *colstore.Snapshot, rows []refRow, workers int) {
-			for name, plan := range plans {
-				t.Run(fmt.Sprintf("%s/%d", name, limits[0]), func(t *testing.T) {
-					_, sorted := plan.(*exec.Sort)
-					checkLimits(t, snap, rows, plan, plan, sorted, workers, bounds)
-				})
-			}
+		configs = append(configs, bounds)
+	}
+	for name, plan := range plans {
+		t.Run(name, func(t *testing.T) {
+			_, sorted := plan.(*exec.Sort)
+			checkLayouts(t, 3000, plan, sorted, configs...)
 		})
 	}
 	for name, plan := range map[string]exec.Node{

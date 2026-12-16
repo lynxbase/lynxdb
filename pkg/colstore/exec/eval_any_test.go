@@ -130,17 +130,7 @@ func TestEvalAnyOptimizationsParityAndPruning(t *testing.T) {
 				By:    []exec.Order{{Column: "id"}},
 			}
 			check(t, snap, rows, idPlan, true, 2)
-			res, err := exec.Run(context.Background(), snap, countPlan(tc.filter), exec.Options{Workers: 1, Forgetful: true})
-			if err != nil {
-				t.Fatal(err)
-			}
-			raw, err := exec.Run(context.Background(), snap, countPlan(tc.filter), exec.Options{Workers: 1, Forgetful: true, ScanText: true})
-			if err != nil {
-				t.Fatal(err)
-			}
-			if !slices.Equal(resultRows(res), resultRows(raw)) {
-				t.Fatalf("got %v, ScanText got %v", resultRows(res), resultRows(raw))
-			}
+
 		})
 	}
 

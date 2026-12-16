@@ -300,12 +300,13 @@ func TestConstGroupKeys(t *testing.T) {
 		},
 	}
 
-	eachLayout(t, 2000, func(t *testing.T, snap *colstore.Snapshot, rows []refRow, workers int) {
-		for name, c := range plans {
-			t.Run(name, func(t *testing.T) {
-				check(t, snap, rows, c.plan, c.sorted, workers)
-			})
-		}
+	for name, c := range plans {
+		t.Run(name, func(t *testing.T) {
+			checkLayouts(t, 2000, c.plan, c.sorted)
+		})
+	}
+
+	eachLayout(t, 2000, func(t *testing.T, snap *colstore.Snapshot, workers int) {
 		// FirstRow picks by snapshot row order, so compare against snapshotRefRows
 		// across arrival and ordered layouts alike.
 		t.Run("first row with rest", func(t *testing.T) {

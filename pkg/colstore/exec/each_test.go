@@ -39,7 +39,7 @@ func TestEachHandsOverTheRowsOfRun(t *testing.T) {
 		"columns and the rest": &exec.Project{Input: &exec.Scan{}, Exprs: []exec.Named{named("who", anyOf("user"))}, Rest: true},
 		"no row":               &exec.Project{Input: &exec.Scan{Filter: eq("kind", "nope")}, Rest: true},
 	}
-	eachLayout(t, 3000, func(t *testing.T, snap *colstore.Snapshot, _ []refRow, workers int) {
+	eachLayout(t, 3000, func(t *testing.T, snap *colstore.Snapshot, workers int) {
 		for name, plan := range cases {
 			t.Run(name, func(t *testing.T) {
 				whole, err := exec.Run(context.Background(), snap, plan, exec.Options{Workers: workers})

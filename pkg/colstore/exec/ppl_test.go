@@ -92,16 +92,18 @@ func TestPPLQueries(t *testing.T) {
 				Aggs: []exec.Agg{count, {Name: "mean", Func: exec.Avg, Arg: exec.Mul(n, exec.Float(1.5))}, {Name: "spread", Func: exec.Stdev, Arg: n}}},
 				Cond: exec.Gt(anyOf("count"), exec.Int(2))}, By: []exec.Order{desc("count"), asc("label"), asc("size"), asc("hour")}, Limit: 40}},
 	}
-	eachLayout(t, 3000, func(t *testing.T, snap *colstore.Snapshot, rows []refRow, workers int) {
-		for _, c := range cases {
-			t.Run(c.name, func(t *testing.T) {
-				plan, err := pplPlan(c.text, time.Time{})
-				if err != nil {
-					t.Fatalf("%s: %v", c.text, err)
-				}
-				_, sorted := plan.(*exec.Sort)
-				got := resultRows(check(t, snap, rows, plan, sorted, workers))
-				want := resultRows(check(t, snap, rows, c.plan, sorted, workers))
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			plan, err := pplPlan(c.text, time.Time{})
+			if err != nil {
+				t.Fatalf("%s: %v", c.text, err)
+			}
+			_, sorted := plan.(*exec.Sort)
+			rows := syntheticData(t, 3000).rows
+			compiled, hand := reference(rows, plan, sorted), reference(rows, c.plan, sorted)
+			eachLayout(t, 3000, func(t *testing.T, snap *colstore.Snapshot, workers int) {
+				got := resultRows(compiled.run(t, snap, plan, workers, exec.DefaultLimits()))
+				want := resultRows(hand.run(t, snap, c.plan, workers, exec.DefaultLimits()))
 				if len(got) != len(want) {
 					t.Fatalf("%d rows, the plan by hand gives %d", len(got), len(want))
 				}
@@ -111,8 +113,8 @@ func TestPPLQueries(t *testing.T) {
 					}
 				}
 			})
-		}
-	})
+		})
+	}
 }
 
 func TestPPLTimeRangesCountFromNow(t *testing.T) {

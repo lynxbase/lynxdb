@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"testing"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore"
@@ -29,22 +30,59 @@ func keys(paths ...string) []exec.Named {
 	return out
 }
 
-// eachLayout runs fn over the synthetic documents in every layout and with
-// one and several workers.
-func eachLayout(t *testing.T, n int, fn func(t *testing.T, snap *colstore.Snapshot, rows []refRow, workers int)) {
+type layoutData struct {
+	once   sync.Once
+	rows   []refRow
+	tables []*colstore.Table
+}
+
+var synthetic sync.Map // row count to *layoutData
+
+// The tables own only in-memory parts. Tests take independent snapshots
+// and never change the tables or the reference rows.
+func syntheticData(t *testing.T, n int) *layoutData {
 	t.Helper()
-	docs := synthDocs(n, 1)
-	rows := referenceRows(t, docs, "ts")
-	for _, l := range layouts {
-		tbl := buildTable(t, docs, "ts", l)
+	value, _ := synthetic.LoadOrStore(n, new(layoutData))
+	d := value.(*layoutData)
+	d.once.Do(func() {
+		docs := synthDocs(n, 1)
+		d.rows = referenceRows(t, docs, "ts")
+		for _, l := range layouts {
+			d.tables = append(d.tables, makeTable(t, docs, "ts", l))
+		}
+	})
+	if len(d.tables) != len(layouts) {
+		t.Fatal("layout setup failed")
+	}
+	return d
+}
+
+func eachLayout(t *testing.T, n int, fn func(t *testing.T, snap *colstore.Snapshot, workers int)) {
+	t.Helper()
+	d := syntheticData(t, n)
+	for i, l := range layouts {
 		for _, workers := range []int{1, 4} {
 			t.Run(fmt.Sprintf("%s/%d", l.name, workers), func(t *testing.T) {
-				snap := tbl.Snapshot()
+				t.Parallel()
+				snap := d.tables[i].Snapshot()
 				defer snap.Release()
-				fn(t, snap, rows, workers)
+				fn(t, snap, workers)
 			})
 		}
 	}
+}
+
+func checkLayouts(t *testing.T, n int, plan exec.Node, ordered bool, limits ...exec.Limits) {
+	t.Helper()
+	want := reference(syntheticData(t, n).rows, plan, ordered)
+	if len(limits) == 0 {
+		limits = []exec.Limits{exec.DefaultLimits()}
+	}
+	eachLayout(t, n, func(t *testing.T, snap *colstore.Snapshot, workers int) {
+		for _, bounds := range limits {
+			want.run(t, snap, plan, workers, bounds)
+		}
+	})
 }
 
 func TestFilters(t *testing.T) {
@@ -113,19 +151,18 @@ func TestFilters(t *testing.T) {
 		"nested logic": exec.Or(exec.And(exec.Eq(str("kind"), exec.Str("commit")), exec.Not(exec.Or(exec.Eq(str("op"), exec.Str("create")),
 			exec.Gt(num("n"), exec.Int(30))))), exec.And(exec.Match(str("msg"), tokenfilter.Word("love")), exec.Lt(num("n"), exec.Int(5)))),
 	}
-	eachLayout(t, 3000, func(t *testing.T, snap *colstore.Snapshot, rows []refRow, workers int) {
-		for name, filter := range filters {
-			t.Run(name, func(t *testing.T) {
-				rowsPlan := &exec.Sort{
-					Input: &exec.Project{Input: &exec.Scan{Filter: filter}, Exprs: []exec.Named{named("id", num("id"))}},
-					By:    []exec.Order{{Column: "id"}},
-				}
-				check(t, snap, rows, rowsPlan, true, workers)
-				count := &exec.Aggregate{Input: &exec.Scan{Filter: filter}, Aggs: []exec.Agg{{Name: "count", Func: exec.Count}}}
-				check(t, snap, rows, count, true, workers)
-			})
-		}
-	})
+	for name, filter := range filters {
+		t.Run(name, func(t *testing.T) {
+			rowsPlan := &exec.Sort{
+				Input: &exec.Project{Input: &exec.Scan{Filter: filter}, Exprs: []exec.Named{named("id", num("id"))}},
+				By:    []exec.Order{{Column: "id"}},
+			}
+			checkLayouts(t, 3000, rowsPlan, true)
+			count := &exec.Aggregate{Input: &exec.Scan{Filter: filter}, Aggs: []exec.Agg{{Name: "count", Func: exec.Count}}}
+			checkLayouts(t, 3000, count, true)
+		})
+	}
+
 }
 
 func TestAggregates(t *testing.T) {
@@ -185,11 +222,10 @@ func TestAggregates(t *testing.T) {
 		"distinct only":   &exec.Aggregate{Input: &exec.Scan{Filter: created}, Keys: keys("coll"), Aggs: all[18:19]},
 		"global distinct": &exec.Aggregate{Input: &exec.Scan{}, Aggs: all[18:]},
 	}
-	eachLayout(t, 3000, func(t *testing.T, snap *colstore.Snapshot, rows []refRow, workers int) {
-		for name, plan := range plans {
-			t.Run(name, func(t *testing.T) { check(t, snap, rows, plan, false, workers) })
-		}
-	})
+	for name, plan := range plans {
+		t.Run(name, func(t *testing.T) { checkLayouts(t, 3000, plan, false) })
+	}
+
 }
 
 func TestSpilledAggregates(t *testing.T) {
@@ -205,15 +241,15 @@ func TestSpilledAggregates(t *testing.T) {
 		"by dict":  &exec.Aggregate{Input: &exec.Scan{}, Keys: keys("coll", "nested.x"), Aggs: aggs},
 		"by mixed": &exec.Aggregate{Input: &exec.Scan{}, Keys: keys("n", "kind"), Aggs: aggs},
 	}
+	var configs []exec.Limits
 	for _, limits := range [][2]int{{4, 0}, {1 << 16, 0}, {4, 1 << 20}} {
 		bounds := exec.DefaultLimits()
 		bounds.TableGroups, bounds.SerialGroups = limits[0], limits[1]
-		eachLayout(t, 3000, func(t *testing.T, snap *colstore.Snapshot, rows []refRow, workers int) {
-			for name, plan := range plans {
-				t.Run(fmt.Sprintf("%s/%d-%d", name, limits[0], limits[1]), func(t *testing.T) {
-					checkLimits(t, snap, rows, plan, plan, false, workers, bounds)
-				})
-			}
+		configs = append(configs, bounds)
+	}
+	for name, plan := range plans {
+		t.Run(name, func(t *testing.T) {
+			checkLayouts(t, 3000, plan, false, configs...)
 		})
 	}
 }
@@ -250,13 +286,15 @@ func TestSortAndProject(t *testing.T) {
 			named("n", anyOf("n")), named("id", num("id")), named("flag", anyOf("flag")),
 		}}, By: []exec.Order{{Column: "n"}, {Column: "id", Desc: true}}},
 	}
+	var configs []exec.Limits
 	for _, limits := range [][2]int{{1 << 16, 4096}, {8, 0}} {
 		bounds := exec.DefaultLimits()
 		bounds.TableGroups, bounds.SerialGroups = limits[0], limits[1]
-		eachLayout(t, 3000, func(t *testing.T, snap *colstore.Snapshot, rows []refRow, workers int) {
-			for name, plan := range plans {
-				t.Run(name, func(t *testing.T) { checkLimits(t, snap, rows, plan, plan, true, workers, bounds) })
-			}
+		configs = append(configs, bounds)
+	}
+	for name, plan := range plans {
+		t.Run(name, func(t *testing.T) {
+			checkLayouts(t, 3000, plan, true, configs...)
 		})
 	}
 }
@@ -547,11 +585,10 @@ func TestCountsOfValues(t *testing.T) {
 			Aggs: append(aggs[:len(aggs):len(aggs)], exec.Agg{Name: "sum", Func: exec.Sum, Arg: num("n")},
 				exec.Agg{Name: "distinct", Func: exec.CountDistinct, Arg: anyOf("big")})},
 	}
-	eachLayout(t, 3000, func(t *testing.T, snap *colstore.Snapshot, rows []refRow, workers int) {
-		for name, plan := range plans {
-			t.Run(name, func(t *testing.T) { check(t, snap, rows, plan, false, workers) })
-		}
-	})
+	for name, plan := range plans {
+		t.Run(name, func(t *testing.T) { checkLayouts(t, 3000, plan, false) })
+	}
+
 }
 
 // TestPickedRows covers First, Last, Earliest and Latest over documents whose
