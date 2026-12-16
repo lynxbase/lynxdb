@@ -19,6 +19,8 @@ func TestQueryContractsStayInDocsAndOpenAPI(t *testing.T) {
 		{
 			path: "docs/site/docs/api/query.md",
 			snippets: []string{
+				"Unknown or duplicate body fields return `400 VALIDATION_ERROR`",
+				"## Row and field restrictions",
 				"`json` or empty. Any other value is a `400 VALIDATION_ERROR`",
 				fieldList + " are rejected with `400 VALIDATION_ERROR`.",
 			},
@@ -37,6 +39,9 @@ func TestQueryContractsStayInDocsAndOpenAPI(t *testing.T) {
 			path: "docs/site/static/api/swagger.yaml",
 			snippets: []string{
 				"enum: [json]",
+				"name: restrict",
+				"$ref: '#/components/schemas/Restriction'",
+				"Invalid restrictions and unknown fields return `400 VALIDATION_ERROR`",
 				fieldList + " are rejected with `400 VALIDATION_ERROR`.",
 			},
 		},
