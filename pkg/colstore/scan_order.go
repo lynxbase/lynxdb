@@ -122,24 +122,27 @@ func (q *unitQueue) fill(k int) int {
 		return q.sortRest()
 	}
 	for len(q.out) < k {
-		if len(q.out)&1023 == 0 && q.ctx != nil && q.ctx.Err() != nil {
+		if q.ctx != nil && q.ctx.Err() != nil {
 			return len(q.out)
 		}
-		r := &q.runs[0]
-		q.out = append(q.out, q.units[r.at])
-		if r.end > r.at {
-			r.at++
-		} else {
-			r.at--
+		end := min(k, len(q.out)+1024)
+		for len(q.out) < end {
+			r := &q.runs[0]
+			q.out = append(q.out, q.units[r.at])
+			if r.end > r.at {
+				r.at++
+			} else {
+				r.at--
+			}
+			if r.at == r.end {
+				last := len(q.runs) - 1
+				q.runs[0] = q.runs[last]
+				q.runs = q.runs[:last]
+			} else {
+				r.key = q.key(int(r.at))
+			}
+			q.down(0)
 		}
-		if r.at == r.end {
-			last := len(q.runs) - 1
-			q.runs[0] = q.runs[last]
-			q.runs = q.runs[:last]
-		} else {
-			r.key = q.key(int(r.at))
-		}
-		q.down(0)
 	}
 
 	return len(q.out)
