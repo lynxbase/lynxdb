@@ -19,6 +19,10 @@ func TestHealthWithAuth(t *testing.T) {
 	if r.ExitCode != 0 || !strings.Contains(r.Stdout, `"status":"healthy"`) {
 		t.Fatalf("health without a key: %+v", r)
 	}
+	r = runLynxDB(t, "health", "--ready", "--server", srv.BaseURL)
+	if r.ExitCode != 0 || !strings.Contains(r.Stdout, `"ready":true`) {
+		t.Fatalf("readiness without a key: %+v", r)
+	}
 }
 
 func TestHealthProfile(t *testing.T) {
@@ -90,5 +94,21 @@ func TestHealthExitCodes(t *testing.T) {
 				t.Errorf("output with --quiet: %+v", r)
 			}
 		})
+	}
+}
+
+func TestHealthNotReady(t *testing.T) {
+	t.Parallel()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/ready" || r.Header.Get("Authorization") != "" {
+			t.Errorf("unexpected probe %s or credentials", r.URL.Path)
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+		fmt.Fprint(w, `{"data":{"ready":false,"reasons":["opening indexes"]}}`)
+	}))
+	defer srv.Close()
+	r := runLynxDB(t, "health", "--ready", "--server", srv.URL, "--token", "unused")
+	if r.ExitCode != 1 || !strings.Contains(r.Stdout, `"ready":false`) || !strings.Contains(r.Stdout, "opening indexes") {
+		t.Fatalf("failed readiness probe: %+v", r)
 	}
 }

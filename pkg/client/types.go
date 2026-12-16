@@ -275,6 +275,12 @@ type HealthResult struct {
 	Version string   `json:"version,omitempty"`
 }
 
+// ReadyResult is the response from Ready().
+type ReadyResult struct {
+	Ready   bool     `json:"ready"`
+	Reasons []string `json:"reasons"`
+}
+
 // StatsResult is the response from Stats().
 type StatsResult struct {
 	UptimeSeconds int            `json:"uptime_seconds"`

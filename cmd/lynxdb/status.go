@@ -131,7 +131,7 @@ func printStatus(stats *client.StatsResult, h *client.HealthResult) error {
 	fmt.Printf("\n  %s — uptime %s — %s\n\n",
 		t.Bold.Render(fmt.Sprintf("LynxDB %s", buildinfo.Version)),
 		uptimeStr,
-		healthLine(t, h))
+		healthLine(t, h.Status, h.Reasons))
 
 	metrics := []ui.Metric{
 		{Label: "Storage", Value: formatBytes(stats.StorageBytes)},
@@ -261,10 +261,10 @@ func startStatusLynxAnimation() func() {
 	}
 }
 
-func healthLine(t *ui.Theme, h *client.HealthResult) string {
-	line := colorizeHealthStatus(t, h.Status)
-	if len(h.Reasons) > 0 {
-		line += " (" + strings.Join(h.Reasons, ", ") + ")"
+func healthLine(t *ui.Theme, status string, reasons []string) string {
+	line := colorizeHealthStatus(t, status)
+	if len(reasons) > 0 {
+		line += " (" + strings.Join(reasons, ", ") + ")"
 	}
 
 	return line
@@ -273,11 +273,11 @@ func healthLine(t *ui.Theme, h *client.HealthResult) string {
 // colorizeHealthStatus applies color to the health status string.
 func colorizeHealthStatus(t *ui.Theme, status string) string {
 	switch status {
-	case "healthy":
+	case "healthy", "ready":
 		return t.Success.Render(status)
 	case "degraded":
 		return t.Warning.Render(status)
-	case "unhealthy":
+	case "unhealthy", "not ready":
 		return t.Error.Render(status)
 	default:
 		return t.Dim.Render(status)

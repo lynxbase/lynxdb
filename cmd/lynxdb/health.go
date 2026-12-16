@@ -24,13 +24,15 @@ func init() {
 
 func newHealthCmd() *cobra.Command {
 	var timeout time.Duration
+	var ready bool
 	cmd := &cobra.Command{
 		Use:   "health",
 		Short: "Check server health without an API key",
-		Long: `Check GET /health. Exit 0 for healthy, 3 if unreachable, 5 on timeout
-and 1 for any other response. Use --quiet to suppress all output.`,
+		Long: `Check GET /health or, with --ready, GET /ready. Exit 0 for healthy
+or ready, 3 if unreachable, 5 on timeout and 1 for any other response.
+Use --quiet to suppress all output.`,
 		Example: `  lynxdb health
-  lynxdb health --quiet --timeout 3s`,
+  lynxdb health --ready --quiet --timeout 3s`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if timeout <= 0 {
@@ -41,32 +43,53 @@ and 1 for any other response. Use --quiet to suppress all output.`,
 				return http.ErrUseLastResponse
 			}}
 			opts := append([]client.Option{client.WithHTTPClient(hc)}, connectionOptions()...)
-			h, err := client.NewClient(opts...).Health(cmd.Context())
-			if err != nil {
-				var apiErr *client.APIError
-				if errors.As(err, &apiErr) {
-					return healthResponseError(apiErr.Error())
+			c := client.NewClient(opts...)
+			if ready {
+				r, err := c.Ready(cmd.Context())
+				if err != nil {
+					return probeError(err)
 				}
-				return err
+				status := "not ready"
+				if r.Ready {
+					status = "ready"
+				}
+				return printProbe(r, status, r.Reasons, r.Ready)
+			}
+			h, err := c.Health(cmd.Context())
+			if err != nil {
+				return probeError(err)
 			}
 			if h.Status == "" {
 				return healthResponseError("missing health status")
 			}
-			if !globalQuiet {
-				if jsonOutput() {
-					if err := printJSON(h); err != nil {
-						return err
-					}
-				} else {
-					fmt.Println(healthLine(ui.Stdout, h))
-				}
-			}
-			if h.Status != "healthy" {
-				return healthResponseError("server is " + h.Status)
-			}
-			return nil
+			return printProbe(h, h.Status, h.Reasons, h.Status == "healthy")
 		},
 	}
+	cmd.Flags().BoolVar(&ready, "ready", false, "Check readiness to take traffic at /ready")
 	cmd.Flags().DurationVar(&timeout, "timeout", 5*time.Second, "Maximum time to wait for the server")
 	return cmd
+}
+
+func probeError(err error) error {
+	var apiErr *client.APIError
+	if errors.As(err, &apiErr) {
+		return healthResponseError(apiErr.Error())
+	}
+	return err
+}
+
+func printProbe(data any, status string, reasons []string, ok bool) error {
+	if !globalQuiet {
+		if jsonOutput() {
+			if err := printJSON(data); err != nil {
+				return err
+			}
+		} else {
+			fmt.Println(healthLine(ui.Stdout, status, reasons))
+		}
+	}
+	if !ok {
+		return healthResponseError("server is " + status)
+	}
+	return nil
 }
