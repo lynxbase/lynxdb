@@ -169,6 +169,9 @@ go test ./test/regression/...   # query correctness regressions
 
 ## Benchmarks
 
+[Compare LynxDB with other databases](https://benchmark.lynxdb.org/systems)
+on ClickBench, JSONBench, and SearchBench.
+
 ```bash
 # Micro benchmarks (row pipeline, ingest pipeline)
 mise run bench
