@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -477,6 +478,102 @@ func TestHandler_Event_ManyMalformedLines_BoundedStackAndCrossBuffer(t *testing.
 	// Stack depth should stay flat rather than growing by 2 frames per bad line.
 	if sr.maxDepth-sr.minDepth > 10 {
 		t.Fatalf("body reader stack depth grew from %d to %d across %d bad lines", sr.minDepth, sr.maxDepth, badLines)
+	}
+}
+
+// postEvents sends body to HandleEvent and returns the events stored, the
+// skipped_lines the answer carried and the status.
+func postEvents(t testing.TB, cfg Config, body string) ([]*event.Event, float64, int) {
+	t.Helper()
+	var stored []*event.Event
+	cfg.Auth = AuthConfig{Check: acceptAll}
+	h := NewHandler(cfg, func(_ context.Context, events []*event.Event) error {
+		stored = append(stored, events...)
+		return nil
+	})
+	rr := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/services/collector/event", strings.NewReader(body))
+	req.Header.Set("Authorization", "Splunk token")
+	h.HandleEvent(rr, req)
+	var resp map[string]interface{}
+	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	skipped, _ := resp["skipped_lines"].(float64)
+
+	return stored, skipped, rr.Code
+}
+
+// An unfinished value ends with its line: the next line is read on its own,
+// at the end of the body as well as before another line.
+func TestHandler_Event_UnfinishedValue_NextLineRead(t *testing.T) {
+	for name, body := range map[string]string{
+		"at the end of the body": "{\"event\":\"a\"}\n{\"event\":\n{\"event\":\"b\"}",
+		"before another line":    "{\"event\":\"a\"}\n{\"event\":\n{\"event\":\"b\"}\n",
+		"with an array":          "{\"event\":\"a\"}\n[\n{\"event\":\"b\"}\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			stored, skipped, status := postEvents(t, Config{}, body)
+			if status != http.StatusOK || skipped != 1 || len(stored) != 2 ||
+				stored[0].Raw != "a" || stored[1].Raw != "b" {
+				t.Fatalf("status = %d, skipped = %v, stored = %v; want 200, 1 and a, b", status, skipped, stored)
+			}
+		})
+	}
+}
+
+// Separators on one line are outside the object budget as well.
+func TestHandler_Event_LargeSameLineSeparator_OutsideObjectBudget(t *testing.T) {
+	for name, sep := range map[string]string{"spaces": " ", "tabs": "\t"} {
+		t.Run(name, func(t *testing.T) {
+			body := `{"event":"a"}` + strings.Repeat(sep, 300_000) + `{"event":"b"}` + strings.Repeat(sep, 140_000) + `{"event":"c"}`
+			stored, skipped, status := postEvents(t, Config{MaxLineBytes: 1024}, body)
+			if status != http.StatusOK || skipped != 0 || len(stored) != 3 {
+				t.Fatalf("status = %d, skipped = %v, stored = %d; want 200, 0 and 3", status, skipped, len(stored))
+			}
+		})
+	}
+}
+
+// unfinishedValues is n lines that each open a value and never close it, then
+// a bad line and a valid event.
+func unfinishedValues(n int) string {
+	return strings.Repeat("["+strings.Repeat(" ", 62)+"\n", n) + "bad\n{\"event\":\"b\"}\n"
+}
+
+func BenchmarkHandler_Event_UnfinishedValues(b *testing.B) {
+	for _, n := range []int{400, 800, 1600, 3200} {
+		body := unfinishedValues(n)
+		b.Run(strconv.Itoa(n), func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				stored, skipped, status := postEvents(b, Config{}, body)
+				if status != http.StatusOK || skipped != float64(n+1) || len(stored) != 1 || stored[0].Raw != "b" {
+					b.Fatalf("status = %d, skipped = %v, stored = %v; want 200, %d and b", status, skipped, stored, n+1)
+				}
+			}
+		})
+	}
+}
+
+// Recovery reads each byte of the body once: four times the lines allocate
+// about four times as much, not sixteen times.
+func TestHandler_Event_UnfinishedValues_ScaleLinearly(t *testing.T) {
+	alloc := func(n int) uint64 {
+		body := unfinishedValues(n)
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		stored, skipped, status := postEvents(t, Config{}, body)
+		runtime.ReadMemStats(&after)
+		if status != http.StatusOK || skipped != float64(n+1) || len(stored) != 1 || stored[0].Raw != "b" {
+			t.Fatalf("n = %d: status = %d, skipped = %v, stored = %v; want 200, %d and b", n, status, skipped, stored, n+1)
+		}
+
+		return after.TotalAlloc - before.TotalAlloc
+	}
+	small, large := alloc(400), alloc(1600)
+	if large > 8*small+1<<20 {
+		t.Fatalf("1600 lines allocated %d bytes, 400 lines %d: more than linear growth", large, small)
 	}
 }
 

@@ -229,6 +229,34 @@ func TestIntegration_HEC_ConcatenatedObjects_AllStored(t *testing.T) {
 	}
 }
 
+// An unfinished value on one line does not take the next valid line with it.
+func TestIntegration_HEC_UnfinishedValue_NextLineStored(t *testing.T) {
+	srv, cleanup := startHECTestServer(t)
+	defer cleanup()
+
+	resp, err := http.Post(
+		fmt.Sprintf("http://%s/services/collector/event", srv.Addr()),
+		"application/json",
+		bytes.NewBufferString("{\"event\":\"a\"}\n{\"event\":\n{\"event\":\"b\"}"),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK || !bytes.Contains(body, []byte(`"skipped_lines":1`)) {
+		t.Fatalf("status = %d, body = %s; want 200 and one skipped line", resp.StatusCode, body)
+	}
+	raws := map[interface{}]bool{}
+	for _, e := range queryEvents(t, srv.Addr(), `{"q":"source=*"}`) {
+		raws[e["_raw"]] = true
+	}
+	if len(raws) != 2 || !raws["a"] || !raws["b"] {
+		t.Fatalf("stored = %v, want a and b", raws)
+	}
+}
+
 func TestIntegration_HEC_TruncatedGzip_FailsWithoutAck(t *testing.T) {
 	srv, cleanup := startHECTestServer(t)
 	defer cleanup()

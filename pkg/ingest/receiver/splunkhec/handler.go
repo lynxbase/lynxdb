@@ -185,79 +185,88 @@ func (h *Handler) scan(r *http.Request, build func(string) (*event.Event, bool))
 // separated: by nothing, by spaces or by newlines. HEC senders such as
 // Docker's Splunk logging driver write a batch as back-to-back objects.
 //
-// It returns how many objects build rejected plus how many runs of text were
-// not JSON. A JSON decoder cannot resume inside invalid text, so after one
-// reading restarts at the next line. MaxLineBytes bounds one object;
-// inter-object whitespace is consumed outside that per-object budget.
+// An object is read within one line. It returns how many objects build
+// rejected plus how many runs of text were not JSON. A JSON decoder cannot
+// resume inside invalid text, so when a line stops being objects, whether from
+// a syntax error or an unfinished value, the rest of that line is skipped and
+// reading resumes on the next, as the line-per-event handler did. Each byte of
+// the body is read once. MaxLineBytes bounds one object; whitespace between
+// objects is outside that budget.
 func (h *Handler) scanObjects(r *http.Request, build func([]byte) (*event.Event, bool)) (int, error) {
 	b := &batcher{h: h, ctx: r.Context(), batch: make([]*event.Event, 0, h.cfg.MaxBatchSize)}
 	skipped := 0
-	src := newStreamSource(r.Body)
+	var bodyErr error
+	br := bufio.NewReader(&errTrackingReader{r: r.Body, err: &bodyErr})
 	for {
-		if err := src.skipSpaces(); err != nil {
-			if src.bodyErr != nil {
-				return skipped, src.bodyErr
-			}
-			if errors.Is(err, io.EOF) {
-				return skipped, b.flush()
-			}
+		err := skipSpaces(br)
+		if bodyErr != nil {
+			return skipped, bodyErr
+		}
+		if errors.Is(err, io.EOF) {
+			return skipped, b.flush()
+		}
+		if err != nil {
 			return skipped, err
 		}
-		lr := &limitedReader{r: src, limit: int64(h.cfg.MaxLineBytes) + decoderSlack}
-		dec := json.NewDecoder(lr)
-		lr.dec = dec
+		if err := h.scanLine(&lineReader{br: br}, &bodyErr, b, build, &skipped); err != nil {
+			return skipped, err
+		}
+		if bodyErr != nil {
+			return skipped, bodyErr
+		}
+	}
+}
+
+// scanLine reads the objects on one line, and skips what is left of the line
+// once one cannot be read.
+func (h *Handler) scanLine(lr *lineReader, bodyErr *error, b *batcher, build func([]byte) (*event.Event, bool), skipped *int) error {
+	for {
+		lim := &limitedReader{r: lr, limit: int64(h.cfg.MaxLineBytes) + decoderSlack}
+		dec := json.NewDecoder(lim)
+		lim.dec = dec
 		for {
 			var raw json.RawMessage
 			err := dec.Decode(&raw)
-			if src.bodyErr != nil {
-				return skipped, src.bodyErr
+			if *bodyErr != nil {
+				// A transport or decompression failure can look like an
+				// unfinished value, so it is told apart before anything else.
+				return *bodyErr
 			}
-			if err == nil {
+			switch {
+			case err == nil:
 				if len(raw) > h.cfg.MaxLineBytes {
-					return skipped, bufio.ErrTooLong
+					return bufio.ErrTooLong
 				}
-				ev, ok := build(raw)
-				if !ok || ev == nil {
-					skipped++
-					continue
-				}
-				if err := b.add(ev); err != nil {
-					return skipped, err
+				if ev, ok := build(raw); !ok || ev == nil {
+					*skipped++
+				} else if err := b.add(ev); err != nil {
+					return err
 				}
 				continue
-			}
-			if errors.Is(err, io.EOF) {
-				return skipped, b.flush()
-			}
-			if errors.Is(err, io.ErrUnexpectedEOF) {
-				// The body ended cleanly inside an unfinished JSON value.
-				return skipped + 1, b.flush()
-			}
-			if errors.Is(err, bufio.ErrTooLong) {
-				// If the unread buffer starts with whitespace, the decoder hit
+			case errors.Is(err, io.EOF):
+				return nil
+			case errors.Is(err, bufio.ErrTooLong):
+				// If the unread bytes start with whitespace, the decoder hit
 				// the read-ahead limit while scanning separators between
-				// objects. Drop the whitespace outside the per-object budget
-				// and retry from the next non-space byte.
-				src.reclaim(dec.Buffered())
-				if rem := src.unread(); len(rem) > 0 && isSpace(rem[0]) {
-					break
+				// objects. Drop the whitespace, which is outside the
+				// per-object budget, and read on with a new decoder.
+				rest, _ := io.ReadAll(dec.Buffered())
+				i := 0
+				for i < len(rest) && isSpace(rest[i]) {
+					i++
 				}
-				return skipped, bufio.ErrTooLong
-			}
-			var syntaxErr *json.SyntaxError
-			if !errors.As(err, &syntaxErr) {
-				return skipped, err
-			}
-			skipped++
-			src.reclaim(dec.Buffered())
-			if err := src.discardLine(); err != nil {
-				if src.bodyErr != nil {
-					return skipped, src.bodyErr
+				if i == 0 {
+					return bufio.ErrTooLong
 				}
-				if errors.Is(err, io.EOF) {
-					return skipped, b.flush()
+				lr.pending = rest[i:]
+			default:
+				var syntaxErr *json.SyntaxError
+				if !errors.Is(err, io.ErrUnexpectedEOF) && !errors.As(err, &syntaxErr) {
+					return err
 				}
-				return skipped, err
+				*skipped++
+				_, err := io.Copy(io.Discard, lr)
+				return err
 			}
 			break
 		}
@@ -302,108 +311,68 @@ func (t *errTrackingReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// streamSource reads from a single bufio.Reader over the request body and
-// keeps bytes reclaimed from a discarded json.Decoder in a single flat buffer,
-// so repeated malformed lines never stack readers or grow call depth.
-type streamSource struct {
+// lineReader reads one line of a bufio.Reader, up to and including its
+// newline, and then reports io.EOF. The decoder reading it never takes a byte
+// of the next line. pending holds bytes a previous decoder had read from the
+// line and not used.
+type lineReader struct {
 	br      *bufio.Reader
-	buf     []byte
-	off     int
-	bodyErr error
+	pending []byte
+	done    bool
 }
 
-func newStreamSource(r io.Reader) *streamSource {
-	s := &streamSource{}
-	s.br = bufio.NewReader(&errTrackingReader{r: r, err: &s.bodyErr})
-	return s
-}
-
-func (s *streamSource) unread() []byte {
-	return s.buf[s.off:]
-}
-
-func (s *streamSource) advance(n int) {
-	s.off += n
-	if s.off >= len(s.buf) {
-		s.buf = nil
-		s.off = 0
-	}
-}
-
-func (s *streamSource) Read(p []byte) (int, error) {
-	if rem := s.unread(); len(rem) > 0 {
-		n := copy(p, rem)
-		s.advance(n)
+func (l *lineReader) Read(p []byte) (int, error) {
+	if len(l.pending) > 0 {
+		n := copy(p, l.pending)
+		l.pending = l.pending[n:]
 		return n, nil
 	}
-	return s.br.Read(p)
+	if l.done {
+		return 0, io.EOF
+	}
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if _, err := l.br.Peek(1); err != nil {
+		if errors.Is(err, io.EOF) {
+			l.done = true
+		}
+		return 0, err
+	}
+	buf, _ := l.br.Peek(l.br.Buffered())
+	if len(buf) > len(p) {
+		buf = buf[:len(p)]
+	}
+	if i := bytes.IndexByte(buf, '\n'); i >= 0 {
+		buf = buf[:i+1]
+		l.done = true
+	}
+	n := copy(p, buf)
+	_, _ = l.br.Discard(n)
+	return n, nil
 }
 
-func (s *streamSource) reclaim(buffered io.Reader) {
-	rem, _ := io.ReadAll(buffered)
-	if len(rem) == 0 {
-		return
-	}
-	if len(rem) <= s.off {
-		s.off -= len(rem)
-		copy(s.buf[s.off:], rem)
-		return
-	}
-	tail := s.unread()
-	combined := make([]byte, len(rem)+len(tail))
-	copy(combined, rem)
-	copy(combined[len(rem):], tail)
-	s.buf = combined
-	s.off = 0
-}
-
-func (s *streamSource) skipSpaces() error {
-	if rem := s.unread(); len(rem) > 0 {
-		i := 0
-		for i < len(rem) && isSpace(rem[i]) {
-			i++
-		}
-		s.advance(i)
-		if len(s.unread()) > 0 {
-			return nil
-		}
-	}
+// skipSpaces drops the whitespace, newlines included, before the next byte
+// that is not whitespace, and returns io.EOF if the body ends first.
+func skipSpaces(br *bufio.Reader) error {
 	for {
-		c, err := s.br.ReadByte()
-		if err != nil {
+		if _, err := br.Peek(1); err != nil {
 			return err
 		}
-		if !isSpace(c) {
-			return s.br.UnreadByte()
+		buf, _ := br.Peek(br.Buffered())
+		i := 0
+		for i < len(buf) && isSpace(buf[i]) {
+			i++
+		}
+		_, _ = br.Discard(i)
+		if i < len(buf) {
+			return nil
 		}
 	}
 }
 
 func isSpace(c byte) bool {
-	return strings.IndexByte(" \t\r\n", c) >= 0
-}
-
-// discardLine drops the line that holds the next non-space byte, up to and
-// including its newline. Whitespace before it, such as the newline that ends
-// the last good object, is not a line of its own.
-func (s *streamSource) discardLine() error {
-	if err := s.skipSpaces(); err != nil {
-		return err
-	}
-	if rem := s.unread(); len(rem) > 0 {
-		if i := bytes.IndexByte(rem, '\n'); i >= 0 {
-			s.advance(i + 1)
-			return nil
-		}
-		s.buf = nil
-		s.off = 0
-	}
-	for {
-		_, err := s.br.ReadSlice('\n')
-		if !errors.Is(err, bufio.ErrBufferFull) {
-			return err
-		}
-	}
+	return c == ' ' || c == '\t' || c == '\r' || c == '\n'
 }
 
 func respondAuthError(w http.ResponseWriter, err error) {

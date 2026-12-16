@@ -156,7 +156,7 @@ See the [Filebeat](../guides/ingest-data/filebeat.md), [Vector](../guides/ingest
 
 | Route | Body |
 |---|---|
-| `POST /services/collector`, `POST /services/collector/event`, `POST /services/collector/event/1.0` | HEC event objects, one after another, separated by nothing, spaces or newlines |
+| `POST /services/collector`, `POST /services/collector/event`, `POST /services/collector/event/1.0` | HEC event objects, one after another, separated by nothing, spaces or newlines; one object sits on one line, and a line that is not objects is skipped |
 | `POST /services/collector/raw` | Raw text, one event per line |
 | `POST /services/collector/ack` | `{"acks": [1, 2]}` |
 | `GET /services/collector/health` | |
