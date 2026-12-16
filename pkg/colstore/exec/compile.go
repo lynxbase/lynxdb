@@ -44,15 +44,10 @@ type query struct {
 	filter                                     *pred
 	// filtered is the number of paths, first among paths, that the filter
 	// reads.
-	filtered int
-	opts     colstore.ScanOptions
-	// timed is set when the filter asks only for a time from minT to maxT.
-	timed      bool
+	filtered   int
+	opts       colstore.ScanOptions
 	minT, maxT int64
-	// countsWords is set when a row-count query can reduce its filter to a
-	// single WordIndex directory count on some or all blocks.
-	countsWords bool
-	agg         *aggPlan
+	agg        *aggPlan
 	// ordered is set when the aggregation can run in key order.
 	ordered *orderedPlan
 	// timeKeys is set when a block can count its rows from its rows by
@@ -92,12 +87,10 @@ type query struct {
 	// regexGroups coalesces OpExtract nodes that share a source, pattern,
 	// miss behavior, and evaluation branch so the regex runs once per row
 	// or dictionary entry across all captured groups.
-	hasExtract  bool
 	regexGroups []regexGroup
 	// jsonGroups coalesces OpJSONExtract nodes sharing a source and branch so
 	// each JSON text or binary variant value is scanned once across all paths.
-	hasJSONExtract bool
-	jsonGroups     []jsonGroup
+	jsonGroups []jsonGroup
 	// located holds, per column of the aggregate, the column whose value in
 	// a row that the aggregate picked it stands for, or nil; nil when none
 	// does. The values are read for the rows of the result alone, which
@@ -106,7 +99,15 @@ type query struct {
 	// for every group before those run.
 	located []*sexpr
 	final   []*sexpr
-	early   bool
+	// Group the flags to avoid padding into a larger allocation size class.
+	early bool
+	// timed is set when the filter asks only for a time from minT to maxT.
+	timed bool
+	// countsWords is set when a row-count query can reduce its filter to a
+	// single WordIndex directory count on some or all blocks.
+	countsWords    bool
+	hasExtract     bool
+	hasJSONExtract bool
 	// places is set when a plan without an aggregate records where its rows
 	// are. rest is set when its last column is those places, which the
 	// result replaces by the rows' fields other than hidden.
