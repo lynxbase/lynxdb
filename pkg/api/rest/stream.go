@@ -12,20 +12,22 @@ import (
 )
 
 type queryStreamRequest struct {
-	Q        string   `json:"q"`
-	Query    string   `json:"query"`
-	From     string   `json:"from"`
-	To       string   `json:"to"`
-	Earliest string   `json:"earliest"`
-	Latest   string   `json:"latest"`
-	Limit    *int     `json:"limit"`
-	Offset   *int     `json:"offset"`
-	Format   *string  `json:"format"`
-	Wait     *float64 `json:"wait"`
+	Restrict json.RawMessage `json:"restrict"`
+	Q        string          `json:"q"`
+	Query    string          `json:"query"`
+	From     string          `json:"from"`
+	To       string          `json:"to"`
+	Earliest string          `json:"earliest"`
+	Latest   string          `json:"latest"`
+	Limit    *int            `json:"limit"`
+	Offset   *int            `json:"offset"`
+	Format   *string         `json:"format"`
+	Wait     *float64        `json:"wait"`
 }
 
 func (r queryStreamRequest) toQueryRequest() QueryRequest {
 	return QueryRequest{
+		Restrict: r.Restrict,
 		Q:        r.Q,
 		Query:    r.Query,
 		From:     r.From,
@@ -69,8 +71,7 @@ func (s *Server) handleQueryStream(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var rawReq queryStreamRequest
-	if err := json.NewDecoder(r.Body).Decode(&rawReq); err != nil {
-		respondError(w, ErrCodeInvalidJSON, http.StatusBadRequest, "invalid JSON")
+	if !decodeQuery(w, r, &rawReq) {
 
 		return
 	}
@@ -95,11 +96,15 @@ func (s *Server) handleQueryStream(w http.ResponseWriter, r *http.Request) {
 	if !s.checkQueryLength(w, src) {
 		return
 	}
-	cq, ok := compileQuery(w, src, req.effectiveFrom(), req.effectiveTo())
+	cq, ok := compileQuery(w, r, src, req)
 	if !ok {
 		return
 	}
 
+	if cq.c.Explain {
+		respondExplainCommand(w, cq.c)
+		return
+	}
 	start := time.Now()
 	res, err := s.db.Query(r.Context(), cq.c, cq.opts)
 	took := time.Since(start)

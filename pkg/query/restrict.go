@@ -33,6 +33,12 @@ func (p Policy) Active() bool { return len(p.layers) > 0 }
 // Narrow adds a filter evaluated on the previous layer's visible fields,
 // then removes fields from the surviving events.
 func (p Policy) Narrow(filter string, hide []string) (Policy, error) {
+	if len(hide) == 0 {
+		hide = nil
+	}
+	if slices.Contains(hide, ppl.TimestampAlias) {
+		return Policy{}, fmt.Errorf("cannot hide %s", ppl.TimestampAlias)
+	}
 	l := layer{hide: slices.Clone(hide)}
 	if filter == "" && len(hide) == 0 {
 		return Policy{}, fmt.Errorf("restrict requires filter or hide")

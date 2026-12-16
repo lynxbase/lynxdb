@@ -1,6 +1,7 @@
 package rest
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"sort"
@@ -9,7 +10,6 @@ import (
 
 	"github.com/lynxbase/lynxdb/pkg/auth"
 	"github.com/lynxbase/lynxdb/pkg/engine/columnar"
-	"github.com/lynxbase/lynxdb/pkg/query"
 	"github.com/lynxbase/lynxdb/pkg/timerange"
 )
 
@@ -28,7 +28,7 @@ func pplName(name string) (string, error) {
 // runInternalQuery compiles and runs a query the server builds itself over
 // [from, to); a zero end leaves that side open.
 func (s *Server) runInternalQuery(r *http.Request, src string, from, to time.Time) (*columnar.Result, error) {
-	c, err := query.Compile(src)
+	c, err := requestPolicy(r).Compile(src)
 	if err != nil {
 		return nil, err
 	}
@@ -53,9 +53,26 @@ func (s *Server) handleListFields(w http.ResponseWriter, r *http.Request) {
 	prefix := strings.TrimSpace(r.URL.Query().Get("prefix"))
 	byField := map[string][]string{}
 	for _, index := range names {
-		fields, ok := s.db.Fields(index)
-		if !ok {
-			continue
+		var fields []string
+		if requestPolicy(r).Active() {
+			name, err := pplName(index)
+			if err != nil {
+				respondError(w, ErrCodeValidationError, http.StatusBadRequest, err.Error())
+				return
+			}
+			res, err := s.runInternalQuery(r, "describe "+name, time.Time{}, time.Time{})
+			if errors.Is(err, columnar.ErrNoIndex) {
+				continue
+			}
+			if err != nil {
+				respondQueryFailure(w, err)
+				return
+			}
+			for _, v := range res.Values("COLUMN_NAME") {
+				fields = append(fields, v.AsString())
+			}
+		} else {
+			fields, _ = s.db.Fields(index)
 		}
 		for _, f := range fields {
 			if strings.HasPrefix(f, prefix) {

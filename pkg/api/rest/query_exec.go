@@ -24,8 +24,17 @@ type compiledQuery struct {
 
 // compileQuery compiles src and parses the from and to of its request; it
 // writes the error response and reports false when either fails.
-func compileQuery(w http.ResponseWriter, src, from, to string) (*compiledQuery, bool) {
-	c, err := query.Compile(src)
+func compileQuery(w http.ResponseWriter, r *http.Request, src string, req QueryRequest) (*compiledQuery, bool) {
+	p := requestPolicy(r)
+	if req.Restrict != nil {
+		var err error
+		p, err = narrowPolicy(p, req.Restrict)
+		if err != nil {
+			respondError(w, ErrCodeValidationError, http.StatusBadRequest, err.Error())
+			return nil, false
+		}
+	}
+	c, err := p.Compile(src)
 	if err != nil {
 		if _, ok := ppl.AsError(err); ok {
 			respondQueryFailure(w, err)
@@ -34,7 +43,7 @@ func compileQuery(w http.ResponseWriter, src, from, to string) (*compiledQuery, 
 		}
 		return nil, false
 	}
-	opts, err := queryTimeRange(from, to)
+	opts, err := queryTimeRange(req.effectiveFrom(), req.effectiveTo())
 	if err != nil {
 		respondError(w, ErrCodeValidationError, http.StatusBadRequest, err.Error())
 		return nil, false
