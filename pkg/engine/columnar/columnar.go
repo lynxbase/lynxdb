@@ -539,7 +539,7 @@ func (s *stream) Close() error {
 }
 
 // batchOf turns the columns of a result into a batch of the row operators,
-// by the rules of rowsOf.
+// by the rules of rowsOfChecked.
 func batchOf(ctx context.Context, res *exec.Result, schema ir.Schema) (*pipeline.Batch, error) {
 	batch := &pipeline.Batch{Columns: make(map[string][]event.Value, len(res.Columns)), Len: res.Rows}
 	for c := range res.Columns {
