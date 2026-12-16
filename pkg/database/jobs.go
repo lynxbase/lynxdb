@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/lynxbase/lynxdb/pkg/engine/columnar"
+	"github.com/lynxbase/lynxdb/pkg/ir"
 	"github.com/lynxbase/lynxdb/pkg/mem"
 	"github.com/lynxbase/lynxdb/pkg/query"
 )
@@ -26,9 +27,12 @@ const (
 
 // Job is a query that runs apart from the request that started it.
 type Job struct {
-	ID      string
-	Query   string
-	Started time.Time
+	// Plan and PolicyID are fixed at submission, including for detached jobs.
+	Plan     *ir.Plan
+	PolicyID [32]byte
+	ID       string
+	Query    string
+	Started  time.Time
 
 	cancel context.CancelFunc
 	done   chan struct{}
@@ -167,7 +171,7 @@ func (db *DB) Submit(c *query.Compiled, src string, opts QueryOptions) (*Job, er
 		budget = mem.NewBudget(limit, cancel)
 		ctx = mem.WithBudget(ctx, budget)
 	}
-	j := &Job{ID: newJobID(), Query: src, Started: time.Now(), cancel: cancel,
+	j := &Job{Plan: c.Plan, PolicyID: c.PolicyID, ID: newJobID(), Query: src, Started: time.Now(), cancel: cancel,
 		done: make(chan struct{}), state: JobRunning, budget: budget}
 	db.jobs.add(j)
 	if opts.PageBound > 0 {
