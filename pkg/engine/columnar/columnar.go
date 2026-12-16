@@ -197,6 +197,9 @@ func handsOver(plan exec.Node) bool {
 // can run, from a scan upwards, replaced by a scan of that part's rows; root
 // is set for the whole plan, whose rows are the result.
 func (r *run) push(n ir.Node, root bool) (ir.Node, error) {
+	if err := r.ctx.Err(); err != nil {
+		return nil, r.budget.Check(err)
+	}
 	if schema, ok := n.(*ir.SourceSchema); ok && schema.Input != nil {
 		return r.visibleSchema(schema)
 	}
@@ -312,26 +315,10 @@ func (r *run) columnar(n ir.Node, root bool) (*pushed, error) {
 // snapshot returns the rows of the tables that a scan reads, which stay
 // until the query ends; it fails for a name of a table that is not there.
 func (r *run) snapshot(scan *ir.Scan) (*colstore.Snapshot, error) {
-	var snaps []*colstore.Snapshot
-	release := func() {
-		for _, snap := range snaps {
-			snap.Release()
-		}
+	all, err := r.openSnapshot(scan)
+	if err != nil {
+		return nil, err
 	}
-	names, named := r.sources(scan)
-	for _, name := range names {
-		snap, ok := r.tables.Snapshot(name)
-		switch {
-		case ok:
-			snaps = append(snaps, snap)
-		case named[name] && name != defaultIndex:
-			release()
-
-			return nil, fmt.Errorf("%w: %s", ErrNoIndex, name)
-		}
-	}
-	all := colstore.Union(snaps...)
-	release()
 	r.snaps = append(r.snaps, all)
 
 	return all, nil
@@ -453,6 +440,7 @@ type stream struct {
 	plan   exec.Node
 	schema ir.Schema
 
+	parent  context.Context
 	batches chan *pipeline.Batch
 	cancel  context.CancelFunc
 	done    chan struct{}
@@ -465,6 +453,7 @@ func (s *stream) Init(ctx context.Context) error {
 	if s.cancel != nil {
 		return nil
 	}
+	s.parent = ctx
 	ctx, s.cancel = context.WithCancel(ctx)
 	s.batches, s.done = make(chan *pipeline.Batch, 2), make(chan struct{})
 	size := s.r.opts.BatchSize
@@ -475,7 +464,10 @@ func (s *stream) Init(ctx context.Context) error {
 		defer close(s.done)
 		defer close(s.batches)
 		s.err = exec.Each(ctx, s.snap, s.plan, exec.Options{ScanText: s.r.opts.scanText, Workers: s.r.opts.Workers, Budget: s.r.budget}, func(res *exec.Result) error {
-			batch := batchOf(res, s.schema)
+			batch, err := batchOf(ctx, res, s.schema)
+			if err != nil {
+				return err
+			}
 			for from := 0; from < batch.Len; from += size {
 				select {
 				case s.batches <- batch.Slice(from, min(from+size, batch.Len)):
@@ -499,6 +491,14 @@ func (s *stream) Next(ctx context.Context) (*pipeline.Batch, error) {
 	}
 	select {
 	case batch, ok := <-s.batches:
+		// A closed channel and cancellation can both win the select. Only
+		// the private cancellation by Close is normal early termination.
+		if err := ctx.Err(); err != nil {
+			return nil, s.r.budget.Check(err)
+		}
+		if s.parent != nil && s.parent.Err() != nil {
+			return nil, s.r.budget.Check(s.parent.Err())
+		}
 		if ok {
 			return batch, nil
 		}
@@ -534,7 +534,7 @@ func (s *stream) Close() error {
 
 // batchOf turns the columns of a result into a batch of the row operators,
 // by the rules of rowsOf.
-func batchOf(res *exec.Result, schema ir.Schema) *pipeline.Batch {
+func batchOf(ctx context.Context, res *exec.Result, schema ir.Schema) (*pipeline.Batch, error) {
 	batch := &pipeline.Batch{Columns: make(map[string][]event.Value, len(res.Columns)), Len: res.Rows}
 	for c := range res.Columns {
 		name := res.Columns[c].Name
@@ -542,6 +542,9 @@ func batchOf(res *exec.Result, schema ir.Schema) *pipeline.Batch {
 		vals := make([]event.Value, res.Rows)
 		var present []bool
 		for i := range vals {
+			if i&1023 == 0 && ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			v := res.Value(i, c)
 			switch {
 			case v.Kind == exec.KindAny && res.Columns[c].Field:
@@ -569,7 +572,7 @@ func batchOf(res *exec.Result, schema ir.Schema) *pipeline.Batch {
 		}
 	}
 
-	return batch
+	return batch, nil
 }
 
 // describedBlocks is the most blocks of one part that describe opens to
@@ -580,6 +583,9 @@ const describedBlocks = 16
 // order of the fields' names: the table, the field, the type of its values
 // as far as the blocks looked at tell, and its place in that order.
 func (r *run) describe(src ir.Source) ([]map[string]event.Value, error) {
+	if err := r.ctx.Err(); err != nil {
+		return nil, err
+	}
 	snap, ok := r.tables.Snapshot(src.Name)
 	if !ok {
 		return nil, fmt.Errorf("%w: %s", ErrNoIndex, src.Name)
@@ -589,6 +595,9 @@ func (r *run) describe(src ir.Source) ([]map[string]event.Value, error) {
 	var names []string
 	var b part.Block
 	for _, h := range snap.Parts() {
+		if err := r.ctx.Err(); err != nil {
+			return nil, err
+		}
 		paths := h.Paths()
 		for _, path := range paths {
 			if _, seen := kinds[path]; !seen {
@@ -599,6 +608,9 @@ func (r *run) describe(src ir.Source) ([]map[string]event.Value, error) {
 		// The first and the last block, then blocks spread between them.
 		n := h.NumBlocks()
 		for _, i := range spread(n, describedBlocks) {
+			if err := r.ctx.Err(); err != nil {
+				return nil, err
+			}
 			if err := h.OpenBlock(i, &b); err != nil {
 				return nil, err
 			}
@@ -612,6 +624,9 @@ func (r *run) describe(src ir.Source) ([]map[string]event.Value, error) {
 	sort.Strings(names)
 	rows := make([]map[string]event.Value, len(names))
 	for i, name := range names {
+		if i&1023 == 0 && r.ctx.Err() != nil {
+			return nil, r.ctx.Err()
+		}
 		rows[i] = map[string]event.Value{
 			"TABLE_NAME":       event.StringValue(src.Name),
 			"COLUMN_NAME":      event.StringValue(name),
@@ -768,6 +783,9 @@ func (r *run) visibleSchema(schema *ir.SourceSchema) (ir.Node, error) {
 			break
 		}
 		for name, col := range batch.Columns {
+			if err := r.ctx.Err(); err != nil {
+				return nil, err
+			}
 			for i, v := range col {
 				if !batch.IsPresent(name, i) {
 					continue

@@ -26,6 +26,9 @@ var valueSetCardinalityThreshold = 40_000_000
 // rows by a compact ValueSet (ir.InSet) or a literal InList. It returns the
 // warnings of the subqueries too.
 func resolved(r *run, n ir.Node) (ir.Node, []string, error) {
+	if err := r.ctx.Err(); err != nil {
+		return nil, nil, err
+	}
 	var failed error
 	var warnings []string
 	out := ir.Transform(n, func(node ir.Node) ir.Node {
@@ -35,6 +38,9 @@ func resolved(r *run, n ir.Node) (ir.Node, []string, error) {
 		answer := func(e ir.Expr) ir.Expr {
 			sq, ok := e.(*ir.Subquery)
 			if !ok || failed != nil {
+				return e
+			}
+			if failed = r.ctx.Err(); failed != nil {
 				return e
 			}
 			res, warned, err := answered(r, sq, node)
@@ -452,6 +458,10 @@ func (r *run) openSnapshot(scan *ir.Scan) (*colstore.Snapshot, error) {
 	}
 	names, named := r.sources(scan)
 	for _, name := range names {
+		if err := r.ctx.Err(); err != nil {
+			release()
+			return nil, err
+		}
 		snap, ok := r.tables.Snapshot(name)
 		switch {
 		case ok:
@@ -556,6 +566,10 @@ func (r *run) partitionedSemiJoin(innerSnap *colstore.Snapshot, innerExecPlan ex
 		stride := 64 / rounds
 		tooLarge := false
 		for round := 0; round < rounds; round++ {
+			if err := r.ctx.Err(); err != nil {
+				dst.Release()
+				return nil, err
+			}
 			start := round * stride
 			end := start + stride
 			capKeys := threshold
