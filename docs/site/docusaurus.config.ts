@@ -209,6 +209,10 @@ const config: Config = {
               label: 'Releases',
               href: 'https://github.com/lynxbase/lynxdb/releases',
             },
+            {
+              label: 'Benchmarks',
+              href: 'https://benchmark.lynxdb.org/systems',
+            },
           ],
         },
       ],
