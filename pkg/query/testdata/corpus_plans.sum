@@ -8,7 +8,7 @@ a348ee0b39ebef36	source=otellogs | where severityText = 'ERROR' | stats count() 
 5a536273d9bf5e0a	source=otellogs | where severityText IN ('ERROR', 'WARN') | eval error_count = IF(severityText = 'ERROR', 1, 0), warn_count = IF(severityText = 'WARN', 1, 0) | stats sum(error_count) as errors, sum(warn_count) as warnings by `resource.attributes.service.name` | sort `resource.attributes.service.name` | fields `resource.attributes.service.name`, errors, warnings | addtotals col=true labelfield='resource.attributes.service.name' label='Total'
 ec41452843a682a8	source=otellogs | where severityText IN ('ERROR', 'WARN') | eval error_count = IF(severityText = 'ERROR', 1, 0), warn_count = IF(severityText = 'WARN', 1, 0) | stats sum(error_count) as errors, sum(warn_count) as warnings by `resource.attributes.service.name` | sort `resource.attributes.service.name` | fields `resource.attributes.service.name`, errors, warnings | addtotals row=true fieldname='total_issues'
 62654dae6a87baec	source=otellogs | where severityText IN ('ERROR', 'WARN') | eval error_count = IF(severityText = 'ERROR', 1, 0), warn_count = IF(severityText = 'WARN', 1, 0) | stats sum(error_count) as errors, sum(warn_count) as warnings by `resource.attributes.service.name` | sort `resource.attributes.service.name` | fields `resource.attributes.service.name`, errors, warnings | addtotals errors, warnings row=true col=true fieldname='Row Total' label='Sum' labelfield='Column Total'
-acc402a6ba7f8135	source=otellogs | where severityText = 'ERROR' | stats count() as error_count by `resource.attributes.service.name` | sort - error_count | append [ source=otellogs | where severityText = 'WARN' | stats count() as warn_count by `resource.attributes.service.name` ] | sort `resource.attributes.service.name` | fields `resource.attributes.service.name`, error_count, warn_count
+de423fc11319ffe3	source=otellogs | where severityText = 'ERROR' | stats count() as error_count by `resource.attributes.service.name` | sort - error_count | append [ source=otellogs | where severityText = 'WARN' | stats count() as warn_count by `resource.attributes.service.name` ] | sort `resource.attributes.service.name` | fields `resource.attributes.service.name`, error_count, warn_count
 bc976dd852e1b10d	source=otellogs | stats count() as log_count by severityText | sort - log_count | append [ source=otellogs | stats count() as log_count | eval severityText = 'ALL' ] | fields severityText, log_count
 72ebf7df664aec26	source=otellogs | stats count() as total_logs by `resource.attributes.service.name` | sort `resource.attributes.service.name` | appendcol [ where severityText = 'ERROR' | stats count() as error_count by `resource.attributes.service.name` | sort `resource.attributes.service.name` ] | fields `resource.attributes.service.name`, total_logs, error_count
 481b391c72d1680f	source=otellogs | where severityText = 'ERROR' | fields `resource.attributes.service.name`, severityText, body | sort `resource.attributes.service.name` | appendcol [ where severityText = 'ERROR' | stats count() as total_errors ] | appendcol [ where severityText = 'ERROR' | stats distinct_count(`resource.attributes.service.name`) as services_affected ] | head 4
@@ -66,8 +66,8 @@ d2412d0582988378	describe accounts
 b3e9989c8758ea77	source=otellogs | eval is_critical = IF(severityNumber >= 17, 'yes', 'no') | dedup severityText | sort severityNumber | fields severityText, is_critical
 980e9c4a5727e4fc	source=otellogs | eval is_error = severityNumber >= 17, is_traced = LENGTH(traceId) > 0 | where is_error = true | sort `resource.attributes.service.name` | fields `resource.attributes.service.name`, is_error, is_traced
 ffe76b938a4c5a03	source=otellogs | where severityText IN ('ERROR', 'WARN') | eval formatted = '[' + severityText + '] ' + body | sort severityNumber, `resource.attributes.service.name` | fields formatted | head 3
-5287f49d76bcdfa2	source=otellogs | eventstats count() as service_total by `resource.attributes.service.name` | where severityText = 'ERROR' | sort `resource.attributes.service.name` | fields severityText, `resource.attributes.service.name`, service_total, body | head 3
-cfcc0bd09fbcbcf7	source=otellogs | where severityText = 'ERROR' | eventstats avg(severityNumber) as avg_sev, count() as error_count by `resource.attributes.service.name` | sort `resource.attributes.service.name` | fields `resource.attributes.service.name`, severityNumber, avg_sev, error_count
+5717c3e12a7e4db3	source=otellogs | eventstats count() as service_total by `resource.attributes.service.name` | where severityText = 'ERROR' | sort `resource.attributes.service.name` | fields severityText, `resource.attributes.service.name`, service_total, body | head 3
+b6ab7d6719a7ac5f	source=otellogs | where severityText = 'ERROR' | eventstats avg(severityNumber) as avg_sev, count() as error_count by `resource.attributes.service.name` | sort `resource.attributes.service.name` | fields `resource.attributes.service.name`, severityNumber, avg_sev, error_count
 873d8a5dc7d6d45d	source=otellogs | eventstats bucket_nullable=false count() as scope_count by instrumentationScope.name | where severityText = 'ERROR' | sort `resource.attributes.service.name` | fields `resource.attributes.service.name`, `instrumentationScope.name`, scope_count
 499013eff7ab42fe	source=otellogs | where severityText = 'WARN' | stats list(`resource.attributes.service.name`) as services by severityText | expand services as service | fields severityText, service
 f2828e84f1bcf1e0	explain source=state_country | where country = 'USA' OR country = 'England' | stats count() by country
@@ -112,17 +112,17 @@ c8b3ac800719a46e	source=otellogs | where LIKE(body, '%ms%') | grok body '%{NUMBE
 92a6d62478cc1da9	source=otellogs | where severityText IN ('ERROR', 'WARN') | sort - severityNumber, `resource.attributes.service.name` | fields severityText, `resource.attributes.service.name`, body | head
 5469a42368b55eb2	source=otellogs | where severityText IN ('ERROR', 'WARN') | sort - severityNumber, `resource.attributes.service.name` | fields severityText, `resource.attributes.service.name`, body | head 3
 a44c239ecaf46ce8	source=otellogs | where severityText IN ('ERROR', 'WARN') | sort - severityNumber, `resource.attributes.service.name` | fields severityText, `resource.attributes.service.name`, body | head 3 from 2
-40d35abc9b43cf70	source = state_country | inner join left=a right=b ON a.name = b.name occupation | stats avg(salary) by span(age, 10) as age_span, b.country
-e170bc2ab4242357	source = state_country as a | where country = 'USA' OR country = 'England' | left join ON a.name = b.name [ source = occupation | where salary > 0 | fields name, country, salary | sort salary | head 3 ] as b | stats avg(salary) by span(age, 10) as age_span, b.country
-783f3be7672b8257	source = state_country | where country = 'USA' OR country = 'England' | join type=left overwrite=true name [ source = occupation | where salary > 0 | fields name, country, salary | sort salary | head 3 ] | stats avg(salary) by span(age, 10) as age_span, country
-921c560505d6774c	source = state_country | join type=inner overwrite=false max=1 name occupation | stats avg(salary) by span(age, 10) as age_span, country
+9f9b543c594017b6	source = state_country | inner join left=a right=b ON a.name = b.name occupation | stats avg(salary) by span(age, 10) as age_span, b.country
+ac01e70e7b57a7ad	source = state_country as a | where country = 'USA' OR country = 'England' | left join ON a.name = b.name [ source = occupation | where salary > 0 | fields name, country, salary | sort salary | head 3 ] as b | stats avg(salary) by span(age, 10) as age_span, b.country
+26ed0d5d075eb33b	source = state_country | where country = 'USA' OR country = 'England' | join type=left overwrite=true name [ source = occupation | where salary > 0 | fields name, country, salary | sort salary | head 3 ] | stats avg(salary) by span(age, 10) as age_span, country
+7527ac5e6bab0b7a	source = state_country | join type=inner overwrite=false max=1 name occupation | stats avg(salary) by span(age, 10) as age_span, country
 b051d90acb058aff	source=iris_data | fields sepal_length_in_cm, sepal_width_in_cm, petal_length_in_cm, petal_width_in_cm | kmeans centroids=3
-ccee076a971c9bca	source = worker | LOOKUP work_information uid AS id REPLACE department | fields id, name, occupation, country, salary, department | sort id
-5c32f1247bad2290	source = worker | LOOKUP work_information uid AS id REPLACE department AS country | fields id, name, occupation, salary, country | sort id
-7a4e89b0d29d6f02	source = worker | LOOKUP work_information uid AS id APPEND department AS country | fields id, name, occupation, salary, country | sort id
+9eb099cfa25dcbfb	source = worker | LOOKUP work_information uid AS id REPLACE department | fields id, name, occupation, country, salary, department | sort id
+e169c06d639dc4a3	source = worker | LOOKUP work_information uid AS id REPLACE department AS country | fields id, name, occupation, salary, country | sort id
+aa1f091eef7d330f	source = worker | LOOKUP work_information uid AS id APPEND department AS country | fields id, name, occupation, salary, country | sort id
 da341c2258079024	source = worker | LOOKUP work_information uid AS id, name | fields id, name, occupation, country, salary, department | sort id
-8e8536610aac470b	source = worker | LOOKUP work_information name REPLACE occupation AS new_col | fields id, name, occupation, country, salary, new_col | sort id
-c9e0fa5e91eddd4a	source = worker | LOOKUP work_information uid AS id OUTPUT department | fields id, name, occupation, country, salary, department | sort id
+1117bd7c08457415	source = worker | LOOKUP work_information name REPLACE occupation AS new_col | fields id, name, occupation, country, salary, new_col | sort id
+7607aa9c02f8090b	source = worker | LOOKUP work_information uid AS id OUTPUT department | fields id, name, occupation, country, salary, department | sort id
 1fc85785310f97a0	makeresults count=5
 5c731eaf7b1f797b	makeresults | eval message="hello"
 b77c35d3aaee3bff	makeresults format=json data='[{"name":"John","age":35},{"name":"Sarah","age":39}]'
@@ -138,7 +138,7 @@ f875412d7aaa6d8d	source=nyc_taxi | fields category, value | ml action='train' al
 cb3da9a3d8e711af	source=iris_data | fields sepal_length_in_cm, sepal_width_in_cm, petal_length_in_cm, petal_width_in_cm | ml action='train' algorithm='kmeans' centroids=3
 681952ee930c42ac	| multisearch [search source=otellogs | where severityText = 'ERROR' | eval env = 'errors' | fields env, `resource.attributes.service.name`, body] [search source=otellogs | where severityText = 'DEBUG' | eval env = 'debug' | fields env, `resource.attributes.service.name`, body] | sort env, `resource.attributes.service.name`
 2affa7d6b84f0ff4	| multisearch [search source=otellogs | where severityNumber >= 17 | eval tier = "critical" | fields severityText, severityNumber, tier] [search source=otellogs | where severityNumber < 17 AND severityNumber >= 13 | eval tier = "warning" | fields severityText, severityNumber, tier] | sort - severityNumber
-d606ac65d2fee525	| multisearch [search source=time_data | where category IN ("A", "B")] [search source=time_data2 | where category IN ("E", "F")] | fields @timestamp, category, value, timestamp | head 5
+9cd7d9d71989eaa5	| multisearch [search source=time_data | where category IN ("A", "B")] [search source=time_data2 | where category IN ("E", "F")] | fields @timestamp, category, value, timestamp | head 5
 48c3c8f9171517be	| multisearch [search source=otellogs | where severityText = 'ERROR' | eval needs_page = "yes" | fields severityText, `resource.attributes.service.name`, needs_page] [search source=otellogs | where severityText = 'WARN' | fields severityText, `resource.attributes.service.name`] | sort `resource.attributes.service.name` | head 5
 79e87473499b6ecf	source=mvcombine_data | where ip='10.0.0.1' and bytes=100 and tags='t1' | fields ip, bytes, tags, packets_str | mvcombine packets_str
 699e5f1c92b684c8	source=mvcombine_data | where bytes=700 and tags='t7' | fields ip, bytes, tags, packets_str | sort ip, packets_str | mvcombine packets_str | sort ip
@@ -267,13 +267,13 @@ ba4ba97f4a41a32b	source = table | streamstats min(c), max(c) by b
 51fbe1a169447c59	source = table | streamstats current=false window=2 global=false avg(a) by b
 e5ea5db416881bde	source = table | streamstats window=2 reset_before=a>31 avg(b)
 023514adc989bc7d	source = table | streamstats current=false reset_after=a>31 avg(b) by c
-caf91cca1e77e57a	source=otellogs | where severityText IN ('ERROR', 'WARN') | sort `resource.attributes.service.name` | streamstats count() as running_count by `resource.attributes.service.name` | fields `resource.attributes.service.name`, severityText, running_count
-b7586d30589ec761	source=otellogs | sort @timestamp | streamstats current=false window=2 max(severityNumber) as prev_max_severity | fields @timestamp, severityText, severityNumber, prev_max_severity | head 6
+47dcfa27bd50d45b	source=otellogs | where severityText IN ('ERROR', 'WARN') | sort `resource.attributes.service.name` | streamstats count() as running_count by `resource.attributes.service.name` | fields `resource.attributes.service.name`, severityText, running_count
+dcfd5dc1be2bd7cf	source=otellogs | sort @timestamp | streamstats current=false window=2 max(severityNumber) as prev_max_severity | fields @timestamp, severityText, severityNumber, prev_max_severity | head 6
 3ce6edc3a6041f8c	source=state_country | streamstats window=2 global=true avg(age) as running_avg by country
 95f3d37ace10dcd4	source=state_country | streamstats window=2 global=false avg(age) as running_avg by country
 b5ce94d7894d03c0	source=state_country | streamstats current=false reset_before=age>34 reset_after=age<25 avg(age) as avg_age by country
 2a0851d48a0c84ee	source=accounts | streamstats bucket_nullable=false count() as cnt by employer | fields account_number, firstname, employer, cnt
-f4eaee1bc881218e	source=accounts | streamstats bucket_nullable=true count() as cnt by employer | fields account_number, firstname, employer, cnt
+318c9462f39f3fc3	source=accounts | streamstats bucket_nullable=true count() as cnt by employer | fields account_number, firstname, employer, cnt
 a31e57c6ecc1ba00	source = outer | where a in [ source = inner | fields b ]
 066dcd68647e3949	source = outer | where (a) in [ source = inner | fields b ]
 a5f20a8ce694ed27	source = outer | where (a,b,c) in [ source = inner | fields d,e,f ]
@@ -346,12 +346,12 @@ dbcb9933de62f997	source=otellogs | top usenull=false instrumentationScope.name
 14ae85123963c81d	source=otellogs | top usenull=true instrumentationScope.name
 17feaaf76fa45b32	source=otellogs | stats count() as log_count by severityText | sort severityText | transpose
 4a6ff32edcafff76	source=otellogs | stats count() as log_count by severityText | sort severityText | transpose 3
-09ea1a57f6af3357	source=otellogs | sort `@timestamp` | trendline sma(3, severityNumber) as sev_trend | fields severityText, severityNumber, sev_trend | head 6
-736786ec99ba3e01	source=otellogs | sort `@timestamp` | trendline wma(3, severityNumber) as wma_trend | fields severityText, severityNumber, wma_trend | head 6
+65dc994c9307e2fb	source=otellogs | sort `@timestamp` | trendline sma(3, severityNumber) as sev_trend | fields severityText, severityNumber, sev_trend | head 6
+c11d86d19b9a5011	source=otellogs | sort `@timestamp` | trendline wma(3, severityNumber) as wma_trend | fields severityText, severityNumber, wma_trend | head 6
 b4cddd94a2541760	| union [search source=accounts | where age < 30 | eval age_group = "young" | fields firstname, age, age_group] [search source=accounts | where age >= 30 | eval age_group = "adult" | fields firstname, age, age_group] | sort age
-17944b1e9a659393	| union [search source=accounts | where balance > 30000] [search source=accounts | where age < 30] | fields firstname, age, balance | sort balance desc
-95cdbfda2f3b6a60	search source=accounts | where age > 30 | union [search source=accounts | where age < 30] | fields firstname, age | sort age
-9e1f3ef464e75295	| union maxout=3 [search source=accounts | where balance > 20000] [search source=accounts | where age > 30] | fields firstname, age, balance
+e13de6b9b060302a	| union [search source=accounts | where balance > 30000] [search source=accounts | where age < 30] | fields firstname, age, balance | sort balance desc
+d2e83dd9b54ba810	search source=accounts | where age > 30 | union [search source=accounts | where age < 30] | fields firstname, age | sort age
+30a4b3d492aadf8a	| union maxout=3 [search source=accounts | where balance > 20000] [search source=accounts | where age > 30] | fields firstname, age, balance
 fb319d4dadb2af01	| union [search source=accounts | where balance > 20000 | eval query_type = "high_balance" | fields firstname, balance, query_type] [search source=accounts | where balance > 0 AND balance <= 20000 | eval query_type = "regular" | fields firstname, balance, query_type] | sort balance desc
 2accb5a626ef9b39	source=otellogs | where severityNumber > 9 | sort severityNumber, `resource.attributes.service.name` | fields severityText, severityNumber, `resource.attributes.service.name`
 e9ace3d4a2352611	source=otellogs | where severityNumber >= 17 AND `resource.attributes.service.name` = 'payment' | fields severityText, severityNumber, `resource.attributes.service.name`
