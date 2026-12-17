@@ -484,6 +484,7 @@ func layoutName(key []string) string {
 // named by LYNXDB_LOGSBENCH_FILE, for loading into other systems, and
 // reports its size and what zstd makes of it.
 func TestLogsBenchFile(t *testing.T) {
+	t.Parallel()
 	if os.Getenv("LYNXDB_LOGSBENCH_FILE") == "" || os.Getenv("LYNXDB_LOGSBENCH") != "" {
 		t.Skip("set LYNXDB_LOGSBENCH_FILE alone to write the stream of the logs benchmark")
 	}
@@ -508,6 +509,7 @@ func TestLogsBenchFile(t *testing.T) {
 // of timed runs (7) and LYNXDB_LOGSBENCH_PROFILE names a directory that
 // receives a CPU profile per query and layout.
 func TestLogsBench(t *testing.T) {
+	t.Parallel()
 	if os.Getenv("LYNXDB_LOGSBENCH") == "" {
 		t.Skip("set LYNXDB_LOGSBENCH to run the logs benchmark")
 	}

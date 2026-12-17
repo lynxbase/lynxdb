@@ -14,6 +14,7 @@ import (
 // words (even under scanText), and wantedAhead returns UsePresence for
 // non-filter paths that do not read values.
 func TestQueryUsePresence(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		agg    *aggPlan
 		dedup  *dedupPlan
@@ -66,6 +67,7 @@ func TestQueryUsePresence(t *testing.T) {
 }
 
 func TestCompiledPresencePathsUsePresence(t *testing.T) {
+	t.Parallel()
 	batch := shred.NewBatch(shred.Options{})
 	for _, doc := range []string{
 		`{"ts":1,"leaf":"a","reply":{"parent":{"uri":"u1","cid":"c1"}}}`,

@@ -13,6 +13,7 @@ import (
 // 5 = timeout, 6 = no results (--fail-on-empty), 7 = auth.
 
 func TestExit0_QueryFile(t *testing.T) {
+	t.Parallel()
 	r := runLynxDB(t, "query", "--file", testdataLog("access.log"),
 		"--format", "json", "source=main | stats count() as count")
 
@@ -22,6 +23,7 @@ func TestExit0_QueryFile(t *testing.T) {
 }
 
 func TestExit0_Version(t *testing.T) {
+	t.Parallel()
 	r := runLynxDB(t, "version")
 
 	if r.ExitCode != 0 {
@@ -30,6 +32,7 @@ func TestExit0_Version(t *testing.T) {
 }
 
 func TestExit0_Help(t *testing.T) {
+	t.Parallel()
 	r := runLynxDB(t, "--help")
 
 	if r.ExitCode != 0 {
@@ -38,6 +41,7 @@ func TestExit0_Help(t *testing.T) {
 }
 
 func TestExit_UnknownFlag(t *testing.T) {
+	t.Parallel()
 	r := runLynxDB(t, "status", "--nonexistent-flag-xyz")
 
 	if r.ExitCode == 0 {
@@ -49,6 +53,7 @@ func TestExit_UnknownFlag(t *testing.T) {
 // the server even when standard input is not a terminal, and that the
 // connection error shows how to query standard input instead.
 func TestExit3_ServerQueryIgnoresStdin(t *testing.T) {
+	t.Parallel()
 	r := runLynxDBWithStdin(t, `{"status":503}`+"\n",
 		"--server", "http://127.0.0.1:1", "query", "source=web | stats count()")
 
@@ -65,6 +70,7 @@ func TestExit3_ServerQueryIgnoresStdin(t *testing.T) {
 // input file does not exist and no server listens, so the code also shows
 // that nothing loads and no request is sent.
 func TestExit2_TimeFlags(t *testing.T) {
+	t.Parallel()
 	missing := filepath.Join(t.TempDir(), "missing.log")
 	for _, c := range []struct {
 		args []string
@@ -99,6 +105,7 @@ func TestExit2_TimeFlags(t *testing.T) {
 // TestExit2_FieldValuesTimeFlags pins that fields --values refuses its time
 // flags as query does, before a request.
 func TestExit2_FieldValuesTimeFlags(t *testing.T) {
+	t.Parallel()
 	r := runLynxDB(t, "--server", "http://127.0.0.1:1", "fields", "status", "--values", "--since", "1h", "--to", "now")
 	if r.ExitCode != 2 {
 		t.Errorf("exit code %d, want 2 (usage)\nstderr: %s", r.ExitCode, r.Stderr)
@@ -109,6 +116,7 @@ func TestExit2_FieldValuesTimeFlags(t *testing.T) {
 }
 
 func TestExit3_ConnectionRefused(t *testing.T) {
+	t.Parallel()
 	// Port 1 is almost certainly not listening.
 	r := runLynxDB(t, "--server", "http://127.0.0.1:1", "status")
 
@@ -118,6 +126,7 @@ func TestExit3_ConnectionRefused(t *testing.T) {
 }
 
 func TestExit4_ParseError_FileMode(t *testing.T) {
+	t.Parallel()
 	r := runLynxDB(t, "query", "--file", testdataLog("access.log"), "source=main | where")
 
 	if r.ExitCode != 4 {
@@ -126,6 +135,7 @@ func TestExit4_ParseError_FileMode(t *testing.T) {
 }
 
 func TestExit4_ParseError_ServerMode(t *testing.T) {
+	t.Parallel()
 	srv := startServer(t)
 
 	r := runLynxDB(t, "--server", srv.BaseURL, "query", "--format", "json", "source=main | where")
@@ -136,6 +146,7 @@ func TestExit4_ParseError_ServerMode(t *testing.T) {
 }
 
 func TestExit6_FailOnEmpty(t *testing.T) {
+	t.Parallel()
 	r := runLynxDB(t, "query", "--file", testdataLog("access.log"),
 		"--format", "json", "--fail-on-empty",
 		`source=main | where level = "NONEXISTENT_LEVEL_XYZ"`)
@@ -146,6 +157,7 @@ func TestExit6_FailOnEmpty(t *testing.T) {
 }
 
 func TestExit_ConnectionRefused_NonZero(t *testing.T) {
+	t.Parallel()
 	r := runLynxDB(t, "--server", "http://127.0.0.1:1", "status")
 
 	if r.ExitCode == 0 {
@@ -154,6 +166,7 @@ func TestExit_ConnectionRefused_NonZero(t *testing.T) {
 }
 
 func TestExit_ParseError_StderrHasMessage(t *testing.T) {
+	t.Parallel()
 	r := runLynxDB(t, "query", "--file", testdataLog("access.log"), "source=main | where")
 
 	if r.ExitCode != 4 {

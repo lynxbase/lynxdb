@@ -43,6 +43,7 @@ func lines(index string, from, n int) []byte {
 }
 
 func TestDatabaseKeepsIndexesAcrossOpens(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	db, err := Open(testConfig(dir))
 	if err != nil {
@@ -122,6 +123,7 @@ func TestDatabaseKeepsIndexesAcrossOpens(t *testing.T) {
 }
 
 func TestDatabaseTakesAppendsAndQueriesAtOnce(t *testing.T) {
+	t.Parallel()
 	db, err := Open(testConfig(""))
 	if err != nil {
 		t.Fatal(err)
@@ -165,6 +167,7 @@ func appendTo(db *DB, index string, lines []byte) (int64, error) {
 }
 
 func TestQueryReadsBufferedIndexes(t *testing.T) {
+	t.Parallel()
 	db, err := Open(testConfig(t.TempDir()))
 	if err != nil {
 		t.Fatal(err)
@@ -191,5 +194,61 @@ func TestQueryReadsBufferedIndexes(t *testing.T) {
 	}
 	if parts("db") != 0 || parts("web-eu") != 0 {
 		t.Fatalf("parts after a query of all three: db %d, web-eu %d", parts("db"), parts("web-eu"))
+	}
+}
+
+func TestFirstLoadPublishesOnlyCommittedRows(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	db, err := Open(testConfig(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	failed := errors.New("bad row group")
+	err = db.Load(t.Context(), "web", 0, 1, func(l *colstore.Loader) error {
+		b := l.Batch()
+		if err := b.AddJSON([]byte(`{"n":1}`), l.At); err != nil {
+			return err
+		}
+		if err := l.Put(b); err != nil {
+			return err
+		}
+		if _, ok := db.Index("web"); ok {
+			t.Error("uncommitted index is visible")
+		}
+		// An append to another index can finish while this one is undecided.
+		if _, err := appendTo(db, "other", lines("other", 0, 1)); err != nil {
+			return err
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		if err := db.Load(ctx, "web", 0, 1, func(*colstore.Loader) error {
+			return errors.New("a second writer acquired the same name")
+		}); !errors.Is(err, context.Canceled) {
+			t.Errorf("waiting for web: %v", err)
+		}
+
+		return failed
+	})
+	if !errors.Is(err, failed) {
+		t.Fatalf("first load: %v", err)
+	}
+	if got := fmt.Sprint(db.Names()); got != "[other]" {
+		t.Fatalf("indexes after failed load: %s", got)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(testConfig(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	if got := fmt.Sprint(reopened.Names()); got != "[other]" {
+		t.Fatalf("indexes after restart: %s", got)
+	}
+	if _, created, err := reopened.Create("web", Settings{TimeFields: []string{"when"}}); err != nil || !created {
+		t.Fatalf("create after failed load: created %v, %v", created, err)
 	}
 }

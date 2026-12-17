@@ -3,7 +3,7 @@ package part
 import (
 	"bytes"
 	"fmt"
-	"math/rand"
+	"math/rand/v2"
 	"testing"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
@@ -51,6 +51,7 @@ func stampWord(i int) uint64 {
 }
 
 func TestPathsWithoutWordsStayOutOfTheFilters(t *testing.T) {
+	t.Parallel()
 	p := noWordsPart(t, 0, Options{NoWords: []string{"stamp"}})
 	stamp, _ := p.PathID("stamp")
 	msg, _ := p.PathID("msg")
@@ -87,20 +88,22 @@ func TestPathsWithoutWordsStayOutOfTheFilters(t *testing.T) {
 // The block of recent fields, which a query of the newest events reads
 // instead of its part, has the part's paths without words.
 func TestRecentFieldsKeepPathsWithoutWords(t *testing.T) {
+	t.Parallel()
 	var data bytes.Buffer
 	w := NewWriter(&data, Options{Ordered: true, SortKey: []string{"key"}, NoWords: []string{"stamp"}})
-	rng := rand.New(rand.NewSource(18))
+	rng := rand.NewChaCha8([32]byte{18})
 	batch := shred.NewBatch(shred.Options{})
-	noise := make([]byte, 2048)
+	// The recent fields must fit in 1/1024 of the encoded part.
+	noise := make([]byte, 1024)
 	const rows = 8192
 	for block := range 2 {
 		batch.Reset()
 		for row := range rows {
-			_, _ = rng.Read(noise)
 			batch.Col("key", vec.KindString).AppendBytes(row, []byte("k"))
 			batch.Col("stamp", vec.KindString).AppendBytes(row, fmt.Appendf(nil, "2026-01-15T08:00:00.%09dZ", block*rows+row))
 			// The newest rows, whose fields the block keeps, are small.
 			if block == 0 || row < rows-512 {
+				_, _ = rng.Read(noise)
 				batch.Col("payload", vec.KindString).AppendBytes(row, noise)
 			}
 			batch.Times = append(batch.Times, int64(block*rows+row))
@@ -137,6 +140,7 @@ func TestRecentFieldsKeepPathsWithoutWords(t *testing.T) {
 // A merge that takes blocks whose filters lack the words of a path keeps
 // the path without words, so that a search by its name never skips them.
 func TestMergesKeepPathsWithoutWords(t *testing.T) {
+	t.Parallel()
 	without := noWordsPart(t, 0, Options{NoWords: []string{"stamp"}})
 	with := noWordsPart(t, 3000, Options{})
 	var buf bytes.Buffer

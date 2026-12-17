@@ -1,7 +1,6 @@
 package rest
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -60,7 +59,7 @@ func validateQueryFormat(format string) error {
 	return errors.New(apicontracts.UnsupportedQueryFormatMessage(format))
 }
 
-// handleQueryGet is the GET variant for simple queries (query params: q, from, to, limit, format).
+// handleQueryGet is the GET variant for simple queries (query params: q, from, to, limit, format, timeout).
 func (s *Server) handleQueryGet(w http.ResponseWriter, r *http.Request) {
 	if !s.requireScope(w, r, auth.ScopeQuery) {
 		return
@@ -94,6 +93,10 @@ func (s *Server) handleQueryGet(w http.ResponseWriter, r *http.Request) {
 		To:     r.URL.Query().Get("to"),
 		Format: format,
 	}
+	if err := req.Timeout.fromURL(r.URL.Query()); err != nil {
+		respondError(w, ErrCodeValidationError, http.StatusBadRequest, err.Error())
+		return
+	}
 	for name, dst := range map[string]*int{"offset": &req.Offset, "limit": &req.Limit} {
 		if value := r.URL.Query().Get(name); value != "" {
 			n, err := strconv.Atoi(value)
@@ -113,9 +116,7 @@ func (s *Server) handleQuery(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req QueryRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		respondError(w, ErrCodeInvalidJSON, http.StatusBadRequest, "invalid JSON")
-
+	if !decodeQuery(w, r, &req) {
 		return
 	}
 	if err := validateQueryFormat(req.Format); err != nil {
@@ -140,7 +141,7 @@ func (s *Server) executeQuery(w http.ResponseWriter, r *http.Request, req QueryR
 	if !s.checkQueryLength(w, src) {
 		return
 	}
-	cq, ok := compileQuery(w, src, req.effectiveFrom(), req.effectiveTo())
+	cq, ok := compileQuery(w, r, src, req)
 	if !ok {
 		return
 	}
@@ -164,7 +165,7 @@ func (s *Server) executeQuery(w http.ResponseWriter, r *http.Request, req QueryR
 
 	job, err := s.submit(cq)
 	if err != nil {
-		respondQueryFailure(w, err)
+		respondQueryFailure(w, err, cq.c.PolicyID != [32]byte{})
 		return
 	}
 
@@ -182,32 +183,38 @@ func (s *Server) executeQuery(w http.ResponseWriter, r *http.Request, req QueryR
 		return
 	}
 
-	timer := time.NewTimer(wait)
-	defer timer.Stop()
+	// If the deadline comes first (including a tie), wait through cleanup
+	// so the caller receives the execution error even when the timer runs late.
+	if timeout := job.Timeout(); timeout == 0 || wait < timeout {
+		timer := time.NewTimer(wait)
+		defer timer.Stop()
+		select {
+		case <-job.Done():
+		case <-r.Context().Done():
+		case <-timer.C:
+			if r.Context().Err() == nil && job.Detach() {
+				writeJobHandle(w, job)
+				return
+			}
+		}
+	}
 	select {
 	case <-job.Done():
 	case <-r.Context().Done():
 		job.Cancel()
 		s.db.Answered(job)
 		return
-	case <-timer.C:
-		// A job that ended as the timer fired is answered in full.
-		if job.Detach() {
-			writeJobHandle(w, job)
-			return
-		}
-		<-job.Done()
 	}
 	res, err := job.Result()
 	// The request takes the whole answer, so nothing reads the job later.
 	s.db.Answered(job)
 	if err != nil {
-		respondQueryFailure(w, err)
+		respondQueryFailure(w, err, cq.c.PolicyID != [32]byte{})
 		return
 	}
 	st := job.Status()
 	meta := []MetaOpt{WithTook(st.Elapsed), WithQueryID(job.ID), WithRowCount(st.Rows, st.RowsPartial), WithWarnings(res.Warnings)}
-	if stats, ok := res.Stats(); ok {
+	if stats, ok := res.Stats(); ok && cq.c.PolicyID == [32]byte{} {
 		meta = append(meta, WithStats(stats))
 	}
 	respondRawData(w, http.StatusOK,
@@ -228,11 +235,12 @@ func respondExplainCommand(w http.ResponseWriter, c *query.Compiled) {
 
 // writeJobHandle writes 202 Accepted with the handle of a running job.
 func writeJobHandle(w http.ResponseWriter, job *database.Job) {
+	st := job.Status()
 	respondData(w, http.StatusAccepted, map[string]interface{}{
 		"type":     "job",
 		"job_id":   job.ID,
-		"status":   string(database.JobRunning),
-		"progress": jobProgress(job.Status()),
+		"status":   string(st.State),
+		"progress": jobProgress(st),
 	}, WithQueryID(job.ID))
 }
 
@@ -317,7 +325,9 @@ func appendEventsData(dst []byte, res *columnar.Result, limit, offset int) []byt
 // appendAggregateData appends {"type":"aggregate","columns":[...],"rows":[[...]],
 // "total_rows":N,"has_more":b}.
 func appendAggregateData(dst []byte, res *columnar.Result, limit, offset int) []byte {
-	rows := res.Maps()
+	// Concurrent polls must not share the lazy row map cache.
+	view := *res
+	rows := view.Maps()
 	start, end, hasMore := pageRange(len(rows), limit, offset)
 	cols := resultColumns(res.Columns, rows[start:end])
 	dst = append(dst, `{"type":"aggregate","columns":[`...)

@@ -42,6 +42,7 @@ lynxdb query 'source=main level=ERROR | stats count() by host'
 
 | Variable | Key | Default |
 |----------|-----|---------|
+| `LYNXDB_STORAGE_MIN_FREE_SPACE` | `storage.min_free_space` | `0` (disabled) |
 | `LYNXDB_STORAGE_PARTITION` | `storage.partition` | `24h` |
 | `LYNXDB_STORAGE_FLUSH_INTERVAL` | `storage.flush_interval` | `0s` (one second) |
 | `LYNXDB_STORAGE_TIME_FIELDS` | `storage.time_fields` | `_time,timestamp,@timestamp,time,ts` |
@@ -53,6 +54,7 @@ lynxdb query 'source=main level=ERROR | stats count() by host'
 
 | Variable | Key | Default |
 |----------|-----|---------|
+| `LYNXDB_QUERY_TIMEOUT` | `query.timeout` | `5m` |
 | `LYNXDB_QUERY_SYNC_TIMEOUT` | `query.sync_timeout` | `30s` |
 | `LYNXDB_QUERY_JOB_TTL` | `query.job_ttl` | `5m` |
 | `LYNXDB_QUERY_MAX_CONCURRENT` | `query.max_concurrent` | `32` |

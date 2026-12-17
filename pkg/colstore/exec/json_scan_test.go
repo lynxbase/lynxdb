@@ -84,6 +84,7 @@ func assertValEq(t *testing.T, label string, got, want Value) {
 }
 
 func TestParseJSONPath(t *testing.T) {
+	t.Parallel()
 	valid := []struct {
 		raw   string
 		steps []JSONPathStep
@@ -145,6 +146,7 @@ func TestParseJSONPath(t *testing.T) {
 }
 
 func TestScanJSONSplunkExamples(t *testing.T) {
+	t.Parallel()
 	// Splunk SPL2 json_extract documentation examples (cities array).
 	cities := `[
 		{"name": "London", "Bridges": [
@@ -255,6 +257,7 @@ func TestScanJSONSplunkExamples(t *testing.T) {
 }
 
 func TestScanJSONEdgeCasesAndParity(t *testing.T) {
+	t.Parallel()
 	// Duplicate keys (top-level, nested, and wildcard), escapes, surrogates,
 	// numbers, trailing syntax validation, and AsVariant mode.
 	t.Run("duplicate_keys_last_wins", func(t *testing.T) {
@@ -454,6 +457,7 @@ func TestScanJSONPathsZeroAlloc(t *testing.T) {
 }
 
 func TestScanJSONOptimizerEdgeCases(t *testing.T) {
+	t.Parallel()
 	t.Run("non_ascii_and_invalid_utf8_across_word_alignments", func(t *testing.T) {
 		for pad := 0; pad < 10; pad++ {
 			pbytes := make([]byte, pad)

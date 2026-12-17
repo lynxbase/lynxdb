@@ -14,13 +14,14 @@ import (
 // concurrency-limit error maps to HTTP 429 and carries a Retry-After hint so
 // clients back off instead of hammering the endpoint.
 func TestRespondQueryFailure_TooManyQueriesSetsRetryAfter(t *testing.T) {
+	t.Parallel()
 	for name, err := range map[string]error{
 		"sentinel": database.ErrTooManyQueries,
 		"wrapped":  fmt.Errorf("submit: %w", database.ErrTooManyQueries),
 	} {
 		t.Run(name, func(t *testing.T) {
 			rec := httptest.NewRecorder()
-			respondQueryFailure(rec, err)
+			respondQueryFailure(rec, err, false)
 
 			if rec.Code != http.StatusTooManyRequests {
 				t.Fatalf("status = %d, want %d", rec.Code, http.StatusTooManyRequests)

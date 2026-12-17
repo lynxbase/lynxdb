@@ -13,6 +13,7 @@ import (
 // The writes of a store are counted by tier: flushed runs without lists of
 // words, the merge that takes them in with lists.
 func TestStoreCountsWritesByTier(t *testing.T) {
+	t.Parallel()
 	s, err := OpenStore(t.TempDir(), StoreOptions{TimeField: "ts", BlockRows: 4096, MergeFanIn: -1, FlushInterval: -1})
 	if err != nil {
 		t.Fatal(err)
@@ -48,6 +49,7 @@ func TestStoreCountsWritesByTier(t *testing.T) {
 // A partition that holds one flushed run is written again by compaction, so
 // that its blocks get lists of their words like those of merged runs.
 func TestCompactionListsTheWordsOfLoneFlushedRuns(t *testing.T) {
+	t.Parallel()
 	s, err := OpenStore(t.TempDir(), StoreOptions{TimeField: "ts", BlockRows: 4096, Partition: 24 * time.Hour, MergeFanIn: -1,
 		FlushInterval: -1})
 	if err != nil {
@@ -241,6 +243,7 @@ func TestLateFlushesIntoASettledPartitionMergeByTier(t *testing.T) {
 // its flushed runs, not in the merges by tier, not in the compaction; the
 // same store with lists builds them in its merges.
 func TestAStoreWithoutWordIndexListsNoWordsAtAnyTier(t *testing.T) {
+	t.Parallel()
 	words := strings.Fields("error failed timeout payment order cache user retry connection refused upstream")
 	for _, noWordIndex := range []bool{true, false} {
 		s, err := OpenStore(t.TempDir(), StoreOptions{TimeField: "ts", BlockRows: 4096, MergeFanIn: 2, FlushInterval: -1,

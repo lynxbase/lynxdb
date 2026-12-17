@@ -59,6 +59,7 @@ func writeNDJSON(t testing.TB, w *Writer, data []byte, blockRows int, timeField 
 }
 
 func TestRealDataRoundTrip(t *testing.T) {
+	t.Parallel()
 	data := realData(t)
 	if len(data) > 96<<20 {
 		data = data[:bytes.LastIndexByte(data[:96<<20], '\n')+1]
@@ -81,6 +82,7 @@ func TestRealDataRoundTrip(t *testing.T) {
 }
 
 func TestRealDataSize(t *testing.T) {
+	t.Parallel()
 	data := realData(t)
 	rows := bytes.Count(data, []byte{'\n'})
 	for _, tc := range []struct {
@@ -109,6 +111,7 @@ func TestRealDataSize(t *testing.T) {
 // in space and what token lookups read from them, and holds the shape the
 // writer uses to its bounds.
 func TestRealDataFilterGroups(t *testing.T) {
+	t.Parallel()
 	data := realData(t)
 	const blockRows = 16384
 	encode := func(opts Options, group, size, stripes int) *Part {

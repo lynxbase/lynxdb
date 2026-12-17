@@ -43,6 +43,8 @@ type Config struct {
 	DataDir string
 	// Retention is how long events are kept; zero keeps them all.
 	Retention time.Duration
+	// MinFreeSpace sets the health threshold in bytes. Zero disables the check.
+	MinFreeSpace int64
 	// Partition, TimeFields, SortKey, PartDictionary and NoWordIndex are
 	// the settings that an index created by ingest, or with a request that
 	// leaves them out, takes; an index keeps its settings from then on.
@@ -70,6 +72,8 @@ type Config struct {
 	MaxConcurrent int
 	// MaxMemory caps the memory a single query may hold; zero means no limit.
 	MaxMemory int64
+	// QueryTimeout limits execution after admission. Zero means unlimited.
+	QueryTimeout time.Duration
 	// JobTTL is how long a finished job stays; zero means five minutes.
 	JobTTL time.Duration
 	Logger *slog.Logger
@@ -85,9 +89,12 @@ type DB struct {
 	core *columnar.DB
 	log  *slog.Logger
 
-	slots     chan struct{}
-	jobs      jobs
-	maxMemory atomic.Int64
+	slots           chan struct{}
+	active          atomic.Int64
+	jobs            jobs
+	maxMemory       atomic.Int64
+	queryTimeout    atomic.Int64
+	retentionFailed atomic.Bool
 	// expired counts the events refused for being older than the
 	// retention, and told how many of them the log has reported.
 	expired atomic.Int64
@@ -112,7 +119,9 @@ func Open(cfg Config) (*DB, error) {
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
-	core, err := columnar.Open(columnar.Config{Dir: cfg.Dir, Store: colstore.StoreOptions{
+	core, err := columnar.Open(columnar.Config{Dir: cfg.Dir, OnDamagedIndex: func(name string, err error) {
+		cfg.Logger.Error("index unavailable at startup", "index", name, "error", err)
+	}, Store: colstore.StoreOptions{
 		DataDir:       cfg.DataDir,
 		TimeFields:    cfg.TimeFields,
 		SortKey:       cfg.SortKey,
@@ -131,6 +140,7 @@ func Open(cfg Config) (*DB, error) {
 	}
 	db := &DB{cfg: cfg, core: core, log: cfg.Logger, stop: make(chan struct{})}
 	db.maxMemory.Store(cfg.MaxMemory)
+	db.SetQueryTimeout(cfg.QueryTimeout)
 	db.jobs.byID = map[string]*Job{}
 	if cfg.MaxConcurrent > 0 {
 		db.slots = make(chan struct{}, cfg.MaxConcurrent)
@@ -249,6 +259,8 @@ func (db *DB) Compact(index string) (columnar.Compaction, bool, error) {
 
 // QueryOptions sets how a query runs.
 type QueryOptions struct {
+	// KeyID identifies the API key submitting a job.
+	KeyID string
 	// PageBound limits the retained prefix of an eligible event query.
 	PageBound  int
 	acceptPage func() bool
@@ -262,6 +274,9 @@ type QueryOptions struct {
 	// query: > 0 sets the limit in bytes, < 0 disables it, 0 uses the
 	// database default.
 	MaxMemory int64
+	// Timeout caps the database execution limit. Zero inherits it and a
+	// negative value exempts an internal caller from the limit.
+	Timeout time.Duration
 }
 
 // SetMaxMemory updates the per-query memory limit used for subsequent queries;
@@ -285,40 +300,79 @@ func (db *DB) queryMemoryLimit(opts QueryOptions) int64 {
 
 // Query runs a compiled query and returns its rows.
 func (db *DB) Query(ctx context.Context, c *query.Compiled, opts QueryOptions) (*columnar.Result, error) {
+	var result *columnar.Result
+	err := db.QueryInto(ctx, c, opts, func(res *columnar.Result) {
+		result = res
+	})
+	return result, err
+}
+
+// QueryInto runs a query and calls consume on success. Its slot and result
+// reservation stay held until consume returns, including during stream writes.
+// The execution deadline ends before consume starts.
+func (db *DB) QueryInto(ctx context.Context, c *query.Compiled, opts QueryOptions, consume func(*columnar.Result)) error {
 	release, err := db.acquire()
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer release()
+	start := time.Now()
+	limit := db.executionLimit(opts.Timeout)
+	ctx, cancel, budget := db.queryContext(ctx, opts, start, limit)
+	res, held, err := db.query(ctx, c, opts, budget)
+	defer budget.Release(held)
+	err = limit.queryError(ctx, budget, err, time.Since(start), "")
+	cancel()
+	if err != nil {
+		return err
+	}
+	consume(res)
+	return nil
+}
 
+// Jobs have an independent lifetime, while direct queries inherit their caller's deadline.
+func (db *DB) queryContext(parent context.Context, opts QueryOptions, start time.Time, limit executionLimit) (context.Context, context.CancelFunc, *mem.Budget) {
+	var ctx context.Context
+	var cancel context.CancelFunc
+	if limit.duration > 0 {
+		ctx, cancel = context.WithDeadlineCause(parent, start.Add(limit.duration), errExecutionTimeout)
+	} else {
+		ctx, cancel = context.WithCancel(parent)
+	}
 	budget := mem.BudgetFrom(ctx)
-	if budget == nil {
-		if limit := db.queryMemoryLimit(opts); limit > 0 {
-			var cancel context.CancelFunc
-			ctx, cancel = context.WithCancel(ctx)
-			defer cancel()
-			budget = mem.NewBudget(limit, cancel)
-			ctx = mem.WithBudget(ctx, budget)
-		}
+	if limit := db.queryMemoryLimit(opts); budget == nil && limit > 0 {
+		budget = mem.NewBudget(limit, cancel)
+		ctx = mem.WithBudget(ctx, budget)
 	}
-	res, err := db.query(ctx, c, opts)
-	err = budget.Check(err)
-	if err == nil && res != nil && budget != nil {
-		if resBytes := res.RetainedBytes(); resBytes > 0 {
-			if err2 := budget.Reserve(resBytes, "result"); err2 != nil {
-				return nil, err2
-			}
-			budget.Release(resBytes)
-		}
-	}
+	return ctx, cancel, budget
+}
 
-	return res, err
+func (l executionLimit) queryError(ctx context.Context, budget *mem.Budget, err error, elapsed time.Duration, jobID string) error {
+	// A worker can finish after the deadline but before the timer runs.
+	// A cause already recorded by the caller or memory budget wins that race.
+	cause := context.Cause(ctx)
+	if cause == errExecutionTimeout || (cause == nil && l.expired(elapsed)) {
+		return &TimeoutError{Limit: l.duration, Source: l.source, Elapsed: elapsed, JobID: jobID}
+	}
+	if cause != nil {
+		err = cause
+	}
+	return budget.Check(err)
+}
+
+// ActiveQueries counts admitted queries, including direct callers and jobs still stopping.
+func (db *DB) ActiveQueries() int {
+	if db.slots != nil {
+		return len(db.slots)
+	}
+	return int(db.active.Load())
 }
 
 // acquire takes a query slot and returns its release.
 func (db *DB) acquire() (func(), error) {
 	if db.slots == nil {
-		return func() {}, nil
+		db.active.Add(1)
+		return func() { db.active.Add(-1) }, nil
 	}
 	select {
 	case db.slots <- struct{}{}:
@@ -328,7 +382,7 @@ func (db *DB) acquire() (func(), error) {
 	}
 }
 
-func (db *DB) query(ctx context.Context, c *query.Compiled, opts QueryOptions) (*columnar.Result, error) {
+func (db *DB) query(ctx context.Context, c *query.Compiled, opts QueryOptions, budget *mem.Budget) (*columnar.Result, int64, error) {
 	if opts.Now.IsZero() {
 		opts.Now = time.Now()
 	}
@@ -337,7 +391,18 @@ func (db *DB) query(ctx context.Context, c *query.Compiled, opts QueryOptions) (
 		plan = &ir.Plan{Root: narrow(plan.Root, opts.From, opts.To, opts.Now)}
 	}
 
-	return db.core.QueryPage(ctx, plan, columnar.Options{DefaultSource: DefaultSource, Now: opts.Now}, opts.PageBound, opts.acceptPage)
+	res, err := db.core.QueryPage(ctx, plan, columnar.Options{DefaultSource: DefaultSource, Now: opts.Now}, opts.PageBound, opts.acceptPage)
+	if err != nil {
+		return nil, 0, err
+	}
+	var held int64
+	if budget != nil && res != nil {
+		held = res.RetainedBytes()
+		if err := budget.Reserve(held, "result"); err != nil {
+			return nil, 0, err
+		}
+	}
+	return res, held, nil
 }
 
 // narrow returns the plan under n with every scan restricted to [from, to),
@@ -425,10 +490,12 @@ func (db *DB) expire(now time.Time) {
 		db.told = n
 	}
 	if db.cfg.Retention > 0 {
+		failed := false
 		cutoff := now.Add(-db.cfg.Retention)
 		for _, index := range db.core.Names() {
 			n, err := db.core.DropIndexBefore(index, cutoff)
 			if err != nil {
+				failed = true
 				db.log.Warn("retention failed", "index", index, "error", err)
 			}
 			if n > 0 {
@@ -436,6 +503,7 @@ func (db *DB) expire(now time.Time) {
 					"index", index, "events", n, "cutoff", cutoff.UTC().Format(time.RFC3339))
 			}
 		}
+		db.retentionFailed.Store(failed)
 	}
 	db.jobs.expire(now.Add(-db.cfg.JobTTL))
 }

@@ -74,10 +74,10 @@ would say.
 
 ## Continuous integration
 
-Every pull request and every push to `main` runs the linters, the unit tests
-on Linux for x86-64 and arm64 and on macOS, the unit tests under the race
-detector, the end-to-end, command line and shipper compatibility tests, and
-the documentation build. It also builds the release binaries of every
+Every pull request and every push to `main` runs the unit tests on Linux
+for x86-64 and arm64. The race detector and end-to-end tests run on Linux
+for x86-64. CI also runs the linters, command line and shipper compatibility
+tests, and the documentation build. It builds the release binaries of every
 platform, packs the archives, installs from them with the installer on the
 runner and in containers, and builds and starts the container image. The
 check named `CI` passes when all of that did. The shipper conformance matrix

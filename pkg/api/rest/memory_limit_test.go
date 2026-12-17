@@ -14,6 +14,7 @@ import (
 )
 
 func TestQueryMemoryLimit_InlineJobSubqueryAndIsolation(t *testing.T) {
+	t.Parallel()
 	srv, stop := startTestServerWithConfig(t, Config{Query: config.QueryConfig{MaxMemory: 16 << 20}})
 	defer stop()
 

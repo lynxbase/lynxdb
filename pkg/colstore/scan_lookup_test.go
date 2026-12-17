@@ -14,6 +14,7 @@ import (
 )
 
 func TestSparseEqualityReturnsTheLatestMatchingTimes(t *testing.T) {
+	t.Parallel()
 	const parts, blocks, rows = 20, 8, 256
 	tbl := NewTable()
 	defer tbl.Close()

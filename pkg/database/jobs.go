@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/lynxbase/lynxdb/pkg/engine/columnar"
+	"github.com/lynxbase/lynxdb/pkg/ir"
 	"github.com/lynxbase/lynxdb/pkg/mem"
 	"github.com/lynxbase/lynxdb/pkg/query"
 )
@@ -18,17 +19,23 @@ import (
 type JobState string
 
 const (
-	JobRunning  JobState = "running"
-	JobDone     JobState = "done"
-	JobFailed   JobState = "error"
-	JobCanceled JobState = "canceled"
+	JobCanceling JobState = "canceling"
+	JobRunning   JobState = "running"
+	JobDone      JobState = "done"
+	JobFailed    JobState = "error"
+	JobCanceled  JobState = "canceled"
 )
 
 // Job is a query that runs apart from the request that started it.
 type Job struct {
-	ID      string
-	Query   string
-	Started time.Time
+	// Plan and PolicyID are fixed at submission, including for detached jobs.
+	Plan     *ir.Plan
+	PolicyID [32]byte
+	KeyID    string
+	ID       string
+	Query    string
+	Started  time.Time
+	limit    executionLimit
 
 	cancel context.CancelFunc
 	done   chan struct{}
@@ -61,6 +68,9 @@ type JobStatus struct {
 	Err         error
 }
 
+// Timeout returns the execution limit fixed at admission, or zero if unlimited.
+func (j *Job) Timeout() time.Duration { return j.limit.duration }
+
 // Done is closed when the job has finished.
 func (j *Job) Done() <-chan struct{} { return j.done }
 
@@ -69,10 +79,13 @@ func (j *Job) Status() JobStatus {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	st := JobStatus{ID: j.ID, Query: j.Query, State: j.state, Started: j.Started, Err: j.err}
-	if j.state == JobRunning {
+	if j.finished.IsZero() {
 		st.Elapsed = time.Since(j.Started)
 	} else {
 		st.Elapsed = j.finished.Sub(j.Started)
+	}
+	if st.State == JobRunning && j.limit.expired(st.Elapsed) {
+		st.State = JobCanceling
 	}
 	st.Rows, st.RowsPartial = j.rows, j.rowsPartial
 	if j.result != nil {
@@ -96,7 +109,7 @@ func (j *Job) Result() (*columnar.Result, error) {
 func (j *Job) Detach() bool {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	if j.pageAccepted || j.state != JobRunning {
+	if j.pageAccepted || j.state != JobRunning || j.limit.expired(time.Since(j.Started)) {
 		return false
 	}
 	j.detached = true
@@ -110,8 +123,15 @@ func (j *Job) acceptPage() bool {
 	return j.pageAccepted
 }
 
-// Cancel stops the job.
-func (j *Job) Cancel() { j.cancel() }
+// Cancel requests a stop. Done closes after the workers and their slot are released.
+func (j *Job) Cancel() {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.state == JobRunning && !j.limit.expired(time.Since(j.Started)) {
+		j.state = JobCanceling
+		j.cancel()
+	}
+}
 
 // MemoryUsed returns the bytes currently charged to the job's memory budget.
 func (j *Job) MemoryUsed() int64 { return j.budget.Used() }
@@ -130,10 +150,15 @@ func (j *Job) releaseResultLocked() {
 	}
 }
 
-func (j *Job) finish(res *columnar.Result, resBytes int64, err error) {
+func (j *Job) finish(ctx context.Context, release func(), res *columnar.Result, resBytes int64, err error) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
+	// Serialize the last cancellation check with Cancel and terminal publication.
 	j.finished = time.Now()
+	err = j.limit.queryError(ctx, j.budget, err, j.finished.Sub(j.Started), j.ID)
+	if err != nil {
+		j.budget.Release(resBytes)
+	}
 	j.err = err
 	if err == nil && res != nil {
 		if j.answered {
@@ -152,6 +177,8 @@ func (j *Job) finish(res *columnar.Result, resBytes int64, err error) {
 	default:
 		j.state = JobFailed
 	}
+	release()
+	close(j.done)
 }
 
 // Submit starts a query as a job that runs until it finishes, Cancel stops
@@ -161,32 +188,19 @@ func (db *DB) Submit(c *query.Compiled, src string, opts QueryOptions) (*Job, er
 	if err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	var budget *mem.Budget
-	if limit := db.queryMemoryLimit(opts); limit > 0 {
-		budget = mem.NewBudget(limit, cancel)
-		ctx = mem.WithBudget(ctx, budget)
-	}
-	j := &Job{ID: newJobID(), Query: src, Started: time.Now(), cancel: cancel,
-		done: make(chan struct{}), state: JobRunning, budget: budget}
+	start := time.Now()
+	limit := db.executionLimit(opts.Timeout)
+	ctx, cancel, budget := db.queryContext(context.Background(), opts, start, limit)
+	j := &Job{Plan: c.Plan, PolicyID: c.PolicyID, KeyID: opts.KeyID, ID: newJobID(), Query: src, Started: start, cancel: cancel,
+		done: make(chan struct{}), state: JobRunning, budget: budget, limit: limit}
 	db.jobs.add(j)
 	if opts.PageBound > 0 {
 		opts.acceptPage = j.acceptPage
 	}
 	go func() {
-		defer close(j.done)
 		defer cancel()
-		defer release()
-		res, err := db.query(ctx, c, opts)
-		err = budget.Check(err)
-		var resBytes int64
-		if err == nil && res != nil && budget != nil {
-			resBytes = res.RetainedBytes()
-			if err2 := budget.Reserve(resBytes, "result"); err2 != nil {
-				res, err, resBytes = nil, err2, 0
-			}
-		}
-		j.finish(res, resBytes, err)
+		res, resBytes, err := db.query(ctx, c, opts, budget)
+		j.finish(ctx, release, res, resBytes, err)
 	}()
 
 	return j, nil
@@ -268,7 +282,7 @@ func (js *jobs) expire(t time.Time) {
 	defer js.mu.Unlock()
 	for id, j := range js.byID {
 		j.mu.Lock()
-		old := j.state != JobRunning && j.finished.Before(t)
+		old := !j.finished.IsZero() && j.finished.Before(t)
 		if old {
 			j.releaseResultLocked()
 		}

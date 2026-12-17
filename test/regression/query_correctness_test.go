@@ -3,6 +3,9 @@ package regression
 import (
 	"fmt"
 	"testing"
+	"time"
+
+	"github.com/lynxbase/lynxdb/pkg/database"
 )
 
 // SSH Dataset: OpenSSH_2k.log (1999 non-blank lines → 2000 events)
@@ -277,6 +280,28 @@ func TestRegression_SSH(t *testing.T) {
 		t.Run("Span1m_Top5", func(t *testing.T) {
 			rows := mustQuery(t, eng, `source=main | bin _time span=1m as minute_bucket | stats count() as count by minute_bucket | sort - count | head 5`)
 			requireRowCount(t, rows, 5)
+		})
+		t.Run("Span5m_GroupByBucketKeepsTime", func(t *testing.T) {
+			rows := mustQuery(t, eng, `source=main | bin _time span=5m | stats count() as count by _time`)
+			if len(rows) == 0 {
+				t.Fatal("expected time buckets, got none")
+			}
+			for _, row := range rows {
+				if _, ok := row["_time"].(time.Time); !ok {
+					t.Fatalf("expected _time to be a time, got %T %v", row["_time"], row["_time"])
+				}
+			}
+		})
+		t.Run("Duration_GroupByKeepsDuration", func(t *testing.T) {
+			rows := mustQuery(t, eng, `source=main | eval _time = _time - _time + 5m | stats count() as count by _time`)
+			if len(rows) == 0 {
+				t.Fatal("expected duration groups, got none")
+			}
+			for _, row := range rows {
+				if d, ok := row["_time"].(time.Duration); !ok || d != 5*time.Minute {
+					t.Fatalf("expected _time to be the duration 5m, got %T %v", row["_time"], row["_time"])
+				}
+			}
 		})
 	})
 
@@ -882,5 +907,104 @@ func TestRegression_OpenStack(t *testing.T) {
 			rows := mustQuery(t, eng, `source=main | where regexp_match(_raw, "(?i)nova.*instance") | stats count() as count`)
 			requireAggValue(t, rows, "count", 923)
 		})
+	})
+}
+
+// timeCount is the count expected for the row whose _time is at.
+type timeCount struct {
+	at    time.Time
+	count int
+}
+
+// requireTimeCounts asserts that the rows are exactly the want rows: each row's
+// _time is a time, and each wanted time has the wanted count.
+func requireTimeCounts(t *testing.T, rows []map[string]interface{}, want []timeCount) {
+	t.Helper()
+
+	if len(rows) != len(want) {
+		t.Fatalf("expected %d rows, got %d: %v", len(want), len(rows), rows)
+	}
+	for _, w := range want {
+		found := false
+		for _, row := range rows {
+			ts, ok := row["_time"].(time.Time)
+			if !ok {
+				t.Fatalf("expected _time to be a time, got %T %v", row["_time"], row["_time"])
+			}
+			if ts.Equal(w.at) {
+				found = true
+				if got := toInt(row["count"]); got != w.count {
+					t.Errorf("expected count %d at %s, got %d", w.count, w.at, got)
+				}
+			}
+		}
+		if !found {
+			t.Errorf("expected a row at %s, got %v", w.at, rows)
+		}
+	}
+}
+
+// TestRegression_TimeBucketsFixedEvents runs time buckets and their arithmetic
+// on events at known UTC times, so that a wrong bucket, a lost shift, or a
+// lost type fails the test.
+func TestRegression_TimeBucketsFixedEvents(t *testing.T) {
+	db, err := database.Open(database.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	lines := []byte(`{"_time":"2026-01-01T10:01:05Z"}
+{"_time":"2026-01-01T10:04:59.999999999Z"}
+{"_time":"2026-01-01T10:05:00Z"}
+`)
+	done, err := db.AppendLines(database.DefaultSource, lines)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if done.Rejected != 0 {
+		t.Fatalf("rejected %d of 3 events", done.Rejected)
+	}
+	if err := db.Sync(); err != nil {
+		t.Fatal(err)
+	}
+
+	at := func(hour, minute int) time.Time {
+		return time.Date(2026, 1, 1, hour, minute, 0, 0, time.UTC)
+	}
+
+	t.Run("BucketsKeepTimeAndCount", func(t *testing.T) {
+		rows := mustQuery(t, db, `source=main | bin _time span=5m | stats count() as count by _time`)
+		requireTimeCounts(t, rows, []timeCount{{at(10, 0), 2}, {at(10, 5), 1}})
+	})
+	t.Run("ComputedTimeKeepsShiftAndType", func(t *testing.T) {
+		rows := mustQuery(t, db, `source=main | bin _time span=5m | eval _time = _time + 1h | stats count() as count by _time`)
+		requireTimeCounts(t, rows, []timeCount{{at(11, 0), 2}, {at(11, 5), 1}})
+	})
+	t.Run("DownstreamArithmeticOnBucket", func(t *testing.T) {
+		rows := mustQuery(t, db, `source=main | bin _time span=5m | stats count() as count by _time | eval next = _time + 5m`)
+		requireTimeCounts(t, rows, []timeCount{{at(10, 0), 2}, {at(10, 5), 1}})
+		for _, row := range rows {
+			ts := row["_time"].(time.Time)
+			next, ok := row["next"].(time.Time)
+			if !ok {
+				t.Fatalf("expected next to be a time, got %T %v", row["next"], row["next"])
+			}
+			if !next.Equal(ts.Add(5 * time.Minute)) {
+				t.Errorf("expected next %s, got %s", ts.Add(5*time.Minute), next)
+			}
+		}
+	})
+	t.Run("DurationGroupKeepsDuration", func(t *testing.T) {
+		rows := mustQuery(t, db, `source=main | eval _time = _time - _time + 5m | stats count() as count by _time`)
+		if len(rows) != 1 {
+			t.Fatalf("expected 1 row, got %d: %v", len(rows), rows)
+		}
+		if d, ok := rows[0]["_time"].(time.Duration); !ok || d != 5*time.Minute {
+			t.Fatalf("expected _time to be the duration 5m, got %T %v", rows[0]["_time"], rows[0]["_time"])
+		}
+		if got := toInt(rows[0]["count"]); got != 3 {
+			t.Errorf("expected count 3, got %d", got)
+		}
 	})
 }

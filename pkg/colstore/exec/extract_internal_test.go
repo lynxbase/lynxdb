@@ -8,6 +8,7 @@ import (
 )
 
 func TestExtractCoalesceCompile(t *testing.T) {
+	t.Parallel()
 	pat := `(?P<method>[A-Z]+) (?P<path>/\S+) (?P<status>\d+) (?P<extra>\w+)?`
 	spec := &RegexSpec{Pattern: pat, Re: regexp.MustCompile(pat)}
 
@@ -103,6 +104,7 @@ func TestExtractCoalesceCompile(t *testing.T) {
 }
 
 func TestExtractEmptyDictColumn(t *testing.T) {
+	t.Parallel()
 	pat := `(?P<a>\w+)-(?P<b>\w+)`
 	spec := &RegexSpec{Pattern: pat, Re: regexp.MustCompile(pat)}
 
@@ -127,20 +129,14 @@ func TestExtractEmptyDictColumn(t *testing.T) {
 			w := newWorker(x)
 			defer w.release()
 			const rows = 16
-			w.rows = rows
-			w.blockGen++
-			// Inject an all-null vec.Dict column (DictLen() == 0).
-			pathIdx := q.rowExprs[0].args[0].path
-			slot := pathIdx*kindSlots + int(vec.KindString) - 1
-			w.state[slot] = slotDecoded
-			w.cols[slot] = vec.Column{
+			openStringColumn(w, q.rowExprs[0].args[0].path, vec.Column{
 				Kind:    vec.KindString,
 				Layout:  vec.Dict,
 				Rows:    rows,
 				Valid:   make(vec.Bitmap, vec.BitmapWords(rows)),
 				Offsets: []uint32{0},
 				Codes8:  make([]uint8, rows),
-			}
+			})
 			for i, e := range q.rowExprs {
 				o, err := w.operand(e, rows, nil)
 				if err != nil {

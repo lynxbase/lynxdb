@@ -144,6 +144,7 @@ func checkIndexes(t *testing.T, p *Part) map[string]int {
 }
 
 func TestIndexesListTheValuesOfFrequentWords(t *testing.T) {
+	t.Parallel()
 	docs := pagedDocs(20000)
 	p := buildTuned(t, docs, 16384, Options{}, smallPages)
 	found := checkIndexes(t, p)
@@ -207,6 +208,7 @@ func adversarialDocs(kind string, n int) []string {
 // The lists and directories of a block never take more than its share of
 // the block's bytes, whatever the text.
 func TestIndexesKeepToTheirShareOfTheBlock(t *testing.T) {
+	t.Parallel()
 	// A block of each kind under the race detector, where no goroutines
 	// meet; two elsewhere.
 	blocks := 2
@@ -241,6 +243,7 @@ func TestIndexesKeepToTheirShareOfTheBlock(t *testing.T) {
 // Damage to an index, or to the front or the codes of a dictionary read
 // without its entries, fails the read of what it damages and no other.
 func TestDamagedIndexesFail(t *testing.T) {
+	t.Parallel()
 	p := buildTuned(t, pagedDocs(20000), 16384, Options{}, smallPages)
 	var b Block
 	var target ColumnRef
@@ -340,6 +343,7 @@ func templatedDocs(n int) []string {
 // A block of templated lines lists its words over groups of rows, which
 // list more of them than lists over rows would, and answer as exactly.
 func TestIndexesGroupTemplatedRows(t *testing.T) {
+	t.Parallel()
 	p := buildPart(t, templatedDocs(16384*2), 16384, Options{})
 	grouped := 0
 	var b Block
@@ -365,6 +369,7 @@ func TestIndexesGroupTemplatedRows(t *testing.T) {
 // Merges keep lists over groups: a block that a merge copies keeps its
 // index byte for byte, and one that it encodes again groups its rows anew.
 func TestMergesKeepIndexesOverGroups(t *testing.T) {
+	t.Parallel()
 	key := []string{"src"}
 	build := func(src string) *Part {
 		all := shred.NewBatch(shred.Options{})
@@ -439,6 +444,7 @@ func TestMergesKeepIndexesOverGroups(t *testing.T) {
 // A writer whose buffers for the indexes of words grew past what the pool
 // keeps is not pooled: they are counted with the others.
 func TestWritersWithLargeIndexBuffersAreNotPooled(t *testing.T) {
+	t.Parallel()
 	var b writerBuffers
 	if !writerPool.Reset(&b) {
 		t.Fatal("empty buffers are not kept")
@@ -453,6 +459,7 @@ func TestWritersWithLargeIndexBuffersAreNotPooled(t *testing.T) {
 // wraps the sum of a run, padding bits past the universe and low bits that
 // do not order their bucket are corrupt, whatever the checksums say.
 func TestListsOutsideTheirUniverseAreCorrupt(t *testing.T) {
+	t.Parallel()
 	const universe = 64
 	runs := binary.AppendUvarint(nil, 2)
 	runs = binary.AppendUvarint(binary.AppendUvarint(runs, 3), 0)
@@ -490,6 +497,7 @@ func TestListsOutsideTheirUniverseAreCorrupt(t *testing.T) {
 // An index whose trailer names a universe other than the rows of its block
 // is corrupt, also under a checksum that covers it.
 func TestIndexesOfAnotherUniverseAreCorrupt(t *testing.T) {
+	t.Parallel()
 	p := buildTuned(t, pagedDocs(20000), 16384, Options{}, smallPages)
 	var b Block
 	for k := 0; k < p.NumBlocks(); k++ {
@@ -526,6 +534,7 @@ func TestIndexesOfAnotherUniverseAreCorrupt(t *testing.T) {
 }
 
 func TestUnlistedSummary(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(11))
 	var s UnlistedSummary
 	words := []string{
@@ -577,6 +586,7 @@ func TestUnlistedSummary(t *testing.T) {
 }
 
 func TestWordIndexFindPrefixAndRange(t *testing.T) {
+	t.Parallel()
 	// 1. Complete index (small vocabulary of 40 words across 3 buckets -> complete=true).
 	const nRows = 4096
 	vocab := make([]string, 40)
@@ -755,6 +765,7 @@ func TestWordIndexFindPrefixAndRange(t *testing.T) {
 }
 
 func TestDamagedUnlistedSummaryAndLegacyIndex(t *testing.T) {
+	t.Parallel()
 	p := buildPart(t, templatedDocs(16384), 16384, Options{})
 	var b Block
 	if err := p.OpenBlock(0, &b); err != nil {
@@ -928,6 +939,7 @@ func BenchmarkUnlistedSummaryMayMatch(b *testing.B) {
 }
 
 func TestWordIndexOrWords(t *testing.T) {
+	t.Parallel()
 	paged := buildTuned(t, pagedDocs(16384), 16384, Options{}, smallPages)
 	grouped := buildPart(t, templatedDocs(4096), 4096, Options{})
 	for _, tc := range []struct {

@@ -21,7 +21,7 @@ const (
 
 // maxTableGroups is the number of groups a worker's table holds before the
 // worker hands them to the partitions that all workers share.
-var maxTableGroups = 1 << 16
+const maxTableGroups = 1 << 16
 
 type partMode uint8
 
@@ -290,6 +290,9 @@ func (a *aggWorker) spill() {
 	}
 	if !a.plan.sharedOnly {
 		for g := 0; g < a.groups; g++ {
+			if g&1023 == 0 && a.w.x.check() != nil {
+				return
+			}
 			a.stage(a.table.KeyHash(g), 0, false, a.table.Key(g), a.words[g*a.stride:(g+1)*a.stride])
 		}
 	}
@@ -393,7 +396,7 @@ func (a *aggWorker) block(n int, idx []uint32) error {
 		err = a.feed(&target{words: a.words, gid: gid, global: a.global}, n, idx)
 	}
 	// Keys too long for the table to hold many of count as that many.
-	if a.groups > maxTableGroups || (a.table != nil && a.table.Full()) {
+	if a.groups > a.w.x.limits.TableGroups || (a.table != nil && a.table.Full()) {
 		a.spill()
 	}
 	if err == nil {
@@ -977,7 +980,7 @@ func (a *aggWorker) byRow(n int, idx []uint32) error {
 	}
 	if fold {
 		err := a.foldRuns(p, inPlace, n, idx)
-		if a.groups >= min(warmGroups, maxTableGroups) || a.table.Full() {
+		if a.groups >= min(warmGroups, a.w.x.limits.TableGroups) || a.table.Full() {
 			a.spill()
 		}
 		return err

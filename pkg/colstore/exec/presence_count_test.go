@@ -80,6 +80,7 @@ func presenceCountDocs() [][]byte {
 }
 
 func TestPresenceCountFastPath(t *testing.T) {
+	t.Parallel()
 	docs := presenceCountDocs()
 	rows := referenceRows(t, docs, "ts")
 	tbl := buildTable(t, docs, "ts", layout{blockRows: 64, parts: 2})
@@ -138,6 +139,7 @@ func TestPresenceCountFastPath(t *testing.T) {
 }
 
 func TestOrderedAggPresenceCount(t *testing.T) {
+	t.Parallel()
 	docs := presenceCountDocs()
 	rows := referenceRows(t, docs, "ts")
 	key := []string{"kind", "op", "coll"}

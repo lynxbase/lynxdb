@@ -2,14 +2,17 @@ package rest
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 )
 
 func TestQueryStream_Basic(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -74,6 +77,7 @@ func TestQueryStream_Basic(t *testing.T) {
 }
 
 func TestQueryStream_EmptyResult(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -109,6 +113,7 @@ func TestQueryStream_EmptyResult(t *testing.T) {
 }
 
 func TestQueryStream_StatsQuery(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -155,6 +160,7 @@ func TestQueryStream_StatsQuery(t *testing.T) {
 }
 
 func TestQueryStream_ParseError(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -174,6 +180,7 @@ func TestQueryStream_ParseError(t *testing.T) {
 }
 
 func TestQueryStream_MissingQuery(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -193,6 +200,7 @@ func TestQueryStream_MissingQuery(t *testing.T) {
 }
 
 func TestQueryStream_RejectsUnsupportedFields(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -220,5 +228,42 @@ func TestQueryStream_RejectsUnsupportedFields(t *testing.T) {
 		if !strings.Contains(msg, field) {
 			t.Fatalf("message %q missing field %q", msg, field)
 		}
+	}
+}
+
+type disconnectOnFlush struct {
+	*httptest.ResponseRecorder
+	disconnect func()
+}
+
+func (w disconnectOnFlush) Flush() {
+	w.ResponseRecorder.Flush()
+	w.disconnect()
+}
+
+func TestQueryStreamDisconnectDuringFlush(t *testing.T) {
+	t.Parallel()
+	srv, cleanup := startTestServer(t)
+	defer cleanup()
+	line := fmt.Sprintf("{\"message\":%q}\n", strings.Repeat("x", 4096))
+	if _, err := srv.DB().AppendLines("main", []byte(strings.Repeat(line, 600))); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	req := httptest.NewRequestWithContext(ctx, "POST", "/api/v1/query/stream", strings.NewReader(`{"q":"source=main | fields message"}`))
+	req.Header.Set("Content-Type", "application/json")
+	w := disconnectOnFlush{httptest.NewRecorder(), func() {
+		if srv.DB().ActiveQueries() != 1 {
+			t.Error("stream released its slot before flush")
+		}
+		cancel()
+	}}
+	srv.handleQueryStream(w, req)
+	if !w.Flushed || w.Code != 200 || w.Body.Len() >= 2<<20 || strings.Contains(w.Body.String(), "__meta") {
+		t.Fatalf("status %d, flushed %t, wrote %d bytes", w.Code, w.Flushed, w.Body.Len())
+	}
+	if srv.DB().ActiveQueries() != 0 {
+		t.Fatal("stream retained its slot")
 	}
 }

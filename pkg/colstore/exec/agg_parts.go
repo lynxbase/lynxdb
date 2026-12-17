@@ -33,6 +33,9 @@ func (x *execution) countParts(snap *colstore.Snapshot) *countedParts {
 	var c *countedParts
 	var a *aggWorker
 	for _, h := range snap.Parts() {
+		if x.check() != nil {
+			return nil
+		}
 		if h.Rows == 0 || h.MinTime < q.minT || h.MaxTime > q.maxT {
 			continue
 		}
@@ -60,6 +63,9 @@ func (x *execution) countParts(snap *colstore.Snapshot) *countedParts {
 		if counts != nil {
 			missing -= counts.Held
 			for i, v := range counts.Values {
+				if i&1023 == 0 && x.check() != nil {
+					return nil
+				}
 				a.s.key = appendKeyBytes(a.s.key[:0], tagString, v, true)
 				a.addRows(a.s.key, counts.Rows[i])
 			}

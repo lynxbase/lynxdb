@@ -13,6 +13,7 @@ import (
 // events by a field of few values to come from what the parts know of the
 // field, with and without a sort and a range of time that holds them whole.
 func TestCountByAFieldReadsNoBlockOfAPartThatKnowsIt(t *testing.T) {
+	t.Parallel()
 	db, err := Open(Config{Dir: t.TempDir(), Store: colstore.StoreOptions{TimeField: "ts", Partition: time.Hour, FlushInterval: -1}})
 	if err != nil {
 		t.Fatal(err)

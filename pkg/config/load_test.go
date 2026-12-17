@@ -111,6 +111,7 @@ func TestLoadEnvOverrides(t *testing.T) {
 	t.Setenv("LYNXDB_LISTEN", "0.0.0.0:4000")
 	t.Setenv("LYNXDB_LOG_LEVEL", "debug")
 	t.Setenv("LYNXDB_QUERY_MAX_CONCURRENT", "50")
+	t.Setenv("LYNXDB_STORAGE_MIN_FREE_SPACE", "2gb")
 	t.Setenv("LYNXDB_STORAGE_PARTITION", "6h")
 	t.Setenv("LYNXDB_STORAGE_FLUSH_INTERVAL", "2s")
 	t.Setenv("LYNXDB_STORAGE_TIME_FIELDS", "ts, @timestamp")
@@ -138,6 +139,9 @@ func TestLoadEnvOverrides(t *testing.T) {
 	}
 	if cfg.Query.MaxConcurrent != 50 {
 		t.Errorf("MaxConcurrent: got %d", cfg.Query.MaxConcurrent)
+	}
+	if cfg.Storage.MinFreeSpace != 2*GB {
+		t.Errorf("MinFreeSpace: got %v", cfg.Storage.MinFreeSpace)
 	}
 	if cfg.Storage.Partition != Duration(6*time.Hour) {
 		t.Errorf("Partition: got %v", cfg.Storage.Partition)
@@ -808,5 +812,44 @@ profiles:
 		if strings.Contains(w, "profiles") {
 			t.Errorf("unexpected warning about profiles key: %s", w)
 		}
+	}
+}
+
+func TestQueryTimeout(t *testing.T) {
+	defaults := DefaultConfig()
+	if defaults.Query.Timeout.Duration() != 5*time.Minute {
+		t.Fatalf("default query.timeout = %s", defaults.Query.Timeout)
+	}
+	t.Setenv(LYNXDB_QUERY_TIMEOUT, "")
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	for value, want := range map[string]time.Duration{"0": 0, `"0"`: 0, "0s": 0, `"5m"`: 5 * time.Minute, "500ms": 500 * time.Millisecond} {
+		if err := os.WriteFile(path, []byte("query:\n  timeout: "+value+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, _, err := Load(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := cfg.Query.Timeout.Duration(); got != want {
+			t.Errorf("%s: got %s, want %s", value, got, want)
+		}
+	}
+	t.Setenv(LYNXDB_QUERY_TIMEOUT, "15s")
+	for _, entry := range Entries(path) {
+		if entry.Key == "query.timeout" && (entry.Source != "env var" || entry.Value != "15s") {
+			t.Fatalf("timeout entry: %+v", entry)
+		}
+	}
+	cfg, _, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	applied, changes := Reload(defaults, cfg)
+	if applied.Query.Timeout.Duration() != 15*time.Second || strings.Join(changes.HotReloaded, ",") != "query.timeout" {
+		t.Fatalf("timeout %s, changes %+v", applied.Query.Timeout, changes)
+	}
+	cfg.Query.Timeout = -1
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "must not be negative (0 = unlimited)") {
+		t.Fatalf("negative timeout: %v", err)
 	}
 }

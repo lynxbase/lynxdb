@@ -507,7 +507,9 @@ func (c *mergeCursor) decodeKeys(m *merger) error {
 	c.times = nil
 	for j := range c.refs {
 		ref := &c.refs[j]
-		c.isKey[j] = ref.PathID == 0 && ref.Kind == vec.KindInt
+		// The row times come first; a later integer member at the time path
+		// holds the value that they were taken from, not their nanoseconds.
+		c.isKey[j] = ref.PathID == 0 && ref.Kind == vec.KindInt && c.times == nil
 		if c.isKey[j] {
 			c.times = &c.cols[j].Column
 		}

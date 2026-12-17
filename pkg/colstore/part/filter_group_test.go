@@ -200,6 +200,7 @@ func mergeStriped(t testing.TB, srcs []*Part, blockRows int, opts Options, group
 }
 
 func TestStripedFiltersAnswerAsEachBlocksOwnFilter(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(3))
 	for _, tc := range []struct{ group, stripes, blocks int }{
 		{1, 1, 3},
@@ -271,6 +272,7 @@ func groupStripes(t testing.TB, p *Part, want func(cells int) int) map[int]int {
 // A filter is copied into a group whose stripes divide its cells: the group
 // being built when its stripes do, and another otherwise.
 func TestMergeCopiesFiltersIntoGroupsWhoseStripesDivideThem(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(4))
 	const blockRows = 60
 	srcs := []*Part{wordySource(t, r, 0, 12*blockRows, blockRows, 1, 3, 8), wordySource(t, r, 1, 12*blockRows, blockRows, 1, 5, 2)}
@@ -318,6 +320,7 @@ func TestMergeCopiesFiltersIntoGroupsWhoseStripesDivideThem(t *testing.T) {
 // A copied filter gets checksums of its own in the destination, so damage
 // in the source must stop the copy and not pass for sound from then on.
 func TestMergeFailsOnDamagedFiltersItWouldCopy(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(8))
 	// The pieces of the later filters span several pages.
 	const blockRows, words, group, stripes = 60, 40, 3, 4
@@ -356,6 +359,7 @@ func TestMergeFailsOnDamagedFiltersItWouldCopy(t *testing.T) {
 
 // A group closes early once its filters reach the size a writer may hold.
 func TestFilterGroupsCloseAtTheirSizeBound(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(10))
 	const blockRows, stripes, bound = 60, 4, 24 << 10
 	src := wordySource(t, r, 0, 40*blockRows, blockRows, 3, 2, stripes)
@@ -405,6 +409,7 @@ func TestFilterGroupsCloseAtTheirSizeBound(t *testing.T) {
 // A part with block data of its own reads column chunks and filter pages
 // from it and everything else from the bytes it was opened on.
 func TestPartReadsChunksFromItsBlockData(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(9))
 	whole := wordySource(t, r, 0, 11*60, 60, 3, 3, 8)
 	want, _ := readAll(t, whole)
@@ -527,6 +532,7 @@ func repeatedBlocks(t testing.TB, batch *shred.Batch, blocks int, opts Options) 
 // per block and a table of groups, which blocks of the benchmark's size do
 // not notice.
 func TestStripedFiltersTakeTheSpaceOfSeparateOnes(t *testing.T) {
+	t.Parallel()
 	batch, tokens := wordBatch(t, rand.New(rand.NewSource(2)), 16385, 4, 200)
 	const blocks = 5
 	striped := repeatedBlocks(t, batch, blocks, Options{})
@@ -609,6 +615,7 @@ func (f *fileReads) windows() int {
 // for three tokens. A filter stored behind its block takes a read for every
 // block and token.
 func TestTokenLookupReadsOneStripeOfEveryGroup(t *testing.T) {
+	t.Parallel()
 	batch, tokens := wordBatch(t, rand.New(rand.NewSource(1)), 2000, 40, 0)
 	const blocks = 90
 	p := repeatedBlocks(t, batch, blocks, Options{})
@@ -680,6 +687,7 @@ func BenchmarkMayContainToken(b *testing.B) {
 // side, block after block: looking a token up in a column reads, over the
 // blocks of a group, a run of pages a fraction of the stripe long.
 func TestColumnLookupReadsItsPiecesSideBySide(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(3))
 	word := func() string {
 		b := make([]byte, 6+r.Intn(6))
@@ -755,6 +763,7 @@ func TestColumnLookupReadsItsPiecesSideBySide(t *testing.T) {
 // asked for beforehand, in one request for each group, and that the
 // requests run groups ahead of the lookups.
 func TestColumnLookupsAskForTheirPagesAhead(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(5))
 	word := func() string {
 		b := make([]byte, 6+r.Intn(6))
@@ -836,6 +845,7 @@ func TestColumnLookupsAskForTheirPagesAhead(t *testing.T) {
 // MayContainAnyTokenIn advises every hash's stripe pages ahead (deduplicated
 // by stripe per group) and agrees with per-hash MayContainTokenIn.
 func TestMayContainAnyTokenInAsksForAllHashesAhead(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(11))
 	word := func() string {
 		b := make([]byte, 6+r.Intn(6))

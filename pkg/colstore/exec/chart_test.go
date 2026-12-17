@@ -25,6 +25,7 @@ func castStringFunc(t *testing.T, from ir.Type) func() exec.Func {
 }
 
 func TestChartSeriesPartCounts(t *testing.T) {
+	t.Parallel()
 	var docs [][]byte
 	for i := 0; i < 600; i++ {
 		if i%6 == 0 {
@@ -90,6 +91,7 @@ func TestChartSeriesPartCounts(t *testing.T) {
 }
 
 func TestChartSeriesCountedByTime(t *testing.T) {
+	t.Parallel()
 	var docs [][]byte
 	base := int64(1_700_000_000_000_000)
 	// First 400 rows belong to 4 services, sorted by svc; last 200 rows have null svc.
@@ -149,6 +151,7 @@ func TestChartSeriesCountedByTime(t *testing.T) {
 }
 
 func TestChartSeriesSharedPartDictAndMissingParts(t *testing.T) {
+	t.Parallel()
 	// Part 0 has svc-00..svc-05; part 1 has svc-03..svc-09.
 	var docs [][]byte
 	base := int64(1_700_000_000_000_000)
@@ -211,6 +214,7 @@ func TestChartSeriesSharedPartDictAndMissingParts(t *testing.T) {
 }
 
 func TestChartSeriesRawFloatFormatting(t *testing.T) {
+	t.Parallel()
 	docs := [][]byte{
 		[]byte(`{"ts":1700000000000000,"k":"a","s":1,"v":10}`),
 		[]byte(`{"ts":1700000001000000,"k":"a","s":1.0,"v":20}`),
@@ -276,6 +280,7 @@ func TestChartSeriesRawFloatFormatting(t *testing.T) {
 }
 
 func TestChartSeriesStagedPartitionPath(t *testing.T) {
+	t.Parallel()
 	// Generate enough distinct (k, s) groups to cross the default serialGroups threshold (4096)
 	// so finishChart exercises the multi-partition spill and merge path.
 	var docs [][]byte
@@ -339,6 +344,7 @@ func TestChartSeriesStagedPartitionPath(t *testing.T) {
 }
 
 func TestAccumulatorMergeAndFloats(t *testing.T) {
+	t.Parallel()
 	aggs := []exec.RowAgg{
 		{Func: exec.Count, Rows: true},
 		{Func: exec.Sum},
@@ -422,6 +428,7 @@ func TestAccumulatorMergeAndFloats(t *testing.T) {
 }
 
 func TestChartSeriesPostTotal(t *testing.T) {
+	t.Parallel()
 	// Verify OpTotal above ChartSeries sums surviving post-chart rows instead
 	// of substituting raw scan row count (which includes dropped null/other rows).
 	docs := [][]byte{
@@ -473,6 +480,7 @@ func TestChartSeriesPostTotal(t *testing.T) {
 }
 
 func TestChartSeriesMissingFormatterErrorsUnsupported(t *testing.T) {
+	t.Parallel()
 	docs := [][]byte{[]byte(`{"ts":1700000000000000,"s":42}`)}
 	tbl := buildTable(t, docs, "ts", layout{name: "one", blockRows: 100, parts: 1})
 	snap := tbl.Snapshot()
@@ -500,6 +508,7 @@ func TestChartSeriesMissingFormatterErrorsUnsupported(t *testing.T) {
 }
 
 func TestChartSeriesStagedDirectAbsorb(t *testing.T) {
+	t.Parallel()
 	// Wide integer key range (> maxCodes) forces aggWorker.byRow -> w.agg.staged
 	// while x.parts stays nil, exercising finishChart's direct staged record
 	// absorption with both word-only and variable-size (DDSketch/HLL) states.
@@ -571,6 +580,7 @@ func TestChartSeriesStagedDirectAbsorb(t *testing.T) {
 }
 
 func TestChartSeriesCountedDictTrailingKey(t *testing.T) {
+	t.Parallel()
 	// Sort by leading key ServiceName so blocks have encConst ServiceName +
 	// encDict (counted) SeverityText (including blocks with nulls), exercising
 	// classifyKey's DecodeCounts path on multi-key count aggregations.
@@ -631,5 +641,22 @@ func TestChartSeriesCountedDictTrailingKey(t *testing.T) {
 		if total != want {
 			t.Fatalf("usenull=%v: total=%d, want %d", useNull, total, want)
 		}
+	}
+}
+
+func TestCancelDistinctSeriesMerge(t *testing.T) {
+	t.Parallel()
+	acc, err := exec.NewAccumulator([]exec.RowAgg{{Func: exec.CountDistinct}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer acc.Release()
+	for i := range 4096 {
+		acc.Add(1, []exec.Value{{Kind: vec.KindInt, Int: int64(i)}}, 0)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if ok, err := acc.MergeContext(ctx, 0, 1); ok || !errors.Is(err, context.Canceled) {
+		t.Fatalf("merge after cancellation: %v, %v", ok, err)
 	}
 }

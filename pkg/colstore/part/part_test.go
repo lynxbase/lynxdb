@@ -137,6 +137,7 @@ func sampleDocs(n int) []string {
 }
 
 func TestPartRoundTripsDocuments(t *testing.T) {
+	t.Parallel()
 	docs := sampleDocs(3000)
 	for _, opts := range []Options{{}, {Level: LevelCompact}, {NoTokenFilter: true}, {Codec: CodecLZ4}, {Codec: CodecNone}} {
 		for _, blockRows := range []int{1, 7, 1000, 1 << 16} {
@@ -164,6 +165,7 @@ func TestPartRoundTripsDocuments(t *testing.T) {
 }
 
 func TestPartKeepsLargeIntegersExact(t *testing.T) {
+	t.Parallel()
 	docs := []string{
 		`{"u":18446744073709551615,"ok":9223372036854775807}`,
 		`{"u":-9223372036854775809,"list":[18446744073709551616,2]}`,
@@ -179,6 +181,7 @@ func TestPartKeepsLargeIntegersExact(t *testing.T) {
 }
 
 func TestBlockPicksEncodingsAndStatistics(t *testing.T) {
+	t.Parallel()
 	p := buildPart(t, sampleDocs(3000)[3:], 1<<16, Options{})
 	var b Block
 	if err := p.OpenBlock(0, &b); err != nil {
@@ -228,6 +231,7 @@ func TestBlockPicksEncodingsAndStatistics(t *testing.T) {
 }
 
 func TestBlockFindsEachColumnWithoutReadingTheOthers(t *testing.T) {
+	t.Parallel()
 	p := buildPart(t, sampleDocs(3000), 1000, Options{})
 	var b, all Block
 	for i := 0; i < p.NumBlocks(); i++ {
@@ -277,6 +281,7 @@ func TestBlockFindsEachColumnWithoutReadingTheOthers(t *testing.T) {
 }
 
 func TestDamagedFilterFailsOnlyTokenLookups(t *testing.T) {
+	t.Parallel()
 	// Groups of three blocks in four stripes of several pages each, the
 	// last group short.
 	const group, stripes, blocks = 3, 4, 8
@@ -434,6 +439,7 @@ func TestDamagedFilterFailsOnlyTokenLookups(t *testing.T) {
 }
 
 func TestTokenFilterCoversEveryStringToken(t *testing.T) {
+	t.Parallel()
 	docs := sampleDocs(2000)
 	p := buildPart(t, docs, 500, Options{})
 	var b Block
@@ -485,6 +491,7 @@ func stringsIn(v any, dst []string) []string {
 }
 
 func TestCorruptPartsFailWithoutPanicking(t *testing.T) {
+	t.Parallel()
 	for _, codec := range []Codec{CodecZstd, CodecLZ4, CodecNone} {
 		corruptPartsFail(t, Options{Codec: codec})
 	}
@@ -555,7 +562,11 @@ func corruptPartsFail(t *testing.T, opts Options) {
 		}
 	}
 	r := rand.New(rand.NewSource(5))
-	for trial := 0; trial < 3000; trial++ {
+	trials := 3000
+	if raceDetector {
+		trials = 300
+	}
+	for range trials {
 		bad := append([]byte(nil), good...)
 		at := r.Intn(len(bad))
 		bad[at] ^= byte(1 + r.Intn(255))
@@ -583,7 +594,7 @@ func corruptPartsFail(t *testing.T, opts Options) {
 	for at := table - 2; at < table+len(p.filters)+len(p.groups)*groupEntrySize; at++ {
 		places = append(places, at)
 	}
-	for trial := 0; trial < 3000; trial++ {
+	for trial := range trials {
 		bad := append([]byte(nil), good...)
 		var changed []int
 		for n := 1 + r.Intn(3); n > 0; n-- {
@@ -607,6 +618,7 @@ func corruptPartsFail(t *testing.T, opts Options) {
 }
 
 func TestCodecChoiceChangesOnlyTheSize(t *testing.T) {
+	t.Parallel()
 	docs := sampleDocs(3000)
 	sizes := map[Codec]int{}
 	var want []string
@@ -627,6 +639,7 @@ func TestCodecChoiceChangesOnlyTheSize(t *testing.T) {
 }
 
 func TestWriterResetWritesTheSamePartAgain(t *testing.T) {
+	t.Parallel()
 	docs := sampleDocs(1500)
 	write := func(w *Writer, buf *bytes.Buffer, opts Options, docs []string) {
 		t.Helper()
@@ -660,6 +673,7 @@ func TestWriterResetWritesTheSamePartAgain(t *testing.T) {
 }
 
 func TestDecodeValuesHoldsTheValuesOfMarkedRowsInOrder(t *testing.T) {
+	t.Parallel()
 	p := buildPart(t, sampleDocs(700), 300, Options{})
 	var b Block
 	var byRow, byValue vec.Column
@@ -727,7 +741,17 @@ func TestDecodeValuesHoldsTheValuesOfMarkedRowsInOrder(t *testing.T) {
 	}
 }
 
+// Tests that call appendValues directly bypass appendFlat, which sets
+// valuesPaged for each column on the pooled buffers.
+func newUnpagedWriter(opts Options) *Writer {
+	w := NewWriter(&bytes.Buffer{}, opts)
+	w.valuesPaged = false
+
+	return w
+}
+
 func TestWriterEncodesFlatValuesAtTheLevelThatWonTheLastTrial(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(41))
 	var hashes, text []byte
 	words := strings.Fields("the quick brown fox jumps over a lazy dog while seven wizards quietly box")
@@ -746,7 +770,7 @@ func TestWriterEncodesFlatValuesAtTheLevelThatWonTheLastTrial(t *testing.T) {
 
 		return len(bc.appendBlob(nil, data, &scratch))
 	}
-	w := NewWriter(&bytes.Buffer{}, Options{})
+	w := newUnpagedWriter(Options{})
 	var decoded []byte
 	for slot, data := range [][]byte{hashes, text} {
 		want := min(size(LevelFast, data), size(LevelFastest, data))
@@ -768,7 +792,7 @@ func TestWriterEncodesFlatValuesAtTheLevelThatWonTheLastTrial(t *testing.T) {
 
 	// Another level is the caller's choice, and small values are not worth
 	// a trial.
-	compact := NewWriter(&bytes.Buffer{}, Options{Level: LevelCompact})
+	compact := newUnpagedWriter(Options{Level: LevelCompact})
 	// The block buffer comes from a pool and may hold a block already.
 	start := len(compact.block)
 	compact.appendValues(0, text, 4000)
@@ -782,6 +806,7 @@ func TestWriterEncodesFlatValuesAtTheLevelThatWonTheLastTrial(t *testing.T) {
 }
 
 func TestWriterTakesTheFasterCodecForLongValuesWithinTheSlack(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(43))
 	// Prose with a wide vocabulary shrinks little under either codec; lines
 	// that repeat a template shrink far more under the general one.
@@ -811,8 +836,8 @@ func TestWriterTakesTheFasterCodecForLongValuesWithinTheSlack(t *testing.T) {
 
 		return head & 3, len(w.block) - start
 	}
-	plain := NewWriter(&bytes.Buffer{}, Options{})
-	loose := NewWriter(&bytes.Buffer{}, Options{ValueSlack: 50})
+	plain := newUnpagedWriter(Options{})
+	loose := newUnpagedWriter(Options{ValueSlack: 50})
 	for round := 0; round < trialEvery+2; round++ {
 		_, zstdSize := section(plain, 0, prose, 3000)
 		kind, size := section(loose, 0, prose, 3000)
@@ -833,6 +858,7 @@ func TestWriterTakesTheFasterCodecForLongValuesWithinTheSlack(t *testing.T) {
 }
 
 func TestDecodePresenceMarksTheRowsThatDecodeGivesValues(t *testing.T) {
+	t.Parallel()
 	p := buildPart(t, sampleDocs(3000), 700, Options{})
 	var b Block
 	var full, presence vec.Column
@@ -876,6 +902,7 @@ func TestDecodePresenceMarksTheRowsThatDecodeGivesValues(t *testing.T) {
 }
 
 func TestObjectPathsReturnsMemberIDsInOrder(t *testing.T) {
+	t.Parallel()
 	docs := []string{
 		`{"id":1,"reply":{"parent":{"uri":"at://1","cid":"c1"},"root":{"uri":"at://0"}},"reply_other":"x"}`,
 		`{"id":2,"reply":{}}`,
@@ -911,6 +938,7 @@ func TestObjectPathsReturnsMemberIDsInOrder(t *testing.T) {
 }
 
 func TestFloatColumnRefNoNaN(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name      string
 		vals      []float64

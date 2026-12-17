@@ -11,6 +11,7 @@ import (
 )
 
 func TestE2E_Shipper_Filebeat(t *testing.T) {
+	t.Parallel()
 	rig := StartLynxDB(t)
 	fixture := writeFixture(t, 100)
 	config := fmt.Sprintf(`

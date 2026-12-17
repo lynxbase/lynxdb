@@ -9,6 +9,7 @@ import (
 )
 
 func TestPackedCodesRoundTrip(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(21))
 	for width := uint(1); width <= 16; width++ {
 		for _, size := range []int{1 << width, 1<<width - 1, 1<<(width-1) + 1} {
@@ -76,6 +77,7 @@ func unpackAny(packed []byte, n int, width uint, size int) ([]uint32, bool) {
 }
 
 func TestReadCodesExpandsRuns(t *testing.T) {
+	t.Parallel()
 	runs := []byte{2, 3, 0, 1, 5, 4}
 	dst := make([]uint8, 8)
 	if !readCodes(dst, runs, codesRuns, 3, 6, unpack8) {
@@ -98,6 +100,7 @@ func TestReadCodesExpandsRuns(t *testing.T) {
 }
 
 func TestSpreadPlacesValuesAtSetBits(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(4))
 	for _, rows := range []int{1, 63, 64, 65, 200, 4096, 5000} {
 		for _, density := range []float64{0, 0.01, 0.5, 0.99, 1} {
@@ -123,6 +126,7 @@ func TestSpreadPlacesValuesAtSetBits(t *testing.T) {
 }
 
 func TestCodesAndPresenceLayoutsRoundTrip(t *testing.T) {
+	t.Parallel()
 	var docs []string
 	r := rand.New(rand.NewSource(8))
 	for i := 0; i < 6000; i++ {

@@ -28,6 +28,7 @@ func within(t testing.TB, what string, fn func()) {
 }
 
 func TestClosedStoreTakesNothing(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "store")
 	opts := StoreOptions{SortKey: []string{"svc"}, FlushBytes: 1 << 10, MergeFanIn: 2, FlushInterval: -1}
 	s, err := OpenStore(path, opts)
@@ -219,6 +220,7 @@ func TestCloseWritesTheRowsOfEveryAppendThatReturnedNil(t *testing.T) {
 }
 
 func TestDropBeforeThatMeetsACloseDropsOrReturnsErrClosed(t *testing.T) {
+	t.Parallel()
 	const hours, total = 3, 600
 	path := filepath.Join(t.TempDir(), "store")
 	opts := StoreOptions{

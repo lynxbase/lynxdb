@@ -12,6 +12,7 @@ import (
 )
 
 func TestBlocksWithKeyPrefixCoversEveryMatchingRow(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(21))
 	services := []string{"api", "api\x00gw", "billing", "ingest", "zeta"}
 	var srcs []*Part
@@ -85,6 +86,7 @@ func TestBlocksWithKeyPrefixCoversEveryMatchingRow(t *testing.T) {
 }
 
 func TestKeyRangeBoundsEveryRowOfAnOrderedPart(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(3))
 	var docs []string
 	var times []int64
@@ -127,6 +129,7 @@ func TestKeyRangeBoundsEveryRowOfAnOrderedPart(t *testing.T) {
 }
 
 func TestKeyStatsMatchDecodedKeys(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewSource(11))
 	key := []string{"a", "b", "c"}
 	value := func(path string, values int) string {
@@ -220,6 +223,7 @@ func checkKeyStats(t *testing.T, p *Part, key []string) (continued int) {
 }
 
 func TestKeyStatsSurviveMergesThatCopyBlocks(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewSource(19))
 	key := []string{"a", "b"}
 	// Sources that are apart by key in places and interleave in others, with
@@ -296,6 +300,7 @@ func TestKeyStatsSurviveMergesThatCopyBlocks(t *testing.T) {
 }
 
 func TestKeyStringUnescapes(t *testing.T) {
+	t.Parallel()
 	key := AppendKeyString(AppendKeyInt(AppendKeyString(nil, []byte("a\x00b")), 7), []byte{0, 0, 0xFF})
 	if got, ok := KeyString(nil, key, 0); !ok || string(got) != "a\x00b" {
 		t.Fatalf("column 0: %q %v", got, ok)

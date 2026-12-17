@@ -12,7 +12,7 @@ import (
 // RunNoRowTop runs plan over snap with the dynamic numeric top-N bound disabled,
 // for differential testing against Run.
 func RunNoRowTop(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options) (*Result, error) {
-	return run(ctx, snap, plan, opts, false)
+	return run(ctx, snap, plan, opts, false, defaultLimits())
 }
 
 // Pushdown exposes the scan options derived from a filter.
@@ -32,42 +32,13 @@ func FilterUses(snap *colstore.Snapshot, plan Node) (map[string]part.Use, error)
 	return uses, nil
 }
 
-// SetOrderedChunk changes how many rows of a block the aggregation in key
-// order loads at once, and returns a function that restores it.
-func SetOrderedChunk(rows int) (restore func()) {
-	old := orderedChunk
-	orderedChunk = rows
+// Limits lets differential tests force spills and small chunks for one run.
+type Limits = aggLimits
 
-	return func() { orderedChunk = old }
-}
+func DefaultLimits() Limits { return defaultLimits() }
 
-// SetLimits changes when a worker's table spills and when workers' tables
-// are merged in partitions, and returns a function that restores both.
-func SetLimits(tableGroups, serial int) (restore func()) {
-	oldTable, oldSerial := maxTableGroups, serialGroups
-	maxTableGroups, serialGroups = tableGroups, serial
-
-	return func() { maxTableGroups, serialGroups = oldTable, oldSerial }
-}
-
-// SetStageBudget changes the bytes of groups that the workers of a query
-// hold together before they merge them while they scan, and returns a
-// function that restores it.
-func SetStageBudget(bytes int) (restore func()) {
-	old := stageBudget
-	stageBudget = bytes
-
-	return func() { stageBudget = old }
-}
-
-// SetRangeGroups changes the number of groups that a range of the codes of
-// a part holds before it hands them on, and returns a function that
-// restores it.
-func SetRangeGroups(groups int) (restore func()) {
-	old := minRangeGroups
-	minRangeGroups = groups
-
-	return func() { minRangeGroups = old }
+func (l aggLimits) Run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options) (*Result, error) {
+	return run(ctx, snap, plan, opts, true, l)
 }
 
 // ErrComputedStrings fails a query whose expression gives one block more
@@ -120,4 +91,15 @@ func SketchValue(x float64) float64 {
 	}
 
 	return 0
+}
+
+// openStringColumn supplies one decoded column without a backing part.
+// A pooled worker can still have path IDs from its last real block.
+func openStringColumn(w *worker, path int, col vec.Column) {
+	clear(w.pathOK)
+	w.open(nil, &part.Block{Rows: col.Rows})
+	slot := path*kindSlots + int(vec.KindString) - 1
+	w.refs[slot] = &part.ColumnRef{Kind: vec.KindString, Count: col.Rows}
+	w.state[slot] = slotDecoded
+	w.cols[slot] = col
 }

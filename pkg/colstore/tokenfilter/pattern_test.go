@@ -10,6 +10,7 @@ import (
 )
 
 func TestPatternBoundaries(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		p    Pattern
 		text string
@@ -49,6 +50,7 @@ func TestPatternBoundaries(t *testing.T) {
 }
 
 func TestPatternTokensAreHeldByEveryMatch(t *testing.T) {
+	t.Parallel()
 	hashes := func(words ...string) []uint64 {
 		var out []uint64
 		for _, w := range words {
@@ -82,6 +84,7 @@ func TestPatternTokensAreHeldByEveryMatch(t *testing.T) {
 }
 
 func TestAppendMatchesAgreesWithMatchPerValue(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(5))
 	words := []string{"love", "glove", "lovely", "ware", "software", "crypto", "cryptography", "Good", "morning", "x", "é", "утро", "lo", "ve"}
 	seps := []string{" ", "", ", ", "-", "\n", "_"}
@@ -121,6 +124,7 @@ func TestAppendMatchesAgreesWithMatchPerValue(t *testing.T) {
 }
 
 func TestPatternAgreesWithRegexp(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(11))
 	alphabet := []string{"a", "b", "A", " ", ".", "é", "1", "_"}
 	tokenFirst := regexp.MustCompile(`^[\p{L}\p{N}]`)
@@ -159,6 +163,7 @@ func TestPatternAgreesWithRegexp(t *testing.T) {
 }
 
 func TestIgnoreCaseMatchesEitherCase(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		p    Pattern
 		text string
@@ -199,6 +204,7 @@ func TestIgnoreCaseMatchesEitherCase(t *testing.T) {
 }
 
 func TestIgnoreCaseAgreesWithLoweredText(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(23))
 	alphabet := []string{"a", "A", "b", "B", "z", "Z", "@", "`", "[", "{", " ", ".", "1", "é", "É", "д", "Д", "_"}
 	for round := 0; round < 4000; round++ {
@@ -224,6 +230,7 @@ func TestIgnoreCaseAgreesWithLoweredText(t *testing.T) {
 }
 
 func TestIgnoreCaseAppendMatchesAgreesWithMatch(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(29))
 	words := []string{"Love", "LOVE", "glove", "Lovely", "WARE", "softWare", "Crypto", "cryptoGraphy", "GOOD", "morning", "Утро", "утро", "x"}
 	seps := []string{" ", "", ", ", "-", "\n"}
@@ -265,6 +272,7 @@ func TestIgnoreCaseAppendMatchesAgreesWithMatch(t *testing.T) {
 }
 
 func TestIndexFoldFindsNeedlesAtEveryOffset(t *testing.T) {
+	t.Parallel()
 	needles := []string{"a", "ab", "needle", "0123456789abcdefghij", "x-y", "9"}
 	for _, n := range needles {
 		p := Substring(n).IgnoreCase()
@@ -284,6 +292,7 @@ func TestIndexFoldFindsNeedlesAtEveryOffset(t *testing.T) {
 }
 
 func TestTokenHashesComeLongestFirstAndAgreeWithAppendHashes(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(31))
 	pieces := []string{"a", "bb", "ccc", "Dddd", "ééé", "утро", "1", "22", " ", "-", ":", "\xff", "_", "😀"}
 	for round := 0; round < 2000; round++ {

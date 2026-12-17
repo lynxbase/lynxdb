@@ -43,7 +43,13 @@ func blueskyPartitions(b testing.TB, dir string, rows, users int, step int64, pa
 // blueskyFrom is blueskyPartitions for the events of g.
 func blueskyFrom(b testing.TB, dir string, rows int, g *benchdata.Generator, partition time.Duration) *colstore.Store {
 	b.Helper()
+	return blueskyBlocks(b, dir, rows, g, partition, 0)
+}
+
+func blueskyBlocks(b testing.TB, dir string, rows int, g *benchdata.Generator, partition time.Duration, blockRows int) *colstore.Store {
+	b.Helper()
 	s, err := colstore.OpenStore(dir, colstore.StoreOptions{
+		BlockRows:  blockRows,
 		SortKey:    []string{"kind", "commit.operation", "commit.collection", "did"},
 		TimeFields: []string{"time_us"},
 		Partition:  partition,

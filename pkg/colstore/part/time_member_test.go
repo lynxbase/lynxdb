@@ -14,6 +14,7 @@ import (
 // from is stored as a reference to them, in every unit a time is given in,
 // and reads back as it was written.
 func TestTimeMemberTakesOneByte(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(5))
 	for _, unit := range []struct {
 		name string
@@ -85,6 +86,7 @@ func TestTimeMemberTakesOneByte(t *testing.T) {
 // TestTimeMemberOfSomeRowsIsStoredAsItIs requires the plain encodings for a
 // time member that a row lacks and for one whose rows hold one time.
 func TestTimeMemberOfSomeRowsIsStoredAsItIs(t *testing.T) {
+	t.Parallel()
 	for name, docs := range map[string][]string{
 		"a row without it": {`{"ts":1700000000000001,"n":1}`, `{"n":2}`, `{"ts":1700000000000003,"n":3}`},
 		"one time":         {`{"ts":1700000000000001,"n":1}`, `{"ts":1700000000000001,"n":2}`},

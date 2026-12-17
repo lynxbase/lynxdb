@@ -44,6 +44,7 @@ func buildPartFromBatches(t *testing.T, opts Options, batches ...*shred.Batch) (
 }
 
 func TestMayContainNumber(t *testing.T) {
+	t.Parallel()
 	// Block 0: sparse integers, negative int, zero, floats with fractional
 	// parts, edge values (MinInt64, 2^53, 999_999_999_999_999_999, 1e18, NaN,
 	// +/-Inf), low-cardinality status codes, and a NoWords numeric column.
@@ -197,6 +198,7 @@ func TestMayContainNumber(t *testing.T) {
 }
 
 func TestMayContainNumberOverflowFallsBackToRange(t *testing.T) {
+	t.Parallel()
 	// Exceed maxNumFilterTokens in a single block with sparse integers so the
 	// column falls back to [lo, hi] without false negatives.
 	b := shred.NewBatch(shred.Options{})
@@ -227,6 +229,7 @@ func TestMayContainNumberOverflowFallsBackToRange(t *testing.T) {
 }
 
 func TestPrefixFilterPruningAndLegacyCompat(t *testing.T) {
+	t.Parallel()
 	// Build a part with both a large WordIndex-backed column (with a >255B
 	// overflow word) and a small shared-filter column.
 	longWord := "zylophone" + strings.Repeat("x", 270)
@@ -335,6 +338,7 @@ func TestPrefixFilterPruningAndLegacyCompat(t *testing.T) {
 }
 
 func TestCorruptNumRangesAndFilterFlags(t *testing.T) {
+	t.Parallel()
 	b := shred.NewBatch(shred.Options{})
 	baseTime := int64(1_700_000_000_000_000_000)
 	for i := range 64 {

@@ -11,6 +11,7 @@ import (
 )
 
 func TestParseFormatCompareHex32(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(1, 2))
 	samples := make([]string, 0, 128)
 	samples = append(samples,
@@ -118,6 +119,7 @@ func randomHex32(rng *rand.Rand) string {
 }
 
 func TestDecodePackedHex16MatchesDecode(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(42, 99))
 
 	verify := func(t *testing.T, vals []string, present []bool, opts Options, wantOK bool) {

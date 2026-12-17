@@ -60,7 +60,7 @@ func onlyStringInBlock(w *worker, path int, kind vec.Kind) bool {
 // CollectValueSet streams the single column of plan (a 1-column Project over a
 // Scan) directly from scan workers into a frozen ValueSet.
 func CollectValueSet(ctx context.Context, snap *colstore.Snapshot, plan Node, opts ValueSetOptions) (out *ValueSet, retErr error) {
-	q, err := compile(snap, plan)
+	q, err := compileContext(ctx, snap, plan)
 	if err != nil {
 		return nil, err
 	}
@@ -503,7 +503,7 @@ func CollectValueSet(ctx context.Context, snap *colstore.Snapshot, plan Node, op
 // probes each row's value against frozen probe (covering shards
 // [shardStart, shardEnd)), and writes matching values into dst.
 func IntersectValueSet(ctx context.Context, snap *colstore.Snapshot, plan Node, opts ValueSetOptions, probe, dst *ValueSet, shardStart, shardEnd int) error {
-	q, err := compile(snap, plan)
+	q, err := compileContext(ctx, snap, plan)
 	if err != nil {
 		return err
 	}

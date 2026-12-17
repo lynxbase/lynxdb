@@ -17,6 +17,7 @@ import (
 )
 
 func TestConstantGroupKeys(t *testing.T) {
+	t.Parallel()
 	tables := testData(t)
 
 	queries := []struct {
@@ -93,6 +94,7 @@ func TestConstantGroupKeys(t *testing.T) {
 }
 
 func TestConstantWholeFloatGroupKey(t *testing.T) {
+	t.Parallel()
 	tables := testData(t)
 	compiled, err := query.Compile(`source=logs | eval one = 1.0 | stats count() as c by one, host | sort host | fields one, host, c`)
 	if err != nil {

@@ -3,8 +3,8 @@ package exec
 import (
 	"encoding/binary"
 	"math"
-	"slices"
 
+	"github.com/lynxbase/lynxdb/internal/querysort"
 	"github.com/lynxbase/lynxdb/pkg/mem"
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
@@ -258,6 +258,11 @@ func (x *execution) finishChart(ws []*worker, floats []bool, staged bool, total 
 		fixed, hasStates := 8*stride, len(plan.states) != 0
 		for _, w := range ws {
 			for g := 0; g < w.agg.groups; g++ {
+				if g&1023 == 0 {
+					if err := x.check(); err != nil {
+						return nil, err
+					}
+				}
 				state := w.agg.words[g*stride : (g+1)*stride]
 				if err := absorb(w.agg.table.Key(g), w.agg.table.KeyHash(g), state, &w.agg.heap); err != nil {
 					return nil, err
@@ -267,7 +272,12 @@ func (x *execution) finishChart(ws []*worker, floats []bool, staged bool, total 
 				var recErr error
 				for p := 0; p < w.agg.staged.Partitions() && recErr == nil; p++ {
 					w.agg.staged.Chunks(p, func(chunk []byte) {
-						for at := 0; at < len(chunk) && recErr == nil; {
+						for at, records := 0, 0; at < len(chunk) && recErr == nil; records++ {
+							if records&1023 == 0 {
+								if recErr = x.check(); recErr != nil {
+									return
+								}
+							}
 							h, start, end := vec.RecordAt(chunk, at)
 							at = end
 							if hasStates {
@@ -283,27 +293,47 @@ func (x *execution) finishChart(ws []*worker, floats []bool, staged bool, total 
 				}
 			}
 		}
-	case !staged && total <= serialGroups && x.shared != nil:
+	case !staged && total <= x.limits.SerialGroups && x.shared != nil:
 		groups := int(x.shared.count.Load())
 		if groups > 0 {
 			rawWords := make([]int64, 0, groups*stride)
 			for g := 0; g < groups; g++ {
+				if g&1023 == 0 {
+					if err := x.check(); err != nil {
+						return nil, err
+					}
+				}
 				rawWords = append(rawWords, plan.init...)
 			}
 			var rawHeap stateHeap
 			rawHeap.init(m0.arena)
 			for _, w := range ws {
 				for g := 0; g < w.agg.groups; g++ {
+					if g&1023 == 0 {
+						if err := x.check(); err != nil {
+							return nil, err
+						}
+					}
 					id := int(w.agg.global[g])
 					plan.merge(&rawHeap, rawWords[id*stride:(id+1)*stride], &w.agg.heap, w.agg.words[g*stride:(g+1)*stride])
 				}
 			}
 			for i := range x.shared.shards {
+				if i&1023 == 0 {
+					if err := x.check(); err != nil {
+						return nil, err
+					}
+				}
 				sh := &x.shared.shards[i]
 				if sh.table == nil {
 					continue
 				}
 				for local := range sh.table.Len() {
+					if local&1023 == 0 {
+						if err := x.check(); err != nil {
+							return nil, err
+						}
+					}
 					g := int(sh.global(local))
 					state := rawWords[g*stride : (g+1)*stride]
 					if state[plan.rows] == 0 {
@@ -319,7 +349,7 @@ func (x *execution) finishChart(ws []*worker, floats []bool, staged bool, total 
 		if err := forEachChecked(x.ctx, x.budget, len(ws), slots, func(_, i int) error {
 			ws[i].agg.spill()
 
-			return x.budget.Err()
+			return x.check()
 		}); err != nil {
 			return nil, err
 		}
@@ -346,7 +376,7 @@ func (x *execution) finishChart(ws []*worker, floats []bool, staged bool, total 
 						if mergeErr != nil {
 							return
 						}
-						mergeErr = gp.merge(plan, chunk, m.arena, &m.lookup, cold, x.budget)
+						mergeErr = gp.merge(plan, chunk, m.arena, &m.lookup, cold, x)
 					})
 					if mergeErr != nil {
 						return mergeErr
@@ -354,7 +384,7 @@ func (x *execution) finishChart(ws []*worker, floats []bool, staged bool, total 
 				}
 			}
 
-			return x.budget.Err()
+			return x.check()
 		})
 		if err != nil {
 			return nil, err
@@ -365,6 +395,11 @@ func (x *execution) finishChart(ws []*worker, floats []bool, staged bool, total 
 				gp = &x.parts[p]
 			}
 			for g := 0; g < gp.n; g++ {
+				if g&1023 == 0 {
+					if err := x.check(); err != nil {
+						return nil, err
+					}
+				}
 				state := gp.words[g*stride : (g+1)*stride]
 				if err := absorb(gp.table.Key(g), gp.table.KeyHash(g), state, &gp.heap); err != nil {
 					return nil, err
@@ -392,6 +427,11 @@ func (x *execution) finishChart(ws []*worker, floats []bool, staged bool, total 
 				return nil, unsupported("chart distinct_count with colliding series labels after spill")
 			}
 			for g := 0; g < labeled.n; g++ {
+				if g&1023 == 0 {
+					if err := x.check(); err != nil {
+						return nil, err
+					}
+				}
 				labeled.words[g*stride+plan.group] = int64(g)
 			}
 			var err error
@@ -417,6 +457,11 @@ func (x *execution) finishChart(ws []*worker, floats []bool, staged bool, total 
 
 	ranks := make([]seriesRank, len(seriesLabels))
 	for i, lbl := range seriesLabels {
+		if i&1023 == 0 {
+			if err := x.check(); err != nil {
+				return nil, err
+			}
+		}
 		ranks[i] = seriesRank{id: int32(i), labelBytes: []byte(lbl)}
 	}
 	if valOut.fn == Count {
@@ -425,6 +470,11 @@ func (x *execution) finishChart(ws []*worker, floats []bool, staged bool, total 
 			idx = valOut.count
 		}
 		for g := 0; g < labeled.n; g++ {
+			if g&1023 == 0 {
+				if err := x.check(); err != nil {
+					return nil, err
+				}
+			}
 			r := &ranks[groupSeries[g]]
 			r.ints.AddInt64(labeled.words[g*stride+idx])
 			r.hasVal = true
@@ -435,17 +485,22 @@ func (x *execution) finishChart(ws []*worker, floats []bool, staged bool, total 
 		valCols := m0.batch[:1]
 		plan.column(valOut, labeled.words, &labeled.heap, labeled.n, labeledFloats, labeledDistinct, &valCols[0])
 		if valOut.located != nil {
-			if err := resolve(x.q.snap, x.q, []*sexpr{valOut.located}, valCols, labeled.n, slots); err != nil {
+			if err := x.resolve(x.q.snap, x.q, []*sexpr{valOut.located}, valCols, labeled.n, slots); err != nil {
 				return nil, err
 			}
 		}
 		for g := 0; g < labeled.n; g++ {
+			if g&1023 == 0 {
+				if err := x.check(); err != nil {
+					return nil, err
+				}
+			}
 			ranks[groupSeries[g]].add(valCols[0].value(g))
 		}
 	}
 	rankOrder := orderSpec{desc: !cs.Bottom, nullsFirst: false}
 	labelOrder := orderSpec{desc: false, nullsFirst: true}
-	slices.SortFunc(ranks, func(a, b seriesRank) int {
+	if err := querysort.Sort(x.ctx, ranks, func(a, b seriesRank) int {
 		if c := compareOrdered(a.value(), b.value(), rankOrder); c != 0 {
 			return c
 		}
@@ -455,9 +510,16 @@ func (x *execution) finishChart(ws []*worker, floats []bool, staged bool, total 
 			Value{Kind: vec.KindString, Bytes: b.labelBytes},
 			labelOrder,
 		)
-	})
+	}); err != nil {
+		return nil, err
+	}
 	kept := make([]bool, len(seriesLabels))
 	for i := 0; i < cs.Limit; i++ {
+		if i&1023 == 0 {
+			if err := x.check(); err != nil {
+				return nil, err
+			}
+		}
 		kept[ranks[i].id] = true
 	}
 
@@ -471,6 +533,11 @@ func (x *execution) finishChart(ws []*worker, floats []bool, staged bool, total 
 		labeledToFinal = make([]int32, labeled.n)
 	}
 	for g := 0; g < labeled.n; g++ {
+		if g&1023 == 0 {
+			if err := x.check(); err != nil {
+				return nil, err
+			}
+		}
 		state := labeled.words[g*stride : (g+1)*stride]
 		isKept := kept[groupSeries[g]]
 		if !isKept && !cs.UseOther {
@@ -517,6 +584,11 @@ func (x *execution) finishChart(ws []*worker, floats []bool, staged bool, total 
 			}
 			rawToFinal := make([]int32, len(rawToLabeled))
 			for oldID, lid := range rawToLabeled {
+				if oldID&1023 == 0 {
+					if err := x.check(); err != nil {
+						return nil, err
+					}
+				}
 				if lid < 0 {
 					rawToFinal[oldID] = -1
 				} else {
@@ -524,6 +596,11 @@ func (x *execution) finishChart(ws []*worker, floats []bool, staged bool, total 
 				}
 			}
 			for fid := 0; fid < final.n; fid++ {
+				if fid&1023 == 0 {
+					if err := x.check(); err != nil {
+						return nil, err
+					}
+				}
 				final.words[fid*stride+plan.group] = int64(fid)
 			}
 			var base [][]int64
@@ -567,6 +644,11 @@ func (x *execution) countDistinctRemapped(ws []*worker, remap []int32, outGroups
 		active = make([]int32, len(remap))
 		needScan = false
 		for oldID, ng := range remap {
+			if oldID&1023 == 0 {
+				if err := x.check(); err != nil {
+					return nil, err
+				}
+			}
 			if ng < 0 {
 				active[oldID] = -1
 
@@ -611,6 +693,11 @@ func (x *execution) countDistinctRemapped(ws []*worker, remap []int32, outGroups
 						return
 					}
 					for at := 0; at < len(chunk); at += distinctRecord {
+						if at%(256*distinctRecord) == 0 {
+							if loopErr = x.check(); loopErr != nil {
+								return
+							}
+						}
 						oldGroup := binary.LittleEndian.Uint32(chunk[at+17:])
 						if int(oldGroup) >= len(active) {
 							continue
@@ -635,7 +722,7 @@ func (x *execution) countDistinctRemapped(ws []*worker, remap []int32, outGroups
 								return
 							}
 						}
-						loopErr = x.budget.Err()
+						loopErr = x.check()
 					}
 				})
 			}

@@ -71,7 +71,7 @@ func pagePlan(plan *ir.Plan, bound int) (*ir.Plan, int64) {
 			}
 		case *ir.TopN:
 			capRows = min(capRows, x.Count)
-		case *ir.Project, *ir.Filter, *ir.Compute, *ir.RenameColumns, *ir.Sort, *ir.Extract, *ir.FillNull:
+		case *ir.Project, *ir.Filter, *ir.Compute, *ir.RenameColumns, *ir.Sort, *ir.Extract, *ir.FillNull, *ir.Hide:
 		case *ir.Scan:
 			if capRows <= int64(bound) {
 				return nil, 0

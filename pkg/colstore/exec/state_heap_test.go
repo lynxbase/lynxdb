@@ -9,6 +9,7 @@ import (
 )
 
 func TestStateHeapKeepsStatesApart(t *testing.T) {
+	t.Parallel()
 	a := mem.NewArena()
 	defer a.Free()
 	var h stateHeap
@@ -46,6 +47,7 @@ func TestStateHeapKeepsStatesApart(t *testing.T) {
 }
 
 func TestStateHeapReusesReleasedBlocks(t *testing.T) {
+	t.Parallel()
 	a := mem.NewArena()
 	defer a.Free()
 	var h stateHeap

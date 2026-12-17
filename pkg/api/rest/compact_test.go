@@ -24,6 +24,7 @@ func postCompact(t *testing.T, addr, index string) (int, map[string]interface{})
 }
 
 func TestCompactMergesAnIndexIntoOnePart(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 

@@ -3,6 +3,7 @@ package client
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -105,5 +106,19 @@ func TestPollJob_ErrorStateFails(t *testing.T) {
 	_, err := NewClient(WithBaseURL(srv.URL)).PollJob(ctx, "qry_test", nil)
 	if err == nil || !strings.Contains(err.Error(), "boom") {
 		t.Fatalf("PollJob err = %v, want the job's error", err)
+	}
+}
+
+func TestPollJobResourceLimit(t *testing.T) {
+	for _, code := range []ErrorCode{ErrCodeQueryTimeout, ErrCodeQueryMemoryLimit} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			json.NewEncoder(w).Encode(map[string]any{"data": JobResult{Status: "error", Error: &JobError{Code: string(code), Message: "limit reached", Suggestion: "narrow the range"}}})
+		}))
+		_, err := NewClient(WithBaseURL(srv.URL)).PollJob(t.Context(), "qry_test", nil)
+		srv.Close()
+		var api *APIError
+		if !errors.As(err, &api) || api.Code != code || api.Message != "limit reached" || api.Suggestion != "narrow the range" || IsQueryTimeout(err) != (code == ErrCodeQueryTimeout) {
+			t.Fatalf("%s: %v", code, err)
+		}
 	}
 }

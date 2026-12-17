@@ -14,6 +14,7 @@ import (
 )
 
 func TestOpRegexpReplaceQueriesMatchReference(t *testing.T) {
+	t.Parallel()
 	// Mix ASCII URLs, Cyrillic/CJK/emoji URLs, unmatched app URIs, empty strings,
 	// nulls, missing fields, non-string scalars (int, whole/fractional float,
 	// bool, variant array/object), low-card dict, and >256-entry dict16 columns.
@@ -194,6 +195,7 @@ func TestOpRegexpReplaceQueriesMatchReference(t *testing.T) {
 }
 
 func TestOpRegexpReplaceAndExtractDirectPlans(t *testing.T) {
+	t.Parallel()
 	var docs [][]byte
 	for i := 0; i < 64; i++ {
 		if i%8 == 0 {

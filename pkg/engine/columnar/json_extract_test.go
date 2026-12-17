@@ -83,6 +83,7 @@ func checkColumnarAndAgree(t *testing.T, tables Tables, ppl string, wantColumnar
 }
 
 func TestJSONExtractAndSpathColumnarEndToEnd(t *testing.T) {
+	t.Parallel()
 	const cities = `[{"Name":"San Francisco","Bridges":[{"name":"Golden Gate","length":8981},{"name":"Bay Bridge","length":23556}]},{"Name":"Seattle","Bridges":[{"name":"Tacoma Narrows","length":5979}]},{"Name":"New York","Bridges":[{"name":"Brooklyn","length":6016},{"name":"Manhattan","length":6855},{"name":"Williamsburg","length":7308}]}]`
 	tables := testTables{
 		"docs": tableOf(t,

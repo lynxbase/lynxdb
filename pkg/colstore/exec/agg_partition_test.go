@@ -1,10 +1,8 @@
 package exec_test
 
 import (
-	"fmt"
 	"testing"
 
-	"github.com/lynxbase/lynxdb/pkg/colstore"
 	"github.com/lynxbase/lynxdb/pkg/colstore/exec"
 )
 
@@ -13,6 +11,7 @@ import (
 // they share while they scan: after every group, and after every few
 // hundred bytes of them.
 func TestGroupsMergedWhileScanning(t *testing.T) {
+	t.Parallel()
 	aggs := []exec.Agg{
 		{Name: "rows", Func: exec.Count},
 		{Name: "sum_n", Func: exec.Sum, Arg: anyOf("n")},
@@ -36,17 +35,16 @@ func TestGroupsMergedWhileScanning(t *testing.T) {
 	for name, plan := range statePlans(stateAggs()) {
 		plans["states "+name] = plan
 	}
+	var configs []exec.Limits
 	for _, c := range []struct{ budget, tableGroups int }{{1, 1 << 16}, {1, 4}, {2000, 1 << 16}, {2000, 4}} {
-		restoreBudget, restoreLimits := exec.SetStageBudget(c.budget), exec.SetLimits(c.tableGroups, 0)
-		eachLayout(t, 3000, func(t *testing.T, snap *colstore.Snapshot, rows []refRow, workers int) {
-			for name, plan := range plans {
-				t.Run(fmt.Sprintf("%s/%d-%d", name, c.budget, c.tableGroups), func(t *testing.T) {
-					_, sorted := plan.(*exec.Sort)
-					check(t, snap, rows, plan, sorted, workers)
-				})
-			}
+		bounds := exec.DefaultLimits()
+		bounds.StageBudget, bounds.TableGroups, bounds.SerialGroups = c.budget, c.tableGroups, 0
+		configs = append(configs, bounds)
+	}
+	for name, plan := range plans {
+		t.Run(name, func(t *testing.T) {
+			_, sorted := plan.(*exec.Sort)
+			checkLayouts(t, 3000, plan, sorted, configs...)
 		})
-		restoreLimits()
-		restoreBudget()
 	}
 }

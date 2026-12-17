@@ -144,6 +144,7 @@ func makePPLList(lits []ir.Expr) string {
 // strings, scientific notation, leading zeros, mixed kinds within and across
 // blocks, 3-valued eval/if contexts, conjunct orderings, and skipped_as_empty.
 func TestStringInColumnarKindsAndEdgeCases(t *testing.T) {
+	t.Parallel()
 	const blockRows = 128
 	var docs [][]byte
 	baseTS := int64(1_700_000_000_000_000)
@@ -397,6 +398,7 @@ func TestStringInColumnarKindsAndEdgeCases(t *testing.T) {
 // strings), dictionary (regular, paged, and packed), and const (dense and
 // sparse), for both unpoisoned OpIn and numeric-poisoned Or(OpIn, OpInNum).
 func TestNarrowedOpInAllEncodings(t *testing.T) {
+	t.Parallel()
 	const rows = 4096
 	baseTS := int64(1_700_000_000_000_000)
 
@@ -733,6 +735,7 @@ func TestNarrowedOpInAllEncodings(t *testing.T) {
 // with more than 256 literals keeps opts.Key.In binary-search pruning, while
 // large OpIn lists on non-sort-key columns do not populate opts.Key.In.
 func TestSortKeyInPushdownOver256Literals(t *testing.T) {
+	t.Parallel()
 	s, err := colstore.OpenStore(t.TempDir(), colstore.StoreOptions{
 		SortKey:       []string{"ServiceName"},
 		BlockRows:     128,
@@ -831,6 +834,7 @@ func TestSortKeyInPushdownOver256Literals(t *testing.T) {
 // the legacy exec.Call path over randomized multi-kind data, encodings, list
 // sizes, literal mixtures, and conjunct orders.
 func TestStringInDifferentialRandomized(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewSource(20261206))
 
 	strPool := []string{

@@ -10,6 +10,7 @@ import (
 )
 
 func TestPhraseMatchesWordsInOrder(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		p    Pattern
 		text string
@@ -63,6 +64,7 @@ func TestPhraseMatchesWordsInOrder(t *testing.T) {
 }
 
 func TestPhrasePrefixLetsTheLastWordGoOn(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		query, text string
 		want        bool
@@ -93,6 +95,7 @@ func TestPhrasePrefixLetsTheLastWordGoOn(t *testing.T) {
 }
 
 func TestPhraseSlopCountsMoves(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		query string
 		slop  int
@@ -251,6 +254,7 @@ var phraseVocab = []string{
 }
 
 func TestPhraseAgreesWithEveryChoiceOfTokens(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(11))
 	matched := map[bool]int{}
 	for round := 0; round < 60000; round++ {
@@ -322,6 +326,7 @@ func checkPhraseTokens(t *testing.T, p Pattern, text []byte) {
 }
 
 func TestPhraseTokensAreHeldWhereItMatches(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(13))
 	matched := 0
 	for round := 0; round < 40000; round++ {
@@ -343,6 +348,7 @@ func TestPhraseTokensAreHeldWhereItMatches(t *testing.T) {
 }
 
 func TestPhraseTokensAreItsWholeWords(t *testing.T) {
+	t.Parallel()
 	hashes := func(words ...string) []uint64 {
 		var out []uint64
 		for _, w := range words {
@@ -375,6 +381,7 @@ func TestPhraseTokensAreItsWholeWords(t *testing.T) {
 }
 
 func TestPhraseOfOneWordIsTheWord(t *testing.T) {
+	t.Parallel()
 	if w, ok := Phrase(" Error! ", 2).AppendWord(nil); !ok || string(w) != "error" {
 		t.Errorf("a phrase of one word gives the word %q, %v", w, ok)
 	}
@@ -393,6 +400,7 @@ func TestPhraseOfOneWordIsTheWord(t *testing.T) {
 }
 
 func TestPhraseKeysTellPhrasesApart(t *testing.T) {
+	t.Parallel()
 	patterns := []Pattern{
 		Phrase("a b", 0), Phrase("a b", 1), PhrasePrefix("a b", 0), Phrase("b a", 0), Phrase("a b c", 0),
 		Phrase("ab", 0), Phrase("a bc", 0), Phrase("ab c", 0), Word("a b"), Word("a b").IgnoreCase(), Substring("a b"),
@@ -411,6 +419,7 @@ func TestPhraseKeysTellPhrasesApart(t *testing.T) {
 }
 
 func TestPhraseAppendMatchesAgreesWithMatchPerValue(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(17))
 	patterns := []Pattern{
 		Phrase("fail order", 0), Phrase("a b", 0), Phrase("a a", 0), Phrase("a b", 2), Phrase("order fail", 3),
@@ -449,6 +458,7 @@ func TestPhraseAppendMatchesAgreesWithMatchPerValue(t *testing.T) {
 }
 
 func TestPhraseWithinAdmitsEveryTextThatMatches(t *testing.T) {
+	t.Parallel()
 	sets := setsOf("ef", "ar", "ir", "ol", " r", "ot", "ir", "md", "ee", "r ")
 	for _, c := range []struct {
 		p    Pattern

@@ -10,6 +10,7 @@ import (
 )
 
 func TestOverEntriesNumericGather(t *testing.T) {
+	t.Parallel()
 	makeWorker := func(rows int, strict bool, fn Func) (*worker, *sexpr) {
 		e := &sexpr{
 			op:      OpFunc,

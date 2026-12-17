@@ -16,6 +16,7 @@ import (
 // produces indexed Tier-1 parts that answer word count and word filter queries
 // via directory counts and word lists immediately without calling Compact.
 func TestLoadBuildsWordIndexImmediately(t *testing.T) {
+	t.Parallel()
 	s, err := colstore.OpenStore(filepath.Join(t.TempDir(), "store"), colstore.StoreOptions{
 		SortKey: []string{"svc"}, BlockRows: 4096, BufferBytes: 128 << 10, MergeFanIn: 8, FlushInterval: -1,
 		Part: part.Options{NoWordIndex: false},

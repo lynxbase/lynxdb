@@ -7,6 +7,8 @@ description: Health checks, Prometheus metrics, status and stats snapshots, runt
 
 # Server API
 
+Server statistics and index metadata describe the whole store. These routes reject the [`restrict` parameter](./query.md#row-and-field-restrictions) with `400 VALIDATION_ERROR`.
+
 ## GET /health
 
 The health check lives at `/health`, outside `/api/v1`. It never requires authentication and is not rate limited.
@@ -16,10 +18,32 @@ curl -s localhost:3100/health
 ```
 
 ```json
-{"data": {"status": "healthy", "version": "dev"}}
+{"data": {"status": "degraded", "reasons": ["free disk space below the minimum"], "version": "dev"}}
 ```
 
-A server that answers is healthy; `status` is always `healthy`. `version` is the version of the binary, `dev` for a build from source.
+The server answers `200 OK` while it can serve requests, including when storage is unhealthy. Use the HTTP code for liveness. Check `data.status` for storage problems or run [`lynxdb health`](../cli/status.md#health).
+
+- `healthy` means `reasons` is empty.
+- `degraded` reports low or unknown free space, an index set aside at startup, a failed retention pass or a merge backlog.
+- `unhealthy` reports a write failure. The response includes all other active reasons too.
+
+The [health metrics](../operations/monitoring.md#health-reasons) describe when each reason clears. `version` is the version of the binary, `dev` for a build from source.
+
+## GET /ready
+
+Use `/ready` to decide whether to route traffic to a server. It needs no API key and is exempt from rate limits. A ready server answers `200 OK`.
+
+```json
+{"data":{"ready":true,"reasons":[]}}
+```
+
+The server answers `503 Service Unavailable` with the reasons while it opens indexes and starts receivers, while it drains requests and closes the database, when free space falls below [`storage.min_free_space`](../configuration/storage.md), or while it reports a storage write failure.
+
+```json
+{"data":{"ready":false,"reasons":["opening indexes"]}}
+```
+
+During startup and shutdown, `/health` answers `200` with `degraded`. Other requests receive `503`. A low-space warning changes readiness without blocking direct requests. A server with an index set aside, a failed retention pass or a merge backlog stays ready if it can still write.
 
 ## GET /metrics
 
@@ -27,6 +51,7 @@ Prometheus text metrics, outside `/api/v1` and without authentication. Besides t
 
 | Metric | Labels | Description |
 |---|---|---|
+| `lynxdb_health_reason` | `reason` | Gauge, 1 while the problem is active and 0 otherwise |
 | `lynxdb_query_duration_seconds` | `result_type` | Histogram of query durations |
 | `lynxdb_query_errors_total` | `type` | Failed queries by error code |
 | `lynxdb_ingest_events_total` | | Events ingested |
@@ -62,6 +87,7 @@ curl -s localhost:3100/api/v1/status
     "version": "dev",
     "uptime_seconds": 137,
     "health": "healthy",
+    "reasons": [],
     "storage": {"used_bytes": 53424},
     "events": {"total": 1060},
     "queries": {"active": 0},
@@ -72,9 +98,10 @@ curl -s localhost:3100/api/v1/status
 
 | Field | Description |
 |---|---|
+| `health`, `reasons` | The same status and reasons as `GET /health` |
 | `storage.used_bytes` | Size of the files of every index |
 | `events.total` | Events stored |
-| `queries.active` | Jobs running |
+| `queries.active` | Admitted queries, including streams and jobs still stopping |
 | `retention.policy` | The `retention` setting, when events expire |
 | `retention.oldest_event` | Time of the oldest event, when there is one |
 
@@ -104,7 +131,7 @@ curl -s localhost:3100/api/v1/stats
       {"name": "main", "events": 1000, "bytes": 46638, "parts": 2, "merges_running": 0, "runs_to_merge": 0, "first_event": "2025-01-15T08:00:00.105Z", "last_event": "2026-11-17T15:43:40.839562Z", "sort_key": [], "time_fields": ["_time", "timestamp", "@timestamp", "time", "ts"], "partition": "1d", "part_dictionary": false, "word_index": true},
       {"name": "nginx", "events": 34, "bytes": 2808, "parts": 1, "merges_running": 0, "runs_to_merge": 0, "first_event": "2026-11-17T15:43:40.867817Z", "last_event": "2026-11-17T15:43:40.867817Z", "sort_key": [], "time_fields": ["_time", "timestamp", "@timestamp", "time", "ts"], "partition": "1d", "part_dictionary": false, "word_index": true}
     ],
-    "jobs": {"running": 0, "done": 8, "error": 0, "canceled": 0}
+    "jobs": {"running": 0, "done": 8, "error": 0, "canceling": 0, "canceled": 0}
   }
 }
 ```
@@ -128,7 +155,7 @@ Returns the running configuration. Needs `admin` scope when authentication is on
 curl -s localhost:3100/api/v1/config
 ```
 
-The top-level keys of `data` are `listen`, `data_dir`, `retention`, `log_level`, `storage`, `query`, `ingest`, `http`, `syslog`, `tls`, `auth` and `profiles`. Durations in `query` (`sync_timeout`, `job_ttl`) and `http` are integer nanoseconds; the others are text such as `30d` or `5m0s`. See [Configuration](../configuration/overview.md) for each section.
+The top-level keys of `data` are `listen`, `data_dir`, `retention`, `log_level`, `storage`, `query`, `ingest`, `http`, `syslog`, `tls`, `auth` and `profiles`. `query.timeout` is a duration string such as `5m0s`. The server reports `query.sync_timeout`, `query.job_ttl` and HTTP durations in integer nanoseconds. See [Configuration](../configuration/overview.md) for each section.
 
 ## PATCH /api/v1/config
 
@@ -139,12 +166,12 @@ Accepted top-level keys: `listen`, `data_dir`, `retention`, `log_level`, `storag
 ```bash
 curl -s -X PATCH localhost:3100/api/v1/config \
   -H 'Content-Type: application/json' \
-  -d '{"log_level": "debug", "query": {"default_result_limit": 500}}'
+  -d '{"log_level": "debug", "query": {"timeout": "2m"}}'
 ```
 
-The response holds the resulting configuration in `data.config`.
+The response holds the resulting configuration in `data.config`. New queries use the updated `query.timeout`. Running jobs retain their deadline. Use `"0s"` to disable the server limit.
 
-A patch may change only the settings that take effect at once: `log_level`, `query.sync_timeout`, `query.default_result_limit`, `query.max_result_limit`, `query.max_query_length`, `ingest.max_batch_size`, `ingest.max_line_bytes`, `ingest.es_compat.enabled`, `ingest.splunk_hec.enabled`, `http.shutdown_timeout`, and the syslog `index`, `sourcetype`, `default_timezone`, `default_hostname`, `batch_size` and `batch_timeout`. A patch that changes any other setting answers `400 VALIDATION_ERROR` naming it and changes nothing, so `GET /api/v1/config` reports only settings in effect:
+A patch may change only the settings that take effect at once: `log_level`, `query.timeout`, `query.sync_timeout`, `query.max_memory`, `query.default_result_limit`, `query.max_result_limit`, `query.max_query_length`, `ingest.max_batch_size`, `ingest.max_line_bytes`, `ingest.es_compat.enabled`, `ingest.splunk_hec.enabled`, `http.shutdown_timeout`, and the syslog `index`, `sourcetype`, `default_timezone`, `default_hostname`, `batch_size` and `batch_timeout`. A patch that changes any other setting answers `400 VALIDATION_ERROR` naming it and changes nothing, so `GET /api/v1/config` reports only settings in effect:
 
 ```json
 {"error": {"code": "VALIDATION_ERROR", "message": "these settings take effect only at startup: listen, retention", "suggestion": "Change them in the config file and restart the server"}}

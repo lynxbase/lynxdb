@@ -15,6 +15,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+
 	"github.com/lynxbase/lynxdb/pkg/auth"
 	"github.com/lynxbase/lynxdb/pkg/config"
 	"github.com/lynxbase/lynxdb/pkg/database"
@@ -30,6 +32,7 @@ import (
 // Server is the main LynxDB API server.
 type Server struct {
 	db               *database.DB
+	dbCfg            database.Config
 	started          time.Time
 	keyStore         *auth.KeyStore // Nil when auth is disabled.
 	runtimeCfg       *config.Config
@@ -38,6 +41,8 @@ type Server struct {
 	listenAddr       atomic.Value  // stores resolved listen address (string)
 	ready            chan struct{} // closed when server is ready to accept requests
 	stopping         chan struct{} // closed when shutdown begins
+	requestMu        sync.Mutex    // orders request admission before the shutdown wait
+	requests         sync.WaitGroup
 	queryCfg         config.QueryConfig
 	ingestCfg        config.IngestConfig
 	shutdownTimeout  time.Duration
@@ -75,36 +80,26 @@ type Config struct {
 
 // NewServer opens the database in cfg.DataDir and builds the API server.
 func NewServer(cfg Config) (*Server, error) {
-	if cfg.Logger == nil {
-		cfg.Logger = slog.Default()
-	}
-	db, err := database.Open(database.Config{
-		Dir:            indexDir(cfg.DataDir),
-		DataDir:        cfg.DataDir,
-		Retention:      cfg.Retention,
-		Partition:      cfg.Storage.Partition.Duration(),
-		FlushInterval:  cfg.Storage.FlushInterval.Duration(),
-		TimeFields:     cfg.Storage.TimeFields,
-		SortKey:        cfg.Storage.SortKey,
-		PartDictionary: cfg.Storage.PartDictionary,
-		NoWordIndex:    !cfg.Storage.WordIndexOn(),
-		MaxConcurrent:  cfg.Query.MaxConcurrent,
-		MaxMemory:      int64(cfg.Query.MaxMemory),
-		JobTTL:         cfg.Query.JobTTL,
-		Logger:         cfg.Logger,
-	})
+	s, err := PrepareServer(cfg)
 	if err != nil {
-		return nil, fmt.Errorf("open database: %w", err)
+		return nil, err
 	}
-	s, err := newServer(cfg, db)
-	if err != nil {
-		return nil, errors.Join(err, db.Close())
+	if err := s.openDatabase(); err != nil {
+		if s.rateLimiter != nil {
+			s.rateLimiter.Stop()
+		}
+		return nil, err
 	}
 
 	return s, nil
 }
 
-func newServer(cfg Config, db *database.DB) (*Server, error) {
+// PrepareServer builds a server that opens its indexes in Start, after the
+// HTTP listener can answer liveness and readiness probes.
+func PrepareServer(cfg Config) (*Server, error) {
+	if cfg.Logger == nil {
+		cfg.Logger = slog.Default()
+	}
 	// Build the runtime config snapshot used by GET/PATCH /config and reload
 	// diffing. Prefer the fully loaded config when the caller has it.
 	runtimeCfg := config.DefaultConfig()
@@ -115,9 +110,11 @@ func newServer(cfg Config, db *database.DB) (*Server, error) {
 		runtimeCfg.Listen = cfg.Addr
 		runtimeCfg.DataDir = cfg.DataDir
 		runtimeCfg.Retention = config.Duration(cfg.Retention)
+		runtimeCfg.Storage.MinFreeSpace = cfg.Storage.MinFreeSpace
 		if cfg.Storage.Partition > 0 {
 			runtimeCfg.Storage = cfg.Storage
 		}
+		runtimeCfg.Query.Timeout = cfg.Query.Timeout
 		if cfg.Query.SyncTimeout > 0 {
 			runtimeCfg.Query = cfg.Query
 		} else if cfg.Query.MaxMemory > 0 {
@@ -137,7 +134,21 @@ func newServer(cfg Config, db *database.DB) (*Server, error) {
 	}
 
 	s := &Server{
-		db:              db,
+		dbCfg: database.Config{
+			Dir:            indexDir(cfg.DataDir),
+			DataDir:        cfg.DataDir,
+			Retention:      cfg.Retention,
+			MinFreeSpace:   cfg.Storage.MinFreeSpace.Int64(),
+			Partition:      cfg.Storage.Partition.Duration(),
+			FlushInterval:  cfg.Storage.FlushInterval.Duration(),
+			TimeFields:     cfg.Storage.TimeFields,
+			SortKey:        cfg.Storage.SortKey,
+			PartDictionary: cfg.Storage.PartDictionary,
+			NoWordIndex:    !cfg.Storage.WordIndexOn(),
+			MaxConcurrent:  cfg.Query.MaxConcurrent,
+			JobTTL:         cfg.Query.JobTTL,
+			Logger:         cfg.Logger,
+		},
 		started:         time.Now(),
 		keyStore:        cfg.KeyStore,
 		runtimeCfg:      runtimeCfg,
@@ -157,7 +168,6 @@ func newServer(cfg Config, db *database.DB) (*Server, error) {
 	}
 
 	promMetrics := NewPrometheusMetrics()
-	promMetrics.CountExpired(db.Expired)
 	s.promMetrics = promMetrics
 	promMetrics.SetListenerUp("es", false)
 	promMetrics.SetListenerUp("otlp_http", false)
@@ -350,11 +360,12 @@ func newServer(cfg Config, db *database.DB) (*Server, error) {
 	}
 
 	mux.HandleFunc("GET /health", s.handleHealth)
+	mux.HandleFunc("GET /ready", s.handleReady)
 
 	// Build middleware chain (execution order, outer → inner):
 	// Recovery → RequestID → Logging → Auth → RateLimit → MaxBody → DualLimit → mux.
 	// Auth runs before rate limiting so unauthenticated requests don't consume quota.
-	var handler http.Handler = mux
+	var handler http.Handler = restrictRoutes(mux)
 	handler = s.esIndexHeadMiddleware(handler)
 	handler = bodyLimits(cfg.Ingest, promMetrics, handler)
 	handler = MaxBodyMiddleware(int64(cfg.Ingest.MaxBodySize), handler)
@@ -389,7 +400,7 @@ func (s *Server) esIndexHeadMiddleware(next http.Handler) http.Handler {
 
 func isESIndexHeadProbe(path string) bool {
 	trimmed := strings.Trim(path, "/")
-	if trimmed == "health" || trimmed == "metrics" {
+	if trimmed == "health" || trimmed == "ready" || trimmed == "metrics" {
 		return false
 	}
 	return trimmed != "" && !strings.Contains(trimmed, "/") && !strings.HasPrefix(trimmed, "_")
@@ -407,46 +418,72 @@ func normalizedESCompatConfig(ingest config.IngestConfig) config.ESCompatConfig 
 	return out
 }
 
-// Start starts the receivers and serves the API until ctx is canceled, then
-// shuts the server down and closes the database.
-func (s *Server) Start(ctx context.Context) error {
-	if err := s.startReceivers(ctx); err != nil {
-		s.stopReceivers()
-		s.closeDB()
-		return err
+func (s *Server) openDatabase() error {
+	// A reload during startup must apply to the opened database.
+	s.cfgMu.Lock()
+	defer s.cfgMu.Unlock()
+	if s.db != nil {
+		return nil
 	}
+	s.dbCfg.MaxMemory = int64(s.queryCfg.MaxMemory)
+	s.dbCfg.QueryTimeout = s.queryCfg.Timeout.Duration()
+	db, err := database.Open(s.dbCfg)
+	if err != nil {
+		return fmt.Errorf("open database: %w", err)
+	}
+	s.db = db
+	s.promMetrics.CountExpired(db.Expired)
+	s.promMetrics.registry.MustRegister(healthCollector{db: db, desc: prometheus.NewDesc(
+		"lynxdb_health_reason", "Whether a server health problem is active.", []string{"reason"}, nil,
+	)})
 
+	return nil
+}
+
+// Start serves probes while opening indexes and starting receivers. It
+// accepts other requests until ctx is canceled, then drains and closes.
+func (s *Server) Start(ctx context.Context) error {
+	if s.rateLimiter != nil {
+		defer s.rateLimiter.Stop()
+	}
 	var lc net.ListenConfig
 	ln, err := lc.Listen(ctx, "tcp", s.httpServer.Addr)
 	if err != nil {
-		s.stopReceivers()
 		s.closeDB()
 		return fmt.Errorf("api: listen: %w", err)
 	}
 	if s.tlsConfig != nil {
 		ln = tls.NewListener(ln, s.tlsConfig)
 	}
-
 	s.listenAddr.Store(ln.Addr().String())
-	s.promMetrics.SetListenerUp("es", true)
-
-	// Start returns only after shutdown has closed the database, so that a
-	// caller may reopen the data directory at once.
-	shutdownDone := make(chan struct{})
+	s.httpServer.Handler = s.admitRequests(s.httpServer.Handler)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	served := make(chan error, 1)
 	go func() {
-		defer close(shutdownDone)
-		<-ctx.Done()
-		s.shutdown()
+		err := s.httpServer.Serve(ln)
+		if errors.Is(err, http.ErrServerClosed) {
+			err = nil
+		}
+		served <- err
+		cancel()
 	}()
 
-	close(s.ready)
-	s.logger.Info("API server started", "addr", s.Addr())
-	if err := s.httpServer.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		return err
+	if err := s.openDatabase(); err != nil {
+		return errors.Join(err, s.httpServer.Close(), <-served)
 	}
-	<-shutdownDone
+	if ctx.Err() == nil {
+		err = s.startReceivers(ctx)
+	}
+	if err == nil && ctx.Err() == nil {
+		s.promMetrics.SetListenerUp("es", true)
+		close(s.ready)
+		s.logger.Info("API server started", "addr", s.Addr())
+		<-ctx.Done()
+	}
+	s.shutdown()
 
-	return nil
+	return errors.Join(err, <-served)
 }
 
 // startReceivers starts the syslog and OTLP listeners and waits until each
@@ -508,16 +545,29 @@ func (s *Server) stopReceivers() {
 // shutdown stops the receivers, drains the HTTP requests in flight and
 // closes the database.
 func (s *Server) shutdown() {
+	s.requestMu.Lock()
 	close(s.stopping)
-	if s.rateLimiter != nil {
-		s.rateLimiter.Stop()
-	}
+	s.requestMu.Unlock()
 	s.stopReceivers()
 
 	timeout := s.currentShutdownTimeout()
 	s.logger.Info("shutting down: draining in-flight requests", "timeout", timeout)
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
+	// Shutdown closes the listener immediately. Keep it open for probes
+	// until the requests admitted before stopping have drained.
+	drained := make(chan struct{})
+	go func() {
+		s.requests.Wait()
+		close(drained)
+	}()
+	select {
+	case <-drained:
+		// During the final flush the listener still serves both probes.
+		s.closeDB()
+	case <-ctx.Done():
+		defer s.closeDB()
+	}
 	if err := s.httpServer.Shutdown(ctx); err != nil {
 		s.logger.Error("HTTP server shutdown error", "error", err)
 		// A partition transfer can still hold its store open. Closing the
@@ -527,7 +577,6 @@ func (s *Server) shutdown() {
 		}
 	}
 	s.promMetrics.SetListenerUp("es", false)
-	s.closeDB()
 }
 
 // syncForRead makes the events appended so far count in the stats and fields
@@ -539,6 +588,9 @@ func (s *Server) syncForRead() {
 }
 
 func (s *Server) closeDB() {
+	if s.db == nil {
+		return
+	}
 	if err := s.db.Close(); err != nil {
 		s.logger.Error("database close error", "error", err)
 	}
@@ -676,7 +728,8 @@ func (s *Server) TLSEnabled() bool {
 	return s.tlsConfig != nil
 }
 
-// DB returns the database the server serves.
+// DB returns the database the server serves. For a server built by
+// PrepareServer, call WaitReady before accessing the database.
 func (s *Server) DB() *database.DB {
 	return s.db
 }

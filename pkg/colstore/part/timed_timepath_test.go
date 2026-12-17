@@ -13,6 +13,7 @@ import (
 
 // A member at the time path must not stand in for the row times.
 func TestTimedKeysFollowTheRowTimesBesideAMemberAtTheTimePath(t *testing.T) {
+	t.Parallel()
 	const extra, before = 31, 6
 	r := rand.New(rand.NewSource(1))
 	batch := shred.NewBatch(shred.Options{TimeField: "ts"})

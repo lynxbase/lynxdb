@@ -68,6 +68,10 @@ func (v *validator) check(n Node, in Schema, inputs []Schema) {
 	scalarIn := func(e Expr) { v.expr(n, e, in, false, nil) }
 
 	switch x := n.(type) {
+	case *Hide:
+		if err := x.Fields.Validate(); err != nil {
+			v.fail(n, "%v", err)
+		}
 	case *Scan:
 		for _, e := range x.Prune {
 			v.expr(n, e, x.Out, false, nil)

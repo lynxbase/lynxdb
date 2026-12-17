@@ -13,6 +13,7 @@ import (
 )
 
 func TestPrometheusMetrics_RecordQuery(t *testing.T) {
+	t.Parallel()
 	pm := NewPrometheusMetrics()
 
 	pm.RecordQuery("events", 350*time.Millisecond, "")
@@ -32,6 +33,7 @@ func TestPrometheusMetrics_RecordQuery(t *testing.T) {
 }
 
 func TestPrometheusMetrics_MultipleQueries(t *testing.T) {
+	t.Parallel()
 	pm := NewPrometheusMetrics()
 
 	for i := 0; i < 5; i++ {
@@ -44,6 +46,7 @@ func TestPrometheusMetrics_MultipleQueries(t *testing.T) {
 }
 
 func TestPrometheusMetrics_Handler(t *testing.T) {
+	t.Parallel()
 	pm := NewPrometheusMetrics()
 	pm.RecordQuery("events", 42*time.Millisecond, "")
 	pm.RecordIngest(3, 120)
@@ -80,6 +83,7 @@ func TestPrometheusMetrics_Handler(t *testing.T) {
 }
 
 func TestPrometheusMetrics_RecordIngest(t *testing.T) {
+	t.Parallel()
 	pm := NewPrometheusMetrics()
 
 	pm.RecordIngest(3, 120)
@@ -94,6 +98,7 @@ func TestPrometheusMetrics_RecordIngest(t *testing.T) {
 }
 
 func TestPrometheusMetrics_DecompressionRejectCounter(t *testing.T) {
+	t.Parallel()
 	pm := NewPrometheusMetrics()
 
 	pm.OnReject("decompressed", "gzip")
@@ -104,6 +109,7 @@ func TestPrometheusMetrics_DecompressionRejectCounter(t *testing.T) {
 }
 
 func TestPrometheusMetrics_ESHandshakeCounter(t *testing.T) {
+	t.Parallel()
 	pm := NewPrometheusMetrics()
 
 	pm.RecordESHandshake("license")
@@ -116,6 +122,7 @@ func TestPrometheusMetrics_ESHandshakeCounter(t *testing.T) {
 }
 
 func TestPrometheusMetrics_IngestCompatibilityMetrics(t *testing.T) {
+	t.Parallel()
 	pm := NewPrometheusMetrics()
 
 	pm.RecordESBulkRequest("success", 0.02)
@@ -137,6 +144,7 @@ func TestPrometheusMetrics_IngestCompatibilityMetrics(t *testing.T) {
 }
 
 func TestPrometheusMetrics_ErrorCounter(t *testing.T) {
+	t.Parallel()
 	pm := NewPrometheusMetrics()
 
 	pm.RecordQuery("events", 100*time.Millisecond, "")
@@ -165,6 +173,7 @@ func TestPrometheusMetrics_ErrorCounter(t *testing.T) {
 }
 
 func TestPrometheusMetrics_ResultTypeLabel(t *testing.T) {
+	t.Parallel()
 	pm := NewPrometheusMetrics()
 
 	pm.RecordQuery("events", 100*time.Millisecond, "")
@@ -194,6 +203,7 @@ func TestPrometheusMetrics_ResultTypeLabel(t *testing.T) {
 }
 
 func TestPrometheusMetrics_ErrorsAppearInHandler(t *testing.T) {
+	t.Parallel()
 	pm := NewPrometheusMetrics()
 
 	pm.RecordQuery("events", 100*time.Millisecond, string(ErrCodeExecutionError))
@@ -217,6 +227,7 @@ func TestPrometheusMetrics_ErrorsAppearInHandler(t *testing.T) {
 }
 
 func TestPrometheusMetrics_ServerRecordsQueriesAndIngest(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 

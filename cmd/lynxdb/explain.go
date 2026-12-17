@@ -43,8 +43,9 @@ optimized plan, the optimizer rules that fired and the storage hints the scan us
 }
 
 func runExplain(query string, analyze bool) error {
-	ctx := context.Background()
-	c := apiClient()
+	ctx, cancel := context.WithTimeout(context.Background(), defaultQueryTimeout)
+	defer cancel()
+	c := newAPIClient(client.WithTimeout(0))
 	start := time.Now()
 
 	result, err := c.Explain(ctx, query)
@@ -60,6 +61,13 @@ func runExplain(query string, analyze bool) error {
 	var st *stats.QueryStats
 	if analyze && result.IsValid {
 		qResult, err := c.Query(ctx, client.QueryRequest{Q: query})
+		if err == nil && qResult.Job != nil {
+			id := qResult.Job.JobID
+			qResult, err = c.PollJob(ctx, id, nil)
+			if ctx.Err() != nil {
+				return interruptedQuery(ctx.Err(), defaultQueryTimeout, id, c)
+			}
+		}
 		if err != nil {
 			return &queryError{inner: err, query: query}
 		}

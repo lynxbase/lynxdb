@@ -13,6 +13,7 @@ import (
 )
 
 func TestPartitionArchiveValidation(t *testing.T) {
+	t.Parallel()
 	opts := StoreOptions{TimeFields: []string{"when"}, Partition: time.Hour, SortKey: []string{"name"}, MergeFanIn: -1, FlushInterval: -1}
 	open := func(opts StoreOptions) *Store {
 		t.Helper()
@@ -152,6 +153,7 @@ func TestPartitionArchiveValidation(t *testing.T) {
 }
 
 func TestPartitionArchivePaths(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	index := filepath.Join(dir, "index")
 	store, err := OpenStore(index, StoreOptions{DataDir: dir})
@@ -184,6 +186,7 @@ func TestPartitionArchivePaths(t *testing.T) {
 }
 
 func TestArchiveWriterKeepsExistingEntries(t *testing.T) {
+	t.Parallel()
 	s, err := OpenStore(t.TempDir(), StoreOptions{Partition: time.Hour})
 	if err != nil {
 		t.Fatal(err)
@@ -209,6 +212,7 @@ func TestArchiveWriterKeepsExistingEntries(t *testing.T) {
 }
 
 func TestArchiveDirectoryMovedDuringExport(t *testing.T) {
+	t.Parallel()
 	s, err := OpenStore(t.TempDir(), StoreOptions{Partition: time.Hour})
 	if err != nil {
 		t.Fatal(err)
@@ -244,6 +248,7 @@ func TestArchiveDirectoryMovedDuringExport(t *testing.T) {
 }
 
 func TestArchiveThroughParentAlias(t *testing.T) {
+	t.Parallel()
 	s, err := OpenStore(t.TempDir(), StoreOptions{Partition: time.Hour, FlushInterval: -1})
 	if err != nil {
 		t.Fatal(err)

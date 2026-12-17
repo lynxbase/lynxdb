@@ -488,6 +488,7 @@ func loadBenchServer(t testing.TB, handler http.Handler, data []byte, streams in
 }
 
 func TestBenchServerTakesInsertsAndAnswersQueries(t *testing.T) {
+	t.Parallel()
 	store, err := colstore.OpenStore(t.TempDir(), colstore.StoreOptions{SortKey: []string{"svc"}, FlushInterval: -1})
 	if err != nil {
 		t.Fatal(err)

@@ -32,6 +32,7 @@ func namedRows(res *exec.Result) []string {
 // TestEachHandsOverTheRowsOfRun requires that the rows handed over block by
 // block are those that the plan gives when it runs to its end.
 func TestEachHandsOverTheRowsOfRun(t *testing.T) {
+	t.Parallel()
 	eq := func(path, v string) *exec.Expr { return exec.Eq(anyOf(path), exec.Str(v)) }
 	cases := map[string]exec.Node{
 		"columns":              &exec.Project{Input: &exec.Scan{Filter: eq("kind", "commit")}, Exprs: []exec.Named{named("id", num("id")), named("m", fn("upper", anyOf("msg")))}},
@@ -39,7 +40,7 @@ func TestEachHandsOverTheRowsOfRun(t *testing.T) {
 		"columns and the rest": &exec.Project{Input: &exec.Scan{}, Exprs: []exec.Named{named("who", anyOf("user"))}, Rest: true},
 		"no row":               &exec.Project{Input: &exec.Scan{Filter: eq("kind", "nope")}, Rest: true},
 	}
-	eachLayout(t, 3000, func(t *testing.T, snap *colstore.Snapshot, _ []refRow, workers int) {
+	eachLayout(t, 3000, func(t *testing.T, snap *colstore.Snapshot, workers int) {
 		for name, plan := range cases {
 			t.Run(name, func(t *testing.T) {
 				whole, err := exec.Run(context.Background(), snap, plan, exec.Options{Workers: workers})

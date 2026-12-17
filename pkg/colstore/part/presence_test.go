@@ -116,6 +116,7 @@ func openFixture(t *testing.T, name string, wantVersion uint32) *Part {
 // earlier builds to remain readable, account for all bytes in AddUsage, and
 // re-encode cleanly into versions 32 and 33 on merge.
 func TestOpenReadsPreviousFormatVersions(t *testing.T) {
+	t.Parallel()
 	p30 := openFixture(t, "format30.part", prevPlainVersion)
 	if p30.Shares() || p30.presenceStats {
 		t.Fatalf("v30 part: shares=%v presenceStats=%v", p30.Shares(), p30.presenceStats)
@@ -238,6 +239,7 @@ func openBlockCol(t *testing.T, data []byte, blockIdx int, path string, kind vec
 // (flagSparse == 0), on both old and new formats and for paged and unpaged
 // columns, while Decode still catches value corruption.
 func TestDecodePresenceDenseSkipsValues(t *testing.T) {
+	t.Parallel()
 	v30 := openFixture(t, "format30.part", prevPlainVersion)
 	v32 := batchPart(t, presenceFormatDocs(), presenceFormatBlockRows, Options{Ordered: true}, false)
 	for name, p := range map[string]*Part{"v30": v30, "v32": v32} {
@@ -286,6 +288,7 @@ func TestDecodePresenceDenseSkipsValues(t *testing.T) {
 //   - flips in value bytes of old-format unpaged columns fail DecodePresence
 //     (preserving full verification for v30/v31).
 func TestDecodePresenceBitFlips(t *testing.T) {
+	t.Parallel()
 	v30 := openFixture(t, "format30.part", prevPlainVersion)
 	v31 := openFixture(t, "format31.part", prevFormatVersion)
 	v32 := batchPart(t, presenceFormatDocs(), presenceFormatBlockRows, Options{Ordered: true}, false)
@@ -493,6 +496,7 @@ func TestDecodePresenceBitFlips(t *testing.T) {
 // columns (inline and shared, paged and unpaged), and follows legacy front or
 // full-chunk verification rules on versions 30 and 31.
 func TestAheadUsePresence(t *testing.T) {
+	t.Parallel()
 	v30 := openFixture(t, "format30.part", prevPlainVersion)
 	v32 := batchPart(t, presenceFormatDocs(), presenceFormatBlockRows, Options{Ordered: true}, false)
 

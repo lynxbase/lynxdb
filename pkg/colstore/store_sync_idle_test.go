@@ -10,6 +10,7 @@ import (
 // appended row written to return without a flush, and one that follows an
 // Append to flush, whoever else calls at the same time.
 func TestSyncWithNothingToWriteStartsNoFlush(t *testing.T) {
+	t.Parallel()
 	s, err := OpenStore(filepath.Join(t.TempDir(), "store"), StoreOptions{MergeFanIn: -1, FlushInterval: -1})
 	if err != nil {
 		t.Fatal(err)

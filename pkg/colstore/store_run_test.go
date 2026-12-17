@@ -82,6 +82,7 @@ func checkRuns(t testing.TB, snap *Snapshot, key []string) (runs, parts int) {
 }
 
 func TestAppendWritesItsBuffersAsOneRunOfPartsByKeyRange(t *testing.T) {
+	t.Parallel()
 	key := []string{"svc", "user"}
 	for _, c := range []struct {
 		name string
@@ -197,6 +198,7 @@ func TestAppendHoldsNoMoreThanItsBuffersAndARunBeingWritten(t *testing.T) {
 }
 
 func TestAppendWithoutASortKeyCutsARunByTime(t *testing.T) {
+	t.Parallel()
 	store, err := OpenStore(t.TempDir(), StoreOptions{TimeField: "ts", BufferBytes: 256 << 10, BlockRows: 64, MergeFanIn: -1, FlushInterval: -1})
 	if err != nil {
 		t.Fatal(err)
@@ -237,6 +239,7 @@ func TestAppendWithoutASortKeyCutsARunByTime(t *testing.T) {
 }
 
 func TestMergesGiveWayToFlushesBelowTheBacklog(t *testing.T) {
+	t.Parallel()
 	runsOf := func(s *Store) int {
 		snap := s.Table().Snapshot()
 		defer snap.Release()
@@ -320,7 +323,7 @@ func TestMergesDoNotWaitForEachOther(t *testing.T) {
 		}
 	}
 	defer func() { beforeMergeCommit = nil }()
-	s, err := OpenStore(t.TempDir(), StoreOptions{SortKey: []string{"svc"}, MergeFanIn: 2, FlushInterval: -1})
+	s, err := OpenStore(t.TempDir(), StoreOptions{SortKey: []string{"svc"}, MergeFanIn: 2, MergeBacklog: 2, FlushInterval: -1})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -350,6 +353,9 @@ func TestMergesDoNotWaitForEachOther(t *testing.T) {
 	write(0)
 	write(500)
 	<-held
+	if !s.MergesBehind() {
+		t.Error("two runs waiting for commit did not reach the backlog")
+	}
 	// Two more runs: their merge commits while the first one waits.
 	write(1000)
 	write(1500)
@@ -370,6 +376,9 @@ func TestMergesDoNotWaitForEachOther(t *testing.T) {
 	close(release)
 	if err := <-settled; err != nil {
 		t.Fatal(err)
+	}
+	if s.MergesBehind() {
+		t.Error("backlog after the store settled")
 	}
 	if got := runs(); len(got) != 1 || got[2] != 1 {
 		t.Fatalf("runs by tier %v once settled, want one of the third tier", got)

@@ -24,6 +24,7 @@ var foldedTexts = []string{
 // gives the hashes it gives without bounds; each token, folded, hashes as
 // it hashes.
 func TestFoldedSpansHashAsTheTokens(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(1))
 	runes := []rune("aZk9İKßσΣǅ日é́ -_/.\x00")
 	texts := slices.Clone(foldedTexts)
@@ -85,6 +86,7 @@ func FuzzFoldedSpans(f *testing.F) {
 // A whole word gives the folded bytes of its token, and a pattern the
 // folded bytes of the tokens whose hashes it gives.
 func TestPatternsGiveTheirFoldedWords(t *testing.T) {
+	t.Parallel()
 	for _, w := range []string{"error", "ERROR", "İstanbul", "Kx", "Straße", "ΣΑΣ", "ǅemal", "abcdefgh", "abcdefghi", "١٢٣"} {
 		p := Word(w).IgnoreCase()
 		hashes := AppendHashes(nil, p.needle)
@@ -110,6 +112,7 @@ func TestPatternsGiveTheirFoldedWords(t *testing.T) {
 }
 
 func TestPatternsGiveTheirFoldedPrefixes(t *testing.T) {
+	t.Parallel()
 	globDead, err := Glob("dead*")
 	if err != nil {
 		t.Fatal(err)
@@ -164,6 +167,7 @@ func TestPatternsGiveTheirFoldedPrefixes(t *testing.T) {
 
 // FoldsTo tells a token from another as their folded bytes do.
 func TestFoldsToComparesFoldedBytes(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(2))
 	runes := []rune("aZk9İKßσΣǅ日é")
 	var tokens [][]byte
@@ -255,6 +259,7 @@ func checkFoldedToken(t *testing.T, token []byte) {
 // folds to itself, and the query's word for the token is the writer's
 // exactly when the matcher finds the token in itself.
 func TestTablesFoldEveryRuneAsRuneByRune(t *testing.T) {
+	t.Parallel()
 	contexts := [][2]string{{"", ""}, {"é", ""}, {"", "é"}, {"x", ""}, {"", "x"}, {"İ", ""}, {"", "K"},
 		{"İé", ""}, {"K", "ö"}, {"abcdefg", ""}, {"", "abcdefgh"}, {"日", "Ⱥ"}}
 	// Under the race detector, which this test of one goroutine gains

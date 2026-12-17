@@ -86,6 +86,8 @@ lynxdb query '<PPL query>' [flags]
 
 Alias `q`. Runs a PPL query. Arguments are joined with spaces.
 
+Ctrl+C and `SIGTERM` cancel a running query and exit with code 130. Both server and client timeouts exit with code 5. The CLI prints the server’s `QUERY_TIMEOUT` message for inline and polled queries. If the CLI deadline expires first, it closes the request or cancels the job by ID and reports the outcome. If the connection fails before the handle arrives, the CLI cannot confirm the final job state.
+
 **Modes**
 
 - **Server** (default): `POST /api/v1/query` to `--server`, whatever stdin is. A query the server promotes to an asynchronous job (HTTP 202) is polled until it finishes or `--timeout` expires (default 6 minutes). When the server is unreachable and stdin is not a terminal, the connection error suggests `--file -`.
@@ -101,7 +103,7 @@ Alias `q`. Runs a PPL query. Arguments are joined with spaces.
 | `--sourcetype` | | | `sourcetype` of loaded text lines; local mode |
 | `--source` | | | `source` of loaded text lines; local mode |
 | `--output` | `-o` | | Write results to a file |
-| `--timeout` | | `6m` | Query timeout (`10s`, `5m`); server mode |
+| `--timeout` | | `6m` | Client deadline. Only an explicit value also limits server execution, capped by `query.timeout` (default `5m`). Local queries have no default timeout |
 | `--analyze` | | `false` | Execution profile in place of the statistics |
 | `--fail-on-empty` | | `false` | Exit with code 6 when there are no rows |
 | `--copy` | | `false` | Copy results to the clipboard as TSV; server mode |
@@ -270,13 +272,21 @@ lynxdb server --syslog :514 --otlp-grpc-listen :4317
 
 ---
 
+## health
+
+```
+lynxdb health [--ready] [--timeout 5s] [--quiet]
+```
+
+Checks `GET /health` or, with `--ready`, `GET /ready` without an API key. Prints the status and reasons unless `--quiet` is set. Exits 0 for healthy or ready, 3 if unreachable, 5 on timeout and 1 for any other response.
+
 ## status
 
 ```
 lynxdb status
 ```
 
-Alias `st`. Version, uptime, health, storage, event count, parts, indexes with their share of events, and the times of the oldest and newest events. `--format json`, `ndjson`, or stdout that is not a terminal prints one JSON object with `uptime_seconds`, `storage_bytes`, `total_events`, `index_count`, `part_count`, `oldest_event`, `newest_event`, `health` and `indexes`. Exits 3 when the server cannot be reached and 1, after printing, when its health is not `healthy`.
+Alias `st`. Version, uptime, health, storage, event count, parts, indexes with their share of events, and the times of the oldest and newest events. `--format json`, `ndjson`, or stdout that is not a terminal prints one JSON object with `uptime_seconds`, `storage_bytes`, `total_events`, `index_count`, `part_count`, `oldest_event`, `newest_event`, `health`, `reasons` and `indexes`. Exits 3 when the server cannot be reached and 1, after printing, when its health is not `healthy`.
 
 ## indexes
 
@@ -307,13 +317,15 @@ Lists query jobs, the latest first, shows one, or cancels one. Every server quer
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--status` | | Filter: `running`, `done`, `error`, `canceled` |
+| `--status` | | Filter: `running`, `canceling`, `done`, `error`, `canceled` |
 | `--cancel` | `false` | Cancel the given job |
 
 ```bash
 lynxdb jobs --status running
 lynxdb jobs qry_8c5ca731a36c88d7 --cancel
 ```
+
+A query key can cancel its own jobs. Admin, full and root keys can cancel any job. After waiting up to one second, `--cancel` reports whether the job was canceled, is still stopping or had already finished. Check a stopping job again with `lynxdb jobs <id>`.
 
 ---
 
@@ -447,7 +459,7 @@ Defined in `exitcodes.go` and mapped in `root.go`:
 | 5 | Query timeout |
 | 6 | No rows with `--fail-on-empty` |
 | 7 | Missing, invalid or insufficient API key |
-| 130 | Interrupted (SIGINT; the shell's code for a process stopped by the signal) |
+| 130 | Interrupted by SIGINT or, for queries, SIGTERM |
 
 ## Signals
 
@@ -455,4 +467,5 @@ Defined in `exitcodes.go` and mapped in `root.go`:
 |---------|--------|--------|
 | `lynxdb server` | `SIGINT`, `SIGTERM` | Graceful shutdown |
 | `lynxdb server` | `SIGHUP` | Reload the config file |
-| Client commands | `SIGINT` | Stop and exit with 130 |
+| `lynxdb query` | `SIGINT`, `SIGTERM` | Cancel the query and exit with 130 |
+| Other client commands | `SIGINT` | Stop and exit with 130 |

@@ -282,6 +282,7 @@ func diffStoreWith(t *testing.T, docs [][]byte, sortKey []string, steps string, 
 // without token filters, and with and without the lists of large blocks,
 // which a store without word index leaves out of its merges too.
 func TestFiltersAgreeAcrossStoreStates(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(23))
 	const n = 6000
 	docs := make([][]byte, n)
@@ -322,31 +323,48 @@ func TestFiltersAgreeAcrossStoreStates(t *testing.T) {
 	if raceDetector {
 		filters = append(filters[:100], exec.Match(anyOf("msg"), tokenfilter.Word("error").IgnoreCase()))
 	}
+	type query struct {
+		plan  exec.Node
+		want  referenceResult
+		count bool
+	}
+	var queries []query
+	add := func(plan exec.Node, ordered bool) {
+		agg, ok := plan.(*exec.Aggregate)
+		queries = append(queries, query{plan, reference(rows, plan, ordered), ok && len(agg.Keys) == 0})
+	}
+	for i, f := range filters {
+		add(&exec.Aggregate{Input: &exec.Scan{Filter: f}, Aggs: []exec.Agg{{Name: "count", Func: exec.Count}}}, false)
+		switch i % 4 {
+		case 0:
+			ids := &exec.Project{Input: &exec.Scan{Filter: f}, Exprs: []exec.Named{named("ts", num("ts"))}}
+			add(ids, false)
+		case 1:
+			// The newest rows, which a scan takes latest first.
+			newest := &exec.Sort{Input: &exec.Project{Input: &exec.Scan{Filter: f}, Exprs: []exec.Named{named("ts", num("ts"))}},
+				By: []exec.Order{{Column: "ts", Desc: true}}, Limit: 25}
+			add(newest, true)
+		case 2:
+			byKind := &exec.Aggregate{Input: &exec.Scan{Filter: f}, Keys: keys("kind"), Aggs: []exec.Agg{{Name: "count", Func: exec.Count}}}
+			add(byKind, false)
+		}
+	}
+
 	for _, st := range states {
-		snap := diffStoreWith(t, docs, st.sortKey, st.steps, part.Options{Dictionary: st.dict, NoWordIndex: st.noLists}, cmp.Or(st.blockRows, 512))
 		t.Run(st.name, func(t *testing.T) {
+			t.Parallel()
+			snap := diffStoreWith(t, docs, st.sortKey, st.steps, part.Options{Dictionary: st.dict, NoWordIndex: st.noLists}, cmp.Or(st.blockRows, 512))
 			var skipped int64
 			var used exec.Stats
-			for i, f := range filters {
-				count := &exec.Aggregate{Input: &exec.Scan{Filter: f}, Aggs: []exec.Agg{{Name: "count", Func: exec.Count}}}
-				stats := check(t, snap, rows, count, false, 3).Stats
+			for _, q := range queries {
+				stats := q.want.run(t, snap, q.plan, 3, exec.DefaultLimits()).Stats
+				if !q.count {
+					continue
+				}
 				skipped += stats.SkippedByToken
 				used.WordsByList += stats.WordsByList
 				used.CountedByDirectory += stats.CountedByDirectory
 				used.TextPagesRead += stats.TextPagesRead
-				switch i % 4 {
-				case 0:
-					ids := &exec.Project{Input: &exec.Scan{Filter: f}, Exprs: []exec.Named{named("ts", num("ts"))}}
-					check(t, snap, rows, ids, false, 3)
-				case 1:
-					// The newest rows, which a scan takes latest first.
-					newest := &exec.Sort{Input: &exec.Project{Input: &exec.Scan{Filter: f}, Exprs: []exec.Named{named("ts", num("ts"))}},
-						By: []exec.Order{{Column: "ts", Desc: true}}, Limit: 25}
-					check(t, snap, rows, newest, true, 3)
-				case 2:
-					byKind := &exec.Aggregate{Input: &exec.Scan{Filter: f}, Keys: keys("kind"), Aggs: []exec.Agg{{Name: "count", Func: exec.Count}}}
-					check(t, snap, rows, byKind, false, 3)
-				}
 			}
 			// Rows in memory have no token filters; parts on disk do.
 			filtered := 0

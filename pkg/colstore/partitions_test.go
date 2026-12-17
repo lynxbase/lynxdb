@@ -146,6 +146,7 @@ func TestPartitionChangesKeepReadersAndBufferedAppends(t *testing.T) {
 }
 
 func TestPartitionBoundsRoundTripAtTimeLimits(t *testing.T) {
+	t.Parallel()
 	opts := StoreOptions{Partition: 7 * time.Hour, MergeFanIn: -1, FlushInterval: -1}
 	s, err := OpenStore(t.TempDir(), opts)
 	if err != nil {
@@ -277,6 +278,7 @@ func TestPartitionFailureAfterArchivePublication(t *testing.T) {
 }
 
 func TestPartitionChangeFinishesWhileMergeYieldsToIngest(t *testing.T) {
+	t.Parallel()
 	s, err := OpenStore(t.TempDir(), StoreOptions{Partition: time.Hour, MergeFanIn: 2, FlushInterval: -1})
 	if err != nil {
 		t.Fatal(err)

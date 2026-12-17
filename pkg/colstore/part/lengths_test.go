@@ -146,6 +146,7 @@ func assertDecodeLengthsMatchesDecode(t *testing.T, b *Block, ref *ColumnRef, ds
 }
 
 func TestDecodeLengthsAllEncodings(t *testing.T) {
+	t.Parallel()
 	const rows = 1024
 	p := batchPart(t, lengthsTestDocs(rows), rows, Options{}, false)
 	var b Block
@@ -312,6 +313,7 @@ func spansOverlap(a, b [2]int) bool {
 }
 
 func TestAheadUseLengthsZeroTextPageIO(t *testing.T) {
+	t.Parallel()
 	// Use 2048 rows with variable-length high-entropy paged flat and dict
 	// columns whose compressed text pages exceed aheadGap (32 KiB) so front and
 	// codes stay distinct spans with zero overlap on compressed text pages.
@@ -515,6 +517,7 @@ func TestAheadUseLengthsZeroTextPageIO(t *testing.T) {
 }
 
 func TestDecodeLengthsBitFlips(t *testing.T) {
+	t.Parallel()
 	const rows = 1024
 	p := batchPart(t, lengthsTestDocs(rows), rows, Options{}, false)
 	var b Block

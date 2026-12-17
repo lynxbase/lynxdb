@@ -42,11 +42,11 @@ func EntriesWithCLI(configPath string, cli []CLIOverride) []Entry {
 
 	// Load file-only config (without env overlays) to detect file sources.
 	path, _ := resolveConfigPath(configPath)
-	var fileCfg Config
+	fileCfg := DefaultConfig()
 	hasFile := false
 	if path != "" {
 		if data, err := os.ReadFile(path); err == nil {
-			if err := yaml.Unmarshal(data, &fileCfg); err == nil {
+			if err := yaml.Unmarshal(data, fileCfg); err == nil {
 				hasFile = true
 			}
 		}
@@ -79,6 +79,7 @@ func EntriesWithCLI(configPath string, cli []CLIOverride) []Entry {
 	add("log_level", cfg.LogLevel, dflt.LogLevel, fileCfg.LogLevel, LYNXDB_LOG_LEVEL)
 
 	// Storage.
+	add("storage.min_free_space", cfg.Storage.MinFreeSpace.String(), dflt.Storage.MinFreeSpace.String(), fileCfg.Storage.MinFreeSpace.String(), LYNXDB_STORAGE_MIN_FREE_SPACE)
 	add("storage.partition", cfg.Storage.Partition.String(), dflt.Storage.Partition.String(), fileCfg.Storage.Partition.String(), LYNXDB_STORAGE_PARTITION)
 	add("storage.flush_interval", cfg.Storage.FlushInterval.String(), dflt.Storage.FlushInterval.String(), fileCfg.Storage.FlushInterval.String(), LYNXDB_STORAGE_FLUSH_INTERVAL)
 	add("storage.time_fields", strings.Join(cfg.Storage.TimeFields, ","), strings.Join(dflt.Storage.TimeFields, ","), strings.Join(fileCfg.Storage.TimeFields, ","), LYNXDB_STORAGE_TIME_FIELDS)
@@ -96,6 +97,7 @@ func EntriesWithCLI(configPath string, cli []CLIOverride) []Entry {
 	}
 
 	// Query.
+	add("query.timeout", cfg.Query.Timeout.String(), dflt.Query.Timeout.String(), fileCfg.Query.Timeout.String(), LYNXDB_QUERY_TIMEOUT)
 	durationEntry("query.sync_timeout", cfg.Query.SyncTimeout, dflt.Query.SyncTimeout, fileCfg.Query.SyncTimeout, LYNXDB_QUERY_SYNC_TIMEOUT)
 	durationEntry("query.job_ttl", cfg.Query.JobTTL, dflt.Query.JobTTL, fileCfg.Query.JobTTL, LYNXDB_QUERY_JOB_TTL)
 	add("query.max_concurrent", fmt.Sprintf("%d", cfg.Query.MaxConcurrent), fmt.Sprintf("%d", dflt.Query.MaxConcurrent), fmt.Sprintf("%d", fileCfg.Query.MaxConcurrent), LYNXDB_QUERY_MAX_CONCURRENT)

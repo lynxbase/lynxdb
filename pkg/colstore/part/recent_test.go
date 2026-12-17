@@ -11,6 +11,7 @@ import (
 )
 
 func TestRecentRowsKeepFieldsAndPhysicalTies(t *testing.T) {
+	t.Parallel()
 	var data bytes.Buffer
 	w := NewWriter(&data, Options{Ordered: true, SortKey: []string{"key"}, NoTokenFilter: true})
 	rng := rand.New(rand.NewSource(17))

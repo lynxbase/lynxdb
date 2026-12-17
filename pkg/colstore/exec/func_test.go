@@ -9,7 +9,6 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/lynxbase/lynxdb/pkg/colstore"
 	"github.com/lynxbase/lynxdb/pkg/colstore/exec"
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
@@ -60,17 +59,16 @@ func longer() exec.Func {
 // different functions of one argument each compute their own, and that
 // calls of one name with the same arguments are computed once.
 func TestAggregatesOfFunctionsOfOneArgument(t *testing.T) {
+	t.Parallel()
 	plan := func(aggs ...exec.Agg) exec.Node {
 		return &exec.Aggregate{Input: &exec.Scan{}, Keys: keys("kind"), Aggs: aggs}
 	}
-	eachLayout(t, 3000, func(t *testing.T, snap *colstore.Snapshot, rows []refRow, workers int) {
-		check(t, snap, rows, plan(
-			exec.Agg{Name: "lo", Func: exec.Min, Arg: fn("lower", anyOf("user"))},
-			exec.Agg{Name: "hi", Func: exec.Max, Arg: fn("upper", anyOf("user"))},
-			exec.Agg{Name: "loud", Func: exec.Max, Arg: exec.Call(shout(nil), anyOf("user"))},
-			exec.Agg{Name: "len", Func: exec.Sum, Arg: fn("length", anyOf("user"))},
-			exec.Agg{Name: "first", Func: exec.Sum, Arg: fn("ascii", anyOf("user"))}), false, workers)
-	})
+	checkLayouts(t, 3000, plan(
+		exec.Agg{Name: "lo", Func: exec.Min, Arg: fn("lower", anyOf("user"))},
+		exec.Agg{Name: "hi", Func: exec.Max, Arg: fn("upper", anyOf("user"))},
+		exec.Agg{Name: "loud", Func: exec.Max, Arg: exec.Call(shout(nil), anyOf("user"))},
+		exec.Agg{Name: "len", Func: exec.Sum, Arg: fn("length", anyOf("user"))},
+		exec.Agg{Name: "first", Func: exec.Sum, Arg: fn("ascii", anyOf("user"))}), false)
 
 	tbl := buildTable(t, synthDocs(300, 1), "ts", layout{blockRows: 64, parts: 1})
 	snap := tbl.Snapshot()
@@ -103,6 +101,7 @@ func TestAggregatesOfFunctionsOfOneArgument(t *testing.T) {
 }
 
 func TestFunctionsOfTheCaller(t *testing.T) {
+	t.Parallel()
 	var made atomic.Int64
 	count := []exec.Agg{{Name: "n", Func: exec.Count}}
 	cases := map[string]exec.Node{
@@ -122,14 +121,13 @@ func TestFunctionsOfTheCaller(t *testing.T) {
 			Cond:  exec.And(exec.Call(longer, anyOf("last"), exec.Int(3)), exec.Gt(anyOf("n"), exec.Int(1)))},
 			Exprs: []exec.Named{named("coll", anyOf("coll")), named("loud", exec.Call(shout(nil), anyOf("last"), anyOf("coll")))}}, By: []exec.Order{{Column: "coll"}}},
 	}
-	eachLayout(t, 3000, func(t *testing.T, snap *colstore.Snapshot, rows []refRow, workers int) {
-		for name, plan := range cases {
-			t.Run(name, func(t *testing.T) {
-				_, sorted := plan.(*exec.Sort)
-				check(t, snap, rows, plan, sorted, workers)
-			})
-		}
-	})
+	for name, plan := range cases {
+		t.Run(name, func(t *testing.T) {
+			_, sorted := plan.(*exec.Sort)
+			checkLayouts(t, 3000, plan, sorted)
+		})
+	}
+
 	if made.Load() == 0 {
 		t.Fatal("the function of a key was never made")
 	}
@@ -148,6 +146,7 @@ func TestFunctionsOfTheCaller(t *testing.T) {
 // the rows of one block more than 4 GiB of strings fails with an error that
 // names the limit.
 func TestComputedStringsPastFourGiB(t *testing.T) {
+	t.Parallel()
 	if strconv.IntSize < 64 {
 		t.Skip("needs an int of 64 bits")
 	}

@@ -14,6 +14,7 @@ import (
 )
 
 func TestQueryUseLengths(t *testing.T) {
+	t.Parallel()
 	q := &query{
 		paths:    []string{"len_only", "val_and_len", "pres_only", "word_and_len", "post_len", "post_val"},
 		values:   []bool{false, true, false, false, false, true},
@@ -61,6 +62,7 @@ func TestQueryUseLengths(t *testing.T) {
 }
 
 func TestCompiledLengthPathsUseLengths(t *testing.T) {
+	t.Parallel()
 	batch := shred.NewBatch(shred.Options{})
 	for i := 0; i < 2048; i++ {
 		url := fmt.Sprintf("https://example-%03d.org/path/%06d/%s", i%100, i, strings.Repeat("a", 40+i%40))

@@ -69,6 +69,7 @@ func partFiles(t testing.TB, dir string) []string {
 }
 
 func TestDirRecoversPartOrder(t *testing.T) {
+	t.Parallel()
 	path := t.TempDir()
 	d, err := OpenDir(path)
 	if err != nil {
@@ -115,6 +116,7 @@ func TestDirRecoversPartOrder(t *testing.T) {
 }
 
 func TestDirKeepsCommittedPartsAcrossReopen(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "table")
 	d, err := OpenDir(path)
 	if err != nil {
@@ -167,6 +169,7 @@ func TestDirKeepsCommittedPartsAcrossReopen(t *testing.T) {
 }
 
 func TestDirRecoversFromInterruptedWrites(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "table")
 	d, err := OpenDir(path)
 	if err != nil {
@@ -391,6 +394,7 @@ func TestDirKeepsRunAndTierOfParts(t *testing.T) {
 }
 
 func TestDirReadsPartsAgainAfterReleasingTheirPages(t *testing.T) {
+	t.Parallel()
 	d, err := OpenDir(filepath.Join(t.TempDir(), "table"))
 	if err != nil {
 		t.Fatal(err)
@@ -408,6 +412,7 @@ func TestDirReadsPartsAgainAfterReleasingTheirPages(t *testing.T) {
 }
 
 func TestReleasedSnapshotKeepsFileOfRecreatedDirectory(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "index")
 	d, err := OpenDir(path)
 	if err != nil {

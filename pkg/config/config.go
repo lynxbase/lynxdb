@@ -56,6 +56,8 @@ type Profile struct {
 
 // StorageConfig holds storage engine parameters.
 type StorageConfig struct {
+	// MinFreeSpace is the free space below which health degrades. Zero disables the check.
+	MinFreeSpace ByteSize `yaml:"min_free_space" json:"min_free_space"`
 	// Partition is the span of time whose events are kept apart; retention drops whole spans.
 	Partition Duration `yaml:"partition" json:"partition"`
 	// FlushInterval bounds how long ingested events wait in memory; zero means the store's default.
@@ -81,6 +83,8 @@ func (s StorageConfig) WordIndexOn() bool { return s.WordIndex == nil || *s.Word
 
 // QueryConfig holds query execution parameters.
 type QueryConfig struct {
+	// Timeout bounds execution, including background jobs. Zero disables it.
+	Timeout            Duration      `yaml:"timeout" json:"timeout"`
 	SyncTimeout        time.Duration `yaml:"sync_timeout"         json:"sync_timeout"`
 	JobTTL             time.Duration `yaml:"job_ttl"              json:"job_ttl"`
 	MaxConcurrent      int           `yaml:"max_concurrent"       json:"max_concurrent"`
@@ -188,6 +192,7 @@ func DefaultConfig() *Config {
 		},
 
 		Query: QueryConfig{
+			Timeout:            Duration(5 * time.Minute),
 			SyncTimeout:        30 * time.Second,
 			JobTTL:             5 * time.Minute,
 			MaxConcurrent:      defaultMaxConcurrent,

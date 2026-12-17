@@ -12,6 +12,7 @@ import (
 // columns it is given in one request per run of near chunks, covering every
 // byte of them, and a later read of those columns to ask for nothing.
 func TestAheadJoinsNearChunks(t *testing.T) {
+	t.Parallel()
 	p := buildPart(t, sampleDocs(6000), 3000, Options{})
 	type span struct{ off, n int }
 	var asked []span
@@ -60,6 +61,7 @@ func TestAheadJoinsNearChunks(t *testing.T) {
 // index alone for the counts of its words, the index with the codes of a
 // dictionary for the lists, in one request each.
 func TestAheadAsksForWhatIsRead(t *testing.T) {
+	t.Parallel()
 	p := buildTuned(t, pagedDocs(20000), 16384, Options{}, smallPages)
 	var asked [][2]int
 	p.SetReadAhead(func(off, n int) { asked = append(asked, [2]int{off, off + n}) })
@@ -123,6 +125,7 @@ func TestAheadAsksForWhatIsRead(t *testing.T) {
 // UseLists and UseCounts advise only string columns of a multi-kind path, so
 // non-string sibling kinds are not read ahead or merged across aheadGap.
 func TestAheadWordUsesSkipNonStringKinds(t *testing.T) {
+	t.Parallel()
 	words := []string{"error", "failed", "timeout", "order", "cache", "retry"}
 	docs := make([]string, 8192)
 	for i := range docs {
@@ -173,6 +176,7 @@ func TestAheadWordUsesSkipNonStringKinds(t *testing.T) {
 // only head bytes on encDict columns, requests presence on sparse encConst
 // columns, and prevents duplicate read-ahead on subsequent reads.
 func TestAheadSearchCoalescesAndSelectsPerColumnSpans(t *testing.T) {
+	t.Parallel()
 	words := []string{"error", "failed", "timeout", "order", "cache", "retry", "alpha", "beta"}
 	docs := make([]string, 8192)
 	for i := range docs {

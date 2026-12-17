@@ -118,7 +118,7 @@ A `.lynxdbrc` cannot set the server address: the file can come with any director
 | Query | [`query`](./query.md) (`q`), [`explain`](./explain.md), [`fields`](./status.md#fields) (`f`) |
 | Load data | [`ingest`](./ingest.md) (`i`) |
 | Run the server | [`server`](./server.md) |
-| Inspect the server | [`status`](./status.md) (`st`), [`indexes`](./status.md#indexes), [`jobs`](./status.md#jobs) |
+| Inspect the server | [`health`](./status.md#health), [`status`](./status.md) (`st`), [`indexes`](./status.md#indexes), [`jobs`](./status.md#jobs) |
 | Manage partitions | [`partitions list`, `drop`, `detach`, `attach`](./status.md#partitions) |
 | Authentication | [`login`](./auth.md#login), [`logout`](./auth.md#logout), [`auth`](./auth.md) |
 | Configuration | [`config`](./config-cmd.md) |
@@ -135,10 +135,10 @@ Every command prints its flags and examples with `lynxdb <command> --help`.
 | 2 | A required flag is missing, for example `lynxdb auth create` without `--name`; or the time flags of `query` or `fields --values` are refused: `--since` with `--from` or `--to`; a time flag or `default_since` whose value is not a time; a start after its end or after now |
 | 3 | The CLI cannot connect to the server |
 | 4 | The query does not compile: a PPL syntax, semantic, type, planning or unsupported-feature error, reported by the server or by local compilation. Any other HTTP 400 answer, such as `QUERY_TOO_LARGE` or `VALIDATION_ERROR`, also exits with 4 |
-| 5 | The query timed out (`--timeout`, the CLI's 6-minute default, or a server timeout) |
+| 5 | A health check or query timed out. The default `--timeout` is 5 seconds for `health` and 6 minutes for `query`. The server can also time out a query. |
 | 6 | The query returned no rows and `--fail-on-empty` was set |
 | 7 | The API key is missing, invalid or lacks the scope for the request |
-| 130 | Interrupted with Ctrl+C (the shell reports a process stopped by `SIGINT` as 130) |
+| 130 | Interrupted with Ctrl+C or, for queries, `SIGTERM` |
 
 [PPL errors](../ppl/errors.md) lists the compile error codes and their messages.
 

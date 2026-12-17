@@ -5,18 +5,19 @@ description: Concurrency, the synchronous wait, result limits and job lifetime o
 
 # Query Settings
 
-The `query` section controls how the server runs queries. Every query runs as a job; these settings bound how many run at once, how long a request waits for one, how many rows a response carries and how long a finished job stays.
+Set `query.timeout` to stop long-running queries. The default of `5m` gives the server a minute to report a timeout before the CLI's default `6m` wait expires. The timer starts when the database admits a query and includes its subqueries. Background jobs keep their original deadline.
 
 | Key | Env var | Default | Description |
 |-----|---------|---------|-------------|
 | `query.max_concurrent` | `LYNXDB_QUERY_MAX_CONCURRENT` | `32` | Queries running at once. A query beyond it is refused with `429 TOO_MANY_REQUESTS` and `Retry-After: 1`. Minimum `1`. Needs a restart. |
+| `query.timeout` | `LYNXDB_QUERY_TIMEOUT` | `5m` | Maximum execution time. `0` disables the server limit. Negative values are invalid. Reloads apply to new queries. |
 | `query.sync_timeout` | `LYNXDB_QUERY_SYNC_TIMEOUT` | `30s` | How long `POST /api/v1/query` without `wait` waits for the result. A query still running then is answered with its job handle (`202`, `{"data":{"type":"job","job_id":"qry_...","status":"running",...}}`) and keeps running. Minimum `1s`. Reloadable. |
 | `query.job_ttl` | `LYNXDB_QUERY_JOB_TTL` | `5m` | How long a finished job and its rows stay available under `/api/v1/query/jobs/{id}`. Finished jobs are swept once a minute. Minimum `1s`. Needs a restart. |
 | `query.default_result_limit` | `LYNXDB_QUERY_DEFAULT_RESULT_LIMIT` | `1000` | Rows per response when the request sets no `limit`. Minimum `1`. Reloadable. |
 | `query.max_result_limit` | `LYNXDB_QUERY_MAX_RESULT_LIMIT` | `50000` | Largest `limit` a request can ask for; a larger one is lowered to it. At least `default_result_limit`. Reloadable. |
 | `query.max_query_length` | none | `1048576` | Longest accepted query text in bytes; a longer one gets `400 QUERY_TOO_LARGE`. `0` disables the check. Reloadable. |
 
-A job keeps running when its request returns, until it finishes, `DELETE /api/v1/query/jobs/{id}` cancels it, or the server shuts down. The result limits shape the response only: a query computes all its rows, and the response pages through them with `limit` and `offset` and reports `has_more`. To export many rows at once, use `POST /api/v1/query/stream`, which writes NDJSON rows without a limit.
+A request can [shorten execution time](../api/query.md#execution-timeout) with `timeout`. The server stops the workers when the limit expires and releases their slot after cleanup. The timer ends before NDJSON writes begin. A slow reader holds the slot and result memory until the stream ends.
 
 `lynxdb query --file`, including `--file -` for standard input, runs the query in the CLI process, not on the server, so these settings do not apply to it.
 
@@ -25,6 +26,7 @@ A job keeps running when its request returns, until it finishes, `DELETE /api/v1
 ```yaml
 query:
   max_concurrent: 32
+  timeout: "5m"
   sync_timeout: "30s"
   job_ttl: "15m"
   default_result_limit: 1000

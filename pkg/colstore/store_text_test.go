@@ -65,6 +65,7 @@ Mar  2 06:00:01 node-1 sshd[411]: Failed password for invalid user admin` + "\r\
 `
 
 func TestStoreKeepsLinesThatAreNotObjectsAsText(t *testing.T) {
+	t.Parallel()
 	s, err := OpenStore(t.TempDir(), StoreOptions{TimeField: "ts", FlushInterval: -1})
 	if err != nil {
 		t.Fatal(err)
@@ -90,6 +91,7 @@ func TestStoreKeepsLinesThatAreNotObjectsAsText(t *testing.T) {
 }
 
 func TestStoreRejectsLinesThatAreNotObjectsByDefault(t *testing.T) {
+	t.Parallel()
 	s, err := OpenStore(t.TempDir(), StoreOptions{TimeField: "ts", FlushInterval: -1})
 	if err != nil {
 		t.Fatal(err)

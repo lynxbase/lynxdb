@@ -809,7 +809,7 @@ func TestQueryFile_LevelValues_Exhaustive(t *testing.T) {
 // fail as such, whatever standard input is: read as a query, a mistyped or
 // removed command would search standard input for its own name and succeed.
 func TestCLI_BareWordIsACommandName(t *testing.T) {
-	for _, args := range [][]string{{"health"}, {"staus"}, {"import", "events.json"}} {
+	for _, args := range [][]string{{"helth"}, {"staus"}, {"import", "events.json"}} {
 		_, _, err := runCmd(t, args...)
 		var unknown unknownCommandError
 		if !errors.As(err, &unknown) {

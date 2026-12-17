@@ -45,10 +45,11 @@ func sumStats(stats []columnar.IndexStats) storeTotals {
 // jobCounts counts the jobs the database keeps by their state.
 func (s *Server) jobCounts() map[string]int {
 	counts := map[string]int{
-		string(database.JobRunning):  0,
-		string(database.JobDone):     0,
-		string(database.JobFailed):   0,
-		string(database.JobCanceled): 0,
+		string(database.JobCanceling): 0,
+		string(database.JobRunning):   0,
+		string(database.JobDone):      0,
+		string(database.JobFailed):    0,
+		string(database.JobCanceled):  0,
 	}
 	for _, job := range s.db.Jobs() {
 		counts[string(job.Status().State)]++
@@ -90,12 +91,13 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 // indexes and the jobs.
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	totals := sumStats(s.db.Stats())
-	jobs := s.jobCounts()
+	status, reasons := healthStatus(s.db.Health())
 
 	data := map[string]interface{}{
 		"version":        buildinfo.Version,
 		"uptime_seconds": int(time.Since(s.started).Seconds()),
-		"health":         "healthy",
+		"health":         status,
+		"reasons":        reasons,
 		"storage": map[string]interface{}{
 			"used_bytes": totals.bytes,
 		},
@@ -103,7 +105,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 			"total": totals.events,
 		},
 		"queries": map[string]interface{}{
-			"active": jobs[string(database.JobRunning)],
+			"active": s.db.ActiveQueries(),
 		},
 	}
 	retention := map[string]interface{}{}
@@ -123,8 +125,14 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	status, reasons := healthStatus(s.db.Health())
+	respondHealth(w, status, reasons)
+}
+
+func respondHealth(w http.ResponseWriter, status string, reasons []string) {
 	respondData(w, http.StatusOK, map[string]interface{}{
-		"status":  "healthy",
+		"status":  status,
+		"reasons": reasons,
 		"version": buildinfo.Version,
 	})
 }

@@ -292,6 +292,22 @@ func (s *Store) Table() *Table { return s.dir.Table() }
 // Lost is Dir.Lost for the store's directory.
 func (s *Store) Lost() []string { return s.dir.Lost() }
 
+// WriteFailed reports a failed flush awaiting retry or a manifest that
+// can no longer accept writes.
+func (s *Store) WriteFailed() bool {
+	s.roomMu.Lock()
+	defer s.roomMu.Unlock()
+	failure := s.dir.failed.Load()
+
+	return s.flushErr != nil || (failure != nil && errors.Is(*failure, ErrFailed))
+}
+
+// MergesBehind reports whether the runs due for merging have reached
+// the threshold at which merges stop yielding to ingest.
+func (s *Store) MergesBehind() bool {
+	return s.opts.MergeBacklog > 0 && int(s.due.Load()) >= s.opts.MergeBacklog
+}
+
 // Written is Dir.Written for the store's directory.
 func (s *Store) Written() (flushed, merged int64) { return s.dir.Written() }
 
@@ -379,6 +395,30 @@ type Appended struct {
 	Rows, Rejected, Expired int64
 }
 
+// FirstRow returns the lines starting at the first row a new store would
+// keep and counts the lines skipped before it. It uses the same decoder and
+// partition boundary as AppendRows so a rejected body needs no store.
+func (o *StoreOptions) FirstRow(lines []byte, at int64, in Intake) ([]byte, Appended) {
+	b := shred.Get(shred.Options{TimeField: o.TimeField, TimeFields: o.TimeFields})
+	defer shred.Put(b)
+	how := shred.Intake{Text: in.Text, Since: o.partitionStart(in.Since)}
+	var skipped Appended
+	var errs []shred.LineError
+	for len(lines) > 0 {
+		line, rest := shred.SplitLines(lines, 1)
+		var expired int
+		errs, expired = b.AddNDJSON(line, at, how, errs[:0])
+		if b.Rows != 0 {
+			break
+		}
+		skipped.Rejected += int64(len(errs))
+		skipped.Expired += int64(expired)
+		lines = rest
+	}
+
+	return lines, skipped
+}
+
 // AppendRows buffers the documents of lines, one per line, that arrived at
 // the time at, in unix nanoseconds, which becomes the time of every row that
 // carries none. ReadSnapshot sees the rows on return. Sync, the flush interval
@@ -392,7 +432,7 @@ func (s *Store) AppendRows(lines []byte, at int64, in Intake) (Appended, error) 
 	if s.closed.Load() {
 		return done, ErrClosed
 	}
-	how := shred.Intake{Text: in.Text, Since: s.partitionStart(in.Since)}
+	how := shred.Intake{Text: in.Text, Since: s.opts.partitionStart(in.Since)}
 	for len(lines) > 0 {
 		// Full buffers, or rows that a failed flush left, are written
 		// before more lines are taken, so that a caller told of a failure
@@ -429,8 +469,8 @@ func (s *Store) AppendRows(lines []byte, at int64, in Intake) (Appended, error) 
 // partitionStart returns the start of the partition that holds t, or zero
 // for a store that is not partitioned by time or for a zero t: the rows
 // before it are those of the partitions that end at or before t.
-func (s *Store) partitionStart(t int64) int64 {
-	width := int64(s.opts.Partition)
+func (o *StoreOptions) partitionStart(t int64) int64 {
+	width := int64(o.Partition)
 	if width <= 0 || t == 0 {
 		return 0
 	}

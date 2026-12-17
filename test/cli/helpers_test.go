@@ -47,7 +47,7 @@ func runLynxDBWithStdin(t *testing.T, stdin string, args ...string) Result {
 
 	cmd := exec.CommandContext(ctx, lynxdbBin, args...)
 	cmd.Stdin = strings.NewReader(stdin)
-	cmd.Env = cleanEnv()
+	cmd.Env = cleanEnv(t.TempDir())
 
 	var outBuf, errBuf strings.Builder
 	cmd.Stdout = &outBuf
@@ -66,7 +66,7 @@ func runLynxDBWithEnv(t *testing.T, env map[string]string, args ...string) Resul
 	defer cancel()
 
 	cmd := exec.CommandContext(ctx, lynxdbBin, args...)
-	cmd.Env = cleanEnv()
+	cmd.Env = cleanEnv(t.TempDir())
 
 	for k, v := range env {
 		cmd.Env = append(cmd.Env, k+"="+v)
@@ -82,7 +82,7 @@ func runLynxDBWithEnv(t *testing.T, env map[string]string, args ...string) Resul
 }
 
 // cleanEnv returns a copy of os.Environ() with test-isolation overrides.
-func cleanEnv() []string {
+func cleanEnv(home string) []string {
 	env := os.Environ()
 	env = append(env,
 		"NO_COLOR=1",
@@ -91,9 +91,9 @@ func cleanEnv() []string {
 		"LYNXDB_TOKEN=",
 		"LYNXDB_INGEST_OTLP_HTTP_LISTEN=",
 		"LYNXDB_INGEST_OTLP_GRPC_LISTEN=",
-		"HOME="+testHomeDir,
-		"XDG_CONFIG_HOME="+filepath.Join(testHomeDir, ".config"),
-		"XDG_DATA_HOME="+filepath.Join(testHomeDir, ".local", "share"),
+		"HOME="+home,
+		"XDG_CONFIG_HOME="+filepath.Join(home, ".config"),
+		"XDG_DATA_HOME="+filepath.Join(home, ".local", "share"),
 	)
 
 	return env
@@ -147,6 +147,62 @@ func startServer(t *testing.T) *Server {
 func startServerWithDataDir(t *testing.T, dataDir string, extraArgs ...string) *Server {
 	t.Helper()
 
+	srv := launchServer(t, dataDir, extraArgs...)
+	// Register cleanup: graceful SIGTERM, then SIGKILL fallback.
+	t.Cleanup(func() {
+		if err := srv.stop(10 * time.Second); err != nil {
+			t.Fatalf("stop server %s: %v", srv.BaseURL, err)
+		}
+	})
+
+	waitForReady(t, srv.BaseURL, 60*time.Second)
+	return srv
+}
+
+// A fixture owns its server until TestMain stops it. The startup test's
+// temporary files and cleanup callbacks can expire before other queries run.
+type queryFixture struct {
+	files  map[string]string
+	once   sync.Once
+	server *Server
+	ready  bool
+}
+
+var (
+	access     = queryFixture{files: map[string]string{"main": "access.log"}}
+	backend    = queryFixture{files: map[string]string{"main": "backend_server.log"}}
+	crossIndex = queryFixture{files: map[string]string{
+		"idx_backend": "backend_server.log", "idx_frontend": "frontend_console.log", "idx_nginx": "nginx_access.log",
+	}}
+	audit = queryFixture{files: map[string]string{"idx_backend": "backend_server.log", "idx_audit": "audit_security.log"}}
+)
+
+func (f *queryFixture) get(t *testing.T) *Server {
+	t.Helper()
+	f.once.Do(func() {
+		dir, err := os.MkdirTemp(filepath.Dir(lynxdbBin), "server-*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.server = launchServer(t, dir)
+		waitForReady(t, f.server.BaseURL, 60*time.Second)
+		for index, file := range f.files {
+			if index == "main" {
+				ingestFile(t, f.server, testdataLog(file))
+			} else {
+				ingestFileWithIndex(t, f.server, testdataLog(file), index)
+			}
+		}
+		f.ready = true
+	})
+	if !f.ready {
+		t.Fatal("shared server setup failed")
+	}
+	return f.server
+}
+
+func launchServer(t *testing.T, dataDir string, extraArgs ...string) *Server {
+	t.Helper()
 	port := getFreePort(t)
 	addr := fmt.Sprintf("127.0.0.1:%d", port)
 
@@ -161,7 +217,7 @@ func startServerWithDataDir(t *testing.T, dataDir string, extraArgs ...string) *
 	cmd := exec.CommandContext(ctx, lynxdbBin, args...)
 	// The fixtures are older than the default retention, which would drop
 	// them when the database opens and every minute after.
-	cmd.Env = append(cleanEnv(), "LYNXDB_RETENTION=0s")
+	cmd.Env = append(cleanEnv(dataDir), "LYNXDB_RETENTION=0s")
 	cmd.Stdout = os.Stderr // pipe server logs to test stderr for debugging
 	cmd.Stderr = os.Stderr
 
@@ -178,17 +234,6 @@ func startServerWithDataDir(t *testing.T, dataDir string, extraArgs ...string) *
 		waitDone: make(chan struct{}),
 	}
 	go srv.wait()
-
-	// Wait for server to be healthy. Use a generous timeout to handle
-	// race-instrumented binaries and CPU-constrained CI environments.
-	waitForHealth(t, srv.BaseURL, 60*time.Second)
-
-	// Register cleanup: graceful SIGTERM, then SIGKILL fallback.
-	t.Cleanup(func() {
-		if err := srv.stop(10 * time.Second); err != nil {
-			t.Fatalf("stop server %s: %v", srv.BaseURL, err)
-		}
-	})
 
 	return srv
 }
@@ -251,12 +296,12 @@ func isExpectedServerExit(err error) bool {
 
 	var exitErr *exec.ExitError
 
-	return errors.As(err, &exitErr)
+	return errors.As(err, &exitErr) && exitErr.ExitCode() == -1
 }
 
 func (srv *Server) stop(timeout time.Duration) error {
 	if srv.cancel != nil {
-		srv.cancel()
+		defer srv.cancel()
 	}
 	if err := srv.signal(syscall.SIGTERM); err != nil {
 		return err
@@ -294,24 +339,28 @@ func (srv *Server) hardKill(timeout time.Duration) error {
 	return err
 }
 
-// getFreePort returns an available TCP port on localhost.
+// A second parallel test can ask for a port before the first child binds.
+var serverPorts sync.Map
+
 func getFreePort(t *testing.T) int {
 	t.Helper()
 
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("get free port: %v", err)
+	for {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("get free port: %v", err)
+		}
+		port := ln.Addr().(*net.TCPAddr).Port
+		ln.Close()
+		if _, used := serverPorts.LoadOrStore(port, struct{}{}); !used {
+			return port
+		}
 	}
-
-	port := ln.Addr().(*net.TCPAddr).Port
-	ln.Close()
-
-	return port
 }
 
-// waitForHealth polls the server's /health endpoint until it responds HTTP 200
+// waitForReady polls the server's /ready endpoint until it responds HTTP 200
 // or the timeout expires. Uses exponential backoff (10ms → 500ms cap).
-func waitForHealth(t *testing.T, baseURL string, timeout time.Duration) {
+func waitForReady(t *testing.T, baseURL string, timeout time.Duration) {
 	t.Helper()
 
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
@@ -321,9 +370,9 @@ func waitForHealth(t *testing.T, baseURL string, timeout time.Duration) {
 	maxBackoff := 500 * time.Millisecond
 
 	for {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/health", http.NoBody)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/ready", http.NoBody)
 		if err != nil {
-			t.Fatalf("create health request: %v", err)
+			t.Fatalf("create readiness request: %v", err)
 		}
 
 		resp, err := http.DefaultClient.Do(req)
@@ -335,7 +384,7 @@ func waitForHealth(t *testing.T, baseURL string, timeout time.Duration) {
 		}
 
 		if ctx.Err() != nil {
-			t.Fatalf("server at %s did not become healthy within %s", baseURL, timeout)
+			t.Fatalf("server at %s did not become ready within %s", baseURL, timeout)
 		}
 
 		timer := time.NewTimer(backoff)
@@ -343,7 +392,7 @@ func waitForHealth(t *testing.T, baseURL string, timeout time.Duration) {
 		case <-timer.C:
 		case <-ctx.Done():
 			timer.Stop()
-			t.Fatalf("server at %s did not become healthy within %s", baseURL, timeout)
+			t.Fatalf("server at %s did not become ready within %s", baseURL, timeout)
 		}
 
 		backoff *= 2
@@ -447,6 +496,7 @@ func mapKeys(m map[string]interface{}) []string {
 // Infra sanity tests
 
 func TestInfra_BinaryExists(t *testing.T) {
+	t.Parallel()
 	info, err := os.Stat(lynxdbBin)
 	if err != nil {
 		t.Fatalf("lynxdb binary not found at %s: %v", lynxdbBin, err)
@@ -465,6 +515,7 @@ func TestInfra_BinaryExists(t *testing.T) {
 }
 
 func TestInfra_Version(t *testing.T) {
+	t.Parallel()
 	r := runLynxDB(t, "version")
 
 	if r.ExitCode != 0 {
@@ -477,6 +528,7 @@ func TestInfra_Version(t *testing.T) {
 }
 
 func TestInfra_TestdataExists(t *testing.T) {
+	t.Parallel()
 	accessLog := testdataLog("access.log")
 
 	info, err := os.Stat(accessLog)

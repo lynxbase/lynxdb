@@ -118,7 +118,7 @@ lynxdb auth rotate-root
 | Scope | Allows |
 |-------|--------|
 | `ingest` | `/api/v1/ingest`, `/api/v1/ingest/raw`, OTLP logs on the OTLP listeners, the Elasticsearch bulk and document routes, and the Splunk HEC routes |
-| `query` | `GET` and `POST /api/v1/query`, `/api/v1/query/stream`, `/api/v1/query/explain`, listing and reading jobs, index and field listings, field values, histogram, stats |
+| `query` | `GET` and `POST /api/v1/query`, `/api/v1/query/stream`, `/api/v1/query/explain`, listing and reading jobs, canceling the key’s own jobs, index and field listings, field values, histogram, stats |
 | `admin` | Managing partitions, cancelling jobs, `GET /api/v1/config`, stats, the pprof endpoints |
 | `full` | Everything a scoped key can do |
 | root key | Everything, plus key management and `PATCH /api/v1/config` |
@@ -148,7 +148,7 @@ With auth on, every route on the API port needs a key, unknown paths included, e
 
 | Route | Behavior |
 |-------|----------|
-| `/health`, `/metrics` | Open, for probes and Prometheus. |
+| `/health`, `/ready`, `/metrics` | Open, for probes and Prometheus. |
 | `/services/collector/health` | Open, as in Splunk. |
 | `/services/collector`, `/event`, `/raw`, `/ack` (Splunk HEC) | Take the key as `Authorization: Splunk <key>`; it needs the `ingest` scope. A missing header answers `401` with code `2`, an unknown key `401` with code `3`, a key without the scope `403` with code `1`. |
 

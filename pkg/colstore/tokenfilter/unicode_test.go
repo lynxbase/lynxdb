@@ -19,6 +19,7 @@ const tokenUnicode = "17.0.0"
 // indexes hold words of it, so the rule is part of the part format, and a Go
 // release of another Unicode version changes it.
 func TestTokensFollowThePinnedUnicodeVersion(t *testing.T) {
+	t.Parallel()
 	if unicode.Version != tokenUnicode {
 		t.Fatalf("Go has Unicode %s and the part format's tokens follow %s: the token rule is part of the part format, so a new Unicode version needs a part format version, or a decision that it needs none, before tokenUnicode moves",
 			unicode.Version, tokenUnicode)

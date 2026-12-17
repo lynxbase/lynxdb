@@ -175,7 +175,7 @@ A reload re-reads the config file and environment and applies `log_level`, the `
 
 ## Logs
 
-The server writes its log to stdout (text format, level from `log_level`); under systemd it goes to the journal. Every HTTP request except `/health` is logged at `INFO` with its status and duration; see [Monitoring](../operations/monitoring.md#request-log).
+The server writes its log to stdout (text format, level from `log_level`); under systemd it goes to the journal. Every HTTP request except `/health` and `/ready` is logged at `INFO` with its status and duration; see [Monitoring](../operations/monitoring.md#request-log).
 
 ## Backup
 

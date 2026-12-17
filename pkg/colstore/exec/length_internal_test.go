@@ -14,6 +14,7 @@ import (
 )
 
 func TestHasHighBit(t *testing.T) {
+	t.Parallel()
 	if hasHighBit(nil) || hasHighBit([]byte("")) {
 		t.Fatal("empty slice must not have high bit")
 	}
@@ -40,6 +41,7 @@ func TestHasHighBit(t *testing.T) {
 }
 
 func TestCountRunesExact(t *testing.T) {
+	t.Parallel()
 	check := func(label string, b []byte) {
 		t.Helper()
 		got := countRunes(b)
@@ -176,6 +178,7 @@ func bytesRepeat(b byte, n int) []byte {
 }
 
 func TestLengthValueEdgeCases(t *testing.T) {
+	t.Parallel()
 	var arr, obj, vnull, vstr, vint, vflt []byte
 	arr, mark := variant.BeginArray(arr)
 	arr = variant.AppendInt(arr, 1)
@@ -232,6 +235,7 @@ func TestLengthValueEdgeCases(t *testing.T) {
 }
 
 func TestByteLengthValueEdgeCases(t *testing.T) {
+	t.Parallel()
 	var arr, obj, objUTF8, vnull, vstr, vint, vflt []byte
 	arr, mark := variant.BeginArray(arr)
 	arr = variant.AppendInt(arr, 1)
@@ -295,6 +299,7 @@ func TestByteLengthValueEdgeCases(t *testing.T) {
 }
 
 func TestEvalLengthAndEvalLengthIntLayouts(t *testing.T) {
+	t.Parallel()
 	makeFlat := func(vals []string, valid []bool) vec.Column {
 		var data []byte
 		offs := make([]uint32, len(vals)+1)

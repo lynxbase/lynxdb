@@ -12,6 +12,7 @@ import (
 // a word of digits finds the rows that hold it as a number as well as those
 // that hold it in a string.
 func TestWordOfDigitsMatchesNumbers(t *testing.T) {
+	t.Parallel()
 	word := func(s string) *exec.Expr { return exec.MatchAny(tokenfilter.Word(s).IgnoreCase()) }
 	count := []exec.Agg{{Name: "n", Func: exec.Count}}
 	cases := map[string]exec.Node{
@@ -24,16 +25,17 @@ func TestWordOfDigitsMatchesNumbers(t *testing.T) {
 		"a number no row holds":           &exec.Aggregate{Input: &exec.Scan{Filter: word("123456789012")}, Aggs: count},
 		"digits with letters stay a word": &exec.Aggregate{Input: &exec.Scan{Filter: word("s3")}, Aggs: count},
 	}
-	eachLayout(t, 3000, func(t *testing.T, snap *colstore.Snapshot, rows []refRow, workers int) {
-		for name, plan := range cases {
-			t.Run(name, func(t *testing.T) {
-				res := check(t, snap, rows, plan, false, workers)
+	for name, plan := range cases {
+		t.Run(name, func(t *testing.T) {
+			want := reference(syntheticData(t, 3000).rows, plan, false)
+			eachLayout(t, 3000, func(t *testing.T, snap *colstore.Snapshot, workers int) {
+				res := want.run(t, snap, plan, workers, exec.DefaultLimits())
 				if name == "a small number of many columns" && (res.Rows != 1 || res.Value(0, 0).Int < 5) {
 					t.Fatalf("%d rows hold 42 as a number or a word", res.Value(0, 0).Int)
 				}
 			})
-		}
-	})
+		})
+	}
 	if n, ok := tokenfilter.Word("0042").Number(); !ok || n != 42 {
 		t.Errorf("0042 spells %d, %v", n, ok)
 	}

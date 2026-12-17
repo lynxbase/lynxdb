@@ -26,16 +26,24 @@ const (
 	ResultTypeJob       QueryResultType = "job"
 )
 
+// Restriction filters each index read before hiding fields.
+type Restriction struct {
+	Filter string   `json:"filter,omitempty"`
+	Hide   []string `json:"hide,omitempty"`
+}
+
 // QueryRequest is the request body for POST /api/v1/query.
 type QueryRequest struct {
-	Q          string   `json:"q"`
-	From       string   `json:"from,omitempty"`
-	To         string   `json:"to,omitempty"`
-	Limit      int      `json:"limit,omitempty"`
-	ExactTotal bool     `json:"exact_total,omitempty"`
-	Offset     int      `json:"offset,omitempty"`
-	Format     string   `json:"format,omitempty"`
-	Wait       *float64 `json:"wait,omitempty"`
+	Restrict   *Restriction `json:"restrict,omitempty"`
+	Q          string       `json:"q"`
+	From       string       `json:"from,omitempty"`
+	To         string       `json:"to,omitempty"`
+	Limit      int          `json:"limit,omitempty"`
+	ExactTotal bool         `json:"exact_total,omitempty"`
+	Offset     int          `json:"offset,omitempty"`
+	Format     string       `json:"format,omitempty"`
+	Timeout    string       `json:"timeout,omitempty"`
+	Wait       *float64     `json:"wait,omitempty"`
 }
 
 // QueryResult is the polymorphic response from Query().
@@ -63,6 +71,14 @@ type AggregateResult struct {
 	Rows      [][]interface{} `json:"rows"`
 	TotalRows int             `json:"total_rows,omitempty"`
 	HasMore   bool            `json:"has_more"`
+}
+
+// CancelJobResult reports the state after the server's bounded wait.
+type CancelJobResult struct {
+	JobID       string `json:"job_id"`
+	Status      string `json:"status"`
+	Canceled    bool   `json:"canceled"`
+	CompletedAt string `json:"completed_at,omitempty"`
 }
 
 // JobHandle is returned for async/hybrid queries (HTTP 202).
@@ -224,6 +240,7 @@ type ServerStatus struct {
 	Version       string           `json:"version"`
 	UptimeSeconds int              `json:"uptime_seconds"`
 	Health        string           `json:"health"`
+	Reasons       []string         `json:"reasons"`
 	Storage       StatusStorage    `json:"storage"`
 	Events        StatusEvents     `json:"events"`
 	Queries       StatusQueries    `json:"queries"`
@@ -253,7 +270,15 @@ type StatusRetention struct {
 
 // HealthResult is the response from Health().
 type HealthResult struct {
-	Status string `json:"status"`
+	Status  string   `json:"status"`
+	Reasons []string `json:"reasons"`
+	Version string   `json:"version,omitempty"`
+}
+
+// ReadyResult is the response from Ready().
+type ReadyResult struct {
+	Ready   bool     `json:"ready"`
+	Reasons []string `json:"reasons"`
 }
 
 // StatsResult is the response from Stats().

@@ -34,6 +34,11 @@ func (sw *statusWriter) WriteHeader(code int) {
 	sw.ResponseWriter.WriteHeader(code)
 }
 
+// FlushError preserves disconnect errors for http.ResponseController.
+func (sw *statusWriter) FlushError() error {
+	return http.NewResponseController(sw.ResponseWriter).Flush()
+}
+
 // Flush forwards to the underlying ResponseWriter if it supports http.Flusher.
 // The NDJSON stream of /api/v1/query/stream needs it.
 func (sw *statusWriter) Flush() {
@@ -51,8 +56,8 @@ func LoggingMiddleware(logger *slog.Logger, next http.Handler) http.Handler {
 	}
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// /health is exempt from logging to avoid noise.
-		if r.URL.Path == "/health" {
+		// Skip frequent probes.
+		if r.URL.Path == "/health" || r.URL.Path == "/ready" {
 			next.ServeHTTP(w, r)
 
 			return
@@ -99,7 +104,7 @@ func RequestIDMiddleware(next http.Handler) http.Handler {
 }
 
 // KeyAuthMiddleware checks the API key of every request when a KeyStore is
-// provided, except on /health, /metrics and the Splunk HEC routes, which
+// provided, except on /health, /ready, /metrics and the Splunk HEC routes, which
 // check their own Authorization: Splunk header. Supports three schemes:
 //
 //   - Bearer <token>          — standard LynxDB token
@@ -140,7 +145,7 @@ func KeyAuthMiddleware(ks *auth.KeyStore, next http.Handler) http.Handler {
 // needs a key.
 func keyAuthExempt(path string) bool {
 	switch path {
-	case "/health", "/metrics",
+	case "/health", "/ready", "/metrics",
 		"/services/collector", "/services/collector/event", "/services/collector/event/1.0",
 		"/services/collector/raw",
 		"/services/collector/ack", "/services/collector/health":
@@ -452,8 +457,7 @@ func RateLimitMiddleware(rl *RateLimiter, next http.Handler) http.Handler {
 	}
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// /health is exempt.
-		if r.URL.Path == "/health" {
+		if r.URL.Path == "/health" || r.URL.Path == "/ready" {
 			next.ServeHTTP(w, r)
 
 			return

@@ -7,6 +7,7 @@ import (
 )
 
 func TestFieldValues_Basic(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -30,6 +31,7 @@ func TestFieldValues_Basic(t *testing.T) {
 }
 
 func TestFieldValues_Limit(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -43,6 +45,7 @@ func TestFieldValues_Limit(t *testing.T) {
 }
 
 func TestFieldValues_NonExistent(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -55,6 +58,7 @@ func TestFieldValues_NonExistent(t *testing.T) {
 }
 
 func TestFieldValues_InvalidFrom(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -74,6 +78,7 @@ func TestFieldValues_InvalidFrom(t *testing.T) {
 }
 
 func TestFields_List(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -118,6 +123,7 @@ func TestFields_List(t *testing.T) {
 }
 
 func TestFieldValues_NestedObject(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 

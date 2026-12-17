@@ -83,6 +83,7 @@ func authReq(method, url, token string, body []byte) (*http.Response, error) {
 }
 
 func TestAuth_HealthExempt(t *testing.T) {
+	t.Parallel()
 	srv, _, _, cleanup := startAuthServer(t)
 	defer cleanup()
 
@@ -100,6 +101,7 @@ func TestAuth_HealthExempt(t *testing.T) {
 }
 
 func TestAuth_RequiresToken(t *testing.T) {
+	t.Parallel()
 	srv, _, _, cleanup := startAuthServer(t)
 	defer cleanup()
 
@@ -131,6 +133,7 @@ func TestAuth_RequiresToken(t *testing.T) {
 }
 
 func TestAuth_InvalidToken(t *testing.T) {
+	t.Parallel()
 	srv, _, _, cleanup := startAuthServer(t)
 	defer cleanup()
 
@@ -163,6 +166,7 @@ func TestAuth_InvalidToken(t *testing.T) {
 }
 
 func TestAuth_ValidToken(t *testing.T) {
+	t.Parallel()
 	srv, _, rootToken, cleanup := startAuthServer(t)
 	defer cleanup()
 
@@ -181,6 +185,7 @@ func TestAuth_ValidToken(t *testing.T) {
 }
 
 func TestAuth_CreateKey(t *testing.T) {
+	t.Parallel()
 	srv, _, rootToken, cleanup := startAuthServer(t)
 	defer cleanup()
 
@@ -233,6 +238,7 @@ func TestAuth_CreateKey(t *testing.T) {
 }
 
 func TestAuth_RegularKeyForbidden(t *testing.T) {
+	t.Parallel()
 	srv, ks, _, cleanup := startAuthServer(t)
 	defer cleanup()
 
@@ -257,6 +263,7 @@ func TestAuth_RegularKeyForbidden(t *testing.T) {
 }
 
 func TestAuth_ListKeys(t *testing.T) {
+	t.Parallel()
 	srv, ks, rootToken, cleanup := startAuthServer(t)
 	defer cleanup()
 
@@ -294,6 +301,7 @@ func TestAuth_ListKeys(t *testing.T) {
 }
 
 func TestAuth_RevokeKey(t *testing.T) {
+	t.Parallel()
 	srv, ks, rootToken, cleanup := startAuthServer(t)
 	defer cleanup()
 
@@ -331,6 +339,7 @@ func TestAuth_RevokeKey(t *testing.T) {
 }
 
 func TestAuth_RevokeLastRootKeyFails(t *testing.T) {
+	t.Parallel()
 	srv, ks, rootToken, cleanup := startAuthServer(t)
 	defer cleanup()
 
@@ -374,6 +383,7 @@ func TestAuth_RevokeLastRootKeyFails(t *testing.T) {
 }
 
 func TestAuth_RotateRoot(t *testing.T) {
+	t.Parallel()
 	srv, _, rootToken, cleanup := startAuthServer(t)
 	defer cleanup()
 
@@ -438,6 +448,7 @@ func TestAuth_RotateRoot(t *testing.T) {
 }
 
 func TestAuth_DisabledReturns404(t *testing.T) {
+	t.Parallel()
 	// Server without auth (no KeyStore).
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
@@ -455,6 +466,7 @@ func TestAuth_DisabledReturns404(t *testing.T) {
 }
 
 func TestAuth_ApiKeyFormat(t *testing.T) {
+	t.Parallel()
 	srv, ks, _, cleanup := startAuthServer(t)
 	defer cleanup()
 
@@ -486,6 +498,7 @@ func TestAuth_ApiKeyFormat(t *testing.T) {
 }
 
 func TestAuth_BasicFormat(t *testing.T) {
+	t.Parallel()
 	srv, ks, _, cleanup := startAuthServer(t)
 	defer cleanup()
 
@@ -517,6 +530,7 @@ func TestAuth_BasicFormat(t *testing.T) {
 }
 
 func TestAuth_ApiKeyFormat_Invalid(t *testing.T) {
+	t.Parallel()
 	srv, _, _, cleanup := startAuthServer(t)
 	defer cleanup()
 
@@ -539,6 +553,7 @@ func TestAuth_ApiKeyFormat_Invalid(t *testing.T) {
 }
 
 func TestAuth_ExpiredKey(t *testing.T) {
+	t.Parallel()
 	srv, ks, _, cleanup := startAuthServer(t)
 	defer cleanup()
 
@@ -565,6 +580,7 @@ func TestAuth_ExpiredKey(t *testing.T) {
 }
 
 func TestAuth_ScopeIngest_CanIngest(t *testing.T) {
+	t.Parallel()
 	srv, ks, _, cleanup := startAuthServer(t)
 	defer cleanup()
 
@@ -591,6 +607,7 @@ func TestAuth_ScopeIngest_CanIngest(t *testing.T) {
 }
 
 func TestAuth_CreateKeyWithScope(t *testing.T) {
+	t.Parallel()
 	srv, _, rootToken, cleanup := startAuthServer(t)
 	defer cleanup()
 
@@ -656,6 +673,7 @@ func TestAuth_CreateKeyWithScope(t *testing.T) {
 }
 
 func TestAuth_CreateKeyInvalidScope(t *testing.T) {
+	t.Parallel()
 	srv, _, rootToken, cleanup := startAuthServer(t)
 	defer cleanup()
 
@@ -678,6 +696,7 @@ func TestAuth_CreateKeyInvalidScope(t *testing.T) {
 }
 
 func TestAuth_ScopeIngest_CannotQuery(t *testing.T) {
+	t.Parallel()
 	srv, ks, _, cleanup := startAuthServer(t)
 	defer cleanup()
 
@@ -728,6 +747,7 @@ func TestAuth_ScopeIngest_CannotQuery(t *testing.T) {
 }
 
 func TestAuth_ScopeQuery_CannotIngest(t *testing.T) {
+	t.Parallel()
 	srv, ks, _, cleanup := startAuthServer(t)
 	defer cleanup()
 
@@ -754,6 +774,7 @@ func TestAuth_ScopeQuery_CannotIngest(t *testing.T) {
 }
 
 func TestAuth_ScopeQuery_CannotESBulk(t *testing.T) {
+	t.Parallel()
 	srv, ks, _, cleanup := startAuthServer(t)
 	defer cleanup()
 
@@ -788,6 +809,7 @@ func TestAuth_ScopeQuery_CannotESBulk(t *testing.T) {
 }
 
 func TestAuth_ApiKeyFormat_IDOfAnotherKey(t *testing.T) {
+	t.Parallel()
 	srv, ks, _, cleanup := startAuthServer(t)
 	defer cleanup()
 
@@ -814,6 +836,7 @@ func TestAuth_ApiKeyFormat_IDOfAnotherKey(t *testing.T) {
 }
 
 func TestAuth_ListKeysShowsScope(t *testing.T) {
+	t.Parallel()
 	srv, ks, rootToken, cleanup := startAuthServer(t)
 	defer cleanup()
 
@@ -868,6 +891,7 @@ func TestAuth_ListKeysShowsScope(t *testing.T) {
 // data, or show what the server runs, to refuse a key of another scope, and
 // the catalog and status to take any key.
 func TestAuth_RoutesRequireTheirScope(t *testing.T) {
+	t.Parallel()
 	srv, ks, _, cleanup := startAuthServer(t)
 	defer cleanup()
 	tokens := map[auth.Scope]string{}
@@ -910,6 +934,44 @@ func TestAuth_RoutesRequireTheirScope(t *testing.T) {
 			if allowed := slices.Contains(c.allowed, scope); refused == allowed {
 				t.Errorf("%s %s with a key of scope %s: status %d", c.method, c.path, scope, resp.StatusCode)
 			}
+		}
+	}
+}
+
+func TestCancelJobScope(t *testing.T) {
+	t.Parallel()
+	srv, ks, root, cleanup := startAuthServer(t)
+	defer cleanup()
+	create := func(name string, scope auth.Scope) string {
+		k, err := ks.CreateKeyWithOpts(auth.CreateKeyOpts{Name: name, Scope: scope})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return k.Token
+	}
+	owner := create("owner", auth.ScopeQuery)
+	base := "http://" + srv.Addr() + "/api/v1/query"
+	code, _, body := send(t, "POST", base, "Bearer "+owner, `{"q":"source=main | stats count()","wait":0}`)
+	var response struct {
+		Data struct {
+			ID string `json:"job_id"`
+		}
+	}
+	if code != 202 || json.Unmarshal([]byte(body), &response) != nil || response.Data.ID == "" {
+		t.Fatalf("submit: %d %s", code, body)
+	}
+	for _, tc := range []struct {
+		name, token string
+		want        int
+	}{
+		{"other", create("other", auth.ScopeQuery), 403},
+		{"ingest", create("writer", auth.ScopeIngest), 403},
+		{"owner", owner, 200}, {"admin", create("admin", auth.ScopeAdmin), 200},
+		{"full", create("full", auth.ScopeFull), 200}, {"root", root, 200},
+	} {
+		code, _, body := send(t, "DELETE", base+"/jobs/"+response.Data.ID, "Bearer "+tc.token, "")
+		if code != tc.want || (code == 403 && !strings.Contains(body, "FORBIDDEN")) {
+			t.Errorf("%s: %d %s", tc.name, code, body)
 		}
 	}
 }

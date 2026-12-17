@@ -10,6 +10,7 @@ import (
 )
 
 func TestProjectedPagesKeepTheirStrings(t *testing.T) {
+	t.Parallel()
 	docs := make([][]byte, 2600)
 	for i := range docs {
 		docs[i] = fmt.Appendf(nil, `{"ts":%d,"id":%d,"account":"user-%03d","msg":"message %d"}`,

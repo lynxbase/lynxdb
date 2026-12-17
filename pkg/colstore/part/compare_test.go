@@ -53,6 +53,7 @@ func recased(r *rand.Rand, base []rune) string {
 // re-cased at random, in any place of the text, and hashes of 0 and 1 taken
 // as one.
 func TestWriterCompareAgreesWithFoldedBytes(t *testing.T) {
+	t.Parallel()
 	trials := 20000
 	if raceDetector {
 		trials = 2000

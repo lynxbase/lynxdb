@@ -10,6 +10,7 @@ import (
 )
 
 func TestSortNumCastRunsColumnarAndPageTotalNotExactOnSkip(t *testing.T) {
+	t.Parallel()
 	cfg := testConfig(t.TempDir())
 	cfg.Store.MergeFanIn = -1
 	db, err := Open(cfg)

@@ -329,8 +329,9 @@ func BenchmarkHashed(b *testing.B) {
 	if os.Getenv("LYNXDB_BENCH_HASHED_WORKERS") != "" {
 		workers = envOr(b, "LYNXDB_BENCH_HASHED_WORKERS", 0)
 	}
+	bounds := exec.DefaultLimits()
 	if os.Getenv("LYNXDB_BENCH_HASHED_STAGE") != "" {
-		defer exec.SetStageBudget(envOr(b, "LYNXDB_BENCH_HASHED_STAGE", 0) << 20)()
+		bounds.StageBudget = envOr(b, "LYNXDB_BENCH_HASHED_STAGE", 0) << 20
 	}
 	s, truth := hashedStore(b, hashedDir(b, rows, users, days), rows, users, days)
 	defer s.Close()
@@ -360,7 +361,7 @@ func BenchmarkHashed(b *testing.B) {
 			b.Run(name, func(b *testing.B) {
 				var res *exec.Result
 				peak := peakHeap(func() {
-					if res, err = exec.Run(context.Background(), snap, plan, opts); err != nil {
+					if res, err = bounds.Run(context.Background(), snap, plan, opts); err != nil {
 						b.Fatal(err)
 					}
 				})
@@ -386,7 +387,7 @@ func BenchmarkHashed(b *testing.B) {
 				b.ResetTimer()
 				before := cpuTime()
 				for i := 0; i < b.N; i++ {
-					res, err := exec.Run(context.Background(), snap, plan, opts)
+					res, err := bounds.Run(context.Background(), snap, plan, opts)
 					if err != nil {
 						b.Fatal(err)
 					}

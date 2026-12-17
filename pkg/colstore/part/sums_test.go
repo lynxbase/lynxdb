@@ -136,6 +136,7 @@ func requireCounts(t *testing.T, p *Part, counted, uncounted []string) {
 // as its columns give when decoded, and not to claim it for a path of many
 // values, of values of several kinds, or with a null.
 func TestPartCountsTheRowsOfTheValuesOfAPath(t *testing.T) {
+	t.Parallel()
 	p := buildPart(t, countedDocs(rand.New(rand.NewPCG(41, 42)), 9000), 700, Options{})
 	requireCounts(t, p, []string{"level", "zone", "svc"}, []string{"id", "mixed", "nullable", "n", "no.such.path"})
 }
@@ -145,6 +146,7 @@ func TestPartCountsTheRowsOfTheValuesOfAPath(t *testing.T) {
 // stored and where it writes their rows anew, to count a path that one
 // source lacks, and to stop counting one that a source does not count.
 func TestMergedPartCountsTheRowsOfTheValuesOfAPath(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(43, 44))
 	const rows, blockRows = 6000, 500
 	first := timedPart(t, countedDocs(rng, rows), 0, 10, blockRows)
@@ -193,6 +195,7 @@ func TestMergedPartCountsTheRowsOfTheValuesOfAPath(t *testing.T) {
 // values of a path through a block too short for a dictionary, which stores
 // them one by one, and a merge that copies such a block to count them too.
 func TestPartCountsValuesThatABlockStoresOneByOne(t *testing.T) {
+	t.Parallel()
 	const blockRows = 700
 	docs := countedDocs(rand.New(rand.NewPCG(45, 46)), 2*blockRows)
 	for i, level := range []string{"debug", "info", "warn"} {

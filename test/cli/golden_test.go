@@ -10,6 +10,7 @@ import (
 // TestGolden_File discovers .test files under testdata/cli/file/ and runs each
 // as a serverless (--file) query against a local log file.
 func TestGolden_File(t *testing.T) {
+	t.Parallel()
 	testDir := filepath.Join(projectRoot, "testdata", "cli", "file")
 	tests := discoverTests(t, testDir)
 
@@ -40,6 +41,7 @@ func TestGolden_File(t *testing.T) {
 // TestGolden_Server starts ONE shared server, ingests all test log files into
 // named indexes, then discovers and runs .test files from testdata/cli/server/.
 func TestGolden_Server(t *testing.T) {
+	t.Parallel()
 	testDir := filepath.Join(projectRoot, "testdata", "cli", "server")
 	tests := discoverTests(t, testDir)
 

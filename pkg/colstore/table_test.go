@@ -82,6 +82,7 @@ func sumN(t testing.TB, snap *Snapshot, opts ScanOptions) (rows, sum int64, stat
 }
 
 func TestSnapshotIsUnaffectedByLaterChanges(t *testing.T) {
+	t.Parallel()
 	tbl := NewTable()
 	var released []string
 	handle := func(name string, first, rows int) *Handle {
@@ -124,6 +125,7 @@ func TestSnapshotIsUnaffectedByLaterChanges(t *testing.T) {
 }
 
 func TestScanPrunesByTimeAndToken(t *testing.T) {
+	t.Parallel()
 	tbl := NewTable()
 	defer tbl.Close()
 	if err := tbl.Apply([]*Handle{
@@ -198,6 +200,7 @@ func wordPart(t testing.TB, r *rand.Rand, blocks, blockRows int, paths []string,
 }
 
 func TestScanPrunesByTheTokensOfAColumn(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(5))
 	const blockRows = 2000
 	// Row 2100 lies in the second block and row 4500 in the third.
@@ -264,6 +267,7 @@ func TestScanPrunesByTheTokensOfAColumn(t *testing.T) {
 }
 
 func TestScanTurnsWorkerPanicsIntoErrors(t *testing.T) {
+	t.Parallel()
 	tbl := NewTable()
 	defer tbl.Close()
 	if err := tbl.Apply([]*Handle{NewHandle(makePart(t, 0, 1000, 10, "x"), nil)}, nil); err != nil {
@@ -292,6 +296,7 @@ func TestScanTurnsWorkerPanicsIntoErrors(t *testing.T) {
 // Readers must see every row exactly once while parts are merged under
 // them, and a part must be released only after its last reader.
 func TestConcurrentReadersAndMerges(t *testing.T) {
+	t.Parallel()
 	const partRows, parts = 500, 8
 	tbl := NewTable()
 	var live atomic.Int64
@@ -387,6 +392,7 @@ func TestConcurrentReadersAndMerges(t *testing.T) {
 }
 
 func TestUnionHoldsThePartsOfItsTablesUntilReleased(t *testing.T) {
+	t.Parallel()
 	var released []string
 	table := func(name string, first, rows int) *Table {
 		tbl := NewTable()

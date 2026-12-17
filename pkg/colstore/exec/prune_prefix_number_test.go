@@ -15,6 +15,7 @@ import (
 )
 
 func TestFreeTextNumberPruning(t *testing.T) {
+	t.Parallel()
 	const (
 		blockRows = 512
 		numBlocks = 8
@@ -191,6 +192,7 @@ func TestFreeTextNumberPruning(t *testing.T) {
 }
 
 func TestPrefixPruningEndToEnd(t *testing.T) {
+	t.Parallel()
 	const (
 		blockRows = 1024
 		numBlocks = 6

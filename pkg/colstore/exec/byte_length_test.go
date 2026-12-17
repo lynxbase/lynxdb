@@ -19,6 +19,7 @@ import (
 )
 
 func TestOpByteLengthQueriesMatchReference(t *testing.T) {
+	t.Parallel()
 	baseDocs := [][]byte{
 		[]byte(`{"ts":1,"host":"web-01","msg":"hello world","tag":"ok","n":10,"y":99,"z":1,"u":2,"v":3}`),
 		[]byte(`{"ts":2,"host":"web-01","msg":"héllo 🚀","tag":"ok","n":-5,"y":1000,"z":0,"u":4,"v":5}`),
@@ -134,6 +135,7 @@ func TestOpByteLengthQueriesMatchReference(t *testing.T) {
 }
 
 func TestOpByteLengthAllEncodingsAndInvalidUTF8(t *testing.T) {
+	t.Parallel()
 	// Build a part using shred.Batch.PutString so we can include raw invalid
 	// UTF-8 byte sequences alongside paged/unpaged Flat, Const, Dict (Codes8 &
 	// Codes16, uniform & non-uniform), and Timed columns.
@@ -387,6 +389,7 @@ func TestOpByteLengthAllEncodingsAndInvalidUTF8(t *testing.T) {
 }
 
 func TestOpByteLengthRowExprAndLowering(t *testing.T) {
+	t.Parallel()
 	for _, fnName := range []string{"octet_length", "byte_length"} {
 		fn := &ir.Func{Name: fnName, Kind: ir.ScalarFunc, Nulls: ir.NullStrict}
 		e, err := irplan.Expr(&ir.Call{
@@ -421,6 +424,7 @@ func TestOpByteLengthRowExprAndLowering(t *testing.T) {
 }
 
 func TestOpByteLengthRejectsShreddedObject(t *testing.T) {
+	t.Parallel()
 	tbl := buildTable(t, [][]byte{[]byte(`{"ts":1,"http":{"path":"/a","status":200}}`)}, "ts", layout{name: "one", blockRows: 16, parts: 1})
 	snap := tbl.Snapshot()
 	defer snap.Release()
@@ -435,6 +439,7 @@ func TestOpByteLengthRejectsShreddedObject(t *testing.T) {
 }
 
 func TestOpByteLengthSharedDict(t *testing.T) {
+	t.Parallel()
 	const base32 = "abcdefghijklmnopqrstuvwxyz234567"
 	makeAccount := func(n int) string {
 		b := make([]byte, 24)

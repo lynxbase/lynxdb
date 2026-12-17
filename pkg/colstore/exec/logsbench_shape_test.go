@@ -97,6 +97,7 @@ func shapesOf(t *testing.T, stream []byte) logShapes {
 }
 
 func TestLogsGeneratorShapes(t *testing.T) {
+	t.Parallel()
 	opts := logGenOptions{Seed: 7, Events: 6000, Span: time.Hour, Text: 0.2}
 	var first, again, other bytes.Buffer
 	if _, err := newLogGen(opts).write(&first); err != nil {

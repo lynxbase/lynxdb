@@ -56,7 +56,7 @@ func AppendInputs(dst []Node, n Node) []Node {
 // them.
 func DeriveSchema(n Node, inputs ...Schema) Schema {
 	switch x := n.(type) {
-	case *Filter, *Sort, *Limit, *TopN, *Reverse, *Dedup:
+	case *Hide, *Filter, *Sort, *Limit, *TopN, *Reverse, *Dedup:
 		return inputs[0]
 	case *Project:
 		return x.schemaFrom(inputs[0])
@@ -184,6 +184,8 @@ func (v *Values) Label() string {
 
 // SourceSchema produces one row per column observed in a source.
 type SourceSchema struct {
+	// Input, when present, supplies the visible events instead of part metadata.
+	Input  Node
 	Source Source
 }
 
@@ -196,12 +198,17 @@ var SourceSchemaColumns = ClosedSchema(
 	Column{Name: "ORDINAL_POSITION", Type: Int},
 )
 
-func (*SourceSchema) Inputs() []Node { return nil }
-func (s *SourceSchema) WithInputs(in []Node) Node {
-	if len(in) != 0 {
-		panic("ir: SourceSchema takes no inputs")
+func (s *SourceSchema) Inputs() []Node {
+	if s.Input != nil {
+		return []Node{s.Input}
 	}
+	return nil
+}
+func (s *SourceSchema) WithInputs(in []Node) Node {
 	c := *s
+	if s.Input != nil || len(in) > 0 {
+		c.Input = one(in, "SourceSchema")
+	}
 	return &c
 }
 func (*SourceSchema) Schema() Schema  { return SourceSchemaColumns }

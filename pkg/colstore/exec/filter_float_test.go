@@ -6,6 +6,7 @@ import (
 )
 
 func TestPredFloatsEdgeCases(t *testing.T) {
+	t.Parallel()
 	posZero := 0.0
 	negZero := math.Copysign(0, -1)
 	posInf := math.Inf(1)

@@ -2,6 +2,7 @@ package exec
 
 import (
 	"bytes"
+	"context"
 	"math"
 	"sort"
 	"unsafe"
@@ -346,13 +347,20 @@ func (a *Accumulator) Reset(g int) {
 // Merge folds group src into group dst and reports false when an aggregate
 // in the accumulator cannot merge group states (List or Take).
 func (a *Accumulator) Merge(dst, src int) bool {
+	ok, err := a.MergeContext(context.Background(), dst, src)
+	return ok && err == nil
+}
+
+// MergeContext is Merge with cancellation and memory accounting for large
+// distinct sets. Discard the accumulator if it returns an error.
+func (a *Accumulator) MergeContext(ctx context.Context, dst, src int) (bool, error) {
 	for _, g := range a.aggs {
 		if g.Func == List || g.Func == Take {
-			return false
+			return false, nil
 		}
 	}
 	if dst == src {
-		return true
+		return true, nil
 	}
 	// Ensure both groups exist before slicing a.words and a.slots.
 	a.group(max(dst, src))
@@ -388,10 +396,27 @@ func (a *Accumulator) Merge(dst, src int) bool {
 				continue
 			}
 			if ds.distinct == nil {
-				ds.distinct = make(map[[2]uint64]struct{}, len(ss.distinct))
+				ds.distinct = make(map[[2]uint64]struct{})
+				if err := a.acct.Add(64); err != nil {
+					return false, err
+				}
 			}
+			seen, before := 0, len(ds.distinct)
 			for h := range ss.distinct {
+				if seen&1023 == 0 {
+					if err := ctx.Err(); err != nil {
+						return false, err
+					}
+					if err := a.acct.Add(24 * int64(len(ds.distinct)-before)); err != nil {
+						return false, err
+					}
+					before = len(ds.distinct)
+				}
 				ds.distinct[h] = struct{}{}
+				seen++
+			}
+			if err := a.acct.Add(24 * int64(len(ds.distinct)-before)); err != nil {
+				return false, err
 			}
 		case Values:
 			for _, v := range ss.values {
@@ -409,7 +434,7 @@ func (a *Accumulator) Merge(dst, src int) bool {
 		}
 	}
 
-	return true
+	return true, nil
 }
 
 // ArgFloats reports, per argument index, whether any group in groups read a

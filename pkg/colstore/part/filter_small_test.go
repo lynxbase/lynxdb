@@ -71,6 +71,7 @@ func stripedGrowth(t testing.TB, data []byte, blockRows int, timeField string) (
 // A part of a few hundred rows, as a quiet source flushes them, and one of a
 // few thousand pay little for the stripes that large parts are read by.
 func TestSmallPartsTakeTheSpaceOfFiltersOfTheirOwnSize(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(21))
 	for _, rows := range []int{20, 200, 3000, 20000} {
 		data := logLines(r, rows)
@@ -87,6 +88,7 @@ func TestSmallPartsTakeTheSpaceOfFiltersOfTheirOwnSize(t *testing.T) {
 // parts of several sizes beside the same parts with filters of their own
 // size.
 func TestRealDataSmallParts(t *testing.T) {
+	t.Parallel()
 	data := realData(t)
 	for _, rows := range []int{50, 200, 1000, 3000, 16384, 100000} {
 		head, _ := shred.SplitLines(data, rows)
@@ -103,6 +105,7 @@ func TestRealDataSmallParts(t *testing.T) {
 // group being built when that group's stripes are within a factor of two of
 // them and starts another otherwise, behind which the block is written.
 func TestGroupsHaveTheStripesThatSuitTheirBlocks(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(22))
 	sizes := []int{30, 40, 3000, 2500, 20, 6000, 5000, 4000, 60, 1, 16384, 16384}
 	total := 0
@@ -182,6 +185,7 @@ func TestGroupsHaveTheStripesThatSuitTheirBlocks(t *testing.T) {
 // Copied blocks keep the stripes that suit them: those of small blocks and
 // those of large ones land in groups apart.
 func TestMergeGroupsCopiedBlocksByTheirStripes(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(23))
 	// A merge copies short blocks as long as they stay under one in four.
 	srcs := []*Part{columnSource(t, r, 0, 9*6000, 6000, filterColumnBytes), columnSource(t, r, 1, 3*40, 40, filterColumnBytes)}

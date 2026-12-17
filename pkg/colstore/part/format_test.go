@@ -8,6 +8,7 @@ import (
 // A writer writes the plain version unless it may give the part
 // dictionaries, and a part of that version has none.
 func TestWritersNameTheVersionOfTheirDictionaries(t *testing.T) {
+	t.Parallel()
 	docs := accountDocs(400, 40, 7, 5)
 	for _, tc := range []struct {
 		opts Options
@@ -27,6 +28,7 @@ func TestWritersNameTheVersionOfTheirDictionaries(t *testing.T) {
 }
 
 func TestOpenRefusesOtherVersions(t *testing.T) {
+	t.Parallel()
 	data := buildPart(t, accountDocs(50, 5, 0, 0), 128, Options{}).data
 	for _, version := range []uint32{prevPlainVersion - 1, formatVersion + 1} {
 		other := append([]byte(nil), data...)

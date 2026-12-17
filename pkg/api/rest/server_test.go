@@ -46,8 +46,6 @@ func serveTestServer(t *testing.T, srv *Server) func() {
 	var once sync.Once
 	return func() {
 		once.Do(func() {
-			// Shutdown waits five seconds for a pooled connection that never sent a request.
-			http.DefaultClient.CloseIdleConnections()
 			cancel()
 			select {
 			case err := <-errCh:
@@ -203,6 +201,7 @@ func aggregateRow(t *testing.T, data map[string]interface{}) map[string]interfac
 }
 
 func TestServer_Health(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -225,6 +224,7 @@ func TestServer_Health(t *testing.T) {
 }
 
 func TestServer_RootIsESCompatible(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -242,6 +242,7 @@ func TestServer_RootIsESCompatible(t *testing.T) {
 }
 
 func TestServer_ListIndexes(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServerWithConfig(t, Config{Storage: config.StorageConfig{FlushInterval: config.Duration(time.Hour)}})
 	defer cleanup()
 
@@ -289,6 +290,7 @@ func TestServer_ListIndexes(t *testing.T) {
 }
 
 func TestServer_IngestAndQuery(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -349,6 +351,7 @@ func TestServer_IngestAndQuery(t *testing.T) {
 }
 
 func TestServer_IngestRejectsLinesThatAreNotObjects(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -392,6 +395,7 @@ func TestServer_IngestRejectsLinesThatAreNotObjects(t *testing.T) {
 }
 
 func TestServer_IngestCountsLinesAcrossPieces(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -439,6 +443,7 @@ func TestServer_IngestCountsLinesAcrossPieces(t *testing.T) {
 }
 
 func TestServer_IngestRoutesToIndex(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -466,6 +471,7 @@ func TestServer_IngestRoutesToIndex(t *testing.T) {
 }
 
 func TestServer_IngestInvalidIndexName(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -485,6 +491,7 @@ func TestServer_IngestInvalidIndexName(t *testing.T) {
 }
 
 func TestServer_IngestRaw(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -527,6 +534,7 @@ func TestServer_IngestRaw(t *testing.T) {
 }
 
 func TestServer_IngestRawExtractsLeadingTimestamp(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -555,6 +563,7 @@ func TestServer_IngestRawExtractsLeadingTimestamp(t *testing.T) {
 }
 
 func TestServer_IngestRawLarge(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -597,6 +606,7 @@ func TestServer_IngestRawLarge(t *testing.T) {
 }
 
 func TestServer_AutoFlush(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -657,6 +667,7 @@ func appendFieldEvents(t *testing.T, srv *Server, base time.Time, fields ...map[
 }
 
 func TestServer_StatsQuery(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -703,6 +714,7 @@ func TestServer_StatsQuery(t *testing.T) {
 }
 
 func TestServer_StatsAggregateAliases(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -723,6 +735,7 @@ func TestServer_StatsAggregateAliases(t *testing.T) {
 }
 
 func TestServer_StatsPercentileSuffixAliases(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -740,6 +753,7 @@ func TestServer_StatsPercentileSuffixAliases(t *testing.T) {
 }
 
 func TestServer_StatsVarianceAggregates(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -759,6 +773,7 @@ func TestServer_StatsVarianceAggregates(t *testing.T) {
 }
 
 func TestServer_StatsListAggregatePreservesDuplicates(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -780,6 +795,7 @@ func TestServer_StatsListAggregatePreservesDuplicates(t *testing.T) {
 }
 
 func TestQuery_SyncMode(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -834,6 +850,7 @@ func TestQuery_SyncMode(t *testing.T) {
 }
 
 func TestQuery_AsyncMode(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -869,6 +886,7 @@ func TestQuery_AsyncMode(t *testing.T) {
 }
 
 func TestQuery_HybridFast(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -900,6 +918,7 @@ func TestQuery_HybridFast(t *testing.T) {
 }
 
 func TestQuery_AggregateResult(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -946,6 +965,7 @@ func TestQuery_AggregateResult(t *testing.T) {
 }
 
 func TestQuery_TimechartResult(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -1009,6 +1029,7 @@ func TestQuery_TimechartResult(t *testing.T) {
 }
 
 func TestQuery_TimechartPerMinuteAggregate(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -1032,6 +1053,7 @@ func TestQuery_TimechartPerMinuteAggregate(t *testing.T) {
 }
 
 func TestQuery_StatsTimeAggregates(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -1061,6 +1083,7 @@ func TestQuery_StatsTimeAggregates(t *testing.T) {
 }
 
 func TestQuery_CancelJob(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -1077,6 +1100,7 @@ func TestQuery_CancelJob(t *testing.T) {
 }
 
 func TestQuery_ListJobs(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -1114,6 +1138,7 @@ func TestQuery_ListJobs(t *testing.T) {
 }
 
 func TestQuery_CancelJob_AlreadyDone(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -1155,21 +1180,20 @@ func TestQuery_CancelJob_AlreadyDone(t *testing.T) {
 }
 
 func TestQuery_ListJobs_FilterByStatus(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
-	resp, err := http.Get(fmt.Sprintf("http://%s/api/v1/query/jobs?status=done", srv.Addr()))
-	if err != nil {
-		t.Fatalf("GET jobs: %v", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("status: got %d, want 200", resp.StatusCode)
+	for _, state := range []string{"done", "canceling"} {
+		url := fmt.Sprintf("http://%s/api/v1/query/jobs?status=%s", srv.Addr(), state)
+		if code, data := call(t, "GET", url, ""); code != 200 {
+			t.Fatalf("filter %s: %d %v", state, code, data)
+		}
 	}
 }
 
 func TestQuery_ListJobs_FilterByStatus_Invalid(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -1185,6 +1209,7 @@ func TestQuery_ListJobs_FilterByStatus_Invalid(t *testing.T) {
 }
 
 func TestQuery_FieldAliases(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -1215,6 +1240,7 @@ func TestQuery_FieldAliases(t *testing.T) {
 }
 
 func TestQuery_AsyncPollEndpoint(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -1278,6 +1304,7 @@ func TestQuery_AsyncPollEndpoint(t *testing.T) {
 }
 
 func TestQuery_ParseError(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -1297,6 +1324,7 @@ func TestQuery_ParseError(t *testing.T) {
 }
 
 func TestQuery_MissingQuery(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -1313,6 +1341,7 @@ func TestQuery_MissingQuery(t *testing.T) {
 }
 
 func TestErrorFormat(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -1396,6 +1425,7 @@ const invalidFromBanana = `invalid from "banana": use now, a relative time (-15m
 // TestQuery_SnapBounds pins that from and to take a snap alone, which
 // truncates the time of the server.
 func TestQuery_SnapBounds(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -1415,6 +1445,7 @@ func TestQuery_SnapBounds(t *testing.T) {
 }
 
 func TestQueryGet_Basic(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -1445,6 +1476,7 @@ func TestQueryGet_Basic(t *testing.T) {
 }
 
 func TestQueryGet_MissingQ(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -1460,6 +1492,7 @@ func TestQueryGet_MissingQ(t *testing.T) {
 }
 
 func TestQuery_FormatValidation(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -1490,6 +1523,7 @@ func TestQuery_FormatValidation(t *testing.T) {
 }
 
 func TestJobs_GetAnsweredJob(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -1551,6 +1585,7 @@ func TestJobs_GetAnsweredJob(t *testing.T) {
 }
 
 func TestJobs_StreamRouteIsGone(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServer(t)
 	defer cleanup()
 
@@ -1566,6 +1601,7 @@ func TestJobs_StreamRouteIsGone(t *testing.T) {
 }
 
 func TestServer_IngestRefusesEventsOlderThanTheRetention(t *testing.T) {
+	t.Parallel()
 	srv, cleanup := startTestServerWithConfig(t, Config{Retention: 7 * 24 * time.Hour})
 	defer cleanup()
 
@@ -1598,5 +1634,72 @@ func TestServer_IngestRefusesEventsOlderThanTheRetention(t *testing.T) {
 	metrics, _ := io.ReadAll(resp.Body)
 	if !strings.Contains(string(metrics), "lynxdb_ingest_events_expired_total 2") {
 		t.Fatalf("metrics lack lynxdb_ingest_events_expired_total 2")
+	}
+}
+
+func TestCancelReturnsSlotAndStopsDisconnectedQueries(t *testing.T) {
+	t.Parallel()
+	srv, stop := startTestServerWithConfig(t, Config{Query: config.QueryConfig{MaxConcurrent: 1, MaxMemory: 128 << 20}})
+	defer stop()
+	ingestTestEvents(t, srv.Addr(), 3000, 1)
+	base := "http://" + srv.Addr() + "/api/v1"
+	const q = "source=main | join left=l right=r on l.host=r.host main | stats count()"
+	body := fmt.Sprintf(`{"q":%q}`, q)
+	waitActive := func(want float64) {
+		t.Helper()
+		until := time.Now().Add(3 * time.Second)
+		for {
+			code, obj := call(t, "GET", base+"/status", "")
+			if code == 200 && obj["data"].(map[string]any)["queries"].(map[string]any)["active"] == want {
+				return
+			}
+			if time.Now().After(until) {
+				t.Fatalf("want %v active: %v", want, obj)
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+	follow := func() {
+		t.Helper()
+		if code, obj := call(t, "POST", base+"/query", `{"q":"source=main | stats count()"}`); code != 200 {
+			t.Fatalf("next query: %d %v", code, obj)
+		}
+	}
+	code, obj := call(t, "POST", base+"/query", fmt.Sprintf(`{"q":%q,"wait":0}`, q))
+	if code != 202 {
+		t.Fatal(obj)
+	}
+	id := obj["data"].(map[string]any)["job_id"].(string)
+	waitActive(1)
+	code, obj = call(t, "DELETE", base+"/query/jobs/"+id, "")
+	data := obj["data"].(map[string]any)
+	if code != 200 || data["status"] != "canceled" || data["canceled"] != true || data["completed_at"] == nil {
+		t.Fatalf("delete: %d %v", code, obj)
+	}
+	follow()
+	for _, tc := range []struct{ method, path, body string }{
+		{"POST", "/query", body}, {"GET", "/query?q=" + url.QueryEscape(q), ""}, {"POST", "/query/stream", body},
+	} {
+		t.Run(tc.method+tc.path, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			req, err := http.NewRequestWithContext(ctx, tc.method, base+tc.path, strings.NewReader(tc.body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Content-Type", "application/json")
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				if resp, err := http.DefaultClient.Do(req); err == nil {
+					resp.Body.Close()
+				}
+			}()
+			waitActive(1)
+			cancel()
+			<-done
+			waitActive(0)
+			follow()
+		})
 	}
 }

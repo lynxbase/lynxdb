@@ -38,6 +38,7 @@ func someOf(n int, args []*exec.Expr) *exec.Expr {
 }
 
 func TestAtLeastAgreesWithItsAlternatives(t *testing.T) {
+	t.Parallel()
 	if raceDetector {
 		t.Skip("it checks answers, and takes minutes under the race detector")
 	}
@@ -94,6 +95,7 @@ func TestAtLeastAgreesWithItsAlternatives(t *testing.T) {
 // A count of alternatives passes a row as a filter of rows does, one row
 // at a time.
 func TestAtLeastTestsRows(t *testing.T) {
+	t.Parallel()
 	word := func(s string) *exec.Expr {
 		return exec.Match(exec.Col("msg", exec.KindAny), tokenfilter.Word(s).IgnoreCase())
 	}

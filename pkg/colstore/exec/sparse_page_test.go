@@ -9,6 +9,7 @@ import (
 // A small page can examine only the newest rows of a block. Reusing a
 // filter for a larger page must still find its older matches.
 func TestNewestPageReusesOnlyCompleteSelections(t *testing.T) {
+	t.Parallel()
 	const rows = 8192
 	docs := make([][]byte, rows)
 	for i := range docs {

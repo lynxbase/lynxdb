@@ -99,6 +99,7 @@ func BenchmarkTimeCounts(b *testing.B) {
 }
 
 func TestBlocksCountTheirRowsByBucketOfTime(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(1))
 	const minute, hour, day = int64(60e9), int64(3600e9), int64(86400e9)
 	spans := []struct {

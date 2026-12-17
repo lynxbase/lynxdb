@@ -83,12 +83,18 @@ const (
 	// LYNXDB_QUERY_SYNC_TIMEOUT is the max wait for synchronous query completion.
 	// YAML key: query.sync_timeout. Default: 30s.
 	LYNXDB_QUERY_SYNC_TIMEOUT = "LYNXDB_QUERY_SYNC_TIMEOUT"
+	// LYNXDB_QUERY_TIMEOUT limits query execution time (0 = unlimited).
+	// YAML key: query.timeout. Default: 5m.
+	LYNXDB_QUERY_TIMEOUT = "LYNXDB_QUERY_TIMEOUT"
 	// LYNXDB_RETENTION is the global data retention period; events older than this are deleted.
 	// YAML key: retention. Default: 7d.
 	LYNXDB_RETENTION = "LYNXDB_RETENTION"
 	// LYNXDB_STORAGE_FLUSH_INTERVAL is the longest wait before ingested events are written (0 = store default).
 	// YAML key: storage.flush_interval. Default: 0s.
 	LYNXDB_STORAGE_FLUSH_INTERVAL = "LYNXDB_STORAGE_FLUSH_INTERVAL"
+	// LYNXDB_STORAGE_MIN_FREE_SPACE is the free space below which health degrades.
+	// YAML key: storage.min_free_space. Default: 0.
+	LYNXDB_STORAGE_MIN_FREE_SPACE = "LYNXDB_STORAGE_MIN_FREE_SPACE"
 	// LYNXDB_STORAGE_PARTITION is the span of time whose events are kept apart.
 	// YAML key: storage.partition. Default: 24h.
 	LYNXDB_STORAGE_PARTITION = "LYNXDB_STORAGE_PARTITION"

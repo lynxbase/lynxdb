@@ -10,6 +10,7 @@ import (
 )
 
 func TestPartitionRequestsOnRunningServer(t *testing.T) {
+	t.Parallel()
 	cfg := storageConfig(nil, 90*time.Minute)
 	cfg.DataDir = t.TempDir()
 	srv, stop := startTestServerWithConfig(t, cfg)

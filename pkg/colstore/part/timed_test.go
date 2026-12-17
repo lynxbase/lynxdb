@@ -77,6 +77,7 @@ func keyDocs(shape func(r *rand.Rand, i int, us int64) string, rows int, r *rand
 }
 
 func TestTimedKeysRoundTripInTheirShapes(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(5))
 	for name, shape := range keyShapes {
 		docs := keyDocs(shape, 9000, r)
@@ -166,6 +167,7 @@ func canonical(t *testing.T, doc string) string {
 
 // The token filters, which hold the strings' tokens, find the timed values.
 func TestTimedKeysPassTheirTokenFilters(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(6))
 	docs := keyDocs(keyShapes["sortable base32 of microseconds and a clock"], 5000, r)
 	p, err := Open(encodeNDJSON(t, []byte(strings.Join(docs, "\n")+"\n"), 4096, Options{}, "us"))
@@ -177,6 +179,7 @@ func TestTimedKeysPassTheirTokenFilters(t *testing.T) {
 
 // Values with no time in them stay as they were.
 func TestUntimedKeysKeepTheirEncoding(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(7))
 	random := func(r *rand.Rand, i int, us int64) string {
 		return timedKey("abcdefghijklmnopqrstuvwxyz234567", 5, 12, r.Uint64())
@@ -199,6 +202,7 @@ func TestUntimedKeysKeepTheirEncoding(t *testing.T) {
 // which late deliveries leave far from the row times, and the times of
 // creation follow the record keys.
 func TestTimedColumnsFollowEachOther(t *testing.T) {
+	t.Parallel()
 	data := benchdata.New(2, 3000).Append(nil, 30000)
 	key := []string{"kind", "commit.operation", "commit.collection", "did"}
 	batch := shred.NewBatch(shred.Options{TimeField: "time_us"})

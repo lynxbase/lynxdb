@@ -4,9 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 	"unsafe"
 
+	"github.com/lynxbase/lynxdb/internal/querysort"
 	"github.com/lynxbase/lynxdb/pkg/colstore/exec"
 	"github.com/lynxbase/lynxdb/pkg/event"
 	"github.com/lynxbase/lynxdb/pkg/mem"
@@ -95,6 +95,9 @@ func (s *SortIterator) Init(ctx context.Context) error {
 }
 
 func (s *SortIterator) Next(ctx context.Context) (*Batch, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, mem.BudgetFrom(ctx).Check(err)
+	}
 	if !s.sorted {
 		if err := s.materialize(ctx); err != nil {
 			return nil, err
@@ -240,28 +243,5 @@ func (s *SortIterator) sortColumnar(ctx context.Context) error {
 		}
 	}
 
-	var canceled bool
-	var comparisons int64
-	slices.SortStableFunc(s.sortedIndices, func(a, b int) int {
-		if canceled {
-			return 0
-		}
-		comparisons++
-		if comparisons&0x3FF == 0 {
-			select {
-			case <-ctx.Done():
-				canceled = true
-
-				return 0
-			default:
-			}
-		}
-
-		return keys.compare(a, b)
-	})
-	if canceled {
-		return ctx.Err()
-	}
-
-	return nil
+	return querysort.Indices(ctx, s.sortedIndices, keys.compare)
 }

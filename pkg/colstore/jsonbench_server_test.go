@@ -246,6 +246,7 @@ func newBenchServer(t testing.TB, store *Store) *benchServer {
 // as workers= says, one per CPU without it.
 // The store is configured by the settings of TestJSONBenchIngest.
 func TestJSONBenchServer(t *testing.T) {
+	t.Parallel()
 	addr, dir := os.Getenv("LYNXDB_BENCH_LISTEN"), os.Getenv("LYNXDB_BENCH_DIR")
 	if addr == "" || dir == "" {
 		t.Skip("set LYNXDB_BENCH_LISTEN and LYNXDB_BENCH_DIR")
@@ -272,6 +273,7 @@ func TestJSONBenchServer(t *testing.T) {
 // TestBenchServerTakesInsertsAndAnswersQueries drives the handler the way a
 // load generator does.
 func TestBenchServerTakesInsertsAndAnswersQueries(t *testing.T) {
+	t.Parallel()
 	store, err := OpenStore(t.TempDir(), StoreOptions{SortKey: []string{"svc"}, FlushBytes: 2 << 20, FlushInterval: -1})
 	if err != nil {
 		t.Fatal(err)

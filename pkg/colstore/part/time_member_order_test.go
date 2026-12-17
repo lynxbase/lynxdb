@@ -13,6 +13,7 @@ import (
 // member lies among many others, reads back the row times at that path, not
 // the member that references them.
 func TestRowTimesComeBeforeTheTimeMemberTheyWereTakenFrom(t *testing.T) {
+	t.Parallel()
 	for members := 10; members <= 40; members++ {
 		for at := 0; at < members; at++ {
 			batch := shred.NewBatch(shred.Options{TimeFields: []string{"_time", "ts"}})

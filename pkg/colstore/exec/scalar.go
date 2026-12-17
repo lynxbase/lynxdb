@@ -1598,6 +1598,11 @@ func (w *worker) overPairEntries(e *sexpr, args []operand, k0, k1, n int, idx []
 
 	if d0.Valid == nil && d1.Valid == nil {
 		for j := 0; j < n; j++ {
+			if j&1023 == 0 {
+				if err := w.x.check(); err != nil {
+					return operand{}, err
+				}
+			}
 			r0, r1 := j, j
 			if !dense0 && idx != nil {
 				r0 = int(idx[j])
@@ -1623,6 +1628,11 @@ func (w *worker) overPairEntries(e *sexpr, args []operand, k0, k1, n int, idx []
 		outValid = s.bools
 		validCount := 0
 		for j := 0; j < n; j++ {
+			if j&1023 == 0 {
+				if err := w.x.check(); err != nil {
+					return operand{}, err
+				}
+			}
 			r0, r1 := j, j
 			if !dense0 && idx != nil {
 				r0 = int(idx[j])
@@ -1667,6 +1677,11 @@ func (w *worker) overPairEntries(e *sexpr, args []operand, k0, k1, n int, idx []
 	s.ent.begin(numPairs)
 	buf := s.buf
 	for p := 0; p < numPairs; p++ {
+		if p&1023 == 0 {
+			if err := w.x.check(); err != nil {
+				return operand{}, err
+			}
+		}
 		vals[k0] = Value{Kind: vec.KindString, Bytes: d0.DictValue(int(pair0[p]))}
 		vals[k1] = Value{Kind: vec.KindString, Bytes: d1.DictValue(int(pair1[p]))}
 		var v Value
@@ -1736,6 +1751,11 @@ func (w *worker) overPairEntries(e *sexpr, args []operand, k0, k1, n int, idx []
 	b := &s.row
 	b.begin(n)
 	for j := 0; j < n; j++ {
+		if j&1023 == 0 {
+			if err := w.x.check(); err != nil {
+				return operand{}, err
+			}
+		}
 		if outValid != nil && !outValid.Get(j) {
 			continue
 		}
@@ -1781,6 +1801,11 @@ func (w *worker) byRow(e *sexpr, args []operand, n int, idx []uint32, b *builder
 	buf := s.buf
 	if !isStrict {
 		for j := 0; j < n; j++ {
+			if j&1023 == 0 {
+				if err := w.x.check(); err != nil {
+					return operand{}, err
+				}
+			}
 			r := j
 			if idx != nil {
 				r = int(idx[j])
@@ -1803,6 +1828,11 @@ func (w *worker) byRow(e *sexpr, args []operand, n int, idx []uint32, b *builder
 	if idx == nil && sparse != nil {
 		words := vec.BitmapWords(n)
 		for wi := 0; wi < words; wi++ {
+			if wi&15 == 0 {
+				if err := w.x.check(); err != nil {
+					return operand{}, err
+				}
+			}
 			word := sparse[wi]
 			if word == 0 {
 				continue
@@ -1835,6 +1865,11 @@ func (w *worker) byRow(e *sexpr, args []operand, n int, idx []uint32, b *builder
 		return b.finish()
 	}
 	for j := 0; j < n; j++ {
+		if j&1023 == 0 {
+			if err := w.x.check(); err != nil {
+				return operand{}, err
+			}
+		}
 		r := j
 		if idx != nil {
 			r = int(idx[j])

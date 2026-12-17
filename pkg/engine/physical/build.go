@@ -102,7 +102,16 @@ func (b *builder) node(n ir.Node) (pipeline.Iterator, error) {
 		return b.timeFilter(it, x.Time)
 	case *ir.Values:
 		return b.values(x)
+	case *ir.Hide:
+		child, err := b.input(x)
+		if err != nil || len(x.Fields) == 0 {
+			return child, err
+		}
+		return &pipeline.HideIterator{Iterator: child, Fields: x.Fields}, nil
 	case *ir.SourceSchema:
+		if x.Input != nil {
+			return nil, unsupported("describe with a restricted input")
+		}
 		if b.opts.Describe == nil {
 			return nil, unsupported("describe in this execution mode")
 		}
@@ -204,7 +213,7 @@ func (b *builder) node(n ir.Node) (pipeline.Iterator, error) {
 		if err != nil {
 			return nil, err
 		}
-		return newMapIterator(child, b.batchSize(), unnestRow(x)), nil
+		return &unnestIterator{child: child, batch: b.batchSize(), spec: x}, nil
 	case *ir.FlattenObject:
 		child, err := b.input(x)
 		if err != nil {

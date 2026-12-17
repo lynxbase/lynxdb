@@ -89,7 +89,7 @@ type Dir struct {
 	retiredMu sync.Mutex
 	retired   map[string]struct{}
 	// failed, once set, is what every further change returns.
-	failed error
+	failed atomic.Pointer[error] // read by health probes without waiting for a manifest sync
 	closed bool
 }
 
@@ -742,8 +742,8 @@ func (d *Dir) commit(add []*PartFile, remove []*Handle, publish func(add, remove
 
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if d.failed != nil {
-		return handles, d.failed
+	if failed := d.failed.Load(); failed != nil {
+		return handles, *failed
 	}
 	gone := make([]string, 0, len(remove))
 	for i, h := range remove {
@@ -755,7 +755,7 @@ func (d *Dir) commit(add []*PartFile, remove []*Handle, publish func(add, remove
 	}
 	recorded = true
 	if err := d.appendLog(appendRecord(nil, names, metas, gone)); err != nil {
-		recorded = d.failed != nil
+		recorded = d.failed.Load() != nil
 
 		return handles, err
 	}
@@ -770,9 +770,10 @@ func (d *Dir) commit(add []*PartFile, remove []*Handle, publish func(add, remove
 	d.retiredMu.Unlock()
 	if err := publish(handles, remove); err != nil {
 		// The record stands, so the table must follow it or stop.
-		d.failed = fmt.Errorf("%w: %w", ErrFailed, err)
+		failure := fmt.Errorf("%w: %w", ErrFailed, err)
+		d.failed.Store(&failure)
 
-		return nil, d.failed
+		return nil, failure
 	}
 	d.trim()
 	written := &d.flushed
@@ -814,7 +815,8 @@ func (d *Dir) appendLog(record []byte) error {
 		undo = syncFile(d.log)
 	}
 	if undo != nil {
-		d.failed = fmt.Errorf("%w: %w", ErrFailed, err)
+		failure := fmt.Errorf("%w: %w", ErrFailed, err)
+		d.failed.Store(&failure)
 	}
 
 	return err
@@ -903,9 +905,7 @@ func (d *Dir) Close() error {
 		return nil
 	}
 	d.closed = true
-	if d.failed == nil {
-		d.failed = ErrClosed
-	}
+	d.failed.CompareAndSwap(nil, &ErrClosed)
 	d.table.Close()
 	d.retiredMu.Lock()
 	for name := range d.retired {

@@ -8,6 +8,7 @@ import (
 )
 
 func TestFindPackedAgreesWithUnpacking(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(17))
 	alphabets := []string{"0123456789abcdef", "abcdefghijklmnopqrstuvwxyz234567", "01", "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"}
 	var scratch packScratch

@@ -48,6 +48,7 @@ func packedDictPageColumn(t testing.TB, sparse bool) (*Block, *ColumnRef) {
 }
 
 func TestPickedBlockDictionary(t *testing.T) {
+	t.Parallel()
 	for _, sparse := range []bool{false, true} {
 		b, ref := packedDictPageColumn(t, sparse)
 		var all, picked vec.Column

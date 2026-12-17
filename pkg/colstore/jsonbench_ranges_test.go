@@ -721,6 +721,7 @@ func recordRanges(snap *Snapshot, plan *KeyPlan, scan *RangeScan, ws []*rangeWor
 }
 
 func TestUsersOfOneStreamAreCountedFromTheIndex(t *testing.T) {
+	t.Parallel()
 	// Every did has several rows, so most block borders fall inside the rows
 	// of one did.
 	var data bytes.Buffer
@@ -771,6 +772,7 @@ func TestUsersOfOneStreamAreCountedFromTheIndex(t *testing.T) {
 }
 
 func TestOrderedQueriesMatchHashed(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewSource(7))
 	collections := []string{"app.bsky.feed.post", "app.bsky.feed.like", "app.bsky.graph.follow", "app.bsky.feed.repost"}
 	var data bytes.Buffer

@@ -69,7 +69,7 @@ const (
 
 // minRangeGroups is the least number of groups that a range holds before
 // it hands them on.
-var minRangeGroups = 1 << 12
+const minRangeGroups = 1 << 12
 
 // The tables of the ranges and the room of what waits for them are kept
 // between queries.
@@ -361,6 +361,9 @@ func (c *codedWorker) each(n int, has func(r int) bool, lock func(r int) *sync.M
 	first := (a.order - 1) * n / len(x.workers)
 	busy := a.s.busy[:0]
 	for i := 0; i < n; i++ {
+		if x.check() != nil {
+			return
+		}
 		r := (first + i) % n
 		if !has(r) {
 			continue
@@ -372,6 +375,9 @@ func (c *codedWorker) each(n int, has func(r int) bool, lock func(r int) *sync.M
 		}
 	}
 	for _, r := range busy {
+		if x.check() != nil {
+			return
+		}
 		mu := lock(int(r))
 		mu.Lock()
 		locked(mu, take, int(r))
@@ -388,7 +394,7 @@ func (c *codedWorker) groupsFor(d *part.Dictionary, key int) *codedGroups {
 		a := c.a
 		cp.mu.Lock()
 		if cp.groups == nil {
-			cp.groups = newCodedGroups(d, a.plan, key, len(a.w.x.workers), a.w.x.budget, a.w.x.op)
+			cp.groups = newCodedGroups(d, a.plan, key, a.w.x)
 		}
 		c.groups = cp.groups
 		cp.mu.Unlock()
@@ -419,7 +425,8 @@ func (c *codedWorker) groupsFor(d *part.Dictionary, key int) *codedGroups {
 	return c.groups
 }
 
-func newCodedGroups(d *part.Dictionary, plan *aggPlan, key, workers int, budget *mem.Budget, op string) *codedGroups {
+func newCodedGroups(d *part.Dictionary, plan *aggPlan, key int, x *execution) *codedGroups {
+	workers := len(x.workers)
 	// The codes and the one that stands for no value take width bits.
 	width := bits.Len32(uint32(d.Len()))
 	ranges := min(max(width-rangeBits, bits.Len(uint(4*workers-1))), maxRangeBits, width)
@@ -428,10 +435,10 @@ func newCodedGroups(d *part.Dictionary, plan *aggPlan, key, workers int, budget 
 		shift: uint(width - ranges), spread: uint(maxRangeBits - ranges), ranges: make([]codeRange, 1<<ranges),
 	}
 	for i := range cg.ranges {
-		cg.ranges[i].acct = mem.NewAccount(budget, op)
+		cg.ranges[i].acct = mem.NewAccount(x.budget, x.op)
 	}
-	cg.limit = max(minRangeGroups, stageBudget/4/len(cg.ranges)/(16+8*len(plan.words)))
-	share := stageBudget / workers / logShare
+	cg.limit = max(x.limits.RangeGroups, x.limits.StageBudget/4/len(cg.ranges)/(16+8*len(plan.words)))
+	share := x.limits.StageBudget / workers / logShare
 	if cg.single && plan.rowsOnly {
 		// A row to count waits as its code, in the room of its range.
 		used := d.Len()>>cg.shift + 1
@@ -582,7 +589,7 @@ func (c *codedWorker) drain() {
 	}
 	c.logged = 0
 	a.drain(log, func(p int) *sync.Mutex { return &cg.ranges[p>>cg.spread].mu }, func(p int) {
-		if a.w.x.budget.Err() != nil {
+		if a.w.x.check() != nil {
 			return
 		}
 		r := p >> cg.spread
@@ -591,7 +598,11 @@ func (c *codedWorker) drain() {
 			// As many groups as the range has codes: most codes have one.
 			cg.fill(&cr.codeTable, uint32(r)<<cg.shift)
 		}
-		log.Drain(p, func(chunk []byte) { cg.merge(&cr.codeTable, r, chunk) })
+		log.Drain(p, func(chunk []byte) {
+			if a.w.x.check() == nil {
+				cg.merge(&cr.codeTable, r, chunk)
+			}
+		})
 		_ = cr.acct.Set(cr.bytes())
 		cg.handOn(a.w.x, r)
 	})
@@ -637,7 +648,7 @@ func (c *codedWorker) tally(cg *codedGroups, codes []uint32) {
 func (c *codedWorker) counts(cg *codedGroups) {
 	x := c.a.w.x
 	c.each(len(cg.ranges), func(r int) bool { return len(c.tallies[r]) != 0 }, func(r int) *sync.Mutex { return &cg.ranges[r].mu }, func(r int) {
-		if x.budget.Err() != nil {
+		if x.check() != nil {
 			c.tallies[r] = c.tallies[r][:0]
 
 			return
@@ -843,7 +854,7 @@ func (a *aggWorker) codedValues(i int, ref *part.ColumnRef, d *part.Dictionary, 
 	arg := &a.plan.args[i]
 	c.enter()
 	for _, dc := range arg.distinct {
-		c.bitsFor(dc, d).admit(n)
+		c.bitsFor(dc, d).admit(n, a.w.x.limits.StageBudget)
 	}
 	codes, valid, err := a.w.rowCodes(arg.expr.path, ref, d)
 	if err != nil {
@@ -880,7 +891,7 @@ func (c *codedWorker) bitsFor(d int, dict *part.Dictionary) *codedBits {
 	}
 	cb := cp.bits[d]
 	if cb == nil {
-		cb = newCodedBits(dict, d, len(c.a.w.x.workers), c.a.w.x.budget, c.a.w.x.op)
+		cb = newCodedBits(dict, d, c.a.w.x)
 		cp.bits[d] = cb
 	}
 	cp.mu.Unlock()
@@ -901,13 +912,14 @@ func (c *codedWorker) bitsFor(d int, dict *part.Dictionary) *codedBits {
 	return cb
 }
 
-func newCodedBits(dict *part.Dictionary, d, workers int, budget *mem.Budget, op string) *codedBits {
+func newCodedBits(dict *part.Dictionary, d int, x *execution) *codedBits {
+	workers := len(x.workers)
 	// A range has the bits of a word of codes at least.
 	width := bits.Len32(uint32(dict.Len()))
 	ranges := min(max(width-bitRangeBits, bits.Len(uint(4*workers-1))), maxRangeBits, max(width-6, 0))
 	cb := &codedBits{dict: dict, d: d, shift: uint(width - ranges), ranges: make([]bitRange, 1<<ranges)}
 	for i := range cb.ranges {
-		cb.ranges[i].acct = mem.NewAccount(budget, op)
+		cb.ranges[i].acct = mem.NewAccount(x.budget, x.op)
 	}
 	used := dict.Len()>>cb.shift + 1
 	// A few groups in every range hold their bits without an allocation
@@ -916,7 +928,7 @@ func newCodedBits(dict *part.Dictionary, d, workers int, budget *mem.Budget, op 
 	for r := 0; r < used; r++ {
 		cb.ranges[r].maps = room[r*bitGroups : r*bitGroups : (r+1)*bitGroups]
 	}
-	cb.room = max(min(stageBudget/workers/logShare/8/used, markRows, roomFor(dict, workers, used)), tallyRows)
+	cb.room = max(min(x.limits.StageBudget/workers/logShare/8/used, markRows, roomFor(dict, workers, used)), tallyRows)
 
 	return cb
 }
@@ -927,7 +939,7 @@ func (cb *codedBits) words() int { return (1<<cb.shift + 63) >> 6 }
 // admit notes that workers bring n more rows to the part for the count, and
 // lets as many groups have bits as the rows so far warrant: the bits of a
 // group take a bit for every code of the part.
-func (cb *codedBits) admit(n int) {
+func (cb *codedBits) admit(n, stageBudget int) {
 	group := int64(cb.dict.Len()/8 + 8)
 	allowed := min((bitsFloor+bitsPerRow*cb.rows.Add(int64(n)))/group, int64(stageBudget/8)/group, maxBitGroups)
 	for {
@@ -981,6 +993,9 @@ func (c *codedWorker) mark(d int, t *target, codes, gid, rows []uint32, count in
 func (c *codedWorker) set(d int) {
 	cb, marks := c.bits[d], c.marks[d]
 	c.each(len(cb.ranges), func(r int) bool { return len(marks[r]) != 0 }, func(r int) *sync.Mutex { return &cb.ranges[r].mu }, func(r int) {
+		if c.a.w.x.check() != nil {
+			return
+		}
 		cb.set(r, marks[r])
 		marks[r] = marks[r][:0]
 	})
@@ -1103,7 +1118,7 @@ func (x *execution) pop() (handover, bool) {
 func (c *codedWorker) help() error {
 	x := c.a.w.x
 	for {
-		if err := x.budget.Err(); err != nil {
+		if err := x.check(); err != nil {
 			return err
 		}
 		u, ok := x.pop()
@@ -1113,7 +1128,7 @@ func (c *codedWorker) help() error {
 		if err := c.resolve(&u); err != nil {
 			return err
 		}
-		if x.waiting.Load() <= int64(stageBudget/4) {
+		if x.waiting.Load() <= int64(x.limits.StageBudget/4) {
 			return nil
 		}
 	}
@@ -1148,6 +1163,11 @@ func (c *codedWorker) resolveGroups(cg *codedGroups, t *codeTable, r int) error 
 	if t.dense {
 		base, rows := uint32(r)<<cg.shift, a.plan.rows
 		for i := 0; i < len(t.words); i += stride {
+			if i&1023 == 0 {
+				if err := a.w.x.check(); err != nil {
+					return err
+				}
+			}
 			if t.words[i+rows] == 0 {
 				continue
 			}
@@ -1159,6 +1179,11 @@ func (c *codedWorker) resolveGroups(cg *codedGroups, t *codeTable, r int) error 
 		return nil
 	}
 	for g, key := range t.keys {
+		if g&1023 == 0 {
+			if err := a.w.x.check(); err != nil {
+				return err
+			}
+		}
 		var state []int64
 		if stride > 0 {
 			state = t.words[g*stride : (g+1)*stride]
@@ -1249,14 +1274,14 @@ func (c *codedWorker) resolveBits(cb *codedBits, maps [][]uint64, r int) error {
 		}
 		if i&63 == 63 {
 			a.settle(cb.d)
-			if err := a.w.x.budget.Err(); err != nil {
+			if err := a.w.x.check(); err != nil {
 				return err
 			}
 		}
 	}
 	a.settle(cb.d)
 
-	return a.w.x.budget.Err()
+	return a.w.x.check()
 }
 
 // finishCoded turns into strings what the parts still hold by code when the
@@ -1268,7 +1293,7 @@ func (x *execution) finishCoded(ws []*worker) error {
 	if err := forEachChecked(x.ctx, x.budget, len(ws), len(ws), func(_, i int) error {
 		ws[i].agg.coded.leave()
 
-		return x.budget.Err()
+		return x.check()
 	}); err != nil {
 		return err
 	}

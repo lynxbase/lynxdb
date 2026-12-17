@@ -10,6 +10,7 @@ import (
 )
 
 func TestExplainColumnReadsBlocksOfEveryLayout(t *testing.T) {
+	t.Parallel()
 	// Five blocks, s in them the same in every row, absent, few values in
 	// half the rows, distinct values in half the rows and few values in
 	// every row; the generator's timed columns are sparse where its commits
