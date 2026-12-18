@@ -271,7 +271,7 @@ func (db *DB) Create(index string, want Settings) (Settings, bool, error) {
 	}
 	defer db.mu.Unlock()
 	if db.stores[index] != nil {
-		has := db.settings[index]
+		has := db.settings[index].clone()
 		if c := want.conflict(has); c != "" {
 			return has, false, fmt.Errorf("%w: index %s has %s", ErrSettingsConflict, index, c)
 		}
@@ -284,7 +284,7 @@ func (db *DB) Create(index string, want Settings) (Settings, bool, error) {
 	}
 	db.stores[index], db.settings[index] = s, settings
 
-	return settings, true, nil
+	return settings.clone(), true, nil
 }
 
 // store returns the store of an index, or nil if it does not exist.
@@ -625,7 +625,7 @@ func (db *DB) Index(name string) (IndexStats, bool) {
 	snap, buffered := s.StatsSnapshot()
 	db.mu.RUnlock()
 	defer snap.Release()
-	st := IndexStats{Name: name, Rows: buffered.Rows, BufferedBytes: buffered.Bytes, Settings: settings,
+	st := IndexStats{Name: name, Rows: buffered.Rows, BufferedBytes: buffered.Bytes, Settings: settings.clone(),
 		Retention: settings.EffectiveRetention(db.cfg.Retention)}
 	st.Merges, st.RunsToMerge = s.MergeState()
 	st.Writes = s.Writes()

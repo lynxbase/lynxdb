@@ -35,6 +35,25 @@ type Settings struct {
 	WordIndex      *bool
 }
 
+// clone keeps caller changes out of both the running policy and the
+// settings file rewritten by SetRetention.
+func (s Settings) clone() Settings {
+	s.SortKey = slices.Clone(s.SortKey)
+	s.TimeFields = slices.Clone(s.TimeFields)
+	s.Retention = copySetting(s.Retention)
+	s.RetentionSize = copySetting(s.RetentionSize)
+	s.PartDictionary = copySetting(s.PartDictionary)
+	s.WordIndex = copySetting(s.WordIndex)
+	return s
+}
+
+func copySetting[T any](v *T) *T {
+	if v == nil {
+		return nil
+	}
+	return new(*v)
+}
+
 // ErrSettings reports settings that an index cannot take.
 var ErrSettings = errors.New("columnar: invalid index settings")
 

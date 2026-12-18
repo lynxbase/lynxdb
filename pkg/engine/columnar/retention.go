@@ -33,12 +33,7 @@ func (db *DB) SetRetention(index string, retention *time.Duration) (bool, error)
 	db.creating[index] = make(chan struct{})
 	db.mu.Unlock()
 	defer db.finishCreate(index, nil, Settings{})
-	if retention == nil {
-		settings.Retention = nil
-	} else {
-		span := *retention
-		settings.Retention = &span
-	}
+	settings.Retention = copySetting(retention)
 	root, err := os.OpenRoot(db.cfg.Dir)
 	if err != nil {
 		return true, err
