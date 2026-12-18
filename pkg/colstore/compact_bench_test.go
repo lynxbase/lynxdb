@@ -6,7 +6,9 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -14,6 +16,7 @@ import (
 	"github.com/cespare/xxhash/v2"
 
 	"github.com/lynxbase/lynxdb/internal/benchdata"
+	"github.com/lynxbase/lynxdb/internal/benchdata/sparse"
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
@@ -87,6 +90,94 @@ func BenchmarkCompact(b *testing.B) {
 	b.ReportMetric(cpu.Seconds()/wall.Seconds(), "cores")
 	b.ReportMetric(float64(written)/n/1e6, "MB-written/op")
 	b.ReportMetric(float64(size)/1e6, "MB-runs")
+	b.ReportMetric(float64(peak)/1e6, "MB-heap-peak")
+}
+
+// BenchmarkCompactSparse measures only Compact, with the same two runs as
+// BenchmarkMergeRangeSparse. The peak is the increase in live and unswept
+// heap objects sampled every millisecond from a baseline after two GCs.
+func BenchmarkCompactSparse(b *testing.B) {
+	for _, fields := range []int{8, 128, 256} {
+		b.Run("fields="+strconv.Itoa(fields), func(b *testing.B) {
+			benchmarkCompactSparse(b, fields)
+		})
+	}
+}
+
+func benchmarkCompactSparse(b *testing.B, fields int) {
+	b.Helper()
+	opts := StoreOptions{MergeBlocks: 2, MergeFanIn: -1, BlockRows: sparse.Rows}
+	template := b.TempDir()
+	d, err := OpenDir(template)
+	if err != nil {
+		b.Fatal(err)
+	}
+	files := make([]*PartFile, 2)
+	for run := range files {
+		files[run], err = d.Create()
+		if err != nil {
+			b.Fatal(err)
+		}
+		w := part.NewWriter(files[run], part.Options{Ordered: true})
+		if err := w.WriteBatch(sparse.Run(run, fields)); err != nil {
+			b.Fatal(err)
+		}
+		if err := w.Close(); err != nil {
+			b.Fatal(err)
+		}
+	}
+	if _, err := d.Commit(files, nil); err != nil {
+		b.Fatal(err)
+	}
+	if err := d.Close(); err != nil {
+		b.Fatal(err)
+	}
+	want := storeSum(b, template, opts)
+	var peak uint64
+	var cpu time.Duration
+	var written int64
+	work := filepath.Join(b.TempDir(), "store")
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		b.StopTimer()
+		linkStore(b, template, work)
+		s, err := OpenStore(work, opts)
+		if err != nil {
+			b.Fatal(err)
+		}
+		runtime.GC()
+		runtime.GC()
+		var floor runtime.MemStats
+		runtime.ReadMemStats(&floor)
+		watch := heapWatch()
+		b.StartTimer()
+		before := cpuTime()
+		if err := s.Compact(); err != nil {
+			b.Fatal(err)
+		}
+		cpu += cpuTime() - before
+		b.StopTimer()
+		high := watch()
+		peak = max(peak, high-min(high, floor.HeapAlloc))
+		_, merged := s.Written()
+		written += merged
+		if got := s.Writes(); len(got) != 1 || got[0].Rows != 2*sparse.Rows || got[0].Blocks != 2 || got[0].Copied != 0 {
+			b.Fatalf("unexpected compaction writes: %+v", got)
+		}
+		if i == 0 {
+			checkMerged(b, s, want)
+		}
+		if err := s.Close(); err != nil {
+			b.Fatal(err)
+		}
+		if err := os.RemoveAll(work); err != nil {
+			b.Fatal(err)
+		}
+	}
+	n := float64(b.N)
+	b.ReportMetric(2*sparse.Rows*n/b.Elapsed().Seconds(), "rows/s")
+	b.ReportMetric(cpu.Seconds()/n, "cpu-s/op")
+	b.ReportMetric(float64(written)/n/1e6, "MB-written/op")
 	b.ReportMetric(float64(peak)/1e6, "MB-heap-peak")
 }
 

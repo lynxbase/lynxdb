@@ -194,11 +194,8 @@ type merger struct {
 	copiedBlock int
 	keyBuf      []byte
 	times       []int64
-	// counts and unsorted serve the sort of a cursor's events.
-	counts   []uint32
-	unsorted []uint64
-	last     Block
-	lastCols []vec.Column
+	last        Block
+	lastCols    []vec.Column
 	// space decodes the cursors' blocks, which decode one at a time.
 	space anchorSpace
 	// shares holds, by path, what the blocks of the range hold as strings,
@@ -226,7 +223,7 @@ var mergerPool = mem.Pool[merger]{Reset: func(m *merger) bool {
 	*m = merger{
 		cursors: m.cursors[:0], tree: m.tree[:0], winners: m.winners[:0],
 		keyBuf: m.keyBuf[:0], times: m.times[:0], lastCols: m.lastCols,
-		counts: m.counts[:0], unsorted: m.unsorted[:0], space: m.space,
+		space:  m.space,
 		shares: m.shares[:0], shareIdx: m.shareIdx, shareCol: m.shareCol, shareCodes: m.shareCodes,
 		shareSeen: m.shareSeen[:0],
 	}
@@ -274,11 +271,16 @@ type mergeCursor struct {
 	constLen int
 	varKey   int
 
-	// dense lists the columns with a value in every row, and events the
-	// values of the others inside the range as row<<32 | column, by row.
-	dense     []densePlan
-	events    []uint64
-	nextEvent int
+	// dense lists the columns with a value in every row, sparse the
+	// physical column numbers of the others.
+	dense  []densePlan
+	sparse []int
+	// Row base+i holds the column numbers in events[offsets[i]:offsets[i+1]].
+	// Wide blocks use wideEvents instead. Offsets and row numbers stay native.
+	base       int
+	offsets    []int
+	events     []uint16
+	wideEvents []int
 	// outs holds the output column of each column of the block, slots the
 	// one of each path and kind of the part.
 	outs  []*shred.Column
@@ -339,7 +341,10 @@ var exhausted = &mergeCursor{done: true}
 const maxCursorBytes = 64 << 20
 
 var cursorPool = mem.Pool[mergeCursor]{Reset: func(c *mergeCursor) bool {
-	retained := 8 * cap(c.events)
+	// Only the common representation stays in the pool. Refill bounds
+	// it to maxWindowEvents even on a block with every column sparse.
+	c.wideEvents = nil
+	retained := 2*cap(c.events) + (bits.UintSize/8)*(cap(c.sparse)+cap(c.offsets))
 	for _, bufs := range c.bufs {
 		for _, col := range bufs {
 			col.release()
@@ -617,9 +622,8 @@ func (c *mergeCursor) decodeRows(m *merger) error {
 		c.dense[i] = densePlan{}
 	}
 	c.dense = c.dense[:0]
-	unsorted := m.unsorted[:0]
-	counts := grow(m.counts, c.blk.Rows+1)
-	clear(counts)
+	c.sparse = c.sparse[:0]
+	c.offsets = c.offsets[:0]
 	for j := range c.refs {
 		ref := &c.refs[j]
 		if ref.PathID == 0 {
@@ -668,49 +672,88 @@ func (c *mergeCursor) decodeRows(m *merger) error {
 
 			continue
 		}
-		unsorted = appendValid(unsorted, col.Valid, c.pos, c.end-c.pos, uint64(j))
+		c.sparse = append(c.sparse, j)
 		if !c.isKey[j] {
 			c.next[j] = uint32(col.Valid.Rank(c.pos))
 		}
 	}
-	// A counting sort by row keeps the values of one column in row order.
-	for _, e := range unsorted {
-		counts[e>>32]++
-	}
-	at := uint32(0)
-	for r := c.pos; r < c.end; r++ {
-		at, counts[r] = at+counts[r], at
-	}
-	c.events = grow(c.events, len(unsorted))
-	for _, e := range unsorted {
-		c.events[counts[e>>32]] = e
-		counts[e>>32]++
-	}
-	m.unsorted, m.counts = unsorted, counts
-	c.nextEvent = 0
 	c.state = cursorRows
 
 	return nil
 }
 
-// appendValid appends row<<32 | tag for the rows in [a, a+n) whose bit is
-// set.
-func appendValid(dst []uint64, valid vec.Bitmap, a, n int, tag uint64) []uint64 {
+// Bound the working set on both tall and wide blocks. At least one row
+// has to fit, even on a block wider than the event budget.
+const (
+	eventWindowRows = 2048
+	maxWindowEvents = 1 << 20
+)
+
+// refill counts values by row, then walks the same bits to place column
+// numbers in row order. This avoids buffering an unsorted copy. A column's
+// next value slot carries over from the previous window.
+func (c *mergeCursor) refill(a int) {
+	n := min(c.end-a, eventWindowRows, max(1, maxWindowEvents/len(c.sparse)))
+	c.base = a
+	c.offsets = grow(c.offsets, n+1)
+	clear(c.offsets)
+	at := c.offsets[1:]
 	end := a + n
-	for word := a >> 6; word<<6 < end; word++ {
-		w := valid[word]
-		if base := word << 6; base < a {
-			w &= ^uint64(0) << (uint(a) & 63)
+	for _, j := range c.sparse {
+		valid := c.cols[j].Valid
+		for word := a >> 6; word<<6 < end; word++ {
+			for w := windowWord(valid, word, a, end); w != 0; w &= w - 1 {
+				at[word<<6+bits.TrailingZeros64(w)-a]++
+			}
 		}
-		if limit := (word + 1) << 6; limit > end {
-			w &= ^uint64(0) >> (uint(limit-end) & 63)
-		}
-		for ; w != 0; w &= w - 1 {
-			dst = append(dst, uint64(word<<6+bits.TrailingZeros64(w))<<32|tag)
+	}
+	total := 0
+	for i, count := range at {
+		at[i], total = total, total+count
+	}
+	// The last sparse column has the highest physical ordinal. A block
+	// can have many physical columns even if it has few sparse columns.
+	if c.sparse[len(c.sparse)-1] < 1<<16 {
+		c.events = scatterEvents(c, c.events, at, a, end, total)
+		c.wideEvents = nil
+	} else {
+		c.wideEvents = scatterEvents(c, c.wideEvents, at, a, end, total)
+	}
+}
+
+// scatterEvents advances each row's starting offset to its exclusive end.
+func scatterEvents[T uint16 | int](c *mergeCursor, events []T, at []int, a, end, total int) []T {
+	// Leave room for small changes in density between successive windows.
+	if cap(events) < total {
+		size := min(maxWindowEvents, cap(events)+cap(events)/4)
+		events = make([]T, total, max(total, size))
+	} else {
+		events = events[:total]
+	}
+	for _, j := range c.sparse {
+		valid := c.cols[j].Valid
+		for word := a >> 6; word<<6 < end; word++ {
+			for w := windowWord(valid, word, a, end); w != 0; w &= w - 1 {
+				r := word<<6 + bits.TrailingZeros64(w) - a
+				events[at[r]] = T(j)
+				at[r]++
+			}
 		}
 	}
 
-	return dst
+	return events
+}
+
+func windowWord(valid vec.Bitmap, word, a, end int) uint64 {
+	w := valid[word]
+	if word<<6 < a {
+		w &= ^uint64(0) << (uint(a) & 63)
+	}
+	if limit := (word + 1) << 6; limit > end {
+		w &= ^uint64(0) >> (uint(limit-end) & 63)
+	}
+
+	return w
 }
 
 // raw returns the input size of the next n rows the cursor writes, the
@@ -760,27 +803,19 @@ func (c *mergeCursor) emit(m *merger, n int) error {
 			}
 		}
 	}
-	shift := o - a
-	for end := uint64(a+n) << 32; c.nextEvent < len(c.events) && c.events[c.nextEvent] < end; c.nextEvent++ {
-		e := c.events[c.nextEvent]
-		row, j := int(e>>32), int(uint32(e))
-		at := row
-		if !c.isKey[j] {
-			at = int(c.next[j])
-			c.next[j]++
+	if len(c.sparse) != 0 {
+		for row := a; row < a+n; {
+			if len(c.offsets) == 0 || row == c.base+len(c.offsets)-1 {
+				c.refill(row)
+			}
+			end := min(a+n, c.base+len(c.offsets)-1)
+			if c.wideEvents == nil {
+				emitEvents(c, c.events, row, end, o-a)
+			} else {
+				emitEvents(c, c.wideEvents, row, end, o-a)
+			}
+			row = end
 		}
-		if l := c.lazy[j]; l != nil {
-			l.put(c.outs[j], at, row+shift, 1)
-
-			continue
-		}
-		if sb := c.sbuf[j]; sb != nil {
-			sb.plan.put(sb.src, sb.codes[at:at+1], sb.locals[at:at+1])
-			c.outs[j].AppendNull(row + shift)
-
-			continue
-		}
-		copyValue(c.outs[j], &c.cols[j].Column, at, row+shift)
 	}
 	if c.times.Layout == vec.Flat {
 		out.AppendRows(c.times.Ints[a:a+n], c.raw(n))
@@ -793,6 +828,32 @@ func (c *mergeCursor) emit(m *merger, n int) error {
 	}
 
 	return nil
+}
+
+func emitEvents[T uint16 | int](c *mergeCursor, events []T, start, end, shift int) {
+	for row := start; row < end; row++ {
+		i := row - c.base
+		for _, id := range events[c.offsets[i]:c.offsets[i+1]] {
+			j := int(id)
+			at := row
+			if !c.isKey[j] {
+				at = int(c.next[j])
+				c.next[j]++
+			}
+			if l := c.lazy[j]; l != nil {
+				l.put(c.outs[j], at, row+shift, 1)
+
+				continue
+			}
+			if sb := c.sbuf[j]; sb != nil {
+				sb.plan.put(sb.src, sb.codes[at:at+1], sb.locals[at:at+1])
+				c.outs[j].AppendNull(row + shift)
+
+				continue
+			}
+			copyValue(c.outs[j], &c.cols[j].Column, at, row+shift)
+		}
+	}
 }
 
 func copyValue(oc *shred.Column, col *vec.Column, row, to int) {

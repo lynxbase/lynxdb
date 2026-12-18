@@ -1080,10 +1080,23 @@ func (w *worker) evalAnd(p *pred, depth int, have bool) (verdict, error) {
 		}
 	}
 	acc, next := &w.sels[depth], &w.sels[depth+1]
+	done, err := w.andWords(p, depth, have)
+	if err != nil {
+		return none, err
+	}
+	if done != 0 {
+		if w.empty(acc) {
+			return none, nil
+		}
+		have = true
+	}
 	// The words that the block lists go first: their lists cost no text, and
 	// the rows they leave, none at times, are all that the others search.
 	for _, first := range [2]bool{true, false} {
-		for _, a := range p.args {
+		for i, a := range p.args {
+			if done&(1<<i) != 0 {
+				continue
+			}
 			if err := w.x.check(); err != nil {
 				return none, err
 			}
