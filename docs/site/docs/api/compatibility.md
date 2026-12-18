@@ -179,7 +179,7 @@ The event reads back as:
 {"_time": "2025-11-17T09:00:00Z", "_raw": "user login succeeded", "host": "web-01", "source": "auth-service", "sourcetype": "json", "level": "info"}
 ```
 
-A line or object that is not valid JSON is skipped and counted once in `skipped_lines`; reading resumes on the next line. An object is read from its `{` to the matching `}`, so the objects inside it are not events of their own. An object that is still open when the body ends is skipped from its first line on, and the lines after it are read again. Events go to the `main` index.
+The response counts rejected lines and objects in `skipped_lines`. A top-level `null` between events counts as one skip and the following object is still read. For unrecognized text, reading resumes on the next line. If the body ends with an unfinished object, the receiver skips its opening line and looks for complete events on subsequent lines. A complete multiline event keeps its nested objects as fields. Events go to the `main` index.
 
 | HEC field | Event |
 |---|---|

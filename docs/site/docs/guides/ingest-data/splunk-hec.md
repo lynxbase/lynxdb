@@ -53,8 +53,10 @@ as HEC objects one after another: separated by nothing, spaces or newlines,
 and each one either on a single line or spread over several, as in Splunk's
 batched example. The objects inside an event are not events of their own.
 
-A line or object that is not valid JSON is skipped and counted once in
-`skipped_lines` in the response; reading goes on with the next line.
+Check `skipped_lines` in the response even when the request returns `200`.
+It counts rejected lines and objects. For example, sending
+`{"event":"a"}null{"event":"b"}` stores both events and reports one skip.
+See [Splunk HEC compatibility](../../api/compatibility.md#splunk-hec) for recovery after malformed input.
 `ingest.max_line_bytes` limits one object, however many lines it spans.
 
 ## Field mapping
