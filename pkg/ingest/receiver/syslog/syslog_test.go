@@ -13,6 +13,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/config"
 	"github.com/lynxbase/lynxdb/pkg/event"
 	"github.com/lynxbase/lynxdb/pkg/ingest/pipeline"
+	"github.com/prometheus/client_golang/prometheus"
 )
 
 type memSink struct {
@@ -108,6 +109,36 @@ func TestTCPReceiverLoopback(t *testing.T) {
 	waitForEvents(t, sink, 1)
 	if got := sink.first().Host; got != "host" {
 		t.Fatalf("host = %q", got)
+	}
+}
+
+func TestTCPBatchSkipsOversizedFrame(t *testing.T) {
+	cfg := config.DefaultConfig().Syslog
+	cfg.Index = "edge"
+	cfg.MaxMessageBytes = 5
+	cfg.BatchSize = 2
+	sink := &memSink{}
+	m := NewMetrics(prometheus.NewRegistry())
+	var batches, refused int
+	m.ObserveBatch = func(time.Duration) { batches++ }
+	m.RecordRefused = func(index string, count int) {
+		if index != cfg.Index {
+			t.Errorf("refused index = %q, want %q", index, cfg.Index)
+		}
+		refused += count
+	}
+	r, err := New(cfg, sink, pipeline.New(), nil, testLogger(), m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server, client := net.Pipe()
+	go func() {
+		defer client.Close()
+		fmt.Fprint(client, "3 one6 excess3 two")
+	}()
+	r.handleTCPConn(server)
+	if batches != 1 || refused != 1 || sink.len() != 2 {
+		t.Fatalf("batches = %d, refused = %d, submitted = %d", batches, refused, sink.len())
 	}
 }
 

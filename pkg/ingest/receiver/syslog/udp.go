@@ -55,7 +55,7 @@ func (r *Receiver) serveUDP(conn net.PacketConn) error {
 			return err
 		}
 		if n > cfg.MaxMessageBytes {
-			r.metrics.IncDropped("udp", "toolarge")
+			r.metrics.oversized("udp", cfg.Index)
 			continue
 		}
 

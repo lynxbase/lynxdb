@@ -123,10 +123,15 @@ func TestHandler_LogsJSON_MapsLikeProtobuf(t *testing.T) {
 func TestHandler_LogsJSON_RefusesIDsThatAreNotHex(t *testing.T) {
 	var submitted []*event.Event
 	r := newTestReceiver(t, &submitted)
+	var refused int
+	r.cfg.RecordRefused = func(n int) { refused += n }
 	body := strings.Replace(otlpJSON, `"eee19b7ec3c1b174"`, `"7uGbfsPBsXQ="`, 1)
 
 	rr := post(r, "/v1/logs", "application/json", []byte(body))
 
+	if refused != 1 {
+		t.Errorf("refused %d records, want 1", refused)
+	}
 	if rr.Code != http.StatusBadRequest || len(submitted) != 0 {
 		t.Fatalf("status = %d, submitted %d; want 400 and none", rr.Code, len(submitted))
 	}

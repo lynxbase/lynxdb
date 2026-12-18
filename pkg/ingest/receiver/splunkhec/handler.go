@@ -20,6 +20,8 @@ type Config struct {
 	AckStore           *AckStore
 	AckFlush           func(context.Context) error
 	RespondIngestError func(http.ResponseWriter, error)
+	// RecordRefused counts events discarded before submission.
+	RecordRefused func(count int)
 }
 
 type Handler struct {
@@ -133,6 +135,14 @@ func (h *Handler) scan(r *http.Request, build func(string) (*event.Event, bool))
 
 	batch := make([]*event.Event, 0, h.cfg.MaxBatchSize)
 	skipped := 0
+	if h.cfg.RecordRefused != nil {
+		// A scanner error also discards the events in the unfinished batch.
+		defer func() {
+			if n := skipped + len(batch); n > 0 {
+				h.cfg.RecordRefused(n)
+			}
+		}()
+	}
 	flush := func() error {
 		if len(batch) == 0 {
 			return nil
