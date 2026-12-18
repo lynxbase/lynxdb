@@ -799,7 +799,10 @@ paths:
       operationId: metrics
       tags: [Server]
       summary: Prometheus metrics
-      security: []
+      description: |
+        Server metrics are public. With authentication on, supply a key with
+        `query` or `admin` scope to include metrics for up to 100 indexes
+        ranked by committed bytes.
       responses:
         '200':
           description: Prometheus text exposition
@@ -807,6 +810,10 @@ paths:
             text/plain:
               schema:
                 type: string
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
 
   /api/v1/status:
     get:
