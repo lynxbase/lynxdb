@@ -151,10 +151,11 @@ func SampleMergeKeys(srcs []*Part, n int, budget MergeBudget) *KeySamples {
 		return k
 	}
 	want := splitSamples(max(n, 2), len(parts))
+	capacity := min(k.total, want+len(parts))
 	if budget != nil {
 		// At most one extra sample per part at stride boundaries. Each
 		// needs a work item, a slice, ends and two copies of keySample.
-		workspace := 160 * int64(min(k.total, want+len(parts)))
+		workspace := 160 * int64(capacity)
 		if !budget.TryAcquire(workspace) {
 			return k
 		}
@@ -162,7 +163,16 @@ func SampleMergeKeys(srcs []*Part, n int, budget MergeBudget) *KeySamples {
 	}
 	samples, ok := sampleRows(parts, max(1, (k.total+want-1)/want), budget)
 	if !ok {
-		samples = samples[:0]
+		// Very small blocks can have more boundary keys than the
+		// workspace reserved for row samples. Keep one range in that case.
+		edges := 0
+		for _, p := range parts {
+			edges += 2 * len(p.firstKeys)
+		}
+		if budget != nil && edges > capacity*4 { // 32 bytes per key and 8 per prefix sum
+			return k
+		}
+		samples = make([]keySample, 0, edges)
 		for _, p := range parts {
 			for i, key := range p.firstKeys {
 				rows, _, _ := p.BlockStats(i)

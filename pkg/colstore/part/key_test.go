@@ -365,3 +365,20 @@ func TestSampleMergeKeysBoundsRepeatedStrings(t *testing.T) {
 		t.Fatalf("sampling held %d bytes after fallback", held)
 	}
 }
+
+func TestSampleMergeKeysBoundsBlockEdges(t *testing.T) {
+	t.Parallel()
+	docs := make([]string, 1024)
+	for i := range docs {
+		docs[i] = fmt.Sprintf(`{"svc":"%04d"}`, i)
+	}
+	p := orderedBlocks(t, docs, make([]int64, len(docs)), 2)
+	var budget dictionaryLimit
+	// Just enough for the row sample table, but neither a decoder
+	// nor two boundary samples for every two-row block.
+	budget.limit.Store(160 * int64(splitSamples(2, 1)+1))
+	s := SampleMergeKeys([]*Part{p}, 2, &budget)
+	if len(s.samples) != 0 || budget.held.Load() != 0 {
+		t.Fatalf("got %d samples and %d bytes still held", len(s.samples), budget.held.Load())
+	}
+}
