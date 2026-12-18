@@ -205,3 +205,120 @@ func BenchmarkOrWordSearch(b *testing.B) {
 		})
 	}
 }
+
+// BenchmarkOrWordSearchPostings uses the mixed-type messages from the
+// differential tests. Both blocks contain overlapping lists for the common
+// words. The mixed case also needs a text scan for an unlisted word.
+func BenchmarkOrWordSearchPostings(b *testing.B) {
+	const blockRows = 4096
+	r := rand.New(rand.NewSource(23))
+	docs := make([][]byte, 2*blockRows)
+	for i := range docs {
+		docs[i] = diffDoc(r, i, len(docs))
+	}
+	word := func(s string) *exec.Expr {
+		return exec.Match(anyOf("msg"), tokenfilter.Word(s).IgnoreCase())
+	}
+	common, other := word("error"), word("failed")
+	for _, store := range []struct {
+		name string
+		opts part.Options
+	}{
+		{"indexed", part.Options{}},
+		{"unindexed", part.Options{NoWordIndex: true}},
+	} {
+		b.Run(store.name, func(b *testing.B) {
+			snap := buildOrBenchSnap(b, docs, store.opts, blockRows)
+			for _, tc := range []struct {
+				name   string
+				filter *exec.Expr
+			}{
+				{"word", common},
+				{"not", exec.Not(common)},
+				{"field_not", exec.Eq(common, exec.Bool(false))},
+				{"and", exec.And(common, other)},
+				{"and_not", exec.And(common, exec.Not(other))},
+				{"and_field_not", exec.And(common, exec.Eq(other, exec.Bool(false)))},
+				{"or", exec.Or(common, other)},
+				{"mixed", exec.And(common, word("w6"))},
+				{"phrase", word("error failed")},
+			} {
+				scan := &exec.Scan{Filter: tc.filter}
+				count := &exec.Aggregate{Input: scan, Aggs: []exec.Agg{{Name: "count", Func: exec.Count}}}
+				project := &exec.Project{Input: scan, Exprs: []exec.Named{named("ts", num("ts"))}}
+				b.Run(tc.name+"/count", func(b *testing.B) { benchPostings(b, snap, count) })
+				b.Run(tc.name+"/project", func(b *testing.B) { benchPostings(b, snap, project) })
+			}
+		})
+	}
+	b.Run("sparse", func(b *testing.B) {
+		const rows = 16384
+		snap := buildOrBenchSnap(b, conjunctionDocs(rows), part.Options{}, rows)
+		scan := &exec.Scan{Filter: exec.And(word("connection"), word("red"))}
+		b.Run("count", func(b *testing.B) {
+			benchPostings(b, snap, &exec.Aggregate{Input: scan, Aggs: []exec.Agg{{Name: "count", Func: exec.Count}}})
+		})
+		b.Run("project", func(b *testing.B) {
+			benchPostings(b, snap, &exec.Project{Input: scan, Exprs: []exec.Named{named("ts", num("ts"))}})
+		})
+	})
+}
+
+func benchPostings(b *testing.B, snap *colstore.Snapshot, plan exec.Node) {
+	opts := exec.Options{Workers: 1, Forgetful: true}
+	var stats exec.Stats
+	for b.Loop() {
+		res, err := exec.Run(b.Context(), snap, plan, opts)
+		if err != nil {
+			b.Fatal(err)
+		}
+		stats = res.Stats
+	}
+	b.ReportMetric(float64(stats.RowsMatched), "rows/op")
+	b.ReportMetric(float64(stats.CountedByDirectory), "dir-blks")
+	b.ReportMetric(float64(stats.WordsByList), "lists/op")
+	b.ReportMetric(float64(stats.WordsByText), "text/op")
+}
+
+func conjunctionDocs(blockRows int) [][]byte {
+	// The shortest token is rare in the first block and common in the
+	// second. The last bitmap ends in a partial word.
+	docs := make([][]byte, 2*blockRows-5)
+	r := rand.New(rand.NewSource(375))
+	for i := range docs {
+		a, b := i%53 == 0, i%3 != 0
+		if i >= blockRows {
+			a, b = b, a
+		}
+		msg := "service"
+		if a {
+			msg += " red"
+		}
+		if b {
+			msg += " connection"
+		}
+		if i%2 == 0 {
+			msg += " error"
+		}
+		if i%5 != 0 {
+			msg += " failed"
+		}
+		other := "processed"
+		if i%7 < 3 {
+			other = "failed"
+		}
+		field := fmt.Sprintf(`,"detail":"task %s request %016x payload %016x"`, other, r.Uint64(), r.Uint64())
+		switch i % 11 {
+		case 0:
+			field = ""
+		case 1:
+			field = `,"detail":null`
+		case 2:
+			field = `,"detail":123`
+		}
+		docs[i] = []byte(fmt.Sprintf(`{"ts":%d,"msg":"%s request %016x payload %016x","template":"entry %04d task %s completed with response code %04d"%s}`,
+			1_700_000_000_000_000+int64(i)*1000, msg, r.Uint64(), r.Uint64(), i%700, other, i%700, field))
+	}
+
+	return docs
+}
