@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"net/http/pprof"
@@ -230,11 +231,15 @@ func PrepareServer(cfg Config) (*Server, error) {
 		s.otlpHTTPReceiver = otlpReceiver
 	}
 	if cfg.Ingest.OTLP.GRPCListen != "" {
+		grpcMaxRecvBytes := int64(cfg.Ingest.OTLP.GRPCMaxRecvBytes)
+		if grpcMaxRecvBytes < 0 || grpcMaxRecvBytes > math.MaxInt32 {
+			return nil, fmt.Errorf("invalid ingest.otlp.grpc_max_recv_bytes %d: must be between 0 and %d", grpcMaxRecvBytes, math.MaxInt32)
+		}
 		otlpCfg := otlpgrpc.Config{
 			RecordRefused: s.recordOTLPRefused,
 			ObserveExport: func(d time.Duration) { promMetrics.observeIngestDuration("otlp", d) },
 			Listen:        cfg.Ingest.OTLP.GRPCListen,
-			MaxRecvBytes:  int(cfg.Ingest.OTLP.GRPCMaxRecvBytes),
+			MaxRecvBytes:  int(grpcMaxRecvBytes),
 		}
 		if s.keyStore != nil {
 			otlpCfg.UnaryInterceptor = s.otlpGRPCAuth
