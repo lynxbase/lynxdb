@@ -95,3 +95,20 @@ func testTextSyslog(t *testing.T) {
 		}
 	}
 }
+
+func TestTextSyslogKeepsHostOverride(t *testing.T) {
+	conv, err := NewText("syslog")
+	if err != nil {
+		t.Fatal(err)
+	}
+	conv.Host = "override"
+	err = conv.Read(strings.NewReader("Dec 10 06:55:46 LabSZ sshd[42]: login"), func(b []byte) error {
+		if !strings.Contains(string(b), `"host":"override"`) || !strings.Contains(string(b), `"app_name":"sshd"`) {
+			t.Errorf("syslog event: %s", b)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}

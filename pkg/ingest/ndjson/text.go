@@ -50,7 +50,11 @@ func (syslogMessages) Process(events []*event.Event) ([]*event.Event, error) {
 	now := time.Now().UTC()
 	for _, ev := range events {
 		if dialect := syslog.Detect(ev.Raw); dialect != syslog.Raw {
+			host := ev.Host
 			_ = syslog.ParseAt(ev, ev.Raw, dialect, now)
+			if host != "" {
+				ev.Host = host // X-Host takes precedence over the syslog header.
+			}
 		}
 	}
 
