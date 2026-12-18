@@ -59,19 +59,18 @@ func (db *DB) LoadParquet(ctx context.Context, index string, r io.ReaderAt, size
 		since = time.Now().Add(-db.cfg.Retention).UnixNano()
 	}
 	var sum parquet.Summary
-	err := db.core.Load(ctx, index, since, opts.Cores, func(l *colstore.Loader) error {
+	err := db.core.LoadWithStats(ctx, index, since, opts.Cores, func(l *colstore.Loader) (colstore.IngestTotals, error) {
 		var err error
 		sum, err = parquet.Read(ctx, r, size, parquet.Options{
 			TimeFields: l.TimeFields(), Since: l.Since, At: l.At,
 			BinaryAsString: opts.BinaryAsString, Fields: opts.Fields, Workers: opts.Cores,
 		}, l)
 
-		return err
+		return colstore.IngestTotals{Events: sum.Rows, Bytes: size, Refused: sum.Expired}, err
 	})
 	if err != nil {
 		return Loaded{}, db.writeError(err)
 	}
-	db.core.RecordIngest(index, colstore.IngestTotals{Events: sum.Rows, Bytes: size, Refused: sum.Expired})
 	if sum.Expired > 0 {
 		db.expired.Add(sum.Expired)
 	}

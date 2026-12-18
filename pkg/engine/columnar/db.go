@@ -318,8 +318,8 @@ func (db *DB) AppendRows(index string, lines []byte, in colstore.Intake) (colsto
 	return done, err
 }
 
-// RecordIngest counts inputs outside AppendRows, such as a file load or
-// events refused before admission. Refusals alone never create an index.
+// RecordIngest attributes events refused before admission to an existing
+// index. Refusals alone never create an index.
 func (db *DB) RecordIngest(index string, totals colstore.IngestTotals) {
 	if s, _ := db.store(index); s != nil {
 		s.RecordIngest(totals)
@@ -329,12 +329,30 @@ func (db *DB) RecordIngest(index string, totals colstore.IngestTotals) {
 // Load makes the rows of fill visible together, creating a missing index
 // only if the load commits rows. See colstore.Store.Load.
 func (db *DB) Load(ctx context.Context, index string, since int64, cores int, fill func(*colstore.Loader) error) error {
+	return db.LoadWithStats(ctx, index, since, cores, func(l *colstore.Loader) (colstore.IngestTotals, error) {
+		return colstore.IngestTotals{}, fill(l)
+	})
+}
+
+// LoadWithStats records the input reported by fill on the store that commits
+// the load. A concurrent drop can release its name for another store.
+func (db *DB) LoadWithStats(ctx context.Context, index string, since int64, cores int, fill func(*colstore.Loader) (colstore.IngestTotals, error)) error {
 	s, err := db.forWrite(ctx, index)
 	if err != nil {
 		return err
 	}
+	var totals colstore.IngestTotals
+	load := func(l *colstore.Loader) error {
+		var err error
+		totals, err = fill(l)
+		return err
+	}
 	if s != nil {
-		return s.Load(ctx, since, cores, fill)
+		if err := s.Load(ctx, since, cores, load); err != nil {
+			return err
+		}
+		s.RecordIngest(totals)
+		return nil
 	}
 
 	settings := storeSettings(db.cfg.Store)
@@ -345,13 +363,16 @@ func (db *DB) Load(ctx context.Context, index string, since int64, cores int, fi
 		if err != nil {
 			return false, err
 		}
-		err = staged.Load(ctx, since, cores, fill)
+		err = staged.Load(ctx, since, cores, load)
 		snap := staged.Table().Snapshot()
 		kept := len(snap.Parts()) != 0
 		snap.Release()
 
 		return kept, errors.Join(err, staged.Close())
 	})
+	if err == nil && s != nil {
+		s.RecordIngest(totals)
+	}
 
 	return err
 }
