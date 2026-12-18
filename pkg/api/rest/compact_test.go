@@ -69,3 +69,31 @@ func TestCompactMergesAnIndexIntoOnePart(t *testing.T) {
 		t.Fatalf("compact of an unknown index: status %d, want 404", code)
 	}
 }
+
+func TestMetricsCountCommittedWrites(t *testing.T) {
+	t.Parallel()
+	srv, cleanup := startTestServer(t)
+	defer cleanup()
+	for _, line := range []string{`{"_time":"2026-01-02T18:00:00Z","msg":"one"}`, `{"_time":"2026-01-02T18:00:01Z","msg":"two"}`} {
+		ingestNDJSON(t, srv.Addr(), "web", line+"\n")
+		if err := srv.db.Sync(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	before, _ := srv.db.Index("web")
+	if code, data := postCompact(t, srv.Addr(), "web"); code != http.StatusOK {
+		t.Fatalf("compact: %d %v", code, data)
+	}
+	after, _ := srv.db.Index("web")
+	if before.Parts != 2 || after.Parts != 1 {
+		t.Fatalf("parts before and after merge: %d, %d", before.Parts, after.Parts)
+	}
+	if err := srv.db.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	metrics := gatherMetrics(t, srv.promMetrics)
+	assertHistogramCount(t, metrics, "lynxdb_storage_flush_duration_seconds", 2)
+	assertHistogramCount(t, metrics, "lynxdb_storage_merge_duration_seconds", 1)
+	assertCounterValue(t, metrics, "lynxdb_storage_merge_input_bytes_total", float64(before.Bytes))
+	assertCounterValue(t, metrics, "lynxdb_storage_merge_output_bytes_total", float64(after.Bytes))
+}

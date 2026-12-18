@@ -35,6 +35,8 @@ const DefaultPartition = 24 * time.Hour
 
 // Config sets up a database.
 type Config struct {
+	// WriteObserver receives flush and merge observations across all indexes.
+	WriteObserver colstore.WriteObserver
 	// Dir holds the indexes; an empty Dir keeps them in a temporary
 	// directory that Close removes.
 	Dir string
@@ -129,6 +131,7 @@ func Open(cfg Config) (*DB, error) {
 	core, err := columnar.Open(columnar.Config{Dir: cfg.Dir, OnDamagedIndex: func(name string, err error) {
 		cfg.Logger.Error("index unavailable at startup", "index", name, "error", err)
 	}, Store: colstore.StoreOptions{
+		WriteObserver: cfg.WriteObserver,
 		OnDiskFull:    db.noteFull,
 		DataDir:       cfg.DataDir,
 		TimeFields:    cfg.TimeFields,

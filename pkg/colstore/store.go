@@ -16,8 +16,16 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
 )
 
+// WriteObserver receives one observation per committed buffer flush or
+// merge of live runs. Calls from different writers can overlap.
+type WriteObserver interface {
+	ObserveFlush(elapsed time.Duration)
+	ObserveMerge(elapsed time.Duration, inputBytes, outputBytes int64)
+}
+
 // StoreOptions configures a Store.
 type StoreOptions struct {
+	WriteObserver WriteObserver
 	// OnDiskFull reports flushes and merges that run out of disk space.
 	// When set, the caller retries with Sync and ResumeMerges after recovery.
 	OnDiskFull func(error)
@@ -718,6 +726,7 @@ func (s *Store) writeBuffers(age time.Duration, full bool) error {
 	}
 	var err error
 	if len(taken) > 0 {
+		started := time.Now()
 		s.flushWrites.Add(1)
 		var files []*PartFile
 		if files, err = s.writeRuns(taken, rec.sorted, nil, false); err == nil {
@@ -728,6 +737,9 @@ func (s *Store) writeBuffers(age time.Duration, full bool) error {
 			err = s.publishFlush(rec, files)
 		}
 		s.flushWrites.Add(-1)
+		if err == nil && s.opts.WriteObserver != nil {
+			s.opts.WriteObserver.ObserveFlush(time.Since(started))
+		}
 		s.countRuns()
 	}
 	if err != nil {
@@ -1661,6 +1673,7 @@ func (s *Store) startMerges(compact bool) bool {
 // mergeRuns replaces runs by one run of the tier above the highest of them,
 // cut into parts by key range that are merged side by side.
 func (s *Store) mergeRuns(runs []sortedRun) error {
+	started := time.Now()
 	var inputs []*Handle
 	var srcs []*part.Part
 	var rows uint64
@@ -1742,6 +1755,16 @@ func (s *Store) mergeRuns(runs []sortedRun) error {
 		beforeMergeCommit(rm.meta)
 	}
 	_, err = s.dir.Commit(rm.files, inputs)
+	if err == nil && s.opts.WriteObserver != nil {
+		var read, written int64
+		for _, h := range inputs {
+			read += int64(h.Size())
+		}
+		for _, f := range rm.files {
+			written += f.size
+		}
+		s.opts.WriteObserver.ObserveMerge(time.Since(started), read, written)
+	}
 	s.countRuns()
 
 	return err

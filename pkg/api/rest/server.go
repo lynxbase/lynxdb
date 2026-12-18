@@ -173,6 +173,7 @@ func PrepareServer(cfg Config) (*Server, error) {
 
 	promMetrics := NewPrometheusMetrics()
 	s.promMetrics = promMetrics
+	s.dbCfg.WriteObserver = promMetrics
 	promMetrics.SetListenerUp("es", false)
 	promMetrics.SetListenerUp("otlp_http", false)
 	promMetrics.SetListenerUp("otlp_grpc", false)
