@@ -155,10 +155,13 @@ func TestCompactAfterLoad(t *testing.T) {
 		t.Fatal(err)
 	}
 	runs := map[uint64]bool{}
+	var loaded, before uint64
 	for _, h := range snap.Parts() {
 		runs[h.Run] = true
+		loaded += h.Rows
+		before += uint64(h.Size())
 	}
-	t.Logf("after the load: %d runs of %d parts", len(runs), len(snap.Parts()))
+	t.Logf("after the load: %d rows, %d runs of %d parts, %d bytes", loaded, len(runs), len(snap.Parts()), before)
 	snap.Release()
 
 	measureMerge(t, "compact", s.Compact)
@@ -167,13 +170,19 @@ func TestCompactAfterLoad(t *testing.T) {
 		t.Fatal(err)
 	}
 	var rows []uint64
+	var compacted, after uint64
 	for _, h := range snap.Parts() {
 		rows = append(rows, h.Rows)
+		compacted += h.Rows
+		after += uint64(h.Size())
 	}
 	snap.Release()
+	if compacted != loaded {
+		t.Fatalf("compaction changed the row count from %d to %d", loaded, compacted)
+	}
 	slices.Sort(rows)
 	slices.Reverse(rows)
-	t.Logf("after compaction: %d parts of %v rows", len(rows), rows)
+	t.Logf("after compaction: %d parts of %v rows, %d bytes", len(rows), rows, after)
 }
 
 func measureMerge(t *testing.T, name string, run func() error) {
