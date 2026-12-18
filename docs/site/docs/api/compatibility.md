@@ -156,12 +156,12 @@ See the [Filebeat](../guides/ingest-data/filebeat.md), [Vector](../guides/ingest
 
 | Route | Body |
 |---|---|
-| `POST /services/collector`, `POST /services/collector/event` | HEC event objects, one per line |
+| `POST /services/collector`, `POST /services/collector/event`, `POST /services/collector/event/1.0` | HEC event objects, one after another, separated by nothing, spaces or newlines. An object may run over several lines, as in Splunk's batched example; a line that does not start an object is skipped |
 | `POST /services/collector/raw` | Raw text, one event per line |
 | `POST /services/collector/ack` | `{"acks": [1, 2]}` |
 | `GET /services/collector/health` | |
 
-With authentication off, the routes accept every request. With it on, the `/services/collector` routes, except `health`, need `Authorization: Splunk <key>` with a LynxDB API key that has the `ingest` scope: a missing header answers `401` with `{"text": "Token is required", "code": 2}`, a token that is not a key `401` with `{"text": "Invalid token", "code": 3}`, and a key without the scope `403` with `{"text": "Token may not send events", "code": 1}`. Setting `ingest.splunk_hec.enabled: false` turns these routes off (`404`, `{"text": "HEC is disabled", "code": 4}`).
+With authentication off, the routes accept every request. With it on, the `/services/collector` routes need `Authorization: Splunk <key>` with a LynxDB API key that has the `ingest` scope: a missing header answers `401` with `{"text": "Token is required", "code": 2}`, a token that is not a key `401` with `{"text": "Invalid token", "code": 3}`, and a key without the scope `403` with `{"text": "Token may not send events", "code": 1}`. Two requests need no token: `GET /services/collector/health` and `OPTIONS` on the event routes, which Docker's Splunk logging driver sends to check the connection. Setting `ingest.splunk_hec.enabled: false` turns these routes off (`404`, `{"text": "HEC is disabled", "code": 4}`).
 
 ```bash
 curl -s -X POST localhost:3100/services/collector/event \
@@ -179,7 +179,7 @@ The event reads back as:
 {"_time": "2025-11-17T09:00:00Z", "_raw": "user login succeeded", "host": "web-01", "source": "auth-service", "sourcetype": "json", "level": "info"}
 ```
 
-Lines that are not valid JSON are skipped and counted in `skipped_lines`. Events go to the `main` index.
+The response counts rejected lines and objects in `skipped_lines`. A top-level `null` between events counts as one skip and the following object is still read. For unrecognized text, reading resumes on the next line. If the body ends with an unfinished object, the receiver skips its opening line and looks for complete events on subsequent lines. A complete multiline event keeps its nested objects as fields. Events go to the `main` index.
 
 | HEC field | Event |
 |---|---|
@@ -201,7 +201,7 @@ Lines that are not valid JSON are skipped and counted in `skipped_lines`. Events
 
 A malformed ack body answers `400` with `{"text": "Invalid ack request", "code": 5}`. `GET /services/collector/health` answers `{"text": "HEC is healthy", "code": 17}`.
 
-Events are written in batches of `ingest.max_batch_size`. A line longer than `ingest.max_line_bytes` ends the request with `500 INTERNAL_ERROR`; the batches written before it stay stored. See the [Splunk HEC guide](../guides/ingest-data/splunk-hec.md).
+Events are written in batches of `ingest.max_batch_size`. On the event routes `ingest.max_line_bytes` limits one object, however many lines it spans, and objects are not limited by the length of a line; on `/services/collector/raw` it limits one line. Going over it ends the request with `500 INTERNAL_ERROR`, and the batches written before it stay stored. See the [Splunk HEC guide](../guides/ingest-data/splunk-hec.md).
 
 ## OpenTelemetry OTLP
 

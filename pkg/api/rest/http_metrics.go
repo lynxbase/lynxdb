@@ -55,8 +55,10 @@ func (m *httpMetrics) observe(mux *http.ServeMux, next http.Handler) http.Handle
 			m.pm.observeIngestDuration("native", elapsed)
 		case "/_bulk", "/{index}/_bulk", "/_data_stream/{data_stream}/_bulk", "/{index}/_doc":
 			m.pm.observeIngestDuration("bulk", elapsed)
-		case "/services/collector", "/services/collector/event", "/services/collector/raw":
-			m.pm.observeIngestDuration("hec", elapsed)
+		case "/services/collector", "/services/collector/event", "/services/collector/event/1.0", "/services/collector/raw":
+			if r.Method == http.MethodPost {
+				m.pm.observeIngestDuration("hec", elapsed)
+			}
 		case "/v1/logs":
 			m.pm.observeIngestDuration("otlp", elapsed)
 		}

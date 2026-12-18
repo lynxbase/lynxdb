@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/lynxbase/lynxdb/pkg/config"
@@ -40,6 +41,47 @@ func requireSingleEvent(t *testing.T, srv *Server, raw string) map[string]interf
 	}
 
 	return events[0]
+}
+
+// postHEC posts body to path on srv and returns the status and the decoded
+// answer.
+func postHEC(t *testing.T, srv *Server, path, body string) (int, map[string]interface{}) {
+	t.Helper()
+	resp, err := http.Post(fmt.Sprintf("http://%s%s", srv.Addr(), path), "application/json", bytes.NewBufferString(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+
+	raw, _ := io.ReadAll(resp.Body)
+	var answer map[string]interface{}
+	if err := json.Unmarshal(raw, &answer); err != nil {
+		t.Fatalf("answer %s is not JSON: %v", raw, err)
+	}
+
+	return resp.StatusCode, answer
+}
+
+// requireStored queries every index and checks that it holds one event for
+// each of raws, in any order, and no other.
+func requireStored(t *testing.T, srv *Server, raws ...string) []map[string]interface{} {
+	t.Helper()
+	events := queryEvents(t, srv.Addr(), `{"q":"source=*"}`)
+	count := map[string]int{}
+	for _, e := range events {
+		raw, _ := e["_raw"].(string)
+		count[raw]++
+	}
+	if len(events) != len(raws) {
+		t.Fatalf("stored %v, want %q", count, raws)
+	}
+	for _, raw := range raws {
+		if count[raw] != 1 {
+			t.Fatalf("stored %v, want %q once each", count, raws)
+		}
+	}
+
+	return events
 }
 
 func TestIntegration_HEC_Health_Returns200(t *testing.T) {
@@ -149,9 +191,14 @@ func TestIntegration_HEC_AckMode_RoundTrip(t *testing.T) {
 	srv, cleanup := startHECTestServer(t)
 	defer cleanup()
 
+	postOneHECEventWithAck(t, srv, `{"event":"ack hello","index":"splunk-main"}`)
+}
+
+func postOneHECEventWithAck(t *testing.T, srv *Server, body string) map[string]interface{} {
+	t.Helper()
 	req, _ := http.NewRequest(http.MethodPost,
 		fmt.Sprintf("http://%s/services/collector/event", srv.Addr()),
-		bytes.NewBufferString(`{"event":"ack hello","index":"splunk-main"}`),
+		strings.NewReader(body),
 	)
 	req.Header.Set("Authorization", "Splunk token")
 	req.Header.Set("X-Splunk-Request-Channel", "channel-a")
@@ -201,5 +248,208 @@ func TestIntegration_HEC_AckMode_RoundTrip(t *testing.T) {
 	}
 	if !ackBody.Acks[fmt.Sprint(int(ackID))] {
 		t.Fatalf("ack %d = false, want true", int(ackID))
+	}
+
+	return eventBody
+}
+
+func TestIntegration_HEC_ConcatenatedObjects_AllStored(t *testing.T) {
+	for _, path := range []string{"/services/collector", "/services/collector/event", "/services/collector/event/1.0"} {
+		t.Run(path, func(t *testing.T) {
+			srv, cleanup := startHECTestServer(t)
+			defer cleanup()
+
+			status, answer := postHEC(t, srv, path, `{"event":"a"}{"event":"b"}`)
+			if status != http.StatusOK {
+				t.Fatalf("status = %d, want 200, answer %v", status, answer)
+			}
+			if _, ok := answer["skipped_lines"]; ok {
+				t.Fatalf("answer = %v, want no skipped_lines", answer)
+			}
+			requireStored(t, srv, "a", "b")
+		})
+	}
+}
+
+// An unfinished value on one line does not take the next valid line with it.
+func TestIntegration_HEC_UnfinishedValue_NextLineStored(t *testing.T) {
+	srv, cleanup := startHECTestServer(t)
+	defer cleanup()
+
+	status, answer := postHEC(t, srv, "/services/collector/event", "{\"event\":\"a\"}\n{\"event\":\n{\"event\":\"b\"}")
+	if status != http.StatusOK || answer["skipped_lines"] != float64(1) {
+		t.Fatalf("status = %d, answer = %v; want 200 and one skipped line", status, answer)
+	}
+	requireStored(t, srv, "a", "b")
+}
+
+func TestIntegration_HEC_RecoveryKeepsValidEvents(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		body    string
+		skipped float64
+		want    []string
+	}{
+		{"invalid prefix and stray brace", "{bad\n{\"event\":\"b\"}\n}\n", 2, []string{"b"}},
+		{"null between objects", `{"event":"a"}null{"event":"b"}`, 1, []string{"a", "b"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, cleanup := startHECTestServer(t)
+			defer cleanup()
+
+			status, answer := postHEC(t, srv, "/services/collector/event", tc.body)
+			if status != http.StatusOK || answer["skipped_lines"] != tc.skipped {
+				t.Errorf("status = %d, answer = %v, want 200 and %v skips", status, answer, tc.skipped)
+			}
+			requireStored(t, srv, tc.want...)
+		})
+	}
+}
+
+// A line that is not an object is one skipped line, not one per token.
+func TestIntegration_HEC_RejectedLine_CountedOnce(t *testing.T) {
+	srv, cleanup := startHECTestServer(t)
+	defer cleanup()
+
+	status, answer := postHEC(t, srv, "/services/collector/event", "42 42 bad\n{\"event\":\"b\"}")
+	if status != http.StatusOK || answer["skipped_lines"] != float64(1) {
+		t.Fatalf("status = %d, answer = %v; want 200 and one skipped line", status, answer)
+	}
+	requireStored(t, srv, "b")
+}
+
+const multilineHECEvent = `{"host":"web-01","event":{
+  "details":
+  {"event":"inside","host":"wrong"},
+  "code": 200
+}}`
+
+func TestIntegration_HEC_AckAfterUnfinishedLines(t *testing.T) {
+	ingestCfg := config.DefaultConfig().Ingest
+	ingestCfg.MaxLineBytes = 1024
+	srv, cleanup := startTestServerWithConfig(t, Config{Ingest: ingestCfg})
+	defer cleanup()
+
+	body := strings.Repeat("{\"event\":\n", 10) + multilineHECEvent
+	answer := postOneHECEventWithAck(t, srv, body)
+	if answer["skipped_lines"] != float64(10) {
+		t.Errorf("answer = %v, want 10 skipped lines", answer)
+	}
+	ev := requireSingleEvent(t, srv, `{"code":200,"details":{"event":"inside","host":"wrong"}}`)
+	if ev["host"] != "web-01" {
+		t.Fatalf("host = %v, want web-01", ev["host"])
+	}
+}
+
+// An object spread over several lines is stored as the same event as the same
+// object on one line, and the objects inside it are not events of their own.
+func TestIntegration_HEC_MultilineObject_SameAsOneLine(t *testing.T) {
+	oneLine := `{"host":"web-01","event":{"details":{"event":"inside","host":"wrong"},"code":200}}`
+
+	srv, cleanup := startHECTestServer(t)
+	defer cleanup()
+	status, answer := postHEC(t, srv, "/services/collector/event", oneLine)
+	if status != http.StatusOK || answer["skipped_lines"] != nil {
+		t.Fatalf("one line: status = %d, answer = %v; want 200 and no skips", status, answer)
+	}
+	want := requireStored(t, srv, `{"code":200,"details":{"event":"inside","host":"wrong"}}`)[0]
+
+	srv2, cleanup2 := startHECTestServer(t)
+	defer cleanup2()
+	status, answer = postHEC(t, srv2, "/services/collector/event", multilineHECEvent)
+	if status != http.StatusOK || answer["skipped_lines"] != nil {
+		t.Fatalf("several lines: status = %d, answer = %v; want 200 and no skips", status, answer)
+	}
+	got := requireStored(t, srv2, `{"code":200,"details":{"event":"inside","host":"wrong"}}`)[0]
+	if got["host"] != "web-01" || got["host"] != want["host"] || got["_raw"] != want["_raw"] {
+		t.Fatalf("several lines stored %v, want the fields of %v", got, want)
+	}
+}
+
+// Two objects laid out like Splunk's batched example, each over several lines.
+func TestIntegration_HEC_MultilineObjects_AllStored(t *testing.T) {
+	srv, cleanup := startHECTestServer(t)
+	defer cleanup()
+
+	body := "{\n  \"event\": \"a\",\n  \"host\": \"h1\"\n}\n{\n  \"event\": \"b\",\n  \"host\": \"h2\"\n}\n"
+	status, answer := postHEC(t, srv, "/services/collector/event", body)
+	if status != http.StatusOK || answer["skipped_lines"] != nil {
+		t.Fatalf("status = %d, answer = %v; want 200 and no skips", status, answer)
+	}
+	hosts := map[string]string{}
+	for _, e := range requireStored(t, srv, "a", "b") {
+		hosts[e["_raw"].(string)], _ = e["host"].(string)
+	}
+	if hosts["a"] != "h1" || hosts["b"] != "h2" {
+		t.Fatalf("hosts = %v, want a on h1 and b on h2", hosts)
+	}
+}
+
+// ingest.max_line_bytes limits one object on the event routes, however many
+// lines it spans, and one line on /raw.
+func TestIntegration_HEC_MaxLineBytes_PerObjectOnEventRoutes(t *testing.T) {
+	ingestCfg := config.DefaultConfig().Ingest
+	ingestCfg.MaxLineBytes = 1024
+	srv, cleanup := startTestServerWithConfig(t, Config{Ingest: ingestCfg})
+	defer cleanup()
+
+	// Each object is under the limit and the body is far over it.
+	var body bytes.Buffer
+	for i := 0; i < 20; i++ {
+		fmt.Fprintf(&body, "{\n  \"event\": \"event %02d %s\",\n  \"host\": \"h\"\n}\n", i, bytes.Repeat([]byte("x"), 100))
+	}
+	status, answer := postHEC(t, srv, "/services/collector/event", body.String())
+	if status != http.StatusOK || answer["skipped_lines"] != nil {
+		t.Fatalf("status = %d, answer = %v; want 200 and no skips", status, answer)
+	}
+	if events := queryEvents(t, srv.Addr(), `{"q":"source=*"}`); len(events) != 20 {
+		t.Fatalf("stored %d events, want 20", len(events))
+	}
+
+	// One object over the limit ends the request.
+	big := "{\n  \"event\": \"" + string(bytes.Repeat([]byte("y"), 2000)) + "\"\n}\n"
+	if status, answer := postHEC(t, srv, "/services/collector/event", big); status != http.StatusInternalServerError {
+		t.Fatalf("object over the limit: status = %d, answer = %v; want 500", status, answer)
+	}
+	if status, answer := postHEC(t, srv, "/services/collector/raw", string(bytes.Repeat([]byte("z"), 70_000))); status != http.StatusInternalServerError {
+		t.Fatalf("raw line over the limit: status = %d, answer = %v; want 500", status, answer)
+	}
+}
+
+func TestIntegration_HEC_TruncatedGzip_FailsWithoutAck(t *testing.T) {
+	srv, cleanup := startHECTestServer(t)
+	defer cleanup()
+
+	payload := []byte("{\"event\":\"a\",\"index\":\"splunk-main\"}\n{\"event\":\"b\",\"index\":\"splunk-main\"}\n")
+	compressed, err := io.ReadAll(encodeTestBody(t, "gzip", payload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	truncated := compressed[:len(compressed)-15]
+
+	req, _ := http.NewRequest(http.MethodPost,
+		fmt.Sprintf("http://%s/services/collector/event", srv.Addr()),
+		bytes.NewReader(truncated),
+	)
+	req.Header.Set("Authorization", "Splunk token")
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Content-Encoding", "gzip")
+	req.Header.Set("X-Splunk-Request-Channel", "channel-truncated")
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		t.Fatalf("status = %d, want non-2xx; body=%s", resp.StatusCode, body)
+	}
+	if bytes.Contains(body, []byte("ackId")) {
+		t.Fatalf("body = %s, want no ackId", body)
+	}
+	if got := storedRows(srv); got != 0 {
+		t.Fatalf("stored rows = %d, want 0", got)
 	}
 }

@@ -84,6 +84,10 @@ func TestAuth_SplunkHECChecksKeys(t *testing.T) {
 		{"query key", "POST", "/services/collector/event", "Splunk " + query.Token, event, http.StatusForbidden, 1},
 		{"ingest key", "POST", "/services/collector/event", "Splunk " + ingest.Token, event, http.StatusOK, 0},
 		{"ingest key on the bare route", "POST", "/services/collector", "Splunk " + ingest.Token, event, http.StatusOK, 0},
+		{"no header on the 1.0 route", "POST", "/services/collector/event/1.0", "", event, http.StatusUnauthorized, 2},
+		{"bogus token on the 1.0 route", "POST", "/services/collector/event/1.0", "Splunk bogus", event, http.StatusUnauthorized, 3},
+		{"query key on the 1.0 route", "POST", "/services/collector/event/1.0", "Splunk " + query.Token, event, http.StatusForbidden, 1},
+		{"ingest key on the 1.0 route", "POST", "/services/collector/event/1.0", "Splunk " + ingest.Token, event, http.StatusOK, 0},
 		{"root key on raw", "POST", "/services/collector/raw", "Splunk " + rootToken, "raw line", http.StatusOK, 0},
 		{"bogus token on ack", "POST", "/services/collector/ack", "Splunk bogus", `{"acks":[1]}`, http.StatusUnauthorized, 3},
 		{"health without a key", "GET", "/services/collector/health", "", "", http.StatusOK, 17},
@@ -262,6 +266,20 @@ func TestRoutes_PrefixedDuplicatesAreGone(t *testing.T) {
 	} {
 		if status, _, _ := send(t, tt.method, "http://"+srv.Addr()+tt.path, "", ""); status != http.StatusNotFound && status != http.StatusMethodNotAllowed {
 			t.Errorf("%s %s = %d, want 404 or 405", tt.method, tt.path, status)
+		}
+	}
+}
+
+// Docker's Splunk logging driver checks the connection with an OPTIONS
+// request that carries no token.
+func TestAuth_SplunkHECOptionsNeedsNoKey(t *testing.T) {
+	srv, _, _, cleanup := startAuthServerWithConfig(t, Config{Ingest: config.DefaultConfig().Ingest})
+	defer cleanup()
+
+	for _, path := range []string{"/services/collector", "/services/collector/event", "/services/collector/event/1.0"} {
+		status, _, body := send(t, http.MethodOptions, "http://"+srv.Addr()+path, "", "")
+		if status != http.StatusOK {
+			t.Errorf("OPTIONS %s: status = %d, want 200, body %s", path, status, body)
 		}
 	}
 }

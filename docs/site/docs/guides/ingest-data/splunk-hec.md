@@ -17,7 +17,9 @@ header.
 
 With authentication off, LynxDB accepts every request, with or without a
 token. With it on, the token is a LynxDB API key with the `ingest` scope;
-create one with `lynxdb auth create --name hec --scope ingest`.
+create one with `lynxdb auth create --name hec --scope ingest`. Two requests need no token:
+`GET /services/collector/health` and `OPTIONS` on the event routes, the
+connection check of Docker's Splunk logging driver.
 
 ## Full annotated request
 
@@ -42,6 +44,20 @@ lynxdb query 'source=main | where source = "manual" | fields _time, sourcetype, 
 ```json
 {"_raw":"hello from splunk hec","_time":"2026-11-17T15:46:47.15592Z","sourcetype":"text"}
 ```
+
+## Batches
+
+One request may carry many events. The event routes (`/services/collector`,
+`/services/collector/event` and `/services/collector/event/1.0`) read the body
+as HEC objects one after another: separated by nothing, spaces or newlines,
+and each one either on a single line or spread over several, as in Splunk's
+batched example. The objects inside an event are not events of their own.
+
+Check `skipped_lines` in the response even when the request returns `200`.
+It counts rejected lines and objects. For example, sending
+`{"event":"a"}null{"event":"b"}` stores both events and reports one skip.
+See [Splunk HEC compatibility](../../api/compatibility.md#splunk-hec) for recovery after malformed input.
+`ingest.max_line_bytes` limits one object, however many lines it spans.
 
 ## Field mapping
 
