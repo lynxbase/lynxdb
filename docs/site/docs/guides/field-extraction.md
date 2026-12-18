@@ -44,7 +44,7 @@ The ingest pipeline processes each line in this order:
    first 100 bytes. It reads RFC 3339 with any fraction and zone
    (`2026-01-15T08:00:00Z`, `2026-01-15T08:00:00.105+01:00`,
    `2026-01-15 08:00:00,105`, UTC when the zone is missing), syslog times
-   (`Jan 15 08:00:00`, in the current year) and access log times
+   (`Jan 15 08:00:00`, at its latest occurrence in UTC) and access log times
    (`15/Jan/2026:08:00:00 +0000`); the
    [raw ingest reference](../api/ingest.md#post-ingestraw) lists the forms.
    When none is found, the event gets the time it was received.
@@ -84,12 +84,10 @@ everything else stays in `_raw` for query-time extraction. See
 
 ### Pipe mode
 
-`lynxdb query --file`, and `--file -` for standard input, load lines like raw ingest. In addition,
-when most of the first 20 lines are combined access logs, syslog lines or
-Docker JSON log lines, the CLI extracts those formats' fields while loading
-(`client_ip`, `method`, `uri`, `status`, ... for combined). The server does
-not detect these formats; use `grok` or `parse` on them. `--raw` turns
-detection off. See [Pipe Mode](../getting-started/pipe-mode.md#format-detection).
+`lynxdb query --file` and raw ingest both extract syslog fields. The CLI
+also samples up to 20 lines of text to detect combined access logs and
+extract fields such as `client_ip`, `method`, `uri` and `status`. Use
+`--raw` to turn detection off. See [Pipe Mode](../getting-started/pipe-mode.md#format-detection).
 
 ## See which fields exist
 

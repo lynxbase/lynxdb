@@ -63,6 +63,9 @@ func TestIngestTakesAParquetBody(t *testing.T) {
 	if status != http.StatusOK || !reflect.DeepEqual(answer["data"], want) {
 		t.Fatalf("%d %v", status, answer)
 	}
+	m := gatherMetrics(t, srv.promMetrics)
+	assertCounterVecLabelValue(t, m, "lynxdb_ingest_protocol_events_total", "protocol", "native", 3)
+	assertCounterVecLabelValue(t, m, "lynxdb_ingest_index_bytes_total", "index", "pq", float64(len(data)))
 	// A body that starts as a Parquet file is one, whatever its type.
 	status, answer = postParquet(t, srv, "index=sniffed", "application/x-ndjson", data)
 	if status != http.StatusOK || answer["data"].(map[string]any)["accepted"] != 3.0 {

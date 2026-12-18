@@ -1,9 +1,18 @@
 package syslog
 
-import "github.com/prometheus/client_golang/prometheus"
+import (
+	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
+)
 
 // Metrics records syslog receiver counters in the server Prometheus registry.
 type Metrics struct {
+	// ObserveBatch measures processing and writing a nonempty batch.
+	ObserveBatch func(elapsed time.Duration)
+	// RecordRefused counts messages discarded before reaching the sink.
+	RecordRefused func(index string, count int)
+
 	received          *prometheus.CounterVec
 	dropped           *prometheus.CounterVec
 	activeConnections prometheus.Gauge
@@ -45,6 +54,13 @@ func (m *Metrics) IncReceived(transport, dialect string) {
 func (m *Metrics) IncDropped(transport, reason string) {
 	if m != nil {
 		m.dropped.WithLabelValues(transport, reason).Inc()
+	}
+}
+
+func (m *Metrics) oversized(transport, index string) {
+	m.IncDropped(transport, "toolarge")
+	if m != nil && m.RecordRefused != nil {
+		m.RecordRefused(index, 1)
 	}
 }
 

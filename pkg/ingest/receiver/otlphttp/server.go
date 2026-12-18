@@ -35,6 +35,8 @@ type Metrics interface {
 type Config struct {
 	Listen string
 	Limits limits.Config
+	// RecordRefused counts decoded records discarded before submission.
+	RecordRefused func(count int)
 	// Middleware, when set, wraps every request before its body is read.
 	Middleware func(http.Handler) http.Handler
 }
@@ -136,6 +138,9 @@ func (r *Receiver) handleLogs(w http.ResponseWriter, req *http.Request) {
 	encoding, bytes, ok := decodeRequest(w, req, &export)
 	if ok && encoding == "json" {
 		if err := idsFromHex(export.GetResourceLogs()); err != nil {
+			if r.cfg.RecordRefused != nil {
+				r.cfg.RecordRefused(otlpcommon.CountLogRecords(export.GetResourceLogs()))
+			}
 			http.Error(w, "invalid JSON: "+err.Error(), http.StatusBadRequest)
 			ok = false
 		}
@@ -150,6 +155,10 @@ func (r *Receiver) handleLogs(w http.ResponseWriter, req *http.Request) {
 	r.recordRecords("logs", "accepted", len(events))
 	r.recordRecords("logs", "dropped", dropped)
 	r.recordDropped("otlp", "empty_body", dropped)
+	if dropped > 0 && r.cfg.RecordRefused != nil {
+		// Submission can create the destination index for this batch.
+		defer r.cfg.RecordRefused(dropped)
+	}
 	if len(events) > 0 {
 		if err := r.submit(req.Context(), events); err != nil {
 			w.Header().Set("Retry-After", "1")

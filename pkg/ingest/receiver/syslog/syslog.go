@@ -202,6 +202,10 @@ func (r *Receiver) processBatch(batch []*event.Event) error {
 	if len(batch) == 0 {
 		return nil
 	}
+	if r.metrics != nil && r.metrics.ObserveBatch != nil {
+		start := time.Now()
+		defer func() { r.metrics.ObserveBatch(time.Since(start)) }()
+	}
 	parseErrors := make([]bool, len(batch))
 	for i, e := range batch {
 		parseErrors[i] = e.ParseError
@@ -209,6 +213,11 @@ func (r *Receiver) processBatch(batch []*event.Event) error {
 	if r.pipeline != nil {
 		processed, err := r.pipeline.Process(batch)
 		if err != nil {
+			if r.metrics != nil && r.metrics.RecordRefused != nil {
+				for _, e := range batch {
+					r.metrics.RecordRefused(e.Index, 1)
+				}
+			}
 			return fmt.Errorf("pipeline: %w", err)
 		}
 		batch = processed

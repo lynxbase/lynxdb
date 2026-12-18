@@ -95,6 +95,9 @@ var (
 	indexMerges            = indexDesc("storage_merges_running", "Merges in progress.")
 	indexRuns              = indexDesc("storage_runs_to_merge", "Sorted runs waiting to merge.")
 	indexBuffered          = indexDesc("storage_buffered_bytes", "Input bytes of accepted rows awaiting a committed flush.")
+	indexIngestEvents      = indexDesc("ingest_index_events_total", "Events accepted by this index.")
+	indexIngestBytes       = indexDesc("ingest_index_bytes_total", "NDJSON input bytes and successfully loaded Parquet file bytes for this index.")
+	indexIngestRefused     = indexDesc("ingest_index_refused_total", "Refused events attributed to this index.")
 	indexRemovedEvents     = indexDesc("retention_index_events_removed_total", "Events removed by retention from this index.")
 	indexRemovedPartitions = indexDesc("retention_index_partitions_removed_total", "Partitions removed by retention from this index.")
 	indexRemovedBytes      = indexDesc("retention_index_bytes_removed_total", "Committed part bytes removed by retention from this index.")
@@ -107,6 +110,7 @@ type indexCollector struct{ db *database.DB }
 func (c indexCollector) Describe(ch chan<- *prometheus.Desc) {
 	for _, d := range []*prometheus.Desc{
 		indexesOmitted, indexEvents, indexBytes, indexParts, indexMerges, indexRuns, indexBuffered,
+		indexIngestEvents, indexIngestBytes, indexIngestRefused,
 		indexRemovedEvents, indexRemovedPartitions, indexRemovedBytes,
 	} {
 		ch <- d
@@ -123,6 +127,9 @@ func (c indexCollector) Collect(ch chan<- prometheus.Metric) {
 		ch <- prometheus.MustNewConstMetric(indexMerges, prometheus.GaugeValue, float64(st.Merges), st.Name)
 		ch <- prometheus.MustNewConstMetric(indexRuns, prometheus.GaugeValue, float64(st.RunsToMerge), st.Name)
 		ch <- prometheus.MustNewConstMetric(indexBuffered, prometheus.GaugeValue, float64(st.BufferedBytes), st.Name)
+		ch <- prometheus.MustNewConstMetric(indexIngestEvents, prometheus.CounterValue, float64(st.Ingested.Events), st.Name)
+		ch <- prometheus.MustNewConstMetric(indexIngestBytes, prometheus.CounterValue, float64(st.Ingested.Bytes), st.Name)
+		ch <- prometheus.MustNewConstMetric(indexIngestRefused, prometheus.CounterValue, float64(st.Ingested.Refused), st.Name)
 		ch <- prometheus.MustNewConstMetric(indexRemovedEvents, prometheus.CounterValue, float64(st.Removed.Events), st.Name)
 		ch <- prometheus.MustNewConstMetric(indexRemovedPartitions, prometheus.CounterValue, float64(st.Removed.Partitions), st.Name)
 		ch <- prometheus.MustNewConstMetric(indexRemovedBytes, prometheus.CounterValue, float64(st.Removed.Bytes), st.Name)

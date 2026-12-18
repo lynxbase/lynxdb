@@ -250,13 +250,33 @@ func (s *Server) handleESBulk(w http.ResponseWriter, r *http.Request) {
 		maxLineBytes = 1 << 20
 	}
 	scanner := bufio.NewScanner(body)
-	scanner.Buffer(make([]byte, 64*1024), maxLineBytes)
+	scanner.Buffer(make([]byte, 64*1024), maxLineBytes+2) // allow CRLF after a full line
+	scanner.Split(func(data []byte, atEOF bool) (int, []byte, error) {
+		n, line, err := bufio.ScanLines(data, atEOF)
+		if len(line) > maxLineBytes {
+			return 0, nil, bufio.ErrTooLong
+		}
+		return n, line, err
+	})
 
 	var items []esBulkItemResult
 	byIndex := map[string]*esIndexDocs{}
 	var order []string
 	hasErrors := false
+	// A valid item later in the same request can create the target index.
+	// Wait for appends before attributing rejected items to live indexes.
+	refused := make(map[string]int)
+	defer func() {
+		for index, n := range refused {
+			s.recordRefused("bulk", index, n)
+		}
+	}()
 	reject := func(action, index, id string, status int, errType, reason string) {
+		target := index
+		if target == "" {
+			target = defaultIndex
+		}
+		refused[target]++
 		items = append(items, makeErrorItem(action, index, id, status, errType, reason))
 		s.recordESBulkItem(action, "rejected")
 		hasErrors = true
@@ -327,6 +347,9 @@ func (s *Server) handleESBulk(w http.ResponseWriter, r *http.Request) {
 		items = append(items, esBulkItemResult{})
 	}
 	if err := scanner.Err(); err != nil {
+		for index, d := range byIndex {
+			refused[index] += len(d.items)
+		}
 		if limits.IsTooLarge(err) {
 			respondESError(w, http.StatusRequestEntityTooLarge, "request_entity_too_large", err.Error())
 			return
@@ -336,9 +359,10 @@ func (s *Server) handleESBulk(w http.ResponseWriter, r *http.Request) {
 	}
 
 	appended := 0
-	for _, index := range order {
+	for i, index := range order {
 		d := byIndex[index]
-		_, err := s.db.AppendLines(index, d.docs)
+		done, err := s.db.AppendLines(index, d.docs)
+		s.promMetrics.recordProtocol("bulk", done.IngestTotals(len(d.docs)))
 		if err == nil {
 			appended += len(d.items)
 			s.promMetrics.RecordIngest(len(d.items), len(d.docs))
@@ -346,6 +370,9 @@ func (s *Server) handleESBulk(w http.ResponseWriter, r *http.Request) {
 		}
 		s.promMetrics.RecordIngestError()
 		if appended == 0 || errors.Is(err, database.ErrLowSpace) {
+			for _, pending := range order[i+1:] {
+				refused[pending] += len(byIndex[pending].items)
+			}
 			respondIngestError(w, err)
 			for _, p := range d.items {
 				s.recordESBulkItem(p.action, "rejected")
@@ -460,6 +487,7 @@ func (s *Server) handleESIndexDoc(w http.ResponseWriter, r *http.Request) {
 	}
 	indexName, err := validateESIndexName(indexName)
 	if err != nil {
+		s.promMetrics.protocolRefused.WithLabelValues("bulk").Inc()
 		respondESError(w, http.StatusBadRequest, "invalid_index_name_exception", err.Error())
 		return
 	}
@@ -479,6 +507,7 @@ func (s *Server) handleESIndexDoc(w http.ResponseWriter, r *http.Request) {
 	}
 	var line bytes.Buffer
 	if err := json.Compact(&line, raw); err != nil || !esDocument(line.Bytes()) {
+		s.recordRefused("bulk", indexName, 1)
 		reason := "body is not a JSON object"
 		if err != nil {
 			reason = fmt.Sprintf("invalid JSON: %v", err)
@@ -488,7 +517,9 @@ func (s *Server) handleESIndexDoc(w http.ResponseWriter, r *http.Request) {
 	}
 	line.WriteByte('\n')
 
-	if _, err := s.db.AppendLines(indexName, line.Bytes()); err != nil {
+	done, err := s.db.AppendLines(indexName, line.Bytes())
+	s.promMetrics.recordProtocol("bulk", done.IngestTotals(line.Len()))
+	if err != nil {
 		s.promMetrics.RecordIngestError()
 		respondIngestError(w, err)
 		return

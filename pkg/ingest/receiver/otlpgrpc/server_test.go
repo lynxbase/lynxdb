@@ -49,6 +49,30 @@ func TestReceiver_ExportLogs_InternalError(t *testing.T) {
 	}
 }
 
+func TestExportCountsEmptyRecordsSeparatelyFromSinkErrors(t *testing.T) {
+	var exports, refused int
+	r, err := New(Config{
+		Listen:        "127.0.0.1:0",
+		ObserveExport: func(time.Duration) { exports++ },
+		RecordRefused: func(n int) { refused += n },
+	}, func(context.Context, []*event.Event) error {
+		return errors.New("sink failed")
+	}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := logsService{receiver: r}
+	if _, err := svc.Export(t.Context(), testLogsRequest("")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Export(t.Context(), testLogsRequest("one")); status.Code(err) != codes.Internal {
+		t.Fatalf("sink error: %v", err)
+	}
+	if exports != 2 || refused != 1 {
+		t.Fatalf("exports = %d, refused = %d", exports, refused)
+	}
+}
+
 func TestReceiver_TracesAndMetrics_AreUnimplemented(t *testing.T) {
 	r := startTestReceiver(t, func(context.Context, []*event.Event) error { return nil })
 	conn := dialReceiver(t, r)

@@ -9,6 +9,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
 	"github.com/lynxbase/lynxdb/internal/buildinfo"
+	"github.com/lynxbase/lynxdb/pkg/colstore"
 )
 
 // PrometheusMetrics holds the Prometheus collectors of the server.
@@ -22,6 +23,11 @@ type PrometheusMetrics struct {
 
 	queryDuration    *prometheus.HistogramVec
 	queryErrorsTotal *prometheus.CounterVec
+	queryRejected    *prometheus.CounterVec
+	ingestDuration   *prometheus.HistogramVec
+	protocolEvents   *prometheus.CounterVec
+	protocolBytes    *prometheus.CounterVec
+	protocolRefused  *prometheus.CounterVec
 
 	ingestEventsTotal          prometheus.Counter
 	ingestBatchesTotal         prometheus.Counter
@@ -76,6 +82,27 @@ func NewPrometheusMetrics() *PrometheusMetrics {
 			Name: "lynxdb_query_errors_total",
 			Help: "Total query errors by type.",
 		}, []string{"type"}),
+		queryRejected: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "lynxdb_query_rejections_total",
+			Help: "Query requests rejected with a 4xx response by reason.",
+		}, []string{"reason"}),
+		ingestDuration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
+			Name:    "lynxdb_ingest_request_duration_seconds",
+			Help:    "Time to serve an ingest request or process a syslog batch.",
+			Buckets: prometheus.ExponentialBuckets(0.001, 2, 20),
+		}, []string{"protocol"}),
+		protocolEvents: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "lynxdb_ingest_protocol_events_total",
+			Help: "Events accepted by the database by ingest protocol.",
+		}, []string{"protocol"}),
+		protocolBytes: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "lynxdb_ingest_protocol_bytes_total",
+			Help: "NDJSON input bytes and successfully loaded Parquet file bytes by ingest protocol.",
+		}, []string{"protocol"}),
+		protocolRefused: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "lynxdb_ingest_protocol_refused_total",
+			Help: "Events refused by a receiver or the database by ingest protocol.",
+		}, []string{"protocol"}),
 		ingestEventsTotal: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "lynxdb_ingest_events_total",
 			Help: "Total events ingested.",
@@ -148,6 +175,9 @@ func NewPrometheusMetrics() *PrometheusMetrics {
 		pm.mergeOutputBytes,
 		pm.queryDuration,
 		pm.queryErrorsTotal,
+		pm.queryRejected,
+		pm.ingestDuration,
+		pm.protocolEvents, pm.protocolBytes, pm.protocolRefused,
 		pm.ingestEventsTotal,
 		pm.ingestBatchesTotal,
 		pm.ingestBytesTotal,
@@ -186,6 +216,16 @@ func (pm *PrometheusMetrics) RecordQuery(resultType string, d time.Duration, err
 	if errType != "" {
 		pm.queryErrorsTotal.WithLabelValues(errType).Inc()
 	}
+}
+
+func (pm *PrometheusMetrics) observeIngestDuration(protocol string, elapsed time.Duration) {
+	pm.ingestDuration.WithLabelValues(protocol).Observe(elapsed.Seconds())
+}
+
+func (pm *PrometheusMetrics) recordProtocol(protocol string, t colstore.IngestTotals) {
+	pm.protocolEvents.WithLabelValues(protocol).Add(float64(t.Events))
+	pm.protocolBytes.WithLabelValues(protocol).Add(float64(t.Bytes))
+	pm.protocolRefused.WithLabelValues(protocol).Add(float64(t.Refused))
 }
 
 // RecordIngest counts one ingested batch of events and its bytes.

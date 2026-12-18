@@ -2,6 +2,7 @@ package pipeline
 
 import (
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/lynxbase/lynxdb/pkg/event"
@@ -46,8 +47,13 @@ func TestKeyValueParser(t *testing.T) {
 }
 
 func TestTimestampNormalizer(t *testing.T) {
+	// Freeze the clock at midnight UTC on January 1, 2000.
+	synctest.Test(t, testTimestampNormalizer)
+}
+
+func testTimestampNormalizer(t *testing.T) {
 	at := time.Date(2025, 1, 15, 8, 0, 0, 0, time.UTC)
-	year := time.Now().Year()
+	const year = 1999
 	tests := []struct {
 		raw  string
 		want time.Time

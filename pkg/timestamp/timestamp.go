@@ -37,7 +37,7 @@ func Find(line string, year int) (int64, bool) {
 }
 
 // Parse reads s as a time that fills it, in nanoseconds since the Unix
-// epoch; a syslog time is in the current year.
+// epoch. A syslog time is its latest occurrence in UTC.
 func Parse(s string) (int64, bool) {
 	t, n, ok := At(s, 0)
 
@@ -46,7 +46,7 @@ func Parse(s string) (int64, bool) {
 
 // At reads the time at the start of s and returns it in nanoseconds since
 // the Unix epoch with the length of its text. A syslog time, which names no
-// year, is in year, or in the current year when year is 0.
+// year, is in year, or its latest occurrence in UTC when year is 0.
 func At(s string, year int) (int64, int, bool) {
 	// RFC 3339, the form of most times, is read here without a further call.
 	if len(s) < 19 || s[4] != '-' {
@@ -109,7 +109,11 @@ func otherForm(s string, year int) (int64, int, bool) {
 		return accessLog(s)
 	}
 
-	return syslog(s, year)
+	t, n, ok := Syslog(s, year, time.Time{})
+	if !ok {
+		return 0, 0, false
+	}
+	return t.UnixNano(), n, true
 }
 
 // accessLog reads 02/Jan/2006:15:04:05 -0700, the time of the common and
@@ -144,11 +148,16 @@ func accessLog(s string) (int64, int, bool) {
 	return unixNanos(year, month, day, hour*3600+minute*60+second-offset, nanos), at, true
 }
 
-// syslog reads Jan _2 15:04:05, the time of BSD syslog (RFC 3164).
-func syslog(s string, year int) (int64, int, bool) {
+// Syslog reads a BSD syslog time at the start of s in the zone of now and
+// returns it and the length read. If year is zero, it chooses the latest
+// occurrence at or before now. A zero now uses the current time in UTC.
+func Syslog(s string, year int, now time.Time) (time.Time, int, bool) {
+	if len(s) < 14 {
+		return time.Time{}, 0, false
+	}
 	month := monthOf(s[0:3])
 	if month == 0 || s[3] != ' ' {
-		return 0, 0, false
+		return time.Time{}, 0, false
 	}
 	var day, at int
 	switch d4, d5 := s[4]-'0', s[5]-'0'; {
@@ -159,26 +168,70 @@ func syslog(s string, year int) (int64, int, bool) {
 	case d4 <= 9:
 		day, at = int(d4), 5
 	default:
-		return 0, 0, false
+		return time.Time{}, 0, false
 	}
 	if len(s) < at+9 || s[at] != ' ' || s[at+3] != ':' || s[at+6] != ':' {
-		return 0, 0, false
+		return time.Time{}, 0, false
 	}
 	hour, ok1 := digits2(s[at+1:])
 	minute, ok2 := digits2(s[at+4:])
 	second, ok3 := digits2(s[at+7:])
 	if !(ok1 && ok2 && ok3) || hour > 23 || minute > 59 || second > 59 {
-		return 0, 0, false
-	}
-	if year == 0 {
-		year = time.Now().Year()
-	}
-	if !validDate(year, month, day) {
-		return 0, 0, false
+		return time.Time{}, 0, false
 	}
 	nanos, at := fraction(s, at+9)
+	if year != 0 {
+		if !validDate(year, month, day) {
+			return time.Time{}, 0, false
+		}
+		return time.Date(year, time.Month(month), day, hour, minute, second, int(nanos), now.Location()), at, true
+	}
+	// Check against a leap year before searching for the last occurrence.
+	// time.Date alone would turn Feb 29 into Mar 1 in an ordinary year.
+	if !validDate(2000, month, day) {
+		return time.Time{}, 0, false
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	for year := now.Year(); ; year-- {
+		if !validDate(year, month, day) {
+			continue
+		}
+		t := time.Date(year, time.Month(month), day, hour, minute, second, int(nanos), now.Location())
+		if now.Location() != time.UTC {
+			// A local clock can skip a time or show it twice at a zone transition.
+			if t.Day() != day || t.Hour() != hour || t.Minute() != minute {
+				continue
+			}
+			t = latestFold(t, now)
+		}
+		if !t.After(now) {
+			return t, at, true
+		}
+	}
+}
 
-	return unixNanos(year, month, day, hour*3600+minute*60+second, nanos), at, true
+// latestFold picks the later eligible instant when the clock repeats.
+// time.Date may return either side of the change in offset.
+func latestFold(t, now time.Time) time.Time {
+	start, end := t.ZoneBounds()
+	_, offset := t.Zone()
+	if !end.IsZero() && end.Sub(t) <= 24*time.Hour {
+		_, next := end.Zone()
+		later := t.Add(time.Duration(offset-next) * time.Second)
+		if !later.Before(end) && !later.After(now) {
+			return later
+		}
+	}
+	if t.After(now) && !start.IsZero() && t.Sub(start) <= 24*time.Hour {
+		_, prev := start.Add(-time.Nanosecond).Zone()
+		earlier := t.Add(time.Duration(offset-prev) * time.Second)
+		if earlier.Before(start) {
+			return earlier
+		}
+	}
+	return t
 }
 
 func digits2(s string) (int, bool) {

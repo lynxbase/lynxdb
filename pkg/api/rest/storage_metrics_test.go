@@ -104,6 +104,9 @@ func TestIndexMetricsLimit(t *testing.T) {
 	if n := m["lynxdb_storage_pending_write_bytes"].GetMetric()[0].GetGauge().GetValue(); n != 3 {
 		t.Fatalf("pending bytes %v, want 3 from the omitted index", n)
 	}
+	if n := len(m["lynxdb_ingest_index_events_total"].GetMetric()); n != maxMetricIndexes {
+		t.Fatalf("reported ingest for %d indexes", n)
+	}
 	if n := len(m["lynxdb_storage_bytes"].GetMetric()); n != maxMetricIndexes {
 		t.Fatalf("reported %d indexes", n)
 	}

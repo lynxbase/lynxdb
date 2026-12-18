@@ -21,6 +21,29 @@ Packages with `Benchmark` functions: `pkg/vec`, `pkg/colstore`,
 `pkg/ingest/pipeline`. Compare runs with `benchstat`, and use `-count` of 5 or
 more.
 
+### Word postings and sparse merges
+
+Run the search and storage benchmarks separately on each revision with the
+same Go version and `GOMAXPROCS`. Save each run to a separate file and
+compare the files with `benchstat before.txt after.txt`.
+
+```bash
+go test ./pkg/colstore/exec -run '^$' -bench '^BenchmarkOrWordSearchPostings$' -benchmem -benchtime=100ms -count=10
+go test ./pkg/colstore/part -run '^$' -bench '^BenchmarkMergeRangeSparse$' -benchmem -benchtime=1x -count=10
+go test ./pkg/colstore -run '^$' -bench '^BenchmarkCompactSparse$' -benchmem -benchtime=1x -count=10
+```
+
+The search benchmark counts matches and projects timestamps with one worker.
+Compare `rows/op` first. The directory, list and text counters show where
+the executor found the matches.
+
+Both storage benchmarks interleave two runs of 16,384 rows with 8, 128 or
+256 half-full integer fields. `MB-held/run` measures live heap above a
+baseline after forcing GC at output writes in a separate merge.
+`MB-heap-peak` samples the increase in heap objects during compaction every
+millisecond, including unswept garbage. Use the operating system's counters
+to measure resident memory.
+
 ## JSONBench
 
 The [JSONBench](https://github.com/ClickHouse/JSONBench) dataset is a stream

@@ -42,16 +42,19 @@ func NewText(format string) (*Text, error) {
 }
 
 // syslogMessages reads the text of each event as a syslog message, as the
-// syslog receiver does, taking the time of an RFC 3164 message in UTC and
-// the current year. A line that is not one is left to the rest of the
-// pipeline.
+// syslog receiver does, taking the time of an RFC 3164 message in UTC.
+// Other lines are left to the rest of the pipeline.
 type syslogMessages struct{}
 
 func (syslogMessages) Process(events []*event.Event) ([]*event.Event, error) {
-	year := time.Now().UTC().Year()
+	now := time.Now().UTC()
 	for _, ev := range events {
 		if dialect := syslog.Detect(ev.Raw); dialect != syslog.Raw {
-			_ = syslog.Parse(ev, ev.Raw, dialect, time.UTC, year)
+			host := ev.Host
+			_ = syslog.ParseAt(ev, ev.Raw, dialect, now)
+			if host != "" {
+				ev.Host = host // X-Host takes precedence over the syslog header.
+			}
 		}
 	}
 
@@ -89,7 +92,13 @@ const (
 // lines, a few megabytes at a time; emit must not keep the slice.
 func (t *Text) Read(r io.Reader, emit func(ndjson []byte) error) error {
 	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 64*1024), maxLineBytes)
+	sc.Buffer(make([]byte, 64*1024), maxLineBytes+2) // include CRLF
+
+	return t.ReadScanner(sc, emit)
+}
+
+// ReadScanner is Read with a caller-supplied line scanner.
+func (t *Text) ReadScanner(sc *bufio.Scanner, emit func(ndjson []byte) error) error {
 	var out []byte
 	pending := make([]*event.Event, 0, textBatch)
 	flushText := func() error {
@@ -108,6 +117,9 @@ func (t *Text) Read(r io.Reader, emit func(ndjson []byte) error) error {
 		return nil
 	}
 	for sc.Scan() {
+		if len(sc.Bytes()) > maxLineBytes {
+			return fmt.Errorf("read: line exceeds %d bytes", maxLineBytes)
+		}
 		line := bytes.TrimRight(sc.Bytes(), "\r")
 		trimmed := bytes.TrimLeft(line, " \t")
 		switch {

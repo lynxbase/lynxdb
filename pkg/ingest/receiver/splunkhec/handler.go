@@ -24,6 +24,8 @@ type Config struct {
 	AckStore           *AckStore
 	AckFlush           func(context.Context) error
 	RespondIngestError func(http.ResponseWriter, error)
+	// RecordRefused counts events discarded before submission.
+	RecordRefused func(count int)
 }
 
 type Handler struct {
@@ -155,6 +157,18 @@ func (b *batcher) flush() error {
 	return err
 }
 
+// recordRefused reports to RecordRefused the lines that were rejected and the
+// events of a batch that was never submitted, such as when the body fails
+// part way through.
+func (b *batcher) recordRefused(skipped int) {
+	if b.h.cfg.RecordRefused == nil {
+		return
+	}
+	if n := skipped + len(b.batch); n > 0 {
+		b.h.cfg.RecordRefused(n)
+	}
+}
+
 // scan reads the body line by line and turns each non-empty line into an
 // event. It returns the number of lines build rejected.
 func (h *Handler) scan(r *http.Request, build func(string) (*event.Event, bool)) (int, error) {
@@ -163,6 +177,7 @@ func (h *Handler) scan(r *http.Request, build func(string) (*event.Event, bool))
 
 	b := &batcher{h: h, ctx: r.Context(), batch: make([]*event.Event, 0, h.cfg.MaxBatchSize)}
 	skipped := 0
+	defer func() { b.recordRefused(skipped) }()
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" {
@@ -202,6 +217,7 @@ func (h *Handler) scanObjects(r *http.Request, build func([]byte) (*event.Event,
 	b := &batcher{h: h, ctx: r.Context(), batch: make([]*event.Event, 0, h.cfg.MaxBatchSize)}
 	sc := newObjectScanner(r.Body, h.cfg.MaxLineBytes)
 	skipped, reread := 0, 0
+	defer func() { b.recordRefused(skipped) }()
 	oneLine := false
 	for {
 		more, err := sc.skipSpace()

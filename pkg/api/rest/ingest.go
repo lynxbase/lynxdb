@@ -228,6 +228,7 @@ func (s *Server) handleIngestEvents(w http.ResponseWriter, r *http.Request) {
 	var appendErr error
 	readErr := readLines(body, func(lines []byte) error {
 		done, err := s.db.AppendObjects(index, lines)
+		s.promMetrics.recordProtocol("native", done.IngestTotals(len(lines)))
 		accepted, rejected, expired = accepted+done.Rows, rejected+done.Rejected, expired+done.Expired
 		size += len(lines)
 		appendErr = err
@@ -298,7 +299,7 @@ func (s *Server) handleIngestRaw(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	conv, err := ndjson.NewText("")
+	conv, err := ndjson.NewText("syslog")
 	if err != nil {
 		respondInternalError(w, err.Error())
 		return
@@ -309,6 +310,7 @@ func (s *Server) handleIngestRaw(w http.ResponseWriter, r *http.Request) {
 	var appendErr error
 	readErr := conv.Read(r.Body, func(chunk []byte) error {
 		done, err := s.db.AppendLines(index, chunk)
+		s.promMetrics.recordProtocol("native", done.IngestTotals(len(chunk)))
 		accepted += int(done.Rows)
 		failed += int(done.Rejected)
 		expired += int(done.Expired)
@@ -413,6 +415,7 @@ func (s *Server) handleIngestParquet(w http.ResponseWriter, r *http.Request, ind
 		}
 		return
 	}
+	s.promMetrics.recordProtocol("native", colstore.IngestTotals{Events: done.Rows, Bytes: counted.n, Refused: done.Expired})
 	s.promMetrics.RecordIngest(int(done.Rows), int(counted.n))
 	resp := map[string]interface{}{
 		"accepted": done.Rows,

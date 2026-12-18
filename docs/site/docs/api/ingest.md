@@ -2,7 +2,7 @@
 sidebar_position: 2
 title: REST API log ingestion and indexes
 sidebar_label: Ingest
-description: NDJSON and Parquet event ingest, raw log text ingest, and the calls that create, describe and list indexes.
+description: NDJSON and Parquet event ingest, raw log text ingest, and how to create, inspect and delete indexes or change their retention.
 ---
 
 # Ingest API
@@ -149,11 +149,12 @@ Each header holds at most 256 characters; a longer one answers `400 VALIDATION_E
 - Any other line becomes an event with the line in `_raw`, the labels as `source`, `sourcetype` and `host`, and:
   - its timestamp as `_time`: the first time that starts at the beginning of the line or after a space, tab, quote, `[`, `(`, `>` or `=` within its first 100 bytes. A time is written in one of three forms, its seconds with or without a fraction after a point or a comma:
     - RFC 3339, with `T` or a space between date and time, and `Z`, an offset with or without a colon, or no zone, which is UTC: `2026-11-17T08:00:00Z`, `2026-11-17T08:00:00.123+01:00`, `2026-11-17 08:00:00,123`;
-    - syslog, in the current year and UTC: `Nov 17 08:00:00`, `Nov  7 08:00:00`;
+    - syslog, using the latest occurrence at or before receipt in UTC: `Nov 17 08:00:00`, `Nov  7 08:00:00`;
     - access log: `17/Nov/2026:08:00:00 +0000`.
 
     A line without one gets the time it arrived;
   - its `key=value` pairs as fields. Integers, decimals and `true`/`false` keep their type, so `status>=500` compares numbers.
+- Syslog messages also yield the [syslog fields](../configuration/syslog.md#extracted-fields). `X-Host` overrides the host in the message.
 - Blank lines are skipped. A line longer than 1 MiB ends the request.
 
 ```bash
@@ -198,8 +199,8 @@ curl -s localhost:3100/api/v1/indexes
 {
   "data": {
     "indexes": [
-      {"name": "backend", "events": 26, "bytes": 3978, "parts": 1, "merges_running": 0, "runs_to_merge": 0, "first_event": "2026-02-10T08:12:03.045Z", "last_event": "2026-02-10T10:45:00.5Z", "sort_key": [], "time_fields": ["_time", "timestamp", "@timestamp", "time", "ts"], "partition": "1d", "retention_size": "0", "part_dictionary": false, "word_index": true},
-      {"name": "main", "events": 1000, "bytes": 46638, "parts": 2, "merges_running": 0, "runs_to_merge": 2, "first_event": "2025-01-15T08:00:00.105Z", "last_event": "2026-11-17T15:43:40.839562Z", "sort_key": [], "time_fields": ["_time", "timestamp", "@timestamp", "time", "ts"], "partition": "1d", "retention_size": "0", "part_dictionary": false, "word_index": true}
+      {"name": "backend", "events": 26, "bytes": 3978, "parts": 1, "merges_running": 0, "runs_to_merge": 0, "first_event": "2026-02-10T08:12:03.045Z", "last_event": "2026-02-10T10:45:00.5Z", "sort_key": [], "time_fields": ["_time", "timestamp", "@timestamp", "time", "ts"], "partition": "1d", "retention": "7d", "retention_size": "0", "part_dictionary": false, "word_index": true},
+      {"name": "main", "events": 1000, "bytes": 46638, "parts": 2, "merges_running": 0, "runs_to_merge": 2, "first_event": "2025-01-15T08:00:00.105Z", "last_event": "2026-11-17T15:43:40.839562Z", "sort_key": [], "time_fields": ["_time", "timestamp", "@timestamp", "time", "ts"], "partition": "1d", "retention": "7d", "retention_size": "0", "part_dictionary": false, "word_index": true}
     ]
   }
 }
@@ -215,6 +216,8 @@ curl -s localhost:3100/api/v1/indexes
 | `runs_to_merge` | Sorted runs that background merging is still to merge, those of a past partition that waits for events to stop arriving included; the index is quiet when this and `merges_running` are both 0 |
 | `writes_by_tier` | What the parts written since the index was opened held, by tier: `tier` 0 for the runs that flushes write and higher for merges, with every tier above 7 counted as 7; `parts`, `rows` and `blocks`; `blocks_copied`, the blocks a merge took over as their source stored them; `blocks_listed`, those whose lists of words were built. Absent before the first write |
 | `first_event`, `last_event` | Times of the earliest and latest event; absent for an index without stored events |
+| `retention` | Effective age limit for this index. `0s` disables age-based expiry. |
+| `retention_override` | Explicit age limit, including `0s`. Absent when the index follows the server default. |
 | `sort_key`, `time_fields`, `partition`, `retention_size`, `part_dictionary`, `word_index` | The settings of the index, see [`PUT /indexes/{index}`](#put-indexesindex) |
 
 Query an index with `source=<name>`:
@@ -234,7 +237,7 @@ curl -s localhost:3100/api/v1/indexes/bluesky
 ```
 
 ```json
-{"data": {"name": "bluesky", "events": 2, "bytes": 889, "filter_bytes": 32, "parts": 1, "merges_running": 0, "runs_to_merge": 0, "first_event": "2024-11-21T16:25:49.000167Z", "last_event": "2024-11-21T16:25:49.00028Z", "sort_key": ["kind", "commit.operation", "commit.collection", "did"], "time_fields": ["time_us"], "partition": "1d", "retention_size": "0", "part_dictionary": false, "word_index": true}}
+{"data": {"name": "bluesky", "events": 2, "bytes": 889, "filter_bytes": 32, "parts": 1, "merges_running": 0, "runs_to_merge": 0, "first_event": "2024-11-21T16:25:49.000167Z", "last_event": "2024-11-21T16:25:49.00028Z", "sort_key": ["kind", "commit.operation", "commit.collection", "did"], "time_fields": ["time_us"], "partition": "1d", "retention": "7d", "retention_size": "0", "part_dictionary": false, "word_index": true}}
 ```
 
 An index that does not exist answers `404 NOT_FOUND`.
@@ -250,7 +253,7 @@ curl -s -X PUT localhost:3100/api/v1/indexes/bluesky \
 ```
 
 ```json
-{"data": {"name": "bluesky", "events": 0, "bytes": 0, "filter_bytes": 0, "parts": 0, "merges_running": 0, "runs_to_merge": 0, "sort_key": ["kind", "commit.operation", "commit.collection", "did"], "time_fields": ["time_us"], "partition": "1d", "retention_size": "0", "part_dictionary": false, "word_index": true}}
+{"data": {"name": "bluesky", "events": 0, "bytes": 0, "filter_bytes": 0, "parts": 0, "merges_running": 0, "runs_to_merge": 0, "sort_key": ["kind", "commit.operation", "commit.collection", "did"], "time_fields": ["time_us"], "partition": "1d", "retention": "7d", "retention_size": "0", "part_dictionary": false, "word_index": true}}
 ```
 
 | Setting | Default | Value |
@@ -258,19 +261,50 @@ curl -s -X PUT localhost:3100/api/v1/indexes/bluesky \
 | `sort_key` | `storage.sort_key` | Up to 32 field paths whose values order the rows of the index, the first the most significant; `[]` orders them by time |
 | `time_fields` | `storage.time_fields` | Up to 32 field paths whose value becomes the time of an event, tried in their order |
 | `partition` | `storage.partition` | The span of time whose events are kept apart, from `1m` to `366d`, such as `1h` or `1d`; retention drops whole partitions |
+| `retention` | Server `retention` | Age limit such as `365d` or `6h`. Set `0` to disable age-based expiry. Size limits still apply. |
 | `retention_size` | `0` | Maximum committed part bytes for this index, as bytes or a size such as `20gb`. Zero disables the index limit. [Size retention](../operations/retention.md#limit-storage-by-size) can remove the last partition. |
 | `part_dictionary` | `storage.part_dictionary` | `true` keeps one dictionary per part for the string columns whose values repeat across its blocks, `false` none; see [Part dictionary](../configuration/storage.md#part-dictionary) for what it costs and gains |
 | `word_index` | `storage.word_index` | `true` keeps in each block lists of the rows of the frequent words of large text columns, `false` none; see [Word index](../configuration/storage.md#word-index) |
 
 Every setting is optional, and the body may be left out. A field path names a nested member by its path, such as `commit.collection`; it has no empty segment and no control character, and a list names it once.
 
-The call answers `201` when it creates the index. The settings of an index do not change: on an index that exists, the call answers `200` with the index when the index has every setting the body gives, and `409 CONFLICT`, naming the first setting that differs, otherwise:
+A new index returns `201`. For an existing index, `PUT` returns `200` if all supplied settings match or `409 CONFLICT` if any differ. Use [PATCH](#patch-indexesindex) to change retention.
 
 ```json
-{"error": {"code": "CONFLICT", "message": "columnar: the index exists with other settings: index bluesky has sort_key [kind commit.operation commit.collection did], not [did]", "suggestion": "The settings of an index do not change; create another index for another design."}}
+{"error": {"code": "CONFLICT", "message": "columnar: the index exists with other settings: index bluesky has sort_key [kind commit.operation commit.collection did], not [did]", "suggestion": "Use PATCH to change retention. Other settings require a new index."}}
 ```
 
 It needs `ingest` or `admin` scope when authentication is on.
+
+## PATCH /indexes/\{index\}
+
+Change the age limit of an existing index without restarting the server. With authentication on, this requires `admin` scope.
+
+```bash
+curl -s -X PATCH localhost:3100/api/v1/indexes/audit \
+  -H 'Content-Type: application/json' \
+  -d '{"retention":"365d"}'
+```
+
+Send only `retention`. Use `{"retention":0}` to disable expiry by age or `{"retention":null}` to resume following the server setting. A successful request returns `200` with the updated [index](#get-indexesindex). A missing index returns `404 NOT_FOUND`.
+
+New ingest requests use the updated limit immediately. Shortening it permanently removes expired partitions on the next [retention pass](../operations/retention.md#how-retention-works).
+
+## DELETE /indexes/\{index\}
+
+Permanently remove the index, its events and its settings. With authentication on, this requires `admin` scope. Stop writers first if the index should stay deleted.
+
+```bash
+curl -s -X DELETE localhost:3100/api/v1/indexes/old-staging
+```
+
+```json
+{"data":{"index":"old-staging","events":26,"bytes":3978}}
+```
+
+The `200` response counts buffered and committed events. `bytes` counts committed part files, as in [GET /indexes](#get-indexes). A missing index returns `404 NOT_FOUND`.
+
+Running queries keep their snapshots. Disk space for open parts becomes available when the last reader releases them. New queries see a missing index. As with any absent index, an explicit source name returns `404` except for `main`, which reads as empty. Ingesting a new event under the same name creates an index with server defaults.
 
 ## POST /indexes/\{index\}/compact
 
@@ -324,7 +358,7 @@ With authentication on, listing requires `query` or `admin`. All three changes r
 | HTTP | Code | When |
 |---|---|---|
 | 400 | `VALIDATION_ERROR` | An invalid index name or index setting, an `X-Index`, `X-Source`, `X-Source-Type` or `X-Host` header longer than 256 characters, `binary_as_string` other than `true` or `false`, or `cores` other than a positive integer |
-| 400 | `INVALID_JSON` | The body of `PUT /indexes/{index}` is not a JSON object of the settings |
+| 400 | `INVALID_JSON` | Invalid index settings object in `PUT` or `PATCH /indexes/{index}` |
 | 400 | `INVALID_REQUEST` | The body could not be read, or a Parquet body is not a file that loads; nothing of it was stored |
 | 400 | | The `Content-Encoding` is not `gzip`, `zstd` or `snappy`: `{"error": {"type": "invalid_request", ...}, "status": 400}` |
 | 401 | `AUTH_REQUIRED`, `INVALID_TOKEN` | Missing or wrong credentials |

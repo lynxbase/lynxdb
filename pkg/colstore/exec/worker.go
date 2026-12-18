@@ -927,6 +927,8 @@ func (w *worker) earlyWordMode(p *pred) earlyMode {
 				return earlySkip
 			}
 			p = open
+		case predNot:
+			p = p.args[0]
 		case predStr:
 			switch w.decideCheap(p) {
 			case none, all:
@@ -957,6 +959,8 @@ func countsWords(q *query) bool {
 
 func countsWordsPred(p *pred) bool {
 	switch p.kind {
+	case predNot:
+		return countsWordsPred(p.args[0])
 	case predStr:
 		return p.exact || p.prefixed
 	case predAnd:

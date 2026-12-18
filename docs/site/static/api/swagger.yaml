@@ -562,7 +562,7 @@ paths:
       operationId: listIndexes
       tags: [Schema]
       summary: List indexes
-      description: Any valid key can call it.
+      description: Requires `query` scope.
       responses:
         '200':
           description: Indexes
@@ -582,7 +582,7 @@ paths:
       operationId: getIndex
       tags: [Schema]
       summary: Describe an index with its settings
-      description: Any valid key can call it.
+      description: Requires `query` scope.
       responses:
         '200':
           description: The index
@@ -597,12 +597,9 @@ paths:
       tags: [Schema]
       summary: Create an index with its own settings
       description: |
-        Creates the index with the sort key, time fields, partition span and part dictionary setting of the
-        body; a setting left out takes the server's `storage.*` setting. The settings are written to the
-        index's directory before the index takes events and stay with the index across restarts and changes
-        to the configuration.
-        Repeating the call answers `200` with the index when it has every setting the body gives, and `409`
-        when it has another; the settings of an index do not change. Needs `ingest` or `admin` scope.
+        Omitted storage settings take their defaults at creation. An index without a retention override
+        follows the server age limit. Repeating the call returns `200` for matching settings or `409`
+        for a conflict. Use PATCH to change retention. Requires `ingest` or `admin` scope.
       requestBody:
         content:
           application/json:
@@ -633,6 +630,70 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '409':
           $ref: '#/components/responses/Conflict'
+        '503':
+          $ref: '#/components/responses/WriteUnavailable'
+    patch:
+      operationId: updateIndexRetention
+      tags: [Schema]
+      summary: Change the age limit of an existing index
+      description: Requires `admin` scope. Ingest uses the new limit immediately. The next retention pass permanently deletes expired partitions.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [retention]
+              properties:
+                retention:
+                  $ref: '#/components/schemas/IndexRetention'
+      responses:
+        '200':
+          description: The updated index
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IndexResponse'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/WriteUnavailable'
+    delete:
+      operationId: deleteIndex
+      tags: [Schema]
+      summary: Permanently remove an index, its settings and all its events
+      description: Requires `admin` scope. Running queries keep their snapshots. New events can recreate the index with server defaults.
+      responses:
+        '200':
+          description: Removed events including buffered rows, and bytes of committed parts
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: object
+                    required: [index, events, bytes]
+                    properties:
+                      index: {type: string}
+                      events: {type: integer, format: int64, minimum: 0}
+                      bytes: {type: integer, format: int64, minimum: 0}
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
         '503':
           $ref: '#/components/responses/WriteUnavailable'
 
@@ -2409,6 +2470,14 @@ components:
         partition:
           type: string
           description: Span of time whose events the index keeps apart, such as `1d` or `1h0m0s`
+        retention:
+          type: string
+          description: Effective age limit, or `0s` for no age limit
+          example: 7d
+        retention_override:
+          type: string
+          description: Present only if the index has an explicit age limit, including `0s`
+          example: 365d
         retention_size:
           type: string
           description: Limit on committed index bytes, or `0` for no index limit
@@ -2424,6 +2493,14 @@ components:
       properties:
         data:
           $ref: '#/components/schemas/Index'
+    IndexRetention:
+      description: Duration such as `365d` or `6h`. Zero disables age expiry. Null selects the server default. Size limits still apply.
+      oneOf:
+        - type: string
+          nullable: true
+          example: 365d
+        - type: integer
+          enum: [0]
     IndexSettingsRequest:
       type: object
       additionalProperties: false
@@ -2443,6 +2520,8 @@ components:
         partition:
           type: string
           description: A span from one minute to 366 days, such as `1h` or `1d`. Default `storage.partition`
+        retention:
+          $ref: '#/components/schemas/IndexRetention'
         retention_size:
           description: Maximum committed bytes before retention removes the oldest partitions. Zero disables the index limit.
           oneOf:

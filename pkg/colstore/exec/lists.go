@@ -248,8 +248,8 @@ func (w *worker) entryCodes(path int) (*vec.Column, error) {
 
 // directoryCount returns the rows of the open block that p passes when the
 // directory of an index of words holds their number: p reduces, after peeling
-// settled branches of And and Or, to a single listed whole word or single-word
-// settled prefix.
+// settled branches of And and Or, to a listed word, a single-word settled
+// prefix or the complement of either.
 func (w *worker) directoryCount(p *pred) (int, bool, error) {
 	if w.shared != nil || p == nil || w.x.scanText {
 		return 0, false, nil
@@ -307,6 +307,22 @@ func (w *worker) directoryCount(p *pred) (int, bool, error) {
 				return 0, false, nil
 			}
 			p = open
+		case predNot:
+			n, ok, err := w.directoryCount(p.args[0])
+			if !ok || err != nil {
+				return 0, false, err
+			}
+			rows := w.rows
+			if p.within {
+				// A field negation has a single match child. Its directory
+				// counts matching rows among the strings at this path.
+				rows = w.ref(p.path, vec.KindString).Count
+			}
+			if n > rows {
+				return 0, false, part.ErrCorrupt
+			}
+
+			return rows - n, true, nil
 		case predStr:
 			if p.prefixed {
 				x, _, lo, hi, ok, err := w.listedPrefix(p)

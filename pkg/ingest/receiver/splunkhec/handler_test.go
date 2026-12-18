@@ -234,8 +234,11 @@ func TestHandler_Event_TimeAsString_Stored(t *testing.T) {
 
 func TestHandler_Event_TimeNotANumber_Skipped(t *testing.T) {
 	for _, tm := range []string{`"yesterday"`, `""`, `"NaN"`, `"Inf"`, `"null"`, `"0x10"`, `"1e400"`, `true`, `[1700000000]`} {
-		submitted := 0
-		h := NewHandler(Config{Auth: AuthConfig{Check: acceptAll}}, func(_ context.Context, events []*event.Event) error {
+		var submitted, refused int
+		h := NewHandler(Config{
+			Auth:          AuthConfig{Check: acceptAll},
+			RecordRefused: func(n int) { refused += n },
+		}, func(_ context.Context, events []*event.Event) error {
 			submitted += len(events)
 			return nil
 		})
@@ -248,6 +251,9 @@ func TestHandler_Event_TimeNotANumber_Skipped(t *testing.T) {
 		var resp map[string]interface{}
 		if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
 			t.Fatal(err)
+		}
+		if refused != 1 {
+			t.Errorf("time %s: refused %d events, want 1", tm, refused)
 		}
 		if submitted != 0 || resp["skipped_lines"] != float64(1) {
 			t.Errorf("time %s: submitted %d events, skipped_lines = %v; want 0 and 1", tm, submitted, resp["skipped_lines"])

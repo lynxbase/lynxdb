@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"net/http/pprof"
@@ -40,6 +41,7 @@ type Server struct {
 	runtimeCfg       *config.Config
 	cfgMu            sync.RWMutex
 	httpServer       *http.Server
+	observeHTTP      func(http.Handler) http.Handler
 	listenAddr       atomic.Value  // stores resolved listen address (string)
 	ready            chan struct{} // closed when server is ready to accept requests
 	stopping         chan struct{} // closed when shutdown begins
@@ -174,6 +176,7 @@ func PrepareServer(cfg Config) (*Server, error) {
 
 	promMetrics := NewPrometheusMetrics()
 	s.promMetrics = promMetrics
+	httpMetrics := newHTTPMetrics(promMetrics)
 	s.dbCfg.WriteObserver = promMetrics
 	promMetrics.SetListenerUp("es", false)
 	promMetrics.SetListenerUp("otlp_http", false)
@@ -184,13 +187,16 @@ func PrepareServer(cfg Config) (*Server, error) {
 		if !cfg.Syslog.TLS {
 			tlsCfg = nil
 		}
+		metrics := syslogrecv.NewMetrics(promMetrics.Registry())
+		metrics.ObserveBatch = func(d time.Duration) { promMetrics.observeIngestDuration("syslog", d) }
+		metrics.RecordRefused = func(index string, n int) { s.recordRefused("syslog", index, n) }
 		syslogReceiver, err := syslogrecv.New(
 			cfg.Syslog,
 			dbSink{s: s},
 			ingestPipelineForConfig(cfg.Ingest),
 			tlsCfg,
 			cfg.Logger,
-			syslogrecv.NewMetrics(promMetrics.Registry()),
+			metrics,
 		)
 		if err != nil {
 			return nil, fmt.Errorf("syslog receiver: %w", err)
@@ -200,18 +206,22 @@ func PrepareServer(cfg Config) (*Server, error) {
 
 	if cfg.Ingest.OTLP.HTTPListen != "" {
 		otlpCfg := otlphttp.Config{
-			Listen: cfg.Ingest.OTLP.HTTPListen,
+			RecordRefused: s.recordOTLPRefused,
+			Listen:        cfg.Ingest.OTLP.HTTPListen,
 			Limits: limits.Config{
 				MaxCompressedBytes:   int64(cfg.Ingest.Limits.MaxCompressedBodyBytes),
 				MaxDecompressedBytes: int64(cfg.Ingest.Limits.MaxDecompressedBodyBytes),
 			},
 		}
-		if s.keyStore != nil {
-			otlpCfg.Middleware = s.otlpHTTPAuth
+		otlpCfg.Middleware = func(next http.Handler) http.Handler {
+			if s.keyStore != nil {
+				next = s.otlpHTTPAuth(next)
+			}
+			return httpMetrics.observe(nil, next)
 		}
 		otlpReceiver, err := otlphttp.New(
 			otlpCfg,
-			s.submitPipelineEvents,
+			s.submitOTLP,
 			cfg.Logger,
 			promMetrics,
 		)
@@ -221,9 +231,15 @@ func PrepareServer(cfg Config) (*Server, error) {
 		s.otlpHTTPReceiver = otlpReceiver
 	}
 	if cfg.Ingest.OTLP.GRPCListen != "" {
+		grpcMaxRecvBytes := int64(cfg.Ingest.OTLP.GRPCMaxRecvBytes)
+		if grpcMaxRecvBytes < 0 || grpcMaxRecvBytes > math.MaxInt32 {
+			return nil, fmt.Errorf("invalid ingest.otlp.grpc_max_recv_bytes %d: must be between 0 and %d", grpcMaxRecvBytes, math.MaxInt32)
+		}
 		otlpCfg := otlpgrpc.Config{
-			Listen:       cfg.Ingest.OTLP.GRPCListen,
-			MaxRecvBytes: int(cfg.Ingest.OTLP.GRPCMaxRecvBytes),
+			RecordRefused: s.recordOTLPRefused,
+			ObserveExport: func(d time.Duration) { promMetrics.observeIngestDuration("otlp", d) },
+			Listen:        cfg.Ingest.OTLP.GRPCListen,
+			MaxRecvBytes:  int(grpcMaxRecvBytes),
 		}
 		if s.keyStore != nil {
 			otlpCfg.UnaryInterceptor = s.otlpGRPCAuth
@@ -231,7 +247,7 @@ func PrepareServer(cfg Config) (*Server, error) {
 		otlpReceiver, err := otlpgrpc.New(
 			otlpCfg,
 			func(ctx context.Context, events []*event.Event) error {
-				err := s.submitPipelineEvents(ctx, events)
+				err := s.submitOTLP(ctx, events)
 				if errors.Is(err, database.ErrLowSpace) {
 					return status.Error(codes.Unavailable, database.ErrLowSpace.Error())
 				}
@@ -267,6 +283,7 @@ func PrepareServer(cfg Config) (*Server, error) {
 	s.esStubs = esStubs
 
 	mux := http.NewServeMux()
+	s.observeHTTP = func(next http.Handler) http.Handler { return httpMetrics.observe(mux, next) }
 
 	mux.Handle("GET /metrics", s.metricsHandler())
 
@@ -301,6 +318,8 @@ func PrepareServer(cfg Config) (*Server, error) {
 	mux.HandleFunc("GET /api/v1/indexes", s.handleListIndexes)
 	mux.HandleFunc("GET /api/v1/indexes/{index}", s.handleGetIndex)
 	mux.HandleFunc("PUT /api/v1/indexes/{index}", s.handleCreateIndex)
+	mux.HandleFunc("PATCH /api/v1/indexes/{index}", s.handlePatchIndex)
+	mux.HandleFunc("DELETE /api/v1/indexes/{index}", s.handleDeleteIndex)
 	mux.HandleFunc("GET /api/v1/indexes/{index}/columns", s.handleIndexColumns)
 	mux.HandleFunc("POST /api/v1/indexes/{index}/compact", s.handleCompactIndex)
 	mux.HandleFunc("GET /api/v1/indexes/{index}/partitions", s.handleListPartitions)
@@ -444,6 +463,10 @@ func (s *Server) openDatabase() error {
 		return fmt.Errorf("open database: %w", err)
 	}
 	s.db = db
+	s.promMetrics.registry.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+		Name: "lynxdb_queries_running",
+		Help: "Queries holding an execution slot, including jobs and streams.",
+	}, func() float64 { return float64(db.ActiveQueries()) }))
 	s.promMetrics.CountExpired(db.Expired)
 	s.promMetrics.CountRemovedBySize(db.RemovedBySize)
 	s.promMetrics.registerStorage(db)
@@ -471,7 +494,7 @@ func (s *Server) Start(ctx context.Context) error {
 		ln = tls.NewListener(ln, s.tlsConfig)
 	}
 	s.listenAddr.Store(ln.Addr().String())
-	s.httpServer.Handler = s.admitRequests(s.httpServer.Handler)
+	s.httpServer.Handler = s.observeHTTP(s.admitRequests(s.httpServer.Handler))
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	served := make(chan error, 1)
@@ -615,12 +638,26 @@ func (s *Server) closeDB() {
 type dbSink struct{ s *Server }
 
 func (d dbSink) Write(events []*event.Event) error {
-	return d.s.submitEvents(context.Background(), events)
+	return d.s.submitEvents("syslog", events)
+}
+
+// recordRefused counts only events that never reached an append.
+func (s *Server) recordRefused(protocol, index string, count int) {
+	s.promMetrics.protocolRefused.WithLabelValues(protocol).Add(float64(count))
+	s.db.RecordRefused(index, int64(count))
+}
+
+func (s *Server) recordOTLPRefused(n int) { s.recordRefused("otlp", database.DefaultSource, n) }
+
+func (s *Server) submitOTLP(_ context.Context, events []*event.Event) error {
+	return s.submitPipelineEvents("otlp", events)
 }
 
 // submitEvents adds decoded events to the indexes they name.
-func (s *Server) submitEvents(_ context.Context, events []*event.Event) error {
-	if err := s.db.AppendEvents(events); err != nil {
+func (s *Server) submitEvents(protocol string, events []*event.Event) error {
+	totals, err := s.db.AppendEventsWithStats(events)
+	s.promMetrics.recordProtocol(protocol, totals)
+	if err != nil {
 		s.promMetrics.RecordIngestError()
 		if errors.Is(err, database.ErrLowSpace) {
 			return database.ErrLowSpace
@@ -632,12 +669,15 @@ func (s *Server) submitEvents(_ context.Context, events []*event.Event) error {
 	return nil
 }
 
-func (s *Server) submitPipelineEvents(ctx context.Context, events []*event.Event) error {
+func (s *Server) submitPipelineEvents(protocol string, events []*event.Event) error {
 	processed, err := ingestPipelineForConfig(s.currentIngestConfig()).Process(events)
 	if err != nil {
+		for _, e := range events {
+			s.recordRefused(protocol, e.Index, 1)
+		}
 		return err
 	}
-	return s.submitEvents(ctx, processed)
+	return s.submitEvents(protocol, processed)
 }
 
 // checkSplunkToken accepts a Splunk HEC token that is an API key with the
@@ -663,7 +703,8 @@ func (s *Server) splunkHECHandler() *splunkhec.Handler {
 		AckStore:           s.splunkAckStore,
 		AckFlush:           func(context.Context) error { return s.db.Sync() },
 		RespondIngestError: func(w http.ResponseWriter, err error) { respondIngestError(w, err) },
-	}, s.submitPipelineEvents)
+		RecordRefused:      func(n int) { s.recordRefused("hec", database.DefaultSource, n) },
+	}, func(_ context.Context, events []*event.Event) error { return s.submitPipelineEvents("hec", events) })
 }
 
 func (s *Server) handleSplunkHECEvent(w http.ResponseWriter, r *http.Request) {

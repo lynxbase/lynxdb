@@ -120,8 +120,9 @@ const (
 // flushes turn into sorted runs, and merges runs in the background so that
 // queries meet few of them.
 type Store struct {
-	dir  *Dir
-	opts StoreOptions
+	ingest ingestCounters
+	dir    *Dir
+	opts   StoreOptions
 	// writes counts, by tier, what the writes of parts held since the
 	// store opened.
 	writes [maxCountedTier + 1]tierCounts
@@ -332,7 +333,39 @@ func (s *Store) ReleasePages() { s.dir.ReleasePages() }
 // on the store returns ErrClosed. Merges under way give up their output and
 // leave their runs as they were. Closing again returns what the first Close
 // returned.
-func (s *Store) Close() error {
+func (s *Store) Close() error { return s.close(false) }
+
+// Delete fences writers and manifest changes while detach removes this
+// store from its catalog. A failed detach leaves the store usable. On
+// success it drains all users of the old path without flushing doomed rows.
+// The caller owns the store and must exclude concurrent Close calls.
+func (s *Store) Delete(detach func() error) (events uint64, bytes int64, err error) {
+	s.dropping.Lock()
+	s.appending.Lock()
+	s.dir.mu.Lock()
+	if s.closed.Load() {
+		err = ErrClosed
+	} else if err = detach(); err == nil {
+		s.closed.Store(true)
+		s.dir.failed.Store(&ErrClosed)
+		snap, buffered := s.StatsSnapshot()
+		events = buffered.Rows
+		for _, h := range snap.Parts() {
+			events += h.Rows
+			bytes += int64(h.Size())
+		}
+		snap.Release()
+	}
+	s.dir.mu.Unlock()
+	s.appending.Unlock()
+	s.dropping.Unlock()
+	if err != nil {
+		return 0, 0, err
+	}
+	return events, bytes, s.close(true)
+}
+
+func (s *Store) close(discard bool) error {
 	s.closing.Do(func() {
 		s.closed.Store(true)
 		s.blocks.close()
@@ -342,6 +375,18 @@ func (s *Store) Close() error {
 		s.loads.Wait()
 		close(s.done)
 		<-s.flushing
+		if discard {
+			// A manual Sync runs outside the flusher. No new Sync can
+			// start after closed is set.
+			s.syncMu.Lock()
+			for s.syncing {
+				s.synced.Wait()
+			}
+			s.syncMu.Unlock()
+			<-s.stopped
+			s.closeErr = s.dir.Close()
+			return
+		}
 		syncErr := s.flush(0)
 		if syncErr != nil {
 			var dropped int
@@ -411,10 +456,10 @@ type Intake struct {
 
 // Appended counts what AppendRows did with the lines of a call: Rows became
 // rows, Rejected are not JSON objects and were not kept as text, and Expired
-// were dropped for Intake.Since. Together they are every line that holds
-// more than blanks.
+// were dropped for Intake.Since. Unprocessed counts nonblank lines that
+// an error prevented the store from reading.
 type Appended struct {
-	Rows, Rejected, Expired int64
+	Rows, Rejected, Expired, Unprocessed int64
 }
 
 // FirstRow returns the lines starting at the first row a new store would
@@ -452,6 +497,7 @@ func (s *Store) AppendRows(lines []byte, at int64, in Intake) (Appended, error) 
 	s.appending.RLock()
 	defer s.appending.RUnlock()
 	if s.closed.Load() {
+		done.Unprocessed = UnprocessedLines(lines)
 		return done, ErrClosed
 	}
 	how := shred.Intake{Text: in.Text, Since: s.opts.partitionStart(in.Since)}
@@ -462,6 +508,7 @@ func (s *Store) AppendRows(lines []byte, at int64, in Intake) (Appended, error) 
 		room := s.room()
 		if room <= 0 {
 			if err := s.makeRoom(); err != nil {
+				done.Unprocessed = UnprocessedLines(lines)
 				return done, err
 			}
 

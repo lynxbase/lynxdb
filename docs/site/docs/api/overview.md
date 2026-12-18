@@ -83,6 +83,9 @@ Keys have one of four scopes: `ingest`, `query`, `admin`, `full`. Root keys and 
 |---|---|
 | `POST /ingest`, `/ingest/raw`; at the root `/_bulk`, `/{index}/_bulk`, `/_data_stream/{name}/_bulk`, `/{index}/_doc` and the Splunk HEC routes; the OTLP listeners | `ingest` |
 | `POST` and `GET /query`, `POST /query/stream`, `GET /query/jobs`, `GET /query/jobs/{id}` | `query` |
+| `GET /indexes`, `GET /indexes/{index}` | `query` |
+| `PUT /indexes/{index}` | `ingest` or `admin` |
+| `PATCH /indexes/{index}`, `DELETE /indexes/{index}` | `admin` |
 | `GET /indexes/{index}/partitions` | `query` or `admin` |
 | `DELETE /query/jobs/{id}` | `query` for jobs submitted with the same key, `admin` for any job |
 | `GET /config`, partition drop, detach and attach | `admin` |
@@ -157,6 +160,10 @@ Paths below are relative to `/api/v1` unless they start with `/health`, `/ready`
 | `POST` | `/ingest` | Ingest NDJSON events | [Ingest](./ingest.md) |
 | `POST` | `/ingest/raw` | Ingest log text | [Ingest](./ingest.md#post-ingestraw) |
 | `GET` | `/indexes` | List indexes | [Ingest](./ingest.md#get-indexes) |
+| `GET` | `/indexes/{index}` | Inspect an index | [Indexes](./ingest.md#get-indexesindex) |
+| `PUT` | `/indexes/{index}` | Create an index | [Indexes](./ingest.md#put-indexesindex) |
+| `PATCH` | `/indexes/{index}` | Change retention | [Indexes](./ingest.md#patch-indexesindex) |
+| `DELETE` | `/indexes/{index}` | Remove an index and all its events | [Indexes](./ingest.md#delete-indexesindex) |
 | `GET` | `/indexes/{index}/partitions` | List partition sizes and boundaries | [Partitions](./ingest.md#partition-management) |
 | `DELETE` | `/indexes/{index}/partitions/{start}` | Drop a partition | [Partitions](./ingest.md#partition-management) |
 | `POST` | `/indexes/{index}/partitions/{start}/detach`, `/indexes/{index}/partitions/attach` | Export or import a partition | [Partitions](./ingest.md#partition-management) |

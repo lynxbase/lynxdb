@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/lynxbase/lynxdb/internal/benchdata"
+	"github.com/lynxbase/lynxdb/internal/benchdata/sparse"
 	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
 )
 
@@ -103,6 +104,38 @@ func BenchmarkMergeRange(b *testing.B) {
 	runs := benchEnv(b, "LYNXDB_BENCH_MERGE_RUNS", 16)
 	srcs := blueskyRuns(b, rows, runs, blockRows)
 	opts := Options{Ordered: true, SortKey: blueskyKey}
+	benchmarkMergeRange(b, srcs, opts, blockRows, rows)
+}
+
+// BenchmarkMergeRangeSparse forces two time-ordered runs to interleave on
+// every row, varying the number of half-full integer columns per block.
+func BenchmarkMergeRangeSparse(b *testing.B) {
+	for _, fields := range []int{8, 128, 256} {
+		b.Run("fields="+strconv.Itoa(fields), func(b *testing.B) {
+			opts := Options{Ordered: true}
+			srcs := make([]*Part, 2)
+			for run := range srcs {
+				var buf bytes.Buffer
+				w := NewWriter(&buf, opts)
+				if err := w.WriteBatch(sparse.Run(run, fields)); err != nil {
+					b.Fatal(err)
+				}
+				if err := w.Close(); err != nil {
+					b.Fatal(err)
+				}
+				p, err := Open(buf.Bytes())
+				if err != nil {
+					b.Fatal(err)
+				}
+				srcs[run] = p
+			}
+			benchmarkMergeRange(b, srcs, opts, sparse.Rows, 2*sparse.Rows)
+		})
+	}
+}
+
+func benchmarkMergeRange(b *testing.B, srcs []*Part, opts Options, blockRows, rows int) {
+	b.Helper()
 	merge := func(sink io.Writer) {
 		w := NewWriter(sink, opts)
 		if err := Merge(w, srcs, blockRows); err != nil {
@@ -110,6 +143,9 @@ func BenchmarkMergeRange(b *testing.B) {
 		}
 		if err := w.Close(); err != nil {
 			b.Fatal(err)
+		}
+		if got, _, _, _ := w.Counts(); got != uint64(rows) {
+			b.Fatalf("merged %d rows, want %d", got, rows)
 		}
 	}
 	runtime.GC()
@@ -129,5 +165,5 @@ func BenchmarkMergeRange(b *testing.B) {
 	n := float64(b.N)
 	b.ReportMetric(float64(rows)*n/b.Elapsed().Seconds(), "rows/s")
 	b.ReportMetric(float64(sink.n)/n/1e6, "MB-out")
-	b.ReportMetric(float64(held)/float64(runs)/1e6, "MB-held/run")
+	b.ReportMetric(float64(held)/float64(len(srcs))/1e6, "MB-held/run")
 }

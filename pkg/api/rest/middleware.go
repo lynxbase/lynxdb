@@ -21,31 +21,44 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/lynxbase/lynxdb/pkg/auth"
+	"github.com/lynxbase/lynxdb/pkg/ingest/limits"
 )
 
-// statusWriter wraps http.ResponseWriter to capture the status code.
+// The request log and metrics share the first final status sent to the client.
 type statusWriter struct {
 	http.ResponseWriter
-	code int
+	code   int
+	reason ErrorCode
+}
+
+func (sw *statusWriter) status() int {
+	if sw.code == 0 {
+		return http.StatusOK
+	}
+	return sw.code
 }
 
 func (sw *statusWriter) WriteHeader(code int) {
-	sw.code = code
 	sw.ResponseWriter.WriteHeader(code)
+	if sw.code == 0 && (code >= 200 || code == http.StatusSwitchingProtocols) {
+		sw.code = code
+	}
 }
+
+func (sw *statusWriter) Write(p []byte) (int, error) {
+	sw.code = sw.status()
+	return sw.ResponseWriter.Write(p)
+}
+
+func (sw *statusWriter) Unwrap() http.ResponseWriter { return sw.ResponseWriter }
 
 // FlushError preserves disconnect errors for http.ResponseController.
 func (sw *statusWriter) FlushError() error {
+	sw.code = sw.status()
 	return http.NewResponseController(sw.ResponseWriter).Flush()
 }
 
-// Flush forwards to the underlying ResponseWriter if it supports http.Flusher.
-// The NDJSON stream of /api/v1/query/stream needs it.
-func (sw *statusWriter) Flush() {
-	if f, ok := sw.ResponseWriter.(http.Flusher); ok {
-		f.Flush()
-	}
-}
+func (sw *statusWriter) Flush() { _ = sw.FlushError() }
 
 // LoggingMiddleware logs each HTTP request with method, path, status, duration,
 // and query_id (when present in the response headers). The query_id allows
@@ -64,14 +77,17 @@ func LoggingMiddleware(logger *slog.Logger, next http.Handler) http.Handler {
 		}
 
 		start := time.Now()
-		sw := &statusWriter{ResponseWriter: w, code: http.StatusOK}
+		sw, ok := w.(*statusWriter)
+		if !ok {
+			sw = &statusWriter{ResponseWriter: w}
+		}
 		next.ServeHTTP(sw, r)
 		elapsed := time.Since(start)
 
 		attrs := []any{
 			"method", r.Method,
 			"path", r.URL.Path,
-			"status", sw.code,
+			"status", sw.status(),
 			"duration_ms", elapsed.Milliseconds(),
 			"remote", r.RemoteAddr,
 		}
@@ -468,6 +484,7 @@ func RateLimitMiddleware(rl *RateLimiter, next http.Handler) http.Handler {
 
 		if !rl.Allow(ip) {
 			w.Header().Set("Retry-After", "1")
+			limits.SetErrorReason(w, "RATE_LIMITED")
 			respondError(w, ErrCodeTooManyRequests, http.StatusTooManyRequests, "rate limit exceeded")
 
 			return

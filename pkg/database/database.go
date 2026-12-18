@@ -43,7 +43,7 @@ type Config struct {
 	// DataDir is the enclosing server data directory, excluded from partition
 	// archive paths. When empty, the directory holding the indexes is excluded.
 	DataDir string
-	// Retention is how long events are kept; zero keeps them all.
+	// Retention is the default age limit. Zero disables age-based expiry.
 	Retention time.Duration
 	// MaxBytes limits the combined size of committed index parts. Zero disables the limit.
 	MaxBytes int64
@@ -127,7 +127,7 @@ func Open(cfg Config) (*DB, error) {
 		cfg.Logger = slog.Default()
 	}
 	db := &DB{cfg: cfg, log: cfg.Logger, stop: make(chan struct{})}
-	core, err := columnar.Open(columnar.Config{Dir: cfg.Dir, OnDamagedIndex: func(name string, err error) {
+	core, err := columnar.Open(columnar.Config{Dir: cfg.Dir, Retention: cfg.Retention, OnDamagedIndex: func(name string, err error) {
 		cfg.Logger.Error("index unavailable at startup", "index", name, "error", err)
 	}, Store: colstore.StoreOptions{
 		WriteObserver: cfg.WriteObserver,
@@ -178,14 +178,13 @@ func (db *DB) AppendLines(index string, lines []byte) (colstore.Appended, error)
 }
 
 func (db *DB) appendRows(index string, lines []byte, in colstore.Intake) (colstore.Appended, error) {
-	if db.pressure.Load() != nil {
-		return colstore.Appended{}, ErrLowSpace
-	}
 	if index == "" {
 		index = DefaultSource
 	}
-	if db.cfg.Retention > 0 {
-		in.Since = time.Now().Add(-db.cfg.Retention).UnixNano()
+	if db.pressure.Load() != nil {
+		done := colstore.Appended{Unprocessed: colstore.UnprocessedLines(lines)}
+		db.core.RecordIngest(index, done.IngestTotals(len(lines)))
+		return done, ErrLowSpace
 	}
 	done, err := db.core.AppendRows(index, lines, in)
 	if done.Expired > 0 {
@@ -193,6 +192,11 @@ func (db *DB) appendRows(index string, lines []byte, in colstore.Intake) (colsto
 	}
 
 	return done, db.writeError(err)
+}
+
+// RecordRefused counts events a receiver refused before appending to an existing index.
+func (db *DB) RecordRefused(index string, count int64) {
+	db.core.RecordIngest(index, colstore.IngestTotals{Refused: count})
 }
 
 // Expired returns the number of events refused since the database opened
@@ -264,6 +268,18 @@ func (db *DB) Stats() []columnar.IndexStats { return db.core.Stats() }
 
 // Index describes an index; it reports false when there is no such index.
 func (db *DB) Index(name string) (columnar.IndexStats, bool) { return db.core.Index(name) }
+
+// DeleteIndex removes the index and reports its events and committed bytes.
+func (db *DB) DeleteIndex(index string) (columnar.DeletedIndex, bool, error) {
+	removed, found, err := db.core.DeleteIndex(index)
+	return removed, found, db.writeError(err)
+}
+
+// SetRetention changes an existing index's age limit. Nil restores the server default.
+func (db *DB) SetRetention(index string, retention *time.Duration) (bool, error) {
+	found, err := db.core.SetRetention(index, retention)
+	return found, db.writeError(err)
+}
 
 // CreateIndex is columnar.DB.Create: the settings that want leaves unset
 // are the database's Partition, TimeFields, SortKey, PartDictionary and
@@ -557,14 +573,10 @@ func (db *DB) maintain() {
 func (db *DB) expire(now time.Time) {
 	if n := db.expired.Load(); n > db.told {
 		db.log.Warn("ingest refused events older than the retention",
-			"events", n-db.told, "retention", db.cfg.Retention.String())
+			"events", n-db.told)
 		db.told = n
 	}
-	var cutoff time.Time
-	if db.cfg.Retention > 0 {
-		cutoff = now.Add(-db.cfg.Retention)
-	}
-	removed, err := db.core.ApplyRetention(cutoff, db.cfg.MaxBytes)
+	removed, err := db.core.ApplyRetentionAt(now, db.cfg.MaxBytes)
 	db.recordRetention(removed, err)
 	if err != nil {
 		db.log.Warn("retention failed", "error", db.writeError(err))
@@ -572,7 +584,7 @@ func (db *DB) expire(now time.Time) {
 	for _, p := range removed {
 		args := []any{"index", p.Index, "start", p.Start, "events", p.Events, "bytes", p.Bytes, "reason", p.Reason}
 		if p.Reason == "age" {
-			args = append(args, "cutoff", cutoff.UTC().Format(time.RFC3339))
+			args = append(args, "cutoff", p.Cutoff.UTC().Format(time.RFC3339))
 		}
 		db.log.Warn("retention removed partition", args...)
 	}
