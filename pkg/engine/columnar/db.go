@@ -20,6 +20,8 @@ import (
 
 // Config sets up a database.
 type Config struct {
+	// Retention sets the age limit of indexes without an override.
+	Retention time.Duration
 	// Dir holds one directory per index; an empty Dir keeps the database in
 	// a temporary directory that Close removes.
 	Dir string
@@ -46,6 +48,7 @@ type DB struct {
 	temporary    bool
 	createFailed atomic.Pointer[error]
 
+	retentionMu sync.Mutex // serializes policy changes with retention passes
 	mu          sync.RWMutex
 	stores      map[string]*colstore.Store
 	settings    map[string]Settings
@@ -514,9 +517,11 @@ func (db *DB) querySources(ctx context.Context, plan *ir.Plan, defaultSource str
 
 // IndexStats describes what an index holds.
 type IndexStats struct {
-	Name  string
-	Rows  uint64
-	Bytes int64
+	// Retention is the effective age limit, zero if disabled.
+	Retention time.Duration
+	Name      string
+	Rows      uint64
+	Bytes     int64
 	// BufferedBytes counts input bytes waiting for a committed flush.
 	BufferedBytes int64
 	Removed       colstore.RemovalTotals
@@ -593,7 +598,8 @@ func (db *DB) Index(name string) (IndexStats, bool) {
 	}
 	snap, buffered := s.StatsSnapshot()
 	defer snap.Release()
-	st := IndexStats{Name: name, Rows: buffered.Rows, BufferedBytes: buffered.Bytes, Settings: settings}
+	st := IndexStats{Name: name, Rows: buffered.Rows, BufferedBytes: buffered.Bytes, Settings: settings,
+		Retention: settings.EffectiveRetention(db.cfg.Retention)}
 	st.Merges, st.RunsToMerge = s.MergeState()
 	st.Writes = s.Writes()
 	st.Removed = s.Removed()

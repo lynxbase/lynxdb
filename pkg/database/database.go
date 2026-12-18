@@ -127,7 +127,7 @@ func Open(cfg Config) (*DB, error) {
 		cfg.Logger = slog.Default()
 	}
 	db := &DB{cfg: cfg, log: cfg.Logger, stop: make(chan struct{})}
-	core, err := columnar.Open(columnar.Config{Dir: cfg.Dir, OnDamagedIndex: func(name string, err error) {
+	core, err := columnar.Open(columnar.Config{Dir: cfg.Dir, Retention: cfg.Retention, OnDamagedIndex: func(name string, err error) {
 		cfg.Logger.Error("index unavailable at startup", "index", name, "error", err)
 	}, Store: colstore.StoreOptions{
 		WriteObserver: cfg.WriteObserver,
@@ -264,6 +264,12 @@ func (db *DB) Stats() []columnar.IndexStats { return db.core.Stats() }
 
 // Index describes an index; it reports false when there is no such index.
 func (db *DB) Index(name string) (columnar.IndexStats, bool) { return db.core.Index(name) }
+
+// SetRetention changes an existing index's age limit. Nil restores the server default.
+func (db *DB) SetRetention(index string, retention *time.Duration) (bool, error) {
+	found, err := db.core.SetRetention(index, retention)
+	return found, db.writeError(err)
+}
 
 // CreateIndex is columnar.DB.Create: the settings that want leaves unset
 // are the database's Partition, TimeFields, SortKey, PartDictionary and

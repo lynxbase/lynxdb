@@ -1,14 +1,57 @@
 package columnar
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"os"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore"
 )
+
+// SetRetention replaces the override on an existing index. Nil restores
+// inheritance. It waits for any pass already using the previous policy.
+func (db *DB) SetRetention(index string, retention *time.Duration) (bool, error) {
+	if retention != nil && *retention < 0 {
+		return false, fmt.Errorf("%w: retention must not be negative", ErrSettings)
+	}
+	db.retentionMu.Lock()
+	defer db.retentionMu.Unlock()
+	if err := db.lockCreate(context.Background(), index); err != nil {
+		return false, err
+	}
+	settings, ok := db.settings[index]
+	if !ok {
+		db.mu.Unlock()
+		return false, nil
+	}
+	// Reserve this name against deletion and close, without holding the
+	// catalog lock during filesystem operations. Ingest can use the old policy.
+	db.creating[index] = make(chan struct{})
+	db.mu.Unlock()
+	defer db.finishCreate(index, nil, Settings{})
+	if retention == nil {
+		settings.Retention = nil
+	} else {
+		span := *retention
+		settings.Retention = &span
+	}
+	root, err := os.OpenRoot(db.cfg.Dir)
+	if err != nil {
+		return true, err
+	}
+	defer root.Close()
+	published, err := writeSettings(root, index, settings)
+	if published {
+		db.mu.Lock()
+		db.settings[index] = settings
+		db.mu.Unlock()
+	}
+	return true, err
+}
 
 // Removal describes a committed retention deletion.
 type Removal struct {

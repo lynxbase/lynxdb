@@ -15,7 +15,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/colstore"
 )
 
-// Settings is the design of an index, fixed when the index is created: the
+// Settings holds the age policy and the fixed design of an index: the
 // fields whose values order its rows, the fields its event times are taken
 // from, tried in their order, the span of time whose events its partitions
 // keep apart, zero for one partition, whether its parts hold a dictionary
@@ -24,6 +24,8 @@ import (
 // words of their large text columns. PartDictionary and WordIndex are nil in
 // settings that leave them unset and never in those of an index.
 type Settings struct {
+	// Retention overrides the server's age limit. Nil inherits it and zero disables it.
+	Retention *time.Duration
 	// RetentionSize limits committed bytes. Nil leaves the setting unspecified.
 	RetentionSize  *int64
 	SortKey        []string
@@ -60,6 +62,9 @@ const (
 // list once, each list holds at most 32 paths, and the partition span is
 // zero, which leaves it unset, or a minute to 366 days.
 func (s Settings) Validate() error {
+	if s.Retention != nil && *s.Retention < 0 {
+		return fmt.Errorf("%w: retention must not be negative", ErrSettings)
+	}
 	if s.RetentionSize != nil && *s.RetentionSize < 0 {
 		return fmt.Errorf("%w: retention_size must not be negative", ErrSettings)
 	}
@@ -138,6 +143,8 @@ func (want Settings) conflict(has Settings) string {
 		return fmt.Sprintf("sort_key %v, not %v", has.SortKey, want.SortKey)
 	case want.TimeFields != nil && !slices.Equal(want.TimeFields, has.TimeFields):
 		return fmt.Sprintf("time_fields %v, not %v", has.TimeFields, want.TimeFields)
+	case want.Retention != nil && (has.Retention == nil || *want.Retention != *has.Retention):
+		return "a different retention policy"
 	case want.RetentionSize != nil && *want.RetentionSize != has.SizeLimit():
 		return fmt.Sprintf("retention_size %d, not %d", has.SizeLimit(), *want.RetentionSize)
 	case want.Partition != 0 && want.Partition != has.Partition:
@@ -149,6 +156,14 @@ func (want Settings) conflict(has Settings) string {
 	}
 
 	return ""
+}
+
+// EffectiveRetention resolves the age policy independently of both size limits.
+func (s Settings) EffectiveRetention(fallback time.Duration) time.Duration {
+	if s.Retention != nil {
+		return *s.Retention
+	}
+	return fallback
 }
 
 // SizeLimit returns the index retention limit in bytes, or zero if unlimited.
@@ -198,6 +213,7 @@ func (s Settings) options(base colstore.StoreOptions) colstore.StoreOptions {
 // without word_index that of an index with lists of words, as those made
 // before the setting have.
 type settingsFile struct {
+	Retention      *string  `json:"retention,omitempty"`
 	RetentionSize  *int64   `json:"retention_size,omitempty"`
 	SortKey        []string `json:"sort_key"`
 	TimeFields     []string `json:"time_fields"`
@@ -229,6 +245,13 @@ func readSettings(dir string) (Settings, error) {
 	}
 	s := Settings{RetentionSize: f.RetentionSize, SortKey: f.SortKey, TimeFields: f.TimeFields, Partition: partition, PartDictionary: &f.PartDictionary,
 		WordIndex: &wordIndex}
+	if f.Retention != nil {
+		d, err := time.ParseDuration(*f.Retention)
+		if err != nil || d < 0 {
+			return Settings{}, fmt.Errorf("%s: invalid retention %q", settingsName, *f.Retention)
+		}
+		s.Retention = &d
+	}
 	if s.SortKey == nil {
 		s.SortKey = []string{}
 	}
@@ -251,7 +274,7 @@ func makeIndexDir(root *os.Root, index string, s Settings, load func(string) (bo
 			return false, errors.Join(err, root.RemoveAll(aside))
 		}
 	}
-	if err := writeSettings(root, aside, s); err != nil {
+	if _, err := writeSettings(root, aside, s); err != nil {
 		return false, errors.Join(err, root.RemoveAll(aside))
 	}
 	if err := root.Rename(aside, index); err != nil {
@@ -261,25 +284,44 @@ func makeIndexDir(root *os.Root, index string, s Settings, load func(string) (bo
 	return true, syncDir(root, ".")
 }
 
-func writeSettings(root *os.Root, aside string, s Settings) error {
+// writeSettings reports whether the rename published the new settings.
+// After publication readers must see the new policy even if directory sync fails.
+func writeSettings(root *os.Root, dir string, s Settings) (bool, error) {
 	wordIndex := s.wordIndex()
-	data, err := json.MarshalIndent(settingsFile{
+	file := settingsFile{
 		RetentionSize: s.RetentionSize,
-		SortKey:       s.SortKey, TimeFields: s.TimeFields, Partition: s.Partition.String(), PartDictionary: s.partDictionary(),
-		WordIndex: &wordIndex,
-	}, "", "  ")
-	if err != nil {
-		return err
+		SortKey:       s.SortKey, TimeFields: s.TimeFields, Partition: s.Partition.String(),
+		PartDictionary: s.partDictionary(), WordIndex: &wordIndex,
 	}
-	f, err := root.Create(filepath.Join(aside, settingsName))
+	if s.Retention != nil {
+		span := s.Retention.String()
+		file.Retention = &span
+	}
+	data, err := json.MarshalIndent(file, "", "  ")
 	if err != nil {
-		return err
+		return false, err
+	}
+	name := filepath.Join(dir, settingsName)
+	tmp := name + ".tmp"
+	// The name is reserved for this writer. Discard a previous interrupted update.
+	if err := root.Remove(tmp); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return false, err
+	}
+	f, err := root.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	if err != nil {
+		return false, err
 	}
 	_, err = f.Write(append(data, '\n'))
 	if err == nil {
 		err = f.Sync()
 	}
-	return errors.Join(err, f.Close(), syncDir(root, aside))
+	if err = errors.Join(err, f.Close()); err == nil {
+		err = root.Rename(tmp, name)
+	}
+	if err != nil {
+		return false, errors.Join(err, root.Remove(tmp))
+	}
+	return true, syncDir(root, dir)
 }
 
 func syncDir(root *os.Root, path string) error {
