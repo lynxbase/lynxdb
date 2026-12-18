@@ -48,7 +48,7 @@ type DB struct {
 	temporary    bool
 	createFailed atomic.Pointer[error]
 
-	retentionMu sync.Mutex // serializes policy changes with retention passes
+	retentionMu sync.RWMutex // retention passes exclude deletions and policy changes
 	mu          sync.RWMutex
 	stores      map[string]*colstore.Store
 	settings    map[string]Settings
@@ -86,8 +86,9 @@ func Open(cfg Config) (*DB, error) {
 			continue
 		}
 		if hidden, ok := strings.CutPrefix(name, "."); ok {
-			// An index whose creation did not finish.
-			if index, ok := strings.CutSuffix(hidden, newSuffix); ok && validIndex(index) {
+			// Incomplete creations and committed deletions never reopen.
+			index, creating := strings.CutSuffix(hidden, newSuffix)
+			if (creating && validIndex(index)) || deletedDir(name) {
 				if err := os.RemoveAll(filepath.Join(db.cfg.Dir, name)); err != nil {
 					return nil, errors.Join(err, db.Close())
 				}
@@ -424,8 +425,10 @@ func (db *DB) all() []*colstore.Store {
 // Snapshot returns the events that an index holds now, for the caller to
 // release.
 func (db *DB) Snapshot(name string) (*colstore.Snapshot, bool) {
-	s, err := db.store(name)
-	if err != nil || s == nil {
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+	s := db.stores[name]
+	if db.closed || s == nil {
 		return nil, false
 	}
 
@@ -481,6 +484,21 @@ func (t queryTables) release() {
 	}
 }
 
+// Keep the catalog entry live until the snapshot owns its parts. After
+// that deletion can unlink them while the query continues reading.
+func (db *DB) pinSource(ctx context.Context, name string) (*colstore.Snapshot, error) {
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+	if db.closed {
+		return nil, ErrClosed
+	}
+	s := db.stores[name]
+	if s == nil {
+		return nil, db.unavailable[name]
+	}
+	return s.ReadSnapshot(ctx)
+}
+
 func (db *DB) querySources(ctx context.Context, plan *ir.Plan, defaultSource string) (queryTables, error) {
 	tables := queryTables{parts: make(map[string]*colstore.Snapshot), names: sync.OnceValue(func() []string {
 		// A wildcard must not silently return incomplete results.
@@ -500,16 +518,7 @@ func (db *DB) querySources(ctx context.Context, plan *ir.Plan, defaultSource str
 			if _, seen := tables.parts[name]; seen {
 				continue
 			}
-			s, err := db.store(name)
-			if err != nil {
-				pinErr = err
-				return
-			}
-			if s == nil {
-				tables.parts[name] = nil
-				continue
-			}
-			tables.parts[name], pinErr = s.ReadSnapshot(ctx)
+			tables.parts[name], pinErr = db.pinSource(ctx, name)
 			if pinErr != nil {
 				return
 			}
@@ -608,12 +617,13 @@ func (db *DB) stats(names []string) []IndexStats {
 // Index describes an index; it reports false when there is no such index.
 func (db *DB) Index(name string) (IndexStats, bool) {
 	db.mu.RLock()
-	s, settings, closed := db.stores[name], db.settings[name], db.closed
-	db.mu.RUnlock()
-	if closed || s == nil {
+	s, settings := db.stores[name], db.settings[name]
+	if db.closed || s == nil {
+		db.mu.RUnlock()
 		return IndexStats{}, false
 	}
 	snap, buffered := s.StatsSnapshot()
+	db.mu.RUnlock()
 	defer snap.Release()
 	st := IndexStats{Name: name, Rows: buffered.Rows, BufferedBytes: buffered.Bytes, Settings: settings,
 		Retention: settings.EffectiveRetention(db.cfg.Retention)}
@@ -770,19 +780,8 @@ func (db *DB) DropBefore(t time.Time) (uint64, error) {
 
 // Drop removes an index and its events; it reports whether there was one.
 func (db *DB) Drop(index string) (bool, error) {
-	db.mu.Lock()
-	defer db.mu.Unlock()
-	if db.closed {
-		return false, ErrClosed
-	}
-	s := db.stores[index]
-	if s == nil {
-		return false, nil
-	}
-	delete(db.stores, index)
-	delete(db.settings, index)
-
-	return true, errors.Join(s.Close(), os.RemoveAll(filepath.Join(db.cfg.Dir, index)))
+	_, found, err := db.DeleteIndex(index)
+	return found, err
 }
 
 // Close makes the appended events durable and closes every index.

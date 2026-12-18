@@ -262,6 +262,12 @@ func (db *DB) Stats() []columnar.IndexStats { return db.core.Stats() }
 // Index describes an index; it reports false when there is no such index.
 func (db *DB) Index(name string) (columnar.IndexStats, bool) { return db.core.Index(name) }
 
+// DeleteIndex removes the index and reports its events and committed bytes.
+func (db *DB) DeleteIndex(index string) (columnar.DeletedIndex, bool, error) {
+	removed, found, err := db.core.DeleteIndex(index)
+	return removed, found, db.writeError(err)
+}
+
 // SetRetention changes an existing index's age limit. Nil restores the server default.
 func (db *DB) SetRetention(index string, retention *time.Duration) (bool, error) {
 	found, err := db.core.SetRetention(index, retention)

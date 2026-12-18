@@ -18,8 +18,8 @@ func (db *DB) SetRetention(index string, retention *time.Duration) (bool, error)
 	if retention != nil && *retention < 0 {
 		return false, fmt.Errorf("%w: retention must not be negative", ErrSettings)
 	}
-	db.retentionMu.Lock()
-	defer db.retentionMu.Unlock()
+	db.retentionMu.RLock()
+	defer db.retentionMu.RUnlock()
 	if err := db.lockCreate(context.Background(), index); err != nil {
 		return false, err
 	}
