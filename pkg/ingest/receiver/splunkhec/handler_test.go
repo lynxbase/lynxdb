@@ -845,6 +845,18 @@ func TestHandler_Event_NullAcrossBufferBoundary(t *testing.T) {
 	}
 }
 
+func TestHandler_Event_RecoveryAtBufferEnd(t *testing.T) {
+	const prefix = "  {\"event\":\n"
+	const last = `{"event":"{{"}`
+	for _, size := range []int{65535, 65536, 65537} {
+		body := prefix + strings.Repeat(" ", size-len(prefix)-len(last)) + last
+		got, skipped, status := postEvents(t, Config{}, body)
+		if status != http.StatusOK || skipped != 1 || len(got) != 1 || got[0].Raw != "{{" {
+			t.Fatalf("%d bytes: status %d, skipped %v, stored %q", size, status, skipped, storedSummary(got))
+		}
+	}
+}
+
 // oneEventPerLine is n lines of about 250 bytes, the shape most HEC senders
 // produce.
 func oneEventPerLine(n int) string {

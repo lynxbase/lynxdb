@@ -443,6 +443,8 @@ func (o *objectScanner) object() ([]byte, error) {
 			if err := o.failure(); err != nil {
 				return nil, err
 			}
+			// Even a read that returns EOF may have moved the unread bytes.
+			data = o.buf[o.s:o.w]
 			if quote >= 0 {
 				data = data[:quote]
 			}
