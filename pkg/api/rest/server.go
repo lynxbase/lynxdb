@@ -40,6 +40,7 @@ type Server struct {
 	runtimeCfg       *config.Config
 	cfgMu            sync.RWMutex
 	httpServer       *http.Server
+	observeHTTP      func(http.Handler) http.Handler
 	listenAddr       atomic.Value  // stores resolved listen address (string)
 	ready            chan struct{} // closed when server is ready to accept requests
 	stopping         chan struct{} // closed when shutdown begins
@@ -174,6 +175,7 @@ func PrepareServer(cfg Config) (*Server, error) {
 
 	promMetrics := NewPrometheusMetrics()
 	s.promMetrics = promMetrics
+	httpMetrics := newHTTPMetrics(promMetrics)
 	s.dbCfg.WriteObserver = promMetrics
 	promMetrics.SetListenerUp("es", false)
 	promMetrics.SetListenerUp("otlp_http", false)
@@ -206,8 +208,11 @@ func PrepareServer(cfg Config) (*Server, error) {
 				MaxDecompressedBytes: int64(cfg.Ingest.Limits.MaxDecompressedBodyBytes),
 			},
 		}
-		if s.keyStore != nil {
-			otlpCfg.Middleware = s.otlpHTTPAuth
+		otlpCfg.Middleware = func(next http.Handler) http.Handler {
+			if s.keyStore != nil {
+				next = s.otlpHTTPAuth(next)
+			}
+			return httpMetrics.observe(nil, next)
 		}
 		otlpReceiver, err := otlphttp.New(
 			otlpCfg,
@@ -267,6 +272,7 @@ func PrepareServer(cfg Config) (*Server, error) {
 	s.esStubs = esStubs
 
 	mux := http.NewServeMux()
+	s.observeHTTP = func(next http.Handler) http.Handler { return httpMetrics.observe(mux, next) }
 
 	mux.Handle("GET /metrics", s.metricsHandler())
 
@@ -440,6 +446,10 @@ func (s *Server) openDatabase() error {
 		return fmt.Errorf("open database: %w", err)
 	}
 	s.db = db
+	s.promMetrics.registry.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+		Name: "lynxdb_queries_running",
+		Help: "Queries holding an execution slot, including jobs and streams.",
+	}, func() float64 { return float64(db.ActiveQueries()) }))
 	s.promMetrics.CountExpired(db.Expired)
 	s.promMetrics.CountRemovedBySize(db.RemovedBySize)
 	s.promMetrics.registerStorage(db)
@@ -467,7 +477,7 @@ func (s *Server) Start(ctx context.Context) error {
 		ln = tls.NewListener(ln, s.tlsConfig)
 	}
 	s.listenAddr.Store(ln.Addr().String())
-	s.httpServer.Handler = s.admitRequests(s.httpServer.Handler)
+	s.httpServer.Handler = s.observeHTTP(s.admitRequests(s.httpServer.Handler))
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	served := make(chan error, 1)

@@ -22,6 +22,8 @@ type PrometheusMetrics struct {
 
 	queryDuration    *prometheus.HistogramVec
 	queryErrorsTotal *prometheus.CounterVec
+	queryRejected    *prometheus.CounterVec
+	ingestDuration   *prometheus.HistogramVec
 
 	ingestEventsTotal          prometheus.Counter
 	ingestBatchesTotal         prometheus.Counter
@@ -76,6 +78,15 @@ func NewPrometheusMetrics() *PrometheusMetrics {
 			Name: "lynxdb_query_errors_total",
 			Help: "Total query errors by type.",
 		}, []string{"type"}),
+		queryRejected: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "lynxdb_query_rejections_total",
+			Help: "Query requests rejected with a 4xx response by reason.",
+		}, []string{"reason"}),
+		ingestDuration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
+			Name:    "lynxdb_ingest_request_duration_seconds",
+			Help:    "Time to serve an ingest request or process a syslog batch.",
+			Buckets: prometheus.ExponentialBuckets(0.001, 2, 20),
+		}, []string{"protocol"}),
 		ingestEventsTotal: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "lynxdb_ingest_events_total",
 			Help: "Total events ingested.",
@@ -148,6 +159,8 @@ func NewPrometheusMetrics() *PrometheusMetrics {
 		pm.mergeOutputBytes,
 		pm.queryDuration,
 		pm.queryErrorsTotal,
+		pm.queryRejected,
+		pm.ingestDuration,
 		pm.ingestEventsTotal,
 		pm.ingestBatchesTotal,
 		pm.ingestBytesTotal,
@@ -186,6 +199,10 @@ func (pm *PrometheusMetrics) RecordQuery(resultType string, d time.Duration, err
 	if errType != "" {
 		pm.queryErrorsTotal.WithLabelValues(errType).Inc()
 	}
+}
+
+func (pm *PrometheusMetrics) observeIngestDuration(protocol string, elapsed time.Duration) {
+	pm.ingestDuration.WithLabelValues(protocol).Observe(elapsed.Seconds())
 }
 
 // RecordIngest counts one ingested batch of events and its bytes.

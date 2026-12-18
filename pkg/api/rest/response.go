@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore/exec"
+	"github.com/lynxbase/lynxdb/pkg/ingest/limits"
 )
 
 // ErrorCode is a machine-readable SCREAMING_SNAKE error code.
@@ -62,6 +63,7 @@ func WithSuggestion(s string) ErrorOpt {
 
 // respondError writes {"error": {"code": "...", "message": "...", "suggestion": "..."}}.
 func respondError(w http.ResponseWriter, code ErrorCode, httpStatus int, msg string, opts ...ErrorOpt) {
+	limits.SetErrorReason(w, string(code))
 	body := errorBody{Code: code, Message: msg}
 	for _, o := range opts {
 		o(&body)
