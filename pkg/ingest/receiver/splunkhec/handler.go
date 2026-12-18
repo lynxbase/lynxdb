@@ -48,13 +48,7 @@ func (h *Handler) HandleEvent(w http.ResponseWriter, r *http.Request) {
 		respondAuthError(w, err)
 		return
 	}
-	skipped, err := h.scanObjects(r, func(obj []byte) (*event.Event, bool) {
-		var hec Event
-		if len(obj) == 0 || obj[0] != '{' || json.Unmarshal(obj, &hec) != nil {
-			return nil, false
-		}
-		return hec.ToEvent(), true
-	})
+	skipped, err := h.scanObjects(r)
 	if err != nil {
 		h.respondIngestError(w, err)
 		return
@@ -201,7 +195,7 @@ func (h *Handler) scan(r *http.Request, build func(string) (*event.Event, bool))
 // scanObjects accepts concatenated and multiline HEC objects. Only the
 // bytes from the opening brace through its matching brace count toward
 // MaxLineBytes. The request body limit still applies to separators.
-func (h *Handler) scanObjects(r *http.Request, build func([]byte) (*event.Event, bool)) (int, error) {
+func (h *Handler) scanObjects(r *http.Request) (int, error) {
 	b := &batcher{h: h, ctx: r.Context(), batch: make([]*event.Event, 0, h.cfg.MaxBatchSize)}
 	sc := newObjectScanner(r.Body, h.cfg.MaxLineBytes)
 	skipped := 0
@@ -221,20 +215,42 @@ func (h *Handler) scanObjects(r *http.Request, build func([]byte) (*event.Event,
 			skipped++
 			continue
 		}
-		obj, err := sc.object()
+		ev, err := sc.readEvent()
 		if err != nil {
 			return skipped, err
 		}
-		if obj == nil {
-			skipped++
-			continue
-		}
-		if ev, ok := build(obj); !ok || ev == nil {
+		if ev == nil {
 			skipped++
 		} else if err := b.add(ev); err != nil {
 			return skipped, err
 		}
 	}
+}
+
+// Most NDJSON events fit on a single buffered line. Try that line once
+// before scanning for matching braces. Searching for the newline again at
+// every object in a concatenated batch would be quadratic.
+func (o *objectScanner) readEvent() (*event.Event, error) {
+	if o.s == 0 || o.buf[o.s-1] == '\n' {
+		data := o.buf[o.s:o.w]
+		if end := bytes.IndexByte(data, '\n'); end > 0 && end <= o.max {
+			line := bytes.TrimSuffix(data[:end], []byte{'\r'})
+			var hec Event
+			if len(line) > 0 && line[len(line)-1] == '}' && json.Unmarshal(line, &hec) == nil {
+				o.s += end + 1
+				return hec.ToEvent(), nil
+			}
+		}
+	}
+	obj, err := o.object()
+	if err != nil || obj == nil {
+		return nil, err
+	}
+	var hec Event
+	if json.Unmarshal(obj, &hec) != nil {
+		return nil, nil
+	}
+	return hec.ToEvent(), nil
 }
 
 // objectScanner cuts a body into JSON objects without parsing them. It keeps
