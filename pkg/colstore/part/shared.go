@@ -54,9 +54,6 @@ const (
 	// minFlatBytes is the least such bytes of a column in the parts of a
 	// merge for the same.
 	minFlatBytes = 64 << 10
-	// setStep is the growth of a set of strings between two requests for
-	// memory.
-	setStep = 1 << 20
 	// setAhead is how many times the strings of the values looked at first
 	// a set makes room for at once.
 	setAhead = 4
@@ -90,8 +87,9 @@ type sharedPlan struct {
 	set      *valueSet
 	setCodes codeMap
 	srcs     []planSource
-	// reserved is the memory of set and numbers taken from the budget.
-	reserved int64
+	// memory stays charged until the writer has emitted the dictionary.
+	memory dictionaryReservation
+	pooled int
 	// numbers holds, for the blocks that a merge read into set, the number
 	// in set of every value, block after block, and numbersAt where those
 	// of a block begin: a merge then writes the codes of such a block
@@ -227,9 +225,11 @@ var sharedPlans = mem.Pool[sharedPlan]{Reset: func(sp *sharedPlan) bool {
 	sp.merged, sp.tentative, sp.starved, sp.codes, sp.planned, sp.flat, sp.values = false, false, false, 0, 0, 0, 0
 	sp.block, sp.local, sp.from = sp.block[:0], sp.local[:0], sp.from[:0]
 	sp.numbers = sp.numbers[:0]
-	clear(sp.numbersAt)
+	sp.numbersAt = nil
+	sp.pooled = retained + 4*(cap(sp.numbers)+cap(sp.heap)) + 8*cap(sp.from) + cap(sp.last)
+	sp.memory = dictionaryReservation{}
 
-	return retained+4*cap(sp.numbers) <= maxPlanBytes
+	return sp.pooled <= maxPlanBytes
 }}
 
 // release gives back what the plan holds beyond its own buffers.
@@ -238,10 +238,7 @@ func (sp *sharedPlan) release() {
 		valueSets.Put(sp.set)
 		sp.set = nil
 	}
-	if sp.reserved > 0 {
-		setHeld.Add(-sp.reserved)
-		sp.reserved = 0
-	}
+	sp.memory.release(sp.memory.bytes)
 	sharedPlans.Put(sp)
 }
 
@@ -268,7 +265,8 @@ func (sp *sharedPlan) addSource(p *Part, d *Dictionary, values uint64, need vec.
 	s := &sp.srcs[len(sp.srcs)-1]
 	s.part, s.dict, s.values, s.need = p, d, values, nil
 	if need != nil {
-		s.needBuf = append(s.needBuf[:0], need...)
+		s.needBuf = grow(s.needBuf, len(need))
+		copy(s.needBuf, need)
 		s.need = s.needBuf
 	}
 }
@@ -727,6 +725,8 @@ func (w *Writer) dropPlan(sp *sharedPlan, skip bool) {
 
 // dropPlans gives up every plan.
 func (w *Writer) dropPlans() {
+	w.needMemory.release(w.needMemory.bytes)
+	w.needMemory = dictionaryReservation{}
 	for _, sp := range w.plans {
 		sp.release()
 	}
@@ -846,7 +846,7 @@ func (w *Writer) shareColumn(path string, runs []valueRun, total int) {
 		}
 		if pass == 0 && set.len() > 0 {
 			n := min(total, set.len()*setAhead)
-			set.reserve(n, n*(len(set.data)/set.len()+1))
+			set.reserve(n, n*(len(set.data)/set.len()+1), nil)
 		}
 	}
 	if set.len()*sharedGain > total*(sharedGain-1) {

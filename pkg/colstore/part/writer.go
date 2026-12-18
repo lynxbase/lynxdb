@@ -53,6 +53,12 @@ type Options struct {
 	// has none, and a merge turns the codes of the parts it reads back into
 	// strings.
 	Dictionary bool
+	// MergeBytes is the memory reserved for the range's cursors and output,
+	// excluding dictionary plans. Zero leaves it unbounded.
+	MergeBytes int64
+	// DictionaryBudget lets merges draw dictionary memory from their
+	// store's budget. Nil uses the process limit set by SetDictionaryMemory.
+	DictionaryBudget DictionaryBudget
 	// Skips holds, for the writers of one store, the columns that one of
 	// them found not worth sharing, which the parts they write next leave
 	// alone (ShareSkips); nil keeps no such memory from part to part.
@@ -150,6 +156,8 @@ type Writer struct {
 	plans   map[string]*sharedPlan
 	planned int
 	dry     bool
+	// needMemory covers the input bitmaps held while merging a partial part.
+	needMemory dictionaryReservation
 	// shareSeen and shareRuns serve Share.
 	shareSeen map[string]struct{}
 	shareRuns []valueRun

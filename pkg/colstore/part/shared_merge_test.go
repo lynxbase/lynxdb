@@ -2,7 +2,9 @@ package part
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
+	"io"
 	"math/rand"
 	"slices"
 	"strings"
@@ -554,4 +556,77 @@ func indexedBlocks(t testing.TB, p *Part, path string) int {
 	}
 
 	return n
+}
+
+func TestMergeDictionaryBudget(t *testing.T) {
+	t.Parallel()
+	docs := keyedDocs(1, 12000, 400, 1200)
+	limit := new(dictionaryLimit)
+	opts := Options{Ordered: true, SortKey: sharedKey, Dictionary: true, DictionaryBudget: limit}
+	plain := batchPart(t, docs, 2048, opts, false)
+	shared := plannedPart(t, docs, 2048, opts)
+	checkDictionary(t, shared, "did")
+
+	// Exhaustion must allow the next merge to try the same path again.
+	for _, p := range []*Part{plain, shared} {
+		got := mergeKeyRange(t, []*Part{p}, opts, 2048, nil, nil)
+		holdRows(t, []*Part{got}, docs)
+		id, _ := got.PathID("did")
+		if _, ok := got.Dictionary(id); ok || got.tried[id] != 0 {
+			t.Fatal("a merge without memory shared did or marked it not worth sharing")
+		}
+	}
+	limit.limit.Store(256 << 20)
+	var buf bytes.Buffer
+	w := NewWriter(&buf, opts)
+	if err := Merge(w, []*Part{plain, shared}, 2048); err != nil {
+		t.Fatal(err)
+	}
+	if held := limit.held.Load(); held < 4*int64(len(docs)) {
+		t.Fatalf("plan held %d bytes before Close, less than the gathered codes", held)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if held := limit.held.Load(); held != 0 {
+		t.Fatalf("plan held %d bytes after Close", held)
+	}
+	out, err := Open(buf.Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkDictionary(t, out, "did")
+	holdRows(t, []*Part{out}, docs, docs)
+
+	reader, failed := io.Pipe()
+	reader.Close()
+	defer failed.Close()
+	w.Reset(failed, opts)
+	if err := Merge(w, []*Part{plain, shared}, 2048); !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatalf("merge with failed output: %v", err)
+	}
+	if held := limit.held.Load(); held != 0 {
+		t.Fatalf("plan held %d bytes after a write failure", held)
+	}
+}
+
+func TestValueSetReservesBeforeGrowth(t *testing.T) {
+	t.Parallel()
+	var set valueSet
+	var limit dictionaryLimit
+	limit.limit.Store(1 << 20)
+	r := dictionaryReservation{budget: &limit}
+	if !set.reserve(128, 4096, &r) {
+		t.Fatal("first allocation failed")
+	}
+	before := set.retained()
+	// The larger data buffer fits only after the old one is freed.
+	limit.limit.Store(int64(before + 8192 - 4096))
+	if set.reserve(128, 8192, &r) || set.retained() != before || limit.held.Load() != int64(before) {
+		t.Fatal("unbudgeted growth or leaked reservation")
+	}
+	limit.limit.Store(int64(before + 8192))
+	if !set.reserve(128, 8192, &r) || limit.held.Load() != int64(set.retained()) {
+		t.Fatal("replacement did not return the old allocation")
+	}
 }

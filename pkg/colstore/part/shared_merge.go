@@ -5,6 +5,7 @@ import (
 	"math"
 	"math/bits"
 	"sort"
+	"unsafe"
 
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
@@ -15,6 +16,8 @@ import (
 type pathShare struct {
 	path                              string
 	ownBytes, ownValues, sharedValues uint64
+	ownBlocks, maxCount               int
+	starved                           bool
 }
 
 // sharedBuf holds a column of a merge cursor's block that the output
@@ -62,6 +65,10 @@ func (m *merger) planShared() error {
 	if !m.w.opts.Dictionary || !m.w.packs(vec.KindString) {
 		return nil
 	}
+	m.w.needMemory.budget = m.w.opts.DictionaryBudget
+	if m.w.needMemory.budget == nil {
+		m.w.needMemory.budget = &defaultDictionaryLimit
+	}
 	m.shares = m.shares[:0]
 	clear(m.shareIdx)
 	for _, c := range m.cursors {
@@ -100,21 +107,23 @@ func (m *merger) planShared() error {
 				if ref.enc == encShared {
 					sh.sharedValues += uint64(ref.Count)
 					c.sharedVals[ref.PathID] += uint64(ref.Count)
-					if !whole {
-						if err := c.markNeeded(m, ref); err != nil {
+					if !whole && !sh.starved {
+						if err := c.markNeeded(m, sh, ref); err != nil {
 							return err
 						}
 					}
 				} else {
 					sh.ownBytes += uint64(ref.length)
 					sh.ownValues += uint64(ref.Count)
+					sh.ownBlocks++
+					sh.maxCount = max(sh.maxCount, ref.Count)
 				}
 			}
 		}
 	}
 	for i := range m.shares {
 		sh := &m.shares[i]
-		if sh.path == TimePath || m.w.isKey(sh.path) {
+		if sh.starved || sh.path == TimePath || m.w.isKey(sh.path) {
 			continue
 		}
 		// Chunks of a few bytes a value are timed or of few values, which
@@ -158,6 +167,12 @@ func (m *merger) tried(path string) uint64 {
 func (m *merger) planPath(sh *pathShare) error {
 	sp := sharedPlans.Get()
 	sp.path, sp.merged = sh.path, true
+	sp.memory.budget = m.w.needMemory.budget
+	if !sp.memory.take(int64(sp.pooled) + int64(unsafe.Sizeof(*sp))) {
+		sp.release()
+
+		return nil
+	}
 	for _, c := range m.cursors {
 		if c.done {
 			continue
@@ -169,6 +184,15 @@ func (m *merger) planPath(sh *pathShare) error {
 
 				return ErrCorrupt
 			}
+			// The plan keeps a copy of the needed codes after this cursor
+			// returns to its pool. The dictionary walk and the last
+			// distinct string may each hold an exception.
+			walk := int64(unsafe.Sizeof(planSource{})+unsafe.Sizeof(planWalk{})) + int64(d.exceptLen) + maxDictStride
+			if !sp.memory.take(8*int64(len(c.need[id])) + 2*walk) {
+				sp.release()
+
+				return nil
+			}
 			sp.addSource(c.part, d, c.sharedVals[id], c.need[id])
 		}
 	}
@@ -178,6 +202,11 @@ func (m *merger) planPath(sh *pathShare) error {
 		ok, err = m.gather(sp, sh)
 	}
 	if ok && err == nil {
+		if !sp.prepareCodes() {
+			sp.release()
+
+			return nil
+		}
 		ok, err = sp.number()
 	}
 	if err != nil || !ok || !sp.worth(sh) {
@@ -188,6 +217,16 @@ func (m *merger) planPath(sh *pathShare) error {
 
 		return err
 	}
+	// Each output value has a code, a local number and at most
+	// one source run. Don't allocate these until the plan pays.
+	if !sp.memory.take(16 * int64(m.blockRows)) {
+		sp.release()
+
+		return nil
+	}
+	sp.block = grow(sp.block, m.blockRows)[:0]
+	sp.local = grow(sp.local, m.blockRows)[:0]
+	sp.from = grow(sp.from, m.blockRows)[:0]
 	m.w.setPlan(sp)
 	for _, c := range m.cursors {
 		if c.done {
@@ -203,7 +242,7 @@ func (m *merger) planPath(sh *pathShare) error {
 
 // markNeeded marks the codes that the block open in m.last holds in the
 // column of ref as ones whose strings the merge needs.
-func (c *mergeCursor) markNeeded(m *merger, ref *ColumnRef) error {
+func (c *mergeCursor) markNeeded(m *merger, sh *pathShare, ref *ColumnRef) error {
 	d, ok := c.part.Dictionary(ref.PathID)
 	if !ok {
 		return ErrCorrupt
@@ -213,7 +252,13 @@ func (c *mergeCursor) markNeeded(m *merger, ref *ColumnRef) error {
 		if c.needs == len(c.needBufs) {
 			c.needBufs = append(c.needBufs, nil)
 		}
-		need = grow(c.needBufs[c.needs], vec.BitmapWords(d.codes))
+		words := vec.BitmapWords(d.codes)
+		if !m.w.needMemory.take(8 * int64(max(words, cap(c.needBufs[c.needs])))) {
+			sh.starved = true
+
+			return nil
+		}
+		need = grow(c.needBufs[c.needs], words)
 		clear(need)
 		c.needBufs[c.needs], c.need[ref.PathID] = need, need
 		c.needs++
@@ -234,16 +279,28 @@ func (c *mergeCursor) markNeeded(m *merger, ref *ColumnRef) error {
 // the first of them hardly repeat in a column that no part shares yet, nor
 // when the merges under way hold all the memory they may for such sets.
 func (m *merger) gather(sp *sharedPlan, sh *pathShare) (bool, error) {
-	set := valueSets.Get()
-	sp.set = set
-	// The numbers of all the values there are to read.
-	if !reserve(4 * int64(sh.ownValues)) {
+	// take appends the entries of a block dictionary before replacing
+	// them with the numbers of its rows. Count both at the peak.
+	if sh.ownValues > uint64(math.MaxInt/4-sh.maxCount) {
 		sp.starved = true
 
 		return false, nil
 	}
-	sp.reserved += 4 * int64(sh.ownValues)
-	sp.numbers = grow(sp.numbers, int(sh.ownValues))[:0]
+	n := int(sh.ownValues) + sh.maxCount
+	// Allow for the blockKey -> offset map and sample statistics.
+	need := 64 * int64(sh.ownBlocks)
+	if n > cap(sp.numbers) {
+		need += 4 * int64(n)
+	}
+	set := valueSets.Get()
+	sp.set = set
+	if !sp.memory.take(need + int64(set.retained()) + int64(unsafe.Sizeof(*set))) {
+		sp.starved = true
+
+		return false, nil
+	}
+	sp.numbers = grow(sp.numbers, n)[:0]
+	sp.numbersAt = make(map[blockKey]int, sh.ownBlocks)
 	introduce := len(sp.srcs) == 0
 	col := &m.shareCol
 	m.shareSeen = m.shareSeen[:0]
@@ -272,19 +329,19 @@ func (m *merger) gather(sp *sharedPlan, sh *pathShare) (bool, error) {
 				if err := m.last.DecodeValues(ref, col); err != nil {
 					return false, err
 				}
+				if col.Layout != vec.Flat && col.DictLen() > ref.Count {
+					return false, ErrCorrupt
+				}
+				if !sp.prepareValues(col, ref.Count) {
+					sp.starved = true
+
+					return false, nil
+				}
 				if !sp.take(c.part, b, col, ref.Count) {
 					return false, nil
 				}
 				if pass == 0 {
 					m.shareSeen = append(m.shareSeen, [2]uint64{set.added, uint64(set.len())})
-				}
-				if grown := int64(set.retained()) + 4*int64(sh.ownValues) - sp.reserved; grown >= setStep {
-					if !reserve(grown) {
-						sp.starved = true
-
-						return false, nil
-					}
-					sp.reserved += grown
 				}
 			}
 		}
@@ -304,19 +361,72 @@ func (m *merger) gather(sp *sharedPlan, sh *pathShare) (bool, error) {
 				return false, nil
 			}
 		}
-		if pass == 0 && set.len() > 0 {
-			// Room for the strings of the blocks left, of which there are
-			// fewer the more the values repeat; the set grows past it.
-			n := int(min(sh.ownValues, uint64(set.len())*setAhead))
-			set.reserve(n, n*(len(set.data)/set.len()+1))
-		}
 	}
 	if introduce && uint64(set.len())*sharedGain > sh.ownValues*(sharedGain-1) {
 		return false, nil
 	}
+	// seal builds order and rank (two uint32s) and radix sorts two
+	// arrays of dictKey. It discards the largest keys before returning.
+	old := int64(set.retained())
+	n = set.len()
+	var sortBytes int64
+	if cap(set.order) < n {
+		sortBytes += 4 * int64(n)
+	}
+	if cap(set.rank) < n {
+		sortBytes += 4 * int64(n)
+	}
+	if cap(set.keys) < n {
+		sortBytes += 16 * int64(n)
+	}
+	if cap(set.spare) < n {
+		sortBytes += 16 * int64(n)
+	}
+	if !sp.memory.take(sortBytes) {
+		sp.starved = true
+
+		return false, nil
+	}
 	set.seal()
+	sp.memory.release(old + sortBytes - int64(set.retained()))
 
 	return true, nil
+}
+
+// prepareValues reserves for one block assuming every entry is new. Check
+// growth once here so that looking up a string needs no budget operations.
+func (sp *sharedPlan) prepareValues(col *vec.Column, count int) bool {
+	if col.Layout != vec.Flat {
+		count = col.DictLen()
+	}
+	set := sp.set
+	n, size := set.len()+count, len(set.data)+len(col.Data)
+	if cap(set.ends) < n {
+		n = max(n, cap(set.ends)+cap(set.ends)/2)
+	}
+	if cap(set.data) < size {
+		size = max(size, cap(set.data)+cap(set.data)/2)
+	}
+
+	return set.reserve(n, size, &sp.memory)
+}
+
+// prepareCodes reserves the used-code bitmap and any code maps in number.
+// A set without other sources uses its sorted positions as codes.
+func (sp *sharedPlan) prepareCodes() bool {
+	var entries, maps int64
+	for i := 0; i < sp.sources(); i++ {
+		n := int64(sp.entries(i))
+		entries += n
+		if len(sp.srcs) != 0 {
+			// Dense codes take four bytes. A monotone map needs at
+			// most 31 low bits, three high bits and a mark per 64
+			// codes, plus the partial words of its three vectors.
+			maps += 5*n + 40
+		}
+	}
+
+	return sp.memory.take(maps + 8*((entries+63)/64))
 }
 
 // promising reports whether the strings read first, whose numbers of values
@@ -420,9 +530,6 @@ func (c *mergeCursor) decodeShared(j int, sp *sharedPlan) (*sharedBuf, error) {
 // src, decoded by value, to the set of the plan and notes the number of
 // each; it reports whether the set had room.
 func (sp *sharedPlan) take(src *Part, b int, col *vec.Column, count int) bool {
-	if sp.numbersAt == nil {
-		sp.numbersAt = map[blockKey]int{}
-	}
 	sp.numbersAt[blockKey{src, b}] = len(sp.numbers)
 	set := sp.set
 	if col.Layout == vec.Flat {

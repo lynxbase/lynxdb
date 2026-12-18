@@ -150,21 +150,45 @@ func (v *valueSet) place(number uint32) uint32 { return v.rank[number] }
 
 // reserve makes room for n strings of size bytes together, so that adding
 // that many moves nothing.
-func (v *valueSet) reserve(n, size int) {
-	if cap(v.data) < size {
-		v.data = append(make([]byte, 0, size), v.data...)
-	}
-	if cap(v.ends) < n {
-		v.ends = append(make([]uint32, 0, n), v.ends...)
-		v.hash = append(make([]uint64, 0, n), v.hash...)
-	}
+func (v *valueSet) reserve(n, size int, memory *dictionaryReservation) bool {
 	slots := max(len(v.slots), 1024)
 	for slots < 2*n {
 		slots *= 2
 	}
+	var extra int64
+	if cap(v.data) < size {
+		extra += int64(size)
+	}
+	if cap(v.ends) < n || cap(v.hash) < n {
+		extra += 12 * int64(n)
+	}
+	if cap(v.slots) < slots {
+		extra += 4 * int64(slots)
+	}
+	if extra == 0 {
+		return true
+	}
+
+	// Growing a slice holds both allocations while copying.
+	old := int64(v.retained())
+	if memory != nil && !memory.take(extra) {
+		return false
+	}
+	if cap(v.data) < size {
+		v.data = append(make([]byte, 0, size), v.data...)
+	}
+	if cap(v.ends) < n || cap(v.hash) < n {
+		v.ends = append(make([]uint32, 0, n), v.ends...)
+		v.hash = append(make([]uint64, 0, n), v.hash...)
+	}
 	if slots > len(v.slots) {
 		v.widenTo(slots)
 	}
+	if memory != nil {
+		memory.release(old + extra - int64(v.retained()))
+	}
+
+	return true
 }
 
 // widen doubles the slots.
@@ -219,7 +243,7 @@ func (v *valueSet) seal() {
 		}
 		shared = shared[:k]
 	}
-	v.keys = v.keys[:0]
+	v.keys = grow(v.keys, n)[:0]
 	for i := 0; i < n; i++ {
 		var head [8]byte
 		copy(head[:], value(uint32(i))[len(shared):])
@@ -274,26 +298,60 @@ func (v *valueSet) find(val []byte) (place uint32, ok bool) {
 	}
 }
 
-// setBudget is the memory that the sets of strings of all merges under way
-// may hold together, and setHeld what they hold; a merge that finds the
-// budget spent leaves its column in the forms of single blocks.
-var setBudget, setHeld atomic.Int64
+// DictionaryBudget grants memory for optional part dictionaries. TryAcquire
+// never waits: a merge can always keep the column in block-local form.
+type DictionaryBudget interface {
+	TryAcquire(bytes int64) bool
+	Release(bytes int64)
+}
 
-func init() { setBudget.Store(1 << 30) }
+type dictionaryReservation struct {
+	budget DictionaryBudget
+	bytes  int64
+}
 
-// SetDictionaryMemory sets the memory that the merges of the process may
-// hold together to gather the strings of columns whose blocks do not store
-// them as codes of a part dictionary yet; 1 GiB unless set. Columns that
-// every part being merged stores as codes are merged without it.
-func SetDictionaryMemory(bytes int64) { setBudget.Store(bytes) }
-
-// reserve takes n bytes of the budget and reports whether it had them.
-func reserve(n int64) bool {
-	if setHeld.Add(n) > setBudget.Load() {
-		setHeld.Add(-n)
-
+func (r *dictionaryReservation) take(n int64) bool {
+	if n == 0 {
+		return true
+	}
+	if !r.budget.TryAcquire(n) {
 		return false
 	}
+	r.bytes += n
 
 	return true
 }
+
+func (r *dictionaryReservation) release(n int64) {
+	if n > 0 {
+		r.bytes -= n
+		r.budget.Release(n)
+	}
+}
+
+// Standalone merges without a store share a process limit.
+type dictionaryLimit struct {
+	limit, held atomic.Int64
+}
+
+var defaultDictionaryLimit dictionaryLimit
+
+func init() { SetDictionaryMemory(1 << 30) }
+
+// SetDictionaryMemory sets the combined dictionary budget for merges without
+// an explicit DictionaryBudget. The default is 1 GiB.
+func SetDictionaryMemory(bytes int64) { defaultDictionaryLimit.limit.Store(bytes) }
+
+func (d *dictionaryLimit) TryAcquire(n int64) bool {
+	for {
+		held := d.held.Load()
+		if n < 0 || n > d.limit.Load()-held {
+			return false
+		}
+		if d.held.CompareAndSwap(held, held+n) {
+			return true
+		}
+	}
+}
+
+func (d *dictionaryLimit) Release(n int64) { d.held.Add(-n) }
