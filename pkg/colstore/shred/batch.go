@@ -244,12 +244,18 @@ func (b *Batch) Reset() {
 
 const maxRetainedBytes = 256 << 20
 
-var batchPool = mem.Pool[Batch]{Reset: func(b *Batch) bool {
+// Retained returns the capacity in bytes of the row and column buffers,
+// including those kept across a Reset.
+func (b *Batch) Retained() int {
 	retained := cap(b.Times) * 8
 	for _, c := range b.cols {
 		retained += c.retained()
 	}
-	if retained > maxRetainedBytes || len(b.cols) > 2*b.opts.MaxColumns {
+	return retained
+}
+
+var batchPool = mem.Pool[Batch]{Reset: func(b *Batch) bool {
+	if b.Retained() > maxRetainedBytes || len(b.cols) > 2*b.opts.MaxColumns {
 		return false
 	}
 	b.Reset()
