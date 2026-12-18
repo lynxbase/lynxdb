@@ -8,9 +8,17 @@ import (
 )
 
 // ListPartitions describes the live partitions of an index in time order.
+// While space is low it lists only committed parts, leaving buffered rows
+// to the flusher.
 func (db *DB) ListPartitions(ctx context.Context, index string) ([]colstore.PartitionStats, error) {
-	parts, err := db.core.ListPartitions(ctx, index)
-	return parts, db.writeError(err)
+	if db.pressure.Load() == nil {
+		parts, err := db.core.ListPartitions(ctx, index)
+		if !colstore.IsDiskFull(err) {
+			return parts, err
+		}
+		db.noteFull(err)
+	}
+	return db.core.StoredPartitions(ctx, index)
 }
 
 // DropPartition removes a partition and reports the events and bytes removed.

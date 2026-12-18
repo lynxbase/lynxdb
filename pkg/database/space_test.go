@@ -18,7 +18,13 @@ func TestDiskFullStopsAllIndexesUntilWritesRecover(t *testing.T) {
 	if _, err := db.AppendLines("web", []byte("first")); err != nil {
 		t.Fatal(err)
 	}
-	for _, errno := range []error{unix.ENOSPC, unix.EDQUOT} {
+	if err := db.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	for i, errno := range []error{unix.ENOSPC, unix.EDQUOT} {
+		if _, err := db.AppendLines("web", []byte("buffered")); err != nil {
+			t.Fatal(err)
+		}
 		err := db.writeError(&os.PathError{Op: "write", Path: "index", Err: errno})
 		if !errors.Is(err, ErrLowSpace) || !errors.Is(err, errno) || !db.Health().LowSpace {
 			t.Fatalf("disk full: %v, health %+v", err, db.Health())
@@ -34,7 +40,11 @@ func TestDiskFullStopsAllIndexesUntilWritesRecover(t *testing.T) {
 		if _, err := db.AttachPartition(t.Context(), "web", "absent"); !errors.Is(err, ErrLowSpace) {
 			t.Fatalf("attach: %v", err)
 		}
-		if got := run(t, db, "source=web", QueryOptions{}); len(got) != 1 {
+		parts, err := db.ListPartitions(t.Context(), "web")
+		if err != nil || len(parts) != 1 || parts[0].Events != uint64(i+1) {
+			t.Fatalf("committed partitions: %+v %v", parts, err)
+		}
+		if got := run(t, db, "source=web", QueryOptions{}); len(got) != i+2 {
 			t.Fatalf("query during low space: %v", got)
 		}
 		db.checkSpace()

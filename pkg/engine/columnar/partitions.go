@@ -25,6 +25,18 @@ func (db *DB) ListPartitions(ctx context.Context, index string) ([]colstore.Part
 	return s.ListPartitions(ctx)
 }
 
+// StoredPartitions lists the partitions on disk without flushing the index.
+func (db *DB) StoredPartitions(ctx context.Context, index string) ([]colstore.PartitionStats, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	s, err := db.partitionStore(index)
+	if err != nil {
+		return nil, err
+	}
+	return s.StoredPartitions(), nil
+}
+
 // DropPartition removes the partition beginning at start.
 func (db *DB) DropPartition(ctx context.Context, index string, start time.Time) (colstore.PartitionStats, error) {
 	s, err := db.partitionStore(index)

@@ -273,7 +273,8 @@ func (db *DB) Compact(index string) (columnar.Compaction, bool, error) {
 		index = DefaultSource
 	}
 
-	return db.core.Compact(index)
+	c, found, err := db.core.Compact(index)
+	return c, found, db.writeError(err)
 }
 
 // QueryOptions sets how a query runs.
