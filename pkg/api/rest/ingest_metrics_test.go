@@ -58,6 +58,42 @@ func TestIngestMetricsMixedBatches(t *testing.T) {
 	assertCounterValue(t, m, "lynxdb_ingest_events_expired_total", 2)
 }
 
+func TestHECIngestDuration(t *testing.T) {
+	t.Parallel()
+	srv, stop := startHECTestServer(t)
+	defer stop()
+	base := "http://" + srv.Addr() + "/services/collector"
+	count := func() uint64 {
+		m := gatherMetrics(t, srv.promMetrics)
+		for _, metric := range m["lynxdb_ingest_request_duration_seconds"].GetMetric() {
+			if metric.GetLabel()[0].GetValue() == "hec" {
+				return metric.GetHistogram().GetSampleCount()
+			}
+		}
+		return 0
+	}
+	for _, req := range []struct {
+		method, path, body string
+		want               uint64
+	}{
+		{"OPTIONS", "", "", 0},
+		{"OPTIONS", "/event", "", 0},
+		{"OPTIONS", "/event/1.0", "", 0},
+		{"POST", "", `{"event":"one"}`, 1},
+		{"POST", "/event", `{"event":"two"}`, 1},
+		{"POST", "/event/1.0", `{"event":"three"}{"event":"four"}`, 1},
+		{"POST", "/raw", "five\nsix\n", 1},
+	} {
+		before := count()
+		if status, _, body := send(t, req.method, base+req.path, "", req.body); status != http.StatusOK {
+			t.Fatalf("%s %s: %d %s", req.method, base+req.path, status, body)
+		}
+		if got := count() - before; got != req.want {
+			t.Errorf("%s %s: got %d HEC observations, want %d", req.method, base+req.path, got, req.want)
+		}
+	}
+}
+
 func TestReceiverIngestMetrics(t *testing.T) {
 	t.Parallel()
 	cfg := config.DefaultConfig()
