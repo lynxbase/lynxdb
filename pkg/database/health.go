@@ -18,7 +18,7 @@ func (db *DB) Health() Health {
 	h.SpaceUnknown = db.spaceUnknown.Load()
 	h.IndexUnavailable = db.core.HasUnavailableIndexes()
 	h.WriteFailed, h.MergesBehind = db.core.WriteHealth()
-	h.RetentionFailed = db.retentionFailed.Load()
+	h.RetentionFailed = db.RetentionStats().LastFailed
 
 	return h
 }

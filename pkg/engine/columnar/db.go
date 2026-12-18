@@ -519,6 +519,7 @@ type IndexStats struct {
 	Bytes int64
 	// BufferedBytes counts input bytes waiting for a committed flush.
 	BufferedBytes int64
+	Removed       colstore.RemovalTotals
 	// FilterBytes is the part of Bytes that the token filters take.
 	FilterBytes int64
 	Parts       int
@@ -561,6 +562,7 @@ func (db *DB) Index(name string) (IndexStats, bool) {
 	st := IndexStats{Name: name, Rows: buffered.Rows, BufferedBytes: buffered.Bytes, Settings: settings}
 	st.Merges, st.RunsToMerge = s.MergeState()
 	st.Writes = s.Writes()
+	st.Removed = s.Removed()
 	first, last := buffered.First, buffered.Last
 	for _, h := range snap.Parts() {
 		if st.Rows == 0 || h.MinTime < first {

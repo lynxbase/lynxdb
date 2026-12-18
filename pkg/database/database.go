@@ -93,16 +93,15 @@ type DB struct {
 	core *columnar.DB
 	log  *slog.Logger
 
-	slots           chan struct{}
-	active          atomic.Int64
-	jobs            jobs
-	maxMemory       atomic.Int64
-	queryTimeout    atomic.Int64
-	retentionFailed atomic.Bool
-	sizeEvents      atomic.Uint64
-	sizeBytes       atomic.Int64
-	pressure        atomic.Pointer[pressure]
-	spaceUnknown    atomic.Bool
+	slots        chan struct{}
+	active       atomic.Int64
+	jobs         jobs
+	maxMemory    atomic.Int64
+	queryTimeout atomic.Int64
+	retentionMu  sync.Mutex
+	retention    RetentionStats
+	pressure     atomic.Pointer[pressure]
+	spaceUnknown atomic.Bool
 	// expired counts the events refused for being older than the
 	// retention, and told how many of them the log has reported.
 	expired atomic.Int64
@@ -200,9 +199,50 @@ func (db *DB) appendRows(index string, lines []byte, in colstore.Intake) (colsto
 // for being older than the retention.
 func (db *DB) Expired() int64 { return db.expired.Load() }
 
+// RetentionStats summarizes completed passes since open, including
+// partitions removed by passes that failed on another index.
+type RetentionStats struct {
+	colstore.RemovalTotals
+	Passes, FailedPasses uint64
+	LastFinished         time.Time
+	LastFailed           bool
+	sizeEvents           uint64
+	sizeBytes            int64
+}
+
+// RetentionStats returns a snapshot as of the last completed pass.
+func (db *DB) RetentionStats() RetentionStats {
+	db.retentionMu.Lock()
+	defer db.retentionMu.Unlock()
+
+	return db.retention
+}
+
+func (db *DB) recordRetention(removed []columnar.Removal, err error) {
+	db.retentionMu.Lock()
+	defer db.retentionMu.Unlock()
+	st := &db.retention
+	st.Passes++
+	st.LastFinished = time.Now()
+	st.LastFailed = err != nil
+	if st.LastFailed {
+		st.FailedPasses++
+	}
+	st.Partitions += uint64(len(removed))
+	for _, p := range removed {
+		st.Events += p.Events
+		st.Bytes += p.Bytes
+		if p.Reason != "age" {
+			st.sizeEvents += p.Events
+			st.sizeBytes += p.Bytes
+		}
+	}
+}
+
 // RemovedBySize reports events and bytes removed by both size limits since open.
 func (db *DB) RemovedBySize() (uint64, int64) {
-	return db.sizeEvents.Load(), db.sizeBytes.Load()
+	st := db.RetentionStats()
+	return st.sizeEvents, st.sizeBytes
 }
 
 // Sync makes the events appended so far durable.
@@ -517,7 +557,7 @@ func (db *DB) expire(now time.Time) {
 		cutoff = now.Add(-db.cfg.Retention)
 	}
 	removed, err := db.core.ApplyRetention(cutoff, db.cfg.MaxBytes)
-	db.retentionFailed.Store(err != nil)
+	db.recordRetention(removed, err)
 	if err != nil {
 		db.log.Warn("retention failed", "error", db.writeError(err))
 	}
@@ -525,9 +565,6 @@ func (db *DB) expire(now time.Time) {
 		args := []any{"index", p.Index, "start", p.Start, "events", p.Events, "bytes", p.Bytes, "reason", p.Reason}
 		if p.Reason == "age" {
 			args = append(args, "cutoff", cutoff.UTC().Format(time.RFC3339))
-		} else {
-			db.sizeEvents.Add(p.Events)
-			db.sizeBytes.Add(p.Bytes)
 		}
 		db.log.Warn("retention removed partition", args...)
 	}

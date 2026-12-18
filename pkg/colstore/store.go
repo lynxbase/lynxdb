@@ -224,6 +224,7 @@ type Store struct {
 	running int
 	// arrived holds, by partition, when rows were last flushed to it.
 	arrived map[int64]int64
+	removed RemovalTotals
 	// heldPartition selects the partitions a removal has reserved under
 	// dropping. The merger skips them until the removal ends.
 	heldPartition func(int64) bool
@@ -1044,6 +1045,20 @@ func (s *Store) DropBefore(t int64) (uint64, error) {
 	return rows, err
 }
 
+// RemovalTotals counts committed removals of old partitions.
+type RemovalTotals struct {
+	Events, Partitions uint64
+	Bytes              int64
+}
+
+// Removed reports totals since the store opened. Explicit drops of
+// individual partitions do not count toward retention.
+func (s *Store) Removed() RemovalTotals {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.removed
+}
+
 // DropStoredBefore removes committed partitions ending at or before cutoff
 // in one manifest record. Rows still buffered belong to a later pass.
 func (s *Store) DropStoredBefore(cutoff time.Time) ([]PartitionStats, error) {
@@ -1072,13 +1087,17 @@ func (s *Store) DropStoredBefore(cutoff time.Time) ([]PartitionStats, error) {
 	if _, err := s.dir.Commit(nil, old); err != nil {
 		return nil, err
 	}
+	parts := s.partitionStats(old)
 	s.mu.Lock()
 	for _, h := range old {
 		delete(s.arrived, h.Partition)
+		s.removed.Events += h.Rows
+		s.removed.Bytes += int64(h.Size())
 	}
+	s.removed.Partitions += uint64(len(parts))
 	s.mu.Unlock()
 	s.countRuns()
-	return s.partitionStats(old), nil
+	return parts, nil
 }
 
 // endsBy reports whether partition p ends at or before the time t; a
