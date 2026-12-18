@@ -117,6 +117,7 @@ func PrepareServer(cfg Config) (*Server, error) {
 		runtimeCfg.Retention = config.Duration(cfg.Retention)
 		runtimeCfg.Storage.MaxBytes = cfg.Storage.MaxBytes
 		runtimeCfg.Storage.MinFreeSpace = cfg.Storage.MinFreeSpace
+		runtimeCfg.Storage.MergeMemory = cfg.Storage.MergeMemory
 		if cfg.Storage.Partition > 0 {
 			runtimeCfg.Storage = cfg.Storage
 		}
@@ -146,6 +147,7 @@ func PrepareServer(cfg Config) (*Server, error) {
 			Retention:      cfg.Retention,
 			MaxBytes:       cfg.Storage.MaxBytes.Int64(),
 			MinFreeSpace:   cfg.Storage.MinFreeSpace.Int64(),
+			MergeMemory:    cfg.Storage.MergeMemory.Int64(),
 			Partition:      cfg.Storage.Partition.Duration(),
 			FlushInterval:  cfg.Storage.FlushInterval.Duration(),
 			TimeFields:     cfg.Storage.TimeFields,

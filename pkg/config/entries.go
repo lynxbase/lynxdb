@@ -81,6 +81,7 @@ func EntriesWithCLI(configPath string, cli []CLIOverride) []Entry {
 	// Storage.
 	add("storage.max_bytes", cfg.Storage.MaxBytes.String(), dflt.Storage.MaxBytes.String(), fileCfg.Storage.MaxBytes.String(), LYNXDB_STORAGE_MAX_BYTES)
 	add("storage.min_free_space", cfg.Storage.MinFreeSpace.String(), dflt.Storage.MinFreeSpace.String(), fileCfg.Storage.MinFreeSpace.String(), LYNXDB_STORAGE_MIN_FREE_SPACE)
+	add("storage.merge_memory", cfg.Storage.MergeMemory.String(), dflt.Storage.MergeMemory.String(), fileCfg.Storage.MergeMemory.String(), LYNXDB_STORAGE_MERGE_MEMORY)
 	add("storage.partition", cfg.Storage.Partition.String(), dflt.Storage.Partition.String(), fileCfg.Storage.Partition.String(), LYNXDB_STORAGE_PARTITION)
 	add("storage.flush_interval", cfg.Storage.FlushInterval.String(), dflt.Storage.FlushInterval.String(), fileCfg.Storage.FlushInterval.String(), LYNXDB_STORAGE_FLUSH_INTERVAL)
 	add("storage.time_fields", strings.Join(cfg.Storage.TimeFields, ","), strings.Join(dflt.Storage.TimeFields, ","), strings.Join(fileCfg.Storage.TimeFields, ","), LYNXDB_STORAGE_TIME_FIELDS)

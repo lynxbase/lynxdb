@@ -84,6 +84,9 @@ func (s *StorageConfig) validate() error {
 	if s.MinFreeSpace < 0 {
 		return validationErr("storage", "min_free_space", s.MinFreeSpace.String(), "must not be negative")
 	}
+	if s.MergeMemory < 0 {
+		return validationErr("storage", "merge_memory", s.MergeMemory.String(), "must not be negative")
+	}
 	if s.Partition < 0 {
 		return validationErr("storage", "partition", s.Partition.String(), "must not be negative")
 	}

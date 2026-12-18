@@ -60,12 +60,12 @@ type StoreOptions struct {
 	// memory before they are written; zero means one second, a negative
 	// value writes them only when a buffer is full or on Sync.
 	FlushInterval time.Duration
-	// MergeBlocks bounds the memory of merging: a range merge holds one
-	// decoded block per run it reads, and the merges running at once hold
-	// at most this many blocks together. Zero means 128 per core, so that a
-	// whole merge of up to 128 runs keeps every core busy, but no more than
-	// a quarter of the machine's memory holds at 8 MiB a block, and at least
-	// 96.
+	// MergeBudget is shared by the stores of a server. Without one,
+	// MergeMemory sets a private budget in bytes, zero for automatic.
+	MergeBudget *MergeBudget
+	MergeMemory int64
+	// MergeBlocks limits the width of merge groups. When neither byte
+	// setting is supplied, each unit also contributes 8 MiB to the budget.
 	MergeBlocks int
 	// MergeBacklog makes merges give way to the rows that wait in Append's
 	// buffers and to their flushes, which the callers of Append and Sync
@@ -98,22 +98,15 @@ const (
 	// that are narrower decode the blocks at their borders several times
 	// over and scatter the rows over many files.
 	mergedPartRows = 1 << 17
-	// mergeBlocksPerCore, mergeBlockBytes and leastMergeBlocks set the
-	// default bound of the decoded blocks that all range merges hold
-	// together; a block of Bluesky events takes about 7 MB decoded.
+	// Keep the historical fan-in target independent of byte admission.
 	mergeBlocksPerCore = 128
 	mergeBlockBytes    = 8 << 20
-	leastMergeBlocks   = 96
 	// unknownMemoryPerCore stands in for the memory of a machine that does
 	// not tell it.
 	unknownMemoryPerCore = 2 << 30
 	// defaultMergeBacklog lets a burst of rows be written before the runs
 	// it leaves are merged, and bounds the runs that queries then meet.
 	defaultMergeBacklog = 64
-	// dictionaryMemoryShare is the part of the machine's memory, one in
-	// this many, that all merges together may hold in the strings they
-	// gather to give columns a dictionary of their part.
-	dictionaryMemoryShare = 16
 )
 
 // Store keeps a table in a directory, takes documents into buffers that
@@ -127,13 +120,12 @@ type Store struct {
 	// store opened.
 	writes [maxCountedTier + 1]tierCounts
 
-	wake    chan struct{}
-	done    chan struct{}
-	stopped chan struct{}
-	// cores bounds the range merges that run at once, over all merges, and
-	// blocks the decoded blocks they hold.
-	cores  chan struct{}
-	blocks blockBudget
+	wake       chan struct{}
+	done       chan struct{}
+	stopped    chan struct{}
+	cores      chan struct{}
+	mergeCtx   context.Context
+	stopMerges context.CancelFunc
 
 	// dropping serializes partition changes and closing the directory.
 	// merges counts the merges under way
@@ -229,10 +221,9 @@ type Store struct {
 	// heldPartition selects the partitions a removal has reserved under
 	// dropping. The merger skips them until the removal ends.
 	heldPartition func(int64) bool
-	// draining lets merges finish despite ingest pressure while a partition
-	// change waits for them. Merges share cores and block budgets, so even
-	// a merge of another span may have to finish to release those resources.
-	draining atomic.Bool
+	// blocked holds the inputs that cannot merge even alone in memory.
+	// Retention or a partition replacement can remove them.
+	blocked map[int64]*MergeMemoryError
 }
 
 // OpenStore opens the table stored in path and starts its merger.
@@ -252,15 +243,15 @@ func OpenStore(path string, opts StoreOptions) (*Store, error) {
 	if opts.FlushInterval == 0 {
 		opts.FlushInterval = defaultFlushInterval
 	}
+	if opts.MergeMemory < 0 {
+		return nil, errors.New("colstore: negative merge memory")
+	}
+	opts.MergeBudget = opts.MergeMemoryBudget()
 	if opts.MergeBlocks <= 0 {
-		opts.MergeBlocks = defaultMergeBlocks(runtime.GOMAXPROCS(0), physicalMemory())
+		opts.MergeBlocks = mergeBlocksPerCore * runtime.GOMAXPROCS(0)
 	}
 	if opts.MergeBacklog == 0 {
 		opts.MergeBacklog = defaultMergeBacklog
-	}
-	if memory := physicalMemory(); memory > 0 {
-		// What merges may hold to give columns a dictionary of their part.
-		part.SetDictionaryMemory(int64(memory / dictionaryMemoryShare))
 	}
 	opts.Part.Ordered, opts.Part.SortKey = true, opts.SortKey
 	// The writers of the store's parts remember the columns they found not
@@ -281,7 +272,7 @@ func OpenStore(path string, opts StoreOptions) (*Store, error) {
 		wake: make(chan struct{}, 1), done: make(chan struct{}), stopped: make(chan struct{}),
 		cores: make(chan struct{}, runtime.GOMAXPROCS(0)),
 	}
-	s.blocks.init(opts.MergeBlocks)
+	s.mergeCtx, s.stopMerges = context.WithCancel(context.Background())
 	s.idle = sync.NewCond(&s.mu)
 	s.busy = map[uint64]int64{}
 	s.arrived = map[int64]int64{}
@@ -368,7 +359,7 @@ func (s *Store) Delete(detach func() error) (events uint64, bytes int64, err err
 func (s *Store) close(discard bool) error {
 	s.closing.Do(func() {
 		s.closed.Store(true)
-		s.blocks.close()
+		s.stopMerges()
 		s.appending.Lock()
 		//nolint:staticcheck // The lock is taken only to wait for the calls of Append under way.
 		s.appending.Unlock()
@@ -399,7 +390,7 @@ func (s *Store) close(discard bool) error {
 		}
 		<-s.stopped
 		s.mu.Lock()
-		err := s.err
+		err := s.mergeError()
 		s.mu.Unlock()
 		s.dropping.Lock()
 		s.closeErr = errors.Join(syncErr, err, s.dir.Close())
@@ -1077,6 +1068,17 @@ func (s *Store) Settle() error {
 		return ErrClosed
 	}
 
+	return s.mergeError()
+}
+
+// mergeError reports an outstanding failure under s.mu. A memory error
+// on one run must not stop other partitions from making progress.
+func (s *Store) mergeError() error {
+	if s.err == nil {
+		for _, err := range s.blocked {
+			return err
+		}
+	}
 	return s.err
 }
 
@@ -1166,11 +1168,11 @@ func (s *Store) pauseMerges(ctx context.Context, matches func(int64) bool) func(
 	})
 	s.mu.Lock()
 	s.heldPartition = matches
-	s.draining.Store(true)
+	s.opts.MergeBudget.draining.Add(1)
 	for s.hasMerge(matches) && ctx.Err() == nil {
 		s.idle.Wait()
 	}
-	s.draining.Store(false)
+	s.opts.MergeBudget.draining.Add(-1)
 	s.mu.Unlock()
 	stop()
 
@@ -1278,97 +1280,6 @@ func (s *Store) mergeLoop() {
 	}
 }
 
-// blockBudget hands out a fixed number of units to callers that wait until
-// enough are free.
-type blockBudget struct {
-	mu     sync.Mutex
-	freed  *sync.Cond
-	total  int
-	free   int
-	closed bool
-}
-
-func (b *blockBudget) init(total int) {
-	b.total, b.free = total, total
-	b.freed = sync.NewCond(&b.mu)
-}
-
-// acquire takes n units, or the whole budget when n exceeds it, and reports
-// whether it did: once the budget is closed it takes none.
-func (b *blockBudget) acquire(n int) bool {
-	n = min(n, b.total)
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	for b.free < n && !b.closed {
-		b.freed.Wait()
-	}
-	if b.closed {
-		return false
-	}
-	b.free -= n
-
-	return true
-}
-
-// acquireCtx takes n units, or the whole budget when n exceeds it, returning
-// ErrClosed if the budget closes or ctx.Err() if ctx is canceled.
-func (b *blockBudget) acquireCtx(ctx context.Context, n int) error {
-	n = min(n, b.total)
-	b.mu.Lock()
-	if b.free >= n && !b.closed && ctx.Err() == nil {
-		b.free -= n
-		b.mu.Unlock()
-
-		return nil
-	}
-	b.mu.Unlock()
-	stop := context.AfterFunc(ctx, func() {
-		b.mu.Lock()
-		b.freed.Broadcast()
-		b.mu.Unlock()
-	})
-	defer stop()
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	for b.free < n && !b.closed && ctx.Err() == nil {
-		b.freed.Wait()
-	}
-	if b.closed {
-		return ErrClosed
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	b.free -= n
-
-	return nil
-}
-
-// close makes the callers that wait, and all later ones, take nothing.
-func (b *blockBudget) close() {
-	b.mu.Lock()
-	b.closed = true
-	b.mu.Unlock()
-	b.freed.Broadcast()
-}
-
-func (b *blockBudget) release(n int) {
-	b.mu.Lock()
-	b.free += min(n, b.total)
-	b.mu.Unlock()
-	b.freed.Broadcast()
-}
-
-// defaultMergeBlocks returns the merge budget of a store on cores cores of a
-// machine with memory bytes, zero when unknown.
-func defaultMergeBlocks(cores int, memory uint64) int {
-	if memory == 0 {
-		memory = uint64(cores) * unknownMemoryPerCore
-	}
-
-	return max(leastMergeBlocks, min(mergeBlocksPerCore*cores, int(memory/4/mergeBlockBytes)))
-}
-
 // sortedRun is the parts of one run.
 type sortedRun struct {
 	id        uint64
@@ -1431,9 +1342,8 @@ func pickMerges(parts []*Handle, fanIn int, compact bool) [][]sortedRun {
 	return sets
 }
 
-// widest returns the most runs one merge reads: so many that its range
-// merges, each holding a decoded block of every run, fit on every core side
-// by side under the block budget.
+// widest sets the target width before the range planner accounts for the
+// actual blocks the merge reads.
 func (s *Store) widest() int {
 	return max(s.opts.MergeFanIn, 4, s.opts.MergeBlocks/runtime.GOMAXPROCS(0))
 }
@@ -1558,7 +1468,7 @@ func wholeRuns(parts []*Handle) (map[partRun]bool, map[int64]bool) {
 // leaveToWhole drops the merges by tier in the partitions that are due to
 // be merged whole, which would write their rows twice. A partition that
 // holds more runs than its whole merge can take on every core under the
-// block budget, and at least fanIn for each of fanIn, keeps one at a time:
+// fan-in target, and at least fanIn for each of fanIn, keeps one at a time:
 // past that the whole merge runs on fewer cores the more runs it reads, and
 // runs stay few while rows keep arriving. merging names the partitions that
 // a merge under way reads.
@@ -1605,7 +1515,7 @@ const spareIdle = 10 * time.Second
 // closedSet returns, for every partition that has closed and gone quiet
 // and that neither a merge under way nor a set of taken reads, the runs
 // that its whole merge takes (wholeRuns), in sets of at most the widest a
-// merge reads. They are merged side by side, under the block budget of all
+// merge reads. They are merged side by side, under the byte budget of all
 // merges.
 func (s *Store) closedSet(free []*Handle, taken [][]sortedRun) [][]sortedRun {
 	width := int64(s.opts.Partition)
@@ -1664,6 +1574,18 @@ func (s *Store) startMerges(compact bool) bool {
 	// Compaction takes a partition whole, so it leaves a partition alone
 	// while a merge reads one of its runs.
 	held := map[int64]bool{}
+	if len(s.blocked) > 0 {
+		for _, h := range snap.Parts() {
+			if failure := s.blocked[h.Partition]; failure != nil && failure.run == h.Run {
+				held[h.Partition] = true
+			}
+		}
+		for partition := range s.blocked {
+			if !held[partition] {
+				delete(s.blocked, partition)
+			}
+		}
+	}
 	for _, h := range snap.Parts() {
 		if _, busy := s.busy[h.Run]; busy && compact {
 			held[h.Partition] = true
@@ -1721,7 +1643,13 @@ func (s *Store) startMerges(compact bool) bool {
 				delete(s.busy, r.id)
 			}
 			s.running--
-			if err != nil && !errors.Is(err, errStopped) && s.err == nil {
+			var memory *MergeMemoryError
+			if errors.As(err, &memory) {
+				if s.blocked == nil {
+					s.blocked = make(map[int64]*MergeMemoryError)
+				}
+				s.blocked[runs[0].partition] = memory
+			} else if err != nil && !errors.Is(err, errStopped) && s.err == nil {
 				s.err = err
 			}
 			// A drop may wait for this merge.
@@ -1754,7 +1682,7 @@ func (s *Store) mergeRuns(runs []sortedRun) error {
 		}
 	}
 	n := int(min(uint64(runtime.GOMAXPROCS(0)), max(1, rows/mergedPartRows)))
-	rm := &rangeMerges{s: s, srcs: srcs, runs: len(runs), samples: part.SampleKeys(srcs, n), opts: s.opts.Part}
+	rm := &rangeMerges{s: s, srcs: srcs, runs: len(runs), opts: s.opts.Part}
 	// Flushed runs have no lists of words, and may be at another level:
 	// their blocks are encoded again, not taken over as they are stored.
 	flushed := map[*part.Part]bool{}
@@ -1764,58 +1692,35 @@ func (s *Store) mergeRuns(runs []sortedRun) error {
 		}
 	}
 	rm.opts.Stored = func(p *part.Part) bool { return !flushed[p] }
+	if err := rm.plan(s.mergeCtx, n); err != nil {
+		if errors.Is(err, ErrMergeMemory) && len(runs) > 2 {
+			// Leave an unmatched run for the next turn. Each commit
+			// replaces only its own inputs and strictly reduces the count.
+			mid := (len(runs) + 1) / 2
+			if err := s.mergeRuns(runs[:mid]); err != nil {
+				return err
+			}
+			if len(runs)-mid < 2 {
+				return nil
+			}
+			return s.mergeRuns(runs[mid:])
+		}
+		if s.closed.Load() {
+			return errStopped
+		}
+		var memory *MergeMemoryError
+		if errors.As(err, &memory) {
+			memory.run = runs[0].id
+		}
+		return err
+	}
 	rm.meta = PartMeta{Run: s.dir.NewRun(), Tier: tier + 1, Partition: runs[0].partition}
-	cuts := rm.samples.Cuts(n)
-	for i := 0; i <= len(cuts); i++ {
-		r := &mergeRange{limit: &part.RangeLimit{}}
-		if i > 0 {
-			r.lo = cuts[i-1]
+	err := rm.run(s.mergeCtx, s.cores)
+	if err != nil || s.closed.Load() {
+		abortFiles(rm.files)
+		if err == nil || errors.Is(err, context.Canceled) {
+			return errStopped
 		}
-		if i < len(cuts) {
-			r.hi = cuts[i]
-		}
-		r.end = r.hi
-		rm.ranges = append(rm.ranges, r)
-	}
-	first := slices.Clone(rm.ranges)
-	var wg sync.WaitGroup
-	var stopped error
-	for _, r := range first {
-		// Each range merge holds one decoded block per run.
-		if !s.blocks.acquire(len(runs)) {
-			stopped = errStopped
-
-			break
-		}
-		select {
-		case s.cores <- struct{}{}:
-		case <-s.done:
-			s.blocks.release(len(runs))
-			stopped = errStopped
-		}
-		if stopped != nil {
-			break
-		}
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			defer func() { <-s.cores; s.blocks.release(len(runs)) }()
-			rm.work(r)
-		}()
-	}
-	rm.mu.Lock()
-	rm.started = true
-	rm.mu.Unlock()
-	wg.Wait()
-	err := errors.Join(append(rm.errs, stopped)...)
-	if err == nil && s.closed.Load() {
-		err = errStopped
-	}
-	if err != nil {
-		for _, pf := range rm.files {
-			pf.Abort()
-		}
-
 		return err
 	}
 	if beforeMergeCommit != nil {
@@ -1846,6 +1751,8 @@ const minStolenRows = mergedPartRows / 2
 type mergeRange struct {
 	lo, hi, end []byte
 	limit       *part.RangeLimit
+	bytes       int64
+	blockRows   int
 }
 
 // rangeMerges is the range merges of one merge. A range merge that ends
@@ -1879,10 +1786,86 @@ type rangeMerges struct {
 	errs    []error
 }
 
+// plan checks every initial range before creating output. A range that
+// cannot run alone needs fewer inputs, not a longer wait for other ranges.
+// A pair (or a single flushed run) can still use a smaller output block.
+func (rm *rangeMerges) plan(ctx context.Context, n int) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	var cuts [][]byte
+	if n > 1 && len(rm.opts.SortKey) > 0 {
+		rm.samples = part.SampleMergeKeys(rm.srcs, n, rm.s.opts.MergeBudget)
+		cuts = rm.samples.Cuts(n)
+	}
+	budget := rm.s.opts.MergeBudget
+	rm.opts.DictionaryBudget = budget
+	var lo []byte
+	for _, hi := range append(cuts, nil) {
+		r := &mergeRange{lo: lo, hi: hi, end: hi, limit: &part.RangeLimit{}, blockRows: rm.s.opts.BlockRows}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		estimate, err := part.EstimateMergeRange(rm.srcs, lo, hi, rm.opts.Dictionary)
+		if err != nil {
+			return err
+		}
+		if rm.runs <= 2 {
+			r.blockRows, r.bytes = estimate.Fit(r.blockRows, budget.Limit())
+		} else {
+			r.bytes = estimate.Bytes(r.blockRows)
+		}
+		if r.bytes > budget.Limit() {
+			return &MergeMemoryError{Need: r.bytes, Limit: budget.Limit()}
+		}
+		rm.ranges = append(rm.ranges, r)
+		lo = hi
+	}
+	return nil
+}
+
+// run uses the load's core gate for staged merges and the store's for
+// background work. Neither holds a core while waiting for memory.
+func (rm *rangeMerges) run(ctx context.Context, cores chan struct{}) error {
+	budget := rm.s.opts.MergeBudget
+	var wg sync.WaitGroup
+	var stopped error
+	for _, r := range rm.ranges {
+		if rm.stop != nil && rm.stop() {
+			break
+		}
+		if stopped = budget.acquire(ctx, r.bytes); stopped != nil {
+			break
+		}
+		select {
+		case cores <- struct{}{}:
+		case <-ctx.Done():
+			budget.Release(r.bytes)
+			stopped = ctx.Err()
+		}
+		if stopped != nil {
+			break
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer func() { <-cores }()
+			rm.work(r)
+		}()
+	}
+	rm.mu.Lock()
+	rm.started = stopped == nil && rm.samples != nil && (rm.stop == nil || !rm.stop())
+	rm.mu.Unlock()
+	wg.Wait()
+	return errors.Join(append(rm.errs, stopped)...)
+}
+
 // work merges r and then the ranges it takes from others.
 func (rm *rangeMerges) work(r *mergeRange) {
 	for r != nil {
-		if err := rm.merge(r); err != nil {
+		err := rm.merge(r)
+		rm.s.opts.MergeBudget.Release(r.bytes)
+		if err != nil {
 			rm.filesMu.Lock()
 			rm.errs = append(rm.errs, err)
 			rm.filesMu.Unlock()
@@ -1914,8 +1897,10 @@ func (rm *rangeMerges) merge(r *mergeRange) error {
 	rm.filesMu.Lock()
 	rm.files = append(rm.files, pf)
 	rm.filesMu.Unlock()
-	w := part.NewWriter(pf, rm.opts)
-	if err := part.MergeRangeLimit(w, rm.srcs, rm.s.opts.BlockRows, r.lo, r.hi, r.limit); err != nil {
+	opts := rm.opts
+	opts.MergeBytes = r.bytes
+	w := part.NewWriter(pf, opts)
+	if err := part.MergeRangeLimit(w, rm.srcs, r.blockRows, r.lo, r.hi, r.limit); err != nil {
 		return err
 	}
 
@@ -1978,13 +1963,19 @@ func (rm *rangeMerges) steal() *mergeRange {
 		if key == nil || (victim.lo != nil && bytes.Compare(key, victim.lo) <= 0) || (victim.end != nil && bytes.Compare(key, victim.end) >= 0) {
 			return nil
 		}
+		// The tail is a subset of the victim's original range. Secure
+		// the same allowance before asking it to give up that tail.
+		if !rm.s.opts.MergeBudget.TryAcquire(victim.bytes) {
+			return nil
+		}
 		if victim.limit.Lower(key) {
-			r := &mergeRange{lo: key, hi: victim.end, end: victim.end, limit: &part.RangeLimit{}}
+			r := &mergeRange{lo: key, hi: victim.end, end: victim.end, limit: &part.RangeLimit{}, bytes: victim.bytes, blockRows: victim.blockRows}
 			victim.end = key
 			rm.ranges = append(rm.ranges, r)
 
 			return r
 		}
+		rm.s.opts.MergeBudget.Release(victim.bytes)
 	}
 
 	return nil
@@ -2013,7 +2004,7 @@ var errStopped = errors.New("colstore: merge stopped by Close")
 // runs are due to be merged than the backlog that merges may not let grow,
 // and it stops the merge once the store closes.
 func (s *Store) giveWay() error {
-	for (s.flushWrites.Load() > 0 || s.buffered.Load() >= pressingBytes) && int(s.due.Load()) < s.opts.MergeBacklog && !s.closed.Load() && !s.draining.Load() {
+	for (s.flushWrites.Load() > 0 || s.buffered.Load() >= pressingBytes) && int(s.due.Load()) < s.opts.MergeBacklog && !s.closed.Load() && s.opts.MergeBudget.draining.Load() == 0 {
 		time.Sleep(2 * time.Millisecond)
 	}
 	if s.closed.Load() {

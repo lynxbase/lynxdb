@@ -47,7 +47,11 @@ func respondIngestErrorAfter(w http.ResponseWriter, err error, taken string) boo
 	if err == nil {
 		return false
 	}
+	var memory *colstore.MergeMemoryError
 	switch {
+	case errors.As(err, &memory):
+		respondError(w, ErrCodeMergeMemoryLimit, http.StatusUnprocessableEntity, memory.Error()+taken,
+			WithSuggestion("Increase storage.merge_memory and restart the server."))
 	case errors.Is(err, database.ErrLowSpace):
 		w.Header().Set("Retry-After", "1")
 		respondError(w, ErrCodeLowSpace, http.StatusServiceUnavailable, database.ErrLowSpace.Error()+taken)

@@ -671,13 +671,13 @@ func TestLoadContextCanceledMidMergeLeavesNothing(t *testing.T) {
 
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		// Hold the full block budget once fill returns so finish()'s final
+		// Hold the full merge budget once fill returns so finish()'s final
 		// merge deterministically enters mergeStagedRuns and waits in
-		// blockBudget.acquireCtx until ctx is canceled.
+		// MergeBudget.acquire until ctx is canceled.
 		held := false
 		defer func() {
 			if held {
-				s.blocks.release(s.opts.MergeBlocks)
+				s.opts.MergeBudget.Release(s.opts.MergeBudget.Limit())
 			}
 		}()
 
@@ -685,8 +685,8 @@ func TestLoadContextCanceledMidMergeLeavesNothing(t *testing.T) {
 			if err := loadDocs(t, s, l, 0, 6, 100); err != nil {
 				return err
 			}
-			if !s.blocks.acquire(s.opts.MergeBlocks) {
-				t.Fatal("could not acquire block budget")
+			if err := s.opts.MergeBudget.acquire(ctx, s.opts.MergeBudget.Limit()); err != nil {
+				t.Fatal(err)
 			}
 			held = true
 			go func() {
@@ -988,12 +988,11 @@ func TestLoadWithSmallMergeBlocksBudget(t *testing.T) {
 			if err := s.Settle(); err != nil {
 				t.Fatal(err)
 			}
-			s.blocks.mu.Lock()
-			free, total := s.blocks.free, s.blocks.total
-			s.blocks.mu.Unlock()
-			if free != total {
-				t.Fatalf("block budget leaked: free=%d total=%d", free, total)
+			budget := s.opts.MergeBudget
+			if !budget.TryAcquire(budget.Limit()) {
+				t.Fatal("merge memory leaked")
 			}
+			budget.Release(budget.Limit())
 		})
 	}
 }

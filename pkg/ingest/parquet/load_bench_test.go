@@ -17,6 +17,7 @@ import (
 
 	"github.com/lynxbase/lynxdb/pkg/colstore"
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
+	"github.com/lynxbase/lynxdb/pkg/config"
 )
 
 // TestLoadFile loads the file named by LYNXDB_PARQUET_FILE into a store and
@@ -99,21 +100,29 @@ func TestLoadFile(t *testing.T) {
 	}
 	parts := len(snap.Parts())
 	snap.Release()
-	t.Logf("%d rows in %v, %v CPU (%.1f cores), peak live heap %d MB, max RSS %d MB, %d runs of %d parts, GOMAXPROCS %d",
+	t.Logf("%d rows in %v, %v CPU (%.1f cores), peak heap objects %d MiB, max RSS %d MiB, %d runs of %d parts, GOMAXPROCS %d",
 		sum.Rows, wall, cpu, cpu.Seconds()/wall.Seconds(), peak.Load()>>20, rss>>20, len(runs), parts, runtime.GOMAXPROCS(0))
 }
 
 // TestCompactAfterLoad loads the file named by LYNXDB_PARQUET_FILE into a
 // store sorted by LYNXDB_SORT_KEY with one partition, compacts it, and
-// reports the parts before and after, the live heap at its peak, and the
-// cores busy in every 250 ms of the compact; LYNXDB_MERGE_BLOCKS sets the
-// merge budget.
+// reports the parts before and after, heap objects including unswept
+// garbage, and cores busy every 250 ms. LYNXDB_STORAGE_MERGE_MEMORY sets
+// the merge budget for both the load and compaction.
 func TestCompactAfterLoad(t *testing.T) {
 	path := os.Getenv("LYNXDB_PARQUET_FILE")
 	if path == "" {
 		t.Skip("set LYNXDB_PARQUET_FILE to a Parquet file")
 	}
 	blocks, _ := strconv.Atoi(os.Getenv("LYNXDB_MERGE_BLOCKS"))
+	var memory config.ByteSize
+	if v := os.Getenv(config.LYNXDB_STORAGE_MERGE_MEMORY); v != "" {
+		var err error
+		memory, err = config.ParseByteSize(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
 	var sortKey []string
 	if key := os.Getenv("LYNXDB_SORT_KEY"); key != "" {
 		sortKey = []string{key}
@@ -124,74 +133,96 @@ func TestCompactAfterLoad(t *testing.T) {
 	}
 	defer f.Close()
 	st, _ := f.Stat()
-	s, err := colstore.OpenStore(t.TempDir(), colstore.StoreOptions{
+	opts := colstore.StoreOptions{
 		TimeFields: []string{"_time", "timestamp", "@timestamp", "time", "ts", "Timestamp"}, SortKey: sortKey,
-		Partition: 366 * 24 * time.Hour, FlushLevel: part.LevelFastest, MergeBlocks: blocks})
+		Partition: 366 * 24 * time.Hour, FlushLevel: part.LevelFastest, MergeBlocks: blocks, MergeMemory: memory.Int64()}
+	opts.MergeBudget = opts.MergeMemoryBudget()
+	t.Logf("merge budget %d bytes", opts.MergeBudget.Limit())
+	s, err := colstore.OpenStore(t.TempDir(), opts)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	err = s.Load(context.Background(), 0, 0, func(l *colstore.Loader) error {
-		_, err := Read(context.Background(), f, st.Size(), Options{TimeFields: l.TimeFields(), Since: l.Since, At: l.At}, l)
+	measureMerge(t, "load", func() error {
+		return s.Load(context.Background(), 0, 0, func(l *colstore.Loader) error {
+			_, err := Read(context.Background(), f, st.Size(), Options{TimeFields: l.TimeFields(), Since: l.Since, At: l.At}, l)
 
-		return err
+			return err
+		})
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
 	snap, err := s.ReadSnapshot(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
 	runs := map[uint64]bool{}
+	var loaded, before uint64
 	for _, h := range snap.Parts() {
 		runs[h.Run] = true
+		loaded += h.Rows
+		before += uint64(h.Size())
 	}
-	t.Logf("after the load: %d runs of %d parts", len(runs), len(snap.Parts()))
+	t.Logf("after the load: %d rows, %d runs of %d parts, %d bytes", loaded, len(runs), len(snap.Parts()), before)
 	snap.Release()
-	var peak atomic.Uint64
-	var timeline []string
-	done, sampled := make(chan struct{}), make(chan struct{})
-	go func() {
-		defer close(sampled)
-		sample := []metrics.Sample{{Name: "/memory/classes/heap/objects:bytes"}}
-		last, lastCPU := time.Now(), processCPU()
-		for {
-			select {
-			case <-done:
-				return
-			case <-time.After(250 * time.Millisecond):
-			}
-			metrics.Read(sample)
-			if v := sample[0].Value.Uint64(); v > peak.Load() {
-				peak.Store(v)
-			}
-			now, cpu := time.Now(), processCPU()
-			timeline = append(timeline, strconv.FormatFloat(float64(cpu-lastCPU)/float64(now.Sub(last)), 'f', 1, 64))
-			last, lastCPU = now, cpu
-		}
-	}()
-	start := time.Now()
-	err = s.Compact()
-	wall := time.Since(start)
-	close(done)
-	<-sampled
-	if err != nil {
-		t.Fatal(err)
-	}
+
+	measureMerge(t, "compact", s.Compact)
 	snap, err = s.ReadSnapshot(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
 	var rows []uint64
+	var compacted, after uint64
 	for _, h := range snap.Parts() {
 		rows = append(rows, h.Rows)
+		compacted += h.Rows
+		after += uint64(h.Size())
 	}
 	snap.Release()
+	if compacted != loaded {
+		t.Fatalf("compaction changed the row count from %d to %d", loaded, compacted)
+	}
 	slices.Sort(rows)
 	slices.Reverse(rows)
-	t.Logf("compact in %v, peak live heap %d MB, merge blocks %d, %d parts of %v rows", wall, peak.Load()>>20, blocks, len(rows), rows)
-	t.Logf("cores busy in each 250 ms: %v", timeline)
+	t.Logf("after compaction: %d parts of %v rows, %d bytes", len(rows), rows, after)
+}
+
+func measureMerge(t *testing.T, name string, run func() error) {
+	t.Helper()
+	sample := []metrics.Sample{{Name: "/memory/classes/heap/objects:bytes"}}
+	metrics.Read(sample)
+	base := sample[0].Value.Uint64()
+	peak := base
+	var timeline []string
+	done, sampled := make(chan struct{}), make(chan struct{})
+	start, cpuStart := time.Now(), processCPU()
+	go func() {
+		defer close(sampled)
+		last, lastCPU := start, cpuStart
+		ticker := time.NewTicker(250 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-ticker.C:
+			}
+			metrics.Read(sample)
+			peak = max(peak, sample[0].Value.Uint64())
+			now, cpu := time.Now(), processCPU()
+			timeline = append(timeline, strconv.FormatFloat(float64(cpu-lastCPU)/float64(now.Sub(last)), 'f', 1, 64))
+			last, lastCPU = now, cpu
+		}
+	}()
+	err := run()
+	wall, cpu := time.Since(start), processCPU()-cpuStart
+	close(done)
+	<-sampled
+	if err != nil {
+		t.Fatal(err)
+	}
+	metrics.Read(sample)
+	peak = max(peak, sample[0].Value.Uint64())
+	t.Logf("%s in %v, %v CPU, heap objects %d MiB at start, peak %d MiB, increase %d MiB", name, wall, cpu, base>>20, peak>>20, (peak-base)>>20)
+	t.Logf("%s cores busy in each 250 ms: %v", name, timeline)
 }
 
 func processCPU() time.Duration {

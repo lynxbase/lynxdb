@@ -674,23 +674,32 @@ func TestAppendedRowsBecomeVisibleWithinTheFlushInterval(t *testing.T) {
 	}
 }
 
-func TestBlockBudgetBoundsWhatIsHeldAtOnce(t *testing.T) {
+func TestMergeBudgetBoundsWhatIsHeldAtOnce(t *testing.T) {
 	t.Parallel()
-	var b blockBudget
-	b.init(10)
+	b := NewMergeBudget(10)
 	var held, peak atomic.Int64
 	var wg sync.WaitGroup
 	for i := 0; i < 40; i++ {
 		wg.Add(1)
 		// Requests of 1 to 4 units, and some larger than the whole budget.
-		n := 1 + i%4
+		n := int64(1 + i%4)
 		if i%13 == 0 {
 			n = 25
 		}
 		go func() {
 			defer wg.Done()
-			b.acquire(n)
-			now := held.Add(int64(min(n, 10)))
+			err := b.acquire(t.Context(), n)
+			if n > b.Limit() {
+				if !errors.Is(err, ErrMergeMemory) {
+					t.Errorf("oversized request returned %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			now := held.Add(n)
 			for {
 				p := peak.Load()
 				if now <= p || peak.CompareAndSwap(p, now) {
@@ -698,17 +707,18 @@ func TestBlockBudgetBoundsWhatIsHeldAtOnce(t *testing.T) {
 				}
 			}
 			time.Sleep(time.Millisecond)
-			held.Add(-int64(min(n, 10)))
-			b.release(n)
+			held.Add(-n)
+			b.Release(n)
 		}()
 	}
 	wg.Wait()
 	if peak.Load() > 10 || peak.Load() < 5 {
 		t.Fatalf("%d units were held at once under a budget of 10", peak.Load())
 	}
-	if b.free != 10 {
-		t.Fatalf("%d units are free after every release", b.free)
+	if !b.TryAcquire(b.Limit()) {
+		t.Fatal("merge memory leaked")
 	}
+	b.Release(b.Limit())
 }
 
 func TestSyncCallersShareFlushesAndSeeTheirRows(t *testing.T) {

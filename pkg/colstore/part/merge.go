@@ -112,13 +112,29 @@ func MergeRangeLimit(w *Writer, srcs []*Part, blockRows int, lo, hi []byte, limi
 	defer mergerPool.Put(m)
 	m.w, m.lo, m.hi, m.blockRows, m.limit = w, lo, hi, blockRows, limit
 	m.out = shred.Get(shred.Options{})
+	// The batch and cursor pools also serve much wider merges. Do not
+	// carry their buffers into a smaller reservation.
+	if w.opts.MergeBytes > 0 && int64(m.out.Retained()) > w.opts.MergeBytes/2 {
+		m.out = shred.NewBatch(shred.Options{})
+	}
 	for i, p := range srcs {
 		// A part whose keys all lie outside the range is not read at all.
 		if first, last := p.KeyRange(); (hi != nil && bytes.Compare(first, hi) >= 0) || (lo != nil && bytes.Compare(last, lo) < 0) {
 			continue
 		}
 		c := cursorPool.Get()
-		c.src, c.part, c.block, c.taken = i, p, -1, 0
+		c.src = i
+		m.cursors = append(m.cursors, c)
+	}
+	// A run may have many parts but only the ones in this range share
+	// its reservation. Keep their buffers when the other parts are disjoint.
+	perCursor := w.opts.MergeBytes / int64(max(1, len(m.cursors)))
+	for _, c := range m.cursors {
+		p := srcs[c.src]
+		if w.opts.MergeBytes > 0 && c.retained > perCursor {
+			*c = mergeCursor{src: c.src}
+		}
+		c.part, c.block, c.taken = p, firstMergeBlock(p, lo)-1, 0
 		c.blk.share(&m.space)
 		c.pathMap = grow(c.pathMap, len(p.paths))
 		for j := range c.pathMap {
@@ -135,13 +151,7 @@ func MergeRangeLimit(w *Writer, srcs []*Part, blockRows int, lo, hi []byte, limi
 			}
 			c.keyIDs = append(c.keyIDs, id)
 		}
-		if lo != nil {
-			// The block before the first one starting at or after lo can
-			// end with rows of the range.
-			c.block = max(0, sort.Search(len(p.firstKeys), func(b int) bool { return bytes.Compare(p.firstKeys[b], lo) >= 0 })-1) - 1
-		}
 		c.advance(m)
-		m.cursors = append(m.cursors, c)
 	}
 	err := m.planShared()
 	if err == nil && afterSharedPlan != nil {
@@ -240,11 +250,12 @@ const (
 
 // mergeCursor walks the rows of one source in order.
 type mergeCursor struct {
-	src   int
-	part  *Part
-	block int
-	state uint8
-	done  bool
+	retained int64 // capacity in bytes on return to the pool
+	src      int
+	part     *Part
+	block    int
+	state    uint8
+	done     bool
 	// key and time order the cursor's row at pos; before the block is
 	// decoded they are its first key and its lowest time, which no row of
 	// the block comes before.
@@ -372,13 +383,15 @@ var cursorPool = mem.Pool[mergeCursor]{Reset: func(c *mergeCursor) bool {
 	}
 	for i := range c.sbufs {
 		c.sbufs[i].plan = nil
+		retained += 4 * (cap(c.sbufs[i].codes) + cap(c.sbufs[i].locals))
 	}
+	c.retained = int64(retained)
 	for i := range c.dense {
 		c.dense[i] = densePlan{}
 	}
 	c.dense = c.dense[:0]
 
-	return true
+	return retained <= maxCursorBytes
 }}
 
 // upperKey returns an encoded sort key that no row of block i comes after.

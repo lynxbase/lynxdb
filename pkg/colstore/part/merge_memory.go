@@ -1,0 +1,274 @@
+package part
+
+import (
+	"bytes"
+	"encoding/binary"
+	"math"
+	"slices"
+	"sort"
+
+	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
+	"github.com/lynxbase/lynxdb/pkg/vec"
+)
+
+// MergeEstimate holds a range's working set and output size so the planner
+// can try smaller output blocks without reading the source directories again.
+type MergeEstimate struct {
+	fixed, perRow, total int64
+	partial, widest      int64
+}
+
+// Bytes returns the reservation for an output block of up to blockRows
+// rows. Growing a column can temporarily hold two backing arrays.
+func (e MergeEstimate) Bytes(blockRows int) int64 {
+	if blockRows <= 0 || blockRows > shred.MaxRows {
+		blockRows = defaultBlockRows
+	}
+
+	return e.fixed + 2*min(e.perRow*int64(blockRows), e.total)
+}
+
+// Fit reduces the output row count only if the ordinary block does not
+// fit. A short block can collect all the large values of several inputs.
+// Count the variable payloads of both partially consumed boundary blocks
+// of each cursor in full. Complete blocks fit at the peak mean row width.
+func (e MergeEstimate) Fit(blockRows int, limit int64) (int, int64) {
+	if blockRows <= 0 || blockRows > shred.MaxRows {
+		blockRows = defaultBlockRows
+	}
+	if need := e.Bytes(blockRows); need <= limit {
+		return blockRows, need
+	}
+	width := max(e.widest, e.perRow, 1)
+	room := (max(limit, e.fixed)-e.fixed)/2 - e.partial
+	rows := max(1, min(int64(blockRows), room/width))
+	out := min(e.total-e.partial, width*rows) + e.partial
+
+	return int(rows), e.fixed + 2*out
+}
+
+// EstimateMergeRange estimates the bytes to reserve before merging [lo, hi).
+// Each intersecting part has a cursor. Its buffers follow the physical
+// column positions within each kind group, not the paths (mergeCursor.assign).
+// Only one output block and one decoder scratch area are needed per range.
+// Part dictionaries reserve their own bytes when the writer plans them.
+func EstimateMergeRange(srcs []*Part, lo, hi []byte, dictionary bool) (MergeEstimate, error) {
+	var b Block
+	var slots [kindGroups][]mergeSlot
+	var estimate MergeEstimate
+	var scratch int64
+	var widths map[*Dictionary]int64
+	for _, p := range srcs {
+		if !p.Ordered() {
+			return MergeEstimate{}, ErrSortKey
+		}
+		first, last := p.KeyRange()
+		if hi != nil && bytes.Compare(first, hi) >= 0 || lo != nil && bytes.Compare(last, lo) < 0 {
+			continue
+		}
+		start := firstMergeBlock(p, lo)
+		if len(p.dicts) > 0 && widths == nil {
+			widths = make(map[*Dictionary]int64)
+		}
+		for group := range slots {
+			clear(slots[group])
+			slots[group] = slots[group][:0]
+		}
+		var events, largest, second int64
+		for i := start; i < p.NumBlocks() && (hi == nil || bytes.Compare(p.firstKeys[i], hi) < 0); i++ {
+			if err := p.OpenBlock(i, &b); err != nil {
+				return MergeEstimate{}, err
+			}
+			var used [kindGroups]int
+			var out, sparse, variable, widest int64
+			for j := range b.Columns() {
+				ref := &b.cols[j]
+				if ref.bad {
+					return MergeEstimate{}, ErrCorrupt
+				}
+				group := kindGroup(ref.Kind)
+				if used[group] == len(slots[group]) {
+					slots[group] = append(slots[group], mergeSlot{})
+				}
+				slot := &slots[group][used[group]]
+				used[group]++
+				key := ref.PathID == 0 || slices.Contains(p.sortKey, p.paths[ref.PathID])
+				size, err := slot.include(&b, ref, key, dictionary, widths)
+				if err != nil {
+					return MergeEstimate{}, err
+				}
+				if size > math.MaxInt64-out {
+					return MergeEstimate{}, ErrCorrupt
+				}
+				out += size
+				// Fixed-width values, constants and dictionary entries have
+				// a per-value bound. Flat strings may vary arbitrarily.
+				if ref.enc == encFlat && (ref.Kind == vec.KindString || ref.Kind == vec.KindVariant) || ref.enc == encTimed {
+					variable += size
+				} else {
+					widest += (size + int64(ref.Count) - 1) / int64(ref.Count)
+				}
+				scratch = max(scratch, slot.payload+int64(b.Rows)*32)
+				if ref.flags&flagSparse != 0 {
+					sparse += int64(min(ref.Count, eventWindowRows))
+				}
+			}
+			width := int64(2)
+			if len(b.cols) > 1<<16 {
+				width = 8
+			}
+			events = max(events, width*min(sparse, max(maxWindowEvents, int64(len(b.cols))))+8*int64(min(b.Rows, eventWindowRows)+1))
+			// Scale the output to the requested row limit. A short input
+			// block can be followed by other blocks in the same output.
+			if out > math.MaxInt64-estimate.total || out > math.MaxInt64-int64(b.Rows) {
+				return MergeEstimate{}, ErrCorrupt
+			}
+			if variable > largest {
+				second, largest = largest, variable
+			} else {
+				second = max(second, variable)
+			}
+			estimate.widest = max(estimate.widest, widest)
+			estimate.total += out
+			estimate.perRow = max(estimate.perRow, (out+int64(b.Rows)-1)/int64(b.Rows))
+		}
+		estimate.partial += largest + second
+		// Slots, path mapping and optional dictionary lookup arrays.
+		estimate.fixed += events + int64(len(p.paths))*128 + 4096
+		for _, group := range slots {
+			for _, slot := range group {
+				estimate.fixed += slot.values + slot.presence + slot.payload + slot.codes + 512
+			}
+		}
+		if estimate.fixed < 0 || estimate.total > (math.MaxInt64-estimate.fixed-scratch)/2 || max(estimate.perRow, estimate.widest) > math.MaxInt64/shred.MaxRows {
+			return MergeEstimate{}, ErrCorrupt
+		}
+	}
+
+	estimate.fixed += scratch
+	return estimate, nil
+}
+
+// The block before the first one starting at or after lo can end with
+// rows of the range. Planning and execution must include the same block.
+func firstMergeBlock(p *Part, lo []byte) int {
+	if lo == nil {
+		return 0
+	}
+
+	return max(0, sort.Search(len(p.firstKeys), func(i int) bool {
+		return bytes.Compare(p.firstKeys[i], lo) >= 0
+	})-1)
+}
+
+type mergeSlot struct {
+	values, presence, payload, codes int64
+}
+
+// include records the high-water capacities of one decoded column and
+// returns the size of its values when expanded into the output batch.
+func (s *mergeSlot) include(b *Block, ref *ColumnRef, key, dictionary bool, widths map[*Dictionary]int64) (int64, error) {
+	n := ref.Count
+	if key {
+		n = b.Rows
+	}
+	count := int64(ref.Count)
+	var out int64
+	if ref.flags&flagSparse != 0 {
+		s.presence = max(s.presence, 8*int64(vec.BitmapWords(b.Rows)))
+		out = 4 * count
+	}
+	if ref.Const() {
+		n = 1
+	}
+	switch ref.Kind {
+	case vec.KindNull:
+		return out, nil
+	case vec.KindBool:
+		s.values = max(s.values, 8*int64(vec.BitmapWords(n)))
+		return out + count, nil
+	case vec.KindInt, vec.KindFloat:
+		s.values = max(s.values, 8*int64(n))
+		return out + 8*count, nil
+	}
+
+	size := int64(b.dataSize(ref))
+	expanded := size
+	switch ref.enc {
+	case encConst:
+		expanded *= count
+	case encShared:
+		d, ok := b.part.Dictionary(ref.PathID)
+		if !ok {
+			return 0, ErrCorrupt
+		}
+		// Exception strings are not constrained by the packed stride.
+		if d.exceptions != 0 {
+			width, ok := widths[d]
+			if !ok {
+				var err error
+				if width, err = d.widestEntry(); err != nil {
+					return 0, err
+				}
+				widths[d] = width
+			}
+			size = min(maxSectionSize, width*count)
+			expanded = size
+		}
+	case encDict:
+		head := b.data[ref.off : ref.off+ref.head]
+		if !b.checkedHead(ref, head) {
+			return 0, ErrCorrupt
+		}
+		chunk, ok := skipInlinePresence(ref, head)
+		entries, used := binary.Uvarint(chunk)
+		if !ok || used <= 0 || entries < 2 || entries > maxDictSize {
+			return 0, ErrCorrupt
+		}
+		// The output repeats dictionary entries. Read just their lengths,
+		// without decompressing their text or unpacking the row codes.
+		lengths, _, err := readInts(b.d.ints, chunk[used:], int(entries), b.d)
+		if err != nil {
+			return 0, err
+		}
+		b.d.ints = lengths
+		longest := slices.Max(lengths)
+		if longest < 0 || longest > size {
+			return 0, ErrCorrupt
+		}
+		expanded = longest * count
+		s.codes = max(s.codes, 3*int64(n))
+		n = int(entries)
+	}
+	s.values = max(s.values, 4*int64(n+1))
+	if size != 0 {
+		s.payload = max(s.payload, int64(bufSize(bufClass(int(size)))))
+	}
+	if dictionary && !key && ref.Kind == vec.KindString {
+		// A dictionary plan may instead hold a code and a local number
+		// for each value in the cursor.
+		s.codes = max(s.codes, 8*count)
+	}
+	return out + 4*count + expanded, nil
+}
+
+// widestEntry reads just the ends of the dictionary's exception strings.
+func (d *Dictionary) widestEntry() (int64, error) {
+	offset, length := d.slotsLen+4*uint64(d.exceptions), 4*(uint64(d.exceptions)+1)
+	if !d.checked(offset, length) {
+		return 0, ErrCorrupt
+	}
+	ends := d.data[offset : offset+length]
+	limit := d.slotsLen + d.exceptLen - offset - length
+	widest := int64(d.reader.stride)
+	for len(ends) >= 8 {
+		from, to := binary.LittleEndian.Uint32(ends), binary.LittleEndian.Uint32(ends[4:])
+		if from > to || uint64(to) > limit {
+			return 0, ErrCorrupt
+		}
+		widest = max(widest, int64(to-from))
+		ends = ends[4:]
+	}
+
+	return widest, nil
+}

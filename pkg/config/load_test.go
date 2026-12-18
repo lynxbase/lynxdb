@@ -49,6 +49,7 @@ func TestLoadFromFile(t *testing.T) {
 listen: "0.0.0.0:3200"
 retention: "30d"
 storage:
+  merge_memory: 16gb
   partition: 1h
   flush_interval: 250ms
   time_fields: [ts]
@@ -71,6 +72,9 @@ query:
 	}
 	if cfg.Retention != Duration(30*24*time.Hour) {
 		t.Errorf("Retention: got %v", cfg.Retention)
+	}
+	if cfg.Storage.MergeMemory != 16*GB {
+		t.Errorf("MergeMemory: got %v", cfg.Storage.MergeMemory)
 	}
 	if cfg.Storage.Partition != Duration(time.Hour) {
 		t.Errorf("Partition: got %v", cfg.Storage.Partition)
@@ -113,6 +117,7 @@ func TestLoadEnvOverrides(t *testing.T) {
 	t.Setenv("LYNXDB_QUERY_MAX_CONCURRENT", "50")
 	t.Setenv("LYNXDB_STORAGE_MAX_BYTES", "3gb")
 	t.Setenv("LYNXDB_STORAGE_MIN_FREE_SPACE", "2gb")
+	t.Setenv("LYNXDB_STORAGE_MERGE_MEMORY", "768mb")
 	t.Setenv("LYNXDB_STORAGE_PARTITION", "6h")
 	t.Setenv("LYNXDB_STORAGE_FLUSH_INTERVAL", "2s")
 	t.Setenv("LYNXDB_STORAGE_TIME_FIELDS", "ts, @timestamp")
@@ -146,6 +151,9 @@ func TestLoadEnvOverrides(t *testing.T) {
 	}
 	if cfg.Storage.MinFreeSpace != 2*GB {
 		t.Errorf("MinFreeSpace: got %v", cfg.Storage.MinFreeSpace)
+	}
+	if cfg.Storage.MergeMemory != 768*MB {
+		t.Errorf("MergeMemory: got %v", cfg.Storage.MergeMemory)
 	}
 	if cfg.Storage.Partition != Duration(6*time.Hour) {
 		t.Errorf("Partition: got %v", cfg.Storage.Partition)

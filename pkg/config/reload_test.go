@@ -24,6 +24,7 @@ func TestClassifyReloadChanges(t *testing.T) {
 	newCfg.TLS.Enabled = true
 	newCfg.Auth.Enabled = true
 	newCfg.Storage.Partition = Duration(time.Hour)
+	newCfg.Storage.MergeMemory = 2 * GB
 	newCfg.Storage.TimeFields = []string{"ts"}
 
 	changes := ClassifyReloadChanges(oldCfg, &newCfg)
@@ -45,6 +46,7 @@ func TestClassifyReloadChanges(t *testing.T) {
 	assertContains(t, changes.RestartRequired, "tls.enabled")
 	assertContains(t, changes.RestartRequired, "auth.enabled")
 	assertContains(t, changes.RestartRequired, "storage.partition")
+	assertContains(t, changes.RestartRequired, "storage.merge_memory")
 	assertContains(t, changes.RestartRequired, "storage.time_fields")
 }
 
