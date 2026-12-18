@@ -46,7 +46,7 @@ lynxdb status --format json
 ```
 
 ```json
-{"uptime_seconds":1,"storage_bytes":66407,"total_events":1002,"index_count":2,"part_count":3,"oldest_event":"2025-01-15T08:00:00Z","newest_event":"2026-11-23T11:19:25Z","health":"healthy","reasons":[],"indexes":[{"name":"main","events":1000,"bytes":65772,"parts":2,"first_event":"2025-01-15T08:00:00.105Z","last_event":"2026-11-23T11:19:25.207039Z"},{"name":"web","events":2,"bytes":635,"parts":1,"first_event":"2026-01-15T08:00:00Z","last_event":"2026-01-15T08:00:05Z"}]}
+{"uptime_seconds":1,"storage_bytes":66407,"total_events":1002,"index_count":2,"part_count":3,"oldest_event":"2025-01-15T08:00:00Z","newest_event":"2026-11-23T11:19:25Z","health":"healthy","reasons":[],"indexes":[{"name":"main","events":1000,"bytes":65772,"parts":2,"retention":"0s","first_event":"2025-01-15T08:00:00.105Z","last_event":"2026-11-23T11:19:25.207039Z"},{"name":"web","events":2,"bytes":635,"parts":1,"retention":"365d","retention_override":"365d","first_event":"2026-01-15T08:00:00Z","last_event":"2026-01-15T08:00:05Z"}]}
 ```
 
 `parts` counts the immutable column files that hold an index's events on disk; see [Storage settings](../configuration/storage.md).
@@ -57,28 +57,43 @@ lynxdb status --format json
 lynxdb indexes
 ```
 
-Lists the indexes with their events, bytes, parts and the times of their first and last events. In JSON, each index is an object with the keys `name`, `events`, `bytes`, `parts`, `first_event` and `last_event`:
+List each index with its event count, bytes, parts, [retention](../operations/retention.md) and first and last event times. Listing requires `query` scope when authentication is on.
+
+The `RETENTION` column shows the index's age limit, inherited from the server unless the index has an override. A value of `0s` disables age-based expiry. Size limits still apply. JSON output includes the same duration in `retention`. To see which indexes have an override, look for `retention_override` in `lynxdb status --format json`.
 
 ```bash
 lynxdb indexes --format json
 ```
 
 ```json
-{"name":"main","events":1000,"bytes":65772,"parts":2,"first_event":"2025-01-15T08:00:00.105Z","last_event":"2026-11-23T11:19:25.207039Z"}
-{"name":"web","events":2,"bytes":635,"parts":1,"first_event":"2026-01-15T08:00:00Z","last_event":"2026-01-15T08:00:05Z"}
+{"name":"main","events":1000,"bytes":65772,"parts":2,"retention":"0s","first_event":"2025-01-15T08:00:00.105Z","last_event":"2026-11-23T11:19:25.207039Z"}
+{"name":"web","events":2,"bytes":635,"parts":1,"retention":"365d","first_event":"2026-01-15T08:00:00Z","last_event":"2026-01-15T08:00:05Z"}
 ```
 
 ```
-┌─────────┬────────┬─────────┬───────┬────────────────────────────────┬─────────────────────────────┐
-│ NAME    │ EVENTS │ BYTES   │ PARTS │ FIRST                          │ LAST                        │
-├─────────┼────────┼─────────┼───────┼────────────────────────────────┼─────────────────────────────┤
-│ backend │     26 │  5.8 KB │     1 │ 2026-02-10T08:12:03.044999837Z │ 2026-02-10T10:45:00.5Z      │
-│ main    │  1,000 │ 45.5 KB │     2 │ 2025-01-15T08:00:00.105Z       │ 2026-11-17T15:45:41.513196Z │
-│ nginx   │     34 │  2.7 KB │     1 │ 2026-11-17T15:45:41.536077Z    │ 2026-11-17T15:45:41.536077Z │
-└─────────┴────────┴─────────┴───────┴────────────────────────────────┴─────────────────────────────┘
-(3 rows)
-3 indexes
+┌──────┬────────┬─────────┬───────┬───────────┬──────────────────────────┬─────────────────────────────┐
+│ NAME │ EVENTS │ BYTES   │ PARTS │ RETENTION │ FIRST                    │ LAST                        │
+├──────┼────────┼─────────┼───────┼───────────┼──────────────────────────┼─────────────────────────────┤
+│ main │  1,000 │ 64.2 KB │     2 │ 0s        │ 2025-01-15T08:00:00.105Z │ 2026-11-23T11:19:25.207039Z │
+│ web  │      2 │   635 B │     1 │ 365d      │ 2026-01-15T08:00:00Z     │ 2026-01-15T08:00:05Z        │
+└──────┴────────┴─────────┴───────┴───────────┴──────────────────────────┴─────────────────────────────┘
+(2 rows)
+2 indexes
 ```
+
+## indexes delete
+
+Permanently remove an index, its settings and all its events. With authentication on, deletion requires `admin` scope.
+
+```bash
+lynxdb indexes delete old-staging
+```
+
+Check the index name at the prompt and answer `y` to confirm. Pass `--yes` (`-y`) to skip the prompt. The command requires this flag when standard input is not a terminal.
+
+The CLI waits for deletion to finish. Use `--timeout 30m` to limit the wait to 30 minutes. If the CLI times out, the server may still finish deleting the index.
+
+The result includes the index name (`index`), the number of events removed (`events`) and the size of its committed parts (`bytes`). Stop writers first if the index should stay deleted. Ingesting new events under the same name creates a new index with server defaults.
 
 ## partitions
 

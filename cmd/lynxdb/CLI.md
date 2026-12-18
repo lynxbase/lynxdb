@@ -292,9 +292,12 @@ Alias `st`. Version, uptime, health, storage, event count, parts, indexes with t
 
 ```
 lynxdb indexes
+lynxdb indexes delete <name> [--yes] [--timeout <duration>]
 ```
 
-Lists indexes with their events, bytes, parts and the times of their first and last events. In JSON, one object per index with `name`, `events`, `bytes`, `parts`, `first_event` and `last_event`; `fields`, `jobs`, `auth list` and `config list-profiles` likewise print one object per item with lowercase snake_case keys.
+`lynxdb indexes` lists each index with its event count, bytes, parts, effective retention and first and last event times. In JSON each row has `name`, `events`, `bytes`, `parts`, `retention`, `first_event` and `last_event`. A retention of `0s` disables age-based expiry.
+
+`delete` permanently removes the index, its settings and all its events. It prompts for confirmation unless you pass `--yes` (`-y`), which is required when stdin is not a terminal. The CLI waits for completion unless you set `--timeout`. The result gives the index name, event count and bytes in committed parts. With authentication on, listing requires `query` scope and deletion requires `admin` scope.
 
 ## partitions
 

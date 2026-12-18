@@ -57,6 +57,22 @@ func TestNewClient_WithTimeout(t *testing.T) {
 	}
 }
 
+func TestDeleteIndexEscapesName(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodDelete || r.RequestURI != "/api/v1/indexes/web%2Fpartitions%2F2026-01-01" {
+			t.Errorf("unexpected request %s %s", r.Method, r.RequestURI)
+		}
+		w.WriteHeader(http.StatusNotFound)
+		_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]string{"code": "NOT_FOUND", "message": "index not found"}})
+	}))
+	defer srv.Close()
+
+	c := NewClient(WithBaseURL(srv.URL))
+	if _, err := c.DeleteIndex(t.Context(), "web/partitions/2026-01-01"); !IsNotFound(err) {
+		t.Fatalf("delete: %v, want NOT_FOUND", err)
+	}
+}
+
 func TestParseAPIError_Structured(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
