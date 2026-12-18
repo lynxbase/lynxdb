@@ -48,6 +48,9 @@ const spoolDir = ".spool"
 // reading stopped. A row whose partition the retention would drop at once
 // is not stored and counts as expired.
 func (db *DB) LoadParquet(ctx context.Context, index string, r io.ReaderAt, size int64, opts ParquetOptions) (Loaded, error) {
+	if db.pressure.Load() != nil {
+		return Loaded{}, ErrLowSpace
+	}
 	if index == "" {
 		index = DefaultSource
 	}
@@ -66,7 +69,7 @@ func (db *DB) LoadParquet(ctx context.Context, index string, r io.ReaderAt, size
 		return err
 	})
 	if err != nil {
-		return Loaded{}, err
+		return Loaded{}, db.writeError(err)
 	}
 	if sum.Expired > 0 {
 		db.expired.Add(sum.Expired)
@@ -79,13 +82,16 @@ func (db *DB) LoadParquet(ctx context.Context, index string, r io.ReaderAt, size
 // beside the indexes until the load ends: a Parquet file is read from its
 // end. An error of reading body wraps ErrBody.
 func (db *DB) LoadParquetFrom(ctx context.Context, index string, body io.Reader, opts ParquetOptions) (Loaded, error) {
+	if db.pressure.Load() != nil {
+		return Loaded{}, ErrLowSpace
+	}
 	dir := filepath.Join(db.core.Dir(), spoolDir)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return Loaded{}, err
+		return Loaded{}, db.writeError(err)
 	}
 	f, err := os.CreateTemp(dir, "*.parquet")
 	if err != nil {
-		return Loaded{}, err
+		return Loaded{}, db.writeError(err)
 	}
 	defer func() {
 		f.Close()
@@ -95,7 +101,7 @@ func (db *DB) LoadParquetFrom(ctx context.Context, index string, body io.Reader,
 	if err != nil {
 		var pathErr *os.PathError
 		if errors.As(err, &pathErr) {
-			return Loaded{}, err
+			return Loaded{}, db.writeError(err)
 		}
 
 		return Loaded{}, fmt.Errorf("%w: %w", ErrBody, err)

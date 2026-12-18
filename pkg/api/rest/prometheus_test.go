@@ -10,6 +10,8 @@ import (
 	"time"
 
 	dto "github.com/prometheus/client_model/go"
+
+	"github.com/lynxbase/lynxdb/internal/buildinfo"
 )
 
 func TestPrometheusMetrics_RecordQuery(t *testing.T) {
@@ -50,6 +52,7 @@ func TestPrometheusMetrics_Handler(t *testing.T) {
 	pm := NewPrometheusMetrics()
 	pm.RecordQuery("events", 42*time.Millisecond, "")
 	pm.RecordIngest(3, 120)
+	assertGaugeVecValue(t, gatherMetrics(t, pm), "lynxdb_build_info", "version", buildinfo.Version, 1)
 
 	w := httptest.NewRecorder()
 	r := httptest.NewRequest(http.MethodGet, "/metrics", http.NoBody)

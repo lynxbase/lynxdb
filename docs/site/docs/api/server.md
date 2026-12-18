@@ -18,7 +18,7 @@ curl -s localhost:3100/health
 ```
 
 ```json
-{"data": {"status": "degraded", "reasons": ["free disk space below the minimum"], "version": "dev"}}
+{"data": {"status": "degraded", "reasons": ["insufficient disk space for ingest"], "version": "dev"}}
 ```
 
 The server answers `200 OK` while it can serve requests, including when storage is unhealthy. Use the HTTP code for liveness. Check `data.status` for storage problems or run [`lynxdb health`](../cli/status.md#health).
@@ -43,35 +43,13 @@ The server answers `503 Service Unavailable` with the reasons while it opens ind
 {"data":{"ready":false,"reasons":["opening indexes"]}}
 ```
 
-During startup and shutdown, `/health` answers `200` with `degraded`. Other requests receive `503`. A low-space warning changes readiness without blocking direct requests. A server with an index set aside, a failed retention pass or a merge backlog stays ready if it can still write.
+During startup and shutdown, `/health` answers `200` with `degraded`. Other requests receive `503`. Low disk space pauses ingest and leaves queries available. A server with an index set aside, a failed retention pass or a merge backlog stays ready if it can still write.
 
 ## GET /metrics
 
-Prometheus text metrics, outside `/api/v1` and without authentication. Besides the Go runtime and process metrics, LynxDB exports:
+Scrape `/metrics` outside `/api/v1` for Prometheus text metrics. Server metrics are public. When authentication is on, send a key with `query` or `admin` scope to include per-index metrics. An invalid key returns `401` and an ingest-only key returns `403`.
 
-| Metric | Labels | Description |
-|---|---|---|
-| `lynxdb_health_reason` | `reason` | Gauge, 1 while the problem is active and 0 otherwise |
-| `lynxdb_query_duration_seconds` | `result_type` | Histogram of query durations |
-| `lynxdb_query_errors_total` | `type` | Failed queries by error code |
-| `lynxdb_ingest_events_total` | | Events ingested |
-| `lynxdb_ingest_events_expired_total` | | Events refused for being older than the retention |
-| `lynxdb_ingest_batches_total` | | Ingest batches |
-| `lynxdb_ingest_bytes_total` | | Bytes of NDJSON ingested |
-| `lynxdb_ingest_errors_total` | | Failed ingest batches |
-| `lynxdb_ingest_es_bulk_requests_total` | `result` | Elasticsearch bulk requests: `success`, `partial`, `error` |
-| `lynxdb_ingest_es_bulk_items_total` | `action`, `result` | Elasticsearch bulk items: `ok`, `rejected` |
-| `lynxdb_ingest_es_bulk_duration_seconds` | | Histogram of bulk request times |
-| `lynxdb_ingest_es_handshake_total` | `kind` | Elasticsearch handshake and setup probes |
-| `lynxdb_ingest_otlp_requests_total` | `signal`, `encoding`, `result` | OTLP requests |
-| `lynxdb_ingest_otlp_records_total` | `signal`, `result` | OTLP log records accepted or dropped |
-| `lynxdb_ingest_otlp_request_bytes` | | Histogram of decoded OTLP body sizes |
-| `lynxdb_ingest_dropped_records_total` | `source`, `reason` | Records dropped at ingest |
-| `lynxdb_ingest_decompression_rejected_total` | `stage`, `encoding` | Bodies rejected by the compressed or decompressed size limit |
-| `lynxdb_ingest_listener_up` | `listener` | `1` while the `es`, `otlp_http` or `otlp_grpc` listener is bound |
-| `lynxdb_syslog_messages_received_total`, `lynxdb_syslog_messages_dropped_total`, `lynxdb_syslog_parse_errors_total`, `lynxdb_syslog_active_connections` | | Syslog receiver, when it runs |
-
-See [Monitoring](../operations/monitoring.md).
+See [Prometheus metrics](../operations/monitoring.md#prometheus-metrics) for metric names, the index limit and scrape configuration.
 
 ## GET /api/v1/status
 

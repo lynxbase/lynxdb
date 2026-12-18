@@ -10,17 +10,19 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/auth"
 	"github.com/lynxbase/lynxdb/pkg/colstore"
 	"github.com/lynxbase/lynxdb/pkg/config"
+	"github.com/lynxbase/lynxdb/pkg/database"
 	"github.com/lynxbase/lynxdb/pkg/engine/columnar"
 )
 
 // indexSettingsRequest is the body of PUT /api/v1/indexes/{index}; a field
 // left out takes the server's storage setting.
 type indexSettingsRequest struct {
-	SortKey        []string `json:"sort_key"`
-	TimeFields     []string `json:"time_fields"`
-	Partition      *string  `json:"partition"`
-	PartDictionary *bool    `json:"part_dictionary"`
-	WordIndex      *bool    `json:"word_index"`
+	RetentionSize  *config.ByteSize `json:"retention_size"`
+	SortKey        []string         `json:"sort_key"`
+	TimeFields     []string         `json:"time_fields"`
+	Partition      *string          `json:"partition"`
+	PartDictionary *bool            `json:"part_dictionary"`
+	WordIndex      *bool            `json:"word_index"`
 }
 
 // handleCreateIndex creates an index with the settings of the body, or
@@ -44,6 +46,10 @@ func (s *Server) handleCreateIndex(w http.ResponseWriter, r *http.Request) {
 	}
 	want := columnar.Settings{SortKey: req.SortKey, TimeFields: req.TimeFields, PartDictionary: req.PartDictionary,
 		WordIndex: req.WordIndex}
+	if req.RetentionSize != nil {
+		size := req.RetentionSize.Int64()
+		want.RetentionSize = &size
+	}
 	if req.Partition != nil {
 		span, err := config.ParseDuration(*req.Partition)
 		if err != nil || span <= 0 {
@@ -64,6 +70,9 @@ func (s *Server) handleCreateIndex(w http.ResponseWriter, r *http.Request) {
 		respondError(w, ErrCodeConflict, http.StatusConflict, err.Error(),
 			WithSuggestion("The settings of an index do not change; create another index for another design."))
 
+		return
+	case errors.Is(err, database.ErrLowSpace):
+		respondIngestError(w, err)
 		return
 	case errors.Is(err, columnar.ErrClosed), errors.Is(err, colstore.ErrClosed):
 		w.Header().Set("Retry-After", "5")

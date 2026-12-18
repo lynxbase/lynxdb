@@ -24,6 +24,8 @@ import (
 // words of their large text columns. PartDictionary and WordIndex are nil in
 // settings that leave them unset and never in those of an index.
 type Settings struct {
+	// RetentionSize limits committed bytes. Nil leaves the setting unspecified.
+	RetentionSize  *int64
 	SortKey        []string
 	TimeFields     []string
 	Partition      time.Duration
@@ -58,6 +60,9 @@ const (
 // list once, each list holds at most 32 paths, and the partition span is
 // zero, which leaves it unset, or a minute to 366 days.
 func (s Settings) Validate() error {
+	if s.RetentionSize != nil && *s.RetentionSize < 0 {
+		return fmt.Errorf("%w: retention_size must not be negative", ErrSettings)
+	}
 	for _, list := range []struct {
 		name  string
 		paths []string
@@ -133,6 +138,8 @@ func (want Settings) conflict(has Settings) string {
 		return fmt.Sprintf("sort_key %v, not %v", has.SortKey, want.SortKey)
 	case want.TimeFields != nil && !slices.Equal(want.TimeFields, has.TimeFields):
 		return fmt.Sprintf("time_fields %v, not %v", has.TimeFields, want.TimeFields)
+	case want.RetentionSize != nil && *want.RetentionSize != has.SizeLimit():
+		return fmt.Sprintf("retention_size %d, not %d", has.SizeLimit(), *want.RetentionSize)
 	case want.Partition != 0 && want.Partition != has.Partition:
 		return fmt.Sprintf("partition %s, not %s", has.Partition, want.Partition)
 	case want.PartDictionary != nil && *want.PartDictionary != has.partDictionary():
@@ -142,6 +149,14 @@ func (want Settings) conflict(has Settings) string {
 	}
 
 	return ""
+}
+
+// SizeLimit returns the index retention limit in bytes, or zero if unlimited.
+func (s Settings) SizeLimit() int64 {
+	if s.RetentionSize == nil {
+		return 0
+	}
+	return *s.RetentionSize
 }
 
 // partDictionary reports whether the settings ask for part dictionaries.
@@ -183,6 +198,7 @@ func (s Settings) options(base colstore.StoreOptions) colstore.StoreOptions {
 // without word_index that of an index with lists of words, as those made
 // before the setting have.
 type settingsFile struct {
+	RetentionSize  *int64   `json:"retention_size,omitempty"`
 	SortKey        []string `json:"sort_key"`
 	TimeFields     []string `json:"time_fields"`
 	Partition      string   `json:"partition"`
@@ -208,7 +224,10 @@ func readSettings(dir string) (Settings, error) {
 		return Settings{}, fmt.Errorf("%s: partition: %w", settingsName, err)
 	}
 	wordIndex := f.WordIndex == nil || *f.WordIndex
-	s := Settings{SortKey: f.SortKey, TimeFields: f.TimeFields, Partition: partition, PartDictionary: &f.PartDictionary,
+	if f.RetentionSize != nil && *f.RetentionSize < 0 {
+		return Settings{}, fmt.Errorf("%s: negative retention_size", settingsName)
+	}
+	s := Settings{RetentionSize: f.RetentionSize, SortKey: f.SortKey, TimeFields: f.TimeFields, Partition: partition, PartDictionary: &f.PartDictionary,
 		WordIndex: &wordIndex}
 	if s.SortKey == nil {
 		s.SortKey = []string{}
@@ -245,7 +264,8 @@ func makeIndexDir(root *os.Root, index string, s Settings, load func(string) (bo
 func writeSettings(root *os.Root, aside string, s Settings) error {
 	wordIndex := s.wordIndex()
 	data, err := json.MarshalIndent(settingsFile{
-		SortKey: s.SortKey, TimeFields: s.TimeFields, Partition: s.Partition.String(), PartDictionary: s.partDictionary(),
+		RetentionSize: s.RetentionSize,
+		SortKey:       s.SortKey, TimeFields: s.TimeFields, Partition: s.Partition.String(), PartDictionary: s.partDictionary(),
 		WordIndex: &wordIndex,
 	}, "", "  ")
 	if err != nil {

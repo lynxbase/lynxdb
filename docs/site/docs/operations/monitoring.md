@@ -114,7 +114,48 @@ lynxdb indexes                # one row per index: events, bytes, parts, first a
 
 ## Prometheus Metrics
 
-`GET /metrics` serves the Prometheus text format without authentication. Besides the standard `go_*` and `process_*` series, it exports these LynxDB series. A series with labels appears once it has been recorded.
+Scrape `GET /metrics` for server metrics, including the Go runtime and process series. When authentication is off, the response also includes index names. When authentication is on, supply a [scrape key](#scrape-configuration) with `query` or `admin` scope to include index names. A request without a key still returns server metrics. An invalid key returns `401`, and an ingest-only key returns `403`.
+
+### Storage and retention
+
+Use `count by (version) (lynxdb_build_info)` to check the versions running across servers. Each server reports a value of 1. A local build, for example, reports `lynxdb_build_info{version="dev"} 1`.
+
+| Metric | What it measures |
+|---|---|
+| `lynxdb_storage_free_bytes` | Bytes available to the server on the index volume at scrape time, or `NaN` if the filesystem check fails |
+| `lynxdb_storage_pending_write_bytes` | Input bytes of accepted events awaiting a committed flush across all indexes, including retries |
+| `lynxdb_storage_flush_duration_seconds` | Time to write and commit a nonempty flush (histogram) |
+| `lynxdb_storage_merge_duration_seconds` | Time to merge sorted runs and commit their replacement (histogram) |
+| `lynxdb_storage_merge_input_bytes_total` | Bytes of parts replaced by merges |
+| `lynxdb_storage_merge_output_bytes_total` | Bytes of parts produced by merges |
+| `lynxdb_retention_passes_total` | Completed passes, including failed passes |
+| `lynxdb_retention_passes_failed_total` | Passes that failed on one or more indexes |
+| `lynxdb_retention_last_pass_timestamp_seconds` | Unix time when the last pass finished, or 0 before the first completion |
+| `lynxdb_retention_events_removed_total` | Events removed by age or size limits |
+| `lynxdb_retention_partitions_removed_total` | Partitions removed by age or size limits |
+| `lynxdb_retention_bytes_removed_total` | Committed part bytes removed by age or size limits |
+| `lynxdb_retention_size_events_total` | Events removed by index and server size limits |
+| `lynxdb_retention_size_bytes_total` | Committed part bytes removed by index and server size limits |
+
+The histograms count only successful commits. For example, `rate(lynxdb_storage_merge_duration_seconds_count[5m])` gives merges per second, including explicit compaction. Merge bytes measure part sizes on disk. A retention pass runs at startup and once a minute. If one index fails, the removal counters still include partitions successfully removed from other indexes.
+
+### Per-index metrics
+
+A scrape includes up to 100 indexes ranked by committed bytes, breaking ties by index name in ascending order. `lynxdb_storage_indexes_omitted` counts the indexes left out. The selection can change between scrapes. Use the server counters above for totals across all indexes.
+
+Each series below carries an `index` label. Dropping an index removes its series. Recreating it starts its counters at zero.
+
+| Metric | What it measures |
+|---|---|
+| `lynxdb_storage_events` | Events visible to queries, including buffered events |
+| `lynxdb_storage_bytes` | Bytes in committed parts |
+| `lynxdb_storage_parts` | Committed parts |
+| `lynxdb_storage_merges_running` | Merges in progress |
+| `lynxdb_storage_runs_to_merge` | Sorted runs waiting to merge |
+| `lynxdb_storage_buffered_bytes` | Input bytes of accepted events waiting for a committed flush, excluding line separators |
+| `lynxdb_retention_index_events_removed_total` | Events removed by retention |
+| `lynxdb_retention_index_partitions_removed_total` | Partitions removed by retention |
+| `lynxdb_retention_index_bytes_removed_total` | Committed part bytes removed by retention |
 
 ### Health reasons
 
@@ -122,8 +163,8 @@ Use the PromQL expression `lynxdb_health_reason == 1` to alert on each active pr
 
 | `reason` | When it is active |
 |---|---|
-| `low_disk_space` | Free bytes on the index volume fall below [`storage.min_free_space`](../configuration/storage.md). |
-| `disk_space_unknown` | The free space check is configured and the volume cannot be checked. |
+| `low_disk_space` | Ingest is paused because free space fell below [`storage.min_free_space`](../configuration/storage.md#free-disk-space) or a write exhausted the volume or quota. |
+| `disk_space_unknown` | The server cannot check available space on the volume. |
 | `index_unavailable` | Startup set an index aside. Check the server log for the index name, restore the files and restart. |
 | `write_failed` | A flush awaits a successful retry, a storage error prevented index creation, or the manifest cannot accept changes. A successful index creation clears the creation error. A failed manifest that cannot roll back requires a restart after repair. |
 | `retention_failed` | The last retention pass failed on at least one index. The server retries every minute. |
@@ -172,12 +213,17 @@ Use the PromQL expression `lynxdb_health_reason == 1` to alert on each active pr
 
 ### Scrape Configuration
 
+For per-index metrics with authentication on, put the query key in a file readable by Prometheus and add the `authorization` block below. Omit the block for anonymous scrapes.
+
 ```yaml
 # prometheus.yml
 scrape_configs:
   - job_name: 'lynxdb'
     scrape_interval: 30s
     metrics_path: '/metrics'
+    authorization:
+      type: Bearer
+      credentials_file: /etc/prometheus/lynxdb.key
     static_configs:
       - targets: ['lynxdb:3100']
 ```

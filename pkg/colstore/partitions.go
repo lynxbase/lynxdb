@@ -81,8 +81,23 @@ func (s *Store) ListPartitions(ctx context.Context) ([]PartitionStats, error) {
 	if s.closed.Load() {
 		return nil, ErrClosed
 	}
+	return s.partitionStats(snap.Parts()), nil
+}
+
+// StoredPartitions returns only committed parts, in time order. Retention
+// must be able to reclaim space even when a flush would fail.
+func (s *Store) StoredPartitions() []PartitionStats {
+	if s.opts.Partition <= 0 {
+		return nil
+	}
+	snap := s.Table().Snapshot()
+	defer snap.Release()
+	return s.partitionStats(snap.Parts())
+}
+
+func (s *Store) partitionStats(parts []*Handle) []PartitionStats {
 	groups := make(map[int64]*PartitionStats)
-	for _, h := range snap.Parts() {
+	for _, h := range parts {
 		st := groups[h.Partition]
 		if st == nil {
 			span := s.span(h.Partition)
@@ -96,7 +111,7 @@ func (s *Store) ListPartitions(ctx context.Context) ([]PartitionStats, error) {
 		out = append(out, *st)
 	}
 	slices.SortFunc(out, func(a, b PartitionStats) int { return a.Start.Compare(b.Start) })
-	return out, nil
+	return out
 }
 
 // DropPartition removes the partition whose first instant is start.

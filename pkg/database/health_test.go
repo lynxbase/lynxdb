@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/lynxbase/lynxdb/pkg/engine/columnar"
 	"github.com/lynxbase/lynxdb/pkg/query"
@@ -79,5 +80,59 @@ func TestHealthBeforeFirstFlush(t *testing.T) {
 	}
 	if _, err := db.AppendLines("web", []byte("one")); err != nil || db.Health().WriteFailed {
 		t.Fatalf("write after repair: %v", err)
+	}
+}
+
+func TestRetentionPartialFailure(t *testing.T) {
+	dir := t.TempDir()
+	db := openTest(t, Config{Dir: dir, Retention: time.Hour})
+	deadline := time.Now().Add(5 * time.Second)
+	for db.RetentionStats().Passes == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("startup retention pass did not finish")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	for _, name := range []string{"good", "broken"} {
+		if _, err := db.AppendLines(name, []byte("one")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	good, _ := db.Index("good")
+	broken, _ := db.Index("broken")
+	path := filepath.Join(dir, "broken")
+	if err := os.Rename(path, path+".offline"); err != nil {
+		t.Fatal(err)
+	}
+	later := time.Now().Add(48 * time.Hour)
+	db.expire(later)
+	if err := os.Rename(path+".offline", path); err != nil {
+		t.Fatal(err)
+	}
+	first := db.RetentionStats()
+	if first.Passes != 2 || first.FailedPasses != 1 || !db.Health().RetentionFailed || first.LastFinished.IsZero() ||
+		first.Events != 1 || first.Partitions != 1 || first.Bytes != good.Bytes {
+		t.Fatalf("partial pass: %+v", first)
+	}
+	db.expire(later)
+	recovered := db.RetentionStats()
+	if recovered.Passes != 3 || recovered.FailedPasses != 1 || db.Health().RetentionFailed || recovered.LastFinished.Before(first.LastFinished) ||
+		recovered.Events != 2 || recovered.Partitions != 2 || recovered.Bytes != good.Bytes+broken.Bytes {
+		t.Fatalf("after recovery: %+v", recovered)
+	}
+	if events, size := db.RemovedBySize(); events != 0 || size != 0 {
+		t.Fatalf("age removals counted as size removals: %d, %d", events, size)
+	}
+	if _, err := db.Drop("broken"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.AppendLines("broken", []byte("new")); err != nil {
+		t.Fatal(err)
+	}
+	if st, ok := db.Index("broken"); !ok || st.Removed.Events != 0 || db.RetentionStats().Events != 2 {
+		t.Fatalf("after recreating index: %+v", st)
 	}
 }

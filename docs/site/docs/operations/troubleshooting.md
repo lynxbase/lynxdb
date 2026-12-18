@@ -135,7 +135,7 @@ A field of a nested JSON object is a column named by its path, such as `http.sta
 
 Events without a time field get the time they arrived. A query with `--since` or `earliest=` selects by that time, so events loaded from an old file may fall outside the range; see [`storage.time_fields`](/docs/configuration/storage).
 
-Events whose own time is older than `retention` (default `7d`) are removed by the next retention pass, within about a minute of arriving. The server log then shows `msg="retention removed events older than the cutoff"` for the index. Set `retention: 0s` to keep old events; see [Retention](/docs/operations/retention).
+Ingest counts events whose partitions have already expired as `expired`. Check the server log for `msg="retention removed partition"` and its `reason` field to distinguish age and size limits. See [Retention](/docs/operations/retention).
 
 ### "Query timeout"
 
@@ -230,20 +230,18 @@ A body over its limit is refused with `413`, and the message names the setting t
 
 ### Disk Full
 
-**Symptoms:** Ingest requests fail; the server log shows write errors.
+If ingest returns `503 LOW_DISK_SPACE`, buffer new events at the shipper and retry after the interval in `Retry-After`. Check the volume that holds the indexes and the server's health.
 
 ```bash
-# Check disk usage
-df -h /var/lib/lynxdb
-
-# Check what each index holds
+df -h /var/lib/lynxdb/indexes
+df -i /var/lib/lynxdb/indexes
+lynxdb status
 lynxdb indexes
 ```
 
-**Fixes:**
+Free space, raise the disk quota or expand the volume. Queries continue while ingest is paused. Avoid restarting with a full disk. Buffered events that cannot be written at shutdown are lost, and the close error reports their count. Ingest resumes automatically after space is available and failed writes recover.
 
-- Free or add disk space
-- Reduce the retention period (`lynxdb config set retention 3d`, then restart); the first retention pass after the restart deletes the expired partitions
+Set [a free space threshold](../configuration/storage.md#free-disk-space) to pause ingest before the disk fills. If you can discard old data, configure [size or age limits](./retention.md). Retention needs enough free space to record the deletion in the manifest.
 
 ### Part Count Keeps Growing
 

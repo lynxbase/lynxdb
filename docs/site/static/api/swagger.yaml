@@ -634,7 +634,7 @@ paths:
         '409':
           $ref: '#/components/responses/Conflict'
         '503':
-          $ref: '#/components/responses/ShuttingDown'
+          $ref: '#/components/responses/WriteUnavailable'
 
   /api/v1/indexes/{index}/compact:
     post:
@@ -665,7 +665,7 @@ paths:
         '404':
           $ref: '#/components/responses/NotFound'
         '503':
-          $ref: '#/components/responses/ShuttingDown'
+          $ref: '#/components/responses/WriteUnavailable'
 
   # INGEST
 
@@ -714,7 +714,7 @@ paths:
         '413':
           $ref: '#/components/responses/PayloadTooLarge'
         '503':
-          $ref: '#/components/responses/ShuttingDown'
+          $ref: '#/components/responses/WriteUnavailable'
 
   /api/v1/ingest/raw:
     post:
@@ -776,7 +776,7 @@ paths:
         '403':
           $ref: '#/components/responses/Forbidden'
         '503':
-          $ref: '#/components/responses/ShuttingDown'
+          $ref: '#/components/responses/WriteUnavailable'
 
   # SERVER
 
@@ -799,7 +799,10 @@ paths:
       operationId: metrics
       tags: [Server]
       summary: Prometheus metrics
-      security: []
+      description: |
+        Server metrics are public. With authentication on, supply a key with
+        `query` or `admin` scope to include metrics for up to 100 indexes
+        ranked by committed bytes.
       responses:
         '200':
           description: Prometheus text exposition
@@ -807,6 +810,10 @@ paths:
             text/plain:
               schema:
                 type: string
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
 
   /api/v1/status:
     get:
@@ -1672,8 +1679,8 @@ components:
             oneOf:
               - $ref: '#/components/schemas/ErrorResponse'
               - $ref: '#/components/schemas/ESErrorResponse'
-    ShuttingDown:
-      description: The server is stopping (`SHUTTING_DOWN`)
+    WriteUnavailable:
+      description: The server is stopping (`SHUTTING_DOWN`) or ingest is paused for insufficient disk space (`LOW_DISK_SPACE`)
       headers:
         Retry-After:
           schema:
@@ -1787,6 +1794,7 @@ components:
                 - CONFLICT
                 - LAST_ROOT_KEY
                 - SHUTTING_DOWN
+                - LOW_DISK_SPACE
                 - INTERNAL_ERROR
             message:
               type: string
@@ -2401,6 +2409,10 @@ components:
         partition:
           type: string
           description: Span of time whose events the index keeps apart, such as `1d` or `1h0m0s`
+        retention_size:
+          type: string
+          description: Limit on committed index bytes, or `0` for no index limit
+          example: 20gb
         part_dictionary:
           type: boolean
           description: Whether the parts of the index keep a dictionary for the string columns whose values repeat across their blocks
@@ -2431,6 +2443,14 @@ components:
         partition:
           type: string
           description: A span from one minute to 366 days, such as `1h` or `1d`. Default `storage.partition`
+        retention_size:
+          description: Maximum committed bytes before retention removes the oldest partitions. Zero disables the index limit.
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 0
+            - type: string
+              example: 20gb
         part_dictionary:
           type: boolean
           description: >-

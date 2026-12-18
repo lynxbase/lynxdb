@@ -10,6 +10,7 @@ import (
 
 	"github.com/lynxbase/lynxdb/pkg/auth"
 	"github.com/lynxbase/lynxdb/pkg/colstore"
+	"github.com/lynxbase/lynxdb/pkg/database"
 	"github.com/lynxbase/lynxdb/pkg/engine/columnar"
 )
 
@@ -102,6 +103,9 @@ func (s *Server) partitionResponse(w http.ResponseWriter, data any, err error) {
 		respondError(w, ErrCodeConflict, http.StatusConflict, err.Error())
 	case errors.Is(err, colstore.ErrInvalidPartition), errors.Is(err, colstore.ErrInvalidArchive):
 		respondError(w, ErrCodeValidationError, http.StatusBadRequest, err.Error())
+	case errors.Is(err, database.ErrLowSpace):
+		respondIngestError(w, err)
+		return
 	case errors.Is(err, columnar.ErrClosed), errors.Is(err, colstore.ErrClosed):
 		w.Header().Set("Retry-After", "5")
 		respondError(w, ErrCodeShuttingDown, http.StatusServiceUnavailable, "server is shutting down")

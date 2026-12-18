@@ -7,13 +7,18 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/collectors"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
+
+	"github.com/lynxbase/lynxdb/internal/buildinfo"
 )
 
-// PrometheusMetrics holds the Prometheus collectors of the server: query
-// durations and errors, ingest counters and the counters of the shipper
-// endpoints. Metrics are registered explicitly (no init()) for testability.
+// PrometheusMetrics holds the Prometheus collectors of the server.
 type PrometheusMetrics struct {
 	registry *prometheus.Registry
+
+	flushDuration    prometheus.Histogram
+	mergeDuration    prometheus.Histogram
+	mergeInputBytes  prometheus.Counter
+	mergeOutputBytes prometheus.Counter
 
 	queryDuration    *prometheus.HistogramVec
 	queryErrorsTotal *prometheus.CounterVec
@@ -44,6 +49,24 @@ func NewPrometheusMetrics() *PrometheusMetrics {
 
 	pm := &PrometheusMetrics{
 		registry: reg,
+		flushDuration: prometheus.NewHistogram(prometheus.HistogramOpts{
+			Name:    "lynxdb_storage_flush_duration_seconds",
+			Help:    "Wall time to write and commit a nonempty buffer flush.",
+			Buckets: prometheus.ExponentialBuckets(0.001, 2, 20),
+		}),
+		mergeDuration: prometheus.NewHistogram(prometheus.HistogramOpts{
+			Name:    "lynxdb_storage_merge_duration_seconds",
+			Help:    "Wall time to merge live runs and commit their replacement.",
+			Buckets: prometheus.ExponentialBuckets(0.001, 2, 20),
+		}),
+		mergeInputBytes: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "lynxdb_storage_merge_input_bytes_total",
+			Help: "Part bytes replaced by committed merges.",
+		}),
+		mergeOutputBytes: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "lynxdb_storage_merge_output_bytes_total",
+			Help: "Part bytes produced by committed merges.",
+		}),
 		queryDuration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Name:    "lynxdb_query_duration_seconds",
 			Help:    "Query execution duration in seconds.",
@@ -114,6 +137,15 @@ func NewPrometheusMetrics() *PrometheusMetrics {
 	}
 
 	reg.MustRegister(
+		prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+			Name:        "lynxdb_build_info",
+			Help:        "Running LynxDB version.",
+			ConstLabels: prometheus.Labels{"version": buildinfo.Version},
+		}, func() float64 { return 1 }),
+		pm.flushDuration,
+		pm.mergeDuration,
+		pm.mergeInputBytes,
+		pm.mergeOutputBytes,
 		pm.queryDuration,
 		pm.queryErrorsTotal,
 		pm.ingestEventsTotal,
@@ -133,6 +165,18 @@ func NewPrometheusMetrics() *PrometheusMetrics {
 	)
 
 	return pm
+}
+
+// ObserveFlush records a committed buffer flush.
+func (pm *PrometheusMetrics) ObserveFlush(elapsed time.Duration) {
+	pm.flushDuration.Observe(elapsed.Seconds())
+}
+
+// ObserveMerge records a committed merge, counting each input and output part once.
+func (pm *PrometheusMetrics) ObserveMerge(elapsed time.Duration, inputBytes, outputBytes int64) {
+	pm.mergeDuration.Observe(elapsed.Seconds())
+	pm.mergeInputBytes.Add(float64(inputBytes))
+	pm.mergeOutputBytes.Add(float64(outputBytes))
 }
 
 // RecordQuery records the duration of a finished query and, when it failed,
@@ -158,6 +202,24 @@ func (pm *PrometheusMetrics) CountExpired(total func() int64) {
 		Name: "lynxdb_ingest_events_expired_total",
 		Help: "Total events refused at ingest for being older than the retention.",
 	}, func() float64 { return float64(total()) }))
+}
+
+// CountRemovedBySize exposes committed deletions under either size limit.
+func (pm *PrometheusMetrics) CountRemovedBySize(total func() (uint64, int64)) {
+	pm.registry.MustRegister(prometheus.NewCounterFunc(prometheus.CounterOpts{
+		Name: "lynxdb_retention_size_events_total",
+		Help: "Events removed by index or server size limits.",
+	}, func() float64 {
+		events, _ := total()
+		return float64(events)
+	}))
+	pm.registry.MustRegister(prometheus.NewCounterFunc(prometheus.CounterOpts{
+		Name: "lynxdb_retention_size_bytes_total",
+		Help: "Part bytes removed by index or server size limits.",
+	}, func() float64 {
+		_, bytes := total()
+		return float64(bytes)
+	}))
 }
 
 // RecordIngestError counts a batch the database refused.

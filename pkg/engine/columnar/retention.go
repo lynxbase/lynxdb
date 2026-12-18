@@ -1,0 +1,120 @@
+package columnar
+
+import (
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/lynxbase/lynxdb/pkg/colstore"
+)
+
+// Removal describes a committed retention deletion.
+type Removal struct {
+	colstore.PartitionStats
+	Index, Reason string
+}
+
+type retentionIndex struct {
+	name  string
+	store *colstore.Store
+	limit int64
+	// Each policy can only extend the prefix removed by the preceding one.
+	localEnd, end time.Time
+}
+
+// ApplyRetention drops expired partitions, then the oldest remaining ones
+// over each index's limit and finally the combined limit. A zero cutoff or
+// limit disables that policy. Successful removals are returned even when
+// another index failed.
+func (db *DB) ApplyRetention(cutoff time.Time, maxBytes int64) ([]Removal, error) {
+	// Keep the store identity through the pass: a concurrent drop and
+	// recreation under the same name must not inherit the old cutoff.
+	db.mu.RLock()
+	indexes := make([]*retentionIndex, 0, len(db.stores))
+	for name, store := range db.stores {
+		limit := db.settings[name].SizeLimit()
+		if !cutoff.IsZero() || limit > 0 || maxBytes > 0 {
+			indexes = append(indexes, &retentionIndex{name: name, store: store, limit: limit, localEnd: cutoff, end: cutoff})
+		}
+	}
+	db.mu.RUnlock()
+
+	planRetention(indexes, maxBytes)
+	var removed []Removal
+	var errs []error
+	for _, ix := range indexes {
+		if ix.end.IsZero() {
+			continue
+		}
+		parts, err := ix.store.DropStoredBefore(ix.end)
+		if err != nil {
+			if !errors.Is(err, colstore.ErrClosed) {
+				errs = append(errs, fmt.Errorf("index %s: %w", ix.name, err))
+			}
+			continue
+		}
+		for _, p := range parts {
+			reason := "age"
+			switch {
+			case p.End.After(ix.localEnd):
+				reason = "max_bytes"
+			case p.End.After(cutoff):
+				reason = "retention_size"
+			}
+			removed = append(removed, Removal{PartitionStats: p, Index: ix.name, Reason: reason})
+		}
+	}
+	return removed, errors.Join(errs...)
+}
+
+func planRetention(indexes []*retentionIndex, maxBytes int64) {
+	type candidate struct {
+		index *retentionIndex
+		part  colstore.PartitionStats
+	}
+	var candidates []candidate
+	var total int64
+	for _, ix := range indexes {
+		if ix.limit == 0 && maxBytes == 0 {
+			continue
+		}
+		parts := ix.store.StoredPartitions()
+		for len(parts) > 0 && !parts[0].End.After(ix.end) {
+			parts = parts[1:]
+		}
+		var size int64
+		for _, p := range parts {
+			size += p.Bytes
+		}
+		for ix.limit > 0 && size > ix.limit {
+			ix.end = parts[0].End
+			size -= parts[0].Bytes
+			parts = parts[1:]
+		}
+		ix.localEnd = ix.end
+		if maxBytes > 0 {
+			total += size
+			for _, p := range parts {
+				candidates = append(candidates, candidate{ix, p})
+			}
+		}
+	}
+	if total <= maxBytes {
+		return
+	}
+	slices.SortFunc(candidates, func(a, b candidate) int {
+		if d := a.part.Start.Compare(b.part.Start); d != 0 {
+			return d
+		}
+		return strings.Compare(a.index.name, b.index.name)
+	})
+	for _, c := range candidates {
+		c.index.end = c.part.End
+		total -= c.part.Bytes
+		if total <= maxBytes {
+			break
+		}
+	}
+}

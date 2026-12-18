@@ -35,6 +35,8 @@ const DefaultPartition = 24 * time.Hour
 
 // Config sets up a database.
 type Config struct {
+	// WriteObserver receives flush and merge observations across all indexes.
+	WriteObserver colstore.WriteObserver
 	// Dir holds the indexes; an empty Dir keeps them in a temporary
 	// directory that Close removes.
 	Dir string
@@ -43,7 +45,9 @@ type Config struct {
 	DataDir string
 	// Retention is how long events are kept; zero keeps them all.
 	Retention time.Duration
-	// MinFreeSpace sets the health threshold in bytes. Zero disables the check.
+	// MaxBytes limits the combined size of committed index parts. Zero disables the limit.
+	MaxBytes int64
+	// MinFreeSpace pauses ingest below this many available bytes. Zero checks only after a full disk.
 	MinFreeSpace int64
 	// Partition, TimeFields, SortKey, PartDictionary and NoWordIndex are
 	// the settings that an index created by ingest, or with a request that
@@ -89,12 +93,15 @@ type DB struct {
 	core *columnar.DB
 	log  *slog.Logger
 
-	slots           chan struct{}
-	active          atomic.Int64
-	jobs            jobs
-	maxMemory       atomic.Int64
-	queryTimeout    atomic.Int64
-	retentionFailed atomic.Bool
+	slots        chan struct{}
+	active       atomic.Int64
+	jobs         jobs
+	maxMemory    atomic.Int64
+	queryTimeout atomic.Int64
+	retentionMu  sync.Mutex
+	retention    RetentionStats
+	pressure     atomic.Pointer[pressure]
+	spaceUnknown atomic.Bool
 	// expired counts the events refused for being older than the
 	// retention, and told how many of them the log has reported.
 	expired atomic.Int64
@@ -119,9 +126,12 @@ func Open(cfg Config) (*DB, error) {
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
+	db := &DB{cfg: cfg, log: cfg.Logger, stop: make(chan struct{})}
 	core, err := columnar.Open(columnar.Config{Dir: cfg.Dir, OnDamagedIndex: func(name string, err error) {
 		cfg.Logger.Error("index unavailable at startup", "index", name, "error", err)
 	}, Store: colstore.StoreOptions{
+		WriteObserver: cfg.WriteObserver,
+		OnDiskFull:    db.noteFull,
 		DataDir:       cfg.DataDir,
 		TimeFields:    cfg.TimeFields,
 		SortKey:       cfg.SortKey,
@@ -138,14 +148,16 @@ func Open(cfg Config) (*DB, error) {
 	if err := os.RemoveAll(filepath.Join(core.Dir(), spoolDir)); err != nil {
 		return nil, errors.Join(err, core.Close())
 	}
-	db := &DB{cfg: cfg, core: core, log: cfg.Logger, stop: make(chan struct{})}
+	db.core = core
+	db.checkSpace()
 	db.maxMemory.Store(cfg.MaxMemory)
 	db.SetQueryTimeout(cfg.QueryTimeout)
 	db.jobs.byID = map[string]*Job{}
 	if cfg.MaxConcurrent > 0 {
 		db.slots = make(chan struct{}, cfg.MaxConcurrent)
 	}
-	db.wg.Add(1)
+	db.wg.Add(2)
+	go db.watchSpace()
 	go db.maintain()
 
 	return db, nil
@@ -166,6 +178,9 @@ func (db *DB) AppendLines(index string, lines []byte) (colstore.Appended, error)
 }
 
 func (db *DB) appendRows(index string, lines []byte, in colstore.Intake) (colstore.Appended, error) {
+	if db.pressure.Load() != nil {
+		return colstore.Appended{}, ErrLowSpace
+	}
 	if index == "" {
 		index = DefaultSource
 	}
@@ -177,18 +192,72 @@ func (db *DB) appendRows(index string, lines []byte, in colstore.Intake) (colsto
 		db.expired.Add(done.Expired)
 	}
 
-	return done, err
+	return done, db.writeError(err)
 }
 
 // Expired returns the number of events refused since the database opened
 // for being older than the retention.
 func (db *DB) Expired() int64 { return db.expired.Load() }
 
+// RetentionStats summarizes completed passes since open, including
+// partitions removed by passes that failed on another index.
+type RetentionStats struct {
+	colstore.RemovalTotals
+	Passes, FailedPasses uint64
+	LastFinished         time.Time
+	LastFailed           bool
+	sizeEvents           uint64
+	sizeBytes            int64
+}
+
+// RetentionStats returns a snapshot as of the last completed pass.
+func (db *DB) RetentionStats() RetentionStats {
+	db.retentionMu.Lock()
+	defer db.retentionMu.Unlock()
+
+	return db.retention
+}
+
+func (db *DB) recordRetention(removed []columnar.Removal, err error) {
+	db.retentionMu.Lock()
+	defer db.retentionMu.Unlock()
+	st := &db.retention
+	st.Passes++
+	st.LastFinished = time.Now()
+	st.LastFailed = err != nil
+	if st.LastFailed {
+		st.FailedPasses++
+	}
+	st.Partitions += uint64(len(removed))
+	for _, p := range removed {
+		st.Events += p.Events
+		st.Bytes += p.Bytes
+		if p.Reason != "age" {
+			st.sizeEvents += p.Events
+			st.sizeBytes += p.Bytes
+		}
+	}
+}
+
+// RemovedBySize reports events and bytes removed by both size limits since open.
+func (db *DB) RemovedBySize() (uint64, int64) {
+	st := db.RetentionStats()
+	return st.sizeEvents, st.sizeBytes
+}
+
 // Sync makes the events appended so far durable.
-func (db *DB) Sync() error { return db.core.Sync() }
+func (db *DB) Sync() error { return db.writeError(db.core.Sync()) }
 
 // SyncIndex makes the events appended to index so far durable.
-func (db *DB) SyncIndex(index string) error { return db.core.SyncIndex(index) }
+func (db *DB) SyncIndex(index string) error { return db.writeError(db.core.SyncIndex(index)) }
+
+// BufferedBytes counts input bytes waiting for a committed flush across all indexes.
+func (db *DB) BufferedBytes() int64 { return db.core.BufferedBytes() }
+
+// LargestIndexes returns statistics for the largest indexes and the number omitted.
+func (db *DB) LargestIndexes(limit int) ([]columnar.IndexStats, int) {
+	return db.core.LargestIndexes(limit)
+}
 
 // Stats describes every index in the order of their names.
 func (db *DB) Stats() []columnar.IndexStats { return db.core.Stats() }
@@ -200,7 +269,8 @@ func (db *DB) Index(name string) (columnar.IndexStats, bool) { return db.core.In
 // are the database's Partition, TimeFields, SortKey, PartDictionary and
 // NoWordIndex.
 func (db *DB) CreateIndex(index string, want columnar.Settings) (columnar.Settings, bool, error) {
-	return db.core.Create(index, want)
+	settings, created, err := db.core.Create(index, want)
+	return settings, created, db.writeError(err)
 }
 
 // Usage is columnar.DB.Usage.
@@ -254,7 +324,8 @@ func (db *DB) Compact(index string) (columnar.Compaction, bool, error) {
 		index = DefaultSource
 	}
 
-	return db.core.Compact(index)
+	c, found, err := db.core.Compact(index)
+	return c, found, db.writeError(err)
 }
 
 // QueryOptions sets how a query runs.
@@ -489,21 +560,21 @@ func (db *DB) expire(now time.Time) {
 			"events", n-db.told, "retention", db.cfg.Retention.String())
 		db.told = n
 	}
+	var cutoff time.Time
 	if db.cfg.Retention > 0 {
-		failed := false
-		cutoff := now.Add(-db.cfg.Retention)
-		for _, index := range db.core.Names() {
-			n, err := db.core.DropIndexBefore(index, cutoff)
-			if err != nil {
-				failed = true
-				db.log.Warn("retention failed", "index", index, "error", err)
-			}
-			if n > 0 {
-				db.log.Warn("retention removed events older than the cutoff",
-					"index", index, "events", n, "cutoff", cutoff.UTC().Format(time.RFC3339))
-			}
+		cutoff = now.Add(-db.cfg.Retention)
+	}
+	removed, err := db.core.ApplyRetention(cutoff, db.cfg.MaxBytes)
+	db.recordRetention(removed, err)
+	if err != nil {
+		db.log.Warn("retention failed", "error", db.writeError(err))
+	}
+	for _, p := range removed {
+		args := []any{"index", p.Index, "start", p.Start, "events", p.Events, "bytes", p.Bytes, "reason", p.Reason}
+		if p.Reason == "age" {
+			args = append(args, "cutoff", cutoff.UTC().Format(time.RFC3339))
 		}
-		db.retentionFailed.Store(failed)
+		db.log.Warn("retention removed partition", args...)
 	}
 	db.jobs.expire(now.Add(-db.cfg.JobTTL))
 }
