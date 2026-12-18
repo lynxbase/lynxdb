@@ -414,6 +414,10 @@ func (o *objectScanner) object() ([]byte, error) {
 			switch c {
 			case '"':
 				quote = off
+			case '\\':
+				// A backslash outside a string is invalid. Stop here so
+				// recovery cannot mistake the next quote for an escape.
+				return nil, o.recoverLines(data[:off])
 			case '{':
 				depth++
 			case '}':
@@ -453,8 +457,8 @@ func (o *objectScanner) object() ([]byte, error) {
 	}
 }
 
-// recoverLines runs only at a clean EOF or a newline inside a string.
-// The caller excludes the unfinished string. Match braces backwards once
+// recoverLines runs at a clean EOF or an invalid string boundary.
+// The caller excludes any unfinished string. Match braces backwards once
 // and mark unmatched openers in the private buffer as invalid line starts.
 // Retrying those openers would repeatedly scan the entire suffix. Complete
 // objects, including multiline events and their nested fields, stay intact.
