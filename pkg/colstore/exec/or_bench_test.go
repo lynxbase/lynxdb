@@ -267,6 +267,7 @@ func BenchmarkOrWordSearchPostings(b *testing.B) {
 func benchPostings(b *testing.B, snap *colstore.Snapshot, plan exec.Node) {
 	opts := exec.Options{Workers: 1, Forgetful: true}
 	var stats exec.Stats
+	before := cpuTime()
 	for b.Loop() {
 		res, err := exec.Run(b.Context(), snap, plan, opts)
 		if err != nil {
@@ -274,6 +275,9 @@ func benchPostings(b *testing.B, snap *colstore.Snapshot, plan exec.Node) {
 		}
 		stats = res.Stats
 	}
+	cpu := cpuTime() - before
+	b.ReportMetric(cpu.Seconds()*1e3/float64(b.N), "cpu-ms/op")
+	b.ReportMetric(float64(stats.HeldBytes), "held-B")
 	b.ReportMetric(float64(stats.RowsMatched), "rows/op")
 	b.ReportMetric(float64(stats.CountedByDirectory), "dir-blks")
 	b.ReportMetric(float64(stats.WordsByList), "lists/op")
