@@ -23,6 +23,35 @@ type colSet map[string]bool
 
 func (s colSet) all() bool { return s == nil }
 
+func (s colSet) clone() colSet {
+	if s == nil {
+		return nil
+	}
+	c := make(colSet, len(s))
+	for name := range s {
+		c[name] = true
+	}
+	return c
+}
+
+// joinSideCols gives the columns one input of a Join must provide when the
+// join's output is read for req. Names under the side's qualifier also stand
+// for that side's own columns; the keys and the condition are read from both
+// sides. Passing a column to both sides is safe; omitting one is not.
+func joinSideCols(req colSet, qualifier string, keys []ir.Expr, cond ir.Expr) colSet {
+	s := make(colSet, len(req))
+	for c := range req {
+		s[c] = true
+		if qualifier != "" && hasObjectPrefix(c, qualifier) {
+			s[c[len(qualifier)+1:]] = true
+		}
+	}
+	for _, k := range keys {
+		s = s.addCols(k)
+	}
+	return s.addCols(cond)
+}
+
 // addCols adds the columns e reads and returns the set, which is every
 // column for a search of free text: it reads every field.
 func (s colSet) addCols(e ir.Expr) colSet {
@@ -57,6 +86,8 @@ func columnPruning(root ir.Node) ir.Node {
 
 func prune(n ir.Node, req colSet) ir.Node {
 	var in colSet
+	// multi, when set, is the set each input of a multi-input node needs.
+	var multi []colSet
 	switch x := n.(type) {
 	case *ir.Scan:
 		if req.all() {
@@ -191,6 +222,48 @@ func prune(n ir.Node, req colSet) ir.Node {
 			}
 			in = req.addCols(x.Source)
 		}
+	case *ir.Window:
+		if !req.all() {
+			// Clone: the parent's set must not lose the window's outputs or
+			// gain its inputs.
+			in = req.clone()
+			for _, f := range x.Funcs {
+				delete(in, f.Name)
+			}
+			for _, p := range x.PartitionBy {
+				in = in.addCols(p.Expr)
+			}
+			for _, f := range x.Funcs {
+				in = in.addCols(f.Agg)
+			}
+		}
+	case *ir.FillNull:
+		// Without fields it fills every column, so the scan reads all.
+		if !req.all() && len(x.Fields) > 0 {
+			in = req
+			for _, f := range x.Fields {
+				in = in.addCols(&ir.FieldRef{Name: f.Name, T: ir.Any})
+				in = in.addCols(f.Expr)
+			}
+		}
+	case *ir.Join:
+		if !req.all() {
+			multi = []colSet{
+				joinSideCols(req, x.LeftQualifier, x.LeftKeys, x.Cond),
+				joinSideCols(req, x.RightQualifier, x.RightKeys, x.Cond),
+			}
+		}
+	case *ir.Union:
+		if !req.all() {
+			in = req.clone()
+			if x.Mode == ir.UnionByTime {
+				in[ir.TimeColumn] = true
+			}
+			multi = make([]colSet, len(x.Sources))
+			for i := range multi {
+				multi[i] = in.clone()
+			}
+		}
 	}
 	var buf [2]ir.Node
 	ins := ir.AppendInputs(buf[:0], n)
@@ -245,7 +318,11 @@ func prune(n ir.Node, req colSet) ir.Node {
 	}
 	var nins []ir.Node
 	for i, c := range ins {
-		p := prune(c, nil)
+		var creq colSet
+		if multi != nil {
+			creq = multi[i]
+		}
+		p := prune(c, creq)
 		if p != c && nins == nil {
 			nins = make([]ir.Node, len(ins))
 			copy(nins, ins[:i])
