@@ -92,6 +92,9 @@ const (
 	// LYNXDB_STORAGE_FLUSH_INTERVAL is the longest wait before ingested events are written (0 = store default).
 	// YAML key: storage.flush_interval. Default: 0s.
 	LYNXDB_STORAGE_FLUSH_INTERVAL = "LYNXDB_STORAGE_FLUSH_INTERVAL"
+	// LYNXDB_STORAGE_MAX_BYTES limits the combined size of committed index parts.
+	// YAML key: storage.max_bytes. Default: 0.
+	LYNXDB_STORAGE_MAX_BYTES = "LYNXDB_STORAGE_MAX_BYTES"
 	// LYNXDB_STORAGE_MIN_FREE_SPACE is the free space below which ingest pauses.
 	// YAML key: storage.min_free_space. Default: 0.
 	LYNXDB_STORAGE_MIN_FREE_SPACE = "LYNXDB_STORAGE_MIN_FREE_SPACE"

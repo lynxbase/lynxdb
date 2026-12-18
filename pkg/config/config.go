@@ -56,6 +56,8 @@ type Profile struct {
 
 // StorageConfig holds storage engine parameters.
 type StorageConfig struct {
+	// MaxBytes limits the combined size of committed index parts. Zero keeps all sizes.
+	MaxBytes ByteSize `yaml:"max_bytes" json:"max_bytes"`
 	// MinFreeSpace pauses ingest below this many available bytes. Zero disables the threshold.
 	MinFreeSpace ByteSize `yaml:"min_free_space" json:"min_free_space"`
 	// Partition is the span of time whose events are kept apart; retention drops whole spans.

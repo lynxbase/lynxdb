@@ -43,6 +43,8 @@ type Config struct {
 	DataDir string
 	// Retention is how long events are kept; zero keeps them all.
 	Retention time.Duration
+	// MaxBytes limits the combined size of committed index parts. Zero disables the limit.
+	MaxBytes int64
 	// MinFreeSpace pauses ingest below this many available bytes. Zero checks only after a full disk.
 	MinFreeSpace int64
 	// Partition, TimeFields, SortKey, PartDictionary and NoWordIndex are

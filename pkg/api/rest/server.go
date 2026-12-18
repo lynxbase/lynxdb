@@ -112,6 +112,7 @@ func PrepareServer(cfg Config) (*Server, error) {
 		runtimeCfg.Listen = cfg.Addr
 		runtimeCfg.DataDir = cfg.DataDir
 		runtimeCfg.Retention = config.Duration(cfg.Retention)
+		runtimeCfg.Storage.MaxBytes = cfg.Storage.MaxBytes
 		runtimeCfg.Storage.MinFreeSpace = cfg.Storage.MinFreeSpace
 		if cfg.Storage.Partition > 0 {
 			runtimeCfg.Storage = cfg.Storage
@@ -140,6 +141,7 @@ func PrepareServer(cfg Config) (*Server, error) {
 			Dir:            indexDir(cfg.DataDir),
 			DataDir:        cfg.DataDir,
 			Retention:      cfg.Retention,
+			MaxBytes:       cfg.Storage.MaxBytes.Int64(),
 			MinFreeSpace:   cfg.Storage.MinFreeSpace.Int64(),
 			Partition:      cfg.Storage.Partition.Duration(),
 			FlushInterval:  cfg.Storage.FlushInterval.Duration(),

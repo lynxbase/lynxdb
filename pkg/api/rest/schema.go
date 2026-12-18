@@ -14,6 +14,7 @@ func indexEntry(ix columnar.IndexStats) map[string]interface{} {
 	entry := map[string]interface{}{
 		"name":            ix.Name,
 		"events":          ix.Rows,
+		"retention_size":  config.ByteSize(ix.Settings.SizeLimit()).String(),
 		"bytes":           ix.Bytes,
 		"filter_bytes":    ix.FilterBytes,
 		"parts":           ix.Parts,

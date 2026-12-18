@@ -79,6 +79,7 @@ func EntriesWithCLI(configPath string, cli []CLIOverride) []Entry {
 	add("log_level", cfg.LogLevel, dflt.LogLevel, fileCfg.LogLevel, LYNXDB_LOG_LEVEL)
 
 	// Storage.
+	add("storage.max_bytes", cfg.Storage.MaxBytes.String(), dflt.Storage.MaxBytes.String(), fileCfg.Storage.MaxBytes.String(), LYNXDB_STORAGE_MAX_BYTES)
 	add("storage.min_free_space", cfg.Storage.MinFreeSpace.String(), dflt.Storage.MinFreeSpace.String(), fileCfg.Storage.MinFreeSpace.String(), LYNXDB_STORAGE_MIN_FREE_SPACE)
 	add("storage.partition", cfg.Storage.Partition.String(), dflt.Storage.Partition.String(), fileCfg.Storage.Partition.String(), LYNXDB_STORAGE_PARTITION)
 	add("storage.flush_interval", cfg.Storage.FlushInterval.String(), dflt.Storage.FlushInterval.String(), fileCfg.Storage.FlushInterval.String(), LYNXDB_STORAGE_FLUSH_INTERVAL)
