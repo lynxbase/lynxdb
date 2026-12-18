@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/lynxbase/lynxdb/pkg/client"
 )
 
 func TestStatus_JSON_ContainsExpectedKeys(t *testing.T) {
@@ -89,7 +91,7 @@ func TestInspectionJSON(t *testing.T) {
 		keys []string
 	}{
 		{[]string{"status"}, []string{"uptime_seconds", "storage_bytes", "total_events", "index_count", "part_count", "oldest_event", "newest_event", "health", "indexes"}},
-		{[]string{"indexes"}, []string{"name", "events", "bytes", "parts", "first_event", "last_event"}},
+		{[]string{"indexes"}, []string{"name", "events", "bytes", "parts", "retention", "first_event", "last_event"}},
 		{[]string{"fields"}, []string{"name", "indexes"}},
 		{[]string{"fields", "status"}, []string{"name", "indexes"}},
 		{[]string{"fields", "status", "--values"}, []string{"value", "count"}},
@@ -122,6 +124,65 @@ func TestInspectionJSON(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+func TestIndexesDeleteCLI(t *testing.T) {
+	server := setupServerWithData(t)
+	args := []string{"--server", server, "--format", "json", "indexes", "delete", "main"}
+	if _, _, err := runCmdWithStdin(t, "yes\n", args...); err == nil || !strings.Contains(err.Error(), "--yes") {
+		t.Fatalf("delete without terminal: %v", err)
+	}
+	if _, _, err := runCmd(t, append(args, "--yes", "--timeout=-1s")...); err == nil || !strings.Contains(err.Error(), "--timeout") {
+		t.Fatalf("delete with negative timeout: %v", err)
+	}
+	stdout, _, err := runCmd(t, append(args, "--yes")...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var result client.DeleteIndexResult
+	if err := json.Unmarshal([]byte(stdout), &result); err != nil || result.Index != "main" || result.Events != 1000 {
+		t.Fatalf("delete: %q, %v", stdout, err)
+	}
+	if _, _, err := runCmd(t, append(args, "-y")...); !client.IsNotFound(err) {
+		t.Fatalf("delete again: %v, want NOT_FOUND", err)
+	}
+}
+
+func TestIndexesRetentionCLI(t *testing.T) {
+	server := newTestServer(t)
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPut, server+"/api/v1/indexes/audit", strings.NewReader(`{"retention":"365d"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create index: %s", resp.Status)
+	}
+	out, _, err := runCmd(t, "--server", server, "indexes", "--format", "json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var index client.IndexInfo
+	if err := json.Unmarshal([]byte(out), &index); err != nil || index.Name != "audit" || index.Retention != "365d" {
+		t.Errorf("indexes JSON: %q, %v", out, err)
+	}
+	out, _, err = runCmd(t, "--server", server, "indexes", "--format", "table")
+	if err != nil || !strings.Contains(out, "RETENTION") || !strings.Contains(out, "365d") {
+		t.Errorf("indexes table: %q, %v", out, err)
+	}
+	out, _, err = runCmd(t, "--server", server, "status", "--format", "json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var status statusJSON
+	if err := json.Unmarshal([]byte(out), &status); err != nil || len(status.Indexes) != 1 || status.Indexes[0].RetentionOverride != "365d" {
+		t.Errorf("status JSON: %q, %v", out, err)
 	}
 }
 

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -36,11 +37,54 @@ non-zero when the server cannot be reached or is not healthy.`,
 }
 
 func newIndexesCmd() *cobra.Command {
-	return &cobra.Command{
+	cmd := &cobra.Command{
 		Use:   "indexes",
-		Short: "List all indexes",
+		Short: "List indexes and their retention or delete an index",
+		Args:  cobra.NoArgs,
 		RunE:  runIndexes,
 	}
+	var yes bool
+	var timeout time.Duration
+	remove := &cobra.Command{
+		Use:     "delete <name>",
+		Short:   "Permanently remove an index, its events and its settings",
+		Example: "  lynxdb indexes delete old-staging --yes",
+		Args:    cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if timeout < 0 {
+				return usageError("--timeout cannot be negative")
+			}
+			if !yes {
+				if !isStdinTTY() {
+					return usageError("deleting an index without a terminal requires --yes")
+				}
+				if !confirmAction(fmt.Sprintf("Permanently delete index %q and all its events?", args[0])) {
+					fmt.Fprintln(os.Stderr, "  Aborted.")
+					return nil
+				}
+			}
+			result, err := newAPIClient(client.WithTimeout(timeout)).DeleteIndex(cmd.Context(), args[0])
+			if errors.Is(err, context.DeadlineExceeded) {
+				return &queryStopError{
+					cause:   err,
+					message: fmt.Sprintf("timed out waiting for deletion of index %q. The server may still finish deleting it.", args[0]),
+				}
+			}
+			if err != nil {
+				return err
+			}
+			cols := []output.Column{
+				{Key: "index", Header: "INDEX"},
+				{Key: "events", Header: "EVENTS"},
+				{Key: "bytes", Header: "BYTES"},
+			}
+			return renderTabular(os.Stdout, cols, [][]any{{result.Index, result.Events, result.Bytes}}, ui.Stdout)
+		},
+	}
+	remove.Flags().BoolVarP(&yes, "yes", "y", false, "Skip the confirmation prompt")
+	remove.Flags().DurationVar(&timeout, "timeout", 0, "Maximum time to wait for the server (0 = no timeout)")
+	cmd.AddCommand(remove)
+	return cmd
 }
 
 func runStatus(_ *cobra.Command, _ []string) error {
@@ -284,10 +328,8 @@ func colorizeHealthStatus(t *ui.Theme, status string) string {
 	}
 }
 
-func runIndexes(_ *cobra.Command, _ []string) error {
-	ctx := context.Background()
-
-	indexes, err := apiClient().Indexes(ctx)
+func runIndexes(cmd *cobra.Command, _ []string) error {
+	indexes, err := apiClient().Indexes(cmd.Context())
 	if err != nil {
 		return err
 	}
@@ -297,6 +339,7 @@ func runIndexes(_ *cobra.Command, _ []string) error {
 		{Key: "events", Header: "EVENTS"},
 		{Key: "bytes", Header: "BYTES"},
 		{Key: "parts", Header: "PARTS"},
+		{Key: "retention", Header: "RETENTION"},
 		{Key: "first_event", Header: "FIRST"},
 		{Key: "last_event", Header: "LAST"},
 	}
@@ -315,7 +358,7 @@ func runIndexes(_ *cobra.Command, _ []string) error {
 	t := ui.Stdout
 	rows := make([][]any, 0, len(indexes))
 	for _, idx := range indexes {
-		rows = append(rows, []any{idx.Name, idx.Events, idx.Bytes, idx.Parts, idx.FirstEvent, idx.LastEvent})
+		rows = append(rows, []any{idx.Name, idx.Events, idx.Bytes, idx.Parts, idx.Retention, idx.FirstEvent, idx.LastEvent})
 	}
 	if err := renderTabular(os.Stdout, header, rows, t); err != nil {
 		return err

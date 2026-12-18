@@ -109,7 +109,7 @@ lynxdb status
 
 ```bash
 lynxdb status --format json   # the fields of /api/v1/stats
-lynxdb indexes                # one row per index: events, bytes, parts, first and last event
+lynxdb indexes                # events, bytes, parts, retention and time range per index
 ```
 
 ## Prometheus Metrics

@@ -14,6 +14,7 @@ func indexEntry(ix columnar.IndexStats) map[string]interface{} {
 	entry := map[string]interface{}{
 		"name":            ix.Name,
 		"events":          ix.Rows,
+		"retention":       config.Duration(ix.Retention).String(),
 		"retention_size":  config.ByteSize(ix.Settings.SizeLimit()).String(),
 		"bytes":           ix.Bytes,
 		"filter_bytes":    ix.FilterBytes,
@@ -25,6 +26,9 @@ func indexEntry(ix columnar.IndexStats) map[string]interface{} {
 		"partition":       config.Duration(ix.Settings.Partition).String(),
 		"part_dictionary": ix.Settings.PartDictionary,
 		"word_index":      ix.Settings.WordIndex,
+	}
+	if ix.Settings.Retention != nil {
+		entry["retention_override"] = config.Duration(*ix.Settings.Retention).String()
 	}
 	if ix.Rows > 0 {
 		entry["first_event"] = ix.First.Format(time.RFC3339Nano)

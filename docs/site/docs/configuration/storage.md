@@ -10,7 +10,7 @@ The `storage` section sets defaults for new indexes and the flush interval for a
 | Key | Env var | Default | Description |
 |-----|---------|---------|-------------|
 | `data_dir` | `LYNXDB_DATA_DIR` | `$XDG_DATA_HOME/lynxdb` or `~/.local/share/lynxdb` | Root directory of the indexes. Empty keeps them in a temporary directory that is removed at shutdown. |
-| `retention` | `LYNXDB_RETENTION` | `7d` | How long events are kept. `0` disables age retention. |
+| `retention` | `LYNXDB_RETENTION` | `7d` | Default age limit. `0` disables age retention for indexes that inherit it. |
 | `storage.min_free_space` | `LYNXDB_STORAGE_MIN_FREE_SPACE` | `0` | Pause ingest below this much free space on the index volume, for example `2gb`. Zero disables the threshold. A full disk still pauses ingest. |
 | `storage.max_bytes` | `LYNXDB_STORAGE_MAX_BYTES` | `0` | Remove the oldest partitions above this combined size of all indexes. Zero disables the limit. |
 | `storage.partition` | `LYNXDB_STORAGE_PARTITION` | `24h` (shown as `1d`) | Default partition width for a new index. `0` means `24h`. |
@@ -78,7 +78,7 @@ curl -s -X PUT localhost:3100/api/v1/indexes/metrics \
 
 ## Indexes
 
-An index is a store under `data_dir/indexes/<index>/`. Its `settings.json` records `sort_key`, `time_fields`, `partition`, `part_dictionary`, `word_index` and any `retention_size`. Create the index with [`PUT /api/v1/indexes/{index}`](../api/ingest.md#put-indexesindex) to set those values explicitly. The first ingest to a new index creates it with the server defaults. Use `GET /api/v1/indexes/{index}` to see the resolved settings. To use a different configuration for existing data, create another index with the desired settings and ingest the data into it.
+An index is a store under `data_dir/indexes/<index>/`. Its `settings.json` records `sort_key`, `time_fields`, `partition`, `part_dictionary`, `word_index` and any `retention` or `retention_size` override. Create the index with [`PUT /api/v1/indexes/{index}`](../api/ingest.md#put-indexesindex) to set those values explicitly. The first ingest to a new index creates it with the server defaults. Use `GET /api/v1/indexes/{index}` to see the resolved settings. You can [change retention](../operations/retention.md#set-retention-for-one-index) without restarting. Changing other settings requires a new index.
 
 An index name holds ASCII letters, digits, dots, hyphens and underscores. It must have no leading dot and fit within 255 bytes. Native ingest returns `400 VALIDATION_ERROR` for an invalid name.
 

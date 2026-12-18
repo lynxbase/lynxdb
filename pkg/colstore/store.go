@@ -333,7 +333,39 @@ func (s *Store) ReleasePages() { s.dir.ReleasePages() }
 // on the store returns ErrClosed. Merges under way give up their output and
 // leave their runs as they were. Closing again returns what the first Close
 // returned.
-func (s *Store) Close() error {
+func (s *Store) Close() error { return s.close(false) }
+
+// Delete fences writers and manifest changes while detach removes this
+// store from its catalog. A failed detach leaves the store usable. On
+// success it drains all users of the old path without flushing doomed rows.
+// The caller owns the store and must exclude concurrent Close calls.
+func (s *Store) Delete(detach func() error) (events uint64, bytes int64, err error) {
+	s.dropping.Lock()
+	s.appending.Lock()
+	s.dir.mu.Lock()
+	if s.closed.Load() {
+		err = ErrClosed
+	} else if err = detach(); err == nil {
+		s.closed.Store(true)
+		s.dir.failed.Store(&ErrClosed)
+		snap, buffered := s.StatsSnapshot()
+		events = buffered.Rows
+		for _, h := range snap.Parts() {
+			events += h.Rows
+			bytes += int64(h.Size())
+		}
+		snap.Release()
+	}
+	s.dir.mu.Unlock()
+	s.appending.Unlock()
+	s.dropping.Unlock()
+	if err != nil {
+		return 0, 0, err
+	}
+	return events, bytes, s.close(true)
+}
+
+func (s *Store) close(discard bool) error {
 	s.closing.Do(func() {
 		s.closed.Store(true)
 		s.blocks.close()
@@ -343,6 +375,18 @@ func (s *Store) Close() error {
 		s.loads.Wait()
 		close(s.done)
 		<-s.flushing
+		if discard {
+			// A manual Sync runs outside the flusher. No new Sync can
+			// start after closed is set.
+			s.syncMu.Lock()
+			for s.syncing {
+				s.synced.Wait()
+			}
+			s.syncMu.Unlock()
+			<-s.stopped
+			s.closeErr = s.dir.Close()
+			return
+		}
 		syncErr := s.flush(0)
 		if syncErr != nil {
 			var dropped int

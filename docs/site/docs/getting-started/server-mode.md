@@ -152,7 +152,7 @@ See the [Query API](../api/query.md) for jobs and errors.
 
 ```bash
 lynxdb status        # uptime, health, storage, events, parts, indexes; non-zero exit when unhealthy
-lynxdb indexes       # indexes with their events, bytes, parts and time span
+lynxdb indexes       # events, bytes, parts, retention and time span per index
 lynxdb fields        # field catalog: each field and the indexes that hold it
 ```
 

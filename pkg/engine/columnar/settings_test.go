@@ -505,3 +505,121 @@ func TestWordIndexIsASettingOfAnIndex(t *testing.T) {
 		}
 	}
 }
+
+func TestRetentionOverrideSurvivesRestartAndReset(t *testing.T) {
+	cfg := testConfig(t.TempDir())
+	cfg.Retention = 24 * time.Hour
+	db, err := Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { db.Close() }()
+	reopen := func() {
+		t.Helper()
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+		next, err := Open(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		db = next
+	}
+	span, size := 3*time.Hour, int64(1024)
+	original, _, err := db.Create("web", Settings{Retention: &span, RetentionSize: &size})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reopen()
+	check := func(want time.Duration, inherited bool) {
+		t.Helper()
+		st, ok := db.Index("web")
+		if !ok || st.Retention != want || (st.Settings.Retention == nil) != inherited {
+			t.Fatalf("want retention %s, inherited %v, got %+v", want, inherited, st)
+		}
+		st.Settings.Retention = original.Retention
+		if !reflect.DeepEqual(st.Settings, original) {
+			t.Fatalf("other settings changed: %+v", st.Settings)
+		}
+	}
+	check(span, false)
+	zero := time.Duration(0)
+	if _, _, err := db.Create("web", Settings{Retention: &zero}); !errors.Is(err, ErrSettingsConflict) {
+		t.Fatalf("conflicting create: %v", err)
+	}
+	if ok, err := db.SetRetention("web", &zero); !ok || err != nil {
+		t.Fatalf("disable: %v %v", ok, err)
+	}
+	zero = time.Hour
+	check(0, false)
+	reopen()
+	check(0, false)
+	if ok, err := db.SetRetention("web", nil); !ok || err != nil {
+		t.Fatalf("reset: %v %v", ok, err)
+	}
+	check(cfg.Retention, true)
+	cfg.Retention *= 2
+	reopen()
+	check(cfg.Retention, true)
+}
+
+func TestRetentionUpdateFailureKeepsOldPolicy(t *testing.T) {
+	cfg := testConfig(t.TempDir())
+	db, err := Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	span := time.Hour
+	if _, _, err := db.Create("web", Settings{Retention: &span}); err != nil {
+		t.Fatal(err)
+	}
+	invalid := -time.Hour
+	if _, err := db.SetRetention("web", &invalid); !errors.Is(err, ErrSettings) {
+		t.Fatalf("negative retention: %v", err)
+	}
+	dir := filepath.Join(cfg.Dir, "web")
+	tmp := filepath.Join(dir, settingsName+".tmp")
+	if err := os.Mkdir(tmp, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tmp, "keep"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.SetRetention("web", nil); err == nil {
+		t.Fatal("expected a failed settings write")
+	}
+	st, ok := db.Index("web")
+	settings, err := readSettings(dir)
+	if !ok || st.Retention != span || err != nil || settings.EffectiveRetention(0) != span {
+		t.Fatalf("policy changed after write failure: %+v %+v %v", st, settings, err)
+	}
+}
+
+func TestReturnedSettingsCannotMutateRetention(t *testing.T) {
+	db, err := Open(testConfig(t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for range 2 {
+		s, _, err := db.Create("web", Settings{Retention: new(time.Hour)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		*s.Retention = 0
+		st, _ := db.Index("web")
+		if st.Retention != time.Hour {
+			t.Fatal("changing the Create result changed retention")
+		}
+		*st.Settings.Retention = 0
+		st.Settings.SortKey[0] = "other"
+	}
+	if _, err := db.SetRetention("web", nil); err != nil {
+		t.Fatal(err)
+	}
+	s, err := readSettings(filepath.Join(db.Dir(), "web"))
+	if err != nil || s.SortKey[0] != "host" {
+		t.Fatalf("persisted settings: %+v %v", s, err)
+	}
+}

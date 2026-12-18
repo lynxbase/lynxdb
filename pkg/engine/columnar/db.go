@@ -20,6 +20,8 @@ import (
 
 // Config sets up a database.
 type Config struct {
+	// Retention sets the age limit of indexes without an override.
+	Retention time.Duration
 	// Dir holds one directory per index; an empty Dir keeps the database in
 	// a temporary directory that Close removes.
 	Dir string
@@ -46,6 +48,7 @@ type DB struct {
 	temporary    bool
 	createFailed atomic.Pointer[error]
 
+	retentionMu sync.RWMutex // retention passes exclude deletions and policy changes
 	mu          sync.RWMutex
 	stores      map[string]*colstore.Store
 	settings    map[string]Settings
@@ -83,8 +86,9 @@ func Open(cfg Config) (*DB, error) {
 			continue
 		}
 		if hidden, ok := strings.CutPrefix(name, "."); ok {
-			// An index whose creation did not finish.
-			if index, ok := strings.CutSuffix(hidden, newSuffix); ok && validIndex(index) {
+			// Incomplete creations and committed deletions never reopen.
+			index, creating := strings.CutSuffix(hidden, newSuffix)
+			if (creating && validIndex(index)) || deletedDir(name) {
 				if err := os.RemoveAll(filepath.Join(db.cfg.Dir, name)); err != nil {
 					return nil, errors.Join(err, db.Close())
 				}
@@ -215,20 +219,31 @@ func (db *DB) lockCreate(ctx context.Context, index string) error {
 // forWrite returns an existing store or reserves the name for its first
 // write. In the latter case the caller must call finishCreate, even when
 // the write keeps no rows. Other indexes remain available during a load.
-func (db *DB) forWrite(ctx context.Context, index string) (*colstore.Store, error) {
-	if s, err := db.store(index); s != nil || err != nil {
-		return s, err
+func (db *DB) forWrite(ctx context.Context, index string) (*colstore.Store, time.Duration, error) {
+	// Resolve the policy and the store together. A replacement under the
+	// same name may have a different retention.
+	db.mu.RLock()
+	s := db.stores[index]
+	if db.closed {
+		db.mu.RUnlock()
+		return nil, 0, ErrClosed
 	}
+	if s != nil {
+		retention := db.settings[index].EffectiveRetention(db.cfg.Retention)
+		db.mu.RUnlock()
+		return s, retention, nil
+	}
+	db.mu.RUnlock()
 	if err := db.lockCreate(ctx, index); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer db.mu.Unlock()
-	s := db.stores[index]
+	s = db.stores[index]
 	if s == nil {
 		db.creating[index] = make(chan struct{})
 	}
 
-	return s, nil
+	return s, db.settings[index].EffectiveRetention(db.cfg.Retention), nil
 }
 
 func (db *DB) finishCreate(index string, s *colstore.Store, settings Settings) {
@@ -256,7 +271,7 @@ func (db *DB) Create(index string, want Settings) (Settings, bool, error) {
 	}
 	defer db.mu.Unlock()
 	if db.stores[index] != nil {
-		has := db.settings[index]
+		has := db.settings[index].clone()
 		if c := want.conflict(has); c != "" {
 			return has, false, fmt.Errorf("%w: index %s has %s", ErrSettingsConflict, index, c)
 		}
@@ -269,7 +284,7 @@ func (db *DB) Create(index string, want Settings) (Settings, bool, error) {
 	}
 	db.stores[index], db.settings[index] = s, settings
 
-	return settings, true, nil
+	return settings.clone(), true, nil
 }
 
 // store returns the store of an index, or nil if it does not exist.
@@ -288,11 +303,14 @@ func (db *DB) store(index string) (*colstore.Store, error) {
 // of the call. The events are durable after Sync or the flush interval of
 // the store.
 func (db *DB) AppendRows(index string, lines []byte, in colstore.Intake) (colstore.Appended, error) {
-	s, err := db.forWrite(context.Background(), index)
+	s, retention, err := db.forWrite(context.Background(), index)
 	if err != nil {
 		return colstore.Appended{Unprocessed: colstore.UnprocessedLines(lines)}, err
 	}
 	at := time.Now().UnixNano()
+	if in.Since == 0 && retention > 0 {
+		in.Since = at - int64(retention)
+	}
 	if s != nil {
 		done, err := s.AppendRows(lines, at, in)
 		s.RecordIngest(done.IngestTotals(len(lines)))
@@ -337,9 +355,12 @@ func (db *DB) Load(ctx context.Context, index string, since int64, cores int, fi
 // LoadWithStats records the input reported by fill on the store that commits
 // the load. A concurrent drop can release its name for another store.
 func (db *DB) LoadWithStats(ctx context.Context, index string, since int64, cores int, fill func(*colstore.Loader) (colstore.IngestTotals, error)) error {
-	s, err := db.forWrite(ctx, index)
+	s, retention, err := db.forWrite(ctx, index)
 	if err != nil {
 		return err
+	}
+	if since == 0 && retention > 0 {
+		since = time.Now().Add(-retention).UnixNano()
 	}
 	var totals colstore.IngestTotals
 	load := func(l *colstore.Loader) error {
@@ -436,8 +457,10 @@ func (db *DB) all() []*colstore.Store {
 // Snapshot returns the events that an index holds now, for the caller to
 // release.
 func (db *DB) Snapshot(name string) (*colstore.Snapshot, bool) {
-	s, err := db.store(name)
-	if err != nil || s == nil {
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+	s := db.stores[name]
+	if db.closed || s == nil {
 		return nil, false
 	}
 
@@ -493,6 +516,21 @@ func (t queryTables) release() {
 	}
 }
 
+// Keep the catalog entry live until the snapshot owns its parts. After
+// that deletion can unlink them while the query continues reading.
+func (db *DB) pinSource(ctx context.Context, name string) (*colstore.Snapshot, error) {
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+	if db.closed {
+		return nil, ErrClosed
+	}
+	s := db.stores[name]
+	if s == nil {
+		return nil, db.unavailable[name]
+	}
+	return s.ReadSnapshot(ctx)
+}
+
 func (db *DB) querySources(ctx context.Context, plan *ir.Plan, defaultSource string) (queryTables, error) {
 	tables := queryTables{parts: make(map[string]*colstore.Snapshot), names: sync.OnceValue(func() []string {
 		// A wildcard must not silently return incomplete results.
@@ -512,16 +550,7 @@ func (db *DB) querySources(ctx context.Context, plan *ir.Plan, defaultSource str
 			if _, seen := tables.parts[name]; seen {
 				continue
 			}
-			s, err := db.store(name)
-			if err != nil {
-				pinErr = err
-				return
-			}
-			if s == nil {
-				tables.parts[name] = nil
-				continue
-			}
-			tables.parts[name], pinErr = s.ReadSnapshot(ctx)
+			tables.parts[name], pinErr = db.pinSource(ctx, name)
 			if pinErr != nil {
 				return
 			}
@@ -546,9 +575,11 @@ func (db *DB) querySources(ctx context.Context, plan *ir.Plan, defaultSource str
 
 // IndexStats describes what an index holds.
 type IndexStats struct {
-	Name  string
-	Rows  uint64
-	Bytes int64
+	// Retention is the effective age limit, zero if disabled.
+	Retention time.Duration
+	Name      string
+	Rows      uint64
+	Bytes     int64
 	// BufferedBytes counts input bytes waiting for a committed flush.
 	BufferedBytes int64
 	Removed       colstore.RemovalTotals
@@ -619,14 +650,16 @@ func (db *DB) stats(names []string) []IndexStats {
 // Index describes an index; it reports false when there is no such index.
 func (db *DB) Index(name string) (IndexStats, bool) {
 	db.mu.RLock()
-	s, settings, closed := db.stores[name], db.settings[name], db.closed
-	db.mu.RUnlock()
-	if closed || s == nil {
+	s, settings := db.stores[name], db.settings[name]
+	if db.closed || s == nil {
+		db.mu.RUnlock()
 		return IndexStats{}, false
 	}
 	snap, buffered := s.StatsSnapshot()
+	db.mu.RUnlock()
 	defer snap.Release()
-	st := IndexStats{Name: name, Rows: buffered.Rows, BufferedBytes: buffered.Bytes, Settings: settings}
+	st := IndexStats{Name: name, Rows: buffered.Rows, BufferedBytes: buffered.Bytes, Settings: settings.clone(),
+		Retention: settings.EffectiveRetention(db.cfg.Retention)}
 	st.Merges, st.RunsToMerge = s.MergeState()
 	st.Writes = s.Writes()
 	st.Removed = s.Removed()
@@ -781,19 +814,8 @@ func (db *DB) DropBefore(t time.Time) (uint64, error) {
 
 // Drop removes an index and its events; it reports whether there was one.
 func (db *DB) Drop(index string) (bool, error) {
-	db.mu.Lock()
-	defer db.mu.Unlock()
-	if db.closed {
-		return false, ErrClosed
-	}
-	s := db.stores[index]
-	if s == nil {
-		return false, nil
-	}
-	delete(db.stores, index)
-	delete(db.settings, index)
-
-	return true, errors.Join(s.Close(), os.RemoveAll(filepath.Join(db.cfg.Dir, index)))
+	_, found, err := db.DeleteIndex(index)
+	return found, err
 }
 
 // Close makes the appended events durable and closes every index.

@@ -318,6 +318,8 @@ func PrepareServer(cfg Config) (*Server, error) {
 	mux.HandleFunc("GET /api/v1/indexes", s.handleListIndexes)
 	mux.HandleFunc("GET /api/v1/indexes/{index}", s.handleGetIndex)
 	mux.HandleFunc("PUT /api/v1/indexes/{index}", s.handleCreateIndex)
+	mux.HandleFunc("PATCH /api/v1/indexes/{index}", s.handlePatchIndex)
+	mux.HandleFunc("DELETE /api/v1/indexes/{index}", s.handleDeleteIndex)
 	mux.HandleFunc("GET /api/v1/indexes/{index}/columns", s.handleIndexColumns)
 	mux.HandleFunc("POST /api/v1/indexes/{index}/compact", s.handleCompactIndex)
 	mux.HandleFunc("GET /api/v1/indexes/{index}/partitions", s.handleListPartitions)
