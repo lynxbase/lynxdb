@@ -255,7 +255,18 @@ func withOrigin(line []byte, source, sourcetype string) []byte {
 
 // readCSV emits each row of CSV input as a JSON object keyed by the header row.
 func (in fileInput) readCSV(r *recordReader, emit func([]byte) error) error {
-	reader := csv.NewReader(r)
+	// A BOM before the opening quote would make csv.Reader treat it as data.
+	br := bufio.NewReader(r)
+	const bom = "\xef\xbb\xbf"
+	head, err := br.Peek(len(bom))
+	if err != nil && !errors.Is(err, io.EOF) {
+		return fmt.Errorf("read CSV header: %w", err)
+	}
+	if string(head) == bom {
+		_, _ = br.Discard(len(bom))
+	}
+	start := r.offset - int64(br.Buffered())
+	reader := csv.NewReader(br)
 	reader.LazyQuotes = true
 	reader.FieldsPerRecord = -1
 	reader.Comma, _ = csvDelimiter(in.delimiter)
@@ -267,11 +278,8 @@ func (in fileInput) readCSV(r *recordReader, emit func([]byte) error) error {
 	if err != nil {
 		return fmt.Errorf("read CSV header: %w", err)
 	}
-	if r.skip(0, reader.InputOffset()) {
+	if r.skip(0, start+reader.InputOffset()) {
 		return fmt.Errorf("CSV header exceeds 1 MiB")
-	}
-	if len(header) > 0 {
-		header[0] = strings.TrimPrefix(header[0], "\xef\xbb\xbf")
 	}
 
 	for {
@@ -282,7 +290,7 @@ func (in fileInput) readCSV(r *recordReader, emit func([]byte) error) error {
 		if err != nil {
 			return fmt.Errorf("read CSV: %w", err)
 		}
-		if r.skip(0, reader.InputOffset()) {
+		if r.skip(0, start+reader.InputOffset()) {
 			continue
 		}
 		line, err := json.Marshal(csvObject(header, record, in.source, in.sourcetype))
