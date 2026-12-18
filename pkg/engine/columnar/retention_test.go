@@ -156,3 +156,42 @@ func TestRetentionUsesIndexPolicyAtPartitionEnd(t *testing.T) {
 		}
 	}
 }
+
+func TestIndexAgeOverrideAndSizeLimitUseIndependentCutoffs(t *testing.T) {
+	cfg := testConfig(t.TempDir())
+	cfg.Retention = time.Hour
+	db, err := Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	start := time.Now().UTC().Truncate(time.Hour)
+	line := fmt.Appendf(nil, `{"ts":%q,"host":"app"}`, start.Format(time.RFC3339))
+	for name, settings := range map[string]Settings{
+		"inherited": {},
+		"archive":   {Retention: new(24 * time.Hour)},
+		"unlimited": {Retention: new(time.Duration(0))},
+		"limited":   {Retention: new(time.Duration(0)), RetentionSize: new(int64(1))},
+	} {
+		if _, _, err := db.Create(name, settings); err != nil {
+			t.Fatal(err)
+		}
+		if done, err := db.AppendRows(name, line, colstore.Intake{}); err != nil || done.Rows != 1 {
+			t.Fatalf("%s: %+v %v", name, done, err)
+		}
+	}
+	if err := db.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	removed, err := db.ApplyRetentionAt(start.Add(2*time.Hour), 0)
+	if err != nil || len(removed) != 2 {
+		t.Fatalf("removed: %+v %v", removed, err)
+	}
+	want := map[string]string{"inherited": "age", "limited": "retention_size"}
+	for _, p := range removed {
+		if p.Reason != want[p.Index] {
+			t.Fatalf("unexpected removal: %+v", p)
+		}
+		delete(want, p.Index)
+	}
+}
