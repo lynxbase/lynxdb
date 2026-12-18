@@ -18,7 +18,7 @@ curl -s localhost:3100/health
 ```
 
 ```json
-{"data": {"status": "degraded", "reasons": ["free disk space below the minimum"], "version": "dev"}}
+{"data": {"status": "degraded", "reasons": ["insufficient disk space for ingest"], "version": "dev"}}
 ```
 
 The server answers `200 OK` while it can serve requests, including when storage is unhealthy. Use the HTTP code for liveness. Check `data.status` for storage problems or run [`lynxdb health`](../cli/status.md#health).
@@ -43,7 +43,7 @@ The server answers `503 Service Unavailable` with the reasons while it opens ind
 {"data":{"ready":false,"reasons":["opening indexes"]}}
 ```
 
-During startup and shutdown, `/health` answers `200` with `degraded`. Other requests receive `503`. A low-space warning changes readiness without blocking direct requests. A server with an index set aside, a failed retention pass or a merge backlog stays ready if it can still write.
+During startup and shutdown, `/health` answers `200` with `degraded`. Other requests receive `503`. Low disk space pauses ingest and leaves queries available. A server with an index set aside, a failed retention pass or a merge backlog stays ready if it can still write.
 
 ## GET /metrics
 
@@ -55,6 +55,8 @@ Prometheus text metrics, outside `/api/v1` and without authentication. Besides t
 | `lynxdb_query_duration_seconds` | `result_type` | Histogram of query durations |
 | `lynxdb_query_errors_total` | `type` | Failed queries by error code |
 | `lynxdb_ingest_events_total` | | Events ingested |
+| `lynxdb_retention_size_events_total` | | Events removed by index and server size limits |
+| `lynxdb_retention_size_bytes_total` | | Committed part bytes removed by index and server size limits |
 | `lynxdb_ingest_events_expired_total` | | Events refused for being older than the retention |
 | `lynxdb_ingest_batches_total` | | Ingest batches |
 | `lynxdb_ingest_bytes_total` | | Bytes of NDJSON ingested |

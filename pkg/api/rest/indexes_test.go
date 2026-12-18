@@ -428,3 +428,30 @@ func TestAPartDictionaryAfterASmallFirstFlush(t *testing.T) {
 		t.Fatalf("no block was counted by code: %v", stats)
 	}
 }
+
+func TestIndexRetentionSize(t *testing.T) {
+	t.Parallel()
+	cfg := Config{DataDir: t.TempDir()}
+	srv, stop := startTestServerWithConfig(t, cfg)
+	base := "http://" + srv.Addr() + "/api/v1/indexes/"
+	for _, body := range []string{`{"retention_size":-1}`, `{"retention_size":"bad"}`, `{"retention_size":"-1gb"}`} {
+		if code, reply := call(t, http.MethodPut, base+"web", body); code != 400 {
+			t.Fatalf("%s: %d %v", body, code, reply)
+		}
+	}
+	if code, reply := call(t, http.MethodPut, base+"web", `{"retention_size":"1gb"}`); code != 201 {
+		t.Fatalf("create: %d %v", code, reply)
+	}
+	stop()
+	srv, stop = startTestServerWithConfig(t, cfg)
+	defer stop()
+	base = "http://" + srv.Addr() + "/api/v1/indexes/"
+	for _, body := range []string{`{}`, `{"retention_size":1073741824}`} {
+		if code, reply := call(t, http.MethodPut, base+"web", body); code != 200 || reply["data"].(map[string]any)["retention_size"] != "1gb" {
+			t.Fatalf("reopened index: %d %v", code, reply)
+		}
+	}
+	if code, reply := call(t, http.MethodPut, base+"web", `{"retention_size":0}`); code != 409 {
+		t.Fatalf("conflict: %d %v", code, reply)
+	}
+}

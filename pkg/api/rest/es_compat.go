@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -344,7 +345,8 @@ func (s *Server) handleESBulk(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		s.promMetrics.RecordIngestError()
-		if appended == 0 && respondIngestError(w, err) {
+		if appended == 0 || errors.Is(err, database.ErrLowSpace) {
+			respondIngestError(w, err)
 			for _, p := range d.items {
 				s.recordESBulkItem(p.action, "rejected")
 			}

@@ -122,8 +122,8 @@ Use the PromQL expression `lynxdb_health_reason == 1` to alert on each active pr
 
 | `reason` | When it is active |
 |---|---|
-| `low_disk_space` | Free bytes on the index volume fall below [`storage.min_free_space`](../configuration/storage.md). |
-| `disk_space_unknown` | The free space check is configured and the volume cannot be checked. |
+| `low_disk_space` | Ingest is paused because free space fell below [`storage.min_free_space`](../configuration/storage.md#free-disk-space) or a write exhausted the volume or quota. |
+| `disk_space_unknown` | The server cannot check available space on the volume. |
 | `index_unavailable` | Startup set an index aside. Check the server log for the index name, restore the files and restart. |
 | `write_failed` | A flush awaits a successful retry, a storage error prevented index creation, or the manifest cannot accept changes. A successful index creation clears the creation error. A failed manifest that cannot roll back requires a restart after repair. |
 | `retention_failed` | The last retention pass failed on at least one index. The server retries every minute. |
@@ -134,6 +134,8 @@ Use the PromQL expression `lynxdb_health_reason == 1` to alert on each active pr
 | Metric | Labels | Description |
 |--------|--------|-------------|
 | `lynxdb_ingest_events_total` | | Events ingested |
+| `lynxdb_retention_size_events_total` | | Events removed by index and server size limits |
+| `lynxdb_retention_size_bytes_total` | | Committed part bytes removed by index and server size limits |
 | `lynxdb_ingest_events_expired_total` | | Events refused for being older than the retention |
 | `lynxdb_ingest_batches_total` | | Batches ingested |
 | `lynxdb_ingest_bytes_total` | | NDJSON bytes taken by `/api/v1/ingest`, `/api/v1/ingest/raw` and the bulk routes |

@@ -16,6 +16,8 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/lynxbase/lynxdb/pkg/auth"
 	"github.com/lynxbase/lynxdb/pkg/config"
@@ -110,6 +112,7 @@ func PrepareServer(cfg Config) (*Server, error) {
 		runtimeCfg.Listen = cfg.Addr
 		runtimeCfg.DataDir = cfg.DataDir
 		runtimeCfg.Retention = config.Duration(cfg.Retention)
+		runtimeCfg.Storage.MaxBytes = cfg.Storage.MaxBytes
 		runtimeCfg.Storage.MinFreeSpace = cfg.Storage.MinFreeSpace
 		if cfg.Storage.Partition > 0 {
 			runtimeCfg.Storage = cfg.Storage
@@ -138,6 +141,7 @@ func PrepareServer(cfg Config) (*Server, error) {
 			Dir:            indexDir(cfg.DataDir),
 			DataDir:        cfg.DataDir,
 			Retention:      cfg.Retention,
+			MaxBytes:       cfg.Storage.MaxBytes.Int64(),
 			MinFreeSpace:   cfg.Storage.MinFreeSpace.Int64(),
 			Partition:      cfg.Storage.Partition.Duration(),
 			FlushInterval:  cfg.Storage.FlushInterval.Duration(),
@@ -224,7 +228,13 @@ func PrepareServer(cfg Config) (*Server, error) {
 		}
 		otlpReceiver, err := otlpgrpc.New(
 			otlpCfg,
-			s.submitPipelineEvents,
+			func(ctx context.Context, events []*event.Event) error {
+				err := s.submitPipelineEvents(ctx, events)
+				if errors.Is(err, database.ErrLowSpace) {
+					return status.Error(codes.Unavailable, database.ErrLowSpace.Error())
+				}
+				return err
+			},
 			cfg.Logger,
 			promMetrics,
 		)
@@ -429,6 +439,7 @@ func (s *Server) openDatabase() error {
 	}
 	s.db = db
 	s.promMetrics.CountExpired(db.Expired)
+	s.promMetrics.CountRemovedBySize(db.RemovedBySize)
 	s.promMetrics.registry.MustRegister(healthCollector{db: db, desc: prometheus.NewDesc(
 		"lynxdb_health_reason", "Whether a server health problem is active.", []string{"reason"}, nil,
 	)})
@@ -603,6 +614,9 @@ func (d dbSink) Write(events []*event.Event) error {
 func (s *Server) submitEvents(_ context.Context, events []*event.Event) error {
 	if err := s.db.AppendEvents(events); err != nil {
 		s.promMetrics.RecordIngestError()
+		if errors.Is(err, database.ErrLowSpace) {
+			return database.ErrLowSpace
+		}
 		return err
 	}
 	s.promMetrics.RecordIngest(len(events), 0)

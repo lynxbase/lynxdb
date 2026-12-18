@@ -156,6 +156,9 @@ func (s *logsService) Export(ctx context.Context, req *logscollector.ExportLogsS
 	if len(events) > 0 {
 		if err := s.receiver.submit(ctx, events); err != nil {
 			s.receiver.recordRequest("logs", "protobuf", "error", 0)
+			if _, ok := status.FromError(err); ok {
+				return nil, err
+			}
 			return nil, status.Error(codes.Internal, err.Error())
 		}
 	}

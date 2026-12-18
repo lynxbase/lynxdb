@@ -7,7 +7,7 @@ import (
 )
 
 const (
-	lowSpaceReason    = "free disk space below the minimum"
+	lowSpaceReason    = "insufficient disk space for ingest"
 	writeFailedReason = "storage write failed"
 )
 

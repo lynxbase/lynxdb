@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -115,7 +116,7 @@ func TestHealthReportsStorageFailures(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 	srv, cleanup := startTestServerWithConfig(t, Config{DataDir: dir, Storage: config.StorageConfig{
-		MinFreeSpace: math.MaxInt64, FlushInterval: config.Duration(time.Hour),
+		FlushInterval: config.Duration(time.Hour),
 	}})
 	defer cleanup()
 	base := "http://" + srv.Addr()
@@ -127,19 +128,18 @@ func TestHealthReportsStorageFailures(t *testing.T) {
 		for _, m := range metrics["lynxdb_health_reason"].GetMetric() {
 			got[m.Label[0].GetValue()] = m.GetGauge().GetValue()
 		}
-		if v, ok := got["write_failed"]; !ok || v != failed || got["low_disk_space"] != 1 {
+		if v, ok := got["write_failed"]; !ok || v != failed || got["low_disk_space"] != 0 {
 			t.Fatalf("health metrics: %v", got)
 		}
 		for path, key := range map[string]string{"/health": "status", "/api/v1/status": "health"} {
 			data := getData(t, base+path)
-			if data[key] != status || !reflect.DeepEqual(data["reasons"], reasons) {
+			if data[key] != status || !reflect.DeepEqual(data["reasons"], append([]any{}, reasons...)) {
 				t.Fatalf("%s: %v", path, data)
 			}
 		}
 	}
-	const low = "free disk space below the minimum"
-	check("degraded", 0, low)
-	checkReady(t, base, low)
+	check("healthy", 0)
+	checkReady(t, base)
 	if ix, ok := srv.db.Index("web"); !ok || ix.Parts != 0 {
 		t.Fatal("health checks flushed buffered rows")
 	}
@@ -150,16 +150,16 @@ func TestHealthReportsStorageFailures(t *testing.T) {
 	if err := srv.db.Sync(); err == nil {
 		t.Fatal("write to missing directory succeeded")
 	}
-	check("unhealthy", 1, low, "storage write failed")
-	checkReady(t, base, low, "storage write failed")
+	check("unhealthy", 1, "storage write failed")
+	checkReady(t, base, "storage write failed")
 	if err := os.Rename(index+".offline", index); err != nil {
 		t.Fatal(err)
 	}
 	if err := srv.db.Sync(); err != nil {
 		t.Fatal(err)
 	}
-	check("degraded", 0, low)
-	checkReady(t, base, low)
+	check("healthy", 0)
+	checkReady(t, base)
 }
 
 func TestHealthReasons(t *testing.T) {
@@ -170,5 +170,69 @@ func TestHealthReasons(t *testing.T) {
 	status, reasons = healthStatus(database.Health{IndexUnavailable: true, RetentionFailed: true, MergesBehind: true})
 	if status != "degraded" || len(reasons) != 3 {
 		t.Fatalf("degraded: %s %v", status, reasons)
+	}
+}
+
+func TestLowSpaceRefusesIngest(t *testing.T) {
+	t.Parallel()
+	srv, cleanup := startTestServerWithConfig(t, Config{Storage: config.StorageConfig{MinFreeSpace: math.MaxInt64}})
+	defer cleanup()
+	base := "http://" + srv.Addr()
+	for _, path := range []string{"/api/v1/ingest", "/api/v1/ingest/raw"} {
+		resp, err := http.Post(base+path, "application/x-ndjson", strings.NewReader("{\"n\":1}\n"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var result struct{ Error errorBody }
+		err = json.NewDecoder(resp.Body).Decode(&result)
+		resp.Body.Close()
+		if err != nil || resp.StatusCode != 503 || resp.Header.Get("Retry-After") == "" || result.Error.Code != ErrCodeLowSpace {
+			t.Fatalf("%s: %v %+v %v", path, resp.Status, result, err)
+		}
+	}
+	if len(srv.db.Names()) != 0 {
+		t.Fatal("refusal created an index")
+	}
+	checkReady(t, base, lowSpaceReason)
+	if data := getData(t, base+"/api/v1/status"); data["health"] != "degraded" || !reflect.DeepEqual(data["reasons"], []any{lowSpaceReason}) {
+		t.Fatalf("status: %v", data)
+	}
+	for _, m := range gatherMetrics(t, srv.promMetrics)["lynxdb_health_reason"].GetMetric() {
+		if m.Label[0].GetValue() == "low_disk_space" && m.GetGauge().GetValue() == 1 {
+			return
+		}
+	}
+	t.Fatal("missing low_disk_space metric")
+}
+
+func TestRetentionMetricsAfterRestart(t *testing.T) {
+	t.Parallel()
+	cfg := Config{DataDir: t.TempDir()}
+	srv, stop := startTestServerWithConfig(t, cfg)
+	ingestNDJSON(t, srv.Addr(), "web", "{\"n\":1}\n{\"n\":2}\n")
+	if err := srv.db.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	st, _ := srv.db.Index("web")
+	stop()
+
+	cfg.Storage.MaxBytes = 1
+	srv, stop = startTestServerWithConfig(t, cfg)
+	defer stop()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		m := gatherMetrics(t, srv.promMetrics)
+		events := m["lynxdb_retention_size_events_total"].GetMetric()[0].GetCounter().GetValue()
+		bytes := m["lynxdb_retention_size_bytes_total"].GetMetric()[0].GetCounter().GetValue()
+		if events == 2 && bytes == float64(st.Bytes) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("removed %v events and %v bytes, want 2 and %d", events, bytes, st.Bytes)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := getData(t, "http://"+srv.Addr()+"/api/v1/indexes/web"); got["bytes"] != float64(0) || got["events"] != float64(0) {
+		t.Fatalf("after retention: %v", got)
 	}
 }

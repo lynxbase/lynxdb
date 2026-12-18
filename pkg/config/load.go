@@ -143,6 +143,17 @@ var envBindings = []envBinding{
 		func(c *Config) string { return c.LogLevel }},
 
 	// Storage
+	{LYNXDB_STORAGE_MAX_BYTES, "storage.max_bytes",
+		func(c *Config, v string) error {
+			b, err := ParseByteSize(v)
+			if err != nil {
+				return err
+			}
+			c.Storage.MaxBytes = b
+
+			return nil
+		},
+		func(c *Config) string { return c.Storage.MaxBytes.String() }},
 	{LYNXDB_STORAGE_MIN_FREE_SPACE, "storage.min_free_space",
 		func(c *Config, v string) error {
 			b, err := ParseByteSize(v)

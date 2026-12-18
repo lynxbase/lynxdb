@@ -160,6 +160,24 @@ func (pm *PrometheusMetrics) CountExpired(total func() int64) {
 	}, func() float64 { return float64(total()) }))
 }
 
+// CountRemovedBySize exposes committed deletions under either size limit.
+func (pm *PrometheusMetrics) CountRemovedBySize(total func() (uint64, int64)) {
+	pm.registry.MustRegister(prometheus.NewCounterFunc(prometheus.CounterOpts{
+		Name: "lynxdb_retention_size_events_total",
+		Help: "Events removed by index or server size limits.",
+	}, func() float64 {
+		events, _ := total()
+		return float64(events)
+	}))
+	pm.registry.MustRegister(prometheus.NewCounterFunc(prometheus.CounterOpts{
+		Name: "lynxdb_retention_size_bytes_total",
+		Help: "Part bytes removed by index or server size limits.",
+	}, func() float64 {
+		_, bytes := total()
+		return float64(bytes)
+	}))
+}
+
 // RecordIngestError counts a batch the database refused.
 func (pm *PrometheusMetrics) RecordIngestError() {
 	pm.ingestErrorsTotal.Inc()

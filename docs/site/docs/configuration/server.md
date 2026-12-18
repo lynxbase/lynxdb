@@ -11,7 +11,7 @@ description: Top-level server settings, TLS, auth and HTTP settings, and every l
 |-----|------|---------|---------|-------------|
 | `listen` | `--addr` | `LYNXDB_LISTEN` | `localhost:3100` | HTTP listen address (`host:port`). Use `0.0.0.0:3100` to accept remote and container traffic. |
 | `data_dir` | `--data-dir` | `LYNXDB_DATA_DIR` | `$XDG_DATA_HOME/lynxdb` or `~/.local/share/lynxdb` | Root directory of the indexes, the API keys, the self-signed certificate and the PID file. Empty keeps the indexes in a temporary directory that is removed at shutdown. |
-| `retention` | none | `LYNXDB_RETENTION` | `7d` | Events older than this are dropped, a whole time partition at a time. `0` keeps everything. See [Storage Settings](./storage.md#retention). |
+| `retention` | none | `LYNXDB_RETENTION` | `7d` | Events older than this are dropped, a whole time partition at a time. `0` disables age retention. See [Storage Settings](./storage.md#retention). |
 | `log_level` | `--log-level` | `LYNXDB_LOG_LEVEL` | `info` | `debug`, `info`, `warn` or `error`. Reloadable. |
 
 ```bash

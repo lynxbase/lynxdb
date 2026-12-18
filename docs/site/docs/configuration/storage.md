@@ -10,8 +10,9 @@ The `storage` section sets defaults for new indexes and the flush interval for a
 | Key | Env var | Default | Description |
 |-----|---------|---------|-------------|
 | `data_dir` | `LYNXDB_DATA_DIR` | `$XDG_DATA_HOME/lynxdb` or `~/.local/share/lynxdb` | Root directory of the indexes. Empty keeps them in a temporary directory that is removed at shutdown. |
-| `retention` | `LYNXDB_RETENTION` | `7d` | How long events are kept. `0` keeps them all. |
-| `storage.min_free_space` | `LYNXDB_STORAGE_MIN_FREE_SPACE` | `0` | Report degraded health and return `503` on `/ready` below this much free space on the index volume, for example `2gb`. Zero disables the check. The threshold does not block ingest. |
+| `retention` | `LYNXDB_RETENTION` | `7d` | How long events are kept. `0` disables age retention. |
+| `storage.min_free_space` | `LYNXDB_STORAGE_MIN_FREE_SPACE` | `0` | Pause ingest below this much free space on the index volume, for example `2gb`. Zero disables the threshold. A full disk still pauses ingest. |
+| `storage.max_bytes` | `LYNXDB_STORAGE_MAX_BYTES` | `0` | Remove the oldest partitions above this combined size of all indexes. Zero disables the limit. |
 | `storage.partition` | `LYNXDB_STORAGE_PARTITION` | `24h` (shown as `1d`) | Default partition width for a new index. `0` means `24h`. |
 | `storage.flush_interval` | `LYNXDB_STORAGE_FLUSH_INTERVAL` | `0s` | Age at which buffered input becomes eligible for a timed flush. `0` means one second. |
 | `storage.time_fields` | `LYNXDB_STORAGE_TIME_FIELDS` | `[_time, timestamp, "@timestamp", time, ts]` | Default timestamp field paths for new indexes, tried in this order. Use a comma-separated list in the environment variable. |
@@ -77,7 +78,7 @@ curl -s -X PUT localhost:3100/api/v1/indexes/metrics \
 
 ## Indexes
 
-An index is a store under `data_dir/indexes/<index>/`. Its `settings.json` records `sort_key`, `time_fields`, `partition`, `part_dictionary` and `word_index`. Create the index with [`PUT /api/v1/indexes/{index}`](../api/ingest.md#put-indexesindex) to set those values explicitly. The first ingest to a new index creates it with the server defaults. Use `GET /api/v1/indexes/{index}` to see the resolved settings. To use a different configuration for existing data, create another index with the desired settings and ingest the data into it.
+An index is a store under `data_dir/indexes/<index>/`. Its `settings.json` records `sort_key`, `time_fields`, `partition`, `part_dictionary`, `word_index` and any `retention_size`. Create the index with [`PUT /api/v1/indexes/{index}`](../api/ingest.md#put-indexesindex) to set those values explicitly. The first ingest to a new index creates it with the server defaults. Use `GET /api/v1/indexes/{index}` to see the resolved settings. To use a different configuration for existing data, create another index with the desired settings and ingest the data into it.
 
 An index name holds ASCII letters, digits, dots, hyphens and underscores. It must have no leading dot and fit within 255 bytes. Native ingest returns `400 VALIDATION_ERROR` for an invalid name.
 
@@ -116,21 +117,13 @@ A smaller width lets retention drop data in smaller steps and can produce more r
 
 ## Retention
 
-At startup and once a minute, the server drops committed partitions whose end is at or before `now - retention`. An event that arrives late follows the same rule as the rest of its partition. With the defaults, a daily partition becomes eligible seven days after its end. `retention: 0s` keeps all partitions.
+At startup and once a minute, the server drops committed partitions whose end is at or before `now - retention`. An event that arrives late follows the same rule as the rest of its partition. With the defaults, a daily partition becomes eligible seven days after its end. `retention: 0s` disables age retention. The same pass enforces the index and server [size limits](../operations/retention.md#limit-storage-by-size).
 
-Each removal is logged at `WARN`, with the index, the number of events and the cutoff:
+## Free disk space
 
-```text
-level=WARN msg="retention removed events older than the cutoff" index=main events=8 cutoff=2026-11-10T16:03:47Z
-```
+With `storage.min_free_space` set, the server checks available space at startup and once a second. Falling below the threshold pauses ingest across all indexes. A write that exhausts the volume or disk quota pauses ingest immediately, even with the threshold disabled. Queries and retention continue. Low free space alone never triggers deletion.
 
-```yaml
-retention: "30d"
-storage:
-  partition: "24h"
-```
-
-See [Retention](../operations/retention.md) for planning disk use.
+Leave enough headroom for incoming data between checks, buffered writes, Parquet uploads and temporary merge output. Ingest resumes automatically once there is enough space. After a disk-full error, the server also retries buffered writes and checks that it can write to the volume. See [Disk full](../operations/troubleshooting.md#disk-full).
 
 ## Complete Example
 

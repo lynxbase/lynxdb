@@ -48,6 +48,9 @@ func respondIngestErrorAfter(w http.ResponseWriter, err error, taken string) boo
 		return false
 	}
 	switch {
+	case errors.Is(err, database.ErrLowSpace):
+		w.Header().Set("Retry-After", "1")
+		respondError(w, ErrCodeLowSpace, http.StatusServiceUnavailable, database.ErrLowSpace.Error()+taken)
 	case errors.Is(err, columnar.ErrIndexName):
 		respondError(w, ErrCodeValidationError, http.StatusBadRequest, err.Error()+taken)
 	case errors.Is(err, columnar.ErrClosed), errors.Is(err, colstore.ErrClosed):
@@ -306,25 +309,22 @@ func (s *Server) handleIngestRaw(w http.ResponseWriter, r *http.Request) {
 	var appendErr error
 	readErr := conv.Read(r.Body, func(chunk []byte) error {
 		done, err := s.db.AppendLines(index, chunk)
-		if err != nil {
-			appendErr = err
-			return err
-		}
 		accepted += int(done.Rows)
 		failed += int(done.Rejected)
 		expired += int(done.Expired)
-		s.promMetrics.RecordIngest(int(done.Rows), len(chunk))
-		return nil
+		if done.Rows > 0 {
+			s.promMetrics.RecordIngest(int(done.Rows), len(chunk))
+		}
+		appendErr = err
+		return err
 	})
 	if appendErr != nil {
 		s.promMetrics.RecordIngestError()
-		if accepted == 0 {
-			respondIngestError(w, appendErr)
-			return
-		}
+		respondIngestErrorAfter(w, appendErr, linesTaken(int64(accepted+failed+expired), "the error"))
+		return
 	}
 	truncated := false
-	if readErr != nil && appendErr == nil {
+	if readErr != nil {
 		if accepted == 0 {
 			respondError(w, ErrCodeInvalidRequest, http.StatusBadRequest, "request body read error")
 			return
@@ -392,6 +392,8 @@ func (s *Server) handleIngestParquet(w http.ResponseWriter, r *http.Request, ind
 		var wire *http.MaxBytesError
 		var decoded *limits.TooLargeError
 		switch {
+		case errors.Is(err, database.ErrLowSpace):
+			respondIngestError(w, err)
 		case errors.As(err, &wire):
 			respondError(w, ErrCodeInvalidRequest, http.StatusRequestEntityTooLarge,
 				fmt.Sprintf("request body exceeds %d bytes; nothing was stored", wire.Limit),

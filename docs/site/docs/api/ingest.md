@@ -16,16 +16,18 @@ Shippers that speak Elasticsearch, Splunk HEC or OTLP can also use the [compatib
 
 ## How events are stored
 
-Every index keeps its events in a columnar store of its own. An index comes into being with its first events, taking the server's `storage.sort_key`, `storage.time_fields`, `storage.partition`, `storage.part_dictionary` and `storage.word_index` as its settings, or with [`PUT /indexes/{index}`](#put-indexesindex), which gives it settings of its own. The settings are written to the index's directory before it takes events, and the index keeps them: changing the `storage` settings affects only indexes created afterwards.
+Every index keeps its events in a columnar store of its own. An index comes into being with its first events, taking the server's `storage.sort_key`, `storage.time_fields`, `storage.partition`, `storage.part_dictionary` and `storage.word_index` as its settings, or with [`PUT /indexes/{index}`](#put-indexesindex), which gives it settings of its own. The settings are written to the index's directory before it takes events, and the index keeps them: changes to these defaults affect only indexes created afterwards.
 
 - **Time.** An event's time is the value of the first of the index's time fields that it holds; `storage.time_fields` gives `_time`, `timestamp`, `@timestamp`, `time` and `ts`. The value is a number of seconds, milliseconds, microseconds or nanoseconds since the Unix epoch, told apart by its size, or text in one of the [forms that raw ingest reads](#post-ingestraw). An event without one gets the time it arrived.
 - **Text.** `POST /ingest` takes JSON objects only and counts any other line as failed. `POST /ingest/raw` keeps a line of text as an event holding it in `_raw`. A JSON event has no `_raw`.
 - **Fields.** The members of a nested object are read as columns named by their path, such as `order.id`. A query result holds only the fields an event has: a field the event lacks is absent, not `null`.
 - **One field, several values.** A dotted key and a nested object name the same field: `{"a.b": 1}` and `{"a": {"b": 1}}` both hold `a.b`. An event that has values for one field both ways, at any depth, or under a key repeated in one object, keeps all of them as an array in the order they appear: `{"a.b":"flat","a":{"b":"nested"}}` holds `a.b` as `["flat","nested"]`, and a search for either value finds it. This holds on every route that takes JSON events, the Elasticsearch bulk endpoints, Splunk HEC and local mode included.
-- **Retention.** Events are removed, partition by partition, once their partition ended longer ago than `retention` (7 days by default). An event that arrives for such a partition is not stored: the answer counts it as `expired`, and the `lynxdb_ingest_events_expired_total` metric counts it for every protocol. `retention: 0s` keeps everything. See [Retention](../operations/retention.md).
+- **Retention.** Events are removed, partition by partition, once their partition ended longer ago than `retention` (7 days by default). An event that arrives for such a partition is not stored: the answer counts it as `expired`, and the `lynxdb_ingest_events_expired_total` metric counts it for every protocol. `retention: 0s` disables age retention. Size limits still apply. See [Retention](../operations/retention.md).
 - **Visibility.** A query sees events whose ingest requests completed before it started, including events still in memory. The store writes buffered events on its flush interval (one second by default) or when the buffer fills. The Elasticsearch bulk endpoints, and Splunk HEC requests that carry an acknowledgement channel, make the events durable before they answer.
 
 Index names hold letters, digits, `.`, `-` and `_`, do not start with `.`, and are at most 255 bytes. Any other name answers `400 VALIDATION_ERROR`.
+
+While [disk space is low](../configuration/storage.md#free-disk-space), both HTTP ingest routes return `503 LOW_DISK_SPACE` with `Retry-After: 1`. If a request stops partway through, the message reports how many lines the server already took. Retrying those lines can duplicate events. OTLP over gRPC returns `Unavailable`.
 
 ## POST /ingest
 
@@ -196,8 +198,8 @@ curl -s localhost:3100/api/v1/indexes
 {
   "data": {
     "indexes": [
-      {"name": "backend", "events": 26, "bytes": 3978, "parts": 1, "merges_running": 0, "runs_to_merge": 0, "first_event": "2026-02-10T08:12:03.045Z", "last_event": "2026-02-10T10:45:00.5Z", "sort_key": [], "time_fields": ["_time", "timestamp", "@timestamp", "time", "ts"], "partition": "1d", "part_dictionary": false, "word_index": true},
-      {"name": "main", "events": 1000, "bytes": 46638, "parts": 2, "merges_running": 0, "runs_to_merge": 2, "first_event": "2025-01-15T08:00:00.105Z", "last_event": "2026-11-17T15:43:40.839562Z", "sort_key": [], "time_fields": ["_time", "timestamp", "@timestamp", "time", "ts"], "partition": "1d", "part_dictionary": false, "word_index": true}
+      {"name": "backend", "events": 26, "bytes": 3978, "parts": 1, "merges_running": 0, "runs_to_merge": 0, "first_event": "2026-02-10T08:12:03.045Z", "last_event": "2026-02-10T10:45:00.5Z", "sort_key": [], "time_fields": ["_time", "timestamp", "@timestamp", "time", "ts"], "partition": "1d", "retention_size": "0", "part_dictionary": false, "word_index": true},
+      {"name": "main", "events": 1000, "bytes": 46638, "parts": 2, "merges_running": 0, "runs_to_merge": 2, "first_event": "2025-01-15T08:00:00.105Z", "last_event": "2026-11-17T15:43:40.839562Z", "sort_key": [], "time_fields": ["_time", "timestamp", "@timestamp", "time", "ts"], "partition": "1d", "retention_size": "0", "part_dictionary": false, "word_index": true}
     ]
   }
 }
@@ -213,7 +215,7 @@ curl -s localhost:3100/api/v1/indexes
 | `runs_to_merge` | Sorted runs that background merging is still to merge, those of a past partition that waits for events to stop arriving included; the index is quiet when this and `merges_running` are both 0 |
 | `writes_by_tier` | What the parts written since the index was opened held, by tier: `tier` 0 for the runs that flushes write and higher for merges, with every tier above 7 counted as 7; `parts`, `rows` and `blocks`; `blocks_copied`, the blocks a merge took over as their source stored them; `blocks_listed`, those whose lists of words were built. Absent before the first write |
 | `first_event`, `last_event` | Times of the earliest and latest event; absent for an index without stored events |
-| `sort_key`, `time_fields`, `partition`, `part_dictionary`, `word_index` | The settings of the index, see [`PUT /indexes/{index}`](#put-indexesindex) |
+| `sort_key`, `time_fields`, `partition`, `retention_size`, `part_dictionary`, `word_index` | The settings of the index, see [`PUT /indexes/{index}`](#put-indexesindex) |
 
 Query an index with `source=<name>`:
 
@@ -232,7 +234,7 @@ curl -s localhost:3100/api/v1/indexes/bluesky
 ```
 
 ```json
-{"data": {"name": "bluesky", "events": 2, "bytes": 889, "filter_bytes": 32, "parts": 1, "merges_running": 0, "runs_to_merge": 0, "first_event": "2024-11-21T16:25:49.000167Z", "last_event": "2024-11-21T16:25:49.00028Z", "sort_key": ["kind", "commit.operation", "commit.collection", "did"], "time_fields": ["time_us"], "partition": "1d", "part_dictionary": false, "word_index": true}}
+{"data": {"name": "bluesky", "events": 2, "bytes": 889, "filter_bytes": 32, "parts": 1, "merges_running": 0, "runs_to_merge": 0, "first_event": "2024-11-21T16:25:49.000167Z", "last_event": "2024-11-21T16:25:49.00028Z", "sort_key": ["kind", "commit.operation", "commit.collection", "did"], "time_fields": ["time_us"], "partition": "1d", "retention_size": "0", "part_dictionary": false, "word_index": true}}
 ```
 
 An index that does not exist answers `404 NOT_FOUND`.
@@ -248,7 +250,7 @@ curl -s -X PUT localhost:3100/api/v1/indexes/bluesky \
 ```
 
 ```json
-{"data": {"name": "bluesky", "events": 0, "bytes": 0, "filter_bytes": 0, "parts": 0, "merges_running": 0, "runs_to_merge": 0, "sort_key": ["kind", "commit.operation", "commit.collection", "did"], "time_fields": ["time_us"], "partition": "1d", "part_dictionary": false, "word_index": true}}
+{"data": {"name": "bluesky", "events": 0, "bytes": 0, "filter_bytes": 0, "parts": 0, "merges_running": 0, "runs_to_merge": 0, "sort_key": ["kind", "commit.operation", "commit.collection", "did"], "time_fields": ["time_us"], "partition": "1d", "retention_size": "0", "part_dictionary": false, "word_index": true}}
 ```
 
 | Setting | Default | Value |
@@ -256,6 +258,7 @@ curl -s -X PUT localhost:3100/api/v1/indexes/bluesky \
 | `sort_key` | `storage.sort_key` | Up to 32 field paths whose values order the rows of the index, the first the most significant; `[]` orders them by time |
 | `time_fields` | `storage.time_fields` | Up to 32 field paths whose value becomes the time of an event, tried in their order |
 | `partition` | `storage.partition` | The span of time whose events are kept apart, from `1m` to `366d`, such as `1h` or `1d`; retention drops whole partitions |
+| `retention_size` | `0` | Maximum committed part bytes for this index, as bytes or a size such as `20gb`. Zero disables the index limit. [Size retention](../operations/retention.md#limit-storage-by-size) can remove the last partition. |
 | `part_dictionary` | `storage.part_dictionary` | `true` keeps one dictionary per part for the string columns whose values repeat across its blocks, `false` none; see [Part dictionary](../configuration/storage.md#part-dictionary) for what it costs and gains |
 | `word_index` | `storage.word_index` | `true` keeps in each block lists of the rows of the frequent words of large text columns, `false` none; see [Word index](../configuration/storage.md#word-index) |
 
@@ -291,7 +294,7 @@ An index that does not exist answers `404 NOT_FOUND`; a server that is shutting 
 
 ## Partition management
 
-List the nonempty partitions of an index in ascending event-time order. The server flushes buffered events for that index before listing them.
+List the nonempty partitions of an index in ascending event-time order. The server flushes buffered events for that index before listing them. While disk space is low, the list covers only committed parts. Queries still include buffered events.
 
 ```bash
 curl -s localhost:3100/api/v1/indexes/web/partitions
@@ -331,6 +334,7 @@ With authentication on, listing requires `query` or `admin`. All three changes r
 | 413 | `INVALID_REQUEST` | The body of `POST /ingest`, sent without `Content-Length`, grows past `ingest.max_body_size` |
 | 413 | | The body is over its size limit: `{"error": {"type": "request_body_too_large", ...}, "status": 413}`, with a `reason` that names the setting |
 | 429 | `TOO_MANY_REQUESTS` | The per-IP rate limit (`http.rate_limit`) was hit |
+| 503 | `LOW_DISK_SPACE` | Ingest paused for low disk space. Retry after `Retry-After`. |
 | 503 | `SHUTTING_DOWN` | The server is stopping; retry after `Retry-After` |
 | 500 | `INTERNAL_ERROR` | The events could not be stored |
 

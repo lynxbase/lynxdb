@@ -7,6 +7,7 @@ import (
 
 	"github.com/lynxbase/lynxdb/pkg/auth"
 	"github.com/lynxbase/lynxdb/pkg/colstore"
+	"github.com/lynxbase/lynxdb/pkg/database"
 	"github.com/lynxbase/lynxdb/pkg/engine/columnar"
 )
 
@@ -43,6 +44,9 @@ func (s *Server) handleCompactIndex(w http.ResponseWriter, r *http.Request) {
 		err = columnar.ErrClosed
 	}
 	switch {
+	case errors.Is(err, database.ErrLowSpace):
+		respondIngestError(w, err)
+		return
 	case errors.Is(err, columnar.ErrClosed), errors.Is(err, colstore.ErrClosed):
 		w.Header().Set("Retry-After", "5")
 		respondError(w, ErrCodeShuttingDown, http.StatusServiceUnavailable, "server is shutting down")

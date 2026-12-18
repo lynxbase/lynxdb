@@ -5,7 +5,7 @@ description: Configure LynxDB data retention -- time partitions, whole-partition
 
 # Retention and Data Lifecycle
 
-Every index keeps its events in time partitions, and LynxDB deletes whole partitions once they fall out of the retention period.
+LynxDB removes whole time partitions when they expire or when their combined size exceeds a configured limit.
 
 ## Retention Policy
 
@@ -30,7 +30,7 @@ lynxdb config set retention 30d
 sudo systemctl restart lynxdb
 ```
 
-A duration is a Go duration (`6h`, `90m`) or a number of days (`7d`, `90d`, `365d`). `0` keeps every event.
+A duration is a Go duration (`6h`, `90m`) or a number of days (`7d`, `90d`, `365d`). `0` disables expiration by age.
 
 ## How Retention Works
 
@@ -38,12 +38,38 @@ Events are partitioned by event time. The saved partition width can differ by in
 
 1. A retention pass runs when the server starts and then once a minute.
 2. It removes from every index the partitions that end at or before the cutoff, `now - retention`.
-3. A removed partition's part files are deleted once no running query reads them.
+3. For each index over its `retention_size`, it removes the oldest remaining partitions until the index fits.
+4. If the total still exceeds `storage.max_bytes`, it removes the oldest remaining partitions across all indexes. The server orders them by UTC start time, breaking ties by index name.
+5. A removed partition's part files are deleted once no running query reads them.
 
 - Deletion happens a whole partition at a time. With `retention: 7d` and daily partitions, the events of a day are deleted on the first pass after that day ended at least seven days ago. A row becomes eligible for removal approximately seven to eight days after its event time.
 - A smaller partition width makes deletion finer and can produce more partitions.
 - Every index uses the same retention period and its own partition width.
-- The event timestamp assigns the partition even when a log arrives late. Set `retention: 0s` on a server that should keep all partitions.
+- The event timestamp assigns the partition even when a log arrives late.
+
+## Limit storage by size
+
+Set a combined limit and leave room for writes and merges on the volume. Both settings take effect at startup.
+
+```yaml
+storage:
+  max_bytes: 100gb
+  min_free_space: 5gb
+```
+
+Set a smaller limit for an index when you [create it](../api/ingest.md#put-indexesindex).
+
+```bash
+curl -s -X PUT localhost:3100/api/v1/indexes/web \
+  -H 'Content-Type: application/json' \
+  -d '{"partition":"1h","retention_size":"20gb"}'
+```
+
+The two size limits default to zero (unlimited). Use bytes or a size such as `512mb` or `2gb`. Each limit counts the `bytes` reported by `GET /api/v1/indexes`. This includes the filters in committed parts. Buffered events, temporary files and parts held only by running queries do not count. Usage can exceed the limit between passes. Every index participates in the combined limit.
+
+:::caution
+A limit smaller than the newest partition can remove the entire index contents, including recent events. Choose a partition width small enough for the busiest interval to fit. A partition can receive new events after removal.
+:::
 
 ## Move or remove one partition
 
@@ -55,7 +81,7 @@ A detach makes the archive durable before removing the live partition. After an 
 
 ## Events older than the retention
 
-An event whose partition the next pass would remove is not stored. With `retention: 7d`, a log file from last month sent to the server stores nothing: raise `retention`, or set it to `0s`, before loading old data.
+Ingest refuses events from partitions already past the age cutoff. With `retention: 7d`, a log file from last month sent to the server stores nothing: raise `retention`, or set it to `0s`, before loading old data.
 
 `POST /api/v1/ingest` and `POST /api/v1/ingest/raw` count such events as `expired` in their answer, and `lynxdb ingest` prints the count:
 
@@ -85,17 +111,17 @@ lynxdb status
 lynxdb status --format json | jq '{total_events, storage_bytes, oldest_event}'
 ```
 
-The server logs every index from which a pass removes events, at `WARN`, with the number of events and the cutoff in UTC:
+Each removed partition produces one `WARN` record. The reason is `age`, `retention_size` or `max_bytes`. Age removals include the cutoff in UTC.
 
 ```text
-time=2026-11-17T17:03:37.221+01:00 level=WARN msg="retention removed events older than the cutoff" index=main events=26 cutoff=2026-11-16T16:03:37Z
+time=2026-11-17T17:03:37.221+01:00 level=WARN msg="retention removed partition" index=main start=2026-11-15T00:00:00.000Z events=26 bytes=3978 reason=max_bytes
 ```
 
 A pass that fails for an index logs `msg="retention failed"` with the index and the error, and the next pass tries again.
 
 ## Changing Retention
 
-The database reads `retention` when it opens, so a change takes effect after a restart. A `lynxdb config reload` leaves it unapplied and logs it as a change that needs a restart.
+Changes to `retention`, `storage.max_bytes` and `storage.min_free_space` take effect after a restart. A `lynxdb config reload` leaves it unapplied and logs it as a change that needs a restart.
 
 ```bash
 # Keep more

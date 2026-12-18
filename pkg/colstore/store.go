@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"runtime"
 	"slices"
 	"sort"
@@ -17,6 +18,9 @@ import (
 
 // StoreOptions configures a Store.
 type StoreOptions struct {
+	// OnDiskFull reports flushes and merges that run out of disk space.
+	// When set, the caller retries with Sync and ResumeMerges after recovery.
+	OnDiskFull func(error)
 	// DataDir is the server data directory, where partition archives cannot
 	// be written or read. An empty value protects the store directory.
 	DataDir string
@@ -330,6 +334,15 @@ func (s *Store) Close() error {
 		close(s.done)
 		<-s.flushing
 		syncErr := s.flush(0)
+		if syncErr != nil {
+			var dropped int
+			s.takeMu.Lock()
+			for _, b := range s.unwritten {
+				dropped += b.Rows
+			}
+			s.takeMu.Unlock()
+			syncErr = fmt.Errorf("dropped %d buffered events on close: %w", dropped, syncErr)
+		}
 		<-s.stopped
 		s.mu.Lock()
 		err := s.err
@@ -718,6 +731,9 @@ func (s *Store) writeBuffers(age time.Duration, full bool) error {
 		s.countRuns()
 	}
 	if err != nil {
+		if s.opts.OnDiskFull != nil && IsDiskFull(err) {
+			s.opts.OnDiskFull(err)
+		}
 		s.takeMu.Lock()
 		s.unwritten = append(s.unwritten, taken...)
 		s.unwrittenBytes += size
@@ -755,6 +771,16 @@ func (s *Store) writeBuffers(age time.Duration, full bool) error {
 func (s *Store) takeBuffers(age time.Duration, full bool) (rec *flushRecord, taken []*shred.Batch, covers []uint64, size int64, again bool) {
 	s.takeMu.Lock()
 	defer s.takeMu.Unlock()
+	// A failed part may have taken the last free blocks. Leave retries to
+	// the volume monitor instead of encoding it again on every timer tick.
+	if (full || age > 0) && len(s.unwritten) > 0 && s.opts.OnDiskFull != nil {
+		s.roomMu.Lock()
+		paused := IsDiskFull(s.flushErr)
+		s.roomMu.Unlock()
+		if paused {
+			return nil, nil, nil, 0, false
+		}
+	}
 	if full && !s.flushDue() {
 		return nil, nil, nil, 0, false
 	}
@@ -930,6 +956,10 @@ func (s *Store) flushLoop() {
 			}
 			s.launch(func() {
 				if err := s.flush(interval); err != nil {
+					// The outstanding flush tracks this error until retry.
+					if s.opts.OnDiskFull != nil && IsDiskFull(err) {
+						return
+					}
 					s.mu.Lock()
 					if s.err == nil {
 						s.err = err
@@ -993,38 +1023,49 @@ func (s *Store) Settle() error {
 // unix nanoseconds, and returns the number of rows removed. A store that is
 // not partitioned keeps everything.
 func (s *Store) DropBefore(t int64) (uint64, error) {
+	dropped, err := s.DropStoredBefore(time.Unix(0, t))
+	var rows uint64
+	for _, p := range dropped {
+		rows += p.Events
+	}
+	return rows, err
+}
+
+// DropStoredBefore removes committed partitions ending at or before cutoff
+// in one manifest record. Rows still buffered belong to a later pass.
+func (s *Store) DropStoredBefore(cutoff time.Time) ([]PartitionStats, error) {
 	s.dropping.Lock()
 	defer s.dropping.Unlock()
-	// Close closes the directory under the same lock, so a store found
-	// open here stays open until the partitions are dropped.
 	if s.closed.Load() {
-		return 0, ErrClosed
+		return nil, ErrClosed
 	}
 	if s.opts.Partition <= 0 {
-		return 0, nil
+		return nil, nil
 	}
-	matches := func(p int64) bool { return s.endsBy(p, t) }
+	matches := func(p int64) bool { return !s.span(p).End.After(cutoff) }
 	resume := s.pauseMerges(context.Background(), matches)
 	defer resume()
 	snap := s.Table().Snapshot()
 	defer snap.Release()
 	var old []*Handle
-	var rows uint64
 	for _, h := range snap.Parts() {
-		if s.endsBy(h.Partition, t) {
+		if matches(h.Partition) {
 			old = append(old, h)
-			rows += h.Rows
 		}
 	}
 	if len(old) == 0 {
-		return 0, nil
+		return nil, nil
 	}
-	defer s.countRuns()
 	if _, err := s.dir.Commit(nil, old); err != nil {
-		return 0, err
+		return nil, err
 	}
-
-	return rows, nil
+	s.mu.Lock()
+	for _, h := range old {
+		delete(s.arrived, h.Partition)
+	}
+	s.mu.Unlock()
+	s.countRuns()
+	return s.partitionStats(old), nil
 }
 
 // endsBy reports whether partition p ends at or before the time t; a
@@ -1515,11 +1556,27 @@ func (s *Store) closedSet(free []*Handle, taken [][]sortedRun) [][]sortedRun {
 	return narrowed(pickMerges(open, s.opts.MergeFanIn, true), s.widest())
 }
 
+// ResumeMerges lets the merger retry after the volume has space again.
+func (s *Store) ResumeMerges() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if IsDiskFull(s.err) {
+		s.err = nil
+		s.kickLocked()
+	}
+}
+
 // startMerges starts the merges that are due among the runs that no merge
 // under way reads, each on its own, and reports whether there were any. A
 // merge that ends asks the merger to look again.
 func (s *Store) startMerges(compact bool) bool {
 	s.mu.Lock()
+	// Retrying a failed merge immediately would keep filling the disk
+	// with temporary output, competing with retention and flush retries.
+	if s.opts.OnDiskFull != nil && IsDiskFull(s.err) {
+		s.mu.Unlock()
+		return false
+	}
 	// A merge lets go of its runs once it has committed, so the table as it
 	// is under the lock holds no part that a merge has replaced and that
 	// counts as free.
@@ -1591,6 +1648,9 @@ func (s *Store) startMerges(compact bool) bool {
 			// A drop may wait for this merge.
 			s.idle.Broadcast()
 			s.mu.Unlock()
+			if err != nil && s.opts.OnDiskFull != nil && IsDiskFull(err) {
+				s.opts.OnDiskFull(err)
+			}
 			s.kick()
 		}()
 	}
