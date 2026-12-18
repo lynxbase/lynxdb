@@ -10,7 +10,7 @@ import (
 func TestQueryAndIngestMixedFiles(t *testing.T) {
 	dir := t.TempDir()
 	for name, body := range map[string]string{
-		"people.csv": "\xef\xbb\xbfname,age\n\"Ali, Jr.\",25\nBea,30\n",
+		"people.csv": "\xef\xbb\xbf\"name\",\"age\"\n\"Ali, Jr.\",25\nBea,30\n",
 		"people.tsv": "name\tage\nCal\t33\n",
 		"array.json": `[{"name":"Dan","age":17},{"name":"Eve","age":19}]`,
 		"events.log": `{
