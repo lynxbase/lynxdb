@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/iotest"
 
 	"github.com/lynxbase/lynxdb/pkg/event"
 )
@@ -848,5 +849,38 @@ func BenchmarkHandler_Event_MultilineObjects(b *testing.B) {
 		if status != http.StatusOK || skipped != 0 || len(stored) != objects {
 			b.Fatalf("status = %d, skipped = %v, stored = %d; want 200, 0 and %d", status, skipped, len(stored), objects)
 		}
+	}
+}
+
+// RecordRefused counts the lines that were rejected and the events of a batch
+// that was never submitted because the body failed.
+func TestHandler_Event_RecordRefused_CountsRejectedAndUnsubmitted(t *testing.T) {
+	bodyErr := errors.New("connection reset")
+	for name, tc := range map[string]struct {
+		body    io.Reader
+		refused int
+	}{
+		"rejected lines only":     {strings.NewReader("{\"event\":\"a\"}\n42 42 bad\n{\"event\":\n{\"event\":\"b\"}\n"), 2},
+		"nothing rejected":        {strings.NewReader("{\"event\":\"a\"}\n{\"event\":\"b\"}\n"), 0},
+		"body fails part way":     {io.MultiReader(strings.NewReader("{\"event\":\"a\"}\nbad\n"), iotest.ErrReader(bodyErr)), 2},
+		"body fails in an object": {io.MultiReader(strings.NewReader("{\"event\":\"a\"}\n{\"event\":"), iotest.ErrReader(bodyErr)), 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			refused := 0
+			h := NewHandler(Config{
+				Auth:               AuthConfig{Check: acceptAll},
+				RecordRefused:      func(n int) { refused += n },
+				RespondIngestError: func(w http.ResponseWriter, err error) { w.WriteHeader(http.StatusBadRequest) },
+			}, func(context.Context, []*event.Event) error { return nil })
+			rr := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, "/services/collector/event", tc.body)
+			req.Header.Set("Authorization", "Splunk token")
+
+			h.HandleEvent(rr, req)
+
+			if refused != tc.refused {
+				t.Fatalf("refused %d events, want %d (status %d)", refused, tc.refused, rr.Code)
+			}
+		})
 	}
 }
