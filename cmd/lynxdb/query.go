@@ -223,14 +223,9 @@ func runQueryFile(ctx context.Context, lq localQuery, file string) error {
 	defer db.Close()
 	start := time.Now()
 
-	format, detected := "", false
 	for _, path := range matches {
 		if err := ctx.Err(); err != nil {
 			return err
-		}
-		src := lq.source
-		if src == "" {
-			src = path
 		}
 		f, err := os.Open(path)
 		if err != nil {
@@ -239,10 +234,7 @@ func runQueryFile(ctx context.Context, lq localQuery, file string) error {
 		if startsAsParquet(f) {
 			err = loadLocalParquet(ctx, db, f, lq)
 		} else {
-			if !lq.raw && !detected {
-				format, detected = detectFileFormat(path), true
-			}
-			err = loadLocal(ctx, db, f, src, lq.sourcetype, format)
+			err = loadLocal(ctx, db, f, path, lq)
 		}
 		if closeErr := f.Close(); closeErr != nil && err == nil {
 			err = closeErr
@@ -314,14 +306,29 @@ func scannedFields(plan *ir.Plan) []string {
 const garbageAllowance = 512 << 20
 
 // loadLocal appends the lines of r to the index main of a local database.
-func loadLocal(ctx context.Context, db *database.DB, r io.Reader, source, sourcetype, format string) error {
+func loadLocal(ctx context.Context, db *database.DB, r io.Reader, path string, lq localQuery) error {
+	source := lq.source
+	if source == "" {
+		source = path
+		if source == "" {
+			source = "stdin"
+		}
+	}
+	format := ""
+	if !lq.raw {
+		var err error
+		format, r, err = detectReaderFormat(r)
+		if err != nil {
+			return err
+		}
+	}
 	conv, err := ndjson.NewText(format)
 	if err != nil {
 		return err
 	}
-	conv.Source, conv.SourceType = source, sourcetype
+	conv.Source, conv.SourceType = source, lq.sourcetype
 
-	return conv.Read(r, func(b []byte) error {
+	return conv.ReadScanner(scanFile(r, path).Scanner, func(b []byte) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -342,11 +349,6 @@ func runQueryStdin(ctx context.Context, lq localQuery) error {
 	}
 	defer db.Close()
 	start := time.Now()
-
-	src := lq.source
-	if src == "" {
-		src = "stdin"
-	}
 
 	// Close alone cannot wake a blocking read on an inherited pipe.
 	var input io.Reader = os.Stdin
@@ -380,13 +382,7 @@ func runQueryStdin(ctx context.Context, lq localQuery) error {
 
 		return runLocalQuery(ctx, db, lq, start)
 	}
-	var reader io.Reader = in
-	format := ""
-	if !lq.raw {
-		format, reader = detectReaderFormat(in)
-	}
-
-	if err := loadLocal(ctx, db, reader, src, lq.sourcetype, format); err != nil {
+	if err := loadLocal(ctx, db, in, "", lq); err != nil {
 		return fmt.Errorf("load stdin: %w", err)
 	}
 
@@ -515,40 +511,29 @@ func runLocalExplain(q string, opts query.Options) error {
 
 const formatPeekLines = 20
 
-// detectFileFormat reports the log format whose fields the CLI extracts
-// while loading a file, or "" for none.
-func detectFileFormat(path string) string {
-	f, err := os.Open(path)
-	if err != nil {
-		return ""
-	}
-	defer f.Close()
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 0, 64*1024), 64*1024)
-	var lines []string
-	for scanner.Scan() && len(lines) < formatPeekLines {
-		lines = append(lines, scanner.Text())
-	}
-	return extractedFormat(lines)
-}
-
-// detectReaderFormat peeks at the first lines of r and returns the format to
-// extract and a reader that still yields every byte of r.
-func detectReaderFormat(r io.Reader) (string, io.Reader) {
-	br := bufio.NewReaderSize(r, 64*1024)
+// detectReaderFormat replays the sample before the rest of the input.
+// Stop sampling at the first line that does not fit the read buffer.
+func detectReaderFormat(r io.Reader) (string, io.Reader, error) {
+	br := bufio.NewReaderSize(r, 64<<10)
 	var peek bytes.Buffer
 	var lines []string
-	for len(lines) < formatPeekLines {
-		line, err := br.ReadBytes('\n')
+	for len(lines) < formatPeekLines && peek.Len() < br.Size() {
+		line, err := br.ReadSlice('\n')
+		peek.Write(line)
+		if errors.Is(err, bufio.ErrBufferFull) {
+			break
+		}
+		if err != nil && !errors.Is(err, io.EOF) {
+			return "", nil, fmt.Errorf("read: %w", err)
+		}
 		if len(line) > 0 {
-			peek.Write(line)
-			lines = append(lines, strings.TrimRight(string(line), "\r\n"))
+			lines = append(lines, string(bytes.TrimRight(line, "\r\n")))
 		}
 		if err != nil {
 			break
 		}
 	}
-	return extractedFormat(lines), io.MultiReader(bytes.NewReader(peek.Bytes()), br)
+	return extractedFormat(lines), io.MultiReader(&peek, br), nil
 }
 
 func extractedFormat(lines []string) string {

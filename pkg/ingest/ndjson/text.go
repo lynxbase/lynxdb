@@ -89,7 +89,13 @@ const (
 // lines, a few megabytes at a time; emit must not keep the slice.
 func (t *Text) Read(r io.Reader, emit func(ndjson []byte) error) error {
 	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 64*1024), maxLineBytes)
+	sc.Buffer(make([]byte, 64*1024), maxLineBytes+2) // include CRLF
+
+	return t.ReadScanner(sc, emit)
+}
+
+// ReadScanner is Read with a caller-supplied line scanner.
+func (t *Text) ReadScanner(sc *bufio.Scanner, emit func(ndjson []byte) error) error {
 	var out []byte
 	pending := make([]*event.Event, 0, textBatch)
 	flushText := func() error {
@@ -108,6 +114,9 @@ func (t *Text) Read(r io.Reader, emit func(ndjson []byte) error) error {
 		return nil
 	}
 	for sc.Scan() {
+		if len(sc.Bytes()) > maxLineBytes {
+			return fmt.Errorf("read: line exceeds %d bytes", maxLineBytes)
+		}
 		line := bytes.TrimRight(sc.Bytes(), "\r")
 		trimmed := bytes.TrimLeft(line, " \t")
 		switch {

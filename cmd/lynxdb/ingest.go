@@ -243,13 +243,13 @@ func runIngest(path string, opts ingestOptions) (*ingester, error) {
 	var err error
 	switch format {
 	case ingestFormatText:
-		err = in.lines(r, in.sendText)
+		err = in.lines(scanFile(r, path), in.sendText)
 	case ingestFormatNDJSON:
-		err = in.lines(r, in.sendNDJSON)
+		err = in.lines(scanFile(r, path), in.sendNDJSON)
 	case ingestFormatCSV:
 		err = in.csv(r)
 	case ingestFormatESBulk:
-		err = in.bulk(r)
+		err = in.bulk(scanFile(r, path))
 	case ingestFormatParquet:
 		err = in.parquet(r, fileSize)
 	default:
@@ -302,12 +302,15 @@ func detectIngestFormat(path string, r io.Reader) (string, io.Reader, error) {
 		return ingestFormatCSV, r, nil
 	}
 
-	br := bufio.NewReaderSize(r, 64*1024)
+	br := bufio.NewReaderSize(io.LimitReader(r, maxIngestLine+2), 64*1024)
 	var peeked bytes.Buffer
 	format := ingestFormatText
 	for {
 		line, err := br.ReadBytes('\n')
 		peeked.Write(line)
+		if err != nil && !errors.Is(err, io.EOF) {
+			return "", nil, err
+		}
 		if t := bytes.TrimSpace(line); len(t) > 0 {
 			switch {
 			case isBulkAction(t):
@@ -317,15 +320,12 @@ func detectIngestFormat(path string, r io.Reader) (string, io.Reader, error) {
 			}
 			break
 		}
-		if errors.Is(err, io.EOF) {
-			break
-		}
 		if err != nil {
-			return "", nil, err
+			break
 		}
 	}
 
-	return format, io.MultiReader(&peeked, br), nil
+	return format, io.MultiReader(&peeked, br, r), nil
 }
 
 // bulkActions maps each Elasticsearch bulk action to whether a document
@@ -419,10 +419,7 @@ func (in *ingester) parquet(r io.Reader, size int64) error {
 }
 
 // lines sends the non-empty lines of r in batches of --batch-size.
-func (in *ingester) lines(r io.Reader, send func([][]byte) (*client.IngestResult, error)) error {
-	scanner := bufio.NewScanner(r)
-	scanner.Buffer(make([]byte, 64*1024), maxIngestLine)
-
+func (in *ingester) lines(scanner *fileScanner, send func([][]byte) (*client.IngestResult, error)) error {
 	var batch [][]byte
 	for scanner.Scan() {
 		line := bytes.TrimSpace(scanner.Bytes())
@@ -597,10 +594,7 @@ func csvObject(header, record []string, source, sourcetype string) map[string]an
 
 // bulk sends an Elasticsearch bulk body in batches of --batch-size actions,
 // keeping each action with its document line.
-func (in *ingester) bulk(r io.Reader) error {
-	scanner := bufio.NewScanner(r)
-	scanner.Buffer(make([]byte, 64*1024), maxIngestLine)
-
+func (in *ingester) bulk(scanner *fileScanner) error {
 	var body bytes.Buffer
 	actions := 0
 	send := func() (*client.IngestResult, error) {
@@ -619,14 +613,29 @@ func (in *ingester) bulk(r io.Reader) error {
 
 		return result, nil
 	}
+	// A skipped action may have had a document. Resume at the next action.
+	resync := false
 	for scanner.Scan() {
+		if scanner.skipped {
+			resync = true
+			continue
+		}
 		action := bytes.TrimSpace(scanner.Bytes())
 		if len(action) == 0 {
 			continue
 		}
+		if resync && !isBulkAction(action) {
+			continue
+		}
+		resync = false
+		start := body.Len()
 		body.Write(action)
 		body.WriteByte('\n')
 		if bulkActionHasDocument(action) && scanner.Scan() {
+			if scanner.skipped {
+				body.Truncate(start)
+				continue
+			}
 			body.Write(bytes.TrimSpace(scanner.Bytes()))
 			body.WriteByte('\n')
 		}
