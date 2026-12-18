@@ -374,7 +374,8 @@ type distinctMerger struct {
 // table, or only their 128-bit hashes when hashed is set.
 func queryEventsWithUsers(snap *Snapshot, workers int, hashed bool) ([]eventCount, error) {
 	if plan, ok := snap.PlanKeyRanges(createdKey, []string{"commit.collection", "did"}); ok {
-		return eventsWithUsersOrdered(snap, plan, workers)
+		counts, _, err := eventsWithUsersOrdered(snap, plan, workers, useKeyStats)
+		return counts, err
 	}
 
 	return eventsWithUsersHashed(snap, workers, hashed)
