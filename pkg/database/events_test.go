@@ -25,3 +25,31 @@ func TestAppendEvents(t *testing.T) {
 		t.Fatalf("rows: %v", got)
 	}
 }
+
+func TestIngestTotals(t *testing.T) {
+	db := openTest(t, Config{Retention: time.Hour})
+	const lines = "invalid\n\n{\"_time\":\"2000-01-01T00:00:00Z\"}\n{\"n\":1}\n"
+	if _, err := db.AppendObjects("web", []byte(lines)); err != nil {
+		t.Fatal(err)
+	}
+	st, _ := db.Index("web")
+	if st.Ingested.Events != 1 || st.Ingested.Bytes != int64(len(lines)) || st.Ingested.Refused != 2 {
+		t.Fatalf("first append: %+v", st.Ingested)
+	}
+	bad, good := event.NewEvent(time.Now(), "bad"), event.NewEvent(time.Now(), "ok")
+	bad.Index, good.Index = "../missing", "web"
+	totals, err := db.AppendEventsWithStats([]*event.Event{bad, good})
+	if err == nil || totals.Events != 1 || totals.Refused != 1 || totals.Bytes <= 0 {
+		t.Fatalf("mixed batch: %+v, %v", totals, err)
+	}
+	if _, err := db.Drop("web"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.AppendLines("web", []byte("new")); err != nil {
+		t.Fatal(err)
+	}
+	st, _ = db.Index("web")
+	if st.Ingested.Events != 1 || st.Ingested.Bytes != 3 || st.Ingested.Refused != 0 {
+		t.Fatalf("recreated: %+v", st.Ingested)
+	}
+}

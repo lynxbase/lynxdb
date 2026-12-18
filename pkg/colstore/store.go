@@ -120,8 +120,9 @@ const (
 // flushes turn into sorted runs, and merges runs in the background so that
 // queries meet few of them.
 type Store struct {
-	dir  *Dir
-	opts StoreOptions
+	ingest ingestCounters
+	dir    *Dir
+	opts   StoreOptions
 	// writes counts, by tier, what the writes of parts held since the
 	// store opened.
 	writes [maxCountedTier + 1]tierCounts

@@ -3,6 +3,7 @@ package database
 import (
 	"errors"
 
+	"github.com/lynxbase/lynxdb/pkg/colstore"
 	"github.com/lynxbase/lynxdb/pkg/event"
 	"github.com/lynxbase/lynxdb/pkg/ingest/ndjson"
 )
@@ -10,6 +11,14 @@ import (
 // AppendEvents adds events to the indexes they name, each written as one
 // JSON object; an event without an index goes to DefaultSource.
 func (db *DB) AppendEvents(events []*event.Event) error {
+	_, err := db.AppendEventsWithStats(events)
+	return err
+}
+
+// AppendEventsWithStats reports each index's contribution even if another
+// index failed. Bytes counts the encoded NDJSON presented to AppendLines.
+func (db *DB) AppendEventsWithStats(events []*event.Event) (colstore.IngestTotals, error) {
+	var totals colstore.IngestTotals
 	byIndex := map[string][]byte{}
 	var order []string
 	for _, ev := range events {
@@ -25,10 +34,16 @@ func (db *DB) AppendEvents(events []*event.Event) error {
 	}
 	var errs []error
 	for _, index := range order {
-		if _, err := db.AppendLines(index, byIndex[index]); err != nil {
+		lines := byIndex[index]
+		done, err := db.AppendLines(index, lines)
+		t := done.IngestTotals(lines, err)
+		totals.Events += t.Events
+		totals.Bytes += t.Bytes
+		totals.Refused += t.Refused
+		if err != nil {
 			errs = append(errs, err)
 		}
 	}
 
-	return errors.Join(errs...)
+	return totals, errors.Join(errs...)
 }

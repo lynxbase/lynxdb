@@ -31,6 +31,9 @@ func TestLoadParquet(t *testing.T) {
 	if done.Rows != 3 || done.Expired != 0 || !reflect.DeepEqual(done.Combined, []string{"host.name"}) {
 		t.Fatalf("loaded %+v", done)
 	}
+	if st, _ := db.Index("pq"); st.Ingested.Events != 3 || st.Ingested.Bytes != int64(len(data)) {
+		t.Fatalf("Parquet ingest: %+v", st.Ingested)
+	}
 	got := run(t, db, "source=pq | where id = 0 | fields _time, i64, f64, b, s, ts, li, m.host.name, host.name", QueryOptions{})
 	want := []string{`{"_time":"2024-05-01T12:34:56.789Z","i64":-64,"f64":2.25,"b":true,"s":"hello",` +
 		`"ts":"2024-05-01T12:34:56.789Z","li":[1,2,3],"m.host.name":"web-1","host.name":["flat","nested"]}`}

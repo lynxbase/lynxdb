@@ -71,6 +71,7 @@ func (db *DB) LoadParquet(ctx context.Context, index string, r io.ReaderAt, size
 	if err != nil {
 		return Loaded{}, db.writeError(err)
 	}
+	db.core.RecordIngest(index, colstore.IngestTotals{Events: sum.Rows, Bytes: size, Refused: sum.Expired})
 	if sum.Expired > 0 {
 		db.expired.Add(sum.Expired)
 	}

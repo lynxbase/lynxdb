@@ -294,7 +294,9 @@ func (db *DB) AppendRows(index string, lines []byte, in colstore.Intake) (colsto
 	}
 	at := time.Now().UnixNano()
 	if s != nil {
-		return s.AppendRows(lines, at, in)
+		done, err := s.AppendRows(lines, at, in)
+		s.RecordIngest(done.IngestTotals(lines, err))
+		return done, err
 	}
 
 	settings := storeSettings(db.cfg.Store)
@@ -311,8 +313,17 @@ func (db *DB) AppendRows(index string, lines []byte, in colstore.Intake) (colsto
 	done, err := s.AppendRows(rest, at, in)
 	done.Rejected += skipped.Rejected
 	done.Expired += skipped.Expired
+	s.RecordIngest(done.IngestTotals(lines, err))
 
 	return done, err
+}
+
+// RecordIngest counts inputs outside AppendRows, such as a file load or
+// events refused before admission. Refusals alone never create an index.
+func (db *DB) RecordIngest(index string, totals colstore.IngestTotals) {
+	if s, _ := db.store(index); s != nil {
+		s.RecordIngest(totals)
+	}
 }
 
 // Load makes the rows of fill visible together, creating a missing index
@@ -520,6 +531,7 @@ type IndexStats struct {
 	// BufferedBytes counts input bytes waiting for a committed flush.
 	BufferedBytes int64
 	Removed       colstore.RemovalTotals
+	Ingested      colstore.IngestTotals
 	// FilterBytes is the part of Bytes that the token filters take.
 	FilterBytes int64
 	Parts       int
@@ -597,6 +609,7 @@ func (db *DB) Index(name string) (IndexStats, bool) {
 	st.Merges, st.RunsToMerge = s.MergeState()
 	st.Writes = s.Writes()
 	st.Removed = s.Removed()
+	st.Ingested = s.Ingested()
 	first, last := buffered.First, buffered.Last
 	for _, h := range snap.Parts() {
 		if st.Rows == 0 || h.MinTime < first {
