@@ -239,7 +239,16 @@ func (r *joinedReadCloser) Close() error {
 	return first
 }
 
+// SetErrorReason attaches a fixed error code to an instrumented response.
+// A buffered response only forwards its reason if it reaches the client.
+func SetErrorReason(w http.ResponseWriter, reason string) {
+	if dst, ok := w.(interface{ SetErrorReason(string) }); ok {
+		dst.SetErrorReason(reason)
+	}
+}
+
 type captureResponseWriter struct {
+	reason string
 	header http.Header
 	code   int
 	body   []byte
@@ -252,6 +261,8 @@ func newCaptureResponseWriter(w http.ResponseWriter) *captureResponseWriter {
 	}
 	return &captureResponseWriter{header: h}
 }
+
+func (w *captureResponseWriter) SetErrorReason(reason string) { w.reason = reason }
 
 func (w *captureResponseWriter) Header() http.Header {
 	return w.header
@@ -278,6 +289,9 @@ func (w *captureResponseWriter) FlushTo(dst http.ResponseWriter) {
 	if w.code == 0 {
 		w.code = http.StatusOK
 	}
+	if w.reason != "" {
+		SetErrorReason(dst, w.reason)
+	}
 	dst.WriteHeader(w.code)
 	_, _ = dst.Write(w.body)
 }
@@ -297,6 +311,7 @@ func writeError(w http.ResponseWriter, status int, reason string) {
 	if status == http.StatusRequestEntityTooLarge {
 		errType = "request_body_too_large"
 	}
+	SetErrorReason(w, strings.ToUpper(errType))
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(map[string]interface{}{

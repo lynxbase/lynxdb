@@ -32,6 +32,10 @@ type Metrics interface {
 type Config struct {
 	Listen       string
 	MaxRecvBytes int
+	// RecordRefused counts decoded records discarded before submission.
+	RecordRefused func(count int)
+	// ObserveExport measures the handling of each log export, including errors.
+	ObserveExport func(elapsed time.Duration)
 	// UnaryInterceptor, when set, runs before every call.
 	UnaryInterceptor grpc.UnaryServerInterceptor
 }
@@ -147,12 +151,20 @@ type logsService struct {
 }
 
 func (s *logsService) Export(ctx context.Context, req *logscollector.ExportLogsServiceRequest) (*logscollector.ExportLogsServiceResponse, error) {
+	if observe := s.receiver.cfg.ObserveExport; observe != nil {
+		start := time.Now()
+		defer func() { observe(time.Since(start)) }()
+	}
 	total := otlpcommon.CountLogRecords(req.GetResourceLogs())
 	events := otlpcommon.LogsToEvents(req.GetResourceLogs())
 	dropped := total - len(events)
 	s.receiver.recordRecords("logs", "accepted", len(events))
 	s.receiver.recordRecords("logs", "dropped", dropped)
 	s.receiver.recordDropped("otlp", "empty_body", dropped)
+	if dropped > 0 && s.receiver.cfg.RecordRefused != nil {
+		// Submission can create the destination index for this batch.
+		defer s.receiver.cfg.RecordRefused(dropped)
+	}
 	if len(events) > 0 {
 		if err := s.receiver.submit(ctx, events); err != nil {
 			s.receiver.recordRequest("logs", "protobuf", "error", 0)

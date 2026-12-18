@@ -305,14 +305,16 @@ func (db *DB) store(index string) (*colstore.Store, error) {
 func (db *DB) AppendRows(index string, lines []byte, in colstore.Intake) (colstore.Appended, error) {
 	s, retention, err := db.forWrite(context.Background(), index)
 	if err != nil {
-		return colstore.Appended{}, err
+		return colstore.Appended{Unprocessed: colstore.UnprocessedLines(lines)}, err
 	}
 	at := time.Now().UnixNano()
 	if in.Since == 0 && retention > 0 {
 		in.Since = at - int64(retention)
 	}
 	if s != nil {
-		return s.AppendRows(lines, at, in)
+		done, err := s.AppendRows(lines, at, in)
+		s.RecordIngest(done.IngestTotals(len(lines)))
+		return done, err
 	}
 
 	settings := storeSettings(db.cfg.Store)
@@ -324,18 +326,35 @@ func (db *DB) AppendRows(index string, lines []byte, in colstore.Intake) (colsto
 	}
 	s, settings, err = db.create(index, settings, nil)
 	if err != nil {
-		return colstore.Appended{}, err
+		return colstore.Appended{Unprocessed: colstore.UnprocessedLines(lines)}, err
 	}
 	done, err := s.AppendRows(rest, at, in)
 	done.Rejected += skipped.Rejected
 	done.Expired += skipped.Expired
+	s.RecordIngest(done.IngestTotals(len(lines)))
 
 	return done, err
+}
+
+// RecordIngest attributes events refused before admission to an existing
+// index. Refusals alone never create an index.
+func (db *DB) RecordIngest(index string, totals colstore.IngestTotals) {
+	if s, _ := db.store(index); s != nil {
+		s.RecordIngest(totals)
+	}
 }
 
 // Load makes the rows of fill visible together, creating a missing index
 // only if the load commits rows. See colstore.Store.Load.
 func (db *DB) Load(ctx context.Context, index string, since int64, cores int, fill func(*colstore.Loader) error) error {
+	return db.LoadWithStats(ctx, index, since, cores, func(l *colstore.Loader) (colstore.IngestTotals, error) {
+		return colstore.IngestTotals{}, fill(l)
+	})
+}
+
+// LoadWithStats records the input reported by fill on the store that commits
+// the load. A concurrent drop can release its name for another store.
+func (db *DB) LoadWithStats(ctx context.Context, index string, since int64, cores int, fill func(*colstore.Loader) (colstore.IngestTotals, error)) error {
 	s, retention, err := db.forWrite(ctx, index)
 	if err != nil {
 		return err
@@ -343,8 +362,18 @@ func (db *DB) Load(ctx context.Context, index string, since int64, cores int, fi
 	if since == 0 && retention > 0 {
 		since = time.Now().Add(-retention).UnixNano()
 	}
+	var totals colstore.IngestTotals
+	load := func(l *colstore.Loader) error {
+		var err error
+		totals, err = fill(l)
+		return err
+	}
 	if s != nil {
-		return s.Load(ctx, since, cores, fill)
+		if err := s.Load(ctx, since, cores, load); err != nil {
+			return err
+		}
+		s.RecordIngest(totals)
+		return nil
 	}
 
 	settings := storeSettings(db.cfg.Store)
@@ -355,13 +384,16 @@ func (db *DB) Load(ctx context.Context, index string, since int64, cores int, fi
 		if err != nil {
 			return false, err
 		}
-		err = staged.Load(ctx, since, cores, fill)
+		err = staged.Load(ctx, since, cores, load)
 		snap := staged.Table().Snapshot()
 		kept := len(snap.Parts()) != 0
 		snap.Release()
 
 		return kept, errors.Join(err, staged.Close())
 	})
+	if err == nil && s != nil {
+		s.RecordIngest(totals)
+	}
 
 	return err
 }
@@ -551,6 +583,7 @@ type IndexStats struct {
 	// BufferedBytes counts input bytes waiting for a committed flush.
 	BufferedBytes int64
 	Removed       colstore.RemovalTotals
+	Ingested      colstore.IngestTotals
 	// FilterBytes is the part of Bytes that the token filters take.
 	FilterBytes int64
 	Parts       int
@@ -630,6 +663,7 @@ func (db *DB) Index(name string) (IndexStats, bool) {
 	st.Merges, st.RunsToMerge = s.MergeState()
 	st.Writes = s.Writes()
 	st.Removed = s.Removed()
+	st.Ingested = s.Ingested()
 	first, last := buffered.First, buffered.Last
 	for _, h := range snap.Parts() {
 		if st.Rows == 0 || h.MinTime < first {

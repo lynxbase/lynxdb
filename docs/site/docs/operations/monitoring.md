@@ -116,6 +116,18 @@ lynxdb indexes                # events, bytes, parts, retention and time range p
 
 Scrape `GET /metrics` for server metrics, including the Go runtime and process series. When authentication is off, the response also includes index names. When authentication is on, supply a [scrape key](#scrape-configuration) with `query` or `admin` scope to include index names. A request without a key still returns server metrics. An invalid key returns `401`, and an ingest-only key returns `403`.
 
+### HTTP requests
+
+Use `sum by (route, status) (rate(lynxdb_http_requests_total{status=~"429|5.."}[5m]))` to see which routes are refusing requests or returning server errors.
+
+| Metric | Labels | Description |
+|---|---|---|
+| `lynxdb_http_requests_total` | `route`, `method`, `status` | Completed requests, including early rejections |
+| `lynxdb_http_request_duration_seconds` | `route` | Time to serve the request, including streaming the response (histogram) |
+| `lynxdb_http_requests_in_flight` | | Requests currently being served, including the scrape itself |
+
+The API and OTLP HTTP listeners report route patterns such as `/api/v1/query/jobs/{id}` and `/{index}/_bulk`. Unknown routes use `unmatched` and nonstandard methods use `OTHER`. The counters include `/health`, `/ready` and `/metrics`. Each scrape sees the count of earlier completed scrapes.
+
 ### Storage and retention
 
 Use `count by (version) (lynxdb_build_info)` to check the versions running across servers. Each server reports a value of 1. A local build, for example, reports `lynxdb_build_info{version="dev"} 1`.
@@ -147,6 +159,9 @@ Each series below carries an `index` label. Dropping an index removes its series
 
 | Metric | What it measures |
 |---|---|
+| `lynxdb_ingest_index_events_total` | Events accepted into this index |
+| `lynxdb_ingest_index_bytes_total` | [Ingest bytes](#ingest) submitted to this index |
+| `lynxdb_ingest_index_refused_total` | Refused events attributed to this index |
 | `lynxdb_storage_events` | Events visible to queries, including buffered events |
 | `lynxdb_storage_bytes` | Bytes in committed parts |
 | `lynxdb_storage_parts` | Committed parts |
@@ -172,9 +187,19 @@ Use the PromQL expression `lynxdb_health_reason == 1` to alert on each active pr
 
 ### Ingest
 
+Compare `rate(lynxdb_ingest_protocol_events_total[5m])` across `native` (NDJSON, raw or Parquet), `bulk` (Elasticsearch bulk and single documents), `hec`, `otlp` (HTTP and gRPC) and `syslog`. [Index counters](#per-index-metrics) use the destination index. For example, HEC writes to `main` even when its payload names a Splunk index.
+
+Protocol and index byte counters measure NDJSON submitted to the database, including line separators and refused rows, plus the size of successfully loaded Parquet files. Receivers convert events to NDJSON before counting bytes. Bulk action lines are excluded.
+
+Refusal counters include invalid records, expired events and events the database could not accept. Requests rejected before the server can count events appear in HTTP metrics. Refusals alone never create an index. Use protocol totals to include events with no live destination index.
+
 | Metric | Labels | Description |
 |--------|--------|-------------|
-| `lynxdb_ingest_events_total` | | Events ingested |
+| `lynxdb_ingest_protocol_events_total` | `protocol` | Events accepted by the database |
+| `lynxdb_ingest_protocol_bytes_total` | `protocol` | Input bytes by protocol |
+| `lynxdb_ingest_protocol_refused_total` | `protocol` | Events refused by a receiver or the database |
+| `lynxdb_ingest_request_duration_seconds` | `protocol` | HTTP request time, gRPC log export handler time or syslog batch processing time (histogram) |
+| `lynxdb_ingest_events_total` | | Events reported by successful ingest batches, including expired events in bulk and receiver batches |
 | `lynxdb_ingest_events_expired_total` | | Events refused for being older than the retention |
 | `lynxdb_ingest_batches_total` | | Batches ingested |
 | `lynxdb_ingest_bytes_total` | | NDJSON bytes taken by `/api/v1/ingest`, `/api/v1/ingest/raw` and the bulk routes |
@@ -196,8 +221,12 @@ Use the PromQL expression `lynxdb_health_reason == 1` to alert on each active pr
 
 ### Queries
 
+Use `sum by (reason) (increase(lynxdb_query_rejections_total[5m]))` to separate query concurrency refusals (`TOO_MANY_REQUESTS`) from per-IP rate limits (`RATE_LIMITED`) and invalid queries such as `SYNTAX_ERROR`. Rejections count the final 4xx response from query, stream and explain requests. Polling a job does not count as another query.
+
 | Metric | Labels | Description |
 |--------|--------|-------------|
+| `lynxdb_queries_running` | | Admitted queries, including background jobs and streams |
+| `lynxdb_query_rejections_total` | `reason` | Query requests rejected with a 4xx response |
 | `lynxdb_query_duration_seconds` | `result_type` (`events`, `aggregate`) | Query duration (histogram) |
 | `lynxdb_query_errors_total` | `type` | Failed queries by error code, including `QUERY_TIMEOUT` |
 

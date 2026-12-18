@@ -242,6 +242,10 @@ func TestAuth_OTLPListenersCheckKeys(t *testing.T) {
 	if got := storedRows(srv); got != 2 {
 		t.Fatalf("stored rows = %d, want the two sent with an ingest key", got)
 	}
+	m := gatherMetrics(t, srv.promMetrics)
+	assertCounterVecLabelValue(t, m, "lynxdb_ingest_protocol_events_total", "protocol", "otlp", 2)
+	// Four HTTP requests and one gRPC export that reached the log service.
+	assertHistogramCount(t, m, "lynxdb_ingest_request_duration_seconds", 5)
 }
 
 func TestRoutes_PrefixedDuplicatesAreGone(t *testing.T) {

@@ -197,7 +197,9 @@ func TestLowSpaceRefusesIngest(t *testing.T) {
 	if data := getData(t, base+"/api/v1/status"); data["health"] != "degraded" || !reflect.DeepEqual(data["reasons"], []any{lowSpaceReason}) {
 		t.Fatalf("status: %v", data)
 	}
-	for _, m := range gatherMetrics(t, srv.promMetrics)["lynxdb_health_reason"].GetMetric() {
+	metrics := gatherMetrics(t, srv.promMetrics)
+	assertCounterVecLabelValue(t, metrics, "lynxdb_ingest_protocol_refused_total", "protocol", "native", 2)
+	for _, m := range metrics["lynxdb_health_reason"].GetMetric() {
 		if m.Label[0].GetValue() == "low_disk_space" && m.GetGauge().GetValue() == 1 {
 			return
 		}

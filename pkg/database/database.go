@@ -178,11 +178,13 @@ func (db *DB) AppendLines(index string, lines []byte) (colstore.Appended, error)
 }
 
 func (db *DB) appendRows(index string, lines []byte, in colstore.Intake) (colstore.Appended, error) {
-	if db.pressure.Load() != nil {
-		return colstore.Appended{}, ErrLowSpace
-	}
 	if index == "" {
 		index = DefaultSource
+	}
+	if db.pressure.Load() != nil {
+		done := colstore.Appended{Unprocessed: colstore.UnprocessedLines(lines)}
+		db.core.RecordIngest(index, done.IngestTotals(len(lines)))
+		return done, ErrLowSpace
 	}
 	done, err := db.core.AppendRows(index, lines, in)
 	if done.Expired > 0 {
@@ -190,6 +192,11 @@ func (db *DB) appendRows(index string, lines []byte, in colstore.Intake) (colsto
 	}
 
 	return done, db.writeError(err)
+}
+
+// RecordRefused counts events a receiver refused before appending to an existing index.
+func (db *DB) RecordRefused(index string, count int64) {
+	db.core.RecordIngest(index, colstore.IngestTotals{Refused: count})
 }
 
 // Expired returns the number of events refused since the database opened

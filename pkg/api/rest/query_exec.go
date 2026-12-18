@@ -10,6 +10,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/database"
 	"github.com/lynxbase/lynxdb/pkg/engine/columnar"
 	"github.com/lynxbase/lynxdb/pkg/engine/physical"
+	"github.com/lynxbase/lynxdb/pkg/ingest/limits"
 	"github.com/lynxbase/lynxdb/pkg/mem"
 	"github.com/lynxbase/lynxdb/pkg/ppl"
 	"github.com/lynxbase/lynxdb/pkg/query"
@@ -175,6 +176,7 @@ func queryErrorMessage(code ErrorCode, err error, restricted bool) string {
 // expected tokens and hint; unsupported features answer 422, the others 400.
 func respondCompileError(w http.ResponseWriter, pe *ppl.Error) {
 	code, status := queryErrorCode(pe)
+	limits.SetErrorReason(w, string(code))
 	errObj := map[string]interface{}{
 		"code":    string(code),
 		"message": pe.Error(),

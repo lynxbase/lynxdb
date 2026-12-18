@@ -120,8 +120,9 @@ const (
 // flushes turn into sorted runs, and merges runs in the background so that
 // queries meet few of them.
 type Store struct {
-	dir  *Dir
-	opts StoreOptions
+	ingest ingestCounters
+	dir    *Dir
+	opts   StoreOptions
 	// writes counts, by tier, what the writes of parts held since the
 	// store opened.
 	writes [maxCountedTier + 1]tierCounts
@@ -455,10 +456,10 @@ type Intake struct {
 
 // Appended counts what AppendRows did with the lines of a call: Rows became
 // rows, Rejected are not JSON objects and were not kept as text, and Expired
-// were dropped for Intake.Since. Together they are every line that holds
-// more than blanks.
+// were dropped for Intake.Since. Unprocessed counts nonblank lines that
+// an error prevented the store from reading.
 type Appended struct {
-	Rows, Rejected, Expired int64
+	Rows, Rejected, Expired, Unprocessed int64
 }
 
 // FirstRow returns the lines starting at the first row a new store would
@@ -496,6 +497,7 @@ func (s *Store) AppendRows(lines []byte, at int64, in Intake) (Appended, error) 
 	s.appending.RLock()
 	defer s.appending.RUnlock()
 	if s.closed.Load() {
+		done.Unprocessed = UnprocessedLines(lines)
 		return done, ErrClosed
 	}
 	how := shred.Intake{Text: in.Text, Since: s.opts.partitionStart(in.Since)}
@@ -506,6 +508,7 @@ func (s *Store) AppendRows(lines []byte, at int64, in Intake) (Appended, error) 
 		room := s.room()
 		if room <= 0 {
 			if err := s.makeRoom(); err != nil {
+				done.Unprocessed = UnprocessedLines(lines)
 				return done, err
 			}
 

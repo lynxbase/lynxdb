@@ -34,6 +34,9 @@ func TestDiskFullStopsAllIndexesUntilWritesRecover(t *testing.T) {
 				t.Fatalf("append to %s: %+v %v", index, done, err)
 			}
 		}
+		if st, _ := db.Index("web"); st.Ingested.Refused != int64(i+1) {
+			t.Fatalf("refused during low space: %+v", st.Ingested)
+		}
 		if _, err := db.LoadParquetFrom(t.Context(), "other", strings.NewReader(""), ParquetOptions{}); !errors.Is(err, ErrLowSpace) {
 			t.Fatalf("Parquet ingest: %v", err)
 		}

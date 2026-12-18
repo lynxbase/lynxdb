@@ -320,8 +320,8 @@ func (w *rangeWorker) fillDids(c *rangeCursor) bool {
 	return true
 }
 
-// useKeyStats lets a block inside one group be counted from the part's index
-// alone; LYNXDB_BENCH_KEY_STATS=0 and tests turn it off to compare.
+// useKeyStats lets benchmarks count blocks within one group from the part's
+// index alone. Tests of ordered scans select the mode per query.
 var useKeyStats = os.Getenv("LYNXDB_BENCH_KEY_STATS") != "0"
 
 // countByIndex counts block i of p, which lies inside the range, from the
@@ -365,14 +365,14 @@ func (w *rangeWorker) countByIndex(p *part.Part, i int, repeats bool) bool {
 // countStream is countUsers for a range with one stream, where equal dids
 // are adjacent and the part's index tells whether a block starts with the
 // did of the row before it.
-func (w *rangeWorker) countStream(c *rangeCursor, b *part.Block) error {
+func (w *rangeWorker) countStream(c *rangeCursor, b *part.Block, keyStats bool) error {
 	for {
 		p, i, whole, ok := c.r.Peek()
 		if !ok {
 			return nil
 		}
 		repeats := c.r.Shared() > w.didPath
-		if whole && useKeyStats && w.countByIndex(p, i, repeats) {
+		if whole && keyStats && w.countByIndex(p, i, repeats) {
 			c.r.Skip()
 
 			continue
@@ -487,10 +487,10 @@ func (w *rangeWorker) hashSpans(cursors []*rangeCursor, b *part.Block) error {
 
 // countUsers adds to the worker's groups the rows of kr and the distinct
 // dids among them.
-func (w *rangeWorker) countUsers(kr *KeyRange, b *part.Block) error {
+func (w *rangeWorker) countUsers(kr *KeyRange, b *part.Block, keyStats bool) error {
 	cursors := w.start(kr)
 	if len(cursors) == 1 {
-		return w.countStream(cursors[0], b)
+		return w.countStream(cursors[0], b, keyStats)
 	}
 	for _, c := range cursors {
 		c.r.Prepare(b)
@@ -557,18 +557,18 @@ func (w *rangeWorker) countUsers(kr *KeyRange, b *part.Block) error {
 }
 
 // eventsWithUsersOrdered is Q2 over parts ordered by the filter paths, the
-// collection and the did.
-func eventsWithUsersOrdered(snap *Snapshot, plan *KeyPlan, workers int) ([]eventCount, error) {
+// collection and the did. It also returns the number of blocks this scan decoded.
+func eventsWithUsersOrdered(snap *Snapshot, plan *KeyPlan, workers int, keyStats bool) ([]eventCount, int64, error) {
 	// One stream is cut at block borders, so that every block inside one
 	// group can be counted from the index of its part.
 	scan := plan.BlockRanges(rangeCount(plan, workers))
 	ws := newRangeWorkers(scan, workers, len(createdKey.Paths), len(createdKey.Paths)+1, 0)
 	defer freeRangeWorkers(ws)
 	err := scan.Run(context.Background(), workers, func(n int, kr *KeyRange, b *part.Block) error {
-		return ws[n].countUsers(kr, b)
+		return ws[n].countUsers(kr, b, keyStats)
 	})
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	recordRanges(snap, plan, scan, ws)
 	merged := map[string]*eventCount{}
@@ -583,7 +583,7 @@ func eventsWithUsersOrdered(snap *Snapshot, plan *KeyPlan, workers int) ([]event
 		}
 	}
 
-	return sortedCounts(merged), nil
+	return sortedCounts(merged), scan.Decoded.Load(), nil
 }
 
 // loadSpans moves c to its next block that has a post with a did and a time
@@ -758,14 +758,14 @@ func TestUsersOfOneStreamAreCountedFromTheIndex(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, workers := range []int{1, 3, 16} {
-		got, err := eventsWithUsersOrdered(snap, plan, workers)
+		got, read, err := eventsWithUsersOrdered(snap, plan, workers, true)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if !reflect.DeepEqual(got, want) {
 			t.Errorf("%d workers:\n got  %v\n want %v", workers, got, want)
 		}
-		if read := benchScan.opened.Load(); read != mixed {
+		if read != mixed {
 			t.Errorf("%d workers: %d blocks read, %d hold several collections", workers, read, mixed)
 		}
 	}
@@ -821,16 +821,14 @@ func TestOrderedQueriesMatchHashed(t *testing.T) {
 				label := fmt.Sprintf("merged %v, %d runs, %d workers", merged, runs, workers)
 				var read [2]int64
 				for i, stats := range []bool{true, false} {
-					useKeyStats = stats
-					gotUsers, err := eventsWithUsersOrdered(snap, users, workers)
-					useKeyStats = true
+					gotUsers, decoded, err := eventsWithUsersOrdered(snap, users, workers, stats)
 					if err != nil {
 						t.Fatal(err)
 					}
 					if !reflect.DeepEqual(gotUsers, wantUsers) {
 						t.Errorf("%s, key statistics %v:\n got  %v\n want %v", label, stats, gotUsers, wantUsers)
 					}
-					read[i] = benchScan.opened.Load()
+					read[i] = decoded
 				}
 				// One stream leaves most blocks to the index.
 				if single := merged || runs == 1; single && read[0] > read[1]/2 || !single && read[0] != read[1] {

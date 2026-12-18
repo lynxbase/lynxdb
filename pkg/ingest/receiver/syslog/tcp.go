@@ -89,7 +89,7 @@ func (r *Receiver) handleTCPConn(conn net.Conn) {
 		msg, err := fr.Next()
 		if err != nil {
 			if errors.Is(err, errFrameTooLarge) {
-				r.metrics.IncDropped("tcp", "toolarge")
+				r.metrics.oversized("tcp", cfg.Index)
 				continue
 			}
 			if isTimeout(err) && len(batch) > 0 {
