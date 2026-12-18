@@ -220,17 +220,23 @@ func TestRetentionMetricsAfterRestart(t *testing.T) {
 	srv, stop = startTestServerWithConfig(t, cfg)
 	defer stop()
 	deadline := time.Now().Add(5 * time.Second)
-	for {
-		m := gatherMetrics(t, srv.promMetrics)
-		events := m["lynxdb_retention_size_events_total"].GetMetric()[0].GetCounter().GetValue()
-		bytes := m["lynxdb_retention_size_bytes_total"].GetMetric()[0].GetCounter().GetValue()
-		if events == 2 && bytes == float64(st.Bytes) {
-			break
-		}
+	for srv.db.RetentionStats().Passes == 0 {
 		if time.Now().After(deadline) {
-			t.Fatalf("removed %v events and %v bytes, want 2 and %d", events, bytes, st.Bytes)
+			t.Fatal("startup retention pass did not finish")
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+	m := gatherMetrics(t, srv.promMetrics)
+	assertCounterValue(t, m, "lynxdb_retention_size_events_total", 2)
+	assertCounterValue(t, m, "lynxdb_retention_size_bytes_total", float64(st.Bytes))
+	assertCounterValue(t, m, "lynxdb_retention_passes_total", 1)
+	assertCounterValue(t, m, "lynxdb_retention_passes_failed_total", 0)
+	if got := m["lynxdb_retention_last_pass_timestamp_seconds"].GetMetric()[0].GetGauge().GetValue(); got <= 0 || got > float64(time.Now().Unix()) {
+		t.Fatalf("last pass timestamp %v", got)
+	}
+	for name, want := range map[string]float64{"events_removed_total": 2, "partitions_removed_total": 1, "bytes_removed_total": float64(st.Bytes)} {
+		assertCounterValue(t, m, "lynxdb_retention_"+name, want)
+		assertCounterVecLabelValue(t, m, "lynxdb_retention_index_"+name, "index", "web", want)
 	}
 	if got := getData(t, "http://"+srv.Addr()+"/api/v1/indexes/web"); got["bytes"] != float64(0) || got["events"] != float64(0) {
 		t.Fatalf("after retention: %v", got)

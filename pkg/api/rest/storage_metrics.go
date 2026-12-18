@@ -1,0 +1,130 @@
+package rest
+
+import (
+	"math"
+	"net/http"
+
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
+
+	"github.com/lynxbase/lynxdb/pkg/auth"
+	"github.com/lynxbase/lynxdb/pkg/database"
+)
+
+// Keep index names out of the public registry when authentication is on.
+// Anonymous scrapes skip per-index merge planning.
+func (s *Server) metricsHandler() http.Handler {
+	public := s.promMetrics.Handler()
+	if s.keyStore == nil {
+		s.indexRegistry = s.promMetrics.registry
+		return public
+	}
+	s.indexRegistry = prometheus.NewRegistry()
+	full := promhttp.HandlerFor(prometheus.Gatherers{s.promMetrics.registry, s.indexRegistry}, promhttp.HandlerOpts{})
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Add("Vary", "Authorization")
+		w.Header().Set("Cache-Control", "no-store")
+		if auth.KeyInfoFromContext(r.Context()) == nil {
+			public.ServeHTTP(w, r)
+			return
+		}
+		if s.requireScope(w, r, auth.ScopeQuery, auth.ScopeAdmin) {
+			full.ServeHTTP(w, r)
+		}
+	})
+}
+
+func (pm *PrometheusMetrics) registerStorage(db *database.DB) {
+	pm.registry.MustRegister(retentionCollector{db})
+	pm.registry.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+		Name: "lynxdb_storage_pending_write_bytes",
+		Help: "Input bytes awaiting a committed flush across all indexes.",
+	}, func() float64 { return float64(db.BufferedBytes()) }))
+	pm.registry.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+		Name: "lynxdb_storage_free_bytes",
+		Help: "Bytes available to the server on the index volume.",
+	}, func() float64 {
+		free, err := db.FreeSpace()
+		if err != nil {
+			return math.NaN()
+		}
+		return float64(free)
+	}))
+}
+
+var (
+	retentionPasses     = prometheus.NewDesc("lynxdb_retention_passes_total", "Completed retention passes, including failures.", nil, nil)
+	retentionFailed     = prometheus.NewDesc("lynxdb_retention_passes_failed_total", "Passes that failed on at least one index.", nil, nil)
+	retentionFinished   = prometheus.NewDesc("lynxdb_retention_last_pass_timestamp_seconds", "Unix time of the last completed retention pass, or zero before the first.", nil, nil)
+	retentionEvents     = prometheus.NewDesc("lynxdb_retention_events_removed_total", "Events removed by retention.", nil, nil)
+	retentionPartitions = prometheus.NewDesc("lynxdb_retention_partitions_removed_total", "Partitions removed by retention.", nil, nil)
+	retentionBytes      = prometheus.NewDesc("lynxdb_retention_bytes_removed_total", "Committed part bytes removed by retention.", nil, nil)
+)
+
+type retentionCollector struct{ db *database.DB }
+
+func (c retentionCollector) Describe(ch chan<- *prometheus.Desc) {
+	prometheus.DescribeByCollect(c, ch)
+}
+
+func (c retentionCollector) Collect(ch chan<- prometheus.Metric) {
+	st := c.db.RetentionStats()
+	var finished int64
+	if !st.LastFinished.IsZero() {
+		finished = st.LastFinished.Unix()
+	}
+	ch <- prometheus.MustNewConstMetric(retentionPasses, prometheus.CounterValue, float64(st.Passes))
+	ch <- prometheus.MustNewConstMetric(retentionFailed, prometheus.CounterValue, float64(st.FailedPasses))
+	ch <- prometheus.MustNewConstMetric(retentionFinished, prometheus.GaugeValue, float64(finished))
+	ch <- prometheus.MustNewConstMetric(retentionEvents, prometheus.CounterValue, float64(st.Events))
+	ch <- prometheus.MustNewConstMetric(retentionPartitions, prometheus.CounterValue, float64(st.Partitions))
+	ch <- prometheus.MustNewConstMetric(retentionBytes, prometheus.CounterValue, float64(st.Bytes))
+}
+
+const maxMetricIndexes = 100
+
+func indexDesc(name, help string) *prometheus.Desc {
+	return prometheus.NewDesc("lynxdb_"+name, help, []string{"index"}, nil)
+}
+
+var (
+	indexesOmitted         = prometheus.NewDesc("lynxdb_storage_indexes_omitted", "Indexes outside the per-scrape limit.", nil, nil)
+	indexEvents            = indexDesc("storage_events", "Events visible to queries, including buffered rows.")
+	indexBytes             = indexDesc("storage_bytes", "Bytes of committed parts.")
+	indexParts             = indexDesc("storage_parts", "Committed parts.")
+	indexMerges            = indexDesc("storage_merges_running", "Merges in progress.")
+	indexRuns              = indexDesc("storage_runs_to_merge", "Sorted runs waiting to merge.")
+	indexBuffered          = indexDesc("storage_buffered_bytes", "Input bytes of accepted rows awaiting a committed flush.")
+	indexRemovedEvents     = indexDesc("retention_index_events_removed_total", "Events removed by retention from this index.")
+	indexRemovedPartitions = indexDesc("retention_index_partitions_removed_total", "Partitions removed by retention from this index.")
+	indexRemovedBytes      = indexDesc("retention_index_bytes_removed_total", "Committed part bytes removed by retention from this index.")
+)
+
+// Each scrape owns its slice and labels. Dropped indexes leave no series
+// behind in the server, even if clients keep creating new names.
+type indexCollector struct{ db *database.DB }
+
+func (c indexCollector) Describe(ch chan<- *prometheus.Desc) {
+	for _, d := range []*prometheus.Desc{
+		indexesOmitted, indexEvents, indexBytes, indexParts, indexMerges, indexRuns, indexBuffered,
+		indexRemovedEvents, indexRemovedPartitions, indexRemovedBytes,
+	} {
+		ch <- d
+	}
+}
+
+func (c indexCollector) Collect(ch chan<- prometheus.Metric) {
+	stats, omitted := c.db.LargestIndexes(maxMetricIndexes)
+	ch <- prometheus.MustNewConstMetric(indexesOmitted, prometheus.GaugeValue, float64(omitted))
+	for _, st := range stats {
+		ch <- prometheus.MustNewConstMetric(indexEvents, prometheus.GaugeValue, float64(st.Rows), st.Name)
+		ch <- prometheus.MustNewConstMetric(indexBytes, prometheus.GaugeValue, float64(st.Bytes), st.Name)
+		ch <- prometheus.MustNewConstMetric(indexParts, prometheus.GaugeValue, float64(st.Parts), st.Name)
+		ch <- prometheus.MustNewConstMetric(indexMerges, prometheus.GaugeValue, float64(st.Merges), st.Name)
+		ch <- prometheus.MustNewConstMetric(indexRuns, prometheus.GaugeValue, float64(st.RunsToMerge), st.Name)
+		ch <- prometheus.MustNewConstMetric(indexBuffered, prometheus.GaugeValue, float64(st.BufferedBytes), st.Name)
+		ch <- prometheus.MustNewConstMetric(indexRemovedEvents, prometheus.CounterValue, float64(st.Removed.Events), st.Name)
+		ch <- prometheus.MustNewConstMetric(indexRemovedPartitions, prometheus.CounterValue, float64(st.Removed.Partitions), st.Name)
+		ch <- prometheus.MustNewConstMetric(indexRemovedBytes, prometheus.CounterValue, float64(st.Removed.Bytes), st.Name)
+	}
+}

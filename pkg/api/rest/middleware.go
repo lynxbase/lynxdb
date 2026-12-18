@@ -104,8 +104,9 @@ func RequestIDMiddleware(next http.Handler) http.Handler {
 }
 
 // KeyAuthMiddleware checks the API key of every request when a KeyStore is
-// provided, except on /health, /ready, /metrics and the Splunk HEC routes, which
-// check their own Authorization: Splunk header. Supports three schemes:
+// provided. The probes need no key, /metrics accepts an optional key and
+// Splunk HEC routes check their own Authorization: Splunk header. Supports
+// three schemes:
 //
 //   - Bearer <token>          — standard LynxDB token
 //   - ApiKey <base64(id:secret)> — Elasticsearch/Filebeat compatible
@@ -121,7 +122,7 @@ func KeyAuthMiddleware(ks *auth.KeyStore, next http.Handler) http.Handler {
 	}
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if keyAuthExempt(r.URL.Path) {
+		if keyAuthExempt(r.URL.Path) || (r.URL.Path == "/metrics" && r.Header.Get("Authorization") == "") {
 			next.ServeHTTP(w, r)
 
 			return
@@ -140,12 +141,11 @@ func KeyAuthMiddleware(ks *auth.KeyStore, next http.Handler) http.Handler {
 }
 
 // keyAuthExempt reports whether a path is served without an API key: the
-// probes, and the Splunk HEC routes, whose handlers check the key in the
-// Authorization: Splunk header. Every other path, including unknown ones,
-// needs a key.
+// probes and the Splunk HEC routes, whose handlers check the key in the
+// Authorization: Splunk header. Metrics accept an optional key for index labels.
 func keyAuthExempt(path string) bool {
 	switch path {
-	case "/health", "/ready", "/metrics",
+	case "/health", "/ready",
 		"/services/collector", "/services/collector/event", "/services/collector/raw",
 		"/services/collector/ack", "/services/collector/health":
 		return true
@@ -177,11 +177,10 @@ func authenticate(ks *auth.KeyStore, header string) (*auth.KeyInfo, error) {
 	return info, nil
 }
 
-// respondAuthError answers a request without a valid key. Outside /api/ the
-// routes serve Elasticsearch clients, which get the error and the challenges
-// Elasticsearch sends; some clients send Basic credentials only after one.
+// Elasticsearch clients get the challenges Elasticsearch sends. Some
+// clients send Basic credentials only after a challenge.
 func respondAuthError(w http.ResponseWriter, r *http.Request, err error) {
-	if !strings.HasPrefix(r.URL.Path, "/api/") {
+	if r.URL.Path != "/metrics" && !strings.HasPrefix(r.URL.Path, "/api/") {
 		setESHeaders(w)
 		w.Header().Add("WWW-Authenticate", `Basic realm="lynxdb", charset="UTF-8"`)
 		w.Header().Add("WWW-Authenticate", "ApiKey")

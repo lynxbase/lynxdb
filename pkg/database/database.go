@@ -251,6 +251,14 @@ func (db *DB) Sync() error { return db.writeError(db.core.Sync()) }
 // SyncIndex makes the events appended to index so far durable.
 func (db *DB) SyncIndex(index string) error { return db.writeError(db.core.SyncIndex(index)) }
 
+// BufferedBytes counts input bytes waiting for a committed flush across all indexes.
+func (db *DB) BufferedBytes() int64 { return db.core.BufferedBytes() }
+
+// LargestIndexes returns statistics for the largest indexes and the number omitted.
+func (db *DB) LargestIndexes(limit int) ([]columnar.IndexStats, int) {
+	return db.core.LargestIndexes(limit)
+}
+
 // Stats describes every index in the order of their names.
 func (db *DB) Stats() []columnar.IndexStats { return db.core.Stats() }
 

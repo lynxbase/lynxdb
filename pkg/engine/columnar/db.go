@@ -536,9 +536,43 @@ type IndexStats struct {
 	Settings Settings
 }
 
-// Stats describes every index, in the order of their names.
-func (db *DB) Stats() []IndexStats {
+// BufferedBytes counts accepted input awaiting a committed flush across
+// all indexes, including those with no disk parts.
+func (db *DB) BufferedBytes() int64 {
+	var total int64
+	for _, s := range db.all() {
+		snap, buffered := s.StatsSnapshot()
+		snap.Release()
+		total += buffered.Bytes
+	}
+	return total
+}
+
+// LargestIndexes describes up to limit indexes by committed bytes and
+// reports how many were omitted. Equal sizes favor earlier names.
+func (db *DB) LargestIndexes(limit int) ([]IndexStats, int) {
 	names := db.Names()
+	if limit <= 0 {
+		return nil, len(names)
+	}
+	if len(names) <= limit {
+		return db.stats(names), 0
+	}
+	// Rank by part size before computing merge plans and tier statistics.
+	sizes := make(map[string]int64, len(names))
+	for _, name := range names {
+		if s, _ := db.store(name); s != nil {
+			_, sizes[name] = partsAndBytes(s)
+		}
+	}
+	sort.SliceStable(names, func(i, j int) bool { return sizes[names[i]] > sizes[names[j]] })
+	return db.stats(names[:limit]), len(names) - limit
+}
+
+// Stats describes every index, in the order of their names.
+func (db *DB) Stats() []IndexStats { return db.stats(db.Names()) }
+
+func (db *DB) stats(names []string) []IndexStats {
 	out := make([]IndexStats, 0, len(names))
 	for _, name := range names {
 		if st, ok := db.Index(name); ok {

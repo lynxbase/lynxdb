@@ -46,16 +46,22 @@ func (db *DB) watchSpace() {
 	}
 }
 
-// Only the monitor samples the filesystem. Admission and health probes
-// never wait for a disk operation. A concurrent failed write replaces p
-// so a sample taken before the failure cannot reopen admission.
+// FreeSpace samples the bytes available to this process on the index volume.
+// A metrics scrape must not change the admission decision.
+func (db *DB) FreeSpace() (uint64, error) {
+	return freeSpace(db.core.Dir())
+}
+
+// Admission and health probes never wait for a disk operation.
+// A concurrent failed write replaces p so a sample taken before the
+// failure cannot reopen admission.
 func (db *DB) checkSpace() {
 	p := db.pressure.Load()
 	minFree := db.cfg.MinFreeSpace
 	if p == nil && minFree <= 0 {
 		return
 	}
-	free, err := freeSpace(db.core.Dir())
+	free, err := db.FreeSpace()
 	db.spaceUnknown.Store(err != nil)
 	if err != nil {
 		return
@@ -77,7 +83,7 @@ func (db *DB) checkSpace() {
 		if err := probeWrite(db.core.Dir()); err != nil {
 			return
 		}
-		free, err = freeSpace(db.core.Dir())
+		free, err = db.FreeSpace()
 		if err != nil || free == 0 || free < uint64(minFree) {
 			return
 		}
