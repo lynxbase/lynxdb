@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/csv"
 	"encoding/json"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -240,9 +241,12 @@ func TestSingleValueFormatter_MultiRow_FallsBackToTable(t *testing.T) {
 
 // TSVFormatter edge cases
 
-func TestTSVFormatter_FieldsWithTabs_Escaped(t *testing.T) {
+func TestTSVFormatter_QuotedFields(t *testing.T) {
+	const column = "log\tmessage"
 	rows := []map[string]interface{}{
-		{"msg": "col1\tcol2", "count": 1},
+		{"id": 1, column: "col1\tcol2"},
+		{"id": 2, column: "line 1\nline \"2\""},
+		{"id": 3, column: `"quoted"`},
 	}
 
 	var buf bytes.Buffer
@@ -252,15 +256,20 @@ func TestTSVFormatter_FieldsWithTabs_Escaped(t *testing.T) {
 		t.Fatalf("Format: %v", err)
 	}
 
-	lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
-	if len(lines) != 2 {
-		t.Fatalf("expected 2 lines (header + 1 row), got %d", len(lines))
+	reader := csv.NewReader(&buf)
+	reader.Comma = '\t'
+	got, err := reader.ReadAll()
+	if err != nil {
+		t.Fatal(err)
 	}
-
-	// The header should have exactly one tab (two columns).
-	headerTabs := strings.Count(lines[0], "\t")
-	if headerTabs != 1 {
-		t.Errorf("header should have 1 tab (2 cols), got %d tabs: %q", headerTabs, lines[0])
+	want := [][]string{
+		{"id", column},
+		{"1", "col1\tcol2"},
+		{"2", "line 1\nline \"2\""},
+		{"3", `"quoted"`},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("read back %q, want %q", got, want)
 	}
 }
 
