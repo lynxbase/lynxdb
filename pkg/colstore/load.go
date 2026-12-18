@@ -419,7 +419,6 @@ func (l *Loader) mergeStagedRuns(partition int64, runs []stagedRun) (out []*Part
 	})
 
 	var srcs []*part.Part
-	var rows uint64
 	for _, r := range runs {
 		for _, pf := range r.files {
 			mp, openErr := openStagedPart(pf.tmp)
@@ -428,13 +427,29 @@ func (l *Loader) mergeStagedRuns(partition int64, runs []stagedRun) (out []*Part
 			}
 			opened = append(opened, mp)
 			srcs = append(srcs, mp.part)
-			rows += mp.part.Rows
 		}
 	}
 	if len(srcs) == 0 {
 		return nil, nil
 	}
 
+	return l.mergeStagedGroup(partition, runs, srcs)
+}
+
+// mergeStagedGroup splits only the input batch. Tier-1 outputs are never
+// merged again by Load, and commitLoad still publishes all groups together.
+func (l *Loader) mergeStagedGroup(partition int64, runs []stagedRun, srcs []*part.Part) ([]*PartFile, error) {
+	if len(runs) == 1 {
+		// Transfer the unpaired input to the surviving files before the
+		// caller unlinks the consumed inputs.
+		files := runs[0].files
+		runs[0].files = nil
+		return files, nil
+	}
+	var rows uint64
+	for _, p := range srcs {
+		rows += p.Rows
+	}
 	n := int(min(uint64(cap(l.cores)), max(1, rows/mergedPartRows)))
 	var firstErr atomic.Pointer[error]
 	beforeWrite := func() error {
@@ -455,14 +470,13 @@ func (l *Loader) mergeStagedRuns(partition int64, runs []stagedRun) (out []*Part
 	// every block once with WordIndex, part Dictionary, and Part.Level.
 	opts.Stored = func(*part.Part) bool { return false }
 	rm := &rangeMerges{
-		s:       l.s,
-		srcs:    srcs,
-		runs:    len(runs),
-		samples: part.SampleKeys(srcs, n),
-		opts:    opts,
-		meta:    PartMeta{Run: l.s.dir.NewRun(), Tier: 1, Partition: partition},
-		before:  beforeWrite,
-		stop:    func() bool { return l.mergeCtx.Err() != nil || firstErr.Load() != nil },
+		s:      l.s,
+		srcs:   srcs,
+		runs:   len(runs),
+		opts:   opts,
+		meta:   PartMeta{Run: l.s.dir.NewRun(), Tier: 1, Partition: partition},
+		before: beforeWrite,
+		stop:   func() bool { return l.mergeCtx.Err() != nil || firstErr.Load() != nil },
 		onError: func(e error) {
 			errCopy := e
 			firstErr.CompareAndSwap(nil, &errCopy)
@@ -470,86 +484,27 @@ func (l *Loader) mergeStagedRuns(partition int64, runs []stagedRun) (out []*Part
 		unparked: true,
 	}
 
-	cuts := rm.samples.Cuts(n)
-	for i := 0; i <= len(cuts); i++ {
-		r := &mergeRange{limit: &part.RangeLimit{}}
-		if i > 0 {
-			r.lo = cuts[i-1]
+	if err := rm.plan(l.mergeCtx, n); err != nil {
+		if !errors.Is(err, ErrMergeMemory) || len(runs) <= 2 {
+			return nil, err
 		}
-		if i < len(cuts) {
-			r.hi = cuts[i]
+		mid := (len(runs) + 1) / 2
+		cut := 0
+		for _, r := range runs[:mid] {
+			cut += len(r.files)
 		}
-		r.end = r.hi
-		rm.ranges = append(rm.ranges, r)
+		left, err := l.mergeStagedGroup(partition, runs[:mid], srcs[:cut])
+		if err != nil {
+			return left, err
+		}
+		right, err := l.mergeStagedGroup(partition, runs[mid:], srcs[cut:])
+		return append(left, right...), err
 	}
-	first := slices.Clone(rm.ranges)
-	var wg sync.WaitGroup
-	var stopped error
-	for _, r := range first {
-		if l.s.closed.Load() {
-			stopped = ErrClosed
-
-			break
-		}
-		if p := firstErr.Load(); p != nil {
-			stopped = *p
-
-			break
-		}
-		if err := l.s.blocks.acquireCtx(l.mergeCtx, len(runs)); err != nil {
-			stopped = err
-
-			break
-		}
-		select {
-		case l.cores <- struct{}{}:
-		case <-l.mergeCtx.Done():
-			l.s.blocks.release(len(runs))
-			stopped = l.mergeCtx.Err()
-		}
-		if stopped != nil {
-			break
-		}
-		if l.s.closed.Load() {
-			<-l.cores
-			l.s.blocks.release(len(runs))
-			stopped = ErrClosed
-
-			break
-		}
-		if p := firstErr.Load(); p != nil {
-			<-l.cores
-			l.s.blocks.release(len(runs))
-			stopped = *p
-
-			break
-		}
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			defer func() {
-				<-l.cores
-				l.s.blocks.release(len(runs))
-			}()
-			rm.work(r)
-		}()
-	}
-	if stopped == nil {
-		rm.mu.Lock()
-		rm.started = true
-		rm.mu.Unlock()
-	}
-	wg.Wait()
-	out = rm.files
-	err = errors.Join(append(rm.errs, stopped)...)
-	if err == nil && l.s.closed.Load() {
-		err = ErrClosed
-	}
+	err := rm.run(l.mergeCtx, l.cores)
 	if err == nil {
 		err = l.mergeCtx.Err()
 	}
-
-	return out, err
+	return rm.files, err
 }
 
 // finish writes the batches left, waits for every write, runs one final
@@ -644,6 +599,8 @@ func (s *Store) Load(ctx context.Context, since int64, cores int, fill func(*Loa
 	}
 	mergeCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	stopClose := context.AfterFunc(s.mergeCtx, cancel)
+	defer stopClose()
 	stagedMerges := s.opts.MergeFanIn >= 2
 	l := &Loader{
 		s: s, ctx: ctx, mergeCtx: mergeCtx, cancel: cancel,

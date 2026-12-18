@@ -106,7 +106,7 @@ func BenchmarkCompactSparse(b *testing.B) {
 
 func benchmarkCompactSparse(b *testing.B, fields int) {
 	b.Helper()
-	opts := StoreOptions{MergeBlocks: 2, MergeFanIn: -1, BlockRows: sparse.Rows}
+	opts := StoreOptions{MergeFanIn: -1, BlockRows: sparse.Rows}
 	template := b.TempDir()
 	d, err := OpenDir(template)
 	if err != nil {
