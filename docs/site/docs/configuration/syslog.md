@@ -65,7 +65,7 @@ The flags accept `:port`, `host:port`, a bare port or a bare host; a missing por
 
 | Value | Behavior |
 |-------|----------|
-| `auto` | Per message: RFC 5424 when a version digit follows the `<PRI>` header, RFC 3164 for other `<PRI>` messages, raw otherwise. |
+| `auto` | Per message: RFC 5424 when a version digit follows the `<PRI>` header, RFC 3164 for other `<PRI>` messages or a timestamp followed by a host and a tag ending in `:`, raw otherwise. |
 | `rfc5424` | Parse every message as RFC 5424. |
 | `rfc3164` | Parse every message as RFC 3164 (BSD syslog). |
 | `raw` | No parsing; the message is stored in `_raw`. |
@@ -85,6 +85,8 @@ A message that fails to parse is stored as a raw event and counted in `lynxdb_sy
 | `msgid` | yes | no | MSGID |
 | `message` | yes | yes | Message text |
 | `sd_<SD-ID>_<param>` | yes | no | Structured data parameters |
+
+An RFC 3164 message without a priority, such as `Dec 10 06:55:46 LabSZ sshd[24200]: login`, gets priority 13 (`user.notice`). Its `level` is `notice`. A timestamp without a year takes the latest year in which that date and time exist and are no later than receipt. Even a timestamp a few seconds ahead of the clock goes back to a previous year.
 
 Each event also keeps the message in `_raw`, and the `key=value` pairs of the message text become fields too. The event time is the header timestamp, or the receive time when the header has none. The `sourcetype` field is `<syslog.sourcetype>:<dialect>`: `syslog:rfc5424`, `syslog:rfc3164` or `syslog:raw`.
 

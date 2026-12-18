@@ -43,6 +43,7 @@ Both modes use descending event time for a search. Use `sort` to select another 
 | `--timeout` | | `6m` for remote queries, none locally | all | Client deadline for the whole query. An explicit value also requests a server execution limit. |
 | `--copy` | | `false` | server | Copy the result rows to the clipboard as TSV |
 | `--file` | `-f` | | local | Load a file or glob pattern, or standard input for `-`, and query it in process |
+| `--input-format` | | `auto` | local | Read `text`, `json`, `ndjson`, `csv`, `tsv` or `parquet`. Cannot be combined with `--raw` |
 | `--raw` | | `false` | local | Do not detect a log format while loading |
 | `--binary-as-string` | | `false` | local | Read binary Parquet columns without a string annotation as UTF-8 text instead of hex |
 | `--source` | | file path or `stdin` | local | `source` field of the loaded text lines |
@@ -131,17 +132,26 @@ A local query may leave out the source; it then reads `main`, the index the inpu
 
 A server query has no such default, and a `|` at the start of any query must be followed by a command: `| tstats count` fails with `unknown command "tstats"`.
 
-Lines load the way [`POST /api/v1/ingest/raw`](../api/ingest.md) takes them:
+The CLI detects the input format separately for each file. Use `--input-format` for standard input or to override detection. `--format` selects the output.
+
+```bash
+lynxdb query --file people.csv 'stats avg(age)'
+cat people.tsv | lynxdb query --file - --input-format tsv --format json 'stats avg(age)'
+```
+
+Files ending in `.csv` or `.tsv` use the first row as field names. Each later row becomes one event, with numbers and empty cells handled as in [CSV ingest](./ingest.md#csv). JSON arrays yield one event per element. A JSON object can span several lines. Use [`--input-format json`](./ingest.md#json) for a mix of compact and multiline objects on standard input. For these formats and NDJSON, `--source` and `--sourcetype` fill missing fields.
+
+For text input, the CLI extracts fields while loading each line.
 
 - A line that is a JSON object is stored as it is: its members become fields, and the first of the [time fields](../configuration/storage.md#event-time) it holds becomes its time. It has no `_raw`.
 - Any other line becomes an event with the line in `_raw`, the timestamp found in the line as its time (the load time when there is none), its `key=value` pairs as fields, and the fields `source` (the file path, `stdin` or `--source`) and `sourcetype` (`--sourcetype`, absent by default).
-- The CLI reads the first 20 lines to detect a log format. When it finds Apache/Nginx combined log format, syslog or Docker JSON logs, it extracts that format's fields from the text lines as well (for combined: `client_ip`, `ident`, `user`, `timestamp`, `request`, `method`, `uri`, `protocol`, `status`, `bytes`, `referer`, `user_agent`) and says so on stderr:
+- The CLI samples up to 20 lines to detect a log format. When it finds Apache/Nginx combined log format or syslog, it extracts that format's fields from the text lines as well (for combined: `client_ip`, `ident`, `user`, `timestamp`, `request`, `method`, `uri`, `protocol`, `status`, `bytes`, `referer`, `user_agent`) and says so on stderr:
 
   ```
     ℹ Detected Combined (100% of lines); fields are extracted while loading. Use --raw to disable.
   ```
 
-`--raw` turns format detection off; the timestamp and `key=value` extraction still apply. Detection runs on the first text file that matches `--file` and applies to all of them. A line longer than 1 MiB stops the load with an error.
+`--raw` turns format detection off; the timestamp and `key=value` extraction still apply. With detection on, the CLI also recognizes individual syslog messages in plain text. The same [line limit](./ingest.md#formats) applies to local queries and CLI ingest.
 
 A Parquet file, told by its first bytes whatever its name, loads as [`POST /api/v1/ingest`](../api/ingest.md#parquet-files) loads one, with the same types: each row becomes an event, its time comes from the first of the time fields that is a column, or else from the file's first timestamp column. Only the columns that the query uses are read, so `stats count() by ServiceName` over a wide file reads one column besides the time. `--binary-as-string` reads binary columns without a string annotation as text instead of hex. `--source` and `--sourcetype` do not apply to Parquet rows.
 

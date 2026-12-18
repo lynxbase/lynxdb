@@ -24,23 +24,26 @@ With no file, or with `-`, it reads standard input. A file may be a glob pattern
 | Format | Input | Sent to |
 |--------|-------|---------|
 | `text` | Log lines. The server keeps a JSON object line as it is and turns every other line into an event with its text in `_raw`, its timestamp and its `key=value` fields. | `POST /api/v1/ingest/raw` |
+| `json` | An array or a sequence of objects, including multiline objects. | `POST /api/v1/ingest`, one object per event |
 | `ndjson` | One JSON object per line, stored as it is. | `POST /api/v1/ingest` |
 | `csv` | A header row, then one row per event. | `POST /api/v1/ingest`, one JSON object per row |
 | `esbulk` | An Elasticsearch bulk request body: action and document lines. | `POST /_bulk` |
 | `parquet` | A Parquet file, sent in one request and loaded whole or not at all. | `POST /api/v1/ingest` |
 | `auto` | The default: picks one of the above. | |
 
-`auto` takes input that starts with the bytes of a Parquet file as Parquet, whatever its name. Otherwise it goes by the file extension first: `.ndjson` and `.jsonl` are NDJSON, `.csv` is CSV, and `.tsv` is CSV with a tab delimiter. Otherwise the first non-empty line decides: an Elasticsearch bulk action line, such as `{"index":{"_index":"web"}}`, means `esbulk`, a JSON object means `ndjson`, and anything else means `text`. On a terminal the CLI says which format it picked.
+`auto` takes input that starts with the bytes of a Parquet file as Parquet, whatever its name. Otherwise it goes by the file extension first: `.ndjson` and `.jsonl` are NDJSON, `.csv` is CSV, and `.tsv` is CSV with a tab delimiter. Otherwise the first non-empty line decides: an Elasticsearch bulk action line, such as `{"index":{"_index":"web"}}`, means `esbulk`, an array or the start of a multiline object means `json`, and a complete object means `json` in a `.json` file or `ndjson` elsewhere. Other input is text. On a terminal the CLI says which format it picked.
 
-The server takes the time of an NDJSON, CSV or bulk event from the first of its [time fields](../configuration/storage.md#event-time) the event holds; the CLI does not parse timestamps.
+The CLI skips a line longer than 1 MiB (1,048,576 bytes excluding the line ending) and warns on stderr with the file name and line number. It skips the affected CSV row, JSON record or bulk action with its document. A CSV header must fit the limit. A JSON array can hold many small elements on one line. The CLI limit is fixed.
+
+The server takes the time of a JSON, NDJSON, CSV or bulk event from the first of its [time fields](../configuration/storage.md#event-time) the event holds; the CLI does not parse timestamps.
 
 ## Flags
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--format` | `auto` | Input format: `auto`, `text`, `ndjson`, `csv`, `esbulk` |
+| `--format` | `auto` | Input format: `auto`, `text`, `json`, `ndjson`, `csv`, `esbulk`, `parquet` |
 | `--index` | `main` | Target index; it is created by its first events. For `esbulk`, the index of the actions that name none |
-| `--source` | | `source` of the events: every text line, and each NDJSON or CSV event that has no `source` (`default_source` in `.lynxdbrc` applies when the flag is absent) |
+| `--source` | | `source` of the events: every text line, and each JSON, NDJSON or CSV event that has no `source` (`default_source` in `.lynxdbrc` applies when the flag is absent) |
 | `--sourcetype` | | `sourcetype` of the events, applied like `--source` |
 | `--delimiter` | `,` | CSV field delimiter, one character; `'\t'` for tab |
 | `--batch-size` | `5000` | Lines, rows or bulk actions per request, from 1 to 1,000,000; a Parquet file is one request |
@@ -61,6 +64,17 @@ zcat archive.log.gz | lynxdb ingest --sourcetype nginx
 kubectl logs deploy/api --since=1h | lynxdb ingest --source k8s-api
 lynxdb ingest huge.log --batch-size 20000
 ```
+
+## JSON
+
+An array such as `[{"age":25},{"age":30}]` gives two events. Elements that are not objects become events with a single `value` field. A sequence of objects also gives one event per object, even when an object spans several lines. For standard input, use `--format json` when the first object fits on one line and later objects span several lines.
+
+```bash
+lynxdb ingest people.json --format json --index people
+lynxdb query 'source=people | stats avg(age)'
+```
+
+The CLI sends events in batches. A JSON syntax error stops the file. Batches already accepted by the server stay stored.
 
 ## NDJSON
 
