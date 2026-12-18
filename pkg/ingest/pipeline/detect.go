@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"regexp"
 	"strings"
+
+	"github.com/lynxbase/lynxdb/pkg/ingest/syslog"
 )
 
 // DetectedFormat represents the auto-detected log format.
@@ -66,7 +68,7 @@ func DetectFormatConfidence(lines []string) FormatConfidence {
 			combinedOk++
 		}
 
-		if syslogRegex.MatchString(line) {
+		if syslogRegex.MatchString(line) || syslog.HasBSDHeader(line) {
 			syslogOk++
 		}
 
@@ -141,6 +143,11 @@ func DetectFormatWithRatio(sampleLines []string) (DetectedFormat, float64) {
 	// Find best format and its score.
 	best := FormatPlain
 	bestScore := conf.JSON
+	// Syslog messages can also contain key=value pairs.
+	if conf.Syslog > bestScore {
+		bestScore = conf.Syslog
+		best = FormatSyslog
+	}
 	if conf.Logfmt > bestScore {
 		bestScore = conf.Logfmt
 		best = FormatLogfmt
@@ -148,10 +155,6 @@ func DetectFormatWithRatio(sampleLines []string) (DetectedFormat, float64) {
 	if conf.Combined > bestScore {
 		bestScore = conf.Combined
 		best = FormatCombined
-	}
-	if conf.Syslog > bestScore {
-		bestScore = conf.Syslog
-		best = FormatSyslog
 	}
 	if conf.CSV > bestScore {
 		bestScore = conf.CSV

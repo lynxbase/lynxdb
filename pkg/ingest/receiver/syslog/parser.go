@@ -29,7 +29,7 @@ func (p *parser) parse(raw []byte, source string, receivedAt time.Time) (*event.
 	}
 	switch dialect {
 	case syslog.RFC5424, syslog.RFC3164:
-		if err := syslog.Parse(e, line, dialect, p.cfg.Location, receivedAt.In(p.cfg.Location).Year()); err != nil {
+		if err := syslog.ParseAt(e, line, dialect, receivedAt.In(p.cfg.Location)); err != nil {
 			e.ParseError = true
 			dialect = syslog.Raw
 		}

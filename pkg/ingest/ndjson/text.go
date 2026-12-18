@@ -42,16 +42,15 @@ func NewText(format string) (*Text, error) {
 }
 
 // syslogMessages reads the text of each event as a syslog message, as the
-// syslog receiver does, taking the time of an RFC 3164 message in UTC and
-// the current year. A line that is not one is left to the rest of the
-// pipeline.
+// syslog receiver does, taking the time of an RFC 3164 message in UTC.
+// Other lines are left to the rest of the pipeline.
 type syslogMessages struct{}
 
 func (syslogMessages) Process(events []*event.Event) ([]*event.Event, error) {
-	year := time.Now().UTC().Year()
+	now := time.Now().UTC()
 	for _, ev := range events {
 		if dialect := syslog.Detect(ev.Raw); dialect != syslog.Raw {
-			_ = syslog.Parse(ev, ev.Raw, dialect, time.UTC, year)
+			_ = syslog.ParseAt(ev, ev.Raw, dialect, now)
 		}
 	}
 

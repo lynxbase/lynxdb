@@ -220,12 +220,11 @@ type TimestampNormalizer struct{}
 
 func (t *TimestampNormalizer) Process(events []*event.Event) ([]*event.Event, error) {
 	now := time.Now()
-	year := now.Year()
 	for _, e := range events {
 		if !e.Time.IsZero() {
 			continue
 		}
-		if ns, ok := timestamp.Find(e.Raw, year); ok {
+		if ns, ok := timestamp.Find(e.Raw, 0); ok {
 			e.Time = time.Unix(0, ns).UTC()
 		} else {
 			e.Time = now
