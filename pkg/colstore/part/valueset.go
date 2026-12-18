@@ -150,7 +150,7 @@ func (v *valueSet) place(number uint32) uint32 { return v.rank[number] }
 
 // reserve makes room for n strings of size bytes together, so that adding
 // that many moves nothing.
-func (v *valueSet) reserve(n, size int, memory *dictionaryReservation) bool {
+func (v *valueSet) reserve(n, size int, memory *mergeReservation) bool {
 	slots := max(len(v.slots), 1024)
 	for slots < 2*n {
 		slots *= 2
@@ -298,19 +298,19 @@ func (v *valueSet) find(val []byte) (place uint32, ok bool) {
 	}
 }
 
-// DictionaryBudget grants memory for optional part dictionaries. TryAcquire
-// never waits: a merge can always keep the column in block-local form.
-type DictionaryBudget interface {
+// MergeBudget grants memory for optional dictionaries and key sampling.
+// Neither operation waits while holding a partial reservation.
+type MergeBudget interface {
 	TryAcquire(bytes int64) bool
 	Release(bytes int64)
 }
 
-type dictionaryReservation struct {
-	budget DictionaryBudget
+type mergeReservation struct {
+	budget MergeBudget
 	bytes  int64
 }
 
-func (r *dictionaryReservation) take(n int64) bool {
+func (r *mergeReservation) take(n int64) bool {
 	if n == 0 {
 		return true
 	}
@@ -322,7 +322,7 @@ func (r *dictionaryReservation) take(n int64) bool {
 	return true
 }
 
-func (r *dictionaryReservation) release(n int64) {
+func (r *mergeReservation) release(n int64) {
 	if n > 0 {
 		r.bytes -= n
 		r.budget.Release(n)

@@ -88,7 +88,7 @@ type sharedPlan struct {
 	setCodes codeMap
 	srcs     []planSource
 	// memory stays charged until the writer has emitted the dictionary.
-	memory dictionaryReservation
+	memory mergeReservation
 	pooled int
 	// numbers holds, for the blocks that a merge read into set, the number
 	// in set of every value, block after block, and numbersAt where those
@@ -227,7 +227,7 @@ var sharedPlans = mem.Pool[sharedPlan]{Reset: func(sp *sharedPlan) bool {
 	sp.numbers = sp.numbers[:0]
 	sp.numbersAt = nil
 	sp.pooled = retained + 4*(cap(sp.numbers)+cap(sp.heap)) + 8*cap(sp.from) + cap(sp.last)
-	sp.memory = dictionaryReservation{}
+	sp.memory = mergeReservation{}
 
 	return sp.pooled <= maxPlanBytes
 }}
@@ -726,7 +726,7 @@ func (w *Writer) dropPlan(sp *sharedPlan, skip bool) {
 // dropPlans gives up every plan.
 func (w *Writer) dropPlans() {
 	w.needMemory.release(w.needMemory.bytes)
-	w.needMemory = dictionaryReservation{}
+	w.needMemory = mergeReservation{}
 	for _, sp := range w.plans {
 		sp.release()
 	}

@@ -58,7 +58,7 @@ type Options struct {
 	MergeBytes int64
 	// DictionaryBudget lets merges draw dictionary memory from their
 	// store's budget. Nil uses the process limit set by SetDictionaryMemory.
-	DictionaryBudget DictionaryBudget
+	DictionaryBudget MergeBudget
 	// Skips holds, for the writers of one store, the columns that one of
 	// them found not worth sharing, which the parts they write next leave
 	// alone (ShareSkips); nil keeps no such memory from part to part.
@@ -157,7 +157,7 @@ type Writer struct {
 	planned int
 	dry     bool
 	// needMemory covers the input bitmaps held while merging a partial part.
-	needMemory dictionaryReservation
+	needMemory mergeReservation
 	// shareSeen and shareRuns serve Share.
 	shareSeen map[string]struct{}
 	shareRuns []valueRun

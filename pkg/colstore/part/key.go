@@ -131,6 +131,13 @@ type KeySamples struct {
 // sampled in proportion to its rows wherever its blocks begin; when a block
 // cannot be read, the first keys of the blocks stand for their rows instead.
 func SampleKeys(srcs []*Part, n int) *KeySamples {
+	return SampleMergeKeys(srcs, n, nil)
+}
+
+// SampleMergeKeys samples as SampleKeys does, falling back to block
+// boundaries instead of waiting for memory to decode keys. A nil budget
+// leaves sampling unbounded.
+func SampleMergeKeys(srcs []*Part, n int, budget MergeBudget) *KeySamples {
 	var parts []*Part
 	k := &KeySamples{}
 	for _, p := range srcs {
@@ -144,7 +151,16 @@ func SampleKeys(srcs []*Part, n int) *KeySamples {
 		return k
 	}
 	want := splitSamples(max(n, 2), len(parts))
-	samples, ok := sampleRows(parts, max(1, (k.total+want-1)/want))
+	if budget != nil {
+		// At most one extra sample per part at stride boundaries. Each
+		// needs a work item, a slice, ends and two copies of keySample.
+		workspace := 160 * int64(min(k.total, want+len(parts)))
+		if !budget.TryAcquire(workspace) {
+			return k
+		}
+		defer budget.Release(workspace)
+	}
+	samples, ok := sampleRows(parts, max(1, (k.total+want-1)/want), budget)
 	if !ok {
 		samples = samples[:0]
 		for _, p := range parts {
@@ -238,7 +254,7 @@ type sampledBlock struct {
 // sampleRows returns the keys of the rows at the middle of every stride rows
 // of each part, each standing for the rows of its stride, reading the blocks
 // on all cores; it reports false when a block cannot be read.
-func sampleRows(parts []*Part, stride int) ([]keySample, bool) {
+func sampleRows(parts []*Part, stride int, budget MergeBudget) ([]keySample, bool) {
 	var work []sampledBlock
 	for _, p := range parts {
 		start := 0
@@ -255,21 +271,57 @@ func sampleRows(parts []*Part, stride int) ([]keySample, bool) {
 	var next atomic.Int64
 	var failed atomic.Bool
 	var wg sync.WaitGroup
-	for range min(runtime.GOMAXPROCS(0), len(work)) {
+	workers := min(runtime.GOMAXPROCS(0), len(work))
+	var holds []mergeReservation
+	if budget != nil {
+		holds = make([]mergeReservation, workers)
+		defer func() {
+			for i := range holds {
+				holds[i].release(holds[i].bytes)
+			}
+		}()
+	}
+	for worker := range workers {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			var blk Block
 			var keys BlockKeys
 			var ends []int
+			var workspace int64
+			var hold *mergeReservation
+			if budget != nil {
+				hold = &holds[worker]
+				hold.budget = budget
+			}
 			for w := int(next.Add(1)) - 1; w < len(work) && !failed.Load(); w = int(next.Add(1)) - 1 {
 				sb := work[w]
-				if sb.p.OpenBlock(sb.block, &blk) != nil || keys.Load(&blk) != nil {
+				if hold != nil && sb.p.KeyRuns(sb.block, len(sb.p.sortKey)) == 1 {
+					// Even a very long constant key already lives in the footer.
+					rows, _, _ := sb.p.BlockStats(sb.block)
+					samples := make([]keySample, (rows-sb.offset+stride-1)/stride)
+					for i := range samples {
+						chunk := (sb.first + i) * stride
+						samples[i] = keySample{key: sb.p.firstKeys[sb.block], rows: min(stride, int(sb.p.Rows)-chunk)}
+					}
+					out[w] = samples
+					continue
+				}
+				if !keys.loadSample(sb, &blk, hold, &workspace) {
 					failed.Store(true)
 
 					return
 				}
 				var arena []byte
+				if hold != nil {
+					size := keys.sampleSize(sb.offset, stride)
+					if !hold.take(size) {
+						failed.Store(true)
+
+						return
+					}
+					arena = make([]byte, 0, size)
+				}
 				ends = ends[:0]
 				for row := sb.offset; row < blk.Rows; row += stride {
 					arena = keys.AppendKey(arena, row)
@@ -292,6 +344,75 @@ func sampleRows(parts []*Part, stride int) ([]keySample, bool) {
 	}
 
 	return slices.Concat(out...), true
+}
+
+// loadSample covers the retained columns and a full decode of the next
+// key, including presence, codes, offsets and decoder scratch. A worker
+// only requests more space when its high-water mark grows.
+func (k *BlockKeys) loadSample(sb sampledBlock, b *Block, hold *mergeReservation, workspace *int64) bool {
+	if hold == nil {
+		return sb.p.OpenBlock(sb.block, b) == nil && k.Load(b) == nil
+	}
+	grow := func(need int64) bool {
+		if need <= *workspace {
+			return true
+		}
+		if !hold.take(need - *workspace) {
+			return false
+		}
+		*workspace = need
+
+		return true
+	}
+	// The directory bounds the number of ColumnRefs OpenBlock can grow.
+	e := sb.p.index[sb.block*indexEntrySize:]
+	cols := int64(binary.LittleEndian.Uint32(e[44:])) / dirEntrySize
+	need := int64(k.Retained()) + 160*max(cols, int64(cap(b.cols)))
+	if !grow(need) || sb.p.OpenBlock(sb.block, b) != nil {
+		return false
+	}
+	need += 32 * int64(b.Rows)
+	for _, path := range b.part.sortKey {
+		refs := b.Path(b.part.ids[path])
+		for j := range refs {
+			ref := &refs[j]
+			if ref.bad || ref.Shared() {
+				return false
+			}
+			need += 16*int64(b.Rows) + 2*int64(b.dataSize(ref))
+		}
+	}
+
+	return grow(need) && k.Load(b) == nil
+}
+
+// sampleSize measures the encoded keys before allocating their shared
+// arena. Escaped zeros count twice, including in repeated dictionary values.
+func (k *BlockKeys) sampleSize(first, stride int) int64 {
+	var size int64
+	for row := first; row < k.rows; row += stride {
+		for _, cols := range k.byPath {
+			size++
+			for _, j := range cols {
+				c := &k.cols[j]
+				if !c.IsValid(row) {
+					continue
+				}
+				switch c.Kind {
+				case vec.KindInt, vec.KindFloat:
+					size += 8
+				case vec.KindBool:
+					size++
+				case vec.KindString, vec.KindVariant:
+					value := c.Bytes(row)
+					size += int64(len(value) + bytes.Count(value, []byte{0}) + 2)
+				}
+				break
+			}
+		}
+	}
+
+	return size
 }
 
 // AppendRowKey appends the encoded sort key of a row of b.

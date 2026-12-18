@@ -615,7 +615,7 @@ func TestValueSetReservesBeforeGrowth(t *testing.T) {
 	var set valueSet
 	var limit dictionaryLimit
 	limit.limit.Store(1 << 20)
-	r := dictionaryReservation{budget: &limit}
+	r := mergeReservation{budget: &limit}
 	if !set.reserve(128, 4096, &r) {
 		t.Fatal("first allocation failed")
 	}

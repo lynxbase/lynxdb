@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"math/rand"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
@@ -313,5 +315,53 @@ func TestKeyStringUnescapes(t *testing.T) {
 	}
 	if KeyKind(key, 3) != 0 || SharedKeyColumns(key, KeyPrefix(key, 2)) != 2 || SharedKeyColumns(key, key) != 3 {
 		t.Fatal("key columns are miscounted")
+	}
+}
+
+func TestSampleMergeKeysBudget(t *testing.T) {
+	t.Parallel()
+	docs := make([]string, 512)
+	for i := range docs {
+		docs[i] = fmt.Sprintf(`{"svc":"a\u0000%03d","level":%d}`, i, i%3)
+	}
+	p := orderedPart(t, docs, make([]int64, len(docs)))
+	srcs := []*Part{p}
+	var budget dictionaryLimit
+	if got := SampleMergeKeys(srcs, 4, &budget).Cuts(4); len(got) != 0 {
+		t.Fatalf("no room for sampling, got %d cuts", len(got))
+	}
+	budget.limit.Store(4 << 20)
+	got, want := SampleMergeKeys(srcs, 4, &budget), SampleKeys(srcs, 4)
+	if !slices.EqualFunc(got.Cuts(4), want.Cuts(4), bytes.Equal) || len(got.Cuts(4)) != 3 {
+		t.Fatal("sampling changed sort key cuts")
+	}
+	if held := budget.held.Load(); held != 0 {
+		t.Fatalf("sampling held %d bytes after success", held)
+	}
+}
+
+func TestSampleMergeKeysBoundsRepeatedStrings(t *testing.T) {
+	t.Parallel()
+	var budget dictionaryLimit
+	budget.limit.Store(256 << 10)
+	docs := make([]string, 256)
+	for i := range docs {
+		docs[i] = `{"svc":"` + strings.Repeat("x", 8192) + `"}`
+	}
+	times := make([]int64, len(docs))
+	p := orderedPart(t, docs, times)
+	s := SampleMergeKeys([]*Part{p}, 4, &budget)
+	if len(s.samples) != len(docs) || &s.samples[0].key[0] != &p.firstKeys[0][0] {
+		t.Fatal("a constant block should reuse its first key")
+	}
+	// The dictionary fits but copying all sampled strings would take 2 MiB.
+	docs[0] = `{"svc":"a"}`
+	p = orderedPart(t, docs, times)
+	s = SampleMergeKeys([]*Part{p}, 4, &budget)
+	if len(s.samples) != 2 || !bytes.Equal(s.samples[0].key, p.firstKeys[0]) || !bytes.Equal(s.samples[1].key, p.lastKey) {
+		t.Fatal("expected block boundary samples")
+	}
+	if held := budget.held.Load(); held != 0 {
+		t.Fatalf("sampling held %d bytes after fallback", held)
 	}
 }
