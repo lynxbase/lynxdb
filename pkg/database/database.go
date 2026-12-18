@@ -49,6 +49,8 @@ type Config struct {
 	MaxBytes int64
 	// MinFreeSpace pauses ingest below this many available bytes. Zero checks only after a full disk.
 	MinFreeSpace int64
+	// MergeMemory sets the byte budget shared by merges across all indexes. Zero selects it automatically.
+	MergeMemory int64
 	// Partition, TimeFields, SortKey, PartDictionary and NoWordIndex are
 	// the settings that an index created by ingest, or with a request that
 	// leaves them out, takes; an index keeps its settings from then on.
@@ -133,6 +135,7 @@ func Open(cfg Config) (*DB, error) {
 		WriteObserver: cfg.WriteObserver,
 		OnDiskFull:    db.noteFull,
 		DataDir:       cfg.DataDir,
+		MergeMemory:   cfg.MergeMemory,
 		TimeFields:    cfg.TimeFields,
 		SortKey:       cfg.SortKey,
 		Partition:     cfg.Partition,

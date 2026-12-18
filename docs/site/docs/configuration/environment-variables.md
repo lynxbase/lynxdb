@@ -44,6 +44,7 @@ lynxdb query 'source=main level=ERROR | stats count() by host'
 |----------|-----|---------|
 | `LYNXDB_STORAGE_MAX_BYTES` | `storage.max_bytes` | `0` (unlimited) |
 | `LYNXDB_STORAGE_MIN_FREE_SPACE` | `storage.min_free_space` | `0` (disabled) |
+| `LYNXDB_STORAGE_MERGE_MEMORY` | [`storage.merge_memory`](./storage.md#merge-memory) | `0` (automatic) |
 | `LYNXDB_STORAGE_PARTITION` | `storage.partition` | `24h` |
 | `LYNXDB_STORAGE_FLUSH_INTERVAL` | `storage.flush_interval` | `0s` (one second) |
 | `LYNXDB_STORAGE_TIME_FIELDS` | `storage.time_fields` | `_time,timestamp,@timestamp,time,ts` |

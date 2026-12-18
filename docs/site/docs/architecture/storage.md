@@ -166,7 +166,7 @@ Merging reduces the number of independent runs a query scans.
 
 - In a partition, the merger picks the eight oldest runs of one tier by default and produces a sorted run in the next tier.
 - Whole-partition compaction can run after a grace period of one hour or the partition width, whichever is shorter. It also waits for ten seconds of quiet after the most recent flush to that partition. If one merged run already holds at least seven eighths of the rows, the merger leaves that run alone and merges only the flushed runs of the partition, which writes their rows again with lists. Late writes can make the whole partition eligible again.
-- Range merges run in parallel with a shared budget of decoded blocks per store. A worker that finishes early can take part of a large remaining range. When the merge backlog is small, merges give way to flushes under pressure.
+- Range merges share a [byte budget](../configuration/storage.md#merge-memory) across all indexes and Parquet loads. A worker that finishes early can take part of a large remaining range. When the merge backlog is small, merges give way to flushes under pressure.
 - A merge can copy eligible encoded blocks and filter data where ordering and encoding permit it. It re-encodes the blocks of flushed runs, which carry no lists of words and may be at the faster flush level. Rows from overlapping ranges are interleaved.
 
 `POST /api/v1/indexes/{index}/compact` syncs that index and requests a merge of the runs of each partition into one run. The response reports the part count and bytes before and after compaction. A run can still occupy several part files. See the [compaction API](../api/ingest.md#post-indexesindexcompact).

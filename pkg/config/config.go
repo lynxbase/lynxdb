@@ -60,6 +60,8 @@ type StorageConfig struct {
 	MaxBytes ByteSize `yaml:"max_bytes" json:"max_bytes"`
 	// MinFreeSpace pauses ingest below this many available bytes. Zero disables the threshold.
 	MinFreeSpace ByteSize `yaml:"min_free_space" json:"min_free_space"`
+	// MergeMemory sets the byte budget shared by merges across all indexes. Zero selects it automatically.
+	MergeMemory ByteSize `yaml:"merge_memory" json:"merge_memory"`
 	// Partition is the span of time whose events are kept apart; retention drops whole spans.
 	Partition Duration `yaml:"partition" json:"partition"`
 	// FlushInterval bounds how long ingested events wait in memory; zero means the store's default.

@@ -67,6 +67,7 @@ func TestValidateStorage(t *testing.T) {
 		modify  func(*StorageConfig)
 		wantErr string
 	}{
+		{"negative merge_memory", func(s *StorageConfig) { s.MergeMemory = -1 }, "storage.merge_memory"},
 		{"negative partition", func(s *StorageConfig) { s.Partition = Duration(-time.Hour) }, "storage.partition"},
 		{"negative flush_interval", func(s *StorageConfig) { s.FlushInterval = Duration(-time.Second) }, "storage.flush_interval"},
 		{"empty time field", func(s *StorageConfig) { s.TimeFields = []string{"ts", ""} }, "storage.time_fields"},

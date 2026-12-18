@@ -13,6 +13,7 @@ The `storage` section sets defaults for new indexes and the flush interval for a
 | `retention` | `LYNXDB_RETENTION` | `7d` | Default age limit. `0` disables age retention for indexes that inherit it. |
 | `storage.min_free_space` | `LYNXDB_STORAGE_MIN_FREE_SPACE` | `0` | Pause ingest below this much free space on the index volume, for example `2gb`. Zero disables the threshold. A full disk still pauses ingest. |
 | `storage.max_bytes` | `LYNXDB_STORAGE_MAX_BYTES` | `0` | Remove the oldest partitions above this combined size of all indexes. Zero disables the limit. |
+| `storage.merge_memory` | `LYNXDB_STORAGE_MERGE_MEMORY` | `0` | [Memory for merges](#merge-memory) across all indexes, for example `16gb`. Zero selects the budget automatically. |
 | `storage.partition` | `LYNXDB_STORAGE_PARTITION` | `24h` (shown as `1d`) | Default partition width for a new index. `0` means `24h`. |
 | `storage.flush_interval` | `LYNXDB_STORAGE_FLUSH_INTERVAL` | `0s` | Age at which buffered input becomes eligible for a timed flush. `0` means one second. |
 | `storage.time_fields` | `LYNXDB_STORAGE_TIME_FIELDS` | `[_time, timestamp, "@timestamp", time, ts]` | Default timestamp field paths for new indexes, tried in this order. Use a comma-separated list in the environment variable. |
@@ -21,6 +22,16 @@ The `storage` section sets defaults for new indexes and the flush interval for a
 | `storage.word_index` | `LYNXDB_STORAGE_WORD_INDEX` | `true` | Whether new indexes keep lists of the frequent words of their large text columns. See [Word index](#word-index). |
 
 Changes to these server settings take effect on restart. Existing indexes reopen with their saved sort key, time fields, partition width, part dictionary and word index settings.
+
+## Merge memory
+
+Set `storage.merge_memory` to limit the memory used by merges across all indexes. Merges during Parquet loads share the budget with background merges and explicit compactions.
+
+The default is a quarter of physical memory, capped at `GOMAXPROCS` × 1 GiB. On Linux the server also checks `memory.max` for its cgroup v2 and its ancestors under `/sys/fs/cgroup`, using the smaller of physical memory and the lowest limit it finds.
+
+The budget covers reservations for decoded blocks and the dictionaries that merges gather. Leave room for memory-mapped files, query results, ingest buffers and the Go runtime. The process's resident memory can exceed the merge budget.
+
+When a range would exceed the budget, the store merges fewer runs at a time. If even the smallest merge cannot fit, increase `storage.merge_memory` and restart the server.
 
 ## Sort key
 

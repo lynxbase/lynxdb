@@ -297,6 +297,22 @@ func TestServerTakesStorageTimeFields(t *testing.T) {
 	}
 }
 
+func TestServerAppliesMergeMemory(t *testing.T) {
+	t.Parallel()
+	srv, cleanup := startTestServerWithConfig(t, Config{Storage: config.StorageConfig{MergeMemory: 1}})
+	defer cleanup()
+
+	ingestNDJSON(t, srv.Addr(), "web", "{\"msg\":\"one\"}\n")
+	status, body := call(t, http.MethodPost, "http://"+srv.Addr()+"/api/v1/indexes/web/compact", "")
+	e, _ := body["error"].(map[string]interface{})
+	if status != http.StatusUnprocessableEntity || e["code"] != string(ErrCodeMergeMemoryLimit) {
+		t.Fatalf("compact with a one-byte budget: %d %v", status, body)
+	}
+	if events := queryEvents(t, srv.Addr(), `{"q":"source=web"}`); len(events) != 1 || events[0]["msg"] != "one" {
+		t.Fatalf("events after rejected compaction: %v", events)
+	}
+}
+
 func TestServerWritesPartsInSortKeyOrder(t *testing.T) {
 	t.Parallel()
 	srv, cleanup := startTestServerWithConfig(t, Config{Storage: config.StorageConfig{

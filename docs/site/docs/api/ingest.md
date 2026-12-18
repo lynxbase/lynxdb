@@ -367,6 +367,7 @@ With authentication on, listing requires `query` or `admin`. All three changes r
 | 409 | `CONFLICT` | `PUT /indexes/{index}` asks for other settings than the index has |
 | 413 | `INVALID_REQUEST` | The body of `POST /ingest`, sent without `Content-Length`, grows past `ingest.max_body_size` |
 | 413 | | The body is over its size limit: `{"error": {"type": "request_body_too_large", ...}, "status": 413}`, with a `reason` that names the setting |
+| 422 | `MERGE_MEMORY_LIMIT` | A compaction or Parquet load needs more than [`storage.merge_memory`](../configuration/storage.md#merge-memory) even with no other merges running |
 | 429 | `TOO_MANY_REQUESTS` | The per-IP rate limit (`http.rate_limit`) was hit |
 | 503 | `LOW_DISK_SPACE` | Ingest paused for low disk space. Retry after `Retry-After`. |
 | 503 | `SHUTTING_DOWN` | The server is stopping; retry after `Retry-After` |

@@ -17,6 +17,7 @@
 # storage:
 #   max_bytes: 0                    # Drop oldest partitions above this combined size (0 = unlimited)
 #   min_free_space: 0               # Pause ingest below this much free space (0 = no threshold)
+#   merge_memory: 0                 # Memory for merges across all indexes (0 = automatic)
 #   partition: 24h                   # Span of time whose events are kept apart
 #   flush_interval: 0s               # Longest wait before ingested events are written (0 = store default)
 #   time_fields: [_time, timestamp, "@timestamp", time, ts]  # Fields that set the event time, in order

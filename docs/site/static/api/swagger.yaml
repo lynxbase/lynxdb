@@ -725,6 +725,8 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/MergeMemoryLimit'
         '503':
           $ref: '#/components/responses/WriteUnavailable'
 
@@ -774,6 +776,8 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '413':
           $ref: '#/components/responses/PayloadTooLarge'
+        '422':
+          $ref: '#/components/responses/MergeMemoryLimit'
         '503':
           $ref: '#/components/responses/WriteUnavailable'
 
@@ -1740,6 +1744,12 @@ components:
             oneOf:
               - $ref: '#/components/schemas/ErrorResponse'
               - $ref: '#/components/schemas/ESErrorResponse'
+    MergeMemoryLimit:
+      description: A compaction or Parquet load needs more than `storage.merge_memory` (`MERGE_MEMORY_LIMIT`)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
     WriteUnavailable:
       description: The server is stopping (`SHUTTING_DOWN`) or ingest is paused for insufficient disk space (`LOW_DISK_SPACE`)
       headers:
@@ -1856,6 +1866,7 @@ components:
                 - LAST_ROOT_KEY
                 - SHUTTING_DOWN
                 - LOW_DISK_SPACE
+                - MERGE_MEMORY_LIMIT
                 - INTERNAL_ERROR
             message:
               type: string

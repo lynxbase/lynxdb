@@ -44,7 +44,7 @@ func (s *Server) handleCompactIndex(w http.ResponseWriter, r *http.Request) {
 		err = columnar.ErrClosed
 	}
 	switch {
-	case errors.Is(err, database.ErrLowSpace):
+	case errors.Is(err, database.ErrLowSpace), errors.Is(err, colstore.ErrMergeMemory):
 		respondIngestError(w, err)
 		return
 	case errors.Is(err, columnar.ErrClosed), errors.Is(err, colstore.ErrClosed):

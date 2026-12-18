@@ -95,6 +95,9 @@ const (
 	// LYNXDB_STORAGE_MAX_BYTES limits the combined size of committed index parts.
 	// YAML key: storage.max_bytes. Default: 0.
 	LYNXDB_STORAGE_MAX_BYTES = "LYNXDB_STORAGE_MAX_BYTES"
+	// LYNXDB_STORAGE_MERGE_MEMORY sets the byte budget shared by merges across all indexes.
+	// YAML key: storage.merge_memory. Default: 0 (automatic).
+	LYNXDB_STORAGE_MERGE_MEMORY = "LYNXDB_STORAGE_MERGE_MEMORY"
 	// LYNXDB_STORAGE_MIN_FREE_SPACE is the free space below which ingest pauses.
 	// YAML key: storage.min_free_space. Default: 0.
 	LYNXDB_STORAGE_MIN_FREE_SPACE = "LYNXDB_STORAGE_MIN_FREE_SPACE"

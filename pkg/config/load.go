@@ -165,6 +165,17 @@ var envBindings = []envBinding{
 			return nil
 		},
 		func(c *Config) string { return c.Storage.MinFreeSpace.String() }},
+	{LYNXDB_STORAGE_MERGE_MEMORY, "storage.merge_memory",
+		func(c *Config, v string) error {
+			b, err := ParseByteSize(v)
+			if err != nil {
+				return err
+			}
+			c.Storage.MergeMemory = b
+
+			return nil
+		},
+		func(c *Config) string { return c.Storage.MergeMemory.String() }},
 	{LYNXDB_STORAGE_PARTITION, "storage.partition",
 		func(c *Config, v string) error {
 			d, err := ParseDuration(v)

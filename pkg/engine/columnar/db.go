@@ -59,6 +59,10 @@ type DB struct {
 
 // Open opens the database in cfg.Dir with the indexes it holds.
 func Open(cfg Config) (*DB, error) {
+	if cfg.Store.MergeMemory < 0 {
+		return nil, errors.New("columnar: merge memory must not be negative")
+	}
+	cfg.Store.MergeBudget = cfg.Store.MergeMemoryBudget()
 	db := &DB{
 		cfg: cfg, stores: map[string]*colstore.Store{}, settings: map[string]Settings{},
 		creating: map[string]chan struct{}{}, unavailable: map[string]error{},
