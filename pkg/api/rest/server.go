@@ -56,6 +56,7 @@ type Server struct {
 	esHandshake      *eshttp.Handshake
 	esStubs          *eshttp.Stubs
 	promMetrics      *PrometheusMetrics
+	indexRegistry    *prometheus.Registry
 	splunkAuth       splunkhec.AuthConfig
 	splunkAckStore   *splunkhec.AckStore
 	levelVar         *slog.LevelVar
@@ -173,6 +174,7 @@ func PrepareServer(cfg Config) (*Server, error) {
 
 	promMetrics := NewPrometheusMetrics()
 	s.promMetrics = promMetrics
+	s.dbCfg.WriteObserver = promMetrics
 	promMetrics.SetListenerUp("es", false)
 	promMetrics.SetListenerUp("otlp_http", false)
 	promMetrics.SetListenerUp("otlp_grpc", false)
@@ -266,7 +268,7 @@ func PrepareServer(cfg Config) (*Server, error) {
 
 	mux := http.NewServeMux()
 
-	mux.Handle("GET /metrics", promMetrics.Handler())
+	mux.Handle("GET /metrics", s.metricsHandler())
 
 	// Profiles show what the server runs, so they take an admin key.
 	profile := func(h http.HandlerFunc) http.HandlerFunc {
@@ -440,6 +442,8 @@ func (s *Server) openDatabase() error {
 	s.db = db
 	s.promMetrics.CountExpired(db.Expired)
 	s.promMetrics.CountRemovedBySize(db.RemovedBySize)
+	s.promMetrics.registerStorage(db)
+	s.indexRegistry.MustRegister(indexCollector{db: db})
 	s.promMetrics.registry.MustRegister(healthCollector{db: db, desc: prometheus.NewDesc(
 		"lynxdb_health_reason", "Whether a server health problem is active.", []string{"reason"}, nil,
 	)})

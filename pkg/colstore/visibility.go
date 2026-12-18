@@ -14,6 +14,7 @@ import (
 // EventRange describes the rows still in memory and their time bounds in Unix nanoseconds.
 type EventRange struct {
 	Rows        uint64
+	Bytes       int64 // input bytes of accepted rows, excluding line separators
 	First, Last int64
 }
 
@@ -28,6 +29,7 @@ func (r *EventRange) add(o EventRange) {
 		r.Last = o.Last
 	}
 	r.Rows += o.Rows
+	r.Bytes += o.Bytes
 }
 
 func (r *EventRange) addTimes(times []int64) {
@@ -35,7 +37,7 @@ func (r *EventRange) addTimes(times []int64) {
 		return
 	}
 	first, last := vec.MinMaxInt64(times)
-	r.add(EventRange{uint64(len(times)), first, last})
+	r.add(EventRange{Rows: uint64(len(times)), First: first, Last: last})
 }
 
 // StatsSnapshot pins the disk parts and counts the rows that have yet to reach them.

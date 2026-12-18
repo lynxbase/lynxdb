@@ -33,6 +33,15 @@ func isPartFile(name string) bool { return strings.HasSuffix(name, partSuffix+tm
 
 func isManifest(name string) bool { return filepath.Base(name) == manifestName }
 
+func checkBufferedBytes(t *testing.T, s *Store, want int) {
+	t.Helper()
+	snap, buffered := s.StatsSnapshot()
+	snap.Release()
+	if buffered.Bytes != int64(want) {
+		t.Fatalf("buffered bytes = %d, want %d", buffered.Bytes, want)
+	}
+}
+
 func TestFlushThatFailsKeepsItsRowsForTheNextTry(t *testing.T) {
 	const hours = 3
 	cases := []struct {
@@ -95,8 +104,11 @@ func TestFlushThatFailsKeepsItsRowsForTheNextTry(t *testing.T) {
 			}
 			repair := c.arrange(path)
 			// Buffered rows that fall into three partitions, from two calls.
+			var pending int
 			for first := 300; first < 900; first += 300 {
-				if _, err := s.Append(timedDocs(first, 300, hours)); err != nil {
+				docs := timedDocs(first, 300, hours)
+				pending += len(docs) - 300 // one newline per row
+				if _, err := s.Append(docs); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -107,6 +119,7 @@ func TestFlushThatFailsKeepsItsRowsForTheNextTry(t *testing.T) {
 				if !s.WriteFailed() {
 					t.Fatal("failed flush reported as durable")
 				}
+				checkBufferedBytes(t, s, pending)
 				snap, err := s.ReadSnapshot(context.Background())
 				if err != nil {
 					t.Fatal(err)
@@ -420,6 +433,7 @@ func TestReadSnapshotDuringFlush(t *testing.T) {
 	<-blocked
 	appendRows(40, 30)
 	during := pin()
+	checkBufferedBytes(t, s, len(runDocs(0, 70))-70)
 	check(during, 70)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -431,6 +445,7 @@ func TestReadSnapshotDuringFlush(t *testing.T) {
 		t.Fatal(err)
 	}
 	published := pin()
+	checkBufferedBytes(t, s, len(runDocs(40, 30))-30)
 	appendRows(70, 20)
 	if err := s.Sync(); err != nil {
 		t.Fatal(err)
@@ -442,6 +457,7 @@ func TestReadSnapshotDuringFlush(t *testing.T) {
 	check(during, 70)
 	check(published, 70)
 	check(pin(), 90)
+	checkBufferedBytes(t, s, 0)
 }
 
 func TestWriteFailureDuringRetention(t *testing.T) {

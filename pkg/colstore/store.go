@@ -16,8 +16,16 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
 )
 
+// WriteObserver receives one observation per committed buffer flush or
+// merge of live runs. Calls from different writers can overlap.
+type WriteObserver interface {
+	ObserveFlush(elapsed time.Duration)
+	ObserveMerge(elapsed time.Duration, inputBytes, outputBytes int64)
+}
+
 // StoreOptions configures a Store.
 type StoreOptions struct {
+	WriteObserver WriteObserver
 	// OnDiskFull reports flushes and merges that run out of disk space.
 	// When set, the caller retries with Sync and ResumeMerges after recovery.
 	OnDiskFull func(error)
@@ -216,6 +224,7 @@ type Store struct {
 	running int
 	// arrived holds, by partition, when rows were last flushed to it.
 	arrived map[int64]int64
+	removed RemovalTotals
 	// heldPartition selects the partitions a removal has reserved under
 	// dropping. The merger skips them until the removal ends.
 	heldPartition func(int64) bool
@@ -567,6 +576,7 @@ func (s *Store) appendPiece(lines []byte, at int64, in shred.Intake) Appended {
 		sh.since = time.Now()
 	}
 	sh.events.addTimes(sh.batch.Times[before:])
+	sh.events.Bytes = int64(sh.batch.Bytes)
 	sh.buffered += len(lines)
 	s.buffered.Add(int64(len(lines)))
 	s.appended.Add(1)
@@ -718,6 +728,7 @@ func (s *Store) writeBuffers(age time.Duration, full bool) error {
 	}
 	var err error
 	if len(taken) > 0 {
+		started := time.Now()
 		s.flushWrites.Add(1)
 		var files []*PartFile
 		if files, err = s.writeRuns(taken, rec.sorted, nil, false); err == nil {
@@ -728,6 +739,9 @@ func (s *Store) writeBuffers(age time.Duration, full bool) error {
 			err = s.publishFlush(rec, files)
 		}
 		s.flushWrites.Add(-1)
+		if err == nil && s.opts.WriteObserver != nil {
+			s.opts.WriteObserver.ObserveFlush(time.Since(started))
+		}
 		s.countRuns()
 	}
 	if err != nil {
@@ -1031,6 +1045,20 @@ func (s *Store) DropBefore(t int64) (uint64, error) {
 	return rows, err
 }
 
+// RemovalTotals counts committed removals of old partitions.
+type RemovalTotals struct {
+	Events, Partitions uint64
+	Bytes              int64
+}
+
+// Removed reports totals since the store opened. Explicit drops of
+// individual partitions do not count toward retention.
+func (s *Store) Removed() RemovalTotals {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.removed
+}
+
 // DropStoredBefore removes committed partitions ending at or before cutoff
 // in one manifest record. Rows still buffered belong to a later pass.
 func (s *Store) DropStoredBefore(cutoff time.Time) ([]PartitionStats, error) {
@@ -1059,13 +1087,17 @@ func (s *Store) DropStoredBefore(cutoff time.Time) ([]PartitionStats, error) {
 	if _, err := s.dir.Commit(nil, old); err != nil {
 		return nil, err
 	}
+	parts := s.partitionStats(old)
 	s.mu.Lock()
 	for _, h := range old {
 		delete(s.arrived, h.Partition)
+		s.removed.Events += h.Rows
+		s.removed.Bytes += int64(h.Size())
 	}
+	s.removed.Partitions += uint64(len(parts))
 	s.mu.Unlock()
 	s.countRuns()
-	return s.partitionStats(old), nil
+	return parts, nil
 }
 
 // endsBy reports whether partition p ends at or before the time t; a
@@ -1661,6 +1693,7 @@ func (s *Store) startMerges(compact bool) bool {
 // mergeRuns replaces runs by one run of the tier above the highest of them,
 // cut into parts by key range that are merged side by side.
 func (s *Store) mergeRuns(runs []sortedRun) error {
+	started := time.Now()
 	var inputs []*Handle
 	var srcs []*part.Part
 	var rows uint64
@@ -1742,6 +1775,16 @@ func (s *Store) mergeRuns(runs []sortedRun) error {
 		beforeMergeCommit(rm.meta)
 	}
 	_, err = s.dir.Commit(rm.files, inputs)
+	if err == nil && s.opts.WriteObserver != nil {
+		var read, written int64
+		for _, h := range inputs {
+			read += int64(h.Size())
+		}
+		for _, f := range rm.files {
+			written += f.size
+		}
+		s.opts.WriteObserver.ObserveMerge(time.Since(started), read, written)
+	}
 	s.countRuns()
 
 	return err
