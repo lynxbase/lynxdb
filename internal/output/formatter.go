@@ -281,17 +281,20 @@ func (f *TSVFormatter) Format(w io.Writer, rows []map[string]interface{}) error 
 	}
 
 	cols := collectColumns(rows)
+	vals := make([]string, len(cols))
 
 	// Header.
-	if _, err := fmt.Fprintln(w, strings.Join(cols, "\t")); err != nil {
+	for i, col := range cols {
+		vals[i] = quoteTSVField(col)
+	}
+	if _, err := fmt.Fprintln(w, strings.Join(vals, "\t")); err != nil {
 		return err
 	}
 
 	// Rows.
-	vals := make([]string, len(cols))
 	for _, row := range rows {
 		for i, col := range cols {
-			vals[i] = formatExactValue(row[col])
+			vals[i] = quoteTSVField(formatExactValue(row[col]))
 		}
 
 		if _, err := fmt.Fprintln(w, strings.Join(vals, "\t")); err != nil {
@@ -300,6 +303,15 @@ func (f *TSVFormatter) Format(w io.Writer, rows []map[string]interface{}) error 
 	}
 
 	return nil
+}
+
+func quoteTSVField(s string) string {
+	// Only a leading quote starts a quoted field in the TSV reader.
+	if strings.HasPrefix(s, `"`) || strings.ContainsAny(s, "\t\r\n") {
+		return `"` + strings.ReplaceAll(s, `"`, `""`) + `"`
+	}
+
+	return s
 }
 
 // RawFormatter outputs raw text (one line per row, tab-separated).
