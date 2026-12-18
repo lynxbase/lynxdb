@@ -9,6 +9,8 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/lynxbase/lynxdb/pkg/event"
 )
@@ -183,196 +185,258 @@ func (h *Handler) scan(r *http.Request, build func(string) (*event.Event, bool))
 
 // scanObjects reads the body as a sequence of JSON objects, however they are
 // separated: by nothing, by spaces or by newlines. HEC senders such as
-// Docker's Splunk logging driver write a batch as back-to-back objects.
+// Docker's Splunk logging driver write a batch as back-to-back objects, and
+// Splunk's own batched example spreads each object over several lines.
 //
-// An object is read within one line. It returns how many objects build
-// rejected plus how many runs of text were not JSON. A JSON decoder cannot
-// resume inside invalid text, so when a line stops being objects, whether from
-// a syntax error or an unfinished value, the rest of that line is skipped and
-// reading resumes on the next, as the line-per-event handler did. Each byte of
-// the body is read once. MaxLineBytes bounds one object; whitespace between
-// objects is outside that budget.
+// An object is the text from a "{" to its matching "}", read as one unit even
+// when it runs over several lines; the objects inside it never become events
+// of their own. A line that does not start with an object is not JSON: it is
+// counted once and skipped. An object still open when the body ends, or at the
+// end of a line in which a string is open, is counted once and its first line is
+// dropped; reading resumes on the next line, as the line-per-event handler did.
+// Re-reading is limited to the amount of the body already read, plus one
+// object; after that every object has to end on the line it starts on, so each
+// byte of the body is read a bounded number of times. MaxLineBytes bounds one
+// object; whitespace between objects is outside that budget.
 func (h *Handler) scanObjects(r *http.Request, build func([]byte) (*event.Event, bool)) (int, error) {
 	b := &batcher{h: h, ctx: r.Context(), batch: make([]*event.Event, 0, h.cfg.MaxBatchSize)}
-	skipped := 0
-	var bodyErr error
-	br := bufio.NewReader(&errTrackingReader{r: r.Body, err: &bodyErr})
+	sc := newObjectScanner(r.Body, h.cfg.MaxLineBytes)
+	skipped, reread := 0, 0
+	oneLine := false
 	for {
-		err := skipSpaces(br)
-		if bodyErr != nil {
-			return skipped, bodyErr
-		}
-		if errors.Is(err, io.EOF) {
-			return skipped, b.flush()
-		}
+		more, err := sc.skipSpace()
 		if err != nil {
 			return skipped, err
 		}
-		if err := h.scanLine(&lineReader{br: br}, &bodyErr, b, build, &skipped); err != nil {
+		if !more {
+			return skipped, b.flush()
+		}
+		if sc.buf[sc.s] != '{' {
+			if err := sc.skipLine(); err != nil {
+				return skipped, err
+			}
+			skipped++
+
+			continue
+		}
+		obj, rest, err := sc.object(oneLine)
+		if err != nil {
 			return skipped, err
 		}
-		if bodyErr != nil {
-			return skipped, bodyErr
-		}
-	}
-}
-
-// scanLine reads the objects on one line, and skips what is left of the line
-// once one cannot be read.
-func (h *Handler) scanLine(lr *lineReader, bodyErr *error, b *batcher, build func([]byte) (*event.Event, bool), skipped *int) error {
-	for {
-		lim := &limitedReader{r: lr, limit: int64(h.cfg.MaxLineBytes) + decoderSlack}
-		dec := json.NewDecoder(lim)
-		lim.dec = dec
-		for {
-			var raw json.RawMessage
-			err := dec.Decode(&raw)
-			if *bodyErr != nil {
-				// A transport or decompression failure can look like an
-				// unfinished value, so it is told apart before anything else.
-				return *bodyErr
+		if obj == nil {
+			skipped++
+			reread += rest
+			if reread > sc.consumed()+h.cfg.MaxLineBytes {
+				oneLine = true
 			}
-			switch {
-			case err == nil:
-				if len(raw) > h.cfg.MaxLineBytes {
-					return bufio.ErrTooLong
-				}
-				if ev, ok := build(raw); !ok || ev == nil {
-					*skipped++
-				} else if err := b.add(ev); err != nil {
-					return err
-				}
-				continue
-			case errors.Is(err, io.EOF):
-				return nil
-			case errors.Is(err, bufio.ErrTooLong):
-				// If the unread bytes start with whitespace, the decoder hit
-				// the read-ahead limit while scanning separators between
-				// objects. Drop the whitespace, which is outside the
-				// per-object budget, and read on with a new decoder.
-				rest, _ := io.ReadAll(dec.Buffered())
-				i := 0
-				for i < len(rest) && isSpace(rest[i]) {
-					i++
-				}
-				if i == 0 {
-					return bufio.ErrTooLong
-				}
-				lr.pending = rest[i:]
-			default:
-				var syntaxErr *json.SyntaxError
-				if !errors.Is(err, io.ErrUnexpectedEOF) && !errors.As(err, &syntaxErr) {
-					return err
-				}
-				*skipped++
-				_, err := io.Copy(io.Discard, lr)
-				return err
+
+			continue
+		}
+		if ev, ok := build(obj); !ok || ev == nil {
+			skipped++
+		} else if err := b.add(ev); err != nil {
+			return skipped, err
+		}
+	}
+}
+
+// objectScanner cuts a body into JSON objects without parsing them. It keeps
+// the unread bytes in buf[s:w] and refills from r.
+type objectScanner struct {
+	r       io.Reader
+	buf     []byte
+	s, w    int
+	base    int // body offset of buf[0]
+	max     int // largest object, in bytes
+	scanned int // bytes looked at while cutting objects, re-reads included
+	err     error
+}
+
+func newObjectScanner(r io.Reader, max int) *objectScanner {
+	return &objectScanner{r: r, buf: make([]byte, 64*1024), max: max}
+}
+
+// consumed is how many bytes of the body have been dropped or handed out.
+func (o *objectScanner) consumed() int { return o.base + o.s }
+
+// fill reads more of the body behind buf[w:], making room first. It reports
+// whether bytes were added; the reason it did not is in o.err.
+func (o *objectScanner) fill() bool {
+	if o.err != nil {
+		return false
+	}
+	if o.w == len(o.buf) {
+		if o.s > 0 {
+			copy(o.buf, o.buf[o.s:o.w])
+			o.base += o.s
+			o.w -= o.s
+			o.s = 0
+		} else {
+			size := min(2*len(o.buf), o.max+utf8.UTFMax)
+			if size <= len(o.buf) {
+				o.err = bufio.ErrTooLong
+
+				return false
 			}
-			break
+			grown := make([]byte, size)
+			copy(grown, o.buf[:o.w])
+			o.buf = grown
 		}
 	}
-}
+	for tries := 0; tries < 100; tries++ {
+		n, err := o.r.Read(o.buf[o.w:])
+		o.w += n
+		if err != nil {
+			o.err = err
 
-// decoderSlack is how far past MaxLineBytes a decoder may read ahead before
-// the object it is reading is too big.
-const decoderSlack = 64 * 1024
-
-// limitedReader stops reading once the decoder holds more unread data than
-// limit, so one huge object cannot exhaust memory.
-type limitedReader struct {
-	r     io.Reader
-	dec   *json.Decoder
-	limit int64
-	read  int64
-}
-
-func (l *limitedReader) Read(p []byte) (int, error) {
-	if l.dec != nil && l.read-l.dec.InputOffset() > l.limit {
-		return 0, bufio.ErrTooLong
-	}
-	n, err := l.r.Read(p)
-	l.read += int64(n)
-	return n, err
-}
-
-// errTrackingReader records the first non-EOF error from the underlying body
-// so scanObjects can distinguish a transport or decompression failure from an
-// unfinished JSON value at a clean EOF.
-type errTrackingReader struct {
-	r   io.Reader
-	err *error
-}
-
-func (t *errTrackingReader) Read(p []byte) (int, error) {
-	n, err := t.r.Read(p)
-	if err != nil && !errors.Is(err, io.EOF) && *t.err == nil {
-		*t.err = err
-	}
-	return n, err
-}
-
-// lineReader reads one line of a bufio.Reader, up to and including its
-// newline, and then reports io.EOF. The decoder reading it never takes a byte
-// of the next line. pending holds bytes a previous decoder had read from the
-// line and not used.
-type lineReader struct {
-	br      *bufio.Reader
-	pending []byte
-	done    bool
-}
-
-func (l *lineReader) Read(p []byte) (int, error) {
-	if len(l.pending) > 0 {
-		n := copy(p, l.pending)
-		l.pending = l.pending[n:]
-		return n, nil
-	}
-	if l.done {
-		return 0, io.EOF
-	}
-	if len(p) == 0 {
-		return 0, nil
-	}
-	if _, err := l.br.Peek(1); err != nil {
-		if errors.Is(err, io.EOF) {
-			l.done = true
+			return n > 0
 		}
-		return 0, err
+		if n > 0 {
+			return true
+		}
 	}
-	buf, _ := l.br.Peek(l.br.Buffered())
-	if len(buf) > len(p) {
-		buf = buf[:len(p)]
-	}
-	if i := bytes.IndexByte(buf, '\n'); i >= 0 {
-		buf = buf[:i+1]
-		l.done = true
-	}
-	n := copy(p, buf)
-	_, _ = l.br.Discard(n)
-	return n, nil
+	o.err = io.ErrNoProgress
+
+	return false
 }
 
-// skipSpaces drops the whitespace, newlines included, before the next byte
-// that is not whitespace, and returns io.EOF if the body ends first.
-func skipSpaces(br *bufio.Reader) error {
+// failure is the error that ended the body, nil for a clean end.
+func (o *objectScanner) failure() error {
+	if errors.Is(o.err, io.EOF) {
+		return nil
+	}
+
+	return o.err
+}
+
+// skipSpace drops the whitespace, newlines included, in front of the next
+// object. It accepts what strings.TrimSpace does, so a line that starts with a
+// non-breaking space or a form feed is still read. It reports false at the end
+// of the body.
+func (o *objectScanner) skipSpace() (bool, error) {
 	for {
-		if _, err := br.Peek(1); err != nil {
-			return err
+		if o.s == o.w && !o.fill() {
+			return false, o.failure()
 		}
-		buf, _ := br.Peek(br.Buffered())
-		i := 0
-		for i < len(buf) && isSpace(buf[i]) {
-			i++
+		c := o.buf[o.s]
+		if c < utf8.RuneSelf {
+			if c != ' ' && c != '\t' && c != '\n' && c != '\v' && c != '\f' && c != '\r' {
+				return true, nil
+			}
+			o.s++
+
+			continue
 		}
-		_, _ = br.Discard(i)
-		if i < len(buf) {
+		for o.w-o.s < utf8.UTFMax && o.fill() {
+		}
+		r, size := utf8.DecodeRune(o.buf[o.s:o.w])
+		if r == utf8.RuneError || !unicode.IsSpace(r) {
+			return true, nil
+		}
+		o.s += size
+	}
+}
+
+// skipLine drops the rest of the current line, its newline included.
+func (o *objectScanner) skipLine() error {
+	for {
+		if i := bytes.IndexByte(o.buf[o.s:o.w], '\n'); i >= 0 {
+			o.s += i + 1
+
 			return nil
 		}
+		o.s = o.w
+		if !o.fill() {
+			return o.failure()
+		}
 	}
 }
 
-func isSpace(c byte) bool {
-	return c == ' ' || c == '\t' || c == '\r' || c == '\n'
+// object reads the object that starts at buf[s] and returns it; the bytes stay
+// valid until the next call. An object that is not finished returns a nil
+// slice, after setting s to where reading resumes: the line after the one the
+// object began on, or the whole line when oneLine is set. rest is how many of
+// the bytes behind s were read once already and will be read again.
+func (o *objectScanner) object(oneLine bool) (obj []byte, rest int, err error) {
+	var depth, off int
+	var inString, escaped bool
+	firstLine := -1 // offset of the first newline outside a string
+	defer func() { o.scanned += off }()
+	for {
+		end := min(o.w-o.s, o.max)
+		data := o.buf[o.s : o.s+end]
+		for ; off < end; off++ {
+			c := data[off]
+			if inString {
+				switch {
+				case c == '\n':
+					return o.restart(off, firstLine, off)
+				case escaped:
+					escaped = false
+				case c == '\\':
+					escaped = true
+				case c == '"':
+					inString = false
+				}
+
+				continue
+			}
+			switch c {
+			case '"':
+				inString = true
+			case '{':
+				depth++
+			case '}':
+				depth--
+				if depth == 0 {
+					obj = data[:off+1]
+					o.s += off + 1
+
+					return obj, 0, nil
+				}
+			case '\n':
+				if firstLine < 0 {
+					firstLine = off
+				}
+				if oneLine {
+					return o.restart(off, firstLine, off)
+				}
+			}
+		}
+		if end >= o.max {
+			return nil, 0, bufio.ErrTooLong
+		}
+		if !o.fill() {
+			if err := o.failure(); err != nil {
+				return nil, 0, err
+			}
+
+			return o.restart(off, firstLine, -1)
+		}
+	}
+}
+
+// restart gives up on the object being read: s moves past the first line of
+// it, or past the line it stopped on when that is the first. It returns how
+// many bytes after the new s were already read. read is the number of bytes
+// read so far; stop is the offset of the newline that stopped the object, or
+// -1 at the end of the body.
+func (o *objectScanner) restart(read, firstLine, stop int) ([]byte, int, error) {
+	if firstLine < 0 {
+		firstLine = stop
+	}
+	if firstLine < 0 {
+		o.s += read
+
+		return nil, 0, nil
+	}
+	o.s += firstLine + 1
+	rest := read - firstLine
+	if stop >= 0 {
+		rest = stop + 1 - (firstLine + 1)
+	}
+
+	return nil, rest, nil
 }
 
 func respondAuthError(w http.ResponseWriter, err error) {

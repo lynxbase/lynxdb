@@ -69,7 +69,7 @@ Compatibility endpoints answer in the format of the protocol they implement (Ela
 
 ## Authentication and scopes
 
-Authentication is off by default (`lynxdb server --auth` turns it on). When it is on, every route on the API port needs credentials, the Elasticsearch routes at the root and unknown paths included, except `GET /health`, `GET /ready`, `GET /metrics` and `GET /services/collector/health`. The Splunk HEC routes take the key in their own `Authorization: Splunk <key>` header, and the OTLP listeners as `Authorization: Bearer <key>` or the gRPC `authorization` metadata.
+Authentication is off by default (`lynxdb server --auth` turns it on). When it is on, every route on the API port needs credentials, the Elasticsearch routes at the root and unknown paths included, except `GET /health`, `GET /ready`, `GET /metrics`, `GET /services/collector/health` and `OPTIONS` on the Splunk HEC event routes. The Splunk HEC routes take the key in their own `Authorization: Splunk <key>` header, and the OTLP listeners as `Authorization: Bearer <key>` or the gRPC `authorization` metadata.
 
 Accepted `Authorization` schemes:
 
@@ -122,7 +122,7 @@ See [TLS & Authentication](../deployment/tls-auth.md) for setup and [`lynxdb aut
 | `ingest.max_body_size` | 100 MB | Every request body as sent; for `POST /ingest` and `POST /ingest/raw` also after `Content-Encoding` decoding |
 | `ingest.limits.max_compressed_body_bytes` | 32 MB | Body as sent, on every route other than `POST /ingest` and `POST /ingest/raw` |
 | `ingest.limits.max_decompressed_body_bytes` | 256 MB | Body after `Content-Encoding` decoding, on the same routes |
-| `ingest.max_line_bytes` | 1 MiB | One line of an Elasticsearch bulk or Splunk HEC body |
+| `ingest.max_line_bytes` | 1 MiB | One line of an Elasticsearch bulk or Splunk HEC raw body, or one Splunk HEC event object (it may span lines) |
 | `query.max_query_length` | 1 MiB | Query text |
 
 A body over the compressed or decompressed limit, or with an encoding the server cannot decode, answers in the Elasticsearch error format:
@@ -163,7 +163,7 @@ Paths below are relative to `/api/v1` unless they start with `/health`, `/ready`
 | `POST` | `/_bulk`, `/{index}/_bulk`, `/_data_stream/{name}/_bulk` | Elasticsearch bulk ingest | [Compatibility](./compatibility.md) |
 | `POST` | `/{index}/_doc` | Elasticsearch single-document ingest | [Compatibility](./compatibility.md#post-index_doc) |
 | `GET` | `/` | Elasticsearch handshake | [Compatibility](./compatibility.md#handshake-and-setup-probes) |
-| `POST` | `/services/collector`, `/services/collector/event`, `/services/collector/raw` | Splunk HEC ingest | [Compatibility](./compatibility.md#splunk-hec) |
+| `POST` | `/services/collector`, `/services/collector/event`, `/services/collector/event/1.0`, `/services/collector/raw` | Splunk HEC ingest | [Compatibility](./compatibility.md#splunk-hec) |
 | `POST` | `/services/collector/ack` | Splunk HEC acknowledgements | [Compatibility](./compatibility.md#splunk-hec) |
 | `GET` | `/services/collector/health` | Splunk HEC health | [Compatibility](./compatibility.md#splunk-hec) |
 | `GET` | `/health` | Liveness and storage health | [Server](./server.md#get-health) |

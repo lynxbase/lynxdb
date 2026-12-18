@@ -1,6 +1,7 @@
 package splunkhec
 
 import (
+	"bufio"
 	"bytes"
 	"compress/gzip"
 	"context"
@@ -302,8 +303,12 @@ func TestHandler_Event_InvalidText_SkippedAndCounted(t *testing.T) {
 	}{
 		"bad line between good ones": {"{\"event\":\"a\"}\nnot json\n{\"event\":\"b\"}\n", 2, 1},
 		"truncated last object":      {`{"event":"a"}{"event":"b"`, 1, 1},
-		"not an object":              {`{"event":"a"}[1,2]{"event":"b"}`, 2, 1},
-		"top-level null":             {`{"event":"a"}null{"event":"b"}`, 2, 1},
+		"not an object":              {"{\"event\":\"a\"}\n[1,2]\n{\"event\":\"b\"}", 2, 1},
+		"top-level null":             {"{\"event\":\"a\"}\nnull\n{\"event\":\"b\"}", 2, 1},
+		"two numbers and a word":     {"42 42 bad\n{\"event\":\"b\"}", 1, 1},
+		"text after an object":       {"{\"event\":\"a\"} and then some\n{\"event\":\"b\"}", 2, 1},
+		"unclosed string":            {"{\"event\":\"a\n{\"event\":\"b\"}", 1, 1},
+		"invalid object between":     {"{\"event\":\"a\"}\n{\"event\": nope}\n{\"event\":\"b\"}", 2, 1},
 	} {
 		t.Run(name, func(t *testing.T) {
 			stored := 0
@@ -627,5 +632,215 @@ func TestHandler_Event_LargeWhitespaceSeparator_OutsideObjectBudget(t *testing.T
 	}
 	if storedLimited != 0 {
 		t.Fatalf("storedLimited = %d, want 0", storedLimited)
+	}
+}
+
+// storedSummary renders the events a body produced as "host|raw" lines.
+func storedSummary(events []*event.Event) []string {
+	out := make([]string, 0, len(events))
+	for _, ev := range events {
+		out = append(out, ev.Host+"|"+ev.Raw)
+	}
+
+	return out
+}
+
+// An object that runs over several lines is one event, and the objects inside
+// it are not events of their own.
+func TestHandler_Event_MultilineObject_SameAsOneLine(t *testing.T) {
+	oneLine := `{"host":"web-01","event":{"details":{"event":"inside","host":"wrong"},"code":200}}`
+	multiline := "{\"host\":\"web-01\",\"event\":{\n  \"details\":\n  {\"event\":\"inside\",\"host\":\"wrong\"},\n  \"code\": 200\n}}"
+	want, skipped, status := postEvents(t, Config{}, oneLine)
+	if status != http.StatusOK || skipped != 0 || len(want) != 1 || want[0].Host != "web-01" {
+		t.Fatalf("one line: status = %d, skipped = %v, stored = %v; want 200, 0 and one event for web-01", status, skipped, storedSummary(want))
+	}
+	got, skipped, status := postEvents(t, Config{}, multiline)
+	if status != http.StatusOK || skipped != 0 {
+		t.Fatalf("several lines: status = %d, skipped = %v; want 200 and 0", status, skipped)
+	}
+	if g, w := storedSummary(got), storedSummary(want); len(g) != 1 || g[0] != w[0] {
+		t.Fatalf("several lines stored %q, want %q", g, w)
+	}
+}
+
+// Splunk's batched example puts several objects one after another, each
+// spread over several lines.
+func TestHandler_Event_MultilineObjects_AllStored(t *testing.T) {
+	bodies := map[string]string{
+		"back to back": "{\n  \"event\": \"a\",\n  \"host\": \"h1\"\n}{\n  \"event\": {\"message\": \"b\"},\n  \"host\": \"h2\"\n}",
+		"blank lines":  "{\n  \"event\": \"a\",\n  \"host\": \"h1\"\n}\n\n{\n  \"event\": {\"message\": \"b\"},\n  \"host\": \"h2\"\n}\n",
+		"crlf":         "{\r\n  \"event\": \"a\",\r\n  \"host\": \"h1\"\r\n}\r\n{\r\n  \"event\": {\"message\": \"b\"},\r\n  \"host\": \"h2\"\r\n}\r\n",
+	}
+	for name, body := range bodies {
+		t.Run(name, func(t *testing.T) {
+			stored, skipped, status := postEvents(t, Config{}, body)
+			got := storedSummary(stored)
+			if status != http.StatusOK || skipped != 0 || len(got) != 2 || got[0] != `h1|a` || got[1] != `h2|{"message":"b"}` {
+				t.Fatalf("status = %d, skipped = %v, stored = %q; want 200, 0 and h1|a, h2|{\"message\":\"b\"}", status, skipped, got)
+			}
+		})
+	}
+}
+
+// Braces and quotes inside strings do not end an object.
+func TestHandler_Event_BracesInStrings_StayInsideTheObject(t *testing.T) {
+	body := "{\"event\":\"} { \\\" }\",\n \"host\":\"h1\"}\n{\"event\":\"b\"}"
+	stored, skipped, status := postEvents(t, Config{}, body)
+	got := storedSummary(stored)
+	if status != http.StatusOK || skipped != 0 || len(got) != 2 || got[0] != "h1|} { \" }" || got[1] != "|b" {
+		t.Fatalf("status = %d, skipped = %v, stored = %q; want 200, 0 and two events", status, skipped, got)
+	}
+}
+
+// The line-per-event handler also read an event behind characters that
+// strings.TrimSpace removes, such as a non-breaking space or a form feed.
+func TestHandler_Event_LeadingUnicodeSpace_Tolerated(t *testing.T) {
+	for name, lead := range map[string]string{
+		"non-breaking space": " ",
+		"form feed":          "\f",
+		"vertical tab":       "\v",
+		"next line":          "\u0085",
+		"ideographic space":  "　",
+	} {
+		t.Run(name, func(t *testing.T) {
+			stored, skipped, status := postEvents(t, Config{}, lead+`{"event":"a"}`+lead+"\n"+lead+`{"event":"b"}`)
+			got := storedSummary(stored)
+			if status != http.StatusOK || skipped != 0 || len(got) != 2 || got[0] != "|a" || got[1] != "|b" {
+				t.Fatalf("status = %d, skipped = %v, stored = %q; want 200, 0 and a, b", status, skipped, got)
+			}
+		})
+	}
+}
+
+// An object that is still open after MaxLineBytes fails the request, as a line
+// that long always did.
+func TestHandler_Event_OpenObjectOverMaxLineBytes_Fails(t *testing.T) {
+	var failed error
+	h := NewHandler(Config{
+		Auth:         AuthConfig{Check: acceptAll},
+		MaxLineBytes: 100,
+		RespondIngestError: func(w http.ResponseWriter, err error) {
+			failed = err
+			w.WriteHeader(http.StatusRequestEntityTooLarge)
+		},
+	}, func(context.Context, []*event.Event) error { return nil })
+	rr := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/services/collector/event", strings.NewReader("{\"event\":\n"+strings.Repeat("{\"event\":\"b\"}\n", 50)))
+	req.Header.Set("Authorization", "Splunk token")
+
+	h.HandleEvent(rr, req)
+
+	if rr.Code != http.StatusRequestEntityTooLarge || !errors.Is(failed, bufio.ErrTooLong) {
+		t.Fatalf("status = %d, err = %v; want 413 and bufio.ErrTooLong", rr.Code, failed)
+	}
+}
+
+// An object of exactly MaxLineBytes is read; one byte more is not.
+func TestHandler_Event_ObjectAtMaxLineBytes(t *testing.T) {
+	const max = 64
+	pad := func(n int) string { return `{"event":"` + strings.Repeat("x", n-len(`{"event":""}`)) + `"}` }
+	stored, skipped, status := postEvents(t, Config{MaxLineBytes: max}, pad(max)+"\n"+pad(max))
+	if status != http.StatusOK || skipped != 0 || len(stored) != 2 {
+		t.Fatalf("status = %d, skipped = %v, stored = %d; want 200, 0 and 2", status, skipped, len(stored))
+	}
+	if _, _, status := postEvents(t, Config{MaxLineBytes: max, RespondIngestError: func(w http.ResponseWriter, err error) { respond(w, http.StatusRequestEntityTooLarge, "too large", 9) }}, pad(max+1)); status != http.StatusRequestEntityTooLarge {
+		t.Fatalf("status = %d for an object of %d bytes, want 413", status, max+1)
+	}
+}
+
+// openLines is n lines that each open an object and never close it, then a
+// valid event.
+func openLines(n int) string {
+	return strings.Repeat("{\"event\":\n", n) + "{\"event\":\"b\"}\n"
+}
+
+// Lines that open an object and never close it are skipped one by one, and the
+// body is looked at a bounded number of times however many there are.
+func TestObjectScanner_OpenObjects_BoundedRereads(t *testing.T) {
+	for _, n := range []int{1000, 10_000, 50_000} {
+		body := openLines(n)
+		sc := newObjectScanner(strings.NewReader(body), 1<<20)
+		stored, skipped := 0, 0
+		oneLine, reread := false, 0
+		for {
+			more, err := sc.skipSpace()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !more {
+				break
+			}
+			if sc.buf[sc.s] != '{' {
+				t.Fatalf("n = %d: unexpected start %q", n, sc.buf[sc.s])
+			}
+			obj, rest, err := sc.object(oneLine)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if obj == nil {
+				skipped++
+				reread += rest
+				if reread > sc.consumed()+(1<<20) {
+					oneLine = true
+				}
+
+				continue
+			}
+			stored++
+		}
+		if stored != 1 || skipped != n {
+			t.Fatalf("n = %d: stored = %d, skipped = %d; want 1 and %d", n, stored, skipped, n)
+		}
+		if limit := 3*len(body) + 3*(1<<20); sc.scanned > limit {
+			t.Fatalf("n = %d: looked at %d bytes of a %d byte body, want at most %d", n, sc.scanned, len(body), limit)
+		}
+	}
+}
+
+func TestHandler_Event_OpenLines_AllSkippedLastStored(t *testing.T) {
+	stored, skipped, status := postEvents(t, Config{}, openLines(20_000))
+	if status != http.StatusOK || skipped != 20_000 || len(stored) != 1 || stored[0].Raw != "b" {
+		t.Fatalf("status = %d, skipped = %v, stored = %v; want 200, 20000 and b", status, skipped, storedSummary(stored))
+	}
+}
+
+// oneEventPerLine is n lines of about 250 bytes, the shape most HEC senders
+// produce.
+func oneEventPerLine(n int) string {
+	var sb strings.Builder
+	for i := 0; i < n; i++ {
+		sb.WriteString(`{"time":1700000000.25,"host":"web-01","source":"app","sourcetype":"json","index":"main","fields":{"k":"v"},"event":"line `)
+		sb.WriteString(strconv.Itoa(i))
+		sb.WriteString(` `)
+		sb.WriteString(strings.Repeat("x", 100))
+		sb.WriteString("\"}\n")
+	}
+
+	return sb.String()
+}
+
+func BenchmarkHandler_Event_OneEventPerLine(b *testing.B) {
+	const lines = 1000
+	body := oneEventPerLine(lines)
+	b.SetBytes(int64(len(body)))
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		stored, skipped, status := postEvents(b, Config{}, body)
+		if status != http.StatusOK || skipped != 0 || len(stored) != lines {
+			b.Fatalf("status = %d, skipped = %v, stored = %d; want 200, 0 and %d", status, skipped, len(stored), lines)
+		}
+	}
+}
+
+func BenchmarkHandler_Event_MultilineObjects(b *testing.B) {
+	const objects = 1000
+	body := strings.ReplaceAll(strings.ReplaceAll(oneEventPerLine(objects), `,"`, ",\n  \""), `{"time"`, "{\n  \"time\"")
+	b.SetBytes(int64(len(body)))
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		stored, skipped, status := postEvents(b, Config{}, body)
+		if status != http.StatusOK || skipped != 0 || len(stored) != objects {
+			b.Fatalf("status = %d, skipped = %v, stored = %d; want 200, 0 and %d", status, skipped, len(stored), objects)
+		}
 	}
 }
