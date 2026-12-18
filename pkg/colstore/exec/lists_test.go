@@ -363,7 +363,60 @@ func TestDirectoryCountPeelsOrAndNestedAnd(t *testing.T) {
 	if oneStats.CountedByDirectory != 2 || oneStats.WordsByList != 0 {
 		t.Fatalf("expected 2 directory counts and 0 list words, got %+v", oneStats)
 	}
+	notBytes, notStats := runCount(exec.Not(exec.Or(word("payment"), word("refused"))))
+	if notBytes != oneBytes || notStats.CountedByDirectory != 2 || notStats.WordsByList != 0 ||
+		notStats.RowsMatched+oneStats.RowsMatched != int64(len(dictDocs)) {
+		t.Fatalf("negation advised %d bytes, positive %d bytes, stats %+v", notBytes, oneBytes, notStats)
+	}
 	if oneBytes >= orBytes {
 		t.Errorf("expected single-survivor UseCounts (%d B) to advise fewer bytes than multi-survivor UseLists (%d B)", oneBytes, orBytes)
+	}
+}
+
+func TestDirectoryCountNegation(t *testing.T) {
+	t.Parallel()
+	docs := make([][]byte, 8192)
+	r := rand.New(rand.NewSource(23))
+	for i := range docs {
+		docs[i] = diffDoc(r, i, len(docs))
+	}
+	snap := diffStore(t, docs, nil, "asasasc", false, 4096)
+	word := exec.Match(anyOf("msg"), tokenfilter.Word("error").IgnoreCase())
+	not := exec.Not(word)
+	field := exec.Eq(word, exec.Bool(false))
+	prefix := exec.Match(anyOf("msg"), tokenfilter.Prefix("erro").IgnoreCase())
+	// One full block and half the other. The cut block needs row IDs.
+	cut := exec.Ge(exec.Time(), exec.Int(1_700_000_002_048_000_000))
+	for _, tc := range []struct {
+		name   string
+		filter *exec.Expr
+		blocks int64
+	}{
+		{"ordinary", not, 2},
+		{"strings only", field, 2},
+		{"prefix", exec.Not(prefix), 2},
+		{"peeled", exec.Not(exec.And(exec.Ge(exec.Time(), exec.Int(0)), word)), 2},
+		{"partial time range", exec.And(cut, not), 1},
+		{"residual", exec.And(not, exec.Eq(str("kind"), exec.Str("k1"))), 0},
+		{"negated intersection", exec.Not(exec.And(word, exec.Eq(str("kind"), exec.Str("k1")))), 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			plan := &exec.Aggregate{Input: &exec.Scan{Filter: tc.filter}, Aggs: []exec.Agg{{Name: "count", Func: exec.Count}}}
+			run := func(text bool) *exec.Result {
+				t.Helper()
+				res, err := exec.Run(t.Context(), snap, plan, exec.Options{Workers: 1, Forgetful: true, ScanText: text})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return res
+			}
+			got, want := run(false), run(true)
+			if !slices.Equal(resultRows(got), resultRows(want)) || got.Stats.RowsMatched != want.Stats.RowsMatched {
+				t.Fatalf("got %v, text scan %v", resultRows(got), resultRows(want))
+			}
+			if st := got.Stats; st.CountedByDirectory != tc.blocks || st.WordsByList != 2-tc.blocks || st.WordsByText != 0 {
+				t.Fatalf("want %d directory counts, got %+v", tc.blocks, st)
+			}
+		})
 	}
 }

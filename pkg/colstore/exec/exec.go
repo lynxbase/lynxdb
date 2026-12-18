@@ -597,6 +597,11 @@ func (x *execution) block(n int, p *part.Part, b *part.Block) error {
 			}
 			if ok {
 				w.byDirectory++
+				if n == 0 {
+					x.empty(p, b)
+
+					return nil
+				}
 				w.agg.words[q.agg.rows] += int64(n)
 				w.blocks++
 				w.matched += int64(n)
