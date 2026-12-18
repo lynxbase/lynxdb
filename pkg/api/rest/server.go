@@ -439,6 +439,7 @@ func (s *Server) openDatabase() error {
 	}
 	s.db = db
 	s.promMetrics.CountExpired(db.Expired)
+	s.promMetrics.CountRemovedBySize(db.RemovedBySize)
 	s.promMetrics.registry.MustRegister(healthCollector{db: db, desc: prometheus.NewDesc(
 		"lynxdb_health_reason", "Whether a server health problem is active.", []string{"reason"}, nil,
 	)})

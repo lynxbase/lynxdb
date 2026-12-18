@@ -97,6 +97,8 @@ type DB struct {
 	maxMemory       atomic.Int64
 	queryTimeout    atomic.Int64
 	retentionFailed atomic.Bool
+	sizeEvents      atomic.Uint64
+	sizeBytes       atomic.Int64
 	pressure        atomic.Pointer[pressure]
 	spaceUnknown    atomic.Bool
 	// expired counts the events refused for being older than the
@@ -194,6 +196,11 @@ func (db *DB) appendRows(index string, lines []byte, in colstore.Intake) (colsto
 // Expired returns the number of events refused since the database opened
 // for being older than the retention.
 func (db *DB) Expired() int64 { return db.expired.Load() }
+
+// RemovedBySize reports events and bytes removed by both size limits since open.
+func (db *DB) RemovedBySize() (uint64, int64) {
+	return db.sizeEvents.Load(), db.sizeBytes.Load()
+}
 
 // Sync makes the events appended so far durable.
 func (db *DB) Sync() error { return db.writeError(db.core.Sync()) }
@@ -501,21 +508,24 @@ func (db *DB) expire(now time.Time) {
 			"events", n-db.told, "retention", db.cfg.Retention.String())
 		db.told = n
 	}
+	var cutoff time.Time
 	if db.cfg.Retention > 0 {
-		failed := false
-		cutoff := now.Add(-db.cfg.Retention)
-		for _, index := range db.core.Names() {
-			n, err := db.core.DropIndexBefore(index, cutoff)
-			if err != nil {
-				failed = true
-				db.log.Warn("retention failed", "index", index, "error", err)
-			}
-			if n > 0 {
-				db.log.Warn("retention removed events older than the cutoff",
-					"index", index, "events", n, "cutoff", cutoff.UTC().Format(time.RFC3339))
-			}
+		cutoff = now.Add(-db.cfg.Retention)
+	}
+	removed, err := db.core.ApplyRetention(cutoff, db.cfg.MaxBytes)
+	db.retentionFailed.Store(err != nil)
+	if err != nil {
+		db.log.Warn("retention failed", "error", db.writeError(err))
+	}
+	for _, p := range removed {
+		args := []any{"index", p.Index, "start", p.Start, "events", p.Events, "bytes", p.Bytes, "reason", p.Reason}
+		if p.Reason == "age" {
+			args = append(args, "cutoff", cutoff.UTC().Format(time.RFC3339))
+		} else {
+			db.sizeEvents.Add(p.Events)
+			db.sizeBytes.Add(p.Bytes)
 		}
-		db.retentionFailed.Store(failed)
+		db.log.Warn("retention removed partition", args...)
 	}
 	db.jobs.expire(now.Add(-db.cfg.JobTTL))
 }

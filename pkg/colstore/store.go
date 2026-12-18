@@ -1012,38 +1012,49 @@ func (s *Store) Settle() error {
 // unix nanoseconds, and returns the number of rows removed. A store that is
 // not partitioned keeps everything.
 func (s *Store) DropBefore(t int64) (uint64, error) {
+	dropped, err := s.DropStoredBefore(time.Unix(0, t))
+	var rows uint64
+	for _, p := range dropped {
+		rows += p.Events
+	}
+	return rows, err
+}
+
+// DropStoredBefore removes committed partitions ending at or before cutoff
+// in one manifest record. Rows still buffered belong to a later pass.
+func (s *Store) DropStoredBefore(cutoff time.Time) ([]PartitionStats, error) {
 	s.dropping.Lock()
 	defer s.dropping.Unlock()
-	// Close closes the directory under the same lock, so a store found
-	// open here stays open until the partitions are dropped.
 	if s.closed.Load() {
-		return 0, ErrClosed
+		return nil, ErrClosed
 	}
 	if s.opts.Partition <= 0 {
-		return 0, nil
+		return nil, nil
 	}
-	matches := func(p int64) bool { return s.endsBy(p, t) }
+	matches := func(p int64) bool { return !s.span(p).End.After(cutoff) }
 	resume := s.pauseMerges(context.Background(), matches)
 	defer resume()
 	snap := s.Table().Snapshot()
 	defer snap.Release()
 	var old []*Handle
-	var rows uint64
 	for _, h := range snap.Parts() {
-		if s.endsBy(h.Partition, t) {
+		if matches(h.Partition) {
 			old = append(old, h)
-			rows += h.Rows
 		}
 	}
 	if len(old) == 0 {
-		return 0, nil
+		return nil, nil
 	}
-	defer s.countRuns()
 	if _, err := s.dir.Commit(nil, old); err != nil {
-		return 0, err
+		return nil, err
 	}
-
-	return rows, nil
+	s.mu.Lock()
+	for _, h := range old {
+		delete(s.arrived, h.Partition)
+	}
+	s.mu.Unlock()
+	s.countRuns()
+	return s.partitionStats(old), nil
 }
 
 // endsBy reports whether partition p ends at or before the time t; a

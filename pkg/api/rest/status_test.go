@@ -204,3 +204,35 @@ func TestLowSpaceRefusesIngest(t *testing.T) {
 	}
 	t.Fatal("missing low_disk_space metric")
 }
+
+func TestRetentionMetricsAfterRestart(t *testing.T) {
+	t.Parallel()
+	cfg := Config{DataDir: t.TempDir()}
+	srv, stop := startTestServerWithConfig(t, cfg)
+	ingestNDJSON(t, srv.Addr(), "web", "{\"n\":1}\n{\"n\":2}\n")
+	if err := srv.db.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	st, _ := srv.db.Index("web")
+	stop()
+
+	cfg.Storage.MaxBytes = 1
+	srv, stop = startTestServerWithConfig(t, cfg)
+	defer stop()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		m := gatherMetrics(t, srv.promMetrics)
+		events := m["lynxdb_retention_size_events_total"].GetMetric()[0].GetCounter().GetValue()
+		bytes := m["lynxdb_retention_size_bytes_total"].GetMetric()[0].GetCounter().GetValue()
+		if events == 2 && bytes == float64(st.Bytes) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("removed %v events and %v bytes, want 2 and %d", events, bytes, st.Bytes)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := getData(t, "http://"+srv.Addr()+"/api/v1/indexes/web"); got["bytes"] != float64(0) || got["events"] != float64(0) {
+		t.Fatalf("after retention: %v", got)
+	}
+}
