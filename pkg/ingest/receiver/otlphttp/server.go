@@ -156,7 +156,8 @@ func (r *Receiver) handleLogs(w http.ResponseWriter, req *http.Request) {
 	r.recordRecords("logs", "dropped", dropped)
 	r.recordDropped("otlp", "empty_body", dropped)
 	if dropped > 0 && r.cfg.RecordRefused != nil {
-		r.cfg.RecordRefused(dropped)
+		// Submission can create the destination index for this batch.
+		defer r.cfg.RecordRefused(dropped)
 	}
 	if len(events) > 0 {
 		if err := r.submit(req.Context(), events); err != nil {

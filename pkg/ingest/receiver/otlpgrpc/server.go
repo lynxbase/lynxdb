@@ -162,7 +162,8 @@ func (s *logsService) Export(ctx context.Context, req *logscollector.ExportLogsS
 	s.receiver.recordRecords("logs", "dropped", dropped)
 	s.receiver.recordDropped("otlp", "empty_body", dropped)
 	if dropped > 0 && s.receiver.cfg.RecordRefused != nil {
-		s.receiver.cfg.RecordRefused(dropped)
+		// Submission can create the destination index for this batch.
+		defer s.receiver.cfg.RecordRefused(dropped)
 	}
 	if len(events) > 0 {
 		if err := s.receiver.submit(ctx, events); err != nil {
