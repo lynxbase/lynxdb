@@ -33,6 +33,10 @@ func TestDetectIngestFormat(t *testing.T) {
 		{"", `{"status":503}` + "\n", ingestFormatNDJSON},
 		{"", "2026-01-01T00:00:00Z level=info msg=ok\n", ingestFormatText},
 		{"", "{not json\n", ingestFormatText},
+		{"", "[INFO] request ended\n", ingestFormatText},
+		{"", "\n[ {\"a\":1}, {\"a\":2} ]", ingestFormatJSON},
+		{"a.json", "{\"a\":1}\n{\n\"b\":2\n}", ingestFormatJSON},
+		{"a.log", "{\"a\":\n 1}", ingestFormatJSON},
 		{"", "", ingestFormatText},
 	}
 	for _, c := range cases {

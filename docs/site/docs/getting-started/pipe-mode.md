@@ -16,8 +16,9 @@ Without `--file`, `lynxdb query` always sends the query to a server.
 With `--file`, the CLI:
 
 1. Compiles the query first, so a bad query fails before any input is read.
-2. Opens a database in a temporary directory and loads every line into the
-   index `main`.
+2. Opens a database in a temporary directory and loads events into the
+   index `main`, one per CSV or TSV data row, JSON object or array element,
+   Parquet row or text line.
 3. Keeps a line that is a JSON object as it is, with its members as fields.
    Any other line becomes an event holding the text in `_raw`, with its
    timestamp, its `key=value` pairs, and the fields of combined access logs
@@ -97,14 +98,14 @@ head -5 access.log | lynxdb 'head 1' --format json --no-stats
 
 ## Format detection
 
-The CLI samples the first 20 lines. When at least 70% of them are combined
+The CLI detects each file separately. Use [`--input-format`](../cli/query.md#local-mode-files-and-stdin) to select the format explicitly. For text, the CLI samples up to 20 lines. When at least 70% of them are combined
 access log or syslog lines, it prints a `Detected ...` notice on stderr and
 extracts that format's fields:
 
 | Format | Fields |
 |--------|--------|
 | Combined access log | `client_ip`, `ident`, `user`, `timestamp`, `request`, `method`, `uri`, `protocol`, `status`, `bytes`, `referer`, `user_agent` |
-| Syslog (RFC 3164 and RFC 5424 with `<PRI>`) | `_time` and `host` from the header, `facility`, `severity`, `facility_label`, `severity_label`, `level`, `app_name`, `procid`, `msgid`, `message`, and `sd_<SD-ID>_<param>` for structured data, as the [syslog receiver](../configuration/syslog.md#extracted-fields) extracts them; an RFC 3164 time is read in UTC and the current year |
+| Syslog (RFC 3164 with or without `<PRI>`, RFC 5424 with `<PRI>`) | `_time` and `host` from the header, `facility`, `severity`, `facility_label`, `severity_label`, `level`, `app_name`, `procid`, `msgid`, `message`, and `sd_<SD-ID>_<param>` for structured data, as the [syslog receiver](../configuration/syslog.md#extracted-fields) extracts them; an RFC 3164 time takes its latest occurrence in UTC |
 
 A JSON line keeps its fields whatever the detected format; a Docker
 `json-file` line, for example, yields `log`, `stream` and `time`, and members

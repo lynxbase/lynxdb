@@ -31,12 +31,18 @@ var severityLabels = []string{
 	"emerg", "alert", "crit", "err", "warning", "notice", "info", "debug",
 }
 
-// Detect returns the dialect of line: RFC5424 when a version digit follows
-// its priority, RFC3164 for another line that starts with a priority, and
-// Raw for any other line.
+// Detect returns the syslog dialect of line, or Raw. Without a priority,
+// require a timestamp, host and tag ending in ':' to distinguish RFC 3164
+// from other timestamped log text.
 func Detect(line string) string {
+	if !strings.HasPrefix(line, "<") {
+		if HasBSDHeader(line) {
+			return RFC3164
+		}
+		return Raw
+	}
 	end := strings.IndexByte(line, '>')
-	if len(line) == 0 || line[0] != '<' || end <= 1 {
+	if end <= 1 {
 		return Raw
 	}
 	after := end + 1
@@ -46,17 +52,36 @@ func Detect(line string) string {
 	return RFC3164
 }
 
-// Parse reads line, a syslog message of dialect RFC5424 or RFC3164, into e:
-// its time, its host when it names one, and the fields of its priority,
-// header, structured data and message. The time of an RFC 3164 message,
-// which names no year or zone, is taken in year and loc. An error leaves e
-// as it was.
+// HasBSDHeader reports whether line starts with a BSD syslog header
+// without a priority.
+func HasBSDHeader(line string) bool {
+	// A leap year admits every valid month and day.
+	_, n, ok := timestamp.Syslog(line, 2000, time.Time{})
+	if !ok || n == len(line) || line[n] != ' ' {
+		return false
+	}
+	_, rest, ok := cutToken(line[n:])
+	tag, _, _ := cutToken(rest)
+	return ok && len(tag) > 1 && strings.HasSuffix(tag, ":")
+}
+
+// Parse reads an RFC 5424 or RFC 3164 message into e. The time of an RFC
+// 3164 message is taken in year and loc. An error leaves e as it was.
 func Parse(e *event.Event, line, dialect string, loc *time.Location, year int) error {
+	if dialect == RFC3164 {
+		return parseRFC3164(e, line, year, time.Time{}.In(loc))
+	}
+	return ParseAt(e, line, dialect, time.Time{})
+}
+
+// ParseAt is like Parse but takes an RFC 3164 time as its latest occurrence
+// at or before receivedAt in that time zone.
+func ParseAt(e *event.Event, line, dialect string, receivedAt time.Time) error {
 	switch dialect {
 	case RFC5424:
 		return parseRFC5424(e, line)
 	case RFC3164:
-		return parseRFC3164(e, line, loc, year)
+		return parseRFC3164(e, line, 0, receivedAt)
 	}
 	return errNotParsed
 }
@@ -106,23 +131,22 @@ func parseRFC5424(e *event.Event, line string) error {
 
 // parseRFC3164 reads an RFC 3164 message into e, changing e only when it
 // reads the whole message.
-func parseRFC3164(e *event.Event, line string, loc *time.Location, year int) error {
-	pri, rest, err := parsePRI(line)
-	if err != nil {
-		return err
-	}
-	if len(rest) < 16 {
-		return fmt.Errorf("rfc3164: too short")
+func parseRFC3164(e *event.Event, line string, year int, receivedAt time.Time) error {
+	// RFC 3164 section 4.3.3 assigns user.notice when PRI is absent.
+	pri, rest := 13, line
+	if strings.HasPrefix(line, "<") {
+		var err error
+		pri, rest, err = parsePRI(line)
+		if err != nil {
+			return err
+		}
 	}
 
-	tsText := rest[:15]
-	ts, err := time.ParseInLocation("Jan _2 15:04:05", tsText, loc)
-	if err != nil {
-		return err
+	ts, n, ok := timestamp.Syslog(rest, year, receivedAt)
+	if !ok || n == len(rest) || rest[n] != ' ' {
+		return fmt.Errorf("rfc3164: invalid timestamp")
 	}
-	ts = time.Date(year, ts.Month(), ts.Day(), ts.Hour(), ts.Minute(), ts.Second(), 0, loc)
-
-	remain := strings.TrimSpace(rest[15:])
+	remain := strings.TrimSpace(rest[n:])
 	host, remain, ok := cutToken(remain)
 	if !ok {
 		return fmt.Errorf("rfc3164: missing host")

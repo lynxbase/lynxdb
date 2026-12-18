@@ -299,7 +299,7 @@ func (s *Server) handleIngestRaw(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	conv, err := ndjson.NewText("")
+	conv, err := ndjson.NewText("syslog")
 	if err != nil {
 		respondInternalError(w, err.Error())
 		return

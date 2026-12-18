@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -55,11 +56,16 @@ func TestTextFormat(t *testing.T) {
 }
 
 func TestTextSyslog(t *testing.T) {
+	// Freeze the clock at midnight UTC on January 1, 2000.
+	synctest.Test(t, testTextSyslog)
+}
+
+func testTextSyslog(t *testing.T) {
 	conv, err := NewText("syslog")
 	if err != nil {
 		t.Fatal(err)
 	}
-	year := time.Now().UTC().Year()
+	const year = 1999
 	in := `<34>1 2025-01-15T08:00:00.003Z web-01 sshd 4242 ID47 [origin ip="10.0.0.7"] Accepted key user=alice` + "\n" +
 		`<13>Feb  5 17:32:18 db-02 cron[42]: job done status=0` + "\n" +
 		"<13>not a syslog message level=warn\n"
@@ -87,5 +93,22 @@ func TestTextSyslog(t *testing.T) {
 				t.Errorf("line %d: %s = %v, want %v (%s)", i, k, got[k], v, lines[i])
 			}
 		}
+	}
+}
+
+func TestTextSyslogKeepsHostOverride(t *testing.T) {
+	conv, err := NewText("syslog")
+	if err != nil {
+		t.Fatal(err)
+	}
+	conv.Host = "override"
+	err = conv.Read(strings.NewReader("Dec 10 06:55:46 LabSZ sshd[42]: login"), func(b []byte) error {
+		if !strings.Contains(string(b), `"host":"override"`) || !strings.Contains(string(b), `"app_name":"sshd"`) {
+			t.Errorf("syslog event: %s", b)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
 }

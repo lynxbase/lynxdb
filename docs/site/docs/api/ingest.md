@@ -149,11 +149,12 @@ Each header holds at most 256 characters; a longer one answers `400 VALIDATION_E
 - Any other line becomes an event with the line in `_raw`, the labels as `source`, `sourcetype` and `host`, and:
   - its timestamp as `_time`: the first time that starts at the beginning of the line or after a space, tab, quote, `[`, `(`, `>` or `=` within its first 100 bytes. A time is written in one of three forms, its seconds with or without a fraction after a point or a comma:
     - RFC 3339, with `T` or a space between date and time, and `Z`, an offset with or without a colon, or no zone, which is UTC: `2026-11-17T08:00:00Z`, `2026-11-17T08:00:00.123+01:00`, `2026-11-17 08:00:00,123`;
-    - syslog, in the current year and UTC: `Nov 17 08:00:00`, `Nov  7 08:00:00`;
+    - syslog, using the latest occurrence at or before receipt in UTC: `Nov 17 08:00:00`, `Nov  7 08:00:00`;
     - access log: `17/Nov/2026:08:00:00 +0000`.
 
     A line without one gets the time it arrived;
   - its `key=value` pairs as fields. Integers, decimals and `true`/`false` keep their type, so `status>=500` compares numbers.
+- Syslog messages also yield the [syslog fields](../configuration/syslog.md#extracted-fields). `X-Host` overrides the host in the message.
 - Blank lines are skipped. A line longer than 1 MiB ends the request.
 
 ```bash

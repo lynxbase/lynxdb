@@ -3,12 +3,18 @@ package timestamp
 import (
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
 func TestParseReadsEveryForm(t *testing.T) {
+	// Freeze the clock at midnight UTC on January 1, 2000.
+	synctest.Test(t, testParseReadsEveryForm)
+}
+
+func testParseReadsEveryForm(t *testing.T) {
 	at := time.Date(2025, 1, 15, 8, 0, 0, 0, time.UTC)
-	year := time.Now().Year()
+	const year = 1999
 	for _, tc := range []struct {
 		text string
 		want time.Time
@@ -118,6 +124,45 @@ func TestSyslogTimeTakesTheYearGiven(t *testing.T) {
 	}
 	if _, ok := Find("Feb 29 12:00:00 host app: leap", 2025); ok {
 		t.Fatal("Feb 29 read in 2025")
+	}
+}
+
+func TestSyslogLatestOccurrence(t *testing.T) {
+	now := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
+	for text, want := range map[string]time.Time{
+		"Jan  1 00:00:00":     now,
+		"Jan  1 00:00:00.001": time.Date(2023, 1, 1, 0, 0, 0, 1_000_000, time.UTC),
+		"Dec 31 23:59:59":     now.Add(-time.Second),
+		"Feb 29 12:00:00":     time.Date(2020, 2, 29, 12, 0, 0, 0, time.UTC),
+	} {
+		got, n, ok := Syslog(text+" host app: msg", 0, now)
+		if !ok || !got.Equal(want) || n != len(text) {
+			t.Errorf("%q: got %v, %d, %t, want %v, %d, true", text, got, n, ok, want, len(text))
+		}
+	}
+}
+
+func TestSyslogZoneTransitions(t *testing.T) {
+	zone, err := time.LoadLocation("Europe/Amsterdam")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		stamp     string
+		now, want string
+	}{
+		{"Oct 25 02:30:00", "2026-10-25T00:45:00Z", "2026-10-25T00:30:00Z"},
+		{"Oct 25 02:30:00", "2026-10-25T01:45:00Z", "2026-10-25T01:30:00Z"},
+		{"Mar 29 02:30:00", "2026-03-29T04:00:00Z", "2025-03-29T01:30:00Z"},
+	} {
+		now, err := time.Parse(time.RFC3339, tc.now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, _, ok := Syslog(tc.stamp, 0, now.In(zone))
+		if !ok || got.UTC().Format(time.RFC3339) != tc.want {
+			t.Errorf("%s at %s: got %v, want %s", tc.stamp, tc.now, got.UTC(), tc.want)
+		}
 	}
 }
 
