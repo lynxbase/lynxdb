@@ -32,7 +32,7 @@ Each LynxDB index is a local columnar store. Incoming rows stay in memory until 
 
 | File | Contents |
 | --- | --- |
-| `<index>/settings.json` | The index's sort key, timestamp field list, partition width and part dictionary setting. The server reads this file each time it opens the index. |
+| `<index>/settings.json` | The index's sort key, timestamp field list, partition width, dictionary and word index settings, and retention overrides. The server reads this file each time it opens the index. |
 | `<index>/MANIFEST` | Checksummed records of the live part set. Each addition includes the file name, run ID, tier and partition number. |
 | `<index>/MANIFEST.end` | Checksummed marks for the recorded manifest length, identified by the first record's checksum. |
 | `<index>/*.part` | Immutable files containing column data and scan metadata. File IDs are local to the index. |
@@ -43,7 +43,7 @@ An index can be created explicitly with `PUT /api/v1/indexes/{index}`. The first
 
 The engine fills omitted settings from the server configuration and writes the resolved settings to a temporary directory named `.<index>.new`. It syncs the file and directory, renames the directory into place and syncs the indexes directory. Startup removes staging directories left by interrupted creations. The server opens each index with its saved settings.
 
-The index settings stay fixed after creation. Repeating the creation request with compatible settings returns the existing index. A request specifying a different setting returns `409 CONFLICT`. Changing the server defaults affects new indexes. See [Storage Settings](../configuration/storage.md) and the [index creation API](../api/ingest.md#put-indexesindex).
+Repeating the creation request with compatible settings returns the existing index. A different setting returns `409 CONFLICT`. The age limit can change through [PATCH](../api/ingest.md#patch-indexesindex). The server writes and syncs a replacement settings file, renames it over `settings.json` and syncs the directory. An index without an explicit age limit follows the server default. See [Storage Settings](../configuration/storage.md) and the [index creation API](../api/ingest.md#put-indexesindex).
 
 A server with an empty `data_dir` uses a temporary directory for the stores. Local queries over files or stdin also use temporary stores. The database removes that directory when it closes normally.
 
@@ -175,7 +175,7 @@ A merge commits the output parts and removes its input parts in one manifest rec
 
 ## Retention
 
-The database runs retention at startup and once a minute. It removes a committed partition if the partition's end is at or before `now - retention`. With seven days of retention and daily partitions, a row becomes eligible roughly seven to eight days after its event time. The next pass removes the partition. An event arriving with an old timestamp follows the same rule once committed. Set `retention: 0s` to keep all partitions. See [Retention and Data Lifecycle](../operations/retention.md) for configuration and log output.
+The database runs retention at startup and once a minute. It removes a committed partition if the partition's end is at or before `now - retention`. With seven days of retention and daily partitions, a row becomes eligible roughly seven to eight days after its event time. The next pass removes the partition. Ingest counts events from expired partitions as `expired` and skips them. Setting `retention: 0s` disables age-based expiry. Size limits still apply. See [Retention and Data Lifecycle](../operations/retention.md) for configuration and log output.
 
 ## Recovery
 
@@ -201,7 +201,9 @@ To query a buffered event before its first scheduled flush, run a test server wi
 
 ```bash
 data_dir=$(mktemp -d)
-printf '%s\n' "$data_dir"
+printf '%s
+
+[Deleting an index](../api/ingest.md#delete-indexesindex) renames its directory to a hidden name. The server waits for writers on the old path to finish before allowing reuse of the index name. It syncs the parent directory before unlinking the files. Queries that already hold snapshots keep their open files and buffered rows. Startup removes directories left by interrupted deletions.\n' "$data_dir"
 LYNXDB_STORAGE_FLUSH_INTERVAL=1h \
   lynxdb server --data-dir "$data_dir" --addr 127.0.0.1:3101
 ```
@@ -229,7 +231,7 @@ curl -fsS http://127.0.0.1:3101/api/v1/indexes/demo | jq '.data | {events, parts
 # {"events":1,"parts":0,"bytes":0}
 ```
 
-`lynxdb indexes` or `GET /api/v1/indexes` shows each store's event count, part count, bytes and time range. `GET /api/v1/indexes/{index}` also shows the saved settings, `merges_running`, `runs_to_merge` and `writes_by_tier`, what the parts written since the index opened held by tier. `GET /api/v1/stats` includes totals across indexes, including `filter_bytes` for the token-filter pages. The byte totals describe live parts. A directory can also contain temporary files, merged-away files pinned by readers, and files in `lost+found/`.
+`lynxdb indexes` or `GET /api/v1/indexes` shows each store's event count, part count, bytes, retention and time range. `GET /api/v1/indexes/{index}` also shows the saved settings, `merges_running`, `runs_to_merge` and `writes_by_tier`, what the parts written since the index opened held by tier. `GET /api/v1/stats` includes totals across indexes, including `filter_bytes` for the token-filter pages. The byte totals describe live parts. A directory can also contain temporary files, merged-away files pinned by readers, and files in `lost+found/`.
 
 Use `GET /api/v1/indexes/{index}/columns` to break down live bytes by tier, column and file region. The default report uses the footer and column directories. With `sections=true` it also reads chunk headers to attribute bytes to sections. A `path` parameter limits that section breakdown to selected paths. With `explain=<field>` the endpoint samples blocks of a string column, compares encoding forms and reports the choice without returning field values. A column that uses part dictionaries reports them under `dictionary`: the bytes are part of the column's `bytes`, and `flat_bytes_estimate` is what the writers expected the same values to take in per-block forms.
 

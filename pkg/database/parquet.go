@@ -7,7 +7,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"time"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore"
 	"github.com/lynxbase/lynxdb/pkg/ingest/parquet"
@@ -54,12 +53,8 @@ func (db *DB) LoadParquet(ctx context.Context, index string, r io.ReaderAt, size
 	if index == "" {
 		index = DefaultSource
 	}
-	var since int64
-	if db.cfg.Retention > 0 {
-		since = time.Now().Add(-db.cfg.Retention).UnixNano()
-	}
 	var sum parquet.Summary
-	err := db.core.Load(ctx, index, since, opts.Cores, func(l *colstore.Loader) error {
+	err := db.core.Load(ctx, index, 0, opts.Cores, func(l *colstore.Loader) error {
 		var err error
 		sum, err = parquet.Read(ctx, r, size, parquet.Options{
 			TimeFields: l.TimeFields(), Since: l.Since, At: l.At,

@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -22,7 +23,12 @@ func ParseDuration(s string) (Duration, error) {
 		numStr := s[:len(s)-1]
 		n, err := strconv.ParseFloat(numStr, 64)
 		if err == nil {
-			return Duration(time.Duration(n * float64(24*time.Hour))), nil
+			ns := n * float64(24*time.Hour)
+			// Converting an out-of-range float to an integer is platform dependent.
+			if math.IsNaN(ns) || ns < math.MinInt64 || ns >= 1<<63 {
+				return 0, fmt.Errorf("invalid duration %q: days outside duration range", s)
+			}
+			return Duration(ns), nil
 		}
 	}
 

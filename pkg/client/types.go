@@ -296,12 +296,21 @@ type StatsResult struct {
 
 // IndexInfo describes an index from the server.
 type IndexInfo struct {
-	Name       string `json:"name"`
-	Events     int64  `json:"events"`
-	Bytes      int64  `json:"bytes"`
-	Parts      int    `json:"parts"`
-	FirstEvent string `json:"first_event,omitempty"`
-	LastEvent  string `json:"last_event,omitempty"`
+	Name              string `json:"name"`
+	Events            int64  `json:"events"`
+	Bytes             int64  `json:"bytes"`
+	Parts             int    `json:"parts"`
+	Retention         string `json:"retention,omitempty"`
+	RetentionOverride string `json:"retention_override,omitempty"`
+	FirstEvent        string `json:"first_event,omitempty"`
+	LastEvent         string `json:"last_event,omitempty"`
+}
+
+// DeleteIndexResult describes the events and committed part bytes removed.
+type DeleteIndexResult struct {
+	Index  string `json:"index"`
+	Events uint64 `json:"events"`
+	Bytes  int64  `json:"bytes"`
 }
 
 // HistogramResult is the response from Histogram().

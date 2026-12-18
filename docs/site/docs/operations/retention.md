@@ -9,7 +9,7 @@ LynxDB removes whole time partitions when they expire or when their combined siz
 
 ## Retention Policy
 
-The global `retention` setting controls how long events are kept.
+The global `retention` setting supplies the age limit for indexes without an override.
 
 | Config Key | `retention` |
 |---|---|
@@ -32,19 +32,40 @@ sudo systemctl restart lynxdb
 
 A duration is a Go duration (`6h`, `90m`) or a number of days (`7d`, `90d`, `365d`). `0` disables expiration by age.
 
+## Set retention for one index
+
+Set a longer age limit before loading historical data. For example, create `audit` with a year of retention.
+
+```bash
+curl -s -X PUT localhost:3100/api/v1/indexes/audit \
+  -H 'Content-Type: application/json' \
+  -d '{"retention":"365d"}'
+```
+
+For an existing index, use [PATCH](../api/ingest.md#patch-indexesindex) with an `admin` key when authentication is on. The new limit applies immediately to incoming events. The next pass permanently removes any partitions outside the shorter window. Back up the data first if you might need it.
+
+```bash
+curl -s -X PATCH localhost:3100/api/v1/indexes/audit \
+  -H 'Content-Type: application/json' \
+  -d '{"retention":"90d"}'
+
+lynxdb indexes
+```
+
+Use `{"retention":null}` to follow the server default again. Use `{"retention":0}` to disable expiry by age for this index. Both [size limits](#limit-storage-by-size) still apply.
+
 ## How Retention Works
 
 Events are partitioned by event time. The saved partition width can differ by index. `storage.partition` defaults to `24h` for new indexes, so each partition with that width covers one UTC day.
 
 1. A retention pass runs when the server starts and then once a minute.
-2. It removes from every index the partitions that end at or before the cutoff, `now - retention`.
+2. For each index with an age limit, it removes committed partitions ending at or before `now - retention` using that index’s effective limit.
 3. For each index over its `retention_size`, it removes the oldest remaining partitions until the index fits.
 4. If the total still exceeds `storage.max_bytes`, it removes the oldest remaining partitions across all indexes. The server orders them by UTC start time, breaking ties by index name.
 5. A removed partition's part files are deleted once no running query reads them.
 
 - Deletion happens a whole partition at a time. With `retention: 7d` and daily partitions, the events of a day are deleted on the first pass after that day ended at least seven days ago. A row becomes eligible for removal approximately seven to eight days after its event time.
 - A smaller partition width makes deletion finer and can produce more partitions.
-- Every index uses the same retention period and its own partition width.
 - The event timestamp assigns the partition even when a log arrives late.
 
 ## Limit storage by size
@@ -92,7 +113,7 @@ Ingest refuses events from partitions already past the age cutoff. With `retenti
 Every protocol counts them in the `lynxdb_ingest_events_expired_total` metric, and the server logs the count at `WARN` once a minute while it grows:
 
 ```text
-time=2026-11-23T11:49:10.180+01:00 level=WARN msg="ingest refused events older than the retention" events=889 retention=168h0m0s
+time=2026-11-23T11:49:10.180+01:00 level=WARN msg="ingest refused events older than the retention" events=889
 ```
 
 ## Monitoring Retention
@@ -119,7 +140,7 @@ time=2026-11-17T17:03:37.221+01:00 level=WARN msg="retention removed partition" 
 
 A pass that fails for an index logs `msg="retention failed"` with the index and the error, and the next pass tries again.
 
-## Changing Retention
+## Changing server defaults
 
 Changes to `retention`, `storage.max_bytes` and `storage.min_free_space` take effect after a restart. A `lynxdb config reload` leaves it unapplied and logs it as a change that needs a restart.
 
@@ -134,7 +155,7 @@ sudo systemctl restart lynxdb
 ```
 
 :::caution
-Decreasing retention deletes every partition outside the new window at the first pass after the restart. This cannot be undone. Take a backup first if you may need the data.
+Decreasing the server retention deletes expired partitions at the first pass after the restart in indexes that inherit the setting. This cannot be undone. Take a backup first if you may need the data.
 :::
 
 ## Estimating Storage Needs

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 )
 
 // Status returns the unified server status.
@@ -88,4 +89,14 @@ func (c *Client) Indexes(ctx context.Context) ([]IndexInfo, error) {
 	}
 
 	return resp.Indexes, nil
+}
+
+// DeleteIndex permanently removes an index, its events and its settings.
+func (c *Client) DeleteIndex(ctx context.Context, index string) (*DeleteIndexResult, error) {
+	var result DeleteIndexResult
+	if _, err := c.doJSON(ctx, http.MethodDelete, "/indexes/"+url.PathEscape(index), nil, &result); err != nil {
+		return nil, err
+	}
+
+	return &result, nil
 }
