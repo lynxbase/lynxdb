@@ -36,7 +36,7 @@ func (db *DB) AppendEventsWithStats(events []*event.Event) (colstore.IngestTotal
 	for _, index := range order {
 		lines := byIndex[index]
 		done, err := db.AppendLines(index, lines)
-		t := done.IngestTotals(lines, err)
+		t := done.IngestTotals(len(lines))
 		totals.Events += t.Events
 		totals.Bytes += t.Bytes
 		totals.Refused += t.Refused

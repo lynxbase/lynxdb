@@ -182,8 +182,8 @@ func (db *DB) appendRows(index string, lines []byte, in colstore.Intake) (colsto
 		index = DefaultSource
 	}
 	if db.pressure.Load() != nil {
-		var done colstore.Appended
-		db.core.RecordIngest(index, done.IngestTotals(lines, ErrLowSpace))
+		done := colstore.Appended{Unprocessed: colstore.UnprocessedLines(lines)}
+		db.core.RecordIngest(index, done.IngestTotals(len(lines)))
 		return done, ErrLowSpace
 	}
 	if db.cfg.Retention > 0 {

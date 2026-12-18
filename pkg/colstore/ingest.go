@@ -11,20 +11,21 @@ type IngestTotals struct {
 	Events, Bytes, Refused int64
 }
 
-// IngestTotals includes the unprocessed suffix of a failed append. Only
-// failures need a second scan to count the lines never seen by the decoder.
-func (a Appended) IngestTotals(lines []byte, err error) IngestTotals {
-	t := IngestTotals{Events: a.Rows, Bytes: int64(len(lines)), Refused: a.Expired + a.Rejected}
-	if err != nil {
-		var n int64
-		for line := range bytes.Lines(lines) {
-			if len(bytes.TrimSpace(line)) != 0 {
-				n++
-			}
+// UnprocessedLines counts only the suffix an append left unread on error.
+// It uses the same blank-line rule as the NDJSON decoder.
+func UnprocessedLines(lines []byte) int64 {
+	var n int64
+	for line := range bytes.Lines(lines) {
+		if len(bytes.TrimSpace(line)) != 0 {
+			n++
 		}
-		t.Refused = n - a.Rows
 	}
-	return t
+	return n
+}
+
+// IngestTotals includes the unread suffix in the refusal count.
+func (a Appended) IngestTotals(size int) IngestTotals {
+	return IngestTotals{Events: a.Rows, Bytes: int64(size), Refused: a.Expired + a.Rejected + a.Unprocessed}
 }
 
 type ingestCounters struct {

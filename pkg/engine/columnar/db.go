@@ -290,12 +290,12 @@ func (db *DB) store(index string) (*colstore.Store, error) {
 func (db *DB) AppendRows(index string, lines []byte, in colstore.Intake) (colstore.Appended, error) {
 	s, err := db.forWrite(context.Background(), index)
 	if err != nil {
-		return colstore.Appended{}, err
+		return colstore.Appended{Unprocessed: colstore.UnprocessedLines(lines)}, err
 	}
 	at := time.Now().UnixNano()
 	if s != nil {
 		done, err := s.AppendRows(lines, at, in)
-		s.RecordIngest(done.IngestTotals(lines, err))
+		s.RecordIngest(done.IngestTotals(len(lines)))
 		return done, err
 	}
 
@@ -308,12 +308,12 @@ func (db *DB) AppendRows(index string, lines []byte, in colstore.Intake) (colsto
 	}
 	s, settings, err = db.create(index, settings, nil)
 	if err != nil {
-		return colstore.Appended{}, err
+		return colstore.Appended{Unprocessed: colstore.UnprocessedLines(lines)}, err
 	}
 	done, err := s.AppendRows(rest, at, in)
 	done.Rejected += skipped.Rejected
 	done.Expired += skipped.Expired
-	s.RecordIngest(done.IngestTotals(lines, err))
+	s.RecordIngest(done.IngestTotals(len(lines)))
 
 	return done, err
 }
