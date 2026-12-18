@@ -4,14 +4,11 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"encoding/csv"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -28,27 +25,11 @@ func init() {
 	rootCmd.AddCommand(newIngestCmd())
 }
 
-// Input formats of lynxdb ingest.
-const (
-	ingestFormatAuto    = "auto"
-	ingestFormatNDJSON  = "ndjson"
-	ingestFormatCSV     = "csv"
-	ingestFormatESBulk  = "esbulk"
-	ingestFormatText    = "text"
-	ingestFormatParquet = "parquet"
-)
-
-// maxIngestLine bounds a line of input.
-const maxIngestLine = 1 << 20
-
 // ingestOptions holds the flags of lynxdb ingest.
 type ingestOptions struct {
-	format     string
-	source     string
-	sourcetype string
-	index      string
-	delimiter  string
-	batchSize  int
+	fileInput
+	index     string
+	batchSize int
 	// binaryAsString reads binary Parquet columns as text, and cores bounds
 	// the cores the server loads a Parquet file on.
 	binaryAsString bool
@@ -70,6 +51,7 @@ input when the file is - or absent. A file may be a glob pattern, such as
 
 --format names the input format:
   text     log lines; the server extracts their time and fields (POST /api/v1/ingest/raw)
+  json     a JSON array or a stream of objects, including multiline objects
   ndjson   one JSON object per line (POST /api/v1/ingest)
   csv      a header row, then one event per row with the header names as keys
            and numbers as numbers (POST /api/v1/ingest)
@@ -77,7 +59,7 @@ input when the file is - or absent. A file may be a glob pattern, such as
   parquet  a Parquet file, loaded whole or not at all (POST /api/v1/ingest)
   auto     a Parquet file by its content, else by the file extension (.ndjson,
            .jsonl, .csv, .tsv), else by the first non-empty line: a bulk action,
-           a JSON object, or text (the default)
+           a JSON object, an array, or text (the default)
 
 The server takes each event's time from its configured time fields. With
 several files, a file that fails does not stop the others; the command lists
@@ -114,9 +96,9 @@ the files that failed and exits with a non-zero code.`,
 	}
 
 	f := cmd.Flags()
-	f.StringVar(&opts.format, "format", ingestFormatAuto, "Input format: auto, ndjson, csv, esbulk, text, parquet")
-	f.StringVar(&opts.source, "source", "", "Source of the events; for ndjson and csv, set where an event has none")
-	f.StringVar(&opts.sourcetype, "sourcetype", "", "Sourcetype of the events; for ndjson and csv, set where an event has none")
+	f.StringVar(&opts.format, "format", ingestFormatAuto, "Input format: auto, json, ndjson, csv, esbulk, text, parquet")
+	f.StringVar(&opts.source, "source", "", "Source of the events; for json, ndjson and csv, set where an event has none")
+	f.StringVar(&opts.sourcetype, "sourcetype", "", "Sourcetype of the events; for json, ndjson and csv, set where an event has none")
 	f.StringVar(&opts.index, "index", "", "Target index name")
 	f.StringVar(&opts.delimiter, "delimiter", ",", `Field delimiter of CSV input, one character or \t`)
 	f.IntVar(&opts.batchSize, "batch-size", 5000, "Number of events per request")
@@ -242,18 +224,15 @@ func runIngest(path string, opts ingestOptions) (*ingester, error) {
 
 	var err error
 	switch format {
-	case ingestFormatText:
-		err = in.lines(scanFile(r, path), in.sendText)
-	case ingestFormatNDJSON:
-		err = in.lines(scanFile(r, path), in.sendNDJSON)
-	case ingestFormatCSV:
-		err = in.csv(r)
+	case ingestFormatText, ingestFormatNDJSON, ingestFormatJSON, ingestFormatCSV:
+		in.opts.format = format
+		err = in.opts.readBatches(r, path, in.opts.batchSize, in.sendBatch)
 	case ingestFormatESBulk:
 		err = in.bulk(scanFile(r, path))
 	case ingestFormatParquet:
 		err = in.parquet(r, fileSize)
 	default:
-		return nil, fmt.Errorf("unknown format %q; use auto, ndjson, csv, esbulk, text or parquet", format)
+		return nil, fmt.Errorf("unknown format %q; use auto, json, ndjson, csv, esbulk, text or parquet", format)
 	}
 	if err != nil {
 		return nil, err
@@ -289,43 +268,6 @@ func checkIngestFlags(format string, opts ingestOptions) error {
 	}
 
 	return nil
-}
-
-// detectIngestFormat names the format of the input at path by its
-// extension, else by its first non-empty line, and returns a reader that
-// still yields every byte of r.
-func detectIngestFormat(path string, r io.Reader) (string, io.Reader, error) {
-	switch strings.ToLower(filepath.Ext(path)) {
-	case ".ndjson", ".jsonl":
-		return ingestFormatNDJSON, r, nil
-	case ".csv", ".tsv":
-		return ingestFormatCSV, r, nil
-	}
-
-	br := bufio.NewReaderSize(io.LimitReader(r, maxIngestLine+2), 64*1024)
-	var peeked bytes.Buffer
-	format := ingestFormatText
-	for {
-		line, err := br.ReadBytes('\n')
-		peeked.Write(line)
-		if err != nil && !errors.Is(err, io.EOF) {
-			return "", nil, err
-		}
-		if t := bytes.TrimSpace(line); len(t) > 0 {
-			switch {
-			case isBulkAction(t):
-				format = ingestFormatESBulk
-			case t[0] == '{' && json.Valid(t):
-				format = ingestFormatNDJSON
-			}
-			break
-		}
-		if err != nil {
-			break
-		}
-	}
-
-	return format, io.MultiReader(&peeked, br, r), nil
 }
 
 // bulkActions maps each Elasticsearch bulk action to whether a document
@@ -418,32 +360,6 @@ func (in *ingester) parquet(r io.Reader, size int64) error {
 	return nil
 }
 
-// lines sends the non-empty lines of r in batches of --batch-size.
-func (in *ingester) lines(scanner *fileScanner, send func([][]byte) (*client.IngestResult, error)) error {
-	var batch [][]byte
-	for scanner.Scan() {
-		line := bytes.TrimSpace(scanner.Bytes())
-		if len(line) == 0 {
-			continue
-		}
-		batch = append(batch, bytes.Clone(line))
-		if len(batch) >= in.opts.batchSize {
-			if err := in.flush(len(batch), func() (*client.IngestResult, error) { return send(batch) }); err != nil {
-				return err
-			}
-			batch = batch[:0]
-		}
-	}
-	if err := scanner.Err(); err != nil {
-		return fmt.Errorf("read: %w", err)
-	}
-	if len(batch) == 0 {
-		return nil
-	}
-
-	return in.flush(len(batch), func() (*client.IngestResult, error) { return send(batch) })
-}
-
 // flush sends one batch of n events and adds up its result.
 func (in *ingester) flush(n int, send func() (*client.IngestResult, error)) error {
 	result, err := send()
@@ -465,131 +381,15 @@ func (in *ingester) flush(n int, send func() (*client.IngestResult, error)) erro
 	return nil
 }
 
-func (in *ingester) sendText(lines [][]byte) (*client.IngestResult, error) {
-	return apiClient().IngestRaw(context.Background(), bytes.NewReader(bytes.Join(lines, []byte{'\n'})), client.IngestOpts{
-		Source:     in.opts.source,
-		Sourcetype: in.opts.sourcetype,
-		Index:      in.opts.index,
+func (in *ingester) sendBatch(body []byte, count int) error {
+	return in.flush(count, func() (*client.IngestResult, error) {
+		if in.opts.format == ingestFormatText {
+			return apiClient().IngestRaw(context.Background(), bytes.NewReader(body), client.IngestOpts{
+				Source: in.opts.source, Sourcetype: in.opts.sourcetype, Index: in.opts.index,
+			})
+		}
+		return apiClient().Ingest(context.Background(), in.opts.index, bytes.NewReader(body))
 	})
-}
-
-func (in *ingester) sendNDJSON(lines [][]byte) (*client.IngestResult, error) {
-	var body bytes.Buffer
-	for _, line := range lines {
-		body.Write(withOrigin(line, in.opts.source, in.opts.sourcetype))
-		body.WriteByte('\n')
-	}
-
-	return apiClient().Ingest(context.Background(), in.opts.index, &body)
-}
-
-// withOrigin sets the members source and sourcetype of the object line to
-// the values given where the object has none. A line that is not a JSON
-// object is returned as it is, for the server to count as failed.
-func withOrigin(line []byte, source, sourcetype string) []byte {
-	if source == "" && sourcetype == "" {
-		return line
-	}
-	var obj map[string]json.RawMessage
-	if json.Unmarshal(line, &obj) != nil || obj == nil {
-		return line
-	}
-	for key, value := range map[string]string{"source": source, "sourcetype": sourcetype} {
-		if _, ok := obj[key]; value != "" && !ok {
-			obj[key], _ = json.Marshal(value)
-		}
-	}
-	out, err := json.Marshal(obj)
-	if err != nil {
-		return line
-	}
-
-	return out
-}
-
-// csv sends each row of CSV input as a JSON object keyed by the header row.
-func (in *ingester) csv(r io.Reader) error {
-	reader := csv.NewReader(r)
-	reader.LazyQuotes = true
-	reader.FieldsPerRecord = -1
-	reader.Comma, _ = csvDelimiter(in.opts.delimiter)
-
-	header, err := reader.Read()
-	if errors.Is(err, io.EOF) {
-		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("read CSV header: %w", err)
-	}
-	if len(header) > 0 {
-		header[0] = strings.TrimPrefix(header[0], "\xef\xbb\xbf")
-	}
-
-	var batch [][]byte
-	for {
-		record, err := reader.Read()
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
-			return fmt.Errorf("read CSV: %w", err)
-		}
-		line, err := json.Marshal(csvObject(header, record, in.opts.source, in.opts.sourcetype))
-		if err != nil {
-			return err
-		}
-		batch = append(batch, line)
-		if len(batch) >= in.opts.batchSize {
-			if err := in.flush(len(batch), func() (*client.IngestResult, error) { return in.sendNDJSON(batch) }); err != nil {
-				return err
-			}
-			batch = batch[:0]
-		}
-	}
-	if len(batch) == 0 {
-		return nil
-	}
-
-	return in.flush(len(batch), func() (*client.IngestResult, error) { return in.sendNDJSON(batch) })
-}
-
-// csvDelimiter returns the rune of --delimiter.
-func csvDelimiter(s string) (rune, error) {
-	if s == `\t` {
-		return '\t', nil
-	}
-	if r := []rune(s); len(r) == 1 && r[0] != '"' && r[0] != '\r' && r[0] != '\n' {
-		return r[0], nil
-	}
-
-	return 0, fmt.Errorf("--delimiter must be one character or \\t (got %q)", s)
-}
-
-// jsonNumber matches the text of a JSON number.
-var jsonNumber = regexp.MustCompile(`^-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?$`)
-
-// csvObject returns a row as an object keyed by the header: a value that is
-// a JSON number stays a number, an empty value is left out, and source and
-// sourcetype are set where the row has no such column.
-func csvObject(header, record []string, source, sourcetype string) map[string]any {
-	obj := make(map[string]any, len(header)+2)
-	for i, value := range record {
-		if i >= len(header) || value == "" {
-			continue
-		}
-		if jsonNumber.MatchString(value) {
-			obj[header[i]] = json.Number(value)
-		} else {
-			obj[header[i]] = value
-		}
-	}
-	for key, value := range map[string]string{"source": source, "sourcetype": sourcetype} {
-		if _, ok := obj[key]; value != "" && !ok {
-			obj[key] = value
-		}
-	}
-
-	return obj
 }
 
 // bulk sends an Elasticsearch bulk body in batches of --batch-size actions,

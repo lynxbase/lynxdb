@@ -49,6 +49,7 @@ func init() {
 func newQueryCmd() *cobra.Command {
 	var (
 		file           string
+		inputFormat    string
 		sourcetype     string
 		source         string
 		outputFile     string
@@ -78,6 +79,19 @@ main, and a local query that names no source reads main.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if len(args) == 0 {
 				return fmt.Errorf("requires a PPL query")
+			}
+			if cmd.Flags().Changed("input-format") {
+				if file == "" {
+					return usageError("--input-format requires --file")
+				}
+				if rawMode {
+					return usageError("--raw and --input-format cannot be used together")
+				}
+				switch inputFormat {
+				case ingestFormatAuto, ingestFormatText, ingestFormatJSON, ingestFormatNDJSON, ingestFormatCSV, "tsv", ingestFormatParquet:
+				default:
+					return usageError(fmt.Sprintf("unknown input format %q", inputFormat))
+				}
 			}
 			query := strings.Join(args, " ")
 			if projectRC != nil && projectRC.DefaultSource != "" && !cmd.Flags().Changed("source") {
@@ -141,6 +155,7 @@ main, and a local query that names no source reads main.`,
 				failEmpty:      failEmpty,
 				analyze:        analyze,
 				raw:            rawMode,
+				inputFormat:    inputFormat,
 				binaryAsString: binaryAsString,
 			}
 			if timeout != "" {
@@ -165,6 +180,7 @@ main, and a local query that names no source reads main.`,
 	f.String("from", "", "Start of the time range: -1h, -1d@d, @d, now, 2026-11-24T09:00:00Z")
 	f.String("to", "", "End of the time range, exclusive: -1h, @d, now, 2026-11-24T09:00:00Z")
 	f.StringVarP(&file, "file", "f", "", "Query local files (path or glob) instead of the server; - reads standard input")
+	f.StringVar(&inputFormat, "input-format", ingestFormatAuto, "Local input format: auto, text, json, ndjson, csv, tsv, parquet")
 	f.StringVar(&sourcetype, "sourcetype", "", "Override source type detection")
 	f.StringVar(&source, "source", "", "Set source metadata")
 	f.StringVarP(&outputFile, "output", "o", "", "Write results to file")
@@ -192,12 +208,13 @@ type localQuery struct {
 	// earliest and latest bound the time of the events the query reads.
 	earliest, latest string
 	// source and sourcetype are the metadata of the loaded events.
-	source     string
-	sourcetype string
-	outputFile string
-	failEmpty  bool
-	analyze    bool
-	// raw loads lines as text without extracting fields.
+	source      string
+	sourcetype  string
+	outputFile  string
+	failEmpty   bool
+	analyze     bool
+	inputFormat string
+	// raw disables format detection for text files.
 	raw bool
 	// binaryAsString reads binary Parquet columns as text.
 	binaryAsString bool
@@ -231,7 +248,7 @@ func runQueryFile(ctx context.Context, lq localQuery, file string) error {
 		if err != nil {
 			return fmt.Errorf("open %s: %w", path, err)
 		}
-		if startsAsParquet(f) {
+		if lq.detectParquet() && startsAsParquet(f) {
 			err = loadLocalParquet(ctx, db, f, lq)
 		} else {
 			err = loadLocal(ctx, db, f, path, lq)
@@ -305,36 +322,69 @@ func scannedFields(plan *ir.Plan) []string {
 // opens a database.
 const garbageAllowance = 512 << 20
 
-// loadLocal appends the lines of r to the index main of a local database.
+func (lq localQuery) detectParquet() bool {
+	return lq.inputFormat == "" || lq.inputFormat == ingestFormatAuto || lq.inputFormat == ingestFormatParquet
+}
+
+// loadLocal appends one file or standard input to the index main.
 func loadLocal(ctx context.Context, db *database.DB, r io.Reader, path string, lq localQuery) error {
-	source := lq.source
-	if source == "" {
-		source = path
-		if source == "" {
-			source = "stdin"
+	appendLines := func(b []byte) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		_, err := db.AppendLines(database.DefaultSource, b)
+		return err
+	}
+
+	input := fileInput{format: lq.inputFormat, source: lq.source, sourcetype: lq.sourcetype, delimiter: ","}
+	if lq.raw {
+		input.format = ingestFormatText
+	} else if input.format == "" || input.format == ingestFormatAuto {
+		var err error
+		input.format, r, err = detectIngestFormat(path, r)
+		if err != nil {
+			return fmt.Errorf("read: %w", err)
+		}
+		if input.format == ingestFormatCSV && strings.EqualFold(filepath.Ext(path), ".tsv") {
+			input.delimiter = "\t"
 		}
 	}
+	if input.format == "tsv" {
+		input.format, input.delimiter = ingestFormatCSV, "\t"
+	}
+	switch input.format {
+	case ingestFormatParquet:
+		return fmt.Errorf("the input is not a Parquet file: it does not start with %s", parquet.Magic)
+	case ingestFormatCSV, ingestFormatJSON, ingestFormatNDJSON:
+		return input.readBatches(r, path, 0, func(b []byte, _ int) error { return appendLines(b) })
+	}
+
 	format := ""
-	if !lq.raw {
+	if !lq.raw && input.format == ingestFormatText {
 		var err error
 		format, r, err = detectReaderFormat(r)
 		if err != nil {
 			return err
 		}
 	}
+	// A mixed log can contain syslog messages even when the sample
+	// did not identify a single format.
+	if !lq.raw && format == "" {
+		format = "syslog"
+	}
 	conv, err := ndjson.NewText(format)
 	if err != nil {
 		return err
 	}
-	conv.Source, conv.SourceType = source, lq.sourcetype
-
-	return conv.ReadScanner(scanFile(r, path).Scanner, func(b []byte) error {
-		if err := ctx.Err(); err != nil {
-			return err
+	conv.Source, conv.SourceType = lq.source, lq.sourcetype
+	if conv.Source == "" {
+		conv.Source = path
+		if path == "" {
+			conv.Source = "stdin"
 		}
-		_, err := db.AppendLines(database.DefaultSource, b)
-		return err
-	})
+	}
+
+	return conv.ReadScanner(scanFile(r, path).Scanner, appendLines)
 }
 
 func runQueryStdin(ctx context.Context, lq localQuery) error {
@@ -375,7 +425,7 @@ func runQueryStdin(ctx context.Context, lq localQuery) error {
 		input = reader
 	}
 	in := bufio.NewReaderSize(input, 64*1024)
-	if head, _ := in.Peek(len(parquet.Magic)); parquet.IsParquet(head) {
+	if head, _ := in.Peek(len(parquet.Magic)); lq.detectParquet() && parquet.IsParquet(head) {
 		if _, err := db.LoadParquetFrom(ctx, database.DefaultSource, in, lq.parquetOptions()); err != nil {
 			return fmt.Errorf("load stdin: %w", err)
 		}
