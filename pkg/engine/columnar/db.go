@@ -44,7 +44,7 @@ var ErrIndexName = errors.New("columnar: index names hold letters, digits, dots,
 type DB struct {
 	cfg          Config
 	temporary    bool
-	createFailed atomic.Bool
+	createFailed atomic.Pointer[error]
 
 	mu          sync.RWMutex
 	stores      map[string]*colstore.Store
@@ -143,20 +143,24 @@ func (db *DB) open(index string) (*colstore.Store, Settings, error) {
 	return s, settings, nil
 }
 
+func (db *DB) recordCreateFailure(err error) {
+	db.createFailed.Store(&err)
+}
+
 // create opens a new store after its settings and any initial load are
 // in place. The caller publishes it once the first write has finished.
 func (db *DB) create(index string, settings Settings, load func(string) (bool, error)) (*colstore.Store, Settings, error) {
 	root, err := os.OpenRoot(db.cfg.Dir)
 	if err != nil {
-		db.createFailed.Store(true)
+		db.recordCreateFailure(err)
 		return nil, Settings{}, fmt.Errorf("columnar: index %s: %w", index, err)
 	}
 	defer root.Close()
 	created, err := makeIndexDir(root, index, settings, load)
 	if err != nil {
 		// A rejected load or an invalid name says nothing about the volume.
-		if errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EIO) || errors.Is(err, syscall.EROFS) || errors.Is(err, os.ErrPermission) {
-			db.createFailed.Store(true)
+		if colstore.IsDiskFull(err) || errors.Is(err, syscall.EIO) || errors.Is(err, syscall.EROFS) || errors.Is(err, os.ErrPermission) {
+			db.recordCreateFailure(err)
 		}
 		err = fmt.Errorf("columnar: index %s: %w", index, err)
 	}
@@ -166,7 +170,11 @@ func (db *DB) create(index string, settings Settings, load func(string) (bool, e
 	var s *colstore.Store
 	if err == nil {
 		s, settings, err = db.open(index)
-		db.createFailed.Store(err != nil)
+		if err != nil {
+			db.recordCreateFailure(err)
+		} else {
+			db.createFailed.Store(nil)
+		}
 	}
 	if err != nil && load == nil {
 		// Only an empty directory can be discarded after the rename.
@@ -343,13 +351,23 @@ func (db *DB) Dir() string { return db.cfg.Dir }
 // WriteHealth reports outstanding write failures and merge backlogs
 // across all open indexes without taking snapshots or flushing rows.
 func (db *DB) WriteHealth() (failed, behind bool) {
-	failed = db.createFailed.Load()
+	failed = db.createFailed.Load() != nil
 	for _, s := range db.all() {
 		failed = failed || s.WriteFailed()
 		behind = behind || s.MergesBehind()
 	}
 
 	return failed, behind
+}
+
+// ResumeWrites clears full disk errors after a successful write probe.
+func (db *DB) ResumeWrites() {
+	if err := db.createFailed.Load(); err != nil && colstore.IsDiskFull(*err) {
+		db.createFailed.CompareAndSwap(err, nil)
+	}
+	for _, s := range db.all() {
+		s.ResumeMerges()
+	}
 }
 
 // Sync makes the events appended so far durable.
@@ -722,8 +740,10 @@ func (db *DB) Close() error {
 		db.mu.Lock()
 	}
 	var errs []error
-	for _, s := range db.stores {
-		errs = append(errs, s.Close())
+	for name, s := range db.stores {
+		if err := s.Close(); err != nil {
+			errs = append(errs, fmt.Errorf("columnar: index %s: %w", name, err))
+		}
 	}
 	db.stores, db.settings = nil, nil
 	if db.temporary {

@@ -10,6 +10,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/auth"
 	"github.com/lynxbase/lynxdb/pkg/colstore"
 	"github.com/lynxbase/lynxdb/pkg/config"
+	"github.com/lynxbase/lynxdb/pkg/database"
 	"github.com/lynxbase/lynxdb/pkg/engine/columnar"
 )
 
@@ -64,6 +65,9 @@ func (s *Server) handleCreateIndex(w http.ResponseWriter, r *http.Request) {
 		respondError(w, ErrCodeConflict, http.StatusConflict, err.Error(),
 			WithSuggestion("The settings of an index do not change; create another index for another design."))
 
+		return
+	case errors.Is(err, database.ErrLowSpace):
+		respondIngestError(w, err)
 		return
 	case errors.Is(err, columnar.ErrClosed), errors.Is(err, colstore.ErrClosed):
 		w.Header().Set("Retry-After", "5")

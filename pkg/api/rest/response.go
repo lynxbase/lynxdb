@@ -20,6 +20,7 @@ const (
 	ErrCodeNotFound            ErrorCode = "NOT_FOUND"
 	ErrCodeConflict            ErrorCode = "CONFLICT"
 	ErrCodeTooManyRequests     ErrorCode = "TOO_MANY_REQUESTS"
+	ErrCodeLowSpace            ErrorCode = "LOW_DISK_SPACE"
 	ErrCodeStartingUp          ErrorCode = "STARTING_UP"
 	ErrCodeShuttingDown        ErrorCode = "SHUTTING_DOWN"
 	ErrCodeAuthRequired        ErrorCode = "AUTH_REQUIRED"

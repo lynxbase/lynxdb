@@ -43,7 +43,7 @@ type Config struct {
 	DataDir string
 	// Retention is how long events are kept; zero keeps them all.
 	Retention time.Duration
-	// MinFreeSpace sets the health threshold in bytes. Zero disables the check.
+	// MinFreeSpace pauses ingest below this many available bytes. Zero checks only after a full disk.
 	MinFreeSpace int64
 	// Partition, TimeFields, SortKey, PartDictionary and NoWordIndex are
 	// the settings that an index created by ingest, or with a request that
@@ -95,6 +95,8 @@ type DB struct {
 	maxMemory       atomic.Int64
 	queryTimeout    atomic.Int64
 	retentionFailed atomic.Bool
+	pressure        atomic.Pointer[pressure]
+	spaceUnknown    atomic.Bool
 	// expired counts the events refused for being older than the
 	// retention, and told how many of them the log has reported.
 	expired atomic.Int64
@@ -119,9 +121,11 @@ func Open(cfg Config) (*DB, error) {
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
+	db := &DB{cfg: cfg, log: cfg.Logger, stop: make(chan struct{})}
 	core, err := columnar.Open(columnar.Config{Dir: cfg.Dir, OnDamagedIndex: func(name string, err error) {
 		cfg.Logger.Error("index unavailable at startup", "index", name, "error", err)
 	}, Store: colstore.StoreOptions{
+		OnDiskFull:    db.noteFull,
 		DataDir:       cfg.DataDir,
 		TimeFields:    cfg.TimeFields,
 		SortKey:       cfg.SortKey,
@@ -138,14 +142,16 @@ func Open(cfg Config) (*DB, error) {
 	if err := os.RemoveAll(filepath.Join(core.Dir(), spoolDir)); err != nil {
 		return nil, errors.Join(err, core.Close())
 	}
-	db := &DB{cfg: cfg, core: core, log: cfg.Logger, stop: make(chan struct{})}
+	db.core = core
+	db.checkSpace()
 	db.maxMemory.Store(cfg.MaxMemory)
 	db.SetQueryTimeout(cfg.QueryTimeout)
 	db.jobs.byID = map[string]*Job{}
 	if cfg.MaxConcurrent > 0 {
 		db.slots = make(chan struct{}, cfg.MaxConcurrent)
 	}
-	db.wg.Add(1)
+	db.wg.Add(2)
+	go db.watchSpace()
 	go db.maintain()
 
 	return db, nil
@@ -166,6 +172,9 @@ func (db *DB) AppendLines(index string, lines []byte) (colstore.Appended, error)
 }
 
 func (db *DB) appendRows(index string, lines []byte, in colstore.Intake) (colstore.Appended, error) {
+	if db.pressure.Load() != nil {
+		return colstore.Appended{}, ErrLowSpace
+	}
 	if index == "" {
 		index = DefaultSource
 	}
@@ -177,7 +186,7 @@ func (db *DB) appendRows(index string, lines []byte, in colstore.Intake) (colsto
 		db.expired.Add(done.Expired)
 	}
 
-	return done, err
+	return done, db.writeError(err)
 }
 
 // Expired returns the number of events refused since the database opened
@@ -185,10 +194,10 @@ func (db *DB) appendRows(index string, lines []byte, in colstore.Intake) (colsto
 func (db *DB) Expired() int64 { return db.expired.Load() }
 
 // Sync makes the events appended so far durable.
-func (db *DB) Sync() error { return db.core.Sync() }
+func (db *DB) Sync() error { return db.writeError(db.core.Sync()) }
 
 // SyncIndex makes the events appended to index so far durable.
-func (db *DB) SyncIndex(index string) error { return db.core.SyncIndex(index) }
+func (db *DB) SyncIndex(index string) error { return db.writeError(db.core.SyncIndex(index)) }
 
 // Stats describes every index in the order of their names.
 func (db *DB) Stats() []columnar.IndexStats { return db.core.Stats() }
@@ -200,7 +209,8 @@ func (db *DB) Index(name string) (columnar.IndexStats, bool) { return db.core.In
 // are the database's Partition, TimeFields, SortKey, PartDictionary and
 // NoWordIndex.
 func (db *DB) CreateIndex(index string, want columnar.Settings) (columnar.Settings, bool, error) {
-	return db.core.Create(index, want)
+	settings, created, err := db.core.Create(index, want)
+	return settings, created, db.writeError(err)
 }
 
 // Usage is columnar.DB.Usage.
