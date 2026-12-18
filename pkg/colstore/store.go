@@ -575,6 +575,7 @@ func (s *Store) appendPiece(lines []byte, at int64, in shred.Intake) Appended {
 		sh.since = time.Now()
 	}
 	sh.events.addTimes(sh.batch.Times[before:])
+	sh.events.Bytes = int64(sh.batch.Bytes)
 	sh.buffered += len(lines)
 	s.buffered.Add(int64(len(lines)))
 	s.appended.Add(1)

@@ -517,6 +517,8 @@ type IndexStats struct {
 	Name  string
 	Rows  uint64
 	Bytes int64
+	// BufferedBytes counts input bytes waiting for a committed flush.
+	BufferedBytes int64
 	// FilterBytes is the part of Bytes that the token filters take.
 	FilterBytes int64
 	Parts       int
@@ -556,7 +558,7 @@ func (db *DB) Index(name string) (IndexStats, bool) {
 	}
 	snap, buffered := s.StatsSnapshot()
 	defer snap.Release()
-	st := IndexStats{Name: name, Rows: buffered.Rows, Settings: settings}
+	st := IndexStats{Name: name, Rows: buffered.Rows, BufferedBytes: buffered.Bytes, Settings: settings}
 	st.Merges, st.RunsToMerge = s.MergeState()
 	st.Writes = s.Writes()
 	first, last := buffered.First, buffered.Last
