@@ -72,6 +72,17 @@ func TestLoadParquetFromABody(t *testing.T) {
 	if err != nil || done.Rows != 3 || done.Expired != 0 || db.Expired() != 3 {
 		t.Fatalf("archive: %+v, expired %d, error %v", done, db.Expired(), err)
 	}
+	if ok, err := db.SetRetention("archive", nil); !ok || err != nil {
+		t.Fatalf("restore server retention: %v %v", ok, err)
+	}
+	done, err = db.LoadParquetFrom(t.Context(), "archive", bytes.NewReader(data), ParquetOptions{})
+	if err != nil || done.Rows != 0 || done.Expired != 3 || db.Expired() != 6 {
+		t.Fatalf("inherited retention: %+v, expired %d, error %v", done, db.Expired(), err)
+	}
+	st, _ := db.Index("archive")
+	if st.Ingested.Events != 3 || st.Ingested.Refused != 3 || st.Ingested.Bytes != 2*int64(len(data)) {
+		t.Fatalf("archive totals across retention change: %+v", st.Ingested)
+	}
 	entries, _ := os.ReadDir(filepath.Join(db.core.Dir(), spoolDir))
 	if len(entries) != 0 {
 		t.Fatalf("the body stayed: %v", entries)
