@@ -198,27 +198,14 @@ func (h *Handler) scan(r *http.Request, build func(string) (*event.Event, bool))
 	return skipped, b.flush()
 }
 
-// scanObjects reads the body as a sequence of JSON objects, however they are
-// separated: by nothing, by spaces or by newlines. HEC senders such as
-// Docker's Splunk logging driver write a batch as back-to-back objects, and
-// Splunk's own batched example spreads each object over several lines.
-//
-// An object is the text from a "{" to its matching "}", read as one unit even
-// when it runs over several lines; the objects inside it never become events
-// of their own. A line that does not start with an object is not JSON: it is
-// counted once and skipped. An object still open when the body ends, or at the
-// end of a line in which a string is open, is counted once and its first line is
-// dropped; reading resumes on the next line, as the line-per-event handler did.
-// Re-reading is limited to the amount of the body already read, plus one
-// object; after that every object has to end on the line it starts on, so each
-// byte of the body is read a bounded number of times. MaxLineBytes bounds one
-// object; whitespace between objects is outside that budget.
+// scanObjects accepts concatenated and multiline HEC objects. Only the
+// bytes from the opening brace through its matching brace count toward
+// MaxLineBytes. The request body limit still applies to separators.
 func (h *Handler) scanObjects(r *http.Request, build func([]byte) (*event.Event, bool)) (int, error) {
 	b := &batcher{h: h, ctx: r.Context(), batch: make([]*event.Event, 0, h.cfg.MaxBatchSize)}
 	sc := newObjectScanner(r.Body, h.cfg.MaxLineBytes)
-	skipped, reread := 0, 0
+	skipped := 0
 	defer func() { b.recordRefused(skipped) }()
-	oneLine := false
 	for {
 		more, err := sc.skipSpace()
 		if err != nil {
@@ -228,24 +215,18 @@ func (h *Handler) scanObjects(r *http.Request, build func([]byte) (*event.Event,
 			return skipped, b.flush()
 		}
 		if sc.buf[sc.s] != '{' {
-			if err := sc.skipLine(); err != nil {
+			if err := sc.skipRejected(); err != nil {
 				return skipped, err
 			}
 			skipped++
-
 			continue
 		}
-		obj, rest, err := sc.object(oneLine)
+		obj, err := sc.object()
 		if err != nil {
 			return skipped, err
 		}
 		if obj == nil {
 			skipped++
-			reread += rest
-			if reread > sc.consumed()+h.cfg.MaxLineBytes {
-				oneLine = true
-			}
-
 			continue
 		}
 		if ev, ok := build(obj); !ok || ev == nil {
@@ -262,7 +243,6 @@ type objectScanner struct {
 	r       io.Reader
 	buf     []byte
 	s, w    int
-	base    int // body offset of buf[0]
 	max     int // largest object, in bytes
 	scanned int // bytes looked at while cutting objects, re-reads included
 	err     error
@@ -271,9 +251,6 @@ type objectScanner struct {
 func newObjectScanner(r io.Reader, max int) *objectScanner {
 	return &objectScanner{r: r, buf: make([]byte, 64*1024), max: max}
 }
-
-// consumed is how many bytes of the body have been dropped or handed out.
-func (o *objectScanner) consumed() int { return o.base + o.s }
 
 // fill reads more of the body behind buf[w:], making room first. It reports
 // whether bytes were added; the reason it did not is in o.err.
@@ -284,7 +261,6 @@ func (o *objectScanner) fill() bool {
 	if o.w == len(o.buf) {
 		if o.s > 0 {
 			copy(o.buf, o.buf[o.s:o.w])
-			o.base += o.s
 			o.w -= o.s
 			o.s = 0
 		} else {
@@ -368,91 +344,130 @@ func (o *objectScanner) skipLine() error {
 	}
 }
 
-// object reads the object that starts at buf[s] and returns it; the bytes stay
-// valid until the next call. An object that is not finished returns a nil
-// slice, after setting s to where reading resumes: the line after the one the
-// object began on, or the whole line when oneLine is set. rest is how many of
-// the bytes behind s were read once already and will be read again.
-func (o *objectScanner) object(oneLine bool) (obj []byte, rest int, err error) {
-	var depth, off int
-	var inString, escaped bool
-	firstLine := -1 // offset of the first newline outside a string
+// A null between events is a complete JSON value with a known end.
+// For arbitrary text, the next line is the first safe place to resume.
+func (o *objectScanner) skipRejected() error {
+	if o.buf[o.s] == 'n' {
+		for o.w-o.s < len("null") && o.fill() {
+		}
+		if bytes.HasPrefix(o.buf[o.s:o.w], []byte("null")) {
+			o.s += len("null")
+			for {
+				if o.s == o.w && !o.fill() {
+					return o.failure()
+				}
+				switch o.buf[o.s] {
+				case ' ', '\t', '\r':
+					o.s++
+				case '{':
+					return nil
+				default:
+					return o.skipLine()
+				}
+			}
+		}
+	}
+	return o.skipLine()
+}
+
+// object returns a slice valid until the next read, or nil after discarding
+// a malformed line. A read error always takes precedence over recovery.
+func (o *objectScanner) object() ([]byte, error) {
+	depth, off := 1, 1
+	quote := -1
+	escaped, multiline := false, false
 	defer func() { o.scanned += off }()
 	for {
 		end := min(o.w-o.s, o.max)
 		data := o.buf[o.s : o.s+end]
 		for ; off < end; off++ {
 			c := data[off]
-			if inString {
+			if quote >= 0 {
 				switch {
 				case c == '\n':
-					return o.restart(off, firstLine, off)
+					return nil, o.recoverLines(data[:quote])
 				case escaped:
 					escaped = false
 				case c == '\\':
 					escaped = true
 				case c == '"':
-					inString = false
+					quote = -1
 				}
-
 				continue
 			}
 			switch c {
 			case '"':
-				inString = true
+				quote = off
 			case '{':
 				depth++
 			case '}':
 				depth--
 				if depth == 0 {
-					obj = data[:off+1]
 					o.s += off + 1
-
-					return obj, 0, nil
+					return data[:off+1], nil
 				}
 			case '\n':
-				if firstLine < 0 {
-					firstLine = off
-				}
-				if oneLine {
-					return o.restart(off, firstLine, off)
+				if !multiline {
+					// An incomplete prefix fails at EOF. An earlier syntax
+					// error means this line cannot begin a multiline event.
+					var empty struct{}
+					err := json.Unmarshal(data[:off+1], &empty)
+					if syntax, ok := err.(*json.SyntaxError); ok && syntax.Offset <= int64(off) {
+						o.s += off + 1
+						return nil, nil
+					}
+					multiline = true
 				}
 			}
 		}
 		if end >= o.max {
-			return nil, 0, bufio.ErrTooLong
+			return nil, bufio.ErrTooLong
 		}
 		if !o.fill() {
 			if err := o.failure(); err != nil {
-				return nil, 0, err
+				return nil, err
 			}
-
-			return o.restart(off, firstLine, -1)
+			if quote >= 0 {
+				data = data[:quote]
+			}
+			return nil, o.recoverLines(data)
 		}
 	}
 }
 
-// restart gives up on the object being read: s moves past the first line of
-// it, or past the line it stopped on when that is the first. It returns how
-// many bytes after the new s were already read. read is the number of bytes
-// read so far; stop is the offset of the newline that stopped the object, or
-// -1 at the end of the body.
-func (o *objectScanner) restart(read, firstLine, stop int) ([]byte, int, error) {
-	if firstLine < 0 {
-		firstLine = stop
+// recoverLines runs only at a clean EOF or a newline inside a string.
+// The caller excludes the unfinished string. Match braces backwards once
+// and mark unmatched openers in the private buffer as invalid line starts.
+// Retrying those openers would repeatedly scan the entire suffix. Complete
+// objects, including multiline events and their nested fields, stay intact.
+func (o *objectScanner) recoverLines(data []byte) error {
+	o.scanned += len(data)
+	closed := 0
+	quoted := false
+	for i := len(data) - 1; i >= 0; i-- {
+		if data[i] == '"' {
+			j := i
+			for j > 0 && data[j-1] == '\\' {
+				j--
+			}
+			if (i-j)%2 == 0 {
+				quoted = !quoted
+			}
+			i = j
+		} else if !quoted {
+			switch data[i] {
+			case '}':
+				closed++
+			case '{':
+				if closed > 0 {
+					closed--
+				} else {
+					data[i] = '!'
+				}
+			}
+		}
 	}
-	if firstLine < 0 {
-		o.s += read
-
-		return nil, 0, nil
-	}
-	o.s += firstLine + 1
-	rest := read - firstLine
-	if stop >= 0 {
-		rest = stop + 1 - (firstLine + 1)
-	}
-
-	return nil, rest, nil
+	return o.skipLine()
 }
 
 func respondAuthError(w http.ResponseWriter, err error) {

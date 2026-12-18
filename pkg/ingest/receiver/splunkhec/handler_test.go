@@ -768,7 +768,7 @@ func TestObjectScanner_OpenObjects_BoundedRereads(t *testing.T) {
 		body := openLines(n)
 		sc := newObjectScanner(strings.NewReader(body), 1<<20)
 		stored, skipped := 0, 0
-		oneLine, reread := false, 0
+
 		for {
 			more, err := sc.skipSpace()
 			if err != nil {
@@ -778,19 +778,18 @@ func TestObjectScanner_OpenObjects_BoundedRereads(t *testing.T) {
 				break
 			}
 			if sc.buf[sc.s] != '{' {
-				t.Fatalf("n = %d: unexpected start %q", n, sc.buf[sc.s])
+				if err := sc.skipRejected(); err != nil {
+					t.Fatal(err)
+				}
+				skipped++
+				continue
 			}
-			obj, rest, err := sc.object(oneLine)
+			obj, err := sc.object()
 			if err != nil {
 				t.Fatal(err)
 			}
 			if obj == nil {
 				skipped++
-				reread += rest
-				if reread > sc.consumed()+(1<<20) {
-					oneLine = true
-				}
-
 				continue
 			}
 			stored++
@@ -808,6 +807,41 @@ func TestHandler_Event_OpenLines_AllSkippedLastStored(t *testing.T) {
 	stored, skipped, status := postEvents(t, Config{}, openLines(20_000))
 	if status != http.StatusOK || skipped != 20_000 || len(stored) != 1 || stored[0].Raw != "b" {
 		t.Fatalf("status = %d, skipped = %v, stored = %v; want 200, 20000 and b", status, skipped, storedSummary(stored))
+	}
+}
+
+func TestHandler_Event_RecoveryPreservesQuotedBraces(t *testing.T) {
+	const multi = `{"event":{
+		"message":"} \" { \\",
+		"details":{"event":"inner"}
+	},"host":"outer"}`
+	for name, tail := range map[string]string{
+		"clean EOF":         "",
+		"unfinished string": "\n{\"event\":\"unfinished }",
+		"broken string":     "\n{\"event\":\"unfinished {\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			const n = 512
+			body := strings.Repeat("{\"event\":\n", n) + multi + tail
+			want := n
+			if tail != "" {
+				want++
+			}
+			got, skipped, status := postEvents(t, Config{}, body)
+			if status != http.StatusOK || skipped != float64(want) || len(got) != 1 ||
+				got[0].Host != "outer" || got[0].Raw != `{"details":{"event":"inner"},"message":"} \" { \\"}` {
+				t.Fatalf("status %d, skipped %v, stored %q", status, skipped, storedSummary(got))
+			}
+		})
+	}
+}
+
+func TestHandler_Event_NullAcrossBufferBoundary(t *testing.T) {
+	const first = `{"event":"a"}`
+	body := strings.Repeat(" ", 65536-len(first)-2) + first + "null\t" + `{"event":"b"}`
+	got, skipped, status := postEvents(t, Config{}, body)
+	if status != http.StatusOK || skipped != 1 || len(got) != 2 || got[0].Raw != "a" || got[1].Raw != "b" {
+		t.Fatalf("status %d, skipped %v, stored %q", status, skipped, storedSummary(got))
 	}
 }
 

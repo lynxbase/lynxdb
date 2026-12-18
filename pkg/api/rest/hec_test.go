@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/lynxbase/lynxdb/pkg/config"
@@ -190,9 +191,14 @@ func TestIntegration_HEC_AckMode_RoundTrip(t *testing.T) {
 	srv, cleanup := startHECTestServer(t)
 	defer cleanup()
 
+	postOneHECEventWithAck(t, srv, `{"event":"ack hello","index":"splunk-main"}`)
+}
+
+func postOneHECEventWithAck(t *testing.T, srv *Server, body string) map[string]interface{} {
+	t.Helper()
 	req, _ := http.NewRequest(http.MethodPost,
 		fmt.Sprintf("http://%s/services/collector/event", srv.Addr()),
-		bytes.NewBufferString(`{"event":"ack hello","index":"splunk-main"}`),
+		strings.NewReader(body),
 	)
 	req.Header.Set("Authorization", "Splunk token")
 	req.Header.Set("X-Splunk-Request-Channel", "channel-a")
@@ -243,6 +249,8 @@ func TestIntegration_HEC_AckMode_RoundTrip(t *testing.T) {
 	if !ackBody.Acks[fmt.Sprint(int(ackID))] {
 		t.Fatalf("ack %d = false, want true", int(ackID))
 	}
+
+	return eventBody
 }
 
 func TestIntegration_HEC_ConcatenatedObjects_AllStored(t *testing.T) {
@@ -275,6 +283,29 @@ func TestIntegration_HEC_UnfinishedValue_NextLineStored(t *testing.T) {
 	requireStored(t, srv, "a", "b")
 }
 
+func TestIntegration_HEC_RecoveryKeepsValidEvents(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		body    string
+		skipped float64
+		want    []string
+	}{
+		{"invalid prefix and stray brace", "{bad\n{\"event\":\"b\"}\n}\n", 2, []string{"b"}},
+		{"null between objects", `{"event":"a"}null{"event":"b"}`, 1, []string{"a", "b"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, cleanup := startHECTestServer(t)
+			defer cleanup()
+
+			status, answer := postHEC(t, srv, "/services/collector/event", tc.body)
+			if status != http.StatusOK || answer["skipped_lines"] != tc.skipped {
+				t.Errorf("status = %d, answer = %v, want 200 and %v skips", status, answer, tc.skipped)
+			}
+			requireStored(t, srv, tc.want...)
+		})
+	}
+}
+
 // A line that is not an object is one skipped line, not one per token.
 func TestIntegration_HEC_RejectedLine_CountedOnce(t *testing.T) {
 	srv, cleanup := startHECTestServer(t)
@@ -287,11 +318,33 @@ func TestIntegration_HEC_RejectedLine_CountedOnce(t *testing.T) {
 	requireStored(t, srv, "b")
 }
 
+const multilineHECEvent = `{"host":"web-01","event":{
+  "details":
+  {"event":"inside","host":"wrong"},
+  "code": 200
+}}`
+
+func TestIntegration_HEC_AckAfterUnfinishedLines(t *testing.T) {
+	ingestCfg := config.DefaultConfig().Ingest
+	ingestCfg.MaxLineBytes = 1024
+	srv, cleanup := startTestServerWithConfig(t, Config{Ingest: ingestCfg})
+	defer cleanup()
+
+	body := strings.Repeat("{\"event\":\n", 10) + multilineHECEvent
+	answer := postOneHECEventWithAck(t, srv, body)
+	if answer["skipped_lines"] != float64(10) {
+		t.Errorf("answer = %v, want 10 skipped lines", answer)
+	}
+	ev := requireSingleEvent(t, srv, `{"code":200,"details":{"event":"inside","host":"wrong"}}`)
+	if ev["host"] != "web-01" {
+		t.Fatalf("host = %v, want web-01", ev["host"])
+	}
+}
+
 // An object spread over several lines is stored as the same event as the same
 // object on one line, and the objects inside it are not events of their own.
 func TestIntegration_HEC_MultilineObject_SameAsOneLine(t *testing.T) {
 	oneLine := `{"host":"web-01","event":{"details":{"event":"inside","host":"wrong"},"code":200}}`
-	multiline := "{\"host\":\"web-01\",\"event\":{\n  \"details\":\n  {\"event\":\"inside\",\"host\":\"wrong\"},\n  \"code\": 200\n}}"
 
 	srv, cleanup := startHECTestServer(t)
 	defer cleanup()
@@ -303,7 +356,7 @@ func TestIntegration_HEC_MultilineObject_SameAsOneLine(t *testing.T) {
 
 	srv2, cleanup2 := startHECTestServer(t)
 	defer cleanup2()
-	status, answer = postHEC(t, srv2, "/services/collector/event", multiline)
+	status, answer = postHEC(t, srv2, "/services/collector/event", multilineHECEvent)
 	if status != http.StatusOK || answer["skipped_lines"] != nil {
 		t.Fatalf("several lines: status = %d, answer = %v; want 200 and no skips", status, answer)
 	}
