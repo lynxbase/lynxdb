@@ -19,6 +19,7 @@ import (
 // StoreOptions configures a Store.
 type StoreOptions struct {
 	// OnDiskFull reports flushes and merges that run out of disk space.
+	// When set, the caller retries with Sync and ResumeMerges after recovery.
 	OnDiskFull func(error)
 	// DataDir is the server data directory, where partition archives cannot
 	// be written or read. An empty value protects the store directory.
@@ -770,6 +771,16 @@ func (s *Store) writeBuffers(age time.Duration, full bool) error {
 func (s *Store) takeBuffers(age time.Duration, full bool) (rec *flushRecord, taken []*shred.Batch, covers []uint64, size int64, again bool) {
 	s.takeMu.Lock()
 	defer s.takeMu.Unlock()
+	// A failed part may have taken the last free blocks. Leave retries to
+	// the volume monitor instead of encoding it again on every timer tick.
+	if (full || age > 0) && len(s.unwritten) > 0 && s.opts.OnDiskFull != nil {
+		s.roomMu.Lock()
+		paused := IsDiskFull(s.flushErr)
+		s.roomMu.Unlock()
+		if paused {
+			return nil, nil, nil, 0, false
+		}
+	}
 	if full && !s.flushDue() {
 		return nil, nil, nil, 0, false
 	}

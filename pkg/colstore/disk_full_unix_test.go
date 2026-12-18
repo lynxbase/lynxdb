@@ -42,6 +42,18 @@ func TestBackgroundFlushReportsDiskFull(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("missing disk full notification")
 	}
+	// Once the failed flush has returned its batches, a timer tick must
+	// not try to write them again before the volume monitor calls Sync.
+	deadline := time.Now().Add(5 * time.Second)
+	for !s.WriteFailed() {
+		if time.Now().After(deadline) {
+			t.Fatal("failed flush did not return its batches")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if err := s.flush(time.Millisecond); err != nil {
+		t.Fatalf("timer retried on the full volume: %v", err)
+	}
 	full.Store(false)
 	if err := s.Sync(); err != nil {
 		t.Fatal(err)
