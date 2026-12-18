@@ -43,7 +43,7 @@ type Config struct {
 	// DataDir is the enclosing server data directory, excluded from partition
 	// archive paths. When empty, the directory holding the indexes is excluded.
 	DataDir string
-	// Retention is how long events are kept; zero keeps them all.
+	// Retention is the default age limit. Zero disables age-based expiry.
 	Retention time.Duration
 	// MaxBytes limits the combined size of committed index parts. Zero disables the limit.
 	MaxBytes int64
@@ -183,9 +183,6 @@ func (db *DB) appendRows(index string, lines []byte, in colstore.Intake) (colsto
 	}
 	if index == "" {
 		index = DefaultSource
-	}
-	if db.cfg.Retention > 0 {
-		in.Since = time.Now().Add(-db.cfg.Retention).UnixNano()
 	}
 	done, err := db.core.AppendRows(index, lines, in)
 	if done.Expired > 0 {
@@ -563,14 +560,10 @@ func (db *DB) maintain() {
 func (db *DB) expire(now time.Time) {
 	if n := db.expired.Load(); n > db.told {
 		db.log.Warn("ingest refused events older than the retention",
-			"events", n-db.told, "retention", db.cfg.Retention.String())
+			"events", n-db.told)
 		db.told = n
 	}
-	var cutoff time.Time
-	if db.cfg.Retention > 0 {
-		cutoff = now.Add(-db.cfg.Retention)
-	}
-	removed, err := db.core.ApplyRetention(cutoff, db.cfg.MaxBytes)
+	removed, err := db.core.ApplyRetentionAt(now, db.cfg.MaxBytes)
 	db.recordRetention(removed, err)
 	if err != nil {
 		db.log.Warn("retention failed", "error", db.writeError(err))
@@ -578,7 +571,7 @@ func (db *DB) expire(now time.Time) {
 	for _, p := range removed {
 		args := []any{"index", p.Index, "start", p.Start, "events", p.Events, "bytes", p.Bytes, "reason", p.Reason}
 		if p.Reason == "age" {
-			args = append(args, "cutoff", cutoff.UTC().Format(time.RFC3339))
+			args = append(args, "cutoff", p.Cutoff.UTC().Format(time.RFC3339))
 		}
 		db.log.Warn("retention removed partition", args...)
 	}

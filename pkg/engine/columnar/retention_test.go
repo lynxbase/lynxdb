@@ -115,3 +115,44 @@ func TestGlobalRetentionBreaksTiesByIndexName(t *testing.T) {
 		t.Fatalf("tie: %+v %v", removed, err)
 	}
 }
+
+func TestRetentionUsesIndexPolicyAtPartitionEnd(t *testing.T) {
+	db, err := Open(testConfig(t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	start := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
+	lines := []byte("{\"ts\":\"2024-01-01T00:59:59Z\"}\n{\"ts\":\"2024-01-01T01:00:00Z\"}")
+	for _, name := range []string{"short", "inherited", "unlimited"} {
+		if done, err := db.AppendRows(name, lines, colstore.Intake{}); err != nil || done.Rows != 2 {
+			t.Fatalf("append %s: %+v %v", name, done, err)
+		}
+	}
+	if err := db.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	zero, hour := time.Duration(0), time.Hour
+	for name, span := range map[string]*time.Duration{"short": &hour, "unlimited": &zero} {
+		if ok, err := db.SetRetention(name, span); !ok || err != nil {
+			t.Fatalf("set %s: %v %v", name, ok, err)
+		}
+	}
+	if done, err := db.AppendRows("short", lines, colstore.Intake{}); err != nil || done.Expired != 2 {
+		t.Fatalf("append after shortening: %+v %v", done, err)
+	}
+	now := start.Add(2 * time.Hour)
+	if got, err := db.ApplyRetentionAt(now.Add(-time.Nanosecond), 0); err != nil || len(got) != 0 {
+		t.Fatalf("premature deletion: %+v %v", got, err)
+	}
+	got, err := db.ApplyRetentionAt(now, 0)
+	if err != nil || len(got) != 1 || got[0].Index != "short" || got[0].Reason != "age" ||
+		!got[0].Cutoff.Equal(start.Add(time.Hour)) || got[0].Events != 1 {
+		t.Fatalf("boundary: %+v %v", got, err)
+	}
+	for name, rows := range map[string]uint64{"short": 1, "inherited": 2, "unlimited": 2} {
+		if st, ok := db.Index(name); !ok || st.Rows != rows {
+			t.Fatalf("%s: %+v", name, st)
+		}
+	}
+}

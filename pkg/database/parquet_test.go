@@ -9,6 +9,8 @@ import (
 	"reflect"
 	"testing"
 	"time"
+
+	"github.com/lynxbase/lynxdb/pkg/engine/columnar"
 )
 
 func fixture(t *testing.T, name string) []byte {
@@ -58,6 +60,14 @@ func TestLoadParquetFromABody(t *testing.T) {
 	}
 	if names := db.Names(); len(names) != 0 {
 		t.Fatalf("expired rows created indexes %v", names)
+	}
+	zero := time.Duration(0)
+	if _, _, err := db.CreateIndex("archive", columnar.Settings{Retention: &zero}); err != nil {
+		t.Fatal(err)
+	}
+	done, err = db.LoadParquetFrom(t.Context(), "archive", bytes.NewReader(data), ParquetOptions{})
+	if err != nil || done.Rows != 3 || done.Expired != 0 || db.Expired() != 3 {
+		t.Fatalf("archive: %+v, expired %d, error %v", done, db.Expired(), err)
 	}
 	entries, _ := os.ReadDir(filepath.Join(db.core.Dir(), spoolDir))
 	if len(entries) != 0 {

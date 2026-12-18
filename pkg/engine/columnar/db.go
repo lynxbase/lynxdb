@@ -218,20 +218,31 @@ func (db *DB) lockCreate(ctx context.Context, index string) error {
 // forWrite returns an existing store or reserves the name for its first
 // write. In the latter case the caller must call finishCreate, even when
 // the write keeps no rows. Other indexes remain available during a load.
-func (db *DB) forWrite(ctx context.Context, index string) (*colstore.Store, error) {
-	if s, err := db.store(index); s != nil || err != nil {
-		return s, err
+func (db *DB) forWrite(ctx context.Context, index string) (*colstore.Store, time.Duration, error) {
+	// Resolve the policy and the store together. A replacement under the
+	// same name may have a different retention.
+	db.mu.RLock()
+	s := db.stores[index]
+	if db.closed {
+		db.mu.RUnlock()
+		return nil, 0, ErrClosed
 	}
+	if s != nil {
+		retention := db.settings[index].EffectiveRetention(db.cfg.Retention)
+		db.mu.RUnlock()
+		return s, retention, nil
+	}
+	db.mu.RUnlock()
 	if err := db.lockCreate(ctx, index); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer db.mu.Unlock()
-	s := db.stores[index]
+	s = db.stores[index]
 	if s == nil {
 		db.creating[index] = make(chan struct{})
 	}
 
-	return s, nil
+	return s, db.settings[index].EffectiveRetention(db.cfg.Retention), nil
 }
 
 func (db *DB) finishCreate(index string, s *colstore.Store, settings Settings) {
@@ -291,11 +302,14 @@ func (db *DB) store(index string) (*colstore.Store, error) {
 // of the call. The events are durable after Sync or the flush interval of
 // the store.
 func (db *DB) AppendRows(index string, lines []byte, in colstore.Intake) (colstore.Appended, error) {
-	s, err := db.forWrite(context.Background(), index)
+	s, retention, err := db.forWrite(context.Background(), index)
 	if err != nil {
 		return colstore.Appended{}, err
 	}
 	at := time.Now().UnixNano()
+	if in.Since == 0 && retention > 0 {
+		in.Since = at - int64(retention)
+	}
 	if s != nil {
 		return s.AppendRows(lines, at, in)
 	}
@@ -321,9 +335,12 @@ func (db *DB) AppendRows(index string, lines []byte, in colstore.Intake) (colsto
 // Load makes the rows of fill visible together, creating a missing index
 // only if the load commits rows. See colstore.Store.Load.
 func (db *DB) Load(ctx context.Context, index string, since int64, cores int, fill func(*colstore.Loader) error) error {
-	s, err := db.forWrite(ctx, index)
+	s, retention, err := db.forWrite(ctx, index)
 	if err != nil {
 		return err
+	}
+	if since == 0 && retention > 0 {
+		since = time.Now().Add(-retention).UnixNano()
 	}
 	if s != nil {
 		return s.Load(ctx, since, cores, fill)
