@@ -67,6 +67,10 @@ func TestMergeEstimateIncludesRangeBoundaryAndExpandsConstants(t *testing.T) {
 	if narrow.Bytes(rows) >= rows*size || wide.Bytes(rows) < rows*size || wide.Bytes(1) >= wide.Bytes(rows) {
 		t.Fatalf("narrow %d, wide %d, wide with one output row %d", narrow.Bytes(rows), wide.Bytes(rows), wide.Bytes(1))
 	}
+	limit := wide.Bytes(rows / 2)
+	if smaller, need := wide.Fit(rows, limit); smaller != rows/2 || need > limit {
+		t.Fatalf("got %d rows using %d bytes under %d", smaller, need, limit)
+	}
 	p.dirs[len(p.dirs)-1] ^= 1
 	if _, err := EstimateMergeRange(srcs, nil, split, false); err != nil {
 		t.Fatalf("read a block outside the range: %v", err)
@@ -102,5 +106,28 @@ func BenchmarkEstimateMergeRange(b *testing.B) {
 		if _, err := EstimateMergeRange(srcs, nil, nil, false); err != nil {
 			b.Fatal(err)
 		}
+	}
+}
+
+func TestSmallerOutputKeepsRoomForLongValues(t *testing.T) {
+	const size = 1 << 20
+	values := make([]string, 512)
+	values[0] = strings.Repeat("x", size)
+	for i := 1; i < len(values); i++ {
+		values[i] = strings.Repeat("y", i)
+	}
+	p, _, ref := writeTestPartStrings(t, values, nil, Options{Ordered: true})
+	if ref.enc != encFlat {
+		t.Fatal("expected flat strings")
+	}
+	e, err := EstimateMergeRange([]*Part{p, p}, nil, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Both inputs can place their largest string at the front of the
+	// same output block, regardless of its target number of rows.
+	rows, need := e.Fit(len(values), e.fixed+size)
+	if rows != 1 || need-e.fixed < 2*size {
+		t.Fatalf("rows %d, output allowance %d", rows, need-e.fixed)
 	}
 }

@@ -15,6 +15,7 @@ import (
 // can try smaller output blocks without reading the source directories again.
 type MergeEstimate struct {
 	fixed, perRow, total int64
+	partial, widest      int64
 }
 
 // Bytes returns the reservation for an output block of up to blockRows
@@ -25,6 +26,25 @@ func (e MergeEstimate) Bytes(blockRows int) int64 {
 	}
 
 	return e.fixed + 2*min(e.perRow*int64(blockRows), e.total)
+}
+
+// Fit reduces the output row count only if the ordinary block does not
+// fit. A short block can collect all the large values of several inputs.
+// Count the variable payloads of both partially consumed boundary blocks
+// of each cursor in full. Complete blocks fit at the peak mean row width.
+func (e MergeEstimate) Fit(blockRows int, limit int64) (int, int64) {
+	if blockRows <= 0 || blockRows > shred.MaxRows {
+		blockRows = defaultBlockRows
+	}
+	if need := e.Bytes(blockRows); need <= limit {
+		return blockRows, need
+	}
+	width := max(e.widest, e.perRow, 1)
+	room := (max(limit, e.fixed)-e.fixed)/2 - e.partial
+	rows := max(1, min(int64(blockRows), room/width))
+	out := min(e.total-e.partial, width*rows) + e.partial
+
+	return int(rows), e.fixed + 2*out
 }
 
 // EstimateMergeRange estimates the bytes to reserve before merging [lo, hi).
@@ -54,13 +74,13 @@ func EstimateMergeRange(srcs []*Part, lo, hi []byte, dictionary bool) (MergeEsti
 			clear(slots[group])
 			slots[group] = slots[group][:0]
 		}
-		var events int64
+		var events, largest, second int64
 		for i := start; i < p.NumBlocks() && (hi == nil || bytes.Compare(p.firstKeys[i], hi) < 0); i++ {
 			if err := p.OpenBlock(i, &b); err != nil {
 				return MergeEstimate{}, err
 			}
 			var used [kindGroups]int
-			var out, sparse int64
+			var out, sparse, variable, widest int64
 			for j := range b.Columns() {
 				ref := &b.cols[j]
 				if ref.bad {
@@ -81,6 +101,13 @@ func EstimateMergeRange(srcs []*Part, lo, hi []byte, dictionary bool) (MergeEsti
 					return MergeEstimate{}, ErrCorrupt
 				}
 				out += size
+				// Fixed-width values, constants and dictionary entries have
+				// a per-value bound. Flat strings may vary arbitrarily.
+				if ref.enc == encFlat && (ref.Kind == vec.KindString || ref.Kind == vec.KindVariant) || ref.enc == encTimed {
+					variable += size
+				} else {
+					widest += (size + int64(ref.Count) - 1) / int64(ref.Count)
+				}
 				scratch = max(scratch, slot.payload+int64(b.Rows)*32)
 				if ref.flags&flagSparse != 0 {
 					sparse += int64(min(ref.Count, eventWindowRows))
@@ -96,9 +123,16 @@ func EstimateMergeRange(srcs []*Part, lo, hi []byte, dictionary bool) (MergeEsti
 			if out > math.MaxInt64-estimate.total || out > math.MaxInt64-int64(b.Rows) {
 				return MergeEstimate{}, ErrCorrupt
 			}
+			if variable > largest {
+				second, largest = largest, variable
+			} else {
+				second = max(second, variable)
+			}
+			estimate.widest = max(estimate.widest, widest)
 			estimate.total += out
 			estimate.perRow = max(estimate.perRow, (out+int64(b.Rows)-1)/int64(b.Rows))
 		}
+		estimate.partial += largest + second
 		// Slots, path mapping and optional dictionary lookup arrays.
 		estimate.fixed += events + int64(len(p.paths))*128 + 4096
 		for _, group := range slots {
@@ -106,7 +140,7 @@ func EstimateMergeRange(srcs []*Part, lo, hi []byte, dictionary bool) (MergeEsti
 				estimate.fixed += slot.values + slot.presence + slot.payload + slot.codes + 512
 			}
 		}
-		if estimate.fixed < 0 || estimate.perRow > (math.MaxInt64-estimate.fixed-scratch)/(2*shred.MaxRows) {
+		if estimate.fixed < 0 || estimate.total > (math.MaxInt64-estimate.fixed-scratch)/2 || max(estimate.perRow, estimate.widest) > math.MaxInt64/shred.MaxRows {
 			return MergeEstimate{}, ErrCorrupt
 		}
 	}

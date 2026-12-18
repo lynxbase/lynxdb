@@ -1810,13 +1810,13 @@ func (rm *rangeMerges) plan(ctx context.Context, n int) error {
 		if err != nil {
 			return err
 		}
-		r.bytes = estimate.Bytes(r.blockRows)
-		for r.bytes > budget.Limit() {
-			if rm.runs > 2 || r.blockRows == 1 {
-				return &MergeMemoryError{Need: r.bytes, Limit: budget.Limit()}
-			}
-			r.blockRows = max(1, r.blockRows/2)
+		if rm.runs <= 2 {
+			r.blockRows, r.bytes = estimate.Fit(r.blockRows, budget.Limit())
+		} else {
 			r.bytes = estimate.Bytes(r.blockRows)
+		}
+		if r.bytes > budget.Limit() {
+			return &MergeMemoryError{Need: r.bytes, Limit: budget.Limit()}
 		}
 		rm.ranges = append(rm.ranges, r)
 		lo = hi
