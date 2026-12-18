@@ -33,7 +33,10 @@ func TestFileLineLimit(t *testing.T) {
 
 func TestIngestSkipLongBulkDocument(t *testing.T) {
 	url := newTestServer(t)
-	path := writeTemp(t, "bulk.json", "{\"index\":{}}\n"+strings.Repeat("x", maxIngestLine+1)+"\n{\"index\":{}}\n{\"id\":2}\n")
+	const action = "{\"index\":{}}\n"
+	const doc = `{"id":2,"msg":""}`
+	full := strings.Replace(doc, `""`, `"`+strings.Repeat("x", maxIngestLine-len(doc))+`"`, 1)
+	path := writeTemp(t, "bulk.json", action+strings.Repeat("x", maxIngestLine+1)+"\n"+action+full+"\n")
 	_, stderr, err := runCmd(t, "--server", url, "ingest", path, "--batch-size", "1")
 	if err != nil || !strings.Contains(stderr, "line 2") {
 		t.Fatalf("ingest: %v, %s", err, stderr)

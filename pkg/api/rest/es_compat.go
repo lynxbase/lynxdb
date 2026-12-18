@@ -250,7 +250,14 @@ func (s *Server) handleESBulk(w http.ResponseWriter, r *http.Request) {
 		maxLineBytes = 1 << 20
 	}
 	scanner := bufio.NewScanner(body)
-	scanner.Buffer(make([]byte, 64*1024), maxLineBytes)
+	scanner.Buffer(make([]byte, 64*1024), maxLineBytes+2) // allow CRLF after a full line
+	scanner.Split(func(data []byte, atEOF bool) (int, []byte, error) {
+		n, line, err := bufio.ScanLines(data, atEOF)
+		if len(line) > maxLineBytes {
+			return 0, nil, bufio.ErrTooLong
+		}
+		return n, line, err
+	})
 
 	var items []esBulkItemResult
 	byIndex := map[string]*esIndexDocs{}
