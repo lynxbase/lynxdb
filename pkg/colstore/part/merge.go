@@ -123,10 +123,18 @@ func MergeRangeLimit(w *Writer, srcs []*Part, blockRows int, lo, hi []byte, limi
 			continue
 		}
 		c := cursorPool.Get()
-		if w.opts.MergeBytes > 0 && c.retained > w.opts.MergeBytes/int64(len(srcs)) {
-			*c = mergeCursor{}
+		c.src = i
+		m.cursors = append(m.cursors, c)
+	}
+	// A run may have many parts but only the ones in this range share
+	// its reservation. Keep their buffers when the other parts are disjoint.
+	perCursor := w.opts.MergeBytes / int64(max(1, len(m.cursors)))
+	for _, c := range m.cursors {
+		p := srcs[c.src]
+		if w.opts.MergeBytes > 0 && c.retained > perCursor {
+			*c = mergeCursor{src: c.src}
 		}
-		c.src, c.part, c.block, c.taken = i, p, firstMergeBlock(p, lo)-1, 0
+		c.part, c.block, c.taken = p, firstMergeBlock(p, lo)-1, 0
 		c.blk.share(&m.space)
 		c.pathMap = grow(c.pathMap, len(p.paths))
 		for j := range c.pathMap {
@@ -144,7 +152,6 @@ func MergeRangeLimit(w *Writer, srcs []*Part, blockRows int, lo, hi []byte, limi
 			c.keyIDs = append(c.keyIDs, id)
 		}
 		c.advance(m)
-		m.cursors = append(m.cursors, c)
 	}
 	err := m.planShared()
 	if err == nil && afterSharedPlan != nil {
