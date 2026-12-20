@@ -2,9 +2,11 @@ package colstore
 
 import (
 	"bytes"
-	"runtime/debug"
+	"errors"
+	"strings"
 	"testing"
 
+	"github.com/lynxbase/lynxdb/internal/panicerr"
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
 
@@ -21,25 +23,24 @@ func TestAppendPanicPreservesAcknowledgedRows(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Leave the second incoming timestamp without a value. Reading the
-	// time panics after one complete row and one partial row in this piece.
+	// The first piece fits. Leave a timestamp without a value so the
+	// second piece panics after one complete row and one partial row.
+	const row = `{"n":3}`
+	piece := row + strings.Repeat(" ", appendPiece-len(row))
 	b := s.shards[0].batch
-	b.Lookup("ts", vec.KindInt).AppendPlaces(b.Rows+1, 1)
-	func() {
-		defer func() {
-			if v := recover(); v == nil || !bytes.Contains(debug.Stack(), []byte("rowTime")) {
-				t.Fatalf("expected a panic reading the row time, got %v", v)
-			}
-		}()
-		_, _ = s.Append([]byte("{\"n\":100}\n{\"n\":200}"))
-	}()
+	b.Lookup("ts", vec.KindInt).AppendPlaces(b.Rows+2, 1)
+	done, err := s.AppendRows([]byte(piece+"\n{\"n\":100}\n{\"n\":200}"), 1700000000_000000000, Intake{})
+	p, ok := errors.AsType[*panicerr.Error](err)
+	if !ok || !bytes.Contains(p.Stack, []byte("rowTime")) || done.Rows != 1 || done.Unprocessed != 2 {
+		t.Fatalf("expected a panic reading the row time, got %+v, %v", done, err)
+	}
 
 	if _, err := s.Append([]byte(next)); err != nil {
 		t.Fatal(err)
 	}
 	disk, buffered := s.StatsSnapshot()
 	disk.Release()
-	if buffered.Rows != 2 || buffered.Bytes != int64(len(first)+len(next)) ||
+	if buffered.Rows != 3 || buffered.Bytes != int64(len(first)+len(piece)+len(next)) ||
 		buffered.First != 1700000000_000000000 || buffered.Last != 1700000001_000000000 {
 		t.Fatalf("unexpected buffered events after panic: %+v", buffered)
 	}
@@ -50,8 +51,8 @@ func TestAppendPanicPreservesAcknowledgedRows(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer snap.Release()
-		if rows, sum, _ := sumN(t, snap, ScanOptions{}); rows != 2 || sum != 3 {
-			t.Fatalf("got %d rows with sum %d, want 2 rows with sum 3", rows, sum)
+		if rows, sum, _ := sumN(t, snap, ScanOptions{}); rows != 3 || sum != 6 {
+			t.Fatalf("got %d rows with sum %d, want 3 rows with sum 6", rows, sum)
 		}
 	}
 	check()

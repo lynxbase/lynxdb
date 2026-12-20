@@ -504,8 +504,15 @@ func (o *StoreOptions) FirstRow(lines []byte, at int64, in Intake) ([]byte, Appe
 // the time at, in unix nanoseconds, which becomes the time of every row that
 // carries none. ReadSnapshot sees the rows on return. Sync, the flush interval
 // or a full buffer makes them durable. Concurrent calls are safe.
-func (s *Store) AppendRows(lines []byte, at int64, in Intake) (Appended, error) {
-	var done Appended
+func (s *Store) AppendRows(lines []byte, at int64, in Intake) (done Appended, err error) {
+	// A single request can span several pieces. Only the interrupted
+	// piece and the lines that follow it still need to be sent.
+	defer func() {
+		if v := recover(); v != nil {
+			err = panicerr.New(v)
+			done.Unprocessed = UnprocessedLines(lines)
+		}
+	}()
 	// Close waits for the calls under way, so that it writes all the rows
 	// of a call or refuses the call whole.
 	s.appending.RLock()

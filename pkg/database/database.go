@@ -191,6 +191,9 @@ func (db *DB) appendRows(index string, lines []byte, in colstore.Intake) (colsto
 		return done, ErrLowSpace
 	}
 	done, err := db.core.AppendRows(index, lines, in)
+	if err != nil {
+		panicerr.ReportAll(db.log, "ingest panicked", err, "index", index)
+	}
 	if done.Expired > 0 {
 		db.expired.Add(done.Expired)
 	}
