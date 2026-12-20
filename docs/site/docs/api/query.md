@@ -288,6 +288,7 @@ That second error comes from `source=main | stats count() as n by host | where s
 | `UNSUPPORTED_FEATURE` | 422 | A command option or language feature LynxDB does not run, such as `patterns method=brain` or `bin ... bins=10`. A construct that compiles but that the executor cannot run answers the same when it runs |
 | `NOT_FOUND` | 404 | A source of the query names an index there is not: `no such index: <name>`. A pattern such as `logs-*` may match no index, and `main` is there before its first event |
 | `EXECUTION_ERROR` | 500 | The query failed while running |
+| `QUERY_INTERNAL_ERROR` | 500 | LynxDB recovered a panic. Use the query ID in the message to find the stack in the server log. A background job reports the same error with `status: "error"`. |
 | `QUERY_TOO_LARGE` | 400 | The query is longer than `query.max_query_length` bytes |
 | `TOO_MANY_REQUESTS` | 429 | `query.max_concurrent` queries are already running, or the per-IP rate limit was hit. The `Retry-After` header says when to retry |
 | `VALIDATION_ERROR` | 400 | The request is malformed: no query, a `format` other than `json`, an unparsable `from` or `to`, `from` after `to`, an unsupported field on `/query/stream`, an invalid job status filter |
@@ -363,6 +364,7 @@ curl -s localhost:3100/api/v1/query/stream \
 ```
 
 - The query runs to the end before the first row is written, so a query that fails, at compile time or while it runs, answers with the normal error envelope and HTTP status.
+- If the server recovers a panic after sending rows, the HTTP status stays `200` and an `__error` line replaces `__meta`. Discard the partial result. For example, `{"__error":{"code":"QUERY_INTERNAL_ERROR","message":"query qry_1f2e3d4c5b6a7988 failed with an internal error"}}`.
 - The [execution timeout](#execution-timeout) ends before the first write. A timeout returns JSON with `422 QUERY_TIMEOUT`. A slow client can hold the slot and result memory past this limit until delivery finishes or the connection closes.
 - `took_ms` is a whole number of milliseconds.
 - Closing the connection while the query runs cancels it.

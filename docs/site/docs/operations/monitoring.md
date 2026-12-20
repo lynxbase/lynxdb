@@ -228,7 +228,8 @@ Use `sum by (reason) (increase(lynxdb_query_rejections_total[5m]))` to separate 
 | `lynxdb_queries_running` | | Admitted queries, including background jobs and streams |
 | `lynxdb_query_rejections_total` | `reason` | Query requests rejected with a 4xx response |
 | `lynxdb_query_duration_seconds` | `result_type` (`events`, `aggregate`) | Query duration (histogram) |
-| `lynxdb_query_errors_total` | `type` | Failed queries by error code, including `QUERY_TIMEOUT` |
+| `lynxdb_query_errors_total` | `type` | Failed queries by error code, including `QUERY_TIMEOUT` and `QUERY_INTERNAL_ERROR` |
+| `lynxdb_panics_recovered_total` | | Panics recovered across the server since process start. Several workers can panic in one failed query. |
 
 ### What to Watch
 
