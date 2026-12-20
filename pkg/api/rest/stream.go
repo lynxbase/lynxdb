@@ -119,16 +119,21 @@ func (s *Server) handleQueryStream(w http.ResponseWriter, r *http.Request) {
 		s.beforeQuery(cq.c)
 	}
 	var took time.Duration
+	var metaSent bool
 	sw := &statusWriter{ResponseWriter: w}
 	err := s.db.QueryInto(r.Context(), cq.c, cq.opts, func(res *columnar.Result) {
 		took = time.Since(start)
-		writeQueryStream(sw, r, res, took)
+		metaSent = writeQueryStream(sw, r, res, took)
+		if metaSent {
+			_ = http.NewResponseController(sw).Flush()
+		}
 	})
 	if took == 0 {
 		took = time.Since(start)
 	}
 	s.recordQuery(rt, took, err)
-	if err == nil {
+	// A panic flushing the terminal line cannot add a second one.
+	if err == nil || metaSent {
 		return
 	}
 	if sw.code == 0 {
@@ -143,12 +148,12 @@ func (s *Server) handleQueryStream(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func writeQueryStream(w *statusWriter, r *http.Request, res *columnar.Result, took time.Duration) {
+func writeQueryStream(w *statusWriter, r *http.Request, res *columnar.Result, took time.Duration) bool {
 	controller := http.NewResponseController(w)
 	ctx := r.Context()
 	const flushBytes = 1 << 20
 	var buf []byte
-	write := func(flush bool) bool {
+	write := func() bool {
 		if ctx.Err() != nil {
 			return false
 		}
@@ -159,22 +164,17 @@ func writeQueryStream(w *statusWriter, r *http.Request, res *columnar.Result, to
 			slog.Warn("rest: stream write failed", "error", err)
 			return false
 		}
-		if flush {
-			if err := controller.Flush(); err != nil {
-				return false
-			}
-		}
 		buf = buf[:0]
 		return true
 	}
 	n := res.Len()
 	for i := 0; i < n; i++ {
 		if i&255 == 0 && ctx.Err() != nil {
-			return
+			return false
 		}
 		buf = append(res.AppendJSON(buf, i), '\n')
-		if len(buf) >= flushBytes && !write(true) {
-			return
+		if len(buf) >= flushBytes && (!write() || controller.Flush() != nil) {
+			return false
 		}
 	}
 	buf = append(buf, `{"__meta":{"total":`...)
@@ -186,7 +186,7 @@ func writeQueryStream(w *statusWriter, r *http.Request, res *columnar.Result, to
 		buf = append(append(buf, `,"warnings":`...), warnings...)
 	}
 	buf = append(buf, "}}\n"...)
-	write(false)
+	return write()
 }
 
 func startStream(w http.ResponseWriter) {

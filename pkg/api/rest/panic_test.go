@@ -183,6 +183,18 @@ func TestQueryStreamPanicAfterFlush(t *testing.T) {
 	assertCounterVecLabelValue(t, gatherMetrics(t, s.promMetrics), "lynxdb_query_errors_total", "type", "QUERY_INTERNAL_ERROR", 1)
 }
 
+func TestQueryStreamPanicFlushingMeta(t *testing.T) {
+	s, stop := startTestServer(t)
+	defer stop()
+	w := disconnectOnFlush{httptest.NewRecorder(), func() { panic("flush failed") }}
+	req := httptest.NewRequest("POST", "/api/v1/query/stream", strings.NewReader(`{"q":"source=main"}`))
+	s.handleQueryStream(w, req)
+	if !w.Flushed || strings.Count(w.Body.String(), "\n") != 1 || !strings.Contains(w.Body.String(), "__meta") {
+		t.Fatalf("expected only the terminal metadata line, got %s", w.Body)
+	}
+	assertCounterVecLabelValue(t, gatherMetrics(t, s.promMetrics), "lynxdb_query_errors_total", "type", "QUERY_INTERNAL_ERROR", 1)
+}
+
 type panicResponse struct {
 	*httptest.ResponseRecorder
 }
