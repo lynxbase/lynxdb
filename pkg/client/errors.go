@@ -28,6 +28,7 @@ const (
 	ErrCodeUnsupportedFunction ErrorCode = "UNSUPPORTED_FUNCTION"
 	ErrCodeUnsupportedFeature  ErrorCode = "UNSUPPORTED_FEATURE"
 	ErrCodePlanningError       ErrorCode = "PLANNING_ERROR"
+	ErrCodeQueryInternalError  ErrorCode = "QUERY_INTERNAL_ERROR"
 	ErrCodeQueryTimeout        ErrorCode = "QUERY_TIMEOUT"
 	ErrCodeQueryMemoryLimit    ErrorCode = "QUERY_MEMORY_LIMIT"
 	ErrCodeExecutionError      ErrorCode = "EXECUTION_ERROR"

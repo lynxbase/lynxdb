@@ -16,6 +16,7 @@ import (
 // logical and optimized plans and the hints its scans carry; with
 // analyze=true it also runs the query and reports its time and rows.
 func (s *Server) handleQueryExplain(w http.ResponseWriter, r *http.Request) {
+	defer s.recoverQuery(w)
 	if !s.requireScope(w, r, auth.ScopeQuery) {
 		return
 	}

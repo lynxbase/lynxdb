@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/lynxbase/lynxdb/internal/panicerr"
 	"github.com/lynxbase/lynxdb/pkg/colstore"
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
 	"github.com/lynxbase/lynxdb/pkg/engine/columnar"
@@ -400,7 +401,7 @@ func (db *DB) Query(ctx context.Context, c *query.Compiled, opts QueryOptions) (
 // QueryInto runs a query and calls consume on success. Its slot and result
 // reservation stay held until consume returns, including during stream writes.
 // The execution deadline ends before consume starts.
-func (db *DB) QueryInto(ctx context.Context, c *query.Compiled, opts QueryOptions, consume func(*columnar.Result)) error {
+func (db *DB) QueryInto(ctx context.Context, c *query.Compiled, opts QueryOptions, consume func(*columnar.Result)) (err error) {
 	release, err := db.acquire()
 	if err != nil {
 		return err
@@ -409,7 +410,13 @@ func (db *DB) QueryInto(ctx context.Context, c *query.Compiled, opts QueryOption
 	start := time.Now()
 	limit := db.executionLimit(opts.Timeout)
 	ctx, cancel, budget := db.queryContext(ctx, opts, start, limit)
-	res, held, err := db.query(ctx, c, opts, budget)
+	defer func() {
+		if v := recover(); v != nil {
+			cancel()
+			err = db.QueryPanic("", v)
+		}
+	}()
+	res, held, err := db.query(ctx, c, opts, budget, "")
 	defer budget.Release(held)
 	err = limit.queryError(ctx, budget, err, time.Since(start), "")
 	cancel()
@@ -438,6 +445,10 @@ func (db *DB) queryContext(parent context.Context, opts QueryOptions, start time
 }
 
 func (l executionLimit) queryError(ctx context.Context, budget *mem.Budget, err error, elapsed time.Duration, jobID string) error {
+	// A concurrent cancellation must not hide a recovered worker panic.
+	if _, ok := err.(*QueryInternalError); ok {
+		return err
+	}
 	// A worker can finish after the deadline but before the timer runs.
 	// A cause already recorded by the caller or memory budget wins that race.
 	cause := context.Cause(ctx)
@@ -472,7 +483,7 @@ func (db *DB) acquire() (func(), error) {
 	}
 }
 
-func (db *DB) query(ctx context.Context, c *query.Compiled, opts QueryOptions, budget *mem.Budget) (*columnar.Result, int64, error) {
+func (db *DB) query(ctx context.Context, c *query.Compiled, opts QueryOptions, budget *mem.Budget, id string) (*columnar.Result, int64, error) {
 	if opts.Now.IsZero() {
 		opts.Now = time.Now()
 	}
@@ -483,6 +494,9 @@ func (db *DB) query(ctx context.Context, c *query.Compiled, opts QueryOptions, b
 
 	res, err := db.core.QueryPage(ctx, plan, columnar.Options{DefaultSource: DefaultSource, Now: opts.Now}, opts.PageBound, opts.acceptPage)
 	if err != nil {
+		if _, ok := errors.AsType[*panicerr.Error](err); ok {
+			err = db.reportPanics(id, err)
+		}
 		return nil, 0, err
 	}
 	var held int64

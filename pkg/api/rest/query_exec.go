@@ -71,15 +71,17 @@ func queryTimeRange(from, to string) (database.QueryOptions, error) {
 
 // submit starts a query as a job and records its duration when it ends.
 func (s *Server) submit(cq *compiledQuery) (*database.Job, error) {
+	if s.beforeQuery != nil {
+		s.beforeQuery(cq.c)
+	}
 	job, err := s.db.Submit(cq.c, cq.src, cq.opts)
 	if err != nil {
 		return nil, err
 	}
 	rt := DetectResultType(cq.c.Plan)
 	go func() {
-		<-job.Done()
-		st := job.Status()
-		s.recordQuery(string(rt), st.Elapsed, st.Err)
+		elapsed, err := job.Wait()
+		s.recordQuery(string(rt), elapsed, err)
 	}()
 
 	return job, nil
@@ -87,6 +89,9 @@ func (s *Server) submit(cq *compiledQuery) (*database.Job, error) {
 
 func (s *Server) runQuery(ctx context.Context, c *query.Compiled, opts database.QueryOptions) (*columnar.Result, error) {
 	start := time.Now()
+	if s.beforeQuery != nil {
+		s.beforeQuery(c)
+	}
 	res, err := s.db.Query(ctx, c, opts)
 	s.recordQuery(string(DetectResultType(c.Plan)), time.Since(start), err)
 	return res, err
@@ -125,7 +130,10 @@ func queryErrorCode(err error) (ErrorCode, int) {
 	}
 	var ue *physical.UnsupportedError
 	var me *mem.LimitError
+	var internal *database.QueryInternalError
 	switch {
+	case errors.As(err, &internal):
+		return ErrCodeQueryInternalError, http.StatusInternalServerError
 	case errors.Is(err, context.DeadlineExceeded):
 		return ErrCodeQueryTimeout, http.StatusUnprocessableEntity
 	case errors.As(err, &me):
@@ -149,6 +157,9 @@ func respondQueryFailure(w http.ResponseWriter, err error, restricted bool) {
 		return
 	}
 	code, status := queryErrorCode(err)
+	if internal, ok := errors.AsType[*database.QueryInternalError](err); ok {
+		w.Header().Set("X-Query-ID", internal.QueryID)
+	}
 	if code == ErrCodeTooManyRequests {
 		// A query slot frees the instant any running query finishes.
 		w.Header().Set("Retry-After", "1")
@@ -159,6 +170,9 @@ func respondQueryFailure(w http.ResponseWriter, err error, restricted bool) {
 // Storage errors can include raw column names, values and block locations.
 // A restricted caller can only see diagnostics with a known public format.
 func queryErrorMessage(code ErrorCode, err error, restricted bool) string {
+	if internal, ok := errors.AsType[*database.QueryInternalError](err); ok {
+		return internal.Error()
+	}
 	if restricted {
 		switch code {
 		case ErrCodeQueryTimeout:
@@ -170,6 +184,18 @@ func queryErrorMessage(code ErrorCode, err error, restricted bool) string {
 		}
 	}
 	return err.Error()
+}
+
+// recoverQuery covers compilation and encoding on the HTTP goroutine.
+// Execution failures are recorded by the job waiter or direct caller.
+func (s *Server) recoverQuery(w http.ResponseWriter) {
+	if v := recover(); v != nil {
+		err := s.db.QueryPanic(w.Header().Get("X-Query-ID"), v)
+		if job, ok := s.db.Job(err.QueryID); !ok || job.FailDelivery(err) {
+			s.promMetrics.queryErrorsTotal.WithLabelValues(string(ErrCodeQueryInternalError)).Inc()
+		}
+		respondQueryFailure(w, err, false)
+	}
 }
 
 // respondCompileError writes a PPL compile error with its kind, position,
