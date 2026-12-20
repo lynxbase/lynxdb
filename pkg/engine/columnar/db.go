@@ -535,7 +535,7 @@ func (db *DB) pinSource(ctx context.Context, name string) (*colstore.Snapshot, e
 	return s.ReadSnapshot(ctx)
 }
 
-func (db *DB) querySources(ctx context.Context, plan *ir.Plan, defaultSource string) (queryTables, error) {
+func (db *DB) querySources(ctx context.Context, plan *ir.Plan, defaultSource string) (out queryTables, err error) {
 	tables := queryTables{parts: make(map[string]*colstore.Snapshot), names: sync.OnceValue(func() []string {
 		// A wildcard must not silently return incomplete results.
 		names := db.Names()
@@ -544,6 +544,13 @@ func (db *DB) querySources(ctx context.Context, plan *ir.Plan, defaultSource str
 		}
 		return names
 	})}
+	// A panic while pinning a later source leaves no caller to release
+	// the snapshots already pinned.
+	defer func() {
+		if out.parts == nil {
+			tables.release()
+		}
+	}()
 	var pinErr error
 	pin := func(sources []ir.Source) {
 		names, _ := sourceNames(sources, defaultSource, tables.Names)

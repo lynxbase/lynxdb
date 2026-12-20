@@ -458,15 +458,14 @@ func hasSubquery(e ir.Expr) bool {
 // r.snaps; the caller releases it.
 func (r *run) openSnapshot(scan *ir.Scan) (*colstore.Snapshot, error) {
 	var snaps []*colstore.Snapshot
-	release := func() {
+	defer func() {
 		for _, snap := range snaps {
 			snap.Release()
 		}
-	}
+	}()
 	names, named := r.sources(scan)
 	for _, name := range names {
 		if err := r.ctx.Err(); err != nil {
-			release()
 			return nil, err
 		}
 		snap, ok := r.tables.Snapshot(name)
@@ -474,15 +473,10 @@ func (r *run) openSnapshot(scan *ir.Scan) (*colstore.Snapshot, error) {
 		case ok:
 			snaps = append(snaps, snap)
 		case named[name] && name != defaultIndex:
-			release()
-
 			return nil, fmt.Errorf("%w: %s", ErrNoIndex, name)
 		}
 	}
-	all := colstore.Union(snaps...)
-	release()
-
-	return all, nil
+	return colstore.Union(snaps...), nil
 }
 
 // estimateScanRows returns an upper bound on rows matching scan's time range
@@ -519,7 +513,7 @@ func (r *run) estimateScanRows(scan *ir.Scan) (uint64, bool) {
 // threshold (filtering inner against outerSet in one pass), and otherwise
 // partitions the 64-shard key space into disjoint rounds so peak memory stays
 // bounded to 1/rounds of the inner set plus the intersection.
-func (r *run) partitionedSemiJoin(innerSnap *colstore.Snapshot, innerExecPlan exec.Node, dropNulls bool, outerScan *ir.Scan, outerKeyPlan ir.Node, threshold int) (*exec.ValueSet, error) {
+func (r *run) partitionedSemiJoin(innerSnap *colstore.Snapshot, innerExecPlan exec.Node, dropNulls bool, outerScan *ir.Scan, outerKeyPlan ir.Node, threshold int) (out *exec.ValueSet, err error) {
 	before := r.acct.Held()
 	outerExecPlan, err := irplan.Plan(&ir.Plan{Root: outerKeyPlan}, irplan.Options{Now: r.opts.Now, Ctx: r.ctx, Account: &r.acct})
 	if err != nil {
@@ -567,14 +561,20 @@ func (r *run) partitionedSemiJoin(innerSnap *colstore.Snapshot, innerExecPlan ex
 	// Step 2: both sides' filtered keys exceed threshold; run disjoint
 	// shard-partitioned rounds, doubling rounds up to 64 if any partition
 	// still exceeds threshold.
+	var dst, partInner *exec.ValueSet
+	defer func() {
+		partInner.Release()
+		if out == nil {
+			dst.Release()
+		}
+	}()
 	rounds := 4
 	for {
-		dst := exec.NewValueSet(r.budget, "subquery")
+		dst = exec.NewValueSet(r.budget, "subquery")
 		stride := 64 / rounds
 		tooLarge := false
 		for round := 0; round < rounds; round++ {
 			if err := r.ctx.Err(); err != nil {
-				dst.Release()
 				return nil, err
 			}
 			start := round * stride
@@ -583,7 +583,7 @@ func (r *run) partitionedSemiJoin(innerSnap *colstore.Snapshot, innerExecPlan ex
 			if rounds == 64 {
 				capKeys = 0
 			}
-			partInner, err := exec.CollectValueSet(r.ctx, innerSnap, innerExecPlan, exec.ValueSetOptions{
+			partInner, err = exec.CollectValueSet(r.ctx, innerSnap, innerExecPlan, exec.ValueSetOptions{
 				ScanText:   r.opts.scanText,
 				Workers:    r.opts.Workers,
 				Budget:     r.budget,
@@ -599,8 +599,6 @@ func (r *run) partitionedSemiJoin(innerSnap *colstore.Snapshot, innerExecPlan ex
 				break
 			}
 			if err != nil {
-				dst.Release()
-
 				return nil, err
 			}
 			dst.CopyMetadataFrom(partInner)
@@ -611,9 +609,8 @@ func (r *run) partitionedSemiJoin(innerSnap *colstore.Snapshot, innerExecPlan ex
 				Op:       "subquery",
 			}, partInner, dst, start, end)
 			partInner.Release()
+			partInner = nil
 			if err != nil {
-				dst.Release()
-
 				return nil, err
 			}
 		}
@@ -624,8 +621,6 @@ func (r *run) partitionedSemiJoin(innerSnap *colstore.Snapshot, innerExecPlan ex
 			continue
 		}
 		if err := dst.Freeze(r.ctx); err != nil {
-			dst.Release()
-
 			return nil, err
 		}
 

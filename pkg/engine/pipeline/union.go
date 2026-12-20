@@ -1,6 +1,9 @@
 package pipeline
 
-import "context"
+import (
+	"context"
+	"errors"
+)
 
 // UnionIterator concatenates output from multiple child iterators.
 type UnionIterator struct {
@@ -49,9 +52,12 @@ func (u *UnionIterator) Next(ctx context.Context) (*Batch, error) {
 }
 
 func (u *UnionIterator) Close() error {
+	var err error
 	for _, c := range u.children {
-		c.Close()
+		if e := c.Close(); e != nil {
+			err = errors.Join(err, e)
+		}
 	}
 
-	return nil
+	return err
 }

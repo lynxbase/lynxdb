@@ -153,15 +153,17 @@ func (r *run) absentFrom(scan *ir.Scan, read []string) []string {
 			continue
 		}
 		indexes = append(indexes, name)
-		for _, h := range snap.Parts() {
-			events = events || h.Rows > 0
-			for i, f := range read {
-				if _, ok := h.PathID(f); ok || h.HasObject(f) {
-					held[i] = true
+		func() {
+			defer snap.Release()
+			for _, h := range snap.Parts() {
+				events = events || h.Rows > 0
+				for i, f := range read {
+					if _, ok := h.PathID(f); ok || h.HasObject(f) {
+						held[i] = true
+					}
 				}
 			}
-		}
-		snap.Release()
+		}()
 	}
 	if !events {
 		return nil

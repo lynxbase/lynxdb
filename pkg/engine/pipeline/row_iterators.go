@@ -169,9 +169,6 @@ func CollectAll(ctx context.Context, iter Iterator) (rows []map[string]event.Val
 // acct. On error the collected rows are dropped and acct is released.
 func CollectAllInto(ctx context.Context, iter Iterator, acct *mem.Account) (rows []map[string]event.Value, err error) {
 	budget := mem.BudgetFrom(ctx)
-	if err := iter.Init(ctx); err != nil {
-		return nil, budget.Check(err)
-	}
 	defer func() {
 		if e := iter.Close(); e != nil {
 			err = errors.Join(err, e)
@@ -184,6 +181,9 @@ func CollectAllInto(ctx context.Context, iter Iterator, acct *mem.Account) (rows
 			}
 		}
 	}()
+	if err := iter.Init(ctx); err != nil {
+		return nil, budget.Check(err)
+	}
 	return DrainInto(ctx, iter, acct)
 }
 
