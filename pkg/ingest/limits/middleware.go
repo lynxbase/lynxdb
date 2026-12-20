@@ -127,7 +127,8 @@ func WrapBody(body io.ReadCloser, encoding string, cfg Config, hook Hook, shared
 		}
 		decoded = &joinedReadCloser{Reader: gz, closers: []io.Closer{gz, raw}}
 	case "zstd":
-		zr, err := zstd.NewReader(raw)
+		// Keep reads and decoding on the goroutine protected by the receiver.
+		zr, err := zstd.NewReader(raw, zstd.WithDecoderConcurrency(1))
 		if err != nil {
 			_ = raw.Close()
 			return nil, fmt.Errorf("zstd decode: %w", err)

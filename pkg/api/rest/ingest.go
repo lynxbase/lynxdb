@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"sync"
 
+	"github.com/lynxbase/lynxdb/internal/panicerr"
 	"github.com/lynxbase/lynxdb/pkg/auth"
 	"github.com/lynxbase/lynxdb/pkg/colstore"
 	"github.com/lynxbase/lynxdb/pkg/config"
@@ -127,23 +128,34 @@ func readLines(r io.Reader, fn func(lines []byte) error) error {
 	var readErr error
 	go func() {
 		defer close(full)
+		defer panicerr.Recover(&readErr)
 		readErr = fillPieces(r, free, full, stop)
 	}()
+	// A failed append must still stop and join the reader before the
+	// handler returns its body to net/http.
+	consume := func(lines []byte) (err error) {
+		defer panicerr.Recover(&err)
+		return fn(lines)
+	}
 	var err error
 	for p := range full {
 		if err == nil {
-			if err = fn(p.lines); err != nil {
+			if err = consume(p.lines); err != nil {
 				close(stop)
 			}
 		}
 		free <- p.held
 	}
-	for range 2 {
-		if held := <-free; cap(*held) == bodyPiece {
+	close(free)
+	for held := range free {
+		if cap(*held) == bodyPiece {
 			pieces.Put(held)
 		}
 	}
 	if err != nil {
+		if _, ok := readErr.(*panicerr.Error); ok {
+			return errors.Join(err, readErr)
+		}
 		return err
 	}
 
@@ -167,6 +179,11 @@ func fillPieces(r io.Reader, free chan *[]byte, full chan<- piece, stop <-chan s
 		// length or of its compressed stream gives.
 		var err error
 		for n < len(buf) && err == nil {
+			select {
+			case <-stop:
+				return nil
+			default:
+			}
 			var read int
 			read, err = r.Read(buf[n:])
 			n += read
@@ -241,6 +258,12 @@ func (s *Server) handleIngestEvents(w http.ResponseWriter, r *http.Request) {
 	})
 	if accepted > 0 {
 		s.promMetrics.RecordIngest(int(accepted), size)
+	}
+	if _, ok := errors.AsType[*panicerr.Error](readErr); ok {
+		panicerr.ReportAll(s.logger, "ingest panicked", readErr, "index", index, "path", r.URL.Path)
+		s.promMetrics.RecordIngestError()
+		respondInternalError(w, "ingest failed: internal error"+linesTaken(accepted+rejected+expired, "the error"))
+		return
 	}
 	if appendErr != nil {
 		s.promMetrics.RecordIngestError()

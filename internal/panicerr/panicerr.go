@@ -21,6 +21,13 @@ func New(value any) *Error {
 	return &Error{Value: value, Stack: debug.Stack()}
 }
 
+// Recover runs as a defer and returns a panic to the caller for reporting.
+func Recover(err *error) {
+	if v := recover(); v != nil {
+		*err = New(v)
+	}
+}
+
 func (*Error) Error() string { return "internal error" }
 
 var recovered atomic.Uint64
