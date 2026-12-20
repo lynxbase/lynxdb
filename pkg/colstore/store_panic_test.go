@@ -94,6 +94,35 @@ func TestMergePanicLeavesInputsReadable(t *testing.T) {
 	}
 }
 
+func TestLoadPanicDiscardsStagedRows(t *testing.T) {
+	skipSyncs(t)
+	s, err := OpenStore(t.TempDir(), StoreOptions{BlockRows: 64, BufferBytes: 8 << 10, MergeFanIn: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	before := panicerr.Total()
+	err = s.Load(t.Context(), 0, 2, func(l *Loader) error {
+		if err := loadDocs(t, s, l, 0, 12, 100); err != nil {
+			return err
+		}
+		panic(errInjected)
+	})
+	checkWritePanic(t, err, "TestLoadPanicDiscardsStagedRows", before)
+	checkDirMatchesManifest(t, s.dir, "after load panic")
+	if n := storedRows(t, s); n != 0 {
+		t.Fatalf("failed load published %d rows", n)
+	}
+	if err := s.Load(t.Context(), 0, 1, func(l *Loader) error {
+		return loadDocs(t, s, l, 0, 2, 100)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if rows, sum := rowsAndSumOf(t, s.Table()); rows != 200 || sum != 199*200/2 {
+		t.Fatalf("after retry: %d rows, sum %d", rows, sum)
+	}
+}
+
 func TestRangeMergePanicAbortsOutputAndReturnsMemory(t *testing.T) {
 	skipSyncs(t)
 	s, err := OpenStore(t.TempDir(), StoreOptions{
