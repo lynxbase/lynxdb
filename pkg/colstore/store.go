@@ -634,9 +634,21 @@ func (s *Store) appendPiece(lines []byte, at int64, in shred.Intake) Appended {
 		sh.batch = s.spare.take(s.shredOptions())
 		sh.batch.Reserve(sh.sizes)
 	}
-	before := sh.batch.Rows
+	before, size := sh.batch.Rows, sh.batch.Bytes
+	decoded := false
+	defer func() {
+		if !decoded {
+			// A panic can leave columns at different rows. Only the prefix
+			// acknowledged before this piece is safe to copy or reuse.
+			kept := shred.NewBatch(s.shredOptions())
+			sh.batch.CopyRows(kept, 0, before)
+			kept.Bytes = size
+			sh.batch = kept
+		}
+	}()
 	var expired int
 	sh.errs, expired = sh.batch.AddNDJSON(lines, at, in, sh.errs[:0])
+	decoded = true
 	if sh.buffered == 0 {
 		sh.since = time.Now()
 	}
