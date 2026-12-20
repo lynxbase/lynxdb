@@ -70,6 +70,7 @@ func (r queryStreamRequest) unsupportedFields() []string {
 // handleQueryStream runs a query and writes its rows as NDJSON, one object
 // per line, then a __meta line.
 func (s *Server) handleQueryStream(w http.ResponseWriter, r *http.Request) {
+	defer s.recoverQuery(w)
 	if !s.requireScope(w, r, auth.ScopeQuery) {
 		return
 	}
@@ -114,20 +115,40 @@ func (s *Server) handleQueryStream(w http.ResponseWriter, r *http.Request) {
 	}
 	start := time.Now()
 	rt := string(DetectResultType(cq.c.Plan))
+	if s.beforeQuery != nil {
+		s.beforeQuery(cq.c)
+	}
+	var took time.Duration
+	var metaSent bool
+	sw := &statusWriter{ResponseWriter: w}
 	err := s.db.QueryInto(r.Context(), cq.c, cq.opts, func(res *columnar.Result) {
-		took := time.Since(start)
-		s.promMetrics.RecordQuery(rt, took, "")
-		writeQueryStream(w, r, res, took)
+		took = time.Since(start)
+		metaSent = writeQueryStream(sw, r, res, took)
+		if metaSent {
+			_ = http.NewResponseController(sw).Flush()
+		}
 	})
-	if err != nil {
-		s.recordQuery(rt, time.Since(start), err)
+	if took == 0 {
+		took = time.Since(start)
+	}
+	s.recordQuery(rt, took, err)
+	// A panic flushing the terminal line cannot add a second one.
+	if err == nil || metaSent {
+		return
+	}
+	if sw.code == 0 {
 		respondQueryFailure(w, err, cq.c.PolicyID != [32]byte{})
+		return
+	}
+	// Once rows are on the wire the stream can only end with an error line.
+	code, _ := queryErrorCode(err)
+	failure := errorBody{Code: code, Message: queryErrorMessage(code, err, cq.c.PolicyID != [32]byte{})}
+	if err := json.NewEncoder(w).Encode(map[string]errorBody{"__error": failure}); err != nil {
+		slog.Warn("rest: stream write failed", "error", err)
 	}
 }
 
-func writeQueryStream(w http.ResponseWriter, r *http.Request, res *columnar.Result, took time.Duration) {
-	startStream(w)
-
+func writeQueryStream(w *statusWriter, r *http.Request, res *columnar.Result, took time.Duration) bool {
 	controller := http.NewResponseController(w)
 	ctx := r.Context()
 	const flushBytes = 1 << 20
@@ -136,11 +157,11 @@ func writeQueryStream(w http.ResponseWriter, r *http.Request, res *columnar.Resu
 		if ctx.Err() != nil {
 			return false
 		}
+		if w.code == 0 {
+			startStream(w)
+		}
 		if _, err := w.Write(buf); err != nil {
 			slog.Warn("rest: stream write failed", "error", err)
-			return false
-		}
-		if err := controller.Flush(); err != nil {
 			return false
 		}
 		buf = buf[:0]
@@ -149,11 +170,11 @@ func writeQueryStream(w http.ResponseWriter, r *http.Request, res *columnar.Resu
 	n := res.Len()
 	for i := 0; i < n; i++ {
 		if i&255 == 0 && ctx.Err() != nil {
-			return
+			return false
 		}
 		buf = append(res.AppendJSON(buf, i), '\n')
-		if len(buf) >= flushBytes && !write() {
-			return
+		if len(buf) >= flushBytes && (!write() || controller.Flush() != nil) {
+			return false
 		}
 	}
 	buf = append(buf, `{"__meta":{"total":`...)
@@ -165,7 +186,7 @@ func writeQueryStream(w http.ResponseWriter, r *http.Request, res *columnar.Resu
 		buf = append(append(buf, `,"warnings":`...), warnings...)
 	}
 	buf = append(buf, "}}\n"...)
-	write()
+	return write()
 }
 
 func startStream(w http.ResponseWriter) {

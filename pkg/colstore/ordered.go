@@ -4,13 +4,13 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"fmt"
 	"runtime"
 	"runtime/debug"
 
 	"sync"
 	"sync/atomic"
 
+	"github.com/lynxbase/lynxdb/internal/panicerr"
 	"github.com/lynxbase/lynxdb/internal/querysort"
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
 	"github.com/lynxbase/lynxdb/pkg/mem"
@@ -407,14 +407,25 @@ func (s *RangeScan) cut(r *KeyRange, b *part.Block) error {
 	if err != nil {
 		return err
 	}
+	if err := s.enqueue(r, bounds); err != nil {
+		return err
+	}
+	for _, h := range held {
+		s.release(h.id, h.sb)
+	}
+
+	return nil
+}
+
+func (s *RangeScan) enqueue(r *KeyRange, bounds [][]byte) error {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	for i := 0; i+1 < len(bounds); i++ {
 		sub := &KeyRange{Lo: bounds[i], Hi: bounds[i+1]}
 		for _, spans := range r.Streams {
 			var in []BlockSpan
 			for _, span := range spans {
 				if err := s.ctx.Err(); err != nil {
-					s.mu.Unlock()
 					return err
 				}
 				first, end := span.Part.BlocksInKeyRange(sub.Lo, sub.Hi)
@@ -428,15 +439,10 @@ func (s *RangeScan) cut(r *KeyRange, b *part.Block) error {
 		}
 		if len(sub.Streams) > 0 {
 			if !s.expect(s.ctx, sub) {
-				s.mu.Unlock()
 				return s.ctx.Err()
 			}
 			s.queue = append(s.queue, sub)
 		}
-	}
-	s.mu.Unlock()
-	for _, h := range held {
-		s.release(h.id, h.sb)
 	}
 
 	return nil
@@ -603,6 +609,7 @@ func (s *RangeScan) Run(ctx context.Context, workers int, fn func(worker int, r 
 		s.mu.Unlock()
 	})
 	defer stop()
+	var panics panicerr.Group
 	var wg sync.WaitGroup
 	for w := 0; w < workers; w++ {
 		wg.Add(1)
@@ -611,11 +618,7 @@ func (s *RangeScan) Run(ctx context.Context, workers int, fn func(worker int, r 
 			// A fault while reading mapped part bytes becomes a panic,
 			// which the recover below turns into a scan error.
 			debug.SetPanicOnFault(true)
-			defer func() {
-				if r := recover(); r != nil {
-					cancel(fmt.Errorf("colstore: range worker failed: %v", r))
-				}
-			}()
+			defer panics.Recover(cancel)
 			b := blockPool.Get()
 			defer blockPool.Put(b)
 			for ctx.Err() == nil {
@@ -639,6 +642,9 @@ func (s *RangeScan) Run(ctx context.Context, workers int, fn func(worker int, r 
 	}
 	wg.Wait()
 	s.recycle()
+	if err := panics.Err(); err != nil {
+		return err
+	}
 
 	return context.Cause(ctx)
 }

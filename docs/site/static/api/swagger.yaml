@@ -94,7 +94,8 @@ paths:
         Compile errors answer `400` (`SYNTAX_ERROR`, `SEMANTIC_ERROR`, `TYPE_ERROR`, `PLANNING_ERROR`) or
         `422` (`UNSUPPORTED_COMMAND`, `UNSUPPORTED_FUNCTION`, `UNSUPPORTED_FEATURE`). A timeout while waiting (including a tie with
         `wait`) returns `422 QUERY_TIMEOUT` after worker cleanup. A job keeps its execution deadline
-        after `202`. Other execution failures can return `500 EXECUTION_ERROR`.
+        after `202`. A recovered panic returns `500 QUERY_INTERNAL_ERROR` with the query ID.
+        Other execution failures can return `500 EXECUTION_ERROR`.
       requestBody:
         required: true
         content:
@@ -264,6 +265,9 @@ paths:
 
         The execution timer ends before the first write. Timeouts return JSON with `422 QUERY_TIMEOUT`.
         A slow reader holds the slot and result memory until the stream ends.
+        After the first write, a recovered panic ends the stream with
+        `{"__error":{"code":"QUERY_INTERNAL_ERROR","message":"query qry_1f2e3d4c5b6a7988 failed with an internal error"}}`
+        in place of `__meta`. Discard the partial result.
 
         Accepts `q`/`query`, `from`/`earliest`, `to`/`latest`, `timeout` and `restrict`.
         `limit`, `offset`, `wait`, and `format` are rejected with `400 VALIDATION_ERROR`.
@@ -340,6 +344,8 @@ paths:
           $ref: '#/components/responses/ValidationError'
         '422':
           $ref: '#/components/responses/QueryLimit'
+        '500':
+          $ref: '#/components/responses/ExecutionError'
 
   /api/v1/catalog:
     get:
@@ -405,6 +411,7 @@ paths:
         A running or canceling job carries `progress`; a done job carries `results`, limited to `query.default_result_limit` rows,
         unless its own request took the whole answer (a sync or hybrid query answered in time), when it keeps none;
         a failed or canceled job carries `error`. A timeout ends in `status: error` with `error.code: QUERY_TIMEOUT`.
+        A recovered panic ends in `status: error` with `error.code: QUERY_INTERNAL_ERROR` and the job ID in the message.
         Needs `query` scope.
       responses:
         '200':
@@ -1691,7 +1698,7 @@ components:
               message: 'unsupported_feature error at line 1, column 31: patterns method=brain is not supported; use method=simple_pattern'
               position: {line: 1, column: 31}
     ExecutionError:
-      description: The query failed while running (`EXECUTION_ERROR`)
+      description: The query failed while running (`EXECUTION_ERROR`) or recovered a panic (`QUERY_INTERNAL_ERROR`).
       content:
         application/json:
           schema:

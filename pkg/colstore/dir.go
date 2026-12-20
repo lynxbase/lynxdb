@@ -657,28 +657,19 @@ func (pf *PartFile) park() error {
 	if pf.synced && pf.f == nil {
 		return nil
 	}
-	if pf.f != nil {
-		if err := syncFile(pf.f); err != nil {
+	if pf.f == nil {
+		f, err := os.OpenFile(pf.tmp, os.O_RDWR, 0)
+		if err != nil {
 			return err
 		}
-		pf.synced = true
-		err := pf.f.Close()
-		pf.f = nil
-
-		return err
+		pf.f = f
 	}
-	f, err := os.OpenFile(pf.tmp, os.O_RDWR, 0)
-	if err != nil {
-		return err
-	}
-	if err := syncFile(f); err != nil {
-		_ = f.Close()
-
+	if err := syncFile(pf.f); err != nil {
 		return err
 	}
 	pf.synced = true
 
-	return f.Close()
+	return pf.closeUnparked()
 }
 
 var _ io.Writer = (*PartFile)(nil)
@@ -712,20 +703,15 @@ func (d *Dir) commit(add []*PartFile, remove []*Handle, publish func(add, remove
 			}
 		}
 	}()
+	defer recoverWrite(&err)
 	names := make([]string, len(add))
 	metas := make([]PartMeta, len(add))
-	sealed := make([]error, len(add))
-	var wg sync.WaitGroup
 	for i, pf := range add {
 		names[i], metas[i] = pf.name, pf.Meta
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			sealed[i] = pf.seal(filepath.Join(d.path, pf.name))
-		}()
 	}
-	wg.Wait()
-	if err := errors.Join(sealed...); err != nil {
+	if err := sideBySide(len(add), len(add), func(i int) error {
+		return add[i].seal(filepath.Join(d.path, names[i]))
+	}); err != nil {
 		return nil, err
 	}
 	if err := syncDir(d.path); err != nil {
@@ -753,6 +739,21 @@ func (d *Dir) commit(add []*PartFile, remove []*Handle, publish func(add, remove
 		}
 		gone = append(gone, ref.name)
 	}
+	// Once the manifest may name the files, an interrupted commit is
+	// unsafe to retry. Fence further writes before releasing the lock.
+	published := false
+	defer func() {
+		if v := recover(); v != nil {
+			p := reportWritePanic(v)
+			if published {
+				// A maintenance failure cannot undo an acknowledged commit.
+				return
+			}
+			failure := fmt.Errorf("%w: %w", ErrFailed, p)
+			d.failed.Store(&failure)
+			handles, err = nil, failure
+		}
+	}()
 	recorded = true
 	if err := d.appendLog(appendRecord(nil, names, metas, gone)); err != nil {
 		recorded = d.failed.Load() != nil
@@ -775,6 +776,7 @@ func (d *Dir) commit(add []*PartFile, remove []*Handle, publish func(add, remove
 
 		return nil, failure
 	}
+	published = true
 	d.trim()
 	written := &d.flushed
 	if len(remove) > 0 {
@@ -798,7 +800,7 @@ func (d *Dir) Written() (flushed, merged int64) { return d.flushed.Load(), d.mer
 func (d *Dir) appendLog(record []byte) error {
 	_, err := d.log.Write(record)
 	if err == nil {
-		err = syncFile(d.log)
+		err = syncManifest(d.log)
 	}
 	if err == nil {
 		if d.size == 0 {
@@ -812,7 +814,7 @@ func (d *Dir) appendLog(record []byte) error {
 	}
 	undo := d.log.Truncate(d.size)
 	if undo == nil {
-		undo = syncFile(d.log)
+		undo = syncManifest(d.log)
 	}
 	if undo != nil {
 		failure := fmt.Errorf("%w: %w", ErrFailed, err)
@@ -820,6 +822,12 @@ func (d *Dir) appendLog(record []byte) error {
 	}
 
 	return err
+}
+
+// A failed sync, including a panic, must run appendLog's rollback.
+func syncManifest(f *os.File) (err error) {
+	defer recoverWrite(&err)
+	return syncFile(f)
 }
 
 // seal makes the file durable under its final name.

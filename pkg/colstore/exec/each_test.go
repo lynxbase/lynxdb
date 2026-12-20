@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/lynxbase/lynxdb/internal/panicerr"
 	"github.com/lynxbase/lynxdb/pkg/colstore"
 	"github.com/lynxbase/lynxdb/pkg/colstore/exec"
 )
@@ -109,5 +110,28 @@ func TestEachHandsOverTheRowsOfRun(t *testing.T) {
 	}
 	if err := exec.Supports(snap, &exec.Scan{}); !errors.Is(err, exec.ErrUnsupported) {
 		t.Errorf("a scan alone: %v", err)
+	}
+}
+
+func TestEachCallbackPanic(t *testing.T) {
+	t.Parallel()
+	const rows = 3000
+	tbl := buildTable(t, synthDocs(rows, 1), "ts", layout{blockRows: 64, parts: 1})
+	snap := tbl.Snapshot()
+	defer snap.Release()
+	plan := &exec.Project{Input: &exec.Scan{}, Rest: true}
+	err := exec.Each(t.Context(), snap, plan, exec.Options{}, func(*exec.Result) error {
+		panic("handoff")
+	})
+	var p *panicerr.Error
+	if !errors.As(err, &p) || p.Value != "handoff" {
+		t.Fatalf("missing callback panic: %v", err)
+	}
+	res, err := exec.Run(t.Context(), snap, plan, exec.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Rows != rows {
+		t.Fatalf("next query read %d rows, want %d", res.Rows, rows)
 	}
 }

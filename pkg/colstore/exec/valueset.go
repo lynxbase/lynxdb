@@ -352,6 +352,12 @@ func (sh *hexShard) growSlots(s *ValueSet) error {
 	return nil
 }
 
+func (sh *hexShard) insert(s *ValueSet, lo, hi, h uint64) (bool, error) {
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+	return sh.insertLocked(s, lo, hi, h)
+}
+
 // insertLocked inserts (lo, hi) with precomputed hash h into sh. Caller holds sh.mu.
 func (sh *hexShard) insertLocked(s *ValueSet, lo, hi, h uint64) (inserted bool, err error) {
 	if len(sh.slots) == 0 || int(sh.count+1)*4 > len(sh.slots)*3 {
@@ -553,6 +559,12 @@ func (sh *genShard) appendBytesLocked(s *ValueSet, b []byte) (uint64, error) {
 	return uint64(n)<<genLenShift | pageIdx<<genPageShift | uint64(off), nil
 }
 
+func (sh *genShard) insert(s *ValueSet, b []byte, h uint64) (bool, error) {
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+	return sh.insertLocked(s, b, h)
+}
+
 func (sh *genShard) insertLocked(s *ValueSet, b []byte, h uint64) (inserted bool, err error) {
 	if len(sh.slots) == 0 || int(sh.count+1)*4 > len(sh.slots)*3 {
 		if err := sh.growSlots(s); err != nil {
@@ -606,9 +618,7 @@ func (sh *genShard) insertLocked(s *ValueSet, b []byte, h uint64) (inserted bool
 func (s *ValueSet) AddHex16(lo, hi uint64) error {
 	h := hashHex16(lo, hi)
 	sh := &s.hexShards[h&valueSetMask]
-	sh.mu.Lock()
-	inserted, err := sh.insertLocked(s, lo, hi, h)
-	sh.mu.Unlock()
+	inserted, err := sh.insert(s, lo, hi, h)
 	if err != nil || !inserted {
 		return err
 	}
@@ -634,9 +644,7 @@ func (s *ValueSet) AddBytes(b []byte) error {
 	}
 	h := vec.Hash(b)
 	sh := &shards[h&valueSetMask]
-	sh.mu.Lock()
-	inserted, err := sh.insertLocked(s, b, h)
-	sh.mu.Unlock()
+	inserted, err := sh.insert(s, b, h)
 	if err != nil || !inserted {
 		return err
 	}
@@ -848,27 +856,30 @@ func (w *ValueSetWriter) flushHexShard(si int) error {
 	var numKeys [writerBatchCap][2]uint64
 	numCount := 0
 	added := int64(0)
-	sh.mu.Lock()
-	for i := 0; i < n; i++ {
-		k := w.hexBuf[si][i]
-		inserted, err := sh.insertLocked(s, k[0], k[1], w.hexHash[si][i])
-		if err != nil {
-			sh.mu.Unlock()
-
-			return err
+	if err := func() error {
+		sh.mu.Lock()
+		defer sh.mu.Unlock()
+		for i := 0; i < n; i++ {
+			k := w.hexBuf[si][i]
+			inserted, err := sh.insertLocked(s, k[0], k[1], w.hexHash[si][i])
+			if err != nil {
+				return err
+			}
+			if !inserted {
+				continue
+			}
+			added++
+			if hexMayBeNumeric(k[0], k[1]) {
+				numKeys[numCount] = k
+				numCount++
+			} else {
+				w.hasNonNumeric = true
+			}
 		}
-		if !inserted {
-			continue
-		}
-		added++
-		if hexMayBeNumeric(k[0], k[1]) {
-			numKeys[numCount] = k
-			numCount++
-		} else {
-			w.hasNonNumeric = true
-		}
+		return nil
+	}(); err != nil {
+		return err
 	}
-	sh.mu.Unlock()
 	for i := 0; i < numCount; i++ {
 		if err := s.recordHexNumeric(numKeys[i][0], numKeys[i][1], &w.hasNonNumeric); err != nil {
 			return err
@@ -902,22 +913,25 @@ func (w *ValueSetWriter) flushGenShard(si int) error {
 	sh := &shards[si]
 	var insertedIdx [writerBatchCap]uint8
 	insCount := 0
-	sh.mu.Lock()
-	for i := 0; i < n; i++ {
-		it := w.genItems[si][i]
-		b := w.genData[it.off : it.off+it.len]
-		inserted, err := sh.insertLocked(s, b, it.hash)
-		if err != nil {
-			sh.mu.Unlock()
-
-			return err
+	if err := func() error {
+		sh.mu.Lock()
+		defer sh.mu.Unlock()
+		for i := 0; i < n; i++ {
+			it := w.genItems[si][i]
+			b := w.genData[it.off : it.off+it.len]
+			inserted, err := sh.insertLocked(s, b, it.hash)
+			if err != nil {
+				return err
+			}
+			if inserted {
+				insertedIdx[insCount] = uint8(i)
+				insCount++
+			}
 		}
-		if inserted {
-			insertedIdx[insCount] = uint8(i)
-			insCount++
-		}
+		return nil
+	}(); err != nil {
+		return err
 	}
-	sh.mu.Unlock()
 	for i := 0; i < insCount; i++ {
 		it := w.genItems[si][insertedIdx[i]]
 		b := w.genData[it.off : it.off+it.len]
@@ -968,9 +982,7 @@ func (w *ValueSetWriter) insertGenDirect(b []byte) error {
 	}
 	h := vec.Hash(b)
 	sh := &shards[h&valueSetMask]
-	sh.mu.Lock()
-	inserted, err := sh.insertLocked(s, b, h)
-	sh.mu.Unlock()
+	inserted, err := sh.insert(s, b, h)
 	if err != nil || !inserted {
 		return err
 	}

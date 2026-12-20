@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"github.com/klauspost/compress/gzip"
 	"github.com/klauspost/compress/snappy"
@@ -103,7 +104,7 @@ func DualLimitMiddleware(cfg Config, hook Hook) func(http.Handler) http.Handler 
 				writeError(w, http.StatusRequestEntityTooLarge, tooLarge.Error())
 				return
 			}
-			rw.FlushTo(w)
+			rw.flush()
 		})
 	}
 }
@@ -127,7 +128,8 @@ func WrapBody(body io.ReadCloser, encoding string, cfg Config, hook Hook, shared
 		}
 		decoded = &joinedReadCloser{Reader: gz, closers: []io.Closer{gz, raw}}
 	case "zstd":
-		zr, err := zstd.NewReader(raw)
+		// Keep reads and decoding on the goroutine protected by the receiver.
+		zr, err := zstd.NewReader(raw, zstd.WithDecoderConcurrency(1))
 		if err != nil {
 			_ = raw.Close()
 			return nil, fmt.Errorf("zstd decode: %w", err)
@@ -248,6 +250,7 @@ func SetErrorReason(w http.ResponseWriter, reason string) {
 }
 
 type captureResponseWriter struct {
+	dst    http.ResponseWriter
 	reason string
 	header http.Header
 	code   int
@@ -259,7 +262,11 @@ func newCaptureResponseWriter(w http.ResponseWriter) *captureResponseWriter {
 	for k, values := range w.Header() {
 		h[k] = append([]string(nil), values...)
 	}
-	return &captureResponseWriter{header: h}
+	return &captureResponseWriter{dst: w, header: h}
+}
+
+func (w *captureResponseWriter) SetReadDeadline(t time.Time) error {
+	return http.NewResponseController(w.dst).SetReadDeadline(t)
 }
 
 func (w *captureResponseWriter) SetErrorReason(reason string) { w.reason = reason }
@@ -282,7 +289,8 @@ func (w *captureResponseWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-func (w *captureResponseWriter) FlushTo(dst http.ResponseWriter) {
+func (w *captureResponseWriter) flush() {
+	dst := w.dst
 	for k, values := range w.header {
 		dst.Header()[k] = append([]string(nil), values...)
 	}

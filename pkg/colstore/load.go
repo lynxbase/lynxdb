@@ -58,21 +58,22 @@ func openStagedPart(path string) (mappedPart, error) {
 	if err != nil {
 		return mappedPart{}, err
 	}
-	data, err := mmap.Map(f, mmap.RDONLY, 0)
+	m := mappedPart{f: f}
+	defer func() {
+		if m.part == nil {
+			m.close()
+		}
+	}()
+	m.data, err = mmap.Map(f, mmap.RDONLY, 0)
 	if err != nil {
-		f.Close()
-
 		return mappedPart{}, err
 	}
-	p, err := part.Open(data)
+	p, err := part.Open(m.data)
 	if err != nil {
-		_ = data.Unmap()
-		f.Close()
-
 		return mappedPart{}, err
 	}
-
-	return mappedPart{f: f, data: data, part: p}, nil
+	m.part = p
+	return m, nil
 }
 
 func (m *mappedPart) close() {
@@ -109,12 +110,9 @@ func parkFiles(files []*PartFile, maxWorkers int) error {
 	if len(files) == 0 {
 		return nil
 	}
-	parked := make([]error, len(files))
-	sideBySide(len(files), max(1, min(len(files), maxWorkers)), func(i int) {
-		parked[i] = files[i].park()
+	return sideBySide(len(files), maxWorkers, func(i int) error {
+		return files[i].park()
 	})
-
-	return errors.Join(parked...)
 }
 
 // Loader takes the rows of a load as batches: Batch gives one to fill and
@@ -214,9 +212,9 @@ func (l *Loader) release(batches []*shred.Batch) {
 func (l *Loader) Put(b *shred.Batch) error {
 	budget := l.s.loadGroupBytes()
 	l.mu.Lock()
+	defer l.mu.Unlock()
 	if b.Rows == 0 {
 		l.release([]*shred.Batch{b})
-		l.mu.Unlock()
 
 		return nil
 	}
@@ -225,7 +223,6 @@ func (l *Loader) Put(b *shred.Batch) error {
 	}
 	if err := l.failed(); err != nil {
 		l.release([]*shred.Batch{b})
-		l.mu.Unlock()
 		l.cancel()
 
 		return err
@@ -235,7 +232,6 @@ func (l *Loader) Put(b *shred.Batch) error {
 	if l.groupBytes >= budget && l.writing < l.slots {
 		l.write()
 	}
-	l.mu.Unlock()
 
 	return nil
 }
@@ -274,7 +270,7 @@ func (l *Loader) write() {
 	l.done.Add(1)
 	go func() {
 		defer l.done.Done()
-		files, err := l.s.writeRuns(group, make(chan struct{}), l.cores, l.stagedMerges)
+		files, err := l.s.writeRuns(group, nil, l.cores, l.stagedMerges)
 		if err == nil {
 			if l.stagedMerges {
 				err = closeUnparkedFiles(files)
@@ -282,35 +278,33 @@ func (l *Loader) write() {
 				err = parkFiles(files, maxParkWorkers)
 			}
 		}
-		if err != nil {
-			abortFiles(files)
-			files = nil
-		}
-		var discard []*PartFile
-		var shouldCancel bool
-		l.mu.Lock()
-		l.release(group)
-		l.writing--
-		if err != nil && l.err == nil {
-			l.err = err
-		}
-		if l.failed() != nil {
-			discard = files
-			shouldCancel = true
-		} else {
-			l.stageWrittenLocked(files)
-			budget := l.s.loadGroupBytes()
-			if l.groupBytes >= budget {
-				l.write()
-			}
-		}
-		l.cond.Broadcast()
-		l.mu.Unlock()
-		if shouldCancel {
+		if !l.finishWrite(group, files, err) {
 			l.cancel()
+			abortFiles(files)
 		}
-		abortFiles(discard)
 	}()
+}
+
+// finishWrite wakes producers even if returning a batch or staging a run
+// fails. Only batches from a successful write are safe to reuse.
+func (l *Loader) finishWrite(group []*shred.Batch, files []*PartFile, err error) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	defer l.cond.Broadcast()
+	defer recoverWrite(&l.err)
+	l.writing--
+	if err != nil && l.err == nil {
+		l.err = err
+	}
+	if l.failed() != nil {
+		return false
+	}
+	l.release(group)
+	l.stageWrittenLocked(files)
+	if l.groupBytes >= l.s.loadGroupBytes() {
+		l.write()
+	}
+	return true
 }
 
 // stageWrittenLocked records the Tier-0 files written by one writeRuns call
@@ -400,6 +394,7 @@ func (l *Loader) mergeStagedRuns(partition int64, runs []stagedRun) (out []*Part
 		}
 		abortInputs()
 	}()
+	defer recoverWrite(&err)
 
 	if l.s.closed.Load() {
 		return nil, ErrClosed
@@ -438,7 +433,8 @@ func (l *Loader) mergeStagedRuns(partition int64, runs []stagedRun) (out []*Part
 
 // mergeStagedGroup splits only the input batch. Tier-1 outputs are never
 // merged again by Load, and commitLoad still publishes all groups together.
-func (l *Loader) mergeStagedGroup(partition int64, runs []stagedRun, srcs []*part.Part) ([]*PartFile, error) {
+func (l *Loader) mergeStagedGroup(partition int64, runs []stagedRun, srcs []*part.Part) (out []*PartFile, err error) {
+	defer recoverWrite(&err)
 	if len(runs) == 1 {
 		// Transfer the unpaired input to the surviving files before the
 		// caller unlinks the consumed inputs.
@@ -500,7 +496,7 @@ func (l *Loader) mergeStagedGroup(partition int64, runs []stagedRun, srcs []*par
 		right, err := l.mergeStagedGroup(partition, runs[mid:], srcs[cut:])
 		return append(left, right...), err
 	}
-	err := rm.run(l.mergeCtx, l.cores)
+	err = rm.run(l.mergeCtx, l.cores)
 	if err == nil {
 		err = l.mergeCtx.Err()
 	}
@@ -620,7 +616,12 @@ func (s *Store) Load(ctx context.Context, since int64, cores int, fill func(*Loa
 		l.mu.Unlock()
 	})
 	defer stopCtx()
-	err := fill(l)
+	// A producer can fail after starting writes. Join and discard those
+	// writes on the same path as an ordinary input error.
+	err := func() (err error) {
+		defer recoverWrite(&err)
+		return fill(l)
+	}()
 	if err != nil {
 		l.mu.Lock()
 		if l.err == nil {

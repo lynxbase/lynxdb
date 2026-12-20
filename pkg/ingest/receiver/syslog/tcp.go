@@ -7,6 +7,7 @@ import (
 	"net"
 	"time"
 
+	"github.com/lynxbase/lynxdb/internal/panicerr"
 	"github.com/lynxbase/lynxdb/pkg/event"
 )
 
@@ -32,13 +33,20 @@ func (r *Receiver) serveTCP(ln net.Listener) error {
 }
 
 func (r *Receiver) handleTCPConn(conn net.Conn) {
+	// A panic while reading a frame leaves the next frame boundary unknown.
+	defer func() {
+		if v := recover(); v != nil {
+			panicerr.Report(r.logger, "syslog TCP connection panicked", panicerr.New(v))
+			r.metrics.IncDropped("tcp", "panic")
+		}
+	}()
 	active := r.activeConn.Add(1)
-	r.metrics.SetActiveConnections(active)
 	defer func() {
 		_ = conn.Close()
 		active := r.activeConn.Add(-1)
 		r.metrics.SetActiveConnections(active)
 	}()
+	r.metrics.SetActiveConnections(active)
 
 	cfg := r.currentConfig()
 	reader := bufio.NewReaderSize(conn, cfg.MaxMessageBytes+64)
@@ -58,7 +66,7 @@ func (r *Receiver) handleTCPConn(conn net.Conn) {
 		if len(batch) == 0 {
 			return true
 		}
-		err := r.processBatch(batch)
+		err := r.processBatch("tcp", batch)
 		if err != nil {
 			r.metrics.IncDropped("tcp", dropReason(err))
 			r.logger.Warn("syslog TCP ingest failed", "remote", conn.RemoteAddr(), "error", err, "batch_size", len(batch))
@@ -89,7 +97,7 @@ func (r *Receiver) handleTCPConn(conn net.Conn) {
 		msg, err := fr.Next()
 		if err != nil {
 			if errors.Is(err, errFrameTooLarge) {
-				r.metrics.oversized("tcp", cfg.Index)
+				r.metrics.refused("tcp", cfg.Index, "toolarge")
 				continue
 			}
 			if isTimeout(err) && len(batch) > 0 {
@@ -105,14 +113,9 @@ func (r *Receiver) handleTCPConn(conn net.Conn) {
 			return
 		}
 
-		source := ""
-		if cfg.UsePeerAsSource && conn.RemoteAddr() != nil {
-			source = "tcp://" + conn.RemoteAddr().String()
-		}
-		e, dialect := newParser(cfg).parse(msg, source, time.Now())
-		r.metrics.IncReceived("tcp", dialect)
-		if e.ParseError {
-			r.metrics.IncParseError(dialect)
+		e := r.parseMessage(cfg, "tcp", msg, conn.RemoteAddr())
+		if e == nil {
+			continue
 		}
 		if len(batch) == 0 {
 			resetTimer(timer, cfg.BatchTimeout.Duration())

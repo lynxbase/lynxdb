@@ -50,8 +50,9 @@ type Job struct {
 	result                 *columnar.Result
 	resultBytes            int64
 	// rows is the number of rows of a result that the job gave up.
-	rows int
-	err  error
+	rows    int
+	err     error
+	execErr error // fixed before done closes, independent of delivery
 }
 
 // JobStatus is what is known of a job at one moment.
@@ -74,8 +75,41 @@ func (j *Job) Timeout() time.Duration { return j.limit.duration }
 // Done is closed when the job has finished.
 func (j *Job) Done() <-chan struct{} { return j.done }
 
+// Wait returns the execution time and error once all workers have stopped.
+// A later failure delivering a result does not change the execution metrics.
+func (j *Job) Wait() (time.Duration, error) {
+	<-j.done
+	return j.finished.Sub(j.Started), j.execErr
+}
+
+// FailDelivery stops a job whose handle could not be sent or discards its
+// unreadable result. Only the first failure counts against the query.
+func (j *Job) FailDelivery(err *QueryInternalError) bool {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.err != nil {
+		return false
+	}
+	j.err = err
+	if j.state == JobDone {
+		j.releaseResultLocked()
+		j.state = JobFailed
+	} else {
+		j.state = JobCanceling
+		j.cancel()
+	}
+	return true
+}
+
 // Status returns what is known of the job now.
 func (j *Job) Status() JobStatus {
+	st, _ := j.StatusAndResult()
+	return st
+}
+
+// StatusAndResult reads the status and result together, so a failed
+// delivery to another caller cannot leave a poll with a stale status.
+func (j *Job) StatusAndResult() (JobStatus, *columnar.Result) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	st := JobStatus{ID: j.ID, Query: j.Query, State: j.state, Started: j.Started, Err: j.err}
@@ -93,7 +127,7 @@ func (j *Job) Status() JobStatus {
 		st.Rows, st.RowsPartial = total, !exact
 	}
 
-	return st
+	return st, j.result
 }
 
 // Result returns the rows of a finished job, or its error.
@@ -155,11 +189,14 @@ func (j *Job) finish(ctx context.Context, release func(), res *columnar.Result, 
 	defer j.mu.Unlock()
 	// Serialize the last cancellation check with Cancel and terminal publication.
 	j.finished = time.Now()
-	err = j.limit.queryError(ctx, j.budget, err, j.finished.Sub(j.Started), j.ID)
+	if j.err == nil {
+		j.execErr = j.limit.queryError(ctx, j.budget, err, j.finished.Sub(j.Started), j.ID)
+		j.err = j.execErr
+	}
+	err = j.err
 	if err != nil {
 		j.budget.Release(resBytes)
 	}
-	j.err = err
 	if err == nil && res != nil {
 		if j.answered {
 			total, exact := res.Total()
@@ -199,7 +236,12 @@ func (db *DB) Submit(c *query.Compiled, src string, opts QueryOptions) (*Job, er
 	}
 	go func() {
 		defer cancel()
-		res, resBytes, err := db.query(ctx, c, opts, budget)
+		defer func() {
+			if v := recover(); v != nil {
+				j.finish(ctx, release, nil, 0, db.QueryPanic(j.ID, v))
+			}
+		}()
+		res, resBytes, err := db.query(ctx, c, opts, budget, j.ID)
 		j.finish(ctx, release, res, resBytes, err)
 	}()
 

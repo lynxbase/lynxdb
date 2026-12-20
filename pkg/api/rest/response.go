@@ -31,6 +31,7 @@ const (
 	ErrCodeLastRootKey         ErrorCode = "LAST_ROOT_KEY"
 	ErrCodeInternalError       ErrorCode = "INTERNAL_ERROR"
 	ErrCodeQueryTooLarge       ErrorCode = "QUERY_TOO_LARGE"
+	ErrCodeQueryInternalError  ErrorCode = "QUERY_INTERNAL_ERROR"
 	ErrCodeQueryTimeout        ErrorCode = "QUERY_TIMEOUT"
 	ErrCodeQueryMemoryLimit    ErrorCode = "QUERY_MEMORY_LIMIT"
 	ErrCodeUnsupportedCommand  ErrorCode = "UNSUPPORTED_COMMAND"

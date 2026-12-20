@@ -48,6 +48,7 @@ func jobError(err error, restricted bool) map[string]interface{} {
 // A job whose request took the whole answer keeps no result; it is
 // reported done without one.
 func (s *Server) handleGetJob(w http.ResponseWriter, r *http.Request) {
+	defer s.recoverQuery(w)
 	if !s.requireScope(w, r, auth.ScopeQuery) {
 		return
 	}
@@ -62,7 +63,8 @@ func (s *Server) handleGetJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	st := job.Status()
+	w.Header().Set("X-Query-ID", job.ID)
+	st, res := job.StatusAndResult()
 	data := map[string]interface{}{
 		"type":       "job",
 		"job_id":     st.ID,
@@ -81,7 +83,7 @@ func (s *Server) handleGetJob(w http.ResponseWriter, r *http.Request) {
 	default:
 		data["completed_at"] = st.Started.Add(st.Elapsed).UTC()
 		meta := []MetaOpt{WithTook(st.Elapsed), WithQueryID(st.ID), WithRowCount(st.Rows, st.RowsPartial)}
-		if res, _ := job.Result(); res != nil {
+		if res != nil {
 			data["results"] = json.RawMessage(appendResultData(nil, res, DetectResultType(job.Plan), s.jobResultLimit(), 0))
 			meta = append(meta, WithWarnings(res.Warnings))
 		}

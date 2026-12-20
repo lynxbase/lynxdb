@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/lynxbase/lynxdb/pkg/colstore"
+	"github.com/lynxbase/lynxdb/pkg/mem"
 	"github.com/lynxbase/lynxdb/pkg/query"
 )
 
@@ -123,5 +125,39 @@ func TestSubqueryInWithNumericTraceIds(t *testing.T) {
 				t.Fatalf("got %v, want %d", rows, tc.want)
 			}
 		})
+	}
+}
+
+type panicTables struct {
+	testTables
+}
+
+func (p panicTables) Snapshot(name string) (*colstore.Snapshot, bool) {
+	if name == "broken" {
+		panic("subquery")
+	}
+	return p.testTables.Snapshot(name)
+}
+
+func TestSubqueryPanicReleasesMemory(t *testing.T) {
+	t.Parallel()
+	c, err := query.Compile(`source=logs | where host IN [source=hosts | fields host] AND host IN [source=broken | fields host]`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, noSet := range []bool{false, true} {
+		budget := mem.NewBudget(0, nil)
+		ctx := mem.WithBudget(t.Context(), budget)
+		func() {
+			defer func() {
+				if v := recover(); v != "subquery" {
+					t.Fatalf("expected subquery panic, got %v", v)
+				}
+			}()
+			_, _ = Run(ctx, c.Plan, panicTables{testData(t)}, Options{Now: testNow, noValueSet: noSet})
+		}()
+		if budget.Used() != 0 || budget.Peak() == 0 {
+			t.Fatalf("noValueSet %t: memory after panic %d bytes, peak %d", noSet, budget.Used(), budget.Peak())
+		}
 	}
 }

@@ -2,6 +2,7 @@ package physical
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -225,11 +226,7 @@ func (z *zipIterator) Init(ctx context.Context) error {
 func (z *zipIterator) Close() error {
 	z.rightRows = nil
 	z.acct.ReleaseAll()
-	err := z.left.Close()
-	if e := z.right.Close(); err == nil {
-		err = e
-	}
-	return err
+	return errors.Join(z.left.Close(), z.right.Close())
 }
 
 func (z *zipIterator) Next(ctx context.Context) (*pipeline.Batch, error) {
@@ -419,11 +416,7 @@ func (j *joinIterator) Close() error {
 	j.matched = nil
 	j.table = nil
 	j.acct.ReleaseAll()
-	err := j.left.Close()
-	if e := j.right.Close(); err == nil {
-		err = e
-	}
-	return err
+	return errors.Join(j.left.Close(), j.right.Close())
 }
 
 func (j *joinIterator) build(ctx context.Context) error {

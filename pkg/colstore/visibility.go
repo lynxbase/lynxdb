@@ -115,8 +115,9 @@ func (s *Store) copyBlocks(dst []readBlock, b *shred.Batch, from int) []readBloc
 		block := shred.Get(shred.Options{})
 		b.CopyRows(block, from, end)
 		open := sync.OnceValues(func() (*Handle, error) {
-			defer shred.Put(block)
-			return memoryBlock(block, s.opts.SortKey, s.opts.Part.NoWords)
+			h, err := memoryBlock(block, s.opts.SortKey, s.opts.Part.NoWords)
+			shred.Put(block)
+			return h, err
 		})
 		dst = append(dst, readBlock{first: from, open: open})
 		from = end
@@ -139,13 +140,13 @@ func memoryBlock(b *shred.Batch, key, noWords []string) (*Handle, error) {
 	} else {
 		pw.Reset(&buf, opts)
 	}
-	defer runWriters.Put(pw)
 	if err := pw.WriteBatch(b); err != nil {
 		return nil, err
 	}
 	if err := pw.Close(); err != nil {
 		return nil, err
 	}
+	runWriters.Put(pw)
 	p, err := part.Open(buf.Bytes())
 	if err != nil {
 		return nil, err
@@ -202,19 +203,40 @@ func (s *Store) ReadSnapshot(ctx context.Context) (*Snapshot, error) {
 		return disk, nil
 	}
 	defer disk.Release()
+	// OnceValues replays a panic to every caller. Rebuild buffered views
+	// on the next read if encoding one of their blocks panics.
+	opening := false
+	defer func() {
+		if opening {
+			s.discardViews()
+		}
+	}()
 	parts := make([]*Handle, 0, len(disk.Parts())+len(blocks))
 	parts = append(parts, disk.Parts()...)
 	for _, block := range blocks {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
+		opening = true
 		h, err := block.open()
+		opening = false
 		if err != nil {
 			return nil, err
 		}
 		parts = append(parts, h)
 	}
 	return keep(parts), nil
+}
+
+func (s *Store) discardViews() {
+	s.takeMu.Lock()
+	defer s.takeMu.Unlock()
+	for _, rec := range s.reading {
+		rec.view = nil
+	}
+	for i := range s.shards {
+		s.shards[i].view = batchView{}
+	}
 }
 
 func (s *Store) pinBuffers(ctx context.Context) (*Snapshot, []readBlock, error) {
@@ -227,15 +249,31 @@ func (s *Store) pinBuffers(ctx context.Context) (*Snapshot, []readBlock, error) 
 			case <-ctx.Done():
 				return nil, nil, ctx.Err()
 			case <-rec.sorted:
+				if failure := s.sortErr.Load(); failure != nil {
+					return nil, nil, *failure
+				}
 			}
+			var view []readBlock
 			for _, b := range rec.batches {
-				rec.view = s.copyBlocks(rec.view, b, 0)
+				view = s.copyBlocks(view, b, 0)
 			}
+			rec.view = view
 		}
 		blocks = append(blocks, rec.view...)
 	}
 	disk := s.pinShards()
-	for i := range s.shards {
+	i := 0
+	defer func() {
+		if i < len(s.shards) {
+			// A panic interrupted the in-place extension of this view.
+			s.shards[i].view = batchView{}
+			for ; i < len(s.shards); i++ {
+				s.shards[i].mu.Unlock()
+			}
+			disk.Release()
+		}
+	}()
+	for ; i < len(s.shards); i++ {
 		sh := &s.shards[i]
 		if sh.batch != nil {
 			sh.view.extend(s, sh.batch)

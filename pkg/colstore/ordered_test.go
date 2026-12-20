@@ -3,6 +3,7 @@ package colstore
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"math/rand"
@@ -10,6 +11,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/lynxbase/lynxdb/internal/panicerr"
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
@@ -230,5 +232,20 @@ func TestCancelRangeScan(t *testing.T) {
 	err := scan.Run(ctx, 1, func(_ int, _ *KeyRange, _ *part.Block) error { cancel(); return nil })
 	if err != context.Canceled || scan.next != 1 {
 		t.Fatalf("took %d ranges: %v", scan.next, err)
+	}
+}
+
+func TestRangeWorkerPanic(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	scan := &RangeScan{Ranges: make([]KeyRange, 2)}
+	err := scan.Run(ctx, 2, func(int, *KeyRange, *part.Block) error {
+		cancel()
+		panic("range")
+	})
+	var p *panicerr.Error
+	if !errors.As(err, &p) || p.Value != "range" || !bytes.Contains(p.Stack, []byte("TestRangeWorkerPanic.func")) {
+		t.Fatalf("missing panic and stack after cancellation: %v", err)
 	}
 }

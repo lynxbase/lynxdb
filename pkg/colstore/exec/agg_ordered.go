@@ -1484,6 +1484,7 @@ func (ow *orderedWorker) merge(kr *colstore.KeyRange, edges *orderedEdges, b *pa
 // runOrdered executes an aggregation in key order; it fails with errUnordered
 // when the rows turn out not to allow it.
 func (x *execution) runOrdered(ctx context.Context, snap *colstore.Snapshot) (*Result, error) {
+	defer x.release()
 	q := x.q
 	o := q.ordered
 	workers := len(x.workers)

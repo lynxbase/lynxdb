@@ -2,8 +2,11 @@ package mem
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync/atomic"
+
+	"github.com/lynxbase/lynxdb/internal/panicerr"
 )
 
 const (
@@ -109,12 +112,15 @@ func (b *Budget) Err() error {
 	return nil
 }
 
-// Check returns b.Err() if b has been exceeded, and otherwise returns err.
+// Check returns b.Err() if b has been exceeded, preserving worker panics.
 // Callers use it so a cancellation triggered by the memory limit surfaces as
 // a LimitError rather than context.Canceled.
 func (b *Budget) Check(err error) error {
 	if b != nil {
 		if le := b.exceed.Load(); le != nil {
+			if _, panicked := errors.AsType[*panicerr.Error](err); panicked {
+				return err
+			}
 			return le
 		}
 	}

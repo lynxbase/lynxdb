@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/lynxbase/lynxdb/internal/panicerr"
 	"github.com/lynxbase/lynxdb/pkg/event"
 	"github.com/lynxbase/lynxdb/pkg/ingest/receiver/otlpcommon"
 	logscollector "go.opentelemetry.io/proto/otlp/collector/logs/v1"
@@ -72,15 +73,25 @@ func New(cfg Config, submit SubmitFunc, logger *slog.Logger, metrics Metrics) (*
 		metrics: metrics,
 		ready:   make(chan struct{}),
 	}
-	opts := []grpc.ServerOption{grpc.MaxRecvMsgSize(cfg.MaxRecvBytes)}
+	interceptors := []grpc.UnaryServerInterceptor{r.recoverUnary}
 	if cfg.UnaryInterceptor != nil {
-		opts = append(opts, grpc.UnaryInterceptor(cfg.UnaryInterceptor))
+		interceptors = append(interceptors, cfg.UnaryInterceptor)
 	}
-	r.server = grpc.NewServer(opts...)
+	r.server = grpc.NewServer(grpc.MaxRecvMsgSize(cfg.MaxRecvBytes), grpc.ChainUnaryInterceptor(interceptors...))
 	// Only the logs service is registered: an export of traces or metrics
 	// fails with Unimplemented.
 	logscollector.RegisterLogsServiceServer(r.server, &logsService{receiver: r})
 	return r, nil
+}
+
+func (r *Receiver) recoverUnary(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (resp any, err error) {
+	defer func() {
+		if v := recover(); v != nil {
+			panicerr.Report(r.logger, "OTLP gRPC request panicked", panicerr.New(v), "method", info.FullMethod)
+			err = status.Error(codes.Internal, "internal server error")
+		}
+	}()
+	return handler(ctx, req)
 }
 
 func (r *Receiver) Start(ctx context.Context) error {
@@ -151,6 +162,8 @@ type logsService struct {
 }
 
 func (s *logsService) Export(ctx context.Context, req *logscollector.ExportLogsServiceRequest) (*logscollector.ExportLogsServiceResponse, error) {
+	result := "error"
+	defer func() { s.receiver.recordRequest("logs", "protobuf", result, 0) }()
 	if observe := s.receiver.cfg.ObserveExport; observe != nil {
 		start := time.Now()
 		defer func() { observe(time.Since(start)) }()
@@ -167,14 +180,13 @@ func (s *logsService) Export(ctx context.Context, req *logscollector.ExportLogsS
 	}
 	if len(events) > 0 {
 		if err := s.receiver.submit(ctx, events); err != nil {
-			s.receiver.recordRequest("logs", "protobuf", "error", 0)
 			if _, ok := status.FromError(err); ok {
 				return nil, err
 			}
 			return nil, status.Error(codes.Internal, err.Error())
 		}
 	}
-	s.receiver.recordRequest("logs", "protobuf", "success", 0)
+	result = "success"
 	return &logscollector.ExportLogsServiceResponse{}, nil
 }
 

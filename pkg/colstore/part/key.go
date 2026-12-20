@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/lynxbase/lynxdb/internal/panicerr"
 	"github.com/lynxbase/lynxdb/internal/querysort"
 	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
 	"github.com/lynxbase/lynxdb/pkg/vec"
@@ -124,7 +125,11 @@ type KeySamples struct {
 	// for.
 	before []int
 	total  int
+	err    error
 }
+
+// Err reports a worker panic that interrupted sampling.
+func (k *KeySamples) Err() error { return k.err }
 
 // SampleKeys reads the keys of rows at one stride over the rows of every
 // ordered part of srcs, enough to cut them into n ranges, so that each run is
@@ -161,7 +166,12 @@ func SampleMergeKeys(srcs []*Part, n int, budget MergeBudget) *KeySamples {
 		}
 		defer budget.Release(workspace)
 	}
-	samples, ok := sampleRows(parts, max(1, (k.total+want-1)/want), budget)
+	samples, ok, err := sampleRows(parts, max(1, (k.total+want-1)/want), budget)
+	if err != nil {
+		k.err = err
+		panicerr.ReportAll(nil, "merge key sampling panicked", err)
+		return k
+	}
 	if !ok {
 		// Very small blocks can have more boundary keys than the
 		// workspace reserved for row samples. Keep one range in that case.
@@ -264,7 +274,7 @@ type sampledBlock struct {
 // sampleRows returns the keys of the rows at the middle of every stride rows
 // of each part, each standing for the rows of its stride, reading the blocks
 // on all cores; it reports false when a block cannot be read.
-func sampleRows(parts []*Part, stride int, budget MergeBudget) ([]keySample, bool) {
+func sampleRows(parts []*Part, stride int, budget MergeBudget) ([]keySample, bool, error) {
 	var work []sampledBlock
 	for _, p := range parts {
 		start := 0
@@ -280,6 +290,7 @@ func sampleRows(parts []*Part, stride int, budget MergeBudget) ([]keySample, boo
 	out := make([][]keySample, len(work))
 	var next atomic.Int64
 	var failed atomic.Bool
+	var panics panicerr.Group
 	var wg sync.WaitGroup
 	workers := min(runtime.GOMAXPROCS(0), len(work))
 	var holds []mergeReservation
@@ -295,6 +306,7 @@ func sampleRows(parts []*Part, stride int, budget MergeBudget) ([]keySample, boo
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			defer panics.Recover(func(error) { failed.Store(true) })
 			var blk Block
 			var keys BlockKeys
 			var ends []int
@@ -350,10 +362,10 @@ func sampleRows(parts []*Part, stride int, budget MergeBudget) ([]keySample, boo
 	}
 	wg.Wait()
 	if failed.Load() {
-		return nil, false
+		return nil, false, panics.Err()
 	}
 
-	return slices.Concat(out...), true
+	return slices.Concat(out...), true, nil
 }
 
 // loadSample covers the retained columns and a full decode of the next

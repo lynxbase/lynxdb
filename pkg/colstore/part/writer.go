@@ -1889,6 +1889,7 @@ func (w *Writer) Close() error {
 	if w.writerBuffers == nil {
 		return w.err
 	}
+	defer w.dropPlans()
 	footer := binary.AppendUvarint(nil, uint64(len(w.paths)))
 	for _, p := range w.paths {
 		footer = binary.AppendUvarint(footer, uint64(len(p)))
@@ -1943,7 +1944,6 @@ func (w *Writer) Close() error {
 	binary.LittleEndian.PutUint32(trailer[20:], w.version())
 	binary.LittleEndian.PutUint32(trailer[24:], fileMagic)
 	w.write(trailer[:])
-	w.dropPlans()
 	writerPool.Put(w.writerBuffers)
 	w.writerBuffers, w.verifiedGroup, w.w = nil, nil, nil
 	err := w.err

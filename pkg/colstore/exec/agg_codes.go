@@ -392,12 +392,14 @@ func (c *codedWorker) groupsFor(d *part.Dictionary, key int) *codedGroups {
 	cp := c.enter()
 	if c.groups == nil {
 		a := c.a
-		cp.mu.Lock()
-		if cp.groups == nil {
-			cp.groups = newCodedGroups(d, a.plan, key, a.w.x)
-		}
-		c.groups = cp.groups
-		cp.mu.Unlock()
+		func() {
+			cp.mu.Lock()
+			defer cp.mu.Unlock()
+			if cp.groups == nil {
+				cp.groups = newCodedGroups(d, a.plan, key, a.w.x)
+			}
+			c.groups = cp.groups
+		}()
 		switch cg := c.groups; {
 		case cg.room == 0:
 			if c.log == nil {
@@ -625,7 +627,7 @@ func (cg *codedGroups) handOn(x *execution, r int) {
 
 // tally notes a row for each of codes, to be counted in the ranges of the
 // part once the worker holds its share of them.
-func (c *codedWorker) tally(cg *codedGroups, codes []uint32) {
+func (c *codedWorker) tally(cg *codedGroups, codes []uint32) error {
 	shift, tallies := cg.shift, c.tallies
 	since := 0
 	for i, code := range codes {
@@ -634,6 +636,10 @@ func (c *codedWorker) tally(cg *codedGroups, codes []uint32) {
 		if len(held) == cap(held) {
 			// The codes spread over the ranges, which fill together.
 			c.counts(cg)
+			// Cancellation can stop each before it drains this range.
+			if err := c.a.w.x.check(); err != nil {
+				return err
+			}
 			held, since = tallies[r], i
 		}
 		held = held[:len(held)+1]
@@ -641,6 +647,7 @@ func (c *codedWorker) tally(cg *codedGroups, codes []uint32) {
 		tallies[r] = held
 	}
 	c.tallied += len(codes) - since
+	return nil
 }
 
 // counts adds the rows that the worker has noted to the groups of their
@@ -725,9 +732,7 @@ func (a *aggWorker) codedBlock(n int, idx []uint32, domain int) (bool, error) {
 	codes = codes[:n]
 	if cg.single && a.plan.rowsOnly {
 		c.byCode()
-		c.tally(cg, codes)
-
-		return true, nil
+		return true, c.tally(cg, codes)
 	}
 	s.gid = sized(s.gid, n)
 	gid := s.gid
@@ -869,7 +874,7 @@ func (a *aggWorker) codedValues(i int, ref *part.ColumnRef, d *part.Dictionary, 
 	// nothing: the strings count it again.
 	for _, dc := range arg.distinct {
 		if !c.mark(dc, t, codes, gid, rows, count) {
-			return false, nil
+			return false, a.w.x.check()
 		}
 	}
 	a.count(arg, t, gid, count)
@@ -885,16 +890,17 @@ func (c *codedWorker) bitsFor(d int, dict *part.Dictionary) *codedBits {
 		return cb
 	}
 	cp := c.part
-	cp.mu.Lock()
-	if cp.bits == nil {
-		cp.bits = make([]*codedBits, len(c.bits))
-	}
-	cb := cp.bits[d]
-	if cb == nil {
-		cb = newCodedBits(dict, d, c.a.w.x)
-		cp.bits[d] = cb
-	}
-	cp.mu.Unlock()
+	cb := func() *codedBits {
+		cp.mu.Lock()
+		defer cp.mu.Unlock()
+		if cp.bits == nil {
+			cp.bits = make([]*codedBits, len(c.bits))
+		}
+		if cp.bits[d] == nil {
+			cp.bits[d] = newCodedBits(dict, d, c.a.w.x)
+		}
+		return cp.bits[d]
+	}()
 	c.bits[d] = cb
 	if c.marks[d] == nil {
 		c.marks[d] = make([][]uint64, 1<<maxRangeBits)
@@ -977,6 +983,9 @@ func (c *codedWorker) mark(d int, t *target, codes, gid, rows []uint32, count in
 		if len(held) == cap(held) {
 			// The codes spread over the ranges, which fill together.
 			c.set(d)
+			if c.a.w.x.check() != nil {
+				return false
+			}
 			held, since = marks[code>>shift], j
 		}
 		held = held[:len(held)+1]

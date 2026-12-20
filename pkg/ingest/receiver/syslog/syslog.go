@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/lynxbase/lynxdb/internal/panicerr"
 	"github.com/lynxbase/lynxdb/pkg/config"
 	"github.com/lynxbase/lynxdb/pkg/event"
 	"github.com/lynxbase/lynxdb/pkg/ingest/pipeline"
@@ -198,10 +199,39 @@ func (r *Receiver) currentConfig() *runtimeConfig {
 	return r.cfg.Load().(*runtimeConfig)
 }
 
-func (r *Receiver) processBatch(batch []*event.Event) error {
+// A malformed message must not discard the events already waiting in the batch.
+func (r *Receiver) parseMessage(cfg *runtimeConfig, transport string, raw []byte, peer net.Addr) *event.Event {
+	defer func() {
+		if v := recover(); v != nil {
+			panicerr.Report(r.logger, "syslog parser panicked", panicerr.New(v), "transport", transport)
+			r.metrics.refused(transport, cfg.Index, "panic")
+		}
+	}()
+	source := ""
+	if cfg.UsePeerAsSource && peer != nil {
+		source = transport + "://" + peer.String()
+	}
+	e, dialect := newParser(cfg).parse(raw, source, time.Now())
+	r.metrics.IncReceived(transport, dialect)
+	if e.ParseError {
+		r.metrics.IncParseError(dialect)
+	}
+	return e
+}
+
+func (r *Receiver) processBatch(transport string, batch []*event.Event) error {
 	if len(batch) == 0 {
 		return nil
 	}
+	// A sink may have written part of the batch before panicking. Do not retry it.
+	defer func() {
+		if v := recover(); v != nil {
+			panicerr.Report(r.logger, "syslog batch panicked", panicerr.New(v), "transport", transport, "batch_size", len(batch))
+			if r.metrics != nil {
+				r.metrics.dropped.WithLabelValues(transport, "panic").Add(float64(len(batch)))
+			}
+		}
+	}()
 	if r.metrics != nil && r.metrics.ObserveBatch != nil {
 		start := time.Now()
 		defer func() { r.metrics.ObserveBatch(time.Since(start)) }()

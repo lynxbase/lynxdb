@@ -1,19 +1,23 @@
 package syslog
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"log/slog"
 	"net"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/lynxbase/lynxdb/internal/panicerr"
 	"github.com/lynxbase/lynxdb/pkg/config"
 	"github.com/lynxbase/lynxdb/pkg/event"
 	"github.com/lynxbase/lynxdb/pkg/ingest/pipeline"
 	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
 )
 
 type memSink struct {
@@ -139,6 +143,104 @@ func TestTCPBatchSkipsOversizedFrame(t *testing.T) {
 	r.handleTCPConn(server)
 	if batches != 1 || refused != 1 || sink.len() != 2 {
 		t.Fatalf("batches = %d, refused = %d, submitted = %d", batches, refused, sink.len())
+	}
+}
+
+func TestParserPanicDropsOnlyOneMessage(t *testing.T) {
+	for _, transport := range []string{"udp", "tcp"} {
+		t.Run(transport, func(t *testing.T) {
+			cfg := config.DefaultConfig().Syslog
+			cfg.BatchSize = 2
+			if transport == "udp" {
+				cfg.UDP = "127.0.0.1:0"
+			} else {
+				cfg.TCP = "127.0.0.1:0"
+			}
+			var logs bytes.Buffer
+			logger := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelError}))
+			sink := &memSink{}
+			m := NewMetrics(prometheus.NewRegistry())
+			var refused int
+			m.RecordRefused = func(_ string, count int) { refused += count }
+			r, err := New(cfg, sink, nil, nil, logger, m)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Only the RFC 3164 message calls time.Time.In, which panics on a nil location.
+			r.currentConfig().Location = nil
+			go func() { _ = r.Start(t.Context()) }()
+			r.WaitReady()
+			if err := r.ReadyError(); err != nil {
+				t.Fatal(err)
+			}
+			defer r.Stop()
+			addr := r.UDPAddr()
+			if transport == "tcp" {
+				addr = r.TCPAddr()
+			}
+			conn, err := net.Dial(transport, addr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			before := panicerr.Total()
+			for _, msg := range []string{"before", "<13>Feb  5 17:32:18 host app: bad", "after"} {
+				if transport == "tcp" {
+					msg += "\n"
+				}
+				if _, err := fmt.Fprint(conn, msg); err != nil {
+					t.Fatal(err)
+				}
+			}
+			waitForEvents(t, sink, 2)
+			if got := panicerr.Total() - before; got != 1 {
+				t.Fatalf("recovered %d panics, want 1", got)
+			}
+			sink.mu.Lock()
+			defer sink.mu.Unlock()
+			if refused != 1 || len(sink.events) != 2 || sink.events[0].Raw != "before" || sink.events[1].Raw != "after" {
+				t.Fatalf("refused = %d, events = %v", refused, sink.events)
+			}
+			if got := logs.String(); strings.Count(got, "level=ERROR") != 1 || !strings.Contains(got, "parser.go") {
+				t.Fatalf("expected one log with parser stack, got %q", got)
+			}
+		})
+	}
+}
+
+type panicSink struct{ memSink }
+
+func (s *panicSink) Write(events []*event.Event) error {
+	if events[0].Raw == "bad" {
+		panic("sink failed")
+	}
+	return s.memSink.Write(events)
+}
+
+func TestBatchPanicDoesNotReplayFailedBatch(t *testing.T) {
+	cfg := config.DefaultConfig().Syslog
+	cfg.BatchSize = 2
+	sink := &panicSink{}
+	m := NewMetrics(prometheus.NewRegistry())
+	r, err := New(cfg, sink, nil, nil, testLogger(), m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server, client := net.Pipe()
+	go func() {
+		defer client.Close()
+		fmt.Fprint(client, "bad\nsecond\ngood\n")
+	}()
+	r.handleTCPConn(server)
+	if sink.len() != 1 || sink.first().Raw != "good" {
+		t.Fatalf("submitted events = %v", sink.events)
+	}
+	var metric dto.Metric
+	if err := m.dropped.WithLabelValues("tcp", "panic").Write(&metric); err != nil {
+		t.Fatal(err)
+	}
+	if got := metric.GetCounter().GetValue(); got != 2 {
+		t.Fatalf("dropped %v messages, want 2", got)
 	}
 }
 

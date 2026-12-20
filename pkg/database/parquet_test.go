@@ -3,14 +3,19 @@ package database
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/lynxbase/lynxdb/internal/panicerr"
 	"github.com/lynxbase/lynxdb/pkg/engine/columnar"
+	"github.com/lynxbase/lynxdb/pkg/ingest/parquet"
 )
 
 func fixture(t *testing.T, name string) []byte {
@@ -103,6 +108,34 @@ func TestDamagedParquetStoresNothing(t *testing.T) {
 	}
 	if _, ok := db.Index("pq"); ok {
 		t.Fatal("failed loads created an index")
+	}
+}
+
+type panicReaderAt struct{}
+
+func (panicReaderAt) ReadAt([]byte, int64) (int, error) { panic("private file contents") }
+
+func TestParquetPanicReleasesIndex(t *testing.T) {
+	var logs bytes.Buffer
+	db := openTest(t, Config{Logger: slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelError}))})
+	data := fixture(t, "duckdb.parquet")
+	size := int64(len(data))
+	before := panicerr.Total()
+	_, err := db.LoadParquet(t.Context(), "pq", panicReaderAt{}, size, ParquetOptions{})
+	if !parquet.IsFileError(err) || strings.Contains(err.Error(), "private file contents") {
+		t.Fatalf("unexpected file error: %v", err)
+	}
+	var log struct{ Panic, Index, Stack string }
+	if panicerr.Total() != before+1 || json.Unmarshal(logs.Bytes(), &log) != nil ||
+		log.Index != "pq" || log.Panic != "private file contents" || !strings.Contains(log.Stack, "panicReaderAt.ReadAt") {
+		t.Fatalf("expected one panic with stack, got %s", logs.String())
+	}
+	if _, ok := db.Index("pq"); ok {
+		t.Fatal("failed load published the index")
+	}
+	done, err := db.LoadParquet(t.Context(), "pq", bytes.NewReader(data), size, ParquetOptions{})
+	if err != nil || done.Rows != 3 {
+		t.Fatalf("next load: %+v, %v", done, err)
 	}
 }
 

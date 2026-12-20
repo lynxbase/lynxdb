@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/lynxbase/lynxdb/internal/panicerr"
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
 	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
 )
@@ -151,6 +152,9 @@ type Store struct {
 	roomMu   sync.Mutex
 	roomWait *sync.Cond
 	flushErr error
+	// A panic in the in-place sort can leave different columns in
+	// different row orders. Never read or retry that batch as intact.
+	sortErr atomic.Pointer[error]
 	// spare holds the batches of written buffers for the buffers to take
 	// again, and cut those that the blocks of a part are gathered into.
 	spare, cut spareBatches
@@ -221,9 +225,28 @@ type Store struct {
 	// heldPartition selects the partitions a removal has reserved under
 	// dropping. The merger skips them until the removal ends.
 	heldPartition func(int64) bool
-	// blocked holds the inputs that cannot merge even alone in memory.
+	// blocked keeps a panic or an oversized merge from retrying in a loop.
 	// Retention or a partition replacement can remove them.
-	blocked map[int64]*MergeMemoryError
+	blocked map[int64]blockedMerge
+}
+
+type blockedMerge struct {
+	run uint64
+	err error
+}
+
+// recoverWrite turns a panic into a write failure before the caller decides
+// whether to publish a run, retry a flush or release a merge's inputs.
+func recoverWrite(err *error) {
+	if v := recover(); v != nil {
+		*err = reportWritePanic(v)
+	}
+}
+
+func reportWritePanic(v any) *panicerr.Error {
+	p := panicerr.New(v)
+	panicerr.Report(nil, "storage write panicked", p)
+	return p
 }
 
 // OpenStore opens the table stored in path and starts its merger.
@@ -481,8 +504,15 @@ func (o *StoreOptions) FirstRow(lines []byte, at int64, in Intake) ([]byte, Appe
 // the time at, in unix nanoseconds, which becomes the time of every row that
 // carries none. ReadSnapshot sees the rows on return. Sync, the flush interval
 // or a full buffer makes them durable. Concurrent calls are safe.
-func (s *Store) AppendRows(lines []byte, at int64, in Intake) (Appended, error) {
-	var done Appended
+func (s *Store) AppendRows(lines []byte, at int64, in Intake) (done Appended, err error) {
+	// A single request can span several pieces. Only the interrupted
+	// piece and the lines that follow it still need to be sent.
+	defer func() {
+		if v := recover(); v != nil {
+			err = panicerr.New(v)
+			done.Unprocessed = UnprocessedLines(lines)
+		}
+	}()
 	// Close waits for the calls under way, so that it writes all the rows
 	// of a call or refuses the call whole.
 	s.appending.RLock()
@@ -490,6 +520,10 @@ func (s *Store) AppendRows(lines []byte, at int64, in Intake) (Appended, error) 
 	if s.closed.Load() {
 		done.Unprocessed = UnprocessedLines(lines)
 		return done, ErrClosed
+	}
+	if failure := s.sortErr.Load(); failure != nil {
+		done.Unprocessed = UnprocessedLines(lines)
+		return done, *failure
 	}
 	how := shred.Intake{Text: in.Text, Since: s.opts.partitionStart(in.Since)}
 	for len(lines) > 0 {
@@ -607,9 +641,21 @@ func (s *Store) appendPiece(lines []byte, at int64, in shred.Intake) Appended {
 		sh.batch = s.spare.take(s.shredOptions())
 		sh.batch.Reserve(sh.sizes)
 	}
-	before := sh.batch.Rows
+	before, size := sh.batch.Rows, sh.batch.Bytes
+	decoded := false
+	defer func() {
+		if !decoded {
+			// A panic can leave columns at different rows. Only the prefix
+			// acknowledged before this piece is safe to copy or reuse.
+			kept := shred.NewBatch(s.shredOptions())
+			sh.batch.CopyRows(kept, 0, before)
+			kept.Bytes = size
+			sh.batch = kept
+		}
+	}()
 	var expired int
 	sh.errs, expired = sh.batch.AddNDJSON(lines, at, in, sh.errs[:0])
+	decoded = true
 	if sh.buffered == 0 {
 		sh.since = time.Now()
 	}
@@ -756,36 +802,44 @@ func (s *Store) flush(age time.Duration) error { return s.writeBuffers(age, fals
 // written, and another flush may take them again meanwhile. Unless full is
 // set it returns once the flushes that took the buffers before it have
 // ended too, with the error of the first whose rows are not durable.
-func (s *Store) writeBuffers(age time.Duration, full bool) error {
+func (s *Store) writeBuffers(age time.Duration, full bool) (err error) {
+	defer recoverWrite(&err)
+	rec, err := s.flushBuffers(age, full)
+	if rec == nil {
+		return err
+	}
+	if err != nil && s.opts.OnDiskFull != nil && IsDiskFull(err) {
+		s.opts.OnDiskFull(err)
+	}
+	// A flush that failed is tried again when Append, Sync or the flush
+	// interval asks, not at once over and over.
+	if err == nil && s.flushDue() {
+		s.askFlush()
+	}
+	if full {
+		return err
+	}
+
+	return s.awaitFlushes(rec)
+}
+
+// Release the slot before waiting for earlier flushes.
+func (s *Store) flushBuffers(age time.Duration, full bool) (*flushRecord, error) {
 	s.slots <- struct{}{}
+	defer func() { <-s.slots }()
 	rec, taken, covers, size, again := s.takeBuffers(age, full)
 	if rec == nil {
-		<-s.slots
-
-		return nil
+		if failure := s.sortErr.Load(); failure != nil {
+			return nil, *failure
+		}
+		return nil, nil
 	}
 	var err error
+	started := time.Now()
 	if len(taken) > 0 {
-		started := time.Now()
-		s.flushWrites.Add(1)
-		var files []*PartFile
-		if files, err = s.writeRuns(taken, rec.sorted, nil, false); err == nil {
-			// The arrival is noted before the runs show in the table, so
-			// that a merge that sees them does not find their closed
-			// partitions quiet and merge them whole while rows arrive.
-			s.noteArrival(files)
-			err = s.publishFlush(rec, files)
-		}
-		s.flushWrites.Add(-1)
-		if err == nil && s.opts.WriteObserver != nil {
-			s.opts.WriteObserver.ObserveFlush(time.Since(started))
-		}
-		s.countRuns()
+		err = s.writeFlush(rec)
 	}
 	if err != nil {
-		if s.opts.OnDiskFull != nil && IsDiskFull(err) {
-			s.opts.OnDiskFull(err)
-		}
 		s.takeMu.Lock()
 		s.unwritten = append(s.unwritten, taken...)
 		s.unwrittenBytes += size
@@ -800,17 +854,31 @@ func (s *Store) writeBuffers(age time.Duration, full bool) error {
 		}
 	}
 	s.endFlush(rec, covers, err, size, again)
-	<-s.slots
-	// A flush that failed is tried again when Append, Sync or the flush
-	// interval asks, not at once over and over.
-	if err == nil && s.flushDue() {
-		s.askFlush()
+	if len(taken) > 0 {
+		// A callback failure must never requeue already committed rows.
+		if err == nil && s.opts.WriteObserver != nil {
+			s.opts.WriteObserver.ObserveFlush(time.Since(started))
+		}
+		s.countRuns()
 	}
-	if full {
+	return rec, err
+}
+
+func (s *Store) writeFlush(rec *flushRecord) (err error) {
+	s.flushWrites.Add(1)
+	defer s.flushWrites.Add(-1)
+	defer recoverWrite(&err)
+	files, err := s.writeRuns(rec.batches, rec.sorted, nil, false)
+	if err != nil {
 		return err
 	}
-
-	return s.awaitFlushes(rec)
+	// Record arrival before the table shows the runs, so a merge
+	// cannot mistake a partition still receiving rows for a quiet one.
+	defer func() { abortFiles(files) }()
+	s.noteArrival(files)
+	owned := files
+	files = nil
+	return s.publishFlush(rec, owned)
 }
 
 // takeBuffers takes the batches of the buffers and of unwritten for a
@@ -823,6 +891,9 @@ func (s *Store) writeBuffers(age time.Duration, full bool) error {
 func (s *Store) takeBuffers(age time.Duration, full bool) (rec *flushRecord, taken []*shred.Batch, covers []uint64, size int64, again bool) {
 	s.takeMu.Lock()
 	defer s.takeMu.Unlock()
+	if s.sortErr.Load() != nil {
+		return nil, nil, nil, 0, false
+	}
 	// A failed part may have taken the last free blocks. Leave retries to
 	// the volume monitor instead of encoding it again on every timer tick.
 	if (full || age > 0) && len(s.unwritten) > 0 && s.opts.OnDiskFull != nil {
@@ -1071,12 +1142,12 @@ func (s *Store) Settle() error {
 	return s.mergeError()
 }
 
-// mergeError reports an outstanding failure under s.mu. A memory error
+// mergeError reports an outstanding failure under s.mu. A failure
 // on one run must not stop other partitions from making progress.
 func (s *Store) mergeError() error {
 	if s.err == nil {
-		for _, err := range s.blocked {
-			return err
+		for _, failure := range s.blocked {
+			return failure.err
 		}
 	}
 	return s.err
@@ -1400,10 +1471,10 @@ const closedLook = closedQuiet / 2
 func (s *Store) noteArrival(files []*PartFile) {
 	now := timeNow().UnixNano()
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	for _, f := range files {
 		s.arrived[f.Meta.Partition] = now
 	}
-	s.mu.Unlock()
 }
 
 // wholeDue returns the closed partitions among parts that are due to be
@@ -1576,7 +1647,7 @@ func (s *Store) startMerges(compact bool) bool {
 	held := map[int64]bool{}
 	if len(s.blocked) > 0 {
 		for _, h := range snap.Parts() {
-			if failure := s.blocked[h.Partition]; failure != nil && failure.run == h.Run {
+			if failure, ok := s.blocked[h.Partition]; ok && failure.run == h.Run {
 				held[h.Partition] = true
 			}
 		}
@@ -1643,12 +1714,17 @@ func (s *Store) startMerges(compact bool) bool {
 				delete(s.busy, r.id)
 			}
 			s.running--
-			var memory *MergeMemoryError
-			if errors.As(err, &memory) {
+			memory, tooLarge := errors.AsType[*MergeMemoryError](err)
+			_, panicked := errors.AsType[*panicerr.Error](err)
+			if tooLarge || panicked {
 				if s.blocked == nil {
-					s.blocked = make(map[int64]*MergeMemoryError)
+					s.blocked = make(map[int64]blockedMerge)
 				}
-				s.blocked[runs[0].partition] = memory
+				run := runs[0].id
+				if tooLarge {
+					run = memory.run
+				}
+				s.blocked[runs[0].partition] = blockedMerge{run, err}
 			} else if err != nil && !errors.Is(err, errStopped) && s.err == nil {
 				s.err = err
 			}
@@ -1667,7 +1743,8 @@ func (s *Store) startMerges(compact bool) bool {
 
 // mergeRuns replaces runs by one run of the tier above the highest of them,
 // cut into parts by key range that are merged side by side.
-func (s *Store) mergeRuns(runs []sortedRun) error {
+func (s *Store) mergeRuns(runs []sortedRun) (err error) {
+	defer recoverWrite(&err)
 	started := time.Now()
 	var inputs []*Handle
 	var srcs []*part.Part
@@ -1715,9 +1792,12 @@ func (s *Store) mergeRuns(runs []sortedRun) error {
 		return err
 	}
 	rm.meta = PartMeta{Run: s.dir.NewRun(), Tier: tier + 1, Partition: runs[0].partition}
-	err := rm.run(s.mergeCtx, s.cores)
-	if err != nil || s.closed.Load() {
+	// Commit takes ownership of all output files, even on failure.
+	defer func() {
 		abortFiles(rm.files)
+	}()
+	err = rm.run(s.mergeCtx, s.cores)
+	if err != nil || s.closed.Load() {
 		if err == nil || errors.Is(err, context.Canceled) {
 			return errStopped
 		}
@@ -1726,13 +1806,15 @@ func (s *Store) mergeRuns(runs []sortedRun) error {
 	if beforeMergeCommit != nil {
 		beforeMergeCommit(rm.meta)
 	}
-	_, err = s.dir.Commit(rm.files, inputs)
+	files := rm.files
+	rm.files = nil
+	_, err = s.dir.Commit(files, inputs)
 	if err == nil && s.opts.WriteObserver != nil {
 		var read, written int64
 		for _, h := range inputs {
 			read += int64(h.Size())
 		}
-		for _, f := range rm.files {
+		for _, f := range files {
 			written += f.size
 		}
 		s.opts.WriteObserver.ObserveMerge(time.Since(started), read, written)
@@ -1796,6 +1878,9 @@ func (rm *rangeMerges) plan(ctx context.Context, n int) error {
 	var cuts [][]byte
 	if n > 1 && len(rm.opts.SortKey) > 0 {
 		rm.samples = part.SampleMergeKeys(rm.srcs, n, rm.s.opts.MergeBudget)
+		if err := rm.samples.Err(); err != nil {
+			return err
+		}
 		cuts = rm.samples.Cuts(n)
 	}
 	budget := rm.s.opts.MergeBudget
@@ -1826,24 +1911,34 @@ func (rm *rangeMerges) plan(ctx context.Context, n int) error {
 
 // run uses the load's core gate for staged merges and the store's for
 // background work. Neither holds a core while waiting for memory.
-func (rm *rangeMerges) run(ctx context.Context, cores chan struct{}) error {
+func (rm *rangeMerges) run(ctx context.Context, cores chan struct{}) (err error) {
 	budget := rm.s.opts.MergeBudget
 	var wg sync.WaitGroup
-	var stopped error
+	// All writers must stop before any output can be aborted, even if
+	// launching a later range panics.
+	defer func() {
+		wg.Wait()
+		err = errors.Join(append(rm.errs, err)...)
+		if err != nil {
+			abortFiles(rm.files)
+			rm.files = nil
+		}
+	}()
+	defer recoverWrite(&err)
 	for _, r := range rm.ranges {
 		if rm.stop != nil && rm.stop() {
 			break
 		}
-		if stopped = budget.acquire(ctx, r.bytes); stopped != nil {
+		if err = budget.acquire(ctx, r.bytes); err != nil {
 			break
 		}
 		select {
 		case cores <- struct{}{}:
 		case <-ctx.Done():
 			budget.Release(r.bytes)
-			stopped = ctx.Err()
+			err = ctx.Err()
 		}
-		if stopped != nil {
+		if err != nil {
 			break
 		}
 		wg.Add(1)
@@ -1853,18 +1948,17 @@ func (rm *rangeMerges) run(ctx context.Context, cores chan struct{}) error {
 			rm.work(r)
 		}()
 	}
+	started := err == nil && rm.samples != nil && (rm.stop == nil || !rm.stop())
 	rm.mu.Lock()
-	rm.started = stopped == nil && rm.samples != nil && (rm.stop == nil || !rm.stop())
+	rm.started = started
 	rm.mu.Unlock()
-	wg.Wait()
-	return errors.Join(append(rm.errs, stopped)...)
+	return err
 }
 
 // work merges r and then the ranges it takes from others.
 func (rm *rangeMerges) work(r *mergeRange) {
-	for r != nil {
-		err := rm.merge(r)
-		rm.s.opts.MergeBudget.Release(r.bytes)
+	var err error
+	defer func() {
 		if err != nil {
 			rm.filesMu.Lock()
 			rm.errs = append(rm.errs, err)
@@ -1872,7 +1966,11 @@ func (rm *rangeMerges) work(r *mergeRange) {
 			if rm.onError != nil {
 				rm.onError(err)
 			}
-
+		}
+	}()
+	defer recoverWrite(&err)
+	for r != nil {
+		if err = rm.merge(r); err != nil {
 			return
 		}
 		r = rm.steal()
@@ -1881,11 +1979,11 @@ func (rm *rangeMerges) work(r *mergeRange) {
 
 // merge writes the rows of r to a part of its own.
 func (rm *rangeMerges) merge(r *mergeRange) error {
+	defer rm.s.opts.MergeBudget.Release(r.bytes)
+	// A thief may be waiting even if we never reach MergeRangeLimit.
+	defer r.limit.End()
 	pf, err := rm.s.dir.Create()
 	if err != nil {
-		// A steal waits on the limit for an answer.
-		r.limit.End()
-
 		return err
 	}
 	pf.Meta = rm.meta

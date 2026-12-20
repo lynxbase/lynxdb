@@ -132,6 +132,7 @@ func (s *Server) handleQuery(w http.ResponseWriter, r *http.Request) {
 // the result, async returns the job handle at once, and hybrid waits up to
 // the wait duration before it returns the handle.
 func (s *Server) executeQuery(w http.ResponseWriter, r *http.Request, req QueryRequest) {
+	defer s.recoverQuery(w)
 	src := req.effectiveQuery()
 	if src == "" {
 		respondError(w, ErrCodeValidationError, http.StatusBadRequest, "query is required")
@@ -169,6 +170,7 @@ func (s *Server) executeQuery(w http.ResponseWriter, r *http.Request, req QueryR
 		return
 	}
 
+	w.Header().Set("X-Query-ID", job.ID)
 	var wait time.Duration
 	switch {
 	case req.Wait == nil:

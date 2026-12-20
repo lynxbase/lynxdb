@@ -363,13 +363,13 @@ func (rt *rowTopState) publishEntries(entries []topBoundEntry) {
 	}
 
 	rt.mu.Lock()
+	defer rt.mu.Unlock()
 	h := rt.heap
 	changed := false
 	for i := range entries {
 		h, changed = rt.insertLocked(h, entries[i].val, entries[i].place, changed)
 	}
 	rt.finishPublishLocked(h, changed)
-	rt.mu.Unlock()
 }
 
 // publishFromHeap merges the slots of a worker's local topK heap that were
@@ -400,6 +400,7 @@ func (rt *rowTopState) publishFromHeap(rows [][]Value, slotGen []uint64, gen uin
 	}
 
 	rt.mu.Lock()
+	defer rt.mu.Unlock()
 	h := rt.heap
 	changed := false
 	for i, g := range slotGen {
@@ -413,7 +414,6 @@ func (rt *rowTopState) publishFromHeap(rows [][]Value, slotGen []uint64, gen uin
 		h, changed = rt.insertLocked(h, rows[i][leadCol], pl, changed)
 	}
 	rt.finishPublishLocked(h, changed)
-	rt.mu.Unlock()
 }
 
 func (rt *rowTopState) insertLocked(h []topBoundEntry, v Value, pl int64, changed bool) ([]topBoundEntry, bool) {

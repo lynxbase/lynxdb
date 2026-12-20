@@ -30,6 +30,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/ingest/receiver/otlphttp"
 	"github.com/lynxbase/lynxdb/pkg/ingest/receiver/splunkhec"
 	syslogrecv "github.com/lynxbase/lynxdb/pkg/ingest/receiver/syslog"
+	"github.com/lynxbase/lynxdb/pkg/query"
 )
 
 // Server is the main LynxDB API server.
@@ -63,6 +64,7 @@ type Server struct {
 	splunkAckStore   *splunkhec.AckStore
 	levelVar         *slog.LevelVar
 	logger           *slog.Logger
+	beforeQuery      func(*query.Compiled) // tests can inject a fault into a private plan
 }
 
 // Config configures the API server.
@@ -219,7 +221,7 @@ func PrepareServer(cfg Config) (*Server, error) {
 			if s.keyStore != nil {
 				next = s.otlpHTTPAuth(next)
 			}
-			return httpMetrics.observe(nil, next)
+			return httpMetrics.observe(nil, RecoveryMiddleware(cfg.Logger, next))
 		}
 		otlpReceiver, err := otlphttp.New(
 			otlpCfg,

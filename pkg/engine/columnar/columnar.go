@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/lynxbase/lynxdb/internal/panicerr"
 	"github.com/lynxbase/lynxdb/pkg/colstore"
 	"github.com/lynxbase/lynxdb/pkg/colstore/exec"
 	"github.com/lynxbase/lynxdb/pkg/colstore/exec/irplan"
@@ -469,6 +470,11 @@ func (s *stream) Init(ctx context.Context) error {
 	go func() {
 		defer close(s.done)
 		defer close(s.batches)
+		defer func() {
+			if v := recover(); v != nil {
+				s.err = panicerr.New(v)
+			}
+		}()
 		s.err = exec.Each(ctx, s.snap, s.plan, exec.Options{ScanText: s.r.opts.scanText, Workers: s.r.opts.Workers, Budget: s.r.budget}, func(res *exec.Result) error {
 			batch, err := batchOf(ctx, res, s.schema)
 			if err != nil {
@@ -510,6 +516,7 @@ func (s *stream) Next(ctx context.Context) (*pipeline.Batch, error) {
 		}
 		<-s.done
 		if err := s.r.budget.Check(s.err); err != nil && !errors.Is(err, context.Canceled) {
+			s.err = nil
 			return nil, err
 		}
 
@@ -534,7 +541,13 @@ func (s *stream) Close() error {
 	for range s.batches {
 	}
 	<-s.done
-
+	// A limit may have stopped reading before Next saw the failure.
+	var p *panicerr.Error
+	if errors.As(s.err, &p) {
+		err := s.err
+		s.err = nil
+		return err
+	}
 	return nil
 }
 

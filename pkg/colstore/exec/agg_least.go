@@ -175,15 +175,18 @@ func (l *leastScan) offer(w *worker, slot, n int, idx []uint32) error {
 	if len(k.heap) == 0 {
 		return nil
 	}
-	l.mu.Lock()
-	for _, g := range k.heap {
-		l.kept.offer(g.key, g.at, limit)
-	}
-	full := len(l.kept.heap) == limit
-	if full {
+	full := func() bool {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		for _, g := range k.heap {
+			l.kept.offer(g.key, g.at, limit)
+		}
+		if len(l.kept.heap) != limit {
+			return false
+		}
 		worst = l.kept.heap[0].at ^ flip
-	}
-	l.mu.Unlock()
+		return true
+	}()
 	for full {
 		bound := l.bound.Load()
 		if (flip != 0 && worst <= bound) || (flip == 0 && worst >= bound) || l.bound.CompareAndSwap(bound, worst) {
