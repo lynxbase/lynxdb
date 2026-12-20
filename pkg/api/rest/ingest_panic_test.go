@@ -1,15 +1,18 @@
 package rest
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/lynxbase/lynxdb/internal/panicerr"
 	"github.com/lynxbase/lynxdb/pkg/config"
@@ -30,7 +33,7 @@ func TestIngestBodyPanic(t *testing.T) {
 
 	// The initial peek and the first append succeed. The next read is
 	// on the NDJSON reader goroutine, outside the HTTP middleware.
-	const prefix, suffix = `{"s":"`, "\"}\n"
+	const prefix, suffix = "{}\n" + `{"s":"`, "\"}\n"
 	first := prefix + strings.Repeat("x", bodyPiece-len(prefix)-len(suffix)) + suffix
 	for _, tc := range []struct {
 		name, path, encoding, content, before, valid string
@@ -67,7 +70,7 @@ func TestIngestBodyPanic(t *testing.T) {
 				log.Panic != "private event data" || !strings.Contains(log.Stack, "panicBody.Read") {
 				t.Fatalf("want one panic with stack, got %s", logs.String())
 			}
-			if tc.name == "ndjson" && (!strings.Contains(log.Stack, "fillPieces") || !strings.Contains(reply.Error.Message, "1 lines")) {
+			if tc.name == "ndjson" && (!strings.Contains(log.Stack, "fillPieces") || !strings.Contains(reply.Error.Message, "2 lines")) {
 				t.Fatalf("missing reader frame or partial count: %s %s", logs.String(), w.Body)
 			}
 			if w := post(strings.NewReader(tc.valid), ""); w.Code != tc.want {
@@ -75,19 +78,53 @@ func TestIngestBodyPanic(t *testing.T) {
 			}
 		})
 	}
-	if got := indexRows(t, s, "lines"); got != 2 {
+	if got := indexRows(t, s, "lines"); got != 3 {
 		t.Fatalf("got %d rows, want the first piece and the retry", got)
 	}
 }
 
+type waitingBody struct {
+	io.Reader
+	started chan struct{}
+}
+
+func (b waitingBody) Read(p []byte) (int, error) {
+	close(b.started)
+	return b.Reader.Read(p)
+}
+
 func TestReadLinesStopsOnAppendPanic(t *testing.T) {
-	calls := 0
-	err := readLines(strings.NewReader(strings.Repeat("{}\n", bodyPiece)), func([]byte) error {
-		calls++
-		panic("append failed")
-	})
-	p, ok := errors.AsType[*panicerr.Error](err)
-	if !ok || p.Value != "append failed" || calls != 1 {
-		t.Fatalf("append called %d times, error %v", calls, err)
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		wait := waitingBody{r.Body, make(chan struct{})}
+		body := io.MultiReader(strings.NewReader(strings.Repeat("\n", bodyPiece)), wait)
+		err := readLines(w, body, func([]byte) error {
+			<-wait.started
+			panic("append failed")
+		})
+		if p, ok := errors.AsType[*panicerr.Error](err); !ok || p.Value != "append failed" {
+			t.Errorf("append error: %v", err)
+		}
+		respondInternalError(w, "ingest failed")
+	}))
+	defer s.Close()
+	conn, err := net.DialTimeout("tcp", s.Listener.Addr().String(), 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	// Withhold the last byte until the handler has answered.
+	if err := conn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(conn, "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 500 {
+		t.Fatalf("got %s", resp.Status)
 	}
 }
