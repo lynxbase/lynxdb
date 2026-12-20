@@ -14,6 +14,7 @@ import (
 
 	"github.com/lynxbase/parquet-go"
 
+	"github.com/lynxbase/lynxdb/internal/panicerr"
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
 	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
 	"github.com/lynxbase/lynxdb/pkg/colstore/variant"
@@ -124,7 +125,8 @@ type file struct {
 
 // Read reads the Parquet file of size bytes in r and puts its rows into
 // batches taken from sink, on up to opts.Workers goroutines.
-func Read(ctx context.Context, r io.ReaderAt, size int64, opts Options, sink Sink) (Summary, error) {
+func Read(ctx context.Context, r io.ReaderAt, size int64, opts Options, sink Sink) (sum Summary, err error) {
+	defer panicerr.Recover(&err)
 	f, err := open(r, size, opts)
 	if err != nil {
 		return Summary{}, err
@@ -138,7 +140,7 @@ func Read(ctx context.Context, r io.ReaderAt, size int64, opts Options, sink Sin
 func open(r io.ReaderAt, size int64, opts Options) (f *file, err error) {
 	defer func() {
 		if p := recover(); p != nil {
-			f, err = nil, fmt.Errorf("%w: %v", ErrUnreadable, p)
+			f, err = nil, fmt.Errorf("%w: %w", ErrUnreadable, panicerr.New(p))
 		}
 	}()
 	pf, err := parquet.OpenFile(r, size, parquet.SkipPageIndex(true), parquet.SkipBloomFilters(true))
@@ -209,47 +211,53 @@ func (f *file) read(ctx context.Context, sink Sink) (Summary, error) {
 	var failed *RowGroupError
 	var failedStopped bool
 	var putErr error
+	var panics panicerr.Group
+	var filePanics []error
+	stop := func(error) { cancel() }
 	var sum Summary
 	gathered := map[string]bool{}
 	folds := make([]fold, len(f.schema.columns))
+	fail := func(g int, err error) {
+		cancel()
+		mu.Lock()
+		defer mu.Unlock()
+		if se, ok := errors.AsType[sinkError](err); ok {
+			if putErr == nil {
+				putErr = se.err
+			}
+			return
+		}
+		rg := &RowGroupError{RowGroup: g, RowGroups: len(rowGroups), Err: err}
+		if _, ok := errors.AsType[*panicerr.Error](err); ok {
+			filePanics = append(filePanics, rg)
+			return
+		}
+		// Prefer the first damaged row group in the file to the stop of
+		// another worker cancelled by that failure.
+		stopped := errors.Is(err, context.Canceled)
+		if failed == nil || !stopped && (failedStopped || g < failed.RowGroup) {
+			failed, failedStopped = rg, stopped
+		}
+	}
 	var wg sync.WaitGroup
 	for range workers {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			defer panics.Recover(stop)
 			w := newWorker(f, sink)
 			for ctx.Err() == nil {
 				g := int(next.Add(1) - 1)
 				if g >= len(rowGroups) {
 					break
 				}
-				if err := w.rowGroup(ctx, rowGroups[g]); err != nil {
-					mu.Lock()
-					var se sinkError
-					if errors.As(err, &se) {
-						// Where the rows go failed, not the file.
-						if putErr == nil {
-							putErr = se.err
-						}
-						mu.Unlock()
-						cancel()
-
-						break
-					}
-					// The error of the first row group that failed, so that
-					// the report does not depend on the order workers stop,
-					// and not the stop of those that the failure cancelled.
-					stopped := errors.Is(err, context.Canceled)
-					if failed == nil || !stopped && (failedStopped || g < failed.RowGroup) {
-						failed, failedStopped = &RowGroupError{RowGroup: g, RowGroups: len(rowGroups), Err: err}, stopped
-					}
-					mu.Unlock()
-					cancel()
-
+				if err := w.rowGroup(ctx, rowGroups[g], &panics, stop); err != nil {
+					fail(g, err)
 					break
 				}
 			}
 			mu.Lock()
+			defer mu.Unlock()
 			sum.Rows += w.rows
 			sum.Expired += w.expired
 			for p := range w.gathered {
@@ -258,10 +266,12 @@ func (f *file) read(ctx context.Context, sink Sink) (Summary, error) {
 			for i := range w.folds {
 				folds[i].merge(&w.folds[i])
 			}
-			mu.Unlock()
 		}()
 	}
 	wg.Wait()
+	if err := errors.Join(append(filePanics, panics.Err())...); err != nil {
+		return sum, err
+	}
 	for p := range gathered {
 		sum.Gathered = append(sum.Gathered, p)
 	}
@@ -336,32 +346,65 @@ func newWorker(f *file, sink Sink) *worker {
 	}
 }
 
-func (w *worker) rowGroup(ctx context.Context, rg parquet.RowGroup) (err error) {
-	defer func() {
-		// A file can be damaged in ways that the library meets with a
-		// panic; the row group fails and the others are not read.
-		if r := recover(); r != nil {
-			err = fmt.Errorf("parquet: %v", r)
+// A malformed page can panic in the decoder. Only openColumns, window and
+// checkEnd turn such panics into file errors. The sink and cleanup are
+// covered separately so their failures never implicate the input.
+func (w *worker) rowGroup(ctx context.Context, rg parquet.RowGroup, panics *panicerr.Group, stop func(error)) error {
+	defer w.release(panics, stop)
+	rows, err := w.openColumns(rg)
+	if err != nil {
+		return err
+	}
+	for done := 0; done < rows; {
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-		for i, c := range w.cursors {
-			if c != nil {
-				c.close()
-				w.cursors[i] = nil
-			}
+		n := min(rows-done, shred.MaxRows)
+		w.batch = w.sink.Batch()
+		if err := w.gatedWindow(n, panics, stop); err != nil {
+			return err
 		}
-		for _, c := range w.timeCursors {
-			c.close()
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-		w.timeCursors = w.timeCursors[:0]
-		if w.batch != nil {
-			w.batch.Reset()
-			_ = w.sink.Put(w.batch)
-			w.batch = nil
+		b := w.batch
+		for _, p := range b.Gathered() {
+			w.gathered[p] = true
 		}
-	}()
+		w.batch = nil
+		if err := w.sink.Put(b); err != nil {
+			return sinkError{err}
+		}
+		done += n
+	}
+	return w.checkEnd()
+}
+
+func (w *worker) release(panics *panicerr.Group, stop func(error)) {
+	defer panics.Recover(stop)
+	for i, c := range w.cursors {
+		if c != nil {
+			c.close(panics, stop)
+			w.cursors[i] = nil
+		}
+	}
+	for _, c := range w.timeCursors {
+		c.close(panics, stop)
+	}
+	w.timeCursors = w.timeCursors[:0]
+	if w.batch != nil {
+		b := w.batch
+		w.batch = nil
+		b.Reset()
+		_ = w.sink.Put(b)
+	}
+}
+
+func (w *worker) openColumns(rg parquet.RowGroup) (rows int, err error) {
+	defer panicerr.Recover(&err)
 	chunks := rg.ColumnChunks()
 	if len(chunks) != len(w.f.schema.columns) {
-		return fmt.Errorf("parquet: the row group has %d columns, the schema %d", len(chunks), len(w.f.schema.columns))
+		return 0, fmt.Errorf("parquet: the row group has %d columns, the schema %d", len(chunks), len(w.f.schema.columns))
 	}
 	for _, leaf := range w.f.leaves {
 		w.cursors[leaf.column] = newCursor(leaf, chunks[leaf.column].Pages(), false)
@@ -369,26 +412,11 @@ func (w *worker) rowGroup(ctx context.Context, rg parquet.RowGroup) (err error) 
 	for _, leaf := range w.f.times {
 		w.timeCursors = append(w.timeCursors, newCursor(leaf, chunks[leaf.column].Pages(), true))
 	}
-	rows := int(rg.NumRows())
-	for done := 0; done < rows; {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		n := min(rows-done, shred.MaxRows)
-		w.batch = w.sink.Batch()
-		if err := w.gatedWindow(n); err != nil {
-			return err
-		}
-		b := w.batch
-		w.batch = nil
-		for _, p := range b.Gathered() {
-			w.gathered[p] = true
-		}
-		if err := w.sink.Put(b); err != nil {
-			return sinkError{err}
-		}
-		done += n
-	}
+	return int(rg.NumRows()), nil
+}
+
+func (w *worker) checkEnd() (err error) {
+	defer panicerr.Recover(&err)
 	for _, c := range w.cursors {
 		if c == nil {
 			continue
@@ -406,12 +434,14 @@ func (w *worker) rowGroup(ctx context.Context, rg parquet.RowGroup) (err error) 
 }
 
 // gatedWindow is window holding a core of the sink when it is a Gate.
-func (w *worker) gatedWindow(n int) error {
+func (w *worker) gatedWindow(n int, panics *panicerr.Group, stop func(error)) (err error) {
 	if g, ok := w.sink.(Gate); ok {
 		g.Enter()
+		defer panics.Recover(stop)
 		defer g.Leave()
 	}
 
+	defer panicerr.Recover(&err)
 	return w.window(n)
 }
 

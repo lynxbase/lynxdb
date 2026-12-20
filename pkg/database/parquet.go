@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/lynxbase/lynxdb/internal/panicerr"
 	"github.com/lynxbase/lynxdb/pkg/colstore"
 	"github.com/lynxbase/lynxdb/pkg/ingest/parquet"
 )
@@ -64,6 +65,7 @@ func (db *DB) LoadParquet(ctx context.Context, index string, r io.ReaderAt, size
 		return colstore.IngestTotals{Events: sum.Rows, Bytes: size, Refused: sum.Expired}, err
 	})
 	if err != nil {
+		panicerr.ReportAll(db.log, "Parquet load panicked", err, "index", index)
 		return Loaded{}, db.writeError(err)
 	}
 	if sum.Expired > 0 {

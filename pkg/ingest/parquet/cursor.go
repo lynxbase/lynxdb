@@ -8,6 +8,8 @@ import (
 	"github.com/lynxbase/parquet-go"
 	"github.com/lynxbase/parquet-go/encoding"
 	"github.com/lynxbase/parquet-go/format"
+
+	"github.com/lynxbase/lynxdb/internal/panicerr"
 )
 
 // errCorrupt reports levels or values that do not agree with the schema.
@@ -45,13 +47,22 @@ func newCursor(leaf *node, pages parquet.Pages, times bool) *cursor {
 	return &cursor{leaf: leaf, conv: &leaf.conv, pages: pages, times: times}
 }
 
-func (c *cursor) close() {
-	if c.page != nil {
-		parquet.Release(c.page)
-		c.page = nil
-	}
+func (c *cursor) close(panics *panicerr.Group, stop func(error)) {
+	// Release and Close are independent. Both must run even when one
+	// panics, and the worker still has other columns to close.
+	defer panics.Recover(stop)
 	if c.pages != nil {
-		c.pages.Close()
+		defer c.pages.Close()
+	}
+	defer panics.Recover(stop)
+	c.releasePage()
+}
+
+func (c *cursor) releasePage() {
+	if c.page != nil {
+		page := c.page
+		c.page = nil
+		parquet.Release(page)
 	}
 }
 
@@ -59,10 +70,7 @@ func (c *cursor) close() {
 // sets done and returns nil.
 func (c *cursor) load() error {
 	for {
-		if c.page != nil {
-			parquet.Release(c.page)
-			c.page = nil
-		}
+		c.releasePage()
 		p, err := c.pages.ReadPage()
 		if err == io.EOF {
 			c.done, c.n, c.pos = true, 0, 0
