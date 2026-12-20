@@ -57,8 +57,8 @@ func (m *Metrics) IncDropped(transport, reason string) {
 	}
 }
 
-func (m *Metrics) oversized(transport, index string) {
-	m.IncDropped(transport, "toolarge")
+func (m *Metrics) refused(transport, index, reason string) {
+	m.IncDropped(transport, reason)
 	if m != nil && m.RecordRefused != nil {
 		m.RecordRefused(index, 1)
 	}

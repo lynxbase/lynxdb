@@ -18,7 +18,7 @@ func (r *Receiver) serveUDP(conn net.PacketConn) error {
 		if len(batch) == 0 {
 			return
 		}
-		if err := r.processBatch(batch); err != nil {
+		if err := r.processBatch("udp", batch); err != nil {
 			r.metrics.IncDropped("udp", dropReason(err))
 			r.logger.Warn("syslog UDP ingest failed", "error", err, "batch_size", len(batch))
 		}
@@ -55,18 +55,13 @@ func (r *Receiver) serveUDP(conn net.PacketConn) error {
 			return err
 		}
 		if n > cfg.MaxMessageBytes {
-			r.metrics.oversized("udp", cfg.Index)
+			r.metrics.refused("udp", cfg.Index, "toolarge")
 			continue
 		}
 
-		source := ""
-		if cfg.UsePeerAsSource && addr != nil {
-			source = "udp://" + addr.String()
-		}
-		e, dialect := newParser(cfg).parse(buf[:n], source, time.Now())
-		r.metrics.IncReceived("udp", dialect)
-		if e.ParseError {
-			r.metrics.IncParseError(dialect)
+		e := r.parseMessage(cfg, "udp", buf[:n], addr)
+		if e == nil {
+			continue
 		}
 		if len(batch) == 0 {
 			resetTimer(timer, cfg.BatchTimeout.Duration())

@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lynxbase/lynxdb/internal/panicerr"
 	"github.com/lynxbase/lynxdb/pkg/event"
 	logscollector "go.opentelemetry.io/proto/otlp/collector/logs/v1"
 	metricscollector "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
@@ -46,6 +47,29 @@ func TestReceiver_ExportLogs_InternalError(t *testing.T) {
 	_, err := logscollector.NewLogsServiceClient(conn).Export(context.Background(), testLogsRequest("hello"))
 	if status.Code(err) != codes.Internal {
 		t.Fatalf("code = %v, want Internal; err=%v", status.Code(err), err)
+	}
+}
+
+func TestReceiver_ExportPanicFailsOnlyOneRequest(t *testing.T) {
+	r := startTestReceiver(t, func(_ context.Context, events []*event.Event) error {
+		if events[0].Raw == "bad" {
+			panic("private log data")
+		}
+		return nil
+	})
+	conn := dialReceiver(t, r)
+	defer conn.Close()
+	client := logscollector.NewLogsServiceClient(conn)
+	before := panicerr.Total()
+	_, err := client.Export(t.Context(), testLogsRequest("bad"))
+	if status.Code(err) != codes.Internal || status.Convert(err).Message() != "internal server error" {
+		t.Fatalf("Export returned %v", err)
+	}
+	if _, err := client.Export(t.Context(), testLogsRequest("good")); err != nil {
+		t.Fatalf("Export after panic: %v", err)
+	}
+	if got := panicerr.Total() - before; got != 1 {
+		t.Fatalf("recovered %d panics, want 1", got)
 	}
 }
 
