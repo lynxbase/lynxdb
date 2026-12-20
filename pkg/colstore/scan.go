@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"cmp"
 	"context"
-	"fmt"
 	"math"
 	"runtime"
 	"runtime/debug"
@@ -13,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/lynxbase/lynxdb/internal/panicerr"
 	"github.com/lynxbase/lynxdb/internal/querysort"
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
 	"github.com/lynxbase/lynxdb/pkg/mem"
@@ -758,7 +758,7 @@ func (s *Snapshot) scanParts(ctx context.Context, parts []*Handle, opts ScanOpti
 			}
 			return true
 		})
-		if err := context.Cause(ctx); err != nil {
+		if err := r.err(); err != nil {
 			return stats, err
 		}
 		r.units = units[:0]
@@ -812,7 +812,7 @@ func (s *Snapshot) scanParts(ctx context.Context, parts []*Handle, opts ScanOpti
 		late += stats.Limited
 	}
 	stats.SkippedByTime += late
-	if err := context.Cause(ctx); err != nil {
+	if err := r.err(); err != nil {
 		return stats, err
 	}
 
@@ -821,6 +821,7 @@ func (s *Snapshot) scanParts(ctx context.Context, parts []*Handle, opts ScanOpti
 
 // scanRun is what the goroutines of one scan share.
 type scanRun struct {
+	panics     panicerr.Group
 	ctx        context.Context
 	cancel     context.CancelCauseFunc
 	opts       *ScanOptions
@@ -837,6 +838,13 @@ type scanRun struct {
 	// read, skipped and late count the units opened, left out by their
 	// tokens and left out by the range of the scan.
 	read, skipped, late atomic.Int64
+}
+
+func (r *scanRun) err() error {
+	if err := r.panics.Err(); err != nil {
+		return err
+	}
+	return context.Cause(r.ctx)
 }
 
 // ruledOut reports whether bound leaves u out of a scan by time.
@@ -961,11 +969,7 @@ func (r *scanRun) each(g, lo, hi int, do func(worker int, b *part.Block, i int) 
 		// A fault while reading mapped part bytes becomes a panic, which
 		// the recover below turns into a scan error.
 		defer debug.SetPanicOnFault(debug.SetPanicOnFault(true))
-		defer func() {
-			if v := recover(); v != nil {
-				r.cancel(fmt.Errorf("colstore: scan worker failed: %v", v))
-			}
-		}()
+		defer r.panics.Recover(r.cancel)
 		b := blockPool.Get()
 		defer blockPool.Put(b)
 		for r.ctx.Err() == nil {

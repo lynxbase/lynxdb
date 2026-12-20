@@ -11,8 +11,9 @@ import (
 
 // Error records a panic on the goroutine where it occurred.
 type Error struct {
-	Value any
-	Stack []byte
+	Value    any
+	Stack    []byte
+	reported atomic.Bool
 }
 
 // New captures the current goroutine's stack during recovery.
@@ -29,6 +30,10 @@ func Total() uint64 { return recovered.Load() }
 
 // Report logs and counts one recovered panic.
 func Report(logger *slog.Logger, msg string, p *Error, args ...any) {
+	// A shared read failure can reach several queries.
+	if !p.reported.CompareAndSwap(false, true) {
+		return
+	}
 	recovered.Add(1)
 	if logger == nil {
 		logger = slog.Default()

@@ -3,13 +3,13 @@ package exec
 import (
 	"context"
 	"errors"
-	"fmt"
 	"math"
 	"runtime"
 	"slices"
 	"sync"
 	"sync/atomic"
 
+	"github.com/lynxbase/lynxdb/internal/panicerr"
 	"github.com/lynxbase/lynxdb/pkg/colstore"
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
 	"github.com/lynxbase/lynxdb/pkg/mem"
@@ -339,7 +339,6 @@ func run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options, 
 	if q.ordered != nil {
 		x := &execution{limits: limits, ctx: ctx, budget: budget, op: op, q: q, workers: make([]*worker, n), streaming: true, ords: ords, scanText: opts.ScanText}
 		res, err := x.runOrdered(ctx, snap)
-		x.release()
 		err = budget.Check(err)
 		if !errors.Is(err, errUnordered) {
 			return res, err
@@ -799,9 +798,14 @@ func (x *execution) empty(p *part.Part, b *part.Block) {
 
 // forEachChecked calls fn for every i below n from up to workers goroutines,
 // stopping early on error, cancellation, or an exceeded memory budget.
-func forEachChecked(ctx context.Context, budget *mem.Budget, n, workers int, fn func(slot, i int) error) error {
+func forEachChecked(ctx context.Context, budget *mem.Budget, n, workers int, fn func(slot, i int) error) (err error) {
 	workers = min(workers, n)
 	if workers <= 1 {
+		defer func() {
+			if v := recover(); v != nil {
+				err = panicerr.New(v)
+			}
+		}()
 		for i := 0; i < n; i++ {
 			if err := budget.Err(); err != nil {
 				return err
@@ -830,16 +834,13 @@ func forEachChecked(ctx context.Context, budget *mem.Budget, n, workers int, fn 
 		failMu.Unlock()
 		failed.Store(true)
 	}
+	var panics panicerr.Group
 	var wg sync.WaitGroup
 	for slot := 0; slot < workers; slot++ {
 		wg.Add(1)
 		go func(slot int) {
 			defer wg.Done()
-			defer func() {
-				if r := recover(); r != nil {
-					setFailed(fmt.Errorf("exec: merge failed: %v", r))
-				}
-			}()
+			defer panics.Recover(setFailed)
 			for !failed.Load() {
 				if err := budget.Err(); err != nil {
 					setFailed(err)
@@ -866,6 +867,9 @@ func forEachChecked(ctx context.Context, budget *mem.Budget, n, workers int, fn 
 		}(slot)
 	}
 	wg.Wait()
+	if err := panics.Err(); err != nil {
+		return err
+	}
 	if failErr != nil {
 		return budget.Check(failErr)
 	}

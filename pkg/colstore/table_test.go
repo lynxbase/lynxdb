@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/lynxbase/lynxdb/internal/panicerr"
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
 	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
 	"github.com/lynxbase/lynxdb/pkg/colstore/tokenfilter"
@@ -276,11 +277,14 @@ func TestScanTurnsWorkerPanicsIntoErrors(t *testing.T) {
 	snap := tbl.Snapshot()
 	defer snap.Release()
 
-	_, err := snap.Scan(context.Background(), ScanOptions{Workers: 4}, func(int, *part.Part, *part.Block) error {
-		panic("boom")
-	})
-	if err == nil {
-		t.Fatal("a panicking worker did not fail the scan")
+	for _, workers := range []int{1, 4} {
+		_, err := snap.Scan(t.Context(), ScanOptions{Workers: workers}, func(int, *part.Part, *part.Block) error {
+			panic("boom")
+		})
+		var p *panicerr.Error
+		if !errors.As(err, &p) || p.Value != "boom" || !bytes.Contains(p.Stack, []byte("TestScanTurnsWorkerPanicsIntoErrors.func")) {
+			t.Fatalf("workers %d: missing panic and stack: %v", workers, err)
+		}
 	}
 	want := errors.New("stop")
 	if _, err := snap.Scan(context.Background(), ScanOptions{}, func(int, *part.Part, *part.Block) error { return want }); !errors.Is(err, want) {

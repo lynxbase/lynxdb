@@ -80,7 +80,7 @@ func CollectValueSet(ctx context.Context, snap *colstore.Snapshot, plan Node, op
 	}
 	vs := NewValueSet(budget, op)
 	defer func() {
-		if retErr != nil {
+		if out == nil {
 			vs.Release()
 		}
 	}()
