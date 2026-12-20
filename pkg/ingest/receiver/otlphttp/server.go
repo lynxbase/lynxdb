@@ -134,8 +134,13 @@ func (r *Receiver) markReady(err error) {
 }
 
 func (r *Receiver) handleLogs(w http.ResponseWriter, req *http.Request) {
+	encoding := requestEncoding(req)
+	result := "error"
+	var bytes int
+	defer func() { r.recordRequest("logs", encoding, result, bytes) }()
+
 	var export logscollector.ExportLogsServiceRequest
-	encoding, bytes, ok := decodeRequest(w, req, &export)
+	bytes, ok := decodeRequest(w, req, encoding, &export)
 	if ok && encoding == "json" {
 		if err := idsFromHex(export.GetResourceLogs()); err != nil {
 			if r.cfg.RecordRefused != nil {
@@ -146,7 +151,6 @@ func (r *Receiver) handleLogs(w http.ResponseWriter, req *http.Request) {
 		}
 	}
 	if !ok {
-		r.recordRequest("logs", encoding, "error", bytes)
 		return
 	}
 	total := otlpcommon.CountLogRecords(export.GetResourceLogs())
@@ -163,16 +167,14 @@ func (r *Receiver) handleLogs(w http.ResponseWriter, req *http.Request) {
 		if err := r.submit(req.Context(), events); err != nil {
 			w.Header().Set("Retry-After", "1")
 			http.Error(w, err.Error(), http.StatusServiceUnavailable)
-			r.recordRequest("logs", encoding, "error", bytes)
 			return
 		}
 	}
-	r.recordRequest("logs", encoding, "success", bytes)
 	writeProtoResponse(w, encoding, &logscollector.ExportLogsServiceResponse{})
+	result = "success"
 }
 
-func decodeRequest(w http.ResponseWriter, req *http.Request, msg proto.Message) (string, int, bool) {
-	encoding := requestEncoding(req)
+func decodeRequest(w http.ResponseWriter, req *http.Request, encoding string, msg proto.Message) (int, bool) {
 	body := req.Body
 	defer func() {
 		_ = body.Close()
@@ -183,27 +185,27 @@ func decodeRequest(w http.ResponseWriter, req *http.Request, msg proto.Message) 
 		data, err := io.ReadAll(body)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
-			return encoding, len(data), false
+			return len(data), false
 		}
 		if err := proto.Unmarshal(data, msg); err != nil {
 			http.Error(w, "invalid protobuf: "+err.Error(), http.StatusBadRequest)
-			return encoding, len(data), false
+			return len(data), false
 		}
-		return encoding, len(data), true
+		return len(data), true
 	case "json":
 		data, err := io.ReadAll(body)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
-			return encoding, len(data), false
+			return len(data), false
 		}
 		if err := (protojson.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(data, msg); err != nil {
 			http.Error(w, "invalid JSON: "+err.Error(), http.StatusBadRequest)
-			return encoding, len(data), false
+			return len(data), false
 		}
-		return encoding, len(data), true
+		return len(data), true
 	default:
 		http.Error(w, "unsupported content type", http.StatusUnsupportedMediaType)
-		return encoding, 0, false
+		return 0, false
 	}
 }
 

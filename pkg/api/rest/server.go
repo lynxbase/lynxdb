@@ -221,7 +221,7 @@ func PrepareServer(cfg Config) (*Server, error) {
 			if s.keyStore != nil {
 				next = s.otlpHTTPAuth(next)
 			}
-			return httpMetrics.observe(nil, next)
+			return httpMetrics.observe(nil, RecoveryMiddleware(cfg.Logger, next))
 		}
 		otlpReceiver, err := otlphttp.New(
 			otlpCfg,
