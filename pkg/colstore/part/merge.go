@@ -109,7 +109,14 @@ func MergeRangeLimit(w *Writer, srcs []*Part, blockRows int, lo, hi []byte, limi
 		}
 	}
 	m := mergerPool.Get()
-	defer mergerPool.Put(m)
+	// A failed merge never reaches Writer.Close. Release its dictionary
+	// reservations even if a panic interrupts planning or writing.
+	complete := false
+	defer func() {
+		if !complete {
+			w.dropPlans()
+		}
+	}()
 	m.w, m.lo, m.hi, m.blockRows, m.limit = w, lo, hi, blockRows, limit
 	m.out = shred.Get(shred.Options{})
 	// The batch and cursor pools also serve much wider merges. Do not
@@ -160,11 +167,8 @@ func MergeRangeLimit(w *Writer, srcs []*Part, blockRows int, lo, hi []byte, limi
 	if err == nil {
 		err = m.run()
 	}
-	if err != nil {
-		// A writer that failed is not closed, and its plans hold memory of
-		// the budget of all merges.
-		w.dropPlans()
-	}
+	complete = err == nil
+	mergerPool.Put(m)
 
 	return err
 }

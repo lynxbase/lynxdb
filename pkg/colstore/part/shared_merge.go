@@ -166,11 +166,15 @@ func (m *merger) tried(path string) uint64 {
 // worth it.
 func (m *merger) planPath(sh *pathShare) error {
 	sp := sharedPlans.Get()
+	installed := false
+	defer func() {
+		if !installed {
+			sp.release()
+		}
+	}()
 	sp.path, sp.merged = sh.path, true
 	sp.memory.budget = m.w.needMemory.budget
 	if !sp.memory.take(int64(sp.pooled) + int64(unsafe.Sizeof(*sp))) {
-		sp.release()
-
 		return nil
 	}
 	for _, c := range m.cursors {
@@ -180,8 +184,6 @@ func (m *merger) planPath(sh *pathShare) error {
 		if id, ok := c.part.PathID(sh.path); ok && c.sharedVals[id] > 0 {
 			d, ok := c.part.Dictionary(id)
 			if !ok {
-				sp.release()
-
 				return ErrCorrupt
 			}
 			// The plan keeps a copy of the needed codes after this cursor
@@ -189,8 +191,6 @@ func (m *merger) planPath(sh *pathShare) error {
 			// distinct string may each hold an exception.
 			walk := int64(unsafe.Sizeof(planSource{})+unsafe.Sizeof(planWalk{})) + int64(d.exceptLen) + maxDictStride
 			if !sp.memory.take(8*int64(len(c.need[id])) + 2*walk) {
-				sp.release()
-
 				return nil
 			}
 			sp.addSource(c.part, d, c.sharedVals[id], c.need[id])
@@ -203,8 +203,6 @@ func (m *merger) planPath(sh *pathShare) error {
 	}
 	if ok && err == nil {
 		if !sp.prepareCodes() {
-			sp.release()
-
 			return nil
 		}
 		ok, err = sp.number()
@@ -213,21 +211,18 @@ func (m *merger) planPath(sh *pathShare) error {
 		if err == nil && !sp.starved {
 			m.w.noteTried(sh.path, sh.ownValues+sh.sharedValues)
 		}
-		sp.release()
-
 		return err
 	}
 	// Each output value has a code, a local number and at most
 	// one source run. Don't allocate these until the plan pays.
 	if !sp.memory.take(16 * int64(m.blockRows)) {
-		sp.release()
-
 		return nil
 	}
 	sp.block = grow(sp.block, m.blockRows)[:0]
 	sp.local = grow(sp.local, m.blockRows)[:0]
 	sp.from = grow(sp.from, m.blockRows)[:0]
 	m.w.setPlan(sp)
+	installed = true
 	for _, c := range m.cursors {
 		if c.done {
 			continue

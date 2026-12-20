@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"runtime"
 	"slices"
 	"sort"
@@ -43,24 +44,35 @@ const (
 // and returns the files, which the caller commits. When staged is true, parts
 // are created as disposable staged files without background writeback. It
 // sorts the batches; a part merges the sorted rows of several by key.
-func (s *Store) writeRuns(batches []*shred.Batch, sorted chan struct{}, cores coreGate, staged bool) ([]*PartFile, error) {
+func (s *Store) writeRuns(batches []*shred.Batch, sorted chan struct{}, cores coreGate, staged bool) (out []*PartFile, err error) {
+	defer recoverWrite(&err)
 	buckets := make([][]shred.TimeBucket, len(batches))
 	// Each of the flushes that write at once sorts and writes on half of
 	// the CPUs, which bounds the buffers of sorting and encoding they hold.
 	workers := max(2, runtime.GOMAXPROCS(0)/2)
-	sideBySide(len(batches), workers, func(i int) {
+	err = sideBySide(len(batches), workers, func(i int) error {
 		cores.enter()
 		defer cores.leave()
 		b := batches[i]
 		if s.opts.Partition > 0 {
 			buckets[i] = b.SortByTimeBuckets(nil, int64(s.opts.Partition), s.opts.SortKey)
 
-			return
+			return nil
 		}
 		b.SortBy(s.opts.SortKey)
 		buckets[i] = []shred.TimeBucket{{Rows: b.Rows}}
+		return nil
 	})
-	close(sorted)
+	if sorted != nil {
+		if err != nil {
+			failure := fmt.Errorf("colstore: interrupted buffer sort: %w", err)
+			s.sortErr.CompareAndSwap(nil, &failure)
+		}
+		close(sorted)
+	}
+	if err != nil {
+		return nil, err
+	}
 	segments := map[int64][]segment{}
 	var partitions []int64
 	for i, b := range batches {
@@ -79,19 +91,15 @@ func (s *Store) writeRuns(batches []*shred.Batch, sorted chan struct{}, cores co
 		parts = s.cutRun(parts, id, segments[id])
 	}
 	files := make([]*PartFile, len(parts))
-	errs := make([]error, len(parts))
-	sideBySide(len(parts), workers, func(i int) {
+	err = sideBySide(len(parts), workers, func(i int) error {
 		cores.enter()
 		defer cores.leave()
-		files[i], errs[i] = s.writeRunPart(&parts[i], staged)
+		var e error
+		files[i], e = s.writeRunPart(&parts[i], staged)
+		return e
 	})
-	if err := errors.Join(errs...); err != nil {
-		for _, pf := range files {
-			if pf != nil {
-				pf.Abort()
-			}
-		}
-
+	if err != nil {
+		abortFiles(files)
 		return nil, err
 	}
 
@@ -172,9 +180,8 @@ var runWriters sync.Pool
 // writeRunPart writes one part of a run and returns its file: the rows of
 // its segments in the order of their keys and times, and those equal in
 // both in the order of the segments.
-func (s *Store) writeRunPart(p *runPart, staged bool) (*PartFile, error) {
+func (s *Store) writeRunPart(p *runPart, staged bool) (out *PartFile, err error) {
 	var pf *PartFile
-	var err error
 	if staged {
 		pf, err = s.dir.createStaged()
 	} else {
@@ -183,6 +190,11 @@ func (s *Store) writeRunPart(p *runPart, staged bool) (*PartFile, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer func() {
+		if out == nil {
+			pf.Abort()
+		}
+	}()
 	pf.Meta.Partition, pf.Meta.Run = p.partition, p.run
 	// A flushed run is merged before long, and its first merge encodes its
 	// blocks again: the lists of their words are built there, once.
@@ -194,14 +206,7 @@ func (s *Store) writeRunPart(p *runPart, staged bool) (*PartFile, error) {
 	} else {
 		pw.Reset(pf, flushed)
 	}
-	defer runWriters.Put(pw)
 	block := s.cut.take(shred.Options{})
-	defer s.cut.keep(block, runtime.GOMAXPROCS(0))
-	fail := func(err error) (*PartFile, error) {
-		pf.Abort()
-
-		return nil, err
-	}
 	runs := make([]shred.Run, len(p.segs))
 	for i, sg := range p.segs {
 		runs[i] = shred.Run{Batch: sg.b, From: sg.from, To: sg.to}
@@ -215,7 +220,7 @@ func (s *Store) writeRunPart(p *runPart, staged bool) (*PartFile, error) {
 			block.Reset()
 			sg.b.CopyRows(block, from, min(from+s.opts.BlockRows, sg.to))
 			if err := pw.WriteBatch(block); err != nil {
-				return fail(err)
+				return nil, err
 			}
 		}
 	} else {
@@ -231,7 +236,7 @@ func (s *Store) writeRunPart(p *runPart, staged bool) (*PartFile, error) {
 				block.Interleave(runs, picks)
 				picks = picks[:0]
 				if err := pw.WriteBatch(block); err != nil {
-					return fail(err)
+					return nil, err
 				}
 			}
 			if !ok {
@@ -240,9 +245,11 @@ func (s *Store) writeRunPart(p *runPart, staged bool) (*PartFile, error) {
 		}
 	}
 	if err := pw.Close(); err != nil {
-		return fail(err)
+		return nil, err
 	}
 	s.countWrites(0, pw)
+	s.cut.keep(block, runtime.GOMAXPROCS(0))
+	runWriters.Put(pw)
 
 	return pf, nil
 }
@@ -395,14 +402,18 @@ func (g coreGate) leave() {
 }
 
 // sideBySide calls fn for every i below n on workers goroutines at most.
-func sideBySide(n, workers int, fn func(i int)) {
+func sideBySide(n, workers int, fn func(i int) error) error {
+	errs := make([]error, n)
+	run := func(i int) {
+		defer recoverWrite(&errs[i])
+		errs[i] = fn(i)
+	}
 	workers = min(n, workers)
 	if workers <= 1 {
-		for i := 0; i < n; i++ {
-			fn(i)
+		for i := range n {
+			run(i)
 		}
-
-		return
+		return errors.Join(errs...)
 	}
 	var next atomic.Int64
 	var wg sync.WaitGroup
@@ -411,9 +422,10 @@ func sideBySide(n, workers int, fn func(i int)) {
 		go func() {
 			defer wg.Done()
 			for i := int(next.Add(1)) - 1; i < n; i = int(next.Add(1)) - 1 {
-				fn(i)
+				run(i)
 			}
 		}()
 	}
 	wg.Wait()
+	return errors.Join(errs...)
 }
