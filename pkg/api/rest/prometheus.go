@@ -9,6 +9,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
 	"github.com/lynxbase/lynxdb/internal/buildinfo"
+	"github.com/lynxbase/lynxdb/internal/panicerr"
 	"github.com/lynxbase/lynxdb/pkg/colstore"
 )
 
@@ -169,6 +170,10 @@ func NewPrometheusMetrics() *PrometheusMetrics {
 			Help:        "Running LynxDB version.",
 			ConstLabels: prometheus.Labels{"version": buildinfo.Version},
 		}, func() float64 { return 1 }),
+		prometheus.NewCounterFunc(prometheus.CounterOpts{
+			Name: "lynxdb_panics_recovered_total",
+			Help: "Panics recovered by the server since process start.",
+		}, func() float64 { return float64(panicerr.Total()) }),
 		pm.flushDuration,
 		pm.mergeDuration,
 		pm.mergeInputBytes,

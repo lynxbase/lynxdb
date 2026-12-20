@@ -9,7 +9,6 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -20,6 +19,7 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
+	"github.com/lynxbase/lynxdb/internal/panicerr"
 	"github.com/lynxbase/lynxdb/pkg/auth"
 	"github.com/lynxbase/lynxdb/pkg/ingest/limits"
 )
@@ -500,17 +500,8 @@ func RecoveryMiddleware(logger *slog.Logger, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer func() {
 			if rec := recover(); rec != nil {
-				// Capture stack trace for debugging.
-				buf := make([]byte, 4096)
-				n := runtime.Stack(buf, false)
-				if logger != nil {
-					logger.Error("panic recovered in HTTP handler",
-						"panic", fmt.Sprintf("%v", rec),
-						"method", r.Method,
-						"path", r.URL.Path,
-						"stack", string(buf[:n]),
-					)
-				}
+				panicerr.Report(logger, "panic recovered in HTTP handler", panicerr.New(rec),
+					"method", r.Method, "path", r.URL.Path)
 				respondError(w, ErrCodeInternalError, http.StatusInternalServerError, "internal server error")
 			}
 		}()
