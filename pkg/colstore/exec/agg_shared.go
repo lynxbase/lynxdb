@@ -119,13 +119,15 @@ func (a *aggWorker) sharedRunIDs(p *keyPart, inPlace bool) {
 			continue
 		}
 		sh := &shared.shards[i]
-		sh.mu.Lock()
-		sh.use(a.w)
-		for head != 0 {
-			g := int(head - 1)
-			head = s.lglobal[g]
-			s.lglobal[g] = sh.id(shared, a.w, a.localKey(p, inPlace, g), s.lhash[g])
-		}
-		sh.mu.Unlock()
+		func() {
+			sh.mu.Lock()
+			defer sh.mu.Unlock()
+			sh.use(a.w)
+			for head != 0 {
+				g := int(head - 1)
+				head = s.lglobal[g]
+				s.lglobal[g] = sh.id(shared, a.w, a.localKey(p, inPlace, g), s.lhash[g])
+			}
+		}()
 	}
 }

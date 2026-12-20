@@ -145,6 +145,7 @@ func (f *firstTimes) offer(c *colVec, n int) {
 		}
 	}
 	f.mu.Lock()
+	defer f.mu.Unlock()
 	h := f.heap
 	if f.waitExtra && n-i > f.limit-len(h) {
 		f.waitExtra = false
@@ -169,7 +170,6 @@ func (f *firstTimes) offer(c *colVec, n int) {
 	if len(h) == f.limit && !f.waitExtra {
 		f.bound.Store(h[0] ^ flip)
 	}
-	f.mu.Unlock()
 }
 
 // sinkTime moves the time at j of a heap whose root is the greatest below

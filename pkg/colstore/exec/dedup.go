@@ -672,7 +672,14 @@ func (d *dedupScan) offerCands(s *dedupWorkerScratch) error {
 	if len(s.cands) == 0 {
 		return nil
 	}
+	_, _, err := d.offerBatch(s)
+	return err
+}
+
+// offerBatch returns the worst retained row when the heap is full.
+func (d *dedupScan) offerBatch(s *dedupWorkerScratch) (dedupRow, bool, error) {
 	d.mu.Lock()
+	defer d.mu.Unlock()
 	for _, c := range s.cands {
 		var key []byte
 		if !c.nullKey {
@@ -682,9 +689,10 @@ func (d *dedupScan) offerCands(s *dedupWorkerScratch) error {
 	}
 	d.publishBoundLocked()
 	err := d.acct.Set(int64(d.heldNonArenaLocked()))
-	d.mu.Unlock()
-
-	return err
+	if len(d.heap) == d.plan.limit {
+		return d.heap[0], true, err
+	}
+	return dedupRow{}, false, err
 }
 
 // selectBestRows fills s.probeHeap with the k rows in rows (or 0..count-1 when
@@ -962,28 +970,16 @@ func (x *execution) dedupBlock(w *worker, count int, idx []uint32) error {
 		if err := x.stageSparseRows(w, tc, pr); err != nil {
 			return err
 		}
-		d.mu.Lock()
-		for _, c := range s.cands {
-			var key []byte
-			if !c.nullKey {
-				key = s.keyBytes[c.off:c.end]
-			}
-			d.offerLocked(key, c.hash, c.nullKey, c.u, c.loc)
+		worst, full, err := d.offerBatch(s)
+		if err != nil {
+			return err
 		}
-		d.publishBoundLocked()
-		settled := len(d.heap) == d.plan.limit &&
-			!dedupBefore(worstProbe.u, w.place|int64(worstProbe.r), d.heap[0].u, d.heap[0].loc)
 		boundU := int64(math.MaxInt64)
-		if len(d.heap) == d.plan.limit {
-			boundU = d.heap[0].u
-		}
-		probeErr := d.acct.Set(int64(d.heldNonArenaLocked()))
-		d.mu.Unlock()
-		if probeErr != nil {
-			return probeErr
-		}
-		if settled {
-			return nil
+		if full {
+			if !dedupBefore(worstProbe.u, w.place|int64(worstProbe.r), worst.u, worst.loc) {
+				return nil
+			}
+			boundU = worst.u
 		}
 		// Subtract the already-offered probe rows and apply the updated bound.
 		rem := s.rem[:0]
