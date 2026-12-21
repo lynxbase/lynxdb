@@ -55,6 +55,25 @@ chore: update zstd to v1.18
 
 One logical change per commit. Keep commits small and reviewable.
 
+## Contributor License Agreement and Licensing
+
+LynxDB is licensed under the [Apache License, Version 2.0](LICENSE) (see also
+[NOTICE](NOTICE) and [TRADEMARK.md](TRADEMARK.md)).
+
+All external contributors must sign the [Contributor License Agreement](CLA.md)
+before a pull request can be merged, including contributors who submitted pull
+requests before CLA checks were enabled. When you open a pull request, the CLA
+Assistant workflow posts a comment with instructions to sign by replying with:
+
+```text
+I have read the CLA Document and I hereby sign the CLA
+```
+
+New Go dependencies must use an approved permissive open-source license
+(Apache-2.0, MIT, BSD, ISC, Unlicense, CC0-1.0, or Zlib). Copyleft and
+source-available dependencies (GPL, AGPL, LGPL, SSPL, BSL, FSL, Elastic) are
+rejected by `mise run lint:licenses`, which runs as part of `mise run lint`.
+
 ## Pull requests
 
 - Keep each PR to one logical change and use `type: description` in the title.
