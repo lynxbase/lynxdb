@@ -130,7 +130,7 @@ A local query may leave out the source; it then reads `main`, the index the inpu
 - A query whose first word names a command, such as `stats count() by host`, runs as `source=main | stats count() by host`.
 - Otherwise the leading words are search terms: `level=ERROR timeout | stats count()` runs as `search source=main level=ERROR timeout | stats count()`.
 
-A server query has no such default, and a `|` at the start of any query must be followed by a command: `| tstats count` fails with `unknown command "tstats"`.
+A leading word that is a misspelled command (`wher`) or an unsupported Splunk command (`tail`) fails with `unknown command`; prefix it with `search` or quote it (`"tail"`) to search for the word itself. A server query has no default source, and a `|` at the start of any query must be followed by a command: `| tstats count` fails with `unknown command "tstats"`.
 
 The CLI detects the input format separately for each file. Use `--input-format` for standard input or to override detection. `--format` selects the output.
 

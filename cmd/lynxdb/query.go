@@ -532,20 +532,15 @@ func printQueryWarnings(warnings []string) {
 	}
 }
 
-// compileError renders a PPL compile error with a caret under its
-// position; other errors pass through.
+// compileError wraps a PPL compile error with its query text so that
+// renderError renders its code, caret position and suggestion; other
+// errors pass through.
 func compileError(q string, err error) error {
 	pe, ok := ppl.AsError(err)
 	if !ok {
 		return err
 	}
-	if !globalQuiet && pe.Pos.Line > 0 {
-		lines := strings.Split(q, "\n")
-		if pe.Pos.Line <= len(lines) {
-			fmt.Fprintf(os.Stderr, "  %s\n  %s^\n", lines[pe.Pos.Line-1], strings.Repeat(" ", max(pe.Pos.Col-1, 0)))
-		}
-	}
-	return pe
+	return &queryError{inner: pe, query: q}
 }
 
 // runLocalExplain prints the logical and optimized plans of a query without

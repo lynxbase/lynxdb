@@ -413,6 +413,68 @@ func TestPipe_LeadingPipeNeedsCommand(t *testing.T) {
 	}
 }
 
+func TestPipe_LeadingMistypedOrUnsupportedCommand(t *testing.T) {
+	t.Parallel()
+	input := `{"level":"ERROR","msg":"tail 3 failed"}` + "\n"
+
+	for _, tc := range []struct {
+		name string
+		args []string
+		want []string
+	}{
+		{
+			name: "stdin mistyped where",
+			args: []string{"query", "--file", "-", "wher level=ERROR"},
+			want: []string{`SYNTAX_ERROR`, `unknown command "wher"`, "wher level=ERROR", "^", "Did you mean: where"},
+		},
+		{
+			name: "stdin splunk tail",
+			args: []string{"query", "--file", "-", "tail 3"},
+			want: []string{`SYNTAX_ERROR`, `unknown command "tail"`, "tail 3", "^"},
+		},
+		{
+			name: "bare stdin splunk tail",
+			args: []string{"tail 3"},
+			want: []string{`SYNTAX_ERROR`, `unknown command "tail"`, "tail 3", "^"},
+		},
+		{
+			name: "bare stdin mistyped where",
+			args: []string{"wher level=ERROR"},
+			want: []string{`SYNTAX_ERROR`, `unknown command "wher"`, "wher level=ERROR", "^", "Did you mean: where"},
+		},
+		{
+			name: "file explain mistyped where",
+			args: []string{"query", "--file", testdataLog("access.log"), "--explain", "wher level=ERROR"},
+			want: []string{`SYNTAX_ERROR`, `unknown command "wher"`, "Did you mean: where"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			r := runLynxDBWithStdin(t, input, tc.args...)
+			if r.ExitCode != 4 {
+				t.Errorf("expected exit code 4 (parse error), got %d\nstdout: %s\nstderr: %s", r.ExitCode, r.Stdout, r.Stderr)
+			}
+			for _, w := range tc.want {
+				if !strings.Contains(r.Stderr, w) {
+					t.Errorf("stderr missing %q:\n%s", w, r.Stderr)
+				}
+			}
+		})
+	}
+
+	// Searching for the same word stays possible with search or quotes.
+	for _, q := range []string{`search tail 3`, `"tail" 3`, `error failed`} {
+		r := runLynxDBWithStdin(t, input, "query", "--file", "-", "--format", "json", q)
+		if r.ExitCode != 0 {
+			t.Errorf("%q: exit code %d, stderr: %s", q, r.ExitCode, r.Stderr)
+		}
+		rows := mustParseJSON(t, r.Stdout)
+		if len(rows) != 1 {
+			t.Errorf("%q: got %d rows, want 1", q, len(rows))
+		}
+	}
+}
+
 // minuteLines returns n text lines, one per minute from 08:00, with n=<i>.
 func minuteLines(n int) string {
 	var sb strings.Builder

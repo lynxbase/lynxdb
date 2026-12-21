@@ -39,9 +39,12 @@ source, and then reads `main`:
 | `\| where status >= 500` | `source=main \| where status >= 500` |
 | `level=ERROR timeout \| stats count()` | `search source=main level=ERROR timeout \| stats count()` |
 
-A query whose first word names a command reads `main` and runs that command;
-otherwise its leading words are search terms. A query that names a source,
-such as `source=main level=ERROR`, runs as written.
+A query whose first word names a command reads `main` and runs that command.
+A leading word that is a misspelled command (`wher`) or an unsupported
+Splunk command (`tail`) fails with `unknown command`; prefix it with
+`search` or quote it to search for the word itself. Otherwise its leading
+words are search terms. A query that names a source, such as
+`source=main level=ERROR`, runs as written.
 
 ## Query local files
 

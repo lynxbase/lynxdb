@@ -201,15 +201,19 @@ func TestCompileErrors(t *testing.T) {
 func TestDefaultSource(t *testing.T) {
 	opts := parser.Options{DefaultSource: "main"}
 	for q, same := range map[string]string{
-		"where status >= 500 | stats count()":       "source=main | where status >= 500 | stats count()",
-		"| where status >= 500":                     "source=main | where status >= 500",
-		"grace ERROR | stats count()":               "search source=main grace ERROR | stats count()",
-		"search grace":                              "search source=main grace",
-		"status=500 | head 1":                       "search source=main status=500 | head 1",
-		"top=5":                                     "search source=main top=5",
-		"source=web | head 1":                       "source=web | head 1",
-		"explain where x > 1":                       "explain source=main | where x > 1",
-		"head 3":                                    "source=main | head 3",
+		"where status >= 500 | stats count()": "source=main | where status >= 500 | stats count()",
+		"| where status >= 500":               "source=main | where status >= 500",
+		"grace ERROR | stats count()":         "search source=main grace ERROR | stats count()",
+		"search grace":                        "search source=main grace",
+		"status=500 | head 1":                 "search source=main status=500 | head 1",
+		"top=5":                               "search source=main top=5",
+		"source=web | head 1":                 "source=web | head 1",
+		"explain where x > 1":                 "explain source=main | where x > 1",
+		"head 3":                              "source=main | head 3",
+		"search tail 3":                       "search source=main tail 3",
+		`"tail" 3`:                            `search source=main "tail" 3`,
+		"tail=3":                              "search source=main tail=3",
+		"error timeout":                       "search source=main error timeout",
 		"union [search source=a] [search source=b]": "union [search source=a] [search source=b]",
 	} {
 		got, err := CompileWith(q, opts)
@@ -229,6 +233,10 @@ func TestDefaultSource(t *testing.T) {
 		"where status >":                   "line 1, column 15: expected an expression",
 		"| tstats count":                   `line 1, column 3: unknown command "tstats"`,
 		"| stats count() by":               "line 1, column 19",
+		"wher level=ERROR":                 `line 1, column 1: unknown command "wher" (where)`,
+		"tail 3":                           `line 1, column 1: unknown command "tail"`,
+		"tstats count":                     `line 1, column 1: unknown command "tstats"`,
+		"explain wher level=ERROR":         `line 1, column 9: unknown command "wher" (where)`,
 		"":                                 "expected a query",
 		"where x > 1 | search y":           "search can only be the first command",
 		"x | where exists [ where y > 1 ]": "missing source",
@@ -238,7 +246,9 @@ func TestDefaultSource(t *testing.T) {
 			t.Errorf("%q: got %v, want an error containing %q", q, err, msg)
 		}
 	}
-	if _, err := Compile("where x > 1"); err == nil || !strings.Contains(err.Error(), "missing source") {
-		t.Errorf("without a default source: got %v, want a missing source error", err)
+	for _, q := range []string{"where x > 1", "tail 3", "wher level=ERROR"} {
+		if _, err := Compile(q); err == nil || !strings.Contains(err.Error(), "missing source") {
+			t.Errorf("without a default source (%q): got %v, want a missing source error", q, err)
+		}
 	}
 }

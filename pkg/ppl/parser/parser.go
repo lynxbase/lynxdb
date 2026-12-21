@@ -22,6 +22,7 @@ type SyntaxError struct {
 	Pos      lexer.Pos
 	End      lexer.Pos
 	Msg      string
+	Hint     string
 	Expected []string
 	Found    string
 }
@@ -30,6 +31,9 @@ func (e *SyntaxError) Error() string {
 	msg := fmt.Sprintf("syntax error at line %d, column %d: %s", e.Pos.Line, e.Pos.Col, e.Msg)
 	if len(e.Expected) > 0 {
 		msg += " (expected " + strings.Join(e.Expected, " or ") + ")"
+	}
+	if e.Hint != "" {
+		msg += " (" + e.Hint + ")"
 	}
 	return msg
 }
@@ -175,6 +179,14 @@ func (p *parser) fail(t *lexer.Token, msg string, expected ...string) {
 	panic(bailout{&SyntaxError{Pos: t.Pos, End: t.End, Msg: msg, Expected: expected, Found: found}})
 }
 
+func (p *parser) failWithHint(t *lexer.Token, msg, hint string) {
+	found := describe(t)
+	if msg == "" {
+		msg = "unexpected " + found
+	}
+	panic(bailout{&SyntaxError{Pos: t.Pos, End: t.End, Msg: msg, Hint: hint, Found: found}})
+}
+
 func (p *parser) failAt(pos lexer.Pos, msg string) {
 	panic(bailout{&SyntaxError{Pos: pos, End: pos, Msg: msg}})
 }
@@ -301,6 +313,14 @@ func (p *parser) pipeline(top bool) *ast.Pipeline {
 		pl.Commands = append(pl.Commands, defaultSearch(start, def))
 		p.addCommand(pl)
 	default:
+		if def != "" {
+			if bad, isSplunk, suggestions := p.leadingBadCommand(); bad {
+				if isSplunk {
+					p.command()
+				}
+				p.failWithHint(p.peek(), "unknown command "+strconv.Quote(p.peek().Text), strings.Join(suggestions, ", "))
+			}
+		}
 		pl.Commands = append(pl.Commands, p.sourceCommand(def))
 	}
 	for p.accept(lexer.Pipe) {

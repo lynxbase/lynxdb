@@ -59,7 +59,7 @@ func AsError(err error) (*Error, bool) {
 	}
 	var se *parser.SyntaxError
 	if errors.As(err, &se) {
-		return &Error{Kind: ErrSyntax, Pos: se.Pos, End: se.End, Msg: se.Msg, Expected: se.Expected}, true
+		return &Error{Kind: ErrSyntax, Pos: se.Pos, End: se.End, Msg: se.Msg, Hint: se.Hint, Expected: se.Expected}, true
 	}
 	return nil, false
 }
