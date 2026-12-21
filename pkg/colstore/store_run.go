@@ -427,7 +427,7 @@ func (g coreGate) leave() {
 	}
 }
 
-const parallelCoreReserve = 8 << 20
+const parallelCoreReserve = 16 << 20
 
 func (g coreGate) acquirer(budget *MergeBudget) func() (func(), bool) {
 	if g == nil {

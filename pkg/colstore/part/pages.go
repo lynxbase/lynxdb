@@ -94,7 +94,7 @@ var pageScratchPool = mem.Pool[pageScratch]{Reset: func(p *pageScratch) bool {
 	p.out = p.out[:0]
 	p.zbuf = p.zbuf[:0]
 
-	return cap(p.out)+cap(p.zbuf)+cap(p.bc.again) <= 16<<20
+	return cap(p.out)+cap(p.zbuf)+cap(p.bc.again) <= 8<<20
 }}
 
 // appendPages appends the values laid end to end in data, of the lengths
@@ -151,7 +151,6 @@ func (bc *blobCodec) appendPagesParallel(dst, data []byte, lens []int64, cuts []
 					}
 				}
 			}()
-			var encoded [maxPages][]byte
 			var pageWorker [maxPages]int
 			var pageOff [maxPages][2]int
 			var next atomic.Int32
@@ -191,7 +190,6 @@ func (bc *blobCodec) appendPagesParallel(dst, data []byte, lens []int64, cuts []
 			}
 			for i := range cuts {
 				out := workers[pageWorker[i]].out[pageOff[i][0]:pageOff[i][1]]
-				encoded[i] = out
 				pages = append(pages, out...)
 				sizes = append(sizes, len(out))
 			}

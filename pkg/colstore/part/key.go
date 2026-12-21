@@ -449,12 +449,10 @@ func (k *KeySamples) BoundCuts(n int) []Bound {
 	return cuts
 }
 
-// BoundAt returns the first sampled bound below which about rows rows lie, or
-// the open bound when there is none or when no row lies below it.
-func (k *KeySamples) BoundAt(rows int) Bound { return k.BoundNear(rows, 0) }
-
-// BoundNear is BoundAt that snaps to a sort-key change within tol rows of the
-// target position so small key values are not unnecessarily split across parts.
+// BoundNear returns the first sampled bound below which about rows rows lie,
+// snapping to a sort-key change within tol rows of the target position so small
+// key values are not unnecessarily split across parts, or the open bound when
+// there is none or when no row lies below it.
 func (k *KeySamples) BoundNear(rows, tol int) Bound {
 	i := sort.Search(len(k.samples), func(i int) bool { return 2*k.before[i]+int(k.samples[i].rows) >= 2*rows })
 	if i == len(k.samples) {

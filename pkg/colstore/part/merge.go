@@ -299,6 +299,7 @@ var mergerPool = mem.Pool[merger]{Reset: func(m *merger) bool {
 	if m.out != nil {
 		shred.Put(m.out)
 	}
+	clear(m.gatherWork)
 	*m = merger{
 		cursors: m.cursors[:0], tree: m.tree[:0], winners: m.winners[:0],
 		keyBuf: m.keyBuf[:0], times: m.times[:0], lastCols: m.lastCols,
@@ -626,11 +627,19 @@ func (c *mergeCursor) decodeWith(blk *Block, j int) error {
 	return err
 }
 
+const maxDecodeBlockBytes = 8 << 20
+
 var decodeBlockPool = mem.Pool[Block]{Reset: func(b *Block) bool {
 	b.part, b.data, b.dir, b.stats, b.cols, b.parsed = nil, nil, nil, nil, nil, nil
 	b.space, b.d, b.noAhead = nil, nil, false
+	d := &b.ownD
+	d.pages.body = nil
+	retained := cap(d.zbuf) + cap(d.page) + d.valid.Retained() +
+		4*(cap(b.pos)+cap(d.vals)+cap(d.codes32)+cap(d.valueOffsets)+
+			cap(d.pages.values)+cap(d.pages.sizes)+cap(d.pages.crcs)) +
+		8*cap(d.ints) + cap(d.codes8) + 2*cap(d.codes16)
 
-	return true
+	return retained <= maxDecodeBlockBytes
 }}
 
 // decodeKeys reads the columns that order the rows of the block and places

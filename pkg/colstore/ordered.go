@@ -129,7 +129,7 @@ func (s *Snapshot) PlanKeyRangesContext(ctx context.Context, key KeyFilter, grou
 			}
 			tail := st[len(st)-1]
 			_, last := tail.KeyRange()
-			if d := bytes.Compare(last, first); d < 0 || (d == 0 && (streamRuns[i] == item.run || tail.MaxTime <= p.MinTime)) {
+			if d := bytes.Compare(last, first); d < 0 || (d == 0 && ((item.run != 0 && streamRuns[i] == item.run) || tail.MaxTime <= p.MinTime)) {
 				plan.streams[i] = append(st, p)
 				streamRuns[i] = item.run
 				placed = true

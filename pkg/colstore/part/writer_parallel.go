@@ -8,6 +8,7 @@ import (
 
 	"github.com/lynxbase/lynxdb/internal/panicerr"
 	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
+	"github.com/lynxbase/lynxdb/pkg/mem"
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
 
@@ -16,7 +17,12 @@ const (
 	minParallelBlockBytes  = 256 << 10
 	bytesPerParallelWorker = 512 << 10
 	maxParallelColWorkers  = 8
+	maxColWorkerBytes      = 8 << 20
 )
+
+var colWorkerPool = mem.Pool[writerBuffers]{Reset: func(b *writerBuffers) bool {
+	return resetWriterBuffers(b, maxColWorkerBytes)
+}}
 
 type colEncodeResult struct {
 	worker       int16
@@ -151,7 +157,7 @@ func (w *Writer) writeColumnsParallel(b *shred.Batch, cols []*shred.Column, rows
 	var saved [maxParallelColWorkers]savedBufs
 	var ixTasks [maxParallelColWorkers][]int
 	for k := range numWorkers {
-		bufs := writerPool.Get()
+		bufs := colWorkerPool.Get()
 		bufs.block = bufs.block[:0]
 		bufs.stats = bufs.stats[:0]
 		bufs.ents = bufs.ents[:0]
@@ -196,7 +202,7 @@ func (w *Writer) writeColumnsParallel(b *shred.Batch, cols []*shred.Column, rows
 				bufs.timedRefs = saved[k].timed
 				bufs.ix.scales = saved[k].scales
 				workers[k].writerBuffers = nil
-				writerPool.Put(bufs)
+				colWorkerPool.Put(bufs)
 			}
 		}
 	}()
@@ -346,7 +352,6 @@ func (w *Writer) writeColumnsParallel(b *shred.Batch, cols []*shred.Column, rows
 		}
 	}
 
-	// Free helper core slots before deterministic assembly and block filtering.
 	releaseHelpers()
 
 	finalLen := preIndexBlockLen

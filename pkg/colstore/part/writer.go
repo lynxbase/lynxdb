@@ -319,7 +319,7 @@ type ownedTokens struct {
 // writerBuffers keeps.
 const maxWriterBytes = 64 << 20
 
-var writerPool = mem.Pool[writerBuffers]{Reset: func(b *writerBuffers) bool {
+func resetWriterBuffers(b *writerBuffers, limit int) bool {
 	// Directory entries, the indexed columns and the last timed column
 	// alias the values of the last batch; the columns keep their rows of
 	// entries for the next one.
@@ -335,10 +335,15 @@ var writerPool = mem.Pool[writerBuffers]{Reset: func(b *writerBuffers) bool {
 	b.dictw.w, b.dictw.l = nil, nil
 
 	e := &b.e
-	return cap(b.block)+cap(e.tmp)+cap(e.zbuf)+cap(e.pages)+cap(e.pageTable)+cap(e.plane)+
-		8*(cap(e.pageSizes)+cap(e.cuts)+cap(e.scaled)+cap(e.dists))+
+	return cap(b.block)+cap(b.stats)+cap(e.tmp)+cap(e.zbuf)+cap(e.pages)+cap(e.pageTable)+cap(e.plane)+
+		8*(cap(e.pageSizes)+cap(e.cuts)+cap(e.scaled)+cap(e.dists)+cap(b.parTasks)+cap(b.parOrder))+
+		48*cap(b.parResults)+
 		cap(b.dictBytes)+cap(b.filterData)+cap(b.pages)+8*cap(b.tokenKeys)+cap(b.dictw.pending)+cap(b.dictw.otherData)+
-		b.ix.held() <= maxWriterBytes
+		b.ix.held() <= limit
+}
+
+var writerPool = mem.Pool[writerBuffers]{Reset: func(b *writerBuffers) bool {
+	return resetWriterBuffers(b, maxWriterBytes)
 }}
 
 // errClosed reports a write to a writer after Close.

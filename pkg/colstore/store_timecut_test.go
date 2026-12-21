@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
+	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
 
@@ -250,5 +251,42 @@ func TestRangeMergeStealsInsideSingleKeyValue(t *testing.T) {
 	}
 	if maxRows > 4*minRows {
 		t.Fatalf("stolen parts violate 4x uniformity: min=%d max=%d", minRows, maxRows)
+	}
+}
+
+func TestPlanKeyRangesSeparatesOverlappingRunZeroParts(t *testing.T) {
+	t.Parallel()
+	writePart := func(ts0, ts1 int64) *part.Part {
+		b := shred.NewBatch(shred.Options{})
+		for _, ts := range []int64{ts0, ts1} {
+			if err := b.AddJSON(fmt.Appendf(nil, `{"ts":%d,"svc":"api"}`, ts), ts); err != nil {
+				t.Fatal(err)
+			}
+		}
+		b.SortBy([]string{"svc"})
+		var buf bytes.Buffer
+		w := part.NewWriter(&buf, part.Options{Ordered: true, SortKey: []string{"svc"}})
+		if err := w.WriteBatch(b); err != nil || w.Close() != nil {
+			t.Fatal("write part failed")
+		}
+		p, err := part.Open(buf.Bytes())
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		return p
+	}
+	p1 := writePart(100, 300)
+	p2 := writePart(200, 400)
+	tab := NewTable()
+	defer tab.Close()
+	if err := tab.Apply([]*Handle{NewHandle(p1, nil), NewHandle(p2, nil)}, nil); err != nil {
+		t.Fatal(err)
+	}
+	snap := tab.Snapshot()
+	defer snap.Release()
+	plan, ok := snap.PlanKeyRanges(KeyFilter{}, []string{"svc"})
+	if !ok || plan.Streams() != 2 {
+		t.Fatalf("PlanKeyRanges ok=%v streams=%d, want 2 streams for overlapping Run==0 parts", ok, plan.Streams())
 	}
 }
