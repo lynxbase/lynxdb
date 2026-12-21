@@ -382,3 +382,130 @@ func TestSampleMergeKeysBoundsBlockEdges(t *testing.T) {
 		t.Fatalf("got %d samples and %d bytes still held", len(s.samples), budget.held.Load())
 	}
 }
+
+func TestBoundCutsSplitSkewedSingleAndKeylessRuns(t *testing.T) {
+	t.Parallel()
+	rng := rand.New(rand.NewSource(204))
+	for _, tc := range []struct {
+		name    string
+		sortKey []string
+		single  bool
+	}{
+		{name: "first-key-heavy", sortKey: mergeKey},
+		{name: "single-key", sortKey: mergeKey, single: true},
+		{name: "no-sort-key", sortKey: nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var srcs []*Part
+			for src := range 4 {
+				all := shred.NewBatch(shred.Options{})
+				for seq := range 2400 {
+					svc := "alpha"
+					level := 1
+					var ts int64
+					if tc.single {
+						ts = int64(src*100 + seq*10 + rng.Intn(7))
+					} else if seq < 1500 {
+						// Earlier key "alpha" intentionally carries larger timestamps than "beta"
+						// to exercise mixed-key boundary blocks where minTime/maxTime cross.
+						svc = "alpha"
+						ts = 1_000_000 + int64(seq*10+rng.Intn(5))
+					} else if seq < 2200 {
+						svc = "beta"
+						ts = 10_000 + int64(seq*10+rng.Intn(5))
+					} else {
+						svc = fmt.Sprintf("svc-%02d", seq%8)
+						level = seq % 3
+						ts = 500_000 + int64(seq*10)
+					}
+					doc := fmt.Sprintf(`{"src":%d,"seq":%d,"svc":%q,"level":%d}`, src, seq, svc, level)
+					if err := all.AddJSON([]byte(doc), ts); err != nil {
+						t.Fatal(err)
+					}
+				}
+				all.SortBy(tc.sortKey)
+				var buf bytes.Buffer
+				w := NewWriter(&buf, Options{Ordered: true, SortKey: tc.sortKey})
+				blk := shred.NewBatch(shred.Options{})
+				for from := 0; from < all.Rows; from += 96 {
+					blk.Reset()
+					all.CopyRows(blk, from, min(from+96, all.Rows))
+					if err := w.WriteBatch(blk); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := w.Close(); err != nil {
+					t.Fatal(err)
+				}
+				p, err := Open(buf.Bytes())
+				if err != nil {
+					t.Fatal(err)
+				}
+				srcs = append(srcs, p)
+			}
+
+			var wholeBuf bytes.Buffer
+			ww := NewWriter(&wholeBuf, Options{Ordered: true, SortKey: tc.sortKey})
+			if err := Merge(ww, srcs, 128); err != nil || ww.Close() != nil {
+				t.Fatal("whole merge failed")
+			}
+			wholePart, err := Open(wholeBuf.Bytes())
+			if err != nil {
+				t.Fatal(err)
+			}
+			whole := decodeRows(t, wholePart)
+
+			samples := SampleKeys(srcs, 8)
+			if tc.name == "first-key-heavy" {
+				if keyCuts := samples.Cuts(8); len(keyCuts) == 0 {
+					t.Fatal("Cuts stopped at nil when the first key exceeded one range share")
+				}
+			}
+			cuts := samples.BoundCuts(8)
+			if len(cuts) != 7 {
+				t.Fatalf("got %d bound cuts, want 7", len(cuts))
+			}
+			var joined []mergedRow
+			minRows, maxRows := len(whole), 0
+			for i := 0; i <= len(cuts); i++ {
+				var lo, hi Bound
+				if i > 0 {
+					lo = cuts[i-1]
+				}
+				if i < len(cuts) {
+					hi = cuts[i]
+				}
+				if i > 0 && i < len(cuts) && lo.Compare(hi) >= 0 {
+					t.Fatalf("cuts %d and %d are not strictly ascending", i-1, i)
+				}
+				if _, err := EstimateMergeBounds(srcs, lo, hi, false); err != nil {
+					t.Fatal(err)
+				}
+				var buf bytes.Buffer
+				w := NewWriter(&buf, Options{Ordered: true, SortKey: tc.sortKey})
+				if err := MergeBounds(w, srcs, 128, lo, hi); err != nil || w.Close() != nil {
+					t.Fatal("range merge failed")
+				}
+				p, err := Open(buf.Bytes())
+				if err != nil {
+					t.Fatal(err)
+				}
+				partRows := decodeRows(t, p)
+				minRows = min(minRows, len(partRows))
+				maxRows = max(maxRows, len(partRows))
+				joined = append(joined, partRows...)
+			}
+			if len(joined) != len(whole) {
+				t.Fatalf("ranges hold %d rows, want %d", len(joined), len(whole))
+			}
+			for i := range whole {
+				if joined[i].text != whole[i].text || joined[i].time != whole[i].time {
+					t.Fatalf("row %d mismatch:\n got  %s @%d\n want %s @%d", i, joined[i].text, joined[i].time, whole[i].text, whole[i].time)
+				}
+			}
+			if maxRows > 2*minRows {
+				t.Fatalf("unbalanced ranges: min=%d max=%d", minRows, maxRows)
+			}
+		})
+	}
+}

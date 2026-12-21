@@ -1,10 +1,8 @@
 package part
 
 import (
-	"bytes"
 	"math"
 	"math/bits"
-	"sort"
 	"unsafe"
 
 	"github.com/lynxbase/lynxdb/pkg/vec"
@@ -86,10 +84,6 @@ func (m *merger) planShared() error {
 		c.need = grow(c.need, len(p.paths))
 		clear(c.need)
 		c.needs = 0
-		c.firstBlock, c.endBlock = c.block, p.NumBlocks()
-		if m.hi != nil {
-			c.endBlock = c.firstBlock + sort.Search(c.endBlock-c.firstBlock, func(i int) bool { return bytes.Compare(p.firstKeys[c.firstBlock+i], m.hi) >= 0 })
-		}
 		// A merge of some of the blocks of a part needs the strings of the
 		// codes that those hold, which it reads for that.
 		whole := c.firstBlock == 0 && c.endBlock == p.NumBlocks()

@@ -32,16 +32,24 @@ func MergeRange(w *Writer, srcs []*Part, blockRows int, lo, hi []byte) error {
 	return MergeRangeLimit(w, srcs, blockRows, lo, hi, nil)
 }
 
+// MergeBounds is Merge restricted to the rows at or above lo and below hi in
+// (sort key, timestamp) order; an empty bound is open.
+func MergeBounds(w *Writer, srcs []*Part, blockRows int, lo, hi Bound) error {
+	return MergeBoundsLimit(w, srcs, blockRows, lo, hi, nil)
+}
+
 // RangeLimit lets another goroutine take the end of the range of a merge
-// under way: Lower moves the merge's upper bound down to a key that it has
-// not reached, and the caller merges the rest of the range itself.
+// under way: Lower or LowerBound moves the merge's upper bound down to a
+// position that it has not reached, and the caller merges the rest of the
+// range itself.
 type RangeLimit struct {
-	rows    atomic.Int64
-	pending atomic.Bool
-	mu      sync.Mutex
-	offer   []byte
-	answer  chan bool
-	ended   bool
+	rows     atomic.Int64
+	pending  atomic.Bool
+	mu       sync.Mutex
+	offer    Bound
+	hasOffer bool
+	answer   chan bool
+	ended    bool
 }
 
 // Rows returns the rows that the merge has written so far.
@@ -50,14 +58,27 @@ func (l *RangeLimit) Rows() int64 { return l.rows.Load() }
 // Lower asks the merge to end below key and reports whether it will; it
 // refuses once it has passed key or has ended.
 func (l *RangeLimit) Lower(key []byte) bool {
+	if key == nil {
+		return false
+	}
+
+	return l.LowerBound(KeyBound(key))
+}
+
+// LowerBound asks the merge to end below bound and reports whether it will; it
+// refuses once it has passed bound or has ended.
+func (l *RangeLimit) LowerBound(bound Bound) bool {
+	if bound.Empty() {
+		return false
+	}
 	answer := make(chan bool, 1)
 	l.mu.Lock()
-	if l.ended || l.offer != nil {
+	if l.ended || l.hasOffer {
 		l.mu.Unlock()
 
 		return false
 	}
-	l.offer, l.answer = key, answer
+	l.offer, l.hasOffer, l.answer = bound, true, answer
 	l.pending.Store(true)
 	l.mu.Unlock()
 
@@ -65,12 +86,12 @@ func (l *RangeLimit) Lower(key []byte) bool {
 }
 
 // take answers the offer with what lower makes of it.
-func (l *RangeLimit) take(lower func(key []byte) bool) {
+func (l *RangeLimit) take(lower func(bound Bound) bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.offer != nil {
+	if l.hasOffer {
 		l.answer <- lower(l.offer)
-		l.offer, l.answer = nil, nil
+		l.offer, l.hasOffer, l.answer = Bound{}, false, nil
 	}
 	l.pending.Store(false)
 }
@@ -84,9 +105,9 @@ func (l *RangeLimit) end() {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.ended = true
-	if l.offer != nil {
+	if l.hasOffer {
 		l.answer <- false
-		l.offer, l.answer = nil, nil
+		l.offer, l.hasOffer, l.answer = Bound{}, false, nil
 	}
 	l.pending.Store(false)
 }
@@ -94,6 +115,12 @@ func (l *RangeLimit) end() {
 // MergeRangeLimit is MergeRange whose upper bound limit, when not nil, can
 // lower while it runs.
 func MergeRangeLimit(w *Writer, srcs []*Part, blockRows int, lo, hi []byte, limit *RangeLimit) error {
+	return MergeBoundsLimit(w, srcs, blockRows, KeyBound(lo), KeyBound(hi), limit)
+}
+
+// MergeBoundsLimit is MergeBounds whose upper bound limit, when not nil, can
+// lower while it runs.
+func MergeBoundsLimit(w *Writer, srcs []*Part, blockRows int, lo, hi Bound, limit *RangeLimit) error {
 	if limit != nil {
 		defer limit.end()
 	}
@@ -107,6 +134,9 @@ func MergeRangeLimit(w *Writer, srcs []*Part, blockRows int, lo, hi []byte, limi
 		if !p.Ordered() || !slices.Equal(p.SortKey(), w.opts.SortKey) {
 			return ErrSortKey
 		}
+	}
+	if !lo.Empty() && !hi.Empty() && lo.Compare(hi) >= 0 {
+		return nil
 	}
 	m := mergerPool.Get()
 	// A failed merge never reaches Writer.Close. Release its dictionary
@@ -124,24 +154,30 @@ func MergeRangeLimit(w *Writer, srcs []*Part, blockRows int, lo, hi []byte, limi
 	if w.opts.MergeBytes > 0 && int64(m.out.Retained()) > w.opts.MergeBytes/2 {
 		m.out = shred.NewBatch(shred.Options{})
 	}
+	type cursorRange struct {
+		src        int
+		first, end int
+	}
+	var active []cursorRange
 	for i, p := range srcs {
-		// A part whose keys all lie outside the range is not read at all.
-		if first, last := p.KeyRange(); (hi != nil && bytes.Compare(first, hi) >= 0) || (lo != nil && bytes.Compare(last, lo) < 0) {
+		first, end := p.BlocksInBounds(lo, hi)
+		if first == end {
 			continue
 		}
-		c := cursorPool.Get()
-		c.src = i
-		m.cursors = append(m.cursors, c)
+		active = append(active, cursorRange{src: i, first: first, end: end})
 	}
 	// A run may have many parts but only the ones in this range share
 	// its reservation. Keep their buffers when the other parts are disjoint.
-	perCursor := w.opts.MergeBytes / int64(max(1, len(m.cursors)))
-	for _, c := range m.cursors {
-		p := srcs[c.src]
+	perCursor := w.opts.MergeBytes / int64(max(1, len(active)))
+	for _, cr := range active {
+		c := cursorPool.Get()
+		c.src = cr.src
+		m.cursors = append(m.cursors, c)
+		p := srcs[cr.src]
 		if w.opts.MergeBytes > 0 && c.retained > perCursor {
-			*c = mergeCursor{src: c.src}
+			*c = mergeCursor{src: cr.src}
 		}
-		c.part, c.block, c.taken = p, firstMergeBlock(p, lo)-1, 0
+		c.part, c.firstBlock, c.endBlock, c.block, c.taken = p, cr.first, cr.end, cr.first-1, 0
 		c.blk.share(&m.space)
 		c.pathMap = grow(c.pathMap, len(p.paths))
 		for j := range c.pathMap {
@@ -189,7 +225,7 @@ const noPath = ^uint32(0)
 // merger is the state of one merge, reused between merges.
 type merger struct {
 	w         *Writer
-	lo, hi    []byte
+	lo, hi    Bound
 	limit     *RangeLimit
 	blockRows int
 	out       *shred.Batch
@@ -203,9 +239,11 @@ type merger struct {
 	// half of blockRows.
 	blocks, short int
 	// copied is the source of the last block written when it was copied as
-	// stored, and nil otherwise.
+	// stored, and nil otherwise; lastTime bounds the timestamp of the last
+	// row written so far.
 	copied      *Part
 	copiedBlock int
+	lastTime    int64
 	keyBuf      []byte
 	times       []int64
 	last        Block
@@ -411,7 +449,7 @@ func (p *Part) upperKey(i int) []byte {
 func (c *mergeCursor) advance(m *merger) {
 	c.block++
 	p := c.part
-	if c.block >= p.NumBlocks() || (m.hi != nil && bytes.Compare(p.firstKeys[c.block], m.hi) >= 0) {
+	if c.block >= c.endBlock || blockAtLeast(p, c.block, m.hi) {
 		c.done = true
 
 		return
@@ -567,10 +605,10 @@ func (c *mergeCursor) decodeKeys(m *merger) error {
 
 	c.state = cursorKeys
 	c.pos, c.end = 0, c.blk.Rows
-	if m.lo != nil && bytes.Compare(p.firstKeys[c.block], m.lo) < 0 {
+	if _, minT, _ := p.BlockStats(c.block); !RowAtLeast(p.firstKeys[c.block], minT, m.lo) {
 		c.pos = c.search(m, m.lo)
 	}
-	if m.hi != nil && bytes.Compare(p.upperKey(c.block), m.hi) >= 0 {
+	if blockMayReach(p, c.block, m.hi) {
 		c.end = c.search(m, m.hi)
 	}
 	if c.pos < c.end {
@@ -614,11 +652,11 @@ func (c *mergeCursor) keyColumn(k, row int) *vec.Column {
 	return nil
 }
 
-// search returns the first row of the block whose sort key is not below
-// bound.
-func (c *mergeCursor) search(m *merger, bound []byte) int {
+// search returns the first row of the block whose (sort key, timestamp) is not
+// below bound.
+func (c *mergeCursor) search(m *merger, bound Bound) int {
 	return sort.Search(c.blk.Rows, func(row int) bool {
-		return bytes.Compare(c.rowKey(m, row), bound) >= 0
+		return RowAtLeast(c.rowKey(m, row), c.times.Int(row), bound)
 	})
 }
 
@@ -994,6 +1032,13 @@ func (m *merger) advance(i int32, c *mergeCursor) {
 	}
 }
 
+// finishCursor releases cursor i after it reaches m.hi inside a block.
+func (m *merger) finishCursor(i int32, c *mergeCursor) {
+	c.done = true
+	m.cursors[i] = exhausted
+	cursorPool.Put(c)
+}
+
 func (m *merger) run() error {
 	m.build()
 	streak := int32(-1)
@@ -1018,8 +1063,14 @@ func (m *merger) run() error {
 					return err
 				}
 			}
-			if copied || c.pos == c.end {
+			if copied {
 				m.advance(wi, c)
+			} else if c.pos == c.end {
+				if c.end < c.blk.Rows {
+					m.finishCursor(wi, c)
+				} else {
+					m.advance(wi, c)
+				}
 			}
 			m.replay(wi)
 
@@ -1045,7 +1096,11 @@ func (m *merger) run() error {
 			}
 		}
 		if c.pos == c.end {
-			m.advance(wi, c)
+			if c.end < c.blk.Rows {
+				m.finishCursor(wi, c)
+			} else {
+				m.advance(wi, c)
+			}
 		} else {
 			c.place()
 		}
@@ -1070,6 +1125,7 @@ func (m *merger) flush() error {
 		return err
 	}
 	m.copied = nil
+	m.lastTime = m.out.Times[m.out.Rows-1]
 	err := m.w.WriteBatch(m.out)
 	if m.limit != nil {
 		m.limit.rows.Add(int64(m.out.Rows))
@@ -1079,32 +1135,42 @@ func (m *merger) flush() error {
 	return err
 }
 
-// lower makes key the upper bound of the merge when no row at or above it
+// lower makes bound the upper bound of the merge when no row at or above it
 // has been taken yet, and reports whether it did.
-func (m *merger) lower(key []byte) bool {
-	if (m.hi != nil && bytes.Compare(key, m.hi) >= 0) || (m.lo != nil && bytes.Compare(key, m.lo) <= 0) {
+func (m *merger) lower(bound Bound) bool {
+	if bound.Empty() || (!m.hi.Empty() && bound.Compare(m.hi) >= 0) || (!m.lo.Empty() && bound.Compare(m.lo) <= 0) {
 		return false
 	}
-	// A copied block leaves a bound on its last key, which is as good.
-	last := m.w.lastKey
+	// A copied block leaves a bound on its last key and timestamp, which is as good.
+	lastKey, lastTime := m.w.lastKey, m.lastTime
 	if m.out.Rows > 0 {
-		last = AppendRowKey(nil, m.out, m.w.opts.SortKey, m.out.Rows-1)
+		m.keyBuf = AppendRowKey(m.keyBuf[:0], m.out, m.w.opts.SortKey, m.out.Rows-1)
+		lastKey, lastTime = m.keyBuf, m.out.Times[m.out.Rows-1]
 	}
-	if (m.out.Rows > 0 || m.w.rows > 0) && bytes.Compare(last, key) >= 0 {
+	if (m.out.Rows > 0 || m.w.rows > 0) && RowAtLeast(lastKey, lastTime, bound) {
 		return false
 	}
-	m.hi = key
+	m.hi = bound
 	for i, c := range m.cursors {
 		if c.done {
 			continue
 		}
-		if c.state != cursorBound && bytes.Compare(c.part.upperKey(c.block), key) >= 0 {
-			// Every row before pos is below key, so the end stays at or
+		_, end := c.part.BlocksInBounds(m.lo, bound)
+		c.endBlock = min(c.endBlock, max(c.block, end))
+		if c.state != cursorBound && blockMayReach(c.part, c.block, bound) {
+			// Every row before pos is below bound, so the end stays at or
 			// after it.
-			c.end = max(c.pos, c.search(m, key))
+			c.end = max(c.pos, c.search(m, bound))
 		}
-		if (c.state == cursorBound && bytes.Compare(c.key, key) >= 0) || (c.state != cursorBound && c.pos == c.end) {
-			m.advance(int32(i), c)
+		switch {
+		case c.state == cursorBound && (c.block >= c.endBlock || blockAtLeast(c.part, c.block, bound)):
+			m.finishCursor(int32(i), c)
+		case c.state != cursorBound && c.pos == c.end:
+			if c.end < c.blk.Rows {
+				m.finishCursor(int32(i), c)
+			} else {
+				m.advance(int32(i), c)
+			}
 		}
 	}
 	m.build()
@@ -1117,12 +1183,12 @@ func (m *merger) lower(key []byte) bool {
 // other cursors, and reports whether it did.
 func (m *merger) copyBlock(wi int32, c *mergeCursor) (bool, error) {
 	p, b := c.part, c.block
-	rows, _, maxTime := p.BlockStats(b)
+	rows, minTime, maxTime := p.BlockStats(b)
 	if rows > m.blockRows || !m.w.copies(p, b) {
 		return false, nil
 	}
 	first, upper := p.firstKeys[b], p.upperKey(b)
-	if (m.lo != nil && bytes.Compare(first, m.lo) < 0) || (m.hi != nil && bytes.Compare(upper, m.hi) >= 0) {
+	if !RowAtLeast(first, minTime, m.lo) || blockMayReach(p, b, m.hi) {
 		return false, nil
 	}
 	if other := m.challenger(wi); other != nil {
@@ -1174,7 +1240,7 @@ func (m *merger) copyBlock(wi int32, c *mergeCursor) (bool, error) {
 	if m.limit != nil {
 		m.limit.rows.Add(int64(rows))
 	}
-	m.copied, m.copiedBlock = p, b
+	m.copied, m.copiedBlock, m.lastTime = p, b, maxTime
 
 	return true, nil
 }
