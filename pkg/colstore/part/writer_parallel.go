@@ -8,6 +8,7 @@ import (
 
 	"github.com/lynxbase/lynxdb/internal/panicerr"
 	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
+	"github.com/lynxbase/lynxdb/pkg/colstore/tokenfilter"
 	"github.com/lynxbase/lynxdb/pkg/mem"
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
@@ -28,12 +29,16 @@ type colEncodeResult struct {
 	worker       int16
 	hasTokens    bool
 	sharedFilter bool
+	ngOverflow   bool
 	entIdx       int32
 	ixColIdx     int32
 	chunkFrom    int
 	chunkTo      int
 	tokFrom      int
 	tokTo        int
+	ngFrom       int
+	ngTo         int
+	ngChars      tokenfilter.ByteMask
 	idxFrom      int
 	idxTo        int
 }
@@ -163,6 +168,8 @@ func (w *Writer) writeColumnsParallel(b *shred.Batch, cols []*shred.Column, rows
 		bufs.ents = bufs.ents[:0]
 		bufs.tokenKeys = bufs.tokenKeys[:0]
 		bufs.owned = bufs.owned[:0]
+		bufs.ngramKeys = bufs.ngramKeys[:0]
+		bufs.ownedNgrams = bufs.ownedNgrams[:0]
 		saved[k] = savedBufs{
 			sums:     bufs.sums,
 			presence: bufs.presenceGroups,
@@ -225,12 +232,16 @@ func (w *Writer) writeColumnsParallel(b *shred.Batch, cols []*shred.Column, rows
 				worker:       int16(workerID),
 				hasTokens:    wk.lastHasToks,
 				sharedFilter: wk.lastSharedFilter,
+				ngOverflow:   wk.lastNgOverflow,
 				entIdx:       int32(len(wk.ents) - 1),
 				ixColIdx:     -1,
 				chunkFrom:    chunkFrom,
 				chunkTo:      len(wk.block),
 				tokFrom:      wk.lastTokFrom,
 				tokTo:        wk.lastTokTo,
+				ngFrom:       wk.lastNgFrom,
+				ngTo:         wk.lastNgTo,
+				ngChars:      wk.lastNgChars,
 			}
 			if len(wk.ix.cols) > ixBefore {
 				res.ixColIdx = int32(ixBefore)
@@ -391,9 +402,21 @@ func (w *Writer) writeColumnsParallel(b *shred.Batch, cols []*shred.Column, rows
 			keys := wk.tokenKeys[res.tokFrom:res.tokTo]
 			if res.sharedFilter {
 				w.tokens.Add(keys)
+				if !w.opts.NoNgramFilter {
+					w.sharedNgrams.MergeRaw(res.ngOverflow, res.ngChars, wk.ngramKeys[res.ngFrom:res.ngTo])
+				}
 			} else {
 				w.tokenKeys = append(w.tokenKeys, keys...)
 				w.owned = append(w.owned, ownedTokens{path: ent.pathID, kind: ent.kind, end: len(w.tokenKeys)})
+				if !w.opts.NoNgramFilter {
+					if res.ngOverflow {
+						w.ngramKeys = res.ngChars.AppendHashes(w.ngramKeys)
+						w.ownedNgrams = append(w.ownedNgrams, ownedNgramFilter{path: ent.pathID, kind: ent.kind, charsOnly: true, end: len(w.ngramKeys)})
+					} else {
+						w.ngramKeys = append(w.ngramKeys, wk.ngramKeys[res.ngFrom:res.ngTo]...)
+						w.ownedNgrams = append(w.ownedNgrams, ownedNgramFilter{path: ent.pathID, kind: ent.kind, end: len(w.ngramKeys)})
+					}
+				}
 			}
 		}
 	}

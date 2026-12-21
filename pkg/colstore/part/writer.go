@@ -29,6 +29,9 @@ type Options struct {
 	Codec Codec
 	// NoTokenFilter leaves blocks without a token filter.
 	NoTokenFilter bool
+	// NoNgramFilter leaves blocks without per-block n-gram filters while
+	// keeping word, prefix, and numeric token filters.
+	NoNgramFilter bool
 	// NoWordIndex leaves the large text columns of blocks without lists of
 	// their words; their token filters stay.
 	NoWordIndex bool
@@ -177,6 +180,9 @@ type Writer struct {
 
 	parallelCol                   bool
 	lastTokFrom, lastTokTo        int
+	lastNgFrom, lastNgTo          int
+	lastNgOverflow                bool
+	lastNgChars                   tokenfilter.ByteMask
 	lastSharedFilter, lastHasToks bool
 
 	// Close hands the buffers on to the next writer.
@@ -268,12 +274,16 @@ type writerBuffers struct {
 	// owned locates them, until the block's filters are built.
 	column         tokenfilter.Set
 	tokens         tokenfilter.Set
+	colNgrams      tokenfilter.NgramCollector
+	sharedNgrams   tokenfilter.NgramCollector
 	numTokens      tokenfilter.Set
 	colNums        tokenfilter.Set
 	blockNumRanges [][2]uint64
 	hashes         []uint64
 	tokenKeys      []uint64
 	owned          []ownedTokens
+	ngramKeys      []uint64
+	ownedNgrams    []ownedNgramFilter
 	// filterData holds the filters of the group being built, end to end, and
 	// pages the group as it is written.
 	filterData []byte
@@ -315,6 +325,16 @@ type ownedTokens struct {
 	end  int
 }
 
+// ownedNgramFilter names a column that gets an n-gram filter of its own,
+// whether it fell back to 1-byte character hashes, and the end of its hashes
+// in ngramKeys.
+type ownedNgramFilter struct {
+	path      uint32
+	kind      vec.Kind
+	charsOnly bool
+	end       int
+}
+
 // maxWriterBytes bounds the block and compression buffers a pooled
 // writerBuffers keeps.
 const maxWriterBytes = 64 << 20
@@ -337,8 +357,10 @@ func resetWriterBuffers(b *writerBuffers, limit int) bool {
 	e := &b.e
 	return cap(b.block)+cap(b.stats)+cap(e.tmp)+cap(e.zbuf)+cap(e.pages)+cap(e.pageTable)+cap(e.plane)+
 		8*(cap(e.pageSizes)+cap(e.cuts)+cap(e.scaled)+cap(e.dists)+cap(b.parTasks)+cap(b.parOrder))+
-		48*cap(b.parResults)+
-		cap(b.dictBytes)+cap(b.filterData)+cap(b.pages)+8*cap(b.tokenKeys)+cap(b.dictw.pending)+cap(b.dictw.otherData)+
+		96*cap(b.parResults)+
+		cap(b.dictBytes)+cap(b.filterData)+cap(b.pages)+8*(cap(b.tokenKeys)+cap(b.ngramKeys))+
+		b.colNgrams.CapBytes()+b.sharedNgrams.CapBytes()+
+		cap(b.dictw.pending)+cap(b.dictw.otherData)+
 		b.ix.held() <= limit
 }
 
@@ -468,9 +490,11 @@ func (w *Writer) WriteBatch(b *shred.Batch) error {
 	w.block = w.block[:0]
 	w.ents = w.ents[:0]
 	w.tokens.Reset()
+	w.sharedNgrams.Reset(maxColumnNgrams)
 	w.numTokens.Reset()
 	w.blockNumRanges = w.blockNumRanges[:0]
 	w.tokenKeys, w.owned = w.tokenKeys[:0], w.owned[:0]
+	w.ngramKeys, w.ownedNgrams = w.ngramKeys[:0], w.ownedNgrams[:0]
 	w.timedRefs = w.timedRefs[:0]
 
 	minT, maxT := vec.MinMaxInt64(b.Times)
@@ -567,6 +591,13 @@ func (w *Writer) filterColumn(path uint32, kind vec.Kind, encoded int) {
 		w.lastTokFrom = len(w.tokenKeys)
 		w.tokenKeys = append(w.tokenKeys, keys...)
 		w.lastTokTo = len(w.tokenKeys)
+		w.lastNgFrom = len(w.ngramKeys)
+		w.lastNgOverflow = w.colNgrams.Overflowed()
+		w.lastNgChars = w.colNgrams.Chars()
+		if !w.opts.NoNgramFilter && !w.lastNgOverflow {
+			w.ngramKeys = append(w.ngramKeys, w.colNgrams.Keys()...)
+		}
+		w.lastNgTo = len(w.ngramKeys)
 		w.lastSharedFilter = encoded < w.columnBytes
 		w.lastHasToks = true
 
@@ -574,11 +605,23 @@ func (w *Writer) filterColumn(path uint32, kind vec.Kind, encoded int) {
 	}
 	if encoded < w.columnBytes {
 		w.tokens.Add(keys)
+		if !w.opts.NoNgramFilter {
+			w.sharedNgrams.Merge(&w.colNgrams)
+		}
 
 		return
 	}
 	w.tokenKeys = append(w.tokenKeys, keys...)
 	w.owned = append(w.owned, ownedTokens{path: path, kind: kind, end: len(w.tokenKeys)})
+	if !w.opts.NoNgramFilter {
+		if w.colNgrams.Overflowed() {
+			w.ngramKeys = w.colNgrams.Chars().AppendHashes(w.ngramKeys)
+			w.ownedNgrams = append(w.ownedNgrams, ownedNgramFilter{path: path, kind: kind, charsOnly: true, end: len(w.ngramKeys)})
+		} else {
+			w.ngramKeys = append(w.ngramKeys, w.colNgrams.Keys()...)
+			w.ownedNgrams = append(w.ownedNgrams, ownedNgramFilter{path: path, kind: kind, end: len(w.ngramKeys)})
+		}
+	}
 }
 
 // filterBlock builds the filters of the block being written from the tokens
@@ -591,6 +634,17 @@ func (w *Writer) filterBlock(entry []byte) {
 	// A block without string tokens still carries an empty shared string
 	// filter when no column has its own filter.
 	rest := len(shared) > 0 || len(w.owned) == 0
+	var sharedNgramKeys []uint64
+	sharedNgramFlags := filterNgram
+	if !w.opts.NoNgramFilter && rest {
+		if w.sharedNgrams.Overflowed() {
+			w.hashes = w.sharedNgrams.Chars().AppendHashes(w.hashes[:0])
+			sharedNgramKeys = w.hashes
+			sharedNgramFlags |= filterCharsOnly
+		} else {
+			sharedNgramKeys = w.sharedNgrams.Keys()
+		}
+	}
 	total, start := 0, 0
 	if rest {
 		total = singleStripe(len(shared), tokenfilter.SharedFalse)
@@ -601,6 +655,16 @@ func (w *Writer) filterBlock(entry []byte) {
 	for _, o := range w.owned {
 		total += singleStripe(o.end-start, tokenfilter.ColumnFalse)
 		start = o.end
+	}
+	if !w.opts.NoNgramFilter {
+		ngStart := 0
+		for _, ng := range w.ownedNgrams {
+			total += singleStripe(ng.end-ngStart, tokenfilter.NgramFalse)
+			ngStart = ng.end
+		}
+		if rest {
+			total += singleStripe(len(sharedNgramKeys), tokenfilter.NgramFalse)
+		}
 	}
 	// The cells of a filter are a power of two, and so are the stripes
 	// that cut them.
@@ -626,6 +690,20 @@ func (w *Writer) filterBlock(entry []byte) {
 	if len(numKeys) > 0 {
 		w.appendFilter(noPath, vec.KindInt, numKeys, 0)
 	}
+	if !w.opts.NoNgramFilter {
+		ngStart := 0
+		for _, ng := range w.ownedNgrams {
+			flags := filterNgram
+			if ng.charsOnly {
+				flags |= filterCharsOnly
+			}
+			w.appendFilter(ng.path, ng.kind, w.ngramKeys[ngStart:ng.end], flags)
+			ngStart = ng.end
+		}
+		if rest {
+			w.appendFilter(noPath, 0, sharedNgramKeys, sharedNgramFlags)
+		}
+	}
 }
 
 // singleStripe returns the filter blocks of a filter of tokens hashes at
@@ -641,7 +719,10 @@ func singleStripe(tokens int, rate float64) int {
 // that have none (kind 0) or its numeric columns (kind KindInt).
 func (w *Writer) appendFilter(path uint32, kind vec.Kind, keys []uint64, flags uint8) {
 	rate := tokenfilter.ColumnFalse
-	if path == noPath {
+	switch {
+	case flags&filterNgram != 0:
+		rate = tokenfilter.NgramFalse
+	case path == noPath:
 		rate = tokenfilter.SharedFalse
 	}
 	cells := tokenfilter.Cells(len(keys), w.stripes)
@@ -694,7 +775,11 @@ func (w *Writer) closeGroup(last bool) {
 	slices.SortStableFunc(order, func(a, b int32) int {
 		x, y := entries[int(a)*filterEntrySize:], entries[int(b)*filterEntrySize:]
 
-		return cmp.Or(cmp.Compare(binary.LittleEndian.Uint32(x), binary.LittleEndian.Uint32(y)), cmp.Compare(x[4], y[4]))
+		return cmp.Or(
+			cmp.Compare(x[6]&filterNgram, y[6]&filterNgram),
+			cmp.Compare(binary.LittleEndian.Uint32(x), binary.LittleEndian.Uint32(y)),
+			cmp.Compare(x[4], y[4]),
+		)
 	})
 	before := uint32(0)
 	for _, i := range order {
@@ -743,7 +828,8 @@ func (w *Writer) writePages(pages []byte) {
 // another level. A block that stores columns as codes of the dictionaries of
 // src is copied with the codes of w's, when w shares those columns too.
 func (w *Writer) copies(src *Part, i int) bool {
-	return src.hasNumPruning && w.opts.Level != LevelCompact && w.opts.Codec == CodecZstd &&
+	return src.hasNumPruning && (w.opts.NoTokenFilter || src.hasNgrams == !w.opts.NoNgramFilter) &&
+		w.opts.Level != LevelCompact && w.opts.Codec == CodecZstd &&
 		(w.opts.NoTokenFilter || len(src.groups) > 0) && (w.opts.Stored == nil || w.opts.Stored(src)) &&
 		((w.planned == 0 && src.dicts == nil) || w.sharesAlike(src, i))
 }
@@ -991,6 +1077,7 @@ func (w *Writer) encodeColumn(c *shred.Column, rows int, shared int32) {
 		}
 	case vec.KindString, vec.KindVariant:
 		w.column.Reset()
+		w.colNgrams.Reset(maxColumnNgrams)
 		w.wordless = w.noWords[ent.pathID]
 		size := 0
 		pairs := len(w.ix.pairTokens)

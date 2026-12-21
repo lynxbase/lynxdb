@@ -237,8 +237,14 @@ func appendCanon(dst, token []byte) []byte {
 // cardinality bound, along with the ByteMask of all canonical token bytes seen.
 // Once the distinct 4-gram count exceeds limit (when limit > 0), it stops
 // hashing 4-grams and tracks only the ByteMask.
+//
+// Slots are tagged by a 32-bit generation counter so Reset is O(1) without
+// zeroing the 64K-entry hash table between columns or after overflow.
 type NgramCollector struct {
-	set      Set
+	slots    []uint64
+	gens     []uint32
+	keys     []uint64
+	gen      uint32
 	chars    ByteMask
 	limit    int
 	overflow bool
@@ -248,66 +254,119 @@ type NgramCollector struct {
 // Reset clears the collector for a new column or block with the given distinct
 // 4-gram cap (0 means unbounded).
 func (c *NgramCollector) Reset(limit int) {
-	c.set.Reset()
+	c.bumpGen()
+	c.keys = c.keys[:0]
 	c.chars = ByteMask{}
 	c.limit = limit
 	c.overflow = false
+}
+
+func (c *NgramCollector) bumpGen() {
+	c.gen++
+	if c.gen == 0 {
+		clear(c.gens)
+		c.gen = 1
+	}
 }
 
 // Overflowed reports whether distinct 4-grams exceeded the collector's limit.
 func (c *NgramCollector) Overflowed() bool { return c.overflow }
 
 // Keys returns the distinct 4-gram hashes collected when !Overflowed().
-func (c *NgramCollector) Keys() []uint64 { return c.set.Keys() }
+func (c *NgramCollector) Keys() []uint64 { return c.keys }
 
 // Chars returns the mask of all canonical token bytes seen.
 func (c *NgramCollector) Chars() ByteMask { return c.chars }
 
 // HasData reports whether any token byte or n-gram was recorded.
 func (c *NgramCollector) HasData() bool {
-	return len(c.set.Keys()) > 0 || (c.overflow && !c.chars.IsEmpty())
+	return len(c.keys) > 0 || (c.overflow && !c.chars.IsEmpty())
 }
 
 // CapBytes returns the approximate heap capacity retained by c.
 func (c *NgramCollector) CapBytes() int {
-	return 8*(cap(c.set.slots)+cap(c.set.keys)) + cap(c.canonBuf)
+	return 8*(cap(c.slots)+cap(c.keys)) + 4*cap(c.gens) + cap(c.canonBuf)
 }
 
-func (c *NgramCollector) addGram(w uint32) {
+func (c *NgramCollector) addHash(h uint64) {
 	if c.overflow {
 		return
 	}
-	c.set.AddOne(NgramHashWord(w))
-	if c.limit > 0 && len(c.set.keys) > c.limit {
-		c.overflow = true
-		c.set.Reset()
+	if h == 0 {
+		h = 1
+	}
+	if 2*(len(c.keys)+1) > len(c.slots) {
+		c.grow()
+	}
+	mask := uint64(len(c.slots) - 1)
+	gen := c.gen
+	for i := h & mask; ; i = (i + 1) & mask {
+		if c.gens[i] != gen {
+			c.gens[i] = gen
+			c.slots[i] = h
+			c.keys = append(c.keys, h)
+			if c.limit > 0 && len(c.keys) > c.limit {
+				c.overflow = true
+				c.bumpGen()
+				c.keys = c.keys[:0]
+			}
+
+			return
+		}
+		if c.slots[i] == h {
+			return
+		}
+	}
+}
+
+func (c *NgramCollector) grow() {
+	size := max(2048, 2*len(c.slots))
+	if c.limit > 0 && size < 2*c.limit && len(c.slots) >= 4096 {
+		// Jump directly to the steady-state 2*limit table (64K slots for 32K limit)
+		// to skip intermediate rehashes on large columns.
+		size = 1 << bits.Len(uint(2*c.limit-1))
+	}
+	c.slots = make([]uint64, size)
+	c.gens = make([]uint32, size)
+	c.gen = 1
+	mask := uint64(size - 1)
+	for _, h := range c.keys {
+		i := h & mask
+		for c.gens[i] == 1 {
+			i = (i + 1) & mask
+		}
+		c.gens[i] = 1
+		c.slots[i] = h
+	}
+}
+
+func (c *NgramCollector) addGram(w uint32) {
+	if !c.overflow {
+		c.addHash(NgramHashWord(w))
 	}
 }
 
 // Merge absorbs the collected n-grams and characters from other into c.
 func (c *NgramCollector) Merge(other *NgramCollector) {
-	c.chars.Merge(other.chars)
+	c.MergeRaw(other.overflow, other.chars, other.keys)
+}
+
+// MergeRaw absorbs pre-collected n-gram keys or overflow character state into c.
+func (c *NgramCollector) MergeRaw(overflow bool, chars ByteMask, keys []uint64) {
+	c.chars.Merge(chars)
 	if c.overflow {
 		return
 	}
-	if other.overflow {
+	if overflow {
 		c.overflow = true
-		c.set.Reset()
+		c.bumpGen()
+		c.keys = c.keys[:0]
 
 		return
 	}
-	if c.limit > 0 && len(c.set.keys)+len(other.set.keys) > 2*c.limit {
-		c.overflow = true
-		c.set.Reset()
-
-		return
-	}
-	for _, h := range other.set.keys {
-		c.set.AddOne(h)
-		if c.limit > 0 && len(c.set.keys) > c.limit {
-			c.overflow = true
-			c.set.Reset()
-
+	for _, h := range keys {
+		c.addHash(h)
+		if c.overflow {
 			return
 		}
 	}
@@ -316,15 +375,23 @@ func (c *NgramCollector) Merge(other *NgramCollector) {
 // AddASCIIWord records a folded ASCII token of length n (1 <= n <= 8) packed
 // little-endian in head.
 func (c *NgramCollector) AddASCIIWord(head uint64, n int) {
-	for k := 0; k < n; k++ {
-		b := byte(head >> (8 * uint(k)))
-		c.chars[b>>6] |= uint64(1) << (b & 63)
+	if !c.chars.AllASCIIAlnum() {
+		m0, m1 := c.chars[0], c.chars[1]
+		for k := 0; k < n; k++ {
+			b := byte(head >> (8 * uint(k)))
+			if b < 64 {
+				m0 |= uint64(1) << b
+			} else {
+				m1 |= uint64(1) << (b - 64)
+			}
+		}
+		c.chars[0], c.chars[1] = m0, m1
 	}
 	if c.overflow || n < MinNgramLen {
 		return
 	}
 	for k := 0; k <= n-MinNgramLen; k++ {
-		c.addGram(uint32(head >> (8 * uint(k))))
+		c.addHash(NgramHashWord(uint32(head >> (8 * uint(k)))))
 		if c.overflow {
 			return
 		}
@@ -338,12 +405,78 @@ func (c *NgramCollector) AddFoldedToken(word []byte) {
 		return
 	}
 	if isASCIILowerToken(word) {
-		c.addCanonicalTokenBytes(word)
+		c.addASCIITokenBytes(word)
 
 		return
 	}
 	c.canonBuf = appendCanon(c.canonBuf[:0], word)
 	c.addCanonicalTokenBytes(c.canonBuf)
+}
+
+// AddCharsFromFolded updates the collector's ByteMask from a contiguous stream
+// of already-folded token runes (such as w.ix.words[wordsFrom:]) after 4-gram
+// collection has overflowed.
+func (c *NgramCollector) AddCharsFromFolded(words []byte) {
+	m0, m1 := c.chars[0], c.chars[1]
+	i := 0
+	for i < len(words) {
+		if m0&asciiAlnumLo == asciiAlnumLo && m1&asciiAlnumHi == asciiAlnumHi {
+			for ; i+64 <= len(words); i += 64 {
+				u := binary.LittleEndian.Uint64(words[i:]) |
+					binary.LittleEndian.Uint64(words[i+8:]) |
+					binary.LittleEndian.Uint64(words[i+16:]) |
+					binary.LittleEndian.Uint64(words[i+24:]) |
+					binary.LittleEndian.Uint64(words[i+32:]) |
+					binary.LittleEndian.Uint64(words[i+40:]) |
+					binary.LittleEndian.Uint64(words[i+48:]) |
+					binary.LittleEndian.Uint64(words[i+56:])
+				if u&highBits != 0 {
+					break
+				}
+			}
+			for ; i+8 <= len(words); i += 8 {
+				if binary.LittleEndian.Uint64(words[i:])&highBits != 0 {
+					break
+				}
+			}
+		} else {
+			for ; i+8 <= len(words); i += 8 {
+				w := binary.LittleEndian.Uint64(words[i:])
+				if w&highBits != 0 {
+					break
+				}
+				for range 8 {
+					bit := uint64(1) << (w & 63)
+					hi := (w >> 6) & 1
+					m0 |= bit & (hi - 1)
+					m1 |= bit & -hi
+					w >>= 8
+				}
+				if m0&asciiAlnumLo == asciiAlnumLo && m1&asciiAlnumHi == asciiAlnumHi {
+					break
+				}
+			}
+		}
+		if i >= len(words) {
+			break
+		}
+		if ch := words[i]; ch < utf8.RuneSelf {
+			if f := asciiFold[ch]; f != 0 {
+				bit := uint64(1) << (f & 63)
+				hi := uint64((f >> 6) & 1)
+				m0 |= bit & (hi - 1)
+				m1 |= bit & -hi
+			}
+			i++
+
+			continue
+		}
+		c.chars[0], c.chars[1] = m0, m1
+		var prev uint32
+		i, _, _ = c.addRunes(words, i, i+1, prev, 0)
+		m0, m1 = c.chars[0], c.chars[1]
+	}
+	c.chars[0], c.chars[1] = m0, m1
 }
 
 func isASCIILowerToken(b []byte) bool {
@@ -359,26 +492,56 @@ func isASCIILowerToken(b []byte) bool {
 	return high&highBits == 0
 }
 
-func (c *NgramCollector) addCanonicalTokenBytes(b []byte) {
-	for _, ch := range b {
-		c.chars[ch>>6] |= uint64(1) << (ch & 63)
+func (c *NgramCollector) addASCIITokenBytes(b []byte) {
+	if !c.chars.AllASCIIAlnum() {
+		m0, m1 := c.chars[0], c.chars[1]
+		for _, ch := range b {
+			if ch < 64 {
+				m0 |= uint64(1) << ch
+			} else {
+				m1 |= uint64(1) << (ch - 64)
+			}
+		}
+		c.chars[0], c.chars[1] = m0, m1
 	}
+	c.addTokenGrams(b)
+}
+
+func (c *NgramCollector) addCanonicalTokenBytes(b []byte) {
+	m0, m1, m2, m3 := c.chars[0], c.chars[1], c.chars[2], c.chars[3]
+	for _, ch := range b {
+		switch ch >> 6 {
+		case 0:
+			m0 |= uint64(1) << (ch & 63)
+		case 1:
+			m1 |= uint64(1) << (ch & 63)
+		case 2:
+			m2 |= uint64(1) << (ch & 63)
+		default:
+			m3 |= uint64(1) << (ch & 63)
+		}
+	}
+	c.chars = ByteMask{m0, m1, m2, m3}
+	c.addTokenGrams(b)
+}
+
+func (c *NgramCollector) addTokenGrams(b []byte) {
 	if c.overflow || len(b) < MinNgramLen {
 		return
 	}
 	i := 0
 	for ; i+8 <= len(b); i += 4 {
 		w := binary.LittleEndian.Uint64(b[i:])
-		c.addGram(uint32(w))
-		c.addGram(uint32(w >> 8))
-		c.addGram(uint32(w >> 16))
-		c.addGram(uint32(w >> 24))
+		c.addHash(NgramHashWord(uint32(w)))
+		c.addHash(NgramHashWord(uint32(w >> 8)))
+		c.addHash(NgramHashWord(uint32(w >> 16)))
+		c.addHash(NgramHashWord(uint32(w >> 24)))
 		if c.overflow {
 			return
 		}
 	}
 	for ; i+MinNgramLen <= len(b); i++ {
-		c.addGram(binary.LittleEndian.Uint32(b[i:]))
+		c.addHash(NgramHashWord(binary.LittleEndian.Uint32(b[i:])))
 		if c.overflow {
 			return
 		}
@@ -562,47 +725,72 @@ func (c *NgramCollector) addRunes(text []byte, i, limit int, prev uint32, n int)
 }
 
 func (c *NgramCollector) addCharsOnly(text []byte) {
+	m0, m1 := c.chars[0], c.chars[1]
 	i := 0
-	if c.chars.AllASCIIAlnum() {
-		for ; i+64 <= len(text); i += 64 {
-			u := binary.LittleEndian.Uint64(text[i:]) |
-				binary.LittleEndian.Uint64(text[i+8:]) |
-				binary.LittleEndian.Uint64(text[i+16:]) |
-				binary.LittleEndian.Uint64(text[i+24:]) |
-				binary.LittleEndian.Uint64(text[i+32:]) |
-				binary.LittleEndian.Uint64(text[i+40:]) |
-				binary.LittleEndian.Uint64(text[i+48:]) |
-				binary.LittleEndian.Uint64(text[i+56:])
-			if u&highBits != 0 {
-				break
-			}
-		}
-		for ; i+8 <= len(text); i += 8 {
-			if binary.LittleEndian.Uint64(text[i:])&highBits != 0 {
-				break
-			}
-		}
-	}
 	for i < len(text) {
-		ch := text[i]
-		if ch < utf8.RuneSelf {
-			if f := asciiFold[ch]; f != 0 {
-				c.chars[f>>6] |= uint64(1) << (f & 63)
-			}
-			i++
-			if c.chars.AllASCIIAlnum() {
-				for ; i+8 <= len(text); i += 8 {
-					if binary.LittleEndian.Uint64(text[i:])&highBits != 0 {
-						break
-					}
+		if m0&asciiAlnumLo == asciiAlnumLo && m1&asciiAlnumHi == asciiAlnumHi {
+			for ; i+64 <= len(text); i += 64 {
+				u := binary.LittleEndian.Uint64(text[i:]) |
+					binary.LittleEndian.Uint64(text[i+8:]) |
+					binary.LittleEndian.Uint64(text[i+16:]) |
+					binary.LittleEndian.Uint64(text[i+24:]) |
+					binary.LittleEndian.Uint64(text[i+32:]) |
+					binary.LittleEndian.Uint64(text[i+40:]) |
+					binary.LittleEndian.Uint64(text[i+48:]) |
+					binary.LittleEndian.Uint64(text[i+56:])
+				if u&highBits != 0 {
+					break
 				}
 			}
+			for ; i+8 <= len(text); i += 8 {
+				if binary.LittleEndian.Uint64(text[i:])&highBits != 0 {
+					break
+				}
+			}
+		} else {
+			for ; i+8 <= len(text); i += 8 {
+				w := binary.LittleEndian.Uint64(text[i:])
+				if w&highBits != 0 {
+					break
+				}
+				folded := w | lowBits*0x20
+				letter := ge(folded, 'a') &^ ge(folded, 'z'+1)
+				alnum := letter | ge(w, '0')&^ge(w, '9'+1)
+				fw := w | letter>>2
+				for mask := alnum; mask != 0; {
+					k := uint(bits.TrailingZeros64(mask)) &^ 7
+					b := (fw >> k) & 0x7f
+					bit := uint64(1) << (b & 63)
+					hi := (b >> 6) & 1
+					m0 |= bit & (hi - 1)
+					m1 |= bit & -hi
+					mask &= mask - 1
+				}
+				if m0&asciiAlnumLo == asciiAlnumLo && m1&asciiAlnumHi == asciiAlnumHi {
+					break
+				}
+			}
+		}
+		if i >= len(text) {
+			break
+		}
+		if ch := text[i]; ch < utf8.RuneSelf {
+			if f := asciiFold[ch]; f != 0 {
+				bit := uint64(1) << (f & 63)
+				hi := uint64((f >> 6) & 1)
+				m0 |= bit & (hi - 1)
+				m1 |= bit & -hi
+			}
+			i++
 
 			continue
 		}
+		c.chars[0], c.chars[1] = m0, m1
 		var prev uint32
 		i, _, _ = c.addRunes(text, i, i+1, prev, 0)
+		m0, m1 = c.chars[0], c.chars[1]
 	}
+	c.chars[0], c.chars[1] = m0, m1
 }
 
 // ProbeBranch holds the filter hashes required by one alternative branch of a

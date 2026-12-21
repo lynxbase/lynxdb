@@ -133,7 +133,7 @@ func TestRealDataFilterGroups(t *testing.T) {
 	natural := encode(Options{}, 1, 1, 1)
 	blocks, filters := natural.NumBlocks(), 0
 	for i := 0; i < blocks; i++ {
-		size := filterSize(natural, i) * tokenfilter.BlockBytes
+		size := blockFilterSize(natural, i) * tokenfilter.BlockBytes
 		filters += size
 		separate += size + 4*((size+filterPage-1)/filterPage) - 4
 	}

@@ -122,15 +122,15 @@ The store attempts to flush outstanding writes at graceful shutdown. A process k
 
 ## Parts
 
-The part format uses the `LXPT` magic and version 34. A part that may hold part dictionaries is version 35. The reader opens versions 30 to 35 and refuses any other version, including versions 16 to 29 of earlier builds. An index writes version 35 when it was created with [`part_dictionary`](../configuration/storage.md#part-dictionary), and version 34 otherwise. Parts written in versions 30 to 33 remain readable. A file puts chunks for consecutive blocks in order, with token-filter pages interleaved by group. The column directories are stored after the data, followed by the footer and trailer. In versions 31, 33 and 35, the part dictionaries lie before the directories and the footer records their locations.
+The part format uses the `LXPT` magic and version 36. A part that may hold part dictionaries is version 37. The reader opens versions 30 to 37 and refuses any other version, including versions 16 to 29 of earlier builds. An index writes version 37 when it was created with [`part_dictionary`](../configuration/storage.md#part-dictionary), and version 36 otherwise. Parts written in versions 30 to 35 remain readable. A file puts chunks for consecutive blocks in order, with token-filter pages interleaved by group. The column directories are stored after the data, followed by the footer and trailer. In versions 31, 33, 35 and 37, the part dictionaries lie before the directories and the footer records their locations.
 
 ```text
 [header]
   [block chunks ...] [token-filter pages for the group]
   [block chunks ...] [token-filter pages for the group]
-[part dictionaries, versions 31, 33 and 35]
+[part dictionaries, versions 31, 33, 35 and 37]
 [column directories for all blocks]
-[footer: paths and those without tokens, block and filter offsets, key metadata, value and time counts; in versions 31, 33 and 35, part dictionaries; from version 34, fallback numeric ranges]
+[footer: paths and those without tokens, block and filter offsets, key metadata, value and time counts; in versions 31, 33, 35 and 37, part dictionaries; from version 34, fallback numeric ranges]
 [trailer: footer location, length, checksum, version and magic]
 ```
 

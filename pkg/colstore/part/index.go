@@ -357,6 +357,9 @@ func (w *Writer) hashTokens(text []byte) {
 		w.hashes, w.ix.spans = tokenfilter.AppendHashesSpans(w.hashes[:0], w.ix.spans[:0], text)
 	} else {
 		w.hashes = tokenfilter.AppendHashesWithPrefixes(w.hashes[:0], text)
+		if !w.opts.NoNgramFilter {
+			w.colNgrams.AddText(text)
+		}
 	}
 	w.addTokens(text)
 }
@@ -384,16 +387,31 @@ func (w *Writer) collectWords() {
 }
 
 // columnKeys returns the distinct token and prefix hashes of the column being
-// written.
+// written, and finishes populating w.colNgrams from a collected column's
+// deduplicated wordSet in a single pass.
 func (w *Writer) columnKeys() []uint64 {
 	if w.ix.collecting {
 		s := &w.ix.wordSet
 		w.column.Add(s.keys)
+		wantNgrams := !w.opts.NoNgramFilter
 		for i := range s.slots {
 			sl := &s.slots[i]
-			if sl.hash != 0 && !sl.unlisted && sl.n >= tokenfilter.MinPrefixLen {
+			if sl.hash == 0 || sl.unlisted {
+				continue
+			}
+			if sl.n >= tokenfilter.MinPrefixLen {
 				w.column.AddOne(tokenfilter.PrefixHashWord(sl.head))
 			}
+			if wantNgrams && !w.colNgrams.Overflowed() && sl.n > 0 {
+				if sl.n <= 8 && sl.head&asciiHigh == 0 {
+					w.colNgrams.AddASCIIWord(sl.head, int(sl.n))
+				} else {
+					w.colNgrams.AddFoldedToken(w.ix.words[sl.at : sl.at+uint32(sl.n)])
+				}
+			}
+		}
+		if wantNgrams && w.colNgrams.Overflowed() {
+			w.colNgrams.AddCharsFromFolded(w.ix.words[w.ix.wordsFrom:])
 		}
 		w.column.Add(s.overflowPrefixes)
 	}

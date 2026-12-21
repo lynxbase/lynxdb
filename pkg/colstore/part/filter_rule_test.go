@@ -333,8 +333,13 @@ func TestRealDataColumnFilterAnswers(t *testing.T) {
 		}
 		sort.Slice(block, func(a, b int) bool { return block[a] < block[b] })
 		for f := first; f < end; f++ {
+			fe := p.filters[f*filterEntrySize:]
+			path := binary.LittleEndian.Uint32(fe)
+			if fe[6]&filterNgram != 0 || (path == noPath && vec.Kind(fe[4]) == vec.KindInt) {
+				continue
+			}
 			name := "the columns without one"
-			if path := binary.LittleEndian.Uint32(p.filters[f*filterEntrySize:]); path != noPath {
+			if path != noPath {
 				name = p.Paths()[path]
 			}
 			s := stats[name]

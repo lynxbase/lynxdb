@@ -96,8 +96,10 @@ type Part struct {
 	// presenceStats is set for parts whose directory statistics carry
 	// independent presence checksums (version >= 32). hasNumPruning is set for
 	// parts whose filters carry prefix flags and numeric pruning data (version >= 34).
+	// hasNgrams is set for parts whose blocks carry per-block n-gram filters (version >= 36).
 	presenceStats   bool
 	hasNumPruning   bool
+	hasNgrams       bool
 	numRangeAt      []uint32
 	numRanges       [][2]uint64
 	numRangesFooter int
@@ -137,7 +139,7 @@ type filterGroup struct {
 	// spans holds, for the columns last looked up, where the pieces of
 	// their filters lie in a stripe of the group; turn counts the entries
 	// replaced.
-	spans [4]filterSpan
+	spans [8]filterSpan
 	turn  atomic.Uint32
 	// sound has a bit for every page of the group whose checksum was seen
 	// to match, and advised one for every page that the kernel was asked
@@ -207,7 +209,7 @@ const aheadGroups = 8
 // hash to them stays within 64 bits.
 const maxFilterBlocks = 1 << 32
 
-// Open validates the footer of a part held in data, of versions 30 to 35.
+// Open validates the footer of a part held in data, of versions 30 to 37.
 func Open(data []byte) (*Part, error) {
 	if len(data) < headerSize+trailerSize || binary.LittleEndian.Uint32(data) != fileMagic {
 		return nil, ErrCorrupt
@@ -361,29 +363,48 @@ func Open(data []byte) (*Part, error) {
 			return nil, ErrCorrupt
 		}
 		seenStr, seenShared, seenNum := false, false, false
+		seenNgram, seenSharedNgram := false, false
 		for ; filter < end; filter++ {
 			f := p.filters[filter*filterEntrySize:]
 			path, pieces := binary.LittleEndian.Uint32(f), uint64(binary.LittleEndian.Uint32(f[8:]))
-			kind, cells := vec.Kind(f[4]), uint64(1)<<min(f[5], 63)
+			kind, cells, flags := vec.Kind(f[4]), uint64(1)<<min(f[5], 63), f[6]
 			own := uint64(path) < uint64(len(p.paths)) && (kind == vec.KindString || kind == vec.KindVariant)
 			shared := path == noPath && kind == 0
-			num := p.hasNumPruning && path == noPath && kind == vec.KindInt
-			badOrder := (own && (seenShared || seenNum)) || (shared && (seenShared || seenNum)) || (num && (seenNum || !seenStr))
-			badFlags := f[6] != 0
-			if p.hasNumPruning && !num {
-				badFlags = f[6] != filterPrefix4
+			isNgram := flags&filterNgram != 0
+			var badOrder, badFlags bool
+			if isNgram {
+				if version < 36 {
+					return nil, ErrCorrupt
+				}
+				badOrder = !seenStr || (!own && !shared) || (own && seenSharedNgram) || (shared && seenSharedNgram)
+				badFlags = flags&^(filterNgram|filterCharsOnly) != 0
+				seenNgram = true
+				seenSharedNgram = seenSharedNgram || shared
+			} else {
+				num := p.hasNumPruning && path == noPath && kind == vec.KindInt
+				badOrder = seenNgram || (!own && !shared && !num) ||
+					(own && (seenShared || seenNum)) || (shared && (seenShared || seenNum)) || (num && (seenNum || !seenStr))
+				badFlags = flags != 0
+				if p.hasNumPruning && !num {
+					badFlags = flags != filterPrefix4
+				}
+				seenStr = seenStr || own || shared
+				seenShared = seenShared || shared
+				seenNum = seenNum || num
 			}
 			// The cells of a filter fill its pieces evenly.
-			if (!own && !shared && !num) || badOrder || f[5] > 31 || badFlags || f[7] != 0 ||
+			if badOrder || f[5] > 31 || badFlags || f[7] != 0 ||
 				cells%g.stripes != 0 || pieces == 0 || pieces%(cells/g.stripes) != 0 || pieces > g.stripe-filled {
 				return nil, ErrCorrupt
 			}
-			seenStr = seenStr || own || shared
-			seenShared = seenShared || shared
-			seenNum = seenNum || num
 			filled += pieces
 		}
 		if !seenStr {
+			return nil, ErrCorrupt
+		}
+		if i == 0 {
+			p.hasNgrams = seenNgram
+		} else if seenNgram != p.hasNgrams {
 			return nil, ErrCorrupt
 		}
 	}
@@ -417,7 +438,11 @@ func (p *Part) placed(order []int32, first, end int) []int32 {
 	slices.SortStableFunc(order, func(a, b int32) int {
 		x, y := p.filters[int(a)*filterEntrySize:], p.filters[int(b)*filterEntrySize:]
 
-		return cmp.Or(cmp.Compare(binary.LittleEndian.Uint32(x), binary.LittleEndian.Uint32(y)), cmp.Compare(x[4], y[4]))
+		return cmp.Or(
+			cmp.Compare(x[6]&filterNgram, y[6]&filterNgram),
+			cmp.Compare(binary.LittleEndian.Uint32(x), binary.LittleEndian.Uint32(y)),
+			cmp.Compare(x[4], y[4]),
+		)
 	})
 	before := uint32(0)
 	for _, f := range order {
@@ -624,6 +649,27 @@ func (p *Part) FilterBytes() int64 {
 	var n int64
 	for i := range p.groups {
 		n += int64(p.groups[i].size)
+	}
+
+	return n
+}
+
+// HasNgrams reports whether the part carries per-block n-gram filters.
+func (p *Part) HasNgrams() bool { return p.hasNgrams }
+
+// NgramBytes returns the payload bytes of the part's n-gram token filters.
+func (p *Part) NgramBytes() int64 {
+	if !p.hasNgrams || len(p.groups) == 0 {
+		return 0
+	}
+	var n int64
+	for b := 0; b < p.NumBlocks(); b++ {
+		g, first, end := p.blockFilters(b)
+		for f := first; f < end; f++ {
+			if p.filters[f*filterEntrySize+6]&filterNgram != 0 {
+				n += int64(p.filterBlocks(g, f)) * tokenfilter.BlockBytes
+			}
+		}
 	}
 
 	return n
@@ -1180,10 +1226,30 @@ func (b *Block) MayContainTokensIn(pathID uint32, kind vec.Kind, hashes []uint64
 	return b.part.MayContainTokensIn(b.index, pathID, kind, hashes)
 }
 
+// FilterProbe holds the hashes required of a string or variant column's token
+// and n-gram filters.
+type FilterProbe struct {
+	Hashes   []uint64
+	Prefixes []uint64
+	Ngrams   []uint64
+	Chars    []uint64
+}
+
+// Empty reports whether fp carries no filter hashes to test.
+func (fp FilterProbe) Empty() bool {
+	return len(fp.Hashes) == 0 && len(fp.Prefixes) == 0 && len(fp.Ngrams) == 0
+}
+
 // MayContainIn reports whether the strings of the block's column with this
 // path and kind may contain every token of hashes and every prefix of prefixes.
 func (b *Block) MayContainIn(pathID uint32, kind vec.Kind, hashes, prefixes []uint64) (bool, error) {
 	return b.part.MayContainIn(b.index, pathID, kind, hashes, prefixes)
+}
+
+// MayContainProbeIn reports whether the strings of the block's column with
+// this path and kind may satisfy fp across token, prefix, and n-gram filters.
+func (b *Block) MayContainProbeIn(pathID uint32, kind vec.Kind, fp FilterProbe) (bool, error) {
+	return b.part.MayContainProbeIn(b.index, pathID, kind, fp)
 }
 
 // NoWords reports whether the token filters leave out the strings of the
@@ -1213,24 +1279,48 @@ func (b *Block) ColumnsMayContain(dst vec.Bitmap, hashes []uint64) (vec.Bitmap, 
 // of the block in the order of Columns, with the bit set of each column whose
 // strings may contain every token of hashes and every prefix of prefixes.
 func (b *Block) ColumnsMayContainWithPrefixes(dst vec.Bitmap, hashes, prefixes []uint64) (vec.Bitmap, error) {
+	return b.ColumnsMayContainProbe(dst, FilterProbe{Hashes: hashes, Prefixes: prefixes})
+}
+
+// ColumnsMayContainProbe returns dst, resized to a bit for every column of the
+// block in the order of Columns, with the bit set of each column whose strings
+// may satisfy fp across token, prefix, and n-gram filters.
+func (b *Block) ColumnsMayContainProbe(dst vec.Bitmap, fp FilterProbe) (vec.Bitmap, error) {
 	p := b.part
 	dst = grow(dst, vec.BitmapWords(len(b.cols)))
 	clear(dst)
-	if len(p.groups) == 0 || (len(hashes) == 0 && (!p.hasNumPruning || len(prefixes) == 0)) {
+	wantWords := len(fp.Hashes) > 0 || (p.hasNumPruning && len(fp.Prefixes) > 0)
+	wantNgrams := p.hasNgrams && len(fp.Ngrams) > 0
+	if len(p.groups) == 0 || (!wantWords && !wantNgrams) {
 		dst.SetAll(len(b.cols))
 
 		return dst, nil
 	}
 	g, first, end := p.blockFilters(b.index)
-	p.aheadStripeFirst(p.groupOf(b.index), hashes, prefixes)
+	if wantWords {
+		p.aheadStripeFirst(p.groupOf(b.index), fp.Hashes, fp.Prefixes)
+	} else {
+		p.aheadStripeFirst(p.groupOf(b.index), fp.Ngrams, fp.Chars)
+	}
 	for f := first; f < end; f++ {
 		e := p.filters[f*filterEntrySize:]
-		if binary.LittleEndian.Uint32(e) != noPath || vec.Kind(e[4]) != 0 {
+		if e[6]&filterNgram != 0 || binary.LittleEndian.Uint32(e) != noPath || vec.Kind(e[4]) != 0 {
 			continue
 		}
-		may, err := p.holdsWithPrefixes(g, f, hashes, prefixes)
-		if err != nil {
-			return dst, err
+		may := true
+		if wantWords {
+			var err error
+			if may, err = p.holdsWithPrefixes(g, f, fp.Hashes, fp.Prefixes); err != nil {
+				return dst, err
+			}
+		}
+		if may && wantNgrams {
+			if fn, _ := p.columnNgramFilter(first, end, noPath, 0); fn >= 0 {
+				var err error
+				if may, err = p.holdsNgrams(g, fn, fp.Ngrams, fp.Chars); err != nil {
+					return dst, err
+				}
+			}
 		}
 		if may {
 			dst.SetAll(len(b.cols))
@@ -1238,18 +1328,33 @@ func (b *Block) ColumnsMayContainWithPrefixes(dst vec.Bitmap, hashes, prefixes [
 	}
 	for f := first; f < end; f++ {
 		e := p.filters[f*filterEntrySize:]
+		if e[6]&filterNgram != 0 {
+			continue
+		}
 		path := binary.LittleEndian.Uint32(e)
 		if path == noPath {
 			continue
 		}
-		key := uint64(path)<<8 | uint64(e[4])
+		kind := vec.Kind(e[4])
+		key := uint64(path)<<8 | uint64(kind)
 		i := b.seek(key)
 		if i == len(b.cols) || b.dirKey(i) != key {
 			continue
 		}
-		may, err := p.holdsWithPrefixes(g, f, hashes, prefixes)
-		if err != nil {
-			return dst, err
+		may := true
+		if wantWords {
+			var err error
+			if may, err = p.holdsWithPrefixes(g, f, fp.Hashes, fp.Prefixes); err != nil {
+				return dst, err
+			}
+		}
+		if may && wantNgrams {
+			if fn, _ := p.columnNgramFilter(first, end, path, kind); fn >= 0 {
+				var err error
+				if may, err = p.holdsNgrams(g, fn, fp.Ngrams, fp.Chars); err != nil {
+					return dst, err
+				}
+			}
 		}
 		if may {
 			dst.Set(i)
@@ -1277,6 +1382,11 @@ func (p *Part) MayContainTokensIn(i int, pathID uint32, kind vec.Kind, hashes []
 
 // MayContainIn is Block.MayContainIn for block i, without opening it.
 func (p *Part) MayContainIn(i int, pathID uint32, kind vec.Kind, hashes, prefixes []uint64) (bool, error) {
+	return p.MayContainProbeIn(i, pathID, kind, FilterProbe{Hashes: hashes, Prefixes: prefixes})
+}
+
+// MayContainProbeIn is Block.MayContainProbeIn for block i, without opening it.
+func (p *Part) MayContainProbeIn(i int, pathID uint32, kind vec.Kind, fp FilterProbe) (bool, error) {
 	if len(p.groups) == 0 || p.NoWords(pathID) {
 		return true, nil
 	}
@@ -1285,13 +1395,37 @@ func (p *Part) MayContainIn(i int, pathID uint32, kind vec.Kind, hashes, prefixe
 	if f < 0 {
 		return false, nil
 	}
-	if p.readAhead != nil && (len(hashes) > 0 || (len(prefixes) > 0 && p.filters[f*filterEntrySize+6]&filterPrefix4 != 0)) {
-		if h, ok := firstHash(hashes, prefixes); ok {
-			p.aheadColumn(p.groupOf(i), pathID, kind, h)
+	wantWords := len(fp.Hashes) > 0 || (len(fp.Prefixes) > 0 && p.filters[f*filterEntrySize+6]&filterPrefix4 != 0)
+	if wantWords {
+		if p.readAhead != nil {
+			if h, ok := firstHash(fp.Hashes, fp.Prefixes); ok {
+				p.aheadColumn(p.groupOf(i), pathID, kind, h)
+			}
+		}
+		may, err := p.holdsWithPrefixes(g, f, fp.Hashes, fp.Prefixes)
+		if !may || err != nil {
+			return may, err
 		}
 	}
+	if p.hasNgrams && len(fp.Ngrams) > 0 {
+		fn, _ := p.columnNgramFilter(first, end, pathID, kind)
+		if fn < 0 {
+			return false, nil
+		}
+		if p.readAhead != nil {
+			if p.filters[fn*filterEntrySize+6]&filterCharsOnly != 0 {
+				if len(fp.Chars) > 0 {
+					p.aheadColumnFilter(p.groupOf(i), pathID, kind, true, fp.Chars[0])
+				}
+			} else {
+				p.aheadColumnFilter(p.groupOf(i), pathID, kind, true, fp.Ngrams[0])
+			}
+		}
 
-	return p.holdsWithPrefixes(g, f, hashes, prefixes)
+		return p.holdsNgrams(g, fn, fp.Ngrams, fp.Chars)
+	}
+
+	return true, nil
 }
 
 // MayContainAnyTokenIn reports whether the strings of block i's column with
@@ -1572,7 +1706,7 @@ func (b *Block) Ahead(wants []Want) {
 
 // columnSpan returns the [from, to) filter-block span of (pathID, kind) inside
 // group g, populating g's span cache on first lookup.
-func (p *Part) columnSpan(g *filterGroup, key uint64, pathID uint32, kind vec.Kind) (from, to uint64) {
+func (p *Part) columnSpan(g *filterGroup, key uint64, pathID uint32, kind vec.Kind, ngram bool) (from, to uint64) {
 	var known bool
 	from, to, known = g.span(key)
 	if known {
@@ -1582,9 +1716,12 @@ func (p *Part) columnSpan(g *filterGroup, key uint64, pathID uint32, kind vec.Ki
 	for b := int(g.first); b < int(g.first+g.blocks); b++ {
 		_, first, end := p.blockFilters(b)
 		var f int
-		if pathID == noPath && kind == vec.KindInt {
+		switch {
+		case ngram:
+			f, _ = p.columnNgramFilter(first, end, pathID, kind)
+		case pathID == noPath && kind == vec.KindInt:
 			f = p.numberFilter(first, end)
-		} else {
+		default:
 			f, _ = p.columnFilter(first, end, pathID, kind)
 		}
 		if f >= 0 {
@@ -1603,10 +1740,17 @@ func (p *Part) columnSpan(g *filterGroup, key uint64, pathID uint32, kind vec.Ki
 // column read in group gi and in the groups after it. The pieces of the
 // column's filters lie side by side in a stripe, block after block.
 func (p *Part) aheadColumn(gi int, pathID uint32, kind vec.Kind, hash uint64) {
-	key := uint64(pathID)<<8 | uint64(kind)
+	p.aheadColumnFilter(gi, pathID, kind, false, hash)
+}
+
+func (p *Part) aheadColumnFilter(gi int, pathID uint32, kind vec.Kind, ngram bool, hash uint64) {
+	key := uint64(pathID)<<9 | uint64(kind)<<1
+	if ngram {
+		key |= 1
+	}
 	ask := func(j int) bool {
 		g := &p.groups[j]
-		from, to := p.columnSpan(g, key, pathID, kind)
+		from, to := p.columnSpan(g, key, pathID, kind, ngram)
 		// A group without the column has nothing to ask for, and the
 		// groups after it are looked at.
 		if to == 0 {
@@ -1633,10 +1777,10 @@ func (p *Part) aheadColumnHashes(gi int, pathID uint32, kind vec.Kind, hashes []
 
 		return
 	}
-	key := uint64(pathID)<<8 | uint64(kind)
+	key := uint64(pathID)<<9 | uint64(kind)<<1
 	ask := func(j int) bool {
 		g := &p.groups[j]
-		from, to := p.columnSpan(g, key, pathID, kind)
+		from, to := p.columnSpan(g, key, pathID, kind, false)
 		if to == 0 {
 			return true
 		}
@@ -1760,7 +1904,11 @@ func (p *Part) aheadStripes(gi int, hashes []uint64) {
 func (p *Part) columnFilter(first, end int, pathID uint32, kind vec.Kind) (f int, own bool) {
 	f = -1
 	for ; first < end; first++ {
-		switch e := p.filters[first*filterEntrySize:]; binary.LittleEndian.Uint32(e) {
+		e := p.filters[first*filterEntrySize:]
+		if e[6]&filterNgram != 0 {
+			continue
+		}
+		switch binary.LittleEndian.Uint32(e) {
 		case noPath:
 			if vec.Kind(e[4]) == 0 {
 				f = first
@@ -1773,6 +1921,48 @@ func (p *Part) columnFilter(first, end int, pathID uint32, kind vec.Kind) (f int
 	}
 
 	return f, false
+}
+
+// columnNgramFilter returns which of the n-gram filters in [first, end) holds
+// the n-grams (or overflow character hashes) of (pathID, kind), falling back to
+// the shared n-gram filter (noPath, 0) when the column has no own filter.
+func (p *Part) columnNgramFilter(first, end int, pathID uint32, kind vec.Kind) (f int, own bool) {
+	f = -1
+	for ; first < end; first++ {
+		e := p.filters[first*filterEntrySize:]
+		if e[6]&filterNgram == 0 {
+			continue
+		}
+		switch binary.LittleEndian.Uint32(e) {
+		case noPath:
+			if vec.Kind(e[4]) == 0 {
+				f = first
+			}
+		case pathID:
+			if vec.Kind(e[4]) == kind {
+				return first, true
+			}
+		}
+	}
+
+	return f, false
+}
+
+// holdsNgrams reports whether n-gram filter f of group g may satisfy ngrams
+// (or chars when f overflowed to filterCharsOnly).
+func (p *Part) holdsNgrams(g *filterGroup, f int, ngrams, chars []uint64) (bool, error) {
+	if len(ngrams) == 0 {
+		return true, nil
+	}
+	if p.filters[f*filterEntrySize+6]&filterCharsOnly != 0 {
+		if len(chars) == 0 {
+			return true, nil
+		}
+
+		return p.holds(g, f, chars)
+	}
+
+	return p.holds(g, f, ngrams)
 }
 
 // holdsWithPrefixes reports whether filter f of group g may hold every hash
@@ -1905,7 +2095,7 @@ func (p *Part) FilterColumns(i int, fn func(pathID uint32, kind vec.Kind)) {
 		return
 	}
 	for _, f, end := p.blockFilters(i); f < end; f++ {
-		if e := p.filters[f*filterEntrySize:]; binary.LittleEndian.Uint32(e) != noPath {
+		if e := p.filters[f*filterEntrySize:]; e[6]&filterNgram == 0 && binary.LittleEndian.Uint32(e) != noPath {
 			fn(binary.LittleEndian.Uint32(e), vec.Kind(e[4]))
 		}
 	}
@@ -1944,11 +2134,65 @@ func (p *Part) MayContainWithPrefixes(i int, hashes, prefixes []uint64) (bool, e
 	g, f, end := p.blockFilters(i)
 	p.aheadStripeFirst(p.groupOf(i), hashes, prefixes)
 	for ; f < end; f++ {
-		if e := p.filters[f*filterEntrySize:]; binary.LittleEndian.Uint32(e) == noPath && vec.Kind(e[4]) == vec.KindInt {
+		e := p.filters[f*filterEntrySize:]
+		if e[6]&filterNgram != 0 || (binary.LittleEndian.Uint32(e) == noPath && vec.Kind(e[4]) == vec.KindInt) {
 			continue
 		}
 		if may, err := p.holdsWithPrefixes(g, f, hashes, prefixes); may || err != nil {
 			return may, err
+		}
+	}
+
+	return false, nil
+}
+
+// MayContainProbe reports whether the strings of at least one column of block i
+// may satisfy fp across token, prefix, and n-gram filters.
+func (p *Part) MayContainProbe(i int, fp FilterProbe) (bool, error) {
+	wantWords := len(fp.Hashes) > 0 || (p.hasNumPruning && len(fp.Prefixes) > 0)
+	wantNgrams := p.hasNgrams && len(fp.Ngrams) > 0
+	if len(p.groups) == 0 || (!wantWords && !wantNgrams) {
+		return true, nil
+	}
+	if !wantNgrams {
+		return p.MayContainWithPrefixes(i, fp.Hashes, fp.Prefixes)
+	}
+	g, first, end := p.blockFilters(i)
+	if !wantWords {
+		p.aheadStripeFirst(p.groupOf(i), fp.Ngrams, fp.Chars)
+		for f := first; f < end; f++ {
+			if p.filters[f*filterEntrySize+6]&filterNgram == 0 {
+				continue
+			}
+			if may, err := p.holdsNgrams(g, f, fp.Ngrams, fp.Chars); may || err != nil {
+				return may, err
+			}
+		}
+
+		return false, nil
+	}
+	p.aheadStripeFirst(p.groupOf(i), fp.Hashes, fp.Prefixes)
+	for f := first; f < end; f++ {
+		e := p.filters[f*filterEntrySize:]
+		if e[6]&filterNgram != 0 || (binary.LittleEndian.Uint32(e) == noPath && vec.Kind(e[4]) == vec.KindInt) {
+			continue
+		}
+		may, err := p.holdsWithPrefixes(g, f, fp.Hashes, fp.Prefixes)
+		if err != nil {
+			return false, err
+		}
+		if !may {
+			continue
+		}
+		path, kind := binary.LittleEndian.Uint32(e), vec.Kind(e[4])
+		if fn, _ := p.columnNgramFilter(first, end, path, kind); fn >= 0 {
+			may, err = p.holdsNgrams(g, fn, fp.Ngrams, fp.Chars)
+			if err != nil {
+				return false, err
+			}
+			if may {
+				return true, nil
+			}
 		}
 	}
 
@@ -1964,7 +2208,8 @@ func (p *Part) MayContainAnyToken(i int, hashes []uint64) (bool, error) {
 	g, f, end := p.blockFilters(i)
 	p.aheadStripes(p.groupOf(i), hashes)
 	for ; f < end; f++ {
-		if e := p.filters[f*filterEntrySize:]; binary.LittleEndian.Uint32(e) == noPath && vec.Kind(e[4]) == vec.KindInt {
+		e := p.filters[f*filterEntrySize:]
+		if e[6]&filterNgram != 0 || (binary.LittleEndian.Uint32(e) == noPath && vec.Kind(e[4]) == vec.KindInt) {
 			continue
 		}
 		if may, err := p.holdsAny(g, f, hashes); may || err != nil {

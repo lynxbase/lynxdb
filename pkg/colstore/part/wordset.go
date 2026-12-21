@@ -70,6 +70,9 @@ func (w *Writer) addWords(s *wordSet, hashes []uint64, spans []uint32, text []by
 	if !bounded {
 		s.overflow.AddAll()
 		s.hasOverflow = true
+		if !w.opts.NoNgramFilter {
+			w.colNgrams.AddText(text)
+		}
 	}
 	for k, h := range hashes {
 		if h == 0 {
@@ -141,9 +144,13 @@ func (w *Writer) addWords(s *wordSet, hashes []uint64, spans []uint32, text []by
 // word and the colliding token in the column's overflow summary.
 func (w *Writer) markUnlisted(s *wordSet, sl *wordSlot, token []byte) {
 	sl.unlisted = true
-	s.overflow.Add(w.ix.words[sl.at : sl.at+uint32(sl.n)])
+	existing := w.ix.words[sl.at : sl.at+uint32(sl.n)]
+	s.overflow.Add(existing)
 	if sl.n >= tokenfilter.MinPrefixLen {
 		s.overflowPrefixes = append(s.overflowPrefixes, tokenfilter.PrefixHashWord(sl.head))
+	}
+	if !w.opts.NoNgramFilter {
+		w.colNgrams.AddFoldedToken(existing)
 	}
 	w.addOverflow(s, token)
 }
@@ -154,6 +161,9 @@ func (w *Writer) addOverflow(s *wordSet, token []byte) {
 	s.overflow.Add(w.ix.foldBuf)
 	if len(w.ix.foldBuf) >= tokenfilter.MinPrefixLen {
 		s.overflowPrefixes = append(s.overflowPrefixes, tokenfilter.PrefixHash(w.ix.foldBuf))
+	}
+	if !w.opts.NoNgramFilter {
+		w.colNgrams.AddFoldedToken(w.ix.foldBuf)
 	}
 	s.hasOverflow = true
 }
@@ -167,6 +177,9 @@ func (w *Writer) newWord(s *wordSet, sl *wordSlot, token []byte) {
 	if n > maxWordBytes {
 		s.overflow.Add(ix.words[at:])
 		s.overflowPrefixes = append(s.overflowPrefixes, tokenfilter.PrefixHash(ix.words[at:]))
+		if !w.opts.NoNgramFilter {
+			w.colNgrams.AddFoldedToken(ix.words[at:])
+		}
 		s.hasOverflow = true
 		ix.words = ix.words[:at]
 
