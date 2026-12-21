@@ -8,7 +8,40 @@ import (
 	"testing"
 
 	"github.com/lynxbase/lynxdb/pkg/client"
+	"github.com/lynxbase/lynxdb/pkg/ppl"
+	"github.com/lynxbase/lynxdb/pkg/ppl/lexer"
 )
+
+func TestRenderError_LocalCompileErrorWithSuggestion(t *testing.T) {
+	pe := &ppl.Error{
+		Kind: ppl.ErrSyntax,
+		Pos:  lexer.Pos{Line: 1, Col: 1},
+		Msg:  `unknown command "wher"`,
+		Hint: "where",
+	}
+	err := compileError("wher level=ERROR", pe)
+	if !isQueryParseError(err) {
+		t.Fatal("expected local compile error to be classified as query parse error")
+	}
+
+	_, stderr, capErr := captureOutput(t, func() error {
+		renderError(err)
+		return nil
+	})
+	if capErr != nil {
+		t.Fatalf("capture output: %v", capErr)
+	}
+	for _, want := range []string{
+		`SYNTAX_ERROR: syntax error at line 1, column 1: unknown command "wher"`,
+		"wher level=ERROR",
+		"^",
+		"Did you mean: where",
+	} {
+		if !strings.Contains(stderr, want) {
+			t.Errorf("stderr missing %q:\n%s", want, stderr)
+		}
+	}
+}
 
 func TestRenderError_NoFilesMatching(t *testing.T) {
 	_, stderr, err := captureOutput(t, func() error {

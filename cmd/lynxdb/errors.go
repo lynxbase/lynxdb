@@ -12,6 +12,7 @@ import (
 
 	"github.com/lynxbase/lynxdb/internal/ui"
 	"github.com/lynxbase/lynxdb/pkg/client"
+	"github.com/lynxbase/lynxdb/pkg/ppl"
 )
 
 // queryError wraps an error with the original query string so that
@@ -103,6 +104,10 @@ func isQueryParseError(err error) bool {
 		return true
 	}
 
+	if _, ok := ppl.AsError(err); ok {
+		return true
+	}
+
 	var apiErr *client.APIError
 	if errors.As(err, &apiErr) {
 		return apiErr.HTTPStatus == 400
@@ -142,6 +147,12 @@ func renderErrorWithLynx(err error, showLynx bool) {
 		var apiErr *client.APIError
 		if errors.As(qe.inner, &apiErr) && client.IsInvalidQuery(apiErr) {
 			renderQueryParseError(apiErr, qe.query)
+
+			return
+		}
+
+		if pe, ok := ppl.AsError(qe.inner); ok {
+			renderLocalCompileError(pe, qe.query)
 
 			return
 		}
@@ -289,6 +300,41 @@ func renderQueryError(query string, position, length int, message, suggestion st
 func renderQueryParseError(ae *client.APIError, query string) {
 	pos := extractPositionFromError(ae.Message)
 	ui.Stderr.RenderQueryErrorWithCode(query, pos, 1, ae.Message, ae.Suggestion, string(ae.Code))
+}
+
+func pplErrorCode(kind ppl.ErrorKind) string {
+	switch kind {
+	case ppl.ErrSyntax:
+		return string(client.ErrCodeSyntaxError)
+	case ppl.ErrSemantic:
+		return string(client.ErrCodeSemanticError)
+	case ppl.ErrType:
+		return string(client.ErrCodeTypeError)
+	case ppl.ErrUnsupportedCommand:
+		return string(client.ErrCodeUnsupportedCommand)
+	case ppl.ErrUnsupportedFunction:
+		return string(client.ErrCodeUnsupportedFunction)
+	case ppl.ErrUnsupportedFeature:
+		return string(client.ErrCodeUnsupportedFeature)
+	default:
+		return "ERROR"
+	}
+}
+
+// renderLocalCompileError renders a local PPL compile error with its code,
+// failing line, caret position and optional suggestion.
+func renderLocalCompileError(pe *ppl.Error, query string) {
+	line := query
+	pos := -1
+	if pe.Pos.Line > 0 {
+		lines := strings.Split(query, "\n")
+		if pe.Pos.Line <= len(lines) {
+			line = lines[pe.Pos.Line-1]
+			pos = pe.Pos.Col - 1
+		}
+	}
+	msg := fmt.Sprintf("%s error at line %d, column %d: %s", pe.Kind, pe.Pos.Line, pe.Pos.Col, pe.Msg)
+	ui.Stderr.RenderQueryErrorWithCode(line, pos, 1, msg, pe.Hint, pplErrorCode(pe.Kind))
 }
 
 // isRequiredFlagError reports whether err is a cobra "required flag(s) not set" error.
