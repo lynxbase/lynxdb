@@ -87,9 +87,13 @@ run = "tools/lint/commits.sh"
 description = "Lint the GitHub Actions workflows"
 run = ["actionlint", "zizmor --offline .github"]
 
+[tasks."lint:licenses"]
+description = "Check that compiled Go dependencies use approved permissive licenses"
+run = "go run ./tools/lint/licenses"
+
 [tasks.lint]
 description = "Run every linter"
-depends = ["lint:go", "lint:mod", "lint:shell", "lint:commits", "lint:actions"]
+depends = ["lint:go", "lint:mod", "lint:shell", "lint:commits", "lint:actions", "lint:licenses"]
 
 [tasks.ci]
 description = "Run the linters and the unit tests"
