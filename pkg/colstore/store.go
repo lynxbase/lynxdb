@@ -99,6 +99,10 @@ const (
 	// that are narrower decode the blocks at their borders several times
 	// over and scatter the rows over many files.
 	mergedPartRows = 1 << 17
+	// maxMergedPartRows caps the target rows of one merged part when a run is
+	// large enough that boundary blocks remain a small fraction of each range.
+	maxMergedPartRows = 1 << 24
+	maxMergeRanges    = 1024
 	// Keep the historical fan-in target independent of byte admission.
 	mergeBlocksPerCore = 128
 	mergeBlockBytes    = 8 << 20
@@ -1741,8 +1745,29 @@ func (s *Store) startMerges(compact bool) bool {
 	return len(sets) > 0
 }
 
+func mergeRangeCount(rows uint64, cores, runs, blockRows int) int {
+	byCores := int(min(uint64(max(cores, 1)), max(1, rows/mergedPartRows)))
+	capRows := max(uint64(maxMergedPartRows), uint64(16*max(runs, 1)*max(blockRows, defaultStoreBlockRows)))
+	bySize := int(min(maxMergeRanges, max(1, (rows+capRows-1)/capRows)))
+
+	return max(byCores, bySize)
+}
+
+func compareLowerBounds(a, b part.Bound) int {
+	switch {
+	case a.Empty() && b.Empty():
+		return 0
+	case a.Empty():
+		return -1
+	case b.Empty():
+		return 1
+	default:
+		return a.Compare(b)
+	}
+}
+
 // mergeRuns replaces runs by one run of the tier above the highest of them,
-// cut into parts by key range that are merged side by side.
+// cut into parts by (sort key, timestamp) range that are merged side by side.
 func (s *Store) mergeRuns(runs []sortedRun) (err error) {
 	defer recoverWrite(&err)
 	started := time.Now()
@@ -1758,7 +1783,7 @@ func (s *Store) mergeRuns(runs []sortedRun) (err error) {
 			rows += h.Rows
 		}
 	}
-	n := int(min(uint64(runtime.GOMAXPROCS(0)), max(1, rows/mergedPartRows)))
+	n := mergeRangeCount(rows, runtime.GOMAXPROCS(0), len(runs), s.opts.BlockRows)
 	rm := &rangeMerges{s: s, srcs: srcs, runs: len(runs), opts: s.opts.Part}
 	// Flushed runs have no lists of words, and may be at another level:
 	// their blocks are encoded again, not taken over as they are stored.
@@ -1828,13 +1853,18 @@ func (s *Store) mergeRuns(runs []sortedRun) (err error) {
 // the least part of a merged run holds, in halves.
 const minStolenRows = mergedPartRows / 2
 
-// mergeRange is a range of keys that one range merge covers: from lo to hi
-// as it began, and up to end once others have taken the rest.
+// mergeRange is a (sort key, timestamp) range that one range merge covers:
+// from lo to hi as it began, and up to end once others have taken the rest.
 type mergeRange struct {
-	lo, hi, end []byte
+	lo, hi, end part.Bound
 	limit       *part.RangeLimit
 	bytes       int64
 	blockRows   int
+}
+
+type rangedPartFile struct {
+	lo   part.Bound
+	file *PartFile
 }
 
 // rangeMerges is the range merges of one merge. A range merge that ends
@@ -1842,12 +1872,13 @@ type mergeRange struct {
 // the most rows left still has to do, so that no core waits for the last
 // range.
 type rangeMerges struct {
-	s       *Store
-	srcs    []*part.Part
-	runs    int
-	samples *part.KeySamples
-	opts    part.Options
-	meta    PartMeta
+	s           *Store
+	srcs        []*part.Part
+	runs        int
+	samples     *part.KeySamples
+	minPartRows int
+	opts        part.Options
+	meta        PartMeta
 	// before, stop, onError and unparked customize staged load merges; zero
 	// values keep the background merger's giveWay and open-file defaults.
 	before   func() error
@@ -1865,6 +1896,7 @@ type rangeMerges struct {
 
 	filesMu sync.Mutex
 	files   []*PartFile
+	outputs []rangedPartFile
 	errs    []error
 }
 
@@ -1875,37 +1907,52 @@ func (rm *rangeMerges) plan(ctx context.Context, n int) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	var cuts [][]byte
-	if n > 1 && len(rm.opts.SortKey) > 0 {
+	var cuts []part.Bound
+	if n > 1 {
 		rm.samples = part.SampleMergeKeys(rm.srcs, n, rm.s.opts.MergeBudget)
 		if err := rm.samples.Err(); err != nil {
 			return err
 		}
-		cuts = rm.samples.Cuts(n)
+		cuts = rm.samples.BoundCuts(n)
 	}
 	budget := rm.s.opts.MergeBudget
 	rm.opts.DictionaryBudget = budget
-	var lo []byte
-	for _, hi := range append(cuts, nil) {
-		r := &mergeRange{lo: lo, hi: hi, end: hi, limit: &part.RangeLimit{}, blockRows: rm.s.opts.BlockRows}
+	var lo part.Bound
+	for _, hi := range append(cuts, part.Bound{}) {
+		rm.ranges = append(rm.ranges, &mergeRange{
+			lo: lo, hi: hi, end: hi,
+			limit:     &part.RangeLimit{},
+			blockRows: rm.s.opts.BlockRows,
+		})
+		lo = hi
+	}
+	if rm.samples != nil && len(rm.ranges) > 0 {
+		rm.minPartRows = (rm.samples.Total() / len(rm.ranges)) / 3
+	}
+	estimates := make([]part.MergeEstimate, len(rm.ranges))
+	err := sideBySide(len(rm.ranges), runtime.GOMAXPROCS(0), func(i int) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		estimate, err := part.EstimateMergeRange(rm.srcs, lo, hi, rm.opts.Dictionary)
-		if err != nil {
-			return err
-		}
+		var e error
+		estimates[i], e = part.EstimateMergeBounds(rm.srcs, rm.ranges[i].lo, rm.ranges[i].hi, rm.opts.Dictionary)
+
+		return e
+	})
+	if err != nil {
+		return err
+	}
+	for i, r := range rm.ranges {
 		if rm.runs <= 2 {
-			r.blockRows, r.bytes = estimate.Fit(r.blockRows, budget.Limit())
+			r.blockRows, r.bytes = estimates[i].Fit(r.blockRows, budget.Limit())
 		} else {
-			r.bytes = estimate.Bytes(r.blockRows)
+			r.bytes = estimates[i].Bytes(r.blockRows)
 		}
 		if r.bytes > budget.Limit() {
 			return &MergeMemoryError{Need: r.bytes, Limit: budget.Limit()}
 		}
-		rm.ranges = append(rm.ranges, r)
-		lo = hi
 	}
+
 	return nil
 }
 
@@ -1922,6 +1969,16 @@ func (rm *rangeMerges) run(ctx context.Context, cores chan struct{}) (err error)
 		if err != nil {
 			abortFiles(rm.files)
 			rm.files = nil
+			rm.outputs = nil
+
+			return
+		}
+		slices.SortFunc(rm.outputs, func(a, b rangedPartFile) int {
+			return compareLowerBounds(a.lo, b.lo)
+		})
+		rm.files = rm.files[:0]
+		for _, out := range rm.outputs {
+			rm.files = append(rm.files, out.file)
 		}
 	}()
 	defer recoverWrite(&err)
@@ -1980,7 +2037,7 @@ func (rm *rangeMerges) work(r *mergeRange) {
 // merge writes the rows of r to a part of its own.
 func (rm *rangeMerges) merge(r *mergeRange) error {
 	defer rm.s.opts.MergeBudget.Release(r.bytes)
-	// A thief may be waiting even if we never reach MergeRangeLimit.
+	// A thief may be waiting even if we never reach MergeBoundsLimit.
 	defer r.limit.End()
 	pf, err := rm.s.dir.Create()
 	if err != nil {
@@ -1998,12 +2055,23 @@ func (rm *rangeMerges) merge(r *mergeRange) error {
 	opts := rm.opts
 	opts.MergeBytes = r.bytes
 	w := part.NewWriter(pf, opts)
-	if err := part.MergeRangeLimit(w, rm.srcs, r.blockRows, r.lo, r.hi, r.limit); err != nil {
+	if err := part.MergeBoundsLimit(w, rm.srcs, r.blockRows, r.lo, r.hi, r.limit); err != nil {
 		return err
 	}
 
 	if err := w.Close(); err != nil {
 		return err
+	}
+	rows, _, _, _ := w.Counts()
+	if rows == 0 {
+		rm.filesMu.Lock()
+		if idx := slices.Index(rm.files, pf); idx >= 0 {
+			rm.files = slices.Delete(rm.files, idx, idx+1)
+		}
+		rm.filesMu.Unlock()
+		pf.Abort()
+
+		return nil
 	}
 	rm.s.countWrites(rm.meta.Tier, w)
 	if len(rm.opts.SortKey) > 0 && pf.size >= 64<<20 {
@@ -2012,8 +2080,13 @@ func (rm *rangeMerges) merge(r *mergeRange) error {
 		}
 	}
 	if rm.unparked {
-		return pf.closeUnparked()
+		if err := pf.closeUnparked(); err != nil {
+			return err
+		}
 	}
+	rm.filesMu.Lock()
+	rm.outputs = append(rm.outputs, rangedPartFile{lo: r.lo, file: pf})
+	rm.filesMu.Unlock()
 
 	return nil
 }
@@ -2027,14 +2100,15 @@ func (rm *rangeMerges) steal() *mergeRange {
 	if !rm.started {
 		return nil
 	}
-	below := func(key []byte) int {
-		if key == nil {
+	below := func(b part.Bound) int {
+		if b.Empty() {
 			return 0
 		}
 
-		return rm.samples.RowsBelow(key)
+		return rm.samples.RowsBelowBound(b)
 	}
-	// A range merge refuses a key it has passed, and has passed more of its
+	minTake := max(minStolenRows, rm.minPartRows)
+	// A range merge refuses a bound it has passed, and has passed more of its
 	// range at the next try.
 	for range len(rm.ranges) {
 		if rm.s.closed.Load() || (rm.stop != nil && rm.stop()) {
@@ -2043,7 +2117,7 @@ func (rm *rangeMerges) steal() *mergeRange {
 		var victim *mergeRange
 		most := 0
 		for _, r := range rm.ranges {
-			left := rm.samples.RowsBelow(r.end) - below(r.lo) - int(r.limit.Rows())
+			left := rm.samples.RowsBelowBound(r.end) - below(r.lo) - int(r.limit.Rows())
 			if left > most {
 				victim, most = r, left
 			}
@@ -2054,11 +2128,11 @@ func (rm *rangeMerges) steal() *mergeRange {
 		// A range merge begins by decoding a block of every run, which costs
 		// about what merging an eighth of a block's rows does.
 		take := (most - rm.runs*rm.s.opts.BlockRows/8) / 2
-		if take < minStolenRows {
+		if take < minTake {
 			return nil
 		}
-		key := rm.samples.KeyAt(below(victim.lo) + int(victim.limit.Rows()) + most - take)
-		if key == nil || (victim.lo != nil && bytes.Compare(key, victim.lo) <= 0) || (victim.end != nil && bytes.Compare(key, victim.end) >= 0) {
+		cut := rm.samples.BoundNear(below(victim.lo)+int(victim.limit.Rows())+most-take, take/16)
+		if cut.Empty() || (!victim.lo.Empty() && cut.Compare(victim.lo) <= 0) || (!victim.end.Empty() && cut.Compare(victim.end) >= 0) {
 			return nil
 		}
 		// The tail is a subset of the victim's original range. Secure
@@ -2066,9 +2140,9 @@ func (rm *rangeMerges) steal() *mergeRange {
 		if !rm.s.opts.MergeBudget.TryAcquire(victim.bytes) {
 			return nil
 		}
-		if victim.limit.Lower(key) {
-			r := &mergeRange{lo: key, hi: victim.end, end: victim.end, limit: &part.RangeLimit{}, bytes: victim.bytes, blockRows: victim.blockRows}
-			victim.end = key
+		if victim.limit.LowerBound(cut) {
+			r := &mergeRange{lo: cut, hi: victim.end, end: victim.end, limit: &part.RangeLimit{}, bytes: victim.bytes, blockRows: victim.blockRows}
+			victim.end = cut
 			rm.ranges = append(rm.ranges, r)
 
 			return r

@@ -2,6 +2,7 @@ package colstore
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"runtime"
@@ -67,6 +68,11 @@ func (s *Snapshot) PlanKeyRangesContext(ctx context.Context, key KeyFilter, grou
 	}
 	paths := append(append([]string(nil), key.Paths...), group...)
 	plan := &KeyPlan{ctx: ctx, prefix: key.prefix(), columns: len(paths)}
+	type plannedPart struct {
+		part *part.Part
+		run  uint64
+	}
+	var planned []plannedPart
 	for _, h := range s.v.parts {
 		if ctx.Err() != nil {
 			return nil, false
@@ -92,26 +98,40 @@ func (s *Snapshot) PlanKeyRangesContext(ctx context.Context, key KeyFilter, grou
 			rows, _, _ := h.BlockStats(i)
 			plan.Rows += rows
 		}
-		plan.parts = append(plan.parts, h.Part)
+		planned = append(planned, plannedPart{part: h.Part, run: h.Run})
 		plan.spans = append(plan.spans, BlockSpan{Part: h.Part, First: first, End: end})
 	}
-	if querysort.Stable(ctx, plan.parts, func(a, b *part.Part) int {
-		ka, _ := a.KeyRange()
-		kb, _ := b.KeyRange()
-		return bytes.Compare(ka, kb)
+	if querysort.Stable(ctx, planned, func(a, b plannedPart) int {
+		firstA, lastA := a.part.KeyRange()
+		firstB, lastB := b.part.KeyRange()
+		if d := bytes.Compare(firstA, firstB); d != 0 {
+			return d
+		}
+		if d := bytes.Compare(lastA, lastB); d != 0 {
+			return d
+		}
+		return cmp.Or(cmp.Compare(a.part.MinTime, b.part.MinTime), cmp.Compare(a.part.MaxTime, b.part.MaxTime))
 	}) != nil {
 		return nil, false
 	}
-	// A part joins the first stream that ends at or before its first key.
-	for _, p := range plan.parts {
+	// A part joins the first stream whose tail ends strictly below its first
+	// key, or at the same key in the same run or an earlier time span.
+	plan.parts = make([]*part.Part, len(planned))
+	var streamRuns []uint64
+	for idx, item := range planned {
+		p := item.part
+		plan.parts[idx] = p
 		first, _ := p.KeyRange()
 		placed := false
 		for i, st := range plan.streams {
 			if i&255 == 0 && ctx.Err() != nil {
 				return nil, false
 			}
-			if _, last := st[len(st)-1].KeyRange(); bytes.Compare(last, first) <= 0 {
+			tail := st[len(st)-1]
+			_, last := tail.KeyRange()
+			if d := bytes.Compare(last, first); d < 0 || (d == 0 && (streamRuns[i] == item.run || tail.MaxTime <= p.MinTime)) {
 				plan.streams[i] = append(st, p)
+				streamRuns[i] = item.run
 				placed = true
 
 				break
@@ -119,6 +139,7 @@ func (s *Snapshot) PlanKeyRangesContext(ctx context.Context, key KeyFilter, grou
 		}
 		if !placed {
 			plan.streams = append(plan.streams, []*part.Part{p})
+			streamRuns = append(streamRuns, item.run)
 		}
 	}
 

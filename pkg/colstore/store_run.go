@@ -2,7 +2,6 @@ package colstore
 
 import (
 	"bytes"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"runtime"
@@ -107,8 +106,8 @@ func (s *Store) writeRuns(batches []*shred.Batch, sorted chan struct{}, cores co
 }
 
 // cutRun appends the parts of the run that the sorted segments of one
-// partition make: ranges of the sort key of similar size, so that no key is
-// in two parts, or ranges of time for rows that have no sort key.
+// partition make: ranges of (sort key, timestamp) of similar size, snapping
+// to sort-key boundaries when one lies close to a cut.
 func (s *Store) cutRun(parts []runPart, partition int64, segs []segment) []runPart {
 	rows := 0
 	for _, sg := range segs {
@@ -120,26 +119,54 @@ func (s *Store) cutRun(parts []runPart, partition int64, segs []segment) []runPa
 		return append(parts, runPart{partition, run, segs, rows})
 	}
 	key := s.opts.SortKey
-	position := func(dst []byte, b *shred.Batch, row int) []byte {
-		if len(key) == 0 {
-			// The sign bit flipped orders times as bytes.
-			return binary.BigEndian.AppendUint64(dst, uint64(b.Times[row])^1<<63)
-		}
-
-		return part.AppendRowKey(dst, b, key, row)
-	}
-	var samples [][]byte
+	var samples []part.Bound
 	step := max(1, rows/(n*runSamples))
 	for _, sg := range segs {
 		for row := sg.from + step/2; row < sg.to; row += step {
-			samples = append(samples, position(nil, sg.b, row))
+			samples = append(samples, part.Bound{
+				Key:     part.AppendRowKey(nil, sg.b, key, row),
+				Time:    sg.b.Times[row],
+				HasTime: true,
+			})
 		}
 	}
-	slices.SortFunc(samples, bytes.Compare)
-	var cuts [][]byte
+	if len(samples) == 0 {
+		return append(parts, runPart{partition, run, segs, rows})
+	}
+	slices.SortFunc(samples, func(a, b part.Bound) int { return a.Compare(b) })
+	tol := len(samples) / (16 * n)
+	var cuts []part.Bound
 	for i := 1; i < n; i++ {
-		if k := samples[i*len(samples)/n]; len(cuts) == 0 || !bytes.Equal(cuts[len(cuts)-1], k) {
-			cuts = append(cuts, k)
+		idx := i * len(samples) / n
+		cut := samples[idx]
+		snapped := false
+		if tol > 0 {
+			best, bestDist := -1, tol+1
+			for j := max(1, idx-tol); j <= min(len(samples)-1, idx+tol); j++ {
+				if !bytes.Equal(samples[j].Key, samples[j-1].Key) {
+					dist := j - idx
+					if dist < 0 {
+						dist = -dist
+					}
+					if dist < bestDist {
+						best, bestDist = j, dist
+					}
+				}
+			}
+			if best > 0 {
+				cut = part.KeyBound(samples[best].Key)
+				snapped = true
+			}
+		}
+		if !snapped && idx > 0 && !bytes.Equal(samples[idx].Key, samples[idx-1].Key) {
+			cut = part.KeyBound(samples[idx].Key)
+			snapped = true
+		}
+		if !snapped && cut.Compare(samples[0]) <= 0 {
+			continue
+		}
+		if len(cuts) == 0 || cut.Compare(cuts[len(cuts)-1]) > 0 {
+			cuts = append(cuts, cut)
 		}
 	}
 	from := make([]int, len(segs))
@@ -152,12 +179,11 @@ func (s *Store) cutRun(parts []runPart, partition int64, segs []segment) []runPa
 		for i, sg := range segs {
 			to := sg.to
 			if c < len(cuts) {
-				// The first row at or above the cut; rows of one key stay
-				// in one part.
 				to = from[i] + sort.Search(sg.to-from[i], func(k int) bool {
-					scratch = position(scratch[:0], sg.b, from[i]+k)
+					row := from[i] + k
+					scratch = part.AppendRowKey(scratch[:0], sg.b, key, row)
 
-					return bytes.Compare(scratch, cuts[c]) >= 0
+					return part.RowAtLeast(scratch, sg.b.Times[row], cuts[c])
 				})
 			}
 			if to > from[i] {
