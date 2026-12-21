@@ -59,6 +59,17 @@ func Prefix(needle string) Pattern { return newPattern(needle, true, false) }
 // Substring matches needle anywhere.
 func Substring(needle string) Pattern { return newPattern(needle, false, false) }
 
+// ExactSubstring returns the raw byte needle of an exact-case, unanchored
+// Substring pattern (not a phrase, token test, regex, or case-folded pattern),
+// and reports whether p is one.
+func (p Pattern) ExactSubstring() ([]byte, bool) {
+	if p.phrase != nil || p.token != nil || p.re != nil || p.fold || p.wordStart || p.wordEnd || len(p.needle) == 0 {
+		return nil, false
+	}
+
+	return p.needle, true
+}
+
 // IgnoreCase returns the pattern that matches without regard to letter
 // case: an ASCII letter of the needle matches both of its cases, any other
 // letter the runes with the same lowercase form.

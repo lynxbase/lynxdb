@@ -142,6 +142,9 @@ func (q *query) planRunTimes(o *orderedPlan) *runTimes {
 func (p *pred) columns(need, present func(path int, kinds uint8), exprs func(e *sexpr)) {
 	switch p.kind {
 	case predStrEq, predStr:
+		if p.lowerFallback != nil {
+			p.lowerFallback.columns(need, present, exprs)
+		}
 		need(p.path, kindBit(vec.KindString))
 	case predNum, predNumIn:
 		if p.onInt {

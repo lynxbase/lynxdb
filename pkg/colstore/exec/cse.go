@@ -182,6 +182,12 @@ func (q *query) optimizeScalars() {
 			for _, a := range p.args {
 				canonPred(a, branch)
 			}
+		case predStr:
+			if p.lowerFallback != nil {
+				cb := nextBranch
+				nextBranch++
+				canonPred(p.lowerFallback, cb)
+			}
 		case predInts:
 			p.left, _, _ = canonExpr(p.left, branch)
 			p.right, _, _ = canonExpr(p.right, branch)
@@ -380,6 +386,10 @@ func (q *query) optimizeScalars() {
 		case predNot:
 			for _, a := range p.args {
 				visitPred(a, depth)
+			}
+		case predStr:
+			if p.lowerFallback != nil {
+				visitPred(p.lowerFallback, depth)
 			}
 		case predInts:
 			visitExpr(p.left, depth+1)

@@ -591,6 +591,43 @@ func (p *Part) CachedKinds(pathID uint32) (uint8, bool) {
 	return p.kinds[pathID], true
 }
 
+// HasColumnKind reports whether block i holds a column of (pathID, kind),
+// checking CachedKinds first and otherwise binary-searching block i's column
+// directory without touching block chunk bytes.
+func (p *Part) HasColumnKind(i int, pathID uint32, kind vec.Kind) (bool, error) {
+	if kinds, ok := p.CachedKinds(pathID); ok && kinds&(1<<kind) == 0 {
+		return false, nil
+	}
+	e := p.index[i*indexEntrySize:]
+	dir, err := p.directory(i, e)
+	if err != nil {
+		return false, err
+	}
+	n, size := binary.Uvarint(dir)
+	if size <= 0 || n > uint64(len(dir)-size)/dirEntrySize {
+		return false, ErrCorrupt
+	}
+	ents := dir[size : size+int(n)*dirEntrySize]
+	want := uint64(pathID)<<8 | uint64(kind)
+	lo, hi := 0, int(n)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		ent := ents[mid*dirEntrySize:]
+		got := uint64(binary.LittleEndian.Uint32(ent))<<8 | uint64(ent[4])
+		if got < want {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	if lo == int(n) {
+		return false, nil
+	}
+	ent := ents[lo*dirEntrySize:]
+
+	return uint64(binary.LittleEndian.Uint32(ent))<<8|uint64(ent[4]) == want, nil
+}
+
 func (p *Part) collectKinds() {
 	kinds := make([]uint8, len(p.paths))
 	for i := range p.NumBlocks() {

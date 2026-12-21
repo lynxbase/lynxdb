@@ -1,6 +1,7 @@
 package exec
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -9,6 +10,8 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore"
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
@@ -532,6 +535,9 @@ func markPredAhead(p *pred, ahead, values, lengths []bool) {
 		ahead[p.path] = true
 		values[p.path] = true
 	case predStr:
+		if p.lowerFallback != nil {
+			markPredAhead(p.lowerFallback, ahead, values, lengths)
+		}
 		ahead[p.path] = true
 		if p.op == OpNe && p.lit.Kind == vec.KindString && len(p.lit.Bytes) == 0 {
 			lengths[p.path] = true
@@ -1289,6 +1295,8 @@ type pred struct {
 	// it spells.
 	tokens     []uint64
 	prefixes   []uint64
+	ngrams     []uint64
+	chars      []uint64
 	tokenWords [][]byte
 	number     int64
 	numbered   bool
@@ -1336,6 +1344,12 @@ type pred struct {
 	// its column's dictionary answers it for less than the filter pages
 	// cost to read.
 	probe int
+	// lowerFallback holds the scalar predExpr fallback for an OpMatch over
+	// lower(col) when a block contains a variant column at path or non-ASCII
+	// strings that could fold U+0130/U+212A or invalid UTF-8 differently.
+	lowerFallback  *pred
+	lowerAnyKind   bool
+	lowerASCIISafe bool
 }
 
 // stringInOr reports whether args is a per-kind string IN disjunction on one
@@ -1536,6 +1550,10 @@ func (q *query) pred(e *Expr, depth int) (*pred, error) {
 			return nil, unsupported("match takes one argument")
 		}
 		if e.Args[0].Op != OpColumn {
+			if p, ok, err := q.lowerMatchPred(e, depth); ok || err != nil {
+				return p, err
+			}
+
 			return q.predExpr(e, depth)
 		}
 		col := e.Args[0]
@@ -1543,15 +1561,19 @@ func (q *query) pred(e *Expr, depth int) (*pred, error) {
 			return &pred{kind: predConst}, nil
 		}
 
-		p := &pred{kind: predStr, op: OpMatch, pat: e.Pattern, tokens: e.Pattern.Tokens(nil),
-			prefixes: e.Pattern.PrefixHashes(nil), tokenWords: e.Pattern.AppendTokenWords(nil), cost: 16}
+		p := &pred{
+			kind: predStr, op: OpMatch, pat: e.Pattern,
+			tokens: e.Pattern.Tokens(nil), prefixes: e.Pattern.PrefixHashes(nil),
+			ngrams: e.Pattern.NgramHashes(nil), chars: e.Pattern.CharHashes(nil),
+			tokenWords: e.Pattern.AppendTokenWords(nil), cost: 16,
+		}
 		if len(p.tokens) != 0 {
 			p.probe = q.newProbe()
 			p.word, p.exact = e.Pattern.AppendWord(nil)
 		} else if pre, ok := e.Pattern.AppendPrefix(nil); ok {
 			p.prefix, p.prefixed, p.prefixIK = pre, true, e.Pattern.PrefixHasIK()
 			p.probe = q.newProbe()
-		} else if len(p.prefixes) != 0 {
+		} else if len(p.prefixes) != 0 || len(p.ngrams) != 0 {
 			p.probe = q.newProbe()
 		}
 		// A whole word or single-token prefix is looked up in the lists;
@@ -1649,8 +1671,12 @@ func (q *query) pred(e *Expr, depth int) (*pred, error) {
 
 		return &pred{kind: predConst, lit: e.Value}, nil
 	case OpMatchAny:
-		p := &pred{kind: predAny, pat: e.Pattern, tokens: e.Pattern.Tokens(nil),
-			prefixes: e.Pattern.PrefixHashes(nil), tokenWords: e.Pattern.AppendTokenWords(nil), cost: 64}
+		p := &pred{
+			kind: predAny, pat: e.Pattern,
+			tokens: e.Pattern.Tokens(nil), prefixes: e.Pattern.PrefixHashes(nil),
+			ngrams: e.Pattern.NgramHashes(nil), chars: e.Pattern.CharHashes(nil),
+			tokenWords: e.Pattern.AppendTokenWords(nil), cost: 64,
+		}
 		p.number, p.numbered = e.Pattern.Number()
 		p.word, p.exact = e.Pattern.AppendWord(nil)
 		if !p.exact {
@@ -1658,7 +1684,7 @@ func (q *query) pred(e *Expr, depth int) (*pred, error) {
 				p.prefix, p.prefixed, p.prefixIK = pre, true, e.Pattern.PrefixHasIK()
 			}
 		}
-		if len(p.tokens) != 0 || len(p.prefixes) != 0 || p.numbered {
+		if len(p.tokens) != 0 || len(p.prefixes) != 0 || len(p.ngrams) != 0 || p.numbered {
 			p.probe = q.newProbe()
 		}
 
@@ -1974,6 +2000,131 @@ func textEquality(col *Expr, lit Value) bool {
 	return col.Kind == vec.KindString || !number
 }
 
+// lowerColumnSubstring recognizes OpMatch(lower(col), Substring(needle)) where
+// needle is already lowercase, as produced by PPL's case-insensitive contains
+// operator. It reports the underlying column, needle, whether only KindString
+// values are read, and whether needle is ASCII without 'i' or 'k' (so no
+// non-ASCII rune can lower into needle).
+func lowerColumnSubstring(e *Expr) (col *Expr, needle []byte, stringOnly, asciiSafe, ok bool) {
+	if e == nil || e.Op != OpMatch || len(e.Args) != 1 || e.Args[0] == nil {
+		return nil, nil, false, false, false
+	}
+	needle, isSub := e.Pattern.ExactSubstring()
+	if !isSub || !utf8.Valid(needle) {
+		return nil, nil, false, false, false
+	}
+	ascii := true
+	hasIK := false
+	for i := 0; i < len(needle); {
+		c := needle[i]
+		if c < utf8.RuneSelf {
+			if c >= 'A' && c <= 'Z' {
+				return nil, nil, false, false, false
+			}
+			if c == 'i' || c == 'k' {
+				hasIK = true
+			}
+			i++
+
+			continue
+		}
+		ascii = false
+		r, sz := utf8.DecodeRune(needle[i:])
+		if unicode.ToLower(r) != r {
+			return nil, nil, false, false, false
+		}
+		i += sz
+	}
+	fn := e.Args[0]
+	if fn.Op != OpFunc || (fn.Name != "lower(string)" && fn.Name != "lower(any)") ||
+		len(fn.Args) != 1 || fn.Args[0] == nil || fn.Args[0].Op != OpColumn {
+		return nil, nil, false, false, false
+	}
+	col = fn.Args[0]
+	if (col.Kind != vec.KindString && col.Kind != KindAny) || col.Path == part.TimePath {
+		return nil, nil, false, false, false
+	}
+	stringOnly = col.Kind == vec.KindString || fn.Name == "lower(string)"
+	if !stringOnly && canMatchScalarNonString(needle) {
+		return nil, nil, false, false, false
+	}
+
+	return col, needle, stringOnly, ascii && !hasIK, true
+}
+
+// canMatchScalarNonString reports whether lowerNeedle could appear in the
+// lowered string representation of an integer, float, or boolean value.
+func canMatchScalarNonString(lowerNeedle []byte) bool {
+	if bytes.Contains([]byte("true"), lowerNeedle) ||
+		bytes.Contains([]byte("false"), lowerNeedle) ||
+		bytes.Contains([]byte("nan"), lowerNeedle) ||
+		bytes.Contains([]byte("-inf"), lowerNeedle) {
+		return true
+	}
+	for _, b := range lowerNeedle {
+		switch {
+		case b >= '0' && b <= '9':
+		case b == '-', b == '+', b == '.', b == 'e':
+		default:
+			return false
+		}
+	}
+
+	return true
+}
+
+// lowerContainsMatcher returns a counted-column value predicate matching
+// strings.Contains(lower(v), string(lowerNeedle)).
+func lowerContainsMatcher(lowerNeedle []byte, foldPat tokenfilter.Pattern, asciiSafe bool) func([]byte) bool {
+	if asciiSafe {
+		return foldPat.Match
+	}
+	sub := string(lowerNeedle)
+
+	return func(v []byte) bool {
+		if !hasHighBit(v) {
+			return foldPat.Match(v)
+		}
+
+		return strings.Contains(strings.ToLower(string(v)), sub)
+	}
+}
+
+func (q *query) lowerMatchPred(e *Expr, depth int) (*pred, bool, error) {
+	col, needle, stringOnly, asciiSafe, ok := lowerColumnSubstring(e)
+	if !ok {
+		return nil, false, nil
+	}
+	if !stringOnly && (q.hasObject(col.Path) || q.hasColumn(shred.RestPath)) {
+		return nil, false, nil
+	}
+	foldPat := tokenfilter.Substring(string(needle)).IgnoreCase()
+	var fallback *pred
+	if !stringOnly || !asciiSafe {
+		var err error
+		if fallback, err = q.predExpr(e, depth); err != nil {
+			return nil, false, err
+		}
+	}
+	p := &pred{
+		kind:           predStr,
+		op:             OpMatch,
+		path:           q.path(col.Path),
+		pat:            foldPat,
+		ngrams:         foldPat.NgramHashes(nil),
+		chars:          foldPat.CharHashes(nil),
+		cost:           16,
+		lowerFallback:  fallback,
+		lowerAnyKind:   !stringOnly,
+		lowerASCIISafe: asciiSafe,
+	}
+	if len(p.ngrams) != 0 {
+		p.probe = q.newProbe()
+	}
+
+	return p, true, nil
+}
+
 // conjunctTokens appends the tokens that the block of a row satisfying the
 // conjunct c holds in one column: those of a text match or of a string
 // equality, in the column they read, or in any for a match of every column.
@@ -1987,6 +2138,8 @@ func conjunctTokens(c *Expr, dst []colstore.ColumnTokens) []colstore.ColumnToken
 		} else {
 			set.Hashes = c.Pattern.Tokens(nil)
 			set.Prefixes = c.Pattern.PrefixHashes(nil)
+			set.Ngrams = c.Pattern.NgramHashes(nil)
+			set.Chars = c.Pattern.CharHashes(nil)
 		}
 	case OpMatch:
 		if len(c.Args) == 1 && c.Args[0] != nil && c.Args[0].Op == OpColumn &&
@@ -1994,7 +2147,16 @@ func conjunctTokens(c *Expr, dst []colstore.ColumnTokens) []colstore.ColumnToken
 			set.Path = c.Args[0].Path
 			set.Hashes = c.Pattern.Tokens(nil)
 			set.Prefixes = c.Pattern.PrefixHashes(nil)
+			set.Ngrams = c.Pattern.NgramHashes(nil)
+			set.Chars = c.Pattern.CharHashes(nil)
 			set.Match = c.Pattern.Match
+		} else if col, needle, stringOnly, asciiSafe, ok := lowerColumnSubstring(c); ok {
+			foldPat := tokenfilter.Substring(string(needle)).IgnoreCase()
+			set.Path = col.Path
+			set.AnyKind = !stringOnly
+			set.Ngrams = foldPat.NgramHashes(nil)
+			set.Chars = foldPat.CharHashes(nil)
+			set.Match = lowerContainsMatcher(needle, foldPat, asciiSafe)
 		}
 	case OpEq:
 		col, lit, op, ok := columnLiteral(c)
@@ -2002,7 +2164,7 @@ func conjunctTokens(c *Expr, dst []colstore.ColumnTokens) []colstore.ColumnToken
 			set.Path, set.Hashes, set.Value = col.Path, tokenfilter.AppendHashesLongestFirst(nil, lit.Bytes), lit.Bytes
 		}
 	}
-	if len(set.Hashes) == 0 && len(set.Prefixes) == 0 && !set.Numbered && set.Match == nil {
+	if len(set.Hashes) == 0 && len(set.Prefixes) == 0 && len(set.Ngrams) == 0 && !set.Numbered && set.Match == nil {
 		return dst
 	}
 
@@ -2093,17 +2255,50 @@ func tokenTest(e *Expr) (colstore.TokenTest, bool) {
 		return t, true
 	}
 	sets := conjunctTokens(e, nil)
-	if len(sets) == 0 || (len(sets[0].Hashes) == 0 && len(sets[0].Prefixes) == 0 && !sets[0].Numbered) {
+	if branches, path, ok := patternBranchSets(e); ok {
+		orTest := colstore.TokenTest{Or: true, Args: make([]colstore.TokenTest, len(branches))}
+		for i, br := range branches {
+			orTest.Args[i] = colstore.TokenTest{Set: colstore.ColumnTokens{
+				Path:   path,
+				Ngrams: br.Ngrams,
+				Chars:  br.Chars,
+			}}
+		}
+		if len(sets) > 0 && (len(sets[0].Hashes) > 0 || len(sets[0].Prefixes) > 0 || len(sets[0].Ngrams) > 0 || sets[0].Numbered) {
+			return colstore.TokenTest{Args: []colstore.TokenTest{{Set: sets[0]}, orTest}}, true
+		}
+
+		return orTest, true
+	}
+	if len(sets) == 0 || (len(sets[0].Hashes) == 0 && len(sets[0].Prefixes) == 0 && len(sets[0].Ngrams) == 0 && !sets[0].Numbered) {
 		return colstore.TokenTest{}, false
 	}
 
 	return colstore.TokenTest{Set: sets[0]}, true
 }
 
+func patternBranchSets(e *Expr) ([]tokenfilter.ProbeBranch, string, bool) {
+	switch e.Op {
+	case OpMatchAny:
+		branches := e.Pattern.Branches()
+
+		return branches, "", len(branches) >= 2
+	case OpMatch:
+		if len(e.Args) == 1 && e.Args[0] != nil && e.Args[0].Op == OpColumn &&
+			(e.Args[0].Kind == vec.KindString || e.Args[0].Kind == KindAny) {
+			branches := e.Pattern.Branches()
+
+			return branches, e.Args[0].Path, len(branches) >= 2
+		}
+	}
+
+	return nil, "", false
+}
+
 // collapsibleOrLeaf reports whether t can merge into a same-path Any-token
 // leaf without changing counted-column or prefix-filter semantics.
 func collapsibleOrLeaf(t *colstore.TokenTest) bool {
-	if len(t.Args) != 0 || t.Set.Numbered || len(t.Set.Prefixes) != 0 || t.Set.Value != nil {
+	if len(t.Args) != 0 || t.Set.Numbered || len(t.Set.Prefixes) != 0 || len(t.Set.Ngrams) != 0 || t.Set.AnyKind || t.Set.Value != nil {
 		return false
 	}
 
@@ -2317,7 +2512,8 @@ func pushdown(snap *colstore.Snapshot, filter *Expr) colstore.ScanOptions {
 	matchers := map[string][]func([]byte) bool{}
 	for _, c := range conjuncts(filter, nil) {
 		opts.ColumnTokens = conjunctTokens(c, opts.ColumnTokens)
-		if c.Op == OpOr || c.Op == OpIn || c.Op == OpInSet || c.Op == OpAtLeast {
+		if c.Op == OpOr || c.Op == OpIn || c.Op == OpInSet || c.Op == OpAtLeast ||
+			((c.Op == OpMatch || c.Op == OpMatchAny) && len(c.Pattern.Branches()) >= 2) {
 			if t, ok := tokenTest(c); ok && t.Leaves() <= maxTestLeaves {
 				opts.Either = append(opts.Either, t)
 			}
