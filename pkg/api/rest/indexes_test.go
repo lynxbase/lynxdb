@@ -326,13 +326,16 @@ func TestNgramFilterSettingAndNgramBytesAreReported(t *testing.T) {
 	defer stop()
 	base = "http://" + srv.Addr() + "/api/v1/indexes/"
 	ingestNDJSON(t, srv.Addr(), "late", `{"ts":1700000000,"msg":"late event"}`)
+	if code, reply := call(t, http.MethodPut, base+"kept", `{"ngram_filter":true}`); code != http.StatusCreated || shown(reply) != true {
+		t.Fatalf("create with ngram_filter under false default: %d %v", code, reply)
+	}
 	_, list := call(t, http.MethodGet, "http://"+srv.Addr()+"/api/v1/indexes", "")
 	got := map[string]interface{}{}
 	for _, entry := range list["data"].(map[string]interface{})["indexes"].([]interface{}) {
 		e := entry.(map[string]interface{})
 		got[e["name"].(string)] = e["ngram_filter"]
 	}
-	wantNg := map[string]interface{}{"plain": false, "withng": true, "late": false}
+	wantNg := map[string]interface{}{"plain": false, "withng": true, "late": false, "kept": true}
 	if !reflect.DeepEqual(got, wantNg) {
 		t.Fatalf("ngram_filter across indexes: %v, want %v", got, wantNg)
 	}
