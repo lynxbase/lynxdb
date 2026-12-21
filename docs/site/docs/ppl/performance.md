@@ -18,9 +18,10 @@ columnar executor takes.
 | Query part | Effect |
 | --- | --- |
 | `earliest=`/`latest=`, `_time` compared with a constant in a `where` directly after the source, request `from`/`to` | time partitions and blocks outside the range are not read |
-| free-text words and quoted phrases (`error`, `"connection refused"`) | blocks whose token filters rule the words out are not read; a word of digits and a single-word prefix (`conn*`) are checked on every row |
-| `search` field terms (`level=error`, `Body="failed order"`) | blocks whose token filter and word lists for that field rule the tokens out are not read; on low-cardinality counted columns (up to 256 values per part), field terms and wildcards (`ServiceName=checkout`, `ServiceName=check*`) also skip non-matching parts and narrow `sort_key` block ranges |
+| free-text words, quoted phrases, prefixes and wildcards (`error`, `"connection refused"`, `conn*`, `*exhaust*`) | blocks whose token or 4-gram filters rule the words, 4-byte prefixes or 4-byte literal runs out are not read; a digit word also checks the block's numeric filter and intervals |
+| `search` field terms (`level=error`, `Body="failed order"`, `Body=*exhaust*`) | blocks whose token, prefix or 4-gram filters and word lists for that field rule the pattern out are not read; on low-cardinality counted columns (up to 256 values per part), field terms and wildcards (`ServiceName=checkout`, `ServiceName=check*`) also skip non-matching parts and narrow `sort_key` block ranges |
 | a `where` exact string equality (`where host = 'web-01'`) | blocks whose token filter for that field rules the string out, or outside the key range on a `sort_key` prefix, are not read |
+| `where` substring, wildcard and regex filters (`where msg contains 'timeout'`, `where like(msg, '%timeout%')`, `where regexp_match(msg, 'time(out\|d out)')`) | blocks whose 4-gram (or high-entropy character) filter for that field rules out every required run of at least four canonical folded bytes are not read; substrings shorter than four folded bytes read every block |
 | the columns the plan uses | only those columns are decoded |
 | `head N` on an event search | the scan keeps the newest N matches and skips blocks whose time bounds place every row before the current cutoff |
 | `sort ... \| head N` | a top-N keeps only N rows instead of sorting all of them |
@@ -59,14 +60,18 @@ comes before the `stats`, the row operators handle every scanned event.
 - **Bound the time.** Put `earliest=` in the query or pass `from`/`to`
   (`--since` in the CLI). Events are kept in time partitions, so a bounded
   query reads only the partitions it meets.
-- **Search for rare words.** `source=main "timeout"` lets the scan leave out
-  blocks without the word; `where like(msg, '%timeout%')` reads every block
-  in the range.
-- **Filter with tokens or exact equalities.** `level=error`,
-  `Body="failed order"` and `where host = 'web-01'` let the scan skip blocks;
-  `Body=*tion` on high-cardinality text and `lower(host) = 'web-01'` are
-  evaluated on every row, while `host=web-*` still skips non-matching parts
-  and sort-key ranges when `host` has few distinct values per part.
+- **Search for rare words or substrings of at least four bytes.**
+  `source=main "timeout"`, `where msg contains 'timeout'` and
+  `where like(msg, '%timeout%')` let the scan leave out blocks without the
+  word or its 4-grams; whole-word searches can also use a block's word lists
+  without decoding its text, whereas substrings shorter than four canonical
+  folded bytes (`where like(msg, '%err%')`) read every block in the range.
+- **Filter with tokens, 4-byte substrings or exact equalities.** `level=error`,
+  `Body="failed order"`, `Body=*exhaust*` and `where host = 'web-01'` let the
+  scan skip blocks; wildcards without a four-byte literal run (`Body=c?che`) on
+  high-cardinality text and `lower(host) = 'web-01'` are evaluated on every
+  row, while `host=web-*` also skips non-matching parts and sort-key ranges
+  when `host` has few distinct values per part.
 - **Filter first.** Write `where` directly after the source, before `eval`,
   `stats` and joins.
 - **Aggregate before the row operators.** Put `stats` before commands such

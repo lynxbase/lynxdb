@@ -20,8 +20,9 @@ The `storage` section sets defaults for new indexes and the flush interval for a
 | `storage.sort_key` | `LYNXDB_STORAGE_SORT_KEY` | `[]` | Default sort key for new indexes. An empty key orders rows by event time. Use a comma-separated list in the environment variable. See [Sort key](#sort-key). |
 | `storage.part_dictionary` | `LYNXDB_STORAGE_PART_DICTIONARY` | `false` | Whether new indexes keep part dictionaries. See [Part dictionary](#part-dictionary). |
 | `storage.word_index` | `LYNXDB_STORAGE_WORD_INDEX` | `true` | Whether new indexes keep lists of the frequent words of their large text columns. See [Word index](#word-index). |
+| `storage.ngram_filter` | `LYNXDB_STORAGE_NGRAM_FILTER` | `true` | Whether new indexes keep per-block 4-gram filters for substring, wildcard and regex pruning. See [N-gram filter](#ngram-filter). |
 
-Changes to these server settings take effect on restart. Existing indexes reopen with their saved sort key, time fields, partition width, part dictionary and word index settings.
+Changes to these server settings take effect on restart. Existing indexes reopen with their saved sort key, time fields, partition width, part dictionary, word index and n-gram filter settings.
 
 ## Merge memory
 
@@ -87,9 +88,21 @@ curl -s -X PUT localhost:3100/api/v1/indexes/metrics \
 
 `storage.word_index: false` makes it the default for indexes created afterwards. An index keeps the value it was created with, and a `settings.json` that lacks the field belongs to an index with lists. Turn it off for an index that is filtered by fields and aggregated rather than searched for words; the lists cost load time, and a search for a word without them reads the text of every block it does not rule out, as the [indexing guide](../architecture/indexing.md#lists-of-frequent-words) measures.
 
+## N-gram filter
+
+An index created with `ngram_filter: true`, the default, stores per-block 4-gram filters (and a 32-byte canonical character filter on dedicated high-entropy columns that exceed 32,768 distinct 4-grams in a block) alongside its token filters, so substring, wildcard and regular-expression predicates of at least four canonical folded bytes (`contains`, `like`, `ilike`, `*text*`, `regexp_match`) skip blocks and unrelated columns before decoding text; see [Token filters](../architecture/indexing.md#token-filters). `GET /api/v1/indexes`, `GET /api/v1/indexes/{index}` and `GET /api/v1/stats` report the bytes used by these filters as `ngram_bytes` (a subset of `filter_bytes`). Set `ngram_filter: false` for one index when you create it to omit n-gram filters:
+
+```bash
+curl -s -X PUT localhost:3100/api/v1/indexes/metrics \
+  -H 'Content-Type: application/json' \
+  -d '{"word_index": false, "ngram_filter": false}'
+```
+
+`storage.ngram_filter: false` makes it the default for indexes created afterwards. An index keeps the value it was created with, and a `settings.json` that lacks the field belongs to an index with n-gram filters enabled. Parts written in earlier versions (30 to 35) remain readable without n-gram filters and acquire them when merged unless `ngram_filter` is `false`. Turn it off for an index that is queried only by exact fields, numbers or whole tokens and never by substrings, mid-token wildcards or regular expressions.
+
 ## Indexes
 
-An index is a store under `data_dir/indexes/<index>/`. Its `settings.json` records `sort_key`, `time_fields`, `partition`, `part_dictionary`, `word_index` and any `retention` or `retention_size` override. Create the index with [`PUT /api/v1/indexes/{index}`](../api/ingest.md#put-indexesindex) to set those values explicitly. The first ingest to a new index creates it with the server defaults. Use `GET /api/v1/indexes/{index}` to see the resolved settings. You can [change retention](../operations/retention.md#set-retention-for-one-index) without restarting. Changing other settings requires a new index.
+An index is a store under `data_dir/indexes/<index>/`. Its `settings.json` records `sort_key`, `time_fields`, `partition`, `part_dictionary`, `word_index`, `ngram_filter` and any `retention` or `retention_size` override. Create the index with [`PUT /api/v1/indexes/{index}`](../api/ingest.md#put-indexesindex) to set those values explicitly. The first ingest to a new index creates it with the server defaults. Use `GET /api/v1/indexes/{index}` to see the resolved settings. You can [change retention](../operations/retention.md#set-retention-for-one-index) without restarting. Changing other settings requires a new index.
 
 An index name holds ASCII letters, digits, dots, hyphens and underscores. It must have no leading dot and fit within 255 bytes. Native ingest returns `400 VALIDATION_ERROR` for an invalid name.
 
@@ -148,6 +161,7 @@ storage:
   time_fields: ["_time", "timestamp", "@timestamp", "time", "ts", "event.created"]
   part_dictionary: false
   word_index: true
+  ngram_filter: true
 ```
 
 ## Related

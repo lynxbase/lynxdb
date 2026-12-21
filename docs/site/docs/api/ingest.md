@@ -16,7 +16,7 @@ Shippers that speak Elasticsearch, Splunk HEC or OTLP can also use the [compatib
 
 ## How events are stored
 
-Every index keeps its events in a columnar store of its own. An index comes into being with its first events, taking the server's `storage.sort_key`, `storage.time_fields`, `storage.partition`, `storage.part_dictionary` and `storage.word_index` as its settings, or with [`PUT /indexes/{index}`](#put-indexesindex), which gives it settings of its own. The settings are written to the index's directory before it takes events, and the index keeps them: changes to these defaults affect only indexes created afterwards.
+Every index keeps its events in a columnar store of its own. An index comes into being with its first events, taking the server's `storage.sort_key`, `storage.time_fields`, `storage.partition`, `storage.part_dictionary`, `storage.word_index` and `storage.ngram_filter` as its settings, or with [`PUT /indexes/{index}`](#put-indexesindex), which gives it settings of its own. The settings are written to the index's directory before it takes events, and the index keeps them: changes to these defaults affect only indexes created afterwards.
 
 - **Time.** An event's time is the value of the first of the index's time fields that it holds; `storage.time_fields` gives `_time`, `timestamp`, `@timestamp`, `time` and `ts`. The value is a number of seconds, milliseconds, microseconds or nanoseconds since the Unix epoch, told apart by its size, or text in one of the [forms that raw ingest reads](#post-ingestraw). An event without one gets the time it arrived.
 - **Text.** `POST /ingest` takes JSON objects only and counts any other line as failed. `POST /ingest/raw` keeps a line of text as an event holding it in `_raw`. A JSON event has no `_raw`.
@@ -199,8 +199,8 @@ curl -s localhost:3100/api/v1/indexes
 {
   "data": {
     "indexes": [
-      {"name": "backend", "events": 26, "bytes": 3978, "parts": 1, "merges_running": 0, "runs_to_merge": 0, "first_event": "2026-02-10T08:12:03.045Z", "last_event": "2026-02-10T10:45:00.5Z", "sort_key": [], "time_fields": ["_time", "timestamp", "@timestamp", "time", "ts"], "partition": "1d", "retention": "7d", "retention_size": "0", "part_dictionary": false, "word_index": true},
-      {"name": "main", "events": 1000, "bytes": 46638, "parts": 2, "merges_running": 0, "runs_to_merge": 2, "first_event": "2025-01-15T08:00:00.105Z", "last_event": "2026-11-17T15:43:40.839562Z", "sort_key": [], "time_fields": ["_time", "timestamp", "@timestamp", "time", "ts"], "partition": "1d", "retention": "7d", "retention_size": "0", "part_dictionary": false, "word_index": true}
+      {"name": "backend", "events": 26, "bytes": 3978, "filter_bytes": 128, "ngram_bytes": 64, "parts": 1, "merges_running": 0, "runs_to_merge": 0, "first_event": "2026-02-10T08:12:03.045Z", "last_event": "2026-02-10T10:45:00.5Z", "sort_key": [], "time_fields": ["_time", "timestamp", "@timestamp", "time", "ts"], "partition": "1d", "retention": "7d", "retention_size": "0", "part_dictionary": false, "word_index": true, "ngram_filter": true},
+      {"name": "main", "events": 1000, "bytes": 46638, "filter_bytes": 1024, "ngram_bytes": 512, "parts": 2, "merges_running": 0, "runs_to_merge": 2, "first_event": "2025-01-15T08:00:00.105Z", "last_event": "2026-11-17T15:43:40.839562Z", "sort_key": [], "time_fields": ["_time", "timestamp", "@timestamp", "time", "ts"], "partition": "1d", "retention": "7d", "retention_size": "0", "part_dictionary": false, "word_index": true, "ngram_filter": true}
     ]
   }
 }
@@ -211,6 +211,8 @@ curl -s localhost:3100/api/v1/indexes
 | `name` | Index name |
 | `events` | Events stored |
 | `bytes` | Size of the index's files |
+| `filter_bytes` | Part of `bytes` used by all token-filter pages |
+| `ngram_bytes` | Part of `filter_bytes` used by 4-gram and character-fallback filters |
 | `parts` | Columnar files the index holds |
 | `merges_running` | Merges of the index's files under way |
 | `runs_to_merge` | Sorted runs that background merging is still to merge, those of a past partition that waits for events to stop arriving included; the index is quiet when this and `merges_running` are both 0 |
@@ -218,7 +220,7 @@ curl -s localhost:3100/api/v1/indexes
 | `first_event`, `last_event` | Times of the earliest and latest event; absent for an index without stored events |
 | `retention` | Effective age limit for this index. `0s` disables age-based expiry. |
 | `retention_override` | Explicit age limit, including `0s`. Absent when the index follows the server default. |
-| `sort_key`, `time_fields`, `partition`, `retention_size`, `part_dictionary`, `word_index` | The settings of the index, see [`PUT /indexes/{index}`](#put-indexesindex) |
+| `sort_key`, `time_fields`, `partition`, `retention_size`, `part_dictionary`, `word_index`, `ngram_filter` | The settings of the index, see [`PUT /indexes/{index}`](#put-indexesindex) |
 
 Query an index with `source=<name>`:
 
@@ -237,7 +239,7 @@ curl -s localhost:3100/api/v1/indexes/bluesky
 ```
 
 ```json
-{"data": {"name": "bluesky", "events": 2, "bytes": 889, "filter_bytes": 32, "parts": 1, "merges_running": 0, "runs_to_merge": 0, "first_event": "2024-11-21T16:25:49.000167Z", "last_event": "2024-11-21T16:25:49.00028Z", "sort_key": ["kind", "commit.operation", "commit.collection", "did"], "time_fields": ["time_us"], "partition": "1d", "retention": "7d", "retention_size": "0", "part_dictionary": false, "word_index": true}}
+{"data": {"name": "bluesky", "events": 2, "bytes": 889, "filter_bytes": 64, "ngram_bytes": 32, "parts": 1, "merges_running": 0, "runs_to_merge": 0, "first_event": "2024-11-21T16:25:49.000167Z", "last_event": "2024-11-21T16:25:49.00028Z", "sort_key": ["kind", "commit.operation", "commit.collection", "did"], "time_fields": ["time_us"], "partition": "1d", "retention": "7d", "retention_size": "0", "part_dictionary": false, "word_index": true, "ngram_filter": true}}
 ```
 
 An index that does not exist answers `404 NOT_FOUND`.
@@ -253,7 +255,7 @@ curl -s -X PUT localhost:3100/api/v1/indexes/bluesky \
 ```
 
 ```json
-{"data": {"name": "bluesky", "events": 0, "bytes": 0, "filter_bytes": 0, "parts": 0, "merges_running": 0, "runs_to_merge": 0, "sort_key": ["kind", "commit.operation", "commit.collection", "did"], "time_fields": ["time_us"], "partition": "1d", "retention": "7d", "retention_size": "0", "part_dictionary": false, "word_index": true}}
+{"data": {"name": "bluesky", "events": 0, "bytes": 0, "filter_bytes": 0, "ngram_bytes": 0, "parts": 0, "merges_running": 0, "runs_to_merge": 0, "sort_key": ["kind", "commit.operation", "commit.collection", "did"], "time_fields": ["time_us"], "partition": "1d", "retention": "7d", "retention_size": "0", "part_dictionary": false, "word_index": true, "ngram_filter": true}}
 ```
 
 | Setting | Default | Value |
@@ -265,6 +267,7 @@ curl -s -X PUT localhost:3100/api/v1/indexes/bluesky \
 | `retention_size` | `0` | Maximum committed part bytes for this index, as bytes or a size such as `20gb`. Zero disables the index limit. [Size retention](../operations/retention.md#limit-storage-by-size) can remove the last partition. |
 | `part_dictionary` | `storage.part_dictionary` | `true` keeps one dictionary per part for the string columns whose values repeat across its blocks, `false` none; see [Part dictionary](../configuration/storage.md#part-dictionary) for what it costs and gains |
 | `word_index` | `storage.word_index` | `true` keeps in each block lists of the rows of the frequent words of large text columns, `false` none; see [Word index](../configuration/storage.md#word-index) |
+| `ngram_filter` | `storage.ngram_filter` | `true` keeps per-block 4-gram (and high-entropy character) filters for substring, wildcard and regex pruning, `false` none; see [N-gram filter](../configuration/storage.md#ngram-filter) |
 
 Every setting is optional, and the body may be left out. A field path names a nested member by its path, such as `commit.collection`; it has no empty segment and no control character, and a list names it once.
 
