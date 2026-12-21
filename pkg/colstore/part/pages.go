@@ -653,7 +653,7 @@ func (b *Block) AheadSearch(refs []*ColumnRef, indexStrings, indexVariants bool)
 // gaps, each as one read.
 func (b *Block) advise(spans [][2]uint32) {
 	p := b.part
-	if p.readAhead == nil || len(spans) == 0 {
+	if b.noAhead || p.readAhead == nil || len(spans) == 0 {
 		return
 	}
 	slices.SortFunc(spans, func(x, y [2]uint32) int { return cmp.Compare(x[0], y[0]) })

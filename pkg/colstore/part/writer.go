@@ -757,9 +757,6 @@ func (w *Writer) copyBlock(src *Part, i int, pathMap []uint32, raw int, follows 
 	rows, minT, maxT := src.BlockStats(i)
 	start := binary.LittleEndian.Uint64(e[20:])
 	data := src.blocks[start : start+uint64(binary.LittleEndian.Uint32(e[28:]))]
-	if src.readAhead != nil {
-		src.readAhead(int(start), len(data))
-	}
 	dir, err := src.directory(i, e)
 	if err != nil {
 		return err

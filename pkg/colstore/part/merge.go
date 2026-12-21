@@ -178,6 +178,8 @@ func MergeBoundsLimit(w *Writer, srcs []*Part, blockRows int, lo, hi Bound, limi
 			*c = mergeCursor{src: cr.src}
 		}
 		c.part, c.firstBlock, c.endBlock, c.block, c.taken = p, cr.first, cr.end, cr.first-1, 0
+		c.prefetched, c.prefetchedGroup, c.started = cr.first, -1, false
+		c.blk.noAhead = p.readAhead != nil
 		c.blk.share(&m.space)
 		c.pathMap = grow(c.pathMap, len(p.paths))
 		for j := range c.pathMap {
@@ -195,6 +197,13 @@ func MergeBoundsLimit(w *Writer, srcs []*Part, blockRows int, lo, hi Bound, limi
 			c.keyIDs = append(c.keyIDs, id)
 		}
 		c.advance(m)
+		if !c.done {
+			if len(active) <= 8 {
+				c.prefetch(m, initCursorReadAhead, 2)
+			} else {
+				c.prefetch(m, 1, 1)
+			}
+		}
 	}
 	err := m.planShared()
 	if err == nil && afterSharedPlan != nil {
@@ -221,6 +230,21 @@ const shortShare = 4
 const kindSlots = 8
 
 const noPath = ^uint32(0)
+
+const (
+	mergeReadAheadTotal  = 32 << 20
+	minCursorReadAhead   = 2 << 20
+	maxCursorReadAhead   = 8 << 20
+	initCursorReadAhead  = 2 << 20
+	maxCursorAheadBlocks = 16
+)
+
+type gatherBlock struct {
+	part        *Part
+	block       int
+	id          uint32
+	off, length int
+}
 
 // merger is the state of one merge, reused between merges.
 type merger struct {
@@ -259,7 +283,8 @@ type merger struct {
 	shareCodes []uint32
 	// shareSeen holds, after each block that gather reads first, the values
 	// and the distinct strings it has read.
-	shareSeen [][2]uint64
+	shareSeen  [][2]uint64
+	gatherWork []gatherBlock
 }
 
 var mergerPool = mem.Pool[merger]{Reset: func(m *merger) bool {
@@ -277,7 +302,7 @@ var mergerPool = mem.Pool[merger]{Reset: func(m *merger) bool {
 		keyBuf: m.keyBuf[:0], times: m.times[:0], lastCols: m.lastCols,
 		space:  m.space,
 		shares: m.shares[:0], shareIdx: m.shareIdx, shareCol: m.shareCol, shareCodes: m.shareCodes,
-		shareSeen: m.shareSeen[:0],
+		shareSeen: m.shareSeen[:0], gatherWork: m.gatherWork[:0],
 	}
 
 	return true
@@ -352,8 +377,10 @@ type mergeCursor struct {
 	// those the merge looks at, sharedVals the values that those blocks hold
 	// as codes, plans the plan of the column that the output shares and
 	// planSrc the number of the part's dictionary among its sources.
-	firstBlock, endBlock int
-	shareOf              []int32
+	firstBlock, endBlock       int
+	prefetched, prefetchedGroup int
+	started                    bool
+	shareOf                    []int32
 	sharedVals           []uint64
 	plans                []*sharedPlan
 	planSrc              []int32
@@ -408,9 +435,10 @@ var cursorPool = mem.Pool[mergeCursor]{Reset: func(c *mergeCursor) bool {
 		return false
 	}
 	c.part, c.key, c.times, c.refs, c.done, c.state = nil, nil, nil, nil, false, cursorBound
+	c.prefetched, c.prefetchedGroup, c.started = 0, -1, false
 	clear(c.cols)
 	c.blk.part, c.blk.data, c.blk.dir, c.blk.stats = nil, nil, nil, nil
-	c.blk.space, c.blk.d = nil, nil
+	c.blk.space, c.blk.d, c.blk.noAhead = nil, nil, false
 	clear(c.outs)
 	clear(c.slots)
 	clear(c.lazy)
@@ -457,6 +485,50 @@ func (c *mergeCursor) advance(m *merger) {
 	c.state = cursorBound
 	c.key = p.firstKeys[c.block]
 	_, c.time, _ = p.BlockStats(c.block)
+	if c.started {
+		c.prefetch(m, m.cursorAheadBytes(), maxCursorAheadBlocks)
+	}
+}
+
+func (m *merger) cursorAheadBytes() int {
+	return min(maxCursorReadAhead, max(minCursorReadAhead, mergeReadAheadTotal/max(len(m.cursors), 1)))
+}
+
+func (m *merger) canCopy(src *Part) bool {
+	return src.hasNumPruning && m.w.opts.Level != LevelCompact && m.w.opts.Codec == CodecZstd &&
+		(m.w.opts.NoTokenFilter || len(src.groups) > 0) &&
+		(m.w.opts.Stored == nil || m.w.opts.Stored(src))
+}
+
+// prefetch keeps upcoming blocks of c in flight ahead of decoding or copying.
+func (c *mergeCursor) prefetch(m *merger, targetBytes, maxBlocks int) {
+	p := c.part
+	if c.done || p == nil || p.readAhead == nil {
+		return
+	}
+	from := max(c.prefetched, c.block)
+	bytesAhead := 0
+	for b := c.block; b < from; b++ {
+		bytesAhead += p.BlockBytes(b)
+	}
+	blocksAhead := from - c.block
+	to := from
+	minBlocks := min(2, maxBlocks)
+	for to < c.endBlock && blocksAhead < maxBlocks && (blocksAhead < minBlocks || bytesAhead < targetBytes) {
+		if blockAtLeast(p, to, m.hi) {
+			break
+		}
+		bytesAhead += p.BlockBytes(to)
+		blocksAhead++
+		to++
+	}
+	if to > from {
+		p.AdviseBlocks(from, to)
+		if !m.w.opts.NoTokenFilter && m.canCopy(p) {
+			c.prefetchedGroup = p.AdviseFilterGroups(from, to, c.prefetchedGroup)
+		}
+		c.prefetched = to
+	}
 }
 
 // mergeColumn is a decoded column whose string data lives in a pooled
@@ -1054,6 +1126,8 @@ func (m *merger) run() error {
 		}
 		if c.state == cursorBound {
 			streak = -1
+			c.started = true
+			c.prefetch(m, m.cursorAheadBytes(), maxCursorAheadBlocks)
 			copied, err := m.copyBlock(wi, c)
 			if err != nil {
 				return err

@@ -61,6 +61,16 @@ func (m *merger) share(c *mergeCursor, id uint32) *pathShare {
 // does not look at the blocks for it.
 func (m *merger) planShared() error {
 	if !m.w.opts.Dictionary || !m.w.packs(vec.KindString) {
+		for _, c := range m.cursors {
+			if !c.done {
+				for _, d := range c.part.dicts {
+					if d != nil {
+						d.advise()
+					}
+				}
+			}
+		}
+
 		return nil
 	}
 	m.w.needMemory.budget = m.w.opts.DictionaryBudget
@@ -74,6 +84,7 @@ func (m *merger) planShared() error {
 			continue
 		}
 		p := c.part
+		p.AdviseDirs(c.firstBlock, c.endBlock)
 		c.shareOf, c.sharedVals = grow(c.shareOf, len(p.paths)), grow(c.sharedVals, len(p.paths))
 		c.plans, c.planSrc = grow(c.plans, len(p.paths)), grow(c.planSrc, len(p.paths))
 		clear(c.sharedVals)
@@ -136,6 +147,18 @@ func (m *merger) planShared() error {
 			return err
 		}
 	}
+	for _, c := range m.cursors {
+		if c.done {
+			continue
+		}
+		for id, vals := range c.sharedVals {
+			if vals > 0 && c.plans[id] == nil {
+				if d, ok := c.part.Dictionary(uint32(id)); ok {
+					d.advise()
+				}
+			}
+		}
+	}
 
 	return nil
 }
@@ -187,6 +210,7 @@ func (m *merger) planPath(sh *pathShare) error {
 			if !sp.memory.take(8*int64(len(c.need[id])) + 2*walk) {
 				return nil
 			}
+			d.advise()
 			sp.addSource(c.part, d, c.sharedVals[id], c.need[id])
 		}
 	}
@@ -253,7 +277,13 @@ func (c *mergeCursor) markNeeded(m *merger, sh *pathShare, ref *ColumnRef) error
 		c.needs++
 	}
 	var err error
-	if m.shareCodes, err = m.last.DecodeShared(ref, &m.shareCol, m.shareCodes); err != nil {
+	if c.part.readAhead != nil && ref.length >= minReadAhead {
+		c.part.readAhead(m.last.start+int(ref.off), int(ref.length))
+	}
+	m.last.noAhead = c.part.readAhead != nil
+	m.shareCodes, err = m.last.DecodeShared(ref, &m.shareCol, m.shareCodes)
+	m.last.noAhead = false
+	if err != nil {
 		return err
 	}
 	for _, code := range m.shareCodes {
@@ -293,7 +323,9 @@ func (m *merger) gather(sp *sharedPlan, sh *pathShare) (bool, error) {
 	introduce := len(sp.srcs) == 0
 	col := &m.shareCol
 	m.shareSeen = m.shareSeen[:0]
+	const gatherAhead = 8
 	for pass := 0; pass < 2; pass++ {
+		m.gatherWork = m.gatherWork[:0]
 		seq := 0
 		for _, c := range m.cursors {
 			if c.done {
@@ -315,23 +347,52 @@ func (m *merger) gather(sp *sharedPlan, sh *pathShare) (bool, error) {
 				if seq++; ((seq-1)%shareSample == 0) != (pass == 0) {
 					continue
 				}
-				if err := m.last.DecodeValues(ref, col); err != nil {
-					return false, err
+				m.gatherWork = append(m.gatherWork, gatherBlock{
+					part: c.part, block: b, id: id,
+					off: m.last.start + int(ref.off), length: int(ref.length),
+				})
+			}
+		}
+		for k := 0; k < min(gatherAhead, len(m.gatherWork)); k++ {
+			gw := &m.gatherWork[k]
+			if gw.part.readAhead != nil && gw.length >= minReadAhead {
+				gw.part.readAhead(gw.off, gw.length)
+			}
+		}
+		for k := range m.gatherWork {
+			if next := k + gatherAhead; next < len(m.gatherWork) {
+				gw := &m.gatherWork[next]
+				if gw.part.readAhead != nil && gw.length >= minReadAhead {
+					gw.part.readAhead(gw.off, gw.length)
 				}
-				if col.Layout != vec.Flat && col.DictLen() > ref.Count {
-					return false, ErrCorrupt
-				}
-				if !sp.prepareValues(col, ref.Count) {
-					sp.starved = true
+			}
+			gw := &m.gatherWork[k]
+			if err := gw.part.OpenBlock(gw.block, &m.last); err != nil {
+				return false, err
+			}
+			ref, ok := m.last.Column(gw.id, vec.KindString)
+			if !ok {
+				return false, ErrCorrupt
+			}
+			m.last.noAhead = gw.part.readAhead != nil
+			err := m.last.DecodeValues(ref, col)
+			m.last.noAhead = false
+			if err != nil {
+				return false, err
+			}
+			if col.Layout != vec.Flat && col.DictLen() > ref.Count {
+				return false, ErrCorrupt
+			}
+			if !sp.prepareValues(col, ref.Count) {
+				sp.starved = true
 
-					return false, nil
-				}
-				if !sp.take(c.part, b, col, ref.Count) {
-					return false, nil
-				}
-				if pass == 0 {
-					m.shareSeen = append(m.shareSeen, [2]uint64{set.added, uint64(set.len())})
-				}
+				return false, nil
+			}
+			if !sp.take(gw.part, gw.block, col, ref.Count) {
+				return false, nil
+			}
+			if pass == 0 {
+				m.shareSeen = append(m.shareSeen, [2]uint64{set.added, uint64(set.len())})
 			}
 		}
 		if pass == 0 && introduce && set.added >= sharedTrialValues &&

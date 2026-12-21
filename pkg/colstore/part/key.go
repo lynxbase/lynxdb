@@ -552,6 +552,7 @@ type sampledBlock struct {
 func sampleRows(parts []*Part, stride int, budget MergeBudget) ([]keySample, bool, error) {
 	var work []sampledBlock
 	for _, p := range parts {
+		p.AdviseDirs(0, p.NumBlocks())
 		start := 0
 		for i := range p.firstKeys {
 			rows, _, _ := p.BlockStats(i)

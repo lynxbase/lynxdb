@@ -69,6 +69,7 @@ func EstimateMergeBounds(srcs []*Part, lo, hi Bound, dictionary bool) (MergeEsti
 		if start == end {
 			continue
 		}
+		p.AdviseDirs(start, end)
 		if len(p.dicts) > 0 && widths == nil {
 			widths = make(map[*Dictionary]int64)
 		}

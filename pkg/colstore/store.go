@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"runtime"
 	"slices"
 	"sort"
@@ -2054,13 +2055,28 @@ func (rm *rangeMerges) merge(r *mergeRange) error {
 	rm.filesMu.Unlock()
 	opts := rm.opts
 	opts.MergeBytes = r.bytes
-	w := part.NewWriter(pf, opts)
+	var out io.Writer = pf
+	var aw *asyncPartWriter
+	if rm.s.opts.MergeBudget.TryAcquire(asyncWriteReserve) {
+		aw = newAsyncPartWriter(pf)
+		out = aw
+		defer func() {
+			aw.Abort()
+			rm.s.opts.MergeBudget.Release(asyncWriteReserve)
+		}()
+	}
+	w := part.NewWriter(out, opts)
 	if err := part.MergeBoundsLimit(w, rm.srcs, r.blockRows, r.lo, r.hi, r.limit); err != nil {
 		return err
 	}
 
 	if err := w.Close(); err != nil {
 		return err
+	}
+	if aw != nil {
+		if err := aw.Close(); err != nil {
+			return err
+		}
 	}
 	rows, _, _, _ := w.Counts()
 	if rows == 0 {

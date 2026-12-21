@@ -68,9 +68,15 @@ func openStagedPart(path string) (mappedPart, error) {
 	if err != nil {
 		return mappedPart{}, err
 	}
+	if readAdvice {
+		adviseSequential(m.data)
+	}
 	p, err := part.Open(m.data)
 	if err != nil {
 		return mappedPart{}, err
+	}
+	if readAdvice {
+		p.SetReadAhead(func(off, n int) { adviseWillNeed(m.data, off, n) })
 	}
 	m.part = p
 	return m, nil
