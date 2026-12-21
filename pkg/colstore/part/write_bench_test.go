@@ -3,6 +3,7 @@ package part
 import (
 	"fmt"
 	"math/rand"
+	"runtime"
 	"testing"
 	"time"
 
@@ -75,7 +76,23 @@ func BenchmarkWriteBluesky(b *testing.B) {
 // dense and sparse attribute columns.
 func BenchmarkWriteOTelWide(b *testing.B) {
 	blocks, totalBytes := buildOTelWideBlocks(b, 4, 16384)
-	opts := Options{Ordered: true, SortKey: []string{"ServiceName"}, Level: LevelFast}
+	cores := make(chan struct{}, max(1, runtime.GOMAXPROCS(0)))
+	cores <- struct{}{}
+	release := func() { <-cores }
+	acquire := func() (func(), bool) {
+		select {
+		case cores <- struct{}{}:
+			return release, true
+		default:
+			return nil, false
+		}
+	}
+	opts := Options{
+		Ordered:     true,
+		SortKey:     []string{"ServiceName"},
+		Level:       LevelFast,
+		AcquireCore: acquire,
+	}
 	var out countingWriter
 	w := NewWriter(&out, opts)
 	b.SetBytes(totalBytes)

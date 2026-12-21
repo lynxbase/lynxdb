@@ -1882,10 +1882,11 @@ type rangeMerges struct {
 	meta        PartMeta
 	// before, stop, onError and unparked customize staged load merges; zero
 	// values keep the background merger's giveWay and open-file defaults.
-	before   func() error
-	stop     func() bool
-	onError  func(error)
-	unparked bool
+	before      func() error
+	stop        func() bool
+	onError     func(error)
+	unparked    bool
+	acquireCore func() (func(), bool)
 
 	// mu guards ranges, the ends of the ranges and started, which is set
 	// once every first range has begun. A thief holds it while the range
@@ -1960,6 +1961,7 @@ func (rm *rangeMerges) plan(ctx context.Context, n int) error {
 // run uses the load's core gate for staged merges and the store's for
 // background work. Neither holds a core while waiting for memory.
 func (rm *rangeMerges) run(ctx context.Context, cores chan struct{}) (err error) {
+	rm.acquireCore = coreGate(cores).acquirer()
 	budget := rm.s.opts.MergeBudget
 	var wg sync.WaitGroup
 	// All writers must stop before any output can be aborted, even if
@@ -2055,6 +2057,7 @@ func (rm *rangeMerges) merge(r *mergeRange) error {
 	rm.filesMu.Unlock()
 	opts := rm.opts
 	opts.MergeBytes = r.bytes
+	opts.AcquireCore = rm.acquireCore
 	var out io.Writer = pf
 	var aw *asyncPartWriter
 	if rm.s.opts.MergeBudget.TryAcquire(asyncWriteReserve) {

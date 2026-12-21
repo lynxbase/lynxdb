@@ -68,6 +68,10 @@ type Options struct {
 	// by its path reads its values in every block, which the filters do
 	// not tell apart.
 	NoWords []string
+	// AcquireCore, when set, non-blockingly claims a spare CPU slot from
+	// the caller's concurrency gate so block encoding and decoding can use
+	// idle cores when fewer range merges are running than cores allow.
+	AcquireCore func() (release func(), ok bool)
 }
 
 // Writer encodes batches into a part, one block per batch.
@@ -170,6 +174,11 @@ type Writer struct {
 	blobs  blobCodec // every section but the values of flat columns
 	values blobCodec
 	addStr func(s []byte)
+
+	parallelCol                   bool
+	lastTokFrom, lastTokTo        int
+	lastSharedFilter, lastHasToks bool
+
 	// Close hands the buffers on to the next writer.
 	*writerBuffers
 }
@@ -292,6 +301,10 @@ type writerBuffers struct {
 	presenceOf     []int32
 	presenceGroups []presenceGroup
 	presenceKeys   map[presenceKey]int32
+
+	parTasks   []int
+	parOrder   []int
+	parResults []colEncodeResult
 }
 
 // ownedTokens names a column that gets a filter of its own and the end of
@@ -465,14 +478,16 @@ func (w *Writer) WriteBatch(b *shred.Batch) error {
 	w.finish(&ent, start)
 	w.times = b.Times
 	w.findAnchors(w.ownColumns(b), b.Times)
-	for i, c := range cols {
-		if c.Count == 0 {
-			continue
+	if !w.writeColumnsParallel(b, cols, rows) {
+		for i, c := range cols {
+			if c.Count == 0 {
+				continue
+			}
+			w.encodeColumn(c, rows, w.presenceOf[i])
 		}
-		w.encodeColumn(c, rows, w.presenceOf[i])
+		// The budget of the indexes is a share of the whole block.
+		w.buildIndexes()
 	}
-	// The budget of the indexes is a share of the whole block.
-	w.buildIndexes()
 	// The row times stay ahead of a member at the time path, which lookups
 	// of the path would otherwise find instead.
 	sort.SliceStable(w.ents, func(i, j int) bool {
@@ -543,6 +558,15 @@ func (w *Writer) startFilters(entry []byte, first int) {
 // filter of the block's other columns when it is small.
 func (w *Writer) filterColumn(path uint32, kind vec.Kind, encoded int) {
 	keys := w.columnKeys()
+	if w.parallelCol {
+		w.lastTokFrom = len(w.tokenKeys)
+		w.tokenKeys = append(w.tokenKeys, keys...)
+		w.lastTokTo = len(w.tokenKeys)
+		w.lastSharedFilter = encoded < w.columnBytes
+		w.lastHasToks = true
+
+		return
+	}
 	if encoded < w.columnBytes {
 		w.tokens.Add(keys)
 
@@ -918,6 +942,7 @@ func (w *Writer) finish(ent *dirEntry, start int) {
 // encodeColumn appends the chunk of c; shared is its group among the sparse
 // columns of the block, or -1.
 func (w *Writer) encodeColumn(c *shred.Column, rows int, shared int32) {
+	w.lastHasToks = false
 	ent := dirEntry{pathID: w.pathID(c.Path), kind: c.Kind, count: c.Count}
 	start := len(w.block)
 	if c.Count != rows {
@@ -931,9 +956,11 @@ func (w *Writer) encodeColumn(c *shred.Column, rows int, shared int32) {
 			ent.presenceCRC = crc32.Checksum(w.block[start:], castagnoli)
 		}
 	}
-	w.pathSum(ent.pathID).values += uint64(c.Count)
-	if c.Kind != vec.KindString && c.Kind != vec.KindVariant {
-		w.noSum(ent.pathID)
+	if !w.parallelCol {
+		w.pathSum(ent.pathID).values += uint64(c.Count)
+		if c.Kind != vec.KindString && c.Kind != vec.KindVariant {
+			w.noSum(ent.pathID)
+		}
 	}
 	switch c.Kind {
 	case vec.KindNull:
@@ -949,10 +976,14 @@ func (w *Writer) encodeColumn(c *shred.Column, rows int, shared int32) {
 		} else {
 			w.encodeInts(&ent, c.Ints)
 		}
-		w.indexInts(&ent, c.Ints)
+		if !w.parallelCol {
+			w.indexInts(&ent, c.Ints)
+		}
 	case vec.KindFloat:
 		w.encodeFloats(&ent, c.Floats)
-		w.indexFloats(&ent, c.Floats)
+		if !w.parallelCol {
+			w.indexFloats(&ent, c.Floats)
+		}
 	case vec.KindString, vec.KindVariant:
 		w.column.Reset()
 		w.wordless = w.noWords[ent.pathID]
@@ -1392,7 +1423,7 @@ func (w *Writer) appendText(bc *blobCodec, dst, data []byte, paged bool) []byte 
 	}
 	w.e.cuts = pageCuts(w.e.cuts[:0], w.ints, w.pageBytes)
 
-	return bc.appendPages(dst, data, w.ints, w.e.cuts, &w.e)
+	return bc.appendPagesParallel(dst, data, w.ints, w.e.cuts, &w.e, w.opts.AcquireCore)
 }
 
 // asDict marks the column of ent as the dictionary that encodeDict wrote.
@@ -1521,6 +1552,9 @@ func (w *Writer) noSum(pathID uint32) {
 		return
 	}
 	s := w.pathSum(pathID)
+	if s.off {
+		return
+	}
 	s.off, s.index, s.rows = true, nil, nil
 }
 

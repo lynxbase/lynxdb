@@ -427,6 +427,22 @@ func (g coreGate) leave() {
 	}
 }
 
+func (g coreGate) acquirer() func() (func(), bool) {
+	if g == nil {
+		return nil
+	}
+	release := g.leave
+
+	return func() (func(), bool) {
+		select {
+		case g <- struct{}{}:
+			return release, true
+		default:
+			return nil, false
+		}
+	}
+}
+
 // sideBySide calls fn for every i below n on workers goroutines at most.
 func sideBySide(n, workers int, fn func(i int) error) error {
 	errs := make([]error, n)

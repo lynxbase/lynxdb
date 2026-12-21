@@ -1,0 +1,395 @@
+package part
+
+import (
+	"cmp"
+	"slices"
+	"sync"
+	"sync/atomic"
+
+	"github.com/lynxbase/lynxdb/internal/panicerr"
+	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
+	"github.com/lynxbase/lynxdb/pkg/vec"
+)
+
+const (
+	minParallelBlockBytes  = 64 << 10
+	bytesPerParallelWorker = 128 << 10
+	maxParallelColWorkers  = 16
+)
+
+type colEncodeResult struct {
+	worker       int16
+	hasTokens    bool
+	sharedFilter bool
+	entIdx       int32
+	ixColIdx     int32
+	chunkFrom    int
+	chunkTo      int
+	tokFrom      int
+	tokTo        int
+	idxFrom      int
+	idxTo        int
+}
+
+func columnWeight(c *shred.Column) int {
+	switch c.Kind {
+	case vec.KindString, vec.KindVariant:
+		return len(c.Data) + 4*c.Count
+	case vec.KindInt, vec.KindFloat:
+		return 8 * c.Count
+	case vec.KindBool:
+		return c.Count
+	default:
+		return 1
+	}
+}
+
+func (w *Writer) hasTentativePlan() bool {
+	if w.planned == 0 {
+		return false
+	}
+	for _, sp := range w.plans {
+		if sp != nil && !sp.merged && sp.tentative {
+			return true
+		}
+	}
+
+	return false
+}
+
+// writeColumnsParallel encodes the non-empty columns of cols and builds their
+// word indexes across spare cores when AcquireCore grants at least one helper
+// core, assembling identical bytes and state to the sequential WriteBatch loop.
+func (w *Writer) writeColumnsParallel(b *shred.Batch, cols []*shred.Column, rows int) bool {
+	if w.opts.AcquireCore == nil || b.Bytes < minParallelBlockBytes || w.hasTentativePlan() {
+		return false
+	}
+	tasks := w.parTasks[:0]
+	for i, c := range cols {
+		if c.Count > 0 {
+			tasks = append(tasks, i)
+		}
+	}
+	w.parTasks = tasks
+	if len(tasks) < 2 {
+		return false
+	}
+
+	wantHelpers := min(len(tasks)-1, max(1, b.Bytes/bytesPerParallelWorker), maxParallelColWorkers-1)
+	var releases [maxParallelColWorkers - 1]func()
+	acquired := 0
+	for acquired < wantHelpers {
+		rel, ok := w.opts.AcquireCore()
+		if !ok {
+			break
+		}
+		releases[acquired] = rel
+		acquired++
+	}
+	if acquired == 0 {
+		return false
+	}
+	releaseHelpers := func() {
+		for i := range acquired {
+			if releases[i] != nil {
+				releases[i]()
+				releases[i] = nil
+			}
+		}
+	}
+	defer releaseHelpers()
+
+	// Pre-register path IDs in deterministic column order, initialize pathSum
+	// slices and non-string disqualifications, and pre-size w.trials so workers
+	// touch disjoint slots without growing shared slices.
+	for _, colIdx := range tasks {
+		c := cols[colIdx]
+		id := w.pathID(c.Path)
+		w.pathSum(id).values += uint64(c.Count)
+		if c.Kind != vec.KindString {
+			w.noSum(id)
+		}
+	}
+	if len(w.paths) > 0 {
+		_ = w.pathSum(uint32(len(w.paths) - 1))
+	}
+	needTrials := len(w.paths) * kindSlots
+	for len(w.trials) < needTrials {
+		w.trials = append(w.trials, trial{})
+	}
+
+	order := grow(w.parOrder, len(tasks))
+	for i := range tasks {
+		order[i] = i
+	}
+	slices.SortFunc(order, func(a, b int) int {
+		if d := cmp.Compare(columnWeight(cols[tasks[b]]), columnWeight(cols[tasks[a]])); d != 0 {
+			return d
+		}
+
+		return cmp.Compare(a, b)
+	})
+	w.parOrder = order
+
+	results := grow(w.parResults, len(tasks))
+	clear(results)
+	w.parResults = results
+
+	numWorkers := 1 + acquired
+	type savedBufs struct {
+		sums     []pathSum
+		presence []presenceGroup
+		timed    []timedRef
+		scales   []float32
+	}
+	var workers [maxParallelColWorkers]Writer
+	var saved [maxParallelColWorkers]savedBufs
+	var ixTasks [maxParallelColWorkers][]int
+	for k := range numWorkers {
+		bufs := writerPool.Get()
+		bufs.block = bufs.block[:0]
+		bufs.stats = bufs.stats[:0]
+		bufs.ents = bufs.ents[:0]
+		bufs.tokenKeys = bufs.tokenKeys[:0]
+		bufs.owned = bufs.owned[:0]
+		saved[k] = savedBufs{
+			sums:     bufs.sums,
+			presence: bufs.presenceGroups,
+			timed:    bufs.timedRefs,
+			scales:   bufs.ix.scales,
+		}
+		wk := &workers[k]
+		*wk = Writer{
+			opts:          w.opts,
+			paths:         w.paths,
+			ids:           w.ids,
+			noWords:       w.noWords,
+			columnBytes:   w.columnBytes,
+			pagedFrom:     w.pagedFrom,
+			pageBytes:     w.pageBytes,
+			blockRows:     w.blockRows,
+			times:         w.times,
+			trials:        w.trials,
+			plans:         w.plans,
+			planned:       w.planned,
+			blobs:         blobCodec{codec: w.blobs.codec, level: w.blobs.level},
+			values:        blobCodec{codec: w.values.codec, level: w.values.level},
+			parallelCol:   true,
+			writerBuffers: bufs,
+		}
+		wk.addStr = wk.hashTokens
+		wk.resetIndexes()
+		wk.sums = w.sums
+		wk.presenceGroups = w.presenceGroups
+		wk.timedRefs = w.timedRefs
+	}
+	defer func() {
+		for k := range numWorkers {
+			if bufs := workers[k].writerBuffers; bufs != nil {
+				bufs.sums = saved[k].sums
+				bufs.presenceGroups = saved[k].presence
+				bufs.timedRefs = saved[k].timed
+				bufs.ix.scales = saved[k].scales
+				workers[k].writerBuffers = nil
+				writerPool.Put(bufs)
+			}
+		}
+	}()
+
+	var next atomic.Int32
+	encodeWorker := func(workerID int) {
+		wk := &workers[workerID]
+		for {
+			pos := int(next.Add(1)) - 1
+			if pos >= len(order) {
+				return
+			}
+			tIdx := order[pos]
+			colIdx := tasks[tIdx]
+			c := cols[colIdx]
+			chunkFrom := len(wk.block)
+			ixBefore := len(wk.ix.cols)
+			wk.encodeColumn(c, rows, w.presenceOf[colIdx])
+			res := colEncodeResult{
+				worker:       int16(workerID),
+				hasTokens:    wk.lastHasToks,
+				sharedFilter: wk.lastSharedFilter,
+				entIdx:       int32(len(wk.ents) - 1),
+				ixColIdx:     -1,
+				chunkFrom:    chunkFrom,
+				chunkTo:      len(wk.block),
+				tokFrom:      wk.lastTokFrom,
+				tokTo:        wk.lastTokTo,
+			}
+			if len(wk.ix.cols) > ixBefore {
+				res.ixColIdx = int32(ixBefore)
+				ixTasks[workerID] = append(ixTasks[workerID], tIdx)
+			}
+			results[tIdx] = res
+		}
+	}
+
+	var wg sync.WaitGroup
+	var panics panicerr.Group
+	for k := 1; k < numWorkers; k++ {
+		id := k
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer panics.Recover(nil)
+			encodeWorker(id)
+		}()
+	}
+	encodeWorker(0)
+	wg.Wait()
+	if err := panics.Err(); err != nil {
+		panic(err)
+	}
+	for k := range numWorkers {
+		if workers[k].err != nil && w.err == nil {
+			w.err = workers[k].err
+		}
+	}
+
+	preIndexBlockLen := len(w.block)
+	indexedTextLen := 0
+	numIndexed := 0
+	dupIndexedPath := false
+	var seenIndexed vec.Bitmap
+	for tIdx := range results {
+		res := &results[tIdx]
+		preIndexBlockLen += res.chunkTo - res.chunkFrom
+		if res.ixColIdx < 0 {
+			continue
+		}
+		wk := &workers[res.worker]
+		ent := &wk.ents[res.entIdx]
+		indexedTextLen += int(ent.length)
+		numIndexed++
+		if seenIndexed == nil {
+			seenIndexed = make(vec.Bitmap, vec.BitmapWords(len(w.paths)))
+		}
+		if seenIndexed.Get(int(ent.pathID)) {
+			dupIndexedPath = true
+		} else {
+			seenIndexed.Set(int(ent.pathID))
+		}
+	}
+
+	if numIndexed > 0 {
+		for len(w.ix.scales) < len(w.paths) {
+			w.ix.scales = append(w.ix.scales, 1)
+		}
+		indexWorkers := 0
+		for k := range numWorkers {
+			workers[k].ix.scales = w.ix.scales
+			if len(ixTasks[k]) > 0 {
+				indexWorkers++
+			}
+		}
+		buildOne := func(tIdx int) {
+			res := &results[tIdx]
+			wk := &workers[res.worker]
+			ic := &wk.ix.cols[res.ixColIdx]
+			ent := &wk.ents[ic.ent]
+			budget := preIndexBlockLen / indexShare * int(ent.length) / max(indexedTextLen, 1)
+			idxBytes := wk.columnIndex(ic, budget)
+			if len(idxBytes) == 0 {
+				return
+			}
+			res.idxFrom = len(wk.stats)
+			wk.stats = append(wk.stats, idxBytes...)
+			res.idxTo = len(wk.stats)
+		}
+		if !dupIndexedPath && indexWorkers > 1 {
+			var ixWG sync.WaitGroup
+			var ixPanics panicerr.Group
+			firstWorker := -1
+			for k := range numWorkers {
+				if len(ixTasks[k]) == 0 {
+					continue
+				}
+				if firstWorker < 0 {
+					firstWorker = k
+					continue
+				}
+				id := k
+				ixWG.Add(1)
+				go func() {
+					defer ixWG.Done()
+					defer ixPanics.Recover(nil)
+					for _, tIdx := range ixTasks[id] {
+						buildOne(tIdx)
+					}
+				}()
+			}
+			if firstWorker >= 0 {
+				for _, tIdx := range ixTasks[firstWorker] {
+					buildOne(tIdx)
+				}
+			}
+			ixWG.Wait()
+			if err := ixPanics.Err(); err != nil {
+				panic(err)
+			}
+		} else {
+			for tIdx := len(results) - 1; tIdx >= 0; tIdx-- {
+				if results[tIdx].ixColIdx >= 0 {
+					buildOne(tIdx)
+				}
+			}
+		}
+	}
+
+	// Free helper core slots before deterministic assembly and block filtering.
+	releaseHelpers()
+
+	finalLen := preIndexBlockLen
+	for tIdx := range results {
+		finalLen += results[tIdx].idxTo - results[tIdx].idxFrom
+	}
+	if cap(w.block) < finalLen {
+		grown := make([]byte, len(w.block), max(finalLen, cap(w.block)+cap(w.block)/2))
+		copy(grown, w.block)
+		w.block = grown
+	}
+
+	indexed := false
+	for tIdx, colIdx := range tasks {
+		c := cols[colIdx]
+		res := &results[tIdx]
+		wk := &workers[res.worker]
+		ent := wk.ents[res.entIdx]
+		ent.off = uint32(len(w.block))
+		w.block = append(w.block, wk.block[res.chunkFrom:res.chunkTo]...)
+		if res.idxTo > res.idxFrom {
+			idxLen := uint32(res.idxTo - res.idxFrom)
+			w.block = append(w.block, wk.stats[res.idxFrom:res.idxTo]...)
+			ent.length += idxLen
+			ent.index = idxLen
+			ent.flags |= flagIndexed
+			indexed = true
+		}
+		w.ents = append(w.ents, ent)
+		switch c.Kind {
+		case vec.KindInt:
+			w.indexInts(&w.ents[len(w.ents)-1], c.Ints)
+		case vec.KindFloat:
+			w.indexFloats(&w.ents[len(w.ents)-1], c.Floats)
+		}
+		if res.hasTokens {
+			keys := wk.tokenKeys[res.tokFrom:res.tokTo]
+			if res.sharedFilter {
+				w.tokens.Add(keys)
+			} else {
+				w.tokenKeys = append(w.tokenKeys, keys...)
+				w.owned = append(w.owned, ownedTokens{path: ent.pathID, kind: ent.kind, end: len(w.tokenKeys)})
+			}
+		}
+	}
+	if indexed {
+		w.listed++
+	}
+
+	return true
+}

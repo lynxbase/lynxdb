@@ -2,6 +2,7 @@ package part
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
 	"math/bits"
 	"slices"
@@ -9,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/lynxbase/lynxdb/internal/panicerr"
 	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
 	"github.com/lynxbase/lynxdb/pkg/mem"
 	"github.com/lynxbase/lynxdb/pkg/vec"
@@ -371,7 +373,8 @@ type mergeCursor struct {
 	lazyBufs []*lazyColumn
 	lazyUsed int
 	// pathMap gives the destination's id of each path of the part.
-	pathMap []uint32
+	pathMap    []uint32
+	decodeJobs []int
 	// firstBlock and endBlock bound the blocks of the part that the merge
 	// may read. By path of the part: shareOf is the place of the path among
 	// those the merge looks at, sharedVals the values that those blocks hold
@@ -600,16 +603,20 @@ func (c *mergeCursor) assign() {
 
 // decode reads column j of the block.
 func (c *mergeCursor) decode(j int) error {
+	return c.decodeWith(&c.blk, j)
+}
+
+func (c *mergeCursor) decodeWith(blk *Block, j int) error {
 	ref, col := &c.refs[j], c.cols[j]
-	if n := c.blk.dataSize(ref); n > 0 {
+	if n := blk.dataSize(ref); n > 0 {
 		col.fit(int(n))
 	}
 	// Key columns are read by row; the others only in row order.
 	var err error
 	if c.isKey[j] {
-		err = c.blk.Decode(ref, &col.Column)
+		err = blk.Decode(ref, &col.Column)
 	} else {
-		err = c.blk.DecodeValues(ref, &col.Column)
+		err = blk.DecodeValues(ref, &col.Column)
 	}
 	if col.data != nil && cap(col.Data) != cap(col.data.b) {
 		// Decode had to replace the buffer, which is kept for the pool's sake.
@@ -618,6 +625,13 @@ func (c *mergeCursor) decode(j int) error {
 
 	return err
 }
+
+var decodeBlockPool = mem.Pool[Block]{Reset: func(b *Block) bool {
+	b.part, b.data, b.dir, b.stats, b.cols, b.parsed = nil, nil, nil, nil, nil, nil
+	b.space, b.d, b.noAhead = nil, nil, false
+
+	return true
+}}
 
 // decodeKeys reads the columns that order the rows of the block and places
 // the cursor on its first row inside the merged range, if it has one.
@@ -751,28 +765,50 @@ func (c *mergeCursor) decodeRows(m *merger) error {
 	c.dense = c.dense[:0]
 	c.sparse = c.sparse[:0]
 	c.offsets = c.offsets[:0]
+	c.decodeJobs = c.decodeJobs[:0]
+	acquireCore := m.w.opts.AcquireCore
+	decodeBytes := 0
+	for j := range c.refs {
+		ref := &c.refs[j]
+		if ref.PathID == 0 || c.isKey[j] {
+			continue
+		}
+		if ref.Kind == vec.KindString && len(c.plans) > 0 && c.plans[ref.PathID] != nil {
+			var err error
+			if c.sbuf[j], err = c.decodeShared(j, c.plans[ref.PathID]); err != nil {
+				return err
+			}
+
+			continue
+		}
+		lazy, err := c.openLazy(j)
+		if err != nil {
+			return err
+		}
+		if lazy {
+			continue
+		}
+		if acquireCore != nil && ref.enc != encTimed && ref.enc != encTime && ref.enc != encShared && ref.length >= 2048 {
+			c.decodeJobs = append(c.decodeJobs, j)
+			decodeBytes += int(ref.length)
+
+			continue
+		}
+		if err := c.decode(j); err != nil {
+			return err
+		}
+	}
+	if len(c.decodeJobs) > 0 {
+		if err := c.runDecodeJobs(acquireCore, decodeBytes); err != nil {
+			return err
+		}
+	}
 	for j := range c.refs {
 		ref := &c.refs[j]
 		if ref.PathID == 0 {
 			continue
 		}
 		col := &c.cols[j].Column
-		switch {
-		case c.isKey[j]:
-		case ref.Kind == vec.KindString && len(c.plans) > 0 && c.plans[ref.PathID] != nil:
-			var err error
-			if c.sbuf[j], err = c.decodeShared(j, c.plans[ref.PathID]); err != nil {
-				return err
-			}
-		default:
-			lazy, err := c.openLazy(j)
-			if err == nil && !lazy {
-				err = c.decode(j)
-			}
-			if err != nil {
-				return err
-			}
-		}
 		slot := int(ref.PathID)*kindSlots + int(ref.Kind)
 		oc := c.slots[slot]
 		if oc == nil {
@@ -805,6 +841,111 @@ func (c *mergeCursor) decodeRows(m *merger) error {
 		}
 	}
 	c.state = cursorRows
+
+	return nil
+}
+
+func (c *mergeCursor) runDecodeJobs(acquireCore func() (func(), bool), decodeBytes int) error {
+	jobs := c.decodeJobs
+	var releases [15]func()
+	acquired := 0
+	if len(jobs) >= 2 && decodeBytes >= 32<<10 && acquireCore != nil {
+		want := min(len(jobs)-1, max(1, decodeBytes/(64<<10)), len(releases))
+		for acquired < want {
+			rel, ok := acquireCore()
+			if !ok {
+				break
+			}
+			releases[acquired] = rel
+			acquired++
+		}
+	}
+	if acquired == 0 {
+		for _, j := range jobs {
+			if err := c.decode(j); err != nil {
+				return err
+			}
+		}
+
+		return nil
+	}
+	releaseAll := func() {
+		for i := range acquired {
+			if releases[i] != nil {
+				releases[i]()
+				releases[i] = nil
+			}
+		}
+	}
+	defer releaseAll()
+
+	slices.SortFunc(jobs, func(a, b int) int {
+		if d := cmp.Compare(c.refs[b].length, c.refs[a].length); d != 0 {
+			return d
+		}
+
+		return cmp.Compare(a, b)
+	})
+	numWorkers := 1 + acquired
+	var blks [16]*Block
+	blks[0] = &c.blk
+	for k := 1; k < numWorkers; k++ {
+		wb := decodeBlockPool.Get()
+		wb.Rows, wb.MinTime, wb.MaxTime = c.blk.Rows, c.blk.MinTime, c.blk.MaxTime
+		wb.part, wb.index, wb.start = c.blk.part, c.blk.index, c.blk.start
+		wb.data, wb.dir, wb.stats = c.blk.data, c.blk.dir, c.blk.stats
+		wb.slot, wb.noAhead = c.blk.slot, true
+		wb.d = &wb.ownD
+		blks[k] = wb
+	}
+	defer func() {
+		for k := 1; k < numWorkers; k++ {
+			if blks[k] != nil {
+				decodeBlockPool.Put(blks[k])
+			}
+		}
+	}()
+
+	var next atomic.Int32
+	var firstErr atomic.Pointer[error]
+	work := func(workerID int) {
+		wb := blks[workerID]
+		for {
+			if firstErr.Load() != nil {
+				return
+			}
+			pos := int(next.Add(1)) - 1
+			if pos >= len(jobs) {
+				return
+			}
+			if err := c.decodeWith(wb, jobs[pos]); err != nil {
+				errCopy := err
+				firstErr.CompareAndSwap(nil, &errCopy)
+
+				return
+			}
+		}
+	}
+	var wg sync.WaitGroup
+	var panics panicerr.Group
+	for k := 1; k < numWorkers; k++ {
+		id := k
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer panics.Recover(nil)
+			work(id)
+		}()
+	}
+	work(0)
+	wg.Wait()
+	releaseAll()
+	if err := panics.Err(); err != nil {
+		panic(err)
+	}
+	if p := firstErr.Load(); p != nil {
+		return *p
+	}
 
 	return nil
 }
