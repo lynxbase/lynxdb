@@ -2,6 +2,7 @@ package part
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
 	"math/bits"
 	"slices"
@@ -9,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/lynxbase/lynxdb/internal/panicerr"
 	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
 	"github.com/lynxbase/lynxdb/pkg/mem"
 	"github.com/lynxbase/lynxdb/pkg/vec"
@@ -32,16 +34,24 @@ func MergeRange(w *Writer, srcs []*Part, blockRows int, lo, hi []byte) error {
 	return MergeRangeLimit(w, srcs, blockRows, lo, hi, nil)
 }
 
+// MergeBounds is Merge restricted to the rows at or above lo and below hi in
+// (sort key, timestamp) order; an empty bound is open.
+func MergeBounds(w *Writer, srcs []*Part, blockRows int, lo, hi Bound) error {
+	return MergeBoundsLimit(w, srcs, blockRows, lo, hi, nil)
+}
+
 // RangeLimit lets another goroutine take the end of the range of a merge
-// under way: Lower moves the merge's upper bound down to a key that it has
-// not reached, and the caller merges the rest of the range itself.
+// under way: Lower or LowerBound moves the merge's upper bound down to a
+// position that it has not reached, and the caller merges the rest of the
+// range itself.
 type RangeLimit struct {
-	rows    atomic.Int64
-	pending atomic.Bool
-	mu      sync.Mutex
-	offer   []byte
-	answer  chan bool
-	ended   bool
+	rows     atomic.Int64
+	pending  atomic.Bool
+	mu       sync.Mutex
+	offer    Bound
+	hasOffer bool
+	answer   chan bool
+	ended    bool
 }
 
 // Rows returns the rows that the merge has written so far.
@@ -50,14 +60,27 @@ func (l *RangeLimit) Rows() int64 { return l.rows.Load() }
 // Lower asks the merge to end below key and reports whether it will; it
 // refuses once it has passed key or has ended.
 func (l *RangeLimit) Lower(key []byte) bool {
+	if key == nil {
+		return false
+	}
+
+	return l.LowerBound(KeyBound(key))
+}
+
+// LowerBound asks the merge to end below bound and reports whether it will; it
+// refuses once it has passed bound or has ended.
+func (l *RangeLimit) LowerBound(bound Bound) bool {
+	if bound.Empty() {
+		return false
+	}
 	answer := make(chan bool, 1)
 	l.mu.Lock()
-	if l.ended || l.offer != nil {
+	if l.ended || l.hasOffer {
 		l.mu.Unlock()
 
 		return false
 	}
-	l.offer, l.answer = key, answer
+	l.offer, l.hasOffer, l.answer = bound, true, answer
 	l.pending.Store(true)
 	l.mu.Unlock()
 
@@ -65,12 +88,12 @@ func (l *RangeLimit) Lower(key []byte) bool {
 }
 
 // take answers the offer with what lower makes of it.
-func (l *RangeLimit) take(lower func(key []byte) bool) {
+func (l *RangeLimit) take(lower func(bound Bound) bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.offer != nil {
+	if l.hasOffer {
 		l.answer <- lower(l.offer)
-		l.offer, l.answer = nil, nil
+		l.offer, l.hasOffer, l.answer = Bound{}, false, nil
 	}
 	l.pending.Store(false)
 }
@@ -84,9 +107,9 @@ func (l *RangeLimit) end() {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.ended = true
-	if l.offer != nil {
+	if l.hasOffer {
 		l.answer <- false
-		l.offer, l.answer = nil, nil
+		l.offer, l.hasOffer, l.answer = Bound{}, false, nil
 	}
 	l.pending.Store(false)
 }
@@ -94,6 +117,12 @@ func (l *RangeLimit) end() {
 // MergeRangeLimit is MergeRange whose upper bound limit, when not nil, can
 // lower while it runs.
 func MergeRangeLimit(w *Writer, srcs []*Part, blockRows int, lo, hi []byte, limit *RangeLimit) error {
+	return MergeBoundsLimit(w, srcs, blockRows, KeyBound(lo), KeyBound(hi), limit)
+}
+
+// MergeBoundsLimit is MergeBounds whose upper bound limit, when not nil, can
+// lower while it runs.
+func MergeBoundsLimit(w *Writer, srcs []*Part, blockRows int, lo, hi Bound, limit *RangeLimit) error {
 	if limit != nil {
 		defer limit.end()
 	}
@@ -107,6 +136,9 @@ func MergeRangeLimit(w *Writer, srcs []*Part, blockRows int, lo, hi []byte, limi
 		if !p.Ordered() || !slices.Equal(p.SortKey(), w.opts.SortKey) {
 			return ErrSortKey
 		}
+	}
+	if !lo.Empty() && !hi.Empty() && lo.Compare(hi) >= 0 {
+		return nil
 	}
 	m := mergerPool.Get()
 	// A failed merge never reaches Writer.Close. Release its dictionary
@@ -124,24 +156,32 @@ func MergeRangeLimit(w *Writer, srcs []*Part, blockRows int, lo, hi []byte, limi
 	if w.opts.MergeBytes > 0 && int64(m.out.Retained()) > w.opts.MergeBytes/2 {
 		m.out = shred.NewBatch(shred.Options{})
 	}
+	type cursorRange struct {
+		src        int
+		first, end int
+	}
+	var active []cursorRange
 	for i, p := range srcs {
-		// A part whose keys all lie outside the range is not read at all.
-		if first, last := p.KeyRange(); (hi != nil && bytes.Compare(first, hi) >= 0) || (lo != nil && bytes.Compare(last, lo) < 0) {
+		first, end := p.BlocksInBounds(lo, hi)
+		if first == end {
 			continue
 		}
-		c := cursorPool.Get()
-		c.src = i
-		m.cursors = append(m.cursors, c)
+		active = append(active, cursorRange{src: i, first: first, end: end})
 	}
 	// A run may have many parts but only the ones in this range share
 	// its reservation. Keep their buffers when the other parts are disjoint.
-	perCursor := w.opts.MergeBytes / int64(max(1, len(m.cursors)))
-	for _, c := range m.cursors {
-		p := srcs[c.src]
+	perCursor := w.opts.MergeBytes / int64(max(1, len(active)))
+	for _, cr := range active {
+		c := cursorPool.Get()
+		c.src = cr.src
+		m.cursors = append(m.cursors, c)
+		p := srcs[cr.src]
 		if w.opts.MergeBytes > 0 && c.retained > perCursor {
-			*c = mergeCursor{src: c.src}
+			*c = mergeCursor{src: cr.src}
 		}
-		c.part, c.block, c.taken = p, firstMergeBlock(p, lo)-1, 0
+		c.part, c.firstBlock, c.endBlock, c.block, c.taken = p, cr.first, cr.end, cr.first-1, 0
+		c.prefetched, c.prefetchedGroup, c.started = cr.first, -1, false
+		c.blk.noAhead = p.readAhead != nil
 		c.blk.share(&m.space)
 		c.pathMap = grow(c.pathMap, len(p.paths))
 		for j := range c.pathMap {
@@ -159,6 +199,13 @@ func MergeRangeLimit(w *Writer, srcs []*Part, blockRows int, lo, hi []byte, limi
 			c.keyIDs = append(c.keyIDs, id)
 		}
 		c.advance(m)
+		if !c.done {
+			if len(active) <= 8 {
+				c.prefetch(m, initCursorReadAhead, 2)
+			} else {
+				c.prefetch(m, 1, 1)
+			}
+		}
 	}
 	err := m.planShared()
 	if err == nil && afterSharedPlan != nil {
@@ -186,10 +233,25 @@ const kindSlots = 8
 
 const noPath = ^uint32(0)
 
+const (
+	mergeReadAheadTotal  = 32 << 20
+	minCursorReadAhead   = 2 << 20
+	maxCursorReadAhead   = 8 << 20
+	initCursorReadAhead  = 2 << 20
+	maxCursorAheadBlocks = 16
+)
+
+type gatherBlock struct {
+	part        *Part
+	block       int
+	id          uint32
+	off, length int
+}
+
 // merger is the state of one merge, reused between merges.
 type merger struct {
 	w         *Writer
-	lo, hi    []byte
+	lo, hi    Bound
 	limit     *RangeLimit
 	blockRows int
 	out       *shred.Batch
@@ -203,9 +265,11 @@ type merger struct {
 	// half of blockRows.
 	blocks, short int
 	// copied is the source of the last block written when it was copied as
-	// stored, and nil otherwise.
+	// stored, and nil otherwise; lastTime bounds the timestamp of the last
+	// row written so far.
 	copied      *Part
 	copiedBlock int
+	lastTime    int64
 	keyBuf      []byte
 	times       []int64
 	last        Block
@@ -221,7 +285,8 @@ type merger struct {
 	shareCodes []uint32
 	// shareSeen holds, after each block that gather reads first, the values
 	// and the distinct strings it has read.
-	shareSeen [][2]uint64
+	shareSeen  [][2]uint64
+	gatherWork []gatherBlock
 }
 
 var mergerPool = mem.Pool[merger]{Reset: func(m *merger) bool {
@@ -234,12 +299,13 @@ var mergerPool = mem.Pool[merger]{Reset: func(m *merger) bool {
 	if m.out != nil {
 		shred.Put(m.out)
 	}
+	clear(m.gatherWork)
 	*m = merger{
 		cursors: m.cursors[:0], tree: m.tree[:0], winners: m.winners[:0],
 		keyBuf: m.keyBuf[:0], times: m.times[:0], lastCols: m.lastCols,
 		space:  m.space,
 		shares: m.shares[:0], shareIdx: m.shareIdx, shareCol: m.shareCol, shareCodes: m.shareCodes,
-		shareSeen: m.shareSeen[:0],
+		shareSeen: m.shareSeen[:0], gatherWork: m.gatherWork[:0],
 	}
 
 	return true
@@ -308,17 +374,20 @@ type mergeCursor struct {
 	lazyBufs []*lazyColumn
 	lazyUsed int
 	// pathMap gives the destination's id of each path of the part.
-	pathMap []uint32
+	pathMap    []uint32
+	decodeJobs []int
 	// firstBlock and endBlock bound the blocks of the part that the merge
 	// may read. By path of the part: shareOf is the place of the path among
 	// those the merge looks at, sharedVals the values that those blocks hold
 	// as codes, plans the plan of the column that the output shares and
 	// planSrc the number of the part's dictionary among its sources.
-	firstBlock, endBlock int
-	shareOf              []int32
-	sharedVals           []uint64
-	plans                []*sharedPlan
-	planSrc              []int32
+	firstBlock, endBlock        int
+	prefetched, prefetchedGroup int
+	started                     bool
+	shareOf                     []int32
+	sharedVals                  []uint64
+	plans                       []*sharedPlan
+	planSrc                     []int32
 	// need holds, by path of the part, the codes of its dictionary that the
 	// blocks to be merged hold, nil when the merge reads no codes of it or
 	// all blocks of the part; the bitmaps are the first needs of needBufs.
@@ -370,9 +439,10 @@ var cursorPool = mem.Pool[mergeCursor]{Reset: func(c *mergeCursor) bool {
 		return false
 	}
 	c.part, c.key, c.times, c.refs, c.done, c.state = nil, nil, nil, nil, false, cursorBound
+	c.prefetched, c.prefetchedGroup, c.started = 0, -1, false
 	clear(c.cols)
 	c.blk.part, c.blk.data, c.blk.dir, c.blk.stats = nil, nil, nil, nil
-	c.blk.space, c.blk.d = nil, nil
+	c.blk.space, c.blk.d, c.blk.noAhead = nil, nil, false
 	clear(c.outs)
 	clear(c.slots)
 	clear(c.lazy)
@@ -411,7 +481,7 @@ func (p *Part) upperKey(i int) []byte {
 func (c *mergeCursor) advance(m *merger) {
 	c.block++
 	p := c.part
-	if c.block >= p.NumBlocks() || (m.hi != nil && bytes.Compare(p.firstKeys[c.block], m.hi) >= 0) {
+	if c.block >= c.endBlock || blockAtLeast(p, c.block, m.hi) {
 		c.done = true
 
 		return
@@ -419,6 +489,50 @@ func (c *mergeCursor) advance(m *merger) {
 	c.state = cursorBound
 	c.key = p.firstKeys[c.block]
 	_, c.time, _ = p.BlockStats(c.block)
+	if c.started {
+		c.prefetch(m, m.cursorAheadBytes(), maxCursorAheadBlocks)
+	}
+}
+
+func (m *merger) cursorAheadBytes() int {
+	return min(maxCursorReadAhead, max(minCursorReadAhead, mergeReadAheadTotal/max(len(m.cursors), 1)))
+}
+
+func (m *merger) canCopy(src *Part) bool {
+	return src.hasNumPruning && m.w.opts.Level != LevelCompact && m.w.opts.Codec == CodecZstd &&
+		(m.w.opts.NoTokenFilter || len(src.groups) > 0) &&
+		(m.w.opts.Stored == nil || m.w.opts.Stored(src))
+}
+
+// prefetch keeps upcoming blocks of c in flight ahead of decoding or copying.
+func (c *mergeCursor) prefetch(m *merger, targetBytes, maxBlocks int) {
+	p := c.part
+	if c.done || p == nil || p.readAhead == nil {
+		return
+	}
+	from := max(c.prefetched, c.block)
+	bytesAhead := 0
+	for b := c.block; b < from; b++ {
+		bytesAhead += p.BlockBytes(b)
+	}
+	blocksAhead := from - c.block
+	to := from
+	minBlocks := min(2, maxBlocks)
+	for to < c.endBlock && blocksAhead < maxBlocks && (blocksAhead < minBlocks || bytesAhead < targetBytes) {
+		if blockAtLeast(p, to, m.hi) {
+			break
+		}
+		bytesAhead += p.BlockBytes(to)
+		blocksAhead++
+		to++
+	}
+	if to > from {
+		p.AdviseBlocks(from, to)
+		if !m.w.opts.NoTokenFilter && m.canCopy(p) {
+			c.prefetchedGroup = p.AdviseFilterGroups(from, to, c.prefetchedGroup)
+		}
+		c.prefetched = to
+	}
 }
 
 // mergeColumn is a decoded column whose string data lives in a pooled
@@ -490,16 +604,20 @@ func (c *mergeCursor) assign() {
 
 // decode reads column j of the block.
 func (c *mergeCursor) decode(j int) error {
+	return c.decodeWith(&c.blk, j)
+}
+
+func (c *mergeCursor) decodeWith(blk *Block, j int) error {
 	ref, col := &c.refs[j], c.cols[j]
-	if n := c.blk.dataSize(ref); n > 0 {
+	if n := blk.dataSize(ref); n > 0 {
 		col.fit(int(n))
 	}
 	// Key columns are read by row; the others only in row order.
 	var err error
 	if c.isKey[j] {
-		err = c.blk.Decode(ref, &col.Column)
+		err = blk.Decode(ref, &col.Column)
 	} else {
-		err = c.blk.DecodeValues(ref, &col.Column)
+		err = blk.DecodeValues(ref, &col.Column)
 	}
 	if col.data != nil && cap(col.Data) != cap(col.data.b) {
 		// Decode had to replace the buffer, which is kept for the pool's sake.
@@ -508,6 +626,21 @@ func (c *mergeCursor) decode(j int) error {
 
 	return err
 }
+
+const maxDecodeBlockBytes = 8 << 20
+
+var decodeBlockPool = mem.Pool[Block]{Reset: func(b *Block) bool {
+	b.part, b.data, b.dir, b.stats, b.cols, b.parsed = nil, nil, nil, nil, nil, nil
+	b.space, b.d, b.noAhead = nil, nil, false
+	d := &b.ownD
+	d.pages.body = nil
+	retained := cap(d.zbuf) + cap(d.page) + d.valid.Retained() +
+		4*(cap(b.pos)+cap(d.vals)+cap(d.codes32)+cap(d.valueOffsets)+
+			cap(d.pages.values)+cap(d.pages.sizes)+cap(d.pages.crcs)) +
+		8*cap(d.ints) + cap(d.codes8) + 2*cap(d.codes16)
+
+	return retained <= maxDecodeBlockBytes
+}}
 
 // decodeKeys reads the columns that order the rows of the block and places
 // the cursor on its first row inside the merged range, if it has one.
@@ -567,10 +700,10 @@ func (c *mergeCursor) decodeKeys(m *merger) error {
 
 	c.state = cursorKeys
 	c.pos, c.end = 0, c.blk.Rows
-	if m.lo != nil && bytes.Compare(p.firstKeys[c.block], m.lo) < 0 {
+	if _, minT, _ := p.BlockStats(c.block); !RowAtLeast(p.firstKeys[c.block], minT, m.lo) {
 		c.pos = c.search(m, m.lo)
 	}
-	if m.hi != nil && bytes.Compare(p.upperKey(c.block), m.hi) >= 0 {
+	if blockMayReach(p, c.block, m.hi) {
 		c.end = c.search(m, m.hi)
 	}
 	if c.pos < c.end {
@@ -614,11 +747,11 @@ func (c *mergeCursor) keyColumn(k, row int) *vec.Column {
 	return nil
 }
 
-// search returns the first row of the block whose sort key is not below
-// bound.
-func (c *mergeCursor) search(m *merger, bound []byte) int {
+// search returns the first row of the block whose (sort key, timestamp) is not
+// below bound.
+func (c *mergeCursor) search(m *merger, bound Bound) int {
 	return sort.Search(c.blk.Rows, func(row int) bool {
-		return bytes.Compare(c.rowKey(m, row), bound) >= 0
+		return RowAtLeast(c.rowKey(m, row), c.times.Int(row), bound)
 	})
 }
 
@@ -641,28 +774,50 @@ func (c *mergeCursor) decodeRows(m *merger) error {
 	c.dense = c.dense[:0]
 	c.sparse = c.sparse[:0]
 	c.offsets = c.offsets[:0]
+	c.decodeJobs = c.decodeJobs[:0]
+	acquireCore := m.w.opts.AcquireCore
+	decodeBytes := 0
+	for j := range c.refs {
+		ref := &c.refs[j]
+		if ref.PathID == 0 || c.isKey[j] {
+			continue
+		}
+		if ref.Kind == vec.KindString && len(c.plans) > 0 && c.plans[ref.PathID] != nil {
+			var err error
+			if c.sbuf[j], err = c.decodeShared(j, c.plans[ref.PathID]); err != nil {
+				return err
+			}
+
+			continue
+		}
+		lazy, err := c.openLazy(j)
+		if err != nil {
+			return err
+		}
+		if lazy {
+			continue
+		}
+		if acquireCore != nil && ref.enc != encTimed && ref.enc != encTime && ref.enc != encShared && ref.length >= 64<<10 {
+			c.decodeJobs = append(c.decodeJobs, j)
+			decodeBytes += int(ref.length)
+
+			continue
+		}
+		if err := c.decode(j); err != nil {
+			return err
+		}
+	}
+	if len(c.decodeJobs) > 0 {
+		if err := c.runDecodeJobs(acquireCore, decodeBytes); err != nil {
+			return err
+		}
+	}
 	for j := range c.refs {
 		ref := &c.refs[j]
 		if ref.PathID == 0 {
 			continue
 		}
 		col := &c.cols[j].Column
-		switch {
-		case c.isKey[j]:
-		case ref.Kind == vec.KindString && len(c.plans) > 0 && c.plans[ref.PathID] != nil:
-			var err error
-			if c.sbuf[j], err = c.decodeShared(j, c.plans[ref.PathID]); err != nil {
-				return err
-			}
-		default:
-			lazy, err := c.openLazy(j)
-			if err == nil && !lazy {
-				err = c.decode(j)
-			}
-			if err != nil {
-				return err
-			}
-		}
 		slot := int(ref.PathID)*kindSlots + int(ref.Kind)
 		oc := c.slots[slot]
 		if oc == nil {
@@ -695,6 +850,111 @@ func (c *mergeCursor) decodeRows(m *merger) error {
 		}
 	}
 	c.state = cursorRows
+
+	return nil
+}
+
+func (c *mergeCursor) runDecodeJobs(acquireCore func() (func(), bool), decodeBytes int) error {
+	jobs := c.decodeJobs
+	var releases [7]func()
+	acquired := 0
+	if len(jobs) >= 2 && decodeBytes >= 256<<10 && acquireCore != nil {
+		want := min(len(jobs)-1, max(1, decodeBytes/(256<<10)), len(releases))
+		for acquired < want {
+			rel, ok := acquireCore()
+			if !ok {
+				break
+			}
+			releases[acquired] = rel
+			acquired++
+		}
+	}
+	if acquired == 0 {
+		for _, j := range jobs {
+			if err := c.decode(j); err != nil {
+				return err
+			}
+		}
+
+		return nil
+	}
+	releaseAll := func() {
+		for i := range acquired {
+			if releases[i] != nil {
+				releases[i]()
+				releases[i] = nil
+			}
+		}
+	}
+	defer releaseAll()
+
+	slices.SortFunc(jobs, func(a, b int) int {
+		if d := cmp.Compare(c.refs[b].length, c.refs[a].length); d != 0 {
+			return d
+		}
+
+		return cmp.Compare(a, b)
+	})
+	numWorkers := 1 + acquired
+	var blks [16]*Block
+	blks[0] = &c.blk
+	for k := 1; k < numWorkers; k++ {
+		wb := decodeBlockPool.Get()
+		wb.Rows, wb.MinTime, wb.MaxTime = c.blk.Rows, c.blk.MinTime, c.blk.MaxTime
+		wb.part, wb.index, wb.start = c.blk.part, c.blk.index, c.blk.start
+		wb.data, wb.dir, wb.stats = c.blk.data, c.blk.dir, c.blk.stats
+		wb.slot, wb.noAhead = c.blk.slot, true
+		wb.d = &wb.ownD
+		blks[k] = wb
+	}
+	defer func() {
+		for k := 1; k < numWorkers; k++ {
+			if blks[k] != nil {
+				decodeBlockPool.Put(blks[k])
+			}
+		}
+	}()
+
+	var next atomic.Int32
+	var firstErr atomic.Pointer[error]
+	work := func(workerID int) {
+		wb := blks[workerID]
+		for {
+			if firstErr.Load() != nil {
+				return
+			}
+			pos := int(next.Add(1)) - 1
+			if pos >= len(jobs) {
+				return
+			}
+			if err := c.decodeWith(wb, jobs[pos]); err != nil {
+				errCopy := err
+				firstErr.CompareAndSwap(nil, &errCopy)
+
+				return
+			}
+		}
+	}
+	var wg sync.WaitGroup
+	var panics panicerr.Group
+	for k := 1; k < numWorkers; k++ {
+		id := k
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer panics.Recover(nil)
+			work(id)
+		}()
+	}
+	work(0)
+	wg.Wait()
+	releaseAll()
+	if err := panics.Err(); err != nil {
+		panic(err)
+	}
+	if p := firstErr.Load(); p != nil {
+		return *p
+	}
 
 	return nil
 }
@@ -994,6 +1254,13 @@ func (m *merger) advance(i int32, c *mergeCursor) {
 	}
 }
 
+// finishCursor releases cursor i after it reaches m.hi inside a block.
+func (m *merger) finishCursor(i int32, c *mergeCursor) {
+	c.done = true
+	m.cursors[i] = exhausted
+	cursorPool.Put(c)
+}
+
 func (m *merger) run() error {
 	m.build()
 	streak := int32(-1)
@@ -1009,6 +1276,8 @@ func (m *merger) run() error {
 		}
 		if c.state == cursorBound {
 			streak = -1
+			c.started = true
+			c.prefetch(m, m.cursorAheadBytes(), maxCursorAheadBlocks)
 			copied, err := m.copyBlock(wi, c)
 			if err != nil {
 				return err
@@ -1018,8 +1287,14 @@ func (m *merger) run() error {
 					return err
 				}
 			}
-			if copied || c.pos == c.end {
+			if copied {
 				m.advance(wi, c)
+			} else if c.pos == c.end {
+				if c.end < c.blk.Rows {
+					m.finishCursor(wi, c)
+				} else {
+					m.advance(wi, c)
+				}
 			}
 			m.replay(wi)
 
@@ -1045,7 +1320,11 @@ func (m *merger) run() error {
 			}
 		}
 		if c.pos == c.end {
-			m.advance(wi, c)
+			if c.end < c.blk.Rows {
+				m.finishCursor(wi, c)
+			} else {
+				m.advance(wi, c)
+			}
 		} else {
 			c.place()
 		}
@@ -1070,6 +1349,7 @@ func (m *merger) flush() error {
 		return err
 	}
 	m.copied = nil
+	m.lastTime = m.out.Times[m.out.Rows-1]
 	err := m.w.WriteBatch(m.out)
 	if m.limit != nil {
 		m.limit.rows.Add(int64(m.out.Rows))
@@ -1079,32 +1359,42 @@ func (m *merger) flush() error {
 	return err
 }
 
-// lower makes key the upper bound of the merge when no row at or above it
+// lower makes bound the upper bound of the merge when no row at or above it
 // has been taken yet, and reports whether it did.
-func (m *merger) lower(key []byte) bool {
-	if (m.hi != nil && bytes.Compare(key, m.hi) >= 0) || (m.lo != nil && bytes.Compare(key, m.lo) <= 0) {
+func (m *merger) lower(bound Bound) bool {
+	if bound.Empty() || (!m.hi.Empty() && bound.Compare(m.hi) >= 0) || (!m.lo.Empty() && bound.Compare(m.lo) <= 0) {
 		return false
 	}
-	// A copied block leaves a bound on its last key, which is as good.
-	last := m.w.lastKey
+	// A copied block leaves a bound on its last key and timestamp, which is as good.
+	lastKey, lastTime := m.w.lastKey, m.lastTime
 	if m.out.Rows > 0 {
-		last = AppendRowKey(nil, m.out, m.w.opts.SortKey, m.out.Rows-1)
+		m.keyBuf = AppendRowKey(m.keyBuf[:0], m.out, m.w.opts.SortKey, m.out.Rows-1)
+		lastKey, lastTime = m.keyBuf, m.out.Times[m.out.Rows-1]
 	}
-	if (m.out.Rows > 0 || m.w.rows > 0) && bytes.Compare(last, key) >= 0 {
+	if (m.out.Rows > 0 || m.w.rows > 0) && RowAtLeast(lastKey, lastTime, bound) {
 		return false
 	}
-	m.hi = key
+	m.hi = bound
 	for i, c := range m.cursors {
 		if c.done {
 			continue
 		}
-		if c.state != cursorBound && bytes.Compare(c.part.upperKey(c.block), key) >= 0 {
-			// Every row before pos is below key, so the end stays at or
+		_, end := c.part.BlocksInBounds(m.lo, bound)
+		c.endBlock = min(c.endBlock, max(c.block, end))
+		if c.state != cursorBound && blockMayReach(c.part, c.block, bound) {
+			// Every row before pos is below bound, so the end stays at or
 			// after it.
-			c.end = max(c.pos, c.search(m, key))
+			c.end = max(c.pos, c.search(m, bound))
 		}
-		if (c.state == cursorBound && bytes.Compare(c.key, key) >= 0) || (c.state != cursorBound && c.pos == c.end) {
-			m.advance(int32(i), c)
+		switch {
+		case c.state == cursorBound && (c.block >= c.endBlock || blockAtLeast(c.part, c.block, bound)):
+			m.finishCursor(int32(i), c)
+		case c.state != cursorBound && c.pos == c.end:
+			if c.end < c.blk.Rows {
+				m.finishCursor(int32(i), c)
+			} else {
+				m.advance(int32(i), c)
+			}
 		}
 	}
 	m.build()
@@ -1117,12 +1407,12 @@ func (m *merger) lower(key []byte) bool {
 // other cursors, and reports whether it did.
 func (m *merger) copyBlock(wi int32, c *mergeCursor) (bool, error) {
 	p, b := c.part, c.block
-	rows, _, maxTime := p.BlockStats(b)
+	rows, minTime, maxTime := p.BlockStats(b)
 	if rows > m.blockRows || !m.w.copies(p, b) {
 		return false, nil
 	}
 	first, upper := p.firstKeys[b], p.upperKey(b)
-	if (m.lo != nil && bytes.Compare(first, m.lo) < 0) || (m.hi != nil && bytes.Compare(upper, m.hi) >= 0) {
+	if !RowAtLeast(first, minTime, m.lo) || blockMayReach(p, b, m.hi) {
 		return false, nil
 	}
 	if other := m.challenger(wi); other != nil {
@@ -1174,7 +1464,7 @@ func (m *merger) copyBlock(wi int32, c *mergeCursor) (bool, error) {
 	if m.limit != nil {
 		m.limit.rows.Add(int64(rows))
 	}
-	m.copied, m.copiedBlock = p, b
+	m.copied, m.copiedBlock, m.lastTime = p, b, maxTime
 
 	return true, nil
 }

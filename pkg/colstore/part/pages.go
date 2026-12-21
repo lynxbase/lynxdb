@@ -6,8 +6,11 @@ import (
 	"hash/crc32"
 	"math/bits"
 	"slices"
+	"sync"
 	"sync/atomic"
 
+	"github.com/lynxbase/lynxdb/internal/panicerr"
+	"github.com/lynxbase/lynxdb/pkg/mem"
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
 
@@ -81,11 +84,118 @@ func pageCuts(dst []int, lens []int64, bytes int) []int {
 //	u32       CRC32C of the table above
 //	sections  one per page, as appendBlob writes them
 
+type pageScratch struct {
+	bc   blobCodec
+	zbuf []byte
+	out  []byte
+}
+
+var pageScratchPool = mem.Pool[pageScratch]{Reset: func(p *pageScratch) bool {
+	p.out = p.out[:0]
+	p.zbuf = p.zbuf[:0]
+
+	return cap(p.out)+cap(p.zbuf)+cap(p.bc.again) <= 8<<20
+}}
+
 // appendPages appends the values laid end to end in data, of the lengths
 // lens, as a paged section of the pages cuts gives.
 func (bc *blobCodec) appendPages(dst, data []byte, lens []int64, cuts []int, s *encodeScratch) []byte {
+	return bc.appendPagesParallel(dst, data, lens, cuts, s, nil)
+}
+
+func (bc *blobCodec) appendPagesParallel(dst, data []byte, lens []int64, cuts []int, s *encodeScratch, acquireCore func() (func(), bool)) []byte {
 	pages := s.pages[:0]
 	sizes := s.pageSizes[:0]
+	if len(cuts) >= 2 && acquireCore != nil {
+		var releases [15]func()
+		want := min(len(cuts)-1, len(releases))
+		acquired := 0
+		for acquired < want {
+			rel, ok := acquireCore()
+			if !ok {
+				break
+			}
+			releases[acquired] = rel
+			acquired++
+		}
+		if acquired > 0 {
+			defer func() {
+				for i := range acquired {
+					if releases[i] != nil {
+						releases[i]()
+						releases[i] = nil
+					}
+				}
+			}()
+			var spans [maxPages][2]int
+			from, at := 0, 0
+			for i, n := range cuts {
+				end := from
+				for _, l := range lens[at : at+n] {
+					end += int(l)
+				}
+				spans[i] = [2]int{from, end}
+				from, at = end, at+n
+			}
+			numWorkers := 1 + acquired
+			var workers [16]*pageScratch
+			for k := range numWorkers {
+				ps := pageScratchPool.Get()
+				ps.bc.codec, ps.bc.level = bc.codec, bc.level
+				workers[k] = ps
+			}
+			defer func() {
+				for k := range numWorkers {
+					if workers[k] != nil {
+						pageScratchPool.Put(workers[k])
+					}
+				}
+			}()
+			var pageWorker [maxPages]int
+			var pageOff [maxPages][2]int
+			var next atomic.Int32
+			run := func(workerID int) {
+				ps := workers[workerID]
+				for {
+					idx := int(next.Add(1)) - 1
+					if idx >= len(cuts) {
+						return
+					}
+					sp := spans[idx]
+					fromOut := len(ps.out)
+					ps.out = ps.bc.appendBlob(ps.out, data[sp[0]:sp[1]], &ps.zbuf)
+					pageWorker[idx] = workerID
+					pageOff[idx] = [2]int{fromOut, len(ps.out)}
+				}
+			}
+			var wg sync.WaitGroup
+			var panics panicerr.Group
+			for k := 1; k < numWorkers; k++ {
+				id := k
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					defer panics.Recover(nil)
+					run(id)
+				}()
+			}
+			run(0)
+			wg.Wait()
+			for i := range acquired {
+				releases[i]()
+				releases[i] = nil
+			}
+			if err := panics.Err(); err != nil {
+				panic(err)
+			}
+			for i := range cuts {
+				out := workers[pageWorker[i]].out[pageOff[i][0]:pageOff[i][1]]
+				pages = append(pages, out...)
+				sizes = append(sizes, len(out))
+			}
+			return finishPagedSection(dst, len(data), cuts, pages, sizes, s)
+		}
+	}
 	from, at := 0, 0
 	for _, n := range cuts {
 		end := from
@@ -97,8 +207,13 @@ func (bc *blobCodec) appendPages(dst, data []byte, lens []int64, cuts []int, s *
 		sizes = append(sizes, len(pages)-before)
 		from, at = end, at+n
 	}
+
+	return finishPagedSection(dst, len(data), cuts, pages, sizes, s)
+}
+
+func finishPagedSection(dst []byte, rawLen int, cuts []int, pages []byte, sizes []int, s *encodeScratch) []byte {
 	table := s.pageTable[:0]
-	table = binary.AppendUvarint(table, uint64(len(data)))
+	table = binary.AppendUvarint(table, uint64(rawLen))
 	table = binary.AppendUvarint(table, uint64(len(cuts)))
 	for _, n := range cuts {
 		table = binary.AppendUvarint(table, uint64(n))
@@ -653,7 +768,7 @@ func (b *Block) AheadSearch(refs []*ColumnRef, indexStrings, indexVariants bool)
 // gaps, each as one read.
 func (b *Block) advise(spans [][2]uint32) {
 	p := b.part
-	if p.readAhead == nil || len(spans) == 0 {
+	if b.noAhead || p.readAhead == nil || len(spans) == 0 {
 		return
 	}
 	slices.SortFunc(spans, func(x, y [2]uint32) int { return cmp.Compare(x[0], y[0]) })

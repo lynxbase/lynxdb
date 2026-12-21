@@ -707,6 +707,109 @@ func (p *Part) BlockStats(i int) (rows int, minTime, maxTime int64) {
 		int64(binary.LittleEndian.Uint64(e[12:]))
 }
 
+// BlockBytes returns the stored byte length of block i without touching it.
+func (p *Part) BlockBytes(i int) int {
+	return int(binary.LittleEndian.Uint32(p.index[i*indexEntrySize+28:]))
+}
+
+// AdviseDirs asks for the block directories of [first, end) when any of them
+// is not already held on the heap.
+func (p *Part) AdviseDirs(first, end int) {
+	if p.readAhead == nil {
+		return
+	}
+	first = max(first, 0)
+	end = min(end, p.NumBlocks())
+	if first >= end {
+		return
+	}
+	if p.detached {
+		missing := false
+		for i := first; i < end; i++ {
+			if p.dirHeld[i>>6].Load()&(uint64(1)<<(uint(i)&63)) == 0 {
+				missing = true
+
+				break
+			}
+		}
+		if !missing {
+			return
+		}
+	}
+	minOff := uint32(math.MaxUint32)
+	maxEnd := uint32(0)
+	for i := first; i < end; i++ {
+		e := p.index[i*indexEntrySize:]
+		off := binary.LittleEndian.Uint32(e[40:])
+		stop := off + binary.LittleEndian.Uint32(e[44:])
+		minOff = min(minOff, off)
+		maxEnd = max(maxEnd, stop)
+	}
+	if maxEnd > minOff {
+		p.readAhead(p.dirsOff+int(minOff), int(maxEnd-minOff))
+	}
+}
+
+// AdviseBlocks asks for the stored block spans of [first, end) in coalesced
+// sequential runs, ignoring prior per-column advice bits so pages evicted by
+// the kernel are prefetched again ahead of a merge.
+func (p *Part) AdviseBlocks(first, end int) {
+	if p.readAhead == nil {
+		return
+	}
+	first = max(first, 0)
+	end = min(end, p.NumBlocks())
+	if first >= end {
+		return
+	}
+	p.AdviseDirs(first, end)
+	runStart, runEnd := -1, -1
+	for i := first; i < end; i++ {
+		e := p.index[i*indexEntrySize:]
+		start := int(binary.LittleEndian.Uint64(e[20:]))
+		stop := start + int(binary.LittleEndian.Uint32(e[28:]))
+		if stop <= start {
+			continue
+		}
+		if runStart >= 0 && start >= runStart && start <= runEnd+aheadGap {
+			runEnd = max(runEnd, stop)
+
+			continue
+		}
+		if runStart >= 0 {
+			p.readAhead(runStart, runEnd-runStart)
+		}
+		runStart, runEnd = start, stop
+	}
+	if runStart >= 0 {
+		p.readAhead(runStart, runEnd-runStart)
+	}
+}
+
+// AdviseFilterGroups asks for the token-filter groups of [firstBlock,
+// endBlock) whose group index exceeds afterGroup, and returns the highest
+// group index advised.
+func (p *Part) AdviseFilterGroups(firstBlock, endBlock, afterGroup int) int {
+	if p.readAhead == nil || len(p.groups) == 0 {
+		return afterGroup
+	}
+	firstBlock = max(firstBlock, 0)
+	endBlock = min(endBlock, p.NumBlocks())
+	if firstBlock >= endBlock {
+		return afterGroup
+	}
+	g0 := max(p.groupOf(firstBlock), afterGroup+1)
+	g1 := p.groupOf(endBlock - 1)
+	for g := g0; g <= g1; g++ {
+		fg := &p.groups[g]
+		if fg.size > 0 {
+			p.readAhead(int(fg.off), int(fg.size))
+		}
+	}
+
+	return max(afterGroup, g1)
+}
+
 // ColumnRef describes one column of a block.
 type ColumnRef struct {
 	PathID uint32
@@ -846,6 +949,9 @@ type Block struct {
 	// of column wordCols[k] at k.
 	words    []WordIndex
 	wordCols []int32
+	// noAhead suppresses per-column readAhead when a sequential merge cursor
+	// has already prefetched whole blocks ahead.
+	noAhead bool
 }
 
 // OpenBlock points b at block i of p.
@@ -1303,7 +1409,7 @@ func (b *Block) checkedHead(ref *ColumnRef, chunk []byte) bool {
 	if word.Load()&bit != 0 {
 		return true
 	}
-	if p.readAhead != nil && ref.head >= minReadAhead && p.advised[ref.slot>>6].Load()&bit == 0 {
+	if !b.noAhead && p.readAhead != nil && ref.head >= minReadAhead && p.advised[ref.slot>>6].Load()&bit == 0 {
 		if asked := &p.advisedHead[ref.slot>>6]; asked.Load()&bit == 0 {
 			asked.Or(bit)
 			p.readAhead(b.start+int(ref.off), int(ref.head))
@@ -1321,7 +1427,7 @@ func (b *Block) checkedHead(ref *ColumnRef, chunk []byte) bool {
 // the pages of the part are let go of.
 func (b *Block) ahead(ref *ColumnRef) {
 	p := b.part
-	if p.readAhead == nil || ref.length < minReadAhead {
+	if b.noAhead || p.readAhead == nil || ref.length < minReadAhead {
 		return
 	}
 	word, bit := &p.advised[ref.slot>>6], uint64(1)<<(ref.slot&63)

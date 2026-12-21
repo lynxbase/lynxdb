@@ -2,9 +2,11 @@ package part
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/binary"
 	"math"
+	"math/bits"
 	"runtime"
 	"slices"
 	"sort"
@@ -107,6 +109,175 @@ func appendDecodedKey(dst []byte, c *vec.Column, row int) []byte {
 	return dst
 }
 
+// Bound is an inclusive lower or exclusive upper position in the (sort key,
+// timestamp) order of an ordered part. The zero Bound is open; a Bound with
+// HasTime unset orders before every timestamp at Key.
+type Bound struct {
+	Key     []byte
+	Time    int64
+	HasTime bool
+}
+
+// KeyBound returns a bound at key before every timestamp, or the open bound
+// when key is nil.
+func KeyBound(key []byte) Bound {
+	if key == nil {
+		return Bound{}
+	}
+
+	return Bound{Key: key}
+}
+
+// Empty reports whether b is the open bound.
+func (b Bound) Empty() bool { return b.Key == nil && !b.HasTime }
+
+// Compare orders two non-empty bounds in (sort key, timestamp) order.
+func (b Bound) Compare(other Bound) int {
+	if d := bytes.Compare(b.Key, other.Key); d != 0 {
+		return d
+	}
+	switch {
+	case b.HasTime && other.HasTime:
+		return cmp.Compare(b.Time, other.Time)
+	case !b.HasTime && !other.HasTime:
+		return 0
+	case !b.HasTime:
+		if other.Time == math.MinInt64 {
+			return 0
+		}
+
+		return -1
+	default:
+		if b.Time == math.MinInt64 {
+			return 0
+		}
+
+		return 1
+	}
+}
+
+// RowAtLeast reports whether a row with (key, t) lies at or above b. An open
+// bound admits every row.
+func RowAtLeast(key []byte, t int64, b Bound) bool {
+	if b.Empty() {
+		return true
+	}
+	if d := bytes.Compare(key, b.Key); d != 0 {
+		return d > 0
+	}
+
+	return !b.HasTime || t >= b.Time
+}
+
+// partOutsideBounds reports whether every row of p is guaranteed by its footer
+// to lie below lo or at or above hi.
+func partOutsideBounds(p *Part, lo, hi Bound) bool {
+	if len(p.firstKeys) == 0 || len(p.firstKeys) != p.NumBlocks() {
+		return true
+	}
+	first, last := p.firstKeys[0], p.lastKey
+	if !lo.Empty() {
+		if d := bytes.Compare(last, lo.Key); d < 0 || (d == 0 && lo.HasTime && p.MaxTime < lo.Time) {
+			return true
+		}
+	}
+	if !hi.Empty() {
+		if d := bytes.Compare(first, hi.Key); d > 0 || (d == 0 && (!hi.HasTime || p.MinTime >= hi.Time)) {
+			return true
+		}
+	}
+
+	return false
+}
+
+// blockAtLeast reports whether every row of block i of p lies at or above b.
+func blockAtLeast(p *Part, i int, b Bound) bool {
+	if b.Empty() {
+		return false
+	}
+	_, minT, _ := p.BlockStats(i)
+
+	return RowAtLeast(p.firstKeys[i], minT, b)
+}
+
+// blockMayReach reports whether block i of p can hold a row at or above b.
+func blockMayReach(p *Part, i int, b Bound) bool {
+	if b.Empty() {
+		return false
+	}
+	_, _, maxT := p.BlockStats(i)
+
+	return RowAtLeast(p.upperKey(i), maxT, b)
+}
+
+// BlocksInBounds returns the half-open block range [first, end) of an ordered
+// part that can hold rows at or above lo and strictly below hi.
+func (p *Part) BlocksInBounds(lo, hi Bound) (first, end int) {
+	n := len(p.firstKeys)
+	if n == 0 || partOutsideBounds(p, lo, hi) {
+		return 0, 0
+	}
+	if !lo.Empty() {
+		kLo := sort.Search(n, func(i int) bool { return bytes.Compare(p.firstKeys[i], lo.Key) >= 0 })
+		if !lo.HasTime {
+			first = kLo
+			if first > 0 && (first == n || !bytes.Equal(p.firstKeys[first], lo.Key) || !p.startsRun(first, len(lo.Key))) {
+				first--
+			}
+		} else {
+			kHi := kLo + sort.Search(n-kLo, func(i int) bool { return bytes.Compare(p.firstKeys[kLo+i], lo.Key) > 0 })
+			pureEnd := max(kLo, kHi-1)
+			if kHi == n && bytes.Equal(p.lastKey, lo.Key) {
+				pureEnd = n
+			}
+			tIdx := kLo + sort.Search(pureEnd-kLo, func(j int) bool {
+				_, _, maxT := p.BlockStats(kLo + j)
+
+				return maxT >= lo.Time
+			})
+			if tIdx > kLo {
+				first = tIdx
+			} else {
+				first = kLo
+				prevExcluded := kLo == 0 ||
+					(kLo < n && bytes.Equal(p.firstKeys[kLo], lo.Key) && p.startsRun(kLo, len(lo.Key)))
+				if !prevExcluded && pureEnd > kLo {
+					_, minT, _ := p.BlockStats(kLo)
+					prevExcluded = minT < lo.Time
+				}
+				if !prevExcluded {
+					first = kLo - 1
+				}
+			}
+		}
+	}
+	end = n
+	if !hi.Empty() {
+		hLo := sort.Search(n, func(i int) bool { return bytes.Compare(p.firstKeys[i], hi.Key) >= 0 })
+		if !hi.HasTime {
+			end = hLo
+		} else {
+			hHi := hLo + sort.Search(n-hLo, func(i int) bool { return bytes.Compare(p.firstKeys[hLo+i], hi.Key) > 0 })
+			pureEnd := max(hLo, hHi-1)
+			if hHi == n && bytes.Equal(p.lastKey, hi.Key) {
+				pureEnd = n
+			}
+			end = hLo + sort.Search(pureEnd-hLo, func(j int) bool {
+				_, minT, _ := p.BlockStats(hLo + j)
+
+				return minT >= hi.Time
+			})
+			if end == pureEnd && pureEnd < hHi {
+				if _, minT, _ := p.BlockStats(pureEnd); minT < hi.Time {
+					end = hHi
+				}
+			}
+		}
+	}
+
+	return first, max(first, end)
+}
+
 // SplitKeys returns up to n-1 ascending encoded sort keys that cut the rows
 // of ordered parts into ranges of similar size; see SampleKeys.
 func SplitKeys(srcs []*Part, n int) [][]byte {
@@ -117,8 +288,9 @@ func SplitKeys(srcs []*Part, n int) [][]byte {
 	return SampleKeys(srcs, n).Cuts(n)
 }
 
-// KeySamples holds keys of rows of ordered parts in key order, each standing
-// for the rows around it, from which ranges of similar size are cut.
+// KeySamples holds (sort key, timestamp) samples of rows of ordered parts in
+// merge order, each standing for the rows around it, from which ranges of
+// similar size are cut.
 type KeySamples struct {
 	samples []keySample
 	// before holds, for each sample, the rows the samples before it stand
@@ -131,10 +303,14 @@ type KeySamples struct {
 // Err reports a worker panic that interrupted sampling.
 func (k *KeySamples) Err() error { return k.err }
 
-// SampleKeys reads the keys of rows at one stride over the rows of every
-// ordered part of srcs, enough to cut them into n ranges, so that each run is
-// sampled in proportion to its rows wherever its blocks begin; when a block
-// cannot be read, the first keys of the blocks stand for their rows instead.
+// Total returns the total row count represented by the sampled parts.
+func (k *KeySamples) Total() int { return k.total }
+
+// SampleKeys reads the keys and timestamps of rows at one stride over the rows
+// of every ordered part of srcs, enough to cut them into n ranges, so that
+// each run is sampled in proportion to its rows wherever its blocks begin;
+// when a block cannot be read, the block boundaries stand for their rows
+// instead.
 func SampleKeys(srcs []*Part, n int) *KeySamples {
 	return SampleMergeKeys(srcs, n, nil)
 }
@@ -185,18 +361,23 @@ func SampleMergeKeys(srcs []*Part, n int, budget MergeBudget) *KeySamples {
 		samples = make([]keySample, 0, edges)
 		for _, p := range parts {
 			for i, key := range p.firstKeys {
-				rows, _, _ := p.BlockStats(i)
-				samples = append(samples, keySample{key: key, rows: rows / 2}, keySample{key: p.upperKey(i), rows: rows - rows/2})
+				rows, minT, maxT := p.BlockStats(i)
+				upper := p.upperKey(i)
+				single := bytes.Equal(key, upper)
+				samples = append(samples,
+					keySample{key: key, time: minT, rows: int32(rows / 2), hasTime: single},
+					keySample{key: upper, time: maxT, rows: int32(rows - rows/2), hasTime: single},
+				)
 			}
 		}
 	}
-	slices.SortFunc(samples, func(a, b keySample) int { return bytes.Compare(a.key, b.key) })
+	slices.SortFunc(samples, func(a, b keySample) int { return a.bound().Compare(b.bound()) })
 	k.samples = samples
 	k.before = make([]int, len(samples))
 	sum := 0
 	for i, s := range samples {
 		k.before[i] = sum
-		sum += s.rows
+		sum += int(s.rows)
 	}
 
 	return k
@@ -209,7 +390,7 @@ func (k *KeySamples) Cuts(n int) [][]byte {
 	for i := 1; i < n; i++ {
 		cut := k.KeyAt(i * k.total / n)
 		if cut == nil {
-			break
+			continue
 		}
 		if len(cuts) == 0 || bytes.Compare(cut, cuts[len(cuts)-1]) > 0 {
 			cuts = append(cuts, cut)
@@ -224,7 +405,7 @@ func (k *KeySamples) Cuts(n int) [][]byte {
 // lies.
 func (k *KeySamples) KeyAt(rows int) []byte {
 	// A sample stands for rows around its key, half of them below it.
-	i := sort.Search(len(k.samples), func(i int) bool { return 2*k.before[i]+k.samples[i].rows >= 2*rows })
+	i := sort.Search(len(k.samples), func(i int) bool { return 2*k.before[i]+int(k.samples[i].rows) >= 2*rows })
 	if i == len(k.samples) || bytes.Equal(k.samples[i].key, k.samples[0].key) {
 		return nil
 	}
@@ -246,6 +427,80 @@ func (k *KeySamples) RowsBelow(key []byte) int {
 	return k.before[i]
 }
 
+// BoundCuts returns up to n-1 ascending (sort key, timestamp) bounds that cut
+// the sampled rows into n ranges of similar size, snapping to clean sort-key
+// changes when one lies close to a target cut.
+func (k *KeySamples) BoundCuts(n int) []Bound {
+	if n < 2 || k.total == 0 {
+		return nil
+	}
+	tol := k.total / (16 * n)
+	var cuts []Bound
+	for i := 1; i < n; i++ {
+		cut := k.BoundNear(i*k.total/n, tol)
+		if cut.Empty() {
+			continue
+		}
+		if len(cuts) == 0 || cut.Compare(cuts[len(cuts)-1]) > 0 {
+			cuts = append(cuts, cut)
+		}
+	}
+
+	return cuts
+}
+
+// BoundNear returns the first sampled bound below which about rows rows lie,
+// snapping to a sort-key change within tol rows of the target position so small
+// key values are not unnecessarily split across parts, or the open bound when
+// there is none or when no row lies below it.
+func (k *KeySamples) BoundNear(rows, tol int) Bound {
+	i := sort.Search(len(k.samples), func(i int) bool { return 2*k.before[i]+int(k.samples[i].rows) >= 2*rows })
+	if i == len(k.samples) {
+		return Bound{}
+	}
+	if tol > 0 {
+		lo := sort.Search(i, func(j int) bool { return k.before[j] >= rows-tol })
+		best, bestDist := -1, tol+1
+		for j := max(1, lo); j < len(k.samples) && k.before[j] <= rows+tol; j++ {
+			if !bytes.Equal(k.samples[j].key, k.samples[j-1].key) {
+				dist := k.before[j] - rows
+				if dist < 0 {
+					dist = -dist
+				}
+				if dist < bestDist {
+					best, bestDist = j, dist
+				}
+			}
+		}
+		if best > 0 {
+			return KeyBound(k.samples[best].key)
+		}
+	}
+	if i > 0 && !bytes.Equal(k.samples[i].key, k.samples[i-1].key) {
+		return KeyBound(k.samples[i].key)
+	}
+	b := k.samples[i].bound()
+	if b.Compare(k.samples[0].bound()) <= 0 {
+		return Bound{}
+	}
+
+	return b
+}
+
+// RowsBelowBound returns about how many of the sampled rows lie below b; an
+// open bound stands above every row.
+func (k *KeySamples) RowsBelowBound(b Bound) int {
+	if b.Empty() {
+		return k.total
+	}
+	i := sort.Search(len(k.samples), func(i int) bool { return k.samples[i].bound().Compare(b) >= 0 })
+	if i == len(k.samples) {
+		return k.total
+	}
+
+	return k.before[i]
+}
+
 // splitSamples returns how many row keys SplitKeys reads to cut the rows of
 // parts into n ranges. Runs of like sizes are sampled at like quantiles, so
 // a cut can be off by half a stride for every run: 64 samples per part and
@@ -257,10 +512,27 @@ func splitSamples(n, parts int) int {
 // maxSplitSamples bounds the keys SplitKeys reads and holds.
 const maxSplitSamples = 1 << 18
 
-// keySample is the key of a row and the rows around it that it stands for.
+// keySample is the key and timestamp of a row and the rows around it that it
+// stands for.
 type keySample struct {
-	key  []byte
-	rows int
+	key     []byte
+	time    int64
+	rows    int32
+	hasTime bool
+}
+
+func (s keySample) bound() Bound {
+	return Bound{Key: s.key, Time: s.time, HasTime: s.hasTime}
+}
+
+func interpolateBlockTime(minT, maxT int64, row, rows int) int64 {
+	if rows <= 1 || maxT <= minT {
+		return minT
+	}
+	hi, lo := bits.Mul64(uint64(maxT)-uint64(minT), uint64(row))
+	q, _ := bits.Div64(hi, lo, uint64(rows-1))
+
+	return int64(uint64(minT) + q)
 }
 
 // sampledBlock is a block and where its samples begin: first numbers its
@@ -271,12 +543,14 @@ type sampledBlock struct {
 	first, offset int
 }
 
-// sampleRows returns the keys of the rows at the middle of every stride rows
-// of each part, each standing for the rows of its stride, reading the blocks
-// on all cores; it reports false when a block cannot be read.
+// sampleRows returns the keys and timestamps of the rows at the middle of
+// every stride rows of each part, each standing for the rows of its stride,
+// reading the blocks on all cores; it reports false when a block cannot be
+// read.
 func sampleRows(parts []*Part, stride int, budget MergeBudget) ([]keySample, bool, error) {
 	var work []sampledBlock
 	for _, p := range parts {
+		p.AdviseDirs(0, p.NumBlocks())
 		start := 0
 		for i := range p.firstKeys {
 			rows, _, _ := p.BlockStats(i)
@@ -309,6 +583,7 @@ func sampleRows(parts []*Part, stride int, budget MergeBudget) ([]keySample, boo
 			defer panics.Recover(func(error) { failed.Store(true) })
 			var blk Block
 			var keys BlockKeys
+			var times vec.Column
 			var ends []int
 			var workspace int64
 			var hold *mergeReservation
@@ -316,20 +591,56 @@ func sampleRows(parts []*Part, stride int, budget MergeBudget) ([]keySample, boo
 				hold = &holds[worker]
 				hold.budget = budget
 			}
+			grow := func(need int64) bool {
+				if hold == nil || need <= workspace {
+					return true
+				}
+				if !hold.take(need - workspace) {
+					return false
+				}
+				workspace = need
+
+				return true
+			}
 			for w := int(next.Add(1)) - 1; w < len(work) && !failed.Load(); w = int(next.Add(1)) - 1 {
 				sb := work[w]
-				if hold != nil && sb.p.KeyRuns(sb.block, len(sb.p.sortKey)) == 1 {
+				if sb.p.KeyRuns(sb.block, len(sb.p.sortKey)) == 1 {
 					// Even a very long constant key already lives in the footer.
-					rows, _, _ := sb.p.BlockStats(sb.block)
+					rows, minT, maxT := sb.p.BlockStats(sb.block)
+					e := sb.p.index[sb.block*indexEntrySize:]
+					cols := int64(binary.LittleEndian.Uint32(e[44:])) / dirEntrySize
+					need := int64(keys.Retained()+times.Retained()) + 160*max(cols, int64(cap(blk.cols))) + 48*int64(rows)
+					haveTimes := false
+					if grow(need) && sb.p.OpenBlock(sb.block, &blk) == nil {
+						if ref, ok := blk.Column(0, vec.KindInt); ok && blk.Decode(ref, &times) == nil {
+							haveTimes = true
+						}
+					}
+					if !haveTimes && hold == nil {
+						failed.Store(true)
+
+						return
+					}
 					samples := make([]keySample, (rows-sb.offset+stride-1)/stride)
+					key := sb.p.firstKeys[sb.block]
 					for i := range samples {
+						row := sb.offset + i*stride
+						t := interpolateBlockTime(minT, maxT, row, rows)
+						if haveTimes {
+							t = times.Int(row)
+						}
 						chunk := (sb.first + i) * stride
-						samples[i] = keySample{key: sb.p.firstKeys[sb.block], rows: min(stride, int(sb.p.Rows)-chunk)}
+						samples[i] = keySample{
+							key:     key,
+							time:    t,
+							rows:    int32(min(stride, int(sb.p.Rows)-chunk)),
+							hasTime: true,
+						}
 					}
 					out[w] = samples
 					continue
 				}
-				if !keys.loadSample(sb, &blk, hold, &workspace) {
+				if !keys.loadSample(sb, &blk, &times, hold, &workspace) {
 					failed.Store(true)
 
 					return
@@ -352,8 +663,14 @@ func sampleRows(parts []*Part, stride int, budget MergeBudget) ([]keySample, boo
 				samples := make([]keySample, len(ends))
 				from := 0
 				for k, end := range ends {
+					row := sb.offset + k*stride
 					chunk := (sb.first + k) * stride
-					samples[k] = keySample{key: arena[from:end:end], rows: min(stride, int(sb.p.Rows)-chunk)}
+					samples[k] = keySample{
+						key:     arena[from:end:end],
+						time:    times.Int(row),
+						rows:    int32(min(stride, int(sb.p.Rows)-chunk)),
+						hasTime: true,
+					}
 					from = end
 				}
 				out[w] = samples
@@ -369,11 +686,19 @@ func sampleRows(parts []*Part, stride int, budget MergeBudget) ([]keySample, boo
 }
 
 // loadSample covers the retained columns and a full decode of the next
-// key, including presence, codes, offsets and decoder scratch. A worker
-// only requests more space when its high-water mark grows.
-func (k *BlockKeys) loadSample(sb sampledBlock, b *Block, hold *mergeReservation, workspace *int64) bool {
+// key and timestamps, including presence, codes, offsets and decoder scratch.
+// A worker only requests more space when its high-water mark grows.
+func (k *BlockKeys) loadSample(sb sampledBlock, b *Block, times *vec.Column, hold *mergeReservation, workspace *int64) bool {
+	decode := func() bool {
+		if k.Load(b) != nil {
+			return false
+		}
+		ref, ok := b.Column(0, vec.KindInt)
+
+		return ok && b.Decode(ref, times) == nil
+	}
 	if hold == nil {
-		return sb.p.OpenBlock(sb.block, b) == nil && k.Load(b) == nil
+		return sb.p.OpenBlock(sb.block, b) == nil && decode()
 	}
 	grow := func(need int64) bool {
 		if need <= *workspace {
@@ -389,11 +714,11 @@ func (k *BlockKeys) loadSample(sb sampledBlock, b *Block, hold *mergeReservation
 	// The directory bounds the number of ColumnRefs OpenBlock can grow.
 	e := sb.p.index[sb.block*indexEntrySize:]
 	cols := int64(binary.LittleEndian.Uint32(e[44:])) / dirEntrySize
-	need := int64(k.Retained()) + 160*max(cols, int64(cap(b.cols)))
+	need := int64(k.Retained()+times.Retained()) + 160*max(cols, int64(cap(b.cols)))
 	if !grow(need) || sb.p.OpenBlock(sb.block, b) != nil {
 		return false
 	}
-	need += 32 * int64(b.Rows)
+	need += 48 * int64(b.Rows)
 	for _, path := range b.part.sortKey {
 		refs := b.Path(b.part.ids[path])
 		for j := range refs {
@@ -405,7 +730,7 @@ func (k *BlockKeys) loadSample(sb sampledBlock, b *Block, hold *mergeReservation
 		}
 	}
 
-	return grow(need) && k.Load(b) == nil
+	return grow(need) && decode()
 }
 
 // sampleSize measures the encoded keys before allocating their shared

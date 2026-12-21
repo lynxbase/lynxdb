@@ -68,9 +68,15 @@ func openStagedPart(path string) (mappedPart, error) {
 	if err != nil {
 		return mappedPart{}, err
 	}
+	if readAdvice {
+		adviseSequential(m.data)
+	}
 	p, err := part.Open(m.data)
 	if err != nil {
 		return mappedPart{}, err
+	}
+	if readAdvice {
+		p.SetReadAhead(func(off, n int) { adviseWillNeed(m.data, off, n) })
 	}
 	m.part = p
 	return m, nil
@@ -446,7 +452,7 @@ func (l *Loader) mergeStagedGroup(partition int64, runs []stagedRun, srcs []*par
 	for _, p := range srcs {
 		rows += p.Rows
 	}
-	n := int(min(uint64(cap(l.cores)), max(1, rows/mergedPartRows)))
+	n := mergeRangeCount(rows, cap(l.cores), len(runs), l.s.opts.BlockRows)
 	var firstErr atomic.Pointer[error]
 	beforeWrite := func() error {
 		if l.s.closed.Load() {

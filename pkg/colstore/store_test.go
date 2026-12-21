@@ -37,11 +37,11 @@ type runShape struct {
 }
 
 // runShapes checks that every part is ordered and that the parts of one run
-// cover disjoint key ranges, and returns the runs by number.
+// cover non-overlapping (sort key, timestamp) ranges, and returns the runs by
+// number.
 func runShapes(t testing.TB, snap *Snapshot) map[uint64]*runShape {
 	t.Helper()
-	type span struct{ first, last []byte }
-	spans := map[uint64][]span{}
+	byRun := map[uint64][]*Handle{}
 	shapes := map[uint64]*runShape{}
 	for _, h := range snap.Parts() {
 		if !h.Ordered() {
@@ -61,12 +61,27 @@ func runShapes(t testing.TB, snap *Snapshot) map[uint64]*runShape {
 		}
 		s.parts++
 		s.rows += h.Rows
-		for _, other := range spans[h.Run] {
-			if bytes.Compare(first, other.last) <= 0 && bytes.Compare(other.first, last) <= 0 {
-				t.Fatalf("two parts of run %d overlap in key range", h.Run)
+		byRun[h.Run] = append(byRun[h.Run], h)
+	}
+	for run, hs := range byRun {
+		slices.SortFunc(hs, func(a, b *Handle) int {
+			fa, la := a.KeyRange()
+			fb, lb := b.KeyRange()
+			if d := bytes.Compare(fa, fb); d != 0 {
+				return d
+			}
+			if d := bytes.Compare(la, lb); d != 0 {
+				return d
+			}
+			return cmp.Or(cmp.Compare(a.MinTime, b.MinTime), cmp.Compare(a.MaxTime, b.MaxTime))
+		})
+		for i := 1; i < len(hs); i++ {
+			_, prevLast := hs[i-1].KeyRange()
+			curFirst, _ := hs[i].KeyRange()
+			if d := bytes.Compare(prevLast, curFirst); d > 0 || (d == 0 && partEdgeTime(t, hs[i-1].Part, true) >= partEdgeTime(t, hs[i].Part, false)) {
+				t.Fatalf("two parts of run %d overlap in (key, time) range", run)
 			}
 		}
-		spans[h.Run] = append(spans[h.Run], span{first, last})
 	}
 
 	return shapes

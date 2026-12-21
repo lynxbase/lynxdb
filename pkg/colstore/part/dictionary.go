@@ -196,6 +196,16 @@ func (d *Dictionary) ahead() {
 	d.readAhead(int(d.off), int(d.size))
 }
 
+// advise asks for the sections of the dictionary unconditionally, so a merge
+// prefetches pages that the kernel may have evicted since an earlier read.
+func (d *Dictionary) advise() {
+	if d.readAhead == nil || d.size == 0 {
+		return
+	}
+	d.asked.Store(true)
+	d.readAhead(int(d.off), int(d.size))
+}
+
 // Ahead asks for the sections of the dictionary ahead of reads of the
 // strings of n of its codes, when those, each on a page of its own at
 // worst, may lie on more than one page in sharedAhead of the dictionary's.

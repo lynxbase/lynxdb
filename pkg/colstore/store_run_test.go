@@ -2,6 +2,7 @@ package colstore
 
 import (
 	"bytes"
+	"cmp"
 	"fmt"
 	"os"
 	"runtime"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
+	"github.com/lynxbase/lynxdb/pkg/vec"
 )
 
 // runDocs returns count documents numbered from first with a key of two
@@ -26,8 +28,8 @@ func runDocs(first, count int) []byte {
 	return buf.Bytes()
 }
 
-// checkRuns requires every run of the snapshot to hold its rows in key
-// order across parts whose key ranges do not meet, and returns the number of
+// checkRuns requires every run of the snapshot to hold its rows in (sort key,
+// timestamp) order across non-overlapping parts, and returns the number of
 // runs and of parts.
 func checkRuns(t testing.TB, snap *Snapshot, key []string) (runs, parts int) {
 	t.Helper()
@@ -37,21 +39,30 @@ func checkRuns(t testing.TB, snap *Snapshot, key []string) (runs, parts int) {
 	}
 	var b part.Block
 	var keys part.BlockKeys
+	var times vec.Column
 	for run, hs := range byRun {
 		slices.SortFunc(hs, func(x, y *Handle) int {
-			a, _ := x.KeyRange()
-			c, _ := y.KeyRange()
+			ax, bx := x.KeyRange()
+			ay, by := y.KeyRange()
+			if d := bytes.Compare(ax, ay); d != 0 {
+				return d
+			}
+			if d := bytes.Compare(bx, by); d != 0 {
+				return d
+			}
 
-			return bytes.Compare(a, c)
+			return cmp.Or(cmp.Compare(x.MinTime, y.MinTime), cmp.Compare(x.MaxTime, y.MaxTime))
 		})
 		var prev, at []byte
+		var prevTime int64
+		hasPrev := false
 		for i, h := range hs {
 			if len(h.SortKey()) != len(key) {
 				t.Fatalf("run %d: a part with the key %v", run, h.SortKey())
 			}
 			first, last := h.KeyRange()
-			if i > 0 && bytes.Compare(first, prev) <= 0 {
-				t.Fatalf("run %d: part %d starts at a key that part %d holds", run, i, i-1)
+			if i > 0 && bytes.Compare(first, prev) < 0 {
+				t.Fatalf("run %d: part %d starts below the key where part %d ended", run, i, i-1)
 			}
 			if h.Partition != hs[0].Partition {
 				t.Fatalf("run %d spans partitions %d and %d", run, hs[0].Partition, h.Partition)
@@ -63,12 +74,25 @@ func checkRuns(t testing.TB, snap *Snapshot, key []string) (runs, parts int) {
 				if err := keys.Load(&b); err != nil {
 					t.Fatal(err)
 				}
+				timeRef, ok := b.Column(0, vec.KindInt)
+				if !ok || b.Decode(timeRef, &times) != nil {
+					t.Fatal("missing block timestamps")
+				}
 				for row := 0; row < b.Rows; row++ {
 					at = keys.AppendKey(at[:0], row)
-					if bytes.Compare(at, prev) < 0 {
-						t.Fatalf("run %d: part %d block %d row %d goes back in key order", run, i, j, row)
+					ts := times.Int(row)
+					if hasPrev {
+						d := bytes.Compare(at, prev)
+						if d < 0 || (d == 0 && ts < prevTime) {
+							t.Fatalf("run %d: part %d block %d row %d goes back in (key, time) order", run, i, j, row)
+						}
+						if j == 0 && row == 0 && d == 0 && ts <= prevTime {
+							t.Fatalf("run %d: part %d overlaps part %d at (key, time)", run, i, i-1)
+						}
 					}
 					prev = append(prev[:0], at...)
+					prevTime = ts
+					hasPrev = true
 				}
 			}
 			if !bytes.Equal(prev, last) {

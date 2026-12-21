@@ -19,6 +19,14 @@ func adviseRandom(data []byte) {
 	}
 }
 
+// adviseSequential tells the kernel that a staged mapped part is read
+// sequentially during a load merge.
+func adviseSequential(data []byte) {
+	if len(data) > 0 {
+		_ = unix.Madvise(data, unix.MADV_SEQUENTIAL)
+	}
+}
+
 // adviseStep is the most one request for read-ahead asks for: the kernel
 // cuts a larger request down to its read-ahead window or the device's
 // largest transfer, whichever is more, and 128 KiB is under both defaults.

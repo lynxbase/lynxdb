@@ -1,11 +1,9 @@
 package part
 
 import (
-	"bytes"
 	"encoding/binary"
 	"math"
 	"slices"
-	"sort"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
 	"github.com/lynxbase/lynxdb/pkg/vec"
@@ -48,11 +46,16 @@ func (e MergeEstimate) Fit(blockRows int, limit int64) (int, int64) {
 }
 
 // EstimateMergeRange estimates the bytes to reserve before merging [lo, hi).
+func EstimateMergeRange(srcs []*Part, lo, hi []byte, dictionary bool) (MergeEstimate, error) {
+	return EstimateMergeBounds(srcs, KeyBound(lo), KeyBound(hi), dictionary)
+}
+
+// EstimateMergeBounds estimates the bytes to reserve before merging [lo, hi).
 // Each intersecting part has a cursor. Its buffers follow the physical
 // column positions within each kind group, not the paths (mergeCursor.assign).
 // Only one output block and one decoder scratch area are needed per range.
 // Part dictionaries reserve their own bytes when the writer plans them.
-func EstimateMergeRange(srcs []*Part, lo, hi []byte, dictionary bool) (MergeEstimate, error) {
+func EstimateMergeBounds(srcs []*Part, lo, hi Bound, dictionary bool) (MergeEstimate, error) {
 	var b Block
 	var slots [kindGroups][]mergeSlot
 	var estimate MergeEstimate
@@ -62,11 +65,11 @@ func EstimateMergeRange(srcs []*Part, lo, hi []byte, dictionary bool) (MergeEsti
 		if !p.Ordered() {
 			return MergeEstimate{}, ErrSortKey
 		}
-		first, last := p.KeyRange()
-		if hi != nil && bytes.Compare(first, hi) >= 0 || lo != nil && bytes.Compare(last, lo) < 0 {
+		start, end := p.BlocksInBounds(lo, hi)
+		if start == end {
 			continue
 		}
-		start := firstMergeBlock(p, lo)
+		p.AdviseDirs(start, end)
 		if len(p.dicts) > 0 && widths == nil {
 			widths = make(map[*Dictionary]int64)
 		}
@@ -75,7 +78,7 @@ func EstimateMergeRange(srcs []*Part, lo, hi []byte, dictionary bool) (MergeEsti
 			slots[group] = slots[group][:0]
 		}
 		var events, largest, second int64
-		for i := start; i < p.NumBlocks() && (hi == nil || bytes.Compare(p.firstKeys[i], hi) < 0); i++ {
+		for i := start; i < end; i++ {
 			if err := p.OpenBlock(i, &b); err != nil {
 				return MergeEstimate{}, err
 			}
@@ -147,18 +150,6 @@ func EstimateMergeRange(srcs []*Part, lo, hi []byte, dictionary bool) (MergeEsti
 
 	estimate.fixed += scratch
 	return estimate, nil
-}
-
-// The block before the first one starting at or after lo can end with
-// rows of the range. Planning and execution must include the same block.
-func firstMergeBlock(p *Part, lo []byte) int {
-	if lo == nil {
-		return 0
-	}
-
-	return max(0, sort.Search(len(p.firstKeys), func(i int) bool {
-		return bytes.Compare(p.firstKeys[i], lo) >= 0
-	})-1)
 }
 
 type mergeSlot struct {

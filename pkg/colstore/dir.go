@@ -590,6 +590,11 @@ func (pf *PartFile) Write(p []byte) (int, error) {
 			return 0, err
 		}
 	}
+
+	return pf.writeRaw(p)
+}
+
+func (pf *PartFile) writeRaw(p []byte) (int, error) {
 	n, err := pf.f.Write(p)
 	pf.size += int64(n)
 	if !pf.noWriteback && pf.size-pf.begun >= writebackStep {
@@ -598,6 +603,214 @@ func (pf *PartFile) Write(p []byte) (int, error) {
 	}
 
 	return n, err
+}
+
+const (
+	asyncWriteBufSize = 1 << 20
+	asyncWriteFlush   = 1 << 20
+	asyncWriteReserve = 2 * asyncWriteBufSize
+)
+
+var asyncWritePool = sync.Pool{
+	New: func() any {
+		return &[2][]byte{
+			make([]byte, 0, asyncWriteBufSize),
+			make([]byte, 0, asyncWriteBufSize),
+		}
+	},
+}
+
+// asyncPartWriter overlaps one bounded file write with encoding the next block
+// while running pf.before synchronously on the caller's goroutine. Small parts
+// below asyncWriteFlush write directly without allocating staging buffers or
+// starting a background goroutine.
+type asyncPartWriter struct {
+	pf      *PartFile
+	headBuf [64]byte
+	headLen int
+	inline  bool
+
+	holder *[2][]byte
+	cur    []byte
+	spare  []byte
+
+	started bool
+	closed  bool
+	jobs    chan []byte
+	ready   chan []byte
+	done    chan struct{}
+
+	mu  sync.Mutex
+	err error
+}
+
+func newAsyncPartWriter(pf *PartFile) *asyncPartWriter {
+	return &asyncPartWriter{
+		pf:     pf,
+		inline: true,
+	}
+}
+
+func (aw *asyncPartWriter) loadErr() error {
+	aw.mu.Lock()
+	err := aw.err
+	aw.mu.Unlock()
+
+	return err
+}
+
+func (aw *asyncPartWriter) setErr(err error) {
+	aw.mu.Lock()
+	if aw.err == nil {
+		aw.err = err
+	}
+	aw.mu.Unlock()
+}
+
+func (aw *asyncPartWriter) promote() {
+	holder := asyncWritePool.Get().(*[2][]byte)
+	holder[0] = append(holder[0][:0], aw.headBuf[:aw.headLen]...)
+	holder[1] = holder[1][:0]
+	aw.holder = holder
+	aw.cur = holder[0]
+	aw.spare = holder[1]
+	aw.headLen = 0
+	aw.inline = false
+}
+
+func (aw *asyncPartWriter) Write(p []byte) (int, error) {
+	if aw.pf.before != nil {
+		if err := aw.pf.before(); err != nil {
+			aw.setErr(err)
+
+			return 0, err
+		}
+	}
+	if err := aw.loadErr(); err != nil {
+		return 0, err
+	}
+	if aw.inline {
+		if aw.pf.size == 0 && aw.headLen+len(p) <= len(aw.headBuf) {
+			copy(aw.headBuf[aw.headLen:], p)
+			aw.headLen += len(p)
+
+			return len(p), nil
+		}
+		if aw.pf.size+int64(aw.headLen+len(p)) < asyncWriteFlush {
+			if aw.headLen > 0 {
+				if _, err := aw.pf.writeRaw(aw.headBuf[:aw.headLen]); err != nil {
+					aw.setErr(err)
+
+					return 0, err
+				}
+				aw.headLen = 0
+			}
+			n, err := aw.pf.writeRaw(p)
+			if err != nil {
+				aw.setErr(err)
+			}
+
+			return n, err
+		}
+		aw.promote()
+	}
+	written := 0
+	for len(p) > 0 {
+		room := asyncWriteBufSize - len(aw.cur)
+		k := min(len(p), room)
+		aw.cur = append(aw.cur, p[:k]...)
+		p = p[k:]
+		written += k
+		if len(aw.cur) >= asyncWriteFlush {
+			if err := aw.flushCur(); err != nil {
+				return written, err
+			}
+		}
+	}
+
+	return written, nil
+}
+
+func (aw *asyncPartWriter) flushCur() error {
+	if len(aw.cur) == 0 {
+		return aw.loadErr()
+	}
+	if !aw.started {
+		aw.jobs = make(chan []byte, 1)
+		aw.ready = make(chan []byte, 1)
+		aw.done = make(chan struct{})
+		aw.ready <- aw.spare[:0]
+		aw.spare = nil
+		aw.started = true
+		go func() {
+			defer close(aw.done)
+			for buf := range aw.jobs {
+				if aw.loadErr() == nil {
+					if _, err := aw.pf.writeRaw(buf); err != nil {
+						aw.setErr(err)
+					}
+				}
+				aw.ready <- buf[:0]
+			}
+		}()
+	}
+	next := <-aw.ready
+	if err := aw.loadErr(); err != nil {
+		aw.cur = next
+
+		return err
+	}
+	toWrite := aw.cur
+	aw.cur = next
+	aw.jobs <- toWrite
+
+	return nil
+}
+
+func (aw *asyncPartWriter) Close() error {
+	if aw.closed {
+		return aw.loadErr()
+	}
+	if aw.loadErr() == nil {
+		if aw.inline && aw.headLen > 0 {
+			if _, err := aw.pf.writeRaw(aw.headBuf[:aw.headLen]); err != nil {
+				aw.setErr(err)
+			}
+			aw.headLen = 0
+		} else if len(aw.cur) > 0 {
+			if !aw.started {
+				if _, err := aw.pf.writeRaw(aw.cur); err != nil {
+					aw.setErr(err)
+				}
+			} else {
+				_ = aw.flushCur()
+			}
+		}
+	}
+	aw.finish()
+
+	return aw.loadErr()
+}
+
+func (aw *asyncPartWriter) Abort() {
+	if aw.closed {
+		return
+	}
+	aw.finish()
+}
+
+func (aw *asyncPartWriter) finish() {
+	if aw.started {
+		close(aw.jobs)
+		<-aw.done
+	}
+	if aw.holder != nil {
+		aw.holder[0] = aw.holder[0][:0]
+		aw.holder[1] = aw.holder[1][:0]
+		asyncWritePool.Put(aw.holder)
+		aw.holder, aw.cur, aw.spare = nil, nil, nil
+	}
+	aw.closed = true
 }
 
 // writeRecentFields adds a bounded copy of recent fields before the part is
