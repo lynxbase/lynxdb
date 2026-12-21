@@ -29,8 +29,8 @@ compare the files with `benchstat before.txt after.txt`.
 
 ```bash
 go test ./pkg/colstore/exec -run '^$' -bench '^BenchmarkOrWordSearchPostings$' -benchmem -benchtime=100ms -count=10
-go test ./pkg/colstore/part -run '^$' -bench '^BenchmarkMergeRangeSparse$' -benchmem -benchtime=1x -count=10
-go test ./pkg/colstore -run '^$' -bench '^BenchmarkCompactSparse$' -benchmem -benchtime=1x -count=10
+go test ./pkg/colstore/part -run '^$' -bench '^(BenchmarkMergeRangeSparse|BenchmarkWriteOTelWide)$' -benchmem -benchtime=1x -count=10
+go test ./pkg/colstore -run '^$' -bench '^(BenchmarkCompactSparse|BenchmarkCompactKeyShapes)$' -benchmem -benchtime=1x -count=10
 ```
 
 The search benchmark counts matches and projects timestamps with one worker.
