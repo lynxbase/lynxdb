@@ -24,6 +24,7 @@
 #   sort_key: []                     # Fields that order the rows of parts written from then on (empty = time order)
 #   part_dictionary: false           # Keep one dictionary per part for string columns that repeat across blocks, in new indexes
 #   word_index: true                 # Keep lists of the frequent words of large text columns, in new indexes
+#   ngram_filter: true               # Keep per-block 4-gram filters for substring searches, in new indexes
 
 # Query execution configuration.
 # query:

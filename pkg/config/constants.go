@@ -116,6 +116,9 @@ const (
 	// LYNXDB_STORAGE_WORD_INDEX gives the large text columns of new indexes lists of their frequent words.
 	// YAML key: storage.word_index. Default: true.
 	LYNXDB_STORAGE_WORD_INDEX = "LYNXDB_STORAGE_WORD_INDEX"
+	// LYNXDB_STORAGE_NGRAM_FILTER gives the blocks of new indexes bounded 4-gram filters for substring searches.
+	// YAML key: storage.ngram_filter. Default: true.
+	LYNXDB_STORAGE_NGRAM_FILTER = "LYNXDB_STORAGE_NGRAM_FILTER"
 	// LYNXDB_SYSLOG_BATCH_SIZE is the flush after this many events.
 	// YAML key: syslog.batch_size. Default: 1000.
 	LYNXDB_SYSLOG_BATCH_SIZE = "LYNXDB_SYSLOG_BATCH_SIZE"

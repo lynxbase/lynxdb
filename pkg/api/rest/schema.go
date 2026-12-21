@@ -18,6 +18,7 @@ func indexEntry(ix columnar.IndexStats) map[string]interface{} {
 		"retention_size":  config.ByteSize(ix.Settings.SizeLimit()).String(),
 		"bytes":           ix.Bytes,
 		"filter_bytes":    ix.FilterBytes,
+		"ngram_bytes":     ix.NgramBytes,
 		"parts":           ix.Parts,
 		"merges_running":  ix.Merges,
 		"runs_to_merge":   ix.RunsToMerge,
@@ -26,6 +27,7 @@ func indexEntry(ix columnar.IndexStats) map[string]interface{} {
 		"partition":       config.Duration(ix.Settings.Partition).String(),
 		"part_dictionary": ix.Settings.PartDictionary,
 		"word_index":      ix.Settings.WordIndex,
+		"ngram_filter":    ix.Settings.NgramFilter,
 	}
 	if ix.Settings.Retention != nil {
 		entry["retention_override"] = config.Duration(*ix.Settings.Retention).String()

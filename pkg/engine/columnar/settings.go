@@ -33,6 +33,7 @@ type Settings struct {
 	Partition      time.Duration
 	PartDictionary *bool
 	WordIndex      *bool
+	NgramFilter    *bool
 }
 
 // clone keeps caller changes out of both the running policy and the
@@ -44,6 +45,7 @@ func (s Settings) clone() Settings {
 	s.RetentionSize = copySetting(s.RetentionSize)
 	s.PartDictionary = copySetting(s.PartDictionary)
 	s.WordIndex = copySetting(s.WordIndex)
+	s.NgramFilter = copySetting(s.NgramFilter)
 	return s
 }
 
@@ -149,6 +151,9 @@ func (s Settings) fill(defaults Settings) Settings {
 	if s.WordIndex == nil {
 		s.WordIndex = defaults.WordIndex
 	}
+	if s.NgramFilter == nil {
+		s.NgramFilter = defaults.NgramFilter
+	}
 
 	return s
 }
@@ -172,6 +177,8 @@ func (want Settings) conflict(has Settings) string {
 		return fmt.Sprintf("part_dictionary %t, not %t", has.partDictionary(), *want.PartDictionary)
 	case want.WordIndex != nil && *want.WordIndex != has.wordIndex():
 		return fmt.Sprintf("word_index %t, not %t", has.wordIndex(), *want.WordIndex)
+	case want.NgramFilter != nil && *want.NgramFilter != has.ngramFilter():
+		return fmt.Sprintf("ngram_filter %t, not %t", has.ngramFilter(), *want.NgramFilter)
 	}
 
 	return ""
@@ -200,11 +207,16 @@ func (s Settings) partDictionary() bool { return s.PartDictionary != nil && *s.P
 // that leave it unset do.
 func (s Settings) wordIndex() bool { return s.WordIndex == nil || *s.WordIndex }
 
+// ngramFilter reports whether the settings keep per-block n-gram filters, as
+// settings that leave it unset do.
+func (s Settings) ngramFilter() bool { return s.NgramFilter == nil || *s.NgramFilter }
+
 // storeSettings returns the settings that store options give an index.
 func storeSettings(o colstore.StoreOptions) Settings {
 	wordIndex := !o.Part.NoWordIndex
+	ngramFilter := !o.Part.NoNgramFilter
 	s := Settings{SortKey: slices.Clone(o.SortKey), Partition: max(o.Partition, 0), PartDictionary: &o.Part.Dictionary,
-		WordIndex: &wordIndex}
+		WordIndex: &wordIndex, NgramFilter: &ngramFilter}
 	if o.TimeField != "" {
 		s.TimeFields = append(s.TimeFields, o.TimeField)
 	}
@@ -222,15 +234,15 @@ func storeSettings(o colstore.StoreOptions) Settings {
 // options returns base with the design of an index set to s.
 func (s Settings) options(base colstore.StoreOptions) colstore.StoreOptions {
 	base.SortKey, base.TimeField, base.TimeFields, base.Partition = s.SortKey, "", s.TimeFields, s.Partition
-	base.Part.Dictionary, base.Part.NoWordIndex = s.partDictionary(), !s.wordIndex()
+	base.Part.Dictionary, base.Part.NoWordIndex, base.Part.NoNgramFilter = s.partDictionary(), !s.wordIndex(), !s.ngramFilter()
 
 	return base
 }
 
 // settingsFile is the form of the settings file. A file without
 // part_dictionary is that of an index without part dictionaries, and one
-// without word_index that of an index with lists of words, as those made
-// before the setting have.
+// without word_index or ngram_filter that of an index with lists of words
+// and n-gram filters, as those made before the settings have.
 type settingsFile struct {
 	Retention      *string  `json:"retention,omitempty"`
 	RetentionSize  *int64   `json:"retention_size,omitempty"`
@@ -239,6 +251,7 @@ type settingsFile struct {
 	Partition      string   `json:"partition"`
 	PartDictionary bool     `json:"part_dictionary"`
 	WordIndex      *bool    `json:"word_index,omitempty"`
+	NgramFilter    *bool    `json:"ngram_filter,omitempty"`
 }
 
 // readSettings reads the settings of the index in dir.
@@ -259,11 +272,12 @@ func readSettings(dir string) (Settings, error) {
 		return Settings{}, fmt.Errorf("%s: partition: %w", settingsName, err)
 	}
 	wordIndex := f.WordIndex == nil || *f.WordIndex
+	ngramFilter := f.NgramFilter == nil || *f.NgramFilter
 	if f.RetentionSize != nil && *f.RetentionSize < 0 {
 		return Settings{}, fmt.Errorf("%s: negative retention_size", settingsName)
 	}
 	s := Settings{RetentionSize: f.RetentionSize, SortKey: f.SortKey, TimeFields: f.TimeFields, Partition: partition, PartDictionary: &f.PartDictionary,
-		WordIndex: &wordIndex}
+		WordIndex: &wordIndex, NgramFilter: &ngramFilter}
 	if f.Retention != nil {
 		d, err := time.ParseDuration(*f.Retention)
 		if err != nil || d < 0 {
@@ -307,10 +321,11 @@ func makeIndexDir(root *os.Root, index string, s Settings, load func(string) (bo
 // After publication readers must see the new policy even if directory sync fails.
 func writeSettings(root *os.Root, dir string, s Settings) (bool, error) {
 	wordIndex := s.wordIndex()
+	ngramFilter := s.ngramFilter()
 	file := settingsFile{
 		RetentionSize: s.RetentionSize,
 		SortKey:       s.SortKey, TimeFields: s.TimeFields, Partition: s.Partition.String(),
-		PartDictionary: s.partDictionary(), WordIndex: &wordIndex,
+		PartDictionary: s.partDictionary(), WordIndex: &wordIndex, NgramFilter: &ngramFilter,
 	}
 	if s.Retention != nil {
 		span := s.Retention.String()

@@ -92,6 +92,11 @@ func EntriesWithCLI(configPath string, cli []CLIOverride) []Entry {
 		fileWordIndex = strconv.FormatBool(*fileCfg.Storage.WordIndex)
 	}
 	add("storage.word_index", strconv.FormatBool(cfg.Storage.WordIndexOn()), strconv.FormatBool(dflt.Storage.WordIndexOn()), fileWordIndex, LYNXDB_STORAGE_WORD_INDEX)
+	fileNgramFilter := ""
+	if fileCfg.Storage.NgramFilter != nil {
+		fileNgramFilter = strconv.FormatBool(*fileCfg.Storage.NgramFilter)
+	}
+	add("storage.ngram_filter", strconv.FormatBool(cfg.Storage.NgramFilterOn()), strconv.FormatBool(dflt.Storage.NgramFilterOn()), fileNgramFilter, LYNXDB_STORAGE_NGRAM_FILTER)
 
 	// Helper for duration fields.
 	durationEntry := func(key string, val, dfltVal, fileVal time.Duration, envVar string) {

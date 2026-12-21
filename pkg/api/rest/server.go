@@ -156,6 +156,7 @@ func PrepareServer(cfg Config) (*Server, error) {
 			SortKey:        cfg.Storage.SortKey,
 			PartDictionary: cfg.Storage.PartDictionary,
 			NoWordIndex:    !cfg.Storage.WordIndexOn(),
+			NoNgramFilter:  !cfg.Storage.NgramFilterOn(),
 			MaxConcurrent:  cfg.Query.MaxConcurrent,
 			JobTTL:         cfg.Query.JobTTL,
 			Logger:         cfg.Logger,
