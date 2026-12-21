@@ -1,0 +1,58 @@
+name: CLA Assistant
+
+on:
+  # Neither trigger checks out or executes untrusted fork code; this workflow
+  # only reads commit metadata via the GitHub API and runs the pinned CLA action.
+  issue_comment: # zizmor: ignore[dangerous-triggers]
+    types: [created]
+  pull_request_target: # zizmor: ignore[dangerous-triggers]
+    types: [opened, closed, synchronize]
+
+permissions: {}
+
+jobs:
+  cla:
+    name: CLA Assistant
+    if: >
+      (github.event_name == 'issue_comment' && github.event.issue.pull_request != null) ||
+      github.event_name == 'pull_request_target'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: write
+      contents: write
+      pull-requests: write
+      statuses: write
+    steps:
+      - name: Resolve allowlist
+        id: allowlist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
+        run: |
+          base="OrlovEvgeny,Evgenii Orlov,dependabot[bot],github-actions[bot],renovate[bot]"
+          # Exempt only GitHub-verified logins whose commit author email belongs
+          # to the maintainer's email or domains; unlinked emails are never trusted.
+          verified=$(gh api --paginate "repos/${GH_REPO}/pulls/${PR_NUMBER}/commits" \
+            --jq '.[] | select(.author.login != null) | select(((.commit.author.email // "") | ascii_downcase) | (. == "evgenii@eorlov.org" or endswith("@eorlov.org") or endswith("@lynxdb.org"))) | .author.login' \
+            | sort -u | paste -sd ',' -)
+          if [ -n "$verified" ]; then
+            echo "users=${base},${verified}" >>"$GITHUB_OUTPUT"
+          else
+            echo "users=${base}" >>"$GITHUB_OUTPUT"
+          fi
+
+      - name: CLA Assistant
+        # Pinned to v2.6.1 (last official release); fork under lynxbase if runtime updates are needed.
+        uses: contributor-assistant/github-action@ca4a40a7d1004f18d9960b404b97e5f30a505a08 # zizmor: ignore[archived-uses]
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        with:
+          path-to-signatures: signatures/cla.json
+          path-to-document: https://github.com/lynxbase/lynxdb/blob/main/CLA.md
+          branch: main
+          allowlist: ${{ steps.allowlist.outputs.users }}
+          signed-commit-message: "chore: record cla signature from $contributorName (#$pullRequestNo)"
+          create-file-commit-message: "chore: create cla signatures file"
+          lock-pullrequest-aftermerge: true
