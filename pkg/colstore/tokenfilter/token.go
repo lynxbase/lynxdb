@@ -24,10 +24,11 @@ import (
 type tokenTest struct {
 	// One of glob, re and fuzzy is set, and auto answers for re where it
 	// can.
-	glob  *glob
-	re    *regexp.Regexp
-	auto  *automaton
-	fuzzy *fuzzy
+	glob   *glob
+	re     *regexp.Regexp
+	auto   *automaton
+	reInfo *regexpInfo
+	fuzzy  *fuzzy
 	// anchor finds the bytes that every passing token holds; its needle is
 	// empty when the test names none.
 	anchor Pattern
@@ -327,6 +328,9 @@ func TokenRegexp(expr string) (Pattern, error) {
 	default:
 		// What the expression spells in one case only, as it is.
 		t.anchor = Substring(needle)
+	}
+	if !t.never {
+		t.reInfo = analyzeRegexp(tree)
 	}
 
 	return Pattern{token: t}, nil

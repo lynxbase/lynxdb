@@ -31,7 +31,13 @@ const (
 	// token filter.
 	MinPrefixLen = 4
 
+	// MinNgramLen is the shortest canonical folded token substring in bytes
+	// indexed in an n-gram filter.
+	MinNgramLen = 4
+
 	prefix4Seed = 0x517cc1b727220a95
+	ngram4Seed  = 0x94d049bb133111eb
+	charSeed    = 0xd6e8feb86659fd93
 	numberSeed  = 0x2545f4914f6cdd1d
 	numberMul   = 0xbf58476d1ce4e5b9
 
@@ -534,6 +540,20 @@ type Set struct {
 
 // Reset empties the set and keeps its memory.
 func (s *Set) Reset() {
+	if len(s.keys) == 0 {
+		return
+	}
+	if 8*len(s.keys) < len(s.slots) {
+		mask := uint64(len(s.slots) - 1)
+		for _, h := range s.keys {
+			for i := h & mask; s.slots[i] != 0; i = (i + 1) & mask {
+				s.slots[i] = 0
+			}
+		}
+		s.keys = s.keys[:0]
+
+		return
+	}
 	clear(s.slots)
 	s.keys = s.keys[:0]
 }

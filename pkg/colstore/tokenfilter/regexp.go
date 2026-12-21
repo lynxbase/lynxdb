@@ -24,7 +24,7 @@ func Regexp(expr string) (Pattern, error) {
 	if fold {
 		p = p.IgnoreCase()
 	}
-	p.re, p.auto = re, newAutomaton(tree)
+	p.re, p.auto, p.reInfo = re, newAutomaton(tree), analyzeRegexp(tree)
 
 	return p, nil
 }

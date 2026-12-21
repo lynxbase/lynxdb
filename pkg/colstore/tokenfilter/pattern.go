@@ -25,8 +25,9 @@ type Pattern struct {
 	// re, when set, decides a match; the needle is then a string that
 	// every match holds, or empty when the expression requires none. auto
 	// answers for re faster where it can.
-	re   *regexp.Regexp
-	auto *automaton
+	re     *regexp.Regexp
+	auto   *automaton
+	reInfo *regexpInfo
 
 	needle []byte
 	// startInToken and endInToken say whether the needle's first and last

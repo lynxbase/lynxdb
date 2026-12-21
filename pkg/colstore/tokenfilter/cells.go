@@ -36,6 +36,7 @@ const (
 const (
 	SharedFalse = 1.0 / 200
 	ColumnFalse = 1.0 / 800
+	NgramFalse  = 1.0 / 128
 )
 
 // cellShape returns the low bits and buckets of a cell of size bits that
