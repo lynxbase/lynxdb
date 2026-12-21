@@ -15,6 +15,7 @@ import (
 	"github.com/lynxbase/lynxdb/internal/panicerr"
 	"github.com/lynxbase/lynxdb/internal/querysort"
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
+	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
 	"github.com/lynxbase/lynxdb/pkg/mem"
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
@@ -89,9 +90,15 @@ type ColumnTokens struct {
 	Path     string
 	Hashes   []uint64
 	Prefixes []uint64
+	Ngrams   []uint64
+	Chars    []uint64
 	// Any makes the filter check whether at least one hash of Hashes may be
 	// present instead of requiring every hash.
 	Any bool
+	// AnyKind marks a probe derived from lower(any) on Path: parts that shred
+	// sub-fields under Path, carry _rest, or store a variant column at Path in
+	// the block are not ruled out by the string filter alone.
+	AnyKind bool
 	// Numbered is set for a free-text whole word of digits, which matches
 	// either Hashes in a string column or Number in a numeric column.
 	Numbered bool
@@ -105,7 +112,16 @@ type ColumnTokens struct {
 }
 
 func (c *ColumnTokens) hasProbe() bool {
-	return len(c.Hashes) > 0 || len(c.Prefixes) > 0 || c.Numbered
+	return len(c.Hashes) > 0 || len(c.Prefixes) > 0 || len(c.Ngrams) > 0 || c.Numbered
+}
+
+func (c *ColumnTokens) filterProbe() part.FilterProbe {
+	return part.FilterProbe{
+		Hashes:   c.Hashes,
+		Prefixes: c.Prefixes,
+		Ngrams:   c.Ngrams,
+		Chars:    c.Chars,
+	}
 }
 
 // TokenTest is a test of a block's token filters that every block with a
@@ -150,7 +166,7 @@ const unheld = anyColumn - 2
 // hold matching rows.
 func decideCounted(ids []uint32, p *part.Part, sets []ColumnTokens) bool {
 	for k := range sets {
-		if ids[k] == anyColumn {
+		if ids[k] >= unheld {
 			continue
 		}
 		counts, ok := p.Counts(ids[k])
@@ -191,16 +207,33 @@ func decideCounted(ids []uint32, p *part.Part, sets []ColumnTokens) bool {
 // anyColumn stands for the path id of a token set without a path.
 const anyColumn = ^uint32(0)
 
+// resolveSetPath returns the path id of set in p, unprobed when AnyKind must
+// leave p unpruned due to shredded sub-objects or _rest, or ok=false when p
+// lacks the required path.
+func resolveSetPath(p *part.Part, set *ColumnTokens) (uint32, bool) {
+	if set.Path == "" {
+		return anyColumn, true
+	}
+	if set.AnyKind {
+		if p.HasObject(set.Path) {
+			return unprobed, true
+		}
+		if _, hasRest := p.PathID(shred.RestPath); hasRest {
+			return unprobed, true
+		}
+	}
+	id, ok := p.PathID(set.Path)
+
+	return id, ok
+}
+
 // resolveTokens appends the path id that each set has in p and reports
 // whether p holds every path, without which none of its blocks holds a set.
 func resolveTokens(dst []uint32, p *part.Part, sets []ColumnTokens) ([]uint32, bool) {
 	for i := range sets {
-		id := anyColumn
-		if sets[i].Path != "" {
-			var ok bool
-			if id, ok = p.PathID(sets[i].Path); !ok {
-				return dst, false
-			}
+		id, ok := resolveSetPath(p, &sets[i])
+		if !ok {
+			return dst, false
 		}
 		dst = append(dst, id)
 	}
@@ -212,6 +245,9 @@ func resolveTokens(dst []uint32, p *part.Part, sets []ColumnTokens) ([]uint32, b
 // with the path id, or of any one column, may satisfy set (including numeric
 // columns when set.Numbered is set).
 func mayContainSet(p *part.Part, i int, id uint32, set *ColumnTokens) (bool, error) {
+	if id == unprobed {
+		return true, nil
+	}
 	if set.Numbered {
 		if may, err := p.MayContainNumber(i, set.Number); may || err != nil {
 			return may, err
@@ -229,11 +265,19 @@ func mayContainSet(p *part.Part, i int, id uint32, set *ColumnTokens) (bool, err
 
 		return p.MayContainAnyTokenIn(i, id, vec.KindString, set.Hashes)
 	}
+	fp := set.filterProbe()
 	if id == anyColumn {
-		return p.MayContainWithPrefixes(i, set.Hashes, set.Prefixes)
+		return p.MayContainProbe(i, fp)
+	}
+	may, err := p.MayContainProbeIn(i, id, vec.KindString, fp)
+	if may || err != nil || !set.AnyKind {
+		return may, err
+	}
+	if _, counted := p.Counts(id); counted {
+		return false, nil
 	}
 
-	return p.MayContainIn(i, id, vec.KindString, set.Hashes, set.Prefixes)
+	return p.HasColumnKind(i, id, vec.KindVariant)
 }
 
 // resolveTests appends the path id of every leaf of the tests, in the order
@@ -251,12 +295,9 @@ func resolveTests(dst []uint32, p *part.Part, tests []TokenTest) ([]uint32, bool
 
 func resolveTest(dst []uint32, p *part.Part, t *TokenTest) ([]uint32, bool) {
 	if len(t.Args) == 0 {
-		id := anyColumn
-		if t.Set.Path != "" {
-			var ok bool
-			if id, ok = p.PathID(t.Set.Path); !ok {
-				return append(dst, unheld), false
-			}
+		id, ok := resolveSetPath(p, &t.Set)
+		if !ok {
+			return append(dst, unheld), false
 		}
 		// The counts in the footer rule a part out for want of the value,
 		// and spare the probes of a value that most blocks hold.
@@ -343,12 +384,9 @@ func BlockMayContain(p *part.Part, i int, sets []ColumnTokens) (bool, error) {
 		if !sets[s].hasProbe() {
 			continue
 		}
-		id := anyColumn
-		if sets[s].Path != "" {
-			var ok bool
-			if id, ok = p.PathID(sets[s].Path); !ok {
-				return false, nil
-			}
+		id, ok := resolveSetPath(p, &sets[s])
+		if !ok {
+			return false, nil
 		}
 		if may, err := mayContainSet(p, i, id, &sets[s]); !may || err != nil {
 			return false, err

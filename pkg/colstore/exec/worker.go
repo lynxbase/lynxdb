@@ -861,6 +861,9 @@ func (w *worker) decideCheap(p *pred) verdict {
 
 		return some
 	case predStrEq, predStr:
+		if p.lowerFallback != nil && (w.shared != nil || (p.lowerAnyKind && w.ref(p.path, vec.KindVariant) != nil)) {
+			return w.decideCheap(p.lowerFallback)
+		}
 		ref := w.ref(p.path, vec.KindString)
 		switch {
 		case ref == nil:
@@ -870,6 +873,8 @@ func (w *worker) decideCheap(p *pred) verdict {
 				return none
 			}
 
+			return some
+		case p.lowerFallback != nil && !p.lowerASCIISafe && hasHighBit(ref.ConstBytes()):
 			return some
 		case !p.test(ref.ConstBytes()):
 			return none

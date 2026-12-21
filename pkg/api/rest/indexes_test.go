@@ -272,6 +272,75 @@ func TestWordIndexIsSetWithAnIndexShownAndKept(t *testing.T) {
 	}
 }
 
+func TestNgramFilterSettingAndNgramBytesAreReported(t *testing.T) {
+	t.Parallel()
+	cfg := storageConfig(nil, time.Hour)
+	cfg.DataDir = t.TempDir()
+	srv, stop := startTestServerWithConfig(t, cfg)
+	base := "http://" + srv.Addr() + "/api/v1/indexes/"
+	shown := func(reply map[string]interface{}) interface{} {
+		entry, _ := reply["data"].(map[string]interface{})
+
+		return entry["ngram_filter"]
+	}
+
+	if code, reply := call(t, http.MethodPut, base+"plain", `{"ngram_filter":false}`); code != http.StatusCreated || shown(reply) != false {
+		t.Fatalf("create without n-gram filters: %d %v", code, reply)
+	}
+	if code, reply := call(t, http.MethodPut, base+"withng", `{}`); code != http.StatusCreated || shown(reply) != true {
+		t.Fatalf("create with default n-gram filters: %d %v", code, reply)
+	}
+	if code, reply := call(t, http.MethodPut, base+"plain", `{"ngram_filter":true}`); code != http.StatusConflict {
+		t.Fatalf("conflict on ngram_filter: %d %v", code, reply)
+	}
+	if code, reply := call(t, http.MethodPut, base+"bad", `{"ngram_filter":"no"}`); code != http.StatusBadRequest {
+		t.Fatalf("non-boolean ngram_filter: %d %v", code, reply)
+	}
+
+	ingestNDJSON(t, srv.Addr(), "plain", `{"ts":1700000000,"msg":"database deadlock detected"}`)
+	ingestNDJSON(t, srv.Addr(), "withng", `{"ts":1700000000,"msg":"database deadlock detected"}`)
+	if err := srv.DB().Sync(); err != nil {
+		t.Fatal(err)
+	}
+
+	_, plainGet := call(t, http.MethodGet, base+"plain", "")
+	plainData := plainGet["data"].(map[string]interface{})
+	if plainData["ngram_bytes"] != float64(0) {
+		t.Fatalf("plain ngram_bytes = %v, want 0", plainData["ngram_bytes"])
+	}
+
+	_, withGet := call(t, http.MethodGet, base+"withng", "")
+	withData := withGet["data"].(map[string]interface{})
+	ngBytes, _ := withData["ngram_bytes"].(float64)
+	fBytes, _ := withData["filter_bytes"].(float64)
+	if ngBytes <= 0 || ngBytes >= fBytes {
+		t.Fatalf("withng ngram_bytes = %v, filter_bytes = %v; want 0 < ngram_bytes < filter_bytes", ngBytes, fBytes)
+	}
+	stop()
+
+	// Changing server default to false preserves existing index settings and
+	// creates new indexes with ngram_filter: false.
+	off := false
+	cfg.Storage.NgramFilter = &off
+	srv, stop = startTestServerWithConfig(t, cfg)
+	defer stop()
+	base = "http://" + srv.Addr() + "/api/v1/indexes/"
+	ingestNDJSON(t, srv.Addr(), "late", `{"ts":1700000000,"msg":"late event"}`)
+	if code, reply := call(t, http.MethodPut, base+"kept", `{"ngram_filter":true}`); code != http.StatusCreated || shown(reply) != true {
+		t.Fatalf("create with ngram_filter under false default: %d %v", code, reply)
+	}
+	_, list := call(t, http.MethodGet, "http://"+srv.Addr()+"/api/v1/indexes", "")
+	got := map[string]interface{}{}
+	for _, entry := range list["data"].(map[string]interface{})["indexes"].([]interface{}) {
+		e := entry.(map[string]interface{})
+		got[e["name"].(string)] = e["ngram_filter"]
+	}
+	wantNg := map[string]interface{}{"plain": false, "withng": true, "late": false, "kept": true}
+	if !reflect.DeepEqual(got, wantNg) {
+		t.Fatalf("ngram_filter across indexes: %v, want %v", got, wantNg)
+	}
+}
+
 // untimed leaves the flushes of a test server to its syncs: the flush timer
 // would cut the events of a slow ingest into runs that depend on timing.
 var untimed = Config{Storage: config.StorageConfig{FlushInterval: config.Duration(time.Hour)}}

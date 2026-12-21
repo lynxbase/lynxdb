@@ -1514,13 +1514,31 @@ func bucketWidth(n, unit ir.Expr) (time.Duration, bool) {
 	return time.Duration(count) * width, ok
 }
 
+func constText(e ir.Expr) (string, bool) {
+	if s, ok := text(e); ok {
+		return s, true
+	}
+	if call, ok := e.(*ir.Call); ok && call.Func != nil && len(call.Args) == 1 {
+		if s, ok := text(call.Args[0]); ok {
+			switch call.Func.Name {
+			case "lower":
+				return strings.ToLower(s), true
+			case "upper":
+				return strings.ToUpper(s), true
+			}
+		}
+	}
+
+	return "", false
+}
+
 // pattern returns what a function that tests a string looks for.
 func pattern(c *ir.Call) (tokenfilter.Pattern, error) {
 	refused := unsupported("the function %s with a pattern that is not a constant", c)
 	if len(c.Args) < 2 {
 		return tokenfilter.Pattern{}, refused
 	}
-	term, ok := text(c.Args[1])
+	term, ok := constText(c.Args[1])
 	if !ok || term == "" {
 		return tokenfilter.Pattern{}, refused
 	}

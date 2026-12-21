@@ -2444,6 +2444,12 @@ components:
           type: integer
         bytes:
           type: integer
+        filter_bytes:
+          type: integer
+          description: Part of bytes used by all token-filter pages
+        ngram_bytes:
+          type: integer
+          description: Part of filter_bytes used by 4-gram and character-fallback filters
         parts:
           type: integer
         merges_running:
@@ -2506,6 +2512,9 @@ components:
         word_index:
           type: boolean
           description: Whether the blocks of the index keep lists of the rows of the frequent words of their large text columns
+        ngram_filter:
+          type: boolean
+          description: Whether the blocks of the index keep 4-gram and character-fallback filters for substring, wildcard and regex pruning
     IndexResponse:
       type: object
       properties:
@@ -2560,6 +2569,12 @@ components:
             Keep in each block lists of the rows of the words that many rows of a large text column hold,
             which answer searches for those words, for a load that takes more time; `false` builds none, and
             searches read the text. Default `storage.word_index`, which is `true`
+        ngram_filter:
+          type: boolean
+          description: >-
+            Keep per-block 4-gram filters (and a 32-byte character filter on dedicated high-entropy columns
+            exceeding 32,768 distinct 4-grams in a block) for substring, wildcard and regex pruning; `false`
+            omits n-gram filters. Default `storage.ngram_filter`, which is `true`
     CompactResponse:
       type: object
       properties:
@@ -2758,6 +2773,10 @@ components:
             uptime_seconds:
               type: integer
             storage_bytes:
+              type: integer
+            filter_bytes:
+              type: integer
+            ngram_bytes:
               type: integer
             total_events:
               type: integer

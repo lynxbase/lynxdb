@@ -166,11 +166,21 @@ const (
 	probeNone
 )
 
+func (p *pred) filterProbe() part.FilterProbe {
+	return part.FilterProbe{
+		Hashes:   p.tokens,
+		Prefixes: p.prefixes,
+		Ngrams:   p.ngrams,
+		Chars:    p.chars,
+	}
+}
+
 // filtersRuleOut reports whether the open block's token filters rule out the
 // tokens of p, a text match on one column or on any. It asks them once per
 // block; an error it meets goes to w.fault.
 func (w *worker) filtersRuleOut(p *pred) bool {
-	if p.probe == 0 || (len(p.tokens) == 0 && len(p.prefixes) == 0 && !p.numbered) || w.shared != nil || w.x.scanText {
+	fp := p.filterProbe()
+	if p.probe == 0 || (fp.Empty() && !p.numbered) || w.shared != nil || w.x.scanText {
 		return false
 	}
 	switch w.probed[p.probe] {
@@ -183,7 +193,7 @@ func (w *worker) filtersRuleOut(p *pred) bool {
 	if p.kind == predAny {
 		may, err = w.anyMayHold(p)
 	} else if w.pathOK[p.path] {
-		may, err = w.b.MayContainIn(w.pathID[p.path], vec.KindString, p.tokens, p.prefixes)
+		may, err = w.b.MayContainProbeIn(w.pathID[p.path], vec.KindString, fp)
 	}
 	if err != nil {
 		w.fault, may = err, true
@@ -198,14 +208,14 @@ func (w *worker) filtersRuleOut(p *pred) bool {
 }
 
 // anyColumnsMayContain returns the bitmap of open-block columns whose token
-// filters admit every token and prefix of p, caching the result per (block,
-// probe) so decide and evalAny probe the block's token filters once.
+// filters admit every token, prefix, and n-gram of p, caching the result per
+// (block, probe) so decide and evalAny probe the block's token filters once.
 func (w *worker) anyColumnsMayContain(p *pred) (vec.Bitmap, error) {
 	if p.probe > 0 && w.anyMayOK[p.probe] {
 		return w.anyMay[p.probe], nil
 	}
 	var err error
-	w.anyMay[p.probe], err = w.b.ColumnsMayContainWithPrefixes(w.anyMay[p.probe], p.tokens, p.prefixes)
+	w.anyMay[p.probe], err = w.b.ColumnsMayContainProbe(w.anyMay[p.probe], p.filterProbe())
 	if err != nil {
 		return nil, err
 	}
@@ -224,7 +234,7 @@ func (w *worker) anyMayHold(p *pred) (bool, error) {
 			return true, err
 		}
 	}
-	if len(p.tokens) == 0 && len(p.prefixes) == 0 {
+	if p.filterProbe().Empty() {
 		return false, nil
 	}
 	may, err := w.anyColumnsMayContain(p)
@@ -307,6 +317,9 @@ func (w *worker) decide(p *pred) verdict {
 
 		return some
 	case predStrEq, predStr:
+		if p.lowerFallback != nil && p.lowerAnyKind && w.ref(p.path, vec.KindVariant) != nil {
+			return w.decide(p.lowerFallback)
+		}
 		ref := w.ref(p.path, vec.KindString)
 		switch {
 		case ref == nil:
@@ -317,6 +330,8 @@ func (w *worker) decide(p *pred) verdict {
 			}
 
 			return w.listedDecide(p)
+		case p.lowerFallback != nil && !p.lowerASCIISafe && hasHighBit(ref.ConstBytes()):
+			return some
 		case !p.test(ref.ConstBytes()):
 			return none
 		case ref.Count == w.rows:
@@ -601,7 +616,7 @@ func (w *worker) markEntryRows(c *vec.Column, entries int, matched []uint32, m [
 func (w *worker) evalAny(p *pred, depth int) (verdict, error) {
 	cols := w.b.Columns()
 	var anyMay vec.Bitmap
-	filtered := (len(p.tokens) != 0 || len(p.prefixes) != 0) && !w.x.scanText
+	filtered := !p.filterProbe().Empty() && !w.x.scanText
 	if filtered {
 		var err error
 		if anyMay, err = w.anyColumnsMayContain(p); err != nil {
@@ -2249,6 +2264,9 @@ func (w *worker) evalStrEq(p *pred, depth int) (verdict, error) {
 }
 
 func (w *worker) evalStr(p *pred, depth int) (verdict, error) {
+	if p.lowerFallback != nil && (w.shared != nil || (p.lowerAnyKind && w.ref(p.path, vec.KindVariant) != nil)) {
+		return w.eval(p.lowerFallback, depth)
+	}
 	if v, ok, err := w.evalListed(p, depth); ok || err != nil {
 		return v, err
 	}
@@ -2262,8 +2280,10 @@ func (w *worker) evalStr(p *pred, depth int) (verdict, error) {
 			}
 		}
 	}
-	if d, ref := w.dictionary(p.path); d != nil {
-		return w.evalCodes(p, d, ref, depth)
+	if p.lowerFallback == nil || p.lowerASCIISafe {
+		if d, ref := w.dictionary(p.path); d != nil {
+			return w.evalCodes(p, d, ref, depth)
+		}
 	}
 	if p.op == OpNe && p.lit.Kind == vec.KindString && w.shared == nil {
 		if s := p.path*kindSlots + int(vec.KindString) - 1; w.state[s] != slotDecoded {
@@ -2332,6 +2352,9 @@ func (w *worker) evalStr(p *pred, depth int) (verdict, error) {
 	c, err := w.column(p.path, vec.KindString)
 	if err != nil || c == nil {
 		return none, err
+	}
+	if p.lowerFallback != nil && !p.lowerASCIISafe && hasHighBit(c.Data) {
+		return w.eval(p.lowerFallback, depth)
 	}
 	if p.op == OpMatch {
 		w.wordsByText++

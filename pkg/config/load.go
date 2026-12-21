@@ -244,6 +244,17 @@ var envBindings = []envBinding{
 			return nil
 		},
 		func(c *Config) string { return strconv.FormatBool(c.Storage.WordIndexOn()) }},
+	{LYNXDB_STORAGE_NGRAM_FILTER, "storage.ngram_filter",
+		func(c *Config, v string) error {
+			b, err := strconv.ParseBool(v)
+			if err != nil {
+				return err
+			}
+			c.Storage.NgramFilter = &b
+
+			return nil
+		},
+		func(c *Config) string { return strconv.FormatBool(c.Storage.NgramFilterOn()) }},
 
 	// Query
 	{LYNXDB_QUERY_TIMEOUT, "query.timeout",

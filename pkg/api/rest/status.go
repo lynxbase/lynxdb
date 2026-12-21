@@ -12,11 +12,11 @@ import (
 
 // storeTotals sums the stats of the indexes.
 type storeTotals struct {
-	events         uint64
-	bytes, filters int64
-	parts          int
-	merges, runs   int
-	oldest, newest time.Time
+	events                 uint64
+	bytes, filters, ngrams int64
+	parts                  int
+	merges, runs           int
+	oldest, newest         time.Time
 }
 
 func sumStats(stats []columnar.IndexStats) storeTotals {
@@ -25,6 +25,7 @@ func sumStats(stats []columnar.IndexStats) storeTotals {
 		t.events += ix.Rows
 		t.bytes += ix.Bytes
 		t.filters += ix.FilterBytes
+		t.ngrams += ix.NgramBytes
 		t.parts += ix.Parts
 		t.merges += ix.Merges
 		t.runs += ix.RunsToMerge
@@ -72,6 +73,7 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 		"uptime_seconds": int(time.Since(s.started).Seconds()),
 		"storage_bytes":  totals.bytes,
 		"filter_bytes":   totals.filters,
+		"ngram_bytes":    totals.ngrams,
 		"total_events":   totals.events,
 		"index_count":    len(stats),
 		"part_count":     totals.parts,

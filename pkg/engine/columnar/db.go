@@ -595,8 +595,10 @@ type IndexStats struct {
 	BufferedBytes int64
 	Removed       colstore.RemovalTotals
 	Ingested      colstore.IngestTotals
-	// FilterBytes is the part of Bytes that the token filters take.
+	// FilterBytes is the part of Bytes that the token filters take, and
+	// NgramBytes is the payload portion spent on per-block n-gram filters.
 	FilterBytes int64
+	NgramBytes  int64
 	Parts       int
 	// First and Last are the times of the earliest and the latest event;
 	// both are zero for an index without events.
@@ -686,6 +688,7 @@ func (db *DB) Index(name string) (IndexStats, bool) {
 		st.Rows += h.Rows
 		st.Bytes += int64(h.Size())
 		st.FilterBytes += h.FilterBytes()
+		st.NgramBytes += h.NgramBytes()
 		st.Parts++
 	}
 	if st.Rows != 0 {

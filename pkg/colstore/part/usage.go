@@ -34,8 +34,9 @@ type ColumnUsage struct {
 	Values uint64
 	// ChunkBytes is what the chunks of the column take in its blocks,
 	// DirectoryBytes its directory entries with their statistics and
-	// constant values, FilterBytes the token filters of its own.
-	ChunkBytes, DirectoryBytes, FilterBytes int64
+	// constant values, FilterBytes the token filters of its own (including
+	// NgramBytes, the portion spent on its n-gram filters).
+	ChunkBytes, DirectoryBytes, FilterBytes, NgramBytes int64
 	// Encodings holds by encoding the blocks, values and chunk bytes.
 	Encodings map[string]*Amount
 	// Sections holds the sections of the chunks by what they hold and how
@@ -218,9 +219,15 @@ func (p *Part) AddUsage(u *Usage, sections func(path string) bool) error {
 			bytes := int64(p.filterBlocks(g, f)) * tokenfilter.BlockBytes
 			fe := p.filters[f*filterEntrySize:]
 			if path := binary.LittleEndian.Uint32(fe); path != noPath {
-				column(path, vec.Kind(fe[4])).FilterBytes += bytes
+				col := column(path, vec.Kind(fe[4]))
+				col.FilterBytes += bytes
+				if fe[6]&filterNgram != 0 {
+					col.NgramBytes += bytes
+				}
 			} else if vec.Kind(fe[4]) == vec.KindInt {
 				u.Regions["filters.numbers"] += bytes
+			} else if fe[6]&filterNgram != 0 {
+				u.Regions["filters.ngrams"] += bytes
 			} else {
 				u.Regions["filters.shared"] += bytes
 			}

@@ -79,11 +79,18 @@ type StorageConfig struct {
 	// in an index created after it is set, lists of their frequent words;
 	// nil gives them lists, as true does.
 	WordIndex *bool `yaml:"word_index" json:"word_index"`
+	// NgramFilter gives the blocks of an index created after it is set bounded
+	// 4-gram filters for substring searches; nil gives them filters, as true does.
+	NgramFilter *bool `yaml:"ngram_filter" json:"ngram_filter"`
 }
 
 // WordIndexOn reports whether new indexes keep lists of the words of their
 // large text columns.
 func (s StorageConfig) WordIndexOn() bool { return s.WordIndex == nil || *s.WordIndex }
+
+// NgramFilterOn reports whether new indexes keep per-block 4-gram filters for
+// substring searches.
+func (s StorageConfig) NgramFilterOn() bool { return s.NgramFilter == nil || *s.NgramFilter }
 
 // QueryConfig holds query execution parameters.
 type QueryConfig struct {
@@ -181,6 +188,7 @@ type HTTPConfig struct {
 // DefaultConfig returns a Config populated with all compiled defaults.
 func DefaultConfig() *Config {
 	wordIndex := true
+	ngramFilter := true
 
 	return &Config{
 		Listen:    "localhost:3100",
@@ -189,10 +197,11 @@ func DefaultConfig() *Config {
 		LogLevel:  "info",
 
 		Storage: StorageConfig{
-			Partition:  Duration(24 * time.Hour),
-			TimeFields: []string{"_time", "timestamp", "@timestamp", "time", "ts"},
-			SortKey:    []string{},
-			WordIndex:  &wordIndex,
+			Partition:   Duration(24 * time.Hour),
+			TimeFields:  []string{"_time", "timestamp", "@timestamp", "time", "ts"},
+			SortKey:     []string{},
+			WordIndex:   &wordIndex,
+			NgramFilter: &ngramFilter,
 		},
 
 		Query: QueryConfig{

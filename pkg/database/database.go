@@ -74,6 +74,9 @@ type Config struct {
 	// NoWordIndex leaves the large text columns of the parts of an index
 	// without lists of their frequent words.
 	NoWordIndex bool
+	// NoNgramFilter leaves the blocks of the parts of an index without 4-gram
+	// filters for substring searches.
+	NoNgramFilter bool
 	// MaxConcurrent bounds the queries that run at once; zero means no
 	// bound.
 	MaxConcurrent int
@@ -143,7 +146,7 @@ func Open(cfg Config) (*DB, error) {
 		FlushInterval: cfg.FlushInterval,
 		// Merges rewrite flushed runs soon, at the level of merged parts.
 		FlushLevel: part.LevelFastest,
-		Part:       part.Options{Dictionary: cfg.PartDictionary, NoWordIndex: cfg.NoWordIndex},
+		Part:       part.Options{Dictionary: cfg.PartDictionary, NoWordIndex: cfg.NoWordIndex, NoNgramFilter: cfg.NoNgramFilter},
 	}})
 	if err != nil {
 		return nil, err

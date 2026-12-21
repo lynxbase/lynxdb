@@ -102,6 +102,9 @@ func TestStats_IndexesAndJobs(t *testing.T) {
 	if filters, _ := data["filter_bytes"].(float64); filters <= 0 || filters >= data["storage_bytes"].(float64) {
 		t.Errorf("filter_bytes = %v of storage_bytes %v, want a part of it", data["filter_bytes"], data["storage_bytes"])
 	}
+	if ngrams, _ := data["ngram_bytes"].(float64); ngrams <= 0 || ngrams >= data["filter_bytes"].(float64) {
+		t.Errorf("ngram_bytes = %v of filter_bytes %v, want a part of it", data["ngram_bytes"], data["filter_bytes"])
+	}
 	indexes, _ := data["indexes"].([]interface{})
 	if len(indexes) != 2 {
 		t.Fatalf("indexes = %v, want main and web", data["indexes"])

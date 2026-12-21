@@ -37,6 +37,20 @@ func filterSize(p *Part, i int) int {
 	return p.filterBlocks(g, f)
 }
 
+// blockFilterSize returns the total number of filter blocks across all filters
+// of block i of p.
+func blockFilterSize(p *Part, i int) int {
+	if len(p.groups) == 0 {
+		return 0
+	}
+	n := 0
+	for g, f, end := p.blockFilters(i); f < end; f++ {
+		n += p.filterBlocks(g, f)
+	}
+
+	return n
+}
+
 // tokensOf returns the distinct token and prefix hashes of the string values of docs.
 func tokensOf(t testing.TB, docs []string) []uint64 {
 	t.Helper()
@@ -101,7 +115,13 @@ func sameAnswers(t testing.TB, p *Part, r *rand.Rand) {
 	for i, own := range filters {
 		g, f, end := p.blockFilters(i)
 		got, ok := p.appendFilter(nil, g, f, make(vec.Bitmap, vec.BitmapWords(g.pages())))
-		hasOnlyShared := end == f+1 || (end == f+2 && binary.LittleEndian.Uint32(p.filters[(f+1)*filterEntrySize:]) == noPath && vec.Kind(p.filters[(f+1)*filterEntrySize+4]) == vec.KindInt)
+		hasOnlyShared := true
+		for k := f + 1; k < end; k++ {
+			ek := p.filters[k*filterEntrySize:]
+			if binary.LittleEndian.Uint32(ek) != noPath || (vec.Kind(ek[4]) != vec.KindInt && ek[6]&filterNgram == 0) {
+				hasOnlyShared = false
+			}
+		}
 		if !ok || !bytes.Equal(got, own) || !hasOnlyShared || binary.LittleEndian.Uint32(p.filters[f*filterEntrySize:]) != noPath || vec.Kind(p.filters[f*filterEntrySize+4]) != 0 {
 			t.Fatalf("block %d: the pieces make another filter than the block's own (intact %v)", i, ok)
 		}
@@ -361,7 +381,7 @@ func TestMergeFailsOnDamagedFiltersItWouldCopy(t *testing.T) {
 func TestFilterGroupsCloseAtTheirSizeBound(t *testing.T) {
 	t.Parallel()
 	r := rand.New(rand.NewSource(10))
-	const blockRows, stripes, bound = 60, 4, 24 << 10
+	const blockRows, stripes, bound = 60, 4, 48 << 10
 	src := wordySource(t, r, 0, 40*blockRows, blockRows, 3, 2, stripes)
 	var buf bytes.Buffer
 	w := stripedWriter(&buf, Options{Ordered: true, SortKey: mergeKey}, 8, stripes)
@@ -384,7 +404,7 @@ func TestFilterGroupsCloseAtTheirSizeBound(t *testing.T) {
 	last := make([]int, len(p.groups))
 	for i := 0; i < p.NumBlocks(); i++ {
 		g := binary.LittleEndian.Uint32(p.index[i*indexEntrySize+32:])
-		last[g] = filterSize(p, i) * tokenfilter.BlockBytes
+		last[g] = blockFilterSize(p, i) * tokenfilter.BlockBytes
 		sizes[g] += last[g]
 		blocks[g]++
 	}

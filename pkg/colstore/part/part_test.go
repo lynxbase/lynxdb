@@ -333,11 +333,11 @@ func TestDamagedFilterFailsOnlyTokenLookups(t *testing.T) {
 			before[i] = stripe
 			stripe += pieces[i]
 		}
-		// Numeric filters (noPath, vec.KindInt) follow shared string filters in each stripe.
+		// Numeric and n-gram filters follow shared string filters in each stripe.
 		for i := first; i <= last; i++ {
 			_, f, end := p.blockFilters(i)
-			if nf := p.numberFilter(f, end); nf >= 0 {
-				stripe += int(binary.LittleEndian.Uint32(p.filters[nf*filterEntrySize+8:]))
+			for k := f + 1; k < end; k++ {
+				stripe += int(binary.LittleEndian.Uint32(p.filters[k*filterEntrySize+8:]))
 			}
 		}
 		e := p.index[last*indexEntrySize:]

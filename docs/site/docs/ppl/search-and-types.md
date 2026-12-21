@@ -22,13 +22,15 @@ The grammar follows OpenSearch PPL: `NOT` binds tightest, then `OR`, then
 | --- | --- | --- |
 | `error` | a field of the event holds the token `error`, any case | token filters |
 | `api/v1/users`, `web-01` | a term with punctuation is the phrase of its tokens | token filters |
-| `conn*` | a token starts with `conn` | no |
-| `us?r`, `*err*` | a token matches the wildcard pattern | no |
+| `conn*` | a token starts with `conn` | 4-byte prefix filters and word lists |
+| `*exhaust*` | a token matches a wildcard with a 4-byte literal run | 4-gram filters |
+| `us?r`, `*err*` | a token matches a wildcard without a 4-byte literal run | no |
 | `"connection refused"` | a field holds the tokens `connection` and `refused` one after the other, any case | token filters |
 | `level=error`, `Body=payment` | the field holds the token, any case | the field's token filter and word lists |
 | `Body="failed to place order"`, `host=web-01` | the field holds the tokens one after another, any case | the field's token filter and word lists |
-| `Body=charg*`, `Body=c?che`, `Body=*tion` | a token of the field matches the wildcard, any case | counted columns and sort keys |
-| `host=web-*` | a wildcard with punctuation matches the whole field value, any case | counted columns and sort keys |
+| `Body=charg*`, `Body=*tion` | a token of the field matches a wildcard with a 4-byte prefix or literal run, any case | the field's prefix or 4-gram filter, word lists (prefixes), counted columns and sort keys |
+| `Body=c?che` | a token of the field matches a wildcard without a 4-byte literal run, any case | counted columns and sort keys |
+| `host=web-*` | a wildcard with punctuation matches the whole field value, any case | the field's token and 4-gram filters, counted columns and sort keys |
 | `Body=*` | the field holds a value | column directory |
 | `status=500`, `ok=true` | the field holds the token, or equals the number or boolean | column directory / token filter |
 | `Body!=payment` | no token of `Body` is `payment`, or `Body` is absent | skips text in blocks whose token filter rules the word out |
@@ -141,7 +143,12 @@ intersection.
 [Expressions](./expressions.md)), comparing whole values rather than tokens.
 A `where` directly after the source is merged with the search terms into one
 filter, so `where host = 'web-01'` still uses the field's token filter and
-column directory to skip blocks.
+column directory to skip blocks. Substring, wildcard and regular-expression
+predicates (`col contains 'text'`, `contains(col, 'text')`,
+`like(col, '%text%')`, `ilike(col, '%text%')`, and `regexp_match(col, ...)`
+with a mandatory literal run or up to 16 literal alternatives of at least four
+canonical folded bytes) likewise probe the field's 4-gram or character filter
+before opening blocks.
 
 ## Searching one field
 
@@ -362,11 +369,12 @@ some of the matching words, fails. `analyzer`, `quote_analyzer`,
 `cutoff_frequency` and `time_zone` fail with `UNSUPPORTED_FEATURE`, as
 does an option on a function that OpenSearch does not give it.
 
-A search of named fields lets the scan leave out the blocks whose token
-filters rule its words or four-byte prefixes out. A leading wildcard, a
-shorter prefix on a column without a word index, a regular expression without
-a mandatory literal and a word with edits name no filterable token, and read
-every block in the time range.
+A search of named fields lets the scan leave out the blocks whose token or
+4-gram filters rule its words, four-byte prefixes or four-byte literal runs
+out. A wildcard or prefix without a four-byte run (on a column without a word
+index), a regular expression without a four-byte mandatory literal run or
+bounded literal alternatives, and a word with edits name no filterable token or
+4-gram, and read every block in the time range.
 
 ## How search terms narrow a scan
 
@@ -377,32 +385,34 @@ range and, before it opens one, leaves it out when:
 
 - the block lies outside the time range of `earliest`/`latest`, of a
   comparison of `_time` with a constant, or of the request's `from`/`to`;
-- the token filters of the block show that no string field can hold every
-  token or four-byte prefix of a free-text word, phrase, prefix (`conn*`), or
-  glob with a leading four-byte token;
+- the token or 4-gram filters of the block show that no string field can hold
+  every token, four-byte prefix or four-byte literal run of a free-text word,
+  phrase, prefix (`conn*`) or wildcard (`*exhaust*`);
 - for a free-text digit word of up to 18 digits (`7925976`, `0042`), both the
   string token filters and the block's numeric filter and fallback intervals
   rule it out;
-- the token filter of a field shows that the field cannot hold the token,
-  phrase, or four-byte prefix a search term (`Body=payment`, `Body=charg*`,
-  `Body="failed to place order"`), a `where` string equality
-  (`where host = 'web-01'`), or a `match` / `match_phrase` /
+- the token, prefix, 4-gram or character filter of a field shows that the field
+  cannot hold what a search term (`Body=payment`, `Body=charg*`,
+  `Body=*exhaust*`, `Body="failed to place order"`), a `where` string equality
+  (`where host = 'web-01'`), a substring or pattern test (`contains`, `like`,
+  `ilike`, `regexp_match`), or a `match` / `match_phrase` /
   `match_phrase_prefix` asks for;
-- the token filters show that the fields hold fewer of the words than a
-  search requires: none of the alternatives of an `OR` or `IN`, or fewer
+- the token or 4-gram filters show that the fields hold fewer of the
+  alternatives than a search requires: none of the branches of an `OR`, `IN` or
+  bounded regex alternation (up to 16 branches with four-byte runs), or fewer
   than the number of `minimum_should_match`;
 - on a low-cardinality column whose values a part counts in its footer (up to
   256 distinct values per part), any field pattern (`ServiceName=check*`,
-  `host=web-*`) rules out parts with no matching value and narrows `sort_key`
-  block ranges before blocks are opened.
+  `host=web-*`, `where ServiceName contains 'check'`) rules out parts with no
+  matching value and narrows `sort_key` block ranges before blocks are opened.
 
 An opened block can still be rejected from its column directory or a column's
 word index, for example by the bounds of an integer field compared with a
 number or by a prefix that matches no listed or unlisted word. Every other
-condition is evaluated per row. A prefix shorter than four folded bytes (on a
-column without a word index), a leading wildcard (`*foo`), a regular
-expression without a mandatory literal and a word with edits have no tokens a
-filter can rule out.
+condition is evaluated per row. Substrings and wildcards shorter than four
+canonical folded bytes (on a column without a word index), regular expressions
+without a four-byte mandatory literal run or bounded literal alternatives, and
+words with edits have no tokens or 4-grams a filter can rule out.
 
 The optimizer also copies the predicates it calls indexable into the scan
 (`prune=` in a plan): free-text and field word or phrase searches

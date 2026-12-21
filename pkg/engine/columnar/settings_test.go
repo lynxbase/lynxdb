@@ -46,17 +46,17 @@ func TestCreateGivesAnIndexSettingsOfItsOwnThatOutliveTheConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	off, on := false, true
-	want := Settings{SortKey: []string{"n"}, TimeFields: []string{"ts"}, Partition: 24 * time.Hour, PartDictionary: &off, WordIndex: &on}
+	want := Settings{SortKey: []string{"n"}, TimeFields: []string{"ts"}, Partition: 24 * time.Hour, PartDictionary: &off, WordIndex: &on, NgramFilter: &on}
 	got, created, err := db.Create("bench", Settings{SortKey: []string{"n"}, Partition: 24 * time.Hour})
 	if err != nil || !created || !reflect.DeepEqual(got, want) {
 		t.Fatalf("create: %+v, created %v, %v", got, created, err)
 	}
-	for _, again := range []Settings{{SortKey: []string{"n"}, Partition: 24 * time.Hour}, {}, {TimeFields: []string{"ts"}}, {PartDictionary: &off}, {WordIndex: &on}} {
+	for _, again := range []Settings{{SortKey: []string{"n"}, Partition: 24 * time.Hour}, {}, {TimeFields: []string{"ts"}}, {PartDictionary: &off}, {WordIndex: &on}, {NgramFilter: &on}} {
 		if got, created, err := db.Create("bench", again); err != nil || created || !reflect.DeepEqual(got, want) {
 			t.Fatalf("create %+v again: %+v, created %v, %v", again, got, created, err)
 		}
 	}
-	for _, other := range []Settings{{SortKey: []string{"host"}}, {SortKey: []string{}}, {TimeFields: []string{"time"}}, {Partition: time.Hour}, {PartDictionary: &on}, {WordIndex: &off}} {
+	for _, other := range []Settings{{SortKey: []string{"host"}}, {SortKey: []string{}}, {TimeFields: []string{"time"}}, {Partition: time.Hour}, {PartDictionary: &on}, {WordIndex: &off}, {NgramFilter: &off}} {
 		if got, _, err := db.Create("bench", other); !errors.Is(err, ErrSettingsConflict) || !reflect.DeepEqual(got, want) {
 			t.Fatalf("create %+v over other settings: %+v, %v", other, got, err)
 		}
@@ -77,14 +77,14 @@ func TestCreateGivesAnIndexSettingsOfItsOwnThatOutliveTheConfig(t *testing.T) {
 	// Another configuration leaves the indexes that exist as they are.
 	cfg := testConfig(dir)
 	cfg.Store.SortKey, cfg.Store.TimeField, cfg.Store.TimeFields, cfg.Store.Partition = []string{"level"}, "", []string{"time"}, 2*time.Hour
-	cfg.Store.Part.Dictionary, cfg.Store.Part.NoWordIndex = true, true
+	cfg.Store.Part.Dictionary, cfg.Store.Part.NoWordIndex, cfg.Store.Part.NoNgramFilter = true, true, true
 	if db, err = Open(cfg); err != nil {
 		t.Fatal(err)
 	}
 	defer db.Close()
 	for index, want := range map[string]Settings{
 		"bench": want,
-		"web":   {SortKey: []string{"host"}, TimeFields: []string{"ts"}, Partition: time.Hour, PartDictionary: &off, WordIndex: &on},
+		"web":   {SortKey: []string{"host"}, TimeFields: []string{"ts"}, Partition: time.Hour, PartDictionary: &off, WordIndex: &on, NgramFilter: &on},
 	} {
 		if st, ok := db.Index(index); !ok || !reflect.DeepEqual(st.Settings, want) {
 			t.Fatalf("%s after reopening: %+v, %v", index, st.Settings, ok)
@@ -100,7 +100,7 @@ func TestCreateGivesAnIndexSettingsOfItsOwnThatOutliveTheConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	if st, _ := db.Index("new"); !reflect.DeepEqual(st.Settings, Settings{SortKey: []string{"level"}, TimeFields: []string{"time"}, Partition: 2 * time.Hour, PartDictionary: &on,
-		WordIndex: &off}) {
+		WordIndex: &off, NgramFilter: &off}) {
 		t.Fatalf("an index made by ingest: %+v", st.Settings)
 	}
 }
@@ -365,7 +365,7 @@ func TestSettingsFileWithoutPartDictionaryIsAnIndexWithoutThem(t *testing.T) {
 	}
 	defer db.Close()
 	off, on := false, true
-	want := Settings{SortKey: []string{}, TimeFields: []string{"ts"}, Partition: time.Hour, PartDictionary: &off, WordIndex: &on}
+	want := Settings{SortKey: []string{}, TimeFields: []string{"ts"}, Partition: time.Hour, PartDictionary: &off, WordIndex: &on, NgramFilter: &on}
 	if st, ok := db.Index("old"); !ok || !reflect.DeepEqual(st.Settings, want) {
 		t.Fatalf("the index of a settings file without part_dictionary: %+v, %v", st.Settings, ok)
 	}

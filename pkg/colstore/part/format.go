@@ -38,12 +38,12 @@ import (
 // written in.
 const (
 	fileMagic     = 0x5450584c // "LXPT"
-	formatVersion = 35
-	plainVersion  = 34
+	formatVersion = 37
+	plainVersion  = 36
 	// prevPlainVersion and prevFormatVersion are the oldest format versions
-	// Open still reads (30 to 35). Versions 30 and 31 lack independent
+	// Open still reads (30 to 37). Versions 30 and 31 lack independent
 	// presence checksums; versions 32 and 33 lack prefix filter hashes and
-	// numeric pruning data.
+	// numeric pruning data; versions 34 and 35 lack per-block n-gram filters.
 	prevFormatVersion = 31
 	prevPlainVersion  = 30
 
@@ -149,6 +149,17 @@ const (
 	// filterPrefix4 marks a string/shared filter that holds MinPrefixLen-byte
 	// prefix hashes alongside whole-token hashes.
 	filterPrefix4 uint8 = 1 << 0
+	// filterNgram marks a string/shared filter that holds MinNgramLen-byte
+	// canonical token n-gram hashes (or 1-byte canonical character hashes
+	// when filterCharsOnly is also set).
+	filterNgram uint8 = 1 << 1
+	// filterCharsOnly marks a filterNgram filter whose column exceeded
+	// maxColumnNgrams distinct 4-grams and stores 1-byte CharHash values.
+	filterCharsOnly uint8 = 1 << 2
+
+	// maxColumnNgrams caps distinct 4-grams per column (or shared filter) in a
+	// block before falling back to a 1-byte canonical character filter.
+	maxColumnNgrams = 32768
 )
 
 // maxCounted is the most entries of a dictionary whose rows are counted.

@@ -26,6 +26,7 @@ type indexSettingsRequest struct {
 	Partition      *string          `json:"partition"`
 	PartDictionary *bool            `json:"part_dictionary"`
 	WordIndex      *bool            `json:"word_index"`
+	NgramFilter    *bool            `json:"ngram_filter"`
 }
 
 // PUT also accepts an empty body to create an index with server defaults.
@@ -79,7 +80,7 @@ func (s *Server) handleCreateIndex(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	want := columnar.Settings{Retention: retention, SortKey: req.SortKey, TimeFields: req.TimeFields, PartDictionary: req.PartDictionary,
-		WordIndex: req.WordIndex}
+		WordIndex: req.WordIndex, NgramFilter: req.NgramFilter}
 	if req.RetentionSize != nil {
 		size := req.RetentionSize.Int64()
 		want.RetentionSize = &size
