@@ -427,15 +427,28 @@ func (g coreGate) leave() {
 	}
 }
 
-func (g coreGate) acquirer() func() (func(), bool) {
+const parallelCoreReserve = 8 << 20
+
+func (g coreGate) acquirer(budget *MergeBudget) func() (func(), bool) {
 	if g == nil {
 		return nil
 	}
-	release := g.leave
+	release := func() {
+		if budget != nil {
+			budget.Release(parallelCoreReserve)
+		}
+		<-g
+	}
 
 	return func() (func(), bool) {
 		select {
 		case g <- struct{}{}:
+			if budget != nil && !budget.TryAcquire(parallelCoreReserve) {
+				<-g
+
+				return nil, false
+			}
+
 			return release, true
 		default:
 			return nil, false

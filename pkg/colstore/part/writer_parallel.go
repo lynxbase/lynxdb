@@ -12,9 +12,10 @@ import (
 )
 
 const (
-	minParallelBlockBytes  = 64 << 10
-	bytesPerParallelWorker = 128 << 10
-	maxParallelColWorkers  = 16
+	heavyColumnBytes       = 16 << 10
+	minParallelBlockBytes  = 256 << 10
+	bytesPerParallelWorker = 512 << 10
+	maxParallelColWorkers  = 8
 )
 
 type colEncodeResult struct {
@@ -65,17 +66,21 @@ func (w *Writer) writeColumnsParallel(b *shred.Batch, cols []*shred.Column, rows
 		return false
 	}
 	tasks := w.parTasks[:0]
+	heavyCols := 0
 	for i, c := range cols {
 		if c.Count > 0 {
 			tasks = append(tasks, i)
+			if columnWeight(c) >= heavyColumnBytes {
+				heavyCols++
+			}
 		}
 	}
 	w.parTasks = tasks
-	if len(tasks) < 2 {
+	if len(tasks) < 2 || heavyCols < 2 {
 		return false
 	}
 
-	wantHelpers := min(len(tasks)-1, max(1, b.Bytes/bytesPerParallelWorker), maxParallelColWorkers-1)
+	wantHelpers := min(heavyCols-1, max(1, b.Bytes/bytesPerParallelWorker), maxParallelColWorkers-1)
 	var releases [maxParallelColWorkers - 1]func()
 	acquired := 0
 	for acquired < wantHelpers {

@@ -1747,8 +1747,9 @@ func (s *Store) startMerges(compact bool) bool {
 }
 
 func mergeRangeCount(rows uint64, cores, runs, blockRows int) int {
+	br := uint64(max(blockRows, defaultStoreBlockRows))
 	byCores := int(min(uint64(max(cores, 1)), max(1, rows/mergedPartRows)))
-	capRows := max(uint64(maxMergedPartRows), uint64(16*max(runs, 1)*max(blockRows, defaultStoreBlockRows)))
+	capRows := max(uint64(maxMergedPartRows), 16*uint64(max(runs, 1))*br)
 	bySize := int(min(maxMergeRanges, max(1, (rows+capRows-1)/capRows)))
 
 	return max(byCores, bySize)
@@ -1961,8 +1962,8 @@ func (rm *rangeMerges) plan(ctx context.Context, n int) error {
 // run uses the load's core gate for staged merges and the store's for
 // background work. Neither holds a core while waiting for memory.
 func (rm *rangeMerges) run(ctx context.Context, cores chan struct{}) (err error) {
-	rm.acquireCore = coreGate(cores).acquirer()
 	budget := rm.s.opts.MergeBudget
+	rm.acquireCore = coreGate(cores).acquirer(budget)
 	var wg sync.WaitGroup
 	// All writers must stop before any output can be aborted, even if
 	// launching a later range panics.

@@ -380,13 +380,13 @@ type mergeCursor struct {
 	// those the merge looks at, sharedVals the values that those blocks hold
 	// as codes, plans the plan of the column that the output shares and
 	// planSrc the number of the part's dictionary among its sources.
-	firstBlock, endBlock       int
+	firstBlock, endBlock        int
 	prefetched, prefetchedGroup int
-	started                    bool
-	shareOf                    []int32
-	sharedVals           []uint64
-	plans                []*sharedPlan
-	planSrc              []int32
+	started                     bool
+	shareOf                     []int32
+	sharedVals                  []uint64
+	plans                       []*sharedPlan
+	planSrc                     []int32
 	// need holds, by path of the part, the codes of its dictionary that the
 	// blocks to be merged hold, nil when the merge reads no codes of it or
 	// all blocks of the part; the bitmaps are the first needs of needBufs.
@@ -788,7 +788,7 @@ func (c *mergeCursor) decodeRows(m *merger) error {
 		if lazy {
 			continue
 		}
-		if acquireCore != nil && ref.enc != encTimed && ref.enc != encTime && ref.enc != encShared && ref.length >= 2048 {
+		if acquireCore != nil && ref.enc != encTimed && ref.enc != encTime && ref.enc != encShared && ref.length >= 64<<10 {
 			c.decodeJobs = append(c.decodeJobs, j)
 			decodeBytes += int(ref.length)
 
@@ -847,10 +847,10 @@ func (c *mergeCursor) decodeRows(m *merger) error {
 
 func (c *mergeCursor) runDecodeJobs(acquireCore func() (func(), bool), decodeBytes int) error {
 	jobs := c.decodeJobs
-	var releases [15]func()
+	var releases [7]func()
 	acquired := 0
-	if len(jobs) >= 2 && decodeBytes >= 32<<10 && acquireCore != nil {
-		want := min(len(jobs)-1, max(1, decodeBytes/(64<<10)), len(releases))
+	if len(jobs) >= 2 && decodeBytes >= 256<<10 && acquireCore != nil {
+		want := min(len(jobs)-1, max(1, decodeBytes/(256<<10)), len(releases))
 		for acquired < want {
 			rel, ok := acquireCore()
 			if !ok {

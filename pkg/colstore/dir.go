@@ -606,7 +606,7 @@ func (pf *PartFile) writeRaw(p []byte) (int, error) {
 }
 
 const (
-	asyncWriteBufSize = 2 << 20
+	asyncWriteBufSize = 1 << 20
 	asyncWriteFlush   = 1 << 20
 	asyncWriteReserve = 2 * asyncWriteBufSize
 )
@@ -621,9 +621,15 @@ var asyncWritePool = sync.Pool{
 }
 
 // asyncPartWriter overlaps one bounded file write with encoding the next block
-// while running pf.before synchronously on the caller's goroutine.
+// while running pf.before synchronously on the caller's goroutine. Small parts
+// below asyncWriteFlush write directly without allocating staging buffers or
+// starting a background goroutine.
 type asyncPartWriter struct {
-	pf     *PartFile
+	pf      *PartFile
+	headBuf [64]byte
+	headLen int
+	inline  bool
+
 	holder *[2][]byte
 	cur    []byte
 	spare  []byte
@@ -639,15 +645,9 @@ type asyncPartWriter struct {
 }
 
 func newAsyncPartWriter(pf *PartFile) *asyncPartWriter {
-	holder := asyncWritePool.Get().(*[2][]byte)
-	holder[0] = holder[0][:0]
-	holder[1] = holder[1][:0]
-
 	return &asyncPartWriter{
 		pf:     pf,
-		holder: holder,
-		cur:    holder[0],
-		spare:  holder[1],
+		inline: true,
 	}
 }
 
@@ -667,6 +667,17 @@ func (aw *asyncPartWriter) setErr(err error) {
 	aw.mu.Unlock()
 }
 
+func (aw *asyncPartWriter) promote() {
+	holder := asyncWritePool.Get().(*[2][]byte)
+	holder[0] = append(holder[0][:0], aw.headBuf[:aw.headLen]...)
+	holder[1] = holder[1][:0]
+	aw.holder = holder
+	aw.cur = holder[0]
+	aw.spare = holder[1]
+	aw.headLen = 0
+	aw.inline = false
+}
+
 func (aw *asyncPartWriter) Write(p []byte) (int, error) {
 	if aw.pf.before != nil {
 		if err := aw.pf.before(); err != nil {
@@ -677,6 +688,31 @@ func (aw *asyncPartWriter) Write(p []byte) (int, error) {
 	}
 	if err := aw.loadErr(); err != nil {
 		return 0, err
+	}
+	if aw.inline {
+		if aw.pf.size == 0 && aw.headLen+len(p) <= len(aw.headBuf) {
+			copy(aw.headBuf[aw.headLen:], p)
+			aw.headLen += len(p)
+
+			return len(p), nil
+		}
+		if aw.pf.size+int64(aw.headLen+len(p)) < asyncWriteFlush {
+			if aw.headLen > 0 {
+				if _, err := aw.pf.writeRaw(aw.headBuf[:aw.headLen]); err != nil {
+					aw.setErr(err)
+
+					return 0, err
+				}
+				aw.headLen = 0
+			}
+			n, err := aw.pf.writeRaw(p)
+			if err != nil {
+				aw.setErr(err)
+			}
+
+			return n, err
+		}
+		aw.promote()
 	}
 	written := 0
 	for len(p) > 0 {
@@ -735,13 +771,20 @@ func (aw *asyncPartWriter) Close() error {
 	if aw.closed {
 		return aw.loadErr()
 	}
-	if aw.loadErr() == nil && len(aw.cur) > 0 {
-		if !aw.started {
-			if _, err := aw.pf.writeRaw(aw.cur); err != nil {
+	if aw.loadErr() == nil {
+		if aw.inline && aw.headLen > 0 {
+			if _, err := aw.pf.writeRaw(aw.headBuf[:aw.headLen]); err != nil {
 				aw.setErr(err)
 			}
-		} else {
-			_ = aw.flushCur()
+			aw.headLen = 0
+		} else if len(aw.cur) > 0 {
+			if !aw.started {
+				if _, err := aw.pf.writeRaw(aw.cur); err != nil {
+					aw.setErr(err)
+				}
+			} else {
+				_ = aw.flushCur()
+			}
 		}
 	}
 	aw.finish()
