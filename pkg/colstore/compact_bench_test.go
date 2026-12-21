@@ -2,8 +2,11 @@ package colstore
 
 import (
 	"bytes"
+	"cmp"
+	"fmt"
 	"io"
 	"math"
+	"math/rand"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -91,6 +94,188 @@ func BenchmarkCompact(b *testing.B) {
 	b.ReportMetric(float64(written)/n/1e6, "MB-written/op")
 	b.ReportMetric(float64(size)/1e6, "MB-runs")
 	b.ReportMetric(float64(peak)/1e6, "MB-heap-peak")
+}
+
+// BenchmarkCompactKeyShapes compacts runs of OpenTelemetry-shaped log events
+// under a skewed 17-value sort key (two services hold 75% of rows), a
+// single-value sort key, and no sort key, reporting wall time, CPU seconds,
+// average busy cores, output part count, largest-to-smallest part row ratio,
+// bytes written, and peak heap increase.
+func BenchmarkCompactKeyShapes(b *testing.B) {
+	rows := envInt(b, "LYNXDB_BENCH_MERGE_ROWS", 1<<21)
+	runs := envInt(b, "LYNXDB_BENCH_MERGE_RUNS", 8)
+	for _, tc := range []struct {
+		name    string
+		sortKey []string
+		single  bool
+	}{
+		{name: "skewed", sortKey: []string{"ServiceName"}},
+		{name: "single", sortKey: []string{"ServiceName"}, single: true},
+		{name: "nokey", sortKey: nil},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			opts := StoreOptions{
+				SortKey:     tc.sortKey,
+				TimeFields:  []string{"Timestamp"},
+				Partition:   366 * 24 * time.Hour,
+				FlushLevel:  part.LevelFastest,
+				MergeBlocks: envInt(b, "LYNXDB_BENCH_MERGE_BLOCKS", 0),
+			}
+			template := filepath.Join(b.TempDir(), "runs")
+			writeOTelRunsOnly(b, template, opts, rows, runs, tc.single)
+			want := storeSum(b, template, opts)
+
+			var cpu time.Duration
+			var written int64
+			var peak uint64
+			var outParts int
+			var maxRatio float64
+			work := b.TempDir()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				b.StopTimer()
+				dir := filepath.Join(work, "store")
+				linkStore(b, template, dir)
+				s, err := OpenStore(dir, opts)
+				if err != nil {
+					b.Fatal(err)
+				}
+				runtime.GC()
+				runtime.GC()
+				var floor runtime.MemStats
+				runtime.ReadMemStats(&floor)
+				watch := heapWatch()
+				b.StartTimer()
+				cpuBefore := cpuTime()
+				if err := s.Compact(); err != nil {
+					b.Fatal(err)
+				}
+				cpu += cpuTime() - cpuBefore
+				b.StopTimer()
+				high := watch()
+				peak = max(peak, high-min(high, floor.HeapAlloc))
+				_, merged := s.Written()
+				written += merged
+				parts, ratio := compactedPartRatio(b, s)
+				outParts = parts
+				maxRatio = max(maxRatio, ratio)
+				if i == 0 {
+					checkMerged(b, s, want)
+				}
+				if err := s.Close(); err != nil {
+					b.Fatal(err)
+				}
+				if err := os.RemoveAll(dir); err != nil {
+					b.Fatal(err)
+				}
+			}
+			n := float64(b.N)
+			b.ReportMetric(float64(rows)*n/b.Elapsed().Seconds(), "rows/s")
+			b.ReportMetric(cpu.Seconds()/n, "cpu-s/op")
+			b.ReportMetric(cpu.Seconds()/b.Elapsed().Seconds(), "cores")
+			b.ReportMetric(float64(outParts), "parts")
+			b.ReportMetric(maxRatio, "part-ratio")
+			b.ReportMetric(float64(written)/n/1e6, "MB-written/op")
+			b.ReportMetric(float64(peak)/1e6, "MB-heap-peak")
+		})
+	}
+}
+
+func compactedPartRatio(b *testing.B, s *Store) (int, float64) {
+	b.Helper()
+	snap := s.Table().Snapshot()
+	defer snap.Release()
+	hs := snap.Parts()
+	if len(hs) == 0 {
+		b.Fatal("empty compacted table")
+	}
+	lo, hi := hs[0].Rows, hs[0].Rows
+	for _, h := range hs[1:] {
+		lo = min(lo, h.Rows)
+		hi = max(hi, h.Rows)
+	}
+	return len(hs), float64(hi) / float64(max(lo, 1))
+}
+
+func writeOTelRunsOnly(b *testing.B, path string, opts StoreOptions, rows, runs int, singleService bool) {
+	b.Helper()
+	opts.MergeFanIn = -1
+	s, err := OpenStore(path, opts)
+	if err != nil {
+		b.Fatal(err)
+	}
+	rng := rand.New(rand.NewSource(204))
+	base := int64(1_730_000_000_000_000_000)
+	bodies := []string{
+		"GET /api/v2/checkout/complete completed with status 200 in 14ms trace_context=propagated",
+		"POST /api/v2/cart/items processing cart mutation for authenticated customer session",
+		"upstream gRPC call otel.PaymentService/Charge succeeded after retry=0 latency_us=3420",
+		"inventory reservation confirmed warehouse=eu-west-1 sku_count=4 optimistic_lock=ok",
+		"currency conversion rate cache hit pair=EUR/USD ttl_remaining_s=184 source=ecb_feed",
+		"feature flag evaluation completed flag=async_shipping_quote variant=enabled bucket=42",
+	}
+	otherServices := []string{
+		"accounting-service", "ad-service", "cart-service", "checkout-service",
+		"currency-service", "email-service", "featureflag-service", "fraud-service",
+		"kafka-broker", "load-generator", "notification-service", "payment-service",
+		"quote-service", "recommendation-service", "shipping-service",
+	}
+	pickService := func() string {
+		if singleService {
+			return "frontend-proxy"
+		}
+		p := rng.Intn(1000)
+		switch {
+		case p < 405:
+			return "frontend-proxy"
+		case p < 754:
+			return "product-catalog"
+		default:
+			return otherServices[rng.Intn(len(otherServices))]
+		}
+	}
+	var lines []byte
+	for run := range runs {
+		n := rows / runs
+		if run == runs-1 {
+			n = rows - run*n
+		}
+		lines = lines[:0]
+		for i := range n {
+			ts := base + int64(run)*10_000_000_000 + int64(i)*250_000 + int64(rng.Intn(100_000))
+			svc := pickService()
+			sev := "INFO"
+			sevNum := 9
+			if i%16 == 0 {
+				sev, sevNum = "WARN", 13
+			} else if i%64 == 0 {
+				sev, sevNum = "ERROR", 17
+			}
+			body := bodies[i%len(bodies)]
+			lines = fmt.Appendf(lines,
+				`{"Timestamp":%d,"TraceId":"%016x%016x","SpanId":"%016x","SeverityText":"%s","SeverityNumber":%d,"ServiceName":"%s","Body":"%s req=%d","ResourceAttributes":{"host.name":"node-%02d","k8s.pod.uid":"pod-%08x","service.version":"1.14.%d"},"LogAttributes":{"http.status_code":%d,"latency_ms":%d,"region":"eu-west-%d"}}`+"\n",
+				ts, rng.Uint64(), rng.Uint64(), rng.Uint64(), sev, sevNum, svc, body, run*n+i,
+				i%32, uint32(i*2654435761), i%5, 200+(i%4)*100, 1+i%250, 1+i%3,
+			)
+			if len(lines) >= 4<<20 {
+				if _, err := s.Append(lines); err != nil {
+					b.Fatal(err)
+				}
+				lines = lines[:0]
+			}
+		}
+		if len(lines) > 0 {
+			if _, err := s.Append(lines); err != nil {
+				b.Fatal(err)
+			}
+		}
+		if err := s.Sync(); err != nil {
+			b.Fatal(err)
+		}
+	}
+	if err := s.Close(); err != nil {
+		b.Fatal(err)
+	}
 }
 
 // BenchmarkCompactSparse measures only Compact, with the same two runs as
@@ -436,7 +621,7 @@ func storeSum(b testing.TB, path string, opts StoreOptions) rowSum {
 }
 
 // checkMerged fails unless the store holds the rows of want and every
-// partition holds parts whose key ranges follow one another.
+// partition holds parts whose (key, time) ranges follow one another.
 func checkMerged(b *testing.B, s *Store, want rowSum) {
 	b.Helper()
 	snap := s.Table().Snapshot()
@@ -452,18 +637,50 @@ func checkMerged(b *testing.B, s *Store, want rowSum) {
 	}
 	for p, ps := range byPartition {
 		slices.SortFunc(ps, func(x, y *part.Part) int {
-			a, _ := x.KeyRange()
-			c, _ := y.KeyRange()
-
-			return bytes.Compare(a, c)
+			ax, bx := x.KeyRange()
+			ay, by := y.KeyRange()
+			if c := bytes.Compare(ax, ay); c != 0 {
+				return c
+			}
+			if c := bytes.Compare(bx, by); c != 0 {
+				return c
+			}
+			return cmp.Or(cmp.Compare(x.MinTime, y.MinTime), cmp.Compare(x.MaxTime, y.MaxTime))
 		})
 		for i := 1; i < len(ps); i++ {
 			_, last := ps[i-1].KeyRange()
-			if first, _ := ps[i].KeyRange(); bytes.Compare(last, first) >= 0 {
-				b.Fatalf("partition %d: parts %d and %d of its run overlap", p, i-1, i)
+			first, _ := ps[i].KeyRange()
+			if d := bytes.Compare(last, first); d > 0 {
+				b.Fatalf("partition %d: parts %d and %d of its run overlap in key", p, i-1, i)
+			} else if d == 0 && partEdgeTime(b, ps[i-1], true) > partEdgeTime(b, ps[i], false) {
+				b.Fatalf("partition %d: parts %d and %d of its run go back in time inside one key", p, i-1, i)
 			}
 		}
 	}
+}
+
+func partEdgeTime(b testing.TB, p *part.Part, last bool) int64 {
+	b.Helper()
+	idx := 0
+	if last {
+		idx = p.NumBlocks() - 1
+	}
+	var blk part.Block
+	if err := p.OpenBlock(idx, &blk); err != nil {
+		b.Fatal(err)
+	}
+	ref, ok := blk.Column(0, vec.KindInt)
+	if !ok {
+		b.Fatal("missing time column")
+	}
+	var col vec.Column
+	if err := blk.Decode(ref, &col); err != nil {
+		b.Fatal(err)
+	}
+	if last {
+		return col.Int(blk.Rows - 1)
+	}
+	return col.Int(0)
 }
 
 // runsOf counts the runs of a store's table.
