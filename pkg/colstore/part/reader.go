@@ -1257,10 +1257,11 @@ type Block struct {
 	MinTime int64
 	MaxTime int64
 
-	part  *Part
-	index int // of the block in the part
-	start int // offset of data in the part
-	data  []byte
+	part   *Part
+	index  int    // of the block in the part
+	start  int    // offset of block data in the part
+	length uint32 // byte length of block data in the part
+	data   []byte
 	// dir holds one entry per column, ordered by path id and kind, and stats
 	// the statistics and constant values the entries point to.
 	dir   []byte
@@ -1308,8 +1309,9 @@ func (p *Part) OpenBlock(i int, b *Block) error {
 	e := p.index[i*indexEntrySize:]
 	b.Rows, b.MinTime, b.MaxTime = p.BlockStats(i)
 	start := binary.LittleEndian.Uint64(e[20:])
-	b.part, b.index, b.start = p, i, int(start)
-	b.data = p.blocks[start : start+uint64(binary.LittleEndian.Uint32(e[28:]))]
+	length := binary.LittleEndian.Uint32(e[28:])
+	b.part, b.index, b.start, b.length = p, i, int(start), length
+	b.data = p.blocks[start : start+uint64(length)]
 	dir, err := p.directory(i, e)
 	if err != nil {
 		return err
@@ -1458,9 +1460,9 @@ func (b *Block) col(i int) *ColumnRef {
 		slot:   b.slot + uint32(i),
 	}
 	readStats(b.stats, binary.LittleEndian.Uint32(e[24:]), c)
-	if c.bad || c.Count <= 0 || c.Count > b.Rows || uint64(c.off)+uint64(c.length) > uint64(len(b.data)) ||
+	if c.bad || c.Count <= 0 || c.Count > b.Rows || uint64(c.off)+uint64(c.length) > uint64(b.length) ||
 		int(c.PathID) >= len(b.part.paths) || (c.flags&flagSparse == 0) != (c.Count == b.Rows) ||
-		(c.flags&flagSharedPresence != 0 && uint64(c.presenceOff)+uint64(c.presence) > uint64(len(b.data))) ||
+		(c.flags&flagSharedPresence != 0 && uint64(c.presenceOff)+uint64(c.presence) > uint64(b.length)) ||
 		(c.hasInlinePresence() &&
 			(c.enc == encDict && c.presence > c.head || c.flags&flagPaged != 0 && c.presence > c.front)) ||
 		c.flags&flagIndexed != 0 && !c.splitIndex() {

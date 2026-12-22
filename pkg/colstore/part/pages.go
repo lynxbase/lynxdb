@@ -245,18 +245,32 @@ type pageTable struct {
 }
 
 // parsePages parses the payload of a paged section into t, reusing its
-// slices, and reports whether it is sound: the table's checksum holds and
-// its sizes add up to the body.
-func parsePages(payload []byte, t *pageTable) bool {
-	src := payload
+// slices, and returns the byte offset of t.body within payload and whether
+// the section is sound: the table's checksum holds and its sizes add up to
+// the body.
+func parsePages(payload []byte, t *pageTable) (bodyOff uint32, ok bool) {
+	bodyOff, ok = parsePagesTable(payload, uint64(len(payload)), t)
+	if !ok {
+		return 0, false
+	}
+	t.body = payload[bodyOff:]
+
+	return bodyOff, true
+}
+
+// parsePagesTable parses the page table from the start of src (which may be a
+// prefix of a payload of payloadLen total bytes), verifies its checksum, and
+// checks that bodyOff + sum(t.sizes) == payloadLen.
+func parsePagesTable(src []byte, payloadLen uint64, t *pageTable) (bodyOff uint32, ok bool) {
+	orig := src
 	raw, n := binary.Uvarint(src)
 	if n <= 0 || raw > maxSectionSize {
-		return false
+		return 0, false
 	}
 	src = src[n:]
 	count, n := binary.Uvarint(src)
 	if n <= 0 || count == 0 || count > maxPages {
-		return false
+		return 0, false
 	}
 	src = src[n:]
 	t.raw = raw
@@ -264,7 +278,7 @@ func parsePages(payload []byte, t *pageTable) bool {
 	for i := uint64(0); i < 2*count; i++ {
 		v, n := binary.Uvarint(src)
 		if n <= 0 || v > maxSectionSize {
-			return false
+			return 0, false
 		}
 		src = src[n:]
 		if i < count {
@@ -274,22 +288,26 @@ func parsePages(payload []byte, t *pageTable) bool {
 		}
 	}
 	if len(src) < 4*int(count)+4 {
-		return false
+		return 0, false
 	}
 	for i := uint64(0); i < count; i++ {
 		t.crcs = append(t.crcs, binary.LittleEndian.Uint32(src[4*i:]))
 	}
-	tableLen := len(payload) - len(src) + 4*int(count)
-	if crc32.Checksum(payload[:tableLen], castagnoli) != binary.LittleEndian.Uint32(src[4*count:]) {
-		return false
+	tableLen := len(orig) - len(src) + 4*int(count)
+	if crc32.Checksum(orig[:tableLen], castagnoli) != binary.LittleEndian.Uint32(src[4*count:]) {
+		return 0, false
 	}
-	t.body = src[4*count+4:]
-	total := 0
-	for _, n := range t.sizes {
-		total += int(n)
+	off := uint64(tableLen + 4)
+	total := uint64(0)
+	for _, sz := range t.sizes {
+		total += uint64(sz)
 	}
+	if off+total != payloadLen {
+		return 0, false
+	}
+	t.body = nil
 
-	return total == len(t.body)
+	return uint32(off), true
 }
 
 // readPages decodes every page of the paged section at the start of src
@@ -297,7 +315,10 @@ func parsePages(payload []byte, t *pageTable) bool {
 // checksum of the chunk, which its reader takes, covers the pages read so.
 func readPages(src []byte, buf *[]byte, t *pageTable) (data, rest []byte, err error) {
 	payload, rest, stored, err := readBlob(src, buf)
-	if err != nil || !stored || !parsePages(payload, t) {
+	if err != nil || !stored {
+		return nil, nil, ErrCorrupt
+	}
+	if _, ok := parsePages(payload, t); !ok {
 		return nil, nil, ErrCorrupt
 	}
 	// The payload lies in src, so buf is free to take the pages.
@@ -444,6 +465,11 @@ func (b *Block) TextOf(ref *ColumnRef, ids []uint32, dst *vec.Column) (read, pag
 		b.advise(b.spans)
 	}
 	chunk := b.data[ref.off : ref.off+ref.length]
+
+	return b.textOfChunk(ref, chunk, ids, dst)
+}
+
+func (b *Block) textOfChunk(ref *ColumnRef, chunk []byte, ids []uint32, dst *vec.Column) (read, pages int, err error) {
 	if !b.checkedFront(ref, chunk) {
 		return 0, 0, ErrCorrupt
 	}
@@ -475,11 +501,16 @@ func (b *Block) TextOf(ref *ColumnRef, ids []uint32, dst *vec.Column) (read, pag
 		return 0, 0, err
 	}
 	d.ints = lens
-	payload, _, stored, err := readBlob(rest, nil)
+	payload, afterBlob, stored, err := readBlob(rest, nil)
 	t := &d.pages
-	if err != nil || !stored || !parsePages(payload, t) {
+	if err != nil || !stored {
 		return 0, 0, ErrCorrupt
 	}
+	bodyOff, ok := parsePages(payload, t)
+	if !ok {
+		return 0, 0, ErrCorrupt
+	}
+	frontBodyOff := uint32(len(chunk)-len(rest)) + uint32(len(rest)-len(afterBlob)-len(payload)) + bodyOff
 	// The value of each id: its row among the rows that hold one, for a
 	// sparse flat chunk.
 	vals := d.vals[:0]
@@ -501,7 +532,7 @@ func (b *Block) TextOf(ref *ColumnRef, ids []uint32, dst *vec.Column) (read, pag
 	// read, unless the whole chunk was.
 	if b.part.readAhead != nil && b.part.advised[ref.slot>>6].Load()&(1<<(ref.slot&63)) == 0 {
 		spans, first, k := b.spans[:0], 0, 0
-		at := uint32(cap(b.data) - cap(t.body))
+		at := ref.off + frontBodyOff
 		for pg, n := range t.values {
 			end := first + int(n)
 			if k < len(vals) && int(vals[k]) < end {

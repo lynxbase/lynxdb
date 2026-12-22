@@ -901,7 +901,7 @@ func (c *mergeCursor) runDecodeJobs(acquireCore func() (func(), bool), decodeByt
 	for k := 1; k < numWorkers; k++ {
 		wb := decodeBlockPool.Get()
 		wb.Rows, wb.MinTime, wb.MaxTime = c.blk.Rows, c.blk.MinTime, c.blk.MaxTime
-		wb.part, wb.index, wb.start = c.blk.part, c.blk.index, c.blk.start
+		wb.part, wb.index, wb.start, wb.length = c.blk.part, c.blk.index, c.blk.start, c.blk.length
 		wb.data, wb.dir, wb.stats = c.blk.data, c.blk.dir, c.blk.stats
 		wb.slot, wb.noAhead = c.blk.slot, true
 		wb.d = &wb.ownD
