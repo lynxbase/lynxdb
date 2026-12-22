@@ -60,18 +60,66 @@ func TestColumnPruningReachesMultiInputAndWindowNodes(t *testing.T) {
 			scans: func(root ir.Node) []*ir.Scan {
 				return []*ir.Scan{root.(*ir.Project).Input.(*ir.Window).Input.(*ir.Scan)}
 			},
-			want: []string{"ServiceName", "_time"},
+			// The window's output cnt is kept required upstream: an output
+			// replaces one field and leaves its object children in place.
+			want: []string{"ServiceName", "_time", "cnt"},
 		},
 		{
-			name: "fill null",
+			name: "window aggregate argument",
+			root: &ir.Project{Names: []string{"bytes"}, Input: &ir.Window{
+				Input: scan(),
+				Funcs: []ir.NamedAgg{{Name: "bytes", Agg: &ir.AggCall{Func: ir.MustFunc("sum"), Args: []ir.Expr{field("bytes")}, T: ir.Float}}},
+			}},
+			scans: func(root ir.Node) []*ir.Scan {
+				return []*ir.Scan{root.(*ir.Project).Input.(*ir.Window).Input.(*ir.Scan)}
+			},
+			want: []string{"_time", "bytes"},
+		},
+		{
+			name: "join residual only",
+			root: &ir.Project{Names: []string{"tier"}, Input: &ir.Join{
+				Left: scan(), Right: scan(), Kind: ir.JoinLeft, MaxMatches: 1,
+				LeftKeys: []ir.Expr{field("ServiceName")}, RightKeys: []ir.Expr{field("ServiceName")},
+				Cond: &ir.Binary{Op: ir.OpGt, L: field("bytes"), R: &ir.Literal{V: int64(1), T: ir.Int}},
+			}},
+			scans: func(root ir.Node) []*ir.Scan { return []*ir.Scan{root.(*ir.Project).Input.(*ir.Join).Left.(*ir.Scan)} },
+			want:  []string{"ServiceName", "_time", "bytes", "tier"},
+		},
+		{
+			name: "union by time reads the child's renamed time",
+			root: &ir.Project{Names: []string{"tier"}, Input: &ir.Union{Mode: ir.UnionByTime, Sources: []ir.Node{
+				&ir.RenameColumns{Input: scan(), Renames: []ir.Rename{{From: "event_ts", To: ir.TimeColumn}}},
+				scan(),
+			}}},
+			scans: func(root ir.Node) []*ir.Scan {
+				u := root.(*ir.Project).Input.(*ir.Union)
+				return []*ir.Scan{u.Sources[0].(*ir.RenameColumns).Input.(*ir.Scan)}
+			},
+			want: []string{"_time", "event_ts", "tier"},
+		},
+		{
+			// The fill target is not read above, so the node is removed and
+			// its scan reads neither the target nor its expression's inputs.
+			name: "fill null unused target",
 			root: &ir.Project{Names: []string{"x"}, Input: &ir.FillNull{
 				Input:  scan(),
-				Fields: []ir.Assign{{Name: "tier", Expr: &ir.Literal{V: "none", T: ir.String}}},
+				Fields: []ir.Assign{{Name: "tier", Expr: field("other")}},
+			}},
+			scans: func(root ir.Node) []*ir.Scan {
+				return []*ir.Scan{root.(*ir.Project).Input.(*ir.Scan)}
+			},
+			want: []string{"_time", "x"},
+		},
+		{
+			name: "fill null read target",
+			root: &ir.Project{Names: []string{"tier"}, Input: &ir.FillNull{
+				Input:  scan(),
+				Fields: []ir.Assign{{Name: "tier", Expr: field("other")}},
 			}},
 			scans: func(root ir.Node) []*ir.Scan {
 				return []*ir.Scan{root.(*ir.Project).Input.(*ir.FillNull).Input.(*ir.Scan)}
 			},
-			want: []string{"_time", "tier", "x"},
+			want: []string{"_time", "other", "tier"},
 		},
 	}
 	for _, c := range cases {

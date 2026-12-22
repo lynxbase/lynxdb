@@ -39,6 +39,11 @@ func (s colSet) clone() colSet {
 // for that side's own columns; the keys and the condition are read from both
 // sides. Passing a column to both sides is safe; omitting one is not.
 func joinSideCols(req colSet, qualifier string, keys []ir.Expr, cond ir.Expr) colSet {
+	// `fields b` names the whole right side: its columns are not known to be
+	// the qualified names requested, so the side keeps every column.
+	if qualifier != "" && req[qualifier] {
+		return nil
+	}
 	s := make(colSet, len(req))
 	for c := range req {
 		s[c] = true
@@ -226,10 +231,10 @@ func prune(n ir.Node, req colSet) ir.Node {
 		if !req.all() {
 			// Clone: the parent's set must not lose the window's outputs or
 			// gain its inputs.
+			// Window outputs are not removed: an output replaces one field
+			// and leaves its object children (`http.path`) in place, so the
+			// input must keep providing them.
 			in = req.clone()
-			for _, f := range x.Funcs {
-				delete(in, f.Name)
-			}
 			for _, p := range x.PartitionBy {
 				in = in.addCols(p.Expr)
 			}
@@ -240,8 +245,24 @@ func prune(n ir.Node, req colSet) ir.Node {
 	case *ir.FillNull:
 		// Without fields it fills every column, so the scan reads all.
 		if !req.all() && len(x.Fields) > 0 {
-			in = req
+			var kept []ir.Assign
 			for _, f := range x.Fields {
+				if colNeeded(req, f.Name) {
+					kept = append(kept, f)
+				}
+			}
+			if len(kept) == 0 {
+				// No fill target is read: the node computes nothing needed.
+				return prune(x.Input, req)
+			}
+			if len(kept) < len(x.Fields) {
+				cp := *x
+				cp.Fields = kept
+				x = &cp
+				n = x
+			}
+			in = req
+			for _, f := range kept {
 				in = in.addCols(&ir.FieldRef{Name: f.Name, T: ir.Any})
 				in = in.addCols(f.Expr)
 			}
@@ -279,17 +300,34 @@ func prune(n ir.Node, req colSet) ir.Node {
 		// If a child Aggregate dropped unreferenced aggregates, drop those
 		// removed columns from intermediate Project and RenameColumns nodes so
 		// closed-schema validation and columnar translation stay valid.
+		// Only a name the pruning removed is taken out: a name the child never
+		// produced is left as the plan wrote it.
 		if s := pruned.Schema(); !s.Open {
+			orig := ins[0].Schema()
+			gone := func(name string) bool {
+				if orig.Open {
+					return false
+				}
+				_, wasIn := orig.Resolve(name)
+				_, isIn := s.Resolve(name)
+				return wasIn && !isIn
+			}
 			switch p := out.(type) {
 			case *ir.Project:
-				if !p.Drop && !hasPattern(p.Names) {
+				if !hasPattern(p.Names) {
 					kept := make([]string, 0, len(p.Names))
 					for _, name := range p.Names {
-						if _, ok := s.Resolve(name); ok {
+						if !gone(name) {
 							kept = append(kept, name)
 						}
 					}
-					if len(kept) > 0 && len(kept) < len(p.Names) {
+					switch {
+					case len(kept) == 0:
+						// Every name the projection lists was pruned away. An
+						// exclusion then drops nothing, and an inclusion reads
+						// nothing from this input, so it is a no-op either way.
+						out = pruned
+					case len(kept) < len(p.Names):
 						cp := *p
 						cp.Names = kept
 						out = &cp
@@ -337,12 +375,15 @@ func prune(n ir.Node, req colSet) ir.Node {
 	return n.WithInputs(nins)
 }
 
+// colNeeded reports whether an output named name is read. A required object
+// field (`http`) reads its children (`http.path`) too, and a required child
+// reads the object it sits under.
 func colNeeded(req colSet, name string) bool {
 	if req[name] {
 		return true
 	}
 	for c := range req {
-		if hasObjectPrefix(c, name) {
+		if hasObjectPrefix(c, name) || hasObjectPrefix(name, c) {
 			return true
 		}
 	}
