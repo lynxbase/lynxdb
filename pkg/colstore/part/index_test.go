@@ -2,20 +2,27 @@ package part
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"hash/crc32"
 	"math"
 	"math/rand"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
+	"github.com/lynxbase/lynxdb/internal/benchdata"
 	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
 	"github.com/lynxbase/lynxdb/pkg/colstore/tokenfilter"
 	"github.com/lynxbase/lynxdb/pkg/colstore/variant"
+	"github.com/lynxbase/lynxdb/pkg/mem"
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
 
@@ -999,4 +1006,759 @@ func TestWordIndexOrWords(t *testing.T) {
 			}
 		})
 	}
+}
+
+// buildMultiSectionOTelPart builds a 16K-row OTel-shaped part whose flat body
+// column produces a multi-section (S >= 4) Zstd-compressed WordIndex.
+func buildMultiSectionOTelPart(t testing.TB, rows int) []byte {
+	t.Helper()
+	batch := shred.NewBatch(shred.Options{})
+	rng := rand.New(rand.NewSource(101))
+	base := int64(1_700_000_000e9)
+	var sb strings.Builder
+	for i := range rows {
+		sb.Reset()
+		sb.WriteString(`{"body":"`)
+		for k := range 8 {
+			w := (i/16 + k*7 + rng.Intn(4)) % 256
+			fmt.Fprintf(&sb, "tok%03d ", w)
+		}
+		if i%3 == 0 {
+			sb.WriteString("error ")
+		}
+		if i%5 == 0 {
+			sb.WriteString("failed ")
+		}
+		if i%7 == 0 {
+			sb.WriteString("timeout ")
+		}
+		for range 16 {
+			fmt.Fprintf(&sb, "%016x ", rng.Uint64())
+		}
+		sb.WriteString(`"}`)
+		if err := batch.AddJSON([]byte(sb.String()), base+int64(i)*1_000_000); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var buf bytes.Buffer
+	w := NewWriter(&buf, Options{Level: LevelCompact})
+	if err := w.WriteBatch(batch); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	return bytes.Clone(buf.Bytes())
+}
+
+// buildGroupedMultiSectionPart builds a 16K-row templated part whose grouped
+// WordIndex has enough distinct listed words over groups to partition into
+// S >= 2 mini-sections plus a dedicated group-codes section.
+func buildGroupedMultiSectionPart(t testing.TB) []byte {
+	t.Helper()
+	const rows = 16384
+	const nTemplates = 1200
+	rng := rand.New(rand.NewSource(202))
+	templates := make([]string, nTemplates)
+	for i := range templates {
+		var sb strings.Builder
+		fmt.Fprintf(&sb, "tpl%04d ", i)
+		for k := range 8 {
+			fmt.Fprintf(&sb, "gw%03d ", (i*7+k*31+i/10)%300)
+		}
+		templates[i] = sb.String()
+	}
+	batch := shred.NewBatch(shred.Options{})
+	base := int64(1_700_000_000e9)
+	var sb strings.Builder
+	for i := range rows {
+		sb.Reset()
+		sb.WriteString(`{"line":"`)
+		// Skewed template choice so word row counts span many distinct tiers
+		// while keeping distinct row-word sets (groups) well below rows/4.
+		tpl := int(math.Pow(rng.Float64(), 1.6) * float64(nTemplates))
+		if tpl >= nTemplates {
+			tpl = nTemplates - 1
+		}
+		sb.WriteString(templates[tpl])
+		fmt.Fprintf(&sb, "req%d ", i)
+		for range 16 {
+			fmt.Fprintf(&sb, "%016x ", rng.Uint64())
+		}
+		sb.WriteString(`"}`)
+		if err := batch.AddJSON([]byte(sb.String()), base+int64(i)*1_000_000); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var buf bytes.Buffer
+	w := NewWriter(&buf, Options{Level: LevelCompact})
+	if err := w.WriteBatch(batch); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	return bytes.Clone(buf.Bytes())
+}
+
+func TestWordIndexMiniSectionsParityAndFrequencyOrder(t *testing.T) {
+	t.Parallel()
+	// 1. Flat 16K-row OTel-shaped multi-section (S >= 4) part.
+	raw := buildMultiSectionOTelPart(t, 16384)
+	p, err := Open(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.CompatFlags()&CompatIndexDirLen == 0 {
+		t.Fatalf("expected CompatIndexDirLen set, got compatFlags=%#x", p.CompatFlags())
+	}
+	checkIndexes(t, p)
+
+	var b Block
+	if err := p.OpenBlock(0, &b); err != nil {
+		t.Fatal(err)
+	}
+	id, _ := p.PathID("body")
+	ref, ok := b.Column(id, vec.KindString)
+	if !ok || ref.index == 0 || ref.indexDir == 0 {
+		t.Fatalf("unexpected body ref: ok=%v index=%d indexDir=%d", ok, ref.index, ref.indexDir)
+	}
+	var x WordIndex
+	if ok, err := b.WordIndex(ref, &x); err != nil || !ok {
+		t.Fatalf("WordIndex: ok=%v err=%v", ok, err)
+	}
+	if x.Sections() < 4 {
+		t.Fatalf("expected >= 4 mini-sections on 16K OTel block, got %d", x.Sections())
+	}
+	// Verify descending frequency tier ordering: min rows in section k >= max rows in section k+1.
+	minRows := make([]int, x.Sections())
+	maxRows := make([]int, x.Sections())
+	for k := range minRows {
+		minRows[k] = math.MaxInt
+	}
+	for w := range x.Words() {
+		sec := x.wordSection(w)
+		r := x.Rows(w)
+		minRows[sec] = min(minRows[sec], r)
+		maxRows[sec] = max(maxRows[sec], r)
+	}
+	for k := 0; k+1 < x.Sections(); k++ {
+		if minRows[k] < maxRows[k+1] {
+			t.Fatalf("section %d minRows=%d < section %d maxRows=%d (not frequency-ordered)",
+				k, minRows[k], k+1, maxRows[k+1])
+		}
+	}
+	// Verify AppendRange and OrWords across words spanning multiple sections.
+	lo, hi := x.FindPrefix([]byte("tok0"))
+	if hi-lo < 10 {
+		t.Fatalf("expected >= 10 words matching prefix tok0, got [%d,%d)", lo, hi)
+	}
+	gotRange, err := x.AppendRange(lo, hi, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantBM := make(vec.Bitmap, vec.BitmapWords(x.Universe()))
+	var ids []int
+	for w := lo; w < hi; w++ {
+		ids = append(ids, w)
+		rows, err := x.AppendList(w, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, r := range rows {
+			wantBM.Set(int(r))
+		}
+	}
+	if !slices.Equal(gotRange, wantBM.AppendSet(nil)) {
+		t.Fatalf("AppendRange mismatch across sections: got %d rows, want %d", len(gotRange), wantBM.Count())
+	}
+	gotBM := make(vec.Bitmap, vec.BitmapWords(x.Universe()))
+	if err := x.OrWords(ids, gotBM); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(gotBM, wantBM) {
+		t.Fatalf("OrWords mismatch across sections: got %d rows, want %d", gotBM.Count(), wantBM.Count())
+	}
+	// Verify exact AddUsage accounting including multi-section RawBytes.
+	var u Usage
+	if err := p.AddUsage(&u, anyPath); err != nil {
+		t.Fatal(err)
+	}
+	bodyU := u.Columns[ColumnKey{Path: "body", Kind: vec.KindString}]
+	if bodyU.Sections["index.directory"].Bytes != int64(ref.indexDir) {
+		t.Fatalf("usage index.directory=%d, want %d", bodyU.Sections["index.directory"].Bytes, ref.indexDir)
+	}
+	if bodyU.Sections["index.lists"].Bytes+bodyU.Sections["index.directory"].Bytes != int64(ref.index) {
+		t.Fatalf("usage lists+dir=%d, want %d",
+			bodyU.Sections["index.lists"].Bytes+bodyU.Sections["index.directory"].Bytes, ref.index)
+	}
+	if err := x.buildSectionOffs(); err != nil {
+		t.Fatal(err)
+	}
+	var wantRaw int64
+	for k := range x.Sections() {
+		wantRaw += int64(x.secDescs[k].rawLen)
+	}
+	if bodyU.Sections["index.lists"].RawBytes != wantRaw {
+		t.Fatalf("usage index.lists.RawBytes=%d, want %d", bodyU.Sections["index.lists"].RawBytes, wantRaw)
+	}
+
+	// 2. Grouped multi-section block (S >= 2 + dedicated group-codes section).
+	gRaw := buildGroupedMultiSectionPart(t)
+	gp, err := Open(gRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkIndexes(t, gp)
+	if err := gp.OpenBlock(0, &b); err != nil {
+		t.Fatal(err)
+	}
+	gid, _ := gp.PathID("line")
+	gref, ok := b.Column(gid, vec.KindString)
+	if !ok || gref.index == 0 {
+		t.Fatalf("missing grouped line column: ok=%v gref=%+v", ok, gref)
+	}
+	if ok, err := b.WordIndex(gref, &x); err != nil || !ok {
+		t.Fatalf("grouped WordIndex: ok=%v err=%v", ok, err)
+	}
+	if x.groups == 0 || x.Sections() < 2 || !x.hasCodesSec {
+		t.Fatalf("expected grouped multi-section index, got groups=%d S=%d hasCodesSec=%v",
+			x.groups, x.Sections(), x.hasCodesSec)
+	}
+	// Verify OrWords and AppendRange on grouped multi-section block.
+	glo, ghi := x.FindPrefix([]byte("gw"))
+	if ghi-glo < 4 {
+		t.Fatalf("expected >= 4 grouped words matching gw, got [%d,%d)", glo, ghi)
+	}
+	gRange, err := x.AppendRange(glo, ghi, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gWant := make(vec.Bitmap, vec.BitmapWords(x.Universe()))
+	var gIDs []int
+	for w := glo; w < ghi; w++ {
+		gIDs = append(gIDs, w)
+		rows, err := x.AppendList(w, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, r := range rows {
+			gWant.Set(int(r))
+		}
+	}
+	if !slices.Equal(gRange, gWant.AppendSet(nil)) {
+		t.Fatalf("grouped AppendRange mismatch: got %d, want %d", len(gRange), gWant.Count())
+	}
+	gGot := make(vec.Bitmap, vec.BitmapWords(x.Universe()))
+	if err := x.OrWords(gIDs, gGot); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(gGot, gWant) {
+		t.Fatalf("grouped OrWords mismatch: got %d, want %d", gGot.Count(), gWant.Count())
+	}
+
+	// 3. Small S == 1 block has flagIndexSections clear and Sections() == 1.
+	smallDocs := make([]string, 4096)
+	smallWords := []string{"alpha", "beta", "gamma", "delta"}
+	for i := range smallDocs {
+		smallDocs[i] = fmt.Sprintf(`{"text":"%s %s row%d %s"}`,
+			smallWords[i%4], smallWords[(i*3)%4], i, strings.Repeat("pad ", 8+i%4))
+	}
+	sp := buildTuned(t, smallDocs, 4096, Options{Codec: CodecNone}, func(w *Writer) {
+		w.pagedFrom, w.columnBytes = 4096, 1024
+	})
+	if err := sp.OpenBlock(0, &b); err != nil {
+		t.Fatal(err)
+	}
+	sid, _ := sp.PathID("text")
+	sref, _ := b.Column(sid, vec.KindString)
+	if ok, err := b.WordIndex(sref, &x); err != nil || !ok {
+		t.Fatalf("small WordIndex: ok=%v err=%v", ok, err)
+	}
+	if x.Sections() != 1 || x.secCount != 0 {
+		t.Fatalf("expected S==1 on small block, got Sections=%d secCount=%d", x.Sections(), x.secCount)
+	}
+	checkIndexes(t, sp)
+
+	// 4. Realistic benchdata Bluesky 32K multi-block store parity + zero unaccounted usage.
+	bsData := benchdata.New(1, 5000).Append(nil, 32768)
+	bsRaw := encodeNDJSON(t, bsData, 16384, Options{
+		Ordered: true, SortKey: []string{"kind", "commit.operation", "commit.collection", "did"},
+	}, "time_us")
+	bsp, err := Open(bsRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkIndexes(t, bsp)
+	var bsu Usage
+	if err := bsp.AddUsage(&bsu, anyPath); err != nil {
+		t.Fatal(err)
+	}
+	if bsu.Regions["directories.unaccounted"] != 0 || bsu.Regions["blocks.unaccounted"] != 0 {
+		t.Fatalf("unexpected unaccounted bytes in Bluesky usage: %+v", bsu.Regions)
+	}
+}
+
+func TestWordIndexMiniSectionCorruptionIsolation(t *testing.T) {
+	t.Parallel()
+	raw := buildMultiSectionOTelPart(t, 16384)
+	p, err := Open(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var b Block
+	if err := p.OpenBlock(0, &b); err != nil {
+		t.Fatal(err)
+	}
+	id, _ := p.PathID("body")
+	ref, _ := b.Column(id, vec.KindString)
+	var x WordIndex
+	if ok, err := b.WordIndex(ref, &x); err != nil || !ok || x.Sections() < 4 {
+		t.Fatalf("expected multi-section index, ok=%v err=%v S=%d", ok, err, x.Sections())
+	}
+
+	// Pick one word in section 0 and one word in section 2.
+	wordSec0, wordSec2 := -1, -1
+	for w := range x.Words() {
+		switch x.wordSection(w) {
+		case 0:
+			if wordSec0 < 0 {
+				wordSec0 = w
+			}
+		case 2:
+			if wordSec2 < 0 {
+				wordSec2 = w
+			}
+		}
+	}
+	if wordSec0 < 0 || wordSec2 < 0 {
+		t.Fatalf("missing words in section 0 (%d) or 2 (%d)", wordSec0, wordSec2)
+	}
+	wantSec0, err := x.AppendList(wordSec0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Corrupt a byte strictly inside section 2.
+	sec2Off, sec2End := x.listSectionSpan(2)
+	bad := slices.Clone(raw)
+	bad[b.start+int((sec2Off+sec2End)/2)] ^= 0x55
+	q, err := Open(bad)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var qb Block
+	if err := q.OpenBlock(0, &qb); err != nil {
+		t.Fatal(err)
+	}
+	qref, _ := qb.Column(id, vec.KindString)
+	var qx WordIndex
+	if ok, err := qb.WordIndex(qref, &qx); err != nil || !ok {
+		t.Fatalf("WordIndex open should succeed with corrupt section 2: ok=%v err=%v", ok, err)
+	}
+	gotSec0, err := qx.AppendList(wordSec0, nil)
+	if err != nil || !slices.Equal(gotSec0, wantSec0) {
+		t.Fatalf("reading uncorrupted section 0 failed: err=%v len=%d want=%d", err, len(gotSec0), len(wantSec0))
+	}
+	if _, err := qx.AppendList(wordSec2, nil); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("reading corrupted section 2 returned %v, want ErrCorrupt", err)
+	}
+
+	// Corrupt a wordSec nibble to an out-of-range section index (with valid dirCRC).
+	// Use a grouped block with S < 16 so section index 15 is strictly out of range.
+	gRaw := buildGroupedMultiSectionPart(t)
+	gp, err := Open(gRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := gp.OpenBlock(0, &b); err != nil {
+		t.Fatal(err)
+	}
+	gid, _ := gp.PathID("line")
+	gref, _ := b.Column(gid, vec.KindString)
+	if ok, err := b.WordIndex(gref, &x); err != nil || !ok || x.Sections() >= maxListSections {
+		t.Fatalf("expected grouped index with 2 <= S < 16, ok=%v err=%v S=%d", ok, err, x.Sections())
+	}
+	// Corrupt dedicated group-codes section: directory counts still work, list read fails.
+	codesOff, codesEnd := x.listSectionSpan(x.Sections())
+	badCodes := slices.Clone(gRaw)
+	badCodes[b.start+int((codesOff+codesEnd)/2)] ^= 0x33
+	gcp, err := Open(badCodes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := gcp.OpenBlock(0, &qb); err != nil {
+		t.Fatal(err)
+	}
+	gcref, _ := qb.Column(gid, vec.KindString)
+	if ok, err := qb.WordIndex(gcref, &qx); err != nil || !ok {
+		t.Fatalf("grouped WordIndex open should succeed with corrupt codes section: ok=%v err=%v", ok, err)
+	}
+	if qx.Rows(0) <= 0 {
+		t.Fatalf("expected valid directory row count, got %d", qx.Rows(0))
+	}
+	if _, err := qx.AppendList(0, nil); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("reading list with corrupt group-codes section returned %v, want ErrCorrupt", err)
+	}
+
+	// Out-of-range nibble in wordSec (with recomputed dirCRC) must fail buildSectionOffs with ErrCorrupt.
+	badNibble := slices.Clone(gRaw)
+	dirStart := b.start + int(gref.off+gref.length+gref.index-gref.indexDir)
+	dirEnd := b.start + int(gref.off+gref.length+gref.index)
+	dirBuf := badNibble[dirStart:dirEnd]
+	wordBytes := int(binary.LittleEndian.Uint32(dirBuf[len(dirBuf)-indexTrailer+8:]))
+	words := int(binary.LittleEndian.Uint32(dirBuf[len(dirBuf)-indexTrailer:]))
+	wordSecOff := wordBytes + words*wordEntry
+	dirBuf[wordSecOff] = 0xff // section 15 >= x.Sections()
+	binary.LittleEndian.PutUint32(dirBuf[len(dirBuf)-4:], crc32.Checksum(dirBuf[:len(dirBuf)-4], castagnoli))
+	gnp, err := Open(badNibble)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := gnp.OpenBlock(0, &qb); err != nil {
+		t.Fatal(err)
+	}
+	gnref, _ := qb.Column(gid, vec.KindString)
+	if ok, err := qb.WordIndex(gnref, &qx); err != nil || !ok {
+		t.Fatalf("WordIndex open failed before list read: ok=%v err=%v", ok, err)
+	}
+	if _, err := qx.AppendList(0, nil); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("out-of-range wordSec nibble returned %v, want ErrCorrupt", err)
+	}
+}
+
+func TestWordIndexMiniSectionsConcurrent(t *testing.T) {
+	t.Parallel()
+	raw := buildMultiSectionOTelPart(t, 16384)
+	p, err := Open(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, _ := p.PathID("body")
+	var baseBlk Block
+	if err := p.OpenBlock(0, &baseBlk); err != nil {
+		t.Fatal(err)
+	}
+	baseRef, _ := baseBlk.Column(id, vec.KindString)
+	var baseX WordIndex
+	if ok, err := baseBlk.WordIndex(baseRef, &baseX); err != nil || !ok || baseX.Sections() < 4 {
+		t.Fatalf("expected multi-section index, ok=%v err=%v S=%d", ok, err, baseX.Sections())
+	}
+	// Precompute expected posting lists for one word per section.
+	secWord := make([]int, baseX.Sections())
+	for k := range secWord {
+		secWord[k] = -1
+	}
+	for w := range baseX.Words() {
+		sec := baseX.wordSection(w)
+		if secWord[sec] < 0 {
+			secWord[sec] = w
+		}
+	}
+	want := make([][]uint32, baseX.Sections())
+	for k, w := range secWord {
+		got, err := baseX.AppendList(w, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want[k] = got
+	}
+
+	for range 3 {
+		p.Recheck()
+		var wg sync.WaitGroup
+		for g := range baseX.Sections() {
+			wg.Add(1)
+			go func(sec int) {
+				defer wg.Done()
+				var b Block
+				if err := p.OpenBlock(0, &b); err != nil {
+					t.Errorf("OpenBlock: %v", err)
+
+					return
+				}
+				ref, _ := b.Column(id, vec.KindString)
+				var x WordIndex
+				if ok, err := b.WordIndex(ref, &x); err != nil || !ok {
+					t.Errorf("WordIndex: ok=%v err=%v", ok, err)
+
+					return
+				}
+				got, err := x.AppendList(secWord[sec], nil)
+				if err != nil || !slices.Equal(got, want[sec]) {
+					t.Errorf("sec %d: err=%v len=%d want=%d", sec, err, len(got), len(want[sec]))
+				}
+				b.Release()
+			}(g)
+		}
+		wg.Wait()
+	}
+}
+
+func TestWordIndexMiniSectionBudget(t *testing.T) {
+	t.Parallel()
+	raw := buildMultiSectionOTelPart(t, 16384)
+	p, err := Open(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, _ := p.PathID("body")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	budget := mem.NewBudget(1<<20, cancel)
+	ctx = mem.WithBudget(ctx, budget)
+
+	var b Block
+	b.SetContext(ctx)
+	if err := p.OpenBlock(0, &b); err != nil {
+		t.Fatal(err)
+	}
+	ref, _ := b.Column(id, vec.KindString)
+	x, err := b.Words(ref)
+	if err != nil || x == nil || x.Sections() < 4 {
+		t.Fatalf("Words: x=%v err=%v", x, err)
+	}
+	if budget.Used() != 0 {
+		t.Fatalf("directory open charged %d bytes, want 0", budget.Used())
+	}
+	hotIdx, ok := x.Find([]byte("error"))
+	if !ok {
+		t.Fatal("error not listed")
+	}
+	if _, err := x.AppendList(hotIdx, nil); err != nil {
+		t.Fatal(err)
+	}
+	usedOne := budget.Used()
+	var totalRaw int64
+	for k := range x.Sections() {
+		totalRaw += int64(x.secDescs[k].rawLen)
+	}
+	if usedOne <= 0 || usedOne >= totalRaw/2 {
+		t.Fatalf("single-section budget Used=%d, want (0, %d) (totalRaw=%d)", usedOne, totalRaw/2, totalRaw)
+	}
+	b.Release()
+	if budget.Used() != 0 {
+		t.Fatalf("budget.Used()=%d after Block.Release, want 0", budget.Used())
+	}
+
+	// Tight budget smaller than a single section must return *mem.LimitError.
+	tightCtx, tightCancel := context.WithCancel(context.Background())
+	defer tightCancel()
+	tightBudget := mem.NewBudget(128, tightCancel)
+	tightCtx = mem.WithBudget(tightCtx, tightBudget)
+	var tb Block
+	tb.SetContext(tightCtx)
+	if err := p.OpenBlock(0, &tb); err != nil {
+		t.Fatal(err)
+	}
+	tref, _ := tb.Column(id, vec.KindString)
+	tx, err := tb.Words(tref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = tx.AppendList(hotIdx, nil)
+	tb.Release()
+	var limitErr *mem.LimitError
+	if !errors.As(err, &limitErr) {
+		t.Fatalf("tight budget AppendList returned %v, want *mem.LimitError", err)
+	}
+	if tightBudget.Used() != 0 {
+		t.Fatalf("tightBudget.Used()=%d after Release, want 0", tightBudget.Used())
+	}
+}
+
+func TestLegacyWordIndexAndCopyBlockUpgrade(t *testing.T) {
+	t.Parallel()
+	// 1. Existing legacy v1 fixtures (without CompatIndexDirLen) open, read, and account cleanly.
+	for _, name := range []string{"format1_plain.part", "format1_dict.part"} {
+		raw, err := os.ReadFile(filepath.Join("testdata", name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		lp, err := Open(raw)
+		if err != nil {
+			t.Fatalf("%s: Open: %v", name, err)
+		}
+		if lp.CompatFlags()&CompatIndexDirLen != 0 {
+			t.Fatalf("%s unexpectedly sets CompatIndexDirLen", name)
+		}
+		checkIndexes(t, lp)
+		var u Usage
+		if err := lp.AddUsage(&u, anyPath); err != nil {
+			t.Fatalf("%s: AddUsage: %v", name, err)
+		}
+		if u.Regions["directories.unaccounted"] != 0 || u.Regions["blocks.unaccounted"] != 0 {
+			t.Fatalf("%s: unaccounted bytes %+v", name, u.Regions)
+		}
+	}
+
+	// 2. Merging a legacy part (CompatIndexDirLen unset, flagIndexed stats lacking indexDirLen)
+	// through copyBlock upgrades its directory stats to CompatIndexDirLen cleanly.
+	srcPart := buildTuned(t, pagedDocs(16384), 16384, Options{Ordered: true, SortKey: []string{"ts"}}, smallPages)
+	legacyRaw := stripCompatIndexDirLen(t, srcPart.data)
+	lp, err := Open(legacyRaw)
+	if err != nil {
+		t.Fatalf("Open legacy part: %v", err)
+	}
+	if lp.CompatFlags()&CompatIndexDirLen != 0 {
+		t.Fatal("legacy part still has CompatIndexDirLen")
+	}
+	checkIndexes(t, lp)
+
+	var out bytes.Buffer
+	w := NewWriter(&out, Options{Ordered: true, SortKey: []string{"ts"}})
+	if err := Merge(w, []*Part{lp}, 16384); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if w.copied == 0 {
+		t.Fatal("expected copyBlock fast path during legacy merge")
+	}
+	mp, err := Open(out.Bytes())
+	if err != nil {
+		t.Fatalf("Open merged part: %v", err)
+	}
+	if mp.CompatFlags()&CompatIndexDirLen == 0 {
+		t.Fatal("merged part missing CompatIndexDirLen")
+	}
+	checkIndexes(t, mp)
+	var b Block
+	if err := mp.OpenBlock(0, &b); err != nil {
+		t.Fatal(err)
+	}
+	indexedFound := 0
+	for _, ref := range b.Columns() {
+		if ref.index > 0 {
+			indexedFound++
+			if ref.indexDir < indexTrailer || ref.indexDir > ref.index {
+				t.Fatalf("upgraded column has invalid indexDir=%d index=%d", ref.indexDir, ref.index)
+			}
+		}
+	}
+	if indexedFound == 0 {
+		t.Fatal("merged part has no indexed columns")
+	}
+	var mu Usage
+	if err := mp.AddUsage(&mu, anyPath); err != nil {
+		t.Fatal(err)
+	}
+	if mu.Regions["directories.unaccounted"] != 0 || mu.Regions["blocks.unaccounted"] != 0 {
+		t.Fatalf("merged legacy part has unaccounted bytes: %+v", mu.Regions)
+	}
+}
+
+// stripCompatIndexDirLen rewrites a part's block directories and trailer to
+// produce a valid legacy v1 part without CompatIndexDirLen (omitting the
+// indexDirLen uvarint from flagIndexed column stats).
+func stripCompatIndexDirLen(t *testing.T, raw []byte) []byte {
+	t.Helper()
+	p, err := Open(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Rebuild dirs without indexDirLen and patch SEC_BLOCK_INDEX dir offsets/CRCs
+	// plus SEC_TOTALS dirsLen and the 64-byte trailer.
+	var newDirs []byte
+	newIndex := slices.Clone(p.index)
+	for bi := range p.NumBlocks() {
+		e := p.index[bi*indexEntrySize:]
+		dir, err := p.directory(bi, e)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n, head := binary.Uvarint(dir)
+		ents := slices.Clone(dir[head : head+int(n)*dirEntrySize])
+		oldStats := dir[head+int(n)*dirEntrySize:]
+		var newStats []byte
+		for j := range int(n) {
+			ent := ents[j*dirEntrySize:]
+			oldOff := binary.LittleEndian.Uint32(ent[24:])
+			binary.LittleEndian.PutUint32(ent[24:], uint32(len(newStats)))
+			ref := ColumnRef{
+				Kind:   vec.Kind(ent[4]),
+				enc:    ent[5],
+				flags:  ent[6],
+				off:    binary.LittleEndian.Uint32(ent[12:]),
+				length: binary.LittleEndian.Uint32(ent[16:]),
+				crc:    binary.LittleEndian.Uint32(ent[20:]),
+			}
+			fullN := readStats(oldStats, oldOff, &ref, true)
+			if ref.bad || fullN <= 0 {
+				t.Fatalf("block %d col %d: bad stats", bi, j)
+			}
+			if ref.flags&flagIndexed != 0 {
+				// Strip the trailing indexDirLen uvarint (flagIndexed is never encConst).
+				dirVarintLen := uvarintLen(uint64(ref.indexDir))
+				newStats = append(newStats, oldStats[oldOff:int(oldOff)+fullN-dirVarintLen]...)
+			} else {
+				newStats = append(newStats, oldStats[oldOff:int(oldOff)+fullN]...)
+			}
+		}
+		var blkDir []byte
+		blkDir = binary.AppendUvarint(blkDir, n)
+		blkDir = append(blkDir, ents...)
+		blkDir = append(blkDir, newStats...)
+		ne := newIndex[bi*indexEntrySize:]
+		binary.LittleEndian.PutUint32(ne[40:], uint32(len(newDirs)))
+		binary.LittleEndian.PutUint32(ne[44:], uint32(len(blkDir)))
+		binary.LittleEndian.PutUint32(ne[48:], crc32.Checksum(blkDir, castagnoli))
+		newDirs = append(newDirs, blkDir...)
+	}
+
+	// Rebuild footer replacing SEC_BLOCK_INDEX and SEC_TOTALS.
+	oldFooter := raw[p.footerOff : p.footerOff+p.footerLen]
+	descs, err := parseSectionTable(oldFooter, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fb tlvFooterBuilder
+	for _, d := range descs {
+		switch d.id {
+		case secBlockIndex:
+			fb.addRaw(secBlockIndex, secRequired, newIndex)
+		case secTotals:
+			var totals []byte
+			totals = binary.AppendUvarint(totals, p.Rows)
+			totals = binary.AppendUvarint(totals, p.RawBytes)
+			totals = binary.AppendUvarint(totals, zigzag(p.MinTime))
+			totals = binary.AppendUvarint(totals, zigzag(p.MaxTime))
+			totals = binary.AppendUvarint(totals, uint64(p.dirsOff))
+			totals = binary.AppendUvarint(totals, uint64(len(newDirs)))
+			fb.addRaw(secTotals, secRequired, totals)
+		default:
+			payload := oldFooter[d.off : d.off+d.storedLen]
+			fb.sections = append(fb.sections, footerSection{
+				id: d.id, flags: d.flags, rawLen: d.rawLen, payload: payload,
+			})
+			if d.flags&secZstd != 0 {
+				fb.anyZstd = true
+			}
+		}
+	}
+	newFooter := fb.finish(nil)
+	var out []byte
+	out = append(out, raw[:p.dirsOff]...)
+	out = append(out, newDirs...)
+	footerOff := uint64(len(out))
+	out = append(out, newFooter...)
+	eof := footerOff + uint64(len(newFooter)) + trailerSize
+	var tr [trailerSize]byte
+	encodeTrailerV1(tr[:], trailerV1{
+		footerOff:       footerOff,
+		footerLen:       uint64(len(newFooter)),
+		hotTailOff:      computeHotTailOff(uint64(p.dirsOff), footerOff, eof),
+		compatFlags:     p.compatFlags &^ CompatIndexDirLen,
+		incompatFlags:   p.incompatFlags,
+		footerCRC:       crc32.Checksum(newFooter, castagnoli),
+		tokenUnicodeVer: p.tokenUnicodeVer,
+		dirsCRC:         crc32.Checksum(newDirs, castagnoli),
+	})
+	out = append(out, tr[:]...)
+
+	return out
 }

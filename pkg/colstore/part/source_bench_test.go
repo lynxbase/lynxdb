@@ -174,3 +174,164 @@ func BenchmarkRemoteDictFind(b *testing.B) {
 		b.ReportMetric(float64(nbytes)/float64(b.N), "fetched-B/op")
 	})
 }
+
+// BenchmarkRemoteWordIndexCounts measures cold UseCounts directory-only reads
+// over MockRemoteSource on a 16K-row multi-section OTel block, reporting GET
+// count, total fetched bytes, and lists bytes fetched (0).
+func BenchmarkRemoteWordIndexCounts(b *testing.B) {
+	raw := buildMultiSectionOTelPart(b, 16384)
+	local, err := Open(raw)
+	if err != nil {
+		b.Fatal(err)
+	}
+	hint := local.TailHint()
+	policy := remoteS3Policy()
+	ctx := context.Background()
+	bodyID, _ := local.PathID("body")
+
+	var lb Block
+	if err := local.OpenBlock(0, &lb); err != nil {
+		b.Fatal(err)
+	}
+	lref, _ := lb.Column(bodyID, vec.KindString)
+	ixAbsOff := int64(lb.start) + int64(lref.off+lref.length)
+	dirAbsOff := ixAbsOff + int64(lref.index-lref.indexDir)
+
+	src := newMockRemoteSource(raw, policy)
+	rp, err := OpenSource(ctx, src, hint)
+	if err != nil {
+		b.Fatal(err)
+	}
+	var rb Block
+	rb.SetContext(ctx)
+	if err := rp.OpenBlock(0, &rb); err != nil {
+		b.Fatal(err)
+	}
+	ref, _ := rb.Column(bodyID, vec.KindString)
+	var x WordIndex
+	src.resetStats()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		rb.Release()
+		rp.soundIndex[ref.slot>>6].Store(0)
+		rb.Ahead([]Want{{ID: bodyID, Use: UseCounts}})
+		ok, err := rb.WordIndex(ref, &x)
+		if err != nil || !ok {
+			b.Fatalf("WordIndex: ok=%v err=%v", ok, err)
+		}
+		idx, found := x.Find([]byte("error"))
+		if !found || x.Rows(idx) == 0 {
+			b.Fatal("error not found")
+		}
+	}
+	b.StopTimer()
+	rb.Release()
+	if leaked := src.CheckNoLeakedPins(); leaked != 0 {
+		b.Fatalf("leaked pins: %d", leaked)
+	}
+	var totalGets, totalBytes, totalListsBytes int64
+	src.mu.Lock()
+	totalGets = int64(len(src.gets))
+	totalBytes = src.bytesRead
+	for _, g := range src.gets {
+		lo := max(g.Off, ixAbsOff)
+		hi := min(g.Off+g.Len, dirAbsOff)
+		if hi > lo {
+			totalListsBytes += hi - lo
+		}
+	}
+	src.mu.Unlock()
+	b.ReportMetric(float64(totalGets)/float64(b.N), "gets/op")
+	b.ReportMetric(float64(totalBytes)/float64(b.N), "fetched-B/op")
+	b.ReportMetric(float64(totalListsBytes)/float64(b.N), "lists-B/op")
+}
+
+// BenchmarkWordIndexSingleWordDecompress measures cold single-word AppendList
+// decompression on a 16K-row multi-section block (local mmap and remote).
+func BenchmarkWordIndexSingleWordDecompress(b *testing.B) {
+	raw := buildMultiSectionOTelPart(b, 16384)
+	p, err := Open(raw)
+	if err != nil {
+		b.Fatal(err)
+	}
+	bodyID, _ := p.PathID("body")
+	var blk Block
+	if err := p.OpenBlock(0, &blk); err != nil {
+		b.Fatal(err)
+	}
+	ref, _ := blk.Column(bodyID, vec.KindString)
+	var x WordIndex
+	if ok, err := blk.WordIndex(ref, &x); err != nil || !ok {
+		b.Fatalf("WordIndex: ok=%v err=%v", ok, err)
+	}
+	tokIdx, ok := x.Find([]byte("tok010"))
+	if !ok {
+		b.Fatal("tok010 not found")
+	}
+	var dst []uint32
+	if dst, err = x.AppendList(tokIdx, dst[:0]); err != nil {
+		b.Fatal(err)
+	}
+	secLen := x.secDescs[x.wordSection(tokIdx)].storedLen
+
+	b.Run("local_mmap", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			x.offsReady = false
+			x.secLoaded = 0
+			var err error
+			dst, err = x.AppendList(tokIdx, dst[:0])
+			if err != nil {
+				b.Fatal(err)
+			}
+		}
+		b.ReportMetric(float64(secLen), "sec-B/op")
+		b.ReportMetric(float64(x.ListsSize()), "lists-B/op")
+	})
+
+	b.Run("remote_cold_section", func(b *testing.B) {
+		hint := p.TailHint()
+		policy := remoteS3Policy()
+		ctx := context.Background()
+		src := newMockRemoteSource(raw, policy)
+		rp, err := OpenSource(ctx, src, hint)
+		if err != nil {
+			b.Fatal(err)
+		}
+		var rb Block
+		rb.SetContext(ctx)
+		if err := rp.OpenBlock(0, &rb); err != nil {
+			b.Fatal(err)
+		}
+		rref, _ := rb.Column(bodyID, vec.KindString)
+		var rx WordIndex
+		if ok, err := rb.WordIndex(rref, &rx); err != nil || !ok {
+			b.Fatalf("WordIndex: ok=%v err=%v", ok, err)
+		}
+		secOff, secEnd := rx.listSectionSpan(rx.wordSection(tokIdx))
+		src.resetStats()
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			rb.evictOverlappingPins(secOff, secEnd)
+			rp.soundListSecs[rref.slot].Store(0)
+			rx.offsReady = false
+			rx.secLoaded = 0
+			var err error
+			dst, err = rx.AppendList(tokIdx, dst[:0])
+			if err != nil {
+				b.Fatal(err)
+			}
+		}
+		b.StopTimer()
+		rb.Release()
+		if leaked := src.CheckNoLeakedPins(); leaked != 0 {
+			b.Fatalf("leaked pins: %d", leaked)
+		}
+		_, _, _, totalBytes, _ := src.stats()
+		b.ReportMetric(float64(totalBytes)/float64(b.N), "fetched-B/op")
+		b.ReportMetric(float64(x.ListsSize()), "total-lists-B/op")
+	})
+}
