@@ -936,9 +936,11 @@ func TestRemoteWordIndexUseCountsAndMiniSectionIsolation(t *testing.T) {
 	if lx.Sections() < 4 {
 		t.Fatalf("expected >= 4 mini-sections, got %d", lx.Sections())
 	}
-	ixAbsOff := int64(lb.start) + int64(lref.off+lref.length)
-	dirAbsOff := ixAbsOff + int64(lref.index-lref.indexDir)
-	dirAbsEnd := ixAbsOff + int64(lref.index)
+	g := &local.groups[local.groupOf(0)]
+	dirAbsOff := int64(g.wordDirsOff) + int64(lref.wordDirOff)
+	dirAbsEnd := dirAbsOff + int64(lref.indexDir)
+	listsAbsOff := int64(g.wordListsOff)
+	listsAbsEnd := listsAbsOff + int64(g.wordListsLen)
 
 	// 1. UseCounts: 0 bytes of lists fetched, >= 70% byte reduction vs ref.index.
 	{
@@ -978,9 +980,9 @@ func TestRemoteWordIndexUseCountsAndMiniSectionIsolation(t *testing.T) {
 		src.mu.Unlock()
 
 		for _, g := range gets {
-			if g.Off < dirAbsOff && g.Off+g.Len > ixAbsOff {
+			if g.Off < listsAbsEnd && g.Off+g.Len > listsAbsOff {
 				t.Fatalf("UseCounts fetched lists bytes: GET [%d, %d) overlaps lists [%d, %d)",
-					g.Off, g.Off+g.Len, ixAbsOff, dirAbsOff)
+					g.Off, g.Off+g.Len, listsAbsOff, listsAbsEnd)
 			}
 		}
 		if len(gets) != 1 || gets[0].Off != dirAbsOff || gets[0].Off+gets[0].Len != dirAbsEnd {
@@ -1030,10 +1032,10 @@ func TestRemoteWordIndexUseCountsAndMiniSectionIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sec0Off, sec0End := lx.listSectionSpan(0)
-	sec0AbsOff, sec0AbsEnd := int64(lb.start)+int64(sec0Off), int64(lb.start)+int64(sec0End)
-	sec3Off, sec3End := lx.listSectionSpan(3)
-	sec3AbsOff, sec3AbsEnd := int64(lb.start)+int64(sec3Off), int64(lb.start)+int64(sec3End)
+	sec0Off, sec0End := lx.listSectionAbsSpan(0)
+	sec0AbsOff, sec0AbsEnd := int64(sec0Off), int64(sec0End)
+	sec3Off, sec3End := lx.listSectionAbsSpan(3)
+	sec3AbsOff, sec3AbsEnd := int64(sec3Off), int64(sec3End)
 
 	{
 		src := newMockRemoteSource(raw, policy)
@@ -1160,6 +1162,309 @@ func TestRemoteWordIndexUseCountsAndMiniSectionIsolation(t *testing.T) {
 		}
 		rb.Release()
 		if leaked := src.CheckNoLeakedPins(); leaked != 0 {
+			t.Fatalf("leaked pins: %d", leaked)
+		}
+	}
+}
+
+// TestRemote512BlockFilterGroupAndGroupWordDirs verifies the hard acceptance
+// gates for issue #221 over MockRemoteSource on a 512-block compacted part:
+//   - Probing 1 token across all 512 blocks issues 1 GET (<= 192 KiB full
+//     stripe, <= 64 KiB single-column sub-span).
+//   - Single-word count (UseCounts) over all 512 blocks reads GroupWordDirs
+//     for the queried pathID in 1 coalesced GET (0 bytes of unqueried columns'
+//     word directories, 0 bytes of GroupWordLists, 0 bytes of block chunks).
+//   - Targeted RangeInvalidator recovery on a single corrupt block directory
+//     inside GroupWordDirs does not corrupt or invalidate neighboring blocks.
+func TestRemote512BlockFilterGroupAndGroupWordDirs(t *testing.T) {
+	t.Parallel()
+	const nBlocks = 512
+	raw := buildIndexed512BlockPart(t, nBlocks, Options{
+		FilterGroupBlocks: CompactFilterGroupBlocks,
+		FilterGroupBytes:  CompactFilterGroupBytes,
+	})
+	local, err := Open(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(local.groups) != 1 {
+		t.Fatalf("expected 1 filter group for 512 blocks, got %d", len(local.groups))
+	}
+	g := &local.groups[0]
+	bodyID, _ := local.PathID("body")
+	msgID, _ := local.PathID("message")
+	_, bodyCol := g.findWordCol(bodyID, vec.KindString)
+	_, msgCol := g.findWordCol(msgID, vec.KindString)
+	if bodyCol == nil || msgCol == nil {
+		t.Fatal("missing body/message groupWordCol")
+	}
+
+	// Ground-truth counts from local part.
+	wantErrRows := 0
+	var lb Block
+	for bi := range nBlocks {
+		if err := local.OpenBlock(bi, &lb); err != nil {
+			t.Fatal(err)
+		}
+		ref, _ := lb.Column(bodyID, vec.KindString)
+		var lx WordIndex
+		if ok, err := lb.WordIndex(ref, &lx); err != nil || !ok {
+			t.Fatalf("local WordIndex block %d: ok=%v err=%v", bi, ok, err)
+		}
+		if wi, found := lx.Find([]byte("error")); found {
+			wantErrRows += lx.Rows(wi)
+		}
+	}
+
+	hint := local.TailHint()
+	policy := remoteS3Policy()
+	ctx := context.Background()
+	probeHash := tokenfilter.AppendHashes(nil, []byte("absent_probe_token"))[0]
+
+	// 1. Whole-block FilterCursor probe across all 512 blocks: 1 GET <= 192 KiB.
+	{
+		src := newMockRemoteSource(raw, policy)
+		rp, err := OpenSource(ctx, src, hint)
+		if err != nil {
+			t.Fatal(err)
+		}
+		src.resetStats()
+		fc := rp.NewFilterCursor(ctx)
+		for bi := range nBlocks {
+			want, err := local.MayContainToken(bi, probeHash)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := fc.MayContainToken(bi, probeHash)
+			if err != nil || got != want {
+				t.Fatalf("block %d MayContainToken: got=(%v,%v) want=%v", bi, got, err, want)
+			}
+		}
+		fc.Close()
+		gets, _, _, bytesRead, _ := src.stats()
+		if gets != 1 {
+			t.Fatalf("512-block full-stripe token probe issued %d GETs, want 1", gets)
+		}
+		if bytesRead > 192<<10 {
+			t.Fatalf("512-block full-stripe token probe fetched %d B > 192 KiB", bytesRead)
+		}
+		if leaked := src.CheckNoLeakedPins(); leaked != 0 {
+			t.Fatalf("leaked pins: %d", leaked)
+		}
+	}
+
+	// 2. Single-column FilterCursor probe across all 512 blocks: 1 GET <= 64 KiB.
+	{
+		src := newMockRemoteSource(raw, policy)
+		rp, err := OpenSource(ctx, src, hint)
+		if err != nil {
+			t.Fatal(err)
+		}
+		src.resetStats()
+		fc := rp.NewFilterCursor(ctx)
+		for bi := range nBlocks {
+			want, err := local.MayContainTokenIn(bi, bodyID, vec.KindString, probeHash)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := fc.MayContainTokenIn(bi, bodyID, vec.KindString, probeHash)
+			if err != nil || got != want {
+				t.Fatalf("block %d MayContainTokenIn: got=(%v,%v) want=%v", bi, got, err, want)
+			}
+		}
+		fc.Close()
+		gets, _, _, bytesRead, _ := src.stats()
+		if gets != 1 {
+			t.Fatalf("512-block single-column token probe issued %d GETs, want 1", gets)
+		}
+		if bytesRead > 64<<10 {
+			t.Fatalf("512-block single-column token probe fetched %d B > 64 KiB", bytesRead)
+		}
+		if leaked := src.CheckNoLeakedPins(); leaked != 0 {
+			t.Fatalf("leaked pins: %d", leaked)
+		}
+	}
+
+	// 3. UseCounts over all 512 blocks on body: 1 coalesced GET for body's
+	// GroupWordDirs, 0 bytes of message dirs, 0 bytes of lists, 0 bytes of chunks.
+	{
+		src := newMockRemoteSource(raw, policy)
+		rp, err := OpenSource(ctx, src, hint)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Ensure dirs are cached (or pre-opened) so we measure purely the UseCounts I/O.
+		if rp.dirs == nil {
+			rp.AdviseDirs(0, nBlocks)
+			var pre Block
+			pre.SetContext(ctx)
+			for bi := range nBlocks {
+				if err := rp.OpenBlock(bi, &pre); err != nil {
+					t.Fatal(err)
+				}
+			}
+			pre.Release()
+		}
+		src.resetStats()
+
+		var rb Block
+		rb.SetContext(ctx)
+		gotErrRows := 0
+		for bi := range nBlocks {
+			if err := rp.OpenBlock(bi, &rb); err != nil {
+				t.Fatal(err)
+			}
+			rb.Ahead([]Want{{ID: bodyID, Use: UseCounts}})
+			ref, _ := rb.Column(bodyID, vec.KindString)
+			var rx WordIndex
+			if ok, err := rb.WordIndex(ref, &rx); err != nil || !ok {
+				t.Fatalf("remote block %d WordIndex: ok=%v err=%v", bi, ok, err)
+			}
+			if wi, found := rx.Find([]byte("error")); found {
+				gotErrRows += rx.Rows(wi)
+			}
+		}
+		rb.Release()
+		if gotErrRows != wantErrRows {
+			t.Fatalf("512-block UseCounts total=%d, want %d", gotErrRows, wantErrRows)
+		}
+
+		bodyDirOff := int64(g.wordDirsOff + bodyCol.dirsOff)
+		bodyDirEnd := bodyDirOff + int64(bodyCol.dirsLen)
+		msgDirOff := int64(g.wordDirsOff + msgCol.dirsOff)
+		msgDirEnd := msgDirOff + int64(msgCol.dirsLen)
+		listsOff := int64(g.wordListsOff)
+		listsEnd := listsOff + int64(g.wordListsLen)
+		blocksEnd := int64(g.off)
+
+		src.mu.Lock()
+		gets := slices.Clone(src.gets)
+		bytesRead := src.bytesRead
+		src.mu.Unlock()
+
+		if len(gets) != 1 || gets[0].Off != bodyDirOff || gets[0].Off+gets[0].Len != bodyDirEnd {
+			t.Fatalf("512-block UseCounts GETs = %v, want single [%d, %d)", gets, bodyDirOff, bodyDirEnd)
+		}
+		if bytesRead != int64(bodyCol.dirsLen) {
+			t.Fatalf("512-block UseCounts bytesRead=%d, want %d", bytesRead, bodyCol.dirsLen)
+		}
+		for _, r := range gets {
+			if r.Off < msgDirEnd && r.Off+r.Len > msgDirOff {
+				t.Fatalf("fetched unqueried message dirs: GET %+v overlaps [%d,%d)", r, msgDirOff, msgDirEnd)
+			}
+			if r.Off < listsEnd && r.Off+r.Len > listsOff {
+				t.Fatalf("fetched GroupWordLists: GET %+v overlaps [%d,%d)", r, listsOff, listsEnd)
+			}
+			if r.Off < blocksEnd {
+				t.Fatalf("fetched block chunks: GET %+v < %d", r, blocksEnd)
+			}
+		}
+		if leaked := src.CheckNoLeakedPins(); leaked != 0 {
+			t.Fatalf("leaked pins: %d", leaked)
+		}
+	}
+
+	// 4. Targeted RangeInvalidator recovery on a single corrupt block directory
+	// inside GroupWordDirs leaves neighboring blocks healthy.
+	{
+		if err := local.OpenBlock(7, &lb); err != nil {
+			t.Fatal(err)
+		}
+		ref7, _ := lb.Column(bodyID, vec.KindString)
+		dir7Off := int64(g.wordDirsOff) + int64(ref7.wordDirOff)
+		dir7Len := int64(ref7.indexDir)
+
+		// 4a. Transient corruption on first coalesced pin (mockRemoteSource flips
+		// the middle byte of the pinned span, landing inside midBlock's directory)
+		// recovers cleanly via targeted InvalidateRange([midDirOff, midDirLen))
+		// without disturbing neighboring blocks.
+		midByte := int64(g.wordDirsOff+bodyCol.dirsOff) + int64(bodyCol.dirsLen)/2
+		midBlock := -1
+		var midDirOff, midDirLen int64
+		for bi := range nBlocks {
+			if err := local.OpenBlock(bi, &lb); err != nil {
+				t.Fatal(err)
+			}
+			r, _ := lb.Column(bodyID, vec.KindString)
+			off := int64(g.wordDirsOff) + int64(r.wordDirOff)
+			if midByte >= off && midByte < off+int64(r.indexDir) {
+				midBlock = bi
+				midDirOff, midDirLen = off, int64(r.indexDir)
+
+				break
+			}
+		}
+		if midBlock < 0 {
+			t.Fatal("could not locate block holding midpoint of GroupWordDirs")
+		}
+
+		srcRetry := newMockRemoteSource(raw, policy)
+		srcRetry.corruptOnce = func(off, length int64) bool {
+			return off == int64(g.wordDirsOff+bodyCol.dirsOff) && length == int64(bodyCol.dirsLen)
+		}
+		rpRetry, err := OpenSource(ctx, srcRetry, hint)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var rb Block
+		rb.SetContext(ctx)
+		if err := rpRetry.OpenBlock(midBlock, &rb); err != nil {
+			t.Fatal(err)
+		}
+		rMid, _ := rb.Column(bodyID, vec.KindString)
+		var rx WordIndex
+		if ok, err := rb.WordIndex(rMid, &rx); err != nil || !ok {
+			t.Fatalf("transient corrupt block %d did not recover: ok=%v err=%v", midBlock, ok, err)
+		}
+		srcRetry.mu.Lock()
+		retryInvs := slices.Clone(srcRetry.invalidations)
+		srcRetry.mu.Unlock()
+		if len(retryInvs) != 1 || retryInvs[0].Off != midDirOff || retryInvs[0].Len != midDirLen {
+			t.Fatalf("transient invalidations = %v, want single [%d, +%d)", retryInvs, midDirOff, midDirLen)
+		}
+		rb.Release()
+		if leaked := srcRetry.CheckNoLeakedPins(); leaked != 0 {
+			t.Fatalf("leaked pins: %d", leaked)
+		}
+
+		// 4b. Persistent corruption of block 7 fails only block 7 after one
+		// targeted InvalidateRange, while neighboring blocks 6 and 8 succeed.
+		badRaw := slices.Clone(raw)
+		badRaw[dir7Off+10] ^= 0xff
+		srcBad := newMockRemoteSource(badRaw, policy)
+		rp, err := OpenSource(ctx, srcBad, hint)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := rp.OpenBlock(6, &rb); err != nil {
+			t.Fatal(err)
+		}
+		r6, _ := rb.Column(bodyID, vec.KindString)
+		if ok, err := rb.WordIndex(r6, &rx); err != nil || !ok {
+			t.Fatalf("block 6 failed before block 7: ok=%v err=%v", ok, err)
+		}
+		if err := rp.OpenBlock(7, &rb); err != nil {
+			t.Fatal(err)
+		}
+		r7, _ := rb.Column(bodyID, vec.KindString)
+		if _, err := rb.WordIndex(r7, &rx); !errors.Is(err, ErrCorrupt) {
+			t.Fatalf("corrupt block 7 returned %v, want ErrCorrupt", err)
+		}
+		srcBad.mu.Lock()
+		invs := slices.Clone(srcBad.invalidations)
+		srcBad.mu.Unlock()
+		if len(invs) != 1 || invs[0].Off != dir7Off || invs[0].Len != dir7Len {
+			t.Fatalf("block 7 invalidations = %v, want single [%d, +%d)", invs, dir7Off, dir7Len)
+		}
+		if err := rp.OpenBlock(8, &rb); err != nil {
+			t.Fatal(err)
+		}
+		r8, _ := rb.Column(bodyID, vec.KindString)
+		if ok, err := rb.WordIndex(r8, &rx); err != nil || !ok {
+			t.Fatalf("neighboring block 8 failed after block 7 error: ok=%v err=%v", ok, err)
+		}
+		rb.Release()
+		if leaked := srcBad.CheckNoLeakedPins(); leaked != 0 {
 			t.Fatalf("leaked pins: %d", leaked)
 		}
 	}

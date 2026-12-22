@@ -189,13 +189,9 @@ func BenchmarkRemoteWordIndexCounts(b *testing.B) {
 	ctx := context.Background()
 	bodyID, _ := local.PathID("body")
 
-	var lb Block
-	if err := local.OpenBlock(0, &lb); err != nil {
-		b.Fatal(err)
-	}
-	lref, _ := lb.Column(bodyID, vec.KindString)
-	ixAbsOff := int64(lb.start) + int64(lref.off+lref.length)
-	dirAbsOff := ixAbsOff + int64(lref.index-lref.indexDir)
+	g := &local.groups[local.groupOf(0)]
+	listsAbsOff := int64(g.wordListsOff)
+	listsAbsEnd := listsAbsOff + int64(g.wordListsLen)
 
 	src := newMockRemoteSource(raw, policy)
 	rp, err := OpenSource(ctx, src, hint)
@@ -236,8 +232,8 @@ func BenchmarkRemoteWordIndexCounts(b *testing.B) {
 	totalGets = int64(len(src.gets))
 	totalBytes = src.bytesRead
 	for _, g := range src.gets {
-		lo := max(g.Off, ixAbsOff)
-		hi := min(g.Off+g.Len, dirAbsOff)
+		lo := max(g.Off, listsAbsOff)
+		hi := min(g.Off+g.Len, listsAbsEnd)
 		if hi > lo {
 			totalListsBytes += hi - lo
 		}
@@ -310,12 +306,12 @@ func BenchmarkWordIndexSingleWordDecompress(b *testing.B) {
 		if ok, err := rb.WordIndex(rref, &rx); err != nil || !ok {
 			b.Fatalf("WordIndex: ok=%v err=%v", ok, err)
 		}
-		secOff, secEnd := rx.listSectionSpan(rx.wordSection(tokIdx))
+		secOff, secEnd := rx.listSectionAbsSpan(rx.wordSection(tokIdx))
 		src.resetStats()
 		b.ReportAllocs()
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
-			rb.evictOverlappingPins(secOff, secEnd)
+			rb.evictOverlappingGroupPins(secOff, secEnd)
 			rp.soundListSecs[rref.slot].Store(0)
 			rx.offsReady = false
 			rx.secLoaded = 0
@@ -333,5 +329,123 @@ func BenchmarkWordIndexSingleWordDecompress(b *testing.B) {
 		_, _, _, totalBytes, _ := src.stats()
 		b.ReportMetric(float64(totalBytes)/float64(b.N), "fetched-B/op")
 		b.ReportMetric(float64(x.ListsSize()), "total-lists-B/op")
+	})
+}
+
+// BenchmarkRemote512BlockGroupWordDirsAndFilters measures cold remote S3 GET
+// count and bytes fetched across all 512 blocks of a single-group compacted
+// part for full-stripe filter probes, single-column filter probes, and
+// UseCounts word-directory scans.
+func BenchmarkRemote512BlockGroupWordDirsAndFilters(b *testing.B) {
+	const nBlocks = 512
+	raw := buildIndexed512BlockPart(b, nBlocks, Options{
+		FilterGroupBlocks: CompactFilterGroupBlocks,
+		FilterGroupBytes:  CompactFilterGroupBytes,
+	})
+	local, err := Open(raw)
+	if err != nil {
+		b.Fatal(err)
+	}
+	hint := local.TailHint()
+	policy := remoteS3Policy()
+	ctx := context.Background()
+	bodyID, _ := local.PathID("body")
+	probeHash := tokenfilter.AppendHashes(nil, []byte("absent_probe_token"))[0]
+
+	b.Run("filter_full_stripe_512", func(b *testing.B) {
+		src := newMockRemoteSource(raw, policy)
+		rp, err := OpenSource(ctx, src, hint)
+		if err != nil {
+			b.Fatal(err)
+		}
+		src.resetStats()
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			fc := rp.NewFilterCursor(ctx)
+			for bi := range nBlocks {
+				if _, err := fc.MayContainToken(bi, probeHash); err != nil {
+					b.Fatal(err)
+				}
+			}
+			fc.Close()
+		}
+		b.StopTimer()
+		g, _, _, nbytes, _ := src.stats()
+		b.ReportMetric(float64(g)/float64(b.N), "gets/part")
+		b.ReportMetric(float64(nbytes)/float64(b.N), "fetched-B/part")
+	})
+
+	b.Run("filter_single_col_512", func(b *testing.B) {
+		src := newMockRemoteSource(raw, policy)
+		rp, err := OpenSource(ctx, src, hint)
+		if err != nil {
+			b.Fatal(err)
+		}
+		src.resetStats()
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			fc := rp.NewFilterCursor(ctx)
+			for bi := range nBlocks {
+				if _, err := fc.MayContainTokenIn(bi, bodyID, vec.KindString, probeHash); err != nil {
+					b.Fatal(err)
+				}
+			}
+			fc.Close()
+		}
+		b.StopTimer()
+		g, _, _, nbytes, _ := src.stats()
+		b.ReportMetric(float64(g)/float64(b.N), "gets/part")
+		b.ReportMetric(float64(nbytes)/float64(b.N), "fetched-B/part")
+	})
+
+	b.Run("use_counts_word_dirs_512", func(b *testing.B) {
+		src := newMockRemoteSource(raw, policy)
+		rp, err := OpenSource(ctx, src, hint)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if rp.dirs == nil {
+			var pre Block
+			pre.SetContext(ctx)
+			for bi := range nBlocks {
+				if err := rp.OpenBlock(bi, &pre); err != nil {
+					b.Fatal(err)
+				}
+			}
+			pre.Release()
+		}
+		src.resetStats()
+		var rb Block
+		rb.SetContext(ctx)
+		var x WordIndex
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			rb.Release()
+			for bi := range nBlocks {
+				if err := rp.OpenBlock(bi, &rb); err != nil {
+					b.Fatal(err)
+				}
+				rb.Ahead([]Want{{ID: bodyID, Use: UseCounts}})
+				ref, _ := rb.Column(bodyID, vec.KindString)
+				ok, err := rb.WordIndex(ref, &x)
+				if err != nil || !ok {
+					b.Fatalf("WordIndex: ok=%v err=%v", ok, err)
+				}
+				if wi, found := x.Find([]byte("error")); found {
+					_ = x.Rows(wi)
+				}
+			}
+		}
+		b.StopTimer()
+		rb.Release()
+		if leaked := src.CheckNoLeakedPins(); leaked != 0 {
+			b.Fatalf("leaked pins: %d", leaked)
+		}
+		g, _, _, nbytes, _ := src.stats()
+		b.ReportMetric(float64(g)/float64(b.N), "gets/part")
+		b.ReportMetric(float64(nbytes)/float64(b.N), "fetched-B/part")
 	})
 }

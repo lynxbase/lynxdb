@@ -63,8 +63,8 @@ func textDirectories(t *testing.T, p *Part) (spans [][2]int) {
 		if !ok || ref.index == 0 {
 			continue
 		}
-		at := b.start + int(ref.off+ref.length)
-		spans = append(spans, [2]int{at, at + int(ref.index)})
+		dirS, dirE := testWordIndexDirSpan(p, &b, ref)
+		spans = append(spans, [2]int{dirS, dirE})
 	}
 
 	return spans
@@ -162,9 +162,8 @@ func TestCraftedDirectoriesDoNotPanic(t *testing.T) {
 	for trial := range trials {
 		bad := slices.Clone(good)
 		d := dirs[r.Intn(len(dirs))]
-		ixb := bad[d[0]:d[1]]
-		tr := ixb[len(ixb)-indexTrailer:]
-		lists := int(binary.LittleEndian.Uint32(tr[4:]))
+		dirBuf := bad[d[0]:d[1]]
+		tr := dirBuf[len(dirBuf)-indexTrailer:]
 		wordBytes := int(binary.LittleEndian.Uint32(tr[8:]))
 		words := int(binary.LittleEndian.Uint32(tr[0:]))
 		flags := binary.LittleEndian.Uint32(tr[16:]) &^ indexGroupsMask
@@ -172,10 +171,10 @@ func TestCraftedDirectoriesDoNotPanic(t *testing.T) {
 		if flags&flagIndexSections != 0 {
 			wordSecBytes = (words + 1) / 2
 		}
-		bucketsOff := lists + wordBytes + 4*words + wordSecBytes
+		bucketsOff := wordBytes + 4*words + wordSecBytes
 		bucketsEnd := bucketsOff + 4*((words+wordBucket-1)/wordBucket)
 		// The words, the entries, the bucket starts.
-		region := [][2]int{{lists, lists + wordBytes}, {lists + wordBytes, lists + wordBytes + 4*words},
+		region := [][2]int{{0, wordBytes}, {wordBytes, wordBytes + 4*words},
 			{bucketsOff, bucketsEnd}}[r.Intn(3)]
 		if region[1] <= region[0] {
 			continue
@@ -184,14 +183,14 @@ func TestCraftedDirectoriesDoNotPanic(t *testing.T) {
 			at := region[0] + r.Intn(region[1]-region[0])
 			switch r.Intn(3) {
 			case 0:
-				ixb[at] ^= byte(1 + r.Intn(255))
+				dirBuf[at] ^= byte(1 + r.Intn(255))
 			case 1:
-				ixb[at] = byte(r.Intn(4)) * 0x55
+				dirBuf[at] = byte(r.Intn(4)) * 0x55
 			default:
-				ixb[at] = 0xff
+				dirBuf[at] = 0xff
 			}
 		}
-		binary.LittleEndian.PutUint32(tr[24:], crc32.Checksum(ixb[lists:len(ixb)-4], castagnoli))
+		binary.LittleEndian.PutUint32(tr[24:], crc32.Checksum(dirBuf[:len(dirBuf)-4], castagnoli))
 		got, err := probeIndex(bad, probes)
 		if err != nil {
 			t.Fatalf("trial %d: %v", trial, err)
@@ -221,9 +220,8 @@ func TestCraftedDirectoryCases(t *testing.T) {
 	edit := func(name string, f func(words, buckets []byte)) {
 		t.Run(name, func(t *testing.T) {
 			bad := slices.Clone(good)
-			ixb := bad[d[0]:d[1]]
-			tr := ixb[len(ixb)-indexTrailer:]
-			lists := int(binary.LittleEndian.Uint32(tr[4:]))
+			dirBuf := bad[d[0]:d[1]]
+			tr := dirBuf[len(dirBuf)-indexTrailer:]
 			wordBytes := int(binary.LittleEndian.Uint32(tr[8:]))
 			n := int(binary.LittleEndian.Uint32(tr[0:]))
 			flags := binary.LittleEndian.Uint32(tr[16:]) &^ indexGroupsMask
@@ -231,10 +229,10 @@ func TestCraftedDirectoryCases(t *testing.T) {
 			if flags&flagIndexSections != 0 {
 				wordSecBytes = (n + 1) / 2
 			}
-			bucketsOff := lists + wordBytes + 4*n + wordSecBytes
+			bucketsOff := wordBytes + 4*n + wordSecBytes
 			bucketsEnd := bucketsOff + 4*((n+wordBucket-1)/wordBucket)
-			f(ixb[lists:lists+wordBytes], ixb[bucketsOff:bucketsEnd])
-			binary.LittleEndian.PutUint32(tr[24:], crc32.Checksum(ixb[lists:len(ixb)-4], castagnoli))
+			f(dirBuf[:wordBytes], dirBuf[bucketsOff:bucketsEnd])
+			binary.LittleEndian.PutUint32(tr[24:], crc32.Checksum(dirBuf[:len(dirBuf)-4], castagnoli))
 			if _, err := probeIndex(bad, probes); err != nil {
 				t.Fatal(err)
 			}

@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"fmt"
 	"math/rand"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 
@@ -427,5 +429,210 @@ func TestMergesRunSideBySide(t *testing.T) {
 				t.Fatalf("round %d: range %d copied %d blocks side by side and %d alone", round, i, a, b)
 			}
 		}
+	}
+}
+
+// TestMergeCopyBlockFour128IntoOne512GroupWordIndex merges four 128-block
+// parts into one 512-block compacted part via copyBlock (verbatim block copy
+// without re-tokenizing or re-compressing) and verifies:
+//   - copied == 512 (every block copied verbatim)
+//   - output carries 1 contiguous filter group with co-located GroupWordDirs
+//     and GroupWordLists
+//   - WordIndex Find/Rows/AppendList match sources across all 512 blocks
+//   - AddUsage reports zero unaccounted bytes and exact Part.Size accounting
+//   - Tight DictionaryBudget triggers early group flush with zero leaked bytes
+func TestMergeCopyBlockFour128IntoOne512GroupWordIndex(t *testing.T) {
+	t.Parallel()
+	const (
+		nSrcs        = 4
+		blocksPerSrc = 128
+		totalBlocks  = nSrcs * blocksPerSrc
+		rowsPerBlock = 256
+	)
+	words := []string{"error", "warn", "timeout", "retry", "connect", "closed", "ok", "auth"}
+	r := rand.New(rand.NewSource(2210))
+	srcs := make([]*Part, nSrcs)
+	for s := range nSrcs {
+		var buf bytes.Buffer
+		w := NewWriter(&buf, Options{
+			Ordered:           true,
+			SortKey:           []string{"part"},
+			FilterGroupBlocks: filterGroupBlocks,
+			FilterGroupBytes:  filterGroupBytes,
+		})
+		w.pagedFrom, w.columnBytes, w.pageBytes = 4096, 1024, 4096
+		for bi := range blocksPerSrc {
+			b := shred.NewBatch(shred.Options{})
+			for row := range rowsPerBlock {
+				var body strings.Builder
+				fmt.Fprintf(&body, "%s %s src%d blk%03d ", words[(row+s)%len(words)], words[(row*3+bi)%len(words)], s, bi)
+				for k := range 12 {
+					fmt.Fprintf(&body, "w%02d_%04x ", k, r.Intn(4096))
+				}
+				doc := fmt.Sprintf(`{"part":"p%02d","body":%q}`, s, body.String())
+				if err := b.AddJSON([]byte(doc), int64(s*1000000+bi*1000+row+1)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := w.WriteBatch(b); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		p, err := Open(buf.Bytes())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p.NumBlocks() != blocksPerSrc || len(p.groups) != 1 {
+			t.Fatalf("src %d: blocks=%d groups=%d, want %d / 1", s, p.NumBlocks(), len(p.groups), blocksPerSrc)
+		}
+		srcs[s] = p
+	}
+
+	var out bytes.Buffer
+	w := NewWriter(&out, Options{
+		Ordered:           true,
+		SortKey:           []string{"part"},
+		FilterGroupBlocks: CompactFilterGroupBlocks,
+		FilterGroupBytes:  CompactFilterGroupBytes,
+	})
+	if err := Merge(w, srcs, rowsPerBlock); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if w.copied != totalBlocks {
+		t.Fatalf("copied=%d, want %d (all blocks copied verbatim)", w.copied, totalBlocks)
+	}
+	mp, err := Open(out.Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mp.NumBlocks() != totalBlocks || len(mp.groups) != 1 {
+		t.Fatalf("merged part: blocks=%d groups=%d, want %d / 1", mp.NumBlocks(), len(mp.groups), totalBlocks)
+	}
+	if mp.IncompatFlags()&IncompatGroupWordIndex == 0 {
+		t.Fatal("merged part missing IncompatGroupWordIndex")
+	}
+
+	// Verify identical WordIndex answers across all 512 blocks.
+	mBodyID, ok := mp.PathID("body")
+	if !ok {
+		t.Fatal("merged part missing body path")
+	}
+	var sb, mb Block
+	for s := range nSrcs {
+		sBodyID, _ := srcs[s].PathID("body")
+		for bi := range blocksPerSrc {
+			mIdx := s*blocksPerSrc + bi
+			if err := srcs[s].OpenBlock(bi, &sb); err != nil {
+				t.Fatal(err)
+			}
+			if err := mp.OpenBlock(mIdx, &mb); err != nil {
+				t.Fatal(err)
+			}
+			sref, _ := sb.Column(sBodyID, vec.KindString)
+			mref, _ := mb.Column(mBodyID, vec.KindString)
+			var sx, mx WordIndex
+			sok, err := sb.WordIndex(sref, &sx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			mok, err := mb.WordIndex(mref, &mx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !sok || !mok || sx.Words() != mx.Words() {
+				t.Fatalf("block %d WordIndex mismatch: src=(%v,%d) merged=(%v,%d)", mIdx, sok, sx.Words(), mok, mx.Words())
+			}
+			for _, tok := range []string{"error", "timeout", "auth"} {
+				si, sFound := sx.Find([]byte(tok))
+				mi, mFound := mx.Find([]byte(tok))
+				if sFound != mFound {
+					t.Fatalf("block %d tok %q: found src=%v merged=%v", mIdx, tok, sFound, mFound)
+				}
+				if sFound {
+					if sx.Rows(si) != mx.Rows(mi) {
+						t.Fatalf("block %d tok %q: rows src=%d merged=%d", mIdx, tok, sx.Rows(si), mx.Rows(mi))
+					}
+					if bi%32 == 0 {
+						sList, err := sx.AppendList(si, nil)
+						if err != nil {
+							t.Fatal(err)
+						}
+						mList, err := mx.AppendList(mi, nil)
+						if err != nil {
+							t.Fatal(err)
+						}
+						if !slices.Equal(sList, mList) {
+							t.Fatalf("block %d tok %q: list mismatch", mIdx, tok)
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// Verify AddUsage has zero unaccounted bytes and exact total size.
+	var u Usage
+	if err := mp.AddUsage(&u, anyPath); err != nil {
+		t.Fatal(err)
+	}
+	var sum int64
+	for name, n := range u.Regions {
+		if n < 0 || (n != 0 && (name == "blocks.unaccounted" || name == "directories.unaccounted" || name == "footer.unparsed")) {
+			t.Fatalf("region %s = %d", name, n)
+		}
+		sum += n
+	}
+	for k, c := range u.Columns {
+		sum += c.ChunkBytes + c.DirectoryBytes + c.FilterBytes
+		var secSum int64
+		for sname, a := range c.Sections {
+			if sname == "unparsed" {
+				t.Fatalf("col %v unparsed=%d", k, a.Bytes)
+			}
+			secSum += a.Bytes
+		}
+		if secSum != c.ChunkBytes {
+			t.Fatalf("col %v sections=%d != chunkBytes=%d", k, secSum, c.ChunkBytes)
+		}
+	}
+	if sum != int64(mp.Size()) {
+		t.Fatalf("AddUsage total=%d != Part.Size=%d", sum, mp.Size())
+	}
+
+	// Tight DictionaryBudget must flush groups early and release all reserved bytes.
+	var tightBudget dictionaryLimit
+	tightBudget.limit.Store(256 << 10)
+	var tightOut bytes.Buffer
+	tw := NewWriter(&tightOut, Options{
+		Ordered:           true,
+		SortKey:           []string{"part"},
+		FilterGroupBlocks: CompactFilterGroupBlocks,
+		FilterGroupBytes:  CompactFilterGroupBytes,
+		DictionaryBudget:  &tightBudget,
+	})
+	if err := Merge(tw, srcs, rowsPerBlock); err != nil {
+		t.Fatal(err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if held := tightBudget.held.Load(); held != 0 {
+		t.Fatalf("tightBudget still holds %d bytes after Close, want 0", held)
+	}
+	tp, err := Open(tightOut.Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tp.groups) <= 1 {
+		t.Fatalf("expected tight 256 KiB budget to flush groups early, got %d groups", len(tp.groups))
+	}
+	if tw.copied != totalBlocks {
+		t.Fatalf("tight budget copied=%d, want %d", tw.copied, totalBlocks)
 	}
 }
