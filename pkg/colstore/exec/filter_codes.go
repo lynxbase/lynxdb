@@ -124,7 +124,7 @@ func (w *worker) judge(p *pred, d *part.Dictionary, v *verdicts, codes []uint32)
 			}
 		}
 		c.Offsets = append(c.Offsets, uint32(len(c.Data)))
-		if c.Data, err = d.Value(c.Data, code); err != nil {
+		if c.Data, err = d.ValueContext(w.x.ctx, c.Data, code); err != nil {
 			return err
 		}
 	}
