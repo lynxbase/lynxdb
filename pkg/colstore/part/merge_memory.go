@@ -247,6 +247,9 @@ func (s *mergeSlot) include(b *Block, ref *ColumnRef, key, dictionary bool, widt
 
 // widestEntry reads just the ends of the dictionary's exception strings.
 func (d *Dictionary) widestEntry() (int64, error) {
+	if d.exceptions == 0 {
+		return int64(d.reader.stride), nil
+	}
 	if d.data == nil {
 		return d.widestEntryRemote(context.Background())
 	}

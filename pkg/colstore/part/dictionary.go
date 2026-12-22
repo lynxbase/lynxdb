@@ -10,8 +10,10 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
+	"unsafe"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore/tokenfilter"
+	"github.com/lynxbase/lynxdb/pkg/mem"
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
 
@@ -33,7 +35,10 @@ import (
 //	live        when codes lack a string: a bit for every code, set where
 //	            it has one, in words of 64 bits, then the number of strings
 //	            before every liveBlock codes, 32 bits each
-//	checksums   the checksum of every dictPage bytes of the sections above
+//	metaTail    DictMetaTail (CompatDictMetaTail): 4 KiB page CRC32C table,
+//	            front-coded 256 KiB macro-page fence index, and 16 B trailer
+//	            with metaCRC; legacy v1 parts without CompatDictMetaTail
+//	            store only the page CRC32C table.
 //
 // After the dictionaries the footer lists the columns that a merge found
 // not worth one, each with the number of values it then had: merges leave
@@ -43,12 +48,25 @@ import (
 // and of its stored strings, the values of its column in the part, what
 // they would take in the forms of single blocks, where its sections lie,
 // the sizes of the slots and of the exceptions with their number, whether a
-// slot begins with the bit that marks an exception, and the head of a packed
-// section body that lays out the codes of a slot.
+// slot begins with the bit that marks an exception, the head of a packed
+// section body that lays out the codes of a slot, and (when CompatDictMetaTail
+// is set) the offset and length of DictMetaTail.
 const (
 	// dictPage is the bytes that one checksum covers, which a read of one
 	// string checks and nothing else.
 	dictPage = 4096
+	// dictMacroPageBytes is the byte stride between fence keys in DictMetaTail.
+	dictMacroPageBytes = 256 << 10
+	// dictMetaTrailerLen is the fixed trailer length at the end of DictMetaTail:
+	// fenceOff (u32), fenceLen (u32), macroPageBytes (u32), metaCRC (u32).
+	dictMetaTrailerLen = 16
+	// dictFenceRestartInterval resets front-coding shared prefix every 16 fences.
+	dictFenceRestartInterval = 16
+	// dictAheadGap is the minimum gap coalesced across local dictionary page runs.
+	dictAheadGap = 64 << 10
+	// dictWholeMaxBytes is the dictionary size at or below which remote reads
+	// promote directly to a single full-dictionary fetch.
+	dictWholeMaxBytes = 4 << 20
 	// dictChunk is the number of strings packed at a time; that many slots
 	// end on a byte whatever their bits.
 	dictChunk = 4096
@@ -64,6 +82,12 @@ const (
 	maxDictOthers = 64
 )
 
+type dictFence struct {
+	entry  uint32 // first stored entry index starting in this macro-page
+	off    uint32 // byte offset of key in fenceBuf
+	length uint32 // byte length of key
+}
+
 // Dictionary is the part dictionary of the string column at one path. It
 // reads the bytes of the part where they lie and serves any number of
 // goroutines at once.
@@ -78,13 +102,27 @@ type Dictionary struct {
 	// liveLen are the bytes of the first three, dataLen their sum.
 	off, size                             uint64
 	slotsLen, exceptLen, liveLen, dataLen uint64
+	metaTailOff, metaTailLen              uint64
+	hasMetaTail                           bool
 	exceptions                            int
 	head                                  []byte
 	data                                  []byte
 	source                                PartSource
 	policy                                *IOPolicy
+	partBudget                            *mem.Budget
 	reader                                packedReader
 	scratch                               packScratch
+	// DictMetaTail state: loaded and verified once under metaMu, then read
+	// lock-free once metaReady is true.
+	metaMu      sync.Mutex
+	metaReady   atomic.Bool
+	metaAdvised atomic.Bool
+	crcTable    []byte      // resident 4-byte CRC32C slice (from mmap or pinned cache)
+	crcView     SectionView // released on Part.Close()
+	fences      []dictFence
+	fenceBuf    []byte
+	macroBytes  uint32
+	metaAcct    mem.Account
 	// sound has a bit for every page whose checksum was seen to match
 	// since the last Recheck, and asked is set once the kernel was asked
 	// for the sections ahead of reads of many strings; wanted has a bit
@@ -120,6 +158,7 @@ func (p *Part) Dictionary(pathID uint32) (*Dictionary, bool) {
 // readDictionaries reads SEC_DICTIONARIES, whose sections lie before limit,
 // and reports whether they can be true.
 func (p *Part) readDictionaries(r *reader, limit uint64) bool {
+	hasMetaTail := p.compatFlags&CompatDictMetaTail != 0
 	n := r.uvarint()
 	if r.bad || n > uint64(len(p.paths)) {
 		return false
@@ -128,15 +167,19 @@ func (p *Part) readDictionaries(r *reader, limit uint64) bool {
 		p.dicts = make([]*Dictionary, len(p.paths))
 	}
 	for ; n > 0; n-- {
-		d := &Dictionary{}
+		d := &Dictionary{partBudget: p.memBudget}
 		id, codes, stored := r.uvarint(), r.uvarint(), r.uvarint()
 		d.values, d.flat, d.off, d.slotsLen = r.uvarint(), r.uvarint(), r.uvarint(), r.uvarint()
 		exceptions := r.uvarint()
 		d.exceptLen = r.uvarint()
 		lead := r.bytes(1)
 		head := r.bytes(r.uvarint())
+		var metaTailOff, metaTailLen uint64
+		if hasMetaTail {
+			metaTailOff, metaTailLen = r.uvarint(), r.uvarint()
+		}
 		if r.bad || id >= uint64(len(p.paths)) || p.dicts[id] != nil || stored == 0 || stored > codes || codes > 1<<32-1 ||
-			exceptions > stored || d.slotsLen > limit || d.exceptLen > limit || lead[0] > 1 || (exceptions > 0 && lead[0] == 0) {
+			exceptions > stored || d.slotsLen > limit || d.exceptLen > limit-d.slotsLen || lead[0] > 1 || (exceptions > 0 && lead[0] == 0) {
 			return false
 		}
 		d.pathID, d.codes, d.stored, d.exceptions = uint32(id), int(codes), int(stored), int(exceptions)
@@ -151,12 +194,31 @@ func (p *Part) readDictionaries(r *reader, limit uint64) bool {
 		if stored < codes {
 			d.liveLen = 8*((codes+63)/64) + 4*(codes/liveBlock+1)
 		}
+		if d.liveLen > limit-d.slotsLen-d.exceptLen {
+			return false
+		}
 		d.dataLen = d.slotsLen + d.exceptLen + d.liveLen
-		d.size = d.dataLen + 4*((d.dataLen+dictPage-1)/dictPage)
+		crcLen := d.crcTableLen()
 		if d.reader.slot == 0 || d.slotsLen != (stored*uint64(d.reader.slot)+7)/8+8 ||
 			(exceptions == 0) != (d.exceptLen == 0) || (exceptions > 0 && d.exceptLen < 8*exceptions+4) ||
-			d.off < headerSize || d.off > limit || d.size > limit-d.off {
+			d.off < headerSize || d.off > limit || d.dataLen > limit-d.off {
 			return false
+		}
+		if hasMetaTail {
+			if metaTailOff != d.off+d.dataLen || metaTailLen < crcLen+dictMetaTrailerLen || metaTailLen > limit-metaTailOff {
+				return false
+			}
+			d.metaTailOff = metaTailOff
+			d.metaTailLen = metaTailLen
+			d.hasMetaTail = true
+			d.size = d.dataLen + metaTailLen
+		} else {
+			if crcLen > limit-(d.off+d.dataLen) {
+				return false
+			}
+			d.metaTailOff = d.off + d.dataLen
+			d.metaTailLen = crcLen
+			d.size = d.dataLen + crcLen
 		}
 		d.sound = make([]atomic.Uint64, (d.dataLen+dictPage-1)/dictPage/64+1)
 		d.wanted = make([]atomic.Uint64, len(d.sound))
@@ -183,11 +245,16 @@ func (p *Part) readDictionaries(r *reader, limit uint64) bool {
 	return !r.bad
 }
 
+func (d *Dictionary) crcTableLen() uint64 {
+	return 4 * ((d.dataLen + dictPage - 1) / dictPage)
+}
+
 // bind makes the dictionary read its sections from data, the bytes of its
 // part.
 func (d *Dictionary) bind(data []byte) {
 	d.data = data[d.off : d.off+d.size]
 	d.reader.codes = d.data[:d.slotsLen]
+	d.crcTable = d.data[d.dataLen : d.dataLen+d.crcTableLen()]
 }
 
 func (d *Dictionary) wholeDictRatio() float64 {
@@ -206,12 +273,306 @@ func (d *Dictionary) coalesceGap() uint64 {
 	return aheadGap
 }
 
+func (d *Dictionary) dictCoalesceGap() uint64 {
+	return max(d.coalesceGap(), dictAheadGap)
+}
+
+func (d *Dictionary) maxReadSize() uint64 {
+	if d.policy != nil && d.policy.MaxReadSize > 0 {
+		return uint64(d.policy.MaxReadSize)
+	}
+
+	return dirReadAheadBytes
+}
+
 func (d *Dictionary) macroPageSize() uint64 {
 	if d.policy != nil && d.policy.DictMacroPageSize > dictPage {
 		return uint64(d.policy.DictMacroPageSize)
 	}
 
 	return dictPage
+}
+
+func (d *Dictionary) fenceMacroSize() uint64 {
+	if d.macroBytes >= dictPage {
+		return uint64(d.macroBytes)
+	}
+
+	return dictMacroPageBytes
+}
+
+// adviseMetaTail issues a single read-ahead request covering DictMetaTail on
+// local mmap parts so CRC checks never trigger cross-file 4 KiB tail faults.
+func (d *Dictionary) adviseMetaTail() {
+	if d.readAhead == nil || d.metaTailLen == 0 || d.asked.Load() {
+		return
+	}
+	if !d.metaAdvised.Swap(true) {
+		d.readAhead(int(d.metaTailOff), int(d.metaTailLen))
+	}
+}
+
+func (d *Dictionary) metaContext(ctx context.Context) (context.Context, func()) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if d.partBudget != nil {
+		return mem.WithBudget(ctx, d.partBudget), func() {}
+	}
+	if mem.BudgetFrom(ctx) == nil {
+		return ctx, func() {}
+	}
+	// Strip transient query budget for part-lifetime metadata while keeping
+	// caller cancellation and deadline propagation.
+	mctx, cancel := context.WithCancel(context.Background())
+	stop := context.AfterFunc(ctx, cancel)
+
+	return mctx, func() {
+		stop()
+		cancel()
+	}
+}
+
+// ensureMeta loads and verifies DictMetaTail once across concurrent callers.
+func (d *Dictionary) ensureMeta(ctx context.Context) error {
+	if d.metaReady.Load() {
+		return nil
+	}
+
+	return d.loadMeta(ctx)
+}
+
+func (d *Dictionary) loadMeta(ctx context.Context) error {
+	d.metaMu.Lock()
+	defer d.metaMu.Unlock()
+	if d.metaReady.Load() {
+		return nil
+	}
+	crcLen := d.crcTableLen()
+	if d.data != nil {
+		d.adviseMetaTail()
+		if !d.hasMetaTail {
+			d.crcTable = d.data[d.dataLen : d.dataLen+crcLen]
+			d.metaReady.Store(true)
+
+			return nil
+		}
+		tail := d.data[d.dataLen : d.dataLen+d.metaTailLen]
+		if err := d.verifyAndParseMetaTail(tail, crcLen); err != nil {
+			return err
+		}
+		d.crcTable = tail[:crcLen]
+		d.metaReady.Store(true)
+
+		return nil
+	}
+	if d.source == nil {
+		return ErrCorrupt
+	}
+	mctx, done := d.metaContext(ctx)
+	defer done()
+	for attempt := range 2 {
+		view, err := d.source.PinRange(mctx, int64(d.metaTailOff), int64(d.metaTailLen))
+		if err != nil {
+			return err
+		}
+		if uint64(len(view.Data)) != d.metaTailLen {
+			view.Release()
+			if attempt == 0 {
+				if inv, ok := d.source.(RangeInvalidator); ok {
+					inv.InvalidateRange(int64(d.metaTailOff), int64(d.metaTailLen))
+
+					continue
+				}
+			}
+
+			return ErrCorrupt
+		}
+		if !d.hasMetaTail {
+			d.crcView.Release()
+			d.crcView = view
+			d.crcTable = view.Data[:crcLen]
+			d.metaReady.Store(true)
+
+			return nil
+		}
+		if err := d.verifyAndParseMetaTail(view.Data, crcLen); err != nil {
+			view.Release()
+			if attempt == 0 && err == ErrCorrupt {
+				if inv, ok := d.source.(RangeInvalidator); ok {
+					inv.InvalidateRange(int64(d.metaTailOff), int64(d.metaTailLen))
+
+					continue
+				}
+			}
+
+			return err
+		}
+		d.crcView.Release()
+		d.crcView = view
+		d.crcTable = view.Data[:crcLen]
+		d.metaReady.Store(true)
+
+		return nil
+	}
+
+	return ErrCorrupt
+}
+
+func (d *Dictionary) verifyAndParseMetaTail(tail []byte, crcLen uint64) error {
+	if uint64(len(tail)) < crcLen+dictMetaTrailerLen {
+		return ErrCorrupt
+	}
+	tr := tail[len(tail)-dictMetaTrailerLen:]
+	wantCRC := binary.LittleEndian.Uint32(tr[12:])
+	if crc32.Checksum(tail[:len(tail)-4], castagnoli) != wantCRC {
+		return ErrCorrupt
+	}
+	fenceOff := uint64(binary.LittleEndian.Uint32(tr[0:]))
+	fenceLen := uint64(binary.LittleEndian.Uint32(tr[4:]))
+	macroBytes := binary.LittleEndian.Uint32(tr[8:])
+	if fenceOff != crcLen || fenceLen == 0 || fenceOff+fenceLen+dictMetaTrailerLen != uint64(len(tail)) {
+		return ErrCorrupt
+	}
+	if macroBytes < dictPage || macroBytes%dictPage != 0 {
+		return ErrCorrupt
+	}
+	fences, fenceBuf, err := d.parseFenceIndex(tail[fenceOff : fenceOff+fenceLen])
+	if err != nil {
+		return err
+	}
+	if d.partBudget != nil {
+		memBytes := int64(cap(fences))*int64(unsafe.Sizeof(dictFence{})) + int64(cap(fenceBuf))
+		d.metaAcct.Init(d.partBudget, "part.dict_meta")
+		if err := d.metaAcct.Set(memBytes); err != nil {
+			d.metaAcct.ReleaseAll()
+
+			return err
+		}
+	}
+	d.fences = fences
+	d.fenceBuf = fenceBuf
+	d.macroBytes = macroBytes
+
+	return nil
+}
+
+func (d *Dictionary) parseFenceIndex(src []byte) ([]dictFence, []byte, error) {
+	var fences []dictFence
+	var buf []byte
+	var prevEntry, prevOff, prevLen uint32
+	idx := 0
+	for len(src) > 0 {
+		if len(src) < 4 {
+			return nil, nil, ErrCorrupt
+		}
+		entry := binary.LittleEndian.Uint32(src[:4])
+		src = src[4:]
+		shared, n1 := binary.Uvarint(src)
+		if n1 <= 0 {
+			return nil, nil, ErrCorrupt
+		}
+		src = src[n1:]
+		suffLen, n2 := binary.Uvarint(src)
+		if n2 <= 0 || suffLen > uint64(len(src)-n2) {
+			return nil, nil, ErrCorrupt
+		}
+		src = src[n2:]
+		suffix := src[:suffLen]
+		src = src[suffLen:]
+		if idx == 0 {
+			if entry != 0 || shared != 0 {
+				return nil, nil, ErrCorrupt
+			}
+		} else {
+			if entry <= prevEntry || uint64(entry) >= uint64(d.stored) {
+				return nil, nil, ErrCorrupt
+			}
+			if idx%dictFenceRestartInterval == 0 && shared != 0 {
+				return nil, nil, ErrCorrupt
+			}
+			if shared > uint64(prevLen) {
+				return nil, nil, ErrCorrupt
+			}
+		}
+		keyLen := shared + suffLen
+		if keyLen > uint64(maxSectionSize) || uint64(len(buf))+keyLen > uint64(maxSectionSize) {
+			return nil, nil, ErrCorrupt
+		}
+		off := uint32(len(buf))
+		if shared > 0 {
+			buf = append(buf, buf[prevOff:prevOff+uint32(shared)]...)
+		}
+		buf = append(buf, suffix...)
+		if idx > 0 && bytes.Compare(buf[prevOff:prevOff+prevLen], buf[off:off+uint32(keyLen)]) >= 0 {
+			return nil, nil, ErrCorrupt
+		}
+		fences = append(fences, dictFence{entry: entry, off: off, length: uint32(keyLen)})
+		prevEntry, prevOff, prevLen = entry, off, uint32(keyLen)
+		idx++
+	}
+	if len(fences) == 0 {
+		return nil, nil, ErrCorrupt
+	}
+
+	return fences, buf, nil
+}
+
+func (d *Dictionary) fenceKey(i int) []byte {
+	f := d.fences[i]
+
+	return d.fenceBuf[f.off : f.off+f.length]
+}
+
+const (
+	fenceBefore = iota
+	fenceExact
+	fenceRange
+)
+
+// fenceBounds binary-searches the resident macro-page fence index in RAM.
+func (d *Dictionary) fenceBounds(value []byte) (loEntry, hiEntry, exactIdx, status int) {
+	switch c := bytes.Compare(d.fenceKey(0), value); {
+	case c > 0:
+		return 0, 0, 0, fenceBefore
+	case c == 0:
+		return 0, 0, int(d.fences[0].entry), fenceExact
+	}
+	lo, hi := 1, len(d.fences)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		switch c := bytes.Compare(d.fenceKey(mid), value); {
+		case c < 0:
+			lo = mid + 1
+		case c > 0:
+			hi = mid
+		default:
+			return 0, 0, int(d.fences[mid].entry), fenceExact
+		}
+	}
+	m := lo - 1
+	loEntry = int(d.fences[m].entry) + 1
+	if m+1 < len(d.fences) {
+		hiEntry = int(d.fences[m+1].entry)
+	} else {
+		hiEntry = d.stored
+	}
+
+	return loEntry, hiEntry, 0, fenceRange
+}
+
+// close releases cached DictMetaTail SectionView and metadata memory.
+func (d *Dictionary) close() {
+	d.metaMu.Lock()
+	defer d.metaMu.Unlock()
+	d.crcView.Release()
+	if d.data == nil {
+		d.crcTable = nil
+	}
+	d.fences = nil
+	d.fenceBuf = nil
+	d.metaAcct.ReleaseAll()
+	d.metaReady.Store(false)
 }
 
 // ahead asks for the sections of the dictionary ahead of reads of many of
@@ -252,7 +613,11 @@ func (d *Dictionary) advise() {
 // strings of n of its codes, when those, each on a page of its own at
 // worst, may lie on more than WholeDictRatio of the dictionary's bytes.
 func (d *Dictionary) Ahead(n int) {
-	if float64(uint64(n)*dictPage) >= float64(d.dataLen)*d.wholeDictRatio() {
+	if n <= 0 {
+		return
+	}
+	if (d.data == nil && d.size <= dictWholeMaxBytes) ||
+		float64(uint64(n)*d.macroPageSize()) >= float64(d.dataLen)*d.wholeDictRatio() {
 		d.ahead()
 	}
 }
@@ -263,10 +628,57 @@ func (d *Dictionary) Ahead(n int) {
 // asked for so before, and those read since the last Recheck, which it
 // takes to be in memory, and uses spans as its scratch.
 func (d *Dictionary) aheadOf(codes []uint32, spans [][2]uint32) [][2]uint32 {
-	if d.data == nil || d.readAhead == nil || d.asked.Load() {
+	if len(codes) == 0 || d.asked.Load() {
 		return spans
 	}
-	gapPages := uint32(max(1, d.coalesceGap()/dictPage))
+	if d.data == nil {
+		if d.source != nil {
+			d.prefetchRemoteCodes(codes)
+		}
+
+		return spans
+	}
+	if d.readAhead == nil {
+		return spans
+	}
+	// Promote to whole-dictionary sequential read-ahead when touched 256 KiB
+	// macro-pages (or worst-case 4 KiB pages) exceed WholeDictRatio.
+	if float64(uint64(len(codes))*dictPage) >= float64(d.dataLen)*d.wholeDictRatio() {
+		d.ahead()
+
+		return spans
+	}
+	if d.liveLen == 0 && d.slotsLen > dictMacroPageBytes {
+		macro := d.fenceMacroSize()
+		totalMacros := (d.slotsLen + macro - 1) / macro
+		threshold := max(uint64(1), uint64(float64(totalMacros)*d.wholeDictRatio()))
+		if uint64(len(codes)) >= threshold && totalMacros <= 4096 {
+			var seen [64]uint64
+			var unique uint64
+			slotBits := uint64(d.reader.slot)
+			for _, code := range codes {
+				if int(code) >= d.stored {
+					continue
+				}
+				m := ((uint64(code) * slotBits) >> 3) / macro
+				bit := uint64(1) << (m & 63)
+				if seen[m>>6]&bit == 0 {
+					seen[m>>6] |= bit
+					unique++
+					if unique >= threshold {
+						d.ahead()
+
+						return spans
+					}
+				}
+			}
+		}
+	}
+	// Advise DictMetaTail once up front so page CRC checks never fault
+	// across the file tail page-by-page.
+	d.adviseMetaTail()
+
+	gapPages := uint32(max(1, d.dictCoalesceGap()/dictPage))
 	spans = spans[:0]
 	add := func(off, n uint64) {
 		for pg := off / dictPage; pg <= (off+n-1)/dictPage && pg < uint64(len(d.sound))*64; pg++ {
@@ -283,8 +695,10 @@ func (d *Dictionary) aheadOf(codes []uint32, spans [][2]uint32) [][2]uint32 {
 			for i++; i < len(spans) && spans[i][0] <= to+gapPages; i++ {
 				to = max(to, spans[i][1])
 			}
-			end := min(uint64(to)*dictPage, d.size)
-			d.readAhead(int(d.off+uint64(from)*dictPage), int(end-uint64(from)*dictPage))
+			end := min(uint64(to)*dictPage, d.dataLen)
+			if start := uint64(from) * dictPage; start < end {
+				d.readAhead(int(d.off+start), int(end-start))
+			}
 		}
 		spans = spans[:0]
 	}
@@ -312,6 +726,69 @@ func (d *Dictionary) aheadOf(codes []uint32, spans [][2]uint32) [][2]uint32 {
 	ask()
 
 	return spans
+}
+
+func (d *Dictionary) prefetchRemoteCodes(codes []uint32) {
+	if d.size <= dictWholeMaxBytes {
+		d.ahead()
+
+		return
+	}
+	if d.liveLen != 0 {
+		if float64(uint64(len(codes))*d.macroPageSize()) >= float64(d.dataLen)*d.wholeDictRatio() {
+			d.ahead()
+		}
+
+		return
+	}
+	macro := max(d.macroPageSize(), dictPage)
+	macro = ((macro + dictPage - 1) / dictPage) * dictPage
+	totalMacros := max(uint64(1), (d.slotsLen+macro-1)/macro)
+	threshold := max(uint64(1), uint64(float64(totalMacros)*d.wholeDictRatio()))
+	slotBits := uint64(d.reader.slot)
+	var ranges []ByteRange
+	for _, code := range codes {
+		if int(code) >= d.stored {
+			continue
+		}
+		at := (uint64(code) * slotBits) >> 3
+		start := (at / macro) * macro
+		end := min(start+macro, d.dataLen)
+		ranges = append(ranges, ByteRange{Off: int64(d.off + start), Len: int64(end - start)})
+	}
+	if len(ranges) == 0 {
+		return
+	}
+	slices.SortFunc(ranges, func(a, b ByteRange) int { return cmp.Compare(a.Off, b.Off) })
+	// Deduplicate macro-pages and check whole-dictionary promotion threshold.
+	unique := 0
+	for i, r := range ranges {
+		if i == 0 || r.Off != ranges[i-1].Off {
+			ranges[unique] = r
+			unique++
+		}
+	}
+	ranges = ranges[:unique]
+	if uint64(unique) >= threshold {
+		d.ahead()
+
+		return
+	}
+	// Coalesce across policy CoalesceGap capped at MaxReadSize.
+	gap := int64(d.coalesceGap())
+	maxRead := int64(d.maxReadSize())
+	coalesced := ranges[:0]
+	for i := 0; i < len(ranges); {
+		off, end := ranges[i].Off, ranges[i].Off+ranges[i].Len
+		for i++; i < len(ranges) && ranges[i].Off <= end+gap && ranges[i].Off+ranges[i].Len-off <= maxRead; i++ {
+			end = max(end, ranges[i].Off+ranges[i].Len)
+		}
+		coalesced = append(coalesced, ByteRange{Off: off, Len: end - off})
+	}
+	if !d.metaReady.Load() {
+		coalesced = append(coalesced, ByteRange{Off: int64(d.metaTailOff), Len: int64(d.metaTailLen)})
+	}
+	d.source.PrefetchRanges(context.Background(), coalesced)
 }
 
 // PackedMayHold reports whether one of the strings that the dictionary
@@ -398,12 +875,17 @@ func (d *Dictionary) checked(off, n uint64) bool {
 	if off+n > d.dataLen {
 		return false
 	}
+	if !d.metaReady.Load() {
+		if err := d.loadMeta(context.Background()); err != nil {
+			return false
+		}
+	}
 	for pg := off / dictPage; pg <= (off+n-1)/dictPage; pg++ {
 		if d.sound[pg>>6].Load()>>(pg&63)&1 != 0 {
 			continue
 		}
 		page := d.data[pg*dictPage : min((pg+1)*dictPage, d.dataLen)]
-		if crc32.Checksum(page, castagnoli) != binary.LittleEndian.Uint32(d.data[d.dataLen+4*pg:]) {
+		if crc32.Checksum(page, castagnoli) != binary.LittleEndian.Uint32(d.crcTable[4*pg:]) {
 			return false
 		}
 		d.sound[pg>>6].Or(1 << (pg & 63))
@@ -412,11 +894,22 @@ func (d *Dictionary) checked(off, n uint64) bool {
 	return true
 }
 
-// recheck makes every read of the dictionary check its pages again.
+// recheck makes every read of the dictionary check its pages and DictMetaTail
+// again.
 func (d *Dictionary) recheck() {
 	for i := range d.sound {
 		d.sound[i].Store(0)
 	}
+	d.metaMu.Lock()
+	d.metaReady.Store(false)
+	if d.data == nil {
+		d.crcView.Release()
+		d.crcTable = nil
+		d.fences = nil
+		d.fenceBuf = nil
+		d.metaAcct.ReleaseAll()
+	}
+	d.metaMu.Unlock()
 }
 
 // entry appends stored string i to dst.
@@ -616,9 +1109,12 @@ func (d *Dictionary) ValueContext(ctx context.Context, dst []byte, code uint32) 
 	if d.source == nil {
 		return dst, ErrCorrupt
 	}
-	if d.size <= 4<<20 {
+	if err := d.ensureMeta(ctx); err != nil {
+		return dst, err
+	}
+	if d.size <= dictWholeMaxBytes {
 		for attempt := range 2 {
-			view, err := d.pinWhole(ctx)
+			view, err := d.pinDataZone(ctx)
 			if err != nil {
 				return dst, err
 			}
@@ -631,7 +1127,7 @@ func (d *Dictionary) ValueContext(ctx context.Context, dst []byte, code uint32) 
 			}
 			if attempt == 0 && err == ErrCorrupt {
 				if inv, ok := d.source.(RangeInvalidator); ok {
-					inv.InvalidateRange(int64(d.off), int64(d.size))
+					inv.InvalidateRange(int64(d.off), int64(d.dataLen))
 
 					continue
 				}
@@ -646,12 +1142,47 @@ func (d *Dictionary) ValueContext(ctx context.Context, dst []byte, code uint32) 
 	return d.valueRemoteMacro(ctx, dst, code)
 }
 
+// checkPinnedPages verifies every 4 KiB page covering [off, off+length) inside
+// pinnedData (which starts at dictionary-relative byte pinStart) against the
+// resident crcTable.
+func (d *Dictionary) checkPinnedPages(pinnedData []byte, pinStart, off, length uint64) bool {
+	if length == 0 {
+		return true
+	}
+	if off+length > d.dataLen {
+		return false
+	}
+	firstPg := off / dictPage
+	lastPg := (off + length - 1) / dictPage
+	for pg := firstPg; pg <= lastPg; pg++ {
+		if d.sound[pg>>6].Load()>>(pg&63)&1 != 0 {
+			continue
+		}
+		pgStart := pg * dictPage
+		pgEnd := min((pg+1)*dictPage, d.dataLen)
+		if pgStart < pinStart || pgEnd > pinStart+uint64(len(pinnedData)) {
+			return false
+		}
+		page := pinnedData[pgStart-pinStart : pgEnd-pinStart]
+		want := binary.LittleEndian.Uint32(d.crcTable[4*pg:])
+		if crc32.Checksum(page, castagnoli) != want {
+			return false
+		}
+		d.sound[pg>>6].Or(1 << (pg & 63))
+	}
+
+	return true
+}
+
 func (d *Dictionary) pinDictSlice(ctx context.Context, off, length uint64) ([]byte, SectionView, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if off+length > d.dataLen {
 		return nil, SectionView{}, ErrCorrupt
+	}
+	if err := d.ensureMeta(ctx); err != nil {
+		return nil, SectionView{}, err
 	}
 	macro := d.macroPageSize()
 	if macro < dictPage {
@@ -660,62 +1191,18 @@ func (d *Dictionary) pinDictSlice(ctx context.Context, off, length uint64) ([]by
 	macro = ((macro + dictPage - 1) / dictPage) * dictPage
 	start := (off / macro) * macro
 	end := min(((off+length+macro-1)/macro)*macro, d.dataLen)
-	firstPg := off / dictPage
-	lastPg := (off + length - 1) / dictPage
 	for attempt := range 2 {
 		view, err := d.source.PinRange(ctx, int64(d.off+start), int64(end-start))
 		if err != nil {
 			return nil, SectionView{}, err
 		}
-		if uint64(len(view.Data)) != end-start {
-			view.Release()
-
-			return nil, SectionView{}, ErrCorrupt
-		}
-		needCheck := false
-		for pg := firstPg; pg <= lastPg; pg++ {
-			if d.sound[pg>>6].Load()>>(pg&63)&1 == 0 {
-				needCheck = true
-
-				break
-			}
-		}
-		if !needCheck {
-			return view.Data[off-start : off-start+length], view, nil
-		}
-		crcOff := d.off + d.dataLen + 4*firstPg
-		crcLen := 4 * (lastPg - firstPg + 1)
-		crcView, cerr := d.source.PinRange(ctx, int64(crcOff), int64(crcLen))
-		if cerr != nil {
-			view.Release()
-
-			return nil, SectionView{}, cerr
-		}
-		corrupt := uint64(len(crcView.Data)) != crcLen
-		for pg := firstPg; !corrupt && pg <= lastPg; pg++ {
-			if d.sound[pg>>6].Load()>>(pg&63)&1 != 0 {
-				continue
-			}
-			pgStart := pg * dictPage
-			pgEnd := min((pg+1)*dictPage, d.dataLen)
-			page := view.Data[pgStart-start : pgEnd-start]
-			want := binary.LittleEndian.Uint32(crcView.Data[4*(pg-firstPg):])
-			if crc32.Checksum(page, castagnoli) != want {
-				corrupt = true
-
-				break
-			}
-			d.sound[pg>>6].Or(1 << (pg & 63))
-		}
-		crcView.Release()
-		if !corrupt {
+		if uint64(len(view.Data)) == end-start && d.checkPinnedPages(view.Data, start, off, length) {
 			return view.Data[off-start : off-start+length], view, nil
 		}
 		view.Release()
 		if attempt == 0 {
 			if inv, ok := d.source.(RangeInvalidator); ok {
 				inv.InvalidateRange(int64(d.off+start), int64(end-start))
-				inv.InvalidateRange(int64(crcOff), int64(crcLen))
 
 				continue
 			}
@@ -774,16 +1261,11 @@ func (d *Dictionary) valueRemoteMacro(ctx context.Context, dst []byte, code uint
 	}
 	defer sv.Release()
 	if r.lead != 0 && slotBytes[0]>>(bit&7)&1 != 0 {
-		// Exception string: rare path, fall back to pinning exception region.
-		view, err := d.pinWhole(ctx)
-		if err != nil {
-			return dst, err
-		}
-		defer view.Release()
-		var v Dictionary
-		d.initBoundView(&v, view.Data)
+		var excView SectionView
+		var excStart uint64
+		defer excView.Release()
 
-		return v.exception(dst, i)
+		return d.exceptionFromRemote(ctx, dst, i, &excView, &excStart)
 	}
 	// Unpack slot i directly from slotBytes by shifting bit offset to bit&7.
 	n := len(dst)
@@ -798,19 +1280,192 @@ func (d *Dictionary) valueRemoteMacro(ctx context.Context, dst []byte, code uint
 	return dst, nil
 }
 
+// exceptionFromRemote pins only the small exceptions section (4 KiB-aligned)
+// into excView on first use and extracts stored exception entry i, retrying
+// once via RangeInvalidator on CRC mismatch.
+func (d *Dictionary) exceptionFromRemote(ctx context.Context, dst []byte, i int, excView *SectionView, excStart *uint64) ([]byte, error) {
+	if d.exceptions == 0 || d.exceptLen == 0 {
+		return dst, ErrCorrupt
+	}
+	base, count := d.slotsLen, uint64(d.exceptions)
+	pinStart := (base / dictPage) * dictPage
+	pinEnd := min(((base+d.exceptLen+dictPage-1)/dictPage)*dictPage, d.dataLen)
+	for attempt := range 2 {
+		if excView.Data == nil {
+			view, err := d.source.PinRange(ctx, int64(d.off+pinStart), int64(pinEnd-pinStart))
+			if err != nil {
+				return dst, err
+			}
+			if uint64(len(view.Data)) != pinEnd-pinStart {
+				view.Release()
+				if attempt == 0 {
+					if inv, ok := d.source.(RangeInvalidator); ok {
+						inv.InvalidateRange(int64(d.off+pinStart), int64(pinEnd-pinStart))
+
+						continue
+					}
+				}
+
+				return dst, ErrCorrupt
+			}
+			*excView = view
+			*excStart = pinStart
+		}
+		data := excView.Data
+		start := *excStart
+		corrupt := false
+		lo, hi := uint64(0), count
+		for lo < hi {
+			mid := (lo + hi) / 2
+			if !d.checkPinnedPages(data, start, base+4*mid, 4) {
+				corrupt = true
+
+				break
+			}
+			if binary.LittleEndian.Uint32(data[base+4*mid-start:]) < uint32(i) {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		if !corrupt {
+			ends := base + 4*count
+			if lo == count || !d.checkPinnedPages(data, start, base+4*lo, 4) ||
+				binary.LittleEndian.Uint32(data[base+4*lo-start:]) != uint32(i) ||
+				!d.checkPinnedPages(data, start, ends+4*lo, 8) {
+				corrupt = true
+			} else {
+				from := uint64(binary.LittleEndian.Uint32(data[ends+4*lo-start:]))
+				to := uint64(binary.LittleEndian.Uint32(data[ends+4*lo+4-start:]))
+				text := ends + 4*(count+1)
+				if from > to || to > base+d.exceptLen-text || !d.checkPinnedPages(data, start, text+from, to-from) {
+					corrupt = true
+				} else {
+					return append(dst, data[text+from-start:text+to-start]...), nil
+				}
+			}
+		}
+		excView.Release()
+		if attempt == 0 {
+			if inv, ok := d.source.(RangeInvalidator); ok {
+				inv.InvalidateRange(int64(d.off+pinStart), int64(pinEnd-pinStart))
+
+				continue
+			}
+		}
+
+		return dst, ErrCorrupt
+	}
+
+	return dst, ErrCorrupt
+}
+
+// codeRemote maps stored entry index i back to its code, pinning only the
+// live section when sparse codes exist (0 GETs when liveLen == 0).
+func (d *Dictionary) codeRemote(ctx context.Context, i int) (uint32, error) {
+	if d.liveLen == 0 {
+		return uint32(i), nil
+	}
+	liveOff := d.slotsLen + d.exceptLen
+	pinStart := (liveOff / dictPage) * dictPage
+	pinEnd := min(((liveOff+d.liveLen+dictPage-1)/dictPage)*dictPage, d.dataLen)
+	for attempt := range 2 {
+		view, err := d.source.PinRange(ctx, int64(d.off+pinStart), int64(pinEnd-pinStart))
+		if err != nil {
+			return 0, err
+		}
+		if uint64(len(view.Data)) == pinEnd-pinStart && d.checkPinnedPages(view.Data, pinStart, liveOff, d.liveLen) {
+			live := view.Data[liveOff-pinStart : liveOff-pinStart+d.liveLen]
+			words := uint64((d.codes + 63) / 64)
+			beforeBase := 8 * words
+			lo, hi := uint64(0), uint64(d.codes)/liveBlock+1
+			for lo+1 < hi {
+				mid := (lo + hi) / 2
+				if uint64(binary.LittleEndian.Uint32(live[beforeBase+4*mid:])) <= uint64(i) {
+					lo = mid
+				} else {
+					hi = mid
+				}
+			}
+			left := uint64(i) - uint64(binary.LittleEndian.Uint32(live[beforeBase+4*lo:]))
+			for word := lo * (liveBlock / 64); word < words; word++ {
+				w := binary.LittleEndian.Uint64(live[8*word:])
+				if c := uint64(bits.OnesCount64(w)); left >= c {
+					left -= c
+
+					continue
+				}
+				for ; left > 0; left-- {
+					w &= w - 1
+				}
+				view.Release()
+
+				return uint32(word<<6) + uint32(bits.TrailingZeros64(w)), nil
+			}
+			view.Release()
+
+			return 0, ErrCorrupt
+		}
+		view.Release()
+		if attempt == 0 {
+			if inv, ok := d.source.(RangeInvalidator); ok {
+				inv.InvalidateRange(int64(d.off+pinStart), int64(pinEnd-pinStart))
+
+				continue
+			}
+		}
+
+		return 0, ErrCorrupt
+	}
+
+	return 0, ErrCorrupt
+}
+
 // findBuffers holds the strings that searches of dictionaries compare.
 var findBuffers = sync.Pool{New: func() any { return new([]byte) }}
 
-// Find returns the code of value and whether the dictionary holds it. It
-// halves the dictionary until it has found the place of value, so it reads
-// about as many pages as the number of strings has bits, not the dictionary.
+// Find returns the code of value and whether the dictionary holds it. When
+// DictMetaTail is present, it binary-searches the resident 256 KiB macro-page
+// fence index in RAM first and then searches only the single target macro-page.
 func (d *Dictionary) Find(value []byte) (code uint32, ok bool, err error) {
 	if d.data == nil {
 		return d.FindContext(context.Background(), value)
 	}
+	if err = d.ensureMeta(context.Background()); err != nil {
+		return 0, false, err
+	}
+	lo, hi := 0, d.stored
+	if len(d.fences) > 0 {
+		loEntry, hiEntry, exactIdx, status := d.fenceBounds(value)
+		switch status {
+		case fenceBefore:
+			return 0, false, nil
+		case fenceExact:
+			code, err = d.code(exactIdx)
+
+			return code, err == nil, err
+		case fenceRange:
+			lo, hi = loEntry, hiEntry
+			if lo < hi && d.readAhead != nil && !d.asked.Load() {
+				slotBits := uint64(d.reader.slot)
+				slotSpan := uint64(d.reader.slot+7)/8 + 8
+				firstByte := (uint64(lo) * slotBits) >> 3
+				lastEnd := min(((uint64(hi-1)*slotBits)>>3)+slotSpan, d.slotsLen)
+				firstPg := firstByte / dictPage
+				lastPg := (lastEnd - 1) / dictPage
+				if bit := uint64(1) << (firstPg & 63); (d.sound[firstPg>>6].Load()|d.wanted[firstPg>>6].Load())&bit == 0 {
+					for pg := firstPg; pg <= lastPg && pg < uint64(len(d.wanted))*64; pg++ {
+						d.wanted[pg>>6].Or(1 << (pg & 63))
+					}
+					pinStart := firstPg * dictPage
+					pinEnd := min((lastPg+1)*dictPage, d.dataLen)
+					d.readAhead(int(d.off+pinStart), int(pinEnd-pinStart))
+				}
+			}
+		}
+	}
 	buf := findBuffers.Get().(*[]byte)
 	defer findBuffers.Put(buf)
-	lo, hi := 0, d.stored
 	for lo < hi {
 		mid := int(uint(lo+hi) >> 1)
 		if *buf, err = d.entry((*buf)[:0], mid); err != nil {
@@ -831,7 +1486,9 @@ func (d *Dictionary) Find(value []byte) (code uint32, ok bool, err error) {
 	return 0, false, nil
 }
 
-// FindContext is Find bound to ctx for remote PartSource dictionaries.
+// FindContext locates value using DictMetaTail's fence index (<= 2 GETs cold,
+// 1 GET warm on remote PartSources, 0 payload GETs on exact fence hits or
+// out-of-range keys).
 func (d *Dictionary) FindContext(ctx context.Context, value []byte) (code uint32, ok bool, err error) {
 	if d.data != nil {
 		return d.Find(value)
@@ -839,19 +1496,160 @@ func (d *Dictionary) FindContext(ctx context.Context, value []byte) (code uint32
 	if d.source == nil {
 		return 0, false, ErrCorrupt
 	}
-	view, err := d.pinWhole(ctx)
-	if err != nil {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err = d.ensureMeta(ctx); err != nil {
 		return 0, false, err
 	}
-	defer view.Release()
-	var v Dictionary
-	d.initBoundView(&v, view.Data)
+	if len(d.fences) == 0 {
+		return d.findRemoteLegacy(ctx, value)
+	}
+	loEntry, hiEntry, exactIdx, status := d.fenceBounds(value)
+	switch status {
+	case fenceBefore:
+		return 0, false, nil
+	case fenceExact:
+		code, err = d.codeRemote(ctx, exactIdx)
 
-	return v.Find(value)
+		return code, err == nil, err
+	}
+	if loEntry >= hiEntry {
+		return 0, false, nil
+	}
+	slotBits := uint64(d.reader.slot)
+	slotSpan := uint64(d.reader.slot+7)/8 + 8
+	firstByte := (uint64(loEntry) * slotBits) >> 3
+	lastStart := (uint64(hiEntry-1) * slotBits) >> 3
+	lastEnd := min(lastStart+slotSpan, d.slotsLen)
+	pinStart := (firstByte / dictPage) * dictPage
+	pinEnd := min(((lastEnd+dictPage-1)/dictPage)*dictPage, d.dataLen)
+
+	buf := findBuffers.Get().(*[]byte)
+	defer findBuffers.Put(buf)
+	var excView SectionView
+	var excStart uint64
+	defer excView.Release()
+
+	for attempt := range 2 {
+		view, perr := d.source.PinRange(ctx, int64(d.off+pinStart), int64(pinEnd-pinStart))
+		if perr != nil {
+			return 0, false, perr
+		}
+		if uint64(len(view.Data)) != pinEnd-pinStart {
+			view.Release()
+			if attempt == 0 {
+				if inv, hasInv := d.source.(RangeInvalidator); hasInv {
+					inv.InvalidateRange(int64(d.off+pinStart), int64(pinEnd-pinStart))
+
+					continue
+				}
+			}
+
+			return 0, false, ErrCorrupt
+		}
+		lo, hi := loEntry, hiEntry
+		foundIdx := -1
+		corruptPayload := false
+		var searchErr error
+		for lo < hi {
+			mid := int(uint(lo+hi) >> 1)
+			*buf, corruptPayload, searchErr = d.entryFromPinned(ctx, (*buf)[:0], mid, view.Data, pinStart, &excView, &excStart)
+			if corruptPayload || searchErr != nil {
+				break
+			}
+			switch c := bytes.Compare(*buf, value); {
+			case c < 0:
+				lo = mid + 1
+			case c > 0:
+				hi = mid
+			default:
+				foundIdx = mid
+				lo = hi
+			}
+		}
+		view.Release()
+		if corruptPayload {
+			if attempt == 0 {
+				if inv, hasInv := d.source.(RangeInvalidator); hasInv {
+					inv.InvalidateRange(int64(d.off+pinStart), int64(pinEnd-pinStart))
+
+					continue
+				}
+			}
+
+			return 0, false, ErrCorrupt
+		}
+		if searchErr != nil {
+			return 0, false, searchErr
+		}
+		if foundIdx < 0 {
+			return 0, false, nil
+		}
+		code, err = d.codeRemote(ctx, foundIdx)
+
+		return code, err == nil, err
+	}
+
+	return 0, false, ErrCorrupt
+}
+
+func (d *Dictionary) entryFromPinned(ctx context.Context, dst []byte, i int, pinnedData []byte, pinStart uint64, excView *SectionView, excStart *uint64) ([]byte, bool, error) {
+	r := d.reader
+	bit := uint64(i) * uint64(r.slot)
+	at := bit >> 3
+	span := min(uint64(r.slot+7)/8+8, d.slotsLen-at)
+	if !d.checkPinnedPages(pinnedData, pinStart, at, span) {
+		return dst, true, nil
+	}
+	slotBytes := pinnedData[at-pinStart:]
+	if r.lead != 0 && slotBytes[0]>>(bit&7)&1 != 0 {
+		out, err := d.exceptionFromRemote(ctx, dst, i, excView, excStart)
+
+		return out, false, err
+	}
+	n := len(dst)
+	if cap(dst)-n < r.stride {
+		dst = append(dst, r.template...)
+	} else {
+		dst = dst[:n+r.stride]
+	}
+	r.codes = slotBytes
+	r.putBit(dst[n:], int(bit&7))
+
+	return dst, false, nil
+}
+
+func (d *Dictionary) findRemoteLegacy(ctx context.Context, value []byte) (uint32, bool, error) {
+	for attempt := range 2 {
+		view, err := d.pinDataZone(ctx)
+		if err != nil {
+			return 0, false, err
+		}
+		var v Dictionary
+		d.initBoundView(&v, view.Data)
+		code, ok, err := v.Find(value)
+		view.Release()
+		if err == nil {
+			return code, ok, nil
+		}
+		if attempt == 0 && err == ErrCorrupt {
+			if inv, hasInv := d.source.(RangeInvalidator); hasInv {
+				inv.InvalidateRange(int64(d.off), int64(d.dataLen))
+
+				continue
+			}
+		}
+
+		return 0, false, err
+	}
+
+	return 0, false, ErrCorrupt
 }
 
 // initBoundView initializes dst as a temporary view of d bound to pinned
-// dictionary bytes data, sharing d's atomic sound/wanted slices.
+// dictionary bytes data, sharing d's atomic sound/wanted slices and resident
+// DictMetaTail state.
 func (d *Dictionary) initBoundView(dst *Dictionary, data []byte) {
 	dst.pathID = d.pathID
 	dst.codes = d.codes
@@ -864,6 +1662,9 @@ func (d *Dictionary) initBoundView(dst *Dictionary, data []byte) {
 	dst.exceptLen = d.exceptLen
 	dst.liveLen = d.liveLen
 	dst.dataLen = d.dataLen
+	dst.metaTailOff = d.metaTailOff
+	dst.metaTailLen = d.metaTailLen
+	dst.hasMetaTail = d.hasMetaTail
 	dst.exceptions = d.exceptions
 	dst.head = d.head
 	dst.data = data
@@ -874,23 +1675,224 @@ func (d *Dictionary) initBoundView(dst *Dictionary, data []byte) {
 	dst.sound = d.sound
 	dst.wanted = d.wanted
 	dst.readAhead = d.readAhead
+	if d.metaReady.Load() {
+		dst.crcTable = d.crcTable
+		dst.fences = d.fences
+		dst.fenceBuf = d.fenceBuf
+		dst.macroBytes = d.macroBytes
+		dst.metaReady.Store(true)
+	}
 }
 
-func (d *Dictionary) pinWhole(ctx context.Context) (SectionView, error) {
+func (d *Dictionary) pinDataZone(ctx context.Context) (SectionView, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	view, err := d.source.PinRange(ctx, int64(d.off), int64(d.size))
+	view, err := d.source.PinRange(ctx, int64(d.off), int64(d.dataLen))
 	if err != nil {
 		return SectionView{}, err
 	}
-	if uint64(len(view.Data)) != d.size {
+	if uint64(len(view.Data)) != d.dataLen {
 		view.Release()
 
 		return SectionView{}, ErrCorrupt
 	}
 
 	return view, nil
+}
+
+// shouldPinWholeData reports whether resolving codes over a remote PartSource
+// should fetch the full data zone in one GET instead of individual macro-pages.
+func (d *Dictionary) shouldPinWholeData(codes []uint32) bool {
+	if d.dataLen <= dictWholeMaxBytes {
+		return true
+	}
+	macro := max(d.macroPageSize(), dictPage)
+	macro = ((macro + dictPage - 1) / dictPage) * dictPage
+	totalMacros := max(uint64(1), (d.slotsLen+macro-1)/macro)
+	threshold := max(uint64(1), uint64(float64(totalMacros)*d.wholeDictRatio()))
+	if uint64(len(codes)) < threshold {
+		return false
+	}
+	if d.liveLen != 0 || totalMacros > 4096 {
+		return float64(uint64(len(codes))*macro) >= float64(d.dataLen)*d.wholeDictRatio()
+	}
+	var seen [64]uint64
+	var unique uint64
+	slotBits := uint64(d.reader.slot)
+	for _, code := range codes {
+		if int(code) >= d.stored {
+			continue
+		}
+		m := ((uint64(code) * slotBits) >> 3) / macro
+		bit := uint64(1) << (m & 63)
+		if seen[m>>6]&bit == 0 {
+			seen[m>>6] |= bit
+			unique++
+			if unique >= threshold {
+				return true
+			}
+		}
+	}
+
+	return false
+}
+
+// resolvedDictValues holds deduplicated strings resolved from remote macro-page pins.
+type resolvedDictValues struct {
+	data    []byte
+	offs    []uint32
+	codePos []uint32 // maps each input code index to its position in offs
+}
+
+// resolveCodesRemote resolves every code in codes into deduplicated strings by
+// pinning coalesced macro-page runs one at a time (bounded by IOPolicy
+// CoalesceGap and MaxReadSize) with 0 leaked pins on error or cancellation.
+func (d *Dictionary) resolveCodesRemote(ctx context.Context, codes []uint32) (resolvedDictValues, error) {
+	n := len(codes)
+	if n == 0 {
+		return resolvedDictValues{}, nil
+	}
+	indices := make([]uint32, n)
+	if d.liveLen == 0 {
+		for i, c := range codes {
+			if int(c) >= d.stored {
+				return resolvedDictValues{}, ErrCorrupt
+			}
+			indices[i] = c
+		}
+	} else {
+		liveBytes, lv, err := d.pinDictSlice(ctx, d.slotsLen+d.exceptLen, d.liveLen)
+		if err != nil {
+			return resolvedDictValues{}, err
+		}
+		words := uint64((d.codes + 63) / 64)
+		beforeBase := 8 * words
+		for i, c := range codes {
+			if int(c) >= d.codes {
+				lv.Release()
+
+				return resolvedDictValues{}, ErrCorrupt
+			}
+			word := uint64(c) >> 6
+			w := binary.LittleEndian.Uint64(liveBytes[8*word:])
+			if w>>(c&63)&1 == 0 {
+				lv.Release()
+
+				return resolvedDictValues{}, ErrCorrupt
+			}
+			block := uint64(c) / liveBlock
+			rank := uint64(binary.LittleEndian.Uint32(liveBytes[beforeBase+4*block:]))
+			for k := block * (liveBlock / 64); k < word; k++ {
+				rank += uint64(bits.OnesCount64(binary.LittleEndian.Uint64(liveBytes[8*k:])))
+			}
+			indices[i] = uint32(int(rank) + bits.OnesCount64(w&(1<<(c&63)-1)))
+		}
+		lv.Release()
+	}
+
+	// Sort (storedIdx, origPos) so each macro-page run is pinned at most once
+	// and duplicate codes decode once.
+	type pair struct {
+		idx uint32
+		pos uint32
+	}
+	pairs := make([]pair, n)
+	for i, idx := range indices {
+		pairs[i] = pair{idx: idx, pos: uint32(i)}
+	}
+	slices.SortFunc(pairs, func(a, b pair) int { return cmp.Compare(a.idx, b.idx) })
+
+	// Compact unique stored indices and record mapping from origPos -> uniquePos.
+	codePos := make([]uint32, n)
+	uniqIdx := make([]uint32, 0, n)
+	for _, p := range pairs {
+		if len(uniqIdx) == 0 || uniqIdx[len(uniqIdx)-1] != p.idx {
+			uniqIdx = append(uniqIdx, p.idx)
+		}
+		codePos[p.pos] = uint32(len(uniqIdx) - 1)
+	}
+
+	macro := max(d.macroPageSize(), dictPage)
+	macro = ((macro + dictPage - 1) / dictPage) * dictPage
+	gap := d.coalesceGap()
+	maxRead := max(d.maxReadSize(), macro)
+	slotBits := uint64(d.reader.slot)
+	slotSpan := uint64(d.reader.slot+7)/8 + 8
+
+	valData := make([]byte, 0, len(uniqIdx)*d.reader.stride)
+	valOffs := make([]uint32, len(uniqIdx)+1)
+	var excView SectionView
+	var excStart uint64
+	defer excView.Release()
+
+	for u := 0; u < len(uniqIdx); {
+		firstAt := (uint64(uniqIdx[u]) * slotBits) >> 3
+		runStart := (firstAt / macro) * macro
+		firstEnd := min(firstAt+slotSpan, d.slotsLen)
+		runEnd := min(((firstEnd+macro-1)/macro)*macro, d.dataLen)
+		endU := u + 1
+		for endU < len(uniqIdx) {
+			nextAt := (uint64(uniqIdx[endU]) * slotBits) >> 3
+			nextStart := (nextAt / macro) * macro
+			nextEnd := min(((min(nextAt+slotSpan, d.slotsLen)+macro-1)/macro)*macro, d.dataLen)
+			if nextStart > runEnd+gap || nextEnd-runStart > maxRead {
+				break
+			}
+			runEnd = max(runEnd, nextEnd)
+			endU++
+		}
+		var perr error
+		for attempt := range 2 {
+			view, err := d.source.PinRange(ctx, int64(d.off+runStart), int64(runEnd-runStart))
+			if err != nil {
+				return resolvedDictValues{}, err
+			}
+			if uint64(len(view.Data)) != runEnd-runStart {
+				view.Release()
+				if attempt == 0 {
+					if inv, hasInv := d.source.(RangeInvalidator); hasInv {
+						inv.InvalidateRange(int64(d.off+runStart), int64(runEnd-runStart))
+
+						continue
+					}
+				}
+
+				return resolvedDictValues{}, ErrCorrupt
+			}
+			savedLen := len(valData)
+			corrupt := false
+			perr = nil
+			for k := u; k < endU; k++ {
+				valOffs[k] = uint32(len(valData))
+				valData, corrupt, perr = d.entryFromPinned(ctx, valData, int(uniqIdx[k]), view.Data, runStart, &excView, &excStart)
+				if corrupt || perr != nil {
+					break
+				}
+			}
+			view.Release()
+			if !corrupt && perr == nil {
+				break
+			}
+			valData = valData[:savedLen]
+			if corrupt && attempt == 0 {
+				if inv, hasInv := d.source.(RangeInvalidator); hasInv {
+					inv.InvalidateRange(int64(d.off+runStart), int64(runEnd-runStart))
+
+					continue
+				}
+			}
+			if perr != nil {
+				return resolvedDictValues{}, perr
+			}
+
+			return resolvedDictValues{}, ErrCorrupt
+		}
+		u = endU
+	}
+	valOffs[len(uniqIdx)] = uint32(len(valData))
+
+	return resolvedDictValues{data: valData, offs: valOffs, codePos: codePos}, nil
 }
 
 func (d *Dictionary) fillContext(ctx context.Context, dst *vec.Column, codes []uint32, sparse bool, rows int) error {
@@ -900,60 +1902,166 @@ func (d *Dictionary) fillContext(ctx context.Context, dst *vec.Column, codes []u
 	if d.source == nil {
 		return ErrCorrupt
 	}
-	for attempt := range 2 {
-		view, err := d.pinWhole(ctx)
-		if err != nil {
-			return err
-		}
-		var v Dictionary
-		d.initBoundView(&v, view.Data)
-		err = v.fill(dst, codes, sparse, rows)
-		view.Release()
-		if err == nil {
-			return nil
-		}
-		if attempt == 0 && err == ErrCorrupt {
-			if inv, ok := d.source.(RangeInvalidator); ok {
-				inv.InvalidateRange(int64(d.off), int64(d.size))
-
-				continue
-			}
-		}
-
+	if err := d.ensureMeta(ctx); err != nil {
 		return err
 	}
+	if len(codes) == 0 {
+		dst.Data = dst.Data[:0]
+		dst.Offsets = grow(dst.Offsets, rows+1)
+		clear(dst.Offsets)
+		dst.Layout = vec.Flat
 
-	return ErrCorrupt
+		return nil
+	}
+	if d.shouldPinWholeData(codes) {
+		for attempt := range 2 {
+			view, err := d.pinDataZone(ctx)
+			if err != nil {
+				return err
+			}
+			var v Dictionary
+			d.initBoundView(&v, view.Data)
+			err = v.fill(dst, codes, sparse, rows)
+			view.Release()
+			if err == nil {
+				return nil
+			}
+			if attempt == 0 && err == ErrCorrupt {
+				if inv, ok := d.source.(RangeInvalidator); ok {
+					inv.InvalidateRange(int64(d.off), int64(d.dataLen))
+
+					continue
+				}
+			}
+
+			return err
+		}
+
+		return ErrCorrupt
+	}
+	resolved, err := d.resolveCodesRemote(ctx, codes)
+	if err != nil {
+		return err
+	}
+	data := dst.Data[:0]
+	dst.Offsets = grow(dst.Offsets, rows+1)
+	offsets := dst.Offsets
+	next := 0
+	for row := 0; row < rows; row++ {
+		offsets[row] = uint32(len(data))
+		if sparse && !dst.Valid.Get(row) {
+			continue
+		}
+		u := resolved.codePos[next]
+		next++
+		data = append(data, resolved.data[resolved.offs[u]:resolved.offs[u+1]]...)
+	}
+	if len(data) > maxSectionSize {
+		return ErrCorrupt
+	}
+	offsets[rows] = uint32(len(data))
+	dst.Data, dst.Layout = data, vec.Flat
+
+	return nil
 }
 
 func (d *Dictionary) appendOddRemote(ctx context.Context, dst, codes []uint32) ([]uint32, error) {
 	if d.source == nil {
 		return dst, ErrCorrupt
 	}
-	view, err := d.pinWhole(ctx)
+	if err := d.ensureMeta(ctx); err != nil {
+		return dst, err
+	}
+	count := uint64(d.exceptions)
+	numbers, nv, err := d.pinDictSlice(ctx, d.slotsLen, 4*count)
 	if err != nil {
 		return dst, err
 	}
-	defer view.Release()
-	var v Dictionary
-	d.initBoundView(&v, view.Data)
+	defer nv.Release()
 
-	return v.AppendOdd(dst, codes)
+	var liveBytes []byte
+	var lv SectionView
+	if d.liveLen != 0 {
+		liveBytes, lv, err = d.pinDictSlice(ctx, d.slotsLen+d.exceptLen, d.liveLen)
+		if err != nil {
+			return dst, err
+		}
+		defer lv.Release()
+	}
+	words := uint64((d.codes + 63) / 64)
+	beforeBase := 8 * words
+	at := uint64(0)
+	for _, code := range codes {
+		var i int
+		if d.liveLen == 0 {
+			if int(code) >= d.stored {
+				return dst, ErrCorrupt
+			}
+			i = int(code)
+		} else {
+			if int(code) >= d.codes {
+				return dst, ErrCorrupt
+			}
+			word := uint64(code) >> 6
+			w := binary.LittleEndian.Uint64(liveBytes[8*word:])
+			if w>>(code&63)&1 == 0 {
+				return dst, ErrCorrupt
+			}
+			block := uint64(code) / liveBlock
+			rank := uint64(binary.LittleEndian.Uint32(liveBytes[beforeBase+4*block:]))
+			for k := block * (liveBlock / 64); k < word; k++ {
+				rank += uint64(bits.OnesCount64(binary.LittleEndian.Uint64(liveBytes[8*k:])))
+			}
+			i = int(rank) + bits.OnesCount64(w&(1<<(code&63)-1))
+		}
+		step := uint64(1)
+		for at+step <= count && binary.LittleEndian.Uint32(numbers[4*(at+step-1):]) < uint32(i) {
+			at += step
+			step *= 2
+		}
+		for step /= 2; step > 0; step /= 2 {
+			if at+step <= count && binary.LittleEndian.Uint32(numbers[4*(at+step-1):]) < uint32(i) {
+				at += step
+			}
+		}
+		if at < count && binary.LittleEndian.Uint32(numbers[4*at:]) == uint32(i) {
+			dst = append(dst, code)
+		}
+	}
+
+	return dst, nil
 }
 
 func (d *Dictionary) widestEntryRemote(ctx context.Context) (int64, error) {
 	if d.source == nil {
 		return 0, ErrCorrupt
 	}
-	view, err := d.pinWhole(ctx)
+	if d.exceptions == 0 {
+		return int64(d.reader.stride), nil
+	}
+	if err := d.ensureMeta(ctx); err != nil {
+		return 0, err
+	}
+	count := uint64(d.exceptions)
+	endsOff := d.slotsLen + 4*count
+	ends, ev, err := d.pinDictSlice(ctx, endsOff, 4*(count+1))
 	if err != nil {
 		return 0, err
 	}
-	defer view.Release()
-	var v Dictionary
-	d.initBoundView(&v, view.Data)
+	defer ev.Release()
+	widest := int64(d.reader.stride)
+	limit := d.slotsLen + d.exceptLen - endsOff - 4*(count+1)
+	prev := uint64(binary.LittleEndian.Uint32(ends))
+	for i := uint64(0); i < count; i++ {
+		next := uint64(binary.LittleEndian.Uint32(ends[4*(i+1):]))
+		if next < prev || next > limit {
+			return 0, ErrCorrupt
+		}
+		widest = max(widest, int64(next-prev))
+		prev = next
+	}
 
-	return v.widestEntry()
+	return widest, nil
 }
 
 // entryStats gathers, over the strings of a dictionary, what packing those
@@ -1101,15 +2209,17 @@ func (l *packLayout) set(s *entryStats) bool {
 // stored strings, others of them in otherBytes bytes as they are, and that
 // has codes codes.
 func (l *packLayout) size(stored, others, otherBytes, codes uint64) uint64 {
-	n := (stored*uint64(l.bits+l.lead)+7)/8 + 8
+	slots := (stored*uint64(l.bits+l.lead)+7)/8 + 8
+	n := slots
 	if others > 0 {
 		n += 8*others + 4 + otherBytes
 	}
 	if stored < codes {
 		n += 8*((codes+63)/64) + 4*(codes/liveBlock+1)
 	}
+	fences := (slots/dictMacroPageBytes + 1) * uint64(min(l.stride, 32)+6)
 
-	return n + 4*((n+dictPage-1)/dictPage)
+	return n + 4*((n+dictPage-1)/dictPage) + fences + dictMetaTrailerLen
 }
 
 // dictWriter writes the sections of one dictionary as its strings come, in
@@ -1126,6 +2236,12 @@ type dictWriter struct {
 	pending []byte
 	sums    []byte
 	dataLen uint64
+	// Streaming front-coded fence index state built alongside slot writes.
+	bitOff       uint64
+	nextFenceBit uint64
+	fenceCount   uint32
+	fenceBuf     []byte
+	prevFence    []byte
 	// The strings kept as they are: their numbers, where each ends among
 	// their bytes, and the bytes.
 	others    []uint32
@@ -1135,15 +2251,47 @@ type dictWriter struct {
 
 func (dw *dictWriter) begin(w *Writer, l *packLayout) {
 	dw.w, dw.l, dw.n, dw.stored, dw.dataLen = w, l, 0, 0, 0
+	dw.bitOff, dw.nextFenceBit, dw.fenceCount = 0, 0, 0
 	dw.chunk = growBytes(dw.chunk, dictChunk*(l.bits+l.lead)/8+8)
 	clear(dw.chunk)
 	dw.pending, dw.sums = dw.pending[:0], dw.sums[:0]
+	dw.fenceBuf, dw.prevFence = dw.fenceBuf[:0], dw.prevFence[:0]
 	dw.others, dw.otherEnds, dw.otherData = dw.others[:0], dw.otherEnds[:0], dw.otherData[:0]
+}
+
+func commonPrefixLen(a, b []byte) int {
+	n := min(len(a), len(b))
+	i := 0
+	for i < n && a[i] == b[i] {
+		i++
+	}
+
+	return i
+}
+
+func (dw *dictWriter) recordFence(val []byte) {
+	dw.fenceBuf = binary.LittleEndian.AppendUint32(dw.fenceBuf, uint32(dw.stored))
+	shared := 0
+	if dw.fenceCount%dictFenceRestartInterval != 0 {
+		shared = commonPrefixLen(dw.prevFence, val)
+	}
+	suffix := val[shared:]
+	dw.fenceBuf = binary.AppendUvarint(dw.fenceBuf, uint64(shared))
+	dw.fenceBuf = binary.AppendUvarint(dw.fenceBuf, uint64(len(suffix)))
+	dw.fenceBuf = append(dw.fenceBuf, suffix...)
+	dw.prevFence = append(dw.prevFence[:0], val...)
+	dw.fenceCount++
 }
 
 // add stores the next string.
 func (dw *dictWriter) add(val []byte) {
 	l := dw.l
+	slotBits := uint64(l.bits + l.lead)
+	if dw.bitOff >= dw.nextFenceBit {
+		dw.recordFence(val)
+		dw.nextFenceBit = ((dw.bitOff>>3)/dictMacroPageBytes + 1) * (dictMacroPageBytes << 3)
+	}
+	dw.bitOff += slotBits
 	bitPos := dw.n * (l.bits + l.lead)
 	out := dw.chunk
 	if len(val) != l.stride {
@@ -1215,9 +2363,10 @@ func (dw *dictWriter) flush(last bool) {
 }
 
 // finish writes what follows the slots of a dictionary of codes codes, of
-// which those of live have a string, and returns the bytes of the slots and
-// of the strings kept as they are.
-func (dw *dictWriter) finish(codes int, live vec.Bitmap) (slotsLen, exceptLen uint64) {
+// which those of live have a string, followed by DictMetaTail (CRC table,
+// front-coded fence index, and 16-byte trailer), and returns the bytes of the
+// slots, the strings kept as they are, and DictMetaTail's coordinates.
+func (dw *dictWriter) finish(codes int, live vec.Bitmap) (slotsLen, exceptLen, metaTailOff, metaTailLen uint64) {
 	dw.flushChunk()
 	var pad [8]byte
 	dw.emit(pad[:])
@@ -1252,7 +2401,21 @@ func (dw *dictWriter) finish(codes int, live vec.Bitmap) (slotsLen, exceptLen ui
 		}
 	}
 	dw.flush(true)
+	metaTailOff = dw.w.off
+	fenceOff := uint32(len(dw.sums))
+	fenceLen := uint32(len(dw.fenceBuf))
+	var tr [dictMetaTrailerLen]byte
+	binary.LittleEndian.PutUint32(tr[0:], fenceOff)
+	binary.LittleEndian.PutUint32(tr[4:], fenceLen)
+	binary.LittleEndian.PutUint32(tr[8:], dictMacroPageBytes)
+	crc := crc32.Checksum(dw.sums, castagnoli)
+	crc = crc32.Update(crc, castagnoli, dw.fenceBuf)
+	crc = crc32.Update(crc, castagnoli, tr[:12])
+	binary.LittleEndian.PutUint32(tr[12:], crc)
 	dw.w.write(dw.sums)
+	dw.w.write(dw.fenceBuf)
+	dw.w.write(tr[:])
+	metaTailLen = uint64(len(dw.sums)) + uint64(len(dw.fenceBuf)) + dictMetaTrailerLen
 
-	return slotsLen, exceptLen
+	return slotsLen, exceptLen, metaTailOff, metaTailLen
 }

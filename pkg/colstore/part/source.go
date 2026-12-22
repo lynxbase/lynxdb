@@ -347,6 +347,7 @@ func finalizeRemotePart(p *Part, src PartSource, policy IOPolicy, totalSize int6
 		if d != nil {
 			d.data = nil
 			d.reader.codes = nil
+			d.crcTable = nil
 			d.source = src
 			d.policy = &p.policy
 		}

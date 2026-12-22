@@ -28,8 +28,13 @@ func NewHandle(p *part.Part, release func()) *Handle {
 }
 
 func (h *Handle) unref() {
-	if h.refs.Add(-1) == 0 && h.release != nil {
-		h.release()
+	if h.refs.Add(-1) == 0 {
+		if h.Part != nil {
+			_ = h.Part.Close()
+		}
+		if h.release != nil {
+			h.release()
+		}
 	}
 }
 

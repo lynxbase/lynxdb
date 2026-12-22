@@ -58,6 +58,7 @@ type usageDictionary struct {
 	ExceptionBytes int64  `json:"exception_bytes"`
 	LiveBytes      int64  `json:"live_bytes"`
 	ChecksumBytes  int64  `json:"checksum_bytes"`
+	FenceBytes     int64  `json:"fence_bytes,omitempty"`
 	FlatBytes      uint64 `json:"flat_bytes_estimate"`
 }
 
@@ -69,7 +70,7 @@ func usageDictionaryOf(d *part.DictionaryUsage) *usageDictionary {
 	return &usageDictionary{
 		Parts: d.Parts, Codes: d.Codes, Entries: d.Entries, Exceptions: d.Exceptions, Values: d.Values,
 		Bytes: d.Bytes, SlotBytes: d.SlotBytes, ExceptionBytes: d.ExceptionBytes, LiveBytes: d.LiveBytes,
-		ChecksumBytes: d.ChecksumBytes, FlatBytes: d.FlatBytes,
+		ChecksumBytes: d.ChecksumBytes, FenceBytes: d.FenceBytes, FlatBytes: d.FlatBytes,
 	}
 }
 

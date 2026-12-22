@@ -1151,7 +1151,7 @@ func (w *Writer) writeDictionaries() ([]byte, bool) {
 
 			break
 		}
-		slots, others := dw.finish(sp.codes, sp.used)
+		slots, others, metaTailOff, metaTailLen := dw.finish(sp.codes, sp.used)
 		flat := sp.flat
 		if sp.values < sp.planned {
 			hi, lo := bits.Mul64(sp.flat, sp.values)
@@ -1169,6 +1169,8 @@ func (w *Writer) writeDictionaries() ([]byte, bool) {
 		footer = append(footer, byte(sp.layout.lead))
 		footer = binary.AppendUvarint(footer, uint64(len(sp.layout.head)))
 		footer = append(footer, sp.layout.head...)
+		footer = binary.AppendUvarint(footer, metaTailOff)
+		footer = binary.AppendUvarint(footer, metaTailLen)
 	}
 	// The columns that merges are to leave alone, in the order of their
 	// paths; one that no block of the part holds has no number.

@@ -57,8 +57,9 @@ type DictionaryUsage struct {
 	Codes, Entries, Exceptions, Values uint64
 	// Bytes is what the dictionaries take: the slots of the packed strings,
 	// the strings kept as they are, the bits that tell which codes have a
-	// string, and the checksums of their pages.
-	Bytes, SlotBytes, ExceptionBytes, LiveBytes, ChecksumBytes int64
+	// string, the checksums of their pages, and the macro-page fence index
+	// with its trailer in DictMetaTail.
+	Bytes, SlotBytes, ExceptionBytes, LiveBytes, ChecksumBytes, FenceBytes int64
 	// FlatBytes is what the writers took the values stored as codes to take
 	// in the forms of single blocks, an estimate.
 	FlatBytes uint64
@@ -75,7 +76,9 @@ func (u *DictionaryUsage) add(d *Dictionary) {
 	u.SlotBytes += int64(d.slotsLen)
 	u.ExceptionBytes += int64(d.exceptLen)
 	u.LiveBytes += int64(d.liveLen)
-	u.ChecksumBytes += int64(d.size - d.dataLen)
+	crcBytes := int64(d.crcTableLen())
+	u.ChecksumBytes += crcBytes
+	u.FenceBytes += int64(d.size-d.dataLen) - crcBytes
 	u.FlatBytes += d.flat
 }
 
