@@ -244,32 +244,32 @@ func resolveTokens(dst []uint32, p *part.Part, sets []ColumnTokens) ([]uint32, b
 // mayContainSet reports whether the strings of the column of block i of p
 // with the path id, or of any one column, may satisfy set (including numeric
 // columns when set.Numbered is set).
-func mayContainSet(p *part.Part, i int, id uint32, set *ColumnTokens) (bool, error) {
+func mayContainSet(ctx context.Context, fc *part.FilterCursor, p *part.Part, i int, id uint32, set *ColumnTokens) (bool, error) {
 	if id == unprobed {
 		return true, nil
 	}
 	if set.Numbered {
-		if may, err := p.MayContainNumber(i, set.Number); may || err != nil {
+		if may, err := fc.MayContainNumber(i, set.Number); may || err != nil {
 			return may, err
 		}
 		if len(set.Hashes) == 0 {
 			return false, nil
 		}
 
-		return p.MayContainTokens(i, set.Hashes)
+		return fc.MayContainTokens(i, set.Hashes)
 	}
 	if set.Any {
 		if id == anyColumn {
-			return p.MayContainAnyToken(i, set.Hashes)
+			return fc.MayContainAnyToken(i, set.Hashes)
 		}
 
-		return p.MayContainAnyTokenIn(i, id, vec.KindString, set.Hashes)
+		return fc.MayContainAnyTokenIn(i, id, vec.KindString, set.Hashes)
 	}
 	fp := set.filterProbe()
 	if id == anyColumn {
-		return p.MayContainProbe(i, fp)
+		return fc.MayContainProbe(i, fp)
 	}
-	may, err := p.MayContainProbeIn(i, id, vec.KindString, fp)
+	may, err := fc.MayContainProbeIn(i, id, vec.KindString, fp)
 	if may || err != nil || !set.AnyKind {
 		return may, err
 	}
@@ -277,7 +277,7 @@ func mayContainSet(p *part.Part, i int, id uint32, set *ColumnTokens) (bool, err
 		return false, nil
 	}
 
-	return p.HasColumnKind(i, id, vec.KindVariant)
+	return p.HasColumnKindContext(ctx, i, id, vec.KindVariant)
 }
 
 // resolveTests appends the path id of every leaf of the tests, in the order
@@ -325,11 +325,19 @@ func resolveTest(dst []uint32, p *part.Part, t *TokenTest) ([]uint32, bool) {
 // passTests reports whether block i of p may pass every test, the path ids
 // of their leaves in ids.
 func passTests(p *part.Part, i int, tests []TokenTest, ids []uint32) (bool, error) {
+	ctx := context.Background()
+	fc := p.NewFilterCursor(ctx)
+	defer fc.Close()
+
+	return passTestsCursor(ctx, fc, p, i, tests, ids)
+}
+
+func passTestsCursor(ctx context.Context, fc *part.FilterCursor, p *part.Part, i int, tests []TokenTest, ids []uint32) (bool, error) {
 	pass := true
 	for k := range tests {
 		var ok bool
 		var err error
-		if ok, ids, err = passTest(p, i, &tests[k], ids, pass); err != nil {
+		if ok, ids, err = passTest(ctx, fc, p, i, &tests[k], ids, pass); err != nil {
 			return false, err
 		}
 		pass = pass && ok
@@ -341,7 +349,7 @@ func passTests(p *part.Part, i int, tests []TokenTest, ids []uint32) (bool, erro
 // passTest reports whether block i of p may pass t, the path ids of its
 // leaves first in ids, and returns the ids after them. It probes only while
 // probe is set; a test it does not probe reports false.
-func passTest(p *part.Part, i int, t *TokenTest, ids []uint32, probe bool) (bool, []uint32, error) {
+func passTest(ctx context.Context, fc *part.FilterCursor, p *part.Part, i int, t *TokenTest, ids []uint32, probe bool) (bool, []uint32, error) {
 	if len(t.Args) == 0 {
 		id := ids[0]
 		ids = ids[1:]
@@ -351,7 +359,7 @@ func passTest(p *part.Part, i int, t *TokenTest, ids []uint32, probe bool) (bool
 		case id == unprobed:
 			return true, ids, nil
 		}
-		may, err := mayContainSet(p, i, id, &t.Set)
+		may, err := mayContainSet(ctx, fc, p, i, id, &t.Set)
 
 		return may, ids, err
 	}
@@ -364,7 +372,7 @@ func passTest(p *part.Part, i int, t *TokenTest, ids []uint32, probe bool) (bool
 	passed := 0
 	for k := range t.Args {
 		open := probe && passed < need && passed+len(t.Args)-k >= need
-		ok, rest, err := passTest(p, i, &t.Args[k], ids, open)
+		ok, rest, err := passTest(ctx, fc, p, i, &t.Args[k], ids, open)
 		if err != nil {
 			return false, rest, err
 		}
@@ -380,6 +388,9 @@ func passTest(p *part.Part, i int, t *TokenTest, ids []uint32, probe bool) (bool
 // BlockMayContain reports whether block i of p may hold every set of tokens
 // in the column it names.
 func BlockMayContain(p *part.Part, i int, sets []ColumnTokens) (bool, error) {
+	ctx := context.Background()
+	fc := p.NewFilterCursor(ctx)
+	defer fc.Close()
 	for s := range sets {
 		if !sets[s].hasProbe() {
 			continue
@@ -388,7 +399,7 @@ func BlockMayContain(p *part.Part, i int, sets []ColumnTokens) (bool, error) {
 		if !ok {
 			return false, nil
 		}
-		if may, err := mayContainSet(p, i, id, &sets[s]); !may || err != nil {
+		if may, err := mayContainSet(ctx, fc, p, i, id, &sets[s]); !may || err != nil {
 			return false, err
 		}
 	}
@@ -578,7 +589,12 @@ type ScanStats struct {
 }
 
 // blockPool keeps the decode buffers of scan workers across scans.
-var blockPool mem.Pool[part.Block]
+var blockPool = mem.Pool[part.Block]{Reset: func(b *part.Block) bool {
+	b.Release()
+	b.SetContext(nil)
+
+	return true
+}}
 
 // scanUnit is a block to scan; ids is where the path ids of the scan's token
 // sets in its part start among those of all parts.
@@ -786,13 +802,13 @@ func (s *Snapshot) scanParts(ctx context.Context, parts []*Handle, opts ScanOpti
 		}
 		kept := lists.checked[:len(units)]
 		stride := 1 + (len(units)-1)/workers
-		r.each(workers, 0, 1+(len(units)-1)/stride, func(_ int, _ *part.Block, group int) bool {
+		r.each(workers, 0, 1+(len(units)-1)/stride, func(_ int, _ *part.Block, fc *part.FilterCursor, group int) bool {
 			start := group * stride
 			for i := start; i < min(start+stride, len(units)); i++ {
 				if r.ctx.Err() != nil {
 					return false
 				}
-				kept[i] = r.admit(&units[i])
+				kept[i] = r.admit(fc, &units[i])
 			}
 			return true
 		})
@@ -820,7 +836,7 @@ func (s *Snapshot) scanParts(ctx context.Context, parts []*Handle, opts ScanOpti
 			return stats, err
 		}
 	}
-	one := func(worker int, b *part.Block, i int) bool { return r.one(worker, b, i, &units[i]) }
+	one := func(worker int, b *part.Block, fc *part.FilterCursor, i int) bool { return r.one(worker, b, fc, i, &units[i]) }
 	switch n := len(units); {
 	case opts.ByTime != 0 && opts.Bound != nil:
 		r.byTime(lists)
@@ -892,7 +908,7 @@ func (r *scanRun) ruledOut(u *scanUnit, bound int64) bool {
 
 // admit reports whether u is to be opened: whether it may hold a row within
 // the range of the scan and with its tokens. It opens no block.
-func (r *scanRun) admit(u *scanUnit) bool {
+func (r *scanRun) admit(fc *part.FilterCursor, u *scanUnit) bool {
 	p := r.parts[u.part].Part
 	// A block that the range cuts may hold no row inside it, which its
 	// rows by bucket of time tell; reading them takes microseconds a
@@ -914,15 +930,16 @@ func (r *scanRun) admit(u *scanUnit) bool {
 
 		return false
 	}
+	fc.Reset(p, r.ctx)
 	sets := r.opts.ColumnTokens
-	may, err := mayContainAll(p, int(u.block), r.opts.Tokens)
+	may, err := mayContainAll(fc, int(u.block), r.opts.Tokens)
 	for k := 0; k < len(sets) && may && err == nil; k++ {
 		if id := r.ids[int(u.ids)+k]; id != unprobed {
-			may, err = mayContainSet(p, int(u.block), id, &sets[k])
+			may, err = mayContainSet(r.ctx, fc, p, int(u.block), id, &sets[k])
 		}
 	}
 	if may && err == nil && len(r.opts.Either) > 0 {
-		may, err = passTests(p, int(u.block), r.opts.Either, r.ids[int(u.ids)+len(sets):])
+		may, err = passTestsCursor(r.ctx, fc, p, int(u.block), r.opts.Either, r.ids[int(u.ids)+len(sets):])
 	}
 	if err != nil {
 		r.cancel(err)
@@ -948,6 +965,7 @@ func (r *scanRun) open(worker int, b *part.Block, u *scanUnit) bool {
 
 		return false
 	}
+	defer b.Release()
 	r.read.Add(1)
 	if r.ctx.Err() != nil {
 		return false
@@ -964,19 +982,19 @@ func (r *scanRun) open(worker int, b *part.Block, u *scanUnit) bool {
 // one scans u, number i of each, and reports whether the scan goes on. In
 // a scan by time a unit that the bound rules out as its turn comes ends
 // each instead: the bound rules out those after it as well.
-func (r *scanRun) one(worker int, b *part.Block, i int, u *scanUnit) bool {
+func (r *scanRun) one(worker int, b *part.Block, fc *part.FilterCursor, i int, u *scanUnit) bool {
 	if r.opts.Bound != nil && r.ruledOut(u, r.opts.Bound.Load()) {
 		r.halt(i)
 
 		return true
 	}
 
-	return r.unbound(worker, b, u)
+	return r.unbound(worker, b, fc, u)
 }
 
 // unbound scans u whatever the bound and reports whether the scan goes on.
-func (r *scanRun) unbound(worker int, b *part.Block, u *scanUnit) bool {
-	if !r.admit(u) {
+func (r *scanRun) unbound(worker int, b *part.Block, fc *part.FilterCursor, u *scanUnit) bool {
+	if !r.admit(fc, u) {
 		return r.ctx.Err() == nil
 	}
 
@@ -997,7 +1015,7 @@ func (r *scanRun) halt(i int) {
 // goroutines that it numbers from zero, or from the caller's when g is one,
 // until do reports that the scan ends. A panic or a memory fault in do
 // fails the scan.
-func (r *scanRun) each(g, lo, hi int, do func(worker int, b *part.Block, i int) bool) {
+func (r *scanRun) each(g, lo, hi int, do func(worker int, b *part.Block, fc *part.FilterCursor, i int) bool) {
 	if r.ctx.Err() != nil {
 		return
 	}
@@ -1009,10 +1027,17 @@ func (r *scanRun) each(g, lo, hi int, do func(worker int, b *part.Block, i int) 
 		defer debug.SetPanicOnFault(debug.SetPanicOnFault(true))
 		defer r.panics.Recover(r.cancel)
 		b := blockPool.Get()
-		defer blockPool.Put(b)
+		b.SetContext(r.ctx)
+		defer func() {
+			b.Release()
+			b.SetContext(nil)
+			blockPool.Put(b)
+		}()
+		var fc part.FilterCursor
+		defer fc.Close()
 		for r.ctx.Err() == nil {
 			i := r.next.Add(1) - 1
-			if i >= r.stop.Load() || !do(worker, b, int(i)) {
+			if i >= r.stop.Load() || !do(worker, b, &fc, int(i)) {
 				return
 			}
 		}
@@ -1102,7 +1127,9 @@ func (r *scanRun) byTime(lists *scanLists) {
 	// every unit is then scanned, and several goroutines take them in no
 	// order anyway.
 	if r.workers > 1 && ((latest && far >= min(near, r.maxT)) || (!latest && far <= max(near, r.minT))) {
-		r.each(r.workers, 0, n, func(worker int, b *part.Block, i int) bool { return r.unbound(worker, b, &r.units[i]) })
+		r.each(r.workers, 0, n, func(worker int, b *part.Block, fc *part.FilterCursor, i int) bool {
+			return r.unbound(worker, b, fc, &r.units[i])
+		})
 
 		return
 	}
@@ -1118,16 +1145,18 @@ func (r *scanRun) byTime(lists *scanLists) {
 	switch {
 	case r.workers == 1:
 		// One goroutine opens no block that the rows before it rule out.
-		r.each(1, 0, n, func(worker int, b *part.Block, i int) bool {
+		r.each(1, 0, n, func(worker int, b *part.Block, fc *part.FilterCursor, i int) bool {
 			if q.fill(i+1) <= i {
 				return false
 			}
 
-			return r.one(worker, b, i, &units[i])
+			return r.one(worker, b, fc, i, &units[i])
 		})
 	case n <= rampFrom && r.opts.Kept == nil:
 		q.fill(n)
-		r.each(r.workers, 0, n, func(worker int, b *part.Block, i int) bool { return r.one(worker, b, i, &units[i]) })
+		r.each(r.workers, 0, n, func(worker int, b *part.Block, fc *part.FilterCursor, i int) bool {
+			return r.one(worker, b, fc, i, &units[i])
+		})
 	default:
 		// A first block that holds every row the caller keeps rules out
 		// the blocks that lie wholly beyond it.
@@ -1216,9 +1245,9 @@ func (r *scanRun) paced(q *unitQueue, lists *scanLists, alone bool) {
 				give(len(q.out) + orderedAhead)
 			}
 			rest := len(waiting) - head
-			r.each(r.workers, 0, rest+max(end-done, 0), func(worker int, b *part.Block, i int) bool {
+			r.each(r.workers, 0, rest+max(end-done, 0), func(worker int, b *part.Block, fc *part.FilterCursor, i int) bool {
 				if i >= rest {
-					return r.one(worker, b, i, &units[done+i-rest])
+					return r.one(worker, b, fc, i, &units[done+i-rest])
 				}
 				u := &units[waiting[head+i]]
 				if r.ruledOut(u, r.opts.Bound.Load()) {
@@ -1260,8 +1289,8 @@ func (r *scanRun) paced(q *unitQueue, lists *scanLists, alone bool) {
 				checked = make([]bool, run)
 			}
 			checked = checked[:run]
-			r.each(min(r.workers, run/checksEach+1), done, done+run, func(_ int, _ *part.Block, i int) bool {
-				checked[i-done] = r.admit(&units[i])
+			r.each(min(r.workers, run/checksEach+1), done, done+run, func(_ int, _ *part.Block, fc *part.FilterCursor, i int) bool {
+				checked[i-done] = r.admit(fc, &units[i])
 
 				return true
 			})
@@ -1280,7 +1309,7 @@ func (r *scanRun) paced(q *unitQueue, lists *scanLists, alone bool) {
 		if take == 0 || r.ctx.Err() != nil {
 			break
 		}
-		r.each(min(r.workers, take), head, head+take, func(worker int, b *part.Block, i int) bool {
+		r.each(min(r.workers, take), head, head+take, func(worker int, b *part.Block, _ *part.FilterCursor, i int) bool {
 			return r.open(worker, b, &units[waiting[i]])
 		})
 		// A block's neighbour in its part tells how many rows a block of it
@@ -1318,9 +1347,9 @@ func (r *scanRun) paced(q *unitQueue, lists *scanLists, alone bool) {
 	lists.waiting, lists.checked = waiting, checked
 }
 
-func mayContainAll(p *part.Part, block int, tokens []uint64) (bool, error) {
+func mayContainAll(fc *part.FilterCursor, block int, tokens []uint64) (bool, error) {
 	for _, h := range tokens {
-		if may, err := p.MayContainToken(block, h); !may || err != nil {
+		if may, err := fc.MayContainToken(block, h); !may || err != nil {
 			return false, err
 		}
 	}

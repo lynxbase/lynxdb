@@ -1259,6 +1259,8 @@ func (x *execution) evalDedupComputed(snap *colstore.Snapshot, winners []dedupRo
 		vals[ci] = make([]Value, len(winners))
 	}
 	var blk part.Block
+	blk.SetContext(x.ctx)
+	defer blk.Release()
 	var rows []uint32
 	var tmp colVec
 	for start := 0; start < len(picks); {

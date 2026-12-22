@@ -520,6 +520,7 @@ func (s *RangeScan) decode(id blockID, b *part.Block, sb *SharedBlock) error {
 	if err := id.part.OpenBlock(id.block, b); err != nil {
 		return err
 	}
+	defer b.Release()
 	s.Decoded.Add(1)
 	sb.Rows = b.Rows
 	if err := sb.Keys.Load(b); err != nil {
@@ -641,7 +642,12 @@ func (s *RangeScan) Run(ctx context.Context, workers int, fn func(worker int, r 
 			debug.SetPanicOnFault(true)
 			defer panics.Recover(cancel)
 			b := blockPool.Get()
-			defer blockPool.Put(b)
+			b.SetContext(ctx)
+			defer func() {
+				b.Release()
+				b.SetContext(nil)
+				blockPool.Put(b)
+			}()
 			for ctx.Err() == nil {
 				r := s.take()
 				if r == nil {

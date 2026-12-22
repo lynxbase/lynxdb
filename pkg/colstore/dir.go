@@ -3,6 +3,7 @@ package colstore
 import (
 	"bytes"
 	"cmp"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -170,25 +171,24 @@ func OpenDir(path string) (*Dir, error) {
 		}
 	}
 
-	handles := make([]*Handle, 0, len(names))
 	// Restore the same part positions used by the live table before the restart.
-	for _, name := range slices.SortedFunc(maps.Keys(names), func(a, b string) int {
+	ordered := slices.SortedFunc(maps.Keys(names), func(a, b string) int {
 		return cmp.Compare(names[a].offset, names[b].offset)
-	}) {
+	})
+	metas := make([]PartMeta, len(ordered))
+	for i, name := range ordered {
 		meta := names[name].PartMeta
 		if meta.Run >= d.nextRun.Load() {
 			d.nextRun.Store(meta.Run + 1)
 		}
-		h, ref, err := d.open(name, meta)
-		if err != nil {
-			for _, opened := range handles {
-				opened.release()
-			}
-
-			return nil, fmt.Errorf("%w: %s: %w", ErrManifest, name, err)
-		}
-		handles = append(handles, h)
-		d.live[h] = ref
+		metas[i] = meta
+	}
+	handles, refs, badIdx, err := d.openMany(ordered, metas)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %s: %w", ErrManifest, ordered[badIdx], err)
+	}
+	for i, h := range handles {
+		d.live[h] = refs[i]
 	}
 	if err := d.table.Apply(handles, nil); err != nil {
 		return nil, err
@@ -455,6 +455,111 @@ func appendRecord(dst []byte, add []string, meta []PartMeta, remove []string) []
 	return dst
 }
 
+// localMMapSource adapts a local memory-mapped part file to part.DirectPartSource.
+type localMMapSource struct {
+	id     part.PartID
+	data   mmap.MMap
+	blocks mmap.MMap
+	policy part.IOPolicy
+	advise bool
+}
+
+var _ part.DirectPartSource = (*localMMapSource)(nil)
+
+func (s *localMMapSource) ID() part.PartID        { return s.id }
+func (s *localMMapSource) Size() int64            { return int64(len(s.data)) }
+func (s *localMMapSource) IOPolicy() part.IOPolicy { return s.policy }
+func (s *localMMapSource) DirectData() []byte     { return s.data }
+func (s *localMMapSource) DirectBlocks() []byte   { return s.blocks }
+
+func (s *localMMapSource) Advise(off, length int) {
+	if s.advise && s.blocks != nil {
+		adviseWillNeed(s.blocks, off, length)
+	}
+}
+
+func (s *localMMapSource) PinRange(ctx context.Context, off, length int64) (part.SectionView, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return part.SectionView{}, err
+		}
+	}
+	if off < 0 || length < 0 || off+length > int64(len(s.data)) {
+		return part.SectionView{}, part.ErrCorrupt
+	}
+
+	return part.SectionView{Data: s.data[off : off+length]}, nil
+}
+
+func (s *localMMapSource) PinTail(ctx context.Context, _ part.TailHint) (part.SectionView, int64, int64, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return part.SectionView{}, 0, 0, err
+		}
+	}
+
+	return part.SectionView{Data: s.data}, 0, int64(len(s.data)), nil
+}
+
+func (s *localMMapSource) PrefetchRanges(_ context.Context, ranges []part.ByteRange) {
+	if !s.advise || s.blocks == nil {
+		return
+	}
+	for _, r := range ranges {
+		if r.Len > 0 {
+			adviseWillNeed(s.blocks, int(r.Off), int(r.Len))
+		}
+	}
+}
+
+func (s *localMMapSource) Close() error { return nil }
+
+// openMany opens names concurrently across up to GOMAXPROCS goroutines,
+// preserving manifest order and releasing every opened handle if any fails.
+func (d *Dir) openMany(names []string, metas []PartMeta) ([]*Handle, []*partFileRef, int, error) {
+	n := len(names)
+	if n == 0 {
+		return nil, nil, -1, nil
+	}
+	if n == 1 {
+		h, ref, err := d.open(names[0], metas[0])
+		if err != nil {
+			return nil, nil, 0, err
+		}
+
+		return []*Handle{h}, []*partFileRef{ref}, -1, nil
+	}
+	handles := make([]*Handle, n)
+	refs := make([]*partFileRef, n)
+	errs := make([]error, n)
+	workers := min(n, runtime.GOMAXPROCS(0))
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := int(next.Add(1)) - 1; i < n; i = int(next.Add(1)) - 1 {
+				handles[i], refs[i], errs[i] = d.open(names[i], metas[i])
+			}
+		}()
+	}
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			for _, h := range handles {
+				if h != nil {
+					h.release()
+				}
+			}
+
+			return nil, nil, i, err
+		}
+	}
+
+	return handles, refs, -1, nil
+}
+
 // open maps a part file and wraps it in a handle that unmaps it, and
 // deletes it once dead, when its last reader is gone. The part is live only
 // once a manifest record names it.
@@ -470,19 +575,20 @@ func (d *Dir) open(name string, meta PartMeta) (*Handle, *partFileRef, error) {
 
 		return nil, nil, err
 	}
-	p, err := part.Open(data)
-	if err != nil {
-		_ = data.Unmap()
-		f.Close()
-
-		return nil, nil, err
-	}
+	var hint part.TailHint
 	var blocks mmap.MMap
 	if readAdvice {
-		// Column chunks and the pages of token filters are read one here
-		// and one there, each asked for in one piece, through a mapping of
-		// their own. The directories and the footer are read side by side
-		// and keep the kernel's own read-ahead.
+		// Suppress kernel readahead on data before touching EOF so cold
+		// opens never fault block 0, then prefetch only the exact hot tail.
+		adviseRandom(data)
+		if len(data) >= 64 {
+			if h, herr := part.ParseTailHint(data[len(data)-64:], int64(len(data))); herr == nil {
+				hint = h
+				adviseWillNeed(data, int(hint.HotTailOff), len(data)-int(hint.HotTailOff))
+			}
+		}
+		// Column chunks and token filter pages are read through a second
+		// MADV_RANDOM mapping so their advice stays separate from data.
 		if blocks, err = mmap.Map(f, mmap.RDONLY, 0); err != nil {
 			_ = data.Unmap()
 			f.Close()
@@ -490,9 +596,31 @@ func (d *Dir) open(name string, meta PartMeta) (*Handle, *partFileRef, error) {
 			return nil, nil, err
 		}
 		adviseRandom(blocks)
+	}
+	var etag string
+	if fi, serr := f.Stat(); serr == nil {
+		etag = fmt.Sprintf("%x-%x", fi.ModTime().UnixNano(), fi.Size())
+	}
+	src := &localMMapSource{
+		id:     part.PartID{Key: name, ETag: etag, Size: int64(len(data))},
+		data:   data,
+		blocks: blocks,
+		policy: part.LocalIOPolicy(),
+		advise: readAdvice,
+	}
+	p, err := part.OpenSource(context.Background(), src, hint)
+	if err != nil {
+		_ = data.Unmap()
+		if blocks != nil {
+			_ = blocks.Unmap()
+		}
+		f.Close()
+
+		return nil, nil, err
+	}
+	if readAdvice {
 		p.Detach()
-		p.SetBlockData(blocks)
-		p.SetReadAhead(func(off, n int) { adviseWillNeed(blocks, off, n) })
+		p.SetDirReadAhead(func(off, n int) { adviseWillNeed(data, off, n) })
 	}
 	ref := &partFileRef{name: name, meta: meta, data: data, blocks: blocks}
 	h := NewHandle(p, func() {
@@ -930,14 +1058,11 @@ func (d *Dir) commit(add []*PartFile, remove []*Handle, publish func(add, remove
 	if err := syncDir(d.path); err != nil {
 		return nil, err
 	}
-	refs := make([]*partFileRef, 0, len(add))
-	for i, name := range names {
-		h, ref, err := d.open(name, metas[i])
-		if err != nil {
-			return handles, err
-		}
-		handles, refs = append(handles, h), append(refs, ref)
+	openedHandles, refs, _, err := d.openMany(names, metas)
+	if err != nil {
+		return nil, err
 	}
+	handles = openedHandles
 
 	d.mu.Lock()
 	defer d.mu.Unlock()

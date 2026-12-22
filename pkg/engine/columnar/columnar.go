@@ -613,6 +613,8 @@ func (r *run) describe(src ir.Source) ([]map[string]event.Value, error) {
 	kinds := map[string]uint8{}
 	var names []string
 	var b part.Block
+	b.SetContext(r.ctx)
+	defer b.Release()
 	for _, h := range snap.Parts() {
 		if err := r.ctx.Err(); err != nil {
 			return nil, err
