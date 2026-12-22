@@ -8,6 +8,7 @@ import (
 	"math/rand/v2"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -353,5 +354,63 @@ func TestCodesOfAQueryThatStops(t *testing.T) {
 	}
 	if stopped == 0 {
 		t.Fatal("no query was stopped")
+	}
+}
+
+func TestCodedAggregationAdvisesDictionaryAhead(t *testing.T) {
+	t.Parallel()
+	docs := codedDocs(60000, 2500)
+	tbl := codedTable(t, docs, 2048, []codedPart{{shared: true}, {shared: true}})
+	snap := tbl.Snapshot()
+	defer snap.Release()
+
+	plans := map[string]exec.Node{
+		"longest_span_by_acct": &exec.Aggregate{
+			Input: &exec.Scan{},
+			Keys:  keys("acct"),
+			Aggs: []exec.Agg{
+				{Name: "lo", Func: exec.Min, Arg: exec.Time()},
+				{Name: "hi", Func: exec.Max, Arg: exec.Time()},
+			},
+		},
+		"distinct_accts": &exec.Aggregate{
+			Input: &exec.Scan{},
+			Aggs: []exec.Agg{
+				{Name: "dc", Func: exec.CountDistinct, Arg: str("acct")},
+			},
+		},
+	}
+
+	for name, plan := range plans {
+		t.Run(name, func(t *testing.T) {
+			var dictAdvised atomic.Int64
+			for _, h := range snap.Parts() {
+				id, ok := h.PathID("acct")
+				if !ok {
+					t.Fatal("missing acct path")
+				}
+				d, ok := h.Dictionary(id)
+				if !ok {
+					t.Fatal("missing acct dictionary")
+				}
+				dictSize := int(d.Size())
+				h.ForgetReadAhead()
+				h.SetReadAhead(func(_, n int) {
+					if n == dictSize {
+						dictAdvised.Add(1)
+					}
+				})
+			}
+			res, err := exec.Run(context.Background(), snap, plan, exec.Options{Workers: 4})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if res.Stats.AggregatedByCode == 0 {
+				t.Fatal("expected aggregation by code")
+			}
+			if got := dictAdvised.Load(); got != int64(len(snap.Parts())) {
+				t.Fatalf("whole-dictionary read-ahead calls = %d, want %d", got, len(snap.Parts()))
+			}
+		})
 	}
 }
