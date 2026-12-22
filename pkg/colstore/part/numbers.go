@@ -254,9 +254,8 @@ func (w *Writer) appendNumRanges(ranges [][2]uint64) {
 	}
 }
 
-// readNumRanges reads per-block fallback numeric ranges from a v34+ footer.
+// readNumRanges reads per-block fallback numeric ranges from SEC_NUM_RANGES.
 func (p *Part) readNumRanges(r *reader, nBlocks int) bool {
-	start := len(r.buf)
 	p.numRangeAt = make([]uint32, nBlocks+1)
 	for i := 0; i < nBlocks; i++ {
 		p.numRangeAt[i] = uint32(len(p.numRanges))
@@ -292,9 +291,8 @@ func (p *Part) readNumRanges(r *reader, nBlocks int) bool {
 		}
 	}
 	p.numRangeAt[nBlocks] = uint32(len(p.numRanges))
-	p.numRangesFooter = start - len(r.buf)
 
-	return !r.bad
+	return !r.bad && len(r.buf) == 0
 }
 
 func (p *Part) blockNumRanges(i int) [][2]uint64 {
@@ -322,7 +320,7 @@ func (p *Part) numberFilter(first, end int) int {
 // block i may hold +-n or a float whose truncated absolute value equals
 // float64(n). It returns true for parts without numeric pruning data.
 func (p *Part) MayContainNumber(i int, n int64) (bool, error) {
-	if !p.hasNumPruning || len(p.groups) == 0 {
+	if len(p.groups) == 0 {
 		return true, nil
 	}
 	u := absInt64(n)

@@ -499,7 +499,7 @@ func (m *merger) cursorAheadBytes() int {
 }
 
 func (m *merger) canCopy(src *Part) bool {
-	return src.hasNumPruning && m.w.opts.Level != LevelCompact && m.w.opts.Codec == CodecZstd &&
+	return m.w.opts.Level != LevelCompact && m.w.opts.Codec == CodecZstd &&
 		(m.w.opts.NoTokenFilter || len(src.groups) > 0) &&
 		(m.w.opts.Stored == nil || m.w.opts.Stored(src))
 }

@@ -1116,7 +1116,7 @@ func unpack32(dst []uint32, src []byte, width uint) uint32 {
 
 // writeDictionaries writes the dictionary of every shared column and
 // returns what the footer says of them.
-func (w *Writer) writeDictionaries() []byte {
+func (w *Writer) writeDictionaries() ([]byte, bool) {
 	footer := w.dictFooter[:0]
 	// The dictionaries lie in the order of their paths in the part; a path
 	// that blocks hold as codes has a number.
@@ -1125,6 +1125,17 @@ func (w *Writer) writeDictionaries() []byte {
 		if !sp.tentative && sp.values > 0 {
 			plans = append(plans, sp)
 		}
+	}
+	var tried []string
+	for path := range w.tried {
+		if _, ok := w.ids[path]; ok && w.plans[path] == nil {
+			tried = append(tried, path)
+		}
+	}
+	if len(plans) == 0 && len(tried) == 0 {
+		w.dictFooter = footer
+
+		return nil, false
 	}
 	sort.Slice(plans, func(a, b int) bool { return w.ids[plans[a].path] < w.ids[plans[b].path] })
 	footer = binary.AppendUvarint(footer, uint64(len(plans)))
@@ -1161,12 +1172,6 @@ func (w *Writer) writeDictionaries() []byte {
 	}
 	// The columns that merges are to leave alone, in the order of their
 	// paths; one that no block of the part holds has no number.
-	var tried []string
-	for path := range w.tried {
-		if _, ok := w.ids[path]; ok && w.plans[path] == nil {
-			tried = append(tried, path)
-		}
-	}
 	sort.Slice(tried, func(a, b int) bool { return w.ids[tried[a]] < w.ids[tried[b]] })
 	footer = binary.AppendUvarint(footer, uint64(len(tried)))
 	for _, path := range tried {
@@ -1175,7 +1180,7 @@ func (w *Writer) writeDictionaries() []byte {
 	}
 	w.dictFooter = footer
 
-	return footer
+	return footer, len(plans) > 0
 }
 
 // noteTried records that a merge found the column at path, of values values
@@ -1393,7 +1398,7 @@ func (w *Writer) patchCopied(ents, stats []byte) []byte {
 					length: binary.LittleEndian.Uint32(e[16:]),
 					crc:    binary.LittleEndian.Uint32(e[20:]),
 				}
-				readStats(stats, old, &ref, true)
+				readStats(stats, old, &ref)
 				e[5], e[6], e[7] = encShared, e[6]&(flagSparse|flagSharedPresence), 0
 				if e[6]&flagSparse != 0 {
 					if e[6]&flagSharedPresence != 0 {
@@ -1405,7 +1410,7 @@ func (w *Writer) patchCopied(ents, stats []byte) []byte {
 
 				continue
 			}
-			if n := statSize(stats, old, vec.Kind(e[4]), e[5], e[6], true); n > 0 {
+			if n := statSize(stats, old, vec.Kind(e[4]), e[5], e[6]); n > 0 {
 				w.stats = append(w.stats, stats[old:int(old)+n]...)
 			}
 		}

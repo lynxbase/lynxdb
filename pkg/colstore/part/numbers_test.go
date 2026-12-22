@@ -306,33 +306,15 @@ func TestPrefixFilterPruningAndLegacyCompat(t *testing.T) {
 		}
 	}
 
-	// Legacy v30 and v31 parts lack filterPrefix4 and numeric pruning data, so
-	// prefix-only and numeric probes must safely return true.
-	for _, tc := range []struct {
-		name string
-		ver  uint32
-	}{
-		{"format30.part", prevPlainVersion},
-		{"format31.part", prevFormatVersion},
-	} {
-		leg := openFixture(t, tc.name, tc.ver)
+	// Golden LXPT v1 fixtures carry full prefix and numeric pruning metadata.
+	for _, name := range []string{"format1_plain.part", "format1_dict.part"} {
+		g := openFixture(t, name)
 		ph := []uint64{tokenfilter.PrefixHash([]byte("zzzz"))}
-		if may, err := leg.MayContainWithPrefixes(0, nil, ph); err != nil || !may {
-			t.Fatalf("%s: MayContainWithPrefixes = %v, %v; want true", tc.name, may, err)
+		if may, err := g.MayContainWithPrefixes(0, nil, ph); err != nil || may {
+			t.Fatalf("%s: MayContainWithPrefixes(absent) = %v, %v; want false", name, may, err)
 		}
-		if may, err := leg.MayContainNumber(0, 7925976); err != nil || !may {
-			t.Fatalf("%s: MayContainNumber = %v, %v; want true", tc.name, may, err)
-		}
-		var blk Block
-		if err := leg.OpenBlock(0, &blk); err != nil {
-			t.Fatal(err)
-		}
-		bmap, err := blk.ColumnsMayContainWithPrefixes(nil, nil, ph)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if bmap.Count() != len(blk.Columns()) {
-			t.Fatalf("%s: legacy ColumnsMayContainWithPrefixes pruned columns", tc.name)
+		if may, err := g.MayContainNumber(0, 7925976); err != nil || may {
+			t.Fatalf("%s: MayContainNumber(absent) = %v, %v; want false", name, may, err)
 		}
 	}
 }
@@ -351,35 +333,55 @@ func TestCorruptNumRangesAndFilterFlags(t *testing.T) {
 
 	rewriteFooterCRC := func(buf []byte) {
 		tr := buf[len(buf)-trailerSize:]
-		footOff := binary.LittleEndian.Uint64(tr[0:])
-		footLen := binary.LittleEndian.Uint32(tr[8:])
-		binary.LittleEndian.PutUint32(tr[12:], crc32.Checksum(buf[footOff:footOff+uint64(footLen)], castagnoli))
+		footOff := binary.LittleEndian.Uint64(tr[trailerFooterOffOffset:])
+		footLen := binary.LittleEndian.Uint64(tr[trailerFooterLenOffset:])
+		binary.LittleEndian.PutUint32(tr[trailerFooterCRCOffset:], crc32.Checksum(buf[footOff:footOff+footLen], castagnoli))
+		binary.LittleEndian.PutUint32(tr[trailerCRCOffset:], trailerChecksum(tr))
 	}
 
-	// Mutate filter flags byte f[6] inside the footer: every filter entry has
-	// strict flag expectations in v34+ (filterPrefix4 for string/shared, 0 for
+	// Mutate filter flags byte f[6] inside SEC_FILTERS: every filter entry has
+	// strict flag expectations in LXPT v1 (filterPrefix4 for string/shared, 0 for
 	// numeric). Flipping f[6] must fail Open with ErrCorrupt.
 	tr := raw[len(raw)-trailerSize:]
-	footOff := int(binary.LittleEndian.Uint64(tr[0:]))
-	footLen := int(binary.LittleEndian.Uint32(tr[8:]))
+	footOff := int(binary.LittleEndian.Uint64(tr[trailerFooterOffOffset:]))
+	footLen := int(binary.LittleEndian.Uint64(tr[trailerFooterLenOffset:]))
 	footer := raw[footOff : footOff+footLen]
-	filterPos := bytes.Index(footer, p.filters)
+	descs, err := parseSectionTable(footer, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var filtDesc, numDesc sectionDesc
+	for _, d := range descs {
+		switch d.id {
+		case secFilters:
+			filtDesc = d
+		case secNumRanges:
+			numDesc = d
+		}
+	}
+	if filtDesc.storedLen == 0 || filtDesc.flags&secZstd != 0 {
+		t.Fatalf("expected raw SEC_FILTERS, got %+v", filtDesc)
+	}
+	filtSec := footer[filtDesc.off : filtDesc.off+filtDesc.storedLen]
+	filterPos := bytes.Index(filtSec, p.filters)
 	if filterPos < 0 {
-		t.Fatal("could not locate filter table in footer")
+		t.Fatal("could not locate filter table in SEC_FILTERS")
 	}
 	for f := 0; f < len(p.filters)/filterEntrySize; f++ {
 		mut := append([]byte(nil), raw...)
-		mut[footOff+filterPos+f*filterEntrySize+6] ^= filterPrefix4
+		mut[footOff+int(filtDesc.off)+filterPos+f*filterEntrySize+6] ^= filterPrefix4
 		rewriteFooterCRC(mut)
 		if _, err := Open(mut); !errors.Is(err, ErrCorrupt) {
 			t.Fatalf("filter %d flag flip: Open err = %v, want ErrCorrupt", f, err)
 		}
 	}
 
-	// Corrupt the numRanges count byte at the end of the footer (before no recent).
-	numPos := footOff + footLen - p.numRangesFooter
+	// Corrupt the numRanges count byte in SEC_NUM_RANGES.
+	if numDesc.storedLen == 0 || numDesc.flags&secZstd != 0 {
+		t.Fatalf("expected raw SEC_NUM_RANGES, got %+v", numDesc)
+	}
 	mut := append([]byte(nil), raw...)
-	mut[numPos] = maxNumRanges + 1
+	mut[footOff+int(numDesc.off)] = maxNumRanges + 1
 	rewriteFooterCRC(mut)
 	if _, err := Open(mut); !errors.Is(err, ErrCorrupt) {
 		t.Fatalf("numRanges count overflow: Open err = %v, want ErrCorrupt", err)

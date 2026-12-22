@@ -568,30 +568,48 @@ func corruptPartsFail(t *testing.T, opts Options) {
 	}
 	for range trials {
 		bad := append([]byte(nil), good...)
-		at := r.Intn(len(bad))
+		// LXPT v1 opens from the 64-byte trailer without reading the 8-byte
+		// header at offset 0; every byte from headerSize onward is covered by
+		// CRC32C checksums.
+		at := headerSize + r.Intn(len(bad)-headerSize)
 		bad[at] ^= byte(1 + r.Intn(255))
 		if !decodeAll(bad) {
 			t.Fatalf("flipping byte %d of %d went unnoticed", at, len(bad))
 		}
 	}
 
-	// Garbage in what locates the filters, under a checksum that vouches
-	// for it, fails Open or the lookups it misleads.
+	// Garbage in what locates the filters, under valid footer and trailer
+	// checksums, fails Open or the lookups it misleads.
 	p, err := Open(good)
 	if err != nil || len(p.groups) != 2 {
 		t.Fatalf("%d filter groups: %v", len(p.groups), err)
 	}
-	index := bytes.Index(good, p.index)
-	footer := int(binary.LittleEndian.Uint64(good[len(good)-trailerSize:]))
-	// The counts of filters and of groups take a byte each.
-	table := index + len(p.index) + 2
+	footer := int(binary.LittleEndian.Uint64(good[len(good)-trailerSize+trailerFooterOffOffset:]))
+	descs, err := parseSectionTable(good[footer:len(good)-trailerSize], nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var idxDesc, filtDesc sectionDesc
+	for _, d := range descs {
+		switch d.id {
+		case secBlockIndex:
+			idxDesc = d
+		case secFilters:
+			filtDesc = d
+		}
+	}
+	if filtDesc.flags&secZstd != 0 {
+		t.Fatalf("expected raw SEC_FILTERS on small test part")
+	}
+	index := footer + int(idxDesc.off)
+	filtStart := footer + int(filtDesc.off)
 	var places []int
 	for i := 0; i < p.NumBlocks(); i++ {
 		for at := 32; at < 40; at++ {
 			places = append(places, index+i*indexEntrySize+at)
 		}
 	}
-	for at := table - 2; at < table+len(p.filters)+len(p.groups)*groupEntrySize; at++ {
+	for at := filtStart; at < filtStart+int(filtDesc.storedLen); at++ {
 		places = append(places, at)
 	}
 	for trial := range trials {
@@ -599,7 +617,7 @@ func corruptPartsFail(t *testing.T, opts Options) {
 		var changed []int
 		for n := 1 + r.Intn(3); n > 0; n-- {
 			at := places[r.Intn(len(places))]
-			changed = append(changed, at-index)
+			changed = append(changed, at-footer)
 			switch r.Intn(3) {
 			case 0:
 				bad[at] = byte(r.Intn(256))
@@ -609,10 +627,12 @@ func corruptPartsFail(t *testing.T, opts Options) {
 				bad[at] = [...]byte{0, 1, 0x7f, 0x80, 0xff}[r.Intn(5)]
 			}
 		}
+		tr := bad[len(bad)-trailerSize:]
 		sum := crc32.Checksum(bad[footer:len(bad)-trailerSize], castagnoli)
-		binary.LittleEndian.PutUint32(bad[len(bad)-trailerSize+16:], sum)
+		binary.LittleEndian.PutUint32(tr[trailerFooterCRCOffset:], sum)
+		binary.LittleEndian.PutUint32(tr[trailerCRCOffset:], trailerChecksum(tr))
 		if !bytes.Equal(bad, good) && !decodeAll(bad) {
-			t.Fatalf("trial %d: garbage at bytes %v of the index, which the filters follow at %d, went unnoticed", trial, changed, len(p.index)+2)
+			t.Fatalf("trial %d: garbage at footer offsets %v went unnoticed", trial, changed)
 		}
 	}
 }

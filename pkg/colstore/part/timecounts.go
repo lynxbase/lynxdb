@@ -156,19 +156,72 @@ func (w *Writer) addTimeCounts(times []int64, minT, maxT int64) {
 
 // copyTimeCounts appends to the part's section the records of block i of
 // src, whose rows the block being copied holds.
-func (w *Writer) copyTimeCounts(src *Part, i int) {
+func (w *Writer) copyTimeCounts(src *Part, i int) error {
+	if err := src.ensureTimeCounts(); err != nil {
+		return err
+	}
+	if 2*i+1 >= len(src.timeCountAt) {
+		w.timeCounts = binary.AppendUvarint(w.timeCounts, 0)
+
+		return nil
+	}
 	records := src.timeCounts[src.timeCountAt[2*i]:src.timeCountAt[2*i+1]]
 	w.timeCounts = binary.AppendUvarint(w.timeCounts, uint64(len(records)))
 	w.timeCounts = append(w.timeCounts, records...)
+
+	return nil
 }
 
-// readTimeCounts reads the section of the records of the part's blocks and
-// checks that every record counts the rows of its block, from the bucket of
-// its first time to that of its last.
-func (p *Part) readTimeCounts(r *reader) bool {
-	section := r.bytes(r.uvarint())
+// ensureTimeCounts lazily decompresses (if Zstd-compressed) and indexes
+// SEC_TIME_COUNTS at most once across concurrent readers.
+func (p *Part) ensureTimeCounts() error {
+	if p.timeCountsRaw == nil {
+		return nil
+	}
+	p.timeCountsOnce.Do(func() {
+		section := p.timeCountsRaw
+		if p.timeCountsZstd {
+			if uint64(p.timeCountsRawLen) > maxFooterSectionBytes {
+				p.timeCountsErr = ErrCorrupt
+
+				return
+			}
+			if p.memBudget != nil {
+				if err := p.memBudget.Reserve(int64(p.timeCountsRawLen), "part.time_counts"); err != nil {
+					p.timeCountsErr = err
+
+					return
+				}
+			}
+			codecs()
+			out, derr := decoder.DecodeAll(p.timeCountsRaw, make([]byte, 0, p.timeCountsRawLen))
+			if derr != nil || uint64(len(out)) != uint64(p.timeCountsRawLen) {
+				if p.memBudget != nil {
+					p.memBudget.Release(int64(p.timeCountsRawLen))
+				}
+				p.timeCountsErr = ErrCorrupt
+
+				return
+			}
+			section = out
+		}
+		if !p.parseTimeCounts(section) {
+			if p.timeCountsZstd && p.memBudget != nil {
+				p.memBudget.Release(int64(p.timeCountsRawLen))
+			}
+			p.timeCountsErr = ErrCorrupt
+		}
+	})
+
+	return p.timeCountsErr
+}
+
+// parseTimeCounts parses the decoded SEC_TIME_COUNTS payload and checks that
+// every record counts the rows of its block, from the bucket of its first time
+// to that of its last.
+func (p *Part) parseTimeCounts(section []byte) bool {
 	blocks := p.NumBlocks()
-	p.timeCounts, p.timeCountAt = section, make([]uint32, 0, 2*blocks)
+	offsets := make([]uint32, 0, 2*blocks)
 	at := 0
 	var counts []TimeCount
 	for i := 0; i < blocks; i++ {
@@ -177,7 +230,7 @@ func (p *Part) readTimeCounts(r *reader) bool {
 			return false
 		}
 		at += used
-		p.timeCountAt = append(p.timeCountAt, uint32(at), uint32(at)+uint32(n))
+		offsets = append(offsets, uint32(at), uint32(at)+uint32(n))
 		at += int(n)
 		rows, minT, maxT := p.BlockStats(i)
 		records := section[at-int(n) : at]
@@ -201,8 +254,12 @@ func (p *Part) readTimeCounts(r *reader) bool {
 			}
 		}
 	}
+	if at != len(section) {
+		return false
+	}
+	p.timeCounts, p.timeCountAt = section, offsets
 
-	return !r.bad && at == len(section)
+	return true
 }
 
 // TimeCounts appends to dst the rows of block i by bucket of time, in the
@@ -210,7 +267,7 @@ func (p *Part) readTimeCounts(r *reader) bool {
 // nanoseconds, and returns them with the width of the buckets; a block
 // without such buckets returns a width of zero.
 func (p *Part) TimeCounts(i int, granule int64, dst []TimeCount) ([]TimeCount, int64) {
-	if i < 0 || 2*i+1 >= len(p.timeCountAt) || granule <= 0 {
+	if p.ensureTimeCounts() != nil || i < 0 || 2*i+1 >= len(p.timeCountAt) || granule <= 0 {
 		return dst, 0
 	}
 	records := p.timeCounts[p.timeCountAt[2*i]:p.timeCountAt[2*i+1]]
@@ -251,7 +308,7 @@ func (p *Part) NarrowTimeCounts(i int, dst []TimeCount) ([]TimeCount, int64) {
 // narrowTimeRecord returns the record of block i in its narrowest buckets,
 // the last of the block's records, or nil when it has none.
 func (p *Part) narrowTimeRecord(i int) []byte {
-	if i < 0 || 2*i+1 >= len(p.timeCountAt) {
+	if p.ensureTimeCounts() != nil || i < 0 || 2*i+1 >= len(p.timeCountAt) {
 		return nil
 	}
 	records := p.timeCounts[p.timeCountAt[2*i]:p.timeCountAt[2*i+1]]

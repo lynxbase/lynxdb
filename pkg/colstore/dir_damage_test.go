@@ -2,14 +2,18 @@ package colstore
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"os"
 	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
 	"testing"
+
+	"github.com/lynxbase/lynxdb/pkg/colstore/part"
 )
 
 // copyDir copies the files of src into a directory of its own, which is what
@@ -524,27 +528,35 @@ func TestOpenDirKeepsEveryFileWhenANamedPartIsMissingOrDamaged(t *testing.T) {
 	}
 	trailer := append([]byte(nil), whole...)
 	trailer[len(trailer)-10] ^= 0x40
+	futureVer := append([]byte(nil), whole...)
+	tr := futureVer[len(futureVer)-64:]
+	binary.LittleEndian.PutUint32(tr[56:], 2)
+	castagnoli := crc32.MakeTable(crc32.Castagnoli)
+	crc := crc32.Update(crc32.Checksum(tr[:44], castagnoli), castagnoli, tr[48:64])
+	binary.LittleEndian.PutUint32(tr[44:], crc)
 	damage := []struct {
-		name  string
-		apply func() error
+		name    string
+		apply   func() error
+		wantErr error
 	}{
-		{"missing", func() error { return os.Remove(file) }},
-		{"empty", func() error { return os.WriteFile(file, nil, 0o644) }},
-		{"cut in half", func() error { return os.WriteFile(file, whole[:len(whole)/2], 0o644) }},
-		{"one byte short", func() error { return os.WriteFile(file, whole[:len(whole)-1], 0o644) }},
-		{"damaged trailer", func() error { return os.WriteFile(file, trailer, 0o644) }},
-		{"a directory", func() error { _ = os.Remove(file); return os.Mkdir(file, 0o755) }},
+		{"missing", func() error { return os.Remove(file) }, nil},
+		{"empty", func() error { return os.WriteFile(file, nil, 0o644) }, nil},
+		{"cut in half", func() error { return os.WriteFile(file, whole[:len(whole)/2], 0o644) }, part.ErrCorrupt},
+		{"one byte short", func() error { return os.WriteFile(file, whole[:len(whole)-1], 0o644) }, part.ErrCorrupt},
+		{"damaged trailer", func() error { return os.WriteFile(file, trailer, 0o644) }, part.ErrCorrupt},
+		{"unsupported version", func() error { return os.WriteFile(file, futureVer, 0o644) }, part.ErrUnsupportedVersion},
+		{"a directory", func() error { _ = os.Remove(file); return os.Mkdir(file, 0o755) }, nil},
 	}
 	for _, c := range damage {
 		if err := c.apply(); err != nil {
 			t.Fatal(err)
 		}
 		before := dirContents(t, path)
-		if d, err := OpenDir(path); !errors.Is(err, ErrManifest) {
+		if d, err := OpenDir(path); !errors.Is(err, ErrManifest) || (c.wantErr != nil && !errors.Is(err, c.wantErr)) {
 			if err == nil {
 				d.Close()
 			}
-			t.Fatalf("%s: %v", c.name, err)
+			t.Fatalf("%s: %v (want ErrManifest and %v)", c.name, err, c.wantErr)
 		}
 		if after := dirContents(t, path); !sameContents(before, after) {
 			t.Fatalf("%s: a refused open changed the directory: %v, was %v", c.name, fileNames(after), fileNames(before))

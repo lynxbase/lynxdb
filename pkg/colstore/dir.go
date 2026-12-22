@@ -185,7 +185,7 @@ func OpenDir(path string) (*Dir, error) {
 				opened.release()
 			}
 
-			return nil, fmt.Errorf("%w: %s: %v", ErrManifest, name, err)
+			return nil, fmt.Errorf("%w: %s: %w", ErrManifest, name, err)
 		}
 		handles = append(handles, h)
 		d.live[h] = ref

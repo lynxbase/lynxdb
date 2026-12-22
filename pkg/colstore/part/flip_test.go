@@ -208,7 +208,6 @@ func TestFlippedBytesOfIndexedPartsFailOrReadTheSame(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, ref := range b.Columns() {
-			chunk := b.data[ref.off : ref.off+ref.length]
 			if ref.index > 0 {
 				indexed++
 				var x WordIndex
@@ -231,7 +230,7 @@ func TestFlippedBytesOfIndexedPartsFailOrReadTheSame(t *testing.T) {
 				at := b.start + int(ref.off+ref.length)
 				hot = append(hot, [2]int{at, at + int(ref.index)})
 			}
-			if ref.flags&flagSharedPresence != 0 || (ref.flags&flagSparse != 0 && len(chunk) > 0 && chunk[0] == presenceShared) {
+			if ref.flags&flagSharedPresence != 0 {
 				shared++
 			}
 		}

@@ -6,24 +6,22 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/colstore/tokenfilter"
 )
 
-// File layout:
+// File layout (LXPT v1):
 //
-//	header   magic, version
+//	header   magic "LXPT" (4B), version 1 (4B)
 //	blocks   each: the presence sections that its sparse columns share,
 //	         column chunks; behind the last block of a filter group, the
 //	         group's token filters in stripes
 //	dicts    the dictionaries of the string columns that blocks store as
-//	         codes of them
+//	         codes of them (optional, IncompatPartDict)
 //	dirs     the column directory of every block
 //	recent   optional block holding fields of recent rows from a keyed part
-//	footer   path names, sort key, block index, filters, filter groups,
-//	         first keys, totals, the rows of the values of counted paths,
-//	         the rows of every block by bucket of time, the dictionaries,
-//	         and the source positions of rows in an optional recent block
-//	trailer  footer offset, footer length, footer checksum, version, magic
-//
-// A part whose writer may give it no dictionary is of plainVersion: it has
-// none, its footer omits them and no block of it stores codes of one.
+//	footer   tagged TLV section table and section payloads (paths, sort key,
+//	         block index, filters, totals, counted values, Zstd time counts,
+//	         dictionaries, numeric fallback ranges, recent block, column kinds)
+//	trailer  fixed 64-byte trailer (footerOff, footerLen, hotTailOff,
+//	         compatFlags, incompatFlags, footerCRC, trailerCRC, trailerLen,
+//	         tokenUnicodeVer, dirsCRC, version, magic)
 //
 // A token's probe reads one cell of a filter, and which n-th of the filter
 // holds it depends on the token alone when n divides the filter's cells. A
@@ -38,17 +36,10 @@ import (
 // written in.
 const (
 	fileMagic     = 0x5450584c // "LXPT"
-	formatVersion = 37
-	plainVersion  = 36
-	// prevPlainVersion and prevFormatVersion are the oldest format versions
-	// Open still reads (30 to 37). Versions 30 and 31 lack independent
-	// presence checksums; versions 32 and 33 lack prefix filter hashes and
-	// numeric pruning data; versions 34 and 35 lack per-block n-gram filters.
-	prevFormatVersion = 31
-	prevPlainVersion  = 30
+	formatVersion = 1
 
 	headerSize  = 8
-	trailerSize = 28
+	trailerSize = 64
 	// rows, min time, max time, block offset, block length, filter group,
 	// the first of the block's filters among the part's, the directory's
 	// offset among the directories, its length and its checksum; column
@@ -170,12 +161,6 @@ const (
 	presenceBitmap = 0 // one bit per row
 	presenceList   = 1 // 16-bit row numbers of the present rows
 	presenceHoles  = 2 // 16-bit row numbers of the absent rows
-	// presenceShared is the version 30 and 31 in-chunk reference to a
-	// shared presence section ahead of the block's chunks: the payload is
-	// the offset of that section in the block and its checksum, which no
-	// chunk's checksum covers. Versions 32 and 33 record the shared section
-	// in directory statistics with flagSharedPresence instead.
-	presenceShared = 3
 )
 
 // Layouts of the codes of a dictionary column.

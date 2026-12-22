@@ -289,9 +289,8 @@ func TestWordIndexPrefixSettlement(t *testing.T) {
 		}
 	})
 
-	t.Run("legacy_format_parts_fall_back_safely", func(t *testing.T) {
-		// Parts opened from format30/format31 have WordIndex flags==0 (no summary).
-		// Confirm single-column prefix queries still return exact results.
+	t.Run("no_word_index_parts_fall_back_safely", func(t *testing.T) {
+		// Parts without word indexes must still return exact single-column prefix results.
 		snap := diffStoreWith(t, wordyDocs(3000, 9, map[int][2]string{
 			5: {"text", "chargeback"}, 1600: {"text", "charging"},
 		}), nil, "asasasc", part.Options{NoWordIndex: true}, 1500)
