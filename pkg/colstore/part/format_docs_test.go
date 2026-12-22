@@ -8,8 +8,8 @@ import (
 	"testing"
 )
 
-// A reader refuses a part of any other version, so the storage page has to
-// name the ones this build writes.
+// A reader refuses parts of any version other than LXPT v1, so the storage
+// documentation must name version 1, the 64-byte trailer, and the TLV footer.
 func TestStoragePageNamesTheFormatVersions(t *testing.T) {
 	t.Parallel()
 	const page = "docs/site/docs/architecture/storage.md"
@@ -17,12 +17,14 @@ func TestStoragePageNamesTheFormatVersions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := fmt.Sprintf("`LXPT` magic and version %d. A part that may hold part dictionaries is version %d.", plainVersion, formatVersion)
-	if !strings.Contains(string(text), want) {
-		t.Fatalf("%s does not say %q", page, want)
-	}
-	compat := fmt.Sprintf("The reader opens versions %d to %d", prevPlainVersion, formatVersion)
-	if !strings.Contains(string(text), compat) {
-		t.Fatalf("%s does not say %q", page, compat)
+	doc := string(text)
+	for _, want := range []string{
+		fmt.Sprintf("`LXPT` magic and version %d", formatVersion),
+		fmt.Sprintf("%d-byte trailer", trailerSize),
+		"TLV footer",
+	} {
+		if !strings.Contains(doc, want) {
+			t.Fatalf("%s does not say %q", page, want)
+		}
 	}
 }

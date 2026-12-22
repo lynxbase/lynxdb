@@ -89,6 +89,7 @@ type Writer struct {
 	// noWords marks by path id the paths without words, and wordless the
 	// column being encoded when it is one of them.
 	noWords  []bool
+	colKinds []uint8
 	wordless bool
 
 	index []byte
@@ -424,7 +425,7 @@ func (w *Writer) Reset(out io.Writer, opts Options) {
 	clear(w.tried)
 	clear(w.trials)
 	w.ix.scales = w.ix.scales[:0]
-	w.paths, w.noWords = w.paths[:0], w.noWords[:0]
+	w.paths, w.noWords, w.colKinds = w.paths[:0], w.noWords[:0], w.colKinds[:0]
 	clear(w.ids)
 	w.index, w.dirs, w.keys, w.lastKey, w.keyStats = w.index[:0], w.dirs[:0], w.keys[:0], w.lastKey[:0], w.keyStats[:0]
 	w.timeCounts = w.timeCounts[:0]
@@ -444,18 +445,8 @@ func (w *Writer) Reset(out io.Writer, opts Options) {
 	}
 	var head [headerSize]byte
 	binary.LittleEndian.PutUint32(head[0:], fileMagic)
-	binary.LittleEndian.PutUint32(head[4:], w.version())
+	binary.LittleEndian.PutUint32(head[4:], formatVersion)
 	w.write(head[:])
-}
-
-// version returns the format version of the part: the one with dictionaries
-// when the writer may give it any.
-func (w *Writer) version() uint32 {
-	if w.opts.Dictionary {
-		return formatVersion
-	}
-
-	return plainVersion
 }
 
 func (w *Writer) write(p []byte) {
@@ -473,6 +464,7 @@ func (w *Writer) pathID(path string) uint32 {
 		id = uint32(len(w.paths))
 		w.paths = append(w.paths, path)
 		w.noWords = append(w.noWords, slices.Contains(w.opts.NoWords, path))
+		w.colKinds = append(w.colKinds, 0)
 		w.ids[path] = id
 	}
 
@@ -527,6 +519,9 @@ func (w *Writer) WriteBatch(b *shred.Batch) error {
 
 		return a.kind < b.kind
 	})
+	for i := range w.ents {
+		w.colKinds[w.ents[i].pathID] |= 1 << w.ents[i].kind
+	}
 
 	// The directory is built at the end of the block buffer and moved to
 	// the part's directory section, which is written after the last block.
@@ -828,7 +823,7 @@ func (w *Writer) writePages(pages []byte) {
 // another level. A block that stores columns as codes of the dictionaries of
 // src is copied with the codes of w's, when w shares those columns too.
 func (w *Writer) copies(src *Part, i int) bool {
-	return src.hasNumPruning && (w.opts.NoTokenFilter || src.hasNgrams == !w.opts.NoNgramFilter) &&
+	return (w.opts.NoTokenFilter || src.hasNgrams == !w.opts.NoNgramFilter) &&
 		w.opts.Level != LevelCompact && w.opts.Codec == CodecZstd &&
 		(w.opts.NoTokenFilter || len(src.groups) > 0) && (w.opts.Stored == nil || w.opts.Stored(src)) &&
 		((w.planned == 0 && src.dicts == nil) || w.sharesAlike(src, i))
@@ -903,6 +898,7 @@ func (w *Writer) copyBlock(src *Part, i int, pathMap []uint32, raw int, follows 
 		if src.noWords[id] {
 			w.noWords[pathMap[id]] = true
 		}
+		w.colKinds[pathMap[id]] |= 1 << vec.Kind(ents[at+4])
 		binary.LittleEndian.PutUint32(ents[at:], pathMap[id])
 		key := uint64(pathMap[id])<<8 | uint64(ents[at+4])
 		sorted = sorted && key >= prev
@@ -978,7 +974,9 @@ func (w *Writer) copyBlock(src *Part, i int, pathMap []uint32, raw int, follows 
 		}
 	}
 	w.lastKey = append(w.lastKey[:0], src.upperKey(i)...)
-	w.copyTimeCounts(src, i)
+	if err := w.copyTimeCounts(src, i); err != nil {
+		return err
+	}
 
 	if w.rows == 0 || minT < w.minT {
 		w.minT = minT
@@ -2007,65 +2005,134 @@ func (w *Writer) appendKeyStats(b *shred.Batch, first []byte) {
 	}
 }
 
-// Close writes the footer; the part is complete once it returns nil.
+// Close writes the TLV footer and fixed 64-byte trailer; the part is complete
+// once it returns nil.
 func (w *Writer) Close() error {
 	if w.writerBuffers == nil {
 		return w.err
 	}
 	defer w.dropPlans()
-	footer := binary.AppendUvarint(nil, uint64(len(w.paths)))
-	for _, p := range w.paths {
-		footer = binary.AppendUvarint(footer, uint64(len(p)))
-		footer = append(footer, p...)
-	}
-	footer = w.appendNoWords(footer)
-	// 0 marks an unordered part; otherwise the count of key paths plus one.
-	if !w.opts.Ordered {
-		footer = binary.AppendUvarint(footer, 0)
-	} else {
-		footer = binary.AppendUvarint(footer, uint64(len(w.opts.SortKey))+1)
-		for _, path := range w.opts.SortKey {
-			footer = binary.AppendUvarint(footer, uint64(w.ids[path]))
-		}
-	}
-	w.closeGroup(true)
-	footer = binary.AppendUvarint(footer, uint64(len(w.index)/indexEntrySize))
-	footer = append(footer, w.index...)
-	footer = binary.AppendUvarint(footer, uint64(len(w.filters)/filterEntrySize))
-	footer = binary.AppendUvarint(footer, uint64(len(w.groups)/groupEntrySize))
-	footer = append(footer, w.filters...)
-	footer = append(footer, w.groups...)
-	var dicts []byte
-	if w.opts.Dictionary {
-		dicts = w.writeDictionaries()
-	}
-	footer = binary.AppendUvarint(footer, w.off)
-	footer = binary.AppendUvarint(footer, uint64(len(w.dirs)))
-	w.write(w.dirs)
-	footer = append(footer, w.keys...)
-	if w.opts.Ordered {
-		footer = binary.AppendUvarint(footer, uint64(len(w.lastKey)))
-		footer = append(footer, w.lastKey...)
-		footer = append(footer, w.keyStats...)
-	}
-	footer = binary.AppendUvarint(footer, w.rows)
-	footer = binary.AppendUvarint(footer, w.raw)
-	footer = binary.AppendUvarint(footer, zigzag(w.minT))
-	footer = binary.AppendUvarint(footer, zigzag(w.maxT))
-	footer = w.appendSums(footer)
-	footer = binary.AppendUvarint(footer, uint64(len(w.timeCounts)))
-	footer = append(footer, w.timeCounts...)
-	footer = append(footer, dicts...)
-	footer = append(footer, w.numRanges...)
 
+	w.closeGroup(true)
+
+	var dicts []byte
+	var hasDicts bool
+	if w.opts.Dictionary {
+		dicts, hasDicts = w.writeDictionaries()
+	}
+
+	dirsOff := w.off
+	dirsLen := uint64(len(w.dirs))
+	var dirsCRC uint32
+	if len(w.dirs) > 0 {
+		dirsCRC = crc32.Checksum(w.dirs, castagnoli)
+		w.write(w.dirs)
+	}
+
+	var fb tlvFooterBuilder
+
+	// SEC_PATHS (required)
+	pathsBuf := binary.AppendUvarint(nil, uint64(len(w.paths)))
+	for _, p := range w.paths {
+		pathsBuf = binary.AppendUvarint(pathsBuf, uint64(len(p)))
+		pathsBuf = append(pathsBuf, p...)
+	}
+	pathsBuf = w.appendNoWords(pathsBuf)
+	fb.addCompressible(secPaths, secRequired, pathsBuf, footerPathsZstdMin, w.opts.Level)
+
+	// SEC_SORT_KEY (optional, present iff ordered)
+	if w.opts.Ordered {
+		sortBuf := binary.AppendUvarint(nil, uint64(len(w.opts.SortKey)))
+		for _, path := range w.opts.SortKey {
+			sortBuf = binary.AppendUvarint(sortBuf, uint64(w.ids[path]))
+		}
+		sortBuf = append(sortBuf, w.keys...)
+		sortBuf = binary.AppendUvarint(sortBuf, uint64(len(w.lastKey)))
+		sortBuf = append(sortBuf, w.lastKey...)
+		sortBuf = append(sortBuf, w.keyStats...)
+		fb.addCompressible(secSortKey, 0, sortBuf, footerSortKeyZstdMin, w.opts.Level)
+	}
+
+	// SEC_BLOCK_INDEX (required, always raw for O(1) direct mmap access)
+	fb.addRaw(secBlockIndex, secRequired, w.index)
+
+	// SEC_FILTERS (optional, present iff part has token filters)
+	if len(w.groups) > 0 {
+		filtBuf := make([]byte, 0, 2*binary.MaxVarintLen64+len(w.filters)+len(w.groups))
+		filtBuf = binary.AppendUvarint(filtBuf, uint64(len(w.filters)/filterEntrySize))
+		filtBuf = binary.AppendUvarint(filtBuf, uint64(len(w.groups)/groupEntrySize))
+		filtBuf = append(filtBuf, w.filters...)
+		filtBuf = append(filtBuf, w.groups...)
+		fb.addCompressible(secFilters, 0, filtBuf, footerFiltersZstdMin, w.opts.Level)
+	}
+
+	// SEC_TOTALS (required, always raw)
+	var totalsBuf [6 * binary.MaxVarintLen64]byte
+	totals := totalsBuf[:0]
+	totals = binary.AppendUvarint(totals, w.rows)
+	totals = binary.AppendUvarint(totals, w.raw)
+	totals = binary.AppendUvarint(totals, zigzag(w.minT))
+	totals = binary.AppendUvarint(totals, zigzag(w.maxT))
+	totals = binary.AppendUvarint(totals, dirsOff)
+	totals = binary.AppendUvarint(totals, dirsLen)
+	fb.addRaw(secTotals, secRequired, totals)
+
+	// SEC_COUNTS (optional, present iff at least one path is counted)
+	if sums := w.appendSums(nil); len(sums) > 1 {
+		fb.addCompressible(secCounts, 0, sums, footerCountsZstdMin, w.opts.Level)
+	}
+
+	// SEC_TIME_COUNTS (optional, Zstd-compressed and lazily decoded on read)
+	if len(w.timeCounts) > 0 {
+		fb.addCompressible(secTimeCounts, 0, w.timeCounts, footerTimeCountsZstdMin, w.opts.Level)
+	}
+
+	// SEC_DICTIONARIES (required iff IncompatPartDict; optional if only tried is present)
+	if len(dicts) > 0 {
+		flags := uint16(0)
+		if hasDicts {
+			flags = secRequired
+		}
+		fb.addRaw(secDictionaries, flags, dicts)
+	}
+
+	// SEC_NUM_RANGES (optional, present when token filters are enabled and blocks exist)
+	if len(w.groups) > 0 && len(w.numRanges) > 0 {
+		fb.addCompressible(secNumRanges, 0, w.numRanges, footerNumRangesZstdMin, w.opts.Level)
+	}
+
+	// SEC_COLUMN_KINDS (optional, raw 1 byte per path for cold CachedKinds)
+	fb.addRaw(secColumnKinds, 0, w.colKinds)
+
+	footer := fb.finish(nil)
 	footerOff := w.off
+	footerLen := uint64(len(footer))
 	w.write(footer)
+
+	var compatFlags, incompatFlags uint64
+	compatFlags |= CompatColumnKinds
+	if len(w.groups) > 0 && !w.opts.NoNgramFilter {
+		compatFlags |= CompatNgramFilters
+	}
+	if hasDicts {
+		incompatFlags |= IncompatPartDict
+	}
+	if fb.anyZstd {
+		incompatFlags |= IncompatZstdFooter
+	}
+
+	eof := footerOff + footerLen + trailerSize
 	var trailer [trailerSize]byte
-	binary.LittleEndian.PutUint64(trailer[0:], footerOff)
-	binary.LittleEndian.PutUint64(trailer[8:], uint64(len(footer)))
-	binary.LittleEndian.PutUint32(trailer[16:], crc32.Checksum(footer, castagnoli))
-	binary.LittleEndian.PutUint32(trailer[20:], w.version())
-	binary.LittleEndian.PutUint32(trailer[24:], fileMagic)
+	encodeTrailerV1(trailer[:], trailerV1{
+		footerOff:       footerOff,
+		footerLen:       footerLen,
+		hotTailOff:      computeHotTailOff(dirsOff, footerOff, eof),
+		compatFlags:     compatFlags,
+		incompatFlags:   incompatFlags,
+		footerCRC:       crc32.Checksum(footer, castagnoli),
+		tokenUnicodeVer: currentTokenUnicodeVer,
+		dirsCRC:         dirsCRC,
+	})
 	w.write(trailer[:])
 	writerPool.Put(w.writerBuffers)
 	w.writerBuffers, w.verifiedGroup, w.w = nil, nil, nil

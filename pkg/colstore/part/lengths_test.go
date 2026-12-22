@@ -289,10 +289,10 @@ func TestDecodeLengthsAllEncodings(t *testing.T) {
 		}
 	})
 
-	// Legacy format30 and format31 fixtures.
-	for name, ver := range map[string]uint32{"format30.part": prevPlainVersion, "format31.part": prevFormatVersion} {
-		t.Run("legacy/"+name, func(t *testing.T) {
-			lp := openFixture(t, name, ver)
+	// Golden LXPT v1 fixtures.
+	for _, name := range []string{"format1_plain.part", "format1_dict.part"} {
+		t.Run("golden/"+name, func(t *testing.T) {
+			lp := openFixture(t, name)
 			var lb Block
 			if err := lp.OpenBlock(0, &lb); err != nil {
 				t.Fatal(err)

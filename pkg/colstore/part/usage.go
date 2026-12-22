@@ -94,7 +94,7 @@ var (
 	}
 	sharedNames   = [...]string{sharedPacked: "shared.codes.packed", sharedRuns: "shared.codes.runs"}
 	blobNames     = [...]string{blobStored: "stored", blobZstd: "zstd", blobLZ4: "lz4", blobPacked: "packed"}
-	presenceNames = [...]string{presenceBitmap: "bitmap", presenceList: "list", presenceHoles: "holes", presenceShared: "reference"}
+	presenceNames = [...]string{presenceBitmap: "bitmap", presenceList: "list", presenceHoles: "holes"}
 	codesNames    = [...]string{codesPacked: "dict.codes.packed", codesRuns: "dict.codes.runs"}
 	intNames      = [...]string{
 		intFrames: "frames", intDeltaFrames: "delta_frames", intBytes8: "bytes8",
@@ -122,6 +122,10 @@ func (p *Part) AddUsage(u *Usage, sections func(path string) bool) error {
 	u.Regions["trailer"] += trailerSize
 	footer := p.addFooter(u)
 	placed := int64(headerSize+trailerSize+footer) + int64(len(p.dirs))
+	if p.recent != nil {
+		u.Regions["recent"] += int64(p.recent.size)
+		placed += int64(p.recent.size)
+	}
 
 	cols := make([]*ColumnUsage, len(p.paths)*kindSlots)
 	walk := make([]bool, len(p.paths))
@@ -166,7 +170,7 @@ func (p *Part) AddUsage(u *Usage, sections func(path string) bool) error {
 			}
 			lead = min(lead, off)
 			ref := ColumnRef{Kind: kind, enc: enc, flags: flags, off: off, length: length, crc: binary.LittleEndian.Uint32(ent[20:])}
-			stat := readStats(stats, binary.LittleEndian.Uint32(ent[24:]), &ref, p.presenceStats)
+			stat := readStats(stats, binary.LittleEndian.Uint32(ent[24:]), &ref)
 			if ref.bad || (ref.flags&flagSharedPresence != 0 && uint64(ref.presenceOff)+uint64(ref.presence) > uint64(len(data))) {
 				return ErrCorrupt
 			}
@@ -253,70 +257,31 @@ func (a *Amount) add(blocks, values int, bytes, raw int64) *Amount {
 
 // statSize returns the bytes of the statistics and constant value of a
 // directory entry at offset at of stats.
-func statSize(stats []byte, at uint32, kind vec.Kind, enc, flags uint8, presenceStats bool) int {
-	return readStats(stats, at, &ColumnRef{Kind: kind, enc: enc, flags: flags, length: math.MaxUint32}, presenceStats)
+func statSize(stats []byte, at uint32, kind vec.Kind, enc, flags uint8) int {
+	return readStats(stats, at, &ColumnRef{Kind: kind, enc: enc, flags: flags, length: math.MaxUint32})
 }
 
-// addFooter adds the sections of the footer to the regions of u and returns
+// addFooter adds the TLV sections of the footer to the regions of u and returns
 // the footer's size.
 func (p *Part) addFooter(u *Usage) int {
-	trailer := p.data[len(p.data)-trailerSize:]
-	off := binary.LittleEndian.Uint64(trailer)
-	r := reader{buf: p.data[off : len(p.data)-trailerSize]}
-	size, mark := len(r.buf), len(r.buf)
-	take := func(name string) {
-		u.Regions[name] += int64(mark - len(r.buf))
-		mark = len(r.buf)
+	footer := p.data[p.footerOff : p.footerOff+p.footerLen]
+	size := len(footer)
+	var descBuf [16]sectionDesc
+	descs, err := parseSectionTable(footer, descBuf[:0])
+	if err != nil {
+		u.Regions["footer.unparsed"] += int64(size)
+
+		return size
 	}
-	for n := r.uvarint(); n > 0 && !r.bad; n-- {
-		r.bytes(r.uvarint())
+	tableBytes := int64(footerTableHeaderSize + len(descs)*sectionDescSize)
+	u.Regions["footer.table"] += tableBytes
+	accounted := tableBytes
+	for _, d := range descs {
+		u.Regions[footerRegionName(d.id)] += int64(d.storedLen)
+		accounted += int64(d.storedLen)
 	}
-	for n := r.uvarint(); n > 0 && !r.bad; n-- {
-		r.uvarint()
-	}
-	take("footer.paths")
-	for n := r.uvarint(); n > 1 && !r.bad; n-- {
-		r.uvarint()
-	}
-	take("footer.sort_key")
-	r.bytes(r.uvarint() * indexEntrySize)
-	take("footer.block_index")
-	filters, groups := r.uvarint(), r.uvarint()
-	r.bytes(filters * filterEntrySize)
-	take("footer.filter_entries")
-	r.bytes(groups * groupEntrySize)
-	take("footer.filter_groups")
-	r.uvarint()
-	r.uvarint()
-	take("footer.totals")
-	if p.ordered {
-		for i := 0; i <= p.NumBlocks() && !r.bad; i++ {
-			r.bytes(r.uvarint())
-		}
-		take("footer.block_keys")
-	}
-	if p.ordered && len(p.sortKey) > 0 {
-		for i := 0; i < p.NumBlocks()*(len(p.sortKey)+1) && !r.bad; i++ {
-			r.uvarint()
-		}
-		take("footer.key_stats")
-	}
-	for i := 0; i < 4; i++ {
-		r.uvarint()
-	}
-	take("footer.totals")
-	if r.bad {
-		u.Regions["footer.unparsed"] += int64(mark)
-	} else {
-		// The rows of the blocks by time, the dictionaries, and per-block
-		// numeric fallback ranges close the footer.
-		times := len(p.timeCounts) + len(binary.AppendUvarint(nil, uint64(len(p.timeCounts))))
-		u.Regions["footer.counted_values"] += int64(mark - times - p.dictFooter - p.numRangesFooter)
-		u.Regions["footer.time_counts"] += int64(times)
-		u.Regions["footer.dictionaries"] += int64(p.dictFooter)
-		if p.numRangesFooter > 0 {
-			u.Regions["footer.number_ranges"] += int64(p.numRangesFooter)
-		}
+	if rest := int64(size) - accounted; rest != 0 {
+		u.Regions["footer.unparsed"] += rest
 	}
 
 	return size

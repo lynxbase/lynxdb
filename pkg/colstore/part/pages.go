@@ -745,11 +745,9 @@ func (b *Block) AheadSearch(refs []*ColumnRef, indexStrings, indexVariants bool)
 			if ref.flags&flagSparse == 0 {
 				continue
 			}
-			if ref.presence > 0 {
-				b.spans = b.presenceSpans(b.spans, ref)
+			b.spans = b.presenceSpans(b.spans, ref)
 
-				continue
-			}
+			continue
 		}
 		if ref.length == 0 {
 			continue

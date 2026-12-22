@@ -18,10 +18,9 @@ import (
 // Their ordinary block and row numbers remain the identity used by the scan.
 const recentRows = 256
 
-var recentMagic = []byte("LXRF")
-
 type recentFields struct {
 	off     int
+	size    int
 	advised atomic.Bool
 	places  []uint64
 	data    []byte
@@ -30,19 +29,19 @@ type recentFields struct {
 	err     error
 }
 
-func (p *Part) readRecent(r *reader, dirsEnd, footer uint64) bool {
-	if !bytes.HasPrefix(r.buf, recentMagic) {
-		return true
-	}
-	r.bytes(uint64(len(recentMagic)))
-	size, count := r.uvarint(), r.uvarint()
-	if r.bad || size == 0 || size > footer-dirsEnd || count == 0 || count > recentRows {
+func (p *Part) readRecentSection(payload []byte, dirsEnd, footerOff, baseOff uint64, buf []byte) bool {
+	r := reader{buf: payload}
+	recentOff, size, count := r.uvarint(), r.uvarint(), r.uvarint()
+	if r.bad || size == 0 || recentOff < dirsEnd || recentOff > footerOff || size > footerOff-recentOff || count == 0 || count > recentRows {
 		return false
 	}
-	f := &recentFields{off: int(footer - size), places: make([]uint64, count), data: p.data[footer-size : footer]}
+	f := &recentFields{off: int(recentOff), size: int(size), places: make([]uint64, count)}
+	if recentOff >= baseOff && recentOff-baseOff+size <= uint64(len(buf)) {
+		f.data = buf[recentOff-baseOff : recentOff-baseOff+size]
+	}
 	for i := range f.places {
 		loc := r.uvarint()
-		if r.bad || loc>>16 >= uint64(p.NumBlocks()) || i > 0 && loc <= f.places[i-1] {
+		if r.bad || loc>>16 >= uint64(p.NumBlocks()) || (i > 0 && loc <= f.places[i-1]) {
 			return false
 		}
 		rows, _, _ := p.BlockStats(int(loc >> 16))
@@ -51,7 +50,11 @@ func (p *Part) readRecent(r *reader, dirsEnd, footer uint64) bool {
 		}
 		f.places[i] = loc
 	}
+	if r.bad || len(r.buf) != 0 {
+		return false
+	}
 	p.recent = f
+
 	return true
 }
 
@@ -87,6 +90,13 @@ func (p *Part) RecentBlock() (*Part, error) {
 		return nil, nil
 	}
 	f.once.Do(func() {
+		if len(f.data) < headerSize+trailerSize ||
+			binary.LittleEndian.Uint32(f.data[0:]) != fileMagic ||
+			binary.LittleEndian.Uint32(f.data[4:]) != formatVersion {
+			f.err = ErrCorrupt
+
+			return
+		}
 		small, err := Open(f.data)
 		if err == nil && (small.NumBlocks() != 1 || small.Rows != uint64(len(f.places)) || small.recent != nil) {
 			err = ErrCorrupt
@@ -96,6 +106,7 @@ func (p *Part) RecentBlock() (*Part, error) {
 		}
 		f.err = err
 	})
+
 	return f.part.Load(), f.err
 }
 
@@ -151,11 +162,11 @@ func (p *Part) recentRows() ([]recentRow, error) {
 	return rows, nil
 }
 
-// RecentSuffix builds the replacement tail of an unpublished keyed part. It
-// retains the original footer and trailer format so older readers see the
-// same primary rows. A nil suffix leaves the part untouched.
+// RecentSuffix builds the replacement tail of an unpublished keyed part by
+// appending the recent-rows block and rewriting the TLV footer with SEC_RECENT
+// and updated trailer fields. A nil suffix leaves the part untouched.
 func (p *Part) RecentSuffix() (int, []byte, error) {
-	if len(p.sortKey) == 0 || p.recent != nil || p.NumBlocks() < 2 || p.Rows <= recentRows {
+	if len(p.sortKey) == 0 || p.recent != nil || p.NumBlocks() < 2 || p.Rows <= recentRows || len(p.data) < headerSize+trailerSize {
 		return 0, nil, nil
 	}
 	rows, err := p.recentRows()
@@ -166,25 +177,47 @@ func (p *Part) RecentSuffix() (int, []byte, error) {
 	if err != nil || len(payload) == 0 {
 		return 0, nil, err
 	}
-	trailer := p.data[len(p.data)-trailerSize:]
-	start := int(binary.LittleEndian.Uint64(trailer))
-	sz := len(payload)
-	primaryFooter := p.data[start : len(p.data)-trailerSize]
-	footer := append(bytes.Clone(primaryFooter), recentMagic...)
-	footer = binary.AppendUvarint(footer, uint64(sz))
-	footer = binary.AppendUvarint(footer, uint64(len(rows)))
-	for _, r := range rows {
-		footer = binary.AppendUvarint(footer, r.place)
+	tr, err := decodeTrailerV1(p.data[len(p.data)-trailerSize:], uint64(len(p.data)))
+	if err != nil {
+		return 0, nil, err
 	}
-	if sz+len(footer)-len(primaryFooter) > len(p.data)/1024 {
+	start := int(tr.footerOff)
+	sz := len(payload)
+	oldFooter := p.data[start : len(p.data)-trailerSize]
+
+	recentSec := binary.AppendUvarint(nil, uint64(start))
+	recentSec = binary.AppendUvarint(recentSec, uint64(sz))
+	recentSec = binary.AppendUvarint(recentSec, uint64(len(rows)))
+	for _, r := range rows {
+		recentSec = binary.AppendUvarint(recentSec, r.place)
+	}
+	newFooter, err := appendRecentTLV(oldFooter, recentSec)
+	if err != nil {
+		return 0, nil, err
+	}
+	if sz+len(newFooter)-len(oldFooter) > len(p.data)/1024 {
 		return 0, nil, nil
 	}
-	tail := append(payload, footer...)
-	t := bytes.Clone(trailer)
-	binary.LittleEndian.PutUint64(t, uint64(start+sz))
-	binary.LittleEndian.PutUint64(t[8:], uint64(len(footer)))
-	binary.LittleEndian.PutUint32(t[16:], crc32.Checksum(footer, castagnoli))
-	return start, append(tail, t...), nil
+	newFooterOff := uint64(start + sz)
+	newFooterLen := uint64(len(newFooter))
+	eof := newFooterOff + newFooterLen + trailerSize
+	var newTrailer [trailerSize]byte
+	encodeTrailerV1(newTrailer[:], trailerV1{
+		footerOff:       newFooterOff,
+		footerLen:       newFooterLen,
+		hotTailOff:      computeHotTailOff(uint64(p.dirsOff), uint64(start), eof),
+		compatFlags:     tr.compatFlags | CompatRecentBlock,
+		incompatFlags:   tr.incompatFlags,
+		footerCRC:       crc32.Checksum(newFooter, castagnoli),
+		tokenUnicodeVer: tr.tokenUnicodeVer,
+		dirsCRC:         tr.dirsCRC,
+	})
+	tail := make([]byte, 0, sz+len(newFooter)+trailerSize)
+	tail = append(tail, payload...)
+	tail = append(tail, newFooter...)
+	tail = append(tail, newTrailer[:]...)
+
+	return start, tail, nil
 }
 
 // recentPayload encodes the selected fields in physical row order. Bounding

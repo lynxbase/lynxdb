@@ -186,8 +186,8 @@ func TestDecodeCodesUnpagedDictionary(t *testing.T) {
 		docs[i] = fmt.Sprintf(`{"ts":%d,"small_dict":"d-%c","wide_dict":"w-%c%c-val"%s}`,
 			1_700_000_000_000_000+i, 'a'+i%4, 'a'+k/26, 'a'+k%26, s)
 	}
-	v32 := buildPart(t, docs, 2048, Options{})
-	v30 := openFixture(t, "format30.part", prevPlainVersion)
+	v1 := buildPart(t, docs, 2048, Options{})
+	golden := openFixture(t, "format1_plain.part")
 
 	checkPart := func(t *testing.T, p *Part, wantPaths []string) {
 		t.Helper()
@@ -281,10 +281,10 @@ func TestDecodeCodesUnpagedDictionary(t *testing.T) {
 		}
 	}
 
-	t.Run("v32", func(t *testing.T) {
-		checkPart(t, v32, []string{"small_dict", "wide_dict", "inline_dict", "shared_dict"})
+	t.Run("v1", func(t *testing.T) {
+		checkPart(t, v1, []string{"small_dict", "wide_dict", "inline_dict", "shared_dict"})
 	})
-	t.Run("v30", func(t *testing.T) {
-		checkPart(t, v30, []string{"shared_unpaged_a", "shared_holes_a"})
+	t.Run("golden_plain", func(t *testing.T) {
+		checkPart(t, golden, []string{"shared_unpaged_a", "shared_holes_a"})
 	})
 }

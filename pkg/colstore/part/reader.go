@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore/tokenfilter"
+	"github.com/lynxbase/lynxdb/pkg/mem"
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
 
@@ -33,6 +34,7 @@ type Part struct {
 	// per block.
 	dirs    []byte
 	dirsOff int
+	dirsLen int
 	// detached is set once the index is held apart from data. The
 	// directory of a block then moves to dirHeap, at its place in dirs,
 	// when the block is first opened: dirHeld has a bit per block that
@@ -41,10 +43,8 @@ type Part struct {
 	// counts holds, by path id, the rows of the values of counted paths.
 	counts map[uint32]*Counts
 	// dicts holds, by path id, the dictionary of every string column that
-	// blocks store as codes, and is nil when the part has none; dictFooter
-	// is the bytes that the footer spends on them.
-	dicts      []*Dictionary
-	dictFooter int
+	// blocks store as codes, and is nil when the part has none.
+	dicts []*Dictionary
 	// tried holds, by path id, the values of the columns that a merge found
 	// not worth a dictionary when it wrote the part.
 	tried map[uint32]uint64
@@ -69,12 +69,13 @@ type Part struct {
 	soundIndex, soundLists                []atomic.Uint64
 	// soundPages holds, per column, the pages of its text that TextOf
 	// checked on their own.
-	soundPages []atomic.Uint64
-	dirMu      sync.Mutex
-	dirHeap    []byte
-	kindsOnce  sync.Once
-	kinds      []uint8 // union of column kinds per path across all cached directories
-	dirHeld    []atomic.Uint64
+	soundPages  []atomic.Uint64
+	dirMu       sync.Mutex
+	dirHeap     []byte
+	footerKinds []uint8 // union of column kinds per path from SEC_COLUMN_KINDS
+	kindsOnce   sync.Once
+	dirKinds    []uint8 // fallback union of column kinds from cached directories
+	dirHeld     []atomic.Uint64
 	// filters holds an entry for every token filter, block after block,
 	// and groups locates them; every block names its group and its first
 	// filter, and a part without filters has neither.
@@ -93,18 +94,23 @@ type Part struct {
 	misses    map[string]*Misses
 	missClock atomic.Uint64
 
-	// presenceStats is set for parts whose directory statistics carry
-	// independent presence checksums (version >= 32). hasNumPruning is set for
-	// parts whose filters carry prefix flags and numeric pruning data (version >= 34).
-	// hasNgrams is set for parts whose blocks carry per-block n-gram filters (version >= 36).
-	presenceStats   bool
-	hasNumPruning   bool
-	hasNgrams       bool
-	numRangeAt      []uint32
-	numRanges       [][2]uint64
-	numRangesFooter int
-	ordered         bool
-	sortKey         []string
+	// Trailer metadata recorded at EOF.
+	totalSize       uint64
+	footerOff       uint64
+	footerLen       uint64
+	hotTailOff      uint64
+	compatFlags     uint64
+	incompatFlags   uint64
+	tokenUnicodeVer uint16
+	dirsCRC         uint32
+	memBudget       *mem.Budget
+
+	// hasNgrams is set when blocks carry per-block n-gram filters.
+	hasNgrams  bool
+	numRangeAt []uint32
+	numRanges  [][2]uint64
+	ordered    bool
+	sortKey    []string
 	// firstKeys holds the encoded sort key of each block's first row.
 	firstKeys [][]byte
 	// lastKey holds the encoded sort key of the last row.
@@ -113,10 +119,15 @@ type Part struct {
 	// shares with the row before it, then the number of distinct key
 	// prefixes of every length.
 	keyStats []uint32
-	// timeCounts holds the records of the blocks' rows by bucket of time,
-	// and timeCountAt where the record of each begins and ends.
-	timeCounts  []byte
-	timeCountAt []uint32
+	// SEC_TIME_COUNTS stays compressed until the first TimeCounts,
+	// NarrowTimeCounts, NoneWithin, or copyTimeCounts call.
+	timeCountsOnce   sync.Once
+	timeCountsRaw    []byte
+	timeCountsRawLen uint32
+	timeCountsZstd   bool
+	timeCounts       []byte
+	timeCountAt      []uint32
+	timeCountsErr    error
 
 	// Rows is the number of rows in the part.
 	Rows uint64
@@ -209,130 +220,358 @@ const aheadGroups = 8
 // hash to them stays within 64 bits.
 const maxFilterBlocks = 1 << 32
 
-// Open validates the footer of a part held in data, of versions 30 to 37.
+// Open validates the LXPT v1 trailer and TLV footer of a part held in data
+// without touching offset 0.
 func Open(data []byte) (*Part, error) {
-	if len(data) < headerSize+trailerSize || binary.LittleEndian.Uint32(data) != fileMagic {
+	return openAt(data, 0, uint64(len(data)), nil)
+}
+
+// OpenWithBudget validates the LXPT v1 trailer and TLV footer of data,
+// charging any Zstd footer decompression buffers against budget.
+func OpenWithBudget(data []byte, budget *mem.Budget) (*Part, error) {
+	return openAt(data, 0, uint64(len(data)), budget)
+}
+
+// OpenTail opens a cold part from its trailing bytes [totalSize-len(tail), totalSize)
+// without reading offset 0 or issuing a HEAD request. When tail also covers
+// dirs (e.g. fetched from TailHint.HotTailOff), block directories are attached
+// immediately with zero extra reads. If tail does not cover the full TLV
+// footer, OpenTail returns ErrTailTooShort.
+func OpenTail(tail []byte, totalSize int64) (*Part, error) {
+	return OpenTailWithBudget(tail, totalSize, nil)
+}
+
+// OpenTailWithBudget is like OpenTail and charges Zstd footer decompression
+// buffers against budget.
+func OpenTailWithBudget(tail []byte, totalSize int64, budget *mem.Budget) (*Part, error) {
+	if totalSize < headerSize+trailerSize || len(tail) < trailerSize || uint64(len(tail)) > uint64(totalSize) {
 		return nil, ErrCorrupt
 	}
-	version := binary.LittleEndian.Uint32(data[4:])
-	trailer := data[len(data)-trailerSize:]
-	if version < prevPlainVersion || version > formatVersion ||
-		binary.LittleEndian.Uint32(trailer[24:]) != fileMagic ||
-		binary.LittleEndian.Uint32(trailer[20:]) != version {
+	baseOff := uint64(totalSize) - uint64(len(tail))
+
+	return openAt(tail, baseOff, uint64(totalSize), budget)
+}
+
+func openAt(buf []byte, baseOff, totalSize uint64, budget *mem.Budget) (*Part, error) {
+	if totalSize < headerSize+trailerSize || len(buf) < trailerSize || baseOff > totalSize || uint64(len(buf)) != totalSize-baseOff {
 		return nil, ErrCorrupt
 	}
-	off, size := binary.LittleEndian.Uint64(trailer[0:]), binary.LittleEndian.Uint64(trailer[8:])
-	limit := uint64(len(data) - trailerSize)
-	if off < headerSize || off > limit || size != limit-off {
-		return nil, ErrCorrupt
+	tr, err := decodeTrailerV1(buf[len(buf)-trailerSize:], totalSize)
+	if err != nil {
+		return nil, err
 	}
-	footer := data[off:limit]
-	if crc32.Checksum(footer, castagnoli) != binary.LittleEndian.Uint32(trailer[16:]) {
+	if tr.footerOff < baseOff {
+		return nil, ErrTailTooShort
+	}
+	footer := buf[tr.footerOff-baseOff : tr.footerOff-baseOff+tr.footerLen]
+	if crc32.Checksum(footer, castagnoli) != tr.footerCRC {
 		return nil, ErrCorrupt
 	}
 
-	p := &Part{data: data, blocks: data, presenceStats: version >= 32, hasNumPruning: version >= 34}
-	r := reader{buf: footer}
-	nPaths := r.uvarint()
-	if nPaths > uint64(len(footer)) {
+	var descBuf [16]sectionDesc
+	descs, err := parseSectionTable(footer, descBuf[:0])
+	if err != nil {
+		return nil, err
+	}
+	var sec [secColumnKinds + 1]sectionDesc
+	var has [secColumnKinds + 1]bool
+	for _, d := range descs {
+		if d.id >= secPaths && d.id <= secColumnKinds {
+			sec[d.id] = d
+			has[d.id] = true
+		}
+	}
+	if !has[secPaths] || !has[secBlockIndex] || !has[secTotals] {
+		return nil, ErrCorrupt
+	}
+	if tr.incompatFlags&IncompatPartDict != 0 && !has[secDictionaries] {
+		return nil, ErrCorrupt
+	}
+
+	var acct mem.Account
+	var acctPtr *mem.Account
+	if budget != nil {
+		acct = mem.NewAccount(budget, "part.open")
+		defer acct.ReleaseAll()
+		acctPtr = &acct
+	}
+
+	p := &Part{
+		totalSize:       totalSize,
+		footerOff:       tr.footerOff,
+		footerLen:       tr.footerLen,
+		hotTailOff:      tr.hotTailOff,
+		compatFlags:     tr.compatFlags,
+		incompatFlags:   tr.incompatFlags,
+		tokenUnicodeVer: tr.tokenUnicodeVer,
+		dirsCRC:         tr.dirsCRC,
+		memBudget:       budget,
+	}
+	if baseOff == 0 {
+		p.data = buf
+		p.blocks = buf
+	}
+
+	// 1. SEC_TOTALS (required).
+	totalsPayload, releaseTotals, err := decodeSectionPayload(footer, sec[secTotals], acctPtr, true)
+	if err != nil {
+		return nil, err
+	}
+	trdr := reader{buf: totalsPayload}
+	p.Rows = trdr.uvarint()
+	p.RawBytes = trdr.uvarint()
+	p.MinTime = unzigzag(trdr.uvarint())
+	p.MaxTime = unzigzag(trdr.uvarint())
+	dirsOff, dirsLen := trdr.uvarint(), trdr.uvarint()
+	totalsBad := trdr.bad || len(trdr.buf) != 0
+	if releaseTotals != nil {
+		releaseTotals()
+	}
+	if totalsBad || dirsOff < headerSize || dirsOff > tr.footerOff || dirsLen > tr.footerOff-dirsOff || tr.hotTailOff < dirsOff {
+		return nil, ErrCorrupt
+	}
+	p.dirsOff, p.dirsLen = int(dirsOff), int(dirsLen)
+	if dirsOff >= baseOff && dirsOff-baseOff+dirsLen <= uint64(len(buf)) {
+		p.dirs = buf[dirsOff-baseOff : dirsOff-baseOff+dirsLen]
+		p.sound = make([]atomic.Uint64, len(p.dirs)/dirEntrySize/64+1)
+		p.soundHead = make([]atomic.Uint64, len(p.sound))
+		p.soundFront = make([]atomic.Uint64, len(p.sound))
+		p.soundCodes = make([]atomic.Uint64, len(p.sound))
+		p.soundPresence = make([]atomic.Uint64, len(p.sound))
+		p.soundIndex = make([]atomic.Uint64, len(p.sound))
+		p.soundLists = make([]atomic.Uint64, len(p.sound))
+		p.soundPages = make([]atomic.Uint64, 64*len(p.sound))
+		p.advised = make([]atomic.Uint64, len(p.sound))
+		p.advisedHead = make([]atomic.Uint64, len(p.sound))
+		p.advisedIndex = make([]atomic.Uint64, len(p.sound))
+		p.advisedCodes = make([]atomic.Uint64, len(p.sound))
+		p.advisedFront = make([]atomic.Uint64, len(p.sound))
+		p.advisedPresence = make([]atomic.Uint64, len(p.sound))
+	}
+
+	// 2. SEC_PATHS (required).
+	pathsPayload, releasePaths, err := decodeSectionPayload(footer, sec[secPaths], acctPtr, true)
+	if err != nil {
+		return nil, err
+	}
+	pr := reader{buf: pathsPayload}
+	nPaths := pr.uvarint()
+	if pr.bad || nPaths == 0 || nPaths > uint64(len(pathsPayload)) {
+		if releasePaths != nil {
+			releasePaths()
+		}
+
 		return nil, ErrCorrupt
 	}
 	p.paths = make([]string, 0, nPaths)
 	p.ids = make(map[string]uint32, nPaths)
 	for i := uint64(0); i < nPaths; i++ {
-		name := string(r.bytes(r.uvarint()))
+		name := string(pr.bytes(pr.uvarint()))
 		p.ids[name] = uint32(len(p.paths))
 		p.paths = append(p.paths, name)
 	}
 	p.noWords = make([]bool, len(p.paths))
-	for n := r.uvarint(); n > 0 && !r.bad; n-- {
-		id := r.uvarint()
+	for n := pr.uvarint(); n > 0 && !pr.bad; n-- {
+		id := pr.uvarint()
 		if id >= uint64(len(p.paths)) {
-			return nil, ErrCorrupt
+			pr.bad = true
+
+			break
 		}
 		p.noWords[id] = true
 	}
-	if n := r.uvarint(); n > 0 {
-		p.ordered = true
-		for ; n > 1 && !r.bad; n-- {
-			id := r.uvarint()
-			if id >= uint64(len(p.paths)) {
-				return nil, ErrCorrupt
-			}
-			p.sortKey = append(p.sortKey, p.paths[id])
+	pathsBad := pr.bad || len(pr.buf) != 0 || p.paths[0] != TimePath
+	if releasePaths != nil {
+		releasePaths()
+	}
+	if pathsBad {
+		return nil, ErrCorrupt
+	}
+
+	// 3. SEC_BLOCK_INDEX (required; always raw on writer for 0-alloc mmap).
+	idxPayload, _, err := decodeSectionPayload(footer, sec[secBlockIndex], acctPtr, false)
+	if err != nil {
+		return nil, err
+	}
+	if len(idxPayload)%indexEntrySize != 0 {
+		return nil, ErrCorrupt
+	}
+	p.index = idxPayload
+	nBlocks := uint64(len(idxPayload) / indexEntrySize)
+
+	// 4. SEC_FILTERS (optional).
+	if has[secFilters] {
+		filtPayload, releaseFilt, err := decodeSectionPayload(footer, sec[secFilters], acctPtr, true)
+		if err != nil {
+			return nil, err
 		}
-	}
-	nBlocks := r.uvarint()
-	if nBlocks > uint64(len(footer))/indexEntrySize {
-		return nil, ErrCorrupt
-	}
-	p.index = r.bytes(nBlocks * indexEntrySize)
-	nFilters, nGroups := r.uvarint(), r.uvarint()
-	if nFilters > uint64(len(footer))/filterEntrySize || nGroups > nBlocks || (nFilters > 0) != (nGroups > 0) {
-		return nil, ErrCorrupt
-	}
-	p.filters = r.bytes(nFilters * filterEntrySize)
-	groups := r.bytes(nGroups * groupEntrySize)
-	dirsOff, dirsLen := r.uvarint(), r.uvarint()
-	if r.bad || dirsOff < headerSize || dirsOff > off || dirsLen > off-dirsOff {
-		return nil, ErrCorrupt
-	}
-	p.dirs, p.dirsOff = data[dirsOff:dirsOff+dirsLen], int(dirsOff)
-	p.sound = make([]atomic.Uint64, len(p.dirs)/dirEntrySize/64+1)
-	p.soundHead = make([]atomic.Uint64, len(p.sound))
-	p.soundFront = make([]atomic.Uint64, len(p.sound))
-	p.soundCodes = make([]atomic.Uint64, len(p.sound))
-	p.soundPresence = make([]atomic.Uint64, len(p.sound))
-	p.soundIndex = make([]atomic.Uint64, len(p.sound))
-	p.soundLists = make([]atomic.Uint64, len(p.sound))
-	p.soundPages = make([]atomic.Uint64, 64*len(p.sound))
-	p.advised = make([]atomic.Uint64, len(p.sound))
-	p.advisedHead = make([]atomic.Uint64, len(p.sound))
-	p.advisedIndex = make([]atomic.Uint64, len(p.sound))
-	p.advisedCodes = make([]atomic.Uint64, len(p.sound))
-	p.advisedFront = make([]atomic.Uint64, len(p.sound))
-	p.advisedPresence = make([]atomic.Uint64, len(p.sound))
-	p.groups = make([]filterGroup, nGroups)
-	for g, end := 0, uint64(headerSize); g < len(p.groups); g++ {
-		e := groups[g*groupEntrySize:]
-		start, size := binary.LittleEndian.Uint64(e), binary.LittleEndian.Uint64(e[8:])
-		stripes := uint64(binary.LittleEndian.Uint32(e[16:]))
-		// Every page spends the room of one filter block on its checksum
-		// and holds at least one filter block.
-		slots, pages := size/tokenfilter.BlockBytes, (size+filterPage-1)/filterPage
-		blocks := slots - pages
-		if start < end || start > dirsOff || size > dirsOff-start || size%tokenfilter.BlockBytes != 0 ||
-			slots <= pages || (blocks+pageBlocks-1)/pageBlocks != pages ||
-			stripes == 0 || blocks%stripes != 0 || blocks >= maxFilterBlocks {
+		fr := reader{buf: filtPayload}
+		nFilters, nGroups := fr.uvarint(), fr.uvarint()
+		if fr.bad || nFilters == 0 || nGroups == 0 || nFilters > uint64(len(filtPayload))/filterEntrySize || nGroups > nBlocks {
+			if releaseFilt != nil {
+				releaseFilt()
+			}
+
 			return nil, ErrCorrupt
 		}
-		end = start + size
-		p.groups[g] = filterGroup{
-			off: start, size: size, stripes: stripes, stripe: blocks / stripes,
-			sound: make([]atomic.Uint64, (pages+63)/64), advised: make([]atomic.Uint64, (pages+63)/64),
+		filtersBytes := fr.bytes(nFilters * filterEntrySize)
+		groupsBytes := fr.bytes(nGroups * groupEntrySize)
+		if fr.bad || len(fr.buf) != 0 {
+			if releaseFilt != nil {
+				releaseFilt()
+			}
+
+			return nil, ErrCorrupt
+		}
+		if sec[secFilters].flags&secZstd != 0 {
+			p.filters = bytes.Clone(filtersBytes)
+		} else {
+			p.filters = filtersBytes
+		}
+		p.groups = make([]filterGroup, nGroups)
+		groupsOK := true
+		for g, end := 0, uint64(headerSize); g < len(p.groups); g++ {
+			e := groupsBytes[g*groupEntrySize:]
+			start, size := binary.LittleEndian.Uint64(e), binary.LittleEndian.Uint64(e[8:])
+			stripes := uint64(binary.LittleEndian.Uint32(e[16:]))
+			// Every page spends the room of one filter block on its checksum
+			// and holds at least one filter block.
+			slots, pages := size/tokenfilter.BlockBytes, (size+filterPage-1)/filterPage
+			blocks := slots - pages
+			if start < end || start > dirsOff || size > dirsOff-start || size%tokenfilter.BlockBytes != 0 ||
+				slots <= pages || (blocks+pageBlocks-1)/pageBlocks != pages ||
+				stripes == 0 || blocks%stripes != 0 || blocks >= maxFilterBlocks {
+				groupsOK = false
+
+				break
+			}
+			end = start + size
+			p.groups[g] = filterGroup{
+				off: start, size: size, stripes: stripes, stripe: blocks / stripes,
+				sound: make([]atomic.Uint64, (pages+63)/64), advised: make([]atomic.Uint64, (pages+63)/64),
+			}
+		}
+		if releaseFilt != nil {
+			releaseFilt()
+		}
+		if !groupsOK {
+			return nil, ErrCorrupt
 		}
 	}
-	if p.ordered {
+
+	// 5. SEC_SORT_KEY (optional).
+	if has[secSortKey] {
+		p.ordered = true
+		sortPayload, _, err := decodeSectionPayload(footer, sec[secSortKey], acctPtr, false)
+		if err != nil {
+			return nil, err
+		}
+		sr := reader{buf: sortPayload}
+		k := sr.uvarint()
+		if sr.bad || k > uint64(len(p.paths)) {
+			return nil, ErrCorrupt
+		}
+		if k > 0 {
+			p.sortKey = make([]string, 0, k)
+			for range k {
+				id := sr.uvarint()
+				if sr.bad || id >= uint64(len(p.paths)) {
+					return nil, ErrCorrupt
+				}
+				p.sortKey = append(p.sortKey, p.paths[id])
+			}
+		}
 		p.firstKeys = make([][]byte, 0, nBlocks)
 		for i := uint64(0); i < nBlocks; i++ {
-			p.firstKeys = append(p.firstKeys, r.bytes(r.uvarint()))
+			p.firstKeys = append(p.firstKeys, sr.bytes(sr.uvarint()))
 		}
-		p.lastKey = r.bytes(r.uvarint())
-		if !p.readKeyStats(&r, int(nBlocks)) {
+		p.lastKey = sr.bytes(sr.uvarint())
+		if sr.bad || !p.readKeyStats(&sr, int(nBlocks)) || len(sr.buf) != 0 {
 			return nil, ErrCorrupt
 		}
 	}
-	p.Rows = r.uvarint()
-	p.RawBytes = r.uvarint()
-	p.MinTime = unzigzag(r.uvarint())
-	p.MaxTime = unzigzag(r.uvarint())
-	hasDict := version&1 == 1
-	if r.bad || len(p.paths) == 0 || p.paths[0] != TimePath || !p.readCounts(&r) || !p.readTimeCounts(&r) ||
-		(hasDict && !p.readDictionaries(&r, dirsOff)) ||
-		(p.hasNumPruning && !p.readNumRanges(&r, int(nBlocks))) ||
-		!p.readRecent(&r, dirsOff+dirsLen, off) {
-		return nil, ErrCorrupt
+
+	// 6. SEC_COUNTS (optional).
+	if has[secCounts] {
+		countsPayload, _, err := decodeSectionPayload(footer, sec[secCounts], acctPtr, false)
+		if err != nil {
+			return nil, err
+		}
+		cr := reader{buf: countsPayload}
+		if !p.readCounts(&cr) || len(cr.buf) != 0 {
+			return nil, ErrCorrupt
+		}
 	}
+
+	// 7. SEC_TIME_COUNTS (optional; stays Zstd-compressed until first use).
+	if has[secTimeCounts] {
+		tc := sec[secTimeCounts]
+		p.timeCountsRaw = footer[tc.off : tc.off+tc.storedLen]
+		p.timeCountsRawLen = tc.rawLen
+		p.timeCountsZstd = tc.flags&secZstd != 0
+	}
+
+	// 8. SEC_DICTIONARIES (required if IncompatPartDict, optional for tried).
+	if has[secDictionaries] {
+		dictPayload, releaseDict, err := decodeSectionPayload(footer, sec[secDictionaries], acctPtr, true)
+		if err != nil {
+			return nil, err
+		}
+		dr := reader{buf: dictPayload}
+		ok := p.readDictionaries(&dr, dirsOff) && len(dr.buf) == 0
+		if releaseDict != nil {
+			releaseDict()
+		}
+		if !ok {
+			return nil, ErrCorrupt
+		}
+		if len(p.dicts) > 0 && tr.incompatFlags&IncompatPartDict == 0 {
+			return nil, ErrCorrupt
+		}
+	}
+
+	// 9. SEC_NUM_RANGES (optional).
+	if has[secNumRanges] {
+		numPayload, releaseNum, err := decodeSectionPayload(footer, sec[secNumRanges], acctPtr, true)
+		if err != nil {
+			return nil, err
+		}
+		nr := reader{buf: numPayload}
+		ok := p.readNumRanges(&nr, int(nBlocks))
+		if releaseNum != nil {
+			releaseNum()
+		}
+		if !ok {
+			return nil, ErrCorrupt
+		}
+	}
+
+	// 10. SEC_COLUMN_KINDS (optional; lock-free cold CachedKinds).
+	if has[secColumnKinds] {
+		kindsPayload, releaseKinds, err := decodeSectionPayload(footer, sec[secColumnKinds], acctPtr, true)
+		if err != nil {
+			return nil, err
+		}
+		valid := len(kindsPayload) == len(p.paths)
+		for _, k := range kindsPayload {
+			if k&^validColumnKindsMask != 0 {
+				valid = false
+
+				break
+			}
+		}
+		if valid {
+			p.footerKinds = bytes.Clone(kindsPayload)
+		}
+		if releaseKinds != nil {
+			releaseKinds()
+		}
+		if !valid {
+			return nil, ErrCorrupt
+		}
+	}
+
+	// 11. Validate block index and filter placement across stripes.
 	// The filters of a group's blocks fill every stripe, those of one
 	// column side by side; group, filter and filled walk them to check
 	// that, and first is the first filter of the group.
@@ -373,19 +612,17 @@ func Open(data []byte) (*Part, error) {
 			isNgram := flags&filterNgram != 0
 			var badOrder, badFlags bool
 			if isNgram {
-				if version < 36 {
-					return nil, ErrCorrupt
-				}
 				badOrder = !seenStr || (!own && !shared) || (own && seenSharedNgram) || (shared && seenSharedNgram)
 				badFlags = flags&^(filterNgram|filterCharsOnly) != 0
 				seenNgram = true
 				seenSharedNgram = seenSharedNgram || shared
 			} else {
-				num := p.hasNumPruning && path == noPath && kind == vec.KindInt
+				num := path == noPath && kind == vec.KindInt
 				badOrder = seenNgram || (!own && !shared && !num) ||
 					(own && (seenShared || seenNum)) || (shared && (seenShared || seenNum)) || (num && (seenNum || !seenStr))
-				badFlags = flags != 0
-				if p.hasNumPruning && !num {
+				if num {
+					badFlags = flags != 0
+				} else {
 					badFlags = flags != filterPrefix4
 				}
 				seenStr = seenStr || own || shared
@@ -416,6 +653,21 @@ func Open(data []byte) (*Part, error) {
 		g := &p.groups[p.groupOf(i)]
 		g.first = int32(i)
 		g.blocks++
+	}
+
+	// 12. SEC_RECENT (optional).
+	if has[secRecent] {
+		recentPayload, releaseRecent, err := decodeSectionPayload(footer, sec[secRecent], acctPtr, true)
+		if err != nil {
+			return nil, err
+		}
+		ok := p.readRecentSection(recentPayload, dirsOff+dirsLen, tr.footerOff, baseOff, buf)
+		if releaseRecent != nil {
+			releaseRecent()
+		}
+		if !ok {
+			return nil, ErrCorrupt
+		}
 	}
 
 	return p, nil
@@ -523,7 +775,13 @@ func (p *Part) SetBlockData(data []byte) {
 // finding a block reads the data no more; a part mapped from a file then
 // keeps its index in memory whatever becomes of the file's pages.
 func (p *Part) Detach() {
-	p.index, p.filters, p.timeCounts = bytes.Clone(p.index), bytes.Clone(p.filters), bytes.Clone(p.timeCounts)
+	p.index, p.filters = bytes.Clone(p.index), bytes.Clone(p.filters)
+	if p.timeCountsRaw != nil {
+		p.timeCountsRaw = bytes.Clone(p.timeCountsRaw)
+	}
+	if p.timeCounts != nil {
+		p.timeCounts = bytes.Clone(p.timeCounts)
+	}
 	size := len(p.lastKey)
 	for _, k := range p.firstKeys {
 		size += len(k)
@@ -543,6 +801,9 @@ func (p *Part) Detach() {
 // e, once its checksum holds. A detached part reads the directory of a
 // block from its data the first time only.
 func (p *Part) directory(i int, e []byte) ([]byte, error) {
+	if p.dirs == nil {
+		return nil, ErrCorrupt
+	}
 	off := binary.LittleEndian.Uint32(e[40:])
 	end := off + binary.LittleEndian.Uint32(e[44:])
 	if !p.detached {
@@ -571,10 +832,19 @@ func (p *Part) directory(i int, e []byte) ([]byte, error) {
 	return p.dirHeap[off:end], nil
 }
 
-// CachedKinds reports the physical kinds of pathID (one bit per vec.Kind)
-// once all block directories are in memory. Planning a query never has to
-// read a cold directory to discover a column type.
+// CachedKinds reports the physical kinds of pathID (one bit per vec.Kind).
+// When the part footer carries SEC_COLUMN_KINDS, this is a lock-free slice
+// lookup available immediately on cold parts without touching block
+// directories; otherwise it falls back to collecting kinds once all detached
+// block directories are in memory.
 func (p *Part) CachedKinds(pathID uint32) (uint8, bool) {
+	if p.footerKinds != nil {
+		if uint64(pathID) >= uint64(len(p.footerKinds)) {
+			return 0, false
+		}
+
+		return p.footerKinds[pathID], true
+	}
 	if !p.detached {
 		return 0, false
 	}
@@ -585,10 +855,11 @@ func (p *Part) CachedKinds(pathID uint32) (uint8, bool) {
 		}
 	}
 	p.kindsOnce.Do(p.collectKinds)
-	if uint64(pathID) >= uint64(len(p.kinds)) {
+	if uint64(pathID) >= uint64(len(p.dirKinds)) {
 		return 0, false
 	}
-	return p.kinds[pathID], true
+
+	return p.dirKinds[pathID], true
 }
 
 // HasColumnKind reports whether block i holds a column of (pathID, kind),
@@ -648,7 +919,7 @@ func (p *Part) collectKinds() {
 			entries = entries[dirEntrySize:]
 		}
 	}
-	p.kinds = kinds
+	p.dirKinds = kinds
 }
 
 // SetReadAhead makes the part announce the bytes it is about to read, as an
@@ -679,7 +950,7 @@ func (p *Part) Ordered() bool { return p.ordered }
 func (p *Part) SortKey() []string { return p.sortKey }
 
 // Size returns the part's size in bytes.
-func (p *Part) Size() int { return len(p.data) }
+func (p *Part) Size() int { return int(p.totalSize) }
 
 // FilterBytes returns the bytes of the part's token filters.
 func (p *Part) FilterBytes() int64 {
@@ -931,8 +1202,8 @@ type ColumnRef struct {
 	constVal                           []byte
 }
 
-// hasInlinePresence reports whether the column's chunk starts with a
-// presence section (or a version 30/31 presenceShared reference).
+// hasInlinePresence reports whether the column's chunk starts with an inline
+// presence section.
 func (c *ColumnRef) hasInlinePresence() bool {
 	return c.flags&flagSparse != 0 && c.flags&flagSharedPresence == 0
 }
@@ -943,19 +1214,11 @@ func skipInlinePresence(ref *ColumnRef, chunk []byte) ([]byte, bool) {
 	if !ref.hasInlinePresence() {
 		return chunk, true
 	}
-	if ref.presence > 0 {
-		if uint64(ref.presence) > uint64(len(chunk)) {
-			return nil, false
-		}
-
-		return chunk[ref.presence:], true
-	}
-	if len(chunk) == 0 {
+	if uint64(ref.presence) > uint64(len(chunk)) {
 		return nil, false
 	}
-	rest, _, ok := skipBlob(chunk[1:])
 
-	return rest, ok
+	return chunk[ref.presence:], true
 }
 
 // Size returns the number of bytes the column takes in its block.
@@ -1039,6 +1302,9 @@ type Block struct {
 
 // OpenBlock points b at block i of p.
 func (p *Part) OpenBlock(i int, b *Block) error {
+	if p.dirs == nil || len(p.blocks) == 0 {
+		return ErrCorrupt
+	}
 	e := p.index[i*indexEntrySize:]
 	b.Rows, b.MinTime, b.MaxTime = p.BlockStats(i)
 	start := binary.LittleEndian.Uint64(e[20:])
@@ -1095,7 +1361,7 @@ func (b *Block) seek(key uint64) int {
 // readStats fills the statistics of c from those at offset at of stats,
 // as the kind, encoding and flags of c call for, and returns their bytes; it
 // marks c bad when they run short.
-func readStats(stats []byte, at uint32, c *ColumnRef, presenceStats bool) int {
+func readStats(stats []byte, at uint32, c *ColumnRef) int {
 	r := reader{}
 	if uint64(at) <= uint64(len(stats)) {
 		r.buf = stats[at:]
@@ -1111,11 +1377,7 @@ func readStats(stats []byte, at uint32, c *ColumnRef, presenceStats bool) int {
 	default:
 		r.bad = true
 	}
-	if !presenceStats {
-		if c.flags&flagSharedPresence != 0 {
-			r.bad = true
-		}
-	} else if c.flags&flagSparse != 0 {
+	if c.flags&flagSparse != 0 {
 		switch {
 		case c.flags&flagSharedPresence != 0:
 			off, size := r.uvarint(), r.uvarint()
@@ -1195,11 +1457,11 @@ func (b *Block) col(i int) *ColumnRef {
 		crc:    binary.LittleEndian.Uint32(e[20:]),
 		slot:   b.slot + uint32(i),
 	}
-	readStats(b.stats, binary.LittleEndian.Uint32(e[24:]), c, b.part.presenceStats)
+	readStats(b.stats, binary.LittleEndian.Uint32(e[24:]), c)
 	if c.bad || c.Count <= 0 || c.Count > b.Rows || uint64(c.off)+uint64(c.length) > uint64(len(b.data)) ||
 		int(c.PathID) >= len(b.part.paths) || (c.flags&flagSparse == 0) != (c.Count == b.Rows) ||
 		(c.flags&flagSharedPresence != 0 && uint64(c.presenceOff)+uint64(c.presence) > uint64(len(b.data))) ||
-		(c.hasInlinePresence() && c.presence > 0 &&
+		(c.hasInlinePresence() &&
 			(c.enc == encDict && c.presence > c.head || c.flags&flagPaged != 0 && c.presence > c.front)) ||
 		c.flags&flagIndexed != 0 && !c.splitIndex() {
 		*c = ColumnRef{PathID: c.PathID, Kind: c.Kind, bad: true}
@@ -1326,7 +1588,7 @@ func (b *Block) ColumnsMayContainProbe(dst vec.Bitmap, fp FilterProbe) (vec.Bitm
 	p := b.part
 	dst = grow(dst, vec.BitmapWords(len(b.cols)))
 	clear(dst)
-	wantWords := len(fp.Hashes) > 0 || (p.hasNumPruning && len(fp.Prefixes) > 0)
+	wantWords := len(fp.Hashes) > 0 || len(fp.Prefixes) > 0
 	wantNgrams := p.hasNgrams && len(fp.Ngrams) > 0
 	if len(p.groups) == 0 || (!wantWords && !wantNgrams) {
 		dst.SetAll(len(b.cols))
@@ -1664,16 +1926,9 @@ func (b *Block) Ahead(wants []Want) {
 				if ref.flags&flagSparse == 0 {
 					continue
 				}
-				if ref.presence > 0 {
-					b.spans = b.presenceSpans(b.spans, ref)
+				b.spans = b.presenceSpans(b.spans, ref)
 
-					continue
-				}
-				if ref.flags&flagPaged != 0 {
-					b.spans = b.frontSpans(b.spans, ref)
-
-					continue
-				}
+				continue
 			}
 			if want.Use == UseLengths && ref.Kind == vec.KindString {
 				switch ref.enc {
@@ -1681,14 +1936,12 @@ func (b *Block) Ahead(wants []Want) {
 					if ref.flags&flagSparse == 0 {
 						continue
 					}
-					if ref.presence > 0 {
-						b.spans = b.presenceSpans(b.spans, ref)
+					b.spans = b.presenceSpans(b.spans, ref)
 
-						continue
-					}
+					continue
 				case encFlat:
 					if ref.flags&flagPaged != 0 {
-						if ref.flags&flagSharedPresence != 0 && ref.presence > 0 {
+						if ref.flags&flagSharedPresence != 0 {
 							b.spans = b.presenceSpans(b.spans, ref)
 						}
 						b.spans = b.frontSpans(b.spans, ref)
@@ -1697,7 +1950,7 @@ func (b *Block) Ahead(wants []Want) {
 					}
 				case encDict:
 					if ref.flags&flagPaged != 0 {
-						if ref.flags&flagSharedPresence != 0 && ref.presence > 0 {
+						if ref.flags&flagSharedPresence != 0 {
 							b.spans = b.presenceSpans(b.spans, ref)
 						}
 						b.spans = b.frontSpans(b.spans, ref)
@@ -1710,11 +1963,9 @@ func (b *Block) Ahead(wants []Want) {
 						if ref.flags&flagSparse == 0 {
 							continue
 						}
-						if ref.presence > 0 {
-							b.spans = b.presenceSpans(b.spans, ref)
+						b.spans = b.presenceSpans(b.spans, ref)
 
-							continue
-						}
+						continue
 					}
 				}
 			}
@@ -2165,7 +2416,7 @@ func (p *Part) MayContainTokens(i int, hashes []uint64) (bool, error) {
 // MayContainWithPrefixes reports whether the strings of one column of block i
 // may contain every token of hashes and every prefix of prefixes.
 func (p *Part) MayContainWithPrefixes(i int, hashes, prefixes []uint64) (bool, error) {
-	if len(p.groups) == 0 || (len(hashes) == 0 && (!p.hasNumPruning || len(prefixes) == 0)) {
+	if len(p.groups) == 0 || (len(hashes) == 0 && len(prefixes) == 0) {
 		return true, nil
 	}
 	g, f, end := p.blockFilters(i)
@@ -2186,7 +2437,7 @@ func (p *Part) MayContainWithPrefixes(i int, hashes, prefixes []uint64) (bool, e
 // MayContainProbe reports whether the strings of at least one column of block i
 // may satisfy fp across token, prefix, and n-gram filters.
 func (p *Part) MayContainProbe(i int, fp FilterProbe) (bool, error) {
-	wantWords := len(fp.Hashes) > 0 || (p.hasNumPruning && len(fp.Prefixes) > 0)
+	wantWords := len(fp.Hashes) > 0 || len(fp.Prefixes) > 0
 	wantNgrams := p.hasNgrams && len(fp.Ngrams) > 0
 	if len(p.groups) == 0 || (!wantWords && !wantNgrams) {
 		return true, nil
@@ -2352,35 +2603,20 @@ func (b *Block) DecodePresence(ref *ColumnRef, dst *vec.Column) error {
 	if ref.flags&flagSparse == 0 {
 		return nil
 	}
-	if ref.presence > 0 {
-		if b.part.readAhead != nil && ref.presence >= minReadAhead {
-			b.spans = b.presenceSpans(b.spans[:0], ref)
-			b.advise(b.spans)
-		}
-		section := b.data[ref.presenceOff : ref.presenceOff+ref.presence]
-		if !b.checkedPresence(ref, section) {
-			return ErrCorrupt
-		}
-		rest, err := b.readInlinePresence(section, ref.Count, dst)
-		if err != nil || len(rest) != 0 {
-			return ErrCorrupt
-		}
-
-		return nil
-	}
-	// Versions 30 and 31 have no per-presence checksum in directory stats:
-	// paged chunks verify their front, and unpaged chunks verify in full.
-	if ref.flags&flagPaged != 0 && b.part.readAhead != nil {
-		b.spans = b.frontSpans(b.spans[:0], ref)
+	if b.part.readAhead != nil && ref.presence >= minReadAhead {
+		b.spans = b.presenceSpans(b.spans[:0], ref)
 		b.advise(b.spans)
 	}
-	chunk := b.data[ref.off : ref.off+ref.length]
-	if ref.flags&flagPaged != 0 && !b.checkedFront(ref, chunk) || ref.flags&flagPaged == 0 && !b.checked(ref, chunk) {
+	section := b.data[ref.presenceOff : ref.presenceOff+ref.presence]
+	if !b.checkedPresence(ref, section) {
 		return ErrCorrupt
 	}
-	_, err := b.readPresence(chunk, ref.Count, dst)
+	rest, err := b.readInlinePresence(section, ref.Count, dst)
+	if err != nil || len(rest) != 0 {
+		return ErrCorrupt
+	}
 
-	return err
+	return nil
 }
 
 // DecodeLengths fills dst with the UTF-8 byte lengths of a string column (as
@@ -2883,54 +3119,27 @@ func (b *Block) readColPresence(ref *ColumnRef, chunk []byte, count int, dst *ve
 
 		return chunk, nil
 	}
-	if ref.presence > 0 {
-		if uint64(ref.presence) > uint64(len(chunk)) {
-			return nil, ErrCorrupt
-		}
-		rest, err := b.readInlinePresence(chunk[:ref.presence], count, dst)
-		if err != nil || len(rest) != 0 {
-			return nil, ErrCorrupt
-		}
-
-		return chunk[ref.presence:], nil
+	if uint64(ref.presence) > uint64(len(chunk)) {
+		return nil, ErrCorrupt
+	}
+	rest, err := b.readInlinePresence(chunk[:ref.presence], count, dst)
+	if err != nil || len(rest) != 0 {
+		return nil, ErrCorrupt
 	}
 
-	return b.readPresence(chunk, count, dst)
+	return chunk[ref.presence:], nil
 }
 
-// readInlinePresence fills dst.Valid from a non-shared presence section
-// (bitmap, list or holes) at the start of section and returns what follows.
+// readInlinePresence fills dst.Valid from a presence section (bitmap, list or
+// holes) at the start of section and returns what follows.
 func (b *Block) readInlinePresence(section []byte, count int, dst *vec.Column) ([]byte, error) {
-	if len(section) == 0 || section[0] == presenceShared {
+	if len(section) == 0 {
 		return nil, ErrCorrupt
 	}
 	mode := section[0]
 	payload, rest, _, err := readBlob(section[1:], &b.d.zbuf)
 	if err != nil {
 		return nil, err
-	}
-	if err := b.decodePresence(mode, payload, count, dst); err != nil {
-		return nil, err
-	}
-
-	return rest, nil
-}
-
-// readPresence fills dst.Valid from the presence section at the start of
-// chunk, which must mark count rows, and returns what follows the section.
-func (b *Block) readPresence(chunk []byte, count int, dst *vec.Column) ([]byte, error) {
-	if len(chunk) == 0 {
-		return nil, ErrCorrupt
-	}
-	mode := chunk[0]
-	payload, rest, _, err := readBlob(chunk[1:], &b.d.zbuf)
-	if err != nil {
-		return nil, err
-	}
-	if mode == presenceShared {
-		if mode, payload, err = b.sharedPresence(payload); err != nil {
-			return nil, err
-		}
 	}
 	if err := b.decodePresence(mode, payload, count, dst); err != nil {
 		return nil, err
@@ -2979,30 +3188,6 @@ func (b *Block) decodePresence(mode byte, payload []byte, count int, dst *vec.Co
 	}
 
 	return nil
-}
-
-// sharedPresence returns the mode and the payload of the presence section
-// that ref, the payload of a presenceShared section, locates in the block,
-// once its bytes match the checksum that ref holds.
-func (b *Block) sharedPresence(ref []byte) (mode byte, payload []byte, err error) {
-	at, n := binary.Uvarint(ref)
-	if n <= 0 || len(ref) != n+4 || at >= uint64(len(b.data)) {
-		return 0, nil, ErrCorrupt
-	}
-	section := b.data[at:]
-	rest, _, ok := skipBlob(section[1:])
-	if !ok || section[0] == presenceShared {
-		return 0, nil, ErrCorrupt
-	}
-	section = section[:len(section)-len(rest)]
-	if crc32.Checksum(section, castagnoli) != binary.LittleEndian.Uint32(ref[n:]) {
-		return 0, nil, ErrCorrupt
-	}
-	if payload, _, _, err = readBlob(section[1:], &b.d.zbuf); err != nil {
-		return 0, nil, err
-	}
-
-	return section[0], payload, nil
 }
 
 // positions returns the rows of valid in order.

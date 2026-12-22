@@ -2,7 +2,6 @@ package part
 
 import (
 	"bytes"
-	"encoding/binary"
 	"fmt"
 	"strings"
 	"testing"
@@ -156,7 +155,7 @@ func TestMayContainProbeAndOverflowCharsOnly(t *testing.T) {
 	}
 }
 
-func TestNoNgramFilterAndLegacyMergeUpgrade(t *testing.T) {
+func TestNoNgramFilterAndMergeUpgrade(t *testing.T) {
 	t.Parallel()
 	b0 := shred.NewBatch(shred.Options{})
 	b1 := shred.NewBatch(shred.Options{})
@@ -172,11 +171,13 @@ func TestNoNgramFilterAndLegacyMergeUpgrade(t *testing.T) {
 	b0.SortBy([]string{"k"})
 	b1.SortBy([]string{"k"})
 
-	// 1. Part written with NoNgramFilter: true omits n-gram filters (NgramBytes == 0)
-	// and safely admits substring probes while keeping word/prefix pruning active.
-	noNg, noNgRaw := buildPartFromBatches(t, Options{Ordered: true, SortKey: []string{"k"}, NoNgramFilter: true}, b0)
-	if noNg.HasNgrams() || noNg.NgramBytes() != 0 {
-		t.Fatalf("NoNgramFilter part: HasNgrams=%v, NgramBytes=%d; want false, 0", noNg.HasNgrams(), noNg.NgramBytes())
+	// 1. Part written with NoNgramFilter: true omits n-gram filters (NgramBytes == 0,
+	// CompatNgramFilters unset) and safely admits substring probes while keeping
+	// word/prefix pruning active.
+	noNg, _ := buildPartFromBatches(t, Options{Ordered: true, SortKey: []string{"k"}, NoNgramFilter: true}, b0)
+	if noNg.HasNgrams() || noNg.NgramBytes() != 0 || noNg.CompatFlags()&CompatNgramFilters != 0 {
+		t.Fatalf("NoNgramFilter part: HasNgrams=%v, NgramBytes=%d, compat=%#x; want false, 0, no CompatNgramFilters",
+			noNg.HasNgrams(), noNg.NgramBytes(), noNg.CompatFlags())
 	}
 	absentSub := probeForPattern(tokenfilter.Substring("zzzzzz"))
 	if may, err := noNg.MayContainProbe(0, absentSub); err != nil || !may {
@@ -187,59 +188,39 @@ func TestNoNgramFilterAndLegacyMergeUpgrade(t *testing.T) {
 		t.Fatalf("NoNgramFilter MayContainProbe(absentWord) = %v, %v; want false", may, err)
 	}
 
-	// 2. Patch header and trailer version of noNgRaw to 34 to simulate a stored v34 part.
-	v34Raw := bytes.Clone(noNgRaw)
-	binary.LittleEndian.PutUint32(v34Raw[4:], 34)
-	binary.LittleEndian.PutUint32(v34Raw[len(v34Raw)-8:], 34)
-	v34Part, err := Open(v34Raw)
-	if err != nil {
-		t.Fatalf("Open(v34): %v", err)
-	}
-	if v34Part.HasNgrams() || v34Part.NgramBytes() != 0 {
-		t.Fatalf("v34 part: HasNgrams=%v, NgramBytes=%d; want false, 0", v34Part.HasNgrams(), v34Part.NgramBytes())
-	}
-	if may, err := v34Part.MayContainProbe(0, absentSub); err != nil || !may {
-		t.Fatalf("v34 MayContainProbe(absentSub) = %v, %v; want true", may, err)
-	}
-
-	// Also check v30 and v31 fixtures.
-	for _, tc := range []struct {
-		name string
-		ver  uint32
-	}{
-		{"format30.part", prevPlainVersion},
-		{"format31.part", prevFormatVersion},
-	} {
-		leg := openFixture(t, tc.name, tc.ver)
-		if leg.HasNgrams() || leg.NgramBytes() != 0 {
-			t.Fatalf("%s: HasNgrams=%v, NgramBytes=%d", tc.name, leg.HasNgrams(), leg.NgramBytes())
+	// 2. Golden LXPT v1 fixtures carry n-gram filters and prune absent substrings.
+	for _, name := range []string{"format1_plain.part", "format1_dict.part"} {
+		g := openFixture(t, name)
+		if !g.HasNgrams() || g.NgramBytes() <= 0 || g.CompatFlags()&CompatNgramFilters == 0 {
+			t.Fatalf("%s: HasNgrams=%v, NgramBytes=%d, compat=%#x", name, g.HasNgrams(), g.NgramBytes(), g.CompatFlags())
 		}
-		if may, err := leg.MayContainProbe(0, absentSub); err != nil || !may {
-			t.Fatalf("%s: MayContainProbe = %v, %v; want true", tc.name, may, err)
+		if may, err := g.MayContainProbe(0, absentSub); err != nil || may {
+			t.Fatalf("%s: MayContainProbe(absentSub) = %v, %v; want false", name, may, err)
 		}
 	}
 
-	// 3. Merging a v34 part with a v36 part into a default (NoNgramFilter: false)
-	// writer re-encodes the v34 block so it acquires n-gram filters, while copying
-	// the v36 block directly!
-	v36Part1, _ := buildPartFromBatches(t, Options{Ordered: true, SortKey: []string{"k"}}, b1)
+	// 3. Merging a NoNgramFilter part with a default part into a default
+	// (NoNgramFilter: false) writer re-encodes the no-ngram block so it acquires
+	// n-gram filters while copying the n-gram block directly.
+	ngPart, _ := buildPartFromBatches(t, Options{Ordered: true, SortKey: []string{"k"}}, b1)
 	var mergedBuf bytes.Buffer
 	mw := NewWriter(&mergedBuf, Options{Ordered: true, SortKey: []string{"k"}})
-	if err := Merge(mw, []*Part{v34Part, v36Part1}, 256); err != nil {
+	if err := Merge(mw, []*Part{noNg, ngPart}, 256); err != nil {
 		t.Fatal(err)
 	}
 	if err := mw.Close(); err != nil {
 		t.Fatal(err)
 	}
 	if mw.copied != 1 {
-		t.Fatalf("Merge(v34, v36): copied = %d, want 1 (v34 re-encoded, v36 copied)", mw.copied)
+		t.Fatalf("Merge(noNg, ngPart): copied = %d, want 1 (noNg re-encoded, ngPart copied)", mw.copied)
 	}
 	merged, err := Open(mergedBuf.Bytes())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !merged.HasNgrams() || merged.NgramBytes() <= 0 {
-		t.Fatalf("merged part lacked n-grams: HasNgrams=%v, NgramBytes=%d", merged.HasNgrams(), merged.NgramBytes())
+	if !merged.HasNgrams() || merged.NgramBytes() <= 0 || merged.CompatFlags()&CompatNgramFilters == 0 {
+		t.Fatalf("merged part lacked n-grams: HasNgrams=%v, NgramBytes=%d, compat=%#x",
+			merged.HasNgrams(), merged.NgramBytes(), merged.CompatFlags())
 	}
 	eadloc := probeForPattern(tokenfilter.Substring("eadloc"))
 	if may, err := merged.MayContainProbe(0, eadloc); err != nil || !may {

@@ -114,11 +114,9 @@ func (p *Part) Dictionary(pathID uint32) (*Dictionary, bool) {
 	return p.dicts[pathID], true
 }
 
-// readDictionaries reads the dictionaries that end a footer, whose sections
-// lie before limit, and reports whether they can be true.
+// readDictionaries reads SEC_DICTIONARIES, whose sections lie before limit,
+// and reports whether they can be true.
 func (p *Part) readDictionaries(r *reader, limit uint64) bool {
-	before := len(r.buf)
-	defer func() { p.dictFooter = before - len(r.buf) }()
 	n := r.uvarint()
 	if r.bad || n > uint64(len(p.paths)) {
 		return false
@@ -159,7 +157,9 @@ func (p *Part) readDictionaries(r *reader, limit uint64) bool {
 		}
 		d.sound = make([]atomic.Uint64, (d.dataLen+dictPage-1)/dictPage/64+1)
 		d.wanted = make([]atomic.Uint64, len(d.sound))
-		d.bind(p.data)
+		if uint64(len(p.data)) >= d.off+d.size {
+			d.bind(p.data)
+		}
 		p.dicts[id] = d
 	}
 	n = r.uvarint()
