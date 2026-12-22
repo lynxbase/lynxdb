@@ -106,3 +106,61 @@ func TestDetachedPartFindsItsBlocksWithoutItsFooterAndDirectories(t *testing.T) 
 		}
 	}
 }
+
+func TestSetReadAheadSkipsEagerDirsAndDirReadAheadTriggersAfterTwo(t *testing.T) {
+	t.Parallel()
+	p := buildPart(t, sampleDocs(600), 100, Options{})
+	if p.NumBlocks() < 4 {
+		t.Fatalf("need >= 4 blocks, got %d", p.NumBlocks())
+	}
+	p.Detach()
+
+	var blockAsked [][2]int
+	p.SetReadAhead(func(off, n int) { blockAsked = append(blockAsked, [2]int{off, n}) })
+	if len(blockAsked) != 0 {
+		t.Fatalf("SetReadAhead eagerly announced %v, want none", blockAsked)
+	}
+
+	var dirAsked [][2]int
+	p.SetDirReadAhead(func(off, n int) { dirAsked = append(dirAsked, [2]int{off, n}) })
+	if len(dirAsked) != 0 {
+		t.Fatalf("SetDirReadAhead eagerly announced %v, want none", dirAsked)
+	}
+	if p.dirSlabs.Load() != nil {
+		t.Fatal("dirSlabs allocated before opening any block")
+	}
+
+	var b Block
+	// First two uncached block directory opens trigger zero directory read-ahead.
+	for i := range 2 {
+		if err := p.OpenBlock(i, &b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(dirAsked) != 0 {
+		t.Fatalf("first 2 block opens advised dirs %v, want none", dirAsked)
+	}
+	if p.dirSlabCount != 1 {
+		t.Fatalf("dirSlabCount = %d, want 1", p.dirSlabCount)
+	}
+
+	// Third uncached block directory open triggers a 128 KiB window (capped at dirsLen).
+	if err := p.OpenBlock(2, &b); err != nil {
+		t.Fatal(err)
+	}
+	if len(dirAsked) != 1 {
+		t.Fatalf("3rd block open advised %v, want 1 window", dirAsked)
+	}
+	wantLen := min(dirReadAheadBytes, p.dirsLen)
+	if dirAsked[0] != [2]int{p.dirsOff, wantLen} {
+		t.Fatalf("dir window = %v, want [%d %d]", dirAsked[0], p.dirsOff, wantLen)
+	}
+
+	// Fourth block in the same 128 KiB window does not re-advise.
+	if err := p.OpenBlock(3, &b); err != nil {
+		t.Fatal(err)
+	}
+	if len(dirAsked) != 1 {
+		t.Fatalf("4th block in same window re-advised: %v", dirAsked)
+	}
+}

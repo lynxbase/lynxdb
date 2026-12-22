@@ -36,9 +36,9 @@ type Part struct {
 	dirsOff int
 	dirsLen int
 	// detached is set once the index is held apart from data. The
-	// directory of a block then moves to dirHeap, at its place in dirs,
-	// when the block is first opened: dirHeld has a bit per block that
-	// did, and dirMu guards the moving.
+	// directory of a block then moves into 64 KiB slabs on demand when
+	// the block is first opened: dirHeld has a bit per block that did,
+	// and dirMu guards appending into the current slab.
 	detached bool
 	// counts holds, by path id, the rows of the values of counted paths.
 	counts map[uint32]*Counts
@@ -70,20 +70,28 @@ type Part struct {
 	// soundPages holds, per column, the pages of its text that TextOf
 	// checked on their own.
 	soundPages  []atomic.Uint64
-	dirMu       sync.Mutex
-	dirHeap     []byte
-	footerKinds []uint8 // union of column kinds per path from SEC_COLUMN_KINDS
-	kindsOnce   sync.Once
-	dirKinds    []uint8 // fallback union of column kinds from cached directories
-	dirHeld     []atomic.Uint64
+	dirMu        sync.Mutex
+	dirSlabs     atomic.Pointer[dirSlabTable]
+	dirCur       *dirSlab
+	dirCurIdx    uint32
+	dirCurOff    int
+	dirSlabCount uint32
+	footerKinds  []uint8 // union of column kinds per path from SEC_COLUMN_KINDS
+	kindsOnce    sync.Once
+	dirKinds     []uint8 // fallback union of column kinds from cached directories
+	dirHeld      []atomic.Uint64
+	dirOpens     atomic.Int32
+	dirAdvised   []atomic.Uint64
 	// filters holds an entry for every token filter, block after block,
 	// and groups locates them; every block names its group and its first
 	// filter, and a part without filters has neither.
 	filters []byte
 	groups  []filterGroup
-	// readAhead, when set, is told which bytes of data are about to be
-	// read.
-	readAhead func(off, n int)
+	// readAhead, when set, is told which bytes of block data are about to
+	// be read; dirReadAhead, when set, is told which bytes of block
+	// directories are about to be read on the directory mapping.
+	readAhead    func(off, n int)
+	dirReadAhead func(off, n int)
 	// objects maps each object path to the path ids of the columns that hold
 	// its members, once objectsOnce has listed them.
 	objectsOnce sync.Once
@@ -331,22 +339,26 @@ func openAt(buf []byte, baseOff, totalSize uint64, budget *mem.Budget) (*Part, e
 		return nil, ErrCorrupt
 	}
 	p.dirsOff, p.dirsLen = int(dirsOff), int(dirsLen)
+	if dirsLen > 0 {
+		windows := (dirsLen + dirReadAheadBytes - 1) / dirReadAheadBytes
+		p.dirAdvised = make([]atomic.Uint64, (windows+63)/64)
+	}
+	p.sound = make([]atomic.Uint64, p.dirsLen/dirEntrySize/64+1)
+	p.soundHead = make([]atomic.Uint64, len(p.sound))
+	p.soundFront = make([]atomic.Uint64, len(p.sound))
+	p.soundCodes = make([]atomic.Uint64, len(p.sound))
+	p.soundPresence = make([]atomic.Uint64, len(p.sound))
+	p.soundIndex = make([]atomic.Uint64, len(p.sound))
+	p.soundLists = make([]atomic.Uint64, len(p.sound))
+	p.soundPages = make([]atomic.Uint64, 64*len(p.sound))
+	p.advised = make([]atomic.Uint64, len(p.sound))
+	p.advisedHead = make([]atomic.Uint64, len(p.sound))
+	p.advisedIndex = make([]atomic.Uint64, len(p.sound))
+	p.advisedCodes = make([]atomic.Uint64, len(p.sound))
+	p.advisedFront = make([]atomic.Uint64, len(p.sound))
+	p.advisedPresence = make([]atomic.Uint64, len(p.sound))
 	if dirsOff >= baseOff && dirsOff-baseOff+dirsLen <= uint64(len(buf)) {
 		p.dirs = buf[dirsOff-baseOff : dirsOff-baseOff+dirsLen]
-		p.sound = make([]atomic.Uint64, len(p.dirs)/dirEntrySize/64+1)
-		p.soundHead = make([]atomic.Uint64, len(p.sound))
-		p.soundFront = make([]atomic.Uint64, len(p.sound))
-		p.soundCodes = make([]atomic.Uint64, len(p.sound))
-		p.soundPresence = make([]atomic.Uint64, len(p.sound))
-		p.soundIndex = make([]atomic.Uint64, len(p.sound))
-		p.soundLists = make([]atomic.Uint64, len(p.sound))
-		p.soundPages = make([]atomic.Uint64, 64*len(p.sound))
-		p.advised = make([]atomic.Uint64, len(p.sound))
-		p.advisedHead = make([]atomic.Uint64, len(p.sound))
-		p.advisedIndex = make([]atomic.Uint64, len(p.sound))
-		p.advisedCodes = make([]atomic.Uint64, len(p.sound))
-		p.advisedFront = make([]atomic.Uint64, len(p.sound))
-		p.advisedPresence = make([]atomic.Uint64, len(p.sound))
 	}
 
 	// 2. SEC_PATHS (required).
@@ -797,39 +809,139 @@ func (p *Part) Detach() {
 	p.detached = true
 }
 
+const (
+	dirSlabSize       = 64 << 10
+	dirReadAheadBytes = 128 << 10
+	// dirReadAheadThreshold is the number of uncached block directories
+	// opened in one part before advising 128 KiB directory windows, so
+	// selective 1-2 block queries (head/tail/probe) trigger zero directory
+	// read-ahead.
+	dirReadAheadThreshold = 2
+)
+
+type dirEntryLoc struct {
+	slabIdx uint32
+	off     uint32
+	length  uint32
+}
+
+type dirSlab struct {
+	buf []byte
+}
+
+type dirSlabPage struct {
+	slabs [256]atomic.Pointer[dirSlab]
+}
+
+type dirSlabTable struct {
+	locs  []dirEntryLoc
+	pages [512]atomic.Pointer[dirSlabPage]
+}
+
+func (p *Part) detachedDir(i int) []byte {
+	tbl := p.dirSlabs.Load()
+	loc := tbl.locs[i]
+	slab := tbl.pages[loc.slabIdx>>8].Load().slabs[loc.slabIdx&255].Load()
+
+	return slab.buf[loc.off : loc.off+loc.length]
+}
+
+// storeDetachedDir appends verified directory bytes for block i into the
+// current 64 KiB slab. Caller must hold p.dirMu.
+func (p *Part) storeDetachedDir(i int, raw []byte) []byte {
+	tbl := p.dirSlabs.Load()
+	if tbl == nil {
+		tbl = &dirSlabTable{locs: make([]dirEntryLoc, p.NumBlocks())}
+		p.dirSlabs.Store(tbl)
+	}
+	need := len(raw)
+	if p.dirCur == nil || need > len(p.dirCur.buf)-p.dirCurOff {
+		slabIdx := p.dirSlabCount
+		p.dirSlabCount++
+		slab := &dirSlab{buf: make([]byte, max(dirSlabSize, need))}
+		pageIdx := slabIdx >> 8
+		pg := tbl.pages[pageIdx].Load()
+		if pg == nil {
+			pg = new(dirSlabPage)
+			tbl.pages[pageIdx].Store(pg)
+		}
+		pg.slabs[slabIdx&255].Store(slab)
+		p.dirCur = slab
+		p.dirCurIdx = slabIdx
+		p.dirCurOff = 0
+	}
+	off := p.dirCurOff
+	dst := p.dirCur.buf[off : off+need]
+	copy(dst, raw)
+	p.dirCurOff = off + need
+	tbl.locs[i] = dirEntryLoc{slabIdx: p.dirCurIdx, off: uint32(off), length: uint32(need)}
+
+	return dst
+}
+
+// adviseDirWindow advises a 128 KiB window of p.dirs through dirReadAhead
+// once more than dirReadAheadThreshold uncached block directories have been
+// opened in this part.
+func (p *Part) adviseDirWindow(off uint32) {
+	if p.dirReadAhead == nil || len(p.dirAdvised) == 0 {
+		return
+	}
+	if p.dirOpens.Add(1) <= dirReadAheadThreshold {
+		return
+	}
+	win := uint64(off) / dirReadAheadBytes
+	word, bit := &p.dirAdvised[win>>6], uint64(1)<<(win&63)
+	if word.Load()&bit != 0 {
+		return
+	}
+	if word.Or(bit)&bit != 0 {
+		return
+	}
+	from := win * dirReadAheadBytes
+	to := min(from+dirReadAheadBytes, uint64(p.dirsLen))
+	if to > from {
+		p.dirReadAhead(p.dirsOff+int(from), int(to-from))
+	}
+}
+
 // directory returns the column directory of block i, whose index entry is
-// e, once its checksum holds. A detached part reads the directory of a
-// block from its data the first time only.
+// e, once its checksum holds. A detached part faults and CRC-checks the
+// directory outside dirMu and stores verified bytes in 64 KiB slabs on demand.
 func (p *Part) directory(i int, e []byte) ([]byte, error) {
 	if p.dirs == nil {
 		return nil, ErrCorrupt
 	}
 	off := binary.LittleEndian.Uint32(e[40:])
 	end := off + binary.LittleEndian.Uint32(e[44:])
+	wantCRC := binary.LittleEndian.Uint32(e[48:])
 	if !p.detached {
-		if crc32.Checksum(p.dirs[off:end], castagnoli) != binary.LittleEndian.Uint32(e[48:]) {
+		p.adviseDirWindow(off)
+		if crc32.Checksum(p.dirs[off:end], castagnoli) != wantCRC {
 			return nil, ErrCorrupt
 		}
 
 		return p.dirs[off:end], nil
 	}
 	held, bit := &p.dirHeld[i>>6], uint64(1)<<(uint(i)&63)
-	if held.Load()&bit == 0 {
-		p.dirMu.Lock()
-		defer p.dirMu.Unlock()
-		if held.Load()&bit == 0 {
-			if crc32.Checksum(p.dirs[off:end], castagnoli) != binary.LittleEndian.Uint32(e[48:]) {
-				return nil, ErrCorrupt
-			}
-			if p.dirHeap == nil {
-				p.dirHeap = make([]byte, len(p.dirs))
-			}
-			copy(p.dirHeap[off:end], p.dirs[off:end])
-			held.Or(bit)
-		}
+	if held.Load()&bit != 0 {
+		return p.detachedDir(i), nil
 	}
+	p.adviseDirWindow(off)
+	raw := p.dirs[off:end]
+	if crc32.Checksum(raw, castagnoli) != wantCRC {
+		return nil, ErrCorrupt
+	}
+	p.dirMu.Lock()
+	if held.Load()&bit != 0 {
+		p.dirMu.Unlock()
 
-	return p.dirHeap[off:end], nil
+		return p.detachedDir(i), nil
+	}
+	dst := p.storeDetachedDir(i, raw)
+	held.Or(bit)
+	p.dirMu.Unlock()
+
+	return dst, nil
 }
 
 // CachedKinds reports the physical kinds of pathID (one bit per vec.Kind).
@@ -902,9 +1014,7 @@ func (p *Part) HasColumnKind(i int, pathID uint32, kind vec.Kind) (bool, error) 
 func (p *Part) collectKinds() {
 	kinds := make([]uint8, len(p.paths))
 	for i := range p.NumBlocks() {
-		e := p.index[i*indexEntrySize:]
-		off := binary.LittleEndian.Uint32(e[40:])
-		dir := p.dirHeap[off : off+binary.LittleEndian.Uint32(e[44:])]
+		dir := p.detachedDir(i)
 		n, head := binary.Uvarint(dir)
 		if head <= 0 || n > uint64(len(dir)-head)/dirEntrySize {
 			return
@@ -923,9 +1033,8 @@ func (p *Part) collectKinds() {
 }
 
 // SetReadAhead makes the part announce the bytes it is about to read, as an
-// offset and a length in its data, to fn, which a part mapped from a file
-// uses to have them read in one request. It announces the block directories
-// at once.
+// offset and a length in its block mapping, to fn, which a part mapped from a
+// file uses to have them read in one request.
 func (p *Part) SetReadAhead(fn func(off, n int)) {
 	p.readAhead = fn
 	for _, d := range p.dicts {
@@ -933,9 +1042,13 @@ func (p *Part) SetReadAhead(fn func(off, n int)) {
 			d.readAhead = fn
 		}
 	}
-	if fn != nil && len(p.dirs) > 0 {
-		fn(p.dirsOff, len(p.dirs))
-	}
+}
+
+// SetDirReadAhead sets the callback used to advise 128 KiB windows of block
+// directories on the directory mapping once more than two uncached block
+// directories are opened in the part.
+func (p *Part) SetDirReadAhead(fn func(off, n int)) {
+	p.dirReadAhead = fn
 }
 
 // minReadAhead is the size from which a chunk is announced; smaller ones
@@ -1069,7 +1182,11 @@ func (p *Part) BlockBytes(i int) int {
 // AdviseDirs asks for the block directories of [first, end) when any of them
 // is not already held on the heap.
 func (p *Part) AdviseDirs(first, end int) {
-	if p.readAhead == nil {
+	fn := p.dirReadAhead
+	if fn == nil {
+		fn = p.readAhead
+	}
+	if fn == nil {
 		return
 	}
 	first = max(first, 0)
@@ -1100,7 +1217,7 @@ func (p *Part) AdviseDirs(first, end int) {
 		maxEnd = max(maxEnd, stop)
 	}
 	if maxEnd > minOff {
-		p.readAhead(p.dirsOff+int(minOff), int(maxEnd-minOff))
+		fn(p.dirsOff+int(minOff), int(maxEnd-minOff))
 	}
 }
 
@@ -1762,6 +1879,10 @@ func (p *Part) ForgetReadAhead() {
 			p.groups[i].advised[j].Store(0)
 		}
 	}
+	for i := range p.dirAdvised {
+		p.dirAdvised[i].Store(0)
+	}
+	p.dirOpens.Store(0)
 	for i := range p.advised {
 		p.advised[i].Store(0)
 		p.advisedHead[i].Store(0)
