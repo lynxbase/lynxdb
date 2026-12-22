@@ -70,20 +70,22 @@ type Part struct {
 	soundFront, soundCodes, soundPresence []atomic.Uint64
 	soundIndex, soundLists                []atomic.Uint64
 	// soundPages holds, per column, the pages of its text that TextOf
-	// checked on their own.
-	soundPages   []atomic.Uint64
-	dirMu        sync.Mutex
-	dirSlabs     atomic.Pointer[dirSlabTable]
-	dirCur       *dirSlab
-	dirCurIdx    uint32
-	dirCurOff    int
-	dirSlabCount uint32
-	footerKinds  []uint8 // union of column kinds per path from SEC_COLUMN_KINDS
-	kindsOnce    sync.Once
-	dirKinds     []uint8 // fallback union of column kinds from cached directories
-	dirHeld      []atomic.Uint64
-	dirOpens     atomic.Int32
-	dirAdvised   []atomic.Uint64
+	// checked on their own; soundListSecs holds, per column, the verified
+	// mini-sections (and optional group-codes section) of its word index.
+	soundPages    []atomic.Uint64
+	soundListSecs []atomic.Uint32
+	dirMu         sync.Mutex
+	dirSlabs      atomic.Pointer[dirSlabTable]
+	dirCur        *dirSlab
+	dirCurIdx     uint32
+	dirCurOff     int
+	dirSlabCount  uint32
+	footerKinds   []uint8 // union of column kinds per path from SEC_COLUMN_KINDS
+	kindsOnce     sync.Once
+	dirKinds      []uint8 // fallback union of column kinds from cached directories
+	dirHeld       []atomic.Uint64
+	dirOpens      atomic.Int32
+	dirAdvised    []atomic.Uint64
 	// filters holds an entry for every token filter, block after block,
 	// and groups locates them; every block names its group and its first
 	// filter, and a part without filters has neither.
@@ -357,6 +359,7 @@ func openAt(buf []byte, baseOff, totalSize uint64, budget *mem.Budget) (*Part, e
 	p.soundIndex = make([]atomic.Uint64, len(p.sound))
 	p.soundLists = make([]atomic.Uint64, len(p.sound))
 	p.soundPages = make([]atomic.Uint64, 64*len(p.sound))
+	p.soundListSecs = make([]atomic.Uint32, 64*len(p.sound))
 	p.advised = make([]atomic.Uint64, len(p.sound))
 	p.advisedHead = make([]atomic.Uint64, len(p.sound))
 	p.advisedIndex = make([]atomic.Uint64, len(p.sound))
@@ -1533,9 +1536,13 @@ func (b *Block) context() context.Context {
 	return context.Background()
 }
 
-// Release unpins every remote SectionView currently held by b. On local mmap
-// parts this is a single predicted-taken branch with zero allocations.
+// Release unpins every remote SectionView currently held by b and releases
+// any budgeted WordIndex scratch reservations. On local mmap parts without a
+// memory budget this is a single predicted-taken branch with zero allocations.
 func (b *Block) Release() {
+	for i := range b.words {
+		b.words[i].releaseMem()
+	}
 	if b.nPins == 0 && len(b.extraPins) == 0 {
 		return
 	}
@@ -2330,6 +2337,9 @@ func (p *Part) Recheck() {
 	for i := range p.soundPages {
 		p.soundPages[i].Store(0)
 	}
+	for i := range p.soundListSecs {
+		p.soundListSecs[i].Store(0)
+	}
 	for i := range p.groups {
 		for j := range p.groups[i].sound {
 			p.groups[i].sound[j].Store(0)
@@ -2505,7 +2515,7 @@ func (b *Block) Ahead(wants []Want) {
 				if want.Use == UseCounts {
 					b.spans = b.indexDirSpans(b.spans, ref)
 				} else {
-					b.spans = b.indexSpans(b.spans, ref)
+					b.spans = b.indexReadSpans(b.spans, ref)
 				}
 				if want.Use == UseLists {
 					b.spans = b.codesSpans(b.spans, ref)

@@ -399,10 +399,10 @@ type dirEntry struct {
 	// indexDir is its trailing directory bytes.
 	index    uint32
 	indexDir uint32
-	minI  int64
-	maxI  int64
-	minF  float64
-	maxF  float64
+	minI     int64
+	maxI     int64
+	minF     float64
+	maxF     float64
 	// constVal aliases batch memory, which outlives the block being built.
 	constVal  []byte
 	constBits uint64

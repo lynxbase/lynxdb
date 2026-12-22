@@ -865,6 +865,18 @@ func (b *Block) indexDirSpans(spans [][2]uint32, ref *ColumnRef) [][2]uint32 {
 	return append(spans, [2]uint32{end - ref.indexDir, end})
 }
 
+// indexReadSpans appends the directory span alone when a column's lists region
+// is large enough to be partitioned into mini-sections, avoiding reading
+// unused sections on cold disk or S3, and appends the full index span when
+// lists are small (S == 1) or indexDir is absent on legacy parts.
+func (b *Block) indexReadSpans(spans [][2]uint32, ref *ColumnRef) [][2]uint32 {
+	if ref.indexDir > 0 && ref.index-ref.indexDir > aheadFullIndexListsMax {
+		return b.indexDirSpans(spans, ref)
+	}
+
+	return b.indexSpans(spans, ref)
+}
+
 // codesSpans appends to spans, once, what maps the entries of the
 // dictionary column of ref to rows: its codes, which end where its index
 // begins, and what before them DecodeCodes reads (the front of a paged chunk
@@ -966,7 +978,7 @@ func (b *Block) AheadSearch(refs []*ColumnRef, indexStrings, indexVariants bool)
 			continue
 		}
 		if ref.index > 0 && (ref.Kind == vec.KindString && indexStrings || ref.Kind == vec.KindVariant && indexVariants) {
-			b.spans = b.indexSpans(b.spans, ref)
+			b.spans = b.indexReadSpans(b.spans, ref)
 
 			continue
 		}

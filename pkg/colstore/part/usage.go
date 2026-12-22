@@ -329,8 +329,8 @@ func walkChunk(c *ColumnUsage, ref *ColumnRef, count int, chunk []byte) {
 
 			return
 		}
-		_, _, raw, _ := blobSpan(chunk[len(chunk)-int(ref.index):])
-		c.Sections["index.lists"] = c.Sections["index.lists"].add(1, words, int64(lists), int64(raw))
+		raw := indexListsRawBytes(chunk[len(chunk)-int(ref.index) : len(chunk)-int(ref.index)+lists])
+		c.Sections["index.lists"] = c.Sections["index.lists"].add(1, words, int64(lists), raw)
 		c.Sections["index.directory"] = c.Sections["index.directory"].add(1, words, int64(int(ref.index)-lists), 0)
 		chunk = chunk[:len(chunk)-int(ref.index)]
 	}
@@ -485,6 +485,22 @@ func (s *sectionWalk) timed(count int) {
 	for at := v.from + v.headDigits; v.form == formDigits && at < v.to && s.ok; at += v.tailDigits() {
 		s.ints("timed.tail", count, 0)
 	}
+}
+
+// indexListsRawBytes sums the decoded payload lengths of one or more
+// consecutive blob sections in a WordIndex lists region.
+func indexListsRawBytes(src []byte) int64 {
+	var total int64
+	for len(src) > 0 {
+		_, n, raw, ok := blobSpan(src)
+		if !ok || n <= 0 {
+			break
+		}
+		total += int64(raw)
+		src = src[n:]
+	}
+
+	return total
 }
 
 // blobSpan returns how the byte section at the start of src is stored, its

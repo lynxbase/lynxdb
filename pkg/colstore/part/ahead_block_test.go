@@ -84,6 +84,9 @@ func TestAheadAsksForWhatIsRead(t *testing.T) {
 				t.Fatalf("expected indexDir < index, got indexDir=%d index=%d", ref.indexDir, ref.index)
 			}
 			lists := chunk
+			if !dict && ref.index-ref.indexDir > aheadFullIndexListsMax {
+				lists = dirStart
+			}
 			if dict {
 				lists = at + int(ref.head)
 			}

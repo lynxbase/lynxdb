@@ -167,9 +167,16 @@ func TestCraftedDirectoriesDoNotPanic(t *testing.T) {
 		lists := int(binary.LittleEndian.Uint32(tr[4:]))
 		wordBytes := int(binary.LittleEndian.Uint32(tr[8:]))
 		words := int(binary.LittleEndian.Uint32(tr[0:]))
+		flags := binary.LittleEndian.Uint32(tr[16:]) &^ indexGroupsMask
+		wordSecBytes := 0
+		if flags&flagIndexSections != 0 {
+			wordSecBytes = (words + 1) / 2
+		}
+		bucketsOff := lists + wordBytes + 4*words + wordSecBytes
+		bucketsEnd := bucketsOff + 4*((words+wordBucket-1)/wordBucket)
 		// The words, the entries, the bucket starts.
 		region := [][2]int{{lists, lists + wordBytes}, {lists + wordBytes, lists + wordBytes + 4*words},
-			{lists + wordBytes + 4*words, len(ixb) - indexTrailer}}[r.Intn(3)]
+			{bucketsOff, bucketsEnd}}[r.Intn(3)]
 		if region[1] <= region[0] {
 			continue
 		}
@@ -219,7 +226,14 @@ func TestCraftedDirectoryCases(t *testing.T) {
 			lists := int(binary.LittleEndian.Uint32(tr[4:]))
 			wordBytes := int(binary.LittleEndian.Uint32(tr[8:]))
 			n := int(binary.LittleEndian.Uint32(tr[0:]))
-			f(ixb[lists:lists+wordBytes], ixb[lists+wordBytes+4*n:len(ixb)-indexTrailer])
+			flags := binary.LittleEndian.Uint32(tr[16:]) &^ indexGroupsMask
+			wordSecBytes := 0
+			if flags&flagIndexSections != 0 {
+				wordSecBytes = (n + 1) / 2
+			}
+			bucketsOff := lists + wordBytes + 4*n + wordSecBytes
+			bucketsEnd := bucketsOff + 4*((n+wordBucket-1)/wordBucket)
+			f(ixb[lists:lists+wordBytes], ixb[bucketsOff:bucketsEnd])
 			binary.LittleEndian.PutUint32(tr[24:], crc32.Checksum(ixb[lists:len(ixb)-4], castagnoli))
 			if _, err := probeIndex(bad, probes); err != nil {
 				t.Fatal(err)
