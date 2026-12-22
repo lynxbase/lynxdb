@@ -34,8 +34,12 @@ const (
 	IncompatZstdFooter uint64 = 1 << 1
 	// IncompatFoldRuleV2 is reserved for future tokenization/folding changes.
 	IncompatFoldRuleV2 uint64 = 1 << 2
+	// IncompatGroupWordIndex marks parts whose flagIndexed WordIndex
+	// directories and list sections live in contiguous GroupWordDirs and
+	// GroupWordLists runs behind each FilterGroup instead of inside chunks.
+	IncompatGroupWordIndex uint64 = 1 << 3
 
-	supportedIncompatFlags = IncompatPartDict | IncompatZstdFooter
+	supportedIncompatFlags = IncompatPartDict | IncompatZstdFooter | IncompatGroupWordIndex
 )
 
 // Compatible feature flags stored in trailer bytes [24..32). Older v1 readers

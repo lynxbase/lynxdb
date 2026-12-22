@@ -275,6 +275,7 @@ func (w *Writer) appendWordDirectory(c *indexColumn, section []byte, byWord []in
 		secTableStart := len(out)
 		out = append(out, byte(numListSecs))
 		for _, sd := range secDescs {
+			out = binary.LittleEndian.AppendUint32(out, sd.off)
 			out = binary.LittleEndian.AppendUint32(out, sd.storedLen)
 			out = binary.LittleEndian.AppendUint32(out, sd.crc)
 		}

@@ -148,6 +148,8 @@ func (p *Part) AddUsage(u *Usage, sections func(path string) bool) error {
 
 		return cols[slot]
 	}
+	groupWI := p.hasGroupWordIndex()
+	hasDirLen := p.compatFlags&CompatIndexDirLen != 0
 	for i := 0; i < p.NumBlocks(); i++ {
 		e := p.index[i*indexEntrySize:]
 		start, size := binary.LittleEndian.Uint64(e[20:]), binary.LittleEndian.Uint32(e[28:])
@@ -177,32 +179,49 @@ func (p *Part) AddUsage(u *Usage, sections func(path string) bool) error {
 			}
 			lead = min(lead, off)
 			ref := ColumnRef{Kind: kind, enc: enc, flags: flags, off: off, length: length, crc: binary.LittleEndian.Uint32(ent[20:])}
-			stat := readStats(stats, binary.LittleEndian.Uint32(ent[24:]), &ref, p.compatFlags&CompatIndexDirLen != 0)
+			stat := readStats(stats, binary.LittleEndian.Uint32(ent[24:]), &ref, hasDirLen, groupWI)
 			if ref.bad || (ref.flags&flagSharedPresence != 0 && uint64(ref.presenceOff)+uint64(ref.presence) > uint64(size)) {
 				return ErrCorrupt
+			}
+			colBytes := int64(length)
+			if groupWI && ref.flags&flagIndexed != 0 {
+				if len(p.groups) == 0 {
+					return ErrCorrupt
+				}
+				grp := &p.groups[p.groupOf(i)]
+				if uint64(ref.wordDirOff)+uint64(ref.indexDir) > grp.wordDirsLen ||
+					uint64(ref.wordListsOff) > grp.wordListsLen || uint64(ref.wordListsLen) > grp.wordListsLen {
+					return ErrCorrupt
+				}
+				colBytes += int64(ref.index)
 			}
 			statBytes += stat
 			c := column(pathID, kind)
 			c.Blocks++
 			c.Values += uint64(count)
-			c.ChunkBytes += int64(length)
+			c.ChunkBytes += colBytes
 			c.DirectoryBytes += int64(dirEntrySize + stat)
 			name := "invalid"
 			if int(enc) < len(encodingNames) {
 				name = encodingNames[enc]
 			}
-			c.Encodings[name] = c.Encodings[name].add(1, count, int64(length), 0)
+			c.Encodings[name] = c.Encodings[name].add(1, count, colBytes, 0)
 			chunks += int64(length)
 			if walk[pathID] {
 				if data != nil {
-					walkChunk(c, &ref, count, data[off:off+length])
+					walkChunk(c, &ref, count, data[off:off+length], groupWI)
 				} else if p.source != nil && length > 0 {
 					view, perr := p.source.PinRange(context.Background(), int64(start)+int64(off), int64(length))
 					if perr != nil {
 						return perr
 					}
-					walkChunk(c, &ref, count, view.Data)
+					walkChunk(c, &ref, count, view.Data, groupWI)
 					view.Release()
+				}
+				if groupWI && ref.flags&flagIndexed != 0 {
+					if werr := p.walkGroupWordIndex(c, i, &ref); werr != nil {
+						return werr
+					}
 				}
 			}
 		}
@@ -230,7 +249,7 @@ func (p *Part) AddUsage(u *Usage, sections func(path string) bool) error {
 	}
 	for g := range p.groups {
 		grp := &p.groups[g]
-		placed += int64(grp.size)
+		placed += int64(grp.size) + int64(grp.wordDirsLen) + int64(grp.wordListsLen)
 		u.Regions["filters.page_checksums"] += int64(grp.pages()) * tokenfilter.BlockBytes
 	}
 	for b := 0; b < p.NumBlocks() && len(p.groups) > 0; b++ {
@@ -273,8 +292,8 @@ func (a *Amount) add(blocks, values int, bytes, raw int64) *Amount {
 
 // statSize returns the bytes of the statistics and constant value of a
 // directory entry at offset at of stats.
-func statSize(stats []byte, at uint32, kind vec.Kind, enc, flags uint8, hasIndexDirLen bool) int {
-	return readStats(stats, at, &ColumnRef{Kind: kind, enc: enc, flags: flags, length: math.MaxUint32}, hasIndexDirLen)
+func statSize(stats []byte, at uint32, kind vec.Kind, enc, flags uint8, hasIndexDirLen, groupWordIndex bool) int {
+	return readStats(stats, at, &ColumnRef{Kind: kind, enc: enc, flags: flags, length: math.MaxUint32}, hasIndexDirLen, groupWordIndex)
 }
 
 // addFooter adds the TLV sections of the footer to the regions of u and returns
@@ -319,10 +338,89 @@ func (p *Part) addFooter(u *Usage) int {
 	return size
 }
 
+// walkGroupWordIndex accounts for a co-located IncompatGroupWordIndex column's
+// directory and list sections under c.Sections.
+func (p *Part) walkGroupWordIndex(c *ColumnUsage, blockIdx int, ref *ColumnRef) error {
+	grp := &p.groups[p.groupOf(blockIdx)]
+	dirAbsOff := grp.wordDirsOff + uint64(ref.wordDirOff)
+	var dirBuf []byte
+	if p.blocks != nil {
+		dirBuf = p.blocks[dirAbsOff : dirAbsOff+uint64(ref.indexDir)]
+	} else if p.source != nil {
+		view, err := p.source.PinRange(context.Background(), int64(dirAbsOff), int64(ref.indexDir))
+		if err != nil {
+			return err
+		}
+		defer view.Release()
+		dirBuf = view.Data
+	} else {
+		c.Sections["unparsed"] = c.Sections["unparsed"].add(1, 0, int64(ref.index), 0)
+
+		return nil
+	}
+	words, lists, wordBytes, ok := ref.indexDirShape(dirBuf, true, grp.wordListsLen)
+	if !ok {
+		c.Sections["unparsed"] = c.Sections["unparsed"].add(1, 0, int64(ref.index), 0)
+
+		return nil
+	}
+	tr := dirBuf[len(dirBuf)-indexTrailer:]
+	rawGroups := binary.LittleEndian.Uint32(tr[16:])
+	flags := rawGroups &^ indexGroupsMask
+	groups := rawGroups & indexGroupsMask
+	var raw int64
+	if flags&flagIndexSections == 0 {
+		listsAbsOff := grp.wordListsOff + uint64(ref.wordListsOff)
+		if p.blocks != nil {
+			raw = indexListsRawBytes(p.blocks[listsAbsOff : listsAbsOff+uint64(lists)])
+		} else if p.source != nil {
+			view, err := p.source.PinRange(context.Background(), int64(listsAbsOff), int64(lists))
+			if err != nil {
+				return err
+			}
+			raw = indexListsRawBytes(view.Data)
+			view.Release()
+		}
+	} else {
+		wordSecBytes := (words + 1) / 2
+		bucketsBytes := ((words + wordBucket - 1) / wordBucket) * 4
+		secTableStart := wordBytes + words*wordEntry + wordSecBytes + bucketsBytes
+		summaryBytes := 0
+		if flags&flagIndexSummary != 0 {
+			summaryBytes = unlistedSummarySize
+		}
+		secTable := dirBuf[secTableStart : len(dirBuf)-indexTrailer-summaryBytes]
+		nListSecs := int(secTable[0])
+		totalSecs := nListSecs
+		if groups != 0 {
+			totalSecs++
+		}
+		for k := range totalSecs {
+			off := binary.LittleEndian.Uint32(secTable[1+k*12:])
+			sl := binary.LittleEndian.Uint32(secTable[1+k*12+4:])
+			secAbsOff := grp.wordListsOff + uint64(off)
+			if p.blocks != nil {
+				raw += indexListsRawBytes(p.blocks[secAbsOff : secAbsOff+uint64(sl)])
+			} else if p.source != nil {
+				view, err := p.source.PinRange(context.Background(), int64(secAbsOff), int64(sl))
+				if err != nil {
+					return err
+				}
+				raw += indexListsRawBytes(view.Data)
+				view.Release()
+			}
+		}
+	}
+	c.Sections["index.lists"] = c.Sections["index.lists"].add(1, words, int64(lists), raw)
+	c.Sections["index.directory"] = c.Sections["index.directory"].add(1, words, int64(ref.indexDir), 0)
+
+	return nil
+}
+
 // walkChunk adds the sections of a chunk to c from their heads alone.
-func walkChunk(c *ColumnUsage, ref *ColumnRef, count int, chunk []byte) {
+func walkChunk(c *ColumnUsage, ref *ColumnRef, count int, chunk []byte, groupWI bool) {
 	kind, enc, flags := ref.Kind, ref.enc, ref.flags
-	if flags&flagIndexed != 0 {
+	if flags&flagIndexed != 0 && !groupWI {
 		words, lists, _, ok := ref.indexShape(chunk)
 		if !ok || ref.bad {
 			c.Sections["unparsed"] = c.Sections["unparsed"].add(1, count, int64(len(chunk)), 0)
