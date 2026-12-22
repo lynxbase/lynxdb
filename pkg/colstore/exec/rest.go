@@ -87,9 +87,11 @@ func (f *fieldNames) id(path string) int32 {
 func (r *resolver) fields(x *execution, parts []*colstore.Handle, names *fieldNames, block int32, picks []placed) error {
 	loc := picks[0].loc >> 16
 	p := parts[loc>>28].Part
+	r.b.SetContext(x.ctx)
 	if err := p.OpenBlock(int(loc&(1<<28-1)), &r.b); err != nil {
 		return err
 	}
+	defer r.b.Release()
 	paths := p.Paths()
 	refs := r.b.Columns()
 	// Ask for dense non-hidden columns in full (every picked row holds them)
@@ -200,6 +202,7 @@ func (r *resolver) ahead(parts []*colstore.Handle, names *fieldNames, picks []pl
 	if !p.Shares() || p.OpenBlock(int(loc&(1<<28-1)), &r.b) != nil {
 		return
 	}
+	defer r.b.Release()
 	r.rows = r.rows[:0]
 	for _, pk := range picks {
 		r.rows = append(r.rows, uint32(pk.loc&0xFFFF))

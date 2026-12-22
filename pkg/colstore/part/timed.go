@@ -1155,7 +1155,12 @@ type timedValues struct {
 // an exception.
 // timedChunk returns the chunk of the timed column ref after its presence.
 func (b *Block) timedChunk(ref *ColumnRef) ([]byte, bool) {
-	return skipInlinePresence(ref, b.data[ref.off:ref.off+ref.length])
+	c, err := b.span(ref.off, ref.length)
+	if err != nil {
+		return nil, false
+	}
+
+	return skipInlinePresence(ref, c)
 }
 
 // readTimedHead reads the shape, the reference and the exceptions of a
@@ -1335,8 +1340,12 @@ func (v *timedValues) readRest(r *reader, count int, keep bool) ([]byte, bool) {
 // readTimed reads the timed column ref into v, following depth columns
 // already.
 func (b *Block) readTimed(ref *ColumnRef, v *timedValues, depth int) error {
-	chunk, ok := b.timedChunk(ref)
-	if !ok || !b.checked(ref, b.data[ref.off:ref.off+ref.length]) {
+	whole, err := b.chunk(ref)
+	if err != nil {
+		return err
+	}
+	chunk, ok := skipInlinePresence(ref, whole)
+	if !ok {
 		return ErrCorrupt
 	}
 	rest, ok := readTimedHead(chunk, ref.Count, v, true)
@@ -1344,7 +1353,6 @@ func (b *Block) readTimed(ref *ColumnRef, v *timedValues, depth int) error {
 		return ErrCorrupt
 	}
 	count := v.kept
-	var err error
 	if v.parts, rest, err = readInts(v.parts, rest, count, b.d); err != nil {
 		return err
 	}
@@ -1497,7 +1505,10 @@ func (v *timedValues) readLow(src []byte, count int, d *decodeScratch) ([]byte, 
 // valueRows returns the row of every value of the column ref, which has
 // gaps.
 func (b *Block) valueRows(ref *ColumnRef) ([]uint32, error) {
-	chunk := b.data[ref.off : ref.off+ref.length]
+	chunk, err := b.span(ref.off, ref.length)
+	if err != nil {
+		return nil, err
+	}
 	if _, err := b.readColPresence(ref, chunk, ref.Count, &b.present); err != nil {
 		return nil, err
 	}

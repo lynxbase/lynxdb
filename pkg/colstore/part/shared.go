@@ -1278,6 +1278,7 @@ func (w *Writer) copyChunks(src *Part, i int, data, ents []byte) error {
 	if err := src.OpenBlock(i, b); err != nil {
 		return err
 	}
+	defer b.Release()
 	order := w.order[:0]
 	for k := 0; k < len(ents)/dirEntrySize; k++ {
 		order = append(order, int32(k))

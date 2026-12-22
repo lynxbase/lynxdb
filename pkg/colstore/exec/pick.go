@@ -2,6 +2,7 @@ package exec
 
 import (
 	"cmp"
+	"context"
 	"slices"
 
 	"github.com/lynxbase/lynxdb/internal/querysort"
@@ -86,8 +87,20 @@ type resolveScratch struct {
 	cells  []cell
 }
 
-var resolvePool mem.Pool[resolveScratch]
-var pageDecoderPool mem.Pool[resolver]
+var resolvePool = mem.Pool[resolveScratch]{Reset: func(s *resolveScratch) bool {
+	for i := range s.rs {
+		s.rs[i].b.Release()
+		s.rs[i].b.SetContext(context.Background())
+	}
+
+	return true
+}}
+var pageDecoderPool = mem.Pool[resolver]{Reset: func(r *resolver) bool {
+	r.b.Release()
+	r.b.SetContext(context.Background())
+
+	return true
+}}
 
 // A decoder can keep whole integer streams and dictionary buffers for a
 // single selected value. Share decoders across projected pages as needed.
@@ -104,6 +117,7 @@ func (r *resolver) read(parts []*colstore.Handle, q *query, e *sexpr, picks []pl
 	if err := p.OpenBlock(int(block&(1<<28-1)), &r.b); err != nil {
 		return err
 	}
+	defer r.b.Release()
 	pathID, ok := p.PathID(q.paths[e.path])
 	// A row that holds values of several kinds gives the lowest.
 	for kind := vec.KindVariant; ok && kind >= vec.KindNull; kind-- {
@@ -250,6 +264,7 @@ func (x *execution) resolveColumns(snap *colstore.Snapshot, q *query, located []
 			} else {
 				r = &s.rs[slot]
 			}
+			r.b.SetContext(x.ctx)
 			return r.read(parts, q, e, picks[starts[i]:starts[i+1]], vals)
 		})
 		if err != nil {

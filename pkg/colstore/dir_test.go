@@ -589,3 +589,72 @@ func TestPartFileStagedLifecycle(t *testing.T) {
 	}
 	normal.Abort()
 }
+
+func TestOpenDirParallelOrderAndErrorCleanup(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "table")
+	d, err := OpenDir(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const numParts = 12
+	files := make([]*PartFile, numParts)
+	for i := range numParts {
+		files[i] = writePartFile(t, d, i*1000, 100, fmt.Sprintf("p%02d", i))
+	}
+	if _, err := d.Commit(files, nil); err != nil {
+		t.Fatal(err)
+	}
+	snap1 := d.Table().Snapshot()
+	wantMinTimes := make([]int64, len(snap1.Parts()))
+	for i, h := range snap1.Parts() {
+		wantMinTimes[i] = h.MinTime
+	}
+	snap1.Release()
+	if err := d.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reopening opens parts concurrently while preserving exact manifest handle order.
+	d2, err := OpenDir(path)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	snap2 := d2.Table().Snapshot()
+	if len(snap2.Parts()) != numParts {
+		t.Fatalf("reopened %d parts, want %d", len(snap2.Parts()), numParts)
+	}
+	for i, h := range snap2.Parts() {
+		if h.MinTime != wantMinTimes[i] {
+			t.Fatalf("part %d MinTime=%d, want %d (manifest order broken)", i, h.MinTime, wantMinTimes[i])
+		}
+		if h.Source() == nil {
+			t.Fatalf("part %d has nil PartSource", i)
+		}
+	}
+	snap2.Release()
+	if err := d2.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Corrupt one middle part's trailer and verify OpenDir returns ErrManifest
+	// naming that part while releasing all opened handles cleanly.
+	corruptName := files[numParts/2].name
+	corruptPath := filepath.Join(path, corruptName)
+	raw, err := os.ReadFile(corruptPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw[len(raw)-1] ^= 0xFF
+	if err := os.WriteFile(corruptPath, raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, err = OpenDir(path)
+	if !errors.Is(err, ErrManifest) {
+		t.Fatalf("OpenDir with corrupt part: got %v, want ErrManifest", err)
+	}
+	if !strings.Contains(err.Error(), corruptName) {
+		t.Fatalf("error %q does not name corrupt part %q", err, corruptName)
+	}
+}

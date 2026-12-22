@@ -245,18 +245,32 @@ type pageTable struct {
 }
 
 // parsePages parses the payload of a paged section into t, reusing its
-// slices, and reports whether it is sound: the table's checksum holds and
-// its sizes add up to the body.
-func parsePages(payload []byte, t *pageTable) bool {
-	src := payload
+// slices, and returns the byte offset of t.body within payload and whether
+// the section is sound: the table's checksum holds and its sizes add up to
+// the body.
+func parsePages(payload []byte, t *pageTable) (bodyOff uint32, ok bool) {
+	bodyOff, ok = parsePagesTable(payload, uint64(len(payload)), t)
+	if !ok {
+		return 0, false
+	}
+	t.body = payload[bodyOff:]
+
+	return bodyOff, true
+}
+
+// parsePagesTable parses the page table from the start of src (which may be a
+// prefix of a payload of payloadLen total bytes), verifies its checksum, and
+// checks that bodyOff + sum(t.sizes) == payloadLen.
+func parsePagesTable(src []byte, payloadLen uint64, t *pageTable) (bodyOff uint32, ok bool) {
+	orig := src
 	raw, n := binary.Uvarint(src)
 	if n <= 0 || raw > maxSectionSize {
-		return false
+		return 0, false
 	}
 	src = src[n:]
 	count, n := binary.Uvarint(src)
 	if n <= 0 || count == 0 || count > maxPages {
-		return false
+		return 0, false
 	}
 	src = src[n:]
 	t.raw = raw
@@ -264,7 +278,7 @@ func parsePages(payload []byte, t *pageTable) bool {
 	for i := uint64(0); i < 2*count; i++ {
 		v, n := binary.Uvarint(src)
 		if n <= 0 || v > maxSectionSize {
-			return false
+			return 0, false
 		}
 		src = src[n:]
 		if i < count {
@@ -274,22 +288,26 @@ func parsePages(payload []byte, t *pageTable) bool {
 		}
 	}
 	if len(src) < 4*int(count)+4 {
-		return false
+		return 0, false
 	}
 	for i := uint64(0); i < count; i++ {
 		t.crcs = append(t.crcs, binary.LittleEndian.Uint32(src[4*i:]))
 	}
-	tableLen := len(payload) - len(src) + 4*int(count)
-	if crc32.Checksum(payload[:tableLen], castagnoli) != binary.LittleEndian.Uint32(src[4*count:]) {
-		return false
+	tableLen := len(orig) - len(src) + 4*int(count)
+	if crc32.Checksum(orig[:tableLen], castagnoli) != binary.LittleEndian.Uint32(src[4*count:]) {
+		return 0, false
 	}
-	t.body = src[4*count+4:]
-	total := 0
-	for _, n := range t.sizes {
-		total += int(n)
+	off := uint64(tableLen + 4)
+	total := uint64(0)
+	for _, sz := range t.sizes {
+		total += uint64(sz)
 	}
+	if off+total != payloadLen {
+		return 0, false
+	}
+	t.body = nil
 
-	return total == len(t.body)
+	return uint32(off), true
 }
 
 // readPages decodes every page of the paged section at the start of src
@@ -297,7 +315,10 @@ func parsePages(payload []byte, t *pageTable) bool {
 // checksum of the chunk, which its reader takes, covers the pages read so.
 func readPages(src []byte, buf *[]byte, t *pageTable) (data, rest []byte, err error) {
 	payload, rest, stored, err := readBlob(src, buf)
-	if err != nil || !stored || !parsePages(payload, t) {
+	if err != nil || !stored {
+		return nil, nil, ErrCorrupt
+	}
+	if _, ok := parsePages(payload, t); !ok {
 		return nil, nil, ErrCorrupt
 	}
 	// The payload lies in src, so buf is free to take the pages.
@@ -413,14 +434,14 @@ func (b *Block) checkedFront(ref *ColumnRef, chunk []byte) bool {
 	return true
 }
 
-// checkedCodes reports whether the codes of the chunk of a dictionary column
-// match their checksum.
-func (b *Block) checkedCodes(ref *ColumnRef, chunk []byte) bool {
+// checkedCodesSlice reports whether the codes slice of a dictionary column
+// matches its checksum.
+func (b *Block) checkedCodesSlice(ref *ColumnRef, codes []byte) bool {
 	word, bit := soundBit(b.part.soundCodes, ref.slot)
 	if word.Load()&bit != 0 || b.part.sound[ref.slot>>6].Load()&bit != 0 {
 		return true
 	}
-	if crc32.Checksum(chunk[ref.head:], castagnoli) != ref.crc {
+	if crc32.Checksum(codes, castagnoli) != ref.crc {
 		return false
 	}
 	word.Or(bit)
@@ -439,11 +460,187 @@ func (b *Block) TextOf(ref *ColumnRef, ids []uint32, dst *vec.Column) (read, pag
 	if ref.bad || ref.flags&flagPaged == 0 || ref.Kind != vec.KindString {
 		return 0, 0, ErrCorrupt
 	}
-	if b.part.readAhead != nil {
-		b.spans = b.frontSpans(b.spans[:0], ref)
-		b.advise(b.spans)
+	if b.data != nil {
+		if b.part.readAhead != nil {
+			b.spans = b.frontSpans(b.spans[:0], ref)
+			b.advise(b.spans)
+		}
+		chunk := b.data[ref.off : ref.off+ref.length]
+
+		return b.textOfChunk(ref, chunk, ids, dst)
 	}
-	chunk := b.data[ref.off : ref.off+ref.length]
+
+	return b.textOfRemote(ref, ids, dst)
+}
+
+// textOfRemote implements TextOf over a remote PartSource, pinning only the
+// column front, page table header, and the specific pages holding ids.
+func (b *Block) textOfRemote(ref *ColumnRef, ids []uint32, dst *vec.Column) (read, pages int, err error) {
+	// If the full chunk is already pinned (e.g. via Ahead), reuse it directly.
+	if full, ok := b.findPinned(ref.off, ref.off+ref.length); ok {
+		return b.textOfChunk(ref, full, ids, dst)
+	}
+	// Pin front plus up to 4 KiB of the paged section header/table (max 64
+	// pages takes <= ~1.6 KiB).
+	const tableProbe = 4096
+	probeLen := min(ref.length, ref.front+tableProbe)
+	if probeLen < ref.front {
+		return 0, 0, ErrCorrupt
+	}
+	frontBuf, err := b.pinChecked(ref.off, probeLen, func(buf []byte) bool {
+		return b.checkedFront(ref, buf)
+	})
+	if err != nil {
+		return 0, 0, err
+	}
+	d := b.d
+	rest, values := frontBuf[:ref.front], ref.Count
+	var valid vec.Bitmap
+	if ref.flags&flagSparse != 0 {
+		if ref.enc == encDict {
+			var ok bool
+			if rest, ok = skipInlinePresence(ref, rest); !ok {
+				return 0, 0, ErrCorrupt
+			}
+		} else {
+			if rest, err = b.readColPresence(ref, rest, ref.Count, &d.valid); err != nil {
+				return 0, 0, err
+			}
+			valid = d.valid.Valid
+		}
+	}
+	if ref.enc == encDict {
+		size, n := binary.Uvarint(rest)
+		if n <= 0 || size < 2 || size > maxDictSize {
+			return 0, 0, ErrCorrupt
+		}
+		rest, values, valid = rest[n:], int(size), nil
+	}
+	lens, rest, err := readInts(d.ints, rest, values, d)
+	if err != nil || len(rest) != 0 {
+		return 0, 0, ErrCorrupt
+	}
+	d.ints = lens
+
+	// Parse stored blob header and page table at ref.off + ref.front.
+	afterFront := frontBuf[ref.front:]
+	head, hn := binary.Uvarint(afterFront)
+	if hn <= 0 || head&3 != blobStored {
+		return 0, 0, ErrCorrupt
+	}
+	payloadLen := head >> 2
+	if uint64(ref.front)+uint64(hn)+payloadLen > uint64(ref.length) {
+		return 0, 0, ErrCorrupt
+	}
+	t := &d.pages
+	bodyOff, ok := parsePagesTable(afterFront[hn:], payloadLen, t)
+	if !ok {
+		// Fall back to pinning the full chunk if the page table exceeded tableProbe
+		// or failed CRC and needs RangeInvalidator retry.
+		chunk, cerr := b.pinSpan(ref.off, ref.length)
+		if cerr != nil {
+			return 0, 0, cerr
+		}
+
+		return b.textOfChunk(ref, chunk, ids, dst)
+	}
+	bodyBase := ref.off + ref.front + uint32(hn) + bodyOff
+
+	vals := d.vals[:0]
+	v, row := 0, 0
+	for k, id := range ids {
+		if k > 0 && id <= ids[k-1] {
+			return 0, len(t.values), ErrCorrupt
+		}
+		if valid != nil {
+			v += bitsBetween(valid, row, int(id))
+			row = int(id)
+			vals = append(vals, uint32(v))
+		} else {
+			vals = append(vals, id)
+		}
+	}
+	d.vals = vals
+
+	// Coalesce only the pages holding vals and pin them via b.advise.
+	spans, first, k := b.spans[:0], 0, 0
+	at := bodyBase
+	for pg, n := range t.values {
+		end := first + int(n)
+		if k < len(vals) && int(vals[k]) < end {
+			spans = append(spans, [2]uint32{at, at + t.sizes[pg]})
+			for k < len(vals) && int(vals[k]) < end {
+				k++
+			}
+		}
+		first, at = end, at+t.sizes[pg]
+	}
+	b.spans = spans
+	b.advise(spans)
+
+	dst.Kind, dst.Rows, dst.Layout, dst.Valid = ref.Kind, len(ids), vec.Flat, nil
+	dst.Data, dst.Offsets = dst.Data[:0], append(dst.Offsets[:0], 0)
+	word, sound := &b.part.soundPages[ref.slot], b.part.sound[ref.slot>>6].Load()&(1<<(ref.slot&63)) != 0
+	first, k, at = 0, 0, bodyBase
+	for pg, n := range t.values {
+		pgSize := t.sizes[pg]
+		end := first + int(n)
+		if k == len(vals) || int(vals[k]) >= end {
+			first = end
+			at += pgSize
+
+			continue
+		}
+		if int(vals[k]) < first || end > values {
+			return read, len(t.values), ErrCorrupt
+		}
+		bit := uint64(1) << pg
+		wantCRC := t.crcs[pg]
+		section, perr := b.pinChecked(at, pgSize, func(sec []byte) bool {
+			if sound || word.Load()&bit != 0 {
+				return true
+			}
+			if crc32.Checksum(sec, castagnoli) != wantCRC {
+				return false
+			}
+			word.Or(bit)
+
+			return true
+		})
+		if perr != nil {
+			return read, len(t.values), perr
+		}
+		if d.page, err = appendPage(d.page[:0], section); err != nil {
+			return read, len(t.values), err
+		}
+		read++
+		size := int64(0)
+		for _, l := range lens[first:end] {
+			size += l
+		}
+		if size != int64(len(d.page)) {
+			return read, len(t.values), ErrCorrupt
+		}
+		off, from := int64(0), first
+		for ; k < len(vals) && int(vals[k]) < end; k++ {
+			pos := int(vals[k])
+			for ; from < pos; from++ {
+				off += lens[from]
+			}
+			dst.Data = append(dst.Data, d.page[off:off+lens[pos]]...)
+			dst.Offsets = append(dst.Offsets, uint32(len(dst.Data)))
+		}
+		first = end
+		at += pgSize
+	}
+	if k != len(vals) {
+		return read, len(t.values), ErrCorrupt
+	}
+
+	return read, len(t.values), nil
+}
+
+func (b *Block) textOfChunk(ref *ColumnRef, chunk []byte, ids []uint32, dst *vec.Column) (read, pages int, err error) {
 	if !b.checkedFront(ref, chunk) {
 		return 0, 0, ErrCorrupt
 	}
@@ -475,11 +672,16 @@ func (b *Block) TextOf(ref *ColumnRef, ids []uint32, dst *vec.Column) (read, pag
 		return 0, 0, err
 	}
 	d.ints = lens
-	payload, _, stored, err := readBlob(rest, nil)
+	payload, afterBlob, stored, err := readBlob(rest, nil)
 	t := &d.pages
-	if err != nil || !stored || !parsePages(payload, t) {
+	if err != nil || !stored {
 		return 0, 0, ErrCorrupt
 	}
+	bodyOff, ok := parsePages(payload, t)
+	if !ok {
+		return 0, 0, ErrCorrupt
+	}
+	frontBodyOff := uint32(len(chunk)-len(rest)) + uint32(len(rest)-len(afterBlob)-len(payload)) + bodyOff
 	// The value of each id: its row among the rows that hold one, for a
 	// sparse flat chunk.
 	vals := d.vals[:0]
@@ -501,7 +703,7 @@ func (b *Block) TextOf(ref *ColumnRef, ids []uint32, dst *vec.Column) (read, pag
 	// read, unless the whole chunk was.
 	if b.part.readAhead != nil && b.part.advised[ref.slot>>6].Load()&(1<<(ref.slot&63)) == 0 {
 		spans, first, k := b.spans[:0], 0, 0
-		at := uint32(cap(b.data) - cap(t.body))
+		at := ref.off + frontBodyOff
 		for pg, n := range t.values {
 			end := first + int(n)
 			if k < len(vals) && int(vals[k]) < end {
@@ -631,11 +833,13 @@ func bitsBetween(b vec.Bitmap, lo, hi int) int {
 // indexSpans appends to spans, once until the pages of the part are let go
 // of, the index of the words of the column of ref.
 func (b *Block) indexSpans(spans [][2]uint32, ref *ColumnRef) [][2]uint32 {
-	word, bit := soundBit(b.part.advisedIndex, ref.slot)
-	if word.Load()&bit != 0 {
-		return spans
+	if b.data != nil {
+		word, bit := soundBit(b.part.advisedIndex, ref.slot)
+		if word.Load()&bit != 0 {
+			return spans
+		}
+		word.Or(bit)
 	}
-	word.Or(bit)
 
 	return append(spans, [2]uint32{ref.off + ref.length, ref.off + ref.length + ref.index})
 }
@@ -658,11 +862,13 @@ func (b *Block) codesSpans(spans [][2]uint32, ref *ColumnRef) [][2]uint32 {
 	if ref.head >= ref.length {
 		return spans
 	}
-	word, bit := soundBit(b.part.advisedCodes, ref.slot)
-	if word.Load()&bit != 0 || b.part.advised[ref.slot>>6].Load()&bit != 0 {
-		return spans
+	if b.data != nil {
+		word, bit := soundBit(b.part.advisedCodes, ref.slot)
+		if word.Load()&bit != 0 || b.part.advised[ref.slot>>6].Load()&bit != 0 {
+			return spans
+		}
+		word.Or(bit)
 	}
-	word.Or(bit)
 
 	return append(spans, [2]uint32{ref.off + ref.head, ref.off + ref.length})
 }
@@ -673,12 +879,14 @@ func (b *Block) headSpans(spans [][2]uint32, ref *ColumnRef) [][2]uint32 {
 	if ref.enc != encDict || ref.head == 0 {
 		return spans
 	}
-	p := b.part
-	word, bit := soundBit(p.advisedHead, ref.slot)
-	if word.Load()&bit != 0 || p.advised[ref.slot>>6].Load()&bit != 0 {
-		return spans
+	if b.data != nil {
+		p := b.part
+		word, bit := soundBit(p.advisedHead, ref.slot)
+		if word.Load()&bit != 0 || p.advised[ref.slot>>6].Load()&bit != 0 {
+			return spans
+		}
+		word.Or(bit)
 	}
-	word.Or(bit)
 
 	return append(spans, [2]uint32{ref.off, ref.off + ref.head})
 }
@@ -686,36 +894,40 @@ func (b *Block) headSpans(spans [][2]uint32, ref *ColumnRef) [][2]uint32 {
 // presenceSpans appends to spans, once, the presence bytes of the sparse
 // column of ref.
 func (b *Block) presenceSpans(spans [][2]uint32, ref *ColumnRef) [][2]uint32 {
-	p := b.part
-	word, bit := soundBit(p.advisedPresence, ref.slot)
-	if word.Load()&bit != 0 {
-		return spans
+	if b.data != nil {
+		p := b.part
+		word, bit := soundBit(p.advisedPresence, ref.slot)
+		if word.Load()&bit != 0 {
+			return spans
+		}
+		if ref.flags&flagSharedPresence == 0 &&
+			(p.advised[ref.slot>>6].Load()&bit != 0 || p.advisedFront[ref.slot>>6].Load()&bit != 0 ||
+				p.advisedHead[ref.slot>>6].Load()&bit != 0) {
+			return spans
+		}
+		word.Or(bit)
 	}
-	if ref.flags&flagSharedPresence == 0 &&
-		(p.advised[ref.slot>>6].Load()&bit != 0 || p.advisedFront[ref.slot>>6].Load()&bit != 0 ||
-			p.advisedHead[ref.slot>>6].Load()&bit != 0) {
-		return spans
-	}
-	word.Or(bit)
 
 	return append(spans, [2]uint32{ref.presenceOff, ref.presenceOff + ref.presence})
 }
 
 // frontSpans appends to spans, once, the front of the chunk of ref.
 func (b *Block) frontSpans(spans [][2]uint32, ref *ColumnRef) [][2]uint32 {
-	p := b.part
-	word, bit := soundBit(p.advisedFront, ref.slot)
-	if word.Load()&bit != 0 || p.advised[ref.slot>>6].Load()&bit != 0 ||
-		ref.front <= ref.head && p.advisedHead[ref.slot>>6].Load()&bit != 0 {
-		return spans
+	if b.data != nil {
+		p := b.part
+		word, bit := soundBit(p.advisedFront, ref.slot)
+		if word.Load()&bit != 0 || p.advised[ref.slot>>6].Load()&bit != 0 ||
+			ref.front <= ref.head && p.advisedHead[ref.slot>>6].Load()&bit != 0 {
+			return spans
+		}
+		word.Or(bit)
 	}
-	word.Or(bit)
 
 	return append(spans, [2]uint32{ref.off, ref.off + ref.front})
 }
 
 // AheadSearch asks for the bytes that searching the columns in refs reads
-// first, in one request for each run of ranges that lie less than aheadGap
+// first, in one request for each run of ranges that lie less than CoalesceGap
 // apart, whatever their size: the index of words of an indexed column when its
 // index will be consulted (string columns when indexStrings is set, and
 // variant columns too when indexVariants is set), the dictionary at the start
@@ -723,7 +935,8 @@ func (b *Block) frontSpans(spans [][2]uint32, ref *ColumnRef) [][2]uint32 {
 // the full chunk otherwise.
 func (b *Block) AheadSearch(refs []*ColumnRef, indexStrings, indexVariants bool) {
 	p := b.part
-	if p.readAhead == nil || len(refs) == 0 {
+	remote := b.data == nil && p.source != nil
+	if (p.readAhead == nil && !remote) || len(refs) == 0 {
 		return
 	}
 	b.spans = b.spans[:0]
@@ -752,27 +965,55 @@ func (b *Block) AheadSearch(refs []*ColumnRef, indexStrings, indexVariants bool)
 		if ref.length == 0 {
 			continue
 		}
-		word, bit := soundBit(p.advised, ref.slot)
-		if word.Load()&bit != 0 {
-			continue
+		if !remote {
+			word, bit := soundBit(p.advised, ref.slot)
+			if word.Load()&bit != 0 {
+				continue
+			}
+			word.Or(bit)
 		}
-		word.Or(bit)
 		b.spans = append(b.spans, [2]uint32{ref.off, ref.off + ref.length})
 	}
 	b.advise(b.spans)
 }
 
 // advise asks for the spans of the block, sorted and joined across small
-// gaps, each as one read.
+// gaps, each as one read. On remote PartSource parts, coalesced runs are
+// pinned into b.pins so subsequent chunk reads hit in-memory slices.
 func (b *Block) advise(spans [][2]uint32) {
 	p := b.part
-	if b.noAhead || p.readAhead == nil || len(spans) == 0 {
+	if b.noAhead || len(spans) == 0 {
 		return
 	}
+	remote := b.data == nil && p.source != nil
+	if p.readAhead == nil && !remote {
+		return
+	}
+	gap := uint32(p.coalesceGap())
 	slices.SortFunc(spans, func(x, y [2]uint32) int { return cmp.Compare(x[0], y[0]) })
+	if remote {
+		maxSpan := uint32(p.maxReadSize())
+		for i := 0; i < len(spans); {
+			from, to := spans[i][0], spans[i][1]
+			for i++; i < len(spans) && spans[i][0] <= to+gap; i++ {
+				nextTo := max(to, spans[i][1])
+				if maxSpan > 0 && nextTo-from > maxSpan {
+					break
+				}
+				to = nextTo
+			}
+			if to > from {
+				if _, err := b.pinSpan(from, to-from); err != nil {
+					return
+				}
+			}
+		}
+
+		return
+	}
 	for i := 0; i < len(spans); {
 		from, to := spans[i][0], spans[i][1]
-		for i++; i < len(spans) && spans[i][0] <= to+aheadGap; i++ {
+		for i++; i < len(spans) && spans[i][0] <= to+gap; i++ {
 			to = max(to, spans[i][1])
 		}
 		p.readAhead(b.start+int(from), int(to-from))

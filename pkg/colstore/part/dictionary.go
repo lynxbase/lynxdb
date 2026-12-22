@@ -3,6 +3,7 @@ package part
 import (
 	"bytes"
 	"cmp"
+	"context"
 	"encoding/binary"
 	"hash/crc32"
 	"math/bits"
@@ -80,6 +81,8 @@ type Dictionary struct {
 	exceptions                            int
 	head                                  []byte
 	data                                  []byte
+	source                                PartSource
+	policy                                *IOPolicy
 	reader                                packedReader
 	scratch                               packScratch
 	// sound has a bit for every page whose checksum was seen to match
@@ -187,10 +190,41 @@ func (d *Dictionary) bind(data []byte) {
 	d.reader.codes = d.data[:d.slotsLen]
 }
 
+func (d *Dictionary) wholeDictRatio() float64 {
+	if d.policy != nil && d.policy.WholeDictRatio > 0 {
+		return d.policy.WholeDictRatio
+	}
+
+	return 1.0 / sharedAhead
+}
+
+func (d *Dictionary) coalesceGap() uint64 {
+	if d.policy != nil && d.policy.CoalesceGap > 0 {
+		return uint64(d.policy.CoalesceGap)
+	}
+
+	return aheadGap
+}
+
+func (d *Dictionary) macroPageSize() uint64 {
+	if d.policy != nil && d.policy.DictMacroPageSize > dictPage {
+		return uint64(d.policy.DictMacroPageSize)
+	}
+
+	return dictPage
+}
+
 // ahead asks for the sections of the dictionary ahead of reads of many of
 // its strings, once until the pages of the part are let go of.
 func (d *Dictionary) ahead() {
-	if d.readAhead == nil || d.asked.Load() || d.asked.Swap(true) {
+	if d.readAhead == nil {
+		if d.data == nil && d.source != nil && !d.asked.Load() && !d.asked.Swap(true) {
+			d.source.PrefetchRanges(context.Background(), []ByteRange{{Off: int64(d.off), Len: int64(d.size)}})
+		}
+
+		return
+	}
+	if d.asked.Load() || d.asked.Swap(true) {
 		return
 	}
 	d.readAhead(int(d.off), int(d.size))
@@ -199,7 +233,15 @@ func (d *Dictionary) ahead() {
 // advise asks for the sections of the dictionary unconditionally, so a merge
 // prefetches pages that the kernel may have evicted since an earlier read.
 func (d *Dictionary) advise() {
-	if d.readAhead == nil || d.size == 0 {
+	if d.size == 0 {
+		return
+	}
+	if d.readAhead == nil {
+		if d.data == nil && d.source != nil {
+			d.asked.Store(true)
+			d.source.PrefetchRanges(context.Background(), []ByteRange{{Off: int64(d.off), Len: int64(d.size)}})
+		}
+
 		return
 	}
 	d.asked.Store(true)
@@ -208,9 +250,9 @@ func (d *Dictionary) advise() {
 
 // Ahead asks for the sections of the dictionary ahead of reads of the
 // strings of n of its codes, when those, each on a page of its own at
-// worst, may lie on more than one page in sharedAhead of the dictionary's.
+// worst, may lie on more than WholeDictRatio of the dictionary's bytes.
 func (d *Dictionary) Ahead(n int) {
-	if uint64(n)*dictPage*sharedAhead >= d.dataLen {
+	if float64(uint64(n)*dictPage) >= float64(d.dataLen)*d.wholeDictRatio() {
 		d.ahead()
 	}
 }
@@ -221,9 +263,10 @@ func (d *Dictionary) Ahead(n int) {
 // asked for so before, and those read since the last Recheck, which it
 // takes to be in memory, and uses spans as its scratch.
 func (d *Dictionary) aheadOf(codes []uint32, spans [][2]uint32) [][2]uint32 {
-	if d.readAhead == nil || d.asked.Load() {
+	if d.data == nil || d.readAhead == nil || d.asked.Load() {
 		return spans
 	}
+	gapPages := uint32(max(1, d.coalesceGap()/dictPage))
 	spans = spans[:0]
 	add := func(off, n uint64) {
 		for pg := off / dictPage; pg <= (off+n-1)/dictPage && pg < uint64(len(d.sound))*64; pg++ {
@@ -237,7 +280,7 @@ func (d *Dictionary) aheadOf(codes []uint32, spans [][2]uint32) [][2]uint32 {
 		slices.SortFunc(spans, func(x, y [2]uint32) int { return cmp.Compare(x[0], y[0]) })
 		for i := 0; i < len(spans); {
 			from, to := spans[i][0], spans[i][1]
-			for i++; i < len(spans) && spans[i][0] <= to+aheadGap/dictPage; i++ {
+			for i++; i < len(spans) && spans[i][0] <= to+gapPages; i++ {
 				to = max(to, spans[i][1])
 			}
 			end := min(uint64(to)*dictPage, d.size)
@@ -310,6 +353,9 @@ func (d *Dictionary) AppendOdd(dst, codes []uint32) ([]uint32, error) {
 	count := uint64(d.exceptions)
 	if count == 0 {
 		return dst, nil
+	}
+	if d.data == nil {
+		return d.appendOddRemote(context.Background(), dst, codes)
 	}
 	base := d.slotsLen
 	if !d.checked(base, 4*count) {
@@ -551,12 +597,205 @@ func (d *Dictionary) code(i int) (uint32, error) {
 // Value appends the string of code to dst. It reads the pages of the part
 // that hold that string and no others.
 func (d *Dictionary) Value(dst []byte, code uint32) ([]byte, error) {
+	if d.data == nil {
+		return d.ValueContext(context.Background(), dst, code)
+	}
 	i, err := d.index(code)
 	if err != nil {
 		return dst, err
 	}
 
 	return d.entry(dst, i)
+}
+
+// ValueContext is Value bound to ctx for remote PartSource dictionaries.
+func (d *Dictionary) ValueContext(ctx context.Context, dst []byte, code uint32) ([]byte, error) {
+	if d.data != nil {
+		return d.Value(dst, code)
+	}
+	if d.source == nil {
+		return dst, ErrCorrupt
+	}
+	if d.size <= 4<<20 {
+		for attempt := range 2 {
+			view, err := d.pinWhole(ctx)
+			if err != nil {
+				return dst, err
+			}
+			var v Dictionary
+			d.initBoundView(&v, view.Data)
+			out, err := v.Value(dst, code)
+			view.Release()
+			if err == nil {
+				return out, nil
+			}
+			if attempt == 0 && err == ErrCorrupt {
+				if inv, ok := d.source.(RangeInvalidator); ok {
+					inv.InvalidateRange(int64(d.off), int64(d.size))
+
+					continue
+				}
+			}
+
+			return dst, err
+		}
+
+		return dst, ErrCorrupt
+	}
+
+	return d.valueRemoteMacro(ctx, dst, code)
+}
+
+func (d *Dictionary) pinDictSlice(ctx context.Context, off, length uint64) ([]byte, SectionView, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if off+length > d.dataLen {
+		return nil, SectionView{}, ErrCorrupt
+	}
+	macro := d.macroPageSize()
+	if macro < dictPage {
+		macro = dictPage
+	}
+	macro = ((macro + dictPage - 1) / dictPage) * dictPage
+	start := (off / macro) * macro
+	end := min(((off+length+macro-1)/macro)*macro, d.dataLen)
+	firstPg := off / dictPage
+	lastPg := (off + length - 1) / dictPage
+	for attempt := range 2 {
+		view, err := d.source.PinRange(ctx, int64(d.off+start), int64(end-start))
+		if err != nil {
+			return nil, SectionView{}, err
+		}
+		if uint64(len(view.Data)) != end-start {
+			view.Release()
+
+			return nil, SectionView{}, ErrCorrupt
+		}
+		needCheck := false
+		for pg := firstPg; pg <= lastPg; pg++ {
+			if d.sound[pg>>6].Load()>>(pg&63)&1 == 0 {
+				needCheck = true
+
+				break
+			}
+		}
+		if !needCheck {
+			return view.Data[off-start : off-start+length], view, nil
+		}
+		crcOff := d.off + d.dataLen + 4*firstPg
+		crcLen := 4 * (lastPg - firstPg + 1)
+		crcView, cerr := d.source.PinRange(ctx, int64(crcOff), int64(crcLen))
+		if cerr != nil {
+			view.Release()
+
+			return nil, SectionView{}, cerr
+		}
+		corrupt := uint64(len(crcView.Data)) != crcLen
+		for pg := firstPg; !corrupt && pg <= lastPg; pg++ {
+			if d.sound[pg>>6].Load()>>(pg&63)&1 != 0 {
+				continue
+			}
+			pgStart := pg * dictPage
+			pgEnd := min((pg+1)*dictPage, d.dataLen)
+			page := view.Data[pgStart-start : pgEnd-start]
+			want := binary.LittleEndian.Uint32(crcView.Data[4*(pg-firstPg):])
+			if crc32.Checksum(page, castagnoli) != want {
+				corrupt = true
+
+				break
+			}
+			d.sound[pg>>6].Or(1 << (pg & 63))
+		}
+		crcView.Release()
+		if !corrupt {
+			return view.Data[off-start : off-start+length], view, nil
+		}
+		view.Release()
+		if attempt == 0 {
+			if inv, ok := d.source.(RangeInvalidator); ok {
+				inv.InvalidateRange(int64(d.off+start), int64(end-start))
+				inv.InvalidateRange(int64(crcOff), int64(crcLen))
+
+				continue
+			}
+		}
+
+		return nil, SectionView{}, ErrCorrupt
+	}
+
+	return nil, SectionView{}, ErrCorrupt
+}
+
+func (d *Dictionary) valueRemoteMacro(ctx context.Context, dst []byte, code uint32) ([]byte, error) {
+	i := int(code)
+	if d.liveLen == 0 {
+		if i >= d.stored {
+			return dst, ErrCorrupt
+		}
+	} else {
+		if i >= d.codes {
+			return dst, ErrCorrupt
+		}
+		live := d.slotsLen + d.exceptLen
+		block := uint64(code) / liveBlock
+		word := uint64(code) >> 6
+		wStart := block * (liveBlock / 64)
+		wordsBytes, wv, err := d.pinDictSlice(ctx, live+8*wStart, 8*(word-wStart+1))
+		if err != nil {
+			return dst, err
+		}
+		w := binary.LittleEndian.Uint64(wordsBytes[8*(word-wStart):])
+		if w>>(code&63)&1 == 0 {
+			wv.Release()
+
+			return dst, ErrCorrupt
+		}
+		var n uint64
+		for k := uint64(0); k < word-wStart; k++ {
+			n += uint64(bits.OnesCount64(binary.LittleEndian.Uint64(wordsBytes[8*k:])))
+		}
+		wv.Release()
+		beforeBytes, bv, err := d.pinDictSlice(ctx, live+8*uint64((d.codes+63)/64)+4*block, 4)
+		if err != nil {
+			return dst, err
+		}
+		n += uint64(binary.LittleEndian.Uint32(beforeBytes))
+		bv.Release()
+		i = int(n) + bits.OnesCount64(w&(1<<(code&63)-1))
+	}
+	r := d.reader
+	bit := uint64(i) * uint64(r.slot)
+	at := bit >> 3
+	span := min(uint64(r.slot+7)/8+8, d.slotsLen-at)
+	slotBytes, sv, err := d.pinDictSlice(ctx, at, span)
+	if err != nil {
+		return dst, err
+	}
+	defer sv.Release()
+	if r.lead != 0 && slotBytes[0]>>(bit&7)&1 != 0 {
+		// Exception string: rare path, fall back to pinning exception region.
+		view, err := d.pinWhole(ctx)
+		if err != nil {
+			return dst, err
+		}
+		defer view.Release()
+		var v Dictionary
+		d.initBoundView(&v, view.Data)
+
+		return v.exception(dst, i)
+	}
+	// Unpack slot i directly from slotBytes by shifting bit offset to bit&7.
+	n := len(dst)
+	if cap(dst)-n < r.stride {
+		dst = append(dst, r.template...)
+	} else {
+		dst = dst[:n+r.stride]
+	}
+	r.codes = slotBytes
+	r.putBit(dst[n:], int(bit&7))
+
+	return dst, nil
 }
 
 // findBuffers holds the strings that searches of dictionaries compare.
@@ -566,6 +805,9 @@ var findBuffers = sync.Pool{New: func() any { return new([]byte) }}
 // halves the dictionary until it has found the place of value, so it reads
 // about as many pages as the number of strings has bits, not the dictionary.
 func (d *Dictionary) Find(value []byte) (code uint32, ok bool, err error) {
+	if d.data == nil {
+		return d.FindContext(context.Background(), value)
+	}
 	buf := findBuffers.Get().(*[]byte)
 	defer findBuffers.Put(buf)
 	lo, hi := 0, d.stored
@@ -587,6 +829,131 @@ func (d *Dictionary) Find(value []byte) (code uint32, ok bool, err error) {
 	}
 
 	return 0, false, nil
+}
+
+// FindContext is Find bound to ctx for remote PartSource dictionaries.
+func (d *Dictionary) FindContext(ctx context.Context, value []byte) (code uint32, ok bool, err error) {
+	if d.data != nil {
+		return d.Find(value)
+	}
+	if d.source == nil {
+		return 0, false, ErrCorrupt
+	}
+	view, err := d.pinWhole(ctx)
+	if err != nil {
+		return 0, false, err
+	}
+	defer view.Release()
+	var v Dictionary
+	d.initBoundView(&v, view.Data)
+
+	return v.Find(value)
+}
+
+// initBoundView initializes dst as a temporary view of d bound to pinned
+// dictionary bytes data, sharing d's atomic sound/wanted slices.
+func (d *Dictionary) initBoundView(dst *Dictionary, data []byte) {
+	dst.pathID = d.pathID
+	dst.codes = d.codes
+	dst.stored = d.stored
+	dst.values = d.values
+	dst.flat = d.flat
+	dst.off = d.off
+	dst.size = d.size
+	dst.slotsLen = d.slotsLen
+	dst.exceptLen = d.exceptLen
+	dst.liveLen = d.liveLen
+	dst.dataLen = d.dataLen
+	dst.exceptions = d.exceptions
+	dst.head = d.head
+	dst.data = data
+	dst.source = d.source
+	dst.policy = d.policy
+	dst.reader = d.reader
+	dst.reader.codes = data[:d.slotsLen]
+	dst.sound = d.sound
+	dst.wanted = d.wanted
+	dst.readAhead = d.readAhead
+}
+
+func (d *Dictionary) pinWhole(ctx context.Context) (SectionView, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	view, err := d.source.PinRange(ctx, int64(d.off), int64(d.size))
+	if err != nil {
+		return SectionView{}, err
+	}
+	if uint64(len(view.Data)) != d.size {
+		view.Release()
+
+		return SectionView{}, ErrCorrupt
+	}
+
+	return view, nil
+}
+
+func (d *Dictionary) fillContext(ctx context.Context, dst *vec.Column, codes []uint32, sparse bool, rows int) error {
+	if d.data != nil {
+		return d.fill(dst, codes, sparse, rows)
+	}
+	if d.source == nil {
+		return ErrCorrupt
+	}
+	for attempt := range 2 {
+		view, err := d.pinWhole(ctx)
+		if err != nil {
+			return err
+		}
+		var v Dictionary
+		d.initBoundView(&v, view.Data)
+		err = v.fill(dst, codes, sparse, rows)
+		view.Release()
+		if err == nil {
+			return nil
+		}
+		if attempt == 0 && err == ErrCorrupt {
+			if inv, ok := d.source.(RangeInvalidator); ok {
+				inv.InvalidateRange(int64(d.off), int64(d.size))
+
+				continue
+			}
+		}
+
+		return err
+	}
+
+	return ErrCorrupt
+}
+
+func (d *Dictionary) appendOddRemote(ctx context.Context, dst, codes []uint32) ([]uint32, error) {
+	if d.source == nil {
+		return dst, ErrCorrupt
+	}
+	view, err := d.pinWhole(ctx)
+	if err != nil {
+		return dst, err
+	}
+	defer view.Release()
+	var v Dictionary
+	d.initBoundView(&v, view.Data)
+
+	return v.AppendOdd(dst, codes)
+}
+
+func (d *Dictionary) widestEntryRemote(ctx context.Context) (int64, error) {
+	if d.source == nil {
+		return 0, ErrCorrupt
+	}
+	view, err := d.pinWhole(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer view.Release()
+	var v Dictionary
+	d.initBoundView(&v, view.Data)
+
+	return v.widestEntry()
 }
 
 // entryStats gathers, over the strings of a dictionary, what packing those

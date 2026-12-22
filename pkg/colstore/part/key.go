@@ -582,6 +582,7 @@ func sampleRows(parts []*Part, stride int, budget MergeBudget) ([]keySample, boo
 			defer wg.Done()
 			defer panics.Recover(func(error) { failed.Store(true) })
 			var blk Block
+			defer blk.Release()
 			var keys BlockKeys
 			var times vec.Column
 			var ends []int

@@ -1,6 +1,7 @@
 package part
 
 import (
+	"context"
 	"encoding/binary"
 	"math"
 	"slices"
@@ -57,6 +58,7 @@ func EstimateMergeRange(srcs []*Part, lo, hi []byte, dictionary bool) (MergeEsti
 // Part dictionaries reserve their own bytes when the writer plans them.
 func EstimateMergeBounds(srcs []*Part, lo, hi Bound, dictionary bool) (MergeEstimate, error) {
 	var b Block
+	defer b.Release()
 	var slots [kindGroups][]mergeSlot
 	var estimate MergeEstimate
 	var scratch int64
@@ -207,9 +209,9 @@ func (s *mergeSlot) include(b *Block, ref *ColumnRef, key, dictionary bool, widt
 			expanded = size
 		}
 	case encDict:
-		head := b.data[ref.off : ref.off+ref.head]
-		if !b.checkedHead(ref, head) {
-			return 0, ErrCorrupt
+		head, err := b.headSpan(ref)
+		if err != nil {
+			return 0, err
 		}
 		chunk, ok := skipInlinePresence(ref, head)
 		entries, used := binary.Uvarint(chunk)
@@ -245,6 +247,9 @@ func (s *mergeSlot) include(b *Block, ref *ColumnRef, key, dictionary bool, widt
 
 // widestEntry reads just the ends of the dictionary's exception strings.
 func (d *Dictionary) widestEntry() (int64, error) {
+	if d.data == nil {
+		return d.widestEntryRemote(context.Background())
+	}
 	offset, length := d.slotsLen+4*uint64(d.exceptions), 4*(uint64(d.exceptions)+1)
 	if !d.checked(offset, length) {
 		return 0, ErrCorrupt

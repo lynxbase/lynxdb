@@ -1,6 +1,7 @@
 package part
 
 import (
+	"bytes"
 	"fmt"
 	"math/rand"
 	"slices"
@@ -177,7 +178,10 @@ func (b *Block) pages(ref *ColumnRef, t *pageTable) error {
 	}
 	chunk := b.data[ref.off+ref.front : ref.off+ref.length]
 	payload, _, stored, err := readBlob(chunk, nil)
-	if err != nil || !stored || !parsePages(payload, t) {
+	if err != nil || !stored {
+		return ErrCorrupt
+	}
+	if _, ok := parsePages(payload, t); !ok {
 		return ErrCorrupt
 	}
 
@@ -334,8 +338,120 @@ func TestPagedSectionsOfMorePagesThanAColumnHoldsAreCorrupt(t *testing.T) {
 		if err != nil || !stored {
 			t.Fatalf("%d pages: %v", pages, err)
 		}
-		if ok := parsePages(payload, new(pageTable)); ok != (pages <= maxPages) {
+		if _, ok := parsePages(payload, new(pageTable)); ok != (pages <= maxPages) {
 			t.Errorf("a section of %d pages parses %v", pages, ok)
 		}
 	}
+}
+
+// TestTextOfDisjointSliceOffsets verifies that TextOf and decodePagedRows
+// compute exact block-relative read-ahead spans without relying on t.body
+// sharing the backing array or capacity of b.data.
+func TestTextOfDisjointSliceOffsets(t *testing.T) {
+	t.Parallel()
+	p := buildTuned(t, pagedDocs(20000), 16384, Options{}, smallPages)
+	var b Block
+	if err := p.OpenBlock(0, &b); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"text", "sparse", "dict"} {
+		id, ok := p.PathID(name)
+		if !ok {
+			t.Fatalf("missing path %q", name)
+		}
+		ref, ok := b.Column(id, vec.KindString)
+		if !ok || ref.flags&flagPaged == 0 {
+			t.Fatalf("column %q not paged", name)
+		}
+		var pt pageTable
+		if err := b.pages(ref, &pt); err != nil || (len(pt.values) < 2 && ref.enc != encDict) || len(pt.values) == 0 {
+			t.Fatalf("%s: %d pages, err=%v", name, len(pt.values), err)
+		}
+		ids := []uint32{0}
+		if len(pt.values) >= 2 {
+			ids = append(ids, pt.values[0])
+		}
+		if ref.flags&flagSparse != 0 && ref.enc == encFlat {
+			var pres vec.Column
+			if err := b.DecodePresence(ref, &pres); err != nil {
+				t.Fatal(err)
+			}
+			ids = ids[:0]
+			seen := 0
+			for r := 0; r < b.Rows; r++ {
+				if !pres.IsValid(r) {
+					continue
+				}
+				if seen == 0 || seen == int(pt.values[0]) {
+					ids = append(ids, uint32(r))
+				}
+				seen++
+			}
+		}
+
+		// Capture read-ahead spans using b.data directly.
+		var directAsked [][2]int
+		p.ForgetReadAhead()
+		p.SetReadAhead(func(off, n int) { directAsked = append(directAsked, [2]int{off, off + n}) })
+		directAsked = directAsked[:0]
+		var wantCol vec.Column
+		wantRead, wantPages, err := b.TextOf(ref, ids, &wantCol)
+		if err != nil {
+			t.Fatalf("%s direct TextOf: %v", name, err)
+		}
+
+		// Run textOfChunk with a freshly cloned chunk having a disjoint backing
+		// array and larger capacity than b.data (which previously underflowed
+		// uint32(cap(b.data) - cap(t.body))).
+		orig := b.data[ref.off : ref.off+ref.length]
+		disjoint := make([]byte, len(orig), len(b.data)+len(orig)+4096)
+		copy(disjoint, orig)
+
+		var disjointAsked [][2]int
+		p.ForgetReadAhead()
+		p.SetReadAhead(func(off, n int) { disjointAsked = append(disjointAsked, [2]int{off, off + n}) })
+		disjointAsked = disjointAsked[:0]
+		var gotCol vec.Column
+		gotRead, gotPages, err := b.textOfChunk(ref, disjoint, ids, &gotCol)
+		if err != nil {
+			t.Fatalf("%s disjoint textOfChunk: %v", name, err)
+		}
+		if gotRead != wantRead || gotPages != wantPages {
+			t.Fatalf("%s: read/pages = %d/%d, want %d/%d", name, gotRead, gotPages, wantRead, wantPages)
+		}
+		if !bytes.Equal(gotCol.Data, wantCol.Data) || !slices.Equal(gotCol.Offsets, wantCol.Offsets) {
+			t.Fatalf("%s: disjoint TextOf data differs from direct", name)
+		}
+		if len(disjointAsked) == 0 {
+			t.Fatalf("%s: expected non-empty read-ahead spans", name)
+		}
+		// Compare the page spans (directAsked includes frontSpans from TextOf).
+		directPageSpans := directAsked[len(directAsked)-len(disjointAsked):]
+		if !slices.Equal(disjointAsked, directPageSpans) {
+			t.Fatalf("%s: disjoint spans %v != direct page spans %v", name, disjointAsked, directPageSpans)
+		}
+		for _, sp := range disjointAsked {
+			if sp[0] < b.start+int(ref.off) || sp[1] > b.start+int(ref.off+ref.length) {
+				t.Fatalf("%s: span %v out of chunk bounds [%d, %d]", name, sp, b.start+int(ref.off), b.start+int(ref.off+ref.length))
+			}
+		}
+
+		// Also verify decodePagedRows on flat paged columns.
+		if ref.enc == encFlat {
+			p.ForgetReadAhead()
+			var pagedRows, fullCol vec.Column
+			if err := b.Decode(ref, &fullCol); err != nil {
+				t.Fatal(err)
+			}
+			if err := b.decodePagedRows(ref, ids, &pagedRows); err != nil {
+				t.Fatalf("%s decodePagedRows: %v", name, err)
+			}
+			for _, r := range ids {
+				if !bytes.Equal(pagedRows.Bytes(int(r)), fullCol.Bytes(int(r))) {
+					t.Fatalf("%s row %d differs in decodePagedRows", name, r)
+				}
+			}
+		}
+	}
+	p.SetReadAhead(nil)
 }

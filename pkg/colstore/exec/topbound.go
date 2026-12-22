@@ -2,6 +2,7 @@ package exec
 
 import (
 	"bytes"
+	"context"
 	"math"
 	"strings"
 	"sync"
@@ -80,7 +81,12 @@ func (q *query) planRowTop() {
 	}
 }
 
-var probeBlockPool mem.Pool[part.Block]
+var probeBlockPool = mem.Pool[part.Block]{Reset: func(b *part.Block) bool {
+	b.Release()
+	b.SetContext(context.Background())
+
+	return true
+}}
 
 // probeLeadColumn inspects footer metadata and at most the earliest and newest
 // block directories for path to report:
@@ -129,7 +135,10 @@ func (q *query) probeLeadColumn(path int, wantKind, castKind vec.Kind, o orderSp
 	}
 
 	blk := probeBlockPool.Get()
-	defer probeBlockPool.Put(blk)
+	defer func() {
+		blk.Release()
+		probeBlockPool.Put(blk)
+	}()
 
 	if err := earliest.OpenBlock(0, blk); err != nil {
 		return false, false

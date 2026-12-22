@@ -820,6 +820,7 @@ func (ow *orderedWorker) fromPresence(c *orderedCursor, p *part.Part, i int, b *
 	if err := p.OpenBlock(i, b); err != nil {
 		return false, false, err
 	}
+	defer b.Release()
 	w.open(p, b)
 	var rows int
 	switch w.decide(o.residual) {
@@ -891,6 +892,7 @@ func (ow *orderedWorker) fromEntries(c *orderedCursor, p *part.Part, i int, b *p
 	if err := p.OpenBlock(i, b); err != nil {
 		return false, err
 	}
+	defer b.Release()
 	ref, ok := b.Column(id, vec.KindString)
 	if !ok || ref.Count != b.Rows {
 		return false, nil

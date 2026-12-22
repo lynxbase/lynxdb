@@ -296,6 +296,7 @@ var mergerPool = mem.Pool[merger]{Reset: func(m *merger) bool {
 		}
 		m.cursors[i] = nil
 	}
+	m.last.Release()
 	if m.out != nil {
 		shred.Put(m.out)
 	}
@@ -336,8 +337,9 @@ type mergeCursor struct {
 	// taken counts the rows of the part written to the output.
 	taken uint64
 
-	blk  Block
-	refs []ColumnRef
+	blk       Block
+	blockView SectionView
+	refs      []ColumnRef
 	// cols holds the decoded column of each column of the block, taken
 	// from bufs, which keeps apart the columns of each group of kinds.
 	cols    []*mergeColumn
@@ -438,6 +440,8 @@ var cursorPool = mem.Pool[mergeCursor]{Reset: func(c *mergeCursor) bool {
 	if retained > maxCursorBytes {
 		return false
 	}
+	c.blockView.Release()
+	c.blk.Release()
 	c.part, c.key, c.times, c.refs, c.done, c.state = nil, nil, nil, nil, false, cursorBound
 	c.prefetched, c.prefetchedGroup, c.started = 0, -1, false
 	clear(c.cols)
@@ -479,6 +483,9 @@ func (p *Part) upperKey(i int) []byte {
 
 // advance moves the cursor to its next block without decoding it.
 func (c *mergeCursor) advance(m *merger) {
+	c.blockView.Release()
+	c.blk.Release()
+	c.blk.data = nil
 	c.block++
 	p := c.part
 	if c.block >= c.endBlock || blockAtLeast(p, c.block, m.hi) {
@@ -630,6 +637,7 @@ func (c *mergeCursor) decodeWith(blk *Block, j int) error {
 const maxDecodeBlockBytes = 8 << 20
 
 var decodeBlockPool = mem.Pool[Block]{Reset: func(b *Block) bool {
+	b.Release()
 	b.part, b.data, b.dir, b.stats, b.cols, b.parsed = nil, nil, nil, nil, nil, nil
 	b.space, b.d, b.noAhead = nil, nil, false
 	d := &b.ownD
@@ -646,8 +654,22 @@ var decodeBlockPool = mem.Pool[Block]{Reset: func(b *Block) bool {
 // the cursor on its first row inside the merged range, if it has one.
 func (c *mergeCursor) decodeKeys(m *merger) error {
 	p := c.part
+	c.blockView.Release()
 	if err := p.OpenBlock(c.block, &c.blk); err != nil {
 		return err
+	}
+	if p.blocks == nil && c.blk.length > 0 {
+		view, err := p.source.PinRange(c.blk.context(), int64(c.blk.start), int64(c.blk.length))
+		if err != nil {
+			return err
+		}
+		if uint64(len(view.Data)) != uint64(c.blk.length) {
+			view.Release()
+
+			return ErrCorrupt
+		}
+		c.blockView = view
+		c.blk.data = view.Data
 	}
 	c.refs = c.blk.Columns()
 	n := len(c.refs)
@@ -901,7 +923,7 @@ func (c *mergeCursor) runDecodeJobs(acquireCore func() (func(), bool), decodeByt
 	for k := 1; k < numWorkers; k++ {
 		wb := decodeBlockPool.Get()
 		wb.Rows, wb.MinTime, wb.MaxTime = c.blk.Rows, c.blk.MinTime, c.blk.MaxTime
-		wb.part, wb.index, wb.start = c.blk.part, c.blk.index, c.blk.start
+		wb.part, wb.index, wb.start, wb.length = c.blk.part, c.blk.index, c.blk.start, c.blk.length
 		wb.data, wb.dir, wb.stats = c.blk.data, c.blk.dir, c.blk.stats
 		wb.slot, wb.noAhead = c.blk.slot, true
 		wb.d = &wb.ownD
