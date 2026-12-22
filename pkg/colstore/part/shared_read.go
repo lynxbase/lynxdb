@@ -30,13 +30,15 @@ func (b *Block) DecodeShared(ref *ColumnRef, dst *vec.Column, codes []uint32) ([
 		return codes, ErrCorrupt
 	}
 	d, ok := b.part.Dictionary(ref.PathID)
-	chunk := b.data[ref.off : ref.off+ref.length]
-	if !ok || !b.checked(ref, chunk) {
+	if !ok {
 		return codes, ErrCorrupt
+	}
+	chunk, err := b.chunk(ref)
+	if err != nil {
+		return codes, err
 	}
 	dst.Kind, dst.Rows, dst.Layout, dst.Valid = ref.Kind, b.Rows, vec.Flat, nil
 	if ref.flags&flagSparse != 0 {
-		var err error
 		if chunk, err = b.readColPresence(ref, chunk, ref.Count, dst); err != nil {
 			return codes, err
 		}
@@ -62,7 +64,7 @@ func (b *Block) decodeShared(ref *ColumnRef, chunk []byte, sparse bool, rows int
 	}
 	d.Ahead(ref.Count)
 
-	return d.fill(dst, codes, sparse, rows)
+	return d.fillContext(b.context(), dst, codes, sparse, rows)
 }
 
 // fill makes dst hold the strings of codes: one for every row of rows, or
@@ -148,9 +150,9 @@ func (d *Dictionary) fill(dst *vec.Column, codes []uint32, sparse bool, rows int
 // which rows hold a value, and reads the codes of the listed rows alone
 // where the block packs them.
 func (b *Block) pickedCodes(ref *ColumnRef, d *Dictionary, rows []uint32, dst *vec.Column) (picked, codes []uint32, err error) {
-	chunk := b.data[ref.off : ref.off+ref.length]
-	if !b.checked(ref, chunk) {
-		return nil, nil, ErrCorrupt
+	chunk, err := b.chunk(ref)
+	if err != nil {
+		return nil, nil, err
 	}
 	dst.Kind, dst.Rows, dst.Layout, dst.Valid = ref.Kind, b.Rows, vec.Flat, nil
 	if ref.flags&flagSparse != 0 {
@@ -295,7 +297,11 @@ func (b *Block) DecodeRows(ref *ColumnRef, rows []uint32, dst *vec.Column) error
 			if ref.flags&flagPaged != 0 && ref.Kind == vec.KindString {
 				return b.decodePagedRows(ref, rows, dst)
 			}
-			body, _, rawLen, _, ok := packedBody(b.data[ref.off:ref.off+ref.length], ref.hasInlinePresence())
+			chunk, err := b.span(ref.off, ref.length)
+			if err != nil {
+				return err
+			}
+			body, _, rawLen, _, ok := packedBody(chunk, ref.hasInlinePresence())
 			if ok {
 				return b.decodePackedRows(ref, rows, dst, body, rawLen, ref.Count, nil)
 			}
@@ -329,7 +335,7 @@ func (b *Block) DecodeRows(ref *ColumnRef, rows []uint32, dst *vec.Column) error
 		if !dst.IsValid(r) {
 			continue
 		}
-		if data, err = d.Value(data, codes[next]); err != nil {
+		if data, err = d.ValueContext(b.context(), data, codes[next]); err != nil {
 			return err
 		}
 		next++
@@ -379,7 +385,7 @@ func (b *Block) findShared(ref *ColumnRef, want []byte, dst []uint32) ([]uint32,
 	if !ok {
 		return dst, false, ErrCorrupt
 	}
-	code, found, err := d.Find(want)
+	code, found, err := d.FindContext(b.context(), want)
 	if err != nil || !found {
 		return dst, err == nil, err
 	}

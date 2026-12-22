@@ -356,5 +356,11 @@ func (p *Part) MayContainNumber(i int, n int64) (bool, error) {
 // the block may hold +-n or a float whose truncated absolute value equals
 // float64(n).
 func (b *Block) MayContainNumber(n int64) (bool, error) {
-	return b.part.MayContainNumber(b.index, n)
+	if b.part.blocks != nil {
+		return b.part.MayContainNumber(b.index, n)
+	}
+	fc := FilterCursor{p: b.part, ctx: b.context(), groupIdx: -1}
+	defer fc.Close()
+
+	return fc.MayContainNumber(b.index, n)
 }

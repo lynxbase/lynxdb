@@ -180,14 +180,28 @@ func (b *Block) DecodePackedHex16Values(ref *ColumnRef, dst [][2]uint64) (vals [
 	if ref.enc != encFlat && ref.enc != encDict {
 		return dst[:0], false, false, nil
 	}
-	whole := b.data[ref.off : ref.off+ref.length]
+	whole, err := b.span(ref.off, ref.length)
+	if err != nil {
+		return dst[:0], false, false, err
+	}
 	body, _, rawLen, empty, _, secOK, err := packedHexSection(ref, whole)
 	if err != nil || !secOK {
 		return dst[:0], false, false, err
 	}
 	b.ahead(ref)
-	if !b.checked(ref, whole) {
-		return dst[:0], false, false, ErrCorrupt
+	if b.data != nil {
+		if !b.checked(ref, whole) {
+			return dst[:0], false, false, ErrCorrupt
+		}
+	} else {
+		whole, err = b.chunk(ref)
+		if err != nil {
+			return dst[:0], false, false, err
+		}
+		body, _, rawLen, empty, _, secOK, err = packedHexSection(ref, whole)
+		if err != nil || !secOK {
+			return dst[:0], false, false, ErrCorrupt
+		}
 	}
 	out, hexOK, err := decodePackedHex16Body(dst, body, rawLen)
 	if err != nil || !hexOK {
@@ -228,10 +242,9 @@ func (b *Block) DecodePackedHex16(ref *ColumnRef, dst *Hex16Column) (bool, error
 			dst.Values[0] = [2]uint64{lo, hi}
 		}
 		if sparse {
-			whole := b.data[ref.off : ref.off+ref.length]
-			b.ahead(ref)
-			if !b.checked(ref, whole) {
-				return false, ErrCorrupt
+			whole, err := b.chunk(ref)
+			if err != nil {
+				return false, err
 			}
 			if _, err := b.readColPresence(ref, whole, ref.Count, &dst.col); err != nil {
 				return false, err
@@ -244,14 +257,28 @@ func (b *Block) DecodePackedHex16(ref *ColumnRef, dst *Hex16Column) (bool, error
 	if ref.enc != encFlat && ref.enc != encDict {
 		return false, nil
 	}
-	whole := b.data[ref.off : ref.off+ref.length]
+	whole, err := b.span(ref.off, ref.length)
+	if err != nil {
+		return false, err
+	}
 	body, lengthsSrc, rawLen, empty, entries, ok, err := packedHexSection(ref, whole)
 	if err != nil || !ok {
 		return false, err
 	}
 	b.ahead(ref)
-	if !b.checked(ref, whole) {
-		return false, ErrCorrupt
+	if b.data != nil {
+		if !b.checked(ref, whole) {
+			return false, ErrCorrupt
+		}
+	} else {
+		whole, err = b.chunk(ref)
+		if err != nil {
+			return false, err
+		}
+		body, lengthsSrc, rawLen, empty, entries, ok, err = packedHexSection(ref, whole)
+		if err != nil || !ok {
+			return false, ErrCorrupt
+		}
 	}
 
 	if ref.enc == encDict {

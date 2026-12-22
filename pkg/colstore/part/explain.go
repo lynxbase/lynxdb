@@ -106,6 +106,7 @@ func (p *Part) ExplainColumn(e *ColumnExplain, pick func() bool) error {
 	w := NewWriter(io.Discard, Options{})
 	defer w.Close()
 	var b Block
+	defer b.Release()
 	var decoded []vec.Column
 	var shreds []*shred.Column
 	var cols []*shred.Column
@@ -196,12 +197,11 @@ func (b *Block) toShred(ref *ColumnRef, col *vec.Column, c *shred.Column) error 
 
 // storedBytes returns the bytes of the chunk of ref but for its presence.
 func (b *Block) storedBytes(ref *ColumnRef) int {
-	chunk := b.data[ref.off : ref.off+ref.length]
-	if rest, ok := skipInlinePresence(ref, chunk); ok {
-		return len(rest)
+	if ref.hasInlinePresence() && ref.presence <= ref.length {
+		return int(ref.length - ref.presence)
 	}
 
-	return len(chunk)
+	return int(ref.length)
 }
 
 // explainBlock adds one block's column c, stored as ref, to e.

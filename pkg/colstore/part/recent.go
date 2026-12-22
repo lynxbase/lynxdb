@@ -3,6 +3,7 @@ package part
 import (
 	"bytes"
 	"cmp"
+	"context"
 	"encoding/binary"
 	"hash/crc32"
 	"slices"
@@ -78,8 +79,12 @@ func (p *Part) RecentPosition(place uint64) (int, bool) {
 // AheadRecent asks the kernel for the fields of a part before other parts'
 // recent blocks are opened.
 func (p *Part) AheadRecent() {
-	if f := p.recent; f != nil && p.readAhead != nil && f.advised.CompareAndSwap(false, true) {
-		p.readAhead(f.off, len(f.data))
+	if f := p.recent; f != nil && f.advised.CompareAndSwap(false, true) {
+		if p.readAhead != nil {
+			p.readAhead(f.off, f.size)
+		} else if p.blocks == nil && p.source != nil && len(f.data) == 0 {
+			p.source.PrefetchRanges(context.Background(), []ByteRange{{Off: int64(f.off), Len: int64(f.size)}})
+		}
 	}
 }
 
@@ -90,6 +95,16 @@ func (p *Part) RecentBlock() (*Part, error) {
 		return nil, nil
 	}
 	f.once.Do(func() {
+		if len(f.data) == 0 && p.source != nil {
+			view, err := p.source.PinRange(context.Background(), int64(f.off), int64(f.size))
+			if err != nil {
+				f.err = err
+
+				return
+			}
+			f.data = bytes.Clone(view.Data)
+			view.Release()
+		}
 		if len(f.data) < headerSize+trailerSize ||
 			binary.LittleEndian.Uint32(f.data[0:]) != fileMagic ||
 			binary.LittleEndian.Uint32(f.data[4:]) != formatVersion {
@@ -127,6 +142,7 @@ func (p *Part) recentRows() ([]recentRow, error) {
 	})
 	var rows []recentRow
 	var b Block
+	defer b.Release()
 	var times vec.Column
 	for _, block := range blocks {
 		_, _, newest := p.BlockStats(block)
@@ -225,6 +241,7 @@ func (p *Part) RecentSuffix() (int, []byte, error) {
 func (p *Part) recentPayload(rows []recentRow) ([]byte, error) {
 	batch := shred.NewBatch(shred.Options{})
 	var block Block
+	defer block.Release()
 	var c vec.Column
 	var selected []uint32
 	totalBytes := 0

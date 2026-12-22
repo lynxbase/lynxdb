@@ -1,6 +1,7 @@
 package part
 
 import (
+	"context"
 	"encoding/binary"
 	"math"
 
@@ -117,11 +118,11 @@ func (p *Part) AddUsage(u *Usage, sections func(path string) bool) error {
 	u.Blocks += p.NumBlocks()
 	u.Rows += p.Rows
 	u.InputBytes += p.RawBytes
-	u.Bytes += int64(len(p.data))
+	u.Bytes += int64(p.totalSize)
 	u.Regions["header"] += headerSize
 	u.Regions["trailer"] += trailerSize
 	footer := p.addFooter(u)
-	placed := int64(headerSize+trailerSize+footer) + int64(len(p.dirs))
+	placed := int64(headerSize+trailerSize+footer) + int64(p.dirsLen)
 	if p.recent != nil {
 		u.Regions["recent"] += int64(p.recent.size)
 		placed += int64(p.recent.size)
@@ -147,7 +148,10 @@ func (p *Part) AddUsage(u *Usage, sections func(path string) bool) error {
 	for i := 0; i < p.NumBlocks(); i++ {
 		e := p.index[i*indexEntrySize:]
 		start, size := binary.LittleEndian.Uint64(e[20:]), binary.LittleEndian.Uint32(e[28:])
-		data := p.blocks[start : start+uint64(size)]
+		var data []byte
+		if p.blocks != nil {
+			data = p.blocks[start : start+uint64(size)]
+		}
 		placed += int64(size)
 		dir, err := p.directory(i, e)
 		if err != nil {
@@ -165,13 +169,13 @@ func (p *Part) AddUsage(u *Usage, sections func(path string) bool) error {
 			pathID, kind, enc, flags := binary.LittleEndian.Uint32(ent), vec.Kind(ent[4]), ent[5], ent[6]
 			count := int(binary.LittleEndian.Uint32(ent[8:]))
 			off, length := binary.LittleEndian.Uint32(ent[12:]), binary.LittleEndian.Uint32(ent[16:])
-			if int(pathID) >= len(p.paths) || uint64(off)+uint64(length) > uint64(len(data)) {
+			if int(pathID) >= len(p.paths) || uint64(off)+uint64(length) > uint64(size) {
 				return ErrCorrupt
 			}
 			lead = min(lead, off)
 			ref := ColumnRef{Kind: kind, enc: enc, flags: flags, off: off, length: length, crc: binary.LittleEndian.Uint32(ent[20:])}
 			stat := readStats(stats, binary.LittleEndian.Uint32(ent[24:]), &ref)
-			if ref.bad || (ref.flags&flagSharedPresence != 0 && uint64(ref.presenceOff)+uint64(ref.presence) > uint64(len(data))) {
+			if ref.bad || (ref.flags&flagSharedPresence != 0 && uint64(ref.presenceOff)+uint64(ref.presence) > uint64(size)) {
 				return ErrCorrupt
 			}
 			statBytes += stat
@@ -187,7 +191,16 @@ func (p *Part) AddUsage(u *Usage, sections func(path string) bool) error {
 			c.Encodings[name] = c.Encodings[name].add(1, count, int64(length), 0)
 			chunks += int64(length)
 			if walk[pathID] {
-				walkChunk(c, &ref, count, data[off:off+length])
+				if data != nil {
+					walkChunk(c, &ref, count, data[off:off+length])
+				} else if p.source != nil && length > 0 {
+					view, perr := p.source.PinRange(context.Background(), int64(start)+int64(off), int64(length))
+					if perr != nil {
+						return perr
+					}
+					walkChunk(c, &ref, count, view.Data)
+					view.Release()
+				}
 			}
 		}
 		if rest := len(stats) - statBytes; rest != 0 {
@@ -238,7 +251,7 @@ func (p *Part) AddUsage(u *Usage, sections func(path string) bool) error {
 		}
 	}
 	// Only the alignment of large filter groups leaves gaps between regions.
-	u.Regions["filters.padding"] += int64(len(p.data)) - placed
+	u.Regions["filters.padding"] += int64(p.totalSize) - placed
 
 	return nil
 }
@@ -264,7 +277,23 @@ func statSize(stats []byte, at uint32, kind vec.Kind, enc, flags uint8) int {
 // addFooter adds the TLV sections of the footer to the regions of u and returns
 // the footer's size.
 func (p *Part) addFooter(u *Usage) int {
-	footer := p.data[p.footerOff : p.footerOff+p.footerLen]
+	var footer []byte
+	if p.data != nil {
+		footer = p.data[p.footerOff : p.footerOff+p.footerLen]
+	} else if p.source != nil {
+		view, err := p.source.PinRange(context.Background(), int64(p.footerOff), int64(p.footerLen))
+		if err != nil {
+			u.Regions["footer.unparsed"] += int64(p.footerLen)
+
+			return int(p.footerLen)
+		}
+		defer view.Release()
+		footer = view.Data
+	} else {
+		u.Regions["footer.unparsed"] += int64(p.footerLen)
+
+		return int(p.footerLen)
+	}
 	size := len(footer)
 	var descBuf [16]sectionDesc
 	descs, err := parseSectionTable(footer, descBuf[:0])

@@ -3,6 +3,7 @@ package part
 import (
 	"bytes"
 	"cmp"
+	"context"
 	"encoding/binary"
 	"hash/crc32"
 	"math"
@@ -103,6 +104,9 @@ type Part struct {
 	missClock atomic.Uint64
 
 	// Trailer metadata recorded at EOF.
+	source          PartSource
+	policy          IOPolicy
+	size            int64
 	totalSize       uint64
 	footerOff       uint64
 	footerLen       uint64
@@ -305,6 +309,7 @@ func openAt(buf []byte, baseOff, totalSize uint64, budget *mem.Budget) (*Part, e
 	}
 
 	p := &Part{
+		size:            int64(totalSize),
 		totalSize:       totalSize,
 		footerOff:       tr.footerOff,
 		footerLen:       tr.footerLen,
@@ -908,12 +913,39 @@ func (p *Part) adviseDirWindow(off uint32) {
 // e, once its checksum holds. A detached part faults and CRC-checks the
 // directory outside dirMu and stores verified bytes in 64 KiB slabs on demand.
 func (p *Part) directory(i int, e []byte) ([]byte, error) {
-	if p.dirs == nil {
-		return nil, ErrCorrupt
-	}
+	return p.directoryCtx(context.Background(), i, e)
+}
+
+func (p *Part) directoryCtx(ctx context.Context, i int, e []byte) ([]byte, error) {
 	off := binary.LittleEndian.Uint32(e[40:])
 	end := off + binary.LittleEndian.Uint32(e[44:])
 	wantCRC := binary.LittleEndian.Uint32(e[48:])
+	if p.dirs == nil {
+		if p.source == nil {
+			return nil, ErrCorrupt
+		}
+		held, bit := &p.dirHeld[i>>6], uint64(1)<<(uint(i)&63)
+		if held.Load()&bit != 0 {
+			return p.detachedDir(i), nil
+		}
+		view, err := p.pinRangeChecked(ctx, int64(p.dirsOff)+int64(off), int64(end-off), wantCRC)
+		if err != nil {
+			return nil, err
+		}
+		p.dirMu.Lock()
+		if held.Load()&bit != 0 {
+			p.dirMu.Unlock()
+			view.Release()
+
+			return p.detachedDir(i), nil
+		}
+		dst := p.storeDetachedDir(i, view.Data)
+		held.Or(bit)
+		p.dirMu.Unlock()
+		view.Release()
+
+		return dst, nil
+	}
 	if !p.detached {
 		p.adviseDirWindow(off)
 		if crc32.Checksum(p.dirs[off:end], castagnoli) != wantCRC {
@@ -978,11 +1010,16 @@ func (p *Part) CachedKinds(pathID uint32) (uint8, bool) {
 // checking CachedKinds first and otherwise binary-searching block i's column
 // directory without touching block chunk bytes.
 func (p *Part) HasColumnKind(i int, pathID uint32, kind vec.Kind) (bool, error) {
+	return p.HasColumnKindContext(context.Background(), i, pathID, kind)
+}
+
+// HasColumnKindContext is HasColumnKind bound to ctx for remote part reads.
+func (p *Part) HasColumnKindContext(ctx context.Context, i int, pathID uint32, kind vec.Kind) (bool, error) {
 	if kinds, ok := p.CachedKinds(pathID); ok && kinds&(1<<kind) == 0 {
 		return false, nil
 	}
 	e := p.index[i*indexEntrySize:]
-	dir, err := p.directory(i, e)
+	dir, err := p.directoryCtx(ctx, i, e)
 	if err != nil {
 		return false, err
 	}
@@ -1186,7 +1223,8 @@ func (p *Part) AdviseDirs(first, end int) {
 	if fn == nil {
 		fn = p.readAhead
 	}
-	if fn == nil {
+	remote := fn == nil && p.blocks == nil && p.source != nil
+	if fn == nil && !remote {
 		return
 	}
 	first = max(first, 0)
@@ -1217,7 +1255,14 @@ func (p *Part) AdviseDirs(first, end int) {
 		maxEnd = max(maxEnd, stop)
 	}
 	if maxEnd > minOff {
-		fn(p.dirsOff+int(minOff), int(maxEnd-minOff))
+		if remote {
+			p.source.PrefetchRanges(context.Background(), []ByteRange{{
+				Off: int64(p.dirsOff) + int64(minOff),
+				Len: int64(maxEnd - minOff),
+			}})
+		} else {
+			fn(p.dirsOff+int(minOff), int(maxEnd-minOff))
+		}
 	}
 }
 
@@ -1225,7 +1270,8 @@ func (p *Part) AdviseDirs(first, end int) {
 // sequential runs, ignoring prior per-column advice bits so pages evicted by
 // the kernel are prefetched again ahead of a merge.
 func (p *Part) AdviseBlocks(first, end int) {
-	if p.readAhead == nil {
+	remote := p.readAhead == nil && p.blocks == nil && p.source != nil
+	if p.readAhead == nil && !remote {
 		return
 	}
 	first = max(first, 0)
@@ -1234,7 +1280,16 @@ func (p *Part) AdviseBlocks(first, end int) {
 		return
 	}
 	p.AdviseDirs(first, end)
+	gap := int(p.coalesceGap())
 	runStart, runEnd := -1, -1
+	var ranges []ByteRange
+	emit := func(off, n int) {
+		if remote {
+			ranges = append(ranges, ByteRange{Off: int64(off), Len: int64(n)})
+		} else {
+			p.readAhead(off, n)
+		}
+	}
 	for i := first; i < end; i++ {
 		e := p.index[i*indexEntrySize:]
 		start := int(binary.LittleEndian.Uint64(e[20:]))
@@ -1242,18 +1297,21 @@ func (p *Part) AdviseBlocks(first, end int) {
 		if stop <= start {
 			continue
 		}
-		if runStart >= 0 && start >= runStart && start <= runEnd+aheadGap {
+		if runStart >= 0 && start >= runStart && start <= runEnd+gap {
 			runEnd = max(runEnd, stop)
 
 			continue
 		}
 		if runStart >= 0 {
-			p.readAhead(runStart, runEnd-runStart)
+			emit(runStart, runEnd-runStart)
 		}
 		runStart, runEnd = start, stop
 	}
 	if runStart >= 0 {
-		p.readAhead(runStart, runEnd-runStart)
+		emit(runStart, runEnd-runStart)
+	}
+	if remote && len(ranges) > 0 {
+		p.source.PrefetchRanges(context.Background(), ranges)
 	}
 }
 
@@ -1261,7 +1319,8 @@ func (p *Part) AdviseBlocks(first, end int) {
 // endBlock) whose group index exceeds afterGroup, and returns the highest
 // group index advised.
 func (p *Part) AdviseFilterGroups(firstBlock, endBlock, afterGroup int) int {
-	if p.readAhead == nil || len(p.groups) == 0 {
+	remote := p.readAhead == nil && p.blocks == nil && p.source != nil
+	if (p.readAhead == nil && !remote) || len(p.groups) == 0 {
 		return afterGroup
 	}
 	firstBlock = max(firstBlock, 0)
@@ -1271,11 +1330,19 @@ func (p *Part) AdviseFilterGroups(firstBlock, endBlock, afterGroup int) int {
 	}
 	g0 := max(p.groupOf(firstBlock), afterGroup+1)
 	g1 := p.groupOf(endBlock - 1)
+	var ranges []ByteRange
 	for g := g0; g <= g1; g++ {
 		fg := &p.groups[g]
 		if fg.size > 0 {
-			p.readAhead(int(fg.off), int(fg.size))
+			if remote {
+				ranges = append(ranges, ByteRange{Off: int64(fg.off), Len: int64(fg.size)})
+			} else {
+				p.readAhead(int(fg.off), int(fg.size))
+			}
 		}
+	}
+	if remote && len(ranges) > 0 {
+		p.source.PrefetchRanges(context.Background(), ranges)
 	}
 
 	return max(afterGroup, g1)
@@ -1367,8 +1434,16 @@ func (c *ColumnRef) NoNaN() bool {
 	return !c.bad && c.Kind == vec.KindFloat && (c.flags&flagNoNaN != 0 || (c.enc == encConst && c.MinFloat <= c.MaxFloat))
 }
 
+type pinnedSpan struct {
+	off  uint32
+	end  uint32
+	view SectionView
+}
+
 // Block reads the columns of one block and reuses its buffers between blocks,
-// so it serves one goroutine at a time.
+// so it serves one goroutine at a time. Callers should call Release when done
+// with a Block (or before returning it to a pool) so remote PartSource pins
+// are returned promptly.
 type Block struct {
 	Rows    int
 	MinTime int64
@@ -1379,6 +1454,13 @@ type Block struct {
 	start  int    // offset of block data in the part
 	length uint32 // byte length of block data in the part
 	data   []byte
+	ctx    context.Context
+	// pins holds up to 8 block-relative SectionViews pinned from a remote
+	// PartSource (zero slice allocations in the common case); extraPins holds
+	// overflow spans beyond 8. Both stay empty on local mmap parts.
+	pins      [8]pinnedSpan
+	nPins     int
+	extraPins []pinnedSpan
 	// dir holds one entry per column, ordered by path id and kind, and stats
 	// the statistics and constant values the entries point to.
 	dir   []byte
@@ -1418,9 +1500,244 @@ type Block struct {
 	noAhead bool
 }
 
-// OpenBlock points b at block i of p.
+// SetContext binds ctx to subsequent remote PartSource reads performed
+// through b.
+func (b *Block) SetContext(ctx context.Context) { b.ctx = ctx }
+
+func (b *Block) context() context.Context {
+	if b.ctx != nil {
+		return b.ctx
+	}
+
+	return context.Background()
+}
+
+// Release unpins every remote SectionView currently held by b. On local mmap
+// parts this is a single predicted-taken branch with zero allocations.
+func (b *Block) Release() {
+	if b.nPins == 0 && len(b.extraPins) == 0 {
+		return
+	}
+	for i := 0; i < b.nPins; i++ {
+		b.pins[i].view.Release()
+		b.pins[i] = pinnedSpan{}
+	}
+	b.nPins = 0
+	for i := range b.extraPins {
+		b.extraPins[i].view.Release()
+		b.extraPins[i] = pinnedSpan{}
+	}
+	b.extraPins = b.extraPins[:0]
+}
+
+// span returns the block-relative byte slice [off, off+length). On local mmap
+// parts (b.data != nil) this inlines to a direct slice with zero allocations
+// and zero virtual dispatch.
+func (b *Block) span(off, length uint32) ([]byte, error) {
+	if b.data != nil {
+		return b.data[off : off+length], nil
+	}
+
+	return b.pinSpan(off, length)
+}
+
+func (b *Block) findPinned(off, end uint32) ([]byte, bool) {
+	for i := 0; i < b.nPins; i++ {
+		s := &b.pins[i]
+		if off >= s.off && end <= s.end {
+			return s.view.Data[off-s.off : end-s.off], true
+		}
+	}
+	for i := range b.extraPins {
+		s := &b.extraPins[i]
+		if off >= s.off && end <= s.end {
+			return s.view.Data[off-s.off : end-s.off], true
+		}
+	}
+
+	return nil, false
+}
+
+func (b *Block) pinSpan(off, length uint32) ([]byte, error) {
+	if length == 0 {
+		return nil, nil
+	}
+	end64 := uint64(off) + uint64(length)
+	if end64 > uint64(b.length) || b.part == nil || b.part.source == nil {
+		return nil, ErrCorrupt
+	}
+	end := uint32(end64)
+	if hit, ok := b.findPinned(off, end); ok {
+		return hit, nil
+	}
+	view, err := b.part.source.PinRange(b.context(), int64(b.start)+int64(off), int64(length))
+	if err != nil {
+		return nil, err
+	}
+	if len(view.Data) < int(length) {
+		view.Release()
+
+		return nil, ErrCorrupt
+	}
+	ps := pinnedSpan{off: off, end: end, view: view}
+	if b.nPins < len(b.pins) {
+		b.pins[b.nPins] = ps
+		b.nPins++
+	} else {
+		b.extraPins = append(b.extraPins, ps)
+	}
+
+	return view.Data[:length], nil
+}
+
+// evictOverlappingPins releases any pinned spans intersecting [off, end) so a
+// RangeInvalidator retry fetches fresh bytes from authoritative storage.
+func (b *Block) evictOverlappingPins(off, end uint32) {
+	w := 0
+	for i := 0; i < b.nPins; i++ {
+		s := &b.pins[i]
+		if s.off < end && off < s.end {
+			s.view.Release()
+			b.pins[i] = pinnedSpan{}
+
+			continue
+		}
+		if w != i {
+			b.pins[w] = *s
+			b.pins[i] = pinnedSpan{}
+		}
+		w++
+	}
+	b.nPins = w
+	we := 0
+	for i := range b.extraPins {
+		s := &b.extraPins[i]
+		if s.off < end && off < s.end {
+			s.view.Release()
+			b.extraPins[i] = pinnedSpan{}
+
+			continue
+		}
+		if we != i {
+			b.extraPins[we] = *s
+			b.extraPins[i] = pinnedSpan{}
+		}
+		we++
+	}
+	b.extraPins = b.extraPins[:we]
+}
+
+// pinChecked pins block-relative [off, off+length) and verifies it with check.
+// On mismatch for a remote PartSource implementing RangeInvalidator, it evicts
+// overlapping pins, invalidates the range, and retries once.
+func (b *Block) pinChecked(off, length uint32, check func([]byte) bool) ([]byte, error) {
+	for attempt := range 2 {
+		buf, err := b.pinSpan(off, length)
+		if err != nil {
+			return nil, err
+		}
+		if check(buf) {
+			return buf, nil
+		}
+		if attempt == 0 && b.part != nil {
+			if inv, ok := b.part.source.(RangeInvalidator); ok {
+				b.evictOverlappingPins(off, off+length)
+				inv.InvalidateRange(int64(b.start)+int64(off), int64(length))
+
+				continue
+			}
+		}
+
+		return nil, ErrCorrupt
+	}
+
+	return nil, ErrCorrupt
+}
+
+func (b *Block) chunk(ref *ColumnRef) ([]byte, error) {
+	if b.data != nil {
+		c := b.data[ref.off : ref.off+ref.length]
+		if !b.checked(ref, c) {
+			return nil, ErrCorrupt
+		}
+
+		return c, nil
+	}
+
+	return b.pinChecked(ref.off, ref.length, func(c []byte) bool {
+		return b.checked(ref, c)
+	})
+}
+
+func (b *Block) presenceSpan(ref *ColumnRef) ([]byte, error) {
+	if b.data != nil {
+		s := b.data[ref.presenceOff : ref.presenceOff+ref.presence]
+		if !b.checkedPresence(ref, s) {
+			return nil, ErrCorrupt
+		}
+
+		return s, nil
+	}
+
+	return b.pinChecked(ref.presenceOff, ref.presence, func(s []byte) bool {
+		return b.checkedPresence(ref, s)
+	})
+}
+
+func (b *Block) headSpan(ref *ColumnRef) ([]byte, error) {
+	if b.data != nil {
+		h := b.data[ref.off : ref.off+ref.head]
+		if !b.checkedHead(ref, h) {
+			return nil, ErrCorrupt
+		}
+
+		return h, nil
+	}
+
+	return b.pinChecked(ref.off, ref.head, func(h []byte) bool {
+		return b.checkedHead(ref, h)
+	})
+}
+
+func (b *Block) frontSpan(ref *ColumnRef) ([]byte, error) {
+	if b.data != nil {
+		f := b.data[ref.off : ref.off+ref.front]
+		if !b.checkedFront(ref, f) {
+			return nil, ErrCorrupt
+		}
+
+		return f, nil
+	}
+
+	return b.pinChecked(ref.off, ref.front, func(f []byte) bool {
+		return b.checkedFront(ref, f)
+	})
+}
+
+func (b *Block) codesSpan(ref *ColumnRef) ([]byte, error) {
+	if b.data != nil {
+		codes := b.data[ref.off+ref.head : ref.off+ref.length]
+		if !b.checkedCodesSlice(ref, codes) {
+			return nil, ErrCorrupt
+		}
+
+		return codes, nil
+	}
+
+	return b.pinChecked(ref.off+ref.head, ref.length-ref.head, func(codes []byte) bool {
+		return b.checkedCodesSlice(ref, codes)
+	})
+}
+
+// OpenBlock points b at block i of p. Any remote pins held by b for a prior
+// block are released before opening block i.
 func (p *Part) OpenBlock(i int, b *Block) error {
-	if p.dirs == nil || len(p.blocks) == 0 {
+	b.Release()
+	if p.blocks == nil {
+		if p.source == nil {
+			return ErrCorrupt
+		}
+	} else if p.dirs == nil {
 		return ErrCorrupt
 	}
 	e := p.index[i*indexEntrySize:]
@@ -1428,8 +1745,12 @@ func (p *Part) OpenBlock(i int, b *Block) error {
 	start := binary.LittleEndian.Uint64(e[20:])
 	length := binary.LittleEndian.Uint32(e[28:])
 	b.part, b.index, b.start, b.length = p, i, int(start), length
-	b.data = p.blocks[start : start+uint64(length)]
-	dir, err := p.directory(i, e)
+	if p.blocks != nil {
+		b.data = p.blocks[start : start+uint64(length)]
+	} else {
+		b.data = nil
+	}
+	dir, err := p.directoryCtx(b.context(), i, e)
 	if err != nil {
 		return err
 	}
@@ -1628,20 +1949,38 @@ func (b *Block) Column(pathID uint32, kind vec.Kind) (*ColumnRef, bool) {
 // token with this hash, which is always true for a block written without a
 // filter, and fails when the filter is damaged.
 func (b *Block) MayContainToken(hash uint64) (bool, error) {
-	return b.part.MayContainToken(b.index, hash)
+	if b.part.blocks != nil {
+		return b.part.MayContainToken(b.index, hash)
+	}
+	fc := FilterCursor{p: b.part, ctx: b.context(), groupIdx: -1}
+	defer fc.Close()
+
+	return fc.MayContainToken(b.index, hash)
 }
 
 // MayContainTokenIn reports whether a string of the block's column with this
 // path and kind may contain the token: the answer of the column's own filter,
 // or of the one that the columns without a filter of their own share.
 func (b *Block) MayContainTokenIn(pathID uint32, kind vec.Kind, hash uint64) (bool, error) {
-	return b.part.MayContainTokenIn(b.index, pathID, kind, hash)
+	if b.part.blocks != nil {
+		return b.part.MayContainTokenIn(b.index, pathID, kind, hash)
+	}
+	fc := FilterCursor{p: b.part, ctx: b.context(), groupIdx: -1}
+	defer fc.Close()
+
+	return fc.MayContainTokenIn(b.index, pathID, kind, hash)
 }
 
 // MayContainTokensIn reports whether the strings of the block's column with
 // this path and kind may contain every token of hashes.
 func (b *Block) MayContainTokensIn(pathID uint32, kind vec.Kind, hashes []uint64) (bool, error) {
-	return b.part.MayContainTokensIn(b.index, pathID, kind, hashes)
+	if b.part.blocks != nil {
+		return b.part.MayContainTokensIn(b.index, pathID, kind, hashes)
+	}
+	fc := FilterCursor{p: b.part, ctx: b.context(), groupIdx: -1}
+	defer fc.Close()
+
+	return fc.MayContainTokensIn(b.index, pathID, kind, hashes)
 }
 
 // FilterProbe holds the hashes required of a string or variant column's token
@@ -1661,13 +2000,19 @@ func (fp FilterProbe) Empty() bool {
 // MayContainIn reports whether the strings of the block's column with this
 // path and kind may contain every token of hashes and every prefix of prefixes.
 func (b *Block) MayContainIn(pathID uint32, kind vec.Kind, hashes, prefixes []uint64) (bool, error) {
-	return b.part.MayContainIn(b.index, pathID, kind, hashes, prefixes)
+	return b.MayContainProbeIn(pathID, kind, FilterProbe{Hashes: hashes, Prefixes: prefixes})
 }
 
 // MayContainProbeIn reports whether the strings of the block's column with
 // this path and kind may satisfy fp across token, prefix, and n-gram filters.
 func (b *Block) MayContainProbeIn(pathID uint32, kind vec.Kind, fp FilterProbe) (bool, error) {
-	return b.part.MayContainProbeIn(b.index, pathID, kind, fp)
+	if b.part.blocks != nil {
+		return b.part.MayContainProbeIn(b.index, pathID, kind, fp)
+	}
+	fc := FilterCursor{p: b.part, ctx: b.context(), groupIdx: -1}
+	defer fc.Close()
+
+	return fc.MayContainProbeIn(b.index, pathID, kind, fp)
 }
 
 // NoWords reports whether the token filters leave out the strings of the
@@ -1714,11 +2059,19 @@ func (b *Block) ColumnsMayContainProbe(dst vec.Bitmap, fp FilterProbe) (vec.Bitm
 
 		return dst, nil
 	}
+	gi := p.groupOf(b.index)
 	g, first, end := p.blockFilters(b.index)
-	if wantWords {
-		p.aheadStripeFirst(p.groupOf(b.index), fp.Hashes, fp.Prefixes)
-	} else {
-		p.aheadStripeFirst(p.groupOf(b.index), fp.Ngrams, fp.Chars)
+	var fc FilterCursor
+	if p.blocks == nil {
+		fc = FilterCursor{p: p, ctx: b.context(), groupIdx: -1}
+		defer fc.Close()
+	}
+	if p.blocks != nil {
+		if wantWords {
+			p.aheadStripeFirst(gi, fp.Hashes, fp.Prefixes)
+		} else {
+			p.aheadStripeFirst(gi, fp.Ngrams, fp.Chars)
+		}
 	}
 	for f := first; f < end; f++ {
 		e := p.filters[f*filterEntrySize:]
@@ -1728,14 +2081,24 @@ func (b *Block) ColumnsMayContainProbe(dst vec.Bitmap, fp FilterProbe) (vec.Bitm
 		may := true
 		if wantWords {
 			var err error
-			if may, err = p.holdsWithPrefixes(g, f, fp.Hashes, fp.Prefixes); err != nil {
+			if p.blocks != nil {
+				may, err = p.holdsWithPrefixes(g, f, fp.Hashes, fp.Prefixes)
+			} else {
+				may, err = fc.holdsWithPrefixes(gi, g, f, fp.Hashes, fp.Prefixes)
+			}
+			if err != nil {
 				return dst, err
 			}
 		}
 		if may && wantNgrams {
 			if fn, _ := p.columnNgramFilter(first, end, noPath, 0); fn >= 0 {
 				var err error
-				if may, err = p.holdsNgrams(g, fn, fp.Ngrams, fp.Chars); err != nil {
+				if p.blocks != nil {
+					may, err = p.holdsNgrams(g, fn, fp.Ngrams, fp.Chars)
+				} else {
+					may, err = fc.holdsNgrams(gi, g, fn, fp.Ngrams, fp.Chars)
+				}
+				if err != nil {
 					return dst, err
 				}
 			}
@@ -1762,14 +2125,24 @@ func (b *Block) ColumnsMayContainProbe(dst vec.Bitmap, fp FilterProbe) (vec.Bitm
 		may := true
 		if wantWords {
 			var err error
-			if may, err = p.holdsWithPrefixes(g, f, fp.Hashes, fp.Prefixes); err != nil {
+			if p.blocks != nil {
+				may, err = p.holdsWithPrefixes(g, f, fp.Hashes, fp.Prefixes)
+			} else {
+				may, err = fc.holdsWithPrefixes(gi, g, f, fp.Hashes, fp.Prefixes)
+			}
+			if err != nil {
 				return dst, err
 			}
 		}
 		if may && wantNgrams {
 			if fn, _ := p.columnNgramFilter(first, end, path, kind); fn >= 0 {
 				var err error
-				if may, err = p.holdsNgrams(g, fn, fp.Ngrams, fp.Chars); err != nil {
+				if p.blocks != nil {
+					may, err = p.holdsNgrams(g, fn, fp.Ngrams, fp.Chars)
+				} else {
+					may, err = fc.holdsNgrams(gi, g, fn, fp.Ngrams, fp.Chars)
+				}
+				if err != nil {
 					return dst, err
 				}
 			}
@@ -1965,7 +2338,7 @@ func (b *Block) checkedHead(ref *ColumnRef, chunk []byte) bool {
 	if word.Load()&bit != 0 {
 		return true
 	}
-	if !b.noAhead && p.readAhead != nil && ref.head >= minReadAhead && p.advised[ref.slot>>6].Load()&bit == 0 {
+	if !b.noAhead && p.readAhead != nil && int64(ref.head) >= p.minReadSize() && p.advised[ref.slot>>6].Load()&bit == 0 {
 		if asked := &p.advisedHead[ref.slot>>6]; asked.Load()&bit == 0 {
 			asked.Or(bit)
 			p.readAhead(b.start+int(ref.off), int(ref.head))
@@ -1983,7 +2356,7 @@ func (b *Block) checkedHead(ref *ColumnRef, chunk []byte) bool {
 // the pages of the part are let go of.
 func (b *Block) ahead(ref *ColumnRef) {
 	p := b.part
-	if b.noAhead || p.readAhead == nil || ref.length < minReadAhead {
+	if b.noAhead || p.readAhead == nil || int64(ref.length) < p.minReadSize() {
 		return
 	}
 	word, bit := &p.advised[ref.slot>>6], uint64(1)<<(ref.slot&63)
@@ -2032,10 +2405,11 @@ type Want struct {
 
 // Ahead asks for what wants reads of the columns at their path ids that
 // was not asked for yet, in one request for each run of ranges that lie
-// less than aheadGap apart, whatever their size.
+// less than CoalesceGap apart, whatever their size.
 func (b *Block) Ahead(wants []Want) {
 	p := b.part
-	if p.readAhead == nil {
+	remote := b.data == nil && p.source != nil
+	if p.readAhead == nil && !remote {
 		return
 	}
 	b.spans = b.spans[:0]
@@ -2104,11 +2478,13 @@ func (b *Block) Ahead(wants []Want) {
 					continue
 				}
 			}
-			word, bit := &p.advised[ref.slot>>6], uint64(1)<<(ref.slot&63)
-			if word.Load()&bit != 0 {
-				continue
+			if !remote {
+				word, bit := &p.advised[ref.slot>>6], uint64(1)<<(ref.slot&63)
+				if word.Load()&bit != 0 {
+					continue
+				}
+				word.Or(bit)
 			}
-			word.Or(bit)
 			b.spans = append(b.spans, [2]uint32{ref.off, ref.off + ref.length})
 		}
 	}
@@ -2231,7 +2607,7 @@ func (p *Part) aheadColumnHashes(gi int, pathID uint32, kind vec.Kind, hashes []
 // the first time, of the groups after it; a later lookup in the group asks
 // for the one group that the scan then nears.
 func (p *Part) aheadFrom(gi int, ask func(group int) bool) {
-	last := min(gi+aheadGroups, len(p.groups)-1)
+	last := min(gi+p.prefetchGroups(), len(p.groups)-1)
 	if !ask(gi) {
 		if last > gi {
 			ask(last)
@@ -2392,8 +2768,27 @@ func (p *Part) holdsWithPrefixes(g *filterGroup, f int, hashes, prefixes []uint6
 	return true, nil
 }
 
+func (p *Part) groupIndex(g *filterGroup) int {
+	for i := range p.groups {
+		if &p.groups[i] == g {
+			return i
+		}
+	}
+
+	return 0
+}
+
 // holds reports whether filter f of group g may hold every token of hashes.
 func (p *Part) holds(g *filterGroup, f int, hashes []uint64) (bool, error) {
+	if p.blocks == nil {
+		if p.source == nil {
+			return false, ErrCorrupt
+		}
+		fc := FilterCursor{p: p, groupIdx: -1}
+		defer fc.Close()
+
+		return fc.holds(p.groupIndex(g), g, f, hashes)
+	}
 	e := p.filters[f*filterEntrySize:]
 	pieces, before := uint64(binary.LittleEndian.Uint32(e[8:])), uint64(binary.LittleEndian.Uint32(e[12:]))
 	cells := p.filterCells(f)
@@ -2432,6 +2827,15 @@ func (p *Part) holds(g *filterGroup, f int, hashes []uint64) (bool, error) {
 // holdsAny reports whether filter f of group g may hold at least one token of
 // hashes.
 func (p *Part) holdsAny(g *filterGroup, f int, hashes []uint64) (bool, error) {
+	if p.blocks == nil {
+		if p.source == nil {
+			return false, ErrCorrupt
+		}
+		fc := FilterCursor{p: p, groupIdx: -1}
+		defer fc.Close()
+
+		return fc.holdsAny(p.groupIndex(g), g, f, hashes)
+	}
 	e := p.filters[f*filterEntrySize:]
 	pieces, before := uint64(binary.LittleEndian.Uint32(e[8:])), uint64(binary.LittleEndian.Uint32(e[12:]))
 	cells := p.filterCells(f)
@@ -2674,7 +3078,22 @@ func (g *filterGroup) pages() int { return int((g.size + filterPage - 1) / filte
 func (p *Part) appendFilter(dst []byte, g *filterGroup, f int, verified vec.Bitmap) ([]byte, bool) {
 	e := p.filters[f*filterEntrySize:]
 	pieces, before := uint64(binary.LittleEndian.Uint32(e[8:])), uint64(binary.LittleEndian.Uint32(e[12:]))
-	group := p.blocks[g.off : g.off+g.size]
+	var group []byte
+	if p.blocks != nil {
+		group = p.blocks[g.off : g.off+g.size]
+	} else {
+		if p.source == nil {
+			return dst, false
+		}
+		view, err := p.source.PinRange(context.Background(), int64(g.off), int64(g.size))
+		if err != nil || uint64(len(view.Data)) != g.size {
+			view.Release()
+
+			return dst, false
+		}
+		defer view.Release()
+		group = view.Data
+	}
 	for k := uint64(0); k < g.stripes; k++ {
 		for n, end := k*g.stripe+before, k*g.stripe+before+pieces; n < end; {
 			page := n / pageBlocks
@@ -2726,13 +3145,13 @@ func (b *Block) DecodePresence(ref *ColumnRef, dst *vec.Column) error {
 	if ref.flags&flagSparse == 0 {
 		return nil
 	}
-	if b.part.readAhead != nil && ref.presence >= minReadAhead {
+	if b.part.readAhead != nil && int64(ref.presence) >= b.part.minReadSize() {
 		b.spans = b.presenceSpans(b.spans[:0], ref)
 		b.advise(b.spans)
 	}
-	section := b.data[ref.presenceOff : ref.presenceOff+ref.presence]
-	if !b.checkedPresence(ref, section) {
-		return ErrCorrupt
+	section, err := b.presenceSpan(ref)
+	if err != nil {
+		return err
 	}
 	rest, err := b.readInlinePresence(section, ref.Count, dst)
 	if err != nil || len(rest) != 0 {
@@ -2769,35 +3188,32 @@ func (b *Block) DecodeLengths(ref *ColumnRef, dst *vec.Column) (bool, error) {
 
 		return true, nil
 	case encFlat:
-		chunk := b.data[ref.off : ref.off+ref.length]
 		paged := ref.flags&flagPaged != 0
 		var src []byte
+		var err error
 		if paged {
 			if b.part.readAhead != nil {
+				minRead := b.part.minReadSize()
 				b.spans = b.spans[:0]
-				if ref.flags&flagSharedPresence != 0 && ref.presence >= minReadAhead {
+				if ref.flags&flagSharedPresence != 0 && int64(ref.presence) >= minRead {
 					b.spans = b.presenceSpans(b.spans, ref)
 				}
-				if ref.front >= minReadAhead {
+				if int64(ref.front) >= minRead {
 					b.spans = b.frontSpans(b.spans, ref)
 				}
 				b.advise(b.spans)
 			}
-			if !b.checkedFront(ref, chunk) {
-				return false, ErrCorrupt
-			}
-			src = chunk[:ref.front]
+			src, err = b.frontSpan(ref)
 		} else {
-			if !b.checked(ref, chunk) {
-				return false, ErrCorrupt
-			}
-			src = chunk
+			src, err = b.chunk(ref)
+		}
+		if err != nil {
+			return false, err
 		}
 		dst.Kind, dst.Rows, dst.Layout, dst.Valid = vec.KindInt, b.Rows, vec.Flat, nil
 		dst.Codes8, dst.Codes16 = dst.Codes8[:0], dst.Codes16[:0]
 		sparse := ref.flags&flagSparse != 0
 		if sparse {
-			var err error
 			if src, err = b.readColPresence(ref, src, ref.Count, dst); err != nil {
 				return false, err
 			}
@@ -2842,36 +3258,33 @@ func (b *Block) DecodeLengths(ref *ColumnRef, dst *vec.Column) (bool, error) {
 
 		return true, nil
 	case encDict:
-		chunk := b.data[ref.off : ref.off+ref.length]
 		paged := ref.flags&flagPaged != 0
 		var front []byte
+		var err error
 		if paged {
 			if b.part.readAhead != nil {
+				minRead := b.part.minReadSize()
 				b.spans = b.spans[:0]
-				if ref.flags&flagSharedPresence != 0 && ref.presence >= minReadAhead {
+				if ref.flags&flagSharedPresence != 0 && int64(ref.presence) >= minRead {
 					b.spans = b.presenceSpans(b.spans, ref)
 				}
-				if ref.front >= minReadAhead {
+				if int64(ref.front) >= minRead {
 					b.spans = b.frontSpans(b.spans, ref)
 				}
 				b.advise(b.spans)
 			}
-			if !b.checkedFront(ref, chunk) {
-				return false, ErrCorrupt
-			}
-			front = chunk[:ref.front]
+			front, err = b.frontSpan(ref)
 		} else {
-			if !b.checkedHead(ref, chunk) {
-				return false, ErrCorrupt
-			}
-			front = chunk[:ref.head]
+			front, err = b.headSpan(ref)
+		}
+		if err != nil {
+			return false, err
 		}
 		dst.Kind, dst.Rows, dst.Layout, dst.Valid = vec.KindInt, b.Rows, vec.Flat, nil
 		dst.Codes8, dst.Codes16 = dst.Codes8[:0], dst.Codes16[:0]
 		sparse := ref.flags&flagSparse != 0
 		rest := front
 		if sparse {
-			var err error
 			if rest, err = b.readColPresence(ref, rest, ref.Count, dst); err != nil {
 				return false, err
 			}
@@ -2918,7 +3331,7 @@ func (b *Block) DecodeLengths(ref *ColumnRef, dst *vec.Column) (bool, error) {
 
 			return true, nil
 		}
-		if b.part.readAhead != nil && ref.length > ref.head && ref.length-ref.head >= minReadAhead {
+		if b.part.readAhead != nil && ref.length > ref.head && int64(ref.length-ref.head) >= b.part.minReadSize() {
 			word, bit := soundBit(b.part.advisedCodes, ref.slot)
 			if word.Load()&bit == 0 && b.part.advised[ref.slot>>6].Load()&bit == 0 {
 				word.Or(bit)
@@ -2926,10 +3339,11 @@ func (b *Block) DecodeLengths(ref *ColumnRef, dst *vec.Column) (bool, error) {
 				b.advise(b.spans)
 			}
 		}
-		if !b.checkedCodes(ref, chunk) {
-			return false, ErrCorrupt
+		codes, err := b.codesSpan(ref)
+		if err != nil {
+			return false, err
 		}
-		if err := b.gatherDictLengths(chunk[ref.head:], size, ref.Count, sparse, entryLens, dst); err != nil {
+		if err := b.gatherDictLengths(codes, size, ref.Count, sparse, entryLens, dst); err != nil {
 			return false, err
 		}
 
@@ -3061,9 +3475,9 @@ func (b *Block) DecodeCodes(ref *ColumnRef, dst *vec.Column) (int, bool, error) 
 		return 0, false, nil
 	}
 	b.aheadCodes(ref)
-	chunk := b.data[ref.off : ref.off+ref.length]
-	if !b.checkedCodes(ref, chunk) {
-		return 0, true, ErrCorrupt
+	codes, err := b.codesSpan(ref)
+	if err != nil {
+		return 0, true, err
 	}
 	dst.Kind, dst.Rows, dst.Layout, dst.Valid = ref.Kind, b.Rows, vec.Dict, nil
 	dst.Data, dst.Offsets, dst.Codes8, dst.Codes16 = dst.Data[:0], dst.Offsets[:0], dst.Codes8[:0], dst.Codes16[:0]
@@ -3078,18 +3492,14 @@ func (b *Block) DecodeCodes(ref *ColumnRef, dst *vec.Column) (int, bool, error) 
 	} else {
 		var rest []byte
 		if ref.flags&flagPaged != 0 {
-			if !b.checkedFront(ref, chunk) {
-				return 0, true, ErrCorrupt
-			}
-			rest = chunk[:ref.front]
+			rest, err = b.frontSpan(ref)
 		} else {
-			if !b.checkedHead(ref, chunk) {
-				return 0, true, ErrCorrupt
-			}
-			rest = chunk[:ref.head]
+			rest, err = b.headSpan(ref)
+		}
+		if err != nil {
+			return 0, true, err
 		}
 		if sparse {
-			var err error
 			if rest, err = b.readColPresence(ref, rest, ref.Count, dst); err != nil {
 				return 0, true, err
 			}
@@ -3103,7 +3513,7 @@ func (b *Block) DecodeCodes(ref *ColumnRef, dst *vec.Column) (int, bool, error) 
 		return 0, true, ErrCorrupt
 	}
 
-	return int(size), true, b.readDictCodes(chunk[ref.head:], size, ref.Count, sparse, b.Rows, dst)
+	return int(size), true, b.readDictCodes(codes, size, ref.Count, sparse, b.Rows, dst)
 }
 
 // DecodeEntries fills dst with the distinct values of a string or variant
@@ -3126,11 +3536,10 @@ func (b *Block) DecodeEntries(ref *ColumnRef, dst *vec.Column) (bool, error) {
 
 		return true, nil
 	}
-	chunk := b.data[ref.off : ref.off+ref.length]
-	if !b.checkedHead(ref, chunk) {
-		return false, ErrCorrupt
+	chunk, err := b.headSpan(ref)
+	if err != nil {
+		return false, err
 	}
-	chunk = chunk[:ref.head]
 	if rest, ok := skipInlinePresence(ref, chunk); !ok {
 		return false, ErrCorrupt
 	} else {
@@ -3168,9 +3577,9 @@ func (b *Block) decode(ref *ColumnRef, dst *vec.Column, byValue bool) error {
 	if ref.bad {
 		return ErrCorrupt
 	}
-	chunk := b.data[ref.off : ref.off+ref.length]
-	if !b.checked(ref, chunk) {
-		return ErrCorrupt
+	chunk, err := b.chunk(ref)
+	if err != nil {
+		return err
 	}
 	rows, count := b.Rows, ref.Count
 	dst.Kind, dst.Rows, dst.Layout, dst.Valid = ref.Kind, rows, vec.Flat, nil
@@ -3231,9 +3640,9 @@ func (b *Block) decode(ref *ColumnRef, dst *vec.Column, byValue bool) error {
 // the start of chunk otherwise, and returns what follows it in chunk.
 func (b *Block) readColPresence(ref *ColumnRef, chunk []byte, count int, dst *vec.Column) ([]byte, error) {
 	if ref.flags&flagSharedPresence != 0 {
-		section := b.data[ref.presenceOff : ref.presenceOff+ref.presence]
-		if !b.checkedPresence(ref, section) {
-			return nil, ErrCorrupt
+		section, err := b.presenceSpan(ref)
+		if err != nil {
+			return nil, err
 		}
 		rest, err := b.readInlinePresence(section, count, dst)
 		if err != nil || len(rest) != 0 {
@@ -3462,7 +3871,10 @@ func (b *Block) dataSize(ref *ColumnRef) uint32 {
 
 		return 0
 	}
-	chunk := b.data[ref.off : ref.off+ref.length]
+	chunk, err := b.span(ref.off, ref.length)
+	if err != nil {
+		return 0
+	}
 	chunk, ok := skipInlinePresence(ref, chunk)
 	values := ref.Count
 	if ok && ref.enc == encDict {
@@ -3703,11 +4115,10 @@ func (b *Block) DecodeCounts(ref *ColumnRef, dst *vec.Column, counts []uint32) (
 	if !ref.Counted() {
 		return counts, ErrCorrupt
 	}
-	chunk := b.data[ref.off : ref.off+ref.length]
-	if !b.checkedHead(ref, chunk) {
-		return counts, ErrCorrupt
+	chunk, err := b.headSpan(ref)
+	if err != nil {
+		return counts, err
 	}
-	chunk = chunk[:ref.head]
 	if rest, ok := skipInlinePresence(ref, chunk); !ok {
 		return counts, ErrCorrupt
 	} else {
@@ -3876,7 +4287,10 @@ func (b *Block) FindEqual(ref *ColumnRef, want []byte, dst []uint32) ([]uint32, 
 	if ref.Kind != vec.KindString || (ref.enc != encFlat && ref.enc != encDict) {
 		return dst, false, nil
 	}
-	whole := b.data[ref.off : ref.off+ref.length]
+	whole, err := b.span(ref.off, ref.length)
+	if err != nil {
+		return dst, false, err
+	}
 	b.ahead(ref)
 	sparse := ref.flags&flagSparse != 0
 	chunk, ok := skipInlinePresence(ref, whole)
@@ -3902,8 +4316,28 @@ func (b *Block) FindEqual(ref *ColumnRef, want []byte, dst []uint32) ([]uint32, 
 	if m <= 0 || size > uint64(len(chunk)-n-m) || rawLen > maxSectionSize {
 		return dst, false, ErrCorrupt
 	}
-	if !b.checked(ref, whole) {
-		return dst, false, ErrCorrupt
+	if b.data != nil {
+		if !b.checked(ref, whole) {
+			return dst, false, ErrCorrupt
+		}
+	} else {
+		whole, err = b.chunk(ref)
+		if err != nil {
+			return dst, false, err
+		}
+		// Re-slice relative to fresh whole in case RangeInvalidator retried.
+		chunk, ok = skipInlinePresence(ref, whole)
+		if ok && ref.enc == encDict {
+			_, dn := binary.Uvarint(chunk)
+			chunk = chunk[dn:]
+		}
+		lengths = chunk
+		if ok {
+			chunk, ok = skipInts(chunk, texts)
+		}
+		if !ok {
+			return dst, false, ErrCorrupt
+		}
 	}
 	body := chunk[n+m : n+m+int(size)]
 	// The section leaves the empty strings out: of a dictionary, whose
@@ -3914,7 +4348,6 @@ func (b *Block) FindEqual(ref *ColumnRef, want []byte, dst []uint32) ([]uint32, 
 	}
 	empty := texts - int(rawLen/stride)
 	from := len(dst)
-	var err error
 	switch {
 	case ref.enc == encDict && empty > 1:
 		err = ErrCorrupt

@@ -3,6 +3,7 @@ package part
 import (
 	"bytes"
 	"cmp"
+	"context"
 	"encoding/binary"
 	"errors"
 	"hash/crc32"
@@ -866,7 +867,26 @@ func (w *Writer) copyBlock(src *Part, i int, pathMap []uint32, raw int, follows 
 	e := src.index[i*indexEntrySize:]
 	rows, minT, maxT := src.BlockStats(i)
 	start := binary.LittleEndian.Uint64(e[20:])
-	data := src.blocks[start : start+uint64(binary.LittleEndian.Uint32(e[28:]))]
+	length := uint64(binary.LittleEndian.Uint32(e[28:]))
+	var data []byte
+	if src.blocks != nil {
+		data = src.blocks[start : start+length]
+	} else {
+		if src.source == nil {
+			return ErrCorrupt
+		}
+		view, err := src.source.PinRange(context.Background(), int64(start), int64(length))
+		if err != nil {
+			return err
+		}
+		if uint64(len(view.Data)) != length {
+			view.Release()
+
+			return ErrCorrupt
+		}
+		defer view.Release()
+		data = view.Data
+	}
 	dir, err := src.directory(i, e)
 	if err != nil {
 		return err
@@ -1559,6 +1579,7 @@ func (w *Writer) sumCopied(src *Part, i int, pathMap []uint32) error {
 	if err := src.OpenBlock(i, b); err != nil {
 		return err
 	}
+	defer b.Release()
 	refs := b.Columns()
 	for j := range refs {
 		ref := &refs[j]

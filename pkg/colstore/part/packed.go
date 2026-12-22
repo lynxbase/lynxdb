@@ -387,7 +387,10 @@ func (r *packedReader) open(src []byte, rawLen int, s *packScratch) error {
 // pickedDictionaryRows unpacks only the entries named by the selected row codes.
 // Both halves of the column are checksummed before any value is returned.
 func (b *Block) pickedDictionaryRows(ref *ColumnRef, rows []uint32, dst *vec.Column) (bool, error) {
-	whole := b.data[ref.off : ref.off+ref.length]
+	whole, err := b.span(ref.off, ref.length)
+	if err != nil {
+		return false, err
+	}
 	dict, ok := skipInlinePresence(ref, whole[:ref.head])
 	if !ok {
 		return false, ErrCorrupt
@@ -403,8 +406,27 @@ func (b *Block) pickedDictionaryRows(ref *ColumnRef, rows []uint32, dst *vec.Col
 	if ref.flags&flagCounts != 0 {
 		rest, ok = skipCounts(rest, int(size))
 	}
+	if !ok || len(rest) != 0 {
+		return false, ErrCorrupt
+	}
+	if b.data != nil {
+		if !b.checked(ref, whole) {
+			return false, ErrCorrupt
+		}
+	} else {
+		whole, err = b.chunk(ref)
+		if err != nil {
+			return false, err
+		}
+		dict, _ = skipInlinePresence(ref, whole[:ref.head])
+		_, dn := binary.Uvarint(dict)
+		body, _, rawLen, ok = packedSection(dict[dn:], int(size))
+		if !ok {
+			return false, ErrCorrupt
+		}
+	}
 	codeData := whole[ref.head:]
-	if !ok || len(rest) != 0 || len(codeData) == 0 || !b.checked(ref, whole) {
+	if len(codeData) == 0 {
 		return false, ErrCorrupt
 	}
 	width := uint(bits.Len64(size - 1))
@@ -423,8 +445,23 @@ func (b *Block) pickedDictionaryRows(ref *ColumnRef, rows []uint32, dst *vec.Col
 // are given, the entries of a dictionary, of which the section may leave out
 // the first, which is then empty.
 func (b *Block) decodePackedRows(ref *ColumnRef, rows []uint32, dst *vec.Column, body []byte, rawLen, entries int, codes []uint16) error {
-	if !b.checked(ref, b.data[ref.off:ref.off+ref.length]) {
-		return ErrCorrupt
+	if b.data != nil {
+		if !b.checked(ref, b.data[ref.off:ref.off+ref.length]) {
+			return ErrCorrupt
+		}
+	} else {
+		whole, err := b.chunk(ref)
+		if err != nil {
+			return err
+		}
+		// Refresh body if RangeInvalidator re-pinned the chunk.
+		if codes == nil {
+			b2, _, rl2, _, ok := packedBody(whole, ref.hasInlinePresence())
+			if !ok {
+				return ErrCorrupt
+			}
+			body, rawLen = b2, rl2
+		}
 	}
 	if err := b.DecodePresence(ref, dst); err != nil {
 		return err
@@ -466,7 +503,10 @@ func (b *Block) DecodePackedCodes(ref *ColumnRef, dst *vec.Column) (int, bool, e
 	if ref.Kind != vec.KindString || ref.enc != encDict || ref.flags&flagPaged != 0 {
 		return 0, false, nil
 	}
-	whole := b.data[ref.off : ref.off+ref.length]
+	whole, err := b.span(ref.off, ref.length)
+	if err != nil {
+		return 0, false, err
+	}
 	dict, ok := skipInlinePresence(ref, whole[:ref.head])
 	if !ok {
 		return 0, false, ErrCorrupt
@@ -482,8 +522,18 @@ func (b *Block) DecodePackedCodes(ref *ColumnRef, dst *vec.Column) (int, bool, e
 	if ref.flags&flagCounts != 0 {
 		rest, ok = skipCounts(rest, int(size))
 	}
-	if !ok || len(rest) != 0 || !b.checked(ref, whole) {
+	if !ok || len(rest) != 0 {
 		return 0, true, ErrCorrupt
+	}
+	if b.data != nil {
+		if !b.checked(ref, whole) {
+			return 0, true, ErrCorrupt
+		}
+	} else {
+		whole, err = b.chunk(ref)
+		if err != nil {
+			return 0, true, err
+		}
 	}
 	dst.Kind, dst.Rows, dst.Layout, dst.Valid = ref.Kind, b.Rows, vec.Dict, nil
 	dst.Data, dst.Offsets, dst.Codes8, dst.Codes16 = dst.Data[:0], dst.Offsets[:0], dst.Codes8[:0], dst.Codes16[:0]
@@ -509,7 +559,10 @@ func (b *Block) PackedTextOf(ref *ColumnRef, ids []uint32, dst *vec.Column) (boo
 	if ref.Kind != vec.KindString || (ref.enc != encFlat && ref.enc != encDict) || ref.flags&flagPaged != 0 {
 		return false, nil
 	}
-	whole := b.data[ref.off : ref.off+ref.length]
+	whole, err := b.span(ref.off, ref.length)
+	if err != nil {
+		return false, err
+	}
 	chunk, ok := skipInlinePresence(ref, whole)
 	texts := ref.Count
 	if ok && ref.enc == encDict {
@@ -533,8 +586,27 @@ func (b *Block) PackedTextOf(ref *ColumnRef, ids []uint32, dst *vec.Column) (boo
 		return true, ErrCorrupt
 	}
 	b.ahead(ref)
-	if !b.checked(ref, whole) {
-		return true, ErrCorrupt
+	if b.data != nil {
+		if !b.checked(ref, whole) {
+			return true, ErrCorrupt
+		}
+	} else {
+		whole, err = b.chunk(ref)
+		if err != nil {
+			return true, err
+		}
+		chunk, ok = skipInlinePresence(ref, whole)
+		if ok && ref.enc == encDict {
+			_, dn := binary.Uvarint(chunk)
+			chunk = chunk[dn:]
+		}
+		lengths = chunk
+		if ok {
+			chunk, ok = skipInts(chunk, texts)
+		}
+		if !ok {
+			return true, ErrCorrupt
+		}
 	}
 	body := chunk[n+m : n+m+int(size)]
 	scratch := unpackers.Get().(*packScratch)
@@ -749,6 +821,27 @@ func (s *packScratch) pairTable(step *packStep, positions []byte, symbols *[2 <<
 	}
 
 	return int(*at) - 1
+}
+
+// putBit writes one packed string whose slot begins at bitOff within r.codes
+// into out[:r.stride].
+func (r *packedReader) putBit(out []byte, bitOff int) {
+	out = out[:r.stride]
+	if !r.varies {
+		copy(out, r.template)
+	}
+	start := uint64(bitOff) + uint64(r.lead)
+	for _, step := range r.schedule {
+		width, mask := uint(step.width), uint64(1)<<step.width-1
+		w := r.word(start)
+		start += uint64(step.count) * uint64(width)
+		run := out[step.at : step.at+step.count]
+		tab := r.table[step.first<<maxPackedBits : (step.first+step.count)<<maxPackedBits]
+		for j := range run {
+			run[j] = tab[j<<maxPackedBits|int(w&mask)]
+			w >>= width
+		}
+	}
 }
 
 // put writes the strings from from to to, below count, one after another

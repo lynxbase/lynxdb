@@ -1076,6 +1076,7 @@ type WordIndex struct {
 	n                    int
 	cur                  []byte
 	lists                []byte
+	listsOff             uint32
 	universe             int
 	// decoded holds the lists once read, and offs where each begins.
 	decoded []byte
@@ -1094,18 +1095,46 @@ func (b *Block) WordIndex(ref *ColumnRef, x *WordIndex) (bool, error) {
 		return false, nil
 	}
 	b.aheadIndex(ref)
-	ixb := b.data[ref.off+ref.length : ref.off+ref.length+ref.index]
-	words, lists, wordBytes, ok := ref.indexShape(ixb)
-	if !ok {
-		return false, ErrCorrupt
-	}
-	tr := ixb[len(ixb)-indexTrailer:]
-	if word, bit := soundBit(b.part.soundIndex, ref.slot); word.Load()&bit == 0 {
-		if crc32.Checksum(ixb[lists:len(ixb)-4], castagnoli) != binary.LittleEndian.Uint32(tr[24:]) {
+	ixOff := ref.off + ref.length
+	var ixb []byte
+	var words, lists, wordBytes int
+	var ok bool
+	if b.data != nil {
+		ixb = b.data[ixOff : ixOff+ref.index]
+		words, lists, wordBytes, ok = ref.indexShape(ixb)
+		if !ok {
 			return false, ErrCorrupt
 		}
-		word.Or(bit)
+		tr := ixb[len(ixb)-indexTrailer:]
+		if word, bit := soundBit(b.part.soundIndex, ref.slot); word.Load()&bit == 0 {
+			if crc32.Checksum(ixb[lists:len(ixb)-4], castagnoli) != binary.LittleEndian.Uint32(tr[24:]) {
+				return false, ErrCorrupt
+			}
+			word.Or(bit)
+		}
+	} else {
+		var err error
+		ixb, err = b.pinChecked(ixOff, ref.index, func(buf []byte) bool {
+			w, l, wb, shapeOK := ref.indexShape(buf)
+			if !shapeOK {
+				return false
+			}
+			tr := buf[len(buf)-indexTrailer:]
+			if word, bit := soundBit(b.part.soundIndex, ref.slot); word.Load()&bit == 0 {
+				if crc32.Checksum(buf[l:len(buf)-4], castagnoli) != binary.LittleEndian.Uint32(tr[24:]) {
+					return false
+				}
+				word.Or(bit)
+			}
+			words, lists, wordBytes, ok = w, l, wb, true
+
+			return true
+		})
+		if err != nil {
+			return false, err
+		}
 	}
+	tr := ixb[len(ixb)-indexTrailer:]
 	rawGroups := binary.LittleEndian.Uint32(tr[16:])
 	flags := rawGroups &^ indexGroupsMask
 	summaryBytes := 0
@@ -1119,7 +1148,7 @@ func (b *Block) WordIndex(ref *ColumnRef, x *WordIndex) (bool, error) {
 	}
 	x.b, x.slot, x.listsCRC, x.entries = b, ref.slot, binary.LittleEndian.Uint32(tr[20:]), ref.enc == encDict
 	at := lists + wordBytes
-	x.lists, x.words, x.n = ixb[:lists], ixb[lists:at], words
+	x.lists, x.listsOff, x.words, x.n = ixb[:lists], ixOff, ixb[lists:at], words
 	x.meta = ixb[at : at+words*wordEntry]
 	x.buckets = ixb[at+words*wordEntry : len(ixb)-indexTrailer-summaryBytes]
 	x.universe, x.groups = int(binary.LittleEndian.Uint32(tr[12:])), int(rawGroups&indexGroupsMask)
@@ -1455,13 +1484,25 @@ func (x *WordIndex) loadLists() error {
 	if x.read {
 		return nil
 	}
+	lists := x.lists
 	if word, bit := soundBit(x.b.part.soundLists, x.slot); word.Load()&bit == 0 {
-		if crc32.Checksum(x.lists, castagnoli) != x.listsCRC {
-			return ErrCorrupt
+		if crc32.Checksum(lists, castagnoli) != x.listsCRC {
+			if x.b.data == nil && len(lists) > 0 {
+				fresh, err := x.b.pinChecked(x.listsOff, uint32(len(lists)), func(buf []byte) bool {
+					return crc32.Checksum(buf, castagnoli) == x.listsCRC
+				})
+				if err != nil {
+					return err
+				}
+				lists = fresh
+				x.lists = fresh
+			} else {
+				return ErrCorrupt
+			}
 		}
 		word.Or(bit)
 	}
-	payload, _, stored, err := readBlob(x.lists, &x.decoded)
+	payload, _, stored, err := readBlob(lists, &x.decoded)
 	if err != nil {
 		return err
 	}
