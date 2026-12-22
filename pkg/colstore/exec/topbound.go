@@ -2,6 +2,7 @@ package exec
 
 import (
 	"bytes"
+	"context"
 	"math"
 	"strings"
 	"sync"
@@ -82,7 +83,7 @@ func (q *query) planRowTop() {
 
 var probeBlockPool = mem.Pool[part.Block]{Reset: func(b *part.Block) bool {
 	b.Release()
-	b.SetContext(nil)
+	b.SetContext(context.Background())
 
 	return true
 }}

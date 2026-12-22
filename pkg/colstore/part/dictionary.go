@@ -79,12 +79,12 @@ type Dictionary struct {
 	off, size                             uint64
 	slotsLen, exceptLen, liveLen, dataLen uint64
 	exceptions                            int
-	head      []byte
-	data      []byte
-	source    PartSource
-	policy    *IOPolicy
-	reader    packedReader
-	scratch   packScratch
+	head                                  []byte
+	data                                  []byte
+	source                                PartSource
+	policy                                *IOPolicy
+	reader                                packedReader
+	scratch                               packScratch
 	// sound has a bit for every page whose checksum was seen to match
 	// since the last Recheck, and asked is set once the kernel was asked
 	// for the sections ahead of reads of many strings; wanted has a bit
@@ -622,7 +622,8 @@ func (d *Dictionary) ValueContext(ctx context.Context, dst []byte, code uint32) 
 			if err != nil {
 				return dst, err
 			}
-			v := d.boundView(view.Data)
+			var v Dictionary
+			d.initBoundView(&v, view.Data)
 			out, err := v.Value(dst, code)
 			view.Release()
 			if err == nil {
@@ -779,7 +780,8 @@ func (d *Dictionary) valueRemoteMacro(ctx context.Context, dst []byte, code uint
 			return dst, err
 		}
 		defer view.Release()
-		v := d.boundView(view.Data)
+		var v Dictionary
+		d.initBoundView(&v, view.Data)
 
 		return v.exception(dst, i)
 	}
@@ -842,19 +844,36 @@ func (d *Dictionary) FindContext(ctx context.Context, value []byte) (code uint32
 		return 0, false, err
 	}
 	defer view.Release()
-	v := d.boundView(view.Data)
+	var v Dictionary
+	d.initBoundView(&v, view.Data)
 
 	return v.Find(value)
 }
 
-// boundView returns a lightweight stack copy of d bound to pinned dictionary
-// bytes data, sharing d's atomic sound/wanted slices.
-func (d *Dictionary) boundView(data []byte) Dictionary {
-	v := *d
-	v.data = data
-	v.reader.codes = data[:d.slotsLen]
-
-	return v
+// initBoundView initializes dst as a temporary view of d bound to pinned
+// dictionary bytes data, sharing d's atomic sound/wanted slices.
+func (d *Dictionary) initBoundView(dst *Dictionary, data []byte) {
+	dst.pathID = d.pathID
+	dst.codes = d.codes
+	dst.stored = d.stored
+	dst.values = d.values
+	dst.flat = d.flat
+	dst.off = d.off
+	dst.size = d.size
+	dst.slotsLen = d.slotsLen
+	dst.exceptLen = d.exceptLen
+	dst.liveLen = d.liveLen
+	dst.dataLen = d.dataLen
+	dst.exceptions = d.exceptions
+	dst.head = d.head
+	dst.data = data
+	dst.source = d.source
+	dst.policy = d.policy
+	dst.reader = d.reader
+	dst.reader.codes = data[:d.slotsLen]
+	dst.sound = d.sound
+	dst.wanted = d.wanted
+	dst.readAhead = d.readAhead
 }
 
 func (d *Dictionary) pinWhole(ctx context.Context) (SectionView, error) {
@@ -886,7 +905,8 @@ func (d *Dictionary) fillContext(ctx context.Context, dst *vec.Column, codes []u
 		if err != nil {
 			return err
 		}
-		v := d.boundView(view.Data)
+		var v Dictionary
+		d.initBoundView(&v, view.Data)
 		err = v.fill(dst, codes, sparse, rows)
 		view.Release()
 		if err == nil {
@@ -915,7 +935,8 @@ func (d *Dictionary) appendOddRemote(ctx context.Context, dst, codes []uint32) (
 		return dst, err
 	}
 	defer view.Release()
-	v := d.boundView(view.Data)
+	var v Dictionary
+	d.initBoundView(&v, view.Data)
 
 	return v.AppendOdd(dst, codes)
 }
@@ -929,7 +950,8 @@ func (d *Dictionary) widestEntryRemote(ctx context.Context) (int64, error) {
 		return 0, err
 	}
 	defer view.Release()
-	v := d.boundView(view.Data)
+	var v Dictionary
+	d.initBoundView(&v, view.Data)
 
 	return v.widestEntry()
 }

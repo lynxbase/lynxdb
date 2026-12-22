@@ -466,11 +466,11 @@ type localMMapSource struct {
 
 var _ part.DirectPartSource = (*localMMapSource)(nil)
 
-func (s *localMMapSource) ID() part.PartID        { return s.id }
-func (s *localMMapSource) Size() int64            { return int64(len(s.data)) }
+func (s *localMMapSource) ID() part.PartID         { return s.id }
+func (s *localMMapSource) Size() int64             { return int64(len(s.data)) }
 func (s *localMMapSource) IOPolicy() part.IOPolicy { return s.policy }
-func (s *localMMapSource) DirectData() []byte     { return s.data }
-func (s *localMMapSource) DirectBlocks() []byte   { return s.blocks }
+func (s *localMMapSource) DirectData() []byte      { return s.data }
+func (s *localMMapSource) DirectBlocks() []byte    { return s.blocks }
 
 func (s *localMMapSource) Advise(off, length int) {
 	if s.advise && s.blocks != nil {

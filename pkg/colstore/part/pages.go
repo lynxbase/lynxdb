@@ -434,12 +434,8 @@ func (b *Block) checkedFront(ref *ColumnRef, chunk []byte) bool {
 	return true
 }
 
-// checkedCodes reports whether the codes of the chunk of a dictionary column
-// match their checksum.
-func (b *Block) checkedCodes(ref *ColumnRef, chunk []byte) bool {
-	return b.checkedCodesSlice(ref, chunk[ref.head:])
-}
-
+// checkedCodesSlice reports whether the codes slice of a dictionary column
+// matches its checksum.
 func (b *Block) checkedCodesSlice(ref *ColumnRef, codes []byte) bool {
 	word, bit := soundBit(b.part.soundCodes, ref.slot)
 	if word.Load()&bit != 0 || b.part.sound[ref.slot>>6].Load()&bit != 0 {

@@ -2,6 +2,7 @@ package exec
 
 import (
 	"cmp"
+	"context"
 	"slices"
 
 	"github.com/lynxbase/lynxdb/internal/querysort"
@@ -89,14 +90,14 @@ type resolveScratch struct {
 var resolvePool = mem.Pool[resolveScratch]{Reset: func(s *resolveScratch) bool {
 	for i := range s.rs {
 		s.rs[i].b.Release()
-		s.rs[i].b.SetContext(nil)
+		s.rs[i].b.SetContext(context.Background())
 	}
 
 	return true
 }}
 var pageDecoderPool = mem.Pool[resolver]{Reset: func(r *resolver) bool {
 	r.b.Release()
-	r.b.SetContext(nil)
+	r.b.SetContext(context.Background())
 
 	return true
 }}

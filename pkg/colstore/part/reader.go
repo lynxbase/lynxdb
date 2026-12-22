@@ -70,7 +70,7 @@ type Part struct {
 	soundIndex, soundLists                []atomic.Uint64
 	// soundPages holds, per column, the pages of its text that TextOf
 	// checked on their own.
-	soundPages  []atomic.Uint64
+	soundPages   []atomic.Uint64
 	dirMu        sync.Mutex
 	dirSlabs     atomic.Pointer[dirSlabTable]
 	dirCur       *dirSlab

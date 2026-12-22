@@ -591,7 +591,7 @@ type ScanStats struct {
 // blockPool keeps the decode buffers of scan workers across scans.
 var blockPool = mem.Pool[part.Block]{Reset: func(b *part.Block) bool {
 	b.Release()
-	b.SetContext(nil)
+	b.SetContext(context.Background())
 
 	return true
 }}
@@ -836,7 +836,9 @@ func (s *Snapshot) scanParts(ctx context.Context, parts []*Handle, opts ScanOpti
 			return stats, err
 		}
 	}
-	one := func(worker int, b *part.Block, fc *part.FilterCursor, i int) bool { return r.one(worker, b, fc, i, &units[i]) }
+	one := func(worker int, b *part.Block, fc *part.FilterCursor, i int) bool {
+		return r.one(worker, b, fc, i, &units[i])
+	}
 	switch n := len(units); {
 	case opts.ByTime != 0 && opts.Bound != nil:
 		r.byTime(lists)
@@ -1030,7 +1032,7 @@ func (r *scanRun) each(g, lo, hi int, do func(worker int, b *part.Block, fc *par
 		b.SetContext(r.ctx)
 		defer func() {
 			b.Release()
-			b.SetContext(nil)
+			b.SetContext(context.Background())
 			blockPool.Put(b)
 		}()
 		var fc part.FilterCursor

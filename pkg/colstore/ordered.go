@@ -645,7 +645,7 @@ func (s *RangeScan) Run(ctx context.Context, workers int, fn func(worker int, r 
 			b.SetContext(ctx)
 			defer func() {
 				b.Release()
-				b.SetContext(nil)
+				b.SetContext(context.Background())
 				blockPool.Put(b)
 			}()
 			for ctx.Err() == nil {
