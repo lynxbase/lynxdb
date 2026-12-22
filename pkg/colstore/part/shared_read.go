@@ -1,6 +1,7 @@
 package part
 
 import (
+	"context"
 	"encoding/binary"
 	"slices"
 
@@ -63,6 +64,9 @@ func (b *Block) decodeShared(ref *ColumnRef, chunk []byte, sparse bool, rows int
 		return ErrCorrupt
 	}
 	d.Ahead(ref.Count)
+	if d.data != nil && d.readAhead != nil && !d.asked.Load() {
+		b.spans = d.aheadOf(codes, b.spans)
+	}
 
 	return d.fillContext(b.context(), dst, codes, sparse, rows)
 }
@@ -70,17 +74,22 @@ func (b *Block) decodeShared(ref *ColumnRef, chunk []byte, sparse bool, rows int
 // fill makes dst hold the strings of codes: one for every row of rows, or
 // with sparse set one for every row that dst.Valid marks.
 func (d *Dictionary) fill(dst *vec.Column, codes []uint32, sparse bool, rows int) error {
+	if err := d.ensureMeta(context.Background()); err != nil {
+		return err
+	}
 	if need := len(codes) * d.reader.stride; cap(dst.Data) < need {
 		dst.Data = make([]byte, 0, need)
 	}
 	data := dst.Data[:0]
 	dst.Offsets = grow(dst.Offsets, rows+1)
 	offsets := dst.Offsets
-	if d.liveLen == 0 && len(codes) <= rows {
+	if d.liveLen == 0 && len(codes) <= rows && (d.readAhead == nil || d.asked.Load()) {
 		// The strings lie all over the dictionary, each a miss of the
 		// processor's cache. Reading a word at either end of every slot
 		// first, into memory that the offsets take below, lets the misses
 		// of many strings be served at once and not one after another.
+		// Guard against cold un-advised MADV_RANDOM mappings so scattered
+		// slot touches never trigger a 4 KiB page-fault storm.
 		slot, last := uint64(d.reader.slot), uint64(d.reader.slot+7)/8
 		for i, code := range codes {
 			at := uint64(code) * slot >> 3
@@ -250,7 +259,7 @@ func (b *Block) AheadRows(ref *ColumnRef, rows []uint32) error {
 	if !ok {
 		return ErrCorrupt
 	}
-	if d.readAhead == nil || d.asked.Load() {
+	if (d.readAhead == nil && d.source == nil) || d.asked.Load() {
 		return nil
 	}
 	if ref.flags&flagSparse != 0 {
@@ -319,6 +328,9 @@ func (b *Block) DecodeRows(ref *ColumnRef, rows []uint32, dst *vec.Column) error
 		return err
 	}
 	dst.Codes8, dst.Codes16 = dst.Codes8[:0], dst.Codes16[:0]
+	if d.data == nil {
+		return d.decodeRowsRemote(b.context(), picked, codes, dst, b.Rows)
+	}
 	b.spans = d.aheadOf(codes, b.spans)
 	data := dst.Data[:0]
 	dst.Offsets = grow(dst.Offsets, b.Rows+1)
@@ -335,12 +347,108 @@ func (b *Block) DecodeRows(ref *ColumnRef, rows []uint32, dst *vec.Column) error
 		if !dst.IsValid(r) {
 			continue
 		}
-		if data, err = d.ValueContext(b.context(), data, codes[next]); err != nil {
+		if data, err = d.Value(data, codes[next]); err != nil {
 			return err
 		}
 		next++
 	}
 	for ; at <= b.Rows; at++ {
+		offsets[at] = uint32(len(data))
+	}
+	dst.Data = data
+
+	return nil
+}
+
+func (d *Dictionary) decodeRowsRemote(ctx context.Context, picked, codes []uint32, dst *vec.Column, rows int) error {
+	if d.source == nil {
+		return ErrCorrupt
+	}
+	if len(codes) == 0 {
+		dst.Data = dst.Data[:0]
+		dst.Offsets = grow(dst.Offsets, rows+1)
+		clear(dst.Offsets)
+
+		return nil
+	}
+	if err := d.ensureMeta(ctx); err != nil {
+		return err
+	}
+	if d.shouldPinWholeData(codes) {
+		for attempt := range 2 {
+			view, err := d.pinDataZone(ctx)
+			if err != nil {
+				return err
+			}
+			var v Dictionary
+			d.initBoundView(&v, view.Data)
+			data := dst.Data[:0]
+			dst.Offsets = grow(dst.Offsets, rows+1)
+			offsets := dst.Offsets
+			at, next := 0, 0
+			var derr error
+			for _, row := range picked {
+				r := int(row)
+				if r >= rows {
+					continue
+				}
+				for ; at <= r; at++ {
+					offsets[at] = uint32(len(data))
+				}
+				if !dst.IsValid(r) {
+					continue
+				}
+				if data, derr = v.Value(data, codes[next]); derr != nil {
+					break
+				}
+				next++
+			}
+			view.Release()
+			if derr == nil {
+				for ; at <= rows; at++ {
+					offsets[at] = uint32(len(data))
+				}
+				dst.Data = data
+
+				return nil
+			}
+			if attempt == 0 && derr == ErrCorrupt {
+				if inv, ok := d.source.(RangeInvalidator); ok {
+					inv.InvalidateRange(int64(d.off), int64(d.dataLen))
+
+					continue
+				}
+			}
+
+			return derr
+		}
+
+		return ErrCorrupt
+	}
+	resolved, err := d.resolveCodesRemote(ctx, codes)
+	if err != nil {
+		return err
+	}
+	data := dst.Data[:0]
+	dst.Offsets = grow(dst.Offsets, rows+1)
+	offsets := dst.Offsets
+	at, next := 0, 0
+	for _, row := range picked {
+		r := int(row)
+		if r >= rows {
+			continue
+		}
+		for ; at <= r; at++ {
+			offsets[at] = uint32(len(data))
+		}
+		if !dst.IsValid(r) {
+			continue
+		}
+		u := resolved.codePos[next]
+		next++
+		data = append(data, resolved.data[resolved.offs[u]:resolved.offs[u+1]]...)
+	}
+	for ; at <= rows; at++ {
 		offsets[at] = uint32(len(data))
 	}
 	dst.Data = data

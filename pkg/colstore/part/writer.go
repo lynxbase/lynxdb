@@ -2137,6 +2137,7 @@ func (w *Writer) Close() error {
 	}
 	if hasDicts {
 		incompatFlags |= IncompatPartDict
+		compatFlags |= CompatDictMetaTail
 	}
 	if fb.anyZstd {
 		incompatFlags |= IncompatZstdFooter

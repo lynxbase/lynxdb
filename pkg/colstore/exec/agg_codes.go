@@ -614,6 +614,7 @@ func (c *codedWorker) drain() {
 // turned into strings once they reach the limit.
 func (cg *codedGroups) handOn(x *execution, r int) {
 	if cr := &cg.ranges[r]; !cr.dense && cr.n >= cg.limit {
+		cg.dict.Ahead(cr.n)
 		bytes := cr.bytes()
 		cr.acct.ReleaseAll()
 		var charged int64
@@ -1041,6 +1042,18 @@ func (cb *codedBits) set(r int, marks []uint64) {
 // hand queues what a part held when the last worker left it.
 func (x *execution) hand(cg *codedGroups, marked []*codedBits) {
 	if cg != nil {
+		var totalGroups int
+		for r := range cg.ranges {
+			t := &cg.ranges[r].codeTable
+			if t.dense {
+				totalGroups += min(1<<cg.shift, max(cg.dict.Len()-(r<<cg.shift), 0))
+			} else {
+				totalGroups += t.n
+			}
+		}
+		if totalGroups > 0 {
+			cg.dict.Ahead(totalGroups)
+		}
 		for r := range cg.ranges {
 			cr := &cg.ranges[r]
 			t := &cr.codeTable
@@ -1063,6 +1076,29 @@ func (x *execution) hand(cg *codedGroups, marked []*codedBits) {
 	for _, cb := range marked {
 		if cb == nil {
 			continue
+		}
+		// Count active distinct codes up to the whole-dictionary promotion
+		// threshold so dense aggregations issue sequential MADV_WILLNEED
+		// before workers resolve strings.
+		threshold := int(cb.dict.Size()/4096) + 1
+		var activeCodes int
+		for r := range cb.ranges {
+			maps := cb.ranges[r].maps
+			if len(maps) == 0 || activeCodes >= threshold {
+				continue
+			}
+			for w := 0; w < cb.words() && activeCodes < threshold; w++ {
+				var union uint64
+				for _, held := range maps {
+					if held != nil {
+						union |= held[w]
+					}
+				}
+				activeCodes += bits.OnesCount64(union)
+			}
+		}
+		if activeCodes > 0 {
+			cb.dict.Ahead(activeCodes)
 		}
 		for r := range cb.ranges {
 			br := &cb.ranges[r]
@@ -1215,7 +1251,7 @@ func (c *codedWorker) resolveGroup(cg *codedGroups, key uint64, state []int64) e
 	none := code == uint32(cg.dict.Len())
 	if !none {
 		var err error
-		if s.value, err = cg.dict.Value(s.value[:0], code); err != nil {
+		if s.value, err = cg.dict.ValueContext(a.w.x.ctx, s.value[:0], code); err != nil {
 			return err
 		}
 	}
@@ -1272,7 +1308,7 @@ func (c *codedWorker) resolveBits(cb *codedBits, maps [][]uint64, r int) error {
 			for word := held[i]; word != 0; word &= word - 1 {
 				b := bits.TrailingZeros64(word)
 				if hashed>>b&1 == 0 {
-					if s.value, err = cb.dict.Value(s.value[:0], base+uint32(i<<6|b)); err != nil {
+					if s.value, err = cb.dict.ValueContext(a.w.x.ctx, s.value[:0], base+uint32(i<<6|b)); err != nil {
 						return err
 					}
 					lo[b], hi[b] = vec.Hash128(s.value)

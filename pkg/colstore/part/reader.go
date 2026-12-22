@@ -1069,6 +1069,23 @@ func (p *Part) collectKinds() {
 	p.dirKinds = kinds
 }
 
+// Close releases any cached remote SectionViews and metadata memory held by
+// the part (such as pinned dictionary DictMetaTail views). It is idempotent.
+func (p *Part) Close() error {
+	for _, d := range p.dicts {
+		if d != nil {
+			d.close()
+		}
+	}
+	if p.recent != nil {
+		if small := p.recent.part.Load(); small != nil {
+			_ = small.Close()
+		}
+	}
+
+	return nil
+}
+
 // SetReadAhead makes the part announce the bytes it is about to read, as an
 // offset and a length in its block mapping, to fn, which a part mapped from a
 // file uses to have them read in one request.
@@ -2267,6 +2284,7 @@ func (p *Part) ForgetReadAhead() {
 	for _, d := range p.dicts {
 		if d != nil {
 			d.asked.Store(false)
+			d.metaAdvised.Store(false)
 			for i := range d.wanted {
 				d.wanted[i].Store(0)
 			}

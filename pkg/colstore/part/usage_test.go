@@ -32,7 +32,7 @@ func TestUsageAddsUpToThePartSize(t *testing.T) {
 		total += c.ChunkBytes + c.DirectoryBytes + c.FilterBytes
 		if c.Dictionary != nil {
 			d := c.Dictionary
-			if d.SlotBytes+d.ExceptionBytes+d.LiveBytes+d.ChecksumBytes != d.Bytes {
+			if d.SlotBytes+d.ExceptionBytes+d.LiveBytes+d.ChecksumBytes+d.FenceBytes != d.Bytes {
 				t.Errorf("%s: the sections of the dictionaries do not add up to their %d bytes", key.Path, d.Bytes)
 			}
 			total += d.Bytes
@@ -96,8 +96,11 @@ func TestUsageCountsPartDictionaries(t *testing.T) {
 	if total != u.Bytes || u.Bytes != int64(p.Size()) {
 		t.Fatalf("usage accounts for %d bytes, usage size %d, part size %d", total, u.Bytes, p.Size())
 	}
-	if d.SlotBytes+d.ExceptionBytes+d.LiveBytes+d.ChecksumBytes != d.Bytes {
+	if d.SlotBytes+d.ExceptionBytes+d.LiveBytes+d.ChecksumBytes+d.FenceBytes != d.Bytes {
 		t.Fatalf("the sections of the dictionary do not add up to its %d bytes", d.Bytes)
+	}
+	if d.FenceBytes <= 0 {
+		t.Fatalf("expected non-zero DictMetaTail fence bytes, got %d", d.FenceBytes)
 	}
 	// The dictionary and its codes take less than the writer took the
 	// column to take in single blocks.
