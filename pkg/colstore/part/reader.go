@@ -58,10 +58,11 @@ type Part struct {
 	// without its codes.
 	sound, soundHead     []atomic.Uint64
 	advised, advisedHead []atomic.Uint64
-	// advisedIndex, advisedCodes, advisedFront and advisedPresence mark the
-	// columns whose index, whose codes of a dictionary, whose front and
-	// whose presence were asked for apart from their text.
-	advisedIndex, advisedCodes, advisedFront, advisedPresence []atomic.Uint64
+	// advisedIndex, advisedIndexDir, advisedCodes, advisedFront and
+	// advisedPresence mark the columns whose full index, whose index
+	// directory alone, whose codes of a dictionary, whose front and whose
+	// presence were asked for apart from their text.
+	advisedIndex, advisedIndexDir, advisedCodes, advisedFront, advisedPresence []atomic.Uint64
 	// soundFront, soundCodes and soundPresence mark the fronts of paged
 	// chunks, the codes of dictionaries and the presence sections of sparse
 	// columns checked on their own, and soundIndex and soundLists the
@@ -359,6 +360,7 @@ func openAt(buf []byte, baseOff, totalSize uint64, budget *mem.Budget) (*Part, e
 	p.advised = make([]atomic.Uint64, len(p.sound))
 	p.advisedHead = make([]atomic.Uint64, len(p.sound))
 	p.advisedIndex = make([]atomic.Uint64, len(p.sound))
+	p.advisedIndexDir = make([]atomic.Uint64, len(p.sound))
 	p.advisedCodes = make([]atomic.Uint64, len(p.sound))
 	p.advisedFront = make([]atomic.Uint64, len(p.sound))
 	p.advisedPresence = make([]atomic.Uint64, len(p.sound))
@@ -1389,8 +1391,10 @@ type ColumnRef struct {
 	// to its codes and their checksum, and zero for other columns.
 	head, headCRC uint32
 	// index is the bytes of the index of the column's words that end its
-	// chunk, which length leaves out.
-	index uint32
+	// chunk, which length leaves out; indexDir is its trailing directory
+	// bytes (0 on legacy parts without CompatIndexDirLen).
+	index    uint32
+	indexDir uint32
 	// front and frontCRC are, for a paged column, the bytes of the chunk
 	// before its pages and their checksum.
 	front, frontCRC uint32
@@ -1818,7 +1822,7 @@ func (b *Block) seek(key uint64) int {
 // readStats fills the statistics of c from those at offset at of stats,
 // as the kind, encoding and flags of c call for, and returns their bytes; it
 // marks c bad when they run short.
-func readStats(stats []byte, at uint32, c *ColumnRef) int {
+func readStats(stats []byte, at uint32, c *ColumnRef, hasIndexDirLen bool) int {
 	r := reader{}
 	if uint64(at) <= uint64(len(stats)) {
 		r.buf = stats[at:]
@@ -1877,10 +1881,19 @@ func readStats(stats []byte, at uint32, c *ColumnRef) int {
 		}
 	}
 	if c.flags&flagIndexed != 0 {
-		if index := r.uvarint(); index <= uint64(c.length) {
+		index := r.uvarint()
+		if index <= uint64(c.length) {
 			c.index = uint32(index)
 		} else {
 			r.bad = true
+		}
+		if hasIndexDirLen {
+			dir := r.uvarint()
+			if dir >= indexTrailer && dir <= index {
+				c.indexDir = uint32(dir)
+			} else {
+				r.bad = true
+			}
 		}
 	}
 	if c.enc == encConst && c.Kind != vec.KindInt {
@@ -1914,7 +1927,7 @@ func (b *Block) col(i int) *ColumnRef {
 		crc:    binary.LittleEndian.Uint32(e[20:]),
 		slot:   b.slot + uint32(i),
 	}
-	readStats(b.stats, binary.LittleEndian.Uint32(e[24:]), c)
+	readStats(b.stats, binary.LittleEndian.Uint32(e[24:]), c, b.part.compatFlags&CompatIndexDirLen != 0)
 	if c.bad || c.Count <= 0 || c.Count > b.Rows || uint64(c.off)+uint64(c.length) > uint64(b.length) ||
 		int(c.PathID) >= len(b.part.paths) || (c.flags&flagSparse == 0) != (c.Count == b.Rows) ||
 		(c.flags&flagSharedPresence != 0 && uint64(c.presenceOff)+uint64(c.presence) > uint64(b.length)) ||
@@ -2277,6 +2290,7 @@ func (p *Part) ForgetReadAhead() {
 		p.advised[i].Store(0)
 		p.advisedHead[i].Store(0)
 		p.advisedIndex[i].Store(0)
+		p.advisedIndexDir[i].Store(0)
 		p.advisedCodes[i].Store(0)
 		p.advisedFront[i].Store(0)
 		p.advisedPresence[i].Store(0)
@@ -2488,7 +2502,11 @@ func (b *Block) Ahead(wants []Want) {
 				continue
 			}
 			if ref.index > 0 && want.Use != UseValues && want.Use != UsePresence && want.Use != UseLengths {
-				b.spans = b.indexSpans(b.spans, ref)
+				if want.Use == UseCounts {
+					b.spans = b.indexDirSpans(b.spans, ref)
+				} else {
+					b.spans = b.indexSpans(b.spans, ref)
+				}
 				if want.Use == UseLists {
 					b.spans = b.codesSpans(b.spans, ref)
 				}

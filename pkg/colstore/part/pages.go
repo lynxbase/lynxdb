@@ -844,6 +844,27 @@ func (b *Block) indexSpans(spans [][2]uint32, ref *ColumnRef) [][2]uint32 {
 	return append(spans, [2]uint32{ref.off + ref.length, ref.off + ref.length + ref.index})
 }
 
+// indexDirSpans appends to spans, once until the pages of the part are let go
+// of, only the trailing directory region [indexDirOff, indexEnd) of the word
+// index of ref (skipping the lists payload). Legacy parts without
+// CompatIndexDirLen (ref.indexDir == 0) fall back to indexSpans.
+func (b *Block) indexDirSpans(spans [][2]uint32, ref *ColumnRef) [][2]uint32 {
+	if ref.indexDir == 0 {
+		return b.indexSpans(spans, ref)
+	}
+	if b.data != nil {
+		p := b.part
+		word, bit := soundBit(p.advisedIndexDir, ref.slot)
+		if word.Load()&bit != 0 || p.advisedIndex[ref.slot>>6].Load()&bit != 0 {
+			return spans
+		}
+		word.Or(bit)
+	}
+	end := ref.off + ref.length + ref.index
+
+	return append(spans, [2]uint32{end - ref.indexDir, end})
+}
+
 // codesSpans appends to spans, once, what maps the entries of the
 // dictionary column of ref to rows: its codes, which end where its index
 // begins, and what before them DecodeCodes reads (the front of a paged chunk
@@ -1025,6 +1046,15 @@ func (b *Block) advise(spans [][2]uint32) {
 func (b *Block) aheadIndex(ref *ColumnRef) {
 	if b.part.readAhead != nil {
 		b.spans = b.indexSpans(b.spans[:0], ref)
+		b.advise(b.spans)
+	}
+}
+
+// aheadIndexDir asks for only the directory region of the word index of ref
+// before it is opened.
+func (b *Block) aheadIndexDir(ref *ColumnRef) {
+	if b.part.readAhead != nil {
+		b.spans = b.indexDirSpans(b.spans[:0], ref)
 		b.advise(b.spans)
 	}
 }

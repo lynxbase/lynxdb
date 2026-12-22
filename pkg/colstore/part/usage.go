@@ -177,7 +177,7 @@ func (p *Part) AddUsage(u *Usage, sections func(path string) bool) error {
 			}
 			lead = min(lead, off)
 			ref := ColumnRef{Kind: kind, enc: enc, flags: flags, off: off, length: length, crc: binary.LittleEndian.Uint32(ent[20:])}
-			stat := readStats(stats, binary.LittleEndian.Uint32(ent[24:]), &ref)
+			stat := readStats(stats, binary.LittleEndian.Uint32(ent[24:]), &ref, p.compatFlags&CompatIndexDirLen != 0)
 			if ref.bad || (ref.flags&flagSharedPresence != 0 && uint64(ref.presenceOff)+uint64(ref.presence) > uint64(size)) {
 				return ErrCorrupt
 			}
@@ -273,8 +273,8 @@ func (a *Amount) add(blocks, values int, bytes, raw int64) *Amount {
 
 // statSize returns the bytes of the statistics and constant value of a
 // directory entry at offset at of stats.
-func statSize(stats []byte, at uint32, kind vec.Kind, enc, flags uint8) int {
-	return readStats(stats, at, &ColumnRef{Kind: kind, enc: enc, flags: flags, length: math.MaxUint32})
+func statSize(stats []byte, at uint32, kind vec.Kind, enc, flags uint8, hasIndexDirLen bool) int {
+	return readStats(stats, at, &ColumnRef{Kind: kind, enc: enc, flags: flags, length: math.MaxUint32}, hasIndexDirLen)
 }
 
 // addFooter adds the TLV sections of the footer to the regions of u and returns

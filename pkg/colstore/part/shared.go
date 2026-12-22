@@ -1374,8 +1374,11 @@ func (w *Writer) copyChunks(src *Part, i int, data, ents []byte) error {
 // patchCopied makes the directory entries ents of a copied block, whose
 // statistics stats holds, describe the chunks as copyChunks laid them out,
 // and returns the statistics of the copy: those of the block but for the
-// entries whose strings became codes, which have none.
-func (w *Writer) patchCopied(ents, stats []byte) []byte {
+// entries whose strings became codes, which have none. When src lacks
+// CompatIndexDirLen, any copied flagIndexed entry is upgraded in place with
+// its indexDirLen derived from the copied index trailer.
+func (w *Writer) patchCopied(src *Part, data, ents, stats []byte) ([]byte, error) {
+	srcHasDirLen := src.compatFlags&CompatIndexDirLen != 0
 	converted := false
 	for _, rc := range w.recoded {
 		if rc.shared {
@@ -1383,10 +1386,21 @@ func (w *Writer) patchCopied(ents, stats []byte) []byte {
 			ents[rc.at*dirEntrySize+7], converted = 1, true
 		}
 	}
-	if converted {
+	upgradeIndexDir := false
+	if !srcHasDirLen {
+		for at := 0; at < len(ents); at += dirEntrySize {
+			if ents[at+7] == 0 && ents[at+6]&flagIndexed != 0 {
+				upgradeIndexDir = true
+
+				break
+			}
+		}
+	}
+	if converted || upgradeIndexDir {
 		// Rebuild statistics before overwriting entry offsets, lengths and
 		// checksums so inline encConst columns converted to encShared keep
-		// their presence length and checksum from the original entry.
+		// their presence length and checksum from the original entry, and
+		// legacy flagIndexed entries gain indexDirLen.
 		w.stats = w.stats[:0]
 		for at := 0; at < len(ents); at += dirEntrySize {
 			e := ents[at:]
@@ -1401,7 +1415,7 @@ func (w *Writer) patchCopied(ents, stats []byte) []byte {
 					length: binary.LittleEndian.Uint32(e[16:]),
 					crc:    binary.LittleEndian.Uint32(e[20:]),
 				}
-				readStats(stats, old, &ref)
+				readStats(stats, old, &ref, srcHasDirLen)
 				e[5], e[6], e[7] = encShared, e[6]&(flagSparse|flagSharedPresence), 0
 				if e[6]&flagSparse != 0 {
 					if e[6]&flagSharedPresence != 0 {
@@ -1413,7 +1427,34 @@ func (w *Writer) patchCopied(ents, stats []byte) []byte {
 
 				continue
 			}
-			if n := statSize(stats, old, vec.Kind(e[4]), e[5], e[6]); n > 0 {
+			if !srcHasDirLen && e[6]&flagIndexed != 0 {
+				off := binary.LittleEndian.Uint32(e[12:])
+				length := binary.LittleEndian.Uint32(e[16:])
+				ref := ColumnRef{
+					Kind:   vec.Kind(e[4]),
+					enc:    e[5],
+					flags:  e[6],
+					off:    off,
+					length: length,
+					crc:    binary.LittleEndian.Uint32(e[20:]),
+				}
+				n := readStats(stats, old, &ref, false)
+				if n <= 0 || ref.bad || e[5] == encConst || ref.index < indexTrailer ||
+					uint64(off)+uint64(length) > uint64(len(data)) || ref.index > length {
+					return nil, ErrCorrupt
+				}
+				tr := data[off+length-indexTrailer : off+length]
+				listsLen := binary.LittleEndian.Uint32(tr[4:])
+				if listsLen > ref.index-indexTrailer {
+					return nil, ErrCorrupt
+				}
+				indexDirLen := ref.index - listsLen
+				w.stats = append(w.stats, stats[old:int(old)+n]...)
+				w.stats = binary.AppendUvarint(w.stats, uint64(indexDirLen))
+
+				continue
+			}
+			if n := statSize(stats, old, vec.Kind(e[4]), e[5], e[6], srcHasDirLen); n > 0 {
 				w.stats = append(w.stats, stats[old:int(old)+n]...)
 			}
 		}
@@ -1426,5 +1467,5 @@ func (w *Writer) patchCopied(ents, stats []byte) []byte {
 		binary.LittleEndian.PutUint32(e[20:], rc.crc)
 	}
 
-	return stats
+	return stats, nil
 }
