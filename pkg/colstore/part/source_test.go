@@ -902,3 +902,265 @@ func TestRemoteSourceConcurrentReadersWithBudget(t *testing.T) {
 		t.Fatalf("leaked pins after tight budget: %d", leaked)
 	}
 }
+
+// TestRemoteWordIndexUseCountsAndMiniSectionIsolation verifies that over a
+// remote PartSource (S3 policy):
+//   - UseCounts (Block.Ahead + Block.WordIndex + Find + Rows + CanSettlePrefix)
+//     fetches ONLY ref.indexDir bytes (>= 70% reduction) and 0 bytes of lists.
+//   - Single-word AppendList on a multi-section (S >= 4) block pins and
+//     decompresses ONLY its own mini-section (>= 2.5x fewer bytes than lists).
+//   - Corrupting one mini-section leaves other sections readable, triggers
+//     RangeInvalidator retry for ONLY that section, and returns ErrCorrupt on
+//     persistent corruption.
+func TestRemoteWordIndexUseCountsAndMiniSectionIsolation(t *testing.T) {
+	t.Parallel()
+	raw := buildMultiSectionOTelPart(t, 16384)
+	local, err := Open(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hint := local.TailHint()
+	policy := remoteS3Policy()
+	ctx := context.Background()
+
+	var lb Block
+	if err := local.OpenBlock(0, &lb); err != nil {
+		t.Fatal(err)
+	}
+	bodyID, _ := local.PathID("body")
+	lref, _ := lb.Column(bodyID, vec.KindString)
+	var lx WordIndex
+	if ok, err := lb.WordIndex(lref, &lx); err != nil || !ok {
+		t.Fatalf("local WordIndex: ok=%v err=%v", ok, err)
+	}
+	if lx.Sections() < 4 {
+		t.Fatalf("expected >= 4 mini-sections, got %d", lx.Sections())
+	}
+	ixAbsOff := int64(lb.start) + int64(lref.off+lref.length)
+	dirAbsOff := ixAbsOff + int64(lref.index-lref.indexDir)
+	dirAbsEnd := ixAbsOff + int64(lref.index)
+
+	// 1. UseCounts: 0 bytes of lists fetched, >= 70% byte reduction vs ref.index.
+	{
+		src := newMockRemoteSource(raw, policy)
+		rp, err := OpenSource(ctx, src, hint)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var rb Block
+		rb.SetContext(ctx)
+		if err := rp.OpenBlock(0, &rb); err != nil {
+			t.Fatal(err)
+		}
+		src.resetStats()
+		rb.Ahead([]Want{{ID: bodyID, Use: UseCounts}})
+		ref, _ := rb.Column(bodyID, vec.KindString)
+		var rx WordIndex
+		if ok, err := rb.WordIndex(ref, &rx); err != nil || !ok {
+			t.Fatalf("remote WordIndex: ok=%v err=%v", ok, err)
+		}
+		hotIdx, ok := rx.Find([]byte("error"))
+		if !ok || rx.Rows(hotIdx) != lx.Rows(hotIdx) {
+			t.Fatalf("remote Find/Rows mismatch: ok=%v rows=%d want=%d", ok, rx.Rows(hotIdx), lx.Rows(hotIdx))
+		}
+		if rx.CanSettlePrefix([]byte("zzzz")) != lx.CanSettlePrefix([]byte("zzzz")) {
+			t.Fatal("CanSettlePrefix mismatch")
+		}
+		lo, hi := rx.FindPrefix([]byte("tok0"))
+		llo, lhi := lx.FindPrefix([]byte("tok0"))
+		if lo != llo || hi != lhi {
+			t.Fatalf("FindPrefix mismatch: [%d,%d) vs [%d,%d)", lo, hi, llo, lhi)
+		}
+
+		src.mu.Lock()
+		gets := slices.Clone(src.gets)
+		bytesRead := src.bytesRead
+		src.mu.Unlock()
+
+		for _, g := range gets {
+			if g.Off < dirAbsOff && g.Off+g.Len > ixAbsOff {
+				t.Fatalf("UseCounts fetched lists bytes: GET [%d, %d) overlaps lists [%d, %d)",
+					g.Off, g.Off+g.Len, ixAbsOff, dirAbsOff)
+			}
+		}
+		if len(gets) != 1 || gets[0].Off != dirAbsOff || gets[0].Off+gets[0].Len != dirAbsEnd {
+			t.Fatalf("UseCounts GETs = %v, want single [%d, %d)", gets, dirAbsOff, dirAbsEnd)
+		}
+		if bytesRead != int64(lref.indexDir) {
+			t.Fatalf("UseCounts fetched %d bytes, want exact ref.indexDir=%d (gets=%v)", bytesRead, lref.indexDir, gets)
+		}
+		reduction := 1.0 - float64(bytesRead)/float64(lref.index)
+		if reduction < 0.70 {
+			t.Fatalf("UseCounts byte reduction %.1f%% < 70%% (%d vs %d)", 100*reduction, bytesRead, lref.index)
+		}
+		rb.Release()
+		if leaked := src.CheckNoLeakedPins(); leaked != 0 {
+			t.Fatalf("leaked pins: %d", leaked)
+		}
+	}
+
+	// 2. Single-word AppendList fetches ONLY 1 mini-section (>= 2.5x fewer bytes).
+	wordSec0, wordSec0B, wordSec3 := -1, -1, -1
+	for w := range lx.Words() {
+		switch lx.wordSection(w) {
+		case 0:
+			if wordSec0 < 0 {
+				wordSec0 = w
+			} else if wordSec0B < 0 {
+				wordSec0B = w
+			}
+		case 3:
+			if wordSec3 < 0 {
+				wordSec3 = w
+			}
+		}
+	}
+	if wordSec0 < 0 || wordSec0B < 0 || wordSec3 < 0 {
+		t.Fatalf("missing test words: sec0=(%d,%d) sec3=%d", wordSec0, wordSec0B, wordSec3)
+	}
+	wantSec0, err := lx.AppendList(wordSec0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantSec0B, err := lx.AppendList(wordSec0B, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantSec3, err := lx.AppendList(wordSec3, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sec0Off, sec0End := lx.listSectionSpan(0)
+	sec0AbsOff, sec0AbsEnd := int64(lb.start)+int64(sec0Off), int64(lb.start)+int64(sec0End)
+	sec3Off, sec3End := lx.listSectionSpan(3)
+	sec3AbsOff, sec3AbsEnd := int64(lb.start)+int64(sec3Off), int64(lb.start)+int64(sec3End)
+
+	{
+		src := newMockRemoteSource(raw, policy)
+		rp, err := OpenSource(ctx, src, hint)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var rb Block
+		rb.SetContext(ctx)
+		if err := rp.OpenBlock(0, &rb); err != nil {
+			t.Fatal(err)
+		}
+		ref, _ := rb.Column(bodyID, vec.KindString)
+		var rx WordIndex
+		if ok, err := rb.WordIndex(ref, &rx); err != nil || !ok {
+			t.Fatalf("remote WordIndex: ok=%v err=%v", ok, err)
+		}
+		src.resetStats()
+		got0, err := rx.AppendList(wordSec0, nil)
+		if err != nil || !slices.Equal(got0, wantSec0) {
+			t.Fatalf("AppendList sec0 mismatch: err=%v len=%d want=%d", err, len(got0), len(wantSec0))
+		}
+		src.mu.Lock()
+		gets := slices.Clone(src.gets)
+		bytesRead := src.bytesRead
+		src.mu.Unlock()
+		if len(gets) != 1 || gets[0].Off != sec0AbsOff || gets[0].Off+gets[0].Len != sec0AbsEnd {
+			t.Fatalf("AppendList sec0 GETs = %v, want single [%d, %d)", gets, sec0AbsOff, sec0AbsEnd)
+		}
+		if float64(lx.ListsSize())/float64(bytesRead) < 2.5 {
+			t.Fatalf("single-section reduction %.2fx < 2.5x (sec0=%d B, total lists=%d B)",
+				float64(lx.ListsSize())/float64(bytesRead), bytesRead, lx.ListsSize())
+		}
+
+		// Second word in same section 0 must issue 0 additional GETs.
+		src.resetStats()
+		got0B, err := rx.AppendList(wordSec0B, nil)
+		if err != nil || !slices.Equal(got0B, wantSec0B) {
+			t.Fatalf("AppendList sec0B mismatch: err=%v", err)
+		}
+		if g, _, _, n, _ := src.stats(); g != 0 || n != 0 {
+			t.Fatalf("second word in same section issued %d GETs (%d B), want 0", g, n)
+		}
+		rb.Release()
+		if leaked := src.CheckNoLeakedPins(); leaked != 0 {
+			t.Fatalf("leaked pins: %d", leaked)
+		}
+	}
+
+	// 3. Remote corruptOnce on section 3 triggers single RangeInvalidator retry for section 3 only.
+	{
+		src := newMockRemoteSource(raw, policy)
+		src.corruptOnce = func(off, length int64) bool {
+			return off == sec3AbsOff && off+length == sec3AbsEnd
+		}
+		rp, err := OpenSource(ctx, src, hint)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var rb Block
+		rb.SetContext(ctx)
+		if err := rp.OpenBlock(0, &rb); err != nil {
+			t.Fatal(err)
+		}
+		ref, _ := rb.Column(bodyID, vec.KindString)
+		var rx WordIndex
+		if ok, err := rb.WordIndex(ref, &rx); err != nil || !ok {
+			t.Fatalf("WordIndex: ok=%v err=%v", ok, err)
+		}
+		src.resetStats()
+		// Section 0 succeeds with 0 invalidations.
+		if got, err := rx.AppendList(wordSec0, nil); err != nil || !slices.Equal(got, wantSec0) {
+			t.Fatalf("sec0 read failed: err=%v", err)
+		}
+		if _, _, _, _, inv := src.stats(); inv != 0 {
+			t.Fatalf("unexpected invalidations on healthy section 0: %d", inv)
+		}
+		// Section 3 triggers 1 invalidation on [sec3AbsOff, sec3AbsEnd) and succeeds on retry.
+		got3, err := rx.AppendList(wordSec3, nil)
+		if err != nil || !slices.Equal(got3, wantSec3) {
+			t.Fatalf("sec3 retry failed: err=%v len=%d want=%d", err, len(got3), len(wantSec3))
+		}
+		src.mu.Lock()
+		invs := slices.Clone(src.invalidations)
+		src.mu.Unlock()
+		if len(invs) != 1 || invs[0].Off != sec3AbsOff || invs[0].Len != sec3AbsEnd-sec3AbsOff {
+			t.Fatalf("invalidations = %v, want single [%d, +%d)", invs, sec3AbsOff, sec3AbsEnd-sec3AbsOff)
+		}
+		rb.Release()
+		if leaked := src.CheckNoLeakedPins(); leaked != 0 {
+			t.Fatalf("leaked pins: %d", leaked)
+		}
+	}
+
+	// 4. Remote corruptAlways on section 3 invalidates once and returns ErrCorrupt,
+	// while section 0 and directory reads still succeed.
+	{
+		src := newMockRemoteSource(raw, policy)
+		src.corruptAlways = func(off, length int64) bool {
+			return off == sec3AbsOff && off+length == sec3AbsEnd
+		}
+		rp, err := OpenSource(ctx, src, hint)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var rb Block
+		rb.SetContext(ctx)
+		if err := rp.OpenBlock(0, &rb); err != nil {
+			t.Fatal(err)
+		}
+		ref, _ := rb.Column(bodyID, vec.KindString)
+		var rx WordIndex
+		if ok, err := rb.WordIndex(ref, &rx); err != nil || !ok {
+			t.Fatalf("WordIndex: ok=%v err=%v", ok, err)
+		}
+		if _, err := rx.AppendList(wordSec3, nil); !errors.Is(err, ErrCorrupt) {
+			t.Fatalf("persistent corrupt section 3 returned %v, want ErrCorrupt", err)
+		}
+		if _, _, _, _, inv := src.stats(); inv != 1 {
+			t.Fatalf("expected 1 invalidation before ErrCorrupt, got %d", inv)
+		}
+		if got, err := rx.AppendList(wordSec0, nil); err != nil || !slices.Equal(got, wantSec0) {
+			t.Fatalf("section 0 should remain readable after section 3 failed: err=%v", err)
+		}
+		rb.Release()
+		if leaked := src.CheckNoLeakedPins(); leaked != 0 {
+			t.Fatalf("leaked pins: %d", leaked)
+		}
+	}
+}

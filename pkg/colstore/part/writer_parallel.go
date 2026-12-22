@@ -384,10 +384,12 @@ func (w *Writer) writeColumnsParallel(b *shred.Batch, cols []*shred.Column, rows
 		ent.off = uint32(len(w.block))
 		w.block = append(w.block, wk.block[res.chunkFrom:res.chunkTo]...)
 		if res.idxTo > res.idxFrom {
-			idxLen := uint32(res.idxTo - res.idxFrom)
-			w.block = append(w.block, wk.stats[res.idxFrom:res.idxTo]...)
+			idxBytes := wk.stats[res.idxFrom:res.idxTo]
+			idxLen := uint32(len(idxBytes))
+			w.block = append(w.block, idxBytes...)
 			ent.length += idxLen
 			ent.index = idxLen
+			ent.indexDir = indexDirLen(idxBytes)
 			ent.flags |= flagIndexed
 			indexed = true
 		}

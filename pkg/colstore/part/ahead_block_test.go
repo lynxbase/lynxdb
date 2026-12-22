@@ -79,14 +79,21 @@ func TestAheadAsksForWhatIsRead(t *testing.T) {
 			tried[dict] = true
 			at := b.start + int(ref.off)
 			chunk, end := at+int(ref.length), at+int(ref.length+ref.index)
+			dirStart := end - int(ref.indexDir)
+			if ref.indexDir == 0 || dirStart <= chunk {
+				t.Fatalf("expected indexDir < index, got indexDir=%d index=%d", ref.indexDir, ref.index)
+			}
 			lists := chunk
+			if !dict && ref.index-ref.indexDir > aheadFullIndexListsMax {
+				lists = dirStart
+			}
 			if dict {
 				lists = at + int(ref.head)
 			}
 			for _, c := range []struct {
 				use      Use
 				from, to int
-			}{{UseValues, at, chunk}, {UseCounts, chunk, end}, {UseLists, lists, end}, {UseBoth, at, end}} {
+			}{{UseValues, at, chunk}, {UseCounts, dirStart, end}, {UseLists, lists, end}, {UseBoth, at, end}} {
 				p.ForgetReadAhead()
 				asked = asked[:0]
 				b.Ahead([]Want{{ID: ref.PathID, Use: c.use}})
@@ -160,12 +167,19 @@ func TestAheadWordUsesSkipNonStringKinds(t *testing.T) {
 		t.Fatalf("expected indexed string column for msg, ok=%v ref=%+v", ok, strRef)
 	}
 	idxStart, idxEnd := b.start+int(strRef.off+strRef.length), b.start+int(strRef.off+strRef.length+strRef.index)
-	for _, use := range []Use{UseLists, UseCounts} {
+	dirStart := idxEnd - int(strRef.indexDir)
+	for _, tc := range []struct {
+		use      Use
+		from, to int
+	}{
+		{UseLists, idxStart, idxEnd},
+		{UseCounts, dirStart, idxEnd},
+	} {
 		p.ForgetReadAhead()
 		asked = asked[:0]
-		b.Ahead([]Want{{ID: id, Use: use}})
-		if len(asked) != 1 || asked[0] != [2]int{idxStart, idxEnd} {
-			t.Fatalf("use %d advised %v, want [[%d %d]]", use, asked, idxStart, idxEnd)
+		b.Ahead([]Want{{ID: id, Use: tc.use}})
+		if len(asked) != 1 || asked[0] != [2]int{tc.from, tc.to} {
+			t.Fatalf("use %d advised %v, want [[%d %d]]", tc.use, asked, tc.from, tc.to)
 		}
 	}
 }

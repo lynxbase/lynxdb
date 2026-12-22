@@ -95,8 +95,9 @@ const (
 	// presence without reading value bytes. The statistics of a paged chunk
 	// also hold the length and checksum of its front, the bytes before its
 	// pages, and those of a chunk that ends in an index of words the
-	// index's length, which the chunk length counts and the chunk checksum
-	// leaves out: the index has checksums of its own.
+	// index's length (and, under CompatIndexDirLen, its trailing directory
+	// length), which the chunk length counts and the chunk checksum leaves
+	// out: the index has checksums of its own.
 	dirEntrySize = 28
 )
 

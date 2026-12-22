@@ -58,10 +58,11 @@ type Part struct {
 	// without its codes.
 	sound, soundHead     []atomic.Uint64
 	advised, advisedHead []atomic.Uint64
-	// advisedIndex, advisedCodes, advisedFront and advisedPresence mark the
-	// columns whose index, whose codes of a dictionary, whose front and
-	// whose presence were asked for apart from their text.
-	advisedIndex, advisedCodes, advisedFront, advisedPresence []atomic.Uint64
+	// advisedIndex, advisedIndexDir, advisedCodes, advisedFront and
+	// advisedPresence mark the columns whose full index, whose index
+	// directory alone, whose codes of a dictionary, whose front and whose
+	// presence were asked for apart from their text.
+	advisedIndex, advisedIndexDir, advisedCodes, advisedFront, advisedPresence []atomic.Uint64
 	// soundFront, soundCodes and soundPresence mark the fronts of paged
 	// chunks, the codes of dictionaries and the presence sections of sparse
 	// columns checked on their own, and soundIndex and soundLists the
@@ -69,20 +70,22 @@ type Part struct {
 	soundFront, soundCodes, soundPresence []atomic.Uint64
 	soundIndex, soundLists                []atomic.Uint64
 	// soundPages holds, per column, the pages of its text that TextOf
-	// checked on their own.
-	soundPages   []atomic.Uint64
-	dirMu        sync.Mutex
-	dirSlabs     atomic.Pointer[dirSlabTable]
-	dirCur       *dirSlab
-	dirCurIdx    uint32
-	dirCurOff    int
-	dirSlabCount uint32
-	footerKinds  []uint8 // union of column kinds per path from SEC_COLUMN_KINDS
-	kindsOnce    sync.Once
-	dirKinds     []uint8 // fallback union of column kinds from cached directories
-	dirHeld      []atomic.Uint64
-	dirOpens     atomic.Int32
-	dirAdvised   []atomic.Uint64
+	// checked on their own; soundListSecs holds, per column, the verified
+	// mini-sections (and optional group-codes section) of its word index.
+	soundPages    []atomic.Uint64
+	soundListSecs []atomic.Uint32
+	dirMu         sync.Mutex
+	dirSlabs      atomic.Pointer[dirSlabTable]
+	dirCur        *dirSlab
+	dirCurIdx     uint32
+	dirCurOff     int
+	dirSlabCount  uint32
+	footerKinds   []uint8 // union of column kinds per path from SEC_COLUMN_KINDS
+	kindsOnce     sync.Once
+	dirKinds      []uint8 // fallback union of column kinds from cached directories
+	dirHeld       []atomic.Uint64
+	dirOpens      atomic.Int32
+	dirAdvised    []atomic.Uint64
 	// filters holds an entry for every token filter, block after block,
 	// and groups locates them; every block names its group and its first
 	// filter, and a part without filters has neither.
@@ -356,9 +359,11 @@ func openAt(buf []byte, baseOff, totalSize uint64, budget *mem.Budget) (*Part, e
 	p.soundIndex = make([]atomic.Uint64, len(p.sound))
 	p.soundLists = make([]atomic.Uint64, len(p.sound))
 	p.soundPages = make([]atomic.Uint64, 64*len(p.sound))
+	p.soundListSecs = make([]atomic.Uint32, 64*len(p.sound))
 	p.advised = make([]atomic.Uint64, len(p.sound))
 	p.advisedHead = make([]atomic.Uint64, len(p.sound))
 	p.advisedIndex = make([]atomic.Uint64, len(p.sound))
+	p.advisedIndexDir = make([]atomic.Uint64, len(p.sound))
 	p.advisedCodes = make([]atomic.Uint64, len(p.sound))
 	p.advisedFront = make([]atomic.Uint64, len(p.sound))
 	p.advisedPresence = make([]atomic.Uint64, len(p.sound))
@@ -1389,8 +1394,10 @@ type ColumnRef struct {
 	// to its codes and their checksum, and zero for other columns.
 	head, headCRC uint32
 	// index is the bytes of the index of the column's words that end its
-	// chunk, which length leaves out.
-	index uint32
+	// chunk, which length leaves out; indexDir is its trailing directory
+	// bytes (0 on legacy parts without CompatIndexDirLen).
+	index    uint32
+	indexDir uint32
 	// front and frontCRC are, for a paged column, the bytes of the chunk
 	// before its pages and their checksum.
 	front, frontCRC uint32
@@ -1529,9 +1536,13 @@ func (b *Block) context() context.Context {
 	return context.Background()
 }
 
-// Release unpins every remote SectionView currently held by b. On local mmap
-// parts this is a single predicted-taken branch with zero allocations.
+// Release unpins every remote SectionView currently held by b and releases
+// any budgeted WordIndex scratch reservations. On local mmap parts without a
+// memory budget this is a single predicted-taken branch with zero allocations.
 func (b *Block) Release() {
+	for i := range b.words {
+		b.words[i].releaseMem()
+	}
 	if b.nPins == 0 && len(b.extraPins) == 0 {
 		return
 	}
@@ -1818,7 +1829,7 @@ func (b *Block) seek(key uint64) int {
 // readStats fills the statistics of c from those at offset at of stats,
 // as the kind, encoding and flags of c call for, and returns their bytes; it
 // marks c bad when they run short.
-func readStats(stats []byte, at uint32, c *ColumnRef) int {
+func readStats(stats []byte, at uint32, c *ColumnRef, hasIndexDirLen bool) int {
 	r := reader{}
 	if uint64(at) <= uint64(len(stats)) {
 		r.buf = stats[at:]
@@ -1877,10 +1888,19 @@ func readStats(stats []byte, at uint32, c *ColumnRef) int {
 		}
 	}
 	if c.flags&flagIndexed != 0 {
-		if index := r.uvarint(); index <= uint64(c.length) {
+		index := r.uvarint()
+		if index <= uint64(c.length) {
 			c.index = uint32(index)
 		} else {
 			r.bad = true
+		}
+		if hasIndexDirLen {
+			dir := r.uvarint()
+			if dir >= indexTrailer && dir <= index {
+				c.indexDir = uint32(dir)
+			} else {
+				r.bad = true
+			}
 		}
 	}
 	if c.enc == encConst && c.Kind != vec.KindInt {
@@ -1914,7 +1934,7 @@ func (b *Block) col(i int) *ColumnRef {
 		crc:    binary.LittleEndian.Uint32(e[20:]),
 		slot:   b.slot + uint32(i),
 	}
-	readStats(b.stats, binary.LittleEndian.Uint32(e[24:]), c)
+	readStats(b.stats, binary.LittleEndian.Uint32(e[24:]), c, b.part.compatFlags&CompatIndexDirLen != 0)
 	if c.bad || c.Count <= 0 || c.Count > b.Rows || uint64(c.off)+uint64(c.length) > uint64(b.length) ||
 		int(c.PathID) >= len(b.part.paths) || (c.flags&flagSparse == 0) != (c.Count == b.Rows) ||
 		(c.flags&flagSharedPresence != 0 && uint64(c.presenceOff)+uint64(c.presence) > uint64(b.length)) ||
@@ -2277,6 +2297,7 @@ func (p *Part) ForgetReadAhead() {
 		p.advised[i].Store(0)
 		p.advisedHead[i].Store(0)
 		p.advisedIndex[i].Store(0)
+		p.advisedIndexDir[i].Store(0)
 		p.advisedCodes[i].Store(0)
 		p.advisedFront[i].Store(0)
 		p.advisedPresence[i].Store(0)
@@ -2315,6 +2336,9 @@ func (p *Part) Recheck() {
 	}
 	for i := range p.soundPages {
 		p.soundPages[i].Store(0)
+	}
+	for i := range p.soundListSecs {
+		p.soundListSecs[i].Store(0)
 	}
 	for i := range p.groups {
 		for j := range p.groups[i].sound {
@@ -2488,7 +2512,11 @@ func (b *Block) Ahead(wants []Want) {
 				continue
 			}
 			if ref.index > 0 && want.Use != UseValues && want.Use != UsePresence && want.Use != UseLengths {
-				b.spans = b.indexSpans(b.spans, ref)
+				if want.Use == UseCounts {
+					b.spans = b.indexDirSpans(b.spans, ref)
+				} else {
+					b.spans = b.indexReadSpans(b.spans, ref)
+				}
 				if want.Use == UseLists {
 					b.spans = b.codesSpans(b.spans, ref)
 				}

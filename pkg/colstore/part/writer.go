@@ -395,12 +395,14 @@ type dirEntry struct {
 	// its chunk before the pages and their checksum, which reads of some of
 	// the pages, or of the codes alone, check in place of the whole chunk.
 	front, frontCRC uint32
-	// index is the bytes of the index of words that ends the chunk.
-	index uint32
-	minI  int64
-	maxI  int64
-	minF  float64
-	maxF  float64
+	// index is the bytes of the index of words that ends the chunk, and
+	// indexDir is its trailing directory bytes.
+	index    uint32
+	indexDir uint32
+	minI     int64
+	maxI     int64
+	minF     float64
+	maxF     float64
 	// constVal aliases batch memory, which outlives the block being built.
 	constVal  []byte
 	constBits uint64
@@ -904,7 +906,10 @@ func (w *Writer) copyBlock(src *Part, i int, pathMap []uint32, raw int, follows 
 	w.block = append(w.block, dir[:entries]...)
 	// Path ids are per part, and entries stay ordered by id and kind.
 	ents := w.block[newDir+size:]
-	stats := w.patchCopied(ents, dir[entries:])
+	stats, err := w.patchCopied(src, data, ents, dir[entries:])
+	if err != nil {
+		return err
+	}
 	sorted, prev := true, uint64(0)
 	for at := 0; at < len(ents); at += dirEntrySize {
 		id := binary.LittleEndian.Uint32(ents[at:])
@@ -1928,6 +1933,7 @@ func (w *Writer) appendDirectory() {
 		}
 		if e.flags&flagIndexed != 0 {
 			w.stats = binary.AppendUvarint(w.stats, uint64(e.index))
+			w.stats = binary.AppendUvarint(w.stats, uint64(e.indexDir))
 		}
 		switch {
 		case e.enc != encConst || e.kind == vec.KindInt:
@@ -2131,7 +2137,7 @@ func (w *Writer) Close() error {
 	w.write(footer)
 
 	var compatFlags, incompatFlags uint64
-	compatFlags |= CompatColumnKinds
+	compatFlags |= CompatColumnKinds | CompatIndexDirLen
 	if len(w.groups) > 0 && !w.opts.NoNgramFilter {
 		compatFlags |= CompatNgramFilters
 	}
