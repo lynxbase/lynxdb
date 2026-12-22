@@ -1,0 +1,904 @@
+package part
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"math/rand"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
+	"github.com/lynxbase/lynxdb/pkg/colstore/tokenfilter"
+	"github.com/lynxbase/lynxdb/pkg/mem"
+	"github.com/lynxbase/lynxdb/pkg/vec"
+)
+
+type activePin struct {
+	off    int64
+	length int64
+	budget *mem.Budget
+}
+
+// MockRemoteSource implements PartSource, RangeInvalidator, and RangeReleaser
+// over an immutable byte slice, returning disjoint buffers per pin, charging
+// mem.BudgetFrom(ctx), recording exact GET counts and byte ranges, and
+// supporting corrupt-range and error injection.
+type MockRemoteSource struct {
+	id     PartID
+	raw    []byte
+	policy IOPolicy
+
+	mu             sync.Mutex
+	nextToken      uint64
+	active         map[uint64]activePin
+	doubleReleased int
+	gets           []ByteRange
+	tailGets       int
+	offset0Gets    int
+	bytesRead      int64
+	prefetches     []ByteRange
+	invalidations  []ByteRange
+
+	// Optional fault injection hooks.
+	corruptOnce   func(off, length int64) bool
+	corruptAlways func(off, length int64) bool
+	corrupted     map[[2]int64]bool
+	invalidated   map[[2]int64]bool
+	failRange     func(ctx context.Context, off, length int64) error
+	delay         time.Duration
+}
+
+var (
+	_ PartSource       = (*MockRemoteSource)(nil)
+	_ RangeInvalidator = (*MockRemoteSource)(nil)
+	_ RangeReleaser    = (*MockRemoteSource)(nil)
+)
+
+func newMockRemoteSource(raw []byte, policy IOPolicy) *MockRemoteSource {
+	return &MockRemoteSource{
+		id:          PartID{Key: "remote/test.part", ETag: "etag-1", Size: int64(len(raw))},
+		raw:         bytes.Clone(raw),
+		policy:      policy,
+		active:      make(map[uint64]activePin),
+		corrupted:   make(map[[2]int64]bool),
+		invalidated: make(map[[2]int64]bool),
+	}
+}
+
+func (m *MockRemoteSource) ID() PartID         { return m.id }
+func (m *MockRemoteSource) Size() int64        { return int64(len(m.raw)) }
+func (m *MockRemoteSource) IOPolicy() IOPolicy { return m.policy }
+func (m *MockRemoteSource) Close() error       { return nil }
+
+func (m *MockRemoteSource) pin(ctx context.Context, off, length int64) (SectionView, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return SectionView{}, err
+		}
+	}
+	if m.delay > 0 {
+		select {
+		case <-time.After(m.delay):
+		case <-ctx.Done():
+			return SectionView{}, ctx.Err()
+		}
+	}
+	if m.failRange != nil {
+		if err := m.failRange(ctx, off, length); err != nil {
+			return SectionView{}, err
+		}
+	}
+	if off < 0 || length < 0 || off+length > int64(len(m.raw)) {
+		return SectionView{}, ErrCorrupt
+	}
+	budget := mem.BudgetFrom(ctx)
+	if budget != nil && length > 0 {
+		if err := budget.Reserve(length, "part.remote_pin"); err != nil {
+			return SectionView{}, err
+		}
+	}
+	// Allocate a disjoint buffer so no two pins share a backing array.
+	buf := make([]byte, length)
+	copy(buf, m.raw[off:off+length])
+
+	m.mu.Lock()
+	m.gets = append(m.gets, ByteRange{Off: off, Len: length})
+	m.bytesRead += length
+	if off == 0 && length > 0 {
+		m.offset0Gets++
+	}
+	key := [2]int64{off, length}
+	shouldCorrupt := false
+	if m.corruptAlways != nil && m.corruptAlways(off, length) {
+		shouldCorrupt = true
+	} else if m.corruptOnce != nil && m.corruptOnce(off, length) && !m.invalidated[key] {
+		shouldCorrupt = true
+		m.corrupted[key] = true
+	}
+	if shouldCorrupt && len(buf) > 0 {
+		buf[len(buf)/2] ^= 0xFF
+	}
+	m.nextToken++
+	tok := m.nextToken
+	m.active[tok] = activePin{off: off, length: length, budget: budget}
+	m.mu.Unlock()
+
+	return SectionView{Data: buf, Releaser: m, Token: tok}, nil
+}
+
+func (m *MockRemoteSource) PinRange(ctx context.Context, off, length int64) (SectionView, error) {
+	return m.pin(ctx, off, length)
+}
+
+func (m *MockRemoteSource) PinTail(ctx context.Context, hint TailHint) (SectionView, int64, int64, error) {
+	total := int64(len(m.raw))
+	var off int64
+	switch {
+	case hint.HotTailOff > 0 && hint.HotTailOff < total && total-hint.HotTailOff <= hotTailMaxBytes:
+		off = hint.HotTailOff
+	case hint.FooterOff > 0 && hint.FooterOff < total:
+		off = hint.FooterOff
+	default:
+		spec := hint.SpeculativeBytes
+		if spec <= 0 {
+			spec = defaultSpeculativeTailBytes
+		}
+		off = max(0, total-spec)
+	}
+	m.mu.Lock()
+	m.tailGets++
+	m.mu.Unlock()
+	view, err := m.pin(ctx, off, total-off)
+	if err != nil {
+		return SectionView{}, 0, 0, err
+	}
+
+	return view, off, total, nil
+}
+
+func (m *MockRemoteSource) PrefetchRanges(_ context.Context, ranges []ByteRange) {
+	m.mu.Lock()
+	m.prefetches = append(m.prefetches, ranges...)
+	m.mu.Unlock()
+}
+
+func (m *MockRemoteSource) InvalidateRange(off, length int64) {
+	m.mu.Lock()
+	m.invalidations = append(m.invalidations, ByteRange{Off: off, Len: length})
+	for k := range m.corrupted {
+		if k[0] < off+length && off < k[0]+k[1] {
+			m.invalidated[k] = true
+		}
+	}
+	m.invalidated[[2]int64{off, length}] = true
+	m.mu.Unlock()
+}
+
+func (m *MockRemoteSource) ReleaseRange(token uint64) {
+	m.mu.Lock()
+	pin, ok := m.active[token]
+	if !ok {
+		m.doubleReleased++
+		m.mu.Unlock()
+
+		return
+	}
+	delete(m.active, token)
+	m.mu.Unlock()
+	if pin.budget != nil && pin.length > 0 {
+		pin.budget.Release(pin.length)
+	}
+}
+
+func (m *MockRemoteSource) CheckNoLeakedPins() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	return len(m.active) + m.doubleReleased
+}
+
+func (m *MockRemoteSource) stats() (gets, tailGets, offset0Gets int, bytesRead int64, invalidations int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	return len(m.gets), m.tailGets, m.offset0Gets, m.bytesRead, len(m.invalidations)
+}
+
+func (m *MockRemoteSource) resetStats() {
+	m.mu.Lock()
+	m.gets = m.gets[:0]
+	m.tailGets = 0
+	m.offset0Gets = 0
+	m.bytesRead = 0
+	m.prefetches = m.prefetches[:0]
+	m.invalidations = m.invalidations[:0]
+	m.mu.Unlock()
+}
+
+func remoteS3Policy() IOPolicy {
+	return IOPolicy{
+		CoalesceGap:       256 << 10,
+		MinReadSize:       64 << 10,
+		MaxReadSize:       4 << 20,
+		PrefetchGroups:    4,
+		WholeDictRatio:    0.40,
+		DictMacroPageSize: 256 << 10,
+		SkipHeaderCheck:   true,
+	}
+}
+
+func buildRichRemotePart(t testing.TB, withDict bool) []byte {
+	t.Helper()
+	rng := rand.New(rand.NewSource(17))
+	words := []string{"alpha", "beta", "gamma", "delta", "error", "timeout", "payment", "cache"}
+	var buf bytes.Buffer
+	opts := Options{Ordered: true, SortKey: []string{"svc"}, Dictionary: withDict}
+	w := NewWriter(&buf, opts)
+	w.pageBytes = 64 << 10
+	batch := shred.NewBatch(shred.Options{})
+	baseTime := int64(1_700_000_000e9)
+	for blk := range 4 {
+		batch.Reset()
+		for i := range 512 {
+			seq := blk*512 + i
+			ts := baseTime + int64(seq)*1_000_000
+			hexID := fmt.Sprintf("%016x%016x", uint64(seq)*0x9e3779b97f4a7c15, uint64(seq+1)*0xbf58476d1ce4e5b9)
+			var sb strings.Builder
+			fmt.Fprintf(&sb, `{"svc":"svc-%d","level":"%s","num":%d,"flt":%.2f,"flag":%t,"hex":"%s","ts_str":"2026-12-22T10:00:%02d.%06dZ","body":"%s %s payload-%04d %s"`,
+				i%4, words[i%4], seq, float64(seq)*0.5, i%2 == 0, hexID,
+				seq%60, seq%1000000,
+				words[rng.Intn(len(words))], words[rng.Intn(len(words))], seq,
+				strings.Repeat(words[i%len(words)]+" ", 24))
+			if i%3 == 0 {
+				fmt.Fprintf(&sb, `,"sparse_str":"only-%s-%d"`, words[i%len(words)], seq)
+			}
+			if i%5 == 0 {
+				fmt.Fprintf(&sb, `,"arr":["%s","%s"]`, words[i%len(words)], words[(i+1)%len(words)])
+			}
+			sb.WriteByte('}')
+			if err := batch.AddJSON([]byte(sb.String()), ts); err != nil {
+				t.Fatal(err)
+			}
+		}
+		batch.SortBy([]string{"svc"})
+		if err := w.WriteBatch(batch); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	return bytes.Clone(buf.Bytes())
+}
+
+// TestMockRemoteSourceDifferentialScan scans parts through both Open(mmap) and
+// OpenSource(ctx, MockRemoteSource, ...) asserting bit-for-bit identical rows,
+// 0 offset-0 GETs when SkipHeaderCheck is true, and 0 leaked pins.
+func TestMockRemoteSourceDifferentialScan(t *testing.T) {
+	t.Parallel()
+	for _, withDict := range []bool{false, true} {
+		name := "plain"
+		if withDict {
+			name = "dict"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			raw := buildRichRemotePart(t, withDict)
+			localPart, err := Open(raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			// Test with a speculative tail smaller than the footer to exercise
+			// the 2-GET ErrTailTooShort retry path too.
+			policy := remoteS3Policy()
+			src := newMockRemoteSource(raw, policy)
+			ctx := context.Background()
+			remotePart, err := OpenSource(ctx, src, TailHint{SpeculativeBytes: 128})
+			if err != nil {
+				t.Fatalf("OpenSource: %v", err)
+			}
+			if _, _, off0, _, _ := src.stats(); off0 != 0 {
+				t.Fatalf("SkipHeaderCheck=true produced %d offset-0 GETs, want 0", off0)
+			}
+			if leaked := src.CheckNoLeakedPins(); leaked != 0 {
+				t.Fatalf("leaked pins right after OpenSource: %d", leaked)
+			}
+
+			// Also verify SkipHeaderCheck=false performs 1 offset-0 GET.
+			pCheck := policy
+			pCheck.SkipHeaderCheck = false
+			srcCheck := newMockRemoteSource(raw, pCheck)
+			if _, err := OpenSource(ctx, srcCheck, localPart.TailHint()); err != nil {
+				t.Fatalf("OpenSource(SkipHeaderCheck=false): %v", err)
+			}
+			if _, _, off0, _, _ := srcCheck.stats(); off0 != 1 {
+				t.Fatalf("SkipHeaderCheck=false produced %d offset-0 GETs, want 1", off0)
+			}
+			if leaked := srcCheck.CheckNoLeakedPins(); leaked != 0 {
+				t.Fatalf("leaked pins on header-checked open: %d", leaked)
+			}
+
+			// Force remote directory fetching by clearing p.dirs when present.
+			remotePart.dirs = nil
+
+			if localPart.NumBlocks() != remotePart.NumBlocks() || localPart.Rows != remotePart.Rows {
+				t.Fatalf("part shape mismatch: local (%d blocks, %d rows) vs remote (%d, %d)",
+					localPart.NumBlocks(), localPart.Rows, remotePart.NumBlocks(), remotePart.Rows)
+			}
+
+			// Compare every block and every column across decode paths.
+			var lb, rb Block
+			rb.SetContext(ctx)
+			defer lb.Release()
+			defer rb.Release()
+
+			for bi := 0; bi < localPart.NumBlocks(); bi++ {
+				if err := localPart.OpenBlock(bi, &lb); err != nil {
+					t.Fatal(err)
+				}
+				if err := remotePart.OpenBlock(bi, &rb); err != nil {
+					t.Fatalf("remote OpenBlock(%d): %v", bi, err)
+				}
+				lrefs, rrefs := lb.Columns(), rb.Columns()
+				if len(lrefs) != len(rrefs) {
+					t.Fatalf("block %d: %d cols vs %d", bi, len(lrefs), len(rrefs))
+				}
+
+				// Exercise Block.Ahead on remote part.
+				var wants []Want
+				for j := range rrefs {
+					wants = append(wants, Want{ID: rrefs[j].PathID, Use: UseValues})
+				}
+				rb.Ahead(wants)
+
+				for j := range lrefs {
+					lr, rr := &lrefs[j], &rrefs[j]
+					var lc, rc vec.Column
+					if err := lb.Decode(lr, &lc); err != nil {
+						t.Fatal(err)
+					}
+					if err := rb.Decode(rr, &rc); err != nil {
+						t.Fatalf("block %d col %d Decode: %v", bi, j, err)
+					}
+					assertEqualColumn(t, &lc, &rc, fmt.Sprintf("block %d col %d (%s)", bi, j, localPart.Paths()[lr.PathID]))
+
+					// DecodePresence
+					var lp, rp vec.Column
+					if err := lb.DecodePresence(lr, &lp); err != nil {
+						t.Fatal(err)
+					}
+					if err := rb.DecodePresence(rr, &rp); err != nil {
+						t.Fatalf("block %d col %d DecodePresence: %v", bi, j, err)
+					}
+					if !slices.Equal(lp.Valid, rp.Valid) {
+						t.Fatalf("block %d col %d DecodePresence mismatch", bi, j)
+					}
+
+					// DecodeLengths
+					lok, lerr := lb.DecodeLengths(lr, &lp)
+					rok, rerr := rb.DecodeLengths(rr, &rp)
+					if lerr != nil || rerr != nil || lok != rok {
+						t.Fatalf("block %d col %d DecodeLengths: local=(%v,%v) remote=(%v,%v)", bi, j, lok, lerr, rok, rerr)
+					}
+					if lok {
+						assertEqualColumn(t, &lp, &rp, fmt.Sprintf("block %d col %d lengths", bi, j))
+					}
+
+					// DecodeRows for a subset of rows
+					pickRows := []uint32{0, 7, 63, uint32(lb.Rows - 1)}
+					if err := lb.DecodeRows(lr, pickRows, &lp); err != nil {
+						t.Fatal(err)
+					}
+					if err := rb.DecodeRows(rr, pickRows, &rp); err != nil {
+						t.Fatalf("block %d col %d DecodeRows: %v", bi, j, err)
+					}
+					for _, row := range pickRows {
+						if lp.IsValid(int(row)) != rp.IsValid(int(row)) {
+							t.Fatalf("block %d col %d row %d valid mismatch", bi, j, row)
+						}
+						if lp.IsValid(int(row)) && lr.Kind == vec.KindString && !bytes.Equal(lp.Bytes(int(row)), rp.Bytes(int(row))) {
+							t.Fatalf("block %d col %d row %d bytes mismatch", bi, j, row)
+						}
+					}
+
+					// DecodeEntries & DecodeCodes
+					if lr.Dict() {
+						var le, re vec.Column
+						lok, lerr := lb.DecodeEntries(lr, &le)
+						rok, rerr := rb.DecodeEntries(rr, &re)
+						if lerr != nil || rerr != nil || lok != rok {
+							t.Fatalf("DecodeEntries mismatch: %v/%v %v/%v", lok, lerr, rok, rerr)
+						}
+						if lok {
+							assertEqualColumn(t, &le, &re, "entries")
+						}
+						ln, lok, lerr := lb.DecodeCodes(lr, &le)
+						rn, rok, rerr := rb.DecodeCodes(rr, &re)
+						if lerr != nil || rerr != nil || lok != rok || ln != rn {
+							t.Fatalf("DecodeCodes mismatch: %d/%v/%v vs %d/%v/%v", ln, lok, lerr, rn, rok, rerr)
+						}
+					}
+
+					// WordIndex
+					if lr.index > 0 {
+						lx, lerr := lb.Words(lr)
+						rx, rerr := rb.Words(rr)
+						if lerr != nil || rerr != nil || lx.Words() != rx.Words() {
+							t.Fatalf("Words mismatch: %v/%v", lerr, rerr)
+						}
+						if lx.Words() > 0 {
+							ll, lerr := lx.AppendList(0, nil)
+							rl, rerr := rx.AppendList(0, nil)
+							if lerr != nil || rerr != nil || !slices.Equal(ll, rl) {
+								t.Fatalf("AppendList mismatch: %v vs %v (%v/%v)", ll, rl, lerr, rerr)
+							}
+						}
+					}
+
+					// DecodePackedHex16
+					if localPart.Paths()[lr.PathID] == "hex" {
+						var lh, rh Hex16Column
+						lok, lerr := lb.DecodePackedHex16(lr, &lh)
+						rok, rerr := rb.DecodePackedHex16(rr, &rh)
+						if lerr != nil || rerr != nil || lok != rok || !slices.Equal(lh.Values, rh.Values) {
+							t.Fatalf("DecodePackedHex16 mismatch: %v/%v %v/%v", lok, lerr, rok, rerr)
+						}
+					}
+				}
+				rb.Release()
+			}
+
+			// Verify MergeBounds over remotePart produces identical rows and 0 leaked pins.
+			var merged bytes.Buffer
+			mw := NewWriter(&merged, Options{Ordered: true, SortKey: []string{"svc"}})
+			if err := MergeBounds(mw, []*Part{remotePart}, 256, Bound{}, Bound{}); err != nil {
+				t.Fatalf("MergeBounds(remotePart): %v", err)
+			}
+			if err := mw.Close(); err != nil {
+				t.Fatal(err)
+			}
+			mp, err := Open(merged.Bytes())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if mp.Rows != localPart.Rows {
+				t.Fatalf("merged rows = %d, want %d", mp.Rows, localPart.Rows)
+			}
+
+			// Verify AddUsage over remotePart matches localPart.
+			var lu, ru Usage
+			if err := localPart.AddUsage(&lu, func(string) bool { return true }); err != nil {
+				t.Fatal(err)
+			}
+			if err := remotePart.AddUsage(&ru, func(string) bool { return true }); err != nil {
+				t.Fatalf("remote AddUsage: %v", err)
+			}
+			if lu.Bytes != ru.Bytes || lu.Blocks != ru.Blocks || lu.Rows != ru.Rows {
+				t.Fatalf("Usage mismatch: local=%+v remote=%+v", lu, ru)
+			}
+
+			if leaked := src.CheckNoLeakedPins(); leaked != 0 {
+				t.Fatalf("leaked pins at end of differential test: %d", leaked)
+			}
+		})
+	}
+}
+
+func assertEqualColumn(t *testing.T, want, got *vec.Column, label string) {
+	t.Helper()
+	if want.Kind != got.Kind || want.Rows != got.Rows || want.Layout != got.Layout {
+		t.Fatalf("%s: header mismatch want=(%v,%d,%v) got=(%v,%d,%v)",
+			label, want.Kind, want.Rows, want.Layout, got.Kind, got.Rows, got.Layout)
+	}
+	if !slices.Equal(want.Valid, got.Valid) {
+		t.Fatalf("%s: Valid mismatch", label)
+	}
+	if !slices.Equal(want.Ints, got.Ints) || !slices.Equal(want.Floats, got.Floats) ||
+		!slices.Equal(want.Bools, got.Bools) || !bytes.Equal(want.Data, got.Data) ||
+		!slices.Equal(want.Offsets, got.Offsets) || !slices.Equal(want.Codes8, got.Codes8) ||
+		!slices.Equal(want.Codes16, got.Codes16) {
+		t.Fatalf("%s: payload mismatch", label)
+	}
+}
+
+// TestRemotePartSelectiveTwoColumnScan verifies that scanning 2 columns of a
+// wide block over a remote PartSource fetches only the requested column ranges
+// (>= 5x fewer bytes than the full block length) with 0 leaked pins.
+func TestRemotePartSelectiveTwoColumnScan(t *testing.T) {
+	t.Parallel()
+	rng := rand.New(rand.NewSource(99))
+	var buf bytes.Buffer
+	w := NewWriter(&buf, Options{})
+	batch := shred.NewBatch(shred.Options{})
+	const numCols = 24
+	for i := range 2048 {
+		var sb strings.Builder
+		sb.WriteByte('{')
+		for c := range numCols {
+			if c > 0 {
+				sb.WriteByte(',')
+			}
+			// Unique high-entropy strings so each column takes tens of KiB compressed.
+			fmt.Fprintf(&sb, `"c%02d":"col%02d-row%06d-%016x-%016x"`,
+				c, c, i, rng.Uint64(), rng.Uint64())
+		}
+		sb.WriteByte('}')
+		if err := batch.AddJSON([]byte(sb.String()), int64(1_700_000_000e9+i*1000)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.WriteBatch(batch); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	raw := buf.Bytes()
+	localPart, err := Open(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	blockBytes := int64(localPart.BlockBytes(0))
+
+	policy := IOPolicy{
+		CoalesceGap:     16 << 10,
+		MinReadSize:     8 << 10,
+		MaxReadSize:     4 << 20,
+		SkipHeaderCheck: true,
+	}
+	src := newMockRemoteSource(raw, policy)
+	ctx := context.Background()
+	rp, err := OpenSource(ctx, src, localPart.TailHint())
+	if err != nil {
+		t.Fatal(err)
+	}
+	src.resetStats()
+
+	var b Block
+	b.SetContext(ctx)
+	if err := rp.OpenBlock(0, &b); err != nil {
+		t.Fatal(err)
+	}
+	id0, _ := rp.PathID("c00")
+	idLast, _ := rp.PathID("c23")
+	b.Ahead([]Want{{ID: id0, Use: UseValues}, {ID: idLast, Use: UseValues}})
+	ref0, ok0 := b.Column(id0, vec.KindString)
+	refLast, okLast := b.Column(idLast, vec.KindString)
+	if !ok0 || !okLast {
+		t.Fatal("missing target columns")
+	}
+	var col0, colLast vec.Column
+	if err := b.Decode(ref0, &col0); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Decode(refLast, &colLast); err != nil {
+		t.Fatal(err)
+	}
+	b.Release()
+
+	gets, _, _, fetchedBytes, _ := src.stats()
+	if fetchedBytes*5 >= blockBytes {
+		t.Fatalf("selective 2-column scan fetched %d bytes (block=%d bytes, gets=%d): want >= 5x reduction",
+			fetchedBytes, blockBytes, gets)
+	}
+	if leaked := src.CheckNoLeakedPins(); leaked != 0 {
+		t.Fatalf("leaked pins = %d, want 0", leaked)
+	}
+}
+
+// TestRemoteFilterCursorCachesGroupStripes verifies that FilterCursor reuses
+// one pinned stripe per filter group across all blocks in that group and
+// matches local mmap pruning decisions identically.
+func TestRemoteFilterCursorCachesGroupStripes(t *testing.T) {
+	t.Parallel()
+	var buf bytes.Buffer
+	w := NewWriter(&buf, Options{})
+	batch := shred.NewBatch(shred.Options{})
+	for blk := range 16 {
+		batch.Reset()
+		for i := range 256 {
+			tok := "normal"
+			if blk%4 == 0 && i == 0 {
+				tok = "needle"
+			}
+			doc := fmt.Sprintf(`{"msg":"block %d row %d %s"}`, blk, i, tok)
+			if err := batch.AddJSON([]byte(doc), int64(1_700_000_000e9+(blk*256+i)*1000)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := w.WriteBatch(batch); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	raw := buf.Bytes()
+	localPart, err := Open(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := newMockRemoteSource(raw, remoteS3Policy())
+	ctx := context.Background()
+	remotePart, err := OpenSource(ctx, src, localPart.TailHint())
+	if err != nil {
+		t.Fatal(err)
+	}
+	src.resetStats()
+
+	hash := tokenfilter.AppendHashes(nil, []byte("needle"))[0]
+	fc := remotePart.NewFilterCursor(ctx)
+	for bi := 0; bi < remotePart.NumBlocks(); bi++ {
+		want, err := localPart.MayContainToken(bi, hash)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := fc.MayContainToken(bi, hash)
+		if err != nil {
+			t.Fatalf("fc.MayContainToken(%d): %v", bi, err)
+		}
+		if got != want {
+			t.Fatalf("block %d: got %v, want %v", bi, got, want)
+		}
+	}
+	fc.Close()
+
+	gets, _, _, _, _ := src.stats()
+	if gets > len(remotePart.groups) {
+		t.Fatalf("FilterCursor issued %d PinRange calls across %d blocks in %d groups, want <= %d",
+			gets, remotePart.NumBlocks(), len(remotePart.groups), len(remotePart.groups))
+	}
+	if leaked := src.CheckNoLeakedPins(); leaked != 0 {
+		t.Fatalf("leaked pins = %d, want 0", leaked)
+	}
+}
+
+// TestRemoteSourceFaultsAndCorruptRetry verifies cancellation, deadline
+// exceeded, and single-retry recovery via RangeInvalidator with 0 leaked pins.
+func TestRemoteSourceFaultsAndCorruptRetry(t *testing.T) {
+	t.Parallel()
+	raw := buildRichRemotePart(t, false)
+	localPart, err := Open(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. context.Canceled during OpenSource and OpenBlock/Decode.
+	{
+		src := newMockRemoteSource(raw, remoteS3Policy())
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if _, err := OpenSource(ctx, src, localPart.TailHint()); !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled OpenSource: got %v, want context.Canceled", err)
+		}
+		if leaked := src.CheckNoLeakedPins(); leaked != 0 {
+			t.Fatalf("leaked pins after canceled OpenSource: %d", leaked)
+		}
+
+		rp, err := OpenSource(context.Background(), src, localPart.TailHint())
+		if err != nil {
+			t.Fatal(err)
+		}
+		var b Block
+		b.SetContext(ctx)
+		if err := rp.OpenBlock(0, &b); err == nil {
+			// Directory may be cached in hot tail; decoding a column must fail with Canceled.
+			ref := &b.Columns()[0]
+			if derr := b.Decode(ref, new(vec.Column)); !errors.Is(derr, context.Canceled) {
+				t.Fatalf("canceled Decode: got %v, want context.Canceled", derr)
+			}
+		} else if !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled OpenBlock: got %v, want context.Canceled", err)
+		}
+		b.Release()
+		if leaked := src.CheckNoLeakedPins(); leaked != 0 {
+			t.Fatalf("leaked pins after canceled Decode: %d", leaked)
+		}
+	}
+
+	// 2. context.DeadlineExceeded during remote read.
+	{
+		src := newMockRemoteSource(raw, remoteS3Policy())
+		rp, err := OpenSource(context.Background(), src, localPart.TailHint())
+		if err != nil {
+			t.Fatal(err)
+		}
+		src.delay = 50 * time.Millisecond
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Millisecond)
+		defer cancel()
+		var b Block
+		b.SetContext(ctx)
+		rp.dirs = nil
+		err = rp.OpenBlock(0, &b)
+		b.Release()
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("timed-out OpenBlock: got %v, want context.DeadlineExceeded", err)
+		}
+		if leaked := src.CheckNoLeakedPins(); leaked != 0 {
+			t.Fatalf("leaked pins after DeadlineExceeded: %d", leaked)
+		}
+	}
+
+	// 3. Simulated transient corrupt range recovered via RangeInvalidator single retry.
+	{
+		src := newMockRemoteSource(raw, remoteS3Policy())
+		src.corruptOnce = func(_, _ int64) bool { return true }
+		rp, err := OpenSource(context.Background(), src, localPart.TailHint())
+		if err != nil {
+			t.Fatalf("OpenSource with corruptOnce: %v", err)
+		}
+		rp.dirs = nil
+		var lb, rb Block
+		defer lb.Release()
+		defer rb.Release()
+		if err := localPart.OpenBlock(0, &lb); err != nil {
+			t.Fatal(err)
+		}
+		if err := rp.OpenBlock(0, &rb); err != nil {
+			t.Fatalf("OpenBlock with corruptOnce dir: %v", err)
+		}
+		bodyID, _ := rp.PathID("body")
+		lref, _ := lb.Column(bodyID, vec.KindString)
+		rref, _ := rb.Column(bodyID, vec.KindString)
+		var lc, rc vec.Column
+		if err := lb.Decode(lref, &lc); err != nil {
+			t.Fatal(err)
+		}
+		if err := rb.Decode(rref, &rc); err != nil {
+			t.Fatalf("Decode with corruptOnce chunk: %v", err)
+		}
+		assertEqualColumn(t, &lc, &rc, "corruptOnce body")
+
+		// Also exercise FilterCursor corruptOnce retry.
+		fc := rp.NewFilterCursor(context.Background())
+		hash := tokenfilter.AppendHashes(nil, []byte("alpha"))[0]
+		want, _ := localPart.MayContainToken(0, hash)
+		got, err := fc.MayContainToken(0, hash)
+		fc.Close()
+		if err != nil || got != want {
+			t.Fatalf("FilterCursor corruptOnce: got=(%v,%v) want=%v", got, err, want)
+		}
+		rb.Release()
+
+		_, _, _, _, invalidations := src.stats()
+		if invalidations < 3 {
+			t.Fatalf("expected >= 3 InvalidateRange calls (tail, dir, chunk/filter), got %d", invalidations)
+		}
+		if leaked := src.CheckNoLeakedPins(); leaked != 0 {
+			t.Fatalf("leaked pins after corruptOnce recovery: %d", leaked)
+		}
+	}
+
+	// 4. Persistent corruption fails after a single retry with ErrCorrupt and 0 leaked pins.
+	{
+		src := newMockRemoteSource(raw, remoteS3Policy())
+		rp, err := OpenSource(context.Background(), src, localPart.TailHint())
+		if err != nil {
+			t.Fatal(err)
+		}
+		src.resetStats()
+		src.corruptAlways = func(_, _ int64) bool { return true }
+		var b Block
+		if err := rp.OpenBlock(0, &b); err != nil {
+			t.Fatal(err)
+		}
+		ref := &b.Columns()[0]
+		if err := b.Decode(ref, new(vec.Column)); !errors.Is(err, ErrCorrupt) {
+			t.Fatalf("corruptAlways Decode: got %v, want ErrCorrupt", err)
+		}
+		b.Release()
+		_, _, _, _, invalidations := src.stats()
+		if invalidations != 1 {
+			t.Fatalf("corruptAlways invalidations = %d, want 1 (single retry)", invalidations)
+		}
+		if leaked := src.CheckNoLeakedPins(); leaked != 0 {
+			t.Fatalf("leaked pins after corruptAlways: %d", leaked)
+		}
+	}
+}
+
+// TestRemoteSourceConcurrentReadersWithBudget exercises concurrent readers
+// sharing one remote Part under a 4 MiB mem.Budget and verifies zero races,
+// zero leaked pins, and zero retained budget charge after completion.
+func TestRemoteSourceConcurrentReadersWithBudget(t *testing.T) {
+	t.Parallel()
+	raw := buildRichRemotePart(t, true)
+	localPart, err := Open(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := newMockRemoteSource(raw, remoteS3Policy())
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	budget := mem.NewBudget(4<<20, cancel)
+	ctx = mem.WithBudget(ctx, budget)
+
+	rp, err := OpenSource(ctx, src, localPart.TailHint())
+	if err != nil {
+		t.Fatalf("OpenSource under 4 MiB budget: %v", err)
+	}
+	rp.dirs = nil
+
+	hash := tokenfilter.AppendHashes(nil, []byte("error"))[0]
+	var wg sync.WaitGroup
+	var errCount atomic.Int32
+	for g := range 8 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			var b Block
+			b.SetContext(ctx)
+			defer b.Release()
+			fc := rp.NewFilterCursor(ctx)
+			defer fc.Close()
+			var col vec.Column
+			for bi := 0; bi < rp.NumBlocks(); bi++ {
+				if _, err := fc.MayContainToken(bi, hash); err != nil {
+					errCount.Add(1)
+					t.Errorf("worker %d filter block %d: %v", id, bi, err)
+
+					return
+				}
+				if err := rp.OpenBlock(bi, &b); err != nil {
+					errCount.Add(1)
+					t.Errorf("worker %d OpenBlock %d: %v", id, bi, err)
+
+					return
+				}
+				refs := b.Columns()
+				for j := range refs {
+					if err := b.Decode(&refs[j], &col); err != nil {
+						errCount.Add(1)
+						t.Errorf("worker %d block %d col %d: %v", id, bi, j, err)
+
+						return
+					}
+				}
+				b.Release()
+			}
+		}(g)
+	}
+	wg.Wait()
+	if errCount.Load() != 0 {
+		t.Fatalf("%d worker errors", errCount.Load())
+	}
+	if used := budget.Used(); used != 0 {
+		t.Fatalf("budget.Used() = %d after concurrent scan, want 0", used)
+	}
+	if leaked := src.CheckNoLeakedPins(); leaked != 0 {
+		t.Fatalf("leaked pins = %d, want 0", leaked)
+	}
+
+	// Tight budget must fail cleanly with *mem.LimitError and 0 leaked pins.
+	tightCtx, tightCancel := context.WithCancel(context.Background())
+	defer tightCancel()
+	tightBudget := mem.NewBudget(64, tightCancel)
+	tightCtx = mem.WithBudget(tightCtx, tightBudget)
+	var tb Block
+	tb.SetContext(tightCtx)
+	tightErr := rp.OpenBlock(0, &tb)
+	if tightErr == nil {
+		bodyID, _ := rp.PathID("body")
+		ref, _ := tb.Column(bodyID, vec.KindString)
+		tightErr = tb.Decode(ref, new(vec.Column))
+	}
+	tb.Release()
+	var limitErr *mem.LimitError
+	if !errors.As(tightErr, &limitErr) {
+		t.Fatalf("tight budget error = %v, want *mem.LimitError", tightErr)
+	}
+	if used := tightBudget.Used(); used != 0 {
+		t.Fatalf("tightBudget.Used() = %d, want 0", used)
+	}
+	if leaked := src.CheckNoLeakedPins(); leaked != 0 {
+		t.Fatalf("leaked pins after tight budget: %d", leaked)
+	}
+}
