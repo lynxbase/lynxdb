@@ -2756,6 +2756,24 @@ components:
                 active:
                   type: integer
                   description: Admitted queries including streams and jobs still stopping
+            memory:
+              type: object
+              properties:
+                effective_limit_bytes:
+                  type: integer
+                cache_evicted_for_query_bytes:
+                  type: integer
+                pools:
+                  type: object
+                  additionalProperties:
+                    type: object
+                    properties:
+                      limit_bytes:
+                        type: integer
+                      used_bytes:
+                        type: integer
+                      peak_bytes:
+                        type: integer
             retention:
               type: object
               properties:

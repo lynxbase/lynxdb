@@ -149,6 +149,18 @@ Use `count by (version) (lynxdb_build_info)` to check the versions running acros
 | `lynxdb_retention_size_events_total` | Events removed by index and server size limits |
 | `lynxdb_retention_size_bytes_total` | Committed part bytes removed by index and server size limits |
 
+### Memory pools
+
+The server anchors subsystem memory pools to `GOMEMLIMIT` when set, or to 85% of host or cgroup v2 `memory.max` RAM otherwise. Each per-pool series carries `pool="ingest|merge|cache|query"`.
+
+| Metric | Labels | Description |
+|---|---|---|
+| `lynxdb_memory_effective_limit_bytes` | | Effective process memory ceiling in bytes |
+| `lynxdb_memory_pool_limit_bytes` | `pool` | Configured byte limit of the pool |
+| `lynxdb_memory_pool_used_bytes` | `pool` | Bytes currently reserved in the pool |
+| `lynxdb_memory_pool_peak_bytes` | `pool` | Peak bytes reserved in the pool since startup |
+| `lynxdb_cache_evicted_for_query_bytes_total` | | L1 cache bytes evicted on demand to satisfy query memory pressure |
+
 The histograms count only successful commits. For example, `rate(lynxdb_storage_merge_duration_seconds_count[5m])` gives merges per second, including explicit compaction. Merge bytes measure part sizes on disk. A retention pass runs at startup and once a minute. If one index fails, the removal counters still include partitions successfully removed from other indexes.
 
 ### Per-index metrics
