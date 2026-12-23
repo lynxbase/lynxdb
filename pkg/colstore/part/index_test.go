@@ -127,13 +127,10 @@ func checkIndexes(t *testing.T, p *Part) map[string]int {
 				}
 				least = min(least, x.Rows(w))
 			}
-			// A hash of two words lists neither.
-			hashes := map[uint64]int{}
-			for h := range holders {
-				hashes[tokenfilter.AppendHashes(nil, []byte(h))[0]]++
-			}
+			// Words longer than maxWordBytes get no list; words sharing a token
+			// hash get lists of their own.
 			for h, n := range holders {
-				if hashes[tokenfilter.AppendHashes(nil, []byte(h))[0]] > 1 || len(h) > maxWordBytes {
+				if len(h) > maxWordBytes {
 					if _, listed := x.Find([]byte(h)); listed {
 						t.Fatalf("%s block %d: %q is listed", name, i, h)
 					}
@@ -762,19 +759,20 @@ func TestWordIndexFindPrefixAndRange(t *testing.T) {
 		t.Error("summary failed to rule out absent prefix zzzz")
 	}
 
-	// 3. Overflow: hash-colliding words and >255-byte words are captured in summary.
+	// 3. Overflow: >255-byte words are captured in summary, while words
+	// sharing a token hash get lists of their own when they fit the budget.
 	const collideA, collideB = "collidea00a04aa0", "9j2fjxoz16zw9ruj"
 	longWord := "longprefix" + strings.Repeat("q", 260)
 	overDocs := make([]string, nRows)
 	for i := range overDocs {
 		extra := ""
-		switch i {
-		case 1:
-			extra = collideA
-		case 2:
-			extra = collideB
-		case 3:
+		switch {
+		case i == 3:
 			extra = longWord
+		case i%2 == 0:
+			extra = collideA
+		case i%3 == 0:
+			extra = collideB
 		}
 		overDocs[i] = fmt.Sprintf(`{"text":"%s %s %s %s %s"}`,
 			vocab[r.Intn(10)], vocab[10+r.Intn(10)], vocab[20+r.Intn(10)], extra, strings.Repeat("pad ", 12))
@@ -791,10 +789,13 @@ func TestWordIndexFindPrefixAndRange(t *testing.T) {
 	if x.Complete() || !x.hasSummary {
 		t.Fatalf("overflow index must be incomplete with summary: complete=%v hasSummary=%v", x.Complete(), x.hasSummary)
 	}
-	for _, omitted := range []string{collideA[:6], collideB[:6], longWord[:8]} {
-		if x.CanSettlePrefix([]byte(omitted)) {
-			t.Errorf("overflow summary falsely ruled out %q", omitted)
+	for _, w := range []string{collideA, collideB} {
+		if _, listed := x.Find([]byte(w)); !listed {
+			t.Errorf("colliding word %q was not listed", w)
 		}
+	}
+	if x.CanSettlePrefix([]byte(longWord[:8])) {
+		t.Errorf("overflow summary falsely ruled out %q", longWord[:8])
 	}
 	if !x.CanSettlePrefix([]byte("zzz")) {
 		t.Error("overflow summary failed to rule out zzz")

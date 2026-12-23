@@ -279,11 +279,11 @@ func TestForgedHashesAgreeWithText(t *testing.T) {
 				}
 			}
 			t.Logf("%s: first words listed in %d blocks of msg, others in %d; stats %+v", mode, listedFirst, listedOther, used)
-			if mode == "together" && listedFirst+listedOther != 0 {
-				t.Errorf("words of one hash in every block are listed")
+			if mode == "together" && (listedFirst == 0 || listedOther == 0) {
+				t.Errorf("words of one hash in every block were not listed: first=%d other=%d", listedFirst, listedOther)
 			}
-			if mode == "columns" && listedFirst == 0 {
-				t.Errorf("the words of msg are not listed in it")
+			if (mode == "columns" || mode == "late") && listedFirst == 0 {
+				t.Errorf("%s: the frequent words of msg were not listed in it", mode)
 			}
 		})
 	}

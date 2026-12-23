@@ -13,8 +13,12 @@ import (
 )
 
 // Two words of one token hash, made by cancelling the second eight bytes of
-// the hash of one against the other.
+// the hash of one against the other, plus a five-word colliding set.
 const collideA, collideB = "collidea00a04aa0", "9j2fjxoz16zw9ruj"
+
+var collideFive = []string{
+	"collidea00a04aa0", "9j2fjxoz16zw9ruj", "2jix1cyp0y44fgze", "gdc0bl6d1jla7zl5", "nurqf18t9ivr8jeg",
+}
 
 // directoryWords are words that a directory of words tells apart by their
 // bytes: prefixes of each other, eight and nine bytes, numbers alike in
@@ -100,17 +104,20 @@ func TestDirectoryFindsWordsByTheirBytes(t *testing.T) {
 	}
 }
 
-// A token hash that two words of a column share in a block gets no list,
-// and the word of a hash that no other word shares does.
-func TestWordsOfOneHashGetNoList(t *testing.T) {
+// Words of a column that share a token hash in a block each get a list of
+// their own, holding only their own rows.
+func TestWordsOfOneHashGetListsOfTheirOwn(t *testing.T) {
 	t.Parallel()
-	if a, b := tokenfilter.AppendHashes(nil, []byte(collideA)), tokenfilter.AppendHashes(nil, []byte(collideB)); a[0] != b[0] {
-		t.Fatal("the words hash apart")
+	wantHash := tokenfilter.AppendHashes(nil, []byte(collideFive[0]))[0]
+	for _, w := range collideFive[1:] {
+		if got := tokenfilter.AppendHashes(nil, []byte(w))[0]; got != wantHash {
+			t.Fatalf("%q and %q hash apart", collideFive[0], w)
+		}
 	}
 	for _, c := range []struct {
-		name       string
-		extra      func(i int) string
-		listA, lsB bool
+		name   string
+		extra  func(i int) string
+		listed map[string]bool
 	}{
 		{"both", func(i int) string {
 			switch {
@@ -121,14 +128,20 @@ func TestWordsOfOneHashGetNoList(t *testing.T) {
 			}
 
 			return ""
-		}, false, false},
+		}, map[string]bool{collideA: true, collideB: true}},
 		{"one", func(i int) string {
 			if i%3 == 0 {
 				return collideB
 			}
 
 			return ""
-		}, false, true},
+		}, map[string]bool{collideA: false, collideB: true}},
+		{"five", func(i int) string {
+			return collideFive[i%len(collideFive)]
+		}, map[string]bool{
+			collideFive[0]: true, collideFive[1]: true, collideFive[2]: true,
+			collideFive[3]: true, collideFive[4]: true,
+		}},
 	} {
 		p := buildTuned(t, wordDocs(8192, c.extra), 4096, Options{}, smallPages)
 		checkIndexes(t, p)
@@ -138,10 +151,11 @@ func TestWordsOfOneHashGetNoList(t *testing.T) {
 				t.Fatal(err)
 			}
 			x := textWords(t, p, &b)
-			_, a := x.Find([]byte(collideA))
-			_, bb := x.Find([]byte(collideB))
-			if a != c.listA || bb != c.lsB {
-				t.Errorf("%s block %d: %s listed %v, %s listed %v", c.name, i, collideA, a, collideB, bb)
+			for word, want := range c.listed {
+				_, ok := x.Find([]byte(word))
+				if ok != want {
+					t.Errorf("%s block %d: %s listed %v, want %v", c.name, i, word, ok, want)
+				}
 			}
 		}
 	}
@@ -164,22 +178,43 @@ func textWords(t *testing.T, p *Part, b *Block) *WordIndex {
 	return x
 }
 
-// The writer tells two tokens that it takes for one hash apart by their
-// folded bytes, whether they are of eight bytes or fewer, longer, or
-// outside ASCII, and keeps one word in two cases together.
+// The writer keeps distinct folded words that share one hash at separate
+// places, keeps one word in two cases at the same place, and marks only words
+// longer than maxWordBytes unlisted without disturbing short words of the same
+// hash.
 func TestWriterTellsTheWordsOfOneHashApart(t *testing.T) {
 	t.Parallel()
+	longA := "x" + strings.Repeat("y", maxWordBytes)
+	longB := "p" + strings.Repeat("q", maxWordBytes)
 	for _, c := range []struct {
 		text     string
-		unlisted bool
+		places   []uint32
+		unlisted []bool
 	}{
-		{"abc abc", false}, {"abc ABC", false}, {"abc abd", true}, {"abc abcd", true}, {"abcdefgh ABCDEFGH", false},
-		{"abcdefgh abcdefgx", true}, {"abcdefghij ABCDEFGHIJ", false}, {"abcdefghij abcdefghik", true},
-		{"abcdefghi abcdefgh", true}, {"İx İx", false}, {"İx ix", true}, {"Kx KX", false}, {"ẞig ßIG", false},
-		{"σας ΣΑΣ", true}, {"ΣΑΣ σασ", false}, {"x" + strings.Repeat("y", maxWordBytes) + " z", true},
-		{"abcdefghij abcdefghij", false}, {"abcdefghij abcdefghij ABCDEFGHIJ", false},
-		{"abcdefghij abcdefghij abcdefghik", true}, {"abcdefghi ABCDEFGHI", false},
-		{"σύστημαΑΒΓ σύστημαΑΒΓ ΣΎΣΤΗΜΑαβγ", false}, {"σύστημαΑΒΓ σύστημαΑΒΔ", true},
+		{"abc abc", []uint32{0, 0}, []bool{false}},
+		{"abc ABC", []uint32{0, 0}, []bool{false}},
+		{"abc abd", []uint32{0, 1}, []bool{false, false}},
+		{"abc abd ABC ABD", []uint32{0, 1, 0, 1}, []bool{false, false}},
+		{"abc abcd", []uint32{0, 1}, []bool{false, false}},
+		{"abcdefgh ABCDEFGH", []uint32{0, 0}, []bool{false}},
+		{"abcdefgh abcdefgx", []uint32{0, 1}, []bool{false, false}},
+		{"abcdefghij ABCDEFGHIJ", []uint32{0, 0}, []bool{false}},
+		{"abcdefghij abcdefghik", []uint32{0, 1}, []bool{false, false}},
+		{"abcdefghi abcdefgh", []uint32{0, 1}, []bool{false, false}},
+		{"İx İx", []uint32{0, 0}, []bool{false}},
+		{"İx ix", []uint32{0, 1}, []bool{false, false}},
+		{"Kx KX", []uint32{0, 0}, []bool{false}},
+		{"ẞig ßIG", []uint32{0, 0}, []bool{false}},
+		{"σας ΣΑΣ", []uint32{0, 1}, []bool{false, false}},
+		{"ΣΑΣ σασ", []uint32{0, 0}, []bool{false}},
+		{longA + " z " + longA + " Z", []uint32{0, 1, 0, 1}, []bool{true, false}},
+		{"z " + longA + " Z " + longB, []uint32{0, 1, 0, 1}, []bool{false, true}},
+		{"abcdefghij abcdefghij", []uint32{0, 0}, []bool{false}},
+		{"abcdefghij abcdefghij ABCDEFGHIJ", []uint32{0, 0, 0}, []bool{false}},
+		{"abcdefghij abcdefghij abcdefghik", []uint32{0, 0, 1}, []bool{false, false}},
+		{"abcdefghi ABCDEFGHI", []uint32{0, 0}, []bool{false}},
+		{"σύστημαΑΒΓ σύστημαΑΒΓ ΣΎΣΤΗΜΑαβγ", []uint32{0, 0, 0}, []bool{false}},
+		{"σύστημαΑΒΓ σύστημαΑΒΔ", []uint32{0, 1}, []bool{false, false}},
 	} {
 		w := NewWriter(new(bytes.Buffer), Options{})
 		w.ix.collecting = true
@@ -194,8 +229,66 @@ func TestWriterTellsTheWordsOfOneHashApart(t *testing.T) {
 		set := &w.ix.wordSet
 		places := w.addWords(set, hashes, spans, text, nil)
 		reps := set.appendReps(nil)
-		if len(reps) != 1 || reps[0].unlisted != c.unlisted || slices.ContainsFunc(places, func(p uint32) bool { return p != 0 }) {
-			t.Errorf("%q: %+v at places %v, want one word, unlisted %v", c.text, reps, places, c.unlisted)
+		if !slices.Equal(places, c.places) {
+			t.Errorf("%q: places %v, want %v", c.text, places, c.places)
+		}
+		if len(reps) != len(c.unlisted) {
+			t.Errorf("%q: %d reps (%+v), want %d", c.text, len(reps), reps, len(c.unlisted))
+
+			continue
+		}
+		for i, want := range c.unlisted {
+			if reps[i].unlisted != want {
+				t.Errorf("%q: rep[%d].unlisted = %v, want %v", c.text, i, reps[i].unlisted, want)
+			}
+		}
+	}
+}
+
+// Many distinct words forced onto a single hash all receive distinct places
+// and remain listed, and an unbounded spans mismatch still marks all of them
+// unlisted.
+func TestWordSetHandlesManyCollidingWordsAndUnbounded(t *testing.T) {
+	t.Parallel()
+	w := NewWriter(new(bytes.Buffer), Options{})
+	w.ix.collecting = true
+	w.collectWords()
+	const n = 512
+	var b strings.Builder
+	for i := range n {
+		fmt.Fprintf(&b, "tok%04d ", i)
+	}
+	text := []byte(b.String())
+	_, spans := tokenfilter.AppendHashesSpans(nil, nil, text)
+	hashes := make([]uint64, len(spans)/2)
+	for i := range hashes {
+		hashes[i] = 42
+	}
+	set := &w.ix.wordSet
+	p1 := w.addWords(set, hashes, spans, text, nil)
+	p2 := w.addWords(set, hashes, spans, text, nil)
+	if !slices.Equal(p1, p2) {
+		t.Fatalf("second pass places differ from first")
+	}
+	reps := set.appendReps(nil)
+	if len(reps) != n {
+		t.Fatalf("got %d reps, want %d", len(reps), n)
+	}
+	for i, r := range reps {
+		if r.unlisted {
+			t.Fatalf("rep[%d] unexpectedly unlisted", i)
+		}
+		want := fmt.Sprintf("tok%04d", i)
+		if got := string(w.ix.words[r.at : r.at+uint32(r.n)]); got != want {
+			t.Fatalf("rep[%d] = %q, want %q", i, got, want)
+		}
+	}
+	// An unbounded call (mismatched spans) marks both primary and extra slots unlisted.
+	w.addWords(set, []uint64{42}, nil, text[:7], nil)
+	reps = set.appendReps(nil)
+	for i, r := range reps {
+		if !r.unlisted {
+			t.Fatalf("after unbounded call, rep[%d] still listed", i)
 		}
 	}
 }
@@ -206,7 +299,9 @@ func TestWriterTellsTheWordsOfOneHashApart(t *testing.T) {
 func TestResetWordSetsHaveClearSlots(t *testing.T) {
 	t.Parallel()
 	clearSlots := func(s *wordSet) bool {
-		return !slices.ContainsFunc(s.slots, func(sl wordSlot) bool { return sl != wordSlot{} })
+		return s.extraCount == 0 &&
+			!slices.ContainsFunc(s.slots, func(sl wordSlot) bool { return sl != wordSlot{} }) &&
+			!slices.ContainsFunc(s.extra, func(sl wordSlot) bool { return sl != wordSlot{} })
 	}
 	w := NewWriter(new(bytes.Buffer), Options{})
 	w.ix.collecting = true

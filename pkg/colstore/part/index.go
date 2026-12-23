@@ -48,12 +48,12 @@ import (
 //	           CRC32C of the lists blob (or secTable when flagIndexSections),
 //	           u32 CRC32C of the directory region up to trailer[24]
 //
-// A word is a token as AppendFolded gives its bytes. A token hash that two
-// words of a column share in a block gets no list, nor does a word of more
-// than 255 bytes: their text is searched, and they are recorded in the
-// summary so prefix queries still know whether unlisted words may match. The
-// chunk's checksum covers what comes before the index, which keeps two: a
-// count of a word's rows reads the directory alone.
+// A word is a token as AppendFolded gives its bytes. Words that share a token
+// hash get lists of their own; only a word of more than 255 folded bytes gets
+// no list. Its text is searched, and it is recorded in the summary so prefix
+// queries still know whether unlisted words may match. The chunk's checksum
+// covers what comes before the index, which keeps two: a count of a word's rows
+// reads the directory alone.
 const (
 	indexTrailer        = 28
 	unlistedSummarySize = 80
@@ -110,7 +110,7 @@ const (
 )
 
 // UnlistedSummary is an 80-byte summary of the words a column's WordIndex
-// omitted for budget, length over 255 bytes, or hash collision.
+// omitted for budget or length over 255 bytes.
 // MayMatchPrefix never returns false for a prefix of an omitted word.
 type UnlistedSummary struct {
 	lenMask uint64
@@ -271,8 +271,8 @@ type indexColumn struct {
 	// pagesStored record the uncompressed and stored size of its pages.
 	cutsFrom, cutsTo      int
 	rawBytes, pagesStored int
-	// overflow holds words excluded before budgeting (>255 bytes or hash
-	// collision) for this column.
+	// overflow holds words excluded before budgeting (>255 folded bytes)
+	// for this column.
 	overflow    UnlistedSummary
 	hasOverflow bool
 }
@@ -296,10 +296,9 @@ type indexToken struct {
 	hasDigit bool
 }
 
-// wordRep is the word of a token hash among the tokens of a column: the
-// folded bytes of its first token, at and n in the writer's words, head
-// their first eight and, for a priced word, next the eight after, and
-// whether it gets no list, as a hash of two words or a long word does.
+// wordRep is one distinct word of a column: its folded bytes, at and n in
+// the writer's words, head their first eight and, for a priced word, next the
+// eight after, and whether it gets no list, as a long word does.
 type wordRep struct {
 	head     uint64
 	next     uint64
@@ -377,7 +376,7 @@ func (ix *indexBuffers) held() int {
 		cap(ix.postings)+cap(ix.rowIDs)+cap(ix.last)+cap(ix.values)+cap(ix.rowsOf)+cap(ix.rowCounts)+cap(ix.sorted)+
 		cap(ix.spans)) +
 		4*cap(ix.scales) + int(unsafe.Sizeof(indexToken{}))*cap(ix.tokens) +
-		int(unsafe.Sizeof(wordRep{}))*cap(ix.reps) + int(unsafe.Sizeof(wordSlot{}))*cap(ix.wordSet.slots) +
+		int(unsafe.Sizeof(wordRep{}))*cap(ix.reps) + int(unsafe.Sizeof(wordSlot{}))*(cap(ix.wordSet.slots)+cap(ix.wordSet.extra)) +
 		8*cap(ix.keyHashes) + 8*cap(ix.pageCuts) + cap(ix.lastPage) +
 		cap(ix.pageFilter) + cap(ix.pageFilterBuf) + int(unsafe.Sizeof(stagedPageFilter{}))*cap(ix.pageFilterRefs) +
 		8*cap(ix.wordSet.keys) + 8*cap(ix.wordSet.overflowPrefixes) + cap(ix.words) +
@@ -462,21 +461,9 @@ func (w *Writer) columnKeys() []uint64 {
 		s := &w.ix.wordSet
 		w.column.Add(s.keys)
 		wantNgrams := !w.opts.NoNgramFilter
-		for i := range s.slots {
-			sl := &s.slots[i]
-			if sl.hash == 0 || sl.unlisted {
-				continue
-			}
-			if sl.n >= tokenfilter.MinPrefixLen {
-				w.column.AddOne(tokenfilter.PrefixHashWord(sl.head))
-			}
-			if wantNgrams && !w.colNgrams.Overflowed() && sl.n > 0 {
-				if sl.n <= 8 && sl.head&asciiHigh == 0 {
-					w.colNgrams.AddASCIIWord(sl.head, int(sl.n))
-				} else {
-					w.colNgrams.AddFoldedToken(w.ix.words[sl.at : sl.at+uint32(sl.n)])
-				}
-			}
+		w.addWordSlotKeys(s.slots, wantNgrams)
+		if s.extraCount > 0 {
+			w.addWordSlotKeys(s.extra, wantNgrams)
 		}
 		if wantNgrams && w.colNgrams.Overflowed() {
 			w.colNgrams.AddCharsFromFolded(w.ix.words[w.ix.wordsFrom:])
@@ -485,6 +472,25 @@ func (w *Writer) columnKeys() []uint64 {
 	}
 
 	return w.column.Keys()
+}
+
+func (w *Writer) addWordSlotKeys(slots []wordSlot, wantNgrams bool) {
+	for i := range slots {
+		sl := &slots[i]
+		if sl.hash == 0 || sl.unlisted {
+			continue
+		}
+		if sl.n >= tokenfilter.MinPrefixLen {
+			w.column.AddOne(tokenfilter.PrefixHashWord(sl.head))
+		}
+		if wantNgrams && !w.colNgrams.Overflowed() && sl.n > 0 {
+			if sl.n <= 8 && sl.head&asciiHigh == 0 {
+				w.colNgrams.AddASCIIWord(sl.head, int(sl.n))
+			} else {
+				w.colNgrams.AddFoldedToken(w.ix.words[sl.at : sl.at+uint32(sl.n)])
+			}
+		}
+	}
 }
 
 // asciiHigh marks the high bit of each of eight bytes.
