@@ -257,7 +257,7 @@ func TestAnsweredJobsAreFewAndHoldNoRows(t *testing.T) {
 
 func TestTooManyQueries(t *testing.T) {
 	db := openTest(t, Config{MaxConcurrent: 1})
-	release, err := db.acquire()
+	release, err := db.acquire(t.Context(), QueryOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}

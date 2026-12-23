@@ -88,10 +88,11 @@ type JobHandle struct {
 	Progress *JobProgress `json:"progress,omitempty"`
 }
 
-// JobProgress is what is known of a running job.
+// JobProgress is what is known of a running or queued job.
 type JobProgress struct {
-	Status    string `json:"status"`
-	ElapsedMS int64  `json:"elapsed_ms"`
+	Status      string `json:"status"`
+	ElapsedMS   int64  `json:"elapsed_ms"`
+	QueueWaitMS int64  `json:"queue_wait_ms,omitempty"`
 }
 
 // JobResult is the full response from GetJob().
@@ -102,6 +103,7 @@ type JobResult struct {
 	Query       string           `json:"query,omitempty"`
 	CreatedAt   string           `json:"created_at,omitempty"`
 	CompletedAt string           `json:"completed_at,omitempty"`
+	QueueWaitMS int64            `json:"queue_wait_ms,omitempty"`
 	Progress    *JobProgress     `json:"progress,omitempty"`
 	Results     *json.RawMessage `json:"results,omitempty"`
 	Error       *JobError        `json:"error,omitempty"`
@@ -122,10 +124,11 @@ type JobListResult struct {
 
 // JobSummary is a brief job entry from ListJobs().
 type JobSummary struct {
-	JobID     string `json:"job_id"`
-	Status    string `json:"status"`
-	Query     string `json:"query"`
-	CreatedAt string `json:"created_at,omitempty"`
+	JobID       string `json:"job_id"`
+	Status      string `json:"status"`
+	Query       string `json:"query"`
+	CreatedAt   string `json:"created_at,omitempty"`
+	QueueWaitMS int64  `json:"queue_wait_ms,omitempty"`
 }
 
 // ExplainResult is the response from Explain().
@@ -259,7 +262,10 @@ type StatusEvents struct {
 
 // StatusQueries holds query stats.
 type StatusQueries struct {
-	Active int `json:"active"`
+	Active    int `json:"active"`
+	MaxActive int `json:"max_active,omitempty"`
+	Queued    int `json:"queued"`
+	MaxQueued int `json:"max_queued,omitempty"`
 }
 
 // StatusRetention holds retention policy info.

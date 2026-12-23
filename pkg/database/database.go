@@ -80,6 +80,17 @@ type Config struct {
 	// MaxConcurrent bounds the queries that run at once; zero means no
 	// bound.
 	MaxConcurrent int
+	// MaxQueued caps the queries waiting for an execution slot; zero restores
+	// immediate rejection when MaxConcurrent is reached.
+	MaxQueued int
+	// QueueTimeout limits how long a query waits in the admission queue before
+	// failing with ErrQueryQueueTimeout; zero restores immediate rejection.
+	QueueTimeout time.Duration
+	// Scheduler optionally overrides the default FairQueueScheduler.
+	// Reserved for downstream open-core multi-tenant SLA/RBAC schedulers.
+	Scheduler AdmissionScheduler
+	// AdmissionObserver optionally receives admission wait and rejection events.
+	AdmissionObserver AdmissionObserver
 	// MaxMemory caps the memory a single query may hold; zero means no limit.
 	MaxMemory int64
 	// QueryTimeout limits execution after admission. Zero means unlimited.
@@ -103,15 +114,15 @@ type DB struct {
 	core *columnar.DB
 	log  *slog.Logger
 
-	slots        chan struct{}
-	active       atomic.Int64
-	jobs         jobs
-	maxMemory    atomic.Int64
-	queryTimeout atomic.Int64
-	retentionMu  sync.Mutex
-	retention    RetentionStats
-	pressure     atomic.Pointer[pressure]
-	spaceUnknown atomic.Bool
+	scheduler     AdmissionScheduler
+	fastScheduler *FairQueueScheduler
+	jobs          jobs
+	maxMemory     atomic.Int64
+	queryTimeout  atomic.Int64
+	retentionMu   sync.Mutex
+	retention     RetentionStats
+	pressure      atomic.Pointer[pressure]
+	spaceUnknown  atomic.Bool
 	// expired counts the events refused for being older than the
 	// retention, and told how many of them the log has reported.
 	expired atomic.Int64
@@ -164,8 +175,24 @@ func Open(cfg Config) (*DB, error) {
 	db.maxMemory.Store(cfg.MaxMemory)
 	db.SetQueryTimeout(cfg.QueryTimeout)
 	db.jobs.byID = map[string]*Job{}
-	if cfg.MaxConcurrent > 0 {
-		db.slots = make(chan struct{}, cfg.MaxConcurrent)
+	if cfg.Scheduler != nil {
+		db.scheduler = cfg.Scheduler
+		if fq, ok := cfg.Scheduler.(*FairQueueScheduler); ok {
+			db.fastScheduler = fq
+		}
+	} else {
+		var queryPool *mem.BytePool
+		if cfg.RootPool != nil {
+			queryPool = cfg.RootPool.Query
+		}
+		fq := NewFairQueueScheduler(FairQueueConfig{
+			MaxConcurrent: cfg.MaxConcurrent,
+			MaxQueued:     cfg.MaxQueued,
+			QueueTimeout:  cfg.QueueTimeout,
+			QueryPool:     queryPool,
+		})
+		db.scheduler = fq
+		db.fastScheduler = fq
 	}
 	db.wg.Add(2)
 	go db.watchSpace()
@@ -362,6 +389,12 @@ func (db *DB) Compact(index string) (columnar.Compaction, bool, error) {
 type QueryOptions struct {
 	// KeyID identifies the API key submitting a job.
 	KeyID string
+	// Class separates interactive queries from background jobs in the admission queue.
+	Class QueryClass
+	// Weight is an optional relative cost hint for AdmissionScheduler (0 defaults to 1).
+	Weight int
+	// EstBytes is an optional planner memory hint for AdmissionScheduler.
+	EstBytes int64
 	// PageBound limits the retained prefix of an eligible event query.
 	PageBound  int
 	acceptPage func() bool
@@ -412,7 +445,7 @@ func (db *DB) Query(ctx context.Context, c *query.Compiled, opts QueryOptions) (
 // reservation stay held until consume returns, including during stream writes.
 // The execution deadline ends before consume starts.
 func (db *DB) QueryInto(ctx context.Context, c *query.Compiled, opts QueryOptions, consume func(*columnar.Result)) (err error) {
-	release, err := db.acquire()
+	release, err := db.acquire(ctx, opts)
 	if err != nil {
 		return err
 	}
@@ -428,7 +461,11 @@ func (db *DB) QueryInto(ctx context.Context, c *query.Compiled, opts QueryOption
 	}()
 	res, held, err := db.query(ctx, c, opts, budget, "")
 	defer budget.Release(held)
-	err = limit.queryError(ctx, budget, err, time.Since(start), "")
+	elapsed := time.Since(start)
+	if db.fastScheduler != nil && err == nil {
+		db.fastScheduler.ObserveDuration(elapsed)
+	}
+	err = limit.queryError(ctx, budget, err, elapsed, "")
 	cancel()
 	if err != nil {
 		return err
@@ -473,27 +510,91 @@ func (l executionLimit) queryError(ctx context.Context, budget *mem.Budget, err 
 
 // ActiveQueries counts admitted queries, including direct callers and jobs still stopping.
 func (db *DB) ActiveQueries() int {
-	if db.slots != nil {
-		return len(db.slots)
+	if db.fastScheduler != nil {
+		return db.fastScheduler.Active()
 	}
-	return int(db.active.Load())
+	return db.scheduler.Stats().Active
+}
+
+// QueuedQueries counts queries currently waiting in the admission queue.
+func (db *DB) QueuedQueries() int {
+	if db.fastScheduler != nil {
+		return db.fastScheduler.Queued()
+	}
+	return db.scheduler.Stats().Queued
+}
+
+// AdmissionStats returns a snapshot of the database's admission scheduler state.
+func (db *DB) AdmissionStats() AdmissionStats {
+	return db.scheduler.Stats()
 }
 
 // RootPool returns the server-wide memory pool hierarchy configured on db, or nil.
 func (db *DB) RootPool() *mem.RootPool { return db.cfg.RootPool }
 
-// acquire takes a query slot and returns its release.
-func (db *DB) acquire() (func(), error) {
-	if db.slots == nil {
-		db.active.Add(1)
-		return func() { db.active.Add(-1) }, nil
+func (db *DB) admissionRequest(opts QueryOptions) AdmissionRequest {
+	weight := opts.Weight
+	if weight <= 0 {
+		weight = 1
 	}
-	select {
-	case db.slots <- struct{}{}:
-		return func() { <-db.slots }, nil
-	default:
-		return nil, ErrTooManyQueries
+	req := AdmissionRequest{
+		KeyID:    opts.KeyID,
+		Class:    opts.Class,
+		Weight:   weight,
+		EstBytes: opts.EstBytes,
 	}
+	if db.fastScheduler == nil {
+		req.Submitted = time.Now()
+	}
+	return req
+}
+
+func (db *DB) observeAdmission(wait time.Duration, err error) {
+	obs := db.cfg.AdmissionObserver
+	if obs == nil {
+		return
+	}
+	if err == nil {
+		obs.ObserveAdmissionWait(wait)
+		return
+	}
+	if reason := admissionRejectReason(err); reason != "" {
+		obs.ObserveAdmissionReject(reason)
+	}
+}
+
+// acquire takes a query slot from the admission scheduler and returns its release.
+func (db *DB) acquire(ctx context.Context, opts QueryOptions) (func(), error) {
+	if fq := db.fastScheduler; fq != nil && opts.KeyID == "" && db.cfg.AdmissionObserver == nil {
+		if ctx == nil || ctx.Err() == nil {
+			if rel, ok := fq.tryAcquireFast(); ok {
+				return rel, nil
+			}
+		}
+	}
+	return db.acquireSlow(ctx, opts)
+}
+
+//go:noinline
+func (db *DB) acquireSlow(ctx context.Context, opts QueryOptions) (func(), error) {
+	req := db.admissionRequest(opts)
+	var (
+		release func()
+		wait    time.Duration
+		err     error
+	)
+	if db.fastScheduler != nil {
+		release, wait, err = db.fastScheduler.Acquire(ctx, req)
+	} else {
+		release, wait, err = db.scheduler.Acquire(ctx, req)
+	}
+	if db.cfg.AdmissionObserver != nil {
+		db.observeAdmission(wait, err)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return release, nil
 }
 
 func (db *DB) query(ctx context.Context, c *query.Compiled, opts QueryOptions, budget *mem.Budget, id string) (*columnar.Result, int64, error) {
@@ -629,6 +730,9 @@ func (db *DB) Close() error {
 		close(db.stop)
 		db.wg.Wait()
 		db.jobs.cancelAll()
+		if db.scheduler != nil {
+			db.scheduler.Close()
+		}
 		err = db.core.Close()
 	})
 

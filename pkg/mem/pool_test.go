@@ -316,6 +316,46 @@ func TestRootPoolConcurrent64GoroutinesWithEvictor(t *testing.T) {
 	}
 }
 
+func TestBytePoolReleaseBelowHook(t *testing.T) {
+	p := NewBytePool("query", 1000)
+	var calls atomic.Int32
+	p.SetOnReleaseBelow(85, func() { calls.Add(1) })
+
+	// Releases strictly below 85% stay on fast path and do not fire the hook.
+	if err := p.Reserve(700); err != nil {
+		t.Fatal(err)
+	}
+	p.Release(200) // 700 -> 500
+	if got := calls.Load(); got != 0 {
+		t.Fatalf("calls below threshold = %d, want 0", got)
+	}
+
+	// Cross above 85% (920), partial release staying above 85% (880) does not fire.
+	if err := p.Reserve(420); err != nil {
+		t.Fatal(err)
+	}
+	p.Release(40) // 920 -> 880
+	if got := calls.Load(); got != 0 {
+		t.Fatalf("calls while still above 85%% = %d, want 0", got)
+	}
+
+	// Release dropping to 850 (<= 85%) fires immediately.
+	p.Release(30) // 880 -> 850
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("calls after crossing <= 85%% = %d, want 1", got)
+	}
+
+	// Clearing the hook suppresses subsequent notifications.
+	p.SetOnReleaseBelow(0, nil)
+	if err := p.Reserve(100); err != nil {
+		t.Fatal(err)
+	}
+	p.Release(200)
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("calls after clear = %d, want 1", got)
+	}
+}
+
 type evictorFunc func(target int64) int64
 
 func (f evictorFunc) EvictBytes(target int64) int64 { return f(target) }

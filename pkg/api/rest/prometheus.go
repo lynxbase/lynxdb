@@ -23,13 +23,15 @@ type PrometheusMetrics struct {
 	mergeInputBytes  prometheus.Counter
 	mergeOutputBytes prometheus.Counter
 
-	queryDuration    *prometheus.HistogramVec
-	queryErrorsTotal *prometheus.CounterVec
-	queryRejected    *prometheus.CounterVec
-	ingestDuration   *prometheus.HistogramVec
-	protocolEvents   *prometheus.CounterVec
-	protocolBytes    *prometheus.CounterVec
-	protocolRefused  *prometheus.CounterVec
+	queryDuration          *prometheus.HistogramVec
+	queryErrorsTotal       *prometheus.CounterVec
+	queryRejected          *prometheus.CounterVec
+	queryQueueWait         prometheus.Histogram
+	queryAdmissionRejected *prometheus.CounterVec
+	ingestDuration         *prometheus.HistogramVec
+	protocolEvents         *prometheus.CounterVec
+	protocolBytes          *prometheus.CounterVec
+	protocolRefused        *prometheus.CounterVec
 
 	ingestEventsTotal          prometheus.Counter
 	ingestBatchesTotal         prometheus.Counter
@@ -87,6 +89,15 @@ func NewPrometheusMetrics() *PrometheusMetrics {
 		queryRejected: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "lynxdb_query_rejections_total",
 			Help: "Query requests rejected with a 4xx response by reason.",
+		}, []string{"reason"}),
+		queryQueueWait: prometheus.NewHistogram(prometheus.HistogramOpts{
+			Name:    "lynxdb_query_queue_wait_seconds",
+			Help:    "Time spent waiting in the query admission queue in seconds.",
+			Buckets: prometheus.ExponentialBuckets(0.001, 2, 15), // 1ms to 16.384s
+		}),
+		queryAdmissionRejected: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "lynxdb_query_rejected_total",
+			Help: "Queries rejected by the admission scheduler by reason.",
 		}, []string{"reason"}),
 		ingestDuration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Name:    "lynxdb_ingest_request_duration_seconds",
@@ -182,6 +193,8 @@ func NewPrometheusMetrics() *PrometheusMetrics {
 		pm.queryDuration,
 		pm.queryErrorsTotal,
 		pm.queryRejected,
+		pm.queryQueueWait,
+		pm.queryAdmissionRejected,
 		pm.ingestDuration,
 		pm.protocolEvents, pm.protocolBytes, pm.protocolRefused,
 		pm.ingestEventsTotal,
@@ -213,6 +226,16 @@ func (pm *PrometheusMetrics) ObserveMerge(elapsed time.Duration, inputBytes, out
 	pm.mergeDuration.Observe(elapsed.Seconds())
 	pm.mergeInputBytes.Add(float64(inputBytes))
 	pm.mergeOutputBytes.Add(float64(outputBytes))
+}
+
+// ObserveAdmissionWait records time a query waited in the admission queue.
+func (pm *PrometheusMetrics) ObserveAdmissionWait(wait time.Duration) {
+	pm.queryQueueWait.Observe(wait.Seconds())
+}
+
+// ObserveAdmissionReject counts a query rejected by the admission scheduler.
+func (pm *PrometheusMetrics) ObserveAdmissionReject(reason string) {
+	pm.queryAdmissionRejected.WithLabelValues(reason).Inc()
 }
 
 // RecordQuery records the duration of a finished query and, when it failed,

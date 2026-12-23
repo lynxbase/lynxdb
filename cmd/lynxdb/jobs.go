@@ -46,8 +46,8 @@ func newJobsCmd() *cobra.Command {
 	}
 
 	f := cmd.Flags()
-	f.StringVar(&status, "status", "", "Filter by status: running, canceling, canceled, done, error")
-	f.BoolVar(&cancel, "cancel", false, "Cancel a running job")
+	f.StringVar(&status, "status", "", "Filter by status: queued, running, canceling, canceled, done, error")
+	f.BoolVar(&cancel, "cancel", false, "Cancel a queued or running job")
 
 	return cmd
 }
@@ -81,7 +81,11 @@ func runJobsList(statusFilter string) error {
 
 	rows := make([][]any, 0, len(result.Jobs))
 	for _, j := range result.Jobs {
-		rows = append(rows, []any{j.JobID, j.Status, j.CreatedAt, j.Query})
+		waitCell := any(j.QueueWaitMS)
+		if humanOutputActive() {
+			waitCell = fmt.Sprintf("%dms", j.QueueWaitMS)
+		}
+		rows = append(rows, []any{j.JobID, j.Status, waitCell, j.CreatedAt, j.Query})
 	}
 
 	return renderTabular(os.Stdout, jobColumns, rows, ui.Stdout)
@@ -90,6 +94,7 @@ func runJobsList(statusFilter string) error {
 var jobColumns = []output.Column{
 	{Key: "job_id", Header: "ID"},
 	{Key: "status", Header: "STATUS"},
+	{Key: "queue_wait_ms", Header: "QUEUE WAIT"},
 	{Key: "created_at", Header: "CREATED"},
 	{Key: "query", Header: "QUERY"},
 }
@@ -111,6 +116,7 @@ func runJobDetail(jobID string) error {
 			{"job", job.JobID},
 			{"status", job.Status},
 			{"query", job.Query},
+			{"queue_wait_ms", job.QueueWaitMS},
 		}
 		if job.Progress != nil {
 			rows = append(rows, [2]any{"elapsed_ms", job.Progress.ElapsedMS})
@@ -127,6 +133,9 @@ func runJobDetail(jobID string) error {
 	fmt.Println(t.KeyValue("Status", job.Status))
 	fmt.Println(t.KeyValue("Query", job.Query))
 
+	if job.QueueWaitMS > 0 {
+		fmt.Println(t.KeyValue("Queue Wait", fmt.Sprintf("%dms", job.QueueWaitMS)))
+	}
 	if job.Progress != nil && job.Progress.ElapsedMS > 0 {
 		fmt.Println(t.KeyValue("Elapsed", fmt.Sprintf("%dms", job.Progress.ElapsedMS)))
 	}
@@ -160,7 +169,7 @@ func cancelMessage(result *client.CancelJobResult) string {
 	switch result.Status {
 	case "canceled":
 		return "was canceled"
-	case "running", "canceling":
+	case "queued", "running", "canceling":
 		return "is still stopping"
 	case "done", "error":
 		return "already finished (" + result.Status + ")"

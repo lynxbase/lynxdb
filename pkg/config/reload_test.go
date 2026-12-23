@@ -13,6 +13,8 @@ func TestClassifyReloadChanges(t *testing.T) {
 	newCfg.Query.MaxQueryLength = 256
 	newCfg.Query.MaxMemory = 512 * MB
 	newCfg.Query.MaxConcurrent = 64
+	newCfg.Query.MaxQueued = 256
+	newCfg.Query.QueueTimeout = Duration(20 * time.Second)
 	newCfg.Query.JobTTL = time.Hour
 	newCfg.Ingest.Mode = "lightweight"
 	newCfg.Ingest.MaxLineBytes = 4096
@@ -36,6 +38,8 @@ func TestClassifyReloadChanges(t *testing.T) {
 
 	assertContains(t, changes.RestartRequired, "retention")
 	assertContains(t, changes.RestartRequired, "query.max_concurrent")
+	assertContains(t, changes.RestartRequired, "query.max_queued")
+	assertContains(t, changes.RestartRequired, "query.queue_timeout")
 	assertContains(t, changes.RestartRequired, "query.job_ttl")
 	assertContains(t, changes.RestartRequired, "ingest.mode")
 	assertContains(t, changes.RestartRequired, "ingest.es_compat.advertised_version")

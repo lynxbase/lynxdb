@@ -15,6 +15,8 @@ func normalizeJobStatusFilter(raw string) (database.JobState, error) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "":
 		return "", nil
+	case "queued":
+		return database.JobQueued, nil
 	case "canceling":
 		return database.JobCanceling, nil
 	case "running":
@@ -26,7 +28,7 @@ func normalizeJobStatusFilter(raw string) (database.JobState, error) {
 	case "canceled":
 		return database.JobCanceled, nil
 	default:
-		return "", fmt.Errorf("invalid job status %q; expected one of running, canceling, done, error, canceled", raw)
+		return "", fmt.Errorf("invalid job status %q; expected one of queued, running, canceling, done, error, canceled", raw)
 	}
 }
 
@@ -66,22 +68,27 @@ func (s *Server) handleGetJob(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Query-ID", job.ID)
 	st, res := job.StatusAndResult()
 	data := map[string]interface{}{
-		"type":       "job",
-		"job_id":     st.ID,
-		"status":     string(st.State),
-		"query":      st.Query,
-		"created_at": st.Started.UTC(),
+		"type":          "job",
+		"job_id":        st.ID,
+		"status":        string(st.State),
+		"query":         st.Query,
+		"created_at":    st.Started.UTC(),
+		"queue_wait_ms": st.QueueWait.Milliseconds(),
+	}
+	completedAt := st.Finished
+	if completedAt.IsZero() {
+		completedAt = st.Started.Add(st.Elapsed)
 	}
 	switch st.State {
-	case database.JobRunning, database.JobCanceling:
+	case database.JobQueued, database.JobRunning, database.JobCanceling:
 		data["progress"] = jobProgress(st)
 		respondData(w, http.StatusOK, data, WithQueryID(st.ID))
 	case database.JobFailed, database.JobCanceled:
-		data["completed_at"] = st.Started.Add(st.Elapsed).UTC()
+		data["completed_at"] = completedAt.UTC()
 		data["error"] = jobError(st.Err, job.PolicyID != [32]byte{})
 		respondData(w, http.StatusOK, data, WithQueryID(st.ID), WithTook(st.Elapsed))
 	default:
-		data["completed_at"] = st.Started.Add(st.Elapsed).UTC()
+		data["completed_at"] = completedAt.UTC()
 		meta := []MetaOpt{WithTook(st.Elapsed), WithQueryID(st.ID), WithRowCount(st.Rows, st.RowsPartial)}
 		if res != nil {
 			data["results"] = json.RawMessage(appendResultData(nil, res, DetectResultType(job.Plan), s.jobResultLimit(), 0))
@@ -127,8 +134,12 @@ func (s *Server) handleCancelJob(w http.ResponseWriter, r *http.Request) {
 		"status":   string(st.State),
 		"canceled": st.State == database.JobCanceled,
 	}
-	if st.State != database.JobCanceling {
-		data["completed_at"] = st.Started.Add(st.Elapsed).UTC()
+	if st.State != database.JobCanceling && st.State != database.JobQueued {
+		completedAt := st.Finished
+		if completedAt.IsZero() {
+			completedAt = st.Started.Add(st.Elapsed)
+		}
+		data["completed_at"] = completedAt.UTC()
 	}
 	respondData(w, http.StatusOK, data)
 }
@@ -157,6 +168,7 @@ func (s *Server) handleListJobs(w http.ResponseWriter, r *http.Request) {
 		entries = append(entries, map[string]interface{}{
 			"job_id": st.ID, "query": st.Query,
 			"status": string(st.State), "created_at": st.Started.UTC(),
+			"queue_wait_ms": st.QueueWait.Milliseconds(),
 		})
 	}
 	respondData(w, http.StatusOK, map[string]interface{}{"jobs": entries})

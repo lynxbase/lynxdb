@@ -248,8 +248,9 @@ func writeJobHandle(w http.ResponseWriter, job *database.Job) {
 
 func jobProgress(st database.JobStatus) map[string]interface{} {
 	return map[string]interface{}{
-		"status":     string(st.State),
-		"elapsed_ms": st.Elapsed.Milliseconds(),
+		"status":        string(st.State),
+		"elapsed_ms":    st.Elapsed.Milliseconds(),
+		"queue_wait_ms": st.QueueWait.Milliseconds(),
 	}
 }
 
