@@ -1426,8 +1426,9 @@ func (w *worker) matchSelected(p *pred, s *selection, share int) (bool, error) {
 			}
 		}
 	}
-	// The lists narrow the rows, and the pages that hold the rest are
-	// all the text the rows need.
+	// The lists (or sampled word rows when the column has no word index)
+	// narrow the rows, and the pages that hold the rest are all the text
+	// the rows need.
 	if x, ref, err := w.columnWords(p); err != nil {
 		return false, err
 	} else if x != nil && !x.Entries() {
@@ -1442,8 +1443,12 @@ func (w *worker) matchSelected(p *pred, s *selection, share int) (bool, error) {
 			}
 			if valid != nil {
 				s.list = vec.IndexesAndBitmap(s.list, valid)
+				if len(s.list) == 0 {
+					return true, nil
+				}
 			}
 			w.cands = append(w.cands[:0], s.list...)
+			w.decoded = true
 			w.wordsByText++
 			if err := w.testCandidates(p, ref, false); err != nil {
 				return false, err
@@ -1451,6 +1456,38 @@ func (w *worker) matchSelected(p *pred, s *selection, share int) (bool, error) {
 			s.list = append(s.list[:0], w.cands...)
 
 			return true, nil
+		}
+	} else if x == nil && ref != nil && !w.x.scanText && w.shared == nil {
+		if len(p.tokens) > 0 && ref.HasWordRows() {
+			rows, err := w.b.FilterTokenRows(ref, p.tokens, s.list)
+			if s.list = rows; err != nil || len(rows) == 0 {
+				return true, err
+			}
+		}
+		if ref.Paged() && !ref.Dict() {
+			if slot := p.path*kindSlots + int(vec.KindString) - 1; w.state[slot] != slotDecoded {
+				if ref.Count < w.rows {
+					valid, err := w.presence(p.path, vec.KindString)
+					if err != nil {
+						return false, err
+					}
+					if valid != nil {
+						s.list = vec.IndexesAndBitmap(s.list, valid)
+						if len(s.list) == 0 {
+							return true, nil
+						}
+					}
+				}
+				w.cands = append(w.cands[:0], s.list...)
+				w.decoded = true
+				w.wordsByText++
+				if err := w.testCandidates(p, ref, false); err != nil {
+					return false, err
+				}
+				s.list = append(s.list[:0], w.cands...)
+
+				return true, nil
+			}
 		}
 	}
 	c, err := w.column(p.path, vec.KindString)

@@ -60,14 +60,16 @@ type Part struct {
 	sound, soundHead     []atomic.Uint64
 	advised, advisedHead []atomic.Uint64
 	// advisedIndex, advisedIndexDir, advisedCodes, advisedFront and
-	// advisedPresence mark the columns whose full index, whose index
-	// directory alone, whose codes of a dictionary, whose front and whose
-	// presence were asked for apart from their text.
+	// advisedPresence mark the columns whose full index (or sampled word-rows
+	// suffix on an unindexed flagWordRows column), whose index directory
+	// alone, whose codes of a dictionary, whose front and whose presence were
+	// asked for apart from their text.
 	advisedIndex, advisedIndexDir, advisedCodes, advisedFront, advisedPresence []atomic.Uint64
 	// soundFront, soundCodes and soundPresence mark the fronts of paged
 	// chunks, the codes of dictionaries and the presence sections of sparse
 	// columns checked on their own, and soundIndex and soundLists the
-	// directories and lists of the indexes of words.
+	// directories (or sampled word-rows suffix) and lists of the indexes of
+	// words.
 	soundFront, soundCodes, soundPresence []atomic.Uint64
 	soundIndex, soundLists                []atomic.Uint64
 	// soundPages holds, per column, the pages of its text that TextOf
@@ -1566,8 +1568,11 @@ type ColumnRef struct {
 	// presence, or ahead of the block's chunks when flagSharedPresence is
 	// set. Zero in versions 30 and 31.
 	presenceOff, presence, presenceCRC uint32
-	slot                               uint32
-	constVal                           []byte
+	// wordRows is the byte length of the trailing sampled word-rows suffix
+	// when extFlags&flagWordRows is set (0 otherwise).
+	wordRows uint32
+	slot     uint32
+	constVal []byte
 }
 
 // hasInlinePresence reports whether the column's chunk starts with an inline
@@ -2382,6 +2387,15 @@ func readStats(stats []byte, at uint32, c *ColumnRef, hasIndexDirLen, groupWordI
 	} else if c.extFlags&flagSingleTokenLower != 0 {
 		r.bad = true
 	}
+	if c.extFlags&flagWordRows != 0 {
+		if c.Kind != vec.KindString || c.enc != encFlat || c.flags&flagIndexed != 0 {
+			r.bad = true
+		} else if wr := r.uvarint(); wr < wordRowsFooterSize || wr > uint64(c.length) {
+			r.bad = true
+		} else {
+			c.wordRows = uint32(wr)
+		}
+	}
 	if r.bad {
 		c.bad = true
 
@@ -2433,7 +2447,9 @@ func (b *Block) col(i int) *ColumnRef {
 		(c.flags&flagPageFilter != 0 && c.flags&flagPaged == 0) ||
 		(c.flags&flagSharedPresence != 0 && uint64(c.presenceOff)+uint64(c.presence) > uint64(b.length)) ||
 		(c.hasInlinePresence() &&
-			(c.enc == encDict && c.presence > c.head || c.flags&flagPaged != 0 && c.presence > c.front)) ||
+			(c.enc == encDict && c.presence > c.head || c.flags&flagPaged != 0 && c.presence > c.front ||
+				c.extFlags&flagWordRows != 0 && uint64(c.presence)+uint64(c.wordRows) > uint64(c.length))) ||
+		(c.extFlags&flagWordRows != 0 && c.flags&flagPaged != 0 && uint64(c.front)+uint64(c.wordRows) > uint64(c.length)) ||
 		!indexOK {
 		*c = ColumnRef{PathID: c.PathID, Kind: c.Kind, bad: true}
 	}
@@ -2951,6 +2967,10 @@ const (
 	// without reading its paged text, falling back to full values for other
 	// kinds or encodings.
 	UseLengths
+	// UseWordRows reads the lists of the words of an indexed string column
+	// (like UseLists), or only the sampled word-rows suffix of an unindexed
+	// flat string column that carries one, and full values otherwise.
+	UseWordRows
 )
 
 // Want names the columns at a path id and what a query reads of them.
@@ -2972,7 +2992,7 @@ func (b *Block) Ahead(wants []Want) {
 	for _, want := range wants {
 		for i := b.seek(uint64(want.ID) << 8); i < len(b.cols) && b.dirKey(i)>>8 == uint64(want.ID); i++ {
 			ref := b.col(i)
-			if ref.bad || ((want.Use == UseLists || want.Use == UseCounts) && ref.Kind != vec.KindString) {
+			if ref.bad || ((want.Use == UseLists || want.Use == UseCounts || want.Use == UseWordRows) && ref.Kind != vec.KindString) {
 				continue
 			}
 			if want.Use == UsePresence {
@@ -3036,12 +3056,17 @@ func (b *Block) Ahead(wants []Want) {
 				} else {
 					b.spans = b.indexReadSpans(b.spans, ref)
 				}
-				if want.Use == UseLists {
+				if want.Use == UseLists || want.Use == UseWordRows {
 					b.spans = b.codesSpans(b.spans, ref)
 				}
 				if want.Use != UseBoth {
 					continue
 				}
+			}
+			if ref.index == 0 && want.Use == UseWordRows && ref.extFlags&flagWordRows != 0 {
+				b.spans = b.wordRowsSpans(b.spans, ref)
+
+				continue
 			}
 			if ref.index == 0 && want.Use == UseCounts && ref.Counted() {
 				b.spans = b.headSpans(b.spans, ref)

@@ -311,6 +311,7 @@ func TestFiltersAgreeAcrossStoreStates(t *testing.T) {
 		{name: "large blocks merged and copied", steps: "asascasc", blockRows: 4096},
 		{name: "large blocks merged without lists", steps: "asasasc", blockRows: 4096, noLists: true},
 		{name: "large blocks merged and copied without lists", steps: "asascasc", blockRows: 4096, noLists: true},
+		{name: "large blocks keyed without lists", steps: "asasasc", sortKey: []string{"kind"}, blockRows: 4096, noLists: true},
 	}
 	filters := make([]*exec.Expr, 300)
 	for i := range filters {
@@ -377,10 +378,11 @@ func TestFiltersAgreeAcrossStoreStates(t *testing.T) {
 			if parts := len(snap.Parts()); (filtered == 0) != !strings.Contains(st.steps, "s") || (filtered == parts) == memory {
 				t.Errorf("%d of %d parts have token filters", filtered, parts)
 			}
-			// Flushed runs answer from their text until a merge lists their
+			// Flushed runs and stores without word lists answer from their text
+			// (using paged reads for sparse selections) until a merge lists their
 			// words.
 			if listed := strings.Contains(st.steps, "c") && !st.noLists; (used.WordsByList > 0) != listed ||
-				(used.CountedByDirectory > 0) != listed || (used.TextPagesRead > 0) != listed {
+				(used.CountedByDirectory > 0) != listed || (listed && used.TextPagesRead == 0) {
 				t.Errorf("%d words settled by lists, %d blocks counted by directory, %d pages read for some values",
 					used.WordsByList, used.CountedByDirectory, used.TextPagesRead)
 			}
