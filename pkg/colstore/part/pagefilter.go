@@ -223,27 +223,81 @@ func (w *Writer) buildPageFilter(c *indexColumn, listed vec.Bitmap, dst []byte) 
 		return nil
 	}
 
-	// Pass 1: count distinct (unlisted token, page) pairs in O(pairs).
-	// ids is non-decreasing, so p advances monotonically.
-	lastPage := grow(ix.lastPage, nKeys)
-	clear(lastPage)
-	ix.lastPage = lastPage
+	// Pass 1: accumulate per-token page bitmasks and count distinct (unlisted
+	// token, page) pairs in O(pairs). Pre-marking listed tokens with all bits
+	// set turns the per-pair listed check into the same bit test as same-page
+	// deduplication; Pass 2 then walks only the nKeys distinct tokens.
+	// Columns with <= 32 pages reuse ix.last (dead after buildIndexes search)
+	// to avoid allocating a separate 64-bit mask buffer.
 	unlistedPairs := 0
-	p := 0
-	for k, t := range toks {
-		id := ids[k]
-		for p+1 < pages && id >= pageEnd[p] {
-			p++
+	var pageMasks32 []uint32
+	var pageMasks64 []uint64
+	if pages <= 32 {
+		const listedMask32 = ^uint32(0)
+		pageMasks32 = grow(ix.last, nKeys)
+		clear(pageMasks32)
+		ix.last = pageMasks32
+		for wi, word := range listed {
+			base := wi << 6
+			for word != 0 {
+				t := base + bits.TrailingZeros64(word)
+				if t < nKeys {
+					pageMasks32[t] = listedMask32
+				}
+				word &= word - 1
+			}
 		}
-		if listed != nil && listed.Get(int(t)) {
-			continue
+		p := 0
+		curEnd := pageEnd[0]
+		bit := uint32(1)
+		_ = ids[len(toks)-1]
+		for k, t := range toks {
+			id := ids[k]
+			if id >= curEnd {
+				for p+1 < pages && id >= pageEnd[p] {
+					p++
+				}
+				curEnd = pageEnd[p]
+				bit = uint32(1) << uint(p)
+			}
+			if pm := pageMasks32[t]; pm&bit == 0 {
+				pageMasks32[t] = pm | bit
+				unlistedPairs++
+			}
 		}
-		tag := uint8(p + 1)
-		if lastPage[t] == tag {
-			continue
+	} else {
+		const listedMask64 = ^uint64(0)
+		pageMasks64 = grow(ix.pageMasks, nKeys)
+		clear(pageMasks64)
+		ix.pageMasks = pageMasks64
+		for wi, word := range listed {
+			base := wi << 6
+			for word != 0 {
+				t := base + bits.TrailingZeros64(word)
+				if t < nKeys {
+					pageMasks64[t] = listedMask64
+				}
+				word &= word - 1
+			}
 		}
-		lastPage[t] = tag
-		unlistedPairs++
+		p := 0
+		curEnd := pageEnd[0]
+		bit := uint64(1)
+		_ = ids[len(toks)-1]
+		for k, t := range toks {
+			id := ids[k]
+			if id >= curEnd {
+				for p+1 < pages && id >= pageEnd[p] {
+					p++
+				}
+				curEnd = pageEnd[p]
+				bit = uint64(1) << uint(p)
+			}
+			if pm := pageMasks64[t]; pm&bit == 0 {
+				pageMasks64[t] = pm | bit
+				unlistedPairs++
+			}
+		}
 	}
 	if unlistedPairs == 0 {
 		return nil
@@ -290,47 +344,60 @@ func (w *Writer) buildPageFilter(c *indexColumn, listed vec.Bitmap, dst []byte) 
 	uBuckets := uint32(buckets)
 	hashes := ix.keyHashes[c.keysFrom:c.keysTo]
 
-	// Pass 2: populate page-mask buckets.
-	clear(lastPage)
-	p = 0
-	for k, t := range toks {
-		id := ids[k]
-		for p+1 < pages && id >= pageEnd[p] {
-			p++
-		}
-		if listed != nil && listed.Get(int(t)) {
-			continue
-		}
-		tag := uint8(p + 1)
-		if lastPage[t] == tag {
-			continue
-		}
-		lastPage[t] = tag
-		h1, h2 := pageFilterBuckets(hashes[t], uBuckets)
-		bit := uint64(1) << uint(p)
-		switch maskBytes {
-		case 1:
-			b := uint8(bit)
+	// Pass 2: OR each distinct unlisted token's page mask into its bucket(s).
+	switch maskBytes {
+	case 1:
+		const listedMask32 = ^uint32(0)
+		for t := range nKeys {
+			pm := pageMasks32[t]
+			if pm == 0 || pm == listedMask32 {
+				continue
+			}
+			h1, h2 := pageFilterBuckets(hashes[t], uBuckets)
+			b := uint8(pm)
 			payload[h1] |= b
 			if !oneHash {
 				payload[h2] |= b
 			}
-		case 2:
-			b := uint16(bit)
+		}
+	case 2:
+		const listedMask32 = ^uint32(0)
+		for t := range nKeys {
+			pm := pageMasks32[t]
+			if pm == 0 || pm == listedMask32 {
+				continue
+			}
+			h1, h2 := pageFilterBuckets(hashes[t], uBuckets)
+			b := uint16(pm)
 			binary.LittleEndian.PutUint16(payload[h1*2:], binary.LittleEndian.Uint16(payload[h1*2:])|b)
 			if !oneHash {
 				binary.LittleEndian.PutUint16(payload[h2*2:], binary.LittleEndian.Uint16(payload[h2*2:])|b)
 			}
-		case 4:
-			b := uint32(bit)
-			binary.LittleEndian.PutUint32(payload[h1*4:], binary.LittleEndian.Uint32(payload[h1*4:])|b)
-			if !oneHash {
-				binary.LittleEndian.PutUint32(payload[h2*4:], binary.LittleEndian.Uint32(payload[h2*4:])|b)
+		}
+	case 4:
+		const listedMask32 = ^uint32(0)
+		for t := range nKeys {
+			pm := pageMasks32[t]
+			if pm == 0 || (pm == listedMask32 && listed != nil && listed.Get(t)) {
+				continue
 			}
-		default:
-			binary.LittleEndian.PutUint64(payload[h1*8:], binary.LittleEndian.Uint64(payload[h1*8:])|bit)
+			h1, h2 := pageFilterBuckets(hashes[t], uBuckets)
+			binary.LittleEndian.PutUint32(payload[h1*4:], binary.LittleEndian.Uint32(payload[h1*4:])|pm)
 			if !oneHash {
-				binary.LittleEndian.PutUint64(payload[h2*8:], binary.LittleEndian.Uint64(payload[h2*8:])|bit)
+				binary.LittleEndian.PutUint32(payload[h2*4:], binary.LittleEndian.Uint32(payload[h2*4:])|pm)
+			}
+		}
+	default:
+		const listedMask64 = ^uint64(0)
+		for t := range nKeys {
+			pm := pageMasks64[t]
+			if pm == 0 || (pm == listedMask64 && listed != nil && listed.Get(t)) {
+				continue
+			}
+			h1, h2 := pageFilterBuckets(hashes[t], uBuckets)
+			binary.LittleEndian.PutUint64(payload[h1*8:], binary.LittleEndian.Uint64(payload[h1*8:])|pm)
+			if !oneHash {
+				binary.LittleEndian.PutUint64(payload[h2*8:], binary.LittleEndian.Uint64(payload[h2*8:])|pm)
 			}
 		}
 	}

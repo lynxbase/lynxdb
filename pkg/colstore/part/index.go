@@ -102,8 +102,10 @@ const (
 	// AND searches, which decompress a block's lists whole.
 	indexShare = 16
 	// indexTries bounds the encodings of the lists of a column that the
-	// search for the most words within its budget makes.
-	indexTries = 6
+	// search for the most words within its budget makes. fastIndexTries caps
+	// tries for intermediate interleaved blocks that a later merge will re-encode.
+	indexTries     = 6
+	fastIndexTries = 3
 	// maxListBytes bounds the bytes of one list, which the directory holds
 	// in 14 bits: a bitmap of 65,536 values takes 8,192.
 	maxListBytes = 1<<14 - 1
@@ -125,27 +127,30 @@ type UnlistedSummary struct {
 
 // Add records a folded word in the summary.
 func (s *UnlistedSummary) Add(word []byte) {
-	if len(word) == 0 {
+	n := len(word)
+	if n == 0 {
 		return
 	}
-	s.lenMask |= 1 << uint(min(len(word)-1, 63))
-	s.pos0 |= summaryCharBit(word[0])
-	if len(word) >= 2 {
-		s.pos1 |= summaryCharBit(word[1])
+	s.lenMask |= 1 << uint(min(n-1, 63))
+	s.pos0 |= summaryCharMask[word[0]]
+	if n >= 2 {
+		s.pos1 |= summaryCharMask[word[1]]
 		s.prefix2 |= 1 << summaryPrefix2Bit(word)
 	}
-	if len(word) >= 3 {
-		s.pos2 |= summaryCharBit(word[2])
+	if n >= 3 {
+		s.pos2 |= summaryCharMask[word[2]]
 		b := summaryPrefix3Bit(word)
 		s.prefix3[b>>6] |= 1 << (b & 63)
 	}
-	if len(word) >= 4 {
+	if n >= 4 {
 		b := summaryPrefix4Bit(word)
 		s.prefix4[b>>6] |= 1 << (b & 63)
 	}
+	anyChar := s.anyChar
 	for _, c := range word {
-		s.anyChar |= summaryCharBit(c)
+		anyChar |= summaryCharMask[c]
 	}
+	s.anyChar = anyChar
 }
 
 // AddAll saturates the summary so MayMatchPrefix returns true for every prefix.
@@ -170,12 +175,12 @@ func (s *UnlistedSummary) MayMatchPrefix(prefix []byte) bool {
 		return false
 	}
 	if len(prefix) >= 2 {
-		if s.pos1&summaryCharBit(prefix[1]) == 0 || s.prefix2&(1<<summaryPrefix2Bit(prefix)) == 0 {
+		if s.pos1&summaryCharMask[prefix[1]] == 0 || s.prefix2&(1<<summaryPrefix2Bit(prefix)) == 0 {
 			return false
 		}
 	}
 	if len(prefix) >= 3 {
-		if s.pos2&summaryCharBit(prefix[2]) == 0 {
+		if s.pos2&summaryCharMask[prefix[2]] == 0 {
 			return false
 		}
 		b := summaryPrefix3Bit(prefix)
@@ -189,8 +194,9 @@ func (s *UnlistedSummary) MayMatchPrefix(prefix []byte) bool {
 			return false
 		}
 	}
+	anyChar := s.anyChar
 	for _, c := range prefix {
-		if s.anyChar&summaryCharBit(c) == 0 {
+		if anyChar&summaryCharMask[c] == 0 {
 			return false
 		}
 	}
@@ -234,6 +240,15 @@ func summaryCharBit(c byte) uint64 {
 		return 1 << uint(36+int(c)%28)
 	}
 }
+
+var summaryCharMask = func() [256]uint64 {
+	var table [256]uint64
+	for c := range 256 {
+		table[c] = summaryCharBit(byte(c))
+	}
+
+	return table
+}()
 
 func summaryPrefix2Bit(w []byte) uint {
 	v := uint64(w[0]) | uint64(w[1])<<8
@@ -321,7 +336,9 @@ type indexBuffers struct {
 	reps      []wordRep
 	keyHashes []uint64
 	pageCuts  []int
-	lastPage  []uint8
+	// pageMasks is only grown for columns with > 32 pages; <= 32 pages reuse
+	// ix.last in buildPageFilter.
+	pageMasks []uint64
 	words     []byte
 	wordsFrom int
 	spans     []uint32
@@ -330,11 +347,17 @@ type indexBuffers struct {
 	tokens    []indexToken
 	order     []int32
 	byWord    []int32
-	rankKeys  []rankKey
-	buckets   []uint32
-	postings  []uint32
-	rowIDs    []uint32
-	lists     []byte
+	// rankKeys caches the lexicographically sorted prefix ix.order[:sortedKeep]
+	// across budget-search tries and encodeGroups within one column; deltaKeys
+	// holds only newly added entries when a later try grows past sortedKeep.
+	rankKeys    []rankKey
+	deltaKeys   []rankKey
+	sortedKeep  int
+	sortedReady bool
+	buckets     []uint32
+	postings    []uint32
+	rowIDs      []uint32
+	lists       []byte
 	// scales holds, by path, the ratio of the stored bytes of the lists over
 	// rows of its last block to their prices, where a budget search of the
 	// next block starts.
@@ -377,10 +400,10 @@ func (ix *indexBuffers) held() int {
 		cap(ix.spans)) +
 		4*cap(ix.scales) + int(unsafe.Sizeof(indexToken{}))*cap(ix.tokens) +
 		int(unsafe.Sizeof(wordRep{}))*cap(ix.reps) + int(unsafe.Sizeof(wordSlot{}))*(cap(ix.wordSet.slots)+cap(ix.wordSet.extra)) +
-		8*cap(ix.keyHashes) + 8*cap(ix.pageCuts) + cap(ix.lastPage) +
+		8*cap(ix.keyHashes) + 8*cap(ix.pageCuts) + 8*cap(ix.pageMasks) +
 		cap(ix.pageFilter) + cap(ix.pageFilterBuf) + int(unsafe.Sizeof(stagedPageFilter{}))*cap(ix.pageFilterRefs) +
 		8*cap(ix.wordSet.keys) + 8*cap(ix.wordSet.overflowPrefixes) + 4*cap(ix.wordSet.dirty) + cap(ix.words) +
-		int(unsafe.Sizeof(rankKey{}))*cap(ix.rankKeys) +
+		int(unsafe.Sizeof(rankKey{}))*(cap(ix.rankKeys)+cap(ix.deltaKeys)) +
 		cap(ix.lists) + cap(ix.encoded) + cap(ix.section) + cap(ix.index) + cap(ix.tail) + cap(ix.foldBuf) +
 		cap(ix.secOf) + cap(ix.wordSec) +
 		8*cap(ix.listed) + int(unsafe.Sizeof(indexColumn{}))*cap(ix.cols)
@@ -1340,7 +1363,7 @@ func (w *Writer) resetIndexes() {
 	ix.reps, ix.keyHashes, ix.pageCuts, ix.words = ix.reps[:0], ix.keyHashes[:0], ix.pageCuts[:0], ix.words[:0]
 	ix.cols, ix.entryRows = ix.cols[:0], ix.entryRows[:0]
 	ix.pageFilterBuf, ix.pageFilterRefs = ix.pageFilterBuf[:0], ix.pageFilterRefs[:0]
-	ix.collecting, ix.idKind = false, 0
+	ix.collecting, ix.idKind, ix.sortedKeep, ix.sortedReady = false, 0, 0, false
 	w.small.reset()
 }
 
@@ -1381,6 +1404,8 @@ func (w *Writer) columnIndex(c *indexColumn, budget int) (out, pf []byte) {
 			r.next = headOf(ix.words[r.at+8 : r.at+uint32(r.n)])
 		}
 	}
+	w.initOrderSort()
+	defer func() { w.ix.sortedReady = false }()
 	// The lists compress together, which the prices do not know. The words
 	// that fit at their own size are encoded first, then those that fit at
 	// the ratio the last encoding measured; between the most words that
@@ -1406,7 +1431,7 @@ func (w *Writer) columnIndex(c *indexColumn, budget int) (out, pf []byte) {
 	// Lists over groups of rows take the place of lists over rows where
 	// they list more words in the budget, or as many in fewer bytes; with
 	// more groups than a quarter of the values they never measured to.
-	if !c.dict && kept > 0 {
+	if !c.dict && kept > 0 && !w.fastWordIndex {
 		most := c.values/4 + 1
 		if index, lists, ok := w.encodeGroups(c, ix.order[:kept], most); ok && len(index) <= len(out) {
 			g := &ix.groups
@@ -1478,8 +1503,12 @@ func (w *Writer) fillUnlistedSummary(c *indexColumn, out []byte, keptOrder []int
 // for an index that cannot fit. It returns too the ratio that the index it
 // kept measured.
 func (w *Writer) searchLists(budget, lo int, scale float64, out *[]byte, encode func(keep int) ([]byte, int, bool)) (int, float64) {
+	maxTries := indexTries
+	if w.fastWordIndex {
+		maxTries = fastIndexTries
+	}
 	hi, kept, keptScale := len(w.ix.order)+1, 0, scale
-	for range indexTries {
+	for range maxTries {
 		keep := w.fitting(budget, scale)
 		if keep <= lo || keep >= hi {
 			keep = w.between(lo, hi)
@@ -1497,8 +1526,9 @@ func (w *Writer) searchLists(budget, lo int, scale float64, out *[]byte, encode 
 			continue
 		}
 		lo, kept, keptScale, *out = keep, keep, scale, append((*out)[:0], index...)
-		// A try within a thirty-second of the budget is as good as any.
-		if budget-len(index) < budget/32 {
+		// An intermediate interleaved block accepts the first fit; final blocks
+		// stop once within a thirty-second of the budget.
+		if w.fastWordIndex || budget-len(index) < budget/32 {
 			break
 		}
 	}
@@ -1530,38 +1560,155 @@ func (w *Writer) leastRows(most int) uint32 {
 	return 1
 }
 
+// initOrderSort primes incremental prefix sorting for the current column's
+// ix.order slice, reusing ix.values (dead after gatherPostings) for token
+// order positions.
+func (w *Writer) initOrderSort() {
+	ix := &w.ix
+	pos := grow(ix.values, len(ix.tokens))
+	for i, tok := range ix.order {
+		pos[tok] = uint32(i)
+	}
+	ix.values = pos
+	ix.sortedKeep = 0
+	ix.sortedReady = true
+}
+
+//go:noinline
+func cmpRankKeysTail(a, b int32, reps []wordRep, words []byte) int {
+	ra, rb := &reps[a], &reps[b]
+	if ra.n <= 16 || rb.n <= 16 {
+		return cmp.Compare(ra.n, rb.n)
+	}
+
+	return bytes.Compare(words[ra.at+16:ra.at+uint32(ra.n)], words[rb.at+16:rb.at+uint32(rb.n)])
+}
+
+func sortRankKeys(keys []rankKey, reps []wordRep, words []byte) {
+	slices.SortFunc(keys, func(a, b rankKey) int {
+		if a.key != b.key {
+			if a.key < b.key {
+				return -1
+			}
+
+			return 1
+		}
+		if a.next != b.next {
+			if a.next < b.next {
+				return -1
+			}
+
+			return 1
+		}
+
+		return cmpRankKeysTail(a.i, b.i, reps, words)
+	})
+}
+
 // sortWords returns the words of order, of column c, by their bytes: by
 // their first sixteen, as two big-endian words, and the rest where those
 // are alike, as in numbers and identifiers of a long common prefix. Only
-// the words of a try of the budget are sorted, not all that are priced.
+// the words of a try of the budget are sorted, not all that are priced;
+// across tries of one column, already-sorted prefixes are merged or filtered
+// instead of re-sorted from scratch.
 func (w *Writer) sortWords(c *indexColumn, order []int32) []int32 {
 	ix := &w.ix
-	keys := ix.rankKeys[:0]
-	for _, i := range order {
-		r := &ix.reps[c.keysFrom+int(i)]
-		keys = append(keys, rankKey{bits.ReverseBytes64(r.head), bits.ReverseBytes64(r.next), i})
-	}
-	slices.SortFunc(keys, func(a, b rankKey) int {
-		if a.key != b.key {
-			return cmp.Compare(a.key, b.key)
+	reps := ix.reps[c.keysFrom:]
+	words := ix.words
+	if !ix.sortedReady {
+		keys := grow(ix.rankKeys, len(order))
+		for j, i := range order {
+			r := &reps[i]
+			keys[j] = rankKey{bits.ReverseBytes64(r.head), bits.ReverseBytes64(r.next), i}
 		}
-		if a.next != b.next {
-			return cmp.Compare(a.next, b.next)
+		sortRankKeys(keys, reps, words)
+		byWord := grow(ix.byWord, len(keys))
+		for j, k := range keys {
+			byWord[j] = k.i
 		}
-		// No word holds a zero byte: alike in sixteen bytes, one of sixteen
-		// is a prefix of the other.
-		ra, rb := &ix.reps[c.keysFrom+int(a.i)], &ix.reps[c.keysFrom+int(b.i)]
-		if ra.n <= 16 || rb.n <= 16 {
-			return cmp.Compare(ra.n, rb.n)
-		}
+		ix.rankKeys, ix.byWord = keys, byWord
 
-		return bytes.Compare(ix.words[ra.at+16:ra.at+uint32(ra.n)], ix.words[rb.at+16:rb.at+uint32(rb.n)])
-	})
-	byWord := ix.byWord[:0]
-	for _, k := range keys {
-		byWord = append(byWord, k.i)
+		return byWord
 	}
-	ix.rankKeys, ix.byWord = keys, byWord
+
+	keep := len(order)
+	if keep > ix.sortedKeep {
+		if ix.sortedKeep == 0 {
+			keys := grow(ix.rankKeys, keep)
+			for j, i := range order {
+				r := &reps[i]
+				keys[j] = rankKey{bits.ReverseBytes64(r.head), bits.ReverseBytes64(r.next), i}
+			}
+			sortRankKeys(keys, reps, words)
+			ix.rankKeys = keys
+		} else {
+			delta := order[ix.sortedKeep:keep]
+			dkeys := grow(ix.deltaKeys, len(delta))
+			for j, i := range delta {
+				r := &reps[i]
+				dkeys[j] = rankKey{bits.ReverseBytes64(r.head), bits.ReverseBytes64(r.next), i}
+			}
+			sortRankKeys(dkeys, reps, words)
+			ix.deltaKeys = dkeys
+			if cap(ix.rankKeys) < keep {
+				grown := make([]rankKey, keep, max(2*cap(ix.rankKeys), keep))
+				copy(grown, ix.rankKeys[:ix.sortedKeep])
+				ix.rankKeys = grown
+			} else {
+				ix.rankKeys = ix.rankKeys[:keep]
+			}
+			// Merge backward in place using only the O(delta) dkeys scratch:
+			// once dkeys is drained, the remaining prefix of rankKeys is in place.
+			rk := ix.rankKeys
+			p, q, out := ix.sortedKeep-1, len(dkeys)-1, keep-1
+			for p >= 0 && q >= 0 {
+				pa, qb := rk[p], dkeys[q]
+				greater := false
+				if pa.key != qb.key {
+					greater = pa.key > qb.key
+				} else if pa.next != qb.next {
+					greater = pa.next > qb.next
+				} else {
+					greater = cmpRankKeysTail(pa.i, qb.i, reps, words) > 0
+				}
+				if greater {
+					rk[out] = pa
+					p--
+				} else {
+					rk[out] = qb
+					q--
+				}
+				out--
+			}
+			if q >= 0 {
+				copy(rk[:q+1], dkeys[:q+1])
+			}
+		}
+		ix.sortedKeep = keep
+	}
+
+	if keep == ix.sortedKeep {
+		byWord := grow(ix.byWord, keep)
+		for j, k := range ix.rankKeys[:keep] {
+			byWord[j] = k.i
+		}
+		ix.byWord = byWord
+
+		return byWord
+	}
+
+	byWord := ix.byWord[:0]
+	if cap(byWord) < keep {
+		byWord = make([]int32, 0, keep)
+	}
+	pos := ix.values
+	uKeep := uint32(keep)
+	for _, k := range ix.rankKeys[:ix.sortedKeep] {
+		if pos[k.i] < uKeep {
+			byWord = append(byWord, k.i)
+		}
+	}
+	ix.byWord = byWord
 
 	return byWord
 }

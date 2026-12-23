@@ -287,3 +287,81 @@ func TestAStoreWithoutWordIndexListsNoWordsAtAnyTier(t *testing.T) {
 		}
 	}
 }
+
+// TestDefaultFanInCutsRedundantTierLists verifies that default store merges
+// (MergeFanIn == 0, default 16) build fewer intermediate word lists and write
+// fewer merge bytes than MergeFanIn == 8 while keeping word lists on
+// intermediate Tier-1 runs.
+func TestDefaultFanInCutsRedundantTierLists(t *testing.T) {
+	skipSyncs(t)
+	words := strings.Fields("error failed timeout payment order cache user retry connection refused upstream")
+	chunks := make([][]byte, 80)
+	for run := range chunks {
+		var b strings.Builder
+		for i := range 256 {
+			fmt.Fprintf(&b, `{"ts":%d,"k":"k%03d","msg":"%s %s %s req %x"}`+"\n",
+				1_700_000_000_000+run*1000+i, (i*13+run)%97,
+				words[i%len(words)], words[(i*3+run)%len(words)], words[(i*7)%len(words)], uint64(run*256+i)*0x9e3779b97f4a7c15)
+		}
+		chunks[run] = []byte(b.String())
+	}
+
+	runStore := func(fanIn int) (tiers map[int]TierWrites, totalIndexed, mergedBytes int64) {
+		s, err := OpenStore(t.TempDir(), StoreOptions{
+			SortKey:       []string{"k"},
+			TimeField:     "ts",
+			BlockRows:     512,
+			MergeFanIn:    fanIn,
+			FlushInterval: -1,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+		for _, c := range chunks {
+			if _, err := s.Append(c); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.Sync(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := s.Settle(); err != nil {
+			t.Fatal(err)
+		}
+		// Intermediate Tier-1 runs must still carry word lists before Compact.
+		var t1Indexed int64
+		for _, w := range s.Writes() {
+			if w.Tier == 1 {
+				t1Indexed += w.Indexed
+			}
+		}
+		if t1Indexed == 0 {
+			t.Fatalf("fanIn=%d: expected word lists on intermediate Tier-1 runs before Compact", fanIn)
+		}
+		if err := s.Compact(); err != nil {
+			t.Fatal(err)
+		}
+		tiers = map[int]TierWrites{}
+		for _, w := range s.Writes() {
+			tiers[w.Tier] = w
+			totalIndexed += w.Indexed
+		}
+		_, mergedBytes = s.Written()
+
+		return tiers, totalIndexed, mergedBytes
+	}
+
+	fixedTiers, fixedIndexed, fixedMerged := runStore(8)
+	defTiers, defIndexed, defMerged := runStore(0)
+	if fixedTiers[2].Rows == 0 {
+		t.Fatalf("expected fixed fanIn=8 to trigger a Tier-2 merge on 64 runs: %+v", fixedTiers)
+	}
+	if defIndexed >= fixedIndexed {
+		t.Fatalf("default flush fan-in indexed %d blocks vs %d with fixed fanIn=8 (def=%+v, fixed=%+v)",
+			defIndexed, fixedIndexed, defTiers, fixedTiers)
+	}
+	if defMerged >= fixedMerged {
+		t.Fatalf("default flush fan-in wrote %d merge bytes vs %d with fixed fanIn=8", defMerged, fixedMerged)
+	}
+}

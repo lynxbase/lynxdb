@@ -1338,6 +1338,8 @@ func (w *Writer) buildSmallIndex(budget int) []byte {
 			r.next = headOf(ix.words[r.at+8 : r.at+uint32(r.n)])
 		}
 	}
+	w.initOrderSort()
+	defer func() { w.ix.sortedReady = false }()
 
 	scol := indexColumn{
 		values:      rows,
@@ -1362,7 +1364,7 @@ func (w *Writer) buildSmallIndex(budget int) []byte {
 	if kept > 0 {
 		out, finalKeep = ix.tail, kept
 	}
-	if kept > 0 {
+	if kept > 0 && !w.fastWordIndex {
 		mostGroups := rows/4 + 1
 		if index, lists, ok := w.encodeGroups(&scol, ix.order[:kept], mostGroups); ok && len(index) <= len(out) {
 			g := &ix.groups

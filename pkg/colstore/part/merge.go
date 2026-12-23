@@ -153,6 +153,8 @@ func MergeBoundsLimit(w *Writer, srcs []*Part, blockRows int, lo, hi Bound, limi
 	m.minTail = blockRows / 4
 	m.flushAt = blockRows
 	m.outIdx = 0
+	m.lastSrc = [2]int32{-1, -1}
+	m.srcSwitches = [2]int{}
 	m.outs[0] = m.getBatch()
 	m.out = m.outs[0]
 	m.mayCopy = false
@@ -263,8 +265,12 @@ type merger struct {
 	out       *shred.Batch
 	held      *shred.Batch
 	outIdx    uint8
-	mayCopy   bool
-	cursors   []*mergeCursor
+	// lastSrc and srcSwitches track cursor transitions per output batch slot
+	// to detect interleaved multi-run blocks that a later merge will re-encode.
+	lastSrc     [2]int32
+	srcSwitches [2]int
+	mayCopy     bool
+	cursors     []*mergeCursor
 	// activePlans lists the merged sharedPlans installed on w for fast
 	// per-block hold/flush swaps without iterating w.plans.
 	activePlans []*sharedPlan
@@ -1391,6 +1397,10 @@ func (m *merger) run() error {
 			}
 		}
 		streak = wi
+		if m.lastSrc[m.outIdx] != wi {
+			m.lastSrc[m.outIdx] = wi
+			m.srcSwitches[m.outIdx]++
+		}
 		if err := c.emit(m, n); err != nil {
 			return err
 		}
@@ -1430,6 +1440,8 @@ func (m *merger) getBatch() *shred.Batch {
 }
 
 func (m *merger) resetBatch(idx uint8) {
+	m.lastSrc[idx] = -1
+	m.srcSwitches[idx] = 0
 	b := m.outs[idx]
 	hadCols := len(b.Columns())
 	b.Reset()
@@ -1446,7 +1458,21 @@ func (m *merger) resetBatch(idx uint8) {
 	}
 }
 
-func (m *merger) writeBatch(b *shred.Batch) error {
+// sameEdgeKeys reports whether the first and last row of b share the same
+// encoded sort key, using buf as scratch.
+func sameEdgeKeys(b *shred.Batch, sortKey []string, buf *[]byte) bool {
+	if b.Rows <= 1 {
+		return true
+	}
+	first := AppendRowKey((*buf)[:0], b, sortKey, 0)
+	n := len(first)
+	both := AppendRowKey(first, b, sortKey, b.Rows-1)
+	*buf = both
+
+	return bytes.Equal(both[:n], both[n:])
+}
+
+func (m *merger) writeBatch(b *shred.Batch, switches int) error {
 	if b.Rows < m.blockRows/2 {
 		m.short++
 	}
@@ -1458,7 +1484,12 @@ func (m *merger) writeBatch(b *shred.Batch) error {
 	}
 	m.copied = nil
 	m.lastTime = b.Times[b.Rows-1]
+	// A non-final merge block that interleaved rows from multiple runs across
+	// distinct sort keys will fail copyBlock's key-range check in later merges.
+	m.w.fastWordIndex = m.w.opts.Intermediate && switches > 2 && len(m.w.opts.SortKey) > 0 &&
+		!sameEdgeKeys(b, m.w.opts.SortKey, &m.keyBuf)
 	err := m.w.WriteBatch(b)
+	m.w.fastWordIndex = false
 	if m.limit != nil {
 		m.limit.rows.Add(int64(b.Rows))
 	}
@@ -1649,7 +1680,7 @@ func (m *merger) holdOut() {
 
 // flushOut writes the active output batch as one block and resets it.
 func (m *merger) flushOut() error {
-	err := m.writeBatch(m.out)
+	err := m.writeBatch(m.out, m.srcSwitches[m.outIdx])
 	m.resetBatch(m.outIdx)
 
 	return err
@@ -1661,7 +1692,7 @@ func (m *merger) flushHeld() error {
 	for _, sp := range m.activePlans {
 		sp.sharedBlock, sp.held = sp.held, sp.sharedBlock
 	}
-	err := m.writeBatch(m.held)
+	err := m.writeBatch(m.held, m.srcSwitches[m.outIdx^1])
 	for _, sp := range m.activePlans {
 		sp.sharedBlock, sp.held = sp.held, sp.sharedBlock
 	}
@@ -1745,8 +1776,10 @@ func (m *merger) flushBalanced() error {
 		}
 	}
 
+	heldSwitches := m.srcSwitches[m.outIdx^1]
+	tailSwitches := heldSwitches + m.srcSwitches[m.outIdx]
 	err := m.held.SplitHead(first, func(head *shred.Batch) error {
-		return m.writeBatch(head)
+		return m.writeBatch(head, heldSwitches)
 	})
 	if err != nil {
 		for i := range splits {
@@ -1836,7 +1869,7 @@ func (m *merger) flushBalanced() error {
 		*held = *pend
 	}
 
-	err = m.writeBatch(m.held)
+	err = m.writeBatch(m.held, tailSwitches)
 	m.resetBatch(m.outIdx ^ 1)
 	m.resetBatch(m.outIdx)
 	m.held = nil

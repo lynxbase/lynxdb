@@ -198,6 +198,7 @@ func (w *Writer) writeColumnsParallel(b *shred.Batch, cols []*shred.Column, rows
 			blobs:         blobCodec{codec: w.blobs.codec, level: w.blobs.level},
 			values:        blobCodec{codec: w.values.codec, level: w.values.level},
 			parallelCol:   true,
+			fastWordIndex: w.fastWordIndex,
 			writerBuffers: bufs,
 		}
 		wk.addStr = wk.hashTokens
