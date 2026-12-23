@@ -163,6 +163,14 @@ func (x *execution) finishAggregate(ws []*worker) ([]*sink, error) {
 			return nil, err
 		}
 	case !staged && total <= x.limits.SerialGroups:
+		if len(ws) == 1 {
+			if w := ws[0]; w.agg.groups > 0 {
+				if err := m.emit(x, w.agg.table, w.agg.words, &w.agg.heap, 0, w.agg.groups, floats, distinct); err != nil {
+					return nil, err
+				}
+			}
+			break
+		}
 		for _, w := range ws {
 			for g := 0; g < w.agg.groups; g++ {
 				if g&1023 == 0 {
