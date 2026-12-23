@@ -1,9 +1,9 @@
-//go:build !(goexperiment.simd && go1.27)
+//go:build !(goexperiment.simd && (amd64 || arm64) && go1.27)
 
 package vec
 
 // SIMD reports whether the wide kernels use hardware vectors.
-const SIMD = false
+var SIMD = false
 
 func maskEq8Wide(_, _ []uint8, _ uint8) int { return 0 }
 
