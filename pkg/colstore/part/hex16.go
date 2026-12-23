@@ -441,7 +441,13 @@ func packedHexSection(ref *ColumnRef, whole []byte) (body, lengthsSrc []byte, ra
 			return nil, nil, 0, 0, 0, false, ErrCorrupt
 		}
 		stride, used := binary.Uvarint(b)
-		if used <= 0 || stride == 0 || uint64(rl)%stride != 0 {
+		if used <= 0 || stride == 0 || len(b) <= used {
+			return nil, nil, 0, 0, 0, false, ErrCorrupt
+		}
+		if b[used]&packedExceptions != 0 {
+			return nil, nil, 0, 0, 0, false, nil
+		}
+		if uint64(rl)%stride != 0 {
 			return nil, nil, 0, 0, 0, false, ErrCorrupt
 		}
 		if stride != 32 {
@@ -475,7 +481,13 @@ func packedHexSection(ref *ColumnRef, whole []byte) (body, lengthsSrc []byte, ra
 	}
 	b := chunk[n+m : n+m+int(size)]
 	stride, used := binary.Uvarint(b)
-	if used <= 0 || stride == 0 || rl%stride != 0 {
+	if used <= 0 || stride == 0 || len(b) <= used {
+		return nil, nil, 0, 0, 0, false, ErrCorrupt
+	}
+	if b[used]&packedExceptions != 0 {
+		return nil, nil, 0, 0, 0, false, nil
+	}
+	if rl%stride != 0 {
 		return nil, nil, 0, 0, 0, false, ErrCorrupt
 	}
 	if stride != 32 {
@@ -494,7 +506,13 @@ func packedHexSection(ref *ColumnRef, whole []byte) (body, lengthsSrc []byte, ra
 // when any symbol or template byte is outside lowercase [0-9a-f].
 func decodePackedHex16Body(dst [][2]uint64, body []byte, rawLen int) ([][2]uint64, bool, error) {
 	stride64, used := binary.Uvarint(body)
-	if used <= 0 || stride64 != 32 || rawLen%32 != 0 || len(body)-used < 1 {
+	if used <= 0 || stride64 != 32 || len(body)-used < 1 {
+		return dst[:0], false, ErrCorrupt
+	}
+	if body[used]&packedExceptions != 0 {
+		return dst[:0], false, nil
+	}
+	if rawLen%32 != 0 {
 		return dst[:0], false, ErrCorrupt
 	}
 	count := rawLen / 32

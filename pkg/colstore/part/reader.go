@@ -4921,11 +4921,11 @@ func (b *Block) FindEqual(ref *ColumnRef, want []byte, dst []uint32) ([]uint32, 
 	body := chunk[n+m : n+m+int(size)]
 	// The section leaves the empty strings out: of a dictionary, whose
 	// entries are distinct and in byte order, only the first can be one.
-	stride, _ := binary.Uvarint(body)
-	if stride == 0 || rawLen%stride != 0 || rawLen/stride > uint64(texts) {
+	slotCount, _, slotOK := packedSlotCount(body, rawLen)
+	if !slotOK || slotCount > texts {
 		return dst, false, ErrCorrupt
 	}
-	empty := texts - int(rawLen/stride)
+	empty := texts - slotCount
 	from := len(dst)
 	switch {
 	case ref.enc == encDict && empty > 1:

@@ -48,8 +48,11 @@ const (
 	// with lead == dictLeadCompact store a separate rank-indexed isException
 	// bitmap and paged compressed exception payloads instead of inline lead bits.
 	IncompatCompactDictExceptions uint64 = 1 << 6
+	// IncompatPackedExceptions marks parts containing blobPacked sections with
+	// packedExceptions (0x80) outlier trailers.
+	IncompatPackedExceptions uint64 = 1 << 7
 
-	supportedIncompatFlags = IncompatPartDict | IncompatZstdFooter | IncompatGroupWordIndex | IncompatPageFilter | IncompatSharedResidual | IncompatCompactDictExceptions
+	supportedIncompatFlags = IncompatPartDict | IncompatZstdFooter | IncompatGroupWordIndex | IncompatPageFilter | IncompatSharedResidual | IncompatCompactDictExceptions | IncompatPackedExceptions
 )
 
 // Compatible feature flags stored in trailer bytes [24..32). Older v1 readers

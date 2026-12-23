@@ -30,7 +30,7 @@ func (c *mergeCursor) openLazy(j int) (bool, error) {
 	}
 	chunk := c.blk.data[ref.off : ref.off+ref.length]
 	body, _, rawLen, stride, ok := packedBody(chunk, ref.hasInlinePresence())
-	if !ok {
+	if !ok || bodyHasPackedExceptions(body) {
 		return false, nil
 	}
 	if !c.blk.checked(ref, chunk) {

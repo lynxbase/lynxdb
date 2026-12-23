@@ -132,10 +132,11 @@ type Writer struct {
 	// IncompatGroupWordIndex.
 	closedGroups      []closedGroupEntry
 	closedGroupCols   []groupWordCol
-	hasGroupWordIndex bool
-	hasPageFilter     bool
-	hasSharedResidual bool
-	hasStringBounds   bool
+	hasGroupWordIndex   bool
+	hasPageFilter       bool
+	hasSharedResidual   bool
+	hasStringBounds     bool
+	hasPackedExceptions bool
 	groupMem          mergeReservation
 	groupMemCapHit    bool
 	// filters holds an entry for every filter of the part, the last
@@ -517,6 +518,7 @@ func (w *Writer) Reset(out io.Writer, opts Options) {
 	w.hasPageFilter = false
 	w.hasSharedResidual = false
 	w.hasStringBounds = false
+	w.hasPackedExceptions = false
 	w.groupMem.release(w.groupMem.bytes)
 	w.groupMem = mergeReservation{budget: opts.DictionaryBudget}
 	w.groupMemCapHit = false
@@ -1128,6 +1130,9 @@ func (w *Writer) copyBlock(src *Part, i int, pathMap []uint32, raw int, follows 
 		if ents[at+6]&flagStringBounds != 0 {
 			w.hasStringBounds = true
 		}
+		if src.incompatFlags&IncompatPackedExceptions != 0 {
+			w.hasPackedExceptions = true
+		}
 		binary.LittleEndian.PutUint32(ents[at:], pathMap[id])
 		key := uint64(pathMap[id])<<8 | uint64(ents[at+4])
 		sorted = sorted && key >= prev
@@ -1611,12 +1616,13 @@ func (w *Writer) encodeBytes(ent *dirEntry, c *shred.Column) {
 
 		return
 	}
-	// Identifiers, strings of one length or empty, pack: as they are when
-	// few of them repeat, and as a dictionary when more do and that costs
-	// little more than the general codec, which reads several times slower.
-	stride := 0
+	// Identifiers, strings of one length (or modal length with few outliers) or
+	// empty, pack: as they are when few of them repeat, and as a dictionary when
+	// more do and that costs little more than the general codec, which reads
+	// several times slower.
+	stride, lenOutliers := 0, 0
 	if w.packs(c.Kind) && c.Count >= minPackedStrings {
-		stride = packStride(c)
+		stride, lenOutliers = packStrideInfo(c)
 	}
 	slot := int(ent.pathID)*kindSlots + int(c.Kind)
 	lone := stride > 0 && w.dict.fewRepeats(c)
@@ -1628,13 +1634,15 @@ func (w *Writer) encodeBytes(ent *dirEntry, c *shred.Column) {
 		if tr.wideLeft == 0 {
 			tr.wideLeft, tr.wide = trialEvery, false
 			start := len(w.block)
+			prevExc := w.hasPackedExceptions
 			if distinct, ok := w.dict.build(c, true); ok && w.encodeDict(c, distinct) {
 				dict := len(w.block)
-				w.appendFlat(slot, c, 0)
+				w.appendFlat(slot, c, 0, 0)
 				if flat := len(w.block) - dict; (dict-start)*wideDictShare <= flat*(wideDictShare+1) {
 					tr.wide, w.block = true, w.block[:dict]
 					w.asDict(ent, c)
 				} else {
+					w.hasPackedExceptions = prevExc
 					ent.enc, w.block = encFlat, w.block[:start+copy(w.block[start:], w.block[dict:])]
 					w.sumEach(ent.pathID, c)
 				}
@@ -1644,6 +1652,7 @@ func (w *Writer) encodeBytes(ent *dirEntry, c *shred.Column) {
 
 				return
 			}
+			w.hasPackedExceptions = prevExc
 		} else if tr.wideLeft--; tr.wide {
 			if distinct, ok := w.dict.build(c, true); ok && w.encodeDict(c, distinct) {
 				w.asDict(ent, c)
@@ -1671,9 +1680,9 @@ func (w *Writer) encodeBytes(ent *dirEntry, c *shred.Column) {
 		}
 	}
 	if !lone {
-		stride = 0
+		stride, lenOutliers = 0, 0
 	}
-	if w.appendTimedOrFlat(slot, c, stride) {
+	if w.appendTimedOrFlat(slot, c, stride, lenOutliers) {
 		ent.enc = encTimed
 	}
 }
@@ -1703,9 +1712,9 @@ func (w *Writer) setDictStringBounds(ent *dirEntry, c *shred.Column) {
 // that is the smaller form and as flat values otherwise, and reports which.
 // The forms are compared every trialEvery blocks, and in between the one
 // that won is taken when it can be.
-func (w *Writer) appendTimedOrFlat(slot int, c *shred.Column, stride int) bool {
+func (w *Writer) appendTimedOrFlat(slot int, c *shred.Column, stride, lenOutliers int) bool {
 	if !w.packs(c.Kind) || c.Count < minTimed {
-		w.appendFlat(slot, c, stride)
+		w.appendFlat(slot, c, stride, lenOutliers)
 
 		return false
 	}
@@ -1724,22 +1733,24 @@ func (w *Writer) appendTimedOrFlat(slot int, c *shred.Column, stride int) bool {
 			}
 			w.block = w.block[:start]
 		}
-		w.appendFlat(slot, c, stride)
+		w.appendFlat(slot, c, stride, lenOutliers)
 
 		return false
 	}
 	tr.timedLeft, tr.untimed = trialEvery, false
 	if !w.appendTimed(c, w.times) {
 		tr.untimed = true
-		w.appendFlat(slot, c, stride)
+		w.appendFlat(slot, c, stride, lenOutliers)
 
 		return false
 	}
 	timed := len(w.block)
-	w.appendFlat(slot, c, stride)
+	prevExc := w.hasPackedExceptions
+	w.appendFlat(slot, c, stride, lenOutliers)
 	flat := len(w.block) - timed
 	tr.flatSize = uint16(min(flat*flatScale/c.Count+1, 1<<16-1))
 	if timed-start <= flat {
+		w.hasPackedExceptions = prevExc
 		w.block = w.block[:timed]
 
 		return true
@@ -1753,8 +1764,8 @@ func (w *Writer) appendTimedOrFlat(slot int, c *shred.Column, stride int) bool {
 const flatScale = 64
 
 // appendFlat appends the values of the column one after another, packed
-// when stride, their length, is set and packing suits them.
-func (w *Writer) appendFlat(slot int, c *shred.Column, stride int) {
+// when stride, their modal length, is set and packing suits them.
+func (w *Writer) appendFlat(slot int, c *shred.Column, stride, lenOutliers int) {
 	w.ints = w.ints[:0]
 	for i := 0; i < c.Count; i++ {
 		w.ints = append(w.ints, int64(len(c.Bytes(i))))
@@ -1765,8 +1776,11 @@ func (w *Writer) appendFlat(slot int, c *shred.Column, stride int) {
 	// Values that repeat are left to the general codec, which finds the
 	// repeats; packing cannot.
 	if stride > 0 {
-		if out, packed := w.values.appendPackedBlob(w.block, data, stride, &w.e.zbuf); packed {
+		if out, packed, usedExc := w.values.appendPackedBlobWithLens(w.block, data, w.ints, stride, lenOutliers, &w.e.zbuf); packed {
 			w.block = out
+			if usedExc {
+				w.hasPackedExceptions = true
+			}
 
 			return
 		}
@@ -1955,17 +1969,17 @@ func (w *Writer) encodeDict(c *shred.Column, distinct int) bool {
 	w.block = binary.AppendUvarint(w.block, uint64(distinct))
 	w.ints = w.ints[:0]
 	w.dictBytes = w.dictBytes[:0]
-	stride := 0
 	for _, entry := range d.order {
 		val := c.Bytes(int(d.first[entry]))
-		stride = packedLength(stride, len(val))
 		w.ints = append(w.ints, int64(len(val)))
 		w.dictBytes = append(w.dictBytes, val...)
 	}
 	w.block = appendInts(w.block, w.ints, &w.blobs, &w.e)
 	out, packed, coded := w.block, false, false
 	if w.packs(c.Kind) {
-		out, packed, coded = w.appendEntries(c, stride)
+		if stride, _, lenOutliers := modalLength(w.ints); stride > 0 {
+			out, packed, coded = w.appendEntries(c, stride, lenOutliers)
+		}
 	}
 	w.entriesPaged = false
 	if !packed {
@@ -2032,9 +2046,13 @@ func (w *Writer) encodeDict(c *shred.Column, distinct int) bool {
 // through the general codec. The forms are compared every trialEvery blocks
 // of the column, and in between the one that won is taken; entries of fewer
 // than trialMinSize bytes pack whenever they can.
-func (w *Writer) appendEntries(c *shred.Column, stride int) (out []byte, packed, coded bool) {
+func (w *Writer) appendEntries(c *shred.Column, stride, lenOutliers int) (out []byte, packed, coded bool) {
 	if len(w.dictBytes) < trialMinSize {
-		out, packed = w.blobs.appendPackedBlob(w.block, w.dictBytes, stride, &w.e.zbuf)
+		var usedExc bool
+		out, packed, usedExc = w.blobs.appendPackedBlobWithLens(w.block, w.dictBytes, w.ints, stride, lenOutliers, &w.e.zbuf)
+		if packed && usedExc {
+			w.hasPackedExceptions = true
+		}
 
 		return out, packed, false
 	}
@@ -2046,19 +2064,28 @@ func (w *Writer) appendEntries(c *shred.Column, stride int) (out []byte, packed,
 	if tr.entriesLeft > 0 {
 		tr.entriesLeft--
 		if !tr.general {
-			out, packed = w.blobs.appendPackedBlob(w.block, w.dictBytes, stride, &w.e.zbuf)
+			var usedExc bool
+			out, packed, usedExc = w.blobs.appendPackedBlobWithLens(w.block, w.dictBytes, w.ints, stride, lenOutliers, &w.e.zbuf)
+			if packed && usedExc {
+				w.hasPackedExceptions = true
+			}
 		}
 
 		return out, packed, false
 	}
 	tr.entriesLeft, tr.general = trialEvery, false
-	out, packed = w.blobs.appendPackedBlob(w.block, w.dictBytes, stride, &w.e.zbuf)
+	var usedExc bool
+	out, packed, usedExc = w.blobs.appendPackedBlobWithLens(w.block, w.dictBytes, w.ints, stride, lenOutliers, &w.e.zbuf)
 	if !packed {
 		return out, false, false
 	}
 	start, at := len(w.block), len(out)
 	out = w.blobs.appendBlob(out, w.dictBytes, &w.e.zbuf)
 	if general := len(out) - at; general*generalShare > (at-start)*(generalShare-1) {
+		if usedExc {
+			w.hasPackedExceptions = true
+		}
+
 		return out[:at], true, false
 	}
 	tr.general = true
@@ -2069,35 +2096,6 @@ func (w *Writer) appendEntries(c *shred.Column, stride int) (out []byte, packed,
 // packs reports whether strings of kind may be stored as packed sections.
 func (w *Writer) packs(kind vec.Kind) bool {
 	return kind == vec.KindString && !w.opts.NoPacking && w.opts.Codec == CodecZstd
-}
-
-// packStride returns the length that every value of c but the empty ones
-// has, which a packed section of the values takes, or 0 when they have
-// several or none has any.
-func packStride(c *shred.Column) int {
-	stride, start := 0, uint32(0)
-	for _, end := range c.Ends[:c.Count] {
-		stride = packedLength(stride, int(end-start))
-		start = end
-	}
-
-	return max(stride, 0)
-}
-
-// packedLength adds a string of n bytes to stride, the length of the
-// strings before it that are not empty: 0 while each was, and -1 once two
-// differ. A packed section leaves the empty strings out, so that one empty
-// value or dictionary entry among identifiers does not send them all to the
-// general codec; the lengths before the section tell which are empty.
-func packedLength(stride, n int) int {
-	switch {
-	case n == 0 || n == stride || stride < 0:
-		return stride
-	case stride == 0:
-		return n
-	}
-
-	return -1
 }
 
 // appendValues appends the count values of the flat column at slot, laid
@@ -2470,6 +2468,9 @@ func (w *Writer) Close() error {
 	}
 	if w.hasStringBounds {
 		compatFlags |= CompatStringBounds
+	}
+	if w.hasPackedExceptions {
+		incompatFlags |= IncompatPackedExceptions
 	}
 
 	eof := footerOff + footerLen + trailerSize

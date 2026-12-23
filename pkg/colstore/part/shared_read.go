@@ -427,9 +427,10 @@ func (b *Block) DecodeRows(ref *ColumnRef, rows []uint32, dst *vec.Column) error
 			if err != nil {
 				return err
 			}
-			body, _, rawLen, _, ok := packedBody(chunk, ref.hasInlinePresence())
-			if ok {
-				return b.decodePackedRows(ref, rows, dst, body, rawLen, ref.Count, nil)
+			if bodyChunk, ok := skipInlinePresence(ref, chunk); ok {
+				if body, _, rawLen, ok := packedSection(bodyChunk, ref.Count); ok {
+					return b.decodePackedRows(ref, rows, dst, body, rawLen, ref.Count, nil, bodyChunk)
+				}
 			}
 		}
 	}

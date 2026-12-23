@@ -46,6 +46,13 @@ type packScratch struct {
 	// lowest code, pairOf locates them by that code and width plus one.
 	pairs  []pairTable
 	pairOf [1 << maxPackedBits][maxPackedBits + 1]int16
+	// Scratch buffers for packedExceptions encoding and decoding.
+	excIdx  []uint16
+	excMark []uint8
+	excRaw  []byte
+	excZbuf []byte
+	excLens []int
+	excOffs []int
 }
 
 // pairTable holds the two bytes that the codes of two adjacent positions
@@ -324,8 +331,12 @@ func squeeze(v uint64, width uint) uint64 {
 // all.
 func readSymbols(dst, src []byte, rawLen int, s *packScratch) ([]byte, error) {
 	var r packedReader
-	if err := r.open(src, rawLen, s); err != nil {
+	excTrailer, err := r.openEx(src, rawLen, s)
+	if err != nil {
 		return dst, err
+	}
+	if excTrailer != nil {
+		return readSymbolsWithExceptions(dst, &r, excTrailer, rawLen, s)
 	}
 	start := len(dst)
 	if cap(dst)-start < rawLen {
@@ -363,23 +374,51 @@ type packedReader struct {
 	split      uint64
 }
 
-// open readies r for a packed section body of rawLen bytes, whose tables it
-// keeps in s.
+// open readies r for a packed section body of rawLen bytes (without exception
+// trailer), whose tables it keeps in s.
 func (r *packedReader) open(src []byte, rawLen int, s *packScratch) error {
-	codes, err := r.readHead(src, s)
+	excTrailer, err := r.openEx(src, rawLen, s)
 	if err != nil {
 		return err
 	}
-	if r.stride > rawLen || rawLen%r.stride != 0 {
+	if excTrailer != nil {
 		return ErrCorrupt
 	}
-	count := rawLen / r.stride
-	if need := (uint64(count)*uint64(r.bitsPerString) + 7) / 8; r.bitsPerString == 0 || uint64(len(codes)) < need {
-		return ErrCorrupt
-	}
-	r.count, r.codes = count, codes
 
 	return nil
+}
+
+// openEx readies r for a packed section body of rawLen bytes, with or without
+// a packedExceptions trailer, returning the raw trailer slice (or nil).
+func (r *packedReader) openEx(src []byte, rawLen int, s *packScratch) ([]byte, error) {
+	codes, hasExc, err := r.readHeadEx(src, s)
+	if err != nil {
+		return nil, err
+	}
+	if !hasExc {
+		if r.stride > rawLen || rawLen%r.stride != 0 {
+			return nil, ErrCorrupt
+		}
+		count := rawLen / r.stride
+		if need := (uint64(count)*uint64(r.bitsPerString) + 7) / 8; r.bitsPerString == 0 || uint64(len(codes)) < need {
+			return nil, ErrCorrupt
+		}
+		r.count, r.codes = count, codes
+
+		return nil, nil
+	}
+	slotCount, m := binary.Uvarint(codes)
+	if m <= 0 || slotCount == 0 || slotCount > maxPackedSlots {
+		return nil, ErrCorrupt
+	}
+	codes = codes[m:]
+	need := (slotCount*uint64(r.bitsPerString) + 7) / 8
+	if r.bitsPerString == 0 || uint64(len(codes)) < need {
+		return nil, ErrCorrupt
+	}
+	r.count, r.codes = int(slotCount), codes[:need]
+
+	return codes[need:], nil
 }
 
 // decodePackedRows uses the bit offset of each selected identifier to
@@ -437,14 +476,14 @@ func (b *Block) pickedDictionaryRows(ref *ColumnRef, rows []uint32, dst *vec.Col
 	if !readCodes(b.d.codes16, codeData[1:], codeData[0], width, int(size), unpack16) {
 		return false, ErrCorrupt
 	}
-	return true, b.decodePackedRows(ref, rows, dst, body, rawLen, int(size), b.d.codes16)
+	return true, b.decodePackedRows(ref, rows, dst, body, rawLen, int(size), b.d.codes16, nil)
 }
 
 // decodePackedRows spells the strings of the rows listed from a packed
 // section body of rawLen bytes: the entries values in order or, when codes
 // are given, the entries of a dictionary, of which the section may leave out
 // the first, which is then empty.
-func (b *Block) decodePackedRows(ref *ColumnRef, rows []uint32, dst *vec.Column, body []byte, rawLen, entries int, codes []uint16) error {
+func (b *Block) decodePackedRows(ref *ColumnRef, rows []uint32, dst *vec.Column, body []byte, rawLen, entries int, codes []uint16, lengths []byte) error {
 	if b.data != nil {
 		if !b.checked(ref, b.data[ref.off:ref.off+ref.length]) {
 			return ErrCorrupt
@@ -456,7 +495,12 @@ func (b *Block) decodePackedRows(ref *ColumnRef, rows []uint32, dst *vec.Column,
 		}
 		// Refresh body if RangeInvalidator re-pinned the chunk.
 		if codes == nil {
-			b2, _, rl2, _, ok := packedBody(whole, ref.hasInlinePresence())
+			chunk, ok := skipInlinePresence(ref, whole)
+			if !ok {
+				return ErrCorrupt
+			}
+			lengths = chunk
+			b2, _, rl2, ok := packedSection(chunk, entries)
 			if !ok {
 				return ErrCorrupt
 			}
@@ -469,27 +513,87 @@ func (b *Block) decodePackedRows(ref *ColumnRef, rows []uint32, dst *vec.Column,
 	scratch := unpackers.Get().(*packScratch)
 	defer unpackers.Put(scratch)
 	var r packedReader
-	if err := r.open(body, rawLen, scratch); err != nil {
+	excTrailer, err := r.openEx(body, rawLen, scratch)
+	if err != nil {
 		return err
 	}
+	var exc packedExcTable
+	hasExc := excTrailer != nil
+	if hasExc {
+		if err := exc.parse(excTrailer, r.count); err != nil {
+			return err
+		}
+	}
 	empty := entries - r.count
-	if empty != 0 && (codes == nil || empty != 1) {
+	if empty < 0 || (codes != nil && empty > 1) {
 		return ErrCorrupt
 	}
-	stride := r.stride
-	b.selectedStrings(rows, dst, func(data []byte, i int) []byte {
-		if codes != nil {
-			i = int(codes[i]) - empty
+	var lens []int64
+	if codes == nil && empty > 0 {
+		lens, _, err = readInts(b.d.ints, lengths, entries, b.d)
+		if err != nil {
+			return err
 		}
-		if i < 0 {
+		b.d.ints = lens
+	}
+	stride := r.stride
+	scanAt, packedIdx := 0, 0
+	var decErr error
+	b.selectedStrings(rows, dst, func(data []byte, i int) []byte {
+		if decErr != nil {
 			return data
+		}
+		var slot int
+		switch {
+		case codes != nil:
+			slot = int(codes[i]) - empty
+			if slot < 0 {
+				return data
+			}
+		case lens != nil:
+			for ; scanAt < i; scanAt++ {
+				if lens[scanAt] != 0 {
+					packedIdx++
+				}
+			}
+			scanAt = i + 1
+			if lens[i] == 0 {
+				return data
+			}
+			slot = packedIdx
+			packedIdx++
+		default:
+			slot = i
+		}
+		if slot < 0 || slot >= r.count {
+			decErr = ErrCorrupt
+
+			return data
+		}
+		if hasExc {
+			if k, isExc := exc.findSlot(slot); isExc {
+				if !exc.decoded {
+					if err := exc.decode(scratch); err != nil {
+						decErr = err
+
+						return data
+					}
+					if uint64(r.count-exc.count)*uint64(stride)+uint64(len(exc.data)) != uint64(rawLen) {
+						decErr = ErrCorrupt
+
+						return data
+					}
+				}
+
+				return append(data, exc.value(k)...)
+			}
 		}
 		off := len(data)
 		data = slices.Grow(data, stride)[:off+stride]
-		r.put(data[off:], i, i+1)
+		r.put(data[off:], slot, slot+1)
 		return data
 	})
-	return nil
+	return decErr
 }
 
 // DecodePackedCodes reads the presence and codes of a non-paged encDict string
@@ -612,8 +716,16 @@ func (b *Block) PackedTextOf(ref *ColumnRef, ids []uint32, dst *vec.Column) (boo
 	scratch := unpackers.Get().(*packScratch)
 	defer unpackers.Put(scratch)
 	var r packedReader
-	if err := r.open(body, int(rawLen), scratch); err != nil {
+	excTrailer, err := r.openEx(body, int(rawLen), scratch)
+	if err != nil {
 		return true, err
+	}
+	var exc packedExcTable
+	hasExc := excTrailer != nil
+	if hasExc {
+		if err := exc.parse(excTrailer, r.count); err != nil {
+			return true, err
+		}
 	}
 	empty := texts - r.count
 	if empty < 0 || (ref.enc == encDict && empty > 1) {
@@ -626,6 +738,28 @@ func (b *Block) PackedTextOf(ref *ColumnRef, ids []uint32, dst *vec.Column) (boo
 		return true, nil
 	}
 	stride := r.stride
+	appendSlot := func(slot int) error {
+		if hasExc {
+			if k, isExc := exc.findSlot(slot); isExc {
+				if !exc.decoded {
+					if err := exc.decode(scratch); err != nil {
+						return err
+					}
+					if uint64(r.count-exc.count)*uint64(stride)+uint64(len(exc.data)) != rawLen {
+						return ErrCorrupt
+					}
+				}
+				dst.Data = append(dst.Data, exc.value(k)...)
+
+				return nil
+			}
+		}
+		off := len(dst.Data)
+		dst.Data = slices.Grow(dst.Data, stride)[:off+stride]
+		r.put(dst.Data[off:], slot, slot+1)
+
+		return nil
+	}
 	if ref.enc == encDict {
 		if need := len(ids) * stride; cap(dst.Data) < need {
 			dst.Data = make([]byte, 0, need)
@@ -636,9 +770,9 @@ func (b *Block) PackedTextOf(ref *ColumnRef, ids []uint32, dst *vec.Column) (boo
 			}
 			idx := int(id) - empty
 			if idx >= 0 {
-				off := len(dst.Data)
-				dst.Data = dst.Data[:off+stride]
-				r.put(dst.Data[off:], idx, idx+1)
+				if err := appendSlot(idx); err != nil {
+					return true, err
+				}
 			}
 			dst.Offsets = append(dst.Offsets, uint32(len(dst.Data)))
 		}
@@ -656,9 +790,32 @@ func (b *Block) PackedTextOf(ref *ColumnRef, ids []uint32, dst *vec.Column) (boo
 		if need := len(ids) * stride; cap(dst.Data) < need {
 			dst.Data = make([]byte, 0, need)
 		}
-		dst.Offsets = grow(dst.Offsets, len(ids)+1)
-		dst.Offsets[0] = 0
-		data := dst.Data[:len(ids)*stride]
+		if !hasExc {
+			dst.Offsets = grow(dst.Offsets, len(ids)+1)
+			dst.Offsets[0] = 0
+			data := dst.Data[:len(ids)*stride]
+			v, prevRow := 0, 0
+			for k, id := range ids {
+				if (k > 0 && id <= ids[k-1]) || int(id) >= b.Rows {
+					return true, ErrCorrupt
+				}
+				valIdx := int(id)
+				if valid != nil {
+					v += bitsBetween(valid, prevRow, valIdx)
+					prevRow = valIdx
+					valIdx = v
+				}
+				if valIdx >= r.count {
+					return true, ErrCorrupt
+				}
+				off := k * stride
+				r.put(data[off:], valIdx, valIdx+1)
+				dst.Offsets[k+1] = uint32(off + stride)
+			}
+			dst.Data = data
+
+			return true, nil
+		}
 		v, prevRow := 0, 0
 		for k, id := range ids {
 			if (k > 0 && id <= ids[k-1]) || int(id) >= b.Rows {
@@ -673,11 +830,11 @@ func (b *Block) PackedTextOf(ref *ColumnRef, ids []uint32, dst *vec.Column) (boo
 			if valIdx >= r.count {
 				return true, ErrCorrupt
 			}
-			off := k * stride
-			r.put(data[off:], valIdx, valIdx+1)
-			dst.Offsets[k+1] = uint32(off + stride)
+			if err := appendSlot(valIdx); err != nil {
+				return true, err
+			}
+			dst.Offsets = append(dst.Offsets, uint32(len(dst.Data)))
 		}
-		dst.Data = data
 
 		return true, nil
 	}
@@ -713,9 +870,9 @@ func (b *Block) PackedTextOf(ref *ColumnRef, ids []uint32, dst *vec.Column) (boo
 			if packedIdx >= r.count {
 				return true, ErrCorrupt
 			}
-			off := len(dst.Data)
-			dst.Data = dst.Data[:off+stride]
-			r.put(dst.Data[off:], packedIdx, packedIdx+1)
+			if err := appendSlot(packedIdx); err != nil {
+				return true, err
+			}
 			packedIdx++
 		}
 		scanAt = valIdx + 1
@@ -727,17 +884,30 @@ func (b *Block) PackedTextOf(ref *ColumnRef, ids []uint32, dst *vec.Column) (boo
 
 // readHead readies r for strings laid out as the head of a packed section
 // body at the start of src tells, keeping its tables in s, and returns the
-// bytes after the head. It leaves the codes and their count to the caller.
+// bytes after the head. It rejects packedExceptions headers.
 func (r *packedReader) readHead(src []byte, s *packScratch) ([]byte, error) {
-	stride64, used := binary.Uvarint(src)
-	if used <= 0 || stride64 == 0 || stride64 > uint64(len(src)) || len(src)-used < 1 {
+	codes, hasExc, err := r.readHeadEx(src, s)
+	if err != nil || hasExc {
 		return nil, ErrCorrupt
 	}
+
+	return codes, nil
+}
+
+// readHeadEx is readHead allowing the packedExceptions bit (0x80) in the
+// symbol count byte and reporting whether it was set.
+func (r *packedReader) readHeadEx(src []byte, s *packScratch) ([]byte, bool, error) {
+	stride64, used := binary.Uvarint(src)
+	if used <= 0 || stride64 == 0 || stride64 > uint64(len(src)) || len(src)-used < 1 {
+		return nil, false, ErrCorrupt
+	}
 	stride := int(stride64)
-	n := int(src[used])
+	symByte := src[used]
+	hasExc := symByte&packedExceptions != 0
+	n := int(symByte &^ packedExceptions)
 	src = src[used+1:]
 	if n < 1 || n > 1<<maxPackedBits || len(src) < n+3*stride {
-		return nil, ErrCorrupt
+		return nil, false, ErrCorrupt
 	}
 	var symbols [2 << maxPackedBits]byte
 	copy(symbols[:], src[:n])
@@ -751,7 +921,7 @@ func (r *packedReader) readHead(src []byte, s *packScratch) ([]byte, error) {
 		}
 		// A code is a base below 64 plus up to 6 bits, inside symbols.
 		if width > maxPackedBits || base >= 1<<maxPackedBits {
-			return nil, ErrCorrupt
+			return nil, false, ErrCorrupt
 		}
 		s.varPos = append(s.varPos, p)
 		s.width = append(s.width, width)
@@ -794,7 +964,7 @@ func (r *packedReader) readHead(src []byte, s *packScratch) ([]byte, error) {
 		}
 	}
 
-	return codes, nil
+	return codes, hasExc, nil
 }
 
 // pairTable returns the number of the table that spells two positions of
@@ -1025,7 +1195,13 @@ const packedChunk = 56
 // stored instead of unpacking the strings.
 func findPacked(dst []uint32, src []byte, rawLen int, want []byte) ([]uint32, error) {
 	stride64, used := binary.Uvarint(src)
-	if used <= 0 || stride64 == 0 || stride64 > uint64(rawLen) || uint64(rawLen)%stride64 != 0 || len(src)-used < 1 {
+	if used <= 0 || stride64 == 0 || stride64 > uint64(len(src)) || len(src)-used < 1 {
+		return dst, ErrCorrupt
+	}
+	if src[used]&packedExceptions != 0 {
+		return findPackedWithExceptions(dst, src, rawLen, want)
+	}
+	if stride64 > uint64(rawLen) || uint64(rawLen)%stride64 != 0 {
 		return dst, ErrCorrupt
 	}
 	stride, count := int(stride64), rawLen/int(stride64)
