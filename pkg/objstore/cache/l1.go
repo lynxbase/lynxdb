@@ -1973,6 +1973,93 @@ func (c *L1Cache) releaseSlabBytes(nSlabs int64) {
 	}
 }
 
+// Contains reports whether key is currently resident in L1 without pinning it
+// or perturbing its S3-FIFO frequency counter (used by PrefetchRanges).
+func (c *L1Cache) Contains(key BlockKey) bool {
+	if c == nil || key.Class > objstore.ClassMetadata || c.closed.Load() {
+		return false
+	}
+	s := &c.shards[key.Shard()]
+	hash := key.Hash()
+	if key.Class >= objstore.ClassIndex {
+		s.hot.mu.RLock()
+		_, ok := tableLookup(s.hot.table, s.hot.tableCount, s.metaPages, key, hash)
+		s.hot.mu.RUnlock()
+		return ok
+	}
+	s.data.mu.RLock()
+	_, ok := tableLookup(s.data.table, s.data.tableCount, s.metaPages, key, hash)
+	s.data.mu.RUnlock()
+	return ok
+}
+
+// Delete removes a single BlockKey from L1 if present. Any active pin remains
+// zombie-protected until its Handle is released.
+func (c *L1Cache) Delete(key BlockKey) {
+	if c == nil || key.Class > objstore.ClassMetadata || c.closed.Load() {
+		return
+	}
+	s := &c.shards[key.Shard()]
+	hash := key.Hash()
+	s.lockBoth()
+	defer s.unlockBoth()
+
+	cls := key.Class & 3
+	var (
+		id uint32
+		ok bool
+	)
+	if cls >= objstore.ClassIndex {
+		id, ok = tableLookup(s.hot.table, s.hot.tableCount, s.metaPages, key, hash)
+	} else {
+		id, ok = tableLookup(s.data.table, s.data.tableCount, s.metaPages, key, hash)
+	}
+	if !ok {
+		return
+	}
+	meta := &s.metaPages[id>>6][id&63]
+	if cls >= objstore.ClassIndex {
+		tableDelete(s.hot.table, &s.hot.tableCount, s.metaPages, meta.key, meta.hash, id)
+		if cls == objstore.ClassMetadata {
+			s.hot.fifoMeta.Unlink(meta.queue)
+			if s.hot.slotsMeta > 0 {
+				s.hot.slotsMeta--
+			}
+		} else {
+			s.hot.fifoIndex.Unlink(meta.queue)
+			if s.hot.slotsIndex > 0 {
+				s.hot.slotsIndex--
+			}
+		}
+	} else {
+		tableDelete(s.data.table, &s.data.tableCount, s.metaPages, meta.key, meta.hash, id)
+		if cls == objstore.ClassColumnar {
+			s.data.fifoCol.Unlink(meta.queue)
+			if s.data.slotsCol > 0 {
+				s.data.slotsCol--
+			}
+		} else {
+			s.data.fifoBlob.Unlink(meta.queue)
+			if s.data.slotsBlob > 0 {
+				s.data.slotsBlob--
+			}
+		}
+	}
+	s.countersFor(cls).classBytes.Add(-int64(meta.dataLen))
+	meta.queue = QueueNone
+	meta.gen++
+	if atomic.LoadInt32(&meta.pinCount) > 0 {
+		meta.occupied = slotZombie
+		if meta.isData != 0 {
+			s.data.zombieCount++
+		} else {
+			s.hot.zombieCount++
+		}
+	} else {
+		c.releasePhysicalSlotBothLocked(s, id)
+	}
+}
+
 // InvalidateObject removes every cached block belonging to (objIDLo, objIDHi)
 // across all 64 shards. Any block currently pinned by an active reader remains
 // pin-protected against overwrite until its Handle is released.
