@@ -1,6 +1,7 @@
 package exec
 
 import (
+	"bytes"
 	"cmp"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
@@ -369,6 +370,151 @@ func (w *worker) directoryCount(p *pred) (int, bool, error) {
 		default:
 			return 0, false, nil
 		}
+	}
+}
+
+// dictCount returns the matching row count of p in the open block using
+// Block.DecodeCounts when p reduces to a single string predicate on a counted
+// dictionary column (<= 256 entries), summing matching entry counts without
+// reading or unpacking row codes.
+func (w *worker) dictCount(p *pred) (int, bool, error) {
+	if w.shared != nil || p == nil || w.x.scanText {
+		return 0, false, nil
+	}
+	for {
+		switch p.kind {
+		case predAnd:
+			var open *pred
+			for _, a := range p.args {
+				switch w.decide(a) {
+				case none:
+					return 0, false, nil
+				case all:
+					continue
+				default:
+					if open != nil {
+						return 0, false, nil
+					}
+					open = a
+				}
+			}
+			if open == nil {
+				return 0, false, nil
+			}
+			p = open
+		case predOr:
+			var open *pred
+			for _, a := range p.args {
+				switch w.decide(a) {
+				case all:
+					return 0, false, nil
+				case none:
+					continue
+				default:
+					if open != nil {
+						return 0, false, nil
+					}
+					open = a
+				}
+			}
+			if open == nil {
+				return 0, false, nil
+			}
+			p = open
+		case predNot:
+			n, ok, err := w.dictCount(p.args[0])
+			if !ok || err != nil {
+				return 0, false, err
+			}
+			rows := w.rows
+			if p.within {
+				rows = w.ref(p.path, vec.KindString).Count
+			}
+			if n > rows {
+				return 0, false, part.ErrCorrupt
+			}
+
+			return rows - n, true, nil
+		case predStrEq, predStr:
+			return w.dictCountStr(p)
+		default:
+			return 0, false, nil
+		}
+	}
+}
+
+func (w *worker) dictCountStr(p *pred) (int, bool, error) {
+	if p.lowerFallback != nil && p.lowerAnyKind && w.ref(p.path, vec.KindVariant) != nil {
+		return 0, false, nil
+	}
+	if w.decide(p) != some {
+		return 0, false, nil
+	}
+	ref := w.ref(p.path, vec.KindString)
+	if ref == nil || !ref.Counted() {
+		return 0, false, nil
+	}
+	counts, err := w.b.DecodeCounts(ref, &w.candText, w.dictCounts[:0])
+	if err != nil {
+		return 0, false, err
+	}
+	w.dictCounts = counts
+	c := &w.candText
+	if p.lowerFallback != nil && !p.lowerASCIISafe && hasHighBit(c.Data) {
+		return 0, false, nil
+	}
+	if p.kind == predStrEq {
+		code, ok := c.DictFind(p.lit.Bytes)
+		if !ok {
+			return 0, true, nil
+		}
+
+		return int(counts[code]), true, nil
+	}
+	switch p.op {
+	case OpMatch:
+		w.wordsByText++
+		w.idx = p.pat.AppendMatches(w.idx[:0], c.Offsets[:len(counts)+1], c.Data)
+		sum := 0
+		for _, code := range w.idx {
+			sum += int(counts[code])
+		}
+
+		return sum, true, nil
+	case OpInSet:
+		vs, neg := p.vset, p.not
+		minKey, maxKey := vs.MinKey(), vs.MaxKey()
+		sum := 0
+		for code, cnt := range counts {
+			v := c.DictValue(code)
+			var hit bool
+			if bytes.Compare(v, minKey) >= 0 {
+				if bytes.Compare(v, maxKey) > 0 {
+					if neg {
+						for k := code; k < len(counts); k++ {
+							sum += int(counts[k])
+						}
+					}
+
+					break
+				}
+				hit = vs.ContainsBytes(v)
+			}
+			if hit != neg {
+				sum += int(cnt)
+			}
+		}
+
+		return sum, true, nil
+	default:
+		sum := 0
+		for code, cnt := range counts {
+			if p.test(c.DictValue(code)) {
+				sum += int(cnt)
+			}
+		}
+
+		return sum, true, nil
 	}
 }
 

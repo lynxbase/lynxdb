@@ -2918,6 +2918,11 @@ func (b *Block) Ahead(wants []Want) {
 					continue
 				}
 			}
+			if ref.index == 0 && want.Use == UseCounts && ref.Counted() {
+				b.spans = b.headSpans(b.spans, ref)
+
+				continue
+			}
 			if !remote {
 				word, bit := &p.advised[ref.slot>>6], uint64(1)<<(ref.slot&63)
 				if word.Load()&bit != 0 {

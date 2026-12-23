@@ -114,12 +114,13 @@ type scratch struct {
 	views  []vec.Window
 	viewed []bool
 
-	sels      []selection
-	ints      [][]int64
-	valids    [][]uint8
-	table     []uint8
-	idx       []uint32
-	entryBits vec.Bitmap
+	sels       []selection
+	ints       [][]int64
+	valids     [][]uint8
+	table      []uint8
+	idx        []uint32
+	dictCounts []uint32
+	entryBits  vec.Bitmap
 	// anyCol and idx2 serve a match over every string column of a block;
 	// anyMay holds, per probe of the filter, which columns of the open block
 	// may contain its pattern when anyMayOK marks it (slot 0 is uncached
