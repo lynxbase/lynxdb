@@ -174,11 +174,11 @@ const (
 	memResumePct          int64 = 85
 	maxConsecutiveInter         = 8
 	ewmaAlpha                   = 0.2
-	minRetryAfterSec      = 1
-	maxRetryAfterSec      = 30
-	preallocSlotCap       = 256
-	maxCachedIdleKeys     = 64
-	memFallbackPollPeriod = 5 * time.Millisecond
+	minRetryAfterSec            = 1
+	maxRetryAfterSec            = 30
+	preallocSlotCap             = 256
+	maxCachedIdleKeys           = 64
+	memFallbackPollPeriod       = 5 * time.Millisecond
 	// fastState packs the live active count in the low 63 bits and slowBit in
 	// bit 63. Whenever queued > 0, memHolding, or closed, slowBit is set under
 	// mu so lock-free fast-path callers fall back to mu and fast-path releases
@@ -232,7 +232,7 @@ func (kq *keyQueue) totalQueued() int {
 type admissionWaiter struct {
 	req         AdmissionRequest
 	kq          *keyQueue
-	enqueued    time.Time
+	enqueuedNS  int64
 	submittedNS int64
 	ready       chan struct{}
 	prev        *admissionWaiter
@@ -325,8 +325,6 @@ type FairQueueScheduler struct {
 	mu                     sync.Mutex
 	closed                 bool
 	queued                 int
-	queuedInteractive      int
-	queuedBackground       int
 	memHolding             bool
 	consecutiveInteractive int
 	ewmaNS                 float64
@@ -567,13 +565,11 @@ func (s *FairQueueScheduler) enqueue(req AdmissionRequest) (func(), *admissionWa
 		return nil, nil, err
 	}
 
-	w := s.getWaiter(req, kq)
+	w := s.getWaiter(req, kq, startNS)
 	if req.Class == ClassBackground {
 		kq.background.pushBack(w)
-		s.queuedBackground++
 	} else {
 		kq.interactive.pushBack(w)
-		s.queuedInteractive++
 	}
 	s.activateKeyQueueLocked(kq)
 	s.queued++
@@ -602,7 +598,7 @@ func (s *FairQueueScheduler) awaitWaiter(ctx context.Context, w *admissionWaiter
 			granted := w.granted
 			closed := w.closed
 			rel := w.release
-			wait := time.Since(w.enqueued)
+			wait := max(time.Duration(0), time.Since(s.epoch)-time.Duration(w.enqueuedNS))
 			s.putWaiter(w)
 			if closed || !granted {
 				return nil, wait, ErrSchedulerClosed
@@ -610,12 +606,12 @@ func (s *FairQueueScheduler) awaitWaiter(ctx context.Context, w *admissionWaiter
 			return rel, wait, nil
 
 		case <-ctx.Done():
-			wait := time.Since(w.enqueued)
+			wait := max(time.Duration(0), time.Since(s.epoch)-time.Duration(w.enqueuedNS))
 			s.cancelWaiter(w)
 			return nil, wait, context.Cause(ctx)
 
 		case <-timer.C:
-			wait := time.Since(w.enqueued)
+			wait := max(time.Duration(0), time.Since(s.epoch)-time.Duration(w.enqueuedNS))
 			err := s.timeoutWaiter(w)
 			return nil, wait, err
 
@@ -792,8 +788,6 @@ func (s *FairQueueScheduler) Close() {
 		s.maybeDeactivateKeyQueueLocked(kq)
 	}
 	s.queued = 0
-	s.queuedInteractive = 0
-	s.queuedBackground = 0
 	s.queuedAtomic.Store(0)
 	s.mu.Unlock()
 }
@@ -892,15 +886,11 @@ func (s *FairQueueScheduler) releaseSlotInternal(idx int, recordEWMA bool) {
 }
 
 func (s *FairQueueScheduler) drainLocked(nowNS int64) {
-	var now time.Time
 	for s.queued > 0 && (s.maxActive == 0 || int(s.fastState.Load()&activeMask) < s.maxActive) {
 		if s.memPressure != nil && s.memoryHoldingLocked() {
 			return
 		}
-		if s.queuedInteractive > 0 && s.queuedBackground > 0 && s.queueTimeout > 0 && now.IsZero() {
-			now = time.Now()
-		}
-		w := s.popNextWaiterLocked(now)
+		w := s.popNextWaiterLocked(nowNS)
 		if w == nil {
 			return
 		}
@@ -921,14 +911,15 @@ func (s *FairQueueScheduler) drainLocked(nowNS int64) {
 	}
 }
 
-func (s *FairQueueScheduler) popNextWaiterLocked(now time.Time) *admissionWaiter {
+func (s *FairQueueScheduler) popNextWaiterLocked(nowNS int64) *admissionWaiter {
 	s.normalizeDeficitsLocked()
 
 	var (
-		bestInterUnder, bestBgUnder  *keyQueue
-		bestInterBurst, bestBgBurst  *keyQueue
-		oldestBgUnder, oldestBgBurst time.Time
+		bestInterUnder, bestBgUnder *keyQueue
+		bestInterBurst, bestBgBurst *keyQueue
 	)
+	oldestBgUnder := int64(math.MaxInt64)
+	oldestBgBurst := int64(math.MaxInt64)
 
 	for _, kq := range s.activeKeys {
 		if kq.interactive.len == 0 && kq.background.len == 0 {
@@ -952,8 +943,8 @@ func (s *FairQueueScheduler) popNextWaiterLocked(now time.Time) *admissionWaiter
 			}
 			if kq.background.len > 0 {
 				bgHead := kq.background.head
-				if oldestBgBurst.IsZero() || bgHead.enqueued.Before(oldestBgBurst) {
-					oldestBgBurst = bgHead.enqueued
+				if bgHead.enqueuedNS < oldestBgBurst {
+					oldestBgBurst = bgHead.enqueuedNS
 				}
 				if betterKeyCandidate(kq, bestBgBurst, bgHead, classHead(bestBgBurst, ClassBackground)) {
 					bestBgBurst = kq
@@ -967,8 +958,8 @@ func (s *FairQueueScheduler) popNextWaiterLocked(now time.Time) *admissionWaiter
 		}
 		if kq.background.len > 0 {
 			bgHead := kq.background.head
-			if oldestBgUnder.IsZero() || bgHead.enqueued.Before(oldestBgUnder) {
-				oldestBgUnder = bgHead.enqueued
+			if bgHead.enqueuedNS < oldestBgUnder {
+				oldestBgUnder = bgHead.enqueuedNS
 			}
 			if betterKeyCandidate(kq, bestBgUnder, bgHead, classHead(bestBgUnder, ClassBackground)) {
 				bestBgUnder = kq
@@ -976,9 +967,9 @@ func (s *FairQueueScheduler) popNextWaiterLocked(now time.Time) *admissionWaiter
 		}
 	}
 
-	bestInter, bestBg, oldestBg := bestInterUnder, bestBgUnder, oldestBgUnder
+	bestInter, bestBg, oldestBgNS := bestInterUnder, bestBgUnder, oldestBgUnder
 	if bestInter == nil && bestBg == nil {
-		bestInter, bestBg, oldestBg = bestInterBurst, bestBgBurst, oldestBgBurst
+		bestInter, bestBg, oldestBgNS = bestInterBurst, bestBgBurst, oldestBgBurst
 	}
 	if bestInter == nil && bestBg == nil {
 		return nil
@@ -994,7 +985,7 @@ func (s *FairQueueScheduler) popNextWaiterLocked(now time.Time) *admissionWaiter
 		s.consecutiveInteractive = 0
 	default:
 		promote := s.consecutiveInteractive >= maxConsecutiveInter ||
-			(s.queueTimeout > 0 && !now.IsZero() && now.Sub(oldestBg) > s.queueTimeout/2)
+			(s.queueTimeout > 0 && nowNS-oldestBgNS > int64(s.queueTimeout/2))
 		if promote {
 			w = bestBg.background.head
 			s.consecutiveInteractive = 0
@@ -1055,10 +1046,8 @@ func (s *FairQueueScheduler) unlinkWaiterLocked(w *admissionWaiter) {
 	kq := w.kq
 	if w.req.Class == ClassBackground {
 		kq.background.remove(w)
-		s.queuedBackground--
 	} else {
 		kq.interactive.remove(w)
-		s.queuedInteractive--
 	}
 	w.queued = false
 	s.queued--
@@ -1342,15 +1331,15 @@ func (s *FairQueueScheduler) retryAfterSecondsLocked() int {
 	return max(minRetryAfterSec, min(maxRetryAfterSec, sec))
 }
 
-func (s *FairQueueScheduler) getWaiter(req AdmissionRequest, kq *keyQueue) *admissionWaiter {
+func (s *FairQueueScheduler) getWaiter(req AdmissionRequest, kq *keyQueue, nowNS int64) *admissionWaiter {
 	w := admissionWaiterPool.Get().(*admissionWaiter)
 	w.req = req
 	w.kq = kq
-	w.enqueued = time.Now()
+	w.enqueuedNS = nowNS
 	if !req.Submitted.IsZero() {
 		w.submittedNS = int64(req.Submitted.Sub(s.epoch))
 	} else {
-		w.submittedNS = int64(w.enqueued.Sub(s.epoch))
+		w.submittedNS = nowNS
 	}
 	w.prev = nil
 	w.next = nil
