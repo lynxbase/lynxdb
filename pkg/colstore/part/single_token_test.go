@@ -417,3 +417,76 @@ func TestSingleTokenCopyBlockSharedMergeAndCorruptStats(t *testing.T) {
 		}
 	}
 }
+
+func TestSingleTokenSkipsTokenFilterProbeIO(t *testing.T) {
+	t.Parallel()
+	rng := rand.New(rand.NewPCG(99, 100))
+	const rows = 2048
+
+	batch := shred.NewBatch(shred.Options{})
+	for r := range rows {
+		batch.Times = append(batch.Times, int64(r)*1_000_000)
+		batch.Col("cid", vec.KindString).AppendBytes(r, []byte(makeCIDv1(rng)))
+		batch.Col("span", vec.KindString).AppendBytes(r, []byte(fmt.Sprintf("%016x", rng.Uint64())))
+	}
+	batch.Rows = rows
+
+	var buf bytes.Buffer
+	w := NewWriter(&buf, Options{Ordered: true})
+	if err := w.WriteBatch(batch); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	raw := buf.Bytes()
+	p, err := Open(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cidID, _ := p.PathID("cid")
+	spanID, _ := p.PathID("span")
+	if !p.OwnFilter(0, cidID, vec.KindString) || !p.OwnFilter(0, spanID, vec.KindString) {
+		t.Fatalf("expected own filters for cid and span")
+	}
+
+	src := newMockRemoteSource(raw, remoteS3Policy())
+	rp, err := OpenSource(t.Context(), src, p.TailHint())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rp.Close() }()
+
+	var b Block
+	if err := rp.OpenBlock(0, &b); err != nil {
+		t.Fatal(err)
+	}
+	defer b.Release()
+
+	// Both cid (len 59) and span (len 16) have own token filters; probing for
+	// "error" (len 5) must rule both out from SingleTokenMeta with zero filter IO.
+	pat := tokenfilter.Word("error").IgnoreCase()
+	fp := FilterProbe{
+		Hashes: pat.Tokens(nil),
+		Words:  pat.AppendTokenWords(nil),
+		Exact:  true,
+	}
+
+	src.resetStats()
+	may, err := b.MayContainProbeIn(cidID, vec.KindString, fp)
+	if err != nil || may {
+		t.Fatalf("MayContainProbeIn(cid, error) = (%v, %v), want (false, nil)", may, err)
+	}
+	bm, err := b.ColumnsMayContainProbe(nil, fp)
+	if err != nil {
+		t.Fatalf("ColumnsMayContainProbe: %v", err)
+	}
+	for i := range b.Columns() {
+		if bm.Get(i) {
+			t.Fatalf("ColumnsMayContainProbe bit %d set, want all clear", i)
+		}
+	}
+	if gets, _, _, bytesRead, _ := src.stats(); gets != 0 || bytesRead != 0 {
+		t.Fatalf("filter probes performed %d remote reads (%d bytes), want 0", gets, bytesRead)
+	}
+}

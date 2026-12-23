@@ -2515,12 +2515,17 @@ func (b *Block) MayContainTokensIn(pathID uint32, kind vec.Kind, hashes []uint64
 }
 
 // FilterProbe holds the hashes required of a string or variant column's token
-// and n-gram filters.
+// and n-gram filters, plus optional folded pattern words/prefix/exact-substring
+// for O(1) single-token column skipping before probing filters.
 type FilterProbe struct {
 	Hashes   []uint64
 	Prefixes []uint64
 	Ngrams   []uint64
 	Chars    []uint64
+	Words    [][]byte
+	Prefix   []byte
+	ExactSub []byte
+	Exact    bool
 }
 
 // Empty reports whether fp carries no filter hashes to test.
@@ -2537,6 +2542,11 @@ func (b *Block) MayContainIn(pathID uint32, kind vec.Kind, hashes, prefixes []ui
 // MayContainProbeIn reports whether the strings of the block's column with
 // this path and kind may satisfy fp across token, prefix, and n-gram filters.
 func (b *Block) MayContainProbeIn(pathID uint32, kind vec.Kind, fp FilterProbe) (bool, error) {
+	if kind == vec.KindString && (len(fp.Words) > 0 || len(fp.Prefix) > 0 || len(fp.ExactSub) > 0) {
+		if ref, ok := b.Column(pathID, kind); ok && ref.SingleToken() && !ref.MayHoldMatch(fp.Words, fp.Exact, fp.Prefix, fp.ExactSub) {
+			return false, nil
+		}
+	}
 	if b.part.blocks != nil {
 		return b.part.MayContainProbeIn(b.index, pathID, kind, fp)
 	}
@@ -2651,6 +2661,11 @@ func (b *Block) ColumnsMayContainProbe(dst vec.Bitmap, fp FilterProbe) (vec.Bitm
 		key := uint64(path)<<8 | uint64(kind)
 		i := b.seek(key)
 		if i == len(b.cols) || b.dirKey(i) != key {
+			continue
+		}
+		if ref := b.col(i); ref.SingleToken() && !ref.MayHoldMatch(fp.Words, fp.Exact, fp.Prefix, fp.ExactSub) {
+			dst[i>>6] &^= 1 << (uint(i) & 63)
+
 			continue
 		}
 		may := true

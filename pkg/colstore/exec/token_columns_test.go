@@ -61,12 +61,14 @@ func TestMatchesReadTheColumnsThatMayHoldTheirTokens(t *testing.T) {
 		// every column decodes and leaves alone; -1 leaves them unchecked.
 		blocks, searched, skipped int64
 	}{
-		// "needle" is a non-digit 1-row word that listSingle + digit tie-breaking
-		// lists in WordIndex, so anyListed settles it without decoding the column.
-		{"any column", exec.MatchAny(tokenfilter.Word("needle")), 4, 0, 12},
-		{"any column, any case", exec.MatchAny(tokenfilter.Word("NEEDLE").IgnoreCase()), 4, 0, 12},
-		{"any column, phrase", exec.MatchAny(tokenfilter.Word("needle thread")), 1, 0, 3},
-		{"any column, small columns", exec.MatchAny(tokenfilter.Word("love")), 2, 4, 4},
+		// text and ref are 33-byte hex pairs with 1 outlier row, so
+		// outlier-tolerant blobPacked stores them packed instead of paged +
+		// WordIndex. kind ("k0".."k2") carries flagSingleToken, so "love"
+		// (len 4) skips kind without decoding it.
+		{"any column", exec.MatchAny(tokenfilter.Word("needle")), 4, 4, 12},
+		{"any column, any case", exec.MatchAny(tokenfilter.Word("NEEDLE").IgnoreCase()), 4, 4, 12},
+		{"any column, phrase", exec.MatchAny(tokenfilter.Word("needle thread")), 1, 1, 3},
+		{"any column, small columns", exec.MatchAny(tokenfilter.Word("love")), 2, 2, 6},
 		{"any column, prefix", exec.MatchAny(tokenfilter.Prefix("need")), 4, 4, 12},
 		{"any column, short prefix", exec.MatchAny(tokenfilter.Prefix("nee")), 6, 24, 0},
 		{"any column, absent", exec.MatchAny(tokenfilter.Word("nowhere")), 0, 0, 0},
@@ -78,7 +80,7 @@ func TestMatchesReadTheColumnsThatMayHoldTheirTokens(t *testing.T) {
 		{"two named columns", exec.And(exec.Match(str("text"), tokenfilter.Word("needle")), exec.Match(str("ref"), tokenfilter.Word("thread"))), 1, 0, 0},
 		// The two blocks that no column of which may hold needle pass every
 		// row without a search of their columns.
-		{"not any column", exec.Not(exec.MatchAny(tokenfilter.Word("needle"))), 6, 0, 12},
+		{"not any column", exec.Not(exec.MatchAny(tokenfilter.Word("needle"))), 6, 4, 12},
 		{"any column or named", exec.Or(exec.MatchAny(tokenfilter.Word("love")), exec.Match(str("ref"), tokenfilter.Word("needle"))), 4, -1, -1},
 		{"any column and named", exec.And(exec.MatchAny(tokenfilter.Word("needle")), exec.Match(str("note"), tokenfilter.Word("love"))), 2, -1, -1},
 	}
