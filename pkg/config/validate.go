@@ -105,7 +105,32 @@ func (s *StorageConfig) validate() error {
 		}
 	}
 
-	return s.ObjectStore.validate()
+	if err := s.ObjectStore.validate(); err != nil {
+		return err
+	}
+
+	return s.Cache.validate()
+}
+
+func (c *CacheConfig) validate() error {
+	if c.RAMBytes < 0 {
+		return validationErr("storage", "cache.ram_bytes", c.RAMBytes.String(), "must not be negative (0 = automatic)")
+	}
+	if c.RAMBytes > 0 && c.RAMBytes < 4*MB {
+		return validationErr("storage", "cache.ram_bytes", c.RAMBytes.String(), "must be 0 or at least 4mb")
+	}
+	if c.DiskBytes < 0 {
+		return validationErr("storage", "cache.disk_bytes", c.DiskBytes.String(), "must not be negative")
+	}
+	if c.SegmentBytes < 4*MB || c.SegmentBytes > 256*MB || c.SegmentBytes%(4*KB) != 0 {
+		return validationErr("storage", "cache.segment_bytes", c.SegmentBytes.String(), "must be a 4kb-aligned size between 4mb and 256mb")
+	}
+	if c.DiskBytes > 0 && c.DiskBytes < c.SegmentBytes {
+		return validationErr("storage", "cache.disk_bytes", c.DiskBytes.String(),
+			fmt.Sprintf("must be 0 or >= cache.segment_bytes (%s)", c.SegmentBytes.String()))
+	}
+
+	return nil
 }
 
 func (o *ObjectStoreConfig) validate() error {
