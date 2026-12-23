@@ -2696,7 +2696,7 @@ func (w *Writer) Close() error {
 	})
 	w.write(trailer[:])
 	writerPool.Put(w.writerBuffers)
-	w.writerBuffers, w.verifiedGroup, w.w = nil, nil, nil
+	w.writerBuffers, w.verifiedGroup, w.w, w.opts = nil, nil, nil, Options{}
 	err := w.err
 	if err == nil {
 		w.err = errClosed

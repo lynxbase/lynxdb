@@ -2123,7 +2123,12 @@ func (rm *rangeMerges) merge(r *mergeRange) error {
 			rm.s.opts.MergeBudget.Release(asyncWriteReserve)
 		}()
 	}
-	w := part.NewWriter(out, opts)
+	w, _ := runWriters.Get().(*part.Writer)
+	if w == nil {
+		w = part.NewWriter(out, opts)
+	} else {
+		w.Reset(out, opts)
+	}
 	if err := part.MergeBoundsLimit(w, rm.srcs, r.blockRows, r.lo, r.hi, r.limit); err != nil {
 		return err
 	}
@@ -2138,6 +2143,7 @@ func (rm *rangeMerges) merge(r *mergeRange) error {
 	}
 	rows, _, _, _ := w.Counts()
 	if rows == 0 {
+		runWriters.Put(w)
 		rm.filesMu.Lock()
 		if idx := slices.Index(rm.files, pf); idx >= 0 {
 			rm.files = slices.Delete(rm.files, idx, idx+1)
@@ -2148,7 +2154,9 @@ func (rm *rangeMerges) merge(r *mergeRange) error {
 		return nil
 	}
 	rm.s.countWrites(rm.meta.Tier, w)
-	if w.NeedsRecentFallback() {
+	needsRecent := w.NeedsRecentFallback()
+	runWriters.Put(w)
+	if needsRecent {
 		if err := pf.writeRecentFields(); err != nil {
 			return err
 		}
