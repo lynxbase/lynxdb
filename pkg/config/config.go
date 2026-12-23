@@ -92,6 +92,19 @@ type StorageConfig struct {
 	// ObjectStore configures optional S3-compatible object storage; an empty URI
 	// keeps local-disk mmap storage unchanged.
 	ObjectStore ObjectStoreConfig `yaml:"object_store" json:"object_store"`
+	// Cache configures Tier-1 RAM slab and Tier-2 local NVMe segment caching for
+	// remote object storage; disabled with zero overhead in local-disk mode.
+	Cache CacheConfig `yaml:"cache" json:"cache"`
+}
+
+// CacheConfig holds Tier-1 RAM slab and Tier-2 local NVMe segment cache parameters.
+type CacheConfig struct {
+	RAMBytes     ByteSize `yaml:"ram_bytes"     json:"ram_bytes"`
+	Dir          string   `yaml:"dir"           json:"dir"`
+	DiskBytes    ByteSize `yaml:"disk_bytes"    json:"disk_bytes"`
+	SegmentBytes ByteSize `yaml:"segment_bytes" json:"segment_bytes"`
+	DirectIO     bool     `yaml:"direct_io"     json:"direct_io"`
+	WriteThrough bool     `yaml:"write_through" json:"write_through"`
 }
 
 // ObjectStoreConfig holds S3-compatible object storage client parameters.
@@ -251,6 +264,11 @@ func DefaultConfig() *Config {
 				CoalesceGapMetadata:     128 * KB,
 				CoalesceGapData:         256 * KB,
 				MaxCoalescedRange:       8 * MB,
+			},
+			Cache: CacheConfig{
+				SegmentBytes: 64 * MB,
+				DirectIO:     true,
+				WriteThrough: true,
 			},
 		},
 

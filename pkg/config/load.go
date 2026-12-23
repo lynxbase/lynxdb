@@ -389,6 +389,68 @@ var envBindings = []envBinding{
 			return nil
 		},
 		func(c *Config) string { return c.Storage.ObjectStore.MaxCoalescedRange.String() }},
+	{LYNXDB_STORAGE_CACHE_RAM_BYTES, "storage.cache.ram_bytes",
+		func(c *Config, v string) error {
+			b, err := ParseByteSize(v)
+			if err != nil {
+				return err
+			}
+			c.Storage.Cache.RAMBytes = b
+
+			return nil
+		},
+		func(c *Config) string { return c.Storage.Cache.RAMBytes.String() }},
+	{LYNXDB_STORAGE_CACHE_DIR, "storage.cache.dir",
+		func(c *Config, v string) error {
+			c.Storage.Cache.Dir = v
+
+			return nil
+		},
+		func(c *Config) string { return c.Storage.Cache.Dir }},
+	{LYNXDB_STORAGE_CACHE_DISK_BYTES, "storage.cache.disk_bytes",
+		func(c *Config, v string) error {
+			b, err := ParseByteSize(v)
+			if err != nil {
+				return err
+			}
+			c.Storage.Cache.DiskBytes = b
+
+			return nil
+		},
+		func(c *Config) string { return c.Storage.Cache.DiskBytes.String() }},
+	{LYNXDB_STORAGE_CACHE_SEGMENT_BYTES, "storage.cache.segment_bytes",
+		func(c *Config, v string) error {
+			b, err := ParseByteSize(v)
+			if err != nil {
+				return err
+			}
+			c.Storage.Cache.SegmentBytes = b
+
+			return nil
+		},
+		func(c *Config) string { return c.Storage.Cache.SegmentBytes.String() }},
+	{LYNXDB_STORAGE_CACHE_DIRECT_IO, "storage.cache.direct_io",
+		func(c *Config, v string) error {
+			b, err := strconv.ParseBool(v)
+			if err != nil {
+				return err
+			}
+			c.Storage.Cache.DirectIO = b
+
+			return nil
+		},
+		func(c *Config) string { return strconv.FormatBool(c.Storage.Cache.DirectIO) }},
+	{LYNXDB_STORAGE_CACHE_WRITE_THROUGH, "storage.cache.write_through",
+		func(c *Config, v string) error {
+			b, err := strconv.ParseBool(v)
+			if err != nil {
+				return err
+			}
+			c.Storage.Cache.WriteThrough = b
+
+			return nil
+		},
+		func(c *Config) string { return strconv.FormatBool(c.Storage.Cache.WriteThrough) }},
 
 	// Query
 	{LYNXDB_QUERY_TIMEOUT, "query.timeout",

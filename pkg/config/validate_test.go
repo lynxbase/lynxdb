@@ -95,6 +95,16 @@ func TestValidateStorage(t *testing.T) {
 			s.ObjectStore.MaxCoalescedRange = 512 * KB
 			s.ObjectStore.CoalesceGapData = 1 * MB
 		}, "storage.object_store.coalesce_gap_data"},
+		{"negative cache ram_bytes", func(s *StorageConfig) { s.Cache.RAMBytes = -1 }, "storage.cache.ram_bytes"},
+		{"small non-zero cache ram_bytes", func(s *StorageConfig) { s.Cache.RAMBytes = 1 * MB }, "storage.cache.ram_bytes"},
+		{"negative cache disk_bytes", func(s *StorageConfig) { s.Cache.DiskBytes = -1 }, "storage.cache.disk_bytes"},
+		{"small cache segment_bytes", func(s *StorageConfig) { s.Cache.SegmentBytes = 2 * MB }, "storage.cache.segment_bytes"},
+		{"huge cache segment_bytes", func(s *StorageConfig) { s.Cache.SegmentBytes = 512 * MB }, "storage.cache.segment_bytes"},
+		{"unaligned cache segment_bytes", func(s *StorageConfig) { s.Cache.SegmentBytes = 4*MB + 512 }, "storage.cache.segment_bytes"},
+		{"cache disk_bytes smaller than segment_bytes", func(s *StorageConfig) {
+			s.Cache.SegmentBytes = 64 * MB
+			s.Cache.DiskBytes = 32 * MB
+		}, "storage.cache.disk_bytes"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
