@@ -151,6 +151,10 @@ type QueryConfig struct {
 	// MaxMemory caps the memory a single query (including subqueries and
 	// retained job results) may hold. Set to 0 to disable the limit.
 	MaxMemory ByteSize `yaml:"max_memory" json:"max_memory"`
+
+	// ResultCacheBytes caps the memory reused partial aggregate results may
+	// hold across repeated queries. Set to 0 to disable result reuse.
+	ResultCacheBytes ByteSize `yaml:"result_cache_bytes" json:"result_cache_bytes"`
 }
 
 // IngestConfig holds ingestion parameters.
@@ -264,6 +268,7 @@ func DefaultConfig() *Config {
 			MaxResultLimit:     50000,
 			MaxQueryLength:     1 << 20, // 1 MB
 			MaxMemory:          32 * GB,
+			ResultCacheBytes:   128 * MB,
 		},
 
 		Ingest: IngestConfig{

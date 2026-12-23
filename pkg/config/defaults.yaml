@@ -53,6 +53,7 @@
 #   max_result_limit: 50000          # Maximum allowed result row limit
 #   max_query_length: 1048576        # Max query text length, bytes (1 MiB)
 #   max_memory: 32gb                 # Max memory one query may hold (0 = unlimited)
+#   result_cache_bytes: 128mb        # Max memory reused query results may hold (0 = disabled)
 
 # Ingestion configuration.
 # ingest:

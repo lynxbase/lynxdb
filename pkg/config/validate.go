@@ -195,6 +195,9 @@ func (q *QueryConfig) validate() error {
 	if q.MaxMemory < 0 {
 		return validationErr("query", "max_memory", q.MaxMemory.String(), "must not be negative (0 = unlimited)")
 	}
+	if q.ResultCacheBytes < 0 {
+		return validationErr("query", "result_cache_bytes", q.ResultCacheBytes.String(), "must not be negative (0 = disabled)")
+	}
 
 	return nil
 }
