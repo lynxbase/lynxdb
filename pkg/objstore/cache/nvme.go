@@ -241,16 +241,34 @@ type NVMeStats struct {
 	Promotions   [numNVMeStreams]int64
 	Reinsertions [numNVMeStreams]int64
 
-	WriteThroughAdmitted int64
-	WriteThroughDropped  int64
-	CorruptTotal         int64
-	RaceMisses           int64
-	StagingHits          int64
-	ShrunkSegments       int64
+	WriteThroughAdmitted      int64
+	WriteThroughDropped       int64
+	WriteThroughAdmittedBytes int64
+	WriteThroughDroppedBytes  int64
+	CorruptTotal              int64
+	RaceMisses                int64
+	StagingHits               int64
+	ShrunkSegments            int64
 
 	LoadedFromSnapshot bool
 	RebuiltFromCrash   bool
 	AdmissionPaused    bool
+}
+
+// NVMeMetricsSnapshot captures lock-free atomic L2 NVMe cache counters by
+// stream, queue, and PriorityClass for Prometheus scraping without acquiring
+// segment or shard locks (#409).
+type NVMeMetricsSnapshot struct {
+	StreamBytes               [numNVMeStreams]int64
+	StreamCapacityBytes       [numNVMeStreams]int64
+	HitBytes                  [numPriorityClasses]int64
+	MissBytes                 [numPriorityClasses]int64
+	Evictions                 [numNVMeStreams][2]int64
+	Promotions                [numNVMeStreams]int64
+	WriteThroughAdmittedBytes int64
+	WriteThroughDroppedBytes  int64
+	CorruptTotal              int64
+	SingleflightDeduped       [numPriorityClasses]int64
 }
 
 // NVMeCache is a 64-shard pointer-free Tier-2 local NVMe segment ring cache
@@ -307,15 +325,18 @@ type NVMeCache struct {
 	ghost [numNVMeStreams]l2GhostTable
 	lanes [numWriterLanes]streamLaneWriter
 
-	evictions    [numNVMeStreams][2]atomic.Int64
-	promotions   [numNVMeStreams]atomic.Int64
-	reinsertions [numNVMeStreams]atomic.Int64
-	wtAdmitted   atomic.Int64
-	wtDropped    atomic.Int64
-	corruptTotal atomic.Int64
-	raceMisses   atomic.Int64
-	stagingHits  atomic.Int64
-	shrunkSegs   atomic.Int64
+	evictions           [numNVMeStreams][2]atomic.Int64
+	promotions          [numNVMeStreams]atomic.Int64
+	reinsertions        [numNVMeStreams]atomic.Int64
+	wtAdmitted          atomic.Int64
+	wtDropped           atomic.Int64
+	wtAdmittedBytes     atomic.Int64
+	wtDroppedBytes      atomic.Int64
+	corruptTotal        atomic.Int64
+	raceMisses          atomic.Int64
+	stagingHits         atomic.Int64
+	shrunkSegs          atomic.Int64
+	singleflightDeduped [numPriorityClasses]atomic.Int64
 
 	spaceStopCh chan struct{}
 	spaceDoneCh chan struct{}
@@ -846,8 +867,10 @@ func (c *NVMeCache) TryAdmitWriteThrough(key BlockKey, data []byte) (admitted bo
 	admitted, promoted := c.admitInternal(key, data, false)
 	if admitted {
 		c.wtAdmitted.Add(1)
+		c.wtAdmittedBytes.Add(int64(len(data)))
 	} else {
 		c.wtDropped.Add(1)
+		c.wtDroppedBytes.Add(int64(len(data)))
 	}
 	return admitted, promoted
 }
@@ -883,6 +906,13 @@ func (c *NVMeCache) admitInternal(key BlockKey, data []byte, blocking bool) (adm
 
 	lane := &c.lanes[laneIndex(stream, targetQueue)]
 	ok := lane.appendSlot(key, data, 0, blocking, true)
+	if inGhost {
+		if ok {
+			c.promotions[stream].Add(1)
+		} else {
+			c.ghost[stream].record(hash)
+		}
+	}
 	return ok, inGhost && ok
 }
 
@@ -930,19 +960,21 @@ func (c *NVMeCache) Stats() NVMeStats {
 	dataCapSegs := max(int64(0), effSegs-hotCapSegs)
 
 	st := NVMeStats{
-		MaxDiskBytes:         c.maxDiskBytes,
-		SegmentBytes:         c.segmentBytes,
-		EffectiveMaxSegments: effSegs,
-		AllocatedSegments:    c.allocatedFiles.Load(),
-		WriteThroughAdmitted: c.wtAdmitted.Load(),
-		WriteThroughDropped:  c.wtDropped.Load(),
-		CorruptTotal:         c.corruptTotal.Load(),
-		RaceMisses:           c.raceMisses.Load(),
-		StagingHits:          c.stagingHits.Load(),
-		ShrunkSegments:       c.shrunkSegs.Load(),
-		LoadedFromSnapshot:   c.loadedFromSnap,
-		RebuiltFromCrash:     c.rebuiltFromCrash,
-		AdmissionPaused:      c.isAdmissionPaused(),
+		MaxDiskBytes:              c.maxDiskBytes,
+		SegmentBytes:              c.segmentBytes,
+		EffectiveMaxSegments:      effSegs,
+		AllocatedSegments:         c.allocatedFiles.Load(),
+		WriteThroughAdmitted:      c.wtAdmitted.Load(),
+		WriteThroughDropped:       c.wtDropped.Load(),
+		WriteThroughAdmittedBytes: c.wtAdmittedBytes.Load(),
+		WriteThroughDroppedBytes:  c.wtDroppedBytes.Load(),
+		CorruptTotal:              c.corruptTotal.Load(),
+		RaceMisses:                c.raceMisses.Load(),
+		StagingHits:               c.stagingHits.Load(),
+		ShrunkSegments:            c.shrunkSegs.Load(),
+		LoadedFromSnapshot:        c.loadedFromSnap,
+		RebuiltFromCrash:          c.rebuiltFromCrash,
+		AdmissionPaused:           c.isAdmissionPaused(),
 	}
 	st.StreamCapacityBytes[StreamHotControl] = hotCapSegs * c.segmentBytes
 	st.StreamCapacityBytes[StreamData] = dataCapSegs * c.segmentBytes
@@ -980,6 +1012,49 @@ func (c *NVMeCache) Stats() NVMeStats {
 	}
 
 	return st
+}
+
+// MetricsSnapshot reads an atomic point-in-time snapshot of L2 NVMe occupancy,
+// effective stream capacities, byte hits/misses, evictions, promotions,
+// write-through bytes, and corruption counters without acquiring locks (#409).
+func (c *NVMeCache) MetricsSnapshot() NVMeMetricsSnapshot {
+	if c == nil {
+		return NVMeMetricsSnapshot{}
+	}
+	effSegs := int64(max(int32(0), c.effectiveMaxSeg.Load()))
+	hotCapSegs := (effSegs*30 + 99) / 100
+	dataCapSegs := max(int64(0), effSegs-hotCapSegs)
+
+	snap := NVMeMetricsSnapshot{
+		WriteThroughAdmittedBytes: c.wtAdmittedBytes.Load(),
+		WriteThroughDroppedBytes:  c.wtDroppedBytes.Load(),
+		CorruptTotal:              c.corruptTotal.Load(),
+	}
+	snap.StreamCapacityBytes[StreamHotControl] = hotCapSegs * c.segmentBytes
+	snap.StreamCapacityBytes[StreamData] = dataCapSegs * c.segmentBytes
+
+	for stream := range numNVMeStreams {
+		snap.Evictions[stream][0] = c.evictions[stream][0].Load()
+		snap.Evictions[stream][1] = c.evictions[stream][1].Load()
+		snap.Promotions[stream] = c.promotions[stream].Load()
+	}
+	for cls := range numPriorityClasses {
+		snap.SingleflightDeduped[cls] = c.singleflightDeduped[cls].Load()
+	}
+	for i := range c.shards {
+		s := &c.shards[i]
+		for cls := range numPriorityClasses {
+			cb := s.classB[cls].Load()
+			if objstore.PriorityClass(cls) >= objstore.ClassIndex {
+				snap.StreamBytes[StreamHotControl] += cb
+			} else {
+				snap.StreamBytes[StreamData] += cb
+			}
+			snap.HitBytes[cls] += s.hitB[cls].Load()
+			snap.MissBytes[cls] += s.missB[cls].Load()
+		}
+	}
+	return snap
 }
 
 // Close flushes and seals active staging buffers, atomically writes index.snap

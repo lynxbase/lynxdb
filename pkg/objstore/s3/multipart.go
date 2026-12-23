@@ -39,6 +39,14 @@ func (c *Client) putMultipart(
 	rem io.Reader,
 	opts objstore.PutOptions,
 ) (objstore.ObjectMeta, error) {
+	waitStart := c.now()
+	var totalSize int64
+	c.metrics.BeginOp(objstore.StoreOpMultipartPut)
+	defer func() {
+		sz := max(opts.ContentLength, totalSize)
+		c.endOp(objstore.StoreOpMultipartPut, objstore.SizeClassForBytes(sz), waitStart)
+	}()
+
 	uploadID, useCRC32C, err := c.createMultipartUpload(ctx, fullKey, opts.ContentType)
 	if err != nil {
 		return objstore.ObjectMeta{}, fmt.Errorf("s3 create multipart upload %s: %w", userKey, err)
@@ -72,12 +80,11 @@ func (c *Client) putMultipart(
 	defer cancelUpload()
 
 	var (
-		mu        sync.Mutex
-		parts     []completedPartInfo
-		totalSize int64
-		firstErr  error
-		errOnce   sync.Once
-		wg        sync.WaitGroup
+		mu       sync.Mutex
+		parts    []completedPartInfo
+		firstErr error
+		errOnce  sync.Once
+		wg       sync.WaitGroup
 	)
 	setErr := func(e error) {
 		errOnce.Do(func() {

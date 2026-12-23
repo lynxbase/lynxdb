@@ -123,6 +123,9 @@ func NewTieredReader(store objstore.Store, l1 *L1Cache, l2 *NVMeCache, meta objs
 	}
 	if l1 != nil {
 		r.l1Rel = l1
+		r.flights.dedupSink = &l1.singleflightDeduped
+	} else if l2 != nil {
+		r.flights.dedupSink = &l2.singleflightDeduped
 	}
 	r.selfRel = r
 	if meta.Size > 0 {
@@ -174,9 +177,26 @@ func (r *TieredReader) IOPolicy() part.IOPolicy {
 	return r.policy
 }
 
+// TieredMetricsSnapshot captures lock-free singleflight deduplication counters
+// accumulated by a TieredReader (#409).
+type TieredMetricsSnapshot struct {
+	SingleflightDeduped [numPriorityClasses]int64
+}
+
 // FlightStats returns cumulative singleflight deduplication counters for r.
 func (r *TieredReader) FlightStats() FlightStats {
 	return r.flights.Stats()
+}
+
+// MetricsSnapshot returns an atomic snapshot of singleflight deduplication
+// counters observed by r (#409).
+func (r *TieredReader) MetricsSnapshot() TieredMetricsSnapshot {
+	if r == nil || r.flights == nil {
+		return TieredMetricsSnapshot{}
+	}
+	return TieredMetricsSnapshot{
+		SingleflightDeduped: r.flights.Stats().Deduped,
+	}
 }
 
 func (r *TieredReader) ensureMeta(ctx context.Context) error {

@@ -24,6 +24,25 @@ type SectionClass struct {
 	Class  objstore.PriorityClass
 }
 
+// WriteThroughMetricsSnapshot captures cumulative L2 NVMe write-through admitted
+// and dropped byte totals (#409).
+type WriteThroughMetricsSnapshot struct {
+	AdmittedBytes int64
+	DroppedBytes  int64
+}
+
+// WriteThroughMetrics returns an atomic snapshot of write-through byte counters
+// on l2 (zero when l2 is nil).
+func WriteThroughMetrics(l2 *NVMeCache) WriteThroughMetricsSnapshot {
+	if l2 == nil {
+		return WriteThroughMetricsSnapshot{}
+	}
+	return WriteThroughMetricsSnapshot{
+		AdmittedBytes: l2.wtAdmittedBytes.Load(),
+		DroppedBytes:  l2.wtDroppedBytes.Load(),
+	}
+}
+
 var (
 	wtBufPool   mem.AlignedPool
 	lxptZstdDec *zstd.Decoder
