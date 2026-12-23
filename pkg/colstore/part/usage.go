@@ -457,6 +457,9 @@ func walkChunk(c *ColumnUsage, ref *ColumnRef, count int, chunk []byte, groupWI 
 		s.ints("ints", count, 0)
 	case enc == encFlat:
 		s.ints("lengths", count, 0)
+		if flags&flagPageFilter != 0 {
+			s.pageFilter("page.filter", count)
+		}
 		s.text("values", count, flags&flagPaged != 0)
 	case enc == encTimed:
 		s.timed(count)
@@ -496,6 +499,9 @@ func walkChunk(c *ColumnUsage, ref *ColumnRef, count int, chunk []byte, groupWI 
 		}
 		s.src = s.src[n:]
 		s.ints("dict.lengths", int(entries), n)
+		if flags&flagPageFilter != 0 {
+			s.pageFilter("dict.page.filter", int(entries))
+		}
 		s.text("dict.entries", int(entries), flags&flagPaged != 0)
 		if s.ok && flags&flagCounts != 0 {
 			rest, ok := skipCounts(s.src, int(entries))
@@ -542,6 +548,19 @@ func (s *sectionWalk) blob(role string, values, extra int) {
 	if s.ok = ok; ok {
 		s.add(role+"."+form, extra+n, values, int64(raw))
 		s.src = s.src[n:]
+	}
+}
+
+// pageFilter steps over an unlisted-token page-mask filter at the end of a
+// paged column's front section.
+func (s *sectionWalk) pageFilter(role string, values int) {
+	if !s.ok {
+		return
+	}
+	rest, n, ok := skipPageFilter(s.src)
+	if s.ok = ok; ok {
+		s.add(role, n, values, int64(n))
+		s.src = rest
 	}
 }
 

@@ -712,6 +712,15 @@ func (w *worker) evalAny(p *pred, depth int) (verdict, error) {
 
 			continue
 		}
+		if handled, found, every, err := w.anyPageFiltered(p, ref, inside, m, depth); err != nil {
+			return none, err
+		} else if every {
+			return all, nil
+		} else if handled {
+			hit = hit || found
+
+			continue
+		}
 		w.searched++
 		c := &w.anyCol
 		if ref.Dict() {
@@ -1872,6 +1881,22 @@ func (w *worker) evalWordGroup(p *pred, g *wordPass, depth int) (verdict, bool, 
 
 				return w.entryBitsRows(c, n, w.entryBits, depth), true, nil
 			}
+			slot := g.path*kindSlots + int(vec.KindString) - 1
+			if ref := w.ref(g.path, vec.KindString); !w.x.scanText && w.state[slot] != slotDecoded && ref != nil && ref.HasPageFilter() {
+				if _, _, _, err := w.scanWordGroupPages(p, g, ref, liveMask); err != nil {
+					return none, true, err
+				}
+				w.wordsByText += int64(liveCount)
+				for _, e := range w.idx2 {
+					w.entryBits.Set(int(e))
+				}
+				c, err := w.entryCodes(g.path)
+				if err != nil {
+					return none, true, err
+				}
+
+				return w.entryBitsRows(c, n, w.entryBits, depth), true, nil
+			}
 			c, err := w.column(g.path, vec.KindString)
 			if err != nil || c == nil {
 				return none, true, err
@@ -1897,18 +1922,48 @@ func (w *worker) evalWordGroup(p *pred, g *wordPass, depth int) (verdict, bool, 
 				return all, true, nil
 			}
 			if ref := w.ref(g.path, vec.KindString); ref == nil || matched < ref.Count {
-				c, err := w.column(g.path, vec.KindString)
-				if err != nil || c == nil {
-					return none, true, err
-				}
-				if c.Layout != vec.Flat {
-					return none, true, part.ErrCorrupt
-				}
-				w.wordsByText += int64(liveCount)
-				g.words.OrHoldersMask(rowBits, c.Offsets[:c.Rows+1], c.Data, liveMask)
-				if c.Valid != nil {
-					for i, v := range c.Valid {
-						rowBits[i] &= v
+				slot := g.path*kindSlots + int(vec.KindString) - 1
+				if !w.x.scanText && w.state[slot] != slotDecoded && ref != nil && ref.HasPageFilter() {
+					if _, _, _, err := w.scanWordGroupPages(p, g, ref, liveMask); err != nil {
+						return none, true, err
+					}
+					w.wordsByText += int64(liveCount)
+					if len(w.idx2) > 0 {
+						if ref.Count == w.rows {
+							for _, r := range w.idx2 {
+								rowBits.Set(int(r))
+							}
+						} else {
+							valid, err := w.presence(g.path, vec.KindString)
+							if err != nil {
+								return none, true, err
+							}
+							if valid != nil {
+								w.anyRows = valid.AppendSet(w.anyRows[:0])
+								for _, v := range w.idx2 {
+									rowBits.Set(int(w.anyRows[v]))
+								}
+							} else {
+								for _, r := range w.idx2 {
+									rowBits.Set(int(r))
+								}
+							}
+						}
+					}
+				} else {
+					c, err := w.column(g.path, vec.KindString)
+					if err != nil || c == nil {
+						return none, true, err
+					}
+					if c.Layout != vec.Flat {
+						return none, true, part.ErrCorrupt
+					}
+					w.wordsByText += int64(liveCount)
+					g.words.OrHoldersMask(rowBits, c.Offsets[:c.Rows+1], c.Data, liveMask)
+					if c.Valid != nil {
+						for i, v := range c.Valid {
+							rowBits[i] &= v
+						}
 					}
 				}
 			}
@@ -1921,6 +1976,17 @@ func (w *worker) evalWordGroup(p *pred, g *wordPass, depth int) (verdict, bool, 
 		}
 
 		return some, true, nil
+	}
+
+	slot := g.path*kindSlots + int(vec.KindString) - 1
+	if ref := w.ref(g.path, vec.KindString); !w.x.scanText && w.state[slot] != slotDecoded && ref != nil && ref.HasPageFilter() {
+		_, _, values, err := w.scanWordGroupPages(p, g, ref, liveMask)
+		if err != nil {
+			return none, true, err
+		}
+		w.wordsByText += int64(liveCount)
+
+		return w.pageFilteredVerdict(g.path, ref, values, depth)
 	}
 
 	c, err := w.column(g.path, vec.KindString)
@@ -2274,6 +2340,9 @@ func (w *worker) evalStr(p *pred, depth int) (verdict, error) {
 		return v, err
 	}
 	if v, ok, err := w.evalCandidates(p, depth); ok || err != nil {
+		return v, err
+	}
+	if v, ok, err := w.evalPageFiltered(p, depth); ok || err != nil {
 		return v, err
 	}
 	if p.op == OpNe && p.lit.Kind == vec.KindString && len(p.lit.Bytes) == 0 && w.shared == nil && w.useLengths(p.path) {

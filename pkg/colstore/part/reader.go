@@ -1596,6 +1596,10 @@ func (c *ColumnRef) ConstBytes() []byte { return c.constVal }
 // independently decodable pages.
 func (c *ColumnRef) Paged() bool { return !c.bad && c.flags&flagPaged != 0 }
 
+// HasPageFilter reports whether the paged column carries an unlisted-token
+// page-mask filter at the end of its front section.
+func (c *ColumnRef) HasPageFilter() bool { return !c.bad && c.flags&flagPageFilter != 0 }
+
 // Dict reports whether the block stores the column as a block-local dictionary.
 func (c *ColumnRef) Dict() bool { return !c.bad && c.enc == encDict }
 
@@ -2326,6 +2330,7 @@ func (b *Block) col(i int) *ColumnRef {
 	}
 	if c.bad || c.Count <= 0 || c.Count > b.Rows || uint64(c.off)+uint64(c.length) > uint64(b.length) ||
 		int(c.PathID) >= len(b.part.paths) || (c.flags&flagSparse == 0) != (c.Count == b.Rows) ||
+		(c.flags&flagPageFilter != 0 && c.flags&flagPaged == 0) ||
 		(c.flags&flagSharedPresence != 0 && uint64(c.presenceOff)+uint64(c.presence) > uint64(b.length)) ||
 		(c.hasInlinePresence() &&
 			(c.enc == encDict && c.presence > c.head || c.flags&flagPaged != 0 && c.presence > c.front)) ||
@@ -3677,9 +3682,10 @@ func (b *Block) DecodeLengths(ref *ColumnRef, dst *vec.Column) (bool, error) {
 				return false, err
 			}
 		}
+		hasPF := ref.flags&flagPageFilter != 0
 		if len(src) > 0 && src[0] == intConst {
 			at, n := binary.Uvarint(src[1:])
-			if n <= 0 || (paged && len(src) != 1+n) {
+			if n <= 0 || (paged && !pagedFrontTailOK(src[1+n:], hasPF)) {
 				return false, ErrCorrupt
 			}
 			v := unzigzag(at)
@@ -3696,7 +3702,7 @@ func (b *Block) DecodeLengths(ref *ColumnRef, dst *vec.Column) (bool, error) {
 			if err != nil {
 				return false, err
 			}
-			if !nonNegative(lens) || (paged && len(rest) != 0) {
+			if !nonNegative(lens) || (paged && !pagedFrontTailOK(rest, hasPF)) {
 				return false, ErrCorrupt
 			}
 			dst.Ints = lens
@@ -3708,7 +3714,7 @@ func (b *Block) DecodeLengths(ref *ColumnRef, dst *vec.Column) (bool, error) {
 			return false, err
 		}
 		b.d.ints = lens
-		if !nonNegative(lens) || (paged && len(rest) != 0) {
+		if !nonNegative(lens) || (paged && !pagedFrontTailOK(rest, hasPF)) {
 			return false, ErrCorrupt
 		}
 		dst.Ints = grow(dst.Ints, b.Rows)
@@ -3753,9 +3759,10 @@ func (b *Block) DecodeLengths(ref *ColumnRef, dst *vec.Column) (bool, error) {
 			return false, ErrCorrupt
 		}
 		rest = rest[n:]
+		hasPF := ref.flags&flagPageFilter != 0
 		if len(rest) > 0 && rest[0] == intConst {
 			at, m := binary.Uvarint(rest[1:])
-			if m <= 0 || (paged && len(rest) != 1+m) {
+			if m <= 0 || (paged && !pagedFrontTailOK(rest[1+m:], hasPF)) {
 				return false, ErrCorrupt
 			}
 			v := unzigzag(at)
@@ -3772,7 +3779,7 @@ func (b *Block) DecodeLengths(ref *ColumnRef, dst *vec.Column) (bool, error) {
 			return false, err
 		}
 		b.d.ints = entryLens
-		if !nonNegative(entryLens) || (paged && len(restAfter) != 0) {
+		if !nonNegative(entryLens) || (paged && !pagedFrontTailOK(restAfter, hasPF)) {
 			return false, ErrCorrupt
 		}
 		first := entryLens[0]
@@ -4004,7 +4011,7 @@ func (b *Block) DecodeEntries(ref *ColumnRef, dst *vec.Column) (bool, error) {
 	} else {
 		chunk = rest
 	}
-	size, _, err := b.readEntries(chunk, dst, ref.flags&flagPaged != 0)
+	size, _, err := b.readEntries(chunk, dst, ref.flags&flagPaged != 0, ref.flags&flagPageFilter != 0)
 	if err != nil {
 		return false, err
 	}
@@ -4271,6 +4278,12 @@ func (b *Block) decodeBytes(ref *ColumnRef, chunk []byte, sparse bool, rows int,
 			return err
 		}
 		b.d.ints = lens
+		if ref.flags&flagPageFilter != 0 {
+			var ok bool
+			if rest, _, ok = skipPageFilter(rest); !ok {
+				return ErrCorrupt
+			}
+		}
 		if err := b.readData(rest, dst, ref.flags&flagPaged != 0); err != nil {
 			return err
 		}
@@ -4298,7 +4311,7 @@ func (b *Block) decodeBytes(ref *ColumnRef, chunk []byte, sparse bool, rows int,
 
 		return nil
 	case encDict:
-		return b.decodeDict(chunk, count, sparse, rows, ref.flags&flagCounts != 0, ref.flags&flagPaged != 0, dst)
+		return b.decodeDict(chunk, count, sparse, rows, ref.flags&flagCounts != 0, ref.flags&flagPaged != 0, ref.flags&flagPageFilter != 0, dst)
 	case encTimed:
 		if ref.Kind == vec.KindString {
 			return b.decodeTimed(ref, sparse, rows, dst)
@@ -4358,6 +4371,9 @@ func (b *Block) dataSize(ref *ColumnRef) uint32 {
 	}
 	if ok {
 		chunk, ok = skipInts(chunk, values)
+	}
+	if ok && ref.flags&flagPageFilter != 0 {
+		chunk, _, ok = skipPageFilter(chunk)
 	}
 	if !ok {
 		return 0
@@ -4483,7 +4499,7 @@ func (b *Block) readData(src []byte, dst *vec.Column, paged bool) error {
 
 // readEntries fills dst with the entries of the dictionary at the start of
 // chunk and returns their number and what follows them.
-func (b *Block) readEntries(chunk []byte, dst *vec.Column, paged bool) (size uint64, rest []byte, err error) {
+func (b *Block) readEntries(chunk []byte, dst *vec.Column, paged, hasPageFilter bool) (size uint64, rest []byte, err error) {
 	size, n := binary.Uvarint(chunk)
 	if n <= 0 || size < 2 || size > maxDictSize {
 		return 0, nil, ErrCorrupt
@@ -4493,6 +4509,12 @@ func (b *Block) readEntries(chunk []byte, dst *vec.Column, paged bool) (size uin
 		return 0, nil, err
 	}
 	b.d.ints = lens
+	if hasPageFilter {
+		var ok bool
+		if rest, _, ok = skipPageFilter(rest); !ok {
+			return 0, nil, ErrCorrupt
+		}
+	}
 	if paged {
 		_, rest, err = readPages(rest, &dst.Data, &b.d.pages)
 	} else {
@@ -4599,7 +4621,7 @@ func (b *Block) DecodeCounts(ref *ColumnRef, dst *vec.Column, counts []uint32) (
 	}
 	dst.Kind, dst.Rows, dst.Valid = ref.Kind, b.Rows, nil
 	dst.Codes8, dst.Codes16 = dst.Codes8[:0], dst.Codes16[:0]
-	size, rest, err := b.readEntries(chunk, dst, ref.flags&flagPaged != 0)
+	size, rest, err := b.readEntries(chunk, dst, ref.flags&flagPaged != 0, ref.flags&flagPageFilter != 0)
 	if err != nil {
 		return counts, err
 	}
@@ -4619,8 +4641,8 @@ func (b *Block) DecodeCounts(ref *ColumnRef, dst *vec.Column, counts []uint32) (
 	return counts, nil
 }
 
-func (b *Block) decodeDict(chunk []byte, count int, sparse bool, rows int, counted, paged bool, dst *vec.Column) error {
-	size, rest, err := b.readEntries(chunk, dst, paged)
+func (b *Block) decodeDict(chunk []byte, count int, sparse bool, rows int, counted, paged, hasPageFilter bool, dst *vec.Column) error {
+	size, rest, err := b.readEntries(chunk, dst, paged, hasPageFilter)
 	if err != nil {
 		return err
 	}

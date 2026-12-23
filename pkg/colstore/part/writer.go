@@ -133,6 +133,7 @@ type Writer struct {
 	closedGroups      []closedGroupEntry
 	closedGroupCols   []groupWordCol
 	hasGroupWordIndex bool
+	hasPageFilter     bool
 	hasSharedResidual bool
 	groupMem          mergeReservation
 	groupMemCapHit    bool
@@ -267,6 +268,9 @@ type writerBuffers struct {
 	// valuesPaged and entriesPaged record whether the values of the flat
 	// column and the entries of the dictionary written last went to pages.
 	valuesPaged, entriesPaged bool
+	flatCuts, dictCuts        []int
+	flatRaw, flatStored       int
+	dictRaw, dictStored       int
 	// ix gathers the indexes of the block's large text columns.
 	ix indexBuffers
 	// counted is set when the dictionary last written holds the rows of
@@ -506,6 +510,7 @@ func (w *Writer) Reset(out io.Writer, opts Options) {
 	w.sums = w.sums[:0]
 	w.closedGroups, w.closedGroupCols, w.filters, w.filterData = w.closedGroups[:0], w.closedGroupCols[:0], w.filters[:0], w.filterData[:0]
 	w.hasGroupWordIndex = false
+	w.hasPageFilter = false
 	w.hasSharedResidual = false
 	w.groupMem.release(w.groupMem.bytes)
 	w.groupMem = mergeReservation{budget: opts.DictionaryBudget}
@@ -1112,6 +1117,9 @@ func (w *Writer) copyBlock(src *Part, i int, pathMap []uint32, raw int, follows 
 			w.noWords[pathMap[id]] = true
 		}
 		w.colKinds[pathMap[id]] |= 1 << vec.Kind(ents[at+4])
+		if ents[at+6]&flagPageFilter != 0 {
+			w.hasPageFilter = true
+		}
 		binary.LittleEndian.PutUint32(ents[at:], pathMap[id])
 		key := uint64(pathMap[id])<<8 | uint64(ents[at+4])
 		sorted = sorted && key >= prev
@@ -1722,7 +1730,13 @@ func (w *Writer) appendFlat(slot int, c *shred.Column, stride int) {
 		}
 	}
 	w.valuesPaged = w.pagesText(c.Kind, len(data))
+	dataStart := len(w.block)
 	w.appendValues(slot, data, c.Count)
+	if w.valuesPaged {
+		w.flatCuts = append(w.flatCuts[:0], w.e.cuts...)
+		w.flatRaw = len(data)
+		w.flatStored = len(w.block) - dataStart
+	}
 }
 
 // pagesText reports whether the text of a column of kind, raw bytes long,
@@ -1921,7 +1935,13 @@ func (w *Writer) encodeDict(c *shred.Column, distinct int) bool {
 		// Entries that the general codec took on a trial are rewritten in
 		// pages when they are large text.
 		if w.entriesPaged = w.pagesText(c.Kind, len(w.dictBytes)); !coded || w.entriesPaged {
+			before := len(w.block)
 			out = w.appendText(&w.blobs, w.block, w.dictBytes, w.entriesPaged)
+			if w.entriesPaged {
+				w.dictCuts = append(w.dictCuts[:0], w.e.cuts...)
+				w.dictRaw = len(w.dictBytes)
+				w.dictStored = len(out) - before
+			}
 		}
 	}
 	w.block = out
@@ -2396,6 +2416,9 @@ func (w *Writer) Close() error {
 	}
 	if w.hasGroupWordIndex {
 		incompatFlags |= IncompatGroupWordIndex
+	}
+	if w.hasPageFilter {
+		incompatFlags |= IncompatPageFilter
 	}
 
 	eof := footerOff + footerLen + trailerSize

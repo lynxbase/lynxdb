@@ -646,7 +646,7 @@ var decodeBlockPool = mem.Pool[Block]{Reset: func(b *Block) bool {
 	d := &b.ownD
 	d.pages.body = nil
 	retained := cap(d.zbuf) + cap(d.page) + d.valid.Retained() +
-		4*(cap(b.pos)+cap(d.vals)+cap(d.codes32)+cap(d.valueOffsets)+
+		4*(cap(b.pos)+cap(d.vals)+cap(d.codes32)+cap(d.valueOffsets)+cap(d.pageOffsets)+
 			cap(d.pages.values)+cap(d.pages.sizes)+cap(d.pages.crcs)) +
 		8*cap(d.ints) + cap(d.codes8) + 2*cap(d.codes16)
 

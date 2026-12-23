@@ -34,15 +34,15 @@ func TestPageCutsFollowOneRule(t *testing.T) {
 		lens  []int64
 		pages int
 	}{
-		// 16,384 values of 100 bytes: 1 MiB takes 10,486 of them.
-		{"short values", lens(16384, 100), 2},
+		// 16,384 values of 100 bytes: 256 KiB takes 2,622 of them (6 full + 1 tail).
+		{"short values", lens(16384, 100), 7},
 		{"tiny values", lens(16384, 10), 1},
-		// 64 MiB in values of 4 KiB: a page takes 1,024 of them.
-		{"long values", lens(16384, 4096), 16},
+		// 64 MiB in values of 4 KiB: 1 MiB target takes 256 of them -> 64 pages.
+		{"long values", lens(16384, 4096), 64},
 		// 128 MiB in the most rows a block holds: pages of 2 MiB.
 		{"many values", lens(1<<16, 2048), 64},
-		// Pages close at four times the target before 1,024 values.
-		{"values near the cap", lens(200, 300<<10), 16},
+		// Pages close at four times the target before 256 values.
+		{"values near the cap", lens(200, 300<<10), 17},
 		{"one value", lens(1, 5), 1},
 	}
 	for _, c := range cases {

@@ -17,18 +17,17 @@ import (
 
 // The text of a large string or variant column, the values of a flat chunk
 // or the entries of a dictionary, is kept in pages that decode apart from
-// each other, so that a search reads the pages that hold the rows its index
-// names and not the whole column. Pages are large, as the window of the
-// compressor is: text cut into pages of 64 KiB took up to 9% more on the
-// corpora measured, and pages of 1 MiB at most 1.6% more. One rule cuts every column: a page closes once it holds at
-// least the larger of pageValues and the column's values over maxPages, and
-// at least the larger of pageBytes and the column's bytes over maxPages, or
-// before a value that would take it past four times those bytes. A value
-// longer than that is a page of its own. Pages beyond maxPages, which only
-// such values make, join their neighbours.
+// each other, so that a search reads only the pages that hold the rows its
+// index or unlisted-token page-mask filter names and not the whole column.
+// One rule cuts every column: a page closes once it holds at least the larger
+// of pageValues and the column's values over maxPages, and at least the larger
+// of pageBytes and the column's bytes over maxPages, or before a value that
+// would take it past four times those bytes. A value longer than that is a
+// page of its own. Pages beyond maxPages, which only such values make, join
+// their neighbours.
 const (
-	pageValues = 1024
-	pageBytes  = 1 << 20
+	pageValues = 256
+	pageBytes  = 256 << 10
 	// maxPages bounds the pages of a column, so that a set of them is one
 	// word.
 	maxPages = 64
@@ -386,10 +385,22 @@ func pagesFront(chunk []byte, enc, flags uint8, count int) int {
 		}
 	}
 	if ok {
-		rest, _ = skipInts(rest, values)
+		rest, ok = skipInts(rest, values)
+	}
+	if ok && flags&flagPageFilter != 0 {
+		rest, _, _ = skipPageFilter(rest)
 	}
 
 	return len(chunk) - len(rest)
+}
+
+func pagedFrontTailOK(rest []byte, hasPageFilter bool) bool {
+	if !hasPageFilter {
+		return len(rest) == 0
+	}
+	after, _, ok := skipPageFilter(rest)
+
+	return ok && len(after) == 0
 }
 
 // soundBit returns the word of bits and the bit in it that stand for the
@@ -518,7 +529,7 @@ func (b *Block) textOfRemote(ref *ColumnRef, ids []uint32, dst *vec.Column) (rea
 		rest, values, valid = rest[n:], int(size), nil
 	}
 	lens, rest, err := readInts(d.ints, rest, values, d)
-	if err != nil || len(rest) != 0 {
+	if err != nil || !pagedFrontTailOK(rest, ref.flags&flagPageFilter != 0) {
 		return 0, 0, ErrCorrupt
 	}
 	d.ints = lens
@@ -673,6 +684,12 @@ func (b *Block) textOfChunk(ref *ColumnRef, chunk []byte, ids []uint32, dst *vec
 		return 0, 0, err
 	}
 	d.ints = lens
+	if ref.flags&flagPageFilter != 0 {
+		var ok bool
+		if rest, _, ok = skipPageFilter(rest); !ok {
+			return 0, 0, ErrCorrupt
+		}
+	}
 	payload, afterBlob, stored, err := readBlob(rest, nil)
 	t := &d.pages
 	if err != nil || !stored {
@@ -767,6 +784,310 @@ func (b *Block) textOfChunk(ref *ColumnRef, chunk []byte, ids []uint32, dst *vec
 	}
 
 	return read, len(t.values), nil
+}
+
+// ScanFilteredPages probes ref's unlisted-token page-mask filter with hashes
+// (keeping only pages that match every hash), advises only the surviving
+// pages, and streams each surviving page through a reusable single-page buffer
+// into fn(firstVal, offsets, data).
+//
+// For encFlat columns, firstVal is the 0-based index among present values
+// (0..ref.Count-1). For encDict columns, firstVal is the 0-based dictionary
+// entry ID (0..dictSize-1).
+//
+// It returns read (pages decompressed), pages (total pages of ref), values
+// (present values or dictionary entries when read > 0), and any error.
+func (b *Block) ScanFilteredPages(ref *ColumnRef, hashes []uint64, fn func(firstVal int, offsets []uint32, data []byte)) (read, pages, values int, err error) {
+	return b.scanFilteredPages(ref, hashes, false, fn)
+}
+
+// ScanFilteredPagesAny is ScanFilteredPages keeping pages that match at least
+// one hash in hashes (for same-column OR word disjunctions).
+func (b *Block) ScanFilteredPagesAny(ref *ColumnRef, hashes []uint64, fn func(firstVal int, offsets []uint32, data []byte)) (read, pages, values int, err error) {
+	return b.scanFilteredPages(ref, hashes, true, fn)
+}
+
+func (b *Block) scanFilteredPages(ref *ColumnRef, hashes []uint64, anyHash bool, fn func(firstVal int, offsets []uint32, data []byte)) (read, pages, values int, err error) {
+	if ref.bad || ref.flags&flagPaged == 0 || (ref.Kind != vec.KindString && ref.Kind != vec.KindVariant) {
+		return 0, 0, 0, ErrCorrupt
+	}
+	if b.data != nil {
+		if b.part.readAhead != nil {
+			b.spans = b.frontSpans(b.spans[:0], ref)
+			b.advise(b.spans)
+		}
+		chunk := b.data[ref.off : ref.off+ref.length]
+
+		return b.scanFilteredChunk(ref, chunk, hashes, anyHash, fn)
+	}
+
+	return b.scanFilteredRemote(ref, hashes, anyHash, fn)
+}
+
+func (b *Block) scanFilteredChunk(ref *ColumnRef, chunk []byte, hashes []uint64, anyHash bool, fn func(firstVal int, offsets []uint32, data []byte)) (read, pages, values int, err error) {
+	if !b.checkedFront(ref, chunk) {
+		return 0, 0, 0, ErrCorrupt
+	}
+	hasPF := ref.flags&flagPageFilter != 0
+	var keep uint64
+	var pfPages int
+	if hasPF && len(hashes) > 0 {
+		pf, ok := parsePageFilterTail(chunk[:ref.front])
+		if !ok {
+			return 0, 0, 0, ErrCorrupt
+		}
+		pfPages = int(pf.pages)
+		keep = pf.probe(hashes, anyHash)
+		if keep == 0 {
+			return 0, pfPages, 0, nil
+		}
+	}
+	d := b.d
+	rest, ok := skipInlinePresence(ref, chunk[:ref.front])
+	if !ok {
+		return 0, 0, 0, ErrCorrupt
+	}
+	values = ref.Count
+	if ref.enc == encDict {
+		size, n := binary.Uvarint(rest)
+		if n <= 0 || size < 2 || size > maxDictSize {
+			return 0, 0, 0, ErrCorrupt
+		}
+		rest, values = rest[n:], int(size)
+	}
+	lens, rest, err := readInts(d.ints, rest, values, d)
+	if err != nil || !pagedFrontTailOK(rest, hasPF) {
+		return 0, 0, 0, ErrCorrupt
+	}
+	d.ints = lens
+	payload, afterBlob, stored, err := readBlob(chunk[ref.front:], nil)
+	t := &d.pages
+	if err != nil || !stored {
+		return 0, 0, 0, ErrCorrupt
+	}
+	bodyOff, ok := parsePages(payload, t)
+	if !ok {
+		return 0, 0, 0, ErrCorrupt
+	}
+	pages = len(t.values)
+	if pfPages != 0 && pages != pfPages {
+		return 0, 0, 0, ErrCorrupt
+	}
+	allPages := ^uint64(0) >> (64 - uint(pages))
+	if pfPages == 0 {
+		keep = allPages
+	} else {
+		keep &= allPages
+	}
+	if keep == 0 {
+		return 0, pages, values, nil
+	}
+	frontBodyOff := ref.front + uint32(len(chunk[ref.front:])-len(afterBlob)-len(payload)) + bodyOff
+	if b.part.readAhead != nil && b.part.advised[ref.slot>>6].Load()&(1<<(ref.slot&63)) == 0 {
+		spans := b.spans[:0]
+		at := ref.off + frontBodyOff
+		for pg, sz := range t.sizes {
+			if keep&(uint64(1)<<uint(pg)) != 0 {
+				spans = append(spans, [2]uint32{at, at + sz})
+			}
+			at += sz
+		}
+		b.spans = spans
+		b.advise(spans)
+	}
+	word, sound := &b.part.soundPages[ref.slot], b.part.sound[ref.slot>>6].Load()&(1<<(ref.slot&63)) != 0
+	body, first := t.body, 0
+	for pg, n := range t.values {
+		pgSize := t.sizes[pg]
+		section := body[:pgSize]
+		body = body[pgSize:]
+		end := first + int(n)
+		bit := uint64(1) << uint(pg)
+		if keep&bit == 0 {
+			first = end
+
+			continue
+		}
+		if end > values {
+			return read, pages, values, ErrCorrupt
+		}
+		if !sound && word.Load()&bit == 0 {
+			if crc32.Checksum(section, castagnoli) != t.crcs[pg] {
+				return read, pages, values, ErrCorrupt
+			}
+			word.Or(bit)
+		}
+		if d.page, err = appendPage(d.page[:0], section); err != nil {
+			return read, pages, values, err
+		}
+		read++
+		offsets := grow(d.pageOffsets, int(n)+1)
+		off := uint64(0)
+		offsets[0] = 0
+		for j, l := range lens[first:end] {
+			if l < 0 {
+				return read, pages, values, ErrCorrupt
+			}
+			off += uint64(l)
+			offsets[j+1] = uint32(off)
+		}
+		d.pageOffsets = offsets
+		if off != uint64(len(d.page)) {
+			return read, pages, values, ErrCorrupt
+		}
+		fn(first, offsets[:int(n)+1], d.page)
+		first = end
+	}
+
+	return read, pages, values, nil
+}
+
+func (b *Block) scanFilteredRemote(ref *ColumnRef, hashes []uint64, anyHash bool, fn func(firstVal int, offsets []uint32, data []byte)) (read, pages, values int, err error) {
+	if full, ok := b.findPinned(ref.off, ref.off+ref.length); ok {
+		return b.scanFilteredChunk(ref, full, hashes, anyHash, fn)
+	}
+	const tableProbe = 4096
+	probeLen := min(ref.length, ref.front+tableProbe)
+	if probeLen < ref.front {
+		return 0, 0, 0, ErrCorrupt
+	}
+	frontBuf, err := b.pinChecked(ref.off, probeLen, func(buf []byte) bool {
+		return b.checkedFront(ref, buf)
+	})
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	hasPF := ref.flags&flagPageFilter != 0
+	var keep uint64
+	var pfPages int
+	if hasPF && len(hashes) > 0 {
+		pf, ok := parsePageFilterTail(frontBuf[:ref.front])
+		if !ok {
+			return 0, 0, 0, ErrCorrupt
+		}
+		pfPages = int(pf.pages)
+		keep = pf.probe(hashes, anyHash)
+		if keep == 0 {
+			return 0, pfPages, 0, nil
+		}
+	}
+	d := b.d
+	rest, ok := skipInlinePresence(ref, frontBuf[:ref.front])
+	if !ok {
+		return 0, 0, 0, ErrCorrupt
+	}
+	values = ref.Count
+	if ref.enc == encDict {
+		size, n := binary.Uvarint(rest)
+		if n <= 0 || size < 2 || size > maxDictSize {
+			return 0, 0, 0, ErrCorrupt
+		}
+		rest, values = rest[n:], int(size)
+	}
+	lens, rest, err := readInts(d.ints, rest, values, d)
+	if err != nil || !pagedFrontTailOK(rest, hasPF) {
+		return 0, 0, 0, ErrCorrupt
+	}
+	d.ints = lens
+	afterFront := frontBuf[ref.front:]
+	head, hn := binary.Uvarint(afterFront)
+	if hn <= 0 || head&3 != blobStored {
+		return 0, 0, 0, ErrCorrupt
+	}
+	payloadLen := head >> 2
+	if uint64(ref.front)+uint64(hn)+payloadLen > uint64(ref.length) {
+		return 0, 0, 0, ErrCorrupt
+	}
+	t := &d.pages
+	bodyOff, ok := parsePagesTable(afterFront[hn:], payloadLen, t)
+	if !ok {
+		chunk, cerr := b.pinSpan(ref.off, ref.length)
+		if cerr != nil {
+			return 0, 0, 0, cerr
+		}
+
+		return b.scanFilteredChunk(ref, chunk, hashes, anyHash, fn)
+	}
+	pages = len(t.values)
+	if pfPages != 0 && pages != pfPages {
+		return 0, 0, 0, ErrCorrupt
+	}
+	allPages := ^uint64(0) >> (64 - uint(pages))
+	if pfPages == 0 {
+		keep = allPages
+	} else {
+		keep &= allPages
+	}
+	if keep == 0 {
+		return 0, pages, values, nil
+	}
+	bodyBase := ref.off + ref.front + uint32(hn) + bodyOff
+	spans := b.spans[:0]
+	at := bodyBase
+	for pg, sz := range t.sizes {
+		if keep&(uint64(1)<<uint(pg)) != 0 {
+			spans = append(spans, [2]uint32{at, at + sz})
+		}
+		at += sz
+	}
+	b.spans = spans
+	b.advise(spans)
+
+	word, sound := &b.part.soundPages[ref.slot], b.part.sound[ref.slot>>6].Load()&(1<<(ref.slot&63)) != 0
+	first := 0
+	at = bodyBase
+	for pg, n := range t.values {
+		pgSize := t.sizes[pg]
+		end := first + int(n)
+		bit := uint64(1) << uint(pg)
+		if keep&bit == 0 {
+			first = end
+			at += pgSize
+
+			continue
+		}
+		if end > values {
+			return read, pages, values, ErrCorrupt
+		}
+		wantCRC := t.crcs[pg]
+		section, perr := b.pinChecked(at, pgSize, func(sec []byte) bool {
+			if sound || word.Load()&bit != 0 {
+				return true
+			}
+			if crc32.Checksum(sec, castagnoli) != wantCRC {
+				return false
+			}
+			word.Or(bit)
+
+			return true
+		})
+		if perr != nil {
+			return read, pages, values, perr
+		}
+		if d.page, err = appendPage(d.page[:0], section); err != nil {
+			return read, pages, values, err
+		}
+		read++
+		offsets := grow(d.pageOffsets, int(n)+1)
+		off := uint64(0)
+		offsets[0] = 0
+		for j, l := range lens[first:end] {
+			if l < 0 {
+				return read, pages, values, ErrCorrupt
+			}
+			off += uint64(l)
+			offsets[j+1] = uint32(off)
+		}
+		d.pageOffsets = offsets
+		if off != uint64(len(d.page)) {
+			return read, pages, values, ErrCorrupt
+		}
+		fn(first, offsets[:int(n)+1], d.page)
+		first = end
+		at += pgSize
+	}
+
+	return read, pages, values, nil
 }
 
 // decodePagedRows decodes only the pages of a paged flat string column that
@@ -987,6 +1308,11 @@ func (b *Block) AheadSearch(refs []*ColumnRef, indexStrings, indexVariants bool)
 			} else {
 				b.spans = b.indexReadSpans(b.spans, ref)
 			}
+
+			continue
+		}
+		if ref.flags&flagPageFilter != 0 && (ref.Kind == vec.KindString && indexStrings || ref.Kind == vec.KindVariant && indexVariants) {
+			b.spans = b.frontSpans(b.spans, ref)
 
 			continue
 		}
