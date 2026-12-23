@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/lynxbase/lynxdb/pkg/colstore/tokenfilter"
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
 
@@ -171,6 +172,19 @@ func readEverything(data []byte) (map[string]uint64, bool) {
 						vs = append(vs, picked.Data[picked.Offsets[i]:picked.Offsets[i+1]])
 					}
 					digest(key+"text", vs...)
+				}
+			}
+			if ref.flags&flagPageFilter != 0 {
+				var vs [][]byte
+				h := tokenfilter.AppendHashes(nil, []byte("rare"))
+				if _, _, _, err := b.ScanFilteredPages(ref, h, func(_ int, offsets []uint32, data []byte) {
+					for i := 0; i+1 < len(offsets); i++ {
+						vs = append(vs, slices.Clone(data[offsets[i]:offsets[i+1]]))
+					}
+				}); err != nil {
+					failed = true
+				} else {
+					digest(key+"pf", vs...)
 				}
 			}
 		}
