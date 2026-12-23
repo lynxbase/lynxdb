@@ -56,7 +56,7 @@ type StoreOptions struct {
 	// zero means 128 MiB.
 	FlushBytes int
 	// MergeFanIn is the number of runs of one tier that are merged into a
-	// run of the next tier; zero means 8, a negative value never merges.
+	// run of the next tier; zero means 16, a negative value never merges.
 	MergeFanIn int
 	// FlushInterval is the longest that rows taken by Append stay in
 	// memory before they are written; zero means one second, a negative
@@ -94,7 +94,7 @@ type StoreOptions struct {
 const (
 	defaultStoreBlockRows = 16384
 	defaultFlushBytes     = 128 << 20
-	defaultMergeFanIn     = 8
+	defaultMergeFanIn     = 16
 	defaultFlushInterval  = time.Second
 	// mergedPartRows is the least a part of a merged run holds. Range merges
 	// that are narrower decode the blocks at their borders several times
@@ -1544,16 +1544,16 @@ func wholeRuns(parts []*Handle) (map[partRun]bool, map[int64]bool) {
 // leaveToWhole drops the merges by tier in the partitions that are due to
 // be merged whole, which would write their rows twice. A partition that
 // holds more runs than its whole merge can take on every core under the
-// fan-in target, and at least fanIn for each of fanIn, keeps one at a time:
-// past that the whole merge runs on fewer cores the more runs it reads, and
-// runs stay few while rows keep arriving. merging names the partitions that
-// a merge under way reads.
+// fan-in target (and at least fanIn) keeps one at a time: past that the
+// whole merge runs on fewer cores the more runs it reads, and runs stay
+// few while rows keep arriving. merging names the partitions that a merge
+// under way reads.
 func (s *Store) leaveToWhole(sets [][]sortedRun, parts []*Handle, merging map[int64]bool) [][]sortedRun {
 	due, settled := s.wholeDue(parts)
 	if len(due) == 0 {
 		return sets
 	}
-	most := max(s.opts.MergeFanIn*s.opts.MergeFanIn, s.opts.MergeBlocks/runtime.GOMAXPROCS(0))
+	most := max(s.opts.MergeFanIn, s.opts.MergeBlocks/runtime.GOMAXPROCS(0))
 	out, kept := sets[:0], map[int64]bool{}
 	for _, set := range sets {
 		p := set[0].partition
@@ -1674,9 +1674,16 @@ func (s *Store) startMerges(compact bool) bool {
 			free = append(free, h)
 		}
 	}
+	type mergeJob struct {
+		runs         []sortedRun
+		intermediate bool
+	}
+	var jobs []mergeJob
 	sets := pickMerges(free, s.opts.MergeFanIn, compact)
 	if compact {
-		sets = narrowed(sets, s.widest())
+		for _, runs := range narrowed(sets, s.widest()) {
+			jobs = append(jobs, mergeJob{runs: runs})
+		}
 	} else {
 		// A partition some of whose runs a merge reads waits for it.
 		whole := free[:0:0]
@@ -1687,21 +1694,28 @@ func (s *Store) startMerges(compact bool) bool {
 			}
 		}
 		sets = s.leaveToWhole(sets, snap.Parts(), partial)
+		for _, runs := range sets {
+			jobs = append(jobs, mergeJob{runs: runs, intermediate: true})
+		}
 		for _, h := range free {
 			if !partial[h.Partition] {
 				whole = append(whole, h)
 			}
 		}
-		sets = append(sets, s.closedSet(whole, sets)...)
+		for _, runs := range s.closedSet(whole, sets) {
+			jobs = append(jobs, mergeJob{runs: runs})
+		}
 	}
-	for _, runs := range sets {
-		for _, r := range runs {
+	for _, job := range jobs {
+		for _, r := range job.runs {
 			s.busy[r.id] = r.partition
 		}
 	}
-	s.running += len(sets)
+	s.running += len(jobs)
 	s.mu.Unlock()
-	for _, runs := range sets {
+	for _, job := range jobs {
+		runs := job.runs
+		intermediate := job.intermediate
 		// A merge keeps the parts it reads; the others go as soon as the
 		// merges that replace them commit.
 		var parts []*Handle
@@ -1712,7 +1726,7 @@ func (s *Store) startMerges(compact bool) bool {
 		s.merges.Add(1)
 		go func() {
 			defer s.merges.Done()
-			err := s.mergeRuns(runs)
+			err := s.mergeRuns(runs, intermediate)
 			kept.Release()
 			s.mu.Lock()
 			for _, r := range runs {
@@ -1743,7 +1757,7 @@ func (s *Store) startMerges(compact bool) bool {
 		}()
 	}
 
-	return len(sets) > 0
+	return len(jobs) > 0
 }
 
 func mergeRangeCount(rows uint64, cores, runs, blockRows int) int {
@@ -1770,7 +1784,7 @@ func compareLowerBounds(a, b part.Bound) int {
 
 // mergeRuns replaces runs by one run of the tier above the highest of them,
 // cut into parts by (sort key, timestamp) range that are merged side by side.
-func (s *Store) mergeRuns(runs []sortedRun) (err error) {
+func (s *Store) mergeRuns(runs []sortedRun, intermediate bool) (err error) {
 	defer recoverWrite(&err)
 	started := time.Now()
 	var inputs []*Handle
@@ -1787,6 +1801,7 @@ func (s *Store) mergeRuns(runs []sortedRun) (err error) {
 	}
 	n := mergeRangeCount(rows, runtime.GOMAXPROCS(0), len(runs), s.opts.BlockRows)
 	rm := &rangeMerges{s: s, srcs: srcs, runs: len(runs), opts: s.opts.Part}
+	rm.opts.Intermediate = intermediate
 	if rm.opts.FilterGroupBlocks == 0 {
 		rm.opts.FilterGroupBlocks = part.CompactFilterGroupBlocks
 	}
@@ -1807,13 +1822,13 @@ func (s *Store) mergeRuns(runs []sortedRun) (err error) {
 			// Leave an unmatched run for the next turn. Each commit
 			// replaces only its own inputs and strictly reduces the count.
 			mid := (len(runs) + 1) / 2
-			if err := s.mergeRuns(runs[:mid]); err != nil {
+			if err := s.mergeRuns(runs[:mid], intermediate); err != nil {
 				return err
 			}
 			if len(runs)-mid < 2 {
 				return nil
 			}
-			return s.mergeRuns(runs[mid:])
+			return s.mergeRuns(runs[mid:], intermediate)
 		}
 		if s.closed.Load() {
 			return errStopped
