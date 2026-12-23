@@ -228,6 +228,24 @@ func applyCLIOverrides(cmd *cobra.Command, cfg *config.Config) ([]config.CLIOver
 		cli = append(cli, config.CLIOverride{Key: "ingest.limits.max_decompressed_body_bytes", Value: b.String(), Flag: "--ingest-max-decompressed-body-bytes"})
 		flags = append(flags, "--ingest-max-decompressed-body-bytes")
 	}
+	if cmd.Flags().Changed("query-max-memory") {
+		b, err := config.ParseByteSize(flagQueryMaxMemory)
+		if err != nil {
+			return nil, nil, fmt.Errorf("invalid --query-max-memory: %w", err)
+		}
+		cfg.Query.MaxMemory = b
+		cli = append(cli, config.CLIOverride{Key: "query.max_memory", Value: b.String(), Flag: "--query-max-memory"})
+		flags = append(flags, "--query-max-memory")
+	}
+	if cmd.Flags().Changed("query-max-total-memory") {
+		b, err := config.ParseByteSize(flagQueryMaxTotalMemory)
+		if err != nil {
+			return nil, nil, fmt.Errorf("invalid --query-max-total-memory: %w", err)
+		}
+		cfg.Query.MaxTotalMemory = b
+		cli = append(cli, config.CLIOverride{Key: "query.max_total_memory", Value: b.String(), Flag: "--query-max-total-memory"})
+		flags = append(flags, "--query-max-total-memory")
+	}
 
 	return cli, flags, nil
 }
@@ -285,7 +303,10 @@ func runConfigShow(cmd *cobra.Command, args []string) error {
 		fmt.Printf("  %-40s %-25s %s\n", e.Key+":", e.Value, t.Dim.Render(fmt.Sprintf("(%s)", e.Source)))
 	}
 	rootPool := mem.NewRootPool(mem.EffectiveMemoryLimit())
-	if rootPool.EffectiveLimit > 0 {
+	if cfg.Query.MaxTotalMemory > 0 {
+		rootPool.ConfigureQueryLimit(int64(cfg.Query.MaxTotalMemory))
+	}
+	if rootPool.EffectiveLimit > 0 || rootPool.Query.Limit() > 0 {
 		if prevSection != "\x00" {
 			fmt.Println()
 		}
@@ -297,11 +318,33 @@ func runConfigShow(cmd *cobra.Command, args []string) error {
 		printMemRow := func(key, val, src string) {
 			fmt.Printf("  %-40s %-25s %s\n", key+":", val, t.Dim.Render(fmt.Sprintf("(%s)", src)))
 		}
-		printMemRow("memory.effective_limit", formatBytes(rootPool.EffectiveLimit), memSource)
-		printMemRow("memory.pool.ingest", formatBytes(rootPool.Ingest.Limit()), "15%")
-		printMemRow("memory.pool.merge", formatBytes(rootPool.Merge.Limit()), "20%")
-		printMemRow("memory.pool.cache", formatBytes(rootPool.Cache.Limit()), "20%, 5% floor")
-		printMemRow("memory.pool.query", formatBytes(rootPool.Query.Limit()), "45%, elastic 60%")
+		if rootPool.EffectiveLimit > 0 {
+			printMemRow("memory.effective_limit", formatBytes(rootPool.EffectiveLimit), memSource)
+			printMemRow("memory.pool.ingest", formatBytes(rootPool.Ingest.Limit()), "15%")
+			printMemRow("memory.pool.merge", formatBytes(rootPool.Merge.Limit()), "20%")
+			printMemRow("memory.pool.cache", formatBytes(rootPool.Cache.Limit()), "20%, 5% floor")
+		}
+		queryPoolSrc := "45%, elastic 60%"
+		if cfg.Query.MaxTotalMemory > 0 {
+			queryPoolSrc = "query.max_total_memory"
+		}
+		printMemRow("memory.pool.query", formatBytes(rootPool.Query.Limit()), queryPoolSrc)
+
+		var effPerQuery int64
+		perQuerySrc := "auto: min(32gb, 80% of query pool)"
+		if cfg.Query.MaxMemory > 0 {
+			effPerQuery = int64(cfg.Query.MaxMemory)
+			perQuerySrc = "query.max_memory"
+			if elastic := rootPool.Query.ElasticLimit(); elastic > 0 && effPerQuery > elastic {
+				effPerQuery = elastic
+				perQuerySrc = "capped by query pool"
+			}
+		} else {
+			effPerQuery = mem.AutoQueryMaxMemory(rootPool.Query.Limit())
+		}
+		if effPerQuery > 0 {
+			printMemRow("memory.query.max_memory", formatBytes(effPerQuery), perQuerySrc)
+		}
 	}
 	fmt.Println()
 

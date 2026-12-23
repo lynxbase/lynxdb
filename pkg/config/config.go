@@ -150,8 +150,14 @@ type QueryConfig struct {
 	MaxQueryLength int `yaml:"max_query_length" json:"max_query_length"`
 
 	// MaxMemory caps the memory a single query (including subqueries and
-	// retained job results) may hold. Set to 0 to disable the limit.
+	// retained job results) may hold. Set to 0 to auto-size to
+	// min(32gb, 80% of query.max_total_memory).
 	MaxMemory ByteSize `yaml:"max_memory" json:"max_memory"`
+
+	// MaxTotalMemory caps the combined memory held by all running queries and
+	// retained job results. Set to 0 to auto-size to 45% of effective host or
+	// cgroup memory (elastic up to 60% by evicting cold cache entries).
+	MaxTotalMemory ByteSize `yaml:"max_total_memory" json:"max_total_memory"`
 }
 
 // IngestConfig holds ingestion parameters.
@@ -264,7 +270,8 @@ func DefaultConfig() *Config {
 			DefaultResultLimit: 1000,
 			MaxResultLimit:     50000,
 			MaxQueryLength:     1 << 20, // 1 MB
-			MaxMemory:          32 * GB,
+			MaxMemory:          0,       // auto: min(32 GiB, 80% of QueryPool)
+			MaxTotalMemory:     0,       // auto: 45% of effective memory (elastic 60%)
 		},
 
 		Ingest: IngestConfig{

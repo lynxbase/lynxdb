@@ -83,9 +83,12 @@ const (
 	// LYNXDB_QUERY_QUEUE_TIMEOUT is the max time a query waits in queue (0 = reject immediately).
 	// YAML key: query.queue_timeout. Default: 10s.
 	LYNXDB_QUERY_QUEUE_TIMEOUT = "LYNXDB_QUERY_QUEUE_TIMEOUT"
-	// LYNXDB_QUERY_MAX_MEMORY is the max memory one query may hold (0 = unlimited).
-	// YAML key: query.max_memory. Default: 32gb.
+	// LYNXDB_QUERY_MAX_MEMORY is the max memory one query may hold (0 = auto).
+	// YAML key: query.max_memory. Default: 0 (auto).
 	LYNXDB_QUERY_MAX_MEMORY = "LYNXDB_QUERY_MAX_MEMORY"
+	// LYNXDB_QUERY_MAX_TOTAL_MEMORY is the max memory all running queries hold together (0 = auto).
+	// YAML key: query.max_total_memory. Default: 0 (auto).
+	LYNXDB_QUERY_MAX_TOTAL_MEMORY = "LYNXDB_QUERY_MAX_TOTAL_MEMORY"
 	// LYNXDB_QUERY_MAX_RESULT_LIMIT is the maximum allowed result row limit.
 	// YAML key: query.max_result_limit. Default: 50000.
 	LYNXDB_QUERY_MAX_RESULT_LIMIT = "LYNXDB_QUERY_MAX_RESULT_LIMIT"

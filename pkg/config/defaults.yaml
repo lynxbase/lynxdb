@@ -53,7 +53,8 @@
 #   default_result_limit: 1000       # Default result row limit
 #   max_result_limit: 50000          # Maximum allowed result row limit
 #   max_query_length: 1048576        # Max query text length, bytes (1 MiB)
-#   max_memory: 32gb                 # Max memory one query may hold (0 = unlimited)
+#   max_memory: 0                    # Max memory one query may hold (0 = auto: min(32gb, 80% of query pool))
+#   max_total_memory: 0              # Max memory all running queries hold together (0 = auto: 45% of effective memory, elastic 60%)
 
 # Ingestion configuration.
 # ingest:
