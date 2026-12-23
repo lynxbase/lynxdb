@@ -44,14 +44,6 @@ func (p PressureLevel) String() string {
 	}
 }
 
-// Evictor reclaims cold L1 cache bytes on demand when query execution nears
-// its pool limit, allowing Query to borrow cache headroom down to Cache.Floor
-// before spilling to disk or failing. Implementations must release reclaimed
-// bytes from the cache BytePool before returning.
-type Evictor interface {
-	EvictBytes(target int64) (reclaimed int64)
-}
-
 type poolHooks struct {
 	evictor           Evictor
 	onReleaseBelowPct int64

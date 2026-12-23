@@ -203,7 +203,7 @@ func TestRootPoolConcurrent64GoroutinesWithEvictor(t *testing.T) {
 
 	// Thread-safe concurrent evictor respecting Cache.Floor().
 	var evictMu sync.Mutex
-	root.Cache.SetEvictor(evictorFunc(func(target int64) int64 {
+	root.Cache.SetEvictor(EvictorFunc(func(target int64) int64 {
 		evictMu.Lock()
 		defer evictMu.Unlock()
 		avail := root.Cache.Used() - root.Cache.Floor()
@@ -355,10 +355,6 @@ func TestBytePoolReleaseBelowHook(t *testing.T) {
 		t.Fatalf("calls after clear = %d, want 1", got)
 	}
 }
-
-type evictorFunc func(target int64) int64
-
-func (f evictorFunc) EvictBytes(target int64) int64 { return f(target) }
 
 func BenchmarkBytePoolReserveRelease(b *testing.B) {
 	root := NewRootPool(64 << 30)
