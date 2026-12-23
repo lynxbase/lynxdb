@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/binary"
+	"errors"
 	"hash/crc32"
 	"math"
 	"math/bits"
@@ -153,13 +154,30 @@ type Part struct {
 	MaxTime int64
 }
 
+// groupWordCol locates one indexed (pathID, kind) column's contiguous runs
+// inside a filter group's GroupWordDirs and GroupWordLists regions.
+type groupWordCol struct {
+	pathID   uint32
+	kind     vec.Kind
+	dirsOff  uint64
+	dirsLen  uint64
+	listsOff uint64
+	listsLen uint64
+}
+
 // filterGroup locates the token filters of a run of blocks: size bytes at
-// off, which hold stripes stripes of stripe filter blocks each.
+// off, which hold stripes stripes of stripe filter blocks each, optionally
+// followed by contiguous GroupWordDirs and GroupWordLists runs.
 type filterGroup struct {
-	off     uint64
-	size    uint64
-	stripes uint64
-	stripe  uint64
+	off          uint64
+	size         uint64
+	stripes      uint64
+	stripe       uint64
+	wordDirsOff  uint64
+	wordDirsLen  uint64
+	wordListsOff uint64
+	wordListsLen uint64
+	wordCols     []groupWordCol
 	// first is the group's first block and blocks their number.
 	first, blocks int32
 	// spans holds, for the columns last looked up, where the pieces of
@@ -170,8 +188,32 @@ type filterGroup struct {
 	// sound has a bit for every page of the group whose checksum was seen
 	// to match, and advised one for every page that the kernel was asked
 	// for ahead of lookups, since the pages were last let go of.
-	sound   []atomic.Uint64
-	advised []atomic.Uint64
+	sound            []atomic.Uint64
+	advised          []atomic.Uint64
+	wordDirsAdvised  []atomic.Uint64
+	wordListsAdvised []atomic.Uint64
+}
+
+func (g *filterGroup) findWordCol(pathID uint32, kind vec.Kind) (int, *groupWordCol) {
+	lo, hi := 0, len(g.wordCols)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		c := &g.wordCols[mid]
+		if c.pathID < pathID || (c.pathID == pathID && c.kind < kind) {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	if lo < len(g.wordCols) && g.wordCols[lo].pathID == pathID && g.wordCols[lo].kind == kind {
+		return lo, &g.wordCols[lo]
+	}
+
+	return -1, nil
+}
+
+func (p *Part) hasGroupWordIndex() bool {
+	return p.incompatFlags&IncompatGroupWordIndex != 0
 }
 
 // filterSpan is the range of filter blocks, from and to in the halves of
@@ -302,6 +344,9 @@ func openAt(buf []byte, baseOff, totalSize uint64, budget *mem.Budget) (*Part, e
 	if tr.incompatFlags&IncompatPartDict != 0 && !has[secDictionaries] {
 		return nil, ErrCorrupt
 	}
+	if tr.incompatFlags&IncompatGroupWordIndex != 0 && !has[secFilters] {
+		return nil, ErrCorrupt
+	}
 
 	var acct mem.Account
 	var acctPtr *mem.Account
@@ -427,6 +472,11 @@ func openAt(buf []byte, baseOff, totalSize uint64, budget *mem.Budget) (*Part, e
 		if err != nil {
 			return nil, err
 		}
+		hasGroupWI := tr.incompatFlags&IncompatGroupWordIndex != 0
+		gEntrySize := uint64(groupEntrySize)
+		if hasGroupWI {
+			gEntrySize = groupEntryWordIndexSize
+		}
 		fr := reader{buf: filtPayload}
 		nFilters, nGroups := fr.uvarint(), fr.uvarint()
 		if fr.bad || nFilters == 0 || nGroups == 0 || nFilters > uint64(len(filtPayload))/filterEntrySize || nGroups > nBlocks {
@@ -437,8 +487,8 @@ func openAt(buf []byte, baseOff, totalSize uint64, budget *mem.Budget) (*Part, e
 			return nil, ErrCorrupt
 		}
 		filtersBytes := fr.bytes(nFilters * filterEntrySize)
-		groupsBytes := fr.bytes(nGroups * groupEntrySize)
-		if fr.bad || len(fr.buf) != 0 {
+		groupsBytes := fr.bytes(nGroups * gEntrySize)
+		if fr.bad || (!hasGroupWI && len(fr.buf) != 0) {
 			if releaseFilt != nil {
 				releaseFilt()
 			}
@@ -453,7 +503,7 @@ func openAt(buf []byte, baseOff, totalSize uint64, budget *mem.Budget) (*Part, e
 		p.groups = make([]filterGroup, nGroups)
 		groupsOK := true
 		for g, end := 0, uint64(headerSize); g < len(p.groups); g++ {
-			e := groupsBytes[g*groupEntrySize:]
+			e := groupsBytes[uint64(g)*gEntrySize:]
 			start, size := binary.LittleEndian.Uint64(e), binary.LittleEndian.Uint64(e[8:])
 			stripes := uint64(binary.LittleEndian.Uint32(e[16:]))
 			// Every page spends the room of one filter block on its checksum
@@ -468,9 +518,99 @@ func openAt(buf []byte, baseOff, totalSize uint64, budget *mem.Budget) (*Part, e
 				break
 			}
 			end = start + size
-			p.groups[g] = filterGroup{
-				off: start, size: size, stripes: stripes, stripe: blocks / stripes,
-				sound: make([]atomic.Uint64, (pages+63)/64), advised: make([]atomic.Uint64, (pages+63)/64),
+			fg := &p.groups[g]
+			fg.off = start
+			fg.size = size
+			fg.stripes = stripes
+			fg.stripe = blocks / stripes
+			fg.sound = make([]atomic.Uint64, (pages+63)/64)
+			fg.advised = make([]atomic.Uint64, (pages+63)/64)
+			if hasGroupWI {
+				wDirsOff := binary.LittleEndian.Uint64(e[20:])
+				wDirsLen := binary.LittleEndian.Uint64(e[28:])
+				wListsOff := binary.LittleEndian.Uint64(e[36:])
+				wListsLen := binary.LittleEndian.Uint64(e[44:])
+				if wDirsLen == 0 {
+					if wDirsOff != 0 || wListsOff != 0 || wListsLen != 0 {
+						groupsOK = false
+
+						break
+					}
+				} else {
+					if wDirsOff < end || wDirsOff > dirsOff || wDirsLen > dirsOff-wDirsOff ||
+						wListsLen == 0 || wListsOff < wDirsOff+wDirsLen || wListsOff > dirsOff || wListsLen > dirsOff-wListsOff {
+						groupsOK = false
+
+						break
+					}
+					end = wListsOff + wListsLen
+				}
+				fg.wordDirsOff = wDirsOff
+				fg.wordDirsLen = wDirsLen
+				fg.wordListsOff = wListsOff
+				fg.wordListsLen = wListsLen
+			}
+		}
+		if groupsOK && hasGroupWI {
+			for g := range p.groups {
+				fg := &p.groups[g]
+				nCols := fr.uvarint()
+				if fr.bad || (fg.wordDirsLen == 0 && nCols != 0) || (fg.wordDirsLen > 0 && nCols == 0) || nCols > uint64(len(p.paths))*2 {
+					groupsOK = false
+
+					break
+				}
+				if nCols == 0 {
+					continue
+				}
+				cols := make([]groupWordCol, 0, nCols)
+				var prevDirsEnd, prevListsEnd uint64
+				var prevKey uint64
+				for ci := uint64(0); ci < nCols; ci++ {
+					pid := fr.uvarint()
+					kb := fr.bytes(1)
+					dOff := fr.uvarint()
+					dLen := fr.uvarint()
+					lOff := fr.uvarint()
+					lLen := fr.uvarint()
+					if fr.bad || pid >= uint64(len(p.paths)) || kb == nil {
+						groupsOK = false
+
+						break
+					}
+					kind := vec.Kind(kb[0])
+					key := pid<<8 | uint64(kind)
+					if (kind != vec.KindString && kind != vec.KindVariant) || (ci > 0 && key <= prevKey) ||
+						dOff != prevDirsEnd || dLen == 0 || dLen > fg.wordDirsLen-dOff ||
+						lOff != prevListsEnd || lLen == 0 || lLen > fg.wordListsLen-lOff {
+						groupsOK = false
+
+						break
+					}
+					prevKey = key
+					prevDirsEnd = dOff + dLen
+					prevListsEnd = lOff + lLen
+					cols = append(cols, groupWordCol{
+						pathID:   uint32(pid),
+						kind:     kind,
+						dirsOff:  dOff,
+						dirsLen:  dLen,
+						listsOff: lOff,
+						listsLen: lLen,
+					})
+				}
+				if !groupsOK || prevDirsEnd != fg.wordDirsLen || prevListsEnd != fg.wordListsLen {
+					groupsOK = false
+
+					break
+				}
+				fg.wordCols = cols
+				words := (len(cols) + 63) / 64
+				fg.wordDirsAdvised = make([]atomic.Uint64, words)
+				fg.wordListsAdvised = make([]atomic.Uint64, words)
+			}
+			if groupsOK && len(fr.buf) != 0 {
+				groupsOK = false
 			}
 		}
 		if releaseFilt != nil {
@@ -1393,11 +1533,15 @@ type ColumnRef struct {
 	// head and headCRC are the bytes of the chunk of a dictionary column up
 	// to its codes and their checksum, and zero for other columns.
 	head, headCRC uint32
-	// index is the bytes of the index of the column's words that end its
-	// chunk, which length leaves out; indexDir is its trailing directory
-	// bytes (0 on legacy parts without CompatIndexDirLen).
-	index    uint32
-	indexDir uint32
+	// index is the total WordIndex bytes, indexDir its directory bytes (0 on
+	// legacy parts without CompatIndexDirLen), and under IncompatGroupWordIndex
+	// wordDirOff/wordListsOff/wordListsLen locate the directory and lists
+	// within the block's filter group runs.
+	index        uint32
+	indexDir     uint32
+	wordDirOff   uint32
+	wordListsOff uint32
+	wordListsLen uint32
 	// front and frontCRC are, for a paged column, the bytes of the chunk
 	// before its pages and their checksum.
 	front, frontCRC uint32
@@ -1464,6 +1608,14 @@ type pinnedSpan struct {
 	view SectionView
 }
 
+type groupPinnedSpan struct {
+	off  uint64
+	end  uint64
+	view SectionView
+}
+
+const maxGroupWordDirsPin = 32 << 20
+
 // Block reads the columns of one block and reuses its buffers between blocks,
 // so it serves one goroutine at a time. Callers should call Release when done
 // with a Block (or before returning it to a pool) so remote PartSource pins
@@ -1485,6 +1637,14 @@ type Block struct {
 	pins      [8]pinnedSpan
 	nPins     int
 	extraPins []pinnedSpan
+	// groupPins caches part-absolute remote SectionViews (such as a filter
+	// group's contiguous GroupWordDirs span) across consecutive OpenBlock calls
+	// within the same (part, group) until the group changes or Release is called.
+	groupPart    *Part
+	groupIdx     int
+	groupPins    [4]groupPinnedSpan
+	nGroupPins   int
+	nextGroupPin int
 	// dir holds one entry per column, ordered by path id and kind, and stats
 	// the statistics and constant values the entries point to.
 	dir   []byte
@@ -1536,10 +1696,10 @@ func (b *Block) context() context.Context {
 	return context.Background()
 }
 
-// Release unpins every remote SectionView currently held by b and releases
-// any budgeted WordIndex scratch reservations. On local mmap parts without a
-// memory budget this is a single predicted-taken branch with zero allocations.
-func (b *Block) Release() {
+// ReleaseBlock unpins per-block remote SectionViews and releases budgeted
+// WordIndex scratch while keeping group-level pins cached for consecutive
+// blocks in the same filter group.
+func (b *Block) ReleaseBlock() {
 	for i := range b.words {
 		b.words[i].releaseMem()
 	}
@@ -1556,6 +1716,181 @@ func (b *Block) Release() {
 		b.extraPins[i] = pinnedSpan{}
 	}
 	b.extraPins = b.extraPins[:0]
+}
+
+func (b *Block) releaseGroupPins() {
+	for i := 0; i < b.nGroupPins; i++ {
+		b.groupPins[i].view.Release()
+		b.groupPins[i] = groupPinnedSpan{}
+	}
+	b.nGroupPins = 0
+	b.nextGroupPin = 0
+	b.groupPart = nil
+	b.groupIdx = -1
+}
+
+// Release unpins every remote SectionView currently held by b (both per-block
+// and group-level pins) and releases any budgeted WordIndex scratch
+// reservations. On local mmap parts without a memory budget this is a single
+// predicted-taken branch with zero allocations.
+func (b *Block) Release() {
+	b.ReleaseBlock()
+	if b.nGroupPins > 0 || b.groupPart != nil {
+		b.releaseGroupPins()
+	}
+}
+
+func (b *Block) findGroupPinned(off, end uint64) ([]byte, bool) {
+	for i := 0; i < b.nGroupPins; i++ {
+		s := &b.groupPins[i]
+		if off >= s.off && end <= s.end {
+			return s.view.Data[off-s.off : end-s.off], true
+		}
+	}
+
+	return nil, false
+}
+
+func (b *Block) addGroupPin(off, end uint64, view SectionView) {
+	if b.nGroupPins < len(b.groupPins) {
+		b.groupPins[b.nGroupPins] = groupPinnedSpan{off: off, end: end, view: view}
+		b.nGroupPins++
+
+		return
+	}
+	slot := b.nextGroupPin
+	b.nextGroupPin = (slot + 1) % len(b.groupPins)
+	b.groupPins[slot].view.Release()
+	b.groupPins[slot] = groupPinnedSpan{off: off, end: end, view: view}
+}
+
+func (b *Block) evictOverlappingGroupPins(off, end uint64) {
+	w := 0
+	for i := 0; i < b.nGroupPins; i++ {
+		s := &b.groupPins[i]
+		if s.off < end && off < s.end {
+			s.view.Release()
+			b.groupPins[i] = groupPinnedSpan{}
+
+			continue
+		}
+		if w != i {
+			b.groupPins[w] = *s
+			b.groupPins[i] = groupPinnedSpan{}
+		}
+		w++
+	}
+	b.nGroupPins = w
+	if b.nGroupPins == 0 {
+		b.nextGroupPin = 0
+	} else {
+		b.nextGroupPin %= b.nGroupPins
+	}
+}
+
+// pinPartSpan pins part-absolute [off, off+length) from b.part.source (reusing
+// b.groupPins if already covered) and returns the slice.
+func (b *Block) pinPartSpan(off, length uint64) ([]byte, error) {
+	if length == 0 {
+		return nil, nil
+	}
+	if b.part == nil || off > b.part.totalSize || length > b.part.totalSize-off {
+		return nil, ErrCorrupt
+	}
+	if b.part.blocks != nil {
+		return b.part.blocks[off : off+length], nil
+	}
+	if b.part.source == nil {
+		return nil, ErrCorrupt
+	}
+	end := off + length
+	if hit, ok := b.findGroupPinned(off, end); ok {
+		return hit, nil
+	}
+	view, err := b.part.source.PinRange(b.context(), int64(off), int64(length))
+	if err != nil {
+		return nil, err
+	}
+	if uint64(len(view.Data)) < length {
+		view.Release()
+
+		return nil, ErrCorrupt
+	}
+	b.addGroupPin(off, end, view)
+
+	return view.Data[:length], nil
+}
+
+// pinPartChecked pins part-absolute [off, off+length) and verifies it with
+// check. On mismatch for a remote PartSource implementing RangeInvalidator, it
+// evicts overlapping group pins, invalidates ONLY [off, off+length), and
+// retries once.
+func (b *Block) pinPartChecked(off, length uint64, check func([]byte) bool) ([]byte, error) {
+	for attempt := range 2 {
+		buf, err := b.pinPartSpan(off, length)
+		if err != nil {
+			return nil, err
+		}
+		if check(buf) {
+			return buf, nil
+		}
+		if attempt == 0 && b.part != nil {
+			if inv, ok := b.part.source.(RangeInvalidator); ok {
+				b.evictOverlappingGroupPins(off, off+length)
+				inv.InvalidateRange(int64(off), int64(length))
+
+				continue
+			}
+		}
+
+		return nil, ErrCorrupt
+	}
+
+	return nil, ErrCorrupt
+}
+
+// pinGroupWordDirs ensures the GroupWordDirs span for ref's (pathID, kind) in
+// the block's filter group is pinned in b.groupPins (1 coalesced GET for all
+// blocks of that column in the group) and returns the slice for ref's directory.
+func (b *Block) pinGroupWordDirs(ref *ColumnRef) ([]byte, error) {
+	p := b.part
+	gi := p.groupOf(b.index)
+	g := &p.groups[gi]
+	dirOff := g.wordDirsOff + uint64(ref.wordDirOff)
+	dirEnd := dirOff + uint64(ref.indexDir)
+	if hit, ok := b.findGroupPinned(dirOff, dirEnd); ok {
+		return hit, nil
+	}
+	_, col := g.findWordCol(ref.PathID, ref.Kind)
+	if col == nil {
+		return nil, ErrCorrupt
+	}
+	pinOff := g.wordDirsOff + col.dirsOff
+	pinLen := col.dirsLen
+	if pinLen > maxGroupWordDirsPin {
+		winLen := min(uint64(p.maxReadSize()), g.wordDirsOff+col.dirsOff+col.dirsLen-dirOff)
+		if winLen < uint64(ref.indexDir) {
+			winLen = uint64(ref.indexDir)
+		}
+		pinOff, pinLen = dirOff, winLen
+	}
+	view, err := p.source.PinRange(b.context(), int64(pinOff), int64(pinLen))
+	if err != nil {
+		var limitErr *mem.LimitError
+		if errors.As(err, &limitErr) && pinLen > uint64(ref.indexDir) {
+			return b.pinPartSpan(dirOff, uint64(ref.indexDir))
+		}
+
+		return nil, err
+	}
+	if uint64(len(view.Data)) < pinLen {
+		view.Release()
+
+		return nil, ErrCorrupt
+	}
+	b.addGroupPin(pinOff, pinOff+pinLen, view)
+
+	return view.Data[dirOff-pinOff : dirEnd-pinOff], nil
 }
 
 // span returns the block-relative byte slice [off, off+length). On local mmap
@@ -1757,10 +2092,22 @@ func (b *Block) codesSpan(ref *ColumnRef) ([]byte, error) {
 	})
 }
 
-// OpenBlock points b at block i of p. Any remote pins held by b for a prior
-// block are released before opening block i.
+// OpenBlock points b at block i of p. Any per-block remote pins held by b for
+// a prior block are released before opening block i; group-level pins stay
+// cached while consecutive OpenBlock calls remain in the same (part, group).
 func (p *Part) OpenBlock(i int, b *Block) error {
-	b.Release()
+	b.ReleaseBlock()
+	gi := -1
+	if len(p.groups) > 0 {
+		gi = p.groupOf(i)
+	}
+	if b.groupPart != p || b.groupIdx != gi {
+		if b.nGroupPins > 0 || b.groupPart != nil {
+			b.releaseGroupPins()
+		}
+		b.groupPart = p
+		b.groupIdx = gi
+	}
 	if p.blocks == nil {
 		if p.source == nil {
 			return ErrCorrupt
@@ -1829,7 +2176,7 @@ func (b *Block) seek(key uint64) int {
 // readStats fills the statistics of c from those at offset at of stats,
 // as the kind, encoding and flags of c call for, and returns their bytes; it
 // marks c bad when they run short.
-func readStats(stats []byte, at uint32, c *ColumnRef, hasIndexDirLen bool) int {
+func readStats(stats []byte, at uint32, c *ColumnRef, hasIndexDirLen, groupWordIndex bool) int {
 	r := reader{}
 	if uint64(at) <= uint64(len(stats)) {
 		r.buf = stats[at:]
@@ -1888,18 +2235,38 @@ func readStats(stats []byte, at uint32, c *ColumnRef, hasIndexDirLen bool) int {
 		}
 	}
 	if c.flags&flagIndexed != 0 {
-		index := r.uvarint()
-		if index <= uint64(c.length) {
-			c.index = uint32(index)
-		} else {
-			r.bad = true
-		}
-		if hasIndexDirLen {
-			dir := r.uvarint()
-			if dir >= indexTrailer && dir <= index {
-				c.indexDir = uint32(dir)
+		if groupWordIndex {
+			dirOffB := r.bytes(4)
+			dirLen := r.uvarint()
+			listsOffB := r.bytes(4)
+			listsLen := r.uvarint()
+			if dirOffB != nil && listsOffB != nil &&
+				dirLen >= indexTrailer && dirLen <= math.MaxUint32 &&
+				listsLen > 0 && listsLen <= math.MaxUint32 &&
+				dirLen+listsLen <= math.MaxUint32 {
+				c.wordDirOff = binary.LittleEndian.Uint32(dirOffB)
+				c.indexDir = uint32(dirLen)
+				c.wordListsOff = binary.LittleEndian.Uint32(listsOffB)
+				c.wordListsLen = uint32(listsLen)
+				c.index = c.indexDir + c.wordListsLen
 			} else {
 				r.bad = true
+			}
+		} else {
+			index := r.uvarint()
+			if index <= uint64(c.length) {
+				c.index = uint32(index)
+			} else {
+				r.bad = true
+			}
+			if hasIndexDirLen {
+				dir := r.uvarint()
+				if dir >= indexTrailer && dir <= index {
+					c.indexDir = uint32(dir)
+					c.wordListsLen = uint32(index - dir)
+				} else {
+					r.bad = true
+				}
 			}
 		}
 	}
@@ -1934,13 +2301,29 @@ func (b *Block) col(i int) *ColumnRef {
 		crc:    binary.LittleEndian.Uint32(e[20:]),
 		slot:   b.slot + uint32(i),
 	}
-	readStats(b.stats, binary.LittleEndian.Uint32(e[24:]), c, b.part.compatFlags&CompatIndexDirLen != 0)
+	groupWI := b.part.hasGroupWordIndex()
+	readStats(b.stats, binary.LittleEndian.Uint32(e[24:]), c, b.part.compatFlags&CompatIndexDirLen != 0, groupWI)
+	indexOK := true
+	if c.flags&flagIndexed != 0 {
+		if groupWI {
+			if c.flags&flagPaged == 0 || len(b.part.groups) == 0 {
+				indexOK = false
+			} else {
+				g := &b.part.groups[b.part.groupOf(b.index)]
+				indexOK = uint64(c.wordDirOff)+uint64(c.indexDir) <= g.wordDirsLen &&
+					uint64(c.wordListsOff) <= g.wordListsLen &&
+					uint64(c.wordListsLen) <= g.wordListsLen
+			}
+		} else {
+			indexOK = c.splitIndex()
+		}
+	}
 	if c.bad || c.Count <= 0 || c.Count > b.Rows || uint64(c.off)+uint64(c.length) > uint64(b.length) ||
 		int(c.PathID) >= len(b.part.paths) || (c.flags&flagSparse == 0) != (c.Count == b.Rows) ||
 		(c.flags&flagSharedPresence != 0 && uint64(c.presenceOff)+uint64(c.presence) > uint64(b.length)) ||
 		(c.hasInlinePresence() &&
 			(c.enc == encDict && c.presence > c.head || c.flags&flagPaged != 0 && c.presence > c.front)) ||
-		c.flags&flagIndexed != 0 && !c.splitIndex() {
+		!indexOK {
 		*c = ColumnRef{PathID: c.PathID, Kind: c.Kind, bad: true}
 	}
 
@@ -2288,6 +2671,12 @@ func (p *Part) ForgetReadAhead() {
 		for j := range p.groups[i].advised {
 			p.groups[i].advised[j].Store(0)
 		}
+		for j := range p.groups[i].wordDirsAdvised {
+			p.groups[i].wordDirsAdvised[j].Store(0)
+		}
+		for j := range p.groups[i].wordListsAdvised {
+			p.groups[i].wordListsAdvised[j].Store(0)
+		}
 	}
 	for i := range p.dirAdvised {
 		p.dirAdvised[i].Store(0)
@@ -2512,7 +2901,12 @@ func (b *Block) Ahead(wants []Want) {
 				continue
 			}
 			if ref.index > 0 && want.Use != UseValues && want.Use != UsePresence && want.Use != UseLengths {
-				if want.Use == UseCounts {
+				if p.hasGroupWordIndex() {
+					b.aheadGroupWordDirs(ref)
+					if want.Use != UseCounts && ref.wordListsLen <= aheadFullIndexListsMax {
+						b.aheadGroupWordLists(ref)
+					}
+				} else if want.Use == UseCounts {
 					b.spans = b.indexDirSpans(b.spans, ref)
 				} else {
 					b.spans = b.indexReadSpans(b.spans, ref)

@@ -44,6 +44,12 @@ func TestListedBlocksAskForTheirIndexAlone(t *testing.T) {
 		for k, c := range u.Columns {
 			if k.Path == "msg" {
 				text += c.ChunkBytes
+				if a := c.Sections["index.directory"]; a != nil {
+					text -= a.Bytes
+				}
+				if a := c.Sections["index.lists"]; a != nil {
+					text -= a.Bytes
+				}
 			}
 		}
 	}

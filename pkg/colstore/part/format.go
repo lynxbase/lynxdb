@@ -11,7 +11,9 @@ import (
 //	header   magic "LXPT" (4B), version 1 (4B)
 //	blocks   each: the presence sections that its sparse columns share,
 //	         column chunks; behind the last block of a filter group, the
-//	         group's token filters in stripes
+//	         group's token filters in stripes, followed by contiguous
+//	         GroupWordDirs and GroupWordLists runs when IncompatGroupWordIndex
+//	         is set
 //	dicts    the dictionaries of the string columns that blocks store as
 //	         codes of them (optional, IncompatPartDict)
 //	dirs     the column directory of every block
@@ -52,20 +54,29 @@ const (
 	filterEntrySize = 16
 	// offset and length of the group's stripes, and their number.
 	groupEntrySize = 20
+	// Under IncompatGroupWordIndex, each group entry also records the offset
+	// and length of its contiguous GroupWordDirs and GroupWordLists runs.
+	groupEntryWordIndexSize = 52
 	// A filter page begins with its checksum, in the room of a filter block,
 	// and holds pageBlocks filter blocks; a probe verifies the pages it
 	// reads and nothing else.
 	filterPage = 4096
 	pageBlocks = filterPage/tokenfilter.BlockBytes - 1
 	// A group of filterStripes stripes takes blocks until their filters
-	// reach filterGroupBytes, the most a writer holds, one of fewer stripes
-	// until they reach the same share of it, and any at most
-	// filterGroupBlocks. A page fault on a mapped file reads 64 KiB to
-	// either side by default, which a stripe is to fit in: filterGroupBytes
-	// over filterStripes is 48 KiB.
+	// reach filterGroupBytes, the most a Tier-0 writer holds, one of fewer
+	// stripes until they reach the same share of it, and any at most
+	// filterGroupBlocks. Tier-1+ compaction raises the limits to
+	// CompactFilterGroupBlocks / CompactFilterGroupBytes so a compacted part
+	// carries a single contiguous filter group (<= 192 KiB/stripe at 128
+	// stripes, or up to maxFilterStripes stripes if configured > 24 MiB).
 	filterGroupBlocks = 128
 	filterGroupBytes  = 6 << 20
 	filterStripes     = 128
+	maxFilterStripes  = 256
+	// CompactFilterGroupBlocks and CompactFilterGroupBytes are the filter
+	// group limits used by Tier-1+ compaction writers.
+	CompactFilterGroupBlocks = 512
+	CompactFilterGroupBytes  = 24 << 20
 	// A block asks for the largest power of two of stripes that is at most
 	// one in filterRounding of the filter blocks of its filters, and at
 	// most filterStripes: rounding the cells of a filter to whole blocks
@@ -94,10 +105,12 @@ const (
 	// reuse the chunk length and checksum), so DecodePresence verifies
 	// presence without reading value bytes. The statistics of a paged chunk
 	// also hold the length and checksum of its front, the bytes before its
-	// pages, and those of a chunk that ends in an index of words the
-	// index's length (and, under CompatIndexDirLen, its trailing directory
-	// length), which the chunk length counts and the chunk checksum leaves
-	// out: the index has checksums of its own.
+	// pages, and those of an indexed column locate its WordIndex: under
+	// IncompatGroupWordIndex, (wordDirOff, wordDirLen, wordListsOff,
+	// wordListsLen) relative to its group's GroupWordDirs and GroupWordLists
+	// runs; on legacy inline parts, the trailing index's length (and, under
+	// CompatIndexDirLen, its directory length) counted in the chunk length
+	// and excluded from the chunk checksum.
 	dirEntrySize = 28
 )
 

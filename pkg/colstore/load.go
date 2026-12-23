@@ -468,6 +468,12 @@ func (l *Loader) mergeStagedGroup(partition int64, runs []stagedRun, srcs []*par
 		return nil
 	}
 	opts := l.s.opts.Part
+	if opts.FilterGroupBlocks == 0 {
+		opts.FilterGroupBlocks = part.CompactFilterGroupBlocks
+	}
+	if opts.FilterGroupBytes == 0 {
+		opts.FilterGroupBytes = part.CompactFilterGroupBytes
+	}
 	// Staged Tier-0 runs have no WordIndex and use FlushLevel: re-encode
 	// every block once with WordIndex, part Dictionary, and Part.Level.
 	opts.Stored = func(*part.Part) bool { return false }

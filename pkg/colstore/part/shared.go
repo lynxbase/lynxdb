@@ -1254,25 +1254,57 @@ type recodedChunk struct {
 	at               int
 	off, length, crc uint32
 	shared           bool
+	blockWordIdx     uint32
+	indexDir         uint32
+	indexLists       uint32
 }
 
-// copyChunks makes w.block the chunks of block i of src, which data holds
-// and ents describes: as they are when w shares no column of the block, and
-// otherwise one by one in their order, those of the columns that w shares
-// replaced by the codes that the plans give their strings: the codes of the
-// dictionary of src turned into those of w's, and the strings that the block
-// stores itself into the codes of the numbers that the plan gave them when
-// it read them. It notes in w.recoded where the chunks then lie.
-func (w *Writer) copyChunks(src *Part, i int, data, ents []byte) error {
+// copyChunks puts in w.block the bytes of block i of src that data holds
+// and ents describes: as they are when w shares no column of the block and
+// src does not carry inline WordIndexes to strip, and otherwise one by one in
+// their order, replacing shared columns with codes of w's plans and stripping
+// inline legacy WordIndexes into group staging buffers.
+func (w *Writer) copyChunks(src *Part, i int, data, ents, _ []byte) error {
 	w.recoded = w.recoded[:0]
-	recode := false
-	for at := 0; at < len(ents) && !recode; at += dirEntrySize {
+	srcGroupWordIndex := src.incompatFlags&IncompatGroupWordIndex != 0
+	recode, hasIndexed := false, false
+	for at := 0; at < len(ents); at += dirEntrySize {
 		id := binary.LittleEndian.Uint32(ents[at:])
-		recode = ents[at+5] == encShared || (w.planned > 0 && vec.Kind(ents[at+4]) == vec.KindString &&
-			uint64(id) < uint64(len(src.paths)) && w.plans[src.paths[id]] != nil)
+		if ents[at+6]&flagIndexed != 0 {
+			hasIndexed = true
+		}
+		if ents[at+5] == encShared || (w.planned > 0 && vec.Kind(ents[at+4]) == vec.KindString &&
+			uint64(id) < uint64(len(src.paths)) && w.plans[src.paths[id]] != nil) {
+			recode = true
+		}
 	}
-	if !recode {
+	if !recode && (!hasIndexed || srcGroupWordIndex) {
 		w.block = append(w.block[:0], data...)
+		if hasIndexed && !w.opts.NoTokenFilter {
+			b := &w.copiedBlock
+			if err := src.OpenBlock(i, b); err != nil {
+				return err
+			}
+			defer b.Release()
+			for k := 0; k < len(ents)/dirEntrySize; k++ {
+				e := ents[k*dirEntrySize:]
+				if e[6]&flagIndexed == 0 {
+					continue
+				}
+				ref := b.col(k)
+				if ref.bad || ref.index == 0 {
+					return ErrCorrupt
+				}
+				idxPlus1, dirLen, listsLen, err := w.copyWordIndex(src, i, ref, data)
+				if err != nil {
+					return err
+				}
+				w.recoded = append(w.recoded, recodedChunk{
+					at: k, off: ref.off, length: ref.length, crc: ref.crc,
+					blockWordIdx: idxPlus1, indexDir: dirLen, indexLists: listsLen,
+				})
+			}
+		}
 
 		return nil
 	}
@@ -1313,8 +1345,31 @@ func (w *Writer) copyChunks(src *Part, i int, data, ents []byte) error {
 			if e[5] == encShared {
 				return ErrCorrupt
 			}
+			rc := recodedChunk{at: int(k), off: uint32(start), length: length, crc: crc}
+			if e[6]&flagIndexed != 0 {
+				ref := b.col(int(k))
+				if ref.bad || ref.index == 0 {
+					return ErrCorrupt
+				}
+				if !srcGroupWordIndex {
+					if ref.length > length {
+						return ErrCorrupt
+					}
+					chunk = chunk[:ref.length]
+					rc.length = ref.length
+				}
+				if !w.opts.NoTokenFilter {
+					idxPlus1, dirLen, listsLen, err := w.copyWordIndex(src, i, ref, data)
+					if err != nil {
+						return err
+					}
+					rc.blockWordIdx = idxPlus1
+					rc.indexDir = dirLen
+					rc.indexLists = listsLen
+				}
+			}
 			w.block = append(w.block, chunk...)
-			w.recoded = append(w.recoded, recodedChunk{at: int(k), off: uint32(start), length: length, crc: crc})
+			w.recoded = append(w.recoded, rc)
 
 			continue
 		}
@@ -1373,12 +1428,12 @@ func (w *Writer) copyChunks(src *Part, i int, data, ents []byte) error {
 
 // patchCopied makes the directory entries ents of a copied block, whose
 // statistics stats holds, describe the chunks as copyChunks laid them out,
-// and returns the statistics of the copy: those of the block but for the
-// entries whose strings became codes, which have none. When src lacks
-// CompatIndexDirLen, any copied flagIndexed entry is upgraded in place with
-// its indexDirLen derived from the copied index trailer.
-func (w *Writer) patchCopied(src *Part, data, ents, stats []byte) ([]byte, error) {
+// and returns the statistics of the copy. Any copied flagIndexed entry is
+// rewritten to the co-located IncompatGroupWordIndex layout (or stripped when
+// w.opts.NoTokenFilter is set).
+func (w *Writer) patchCopied(src *Part, ents, stats []byte, dirEntriesEnd int) ([]byte, error) {
 	srcHasDirLen := src.compatFlags&CompatIndexDirLen != 0
+	srcGroupWordIndex := src.incompatFlags&IncompatGroupWordIndex != 0
 	converted := false
 	for _, rc := range w.recoded {
 		if rc.shared {
@@ -1386,24 +1441,27 @@ func (w *Writer) patchCopied(src *Part, data, ents, stats []byte) ([]byte, error
 			ents[rc.at*dirEntrySize+7], converted = 1, true
 		}
 	}
-	upgradeIndexDir := false
-	if !srcHasDirLen {
-		for at := 0; at < len(ents); at += dirEntrySize {
-			if ents[at+7] == 0 && ents[at+6]&flagIndexed != 0 {
-				upgradeIndexDir = true
+	hasIndexed := false
+	for at := 0; at < len(ents); at += dirEntrySize {
+		if ents[at+7] == 0 && ents[at+6]&flagIndexed != 0 {
+			hasIndexed = true
 
-				break
-			}
+			break
 		}
 	}
-	if converted || upgradeIndexDir {
-		// Rebuild statistics before overwriting entry offsets, lengths and
-		// checksums so inline encConst columns converted to encShared keep
-		// their presence length and checksum from the original entry, and
-		// legacy flagIndexed entries gain indexDirLen.
+	if converted || hasIndexed {
+		nEnts := len(ents) / dirEntrySize
+		rcOf := grow(w.order, nEnts)
+		for j := range rcOf {
+			rcOf[j] = -1
+		}
+		for idx, rc := range w.recoded {
+			rcOf[rc.at] = int32(idx)
+		}
+		w.order = rcOf
 		w.stats = w.stats[:0]
-		for at := 0; at < len(ents); at += dirEntrySize {
-			e := ents[at:]
+		for j := range nEnts {
+			e := ents[j*dirEntrySize:]
 			old := binary.LittleEndian.Uint32(e[24:])
 			binary.LittleEndian.PutUint32(e[24:], uint32(len(w.stats)))
 			if e[7] != 0 {
@@ -1415,7 +1473,7 @@ func (w *Writer) patchCopied(src *Part, data, ents, stats []byte) ([]byte, error
 					length: binary.LittleEndian.Uint32(e[16:]),
 					crc:    binary.LittleEndian.Uint32(e[20:]),
 				}
-				readStats(stats, old, &ref, srcHasDirLen)
+				readStats(stats, old, &ref, srcHasDirLen, srcGroupWordIndex)
 				e[5], e[6], e[7] = encShared, e[6]&(flagSparse|flagSharedPresence), 0
 				if e[6]&flagSparse != 0 {
 					if e[6]&flagSharedPresence != 0 {
@@ -1427,34 +1485,33 @@ func (w *Writer) patchCopied(src *Part, data, ents, stats []byte) ([]byte, error
 
 				continue
 			}
-			if !srcHasDirLen && e[6]&flagIndexed != 0 {
-				off := binary.LittleEndian.Uint32(e[12:])
-				length := binary.LittleEndian.Uint32(e[16:])
-				ref := ColumnRef{
-					Kind:   vec.Kind(e[4]),
-					enc:    e[5],
-					flags:  e[6],
-					off:    off,
-					length: length,
-					crc:    binary.LittleEndian.Uint32(e[20:]),
-				}
-				n := readStats(stats, old, &ref, false)
-				if n <= 0 || ref.bad || e[5] == encConst || ref.index < indexTrailer ||
-					uint64(off)+uint64(length) > uint64(len(data)) || ref.index > length {
+			if e[6]&flagIndexed != 0 {
+				prefixLen := statSize(stats, old, vec.Kind(e[4]), e[5], e[6]&^flagIndexed, srcHasDirLen, srcGroupWordIndex)
+				if prefixLen <= 0 {
 					return nil, ErrCorrupt
 				}
-				tr := data[off+length-indexTrailer : off+length]
-				listsLen := binary.LittleEndian.Uint32(tr[4:])
-				if listsLen > ref.index-indexTrailer {
+				w.stats = append(w.stats, stats[old:int(old)+prefixLen]...)
+				if w.opts.NoTokenFilter {
+					e[6] &^= flagIndexed
+
+					continue
+				}
+				rcIdx := rcOf[j]
+				if rcIdx < 0 || w.recoded[rcIdx].blockWordIdx == 0 {
 					return nil, ErrCorrupt
 				}
-				indexDirLen := ref.index - listsLen
-				w.stats = append(w.stats, stats[old:int(old)+n]...)
-				w.stats = binary.AppendUvarint(w.stats, uint64(indexDirLen))
+				rc := &w.recoded[rcIdx]
+				se := &w.blockWordEntries[rc.blockWordIdx-1]
+				se.dirPatchOff = uint32(dirEntriesEnd + len(w.stats))
+				w.stats = binary.LittleEndian.AppendUint32(w.stats, 0)
+				w.stats = binary.AppendUvarint(w.stats, uint64(rc.indexDir))
+				se.listsOffPatch = uint32(dirEntriesEnd + len(w.stats))
+				w.stats = binary.LittleEndian.AppendUint32(w.stats, 0)
+				w.stats = binary.AppendUvarint(w.stats, uint64(rc.indexLists))
 
 				continue
 			}
-			if n := statSize(stats, old, vec.Kind(e[4]), e[5], e[6], srcHasDirLen); n > 0 {
+			if n := statSize(stats, old, vec.Kind(e[4]), e[5], e[6], srcHasDirLen, srcGroupWordIndex); n > 0 {
 				w.stats = append(w.stats, stats[old:int(old)+n]...)
 			}
 		}

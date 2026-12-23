@@ -366,9 +366,6 @@ func (w *Writer) writeColumnsParallel(b *shred.Batch, cols []*shred.Column, rows
 	releaseHelpers()
 
 	finalLen := preIndexBlockLen
-	for tIdx := range results {
-		finalLen += results[tIdx].idxTo - results[tIdx].idxFrom
-	}
 	if cap(w.block) < finalLen {
 		grown := make([]byte, len(w.block), max(finalLen, cap(w.block)+cap(w.block)/2))
 		copy(grown, w.block)
@@ -385,12 +382,7 @@ func (w *Writer) writeColumnsParallel(b *shred.Batch, cols []*shred.Column, rows
 		w.block = append(w.block, wk.block[res.chunkFrom:res.chunkTo]...)
 		if res.idxTo > res.idxFrom {
 			idxBytes := wk.stats[res.idxFrom:res.idxTo]
-			idxLen := uint32(len(idxBytes))
-			w.block = append(w.block, idxBytes...)
-			ent.length += idxLen
-			ent.index = idxLen
-			ent.indexDir = indexDirLen(idxBytes)
-			ent.flags |= flagIndexed
+			w.stageBlockWordIndex(&ent, idxBytes)
 			indexed = true
 		}
 		w.ents = append(w.ents, ent)

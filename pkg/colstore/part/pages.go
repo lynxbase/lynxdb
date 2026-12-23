@@ -2,6 +2,7 @@ package part
 
 import (
 	"cmp"
+	"context"
 	"encoding/binary"
 	"hash/crc32"
 	"math/bits"
@@ -978,7 +979,14 @@ func (b *Block) AheadSearch(refs []*ColumnRef, indexStrings, indexVariants bool)
 			continue
 		}
 		if ref.index > 0 && (ref.Kind == vec.KindString && indexStrings || ref.Kind == vec.KindVariant && indexVariants) {
-			b.spans = b.indexReadSpans(b.spans, ref)
+			if p.hasGroupWordIndex() {
+				b.aheadGroupWordDirs(ref)
+				if ref.wordListsLen <= aheadFullIndexListsMax {
+					b.aheadGroupWordLists(ref)
+				}
+			} else {
+				b.spans = b.indexReadSpans(b.spans, ref)
+			}
 
 			continue
 		}
@@ -1078,5 +1086,148 @@ func (b *Block) aheadCodes(ref *ColumnRef) {
 	if b.part.readAhead != nil {
 		b.spans = b.codesSpans(b.spans[:0], ref)
 		b.advise(b.spans)
+	}
+}
+
+// AheadWordDirs advises the contiguous GroupWordDirs run for pathID in filter
+// group group (local mmap: one readAhead per indexed kind of pathID in group;
+// remote PartSource: PrefetchRanges). Safe to call on legacy parts (no-op).
+func (p *Part) AheadWordDirs(group int, pathID uint32) {
+	if !p.hasGroupWordIndex() || group < 0 || group >= len(p.groups) {
+		return
+	}
+	g := &p.groups[group]
+	if len(g.wordCols) == 0 {
+		return
+	}
+	remote := p.blocks == nil && p.source != nil
+	if p.readAhead == nil && !remote {
+		return
+	}
+	var ranges [2]ByteRange
+	nRanges := 0
+	for ci := range g.wordCols {
+		col := &g.wordCols[ci]
+		if col.pathID != pathID {
+			continue
+		}
+		word, bit := &g.wordDirsAdvised[ci>>6], uint64(1)<<(uint(ci)&63)
+		if word.Load()&bit != 0 {
+			continue
+		}
+		word.Or(bit)
+		if p.readAhead != nil {
+			p.readAhead(int(g.wordDirsOff+col.dirsOff), int(col.dirsLen))
+		} else if remote && nRanges < len(ranges) {
+			ranges[nRanges] = ByteRange{Off: int64(g.wordDirsOff + col.dirsOff), Len: int64(col.dirsLen)}
+			nRanges++
+		}
+	}
+	if remote && nRanges > 0 {
+		p.source.PrefetchRanges(context.Background(), ranges[:nRanges])
+	}
+}
+
+// aheadGroupWordDirs advises (local mmap) or pins (remote PartSource) the
+// contiguous GroupWordDirs run for ref's (pathID, kind) in the block's filter
+// group.
+func (b *Block) aheadGroupWordDirs(ref *ColumnRef) {
+	if b.noAhead {
+		return
+	}
+	p := b.part
+	if b.data != nil {
+		if p.readAhead == nil {
+			return
+		}
+		g := &p.groups[p.groupOf(b.index)]
+		ci, col := g.findWordCol(ref.PathID, ref.Kind)
+		if col == nil {
+			return
+		}
+		word, bit := &g.wordDirsAdvised[ci>>6], uint64(1)<<(uint(ci)&63)
+		if word.Load()&bit != 0 {
+			return
+		}
+		word.Or(bit)
+		p.readAhead(int(g.wordDirsOff+col.dirsOff), int(col.dirsLen))
+
+		return
+	}
+	if p.source != nil {
+		_, _ = b.pinGroupWordDirs(ref)
+	}
+}
+
+// aheadGroupWordLists advises (local mmap) or pins (remote PartSource) the
+// contiguous GroupWordLists run for a small single-section column in the
+// block's filter group.
+func (b *Block) aheadGroupWordLists(ref *ColumnRef) {
+	if b.noAhead {
+		return
+	}
+	p := b.part
+	g := &p.groups[p.groupOf(b.index)]
+	ci, col := g.findWordCol(ref.PathID, ref.Kind)
+	if col == nil {
+		return
+	}
+	if b.data != nil {
+		if p.readAhead == nil {
+			return
+		}
+		word, bit := &g.wordListsAdvised[ci>>6], uint64(1)<<(uint(ci)&63)
+		if word.Load()&bit != 0 {
+			return
+		}
+		word.Or(bit)
+		p.readAhead(int(g.wordListsOff+col.listsOff), int(col.listsLen))
+
+		return
+	}
+	if p.source != nil && col.listsLen <= uint64(p.maxReadSize()) {
+		_, _ = b.pinPartSpan(g.wordListsOff+col.listsOff, col.listsLen)
+	}
+}
+
+// advisePartSpans sorts and coalesces part-absolute byte ranges within
+// CoalesceGap, advising them on local mmap or pinning them on remote PartSource.
+func (b *Block) advisePartSpans(spans [][2]uint64) {
+	p := b.part
+	if b.noAhead || len(spans) == 0 {
+		return
+	}
+	remote := b.data == nil && p.source != nil
+	if p.readAhead == nil && !remote {
+		return
+	}
+	gap := uint64(p.coalesceGap())
+	slices.SortFunc(spans, func(x, y [2]uint64) int { return cmp.Compare(x[0], y[0]) })
+	if remote {
+		maxSpan := uint64(p.maxReadSize())
+		for i := 0; i < len(spans); {
+			from, to := spans[i][0], spans[i][1]
+			for i++; i < len(spans) && spans[i][0] <= to+gap; i++ {
+				nextTo := max(to, spans[i][1])
+				if maxSpan > 0 && nextTo-from > maxSpan {
+					break
+				}
+				to = nextTo
+			}
+			if to > from {
+				if _, err := b.pinPartSpan(from, to-from); err != nil {
+					return
+				}
+			}
+		}
+
+		return
+	}
+	for i := 0; i < len(spans); {
+		from, to := spans[i][0], spans[i][1]
+		for i++; i < len(spans) && spans[i][0] <= to+gap; i++ {
+			to = max(to, spans[i][1])
+		}
+		p.readAhead(int(from), int(to-from))
 	}
 }

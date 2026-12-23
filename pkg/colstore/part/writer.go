@@ -76,6 +76,12 @@ type Options struct {
 	// the caller's concurrency gate so block encoding and decoding can use
 	// idle cores when fewer range merges are running than cores allow.
 	AcquireCore func() (release func(), ok bool)
+	// FilterGroupBlocks caps blocks per filter group (default 128; Tier-1+
+	// compaction 512).
+	FilterGroupBlocks int
+	// FilterGroupBytes caps filter payload bytes per group (default 6 MiB;
+	// Tier-1+ compaction 24 MiB).
+	FilterGroupBytes int
 }
 
 // Writer encodes batches into a part, one block per batch.
@@ -121,9 +127,14 @@ type Writer struct {
 	copied int
 	// listed counts the blocks whose lists of words the writer built.
 	listed int
-	// groups holds the offset, length and stripe count of every filter
-	// group written.
-	groups []byte
+	// closedGroups holds the layout of every filter group written, and
+	// closedGroupCols holds per-group indexed column spans under
+	// IncompatGroupWordIndex.
+	closedGroups      []closedGroupEntry
+	closedGroupCols   []groupWordCol
+	hasGroupWordIndex bool
+	groupMem          mergeReservation
+	groupMemCapHit    bool
 	// filters holds an entry for every filter of the part, the last
 	// groupFilters of them for the group being built. That group has
 	// grouped blocks, whose filters take stripe filter blocks in every
@@ -317,6 +328,50 @@ type writerBuffers struct {
 	parTasks   []int
 	parOrder   []int
 	parResults []colEncodeResult
+
+	// Per-block and per-group staging buffers for co-located GroupWordDirs
+	// and GroupWordLists written behind each filter group.
+	blockWordDirBuf  []byte
+	blockWordListBuf []byte
+	blockWordEntries []stagedWordIndex
+	blockSecLens     []uint32
+	groupWordDirBuf  []byte
+	groupWordListBuf []byte
+	groupWordEntries []stagedWordIndex
+	groupSecLens     []uint32
+	groupWordOrder   []int32
+	groupDirtyBlocks []int32
+	groupSecCursor   []int
+}
+
+type closedGroupEntry struct {
+	off          uint64
+	size         uint64
+	stripes      uint32
+	wordDirsOff  uint64
+	wordDirsLen  uint64
+	wordListsOff uint64
+	wordListsLen uint64
+	colsFrom     int
+	colsTo       int
+}
+
+type stagedWordIndex struct {
+	blockIdx      int32
+	pathID        uint32
+	kind          vec.Kind
+	dirPatchOff   uint32
+	listsOffPatch uint32
+	dirFrom       int
+	dirTo         int
+	listsFrom     int
+	listsTo       int
+	secCount      uint8
+	hasCodesSec   bool
+	secTableOff   uint32
+	secLensFrom   int
+	finalDirOff   uint32
+	finalListsOff uint32
 }
 
 // ownedTokens names a column that gets a filter of its own and the end of
@@ -363,6 +418,10 @@ func resetWriterBuffers(b *writerBuffers, limit int) bool {
 		cap(b.dictBytes)+cap(b.filterData)+cap(b.pages)+8*(cap(b.tokenKeys)+cap(b.ngramKeys))+
 		b.colNgrams.CapBytes()+b.sharedNgrams.CapBytes()+
 		cap(b.dictw.pending)+cap(b.dictw.otherData)+
+		cap(b.blockWordDirBuf)+cap(b.blockWordListBuf)+cap(b.groupWordDirBuf)+cap(b.groupWordListBuf)+
+		4*(cap(b.blockSecLens)+cap(b.groupSecLens)+cap(b.groupWordOrder)+cap(b.groupDirtyBlocks))+
+		8*cap(b.groupSecCursor)+
+		80*(cap(b.blockWordEntries)+cap(b.groupWordEntries))+
 		b.ix.held() <= limit
 }
 
@@ -395,14 +454,17 @@ type dirEntry struct {
 	// its chunk before the pages and their checksum, which reads of some of
 	// the pages, or of the codes alone, check in place of the whole chunk.
 	front, frontCRC uint32
-	// index is the bytes of the index of words that ends the chunk, and
-	// indexDir is its trailing directory bytes.
-	index    uint32
-	indexDir uint32
-	minI     int64
-	maxI     int64
-	minF     float64
-	maxF     float64
+	// index is the total WordIndex bytes, indexDir its directory bytes,
+	// indexLists its lists bytes, and blockWordIdx is its 1-based index in
+	// w.blockWordEntries while the block is being built.
+	index        uint32
+	indexDir     uint32
+	indexLists   uint32
+	blockWordIdx uint32
+	minI         int64
+	maxI         int64
+	minF         float64
+	maxF         float64
 	// constVal aliases batch memory, which outlives the block being built.
 	constVal  []byte
 	constBits uint64
@@ -436,9 +498,23 @@ func (w *Writer) Reset(out io.Writer, opts Options) {
 	w.rows, w.raw, w.minT, w.maxT = 0, 0, 0, 0
 	clear(w.sums)
 	w.sums = w.sums[:0]
-	w.groups, w.filters, w.filterData = w.groups[:0], w.filters[:0], w.filterData[:0]
+	w.closedGroups, w.closedGroupCols, w.filters, w.filterData = w.closedGroups[:0], w.closedGroupCols[:0], w.filters[:0], w.filterData[:0]
+	w.hasGroupWordIndex = false
+	w.groupMem.release(w.groupMem.bytes)
+	w.groupMem = mergeReservation{budget: opts.DictionaryBudget}
+	w.groupMemCapHit = false
+	w.resetBlockWordIndexes()
+	w.groupWordDirBuf, w.groupWordListBuf = w.groupWordDirBuf[:0], w.groupWordListBuf[:0]
+	w.groupWordEntries, w.groupSecLens = w.groupWordEntries[:0], w.groupSecLens[:0]
 	w.groupFilters, w.grouped, w.stripe, w.verifiedGroup = 0, 0, 0, nil
-	w.groupBlocks, w.groupBytes, w.stripes, w.fixedStripes = filterGroupBlocks, filterGroupBytes, 0, 0
+	w.groupBlocks, w.groupBytes = opts.FilterGroupBlocks, opts.FilterGroupBytes
+	if w.groupBlocks <= 0 {
+		w.groupBlocks = filterGroupBlocks
+	}
+	if w.groupBytes <= 0 {
+		w.groupBytes = filterGroupBytes
+	}
+	w.stripes, w.fixedStripes = 0, 0
 	w.columnBytes, w.pagedFrom, w.pageBytes = filterColumnBytes, pagedFrom, pageBytes
 	w.blobs.codec, w.blobs.level = CodecZstd, opts.Level
 	w.values.codec, w.values.level = opts.Codec, opts.Level
@@ -482,6 +558,7 @@ func (w *Writer) WriteBatch(b *shred.Batch) error {
 	rows := b.Rows
 	w.blockRows = rows
 	w.resetIndexes()
+	w.resetBlockWordIndexes()
 	w.block = w.block[:0]
 	w.ents = w.ents[:0]
 	w.tokens.Reset()
@@ -541,14 +618,17 @@ func (w *Writer) WriteBatch(b *shred.Batch) error {
 		w.filterBlock(entry[:])
 	}
 	w.appendNumRanges(mergeNumRanges(w.blockNumRanges))
+	dirBase := uint32(len(w.dirs))
+	blockIdx := int32(len(w.index) / indexEntrySize)
 	// The block lies behind the group that its filters may have closed.
 	binary.LittleEndian.PutUint64(entry[20:], w.off)
-	binary.LittleEndian.PutUint32(entry[40:], uint32(len(w.dirs)))
+	binary.LittleEndian.PutUint32(entry[40:], dirBase)
 	binary.LittleEndian.PutUint32(entry[44:], uint32(len(dir)))
 	binary.LittleEndian.PutUint32(entry[48:], crc32.Checksum(dir, castagnoli))
 	w.index = append(w.index, entry[:]...)
 	w.dirs = append(w.dirs, dir...)
 	w.block = w.block[:blockLen]
+	w.promoteBlockWordIndexes(blockIdx, dirBase)
 	if w.opts.Ordered {
 		w.e.tmp = appendEdgeKey(w.e.tmp[:0], b, w.opts.SortKey, false)
 		w.keys = binary.AppendUvarint(w.keys, uint64(len(w.e.tmp)))
@@ -575,7 +655,7 @@ func (w *Writer) WriteBatch(b *shred.Batch) error {
 // startFilters names in a block's index entry the group being built and the
 // first of the block's filters.
 func (w *Writer) startFilters(entry []byte, first int) {
-	binary.LittleEndian.PutUint32(entry[32:], uint32(len(w.groups)/groupEntrySize))
+	binary.LittleEndian.PutUint32(entry[32:], uint32(len(w.closedGroups)))
 	binary.LittleEndian.PutUint32(entry[36:], uint32(first))
 	w.grouped++
 }
@@ -666,7 +746,7 @@ func (w *Writer) filterBlock(entry []byte) {
 	}
 	// The cells of a filter are a power of two, and so are the stripes
 	// that cut them.
-	stripes := min(1<<(bits.Len(uint(total/filterRounding|1))-1), filterStripes)
+	stripes := min(1<<(bits.Len(uint(total/filterRounding|1))-1), w.maxStripes())
 	if w.fixedStripes > 0 {
 		stripes = 1 << (bits.Len(uint(w.fixedStripes)) - 1)
 	}
@@ -746,10 +826,60 @@ const groupFlush = 1 << 20
 
 var filterPad [filterPage]byte
 
-// closeGroup writes the filters of the group being built, striped, once the
-// group is full or, with last set, whatever it holds.
+// maxStripes returns the stripe cap for the writer's configured filter group
+// byte budget: 128 stripes up to CompactFilterGroupBytes (24 MiB) and 256
+// stripes when configured above 24 MiB.
+func (w *Writer) maxStripes() int {
+	if w.groupBytes > CompactFilterGroupBytes {
+		return maxFilterStripes
+	}
+
+	return filterStripes
+}
+
+func (w *Writer) groupStageBytes() int64 {
+	return int64(len(w.filterData) + len(w.groupWordDirBuf) + len(w.groupWordListBuf))
+}
+
+func (w *Writer) reserveGroupMem() {
+	if w.groupMem.budget == nil {
+		return
+	}
+	need := w.groupStageBytes()
+	if need <= w.groupMem.bytes {
+		return
+	}
+	if !w.groupMem.take(need - w.groupMem.bytes) {
+		w.groupMemCapHit = true
+	}
+}
+
+func (w *Writer) groupShouldClose(last bool) bool {
+	if w.grouped == 0 {
+		return false
+	}
+	if last || w.grouped >= w.groupBlocks || w.groupMemCapHit {
+		return true
+	}
+	if len(w.filterData) >= w.groupBytes/w.maxStripes()*w.stripes {
+		return true
+	}
+	wordBytes := len(w.groupWordDirBuf) + len(w.groupWordListBuf)
+	if len(w.groupWordDirBuf) >= 1<<30 || len(w.groupWordListBuf) >= 1<<30 || wordBytes >= 2*w.groupBytes {
+		return true
+	}
+	if w.opts.MergeBytes > 0 && w.groupStageBytes() >= max(int64(w.groupBytes), w.opts.MergeBytes) {
+		return true
+	}
+
+	return false
+}
+
+// closeGroup writes the filters of the group being built, striped, followed by
+// its contiguous GroupWordDirs and GroupWordLists runs, once the group is full
+// or, with last set, whatever it holds.
 func (w *Writer) closeGroup(last bool) {
-	if w.grouped == 0 || (!last && w.grouped < w.groupBlocks && len(w.filterData) < w.groupBytes/filterStripes*w.stripes) {
+	if !w.groupShouldClose(last) {
 		return
 	}
 	blocks := int(w.stripe) * w.stripes
@@ -757,9 +887,11 @@ func (w *Writer) closeGroup(last bool) {
 	if size >= filterAligned {
 		w.write(filterPad[:-w.off&(filterPage-1)])
 	}
-	w.groups = binary.LittleEndian.AppendUint64(w.groups, w.off)
-	w.groups = binary.LittleEndian.AppendUint64(w.groups, uint64(size))
-	w.groups = binary.LittleEndian.AppendUint32(w.groups, uint32(w.stripes))
+	cg := closedGroupEntry{
+		off:     w.off,
+		size:    uint64(size),
+		stripes: uint32(w.stripes),
+	}
 
 	entries := w.filters[len(w.filters)-w.groupFilters*filterEntrySize:]
 	// In every stripe the pieces of one column's filters lie side by side,
@@ -806,7 +938,12 @@ func (w *Writer) closeGroup(last bool) {
 		}
 	}
 	w.writePages(pages)
-	w.pages, w.filterData, w.groupFilters, w.grouped, w.stripe = pages[:0], w.filterData[:0], 0, 0, 0
+	w.pages = pages[:0]
+	w.writeGroupWordIndexes(&cg)
+	w.closedGroups = append(w.closedGroups, cg)
+	w.filterData, w.groupFilters, w.grouped, w.stripe = w.filterData[:0], 0, 0, 0
+	w.groupMem.release(w.groupMem.bytes)
+	w.groupMemCapHit = false
 }
 
 // writePages writes filter pages after putting the checksum of each at its
@@ -846,7 +983,7 @@ func (w *Writer) joinGroup(src *Part, first, end int) {
 	}
 	stripes := w.fixedStripes
 	if stripes == 0 || common%stripes != 0 {
-		for stripes = min(common, filterStripes); common%stripes != 0; stripes-- {
+		for stripes = min(common, w.maxStripes()); common%stripes != 0; stripes-- {
 		}
 	}
 	if w.grouped > 0 && (common%w.stripes != 0 || stripes > 2*w.stripes) {
@@ -899,14 +1036,15 @@ func (w *Writer) copyBlock(src *Part, i int, pathMap []uint32, raw int, follows 
 	}
 	entries := size + int(n)*dirEntrySize
 
-	if err := w.copyChunks(src, i, data, dir[size:entries]); err != nil {
+	w.resetBlockWordIndexes()
+	if err := w.copyChunks(src, i, data, dir[size:entries], dir[entries:]); err != nil {
 		return err
 	}
 	newDir := len(w.block)
 	w.block = append(w.block, dir[:entries]...)
 	// Path ids are per part, and entries stay ordered by id and kind.
 	ents := w.block[newDir+size:]
-	stats, err := w.patchCopied(src, data, ents, dir[entries:])
+	stats, err := w.patchCopied(src, ents, dir[entries:], entries)
 	if err != nil {
 		return err
 	}
@@ -928,6 +1066,13 @@ func (w *Writer) copyBlock(src *Part, i int, pathMap []uint32, raw int, follows 
 		key := uint64(pathMap[id])<<8 | uint64(ents[at+4])
 		sorted = sorted && key >= prev
 		prev = key
+	}
+	for k := range w.blockWordEntries {
+		srcID := w.blockWordEntries[k].pathID
+		if uint64(srcID) >= uint64(len(pathMap)) || pathMap[srcID] == noPath {
+			return ErrCorrupt
+		}
+		w.blockWordEntries[k].pathID = pathMap[srcID]
 	}
 	if !sorted {
 		w.e.tmp = sortEntries(w.e.tmp[:0], ents)
@@ -972,15 +1117,18 @@ func (w *Writer) copyBlock(src *Part, i int, pathMap []uint32, raw int, follows 
 	} else {
 		w.appendNumRanges(nil)
 	}
+	dirBase := uint32(len(w.dirs))
+	blockIdx := int32(len(w.index) / indexEntrySize)
 	copy(entry[:20], e[:20])
 	binary.LittleEndian.PutUint64(entry[20:], w.off)
 	binary.LittleEndian.PutUint32(entry[28:], uint32(newDir))
-	binary.LittleEndian.PutUint32(entry[40:], uint32(len(w.dirs)))
+	binary.LittleEndian.PutUint32(entry[40:], dirBase)
 	binary.LittleEndian.PutUint32(entry[44:], uint32(len(w.block)-newDir))
 	binary.LittleEndian.PutUint32(entry[48:], crc32.Checksum(w.block[newDir:], castagnoli))
 	w.index = append(w.index, entry[:]...)
 	w.dirs = append(w.dirs, w.block[newDir:]...)
 	w.block = w.block[:newDir]
+	w.promoteBlockWordIndexes(blockIdx, dirBase)
 	w.keys = binary.AppendUvarint(w.keys, uint64(len(src.firstKeys[i])))
 	w.keys = append(w.keys, src.firstKeys[i]...)
 	if key := w.opts.SortKey; len(key) > 0 {
@@ -1893,6 +2041,7 @@ func (w *Writer) appendValues(slot int, data []byte, count int) {
 // appendDirectory writes the entries at a fixed size so that a reader can
 // find one column without decoding the others, then what varies in size.
 func (w *Writer) appendDirectory() {
+	dirEntriesEnd := uvarintLen(uint64(len(w.ents))) + len(w.ents)*dirEntrySize
 	w.block = binary.AppendUvarint(w.block, uint64(len(w.ents)))
 	w.stats = w.stats[:0]
 	for i := range w.ents {
@@ -1932,8 +2081,13 @@ func (w *Writer) appendDirectory() {
 			w.stats = binary.LittleEndian.AppendUint32(w.stats, e.frontCRC)
 		}
 		if e.flags&flagIndexed != 0 {
-			w.stats = binary.AppendUvarint(w.stats, uint64(e.index))
+			se := &w.blockWordEntries[e.blockWordIdx-1]
+			se.dirPatchOff = uint32(dirEntriesEnd + len(w.stats))
+			w.stats = binary.LittleEndian.AppendUint32(w.stats, 0)
 			w.stats = binary.AppendUvarint(w.stats, uint64(e.indexDir))
+			se.listsOffPatch = uint32(dirEntriesEnd + len(w.stats))
+			w.stats = binary.LittleEndian.AppendUint32(w.stats, 0)
+			w.stats = binary.AppendUvarint(w.stats, uint64(e.indexLists))
 		}
 		switch {
 		case e.enc != encConst || e.kind == vec.KindInt:
@@ -2039,6 +2193,7 @@ func (w *Writer) Close() error {
 		return w.err
 	}
 	defer w.dropPlans()
+	defer func() { w.groupMem.release(w.groupMem.bytes) }()
 
 	w.closeGroup(true)
 
@@ -2084,12 +2239,43 @@ func (w *Writer) Close() error {
 	fb.addRaw(secBlockIndex, secRequired, w.index)
 
 	// SEC_FILTERS (optional, present iff part has token filters)
-	if len(w.groups) > 0 {
-		filtBuf := make([]byte, 0, 2*binary.MaxVarintLen64+len(w.filters)+len(w.groups))
+	if len(w.closedGroups) > 0 {
+		entrySize := groupEntrySize
+		if w.hasGroupWordIndex {
+			entrySize = groupEntryWordIndexSize
+		}
+		filtBuf := make([]byte, 0, 2*binary.MaxVarintLen64+len(w.filters)+len(w.closedGroups)*entrySize+len(w.closedGroupCols)*24)
 		filtBuf = binary.AppendUvarint(filtBuf, uint64(len(w.filters)/filterEntrySize))
-		filtBuf = binary.AppendUvarint(filtBuf, uint64(len(w.groups)/groupEntrySize))
+		filtBuf = binary.AppendUvarint(filtBuf, uint64(len(w.closedGroups)))
 		filtBuf = append(filtBuf, w.filters...)
-		filtBuf = append(filtBuf, w.groups...)
+		for i := range w.closedGroups {
+			cg := &w.closedGroups[i]
+			filtBuf = binary.LittleEndian.AppendUint64(filtBuf, cg.off)
+			filtBuf = binary.LittleEndian.AppendUint64(filtBuf, cg.size)
+			filtBuf = binary.LittleEndian.AppendUint32(filtBuf, cg.stripes)
+			if w.hasGroupWordIndex {
+				filtBuf = binary.LittleEndian.AppendUint64(filtBuf, cg.wordDirsOff)
+				filtBuf = binary.LittleEndian.AppendUint64(filtBuf, cg.wordDirsLen)
+				filtBuf = binary.LittleEndian.AppendUint64(filtBuf, cg.wordListsOff)
+				filtBuf = binary.LittleEndian.AppendUint64(filtBuf, cg.wordListsLen)
+			}
+		}
+		if w.hasGroupWordIndex {
+			for i := range w.closedGroups {
+				cg := &w.closedGroups[i]
+				cols := w.closedGroupCols[cg.colsFrom:cg.colsTo]
+				filtBuf = binary.AppendUvarint(filtBuf, uint64(len(cols)))
+				for j := range cols {
+					col := &cols[j]
+					filtBuf = binary.AppendUvarint(filtBuf, uint64(col.pathID))
+					filtBuf = append(filtBuf, byte(col.kind))
+					filtBuf = binary.AppendUvarint(filtBuf, col.dirsOff)
+					filtBuf = binary.AppendUvarint(filtBuf, col.dirsLen)
+					filtBuf = binary.AppendUvarint(filtBuf, col.listsOff)
+					filtBuf = binary.AppendUvarint(filtBuf, col.listsLen)
+				}
+			}
+		}
 		fb.addCompressible(secFilters, 0, filtBuf, footerFiltersZstdMin, w.opts.Level)
 	}
 
@@ -2124,7 +2310,7 @@ func (w *Writer) Close() error {
 	}
 
 	// SEC_NUM_RANGES (optional, present when token filters are enabled and blocks exist)
-	if len(w.groups) > 0 && len(w.numRanges) > 0 {
+	if len(w.closedGroups) > 0 && len(w.numRanges) > 0 {
 		fb.addCompressible(secNumRanges, 0, w.numRanges, footerNumRangesZstdMin, w.opts.Level)
 	}
 
@@ -2138,7 +2324,7 @@ func (w *Writer) Close() error {
 
 	var compatFlags, incompatFlags uint64
 	compatFlags |= CompatColumnKinds | CompatIndexDirLen
-	if len(w.groups) > 0 && !w.opts.NoNgramFilter {
+	if len(w.closedGroups) > 0 && !w.opts.NoNgramFilter {
 		compatFlags |= CompatNgramFilters
 	}
 	if hasDicts {
@@ -2147,6 +2333,9 @@ func (w *Writer) Close() error {
 	}
 	if fb.anyZstd {
 		incompatFlags |= IncompatZstdFooter
+	}
+	if w.hasGroupWordIndex {
+		incompatFlags |= IncompatGroupWordIndex
 	}
 
 	eof := footerOff + footerLen + trailerSize

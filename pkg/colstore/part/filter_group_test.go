@@ -9,6 +9,7 @@ import (
 	"math/rand"
 	"reflect"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
@@ -996,4 +997,207 @@ func BenchmarkMayContainAnyTokenIn(b *testing.B) {
 		}
 		b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*blocks), "ns/block")
 	})
+}
+
+// buildIndexed512BlockPart writes nBlocks identical-schema blocks with two
+// indexed text columns ("body" and "message") using opts.
+func buildIndexed512BlockPart(tb testing.TB, nBlocks int, opts Options) []byte {
+	tb.Helper()
+	r := rand.New(rand.NewSource(221))
+	words := []string{"error", "warn", "timeout", "retry", "connect", "closed", "ok", "auth"}
+	b := shred.NewBatch(shred.Options{})
+	for i := range 256 {
+		var body, msg strings.Builder
+		if i%2 == 0 {
+			body.WriteString("error ")
+		}
+		fmt.Fprintf(&body, "%s %s svc-%d req-%06x ", words[i%len(words)], words[(i*3)%len(words)], i%16, r.Uint32())
+		for k := range 12 {
+			fmt.Fprintf(&body, "b%02d_%04x ", k, (i*13+k*7)&0xfff)
+		}
+		fmt.Fprintf(&msg, "%s msg-%d trace-%06x ", words[(i+1)%len(words)], i%32, r.Uint32())
+		for k := range 12 {
+			fmt.Fprintf(&msg, "m%02d_%04x ", k, (i*17+k*5)&0xfff)
+		}
+		doc := fmt.Sprintf(`{"k":"k%04d","body":%q,"message":%q}`, i, body.String(), msg.String())
+		if err := b.AddJSON([]byte(doc), int64(i+1)); err != nil {
+			tb.Fatal(err)
+		}
+	}
+	var buf bytes.Buffer
+	w := NewWriter(&buf, opts)
+	w.pagedFrom, w.columnBytes, w.pageBytes = 4096, 1024, 4096
+	for range nBlocks {
+		if err := w.WriteBatch(b); err != nil {
+			tb.Fatal(err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		tb.Fatal(err)
+	}
+
+	return buf.Bytes()
+}
+
+func TestCompact512BlockSingleGroupAndCoLocatedWordIndex(t *testing.T) {
+	t.Parallel()
+	const nBlocks = 512
+
+	// 1. Tier-1+ compaction defaults pack all 512 blocks into 1 contiguous filter group.
+	compactRaw := buildIndexed512BlockPart(t, nBlocks, Options{
+		FilterGroupBlocks: CompactFilterGroupBlocks,
+		FilterGroupBytes:  CompactFilterGroupBytes,
+	})
+	p, err := Open(compactRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.NumBlocks() != nBlocks {
+		t.Fatalf("NumBlocks = %d, want %d", p.NumBlocks(), nBlocks)
+	}
+	if len(p.groups) != 1 {
+		t.Fatalf("compacted 512-block part has %d filter groups, want 1", len(p.groups))
+	}
+	if p.IncompatFlags()&IncompatGroupWordIndex == 0 {
+		t.Fatal("expected IncompatGroupWordIndex set")
+	}
+	g := &p.groups[0]
+	if g.wordDirsLen == 0 || g.wordListsLen == 0 {
+		t.Fatalf("empty group word index runs: dirs=%d lists=%d", g.wordDirsLen, g.wordListsLen)
+	}
+	if g.wordDirsOff != g.off+g.size || g.wordListsOff != g.wordDirsOff+g.wordDirsLen {
+		t.Fatalf("group runs not contiguous behind FilterGroup: fg=[%d,+%d) dirs=[%d,+%d) lists=[%d,+%d)",
+			g.off, g.size, g.wordDirsOff, g.wordDirsLen, g.wordListsOff, g.wordListsLen)
+	}
+	bodyID, ok := p.PathID("body")
+	if !ok {
+		t.Fatal("missing body path")
+	}
+	msgID, ok := p.PathID("message")
+	if !ok {
+		t.Fatal("missing message path")
+	}
+	_, bodyCol := g.findWordCol(bodyID, vec.KindString)
+	_, msgCol := g.findWordCol(msgID, vec.KindString)
+	if bodyCol == nil || msgCol == nil {
+		t.Fatalf("missing groupWordCol: body=%v msg=%v", bodyCol, msgCol)
+	}
+
+	// Verify GroupWordDirs is strictly contiguous by (pathID, kind, blockIdx).
+	var blk Block
+	prevBodyEnd := bodyCol.dirsOff
+	prevMsgEnd := msgCol.dirsOff
+	for bi := range nBlocks {
+		if err := p.OpenBlock(bi, &blk); err != nil {
+			t.Fatal(err)
+		}
+		bref, ok := blk.Column(bodyID, vec.KindString)
+		if !ok || bref.index == 0 {
+			t.Fatalf("block %d: missing indexed body", bi)
+		}
+		if uint64(bref.wordDirOff) != prevBodyEnd {
+			t.Fatalf("block %d: body wordDirOff=%d, want contiguous %d", bi, bref.wordDirOff, prevBodyEnd)
+		}
+		prevBodyEnd += uint64(bref.indexDir)
+
+		mref, ok := blk.Column(msgID, vec.KindString)
+		if !ok || mref.index == 0 {
+			t.Fatalf("block %d: missing indexed message", bi)
+		}
+		if uint64(mref.wordDirOff) != prevMsgEnd {
+			t.Fatalf("block %d: message wordDirOff=%d, want contiguous %d", bi, mref.wordDirOff, prevMsgEnd)
+		}
+		prevMsgEnd += uint64(mref.indexDir)
+	}
+	if prevBodyEnd != bodyCol.dirsOff+bodyCol.dirsLen || prevMsgEnd != msgCol.dirsOff+msgCol.dirsLen {
+		t.Fatalf("dirs span mismatch: body=%d/%d msg=%d/%d",
+			prevBodyEnd, bodyCol.dirsOff+bodyCol.dirsLen, prevMsgEnd, msgCol.dirsOff+msgCol.dirsLen)
+	}
+
+	// Local SetReadAhead: UseCounts on body across all 512 blocks issues 1 readAhead call.
+	var asked [][2]int
+	p.SetReadAhead(func(off, n int) { asked = append(asked, [2]int{off, off + n}) })
+	p.ForgetReadAhead()
+	wantBodyDirs := [2]int{int(g.wordDirsOff + bodyCol.dirsOff), int(g.wordDirsOff + bodyCol.dirsOff + bodyCol.dirsLen)}
+	totalErrRows := 0
+	for bi := range nBlocks {
+		if err := p.OpenBlock(bi, &blk); err != nil {
+			t.Fatal(err)
+		}
+		blk.Ahead([]Want{{ID: bodyID, Use: UseCounts}})
+		ref, _ := blk.Column(bodyID, vec.KindString)
+		var x WordIndex
+		if ok, err := blk.WordIndex(ref, &x); err != nil || !ok {
+			t.Fatalf("block %d WordIndex: ok=%v err=%v", bi, ok, err)
+		}
+		if wi, found := x.Find([]byte("error")); found {
+			totalErrRows += x.Rows(wi)
+		}
+	}
+	if totalErrRows == 0 {
+		t.Fatal("expected positive error count")
+	}
+	if len(asked) != 1 || asked[0] != wantBodyDirs {
+		t.Fatalf("512-block UseCounts local readAhead = %v, want single [%v]", asked, wantBodyDirs)
+	}
+
+	// AheadWordDirs(0, msgID) advises message's GroupWordDirs in 1 call.
+	asked = asked[:0]
+	p.AheadWordDirs(0, msgID)
+	wantMsgDirs := [2]int{int(g.wordDirsOff + msgCol.dirsOff), int(g.wordDirsOff + msgCol.dirsOff + msgCol.dirsLen)}
+	if len(asked) != 1 || asked[0] != wantMsgDirs {
+		t.Fatalf("AheadWordDirs(0, msgID) = %v, want single [%v]", asked, wantMsgDirs)
+	}
+
+	// Verify AddUsage accounts for every byte with zero unaccounted regions.
+	var u Usage
+	if err := p.AddUsage(&u, anyPath); err != nil {
+		t.Fatal(err)
+	}
+	var sum int64
+	for name, n := range u.Regions {
+		if n < 0 || (n != 0 && (name == "blocks.unaccounted" || name == "directories.unaccounted" || name == "footer.unparsed")) {
+			t.Fatalf("region %s = %d", name, n)
+		}
+		sum += n
+	}
+	for k, c := range u.Columns {
+		sum += c.ChunkBytes + c.DirectoryBytes + c.FilterBytes
+		var secSum int64
+		for sname, a := range c.Sections {
+			if sname == "unparsed" {
+				t.Fatalf("col %v unparsed=%d", k, a.Bytes)
+			}
+			secSum += a.Bytes
+		}
+		if secSum != c.ChunkBytes {
+			t.Fatalf("col %v sections=%d != chunkBytes=%d", k, secSum, c.ChunkBytes)
+		}
+	}
+	if sum != int64(p.Size()) {
+		t.Fatalf("AddUsage total=%d != Part.Size=%d", sum, p.Size())
+	}
+
+	// 2. Tier-0 defaults keep 128-block groups (4 groups for 512 blocks).
+	tier0Raw := buildIndexed512BlockPart(t, nBlocks, Options{})
+	tp, err := Open(tier0Raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tp.groups) != 4 {
+		t.Fatalf("Tier-0 512-block part has %d filter groups, want 4", len(tp.groups))
+	}
+
+	// 3. FilterGroupBytes > 24 MiB unlocks 256 stripes when filter blocks justify it.
+	var wideBuf bytes.Buffer
+	wideW := NewWriter(&wideBuf, Options{
+		FilterGroupBlocks: CompactFilterGroupBlocks,
+		FilterGroupBytes:  32 << 20,
+	})
+	if wideW.maxStripes() != maxFilterStripes {
+		t.Fatalf("maxStripes for 32 MiB = %d, want %d", wideW.maxStripes(), maxFilterStripes)
+	}
+	if err := wideW.Close(); err != nil {
+		t.Fatal(err)
+	}
 }

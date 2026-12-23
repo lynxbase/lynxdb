@@ -227,8 +227,12 @@ func TestFlippedBytesOfIndexedPartsFailOrReadTheSame(t *testing.T) {
 				hot = append(hot, [2]int{at, at + int(ref.front) + 64})
 			}
 			if ref.index > 0 {
-				at := b.start + int(ref.off+ref.length)
-				hot = append(hot, [2]int{at, at + int(ref.index)})
+				dirS, dirE := testWordIndexDirSpan(p, &b, &ref)
+				hot = append(hot, [2]int{dirS, dirE})
+				lS, lE := testWordIndexListsSpan(p, &b, &ref)
+				if lE > lS {
+					hot = append(hot, [2]int{lS, lE})
+				}
 			}
 			if ref.flags&flagSharedPresence != 0 {
 				shared++

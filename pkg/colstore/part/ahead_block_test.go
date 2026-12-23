@@ -2,6 +2,7 @@ package part
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -78,27 +79,40 @@ func TestAheadAsksForWhatIsRead(t *testing.T) {
 			}
 			tried[dict] = true
 			at := b.start + int(ref.off)
-			chunk, end := at+int(ref.length), at+int(ref.length+ref.index)
-			dirStart := end - int(ref.indexDir)
-			if ref.indexDir == 0 || dirStart <= chunk {
-				t.Fatalf("expected indexDir < index, got indexDir=%d index=%d", ref.indexDir, ref.index)
+			chunk := at + int(ref.length)
+			g := &p.groups[p.groupOf(k)]
+			_, col := g.findWordCol(ref.PathID, ref.Kind)
+			if col == nil || ref.indexDir == 0 {
+				t.Fatalf("expected group word index col, got col=%v indexDir=%d", col, ref.indexDir)
 			}
-			lists := chunk
-			if !dict && ref.index-ref.indexDir > aheadFullIndexListsMax {
-				lists = dirStart
+			colDir := [2]int{int(g.wordDirsOff + col.dirsOff), int(g.wordDirsOff + col.dirsOff + col.dirsLen)}
+			colLists := [2]int{int(g.wordListsOff + col.listsOff), int(g.wordListsOff + col.listsOff + col.listsLen)}
+			wantLists := [][2]int{colDir}
+			if ref.wordListsLen <= aheadFullIndexListsMax {
+				wantLists = append(wantLists, colLists)
 			}
 			if dict {
-				lists = at + int(ref.head)
+				wantLists = append(wantLists, [2]int{at + int(ref.head), chunk})
 			}
+			wantBoth := [][2]int{colDir}
+			if ref.wordListsLen <= aheadFullIndexListsMax {
+				wantBoth = append(wantBoth, colLists)
+			}
+			wantBoth = append(wantBoth, [2]int{at, chunk})
 			for _, c := range []struct {
-				use      Use
-				from, to int
-			}{{UseValues, at, chunk}, {UseCounts, dirStart, end}, {UseLists, lists, end}, {UseBoth, at, end}} {
+				use  Use
+				want [][2]int
+			}{
+				{UseValues, [][2]int{{at, chunk}}},
+				{UseCounts, [][2]int{colDir}},
+				{UseLists, wantLists},
+				{UseBoth, wantBoth},
+			} {
 				p.ForgetReadAhead()
 				asked = asked[:0]
 				b.Ahead([]Want{{ID: ref.PathID, Use: c.use}})
-				if len(asked) != 1 || asked[0] != [2]int{c.from, c.to} {
-					t.Fatalf("dictionary %v, use %d: asked for %v, want [%d %d]", dict, c.use, asked, c.from, c.to)
+				if !slices.Equal(asked, c.want) {
+					t.Fatalf("dictionary %v, use %d: asked for %v, want %v", dict, c.use, asked, c.want)
 				}
 			}
 			// The reads of the lists ask for nothing that Ahead did not.
@@ -166,20 +180,29 @@ func TestAheadWordUsesSkipNonStringKinds(t *testing.T) {
 	if !ok || strRef.index == 0 {
 		t.Fatalf("expected indexed string column for msg, ok=%v ref=%+v", ok, strRef)
 	}
-	idxStart, idxEnd := b.start+int(strRef.off+strRef.length), b.start+int(strRef.off+strRef.length+strRef.index)
-	dirStart := idxEnd - int(strRef.indexDir)
+	g := &p.groups[p.groupOf(0)]
+	_, col := g.findWordCol(id, vec.KindString)
+	if col == nil {
+		t.Fatal("missing group word index col for msg")
+	}
+	colDir := [2]int{int(g.wordDirsOff + col.dirsOff), int(g.wordDirsOff + col.dirsOff + col.dirsLen)}
+	colLists := [2]int{int(g.wordListsOff + col.listsOff), int(g.wordListsOff + col.listsOff + col.listsLen)}
+	wantLists := [][2]int{colDir}
+	if strRef.wordListsLen <= aheadFullIndexListsMax {
+		wantLists = append(wantLists, colLists)
+	}
 	for _, tc := range []struct {
-		use      Use
-		from, to int
+		use  Use
+		want [][2]int
 	}{
-		{UseLists, idxStart, idxEnd},
-		{UseCounts, dirStart, idxEnd},
+		{UseLists, wantLists},
+		{UseCounts, [][2]int{colDir}},
 	} {
 		p.ForgetReadAhead()
 		asked = asked[:0]
 		b.Ahead([]Want{{ID: id, Use: tc.use}})
-		if len(asked) != 1 || asked[0] != [2]int{tc.from, tc.to} {
-			t.Fatalf("use %d advised %v, want [[%d %d]]", tc.use, asked, tc.from, tc.to)
+		if !slices.Equal(asked, tc.want) {
+			t.Fatalf("use %d advised %v, want %v", tc.use, asked, tc.want)
 		}
 	}
 }
@@ -326,16 +349,25 @@ func TestAheadSearchCoalescesAndSelectsPerColumnSpans(t *testing.T) {
 	}
 
 	// 4. Indexed string and variant columns obey indexStrings / indexVariants.
-	bodyIdx := [2]int{b.start + int(body.off+body.length), b.start + int(body.off+body.length+body.index)}
-	bodyChunk := [2]int{b.start + int(body.off), b.start + int(body.off+body.length)}
-	tagsIdx := [2]int{b.start + int(tags.off+tags.length), b.start + int(tags.off+tags.length+tags.index)}
-	tagsChunk := [2]int{b.start + int(tags.off), b.start + int(tags.off+tags.length)}
+	g := &p.groups[p.groupOf(0)]
+	_, bodyCol := g.findWordCol(body.PathID, body.Kind)
+	_, tagsCol := g.findWordCol(tags.PathID, tags.Kind)
+	bodyIdx := [][2]int{{int(g.wordDirsOff + bodyCol.dirsOff), int(g.wordDirsOff + bodyCol.dirsOff + bodyCol.dirsLen)}}
+	if body.wordListsLen <= aheadFullIndexListsMax {
+		bodyIdx = append(bodyIdx, [2]int{int(g.wordListsOff + bodyCol.listsOff), int(g.wordListsOff + bodyCol.listsOff + bodyCol.listsLen)})
+	}
+	bodyChunk := [][2]int{{b.start + int(body.off), b.start + int(body.off+body.length)}}
+	tagsIdx := [][2]int{{int(g.wordDirsOff + tagsCol.dirsOff), int(g.wordDirsOff + tagsCol.dirsOff + tagsCol.dirsLen)}}
+	if tags.wordListsLen <= aheadFullIndexListsMax {
+		tagsIdx = append(tagsIdx, [2]int{int(g.wordListsOff + tagsCol.listsOff), int(g.wordListsOff + tagsCol.listsOff + tagsCol.listsLen)})
+	}
+	tagsChunk := [][2]int{{b.start + int(tags.off), b.start + int(tags.off+tags.length)}}
 
 	for _, tc := range []struct {
 		name                        string
 		ref                         *ColumnRef
 		indexStrings, indexVariants bool
-		want                        [2]int
+		want                        [][2]int
 	}{
 		{"string exact", body, true, true, bodyIdx},
 		{"string multi-word", body, true, false, bodyIdx},
@@ -347,8 +379,8 @@ func TestAheadSearchCoalescesAndSelectsPerColumnSpans(t *testing.T) {
 		p.ForgetReadAhead()
 		asked = asked[:0]
 		b.AheadSearch([]*ColumnRef{tc.ref}, tc.indexStrings, tc.indexVariants)
-		if len(asked) != 1 || asked[0] != tc.want {
-			t.Fatalf("%s: asked %v, want [%v]", tc.name, asked, tc.want)
+		if !slices.Equal(asked, tc.want) {
+			t.Fatalf("%s: asked %v, want %v", tc.name, asked, tc.want)
 		}
 	}
 }

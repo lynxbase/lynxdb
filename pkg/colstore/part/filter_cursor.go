@@ -15,6 +15,7 @@ type filterStripePin struct {
 	valid     bool
 	stripeIdx uint64
 	baseOff   uint64
+	endOff    uint64
 	view      SectionView
 }
 
@@ -90,17 +91,29 @@ func stripeByteRange(g *filterGroup, stripe uint64) (from, to uint64) {
 	return from, to
 }
 
-func (fc *FilterCursor) pinStripe(gi int, g *filterGroup, stripe uint64) (int, error) {
+func columnStripeByteRange(g *filterGroup, stripe, colFrom, colTo uint64) (from, to uint64) {
+	if colTo <= colFrom {
+		return stripeByteRange(g, stripe)
+	}
+	at := stripe * g.stripe
+	firstPage := (at + colFrom) / pageBlocks
+	endPage := (at+colTo-1)/pageBlocks + 1
+	from = g.off + firstPage*filterPage
+	to = g.off + min(endPage*filterPage, g.size)
+
+	return from, to
+}
+
+func (fc *FilterCursor) pinRange(gi int, g *filterGroup, stripe, from, to uint64) (int, error) {
 	if fc.groupIdx != gi {
 		fc.releasePins()
 		fc.groupIdx = gi
 	}
 	for i := range fc.pins {
-		if fc.pins[i].valid && fc.pins[i].stripeIdx == stripe {
+		if fc.pins[i].valid && fc.pins[i].baseOff <= from && fc.pins[i].endOff >= to {
 			return i, nil
 		}
 	}
-	from, to := stripeByteRange(g, stripe)
 	view, err := fc.p.source.PinRange(fc.context(), int64(from), int64(to-from))
 	if err != nil {
 		return -1, err
@@ -119,10 +132,17 @@ func (fc *FilterCursor) pinStripe(gi int, g *filterGroup, stripe uint64) (int, e
 		valid:     true,
 		stripeIdx: stripe,
 		baseOff:   from,
+		endOff:    to,
 		view:      view,
 	}
 
 	return slot, nil
+}
+
+func (fc *FilterCursor) pinStripeSpan(gi int, g *filterGroup, stripe, colFrom, colTo uint64) (int, error) {
+	from, to := columnStripeByteRange(g, stripe, colFrom, colTo)
+
+	return fc.pinRange(gi, g, stripe, from, to)
 }
 
 func (fc *FilterCursor) checkStripePages(slot int, g *filterGroup, n, size uint64) (int, error) {
@@ -153,12 +173,12 @@ func (fc *FilterCursor) checkStripePages(slot int, g *filterGroup, n, size uint6
 		if attempt == 0 {
 			if inv, ok := p.source.(RangeInvalidator); ok {
 				baseOff := pin.baseOff
-				length := uint64(len(pin.view.Data))
+				endOff := pin.endOff
 				stripe := pin.stripeIdx
 				pin.view.Release()
 				fc.pins[slot] = filterStripePin{}
-				inv.InvalidateRange(int64(baseOff), int64(length))
-				newSlot, err := fc.pinStripe(fc.groupIdx, g, stripe)
+				inv.InvalidateRange(int64(baseOff), int64(endOff-baseOff))
+				newSlot, err := fc.pinRange(fc.groupIdx, g, stripe, baseOff, endOff)
 				if err != nil {
 					return -1, err
 				}
@@ -201,7 +221,7 @@ func (fc *FilterCursor) cellMayContain(slot int, g *filterGroup, n, size, h uint
 	return tokenfilter.CellMayContain(cell, h, cells), nil
 }
 
-func (fc *FilterCursor) holds(gi int, g *filterGroup, f int, hashes []uint64) (bool, error) {
+func (fc *FilterCursor) holdsSpan(gi int, g *filterGroup, f int, hashes []uint64, colFrom, colTo uint64) (bool, error) {
 	p := fc.p
 	if p.blocks != nil {
 		return p.holds(g, f, hashes)
@@ -214,7 +234,7 @@ func (fc *FilterCursor) holds(gi int, g *filterGroup, f int, hashes []uint64) (b
 	size := pieces / perStripe
 	for _, h := range hashes {
 		stripe := uint64(tokenfilter.Block(h, stripes))
-		slot, err := fc.pinStripe(gi, g, stripe)
+		slot, err := fc.pinStripeSpan(gi, g, stripe, colFrom, colTo)
 		if err != nil {
 			return false, err
 		}
@@ -229,7 +249,11 @@ func (fc *FilterCursor) holds(gi int, g *filterGroup, f int, hashes []uint64) (b
 	return true, nil
 }
 
-func (fc *FilterCursor) holdsAny(gi int, g *filterGroup, f int, hashes []uint64) (bool, error) {
+func (fc *FilterCursor) holds(gi int, g *filterGroup, f int, hashes []uint64) (bool, error) {
+	return fc.holdsSpan(gi, g, f, hashes, 0, 0)
+}
+
+func (fc *FilterCursor) holdsAnySpan(gi int, g *filterGroup, f int, hashes []uint64, colFrom, colTo uint64) (bool, error) {
 	p := fc.p
 	if p.blocks != nil {
 		return p.holdsAny(g, f, hashes)
@@ -242,7 +266,7 @@ func (fc *FilterCursor) holdsAny(gi int, g *filterGroup, f int, hashes []uint64)
 	size := pieces / perStripe
 	for _, h := range hashes {
 		stripe := uint64(tokenfilter.Block(h, stripes))
-		slot, err := fc.pinStripe(gi, g, stripe)
+		slot, err := fc.pinStripeSpan(gi, g, stripe, colFrom, colTo)
 		if err != nil {
 			return false, err
 		}
@@ -257,20 +281,28 @@ func (fc *FilterCursor) holdsAny(gi int, g *filterGroup, f int, hashes []uint64)
 	return false, nil
 }
 
-func (fc *FilterCursor) holdsWithPrefixes(gi int, g *filterGroup, f int, hashes, prefixes []uint64) (bool, error) {
+func (fc *FilterCursor) holdsAny(gi int, g *filterGroup, f int, hashes []uint64) (bool, error) {
+	return fc.holdsAnySpan(gi, g, f, hashes, 0, 0)
+}
+
+func (fc *FilterCursor) holdsWithPrefixesSpan(gi int, g *filterGroup, f int, hashes, prefixes []uint64, colFrom, colTo uint64) (bool, error) {
 	if len(hashes) > 0 {
-		if may, err := fc.holds(gi, g, f, hashes); !may || err != nil {
+		if may, err := fc.holdsSpan(gi, g, f, hashes, colFrom, colTo); !may || err != nil {
 			return may, err
 		}
 	}
 	if len(prefixes) > 0 && fc.p.filters[f*filterEntrySize+6]&filterPrefix4 != 0 {
-		return fc.holds(gi, g, f, prefixes)
+		return fc.holdsSpan(gi, g, f, prefixes, colFrom, colTo)
 	}
 
 	return true, nil
 }
 
-func (fc *FilterCursor) holdsNgrams(gi int, g *filterGroup, f int, ngrams, chars []uint64) (bool, error) {
+func (fc *FilterCursor) holdsWithPrefixes(gi int, g *filterGroup, f int, hashes, prefixes []uint64) (bool, error) {
+	return fc.holdsWithPrefixesSpan(gi, g, f, hashes, prefixes, 0, 0)
+}
+
+func (fc *FilterCursor) holdsNgramsSpan(gi int, g *filterGroup, f int, ngrams, chars []uint64, colFrom, colTo uint64) (bool, error) {
 	if len(ngrams) == 0 {
 		return true, nil
 	}
@@ -279,10 +311,14 @@ func (fc *FilterCursor) holdsNgrams(gi int, g *filterGroup, f int, ngrams, chars
 			return true, nil
 		}
 
-		return fc.holds(gi, g, f, chars)
+		return fc.holdsSpan(gi, g, f, chars, colFrom, colTo)
 	}
 
-	return fc.holds(gi, g, f, ngrams)
+	return fc.holdsSpan(gi, g, f, ngrams, colFrom, colTo)
+}
+
+func (fc *FilterCursor) holdsNgrams(gi int, g *filterGroup, f int, ngrams, chars []uint64) (bool, error) {
+	return fc.holdsNgramsSpan(gi, g, f, ngrams, chars, 0, 0)
 }
 
 // MayContainToken reports whether any string of block i may contain hash.
@@ -436,7 +472,9 @@ func (fc *FilterCursor) MayContainProbeIn(i int, pathID uint32, kind vec.Kind, f
 	}
 	wantWords := len(fp.Hashes) > 0 || (len(fp.Prefixes) > 0 && p.filters[f*filterEntrySize+6]&filterPrefix4 != 0)
 	if wantWords {
-		may, err := fc.holdsWithPrefixes(gi, g, f, fp.Hashes, fp.Prefixes)
+		key := uint64(pathID)<<9 | uint64(kind)<<1
+		colFrom, colTo := p.columnSpan(g, key, pathID, kind, false)
+		may, err := fc.holdsWithPrefixesSpan(gi, g, f, fp.Hashes, fp.Prefixes, colFrom, colTo)
 		if !may || err != nil {
 			return may, err
 		}
@@ -446,8 +484,10 @@ func (fc *FilterCursor) MayContainProbeIn(i int, pathID uint32, kind vec.Kind, f
 		if fn < 0 {
 			return false, nil
 		}
+		key := uint64(pathID)<<9 | uint64(kind)<<1 | 1
+		colFrom, colTo := p.columnSpan(g, key, pathID, kind, true)
 
-		return fc.holdsNgrams(gi, g, fn, fp.Ngrams, fp.Chars)
+		return fc.holdsNgramsSpan(gi, g, fn, fp.Ngrams, fp.Chars, colFrom, colTo)
 	}
 
 	return true, nil
@@ -469,8 +509,10 @@ func (fc *FilterCursor) MayContainAnyTokenIn(i int, pathID uint32, kind vec.Kind
 	if f < 0 {
 		return false, nil
 	}
+	key := uint64(pathID)<<9 | uint64(kind)<<1
+	colFrom, colTo := p.columnSpan(g, key, pathID, kind, false)
 
-	return fc.holdsAny(gi, g, f, hashes)
+	return fc.holdsAnySpan(gi, g, f, hashes, colFrom, colTo)
 }
 
 // MayContainNumber reports whether any non-NoWords numeric column of block i
@@ -506,6 +548,8 @@ func (fc *FilterCursor) MayContainNumber(i int, n int64) (bool, error) {
 		hashes[1] = tokenfilter.NumberHash(nf)
 		k = 2
 	}
+	key := uint64(noPath)<<9 | uint64(vec.KindInt)<<1
+	colFrom, colTo := p.columnSpan(g, key, noPath, vec.KindInt, false)
 
-	return fc.holdsAny(gi, g, f, hashes[:k])
+	return fc.holdsAnySpan(gi, g, f, hashes[:k], colFrom, colTo)
 }

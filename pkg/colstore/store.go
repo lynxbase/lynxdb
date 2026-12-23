@@ -1787,6 +1787,12 @@ func (s *Store) mergeRuns(runs []sortedRun) (err error) {
 	}
 	n := mergeRangeCount(rows, runtime.GOMAXPROCS(0), len(runs), s.opts.BlockRows)
 	rm := &rangeMerges{s: s, srcs: srcs, runs: len(runs), opts: s.opts.Part}
+	if rm.opts.FilterGroupBlocks == 0 {
+		rm.opts.FilterGroupBlocks = part.CompactFilterGroupBlocks
+	}
+	if rm.opts.FilterGroupBytes == 0 {
+		rm.opts.FilterGroupBytes = part.CompactFilterGroupBytes
+	}
 	// Flushed runs have no lists of words, and may be at another level:
 	// their blocks are encoded again, not taken over as they are stored.
 	flushed := map[*part.Part]bool{}

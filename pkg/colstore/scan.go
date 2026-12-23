@@ -967,7 +967,7 @@ func (r *scanRun) open(worker int, b *part.Block, u *scanUnit) bool {
 
 		return false
 	}
-	defer b.Release()
+	defer b.ReleaseBlock()
 	r.read.Add(1)
 	if r.ctx.Err() != nil {
 		return false

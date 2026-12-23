@@ -270,14 +270,27 @@ func TestDamagedIndexesFail(t *testing.T) {
 	}
 	block--
 	at := b.start + int(target.off)
-	words, lists, _, _ := target.indexShape(b.data[target.off : target.off+target.length+target.index])
+	var tx WordIndex
+	if ok, err := b.WordIndex(&target, &tx); err != nil || !ok {
+		t.Fatalf("WordIndex: ok=%v err=%v", ok, err)
+	}
+	words := tx.Words()
+	dirS, dirE := testWordIndexDirSpan(p, &b, &target)
+	var listsAt int
+	if tx.Sections() >= 2 {
+		s0, e0 := tx.listSectionAbsSpan(0)
+		listsAt = int((s0 + e0) / 2)
+	} else {
+		lS, lE := testWordIndexListsSpan(p, &b, &target)
+		listsAt = (lS + lE) / 2
+	}
 	cases := []struct {
 		name string
 		at   int
 	}{
-		{"lists", at + int(target.length) + lists/2},
-		{"directory", at + int(target.length) + lists + 3},
-		{"trailer", at + int(target.length+target.index) - 1},
+		{"lists", listsAt},
+		{"directory", dirS + 3},
+		{"trailer", dirE - 1},
 		{"codes", at + int(target.head) + 1},
 		{"front", at + int(target.front) - 1},
 	}
@@ -399,7 +412,7 @@ func TestMergesKeepIndexesOverGroups(t *testing.T) {
 
 		return p
 	}
-	// index returns the bytes of the index of the line column of block i
+	// index returns the directory and lists bytes of the line column of block i
 	// of p and whether it ranges over groups.
 	index := func(p *Part, i int) ([]byte, bool) {
 		var b Block
@@ -415,8 +428,25 @@ func TestMergesKeepIndexesOverGroups(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		dirStart, dirEnd := testWordIndexDirSpan(p, &b, ref)
+		var out []byte
+		if x.Sections() >= 2 {
+			totalSecs := x.Sections()
+			if x.groups > 0 {
+				totalSecs++
+			}
+			for k := range totalSecs {
+				sOff, sEnd := x.listSectionAbsSpan(k)
+				out = append(out, p.data[sOff:sEnd]...)
+			}
+		} else {
+			lOff, lEnd := testWordIndexListsSpan(p, &b, ref)
+			out = append(out, p.data[lOff:lEnd]...)
+		}
+		// Directory bytes (mask out secTable offsets when comparing across groups).
+		out = append(out, p.data[dirStart:dirEnd]...)
 
-		return b.data[ref.off+ref.length : ref.off+ref.length+ref.index], x.groups > 0
+		return out, x.groups > 0
 	}
 	srcs := []*Part{build("a"), build("b")}
 	want, grouped := index(srcs[0], 0)
@@ -516,11 +546,11 @@ func TestIndexesOfAnotherUniverseAreCorrupt(t *testing.T) {
 				continue
 			}
 			data := slices.Clone(p.data)
-			ixb := data[b.start+int(ref.off+ref.length) : b.start+int(ref.off+ref.length+ref.index)]
-			_, lists, _, _ := ref.indexShape(ixb)
-			tr := ixb[len(ixb)-indexTrailer:]
+			dirStart, dirEnd := testWordIndexDirSpan(p, &b, &ref)
+			dirBuf := data[dirStart:dirEnd]
+			tr := dirBuf[len(dirBuf)-indexTrailer:]
 			binary.LittleEndian.PutUint32(tr[12:], uint32(b.Rows+1))
-			binary.LittleEndian.PutUint32(tr[24:], crc32.Checksum(ixb[lists:len(ixb)-4], castagnoli))
+			binary.LittleEndian.PutUint32(tr[24:], crc32.Checksum(dirBuf[:len(dirBuf)-4], castagnoli))
 			q, err := Open(data)
 			if err != nil {
 				t.Fatal(err)
@@ -786,7 +816,8 @@ func TestDamagedUnlistedSummaryAndLegacyIndex(t *testing.T) {
 
 	// Flipping a byte in the 80-byte summary fails the directory CRC.
 	corruptSummary := slices.Clone(p.data)
-	sumAt := b.start + int(ref.off+ref.length+ref.index) - indexTrailer - unlistedSummarySize/2
+	dirStart, dirEnd := testWordIndexDirSpan(p, &b, ref)
+	sumAt := dirEnd - indexTrailer - unlistedSummarySize/2
 	corruptSummary[sumAt] ^= 0x01
 	q, err := Open(corruptSummary)
 	if err != nil {
@@ -802,12 +833,11 @@ func TestDamagedUnlistedSummaryAndLegacyIndex(t *testing.T) {
 
 	// Setting both flagIndexComplete and flagIndexSummary fails even with a valid CRC.
 	bothFlags := slices.Clone(p.data)
-	ixb := bothFlags[b.start+int(ref.off+ref.length) : b.start+int(ref.off+ref.length+ref.index)]
-	_, lists, _, _ := ref.indexShape(ixb)
-	tr := ixb[len(ixb)-indexTrailer:]
+	dirBuf := bothFlags[dirStart:dirEnd]
+	tr := dirBuf[len(dirBuf)-indexTrailer:]
 	raw := binary.LittleEndian.Uint32(tr[16:])
 	binary.LittleEndian.PutUint32(tr[16:], raw|flagIndexComplete|flagIndexSummary)
-	binary.LittleEndian.PutUint32(tr[24:], crc32.Checksum(ixb[lists:len(ixb)-4], castagnoli))
+	binary.LittleEndian.PutUint32(tr[24:], crc32.Checksum(dirBuf[:len(dirBuf)-4], castagnoli))
 	q2, err := Open(bothFlags)
 	if err != nil {
 		t.Fatal(err)
@@ -844,11 +874,11 @@ func TestDamagedUnlistedSummaryAndLegacyIndex(t *testing.T) {
 		t.Fatalf("expected complete WordIndex: ok=%v err=%v complete=%v", ok, err, x.Complete())
 	}
 	legacy := slices.Clone(cp.data)
-	lixb := legacy[b.start+int(cref.off+cref.length) : b.start+int(cref.off+cref.length+cref.index)]
-	_, llists, _, _ := cref.indexShape(lixb)
-	ltr := lixb[len(lixb)-indexTrailer:]
+	ldirStart, ldirEnd := testWordIndexDirSpan(cp, &b, cref)
+	ldirBuf := legacy[ldirStart:ldirEnd]
+	ltr := ldirBuf[len(ldirBuf)-indexTrailer:]
 	binary.LittleEndian.PutUint32(ltr[16:], binary.LittleEndian.Uint32(ltr[16:])&indexGroupsMask)
-	binary.LittleEndian.PutUint32(ltr[24:], crc32.Checksum(lixb[llists:len(lixb)-4], castagnoli))
+	binary.LittleEndian.PutUint32(ltr[24:], crc32.Checksum(ldirBuf[:len(ldirBuf)-4], castagnoli))
 	lp, err := Open(legacy)
 	if err != nil {
 		t.Fatal(err)
@@ -1342,9 +1372,9 @@ func TestWordIndexMiniSectionCorruptionIsolation(t *testing.T) {
 	}
 
 	// Corrupt a byte strictly inside section 2.
-	sec2Off, sec2End := x.listSectionSpan(2)
+	sec2Off, sec2End := x.listSectionAbsSpan(2)
 	bad := slices.Clone(raw)
-	bad[b.start+int((sec2Off+sec2End)/2)] ^= 0x55
+	bad[(sec2Off+sec2End)/2] ^= 0x55
 	q, err := Open(bad)
 	if err != nil {
 		t.Fatal(err)
@@ -1382,9 +1412,9 @@ func TestWordIndexMiniSectionCorruptionIsolation(t *testing.T) {
 		t.Fatalf("expected grouped index with 2 <= S < 16, ok=%v err=%v S=%d", ok, err, x.Sections())
 	}
 	// Corrupt dedicated group-codes section: directory counts still work, list read fails.
-	codesOff, codesEnd := x.listSectionSpan(x.Sections())
+	codesOff, codesEnd := x.listSectionAbsSpan(x.Sections())
 	badCodes := slices.Clone(gRaw)
-	badCodes[b.start+int((codesOff+codesEnd)/2)] ^= 0x33
+	badCodes[(codesOff+codesEnd)/2] ^= 0x33
 	gcp, err := Open(badCodes)
 	if err != nil {
 		t.Fatal(err)
@@ -1405,8 +1435,7 @@ func TestWordIndexMiniSectionCorruptionIsolation(t *testing.T) {
 
 	// Out-of-range nibble in wordSec (with recomputed dirCRC) must fail buildSectionOffs with ErrCorrupt.
 	badNibble := slices.Clone(gRaw)
-	dirStart := b.start + int(gref.off+gref.length+gref.index-gref.indexDir)
-	dirEnd := b.start + int(gref.off+gref.length+gref.index)
+	dirStart, dirEnd := testWordIndexDirSpan(gp, &b, gref)
 	dirBuf := badNibble[dirStart:dirEnd]
 	wordBytes := int(binary.LittleEndian.Uint32(dirBuf[len(dirBuf)-indexTrailer+8:]))
 	words := int(binary.LittleEndian.Uint32(dirBuf[len(dirBuf)-indexTrailer:]))
@@ -1595,16 +1624,17 @@ func TestLegacyWordIndexAndCopyBlockUpgrade(t *testing.T) {
 		}
 	}
 
-	// 2. Merging a legacy part (CompatIndexDirLen unset, flagIndexed stats lacking indexDirLen)
-	// through copyBlock upgrades its directory stats to CompatIndexDirLen cleanly.
+	// 2. Merging a legacy inline part (without IncompatGroupWordIndex or
+	// CompatIndexDirLen) through copyBlock upgrades it to co-located
+	// IncompatGroupWordIndex cleanly.
 	srcPart := buildTuned(t, pagedDocs(16384), 16384, Options{Ordered: true, SortKey: []string{"ts"}}, smallPages)
-	legacyRaw := stripCompatIndexDirLen(t, srcPart.data)
+	legacyRaw := convertToLegacyInlinePart(t, srcPart.data, false)
 	lp, err := Open(legacyRaw)
 	if err != nil {
 		t.Fatalf("Open legacy part: %v", err)
 	}
-	if lp.CompatFlags()&CompatIndexDirLen != 0 {
-		t.Fatal("legacy part still has CompatIndexDirLen")
+	if lp.CompatFlags()&CompatIndexDirLen != 0 || lp.IncompatFlags()&IncompatGroupWordIndex != 0 {
+		t.Fatalf("legacy part unexpectedly sets compat/incompat flags: %#x / %#x", lp.CompatFlags(), lp.IncompatFlags())
 	}
 	checkIndexes(t, lp)
 
@@ -1623,8 +1653,8 @@ func TestLegacyWordIndexAndCopyBlockUpgrade(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open merged part: %v", err)
 	}
-	if mp.CompatFlags()&CompatIndexDirLen == 0 {
-		t.Fatal("merged part missing CompatIndexDirLen")
+	if mp.CompatFlags()&CompatIndexDirLen == 0 || mp.IncompatFlags()&IncompatGroupWordIndex == 0 {
+		t.Fatalf("merged part missing flags: compat=%#x incompat=%#x", mp.CompatFlags(), mp.IncompatFlags())
 	}
 	checkIndexes(t, mp)
 	var b Block
@@ -1652,21 +1682,58 @@ func TestLegacyWordIndexAndCopyBlockUpgrade(t *testing.T) {
 	}
 }
 
-// stripCompatIndexDirLen rewrites a part's block directories and trailer to
-// produce a valid legacy v1 part without CompatIndexDirLen (omitting the
-// indexDirLen uvarint from flagIndexed column stats).
-func stripCompatIndexDirLen(t *testing.T, raw []byte) []byte {
+func testWordIndexDirSpan(p *Part, b *Block, ref *ColumnRef) (start, end int) {
+	if p.hasGroupWordIndex() {
+		g := &p.groups[p.groupOf(b.index)]
+		start = int(g.wordDirsOff) + int(ref.wordDirOff)
+
+		return start, start + int(ref.indexDir)
+	}
+	end = b.start + int(ref.off+ref.length+ref.index)
+	if ref.indexDir > 0 {
+		return end - int(ref.indexDir), end
+	}
+
+	return b.start + int(ref.off+ref.length), end
+}
+
+func testWordIndexListsSpan(p *Part, b *Block, ref *ColumnRef) (start, end int) {
+	if p.hasGroupWordIndex() {
+		g := &p.groups[p.groupOf(b.index)]
+		start = int(g.wordListsOff) + int(ref.wordListsOff)
+
+		return start, start + int(ref.wordListsLen)
+	}
+	start = b.start + int(ref.off+ref.length)
+
+	return start, start + int(ref.index-ref.indexDir)
+}
+
+// convertToLegacyInlinePart rewrites a single-group IncompatGroupWordIndex part
+// back into a valid legacy inline LXPT v1 part (with WordIndex bytes trailing
+// each column chunk and 20-byte groupEntry records in SEC_FILTERS).
+func convertToLegacyInlinePart(t *testing.T, raw []byte, keepCompatIndexDirLen bool) []byte {
 	t.Helper()
 	p, err := Open(raw)
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Rebuild dirs without indexDirLen and patch SEC_BLOCK_INDEX dir offsets/CRCs
-	// plus SEC_TOTALS dirsLen and the 64-byte trailer.
+	if !p.hasGroupWordIndex() || len(p.groups) != 1 {
+		t.Fatalf("expected 1-group IncompatGroupWordIndex part, got has=%v groups=%d", p.hasGroupWordIndex(), len(p.groups))
+	}
+	var out []byte
+	out = append(out, raw[:headerSize]...)
 	var newDirs []byte
 	newIndex := slices.Clone(p.index)
 	for bi := range p.NumBlocks() {
 		e := p.index[bi*indexEntrySize:]
+		bStart := binary.LittleEndian.Uint64(e[20:])
+		bLen := binary.LittleEndian.Uint32(e[28:])
+		oldBlock := raw[bStart : bStart+uint64(bLen)]
+		var b Block
+		if err := p.OpenBlock(bi, &b); err != nil {
+			t.Fatal(err)
+		}
 		dir, err := p.directory(bi, e)
 		if err != nil {
 			t.Fatal(err)
@@ -1674,43 +1741,129 @@ func stripCompatIndexDirLen(t *testing.T, raw []byte) []byte {
 		n, head := binary.Uvarint(dir)
 		ents := slices.Clone(dir[head : head+int(n)*dirEntrySize])
 		oldStats := dir[head+int(n)*dirEntrySize:]
+
+		// Copy block body and append each flagIndexed column's [lists][dir] right
+		// after its chunk, shifting subsequent chunks.
+		newBlock := slices.Clone(oldBlock)
 		var newStats []byte
+		var shift uint32
+		type idxPatch struct {
+			j           int
+			off, length uint32
+		}
+		var patches []idxPatch
 		for j := range int(n) {
 			ent := ents[j*dirEntrySize:]
 			oldOff := binary.LittleEndian.Uint32(ent[24:])
 			binary.LittleEndian.PutUint32(ent[24:], uint32(len(newStats)))
-			ref := ColumnRef{
-				Kind:   vec.Kind(ent[4]),
-				enc:    ent[5],
-				flags:  ent[6],
-				off:    binary.LittleEndian.Uint32(ent[12:]),
-				length: binary.LittleEndian.Uint32(ent[16:]),
-				crc:    binary.LittleEndian.Uint32(ent[20:]),
+			ref := b.col(j)
+			if ref.bad {
+				t.Fatalf("block %d col %d: bad col", bi, j)
 			}
-			fullN := readStats(oldStats, oldOff, &ref, true)
-			if ref.bad || fullN <= 0 {
-				t.Fatalf("block %d col %d: bad stats", bi, j)
+			origOff := binary.LittleEndian.Uint32(ent[12:])
+			origLen := binary.LittleEndian.Uint32(ent[16:])
+			if ref.flags&flagIndexed == 0 {
+				patches = append(patches, idxPatch{j: j, off: origOff + shift, length: origLen})
+				sz := statSize(oldStats, oldOff, ref.Kind, ref.enc, ref.flags, true, true)
+				newStats = append(newStats, oldStats[oldOff:int(oldOff)+sz]...)
+
+				continue
 			}
-			if ref.flags&flagIndexed != 0 {
-				// Strip the trailing indexDirLen uvarint (flagIndexed is never encConst).
-				dirVarintLen := uvarintLen(uint64(ref.indexDir))
-				newStats = append(newStats, oldStats[oldOff:int(oldOff)+fullN-dirVarintLen]...)
+			// Reconstruct inline [lists][legacy dir].
+			var x WordIndex
+			if ok, err := b.WordIndex(ref, &x); err != nil || !ok {
+				t.Fatalf("WordIndex: ok=%v err=%v", ok, err)
+			}
+			dirS, dirE := testWordIndexDirSpan(p, &b, ref)
+			origDir := raw[dirS:dirE]
+			var listsBuf, legacyDir []byte
+			if x.secCount >= 2 {
+				totalSecs := int(x.secCount)
+				if x.hasCodesSec {
+					totalSecs++
+				}
+				for k := range totalSecs {
+					sOff, sEnd := x.listSectionAbsSpan(k)
+					listsBuf = append(listsBuf, raw[sOff:sEnd]...)
+				}
+				// Shrink 12-byte secTable entries back to legacy 8-byte entries.
+				tr := origDir[len(origDir)-indexTrailer:]
+				words := int(binary.LittleEndian.Uint32(tr[0:]))
+				wordBytes := int(binary.LittleEndian.Uint32(tr[8:]))
+				rawGroups := binary.LittleEndian.Uint32(tr[16:])
+				flags := rawGroups &^ indexGroupsMask
+				wordSecBytes := (words + 1) / 2
+				bucketsBytes := ((words + wordBucket - 1) / wordBucket) * 4
+				secTableStart := wordBytes + words*wordEntry + wordSecBytes + bucketsBytes
+				summaryBytes := 0
+				if flags&flagIndexSummary != 0 {
+					summaryBytes = unlistedSummarySize
+				}
+				secTableEnd := len(origDir) - indexTrailer - summaryBytes
+				legacyDir = append(legacyDir, origDir[:secTableStart]...)
+				legacySecStart := len(legacyDir)
+				legacyDir = append(legacyDir, byte(x.secCount))
+				for k := range totalSecs {
+					sl := binary.LittleEndian.Uint32(origDir[secTableStart+1+k*12+4:])
+					scrc := binary.LittleEndian.Uint32(origDir[secTableStart+1+k*12+8:])
+					legacyDir = binary.LittleEndian.AppendUint32(legacyDir, sl)
+					legacyDir = binary.LittleEndian.AppendUint32(legacyDir, scrc)
+				}
+				secTableCRC := crc32.Checksum(legacyDir[legacySecStart:], castagnoli)
+				legacyDir = append(legacyDir, origDir[secTableEnd:]...)
+				ltr := legacyDir[len(legacyDir)-indexTrailer:]
+				binary.LittleEndian.PutUint32(ltr[20:], secTableCRC)
+				binary.LittleEndian.PutUint32(ltr[24:], crc32.Checksum(legacyDir[:len(legacyDir)-4], castagnoli))
 			} else {
-				newStats = append(newStats, oldStats[oldOff:int(oldOff)+fullN]...)
+				lS, lE := testWordIndexListsSpan(p, &b, ref)
+				listsBuf = raw[lS:lE]
+				legacyDir = origDir
 			}
+			inlineIdx := append(append([]byte(nil), listsBuf...), legacyDir...)
+			insertAt := int(origOff + shift + origLen)
+			newBlock = slices.Insert(newBlock, insertAt, inlineIdx...)
+			patches = append(patches, idxPatch{j: j, off: origOff + shift, length: origLen + uint32(len(inlineIdx))})
+			shift += uint32(len(inlineIdx))
+
+			prefixLen := statSize(oldStats, oldOff, ref.Kind, ref.enc, ref.flags&^flagIndexed, true, true)
+			newStats = append(newStats, oldStats[oldOff:int(oldOff)+prefixLen]...)
+			newStats = binary.AppendUvarint(newStats, uint64(len(inlineIdx)))
+			if keepCompatIndexDirLen {
+				newStats = binary.AppendUvarint(newStats, uint64(len(legacyDir)))
+			}
+		}
+		for _, pt := range patches {
+			ent := ents[pt.j*dirEntrySize:]
+			binary.LittleEndian.PutUint32(ent[12:], pt.off)
+			binary.LittleEndian.PutUint32(ent[16:], pt.length)
 		}
 		var blkDir []byte
 		blkDir = binary.AppendUvarint(blkDir, n)
 		blkDir = append(blkDir, ents...)
 		blkDir = append(blkDir, newStats...)
 		ne := newIndex[bi*indexEntrySize:]
+		binary.LittleEndian.PutUint64(ne[20:], uint64(len(out)))
+		binary.LittleEndian.PutUint32(ne[28:], uint32(len(newBlock)))
 		binary.LittleEndian.PutUint32(ne[40:], uint32(len(newDirs)))
 		binary.LittleEndian.PutUint32(ne[44:], uint32(len(blkDir)))
 		binary.LittleEndian.PutUint32(ne[48:], crc32.Checksum(blkDir, castagnoli))
+		out = append(out, newBlock...)
 		newDirs = append(newDirs, blkDir...)
 	}
 
-	// Rebuild footer replacing SEC_BLOCK_INDEX and SEC_TOTALS.
+	// Copy single filter group bytes verbatim behind the blocks.
+	g := &p.groups[0]
+	if g.size >= filterAligned {
+		pad := (-uint64(len(out))) & (filterPage - 1)
+		out = append(out, make([]byte, pad)...)
+	}
+	newGroupOff := uint64(len(out))
+	out = append(out, raw[g.off:g.off+g.size]...)
+
+	newDirsOff := uint64(len(out))
+	out = append(out, newDirs...)
+
+	// Rebuild SEC_FILTERS with legacy 20-byte groupEntry and other TLV sections.
 	oldFooter := raw[p.footerOff : p.footerOff+p.footerLen]
 	descs, err := parseSectionTable(oldFooter, nil)
 	if err != nil {
@@ -1721,13 +1874,22 @@ func stripCompatIndexDirLen(t *testing.T, raw []byte) []byte {
 		switch d.id {
 		case secBlockIndex:
 			fb.addRaw(secBlockIndex, secRequired, newIndex)
+		case secFilters:
+			var filtBuf []byte
+			filtBuf = binary.AppendUvarint(filtBuf, uint64(len(p.filters)/filterEntrySize))
+			filtBuf = binary.AppendUvarint(filtBuf, 1)
+			filtBuf = append(filtBuf, p.filters...)
+			filtBuf = binary.LittleEndian.AppendUint64(filtBuf, newGroupOff)
+			filtBuf = binary.LittleEndian.AppendUint64(filtBuf, g.size)
+			filtBuf = binary.LittleEndian.AppendUint32(filtBuf, uint32(g.stripes))
+			fb.addRaw(secFilters, 0, filtBuf)
 		case secTotals:
 			var totals []byte
 			totals = binary.AppendUvarint(totals, p.Rows)
 			totals = binary.AppendUvarint(totals, p.RawBytes)
 			totals = binary.AppendUvarint(totals, zigzag(p.MinTime))
 			totals = binary.AppendUvarint(totals, zigzag(p.MaxTime))
-			totals = binary.AppendUvarint(totals, uint64(p.dirsOff))
+			totals = binary.AppendUvarint(totals, newDirsOff)
 			totals = binary.AppendUvarint(totals, uint64(len(newDirs)))
 			fb.addRaw(secTotals, secRequired, totals)
 		default:
@@ -1741,19 +1903,20 @@ func stripCompatIndexDirLen(t *testing.T, raw []byte) []byte {
 		}
 	}
 	newFooter := fb.finish(nil)
-	var out []byte
-	out = append(out, raw[:p.dirsOff]...)
-	out = append(out, newDirs...)
 	footerOff := uint64(len(out))
 	out = append(out, newFooter...)
 	eof := footerOff + uint64(len(newFooter)) + trailerSize
+	compat := p.compatFlags
+	if !keepCompatIndexDirLen {
+		compat &^= CompatIndexDirLen
+	}
 	var tr [trailerSize]byte
 	encodeTrailerV1(tr[:], trailerV1{
 		footerOff:       footerOff,
 		footerLen:       uint64(len(newFooter)),
-		hotTailOff:      computeHotTailOff(uint64(p.dirsOff), footerOff, eof),
-		compatFlags:     p.compatFlags &^ CompatIndexDirLen,
-		incompatFlags:   p.incompatFlags,
+		hotTailOff:      computeHotTailOff(newDirsOff, footerOff, eof),
+		compatFlags:     compat,
+		incompatFlags:   p.incompatFlags &^ IncompatGroupWordIndex,
 		footerCRC:       crc32.Checksum(newFooter, castagnoli),
 		tokenUnicodeVer: p.tokenUnicodeVer,
 		dirsCRC:         crc32.Checksum(newDirs, castagnoli),
@@ -1761,4 +1924,138 @@ func stripCompatIndexDirLen(t *testing.T, raw []byte) []byte {
 	out = append(out, tr[:]...)
 
 	return out
+}
+
+// TestGroupWordListsSectionTierOrderingAndCopyBlock verifies that multi-section
+// (S >= 4) posting lists across multiple blocks of a filter group are laid out
+// contiguously by (pathID, kind, sectionTier, blockIdx) in GroupWordLists, and
+// that copyBlock merges two multi-section parts into one group without
+// re-compressing while preserving every word, list, and Usage invariant.
+func TestGroupWordListsSectionTierOrderingAndCopyBlock(t *testing.T) {
+	t.Parallel()
+	buildSrc := func(partKey string, baseTS int64) *Part {
+		r := rand.New(rand.NewSource(baseTS))
+		var buf bytes.Buffer
+		w := NewWriter(&buf, Options{
+			Ordered: true,
+			SortKey: []string{"part"},
+		})
+		for bi := range 3 {
+			b := shred.NewBatch(shred.Options{})
+			for i := range 16384 {
+				var sb strings.Builder
+				sb.WriteString("error ")
+				if i%3 == 0 {
+					sb.WriteString("timeout ")
+				}
+				fmt.Fprintf(&sb, "tok%03d tok%03d tok%03d svc%d ", i%300, (i*7+bi)%300, (i*13+r.Intn(50))%300, i%25)
+				for k := range 4 {
+					fmt.Fprintf(&sb, "u%06x ", (i*31+k*997+bi*17)&0xfffff)
+				}
+				doc := fmt.Sprintf(`{"part":%q,"body":%q}`, partKey, sb.String())
+				if err := b.AddJSON([]byte(doc), baseTS+int64(bi*20000+i)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := w.WriteBatch(b); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		p, err := Open(buf.Bytes())
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		return p
+	}
+
+	s0 := buildSrc("a", 1_000_000)
+	s1 := buildSrc("b", 2_000_000)
+
+	var out bytes.Buffer
+	w := NewWriter(&out, Options{
+		Ordered:           true,
+		SortKey:           []string{"part"},
+		FilterGroupBlocks: CompactFilterGroupBlocks,
+		FilterGroupBytes:  CompactFilterGroupBytes,
+	})
+	if err := Merge(w, []*Part{s0, s1}, 16384); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if w.copied != 6 {
+		t.Fatalf("copied=%d, want 6", w.copied)
+	}
+	mp, err := Open(out.Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(mp.groups) != 1 {
+		t.Fatalf("merged groups=%d, want 1", len(mp.groups))
+	}
+	bodyID, _ := mp.PathID("body")
+	g := &mp.groups[0]
+	_, col := g.findWordCol(bodyID, vec.KindString)
+	if col == nil {
+		t.Fatal("missing body groupWordCol")
+	}
+
+	// Collect per-block WordIndex section descriptors and verify strictly
+	// ascending, gap-free (sectionTier, blockIdx) placement in GroupWordLists.
+	xs := make([]WordIndex, mp.NumBlocks())
+	maxTier := 0
+	for bi := range mp.NumBlocks() {
+		var blk Block
+		if err := mp.OpenBlock(bi, &blk); err != nil {
+			t.Fatal(err)
+		}
+		ref, _ := blk.Column(bodyID, vec.KindString)
+		if ok, err := blk.WordIndex(ref, &xs[bi]); err != nil || !ok {
+			t.Fatalf("block %d WordIndex: ok=%v err=%v", bi, ok, err)
+		}
+		if xs[bi].Sections() < 4 {
+			t.Fatalf("block %d expected >= 4 mini-sections, got %d", bi, xs[bi].Sections())
+		}
+		maxTier = max(maxTier, xs[bi].Sections())
+	}
+	cursor := col.listsOff
+	for tier := range maxTier {
+		for bi := range mp.NumBlocks() {
+			if tier >= xs[bi].Sections() {
+				continue
+			}
+			d := xs[bi].secDescs[tier]
+			if uint64(d.off) != cursor {
+				t.Fatalf("tier %d block %d: off=%d, want contiguous %d", tier, bi, d.off, cursor)
+			}
+			cursor += uint64(d.storedLen)
+		}
+	}
+	for bi := range mp.NumBlocks() {
+		if !xs[bi].hasCodesSec {
+			continue
+		}
+		d := xs[bi].secDescs[xs[bi].Sections()]
+		if uint64(d.off) != cursor {
+			t.Fatalf("codes tier block %d: off=%d, want contiguous %d", bi, d.off, cursor)
+		}
+		cursor += uint64(d.storedLen)
+	}
+	if cursor != col.listsOff+col.listsLen {
+		t.Fatalf("tier cursor ended at %d, want %d", cursor, col.listsOff+col.listsLen)
+	}
+
+	checkIndexes(t, mp)
+	var u Usage
+	if err := mp.AddUsage(&u, anyPath); err != nil {
+		t.Fatal(err)
+	}
+	if u.Regions["blocks.unaccounted"] != 0 || u.Regions["directories.unaccounted"] != 0 || u.Regions["footer.unparsed"] != 0 {
+		t.Fatalf("unaccounted bytes in merged multi-section part: %+v", u.Regions)
+	}
 }
