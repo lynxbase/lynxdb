@@ -361,8 +361,9 @@ Manage API keys on the server. `create`, `list`, `revoke` and `rotate-root` need
 
 | Subcommand | Flags | Description |
 |------------|-------|-------------|
-| `auth create` | `--name` (required), `--scope` (`full`; `ingest`, `query`, `admin`), `--expires` (`never`; `30d`, `90d`, `1y`, Go durations), `--description` | Create a key; the token is shown once |
-| `auth list` (alias `ls`) | | List keys: ID, name, scope, expiry, last use, age |
+| `auth create` | `--name` (required), `--scope` (`full`; `ingest`, `query`, `admin`), `--expires` (`never`; `30d`, `90d`, `1y`, Go durations), `--description`, `--max-concurrent` (`0` = server default) | Create a key; the token is shown once |
+| `auth list` (alias `ls`) | | List keys: ID, name, scope, max concurrent, expiry, last use, age |
+| `auth update <id>` | `--max-concurrent` (`0` = server default) | Update an API key's concurrency limit |
 | `auth revoke <id>` | `--yes`/`-y` | Revoke a key |
 | `auth rotate-root` | `--yes`/`-y` | Replace the root key and update saved credentials |
 | `auth status` | | Server, TLS mode and whether the current key authenticates |

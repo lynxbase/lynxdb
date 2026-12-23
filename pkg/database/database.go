@@ -81,12 +81,17 @@ type Config struct {
 	// MaxConcurrent bounds the queries that run at once; zero means no
 	// bound.
 	MaxConcurrent int
+	// MaxConcurrentPerKey sets the server-wide work-conserving per-key cap;
+	// zero leaves keys without an explicit override uncapped.
+	MaxConcurrentPerKey int
 	// MaxQueued caps the queries waiting for an execution slot; zero restores
 	// immediate rejection when MaxConcurrent is reached.
 	MaxQueued int
 	// QueueTimeout limits how long a query waits in the admission queue before
 	// failing with ErrQueryQueueTimeout; zero restores immediate rejection.
 	QueueTimeout time.Duration
+	// KeyQuota resolves per-key strict concurrency caps and names for FairQueueScheduler.
+	KeyQuota KeyQuotaProvider
 	// Scheduler optionally overrides the default FairQueueScheduler.
 	// Reserved for downstream open-core multi-tenant SLA/RBAC schedulers.
 	Scheduler AdmissionScheduler
@@ -200,10 +205,12 @@ func Open(cfg Config) (*DB, error) {
 			queryPool = cfg.RootPool.Query
 		}
 		fq := NewFairQueueScheduler(FairQueueConfig{
-			MaxConcurrent: cfg.MaxConcurrent,
-			MaxQueued:     cfg.MaxQueued,
-			QueueTimeout:  cfg.QueueTimeout,
-			QueryPool:     queryPool,
+			MaxConcurrent:       cfg.MaxConcurrent,
+			MaxConcurrentPerKey: cfg.MaxConcurrentPerKey,
+			MaxQueued:           cfg.MaxQueued,
+			QueueTimeout:        cfg.QueueTimeout,
+			KeyQuota:            cfg.KeyQuota,
+			QueryPool:           queryPool,
 		})
 		db.scheduler = fq
 		db.fastScheduler = fq
@@ -567,6 +574,13 @@ func (db *DB) QueuedQueries() int {
 // AdmissionStats returns a snapshot of the database's admission scheduler state.
 func (db *DB) AdmissionStats() AdmissionStats {
 	return db.scheduler.Stats()
+}
+
+// NotifyKeyQuotaChanged wakes queued waiters after an API key's concurrency cap changes.
+func (db *DB) NotifyKeyQuotaChanged() {
+	if db.fastScheduler != nil {
+		db.fastScheduler.NotifyKeyQuotaChanged()
+	}
 }
 
 // RootPool returns the server-wide memory pool hierarchy configured on db, or nil.

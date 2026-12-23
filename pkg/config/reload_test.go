@@ -14,6 +14,7 @@ func TestClassifyReloadChanges(t *testing.T) {
 	newCfg.Query.MaxMemory = 512 * MB
 	newCfg.Query.ResultCacheBytes = 64 * MB
 	newCfg.Query.MaxConcurrent = 64
+	newCfg.Query.MaxConcurrentPerKey = 16
 	newCfg.Query.MaxQueued = 256
 	newCfg.Query.QueueTimeout = Duration(20 * time.Second)
 	newCfg.Query.JobTTL = time.Hour
@@ -40,6 +41,7 @@ func TestClassifyReloadChanges(t *testing.T) {
 
 	assertContains(t, changes.RestartRequired, "retention")
 	assertContains(t, changes.RestartRequired, "query.max_concurrent")
+	assertContains(t, changes.RestartRequired, "query.max_concurrent_per_key")
 	assertContains(t, changes.RestartRequired, "query.max_queued")
 	assertContains(t, changes.RestartRequired, "query.queue_timeout")
 	assertContains(t, changes.RestartRequired, "query.job_ttl")

@@ -7,15 +7,16 @@ import (
 
 // AuthKeyInfo is the public representation of an API key (no token or hash).
 type AuthKeyInfo struct {
-	ID          string    `json:"id"`
-	Name        string    `json:"name"`
-	Prefix      string    `json:"prefix"`
-	Scope       string    `json:"scope"`
-	Description string    `json:"description,omitempty"`
-	ExpiresAt   time.Time `json:"expires_at,omitzero"`
-	IsRoot      bool      `json:"is_root"`
-	CreatedAt   time.Time `json:"created_at"`
-	LastUsedAt  time.Time `json:"last_used_at,omitzero"`
+	ID            string    `json:"id"`
+	Name          string    `json:"name"`
+	Prefix        string    `json:"prefix"`
+	Scope         string    `json:"scope"`
+	Description   string    `json:"description,omitempty"`
+	ExpiresAt     time.Time `json:"expires_at,omitzero"`
+	IsRoot        bool      `json:"is_root"`
+	MaxConcurrent int       `json:"max_concurrent,omitempty"`
+	CreatedAt     time.Time `json:"created_at"`
+	LastUsedAt    time.Time `json:"last_used_at,omitzero"`
 }
 
 // AuthCreatedKey is returned when a new key is created, including the one-time token.
@@ -38,10 +39,16 @@ type AuthRotatedKey struct {
 
 // CreateKeyInput holds parameters for creating a new API key.
 type CreateKeyInput struct {
-	Name        string `json:"name"`
-	Scope       string `json:"scope,omitempty"`
-	Description string `json:"description,omitempty"`
-	ExpiresIn   string `json:"expires_in,omitempty"`
+	Name          string `json:"name"`
+	Scope         string `json:"scope,omitempty"`
+	Description   string `json:"description,omitempty"`
+	ExpiresIn     string `json:"expires_in,omitempty"`
+	MaxConcurrent int    `json:"max_concurrent,omitempty"`
+}
+
+// UpdateKeyInput holds mutable fields for updating an existing API key.
+type UpdateKeyInput struct {
+	MaxConcurrent *int `json:"max_concurrent,omitempty"`
 }
 
 // AuthCreateKeyWithOpts creates a new API key with full options. Requires a root key.
@@ -68,6 +75,18 @@ func (c *Client) AuthListKeys(ctx context.Context) ([]AuthKeyInfo, error) {
 	}
 
 	return result.Keys, nil
+}
+
+// AuthUpdateKey updates mutable fields on an existing API key. Requires a root key.
+func (c *Client) AuthUpdateKey(ctx context.Context, id string, input UpdateKeyInput) (*AuthKeyInfo, error) {
+	var result AuthKeyInfo
+
+	_, err := c.doJSON(ctx, "PATCH", "/auth/keys/"+id, input, &result)
+	if err != nil {
+		return nil, err
+	}
+
+	return &result, nil
 }
 
 // AuthRevokeKey revokes an API key by ID. Requires a root key.

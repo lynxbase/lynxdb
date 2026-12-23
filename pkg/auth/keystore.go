@@ -40,6 +40,14 @@ type KeyStore struct {
 	closed bool
 	// dirty is set when a key was used since keys.json was last written.
 	dirty atomic.Bool
+	// quotaSnap holds an immutable snapshot of per-key concurrency caps and
+	// names for lock-free lookups on the query admission path.
+	quotaSnap atomic.Pointer[map[string]keyQuota]
+}
+
+type keyQuota struct {
+	maxConcurrent int
+	name          string
 }
 
 // storedKey is a key with its digest decoded and its last use updated
@@ -110,6 +118,7 @@ func OpenKeyStore(dir string) (*KeyStore, error) {
 		ks.keys = append(ks.keys, k)
 		ks.byID[k.ID] = k
 	}
+	ks.publishQuotaSnapshotLocked()
 
 	return ks, nil
 }
@@ -123,6 +132,9 @@ func loadKey(rec APIKey) (*storedKey, error) {
 	}
 	if !ValidScope(string(rec.Scope)) {
 		return nil, fmt.Errorf("key %q: invalid scope %q", rec.ID, rec.Scope)
+	}
+	if rec.MaxConcurrent < 0 {
+		return nil, fmt.Errorf("key %q: %w", rec.ID, ErrInvalidMaxConcurrent)
 	}
 	k := &storedKey{APIKey: rec}
 	if len(rec.SHA256) != hex.EncodedLen(sha256.Size) {
@@ -165,6 +177,9 @@ func (ks *KeyStore) CreateKey(name string, isRoot bool) (*CreatedKey, error) {
 // CreateKeyWithOpts generates a new API key with full configuration options.
 // The plaintext token is returned once and never stored.
 func (ks *KeyStore) CreateKeyWithOpts(opts CreateKeyOpts) (*CreatedKey, error) {
+	if opts.MaxConcurrent < 0 {
+		return nil, fmt.Errorf("auth.CreateKey: %w", ErrInvalidMaxConcurrent)
+	}
 	scope := opts.Scope
 	if scope == "" {
 		scope = ScopeFull
@@ -175,6 +190,7 @@ func (ks *KeyStore) CreateKeyWithOpts(opts CreateKeyOpts) (*CreatedKey, error) {
 	}
 	k.Description = opts.Description
 	k.ExpiresAt = opts.ExpiresAt
+	k.MaxConcurrent = opts.MaxConcurrent
 
 	ks.mu.Lock()
 	defer ks.mu.Unlock()
@@ -294,6 +310,60 @@ func (ks *KeyStore) List() []KeyInfo {
 	return infos
 }
 
+// UpdateKey updates mutable settings on an existing key and persists keys.json.
+func (ks *KeyStore) UpdateKey(id string, opts UpdateKeyOpts) (*KeyInfo, error) {
+	if opts.MaxConcurrent != nil && *opts.MaxConcurrent < 0 {
+		return nil, fmt.Errorf("auth.UpdateKey: %w", ErrInvalidMaxConcurrent)
+	}
+
+	ks.mu.Lock()
+	defer ks.mu.Unlock()
+
+	idx := -1
+	for i, k := range ks.keys {
+		if k.ID == id {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return nil, fmt.Errorf("auth.UpdateKey: %w: %q", ErrKeyNotFound, id)
+	}
+
+	old := ks.keys[idx]
+	updated := &storedKey{
+		APIKey: old.APIKey,
+		digest: old.digest,
+	}
+	updated.lastUsed.Store(old.lastUsed.Load())
+	if opts.MaxConcurrent != nil {
+		updated.MaxConcurrent = *opts.MaxConcurrent
+	}
+
+	next := slices.Clone(ks.keys)
+	next[idx] = updated
+	if err := ks.replaceLocked(next); err != nil {
+		return nil, fmt.Errorf("auth.UpdateKey: %w", err)
+	}
+
+	info := updated.info()
+	return &info, nil
+}
+
+// KeyMaxConcurrent returns the configured strict concurrency cap (0 = use
+// server default) and human-readable name for keyID without acquiring ks.mu.
+func (ks *KeyStore) KeyMaxConcurrent(keyID string) (limit int, keyName string) {
+	if ks == nil || keyID == "" {
+		return 0, ""
+	}
+	snap := ks.quotaSnap.Load()
+	if snap == nil {
+		return 0, ""
+	}
+	q := (*snap)[keyID]
+	return q.maxConcurrent, q.name
+}
+
 // Revoke removes a key by ID. Returns an error if the key is the last root key.
 func (ks *KeyStore) Revoke(id string) error {
 	ks.mu.Lock()
@@ -301,7 +371,7 @@ func (ks *KeyStore) Revoke(id string) error {
 
 	k := ks.byID[id]
 	if k == nil {
-		return fmt.Errorf("auth.Revoke: key %q not found", id)
+		return fmt.Errorf("auth.Revoke: %w: %q", ErrKeyNotFound, id)
 	}
 	if k.IsRoot && ks.rootCountLocked() <= 1 {
 		return ErrLastRootKey
@@ -370,8 +440,20 @@ func (ks *KeyStore) replaceLocked(keys []*storedKey) error {
 	for _, k := range keys {
 		ks.byID[k.ID] = k
 	}
+	ks.publishQuotaSnapshotLocked()
 
 	return nil
+}
+
+func (ks *KeyStore) publishQuotaSnapshotLocked() {
+	snap := make(map[string]keyQuota, len(ks.keys))
+	for _, k := range ks.keys {
+		snap[k.ID] = keyQuota{
+			maxConcurrent: k.MaxConcurrent,
+			name:          k.Name,
+		}
+	}
+	ks.quotaSnap.Store(&snap)
 }
 
 // writeKeys atomically replaces the file at path with keys.

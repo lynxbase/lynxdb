@@ -74,6 +74,9 @@ const (
 	// LYNXDB_QUERY_MAX_CONCURRENT is the max concurrent queries.
 	// YAML key: query.max_concurrent. Default: 32.
 	LYNXDB_QUERY_MAX_CONCURRENT = "LYNXDB_QUERY_MAX_CONCURRENT"
+	// LYNXDB_QUERY_MAX_CONCURRENT_PER_KEY is the default per-key concurrent query soft cap (0 = auto).
+	// YAML key: query.max_concurrent_per_key. Default: 0.
+	LYNXDB_QUERY_MAX_CONCURRENT_PER_KEY = "LYNXDB_QUERY_MAX_CONCURRENT_PER_KEY"
 	// LYNXDB_QUERY_MAX_QUEUED is the max queued queries waiting for a slot (0 = reject immediately).
 	// YAML key: query.max_queued. Default: 128.
 	LYNXDB_QUERY_MAX_QUEUED = "LYNXDB_QUERY_MAX_QUEUED"

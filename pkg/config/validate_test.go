@@ -119,6 +119,7 @@ func TestValidateQuery(t *testing.T) {
 	}{
 		{"zero sync timeout", func(q *QueryConfig) { q.SyncTimeout = 0 }, "query.sync_timeout"},
 		{"zero max concurrent", func(q *QueryConfig) { q.MaxConcurrent = 0 }, "query.max_concurrent"},
+		{"negative max concurrent per key", func(q *QueryConfig) { q.MaxConcurrentPerKey = -1 }, "query.max_concurrent_per_key"},
 		{"negative max queued", func(q *QueryConfig) { q.MaxQueued = -1 }, "query.max_queued"},
 		{"negative queue timeout", func(q *QueryConfig) { q.QueueTimeout = -1 }, "query.queue_timeout"},
 		{"result limit inversion", func(q *QueryConfig) { q.MaxResultLimit = 10; q.DefaultResultLimit = 100 }, "query.max_result_limit"},

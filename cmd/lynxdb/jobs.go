@@ -82,17 +82,29 @@ func runJobsList(statusFilter string) error {
 	rows := make([][]any, 0, len(result.Jobs))
 	for _, j := range result.Jobs {
 		waitCell := any(j.QueueWaitMS)
+		keyCell := jobKeyLabel(j.KeyName, j.KeyID)
 		if humanOutputActive() {
 			waitCell = fmt.Sprintf("%dms", j.QueueWaitMS)
+			if keyCell == "" {
+				keyCell = "-"
+			}
 		}
-		rows = append(rows, []any{j.JobID, j.Status, waitCell, j.CreatedAt, j.Query})
+		rows = append(rows, []any{j.JobID, keyCell, j.Status, waitCell, j.CreatedAt, j.Query})
 	}
 
 	return renderTabular(os.Stdout, jobColumns, rows, ui.Stdout)
 }
 
+func jobKeyLabel(keyName, keyID string) string {
+	if keyName != "" {
+		return keyName
+	}
+	return keyID
+}
+
 var jobColumns = []output.Column{
 	{Key: "job_id", Header: "ID"},
+	{Key: "key", Header: "KEY"},
 	{Key: "status", Header: "STATUS"},
 	{Key: "queue_wait_ms", Header: "QUEUE WAIT"},
 	{Key: "created_at", Header: "CREATED"},
@@ -118,6 +130,12 @@ func runJobDetail(jobID string) error {
 			{"query", job.Query},
 			{"queue_wait_ms", job.QueueWaitMS},
 		}
+		if job.KeyID != "" {
+			rows = append(rows, [2]any{"key_id", job.KeyID})
+		}
+		if job.KeyName != "" {
+			rows = append(rows, [2]any{"key_name", job.KeyName})
+		}
 		if job.Progress != nil {
 			rows = append(rows, [2]any{"elapsed_ms", job.Progress.ElapsedMS})
 		}
@@ -130,6 +148,13 @@ func runJobDetail(jobID string) error {
 	t := ui.Stdout
 	fmt.Println()
 	fmt.Println(t.KeyValue("Job", job.JobID))
+	if keyLabel := jobKeyLabel(job.KeyName, job.KeyID); keyLabel != "" {
+		if job.KeyName != "" && job.KeyID != "" {
+			fmt.Println(t.KeyValue("Key", fmt.Sprintf("%s (%s)", job.KeyName, job.KeyID)))
+		} else {
+			fmt.Println(t.KeyValue("Key", keyLabel))
+		}
+	}
 	fmt.Println(t.KeyValue("Status", job.Status))
 	fmt.Println(t.KeyValue("Query", job.Query))
 

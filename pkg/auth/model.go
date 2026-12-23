@@ -67,20 +67,24 @@ type APIKey struct {
 	LastUsedAt time.Time `json:"last_used_at,omitzero"`
 	// IsRoot indicates whether this is a root key that can manage other keys.
 	IsRoot bool `json:"is_root"`
+	// MaxConcurrent is an optional strict per-key concurrent query cap.
+	// Zero inherits the server default (query.max_concurrent_per_key).
+	MaxConcurrent int `json:"max_concurrent,omitempty"`
 }
 
 // KeyInfo is the public representation of an API key (no hash, no token).
 // Used in key listings and similar responses.
 type KeyInfo struct {
-	ID          string    `json:"id"`
-	Name        string    `json:"name"`
-	Prefix      string    `json:"prefix"`
-	Scope       Scope     `json:"scope"`
-	Description string    `json:"description,omitempty"`
-	ExpiresAt   time.Time `json:"expires_at,omitempty"`
-	IsRoot      bool      `json:"is_root"`
-	CreatedAt   time.Time `json:"created_at"`
-	LastUsedAt  time.Time `json:"last_used_at,omitempty"`
+	ID            string    `json:"id"`
+	Name          string    `json:"name"`
+	Prefix        string    `json:"prefix"`
+	Scope         Scope     `json:"scope"`
+	Description   string    `json:"description,omitempty"`
+	ExpiresAt     time.Time `json:"expires_at,omitempty"`
+	IsRoot        bool      `json:"is_root"`
+	MaxConcurrent int       `json:"max_concurrent,omitempty"`
+	CreatedAt     time.Time `json:"created_at"`
+	LastUsedAt    time.Time `json:"last_used_at,omitempty"`
 }
 
 // Allows reports whether the key may perform operations of the given scope.
@@ -101,24 +105,31 @@ type CreatedKey struct {
 
 // CreateKeyOpts configures key creation parameters.
 type CreateKeyOpts struct {
-	Name        string
-	IsRoot      bool
-	Scope       Scope
-	Description string
-	ExpiresAt   time.Time // Zero value means never expires.
+	Name          string
+	IsRoot        bool
+	Scope         Scope
+	Description   string
+	ExpiresAt     time.Time // Zero value means never expires.
+	MaxConcurrent int       // Zero inherits the server default.
+}
+
+// UpdateKeyOpts configures mutable API key fields. Nil fields are left unchanged.
+type UpdateKeyOpts struct {
+	MaxConcurrent *int
 }
 
 // Info returns the public KeyInfo for an APIKey.
 func (k *APIKey) Info() KeyInfo {
 	return KeyInfo{
-		ID:          k.ID,
-		Name:        k.Name,
-		Prefix:      keyPrefix + k.ID,
-		Scope:       k.Scope,
-		Description: k.Description,
-		ExpiresAt:   k.ExpiresAt,
-		IsRoot:      k.IsRoot,
-		CreatedAt:   k.CreatedAt,
-		LastUsedAt:  k.LastUsedAt,
+		ID:            k.ID,
+		Name:          k.Name,
+		Prefix:        keyPrefix + k.ID,
+		Scope:         k.Scope,
+		Description:   k.Description,
+		ExpiresAt:     k.ExpiresAt,
+		IsRoot:        k.IsRoot,
+		MaxConcurrent: k.MaxConcurrent,
+		CreatedAt:     k.CreatedAt,
+		LastUsedAt:    k.LastUsedAt,
 	}
 }

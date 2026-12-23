@@ -478,3 +478,81 @@ func TestKeyStoreVerifyWhileKeysChange(t *testing.T) {
 		t.Fatal("no verification ran")
 	}
 }
+
+func TestKeyStoreMaxConcurrentCreateUpdatePersist(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	ks, err := auth.OpenKeyStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Negative limit on create is rejected.
+	if _, err := ks.CreateKeyWithOpts(auth.CreateKeyOpts{Name: "bad", MaxConcurrent: -1}); err == nil {
+		t.Fatal("expected error for negative max_concurrent on create")
+	}
+
+	created, err := ks.CreateKeyWithOpts(auth.CreateKeyOpts{
+		Name:          "agent",
+		Scope:         auth.ScopeQuery,
+		MaxConcurrent: 4,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if created.MaxConcurrent != 4 {
+		t.Fatalf("created.MaxConcurrent = %d, want 4", created.MaxConcurrent)
+	}
+	if lim, name := ks.KeyMaxConcurrent(created.ID); lim != 4 || name != "agent" {
+		t.Fatalf("KeyMaxConcurrent = (%d, %q), want (4, agent)", lim, name)
+	}
+
+	// Update to 8 and verify snapshot + List reflect it.
+	eight := 8
+	updated, err := ks.UpdateKey(created.ID, auth.UpdateKeyOpts{MaxConcurrent: &eight})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.MaxConcurrent != 8 {
+		t.Fatalf("updated.MaxConcurrent = %d, want 8", updated.MaxConcurrent)
+	}
+	if lim, name := ks.KeyMaxConcurrent(created.ID); lim != 8 || name != "agent" {
+		t.Fatalf("KeyMaxConcurrent after update = (%d, %q), want (8, agent)", lim, name)
+	}
+
+	// Negative limit on update is rejected and leaves state unchanged.
+	neg := -2
+	if _, err := ks.UpdateKey(created.ID, auth.UpdateKeyOpts{MaxConcurrent: &neg}); err == nil {
+		t.Fatal("expected error for negative max_concurrent on update")
+	}
+	if lim, _ := ks.KeyMaxConcurrent(created.ID); lim != 8 {
+		t.Fatalf("limit changed after invalid update: %d", lim)
+	}
+
+	// Reopen from disk and verify persistence.
+	if err := ks.Close(); err != nil {
+		t.Fatal(err)
+	}
+	ks2, err := auth.OpenKeyStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ks2.Close() })
+	if lim, name := ks2.KeyMaxConcurrent(created.ID); lim != 8 || name != "agent" {
+		t.Fatalf("reopened KeyMaxConcurrent = (%d, %q), want (8, agent)", lim, name)
+	}
+	keys := ks2.List()
+	if len(keys) != 1 || keys[0].MaxConcurrent != 8 {
+		t.Fatalf("reopened List = %+v, want MaxConcurrent=8", keys)
+	}
+
+	// Reset to 0 (inherit server default).
+	zero := 0
+	if _, err := ks2.UpdateKey(created.ID, auth.UpdateKeyOpts{MaxConcurrent: &zero}); err != nil {
+		t.Fatal(err)
+	}
+	if lim, _ := ks2.KeyMaxConcurrent(created.ID); lim != 0 {
+		t.Fatalf("KeyMaxConcurrent after reset = %d, want 0", lim)
+	}
+}

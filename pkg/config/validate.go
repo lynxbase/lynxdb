@@ -177,6 +177,9 @@ func (q *QueryConfig) validate() error {
 	if q.MaxConcurrent < 1 {
 		return validationErr("query", "max_concurrent", fmt.Sprintf("%d", q.MaxConcurrent), "must be at least 1")
 	}
+	if q.MaxConcurrentPerKey < 0 {
+		return validationErr("query", "max_concurrent_per_key", fmt.Sprintf("%d", q.MaxConcurrentPerKey), "must not be negative (0 = automatic)")
+	}
 	if q.MaxQueued < 0 {
 		return validationErr("query", "max_queued", fmt.Sprintf("%d", q.MaxQueued), "must not be negative (0 = reject immediately)")
 	}

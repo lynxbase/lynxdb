@@ -2,6 +2,7 @@ package rest
 
 import (
 	"net/http"
+	"sort"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -474,4 +475,47 @@ func (c resultCacheCollector) Collect(ch chan<- prometheus.Metric) {
 	ch <- prometheus.MustNewConstMetric(resultCacheMissesDesc, prometheus.CounterValue, float64(st.Misses))
 	ch <- prometheus.MustNewConstMetric(resultCacheEvictionsDesc, prometheus.CounterValue, float64(st.Evictions))
 	ch <- prometheus.MustNewConstMetric(resultCacheReusedBlocksDesc, prometheus.CounterValue, float64(st.ReusedBlocks))
+}
+
+const maxMetricActiveKeys = 50
+
+var queryActiveByKeyDesc = prometheus.NewDesc(
+	"lynxdb_query_active_by_key",
+	"Active queries holding execution slots per API key (top active keys).",
+	[]string{"key"}, nil,
+)
+
+type activeByKeyCollector struct{ db *database.DB }
+
+func (c activeByKeyCollector) Describe(ch chan<- *prometheus.Desc) {
+	ch <- queryActiveByKeyDesc
+}
+
+func (c activeByKeyCollector) Collect(ch chan<- prometheus.Metric) {
+	st := c.db.AdmissionStats()
+	if len(st.ActiveByKey) == 0 {
+		return
+	}
+	type kv struct {
+		key    string
+		active int
+	}
+	items := make([]kv, 0, len(st.ActiveByKey))
+	for k, v := range st.ActiveByKey {
+		if v > 0 {
+			items = append(items, kv{key: k, active: v})
+		}
+	}
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].active != items[j].active {
+			return items[i].active > items[j].active
+		}
+		return items[i].key < items[j].key
+	})
+	if len(items) > maxMetricActiveKeys {
+		items = items[:maxMetricActiveKeys]
+	}
+	for _, it := range items {
+		ch <- prometheus.MustNewConstMetric(queryActiveByKeyDesc, prometheus.GaugeValue, float64(it.active), it.key)
+	}
 }
