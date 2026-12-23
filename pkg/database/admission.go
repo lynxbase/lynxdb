@@ -230,17 +230,18 @@ func (kq *keyQueue) totalQueued() int {
 }
 
 type admissionWaiter struct {
-	req      AdmissionRequest
-	kq       *keyQueue
-	enqueued time.Time
-	ready    chan struct{}
-	prev     *admissionWaiter
-	next     *admissionWaiter
-	release  func()
-	slotIdx  int
-	queued   bool
-	granted  bool
-	closed   bool
+	req         AdmissionRequest
+	kq          *keyQueue
+	enqueued    time.Time
+	submittedNS int64
+	ready       chan struct{}
+	prev        *admissionWaiter
+	next        *admissionWaiter
+	release     func()
+	slotIdx     int
+	queued      bool
+	granted     bool
+	closed      bool
 }
 
 type waiterList struct {
@@ -520,7 +521,14 @@ func (s *FairQueueScheduler) enqueue(req AdmissionRequest) (func(), *admissionWa
 		active = int(s.fastState.Load() & activeMask)
 	}
 
-	strictCap, effCap, keyName := s.resolveKeyQuota(req.KeyID)
+	var strictCap, effCap int
+	if req.KeyID != "" {
+		if s.keyQuota != nil {
+			strictCap, effCap = s.resolveKeyCapsProvider(req.KeyID)
+		} else {
+			effCap = s.maxPerKey
+		}
+	}
 	kq := s.getKeyQueueLocked(req.KeyID)
 
 	memBlocked := s.memPressure != nil && s.memoryHoldingLocked()
@@ -536,7 +544,7 @@ func (s *FairQueueScheduler) enqueue(req AdmissionRequest) (func(), *admissionWa
 
 	// Slow path: slots full, memory pressure active, or key at its strict cap.
 	if s.maxQueued <= 0 || s.queueTimeout <= 0 {
-		err := s.rejectEnqueueLocked(kq, strictCap, effCap, keyName, memBlocked, keyStrictBlocked, false)
+		err := s.rejectEnqueueLocked(kq, strictCap, effCap, memBlocked, keyStrictBlocked, false)
 		s.maybeDeactivateKeyQueueLocked(kq)
 		s.refreshSlowBitLocked()
 		s.mu.Unlock()
@@ -544,7 +552,7 @@ func (s *FairQueueScheduler) enqueue(req AdmissionRequest) (func(), *admissionWa
 	}
 
 	if req.KeyID != "" && effCap > 0 && kq.totalQueued() >= s.keyQueueCapLocked(effCap) {
-		err := s.rejectEnqueueLocked(kq, strictCap, effCap, keyName, memBlocked, keyStrictBlocked, true)
+		err := s.rejectEnqueueLocked(kq, strictCap, effCap, memBlocked, keyStrictBlocked, true)
 		s.maybeDeactivateKeyQueueLocked(kq)
 		s.refreshSlowBitLocked()
 		s.mu.Unlock()
@@ -552,7 +560,7 @@ func (s *FairQueueScheduler) enqueue(req AdmissionRequest) (func(), *admissionWa
 	}
 
 	if s.queued >= s.maxQueued {
-		err := s.rejectEnqueueLocked(kq, strictCap, effCap, keyName, memBlocked, keyStrictBlocked, false)
+		err := s.rejectEnqueueLocked(kq, strictCap, effCap, memBlocked, keyStrictBlocked, false)
 		s.maybeDeactivateKeyQueueLocked(kq)
 		s.refreshSlowBitLocked()
 		s.mu.Unlock()
@@ -926,7 +934,14 @@ func (s *FairQueueScheduler) popNextWaiterLocked(now time.Time) *admissionWaiter
 		if kq.interactive.len == 0 && kq.background.len == 0 {
 			continue
 		}
-		strictCap, effCap, _ := s.resolveKeyQuota(kq.keyID)
+		var strictCap, effCap int
+		if kq.keyID != "" {
+			if s.keyQuota != nil {
+				strictCap, effCap = s.resolveKeyCapsProvider(kq.keyID)
+			} else {
+				effCap = s.maxPerKey
+			}
+		}
 		if strictCap > 0 && kq.active >= strictCap {
 			continue
 		}
@@ -1023,13 +1038,6 @@ func classHead(kq *keyQueue, class QueryClass) *admissionWaiter {
 	return kq.interactive.head
 }
 
-func waiterSubmitted(w *admissionWaiter) time.Time {
-	if !w.req.Submitted.IsZero() {
-		return w.req.Submitted
-	}
-	return w.enqueued
-}
-
 func betterKeyCandidate(cand, cur *keyQueue, wCand, wCur *admissionWaiter) bool {
 	if cur == nil {
 		return true
@@ -1040,11 +1048,7 @@ func betterKeyCandidate(cand, cur *keyQueue, wCand, wCur *admissionWaiter) bool 
 	if cand.deficit != cur.deficit {
 		return cand.deficit > cur.deficit
 	}
-	tCand, tCur := waiterSubmitted(wCand), waiterSubmitted(wCur)
-	if !tCand.Equal(tCur) {
-		return tCand.Before(tCur)
-	}
-	return wCand.enqueued.Before(wCur.enqueued)
+	return wCand.submittedNS < wCur.submittedNS
 }
 
 func (s *FairQueueScheduler) unlinkWaiterLocked(w *admissionWaiter) {
@@ -1059,6 +1063,15 @@ func (s *FairQueueScheduler) unlinkWaiterLocked(w *admissionWaiter) {
 	w.queued = false
 	s.queued--
 	s.queuedAtomic.Store(int64(s.queued))
+}
+
+//go:noinline
+func (s *FairQueueScheduler) resolveKeyCapsProvider(keyID string) (strictCap, effCap int) {
+	strictCap, _ = s.keyQuota.KeyMaxConcurrent(keyID)
+	if strictCap > 0 {
+		return strictCap, strictCap
+	}
+	return 0, s.maxPerKey
 }
 
 func (s *FairQueueScheduler) resolveKeyQuota(keyID string) (strictCap, effCap int, keyName string) {
@@ -1093,7 +1106,6 @@ func (s *FairQueueScheduler) keyQueueCapLocked(effCap int) int {
 func (s *FairQueueScheduler) rejectEnqueueLocked(
 	kq *keyQueue,
 	strictCap, effCap int,
-	keyName string,
 	memBlocked, keyStrictBlocked, keyQueueFull bool,
 ) *AdmissionError {
 	if memBlocked {
@@ -1108,6 +1120,7 @@ func (s *FairQueueScheduler) rejectEnqueueLocked(
 		}
 	}
 	if kq.keyID != "" && effCap > 0 && (keyQueueFull || keyStrictBlocked) {
+		_, _, keyName := s.resolveKeyQuota(kq.keyID)
 		limit := strictCap
 		if limit <= 0 {
 			limit = effCap
@@ -1249,16 +1262,21 @@ func (s *FairQueueScheduler) maybeDeactivateKeyQueueLocked(kq *keyQueue) {
 		kq.sliceIdx = -1
 	}
 	if kq != &s.unauthQueue && len(s.keys) > maxCachedIdleKeys {
-		delete(s.keys, kq.keyID)
-		if s.lastKey == kq {
-			s.lastKey = nil
-		}
-		kq.keyID = ""
-		if s.freeKeyCount < maxCachedIdleKeys {
-			kq.nextFree = s.freeKeyQueue
-			s.freeKeyQueue = kq
-			s.freeKeyCount++
-		}
+		s.evictIdleKeyQueueLocked(kq)
+	}
+}
+
+//go:noinline
+func (s *FairQueueScheduler) evictIdleKeyQueueLocked(kq *keyQueue) {
+	delete(s.keys, kq.keyID)
+	if s.lastKey == kq {
+		s.lastKey = nil
+	}
+	kq.keyID = ""
+	if s.freeKeyCount < maxCachedIdleKeys {
+		kq.nextFree = s.freeKeyQueue
+		s.freeKeyQueue = kq
+		s.freeKeyCount++
 	}
 }
 
@@ -1329,6 +1347,11 @@ func (s *FairQueueScheduler) getWaiter(req AdmissionRequest, kq *keyQueue) *admi
 	w.req = req
 	w.kq = kq
 	w.enqueued = time.Now()
+	if !req.Submitted.IsZero() {
+		w.submittedNS = int64(req.Submitted.Sub(s.epoch))
+	} else {
+		w.submittedNS = int64(w.enqueued.Sub(s.epoch))
+	}
 	w.prev = nil
 	w.next = nil
 	w.release = nil
