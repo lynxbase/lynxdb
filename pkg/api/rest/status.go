@@ -83,6 +83,10 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 		"indexes":        indexes,
 		"jobs":           s.jobCounts(),
 	}
+	if s.rootPool != nil {
+		response["query_memory_used_bytes"] = s.rootPool.Query.Used()
+		response["query_memory_limit_bytes"] = s.rootPool.Query.Limit()
+	}
 	if !totals.oldest.IsZero() {
 		response["oldest_event"] = totals.oldest.Format(time.RFC3339)
 		response["newest_event"] = totals.newest.Format(time.RFC3339)
@@ -140,13 +144,19 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"queries": queries,
 	}
 	if s.rootPool != nil {
+		data["query_memory_used_bytes"] = s.rootPool.Query.Used()
+		data["query_memory_limit_bytes"] = s.rootPool.Query.Limit()
 		pools := make(map[string]interface{}, 4)
 		for _, p := range s.rootPool.Pools() {
-			pools[p.Name()] = map[string]interface{}{
+			entry := map[string]interface{}{
 				"limit_bytes": p.Limit(),
 				"used_bytes":  p.Used(),
 				"peak_bytes":  p.Peak(),
 			}
+			if p == s.rootPool.Query {
+				entry["elastic_limit_bytes"] = p.ElasticLimit()
+			}
+			pools[p.Name()] = entry
 		}
 		data["memory"] = map[string]interface{}{
 			"effective_limit_bytes":         s.rootPool.EffectiveLimit,

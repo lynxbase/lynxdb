@@ -384,6 +384,21 @@ var (
 		"Total L1 cache bytes evicted on demand to satisfy query memory pressure.",
 		nil, nil,
 	)
+	queryMemoryUsedDesc = prometheus.NewDesc(
+		"lynxdb_query_memory_used_bytes",
+		"Bytes currently held by all running queries and retained job results.",
+		nil, nil,
+	)
+	queryMemoryLimitDesc = prometheus.NewDesc(
+		"lynxdb_query_memory_limit_bytes",
+		"Configured or auto-sized total memory limit for running queries in bytes.",
+		nil, nil,
+	)
+	queryMemoryElasticLimitDesc = prometheus.NewDesc(
+		"lynxdb_query_memory_elastic_limit_bytes",
+		"Elastic total memory ceiling for running queries including evictable cache headroom in bytes.",
+		nil, nil,
+	)
 )
 
 // RegisterMemoryPools exposes the effective memory ceiling, per-pool limits,
@@ -403,6 +418,9 @@ func (c memoryPoolCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- memPoolUsedDesc
 	ch <- memPoolPeakDesc
 	ch <- cacheEvictedForQueryDesc
+	ch <- queryMemoryUsedDesc
+	ch <- queryMemoryLimitDesc
+	ch <- queryMemoryElasticLimitDesc
 }
 
 func (c memoryPoolCollector) Collect(ch chan<- prometheus.Metric) {
@@ -414,6 +432,9 @@ func (c memoryPoolCollector) Collect(ch chan<- prometheus.Metric) {
 		ch <- prometheus.MustNewConstMetric(memPoolPeakDesc, prometheus.GaugeValue, float64(p.Peak()), name)
 	}
 	ch <- prometheus.MustNewConstMetric(cacheEvictedForQueryDesc, prometheus.CounterValue, float64(c.root.EvictedForQueryBytes()))
+	ch <- prometheus.MustNewConstMetric(queryMemoryUsedDesc, prometheus.GaugeValue, float64(c.root.Query.Used()))
+	ch <- prometheus.MustNewConstMetric(queryMemoryLimitDesc, prometheus.GaugeValue, float64(c.root.Query.Limit()))
+	ch <- prometheus.MustNewConstMetric(queryMemoryElasticLimitDesc, prometheus.GaugeValue, float64(c.root.Query.ElasticLimit()))
 }
 
 const maxMetricActiveKeys = 50

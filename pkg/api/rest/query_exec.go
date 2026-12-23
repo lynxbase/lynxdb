@@ -195,6 +195,9 @@ func queryErrorMessage(code ErrorCode, err error, restricted bool) string {
 		case ErrCodeExecutionError:
 			return "restricted query execution failed"
 		case ErrCodeQueryMemoryLimit:
+			if me, ok := errors.AsType[*mem.LimitError](err); ok && me.Total {
+				return "restricted query exceeded query.max_total_memory"
+			}
 			return "restricted query exceeded query.max_memory"
 		}
 	}

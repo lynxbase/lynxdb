@@ -120,16 +120,18 @@ func runStatus(_ *cobra.Command, _ []string) error {
 
 // statusJSON is the JSON object lynxdb status prints.
 type statusJSON struct {
-	UptimeSeconds int                `json:"uptime_seconds"`
-	StorageBytes  int64              `json:"storage_bytes"`
-	TotalEvents   int64              `json:"total_events"`
-	IndexCount    int                `json:"index_count"`
-	PartCount     int                `json:"part_count"`
-	OldestEvent   string             `json:"oldest_event"`
-	NewestEvent   string             `json:"newest_event"`
-	Health        string             `json:"health"`
-	Reasons       []string           `json:"reasons"`
-	Indexes       []client.IndexInfo `json:"indexes"`
+	UptimeSeconds         int                `json:"uptime_seconds"`
+	StorageBytes          int64              `json:"storage_bytes"`
+	TotalEvents           int64              `json:"total_events"`
+	IndexCount            int                `json:"index_count"`
+	PartCount             int                `json:"part_count"`
+	QueryMemoryUsedBytes  int64              `json:"query_memory_used_bytes"`
+	QueryMemoryLimitBytes int64              `json:"query_memory_limit_bytes"`
+	OldestEvent           string             `json:"oldest_event"`
+	NewestEvent           string             `json:"newest_event"`
+	Health                string             `json:"health"`
+	Reasons               []string           `json:"reasons"`
+	Indexes               []client.IndexInfo `json:"indexes"`
 }
 
 // printStatus prints the statistics and health of the server.
@@ -140,16 +142,18 @@ func printStatus(stats *client.StatsResult, h *client.HealthResult) error {
 			indexes = []client.IndexInfo{}
 		}
 		return printJSON(statusJSON{
-			UptimeSeconds: stats.UptimeSeconds,
-			StorageBytes:  stats.StorageBytes,
-			TotalEvents:   stats.TotalEvents,
-			IndexCount:    stats.IndexCount,
-			PartCount:     stats.PartCount,
-			OldestEvent:   stats.OldestEvent,
-			NewestEvent:   stats.NewestEvent,
-			Health:        h.Status,
-			Reasons:       h.Reasons,
-			Indexes:       indexes,
+			UptimeSeconds:         stats.UptimeSeconds,
+			StorageBytes:          stats.StorageBytes,
+			TotalEvents:           stats.TotalEvents,
+			IndexCount:            stats.IndexCount,
+			PartCount:             stats.PartCount,
+			QueryMemoryUsedBytes:  stats.QueryMemoryUsedBytes,
+			QueryMemoryLimitBytes: stats.QueryMemoryLimitBytes,
+			OldestEvent:           stats.OldestEvent,
+			NewestEvent:           stats.NewestEvent,
+			Health:                h.Status,
+			Reasons:               h.Reasons,
+			Indexes:               indexes,
 		})
 	}
 
@@ -160,6 +164,8 @@ func printStatus(stats *client.StatsResult, h *client.HealthResult) error {
 			{"total_events", stats.TotalEvents},
 			{"index_count", stats.IndexCount},
 			{"part_count", stats.PartCount},
+			{"query_memory_used_bytes", stats.QueryMemoryUsedBytes},
+			{"query_memory_limit_bytes", stats.QueryMemoryLimitBytes},
 			{"oldest_event", stats.OldestEvent},
 			{"newest_event", stats.NewestEvent},
 			{"health", h.Status},
@@ -182,6 +188,12 @@ func printStatus(stats *client.StatsResult, h *client.HealthResult) error {
 		{Label: "Events", Value: formatCountHuman(stats.TotalEvents) + " total"},
 		{Label: "Parts", Value: formatCount(int64(stats.PartCount))},
 		{Label: "Indexes", Value: formatCount(int64(stats.IndexCount))},
+	}
+	if stats.QueryMemoryLimitBytes > 0 {
+		metrics = append(metrics, ui.Metric{
+			Label: "Query Mem",
+			Value: fmt.Sprintf("%s / %s", formatBytes(stats.QueryMemoryUsedBytes), formatBytes(stats.QueryMemoryLimitBytes)),
+		})
 	}
 	fmt.Println(t.MetricGrid(metrics, globalCompact))
 

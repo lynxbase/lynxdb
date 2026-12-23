@@ -133,6 +133,9 @@ func PrepareServer(cfg Config) (*Server, error) {
 			if cfg.Query.MaxMemory > 0 {
 				runtimeCfg.Query.MaxMemory = cfg.Query.MaxMemory
 			}
+			if cfg.Query.MaxTotalMemory > 0 {
+				runtimeCfg.Query.MaxTotalMemory = cfg.Query.MaxTotalMemory
+			}
 			if cfg.Query.MaxConcurrent > 0 {
 				runtimeCfg.Query.MaxConcurrent = cfg.Query.MaxConcurrent
 			}
@@ -162,6 +165,9 @@ func PrepareServer(cfg Config) (*Server, error) {
 	rootPool := cfg.RootPool
 	if rootPool == nil {
 		rootPool = mem.NewRootPool(mem.EffectiveMemoryLimit())
+	}
+	if cfg.Query.MaxTotalMemory > 0 {
+		rootPool.ConfigureQueryLimit(int64(cfg.Query.MaxTotalMemory))
 	}
 
 	maxPerKey := cfg.Query.MaxConcurrentPerKey
