@@ -21,10 +21,14 @@ build()
     os=${platform%-*}
     arch=${platform#*-}
     case $platform in
-    linux-amd64 | linux-arm64 | darwin-amd64 | darwin-arm64 | windows-amd64) arm= ;;
+    linux-amd64 | linux-arm64 | darwin-amd64 | darwin-arm64 | windows-amd64)
+        arm=
+        goexp=simd
+        ;;
     linux-armv7)
         arch=arm
         arm=7
+        goexp=
         ;;
     *)
         echo "build.sh: unknown platform: $platform" >&2
@@ -37,7 +41,7 @@ build()
     stage=dist/stage/$platform
     rm -rf "$stage"
     mkdir -p "$stage"
-    env CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" ${arm:+GOARM="$arm"} \
+    env CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" GOEXPERIMENT="$goexp" ${arm:+GOARM="$arm"} \
         go build -trimpath -ldflags "$ldflags" -o "$stage/$binary" ./cmd/lynxdb
 
     if [ "$platform" = "$host" ]; then
