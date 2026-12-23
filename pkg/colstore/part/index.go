@@ -267,10 +267,19 @@ type indexColumn struct {
 	// of each entry of a dictionary.
 	values    int
 	entryRows []uint32
+	// cutsFrom..cutsTo slice ix.pageCuts for a paged column; rawBytes and
+	// pagesStored record the uncompressed and stored size of its pages.
+	cutsFrom, cutsTo      int
+	rawBytes, pagesStored int
 	// overflow holds words excluded before budgeting (>255 bytes or hash
 	// collision) for this column.
 	overflow    UnlistedSummary
 	hasOverflow bool
+}
+
+type stagedPageFilter struct {
+	ent      int
+	from, to int
 }
 
 // indexToken is one word of an indexed column while its index is built.
@@ -311,6 +320,9 @@ type indexBuffers struct {
 	// collected; spans bounds the tokens of a value.
 	wordSet   wordSet
 	reps      []wordRep
+	keyHashes []uint64
+	pageCuts  []int
+	lastPage  []uint8
 	words     []byte
 	wordsFrom int
 	spans     []uint32
@@ -345,7 +357,12 @@ type indexBuffers struct {
 	secOf     []uint8
 	wordSec   []byte
 	listed    vec.Bitmap
-	groups    groupBuffers
+	// pageFilter holds one encoded page-mask filter; pageFilterBuf and
+	// pageFilterRefs stage all page-mask filters of a block for splicing.
+	pageFilter     []byte
+	pageFilterBuf  []byte
+	pageFilterRefs []stagedPageFilter
+	groups         groupBuffers
 	// collecting is set while the tokens of a column are kept, as id
 	// numbers the value or entry being tokenized; idKind is 1 when ids
 	// number values and 2 when they number entries.
@@ -361,6 +378,8 @@ func (ix *indexBuffers) held() int {
 		cap(ix.spans)) +
 		4*cap(ix.scales) + int(unsafe.Sizeof(indexToken{}))*cap(ix.tokens) +
 		int(unsafe.Sizeof(wordRep{}))*cap(ix.reps) + int(unsafe.Sizeof(wordSlot{}))*cap(ix.wordSet.slots) +
+		8*cap(ix.keyHashes) + 8*cap(ix.pageCuts) + cap(ix.lastPage) +
+		cap(ix.pageFilter) + cap(ix.pageFilterBuf) + int(unsafe.Sizeof(stagedPageFilter{}))*cap(ix.pageFilterRefs) +
 		8*cap(ix.wordSet.keys) + 8*cap(ix.wordSet.overflowPrefixes) + cap(ix.words) +
 		int(unsafe.Sizeof(rankKey{}))*cap(ix.rankKeys) +
 		cap(ix.lists) + cap(ix.encoded) + cap(ix.section) + cap(ix.index) + cap(ix.tail) + cap(ix.foldBuf) +
@@ -478,7 +497,19 @@ func (w *Writer) indexed(c *shred.Column, from, size int) {
 	col := indexColumn{ent: len(w.ents) - 1, from: from, to: len(ix.pairTokens), col: c, dict: dict, values: c.Count,
 		keysFrom: len(ix.reps), overflow: ix.wordSet.overflow, hasOverflow: ix.wordSet.hasOverflow}
 	ix.reps = ix.wordSet.appendReps(ix.reps)
+	ix.keyHashes = append(ix.keyHashes, ix.wordSet.keys...)
 	col.keysTo = len(ix.reps)
+	if ent.flags&flagPaged != 0 {
+		col.cutsFrom = len(ix.pageCuts)
+		if dict {
+			ix.pageCuts = append(ix.pageCuts, w.dictCuts...)
+			col.rawBytes, col.pagesStored = w.dictRaw, w.dictStored
+		} else {
+			ix.pageCuts = append(ix.pageCuts, w.flatCuts...)
+			col.rawBytes, col.pagesStored = w.flatRaw, w.flatStored
+		}
+		col.cutsTo = len(ix.pageCuts)
+	}
 	if dict {
 		col.values = len(w.dict.order)
 		at := len(ix.entryRows)
@@ -507,19 +538,85 @@ func (w *Writer) buildIndexes() {
 		text += int(w.ents[c.ent].length)
 	}
 	block, indexed := len(w.block), false
+	ix.pageFilterBuf = ix.pageFilterBuf[:0]
+	ix.pageFilterRefs = ix.pageFilterRefs[:0]
 	for k := len(ix.cols) - 1; k >= 0; k-- {
 		c := &ix.cols[k]
 		ent := &w.ents[c.ent]
 		budget := block / indexShare * int(ent.length) / max(text, 1)
-		index := w.columnIndex(c, budget)
+		index, pf := w.columnIndex(c, budget)
+		if len(pf) > 0 {
+			pfFrom := len(ix.pageFilterBuf)
+			ix.pageFilterBuf = append(ix.pageFilterBuf, pf...)
+			ix.pageFilterRefs = append(ix.pageFilterRefs, stagedPageFilter{ent: c.ent, from: pfFrom, to: len(ix.pageFilterBuf)})
+		}
 		if len(index) == 0 {
 			continue
 		}
 		w.stageBlockWordIndex(ent, index)
 		indexed = true
 	}
+	if len(ix.pageFilterRefs) > 0 {
+		w.splicePageFilters()
+	}
 	if indexed {
 		w.listed++
+	}
+}
+
+// splicePageFilters inserts staged unlisted-token page-mask filters at the end
+// of each paged column's front section in w.block in a single backward pass,
+// updating offsets, lengths, front metadata, and checksums.
+func (w *Writer) splicePageFilters() {
+	ix := &w.ix
+	totalPF := 0
+	for _, r := range ix.pageFilterRefs {
+		totalPF += r.to - r.from
+	}
+	if totalPF == 0 {
+		return
+	}
+	oldLen := len(w.block)
+	w.block = slices.Grow(w.block, totalPF)[:oldLen+totalPF]
+	shift := totalPF
+	ri := 0
+	for i := len(w.ents) - 1; i >= 0; i-- {
+		ent := &w.ents[i]
+		oldOff := int(ent.off)
+		oldLength := int(ent.length)
+		if ri < len(ix.pageFilterRefs) && ix.pageFilterRefs[ri].ent == i {
+			pf := ix.pageFilterBuf[ix.pageFilterRefs[ri].from:ix.pageFilterRefs[ri].to]
+			ri++
+			pfLen := len(pf)
+			front := int(ent.front)
+			copy(w.block[oldOff+front+shift:], w.block[oldOff+front:oldOff+oldLength])
+			shift -= pfLen
+			newOff := oldOff + shift
+			copy(w.block[newOff+front:], pf)
+			if shift > 0 && front > 0 {
+				copy(w.block[newOff:], w.block[oldOff:oldOff+front])
+			}
+			ent.off = uint32(newOff)
+			ent.flags |= flagPageFilter
+			ent.front += uint32(pfLen)
+			ent.frontCRC = crc32.Update(ent.frontCRC, castagnoli, pf)
+			ent.length += uint32(pfLen)
+			if ent.enc == encDict {
+				ent.head += uint32(pfLen)
+				ent.headCRC = crc32.Checksum(w.block[newOff:newOff+int(ent.head)], castagnoli)
+			} else {
+				ent.crc = crc32.Checksum(w.block[newOff:newOff+int(ent.length)], castagnoli)
+			}
+			w.hasPageFilter = true
+
+			continue
+		}
+		if shift > 0 {
+			if oldLength > 0 {
+				copy(w.block[oldOff+shift:], w.block[oldOff:oldOff+oldLength])
+			}
+			ent.off += uint32(shift)
+		}
 	}
 }
 
@@ -1118,14 +1215,17 @@ func (w *Writer) writeGroupWordIndexes(cg *closedGroupEntry) {
 func (w *Writer) resetIndexes() {
 	ix := &w.ix
 	ix.pairTokens, ix.pairIDs = ix.pairTokens[:0], ix.pairIDs[:0]
-	ix.reps, ix.words = ix.reps[:0], ix.words[:0]
+	ix.reps, ix.keyHashes, ix.pageCuts, ix.words = ix.reps[:0], ix.keyHashes[:0], ix.pageCuts[:0], ix.words[:0]
 	ix.cols, ix.entryRows = ix.cols[:0], ix.entryRows[:0]
+	ix.pageFilterBuf, ix.pageFilterRefs = ix.pageFilterBuf[:0], ix.pageFilterRefs[:0]
 	ix.collecting, ix.idKind = false, 0
 }
 
 // columnIndex returns the index of column c whose lists and directory take
-// at most budget bytes, or nil when no word gets a list.
-func (w *Writer) columnIndex(c *indexColumn, budget int) []byte {
+// at most budget bytes (or nil when no word gets a list), together with an
+// optional unlisted-token page-mask filter when c is multi-page and has
+// unlisted tokens.
+func (w *Writer) columnIndex(c *indexColumn, budget int) (out, pf []byte) {
 	ix := &w.ix
 	w.countTokens(c)
 	universe := c.values
@@ -1175,7 +1275,7 @@ func (w *Writer) columnIndex(c *indexColumn, budget int) []byte {
 	if kept > 0 {
 		ix.scales[path] = float32(scale)
 	}
-	out := ix.tail[:0]
+	out = ix.tail[:0]
 	finalKeep := 0
 	if kept > 0 {
 		out, finalKeep = ix.tail, kept
@@ -1203,17 +1303,25 @@ func (w *Writer) columnIndex(c *indexColumn, budget int) []byte {
 			}
 		}
 	}
-	if len(out) > 0 && (c.hasOverflow || finalKeep < c.keysTo-c.keysFrom) {
-		w.fillUnlistedSummary(c, out, ix.order[:finalKeep])
+	var listed vec.Bitmap
+	hasUnlisted := len(out) == 0 || c.hasOverflow || finalKeep < c.keysTo-c.keysFrom
+	if len(out) > 0 && hasUnlisted {
+		listed = w.fillUnlistedSummary(c, out, ix.order[:finalKeep])
+	}
+	if hasUnlisted && c.cutsTo-c.cutsFrom >= 2 {
+		pf = w.buildPageFilter(c, listed, ix.pageFilter[:0])
+		if pf != nil {
+			ix.pageFilter = pf
+		}
 	}
 
-	return out
+	return out, pf
 }
 
 // fillUnlistedSummary populates the 80-byte summary reserved before the
-// trailer of out with every word of column c not in keptOrder, and updates
-// the directory checksum.
-func (w *Writer) fillUnlistedSummary(c *indexColumn, out []byte, keptOrder []int32) {
+// trailer of out with every word of column c not in keptOrder, updates the
+// directory checksum, and returns the listed-token bitmap.
+func (w *Writer) fillUnlistedSummary(c *indexColumn, out []byte, keptOrder []int32) vec.Bitmap {
 	ix := &w.ix
 	n := c.keysTo - c.keysFrom
 	listed := vec.Bitmap(grow(ix.listed, vec.BitmapWords(n)))
@@ -1236,6 +1344,8 @@ func (w *Writer) fillUnlistedSummary(c *indexColumn, out []byte, keptOrder []int
 	summary.put(out[trAt-unlistedSummarySize : trAt])
 	lists := int(binary.LittleEndian.Uint32(out[trAt+4:]))
 	binary.LittleEndian.PutUint32(out[len(out)-4:], crc32.Checksum(out[lists:len(out)-4], castagnoli))
+
+	return listed
 }
 
 // searchLists returns the most of the priced words, more than lo, whose

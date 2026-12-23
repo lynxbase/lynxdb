@@ -134,6 +134,9 @@ const (
 	// flagCounts marks a dictionary column that holds, after its entries,
 	// the number of rows of each.
 	flagCounts = 2
+	// flagPageFilter marks a paged column whose front ends with an
+	// unlisted-token page-mask filter (pagefilter.go), covered by frontCRC.
+	flagPageFilter = 4
 	// flagPaged marks a string or variant column whose values, or the
 	// entries of its dictionary, are a paged section (pages.go).
 	flagPaged = 8

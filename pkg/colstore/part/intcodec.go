@@ -45,17 +45,18 @@ type encodeScratch struct {
 type decodeScratch struct {
 	zbuf  []byte
 	pages pageTable
-	// page holds one decoded page, and valid the rows of a sparse chunk
-	// whose values TextOf reads.
-	page    []byte
-	valid   vec.Column
-	vals    []uint32
-	ints    []int64
-	codes8  []uint8
-	codes16 []uint16
-	codes32 []uint32
-	timed   timedValues
-	huff    *huff0.Scratch
+	// page holds one decoded page, pageOffsets its value offsets, and valid
+	// the rows of a sparse chunk whose values TextOf reads.
+	page        []byte
+	pageOffsets []uint32
+	valid       vec.Column
+	vals        []uint32
+	ints        []int64
+	codes8      []uint8
+	codes16     []uint16
+	codes32     []uint32
+	timed       timedValues
+	huff        *huff0.Scratch
 	// valueOffsets holds the offsets of the values of a sparse timed chunk
 	// before they are spread over its rows.
 	valueOffsets []uint32

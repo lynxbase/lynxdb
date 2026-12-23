@@ -3,6 +3,7 @@ package exec
 import (
 	"bytes"
 	"cmp"
+	"math/bits"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
 	"github.com/lynxbase/lynxdb/pkg/vec"
@@ -953,4 +954,293 @@ func (w *worker) anyListed(p *pred, ref *part.ColumnRef, inside bool, m []uint8,
 	w.markEntryRows(c, x.Universe(), w.cands, m, depth)
 
 	return true, true, false, nil
+}
+
+// unlistedTokenHashes appends to dst the token hashes of p that are not listed
+// in ref's WordIndex (and therefore belong to ref's unlisted-token page-mask
+// filter). It reports absent == true when the WordIndex proves a required word
+// is absent from the column.
+func (w *worker) unlistedTokenHashes(p *pred, ref *part.ColumnRef, dst []uint64) (hashes []uint64, absent bool, err error) {
+	if len(p.tokens) == 0 {
+		return dst, false, nil
+	}
+	// Exact single-word predicates already missed evalListed/anyListed, so
+	// their single token is guaranteed unlisted without another directory lookup.
+	if p.exact {
+		return append(dst, p.tokens...), false, nil
+	}
+	x, err := w.b.Words(ref)
+	if err != nil {
+		return nil, false, err
+	}
+	if x == nil {
+		return append(dst, p.tokens...), false, nil
+	}
+	if len(p.tokens) != len(p.tokenWords) {
+		return dst, false, nil
+	}
+	for i, word := range p.tokenWords {
+		if _, listed := x.Find(word); listed {
+			continue
+		}
+		if x.CanSettlePrefix(word) {
+			return nil, true, nil
+		}
+		dst = append(dst, p.tokens[i])
+	}
+
+	return dst, false, nil
+}
+
+// evalPageFiltered evaluates an OpMatch string predicate on a paged column
+// carrying an unlisted-token page-mask filter by probing the filter header,
+// skipping non-matching pages, and streaming only matching pages through a
+// single reusable page buffer without allocating a full-column Data slice.
+func (w *worker) evalPageFiltered(p *pred, depth int) (verdict, bool, error) {
+	if p.op != OpMatch || len(p.tokens) == 0 || w.shared != nil || w.x.scanText {
+		return none, false, nil
+	}
+	if p.lowerFallback != nil && !p.lowerASCIISafe {
+		return none, false, nil
+	}
+	if slot := p.path*kindSlots + int(vec.KindString) - 1; w.state[slot] == slotDecoded {
+		return none, false, nil
+	}
+	ref := w.ref(p.path, vec.KindString)
+	if ref == nil || !ref.HasPageFilter() {
+		return none, false, nil
+	}
+	var hashBuf [8]uint64
+	hashes, absent, err := w.unlistedTokenHashes(p, ref, hashBuf[:0])
+	if err != nil {
+		return none, true, err
+	}
+	if absent {
+		w.wordsByList++
+
+		return none, true, nil
+	}
+	if len(hashes) == 0 {
+		return none, false, nil
+	}
+	w.idx2 = w.idx2[:0]
+	read, pages, values, err := w.b.ScanFilteredPages(ref, hashes, func(firstVal int, offsets []uint32, data []byte) {
+		w.idx = p.pat.AppendMatches(w.idx[:0], offsets, data)
+		for _, local := range w.idx {
+			w.idx2 = append(w.idx2, uint32(firstVal)+local)
+		}
+	})
+	if err != nil {
+		return none, true, err
+	}
+	w.wordsByText++
+	w.pagesRead += int64(read)
+	w.pagesSkipped += int64(pages - read)
+	if read > 0 {
+		w.decoded = true
+	}
+
+	return w.pageFilteredVerdict(p.path, ref, values, depth)
+}
+
+// pageFilteredVerdict converts matching value or dictionary entry IDs in
+// w.idx2 (produced by a streaming page-filtered scan of column path) into a
+// filter verdict and selection at depth.
+func (w *worker) pageFilteredVerdict(path int, ref *part.ColumnRef, values, depth int) (verdict, bool, error) {
+	if len(w.idx2) == 0 {
+		return none, true, nil
+	}
+	if ref.Dict() {
+		if len(w.idx2) == values {
+			if ref.Count == w.rows {
+				return all, true, nil
+			}
+			valid, err := w.presence(path, vec.KindString)
+			if err != nil {
+				return none, true, err
+			}
+			if valid == nil {
+				return all, true, nil
+			}
+			vec.MaskFromBitmap(w.mask(depth), valid)
+
+			return some, true, nil
+		}
+		c, err := w.entryCodes(path)
+		if err != nil {
+			return none, true, err
+		}
+
+		return w.entryRows(c, values, w.idx2, depth), true, nil
+	}
+	if ref.Count == w.rows {
+		if len(w.idx2) == w.rows {
+			return all, true, nil
+		}
+		s := &w.sels[depth]
+		s.list = append(s.list[:0], w.idx2...)
+		s.kind = selList
+
+		return some, true, nil
+	}
+	valid, err := w.presence(path, vec.KindString)
+	if err != nil {
+		return none, true, err
+	}
+	if valid == nil {
+		if len(w.idx2) == w.rows {
+			return all, true, nil
+		}
+		s := &w.sels[depth]
+		s.list = append(s.list[:0], w.idx2...)
+		s.kind = selList
+
+		return some, true, nil
+	}
+	w.anyRows = valid.AppendSet(w.anyRows[:0])
+	s := &w.sels[depth]
+	list := s.list[:0]
+	for _, v := range w.idx2 {
+		list = append(list, w.anyRows[v])
+	}
+	s.list, s.kind = list, selList
+
+	return some, true, nil
+}
+
+// anyPageFiltered evaluates a free-text OpMatchAny predicate on one paged
+// string or variant column carrying an unlisted-token page-mask filter,
+// streaming only matching pages into m.
+func (w *worker) anyPageFiltered(p *pred, ref *part.ColumnRef, inside bool, m []uint8, depth int) (handled, found, every bool, err error) {
+	if w.x.scanText || !ref.HasPageFilter() || len(p.tokens) == 0 {
+		return false, false, false, nil
+	}
+	var hashBuf [8]uint64
+	hashes, absent, err := w.unlistedTokenHashes(p, ref, hashBuf[:0])
+	if err != nil {
+		return true, false, false, err
+	}
+	if absent {
+		w.wordsByList++
+
+		return true, false, false, nil
+	}
+	if len(hashes) == 0 {
+		return false, false, false, nil
+	}
+	w.idx2 = w.idx2[:0]
+	read, pages, values, err := w.b.ScanFilteredPages(ref, hashes, func(firstVal int, offsets []uint32, data []byte) {
+		w.idx = w.holders(p, inside, w.idx[:0], offsets, data)
+		for _, local := range w.idx {
+			w.idx2 = append(w.idx2, uint32(firstVal)+local)
+		}
+	})
+	if err != nil {
+		return true, false, false, err
+	}
+	w.pagesRead += int64(read)
+	w.pagesSkipped += int64(pages - read)
+	if read > 0 {
+		w.decoded = true
+		w.searched++
+	}
+	if len(w.idx2) == 0 {
+		return true, false, false, nil
+	}
+	if ref.Dict() {
+		if len(w.idx2) == values {
+			if ref.Count == w.rows {
+				return true, true, true, nil
+			}
+			if err := w.b.DecodePresence(ref, &w.anyCode); err != nil {
+				return true, false, false, err
+			}
+			if w.anyCode.Valid == nil {
+				return true, true, true, nil
+			}
+			other := w.mask(depth + 1)
+			vec.MaskFromBitmap(other, w.anyCode.Valid)
+			vec.MaskOr(m, m, other)
+
+			return true, true, false, nil
+		}
+		codeCol := &w.anyCode
+		size, ok, err := w.b.DecodeCodes(ref, codeCol)
+		if err != nil || !ok || size != values {
+			return true, false, false, cmp.Or(err, part.ErrCorrupt)
+		}
+		w.markEntryRows(codeCol, values, w.idx2, m, depth)
+
+		return true, true, false, nil
+	}
+	if ref.Count == w.rows {
+		if len(w.idx2) == w.rows {
+			return true, true, true, nil
+		}
+		for _, r := range w.idx2 {
+			m[r] = 0xFF
+		}
+
+		return true, true, false, nil
+	}
+	if err := w.b.DecodePresence(ref, &w.anyCode); err != nil {
+		return true, false, false, err
+	}
+	if w.anyCode.Valid != nil {
+		w.anyRows = w.anyCode.Valid.AppendSet(w.anyRows[:0])
+		for _, v := range w.idx2 {
+			m[w.anyRows[v]] = 0xFF
+		}
+	} else {
+		for _, r := range w.idx2 {
+			m[r] = 0xFF
+		}
+	}
+
+	return true, true, false, nil
+}
+
+// scanWordGroupPages probes ref's page-mask filter with the union of surviving
+// unlisted word hashes in g (indicated by liveMask), streams only matching
+// pages through a reusable single-page buffer, and appends matching value or
+// entry IDs to w.idx2 in ascending order.
+func (w *worker) scanWordGroupPages(p *pred, g *wordPass, ref *part.ColumnRef, liveMask uint64) (read, pages, values int, err error) {
+	var hashBuf [16]uint64
+	hashes := hashBuf[:0]
+	for k, i := range g.args {
+		if liveMask&(uint64(1)<<k) != 0 && len(p.args[i].tokens) > 0 {
+			hashes = append(hashes, p.args[i].tokens[0])
+		}
+	}
+	w.idx2 = w.idx2[:0]
+	var pageBitsBuf [256]uint64
+	read, pages, values, err = w.b.ScanFilteredPagesAny(ref, hashes, func(firstVal int, offsets []uint32, data []byte) {
+		n := len(offsets) - 1
+		words := vec.BitmapWords(n)
+		var pb vec.Bitmap
+		if words <= len(pageBitsBuf) {
+			pb = pageBitsBuf[:words]
+		} else {
+			pb = make(vec.Bitmap, words)
+		}
+		clear(pb)
+		g.words.OrHoldersMask(pb, offsets, data, liveMask)
+		for wi, word := range pb {
+			base := firstVal + wi<<6
+			for word != 0 {
+				w.idx2 = append(w.idx2, uint32(base+bits.TrailingZeros64(word)))
+				word &= word - 1
+			}
+		}
+	})
+	if err != nil {
+		return read, pages, values, err
+	}
+	w.pagesRead += int64(read)
+	w.pagesSkipped += int64(pages - read)
+	if read > 0 {
+		w.decoded = true
+	}
+
+	return read, pages, values, nil
 }
