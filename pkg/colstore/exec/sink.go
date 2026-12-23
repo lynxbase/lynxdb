@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 
 	"github.com/lynxbase/lynxdb/internal/querysort"
+	"github.com/lynxbase/lynxdb/pkg/colstore/part"
 	"github.com/lynxbase/lynxdb/pkg/mem"
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
@@ -66,10 +67,10 @@ func (s *sink) held() int {
 
 // add takes the rows of batch, one colVec per output column.
 func (s *sink) add(batch []colVec) error {
-	return s.addBatch(batch, false)
+	return s.addBatch(batch, false, false)
 }
 
-func (s *sink) addBatch(batch []colVec, publishRowTop bool) error {
+func (s *sink) addBatch(batch []colVec, publishRowTop, leadNonNumStr bool) error {
 	n := batch[0].len()
 	switch {
 	case s.raw:
@@ -80,7 +81,7 @@ func (s *sink) addBatch(batch []colVec, publishRowTop bool) error {
 		if s.first != nil {
 			s.first.offer(&batch[s.q.timeCol], n)
 		}
-		s.top.offer(batch, n, publishRowTop)
+		s.top.offer(batch, n, publishRowTop, leadNonNumStr)
 	case s.q.limit > 0 && s.cols[0].len()+n > s.q.limit:
 		take := s.q.limit - s.cols[0].len()
 		for c := range batch {
@@ -331,10 +332,27 @@ type topK struct {
 	gen     uint64
 	slotGen []uint64
 	pending []topBoundEntry
+	// leadSeen and leadNonNum track whether every row stored in t.rows has a
+	// non-null, non-numeric string in t.order[0].col, letting heap comparisons
+	// compare raw bytes without calling numberText.
+	leadSeen   bool
+	leadNonNum bool
 }
 
 func (t *topK) compare(a, b []Value) int {
-	for _, o := range t.order {
+	start := 0
+	if t.leadNonNum {
+		o := t.order[0]
+		if c := bytes.Compare(a[o.col].Bytes, b[o.col].Bytes); c != 0 {
+			if o.desc {
+				return -c
+			}
+
+			return c
+		}
+		start = 1
+	}
+	for _, o := range t.order[start:] {
 		if c := compareOrdered(a[o.col], b[o.col], o); c != 0 {
 			return c
 		}
@@ -345,7 +363,11 @@ func (t *topK) compare(a, b []Value) int {
 
 // before reports whether row i of batch sorts before the kept row.
 func (t *topK) before(batch []colVec, i int, row []Value) bool {
-	for _, o := range t.order {
+	return t.beforeFrom(batch, i, row, 0)
+}
+
+func (t *topK) beforeFrom(batch []colVec, i int, row []Value, from int) bool {
+	for _, o := range t.order[from:] {
 		if c := compareOrdered(batch[o.col].value(i), row[o.col], o); c != 0 {
 			return c < 0
 		}
@@ -354,9 +376,10 @@ func (t *topK) before(batch []colVec, i int, row []Value) bool {
 	return false
 }
 
-func (t *topK) offer(batch []colVec, n int, publishRowTop bool) {
+func (t *topK) offer(batch []colVec, n int, publishRowTop, leadNonNumStr bool) {
 	first := t.order[0]
 	lead := &batch[first.col]
+	leadFastStr := leadNonNumStr && lead.kind == vec.KindString
 	bounded, worst := t.bound != nil && lead.kind == vec.KindInt, int64(0)
 	if bounded {
 		worst = t.bound.Load()
@@ -366,17 +389,36 @@ func (t *topK) offer(batch []colVec, n int, publishRowTop bool) {
 	var places []int64
 	var snapInt bool
 	var snapWorstInt int64
+	var snapNonNumStr bool
+	var snapWorstBytes []byte
 	if t.rowTop != nil && publishRowTop {
 		snap = t.rowTop.snap.Load()
 		if t.rowTop.plan.placeCol >= 0 {
 			exactTie = true
 			places = batch[t.rowTop.plan.placeCol].ints
 		}
-		if snap != nil && lead.kind == vec.KindInt && snap.worst.Kind == vec.KindInt {
-			snapInt = true
-			snapWorstInt = snap.worst.Int
+		if snap != nil {
+			switch {
+			case lead.kind == vec.KindInt && snap.worst.Kind == vec.KindInt:
+				snapInt = true
+				snapWorstInt = snap.worst.Int
+			case leadFastStr && snap.worstStrNonNum:
+				snapNonNumStr = true
+				snapWorstBytes = snap.worst.Bytes
+			}
 		}
 	}
+	var rootNonNumStr bool
+	var rootBytes []byte
+	refreshRoot := func() {
+		if leadFastStr && len(t.rows) == t.k && t.rows[0][first.col].Kind == vec.KindString {
+			rootBytes = t.rows[0][first.col].Bytes
+			rootNonNumStr = t.leadNonNum || !part.IsNumericText(rootBytes)
+		} else {
+			rootNonNumStr = false
+		}
+	}
+	refreshRoot()
 	const maxPending = 256
 	changed, overflow := false, false
 	var batchGen uint64
@@ -392,7 +434,8 @@ func (t *topK) offer(batch []colVec, n int, publishRowTop bool) {
 			}
 		}
 		if snap != nil {
-			if snapInt {
+			switch {
+			case snapInt:
 				if v := lead.ints[i]; v != snapWorstInt {
 					if (v > snapWorstInt) != first.desc {
 						continue
@@ -400,7 +443,15 @@ func (t *topK) offer(batch []colVec, n int, publishRowTop bool) {
 				} else if exactTie && places[i] >= snap.worstPlace {
 					continue
 				}
-			} else {
+			case snapNonNumStr:
+				if c := bytes.Compare(lead.bytes(i), snapWorstBytes); c != 0 {
+					if (c > 0) != first.desc {
+						continue
+					}
+				} else if exactTie && places[i] >= snap.worstPlace {
+					continue
+				}
+			default:
 				pl := int64(0)
 				if exactTie {
 					pl = places[i]
@@ -411,6 +462,11 @@ func (t *topK) offer(batch []colVec, n int, publishRowTop bool) {
 			}
 		}
 		if len(t.rows) < t.k {
+			if !t.leadSeen {
+				t.leadSeen, t.leadNonNum = true, leadFastStr
+			} else if !leadFastStr {
+				t.leadNonNum = false
+			}
 			row := make([]Value, len(batch))
 			for c := range batch {
 				copyValue(&row[c], batch[c].value(i))
@@ -439,6 +495,9 @@ func (t *topK) offer(batch []colVec, n int, publishRowTop bool) {
 				}
 			}
 			t.up(len(t.rows) - 1)
+			if len(t.rows) == t.k {
+				refreshRoot()
+			}
 
 			continue
 		}
@@ -449,8 +508,19 @@ func (t *topK) offer(batch []colVec, n int, publishRowTop bool) {
 				continue
 			}
 		}
-		if !t.before(batch, i, root) {
+		if rootNonNumStr {
+			if c := bytes.Compare(lead.bytes(i), rootBytes); c != 0 {
+				if (c > 0) != first.desc {
+					continue
+				}
+			} else if !t.beforeFrom(batch, i, root, 1) {
+				continue
+			}
+		} else if !t.before(batch, i, root) {
 			continue
+		}
+		if !leadFastStr {
+			t.leadNonNum = false
 		}
 		for c := range batch {
 			copyValue(&root[c], batch[c].value(i))
@@ -476,6 +546,7 @@ func (t *topK) offer(batch []colVec, n int, publishRowTop bool) {
 			t.slotGen[0] = 0
 		}
 		t.down(0)
+		refreshRoot()
 	}
 	if changed && publishRowTop && t.rowTop != nil {
 		if !overflow {
@@ -490,6 +561,7 @@ func (t *topK) offer(batch []colVec, n int, publishRowTop bool) {
 
 // offerRow is offer for a row that another topK kept.
 func (t *topK) offerRow(row []Value) {
+	t.leadSeen, t.leadNonNum = true, false
 	if len(t.rows) < t.k {
 		t.rows = append(t.rows, row)
 		t.up(len(t.rows) - 1)
