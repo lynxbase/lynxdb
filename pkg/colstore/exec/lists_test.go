@@ -14,6 +14,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/colstore/exec"
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
 	"github.com/lynxbase/lynxdb/pkg/colstore/tokenfilter"
+	"github.com/lynxbase/lynxdb/pkg/vec"
 )
 
 // A query that the lists answer asks for the indexes of the blocks it opens
@@ -424,5 +425,113 @@ func TestDirectoryCountNegation(t *testing.T) {
 				t.Fatalf("want %d directory counts, got %+v", tc.blocks, st)
 			}
 		})
+	}
+}
+
+// TestUnpagedDictWordIndexAndFilterIsolation verifies that compact (< 16 KiB
+// dict text) and uniform-length packed encDict columns keep both their own
+// token filters and WordIndexes, preventing SeverityText cross-column bleed,
+// answering stats count() from WordIndex directories, and handling phrase
+// candidates without TextOf failing on unpaged columns.
+func TestUnpagedDictWordIndexAndFilterIsolation(t *testing.T) {
+	t.Parallel()
+	const blockRows = 4096
+	docs := make([][]byte, 3*blockRows)
+	for i := range docs {
+		blk := i / blockRows
+		tpl := i % 40
+		var body string
+		switch blk {
+		case 0:
+			// Unpaged encDict (< 16 KiB distinct templates) WITHOUT "error",
+			// while SeverityText has "ERROR" in this block.
+			body = fmt.Sprintf("request processed cleanly on worker node template %02d status ok path /api/v1/items/%02d", tpl, tpl)
+		case 1:
+			// Unpaged encDict (< 16 KiB distinct templates) WITH "error" and
+			// phrase "payment failed" on a subset of templates.
+			if tpl < 4 {
+				body = fmt.Sprintf("payment failed with error on gateway worker template %02d retry scheduled /api/v1/pay/%02d", tpl, tpl)
+			} else if tpl < 8 {
+				body = fmt.Sprintf("failed to record payment notice on gateway template %02d status ok /api/v1/pay/%02d", tpl, tpl)
+			} else {
+				body = fmt.Sprintf("payment completed cleanly on gateway worker template %02d status ok /api/v1/pay/%02d", tpl, tpl)
+			}
+		default:
+			// Uniform-length packed encDict (all strings identical length ->
+			// blobPacked, flagPaged == 0) WITH "error" on a subset of entries.
+			if tpl < 5 {
+				body = fmt.Sprintf("evt-error-payment-failed-worker-%02d-region-eu-west-01-shard-%02d", tpl, tpl%8)
+			} else {
+				body = fmt.Sprintf("evt-okmsg-payment-normal-worker-%02d-region-eu-west-01-shard-%02d", tpl, tpl%8)
+			}
+		}
+		sev := []string{"INFO", "INFO", "WARN", "ERROR"}[i%4]
+		docs[i] = []byte(fmt.Sprintf(`{"ts":%d,"TraceId":"%016x%016x","SeverityText":"%s","Body":%q}`,
+			1_700_000_000_000_000+int64(i)*1000, uint64(i+1)*0x9e3779b97f4a7c15, uint64(i+7)*0xbf58476d1ce4e5b9, sev, body))
+	}
+
+	snap := diffStore(t, docs, nil, "asasasc", false, blockRows)
+	p := snap.Parts()[0].Part
+	bodyID, ok := p.PathID("Body")
+	if !ok {
+		t.Fatal("missing Body path")
+	}
+	sevID, ok := p.PathID("SeverityText")
+	if !ok {
+		t.Fatal("missing SeverityText path")
+	}
+	var b part.Block
+	for bi := range p.NumBlocks() {
+		if err := p.OpenBlock(bi, &b); err != nil {
+			t.Fatal(err)
+		}
+		bref, ok := b.Column(bodyID, vec.KindString)
+		if !ok || !bref.Dict() || bref.Paged() {
+			t.Fatalf("block %d Body: want unpaged encDict, got ok=%v dict=%v paged=%v", bi, ok, bref.Dict(), bref.Paged())
+		}
+		var x part.WordIndex
+		if hasWI, err := b.WordIndex(bref, &x); err != nil || !hasWI {
+			t.Fatalf("block %d Body: want WordIndex on unpaged encDict, got hasWI=%v err=%v", bi, hasWI, err)
+		}
+		if !p.OwnFilter(bi, bodyID, vec.KindString) {
+			t.Fatalf("block %d Body: expected its own token filter", bi)
+		}
+		// Tiny 4-value SeverityText stays in the shared noPath filter.
+		if p.OwnFilter(bi, sevID, vec.KindString) {
+			t.Fatalf("block %d SeverityText: tiny 4-value enum should stay in shared filter", bi)
+		}
+	}
+
+	// Single-word count: block 0 skipped by Body's own token filter despite
+	// SeverityText="ERROR"; blocks 1 and 2 counted from WordIndex directories.
+	errFilter := exec.Match(anyOf("Body"), tokenfilter.Word("error").IgnoreCase())
+	errCount := &exec.Aggregate{Input: &exec.Scan{Filter: errFilter}, Aggs: []exec.Agg{{Name: "count", Func: exec.Count}}}
+	got, err := exec.Run(t.Context(), snap, errCount, exec.Options{Workers: 1, Forgetful: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := exec.Run(t.Context(), snap, errCount, exec.Options{Workers: 1, Forgetful: true, ScanText: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(resultRows(got), resultRows(want)) {
+		t.Fatalf("error count got %v, want %v", resultRows(got), resultRows(want))
+	}
+	if st := got.Stats; st.SkippedByToken != 1 || st.CountedByDirectory != 2 || st.WordsByText != 0 {
+		t.Fatalf("error count stats = %+v, want SkippedByToken=1 CountedByDirectory=2 WordsByText=0", st)
+	}
+
+	// Phrase and MatchAny candidate searches on unpaged indexed dicts (both
+	// Zstd and blobPacked) must agree with full text scan without errors.
+	for _, f := range []*exec.Expr{
+		exec.Match(anyOf("Body"), tokenfilter.Word("payment failed").IgnoreCase()),
+		exec.MatchAny(tokenfilter.Word("payment failed").IgnoreCase()),
+		exec.Match(anyOf("Body"), tokenfilter.Word("error").IgnoreCase()),
+		exec.MatchAny(tokenfilter.Word("error").IgnoreCase()),
+	} {
+		count := &exec.Aggregate{Input: &exec.Scan{Filter: f}, Aggs: []exec.Agg{{Name: "count", Func: exec.Count}}}
+		agreeCompare(t, snap, count, false, "unpaged dict count")
+		proj := &exec.Project{Input: &exec.Scan{Filter: f}, Exprs: []exec.Named{named("ts", num("ts"))}}
+		agreeCompare(t, snap, proj, false, "unpaged dict project")
 	}
 }

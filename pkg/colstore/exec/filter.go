@@ -1816,6 +1816,9 @@ func (w *worker) evalWordGroup(p *pred, g *wordPass, depth int) (verdict, bool, 
 			return none, true, err
 		}
 		if ok {
+			if id < 0 {
+				continue
+			}
 			if wx.Rows(id) == w.rows {
 				return all, true, nil
 			}

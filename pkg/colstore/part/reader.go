@@ -2306,7 +2306,7 @@ func (b *Block) col(i int) *ColumnRef {
 	indexOK := true
 	if c.flags&flagIndexed != 0 {
 		if groupWI {
-			if c.flags&flagPaged == 0 || len(b.part.groups) == 0 {
+			if (c.flags&flagPaged == 0 && c.enc != encDict) || len(b.part.groups) == 0 {
 				indexOK = false
 			} else {
 				g := &b.part.groups[b.part.groupOf(b.index)]
@@ -3931,7 +3931,7 @@ func (b *Block) DecodeCodes(ref *ColumnRef, dst *vec.Column) (int, bool, error) 
 	dst.Data, dst.Offsets, dst.Codes8, dst.Codes16 = dst.Data[:0], dst.Offsets[:0], dst.Codes8[:0], dst.Codes16[:0]
 	sparse := ref.flags&flagSparse != 0
 	var size uint64
-	if ref.index > 0 && !sparse {
+	if ref.index > 0 && !sparse && (ref.flags&flagPaged != 0 || b.hasWords(ref)) {
 		x, err := b.Words(ref)
 		if err != nil {
 			return 0, true, err

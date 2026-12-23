@@ -122,7 +122,14 @@ func (m *MockRemoteSource) pin(ctx context.Context, off, length int64) (SectionV
 		m.corrupted[key] = true
 	}
 	if shouldCorrupt && len(buf) > 0 {
-		buf[len(buf)/2] ^= 0xFF
+		// PinTail returns [HotTailOff, EOF) = dirs || footer || trailer; flip
+		// the trailing byte so OpenSource always sees corrupt footer/trailer
+		// regardless of how large dirs is relative to the footer.
+		if off+length == int64(len(m.raw)) {
+			buf[len(buf)-1] ^= 0xFF
+		} else {
+			buf[len(buf)/2] ^= 0xFF
+		}
 	}
 	m.nextToken++
 	tok := m.nextToken

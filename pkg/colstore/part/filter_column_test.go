@@ -74,8 +74,20 @@ func columnAnswers(t testing.TB, p *Part, own int, r *rand.Rand) float64 {
 		shared, hashes := map[uint64]bool{}, []uint64{}
 		for col, tokens := range truth {
 			ref, ok := b.Column(col.path, col.kind)
-			if !ok || filtered[col] != (int(ref.length) >= own) {
-				t.Fatalf("block %d: column %s/%s of %d bytes has a filter of its own: %v", i, p.Paths()[col.path], col.kind, ref.length, filtered[col])
+			size := int(ref.length)
+			if ok && (ref.flags&flagPaged != 0 || (ref.enc == encDict && (int(b.dataSize(ref)) >= max(own/16, 1) || !ref.Counted()))) {
+				var vals vec.Column
+				if err := b.DecodeValues(ref, &vals); err != nil {
+					t.Fatal(err)
+				}
+				raw := 0
+				for v := range ref.Count {
+					raw += len(vals.Bytes(v))
+				}
+				size = max(size, raw)
+			}
+			if !ok || filtered[col] != (size >= own) {
+				t.Fatalf("block %d: column %s/%s of %d bytes (size %d) has a filter of its own: %v", i, p.Paths()[col.path], col.kind, ref.length, size, filtered[col])
 			}
 			for h := range tokens {
 				hashes = append(hashes, h)

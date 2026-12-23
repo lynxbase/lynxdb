@@ -462,14 +462,14 @@ func (w *Writer) word(c *indexColumn, i int32) []byte {
 }
 
 // indexed records ent, just finished, as a column of the block that gets an
-// index when its text went to pages and it gets a filter of its own, and
-// drops its pairs otherwise.
-func (w *Writer) indexed(c *shred.Column, from, encoded int) {
+// index when it is a dictionary or paged flat column that gets a filter of
+// its own, and drops its pairs otherwise.
+func (w *Writer) indexed(c *shred.Column, from, size int) {
 	ix := &w.ix
 	ent := &w.ents[len(w.ents)-1]
 	dict := ent.enc == encDict
-	ok := ent.flags&flagPaged != 0 && encoded >= w.columnBytes &&
-		(dict && ix.idKind == 2 || ent.enc == encFlat && ix.idKind == 1)
+	ok := size >= w.columnBytes &&
+		(dict && ix.idKind == 2 || ent.enc == encFlat && ent.flags&flagPaged != 0 && ix.idKind == 1)
 	if !ok {
 		ix.pairTokens, ix.pairIDs, ix.words = ix.pairTokens[:from], ix.pairIDs[:from], ix.words[:ix.wordsFrom]
 
@@ -1783,7 +1783,7 @@ func setBits(buf []byte, at int, v uint64, width uint) {
 // bytes, and reports whether the index fits the chunk.
 func (c *ColumnRef) splitIndex() bool {
 	if c.index < indexTrailer || c.index > c.length || c.head > c.length-c.index || c.front > c.length-c.index ||
-		c.flags&flagPaged == 0 {
+		(c.flags&flagPaged == 0 && c.enc != encDict) {
 		return false
 	}
 	if c.indexDir != 0 && (c.indexDir < indexTrailer || c.indexDir > c.index) {
@@ -2252,6 +2252,18 @@ func (b *Block) WordIndex(ref *ColumnRef, x *WordIndex) (bool, error) {
 	}
 
 	return true, nil
+}
+
+// hasWords reports whether the WordIndex for ref is already open on b.
+func (b *Block) hasWords(ref *ColumnRef) bool {
+	col := int32(ref.slot - b.slot)
+	for _, c := range b.wordCols {
+		if c == col {
+			return true
+		}
+	}
+
+	return false
 }
 
 // Words returns the index of the words of the column of ref, read once

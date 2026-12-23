@@ -77,32 +77,50 @@ func (w *worker) listedPrefix(p *pred) (*part.WordIndex, *part.ColumnRef, int, i
 	return x, ref, lo, hi, true, nil
 }
 
+const (
+	wordMiss   int32 = -1
+	wordAbsent int32 = -2
+)
+
 // listedWord returns the index of the words of the column that p, a match
 // of one column, searches in the open block, and the number of p's word in
-// it, when p is a whole word that the index lists. It looks a word up once
-// a block.
+// it, when p is a whole word that the index settles: i >= 0 when the word is
+// listed, or i == -1 when a complete directory or unlisted-word summary proves
+// the word is absent from the column. It looks a word up once a block.
 func (w *worker) listedWord(p *pred) (*part.WordIndex, int, bool, error) {
-	if !p.exact || p.kind != predStr || w.shared != nil || w.x.scanText || w.wordAt[p.probe] < 0 {
+	if !p.exact || p.kind != predStr || w.shared != nil || w.x.scanText {
 		return nil, 0, false, nil
+	}
+	at := w.wordAt[p.probe]
+	if at == wordMiss {
+		return nil, 0, false, nil
+	}
+	if at == wordAbsent {
+		return nil, -1, true, nil
 	}
 	ref := w.ref(p.path, vec.KindString)
 	if ref == nil {
-		w.wordAt[p.probe] = -1
+		w.wordAt[p.probe] = wordMiss
 
 		return nil, 0, false, nil
 	}
 	x, err := w.b.Words(ref)
 	if err != nil || x == nil {
-		w.wordAt[p.probe] = -1
+		w.wordAt[p.probe] = wordMiss
 
 		return nil, 0, false, err
 	}
-	if at := w.wordAt[p.probe]; at > 0 {
+	if at > 0 {
 		return x, int(at - 1), true, nil
 	}
 	i, ok := x.Find(p.word)
 	if !ok {
-		w.wordAt[p.probe] = -1
+		if x.CanSettlePrefix(p.word) {
+			w.wordAt[p.probe] = wordAbsent
+
+			return x, -1, true, nil
+		}
+		w.wordAt[p.probe] = wordMiss
 
 		return nil, 0, false, nil
 	}
@@ -132,8 +150,13 @@ func (w *worker) listedDecide(p *pred) verdict {
 		if err != nil {
 			w.fault = err
 		}
-		if ok && x.Rows(i) == w.rows {
-			return all
+		if ok {
+			if i < 0 {
+				return none
+			}
+			if x.Rows(i) == w.rows {
+				return all
+			}
 		}
 
 		return some
@@ -204,6 +227,9 @@ func (w *worker) evalListed(p *pred, depth int) (verdict, bool, error) {
 		return none, false, err
 	}
 	w.wordsByList++
+	if i < 0 {
+		return none, true, nil
+	}
 	w.decoded = true
 	if x.Rows(i) == w.rows {
 		return all, true, nil
@@ -236,7 +262,6 @@ func (w *worker) entryCodes(path int) (*vec.Column, error) {
 	}
 	c := &w.entryCols[path]
 	if !w.entryColsOK[path] {
-		// Lists over entries are of a paged dictionary alone.
 		if _, ok, err := w.b.DecodeCodes(w.ref(path, vec.KindString), c); err != nil || !ok {
 			return nil, cmp.Or(err, part.ErrCorrupt)
 		}
@@ -335,6 +360,9 @@ func (w *worker) directoryCount(p *pred) (int, bool, error) {
 			x, i, ok, err := w.listedWord(p)
 			if !ok || err != nil {
 				return 0, false, err
+			}
+			if i < 0 {
+				return 0, true, nil
 			}
 
 			return x.Rows(i), true, nil
@@ -512,6 +540,38 @@ func (w *worker) testCandidates(p *pred, ref *part.ColumnRef, entries bool) erro
 
 		return nil
 	}
+	if !ref.Paged() {
+		if used, err := w.b.PackedTextOf(ref, w.cands, &w.candText); err != nil {
+			return err
+		} else if used {
+			t := &w.candText
+			m := p.pat.Matcher()
+			defer m.Close()
+			for k, v := range w.cands {
+				if m.Match(t.Data[t.Offsets[k]:t.Offsets[k+1]]) {
+					out = append(out, v)
+				}
+			}
+			w.cands = out
+
+			return nil
+		}
+		ok, err := w.b.DecodeEntries(ref, &w.candText)
+		if err != nil || !ok {
+			return cmp.Or(err, part.ErrCorrupt)
+		}
+		t := &w.candText
+		m := p.pat.Matcher()
+		defer m.Close()
+		for _, v := range w.cands {
+			if m.Match(t.Bytes(int(v))) {
+				out = append(out, v)
+			}
+		}
+		w.cands = out
+
+		return nil
+	}
 	read, pages, err := w.b.TextOf(ref, w.cands, &w.candText)
 	if err != nil {
 		return err
@@ -541,6 +601,9 @@ func (w *worker) narrowRows(p *pred, x *part.WordIndex, rows []uint32) ([]uint32
 			w.other, err = x.AppendList(i, w.other[:0])
 
 			return intersectLists(rows, w.other), true, err
+		}
+		if x.CanSettlePrefix(p.word) {
+			return rows[:0], true, nil
 		}
 	}
 	if p.prefixed {
@@ -609,6 +672,12 @@ func (w *worker) anyListed(p *pred, ref *part.ColumnRef, inside bool, m []uint8,
 		if p.exact {
 			i, ok := x.Find(p.word)
 			if !ok {
+				if x.CanSettlePrefix(p.word) {
+					w.wordsByList++
+
+					return true, false, false, nil
+				}
+
 				return false, false, false, nil
 			}
 			lo, hi = i, i+1
@@ -672,24 +741,55 @@ func (w *worker) anyListed(p *pred, ref *part.ColumnRef, inside bool, m []uint8,
 	if len(w.cands)*8 > values {
 		return false, false, false, nil
 	}
-	read, pages, err := w.b.TextOf(ref, w.cands, &w.candText)
-	if err != nil {
-		return true, false, false, err
-	}
-	w.decoded = true
-	w.wordsByText++
-	w.pagesRead += int64(read)
-	w.pagesSkipped += int64(pages - read)
-	t := &w.candText
-	out := w.cands[:0]
-	pm := p.pat.Matcher()
-	defer pm.Close()
-	for k, v := range w.cands {
-		if pm.Match(t.Data[t.Offsets[k]:t.Offsets[k+1]]) {
-			out = append(out, v)
+	if !ref.Paged() {
+		used, err := w.b.PackedTextOf(ref, w.cands, &w.candText)
+		if err != nil {
+			return true, false, false, err
 		}
+		w.decoded = true
+		w.wordsByText++
+		t := &w.candText
+		out := w.cands[:0]
+		pm := p.pat.Matcher()
+		defer pm.Close()
+		if used {
+			for k, v := range w.cands {
+				if pm.Match(t.Data[t.Offsets[k]:t.Offsets[k+1]]) {
+					out = append(out, v)
+				}
+			}
+		} else {
+			ok, err := w.b.DecodeEntries(ref, t)
+			if err != nil || !ok {
+				return true, false, false, cmp.Or(err, part.ErrCorrupt)
+			}
+			for _, v := range w.cands {
+				if pm.Match(t.Bytes(int(v))) {
+					out = append(out, v)
+				}
+			}
+		}
+		w.cands = out
+	} else {
+		read, pages, err := w.b.TextOf(ref, w.cands, &w.candText)
+		if err != nil {
+			return true, false, false, err
+		}
+		w.decoded = true
+		w.wordsByText++
+		w.pagesRead += int64(read)
+		w.pagesSkipped += int64(pages - read)
+		t := &w.candText
+		out := w.cands[:0]
+		pm := p.pat.Matcher()
+		defer pm.Close()
+		for k, v := range w.cands {
+			if pm.Match(t.Data[t.Offsets[k]:t.Offsets[k+1]]) {
+				out = append(out, v)
+			}
+		}
+		w.cands = out
 	}
-	w.cands = out
 	if len(w.cands) == 0 {
 		return true, false, false, nil
 	}
