@@ -61,6 +61,7 @@ type Job struct {
 // JobStatus is what is known of a job at one moment.
 type JobStatus struct {
 	ID        string
+	KeyID     string
 	Query     string
 	State     JobState
 	Started   time.Time
@@ -129,6 +130,7 @@ func (j *Job) StatusAndResult() (JobStatus, *columnar.Result) {
 	defer j.mu.Unlock()
 	st := JobStatus{
 		ID:        j.ID,
+		KeyID:     j.KeyID,
 		Query:     j.Query,
 		State:     j.state,
 		Started:   j.Started,
