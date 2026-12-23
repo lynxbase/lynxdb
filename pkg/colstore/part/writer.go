@@ -132,16 +132,16 @@ type Writer struct {
 	// closedGroups holds the layout of every filter group written, and
 	// closedGroupCols holds per-group indexed column spans under
 	// IncompatGroupWordIndex.
-	closedGroups      []closedGroupEntry
-	closedGroupCols   []groupWordCol
+	closedGroups        []closedGroupEntry
+	closedGroupCols     []groupWordCol
 	hasGroupWordIndex   bool
 	hasPageFilter       bool
 	hasSharedResidual   bool
 	hasStringBounds     bool
 	hasSingleToken      bool
 	hasPackedExceptions bool
-	groupMem          mergeReservation
-	groupMemCapHit    bool
+	groupMem            mergeReservation
+	groupMemCapHit      bool
 	// filters holds an entry for every filter of the part, the last
 	// groupFilters of them for the group being built. That group has
 	// grouped blocks, whose filters take stripe filter blocks in every
@@ -456,9 +456,9 @@ type dirEntry struct {
 	flags    uint8
 	extFlags uint8
 	count    int
-	off    uint32
-	length uint32
-	crc    uint32
+	off      uint32
+	length   uint32
+	crc      uint32
 	// head and headCRC are, for a dictionary column, the bytes of its chunk
 	// up to the codes and their checksum, crc then that of the codes;
 	// dictEnd is where the codes begin in the block being built.
@@ -475,14 +475,14 @@ type dirEntry struct {
 	// index is the total WordIndex bytes, indexDir its directory bytes,
 	// indexLists its lists bytes, and blockWordIdx is its 1-based index in
 	// w.blockWordEntries while the block is being built.
-	index        uint32
-	indexDir     uint32
-	indexLists   uint32
-	blockWordIdx uint32
-	minI         int64
-	maxI         int64
-	minF         float64
-	maxF         float64
+	index           uint32
+	indexDir        uint32
+	indexLists      uint32
+	blockWordIdx    uint32
+	minI            int64
+	maxI            int64
+	minF            float64
+	maxF            float64
 	minStrPfx       uint64
 	maxStrPfx       uint64
 	strMeta         uint8
