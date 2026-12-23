@@ -897,10 +897,44 @@ func (w *Writer) closeGroup(last bool) {
 	// In every stripe the pieces of one column's filters lie side by side,
 	// block after block, so that looking a token up in a column reads one
 	// place of the group and not one per block.
-	order, starts := w.order[:0], w.starts[:0]
+	starts := w.starts[:0]
 	for i, at := 0, 0; i < w.groupFilters; i++ {
-		order, starts = append(order, int32(i)), append(starts, at)
+		starts = append(starts, at)
 		at += w.stripes * int(binary.LittleEndian.Uint32(entries[i*filterEntrySize+8:])) * tokenfilter.BlockBytes
+	}
+	order, _ := orderFilterEntries(entries, w.order[:0])
+	w.order, w.starts = order, starts
+	pages, placed := w.pages[:0], 0
+	for k := 0; k < w.stripes; k++ {
+		for _, i := range order {
+			piece := int(binary.LittleEndian.Uint32(entries[int(i)*filterEntrySize+8:])) * tokenfilter.BlockBytes
+			src := w.filterData[starts[i]+k*piece : starts[i]+(k+1)*piece]
+			for len(src) > 0 {
+				pages, placed, src = appendFilterPiece(pages, src, placed, groupFlush)
+				if len(src) > 0 {
+					w.writePages(pages)
+					pages = pages[:0]
+				}
+			}
+		}
+	}
+	w.writePages(pages)
+	w.pages = pages[:0]
+	w.writeGroupWordIndexes(&cg)
+	w.closedGroups = append(w.closedGroups, cg)
+	w.filterData, w.groupFilters, w.grouped, w.stripe = w.filterData[:0], 0, 0, 0
+	w.groupMem.release(w.groupMem.bytes)
+	w.groupMemCapHit = false
+}
+
+// orderFilterEntries sorts filter indices 0..n-1 into stripe layout order
+// (non-ngram before ngram, then ColumnID, then Kind, preserving block order)
+// and patches each entry's cumulative before-block offset in place.
+func orderFilterEntries(entries []byte, order []int32) ([]int32, uint32) {
+	n := len(entries) / filterEntrySize
+	order = order[:0]
+	for i := range n {
+		order = append(order, int32(i))
 	}
 	slices.SortStableFunc(order, func(a, b int32) int {
 		x, y := entries[int(a)*filterEntrySize:], entries[int(b)*filterEntrySize:]
@@ -917,42 +951,44 @@ func (w *Writer) closeGroup(last bool) {
 		binary.LittleEndian.PutUint32(e[12:], before)
 		before += binary.LittleEndian.Uint32(e[8:])
 	}
-	w.order, w.starts = order, starts
-	pages, placed := w.pages[:0], 0
-	for k := 0; k < w.stripes; k++ {
-		for _, i := range order {
-			piece := int(binary.LittleEndian.Uint32(entries[int(i)*filterEntrySize+8:])) * tokenfilter.BlockBytes
-			src := w.filterData[starts[i]+k*piece : starts[i]+(k+1)*piece]
-			for len(src) > 0 {
-				if placed%pageBlocks == 0 {
-					if len(pages) >= groupFlush {
-						w.writePages(pages)
-						pages = pages[:0]
-					}
-					pages = append(pages, filterPad[:tokenfilter.BlockBytes]...)
-				}
-				n := min(len(src), (pageBlocks-placed%pageBlocks)*tokenfilter.BlockBytes)
-				pages = append(pages, src[:n]...)
-				src, placed = src[n:], placed+n/tokenfilter.BlockBytes
+
+	return order, before
+}
+
+// appendFilterPiece appends filter blocks from src into CRC-reserved 4 KiB
+// filter pages starting at block index placed. When maxPages > 0 and len(pages)
+// reaches maxPages at a page boundary, it stops and returns the remaining src.
+func appendFilterPiece(pages, src []byte, placed, maxPages int) ([]byte, int, []byte) {
+	for len(src) > 0 {
+		rem := placed % pageBlocks
+		if rem == 0 {
+			if maxPages > 0 && len(pages) >= maxPages {
+				return pages, placed, src
 			}
+			pages = append(pages, filterPad[:tokenfilter.BlockBytes]...)
 		}
+		n := min(len(src), (pageBlocks-rem)*tokenfilter.BlockBytes)
+		pages = append(pages, src[:n]...)
+		src = src[n:]
+		placed += n / tokenfilter.BlockBytes
 	}
-	w.writePages(pages)
-	w.pages = pages[:0]
-	w.writeGroupWordIndexes(&cg)
-	w.closedGroups = append(w.closedGroups, cg)
-	w.filterData, w.groupFilters, w.grouped, w.stripe = w.filterData[:0], 0, 0, 0
-	w.groupMem.release(w.groupMem.bytes)
-	w.groupMemCapHit = false
+
+	return pages, placed, nil
+}
+
+// sealFilterPages writes the Castagnoli CRC32C into bytes [0:4] of every
+// 4 KiB page (and any trailing partial page) in pages.
+func sealFilterPages(pages []byte) {
+	for at := 0; at < len(pages); at += filterPage {
+		page := pages[at:min(at+filterPage, len(pages))]
+		binary.LittleEndian.PutUint32(page, crc32.Checksum(page[4:], castagnoli))
+	}
 }
 
 // writePages writes filter pages after putting the checksum of each at its
 // start.
 func (w *Writer) writePages(pages []byte) {
-	for at := 0; at < len(pages); at += filterPage {
-		page := pages[at:min(at+filterPage, len(pages))]
-		binary.LittleEndian.PutUint32(page, crc32.Checksum(page[4:], castagnoli))
-	}
+	sealFilterPages(pages)
 	w.write(pages)
 }
 

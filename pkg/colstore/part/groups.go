@@ -227,6 +227,65 @@ func (w *Writer) encodeGroups(c *indexColumn, order []int32, most int) (index []
 // groupWidth returns the bits of the code of a group among groups.
 func groupWidth(groups int) uint { return uint(max(bits.Len(uint(groups-1)), 1)) }
 
+// appendFrontCodedWord appends one front-coded word to dst.
+func appendFrontCodedWord(dst, prev, word []byte, bucketStart bool) []byte {
+	if bucketStart {
+		dst = append(dst, byte(len(word)))
+
+		return append(dst, word...)
+	}
+	shared := commonPrefix(prev, word)
+	dst = append(dst, byte(shared), byte(len(word)-shared))
+
+	return append(dst, word[shared:]...)
+}
+
+// appendWordDirTail appends wordSec, bucket offsets, optional secTable,
+// optional UnlistedSummary, and the 28-byte CRC-sealed trailer to out starting
+// from directory base dirBase.
+func appendWordDirTail(out []byte, dirBase int, listsSection []byte, wordsBytes, numWords, universe, groups int, complete bool, summary *UnlistedSummary, wordSec []byte, buckets []uint32, secDescs []listSectionDesc, numListSecs int) []byte {
+	if numListSecs >= 2 {
+		out = append(out, wordSec...)
+	}
+	for _, at := range buckets {
+		out = binary.LittleEndian.AppendUint32(out, at)
+	}
+	var listsOrTableCRC uint32
+	groupsWord := uint32(groups)
+	if numListSecs >= 2 {
+		secTableStart := len(out)
+		out = append(out, byte(numListSecs))
+		for _, sd := range secDescs {
+			out = binary.LittleEndian.AppendUint32(out, sd.off)
+			out = binary.LittleEndian.AppendUint32(out, sd.storedLen)
+			out = binary.LittleEndian.AppendUint32(out, sd.crc)
+		}
+		listsOrTableCRC = crc32.Checksum(out[secTableStart:], castagnoli)
+		groupsWord |= flagIndexSections
+	} else {
+		listsOrTableCRC = crc32.Checksum(listsSection, castagnoli)
+	}
+	if complete {
+		groupsWord |= flagIndexComplete
+	} else {
+		var sumBuf [unlistedSummarySize]byte
+		if summary != nil {
+			summary.put(sumBuf[:])
+		}
+		out = append(out, sumBuf[:]...)
+		groupsWord |= flagIndexSummary
+	}
+	out = binary.LittleEndian.AppendUint32(out, uint32(numWords))
+	out = binary.LittleEndian.AppendUint32(out, uint32(len(listsSection)))
+	out = binary.LittleEndian.AppendUint32(out, uint32(wordsBytes))
+	out = binary.LittleEndian.AppendUint32(out, uint32(universe))
+	out = binary.LittleEndian.AppendUint32(out, groupsWord)
+	out = binary.LittleEndian.AppendUint32(out, listsOrTableCRC)
+	out = binary.LittleEndian.AppendUint32(out, crc32.Checksum(out[dirBase:], castagnoli))
+
+	return out
+}
+
 // appendWordDirectory returns the index of the lists section and the words of
 // byWord, of column c, whose lists have the forms and sizes given, nil for
 // those of their tokens: lists over universe values, or over groups of them.
@@ -241,15 +300,11 @@ func (w *Writer) appendWordDirectory(c *indexColumn, section []byte, byWord []in
 	var prev []byte
 	for j, i := range byWord {
 		word := w.word(c, i)
-		if j%wordBucket == 0 {
+		bucketStart := j%wordBucket == 0
+		if bucketStart {
 			buckets = append(buckets, uint32(len(out)-from))
-			out = append(out, byte(len(word)))
-			out = append(out, word...)
-		} else {
-			shared := commonPrefix(prev, word)
-			out = append(out, byte(shared), byte(len(word)-shared))
-			out = append(out, word[shared:]...)
 		}
+		out = appendFrontCodedWord(out, prev, word, bucketStart)
 		prev = word
 	}
 	words := len(out) - from
@@ -262,45 +317,11 @@ func (w *Writer) appendWordDirectory(c *indexColumn, section []byte, byWord []in
 		out = binary.LittleEndian.AppendUint16(out, uint16(t.rows-1))
 		out = binary.LittleEndian.AppendUint16(out, form<<14|size)
 	}
-	if numListSecs >= 2 {
-		out = append(out, wordSec...)
-	}
-	for _, at := range buckets {
-		out = binary.LittleEndian.AppendUint32(out, at)
-	}
 	ix.buckets = buckets
-	var listsOrTableCRC uint32
-	groupsWord := uint32(groups)
-	if numListSecs >= 2 {
-		secTableStart := len(out)
-		out = append(out, byte(numListSecs))
-		for _, sd := range secDescs {
-			out = binary.LittleEndian.AppendUint32(out, sd.off)
-			out = binary.LittleEndian.AppendUint32(out, sd.storedLen)
-			out = binary.LittleEndian.AppendUint32(out, sd.crc)
-		}
-		listsOrTableCRC = crc32.Checksum(out[secTableStart:], castagnoli)
-		groupsWord |= flagIndexSections
-	} else {
-		listsOrTableCRC = crc32.Checksum(section, castagnoli)
-	}
 	complete := !c.hasOverflow && len(byWord) == c.keysTo-c.keysFrom
-	if complete {
-		groupsWord |= flagIndexComplete
-	} else {
-		// Reserve space for the 80-byte summary; fillUnlistedSummary populates
-		// it and updates the directory checksum once the winning index is chosen.
-		var zero [unlistedSummarySize]byte
-		out = append(out, zero[:]...)
-		groupsWord |= flagIndexSummary
-	}
-	out = binary.LittleEndian.AppendUint32(out, uint32(len(byWord)))
-	out = binary.LittleEndian.AppendUint32(out, uint32(len(section)))
-	out = binary.LittleEndian.AppendUint32(out, uint32(words))
-	out = binary.LittleEndian.AppendUint32(out, uint32(universe))
-	out = binary.LittleEndian.AppendUint32(out, groupsWord)
-	out = binary.LittleEndian.AppendUint32(out, listsOrTableCRC)
-	out = binary.LittleEndian.AppendUint32(out, crc32.Checksum(out[len(section):], castagnoli))
+	// When !complete, passing nil summary reserves 80 zero bytes that
+	// fillUnlistedSummary populates once the winning index is chosen.
+	out = appendWordDirTail(out, from, section, words, len(byWord), universe, groups, complete, nil, wordSec, buckets, secDescs, numListSecs)
 	ix.index = out
 
 	return out

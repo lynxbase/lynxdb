@@ -231,8 +231,6 @@ const shortShare = 4
 // kindSlots is the number of value kinds a path can hold, rounded up.
 const kindSlots = 8
 
-const noPath = ^uint32(0)
-
 const (
 	mergeReadAheadTotal  = 32 << 20
 	minCursorReadAhead   = 2 << 20

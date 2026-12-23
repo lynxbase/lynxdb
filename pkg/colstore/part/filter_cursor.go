@@ -3,7 +3,6 @@ package part
 import (
 	"context"
 	"encoding/binary"
-	"hash/crc32"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore/tokenfilter"
 	"github.com/lynxbase/lynxdb/pkg/vec"
@@ -160,7 +159,7 @@ func (fc *FilterCursor) checkStripePages(slot int, g *filterGroup, n, size uint6
 				return slot, ErrCorrupt
 			}
 			page := pin.view.Data[pgOff-pin.baseOff : pgEnd-pin.baseOff]
-			if crc32.Checksum(page[4:], castagnoli) != binary.LittleEndian.Uint32(page) {
+			if !verifyFilterPageCRC(page) {
 				corrupt = true
 
 				break
@@ -208,17 +207,7 @@ func (fc *FilterCursor) cellMayContain(slot int, g *filterGroup, n, size, h uint
 
 		return tokenfilter.CellMayContain(pin.view.Data[rel:rel+size*tokenfilter.BlockBytes], h, cells), nil
 	}
-	var buf [1024]byte
-	cell := buf[:0]
-	for pos, end := n, n+size; pos < end; {
-		from := g.off + pos/pageBlocks*filterPage + (1+pos%pageBlocks)*tokenfilter.BlockBytes
-		take := min(end-pos, pageBlocks-pos%pageBlocks)
-		rel := from - pin.baseOff
-		cell = append(cell, pin.view.Data[rel:rel+take*tokenfilter.BlockBytes]...)
-		pos += take
-	}
-
-	return tokenfilter.CellMayContain(cell, h, cells), nil
+	return splitCellMayContainFrom(pin.view.Data, pin.baseOff, g.off, n, size, h, cells), nil
 }
 
 func (fc *FilterCursor) holdsSpan(gi int, g *filterGroup, f int, hashes []uint64, colFrom, colTo uint64) (bool, error) {
@@ -530,10 +519,8 @@ func (fc *FilterCursor) MayContainNumber(i int, n int64) (bool, error) {
 		return false, nil
 	}
 	nf := uint64(float64(u))
-	for _, r := range p.blockNumRanges(i) {
-		if (u >= r[0] && u <= r[1]) || (nf != u && nf >= r[0] && nf <= r[1]) {
-			return true, nil
-		}
+	if mayContainNumRangeAbs(p.blockNumRanges(i), u, nf) {
+		return true, nil
 	}
 	gi := p.groupOf(i)
 	g, first, end := p.blockFilters(i)
