@@ -20,10 +20,13 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/testcontainers/testcontainers-go"
 	"github.com/testcontainers/testcontainers-go/wait"
 
+	"github.com/lynxbase/lynxdb/pkg/colstore/part"
+	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
 	"github.com/lynxbase/lynxdb/pkg/mem"
 	"github.com/lynxbase/lynxdb/pkg/objstore"
 )
@@ -1225,5 +1228,271 @@ func TestMinIOIntegration(t *testing.T) {
 	}
 	if _, err := client.Head(ctx, "parts/large-66mb.part"); !errors.Is(err, objstore.ErrNotFound) {
 		t.Fatalf("MinIO Head after Delete: got %v, want ErrNotFound", err)
+	}
+}
+
+func TestClientGetRangesCoalescedAlignedBudgetAndFault(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	mock := newMockS3Server("coal-bucket", "eu-north-1")
+	cluster := newMultiIPClusterTB(t, mock, 4)
+
+	client, err := New(ctx, Config{
+		Bucket:              "coal-bucket",
+		Endpoint:            "http://s3.mock.internal",
+		Region:              "eu-north-1",
+		AccessKeyID:         "AKIA_COAL",
+		SecretAccessKey:     "SECRET_COAL",
+		CoalesceGapMetadata: 128 << 10,
+		CoalesceGapData:     256 << 10,
+		MaxCoalescedRange:   8 << 20,
+		Resolver:            staticIPResolver{ips: cluster.ips},
+		DialContext:         cluster.dialContext,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	const objSize = 16 << 20
+	blob := make([]byte, objSize)
+	for i := range blob {
+		blob[i] = byte(i*53 + (i >> 11))
+	}
+	if _, err := client.Put(ctx, "parts/01.part", bytes.NewReader(blob), objstore.PutOptions{ContentLength: objSize}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Sparse 48 KiB filter-stripe fetch (128 ranges, 16-256 KiB gaps):
+	// assert >= 4x S3 GET reduction, hole ratio <= 0.35, exact bytes, and 0 leaked Budget bytes.
+	const numStripes = 128
+	const stripeLen = 48 << 10
+	gaps := []int64{16 << 10, 32 << 10, 16 << 10, 24 << 10, 16 << 10, 256 << 10}
+	stripes := make([]objstore.ByteRange, numStripes)
+	var off int64
+	for i := range numStripes {
+		stripes[i] = objstore.ByteRange{Offset: off, Length: stripeLen}
+		off += stripeLen + gaps[i%len(gaps)]
+	}
+
+	st := &objstore.IOStats{}
+	budget := mem.NewBudget(64<<20, nil)
+	rctx := mem.WithBudget(objstore.WithIOStats(ctx, st), budget)
+	mock.reqsTotal.Store(0)
+
+	got := make([][]byte, numStripes)
+	err = client.GetRangesCoalesced(rctx, "parts/01.part", stripes, objstore.GetOptions{Class: objstore.ClassIndex}, func(idx int, data []byte) error {
+		// The first stripe in every coalesced span starts at RelOffset 0, which is 4 KiB-aligned.
+		if idx%6 == 0 && uintptr(unsafe.Pointer(unsafe.SliceData(data)))%mem.AlignedPageSize != 0 {
+			return fmt.Errorf("span start slice for idx %d is not 4 KiB aligned", idx)
+		}
+		got[idx] = bytes.Clone(data)
+
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("GetRangesCoalesced sparse stripes: %v", err)
+	}
+	if budget.Used() != 0 {
+		t.Fatalf("Budget.Used() = %d after GetRangesCoalesced, want 0", budget.Used())
+	}
+
+	snap := st.Snapshot()
+	if snap.S3GetsTotal == 0 || float64(numStripes)/float64(snap.S3GetsTotal) < 4.0 {
+		t.Fatalf("S3 GET reduction = %d / %d, want >= 4x", numStripes, snap.S3GetsTotal)
+	}
+	holeRatio := float64(snap.CoalescedHoleBytes) / float64(snap.S3BytesFetched)
+	if holeRatio > 0.35 {
+		t.Fatalf("coalesced_hole_bytes / s3_bytes_fetched = %.4f, want <= 0.35", holeRatio)
+	}
+	for i, r := range stripes {
+		if !bytes.Equal(got[i], blob[r.Offset:r.Offset+r.Length]) {
+			t.Fatalf("stripe %d payload mismatch", i)
+		}
+	}
+
+	// 2. Mid-span HTTP 403 error releases all reserved Budget bytes and returns all AlignedBufs.
+	disjoint := make([]objstore.ByteRange, 10)
+	for i := range disjoint {
+		disjoint[i] = objstore.ByteRange{Offset: int64(i) * (512 << 10), Length: 64 << 10}
+	}
+	var getSeq atomic.Int64
+	mock.intercept = func(w http.ResponseWriter, r *http.Request, _ string) bool {
+		if r.Method == http.MethodGet && getSeq.Add(1) == 4 {
+			mock.writeError(w, http.StatusForbidden, "AccessDenied", "injected fault")
+
+			return true
+		}
+
+		return false
+	}
+
+	faultBudget := mem.NewBudget(64<<20, nil)
+	faultCtx := mem.WithBudget(ctx, faultBudget)
+	err = client.GetRangesCoalesced(faultCtx, "parts/01.part", disjoint, objstore.GetOptions{Class: objstore.ClassIndex}, func(_ int, _ []byte) error {
+		return nil
+	})
+	mock.intercept = nil
+	if !errors.Is(err, objstore.ErrAccessDenied) {
+		t.Fatalf("expected ErrAccessDenied, got %v", err)
+	}
+	if used := faultBudget.Used(); used != 0 {
+		t.Fatalf("leaked %d Budget bytes after mid-span S3 error", used)
+	}
+
+	// 3. Budget cap enforcement under concurrent 8 MiB coalesced reads: Peak() <= Limit.
+	capBudget := mem.NewBudget(16<<20, nil) // 16 MiB cap (2 concurrent 8 MiB spans max)
+	capCtx := objstore.WithQueryLimiter(mem.WithBudget(ctx, capBudget), objstore.NewQueryLimiter(2))
+	two8MiB := []objstore.ByteRange{
+		{Offset: 0, Length: 8 << 20},
+		{Offset: 8 << 20, Length: 8 << 20},
+	}
+	err = client.GetRangesCoalesced(capCtx, "parts/01.part", two8MiB, objstore.GetOptions{Class: objstore.ClassColumnar}, func(idx int, data []byte) error {
+		if uintptr(unsafe.Pointer(unsafe.SliceData(data)))%mem.AlignedPageSize != 0 {
+			return fmt.Errorf("8 MiB span %d not 4 KiB aligned", idx)
+		}
+		if len(data) != 8<<20 {
+			return fmt.Errorf("8 MiB span %d len=%d", idx, len(data))
+		}
+
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("capped 2x8MiB GetRangesCoalesced: %v", err)
+	}
+	if capBudget.Peak() > capBudget.Limit() {
+		t.Fatalf("Budget.Peak() = %d > Limit = %d", capBudget.Peak(), capBudget.Limit())
+	}
+	if capBudget.Used() != 0 {
+		t.Fatalf("Budget.Used() = %d, want 0", capBudget.Used())
+	}
+}
+
+type s3TestPartSource struct {
+	client *Client
+	id     part.PartID
+}
+
+func (s *s3TestPartSource) ID() part.PartID { return s.id }
+func (s *s3TestPartSource) Size() int64     { return s.id.Size }
+func (s *s3TestPartSource) Close() error    { return nil }
+func (s *s3TestPartSource) IOPolicy() part.IOPolicy {
+	return part.IOPolicy{
+		CoalesceGap:       256 << 10,
+		MinReadSize:       64 << 10,
+		MaxReadSize:       4 << 20,
+		PrefetchGroups:    4,
+		WholeDictRatio:    0.40,
+		DictMacroPageSize: 256 << 10,
+		SkipHeaderCheck:   true,
+	}
+}
+
+func (s *s3TestPartSource) PinRange(ctx context.Context, off, length int64) (part.SectionView, error) {
+	var out []byte
+	err := s.client.GetRangesCoalesced(ctx, s.id.Key, []objstore.ByteRange{{Offset: off, Length: length}},
+		objstore.GetOptions{Class: objstore.ClassMetadata, IfMatchETag: s.id.ETag},
+		func(_ int, data []byte) error {
+			out = bytes.Clone(data)
+
+			return nil
+		})
+	if err != nil {
+		return part.SectionView{}, err
+	}
+
+	return part.SectionView{Data: out}, nil
+}
+
+func (s *s3TestPartSource) PinTail(ctx context.Context, hint part.TailHint) (part.SectionView, int64, int64, error) {
+	// Fetch one aligned 256 KiB tail suffix (or exact requested tail when hint specifies > 256 KiB).
+	tailLen := int64(objstore.DataBlockSize)
+	if hint.SpeculativeBytes > tailLen {
+		tailLen = hint.SpeculativeBytes
+	}
+	if tailLen > s.id.Size {
+		tailLen = s.id.Size
+	}
+	off := s.id.Size - tailLen
+	view, err := s.PinRange(ctx, off, tailLen)
+	if err != nil {
+		return part.SectionView{}, 0, 0, err
+	}
+
+	return view, off, s.id.Size, nil
+}
+
+func (s *s3TestPartSource) PrefetchRanges(_ context.Context, _ []part.ByteRange) {}
+
+func TestColdLXPTPartOpenOverS3GetBudget(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	mock := newMockS3Server("lxpt-bucket", "eu-north-1")
+	cluster := newMultiIPClusterTB(t, mock, 4)
+
+	client, err := New(ctx, Config{
+		Bucket:          "lxpt-bucket",
+		Endpoint:        "http://s3.mock.internal",
+		Region:          "eu-north-1",
+		AccessKeyID:     "AKIA_LXPT",
+		SecretAccessKey: "SECRET_LXPT",
+		Resolver:        staticIPResolver{ips: cluster.ips},
+		DialContext:     cluster.dialContext,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	// Build a valid LXPT v1 part whose [dirs][recent][footer][trailer] tail fits <= 256 KiB.
+	var partBuf bytes.Buffer
+	w := part.NewWriter(&partBuf, part.Options{Ordered: true, SortKey: []string{"svc"}, Dictionary: true})
+	batch := shred.NewBatch(shred.Options{})
+	baseTS := int64(1_700_000_000e9)
+	for blk := range 4 {
+		batch.Reset()
+		for row := range 256 {
+			seq := blk*256 + row
+			doc := fmt.Sprintf(`{"svc":"checkout-%d","msg":"request completed with status 200 seq=%d"}`, row%8, seq)
+			if err := batch.AddJSON([]byte(doc), baseTS+int64(seq)*1_000_000); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := w.WriteBatch(batch); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	rawPart := partBuf.Bytes()
+	meta, err := client.Put(ctx, "indexes/idx/parts/0001.part", bytes.NewReader(rawPart), objstore.PutOptions{
+		ContentLength: int64(len(rawPart)),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	st := &objstore.IOStats{}
+	openCtx := objstore.WithIOStats(ctx, st)
+	src := &s3TestPartSource{
+		client: client,
+		id: part.PartID{
+			Key:  "indexes/idx/parts/0001.part",
+			ETag: meta.ETag,
+			Size: meta.Size,
+		},
+	}
+
+	opened, err := part.OpenSource(openCtx, src, part.TailHint{})
+	if err != nil {
+		t.Fatalf("OpenSource over S3: %v", err)
+	}
+	defer opened.Close()
+
+	gets := st.S3GetsTotal.Load()
+	if gets != 1 {
+		t.Fatalf("cold LXPT v1 part open (size=%d, tail <= 256 KiB) took %d S3 GETs, want 1", meta.Size, gets)
 	}
 }

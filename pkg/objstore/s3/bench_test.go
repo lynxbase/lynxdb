@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lynxbase/lynxdb/pkg/mem"
 	"github.com/lynxbase/lynxdb/pkg/objstore"
 )
 
@@ -213,6 +214,212 @@ func BenchmarkS3GetRangeSteadyStateAllocs(b *testing.B) {
 			b.Fatal(err)
 		}
 	}
+}
+
+func BenchmarkS3GetRangesCoalescedSteadyStateAllocs(b *testing.B) {
+	budget := mem.NewBudget(1<<30, nil)
+	st := &objstore.IOStats{}
+	ctx := mem.WithBudget(objstore.WithIOStats(context.Background(), st), budget)
+
+	// Four 12 KiB ranges separated by 5.33 KiB gaps merge into one 64 KiB coalesced GET.
+	const spanLen = 64 << 10
+	ranges := []objstore.ByteRange{
+		{Offset: 52 << 10, Length: 12 << 10},
+		{Offset: 0, Length: 12 << 10},
+		{Offset: 36 << 10, Length: 12 << 10},
+		{Offset: 16 << 10, Length: 12 << 10},
+	}
+	backendAddrs := startZeroAllocHTTP1RangeServer(b, spanLen)
+
+	ipToAddr := make(map[string]string, len(backendAddrs))
+	ips := make([]net.IPAddr, 0, len(backendAddrs))
+	for i, addr := range backendAddrs {
+		logicalIP := fmt.Sprintf("10.254.3.%d", i+1)
+		ipToAddr[logicalIP] = addr
+		ips = append(ips, net.IPAddr{IP: net.ParseIP(logicalIP)})
+	}
+	dialFn := func(dctx context.Context, network, addr string) (net.Conn, error) {
+		host, _, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, err
+		}
+		var d net.Dialer
+
+		return d.DialContext(dctx, network, ipToAddr[host])
+	}
+
+	client, err := New(ctx, Config{
+		Bucket:          "bench-coal-bucket",
+		Endpoint:        "http://s3.mock.internal",
+		Region:          "eu-north-1",
+		AccessKeyID:     "AKIA_BENCH",
+		SecretAccessKey: "SECRET_BENCH",
+		HedgeEnabled:    true,
+		HedgeMinDelay:   150 * time.Millisecond,
+		Resolver:        staticIPResolver{ips: ips},
+		DialContext:     dialFn,
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer client.Close()
+
+	var sink byte
+	onRange := func(_ int, data []byte) error {
+		sink ^= data[0]
+
+		return nil
+	}
+
+	// Warm HTTP/1.1 keep-alive connections and 64 KiB AlignedPool class.
+	for range 16 {
+		if err := client.GetRangesCoalesced(ctx, "part.bin", ranges, objstore.GetOptions{Class: objstore.ClassIndex}, onRange); err != nil {
+			b.Fatal(err)
+		}
+	}
+
+	b.SetBytes(48 << 10)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if err := client.GetRangesCoalesced(ctx, "part.bin", ranges, objstore.GetOptions{Class: objstore.ClassIndex}, onRange); err != nil {
+			b.Fatal(err)
+		}
+	}
+	_ = sink
+}
+
+func BenchmarkS3CoalesceRangesFetch(b *testing.B) {
+	ctx := context.Background()
+	liveURI := os.Getenv("LYNXDB_BENCH_S3_URI")
+	liveRegion := os.Getenv("LYNXDB_BENCH_S3_REGION")
+	if liveRegion == "" {
+		liveRegion = "eu-north-1"
+	}
+
+	const objectSize = 32 << 20
+	var (
+		client  *Client
+		objKey  = "bench-coalesce-32mb.part"
+		cleanup func()
+	)
+
+	if liveURI != "" {
+		c, err := New(ctx, Config{
+			URI:             liveURI,
+			Region:          liveRegion,
+			MaxInflightGets: 256,
+			HedgeEnabled:    true,
+			HedgeMinDelay:   150 * time.Millisecond,
+		})
+		if err != nil {
+			b.Fatalf("New live S3 client: %v", err)
+		}
+		client = c
+		blob := make([]byte, objectSize)
+		if _, err := client.Put(ctx, objKey, bytes.NewReader(blob), objstore.PutOptions{ContentLength: objectSize}); err != nil {
+			_ = client.Close()
+			b.Fatalf("seed live S3 object: %v", err)
+		}
+		cleanup = func() {
+			_ = client.Delete(context.Background(), objKey)
+			_ = client.Close()
+		}
+	} else {
+		mock := newMockS3Server("bench-coal-tp", "eu-north-1")
+		cluster := newMultiIPClusterTB(b, mock, 16)
+		c, err := New(ctx, Config{
+			Bucket:          "bench-coal-tp",
+			Endpoint:        "http://s3.mock.internal",
+			Region:          "eu-north-1",
+			AccessKeyID:     "AKIA_BENCH",
+			SecretAccessKey: "SECRET_BENCH",
+			MaxInflightGets: 256,
+			HedgeEnabled:    true,
+			HedgeMinDelay:   150 * time.Millisecond,
+			Resolver:        staticIPResolver{ips: cluster.ips},
+			DialContext:     cluster.dialContext,
+		})
+		if err != nil {
+			b.Fatal(err)
+		}
+		client = c
+		blob := make([]byte, objectSize)
+		if _, err := client.Put(ctx, objKey, bytes.NewReader(blob), objstore.PutOptions{ContentLength: objectSize}); err != nil {
+			_ = client.Close()
+			b.Fatal(err)
+		}
+		cleanup = func() { _ = client.Close() }
+	}
+	defer cleanup()
+
+	// 1. Sparse 48 KiB filter stripes (128 ranges, 16-256 KiB gaps).
+	const numStripes = 128
+	gaps := []int64{16 << 10, 32 << 10, 16 << 10, 24 << 10, 16 << 10, 256 << 10}
+	stripes := make([]objstore.ByteRange, numStripes)
+	var off int64
+	for i := range numStripes {
+		stripes[i] = objstore.ByteRange{Offset: off, Length: 48 << 10}
+		off += (48 << 10) + gaps[i%len(gaps)]
+	}
+
+	b.Run("sparse_48K_x128", func(b *testing.B) {
+		st := &objstore.IOStats{}
+		budget := mem.NewBudget(256<<20, nil)
+		rctx := mem.WithBudget(objstore.WithIOStats(ctx, st), budget)
+
+		b.SetBytes(int64(numStripes) * (48 << 10))
+		b.ReportAllocs()
+		b.ResetTimer()
+		var iters int64
+		for b.Loop() {
+			iters++
+			if err := client.GetRangesCoalesced(rctx, objKey, stripes, objstore.GetOptions{Class: objstore.ClassIndex}, func(_ int, _ []byte) error {
+				return nil
+			}); err != nil {
+				b.Fatal(err)
+			}
+		}
+		snap := st.Snapshot()
+		if snap.S3GetsTotal > 0 {
+			b.ReportMetric(float64(iters*numStripes)/float64(snap.S3GetsTotal), "get_reduction_x")
+		}
+		if snap.S3BytesFetched > 0 {
+			b.ReportMetric(float64(snap.CoalescedHoleBytes)/float64(snap.S3BytesFetched), "hole_ratio")
+		}
+	})
+
+	// 2. Dense 256 KiB column scan (32 blocks = 8 MiB -> 1 GET).
+	dense := make([]objstore.ByteRange, 32)
+	for i := range dense {
+		dense[i] = objstore.ByteRange{Offset: int64(i) * (256 << 10), Length: 256 << 10}
+	}
+
+	b.Run("dense_256K_x32", func(b *testing.B) {
+		st := &objstore.IOStats{}
+		budget := mem.NewBudget(256<<20, nil)
+		rctx := mem.WithBudget(objstore.WithIOStats(ctx, st), budget)
+
+		b.SetBytes(8 << 20)
+		b.ReportAllocs()
+		b.ResetTimer()
+		var iters int64
+		for b.Loop() {
+			iters++
+			if err := client.GetRangesCoalesced(rctx, objKey, dense, objstore.GetOptions{Class: objstore.ClassColumnar}, func(_ int, _ []byte) error {
+				return nil
+			}); err != nil {
+				b.Fatal(err)
+			}
+		}
+		snap := st.Snapshot()
+		if snap.S3GetsTotal > 0 {
+			b.ReportMetric(float64(iters*32)/float64(snap.S3GetsTotal), "get_reduction_x")
+		}
+		if snap.S3BytesFetched > 0 {
+			b.ReportMetric(float64(snap.CoalescedHoleBytes)/float64(snap.S3BytesFetched), "hole_ratio")
+		}
+	})
 }
 
 // BenchmarkS3GetRangeThroughput benchmarks concurrent GetRange throughput across

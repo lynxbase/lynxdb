@@ -125,6 +125,12 @@ const (
 	// LYNXDB_STORAGE_OBJECT_STORE_ANONYMOUS enables unsigned requests for public S3 buckets.
 	// YAML key: storage.object_store.anonymous. Default: false.
 	LYNXDB_STORAGE_OBJECT_STORE_ANONYMOUS = "LYNXDB_STORAGE_OBJECT_STORE_ANONYMOUS"
+	// LYNXDB_STORAGE_OBJECT_STORE_COALESCE_GAP_DATA sets the max read-hole gap bridged for columnar and text-blob ranges.
+	// YAML key: storage.object_store.coalesce_gap_data. Default: 256kb.
+	LYNXDB_STORAGE_OBJECT_STORE_COALESCE_GAP_DATA = "LYNXDB_STORAGE_OBJECT_STORE_COALESCE_GAP_DATA"
+	// LYNXDB_STORAGE_OBJECT_STORE_COALESCE_GAP_METADATA sets the max read-hole gap bridged for metadata and index ranges.
+	// YAML key: storage.object_store.coalesce_gap_metadata. Default: 128kb.
+	LYNXDB_STORAGE_OBJECT_STORE_COALESCE_GAP_METADATA = "LYNXDB_STORAGE_OBJECT_STORE_COALESCE_GAP_METADATA"
 	// LYNXDB_STORAGE_OBJECT_STORE_ENDPOINT overrides the S3 endpoint URL for R2, MinIO, or S3-compatible stores.
 	// YAML key: storage.object_store.endpoint. Default: "".
 	LYNXDB_STORAGE_OBJECT_STORE_ENDPOINT = "LYNXDB_STORAGE_OBJECT_STORE_ENDPOINT"
@@ -137,6 +143,9 @@ const (
 	// LYNXDB_STORAGE_OBJECT_STORE_HEDGE_MIN_DELAY sets the minimum TTFB delay before dispatching a hedged S3 GET.
 	// YAML key: storage.object_store.hedge_min_delay. Default: 150ms.
 	LYNXDB_STORAGE_OBJECT_STORE_HEDGE_MIN_DELAY = "LYNXDB_STORAGE_OBJECT_STORE_HEDGE_MIN_DELAY"
+	// LYNXDB_STORAGE_OBJECT_STORE_MAX_COALESCED_RANGE sets the maximum byte length of a single coalesced S3 range GET.
+	// YAML key: storage.object_store.max_coalesced_range. Default: 8mb.
+	LYNXDB_STORAGE_OBJECT_STORE_MAX_COALESCED_RANGE = "LYNXDB_STORAGE_OBJECT_STORE_MAX_COALESCED_RANGE"
 	// LYNXDB_STORAGE_OBJECT_STORE_MAX_INFLIGHT_GETS caps global concurrent S3 range GETs (0 = max(64, 8*GOMAXPROCS)).
 	// YAML key: storage.object_store.max_inflight_gets. Default: 0.
 	LYNXDB_STORAGE_OBJECT_STORE_MAX_INFLIGHT_GETS = "LYNXDB_STORAGE_OBJECT_STORE_MAX_INFLIGHT_GETS"

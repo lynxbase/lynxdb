@@ -112,6 +112,9 @@ func EntriesWithCLI(configPath string, cli []CLIOverride) []Entry {
 	add("storage.object_store.per_query_max_inflight_gets", strconv.Itoa(cfg.Storage.ObjectStore.PerQueryMaxInflightGets), strconv.Itoa(dflt.Storage.ObjectStore.PerQueryMaxInflightGets), strconv.Itoa(fileCfg.Storage.ObjectStore.PerQueryMaxInflightGets), LYNXDB_STORAGE_OBJECT_STORE_PER_QUERY_MAX_INFLIGHT_GETS)
 	add("storage.object_store.hedge_enabled", strconv.FormatBool(cfg.Storage.ObjectStore.HedgeEnabled), strconv.FormatBool(dflt.Storage.ObjectStore.HedgeEnabled), strconv.FormatBool(fileCfg.Storage.ObjectStore.HedgeEnabled), LYNXDB_STORAGE_OBJECT_STORE_HEDGE_ENABLED)
 	add("storage.object_store.hedge_min_delay", cfg.Storage.ObjectStore.HedgeMinDelay.String(), dflt.Storage.ObjectStore.HedgeMinDelay.String(), fileCfg.Storage.ObjectStore.HedgeMinDelay.String(), LYNXDB_STORAGE_OBJECT_STORE_HEDGE_MIN_DELAY)
+	add("storage.object_store.coalesce_gap_metadata", cfg.Storage.ObjectStore.CoalesceGapMetadata.String(), dflt.Storage.ObjectStore.CoalesceGapMetadata.String(), fileCfg.Storage.ObjectStore.CoalesceGapMetadata.String(), LYNXDB_STORAGE_OBJECT_STORE_COALESCE_GAP_METADATA)
+	add("storage.object_store.coalesce_gap_data", cfg.Storage.ObjectStore.CoalesceGapData.String(), dflt.Storage.ObjectStore.CoalesceGapData.String(), fileCfg.Storage.ObjectStore.CoalesceGapData.String(), LYNXDB_STORAGE_OBJECT_STORE_COALESCE_GAP_DATA)
+	add("storage.object_store.max_coalesced_range", cfg.Storage.ObjectStore.MaxCoalescedRange.String(), dflt.Storage.ObjectStore.MaxCoalescedRange.String(), fileCfg.Storage.ObjectStore.MaxCoalescedRange.String(), LYNXDB_STORAGE_OBJECT_STORE_MAX_COALESCED_RANGE)
 
 	// Helper for duration fields.
 	durationEntry := func(key string, val, dfltVal, fileVal time.Duration, envVar string) {

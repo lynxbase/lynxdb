@@ -143,6 +143,23 @@ func (o *ObjectStoreConfig) validate() error {
 	if o.HedgeMinDelay < 0 {
 		return validationErr("storage", "object_store.hedge_min_delay", o.HedgeMinDelay.String(), "must not be negative")
 	}
+	if o.CoalesceGapMetadata < 0 {
+		return validationErr("storage", "object_store.coalesce_gap_metadata", o.CoalesceGapMetadata.String(), "must not be negative")
+	}
+	if o.CoalesceGapData < 0 {
+		return validationErr("storage", "object_store.coalesce_gap_data", o.CoalesceGapData.String(), "must not be negative")
+	}
+	if o.MaxCoalescedRange < 64*KB {
+		return validationErr("storage", "object_store.max_coalesced_range", o.MaxCoalescedRange.String(), "must be at least 64kb")
+	}
+	if o.CoalesceGapMetadata > o.MaxCoalescedRange {
+		return validationErr("storage", "object_store.coalesce_gap_metadata", o.CoalesceGapMetadata.String(),
+			fmt.Sprintf("must be <= object_store.max_coalesced_range (%s)", o.MaxCoalescedRange.String()))
+	}
+	if o.CoalesceGapData > o.MaxCoalescedRange {
+		return validationErr("storage", "object_store.coalesce_gap_data", o.CoalesceGapData.String(),
+			fmt.Sprintf("must be <= object_store.max_coalesced_range (%s)", o.MaxCoalescedRange.String()))
+	}
 
 	return nil
 }

@@ -10,6 +10,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/lynxbase/lynxdb/pkg/mem"
 )
 
 var castagnoliTable = crc32.MakeTable(crc32.Castagnoli)
@@ -24,11 +26,13 @@ type memObject struct {
 // MemStore is a deterministic, concurrency-safe in-memory Store implementation
 // for unit and integration tests across storage and manifest layers.
 type MemStore struct {
-	mu      sync.RWMutex // guards objects, seq, and closed
-	objects map[string]memObject
-	seq     uint64
-	closed  bool
-	nowFn   func() time.Time
+	mu           sync.RWMutex // guards objects, seq, and closed
+	objects      map[string]memObject
+	seq          uint64
+	closed       bool
+	nowFn        func() time.Time
+	alignedPool  mem.AlignedPool
+	coalescePool mem.Pool[CoalesceScratch]
 }
 
 // NewMemStore creates an empty in-memory object store.
@@ -114,7 +118,7 @@ func (m *MemStore) GetRangesCoalesced(
 	opts GetOptions,
 	onRange func(idx int, data []byte) error,
 ) error {
-	return ExecuteCoalescedGroups(ctx, m, key, ranges, opts, onRange)
+	return executeCoalescedRanges(ctx, m, &m.alignedPool, &m.coalescePool, key, ranges, opts, DefaultCoalescePolicy(opts.Class), 16, onRange)
 }
 
 // Put writes key unconditionally unless opts specifies conditional flags.

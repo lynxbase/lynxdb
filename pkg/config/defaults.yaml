@@ -37,6 +37,9 @@
 #     per_query_max_inflight_gets: 64 # Per-query concurrent range GET cap
 #     hedge_enabled: true            # Adaptive p95 tail-latency hedging across S3 IPs
 #     hedge_min_delay: 150ms         # Minimum TTFB delay before dispatching a hedged GET
+#     coalesce_gap_metadata: 128kb   # Max read-hole gap bridged for metadata and index ranges
+#     coalesce_gap_data: 256kb       # Max read-hole gap bridged for columnar and text-blob ranges
+#     max_coalesced_range: 8mb       # Maximum byte length of a single coalesced S3 range GET
 
 # Query execution configuration.
 # query:
