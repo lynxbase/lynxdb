@@ -320,12 +320,13 @@ type Client struct {
 	sched         *scheduler
 	hedger        *tailHedger
 	hedgePool     sync.Pool
-	alignedPool   mem.AlignedPool
-	coalescePool  mem.Pool[objstore.CoalesceScratch]
 
 	stateMu sync.Mutex // guards closed transitions with wg.Add
 	closed  atomic.Bool
 	wg      sync.WaitGroup
+
+	coalescePool mem.Pool[objstore.CoalesceScratch]
+	alignedPool  mem.AlignedPool
 }
 
 // New constructs and initializes an S3-compatible Client.
