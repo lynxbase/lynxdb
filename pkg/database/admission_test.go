@@ -3,7 +3,9 @@ package database
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math/rand/v2"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -756,5 +758,498 @@ func TestDBCustomSchedulerOpenCoreSeam(t *testing.T) {
 	}
 	if !stub.closed.Load() {
 		t.Fatal("custom scheduler was not closed on DB.Close")
+	}
+}
+
+type mockQuotaProvider struct {
+	mu     sync.RWMutex
+	limits map[string]int
+	names  map[string]string
+}
+
+func newMockQuotaProvider() *mockQuotaProvider {
+	return &mockQuotaProvider{
+		limits: make(map[string]int),
+		names:  make(map[string]string),
+	}
+}
+
+func (m *mockQuotaProvider) Set(keyID, name string, limit int) {
+	m.mu.Lock()
+	m.limits[keyID] = limit
+	m.names[keyID] = name
+	m.mu.Unlock()
+}
+
+func (m *mockQuotaProvider) KeyMaxConcurrent(keyID string) (int, string) {
+	m.mu.RLock()
+	lim := m.limits[keyID]
+	name := m.names[keyID]
+	m.mu.RUnlock()
+	return lim, name
+}
+
+// TestFairQueueMultiTenantAbusiveKeyNoStarvation exercises the 5-key workload:
+// 1 abusive key firing 160 heavy queries alongside 4 normal keys firing 10
+// lightweight queries each against max_concurrent=16, max_queued=128,
+// max_concurrent_per_key=8.
+func TestFairQueueMultiTenantAbusiveKeyNoStarvation(t *testing.T) {
+	t.Parallel()
+
+	const (
+		maxConcurrent = 16
+		maxQueued     = 128
+		maxPerKey     = 8
+		heavyDur      = 25 * time.Millisecond
+		lightDur      = 2 * time.Millisecond
+	)
+	quotas := newMockQuotaProvider()
+	quotas.Set("ak_abusive", "abusive", 0)
+	for i := range 4 {
+		id := fmt.Sprintf("ak_norm_%d", i)
+		quotas.Set(id, fmt.Sprintf("norm-%d", i), 0)
+	}
+
+	sched := NewFairQueueScheduler(FairQueueConfig{
+		MaxConcurrent:       maxConcurrent,
+		MaxConcurrentPerKey: maxPerKey,
+		MaxQueued:           maxQueued,
+		QueueTimeout:        5 * time.Second,
+		KeyQuota:            quotas,
+	})
+	defer sched.Close()
+
+	var (
+		abusiveOK       atomic.Int32
+		abusivePerKey   atomic.Int32
+		abusiveOtherErr atomic.Int32
+		normalOK        atomic.Int32
+		normalErr       atomic.Int32
+		waitMu          sync.Mutex
+		normalWaits     []time.Duration
+	)
+
+	var wg sync.WaitGroup
+	// Abusive key fires 160 heavy queries first to saturate slots and its own queue.
+	for range 160 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			rel, _, err := sched.Acquire(t.Context(), AdmissionRequest{
+				KeyID:  "ak_abusive",
+				Class:  ClassInteractive,
+				Weight: 2,
+			})
+			if err != nil {
+				if errors.Is(err, ErrKeyConcurrencyLimit) {
+					abusivePerKey.Add(1)
+				} else {
+					abusiveOtherErr.Add(1)
+				}
+				return
+			}
+			time.Sleep(heavyDur)
+			rel()
+			abusiveOK.Add(1)
+		}()
+	}
+
+	// Wait briefly until the abusive burst is active and queued.
+	deadline := time.Now().Add(time.Second)
+	for sched.Active() < maxConcurrent && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+
+	// 4 normal keys fire 10 lightweight queries each.
+	for k := range 4 {
+		keyID := fmt.Sprintf("ak_norm_%d", k)
+		for range 10 {
+			wg.Add(1)
+			go func(kid string) {
+				defer wg.Done()
+				rel, wait, err := sched.Acquire(t.Context(), AdmissionRequest{
+					KeyID:  kid,
+					Class:  ClassInteractive,
+					Weight: 1,
+				})
+				if err != nil {
+					normalErr.Add(1)
+					return
+				}
+				waitMu.Lock()
+				normalWaits = append(normalWaits, wait)
+				waitMu.Unlock()
+				time.Sleep(lightDur)
+				rel()
+				normalOK.Add(1)
+			}(keyID)
+		}
+	}
+
+	wg.Wait()
+
+	if normalErr.Load() != 0 || normalOK.Load() != 40 {
+		t.Fatalf("normal keys: ok=%d err=%d, want 40/0", normalOK.Load(), normalErr.Load())
+	}
+	if abusivePerKey.Load() == 0 {
+		t.Fatalf("expected abusive key excess queries to hit per-key queue cap, ok=%d perKey=%d other=%d",
+			abusiveOK.Load(), abusivePerKey.Load(), abusiveOtherErr.Load())
+	}
+	if abusiveOtherErr.Load() != 0 {
+		t.Fatalf("unexpected non-per-key errors for abusive key: %d", abusiveOtherErr.Load())
+	}
+
+	slices.Sort(normalWaits)
+	p99Idx := max(0, (len(normalWaits)*99)/100-1)
+	p99 := normalWaits[p99Idx]
+	// Under heavyDur=25ms, normal keys must not be starved behind 64+ heavy queries
+	// (which would take >100ms); allow 4x heavyDur slack for CI jitter while still
+	// catching any FIFO starvation.
+	if p99 > 4*heavyDur {
+		t.Fatalf("normal keys p99 wait = %v, exceeds starvation bound %v (all=%v)", p99, 4*heavyDur, normalWaits)
+	}
+
+	st := sched.Stats()
+	if st.Active != 0 || st.Queued != 0 || len(st.ActiveByKey) != 0 || len(st.QueuedByKey) != 0 {
+		t.Fatalf("leaked slots/keys after drain: %+v", st)
+	}
+}
+
+func TestFairQueueStrictPerKeyCapEvenWhenIdle(t *testing.T) {
+	t.Parallel()
+
+	quotas := newMockQuotaProvider()
+	quotas.Set("ak_agent", "agent", 4)
+	quotas.Set("ak_dash", "dashboards", 0)
+
+	sched := NewFairQueueScheduler(FairQueueConfig{
+		MaxConcurrent:       32,
+		MaxConcurrentPerKey: 16,
+		MaxQueued:           128,
+		QueueTimeout:        50 * time.Millisecond,
+		KeyQuota:            quotas,
+	})
+	defer sched.Close()
+
+	// Fill all 4 strict slots for agent while 28 global slots remain idle.
+	rels := make([]func(), 4)
+	for i := range 4 {
+		rel, wait, err := sched.Acquire(t.Context(), AdmissionRequest{KeyID: "ak_agent", Class: ClassInteractive})
+		if err != nil || wait != 0 {
+			t.Fatalf("slot %d: wait=%v err=%v", i, wait, err)
+		}
+		rels[i] = rel
+	}
+	defer func() {
+		for _, rel := range rels {
+			rel()
+		}
+	}()
+
+	// 5th query for agent must block and time out with key-specific error naming key + limit.
+	errCh := make(chan error, 1)
+	go func() {
+		_, _, err := sched.Acquire(t.Context(), AdmissionRequest{KeyID: "ak_agent", Class: ClassInteractive})
+		errCh <- err
+	}()
+
+	// Wait until 5th query is queued.
+	deadline := time.Now().Add(time.Second)
+	for sched.Queued() != 1 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	st := sched.Stats()
+	if st.Active != 4 || st.ActiveByKey["ak_agent"] != 4 || st.QueuedByKey["ak_agent"] != 1 {
+		t.Fatalf("unexpected stats while agent capped: %+v", st)
+	}
+
+	// Meanwhile another key acquires a free global slot immediately without waiting on agent.
+	dashRel, dashWait, err := sched.Acquire(t.Context(), AdmissionRequest{KeyID: "ak_dash", Class: ClassInteractive})
+	if err != nil {
+		t.Fatalf("other key failed while global slots idle: %v", err)
+	}
+	if dashWait != 0 {
+		t.Fatalf("other key waited %v, want 0", dashWait)
+	}
+	dashRel()
+
+	// Check agent's 5th query timed out with exact contract.
+	err = <-errCh
+	if !errors.Is(err, ErrKeyConcurrencyLimit) || !errors.Is(err, ErrTooManyQueries) {
+		t.Fatalf("5th agent query err = %v, want ErrKeyConcurrencyLimit", err)
+	}
+	ae, ok := errors.AsType[*AdmissionError](err)
+	if !ok || ae.Reason != RejectPerKeyLimit || ae.KeyLimit != 4 || ae.KeyName != "agent" {
+		t.Fatalf("unexpected AdmissionError: %+v", ae)
+	}
+	wantMsg := "key agent already runs 4 queries, its limit; none finished within 50ms"
+	if ae.Error() != wantMsg {
+		t.Fatalf("error message = %q, want %q", ae.Error(), wantMsg)
+	}
+}
+
+func TestFairQueueWorkConservingBurstAndYield(t *testing.T) {
+	t.Parallel()
+
+	sched := NewFairQueueScheduler(FairQueueConfig{
+		MaxConcurrent:       8,
+		MaxConcurrentPerKey: 4,
+		MaxQueued:           32,
+		QueueTimeout:        2 * time.Second,
+	})
+	defer sched.Close()
+
+	// Key A alone bursts up to all 8 global slots (work-conserving).
+	aRels := make([]func(), 8)
+	for i := range 8 {
+		rel, _, err := sched.Acquire(t.Context(), AdmissionRequest{KeyID: "ak_a", Class: ClassInteractive})
+		if err != nil {
+			t.Fatalf("burst slot %d: %v", i, err)
+		}
+		aRels[i] = rel
+	}
+	if st := sched.Stats(); st.Active != 8 || st.ActiveByKey["ak_a"] != 8 {
+		t.Fatalf("expected work-conserving burst to 8, got %+v", st)
+	}
+
+	// Enqueue 2 more for Key A, then 2 for Key B.
+	// Hold newly granted slots until checked so the first 2 releases wake exactly 2 waiters.
+	gotOrder := make(chan string, 4)
+	releaseGranted := make(chan struct{})
+	var wg sync.WaitGroup
+	enqueue := func(keyID string) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			rel, _, err := sched.Acquire(t.Context(), AdmissionRequest{KeyID: keyID, Class: ClassInteractive})
+			if err != nil {
+				t.Errorf("%s acquire: %v", keyID, err)
+				return
+			}
+			gotOrder <- keyID
+			<-releaseGranted
+			rel()
+		}()
+	}
+	enqueue("ak_a")
+	enqueue("ak_a")
+	deadline := time.Now().Add(time.Second)
+	for sched.Queued() < 2 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	enqueue("ak_b")
+	enqueue("ak_b")
+	for sched.Queued() < 4 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+
+	// Release 2 slots from Key A: Key B (active=0 < 4) must take BOTH slots ahead of Key A (active>=6 >= 4).
+	aRels[0]()
+	aRels[1]()
+	first := <-gotOrder
+	second := <-gotOrder
+	if first != "ak_b" || second != "ak_b" {
+		t.Fatalf("first two granted = (%s, %s), want (ak_b, ak_b)", first, second)
+	}
+
+	close(releaseGranted)
+	for _, rel := range aRels[2:] {
+		rel()
+	}
+	wg.Wait()
+	if st := sched.Stats(); st.Active != 0 || st.Queued != 0 {
+		t.Fatalf("leaked slots: %+v", st)
+	}
+}
+
+func TestFairQueueDRRAlternatesWithSingleSlot(t *testing.T) {
+	t.Parallel()
+
+	sched := NewFairQueueScheduler(FairQueueConfig{
+		MaxConcurrent: 1,
+		MaxQueued:     32,
+		QueueTimeout:  2 * time.Second,
+	})
+	defer sched.Close()
+
+	holdRel, _, err := sched.Acquire(t.Context(), AdmissionRequest{KeyID: "ak_a", Class: ClassInteractive})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		orderMu sync.Mutex
+		order   []string
+		wg      sync.WaitGroup
+	)
+	now := time.Now()
+	// Enqueue 4 for ak_a (earlier timestamps), then 4 for ak_b (later timestamps).
+	for i := range 4 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			rel, _, err := sched.Acquire(t.Context(), AdmissionRequest{
+				KeyID:     "ak_a",
+				Class:     ClassInteractive,
+				Weight:    1,
+				Submitted: now.Add(time.Duration(idx) * time.Microsecond),
+			})
+			if err != nil {
+				t.Errorf("ak_a: %v", err)
+				return
+			}
+			orderMu.Lock()
+			order = append(order, "ak_a")
+			orderMu.Unlock()
+			rel()
+		}(i)
+	}
+	deadline := time.Now().Add(time.Second)
+	for sched.Queued() < 4 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	for i := range 4 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			rel, _, err := sched.Acquire(t.Context(), AdmissionRequest{
+				KeyID:     "ak_b",
+				Class:     ClassInteractive,
+				Weight:    1,
+				Submitted: now.Add(time.Millisecond + time.Duration(idx)*time.Microsecond),
+			})
+			if err != nil {
+				t.Errorf("ak_b: %v", err)
+				return
+			}
+			orderMu.Lock()
+			order = append(order, "ak_b")
+			orderMu.Unlock()
+			rel()
+		}(i)
+	}
+	for sched.Queued() < 8 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+
+	holdRel()
+	wg.Wait()
+
+	if len(order) != 8 {
+		t.Fatalf("completed = %d, want 8", len(order))
+	}
+	// Verify ak_b is interleaved (never runs all 4 ak_a consecutively before any ak_b).
+	aPrefix := 0
+	for _, k := range order {
+		if k != "ak_a" {
+			break
+		}
+		aPrefix++
+	}
+	if aPrefix > 1 {
+		t.Fatalf("DRR failed to interleave keys: order = %v", order)
+	}
+}
+
+func TestFairQueueDynamicQuotaUpdateAndCancellationRace(t *testing.T) {
+	t.Parallel()
+
+	quotas := newMockQuotaProvider()
+	quotas.Set("ak_dyn", "dynamic", 2)
+	for i := range 5 {
+		quotas.Set(fmt.Sprintf("ak_k%d", i), fmt.Sprintf("k%d", i), 0)
+	}
+
+	sched := NewFairQueueScheduler(FairQueueConfig{
+		MaxConcurrent:       12,
+		MaxConcurrentPerKey: 6,
+		MaxQueued:           64,
+		QueueTimeout:        500 * time.Millisecond,
+		KeyQuota:            quotas,
+	})
+	defer sched.Close()
+
+	// Part 1: raising strict cap via NotifyKeyQuotaChanged immediately wakes queued waiters.
+	r1, _, err := sched.Acquire(t.Context(), AdmissionRequest{KeyID: "ak_dyn"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r2, _, err := sched.Acquire(t.Context(), AdmissionRequest{KeyID: "ak_dyn"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	woke := make(chan func(), 1)
+	go func() {
+		rel, _, err := sched.Acquire(t.Context(), AdmissionRequest{KeyID: "ak_dyn"})
+		if err == nil {
+			woke <- rel
+		}
+	}()
+	deadline := time.Now().Add(time.Second)
+	for sched.Queued() != 1 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	quotas.Set("ak_dyn", "dynamic", 4)
+	sched.NotifyKeyQuotaChanged()
+	select {
+	case r3 := <-woke:
+		r3()
+	case <-time.After(time.Second):
+		t.Fatal("queued waiter did not wake after NotifyKeyQuotaChanged")
+	}
+	r1()
+	r2()
+
+	// Part 2: stress concurrent quota updates, submissions, cancellations, and Stats() under -race.
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			quotas.Set("ak_dyn", "dynamic", (i%5)+1)
+			sched.NotifyKeyQuotaChanged()
+			_ = sched.Stats()
+			time.Sleep(time.Millisecond)
+		}
+	}()
+
+	var workers sync.WaitGroup
+	for g := range 24 {
+		workers.Add(1)
+		go func(id int) {
+			defer workers.Done()
+			keyID := "ak_dyn"
+			if id%3 != 0 {
+				keyID = fmt.Sprintf("ak_k%d", id%5)
+			}
+			for j := range 20 {
+				ctx := t.Context()
+				var cancel context.CancelFunc
+				if (id+j)%5 == 0 {
+					ctx, cancel = context.WithTimeout(ctx, 2*time.Millisecond)
+				}
+				rel, _, err := sched.Acquire(ctx, AdmissionRequest{KeyID: keyID, Class: QueryClass(j % 2)})
+				if err == nil {
+					time.Sleep(time.Millisecond)
+					rel()
+				}
+				if cancel != nil {
+					cancel()
+				}
+			}
+		}(g)
+	}
+	workers.Wait()
+	close(stop)
+	wg.Wait()
+
+	if st := sched.Stats(); st.Active != 0 || st.Queued != 0 || len(st.ActiveByKey) != 0 || len(st.QueuedByKey) != 0 {
+		t.Fatalf("leaked slots after race stress: %+v", st)
 	}
 }

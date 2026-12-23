@@ -46,6 +46,14 @@ func jobError(err error, restricted bool) map[string]interface{} {
 	return map[string]interface{}{"code": string(code), "message": queryErrorMessage(code, err, restricted)}
 }
 
+func (s *Server) keyNameForID(keyID string) string {
+	if s.keyStore == nil || keyID == "" {
+		return ""
+	}
+	_, name := s.keyStore.KeyMaxConcurrent(keyID)
+	return name
+}
+
 // handleGetJob returns the state of a job and, once it is done, its result.
 // A job whose request took the whole answer keeps no result; it is
 // reported done without one.
@@ -74,6 +82,12 @@ func (s *Server) handleGetJob(w http.ResponseWriter, r *http.Request) {
 		"query":         st.Query,
 		"created_at":    st.Started.UTC(),
 		"queue_wait_ms": st.QueueWait.Milliseconds(),
+	}
+	if st.KeyID != "" {
+		data["key_id"] = st.KeyID
+		if name := s.keyNameForID(st.KeyID); name != "" {
+			data["key_name"] = name
+		}
 	}
 	completedAt := st.Finished
 	if completedAt.IsZero() {
@@ -165,11 +179,18 @@ func (s *Server) handleListJobs(w http.ResponseWriter, r *http.Request) {
 		if state != "" && st.State != state {
 			continue
 		}
-		entries = append(entries, map[string]interface{}{
+		entry := map[string]interface{}{
 			"job_id": st.ID, "query": st.Query,
 			"status": string(st.State), "created_at": st.Started.UTC(),
 			"queue_wait_ms": st.QueueWait.Milliseconds(),
-		})
+		}
+		if st.KeyID != "" {
+			entry["key_id"] = st.KeyID
+			if name := s.keyNameForID(st.KeyID); name != "" {
+				entry["key_name"] = name
+			}
+		}
+		entries = append(entries, entry)
 	}
 	respondData(w, http.StatusOK, map[string]interface{}{"jobs": entries})
 }

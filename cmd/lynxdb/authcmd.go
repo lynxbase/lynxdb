@@ -17,11 +17,12 @@ import (
 )
 
 var (
-	flagAuthKeyName     string
-	flagAuthScope       string
-	flagAuthExpires     string
-	flagAuthDescription string
-	flagAuthYes         bool
+	flagAuthKeyName       string
+	flagAuthScope         string
+	flagAuthExpires       string
+	flagAuthDescription   string
+	flagAuthMaxConcurrent int
+	flagAuthYes           bool
 )
 
 var authCmd = &cobra.Command{
@@ -34,9 +35,19 @@ var authCreateKeyCmd = &cobra.Command{
 	Short: "Create a new API key",
 	Example: `  lynxdb auth create --name web-01 --scope ingest
   lynxdb auth create --name dashboards --scope query --expires 90d
+  lynxdb auth create --name agent --scope query --max-concurrent 4
   lynxdb auth create --name ci-pipeline
   lynxdb auth create --name web-01 --scope ingest --format json | jq -r .api_key`,
 	RunE: runAuthCreateKey,
+}
+
+var authUpdateKeyCmd = &cobra.Command{
+	Use:   "update <id>",
+	Short: "Update an API key's settings",
+	Example: `  lynxdb auth update ak_7fA3mNpQ9xKv --max-concurrent 4
+  lynxdb auth update ak_7fA3mNpQ9xKv --max-concurrent 0`,
+	Args: cobra.ExactArgs(1),
+	RunE: runAuthUpdateKey,
 }
 
 var authListKeysCmd = &cobra.Command{
@@ -71,11 +82,16 @@ func init() {
 	authCreateKeyCmd.Flags().StringVar(&flagAuthScope, "scope", "full", "Scope: ingest|query|admin|full")
 	authCreateKeyCmd.Flags().StringVar(&flagAuthExpires, "expires", "never", "Expiration: 30d|90d|1y|never")
 	authCreateKeyCmd.Flags().StringVar(&flagAuthDescription, "description", "", "Optional description")
+	authCreateKeyCmd.Flags().IntVar(&flagAuthMaxConcurrent, "max-concurrent", 0, "Strict concurrent query limit for this key (0 = server default)")
+
+	authUpdateKeyCmd.Flags().IntVar(&flagAuthMaxConcurrent, "max-concurrent", 0, "Strict concurrent query limit for this key (0 = server default)")
+	_ = authUpdateKeyCmd.MarkFlagRequired("max-concurrent")
 
 	authRevokeKeyCmd.Flags().BoolVarP(&flagAuthYes, "yes", "y", false, "Skip confirmation prompt")
 	authRotateRootCmd.Flags().BoolVarP(&flagAuthYes, "yes", "y", false, "Skip confirmation prompt")
 
 	authCmd.AddCommand(authCreateKeyCmd)
+	authCmd.AddCommand(authUpdateKeyCmd)
 	authCmd.AddCommand(authListKeysCmd)
 	authCmd.AddCommand(authRevokeKeyCmd)
 	authCmd.AddCommand(authRotateRootCmd)
@@ -87,11 +103,15 @@ func runAuthCreateKey(_ *cobra.Command, _ []string) error {
 	if !auth.ValidScope(flagAuthScope) {
 		return fmt.Errorf("invalid scope %q: must be one of ingest, query, admin, full", flagAuthScope)
 	}
+	if flagAuthMaxConcurrent < 0 {
+		return fmt.Errorf("invalid --max-concurrent %d: must not be negative", flagAuthMaxConcurrent)
+	}
 
 	input := client.CreateKeyInput{
-		Name:        flagAuthKeyName,
-		Scope:       flagAuthScope,
-		Description: flagAuthDescription,
+		Name:          flagAuthKeyName,
+		Scope:         flagAuthScope,
+		Description:   flagAuthDescription,
+		MaxConcurrent: flagAuthMaxConcurrent,
 	}
 	if flagAuthExpires != "" && flagAuthExpires != "never" {
 		input.ExpiresIn = flagAuthExpires
@@ -126,6 +146,9 @@ func runAuthCreateKey(_ *cobra.Command, _ []string) error {
 	}
 	if created.Description != "" {
 		fmt.Fprintln(os.Stderr, t.KeyValue("Description", created.Description))
+	}
+	if created.MaxConcurrent > 0 {
+		fmt.Fprintln(os.Stderr, t.KeyValue("Max Concurrent", fmt.Sprintf("%d", created.MaxConcurrent)))
 	}
 
 	fmt.Fprintln(os.Stderr)
@@ -182,9 +205,39 @@ var authKeyColumns = []output.Column{
 	{Key: "id", Header: "ID"},
 	{Key: "name", Header: "NAME"},
 	{Key: "scope", Header: "SCOPE"},
+	{Key: "max_concurrent", Header: "MAX CONCURRENT"},
 	{Key: "expires", Header: "EXPIRES"},
 	{Key: "last_used", Header: "LAST USED"},
 	{Key: "created", Header: "CREATED"},
+}
+
+func runAuthUpdateKey(_ *cobra.Command, args []string) error {
+	if flagAuthMaxConcurrent < 0 {
+		return fmt.Errorf("invalid --max-concurrent %d: must not be negative", flagAuthMaxConcurrent)
+	}
+	limit := flagAuthMaxConcurrent
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	updated, err := apiClient().AuthUpdateKey(ctx, args[0], client.UpdateKeyInput{
+		MaxConcurrent: &limit,
+	})
+	if err != nil {
+		return err
+	}
+
+	if globalFormat == formatJSON {
+		return json.NewEncoder(os.Stdout).Encode(updated)
+	}
+
+	if updated.MaxConcurrent > 0 {
+		printSuccess("Updated key %s (max_concurrent=%d)", updated.ID, updated.MaxConcurrent)
+	} else {
+		printSuccess("Updated key %s (max_concurrent=default)", updated.ID)
+	}
+
+	return nil
 }
 
 func runAuthListKeys(_ *cobra.Command, _ []string) error {
@@ -252,10 +305,20 @@ func runAuthListKeys(_ *cobra.Command, _ []string) error {
 			nameValue = truncateStr(name, 18)
 		}
 
+		maxConc := any(k.MaxConcurrent)
+		if humanOutputActive() {
+			if k.MaxConcurrent > 0 {
+				maxConc = fmt.Sprintf("%d", k.MaxConcurrent)
+			} else {
+				maxConc = "default"
+			}
+		}
+
 		rows = append(rows, []any{
 			idValue,
 			nameValue,
 			scope,
+			maxConc,
 			expires,
 			lastUsed,
 			age,

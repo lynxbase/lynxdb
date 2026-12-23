@@ -97,6 +97,35 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	status, reasons := healthStatus(s.db.Health())
 
 	adm := s.db.AdmissionStats()
+	queries := map[string]interface{}{
+		"active":     adm.Active,
+		"max_active": adm.MaxActive,
+		"queued":     adm.Queued,
+		"max_queued": adm.MaxQueued,
+	}
+	if s.keyStore != nil {
+		if key := auth.KeyInfoFromContext(r.Context()); key != nil {
+			activeByKey := map[string]int{}
+			queuedByKey := map[string]int{}
+			if key.Allows(auth.ScopeAdmin) {
+				for k, v := range adm.ActiveByKey {
+					activeByKey[k] = v
+				}
+				for k, v := range adm.QueuedByKey {
+					queuedByKey[k] = v
+				}
+			} else {
+				if v := adm.ActiveByKey[key.ID]; v > 0 {
+					activeByKey[key.ID] = v
+				}
+				if v := adm.QueuedByKey[key.ID]; v > 0 {
+					queuedByKey[key.ID] = v
+				}
+			}
+			queries["active_by_key"] = activeByKey
+			queries["queued_by_key"] = queuedByKey
+		}
+	}
 	data := map[string]interface{}{
 		"version":        buildinfo.Version,
 		"uptime_seconds": int(time.Since(s.started).Seconds()),
@@ -108,12 +137,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"events": map[string]interface{}{
 			"total": totals.events,
 		},
-		"queries": map[string]interface{}{
-			"active":     adm.Active,
-			"max_active": adm.MaxActive,
-			"queued":     adm.Queued,
-			"max_queued": adm.MaxQueued,
-		},
+		"queries": queries,
 	}
 	if s.rootPool != nil {
 		pools := make(map[string]interface{}, 4)

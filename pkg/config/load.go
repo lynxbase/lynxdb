@@ -434,6 +434,17 @@ var envBindings = []envBinding{
 			return nil
 		},
 		func(c *Config) string { return strconv.Itoa(c.Query.MaxConcurrent) }},
+	{LYNXDB_QUERY_MAX_CONCURRENT_PER_KEY, "query.max_concurrent_per_key",
+		func(c *Config, v string) error {
+			n, err := strconv.Atoi(v)
+			if err != nil {
+				return err
+			}
+			c.Query.MaxConcurrentPerKey = n
+
+			return nil
+		},
+		func(c *Config) string { return strconv.Itoa(c.Query.MaxConcurrentPerKey) }},
 	{LYNXDB_QUERY_MAX_QUEUED, "query.max_queued",
 		func(c *Config, v string) error {
 			n, err := strconv.Atoi(v)

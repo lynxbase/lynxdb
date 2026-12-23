@@ -99,6 +99,8 @@ type JobProgress struct {
 type JobResult struct {
 	Type        string           `json:"type"`
 	JobID       string           `json:"job_id"`
+	KeyID       string           `json:"key_id,omitempty"`
+	KeyName     string           `json:"key_name,omitempty"`
 	Status      string           `json:"status"`
 	Query       string           `json:"query,omitempty"`
 	CreatedAt   string           `json:"created_at,omitempty"`
@@ -125,6 +127,8 @@ type JobListResult struct {
 // JobSummary is a brief job entry from ListJobs().
 type JobSummary struct {
 	JobID       string `json:"job_id"`
+	KeyID       string `json:"key_id,omitempty"`
+	KeyName     string `json:"key_name,omitempty"`
 	Status      string `json:"status"`
 	Query       string `json:"query"`
 	CreatedAt   string `json:"created_at,omitempty"`
@@ -262,10 +266,12 @@ type StatusEvents struct {
 
 // StatusQueries holds query stats.
 type StatusQueries struct {
-	Active    int `json:"active"`
-	MaxActive int `json:"max_active,omitempty"`
-	Queued    int `json:"queued"`
-	MaxQueued int `json:"max_queued,omitempty"`
+	Active      int            `json:"active"`
+	MaxActive   int            `json:"max_active,omitempty"`
+	Queued      int            `json:"queued"`
+	MaxQueued   int            `json:"max_queued,omitempty"`
+	ActiveByKey map[string]int `json:"active_by_key,omitempty"`
+	QueuedByKey map[string]int `json:"queued_by_key,omitempty"`
 }
 
 // StatusRetention holds retention policy info.
