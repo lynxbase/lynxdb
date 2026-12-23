@@ -376,8 +376,9 @@ func TestAnIndexWithPartDictionariesStoresAndAnswersByCodes(t *testing.T) {
 	srv, stop := startTestServerWithConfig(t, untimed)
 	defer stop()
 	root := "http://" + srv.Addr() + "/api/v1/"
-	// The accounts of the events repeat across the blocks of a part.
-	events := string(benchdata.New(1, 2000).Append(nil, 50000))
+	// The accounts of the events repeat across the blocks of a part, with enough
+	// distinct accounts (4 * card > blockRows) that full blocks group by code.
+	events := string(benchdata.New(1, 5000).Append(nil, 50000))
 	for index, body := range map[string]string{
 		"coded": `{"time_fields":["time_us"],"part_dictionary":true}`,
 		"plain": `{"time_fields":["time_us"]}`,

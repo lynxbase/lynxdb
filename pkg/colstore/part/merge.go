@@ -150,12 +150,12 @@ func MergeBoundsLimit(w *Writer, srcs []*Part, blockRows int, lo, hi Bound, limi
 		}
 	}()
 	m.w, m.lo, m.hi, m.blockRows, m.limit = w, lo, hi, blockRows, limit
-	m.out = shred.Get(shred.Options{})
-	// The batch and cursor pools also serve much wider merges. Do not
-	// carry their buffers into a smaller reservation.
-	if w.opts.MergeBytes > 0 && int64(m.out.Retained()) > w.opts.MergeBytes/2 {
-		m.out = shred.NewBatch(shred.Options{})
-	}
+	m.minTail = blockRows / 4
+	m.flushAt = blockRows
+	m.outIdx = 0
+	m.outs[0] = m.getBatch()
+	m.out = m.outs[0]
+	m.mayCopy = false
 	type cursorRange struct {
 		src        int
 		first, end int
@@ -187,8 +187,9 @@ func MergeBoundsLimit(w *Writer, srcs []*Part, blockRows int, lo, hi Bound, limi
 		for j := range c.pathMap {
 			c.pathMap[j] = noPath
 		}
-		c.slots = grow(c.slots, len(p.paths)*kindSlots)
-		clear(c.slots)
+		c.slots[0] = grow(c.slots[0], len(p.paths)*kindSlots)
+		clear(c.slots[0])
+		c.slots[1] = c.slots[1][:0]
 		c.plans = c.plans[:0]
 		c.keyIDs = c.keyIDs[:0]
 		for _, path := range w.opts.SortKey {
@@ -200,6 +201,9 @@ func MergeBoundsLimit(w *Writer, srcs []*Part, blockRows int, lo, hi Bound, limi
 		}
 		c.advance(m)
 		if !c.done {
+			if m.canCopy(p) {
+				m.mayCopy = true
+			}
 			if len(active) <= 8 {
 				c.prefetch(m, initCursorReadAhead, 2)
 			} else {
@@ -253,8 +257,17 @@ type merger struct {
 	lo, hi    Bound
 	limit     *RangeLimit
 	blockRows int
+	minTail   int
+	flushAt   int
+	outs      [2]*shred.Batch
 	out       *shred.Batch
+	held      *shred.Batch
+	outIdx    uint8
+	mayCopy   bool
 	cursors   []*mergeCursor
+	// activePlans lists the merged sharedPlans installed on w for fast
+	// per-block hold/flush swaps without iterating w.plans.
+	activePlans []*sharedPlan
 	// tree is a tournament over the cursors: tree[0] is the cursor whose
 	// row comes first and tree[n] the loser of the match played at node n,
 	// with cursor i entering at node len(cursors)+i.
@@ -297,13 +310,19 @@ var mergerPool = mem.Pool[merger]{Reset: func(m *merger) bool {
 		m.cursors[i] = nil
 	}
 	m.last.Release()
-	if m.out != nil {
-		shred.Put(m.out)
+	for i, b := range m.outs {
+		if b != nil {
+			shred.Put(b)
+			m.outs[i] = nil
+		}
 	}
+	m.out, m.held = nil, nil
+	clear(m.activePlans)
 	clear(m.gatherWork)
 	*m = merger{
 		cursors: m.cursors[:0], tree: m.tree[:0], winners: m.winners[:0],
-		keyBuf: m.keyBuf[:0], times: m.times[:0], lastCols: m.lastCols,
+		activePlans: m.activePlans[:0],
+		keyBuf:      m.keyBuf[:0], times: m.times[:0], lastCols: m.lastCols,
 		space:  m.space,
 		shares: m.shares[:0], shareIdx: m.shareIdx, shareCol: m.shareCol, shareCodes: m.shareCodes,
 		dictSeen: m.dictSeen[:0], shareSeen: m.shareSeen[:0], gatherWork: m.gatherWork[:0],
@@ -365,9 +384,9 @@ type mergeCursor struct {
 	events     []uint16
 	wideEvents []int
 	// outs holds the output column of each column of the block, slots the
-	// one of each path and kind of the part.
+	// one of each path and kind of the part for each output batch slot.
 	outs  []*shred.Column
-	slots []*shred.Column
+	slots [2][]*shred.Column
 	// next is the slot of the next value of each column decoded by value.
 	next []uint32
 	// lazy holds the reader of each column read lazily, nil for the others,
@@ -408,6 +427,7 @@ type densePlan struct {
 	out    *shred.Column
 	lazy   *lazyColumn
 	shared *sharedBuf
+	colIdx int32
 	mode   uint8
 }
 
@@ -448,7 +468,8 @@ var cursorPool = mem.Pool[mergeCursor]{Reset: func(c *mergeCursor) bool {
 	c.blk.part, c.blk.data, c.blk.dir, c.blk.stats = nil, nil, nil, nil
 	c.blk.space, c.blk.d, c.blk.noAhead = nil, nil, false
 	clear(c.outs)
-	clear(c.slots)
+	clear(c.slots[0])
+	clear(c.slots[1])
 	clear(c.lazy)
 	clear(c.plans)
 	clear(c.sbuf)
@@ -838,6 +859,7 @@ func (c *mergeCursor) decodeRows(m *merger) error {
 			return err
 		}
 	}
+	slots := c.slotsFor(m.outIdx)
 	for j := range c.refs {
 		ref := &c.refs[j]
 		if ref.PathID == 0 {
@@ -845,14 +867,14 @@ func (c *mergeCursor) decodeRows(m *merger) error {
 		}
 		col := &c.cols[j].Column
 		slot := int(ref.PathID)*kindSlots + int(ref.Kind)
-		oc := c.slots[slot]
+		oc := slots[slot]
 		if oc == nil {
 			oc = out.Col(c.part.paths[ref.PathID], ref.Kind)
-			c.slots[slot] = oc
+			slots[slot] = oc
 		}
 		c.outs[j] = oc
 		if col.Valid == nil {
-			plan := densePlan{col: col, out: oc, lazy: c.lazy[j], shared: c.sbuf[j]}
+			plan := densePlan{col: col, out: oc, lazy: c.lazy[j], shared: c.sbuf[j], colIdx: int32(j)}
 			switch {
 			case plan.shared != nil:
 				plan.mode = denseShared
@@ -878,6 +900,39 @@ func (c *mergeCursor) decodeRows(m *merger) error {
 	c.state = cursorRows
 
 	return nil
+}
+
+func (c *mergeCursor) slotsFor(idx uint8) []*shred.Column {
+	need := len(c.part.paths) * kindSlots
+	if len(c.slots[idx]) < need {
+		c.slots[idx] = grow(c.slots[idx], need)
+		clear(c.slots[idx])
+	}
+
+	return c.slots[idx]
+}
+
+// bindOut repoints c's cached output column pointers to m.out after the
+// merger switches output batch slots.
+func (c *mergeCursor) bindOut(m *merger) {
+	out := m.out
+	slots := c.slotsFor(m.outIdx)
+	for j := range c.refs {
+		ref := &c.refs[j]
+		if ref.PathID == 0 {
+			continue
+		}
+		slot := int(ref.PathID)*kindSlots + int(ref.Kind)
+		oc := slots[slot]
+		if oc == nil {
+			oc = out.Col(c.part.paths[ref.PathID], ref.Kind)
+			slots[slot] = oc
+		}
+		c.outs[j] = oc
+	}
+	for i := range c.dense {
+		c.dense[i].out = c.outs[c.dense[i].colIdx]
+	}
 }
 
 func (c *mergeCursor) runDecodeJobs(acquireCore func() (func(), bool), decodeBytes int) error {
@@ -1340,11 +1395,6 @@ func (m *merger) run() error {
 			return err
 		}
 		c.pos += n
-		if m.out.Rows == m.blockRows {
-			if err := m.flush(); err != nil {
-				return err
-			}
-		}
 		if c.pos == c.end {
 			if c.end < c.blk.Rows {
 				m.finishCursor(wi, c)
@@ -1355,17 +1405,49 @@ func (m *merger) run() error {
 			c.place()
 		}
 		m.replay(wi)
+		if m.out.Rows >= m.flushAt {
+			if err := m.onFlushThreshold(); err != nil {
+				return err
+			}
+		}
 	}
-	if m.out.Rows > 0 {
-		return m.flush()
+	if err := m.flushAll(); err != nil {
+		return err
 	}
 
 	return m.settleLastKey()
 }
 
-// flush writes the rows gathered so far as one block.
-func (m *merger) flush() error {
-	if m.out.Rows < m.blockRows/2 {
+func (m *merger) getBatch() *shred.Batch {
+	b := shred.Get(shred.Options{})
+	// The batch and cursor pools also serve much wider merges. Do not
+	// carry their buffers into a smaller reservation.
+	if m.w.opts.MergeBytes > 0 && int64(b.Retained()) > m.w.opts.MergeBytes/3 {
+		b = shred.NewBatch(shred.Options{})
+	}
+
+	return b
+}
+
+func (m *merger) resetBatch(idx uint8) {
+	b := m.outs[idx]
+	hadCols := len(b.Columns())
+	b.Reset()
+	if hadCols > 0 && len(b.Columns()) == 0 {
+		for _, c := range m.cursors {
+			if c == exhausted {
+				continue
+			}
+			clear(c.slots[idx])
+			if idx == m.outIdx && c.state == cursorRows {
+				c.bindOut(m)
+			}
+		}
+	}
+}
+
+func (m *merger) writeBatch(b *shred.Batch) error {
+	if b.Rows < m.blockRows/2 {
 		m.short++
 	}
 	m.blocks++
@@ -1375,14 +1457,419 @@ func (m *merger) flush() error {
 		return err
 	}
 	m.copied = nil
-	m.lastTime = m.out.Times[m.out.Rows-1]
-	err := m.w.WriteBatch(m.out)
+	m.lastTime = b.Times[b.Rows-1]
+	err := m.w.WriteBatch(b)
 	if m.limit != nil {
-		m.limit.rows.Add(int64(m.out.Rows))
+		m.limit.rows.Add(int64(b.Rows))
 	}
-	m.out.Reset()
 
 	return err
+}
+
+func (m *merger) onFlushThreshold() error {
+	if m.held != nil {
+		if err := m.flushHeld(); err != nil {
+			return err
+		}
+	}
+	if m.out.Rows < m.blockRows {
+		return nil
+	}
+	if m.minTail >= 2 && !m.cursors[m.tree[0]].done && !m.safeToFlush() {
+		m.holdOut()
+
+		return nil
+	}
+
+	return m.flushOut()
+}
+
+// safeToFlush reports whether at least m.minTail decoded rows are guaranteed
+// to be emitted before the merge ends or any cursor can copy a block verbatim.
+// When true, m.out can be flushed immediately while hot in cache without
+// holding a second output batch.
+func (m *merger) safeToFlush() bool {
+	need := m.minTail
+	if !m.mayCopy {
+		return m.guaranteedRows(need) >= need
+	}
+	// Find the smallest upperKey among all blocks that any cursor could reach
+	// and copy before emitting need decoded rows of its own.
+	var minUpper []byte
+	var minUpperTime int64
+	hasCopy := false
+	minUpperHomog := false
+	for _, c := range m.cursors {
+		if c.done || !m.canCopy(c.part) {
+			continue
+		}
+		var b int
+		if c.state == cursorBound {
+			b = c.block
+		} else {
+			if c.end-c.pos >= need {
+				continue
+			}
+			b = c.block + 1
+		}
+		if b >= c.endBlock {
+			continue
+		}
+		upper := c.part.upperKey(b)
+		homog := bytes.Equal(c.part.firstKeys[b], upper)
+		var maxT int64
+		if homog {
+			_, _, maxT = c.part.BlockStats(b)
+		}
+		if !hasCopy {
+			hasCopy, minUpper, minUpperHomog, minUpperTime = true, upper, homog, maxT
+			continue
+		}
+		d := bytes.Compare(upper, minUpper)
+		if d < 0 {
+			minUpper, minUpperHomog, minUpperTime = upper, homog, maxT
+		} else if d == 0 {
+			if !homog || !minUpperHomog {
+				minUpperHomog = false
+			} else if maxT < minUpperTime {
+				minUpperTime = maxT
+			}
+		}
+	}
+	if !hasCopy {
+		return m.guaranteedRows(need) >= need
+	}
+	// No block with upperKey >= minUpper can be copied while any cursor still
+	// has a decoded row strictly below minUpper (or at minUpper with an earlier
+	// time when every competing block at minUpper is homogeneous on minUpper).
+	total := 0
+	for _, c := range m.cursors {
+		if c.done || c.state == cursorBound {
+			continue
+		}
+		rem := c.end - c.pos
+		if rem <= 0 {
+			continue
+		}
+		d := bytes.Compare(c.key, minUpper)
+		if d > 0 || (d == 0 && (!minUpperHomog || c.time >= minUpperTime)) {
+			continue
+		}
+		want := need - total
+		if u := bytes.Compare(c.part.upperKey(c.block), minUpper); u < 0 {
+			total += rem
+			if total >= need {
+				return true
+			}
+
+			continue
+		}
+		if rem >= want {
+			row := c.pos + want - 1
+			if cmp := bytes.Compare(c.rowKey(m, row), minUpper); cmp < 0 || (cmp == 0 && minUpperHomog && c.times.Int(row) < minUpperTime) {
+				return true
+			}
+		}
+		lo, hi := 0, min(rem, want)
+		for lo < hi {
+			mid := int(uint(lo+hi) >> 1)
+			row := c.pos + mid
+			cmp := bytes.Compare(c.rowKey(m, row), minUpper)
+			if cmp < 0 || (cmp == 0 && minUpperHomog && c.times.Int(row) < minUpperTime) {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		total += lo
+		if total >= need {
+			return true
+		}
+	}
+
+	return false
+}
+
+func (m *merger) guaranteedRows(need int) int {
+	total := 0
+	for _, c := range m.cursors {
+		if c.done {
+			continue
+		}
+		b := c.block
+		if c.state != cursorBound {
+			total += c.end - c.pos
+			if total >= need {
+				return total
+			}
+			b++
+		}
+		p := c.part
+		for ; b < c.endBlock; b++ {
+			rows, minT, _ := p.BlockStats(b)
+			if !RowAtLeast(p.firstKeys[b], minT, m.lo) || blockMayReach(p, b, m.hi) {
+				continue
+			}
+			total += rows
+			if total >= need {
+				return total
+			}
+		}
+	}
+
+	return total
+}
+
+// holdOut keeps the full active output batch back while the next block fills
+// so that a short tail (< blockRows/4) can be balanced with it into two
+// nearly equal blocks.
+func (m *merger) holdOut() {
+	other := m.outIdx ^ 1
+	if m.outs[other] == nil {
+		m.outs[other] = m.getBatch()
+	}
+	m.held = m.out
+	m.outIdx = other
+	m.out = m.outs[other]
+	m.flushAt = m.minTail
+	for _, c := range m.cursors {
+		if !c.done && c.state == cursorRows {
+			c.bindOut(m)
+		}
+	}
+	for _, sp := range m.activePlans {
+		sp.sharedBlock, sp.held = sp.held, sp.sharedBlock
+		if cap(sp.block) < m.blockRows {
+			sp.block = grow(sp.block, m.blockRows)[:0]
+			sp.local = grow(sp.local, m.blockRows)[:0]
+			sp.from = grow(sp.from, m.blockRows)[:0]
+		}
+	}
+}
+
+// flushOut writes the active output batch as one block and resets it.
+func (m *merger) flushOut() error {
+	err := m.writeBatch(m.out)
+	m.resetBatch(m.outIdx)
+
+	return err
+}
+
+// flushHeld writes the held full block without disturbing any rows already
+// gathered in m.out.
+func (m *merger) flushHeld() error {
+	for _, sp := range m.activePlans {
+		sp.sharedBlock, sp.held = sp.held, sp.sharedBlock
+	}
+	err := m.writeBatch(m.held)
+	for _, sp := range m.activePlans {
+		sp.sharedBlock, sp.held = sp.held, sp.sharedBlock
+	}
+	m.resetBatch(m.outIdx ^ 1)
+	m.held = nil
+	m.flushAt = m.blockRows
+
+	return err
+}
+
+type sharedSplit struct {
+	sp       *sharedPlan
+	pending  sharedBlock
+	k1       int
+	r1       int
+	runIdx   int
+	runRem   int32
+	origRunN int32
+}
+
+// flushBalanced writes m.held (full block) and m.out (short tail < blockRows/4)
+// as two blocks of about equal size: (H+R)/2 and H+R - (H+R)/2.
+func (m *merger) flushBalanced() error {
+	first := (m.held.Rows + m.out.Rows) / 2
+	var splitsBuf [16]sharedSplit
+	splits := splitsBuf[:0]
+	for _, sp := range m.activePlans {
+		k1 := 0
+		if c := m.held.Lookup(sp.path, vec.KindString); c != nil && c.Count > 0 {
+			if c.Sparse {
+				k1 = sort.Search(len(c.RowIDs), func(i int) bool { return c.RowIDs[i] >= uint32(first) })
+			} else {
+				k1 = min(first, c.Count)
+			}
+		}
+		if k1 > len(sp.held.block) {
+			k1 = len(sp.held.block)
+		}
+		r1 := 0
+		if len(sp.held.resOffs) > 1 {
+			sentinel := uint32(sp.codes)
+			for _, code := range sp.held.block[:k1] {
+				if code == sentinel {
+					r1++
+				}
+			}
+		}
+		runIdx, rem := 0, k1
+		var runRem, origRunN int32
+		var headFrom []fromRun
+		if k1 > 0 {
+			for runIdx < len(sp.held.from) && rem > int(sp.held.from[runIdx].n) {
+				rem -= int(sp.held.from[runIdx].n)
+				runIdx++
+			}
+			if runIdx < len(sp.held.from) {
+				origRunN = sp.held.from[runIdx].n
+				runRem = origRunN - int32(rem)
+				sp.held.from[runIdx].n = int32(rem)
+				headFrom = sp.held.from[:runIdx+1]
+			}
+		}
+		splits = append(splits, sharedSplit{
+			sp:       sp,
+			pending:  sp.sharedBlock,
+			k1:       k1,
+			r1:       r1,
+			runIdx:   runIdx,
+			runRem:   runRem,
+			origRunN: origRunN,
+		})
+		sp.block = sp.held.block[:k1]
+		sp.local = sp.held.local[:k1]
+		sp.from = headFrom
+		if r1 > 0 {
+			sp.resOffs = sp.held.resOffs[:r1+1]
+			sp.resData = sp.held.resData[:sp.held.resOffs[r1]]
+		} else {
+			sp.resOffs = nil
+			sp.resData = nil
+		}
+	}
+
+	err := m.held.SplitHead(first, func(head *shred.Batch) error {
+		return m.writeBatch(head)
+	})
+	if err != nil {
+		for i := range splits {
+			st := &splits[i]
+			st.sp.sharedBlock.reset()
+			st.sp.held.reset()
+		}
+		m.resetBatch(m.outIdx ^ 1)
+		m.resetBatch(m.outIdx)
+		m.held = nil
+		m.flushAt = m.blockRows
+
+		return err
+	}
+
+	m.out.CopyRows(m.held, 0, m.out.Rows)
+	for i := range splits {
+		st := &splits[i]
+		sp := st.sp
+		held := &sp.held
+		pend := &st.pending
+		if st.k1 > 0 && st.runIdx < len(held.from) {
+			held.from[st.runIdx].n = st.origRunN
+		}
+		k2 := len(held.block) - st.k1
+		copy(held.block[:k2], held.block[st.k1:])
+		held.block = append(held.block[:k2], pend.block...)
+		copy(held.local[:k2], held.local[st.k1:])
+		held.local = append(held.local[:k2], pend.local...)
+
+		outFrom := held.from[:0]
+		if k2 > 0 {
+			if st.k1 == 0 {
+				outFrom = held.from
+			} else if st.runRem > 0 {
+				held.from[0] = fromRun{src: held.from[st.runIdx].src, n: st.runRem}
+				copy(held.from[1:], held.from[st.runIdx+1:])
+				outFrom = held.from[:len(held.from)-st.runIdx]
+			} else {
+				nRuns := len(held.from) - (st.runIdx + 1)
+				copy(held.from[:nRuns], held.from[st.runIdx+1:])
+				outFrom = held.from[:nRuns]
+			}
+		}
+		for _, r := range pend.from {
+			if k := len(outFrom) - 1; k >= 0 && outFrom[k].src == r.src {
+				outFrom[k].n += r.n
+			} else {
+				outFrom = append(outFrom, r)
+			}
+		}
+		held.from = outFrom
+
+		rHeld := 0
+		if len(held.resOffs) > 1 {
+			rHeld = len(held.resOffs) - 1
+		}
+		r2 := rHeld - st.r1
+		if r2 > 0 {
+			off0 := held.resOffs[st.r1]
+			endOff := held.resOffs[rHeld]
+			dataLen := endOff - off0
+			copy(held.resData[:dataLen], held.resData[off0:endOff])
+			held.resData = held.resData[:dataLen]
+			held.resOffs[0] = 0
+			for j := 1; j <= r2; j++ {
+				held.resOffs[j] = held.resOffs[st.r1+j] - off0
+			}
+			held.resOffs = held.resOffs[:r2+1]
+		} else {
+			held.resData = held.resData[:0]
+			held.resOffs = held.resOffs[:0]
+		}
+		if len(pend.resOffs) > 1 {
+			if len(held.resOffs) == 0 {
+				held.resOffs = append(held.resOffs, 0)
+			}
+			shift := uint32(len(held.resData))
+			held.resData = append(held.resData, pend.resData...)
+			for j := 1; j < len(pend.resOffs); j++ {
+				held.resOffs = append(held.resOffs, pend.resOffs[j]+shift)
+			}
+		}
+
+		pend.reset()
+		sp.sharedBlock = *held
+		*held = *pend
+	}
+
+	err = m.writeBatch(m.held)
+	m.resetBatch(m.outIdx ^ 1)
+	m.resetBatch(m.outIdx)
+	m.held = nil
+	m.flushAt = m.blockRows
+
+	return err
+}
+
+func (m *merger) flushAll() error {
+	if m.held != nil {
+		if m.out.Rows > 0 && m.out.Rows < m.minTail {
+			return m.flushBalanced()
+		}
+		if err := m.flushHeld(); err != nil {
+			return err
+		}
+	}
+	if m.out.Rows > 0 {
+		return m.flushOut()
+	}
+
+	return nil
+}
+
+func (m *merger) lastBatch() *shred.Batch {
+	if m.out.Rows > 0 {
+		return m.out
+	}
+	if m.held != nil && m.held.Rows > 0 {
+		return m.held
+	}
+
+	return nil
 }
 
 // lower makes bound the upper bound of the merge when no row at or above it
@@ -1393,11 +1880,13 @@ func (m *merger) lower(bound Bound) bool {
 	}
 	// A copied block leaves a bound on its last key and timestamp, which is as good.
 	lastKey, lastTime := m.w.lastKey, m.lastTime
-	if m.out.Rows > 0 {
-		m.keyBuf = AppendRowKey(m.keyBuf[:0], m.out, m.w.opts.SortKey, m.out.Rows-1)
-		lastKey, lastTime = m.keyBuf, m.out.Times[m.out.Rows-1]
+	hasRows := m.w.rows > 0
+	if last := m.lastBatch(); last != nil {
+		m.keyBuf = AppendRowKey(m.keyBuf[:0], last, m.w.opts.SortKey, last.Rows-1)
+		lastKey, lastTime = m.keyBuf, last.Times[last.Rows-1]
+		hasRows = true
 	}
-	if (m.out.Rows > 0 || m.w.rows > 0) && RowAtLeast(lastKey, lastTime, bound) {
+	if hasRows && RowAtLeast(lastKey, lastTime, bound) {
 		return false
 	}
 	m.hi = bound
@@ -1460,19 +1949,25 @@ func (m *merger) copyBlock(wi int32, c *mergeCursor) (bool, error) {
 	if rows < half {
 		short++
 	}
-	if m.out.Rows > 0 {
-		written++
-		if m.out.Rows < half && m.blocks > 0 {
-			short++
+	switch {
+	case m.held != nil && m.out.Rows > 0 && m.out.Rows < m.minTail:
+		written += 2
+	default:
+		if m.held != nil {
+			written++
+		}
+		if m.out.Rows > 0 {
+			written++
+			if m.out.Rows < half && (m.blocks > 0 || m.held != nil) {
+				short++
+			}
 		}
 	}
 	if short > 0 && shortShare*(m.short+short) > m.blocks+written {
 		return false, nil
 	}
-	if m.out.Rows > 0 {
-		if err := m.flush(); err != nil {
-			return false, err
-		}
+	if err := m.flushAll(); err != nil {
+		return false, err
 	}
 	follows := m.copied == p && m.copiedBlock == b-1
 	if !follows {

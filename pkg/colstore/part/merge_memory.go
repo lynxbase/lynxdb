@@ -18,13 +18,20 @@ type MergeEstimate struct {
 }
 
 // Bytes returns the reservation for an output block of up to blockRows
-// rows. Growing a column can temporarily hold two backing arrays.
+// rows. Growing a column can temporarily hold two backing arrays, and a
+// multi-block merge holds the previous full block back to balance a short
+// tail.
 func (e MergeEstimate) Bytes(blockRows int) int64 {
 	if blockRows <= 0 || blockRows > shred.MaxRows {
 		blockRows = defaultBlockRows
 	}
+	out := min(e.perRow*int64(blockRows), e.total)
+	held := int64(0)
+	if blockRows/4 >= 2 && e.total > out {
+		held = out
+	}
 
-	return e.fixed + 2*min(e.perRow*int64(blockRows), e.total)
+	return e.fixed + 2*out + held
 }
 
 // Fit reduces the output row count only if the ordinary block does not
@@ -39,11 +46,23 @@ func (e MergeEstimate) Fit(blockRows int, limit int64) (int, int64) {
 		return blockRows, need
 	}
 	width := max(e.widest, e.perRow, 1)
-	room := (max(limit, e.fixed)-e.fixed)/2 - e.partial
+	mult := int64(2)
+	if blockRows/4 >= 2 {
+		mult = 3
+	}
+	room := (max(limit, e.fixed)-e.fixed)/mult - e.partial
 	rows := max(1, min(int64(blockRows), room/width))
+	if rows/4 < 2 {
+		mult = 2
+		room = (max(limit, e.fixed)-e.fixed)/mult - e.partial
+		rows = max(1, min(int64(blockRows), room/width))
+		if rows/4 >= 2 {
+			rows = 7
+		}
+	}
 	out := min(e.total-e.partial, width*rows) + e.partial
 
-	return int(rows), e.fixed + 2*out
+	return int(rows), e.fixed + mult*out
 }
 
 // EstimateMergeRange estimates the bytes to reserve before merging [lo, hi).
@@ -54,8 +73,9 @@ func EstimateMergeRange(srcs []*Part, lo, hi []byte, dictionary bool) (MergeEsti
 // EstimateMergeBounds estimates the bytes to reserve before merging [lo, hi).
 // Each intersecting part has a cursor. Its buffers follow the physical
 // column positions within each kind group, not the paths (mergeCursor.assign).
-// Only one output block and one decoder scratch area are needed per range.
-// Part dictionaries reserve their own bytes when the writer plans them.
+// Up to two output blocks (active and held) and one decoder scratch area are
+// needed per range. Part dictionaries reserve their own bytes when the writer
+// plans them.
 func EstimateMergeBounds(srcs []*Part, lo, hi Bound, dictionary bool) (MergeEstimate, error) {
 	var b Block
 	defer b.Release()
