@@ -99,3 +99,91 @@ func appendStatusRangeEvents(t *testing.T, srv *Server, n int) {
 		t.Fatalf("AppendEvents: %v", err)
 	}
 }
+
+func TestIntegration_Query_NowTimeFilterSkipsBlocks(t *testing.T) {
+	t.Parallel()
+	srv, cleanup := startTestServer(t)
+	defer cleanup()
+
+	now := time.Now().UTC()
+	var events []*event.Event
+	// Spread events across 5 daily partitions so a 1-hour window skips older partitions.
+	for day := 4; day >= 0; day-- {
+		for m := 0; m < 60; m += 2 {
+			ts := now.Add(-time.Duration(day)*24*time.Hour - time.Duration(m)*time.Minute - 5*time.Second)
+			e := event.NewEvent(ts, "msg")
+			e.Index = "main"
+			e.SetField("level", event.StringValue("ERROR"))
+			events = append(events, e)
+		}
+	}
+	if err := srv.DB().AppendEvents(events); err != nil {
+		t.Fatalf("AppendEvents: %v", err)
+	}
+	if err := srv.DB().Sync(); err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+
+	// Explain reports time bounds for now()-relative filters.
+	const qNow = `source=main | where _time > now() - interval 1 hour | stats count()`
+	expResp, err := http.Get(fmt.Sprintf("http://%s/api/v1/query/explain?q=%s", srv.Addr(), url.QueryEscape(qNow)))
+	if err != nil {
+		t.Fatalf("GET explain: %v", err)
+	}
+	defer expResp.Body.Close()
+	if expResp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(expResp.Body)
+		t.Fatalf("explain status = %d, body=%s", expResp.StatusCode, b)
+	}
+	var expBody struct {
+		Data struct {
+			Parsed struct {
+				HasTimeBounds bool `json:"has_time_bounds"`
+				UsesFullScan  bool `json:"uses_full_scan"`
+			} `json:"parsed"`
+		} `json:"data"`
+	}
+	if err := json.NewDecoder(expResp.Body).Decode(&expBody); err != nil {
+		t.Fatalf("decode explain: %v", err)
+	}
+	if !expBody.Data.Parsed.HasTimeBounds || expBody.Data.Parsed.UsesFullScan {
+		t.Fatalf("explain parsed = %+v, want has_time_bounds=true uses_full_scan=false", expBody.Data.Parsed)
+	}
+
+	// Query meta.stats.skipped_by_time counts skipped blocks for now() and date_sub().
+	for _, q := range []string{
+		qNow,
+		`source=main | where _time > date_sub(now(), interval 1 hour) | stats count()`,
+	} {
+		resp, err := http.Post(
+			fmt.Sprintf("http://%s/api/v1/query", srv.Addr()),
+			"application/json",
+			strings.NewReader(fmt.Sprintf(`{"q":%q}`, q)),
+		)
+		if err != nil {
+			t.Fatalf("POST query %q: %v", q, err)
+		}
+		var body struct {
+			Data struct {
+				Rows [][]any `json:"rows"`
+			} `json:"data"`
+			Meta struct {
+				Stats struct {
+					Blocks        int64 `json:"blocks"`
+					SkippedByTime int64 `json:"skipped_by_time"`
+				} `json:"stats"`
+			} `json:"meta"`
+		}
+		err = json.NewDecoder(resp.Body).Decode(&body)
+		resp.Body.Close()
+		if err != nil {
+			t.Fatalf("decode %q: %v", q, err)
+		}
+		if body.Meta.Stats.SkippedByTime == 0 {
+			t.Fatalf("%q: skipped_by_time = 0, want > 0 (stats=%+v)", q, body.Meta.Stats)
+		}
+		if len(body.Data.Rows) != 1 || len(body.Data.Rows[0]) != 1 || body.Data.Rows[0][0] != float64(30) {
+			t.Fatalf("%q: rows = %v, want [[30]]", q, body.Data.Rows)
+		}
+	}
+}

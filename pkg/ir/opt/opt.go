@@ -310,24 +310,37 @@ func timeRangeToScan(n ir.Node, _ *Options) (ir.Node, bool) {
 		if !ok {
 			continue
 		}
-		field, okf := b.L.(*ir.FieldRef)
-		if !okf || field.Name != ir.TimeColumn {
+		op, rhs, ok := timeComparison(b)
+		if !ok {
 			continue
 		}
-		bound := constantBound(b.R)
+		bound := constantBound(rhs)
 		if bound == nil || bound.Abs == nil {
 			continue
 		}
-		switch b.Op {
-		case ir.OpGe, ir.OpGt:
+		switch op {
+		case ir.OpGe:
 			if tr.Earliest == nil || (tr.Earliest.Abs != nil && bound.Abs.After(*tr.Earliest.Abs)) {
 				tr.Earliest, changed = bound, true
+			}
+		case ir.OpGt:
+			next := bound.Abs.Add(1)
+			if tr.Earliest == nil || (tr.Earliest.Abs != nil && next.After(*tr.Earliest.Abs)) {
+				tr.Earliest, changed = ir.AbsoluteBound(next), true
 			}
 		case ir.OpLt:
 			if tr.Latest == nil || (tr.Latest.Abs != nil && bound.Abs.Before(*tr.Latest.Abs)) {
 				tr.Latest, changed = bound, true
 			}
 		case ir.OpLe:
+			next := bound.Abs.Add(1)
+			if tr.Latest == nil || (tr.Latest.Abs != nil && next.Before(*tr.Latest.Abs)) {
+				tr.Latest, changed = ir.AbsoluteBound(next), true
+			}
+		case ir.OpEq:
+			if tr.Earliest == nil || (tr.Earliest.Abs != nil && bound.Abs.After(*tr.Earliest.Abs)) {
+				tr.Earliest, changed = bound, true
+			}
 			next := bound.Abs.Add(1)
 			if tr.Latest == nil || (tr.Latest.Abs != nil && next.Before(*tr.Latest.Abs)) {
 				tr.Latest, changed = ir.AbsoluteBound(next), true
@@ -340,6 +353,27 @@ func timeRangeToScan(n ir.Node, _ *Options) (ir.Node, bool) {
 	cp := *scan
 	cp.Time = &tr
 	return &ir.Filter{Input: &cp, Cond: f.Cond}, true
+}
+
+func timeComparison(b *ir.Binary) (ir.BinaryOp, ir.Expr, bool) {
+	if f, ok := b.L.(*ir.FieldRef); ok && f.Name == ir.TimeColumn {
+		return b.Op, b.R, true
+	}
+	if f, ok := b.R.(*ir.FieldRef); ok && f.Name == ir.TimeColumn {
+		switch b.Op {
+		case ir.OpEq:
+			return ir.OpEq, b.L, true
+		case ir.OpLt:
+			return ir.OpGt, b.L, true
+		case ir.OpLe:
+			return ir.OpGe, b.L, true
+		case ir.OpGt:
+			return ir.OpLt, b.L, true
+		case ir.OpGe:
+			return ir.OpLe, b.L, true
+		}
+	}
+	return 0, nil, false
 }
 
 func constantBound(e ir.Expr) *ir.TimeBound {

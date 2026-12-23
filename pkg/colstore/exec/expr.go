@@ -47,6 +47,7 @@ package exec
 
 import (
 	"regexp"
+	"slices"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
 	"github.com/lynxbase/lynxdb/pkg/colstore/regex"
@@ -496,3 +497,81 @@ func JSONExtract(x *Expr, spec *JSONSpec) *Expr {
 // pass that filter in the projection. The groups are then all held until it
 // is known.
 func Total(column *Expr) *Expr { return call(OpTotal, column) }
+
+// EvalConst evaluates e once when it depends on no columns and contains no
+// volatile functions. Null literals and null results carry vec.KindNull.
+func EvalConst(e *Expr) (Value, bool) {
+	if e == nil {
+		return Value{}, false
+	}
+	switch e.Op {
+	case OpLiteral:
+		if e.Value.IsNull() {
+			return Value{Kind: vec.KindNull}, true
+		}
+
+		return e.Value, true
+	case OpColumn, OpMatchAny, opPlace, opShredJSON, OpTotal,
+		OpIn, OpInNum, OpInSet, OpAtLeast,
+		OpExtract, OpRegexpReplace, OpJSONExtract:
+		return Value{}, false
+	case OpFunc:
+		// Volatile functions are left unnamed by irplan and must not fold.
+		if e.NewFunc == nil || e.Name == "" {
+			return Value{}, false
+		}
+
+		return evalConstFunc(e)
+	}
+	if len(e.Args) == 0 {
+		return Value{}, false
+	}
+	var stack [4]Value
+	vals := stack[:0]
+	if len(e.Args) > len(stack) {
+		vals = make([]Value, 0, len(e.Args))
+	}
+	for _, a := range e.Args {
+		v, ok := EvalConst(a)
+		if !ok {
+			return Value{}, false
+		}
+		vals = append(vals, v)
+	}
+	v, _ := scalarValue(e.Op, &e.Pattern, vals, nil)
+
+	return finishConstValue(v), true
+}
+
+func evalConstFunc(e *Expr) (Value, bool) {
+	vals := make([]Value, 0, len(e.Args))
+	for _, a := range e.Args {
+		v, ok := EvalConst(a)
+		if !ok {
+			return Value{}, false
+		}
+		vals = append(vals, v)
+	}
+	if e.Strict {
+		for _, a := range vals {
+			if a.IsNull() {
+				return Value{Kind: vec.KindNull}, true
+			}
+		}
+	}
+	fn := e.NewFunc()
+	v, _ := fn(vals, nil)
+
+	return finishConstValue(v), true
+}
+
+func finishConstValue(v Value) Value {
+	if v.IsNull() {
+		return Value{Kind: vec.KindNull}
+	}
+	if (v.Kind == vec.KindString || v.Kind == vec.KindVariant) && len(v.Bytes) > 0 {
+		v.Bytes = slices.Clone(v.Bytes)
+	}
+
+	return v
+}

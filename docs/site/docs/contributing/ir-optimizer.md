@@ -68,8 +68,11 @@ Filter((SEARCH_WORD(_raw, "error") AND (host = "web-01")) AND (status >= 500))
 ### time-range-to-scan
 
 `>` and `>=` raise the earliest bound, `<` and `<=` lower the latest bound
-(`<=` becomes an exclusive bound one nanosecond later). Only absolute bounds
-narrow an existing range; relative bounds from `earliest=` stay as written.
+(`>` and `<=` shift by one nanosecond to keep the range half-open), and `=`
+sets both ends. Only absolute bounds narrow an existing range at compile time;
+relative bounds from `earliest=` and query-constant `now()`/`curdate()`
+comparisons stay symbolic in cached plans and resolve once per request at
+execution time.
 
 ```
 source=main | where _time >= '2025-01-15 08:00:00' AND _time < '2025-01-15 09:00:00'

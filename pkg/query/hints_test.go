@@ -35,3 +35,21 @@ func TestPlanHints(t *testing.T) {
 		t.Errorf("required columns = %v", q.RequiredCols)
 	}
 }
+
+func TestPlanHintsNowTimeFilter(t *testing.T) {
+	now := time.Date(2024, 3, 1, 12, 0, 0, 0, time.UTC)
+	c, err := Compile(`source=logs | where _time > now() - interval 1 hour and level = "ERROR" | stats count() by host`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := physical.PlanHints(c.Plan, "main", now)
+	if q.TimeBounds == nil || !q.TimeBounds.Earliest.Equal(now.Add(-time.Hour+time.Nanosecond)) || !q.TimeBounds.Latest.IsZero() {
+		t.Fatalf("time bounds = %+v, want earliest=%v", q.TimeBounds, now.Add(-time.Hour+time.Nanosecond))
+	}
+	// Ensure compiled plan stays symbolic for reuse at a later clock.
+	later := now.Add(2 * time.Hour)
+	q2 := physical.PlanHints(c.Plan, "main", later)
+	if q2.TimeBounds == nil || !q2.TimeBounds.Earliest.Equal(later.Add(-time.Hour+time.Nanosecond)) {
+		t.Fatalf("later time bounds = %+v, want earliest=%v", q2.TimeBounds, later.Add(-time.Hour+time.Nanosecond))
+	}
+}

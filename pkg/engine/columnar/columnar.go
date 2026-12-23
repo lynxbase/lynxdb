@@ -132,6 +132,7 @@ func Run(ctx context.Context, plan *ir.Plan, tables Tables, opts Options) (*Resu
 			r.opts.Workers = 1
 		}
 	}
+	root = irplan.BindScanTime(root, opts.Now)
 	iter, err := r.build(root)
 	if err != nil {
 		return nil, budget.Check(err)

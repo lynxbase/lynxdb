@@ -17,7 +17,7 @@ columnar executor takes.
 
 | Query part | Effect |
 | --- | --- |
-| `earliest=`/`latest=`, `_time` compared with a constant in a `where` directly after the source, request `from`/`to` | time partitions and blocks outside the range are not read |
+| `earliest=`/`latest=`, `_time` compared with a constant or query-constant `now()`/`curdate()` expression (including `date_sub`/`date_add` and intervals) in a `where` directly after the source, request `from`/`to` | time partitions and blocks outside the range are not read |
 | free-text words, quoted phrases, prefixes and wildcards (`error`, `"connection refused"`, `conn*`, `*exhaust*`) | blocks whose token or 4-gram filters rule the words, 4-byte prefixes or 4-byte literal runs out are not read; a digit word also checks the block's numeric filter and intervals |
 | `search` field terms (`level=error`, `Body="failed order"`, `Body=*exhaust*`) | blocks whose token, prefix or 4-gram filters and word lists for that field rule the pattern out are not read; on low-cardinality counted columns (up to 256 values per part), field terms and wildcards (`ServiceName=checkout`, `ServiceName=check*`) also skip non-matching parts and narrow `sort_key` block ranges |
 | a `where` exact string equality (`where host = 'web-01'`) | blocks whose token filter for that field rules the string out, or outside the key range on a `sort_key` prefix, are not read |
