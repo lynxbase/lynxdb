@@ -354,6 +354,7 @@ func (db *DB) startAdmittedJob(
 		opts.acceptPage = j.acceptPage
 	}
 	go func() {
+		defer budget.Close()
 		defer cancel()
 		defer func() {
 			if v := recover(); v != nil {
@@ -416,11 +417,13 @@ func (db *DB) startQueuedJob(
 		j.mu.Unlock()
 		waitCancel()
 		if canceled {
+			budget.Close()
 			execCancel()
 			release()
 			j.finishQueued(context.Canceled)
 			return
 		}
+		defer budget.Close()
 		defer execCancel()
 		defer func() {
 			if v := recover(); v != nil {
@@ -527,6 +530,9 @@ func (js *jobs) cancelAll() {
 	for _, j := range js.list() {
 		j.Cancel()
 		<-j.done
+		j.mu.Lock()
+		j.releaseResultLocked()
+		j.mu.Unlock()
 	}
 }
 

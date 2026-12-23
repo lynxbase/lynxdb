@@ -428,6 +428,13 @@ func (db *DB) SetMaxMemory(limit int64) { db.maxMemory.Store(limit) }
 // unlimited.
 func (db *DB) MaxMemory() int64 { return db.maxMemory.Load() }
 
+func (db *DB) queryPool() *mem.BytePool {
+	if db.cfg.RootPool == nil {
+		return nil
+	}
+	return db.cfg.RootPool.Query
+}
+
 func (db *DB) queryMemoryLimit(opts QueryOptions) int64 {
 	if opts.MaxMemory < 0 {
 		return 0
@@ -435,8 +442,14 @@ func (db *DB) queryMemoryLimit(opts QueryOptions) int64 {
 	if opts.MaxMemory > 0 {
 		return opts.MaxMemory
 	}
+	if limit := db.maxMemory.Load(); limit > 0 {
+		return limit
+	}
+	if qp := db.queryPool(); qp != nil {
+		return mem.AutoQueryMaxMemory(qp.Limit())
+	}
 
-	return db.maxMemory.Load()
+	return 0
 }
 
 // Query runs a compiled query and returns its rows.
@@ -460,6 +473,7 @@ func (db *DB) QueryInto(ctx context.Context, c *query.Compiled, opts QueryOption
 	start := time.Now()
 	limit := db.executionLimit(opts.Timeout)
 	ctx, cancel, budget := db.queryContext(ctx, opts, start, limit)
+	defer budget.Close()
 	defer func() {
 		if v := recover(); v != nil {
 			cancel()
@@ -491,9 +505,13 @@ func (db *DB) queryContext(parent context.Context, opts QueryOptions, start time
 		ctx, cancel = context.WithCancel(parent)
 	}
 	budget := mem.BudgetFrom(ctx)
-	if limit := db.queryMemoryLimit(opts); budget == nil && limit > 0 {
-		budget = mem.NewBudget(limit, cancel)
-		ctx = mem.WithBudget(ctx, budget)
+	if budget == nil {
+		memLimit := db.queryMemoryLimit(opts)
+		qp := db.queryPool()
+		if memLimit > 0 || qp != nil {
+			budget = mem.NewBudgetWithPool(memLimit, qp, cancel)
+			ctx = mem.WithBudget(ctx, budget)
+		}
 	}
 	return ctx, cancel, budget
 }

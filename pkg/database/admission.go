@@ -98,6 +98,8 @@ type AdmissionError struct {
 	KeyLimit      int
 	KeyActive     int
 	KeyQueued     int
+	MemUsed       int64
+	MemLimit      int64
 	TimedOut      bool
 	Cause         error
 }
@@ -109,11 +111,19 @@ func (e *AdmissionError) Error() string {
 			e.Wait, e.MaxConcurrent, e.Queued)
 	case RejectMemoryPressure:
 		if errors.Is(e.Cause, ErrQueryQueueTimeout) {
-			return fmt.Sprintf("query memory pool pressure did not clear within %s (query.max_concurrent is %d, queued %d)",
-				e.Wait, e.MaxConcurrent, e.Queued)
+			if e.MemUsed > 0 || e.MemLimit > 0 {
+				return fmt.Sprintf("running queries hold %s, the limit of query.max_total_memory; no memory became free within %s",
+					mem.FormatBytesCompact(e.MemUsed), e.Wait)
+			}
+			return fmt.Sprintf("query memory pool pressure did not clear within %s (query.max_total_memory)",
+				e.Wait)
 		}
-		return fmt.Sprintf("query memory pool under pressure (query.max_concurrent is %d, query.max_queued is %d, queued %d)",
-			e.MaxConcurrent, e.MaxQueued, e.Queued)
+		if e.MemUsed > 0 || e.MemLimit > 0 {
+			return fmt.Sprintf("running queries hold %s of the %s query.max_total_memory limit (queued %d)",
+				mem.FormatBytesCompact(e.MemUsed), mem.FormatBytesCompact(e.MemLimit), e.Queued)
+		}
+		return fmt.Sprintf("query memory pool under pressure (query.max_total_memory, queued %d)",
+			e.Queued)
 	case RejectPerKeyLimit:
 		keyLabel := e.KeyName
 		if keyLabel == "" {
@@ -1098,6 +1108,10 @@ func (s *FairQueueScheduler) rejectEnqueueLocked(
 	memBlocked, keyStrictBlocked, keyQueueFull bool,
 ) *AdmissionError {
 	if memBlocked {
+		var memUsed, memLimit int64
+		if s.memPressure != nil {
+			memUsed, memLimit = s.memPressure()
+		}
 		return &AdmissionError{
 			Reason:        RejectMemoryPressure,
 			MaxConcurrent: s.maxActive,
@@ -1105,6 +1119,8 @@ func (s *FairQueueScheduler) rejectEnqueueLocked(
 			Queued:        s.queued,
 			Wait:          s.queueTimeout,
 			RetryAfter:    s.retryAfterSecondsLocked(),
+			MemUsed:       memUsed,
+			MemLimit:      memLimit,
 			Cause:         ErrQueryQueueFull,
 		}
 	}
@@ -1142,6 +1158,10 @@ func (s *FairQueueScheduler) rejectEnqueueLocked(
 
 func (s *FairQueueScheduler) timeoutErrorLocked(keyID string, kq *keyQueue, granted bool) *AdmissionError {
 	if s.memHolding {
+		var memUsed, memLimit int64
+		if s.memPressure != nil {
+			memUsed, memLimit = s.memPressure()
+		}
 		return &AdmissionError{
 			Reason:        RejectMemoryPressure,
 			MaxConcurrent: s.maxActive,
@@ -1149,6 +1169,8 @@ func (s *FairQueueScheduler) timeoutErrorLocked(keyID string, kq *keyQueue, gran
 			Queued:        s.queued,
 			Wait:          s.queueTimeout,
 			RetryAfter:    s.retryAfterSecondsLocked(),
+			MemUsed:       memUsed,
+			MemLimit:      memLimit,
 			TimedOut:      true,
 			Cause:         ErrQueryQueueTimeout,
 		}

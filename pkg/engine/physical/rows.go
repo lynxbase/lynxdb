@@ -54,13 +54,14 @@ type blockingOp func(context.Context, *mem.Account, []map[string]event.Value) ([
 
 // blockingIterator collects its whole input and emits f's result.
 type blockingIterator struct {
-	child pipeline.Iterator
-	batch int
-	f     blockingOp
-	out   []map[string]event.Value
-	off   int
-	done  bool
-	acct  mem.Account
+	child  pipeline.Iterator
+	batch  int
+	f      blockingOp
+	out    []map[string]event.Value
+	off    int
+	done   bool
+	budget *mem.Budget
+	acct   mem.Account
 }
 
 func newBlockingIterator(child pipeline.Iterator, batch int, f blockingOp) *blockingIterator {
@@ -68,14 +69,25 @@ func newBlockingIterator(child pipeline.Iterator, batch int, f blockingOp) *bloc
 }
 
 func (b *blockingIterator) Init(ctx context.Context) error {
-	b.acct.Init(mem.BudgetFrom(ctx), "query")
+	budget := mem.BudgetFrom(ctx)
+	b.acct.Init(budget, "query")
+	if err := b.child.Init(ctx); err != nil {
+		b.acct.ReleaseAll()
+		return err
+	}
+	b.budget = budget
+	b.budget.RegisterSpillable()
 
-	return b.child.Init(ctx)
+	return nil
 }
 
 func (b *blockingIterator) Close() error {
 	b.out = nil
 	b.acct.ReleaseAll()
+	if b.budget != nil {
+		b.budget.UnregisterSpillable()
+		b.budget = nil
+	}
 
 	return b.child.Close()
 }
@@ -295,6 +307,7 @@ type dedupIterator struct {
 	seen        map[string]int64
 	last        string
 	run         int64
+	budget      *mem.Budget
 	acct        mem.Account
 }
 
@@ -311,14 +324,25 @@ func newDedupIterator(child pipeline.Iterator, keys []*pipeline.Expr, count int6
 }
 
 func (d *dedupIterator) Init(ctx context.Context) error {
-	d.acct.Init(mem.BudgetFrom(ctx), "dedup")
+	budget := mem.BudgetFrom(ctx)
+	d.acct.Init(budget, "dedup")
+	if err := d.child.Init(ctx); err != nil {
+		d.acct.ReleaseAll()
+		return err
+	}
+	d.budget = budget
+	d.budget.RegisterSpillable()
 
-	return d.child.Init(ctx)
+	return nil
 }
 
 func (d *dedupIterator) Close() error {
 	d.seen = nil
 	d.acct.ReleaseAll()
+	if d.budget != nil {
+		d.budget.UnregisterSpillable()
+		d.budget = nil
+	}
 
 	return d.child.Close()
 }
@@ -393,18 +417,24 @@ type joinIterator struct {
 	hits                      int64
 	leftDone                  bool
 	buildBytes, probeBytes    int64
+	budget                    *mem.Budget
 	acct                      mem.Account
 }
 
 func (j *joinIterator) Init(ctx context.Context) error {
-	j.acct.Init(mem.BudgetFrom(ctx), "join")
+	budget := mem.BudgetFrom(ctx)
+	j.acct.Init(budget, "join")
 	if err := j.left.Init(ctx); err != nil {
+		j.acct.ReleaseAll()
 		return err
 	}
 	if err := j.right.Init(ctx); err != nil {
 		j.left.Close()
+		j.acct.ReleaseAll()
 		return err
 	}
+	j.budget = budget
+	j.budget.RegisterSpillable()
 	j.leftRow = make(map[string]event.Value)
 	j.scratch = make(map[string]event.Value)
 	return nil
@@ -416,6 +446,10 @@ func (j *joinIterator) Close() error {
 	j.matched = nil
 	j.table = nil
 	j.acct.ReleaseAll()
+	if j.budget != nil {
+		j.budget.UnregisterSpillable()
+		j.budget = nil
+	}
 	return errors.Join(j.left.Close(), j.right.Close())
 }
 
