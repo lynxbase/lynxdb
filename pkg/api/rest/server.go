@@ -30,6 +30,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/ingest/receiver/otlphttp"
 	"github.com/lynxbase/lynxdb/pkg/ingest/receiver/splunkhec"
 	syslogrecv "github.com/lynxbase/lynxdb/pkg/ingest/receiver/syslog"
+	"github.com/lynxbase/lynxdb/pkg/mem"
 	"github.com/lynxbase/lynxdb/pkg/query"
 )
 
@@ -37,6 +38,7 @@ import (
 type Server struct {
 	db               *database.DB
 	dbCfg            database.Config
+	rootPool         *mem.RootPool
 	started          time.Time
 	keyStore         *auth.KeyStore // Nil when auth is disabled.
 	runtimeCfg       *config.Config
@@ -76,6 +78,7 @@ type Config struct {
 
 	KeyStore  *auth.KeyStore
 	TLSConfig *tls.Config // If non-nil, server listens with TLS.
+	RootPool  *mem.RootPool
 	Logger    *slog.Logger
 	LevelVar  *slog.LevelVar // Optional. When set, ReloadConfig adjusts the log level through it.
 	Storage   config.StorageConfig
@@ -142,6 +145,11 @@ func PrepareServer(cfg Config) (*Server, error) {
 		return nil, errors.New("auth is enabled but the server has no key store")
 	}
 
+	rootPool := cfg.RootPool
+	if rootPool == nil {
+		rootPool = mem.NewRootPool(mem.EffectiveMemoryLimit())
+	}
+
 	s := &Server{
 		dbCfg: database.Config{
 			Dir:            indexDir(cfg.DataDir),
@@ -159,8 +167,10 @@ func PrepareServer(cfg Config) (*Server, error) {
 			NoNgramFilter:  !cfg.Storage.NgramFilterOn(),
 			MaxConcurrent:  cfg.Query.MaxConcurrent,
 			JobTTL:         cfg.Query.JobTTL,
+			RootPool:       rootPool,
 			Logger:         cfg.Logger,
 		},
+		rootPool:        rootPool,
 		started:         time.Now(),
 		keyStore:        cfg.KeyStore,
 		runtimeCfg:      runtimeCfg,
@@ -180,6 +190,7 @@ func PrepareServer(cfg Config) (*Server, error) {
 	}
 
 	promMetrics := NewPrometheusMetrics()
+	promMetrics.RegisterMemoryPools(rootPool)
 	s.promMetrics = promMetrics
 	httpMetrics := newHTTPMetrics(promMetrics)
 	s.dbCfg.WriteObserver = promMetrics
@@ -796,6 +807,11 @@ func (s *Server) TLSEnabled() bool {
 // PrepareServer, call WaitReady before accessing the database.
 func (s *Server) DB() *database.DB {
 	return s.db
+}
+
+// RootPool returns the server's hierarchical memory pool.
+func (s *Server) RootPool() *mem.RootPool {
+	return s.rootPool
 }
 
 // indexDir is the directory of the indexes under a data directory, apart

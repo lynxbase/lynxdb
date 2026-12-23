@@ -11,6 +11,7 @@ import (
 	"github.com/lynxbase/lynxdb/internal/buildinfo"
 	"github.com/lynxbase/lynxdb/internal/panicerr"
 	"github.com/lynxbase/lynxdb/pkg/colstore"
+	"github.com/lynxbase/lynxdb/pkg/mem"
 )
 
 // PrometheusMetrics holds the Prometheus collectors of the server.
@@ -330,4 +331,62 @@ func (pm *PrometheusMetrics) Handler() http.Handler {
 // Registry returns the underlying Prometheus registry for testing.
 func (pm *PrometheusMetrics) Registry() *prometheus.Registry {
 	return pm.registry
+}
+
+var (
+	memEffectiveLimitDesc = prometheus.NewDesc(
+		"lynxdb_memory_effective_limit_bytes",
+		"Effective process memory ceiling in bytes.",
+		nil, nil,
+	)
+	memPoolLimitDesc = prometheus.NewDesc(
+		"lynxdb_memory_pool_limit_bytes",
+		"Configured byte limit of a server memory pool.",
+		[]string{"pool"}, nil,
+	)
+	memPoolUsedDesc = prometheus.NewDesc(
+		"lynxdb_memory_pool_used_bytes",
+		"Bytes currently reserved in a server memory pool.",
+		[]string{"pool"}, nil,
+	)
+	memPoolPeakDesc = prometheus.NewDesc(
+		"lynxdb_memory_pool_peak_bytes",
+		"Peak bytes reserved in a server memory pool since startup.",
+		[]string{"pool"}, nil,
+	)
+	cacheEvictedForQueryDesc = prometheus.NewDesc(
+		"lynxdb_cache_evicted_for_query_bytes_total",
+		"Total L1 cache bytes evicted on demand to satisfy query memory pressure.",
+		nil, nil,
+	)
+)
+
+// RegisterMemoryPools exposes the effective memory ceiling, per-pool limits,
+// live usage, peak usage, and query-driven cache evictions on /metrics.
+func (pm *PrometheusMetrics) RegisterMemoryPools(root *mem.RootPool) {
+	if pm == nil || root == nil {
+		return
+	}
+	pm.registry.MustRegister(memoryPoolCollector{root: root})
+}
+
+type memoryPoolCollector struct{ root *mem.RootPool }
+
+func (c memoryPoolCollector) Describe(ch chan<- *prometheus.Desc) {
+	ch <- memEffectiveLimitDesc
+	ch <- memPoolLimitDesc
+	ch <- memPoolUsedDesc
+	ch <- memPoolPeakDesc
+	ch <- cacheEvictedForQueryDesc
+}
+
+func (c memoryPoolCollector) Collect(ch chan<- prometheus.Metric) {
+	ch <- prometheus.MustNewConstMetric(memEffectiveLimitDesc, prometheus.GaugeValue, float64(c.root.EffectiveLimit))
+	for _, p := range c.root.Pools() {
+		name := p.Name()
+		ch <- prometheus.MustNewConstMetric(memPoolLimitDesc, prometheus.GaugeValue, float64(p.Limit()), name)
+		ch <- prometheus.MustNewConstMetric(memPoolUsedDesc, prometheus.GaugeValue, float64(p.Used()), name)
+		ch <- prometheus.MustNewConstMetric(memPoolPeakDesc, prometheus.GaugeValue, float64(p.Peak()), name)
+	}
+	ch <- prometheus.MustNewConstMetric(cacheEvictedForQueryDesc, prometheus.CounterValue, float64(c.root.EvictedForQueryBytes()))
 }

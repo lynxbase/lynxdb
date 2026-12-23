@@ -16,6 +16,7 @@ import (
 	"github.com/lynxbase/lynxdb/internal/output"
 	"github.com/lynxbase/lynxdb/internal/ui"
 	"github.com/lynxbase/lynxdb/pkg/config"
+	"github.com/lynxbase/lynxdb/pkg/mem"
 )
 
 var flagInitSystem bool
@@ -282,6 +283,25 @@ func runConfigShow(cmd *cobra.Command, args []string) error {
 			prevSection = section
 		}
 		fmt.Printf("  %-40s %-25s %s\n", e.Key+":", e.Value, t.Dim.Render(fmt.Sprintf("(%s)", e.Source)))
+	}
+	rootPool := mem.NewRootPool(mem.EffectiveMemoryLimit())
+	if rootPool.EffectiveLimit > 0 {
+		if prevSection != "\x00" {
+			fmt.Println()
+		}
+		memSource := "auto"
+		if mem.HasGOMEMLIMIT() && os.Getenv("GOMEMLIMIT") != "off" {
+			memSource = "GOMEMLIMIT"
+		}
+		fmt.Printf("  %s\n", t.Bold.Render("Memory"))
+		printMemRow := func(key, val, src string) {
+			fmt.Printf("  %-40s %-25s %s\n", key+":", val, t.Dim.Render(fmt.Sprintf("(%s)", src)))
+		}
+		printMemRow("memory.effective_limit", formatBytes(rootPool.EffectiveLimit), memSource)
+		printMemRow("memory.pool.ingest", formatBytes(rootPool.Ingest.Limit()), "15%")
+		printMemRow("memory.pool.merge", formatBytes(rootPool.Merge.Limit()), "20%")
+		printMemRow("memory.pool.cache", formatBytes(rootPool.Cache.Limit()), "20%, 5% floor")
+		printMemRow("memory.pool.query", formatBytes(rootPool.Query.Limit()), "45%, elastic 60%")
 	}
 	fmt.Println()
 

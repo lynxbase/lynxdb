@@ -86,7 +86,11 @@ type Config struct {
 	QueryTimeout time.Duration
 	// JobTTL is how long a finished job stays; zero means five minutes.
 	JobTTL time.Duration
-	Logger *slog.Logger
+	// RootPool anchors server-wide memory pools (Ingest, Merge, Cache,
+	// Query) to the process effective memory limit. Nil leaves standalone
+	// callers without server-wide pool accounting.
+	RootPool *mem.RootPool
+	Logger   *slog.Logger
 }
 
 // ErrTooManyQueries reports a query refused because MaxConcurrent queries
@@ -474,6 +478,9 @@ func (db *DB) ActiveQueries() int {
 	}
 	return int(db.active.Load())
 }
+
+// RootPool returns the server-wide memory pool hierarchy configured on db, or nil.
+func (db *DB) RootPool() *mem.RootPool { return db.cfg.RootPool }
 
 // acquire takes a query slot and returns its release.
 func (db *DB) acquire() (func(), error) {

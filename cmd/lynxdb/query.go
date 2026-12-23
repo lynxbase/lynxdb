@@ -232,7 +232,7 @@ func runQueryFile(ctx context.Context, lq localQuery, file string) error {
 		return err
 	}
 
-	defer mem.BoundGarbage(garbageAllowance)()
+	defer mem.BoundGarbage(queryGarbageAllowance(mem.PhysicalMemory()))()
 	db, err := database.Open(database.Config{})
 	if err != nil {
 		return err
@@ -318,9 +318,16 @@ func scannedFields(plan *ir.Plan) []string {
 	return fields
 }
 
-// garbageAllowance bounds the heap awaiting collection in a process that
-// opens a database.
+// garbageAllowance bounds the heap awaiting collection in a one-shot CLI query
+// unless host or cgroup RAM is smaller.
 const garbageAllowance = 512 << 20
+
+func queryGarbageAllowance(hostBytes uint64) int64 {
+	if hostBytes > 0 && hostBytes < uint64(garbageAllowance) {
+		return max(1, int64(hostBytes/2))
+	}
+	return garbageAllowance
+}
 
 func (lq localQuery) detectParquet() bool {
 	return lq.inputFormat == "" || lq.inputFormat == ingestFormatAuto || lq.inputFormat == ingestFormatParquet
@@ -392,7 +399,7 @@ func runQueryStdin(ctx context.Context, lq localQuery) error {
 		return err
 	}
 
-	defer mem.BoundGarbage(garbageAllowance)()
+	defer mem.BoundGarbage(queryGarbageAllowance(mem.PhysicalMemory()))()
 	db, err := database.Open(database.Config{})
 	if err != nil {
 		return err
