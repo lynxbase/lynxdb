@@ -285,3 +285,53 @@ storage:
 		}
 	}
 }
+
+func TestObjectStoreCoalesceConfigFileAndEnvOverrides(t *testing.T) {
+	tmpDir := t.TempDir()
+	cfgPath := filepath.Join(tmpDir, "config.yaml")
+	if err := os.WriteFile(cfgPath, []byte(`
+storage:
+  object_store:
+    coalesce_gap_metadata: 64kb
+    coalesce_gap_data: 512kb
+    max_coalesced_range: 16mb
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv(LYNXDB_STORAGE_OBJECT_STORE_COALESCE_GAP_DATA, "384kb")
+
+	cfg, _, _, warnings, err := LoadWithOverrides(cfgPath)
+	if err != nil {
+		t.Fatalf("LoadWithOverrides: %v", err)
+	}
+	if len(warnings) != 0 {
+		t.Fatalf("unexpected warnings: %v", warnings)
+	}
+	if cfg.Storage.ObjectStore.CoalesceGapMetadata != 64*KB {
+		t.Fatalf("CoalesceGapMetadata = %s, want 64kb", cfg.Storage.ObjectStore.CoalesceGapMetadata)
+	}
+	if cfg.Storage.ObjectStore.CoalesceGapData != 384*KB {
+		t.Fatalf("CoalesceGapData = %s, want 384kb", cfg.Storage.ObjectStore.CoalesceGapData)
+	}
+	if cfg.Storage.ObjectStore.MaxCoalescedRange != 16*MB {
+		t.Fatalf("MaxCoalescedRange = %s, want 16mb", cfg.Storage.ObjectStore.MaxCoalescedRange)
+	}
+
+	for _, e := range Entries(cfgPath) {
+		switch e.Key {
+		case "storage.object_store.coalesce_gap_metadata":
+			if e.Value != "64kb" || e.Source != "config file" {
+				t.Fatalf("coalesce_gap_metadata entry = %+v", e)
+			}
+		case "storage.object_store.coalesce_gap_data":
+			if e.Value != "384kb" || e.Source != "env var" {
+				t.Fatalf("coalesce_gap_data entry = %+v", e)
+			}
+		case "storage.object_store.max_coalesced_range":
+			if e.Value != "16mb" || e.Source != "config file" {
+				t.Fatalf("max_coalesced_range entry = %+v", e)
+			}
+		}
+	}
+}

@@ -84,6 +84,17 @@ func TestValidateStorage(t *testing.T) {
 		{"negative max_inflight_gets", func(s *StorageConfig) { s.ObjectStore.MaxInflightGets = -1 }, "storage.object_store.max_inflight_gets"},
 		{"negative per_query_max_inflight_gets", func(s *StorageConfig) { s.ObjectStore.PerQueryMaxInflightGets = -1 }, "storage.object_store.per_query_max_inflight_gets"},
 		{"negative hedge_min_delay", func(s *StorageConfig) { s.ObjectStore.HedgeMinDelay = Duration(-time.Millisecond) }, "storage.object_store.hedge_min_delay"},
+		{"negative coalesce_gap_metadata", func(s *StorageConfig) { s.ObjectStore.CoalesceGapMetadata = -1 }, "storage.object_store.coalesce_gap_metadata"},
+		{"negative coalesce_gap_data", func(s *StorageConfig) { s.ObjectStore.CoalesceGapData = -1 }, "storage.object_store.coalesce_gap_data"},
+		{"small max_coalesced_range", func(s *StorageConfig) { s.ObjectStore.MaxCoalescedRange = 32 * KB }, "storage.object_store.max_coalesced_range"},
+		{"coalesce_gap_metadata exceeds max_coalesced_range", func(s *StorageConfig) {
+			s.ObjectStore.MaxCoalescedRange = 512 * KB
+			s.ObjectStore.CoalesceGapMetadata = 1 * MB
+		}, "storage.object_store.coalesce_gap_metadata"},
+		{"coalesce_gap_data exceeds max_coalesced_range", func(s *StorageConfig) {
+			s.ObjectStore.MaxCoalescedRange = 512 * KB
+			s.ObjectStore.CoalesceGapData = 1 * MB
+		}, "storage.object_store.coalesce_gap_data"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

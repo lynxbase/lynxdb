@@ -103,6 +103,9 @@ type ObjectStoreConfig struct {
 	PerQueryMaxInflightGets int      `yaml:"per_query_max_inflight_gets" json:"per_query_max_inflight_gets"`
 	HedgeEnabled            bool     `yaml:"hedge_enabled"               json:"hedge_enabled"`
 	HedgeMinDelay           Duration `yaml:"hedge_min_delay"             json:"hedge_min_delay"`
+	CoalesceGapMetadata     ByteSize `yaml:"coalesce_gap_metadata"       json:"coalesce_gap_metadata"`
+	CoalesceGapData         ByteSize `yaml:"coalesce_gap_data"           json:"coalesce_gap_data"`
+	MaxCoalescedRange       ByteSize `yaml:"max_coalesced_range"         json:"max_coalesced_range"`
 }
 
 // Redacted returns a copy of c with non-empty secrets masked for CLI or REST output.
@@ -238,6 +241,9 @@ func DefaultConfig() *Config {
 				PerQueryMaxInflightGets: 64,
 				HedgeEnabled:            true,
 				HedgeMinDelay:           Duration(150 * time.Millisecond),
+				CoalesceGapMetadata:     128 * KB,
+				CoalesceGapData:         256 * KB,
+				MaxCoalescedRange:       8 * MB,
 			},
 		},
 

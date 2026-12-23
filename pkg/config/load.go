@@ -356,6 +356,39 @@ var envBindings = []envBinding{
 			return nil
 		},
 		func(c *Config) string { return c.Storage.ObjectStore.HedgeMinDelay.String() }},
+	{LYNXDB_STORAGE_OBJECT_STORE_COALESCE_GAP_METADATA, "storage.object_store.coalesce_gap_metadata",
+		func(c *Config, v string) error {
+			b, err := ParseByteSize(v)
+			if err != nil {
+				return err
+			}
+			c.Storage.ObjectStore.CoalesceGapMetadata = b
+
+			return nil
+		},
+		func(c *Config) string { return c.Storage.ObjectStore.CoalesceGapMetadata.String() }},
+	{LYNXDB_STORAGE_OBJECT_STORE_COALESCE_GAP_DATA, "storage.object_store.coalesce_gap_data",
+		func(c *Config, v string) error {
+			b, err := ParseByteSize(v)
+			if err != nil {
+				return err
+			}
+			c.Storage.ObjectStore.CoalesceGapData = b
+
+			return nil
+		},
+		func(c *Config) string { return c.Storage.ObjectStore.CoalesceGapData.String() }},
+	{LYNXDB_STORAGE_OBJECT_STORE_MAX_COALESCED_RANGE, "storage.object_store.max_coalesced_range",
+		func(c *Config, v string) error {
+			b, err := ParseByteSize(v)
+			if err != nil {
+				return err
+			}
+			c.Storage.ObjectStore.MaxCoalescedRange = b
+
+			return nil
+		},
+		func(c *Config) string { return c.Storage.ObjectStore.MaxCoalescedRange.String() }},
 
 	// Query
 	{LYNXDB_QUERY_TIMEOUT, "query.timeout",
