@@ -132,3 +132,83 @@ func BenchmarkWordCountUnpagedDictAndSingletons(b *testing.B) {
 		runCase(b, indexedSnap, sevCount, true)
 	})
 }
+
+// BenchmarkCollidingWordSearch measures count and filtered-projection queries
+// on a column where a frequent word shares its token hash with an injected
+// colliding word in every block.
+func BenchmarkCollidingWordSearch(b *testing.B) {
+	const (
+		numBlocks = 4
+		blockRows = 16384
+	)
+	docs := make([][]byte, numBlocks*blockRows)
+	for i := range docs {
+		extra := ""
+		switch {
+		case i%blockRows == blockRows-1:
+			extra = collideB
+		case i%16 == 0:
+			extra = collideA
+		}
+		docs[i] = []byte(fmt.Sprintf(
+			`{"ts":%d,"Body":"gateway request processed shard=%d seq=%08x trace=%016x %s"}`,
+			1_700_000_000_000_000+int64(i)*1000,
+			i%32, uint32(i)*2654435761, uint64(i+1)*0x9e3779b97f4a7c15, extra,
+		))
+	}
+	snap := buildOrBenchSnap(b, docs, part.Options{}, blockRows)
+	diskB := snapshotDiskBytes(snap)
+
+	wordMatch := exec.Match(anyOf("Body"), tokenfilter.Word(collideA).IgnoreCase())
+	countPlan := &exec.Aggregate{
+		Input: &exec.Scan{Filter: wordMatch},
+		Aggs:  []exec.Agg{{Name: "n", Func: exec.Count}},
+	}
+	filterPlan := &exec.Project{
+		Input: &exec.Scan{Filter: wordMatch},
+		Exprs: []exec.Named{named("ts", num("ts"))},
+	}
+
+	runPlan := func(b *testing.B, plan exec.Node, check func(*exec.Result)) {
+		b.Helper()
+		res, err := exec.Run(context.Background(), snap, plan, exec.Options{Workers: 4})
+		if err != nil {
+			b.Fatal(err)
+		}
+		check(res)
+		b.ReportAllocs()
+		cpuBefore := cpuTime()
+		var last exec.Stats
+		b.ResetTimer()
+		for b.Loop() {
+			r, err := exec.Run(context.Background(), snap, plan, exec.Options{Workers: 4})
+			if err != nil {
+				b.Fatal(err)
+			}
+			check(r)
+			last = r.Stats
+		}
+		b.StopTimer()
+		cpuDelta := cpuTime() - cpuBefore
+		b.ReportMetric(float64(cpuDelta.Nanoseconds())/float64(b.N), "cpu-ns/op")
+		b.ReportMetric(float64(diskB), "disk-B")
+		b.ReportMetric(float64(last.CountedByDirectory), "dir-blks")
+		b.ReportMetric(float64(last.WordsByList), "list-blks")
+		b.ReportMetric(float64(last.WordsByText), "text-blks")
+	}
+
+	b.Run("count", func(b *testing.B) {
+		runPlan(b, countPlan, func(r *exec.Result) {
+			if r.Value(0, 0).Int != numBlocks*blockRows/16 {
+				b.Fatalf("count=%d, want %d", r.Value(0, 0).Int, numBlocks*blockRows/16)
+			}
+		})
+	})
+	b.Run("filter_rows", func(b *testing.B) {
+		runPlan(b, filterPlan, func(r *exec.Result) {
+			if r.Rows != numBlocks*blockRows/16 {
+				b.Fatalf("rows=%d, want %d", r.Rows, numBlocks*blockRows/16)
+			}
+		})
+	})
+}

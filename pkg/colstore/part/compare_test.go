@@ -48,10 +48,11 @@ func recased(r *rand.Rand, base []rune) string {
 }
 
 // The writer's compare of the tokens of one hash agrees with their folded
-// bytes: a hash gets a list exactly when every token of it folds to the
-// bytes of its first, and that first word is at most 255 bytes, over tokens
-// re-cased at random, in any place of the text, and hashes of 0 and 1 taken
-// as one.
+// bytes: every distinct folded word of at most 255 bytes gets a place of its
+// own with unlisted false even when it shares a hash with other words or with
+// an over-length word, and every word longer than 255 bytes shares an unlisted
+// place for its hash, over tokens re-cased at random, in any place of the text,
+// and hashes of 0 and 1 taken as one.
 func TestWriterCompareAgreesWithFoldedBytes(t *testing.T) {
 	t.Parallel()
 	trials := 20000
@@ -115,12 +116,14 @@ func compareTrial(t *testing.T, r *rand.Rand, trial int) {
 	w.ix.collecting = true
 	w.collectWords()
 	set := &w.ix.wordSet
-	type seen struct {
-		first      []byte
-		words, raw map[string]bool
-		place      uint32
+	type seenWord struct {
+		word  []byte
+		hash  uint64
+		place uint32
 	}
-	byClass := map[uint64]*seen{}
+	byWord := map[string]*seenWord{}
+	unlistedByHash := map[uint64]uint32{}
+	usedPlaces := map[uint32]bool{}
 	classes, many := 1+r.Intn(4), trial%10 == 0
 	hashOf := map[string]uint64{}
 	for range 1 + r.Intn(6) {
@@ -162,47 +165,61 @@ func compareTrial(t *testing.T, r *rand.Rand, trial int) {
 				h = 1
 			}
 			word := tokenfilter.AppendFolded(nil, text[spans[2*k]:spans[2*k+1]])
-			s := byClass[h]
-			if s == nil {
-				s = &seen{first: word, words: map[string]bool{}, raw: map[string]bool{}, place: places[k]}
-				byClass[h] = s
+			if len(word) > maxWordBytes {
+				p, ok := unlistedByHash[h]
+				if !ok {
+					if usedPlaces[places[k]] {
+						t.Fatalf("trial %d: over-length token reused place %d", trial, places[k])
+					}
+					unlistedByHash[h] = places[k]
+					usedPlaces[places[k]] = true
+				} else if places[k] != p {
+					t.Fatalf("trial %d: over-length token of hash %d at place %d, want %d", trial, h, places[k], p)
+				}
+
+				continue
 			}
-			s.words[string(word)] = true
-			s.raw[string(text[spans[2*k]:spans[2*k+1]])] = true
-			if places[k] != s.place {
-				t.Fatalf("trial %d: token %q at place %d, its hash at %d", trial, word, places[k], s.place)
+			s := byWord[string(word)]
+			if s == nil {
+				if usedPlaces[places[k]] {
+					t.Fatalf("trial %d: word %q reused place %d", trial, word, places[k])
+				}
+				s = &seenWord{word: word, hash: h, place: places[k]}
+				byWord[string(word)] = s
+				usedPlaces[places[k]] = true
+			} else if places[k] != s.place {
+				t.Fatalf("trial %d: word %q at place %d, want %d", trial, word, places[k], s.place)
 			}
 		}
 	}
 	reps := set.appendReps(nil)
-	if len(reps) != len(byClass) {
-		t.Fatalf("trial %d: %d places, %d hashes", trial, len(reps), len(byClass))
+	if len(reps) != len(byWord)+len(unlistedByHash) {
+		t.Fatalf("trial %d: %d places, want %d listed + %d unlisted", trial, len(reps), len(byWord), len(unlistedByHash))
 	}
-	for h, s := range byClass {
-		want := len(s.words) > 1 || len(s.first) > maxWordBytes
+	for _, s := range byWord {
 		rep := reps[s.place]
-		if rep.unlisted != want {
-			t.Fatalf("trial %d hash %d: unlisted %v, want %v; words %q", trial, h, rep.unlisted, want, keysOf(s.words))
+		if rep.unlisted {
+			t.Fatalf("trial %d: word %q unexpectedly unlisted", trial, s.word)
 		}
-		if !want {
-			if got := w.ix.words[rep.at : rep.at+uint32(rep.n)]; !bytes.Equal(got, s.first) {
-				t.Fatalf("trial %d: word %q kept as %q", trial, s.first, got)
-			}
-			var head [8]byte
-			copy(head[:], s.first)
-			if rep.head != binary.LittleEndian.Uint64(head[:]) {
-				t.Fatalf("trial %d: head of %q is %x", trial, s.first, rep.head)
-			}
+		if set.keys[s.place] != s.hash {
+			t.Fatalf("trial %d: word %q key hash %d, want %d", trial, s.word, set.keys[s.place], s.hash)
+		}
+		if got := w.ix.words[rep.at : rep.at+uint32(rep.n)]; !bytes.Equal(got, s.word) {
+			t.Fatalf("trial %d: word %q kept as %q", trial, s.word, got)
+		}
+		var head [8]byte
+		copy(head[:], s.word)
+		if rep.head != binary.LittleEndian.Uint64(head[:]) {
+			t.Fatalf("trial %d: head of %q is %x", trial, s.word, rep.head)
 		}
 	}
-}
-
-func keysOf(m map[string]bool) []string {
-	var out []string
-	for k := range m {
-		out = append(out, k)
+	for h, place := range unlistedByHash {
+		rep := reps[place]
+		if !rep.unlisted {
+			t.Fatalf("trial %d: over-length hash %d at place %d is listed", trial, h, place)
+		}
+		if set.keys[place] != h {
+			t.Fatalf("trial %d: over-length place %d key hash %d, want %d", trial, place, set.keys[place], h)
+		}
 	}
-	slices.Sort(out)
-
-	return out
 }

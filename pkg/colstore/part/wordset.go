@@ -3,24 +3,29 @@ package part
 import (
 	"bytes"
 	"encoding/binary"
+	"hash/maphash"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore/tokenfilter"
 )
 
-// wordSet holds the distinct tokens of a column that the writer collects,
-// as tokenfilter.Set does, with the word of each beside its hash: the
-// folded bytes of its first token, the first eight in its slot and all of
-// them in the writer's words. A token is told from another of its hash in
-// the slot that the lookup reads anyway.
+// wordSet holds the distinct words of a column that the writer collects,
+// indexed primarily by token hash in slots. When two distinct words share a
+// token hash, the first stays in slots and every other word is kept apart in
+// extra (keyed by a process-seeded hash of its folded bytes) with its own
+// place, so each word keeps its own postings and row count.
 type wordSet struct {
 	slots            []wordSlot
+	extra            []wordSlot
+	extraCount       int
+	extraSeed        maphash.Seed
 	keys             []uint64
 	overflow         UnlistedSummary
 	hasOverflow      bool
+	unbounded        bool
 	overflowPrefixes []uint64
 }
 
-// wordSlot is one token of a wordSet: a hash of 0 marks an empty slot, so
+// wordSlot is one word of a wordSet: a hash of 0 marks an empty slot, so
 // that a hash of 0 shares its place with 1, as in tokenfilter.Set.
 type wordSlot struct {
 	hash, head uint64
@@ -35,24 +40,31 @@ type wordSlot struct {
 func (s *wordSet) reset() {
 	s.overflow = UnlistedSummary{}
 	s.hasOverflow = false
+	s.unbounded = false
 	s.overflowPrefixes = s.overflowPrefixes[:0]
 	if len(s.keys) == 0 {
 		return
 	}
 	clear(s.slots)
+	if s.extraCount > 0 {
+		clear(s.extra)
+		s.extraCount = 0
+	}
 	s.keys = s.keys[:0]
 }
 
-// grow doubles the slots, or makes the first ones.
+// grow doubles the primary slots, or makes the first ones.
+//
+//go:noinline
 func (s *wordSet) grow() {
 	old := s.slots
 	s.slots = make([]wordSlot, max(2*len(old), 256))
-	mask := uint64(len(s.slots) - 1)
+	mask := uint(len(s.slots) - 1)
 	for _, sl := range old {
 		if sl.hash == 0 {
 			continue
 		}
-		i := sl.hash & mask
+		i := uint(sl.hash) & mask
 		for s.slots[i].hash != 0 {
 			i = (i + 1) & mask
 		}
@@ -60,112 +72,320 @@ func (s *wordSet) grow() {
 	}
 }
 
+// growExtra doubles the collision-overflow table, or creates it on the first
+// hash collision with a fresh per-table seed to prevent hash flooding.
+//
+//go:noinline
+func (s *wordSet) growExtra() {
+	old := s.extra
+	if len(old) == 0 {
+		s.extraSeed = maphash.MakeSeed()
+	}
+	s.extra = make([]wordSlot, max(2*len(old), 16))
+	mask := uint(len(s.extra) - 1)
+	for _, sl := range old {
+		if sl.hash == 0 {
+			continue
+		}
+		i := uint(sl.hash) & mask
+		for s.extra[i].hash != 0 {
+			i = (i + 1) & mask
+		}
+		s.extra[i] = sl
+	}
+}
+
+//go:noinline
+func growUint32(dst []uint32, need int) []uint32 {
+	next := make([]uint32, len(dst), max(2*cap(dst), need))
+	copy(next, dst)
+
+	return next
+}
+
 // addWords takes the tokens of text, whose hashes are hashes and whose starts and
-// ends are spans, appends the place of each among the keys to dst, and marks
-// a place unlisted when a token of it folds to other bytes than its word.
+// ends are spans, appends the place of each distinct folded word to dst, and
+// separates any words that share a token hash into their own places.
 func (w *Writer) addWords(s *wordSet, hashes []uint64, spans []uint32, text []byte, dst []uint32) []uint32 {
 	// The hasher bounds a token for each hash; should the two ever differ,
 	// none of these words gets a list.
-	bounded := len(spans) == 2*len(hashes)
-	if !bounded {
-		s.overflow.AddAll()
-		s.hasOverflow = true
-		if !w.opts.NoNgramFilter {
-			w.colNgrams.AddText(text)
-		}
+	if len(spans) != 2*len(hashes) {
+		return w.addWordsUnbounded(s, hashes, text, dst)
 	}
+	if len(hashes) == 0 {
+		return dst
+	}
+	if len(s.slots) == 0 {
+		s.grow()
+	}
+	slots := s.slots
+	need := len(dst) + len(hashes)
+	if cap(dst) < need {
+		dst = growUint32(dst, need)
+	}
+	base := len(dst)
+	dst = dst[:need]
+	out := dst[base:need]
+	_ = out[len(hashes)-1]
+	spans = spans[:2*len(hashes)]
+	mask := uint(len(slots) - 1)
 	for k, h := range hashes {
 		if h == 0 {
 			h = 1
 		}
-		if 2*(len(s.keys)+1) > len(s.slots) {
-			s.grow()
-		}
-		mask := uint64(len(s.slots) - 1)
-		i := h & mask
-		for s.slots[i].hash != 0 && s.slots[i].hash != h {
+		i := uint(h) & mask
+		for slots[i].hash != 0 && slots[i].hash != h {
 			i = (i + 1) & mask
 		}
-		sl := &s.slots[i]
+		sl := &slots[i]
 		if sl.hash == 0 {
+			if 2*(len(s.keys)-s.extraCount+1) > len(slots) {
+				s.grow()
+				slots = s.slots
+				mask = uint(len(slots) - 1)
+				i = uint(h) & mask
+				for slots[i].hash != 0 {
+					i = (i + 1) & mask
+				}
+				sl = &slots[i]
+			}
 			*sl = wordSlot{hash: h, place: uint32(len(s.keys)), unlisted: true}
 			s.keys = append(s.keys, h)
-			if bounded {
-				w.newWord(s, sl, text[spans[2*k]:spans[2*k+1]])
-			}
-			dst = append(dst, sl.place)
-
-			continue
-		}
-		dst = append(dst, sl.place)
-		if sl.unlisted {
-			if bounded {
-				w.addOverflow(s, text[spans[2*k]:spans[2*k+1]])
-			}
-
-			continue
-		}
-		if !bounded {
-			sl.unlisted = true
+			w.newWord(s, sl, text[spans[2*k]:spans[2*k+1]])
+			out[k] = sl.place
 
 			continue
 		}
 		from, to := spans[2*k], spans[2*k+1]
-		// A token of eight ASCII bytes or fewer, as most are, is its word
-		// when it folds to the word's first eight bytes and is as long.
-		if n := to - from; n <= 8 && int(from)+8 <= len(text) {
-			if v := binary.LittleEndian.Uint64(text[from:]) & (^uint64(0) >> (64 - 8*n)); v&asciiHigh == 0 {
-				if uint32(sl.n) != n || tokenfilter.FoldASCII(v) != sl.head {
-					w.markUnlisted(s, sl, text[from:to])
+		if !sl.unlisted {
+			// A token of eight ASCII bytes or fewer, as most are, is its word
+			// when it folds to the word's first eight bytes and is as long.
+			n := to - from
+			if n <= 8 && int(from)+8 <= len(text) {
+				if v := binary.LittleEndian.Uint64(text[from:]) & (^uint64(0) >> (64 - 8*n)); v&asciiHigh == 0 {
+					if uint32(sl.n) == n && tokenfilter.FoldASCII(v) == sl.head {
+						out[k] = sl.place
+
+						continue
+					}
+					out[k] = w.addColliding(s, sl, h, text[from:to])
+
+					continue
 				}
+			}
+			token := text[from:to]
+			if n <= 8 {
+				if f, ok := tokenfilter.FoldedWord(token); ok {
+					if uint32(sl.n) == n && f == sl.head {
+						out[k] = sl.place
+
+						continue
+					}
+					out[k] = w.addColliding(s, sl, h, token)
+
+					continue
+				}
+			}
+			word := w.ix.words[sl.at : sl.at+uint32(sl.n)]
+			if bytes.Equal(token, word) || tokenfilter.FoldsTo(token, word) {
+				out[k] = sl.place
 
 				continue
 			}
+			out[k] = w.addColliding(s, sl, h, token)
+
+			continue
 		}
-		token := text[from:to]
-		word := w.ix.words[sl.at : sl.at+uint32(sl.n)]
-		switch f, ok := tokenfilter.FoldedWord(token); {
-		case ok:
-			if int(sl.n) != len(token) || f != sl.head {
-				w.markUnlisted(s, sl, token)
-			}
-		case bytes.Equal(token, word):
-			// A token that is its word's bytes, as one without case is,
-			// folds to them: folding a folded word gives it again.
-		case !tokenfilter.FoldsTo(token, word):
-			w.markUnlisted(s, sl, token)
-		}
+		out[k] = w.addColliding(s, sl, h, text[from:to])
 	}
 
 	return dst
 }
 
-// markUnlisted marks a colliding slot unlisted and records both its existing
-// word and the colliding token in the column's overflow summary.
-func (w *Writer) markUnlisted(s *wordSet, sl *wordSlot, token []byte) {
-	sl.unlisted = true
-	existing := w.ix.words[sl.at : sl.at+uint32(sl.n)]
-	s.overflow.Add(existing)
-	if sl.n >= tokenfilter.MinPrefixLen {
-		s.overflowPrefixes = append(s.overflowPrefixes, tokenfilter.PrefixHashWord(sl.head))
+// addWordsUnbounded handles the defensive fallback when spans do not bound
+// hashes, marking every encountered hash unlisted so no incomplete list is
+// ever emitted.
+//
+//go:noinline
+func (w *Writer) addWordsUnbounded(s *wordSet, hashes []uint64, text []byte, dst []uint32) []uint32 {
+	s.unbounded = true
+	s.overflow.AddAll()
+	s.hasOverflow = true
+	if !w.opts.NoNgramFilter {
+		w.colNgrams.AddText(text)
+	}
+	if len(hashes) == 0 {
+		return dst
+	}
+	if len(s.slots) == 0 {
+		s.grow()
+	}
+	slots := s.slots
+	mask := uint(len(slots) - 1)
+	for _, h := range hashes {
+		if h == 0 {
+			h = 1
+		}
+		i := uint(h) & mask
+		for slots[i].hash != 0 && slots[i].hash != h {
+			i = (i + 1) & mask
+		}
+		sl := &slots[i]
+		if sl.hash == 0 {
+			if 2*(len(s.keys)-s.extraCount+1) > len(slots) {
+				s.grow()
+				slots = s.slots
+				mask = uint(len(slots) - 1)
+				i = uint(h) & mask
+				for slots[i].hash != 0 {
+					i = (i + 1) & mask
+				}
+				sl = &slots[i]
+			}
+			*sl = wordSlot{hash: h, place: uint32(len(s.keys)), unlisted: true}
+			s.keys = append(s.keys, h)
+			dst = append(dst, sl.place)
+
+			continue
+		}
+		w.markSlotUnbounded(s, sl, h)
+		dst = append(dst, sl.place)
+	}
+
+	return dst
+}
+
+// addColliding resolves a token whose token hash h matched primary in s.slots
+// without matching primary's folded word (either because two distinct words
+// share h, or because primary holds an over-length unlisted sentinel for h).
+func (w *Writer) addColliding(s *wordSet, primary *wordSlot, h uint64, token []byte) uint32 {
+	if s.unbounded && primary.unlisted {
+		w.addOverflow(s, token)
+
+		return primary.place
+	}
+	ix := &w.ix
+	folded := tokenfilter.AppendFolded(ix.foldBuf[:0], token)
+	ix.foldBuf = folded
+	if len(folded) > maxWordBytes {
+		w.recordOverflowFolded(s, folded)
+		if primary.unlisted {
+			return primary.place
+		}
+
+		return s.unlistedExtraPlace(h)
+	}
+	if 2*(s.extraCount+1) > len(s.extra) {
+		s.growExtra()
+	}
+	extra := s.extra
+	eh := maphash.Bytes(s.extraSeed, folded)
+	if eh == 0 {
+		eh = 1
+	}
+	mask := uint(len(extra) - 1)
+	i := uint(eh) & mask
+	for {
+		sl := &extra[i]
+		if sl.hash == 0 {
+			at := len(ix.words)
+			ix.words = append(ix.words, folded...)
+			place := uint32(len(s.keys))
+			s.keys = append(s.keys, h)
+			*sl = wordSlot{
+				hash:  eh,
+				head:  headOf(folded),
+				place: place,
+				at:    uint32(at),
+				n:     uint8(len(folded)),
+			}
+			s.extraCount++
+
+			return place
+		}
+		if sl.hash == eh && !sl.unlisted && int(sl.n) == len(folded) && bytes.Equal(ix.words[sl.at:sl.at+uint32(sl.n)], folded) {
+			return sl.place
+		}
+		i = (i + 1) & mask
+	}
+}
+
+// unlistedExtraPlace returns the shared unlisted place in s.extra for
+// over-length tokens whose token hash h is occupied by a short word in s.slots.
+func (s *wordSet) unlistedExtraPlace(h uint64) uint32 {
+	if 2*(s.extraCount+1) > len(s.extra) {
+		s.growExtra()
+	}
+	extra := s.extra
+	eh := maphash.Comparable(s.extraSeed, h)
+	if eh == 0 {
+		eh = 1
+	}
+	mask := uint(len(extra) - 1)
+	i := uint(eh) & mask
+	for {
+		sl := &extra[i]
+		if sl.hash == 0 {
+			place := uint32(len(s.keys))
+			s.keys = append(s.keys, h)
+			*sl = wordSlot{
+				hash:     eh,
+				head:     h,
+				place:    place,
+				unlisted: true,
+			}
+			s.extraCount++
+
+			return place
+		}
+		if sl.hash == eh && sl.unlisted && sl.head == h {
+			return sl.place
+		}
+		i = (i + 1) & mask
+	}
+}
+
+// markSlotUnbounded marks primary and any colliding extra entries of token hash
+// h unlisted when spans did not bound hashes.
+func (w *Writer) markSlotUnbounded(s *wordSet, primary *wordSlot, h uint64) {
+	if !primary.unlisted {
+		if primary.n >= tokenfilter.MinPrefixLen {
+			s.overflowPrefixes = append(s.overflowPrefixes, tokenfilter.PrefixHashWord(primary.head))
+		}
+		primary.unlisted = true
+	}
+	if s.extraCount == 0 {
+		return
+	}
+	for i := range s.extra {
+		sl := &s.extra[i]
+		if sl.hash == 0 || sl.unlisted || s.keys[sl.place] != h {
+			continue
+		}
+		if sl.n >= tokenfilter.MinPrefixLen {
+			s.overflowPrefixes = append(s.overflowPrefixes, tokenfilter.PrefixHashWord(sl.head))
+		}
+		sl.unlisted = true
+	}
+}
+
+// recordOverflowFolded records an already-folded overflow word in s.overflow,
+// s.overflowPrefixes, and w.colNgrams.
+func (w *Writer) recordOverflowFolded(s *wordSet, folded []byte) {
+	s.overflow.Add(folded)
+	if len(folded) >= tokenfilter.MinPrefixLen {
+		s.overflowPrefixes = append(s.overflowPrefixes, tokenfilter.PrefixHash(folded))
 	}
 	if !w.opts.NoNgramFilter {
-		w.colNgrams.AddFoldedToken(existing)
+		w.colNgrams.AddFoldedToken(folded)
 	}
-	w.addOverflow(s, token)
+	s.hasOverflow = true
 }
 
 // addOverflow folds token and records it in s.overflow.
 func (w *Writer) addOverflow(s *wordSet, token []byte) {
 	w.ix.foldBuf = tokenfilter.AppendFolded(w.ix.foldBuf[:0], token)
-	s.overflow.Add(w.ix.foldBuf)
-	if len(w.ix.foldBuf) >= tokenfilter.MinPrefixLen {
-		s.overflowPrefixes = append(s.overflowPrefixes, tokenfilter.PrefixHash(w.ix.foldBuf))
-	}
-	if !w.opts.NoNgramFilter {
-		w.colNgrams.AddFoldedToken(w.ix.foldBuf)
-	}
-	s.hasOverflow = true
+	w.recordOverflowFolded(s, w.ix.foldBuf)
 }
 
 // newWord keeps the folded bytes of token as the word of the slot.
@@ -175,12 +395,7 @@ func (w *Writer) newWord(s *wordSet, sl *wordSlot, token []byte) {
 	ix.words = tokenfilter.AppendFolded(ix.words, token)
 	n := len(ix.words) - at
 	if n > maxWordBytes {
-		s.overflow.Add(ix.words[at:])
-		s.overflowPrefixes = append(s.overflowPrefixes, tokenfilter.PrefixHash(ix.words[at:]))
-		if !w.opts.NoNgramFilter {
-			w.colNgrams.AddFoldedToken(ix.words[at:])
-		}
-		s.hasOverflow = true
+		w.recordOverflowFolded(s, ix.words[at:])
 		ix.words = ix.words[:at]
 
 		return
@@ -200,6 +415,14 @@ func (s *wordSet) appendReps(dst []wordRep) []wordRep {
 			continue
 		}
 		reps[sl.place] = wordRep{head: sl.head, at: sl.at, n: sl.n, unlisted: sl.unlisted}
+	}
+	if s.extraCount > 0 {
+		for _, sl := range s.extra {
+			if sl.hash == 0 {
+				continue
+			}
+			reps[sl.place] = wordRep{head: sl.head, at: sl.at, n: sl.n, unlisted: sl.unlisted}
+		}
 	}
 
 	return dst
