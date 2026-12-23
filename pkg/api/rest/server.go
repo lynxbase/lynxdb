@@ -136,6 +136,9 @@ func PrepareServer(cfg Config) (*Server, error) {
 			if cfg.Query.MaxConcurrent > 0 {
 				runtimeCfg.Query.MaxConcurrent = cfg.Query.MaxConcurrent
 			}
+			if cfg.Query.MaxConcurrentPerKey > 0 {
+				runtimeCfg.Query.MaxConcurrentPerKey = cfg.Query.MaxConcurrentPerKey
+			}
 			if cfg.Query.MaxQueued > 0 {
 				runtimeCfg.Query.MaxQueued = cfg.Query.MaxQueued
 			}
@@ -161,27 +164,38 @@ func PrepareServer(cfg Config) (*Server, error) {
 		rootPool = mem.NewRootPool(mem.EffectiveMemoryLimit())
 	}
 
+	maxPerKey := cfg.Query.MaxConcurrentPerKey
+	if maxPerKey == 0 && cfg.KeyStore != nil && cfg.Query.MaxConcurrent > 0 {
+		maxPerKey = max(4, cfg.Query.MaxConcurrent/2)
+	}
+	var keyQuota database.KeyQuotaProvider
+	if cfg.KeyStore != nil {
+		keyQuota = cfg.KeyStore
+	}
+
 	s := &Server{
 		dbCfg: database.Config{
-			Dir:            indexDir(cfg.DataDir),
-			DataDir:        cfg.DataDir,
-			Retention:      cfg.Retention,
-			MaxBytes:       cfg.Storage.MaxBytes.Int64(),
-			MinFreeSpace:   cfg.Storage.MinFreeSpace.Int64(),
-			MergeMemory:    cfg.Storage.MergeMemory.Int64(),
-			Partition:      cfg.Storage.Partition.Duration(),
-			FlushInterval:  cfg.Storage.FlushInterval.Duration(),
-			TimeFields:     cfg.Storage.TimeFields,
-			SortKey:        cfg.Storage.SortKey,
-			PartDictionary: cfg.Storage.PartDictionary,
-			NoWordIndex:    !cfg.Storage.WordIndexOn(),
-			NoNgramFilter:  !cfg.Storage.NgramFilterOn(),
-			MaxConcurrent:  cfg.Query.MaxConcurrent,
-			MaxQueued:      cfg.Query.MaxQueued,
-			QueueTimeout:   cfg.Query.QueueTimeout.Duration(),
-			JobTTL:         cfg.Query.JobTTL,
-			RootPool:       rootPool,
-			Logger:         cfg.Logger,
+			Dir:                 indexDir(cfg.DataDir),
+			DataDir:             cfg.DataDir,
+			Retention:           cfg.Retention,
+			MaxBytes:            cfg.Storage.MaxBytes.Int64(),
+			MinFreeSpace:        cfg.Storage.MinFreeSpace.Int64(),
+			MergeMemory:         cfg.Storage.MergeMemory.Int64(),
+			Partition:           cfg.Storage.Partition.Duration(),
+			FlushInterval:       cfg.Storage.FlushInterval.Duration(),
+			TimeFields:          cfg.Storage.TimeFields,
+			SortKey:             cfg.Storage.SortKey,
+			PartDictionary:      cfg.Storage.PartDictionary,
+			NoWordIndex:         !cfg.Storage.WordIndexOn(),
+			NoNgramFilter:       !cfg.Storage.NgramFilterOn(),
+			MaxConcurrent:       cfg.Query.MaxConcurrent,
+			MaxConcurrentPerKey: maxPerKey,
+			MaxQueued:           cfg.Query.MaxQueued,
+			QueueTimeout:        cfg.Query.QueueTimeout.Duration(),
+			KeyQuota:            keyQuota,
+			JobTTL:              cfg.Query.JobTTL,
+			RootPool:            rootPool,
+			Logger:              cfg.Logger,
 		},
 		rootPool:        rootPool,
 		started:         time.Now(),
@@ -410,12 +424,14 @@ func PrepareServer(cfg Config) (*Server, error) {
 	if cfg.KeyStore != nil {
 		mux.HandleFunc("POST /api/v1/auth/keys", s.handleCreateKey)
 		mux.HandleFunc("GET /api/v1/auth/keys", s.handleListKeys)
+		mux.HandleFunc("PATCH /api/v1/auth/keys/{id}", s.handleUpdateKey)
 		mux.HandleFunc("DELETE /api/v1/auth/keys/{id}", s.handleRevokeKey)
 		mux.HandleFunc("POST /api/v1/auth/rotate-root", s.handleRotateRoot)
 	} else {
 		disabled := authDisabledHandler()
 		mux.HandleFunc("POST /api/v1/auth/keys", disabled)
 		mux.HandleFunc("GET /api/v1/auth/keys", disabled)
+		mux.HandleFunc("PATCH /api/v1/auth/keys/{id}", disabled)
 		mux.HandleFunc("DELETE /api/v1/auth/keys/{id}", disabled)
 		mux.HandleFunc("POST /api/v1/auth/rotate-root", disabled)
 	}
@@ -505,6 +521,7 @@ func (s *Server) openDatabase() error {
 	s.promMetrics.CountRemovedBySize(db.RemovedBySize)
 	s.promMetrics.registerStorage(db)
 	s.indexRegistry.MustRegister(indexCollector{db: db})
+	s.indexRegistry.MustRegister(activeByKeyCollector{db: db})
 	s.promMetrics.registry.MustRegister(healthCollector{db: db, desc: prometheus.NewDesc(
 		"lynxdb_health_reason", "Whether a server health problem is active.", []string{"reason"}, nil,
 	)})

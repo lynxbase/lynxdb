@@ -19,10 +19,11 @@ func (s *Server) handleCreateKey(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var input struct {
-		Name        string `json:"name"`
-		Scope       string `json:"scope"`
-		Description string `json:"description"`
-		ExpiresIn   string `json:"expires_in"`
+		Name          string `json:"name"`
+		Scope         string `json:"scope"`
+		Description   string `json:"description"`
+		ExpiresIn     string `json:"expires_in"`
+		MaxConcurrent int    `json:"max_concurrent"`
 	}
 
 	if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
@@ -33,6 +34,11 @@ func (s *Server) handleCreateKey(w http.ResponseWriter, r *http.Request) {
 
 	if input.Name == "" {
 		respondError(w, ErrCodeValidationError, http.StatusBadRequest, "name is required")
+
+		return
+	}
+	if input.MaxConcurrent < 0 {
+		respondError(w, ErrCodeValidationError, http.StatusBadRequest, "max_concurrent must not be negative")
 
 		return
 	}
@@ -60,11 +66,12 @@ func (s *Server) handleCreateKey(w http.ResponseWriter, r *http.Request) {
 	}
 
 	created, err := s.keyStore.CreateKeyWithOpts(auth.CreateKeyOpts{
-		Name:        input.Name,
-		IsRoot:      false,
-		Scope:       scope,
-		Description: input.Description,
-		ExpiresAt:   expiresAt,
+		Name:          input.Name,
+		IsRoot:        false,
+		Scope:         scope,
+		Description:   input.Description,
+		ExpiresAt:     expiresAt,
+		MaxConcurrent: input.MaxConcurrent,
 	})
 	if err != nil {
 		respondInternalError(w, "Failed to create API key")
@@ -124,6 +131,56 @@ func (s *Server) handleListKeys(w http.ResponseWriter, r *http.Request) {
 	respondData(w, http.StatusOK, map[string]interface{}{
 		"keys": keys,
 	})
+}
+
+// handleUpdateKey updates mutable fields on an existing API key. Requires root.
+// PATCH /api/v1/auth/keys/{id}.
+func (s *Server) handleUpdateKey(w http.ResponseWriter, r *http.Request) {
+	if !s.requireRoot(w, r) {
+		return
+	}
+
+	id := r.PathValue("id")
+	if id == "" {
+		respondError(w, ErrCodeValidationError, http.StatusBadRequest, "key ID is required")
+		return
+	}
+
+	var input struct {
+		MaxConcurrent *int `json:"max_concurrent"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
+		respondError(w, ErrCodeInvalidJSON, http.StatusBadRequest, "Invalid JSON body")
+		return
+	}
+	if input.MaxConcurrent == nil {
+		respondError(w, ErrCodeValidationError, http.StatusBadRequest, "max_concurrent is required")
+		return
+	}
+	if *input.MaxConcurrent < 0 {
+		respondError(w, ErrCodeValidationError, http.StatusBadRequest, "max_concurrent must not be negative")
+		return
+	}
+
+	updated, err := s.keyStore.UpdateKey(id, auth.UpdateKeyOpts{
+		MaxConcurrent: input.MaxConcurrent,
+	})
+	if err != nil {
+		switch {
+		case errors.Is(err, auth.ErrKeyNotFound):
+			respondError(w, ErrCodeNotFound, http.StatusNotFound, "Key not found")
+		case errors.Is(err, auth.ErrInvalidMaxConcurrent):
+			respondError(w, ErrCodeValidationError, http.StatusBadRequest, err.Error())
+		default:
+			respondInternalError(w, "Failed to update API key")
+		}
+		return
+	}
+	if s.db != nil {
+		s.db.NotifyKeyQuotaChanged()
+	}
+
+	respondData(w, http.StatusOK, updated)
 }
 
 // handleRevokeKey revokes an API key by ID. Requires root.
