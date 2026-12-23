@@ -155,6 +155,9 @@ const (
 	// flagNoNaN marks a float column whose stored values contain no NaN, so
 	// [MinFloat, MaxFloat] bounds every value in the column.
 	flagNoNaN = 64
+	// flagStringBounds marks a non-constant string column whose directory
+	// statistics end with 17 bytes of 8-byte prefix bounds and a hasNumeric bit.
+	flagStringBounds = 128
 )
 
 // Filter entry flags stored in byte 6 of each filterEntry.

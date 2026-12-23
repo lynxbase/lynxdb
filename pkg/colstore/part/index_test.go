@@ -1825,11 +1825,16 @@ func convertToLegacyInlinePart(t *testing.T, raw []byte, keepCompatIndexDirLen b
 			patches = append(patches, idxPatch{j: j, off: origOff + shift, length: origLen + uint32(len(inlineIdx))})
 			shift += uint32(len(inlineIdx))
 
-			prefixLen := statSize(oldStats, oldOff, ref.Kind, ref.enc, ref.flags&^flagIndexed, true, true)
+			prefixLen := statSize(oldStats, oldOff, ref.Kind, ref.enc, ref.flags&^(flagIndexed|flagStringBounds), true, true)
 			newStats = append(newStats, oldStats[oldOff:int(oldOff)+prefixLen]...)
 			newStats = binary.AppendUvarint(newStats, uint64(len(inlineIdx)))
 			if keepCompatIndexDirLen {
 				newStats = binary.AppendUvarint(newStats, uint64(len(legacyDir)))
+			}
+			if ref.flags&flagStringBounds != 0 {
+				newStats = binary.LittleEndian.AppendUint64(newStats, ref.minStrPrefix)
+				newStats = binary.LittleEndian.AppendUint64(newStats, ref.maxStrPrefix)
+				newStats = append(newStats, ref.strMeta)
 			}
 		}
 		for _, pt := range patches {

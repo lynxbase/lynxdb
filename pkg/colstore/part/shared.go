@@ -1167,11 +1167,14 @@ func (w *Writer) encodeShared(ent *dirEntry, c *shred.Column, sp *sharedPlan) bo
 		codes = w.codes32[:0]
 		w.resIdx = w.resIdx[:0]
 		heavyCount := 0
+		var acc strBoundsAcc
 		for i := 0; i < n; i++ {
-			place, ok := sp.set.find(c.Bytes(i))
+			val := c.Bytes(i)
+			place, ok := sp.set.find(val)
 			if ok {
 				codes = append(codes, place)
 				heavyCount++
+				acc.add(val)
 
 				continue
 			}
@@ -1181,6 +1184,7 @@ func (w *Writer) encodeShared(ent *dirEntry, c *shred.Column, sp *sharedPlan) bo
 			}
 			codes = append(codes, sentinel)
 			w.resIdx = append(w.resIdx, uint32(i))
+			acc.add(val)
 		}
 		w.codes32 = codes
 		if sp.residual && heavyCount == 0 {
@@ -1193,6 +1197,7 @@ func (w *Writer) encodeShared(ent *dirEntry, c *shred.Column, sp *sharedPlan) bo
 			}
 			sp.values += uint64(n)
 			ent.enc = encShared
+			acc.apply(ent)
 			w.noSum(ent.pathID)
 			if !w.opts.NoTokenFilter {
 				w.tokenizeShared(c, sp, codes)
@@ -1218,6 +1223,7 @@ func (w *Writer) encodeShared(ent *dirEntry, c *shred.Column, sp *sharedPlan) bo
 		}
 		sp.values += uint64(n)
 		ent.enc = encSharedResidual
+		acc.apply(ent)
 		w.hasSharedResidual = true
 		w.noSum(ent.pathID)
 		if !w.opts.NoTokenFilter {
@@ -1244,9 +1250,7 @@ func (w *Writer) encodeShared(ent *dirEntry, c *shred.Column, sp *sharedPlan) bo
 		sp.values += uint64(n)
 		ent.enc = encShared
 		w.noSum(ent.pathID)
-		if !w.opts.NoTokenFilter {
-			w.tokenizeShared(c, sp, codes)
-		}
+		w.mergedSharedBounds(ent, sp, codes, !w.opts.NoTokenFilter)
 		sp.block, sp.local, sp.from = sp.block[:0], sp.local[:0], sp.from[:0]
 		sp.resData, sp.resOffs = sp.resData[:0], sp.resOffs[:0]
 
@@ -1264,11 +1268,15 @@ func (w *Writer) encodeShared(ent *dirEntry, c *shred.Column, sp *sharedPlan) bo
 		w.block = w.values.appendBlob(w.block, sp.resData, &w.e.zbuf)
 		ent.enc = encFlat
 		w.noSum(ent.pathID)
-		if !w.opts.NoTokenFilter {
-			for r := 0; r < resCount; r++ {
-				w.tokenize(vec.KindString, sp.resData[sp.resOffs[r]:sp.resOffs[r+1]])
+		var acc strBoundsAcc
+		for r := 0; r < resCount; r++ {
+			val := sp.resData[sp.resOffs[r]:sp.resOffs[r+1]]
+			acc.add(val)
+			if !w.opts.NoTokenFilter {
+				w.tokenize(vec.KindString, val)
 			}
 		}
+		acc.apply(ent)
 		sp.block, sp.local, sp.from = sp.block[:0], sp.local[:0], sp.from[:0]
 		sp.resData, sp.resOffs = sp.resData[:0], sp.resOffs[:0]
 
@@ -1291,30 +1299,20 @@ func (w *Writer) encodeShared(ent *dirEntry, c *shred.Column, sp *sharedPlan) bo
 	ent.enc = encSharedResidual
 	w.hasSharedResidual = true
 	w.noSum(ent.pathID)
-	if !w.opts.NoTokenFilter {
-		w.tokenizeShared(c, sp, codes)
-	}
+	w.mergedSharedBounds(ent, sp, codes, !w.opts.NoTokenFilter)
 	sp.block, sp.local, sp.from = sp.block[:0], sp.local[:0], sp.from[:0]
 	sp.resData, sp.resOffs = sp.resData[:0], sp.resOffs[:0]
 
 	return true
 }
 
-// tokenizeShared adds the tokens of the strings of a block of a shared
-// column, each heavy-hitter string once for the most part, plus every residual
-// string when encSharedResidual is used.
-func (w *Writer) tokenizeShared(c *shred.Column, sp *sharedPlan, codes []uint32) {
+// mergedSharedBounds computes per-block string prefix bounds and numeric
+// presence over a merged shared column's heavy-hitter runs and residuals,
+// tokenizing each distinct string in the same pass when tokenize is true.
+func (w *Writer) mergedSharedBounds(ent *dirEntry, sp *sharedPlan, codes []uint32, tokenize bool) {
 	sp.seen = [sharedSeen]uint32{}
 	sentinel := uint32(sp.codes)
-	if !sp.merged {
-		for i, code := range codes {
-			if code == sentinel || sp.fresh(code) {
-				w.tokenize(vec.KindString, c.Bytes(i))
-			}
-		}
-
-		return
-	}
+	var acc strBoundsAcc
 	i := 0
 	for _, run := range sp.from {
 		if run.src < 0 {
@@ -1326,26 +1324,48 @@ func (w *Writer) tokenizeShared(c *shred.Column, sp *sharedPlan, codes []uint32)
 			if codes[i] == sentinel || !sp.fresh(codes[i]) {
 				continue
 			}
+			var val []byte
 			if int(run.src) == len(sp.srcs) {
-				w.tokenize(vec.KindString, sp.set.numbered(sp.local[i]))
+				val = sp.set.numbered(sp.local[i])
+			} else {
+				var cur *excPageCursor
+				if int(run.src) < len(sp.walk) {
+					cur = &sp.walk[run.src].excCur
+				}
+				var err error
+				if w.e.tmp, err = sp.srcs[run.src].dict.entryCached(w.e.tmp[:0], int(sp.local[i]), cur); err != nil {
+					w.err = err
 
-				continue
+					return
+				}
+				val = w.e.tmp
 			}
-			var cur *excPageCursor
-			if int(run.src) < len(sp.walk) {
-				cur = &sp.walk[run.src].excCur
+			acc.add(val)
+			if tokenize {
+				w.tokenize(vec.KindString, val)
 			}
-			var err error
-			if w.e.tmp, err = sp.srcs[run.src].dict.entryCached(w.e.tmp[:0], int(sp.local[i]), cur); err != nil {
-				w.err = err
-
-				return
-			}
-			w.tokenize(vec.KindString, w.e.tmp)
 		}
 	}
 	for r := 0; r+1 < len(sp.resOffs); r++ {
-		w.tokenize(vec.KindString, sp.resData[sp.resOffs[r]:sp.resOffs[r+1]])
+		val := sp.resData[sp.resOffs[r]:sp.resOffs[r+1]]
+		acc.add(val)
+		if tokenize {
+			w.tokenize(vec.KindString, val)
+		}
+	}
+	acc.apply(ent)
+}
+
+// tokenizeShared adds the tokens of the strings of a non-merged block of a
+// shared column, each heavy-hitter string once for the most part, plus every
+// residual string when encSharedResidual is used.
+func (w *Writer) tokenizeShared(c *shred.Column, sp *sharedPlan, codes []uint32) {
+	sp.seen = [sharedSeen]uint32{}
+	sentinel := uint32(sp.codes)
+	for i, code := range codes {
+		if code == sentinel || sp.fresh(code) {
+			w.tokenize(vec.KindString, c.Bytes(i))
+		}
 	}
 }
 
@@ -2004,7 +2024,26 @@ func (w *Writer) patchCopied(src *Part, ents, stats []byte, dirEntriesEnd int) (
 				if rcIdx >= 0 && w.recoded[rcIdx].enc != 0 {
 					outEnc = w.recoded[rcIdx].enc
 				}
-				e[5], e[6], e[7] = outEnc, e[6]&(flagSparse|flagSharedPresence), 0
+				outFlags := e[6] & (flagSparse | flagSharedPresence)
+				var hasStrBounds bool
+				var minPfx, maxPfx uint64
+				var strMeta uint8
+				if ref.Kind == vec.KindString && !ref.bad {
+					if ref.flags&flagStringBounds != 0 {
+						hasStrBounds = true
+						minPfx, maxPfx, strMeta = ref.minStrPrefix, ref.maxStrPrefix, ref.strMeta
+					} else if ref.enc == encConst {
+						p := MakeStrPrefix(ref.constVal)
+						hasStrBounds = true
+						minPfx, maxPfx = p.Prefix, p.Prefix
+						strMeta = packStrMeta(p.Tag, p.Tag, IsNumericText(ref.constVal))
+					}
+				}
+				if hasStrBounds {
+					outFlags |= flagStringBounds
+					w.hasStringBounds = true
+				}
+				e[5], e[6], e[7] = outEnc, outFlags, 0
 				if e[6]&flagSparse != 0 {
 					if e[6]&flagSharedPresence != 0 {
 						w.stats = binary.AppendUvarint(w.stats, uint64(ref.presenceOff))
@@ -2012,32 +2051,58 @@ func (w *Writer) patchCopied(src *Part, ents, stats []byte, dirEntriesEnd int) (
 					w.stats = binary.AppendUvarint(w.stats, uint64(ref.presence))
 					w.stats = binary.LittleEndian.AppendUint32(w.stats, ref.presenceCRC)
 				}
+				if hasStrBounds {
+					w.stats = binary.LittleEndian.AppendUint64(w.stats, minPfx)
+					w.stats = binary.LittleEndian.AppendUint64(w.stats, maxPfx)
+					w.stats = append(w.stats, strMeta)
+				}
 
 				continue
 			}
 			if e[6]&flagIndexed != 0 {
-				prefixLen := statSize(stats, old, vec.Kind(e[4]), e[5], e[6]&^flagIndexed, srcHasDirLen, srcGroupWordIndex)
+				hasStrBounds := e[6]&flagStringBounds != 0
+				var strRef ColumnRef
+				if hasStrBounds {
+					strRef = ColumnRef{
+						Kind:   vec.Kind(e[4]),
+						enc:    e[5],
+						flags:  e[6],
+						off:    binary.LittleEndian.Uint32(e[12:]),
+						length: binary.LittleEndian.Uint32(e[16:]),
+						crc:    binary.LittleEndian.Uint32(e[20:]),
+					}
+					readStats(stats, old, &strRef, srcHasDirLen, srcGroupWordIndex)
+					if strRef.bad {
+						return nil, ErrCorrupt
+					}
+				}
+				prefixLen := statSize(stats, old, vec.Kind(e[4]), e[5], e[6]&^(flagIndexed|flagStringBounds), srcHasDirLen, srcGroupWordIndex)
 				if prefixLen <= 0 {
 					return nil, ErrCorrupt
 				}
 				w.stats = append(w.stats, stats[old:int(old)+prefixLen]...)
 				if w.opts.NoTokenFilter {
 					e[6] &^= flagIndexed
-
-					continue
+				} else {
+					rcIdx := rcOf[j]
+					if rcIdx < 0 || w.recoded[rcIdx].blockWordIdx == 0 {
+						return nil, ErrCorrupt
+					}
+					rc := &w.recoded[rcIdx]
+					se := &w.blockWordEntries[rc.blockWordIdx-1]
+					se.dirPatchOff = uint32(dirEntriesEnd + len(w.stats))
+					w.stats = binary.LittleEndian.AppendUint32(w.stats, 0)
+					w.stats = binary.AppendUvarint(w.stats, uint64(rc.indexDir))
+					se.listsOffPatch = uint32(dirEntriesEnd + len(w.stats))
+					w.stats = binary.LittleEndian.AppendUint32(w.stats, 0)
+					w.stats = binary.AppendUvarint(w.stats, uint64(rc.indexLists))
 				}
-				rcIdx := rcOf[j]
-				if rcIdx < 0 || w.recoded[rcIdx].blockWordIdx == 0 {
-					return nil, ErrCorrupt
+				if hasStrBounds {
+					w.hasStringBounds = true
+					w.stats = binary.LittleEndian.AppendUint64(w.stats, strRef.minStrPrefix)
+					w.stats = binary.LittleEndian.AppendUint64(w.stats, strRef.maxStrPrefix)
+					w.stats = append(w.stats, strRef.strMeta)
 				}
-				rc := &w.recoded[rcIdx]
-				se := &w.blockWordEntries[rc.blockWordIdx-1]
-				se.dirPatchOff = uint32(dirEntriesEnd + len(w.stats))
-				w.stats = binary.LittleEndian.AppendUint32(w.stats, 0)
-				w.stats = binary.AppendUvarint(w.stats, uint64(rc.indexDir))
-				se.listsOffPatch = uint32(dirEntriesEnd + len(w.stats))
-				w.stats = binary.LittleEndian.AppendUint32(w.stats, 0)
-				w.stats = binary.AppendUvarint(w.stats, uint64(rc.indexLists))
 
 				continue
 			}

@@ -1529,8 +1529,14 @@ type ColumnRef struct {
 	MinFloat float64
 	MaxFloat float64
 
-	enc   uint8
-	flags uint8
+	// minStrPrefix, maxStrPrefix and strMeta hold the 8-byte prefix bounds and
+	// hasNumeric bit of a non-constant string column when flagStringBounds is set.
+	minStrPrefix uint64
+	maxStrPrefix uint64
+
+	enc     uint8
+	flags   uint8
+	strMeta uint8
 	// bad marks a directory entry that does not describe a column.
 	bad    bool
 	off    uint32
@@ -1610,6 +1616,64 @@ func (c *ColumnRef) Timed() bool { return !c.bad && c.enc == encTimed }
 // [MinFloat, MaxFloat] bounds every value it stores.
 func (c *ColumnRef) NoNaN() bool {
 	return !c.bad && c.Kind == vec.KindFloat && (c.flags&flagNoNaN != 0 || (c.enc == encConst && c.MinFloat <= c.MaxFloat))
+}
+
+// HasStringBounds reports whether c is a non-constant string column carrying
+// per-block 8-byte prefix bounds and a hasNumeric bit.
+func (c *ColumnRef) HasStringBounds() bool {
+	return !c.bad && c.Kind == vec.KindString && c.flags&flagStringBounds != 0
+}
+
+// HasNumeric reports whether c may hold a string that parses as a number under
+// IsNumericText. For constant string columns it tests ConstBytes; for legacy
+// non-constant string columns without string bounds it returns true conservatively.
+func (c *ColumnRef) HasNumeric() bool {
+	if c.bad || c.Kind != vec.KindString {
+		return false
+	}
+	if c.enc == encConst {
+		return IsNumericText(c.constVal)
+	}
+	if c.flags&flagStringBounds == 0 {
+		return true
+	}
+
+	return c.strMeta&strMetaHasNumeric != 0
+}
+
+// NonNumeric reports whether c is a string column proven to hold no strings
+// that parse as a number under IsNumericText.
+func (c *ColumnRef) NonNumeric() bool {
+	if c.bad || c.Kind != vec.KindString {
+		return false
+	}
+	if c.enc == encConst {
+		return !IsNumericText(c.constVal)
+	}
+
+	return c.flags&flagStringBounds != 0 && c.strMeta&strMetaHasNumeric == 0
+}
+
+// MinStrPrefix returns the lower 8-byte prefix bound of a string column.
+// Valid when HasStringBounds or Const is true.
+func (c *ColumnRef) MinStrPrefix() StrPrefix {
+	if c.enc == encConst {
+		return MakeStrPrefix(c.constVal)
+	}
+	minTag, _, _, _ := unpackStrMeta(c.strMeta)
+
+	return StrPrefix{Prefix: c.minStrPrefix, Tag: minTag}
+}
+
+// MaxStrPrefix returns the upper 8-byte prefix bound of a string column.
+// Valid when HasStringBounds or Const is true.
+func (c *ColumnRef) MaxStrPrefix() StrPrefix {
+	if c.enc == encConst {
+		return MakeStrPrefix(c.constVal)
+	}
+	_, maxTag, _, _ := unpackStrMeta(c.strMeta)
+
+	return StrPrefix{Prefix: c.maxStrPrefix, Tag: maxTag}
 }
 
 type pinnedSpan struct {
@@ -2282,6 +2346,23 @@ func readStats(stats []byte, at uint32, c *ColumnRef, hasIndexDirLen, groupWordI
 	}
 	if c.enc == encConst && c.Kind != vec.KindInt {
 		c.constVal = r.bytes(r.uvarint())
+	}
+	if c.flags&flagStringBounds != 0 {
+		if c.Kind != vec.KindString || c.enc == encConst {
+			r.bad = true
+		} else if sb := r.bytes(strBoundsSize); sb != nil {
+			minPfx := binary.LittleEndian.Uint64(sb[0:8])
+			maxPfx := binary.LittleEndian.Uint64(sb[8:16])
+			meta := sb[16]
+			minTag, maxTag, _, ok := unpackStrMeta(meta)
+			if !ok || minPfx > maxPfx || (minPfx == maxPfx && minTag > maxTag) {
+				r.bad = true
+			} else {
+				c.minStrPrefix = minPfx
+				c.maxStrPrefix = maxPfx
+				c.strMeta = meta
+			}
+		}
 	}
 	if r.bad {
 		c.bad = true

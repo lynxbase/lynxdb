@@ -69,6 +69,9 @@ const (
 	// CompatRecentBlock marks parts whose footer includes SEC_RECENT pointing
 	// to the recent-rows block.
 	CompatRecentBlock uint64 = 1 << 4
+	// CompatStringBounds marks parts whose non-constant string column
+	// directories carry trailing 17-byte prefix bounds and hasNumeric metadata.
+	CompatStringBounds uint64 = 1 << 5
 )
 
 // Fixed 64-byte trailer field offsets (relative to trailer start = EOF - 64).
