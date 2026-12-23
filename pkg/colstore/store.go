@@ -233,6 +233,9 @@ type Store struct {
 	// blocked keeps a panic or an oversized merge from retrying in a loop.
 	// Retention or a partition replacement can remove them.
 	blocked map[int64]blockedMerge
+	// rewriteWaiter registers this store on MergeBudget when lone flushed-run
+	// rewrites wait for a concurrency slot.
+	rewriteWaiter rewriteWaiter
 }
 
 type blockedMerge struct {
@@ -301,6 +304,7 @@ func OpenStore(path string, opts StoreOptions) (*Store, error) {
 		cores: make(chan struct{}, runtime.GOMAXPROCS(0)),
 	}
 	s.mergeCtx, s.stopMerges = context.WithCancel(context.Background())
+	s.rewriteWaiter.wake = s.kick
 	s.idle = sync.NewCond(&s.mu)
 	s.busy = map[uint64]int64{}
 	s.arrived = map[int64]int64{}
@@ -1312,6 +1316,7 @@ func (s *Store) Compact() error {
 func (s *Store) mergeLoop() {
 	defer close(s.stopped)
 	defer func() {
+		s.opts.MergeBudget.cancelRewrite(&s.rewriteWaiter)
 		s.merges.Wait()
 		s.mu.Lock()
 		s.over = true
@@ -1328,13 +1333,14 @@ func (s *Store) mergeLoop() {
 			s.mu.Lock()
 			kicks, compact := s.kicks, s.compact
 			s.mu.Unlock()
-			started := s.startMerges(compact)
+			started, deferred := s.startMerges(compact)
 			s.mu.Lock()
 			// A merge that ends asks for another look, so the merger is
 			// idle only when it found nothing to start and none runs.
 			// An explicit compaction must revisit a reserved partition after
 			// the change commits or gives up. Its release kicks the merger.
-			waiting := s.compact && s.heldPartition != nil
+			// Deferred lone rewrites also wake via the shared rewrite gate.
+			waiting := deferred || (s.compact && s.heldPartition != nil)
 			if (!started && s.running == 0 && !waiting) || s.err != nil {
 				s.seen = kicks
 				if s.kicks == kicks {
@@ -1631,16 +1637,23 @@ func (s *Store) ResumeMerges() {
 	}
 }
 
+// isLoneFlushedRewrite reports whether runs is a single flushed (tier-0) run
+// being rewritten to build its word lists rather than a merge of several runs.
+func isLoneFlushedRewrite(runs []sortedRun) bool {
+	return len(runs) == 1 && runs[0].tier == 0
+}
+
 // startMerges starts the merges that are due among the runs that no merge
-// under way reads, each on its own, and reports whether there were any. A
+// under way reads, each on its own, and reports whether any started and
+// whether any lone flushed-run rewrites were deferred for a rewrite slot. A
 // merge that ends asks the merger to look again.
-func (s *Store) startMerges(compact bool) bool {
+func (s *Store) startMerges(compact bool) (started, deferred bool) {
 	s.mu.Lock()
 	// Retrying a failed merge immediately would keep filling the disk
 	// with temporary output, competing with retention and flush retries.
 	if s.opts.OnDiskFull != nil && IsDiskFull(s.err) {
 		s.mu.Unlock()
-		return false
+		return false, false
 	}
 	// A merge lets go of its runs once it has committed, so the table as it
 	// is under the lock holds no part that a merge has replaced and that
@@ -1677,12 +1690,24 @@ func (s *Store) startMerges(compact bool) bool {
 	type mergeJob struct {
 		runs         []sortedRun
 		intermediate bool
+		lone         bool
 	}
 	var jobs []mergeJob
+	enqueue := func(runs []sortedRun, intermediate bool) {
+		if isLoneFlushedRewrite(runs) {
+			if deferred || !s.opts.MergeBudget.tryAcquireRewrite(&s.rewriteWaiter) {
+				deferred = true
+				return
+			}
+			jobs = append(jobs, mergeJob{runs: runs, intermediate: intermediate, lone: true})
+			return
+		}
+		jobs = append(jobs, mergeJob{runs: runs, intermediate: intermediate})
+	}
 	sets := pickMerges(free, s.opts.MergeFanIn, compact)
 	if compact {
 		for _, runs := range narrowed(sets, s.widest()) {
-			jobs = append(jobs, mergeJob{runs: runs})
+			enqueue(runs, false)
 		}
 	} else {
 		// A partition some of whose runs a merge reads waits for it.
@@ -1695,7 +1720,7 @@ func (s *Store) startMerges(compact bool) bool {
 		}
 		sets = s.leaveToWhole(sets, snap.Parts(), partial)
 		for _, runs := range sets {
-			jobs = append(jobs, mergeJob{runs: runs, intermediate: true})
+			enqueue(runs, true)
 		}
 		for _, h := range free {
 			if !partial[h.Partition] {
@@ -1703,7 +1728,7 @@ func (s *Store) startMerges(compact bool) bool {
 			}
 		}
 		for _, runs := range s.closedSet(whole, sets) {
-			jobs = append(jobs, mergeJob{runs: runs})
+			enqueue(runs, false)
 		}
 	}
 	for _, job := range jobs {
@@ -1716,6 +1741,7 @@ func (s *Store) startMerges(compact bool) bool {
 	for _, job := range jobs {
 		runs := job.runs
 		intermediate := job.intermediate
+		lone := job.lone
 		// A merge keeps the parts it reads; the others go as soon as the
 		// merges that replace them commit.
 		var parts []*Handle
@@ -1726,7 +1752,11 @@ func (s *Store) startMerges(compact bool) bool {
 		s.merges.Add(1)
 		go func() {
 			defer s.merges.Done()
-			err := s.mergeRuns(runs, intermediate)
+			defer s.kick()
+			if lone {
+				defer s.opts.MergeBudget.releaseRewrite()
+			}
+			err := s.mergeRuns(runs, intermediate, lone)
 			kept.Release()
 			s.mu.Lock()
 			for _, r := range runs {
@@ -1753,11 +1783,10 @@ func (s *Store) startMerges(compact bool) bool {
 			if err != nil && s.opts.OnDiskFull != nil && IsDiskFull(err) {
 				s.opts.OnDiskFull(err)
 			}
-			s.kick()
 		}()
 	}
 
-	return len(jobs) > 0
+	return len(jobs) > 0, deferred
 }
 
 func mergeRangeCount(rows uint64, cores, runs, blockRows int) int {
@@ -1784,7 +1813,7 @@ func compareLowerBounds(a, b part.Bound) int {
 
 // mergeRuns replaces runs by one run of the tier above the highest of them,
 // cut into parts by (sort key, timestamp) range that are merged side by side.
-func (s *Store) mergeRuns(runs []sortedRun, intermediate bool) (err error) {
+func (s *Store) mergeRuns(runs []sortedRun, intermediate, lone bool) (err error) {
 	defer recoverWrite(&err)
 	started := time.Now()
 	var inputs []*Handle
@@ -1800,7 +1829,7 @@ func (s *Store) mergeRuns(runs []sortedRun, intermediate bool) (err error) {
 		}
 	}
 	n := mergeRangeCount(rows, runtime.GOMAXPROCS(0), len(runs), s.opts.BlockRows)
-	rm := &rangeMerges{s: s, srcs: srcs, runs: len(runs), opts: s.opts.Part}
+	rm := &rangeMerges{s: s, srcs: srcs, runs: len(runs), opts: s.opts.Part, lone: lone}
 	rm.opts.Intermediate = intermediate
 	if rm.opts.FilterGroupBlocks == 0 {
 		rm.opts.FilterGroupBlocks = part.CompactFilterGroupBlocks
@@ -1822,13 +1851,13 @@ func (s *Store) mergeRuns(runs []sortedRun, intermediate bool) (err error) {
 			// Leave an unmatched run for the next turn. Each commit
 			// replaces only its own inputs and strictly reduces the count.
 			mid := (len(runs) + 1) / 2
-			if err := s.mergeRuns(runs[:mid], intermediate); err != nil {
+			if err := s.mergeRuns(runs[:mid], intermediate, false); err != nil {
 				return err
 			}
 			if len(runs)-mid < 2 {
 				return nil
 			}
-			return s.mergeRuns(runs[mid:], intermediate)
+			return s.mergeRuns(runs[mid:], intermediate, false)
 		}
 		if s.closed.Load() {
 			return errStopped
@@ -1908,6 +1937,7 @@ type rangeMerges struct {
 	stop        func() bool
 	onError     func(error)
 	unparked    bool
+	lone        bool
 	acquireCore func() (func(), bool)
 
 	// mu guards ranges, the ends of the ranges and started, which is set
@@ -2079,7 +2109,9 @@ func (rm *rangeMerges) merge(r *mergeRange) error {
 	rm.filesMu.Unlock()
 	opts := rm.opts
 	opts.MergeBytes = r.bytes
-	opts.AcquireCore = rm.acquireCore
+	if !rm.lone {
+		opts.AcquireCore = rm.acquireCore
+	}
 	opts.RecentRows = len(opts.SortKey) > 0
 	var out io.Writer = pf
 	var aw *asyncPartWriter
