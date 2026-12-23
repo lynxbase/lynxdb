@@ -368,6 +368,8 @@ func (w *worker) directoryCount(p *pred) (int, bool, error) {
 			}
 
 			return x.Rows(i), true, nil
+		case predAny:
+			return w.anyDirectoryCount(p)
 		default:
 			return 0, false, nil
 		}
@@ -540,6 +542,12 @@ func (w *worker) settledByDirectory(p *pred) bool {
 		}
 
 		return w.listedDecide(p) == all
+	case predAny:
+		if p.probe == 0 {
+			return false
+		}
+
+		return w.sharedAt[p.probe].state == sharedAll
 	case predOr, predAnd:
 		for _, a := range p.args {
 			if w.settledByDirectory(a) {
@@ -807,6 +815,280 @@ func intersectLists(a, b []uint32) []uint32 {
 	}
 
 	return a[:n]
+}
+
+// probeSharedWords looks up p in the open block's shared small-column WordIndex
+// directory (caching per probe for the open block). When smallExcluded is true,
+// positive matches fall back to scanning non-excluded small columns while
+// directory-proved absence still skips all small columns.
+func (w *worker) probeSharedWords(p *pred, smallExcluded bool) (state uint8, sx *part.WordIndex, lo, hi int, err error) {
+	if w.shared != nil || w.x.scanText || (!p.exact && !p.prefixed && len(p.tokenWords) == 0) {
+		return sharedFallback, nil, 0, 0, nil
+	}
+	if p.probe > 0 {
+		if e := w.sharedAt[p.probe]; e.state != sharedUnknown {
+			if e.state == sharedFallback || e.state == sharedAbsent {
+				return e.state, nil, 0, 0, nil
+			}
+			sx, err = w.b.SharedWords()
+
+			return e.state, sx, int(e.lo), int(e.hi), err
+		}
+	}
+	sx, err = w.b.SharedWords()
+	if err != nil || sx == nil {
+		if p.probe > 0 && err == nil {
+			w.sharedAt[p.probe].state = sharedFallback
+		}
+
+		return sharedFallback, nil, 0, 0, err
+	}
+	cache := func(st uint8, l, h int) (uint8, *part.WordIndex, int, int, error) {
+		if p.probe > 0 {
+			w.sharedAt[p.probe] = sharedWordEntry{state: st, lo: int32(l), hi: int32(h)}
+		}
+
+		return st, sx, l, h, nil
+	}
+	switch {
+	case p.exact:
+		i, ok := sx.Find(p.word)
+		if !ok {
+			if sx.CanSettlePrefix(p.word) {
+				return cache(sharedAbsent, 0, 0)
+			}
+
+			return cache(sharedFallback, 0, 0)
+		}
+		if smallExcluded {
+			return cache(sharedFallback, 0, 0)
+		}
+		if sx.Rows(i) == w.rows {
+			return cache(sharedAll, i, i+1)
+		}
+
+		return cache(sharedRange, i, i+1)
+	case p.prefixed:
+		if !sx.CanSettlePrefix(p.prefix) {
+			return cache(sharedFallback, 0, 0)
+		}
+		lo, hi = sx.FindPrefix(p.prefix)
+		if lo == hi {
+			return cache(sharedAbsent, 0, 0)
+		}
+		if smallExcluded || (p.prefixIK && sx.HasNonASCIIWord(lo, hi)) {
+			return cache(sharedFallback, 0, 0)
+		}
+		if hi-lo > maxUnionLists && sx.ListBytes(lo, hi) > w.rows*8 {
+			return cache(sharedFallback, 0, 0)
+		}
+		if hi-lo == 1 && sx.Rows(lo) == w.rows {
+			return cache(sharedAll, lo, hi)
+		}
+
+		return cache(sharedRange, lo, hi)
+	default:
+		for _, word := range p.tokenWords {
+			if _, ok := sx.Find(word); !ok && sx.CanSettlePrefix(word) {
+				return cache(sharedAbsent, 0, 0)
+			}
+		}
+
+		return cache(sharedFallback, 0, 0)
+	}
+}
+
+// sharedPhraseEmpty checks whether a multi-word predAny pattern's listed words
+// in sx have an empty row intersection, proving no small column can hold every
+// word of the pattern in the same row.
+func (w *worker) sharedPhraseEmpty(p *pred, sx *part.WordIndex) (bool, error) {
+	if len(p.tokenWords) < 2 {
+		return false, nil
+	}
+	type hit struct{ id, rows int }
+	var buf [8]hit
+	hits := buf[:0]
+	for _, word := range p.tokenWords {
+		i, ok := sx.Find(word)
+		if !ok {
+			continue
+		}
+		rows := sx.Rows(i)
+		if rows >= w.rows {
+			continue
+		}
+		dup := false
+		for _, h := range hits {
+			if h.id == i {
+				dup = true
+
+				break
+			}
+		}
+		if !dup {
+			hits = append(hits, hit{id: i, rows: rows})
+		}
+	}
+	if len(hits) < 2 {
+		return false, nil
+	}
+	for i := 1; i < len(hits); i++ {
+		h := hits[i]
+		j := i
+		for ; j > 0 && hits[j-1].rows > h.rows; j-- {
+			hits[j] = hits[j-1]
+		}
+		hits[j] = h
+	}
+	var err error
+	if w.cands, err = sx.AppendList(hits[0].id, w.cands[:0]); err != nil || len(w.cands) == 0 {
+		return len(w.cands) == 0, err
+	}
+	for _, h := range hits[1:] {
+		if w.other, err = sx.AppendList(h.id, w.other[:0]); err != nil {
+			return false, err
+		}
+		if w.cands = intersectLists(w.cands, w.other); len(w.cands) == 0 {
+			return true, nil
+		}
+	}
+
+	return false, nil
+}
+
+// anyDirectoryCount returns the matching row count of predAny p in the open
+// block from a WordIndex directory alone when only one disjoint indexed source
+// (either the shared small-column WordIndex or a single own-filter indexed
+// column) survives token filters and no numeric column can match.
+func (w *worker) anyDirectoryCount(p *pred) (int, bool, error) {
+	if w.shared != nil || w.x.scanText || (!p.exact && !p.prefixed) {
+		return 0, false, nil
+	}
+	if w.filtersRuleOut(p) {
+		return 0, false, nil
+	}
+	if p.numbered {
+		if may, err := w.b.MayContainNumber(p.number); may || err != nil {
+			return 0, false, err
+		}
+	}
+	sp, err := w.anySearchProbe(p)
+	if err != nil {
+		return 0, false, err
+	}
+	if !sp.Filtered && !w.b.HasSharedWords() {
+		return 0, false, nil
+	}
+	ownSkipped := 0
+	if sp.Filtered {
+		ownSkipped = sp.OwnSkipped
+	}
+	recordSkipped := func() {
+		if !sp.Filtered {
+			return
+		}
+		w.unsearched += int64(ownSkipped)
+		if !sp.SharedMay {
+			w.unsearched += int64(w.b.CountSmallStringColumns(sp.OwnMask, w.excludedBitmap()))
+		}
+	}
+	smallLive := sp.SharedMay && w.b.HasSmallStringColumn(sp.OwnMask, w.excludedBitmap())
+	var sharedState uint8
+	var sx *part.WordIndex
+	var lo, hi int
+	if smallLive {
+		smallExcluded := len(w.excludedIDs) > 0 && w.b.AnySmallExcluded(sp.OwnMask, w.excludedIDs)
+		sharedState, sx, lo, hi, err = w.probeSharedWords(p, smallExcluded)
+		if err != nil {
+			return 0, false, err
+		}
+		if sharedState == sharedAll {
+			recordSkipped()
+
+			return w.rows, true, nil
+		}
+		if sharedState == sharedFallback {
+			return 0, false, nil
+		}
+		if sharedState == sharedAbsent {
+			smallLive = false
+		}
+	}
+	// Filter own-filter candidates for constants and ruled-out shared dicts.
+	ownCount := 0
+	var onlyOwn *part.ColumnRef
+	for _, ref := range sp.OwnRefs {
+		inside := ref.Kind == vec.KindVariant
+		if ref.Const() {
+			if !w.holds(p, inside, ref.ConstBytes()) {
+				continue
+			}
+			if ref.Count == w.rows {
+				recordSkipped()
+
+				return w.rows, true, nil
+			}
+		}
+		if !inside && ref.Shared() && !(p.exact && ref.SingleTokenLower()) {
+			if d, ok := w.p.Dictionary(ref.PathID); ok && w.verdictsOf(p, d).none {
+				continue
+			}
+		}
+		ownCount++
+		onlyOwn = ref
+	}
+	if smallLive {
+		if ownCount == 0 && sharedState == sharedRange && hi-lo == 1 {
+			recordSkipped()
+
+			return sx.Rows(lo), true, nil
+		}
+
+		return 0, false, nil
+	}
+	if ownCount == 0 {
+		recordSkipped()
+
+		return 0, true, nil
+	}
+	if ownCount > 1 {
+		return 0, false, nil
+	}
+	x, err := w.b.Words(onlyOwn)
+	if x == nil || err != nil {
+		return 0, false, err
+	}
+	if p.exact {
+		i, ok := x.Find(p.word)
+		if !ok {
+			if x.CanSettlePrefix(p.word) {
+				recordSkipped()
+
+				return 0, true, nil
+			}
+
+			return 0, false, nil
+		}
+		recordSkipped()
+
+		return x.Rows(i), true, nil
+	}
+	if !x.CanSettlePrefix(p.prefix) {
+		return 0, false, nil
+	}
+	lo, hi = x.FindPrefix(p.prefix)
+	if lo == hi {
+		recordSkipped()
+
+		return 0, true, nil
+	}
+	if hi-lo == 1 && !(p.prefixIK && x.HasNonASCIIWord(lo, hi)) {
+		recordSkipped()
+
+		return x.Rows(lo), true, nil
+	}
+
+	return 0, false, nil
 }
 
 // anyListed marks in m the rows of the open block whose value in the column

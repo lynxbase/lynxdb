@@ -282,23 +282,30 @@ func (w *worker) filtersRuleOut(p *pred) bool {
 	return !may
 }
 
-// anyColumnsMayContain returns the bitmap of open-block columns whose token
-// filters admit every token, prefix, and n-gram of p, caching the result per
-// (block, probe) so decide and evalAny probe the block's token filters once.
-func (w *worker) anyColumnsMayContain(p *pred) (vec.Bitmap, error) {
-	if p.probe > 0 && w.anyMayOK[p.probe] {
-		return w.anyMay[p.probe], nil
+func (w *worker) excludedBitmap() vec.Bitmap {
+	if len(w.excludedIDs) == 0 {
+		return nil
 	}
-	var err error
-	w.anyMay[p.probe], err = w.b.ColumnsMayContainProbe(w.anyMay[p.probe], p.filterProbe())
-	if err != nil {
+
+	return w.partExcluded
+}
+
+// anySearchProbe probes the open block's token filters for p, caching the
+// SearchProbe per (block, probe) so decide, directoryCount, and evalAny probe
+// the block's filters once without parsing small-column directory entries.
+func (w *worker) anySearchProbe(p *pred) (*part.SearchProbe, error) {
+	sp := &w.anyProbe[p.probe]
+	if p.probe > 0 && w.anyMayOK[p.probe] {
+		return sp, nil
+	}
+	if err := w.b.ProbeSearch(sp, p.filterProbe(), w.excludedBitmap()); err != nil {
 		return nil, err
 	}
 	if p.probe > 0 {
 		w.anyMayOK[p.probe] = true
 	}
 
-	return w.anyMay[p.probe], nil
+	return sp, nil
 }
 
 // anyMayHold reports whether a string or numeric column of the open block that
@@ -312,23 +319,15 @@ func (w *worker) anyMayHold(p *pred) (bool, error) {
 	if p.filterProbe().Empty() {
 		return false, nil
 	}
-	may, err := w.anyColumnsMayContain(p)
+	sp, err := w.anySearchProbe(p)
 	if err != nil {
 		return true, err
 	}
-	cols := w.b.Columns()
-	for i := range cols {
-		ref := &cols[i]
-		if len(w.q.excluded) > 0 && w.q.excluded.Hides(w.p.Paths()[ref.PathID]) {
-			continue
-		}
-		if (ref.Kind == vec.KindString || ref.Kind == vec.KindVariant) && ref.Count != 0 && !w.b.NoWords(ref.PathID) && may.Get(i) {
-			if ref.SingleToken() && !ref.MayHoldMatch(p.tokenWords, p.prefix, p.exactSub) {
-				continue
-			}
-
-			return true, nil
-		}
+	if len(sp.OwnRefs) > 0 {
+		return true, nil
+	}
+	if sp.SharedMay && w.b.HasSmallStringColumn(sp.OwnMask, w.excludedBitmap()) {
+		return true, nil
 	}
 
 	return false, nil
@@ -463,6 +462,36 @@ func (w *worker) decide(p *pred) verdict {
 	case predAny:
 		if w.filtersRuleOut(p) {
 			return none
+		}
+		if !w.x.scanText && (p.exact || p.prefixed) && w.b.HasSharedWords() {
+			sp, err := w.anySearchProbe(p)
+			if err != nil {
+				w.fault = err
+
+				return some
+			}
+			if sp.SharedMay && w.b.HasSmallStringColumn(sp.OwnMask, w.excludedBitmap()) {
+				smallExcluded := len(w.excludedIDs) > 0 && w.b.AnySmallExcluded(sp.OwnMask, w.excludedIDs)
+				st, _, _, _, serr := w.probeSharedWords(p, smallExcluded)
+				if serr != nil {
+					w.fault = serr
+
+					return some
+				}
+				if st == sharedAll {
+					return all
+				}
+				if st == sharedAbsent && len(sp.OwnRefs) == 0 {
+					if !p.numbered {
+						return none
+					}
+					if may, nerr := w.b.MayContainNumber(p.number); nerr != nil {
+						w.fault = nerr
+					} else if !may {
+						return none
+					}
+				}
+			}
 		}
 	case predHas:
 		v := w.decidePath(p.path, p.kinds)
@@ -703,64 +732,190 @@ func (w *worker) markEntryRows(c *vec.Column, entries int, matched []uint32, m [
 // codes, and remaining columns decode their values. Paths that the token
 // filters leave out, the time fields of a store, are not searched.
 func (w *worker) evalAny(p *pred, depth int) (verdict, error) {
-	cols := w.b.Columns()
-	var anyMay vec.Bitmap
-	filtered := !p.filterProbe().Empty() && !w.x.scanText
-	if filtered {
-		var err error
-		if anyMay, err = w.anyColumnsMayContain(p); err != nil {
-			return none, err
-		}
-	}
+	excluded := w.excludedBitmap()
 	cands := w.anyRefs[:0]
-	for i := range cols {
-		if err := w.x.check(); err != nil {
+	var sx *part.WordIndex
+	var sharedState uint8
+	var sharedLo, sharedHi int
+	useSmall := true
+
+	if !w.x.scanText {
+		sp, err := w.anySearchProbe(p)
+		if err != nil {
 			return none, err
 		}
-		ref := &cols[i]
-		if len(w.q.excluded) > 0 && w.q.excluded.Hides(w.p.Paths()[ref.PathID]) {
-			continue
-		}
-		// A variant holds strings too: the elements of an array, the
-		// members of an object.
-		inside := ref.Kind == vec.KindVariant
-		if (ref.Kind != vec.KindString && !inside) || ref.Count == 0 || w.b.NoWords(ref.PathID) {
-			continue
-		}
-		if ref.Const() {
-			if !w.holds(p, inside, ref.ConstBytes()) {
-				continue
+		if sp.Filtered || w.b.HasSharedWords() {
+			if sp.Filtered {
+				w.unsearched += int64(sp.OwnSkipped)
 			}
-			if ref.Count == w.rows {
-				return all, nil
+			for _, ref := range sp.OwnRefs {
+				if err := w.x.check(); err != nil {
+					return none, err
+				}
+				inside := ref.Kind == vec.KindVariant
+				if ref.Const() {
+					if !w.holds(p, inside, ref.ConstBytes()) {
+						continue
+					}
+					if ref.Count == w.rows {
+						return all, nil
+					}
+				}
+				if !inside && ref.Shared() {
+					if !(p.exact && ref.SingleTokenLower()) {
+						if d, ok := w.p.Dictionary(ref.PathID); ok && w.verdictsOf(p, d).none {
+							w.ruledOut++
+
+							continue
+						}
+					}
+				}
+				cands = append(cands, ref)
 			}
-		}
-		if !w.x.scanText && !inside && ref.SingleToken() && !ref.MayHoldMatch(p.tokenWords, p.prefix, p.exactSub) {
-			if filtered {
-				w.unsearched++
-			}
+			if !sp.SharedMay {
+				useSmall = false
+				if sp.Filtered {
+					w.unsearched += int64(w.b.CountSmallStringColumns(sp.OwnMask, excluded))
+				}
+			} else if w.b.HasSharedWords() && (p.exact || p.prefixed || len(p.tokenWords) > 0) {
+				smallExcluded := len(w.excludedIDs) > 0 && w.b.AnySmallExcluded(sp.OwnMask, w.excludedIDs)
+				sharedState, sx, sharedLo, sharedHi, err = w.probeSharedWords(p, smallExcluded)
+				if err != nil {
+					return none, err
+				}
+				if sharedState == sharedFallback && !p.exact && !p.prefixed && len(p.tokenWords) >= 2 && sx != nil {
+					empty, eerr := w.sharedPhraseEmpty(p, sx)
+					if eerr != nil {
+						return none, eerr
+					}
+					if empty {
+						sharedState = sharedAbsent
+					}
+				}
+				switch sharedState {
+				case sharedAll:
+					w.wordsByList++
 
-			continue
-		}
-		if filtered && !anyMay.Get(i) {
-			w.unsearched++
-
-			continue
-		}
-		if !inside && ref.Shared() {
-			if !(!w.x.scanText && p.exact && ref.SingleTokenLower()) {
-				if d, ok := w.p.Dictionary(ref.PathID); ok && w.verdictsOf(p, d).none {
-					w.ruledOut++
-
-					continue
+					return all, nil
+				case sharedAbsent:
+					w.wordsByList++
+					useSmall = false
+				case sharedRange:
+					useSmall = false
 				}
 			}
+			if useSmall {
+				cols := w.b.Columns()
+				for i := range cols {
+					if err := w.x.check(); err != nil {
+						return none, err
+					}
+					if sp.OwnMask.Get(i) {
+						continue
+					}
+					ref := &cols[i]
+					if excluded != nil && excluded.Get(int(ref.PathID)) {
+						continue
+					}
+					inside := ref.Kind == vec.KindVariant
+					if (ref.Kind != vec.KindString && !inside) || ref.Count == 0 || w.b.NoWords(ref.PathID) {
+						continue
+					}
+					if ref.Const() {
+						if !w.holds(p, inside, ref.ConstBytes()) {
+							continue
+						}
+						if ref.Count == w.rows {
+							return all, nil
+						}
+					}
+					if !inside && ref.SingleToken() && !ref.MayHoldMatch(p.tokenWords, p.prefix, p.exactSub) {
+						if sp.Filtered {
+							w.unsearched++
+						}
+
+						continue
+					}
+					if !inside && ref.Shared() {
+						if !(p.exact && ref.SingleTokenLower()) {
+							if d, ok := w.p.Dictionary(ref.PathID); ok && w.verdictsOf(p, d).none {
+								w.ruledOut++
+
+								continue
+							}
+						}
+					}
+					cands = append(cands, ref)
+				}
+			}
+			goto runCands
 		}
-		cands = append(cands, ref)
 	}
+	{
+		cols := w.b.Columns()
+		for i := range cols {
+			if err := w.x.check(); err != nil {
+				return none, err
+			}
+			ref := &cols[i]
+			if excluded != nil && excluded.Get(int(ref.PathID)) {
+				continue
+			}
+			// A variant holds strings too: the elements of an array, the
+			// members of an object.
+			inside := ref.Kind == vec.KindVariant
+			if (ref.Kind != vec.KindString && !inside) || ref.Count == 0 || w.b.NoWords(ref.PathID) {
+				continue
+			}
+			if ref.Const() {
+				if !w.holds(p, inside, ref.ConstBytes()) {
+					continue
+				}
+				if ref.Count == w.rows {
+					return all, nil
+				}
+			}
+			if !w.x.scanText && !inside && ref.SingleToken() && !ref.MayHoldMatch(p.tokenWords, p.prefix, p.exactSub) {
+				continue
+			}
+			if !inside && ref.Shared() {
+				if !(!w.x.scanText && p.exact && ref.SingleTokenLower()) {
+					if d, ok := w.p.Dictionary(ref.PathID); ok && w.verdictsOf(p, d).none {
+						w.ruledOut++
+
+						continue
+					}
+				}
+			}
+			cands = append(cands, ref)
+		}
+	}
+runCands:
 	w.anyRefs = cands
-	if len(cands) == 0 && !p.numbered {
+	if sharedState == sharedRange && len(cands) == 0 && !p.numbered {
+		w.b.AheadSharedWords(true)
+		s := &w.sels[depth]
+		var err error
+		if s.list, err = sx.AppendRange(sharedLo, sharedHi, s.list[:0]); err != nil {
+			return none, err
+		}
+		w.wordsByList++
+		if len(s.list) == 0 {
+			return none, nil
+		}
+		w.decoded = true
+		if len(s.list) == w.rows {
+			return all, nil
+		}
+		s.kind = selList
+
+		return some, nil
+	}
+	if sharedState != sharedRange && len(cands) == 0 && !p.numbered {
 		return none, nil
+	}
+	if sharedState == sharedRange {
+		w.b.AheadSharedWords(true)
 	}
 	if len(cands) > 0 {
 		indexStrings := !w.x.scanText && (p.exact || p.prefixed || len(p.tokenWords) > 0)
@@ -770,6 +925,23 @@ func (w *worker) evalAny(p *pred, depth int) (verdict, error) {
 	m := w.mask(depth)
 	clear(m)
 	hit := false
+	if sharedState == sharedRange {
+		var err error
+		if w.idx2, err = sx.AppendRange(sharedLo, sharedHi, w.idx2[:0]); err != nil {
+			return none, err
+		}
+		w.wordsByList++
+		if len(w.idx2) > 0 {
+			w.decoded = true
+			if len(w.idx2) == w.rows {
+				return all, nil
+			}
+			for _, r := range w.idx2 {
+				m[r] = 0xFF
+			}
+			hit = true
+		}
+	}
 	for _, ref := range cands {
 		if err := w.x.check(); err != nil {
 			return none, err
@@ -904,7 +1076,7 @@ func (w *worker) evalAny(p *pred, depth int) (verdict, error) {
 			}
 		}
 		if may {
-			found, err := w.anyNumber(p.number, cols, m)
+			found, err := w.anyNumber(p.number, w.b.Columns(), m)
 			if err != nil {
 				return none, err
 			}

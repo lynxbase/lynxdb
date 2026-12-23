@@ -12,7 +12,7 @@ import (
 )
 
 // TestAnyColumnsMayContainCachesPerBlockAndProbe verifies that decide and
-// evalAny share one ColumnsMayContain result per (block, probe), that multiple
+// evalAny share one ProbeSearch result per (block, probe), that multiple
 // predAny probes do not overwrite each other, and that opening a new block
 // invalidates the cache.
 func TestAnyColumnsMayContainCachesPerBlockAndProbe(t *testing.T) {
@@ -114,13 +114,13 @@ func TestAnyColumnsMayContainCachesPerBlockAndProbe(t *testing.T) {
 
 	// Numbered predicate caches under its own probe, while unprobed short
 	// prefix uses slot 0 without clobbering cached probes or marking slot 0 valid.
-	if _, err := wk.anyColumnsMayContain(pNum); err != nil {
+	if _, err := wk.anySearchProbe(pNum); err != nil {
 		t.Fatal(err)
 	}
 	if !wk.anyMayOK[pNum.probe] {
 		t.Fatalf("expected numbered probe cached: %v", wk.anyMayOK)
 	}
-	if _, err := wk.anyColumnsMayContain(pShort); err != nil {
+	if _, err := wk.anySearchProbe(pShort); err != nil {
 		t.Fatal(err)
 	}
 	if wk.anyMayOK[0] || !wk.anyMayOK[pAlpha.probe] || !wk.anyMayOK[pBeta.probe] || !wk.anyMayOK[pNum.probe] {
