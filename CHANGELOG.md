@@ -2,6 +2,47 @@
 
 Every release of LynxDB, newest first. A version reads year.month.patch.build.
 
+## 26.12.4.43 (2026-12-23)
+
+### New Feature
+
+- Restrict rows and fields on query requests (#362) ([d58bc8b](https://github.com/lynxbase/lynxdb/commit/d58bc8b06b2889e2be1da95b595d56210c8c6167))
+- Enforce execution timeout for queries (#364) ([6d893a2](https://github.com/lynxbase/lynxdb/commit/6d893a2a790ee78f05700ac10386abccccc1d7b8))
+- Report server health and readiness with keyless probes (#367) ([cb7ec04](https://github.com/lynxbase/lynxdb/commit/cb7ec0444f5429aa9b010d0f15f6e0a681c30593))
+- Pause ingest on low disk space and limit storage by size (#370) ([f8bfec4](https://github.com/lynxbase/lynxdb/commit/f8bfec4592b697ed18acfbf5d7f2eb6528d85e50))
+- Expose storage and retention metrics in prometheus (#371) ([af52f7c](https://github.com/lynxbase/lynxdb/commit/af52f7c868a51e1d2964f01804d3737813b1d1a0))
+- Delete indexes and configure retention per index (#373) ([ab2c42e](https://github.com/lynxbase/lynxdb/commit/ab2c42efc0b5ea4a9d048f027a29d24f8f2f2044))
+- Expose request and ingest metrics by route, protocol and index (#372) ([9d4a9aa](https://github.com/lynxbase/lynxdb/commit/9d4a9aa9fba6cfe55bd79cba99718c0b2d7f8ecb))
+- Reset lxpt part format to v1 with tlv hot-tail trailer (#419) ([9794de7](https://github.com/lynxbase/lynxdb/commit/9794de74c6f31b119bf416fc5f501c3280017901))
+- Export stateless search-index codecs in pkg/colstore/part (#424) ([46b8bd8](https://github.com/lynxbase/lynxdb/commit/46b8bd8c111ad5016c897bbb90864ca33bab991b))
+
+### Performance Improvement
+
+- Probe word postings and bound sparse merge cursor buffers (#376) ([627d021](https://github.com/lynxbase/lynxdb/commit/627d021f88b588ecfeb3779f7e03f8f4ad30d27d))
+- Keep merge cores busy across skewed keys and tail blocks (#383) ([3187299](https://github.com/lynxbase/lynxdb/commit/3187299e87ee6b659725fa126d2ae9a3963433a7))
+- Skip blocks on substring, contains, wildcard and regex filters (#386) ([581c7c9](https://github.com/lynxbase/lynxdb/commit/581c7c939505eae50ee7b114064f861e21ef9082))
+- Open local parts in parallel and decouple reader via PartSource (#420) ([803d978](https://github.com/lynxbase/lynxdb/commit/803d978a1c15d94cb56113ee0196e1dede164041))
+- Co-locate dictionary page CRCs and fence index in DictMetaTail (#421) ([8f198df](https://github.com/lynxbase/lynxdb/commit/8f198df305069667d0150cd65846baa3f434c11e))
+- Split WordIndex directory reads and frequency-ordered list sections (#422) ([345e458](https://github.com/lynxbase/lynxdb/commit/345e45838743a1429192161fe4417e294dac513e))
+- Co-locate group word indexes and raise compaction filter groups (#423) ([e787ccf](https://github.com/lynxbase/lynxdb/commit/e787ccfe3d7db42b848c75ea32d04bff2c7ec433))
+
+### Bug Fix
+
+- Create an index only when ingest keeps its first event (#358) ([c5d8d29](https://github.com/lynxbase/lynxdb/commit/c5d8d291e31aa49b4e6f9528c3ff792c7f533a19))
+- Keep time buckets as times after stats by _time (#357) ([7d2e649](https://github.com/lynxbase/lynxdb/commit/7d2e64946017f20ff50451c8f2f5de17726df46f))
+- Print every float digit in csv, tsv and raw output (#355) ([bc1ab66](https://github.com/lynxbase/lynxdb/commit/bc1ab66065100d69ffd7d9e805016b7d61cb3fbe))
+- Preserve large integers in JSON and tabular query output (#361) ([72f256a](https://github.com/lynxbase/lynxdb/commit/72f256a34ccee53cf642cb3f45392216cc2770d4))
+- Refuse a second server on a data directory in use (#356) ([0039980](https://github.com/lynxbase/lynxdb/commit/0039980162e9e59fdb8f568632ee9098d79b17fa))
+- Keep the row times when a merge meets an integer _time member (#354) ([e4b2eaf](https://github.com/lynxbase/lynxdb/commit/e4b2eaf7dc033789de158d9ec326d55e1b7f07a1))
+- Stop canceled queries and report worker completion (#363) ([2cb7050](https://github.com/lynxbase/lynxdb/commit/2cb70509fa29825db6daf1acbd97be8b3eae2f86))
+- Read structured files and syslog in local queries and ingest (#374) ([123aec4](https://github.com/lynxbase/lynxdb/commit/123aec4680f2edab9698ce7db0d25089b80aba90))
+- Budget merge memory in bytes across indexes (#377) ([db486c0](https://github.com/lynxbase/lynxdb/commit/db486c0b9d833de6284c2a6fb4cc179ceca9fb24))
+- Read batched Splunk HEC payloads as a stream of JSON objects (#353) ([62d7783](https://github.com/lynxbase/lynxdb/commit/62d7783ceace11b36c062a64e4205bacb231ae02))
+- Read quoted CSV headers after a UTF-8 BOM (#379) ([365a340](https://github.com/lynxbase/lynxdb/commit/365a34071a5da4160f05c8b0ed6bc3df610e01a3))
+- Quote TSV fields that split query results (#381) ([5b39959](https://github.com/lynxbase/lynxdb/commit/5b39959e84797f47dcfae45f441783e3b2427de0))
+- Isolate query panics and keep the server running (#382) ([24be47d](https://github.com/lynxbase/lynxdb/commit/24be47d3456121e6550c43ec2f70794c12256186))
+- Reject mistyped and unsupported leading commands in local queries (#384) ([7d1d825](https://github.com/lynxbase/lynxdb/commit/7d1d8251c29ec1fcf8b7b5032bdcb8c7ca68f3d8))
+
 ## 26.12.3.29 (2026-12-07)
 
 ### Backward Incompatible Change
