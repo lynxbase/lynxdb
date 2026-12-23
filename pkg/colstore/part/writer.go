@@ -135,6 +135,7 @@ type Writer struct {
 	hasGroupWordIndex bool
 	hasPageFilter     bool
 	hasSharedResidual bool
+	hasStringBounds   bool
 	groupMem          mergeReservation
 	groupMemCapHit    bool
 	// filters holds an entry for every filter of the part, the last
@@ -475,6 +476,9 @@ type dirEntry struct {
 	maxI         int64
 	minF         float64
 	maxF         float64
+	minStrPfx    uint64
+	maxStrPfx    uint64
+	strMeta      uint8
 	// constVal aliases batch memory, which outlives the block being built.
 	constVal  []byte
 	constBits uint64
@@ -512,6 +516,7 @@ func (w *Writer) Reset(out io.Writer, opts Options) {
 	w.hasGroupWordIndex = false
 	w.hasPageFilter = false
 	w.hasSharedResidual = false
+	w.hasStringBounds = false
 	w.groupMem.release(w.groupMem.bytes)
 	w.groupMem = mergeReservation{budget: opts.DictionaryBudget}
 	w.groupMemCapHit = false
@@ -1120,6 +1125,9 @@ func (w *Writer) copyBlock(src *Part, i int, pathMap []uint32, raw int, follows 
 		if ents[at+6]&flagPageFilter != 0 {
 			w.hasPageFilter = true
 		}
+		if ents[at+6]&flagStringBounds != 0 {
+			w.hasStringBounds = true
+		}
 		binary.LittleEndian.PutUint32(ents[at:], pathMap[id])
 		key := uint64(pathMap[id])<<8 | uint64(ents[at+4])
 		sorted = sorted && key >= prev
@@ -1598,6 +1606,7 @@ func (w *Writer) encodeBytes(ent *dirEntry, c *shred.Column) {
 	}
 	if ok && w.encodeDict(c, distinct) {
 		w.asDict(ent, c)
+		w.setDictStringBounds(ent, c)
 		w.tokenizeEntries(c)
 
 		return
@@ -1629,6 +1638,7 @@ func (w *Writer) encodeBytes(ent *dirEntry, c *shred.Column) {
 					ent.enc, w.block = encFlat, w.block[:start+copy(w.block[start:], w.block[dict:])]
 					w.sumEach(ent.pathID, c)
 				}
+				w.setDictStringBounds(ent, c)
 				// The entries are all the values there are.
 				w.tokenizeEntries(c)
 
@@ -1637,6 +1647,7 @@ func (w *Writer) encodeBytes(ent *dirEntry, c *shred.Column) {
 		} else if tr.wideLeft--; tr.wide {
 			if distinct, ok := w.dict.build(c, true); ok && w.encodeDict(c, distinct) {
 				w.asDict(ent, c)
+				w.setDictStringBounds(ent, c)
 				w.tokenizeEntries(c)
 
 				return
@@ -1646,8 +1657,18 @@ func (w *Writer) encodeBytes(ent *dirEntry, c *shred.Column) {
 	w.sumEach(ent.pathID, c)
 	ent.enc = encFlat
 	w.ix.id, w.ix.idKind = 0, 1
-	for i := 0; i < c.Count; i++ {
-		w.tokenize(c.Kind, c.Bytes(i))
+	if c.Kind == vec.KindString {
+		var acc strBoundsAcc
+		for i := 0; i < c.Count; i++ {
+			val := c.Bytes(i)
+			acc.add(val)
+			w.tokenize(c.Kind, val)
+		}
+		acc.apply(ent)
+	} else {
+		for i := 0; i < c.Count; i++ {
+			w.tokenize(c.Kind, c.Bytes(i))
+		}
 	}
 	if !lone {
 		stride = 0
@@ -1655,6 +1676,27 @@ func (w *Writer) encodeBytes(ent *dirEntry, c *shred.Column) {
 	if w.appendTimedOrFlat(slot, c, stride) {
 		ent.enc = encTimed
 	}
+}
+
+func (w *Writer) setDictStringBounds(ent *dirEntry, c *shred.Column) {
+	if c.Kind != vec.KindString || ent.enc == encConst || len(w.dict.order) == 0 {
+		return
+	}
+	d := &w.dict
+	minP := MakeStrPrefix(c.Bytes(int(d.first[d.order[0]])))
+	maxP := MakeStrPrefix(c.Bytes(int(d.first[d.order[len(d.order)-1]])))
+	hasNum := false
+	for _, entry := range d.order {
+		if IsNumericText(c.Bytes(int(d.first[entry]))) {
+			hasNum = true
+
+			break
+		}
+	}
+	ent.flags |= flagStringBounds
+	ent.minStrPfx = minP.Prefix
+	ent.maxStrPfx = maxP.Prefix
+	ent.strMeta = packStrMeta(minP.Tag, maxP.Tag, hasNum)
 }
 
 // appendTimedOrFlat appends the values of the column as a timed chunk when
@@ -2172,6 +2214,12 @@ func (w *Writer) appendDirectory() {
 			w.stats = binary.AppendUvarint(w.stats, uint64(len(e.constVal)))
 			w.stats = append(w.stats, e.constVal...)
 		}
+		if e.flags&flagStringBounds != 0 {
+			w.hasStringBounds = true
+			w.stats = binary.LittleEndian.AppendUint64(w.stats, e.minStrPfx)
+			w.stats = binary.LittleEndian.AppendUint64(w.stats, e.maxStrPfx)
+			w.stats = append(w.stats, e.strMeta)
+		}
 	}
 	w.block = append(w.block, w.stats...)
 }
@@ -2419,6 +2467,9 @@ func (w *Writer) Close() error {
 	}
 	if w.hasPageFilter {
 		incompatFlags |= IncompatPageFilter
+	}
+	if w.hasStringBounds {
+		compatFlags |= CompatStringBounds
 	}
 
 	eof := footerOff + footerLen + trailerSize

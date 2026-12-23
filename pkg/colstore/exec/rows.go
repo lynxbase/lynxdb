@@ -57,13 +57,13 @@ func (w *worker) project(n int, idx []uint32) error {
 		}
 	}
 	publishRowTop := w.x.rowTop != nil
-	if publishRowTop && w.leadNonConstString() {
+	if publishRowTop && w.leadUnboundedString() {
 		if w.x.rowTop.snap.Load() == nil {
 			w.x.rowTop.unbounded.Store(true)
 		}
 		publishRowTop = false
 	}
-	return w.sink.addBatch(s.batch, publishRowTop)
+	return w.sink.addBatch(s.batch, publishRowTop, w.leadNonNumericString())
 }
 
 // gather stores the value of e for each selected row in dst.

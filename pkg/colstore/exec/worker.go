@@ -870,6 +870,13 @@ func (w *worker) decideCheap(p *pred) verdict {
 		case ref == nil:
 			return none
 		case !ref.Const():
+			if v := p.decideStrBounds(ref); v != some {
+				if v == all && ref.Count != w.rows {
+					return some
+				}
+
+				return v
+			}
 			if w.filtersRuleOut(p) {
 				return none
 			}

@@ -33,11 +33,13 @@ func buildBenchTopNSnapshot(b *testing.B, blocks, rowsPerBlock int) *colstore.Sn
 			}
 			svc := fmt.Sprintf("svc-%02d", blk%8)
 			rkey := fmt.Sprintf("3lb%05d%05d", blk, r)
+			trace := fmt.Sprintf("tr-%016x", rng.Uint64())
 			body := fmt.Sprintf("event blk=%d row=%d trace=%016x", blk, r, rng.Uint64())
 			batch.Col("sev", vec.KindInt).AppendInt(r, sev)
 			batch.Col("lat", vec.KindFloat).AppendFloat(r, lat)
 			batch.Col("svc", vec.KindString).AppendBytes(r, []byte(svc))
 			batch.Col("rkey", vec.KindString).AppendBytes(r, []byte(rkey))
+			batch.Col("trace", vec.KindString).AppendBytes(r, []byte(trace))
 			batch.Col("body", vec.KindString).AppendBytes(r, []byte(body))
 			times[r] = ts
 			ts += 1_000_000
@@ -81,6 +83,8 @@ func BenchmarkSkipByTopBound(b *testing.B) {
 		{"IntSkip", "sev", vec.KindInt, Value{Kind: vec.KindInt, Int: 21}},
 		{"IntAnySkip", "sev", KindAny, Value{Kind: vec.KindInt, Int: 21}},
 		{"FloatSkip", "lat", vec.KindFloat, Value{Kind: vec.KindFloat, Float: 900.0}},
+		{"StringSkip", "rkey", vec.KindString, Value{Kind: vec.KindString, Bytes: []byte("3lb0000700000")}},
+		{"StringAnySkip", "rkey", KindAny, Value{Kind: vec.KindString, Bytes: []byte("3lb0000700000")}},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
 			plan := &Sort{
@@ -99,7 +103,7 @@ func BenchmarkSkipByTopBound(b *testing.B) {
 				b.Fatal(err)
 			}
 			x := &execution{q: q, ords: map[*part.Part]int{p: 0}, rowTop: newRowTopState(q)}
-			x.rowTop.snap.Store(&topBoundSnap{worst: tc.worst, worstPlace: 1 << 16})
+			x.rowTop.snap.Store(newTopBoundSnap(tc.worst, 1<<16))
 			w := newWorker(x)
 			defer w.release()
 			w.open(p, &blk)
@@ -129,6 +133,8 @@ func BenchmarkFilterByTopBound(b *testing.B) {
 	for r := 0; r < rows; r++ {
 		batch.Col("sev", vec.KindInt).AppendInt(r, int64(rng.IntN(1000)))
 		batch.Col("lat", vec.KindFloat).AppendFloat(r, rng.Float64()*1000.0)
+		batch.Col("dict_s", vec.KindString).AppendBytes(r, []byte(fmt.Sprintf("k%03d", rng.IntN(200))))
+		batch.Col("flat_s", vec.KindString).AppendBytes(r, []byte(fmt.Sprintf("tr-%016x", rng.Uint64())))
 		times[r] = int64(r)
 	}
 	batch.AppendRows(times, 0)
@@ -171,6 +177,9 @@ func BenchmarkFilterByTopBound(b *testing.B) {
 		{"IntIndexed1pct", "sev", vec.KindInt, Value{Kind: vec.KindInt, Int: 990}, sel},
 		{"FloatDense1pct", "lat", vec.KindFloat, Value{Kind: vec.KindFloat, Float: 990.0}, nil},
 		{"FloatIndexed1pct", "lat", vec.KindFloat, Value{Kind: vec.KindFloat, Float: 990.0}, sel},
+		{"StringDictDense1pct", "dict_s", vec.KindString, Value{Kind: vec.KindString, Bytes: []byte("k198")}, nil},
+		{"StringFlatDense1pct", "flat_s", vec.KindString, Value{Kind: vec.KindString, Bytes: []byte("tr-fd00000000000000")}, nil},
+		{"StringFlatIndexed1pct", "flat_s", vec.KindString, Value{Kind: vec.KindString, Bytes: []byte("tr-fd00000000000000")}, sel},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
 			plan := &Sort{
@@ -186,7 +195,7 @@ func BenchmarkFilterByTopBound(b *testing.B) {
 				b.Fatal(err)
 			}
 			x := &execution{q: q, ords: map[*part.Part]int{p: 0}, rowTop: newRowTopState(q)}
-			x.rowTop.snap.Store(&topBoundSnap{worst: tc.worst, worstPlace: 1 << 44})
+			x.rowTop.snap.Store(newTopBoundSnap(tc.worst, 1<<44))
 			w := newWorker(x)
 			defer w.release()
 			w.open(p, &blk)
@@ -276,6 +285,21 @@ func BenchmarkTopNBoundScan(b *testing.B) {
 					},
 				},
 				By:    []Order{{Column: "rkey", Desc: true}},
+				Limit: 100,
+			},
+		},
+		{
+			name: "RandomStringDescHead100",
+			plan: &Sort{
+				Input: &Project{
+					Input: &Scan{},
+					Exprs: []Named{
+						{Name: "_time", Expr: Time()},
+						{Name: "trace", Expr: Col("trace", KindAny)},
+						{Name: "body", Expr: Col("body", KindAny)},
+					},
+				},
+				By:    []Order{{Column: "trace", Desc: true}},
 				Limit: 100,
 			},
 		},
