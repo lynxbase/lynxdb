@@ -127,6 +127,11 @@ const (
 	encTimed = 5
 	// encShared strings are codes of the part's dictionary of the path.
 	encShared = 6
+	// encSharedResidual strings store heavy hitters as codes 0..H-1 of the
+	// part's dictionary (H = d.Len()), mark singleton residual rows with code
+	// H, and follow the codes with a compressed string sub-chunk holding only
+	// those residual strings in row order.
+	encSharedResidual = 7
 )
 
 const (

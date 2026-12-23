@@ -108,7 +108,7 @@ func EstimateMergeBounds(srcs []*Part, lo, hi Bound, dictionary bool) (MergeEsti
 				out += size
 				// Fixed-width values, constants and dictionary entries have
 				// a per-value bound. Flat strings may vary arbitrarily.
-				if ref.enc == encFlat && (ref.Kind == vec.KindString || ref.Kind == vec.KindVariant) || ref.enc == encTimed {
+				if ref.enc == encFlat && (ref.Kind == vec.KindString || ref.Kind == vec.KindVariant) || ref.enc == encTimed || ref.enc == encSharedResidual {
 					variable += size
 				} else {
 					widest += (size + int64(ref.Count) - 1) / int64(ref.Count)
@@ -190,7 +190,7 @@ func (s *mergeSlot) include(b *Block, ref *ColumnRef, key, dictionary bool, widt
 	switch ref.enc {
 	case encConst:
 		expanded *= count
-	case encShared:
+	case encShared, encSharedResidual:
 		d, ok := b.part.Dictionary(ref.PathID)
 		if !ok {
 			return 0, ErrCorrupt
@@ -205,7 +205,15 @@ func (s *mergeSlot) include(b *Block, ref *ColumnRef, key, dictionary bool, widt
 				}
 				widths[d] = width
 			}
-			size = min(maxSectionSize, width*count)
+			if ref.enc == encSharedResidual {
+				if rc, rawLen, ok := b.sharedResidualDataSize(ref); ok {
+					size = min(maxSectionSize, width*int64(ref.Count-rc)+int64(rawLen))
+				} else {
+					size = min(maxSectionSize, width*count)
+				}
+			} else {
+				size = min(maxSectionSize, width*count)
+			}
 			expanded = size
 		}
 	case encDict:
@@ -252,6 +260,18 @@ func (d *Dictionary) widestEntry() (int64, error) {
 	}
 	if d.data == nil {
 		return d.widestEntryRemote(context.Background())
+	}
+	if d.compactExc {
+		off := d.slotsLen + d.excBitmapLen + 4
+		if !d.checked(off, 4) {
+			return 0, ErrCorrupt
+		}
+		maxLen := uint64(binary.LittleEndian.Uint32(d.data[off:]))
+		if maxLen > maxSectionSize {
+			return 0, ErrCorrupt
+		}
+
+		return max(int64(d.reader.stride), int64(maxLen)), nil
 	}
 	offset, length := d.slotsLen+4*uint64(d.exceptions), 4*(uint64(d.exceptions)+1)
 	if !d.checked(offset, length) {

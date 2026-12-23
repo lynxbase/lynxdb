@@ -1,6 +1,7 @@
 package part
 
 import (
+	"cmp"
 	"context"
 	"encoding/binary"
 	"slices"
@@ -77,13 +78,16 @@ func (d *Dictionary) fill(dst *vec.Column, codes []uint32, sparse bool, rows int
 	if err := d.ensureMeta(context.Background()); err != nil {
 		return err
 	}
+	if d.compactExc {
+		return d.fillCompactExc(dst, codes, sparse, rows)
+	}
 	if need := len(codes) * d.reader.stride; cap(dst.Data) < need {
 		dst.Data = make([]byte, 0, need)
 	}
 	data := dst.Data[:0]
 	dst.Offsets = grow(dst.Offsets, rows+1)
 	offsets := dst.Offsets
-	if d.liveLen == 0 && len(codes) <= rows && (d.readAhead == nil || d.asked.Load()) {
+	if d.liveLen == 0 && d.exceptions == 0 && len(codes) <= rows && (d.readAhead == nil || d.asked.Load()) {
 		// The strings lie all over the dictionary, each a miss of the
 		// processor's cache. Reading a word at either end of every slot
 		// first, into memory that the offsets take below, lets the misses
@@ -134,6 +138,9 @@ func (d *Dictionary) fill(dst *vec.Column, codes []uint32, sparse bool, rows int
 			if !d.checked(at, min(span, d.slotsLen-at)) {
 				return ErrCorrupt
 			}
+			if cap(data)-start < stride {
+				data = slices.Grow(data, stride)
+			}
 			data = data[:start+stride]
 			r.put(data[start:], i, i+1)
 		} else {
@@ -143,6 +150,113 @@ func (d *Dictionary) fill(dst *vec.Column, codes []uint32, sparse bool, rows int
 			}
 		}
 		prev, from, to = code, start, len(data)
+	}
+	if len(data) > maxSectionSize {
+		return ErrCorrupt
+	}
+	offsets[rows] = uint32(len(data))
+	dst.Data, dst.Layout = data, vec.Flat
+
+	return nil
+}
+
+// fillCompactExc decodes codes from a compact-exception dictionary, resolving
+// referenced exception strings in sorted exception-page order so every touched
+// 16 KiB exception page is decompressed at most once per block.
+func (d *Dictionary) fillCompactExc(dst *vec.Column, codes []uint32, sparse bool, rows int) error {
+	holes := d.liveLen != 0
+	if holes && !d.checkedLive() {
+		return ErrCorrupt
+	}
+	if !d.checkedExcBitmap() {
+		return ErrCorrupt
+	}
+	n := len(codes)
+	if need := n * d.reader.stride; cap(dst.Data) < need {
+		dst.Data = make([]byte, 0, need)
+	}
+	dst.Offsets = grow(dst.Offsets, rows+1)
+	offsets := dst.Offsets
+
+	type excRef struct {
+		excIdx uint32
+		pos    uint32
+	}
+	slotOrExc := make([]uint32, n)
+	var excRefs []excRef
+	for k, code := range codes {
+		i, ok := int(code), int(code) < d.stored
+		if holes {
+			i, ok = d.rank(code)
+		}
+		if !ok {
+			return ErrCorrupt
+		}
+		isExc, rank := d.excRankUnchecked(i)
+		if isExc {
+			excRefs = append(excRefs, excRef{excIdx: uint32(rank), pos: uint32(k)})
+		} else {
+			packedIdx := i - rank
+			if packedIdx < 0 || packedIdx >= d.reader.count {
+				return ErrCorrupt
+			}
+			slotOrExc[k] = uint32(packedIdx)
+		}
+	}
+
+	var excData []byte
+	var excOffs []uint32
+	if len(excRefs) > 0 {
+		slices.SortFunc(excRefs, func(a, b excRef) int { return cmp.Compare(a.excIdx, b.excIdx) })
+		cur := excPageCursors.Get().(*excPageCursor)
+		defer putExcCursor(cur)
+		excOffs = append(excOffs, 0)
+		var uniq uint32
+		for idx, er := range excRefs {
+			if idx == 0 || er.excIdx != excRefs[idx-1].excIdx {
+				var err error
+				excData, err = d.exceptionCompact(excData, int(er.excIdx), cur)
+				if err != nil {
+					return err
+				}
+				excOffs = append(excOffs, uint32(len(excData)))
+				uniq++
+			}
+			slotOrExc[er.pos] = ^(uniq - 1)
+		}
+	}
+
+	r, stride := &d.reader, d.reader.stride
+	slot, span := uint64(r.slot), uint64(r.slot+7)/8+8
+	data := dst.Data[:0]
+	next := 0
+	for row := 0; row < rows; row++ {
+		offsets[row] = uint32(len(data))
+		if sparse && !dst.Valid.Get(row) {
+			continue
+		}
+		v := slotOrExc[next]
+		next++
+		if int32(v) < 0 {
+			u := ^v
+			data = append(data, excData[excOffs[u]:excOffs[u+1]]...)
+		} else {
+			packedIdx := int(v)
+			if r.slot > 0 {
+				at := uint64(packedIdx) * slot >> 3
+				if !d.checked(at, min(span, d.slotsLen-at)) {
+					return ErrCorrupt
+				}
+			} else if !d.checked(0, d.slotsLen) {
+				return ErrCorrupt
+			}
+			start := len(data)
+			if cap(data)-start < stride {
+				data = slices.Grow(data, stride)
+			}
+			data = data[:start+stride]
+			r.put(data[start:], packedIdx, packedIdx+1)
+		}
 	}
 	if len(data) > maxSectionSize {
 		return ErrCorrupt
@@ -252,6 +366,9 @@ func (b *Block) pickCodes(values []uint32, src []byte, count int, limit uint64) 
 // about to read several such columns asks for all of them first, so that
 // their pages come together and not column after column.
 func (b *Block) AheadRows(ref *ColumnRef, rows []uint32) error {
+	if ref.SharedResidual() {
+		return b.aheadSharedResidualRows(ref, rows)
+	}
 	if !ref.Shared() {
 		return nil
 	}
@@ -315,6 +432,9 @@ func (b *Block) DecodeRows(ref *ColumnRef, rows []uint32, dst *vec.Column) error
 				return b.decodePackedRows(ref, rows, dst, body, rawLen, ref.Count, nil)
 			}
 		}
+	}
+	if ref.SharedResidual() {
+		return b.decodeSharedResidualRows(ref, rows, dst)
 	}
 	if !ref.Shared() {
 		return b.Decode(ref, dst)

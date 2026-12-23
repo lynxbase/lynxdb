@@ -294,7 +294,7 @@ func (e *ColumnExplain) explainBlock(w *Writer, b *Block, ref *ColumnRef, c *shr
 		return
 	}
 	e.Smallest[best]++
-	if storedSize := b.storedBytes(ref); storedSize > smallest && ref.enc != encShared {
+	if storedSize := b.storedBytes(ref); storedSize > smallest && ref.enc != encShared && ref.enc != encSharedResidual {
 		e.Lost[lostReason(stored, best, sizes, s.reason, dictOK, stride > 0 && !w.dict.fewRepeats(c))]++
 	}
 }

@@ -344,6 +344,12 @@ func openAt(buf []byte, baseOff, totalSize uint64, budget *mem.Budget) (*Part, e
 	if tr.incompatFlags&IncompatPartDict != 0 && !has[secDictionaries] {
 		return nil, ErrCorrupt
 	}
+	if tr.incompatFlags&IncompatSharedResidual != 0 && tr.incompatFlags&IncompatPartDict == 0 {
+		return nil, ErrCorrupt
+	}
+	if tr.incompatFlags&IncompatCompactDictExceptions != 0 && tr.incompatFlags&IncompatPartDict == 0 {
+		return nil, ErrCorrupt
+	}
 	if tr.incompatFlags&IncompatGroupWordIndex != 0 && !has[secFilters] {
 		return nil, ErrCorrupt
 	}
@@ -4301,6 +4307,10 @@ func (b *Block) decodeBytes(ref *ColumnRef, chunk []byte, sparse bool, rows int,
 		if ref.Kind == vec.KindString {
 			return b.decodeShared(ref, chunk, sparse, rows, dst)
 		}
+	case encSharedResidual:
+		if ref.Kind == vec.KindString && b.part.incompatFlags&IncompatSharedResidual != 0 {
+			return b.decodeSharedResidual(ref, chunk, sparse, rows, dst)
+		}
 	}
 
 	return ErrCorrupt
@@ -4319,6 +4329,16 @@ func (b *Block) dataSize(ref *ColumnRef) uint32 {
 		return b.timedDataSize(ref)
 	case encShared:
 		if d, ok := b.part.Dictionary(ref.PathID); ok {
+			return uint32(ref.Count * d.reader.stride)
+		}
+
+		return 0
+	case encSharedResidual:
+		if d, ok := b.part.Dictionary(ref.PathID); ok {
+			if rc, rawLen, ok := b.sharedResidualDataSize(ref); ok {
+				return uint32(uint64(ref.Count-rc)*uint64(d.reader.stride) + uint64(rawLen))
+			}
+
 			return uint32(ref.Count * d.reader.stride)
 		}
 
@@ -4736,6 +4756,9 @@ func (b *Block) FindEqual(ref *ColumnRef, want []byte, dst []uint32) ([]uint32, 
 	}
 	if ref.Kind == vec.KindString && ref.enc == encShared {
 		return b.findShared(ref, want, dst)
+	}
+	if ref.Kind == vec.KindString && ref.enc == encSharedResidual && b.part.incompatFlags&IncompatSharedResidual != 0 {
+		return b.findSharedResidual(ref, want, dst)
 	}
 	if ref.Kind != vec.KindString || (ref.enc != encFlat && ref.enc != encDict) {
 		return dst, false, nil

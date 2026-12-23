@@ -77,9 +77,18 @@ const (
 	// maxDictStride bounds the length of packed strings, so that one is
 	// compared in a buffer on the stack.
 	maxDictStride = 255
-	// maxDictOthers bounds the strings kept as they are: one in this many
-	// of the packed ones, and a few whatever their number.
-	maxDictOthers = 64
+	// maxDictOthers bounds the strings kept as exceptions: up to as many
+	// exceptions as packed strings (plus a small floor) so multi-collection
+	// identifier columns share one dictionary without wasting slot bits.
+	maxDictOthers = 1
+	// Dictionary exception layout modes stored in the 1-byte lead field of
+	// SEC_DICTIONARIES.
+	dictLeadNone    = 0 // no exceptions
+	dictLeadInline  = 1 // legacy inline 1-bit exception flag in each slot + raw exception bytes
+	dictLeadCompact = 2 // separate rank-indexed isException bitmap + paged compressed exception payloads
+	// Target uncompressed bytes and max strings per compressed exception page.
+	excPageBytes      = 16 << 10
+	excPageMaxEntries = 4096
 )
 
 type dictFence struct {
@@ -104,6 +113,8 @@ type Dictionary struct {
 	slotsLen, exceptLen, liveLen, dataLen uint64
 	metaTailOff, metaTailLen              uint64
 	hasMetaTail                           bool
+	compactExc                            bool
+	excBitmapLen                          uint64
 	exceptions                            int
 	head                                  []byte
 	data                                  []byte
@@ -179,7 +190,9 @@ func (p *Part) readDictionaries(r *reader, limit uint64) bool {
 			metaTailOff, metaTailLen = r.uvarint(), r.uvarint()
 		}
 		if r.bad || id >= uint64(len(p.paths)) || p.dicts[id] != nil || stored == 0 || stored > codes || codes > 1<<32-1 ||
-			exceptions > stored || d.slotsLen > limit || d.exceptLen > limit-d.slotsLen || lead[0] > 1 || (exceptions > 0 && lead[0] == 0) {
+			exceptions > stored || d.slotsLen > limit || d.exceptLen > limit-d.slotsLen || lead[0] > dictLeadCompact ||
+			(exceptions > 0 && lead[0] == dictLeadNone) ||
+			(lead[0] == dictLeadCompact && (exceptions == 0 || p.incompatFlags&IncompatCompactDictExceptions == 0)) {
 			return false
 		}
 		d.pathID, d.codes, d.stored, d.exceptions = uint32(id), int(codes), int(stored), int(exceptions)
@@ -188,9 +201,25 @@ func (p *Part) readDictionaries(r *reader, limit uint64) bool {
 		if err != nil || len(rest) != 0 || d.reader.stride > maxDictStride {
 			return false
 		}
-		d.reader.lead = int(lead[0])
-		d.reader.slot = d.reader.bitsPerString + d.reader.lead
-		d.reader.count = d.stored
+		if lead[0] == dictLeadCompact {
+			d.compactExc = true
+			d.reader.lead = 0
+			d.reader.slot = d.reader.bitsPerString
+			packed := stored - exceptions
+			d.reader.count = int(packed)
+			d.excBitmapLen = 8*((stored+63)/64) + 4*(stored/liveBlock+1)
+			if d.slotsLen != (packed*uint64(d.reader.slot)+7)/8+8 || d.exceptLen < d.excBitmapLen+24 {
+				return false
+			}
+		} else {
+			d.reader.lead = int(lead[0])
+			d.reader.slot = d.reader.bitsPerString + d.reader.lead
+			d.reader.count = d.stored
+			if d.reader.slot == 0 || d.slotsLen != (stored*uint64(d.reader.slot)+7)/8+8 ||
+				(exceptions == 0) != (d.exceptLen == 0) || (exceptions > 0 && d.exceptLen < 8*exceptions+4) {
+				return false
+			}
+		}
 		if stored < codes {
 			d.liveLen = 8*((codes+63)/64) + 4*(codes/liveBlock+1)
 		}
@@ -199,9 +228,7 @@ func (p *Part) readDictionaries(r *reader, limit uint64) bool {
 		}
 		d.dataLen = d.slotsLen + d.exceptLen + d.liveLen
 		crcLen := d.crcTableLen()
-		if d.reader.slot == 0 || d.slotsLen != (stored*uint64(d.reader.slot)+7)/8+8 ||
-			(exceptions == 0) != (d.exceptLen == 0) || (exceptions > 0 && d.exceptLen < 8*exceptions+4) ||
-			d.off < headerSize || d.off > limit || d.dataLen > limit-d.off {
+		if d.off < headerSize || d.off > limit || d.dataLen > limit-d.off {
 			return false
 		}
 		if hasMetaTail {
@@ -648,7 +675,7 @@ func (d *Dictionary) aheadOf(codes []uint32, spans [][2]uint32) [][2]uint32 {
 
 		return spans
 	}
-	if d.liveLen == 0 && d.slotsLen > dictMacroPageBytes {
+	if d.liveLen == 0 && !d.compactExc && d.slotsLen > dictMacroPageBytes {
 		macro := d.fenceMacroSize()
 		totalMacros := (d.slotsLen + macro - 1) / macro
 		threshold := max(uint64(1), uint64(float64(totalMacros)*d.wholeDictRatio()))
@@ -681,6 +708,9 @@ func (d *Dictionary) aheadOf(codes []uint32, spans [][2]uint32) [][2]uint32 {
 	gapPages := uint32(max(1, d.dictCoalesceGap()/dictPage))
 	spans = spans[:0]
 	add := func(off, n uint64) {
+		if n == 0 {
+			return
+		}
 		for pg := off / dictPage; pg <= (off+n-1)/dictPage && pg < uint64(len(d.sound))*64; pg++ {
 			if bit := uint64(1) << (pg & 63); (d.sound[pg>>6].Load()|d.wanted[pg>>6].Load())&bit == 0 {
 				d.wanted[pg>>6].Or(bit)
@@ -716,6 +746,23 @@ func (d *Dictionary) aheadOf(codes []uint32, spans [][2]uint32) [][2]uint32 {
 		}
 		ask()
 	}
+	if d.compactExc {
+		add(d.slotsLen, d.excBitmapLen)
+		ask()
+		span := uint64(d.reader.slot+7)/8 + 8
+		for _, code := range codes {
+			if i, err := d.index(code); err == nil {
+				isExc, rank, ok := d.excRank(i)
+				if ok && !isExc && d.reader.slot > 0 {
+					at := uint64(i-rank) * uint64(d.reader.slot) >> 3
+					add(at, min(span, d.slotsLen-at))
+				}
+			}
+		}
+		ask()
+
+		return spans
+	}
 	span := uint64(d.reader.slot+7)/8 + 8
 	for _, code := range codes {
 		if i, err := d.index(code); err == nil {
@@ -734,7 +781,7 @@ func (d *Dictionary) prefetchRemoteCodes(codes []uint32) {
 
 		return
 	}
-	if d.liveLen != 0 {
+	if d.liveLen != 0 || d.compactExc {
 		if float64(uint64(len(codes))*d.macroPageSize()) >= float64(d.dataLen)*d.wholeDictRatio() {
 			d.ahead()
 		}
@@ -834,6 +881,23 @@ func (d *Dictionary) AppendOdd(dst, codes []uint32) ([]uint32, error) {
 	if d.data == nil {
 		return d.appendOddRemote(context.Background(), dst, codes)
 	}
+	if d.compactExc {
+		if !d.checkedExcBitmap() {
+			return dst, ErrCorrupt
+		}
+		bm := d.data[d.slotsLen : d.slotsLen+d.excBitmapLen]
+		for _, code := range codes {
+			i, err := d.index(code)
+			if err != nil {
+				return dst, err
+			}
+			if binary.LittleEndian.Uint64(bm[8*(uint64(i)>>6):])>>(uint(i)&63)&1 != 0 {
+				dst = append(dst, code)
+			}
+		}
+
+		return dst, nil
+	}
 	base := d.slotsLen
 	if !d.checked(base, 4*count) {
 		return dst, ErrCorrupt
@@ -914,6 +978,9 @@ func (d *Dictionary) recheck() {
 
 // entry appends stored string i to dst.
 func (d *Dictionary) entry(dst []byte, i int) ([]byte, error) {
+	if d.compactExc {
+		return d.entryCompact(dst, i, nil)
+	}
 	r := &d.reader
 	bit := uint64(i) * uint64(r.slot)
 	at := bit >> 3
@@ -1251,6 +1318,9 @@ func (d *Dictionary) valueRemoteMacro(ctx context.Context, dst []byte, code uint
 		bv.Release()
 		i = int(n) + bits.OnesCount64(w&(1<<(code&63)-1))
 	}
+	if d.compactExc {
+		return d.valueCompactRemoteMacro(ctx, dst, i)
+	}
 	r := d.reader
 	bit := uint64(i) * uint64(r.slot)
 	at := bit >> 3
@@ -1447,28 +1517,57 @@ func (d *Dictionary) Find(value []byte) (code uint32, ok bool, err error) {
 		case fenceRange:
 			lo, hi = loEntry, hiEntry
 			if lo < hi && d.readAhead != nil && !d.asked.Load() {
-				slotBits := uint64(d.reader.slot)
-				slotSpan := uint64(d.reader.slot+7)/8 + 8
-				firstByte := (uint64(lo) * slotBits) >> 3
-				lastEnd := min(((uint64(hi-1)*slotBits)>>3)+slotSpan, d.slotsLen)
-				firstPg := firstByte / dictPage
-				lastPg := (lastEnd - 1) / dictPage
-				if bit := uint64(1) << (firstPg & 63); (d.sound[firstPg>>6].Load()|d.wanted[firstPg>>6].Load())&bit == 0 {
-					for pg := firstPg; pg <= lastPg && pg < uint64(len(d.wanted))*64; pg++ {
-						d.wanted[pg>>6].Or(1 << (pg & 63))
+				if d.compactExc {
+					loExc, ok1 := d.excRankBefore(lo)
+					hiExc, ok2 := d.excRankBefore(hi)
+					if ok1 && ok2 && d.reader.slot > 0 {
+						loPacked, hiPacked := lo-loExc, hi-hiExc
+						if hiPacked > loPacked {
+							slotBits := uint64(d.reader.slot)
+							slotSpan := uint64(d.reader.slot+7)/8 + 8
+							firstByte := (uint64(loPacked) * slotBits) >> 3
+							lastEnd := min(((uint64(hiPacked-1)*slotBits)>>3)+slotSpan, d.slotsLen)
+							firstPg := firstByte / dictPage
+							lastPg := (lastEnd - 1) / dictPage
+							if bit := uint64(1) << (firstPg & 63); (d.sound[firstPg>>6].Load()|d.wanted[firstPg>>6].Load())&bit == 0 {
+								for pg := firstPg; pg <= lastPg && pg < uint64(len(d.wanted))*64; pg++ {
+									d.wanted[pg>>6].Or(1 << (pg & 63))
+								}
+								pinStart := firstPg * dictPage
+								pinEnd := min((lastPg+1)*dictPage, d.dataLen)
+								d.readAhead(int(d.off+pinStart), int(pinEnd-pinStart))
+							}
+						}
 					}
-					pinStart := firstPg * dictPage
-					pinEnd := min((lastPg+1)*dictPage, d.dataLen)
-					d.readAhead(int(d.off+pinStart), int(pinEnd-pinStart))
+				} else {
+					slotBits := uint64(d.reader.slot)
+					slotSpan := uint64(d.reader.slot+7)/8 + 8
+					firstByte := (uint64(lo) * slotBits) >> 3
+					lastEnd := min(((uint64(hi-1)*slotBits)>>3)+slotSpan, d.slotsLen)
+					firstPg := firstByte / dictPage
+					lastPg := (lastEnd - 1) / dictPage
+					if bit := uint64(1) << (firstPg & 63); (d.sound[firstPg>>6].Load()|d.wanted[firstPg>>6].Load())&bit == 0 {
+						for pg := firstPg; pg <= lastPg && pg < uint64(len(d.wanted))*64; pg++ {
+							d.wanted[pg>>6].Or(1 << (pg & 63))
+						}
+						pinStart := firstPg * dictPage
+						pinEnd := min((lastPg+1)*dictPage, d.dataLen)
+						d.readAhead(int(d.off+pinStart), int(pinEnd-pinStart))
+					}
 				}
 			}
 		}
 	}
 	buf := findBuffers.Get().(*[]byte)
 	defer findBuffers.Put(buf)
+	var cur *excPageCursor
+	if d.compactExc {
+		cur = excPageCursors.Get().(*excPageCursor)
+		defer putExcCursor(cur)
+	}
 	for lo < hi {
 		mid := int(uint(lo+hi) >> 1)
-		if *buf, err = d.entry((*buf)[:0], mid); err != nil {
+		if *buf, err = d.entryCached((*buf)[:0], mid, cur); err != nil {
 			return 0, false, err
 		}
 		switch c := bytes.Compare(*buf, value); {
@@ -1516,6 +1615,9 @@ func (d *Dictionary) FindContext(ctx context.Context, value []byte) (code uint32
 	}
 	if loEntry >= hiEntry {
 		return 0, false, nil
+	}
+	if d.compactExc {
+		return d.findCompactRemote(ctx, value, loEntry, hiEntry)
 	}
 	slotBits := uint64(d.reader.slot)
 	slotSpan := uint64(d.reader.slot+7)/8 + 8
@@ -1665,6 +1767,8 @@ func (d *Dictionary) initBoundView(dst *Dictionary, data []byte) {
 	dst.metaTailOff = d.metaTailOff
 	dst.metaTailLen = d.metaTailLen
 	dst.hasMetaTail = d.hasMetaTail
+	dst.compactExc = d.compactExc
+	dst.excBitmapLen = d.excBitmapLen
 	dst.exceptions = d.exceptions
 	dst.head = d.head
 	dst.data = data
@@ -1714,7 +1818,7 @@ func (d *Dictionary) shouldPinWholeData(codes []uint32) bool {
 	if uint64(len(codes)) < threshold {
 		return false
 	}
-	if d.liveLen != 0 || totalMacros > 4096 {
+	if d.liveLen != 0 || d.compactExc || totalMacros > 4096 {
 		return float64(uint64(len(codes))*macro) >= float64(d.dataLen)*d.wholeDictRatio()
 	}
 	var seen [64]uint64
@@ -1811,6 +1915,14 @@ func (d *Dictionary) resolveCodesRemote(ctx context.Context, codes []uint32) (re
 			uniqIdx = append(uniqIdx, p.idx)
 		}
 		codePos[p.pos] = uint32(len(uniqIdx) - 1)
+	}
+	if d.compactExc {
+		valData, valOffs, err := d.resolveCompactUniqueRemote(ctx, uniqIdx)
+		if err != nil {
+			return resolvedDictValues{}, err
+		}
+
+		return resolvedDictValues{data: valData, offs: valOffs, codePos: codePos}, nil
 	}
 
 	macro := max(d.macroPageSize(), dictPage)
@@ -1972,6 +2084,53 @@ func (d *Dictionary) appendOddRemote(ctx context.Context, dst, codes []uint32) (
 	if err := d.ensureMeta(ctx); err != nil {
 		return dst, err
 	}
+	if d.compactExc {
+		bm, bv, err := d.pinDictSlice(ctx, d.slotsLen, d.excBitmapLen)
+		if err != nil {
+			return dst, err
+		}
+		defer bv.Release()
+		var liveBytes []byte
+		var lv SectionView
+		if d.liveLen != 0 {
+			liveBytes, lv, err = d.pinDictSlice(ctx, d.slotsLen+d.exceptLen, d.liveLen)
+			if err != nil {
+				return dst, err
+			}
+			defer lv.Release()
+		}
+		words := uint64((d.codes + 63) / 64)
+		beforeBase := 8 * words
+		for _, code := range codes {
+			var i int
+			if d.liveLen == 0 {
+				if int(code) >= d.stored {
+					return dst, ErrCorrupt
+				}
+				i = int(code)
+			} else {
+				if int(code) >= d.codes {
+					return dst, ErrCorrupt
+				}
+				word := uint64(code) >> 6
+				w := binary.LittleEndian.Uint64(liveBytes[8*word:])
+				if w>>(code&63)&1 == 0 {
+					return dst, ErrCorrupt
+				}
+				block := uint64(code) / liveBlock
+				rank := uint64(binary.LittleEndian.Uint32(liveBytes[beforeBase+4*block:]))
+				for k := block * (liveBlock / 64); k < word; k++ {
+					rank += uint64(bits.OnesCount64(binary.LittleEndian.Uint64(liveBytes[8*k:])))
+				}
+				i = int(rank) + bits.OnesCount64(w&(1<<(code&63)-1))
+			}
+			if binary.LittleEndian.Uint64(bm[8*(uint64(i)>>6):])>>(uint(i)&63)&1 != 0 {
+				dst = append(dst, code)
+			}
+		}
+
+		return dst, nil
+	}
 	count := uint64(d.exceptions)
 	numbers, nv, err := d.pinDictSlice(ctx, d.slotsLen, 4*count)
 	if err != nil {
@@ -2041,6 +2200,20 @@ func (d *Dictionary) widestEntryRemote(ctx context.Context) (int64, error) {
 	}
 	if err := d.ensureMeta(ctx); err != nil {
 		return 0, err
+	}
+	if d.compactExc {
+		off := d.slotsLen + d.excBitmapLen + 4
+		b, bv, err := d.pinDictSlice(ctx, off, 4)
+		if err != nil {
+			return 0, err
+		}
+		maxLen := uint64(binary.LittleEndian.Uint32(b))
+		bv.Release()
+		if maxLen > maxSectionSize {
+			return 0, ErrCorrupt
+		}
+
+		return max(int64(d.reader.stride), int64(maxLen)), nil
 	}
 	count := uint64(d.exceptions)
 	endsOff := d.slotsLen + 4*count
@@ -2157,7 +2330,7 @@ type packLayout struct {
 
 // set lays out the packing of the strings that s has seen and reports
 // whether they pack: when the bytes that differ between them come from at
-// most 64 symbols and few of the strings are of another length.
+// most 64 symbols and at least half of the strings share the modal length.
 func (l *packLayout) set(s *entryStats) bool {
 	if s.packed == 0 || s.stride > maxDictStride || s.others > s.packed/maxDictOthers+16 {
 		return false
@@ -2183,9 +2356,9 @@ func (l *packLayout) set(s *entryStats) bool {
 	}
 	// One string alone has no byte that differs, and a head needs a symbol.
 	n = max(n, 1)
-	l.stride, l.bits, l.lead = s.stride, 0, 0
+	l.stride, l.bits, l.lead = s.stride, 0, dictLeadNone
 	if s.others > 0 {
-		l.lead = 1
+		l.lead = dictLeadCompact
 	}
 	l.head = binary.AppendUvarint(l.head[:0], uint64(s.stride))
 	l.head = append(l.head, byte(n))
@@ -2202,22 +2375,34 @@ func (l *packLayout) set(s *entryStats) bool {
 	}
 	l.steps = packSchedule(l.steps[:0], l.varPos, l.bases, l.widths)
 
-	return l.bits+l.lead > 0
+	return l.bits > 0 || l.lead > 0
 }
 
-// size returns the bytes of a dictionary of this layout that stores
-// stored strings, others of them in otherBytes bytes as they are, and that
+// size returns the estimated bytes of a dictionary of this layout that stores
+// stored strings, others of them in otherBytes bytes as exceptions, and that
 // has codes codes.
 func (l *packLayout) size(stored, others, otherBytes, codes uint64) uint64 {
-	slots := (stored*uint64(l.bits+l.lead)+7)/8 + 8
+	var packed uint64
+	if others < stored {
+		packed = stored - others
+	}
+	slots := (packed*uint64(l.bits)+7)/8 + 8
 	n := slots
 	if others > 0 {
-		n += 8*others + 4 + otherBytes
+		// Rank-indexed isException bitmap + excBefore prefix popcounts.
+		n += 8*((stored+63)/64) + 4*(stored/liveBlock+1)
+		// Exception page directory + compressed exception pages.
+		pages := otherBytes/excPageBytes + 1
+		compressed := otherBytes
+		if otherBytes >= minCompressSize {
+			compressed = otherBytes * 3 / 5
+		}
+		n += 8 + 8*(pages+1) + compressed
 	}
 	if stored < codes {
 		n += 8*((codes+63)/64) + 4*(codes/liveBlock+1)
 	}
-	fences := (slots/dictMacroPageBytes + 1) * uint64(min(l.stride, 32)+6)
+	fences := ((slots+otherBytes)/dictMacroPageBytes + 1) * uint64(min(l.stride, 32)+6)
 
 	return n + 4*((n+dictPage-1)/dictPage) + fences + dictMetaTrailerLen
 }
@@ -2227,36 +2412,52 @@ func (l *packLayout) size(stored, others, otherBytes, codes uint64) uint64 {
 type dictWriter struct {
 	w *Writer
 	l *packLayout
-	// chunk holds the slots of the last strings, n of them, until dictChunk
-	// are packed; pending the bytes of sections that are not written yet and
-	// sums the checksums of the pages that are.
+	// chunk holds the packed slots of the last modal-length strings, n of them,
+	// until dictChunk are packed; pending holds section bytes not written yet
+	// and sums the checksums of written 4 KiB pages.
 	chunk   []byte
 	n       int
 	stored  uint64
 	pending []byte
 	sums    []byte
 	dataLen uint64
-	// Streaming front-coded fence index state built alongside slot writes.
+	// Streaming front-coded fence index state built alongside slot and exception writes.
 	bitOff       uint64
 	nextFenceBit uint64
+	excBytes     uint64
+	nextExcFence uint64
 	fenceCount   uint32
 	fenceBuf     []byte
 	prevFence    []byte
-	// The strings kept as they are: their numbers, where each ends among
-	// their bytes, and the bytes.
-	others    []uint32
-	otherEnds []uint32
-	otherData []byte
+	// Compact exception state: rank-indexed isException bitmap and streamed
+	// compressed 16 KiB exception pages.
+	exceptions    uint64
+	maxExcLen     uint32
+	isExc         vec.Bitmap
+	excPageCount  uint32
+	excPageLens   []byte
+	excPageData   []byte
+	excPageRaw    []byte
+	excZbuf       []byte
+	excPageFirsts []uint32
+	excPageEnds   []uint32
+	excPayloads   []byte
 }
 
 func (dw *dictWriter) begin(w *Writer, l *packLayout) {
 	dw.w, dw.l, dw.n, dw.stored, dw.dataLen = w, l, 0, 0, 0
-	dw.bitOff, dw.nextFenceBit, dw.fenceCount = 0, 0, 0
-	dw.chunk = growBytes(dw.chunk, dictChunk*(l.bits+l.lead)/8+8)
+	dw.bitOff, dw.nextFenceBit, dw.excBytes, dw.nextExcFence, dw.fenceCount = 0, 0, 0, 0, 0
+	dw.chunk = growBytes(dw.chunk, dictChunk*l.bits/8+8)
 	clear(dw.chunk)
 	dw.pending, dw.sums = dw.pending[:0], dw.sums[:0]
 	dw.fenceBuf, dw.prevFence = dw.fenceBuf[:0], dw.prevFence[:0]
-	dw.others, dw.otherEnds, dw.otherData = dw.others[:0], dw.otherEnds[:0], dw.otherData[:0]
+	dw.exceptions, dw.maxExcLen, dw.excPageCount = 0, 0, 0
+	clear(dw.isExc)
+	dw.isExc = dw.isExc[:0]
+	dw.excPageLens, dw.excPageData, dw.excPageRaw = dw.excPageLens[:0], dw.excPageData[:0], dw.excPageRaw[:0]
+	dw.excPageFirsts = append(dw.excPageFirsts[:0], 0)
+	dw.excPageEnds = append(dw.excPageEnds[:0], 0)
+	dw.excPayloads = dw.excPayloads[:0]
 }
 
 func commonPrefixLen(a, b []byte) int {
@@ -2283,47 +2484,83 @@ func (dw *dictWriter) recordFence(val []byte) {
 	dw.fenceCount++
 }
 
+func (dw *dictWriter) flushExcPage() {
+	if dw.excPageCount == 0 {
+		return
+	}
+	dw.excPageRaw = append(dw.excPageRaw[:0], dw.excPageLens...)
+	dw.excPageRaw = append(dw.excPageRaw, dw.excPageData...)
+	dw.excPayloads = dw.w.values.appendBlob(dw.excPayloads, dw.excPageRaw, &dw.excZbuf)
+	dw.excPageFirsts = append(dw.excPageFirsts, uint32(dw.exceptions))
+	dw.excPageEnds = append(dw.excPageEnds, uint32(len(dw.excPayloads)))
+	dw.excPageLens = dw.excPageLens[:0]
+	dw.excPageData = dw.excPageData[:0]
+	dw.excPageCount = 0
+}
+
 // add stores the next string.
 func (dw *dictWriter) add(val []byte) {
 	l := dw.l
-	slotBits := uint64(l.bits + l.lead)
-	if dw.bitOff >= dw.nextFenceBit {
+	if dw.stored == 0 || dw.bitOff >= dw.nextFenceBit || (l.lead == dictLeadCompact && dw.excBytes >= dw.nextExcFence) {
 		dw.recordFence(val)
 		dw.nextFenceBit = ((dw.bitOff>>3)/dictMacroPageBytes + 1) * (dictMacroPageBytes << 3)
+		dw.nextExcFence = (dw.excBytes/dictMacroPageBytes + 1) * dictMacroPageBytes
 	}
-	dw.bitOff += slotBits
-	bitPos := dw.n * (l.bits + l.lead)
-	out := dw.chunk
 	if len(val) != l.stride {
-		if l.lead == 0 && dw.w.err == nil {
+		if l.lead == dictLeadNone && dw.w.err == nil {
 			// The layout was made for other strings than it is given.
 			dw.w.err = errShared
 		}
-		out[bitPos>>3] |= 1 << (bitPos & 7)
-		dw.others = append(dw.others, uint32(dw.stored))
-		dw.otherData = append(dw.otherData, val...)
-		dw.otherEnds = append(dw.otherEnds, uint32(len(dw.otherData)))
-	} else {
-		bitPos += l.lead
-		code := &l.code
-		for _, step := range l.steps {
-			var v uint64
-			if step.width != 0 {
-				b := val[step.at : step.at+8 : step.at+8]
-				v = uint64(code[b[0]]) | uint64(code[b[1]])<<8 | uint64(code[b[2]])<<16 | uint64(code[b[3]])<<24 |
-					uint64(code[b[4]])<<32 | uint64(code[b[5]])<<40 | uint64(code[b[6]])<<48 | uint64(code[b[7]])<<56
-				v = squeeze(v-step.base, uint(step.width))
+		need := vec.BitmapWords(int(dw.stored) + 1)
+		if len(dw.isExc) < need {
+			oldLen := len(dw.isExc)
+			target := max(need, oldLen*2)
+			if cap(dw.isExc) < target {
+				next := make(vec.Bitmap, target)
+				copy(next, dw.isExc)
+				dw.isExc = next
 			} else {
-				shift := uint(0)
-				for k := step.first; k < step.first+step.count; k++ {
-					v |= uint64(code[val[l.varPos[k]]]-l.bases[k]) << shift
-					shift += uint(l.widths[k])
-				}
+				dw.isExc = dw.isExc[:target]
+				clear(dw.isExc[oldLen:])
 			}
-			word := out[bitPos>>3:]
-			binary.LittleEndian.PutUint64(word, binary.LittleEndian.Uint64(word)|v<<(bitPos&7))
-			bitPos += step.bits
 		}
+		dw.isExc.Set(int(dw.stored))
+		dw.exceptions++
+		dw.excBytes += uint64(len(val))
+		if uint32(len(val)) > dw.maxExcLen {
+			dw.maxExcLen = uint32(len(val))
+		}
+		dw.excPageLens = binary.AppendUvarint(dw.excPageLens, uint64(len(val)))
+		dw.excPageData = append(dw.excPageData, val...)
+		dw.excPageCount++
+		if len(dw.excPageData) >= excPageBytes || dw.excPageCount >= excPageMaxEntries {
+			dw.flushExcPage()
+		}
+		dw.stored++
+
+		return
+	}
+	dw.bitOff += uint64(l.bits)
+	bitPos := dw.n * l.bits
+	out := dw.chunk
+	code := &l.code
+	for _, step := range l.steps {
+		var v uint64
+		if step.width != 0 {
+			b := val[step.at : step.at+8 : step.at+8]
+			v = uint64(code[b[0]]) | uint64(code[b[1]])<<8 | uint64(code[b[2]])<<16 | uint64(code[b[3]])<<24 |
+				uint64(code[b[4]])<<32 | uint64(code[b[5]])<<40 | uint64(code[b[6]])<<48 | uint64(code[b[7]])<<56
+			v = squeeze(v-step.base, uint(step.width))
+		} else {
+			shift := uint(0)
+			for k := step.first; k < step.first+step.count; k++ {
+				v |= uint64(code[val[l.varPos[k]]]-l.bases[k]) << shift
+				shift += uint(l.widths[k])
+			}
+		}
+		word := out[bitPos>>3:]
+		binary.LittleEndian.PutUint64(word, binary.LittleEndian.Uint64(word)|v<<(bitPos&7))
+		bitPos += step.bits
 	}
 	dw.stored++
 	if dw.n++; dw.n == dictChunk {
@@ -2333,9 +2570,14 @@ func (dw *dictWriter) add(val []byte) {
 
 // flushChunk hands the slots packed so far on to the sections.
 func (dw *dictWriter) flushChunk() {
-	size := (dw.n*(dw.l.bits+dw.l.lead) + 7) / 8
-	dw.emit(dw.chunk[:size])
-	clear(dw.chunk[:size+8])
+	if dw.n == 0 {
+		return
+	}
+	size := (dw.n*dw.l.bits + 7) / 8
+	if size > 0 {
+		dw.emit(dw.chunk[:size])
+		clear(dw.chunk[:size+8])
+	}
 	dw.n = 0
 }
 
@@ -2365,24 +2607,53 @@ func (dw *dictWriter) flush(last bool) {
 // finish writes what follows the slots of a dictionary of codes codes, of
 // which those of live have a string, followed by DictMetaTail (CRC table,
 // front-coded fence index, and 16-byte trailer), and returns the bytes of the
-// slots, the strings kept as they are, and DictMetaTail's coordinates.
+// slots, the compact exception section, and DictMetaTail's coordinates.
 func (dw *dictWriter) finish(codes int, live vec.Bitmap) (slotsLen, exceptLen, metaTailOff, metaTailLen uint64) {
 	dw.flushChunk()
 	var pad [8]byte
 	dw.emit(pad[:])
 	slotsLen = dw.dataLen + uint64(len(dw.pending))
-	if len(dw.others) > 0 {
+	if dw.exceptions > 0 {
+		dw.flushExcPage()
+		words := (int(dw.stored) + 63) / 64
+		if len(dw.isExc) < words {
+			oldLen := len(dw.isExc)
+			if cap(dw.isExc) < words {
+				next := make(vec.Bitmap, words)
+				copy(next, dw.isExc)
+				dw.isExc = next
+			} else {
+				dw.isExc = dw.isExc[:words]
+				clear(dw.isExc[oldLen:])
+			}
+		}
+		for _, w := range dw.isExc[:words] {
+			binary.LittleEndian.PutUint64(pad[:], w)
+			dw.emit(pad[:])
+		}
+		before := uint32(0)
+		for b := 0; b <= int(dw.stored)/liveBlock; b++ {
+			binary.LittleEndian.PutUint32(pad[:], before)
+			dw.emit(pad[:4])
+			for _, w := range dw.isExc[min(b*liveBlock/64, words):min((b+1)*liveBlock/64, words)] {
+				before += uint32(bits.OnesCount64(w))
+			}
+		}
 		var word [4]byte
-		for _, i := range dw.others {
-			binary.LittleEndian.PutUint32(word[:], i)
+		numPages := uint32(len(dw.excPageFirsts) - 1)
+		binary.LittleEndian.PutUint32(word[:], numPages)
+		dw.emit(word[:])
+		binary.LittleEndian.PutUint32(word[:], dw.maxExcLen)
+		dw.emit(word[:])
+		for _, v := range dw.excPageFirsts {
+			binary.LittleEndian.PutUint32(word[:], v)
 			dw.emit(word[:])
 		}
-		dw.emit(pad[:4])
-		for _, end := range dw.otherEnds {
-			binary.LittleEndian.PutUint32(word[:], end)
+		for _, v := range dw.excPageEnds {
+			binary.LittleEndian.PutUint32(word[:], v)
 			dw.emit(word[:])
 		}
-		dw.emit(dw.otherData)
+		dw.emit(dw.excPayloads)
 	}
 	exceptLen = dw.dataLen + uint64(len(dw.pending)) - slotsLen
 	if dw.stored < uint64(codes) {

@@ -133,6 +133,7 @@ type Writer struct {
 	closedGroups      []closedGroupEntry
 	closedGroupCols   []groupWordCol
 	hasGroupWordIndex bool
+	hasSharedResidual bool
 	groupMem          mergeReservation
 	groupMemCapHit    bool
 	// filters holds an entry for every filter of the part, the last
@@ -314,6 +315,10 @@ type writerBuffers struct {
 	// dictionaries.
 	codes32    []uint32
 	locals32   []uint32
+	resCodes   []byte
+	resData    []byte
+	resIdx     []uint32
+	copyCol    vec.Column
 	own        []*shred.Column
 	recoded    []recodedChunk
 	dictw      dictWriter
@@ -417,7 +422,8 @@ func resetWriterBuffers(b *writerBuffers, limit int) bool {
 		96*cap(b.parResults)+
 		cap(b.dictBytes)+cap(b.filterData)+cap(b.pages)+8*(cap(b.tokenKeys)+cap(b.ngramKeys))+
 		b.colNgrams.CapBytes()+b.sharedNgrams.CapBytes()+
-		cap(b.dictw.pending)+cap(b.dictw.otherData)+
+		cap(b.dictw.pending)+cap(b.dictw.excPayloads)+cap(b.dictw.excPageData)+cap(b.dictw.excPageRaw)+cap(b.dictw.excZbuf)+8*cap(b.dictw.isExc)+
+		cap(b.resCodes)+cap(b.resData)+4*cap(b.resIdx)+cap(b.copyCol.Data)+4*cap(b.copyCol.Offsets)+
 		cap(b.blockWordDirBuf)+cap(b.blockWordListBuf)+cap(b.groupWordDirBuf)+cap(b.groupWordListBuf)+
 		4*(cap(b.blockSecLens)+cap(b.groupSecLens)+cap(b.groupWordOrder)+cap(b.groupDirtyBlocks))+
 		8*cap(b.groupSecCursor)+
@@ -500,6 +506,7 @@ func (w *Writer) Reset(out io.Writer, opts Options) {
 	w.sums = w.sums[:0]
 	w.closedGroups, w.closedGroupCols, w.filters, w.filterData = w.closedGroups[:0], w.closedGroupCols[:0], w.filters[:0], w.filterData[:0]
 	w.hasGroupWordIndex = false
+	w.hasSharedResidual = false
 	w.groupMem.release(w.groupMem.bytes)
 	w.groupMem = mergeReservation{budget: opts.DictionaryBudget}
 	w.groupMemCapHit = false
@@ -1295,14 +1302,15 @@ func (w *Writer) encodeColumn(c *shred.Column, rows int, shared int32) {
 		w.wordless = w.noWords[ent.pathID]
 		size := 0
 		pairs := len(w.ix.pairTokens)
-		w.ix.collecting, w.ix.idKind = w.collects(c), 0
+		sp := w.sharedPlan(c.Path)
+		w.ix.collecting, w.ix.idKind = (sp == nil || c.Kind != vec.KindString || sp.tentative) && w.collects(c), 0
 		w.collectWords()
 		defer func(collected bool) {
 			if collected {
 				w.indexed(c, pairs, max(size, int(w.ents[len(w.ents)-1].length)))
 			}
 		}(w.ix.collecting)
-		if sp := w.sharedPlan(c.Path); sp == nil || c.Kind != vec.KindString || !w.encodeShared(&ent, c, sp) {
+		if sp == nil || c.Kind != vec.KindString || !w.encodeShared(&ent, c, sp) {
 			w.encodeBytes(&ent, c)
 			if ent.enc == encFlat && w.valuesPaged || ent.enc == encDict && w.entriesPaged {
 				ent.flags |= flagPaged
@@ -2244,9 +2252,9 @@ func (w *Writer) Close() error {
 	w.closeGroup(true)
 
 	var dicts []byte
-	var hasDicts bool
+	var hasDicts, hasCompactExc bool
 	if w.opts.Dictionary {
-		dicts, hasDicts = w.writeDictionaries()
+		dicts, hasDicts, hasCompactExc = w.writeDictionaries()
 	}
 
 	dirsOff := w.off
@@ -2376,6 +2384,12 @@ func (w *Writer) Close() error {
 	if hasDicts {
 		incompatFlags |= IncompatPartDict
 		compatFlags |= CompatDictMetaTail
+	}
+	if hasCompactExc {
+		incompatFlags |= IncompatCompactDictExceptions
+	}
+	if w.hasSharedResidual {
+		incompatFlags |= IncompatSharedResidual
 	}
 	if fb.anyZstd {
 		incompatFlags |= IncompatZstdFooter

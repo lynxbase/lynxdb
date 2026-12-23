@@ -1,6 +1,7 @@
 package part
 
 import (
+	"encoding/binary"
 	"math"
 	"math/bits"
 	"unsafe"
@@ -14,18 +15,25 @@ import (
 type pathShare struct {
 	path                              string
 	ownBytes, ownValues, sharedValues uint64
-	ownBlocks, maxCount               int
+	ownBlocks, residualBlocks         int
+	maxCount                          int
 	starved                           bool
 }
 
 // sharedBuf holds a column of a merge cursor's block that the output
 // shares: for every value, the code that the plan gives it and the number
 // of its string in source src of the plan, among the stored strings of a
-// dictionary or as the set numbered it.
+// dictionary or as the set numbered it. When mixed is set (heavy-hitter
+// residual plans), srcs gives the per-value source (-1 for residuals) and
+// resData/resOffs hold the unpromoted residual strings of this block.
 type sharedBuf struct {
 	plan          *sharedPlan
 	src           int32
+	mixed         bool
 	codes, locals []uint32
+	srcs          []int32
+	resData       []byte
+	resOffs       []uint32
 }
 
 // share returns what the merge knows of the path with number id in the
@@ -109,16 +117,20 @@ func (m *merger) planShared() error {
 					continue
 				}
 				sh := m.share(c, ref.PathID)
-				if ref.enc == encShared {
+				if ref.enc == encShared || ref.enc == encSharedResidual {
 					sh.sharedValues += uint64(ref.Count)
 					c.sharedVals[ref.PathID] += uint64(ref.Count)
+					if ref.enc == encSharedResidual {
+						sh.residualBlocks++
+						sh.maxCount = max(sh.maxCount, ref.Count)
+					}
 					if !whole && !sh.starved {
 						if err := c.markNeeded(m, sh, ref); err != nil {
 							return err
 						}
 					}
 				} else {
-					sh.ownBytes += uint64(ref.length)
+					sh.ownBytes += uint64(ref.length) + uint64(ref.index)
 					sh.ownValues += uint64(ref.Count)
 					sh.ownBlocks++
 					sh.maxCount = max(sh.maxCount, ref.Count)
@@ -216,20 +228,74 @@ func (m *merger) planPath(sh *pathShare) error {
 	}
 	ok := true
 	var err error
-	if sh.ownValues > 0 {
-		ok, err = m.gather(sp, sh)
-	}
-	if ok && err == nil {
-		if !sp.prepareCodes() {
+	if sh.residualBlocks > 0 {
+		sp.residual = true
+		ok, err = m.gatherResidual(sp, sh)
+		if ok && err == nil {
+			if !sp.prepareCodes() {
+				sp.starved = true
+
+				return nil
+			}
+			ok, err = sp.number()
+		}
+		if err != nil || !ok || !sp.worthResidual(sh) {
+			if err == nil && !sp.starved {
+				m.w.noteTried(sh.path, sh.ownValues+sh.sharedValues)
+			}
+
+			return err
+		}
+	} else {
+		dilution := false
+		if sh.ownValues > 0 {
+			ok, dilution, err = m.gather(sp, sh)
+		}
+		if ok && err == nil {
+			if !sp.prepareCodes() {
+				return nil
+			}
+			ok, err = sp.number()
+		}
+		if err != nil {
+			return err
+		}
+		worthFull := ok && sp.worth(sh)
+		if !worthFull && !sp.starved && sh.ownValues > 0 {
+			// Full sharing failed (either during Pass 0 promising, >75% distinct,
+			// packing, or worth). Try heavy-hitter (count >= 2) sharing with
+			// per-block residuals when singleton dilution was the cause.
+			if ok || (sp.set != nil && !dilution && sp.set.multiCount >= 2) {
+				if sp.promoteMultiFromSet() && sp.prepareCodes() {
+					if ok2, nerr := sp.number(); nerr != nil {
+						return nerr
+					} else if ok2 && sp.worthResidual(sh) {
+						worthFull = true
+					}
+				}
+			} else if dilution {
+				// Release Pass 0's partial set & numbers before running the
+				// bounded 2-bit Count-Min sketch gather.
+				sp.resetGatherBuffers()
+				sp.residual = true
+				if rok, rerr := m.gatherResidual(sp, sh); rerr != nil {
+					return rerr
+				} else if rok && sp.prepareCodes() {
+					if ok2, nerr := sp.number(); nerr != nil {
+						return nerr
+					} else if ok2 && sp.worthResidual(sh) {
+						worthFull = true
+					}
+				}
+			}
+		}
+		if !worthFull {
+			if !sp.starved {
+				m.w.noteTried(sh.path, sh.ownValues+sh.sharedValues)
+			}
+
 			return nil
 		}
-		ok, err = sp.number()
-	}
-	if err != nil || !ok || !sp.worth(sh) {
-		if err == nil && !sp.starved {
-			m.w.noteTried(sh.path, sh.ownValues+sh.sharedValues)
-		}
-		return err
 	}
 	// Each output value has a code, a local number and at most
 	// one source run. Don't allocate these until the plan pays.
@@ -281,6 +347,32 @@ func (c *mergeCursor) markNeeded(m *merger, sh *pathShare, ref *ColumnRef) error
 		c.part.readAhead(m.last.start+int(ref.off), int(ref.length))
 	}
 	m.last.noAhead = c.part.readAhead != nil
+	if ref.enc == encSharedResidual {
+		var chunk []byte
+		chunk, err = m.last.chunk(ref)
+		m.last.noAhead = false
+		if err != nil {
+			return err
+		}
+		if ref.flags&flagSparse != 0 {
+			if chunk, err = m.last.readColPresence(ref, chunk, ref.Count, &m.shareCol); err != nil {
+				return err
+			}
+		}
+		sentinel := uint32(d.codes)
+		var ok bool
+		m.shareCodes, _, ok = parseSharedResidualCodes(m.shareCodes, chunk, ref.Count, uint64(sentinel)+1)
+		if !ok {
+			return ErrCorrupt
+		}
+		for _, code := range m.shareCodes {
+			if code < sentinel {
+				need.Set(int(code))
+			}
+		}
+
+		return nil
+	}
 	m.shareCodes, err = m.last.DecodeShared(ref, &m.shareCol, m.shareCodes)
 	m.last.noAhead = false
 	if err != nil {
@@ -297,13 +389,15 @@ func (c *mergeCursor) markNeeded(m *merger, sh *pathShare, ref *ColumnRef) error
 // the path of sh into the set of sp, and reports whether it did: not when
 // the first of them hardly repeat in a column that no part shares yet, nor
 // when the merges under way hold all the memory they may for such sets.
-func (m *merger) gather(sp *sharedPlan, sh *pathShare) (bool, error) {
+// dilution is set when Pass 0 packed and saw repeats but failed promising
+// because singletons diluted the full dictionary.
+func (m *merger) gather(sp *sharedPlan, sh *pathShare) (ok, dilution bool, err error) {
 	// take appends the entries of a block dictionary before replacing
 	// them with the numbers of its rows. Count both at the peak.
 	if sh.ownValues > uint64(math.MaxInt/4-sh.maxCount) {
 		sp.starved = true
 
-		return false, nil
+		return false, false, nil
 	}
 	n := int(sh.ownValues) + sh.maxCount
 	// Allow for the blockKey -> offset map and sample statistics.
@@ -316,7 +410,7 @@ func (m *merger) gather(sp *sharedPlan, sh *pathShare) (bool, error) {
 	if !sp.memory.take(need + int64(set.retained()) + int64(unsafe.Sizeof(*set))) {
 		sp.starved = true
 
-		return false, nil
+		return false, false, nil
 	}
 	sp.numbers = grow(sp.numbers, n)[:0]
 	sp.numbersAt = make(map[blockKey]int, sh.ownBlocks)
@@ -337,10 +431,10 @@ func (m *merger) gather(sp *sharedPlan, sh *pathShare) (bool, error) {
 			}
 			for b := c.firstBlock; b < c.endBlock; b++ {
 				if err := c.part.OpenBlock(b, &m.last); err != nil {
-					return false, err
+					return false, false, err
 				}
 				ref, ok := m.last.Column(id, vec.KindString)
-				if !ok || ref.enc == encShared || ref.Count == 0 {
+				if !ok || ref.enc == encShared || ref.enc == encSharedResidual || ref.Count == 0 {
 					continue
 				}
 				// One block in shareSample first, from all over the range.
@@ -368,28 +462,28 @@ func (m *merger) gather(sp *sharedPlan, sh *pathShare) (bool, error) {
 			}
 			gw := &m.gatherWork[k]
 			if err := gw.part.OpenBlock(gw.block, &m.last); err != nil {
-				return false, err
+				return false, false, err
 			}
 			ref, ok := m.last.Column(gw.id, vec.KindString)
 			if !ok {
-				return false, ErrCorrupt
+				return false, false, ErrCorrupt
 			}
 			m.last.noAhead = gw.part.readAhead != nil
 			err := m.last.DecodeValues(ref, col)
 			m.last.noAhead = false
 			if err != nil {
-				return false, err
+				return false, false, err
 			}
 			if col.Layout != vec.Flat && col.DictLen() > ref.Count {
-				return false, ErrCorrupt
+				return false, false, ErrCorrupt
 			}
 			if !sp.prepareValues(col, ref.Count) {
 				sp.starved = true
 
-				return false, nil
+				return false, false, nil
 			}
 			if !sp.take(gw.part, gw.block, col, ref.Count) {
-				return false, nil
+				return false, false, nil
 			}
 			if pass == 0 {
 				m.shareSeen = append(m.shareSeen, [2]uint64{set.added, uint64(set.len())})
@@ -397,7 +491,7 @@ func (m *merger) gather(sp *sharedPlan, sh *pathShare) (bool, error) {
 		}
 		if pass == 0 && introduce && set.added >= sharedTrialValues &&
 			((set.added-uint64(set.len()))*shareRepeats < set.added || set.len() <= maxCounted) {
-			return false, nil
+			return false, false, nil
 		}
 		if pass == 0 && introduce && set.len() > 0 {
 			// Strings of many lengths, or of more symbols than pack, are not
@@ -407,18 +501,380 @@ func (m *merger) gather(sp *sharedPlan, sh *pathShare) (bool, error) {
 			for number := 0; number < set.len(); number++ {
 				sp.stats.add(set.numbered(uint32(number)))
 			}
-			if !sp.layout.set(&sp.stats) || !sp.promising(sh, m.shareSeen) {
-				return false, nil
+			if !sp.layout.set(&sp.stats) {
+				return false, false, nil
+			}
+			if !sp.promising(sh, m.shareSeen) {
+				return false, true, nil
 			}
 		}
 	}
 	if introduce && uint64(set.len())*sharedGain > sh.ownValues*(sharedGain-1) {
-		return false, nil
+		return false, false, nil
 	}
 	// seal builds order and rank (two uint32s) and radix sorts two
 	// arrays of dictKey. It discards the largest keys before returning.
 	old := int64(set.retained())
 	n = set.len()
+	var sortBytes int64
+	if cap(set.order) < n {
+		sortBytes += 4 * int64(n)
+	}
+	if cap(set.rank) < n {
+		sortBytes += 4 * int64(n)
+	}
+	if cap(set.keys) < n {
+		sortBytes += 16 * int64(n)
+	}
+	if cap(set.spare) < n {
+		sortBytes += 16 * int64(n)
+	}
+	if !sp.memory.take(sortBytes) {
+		sp.starved = true
+
+		return false, false, nil
+	}
+	set.seal()
+	sp.memory.release(old + sortBytes - int64(set.retained()))
+
+	return true, false, nil
+}
+
+func (sp *sharedPlan) resetGatherBuffers() {
+	if sp.set != nil {
+		valueSets.Put(sp.set)
+		sp.set = nil
+	}
+	sp.numbers = sp.numbers[:0]
+	sp.numbersAt = nil
+}
+
+// promoteMultiFromSet converts a full-gather valueSet that failed worth due to
+// singleton dilution into a heavy-hitter (count >= 2) residual plan in place.
+func (sp *sharedPlan) promoteMultiFromSet() bool {
+	if sp.set == nil || sp.set.multiCount < 2 {
+		return false
+	}
+	set := sp.set
+	var heavyVals, resVals, resBytes uint64
+	for _, num := range sp.numbers {
+		if int(num>>6) < len(set.multi) && set.multi.Get(int(num)) {
+			heavyVals++
+		} else {
+			resVals++
+			resBytes += uint64(len(set.numbered(num)))
+		}
+	}
+	sp.numbers = sp.numbers[:0]
+	sp.numbersAt = nil
+	if heavyVals == 0 {
+		return false
+	}
+	old := int64(set.retained())
+	set.compactMulti()
+	n := set.len()
+	var sortBytes int64
+	if cap(set.order) < n {
+		sortBytes += 4 * int64(n)
+	}
+	if cap(set.rank) < n {
+		sortBytes += 4 * int64(n)
+	}
+	if cap(set.keys) < n {
+		sortBytes += 16 * int64(n)
+	}
+	if cap(set.spare) < n {
+		sortBytes += 16 * int64(n)
+	}
+	if !sp.memory.take(sortBytes) {
+		sp.starved = true
+
+		return false
+	}
+	set.seal()
+	sp.memory.release(old + sortBytes - int64(set.retained()))
+	sp.residual = true
+	sp.estHeavyVals, sp.estResVals, sp.estResBytes = heavyVals, resVals, resBytes
+
+	return true
+}
+
+// gatherResidual scans all non-dictionary string values (own blocks and
+// residual sub-chunks of encSharedResidual blocks) with a bounded 2-bit
+// Count-Min sketch (<= 4 MiB) and admits exact count >= 2 heavy hitters into
+// sp.set while counting remaining singletons for worthResidual.
+func (m *merger) gatherResidual(sp *sharedPlan, sh *pathShare) (bool, error) {
+	m.gatherWork = m.gatherWork[:0]
+	for _, c := range m.cursors {
+		if c.done {
+			continue
+		}
+		id, ok := c.part.PathID(sh.path)
+		if !ok {
+			continue
+		}
+		for b := c.firstBlock; b < c.endBlock; b++ {
+			if err := c.part.OpenBlock(b, &m.last); err != nil {
+				return false, err
+			}
+			ref, ok := m.last.Column(id, vec.KindString)
+			if !ok || ref.enc == encShared || ref.Count == 0 {
+				continue
+			}
+			m.gatherWork = append(m.gatherWork, gatherBlock{
+				part: c.part, block: b, id: id,
+				off: m.last.start + int(ref.off), length: int(ref.length),
+				residual: ref.enc == encSharedResidual,
+			})
+		}
+	}
+	if len(m.gatherWork) == 0 {
+		return len(sp.srcs) > 0, nil
+	}
+
+	estVals := sh.ownValues + uint64(sh.residualBlocks)*uint64(max(sh.maxCount/2, 1))
+	skBytes := sketchBytesFor(estVals)
+	if !sp.memory.take(int64(skBytes)) {
+		sp.starved = true
+
+		return false, nil
+	}
+	var sk heavySketch
+	sk.reset(estVals)
+	skHeld := true
+	releaseSketch := func() {
+		if skHeld {
+			sk.words = nil
+			sp.memory.release(int64(skBytes))
+			skHeld = false
+		}
+	}
+	defer releaseSketch()
+
+	set := valueSets.Get()
+	sp.set = set
+	if !sp.memory.take(int64(set.retained()) + int64(unsafe.Sizeof(*set))) {
+		sp.starved = true
+
+		return false, nil
+	}
+
+	col := &m.shareCol
+	var dictCounts []uint32
+	const gatherAhead = 8
+	var heavyVals, resVals, resBytes uint64
+
+	for pass := 0; pass < 2; pass++ {
+		for k := 0; k < min(gatherAhead, len(m.gatherWork)); k++ {
+			gw := &m.gatherWork[k]
+			if gw.part.readAhead != nil && gw.length >= minReadAhead {
+				gw.part.readAhead(gw.off, gw.length)
+			}
+		}
+		for k := range m.gatherWork {
+			if next := k + gatherAhead; next < len(m.gatherWork) {
+				gw := &m.gatherWork[next]
+				if gw.part.readAhead != nil && gw.length >= minReadAhead {
+					gw.part.readAhead(gw.off, gw.length)
+				}
+			}
+			gw := &m.gatherWork[k]
+			if err := gw.part.OpenBlock(gw.block, &m.last); err != nil {
+				return false, err
+			}
+			ref, ok := m.last.Column(gw.id, vec.KindString)
+			if !ok {
+				return false, ErrCorrupt
+			}
+			m.last.noAhead = gw.part.readAhead != nil
+			if gw.residual {
+				chunk, err := m.last.chunk(ref)
+				m.last.noAhead = false
+				if err != nil {
+					return false, err
+				}
+				if ref.flags&flagSparse != 0 {
+					if chunk, err = m.last.readColPresence(ref, chunk, ref.Count, col); err != nil {
+						return false, err
+					}
+				}
+				codesLen, n := binary.Uvarint(chunk)
+				if n <= 0 || codesLen > uint64(len(chunk)-n) {
+					return false, ErrCorrupt
+				}
+				resCount, resLens, resData, err := decodeResidualSubChunk(chunk[n+int(codesLen):], ref.Count, m.last.d)
+				if err != nil {
+					return false, err
+				}
+				off := uint64(0)
+				if pass == 0 {
+					for r := 0; r < resCount; r++ {
+						l := uint64(resLens[r])
+						sk.add(resData[off : off+l])
+						off += l
+					}
+				} else {
+					for r := 0; r < resCount; r++ {
+						l := uint64(resLens[r])
+						val := resData[off : off+l]
+						off += l
+						if !sk.atLeast2(val) {
+							resVals++
+							resBytes += l
+
+							continue
+						}
+						if !sp.reserveSetFor(1, int(l)) {
+							sp.starved = true
+
+							return false, nil
+						}
+						if _, ok := set.number(val); !ok {
+							return false, nil
+						}
+						heavyVals++
+					}
+				}
+
+				continue
+			}
+
+			err := m.last.DecodeValues(ref, col)
+			m.last.noAhead = false
+			if err != nil {
+				return false, err
+			}
+			switch col.Layout {
+			case vec.Flat:
+				if pass == 0 {
+					for i := 0; i < ref.Count; i++ {
+						sk.add(col.Data[col.Offsets[i]:col.Offsets[i+1]])
+					}
+				} else {
+					for i := 0; i < ref.Count; i++ {
+						val := col.Data[col.Offsets[i]:col.Offsets[i+1]]
+						if !sk.atLeast2(val) {
+							resVals++
+							resBytes += uint64(len(val))
+
+							continue
+						}
+						if !sp.reserveSetFor(1, len(val)) {
+							sp.starved = true
+
+							return false, nil
+						}
+						if _, ok := set.number(val); !ok {
+							return false, nil
+						}
+						heavyVals++
+					}
+				}
+			case vec.Const:
+				val := col.DictValue(0)
+				if pass == 0 {
+					if ref.Count >= 2 {
+						sk.addAtLeast2(val)
+					} else {
+						sk.add(val)
+					}
+				} else if sk.atLeast2(val) {
+					if !sp.reserveSetFor(1, len(val)) {
+						sp.starved = true
+
+						return false, nil
+					}
+					idx, ok := set.number(val)
+					if !ok {
+						return false, nil
+					}
+					if ref.Count >= 2 {
+						set.markMulti(idx)
+					}
+					heavyVals += uint64(ref.Count)
+				} else {
+					resVals += uint64(ref.Count)
+					resBytes += uint64(ref.Count) * uint64(len(val))
+				}
+			case vec.Dict:
+				entries := col.DictLen()
+				if entries > ref.Count {
+					return false, ErrCorrupt
+				}
+				dictCounts = grow(dictCounts, entries)
+				clear(dictCounts)
+				for i := 0; i < ref.Count; i++ {
+					dictCounts[col.Code(i)]++
+				}
+				if pass == 0 {
+					for e := 0; e < entries; e++ {
+						cnt := dictCounts[e]
+						if cnt == 0 {
+							continue
+						}
+						val := col.DictValue(e)
+						if cnt >= 2 {
+							sk.addAtLeast2(val)
+						} else {
+							sk.add(val)
+						}
+					}
+				} else {
+					for e := 0; e < entries; e++ {
+						cnt := dictCounts[e]
+						if cnt == 0 {
+							continue
+						}
+						val := col.DictValue(e)
+						if !sk.atLeast2(val) {
+							resVals += uint64(cnt)
+							resBytes += uint64(cnt) * uint64(len(val))
+
+							continue
+						}
+						if !sp.reserveSetFor(1, len(val)) {
+							sp.starved = true
+
+							return false, nil
+						}
+						idx, ok := set.number(val)
+						if !ok {
+							return false, nil
+						}
+						if cnt >= 2 {
+							set.markMulti(idx)
+						}
+						heavyVals += uint64(cnt)
+					}
+				}
+			}
+		}
+	}
+	releaseSketch()
+
+	// Prune sketch false positives (entries that appeared only once).
+	if set.multiCount < set.len() {
+		for i := 0; i < set.len(); i++ {
+			if i>>6 >= len(set.multi) || !set.multi.Get(i) {
+				if heavyVals > 0 {
+					heavyVals--
+				}
+				resVals++
+				resBytes += uint64(len(set.numbered(uint32(i))))
+			}
+		}
+		set.compactMulti()
+	}
+	sp.estHeavyVals, sp.estResVals, sp.estResBytes = heavyVals, resVals, resBytes
+
+	if set.len() == 0 {
+		valueSets.Put(set)
+		sp.set = nil
+
+		return len(sp.srcs) > 0, nil
+	}
+	old := int64(set.retained())
+	n := set.len()
 	var sortBytes int64
 	if cap(set.order) < n {
 		sortBytes += 4 * int64(n)
@@ -441,6 +897,22 @@ func (m *merger) gather(sp *sharedPlan, sh *pathShare) (bool, error) {
 	sp.memory.release(old + sortBytes - int64(set.retained()))
 
 	return true, nil
+}
+
+func (sp *sharedPlan) reserveSetFor(addEntries, addBytes int) bool {
+	set := sp.set
+	n, size := set.len()+addEntries, len(set.data)+addBytes
+	if cap(set.ends) >= n && cap(set.data) >= size && 2*n <= len(set.slots) {
+		return true
+	}
+	if cap(set.ends) < n {
+		n = max(n, cap(set.ends)+cap(set.ends)/2, 1024)
+	}
+	if cap(set.data) < size {
+		size = max(size, cap(set.data)+cap(set.data)/2, 32<<10)
+	}
+
+	return set.reserve(n, size, &sp.memory)
 }
 
 // prepareValues reserves for one block assuming every entry is new. Check
@@ -507,7 +979,10 @@ func (sp *sharedPlan) promising(sh *pathShare, seen [][2]uint64) bool {
 	}
 	all := float64(sh.ownValues)
 	strings := max(all*(1-min(1, repeats*math.Pow(all/values, growth))), distinct)
-	entry := float64(sp.layout.bits+sp.layout.lead) / 8
+	entry := float64(sp.layout.bits) / 8
+	if sp.layout.lead == dictLeadCompact {
+		entry += 0.25
+	}
 	room := float64(sh.ownBytes)*(sharedGain-1)/sharedGain - all*float64(bits.Len64(sh.ownValues))/8
 
 	return strings*entry <= room*1.25
@@ -536,6 +1011,40 @@ func (sp *sharedPlan) worth(sh *pathShare) bool {
 	return shared*sharedGain <= flat*(sharedGain-1)
 }
 
+// worthResidual reports whether a heavy-hitter part dictionary plus per-block
+// residual sub-chunks beats storing the column in single-block forms.
+func (sp *sharedPlan) worthResidual(sh *pathShare) bool {
+	flat := float64(sh.ownBytes)
+	for i := range sp.srcs {
+		s := &sp.srcs[i]
+		flat += float64(s.dict.flat) * min(1, float64(s.values)/float64(max(s.dict.values, 1)))
+	}
+	values, codes := sh.ownValues+sh.sharedValues, uint64(sp.codes)
+	dictBytes := sp.layout.size(codes, sp.stats.others, sp.stats.otherBytes, codes)
+	codeBits := uint64(bits.Len(uint(sp.codes)))
+	codesBytes := values*codeBits/8 + 8*(values/defaultBlockRows+1)
+	resEst := uint64(0)
+	if sp.estResVals > 0 {
+		if sp.estResBytes < minCompressSize {
+			resEst = sp.estResBytes
+		} else {
+			ratio := 0.5
+			if sp.layout.stride > 0 && sp.layout.bits > 0 {
+				ratio = max(float64(sp.layout.bits)/float64(sp.layout.stride*8), 0.35)
+			}
+			resEst = uint64(float64(sp.estResBytes) * ratio)
+		}
+		resEst += sp.estResVals / 8
+	}
+	shared := float64(dictBytes + codesBytes + resEst)
+	sp.planned, sp.flat = values, uint64(flat)
+	if sh.ownValues == 0 {
+		return shared <= flat
+	}
+
+	return shared*sharedGain <= flat*(sharedGain-1)
+}
+
 // decodeShared reads column j of the cursor's block, which the output
 // shares with plan sp, as the codes of that plan: from the codes of the
 // block where it stores codes, without reading a string, and otherwise from
@@ -547,6 +1056,9 @@ func (c *mergeCursor) decodeShared(j int, sp *sharedPlan) (*sharedBuf, error) {
 	}
 	sb := &c.sbufs[j]
 	sb.plan = sp
+	sb.mixed = false
+	sb.resData = sb.resData[:0]
+	sb.resOffs = sb.resOffs[:0]
 	if ref.enc == encShared {
 		col.release()
 		var err error
@@ -560,18 +1072,163 @@ func (c *mergeCursor) decodeShared(j int, sp *sharedPlan) (*sharedBuf, error) {
 
 		return sb, sp.fromDict(sb.src, sb.codes, sb.locals)
 	}
-	// The strings of the block were read into the set of the plan, which
-	// kept the number of each.
-	at, ok := sp.numbersAt[blockKey{c.part, c.block}]
-	if !ok || at+ref.Count > len(sp.numbers) {
-		return nil, errShared
+	if ref.enc == encSharedResidual {
+		col.release()
+		d, ok := c.part.Dictionary(ref.PathID)
+		if !ok {
+			return nil, ErrCorrupt
+		}
+		srcIdx := c.planSrc[ref.PathID]
+		if srcIdx < 0 {
+			return nil, ErrCorrupt
+		}
+		chunk, err := c.blk.chunk(ref)
+		if err != nil {
+			return nil, err
+		}
+		col.Kind, col.Rows, col.Layout, col.Valid = ref.Kind, c.blk.Rows, vec.Flat, nil
+		if ref.flags&flagSparse != 0 {
+			if chunk, err = c.blk.readColPresence(ref, chunk, ref.Count, &col.Column); err != nil {
+				return nil, err
+			}
+		}
+		srcSent := uint32(d.codes)
+		var resBytes []byte
+		if sb.codes, resBytes, ok = parseSharedResidualCodes(sb.codes, chunk, ref.Count, uint64(srcSent)+1); !ok {
+			return nil, ErrCorrupt
+		}
+		resCount, resLens, resData, err := decodeResidualSubChunk(resBytes, ref.Count, c.blk.d)
+		if err != nil {
+			return nil, err
+		}
+		sb.locals = grow(sb.locals, ref.Count)
+		sb.srcs = grow(sb.srcs, ref.Count)
+		sb.mixed = true
+		s := &sp.srcs[srcIdx]
+		holes := d.liveLen != 0
+		if holes && !d.checkedLive() {
+			return nil, ErrCorrupt
+		}
+		sentinel := uint32(sp.codes)
+		sb.resOffs = append(sb.resOffs[:0], 0)
+		resOrd, resOff := 0, uint64(0)
+		for k, code := range sb.codes {
+			if code != srcSent {
+				at, good := int(code), int(code) < d.stored
+				if holes {
+					at, good = int(code), int(code) < d.codes
+					if good {
+						at, good = d.rank(code)
+					}
+				}
+				if !good {
+					return nil, ErrCorrupt
+				}
+				sb.codes[k], sb.locals[k], sb.srcs[k] = s.codes.get(at), uint32(at), srcIdx
+
+				continue
+			}
+			if resOrd >= resCount {
+				return nil, ErrCorrupt
+			}
+			l := uint64(resLens[resOrd])
+			val := resData[resOff : resOff+l]
+			resOff += l
+			resOrd++
+			mc, msrc, mloc, promoted, lerr := sp.lookupResidual(val, srcIdx)
+			if lerr != nil {
+				return nil, lerr
+			}
+			if promoted {
+				sb.codes[k], sb.locals[k], sb.srcs[k] = mc, mloc, msrc
+			} else {
+				rIdx := uint32(len(sb.resOffs) - 1)
+				sb.resData = append(sb.resData, val...)
+				sb.resOffs = append(sb.resOffs, uint32(len(sb.resData)))
+				sb.codes[k], sb.locals[k], sb.srcs[k] = sentinel, rIdx, -1
+			}
+		}
+		if resOrd != resCount {
+			return nil, ErrCorrupt
+		}
+
+		return sb, nil
 	}
-	col.release()
-	if err := c.blk.DecodePresence(ref, &col.Column); err != nil {
+	if !sp.residual {
+		// The strings of the block were read into the set of the plan, which
+		// kept the number of each.
+		at, ok := sp.numbersAt[blockKey{c.part, c.block}]
+		if !ok || at+ref.Count > len(sp.numbers) {
+			return nil, errShared
+		}
+		col.release()
+		if err := c.blk.DecodePresence(ref, &col.Column); err != nil {
+			return nil, err
+		}
+		sb.codes, sb.locals, sb.src = grow(sb.codes, ref.Count), grow(sb.locals, ref.Count), int32(len(sp.srcs))
+		sp.fromNumbers(sp.numbers[at:at+ref.Count], sb.codes, sb.locals)
+
+		return sb, nil
+	}
+	// Heavy-hitter plan decoding an encFlat/encDict/encConst/encTimed block.
+	if err := c.blk.DecodeValues(ref, &col.Column); err != nil {
 		return nil, err
 	}
-	sb.codes, sb.locals, sb.src = grow(sb.codes, ref.Count), grow(sb.locals, ref.Count), int32(len(sp.srcs))
-	sp.fromNumbers(sp.numbers[at:at+ref.Count], sb.codes, sb.locals)
+	sb.codes = grow(sb.codes, ref.Count)
+	sb.locals = grow(sb.locals, ref.Count)
+	sb.srcs = grow(sb.srcs, ref.Count)
+	sb.mixed = true
+	sb.resOffs = append(sb.resOffs[:0], 0)
+	sentinel := uint32(sp.codes)
+	if col.Layout == vec.Flat {
+		for k := 0; k < ref.Count; k++ {
+			val := col.Data[col.Offsets[k]:col.Offsets[k+1]]
+			mc, msrc, mloc, promoted, lerr := sp.lookupResidual(val, -1)
+			if lerr != nil {
+				return nil, lerr
+			}
+			if promoted {
+				sb.codes[k], sb.locals[k], sb.srcs[k] = mc, mloc, msrc
+			} else {
+				rIdx := uint32(len(sb.resOffs) - 1)
+				sb.resData = append(sb.resData, val...)
+				sb.resOffs = append(sb.resOffs, uint32(len(sb.resData)))
+				sb.codes[k], sb.locals[k], sb.srcs[k] = sentinel, rIdx, -1
+			}
+		}
+	} else {
+		entries := col.DictLen()
+		type entryMap struct {
+			code  uint32
+			local uint32
+			src   int32
+			ok    bool
+		}
+		mapped := make([]entryMap, entries)
+		for e := 0; e < entries; e++ {
+			mc, msrc, mloc, promoted, lerr := sp.lookupResidual(col.DictValue(e), -1)
+			if lerr != nil {
+				return nil, lerr
+			}
+			mapped[e] = entryMap{code: mc, local: mloc, src: msrc, ok: promoted}
+		}
+		for k := 0; k < ref.Count; k++ {
+			e := 0
+			if col.Layout == vec.Dict {
+				e = col.Code(k)
+			}
+			em := mapped[e]
+			if em.ok {
+				sb.codes[k], sb.locals[k], sb.srcs[k] = em.code, em.local, em.src
+			} else {
+				val := col.DictValue(e)
+				rIdx := uint32(len(sb.resOffs) - 1)
+				sb.resData = append(sb.resData, val...)
+				sb.resOffs = append(sb.resOffs, uint32(len(sb.resData)))
+				sb.codes[k], sb.locals[k], sb.srcs[k] = sentinel, rIdx, -1
+			}
+		}
+	}
 
 	return sb, nil
 }
@@ -604,12 +1261,27 @@ func (sp *sharedPlan) take(src *Part, b int, col *vec.Column, count int) bool {
 		}
 		sp.numbers = append(sp.numbers, number)
 	}
-	for i := 0; i < count; i++ {
-		code := 0
-		if col.Layout == vec.Dict {
-			code = col.Code(i)
+	if col.Layout == vec.Const {
+		if count >= 2 {
+			set.markMulti(sp.numbers[at])
 		}
-		sp.numbers = append(sp.numbers, sp.numbers[at+code])
+		num := sp.numbers[at]
+		for i := 0; i < count; i++ {
+			sp.numbers = append(sp.numbers, num)
+		}
+	} else {
+		seen := make([]uint8, entries)
+		for i := 0; i < count; i++ {
+			code := col.Code(i)
+			num := sp.numbers[at+code]
+			if seen[code] == 1 {
+				set.markMulti(num)
+				seen[code] = 2
+			} else if seen[code] == 0 {
+				seen[code] = 1
+			}
+			sp.numbers = append(sp.numbers, num)
+		}
 	}
 	sp.numbers = sp.numbers[:at+copy(sp.numbers[at:], sp.numbers[at+entries:])]
 	set.added += uint64(count - entries)

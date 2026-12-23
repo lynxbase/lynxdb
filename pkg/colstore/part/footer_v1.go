@@ -38,8 +38,15 @@ const (
 	// directories and list sections live in contiguous GroupWordDirs and
 	// GroupWordLists runs behind each FilterGroup instead of inside chunks.
 	IncompatGroupWordIndex uint64 = 1 << 3
+	// IncompatSharedResidual marks parts containing encSharedResidual chunks
+	// referencing SEC_DICTIONARIES with per-block singleton residuals.
+	IncompatSharedResidual uint64 = 1 << 4
+	// IncompatCompactDictExceptions marks parts whose SEC_DICTIONARIES entries
+	// with lead == dictLeadCompact store a separate rank-indexed isException
+	// bitmap and paged compressed exception payloads instead of inline lead bits.
+	IncompatCompactDictExceptions uint64 = 1 << 5
 
-	supportedIncompatFlags = IncompatPartDict | IncompatZstdFooter | IncompatGroupWordIndex
+	supportedIncompatFlags = IncompatPartDict | IncompatZstdFooter | IncompatGroupWordIndex | IncompatSharedResidual | IncompatCompactDictExceptions
 )
 
 // Compatible feature flags stored in trailer bytes [24..32). Older v1 readers

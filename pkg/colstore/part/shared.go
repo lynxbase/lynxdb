@@ -71,22 +71,30 @@ type sharedPlan struct {
 	path string
 	// merged tells that a merge gives the codes of every block; otherwise
 	// the writer finds them in set. tentative is set until the first block
-	// of the column has been weighed.
-	merged, tentative bool
-	codes             int
-	used              vec.Bitmap
-	stats             entryStats
-	layout            packLayout
+	// of the column has been weighed. residual is set when the dictionary
+	// holds only repeated heavy hitters (count >= 2) and blocks store
+	// singleton residuals in encSharedResidual sub-chunks.
+	merged, tentative, residual bool
+	codes                       int
+	used                        vec.Bitmap
+	stats                       entryStats
+	layout                      packLayout
 	// planned is the number of values that the plan was made for and flat
 	// what they take in the forms of single blocks; values counts those
-	// written as codes.
+	// written as codes (both encShared and encSharedResidual).
 	planned, flat, values uint64
+	// estHeavyVals, estResVals and estResBytes record residual estimates
+	// measured during merge-time heavy-hitter planning.
+	estHeavyVals, estResVals, estResBytes uint64
 	// set holds the strings of the blocks that store them as they are, and
 	// setCodes the code of each by its place when the plan has other
 	// sources.
 	set      *valueSet
 	setCodes codeMap
 	srcs     []planSource
+	// srcFilter is a register-blocked Bloom filter over needed entries of
+	// srcs used for O(1) rejection of true singletons during residual merges.
+	srcFilter srcBloom
 	// memory stays charged until the writer has emitted the dictionary.
 	memory mergeReservation
 	pooled int
@@ -101,8 +109,12 @@ type sharedPlan struct {
 	// block and local hold, for the values of the block being gathered, the
 	// code and the number of the string in its source, which for the set is
 	// the number it got there, and from the sources of runs of them.
+	// resData and resOffs hold residual strings for the block being gathered
+	// during a merge.
 	block, local []uint32
 	from         []fromRun
+	resData      []byte
+	resOffs      []uint32
 	seen         [sharedSeen]uint32
 	heap         []int32
 	walk         []planWalk
@@ -205,6 +217,7 @@ type planWalk struct {
 	pos, at, n int
 	val, buf   []byte
 	code       uint32
+	excCur     excPageCursor
 }
 
 // maxPlanBytes bounds the buffers that a pooled plan keeps.
@@ -219,14 +232,19 @@ var sharedPlans = mem.Pool[sharedPlan]{Reset: func(sp *sharedPlan) bool {
 	}
 	for i := range sp.walk {
 		sp.walk[i].val = nil
-		retained += cap(sp.walk[i].buf)
+		sp.walk[i].excCur.reset()
+		retained += cap(sp.walk[i].buf) + cap(sp.walk[i].excCur.zbuf) + 4*cap(sp.walk[i].excCur.offs)
 	}
 	sp.srcs, sp.set = sp.srcs[:0], nil
-	sp.merged, sp.tentative, sp.starved, sp.codes, sp.planned, sp.flat, sp.values = false, false, false, 0, 0, 0, 0
+	sp.merged, sp.tentative, sp.residual, sp.starved = false, false, false, false
+	sp.codes, sp.planned, sp.flat, sp.values = 0, 0, 0, 0
+	sp.estHeavyVals, sp.estResVals, sp.estResBytes = 0, 0, 0
 	sp.block, sp.local, sp.from = sp.block[:0], sp.local[:0], sp.from[:0]
+	sp.resData, sp.resOffs = sp.resData[:0], sp.resOffs[:0]
+	sp.srcFilter.words, sp.srcFilter.mask = sp.srcFilter.words[:0], 0
 	sp.numbers = sp.numbers[:0]
 	sp.numbersAt = nil
-	sp.pooled = retained + 4*(cap(sp.numbers)+cap(sp.heap)) + 8*cap(sp.from) + cap(sp.last)
+	sp.pooled = retained + 4*(cap(sp.numbers)+cap(sp.heap)+cap(sp.resOffs)) + 8*(cap(sp.from)+cap(sp.srcFilter.words)) + cap(sp.last) + cap(sp.resData)
 	sp.memory = mergeReservation{}
 
 	return sp.pooled <= maxPlanBytes
@@ -307,7 +325,7 @@ func (sp *sharedPlan) load(i int) error {
 		return nil
 	}
 	var err error
-	wk.buf, err = sp.srcs[i].dict.entry(wk.buf[:0], wk.pos)
+	wk.buf, err = sp.srcs[i].dict.entryCached(wk.buf[:0], wk.pos, &wk.excCur)
 	wk.val = wk.buf
 
 	return err
@@ -386,6 +404,7 @@ func (sp *sharedPlan) startWalks(coded bool) error {
 	sp.heap = sp.heap[:0]
 	for i := 0; i < k; i++ {
 		sp.walk[i].pos, sp.walk[i].at, sp.walk[i].n = -1, -1, sp.entries(i)
+		sp.walk[i].excCur.reset()
 		ok, err := sp.advance(i, coded)
 		if err != nil {
 			return err
@@ -488,6 +507,21 @@ func (sp *sharedPlan) number() (bool, error) {
 		if err := sp.startWalks(false); err != nil {
 			return false, err
 		}
+		if sp.residual && len(sp.srcs) > 0 {
+			srcEntries := 0
+			for i := range sp.srcs {
+				srcEntries += sp.srcs[i].dict.stored
+			}
+			bloomBytes := srcBloomBytesFor(srcEntries)
+			if bloomBytes > 0 && sp.memory.budget != nil {
+				if !sp.memory.take(int64(bloomBytes)) {
+					sp.starved = true
+
+					return false, nil
+				}
+			}
+			sp.srcFilter.reset(srcEntries)
+		}
 		code := -1
 		for len(sp.heap) > 0 {
 			i := int(sp.heap[0])
@@ -496,6 +530,9 @@ func (sp *sharedPlan) number() (bool, error) {
 				code++
 				sp.last = append(sp.last[:0], wk.val...)
 				sp.stats.add(wk.val)
+			}
+			if i < len(sp.srcs) && sp.srcFilter.active() {
+				sp.srcFilter.add(wk.val)
 			}
 			sp.codesOf(i).put(wk.pos, uint32(code))
 			if err := sp.pop(false); err != nil {
@@ -612,6 +649,76 @@ func (sp *sharedPlan) put(src int32, codes, locals []uint32) {
 		return
 	}
 	sp.from = append(sp.from, fromRun{src, int32(len(codes))})
+}
+
+// putBuf appends n values starting at from of sb, supporting mixed heavy-hitter
+// sources and per-block residual strings.
+func (sp *sharedPlan) putBuf(sb *sharedBuf, from, n int) {
+	if !sb.mixed {
+		sp.put(sb.src, sb.codes[from:from+n], sb.locals[from:from+n])
+
+		return
+	}
+	sentinel := uint32(sp.codes)
+	codes := sb.codes[from : from+n]
+	locals := sb.locals[from : from+n]
+	srcs := sb.srcs[from : from+n]
+	sp.block = append(sp.block, codes...)
+	sp.local = append(sp.local, locals...)
+	for i := 0; i < n; i++ {
+		src := srcs[i]
+		if k := len(sp.from) - 1; k >= 0 && sp.from[k].src == src {
+			sp.from[k].n++
+		} else {
+			sp.from = append(sp.from, fromRun{src, 1})
+		}
+		if codes[i] == sentinel {
+			r := locals[i]
+			if len(sp.resOffs) == 0 {
+				sp.resOffs = append(sp.resOffs, 0)
+			}
+			sp.resData = append(sp.resData, sb.resData[sb.resOffs[r]:sb.resOffs[r+1]]...)
+			sp.resOffs = append(sp.resOffs, uint32(len(sp.resData)))
+		}
+	}
+}
+
+// lookupResidual resolves a non-dictionary string against a heavy-hitter
+// merged plan: first checking sp.set, then probing sp.srcs (skipping skipSrc)
+// only when sp.srcFilter indicates a possible cross-part match. This guarantees
+// strict disjointness between part.Dictionary and block residuals.
+func (sp *sharedPlan) lookupResidual(val []byte, skipSrc int32) (code uint32, src int32, local uint32, ok bool, err error) {
+	if sp.set != nil {
+		if place, found := sp.set.find(val); found {
+			return sp.codeOf(len(sp.srcs), place), int32(len(sp.srcs)), sp.set.order[place], true, nil
+		}
+	}
+	if sp.srcFilter.active() && sp.srcFilter.mayContain(val) {
+		for k := range sp.srcs {
+			if int32(k) == skipSrc {
+				continue
+			}
+			s := &sp.srcs[k]
+			c, found, ferr := s.dict.Find(val)
+			if ferr != nil {
+				return 0, -1, 0, false, ferr
+			}
+			if !found {
+				continue
+			}
+			if s.need != nil && !s.need.Get(int(c)) {
+				continue
+			}
+			idx, ierr := s.dict.index(c)
+			if ierr != nil {
+				return 0, -1, 0, false, ierr
+			}
+
+			return s.codes.get(idx), int32(k), uint32(idx), true, nil
+		}
+	}
+
+	return 0, -1, 0, false, nil
 }
 
 // fresh reports whether code was not among the last codes it was asked for.
@@ -817,7 +924,7 @@ func (w *Writer) shareColumn(path string, runs []valueRun, total int) {
 			seen, most = seen+1, max(most, lengths[l])
 		}
 	}
-	if int(most)*8 < seen*7 || lengths[len(lengths)-1] == most {
+	if int(most)*2 < seen || lengths[len(lengths)-1] == most {
 		return
 	}
 	set := valueSets.Get()
@@ -825,39 +932,94 @@ func (w *Writer) shareColumn(path string, runs []valueRun, total int) {
 		valueSets.Put(set)
 		w.skipShare(path, total)
 	}
-	for pass := 0; pass < 2; pass++ {
+	for _, r := range runs {
+		for i := r.from; i < r.to; i++ {
+			if (i-r.from)/shareRun%shareSample == 0 && !set.add(r.c.Bytes(i)) {
+				reject()
+
+				return
+			}
+		}
+	}
+	// Values that hardly repeat gain nothing, and the few values of a
+	// column that holds no others fit the dictionaries of its blocks,
+	// which count their rows.
+	if set.added >= sharedTrialValues &&
+		((set.added-uint64(set.len()))*shareRepeats < set.added || set.len() <= maxCounted) {
+		reject()
+
+		return
+	}
+
+	residual := false
+	if set.len() > 0 {
+		n := min(total, set.len()*setAhead)
+		set.reserve(n, n*(len(set.data)/set.len()+1), nil)
+	}
+	maxFull := total * (sharedGain - 1) / sharedGain
+	overflowed := false
+	for _, r := range runs {
+		for i := r.from; i < r.to; i++ {
+			if (i-r.from)/shareRun%shareSample != 0 {
+				if !set.add(r.c.Bytes(i)) {
+					reject()
+
+					return
+				}
+				if set.len() > maxFull {
+					overflowed = true
+
+					break
+				}
+			}
+		}
+		if overflowed {
+			break
+		}
+	}
+	if overflowed {
+		// Full sharing already exceeded the sharedGain distinctness limit:
+		// count occurrences in a bounded 2-bit Count-Min sketch (<= 4 MiB)
+		// and admit only repeated heavy hitters (count >= 2).
+		var sk heavySketch
+		sk.reset(uint64(total))
 		for _, r := range runs {
 			for i := r.from; i < r.to; i++ {
-				if ((i-r.from)/shareRun%shareSample == 0) == (pass == 0) && !set.add(r.c.Bytes(i)) {
+				sk.add(r.c.Bytes(i))
+			}
+		}
+		set.reset()
+		for _, r := range runs {
+			for i := r.from; i < r.to; i++ {
+				val := r.c.Bytes(i)
+				if sk.atLeast2(val) && !set.add(val) {
 					reject()
 
 					return
 				}
 			}
 		}
-		// Values that hardly repeat gain nothing, and the few values of a
-		// column that holds no others fit the dictionaries of its blocks,
-		// which count their rows.
-		if pass == 0 && set.added >= sharedTrialValues &&
-			((set.added-uint64(set.len()))*shareRepeats < set.added || set.len() <= maxCounted) {
+		if set.multiCount < 2 {
 			reject()
 
 			return
 		}
-		if pass == 0 && set.len() > 0 {
-			n := min(total, set.len()*setAhead)
-			set.reserve(n, n*(len(set.data)/set.len()+1), nil)
-		}
-	}
-	if set.len()*sharedGain > total*(sharedGain-1) {
-		reject()
-
-		return
+		set.compactMulti()
+		residual = true
 	}
 	set.seal()
 	sp := sharedPlans.Get()
-	sp.set, sp.tentative, sp.planned = set, true, uint64(total)
-	if ok, _ := sp.number(); !ok {
+	sp.set, sp.tentative, sp.residual, sp.planned = set, true, residual, uint64(total)
+	ok, _ := sp.number()
+	if !ok && !residual && set.multiCount >= 2 {
+		// Retry with repeated heavy hitters only when singleton outliers
+		// prevented full-set packing.
+		set.compactMulti()
+		set.seal()
+		sp.residual = true
+		ok, _ = sp.number()
+	}
+	if !ok {
 		sp.set = nil
 		sp.release()
 		reject()
@@ -868,11 +1030,42 @@ func (w *Writer) shareColumn(path string, runs []valueRun, total int) {
 	w.setPlan(sp)
 }
 
+// appendResidualSubChunk appends the residual sub-chunk of an encSharedResidual
+// block: uvarint(resCount) + appendInts(resLens) + packed or compressed blob.
+func (w *Writer) appendResidualSubChunk(resLens []int64, resData []byte) {
+	w.block = binary.AppendUvarint(w.block, uint64(len(resLens)))
+	w.block = appendInts(w.block, resLens, &w.blobs, &w.e)
+	stride := 0
+	if w.packs(vec.KindString) && len(resLens) >= minPackedStrings && resLens[0] > 0 {
+		s := resLens[0]
+		uniform := true
+		for _, l := range resLens[1:] {
+			if l != s {
+				uniform = false
+
+				break
+			}
+		}
+		if uniform {
+			stride = int(s)
+		}
+	}
+	if stride > 0 {
+		if out, packed := w.values.appendPackedBlob(w.block, resData, stride, &w.e.zbuf); packed {
+			w.block = out
+
+			return
+		}
+	}
+	w.block = w.values.appendBlob(w.block, resData, &w.e.zbuf)
+}
+
 // weigh encodes the first block that holds enough values of a column that a
 // flush planned to share in the form the block would take on its own, and
 // keeps the plan when the dictionary and the codes of all blocks come out
-// smaller by enough. A block of fewer values keeps its own form, and the
-// plan waits for the next.
+// smaller by enough. When singleton dilution causes full sharing to fail
+// weigh, it falls back to heavy-hitter (count >= 2) sharing with per-block
+// residuals before giving up.
 func (w *Writer) weigh(ent *dirEntry, c *shred.Column, sp *sharedPlan) bool {
 	if c.Count < sharedTrialValues {
 		return false
@@ -884,12 +1077,72 @@ func (w *Writer) weigh(ent *dirEntry, c *shred.Column, sp *sharedPlan) bool {
 	w.dry = false
 	own := uint64(len(w.block) - start)
 	w.block = w.block[:start]
+	if probe.enc == encFlat && len(c.Data) >= w.pagedFrom && !w.opts.NoTokenFilter && !w.opts.NoWordIndex && !w.wordless {
+		// encFlat columns that page text also emit a WordIndex that
+		// encShared / encSharedResidual eliminates.
+		own += own / indexShare
+	}
 	flat := own * sp.planned / uint64(c.Count)
-	blocks := sp.planned/uint64(c.Count) + 1
-	codes := uint64(sp.codes)
-	shared := sp.layout.size(codes, sp.stats.others, sp.stats.otherBytes, codes) +
-		sp.planned*uint64(bits.Len(uint(sp.codes-1)))/8 + 4*blocks
-	if shared*sharedGain > flat*(sharedGain-1) {
+	if !sp.residual {
+		blocks := sp.planned/uint64(c.Count) + 1
+		codes := uint64(sp.codes)
+		shared := sp.layout.size(codes, sp.stats.others, sp.stats.otherBytes, codes) +
+			sp.planned*uint64(bits.Len(uint(sp.codes-1)))/8 + 4*blocks
+		if shared*sharedGain <= flat*(sharedGain-1) {
+			sp.tentative, sp.flat = false, flat
+
+			return true
+		}
+		if sp.set.multiCount < 2 {
+			w.dropPlan(sp, true)
+
+			return false
+		}
+		sp.set.compactMulti()
+		sp.set.seal()
+		sp.residual = true
+		if ok, _ := sp.number(); !ok {
+			w.dropPlan(sp, true)
+
+			return false
+		}
+	}
+	// Weigh heavy-hitter part dictionary + encSharedResidual on the trial block.
+	sentinel := uint32(sp.codes)
+	codes := w.codes32[:0]
+	w.ints = w.ints[:0]
+	w.resData = w.resData[:0]
+	heavyCount := 0
+	for i := 0; i < c.Count; i++ {
+		val := c.Bytes(i)
+		if place, ok := sp.set.find(val); ok {
+			codes = append(codes, place)
+			heavyCount++
+		} else {
+			codes = append(codes, sentinel)
+			w.ints = append(w.ints, int64(len(val)))
+			w.resData = append(w.resData, val...)
+		}
+	}
+	w.codes32 = codes
+	if heavyCount == 0 {
+		w.dropPlan(sp, true)
+
+		return false
+	}
+	if len(w.ints) == 0 {
+		w.block = appendSharedCodes(w.block, codes, &w.e.tmp)
+	} else {
+		w.resCodes = appendSharedCodes(w.resCodes[:0], codes, &w.e.tmp)
+		w.block = binary.AppendUvarint(w.block, uint64(len(w.resCodes)))
+		w.block = append(w.block, w.resCodes...)
+		w.appendResidualSubChunk(w.ints, w.resData)
+	}
+	chunkBytes := uint64(len(w.block) - start)
+	w.block = w.block[:start]
+	chunksEst := chunkBytes * sp.planned / uint64(c.Count)
+	dictEst := sp.layout.size(uint64(sp.codes), sp.stats.others, sp.stats.otherBytes, uint64(sp.codes))
+	if (dictEst+chunksEst)*sharedGain > flat*(sharedGain-1) {
 		w.dropPlan(sp, true)
 
 		return false
@@ -900,8 +1153,9 @@ func (w *Writer) weigh(ent *dirEntry, c *shred.Column, sp *sharedPlan) bool {
 }
 
 // encodeShared appends the string column c as codes of its part dictionary
-// and reports whether it did; when it did not, the block stores the column
-// in a form of its own.
+// (encShared when zero singletons, encSharedResidual when >= 1 singleton) and
+// reports whether it did; when it did not, the block stores the column in a
+// form of its own.
 func (w *Writer) encodeShared(ent *dirEntry, c *shred.Column, sp *sharedPlan) bool {
 	n := c.Count
 	codes := sp.block
@@ -909,43 +1163,152 @@ func (w *Writer) encodeShared(ent *dirEntry, c *shred.Column, sp *sharedPlan) bo
 		if sp.tentative && !w.weigh(ent, c, sp) {
 			return false
 		}
+		sentinel := uint32(sp.codes)
 		codes = w.codes32[:0]
+		w.resIdx = w.resIdx[:0]
+		heavyCount := 0
 		for i := 0; i < n; i++ {
 			place, ok := sp.set.find(c.Bytes(i))
-			if !ok {
+			if ok {
+				codes = append(codes, place)
+				heavyCount++
+
+				continue
+			}
+			if !sp.residual {
 				// A row that Share was not told of.
 				return false
 			}
-			codes = append(codes, place)
+			codes = append(codes, sentinel)
+			w.resIdx = append(w.resIdx, uint32(i))
 		}
 		w.codes32 = codes
-	} else if len(codes) != n {
+		if sp.residual && heavyCount == 0 {
+			return false
+		}
+		if len(w.resIdx) == 0 {
+			w.block = appendSharedCodes(w.block, codes, &w.e.tmp)
+			for _, code := range codes {
+				sp.used.Set(int(code))
+			}
+			sp.values += uint64(n)
+			ent.enc = encShared
+			w.noSum(ent.pathID)
+			if !w.opts.NoTokenFilter {
+				w.tokenizeShared(c, sp, codes)
+			}
+
+			return true
+		}
+		w.resCodes = appendSharedCodes(w.resCodes[:0], codes, &w.e.tmp)
+		w.block = binary.AppendUvarint(w.block, uint64(len(w.resCodes)))
+		w.block = append(w.block, w.resCodes...)
+		w.ints = w.ints[:0]
+		w.resData = w.resData[:0]
+		for _, idx := range w.resIdx {
+			val := c.Bytes(int(idx))
+			w.ints = append(w.ints, int64(len(val)))
+			w.resData = append(w.resData, val...)
+		}
+		w.appendResidualSubChunk(w.ints, w.resData)
+		for _, code := range codes {
+			if code < sentinel {
+				sp.used.Set(int(code))
+			}
+		}
+		sp.values += uint64(n)
+		ent.enc = encSharedResidual
+		w.hasSharedResidual = true
+		w.noSum(ent.pathID)
+		if !w.opts.NoTokenFilter {
+			w.tokenizeShared(c, sp, codes)
+		}
+
+		return true
+	}
+	if len(codes) != n {
 		w.err = errShared
 
 		return false
 	}
-	w.block = appendSharedCodes(w.block, codes, &w.e.tmp)
+	sentinel := uint32(sp.codes)
+	resCount := 0
+	if len(sp.resOffs) > 1 {
+		resCount = len(sp.resOffs) - 1
+	}
+	if resCount == 0 {
+		w.block = appendSharedCodes(w.block, codes, &w.e.tmp)
+		for _, code := range codes {
+			sp.used.Set(int(code))
+		}
+		sp.values += uint64(n)
+		ent.enc = encShared
+		w.noSum(ent.pathID)
+		if !w.opts.NoTokenFilter {
+			w.tokenizeShared(c, sp, codes)
+		}
+		sp.block, sp.local, sp.from = sp.block[:0], sp.local[:0], sp.from[:0]
+		sp.resData, sp.resOffs = sp.resData[:0], sp.resOffs[:0]
+
+		return true
+	}
+	if resCount == n {
+		// Every row in this merged block is a residual: emit a plain encFlat
+		// chunk directly so the part dictionary is never referenced with zero
+		// heavy-hitter codes.
+		w.ints = w.ints[:0]
+		for r := 0; r < resCount; r++ {
+			w.ints = append(w.ints, int64(sp.resOffs[r+1]-sp.resOffs[r]))
+		}
+		w.block = appendInts(w.block, w.ints, &w.blobs, &w.e)
+		w.block = w.values.appendBlob(w.block, sp.resData, &w.e.zbuf)
+		ent.enc = encFlat
+		w.noSum(ent.pathID)
+		if !w.opts.NoTokenFilter {
+			for r := 0; r < resCount; r++ {
+				w.tokenize(vec.KindString, sp.resData[sp.resOffs[r]:sp.resOffs[r+1]])
+			}
+		}
+		sp.block, sp.local, sp.from = sp.block[:0], sp.local[:0], sp.from[:0]
+		sp.resData, sp.resOffs = sp.resData[:0], sp.resOffs[:0]
+
+		return true
+	}
+	w.resCodes = appendSharedCodes(w.resCodes[:0], codes, &w.e.tmp)
+	w.block = binary.AppendUvarint(w.block, uint64(len(w.resCodes)))
+	w.block = append(w.block, w.resCodes...)
+	w.ints = w.ints[:0]
+	for r := 0; r < resCount; r++ {
+		w.ints = append(w.ints, int64(sp.resOffs[r+1]-sp.resOffs[r]))
+	}
+	w.appendResidualSubChunk(w.ints, sp.resData)
 	for _, code := range codes {
-		sp.used.Set(int(code))
+		if code < sentinel {
+			sp.used.Set(int(code))
+		}
 	}
 	sp.values += uint64(n)
-	ent.enc = encShared
+	ent.enc = encSharedResidual
+	w.hasSharedResidual = true
 	w.noSum(ent.pathID)
 	if !w.opts.NoTokenFilter {
 		w.tokenizeShared(c, sp, codes)
 	}
 	sp.block, sp.local, sp.from = sp.block[:0], sp.local[:0], sp.from[:0]
+	sp.resData, sp.resOffs = sp.resData[:0], sp.resOffs[:0]
 
 	return true
 }
 
 // tokenizeShared adds the tokens of the strings of a block of a shared
-// column, each string once for the most part.
+// column, each heavy-hitter string once for the most part, plus every residual
+// string when encSharedResidual is used.
 func (w *Writer) tokenizeShared(c *shred.Column, sp *sharedPlan, codes []uint32) {
 	sp.seen = [sharedSeen]uint32{}
+	sentinel := uint32(sp.codes)
 	if !sp.merged {
 		for i, code := range codes {
-			if sp.fresh(code) {
+			if code == sentinel || sp.fresh(code) {
 				w.tokenize(vec.KindString, c.Bytes(i))
 			}
 		}
@@ -954,8 +1317,13 @@ func (w *Writer) tokenizeShared(c *shred.Column, sp *sharedPlan, codes []uint32)
 	}
 	i := 0
 	for _, run := range sp.from {
+		if run.src < 0 {
+			i += int(run.n)
+
+			continue
+		}
 		for end := i + int(run.n); i < end; i++ {
-			if !sp.fresh(codes[i]) {
+			if codes[i] == sentinel || !sp.fresh(codes[i]) {
 				continue
 			}
 			if int(run.src) == len(sp.srcs) {
@@ -963,14 +1331,21 @@ func (w *Writer) tokenizeShared(c *shred.Column, sp *sharedPlan, codes []uint32)
 
 				continue
 			}
+			var cur *excPageCursor
+			if int(run.src) < len(sp.walk) {
+				cur = &sp.walk[run.src].excCur
+			}
 			var err error
-			if w.e.tmp, err = sp.srcs[run.src].dict.entry(w.e.tmp[:0], int(sp.local[i])); err != nil {
+			if w.e.tmp, err = sp.srcs[run.src].dict.entryCached(w.e.tmp[:0], int(sp.local[i]), cur); err != nil {
 				w.err = err
 
 				return
 			}
 			w.tokenize(vec.KindString, w.e.tmp)
 		}
+	}
+	for r := 0; r+1 < len(sp.resOffs); r++ {
+		w.tokenize(vec.KindString, sp.resData[sp.resOffs[r]:sp.resOffs[r+1]])
 	}
 }
 
@@ -1116,8 +1491,8 @@ func unpack32(dst []uint32, src []byte, width uint) uint32 {
 
 // writeDictionaries writes the dictionary of every shared column and
 // returns what the footer says of them.
-func (w *Writer) writeDictionaries() ([]byte, bool) {
-	footer := w.dictFooter[:0]
+func (w *Writer) writeDictionaries() (footer []byte, hasDicts, hasCompactExc bool) {
+	footer = w.dictFooter[:0]
 	// The dictionaries lie in the order of their paths in the part; a path
 	// that blocks hold as codes has a number.
 	var plans []*sharedPlan
@@ -1135,7 +1510,7 @@ func (w *Writer) writeDictionaries() ([]byte, bool) {
 	if len(plans) == 0 && len(tried) == 0 {
 		w.dictFooter = footer
 
-		return nil, false
+		return nil, false, false
 	}
 	sort.Slice(plans, func(a, b int) bool { return w.ids[plans[a].path] < w.ids[plans[b].path] })
 	footer = binary.AppendUvarint(footer, uint64(len(plans)))
@@ -1152,6 +1527,11 @@ func (w *Writer) writeDictionaries() ([]byte, bool) {
 			break
 		}
 		slots, others, metaTailOff, metaTailLen := dw.finish(sp.codes, sp.used)
+		leadByte := byte(dictLeadNone)
+		if dw.exceptions > 0 {
+			leadByte = dictLeadCompact
+			hasCompactExc = true
+		}
 		flat := sp.flat
 		if sp.values < sp.planned {
 			hi, lo := bits.Mul64(sp.flat, sp.values)
@@ -1164,9 +1544,9 @@ func (w *Writer) writeDictionaries() ([]byte, bool) {
 		footer = binary.AppendUvarint(footer, flat)
 		footer = binary.AppendUvarint(footer, off)
 		footer = binary.AppendUvarint(footer, slots)
-		footer = binary.AppendUvarint(footer, uint64(len(dw.others)))
+		footer = binary.AppendUvarint(footer, dw.exceptions)
 		footer = binary.AppendUvarint(footer, others)
-		footer = append(footer, byte(sp.layout.lead))
+		footer = append(footer, leadByte)
 		footer = binary.AppendUvarint(footer, uint64(len(sp.layout.head)))
 		footer = append(footer, sp.layout.head...)
 		footer = binary.AppendUvarint(footer, metaTailOff)
@@ -1182,7 +1562,7 @@ func (w *Writer) writeDictionaries() ([]byte, bool) {
 	}
 	w.dictFooter = footer
 
-	return footer, len(plans) > 0
+	return footer, len(plans) > 0, hasCompactExc
 }
 
 // noteTried records that a merge found the column at path, of values values
@@ -1233,11 +1613,11 @@ func (w *Writer) sharesAlike(src *Part, i int) bool {
 			continue
 		}
 		sp := w.sharedPlan(src.paths[id])
-		if ent[5] == encShared {
+		if ent[5] == encShared || ent[5] == encSharedResidual {
 			if sp == nil || sp.source(src) < 0 {
 				return false
 			}
-		} else if sp != nil {
+		} else if sp != nil && !sp.residual {
 			if _, numbered := sp.numbersAt[blockKey{src, i}]; !numbered {
 				return false
 			}
@@ -1249,11 +1629,12 @@ func (w *Writer) sharesAlike(src *Part, i int) bool {
 
 // recodedChunk is where the chunk of a directory entry of a copied block
 // lies in the copy; shared is set when the copy stores codes where the block
-// stored the strings.
+// stored another encoding (or changes between encShared and encSharedResidual).
 type recodedChunk struct {
 	at               int
 	off, length, crc uint32
 	shared           bool
+	enc              uint8
 	blockWordIdx     uint32
 	indexDir         uint32
 	indexLists       uint32
@@ -1273,7 +1654,7 @@ func (w *Writer) copyChunks(src *Part, i int, data, ents, _ []byte) error {
 		if ents[at+6]&flagIndexed != 0 {
 			hasIndexed = true
 		}
-		if ents[at+5] == encShared || (w.planned > 0 && vec.Kind(ents[at+4]) == vec.KindString &&
+		if ents[at+5] == encShared || ents[at+5] == encSharedResidual || (w.planned > 0 && vec.Kind(ents[at+4]) == vec.KindString &&
 			uint64(id) < uint64(len(src.paths)) && w.plans[src.paths[id]] != nil) {
 			recode = true
 		}
@@ -1342,7 +1723,7 @@ func (w *Writer) copyChunks(src *Part, i int, data, ents, _ []byte) error {
 			sp = w.sharedPlan(src.paths[id])
 		}
 		if sp == nil {
-			if e[5] == encShared {
+			if e[5] == encShared || e[5] == encSharedResidual {
 				return ErrCorrupt
 			}
 			rc := recodedChunk{at: int(k), off: uint32(start), length: length, crc: crc}
@@ -1394,7 +1775,10 @@ func (w *Writer) copyChunks(src *Part, i int, data, ents, _ []byte) error {
 			w.block = append(w.block, chunk[:len(chunk)-len(rest)]...)
 		}
 		w.codes32, w.locals32 = grow(w.codes32, count), grow(w.locals32, count)
-		if e[5] == encShared {
+		sentinel := uint32(sp.codes)
+		outEnc := uint8(encShared)
+		switch {
+		case e[5] == encShared:
 			d, ok := src.Dictionary(id)
 			if !ok {
 				return ErrCorrupt
@@ -1405,21 +1789,162 @@ func (w *Writer) copyChunks(src *Part, i int, data, ents, _ []byte) error {
 			if err := sp.fromDict(sp.source(src), w.codes32, w.locals32); err != nil {
 				return err
 			}
-		} else {
+			w.block = appendSharedCodes(w.block, w.codes32, &w.e.tmp)
+			for _, code := range w.codes32 {
+				sp.used.Set(int(code))
+			}
+			sp.values += uint64(count)
+		case e[5] == encSharedResidual:
+			d, ok := src.Dictionary(id)
+			if !ok {
+				return ErrCorrupt
+			}
+			srcSent := uint32(d.codes)
+			var resBytes []byte
+			if w.codes32, resBytes, ok = parseSharedResidualCodes(w.codes32, rest, count, uint64(srcSent)+1); !ok {
+				return ErrCorrupt
+			}
+			resCount, resLens, resData, err := decodeResidualSubChunk(resBytes, count, b.d)
+			if err != nil {
+				return err
+			}
+			srcIdx := sp.source(src)
+			s := &sp.srcs[srcIdx]
+			holes := d.liveLen != 0
+			if holes && !d.checkedLive() {
+				return ErrCorrupt
+			}
+			w.ints = w.ints[:0]
+			w.resData = w.resData[:0]
+			resOrd, resOff, heavyCount := 0, uint64(0), 0
+			for j, c := range w.codes32 {
+				if c != srcSent {
+					at, good := int(c), int(c) < d.stored
+					if holes {
+						at, good = int(c), int(c) < d.codes
+						if good {
+							at, good = d.rank(c)
+						}
+					}
+					if !good {
+						return ErrCorrupt
+					}
+					mc := s.codes.get(at)
+					w.codes32[j] = mc
+					sp.used.Set(int(mc))
+					heavyCount++
+
+					continue
+				}
+				if resOrd >= resCount {
+					return ErrCorrupt
+				}
+				l := uint64(resLens[resOrd])
+				val := resData[resOff : resOff+l]
+				resOff += l
+				resOrd++
+				mc, _, _, promoted, lerr := sp.lookupResidual(val, srcIdx)
+				if lerr != nil {
+					return lerr
+				}
+				if promoted {
+					w.codes32[j] = mc
+					sp.used.Set(int(mc))
+					heavyCount++
+				} else {
+					w.codes32[j] = sentinel
+					w.ints = append(w.ints, int64(l))
+					w.resData = append(w.resData, val...)
+				}
+			}
+			if resOrd != resCount || heavyCount == 0 {
+				return ErrCorrupt
+			}
+			if len(w.ints) == 0 {
+				w.block = appendSharedCodes(w.block, w.codes32, &w.e.tmp)
+				outEnc = encShared
+			} else {
+				w.resCodes = appendSharedCodes(w.resCodes[:0], w.codes32, &w.e.tmp)
+				w.block = binary.AppendUvarint(w.block, uint64(len(w.resCodes)))
+				w.block = append(w.block, w.resCodes...)
+				w.appendResidualSubChunk(w.ints, w.resData)
+				outEnc = encSharedResidual
+				w.hasSharedResidual = true
+			}
+			sp.values += uint64(count)
+		case !sp.residual:
 			at, ok := sp.numbersAt[blockKey{src, i}]
 			if !ok || at+count > len(sp.numbers) {
 				return errShared
 			}
 			sp.fromNumbers(sp.numbers[at:at+count], w.codes32, w.locals32)
+			w.block = appendSharedCodes(w.block, w.codes32, &w.e.tmp)
+			for _, code := range w.codes32 {
+				sp.used.Set(int(code))
+			}
+			sp.values += uint64(count)
+		default:
+			// Residual plan recoding an encFlat/encDict/encConst/encTimed block.
+			if err := b.DecodeValues(ref, &w.copyCol); err != nil {
+				return err
+			}
+			w.ints = w.ints[:0]
+			w.resData = w.resData[:0]
+			heavyCount := 0
+			for j := 0; j < count; j++ {
+				val := w.copyCol.Bytes(j)
+				mc, _, _, promoted, lerr := sp.lookupResidual(val, -1)
+				if lerr != nil {
+					return lerr
+				}
+				if promoted {
+					w.codes32[j] = mc
+					heavyCount++
+				} else {
+					w.codes32[j] = sentinel
+					w.ints = append(w.ints, int64(len(val)))
+					w.resData = append(w.resData, val...)
+				}
+			}
+			if heavyCount == 0 {
+				// No heavy hitters in this block: copy the original chunk unchanged.
+				w.block = w.block[:start]
+				rc := recodedChunk{at: int(k), off: uint32(start), length: ref.length, crc: crc}
+				if e[6]&flagIndexed != 0 && !w.opts.NoTokenFilter {
+					idxPlus1, dirLen, listsLen, err := w.copyWordIndex(src, i, ref, data)
+					if err != nil {
+						return err
+					}
+					rc.blockWordIdx = idxPlus1
+					rc.indexDir = dirLen
+					rc.indexLists = listsLen
+				}
+				w.block = append(w.block, chunk...)
+				w.recoded = append(w.recoded, rc)
+
+				continue
+			}
+			for _, mc := range w.codes32 {
+				if mc < sentinel {
+					sp.used.Set(int(mc))
+				}
+			}
+			if len(w.ints) == 0 {
+				w.block = appendSharedCodes(w.block, w.codes32, &w.e.tmp)
+				outEnc = encShared
+			} else {
+				w.resCodes = appendSharedCodes(w.resCodes[:0], w.codes32, &w.e.tmp)
+				w.block = binary.AppendUvarint(w.block, uint64(len(w.resCodes)))
+				w.block = append(w.block, w.resCodes...)
+				w.appendResidualSubChunk(w.ints, w.resData)
+				outEnc = encSharedResidual
+				w.hasSharedResidual = true
+			}
+			sp.values += uint64(count)
 		}
-		w.block = appendSharedCodes(w.block, w.codes32, &w.e.tmp)
-		for _, code := range w.codes32 {
-			sp.used.Set(int(code))
-		}
-		sp.values += uint64(count)
 		w.recoded = append(w.recoded, recodedChunk{
 			at: int(k), off: uint32(start), length: uint32(len(w.block) - start),
-			crc: crc32.Checksum(w.block[start:], castagnoli), shared: e[5] != encShared,
+			crc: crc32.Checksum(w.block[start:], castagnoli), shared: e[5] != outEnc, enc: outEnc,
 		})
 	}
 
@@ -1474,7 +1999,12 @@ func (w *Writer) patchCopied(src *Part, ents, stats []byte, dirEntriesEnd int) (
 					crc:    binary.LittleEndian.Uint32(e[20:]),
 				}
 				readStats(stats, old, &ref, srcHasDirLen, srcGroupWordIndex)
-				e[5], e[6], e[7] = encShared, e[6]&(flagSparse|flagSharedPresence), 0
+				rcIdx := rcOf[j]
+				outEnc := uint8(encShared)
+				if rcIdx >= 0 && w.recoded[rcIdx].enc != 0 {
+					outEnc = w.recoded[rcIdx].enc
+				}
+				e[5], e[6], e[7] = outEnc, e[6]&(flagSparse|flagSharedPresence), 0
 				if e[6]&flagSparse != 0 {
 					if e[6]&flagSharedPresence != 0 {
 						w.stats = binary.AppendUvarint(w.stats, uint64(ref.presenceOff))
