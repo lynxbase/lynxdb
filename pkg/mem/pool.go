@@ -52,8 +52,10 @@ type Evictor interface {
 	EvictBytes(target int64) (reclaimed int64)
 }
 
-type evictorHolder struct {
-	e Evictor
+type poolHooks struct {
+	evictor           Evictor
+	onReleaseBelowPct int64
+	onRelease         func()
 }
 
 // PoolLimitError reports that a reservation exceeded a BytePool's capacity.
@@ -85,7 +87,7 @@ type BytePool struct {
 	softRatioPct atomic.Int64
 	donor        atomic.Pointer[BytePool]
 	borrower     atomic.Pointer[BytePool]
-	evictor      atomic.Pointer[evictorHolder]
+	hooks        atomic.Pointer[poolHooks]
 
 	// Hot atomic accounting cache line (64 bytes on 64-bit), isolating sibling
 	// pools in RootPool across 128-byte spatial-prefetcher cache-line pairs.
@@ -140,17 +142,21 @@ func (p *BytePool) refreshFastLimits() {
 		p.releaseLimit.Store(math.MaxInt64)
 		return
 	}
+	relLimit := int64(math.MaxInt64)
 	if donor := p.donor.Load(); donor != nil {
-		p.releaseLimit.Store(limit)
-		if donor.evictor.Load() != nil {
+		relLimit = limit
+		if dh := donor.hooks.Load(); dh != nil && dh.evictor != nil {
 			p.fastLimit.Store(pctOf(limit, p.softRatioPct.Load()))
-			return
+		} else {
+			p.fastLimit.Store(limit)
 		}
+	} else {
 		p.fastLimit.Store(limit)
-		return
 	}
-	p.fastLimit.Store(limit)
-	p.releaseLimit.Store(math.MaxInt64)
+	if h := p.hooks.Load(); h != nil && h.onRelease != nil && h.onReleaseBelowPct > 0 {
+		relLimit = min(relLimit, pctOf(limit, h.onReleaseBelowPct))
+	}
+	p.releaseLimit.Store(relLimit)
 }
 
 // Name returns the pool identifier (for example "ingest", "merge", "cache", "query").
@@ -179,6 +185,11 @@ func (p *BytePool) SetLimit(limit int64) {
 	}
 	p.limit.Store(limit)
 	p.refreshFastLimits()
+	if h := p.hooks.Load(); h != nil && h.onRelease != nil && h.onReleaseBelowPct > 0 {
+		if limit <= 0 || p.used.Load() <= pctOf(limit, h.onReleaseBelowPct) {
+			h.onRelease()
+		}
+	}
 }
 
 // Floor returns the non-evictable minimum byte reservation of p.
@@ -303,10 +314,20 @@ func (p *BytePool) SetEvictor(e Evictor) {
 	if p == nil {
 		return
 	}
-	if e == nil {
-		p.evictor.Store(nil)
-	} else {
-		p.evictor.Store(&evictorHolder{e: e})
+	for {
+		old := p.hooks.Load()
+		var next poolHooks
+		if old != nil {
+			next = *old
+		}
+		next.evictor = e
+		var nextPtr *poolHooks
+		if next.evictor != nil || next.onRelease != nil {
+			nextPtr = &next
+		}
+		if p.hooks.CompareAndSwap(old, nextPtr) {
+			break
+		}
 	}
 	if b := p.borrower.Load(); b != nil {
 		b.refreshFastLimits()
@@ -318,11 +339,44 @@ func (p *BytePool) Evictor() Evictor {
 	if p == nil {
 		return nil
 	}
-	h := p.evictor.Load()
+	h := p.hooks.Load()
 	if h == nil {
 		return nil
 	}
-	return h.e
+	return h.evictor
+}
+
+// SetOnReleaseBelow registers a callback invoked whenever Release drops usage
+// from above pct% of Limit() to at or below pct% of Limit(). Passing a nil
+// callback or pct <= 0 clears any registered callback. Steady-state releases
+// strictly below the threshold stay on the inline fast path.
+func (p *BytePool) SetOnReleaseBelow(pct int64, fn func()) {
+	if p == nil {
+		return
+	}
+	if fn == nil || pct <= 0 {
+		pct = 0
+		fn = nil
+	} else {
+		pct = min(100, pct)
+	}
+	for {
+		old := p.hooks.Load()
+		var next poolHooks
+		if old != nil {
+			next = *old
+		}
+		next.onReleaseBelowPct = pct
+		next.onRelease = fn
+		var nextPtr *poolHooks
+		if next.evictor != nil || next.onRelease != nil {
+			nextPtr = &next
+		}
+		if p.hooks.CompareAndSwap(old, nextPtr) {
+			break
+		}
+	}
+	p.refreshFastLimits()
 }
 
 // Reserve charges bytes to p, reclaiming cold cache bytes from a linked donor
@@ -439,7 +493,7 @@ func (p *BytePool) tryReserveElastic(bytes int64, donor *BytePool) bool {
 				donor.repay(haveLoan)
 				haveLoan = 0
 			}
-			if !proactiveTried && next > pctOf(limit, p.softRatioPct.Load()) && donor.evictor.Load() != nil {
+			if !proactiveTried && next > pctOf(limit, p.softRatioPct.Load()) && donor.Evictor() != nil {
 				proactiveTried = true
 				if evictable := donor.Used() - donor.Floor(); evictable > 0 {
 					donor.evictForBorrower(min(bytes, evictable))
@@ -477,7 +531,7 @@ func (p *BytePool) tryReserveElastic(bytes int64, donor *BytePool) bool {
 				// An in-flight Release on p may have lowered p.used just before
 				// calling donor.repay; yield once if donor.loaned still reflects it.
 				evictable := donor.Used() - donor.Floor()
-				if evictable <= 0 || donor.evictor.Load() == nil {
+				if evictable <= 0 || donor.Evictor() == nil {
 					if donor.loaned.Load() > max(0, p.used.Load()-limit) && evictTries < maxEvictAttempts {
 						evictTries++
 						runtime.Gosched()
@@ -554,15 +608,15 @@ func (p *BytePool) evictForBorrower(target int64) int64 {
 	if target <= 0 {
 		return 0
 	}
-	h := p.evictor.Load()
-	if h == nil || h.e == nil {
+	h := p.hooks.Load()
+	if h == nil || h.evictor == nil {
 		return 0
 	}
 	avail := p.Used() - p.Floor()
 	if avail <= 0 {
 		return 0
 	}
-	reclaimed := h.e.EvictBytes(min(target, avail))
+	reclaimed := h.evictor.EvictBytes(min(target, avail))
 	if reclaimed > 0 {
 		p.evictedForQuery.Add(reclaimed)
 	}
@@ -605,13 +659,17 @@ func (p *BytePool) releaseSlow(bytes, next int64) {
 	}
 	if p.borrower.Load() != nil {
 		p.claimed.Add(-actual)
-		return
-	}
-	if donor := p.donor.Load(); donor != nil {
+	} else if donor := p.donor.Load(); donor != nil {
 		limit := p.limit.Load()
 		prev := max(0, next) + actual
 		if limit > 0 && prev > limit {
 			donor.repay(prev - max(limit, max(0, next)))
+		}
+	}
+	if h := p.hooks.Load(); h != nil && h.onRelease != nil && h.onReleaseBelowPct > 0 {
+		limit := p.limit.Load()
+		if limit <= 0 || max(0, next) <= pctOf(limit, h.onReleaseBelowPct) {
+			h.onRelease()
 		}
 	}
 }
