@@ -151,16 +151,25 @@ const (
 
 // Filter entry flags stored in byte 6 of each filterEntry.
 const (
-	// filterPrefix4 marks a string/shared filter that holds MinPrefixLen-byte
+	// FilterPrefix4 marks a string/shared filter that holds MinPrefixLen-byte
 	// prefix hashes alongside whole-token hashes.
-	filterPrefix4 uint8 = 1 << 0
-	// filterNgram marks a string/shared filter that holds MinNgramLen-byte
+	FilterPrefix4 uint8 = 1 << 0
+	// FilterNgram marks a string/shared filter that holds MinNgramLen-byte
 	// canonical token n-gram hashes (or 1-byte canonical character hashes
-	// when filterCharsOnly is also set).
-	filterNgram uint8 = 1 << 1
-	// filterCharsOnly marks a filterNgram filter whose column exceeded
+	// when FilterCharsOnly is also set).
+	FilterNgram uint8 = 1 << 1
+	// FilterCharsOnly marks a FilterNgram filter whose column exceeded
 	// maxColumnNgrams distinct 4-grams and stores 1-byte CharHash values.
-	filterCharsOnly uint8 = 1 << 2
+	FilterCharsOnly uint8 = 1 << 2
+
+	// NoPath is the sentinel column ID for shared string (Kind 0) and block
+	// numeric (vec.KindInt) filters.
+	NoPath uint32 = ^uint32(0)
+
+	filterPrefix4   = FilterPrefix4
+	filterNgram     = FilterNgram
+	filterCharsOnly = FilterCharsOnly
+	noPath          = NoPath
 
 	// maxColumnNgrams caps distinct 4-grams per column (or shared filter) in a
 	// block before falling back to a 1-byte canonical character filter.
