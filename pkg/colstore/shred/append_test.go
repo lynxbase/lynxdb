@@ -71,3 +71,113 @@ func TestCopyRowsSlicesEveryColumnShape(t *testing.T) {
 		}
 	}
 }
+
+func TestSplitHeadSlicesEveryColumnShape(t *testing.T) {
+	build := func() *Batch {
+		b := NewBatch(Options{})
+		for i := 0; i < 200; i++ {
+			doc := fmt.Sprintf(`{"dense":%d,"s":"v%d"`, i, i%11)
+			if i%3 == 0 {
+				doc += fmt.Sprintf(`,"sparse":%g,"flag":%v`, float64(i)/4, i%2 == 0)
+			}
+			if i < 60 {
+				doc += `,"early":"head_only"`
+			}
+			if i >= 140 {
+				doc += `,"late":"tail_only"`
+			}
+			if i < 120 {
+				doc += fmt.Sprintf(`,"trailing_gap":%d`, i)
+			}
+			if i == 100 {
+				doc += `,"empty":"","once":[1,"two"],"nothing":null`
+			}
+			if err := b.AddJSON([]byte(doc+"}"), int64(2000+i)); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		return b
+	}
+
+	full := build()
+	wantRows := rowsOf(t, full)
+	wantBytes := full.Bytes
+
+	for _, split := range []int{1, 59, 60, 100, 120, 140, 199} {
+		b := build()
+		var headRows []map[string]any
+		var headTimes []int64
+		var headBytes int
+		err := b.SplitHead(split, func(head *Batch) error {
+			if head.Rows != split {
+				t.Fatalf("split %d: head.Rows = %d", split, head.Rows)
+			}
+			headRows = rowsOf(t, head)
+			headTimes = append([]int64(nil), head.Times...)
+			headBytes = head.Bytes
+
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("split %d: %v", split, err)
+		}
+		if b.Rows != 200-split {
+			t.Fatalf("split %d: tail.Rows = %d, want %d", split, b.Rows, 200-split)
+		}
+		if headBytes+b.Bytes != wantBytes {
+			t.Fatalf("split %d: bytes %d + %d != %d", split, headBytes, b.Bytes, wantBytes)
+		}
+		tailRows := rowsOf(t, b)
+		got := append(headRows, tailRows...)
+		gotTimes := append(headTimes, b.Times...)
+		if !reflect.DeepEqual(got, wantRows) {
+			t.Fatalf("split %d: rows mismatch", split)
+		}
+		for i, ts := range gotTimes {
+			if ts != int64(2000+i) {
+				t.Fatalf("split %d: time[%d] = %d, want %d", split, i, ts, 2000+i)
+			}
+		}
+		// Appending another batch via CopyRows into the shifted tail must work.
+		extra := NewBatch(Options{})
+		if err := extra.AddJSON([]byte(`{"dense":999,"s":"extra","trailing_gap":999,"extra_only":true}`), 9999); err != nil {
+			t.Fatal(err)
+		}
+		extra.CopyRows(b, 0, extra.Rows)
+		if b.Rows != 200-split+1 {
+			t.Fatalf("split %d: after CopyRows got %d rows", split, b.Rows)
+		}
+	}
+
+	// Places-only string columns (as merged sharedPlan uses, len(Ends) == 0).
+	pb := NewBatch(Options{})
+	p := pb.Col("places", vec.KindString)
+	times := make([]int64, 200)
+	for i := range 200 {
+		times[i] = int64(i)
+		if i%2 == 0 {
+			p.AppendPlaces(i, 1)
+		}
+	}
+	pb.AppendRows(times, 200)
+	var headPlaces int
+	if err := pb.SplitHead(101, func(head *Batch) error {
+		headPlaces = head.Lookup("places", vec.KindString).Count
+
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	tailCol := pb.Lookup("places", vec.KindString)
+	if headPlaces != 51 || tailCol.Count != 49 {
+		t.Fatalf("places split = %d + %d, want 51 + 49", headPlaces, tailCol.Count)
+	}
+	extra := NewBatch(Options{})
+	extra.Col("places", vec.KindString).AppendPlaces(0, 1)
+	extra.AppendRows([]int64{999}, 1)
+	extra.CopyRows(pb, 0, extra.Rows)
+	if tailCol.Count != 50 || tailCol.Row(tailCol.Count-1) != pb.Rows-1 {
+		t.Fatalf("places after CopyRows: count=%d lastRow=%d batchRows=%d", tailCol.Count, tailCol.Row(tailCol.Count-1), pb.Rows)
+	}
+}

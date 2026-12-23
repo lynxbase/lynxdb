@@ -167,6 +167,9 @@ func (b *Batch) CopyRows(dst *Batch, from, to int) {
 		case vec.KindFloat:
 			out.Floats = append(out.Floats, c.Floats[first:end]...)
 		case vec.KindString, vec.KindVariant:
+			if len(c.Ends) == 0 {
+				continue
+			}
 			start := c.start(first)
 			shift := uint32(len(out.Data)) - start
 			out.Data = append(out.Data, c.Data[start:c.Ends[end-1]]...)
@@ -180,6 +183,182 @@ func (b *Batch) CopyRows(dst *Batch, from, to int) {
 		size = int(int64(b.Bytes) * int64(to-from) / int64(b.Rows))
 	}
 	dst.AppendRows(b.Times[from:to], size)
+}
+
+type splitCol struct {
+	c      *Column
+	count  int
+	split  int
+	sparse bool
+	rowIDs []uint32
+	ints   []int64
+	floats []float64
+	bools  []uint8
+	ends   []uint32
+	data   []byte
+}
+
+// SplitHead presents the first n rows of b to fn without copying column data,
+// then drops those n rows from b in place so b holds the remaining rows
+// [n, b.Rows) shifted down to [0, b.Rows-n).
+func (b *Batch) SplitHead(n int, fn func(*Batch) error) error {
+	if n <= 0 {
+		return nil
+	}
+	if n >= b.Rows {
+		if err := fn(b); err != nil {
+			return err
+		}
+		b.Reset()
+
+		return nil
+	}
+	origRows := b.Rows
+	origTimes := b.Times
+	origBytes := b.Bytes
+	headBytes := int(int64(origBytes) * int64(n) / int64(origRows))
+
+	var savedBuf [64]splitCol
+	saved := savedBuf[:0]
+	for _, c := range b.cols {
+		if c.Count == 0 {
+			continue
+		}
+		var k int
+		if c.Sparse {
+			k = lowerBound(c.RowIDs, uint32(n))
+		} else {
+			k = min(n, c.Count)
+		}
+		saved = append(saved, splitCol{
+			c:      c,
+			count:  c.Count,
+			split:  k,
+			sparse: c.Sparse,
+			rowIDs: c.RowIDs,
+			ints:   c.Ints,
+			floats: c.Floats,
+			bools:  c.Bools,
+			ends:   c.Ends,
+			data:   c.Data,
+		})
+		c.Count = k
+		if k == 0 {
+			c.Sparse = false
+			c.RowIDs = c.RowIDs[:0]
+			c.Ints = c.Ints[:0]
+			c.Floats = c.Floats[:0]
+			c.Bools = c.Bools[:0]
+			c.Ends = c.Ends[:0]
+			c.Data = c.Data[:0]
+			c.lastRow = -1
+
+			continue
+		}
+		if c.Sparse {
+			if k == n {
+				c.Sparse = false
+				c.RowIDs = c.RowIDs[:0]
+				c.lastRow = int32(n - 1)
+			} else {
+				c.RowIDs = c.RowIDs[:k]
+				c.lastRow = int32(c.RowIDs[k-1])
+			}
+		} else {
+			c.lastRow = int32(k - 1)
+		}
+		switch c.Kind {
+		case vec.KindBool:
+			c.Bools = c.Bools[:k]
+		case vec.KindInt:
+			c.Ints = c.Ints[:k]
+		case vec.KindFloat:
+			c.Floats = c.Floats[:k]
+		case vec.KindString, vec.KindVariant:
+			if len(c.Ends) > 0 {
+				c.Ends = c.Ends[:k]
+				c.Data = c.Data[:c.Ends[k-1]]
+			}
+		}
+	}
+	b.Rows = n
+	b.Times = origTimes[:n]
+	b.Bytes = headBytes
+
+	if err := fn(b); err != nil {
+		return err
+	}
+
+	rem := origRows - n
+	copy(origTimes[:rem], origTimes[n:origRows])
+	b.Times = origTimes[:rem]
+	b.Rows = rem
+	b.Bytes = origBytes - headBytes
+
+	sub := uint32(n)
+	for i := range saved {
+		s := &saved[i]
+		c := s.c
+		k := s.split
+		remVals := s.count - k
+		if remVals == 0 {
+			c.reset()
+
+			continue
+		}
+		c.Count = remVals
+		if !s.sparse {
+			c.Sparse = false
+			c.RowIDs = s.rowIDs[:0]
+			c.lastRow = int32(remVals - 1)
+		} else if remVals == rem {
+			c.Sparse = false
+			c.RowIDs = s.rowIDs[:0]
+			c.lastRow = int32(rem - 1)
+		} else {
+			c.Sparse = true
+			dst := s.rowIDs[:remVals]
+			src := s.rowIDs[k:s.count]
+			for j, row := range src {
+				dst[j] = row - sub
+			}
+			c.RowIDs = dst
+			c.lastRow = int32(dst[remVals-1])
+		}
+		switch c.Kind {
+		case vec.KindBool:
+			copy(s.bools[:remVals], s.bools[k:s.count])
+			c.Bools = s.bools[:remVals]
+		case vec.KindInt:
+			copy(s.ints[:remVals], s.ints[k:s.count])
+			c.Ints = s.ints[:remVals]
+		case vec.KindFloat:
+			copy(s.floats[:remVals], s.floats[k:s.count])
+			c.Floats = s.floats[:remVals]
+		case vec.KindString, vec.KindVariant:
+			if len(s.ends) > 0 {
+				var startOff uint32
+				if k > 0 {
+					startOff = s.ends[k-1]
+				}
+				endOff := s.ends[s.count-1]
+				dataLen := endOff - startOff
+				copy(s.data[:dataLen], s.data[startOff:endOff])
+				c.Data = s.data[:dataLen]
+				dstEnds := s.ends[:remVals]
+				srcEnds := s.ends[k:s.count]
+				for j, e := range srcEnds {
+					dstEnds[j] = e - startOff
+				}
+				c.Ends = dstEnds
+			} else {
+				c.Data = s.data[:0]
+				c.Ends = s.ends[:0]
+			}
+		}
+	}
+
+	return nil
 }
 
 // lowerBound returns the position of the first element not below v in an
