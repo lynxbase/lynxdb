@@ -142,6 +142,78 @@ func (p *pred) floats(lo, hi float64, noNaN bool) verdict {
 	return some
 }
 
+// decideStrBounds settles a string comparison predicate from a non-constant
+// string column's per-block 8-byte prefix bounds and hasNumeric metadata.
+// Returns all for present rows only; callers must check ref.Count == w.rows.
+func (p *pred) decideStrBounds(ref *part.ColumnRef) verdict {
+	if !ref.HasStringBounds() {
+		return some
+	}
+	switch p.op {
+	case OpEq, OpNe, OpLt, OpLe, OpGt, OpGe:
+	default:
+		return some
+	}
+	if p.lit.Kind != vec.KindString {
+		// Comparing a string column against a numeric literal yields false on
+		// every row when no string in the block parses as a number.
+		if !ref.HasNumeric() {
+			return none
+		}
+
+		return some
+	}
+	lit := part.MakeStrPrefix(p.lit.Bytes)
+	cLo, eLo := part.CompareStrPrefix(ref.MinStrPrefix(), lit)
+	cHi, eHi := part.CompareStrPrefix(ref.MaxStrPrefix(), lit)
+	switch p.op {
+	case OpEq:
+		if cLo > 0 || cHi < 0 {
+			return none
+		}
+		if cLo == 0 && eLo && cHi == 0 && eHi {
+			return all
+		}
+	case OpNe:
+		if cLo > 0 || cHi < 0 {
+			return all
+		}
+		if cLo == 0 && eLo && cHi == 0 && eHi {
+			return none
+		}
+	case OpLt:
+		if cLo > 0 || (cLo == 0 && eLo) {
+			return none
+		}
+		if cHi < 0 {
+			return all
+		}
+	case OpLe:
+		if cLo > 0 {
+			return none
+		}
+		if cHi < 0 || (cHi == 0 && eHi) {
+			return all
+		}
+	case OpGt:
+		if cHi < 0 || (cHi == 0 && eHi) {
+			return none
+		}
+		if cLo > 0 {
+			return all
+		}
+	case OpGe:
+		if cHi < 0 {
+			return none
+		}
+		if cLo > 0 || (cLo == 0 && eLo) {
+			return all
+		}
+	}
+
+	return some
+}
+
 func compareFloat(op Op, a, b float64) bool {
 	switch op {
 	case OpEq:
@@ -325,6 +397,13 @@ func (w *worker) decide(p *pred) verdict {
 		case ref == nil:
 			return none
 		case !ref.Const():
+			if v := p.decideStrBounds(ref); v != some {
+				if v == all && ref.Count != w.rows {
+					return some
+				}
+
+				return v
+			}
 			if w.filtersRuleOut(p) {
 				return none
 			}
@@ -2267,6 +2346,29 @@ func (w *worker) filterSelectedEmptyStr(path int, wantEq bool, s *selection) (bo
 }
 
 func (w *worker) evalStrEq(p *pred, depth int) (verdict, error) {
+	if w.shared == nil {
+		ref := w.ref(p.path, vec.KindString)
+		if ref == nil {
+			return none, nil
+		}
+		if !ref.Const() {
+			if v := p.decideStrBounds(ref); v != some {
+				if v == none || ref.Count == w.rows {
+					return v, nil
+				}
+				valid, err := w.presence(p.path, vec.KindString)
+				if err != nil {
+					return none, err
+				}
+				if valid == nil {
+					return all, nil
+				}
+				vec.MaskFromBitmap(w.mask(depth), valid)
+
+				return some, nil
+			}
+		}
+	}
 	want := p.lit.Bytes
 	if len(want) == 0 && w.shared == nil && w.useLengths(p.path) {
 		if s := p.path*kindSlots + int(vec.KindString) - 1; w.state[s] != slotDecoded {
@@ -2335,6 +2437,25 @@ func (w *worker) evalStrEq(p *pred, depth int) (verdict, error) {
 func (w *worker) evalStr(p *pred, depth int) (verdict, error) {
 	if p.lowerFallback != nil && (w.shared != nil || (p.lowerAnyKind && w.ref(p.path, vec.KindVariant) != nil)) {
 		return w.eval(p.lowerFallback, depth)
+	}
+	if w.shared == nil {
+		if ref := w.ref(p.path, vec.KindString); ref != nil && !ref.Const() {
+			if v := p.decideStrBounds(ref); v != some {
+				if v == none || ref.Count == w.rows {
+					return v, nil
+				}
+				valid, err := w.presence(p.path, vec.KindString)
+				if err != nil {
+					return none, err
+				}
+				if valid == nil {
+					return all, nil
+				}
+				vec.MaskFromBitmap(w.mask(depth), valid)
+
+				return some, nil
+			}
+		}
 	}
 	if v, ok, err := w.evalListed(p, depth); ok || err != nil {
 		return v, err

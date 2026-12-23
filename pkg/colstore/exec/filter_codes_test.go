@@ -58,7 +58,7 @@ func TestCodesFilterAsStringsDo(t *testing.T) {
 		{name: "not equal", plan: where(exec.Ne(str("acct"), exec.Str(some))), byCode: true},
 		{name: "below", plan: where(exec.Lt(str("acct"), exec.Str("did:plc:m"))), byCode: true},
 		{name: "at or above, in a column with gaps", plan: rows(exec.Ge(str("peer"), exec.Str(other))), byCode: true},
-		{name: "above a number", plan: where(exec.Gt(str("acct"), exec.Int(5))), byCode: true, empty: true},
+		{name: "above a number", plan: where(exec.Gt(str("acct"), exec.Int(5))), empty: true},
 		{name: "two columns", plan: where(exec.And(exec.Match(str("acct"), tokenfilter.Substring("a2")), exec.Match(str("peer"), tokenfilter.Substring("b")))), byCode: true},
 		{name: "either column and a number", plan: rows(exec.And(exec.Or(exec.Match(str("acct"), tokenfilter.Substring("zz")), exec.Lt(str("peer"), exec.Str("did:plc:c"))),
 			exec.Lt(num("n"), exec.Int(30)))), byCode: true},
