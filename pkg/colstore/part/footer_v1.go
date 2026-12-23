@@ -75,6 +75,10 @@ const (
 	// CompatStringBounds marks parts whose non-constant string column
 	// directories carry trailing 17-byte prefix bounds and hasNumeric metadata.
 	CompatStringBounds uint64 = 1 << 5
+	// CompatSingleToken marks parts whose non-constant single-token string
+	// column directories carry flagSingleToken and trailing 8-byte
+	// singleTokenMeta bounds and character masks.
+	CompatSingleToken uint64 = 1 << 6
 )
 
 // Fixed 64-byte trailer field offsets (relative to trailer start = EOF - 64).

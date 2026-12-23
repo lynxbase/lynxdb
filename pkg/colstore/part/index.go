@@ -406,11 +406,28 @@ func (w *Writer) collects(c *shred.Column) bool {
 func (w *Writer) hashTokens(text []byte) {
 	if w.ix.collecting {
 		w.hashes, w.ix.spans = tokenfilter.AppendHashesSpans(w.hashes[:0], w.ix.spans[:0], text)
-	} else {
-		w.hashes = tokenfilter.AppendHashesWithPrefixes(w.hashes[:0], text)
+		w.addTokens(text)
+
+		return
+	}
+	if w.singleToken {
+		if len(text) == 0 {
+			return
+		}
+		tokHash, pfxHash, hasPfx := tokenfilter.HashSingleASCIIToken(text)
+		w.column.AddOne(tokHash)
+		if hasPfx {
+			w.column.AddOne(pfxHash)
+		}
 		if !w.opts.NoNgramFilter {
 			w.colNgrams.AddText(text)
 		}
+
+		return
+	}
+	w.hashes = tokenfilter.AppendHashesWithPrefixes(w.hashes[:0], text)
+	if !w.opts.NoNgramFilter {
+		w.colNgrams.AddText(text)
 	}
 	w.addTokens(text)
 }

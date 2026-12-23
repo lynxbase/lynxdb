@@ -30,6 +30,7 @@ type colEncodeResult struct {
 	worker       int16
 	hasTokens    bool
 	sharedFilter bool
+	singleToken  bool
 	ngOverflow   bool
 	entIdx       int32
 	ixColIdx     int32
@@ -235,6 +236,7 @@ func (w *Writer) writeColumnsParallel(b *shred.Batch, cols []*shred.Column, rows
 				worker:       int16(workerID),
 				hasTokens:    wk.lastHasToks,
 				sharedFilter: wk.lastSharedFilter,
+				singleToken:  wk.lastSingleToken,
 				ngOverflow:   wk.lastNgOverflow,
 				entIdx:       int32(len(wk.ents) - 1),
 				ixColIdx:     -1,
@@ -438,7 +440,7 @@ func (w *Writer) writeColumnsParallel(b *shred.Batch, cols []*shred.Column, rows
 				}
 			} else {
 				w.tokenKeys = append(w.tokenKeys, keys...)
-				w.owned = append(w.owned, ownedTokens{path: ent.pathID, kind: ent.kind, end: len(w.tokenKeys)})
+				w.owned = append(w.owned, ownedTokens{path: ent.pathID, kind: ent.kind, singleToken: res.singleToken, end: len(w.tokenKeys)})
 				if !w.opts.NoNgramFilter {
 					if res.ngOverflow {
 						w.ngramKeys = res.ngChars.AppendHashes(w.ngramKeys)

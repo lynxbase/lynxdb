@@ -1533,10 +1533,14 @@ type ColumnRef struct {
 	// hasNumeric bit of a non-constant string column when flagStringBounds is set.
 	minStrPrefix uint64
 	maxStrPrefix uint64
+	// singleTokenMeta holds packed 36-bit folded charMask + 14-bit tokMin +
+	// 14-bit tokMax when extFlags&flagSingleToken is set.
+	singleTokenMeta uint64
 
-	enc     uint8
-	flags   uint8
-	strMeta uint8
+	enc      uint8
+	flags    uint8
+	extFlags uint8
+	strMeta  uint8
 	// bad marks a directory entry that does not describe a column.
 	bad    bool
 	off    uint32
@@ -2364,6 +2368,20 @@ func readStats(stats []byte, at uint32, c *ColumnRef, hasIndexDirLen, groupWordI
 			}
 		}
 	}
+	if c.extFlags&flagSingleToken != 0 {
+		if c.Kind != vec.KindString || c.enc == encConst {
+			r.bad = true
+		} else if st := r.bytes(singleTokenMetaSize); st != nil {
+			meta := binary.LittleEndian.Uint64(st)
+			if _, _, _, ok := unpackSingleTokenMeta(meta); !ok {
+				r.bad = true
+			} else {
+				c.singleTokenMeta = meta
+			}
+		}
+	} else if c.extFlags&flagSingleTokenLower != 0 {
+		r.bad = true
+	}
 	if r.bad {
 		c.bad = true
 
@@ -2382,15 +2400,16 @@ func (b *Block) col(i int) *ColumnRef {
 	b.parsed.Set(i)
 	e := b.dir[i*dirEntrySize:]
 	*c = ColumnRef{
-		PathID: binary.LittleEndian.Uint32(e),
-		Kind:   vec.Kind(e[4]),
-		Count:  int(binary.LittleEndian.Uint32(e[8:])),
-		enc:    e[5],
-		flags:  e[6],
-		off:    binary.LittleEndian.Uint32(e[12:]),
-		length: binary.LittleEndian.Uint32(e[16:]),
-		crc:    binary.LittleEndian.Uint32(e[20:]),
-		slot:   b.slot + uint32(i),
+		PathID:   binary.LittleEndian.Uint32(e),
+		Kind:     vec.Kind(e[4]),
+		Count:    int(binary.LittleEndian.Uint32(e[8:])),
+		enc:      e[5],
+		flags:    e[6],
+		extFlags: e[7],
+		off:      binary.LittleEndian.Uint32(e[12:]),
+		length:   binary.LittleEndian.Uint32(e[16:]),
+		crc:      binary.LittleEndian.Uint32(e[20:]),
+		slot:     b.slot + uint32(i),
 	}
 	groupWI := b.part.hasGroupWordIndex()
 	readStats(b.stats, binary.LittleEndian.Uint32(e[24:]), c, b.part.compatFlags&CompatIndexDirLen != 0, groupWI)
@@ -4863,6 +4882,9 @@ func (b *Block) FindEqual(ref *ColumnRef, want []byte, dst []uint32) ([]uint32, 
 	if ref.Kind == vec.KindString && ref.enc == encSharedResidual && b.part.incompatFlags&IncompatSharedResidual != 0 {
 		return b.findSharedResidual(ref, want, dst)
 	}
+	if ref.Kind == vec.KindString && ref.enc == encTimed {
+		return b.findTimed(ref, want, dst)
+	}
 	if ref.Kind != vec.KindString || (ref.enc != encFlat && ref.enc != encDict) {
 		return dst, false, nil
 	}
@@ -4888,6 +4910,10 @@ func (b *Block) FindEqual(ref *ColumnRef, want []byte, dst []uint32) ([]uint32, 
 	}
 	head, n := binary.Uvarint(chunk)
 	if !ok || n <= 0 || head&3 != blobPacked {
+		if ref.enc == encDict && ref.flags&flagPaged == 0 {
+			return b.findDict(ref, want, dst)
+		}
+
 		return dst, false, nil
 	}
 	size := head >> 2
@@ -4965,6 +4991,53 @@ func (b *Block) FindEqual(ref *ColumnRef, want []byte, dst []uint32) ([]uint32, 
 	}
 	// The values found are numbered among the rows that hold one.
 	if _, err := b.readColPresence(ref, whole, ref.Count, &b.present); err != nil {
+		return dst[:from], false, err
+	}
+	rows := b.positions(b.present.Valid)
+	for i, v := range dst[from:] {
+		if int(v) >= len(rows) {
+			return dst[:from], false, ErrCorrupt
+		}
+		dst[from+i] = rows[v]
+	}
+
+	return dst, true, nil
+}
+
+// findDict is FindEqual for a non-paged, non-packed encDict string column: it
+// decodes only the sorted dictionary head and binary-searches for want,
+// skipping code reads completely when want is absent.
+func (b *Block) findDict(ref *ColumnRef, want []byte, dst []uint32) ([]uint32, bool, error) {
+	head, err := b.headSpan(ref)
+	if err != nil {
+		return dst, false, err
+	}
+	rest, ok := skipInlinePresence(ref, head)
+	if !ok {
+		return dst, false, ErrCorrupt
+	}
+	b.present.Kind, b.present.Rows, b.present.Valid = ref.Kind, b.Rows, nil
+	size, _, err := b.readEntries(rest, &b.present, false, false)
+	if err != nil {
+		return dst, false, err
+	}
+	code, found := b.present.DictFind(want)
+	if !found {
+		return dst, true, nil
+	}
+	codes, err := b.codesSpan(ref)
+	if err != nil {
+		return dst, false, err
+	}
+	from := len(dst)
+	dst, ok = b.findCode(dst, codes, uint32(code), int(size), ref.Count)
+	if !ok {
+		return dst[:from], false, ErrCorrupt
+	}
+	if ref.flags&flagSparse == 0 || len(dst) == from {
+		return dst, true, nil
+	}
+	if err := b.DecodePresence(ref, &b.present); err != nil {
 		return dst[:from], false, err
 	}
 	rows := b.positions(b.present.Valid)

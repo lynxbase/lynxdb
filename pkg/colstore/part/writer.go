@@ -94,10 +94,12 @@ type Writer struct {
 	paths []string
 	ids   map[string]uint32
 	// noWords marks by path id the paths without words, and wordless the
-	// column being encoded when it is one of them.
-	noWords  []bool
-	colKinds []uint8
-	wordless bool
+	// column being encoded when it is one of them. singleToken marks a
+	// KindString column whose every non-empty value is a single ASCII token.
+	noWords     []bool
+	colKinds    []uint8
+	wordless    bool
+	singleToken bool
 
 	index []byte
 	dirs  []byte // the column directory of every block
@@ -136,6 +138,7 @@ type Writer struct {
 	hasPageFilter       bool
 	hasSharedResidual   bool
 	hasStringBounds     bool
+	hasSingleToken      bool
 	hasPackedExceptions bool
 	groupMem          mergeReservation
 	groupMemCapHit    bool
@@ -201,6 +204,7 @@ type Writer struct {
 	lastNgOverflow                bool
 	lastNgChars                   tokenfilter.ByteMask
 	lastSharedFilter, lastHasToks bool
+	lastSingleToken               bool
 
 	// Close hands the buffers on to the next writer.
 	*writerBuffers
@@ -388,9 +392,10 @@ type stagedWordIndex struct {
 // ownedTokens names a column that gets a filter of its own and the end of
 // its tokens among those held for the block.
 type ownedTokens struct {
-	path uint32
-	kind vec.Kind
-	end  int
+	path        uint32
+	kind        vec.Kind
+	singleToken bool
+	end         int
 }
 
 // ownedNgramFilter names a column that gets an n-gram filter of its own,
@@ -445,11 +450,12 @@ var writerPool = mem.Pool[writerBuffers]{Reset: func(b *writerBuffers) bool {
 var errClosed = errors.New("part: writer is closed")
 
 type dirEntry struct {
-	pathID uint32
-	kind   vec.Kind
-	enc    uint8
-	flags  uint8
-	count  int
+	pathID   uint32
+	kind     vec.Kind
+	enc      uint8
+	flags    uint8
+	extFlags uint8
+	count    int
 	off    uint32
 	length uint32
 	crc    uint32
@@ -477,9 +483,10 @@ type dirEntry struct {
 	maxI         int64
 	minF         float64
 	maxF         float64
-	minStrPfx    uint64
-	maxStrPfx    uint64
-	strMeta      uint8
+	minStrPfx       uint64
+	maxStrPfx       uint64
+	strMeta         uint8
+	singleTokenMeta uint64
 	// constVal aliases batch memory, which outlives the block being built.
 	constVal  []byte
 	constBits uint64
@@ -518,6 +525,7 @@ func (w *Writer) Reset(out io.Writer, opts Options) {
 	w.hasPageFilter = false
 	w.hasSharedResidual = false
 	w.hasStringBounds = false
+	w.hasSingleToken = false
 	w.hasPackedExceptions = false
 	w.groupMem.release(w.groupMem.bytes)
 	w.groupMem = mergeReservation{budget: opts.DictionaryBudget}
@@ -689,7 +697,7 @@ func (w *Writer) dictFilterBytes() int {
 // filterColumn gives the column whose tokens columnKeys holds, encoded in
 // encoded bytes, a filter of its own when it is large, and leaves them to the
 // filter of the block's other columns when it is small.
-func (w *Writer) filterColumn(path uint32, kind vec.Kind, encoded int) {
+func (w *Writer) filterColumn(path uint32, kind vec.Kind, encoded int, singleToken bool) {
 	keys := w.columnKeys()
 	if w.parallelCol {
 		w.lastTokFrom = len(w.tokenKeys)
@@ -703,6 +711,7 @@ func (w *Writer) filterColumn(path uint32, kind vec.Kind, encoded int) {
 		}
 		w.lastNgTo = len(w.ngramKeys)
 		w.lastSharedFilter = encoded < w.columnBytes
+		w.lastSingleToken = singleToken
 		w.lastHasToks = true
 
 		return
@@ -716,7 +725,7 @@ func (w *Writer) filterColumn(path uint32, kind vec.Kind, encoded int) {
 		return
 	}
 	w.tokenKeys = append(w.tokenKeys, keys...)
-	w.owned = append(w.owned, ownedTokens{path: path, kind: kind, end: len(w.tokenKeys)})
+	w.owned = append(w.owned, ownedTokens{path: path, kind: kind, singleToken: singleToken, end: len(w.tokenKeys)})
 	if !w.opts.NoNgramFilter {
 		if w.colNgrams.Overflowed() {
 			w.ngramKeys = w.colNgrams.Chars().AppendHashes(w.ngramKeys)
@@ -757,7 +766,11 @@ func (w *Writer) filterBlock(entry []byte) {
 		total += singleStripe(len(numKeys), tokenfilter.SharedFalse)
 	}
 	for _, o := range w.owned {
-		total += singleStripe(o.end-start, tokenfilter.ColumnFalse)
+		rate := tokenfilter.ColumnFalse
+		if o.singleToken {
+			rate = tokenfilter.SingleTokenFalse
+		}
+		total += singleStripe(o.end-start, rate)
 		start = o.end
 	}
 	if !w.opts.NoNgramFilter {
@@ -785,14 +798,18 @@ func (w *Writer) filterBlock(entry []byte) {
 	w.startFilters(entry, len(w.filters)/filterEntrySize)
 	start = 0
 	for _, o := range w.owned {
-		w.appendFilter(o.path, o.kind, w.tokenKeys[start:o.end], filterPrefix4)
+		rate := tokenfilter.ColumnFalse
+		if o.singleToken {
+			rate = tokenfilter.SingleTokenFalse
+		}
+		w.appendFilter(o.path, o.kind, w.tokenKeys[start:o.end], filterPrefix4, rate)
 		start = o.end
 	}
 	if rest {
-		w.appendFilter(noPath, 0, shared, filterPrefix4)
+		w.appendFilter(noPath, 0, shared, filterPrefix4, tokenfilter.SharedFalse)
 	}
 	if len(numKeys) > 0 {
-		w.appendFilter(noPath, vec.KindInt, numKeys, 0)
+		w.appendFilter(noPath, vec.KindInt, numKeys, 0, tokenfilter.SharedFalse)
 	}
 	if !w.opts.NoNgramFilter {
 		ngStart := 0
@@ -801,11 +818,11 @@ func (w *Writer) filterBlock(entry []byte) {
 			if ng.charsOnly {
 				flags |= filterCharsOnly
 			}
-			w.appendFilter(ng.path, ng.kind, w.ngramKeys[ngStart:ng.end], flags)
+			w.appendFilter(ng.path, ng.kind, w.ngramKeys[ngStart:ng.end], flags, tokenfilter.NgramFalse)
 			ngStart = ng.end
 		}
 		if rest {
-			w.appendFilter(noPath, 0, sharedNgramKeys, sharedNgramFlags)
+			w.appendFilter(noPath, 0, sharedNgramKeys, sharedNgramFlags, tokenfilter.NgramFalse)
 		}
 	}
 }
@@ -821,14 +838,7 @@ func singleStripe(tokens int, rate float64) int {
 // appendFilter adds the filter of keys to the group being built, as that of
 // a column of the block being written or with noPath as that of its columns
 // that have none (kind 0) or its numeric columns (kind KindInt).
-func (w *Writer) appendFilter(path uint32, kind vec.Kind, keys []uint64, flags uint8) {
-	rate := tokenfilter.ColumnFalse
-	switch {
-	case flags&filterNgram != 0:
-		rate = tokenfilter.NgramFalse
-	case path == noPath:
-		rate = tokenfilter.SharedFalse
-	}
+func (w *Writer) appendFilter(path uint32, kind vec.Kind, keys []uint64, flags uint8, rate float64) {
 	cells := tokenfilter.Cells(len(keys), w.stripes)
 	per := tokenfilter.Blocks(len(keys), cells, rate)
 	w.filterData = tokenfilter.AppendFilter(w.filterData, keys, cells, per, &w.cells)
@@ -1130,6 +1140,9 @@ func (w *Writer) copyBlock(src *Part, i int, pathMap []uint32, raw int, follows 
 		if ents[at+6]&flagStringBounds != 0 {
 			w.hasStringBounds = true
 		}
+		if ents[at+7]&flagSingleToken != 0 {
+			w.hasSingleToken = true
+		}
 		if src.incompatFlags&IncompatPackedExceptions != 0 {
 			w.hasPackedExceptions = true
 		}
@@ -1324,7 +1337,12 @@ func (w *Writer) encodeColumn(c *shred.Column, rows int, shared int32) {
 		size := 0
 		pairs := len(w.ix.pairTokens)
 		sp := w.sharedPlan(c.Path)
-		w.ix.collecting, w.ix.idKind = (sp == nil || c.Kind != vec.KindString || sp.tentative) && w.collects(c), 0
+		var stAcc singleTokenAcc
+		if c.Kind == vec.KindString && (sp == nil || !sp.merged) {
+			stAcc = scanSingleTokenColumn(c)
+		}
+		w.singleToken = stAcc.ok()
+		w.ix.collecting, w.ix.idKind = !w.singleToken && (sp == nil || c.Kind != vec.KindString || sp.tentative) && w.collects(c), 0
 		w.collectWords()
 		defer func(collected bool) {
 			if collected {
@@ -1333,6 +1351,7 @@ func (w *Writer) encodeColumn(c *shred.Column, rows int, shared int32) {
 		}(w.ix.collecting)
 		if sp == nil || c.Kind != vec.KindString || !w.encodeShared(&ent, c, sp) {
 			w.encodeBytes(&ent, c)
+			stAcc.apply(&ent)
 			if ent.enc == encFlat && w.valuesPaged || ent.enc == encDict && w.entriesPaged {
 				ent.flags |= flagPaged
 			}
@@ -1340,6 +1359,9 @@ func (w *Writer) encodeColumn(c *shred.Column, rows int, shared int32) {
 				size = len(c.Data)
 			}
 		} else {
+			if !sp.merged {
+				stAcc.apply(&ent)
+			}
 			// A false answer of the filter costs the strings of the
 			// column, which lie all over the dictionary of the part, not
 			// the codes that the block holds of them: the column gets a
@@ -1347,9 +1369,9 @@ func (w *Writer) encodeColumn(c *shred.Column, rows int, shared int32) {
 			size = c.Count * sp.layout.stride
 		}
 		if !w.opts.NoTokenFilter && !w.wordless {
-			w.filterColumn(ent.pathID, c.Kind, max(size, len(w.block)-start))
+			w.filterColumn(ent.pathID, c.Kind, max(size, len(w.block)-start), ent.extFlags&flagSingleToken != 0)
 		}
-		w.wordless, w.ix.collecting = false, false
+		w.wordless, w.singleToken, w.ix.collecting = false, false, false
 	}
 	w.finish(&ent, start)
 }
@@ -1796,10 +1818,10 @@ func (w *Writer) appendFlat(slot int, c *shred.Column, stride, lenOutliers int) 
 }
 
 // pagesText reports whether the text of a column of kind, raw bytes long,
-// goes to pages: that of a large column whose tokens a filter holds.
+// goes to pages: that of a large multi-token column whose tokens a filter holds.
 func (w *Writer) pagesText(kind vec.Kind, raw int) bool {
 	return (kind == vec.KindString || kind == vec.KindVariant) && raw >= w.pagedFrom &&
-		!w.opts.NoTokenFilter && !w.wordless
+		!w.opts.NoTokenFilter && !w.wordless && !w.singleToken
 }
 
 // appendText appends data, the values of the lengths in w.ints, as one
@@ -2161,7 +2183,7 @@ func (w *Writer) appendDirectory() {
 	for i := range w.ents {
 		e := &w.ents[i]
 		w.block = binary.LittleEndian.AppendUint32(w.block, e.pathID)
-		w.block = append(w.block, byte(e.kind), e.enc, e.flags, 0)
+		w.block = append(w.block, byte(e.kind), e.enc, e.flags, e.extFlags)
 		w.block = binary.LittleEndian.AppendUint32(w.block, uint32(e.count))
 		w.block = binary.LittleEndian.AppendUint32(w.block, e.off)
 		w.block = binary.LittleEndian.AppendUint32(w.block, e.length)
@@ -2217,6 +2239,10 @@ func (w *Writer) appendDirectory() {
 			w.stats = binary.LittleEndian.AppendUint64(w.stats, e.minStrPfx)
 			w.stats = binary.LittleEndian.AppendUint64(w.stats, e.maxStrPfx)
 			w.stats = append(w.stats, e.strMeta)
+		}
+		if e.extFlags&flagSingleToken != 0 {
+			w.hasSingleToken = true
+			w.stats = binary.LittleEndian.AppendUint64(w.stats, e.singleTokenMeta)
 		}
 	}
 	w.block = append(w.block, w.stats...)
@@ -2468,6 +2494,9 @@ func (w *Writer) Close() error {
 	}
 	if w.hasStringBounds {
 		compatFlags |= CompatStringBounds
+	}
+	if w.hasSingleToken {
+		compatFlags |= CompatSingleToken
 	}
 	if w.hasPackedExceptions {
 		incompatFlags |= IncompatPackedExceptions

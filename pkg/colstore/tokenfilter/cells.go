@@ -32,11 +32,15 @@ const (
 
 // Target false positive rates. A false answer costs the decoding of what a
 // filter guards: the small columns that share one filter are cheap to
-// decode, a column with a filter of its own is large.
+// decode, a column with a filter of its own is large. Single-token columns
+// prune mismatched-length and mismatched-alphabet searches from directory
+// metadata without probing filters, and answer matching searches via FindEqual
+// rather than Zstd text decoding, so they use the lighter rate.
 const (
-	SharedFalse = 1.0 / 200
-	ColumnFalse = 1.0 / 800
-	NgramFalse  = 1.0 / 128
+	SharedFalse      = 1.0 / 200
+	ColumnFalse      = 1.0 / 800
+	SingleTokenFalse = 1.0 / 200
+	NgramFalse       = 1.0 / 128
 )
 
 // cellShape returns the low bits and buckets of a cell of size bits that
