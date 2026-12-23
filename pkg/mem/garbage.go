@@ -5,6 +5,7 @@ import (
 	"runtime"
 	"runtime/debug"
 	"runtime/metrics"
+	"sync"
 	"sync/atomic"
 )
 
@@ -15,7 +16,46 @@ const (
 	minGCPercent = 20
 	// gcPercentStep is the change that is worth the pause of setting it.
 	gcPercentStep = 5
+
+	// MinGarbageAllowance is the floor on uncollected heap allowance for
+	// server processes.
+	MinGarbageAllowance int64 = 512 << 20
+	// MaxGarbageAllowance is the ceiling on uncollected heap allowance so
+	// large-memory hosts bound idle garbage without over-collecting.
+	MaxGarbageAllowance int64 = 8 << 30
+	garbageAllowancePct int64 = 8
 )
+
+// GarbageAllowance returns the target uncollected heap allowance for a server
+// with effectiveLimit bytes of usable RAM, clamped to [512 MiB, 8 GiB].
+func GarbageAllowance(effectiveLimit int64) int64 {
+	scaled := pctOf(effectiveLimit, garbageAllowancePct)
+	return max(MinGarbageAllowance, min(MaxGarbageAllowance, scaled))
+}
+
+// ConfigureRuntime applies debug.SetMemoryLimit(effectiveLimit) when
+// GOMEMLIMIT is unset and effectiveLimit > 0, and starts BoundGarbage with a
+// scaled allowance when neither GOGC nor GOMEMLIMIT is set. The returned stop
+// function restores the previous runtime settings once.
+func ConfigureRuntime(effectiveLimit int64) (stop func()) {
+	setLimit := false
+	var prevLimit int64
+	if os.Getenv("GOMEMLIMIT") == "" && effectiveLimit > 0 {
+		prevLimit = debug.SetMemoryLimit(effectiveLimit)
+		setLimit = true
+	}
+	stopGarbage := BoundGarbage(GarbageAllowance(effectiveLimit))
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			stopGarbage()
+			if setLimit {
+				debug.SetMemoryLimit(prevLimit)
+			}
+		})
+	}
+}
 
 // BoundGarbage holds the memory that awaits collection to about allowance
 // bytes in a process whose live heap is larger than that: by default the
@@ -24,13 +64,16 @@ const (
 // heap that is mostly pointers: the allowance is never less than the part
 // of the heap that a collection has to scan, so that collecting more often
 // costs no more than the default does on that part. It does nothing when
-// GOGC is set, applies to the whole process, and returns the function that
-// ends it.
+// GOGC or GOMEMLIMIT is set, applies to the whole process, and returns the
+// function that ends it.
 func BoundGarbage(allowance int64) (stop func()) {
-	if os.Getenv("GOGC") != "" || allowance <= 0 {
+	if os.Getenv("GOGC") != "" || os.Getenv("GOMEMLIMIT") != "" || allowance <= 0 {
 		return func() {}
 	}
-	b := &garbageBound{allowance: uint64(allowance), sample: []metrics.Sample{{Name: "/gc/heap/live:bytes"}, {Name: "/gc/scan/heap:bytes"}}}
+	b := &garbageBound{
+		allowance: uint64(allowance),
+		sample:    []metrics.Sample{{Name: "/gc/heap/live:bytes"}, {Name: "/gc/scan/heap:bytes"}},
+	}
 	b.percent.Store(defaultGCPercent)
 	b.arm()
 
