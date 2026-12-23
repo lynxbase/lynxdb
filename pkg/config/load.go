@@ -500,6 +500,17 @@ var envBindings = []envBinding{
 			return nil
 		},
 		func(c *Config) string { return c.Query.MaxMemory.String() }},
+	{LYNXDB_QUERY_RESULT_CACHE_BYTES, "query.result_cache_bytes",
+		func(c *Config, v string) error {
+			b, err := ParseByteSize(v)
+			if err != nil {
+				return err
+			}
+			c.Query.ResultCacheBytes = b
+
+			return nil
+		},
+		func(c *Config) string { return c.Query.ResultCacheBytes.String() }},
 
 	// Ingest
 	{LYNXDB_INGEST_MAX_BODY_SIZE, "ingest.max_body_size",

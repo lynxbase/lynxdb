@@ -21,6 +21,7 @@ type queryStreamRequest struct {
 	To       string          `json:"to"`
 	Earliest string          `json:"earliest"`
 	Latest   string          `json:"latest"`
+	NoCache  bool            `json:"no_cache,omitempty"`
 	Limit    *int            `json:"limit"`
 	Offset   *int            `json:"offset"`
 	Format   *string         `json:"format"`
@@ -37,6 +38,7 @@ func (r queryStreamRequest) toQueryRequest() QueryRequest {
 		To:       r.To,
 		Earliest: r.Earliest,
 		Latest:   r.Latest,
+		NoCache:  r.NoCache,
 		Timeout:  r.Timeout,
 	}
 }

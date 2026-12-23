@@ -219,6 +219,10 @@ paths:
           in: query
           schema: {type: boolean, default: false}
           description: Count all matches before paging.
+        - name: no_cache
+          in: query
+          schema: {type: boolean, default: false}
+          description: Bypass cached partial aggregate reuse for this request.
         - name: offset
           in: query
           schema:
@@ -1961,6 +1965,7 @@ components:
             skipped_by_stats: {type: integer}
             counted_by_index: {type: integer}
             counted_by_entries: {type: integer}
+            reused_blocks: {type: integer}
             counted_by_time: {type: integer}
             time_missed_filter: {type: integer}
             time_missed_record: {type: integer}
@@ -2053,6 +2058,10 @@ components:
           type: boolean
           default: false
           description: Count every matching event before pagination.
+        no_cache:
+          type: boolean
+          default: false
+          description: Bypass cached partial aggregate reuse for this request.
         wait:
           type: number
           nullable: true

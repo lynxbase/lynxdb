@@ -133,6 +133,9 @@ func PrepareServer(cfg Config) (*Server, error) {
 			if cfg.Query.MaxMemory > 0 {
 				runtimeCfg.Query.MaxMemory = cfg.Query.MaxMemory
 			}
+			if cfg.Query.ResultCacheBytes > 0 {
+				runtimeCfg.Query.ResultCacheBytes = cfg.Query.ResultCacheBytes
+			}
 			if cfg.Query.MaxConcurrent > 0 {
 				runtimeCfg.Query.MaxConcurrent = cfg.Query.MaxConcurrent
 			}
@@ -503,6 +506,7 @@ func (s *Server) openDatabase() error {
 		return nil
 	}
 	s.dbCfg.MaxMemory = int64(s.queryCfg.MaxMemory)
+	s.dbCfg.ResultCacheBytes = int64(s.queryCfg.ResultCacheBytes)
 	s.dbCfg.QueryTimeout = s.queryCfg.Timeout.Duration()
 	db, err := database.Open(s.dbCfg)
 	if err != nil {
@@ -520,6 +524,7 @@ func (s *Server) openDatabase() error {
 	s.promMetrics.CountExpired(db.Expired)
 	s.promMetrics.CountRemovedBySize(db.RemovedBySize)
 	s.promMetrics.registerStorage(db)
+	s.promMetrics.registerResultCache(db)
 	s.indexRegistry.MustRegister(indexCollector{db: db})
 	s.indexRegistry.MustRegister(activeByKeyCollector{db: db})
 	s.promMetrics.registry.MustRegister(healthCollector{db: db, desc: prometheus.NewDesc(

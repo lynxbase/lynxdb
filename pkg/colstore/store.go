@@ -89,6 +89,9 @@ type StoreOptions struct {
 	// FlushLevel is the compression effort of the runs that flushes write,
 	// which merges replace by parts of Part.Level.
 	FlushLevel part.Level
+	// OnPartRetire, when set, is called with the CacheID of each committed
+	// part retired by compaction, retention, or store close.
+	OnPartRetire func(cacheID uint64)
 }
 
 const (
@@ -297,6 +300,9 @@ func OpenStore(path string, opts StoreOptions) (*Store, error) {
 	dir, err := OpenDir(path)
 	if err != nil {
 		return nil, err
+	}
+	if opts.OnPartRetire != nil {
+		dir.SetOnRetire(opts.OnPartRetire)
 	}
 	s := &Store{
 		dir: dir, opts: opts,

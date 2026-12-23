@@ -86,6 +86,9 @@ const (
 	// LYNXDB_QUERY_MAX_MEMORY is the max memory one query may hold (0 = unlimited).
 	// YAML key: query.max_memory. Default: 32gb.
 	LYNXDB_QUERY_MAX_MEMORY = "LYNXDB_QUERY_MAX_MEMORY"
+	// LYNXDB_QUERY_RESULT_CACHE_BYTES is the max memory reused query results may hold (0 = disabled).
+	// YAML key: query.result_cache_bytes. Default: 128mb.
+	LYNXDB_QUERY_RESULT_CACHE_BYTES = "LYNXDB_QUERY_RESULT_CACHE_BYTES"
 	// LYNXDB_QUERY_MAX_RESULT_LIMIT is the maximum allowed result row limit.
 	// YAML key: query.max_result_limit. Default: 50000.
 	LYNXDB_QUERY_MAX_RESULT_LIMIT = "LYNXDB_QUERY_MAX_RESULT_LIMIT"

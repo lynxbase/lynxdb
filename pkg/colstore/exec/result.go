@@ -26,6 +26,9 @@ type Stats struct {
 	// rows they are in.
 	CountedByIndex   int64
 	CountedByEntries int64
+	// ReusedBlocks counts blocks whose partial aggregate came from a previous
+	// query run via the result cache without opening or scanning them.
+	ReusedBlocks int64
 	// CountedByTime counts blocks whose rows were counted by groups from
 	// their rows by bucket of time, without the time of each row: those of
 	// a count by buckets of time, and those that the time range of any

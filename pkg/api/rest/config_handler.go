@@ -130,6 +130,7 @@ func (s *Server) ReloadConfig(updated *config.Config) ([]string, error) {
 	s.shutdownTimeout = defaultShutdownTimeout(applied.HTTP.ShutdownTimeout)
 	if s.db != nil {
 		s.db.SetMaxMemory(int64(applied.Query.MaxMemory))
+		s.db.SetResultCacheBytes(int64(applied.Query.ResultCacheBytes))
 		s.db.SetQueryTimeout(applied.Query.Timeout.Duration())
 	}
 	s.cfgMu.Unlock()

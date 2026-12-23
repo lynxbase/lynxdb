@@ -153,6 +153,9 @@ type Part struct {
 	timeCountAt      []uint32
 	timeCountsErr    error
 
+	// cacheID uniquely identifies this immutable part within the process for
+	// result reuse; assigned monotonically on open.
+	cacheID uint64
 	// Rows is the number of rows in the part.
 	Rows uint64
 	// RawBytes is the size of the ingested input the part was built from.
@@ -228,6 +231,12 @@ func (g *filterGroup) findWordCol(pathID uint32, kind vec.Kind) (int, *groupWord
 
 	return -1, nil
 }
+
+// nextPartCacheID allocates process-unique identifiers for opened parts.
+var nextPartCacheID atomic.Uint64
+
+// CacheID returns the process-unique identifier for this immutable part.
+func (p *Part) CacheID() uint64 { return p.cacheID }
 
 func (p *Part) hasGroupWordIndex() bool {
 	return p.incompatFlags&IncompatGroupWordIndex != 0
@@ -385,6 +394,7 @@ func openAt(buf []byte, baseOff, totalSize uint64, budget *mem.Budget) (*Part, e
 	}
 
 	p := &Part{
+		cacheID:         nextPartCacheID.Add(1),
 		size:            int64(totalSize),
 		totalSize:       totalSize,
 		footerOff:       tr.footerOff,

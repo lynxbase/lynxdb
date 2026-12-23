@@ -90,8 +90,9 @@ type Dir struct {
 	retiredMu sync.Mutex
 	retired   map[string]struct{}
 	// failed, once set, is what every further change returns.
-	failed atomic.Pointer[error] // read by health probes without waiting for a manifest sync
-	closed bool
+	failed   atomic.Pointer[error] // read by health probes without waiting for a manifest sync
+	onRetire func(cacheID uint64)
+	closed   bool
 }
 
 // partFileRef ties a live handle to its file.
@@ -641,6 +642,14 @@ func (d *Dir) open(name string, meta PartMeta) (*Handle, *partFileRef, error) {
 	return h, ref, nil
 }
 
+// SetOnRetire registers a callback invoked when committed parts are retired
+// by compaction, retention, or directory close.
+func (d *Dir) SetOnRetire(fn func(cacheID uint64)) {
+	d.mu.Lock()
+	d.onRetire = fn
+	d.mu.Unlock()
+}
+
 // NewRun returns a run number no part of the table has.
 func (d *Dir) NewRun() uint64 { return d.nextRun.Add(1) - 1 }
 
@@ -1114,6 +1123,11 @@ func (d *Dir) commit(add []*PartFile, remove []*Handle, publish func(add, remove
 
 		return nil, failure
 	}
+	if d.onRetire != nil {
+		for _, h := range remove {
+			d.onRetire(h.CacheID())
+		}
+	}
 	published = true
 	d.trim()
 	written := &d.flushed
@@ -1252,6 +1266,11 @@ func (d *Dir) Close() error {
 	}
 	d.closed = true
 	d.failed.CompareAndSwap(nil, &ErrClosed)
+	if d.onRetire != nil {
+		for h := range d.live {
+			d.onRetire(h.CacheID())
+		}
+	}
 	d.table.Close()
 	d.retiredMu.Lock()
 	for name := range d.retired {

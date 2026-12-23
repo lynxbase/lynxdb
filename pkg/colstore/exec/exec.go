@@ -34,6 +34,15 @@ type Options struct {
 	// Budget caps the working memory of the query; nil falls back to any
 	// budget attached to ctx.
 	Budget *mem.Budget
+	// ResultCache enables per-part and aligned-chunk partial aggregate reuse
+	// across repeated queries when non-nil and enabled.
+	ResultCache *ResultCache
+	// ResultScope cryptographically isolates cached entries across access
+	// policies (e.g. query.Policy.ID()).
+	ResultScope [32]byte
+	// NoResultReuse bypasses reading from and writing to ResultCache for this
+	// single query execution.
+	NoResultReuse bool
 }
 
 func (q *query) memOp() string {
@@ -392,21 +401,39 @@ func run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options, 
 	}
 	var stats colstore.ScanStats
 	var counted *countedParts
+	var reusedBlocks int64
 	if q.agg == nil || !q.agg.chartDrop {
 		counted = x.countParts(snap)
-		switch {
-		case counted != nil:
-			scan.Skip = counted.skip
-		case (q.firstRowSkip != nil || (q.dedup != nil && q.dedup.skipBySortKey)) &&
-			slices.ContainsFunc(snap.Parts(), func(h *colstore.Handle) bool { return h.Ordered() }):
-			scan.Skip = x.skipKeyBoundary
+		var rp *reusePlan
+		if opts.ResultCache.Enabled() && !opts.NoResultReuse && !opts.Forgetful && !opts.ScanText {
+			if sig, ok := buildResultSig(q, findScanNode(plan), opts.ResultScope); ok {
+				rp = planResultReuse(snap, sig, counted, opts.ResultCache)
+			}
 		}
-		stats, err = snap.Scan(ctx, scan, x.block)
-		if err != nil && !errors.Is(err, errEnough) {
-			return nil, budget.Check(err)
-		}
-		if err := budget.Err(); err != nil {
-			return nil, err
+		if rp != nil && (len(rp.hits) > 0 || len(rp.missed) > 0) {
+			reusedBlocks = rp.reusedBlocks
+			stats, err = x.runWithResultReuse(ctx, snap, scan, counted, rp, opts.ResultCache, n)
+			if err != nil && !errors.Is(err, errEnough) {
+				return nil, budget.Check(err)
+			}
+			if err := budget.Err(); err != nil {
+				return nil, err
+			}
+		} else {
+			switch {
+			case counted != nil:
+				scan.Skip = counted.skip
+			case (q.firstRowSkip != nil || (q.dedup != nil && q.dedup.skipBySortKey)) &&
+				slices.ContainsFunc(snap.Parts(), func(h *colstore.Handle) bool { return h.Ordered() }):
+				scan.Skip = x.skipKeyBoundary
+			}
+			stats, err = snap.Scan(ctx, scan, x.block)
+			if err != nil && !errors.Is(err, errEnough) {
+				return nil, budget.Check(err)
+			}
+			if err := budget.Err(); err != nil {
+				return nil, err
+			}
 		}
 	}
 	active := x.workers[:0:0]
@@ -442,6 +469,7 @@ func run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options, 
 	if counted != nil {
 		res.Stats.CountedByIndex = counted.blocks
 	}
+	res.Stats.ReusedBlocks = reusedBlocks
 	for _, w := range active {
 		res.MatchedAll = res.MatchedAll && !w.partialCount
 		res.Stats.SkippedByStats += w.undecoded

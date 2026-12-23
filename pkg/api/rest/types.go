@@ -47,6 +47,7 @@ type QueryRequest struct {
 	Earliest   string          `json:"earliest"` // alias for from
 	Latest     string          `json:"latest"`   // alias for to
 	ExactTotal bool            `json:"exact_total"`
+	NoCache    bool            `json:"no_cache,omitempty"`
 	Limit      int             `json:"limit"`
 	Offset     int             `json:"offset"`
 	Format     string          `json:"format"` // json (default)
