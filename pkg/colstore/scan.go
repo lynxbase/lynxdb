@@ -690,6 +690,14 @@ func (s *Snapshot) scanParts(ctx context.Context, parts []*Handle, opts ScanOpti
 	if minT == 0 && maxT == 0 {
 		minT, maxT = math.MinInt64, math.MaxInt64
 	}
+	if minT > maxT {
+		var stats ScanStats
+		for _, h := range parts {
+			stats.SkippedByTime += int64(h.NumBlocks())
+		}
+
+		return stats, nil
+	}
 	key := opts.Key
 	if key.empty() {
 		key = s.key

@@ -3,6 +3,7 @@ package physical
 import (
 	"time"
 
+	"github.com/lynxbase/lynxdb/pkg/colstore/exec/irplan"
 	"github.com/lynxbase/lynxdb/pkg/ir"
 )
 
@@ -47,6 +48,12 @@ func Scans(plan *ir.Plan) []*ir.Scan {
 // and time ranges is kept, since each data-skipping hint belongs to one scan.
 // A scan without sources reads defaultSource.
 func PlanHints(plan *ir.Plan, defaultSource string, now time.Time) *QueryHints {
+	if plan != nil && plan.Root != nil {
+		if now.IsZero() {
+			now = time.Now()
+		}
+		plan = &ir.Plan{Root: irplan.BindScanTime(plan.Root, now)}
+	}
 	scans := Scans(plan)
 	switch len(scans) {
 	case 0:

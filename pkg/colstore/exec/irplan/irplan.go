@@ -150,6 +150,10 @@ type translator struct {
 	// order the rows come, which a function that gives another value each
 	// time it is called needs.
 	rows bool
+	// fold enables folding query-constant subexpressions to literals during
+	// filter translation so time bounds push down into scan pruning without
+	// folding aggregate arguments into bare literals.
+	fold bool
 	// params maps the parameters of the lambdas that the expressions hold
 	// to the columns that stand for them.
 	params map[*ir.LambdaParam]string
@@ -211,7 +215,10 @@ func (t *translator) node(n ir.Node) error {
 		if t.dedup != nil || t.totals {
 			return unsupported("a filter above the first rows of keys or above a total of the groups")
 		}
+		prevFold := t.fold
+		t.fold = true
 		p, err := t.pred(n.Cond, false, t.agg == nil)
+		t.fold = prevFold
 		if err != nil {
 			return err
 		}
@@ -996,6 +1003,10 @@ func parseJSONSource(e *exec.Expr) (*exec.Expr, bool) {
 // field returns what a column name stands for.
 func (t *translator) field(name string) (*exec.Expr, error) {
 	if e, ok := t.env[name]; ok {
+		if t.fold {
+			return foldConstDeep(e), nil
+		}
+
 		return e, nil
 	}
 	// A member of a value that the query computed is inside that value,
@@ -1101,8 +1112,54 @@ var scalarCalls = map[string]exec.Op{
 	"coalesce": exec.OpCoalesce, "num_bucket": exec.OpBin,
 }
 
-// expr translates a value expression into the operations of the executor.
-func (t *translator) expr(e ir.Expr) (*exec.Expr, error) { return t.operations(e) }
+// expr translates a value expression into the operations of the executor,
+// folding query-constant subexpressions once against t.now when t.fold is set.
+func (t *translator) expr(e ir.Expr) (*exec.Expr, error) {
+	out, err := t.operations(e)
+	if err != nil {
+		return nil, err
+	}
+	if !t.fold || out == nil || out.Op == exec.OpLiteral || len(out.Args) == 0 {
+		return out, nil
+	}
+
+	return foldConst(out), nil
+}
+
+// foldConst evaluates an executor node whose arguments are all literals and
+// replaces it with its scalar literal result. Volatile functions (empty Name)
+// and variant values stay unfolded.
+func foldConst(e *exec.Expr) *exec.Expr {
+	if e == nil || e.Op == exec.OpLiteral || len(e.Args) == 0 {
+		return e
+	}
+	for _, a := range e.Args {
+		if a == nil || a.Op != exec.OpLiteral {
+			return e
+		}
+	}
+	v, ok := exec.EvalConst(e)
+	if !ok || v.Kind == vec.KindVariant {
+		return e
+	}
+
+	return &exec.Expr{Op: exec.OpLiteral, Value: v}
+}
+
+// foldConstDeep evaluates an already-built expression tree (such as an eval
+// binding referenced from a filter) when it depends on no columns or volatile
+// functions.
+func foldConstDeep(e *exec.Expr) *exec.Expr {
+	if e == nil || e.Op == exec.OpLiteral || e.Op == exec.OpColumn {
+		return e
+	}
+	v, ok := exec.EvalConst(e)
+	if !ok || v.Kind == vec.KindVariant {
+		return e
+	}
+
+	return &exec.Expr{Op: exec.OpLiteral, Value: v}
+}
 
 // operations translates a value expression into the operations of the
 // executor.
@@ -1157,6 +1214,15 @@ func (t *translator) operations(e ir.Expr) (*exec.Expr, error) {
 		b, err := t.expr(e.R)
 		if err != nil {
 			return nil, err
+		}
+		if t.fold && a.Op == exec.OpLiteral && b.Op == exec.OpLiteral &&
+			a.Value.Kind == vec.KindInt && b.Value.Kind == vec.KindInt {
+			switch op {
+			case exec.OpAdd:
+				return exec.Int(a.Value.Int + b.Value.Int), nil
+			case exec.OpSub:
+				return exec.Int(a.Value.Int - b.Value.Int), nil
+			}
 		}
 
 		return &exec.Expr{Op: op, Args: []*exec.Expr{a, b}}, nil
@@ -1309,6 +1375,40 @@ func (t *translator) operationCall(c *ir.Call) (*exec.Expr, error) {
 	switch {
 	case name == "now" && len(c.Args) == 0:
 		return exec.Int(t.now.UnixNano()), nil
+	case name == "curdate" && len(c.Args) == 0:
+		u := t.now.UTC()
+		y, m, d := u.Date()
+
+		return exec.Int(time.Date(y, m, d, 0, 0, 0, 0, time.UTC).UnixNano()), nil
+	case name == "curtime" && len(c.Args) == 0:
+		u := t.now.UTC()
+		y, m, d := u.Date()
+		start := time.Date(y, m, d, 0, 0, 0, 0, time.UTC)
+
+		return exec.Int(int64(u.Sub(start))), nil
+	case name == "unix_timestamp" && len(c.Args) == 0:
+		return exec.Float(float64(t.now.UnixNano()) / 1e9), nil
+	case name == "date_add" && len(c.Args) == 3 && t.fold && c.Args[0].Type().Kind == ir.KindTimestamp:
+		unit, ok := text(c.Args[2])
+		if !ok {
+			return nil, refused
+		}
+		a0, err := t.expr(c.Args[0])
+		if err != nil {
+			return nil, err
+		}
+		a1, err := t.expr(c.Args[1])
+		if err != nil {
+			return nil, err
+		}
+		if a0.Op == exec.OpLiteral && a0.Value.Kind == vec.KindInt &&
+			a1.Op == exec.OpLiteral && a1.Value.Kind == vec.KindInt {
+			if out, ok := irfunc.AddCalendar(time.Unix(0, a0.Value.Int).UTC(), a1.Value.Int, unit); ok {
+				return exec.Int(out.UnixNano()), nil
+			}
+		}
+
+		return nil, refused
 	case name == "timestamp" && len(c.Args) == 1:
 		// Other forms of a time are the native function's to read.
 		if s, ok := text(c.Args[0]); ok {
@@ -1898,8 +1998,19 @@ func (t *translator) pred(e ir.Expr, not, twoValued bool) (*exec.Expr, error) {
 		}
 	}
 	p, err := t.expr(e)
-	if err != nil || !not {
-		return p, err
+	if err != nil {
+		return nil, err
+	}
+	if p.Op == exec.OpLiteral {
+		if p.Value.Kind == vec.KindBool {
+			return exec.Bool(p.Value.Bool != not), nil
+		}
+		if twoValued && p.Value.IsNull() {
+			return exec.Bool(false), nil
+		}
+	}
+	if !not {
+		return p, nil
 	}
 	switch p.Op {
 	case exec.OpIsNull, exec.OpIsMissing:

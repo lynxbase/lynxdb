@@ -1847,6 +1847,8 @@ func (q *query) comparison(op Op, a, b *Expr, depth int) (*pred, error) {
 		}
 
 		return &pred{kind: predBool, op: op, path: q.path(a.Path), lit: b.Value, cost: 2}, nil
+	case vec.KindNull, KindAny:
+		return &pred{kind: predConst}, nil
 	}
 
 	return nil, unsupported("comparison with a literal of kind %s", b.Value.Kind)

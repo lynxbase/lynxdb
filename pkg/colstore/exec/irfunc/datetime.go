@@ -93,7 +93,9 @@ func wallIn(t time.Time, from, to *time.Location) time.Time {
 	return time.Date(w.Year(), w.Month(), w.Day(), w.Hour(), w.Minute(), w.Second(), w.Nanosecond(), time.UTC)
 }
 
-func addCalendar(t time.Time, n int64, unit string) (time.Time, bool) {
+// AddCalendar adds n calendar units to t in UTC, clamping the day of month for
+// month, quarter, and year units.
+func AddCalendar(t time.Time, n int64, unit string) (time.Time, bool) {
 	switch unit {
 	case "microsecond":
 		return t.Add(time.Duration(n) * time.Microsecond), true
@@ -312,7 +314,7 @@ func init() {
 		if !ok || !ok2 || !ok3 {
 			return null
 		}
-		r, ok := addCalendar(t, n, unit)
+		r, ok := AddCalendar(t, n, unit)
 		if !ok {
 			return null
 		}
@@ -431,7 +433,7 @@ func init() {
 		if !ok || !ok2 {
 			return null
 		}
-		r, ok := addCalendar(t, n, strings.ToLower(unit))
+		r, ok := AddCalendar(t, n, strings.ToLower(unit))
 		if !ok {
 			return null
 		}

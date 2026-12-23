@@ -234,7 +234,7 @@ func answeredValueSet(r *run, sq *ir.Subquery, outer ir.Node) (ir.Expr, []string
 
 	warnings := append(subWarnings, r.absentFields(sq.Plan)...)
 
-	outerKeyPlan, outerScan, canProbeOuter := buildOuterProbePlan(outer, sq)
+	outerKeyPlan, outerScan, canProbeOuter := buildOuterProbePlan(irplan.BindScanTime(outer, r.opts.Now), sq)
 	threshold := valueSetCardinalityThreshold
 	maxKeys := 0
 	if canProbeOuter && threshold > 0 {
