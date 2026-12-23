@@ -510,15 +510,19 @@ func TestCodecExportWordIndexParityAndMiniSections(t *testing.T) {
 						}
 					}
 					meta := binary.LittleEndian.Uint16(wantX.meta[i*wordEntry+2:])
-					var rawList []byte
-					if wantX.secCount == 0 {
-						rawList = wantX.decoded[wantX.offs[i] : wantX.offs[i]+uint32(meta&maxListBytes)]
+					if meta>>14 == listSingle {
+						ids = []uint32{uint32(meta & maxListBytes)}
 					} else {
-						rawList = wantX.secDecoded[wantX.wordSection(i)][wantX.offs[i] : wantX.offs[i]+uint32(meta&maxListBytes)]
-					}
-					ids, err = readList(nil, rawList, uint16(meta>>14), wantX.groups)
-					if err != nil {
-						t.Fatal(err)
+						var rawList []byte
+						if wantX.secCount == 0 {
+							rawList = wantX.decoded[wantX.offs[i] : wantX.offs[i]+uint32(meta&maxListBytes)]
+						} else {
+							rawList = wantX.secDecoded[wantX.wordSection(i)][wantX.offs[i] : wantX.offs[i]+uint32(meta&maxListBytes)]
+						}
+						ids, err = readList(nil, rawList, uint16(meta>>14), wantX.groups)
+						if err != nil {
+							t.Fatal(err)
+						}
 					}
 				}
 				postings[i] = WordPosting{
@@ -569,10 +573,10 @@ func TestCodecExportWordIndexParityAndMiniSections(t *testing.T) {
 				if err := DecodeWordDir(gotDir, wantX.Universe(), wantX.Entries(), &partialX); err != nil {
 					t.Fatalf("DecodeWordDir(partial): %v", err)
 				}
-				// Find a word in section 1 (non-zero offset!).
+				// Find a non-inline word in section 1 (non-zero offset!).
 				targetWord := -1
 				for i := range partialX.Words() {
-					if partialX.wordSection(i) == 1 {
+					if partialX.wordSection(i) == 1 && binary.LittleEndian.Uint16(partialX.meta[i*wordEntry+2:])>>14 != listSingle {
 						targetWord = i
 
 						break

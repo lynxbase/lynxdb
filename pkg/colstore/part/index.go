@@ -34,6 +34,8 @@ import (
 //	           as u8 bytes it shares with the one before, u8 bytes past them
 //	           and those bytes
 //	entries    per word: u16 rows - 1; u16 the list's form << 14 | its bytes
+//	           (or the single value ID when form == listSingle, taking 0 bytes
+//	           in lists)
 //	wordSec    only when flagIndexSections is set: ceil(n/2) bytes of packed
 //	           4-bit section indices (word 2k in low nibble, 2k+1 in high)
 //	buckets    per bucket: u32 where it starts among the words
@@ -90,6 +92,7 @@ const (
 	listBitmap = 0 // a bit for each of the u values
 	listRuns   = 1 // uvarint runs, then per run the gap before it and its length - 1
 	listEF     = 2 // uvarint n, then Elias-Fano: low bits, then high bits in unary
+	listSingle = 3 // single value in the low 14 bits of the directory entry; 0 bytes in lists
 	// indexShare is the part of a block's encoded bytes that the lists and
 	// directories of its indexed columns take at most, one in this many. A
 	// word without a list costs a whole chunk of text, so even one of one
@@ -278,8 +281,10 @@ type indexToken struct {
 	// enc is one more than where its list lies in the encoded lists of the
 	// column, 0 before its list is encoded.
 	enc uint32
-	// bytes is the number of bytes of the word.
-	bytes uint8
+	// bytes is the number of bytes of the word; hasDigit marks digit-bearing
+	// tokens so equal-row ties admit alphabetic words ahead of hex/numeric IDs.
+	bytes    uint8
+	hasDigit bool
 }
 
 // wordRep is the word of a token hash among the tokens of a column: the
@@ -1142,6 +1147,7 @@ func (w *Writer) columnIndex(c *indexColumn, budget int) []byte {
 		if int(t.size) > maxListBytes {
 			continue
 		}
+		t.hasDigit = wordHasDigit(w.word(c, int32(i)))
 		order = append(order, int32(i))
 	}
 	ix.order = w.mostRowsFirst(order)
@@ -1182,7 +1188,11 @@ func (w *Writer) columnIndex(c *indexColumn, budget int) []byte {
 		if index, lists, ok := w.encodeGroups(c, ix.order[:kept], most); ok && len(index) <= len(out) {
 			g := &ix.groups
 			g.tail = append(g.tail[:0], index...)
-			more, _ := w.searchLists(budget, kept, float64(lists)/float64(w.priced(kept)), &g.tail, func(keep int) ([]byte, int, bool) {
+			gScale := 1.0
+			if p := w.priced(kept); p > 0 {
+				gScale = float64(lists) / float64(p)
+			}
+			more, _ := w.searchLists(budget, kept, gScale, &g.tail, func(keep int) ([]byte, int, bool) {
 				return w.encodeGroups(c, ix.order[:keep], most)
 			})
 			if more == 0 {
@@ -1330,29 +1340,56 @@ type rankKey struct {
 	i         int32
 }
 
-// mostRowsFirst returns the words of order, most rows first, sorted by
-// counting; the order among words of equal rows is theirs, as the budget
-// keeps or leaves such words together.
+// wordHasDigit reports whether folded word w contains an ASCII digit.
+func wordHasDigit(w []byte) bool {
+	for _, b := range w {
+		if b >= '0' && b <= '9' {
+			return true
+		}
+	}
+
+	return false
+}
+
+// mostRowsFirst returns the words of order, most rows first and non-digit
+// words ahead of digit-bearing words on equal rows, sorted by counting.
 func (w *Writer) mostRowsFirst(order []int32) []int32 {
 	ix := &w.ix
 	top := w.blockRows
-	counts := grow(ix.rowCounts, top+2)
+	counts := grow(ix.rowCounts, 2*top+3)
 	clear(counts)
 	for _, i := range order {
-		counts[top-min(int(ix.tokens[i].rows), top)+1]++
+		t := &ix.tokens[i]
+		k := 2 * (top - min(int(t.rows), top))
+		if t.hasDigit {
+			k++
+		}
+		counts[k+1]++
 	}
 	for k := 1; k < len(counts); k++ {
 		counts[k] += counts[k-1]
 	}
 	sorted := grow(ix.sorted, len(order))
 	for _, i := range order {
-		k := top - min(int(ix.tokens[i].rows), top)
+		t := &ix.tokens[i]
+		k := 2 * (top - min(int(t.rows), top))
+		if t.hasDigit {
+			k++
+		}
 		sorted[counts[k]] = i
 		counts[k]++
 	}
 	ix.rowCounts, ix.sorted, ix.order = counts, order, sorted
 
 	return sorted
+}
+
+// sameTier reports whether tokens a and b belong to the same tie group:
+// identical row count and digit-bearing class.
+func (w *Writer) sameTier(a, b int32) bool {
+	ta, tb := &w.ix.tokens[a], &w.ix.tokens[b]
+
+	return ta.rows == tb.rows && ta.hasDigit == tb.hasDigit
 }
 
 // priced returns the prices of the first keep of the priced words.
@@ -1365,13 +1402,13 @@ func (w *Writer) priced(keep int) int {
 	return n
 }
 
-// between returns a number of the priced words that ends a group of equal
-// rows, more than lo and fewer than hi and near their middle, or lo when no
-// group ends between them.
+// between returns a number of the priced words that ends a tier of equal
+// rows and digit class, more than lo and fewer than hi and near their middle,
+// or lo when no tier ends between them.
 func (w *Writer) between(lo, hi int) int {
 	ix := &w.ix
 	ends := func(k int) bool {
-		return k == len(ix.order) || ix.tokens[ix.order[k-1]].rows != ix.tokens[ix.order[k]].rows
+		return k == len(ix.order) || !w.sameTier(ix.order[k-1], ix.order[k])
 	}
 	mid := lo + (hi-lo)/2
 	for k := max(mid, lo+1); k < hi && k <= len(ix.order); k++ {
@@ -1388,14 +1425,15 @@ func (w *Writer) between(lo, hi int) int {
 	return lo
 }
 
-// fitting returns how many of the priced words, most rows first and whole
-// groups of equal rows, fit budget with their lists at scale of their size.
+// fitting returns how many of the priced words, most rows first (non-digit
+// words before digit-bearing words on equal rows) in whole tiers, fit budget
+// with their lists at scale of their size.
 func (w *Writer) fitting(budget int, scale float64) int {
 	ix := &w.ix
 	cost, keep := float64(indexTrailer+binaryMaxVarint), 0
 	for i := 0; i < len(ix.order); {
 		j, group := i, 0.0
-		for ; j < len(ix.order) && ix.tokens[ix.order[j]].rows == ix.tokens[ix.order[i]].rows; j++ {
+		for ; j < len(ix.order) && w.sameTier(ix.order[j], ix.order[i]); j++ {
 			t := &ix.tokens[ix.order[j]]
 			group += scale*float64(t.size) + float64(wordEntry+2+int(t.bytes))
 		}
@@ -1439,7 +1477,7 @@ func partitionListSectionsCore(order []int32, secOf *[]uint8, numTokens int, sec
 	k, curRaw := 0, 0
 	for _, tok := range order {
 		sz := int(sizeOf(tok))
-		if curRaw > 0 && k+1 < maxListSections && (curRaw >= target || (curRaw+sz > target && curRaw >= target/2)) {
+		if sz > 0 && curRaw > 0 && k+1 < maxListSections && (curRaw >= target || (curRaw+sz > target && curRaw >= target/2)) {
 			k++
 			curRaw = 0
 		}
@@ -1490,14 +1528,16 @@ func (w *Writer) encodeIndex(c *indexColumn, order []int32, universe int) (index
 		clear(wordSec)
 		for j, i := range byWord {
 			t := &ix.tokens[i]
-			if t.enc == 0 {
-				t.enc = uint32(len(ix.encoded)) + 1
-				ix.encoded = appendList(ix.encoded, w.listIDs(c, t), universe, t.form)
-			}
 			k := ix.secOf[i]
-			pos := secCursor[k]
-			copy(data[pos:], ix.encoded[t.enc-1:t.enc-1+uint32(t.size)])
-			secCursor[k] = pos + uint32(t.size)
+			if t.form != listSingle {
+				if t.enc == 0 {
+					t.enc = uint32(len(ix.encoded)) + 1
+					ix.encoded = appendList(ix.encoded, w.listIDs(c, t), universe, t.form)
+				}
+				pos := secCursor[k]
+				copy(data[pos:], ix.encoded[t.enc-1:t.enc-1+uint32(t.size)])
+				secCursor[k] = pos + uint32(t.size)
+			}
 			wordSec[j>>1] |= k << ((uint(j) & 1) * 4)
 		}
 		ix.lists, ix.wordSec = data, wordSec
@@ -1519,6 +1559,9 @@ func (w *Writer) encodeIndex(c *indexColumn, order []int32, universe int) (index
 	data := ix.lists[:0]
 	for _, i := range byWord {
 		t := &ix.tokens[i]
+		if t.form == listSingle {
+			continue
+		}
 		if t.enc == 0 {
 			t.enc = uint32(len(ix.encoded)) + 1
 			ix.encoded = appendList(ix.encoded, w.listIDs(c, t), universe, t.form)
@@ -1617,8 +1660,11 @@ func (w *Writer) listIDs(c *indexColumn, t *indexToken) []uint32 {
 }
 
 // listForm returns the smallest form of a list of the ascending ids among
-// universe values, and its bytes.
+// universe values, and its bytes (0 for inline listSingle).
 func listForm(ids []uint32, universe int) (form, size uint16) {
+	if len(ids) == 1 && ids[0] <= maxListBytes {
+		return listSingle, 0
+	}
 	best, n := listBitmap, (universe+7)/8
 	if r := runsSize(ids); r < n {
 		best, n = listRuns, r
@@ -1628,6 +1674,16 @@ func listForm(ids []uint32, universe int) (form, size uint16) {
 	}
 
 	return uint16(best), uint16(min(n, maxListBytes+1))
+}
+
+// listMetaBytes returns the number of bytes the list of a directory entry
+// occupies in the lists payload (0 for inline listSingle).
+func listMetaBytes(meta uint16) uint32 {
+	if meta>>14 == listSingle {
+		return 0
+	}
+
+	return uint32(meta & maxListBytes)
 }
 
 func runsSize(ids []uint32) int {
@@ -1702,6 +1758,7 @@ func appendList(dst []byte, ids []uint32, universe int, form uint16) []byte {
 			at := n*int(low) + int(v>>low) + i
 			buf[at>>3] |= 1 << (at & 7)
 		}
+	case listSingle:
 	}
 
 	return dst
@@ -2250,7 +2307,7 @@ func (x *WordIndex) ListsSize() int { return int(x.listsLen) }
 func (x *WordIndex) ListBytes(lo, hi int) int {
 	n := 0
 	for i := lo; i < hi; i++ {
-		n += int(binary.LittleEndian.Uint16(x.meta[i*wordEntry+2:]) & maxListBytes)
+		n += int(listMetaBytes(binary.LittleEndian.Uint16(x.meta[i*wordEntry+2:])))
 	}
 
 	return n
@@ -2601,9 +2658,9 @@ func (x *WordIndex) buildSectionOffs() error {
 		}
 		w := b << 1
 		offs[w] = secAt[s0]
-		secAt[s0] += uint32(binary.LittleEndian.Uint16(meta[w*wordEntry+2:]) & maxListBytes)
+		secAt[s0] += listMetaBytes(binary.LittleEndian.Uint16(meta[w*wordEntry+2:]))
 		offs[w+1] = secAt[s1]
-		secAt[s1] += uint32(binary.LittleEndian.Uint16(meta[(w+1)*wordEntry+2:]) & maxListBytes)
+		secAt[s1] += listMetaBytes(binary.LittleEndian.Uint16(meta[(w+1)*wordEntry+2:]))
 	}
 	if n&1 != 0 {
 		p := wordSec[pairs]
@@ -2612,7 +2669,7 @@ func (x *WordIndex) buildSectionOffs() error {
 			return ErrCorrupt
 		}
 		offs[n-1] = secAt[s]
-		secAt[s] += uint32(binary.LittleEndian.Uint16(meta[(n-1)*wordEntry+2:]) & maxListBytes)
+		secAt[s] += listMetaBytes(binary.LittleEndian.Uint16(meta[(n-1)*wordEntry+2:]))
 	}
 	for k := range nSecs {
 		x.secDescs[k].rawLen = secAt[k]
@@ -2875,7 +2932,7 @@ func (x *WordIndex) loadLists() error {
 	at := uint32(0)
 	for w := 0; w < x.Words(); w++ {
 		x.offs = append(x.offs, at)
-		at += uint32(binary.LittleEndian.Uint16(x.meta[w*wordEntry+2:]) & maxListBytes)
+		at += listMetaBytes(binary.LittleEndian.Uint16(x.meta[w*wordEntry+2:]))
 	}
 	if x.groups == 0 && int(at) != len(x.decoded) || x.groups != 0 && int(at) > len(x.decoded) {
 		return ErrCorrupt
@@ -2893,8 +2950,40 @@ func (x *WordIndex) loadLists() error {
 // AppendList appends the values that hold word i, ascending: rows of the
 // block for a flat chunk, entries of a dictionary.
 func (x *WordIndex) AppendList(i int, dst []uint32) ([]uint32, error) {
-	var list []byte
 	meta := binary.LittleEndian.Uint16(x.meta[i*wordEntry+2:])
+	if meta>>14 == listSingle {
+		if x.secCount > 0 && x.wordSection(i) >= int(x.secCount) {
+			return dst, ErrCorrupt
+		}
+		id := uint32(meta & maxListBytes)
+		if x.groups == 0 {
+			if int(id) >= x.universe {
+				return dst, ErrCorrupt
+			}
+
+			return append(dst, id), nil
+		}
+		if int(id) >= x.groups {
+			return dst, ErrCorrupt
+		}
+		if x.secCount == 0 {
+			if err := x.loadLists(); err != nil {
+				return dst, err
+			}
+		} else if !x.codesLoaded {
+			if err := x.loadGroupCodes(); err != nil {
+				return dst, err
+			}
+		}
+		for r, k := range x.codes {
+			if k == id {
+				dst = append(dst, uint32(r))
+			}
+		}
+
+		return dst, nil
+	}
+	var list []byte
 	if x.secCount == 0 {
 		if err := x.loadLists(); err != nil {
 			return dst, err
@@ -2941,17 +3030,36 @@ func (x *WordIndex) AppendRange(lo, hi int, dst []uint32) ([]uint32, error) {
 	if hi-lo == 1 {
 		return x.AppendList(lo, dst)
 	}
+	needLists := false
+	for i := lo; i < hi; i++ {
+		if binary.LittleEndian.Uint16(x.meta[i*wordEntry+2:])>>14 != listSingle {
+			needLists = true
+
+			break
+		}
+	}
 	if x.secCount == 0 {
-		if err := x.loadLists(); err != nil {
-			return dst, err
+		if needLists || x.groups != 0 {
+			if err := x.loadLists(); err != nil {
+				return dst, err
+			}
 		}
 	} else {
-		if err := x.buildSectionOffs(); err != nil {
-			return dst, err
-		}
 		var needMask uint16
+		if needLists {
+			if err := x.buildSectionOffs(); err != nil {
+				return dst, err
+			}
+		}
 		for i := lo; i < hi; i++ {
-			bit := uint16(1) << uint(x.wordSection(i))
+			k := x.wordSection(i)
+			if k >= int(x.secCount) {
+				return dst, ErrCorrupt
+			}
+			if binary.LittleEndian.Uint16(x.meta[i*wordEntry+2:])>>14 == listSingle {
+				continue
+			}
+			bit := uint16(1) << uint(k)
 			if x.secLoaded&bit == 0 {
 				needMask |= bit
 			}
@@ -2975,6 +3083,15 @@ func (x *WordIndex) AppendRange(lo, hi int, dst []uint32) ([]uint32, error) {
 		x.member = member
 		for i := lo; i < hi; i++ {
 			meta := binary.LittleEndian.Uint16(x.meta[i*wordEntry+2:])
+			if meta>>14 == listSingle {
+				id := uint32(meta & maxListBytes)
+				if int(id) >= x.groups {
+					return dst, ErrCorrupt
+				}
+				member[id>>6] |= 1 << (id & 63)
+
+				continue
+			}
 			var list []byte
 			if x.secCount == 0 {
 				list = x.decoded[x.offs[i] : x.offs[i]+uint32(meta&maxListBytes)]
@@ -2998,6 +3115,15 @@ func (x *WordIndex) AppendRange(lo, hi int, dst []uint32) ([]uint32, error) {
 	x.union = union
 	for i := lo; i < hi; i++ {
 		meta := binary.LittleEndian.Uint16(x.meta[i*wordEntry+2:])
+		if meta>>14 == listSingle {
+			id := uint32(meta & maxListBytes)
+			if int(id) >= x.universe {
+				return dst, ErrCorrupt
+			}
+			union[id>>6] |= 1 << (id & 63)
+
+			continue
+		}
 		var list []byte
 		if x.secCount == 0 {
 			list = x.decoded[x.offs[i] : x.offs[i]+uint32(meta&maxListBytes)]
@@ -3019,17 +3145,36 @@ func (x *WordIndex) OrWords(ids []int, dst vec.Bitmap) error {
 	if len(ids) == 0 {
 		return nil
 	}
+	needLists := false
+	for _, i := range ids {
+		if binary.LittleEndian.Uint16(x.meta[i*wordEntry+2:])>>14 != listSingle {
+			needLists = true
+
+			break
+		}
+	}
 	if x.secCount == 0 {
-		if err := x.loadLists(); err != nil {
-			return err
+		if needLists || x.groups != 0 {
+			if err := x.loadLists(); err != nil {
+				return err
+			}
 		}
 	} else {
-		if err := x.buildSectionOffs(); err != nil {
-			return err
-		}
 		var needMask uint16
+		if needLists {
+			if err := x.buildSectionOffs(); err != nil {
+				return err
+			}
+		}
 		for _, i := range ids {
-			bit := uint16(1) << uint(x.wordSection(i))
+			k := x.wordSection(i)
+			if k >= int(x.secCount) {
+				return ErrCorrupt
+			}
+			if binary.LittleEndian.Uint16(x.meta[i*wordEntry+2:])>>14 == listSingle {
+				continue
+			}
+			bit := uint16(1) << uint(k)
 			if x.secLoaded&bit == 0 {
 				needMask |= bit
 			}
@@ -3053,6 +3198,15 @@ func (x *WordIndex) OrWords(ids []int, dst vec.Bitmap) error {
 		x.member = member
 		for _, i := range ids {
 			meta := binary.LittleEndian.Uint16(x.meta[i*wordEntry+2:])
+			if meta>>14 == listSingle {
+				id := uint32(meta & maxListBytes)
+				if int(id) >= x.groups {
+					return ErrCorrupt
+				}
+				member[id>>6] |= 1 << (id & 63)
+
+				continue
+			}
 			var list []byte
 			if x.secCount == 0 {
 				list = x.decoded[x.offs[i] : x.offs[i]+uint32(meta&maxListBytes)]
@@ -3073,6 +3227,15 @@ func (x *WordIndex) OrWords(ids []int, dst vec.Bitmap) error {
 	}
 	for _, i := range ids {
 		meta := binary.LittleEndian.Uint16(x.meta[i*wordEntry+2:])
+		if meta>>14 == listSingle {
+			id := uint32(meta & maxListBytes)
+			if int(id) >= x.universe {
+				return ErrCorrupt
+			}
+			dst[id>>6] |= 1 << (id & 63)
+
+			continue
+		}
 		var list []byte
 		if x.secCount == 0 {
 			list = x.decoded[x.offs[i] : x.offs[i]+uint32(meta&maxListBytes)]
