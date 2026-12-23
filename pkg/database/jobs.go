@@ -19,6 +19,7 @@ import (
 type JobState string
 
 const (
+	JobQueued    JobState = "queued"
 	JobCanceling JobState = "canceling"
 	JobRunning   JobState = "running"
 	JobDone      JobState = "done"
@@ -46,6 +47,8 @@ type Job struct {
 	answered               bool
 	rowsPartial            bool
 	state                  JobState
+	admitted               time.Time
+	queueWait              time.Duration
 	finished               time.Time
 	result                 *columnar.Result
 	resultBytes            int64
@@ -57,11 +60,13 @@ type Job struct {
 
 // JobStatus is what is known of a job at one moment.
 type JobStatus struct {
-	ID      string
-	Query   string
-	State   JobState
-	Started time.Time
-	Elapsed time.Duration
+	ID        string
+	Query     string
+	State     JobState
+	Started   time.Time
+	Finished  time.Time
+	QueueWait time.Duration
+	Elapsed   time.Duration
 	// Rows is the number of rows of a finished job.
 	Rows int
 	// RowsPartial marks a lower bound after the request took an early page.
@@ -79,7 +84,17 @@ func (j *Job) Done() <-chan struct{} { return j.done }
 // A later failure delivering a result does not change the execution metrics.
 func (j *Job) Wait() (time.Duration, error) {
 	<-j.done
-	return j.finished.Sub(j.Started), j.execErr
+	if j.admitted.IsZero() {
+		return 0, j.execErr
+	}
+	return j.finished.Sub(j.admitted), j.execErr
+}
+
+func (j *Job) execStartLocked() time.Time {
+	if !j.admitted.IsZero() {
+		return j.admitted
+	}
+	return j.Started
 }
 
 // FailDelivery stops a job whose handle could not be sent or discards its
@@ -112,14 +127,28 @@ func (j *Job) Status() JobStatus {
 func (j *Job) StatusAndResult() (JobStatus, *columnar.Result) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	st := JobStatus{ID: j.ID, Query: j.Query, State: j.state, Started: j.Started, Err: j.err}
-	if j.finished.IsZero() {
-		st.Elapsed = time.Since(j.Started)
-	} else {
-		st.Elapsed = j.finished.Sub(j.Started)
+	st := JobStatus{
+		ID:        j.ID,
+		Query:     j.Query,
+		State:     j.state,
+		Started:   j.Started,
+		Finished:  j.finished,
+		QueueWait: j.queueWait,
+		Err:       j.err,
 	}
-	if st.State == JobRunning && j.limit.expired(st.Elapsed) {
-		st.State = JobCanceling
+	if j.state == JobQueued {
+		st.QueueWait = time.Since(j.Started)
+		st.Elapsed = st.QueueWait
+	} else {
+		execStart := j.execStartLocked()
+		if j.finished.IsZero() {
+			st.Elapsed = time.Since(execStart)
+		} else {
+			st.Elapsed = j.finished.Sub(execStart)
+		}
+		if st.State == JobRunning && j.limit.expired(st.Elapsed) {
+			st.State = JobCanceling
+		}
 	}
 	st.Rows, st.RowsPartial = j.rows, j.rowsPartial
 	if j.result != nil {
@@ -143,11 +172,22 @@ func (j *Job) Result() (*columnar.Result, error) {
 func (j *Job) Detach() bool {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	if j.pageAccepted || j.state != JobRunning || j.limit.expired(time.Since(j.Started)) {
+	if j.pageAccepted {
 		return false
 	}
-	j.detached = true
-	return true
+	switch j.state {
+	case JobQueued:
+		j.detached = true
+		return true
+	case JobRunning:
+		if j.limit.expired(time.Since(j.execStartLocked())) {
+			return false
+		}
+		j.detached = true
+		return true
+	default:
+		return false
+	}
 }
 
 func (j *Job) acceptPage() bool {
@@ -157,21 +197,38 @@ func (j *Job) acceptPage() bool {
 	return j.pageAccepted
 }
 
-// Cancel requests a stop. Done closes after the workers and their slot are released.
+// Cancel requests a stop. Queued jobs leave the queue immediately; running
+// jobs close Done after their workers and slot are released.
 func (j *Job) Cancel() {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	if j.state == JobRunning && !j.limit.expired(time.Since(j.Started)) {
+	switch j.state {
+	case JobQueued:
 		j.state = JobCanceling
 		j.cancel()
+	case JobRunning:
+		if !j.limit.expired(time.Since(j.execStartLocked())) {
+			j.state = JobCanceling
+			j.cancel()
+		}
 	}
 }
 
 // MemoryUsed returns the bytes currently charged to the job's memory budget.
-func (j *Job) MemoryUsed() int64 { return j.budget.Used() }
+func (j *Job) MemoryUsed() int64 {
+	j.mu.Lock()
+	b := j.budget
+	j.mu.Unlock()
+	return b.Used()
+}
 
 // MemoryPeak returns the peak bytes charged to the job's memory budget.
-func (j *Job) MemoryPeak() int64 { return j.budget.Peak() }
+func (j *Job) MemoryPeak() int64 {
+	j.mu.Lock()
+	b := j.budget
+	j.mu.Unlock()
+	return b.Peak()
+}
 
 func (j *Job) releaseResultLocked() {
 	if j.result != nil {
@@ -184,13 +241,31 @@ func (j *Job) releaseResultLocked() {
 	}
 }
 
+func (j *Job) finishQueued(err error) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	j.finished = time.Now()
+	j.queueWait = j.finished.Sub(j.Started)
+	if j.err == nil {
+		j.execErr = err
+		j.err = err
+	}
+	switch {
+	case errors.Is(j.err, context.Canceled):
+		j.state = JobCanceled
+	default:
+		j.state = JobFailed
+	}
+	close(j.done)
+}
+
 func (j *Job) finish(ctx context.Context, release func(), res *columnar.Result, resBytes int64, err error) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	// Serialize the last cancellation check with Cancel and terminal publication.
 	j.finished = time.Now()
 	if j.err == nil {
-		j.execErr = j.limit.queryError(ctx, j.budget, err, j.finished.Sub(j.Started), j.ID)
+		j.execErr = j.limit.queryError(ctx, j.budget, err, j.finished.Sub(j.execStartLocked()), j.ID)
 		j.err = j.execErr
 	}
 	err = j.err
@@ -219,17 +294,59 @@ func (j *Job) finish(ctx context.Context, release func(), res *columnar.Result, 
 }
 
 // Submit starts a query as a job that runs until it finishes, Cancel stops
-// it or the database closes.
+// it, queue_timeout expires, or the database closes. When slots are busy and
+// queuing is enabled, the job registers immediately in JobQueued state and
+// transitions to JobRunning upon admission.
 func (db *DB) Submit(c *query.Compiled, src string, opts QueryOptions) (*Job, error) {
-	release, err := db.acquire()
-	if err != nil {
-		return nil, err
-	}
-	start := time.Now()
+	req := db.admissionRequest(opts)
 	limit := db.executionLimit(opts.Timeout)
-	ctx, cancel, budget := db.queryContext(context.Background(), opts, start, limit)
-	j := &Job{Plan: c.Plan, PolicyID: c.PolicyID, KeyID: opts.KeyID, ID: newJobID(), Query: src, Started: start, cancel: cancel,
-		done: make(chan struct{}), state: JobRunning, budget: budget, limit: limit}
+	now := time.Now()
+
+	if db.fastScheduler != nil {
+		release, waiter, err := db.fastScheduler.enqueue(req)
+		if err != nil {
+			db.observeAdmission(0, err)
+			return nil, err
+		}
+		if waiter == nil {
+			db.observeAdmission(0, nil)
+			return db.startAdmittedJob(c, src, opts, limit, now, now, 0, release), nil
+		}
+		return db.startQueuedJob(c, src, opts, limit, now, func(ctx context.Context) (func(), time.Duration, error) {
+			return db.fastScheduler.awaitWaiter(ctx, waiter)
+		}), nil
+	}
+
+	return db.startQueuedJob(c, src, opts, limit, now, func(ctx context.Context) (func(), time.Duration, error) {
+		return db.scheduler.Acquire(ctx, req)
+	}), nil
+}
+
+func (db *DB) startAdmittedJob(
+	c *query.Compiled,
+	src string,
+	opts QueryOptions,
+	limit executionLimit,
+	submitted, admitted time.Time,
+	queueWait time.Duration,
+	release func(),
+) *Job {
+	ctx, cancel, budget := db.queryContext(context.Background(), opts, admitted, limit)
+	j := &Job{
+		Plan:      c.Plan,
+		PolicyID:  c.PolicyID,
+		KeyID:     opts.KeyID,
+		ID:        newJobID(),
+		Query:     src,
+		Started:   submitted,
+		admitted:  admitted,
+		queueWait: queueWait,
+		cancel:    cancel,
+		done:      make(chan struct{}),
+		state:     JobRunning,
+		budget:    budget,
+		limit:     limit,
+	}
 	db.jobs.add(j)
 	if opts.PageBound > 0 {
 		opts.acceptPage = j.acceptPage
@@ -242,10 +359,79 @@ func (db *DB) Submit(c *query.Compiled, src string, opts QueryOptions) (*Job, er
 			}
 		}()
 		res, resBytes, err := db.query(ctx, c, opts, budget, j.ID)
+		if db.fastScheduler != nil && err == nil {
+			db.fastScheduler.ObserveDuration(time.Since(admitted))
+		}
 		j.finish(ctx, release, res, resBytes, err)
 	}()
+	return j
+}
 
-	return j, nil
+func (db *DB) startQueuedJob(
+	c *query.Compiled,
+	src string,
+	opts QueryOptions,
+	limit executionLimit,
+	submitted time.Time,
+	acquire func(context.Context) (func(), time.Duration, error),
+) *Job {
+	waitCtx, waitCancel := context.WithCancel(context.Background())
+	j := &Job{
+		Plan:     c.Plan,
+		PolicyID: c.PolicyID,
+		KeyID:    opts.KeyID,
+		ID:       newJobID(),
+		Query:    src,
+		Started:  submitted,
+		cancel:   waitCancel,
+		done:     make(chan struct{}),
+		state:    JobQueued,
+		limit:    limit,
+	}
+	db.jobs.add(j)
+	if opts.PageBound > 0 {
+		opts.acceptPage = j.acceptPage
+	}
+	go func() {
+		release, wait, err := acquire(waitCtx)
+		db.observeAdmission(wait, err)
+		if err != nil {
+			waitCancel()
+			j.finishQueued(err)
+			return
+		}
+		admitted := time.Now()
+		ctx, execCancel, budget := db.queryContext(context.Background(), opts, admitted, limit)
+		j.mu.Lock()
+		canceled := j.state == JobCanceling || j.err != nil
+		if !canceled {
+			j.state = JobRunning
+			j.admitted = admitted
+			j.queueWait = wait
+			j.cancel = execCancel
+			j.budget = budget
+		}
+		j.mu.Unlock()
+		waitCancel()
+		if canceled {
+			execCancel()
+			release()
+			j.finishQueued(context.Canceled)
+			return
+		}
+		defer execCancel()
+		defer func() {
+			if v := recover(); v != nil {
+				j.finish(ctx, release, nil, 0, db.QueryPanic(j.ID, v))
+			}
+		}()
+		res, resBytes, err := db.query(ctx, c, opts, budget, j.ID)
+		if db.fastScheduler != nil && err == nil {
+			db.fastScheduler.ObserveDuration(time.Since(admitted))
+		}
+		j.finish(ctx, release, res, resBytes, err)
+	}()
+	return j
 }
 
 // Job returns the job with an id.
