@@ -132,6 +132,21 @@ func TestAccountBatchingAndRelease(t *testing.T) {
 	if got := b.Used(); got != 0 {
 		t.Fatalf("Used after ReleaseAll = %d, want 0", got)
 	}
+
+	// Zero-value and nil-budget Accounts remain no-ops and report Held() == 0.
+	var zeroAcct Account
+	for range 10 {
+		if err := zeroAcct.Add(1024); err != nil {
+			t.Fatalf("zeroAcct.Add: %v", err)
+		}
+	}
+	if zeroAcct.Held() != 0 {
+		t.Fatalf("zeroAcct.Held() = %d, want 0", zeroAcct.Held())
+	}
+	nilAcct := NewAccount(nil, "noop")
+	if err := nilAcct.Add(1024); err != nil || nilAcct.Held() != 0 {
+		t.Fatalf("nilAcct: err=%v held=%d", err, nilAcct.Held())
+	}
 }
 
 func TestArenaWithBudgetTracksAndReleases(t *testing.T) {

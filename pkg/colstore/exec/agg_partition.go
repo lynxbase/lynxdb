@@ -22,6 +22,11 @@ const (
 	// partition it has groups for held by another.
 	minPartitionBits = 8
 	maxPartitionBits = 12
+	// partitionBaseBytes is the approximate initial arena footprint of one
+	// groupPartition ByteTable (hashes + locs + first key page + slots).
+	// Scaling partBits so (1<<partBits)*partitionBaseBytes <= stageBudget/2
+	// prevents tight-budget unstaging from amplifying memory across 256 tables.
+	partitionBaseBytes = 128 << 10
 )
 
 // stageBudget is the memory, in bytes, that the workers of a query may hold
@@ -34,6 +39,27 @@ const (
 // partitions are then in no one's cache, and bounds the memory of the query
 // by its groups and distinct values instead of its rows.
 const stageBudget = 1 << 30
+
+// stageBudgetFor derives the per-query aggregation staging budget from
+// budget.SoftLimit()/2, capped at stageBudget (1 GiB). When budget is nil or
+// unlimited, it retains the 1 GiB default.
+func stageBudgetFor(budget *mem.Budget) int {
+	if budget == nil {
+		return stageBudget
+	}
+	soft := budget.SoftLimit()
+	if soft <= 0 {
+		return stageBudget
+	}
+	half := soft / 2
+	if half >= stageBudget {
+		return stageBudget
+	}
+	if half < 1 {
+		return 1
+	}
+	return int(half)
+}
 
 // wordPool holds the states of the groups of partitions between queries.
 var wordPool mem.Sized[int64]
@@ -49,9 +75,20 @@ var evenRows = func() (rows [mergeBatch]uint32) {
 }()
 
 // partitionBitsFor returns the number of partitions, as a power of two, of a
-// query that runs on the given number of workers.
-func partitionBitsFor(workers int) int {
-	return min(max(bits.Len(uint(8*workers-1)), minPartitionBits), maxPartitionBits)
+// query that runs on the given number of workers under a memory-governed
+// staging budget. When budgetBytes >= 64 MiB (including the 1 GiB default),
+// this matches [minPartitionBits, maxPartitionBits].
+func partitionBitsFor(workers, budgetBytes int) int {
+	b := min(max(bits.Len(uint(8*workers-1)), minPartitionBits), maxPartitionBits)
+	if budgetBytes <= 0 || budgetBytes >= stageBudget {
+		return b
+	}
+	maxParts := budgetBytes / (2 * partitionBaseBytes)
+	if maxParts <= 1 {
+		return 0
+	}
+	capBits := bits.Len(uint(maxParts)) - 1
+	return min(b, capBits)
 }
 
 // groupPartition holds the groups whose keys hash into one partition, for

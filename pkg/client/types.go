@@ -244,14 +244,16 @@ type FieldValue struct {
 
 // ServerStatus is the response from Status().
 type ServerStatus struct {
-	Version       string           `json:"version"`
-	UptimeSeconds int              `json:"uptime_seconds"`
-	Health        string           `json:"health"`
-	Reasons       []string         `json:"reasons"`
-	Storage       StatusStorage    `json:"storage"`
-	Events        StatusEvents     `json:"events"`
-	Queries       StatusQueries    `json:"queries"`
-	Retention     *StatusRetention `json:"retention,omitempty"`
+	Version               string           `json:"version"`
+	UptimeSeconds         int              `json:"uptime_seconds"`
+	Health                string           `json:"health"`
+	Reasons               []string         `json:"reasons"`
+	Storage               StatusStorage    `json:"storage"`
+	Events                StatusEvents     `json:"events"`
+	Queries               StatusQueries    `json:"queries"`
+	QueryMemoryUsedBytes  int64            `json:"query_memory_used_bytes,omitempty"`
+	QueryMemoryLimitBytes int64            `json:"query_memory_limit_bytes,omitempty"`
+	Retention             *StatusRetention `json:"retention,omitempty"`
 }
 
 // StatusStorage holds storage usage info.
@@ -295,15 +297,17 @@ type ReadyResult struct {
 
 // StatsResult is the response from Stats().
 type StatsResult struct {
-	UptimeSeconds int            `json:"uptime_seconds"`
-	StorageBytes  int64          `json:"storage_bytes"`
-	TotalEvents   int64          `json:"total_events"`
-	IndexCount    int            `json:"index_count"`
-	PartCount     int            `json:"part_count"`
-	OldestEvent   string         `json:"oldest_event,omitempty"`
-	NewestEvent   string         `json:"newest_event,omitempty"`
-	Indexes       []IndexInfo    `json:"indexes,omitempty"`
-	Jobs          map[string]int `json:"jobs,omitempty"`
+	UptimeSeconds         int            `json:"uptime_seconds"`
+	StorageBytes          int64          `json:"storage_bytes"`
+	TotalEvents           int64          `json:"total_events"`
+	IndexCount            int            `json:"index_count"`
+	PartCount             int            `json:"part_count"`
+	QueryMemoryUsedBytes  int64          `json:"query_memory_used_bytes,omitempty"`
+	QueryMemoryLimitBytes int64          `json:"query_memory_limit_bytes,omitempty"`
+	OldestEvent           string         `json:"oldest_event,omitempty"`
+	NewestEvent           string         `json:"newest_event,omitempty"`
+	Indexes               []IndexInfo    `json:"indexes,omitempty"`
+	Jobs                  map[string]int `json:"jobs,omitempty"`
 }
 
 // IndexInfo describes an index from the server.

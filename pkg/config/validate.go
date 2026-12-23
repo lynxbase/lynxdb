@@ -221,7 +221,10 @@ func (q *QueryConfig) validate() error {
 		return validationErr("query", "max_query_length", fmt.Sprintf("%d", q.MaxQueryLength), "must not be negative (0 = unlimited)")
 	}
 	if q.MaxMemory < 0 {
-		return validationErr("query", "max_memory", q.MaxMemory.String(), "must not be negative (0 = unlimited)")
+		return validationErr("query", "max_memory", q.MaxMemory.String(), "must not be negative (0 = automatic)")
+	}
+	if q.MaxTotalMemory < 0 {
+		return validationErr("query", "max_total_memory", q.MaxTotalMemory.String(), "must not be negative (0 = automatic)")
 	}
 	if q.ResultCacheBytes < 0 {
 		return validationErr("query", "result_cache_bytes", q.ResultCacheBytes.String(), "must not be negative (0 = disabled)")

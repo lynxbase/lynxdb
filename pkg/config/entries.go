@@ -139,6 +139,7 @@ func EntriesWithCLI(configPath string, cli []CLIOverride) []Entry {
 	add("query.max_result_limit", fmt.Sprintf("%d", cfg.Query.MaxResultLimit), fmt.Sprintf("%d", dflt.Query.MaxResultLimit), fmt.Sprintf("%d", fileCfg.Query.MaxResultLimit), LYNXDB_QUERY_MAX_RESULT_LIMIT)
 	add("query.max_query_length", strconv.Itoa(cfg.Query.MaxQueryLength), strconv.Itoa(dflt.Query.MaxQueryLength), strconv.Itoa(fileCfg.Query.MaxQueryLength), "")
 	add("query.max_memory", cfg.Query.MaxMemory.String(), dflt.Query.MaxMemory.String(), fileCfg.Query.MaxMemory.String(), LYNXDB_QUERY_MAX_MEMORY)
+	add("query.max_total_memory", cfg.Query.MaxTotalMemory.String(), dflt.Query.MaxTotalMemory.String(), fileCfg.Query.MaxTotalMemory.String(), LYNXDB_QUERY_MAX_TOTAL_MEMORY)
 	add("query.result_cache_bytes", cfg.Query.ResultCacheBytes.String(), dflt.Query.ResultCacheBytes.String(), fileCfg.Query.ResultCacheBytes.String(), LYNXDB_QUERY_RESULT_CACHE_BYTES)
 
 	// Ingest.

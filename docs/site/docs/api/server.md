@@ -164,7 +164,7 @@ curl -s -X PATCH localhost:3100/api/v1/config \
 
 The response holds the resulting configuration in `data.config`. New queries use the updated `query.timeout`. Running jobs retain their deadline. Use `"0s"` to disable the server limit.
 
-A patch may change only the settings that take effect at once: `log_level`, `query.timeout`, `query.sync_timeout`, `query.max_memory`, `query.default_result_limit`, `query.max_result_limit`, `query.max_query_length`, `ingest.max_batch_size`, `ingest.max_line_bytes`, `ingest.es_compat.enabled`, `ingest.splunk_hec.enabled`, `http.shutdown_timeout`, and the syslog `index`, `sourcetype`, `default_timezone`, `default_hostname`, `batch_size` and `batch_timeout`. A patch that changes any other setting answers `400 VALIDATION_ERROR` naming it and changes nothing, so `GET /api/v1/config` reports only settings in effect:
+A patch may change only the settings that take effect at once: `log_level`, `query.timeout`, `query.sync_timeout`, `query.max_memory`, `query.max_total_memory`, `query.default_result_limit`, `query.max_result_limit`, `query.max_query_length`, `ingest.max_batch_size`, `ingest.max_line_bytes`, `ingest.es_compat.enabled`, `ingest.splunk_hec.enabled`, `http.shutdown_timeout`, and the syslog `index`, `sourcetype`, `default_timezone`, `default_hostname`, `batch_size` and `batch_timeout`. A patch that changes any other setting answers `400 VALIDATION_ERROR` naming it and changes nothing, so `GET /api/v1/config` reports only settings in effect:
 
 ```json
 {"error": {"code": "VALIDATION_ERROR", "message": "these settings take effect only at startup: listen, retention", "suggestion": "Change them in the config file and restart the server"}}

@@ -61,8 +61,13 @@ lynxdb query 'source=main level=ERROR | stats count() by host'
 | `LYNXDB_QUERY_SYNC_TIMEOUT` | `query.sync_timeout` | `30s` |
 | `LYNXDB_QUERY_JOB_TTL` | `query.job_ttl` | `5m` |
 | `LYNXDB_QUERY_MAX_CONCURRENT` | `query.max_concurrent` | `32` |
+| `LYNXDB_QUERY_MAX_CONCURRENT_PER_KEY` | `query.max_concurrent_per_key` | `0` |
+| `LYNXDB_QUERY_MAX_QUEUED` | `query.max_queued` | `128` |
+| `LYNXDB_QUERY_QUEUE_TIMEOUT` | `query.queue_timeout` | `10s` |
 | `LYNXDB_QUERY_DEFAULT_RESULT_LIMIT` | `query.default_result_limit` | `1000` |
 | `LYNXDB_QUERY_MAX_RESULT_LIMIT` | `query.max_result_limit` | `50000` |
+| `LYNXDB_QUERY_MAX_MEMORY` | `query.max_memory` | `0` (auto) |
+| `LYNXDB_QUERY_MAX_TOTAL_MEMORY` | `query.max_total_memory` | `0` (auto) |
 
 ### Ingest
 

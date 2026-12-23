@@ -136,6 +136,7 @@ func TestValidateQuery(t *testing.T) {
 		{"zero job ttl", func(q *QueryConfig) { q.JobTTL = 0 }, "query.job_ttl"},
 		{"negative max query length", func(q *QueryConfig) { q.MaxQueryLength = -1 }, "query.max_query_length"},
 		{"negative max memory", func(q *QueryConfig) { q.MaxMemory = -1 }, "query.max_memory"},
+		{"negative max total memory", func(q *QueryConfig) { q.MaxTotalMemory = -1 }, "query.max_total_memory"},
 		{"negative result cache bytes", func(q *QueryConfig) { q.ResultCacheBytes = -1 }, "query.result_cache_bytes"},
 	}
 	for _, tt := range tests {

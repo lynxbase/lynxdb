@@ -342,6 +342,14 @@ func run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options, 
 	if budget == nil {
 		budget = mem.BudgetFrom(ctx)
 	}
+	if budget != nil && (q.agg != nil || len(q.order) > 0 || q.dedup != nil) {
+		budget.RegisterSpillable()
+		defer budget.UnregisterSpillable()
+	}
+	memStage := stageBudgetFor(budget)
+	if limits.StageBudget == stageBudget {
+		limits.StageBudget = memStage
+	}
 	op := q.memOp()
 	// hashedFor says why a plan that could run in key order did not.
 	hashedFor := ""
@@ -354,7 +362,7 @@ func run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options, 
 		}
 		hashedFor = err.Error()
 	}
-	x := &execution{limits: limits, ctx: ctx, budget: budget, op: op, q: q, workers: make([]*worker, n), ords: ords, partBits: partitionBitsFor(n)}
+	x := &execution{limits: limits, ctx: ctx, budget: budget, op: op, q: q, workers: make([]*worker, n), ords: ords, partBits: partitionBitsFor(n, memStage)}
 	if q.agg != nil && q.agg.group >= 0 {
 		if err := budget.Reserve(sharedGroupBytes, op); err != nil {
 			return nil, err

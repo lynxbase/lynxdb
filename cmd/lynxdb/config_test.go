@@ -576,6 +576,7 @@ func TestConfigShow_DisplaysMemoryPoolsAndGOMEMLIMIT(t *testing.T) {
 		t.Fatalf("config show: %v", err)
 	}
 	for _, want := range []string{
+		"query.max_total_memory:",
 		"Memory",
 		"memory.effective_limit:",
 		"16.0 GB",
@@ -584,6 +585,7 @@ func TestConfigShow_DisplaysMemoryPoolsAndGOMEMLIMIT(t *testing.T) {
 		"memory.pool.merge:",
 		"memory.pool.cache:",
 		"memory.pool.query:",
+		"memory.query.max_memory:",
 	} {
 		if !strings.Contains(output, want) {
 			t.Errorf("config show missing %q in:\n%s", want, output)

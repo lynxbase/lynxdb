@@ -58,7 +58,7 @@ Warning: unknown config key "storage.partiton" in /etc/lynxdb/config.yaml
 |---------|------|------|
 | Top level | `listen`, `data_dir`, `retention`, `log_level` | [Server Settings](./server.md) |
 | `storage` | `partition`, `flush_interval`, `time_fields` | [Storage Settings](./storage.md) |
-| `query` | `timeout`, `sync_timeout`, `job_ttl`, `max_concurrent`, `default_result_limit`, `max_result_limit`, `max_query_length` | [Query Settings](./query.md) |
+| `query` | `timeout`, `sync_timeout`, `job_ttl`, `max_concurrent`, `max_concurrent_per_key`, `max_queued`, `queue_timeout`, `default_result_limit`, `max_result_limit`, `max_query_length`, `max_memory`, `max_total_memory` | [Query Settings](./query.md) |
 | `ingest` | `max_body_size`, `max_batch_size`, `max_line_bytes`, `mode`, `es_compat.*`, `otlp.*`, `splunk_hec.*`, `limits.*` | [Ingest Settings](./ingest.md) |
 | `http` | `idle_timeout`, `shutdown_timeout`, `read_header_timeout`, `rate_limit` | [Server Settings](./server.md#http) |
 | `syslog` | listeners, parser, framing, routing, limits | [Syslog Receiver](./syslog.md) |
@@ -127,7 +127,7 @@ A reload does not re-apply server flags. A setting passed as a flag (for example
 Applied on reload:
 
 - `log_level`
-- `query.timeout`, `query.sync_timeout`, `query.max_memory`, `query.default_result_limit`, `query.max_result_limit`, `query.max_query_length`
+- `query.timeout`, `query.sync_timeout`, `query.max_memory`, `query.max_total_memory`, `query.default_result_limit`, `query.max_result_limit`, `query.max_query_length`
 - `ingest.max_batch_size`, `ingest.max_line_bytes`
 - `ingest.es_compat.enabled`
 - `ingest.splunk_hec.enabled`

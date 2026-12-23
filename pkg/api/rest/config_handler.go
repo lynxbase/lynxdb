@@ -128,6 +128,9 @@ func (s *Server) ReloadConfig(updated *config.Config) ([]string, error) {
 	s.queryCfg = applied.Query
 	s.ingestCfg = applied.Ingest
 	s.shutdownTimeout = defaultShutdownTimeout(applied.HTTP.ShutdownTimeout)
+	if s.rootPool != nil && applied.Query.MaxTotalMemory != old.Query.MaxTotalMemory {
+		s.rootPool.ConfigureQueryLimit(int64(applied.Query.MaxTotalMemory))
+	}
 	if s.db != nil {
 		s.db.SetMaxMemory(int64(applied.Query.MaxMemory))
 		s.db.SetResultCacheBytes(int64(applied.Query.ResultCacheBytes))

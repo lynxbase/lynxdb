@@ -1,8 +1,10 @@
 package mem
 
 import (
+	"context"
 	"errors"
 	"math"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -356,6 +358,248 @@ func TestBytePoolReleaseBelowHook(t *testing.T) {
 	}
 }
 
+func TestQueryPool32ConcurrentBudgets(t *testing.T) {
+	const total = 100 << 20 // 100 MiB: Query base 45 MiB, Cache 20 MiB (floor 5 MiB), Query elastic 60 MiB.
+	root := NewRootPool(total)
+
+	var evictMu sync.Mutex
+	var evictCalls atomic.Int64
+	root.Cache.SetEvictor(EvictorFunc(func(target int64) int64 {
+		evictCalls.Add(1)
+		evictMu.Lock()
+		defer evictMu.Unlock()
+		avail := root.Cache.Used() - root.Cache.Floor()
+		if avail <= 0 {
+			return 0
+		}
+		drop := min(target, avail)
+		root.Cache.Release(drop)
+		return drop
+	}))
+
+	// 1. Dynamic SoftLimit shrinks as activeSpillable rises.
+	qLimit := root.Query.Limit() // 45 MiB
+	b0 := NewBudgetWithPool(36<<20, root.Query, nil)
+	b0.RegisterSpillable()
+	b0.RegisterSpillable() // nested registration on same Budget counts once
+	if got := root.Query.ActiveSpillable(); got != 1 {
+		t.Fatalf("ActiveSpillable after nested register = %d, want 1", got)
+	}
+	want1 := min(pctOf(36<<20, 70), pctOf(qLimit, 75))
+	if got := b0.SoftLimit(); got != want1 {
+		t.Fatalf("SoftLimit(active=1) = %d, want %d", got, want1)
+	}
+
+	extra := make([]*Budget, 3)
+	for i := range extra {
+		extra[i] = NewBudgetWithPool(36<<20, root.Query, nil)
+		extra[i].RegisterSpillable()
+	}
+	want4 := min(pctOf(36<<20, 70), pctOf(qLimit, 75)/4)
+	if got := b0.SoftLimit(); got != want4 {
+		t.Fatalf("SoftLimit(active=4) = %d, want %d", got, want4)
+	}
+	for _, eb := range extra {
+		eb.Close()
+	}
+	b0.UnregisterSpillable()
+	if !b0.Spillable() || root.Query.ActiveSpillable() != 1 {
+		t.Fatalf("still nested: spillable=%v active=%d", b0.Spillable(), root.Query.ActiveSpillable())
+	}
+	b0.Close()
+	b0.Close() // idempotent
+	if b0.Spillable() || root.Query.ActiveSpillable() != 0 {
+		t.Fatalf("after Close: spillable=%v active=%d", b0.Spillable(), root.Query.ActiveSpillable())
+	}
+
+	// 2. CachePool.EvictBytes triggers proactively before ShouldSpill/LimitError.
+	if err := root.Cache.Reserve(18 << 20); err != nil {
+		t.Fatal(err)
+	}
+	evictBudget := NewBudgetWithPool(60<<20, root.Query, nil)
+	evictBudget.RegisterSpillable()
+	// 34 MiB > QueryPool.SoftLimit() (33.75 MiB), triggers proactive cache eviction before 80% (36 MiB).
+	if err := evictBudget.Reserve(34<<20, "stats"); err != nil {
+		t.Fatalf("Reserve 34 MiB: %v", err)
+	}
+	if evictCalls.Load() == 0 || root.EvictedForQueryBytes() == 0 {
+		t.Fatalf("expected CachePool.EvictBytes before LimitError: calls=%d bytes=%d", evictCalls.Load(), root.EvictedForQueryBytes())
+	}
+	if !evictBudget.ShouldSpill() || evictBudget.Pressure() != PressureSoft {
+		t.Fatalf("expected ShouldSpill=true Pressure=soft at 34 MiB, got spill=%v pressure=%s", evictBudget.ShouldSpill(), evictBudget.Pressure())
+	}
+	evictBudget.AddSpilled(2 << 20)
+	if got := evictBudget.SpilledBytes(); got != 2<<20 {
+		t.Fatalf("SpilledBytes = %d, want %d", got, int64(2<<20))
+	}
+	evictBudget.Release(34 << 20)
+	evictBudget.Close()
+
+	// 3. LimitError distinguishes per-query vs total pool limits.
+	perQuery := NewBudgetWithPool(1<<20, root.Query, nil)
+	if err := perQuery.Reserve(2<<20, "sort"); err == nil {
+		t.Fatal("expected per-query LimitError")
+	} else {
+		var le *LimitError
+		if !errors.As(err, &le) || le.Total || !strings.Contains(le.Error(), "query.max_memory") {
+			t.Fatalf("per-query err = %+v, want query.max_memory", err)
+		}
+	}
+	holder := NewBudgetWithPool(60<<20, root.Query, nil)
+	if err := holder.Reserve(55<<20, "stats"); err != nil {
+		t.Fatalf("holder Reserve 55 MiB: %v", err)
+	}
+	victimCtx, victimCancel := context.WithCancel(context.Background())
+	victim := NewBudgetWithPool(30<<20, root.Query, victimCancel)
+	if err := victim.Reserve(10<<20, "join"); err == nil {
+		t.Fatal("expected total query pool LimitError")
+	} else {
+		var le *LimitError
+		if !errors.As(err, &le) || !le.Total || !strings.Contains(le.Error(), "query.max_total_memory") || !strings.Contains(le.Error(), "join") {
+			t.Fatalf("total pool err = %+v (%v), want query.max_total_memory in join", le, err)
+		}
+		if victimCtx.Err() == nil {
+			t.Fatal("expected victim context canceled on total pool exhaustion")
+		}
+		if victim.Pressure() != PressureHard {
+			t.Fatalf("victim Pressure = %s, want hard", victim.Pressure())
+		}
+	}
+	holder.Release(55 << 20)
+	if root.Query.Used() != 0 {
+		t.Fatalf("QueryPool.Used after holder release = %d, want 0", root.Query.Used())
+	}
+
+	// 4. 32 concurrent Budgets sharing QueryPool under live invariant observer.
+	const numBudgets = 32
+	stopObs := make(chan struct{})
+	obsDone := make(chan struct{})
+	var violation atomic.Pointer[string]
+	go func() {
+		defer close(obsDone)
+		elastic := root.Query.ElasticLimit()
+		floor := root.Cache.Floor()
+		for {
+			select {
+			case <-stopObs:
+				return
+			default:
+				if used := root.Query.Used(); used < 0 || used > elastic {
+					msg := "QueryPool.Used out of [0, ElasticLimit]"
+					violation.CompareAndSwap(nil, &msg)
+					return
+				}
+				if cUsed := root.Cache.Used(); cUsed < 0 || (cUsed > 0 && cUsed < floor) {
+					msg := "CachePool evicted below floor"
+					violation.CompareAndSwap(nil, &msg)
+					return
+				}
+			}
+		}
+	}()
+
+	var wg sync.WaitGroup
+	var sawShrunkSoft atomic.Bool
+	for i := range numBudgets {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			b := NewBudgetWithPool(36<<20, root.Query, cancel)
+			b.RegisterSpillable()
+			defer b.Close()
+
+			acct := NewAccount(b, "stats")
+			defer acct.ReleaseAll()
+
+			if b.SoftLimit() < pctOf(qLimit, 75) {
+				sawShrunkSoft.Store(true)
+			}
+			for step := range 40 {
+				if ctx.Err() != nil {
+					return
+				}
+				if err := acct.ReserveNow(256 << 10); err != nil {
+					return
+				}
+				if b.ShouldSpill() && step%2 == 0 {
+					acct.Release(128 << 10)
+				}
+				if id%5 == 0 && step == 15 {
+					cancel()
+					return
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(stopObs)
+	<-obsDone
+
+	if msg := violation.Load(); msg != nil {
+		t.Fatalf("invariant violation: %s", *msg)
+	}
+	if !sawShrunkSoft.Load() {
+		t.Fatal("expected SoftLimit to shrink under 32 concurrent spillable budgets")
+	}
+	if got := root.Query.Used(); got != 0 {
+		t.Fatalf("QueryPool.Used after 32 budgets drained = %d, want 0", got)
+	}
+	if got := root.Query.ActiveSpillable(); got != 0 {
+		t.Fatalf("QueryPool.ActiveSpillable after drain = %d, want 0", got)
+	}
+}
+
+func TestRootPoolConfigureQueryLimitAndAutoMaxMemory(t *testing.T) {
+	root := NewRootPool(100 << 20) // Query auto = 45 MiB, elastic = 60 MiB
+	if got := root.Query.ElasticLimit(); got != 60<<20 {
+		t.Fatalf("auto ElasticLimit = %d, want 60 MiB", got)
+	}
+
+	// Explicit query.max_total_memory fixes ElasticLimit == Limit (no elastic borrow past cap).
+	root.ConfigureQueryLimit(10 << 20)
+	if got := root.Query.Limit(); got != 10<<20 {
+		t.Fatalf("fixed Limit = %d, want 10 MiB", got)
+	}
+	if got := root.Query.ElasticLimit(); got != 10<<20 {
+		t.Fatalf("fixed ElasticLimit = %d, want 10 MiB", got)
+	}
+	if err := root.Query.Reserve(11 << 20); err == nil {
+		t.Fatal("expected Reserve above fixed query.max_total_memory to fail")
+	}
+
+	// Lowering limit while reservations are active must not underflow Cache.loaned/claimed on release.
+	if err := root.Query.Reserve(8 << 20); err != nil {
+		t.Fatal(err)
+	}
+	root.ConfigureQueryLimit(2 << 20)
+	root.Query.Release(8 << 20)
+	if root.Query.Used() != 0 || root.Cache.loaned.Load() != 0 || root.Cache.claimed.Load() != 0 {
+		t.Fatalf("unexpected pool state after shrink+release: qUsed=%d loaned=%d claimed=%d",
+			root.Query.Used(), root.Cache.loaned.Load(), root.Cache.claimed.Load())
+	}
+
+	// Resetting to 0 restores auto 45% + elastic 60%.
+	root.ConfigureQueryLimit(0)
+	if root.Query.Limit() != 45<<20 || root.Query.ElasticLimit() != 60<<20 {
+		t.Fatalf("restored auto limit=%d elastic=%d, want 45MiB/60MiB", root.Query.Limit(), root.Query.ElasticLimit())
+	}
+
+	// AutoQueryMaxMemory scales on small hosts and caps at 32 GiB on large hosts.
+	if got := AutoQueryMaxMemory(0); got != 0 {
+		t.Fatalf("AutoQueryMaxMemory(0) = %d, want 0", got)
+	}
+	smallPool := pctOf(pctOf(8<<30, 85), DefaultQueryPoolPct) // ~3.06 GiB
+	if got, want := AutoQueryMaxMemory(smallPool), pctOf(smallPool, 80); got != want || got >= 32<<30 {
+		t.Fatalf("8 GiB host AutoQueryMaxMemory = %d, want %d (< 32 GiB)", got, want)
+	}
+	largePool := pctOf(pctOf(128<<30, 85), DefaultQueryPoolPct) // ~48.96 GiB
+	if got := AutoQueryMaxMemory(largePool); got != DefaultAutoMaxQueryMemory {
+		t.Fatalf("128 GiB host AutoQueryMaxMemory = %d, want 32 GiB", got)
+	}
+}
+
 func BenchmarkBytePoolReserveRelease(b *testing.B) {
 	root := NewRootPool(64 << 30)
 	q := root.Query
@@ -378,4 +622,39 @@ func BenchmarkBytePoolReserveReleaseParallel(b *testing.B) {
 			p.Release(64 << 10)
 		}
 	})
+}
+
+func BenchmarkBudgetReserveReleaseWithPool(b *testing.B) {
+	root := NewRootPool(64 << 30)
+	budget := NewBudgetWithPool(32<<30, root.Query, nil)
+	b.ReportAllocs()
+	for b.Loop() {
+		_ = budget.Reserve(64<<10, "stats")
+		budget.Release(64 << 10)
+	}
+}
+
+func BenchmarkBudgetShouldSpillStandalone(b *testing.B) {
+	budget := NewBudget(32<<30, nil)
+	_ = budget.Reserve(1<<20, "stats")
+	b.ReportAllocs()
+	var sink bool
+	for b.Loop() {
+		sink = budget.ShouldSpill()
+	}
+	_ = sink
+}
+
+func BenchmarkBudgetShouldSpillWithPool(b *testing.B) {
+	root := NewRootPool(64 << 30)
+	budget := NewBudgetWithPool(32<<30, root.Query, nil)
+	budget.RegisterSpillable()
+	defer budget.Close()
+	_ = budget.Reserve(1<<20, "stats")
+	b.ReportAllocs()
+	var sink bool
+	for b.Loop() {
+		sink = budget.ShouldSpill()
+	}
+	_ = sink
 }

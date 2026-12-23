@@ -484,7 +484,7 @@ func (x *execution) runConcurrentMissesAndUncacheable(ctx context.Context, snap 
 				scanText:  x.scanText,
 				q:         x.q,
 				workers:   make([]*worker, workers),
-				partBits:  partitionBitsFor(workers),
+				partBits:  partitionBitsFor(workers, stageBudgetFor(x.budget)),
 				condition: x.condition,
 			}
 			if len(x.q.agg.keys) > 1 {

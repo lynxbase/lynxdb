@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -494,5 +495,137 @@ func TestCancelReclaimsQueryResources(t *testing.T) {
 	}
 	if ok, err := db.Drop("logs"); err != nil || !ok {
 		t.Fatalf("drop: %v", err)
+	}
+}
+
+func TestQueryPool_AutoMaxMemoryAndRetainedJobAccounting(t *testing.T) {
+	root := mem.NewRootPool(64 << 20) // Query limit = 28.8 MiB, elastic = 38.4 MiB
+	db := openTest(t, Config{
+		MaxConcurrent: 8,
+		RootPool:      root,
+	})
+
+	var lines strings.Builder
+	for i := range 256 {
+		fmt.Fprintf(&lines, `{"msg":"payload-%04d-%s","trace_id":"t-%04d"}`+"\n", i, strings.Repeat("a", 64), i)
+	}
+	if _, err := db.AppendLines("main", []byte(lines.String())); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Sync(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Auto query.max_memory = min(32 GiB, floor(0.80 * QueryPool.Limit())).
+	wantAuto := mem.AutoQueryMaxMemory(root.Query.Limit())
+	if got := db.queryMemoryLimit(QueryOptions{}); got != wantAuto {
+		t.Fatalf("auto queryMemoryLimit = %d, want %d", got, wantAuto)
+	}
+	// Explicit opts.MaxMemory above ElasticLimit gets clamped in Budget.
+	_, cancel, b := db.queryContext(t.Context(), QueryOptions{MaxMemory: 1 << 30}, time.Now(), executionLimit{})
+	defer cancel()
+	defer b.Close()
+	if got, want := b.Limit(), root.Query.ElasticLimit(); got != want {
+		t.Fatalf("clamped Budget.Limit() = %d, want ElasticLimit %d", got, want)
+	}
+
+	// Async job holds retained result bytes in QueryPool until Answered, expire, or Close.
+	c, err := query.Compile("source=main | fields msg, trace_id")
+	if err != nil {
+		t.Fatal(err)
+	}
+	j1, err := db.Submit(c, "source=main | fields msg, trace_id", QueryOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-j1.Done()
+	if st := j1.Status(); st.State != JobDone {
+		t.Fatalf("j1 status = %+v, want done", st)
+	}
+	if root.Query.Used() <= 0 || root.Query.Used() != j1.MemoryUsed() {
+		t.Fatalf("QueryPool.Used=%d j1.MemoryUsed=%d, want equal > 0", root.Query.Used(), j1.MemoryUsed())
+	}
+	if root.Query.ActiveSpillable() != 0 {
+		t.Fatalf("ActiveSpillable after job finished = %d, want 0", root.Query.ActiveSpillable())
+	}
+	db.Answered(j1)
+	if root.Query.Used() != 0 {
+		t.Fatalf("QueryPool.Used after Answered = %d, want 0", root.Query.Used())
+	}
+
+	// Unanswered finished job releases QueryPool bytes on db.Close().
+	j2, err := db.Submit(c, "source=main | fields msg, trace_id", QueryOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-j2.Done()
+	if root.Query.Used() <= 0 {
+		t.Fatalf("expected retained result bytes in QueryPool before Close")
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if root.Query.Used() != 0 {
+		t.Fatalf("QueryPool.Used after Close = %d, want 0", root.Query.Used())
+	}
+}
+
+func TestQueryPool_50ConcurrentRandomCancelDrainsToZero(t *testing.T) {
+	root := mem.NewRootPool(128 << 20)
+	db := openTest(t, Config{
+		MaxConcurrent: 32,
+		MaxQueued:     64,
+		QueueTimeout:  2 * time.Second,
+		RootPool:      root,
+	})
+
+	var data bytes.Buffer
+	for n := range 8000 {
+		fmt.Fprintf(&data, `{"trace_id":"tr-%06d","svc":"svc-%d","n":%d}`+"\n", n, n%16, n)
+	}
+	if _, err := db.AppendLines("logs", data.Bytes()); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Sync(); err != nil {
+		t.Fatal(err)
+	}
+
+	queries := []string{
+		"source=logs | stats count() by trace_id | stats count()",
+		"source=logs | sort - n | fields trace_id, n",
+		"source=logs | stats dc(trace_id) by svc",
+	}
+	compiled := make([]*query.Compiled, len(queries))
+	for i, src := range queries {
+		c, err := query.Compile(src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		compiled[i] = c
+	}
+
+	const totalQueries = 50
+	var wg sync.WaitGroup
+	for i := range totalQueries {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			// Deterministic pseudo-random cancellation between 1ms and 50ms.
+			delay := time.Duration(1+((id*17+13)%50)) * time.Millisecond
+			ctx, cancel := context.WithTimeout(t.Context(), delay)
+			defer cancel()
+			_, _ = db.Query(ctx, compiled[id%len(compiled)], QueryOptions{})
+		}(i)
+	}
+	wg.Wait()
+
+	if got := root.Query.Used(); got != 0 {
+		t.Fatalf("QueryPool.Used after 50 cancelled queries drained = %d, want 0", got)
+	}
+	if got := root.Query.ActiveSpillable(); got != 0 {
+		t.Fatalf("QueryPool.ActiveSpillable after drain = %d, want 0", got)
+	}
+	if got := db.ActiveQueries(); got != 0 {
+		t.Fatalf("ActiveQueries after drain = %d, want 0", got)
 	}
 }
