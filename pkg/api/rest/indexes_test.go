@@ -498,6 +498,56 @@ func TestAPartDictionaryAfterASmallFirstFlush(t *testing.T) {
 	}
 }
 
+// Flushes of one block each never cross the flush writer's part-dictionary
+// threshold and store 2,000 32-byte account identifiers under 4 bytes per
+// value in block dictionaries; compacting them creates a part dictionary and
+// serves distinct_count by code.
+func TestAPartDictionaryFromOneBlockFlushes(t *testing.T) {
+	t.Parallel()
+	srv, stop := startTestServerWithConfig(t, untimed)
+	defer stop()
+	root := "http://" + srv.Addr() + "/api/v1/"
+	if code, reply := call(t, http.MethodPut, root+"indexes/coded", `{"time_fields":["time_us"],"part_dictionary":true}`); code != http.StatusCreated {
+		t.Fatalf("create: %d %v", code, reply)
+	}
+	events := strings.SplitAfter(string(benchdata.New(1, 2000).Append(nil, 50000)), "\n")
+	for _, cut := range [][2]int{{0, 12500}, {12500, 25000}, {25000, 37500}, {37500, 50000}} {
+		ingestNDJSON(t, srv.Addr(), "coded", strings.Join(events[cut[0]:cut[1]], ""))
+		if err := srv.db.SyncIndex("coded"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if parts, rows := writtenAt(t, root, "coded", 0); parts != 4 || rows != 50000 {
+		t.Fatalf("flushed %v parts of %v rows, want four totaling 50,000", parts, rows)
+	}
+	for _, c := range getColumns(t, root+"indexes/coded/columns").Columns {
+		if c.Path == "did" && c.DictionaryBytes != 0 {
+			t.Fatalf("one-block flushes already have a did part dictionary (%d bytes)", c.DictionaryBytes)
+		}
+	}
+	if code, reply := call(t, http.MethodPost, root+"indexes/coded/compact", ""); code != http.StatusOK {
+		t.Fatalf("compact: %d %v", code, reply)
+	}
+	var did int64
+	for _, c := range getColumns(t, root+"indexes/coded/columns").Columns {
+		if c.Path == "did" {
+			did += c.DictionaryBytes
+		}
+	}
+	if did == 0 {
+		t.Fatal("compacted one-block flushes have no part dictionary for did")
+	}
+	raw, _ := json.Marshal(map[string]string{"q": "source=coded | stats distinct_count(did) as accounts"})
+	code, reply := call(t, http.MethodPost, root+"query", string(raw))
+	if code != http.StatusOK {
+		t.Fatalf("query: %d %v", code, reply)
+	}
+	stats, _ := reply["meta"].(map[string]interface{})["stats"].(map[string]interface{})
+	if byCode, _ := stats["aggregated_by_code"].(float64); byCode == 0 {
+		t.Fatalf("no block was counted by code: %v", stats)
+	}
+}
+
 func TestIndexRetentionSize(t *testing.T) {
 	t.Parallel()
 	cfg := Config{DataDir: t.TempDir()}

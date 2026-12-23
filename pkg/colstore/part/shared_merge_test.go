@@ -630,3 +630,210 @@ func TestValueSetReservesBeforeGrowth(t *testing.T) {
 		t.Fatal("replacement did not return the old allocation")
 	}
 }
+
+func TestMergeSharesBlockDictIdentifiersBelowMinFlatValue(t *testing.T) {
+	t.Parallel()
+	// Four one-block flushes of 12,500 rows (50,000 rows total) over 2,000
+	// 32-byte account identifiers: each flush stays in one block (so flush
+	// creates no part dictionary) and block dictionaries store did under
+	// minFlatValue (4) bytes per value.
+	flushOpts := Options{Ordered: true, Dictionary: true, NoWordIndex: true}
+	var srcs []*Part
+	var docs [][]string
+	var srcDidBytes uint64
+	for partIdx := range 4 {
+		r := rand.New(rand.NewSource(int64(100 + partIdx)))
+		d := make([]string, 12500)
+		for i := range d {
+			d[i] = fmt.Sprintf(`{"did":"%s","level":"%s","ts":"%d"}`,
+				account(r.Intn(2000)), []string{"info", "warn", "error", "debug"}[r.Intn(4)], 1732206349000000+int64(partIdx*12500+i)*200)
+		}
+		docs = append(docs, d)
+		p := plannedPart(t, d, 16384, flushOpts)
+		if p.NumBlocks() != 1 {
+			t.Fatalf("part %d has %d blocks, want 1", partIdx, p.NumBlocks())
+		}
+		if shared, own := sharedBlocks(t, p, "did"); shared != 0 || own != 1 {
+			t.Fatalf("part %d stores did as codes in %d blocks and otherwise in %d", partIdx, shared, own)
+		}
+		id, ok := p.PathID("did")
+		if !ok {
+			t.Fatal("did path missing")
+		}
+		var b Block
+		if err := p.OpenBlock(0, &b); err != nil {
+			t.Fatal(err)
+		}
+		ref, ok := b.Column(id, vec.KindString)
+		if !ok || ref.enc != encDict {
+			t.Fatalf("part %d did enc = %d, want encDict", partIdx, ref.enc)
+		}
+		srcDidBytes += uint64(ref.length) + uint64(ref.index)
+		srcs = append(srcs, p)
+	}
+	if srcDidBytes >= minFlatValue*50000 {
+		t.Fatalf("source did bytes = %d (%.2f B/val), want < %d so test exercises block-dict path",
+			srcDidBytes, float64(srcDidBytes)/50000, minFlatValue*50000)
+	}
+
+	for _, noWordIndex := range []bool{false, true} {
+		t.Run(fmt.Sprintf("noWordIndex=%v", noWordIndex), func(t *testing.T) {
+			mergeOpts := Options{Ordered: true, Dictionary: true, NoWordIndex: noWordIndex}
+			merged := mergeKeyRange(t, srcs, mergeOpts, 16384, nil, nil)
+			holdRows(t, []*Part{merged}, docs...)
+
+			if shared, own := sharedBlocks(t, merged, "did"); shared == 0 || own != 0 {
+				t.Fatalf("merged stores did as codes in %d blocks and otherwise in %d", shared, own)
+			}
+			d := checkDictionary(t, merged, "did")
+			if d.Entries() != 2000 {
+				t.Fatalf("did dictionary has %d entries, want 2000", d.Entries())
+			}
+
+			var u Usage
+			if err := merged.AddUsage(&u, nil); err != nil {
+				t.Fatal(err)
+			}
+			col := u.Columns[ColumnKey{Path: "did", Kind: vec.KindString}]
+			gotDidBytes := uint64(col.ChunkBytes) + uint64(col.Dictionary.Bytes)
+			if gotDidBytes >= srcDidBytes {
+				t.Fatalf("shared did bytes = %d >= source encDict bytes = %d", gotDidBytes, srcDidBytes)
+			}
+
+			// Low-cardinality block-dict and timed columns must stay unshared
+			// and must not even be sampled into tried.
+			for _, skip := range []string{"level", "ts"} {
+				if shared, _ := sharedBlocks(t, merged, skip); shared != 0 {
+					t.Fatalf("merged unexpectedly shared %s in %d blocks", skip, shared)
+				}
+				if id, ok := merged.PathID(skip); ok && merged.tried[id] != 0 {
+					t.Fatalf("merged wasted work trying %s (tried=%d)", skip, merged.tried[id])
+				}
+			}
+		})
+	}
+}
+
+func TestMergeSharesSparseBlockDictIdentifiers(t *testing.T) {
+	t.Parallel()
+	// Sparse column (~50% present) of 1,000 32-byte identifiers across 6
+	// single-block flushes: inline presence must be excluded from ref.head
+	// without preventing a part dictionary when block dictionaries dominate.
+	flushOpts := Options{Ordered: true, Dictionary: true, NoWordIndex: true}
+	var srcs []*Part
+	var docs [][]string
+	var srcBytes, srcValues uint64
+	for partIdx := range 6 {
+		r := rand.New(rand.NewSource(int64(200 + partIdx)))
+		d := make([]string, 16000)
+		for i := range d {
+			if i%2 == 0 {
+				d[i] = fmt.Sprintf(`{"seq":%d,"acct":"%s"}`, partIdx*16000+i, account(r.Intn(1000)))
+			} else {
+				d[i] = fmt.Sprintf(`{"seq":%d}`, partIdx*16000+i)
+			}
+		}
+		docs = append(docs, d)
+		p := plannedPart(t, d, 16384, flushOpts)
+		if shared, _ := sharedBlocks(t, p, "acct"); shared != 0 {
+			t.Fatalf("part %d unexpectedly shared acct", partIdx)
+		}
+		id, _ := p.PathID("acct")
+		var b Block
+		if err := p.OpenBlock(0, &b); err != nil {
+			t.Fatal(err)
+		}
+		ref, ok := b.Column(id, vec.KindString)
+		if !ok || ref.enc != encDict || ref.flags&flagSparse == 0 {
+			t.Fatalf("part %d acct: ok=%v enc=%d flags=%d, want sparse encDict", partIdx, ok, ref.enc, ref.flags)
+		}
+		srcBytes += uint64(ref.length) + uint64(ref.index)
+		srcValues += uint64(ref.Count)
+		srcs = append(srcs, p)
+	}
+	if srcBytes >= minFlatValue*srcValues {
+		t.Fatalf("sparse acct bytes = %d (%.2f B/val), want < %d", srcBytes, float64(srcBytes)/float64(srcValues), minFlatValue*srcValues)
+	}
+	merged := mergeKeyRange(t, srcs, Options{Ordered: true, Dictionary: true}, 16384, nil, nil)
+	holdRows(t, []*Part{merged}, docs...)
+	if shared, own := sharedBlocks(t, merged, "acct"); shared == 0 || own != 0 {
+		t.Fatalf("merged stores sparse acct as codes in %d blocks and otherwise in %d", shared, own)
+	}
+	checkDictionary(t, merged, "acct")
+}
+
+func TestPathShareWorthTryingAndPromising(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name string
+		sh   pathShare
+		want bool
+	}{
+		{
+			name: "too_few_values",
+			sh:   pathShare{ownValues: minSharedValues - 1, ownBytes: 200 << 10, ownDictHead: 150 << 10, ownDictMax: 30 << 10},
+			want: false,
+		},
+		{
+			name: "issue_226_2000_accounts_50k_rows",
+			sh:   pathShare{ownValues: 50000, ownBytes: 184409, ownDictHead: 115000, ownDictMax: 30000},
+			want: true,
+		},
+		{
+			name: "low_card_encDict_rejected",
+			sh:   pathShare{ownValues: 500000, ownBytes: 250000, ownDictHead: 8000, ownDictMax: 250},
+			want: false,
+		},
+		{
+			name: "single_block_encDict_rejected",
+			sh:   pathShare{ownValues: 16384, ownBytes: 52528, ownDictHead: 30000, ownDictMax: 30000},
+			want: false,
+		},
+		{
+			name: "timed_below_minFlatValue_rejected",
+			sh:   pathShare{ownValues: 200000, ownBytes: 360000},
+			want: false,
+		},
+		{
+			name: "tiny_dict_savings_below_floor_rejected",
+			sh:   pathShare{ownValues: 8192, ownBytes: 24000, ownDictHead: 16000, ownDictMax: 2000},
+			want: false,
+		},
+		{
+			name: "mixed_encDict_and_encFlat_below_4B_admitted",
+			sh:   pathShare{ownValues: 19384, ownBytes: 65500, ownDictHead: 15000, ownDictMax: 15000, ownFlatGain: 27000},
+			want: true,
+		},
+		{
+			name: "flat_above_minFlatValue_admitted",
+			sh:   pathShare{ownValues: 20000, ownBytes: 100000},
+			want: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.sh.worthTrying(); got != tc.want {
+				t.Fatalf("worthTrying(%+v) = %v, want %v", tc.sh, got, tc.want)
+			}
+		})
+	}
+
+	// Verify promising() uses projected distinct code width rather than
+	// bits.Len64(ownValues) so 2,000 long identifiers across 1M rows pass
+	// without falling back to the 2-pass residual sketch.
+	sp := &sharedPlan{}
+	sp.layout.bits = 120 // 15 bytes/entry (32-byte base32 DIDs)
+	sh := &pathShare{
+		ownValues: 1_000_000,
+		ownBytes:  3_204_208, // 3.20 B/val (61 blocks x 52.5 KiB)
+	}
+	seen := [][2]uint64{
+		{16384, 2000},
+		{32768, 2000},
+		{49152, 2000},
+		{65536, 2000},
+	}
+	if !sp.promising(sh, seen) {
+		t.Fatal("promising() rejected 2,000 32-byte identifiers across 1M rows")
+	}
+}

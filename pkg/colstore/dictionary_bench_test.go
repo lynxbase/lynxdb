@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -264,4 +265,139 @@ func decodeCost(b *testing.B, parts []*Handle, path string, codes bool) float64 
 	}
 
 	return float64(best.Nanoseconds()) / float64(values)
+}
+
+// BenchmarkMergeBlockDictIdentifiers measures compaction wall time, CPU
+// seconds, peak heap delta, and on-disk bytes for stores with part_dictionary
+// enabled where flushed runs each hold a single block (so flush never creates
+// a part dictionary) and block dictionaries store long identifiers under
+// minFlatValue bytes per value, alongside an OTel workload with many
+// low-cardinality block-dictionary columns.
+func BenchmarkMergeBlockDictIdentifiers(b *testing.B) {
+	type benchCase struct {
+		name      string
+		rows      int
+		runs      int
+		users     int
+		otel      bool
+		checkPath string
+	}
+	cases := []benchCase{
+		{name: "one-block-50k", rows: 50000, runs: 4, users: 2000, checkPath: "did"},
+		{name: "one-block-512k", rows: 32 * 16384, runs: 32, users: 2000, checkPath: "did"},
+		{name: "otel-low-card", rows: 16 * 16384, runs: 16, otel: true},
+	}
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			template := filepath.Join(b.TempDir(), "runs")
+			var opts StoreOptions
+			if tc.otel {
+				opts = StoreOptions{
+					TimeFields:    []string{"Timestamp"},
+					Partition:     366 * 24 * time.Hour,
+					FlushLevel:    part.LevelFastest,
+					MergeFanIn:    -1,
+					FlushInterval: -1,
+					Part:          part.Options{Dictionary: true},
+				}
+				writeOTelRunsOnly(b, template, opts, tc.rows, tc.runs, false)
+			} else {
+				opts = StoreOptions{
+					TimeFields:    []string{"time_us"},
+					Partition:     24 * time.Hour,
+					FlushLevel:    part.LevelFastest,
+					BufferBytes:   64 << 20,
+					MergeFanIn:    -1,
+					FlushInterval: -1,
+					Part:          part.Options{Dictionary: true},
+				}
+				s, err := OpenStore(template, opts)
+				if err != nil {
+					b.Fatal(err)
+				}
+				g := benchdata.New(1, tc.users)
+				var chunk []byte
+				for r := 0; r < tc.runs; r++ {
+					n := tc.rows / tc.runs
+					if r == tc.runs-1 {
+						n = tc.rows - r*(tc.rows/tc.runs)
+					}
+					chunk = g.Append(chunk[:0], n)
+					if _, err := s.Append(chunk); err != nil {
+						b.Fatal(err)
+					}
+					if err := s.Sync(); err != nil {
+						b.Fatal(err)
+					}
+				}
+				if err := s.Close(); err != nil {
+					b.Fatal(err)
+				}
+			}
+
+			var wall, cpu time.Duration
+			var peak uint64
+			var storeBytes, colBytes, colDictBytes int64
+			work := b.TempDir()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				b.StopTimer()
+				dir := filepath.Join(work, "store")
+				linkStore(b, template, dir)
+				s, err := OpenStore(dir, opts)
+				if err != nil {
+					b.Fatal(err)
+				}
+				runtime.GC()
+				runtime.GC()
+				var floor runtime.MemStats
+				runtime.ReadMemStats(&floor)
+				watch := heapWatch()
+				b.StartTimer()
+				cpuBefore, begin := cpuTime(), time.Now()
+				if err := s.Compact(); err != nil {
+					b.Fatal(err)
+				}
+				wall += time.Since(begin)
+				cpu += cpuTime() - cpuBefore
+				b.StopTimer()
+				high := watch()
+				peak = max(peak, high-min(high, floor.HeapAlloc))
+				if i == 0 {
+					snap := s.Table().Snapshot()
+					var u part.Usage
+					for _, h := range snap.Parts() {
+						if err := h.AddUsage(&u, nil); err != nil {
+							b.Fatal(err)
+						}
+					}
+					storeBytes = u.Bytes
+					if tc.checkPath != "" {
+						if c := u.Columns[part.ColumnKey{Path: tc.checkPath, Kind: vec.KindString}]; c != nil {
+							colBytes = columnBytes(c)
+							if c.Dictionary != nil {
+								colDictBytes = c.Dictionary.Bytes
+							}
+						}
+					}
+					snap.Release()
+				}
+				if err := s.Close(); err != nil {
+					b.Fatal(err)
+				}
+				if err := os.RemoveAll(dir); err != nil {
+					b.Fatal(err)
+				}
+			}
+			n := float64(b.N)
+			b.ReportMetric(float64(tc.rows)*n/wall.Seconds(), "rows/s")
+			b.ReportMetric(cpu.Seconds()/n, "cpu-s/op")
+			b.ReportMetric(float64(peak)/1e6, "MB-heap-peak")
+			b.ReportMetric(float64(storeBytes)/1e6, "MB-store")
+			if tc.checkPath != "" {
+				b.ReportMetric(float64(colBytes), "did-B")
+				b.ReportMetric(float64(colDictBytes), "did-dict-B")
+			}
+		})
+	}
 }
