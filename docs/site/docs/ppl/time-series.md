@@ -23,7 +23,9 @@ source=main | where earliest('-15m', _time)
 ```
 
 A range in the source command, or a comparison of `_time` with a constant
-in a `where` directly after it, narrows the scan, which then reads only the
+or query-constant expression using `now()` or `curdate()` (such as
+`now() - INTERVAL 1 HOUR` or `date_sub(now(), INTERVAL 1 DAY)`) in a
+`where` directly after it, narrows the scan, which then reads only the
 time partitions and blocks the range meets. The REST parameters `from`/`to`
 and the CLI flags `--since`, `--from`, `--to` add a range of their own, and
 the query reads the intersection. Relative times (`-1h`, `@d`) resolve against the query's
