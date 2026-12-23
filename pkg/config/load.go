@@ -434,6 +434,28 @@ var envBindings = []envBinding{
 			return nil
 		},
 		func(c *Config) string { return strconv.Itoa(c.Query.MaxConcurrent) }},
+	{LYNXDB_QUERY_MAX_QUEUED, "query.max_queued",
+		func(c *Config, v string) error {
+			n, err := strconv.Atoi(v)
+			if err != nil {
+				return err
+			}
+			c.Query.MaxQueued = n
+
+			return nil
+		},
+		func(c *Config) string { return strconv.Itoa(c.Query.MaxQueued) }},
+	{LYNXDB_QUERY_QUEUE_TIMEOUT, "query.queue_timeout",
+		func(c *Config, v string) error {
+			d, err := ParseDuration(v)
+			if err != nil {
+				return err
+			}
+			c.Query.QueueTimeout = d
+
+			return nil
+		},
+		func(c *Config) string { return c.Query.QueueTimeout.String() }},
 	{LYNXDB_QUERY_DEFAULT_RESULT_LIMIT, "query.default_result_limit",
 		func(c *Config, v string) error {
 			n, err := strconv.Atoi(v)

@@ -126,7 +126,7 @@ func TestJobTimeout(t *testing.T) {
 // last worker returning and publication of the terminal job state.
 func TestDeadlineDuringJobCleanup(t *testing.T) {
 	db := openTest(t, Config{MaxConcurrent: 1, MaxMemory: 1024, QueryTimeout: time.Millisecond})
-	release, err := db.acquire()
+	release, err := db.acquire(t.Context(), QueryOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}

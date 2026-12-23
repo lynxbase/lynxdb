@@ -42,6 +42,8 @@ var nonHotReloadablePrefixes = []string{
 
 var nonHotReloadableExactFields = map[string]struct{}{
 	"query.max_concurrent":            {},
+	"query.max_queued":                {},
+	"query.queue_timeout":             {},
 	"query.job_ttl":                   {},
 	"http.idle_timeout":               {},
 	"http.read_header_timeout":        {},

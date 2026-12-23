@@ -70,6 +70,10 @@ func (s *Server) handleQueryExplain(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		opts.Timeout = time.Duration(timeout)
+		opts.Weight = 1
+		if key := auth.KeyInfoFromContext(r.Context()); key != nil {
+			opts.KeyID = key.ID
+		}
 		runStart := time.Now()
 		res, err := s.runQuery(r.Context(), c, opts)
 		if err != nil {

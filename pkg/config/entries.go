@@ -126,6 +126,8 @@ func EntriesWithCLI(configPath string, cli []CLIOverride) []Entry {
 	durationEntry("query.sync_timeout", cfg.Query.SyncTimeout, dflt.Query.SyncTimeout, fileCfg.Query.SyncTimeout, LYNXDB_QUERY_SYNC_TIMEOUT)
 	durationEntry("query.job_ttl", cfg.Query.JobTTL, dflt.Query.JobTTL, fileCfg.Query.JobTTL, LYNXDB_QUERY_JOB_TTL)
 	add("query.max_concurrent", fmt.Sprintf("%d", cfg.Query.MaxConcurrent), fmt.Sprintf("%d", dflt.Query.MaxConcurrent), fmt.Sprintf("%d", fileCfg.Query.MaxConcurrent), LYNXDB_QUERY_MAX_CONCURRENT)
+	add("query.max_queued", fmt.Sprintf("%d", cfg.Query.MaxQueued), fmt.Sprintf("%d", dflt.Query.MaxQueued), fmt.Sprintf("%d", fileCfg.Query.MaxQueued), LYNXDB_QUERY_MAX_QUEUED)
+	add("query.queue_timeout", cfg.Query.QueueTimeout.String(), dflt.Query.QueueTimeout.String(), fileCfg.Query.QueueTimeout.String(), LYNXDB_QUERY_QUEUE_TIMEOUT)
 	add("query.default_result_limit", fmt.Sprintf("%d", cfg.Query.DefaultResultLimit), fmt.Sprintf("%d", dflt.Query.DefaultResultLimit), fmt.Sprintf("%d", fileCfg.Query.DefaultResultLimit), LYNXDB_QUERY_DEFAULT_RESULT_LIMIT)
 	add("query.max_result_limit", fmt.Sprintf("%d", cfg.Query.MaxResultLimit), fmt.Sprintf("%d", dflt.Query.MaxResultLimit), fmt.Sprintf("%d", fileCfg.Query.MaxResultLimit), LYNXDB_QUERY_MAX_RESULT_LIMIT)
 	add("query.max_query_length", strconv.Itoa(cfg.Query.MaxQueryLength), strconv.Itoa(dflt.Query.MaxQueryLength), strconv.Itoa(fileCfg.Query.MaxQueryLength), "")

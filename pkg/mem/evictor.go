@@ -19,7 +19,3 @@ func (f EvictorFunc) EvictBytes(target int64) int64 {
 	}
 	return max(0, f(target))
 }
-
-type evictorHolder struct {
-	e Evictor
-}

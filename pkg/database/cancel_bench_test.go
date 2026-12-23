@@ -143,7 +143,7 @@ func BenchmarkQueryTimeout(b *testing.B) {
 				busy += db.ActiveQueries()
 				const short = "source=logs | stats count()"
 				next, err := db.Submit(count, short, QueryOptions{Timeout: -1})
-				if err == ErrTooManyQueries {
+				if errors.Is(err, ErrTooManyQueries) {
 					<-j.Done()
 					next, err = db.Submit(count, short, QueryOptions{Timeout: -1})
 				}
