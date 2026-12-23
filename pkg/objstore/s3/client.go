@@ -21,6 +21,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/lynxbase/lynxdb/pkg/mem"
 	"github.com/lynxbase/lynxdb/pkg/objstore"
 )
 
@@ -44,6 +45,10 @@ type Config struct {
 	PerQueryMaxInflightGets int
 	HedgeEnabled            bool
 	HedgeMinDelay           time.Duration
+	CoalesceGapMetadata     int64
+	CoalesceGapData         int64
+	MaxCoalescedRange       int64
+	MaxCoalesceHoleRatio    float64
 
 	// CredentialsProvider overrides the built-in AWS credential chain when set.
 	CredentialsProvider objstore.CredentialsProvider
@@ -302,6 +307,10 @@ type Client struct {
 	singlePutMaxBytes    int64
 	multipartPartBytes   int64
 	multipartWorkers     int
+	coalesceGapMetadata  int64
+	coalesceGapData      int64
+	maxCoalescedRange    int64
+	maxCoalesceHoleRatio float64
 	nowFn                func() time.Time
 
 	credsProvider objstore.CredentialsProvider
@@ -311,6 +320,8 @@ type Client struct {
 	sched         *scheduler
 	hedger        *tailHedger
 	hedgePool     sync.Pool
+	alignedPool   mem.AlignedPool
+	coalescePool  mem.Pool[objstore.CoalesceScratch]
 
 	stateMu sync.Mutex // guards closed transitions with wg.Add
 	closed  atomic.Bool
@@ -372,6 +383,26 @@ func New(ctx context.Context, cfg Config) (*Client, error) {
 	mpWorkers := cfg.MultipartWorkers
 	if mpWorkers <= 0 {
 		mpWorkers = defaultMultipartWorkers
+	}
+	coalesceGapMeta := cfg.CoalesceGapMetadata
+	if coalesceGapMeta == 0 {
+		coalesceGapMeta = objstore.ClassMetadata.CoalesceGapBytes()
+	} else if coalesceGapMeta < 0 {
+		coalesceGapMeta = 0
+	}
+	coalesceGapData := cfg.CoalesceGapData
+	if coalesceGapData == 0 {
+		coalesceGapData = objstore.ClassColumnar.CoalesceGapBytes()
+	} else if coalesceGapData < 0 {
+		coalesceGapData = 0
+	}
+	maxCoalescedRange := cfg.MaxCoalescedRange
+	if maxCoalescedRange <= 0 {
+		maxCoalescedRange = objstore.DefaultMaxRangeBytes
+	}
+	maxCoalesceHoleRatio := cfg.MaxCoalesceHoleRatio
+	if maxCoalesceHoleRatio <= 0 {
+		maxCoalesceHoleRatio = objstore.DefaultMaxHoleRatio
 	}
 
 	addrInfo, err := resolveEndpointAddressing(bucket, cfg.Region, cfg.Endpoint, cfg.ForcePathStyle)
@@ -481,6 +512,10 @@ func New(ctx context.Context, cfg Config) (*Client, error) {
 		singlePutMaxBytes:    singlePutMax,
 		multipartPartBytes:   mpPartBytes,
 		multipartWorkers:     mpWorkers,
+		coalesceGapMetadata:  coalesceGapMeta,
+		coalesceGapData:      coalesceGapData,
+		maxCoalescedRange:    maxCoalescedRange,
+		maxCoalesceHoleRatio: maxCoalesceHoleRatio,
 		nowFn:                nowFn,
 		credsProvider:        credsProv,
 		signer:               NewS3Signer(region),
@@ -673,6 +708,20 @@ func (c *Client) HedgesWon() int64 {
 	return c.hedger.hedgesWon.Load()
 }
 
+// CoalescePolicy returns the active range-coalescing policy for class on c.
+func (c *Client) CoalescePolicy(class objstore.PriorityClass) objstore.CoalescePolicy {
+	gap := c.coalesceGapData
+	if class == objstore.ClassMetadata || class == objstore.ClassIndex {
+		gap = c.coalesceGapMetadata
+	}
+
+	return objstore.CoalescePolicy{
+		MaxGapBytes:   gap,
+		MaxRangeBytes: c.maxCoalescedRange,
+		MaxHoleRatio:  c.maxCoalesceHoleRatio,
+	}
+}
+
 // WithQueryLimiter attaches a fresh per-query concurrency limiter using c's
 // configured per_query_max_inflight_gets ceiling if ctx does not already carry one.
 func (c *Client) WithQueryLimiter(ctx context.Context) context.Context {
@@ -794,6 +843,17 @@ func (c *Client) GetRange(ctx context.Context, key string, r objstore.ByteRange,
 	}
 	defer c.sched.release(ql)
 
+	return c.getRangeWithSlot(ctx, key, r, dst, opts, waitStart)
+}
+
+func (c *Client) getRangeWithSlot(
+	ctx context.Context,
+	key string,
+	r objstore.ByteRange,
+	dst []byte,
+	opts objstore.GetOptions,
+	waitStart time.Time,
+) (int, error) {
 	rawUserKey := strings.TrimPrefix(key, "/")
 	ifMatchHdr := ""
 	if opts.IfMatchETag != "" {
@@ -1135,8 +1195,10 @@ func (c *Client) doGetRangeViaHTTPTransport(
 	return readN, false, "", nil
 }
 
-// GetRangesCoalesced merges nearby ranges within opts.Class's coalescing gap
-// and fetches coalesced spans in parallel.
+// GetRangesCoalesced merges nearby ranges within opts.Class's coalescing policy,
+// reserves 4 KiB-aligned DMA buffers from c.alignedPool charged to mem.BudgetFrom(ctx),
+// reads HTTP response bodies directly via zero-copy io.ReadFull, and invokes onRange
+// for each requested range.
 func (c *Client) GetRangesCoalesced(
 	ctx context.Context,
 	key string,
@@ -1144,7 +1206,188 @@ func (c *Client) GetRangesCoalesced(
 	opts objstore.GetOptions,
 	onRange func(idx int, data []byte) error,
 ) error {
-	return objstore.ExecuteCoalescedGroups(ctx, c, key, ranges, opts, onRange)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if c.closed.Load() {
+		return objstore.ErrClosed
+	}
+	if len(ranges) == 0 {
+		return nil
+	}
+	if err := objstore.ValidateRanges(ranges); err != nil {
+		return err
+	}
+
+	policy := c.CoalescePolicy(opts.Class)
+	var (
+		sc    *objstore.CoalesceScratch
+		spans []objstore.CoalescedSpan
+	)
+	if len(ranges) <= len(sc.Spans) {
+		sc = c.coalescePool.Get()
+		defer c.coalescePool.Put(sc)
+		spans = objstore.CoalesceRangesInto(ranges, policy, sc.Spans[:0], sc.Items[:0])
+	} else {
+		spans = objstore.CoalesceRanges(ranges, policy)
+	}
+	if len(spans) == 0 {
+		return nil
+	}
+
+	budget := mem.BudgetFrom(ctx)
+	st := objstore.IOStatsFrom(ctx)
+	if len(spans) == 1 {
+		sp := spans[0]
+		waitStart := c.now()
+		ql, err := c.sched.acquire(ctx)
+		if err != nil {
+			return budget.Check(err)
+		}
+		abuf, err := c.alignedPool.Get(ctx, int(sp.Range.Length), "s3.coalesce")
+		if err != nil {
+			c.sched.release(ql)
+
+			return budget.Check(err)
+		}
+		_, err = c.getRangeWithSlot(ctx, key, sp.Range, abuf.Bytes, opts, waitStart)
+		c.sched.release(ql)
+		if err != nil {
+			c.alignedPool.Put(abuf)
+
+			return budget.Check(err)
+		}
+
+		st.AddCoalescedHoleBytes(sp.HoleBytes)
+		for _, it := range sp.Items {
+			end := it.RelOffset + it.Length
+			if err := onRange(it.CallerIdx, abuf.Bytes[it.RelOffset:end:end]); err != nil {
+				c.alignedPool.Put(abuf)
+
+				return budget.Check(err)
+			}
+		}
+		c.alignedPool.Put(abuf)
+
+		return nil
+	}
+
+	return c.getRangesCoalescedParallel(ctx, key, spans, opts, st, budget, onRange)
+}
+
+func (c *Client) coalesceWorkerLimit(ctx context.Context) int {
+	limit := c.perQueryMaxInFlight
+	if limit <= 0 {
+		limit = 64
+	}
+	if ql := objstore.QueryLimiterFrom(ctx); ql != nil && ql.Cap() > 0 && ql.Cap() < limit {
+		limit = ql.Cap()
+	}
+	if aimd := c.AIMDLimit(); aimd > 0 && aimd < limit {
+		limit = aimd
+	}
+	if limit < 1 {
+		return 1
+	}
+
+	return limit
+}
+
+func (c *Client) getRangesCoalescedParallel(
+	ctx context.Context,
+	key string,
+	spans []objstore.CoalescedSpan,
+	opts objstore.GetOptions,
+	st *objstore.IOStats,
+	budget *mem.Budget,
+	onRange func(idx int, data []byte) error,
+) error {
+	spanCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	workers := min(len(spans), c.coalesceWorkerLimit(ctx))
+	var (
+		nextIdx  atomic.Int64
+		cbMu     sync.Mutex
+		firstErr error
+		errOnce  sync.Once
+		wg       sync.WaitGroup
+	)
+	setErr := func(err error) {
+		errOnce.Do(func() {
+			firstErr = err
+			cancel()
+		})
+	}
+
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for {
+				idx := int(nextIdx.Add(1) - 1)
+				if idx >= len(spans) || spanCtx.Err() != nil {
+					return
+				}
+				sp := spans[idx]
+				waitStart := c.now()
+				ql, err := c.sched.acquire(spanCtx)
+				if err != nil {
+					setErr(err)
+
+					return
+				}
+				abuf, err := c.alignedPool.Get(spanCtx, int(sp.Range.Length), "s3.coalesce")
+				if err != nil {
+					c.sched.release(ql)
+					setErr(err)
+
+					return
+				}
+				_, err = c.getRangeWithSlot(spanCtx, key, sp.Range, abuf.Bytes, opts, waitStart)
+				c.sched.release(ql)
+				if err != nil {
+					c.alignedPool.Put(abuf)
+					setErr(err)
+
+					return
+				}
+
+				st.AddCoalescedHoleBytes(sp.HoleBytes)
+				cbMu.Lock()
+				var cbErr error
+				for _, it := range sp.Items {
+					if spanCtx.Err() != nil {
+						break
+					}
+					end := it.RelOffset + it.Length
+					if err := onRange(it.CallerIdx, abuf.Bytes[it.RelOffset:end:end]); err != nil {
+						cbErr = err
+
+						break
+					}
+				}
+				cbMu.Unlock()
+				c.alignedPool.Put(abuf)
+
+				if cbErr != nil {
+					setErr(cbErr)
+
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+
+	if firstErr != nil {
+		return budget.Check(firstErr)
+	}
+
+	return nil
 }
 
 // Put writes key using a single-shot PUT for payloads <= 64 MiB and parallel

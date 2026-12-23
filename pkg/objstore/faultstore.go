@@ -6,6 +6,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/lynxbase/lynxdb/pkg/mem"
 )
 
 // Op identifies a Store method invoked through FaultStore.
@@ -39,11 +41,13 @@ type FaultStore struct {
 	mu   sync.RWMutex // guards hook
 	hook FaultHook
 
-	gets    atomic.Int64
-	puts    atomic.Int64
-	heads   atomic.Int64
-	lists   atomic.Int64
-	deletes atomic.Int64
+	gets         atomic.Int64
+	puts         atomic.Int64
+	heads        atomic.Int64
+	lists        atomic.Int64
+	deletes      atomic.Int64
+	alignedPool  mem.AlignedPool
+	coalescePool mem.Pool[CoalesceScratch]
 }
 
 // NewFaultStore wraps inner with fault-injection capabilities.
@@ -119,7 +123,7 @@ func (f *FaultStore) GetRangesCoalesced(
 	opts GetOptions,
 	onRange func(idx int, data []byte) error,
 ) error {
-	return ExecuteCoalescedGroups(ctx, f, key, ranges, opts, onRange)
+	return executeCoalescedRanges(ctx, f, &f.alignedPool, &f.coalescePool, key, ranges, opts, DefaultCoalescePolicy(opts.Class), 16, onRange)
 }
 
 // Put delegates to the wrapped Store unless intercepted by the active FaultHook.
