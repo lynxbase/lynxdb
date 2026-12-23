@@ -59,7 +59,11 @@ func EntriesWithCLI(configPath string, cli []CLIOverride) []Entry {
 	add := func(key, value, dfltValue, fileValue, envVar string) {
 		// CLI flag takes highest precedence.
 		if o, ok := cliMap[key]; ok {
-			entries = append(entries, Entry{Key: key, Value: o.Value, Source: o.Flag})
+			val := o.Value
+			if key == "storage.object_store.secret_access_key" {
+				val = redactSecret(val)
+			}
+			entries = append(entries, Entry{Key: key, Value: val, Source: o.Flag})
 
 			return
 		}
@@ -97,6 +101,17 @@ func EntriesWithCLI(configPath string, cli []CLIOverride) []Entry {
 		fileNgramFilter = strconv.FormatBool(*fileCfg.Storage.NgramFilter)
 	}
 	add("storage.ngram_filter", strconv.FormatBool(cfg.Storage.NgramFilterOn()), strconv.FormatBool(dflt.Storage.NgramFilterOn()), fileNgramFilter, LYNXDB_STORAGE_NGRAM_FILTER)
+	add("storage.object_store.uri", cfg.Storage.ObjectStore.URI, dflt.Storage.ObjectStore.URI, fileCfg.Storage.ObjectStore.URI, LYNXDB_STORAGE_OBJECT_STORE_URI)
+	add("storage.object_store.endpoint", cfg.Storage.ObjectStore.Endpoint, dflt.Storage.ObjectStore.Endpoint, fileCfg.Storage.ObjectStore.Endpoint, LYNXDB_STORAGE_OBJECT_STORE_ENDPOINT)
+	add("storage.object_store.region", cfg.Storage.ObjectStore.Region, dflt.Storage.ObjectStore.Region, fileCfg.Storage.ObjectStore.Region, LYNXDB_STORAGE_OBJECT_STORE_REGION)
+	add("storage.object_store.force_path_style", strconv.FormatBool(cfg.Storage.ObjectStore.ForcePathStyle), strconv.FormatBool(dflt.Storage.ObjectStore.ForcePathStyle), strconv.FormatBool(fileCfg.Storage.ObjectStore.ForcePathStyle), LYNXDB_STORAGE_OBJECT_STORE_FORCE_PATH_STYLE)
+	add("storage.object_store.anonymous", strconv.FormatBool(cfg.Storage.ObjectStore.Anonymous), strconv.FormatBool(dflt.Storage.ObjectStore.Anonymous), strconv.FormatBool(fileCfg.Storage.ObjectStore.Anonymous), LYNXDB_STORAGE_OBJECT_STORE_ANONYMOUS)
+	add("storage.object_store.access_key_id", cfg.Storage.ObjectStore.AccessKeyID, dflt.Storage.ObjectStore.AccessKeyID, fileCfg.Storage.ObjectStore.AccessKeyID, LYNXDB_STORAGE_OBJECT_STORE_ACCESS_KEY_ID)
+	add("storage.object_store.secret_access_key", redactSecret(cfg.Storage.ObjectStore.SecretAccessKey), dflt.Storage.ObjectStore.SecretAccessKey, fileCfg.Storage.ObjectStore.SecretAccessKey, LYNXDB_STORAGE_OBJECT_STORE_SECRET_ACCESS_KEY)
+	add("storage.object_store.max_inflight_gets", strconv.Itoa(cfg.Storage.ObjectStore.MaxInflightGets), strconv.Itoa(dflt.Storage.ObjectStore.MaxInflightGets), strconv.Itoa(fileCfg.Storage.ObjectStore.MaxInflightGets), LYNXDB_STORAGE_OBJECT_STORE_MAX_INFLIGHT_GETS)
+	add("storage.object_store.per_query_max_inflight_gets", strconv.Itoa(cfg.Storage.ObjectStore.PerQueryMaxInflightGets), strconv.Itoa(dflt.Storage.ObjectStore.PerQueryMaxInflightGets), strconv.Itoa(fileCfg.Storage.ObjectStore.PerQueryMaxInflightGets), LYNXDB_STORAGE_OBJECT_STORE_PER_QUERY_MAX_INFLIGHT_GETS)
+	add("storage.object_store.hedge_enabled", strconv.FormatBool(cfg.Storage.ObjectStore.HedgeEnabled), strconv.FormatBool(dflt.Storage.ObjectStore.HedgeEnabled), strconv.FormatBool(fileCfg.Storage.ObjectStore.HedgeEnabled), LYNXDB_STORAGE_OBJECT_STORE_HEDGE_ENABLED)
+	add("storage.object_store.hedge_min_delay", cfg.Storage.ObjectStore.HedgeMinDelay.String(), dflt.Storage.ObjectStore.HedgeMinDelay.String(), fileCfg.Storage.ObjectStore.HedgeMinDelay.String(), LYNXDB_STORAGE_OBJECT_STORE_HEDGE_MIN_DELAY)
 
 	// Helper for duration fields.
 	durationEntry := func(key string, val, dfltVal, fileVal time.Duration, envVar string) {
@@ -162,4 +177,12 @@ func EntriesWithCLI(configPath string, cli []CLIOverride) []Entry {
 	add("auth.enabled", strconv.FormatBool(cfg.Auth.Enabled), strconv.FormatBool(dflt.Auth.Enabled), strconv.FormatBool(fileCfg.Auth.Enabled), LYNXDB_AUTH_ENABLED)
 
 	return entries
+}
+
+func redactSecret(s string) string {
+	if s == "" {
+		return ""
+	}
+
+	return RedactedSecret
 }

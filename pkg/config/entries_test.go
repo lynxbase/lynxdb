@@ -234,3 +234,54 @@ func TestEntriesContainsAllFields(t *testing.T) {
 		}
 	}
 }
+
+func TestEntriesRedactsObjectStoreSecretAccessKey(t *testing.T) {
+	tmpDir := t.TempDir()
+	cfgPath := filepath.Join(tmpDir, "config.yaml")
+	if err := os.WriteFile(cfgPath, []byte(`
+storage:
+  object_store:
+    uri: "s3://lynxdb-prod/logs/"
+    access_key_id: "AKIAEXAMPLE123"
+    secret_access_key: "super-secret-do-not-print"
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	entries := Entries(cfgPath)
+	foundSecret := false
+	for _, e := range entries {
+		if e.Value == "super-secret-do-not-print" {
+			t.Fatalf("plaintext secret leaked in entry %+v", e)
+		}
+		if e.Key == "storage.object_store.secret_access_key" {
+			foundSecret = true
+			if e.Value != RedactedSecret || e.Source != "config file" {
+				t.Fatalf("secret entry = %+v, want Value=%q Source=config file", e, RedactedSecret)
+			}
+		}
+	}
+	if !foundSecret {
+		t.Fatal("missing storage.object_store.secret_access_key entry")
+	}
+
+	val, src, err := GetValue(cfgPath, "storage.object_store.secret_access_key")
+	if err != nil {
+		t.Fatalf("GetValue: %v", err)
+	}
+	if val != RedactedSecret || src != "config file" {
+		t.Fatalf("GetValue secret = (%q, %q), want (%q, config file)", val, src, RedactedSecret)
+	}
+
+	// Env var override also redacts both Entries and LoadWithOverrides.
+	t.Setenv(LYNXDB_STORAGE_OBJECT_STORE_SECRET_ACCESS_KEY, "env-secret-value")
+	_, _, overrides, _, err := LoadWithOverrides(cfgPath)
+	if err != nil {
+		t.Fatalf("LoadWithOverrides: %v", err)
+	}
+	for _, ov := range overrides {
+		if ov.Key == "storage.object_store.secret_access_key" && ov.Value != RedactedSecret {
+			t.Fatalf("LoadWithOverrides leaked secret in override: %+v", ov)
+		}
+	}
+}

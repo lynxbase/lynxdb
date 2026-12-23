@@ -38,6 +38,47 @@ func TestConfig_Get(t *testing.T) {
 	}
 }
 
+func TestConfig_GetAndPatchRedactObjectStoreSecret(t *testing.T) {
+	t.Parallel()
+	rc := config.DefaultConfig()
+	rc.Storage.ObjectStore.AccessKeyID = "AKIA_REST_TEST"
+	rc.Storage.ObjectStore.SecretAccessKey = "TOP_SECRET_KEY_VALUE"
+
+	srv, cleanup := startTestServerWithConfig(t, Config{RuntimeConfig: rc})
+	defer cleanup()
+
+	resp, err := http.Get(fmt.Sprintf("http://%s/api/v1/config", srv.Addr()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+
+	if bytes.Contains(raw, []byte("TOP_SECRET_KEY_VALUE")) {
+		t.Fatalf("GET /api/v1/config leaked plaintext secret_access_key: %s", string(raw))
+	}
+	if !bytes.Contains(raw, []byte(config.RedactedSecret)) {
+		t.Fatalf("GET /api/v1/config missing redacted placeholder %q: %s", config.RedactedSecret, string(raw))
+	}
+
+	status, patched := patchConfig(t, srv, `{"log_level": "debug"}`)
+	if status != http.StatusOK {
+		t.Fatalf("PATCH status = %d, want 200", status)
+	}
+	patchedRaw, _ := json.Marshal(patched)
+	if bytes.Contains(patchedRaw, []byte("TOP_SECRET_KEY_VALUE")) {
+		t.Fatalf("PATCH /api/v1/config leaked plaintext secret_access_key: %s", string(patchedRaw))
+	}
+
+	// Runtime in-memory config retains the real secret key for S3 signing.
+	srv.cfgMu.RLock()
+	inMemSecret := srv.runtimeCfg.Storage.ObjectStore.SecretAccessKey
+	srv.cfgMu.RUnlock()
+	if inMemSecret != "TOP_SECRET_KEY_VALUE" {
+		t.Fatalf("runtime secret mutated during PATCH: got %q", inMemSecret)
+	}
+}
+
 func TestConfig_GetReportsAuth(t *testing.T) {
 	t.Parallel()
 	srv, _, rootToken, cleanup := startAuthServer(t)

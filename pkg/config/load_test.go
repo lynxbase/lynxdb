@@ -501,10 +501,20 @@ func TestSetValueInFile_Nested(t *testing.T) {
 	if err := SetValueInFile(cfgPath, "storage.partition", "1h"); err != nil {
 		t.Fatalf("SetValueInFile: %v", err)
 	}
+	if err := SetValueInFile(cfgPath, "storage.object_store.uri", "s3://my-bucket/lynxdb/"); err != nil {
+		t.Fatalf("SetValueInFile 3-level nested: %v", err)
+	}
 
 	data, _ := os.ReadFile(cfgPath)
 	if !strings.Contains(string(data), "partition: 1h") {
 		t.Errorf("expected 'partition: 1h' in file, got:\n%s", string(data))
+	}
+	loaded, _, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load after SetValueInFile: %v", err)
+	}
+	if loaded.Storage.ObjectStore.URI != "s3://my-bucket/lynxdb/" {
+		t.Errorf("ObjectStore.URI = %q, want s3://my-bucket/lynxdb/", loaded.Storage.ObjectStore.URI)
 	}
 }
 
