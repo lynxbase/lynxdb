@@ -132,6 +132,66 @@ func TestPageFilterWidthsAndProbing(t *testing.T) {
 	}
 }
 
+// TestPageFilterAllPagesUnlistedToken verifies that an unlisted token appearing
+// on every single page (including 32 and 64 pages, where its bitmask equals
+// all-ones) is not mistaken for a listed token and is preserved in the filter.
+func TestPageFilterAllPagesUnlistedToken(t *testing.T) {
+	t.Parallel()
+	for _, pages := range []int{32, 64} {
+		t.Run(fmt.Sprintf("pages=%d", pages), func(t *testing.T) {
+			t.Parallel()
+			w := NewWriter(new(bytes.Buffer), Options{})
+			w.resetIndexes()
+			const perPage = 4
+			values := pages * perPage
+			w.ix.pageCuts = make([]int, pages)
+			for p := range pages {
+				w.ix.pageCuts[p] = perPage
+			}
+			// Token 0 is listed on all pages; token 1 is unlisted on all pages;
+			// tokens 2..N are unique unlisted tokens on single pages to keep
+			// filter density low enough to emit.
+			const listedHash = uint64(0x1111111111111111)
+			const allPagesUnlistedHash = uint64(0x2222222222222222)
+			w.ix.keyHashes = append(w.ix.keyHashes, listedHash, allPagesUnlistedHash)
+			for p := range pages {
+				w.ix.pairTokens = append(w.ix.pairTokens, 0, 1)
+				w.ix.pairIDs = append(w.ix.pairIDs, uint32(p*perPage), uint32(p*perPage))
+				h := uint64(0xabc0000 + p*17 + 1)
+				tokIdx := uint32(len(w.ix.keyHashes))
+				w.ix.keyHashes = append(w.ix.keyHashes, h)
+				w.ix.pairTokens = append(w.ix.pairTokens, tokIdx)
+				w.ix.pairIDs = append(w.ix.pairIDs, uint32(p*perPage+1))
+			}
+			listed := make(vec.Bitmap, vec.BitmapWords(len(w.ix.keyHashes)))
+			listed.Set(0)
+			col := &indexColumn{
+				from:        0,
+				to:          len(w.ix.pairTokens),
+				keysFrom:    0,
+				keysTo:      len(w.ix.keyHashes),
+				values:      values,
+				cutsFrom:    0,
+				cutsTo:      pages,
+				rawBytes:    1 << 20,
+				pagesStored: 512 << 10,
+			}
+			enc := w.buildPageFilter(col, listed, nil)
+			if len(enc) == 0 {
+				t.Fatalf("expected non-empty page filter for %d pages", pages)
+			}
+			pf, ok := parsePageFilterTail(enc)
+			if !ok {
+				t.Fatal("parsePageFilterTail failed")
+			}
+			wantAll := ^uint64(0) >> (64 - uint(pages))
+			if got := pf.probe([]uint64{allPagesUnlistedHash}, false); got != wantAll {
+				t.Fatalf("all-pages unlisted token mask = %#x, want %#x", got, wantAll)
+			}
+		})
+	}
+}
+
 // buildPageFilterTestPart builds a part containing dense flat string, sparse
 // flat string (inline + shared presence), paged dict string, and paged variant
 // columns, each with both frequent listed words and rare unlisted words.

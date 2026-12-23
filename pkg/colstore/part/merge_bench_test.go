@@ -107,6 +107,17 @@ func BenchmarkMergeRange(b *testing.B) {
 	benchmarkMergeRange(b, srcs, opts, blockRows, rows)
 }
 
+// BenchmarkMergeRangeIntermediate measures an intermediate tier merge of
+// interleaved Bluesky runs with Options.Intermediate enabled.
+func BenchmarkMergeRangeIntermediate(b *testing.B) {
+	const blockRows = 16384
+	rows := benchEnv(b, "LYNXDB_BENCH_MERGE_ROWS", 1<<19)
+	runs := benchEnv(b, "LYNXDB_BENCH_MERGE_RUNS", 16)
+	srcs := blueskyRuns(b, rows, runs, blockRows)
+	opts := Options{Ordered: true, SortKey: blueskyKey, Intermediate: true}
+	benchmarkMergeRange(b, srcs, opts, blockRows, rows)
+}
+
 // BenchmarkMergeRangeSparse forces two time-ordered runs to interleave on
 // every row, varying the number of half-full integer columns per block.
 func BenchmarkMergeRangeSparse(b *testing.B) {

@@ -85,6 +85,11 @@ type Options struct {
 	// RecentRows tracks the 256 newest rows while writing an ordered keyed part
 	// and appends the SEC_RECENT block directly in Close.
 	RecentRows bool
+	// Intermediate marks a merge whose output is a non-final tier that a later
+	// merge may re-encode. Blocks whose rows interleaved across multiple runs
+	// and sort keys then use a cheaper word-index budget search, while blocks
+	// a later merge can copy verbatim keep the full search.
+	Intermediate bool
 }
 
 // Writer encodes batches into a part, one block per batch.
@@ -209,6 +214,7 @@ type Writer struct {
 	addStr func(s []byte)
 
 	parallelCol                   bool
+	fastWordIndex                 bool
 	lastTokFrom, lastTokTo        int
 	lastNgFrom, lastNgTo          int
 	lastNgOverflow                bool
@@ -530,6 +536,7 @@ func (w *Writer) Reset(out io.Writer, opts Options) {
 		w.writerBuffers = writerPool.Get()
 	}
 	w.w, w.opts, w.off, w.err, w.copied, w.listed = out, opts, 0, nil, 0, 0
+	w.fastWordIndex = false
 	w.dropPlans()
 	w.dry = false
 	clear(w.tried)

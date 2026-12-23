@@ -79,6 +79,7 @@ func TestSortedWordsFollowByteOrder(t *testing.T) {
 	for trial := range trials {
 		words := alikeWords(r)
 		w := NewWriter(new(bytes.Buffer), Options{})
+		w.resetIndexes()
 		ix := &w.ix
 		// Words of an earlier column come first, as in a block.
 		ix.words = append(ix.words, "earlier column"...)
@@ -192,4 +193,56 @@ func TestDirectoryFindsWordsOfLongCommonPrefixes(t *testing.T) {
 		}
 	}
 	t.Logf("%d words of %d listed over %d blocks", listed, len(vocab), p.NumBlocks())
+}
+
+// TestSortWordsIncrementalPrefixes checks that incremental prefix sorting
+// across growing, shrinking, and repeated searchLists tries produces the exact
+// same byte order as sorting each prefix from scratch.
+func TestSortWordsIncrementalPrefixes(t *testing.T) {
+	t.Parallel()
+	r := rand.New(rand.NewSource(91))
+	for trial := range 200 {
+		words := alikeWords(r)
+		if len(words) < 4 {
+			continue
+		}
+		w := NewWriter(new(bytes.Buffer), Options{})
+		w.resetIndexes()
+		ix := &w.ix
+		ix.words = append(ix.words, "earlier"...)
+		ix.reps = append(ix.reps, wordRep{head: 1, next: 2, at: 0, n: 3})
+		c := &indexColumn{keysFrom: len(ix.reps)}
+		for _, word := range words {
+			at := len(ix.words)
+			ix.words = append(ix.words, word...)
+			ix.reps = append(ix.reps, wordRep{head: headOf(word), at: uint32(at), n: uint8(len(word))})
+		}
+		ix.tokens = make([]indexToken, len(words))
+		order := make([]int32, len(words))
+		for i := range order {
+			order[i] = int32(i)
+		}
+		r.Shuffle(len(order), func(i, j int) { order[i], order[j] = order[j], order[i] })
+		for _, i := range order {
+			if rep := &ix.reps[c.keysFrom+int(i)]; rep.n > 8 {
+				rep.next = headOf(ix.words[rep.at+8 : rep.at+uint32(rep.n)])
+			}
+		}
+		ix.order = order
+		w.initOrderSort()
+		n := len(order)
+		keeps := []int{n / 3, n / 2, n / 4, n / 4, (3 * n) / 4, n / 2, n, (2 * n) / 3}
+		for step, keep := range keeps {
+			if keep == 0 {
+				continue
+			}
+			got := slices.Clone(w.sortWords(c, ix.order[:keep]))
+			want := slices.Clone(ix.order[:keep])
+			slices.SortFunc(want, func(a, b int32) int { return bytes.Compare(words[a], words[b]) })
+			if !slices.Equal(got, want) {
+				t.Fatalf("trial %d step %d (keep=%d/%d): got %v, want %v", trial, step, keep, n, got, want)
+			}
+		}
+		ix.sortedReady = false
+	}
 }
