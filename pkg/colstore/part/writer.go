@@ -94,10 +94,12 @@ type Writer struct {
 	paths []string
 	ids   map[string]uint32
 	// noWords marks by path id the paths without words, and wordless the
-	// column being encoded when it is one of them.
-	noWords  []bool
-	colKinds []uint8
-	wordless bool
+	// column being encoded when it is one of them. singleToken marks a
+	// KindString column whose every non-empty value is a single ASCII token.
+	noWords     []bool
+	colKinds    []uint8
+	wordless    bool
+	singleToken bool
 
 	index []byte
 	dirs  []byte // the column directory of every block
@@ -130,14 +132,16 @@ type Writer struct {
 	// closedGroups holds the layout of every filter group written, and
 	// closedGroupCols holds per-group indexed column spans under
 	// IncompatGroupWordIndex.
-	closedGroups      []closedGroupEntry
-	closedGroupCols   []groupWordCol
-	hasGroupWordIndex bool
-	hasPageFilter     bool
-	hasSharedResidual bool
-	hasStringBounds   bool
-	groupMem          mergeReservation
-	groupMemCapHit    bool
+	closedGroups        []closedGroupEntry
+	closedGroupCols     []groupWordCol
+	hasGroupWordIndex   bool
+	hasPageFilter       bool
+	hasSharedResidual   bool
+	hasStringBounds     bool
+	hasSingleToken      bool
+	hasPackedExceptions bool
+	groupMem            mergeReservation
+	groupMemCapHit      bool
 	// filters holds an entry for every filter of the part, the last
 	// groupFilters of them for the group being built. That group has
 	// grouped blocks, whose filters take stripe filter blocks in every
@@ -200,6 +204,7 @@ type Writer struct {
 	lastNgOverflow                bool
 	lastNgChars                   tokenfilter.ByteMask
 	lastSharedFilter, lastHasToks bool
+	lastSingleToken               bool
 
 	// Close hands the buffers on to the next writer.
 	*writerBuffers
@@ -387,9 +392,10 @@ type stagedWordIndex struct {
 // ownedTokens names a column that gets a filter of its own and the end of
 // its tokens among those held for the block.
 type ownedTokens struct {
-	path uint32
-	kind vec.Kind
-	end  int
+	path        uint32
+	kind        vec.Kind
+	singleToken bool
+	end         int
 }
 
 // ownedNgramFilter names a column that gets an n-gram filter of its own,
@@ -444,14 +450,15 @@ var writerPool = mem.Pool[writerBuffers]{Reset: func(b *writerBuffers) bool {
 var errClosed = errors.New("part: writer is closed")
 
 type dirEntry struct {
-	pathID uint32
-	kind   vec.Kind
-	enc    uint8
-	flags  uint8
-	count  int
-	off    uint32
-	length uint32
-	crc    uint32
+	pathID   uint32
+	kind     vec.Kind
+	enc      uint8
+	flags    uint8
+	extFlags uint8
+	count    int
+	off      uint32
+	length   uint32
+	crc      uint32
 	// head and headCRC are, for a dictionary column, the bytes of its chunk
 	// up to the codes and their checksum, crc then that of the codes;
 	// dictEnd is where the codes begin in the block being built.
@@ -468,17 +475,18 @@ type dirEntry struct {
 	// index is the total WordIndex bytes, indexDir its directory bytes,
 	// indexLists its lists bytes, and blockWordIdx is its 1-based index in
 	// w.blockWordEntries while the block is being built.
-	index        uint32
-	indexDir     uint32
-	indexLists   uint32
-	blockWordIdx uint32
-	minI         int64
-	maxI         int64
-	minF         float64
-	maxF         float64
-	minStrPfx    uint64
-	maxStrPfx    uint64
-	strMeta      uint8
+	index           uint32
+	indexDir        uint32
+	indexLists      uint32
+	blockWordIdx    uint32
+	minI            int64
+	maxI            int64
+	minF            float64
+	maxF            float64
+	minStrPfx       uint64
+	maxStrPfx       uint64
+	strMeta         uint8
+	singleTokenMeta uint64
 	// constVal aliases batch memory, which outlives the block being built.
 	constVal  []byte
 	constBits uint64
@@ -517,6 +525,8 @@ func (w *Writer) Reset(out io.Writer, opts Options) {
 	w.hasPageFilter = false
 	w.hasSharedResidual = false
 	w.hasStringBounds = false
+	w.hasSingleToken = false
+	w.hasPackedExceptions = false
 	w.groupMem.release(w.groupMem.bytes)
 	w.groupMem = mergeReservation{budget: opts.DictionaryBudget}
 	w.groupMemCapHit = false
@@ -687,7 +697,7 @@ func (w *Writer) dictFilterBytes() int {
 // filterColumn gives the column whose tokens columnKeys holds, encoded in
 // encoded bytes, a filter of its own when it is large, and leaves them to the
 // filter of the block's other columns when it is small.
-func (w *Writer) filterColumn(path uint32, kind vec.Kind, encoded int) {
+func (w *Writer) filterColumn(path uint32, kind vec.Kind, encoded int, singleToken bool) {
 	keys := w.columnKeys()
 	if w.parallelCol {
 		w.lastTokFrom = len(w.tokenKeys)
@@ -701,6 +711,7 @@ func (w *Writer) filterColumn(path uint32, kind vec.Kind, encoded int) {
 		}
 		w.lastNgTo = len(w.ngramKeys)
 		w.lastSharedFilter = encoded < w.columnBytes
+		w.lastSingleToken = singleToken
 		w.lastHasToks = true
 
 		return
@@ -714,7 +725,7 @@ func (w *Writer) filterColumn(path uint32, kind vec.Kind, encoded int) {
 		return
 	}
 	w.tokenKeys = append(w.tokenKeys, keys...)
-	w.owned = append(w.owned, ownedTokens{path: path, kind: kind, end: len(w.tokenKeys)})
+	w.owned = append(w.owned, ownedTokens{path: path, kind: kind, singleToken: singleToken, end: len(w.tokenKeys)})
 	if !w.opts.NoNgramFilter {
 		if w.colNgrams.Overflowed() {
 			w.ngramKeys = w.colNgrams.Chars().AppendHashes(w.ngramKeys)
@@ -755,7 +766,11 @@ func (w *Writer) filterBlock(entry []byte) {
 		total += singleStripe(len(numKeys), tokenfilter.SharedFalse)
 	}
 	for _, o := range w.owned {
-		total += singleStripe(o.end-start, tokenfilter.ColumnFalse)
+		rate := tokenfilter.ColumnFalse
+		if o.singleToken {
+			rate = tokenfilter.SingleTokenFalse
+		}
+		total += singleStripe(o.end-start, rate)
 		start = o.end
 	}
 	if !w.opts.NoNgramFilter {
@@ -783,14 +798,18 @@ func (w *Writer) filterBlock(entry []byte) {
 	w.startFilters(entry, len(w.filters)/filterEntrySize)
 	start = 0
 	for _, o := range w.owned {
-		w.appendFilter(o.path, o.kind, w.tokenKeys[start:o.end], filterPrefix4)
+		rate := tokenfilter.ColumnFalse
+		if o.singleToken {
+			rate = tokenfilter.SingleTokenFalse
+		}
+		w.appendFilter(o.path, o.kind, w.tokenKeys[start:o.end], filterPrefix4, rate)
 		start = o.end
 	}
 	if rest {
-		w.appendFilter(noPath, 0, shared, filterPrefix4)
+		w.appendFilter(noPath, 0, shared, filterPrefix4, tokenfilter.SharedFalse)
 	}
 	if len(numKeys) > 0 {
-		w.appendFilter(noPath, vec.KindInt, numKeys, 0)
+		w.appendFilter(noPath, vec.KindInt, numKeys, 0, tokenfilter.SharedFalse)
 	}
 	if !w.opts.NoNgramFilter {
 		ngStart := 0
@@ -799,11 +818,11 @@ func (w *Writer) filterBlock(entry []byte) {
 			if ng.charsOnly {
 				flags |= filterCharsOnly
 			}
-			w.appendFilter(ng.path, ng.kind, w.ngramKeys[ngStart:ng.end], flags)
+			w.appendFilter(ng.path, ng.kind, w.ngramKeys[ngStart:ng.end], flags, tokenfilter.NgramFalse)
 			ngStart = ng.end
 		}
 		if rest {
-			w.appendFilter(noPath, 0, sharedNgramKeys, sharedNgramFlags)
+			w.appendFilter(noPath, 0, sharedNgramKeys, sharedNgramFlags, tokenfilter.NgramFalse)
 		}
 	}
 }
@@ -819,14 +838,7 @@ func singleStripe(tokens int, rate float64) int {
 // appendFilter adds the filter of keys to the group being built, as that of
 // a column of the block being written or with noPath as that of its columns
 // that have none (kind 0) or its numeric columns (kind KindInt).
-func (w *Writer) appendFilter(path uint32, kind vec.Kind, keys []uint64, flags uint8) {
-	rate := tokenfilter.ColumnFalse
-	switch {
-	case flags&filterNgram != 0:
-		rate = tokenfilter.NgramFalse
-	case path == noPath:
-		rate = tokenfilter.SharedFalse
-	}
+func (w *Writer) appendFilter(path uint32, kind vec.Kind, keys []uint64, flags uint8, rate float64) {
 	cells := tokenfilter.Cells(len(keys), w.stripes)
 	per := tokenfilter.Blocks(len(keys), cells, rate)
 	w.filterData = tokenfilter.AppendFilter(w.filterData, keys, cells, per, &w.cells)
@@ -1128,10 +1140,16 @@ func (w *Writer) copyBlock(src *Part, i int, pathMap []uint32, raw int, follows 
 		if ents[at+6]&flagStringBounds != 0 {
 			w.hasStringBounds = true
 		}
+		if ents[at+7]&flagSingleToken != 0 {
+			w.hasSingleToken = true
+		}
 		binary.LittleEndian.PutUint32(ents[at:], pathMap[id])
 		key := uint64(pathMap[id])<<8 | uint64(ents[at+4])
 		sorted = sorted && key >= prev
 		prev = key
+	}
+	if len(ents) > 0 && src.incompatFlags&IncompatPackedExceptions != 0 {
+		w.hasPackedExceptions = true
 	}
 	for k := range w.blockWordEntries {
 		srcID := w.blockWordEntries[k].pathID
@@ -1319,7 +1337,12 @@ func (w *Writer) encodeColumn(c *shred.Column, rows int, shared int32) {
 		size := 0
 		pairs := len(w.ix.pairTokens)
 		sp := w.sharedPlan(c.Path)
-		w.ix.collecting, w.ix.idKind = (sp == nil || c.Kind != vec.KindString || sp.tentative) && w.collects(c), 0
+		var stAcc singleTokenAcc
+		if c.Kind == vec.KindString && (sp == nil || !sp.merged) {
+			stAcc = scanSingleTokenColumn(c)
+		}
+		w.singleToken = stAcc.ok()
+		w.ix.collecting, w.ix.idKind = !w.singleToken && (sp == nil || c.Kind != vec.KindString || sp.tentative) && w.collects(c), 0
 		w.collectWords()
 		defer func(collected bool) {
 			if collected {
@@ -1328,6 +1351,7 @@ func (w *Writer) encodeColumn(c *shred.Column, rows int, shared int32) {
 		}(w.ix.collecting)
 		if sp == nil || c.Kind != vec.KindString || !w.encodeShared(&ent, c, sp) {
 			w.encodeBytes(&ent, c)
+			stAcc.apply(&ent)
 			if ent.enc == encFlat && w.valuesPaged || ent.enc == encDict && w.entriesPaged {
 				ent.flags |= flagPaged
 			}
@@ -1335,6 +1359,9 @@ func (w *Writer) encodeColumn(c *shred.Column, rows int, shared int32) {
 				size = len(c.Data)
 			}
 		} else {
+			if !sp.merged {
+				stAcc.apply(&ent)
+			}
 			// A false answer of the filter costs the strings of the
 			// column, which lie all over the dictionary of the part, not
 			// the codes that the block holds of them: the column gets a
@@ -1342,9 +1369,9 @@ func (w *Writer) encodeColumn(c *shred.Column, rows int, shared int32) {
 			size = c.Count * sp.layout.stride
 		}
 		if !w.opts.NoTokenFilter && !w.wordless {
-			w.filterColumn(ent.pathID, c.Kind, max(size, len(w.block)-start))
+			w.filterColumn(ent.pathID, c.Kind, max(size, len(w.block)-start), ent.extFlags&flagSingleToken != 0)
 		}
-		w.wordless, w.ix.collecting = false, false
+		w.wordless, w.singleToken, w.ix.collecting = false, false, false
 	}
 	w.finish(&ent, start)
 }
@@ -1611,12 +1638,13 @@ func (w *Writer) encodeBytes(ent *dirEntry, c *shred.Column) {
 
 		return
 	}
-	// Identifiers, strings of one length or empty, pack: as they are when
-	// few of them repeat, and as a dictionary when more do and that costs
-	// little more than the general codec, which reads several times slower.
-	stride := 0
+	// Identifiers, strings of one length (or modal length with few outliers) or
+	// empty, pack: as they are when few of them repeat, and as a dictionary when
+	// more do and that costs little more than the general codec, which reads
+	// several times slower.
+	stride, lenOutliers := 0, 0
 	if w.packs(c.Kind) && c.Count >= minPackedStrings {
-		stride = packStride(c)
+		stride, lenOutliers = packStrideInfo(c)
 	}
 	slot := int(ent.pathID)*kindSlots + int(c.Kind)
 	lone := stride > 0 && w.dict.fewRepeats(c)
@@ -1628,13 +1656,15 @@ func (w *Writer) encodeBytes(ent *dirEntry, c *shred.Column) {
 		if tr.wideLeft == 0 {
 			tr.wideLeft, tr.wide = trialEvery, false
 			start := len(w.block)
+			prevExc := w.hasPackedExceptions
 			if distinct, ok := w.dict.build(c, true); ok && w.encodeDict(c, distinct) {
 				dict := len(w.block)
-				w.appendFlat(slot, c, 0)
+				w.appendFlat(slot, c, 0, 0)
 				if flat := len(w.block) - dict; (dict-start)*wideDictShare <= flat*(wideDictShare+1) {
 					tr.wide, w.block = true, w.block[:dict]
 					w.asDict(ent, c)
 				} else {
+					w.hasPackedExceptions = prevExc
 					ent.enc, w.block = encFlat, w.block[:start+copy(w.block[start:], w.block[dict:])]
 					w.sumEach(ent.pathID, c)
 				}
@@ -1644,6 +1674,7 @@ func (w *Writer) encodeBytes(ent *dirEntry, c *shred.Column) {
 
 				return
 			}
+			w.hasPackedExceptions = prevExc
 		} else if tr.wideLeft--; tr.wide {
 			if distinct, ok := w.dict.build(c, true); ok && w.encodeDict(c, distinct) {
 				w.asDict(ent, c)
@@ -1671,9 +1702,9 @@ func (w *Writer) encodeBytes(ent *dirEntry, c *shred.Column) {
 		}
 	}
 	if !lone {
-		stride = 0
+		stride, lenOutliers = 0, 0
 	}
-	if w.appendTimedOrFlat(slot, c, stride) {
+	if w.appendTimedOrFlat(slot, c, stride, lenOutliers) {
 		ent.enc = encTimed
 	}
 }
@@ -1703,9 +1734,9 @@ func (w *Writer) setDictStringBounds(ent *dirEntry, c *shred.Column) {
 // that is the smaller form and as flat values otherwise, and reports which.
 // The forms are compared every trialEvery blocks, and in between the one
 // that won is taken when it can be.
-func (w *Writer) appendTimedOrFlat(slot int, c *shred.Column, stride int) bool {
+func (w *Writer) appendTimedOrFlat(slot int, c *shred.Column, stride, lenOutliers int) bool {
 	if !w.packs(c.Kind) || c.Count < minTimed {
-		w.appendFlat(slot, c, stride)
+		w.appendFlat(slot, c, stride, lenOutliers)
 
 		return false
 	}
@@ -1724,22 +1755,24 @@ func (w *Writer) appendTimedOrFlat(slot int, c *shred.Column, stride int) bool {
 			}
 			w.block = w.block[:start]
 		}
-		w.appendFlat(slot, c, stride)
+		w.appendFlat(slot, c, stride, lenOutliers)
 
 		return false
 	}
 	tr.timedLeft, tr.untimed = trialEvery, false
 	if !w.appendTimed(c, w.times) {
 		tr.untimed = true
-		w.appendFlat(slot, c, stride)
+		w.appendFlat(slot, c, stride, lenOutliers)
 
 		return false
 	}
 	timed := len(w.block)
-	w.appendFlat(slot, c, stride)
+	prevExc := w.hasPackedExceptions
+	w.appendFlat(slot, c, stride, lenOutliers)
 	flat := len(w.block) - timed
 	tr.flatSize = uint16(min(flat*flatScale/c.Count+1, 1<<16-1))
 	if timed-start <= flat {
+		w.hasPackedExceptions = prevExc
 		w.block = w.block[:timed]
 
 		return true
@@ -1753,8 +1786,8 @@ func (w *Writer) appendTimedOrFlat(slot int, c *shred.Column, stride int) bool {
 const flatScale = 64
 
 // appendFlat appends the values of the column one after another, packed
-// when stride, their length, is set and packing suits them.
-func (w *Writer) appendFlat(slot int, c *shred.Column, stride int) {
+// when stride, their modal length, is set and packing suits them.
+func (w *Writer) appendFlat(slot int, c *shred.Column, stride, lenOutliers int) {
 	w.ints = w.ints[:0]
 	for i := 0; i < c.Count; i++ {
 		w.ints = append(w.ints, int64(len(c.Bytes(i))))
@@ -1765,8 +1798,11 @@ func (w *Writer) appendFlat(slot int, c *shred.Column, stride int) {
 	// Values that repeat are left to the general codec, which finds the
 	// repeats; packing cannot.
 	if stride > 0 {
-		if out, packed := w.values.appendPackedBlob(w.block, data, stride, &w.e.zbuf); packed {
+		if out, packed, usedExc := w.values.appendPackedBlobWithLens(w.block, data, w.ints, stride, lenOutliers, &w.e.zbuf); packed {
 			w.block = out
+			if usedExc && !w.dry {
+				w.hasPackedExceptions = true
+			}
 
 			return
 		}
@@ -1782,10 +1818,10 @@ func (w *Writer) appendFlat(slot int, c *shred.Column, stride int) {
 }
 
 // pagesText reports whether the text of a column of kind, raw bytes long,
-// goes to pages: that of a large column whose tokens a filter holds.
+// goes to pages: that of a large multi-token column whose tokens a filter holds.
 func (w *Writer) pagesText(kind vec.Kind, raw int) bool {
 	return (kind == vec.KindString || kind == vec.KindVariant) && raw >= w.pagedFrom &&
-		!w.opts.NoTokenFilter && !w.wordless
+		!w.opts.NoTokenFilter && !w.wordless && !w.singleToken
 }
 
 // appendText appends data, the values of the lengths in w.ints, as one
@@ -1955,17 +1991,17 @@ func (w *Writer) encodeDict(c *shred.Column, distinct int) bool {
 	w.block = binary.AppendUvarint(w.block, uint64(distinct))
 	w.ints = w.ints[:0]
 	w.dictBytes = w.dictBytes[:0]
-	stride := 0
 	for _, entry := range d.order {
 		val := c.Bytes(int(d.first[entry]))
-		stride = packedLength(stride, len(val))
 		w.ints = append(w.ints, int64(len(val)))
 		w.dictBytes = append(w.dictBytes, val...)
 	}
 	w.block = appendInts(w.block, w.ints, &w.blobs, &w.e)
 	out, packed, coded := w.block, false, false
 	if w.packs(c.Kind) {
-		out, packed, coded = w.appendEntries(c, stride)
+		if stride, _, lenOutliers := modalLength(w.ints); stride > 0 {
+			out, packed, coded = w.appendEntries(c, stride, lenOutliers)
+		}
 	}
 	w.entriesPaged = false
 	if !packed {
@@ -2032,9 +2068,13 @@ func (w *Writer) encodeDict(c *shred.Column, distinct int) bool {
 // through the general codec. The forms are compared every trialEvery blocks
 // of the column, and in between the one that won is taken; entries of fewer
 // than trialMinSize bytes pack whenever they can.
-func (w *Writer) appendEntries(c *shred.Column, stride int) (out []byte, packed, coded bool) {
+func (w *Writer) appendEntries(c *shred.Column, stride, lenOutliers int) (out []byte, packed, coded bool) {
 	if len(w.dictBytes) < trialMinSize {
-		out, packed = w.blobs.appendPackedBlob(w.block, w.dictBytes, stride, &w.e.zbuf)
+		var usedExc bool
+		out, packed, usedExc = w.blobs.appendPackedBlobWithLens(w.block, w.dictBytes, w.ints, stride, lenOutliers, &w.e.zbuf)
+		if packed && usedExc && !w.dry {
+			w.hasPackedExceptions = true
+		}
 
 		return out, packed, false
 	}
@@ -2046,19 +2086,28 @@ func (w *Writer) appendEntries(c *shred.Column, stride int) (out []byte, packed,
 	if tr.entriesLeft > 0 {
 		tr.entriesLeft--
 		if !tr.general {
-			out, packed = w.blobs.appendPackedBlob(w.block, w.dictBytes, stride, &w.e.zbuf)
+			var usedExc bool
+			out, packed, usedExc = w.blobs.appendPackedBlobWithLens(w.block, w.dictBytes, w.ints, stride, lenOutliers, &w.e.zbuf)
+			if packed && usedExc {
+				w.hasPackedExceptions = true
+			}
 		}
 
 		return out, packed, false
 	}
 	tr.entriesLeft, tr.general = trialEvery, false
-	out, packed = w.blobs.appendPackedBlob(w.block, w.dictBytes, stride, &w.e.zbuf)
+	var usedExc bool
+	out, packed, usedExc = w.blobs.appendPackedBlobWithLens(w.block, w.dictBytes, w.ints, stride, lenOutliers, &w.e.zbuf)
 	if !packed {
 		return out, false, false
 	}
 	start, at := len(w.block), len(out)
 	out = w.blobs.appendBlob(out, w.dictBytes, &w.e.zbuf)
 	if general := len(out) - at; general*generalShare > (at-start)*(generalShare-1) {
+		if usedExc && !w.dry {
+			w.hasPackedExceptions = true
+		}
+
 		return out[:at], true, false
 	}
 	tr.general = true
@@ -2069,35 +2118,6 @@ func (w *Writer) appendEntries(c *shred.Column, stride int) (out []byte, packed,
 // packs reports whether strings of kind may be stored as packed sections.
 func (w *Writer) packs(kind vec.Kind) bool {
 	return kind == vec.KindString && !w.opts.NoPacking && w.opts.Codec == CodecZstd
-}
-
-// packStride returns the length that every value of c but the empty ones
-// has, which a packed section of the values takes, or 0 when they have
-// several or none has any.
-func packStride(c *shred.Column) int {
-	stride, start := 0, uint32(0)
-	for _, end := range c.Ends[:c.Count] {
-		stride = packedLength(stride, int(end-start))
-		start = end
-	}
-
-	return max(stride, 0)
-}
-
-// packedLength adds a string of n bytes to stride, the length of the
-// strings before it that are not empty: 0 while each was, and -1 once two
-// differ. A packed section leaves the empty strings out, so that one empty
-// value or dictionary entry among identifiers does not send them all to the
-// general codec; the lengths before the section tell which are empty.
-func packedLength(stride, n int) int {
-	switch {
-	case n == 0 || n == stride || stride < 0:
-		return stride
-	case stride == 0:
-		return n
-	}
-
-	return -1
 }
 
 // appendValues appends the count values of the flat column at slot, laid
@@ -2163,7 +2183,7 @@ func (w *Writer) appendDirectory() {
 	for i := range w.ents {
 		e := &w.ents[i]
 		w.block = binary.LittleEndian.AppendUint32(w.block, e.pathID)
-		w.block = append(w.block, byte(e.kind), e.enc, e.flags, 0)
+		w.block = append(w.block, byte(e.kind), e.enc, e.flags, e.extFlags)
 		w.block = binary.LittleEndian.AppendUint32(w.block, uint32(e.count))
 		w.block = binary.LittleEndian.AppendUint32(w.block, e.off)
 		w.block = binary.LittleEndian.AppendUint32(w.block, e.length)
@@ -2219,6 +2239,10 @@ func (w *Writer) appendDirectory() {
 			w.stats = binary.LittleEndian.AppendUint64(w.stats, e.minStrPfx)
 			w.stats = binary.LittleEndian.AppendUint64(w.stats, e.maxStrPfx)
 			w.stats = append(w.stats, e.strMeta)
+		}
+		if e.extFlags&flagSingleToken != 0 {
+			w.hasSingleToken = true
+			w.stats = binary.LittleEndian.AppendUint64(w.stats, e.singleTokenMeta)
 		}
 	}
 	w.block = append(w.block, w.stats...)
@@ -2470,6 +2494,12 @@ func (w *Writer) Close() error {
 	}
 	if w.hasStringBounds {
 		compatFlags |= CompatStringBounds
+	}
+	if w.hasSingleToken {
+		compatFlags |= CompatSingleToken
+	}
+	if w.hasPackedExceptions {
+		incompatFlags |= IncompatPackedExceptions
 	}
 
 	eof := footerOff + footerLen + trailerSize

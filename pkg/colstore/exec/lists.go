@@ -474,6 +474,14 @@ func (w *worker) dictCountStr(p *pred) (int, bool, error) {
 	}
 	switch p.op {
 	case OpMatch:
+		if !w.x.scanText && p.exact && ref.SingleTokenLower() {
+			code, ok := c.DictFind(p.word)
+			if !ok {
+				return 0, true, nil
+			}
+
+			return int(counts[code]), true, nil
+		}
 		w.wordsByText++
 		w.idx = p.pat.AppendMatches(w.idx[:0], c.Offsets[:len(counts)+1], c.Data)
 		sum := 0

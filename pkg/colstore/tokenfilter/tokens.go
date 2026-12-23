@@ -182,6 +182,39 @@ func loadTail(text []byte, rem int) uint64 {
 	return uint64(p[0])
 }
 
+// HashSingleASCIIToken hashes a non-empty string known to consist solely of
+// ASCII token bytes ([0-9a-zA-Z]), returning its folded token hash and
+// optional MinPrefixLen-byte prefix hash identically to AppendHashesWithPrefixes.
+func HashSingleASCIIToken(text []byte) (tokHash, prefixHash uint64, hasPrefix bool) {
+	if len(text) == 0 {
+		return 0, 0, false
+	}
+	var h uint64 = hashSeed
+	i := 0
+	if len(text) >= 8 {
+		w := foldWord(binary.LittleEndian.Uint64(text))
+		prefixHash = prefix4Hash(uint64(uint32(w)))
+		hasPrefix = true
+		h = mum(h^w, hashMul)
+		i = 8
+		for ; i+8 <= len(text); i += 8 {
+			w = foldWord(binary.LittleEndian.Uint64(text[i:]))
+			h = mum(h^w, hashMul)
+		}
+	}
+	var acc uint64
+	if rem := len(text) - i; rem > 0 {
+		acc = foldWord(loadTail(text[i:], rem))
+		if i == 0 && rem >= MinPrefixLen {
+			prefixHash = prefix4Hash(uint64(uint32(acc)))
+			hasPrefix = true
+		}
+	}
+	tokHash = mum(h^acc, hashMul)
+
+	return tokHash, prefixHash, hasPrefix
+}
+
 // AppendHashes appends the hash of every token of text to dst.
 func AppendHashes(dst []uint64, text []byte) []uint64 { return appendHashes(dst, text, nil, false) }
 

@@ -244,6 +244,9 @@ func (p *pred) filterProbe() part.FilterProbe {
 		Prefixes: p.prefixes,
 		Ngrams:   p.ngrams,
 		Chars:    p.chars,
+		Words:    p.tokenWords,
+		Prefix:   p.prefix,
+		ExactSub: p.exactSub,
 	}
 }
 
@@ -320,6 +323,10 @@ func (w *worker) anyMayHold(p *pred) (bool, error) {
 			continue
 		}
 		if (ref.Kind == vec.KindString || ref.Kind == vec.KindVariant) && ref.Count != 0 && !w.b.NoWords(ref.PathID) && may.Get(i) {
+			if ref.SingleToken() && !ref.MayHoldMatch(p.tokenWords, p.prefix, p.exactSub) {
+				continue
+			}
+
 			return true, nil
 		}
 	}
@@ -403,6 +410,9 @@ func (w *worker) decide(p *pred) verdict {
 				}
 
 				return v
+			}
+			if !w.x.scanText && p.op == OpMatch && ref.SingleToken() && !ref.MayHoldMatch(p.tokenWords, p.prefix, p.exactSub) {
+				return none
 			}
 			if w.filtersRuleOut(p) {
 				return none
@@ -725,16 +735,25 @@ func (w *worker) evalAny(p *pred, depth int) (verdict, error) {
 				return all, nil
 			}
 		}
+		if !w.x.scanText && !inside && ref.SingleToken() && !ref.MayHoldMatch(p.tokenWords, p.prefix, p.exactSub) {
+			if filtered {
+				w.unsearched++
+			}
+
+			continue
+		}
 		if filtered && !anyMay.Get(i) {
 			w.unsearched++
 
 			continue
 		}
 		if !inside && ref.Shared() {
-			if d, ok := w.p.Dictionary(ref.PathID); ok && w.verdictsOf(p, d).none {
-				w.ruledOut++
+			if !(!w.x.scanText && p.exact && ref.SingleTokenLower()) {
+				if d, ok := w.p.Dictionary(ref.PathID); ok && w.verdictsOf(p, d).none {
+					w.ruledOut++
 
-				continue
+					continue
+				}
 			}
 		}
 		cands = append(cands, ref)
@@ -781,6 +800,25 @@ func (w *worker) evalAny(p *pred, depth int) (verdict, error) {
 			hit = true
 
 			continue
+		}
+		if !w.x.scanText && p.exact && !inside && ref.SingleTokenLower() {
+			found, ok, err := w.b.FindEqual(ref, p.word, w.idx2[:0])
+			if err != nil {
+				return none, err
+			}
+			if w.idx2 = found; ok {
+				w.decoded = true
+				w.searched++
+				for _, r := range found {
+					m[r] = 0xFF
+					hit = true
+				}
+				if len(found) == w.rows {
+					return all, nil
+				}
+
+				continue
+			}
 		}
 		if !inside && ref.Shared() {
 			found, err := w.anyCodes(p, ref, m)
@@ -1371,6 +1409,22 @@ func (w *worker) matchSelected(p *pred, s *selection, share int) (bool, error) {
 	}
 	if d, _ := w.dictionary(p.path); d != nil {
 		return false, nil
+	}
+	if !w.x.scanText && w.shared == nil && (p.lowerFallback == nil || p.lowerASCIISafe) {
+		if ref := w.ref(p.path, vec.KindString); ref != nil && !ref.Const() && ref.SingleToken() {
+			if !ref.MayHoldMatch(p.tokenWords, p.prefix, p.exactSub) {
+				s.list = s.list[:0]
+
+				return true, nil
+			}
+			if p.exact && ref.SingleTokenLower() {
+				want := p.word
+
+				return w.filterSelectedStrings(p.path, s, func(v []byte) bool {
+					return bytes.Equal(v, want)
+				})
+			}
+		}
 	}
 	// The lists narrow the rows, and the pages that hold the rest are
 	// all the text the rows need.
@@ -2455,6 +2509,9 @@ func (w *worker) evalStr(p *pred, depth int) (verdict, error) {
 
 				return some, nil
 			}
+			if !w.x.scanText && p.op == OpMatch && ref.SingleToken() && !ref.MayHoldMatch(p.tokenWords, p.prefix, p.exactSub) {
+				return none, nil
+			}
 		}
 	}
 	if v, ok, err := w.evalListed(p, depth); ok || err != nil {
@@ -2465,6 +2522,31 @@ func (w *worker) evalStr(p *pred, depth int) (verdict, error) {
 	}
 	if v, ok, err := w.evalPageFiltered(p, depth); ok || err != nil {
 		return v, err
+	}
+	if !w.x.scanText && p.op == OpMatch && p.exact && w.shared == nil && (p.lowerFallback == nil || p.lowerASCIISafe) {
+		s := p.path*kindSlots + int(vec.KindString) - 1
+		if w.state[s] != slotDecoded {
+			if ref := w.ref(p.path, vec.KindString); ref != nil && !ref.Const() && ref.SingleTokenLower() {
+				found, ok, err := w.b.FindEqual(ref, p.word, w.idx2[:0])
+				if err != nil {
+					return none, err
+				}
+				if w.idx2 = found; ok {
+					w.decoded = true
+					if len(found) == 0 {
+						return none, nil
+					}
+					if len(found) == w.rows {
+						return all, nil
+					}
+					sel := &w.sels[depth]
+					sel.list = append(sel.list[:0], found...)
+					sel.kind = selList
+
+					return some, nil
+				}
+			}
+		}
 	}
 	if p.op == OpNe && p.lit.Kind == vec.KindString && len(p.lit.Bytes) == 0 && w.shared == nil && w.useLengths(p.path) {
 		if s := p.path*kindSlots + int(vec.KindString) - 1; w.state[s] != slotDecoded {

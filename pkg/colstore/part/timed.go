@@ -1,6 +1,7 @@
 package part
 
 import (
+	"bytes"
 	"encoding/binary"
 	"math/bits"
 	"slices"
@@ -1945,4 +1946,206 @@ func (v *timedValues) putAll(data []byte, offsets []uint32) (int, error) {
 	offsets[at] = uint32(off)
 
 	return off, nil
+}
+
+// parseTimedDigits parses s as an unsigned integer in alphabet with radixBits
+// (0 for base-10 decimal, >0 for power-of-two radix), returning ok == false if
+// any byte is absent from alphabet.
+func parseTimedDigits(s []byte, digit *[256]uint8, radixBits uint) (uint64, bool) {
+	var num uint64
+	if radixBits != 0 {
+		for _, c := range s {
+			d := digit[c]
+			if d == 0xFF {
+				return 0, false
+			}
+			num = num<<radixBits | uint64(d)
+		}
+
+		return num, true
+	}
+	for _, c := range s {
+		d := digit[c]
+		if d == 0xFF {
+			return 0, false
+		}
+		num = num*10 + uint64(d)
+	}
+
+	return num, true
+}
+
+// findTimed is FindEqual for an encTimed formDigits string column. When want
+// does not fit the column's fixed shape it scans only the header's exception
+// strings without reading differences or anchor columns; when want fits, it
+// compares resolved integer heads and tails directly without spelling strings.
+func (b *Block) findTimed(ref *ColumnRef, want []byte, dst []uint32) ([]uint32, bool, error) {
+	whole, err := b.chunk(ref)
+	if err != nil {
+		return dst, false, err
+	}
+	chunk, ok := skipInlinePresence(ref, whole)
+	if !ok {
+		return dst, false, ErrCorrupt
+	}
+	v := &b.d.timed
+	if _, ok := readTimedHead(chunk, ref.Count, v, true); !ok {
+		return dst, false, ErrCorrupt
+	}
+	if v.form != formDigits {
+		return dst, false, nil
+	}
+
+	var wantHead uint64
+	var wantTailsBuf [4]uint64
+	wantTails := wantTailsBuf[:0]
+	fitsShape := len(want) == v.stride &&
+		bytes.Equal(want[:v.from], v.prefix) &&
+		bytes.Equal(want[v.to:], v.suffix)
+	if fitsShape {
+		var digit [256]uint8
+		for i := range digit {
+			digit[i] = 0xFF
+		}
+		for d, c := range v.alphabet {
+			digit[c] = uint8(d)
+		}
+		if v.radixBits != 0 {
+			if over := int(v.radixBits)*v.headDigits - 64; over > 0 {
+				top := digit[want[v.from]]
+				if top == 0xFF || int(top)>>(int(v.radixBits)-over) != 0 {
+					fitsShape = false
+				}
+			}
+		}
+		if fitsShape {
+			wantHead, fitsShape = parseTimedDigits(want[v.from:v.from+v.headDigits], &digit, v.radixBits)
+		}
+		if fitsShape {
+			per := v.tailDigits()
+			for at := v.from + v.headDigits; at < v.to; at += per {
+				tailVal, ok := parseTimedDigits(want[at:min(at+per, v.to)], &digit, v.radixBits)
+				if !ok {
+					fitsShape = false
+
+					break
+				}
+				wantTails = append(wantTails, tailVal)
+			}
+		}
+	}
+
+	from := len(dst)
+	if !fitsShape {
+		// Only exception strings can match; skip decoding differences and anchors.
+		anyExc := false
+		for _, ev := range v.excValue {
+			if bytes.Equal(ev, want) {
+				anyExc = true
+
+				break
+			}
+		}
+		if !anyExc {
+			return dst, true, nil
+		}
+		var allRows []uint32
+		if ref.flags&flagSparse != 0 {
+			allRows, err = b.valueRows(ref)
+			if err != nil {
+				return dst[:from], false, err
+			}
+		}
+		exc, at, run := 0, 0, 0
+		for i := 0; i < v.kept; i++ {
+			matched := false
+			if exc < len(v.excIndex) && int(v.excIndex[exc]) == i {
+				matched = bytes.Equal(v.excValue[exc], want)
+				exc++
+			}
+			if matched {
+				if allRows != nil {
+					dst = append(dst, allRows[at])
+				} else {
+					dst = append(dst, uint32(at))
+				}
+			}
+			at++
+			if run < len(v.runStart) && int(v.runStart[run]) == at {
+				rl := int(v.runLen[run])
+				if matched {
+					for k := 0; k < rl; k++ {
+						if allRows != nil {
+							dst = append(dst, allRows[at+k])
+						} else {
+							dst = append(dst, uint32(at+k))
+						}
+					}
+				}
+				at += rl
+				run++
+			}
+		}
+
+		return dst, true, nil
+	}
+
+	if err := b.readTimed(ref, v, 0); err != nil {
+		return dst[:from], false, err
+	}
+	if err := v.resolve(); err != nil {
+		return dst[:from], false, err
+	}
+	if len(wantTails) != len(v.tails) {
+		return dst[:from], false, ErrCorrupt
+	}
+	lowMask := uint64(1)<<v.shift - 1
+	exc, at, run := 0, 0, 0
+	allRows := v.allRows
+	for i := 0; i < v.kept; i++ {
+		matched := false
+		if exc < len(v.excIndex) && int(v.excIndex[exc]) == i {
+			matched = bytes.Equal(v.excValue[exc], want)
+			exc++
+		} else {
+			num := uint64(v.parts[i]) << v.shift
+			if v.shift > 0 {
+				num |= uint64(v.low[i]) & lowMask
+			}
+			if num == wantHead {
+				matched = true
+				for k, tail := range v.tails {
+					if uint64(tail[i]) != wantTails[k] {
+						matched = false
+
+						break
+					}
+				}
+			}
+		}
+		if matched {
+			if allRows != nil {
+				dst = append(dst, allRows[at])
+			} else {
+				dst = append(dst, uint32(at))
+			}
+		}
+		at++
+		if run < len(v.runStart) && int(v.runStart[run]) == at {
+			rl := int(v.runLen[run])
+			if matched {
+				for k := 0; k < rl; k++ {
+					if allRows != nil {
+						dst = append(dst, allRows[at+k])
+					} else {
+						dst = append(dst, uint32(at+k))
+					}
+				}
+			}
+			at += rl
+			run++
+		}
+	}
+
+	return dst, true, nil
 }

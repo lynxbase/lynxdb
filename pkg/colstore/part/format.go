@@ -93,8 +93,8 @@ const (
 	// filter a block, and the part is 1.8% larger; from 12 KiB on it is
 	// 2.1% larger, and from 32 KiB on the search decodes 11%.
 	filterColumnBytes = 16 << 10
-	// path id, kind, encoding, flags, a zero byte, value count, chunk
-	// offset, chunk length, chunk checksum, and the offset of the entry's
+	// path id, kind, encoding, flags, extended flags (extFlags), value count,
+	// chunk offset, chunk length, chunk checksum, and the offset of the entry's
 	// statistics and constant value among those that follow the entries.
 	// The chunk of a dictionary column is checked in two pieces, so that the
 	// dictionary is read without the codes: its statistics hold the length
@@ -158,6 +158,18 @@ const (
 	// flagStringBounds marks a non-constant string column whose directory
 	// statistics end with 17 bytes of 8-byte prefix bounds and a hasNumeric bit.
 	flagStringBounds = 128
+)
+
+// Extended column flags stored in byte 7 of each dirEntry.
+const (
+	// flagSingleToken marks a non-constant string column whose every non-empty
+	// value is a single ASCII token ([0-9a-zA-Z]+), whose directory statistics
+	// end with an 8-byte singleTokenMeta word (36-bit folded charMask, 14-bit
+	// tokMin, 14-bit tokMax).
+	flagSingleToken uint8 = 1 << 0
+	// flagSingleTokenLower marks a flagSingleToken column whose every non-empty
+	// value contains only lowercase ASCII letters and digits ([0-9a-z]+).
+	flagSingleTokenLower uint8 = 1 << 1
 )
 
 // Filter entry flags stored in byte 6 of each filterEntry.

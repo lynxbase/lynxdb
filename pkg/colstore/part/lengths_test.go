@@ -325,15 +325,15 @@ func TestAheadUseLengthsZeroTextPageIO(t *testing.T) {
 	}
 	for r := range docs {
 		var b strings.Builder
-		fmt.Fprintf(&b, `{"const_dense":"abc","flat_paged":"%s"`, synthWord(uint64(r+1), 40+r%37))
+		fmt.Fprintf(&b, `{"const_dense":"abc","flat_paged":"p %s"`, synthWord(uint64(r+1), 40+r%37))
 		if r%3 == 0 {
 			b.WriteString(`,"const_sparse":"xyz"`)
 		}
 		if r%5 != 0 {
-			fmt.Fprintf(&b, `,"flat_paged_inline":"%s"`, synthWord(uint64(r+10000), 40+r%31))
+			fmt.Fprintf(&b, `,"flat_paged_inline":"i %s"`, synthWord(uint64(r+10000), 40+r%31))
 		}
 		if r%3 == 1 {
-			fmt.Fprintf(&b, `,"sh_paged_a":"%s","sh_paged_b":%d`, synthWord(uint64(r+20000), 50+r%29), r)
+			fmt.Fprintf(&b, `,"sh_paged_a":"s %s","sh_paged_b":%d`, synthWord(uint64(r+20000), 50+r%29), r)
 		}
 		dIdx := r % len(dictEntries)
 		if r < 256 && r%2 == 0 {
@@ -341,7 +341,7 @@ func TestAheadUseLengthsZeroTextPageIO(t *testing.T) {
 		}
 		fmt.Fprintf(&b, `,"dict_paged":"%s"`, dictEntries[dIdx])
 		if r%2 == 0 {
-			fmt.Fprintf(&b, `,"mixed":"%s"`, synthWord(uint64(r+30000), 40+r%23))
+			fmt.Fprintf(&b, `,"mixed":"m %s"`, synthWord(uint64(r+30000), 40+r%23))
 		} else {
 			fmt.Fprintf(&b, `,"mixed":%d`, r)
 		}

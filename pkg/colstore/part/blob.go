@@ -120,6 +120,31 @@ func (bc *blobCodec) appendPackedBlob(dst, payload []byte, stride int, scratch *
 	return append(dst, body...), true
 }
 
+// appendPackedBlobWithLens appends payload, the non-empty strings whose
+// lengths are lens (zeros mark empty strings), as a blobPacked section built
+// in scratch. When lenOutliers == 0 it tries standard blobPacked first; if
+// lenOutliers > 0 or rare symbols cause standard packing to decline, it falls
+// back to outlier-tolerant packedExceptions (reporting usedExc == true).
+func (bc *blobCodec) appendPackedBlobWithLens(dst, payload []byte, lens []int64, stride, lenOutliers int, scratch *[]byte) (out []byte, packed, usedExc bool) {
+	if len(payload) < minCompressSize || stride <= 0 {
+		return dst, false, false
+	}
+	if lenOutliers == 0 {
+		if out, ok := bc.appendPackedBlob(dst, payload, stride, scratch); ok {
+			return out, true, false
+		}
+	}
+	body, ok := appendSymbolsWithOutliers((*scratch)[:0], payload, lens, stride, bc)
+	*scratch = body
+	if !ok || len(body)+binary.MaxVarintLen32 >= len(payload) {
+		return dst, false, false
+	}
+	dst = binary.AppendUvarint(dst, uint64(len(body))<<2|blobPacked)
+	dst = binary.AppendUvarint(dst, uint64(len(payload)))
+
+	return append(dst, body...), true, true
+}
+
 // unpackers holds the scratch of packed sections being read.
 var unpackers = sync.Pool{New: func() any { return new(packScratch) }}
 

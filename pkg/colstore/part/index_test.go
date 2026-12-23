@@ -1764,7 +1764,7 @@ func convertToLegacyInlinePart(t *testing.T, raw []byte, keepCompatIndexDirLen b
 			origLen := binary.LittleEndian.Uint32(ent[16:])
 			if ref.flags&flagIndexed == 0 {
 				patches = append(patches, idxPatch{j: j, off: origOff + shift, length: origLen})
-				sz := statSize(oldStats, oldOff, ref.Kind, ref.enc, ref.flags, true, true)
+				sz := statSize(oldStats, oldOff, ref.Kind, ref.enc, ref.flags, ref.extFlags, true, true)
 				newStats = append(newStats, oldStats[oldOff:int(oldOff)+sz]...)
 
 				continue
@@ -1825,7 +1825,7 @@ func convertToLegacyInlinePart(t *testing.T, raw []byte, keepCompatIndexDirLen b
 			patches = append(patches, idxPatch{j: j, off: origOff + shift, length: origLen + uint32(len(inlineIdx))})
 			shift += uint32(len(inlineIdx))
 
-			prefixLen := statSize(oldStats, oldOff, ref.Kind, ref.enc, ref.flags&^(flagIndexed|flagStringBounds), true, true)
+			prefixLen := statSize(oldStats, oldOff, ref.Kind, ref.enc, ref.flags&^(flagIndexed|flagStringBounds), ref.extFlags&^validExtFlags, true, true)
 			newStats = append(newStats, oldStats[oldOff:int(oldOff)+prefixLen]...)
 			newStats = binary.AppendUvarint(newStats, uint64(len(inlineIdx)))
 			if keepCompatIndexDirLen {

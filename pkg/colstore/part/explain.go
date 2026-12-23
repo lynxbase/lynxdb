@@ -229,14 +229,14 @@ func (e *ColumnExplain) explainBlock(w *Writer, b *Block, ref *ColumnRef, c *shr
 	if dictOK && distinct > 1 {
 		try("dict", func() bool { return w.encodeDict(c, distinct) })
 	}
-	stride := packStride(c)
+	stride, lenOutliers := packStrideInfo(c)
 	if stride > 0 {
 		if distinct, ok := w.dict.build(c, true); ok {
 			try("dict.wide", func() bool { return w.encodeDict(c, distinct) })
 		}
-		try("flat.packed", func() bool { w.appendFlat(0, c, stride); return true })
+		try("flat.packed", func() bool { w.appendFlat(0, c, stride, lenOutliers); return true })
 	}
-	try("flat", func() bool { w.appendFlat(0, c, 0); return true })
+	try("flat", func() bool { w.appendFlat(0, c, 0, 0); return true })
 
 	s := &w.timedBuf
 	t := &e.Timed

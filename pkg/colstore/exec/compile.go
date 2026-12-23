@@ -1310,6 +1310,7 @@ type pred struct {
 	prefix   []byte
 	prefixed bool
 	prefixIK bool
+	exactSub []byte
 	args     []*pred
 	// onInt and onFloat say which numeric columns a predNum reads; lo, hi
 	// and ne state the comparison for integers, and none that no integer
@@ -1567,6 +1568,7 @@ func (q *query) pred(e *Expr, depth int) (*pred, error) {
 			ngrams: e.Pattern.NgramHashes(nil), chars: e.Pattern.CharHashes(nil),
 			tokenWords: e.Pattern.AppendTokenWords(nil), cost: 16,
 		}
+		p.exactSub, _ = e.Pattern.ExactSubstring()
 		if len(p.tokens) != 0 {
 			p.probe = q.newProbe()
 			p.word, p.exact = e.Pattern.AppendWord(nil)
@@ -1677,6 +1679,7 @@ func (q *query) pred(e *Expr, depth int) (*pred, error) {
 			ngrams: e.Pattern.NgramHashes(nil), chars: e.Pattern.CharHashes(nil),
 			tokenWords: e.Pattern.AppendTokenWords(nil), cost: 64,
 		}
+		p.exactSub, _ = e.Pattern.ExactSubstring()
 		p.number, p.numbered = e.Pattern.Number()
 		p.word, p.exact = e.Pattern.AppendWord(nil)
 		if !p.exact {

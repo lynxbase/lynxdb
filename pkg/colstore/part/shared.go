@@ -1071,13 +1071,15 @@ func (w *Writer) weigh(ent *dirEntry, c *shred.Column, sp *sharedPlan) bool {
 		return false
 	}
 	start := len(w.block)
+	prevExc := w.hasPackedExceptions
 	probe := *ent
 	w.dry = true
 	w.encodeBytes(&probe, c)
 	w.dry = false
+	w.hasPackedExceptions = prevExc
 	own := uint64(len(w.block) - start)
 	w.block = w.block[:start]
-	if probe.enc == encFlat && len(c.Data) >= w.pagedFrom && !w.opts.NoTokenFilter && !w.opts.NoWordIndex && !w.wordless {
+	if probe.enc == encFlat && len(c.Data) >= w.pagedFrom && !w.opts.NoTokenFilter && !w.opts.NoWordIndex && !w.wordless && !w.singleToken {
 		// encFlat columns that page text also emit a WordIndex that
 		// encShared / encSharedResidual eliminates.
 		own += own / indexShare
@@ -1269,14 +1271,17 @@ func (w *Writer) encodeShared(ent *dirEntry, c *shred.Column, sp *sharedPlan) bo
 		ent.enc = encFlat
 		w.noSum(ent.pathID)
 		var acc strBoundsAcc
+		var stAcc singleTokenAcc
 		for r := 0; r < resCount; r++ {
 			val := sp.resData[sp.resOffs[r]:sp.resOffs[r+1]]
 			acc.add(val)
+			stAcc.add(val)
 			if !w.opts.NoTokenFilter {
 				w.tokenize(vec.KindString, val)
 			}
 		}
 		acc.apply(ent)
+		stAcc.apply(ent)
 		sp.block, sp.local, sp.from = sp.block[:0], sp.local[:0], sp.from[:0]
 		sp.resData, sp.resOffs = sp.resData[:0], sp.resOffs[:0]
 
@@ -1313,6 +1318,7 @@ func (w *Writer) mergedSharedBounds(ent *dirEntry, sp *sharedPlan, codes []uint3
 	sp.seen = [sharedSeen]uint32{}
 	sentinel := uint32(sp.codes)
 	var acc strBoundsAcc
+	var stAcc singleTokenAcc
 	i := 0
 	for _, run := range sp.from {
 		if run.src < 0 {
@@ -1341,6 +1347,7 @@ func (w *Writer) mergedSharedBounds(ent *dirEntry, sp *sharedPlan, codes []uint3
 				val = w.e.tmp
 			}
 			acc.add(val)
+			stAcc.add(val)
 			if tokenize {
 				w.tokenize(vec.KindString, val)
 			}
@@ -1349,11 +1356,13 @@ func (w *Writer) mergedSharedBounds(ent *dirEntry, sp *sharedPlan, codes []uint3
 	for r := 0; r+1 < len(sp.resOffs); r++ {
 		val := sp.resData[sp.resOffs[r]:sp.resOffs[r+1]]
 		acc.add(val)
+		stAcc.add(val)
 		if tokenize {
 			w.tokenize(vec.KindString, val)
 		}
 	}
 	acc.apply(ent)
+	stAcc.apply(ent)
 }
 
 // tokenizeShared adds the tokens of the strings of a non-merged block of a
@@ -1982,52 +1991,58 @@ func (w *Writer) patchCopied(src *Part, ents, stats []byte, dirEntriesEnd int) (
 	converted := false
 	for _, rc := range w.recoded {
 		if rc.shared {
-			// The zero byte of the entry marks it until its turn below.
-			ents[rc.at*dirEntrySize+7], converted = 1, true
+			converted = true
+
+			break
 		}
 	}
+	nEnts := len(ents) / dirEntrySize
+	rcOf := grow(w.order, nEnts)
+	for j := range rcOf {
+		rcOf[j] = -1
+	}
+	for idx, rc := range w.recoded {
+		rcOf[rc.at] = int32(idx)
+	}
+	w.order = rcOf
 	hasIndexed := false
-	for at := 0; at < len(ents); at += dirEntrySize {
-		if ents[at+7] == 0 && ents[at+6]&flagIndexed != 0 {
+	for j := range nEnts {
+		at := j * dirEntrySize
+		if (rcOf[j] < 0 || !w.recoded[rcOf[j]].shared) && ents[at+6]&flagIndexed != 0 {
 			hasIndexed = true
 
 			break
 		}
 	}
 	if converted || hasIndexed {
-		nEnts := len(ents) / dirEntrySize
-		rcOf := grow(w.order, nEnts)
-		for j := range rcOf {
-			rcOf[j] = -1
-		}
-		for idx, rc := range w.recoded {
-			rcOf[rc.at] = int32(idx)
-		}
-		w.order = rcOf
 		w.stats = w.stats[:0]
 		for j := range nEnts {
 			e := ents[j*dirEntrySize:]
 			old := binary.LittleEndian.Uint32(e[24:])
 			binary.LittleEndian.PutUint32(e[24:], uint32(len(w.stats)))
-			if e[7] != 0 {
+			rcIdx := rcOf[j]
+			if rcIdx >= 0 && w.recoded[rcIdx].shared {
 				ref := ColumnRef{
-					Kind:   vec.Kind(e[4]),
-					enc:    e[5],
-					flags:  e[6],
-					off:    binary.LittleEndian.Uint32(e[12:]),
-					length: binary.LittleEndian.Uint32(e[16:]),
-					crc:    binary.LittleEndian.Uint32(e[20:]),
+					Kind:     vec.Kind(e[4]),
+					enc:      e[5],
+					flags:    e[6],
+					extFlags: e[7],
+					off:      binary.LittleEndian.Uint32(e[12:]),
+					length:   binary.LittleEndian.Uint32(e[16:]),
+					crc:      binary.LittleEndian.Uint32(e[20:]),
 				}
 				readStats(stats, old, &ref, srcHasDirLen, srcGroupWordIndex)
-				rcIdx := rcOf[j]
 				outEnc := uint8(encShared)
-				if rcIdx >= 0 && w.recoded[rcIdx].enc != 0 {
+				if w.recoded[rcIdx].enc != 0 {
 					outEnc = w.recoded[rcIdx].enc
 				}
 				outFlags := e[6] & (flagSparse | flagSharedPresence)
+				var outExtFlags uint8
 				var hasStrBounds bool
 				var minPfx, maxPfx uint64
 				var strMeta uint8
+				var hasSingleTok bool
+				var singleTokMeta uint64
 				if ref.Kind == vec.KindString && !ref.bad {
 					if ref.flags&flagStringBounds != 0 {
 						hasStrBounds = true
@@ -2038,12 +2053,31 @@ func (w *Writer) patchCopied(src *Part, ents, stats []byte, dirEntriesEnd int) (
 						minPfx, maxPfx = p.Prefix, p.Prefix
 						strMeta = packStrMeta(p.Tag, p.Tag, IsNumericText(ref.constVal))
 					}
+					if ref.extFlags&flagSingleToken != 0 {
+						hasSingleTok = true
+						outExtFlags = ref.extFlags & validExtFlags
+						singleTokMeta = ref.singleTokenMeta
+					} else if ref.enc == encConst {
+						var stAcc singleTokenAcc
+						stAcc.add(ref.constVal)
+						if stAcc.ok() {
+							hasSingleTok = true
+							outExtFlags = flagSingleToken
+							if stAcc.exactLower() {
+								outExtFlags |= flagSingleTokenLower
+							}
+							singleTokMeta = packSingleTokenMeta(stAcc.mask&singleTokenCharMaskAll, stAcc.minLen, stAcc.maxLen)
+						}
+					}
 				}
 				if hasStrBounds {
 					outFlags |= flagStringBounds
 					w.hasStringBounds = true
 				}
-				e[5], e[6], e[7] = outEnc, outFlags, 0
+				if hasSingleTok {
+					w.hasSingleToken = true
+				}
+				e[5], e[6], e[7] = outEnc, outFlags, outExtFlags
 				if e[6]&flagSparse != 0 {
 					if e[6]&flagSharedPresence != 0 {
 						w.stats = binary.AppendUvarint(w.stats, uint64(ref.presenceOff))
@@ -2056,27 +2090,32 @@ func (w *Writer) patchCopied(src *Part, ents, stats []byte, dirEntriesEnd int) (
 					w.stats = binary.LittleEndian.AppendUint64(w.stats, maxPfx)
 					w.stats = append(w.stats, strMeta)
 				}
+				if hasSingleTok {
+					w.stats = binary.LittleEndian.AppendUint64(w.stats, singleTokMeta)
+				}
 
 				continue
 			}
 			if e[6]&flagIndexed != 0 {
 				hasStrBounds := e[6]&flagStringBounds != 0
+				hasSingleTok := e[7]&flagSingleToken != 0
 				var strRef ColumnRef
-				if hasStrBounds {
+				if hasStrBounds || hasSingleTok {
 					strRef = ColumnRef{
-						Kind:   vec.Kind(e[4]),
-						enc:    e[5],
-						flags:  e[6],
-						off:    binary.LittleEndian.Uint32(e[12:]),
-						length: binary.LittleEndian.Uint32(e[16:]),
-						crc:    binary.LittleEndian.Uint32(e[20:]),
+						Kind:     vec.Kind(e[4]),
+						enc:      e[5],
+						flags:    e[6],
+						extFlags: e[7],
+						off:      binary.LittleEndian.Uint32(e[12:]),
+						length:   binary.LittleEndian.Uint32(e[16:]),
+						crc:      binary.LittleEndian.Uint32(e[20:]),
 					}
 					readStats(stats, old, &strRef, srcHasDirLen, srcGroupWordIndex)
 					if strRef.bad {
 						return nil, ErrCorrupt
 					}
 				}
-				prefixLen := statSize(stats, old, vec.Kind(e[4]), e[5], e[6]&^(flagIndexed|flagStringBounds), srcHasDirLen, srcGroupWordIndex)
+				prefixLen := statSize(stats, old, vec.Kind(e[4]), e[5], e[6]&^(flagIndexed|flagStringBounds), e[7]&^validExtFlags, srcHasDirLen, srcGroupWordIndex)
 				if prefixLen <= 0 {
 					return nil, ErrCorrupt
 				}
@@ -2084,7 +2123,6 @@ func (w *Writer) patchCopied(src *Part, ents, stats []byte, dirEntriesEnd int) (
 				if w.opts.NoTokenFilter {
 					e[6] &^= flagIndexed
 				} else {
-					rcIdx := rcOf[j]
 					if rcIdx < 0 || w.recoded[rcIdx].blockWordIdx == 0 {
 						return nil, ErrCorrupt
 					}
@@ -2103,10 +2141,14 @@ func (w *Writer) patchCopied(src *Part, ents, stats []byte, dirEntriesEnd int) (
 					w.stats = binary.LittleEndian.AppendUint64(w.stats, strRef.maxStrPrefix)
 					w.stats = append(w.stats, strRef.strMeta)
 				}
+				if hasSingleTok {
+					w.hasSingleToken = true
+					w.stats = binary.LittleEndian.AppendUint64(w.stats, strRef.singleTokenMeta)
+				}
 
 				continue
 			}
-			if n := statSize(stats, old, vec.Kind(e[4]), e[5], e[6], srcHasDirLen, srcGroupWordIndex); n > 0 {
+			if n := statSize(stats, old, vec.Kind(e[4]), e[5], e[6], e[7], srcHasDirLen, srcGroupWordIndex); n > 0 {
 				w.stats = append(w.stats, stats[old:int(old)+n]...)
 			}
 		}
