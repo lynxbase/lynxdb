@@ -1143,13 +1143,13 @@ func (w *Writer) copyBlock(src *Part, i int, pathMap []uint32, raw int, follows 
 		if ents[at+7]&flagSingleToken != 0 {
 			w.hasSingleToken = true
 		}
-		if src.incompatFlags&IncompatPackedExceptions != 0 {
-			w.hasPackedExceptions = true
-		}
 		binary.LittleEndian.PutUint32(ents[at:], pathMap[id])
 		key := uint64(pathMap[id])<<8 | uint64(ents[at+4])
 		sorted = sorted && key >= prev
 		prev = key
+	}
+	if len(ents) > 0 && src.incompatFlags&IncompatPackedExceptions != 0 {
+		w.hasPackedExceptions = true
 	}
 	for k := range w.blockWordEntries {
 		srcID := w.blockWordEntries[k].pathID
@@ -1800,7 +1800,7 @@ func (w *Writer) appendFlat(slot int, c *shred.Column, stride, lenOutliers int) 
 	if stride > 0 {
 		if out, packed, usedExc := w.values.appendPackedBlobWithLens(w.block, data, w.ints, stride, lenOutliers, &w.e.zbuf); packed {
 			w.block = out
-			if usedExc {
+			if usedExc && !w.dry {
 				w.hasPackedExceptions = true
 			}
 
@@ -2072,7 +2072,7 @@ func (w *Writer) appendEntries(c *shred.Column, stride, lenOutliers int) (out []
 	if len(w.dictBytes) < trialMinSize {
 		var usedExc bool
 		out, packed, usedExc = w.blobs.appendPackedBlobWithLens(w.block, w.dictBytes, w.ints, stride, lenOutliers, &w.e.zbuf)
-		if packed && usedExc {
+		if packed && usedExc && !w.dry {
 			w.hasPackedExceptions = true
 		}
 
@@ -2104,7 +2104,7 @@ func (w *Writer) appendEntries(c *shred.Column, stride, lenOutliers int) (out []
 	start, at := len(w.block), len(out)
 	out = w.blobs.appendBlob(out, w.dictBytes, &w.e.zbuf)
 	if general := len(out) - at; general*generalShare > (at-start)*(generalShare-1) {
-		if usedExc {
+		if usedExc && !w.dry {
 			w.hasPackedExceptions = true
 		}
 

@@ -57,11 +57,14 @@ func modalLength(lens []int64) (stride, nonEmpty, lenOutliers int) {
 			votes--
 		}
 	}
-	if nonEmpty < minPackedStrings || nonEmpty > maxPackedSlots || cand <= 0 {
+	if nonEmpty < minPackedStrings || cand <= 0 {
 		return 0, nonEmpty, 0
 	}
 	if uniform {
 		return first, nonEmpty, 0
+	}
+	if nonEmpty > maxPackedSlots {
+		return 0, nonEmpty, 0
 	}
 	for _, v := range lens {
 		n := int(v)
@@ -103,11 +106,14 @@ func packStrideInfo(c *shred.Column) (stride, lenOutliers int) {
 			votes--
 		}
 	}
-	if nonEmpty < minPackedStrings || nonEmpty > maxPackedSlots || cand <= 0 {
+	if nonEmpty < minPackedStrings || cand <= 0 {
 		return 0, 0
 	}
 	if uniform {
 		return first, 0
+	}
+	if nonEmpty > maxPackedSlots {
+		return 0, 0
 	}
 	start = 0
 	for _, end := range c.Ends[:c.Count] {
@@ -502,7 +508,6 @@ func appendSymbolsWithOutliers(dst, payload []byte, lens []int64, stride int, bc
 
 			return 0
 		})
-		var forbidden [256]bool
 		ejected := false
 		for i := 0; i < nr && totalOutliers < maxOut; i++ {
 			c := rare[i].sym
@@ -530,7 +535,6 @@ func appendSymbolsWithOutliers(dst, payload []byte, lens []int64, stride int, bc
 			if added == 0 || totalOutliers+added > maxOut || nonEmpty-(totalOutliers+added) < minPackedStrings {
 				continue
 			}
-			forbidden[c] = true
 			off, slot = 0, 0
 			for _, v := range lens {
 				n := int(v)
@@ -540,7 +544,7 @@ func appendSymbolsWithOutliers(dst, payload []byte, lens []int64, stride int, bc
 				if mark[slot] == 0 {
 					val := payload[off : off+stride : off+stride]
 					for _, p := range varPos {
-						if forbidden[val[p]] {
+						if val[p] == c {
 							mark[slot] = 1
 							totalOutliers++
 
@@ -687,6 +691,10 @@ func (t *packedExcTable) parse(trailer []byte, slotCount int) error {
 		prev = idx
 	}
 	blob := rest[1+2*cnt:]
+	blobHead, bn := binary.Uvarint(blob)
+	if bn <= 0 || blobHead&3 == blobPacked {
+		return ErrCorrupt
+	}
 	after, _, ok := skipBlob(blob)
 	if !ok || len(after) != 0 {
 		return ErrCorrupt
@@ -887,7 +895,7 @@ func findPackedWithExceptions(dst []uint32, src []byte, rawLen int, want []byte)
 	}
 	var few [8]uint64
 	needle := few[:]
-	if chunks := (maxPackedBits*stride + packedChunk - 1) / packedChunk; chunks > len(few) {
+	if chunks := (bitsPerString + packedChunk - 1) / packedChunk; chunks > len(few) {
 		needle = make([]uint64, chunks)
 	}
 	const chunkMask = 1<<packedChunk - 1

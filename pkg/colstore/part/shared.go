@@ -1071,13 +1071,15 @@ func (w *Writer) weigh(ent *dirEntry, c *shred.Column, sp *sharedPlan) bool {
 		return false
 	}
 	start := len(w.block)
+	prevExc := w.hasPackedExceptions
 	probe := *ent
 	w.dry = true
 	w.encodeBytes(&probe, c)
 	w.dry = false
+	w.hasPackedExceptions = prevExc
 	own := uint64(len(w.block) - start)
 	w.block = w.block[:start]
-	if probe.enc == encFlat && len(c.Data) >= w.pagedFrom && !w.opts.NoTokenFilter && !w.opts.NoWordIndex && !w.wordless {
+	if probe.enc == encFlat && len(c.Data) >= w.pagedFrom && !w.opts.NoTokenFilter && !w.opts.NoWordIndex && !w.wordless && !w.singleToken {
 		// encFlat columns that page text also emit a WordIndex that
 		// encShared / encSharedResidual eliminates.
 		own += own / indexShare

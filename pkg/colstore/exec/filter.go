@@ -247,7 +247,6 @@ func (p *pred) filterProbe() part.FilterProbe {
 		Words:    p.tokenWords,
 		Prefix:   p.prefix,
 		ExactSub: p.exactSub,
-		Exact:    p.exact,
 	}
 }
 
@@ -324,7 +323,7 @@ func (w *worker) anyMayHold(p *pred) (bool, error) {
 			continue
 		}
 		if (ref.Kind == vec.KindString || ref.Kind == vec.KindVariant) && ref.Count != 0 && !w.b.NoWords(ref.PathID) && may.Get(i) {
-			if ref.SingleToken() && !ref.MayHoldMatch(p.tokenWords, p.exact, p.prefix, p.exactSub) {
+			if ref.SingleToken() && !ref.MayHoldMatch(p.tokenWords, p.prefix, p.exactSub) {
 				continue
 			}
 
@@ -412,7 +411,7 @@ func (w *worker) decide(p *pred) verdict {
 
 				return v
 			}
-			if !w.x.scanText && p.op == OpMatch && ref.SingleToken() && !ref.MayHoldMatch(p.tokenWords, p.exact, p.prefix, p.exactSub) {
+			if !w.x.scanText && p.op == OpMatch && ref.SingleToken() && !ref.MayHoldMatch(p.tokenWords, p.prefix, p.exactSub) {
 				return none
 			}
 			if w.filtersRuleOut(p) {
@@ -736,7 +735,7 @@ func (w *worker) evalAny(p *pred, depth int) (verdict, error) {
 				return all, nil
 			}
 		}
-		if !w.x.scanText && !inside && ref.SingleToken() && !ref.MayHoldMatch(p.tokenWords, p.exact, p.prefix, p.exactSub) {
+		if !w.x.scanText && !inside && ref.SingleToken() && !ref.MayHoldMatch(p.tokenWords, p.prefix, p.exactSub) {
 			if filtered {
 				w.unsearched++
 			}
@@ -749,10 +748,12 @@ func (w *worker) evalAny(p *pred, depth int) (verdict, error) {
 			continue
 		}
 		if !inside && ref.Shared() {
-			if d, ok := w.p.Dictionary(ref.PathID); ok && w.verdictsOf(p, d).none {
-				w.ruledOut++
+			if !(!w.x.scanText && p.exact && ref.SingleTokenLower()) {
+				if d, ok := w.p.Dictionary(ref.PathID); ok && w.verdictsOf(p, d).none {
+					w.ruledOut++
 
-				continue
+					continue
+				}
 			}
 		}
 		cands = append(cands, ref)
@@ -1411,7 +1412,7 @@ func (w *worker) matchSelected(p *pred, s *selection, share int) (bool, error) {
 	}
 	if !w.x.scanText && w.shared == nil && (p.lowerFallback == nil || p.lowerASCIISafe) {
 		if ref := w.ref(p.path, vec.KindString); ref != nil && !ref.Const() && ref.SingleToken() {
-			if !ref.MayHoldMatch(p.tokenWords, p.exact, p.prefix, p.exactSub) {
+			if !ref.MayHoldMatch(p.tokenWords, p.prefix, p.exactSub) {
 				s.list = s.list[:0]
 
 				return true, nil
@@ -2508,7 +2509,7 @@ func (w *worker) evalStr(p *pred, depth int) (verdict, error) {
 
 				return some, nil
 			}
-			if !w.x.scanText && p.op == OpMatch && ref.SingleToken() && !ref.MayHoldMatch(p.tokenWords, p.exact, p.prefix, p.exactSub) {
+			if !w.x.scanText && p.op == OpMatch && ref.SingleToken() && !ref.MayHoldMatch(p.tokenWords, p.prefix, p.exactSub) {
 				return none, nil
 			}
 		}

@@ -877,7 +877,7 @@ func (w *worker) decideCheap(p *pred) verdict {
 
 				return v
 			}
-			if !w.x.scanText && p.op == OpMatch && ref.SingleToken() && !ref.MayHoldMatch(p.tokenWords, p.exact, p.prefix, p.exactSub) {
+			if !w.x.scanText && p.op == OpMatch && ref.SingleToken() && !ref.MayHoldMatch(p.tokenWords, p.prefix, p.exactSub) {
 				return none
 			}
 			if w.filtersRuleOut(p) {

@@ -2525,7 +2525,6 @@ type FilterProbe struct {
 	Words    [][]byte
 	Prefix   []byte
 	ExactSub []byte
-	Exact    bool
 }
 
 // Empty reports whether fp carries no filter hashes to test.
@@ -2543,7 +2542,7 @@ func (b *Block) MayContainIn(pathID uint32, kind vec.Kind, hashes, prefixes []ui
 // this path and kind may satisfy fp across token, prefix, and n-gram filters.
 func (b *Block) MayContainProbeIn(pathID uint32, kind vec.Kind, fp FilterProbe) (bool, error) {
 	if kind == vec.KindString && (len(fp.Words) > 0 || len(fp.Prefix) > 0 || len(fp.ExactSub) > 0) {
-		if ref, ok := b.Column(pathID, kind); ok && ref.SingleToken() && !ref.MayHoldMatch(fp.Words, fp.Exact, fp.Prefix, fp.ExactSub) {
+		if ref, ok := b.Column(pathID, kind); ok && ref.SingleToken() && !ref.MayHoldMatch(fp.Words, fp.Prefix, fp.ExactSub) {
 			return false, nil
 		}
 	}
@@ -2663,7 +2662,7 @@ func (b *Block) ColumnsMayContainProbe(dst vec.Bitmap, fp FilterProbe) (vec.Bitm
 		if i == len(b.cols) || b.dirKey(i) != key {
 			continue
 		}
-		if ref := b.col(i); ref.SingleToken() && !ref.MayHoldMatch(fp.Words, fp.Exact, fp.Prefix, fp.ExactSub) {
+		if ref := b.col(i); ref.SingleToken() && !ref.MayHoldMatch(fp.Words, fp.Prefix, fp.ExactSub) {
 			dst[i>>6] &^= 1 << (uint(i) & 63)
 
 			continue
@@ -4900,6 +4899,9 @@ func (b *Block) FindEqual(ref *ColumnRef, want []byte, dst []uint32) ([]uint32, 
 	if ref.Kind == vec.KindString && ref.enc == encTimed {
 		return b.findTimed(ref, want, dst)
 	}
+	if ref.Kind == vec.KindString && ref.enc == encDict && ref.flags&flagPaged == 0 {
+		return b.findDict(ref, want, dst)
+	}
 	if ref.Kind != vec.KindString || (ref.enc != encFlat && ref.enc != encDict) {
 		return dst, false, nil
 	}
@@ -4925,10 +4927,6 @@ func (b *Block) FindEqual(ref *ColumnRef, want []byte, dst []uint32) ([]uint32, 
 	}
 	head, n := binary.Uvarint(chunk)
 	if !ok || n <= 0 || head&3 != blobPacked {
-		if ref.enc == encDict && ref.flags&flagPaged == 0 {
-			return b.findDict(ref, want, dst)
-		}
-
 		return dst, false, nil
 	}
 	size := head >> 2
@@ -5019,9 +5017,10 @@ func (b *Block) FindEqual(ref *ColumnRef, want []byte, dst []uint32) ([]uint32, 
 	return dst, true, nil
 }
 
-// findDict is FindEqual for a non-paged, non-packed encDict string column: it
-// decodes only the sorted dictionary head and binary-searches for want,
-// skipping code reads completely when want is absent.
+// findDict is FindEqual for a non-paged encDict string column: it reads only
+// the dictionary head (using findPacked directly when the entries blob is
+// blobPacked, or decoding and binary-searching sorted entries otherwise) and
+// skips code reads completely when want is absent.
 func (b *Block) findDict(ref *ColumnRef, want []byte, dst []uint32) ([]uint32, bool, error) {
 	head, err := b.headSpan(ref)
 	if err != nil {
@@ -5031,12 +5030,68 @@ func (b *Block) findDict(ref *ColumnRef, want []byte, dst []uint32) ([]uint32, b
 	if !ok {
 		return dst, false, ErrCorrupt
 	}
-	b.present.Kind, b.present.Rows, b.present.Valid = ref.Kind, b.Rows, nil
-	size, _, err := b.readEntries(rest, &b.present, false, false)
-	if err != nil {
-		return dst, false, err
+	entries64, dn := binary.Uvarint(rest)
+	if dn <= 0 || entries64 < 2 || entries64 > maxDictSize {
+		return dst, false, ErrCorrupt
 	}
-	code, found := b.present.DictFind(want)
+	texts := int(entries64)
+	afterInts, intsOK := skipInts(rest[dn:], texts)
+	var (
+		code  uint32
+		found bool
+	)
+	if blobHead, bn := binary.Uvarint(afterInts); intsOK && bn > 0 && blobHead&3 == blobPacked {
+		size := blobHead >> 2
+		rawLen, m := binary.Uvarint(afterInts[bn:])
+		if m <= 0 || size > uint64(len(afterInts)-bn-m) || rawLen > maxSectionSize {
+			return dst, false, ErrCorrupt
+		}
+		tail := afterInts[bn+m+int(size):]
+		if ref.flags&flagCounts != 0 {
+			tail, ok = skipCounts(tail, texts)
+		}
+		if !ok || len(tail) != 0 {
+			return dst, false, ErrCorrupt
+		}
+		body := afterInts[bn+m : bn+m+int(size)]
+		slotCount, _, slotOK := packedSlotCount(body, rawLen)
+		if !slotOK || slotCount > texts {
+			return dst, false, ErrCorrupt
+		}
+		empty := texts - slotCount
+		if empty > 1 {
+			return dst, false, ErrCorrupt
+		}
+		if len(want) == 0 {
+			if empty == 1 {
+				code, found = 0, true
+			}
+		} else {
+			var hitBuf [1]uint32
+			hits, ferr := findPacked(hitBuf[:0], body, int(rawLen), want)
+			if ferr != nil {
+				return dst, false, ferr
+			}
+			if len(hits) > 0 {
+				code, found = hits[0]+uint32(empty), true
+			}
+		}
+	} else {
+		b.present.Kind, b.present.Rows, b.present.Valid = ref.Kind, b.Rows, nil
+		size, tail, rerr := b.readEntries(rest, &b.present, false, false)
+		if rerr != nil || int(size) != texts {
+			return dst, false, cmp.Or(rerr, ErrCorrupt)
+		}
+		if ref.flags&flagCounts != 0 {
+			tail, ok = skipCounts(tail, texts)
+		}
+		if !ok || len(tail) != 0 {
+			return dst, false, ErrCorrupt
+		}
+		var idx int
+		idx, found = b.present.DictFind(want)
+		code = uint32(idx)
+	}
 	if !found {
 		return dst, true, nil
 	}
@@ -5045,7 +5100,7 @@ func (b *Block) findDict(ref *ColumnRef, want []byte, dst []uint32) ([]uint32, b
 		return dst, false, err
 	}
 	from := len(dst)
-	dst, ok = b.findCode(dst, codes, uint32(code), int(size), ref.Count)
+	dst, ok = b.findCode(dst, codes, code, texts, ref.Count)
 	if !ok {
 		return dst[:from], false, ErrCorrupt
 	}

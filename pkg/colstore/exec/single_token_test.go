@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore/exec"
+	"github.com/lynxbase/lynxdb/pkg/colstore/part"
 	"github.com/lynxbase/lynxdb/pkg/colstore/tokenfilter"
 )
 
@@ -181,5 +182,152 @@ func TestSingleTokenPruningAndFindEqualExecution(t *testing.T) {
 	}
 	if res.Stats.ColumnsSkippedByToken != 16 {
 		t.Fatalf("any_error: ColumnsSkippedByToken = %d, want 16 (8 single-token cols * 2 blocks)", res.Stats.ColumnsSkippedByToken)
+	}
+}
+
+func BenchmarkSingleTokenAndOutlierPacked(b *testing.B) {
+	const (
+		blocks    = 4
+		blockRows = 16384
+		totalRows = blocks * blockRows
+		base32    = "abcdefghijklmnopqrstuvwxyz234567"
+		base58    = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+	)
+	rng := rand.New(rand.NewPCG(274, 2))
+	makeCIDv1 := func() string {
+		var buf [59]byte
+		copy(buf[:7], "bafyrei")
+		for i := 7; i < len(buf); i++ {
+			buf[i] = base32[rng.IntN(len(base32))]
+		}
+
+		return string(buf[:])
+	}
+	makeCIDv0 := func() string {
+		var buf [46]byte
+		buf[0], buf[1] = 'Q', 'm'
+		for i := 2; i < len(buf); i++ {
+			buf[i] = base58[rng.IntN(len(base58))]
+		}
+
+		return string(buf[:])
+	}
+	makeDIDPlc := func() string {
+		var buf [32]byte
+		copy(buf[:8], "did:plc:")
+		for i := 8; i < len(buf); i++ {
+			buf[i] = base32[rng.IntN(len(base32))]
+		}
+
+		return string(buf[:])
+	}
+
+	baseT := int64(1_700_000_000_000_000_000)
+	docs := make([][]byte, totalRows)
+	var targetCID, targetSubj, targetSpan, targetTrace string
+	for i := range totalRows {
+		ts := baseT + int64(i)*1_000_000
+		cid := makeCIDv1()
+		if i%200 == 17 {
+			cid = makeCIDv0()
+		}
+		// Pure lowercase CIDv1 with 0.5% shorter lowercase CIDv1 outliers.
+		subj := makeCIDv1()
+		if i%200 == 29 {
+			subj = "bafy" + subj[17:]
+		}
+		did := makeDIDPlc()
+		if i%250 == 11 {
+			did = fmt.Sprintf("did:web:node%02d.example.com", i%20)
+		}
+		span := fmt.Sprintf("%016x", rng.Uint64())
+		trace := fmt.Sprintf("%016x%016x", rng.Uint64(), rng.Uint64())
+		rkey := fmt.Sprintf("%019d", ts+int64(i%5))
+		if i == 1000 {
+			targetCID = cid
+			targetSubj = subj
+			targetSpan = span
+			targetTrace = trace
+		}
+		var body string
+		switch {
+		case i%2000 == 77:
+			body = fmt.Sprintf("fatal error timeout handling firehose commit seq=%d", i)
+		case i%3 == 0:
+			body = fmt.Sprintf("processed bluesky post create event seq=%d status=ok", i)
+		case i%3 == 1:
+			body = fmt.Sprintf("indexed repository record update seq=%d shard=%d", i, i%8)
+		default:
+			body = fmt.Sprintf("dispatched relay websocket frame seq=%d latency=4ms", i)
+		}
+		docs[i] = []byte(fmt.Sprintf(
+			`{"id":%d,"ts":%d,"cid":%q,"subject":%q,"did":%q,"span_id":%q,"trace_id":%q,"rkey":%q,"body":%q}`,
+			i, ts, cid, subj, did, span, trace, rkey, body,
+		))
+	}
+
+	tbl := buildTable(b, docs, "ts", layout{name: "bluesky_outliers", blockRows: blockRows, parts: 1})
+	snap := tbl.Snapshot()
+	defer snap.Release()
+
+	var u part.Usage
+	for _, h := range snap.Parts() {
+		if err := h.Part.AddUsage(&u, func(string) bool { return true }); err != nil {
+			b.Fatal(err)
+		}
+	}
+	sec := func(cu *part.ColumnUsage, k string) int64 {
+		if a := cu.Sections[k]; a != nil {
+			return a.Bytes
+		}
+
+		return 0
+	}
+	var packedB, idxB, filterB int64
+	for _, cu := range u.Columns {
+		packedB += sec(cu, "values.packed")
+		idxB += sec(cu, "index.directory") + sec(cu, "index.lists")
+		filterB += cu.FilterBytes
+	}
+	b.Logf("part_bytes=%d values.packed=%d word_index=%d col_filters=%d",
+		u.Bytes, packedB, idxB, filterB)
+
+	queries := []struct {
+		name   string
+		filter *exec.Expr
+	}{
+		{"match_subj_exact", exec.Match(str("subject"), tokenfilter.Word(targetSubj).IgnoreCase())},
+		{"match_cid_exact", exec.Match(str("cid"), tokenfilter.Word(targetCID).IgnoreCase())},
+		{"match_subj_miss_error", exec.Match(str("subject"), tokenfilter.Word("error").IgnoreCase())},
+		{"match_span_exact", exec.Match(str("span_id"), tokenfilter.Word(targetSpan).IgnoreCase())},
+		{"match_trace_exact", exec.Match(str("trace_id"), tokenfilter.Word(targetTrace).IgnoreCase())},
+		{"any_error", exec.MatchAny(tokenfilter.Word("error").IgnoreCase())},
+		{"any_subj_exact", exec.MatchAny(tokenfilter.Word(targetSubj).IgnoreCase())},
+	}
+
+	for _, q := range queries {
+		plan := &exec.Aggregate{
+			Input: &exec.Scan{Filter: q.filter},
+			Aggs:  []exec.Agg{{Name: "n", Func: exec.Count}},
+		}
+		b.Run(q.name, func(b *testing.B) {
+			if _, err := exec.Run(context.Background(), snap, plan, exec.Options{Workers: 1, Forgetful: true}); err != nil {
+				b.Fatal(err)
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			var last exec.Stats
+			for range b.N {
+				res, err := exec.Run(context.Background(), snap, plan, exec.Options{Workers: 1, Forgetful: true})
+				if err != nil {
+					b.Fatal(err)
+				}
+				last = res.Stats
+			}
+			b.ReportMetric(float64(last.WordsByText), "by_text")
+			b.ReportMetric(float64(last.WordsByFilter), "by_filter")
+			b.ReportMetric(float64(last.ColumnsSearched), "cols_searched")
+			b.ReportMetric(float64(last.ColumnsSkippedByToken), "cols_skipped")
+		})
 	}
 }

@@ -200,7 +200,7 @@ func (c *ColumnRef) SingleTokenBounds() (tokMin, tokMax int, charMask uint64, ok
 // MayHoldWords reports whether a SingleToken column may hold a value matching
 // the required folded whole words and/or folded token prefix. Returns true for
 // non-SingleToken columns.
-func (c *ColumnRef) MayHoldWords(words [][]byte, exact bool, prefix []byte) bool {
+func (c *ColumnRef) MayHoldWords(words [][]byte, prefix []byte) bool {
 	if !c.SingleToken() {
 		return true
 	}
@@ -241,8 +241,8 @@ func (c *ColumnRef) MayHoldWords(words [][]byte, exact bool, prefix []byte) bool
 
 // MayHoldMatch extends MayHoldWords with an exact-case substring check for
 // unanchored Substring patterns (e.g. contains(col, sub)).
-func (c *ColumnRef) MayHoldMatch(words [][]byte, exact bool, prefix, exactSub []byte) bool {
-	if !c.MayHoldWords(words, exact, prefix) {
+func (c *ColumnRef) MayHoldMatch(words [][]byte, prefix, exactSub []byte) bool {
+	if !c.MayHoldWords(words, prefix) {
 		return false
 	}
 	if len(exactSub) == 0 || !c.SingleToken() {

@@ -125,22 +125,22 @@ func TestSingleTokenMetadataSkipsWordIndexAndPagedAndTightensFilters(t *testing.
 	if lo, hi, mask, ok := spanRef.SingleTokenBounds(); !ok || lo != 16 || hi != 16 || mask&^0xFFFF != 0 {
 		t.Fatalf("span_id bounds = (%d, %d, %#x, %v)", lo, hi, mask, ok)
 	}
-	if spanRef.MayHoldWords([][]byte{[]byte("error")}, true, nil) {
+	if spanRef.MayHoldWords([][]byte{[]byte("error")}, nil) {
 		t.Fatal("span_id should reject 5-byte 'error'")
 	}
-	if spanRef.MayHoldWords([][]byte{[]byte("0123456789abcdefg"[:16])}, true, nil) != true {
+	if spanRef.MayHoldWords([][]byte{[]byte("0123456789abcdefg"[:16])}, nil) != true {
 		t.Fatal("span_id should admit 16-byte lowercase hex")
 	}
-	if spanRef.MayHoldWords([][]byte{[]byte("0123456789abcdez")}, true, nil) {
+	if spanRef.MayHoldWords([][]byte{[]byte("0123456789abcdez")}, nil) {
 		t.Fatal("span_id should reject 16-byte word containing 'z'")
 	}
-	if spanRef.MayHoldWords([][]byte{[]byte("aaaa"), []byte("bbbb")}, false, nil) {
+	if spanRef.MayHoldWords([][]byte{[]byte("aaaa"), []byte("bbbb")}, nil) {
 		t.Fatal("span_id should reject multi-token query")
 	}
-	if spanRef.MayHoldMatch(nil, false, nil, []byte("abc-def")) {
+	if spanRef.MayHoldMatch(nil, nil, []byte("abc-def")) {
 		t.Fatal("span_id should reject substring with separator '-'")
 	}
-	if spanRef.MayHoldMatch(nil, false, nil, []byte("ABCD")) {
+	if spanRef.MayHoldMatch(nil, nil, []byte("ABCD")) {
 		t.Fatal("span_id (exactLower) should reject uppercase ExactSubstring")
 	}
 
@@ -161,7 +161,7 @@ func TestSingleTokenMetadataSkipsWordIndexAndPagedAndTightensFilters(t *testing.
 	if !mixedRef.SingleToken() || mixedRef.SingleTokenLower() {
 		t.Fatalf("mixed_tok: SingleToken=%v SingleTokenLower=%v, want (true, false)", mixedRef.SingleToken(), mixedRef.SingleTokenLower())
 	}
-	if !mixedRef.MayHoldMatch(nil, false, nil, []byte("AbC")) {
+	if !mixedRef.MayHoldMatch(nil, nil, []byte("AbC")) {
 		t.Fatal("mixed_tok should admit uppercase ExactSubstring 'AbC'")
 	}
 
@@ -469,7 +469,6 @@ func TestSingleTokenSkipsTokenFilterProbeIO(t *testing.T) {
 	fp := FilterProbe{
 		Hashes: pat.Tokens(nil),
 		Words:  pat.AppendTokenWords(nil),
-		Exact:  true,
 	}
 
 	src.resetStats()
@@ -488,5 +487,130 @@ func TestSingleTokenSkipsTokenFilterProbeIO(t *testing.T) {
 	}
 	if gets, _, _, bytesRead, _ := src.stats(); gets != 0 || bytesRead != 0 {
 		t.Fatalf("filter probes performed %d remote reads (%d bytes), want 0", gets, bytesRead)
+	}
+}
+
+func TestFindTimedBase32OverflowAndRemoteDictMissIO(t *testing.T) {
+	t.Parallel()
+	const rows = 512
+	// Base32-sortable 13-char Bluesky TID alphabet (radixBits=5, headDigits=13 -> 65 bits, over=1).
+	const b32 = "234567abcdefghijklmnopqrstuvwxyz"
+	encodeTID := func(u uint64) string {
+		var buf [13]byte
+		for i := 12; i >= 0; i-- {
+			buf[i] = b32[u&31]
+			u >>= 5
+		}
+
+		return string(buf[:])
+	}
+
+	baseT := int64(1_700_000_000_000_000)
+	batch := shred.NewBatch(shred.Options{})
+	var sampleConforming string
+	var overflowTID string
+	for r := range rows {
+		tsUs := baseT + int64(r)*1000
+		batch.Times = append(batch.Times, tsUs*1000)
+		// Real ATProto TID layout: (unix_micros << 10) | clockID -> 63 bits in 13 base32 chars (65 bits, over=1).
+		tid := encodeTID((uint64(tsUs) << 10) | uint64((r*37)&1023))
+		if r == 10 {
+			sampleConforming = tid
+			// Flip bit 4 of the first 5-bit digit (bit 64 -> +16 mod 32):
+			// same low 60 bits, different top char so naive parsing wraps to identical uint64.
+			b := []byte(tid)
+			topIdx := strings.IndexByte(b32, b[0])
+			b[0] = b32[topIdx^16]
+			overflowTID = string(b)
+		}
+		if r == 20 {
+			// Store one real overflow TID (must be encoded as an exception).
+			tid = overflowTID
+		}
+		batch.Col("rkey", vec.KindString).AppendBytes(r, []byte(tid))
+		// Variable-length repeating dict (non-packed encDict) + fixed-length dict (packed encDict).
+		k := r % 20
+		batch.Col("svc", vec.KindString).AppendBytes(r, []byte(fmt.Sprintf("service%02d%s", k, strings.Repeat("x", k%11))))
+		batch.Col("code", vec.KindString).AppendBytes(r, []byte(fmt.Sprintf("code%012x", k)))
+	}
+	batch.Rows = rows
+
+	var buf bytes.Buffer
+	w := NewWriter(&buf, Options{Ordered: true, NoTokenFilter: true})
+	if err := w.WriteBatch(batch); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	raw := buf.Bytes()
+	p, err := Open(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var b Block
+	if err := p.OpenBlock(0, &b); err != nil {
+		t.Fatal(err)
+	}
+	defer b.Release()
+
+	rkeyID, _ := p.PathID("rkey")
+	rkeyRef, _ := b.Column(rkeyID, vec.KindString)
+	if !rkeyRef.Timed() {
+		t.Fatalf("rkey: expected encTimed, got enc=%d", rkeyRef.enc)
+	}
+	// Searching for sampleConforming must match ONLY row 10, never row 20.
+	got, ok, err := b.FindEqual(rkeyRef, []byte(sampleConforming), nil)
+	if err != nil || !ok || !slices.Equal(got, []uint32{10}) {
+		t.Fatalf("FindEqual(%q) = (%v,%v,%v), want ([10],true,nil)", sampleConforming, got, ok, err)
+	}
+	if int(b.d.timed.radixBits)*b.d.timed.headDigits <= 64 {
+		t.Fatalf("expected radixBits*headDigits > 64, got %d*%d (from=%d to=%d)",
+			b.d.timed.radixBits, b.d.timed.headDigits, b.d.timed.from, b.d.timed.to)
+	}
+	// Searching for overflowTID (which wraps mod 2^64 to sampleConforming's head)
+	// must match ONLY row 20 (exception), NEVER row 10!
+	got, ok, err = b.FindEqual(rkeyRef, []byte(overflowTID), nil)
+	if err != nil || !ok || !slices.Equal(got, []uint32{20}) {
+		t.Fatalf("FindEqual(overflow %q) = (%v,%v,%v), want ([20],true,nil)", overflowTID, got, ok, err)
+	}
+	// Searching for an absent overflow TID wrapping to row 11 must return empty!
+	tid11 := []byte(encodeTID((uint64(baseT+11*1000) << 10) | uint64((11*37)&1023)))
+	tid11[0] = b32[strings.IndexByte(b32, tid11[0])^16]
+	got, ok, err = b.FindEqual(rkeyRef, tid11, nil)
+	if err != nil || !ok || len(got) != 0 {
+		t.Fatalf("FindEqual(absent overflow %q) = (%v,%v,%v), want ([],true,nil)", tid11, got, ok, err)
+	}
+
+	// Verify remote FindEqual on encDict (both non-packed and packed) reads only
+	// headSpan (not codes) when want is absent.
+	src := newMockRemoteSource(raw, remoteS3Policy())
+	rp, err := OpenSource(t.Context(), src, p.TailHint())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rp.Close() }()
+	var rb Block
+	if err := rp.OpenBlock(0, &rb); err != nil {
+		t.Fatal(err)
+	}
+	defer rb.Release()
+
+	for _, colName := range []string{"svc", "code"} {
+		cid, _ := rp.PathID(colName)
+		cref, _ := rb.Column(cid, vec.KindString)
+		if !cref.Dict() {
+			t.Fatalf("%s: expected encDict", colName)
+		}
+		src.resetStats()
+		got, ok, err := rb.FindEqual(cref, []byte("absentvalue00000"), nil)
+		if err != nil || !ok || len(got) != 0 {
+			t.Fatalf("%s remote miss: got (%v,%v,%v)", colName, got, ok, err)
+		}
+		_, _, _, bytesRead, _ := src.stats()
+		if bytesRead > int64(cref.head) {
+			t.Fatalf("%s remote FindEqual miss read %d bytes > head %d (chunk %d); codes should not be fetched",
+				colName, bytesRead, cref.head, cref.length)
+		}
 	}
 }

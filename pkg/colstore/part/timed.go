@@ -2010,7 +2010,17 @@ func (b *Block) findTimed(ref *ColumnRef, want []byte, dst []uint32) ([]uint32, 
 		for d, c := range v.alphabet {
 			digit[c] = uint8(d)
 		}
-		wantHead, fitsShape = parseTimedDigits(want[v.from:v.from+v.headDigits], &digit, v.radixBits)
+		if v.radixBits != 0 {
+			if over := int(v.radixBits)*v.headDigits - 64; over > 0 {
+				top := digit[want[v.from]]
+				if top == 0xFF || int(top)>>(int(v.radixBits)-over) != 0 {
+					fitsShape = false
+				}
+			}
+		}
+		if fitsShape {
+			wantHead, fitsShape = parseTimedDigits(want[v.from:v.from+v.headDigits], &digit, v.radixBits)
+		}
 		if fitsShape {
 			per := v.tailDigits()
 			for at := v.from + v.headDigits; at < v.to; at += per {

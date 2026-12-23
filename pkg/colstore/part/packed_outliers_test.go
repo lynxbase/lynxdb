@@ -531,4 +531,76 @@ func TestPackedOutliersCorruptTrailersRejected(t *testing.T) {
 	if _, err := readSymbols(nil, badRange, len(payload), &s); !errors.Is(err, ErrCorrupt) {
 		t.Fatalf("out-of-range excIdx: err=%v, want ErrCorrupt", err)
 	}
+
+	// Nested blobPacked inside exception trailer must be rejected as ErrCorrupt.
+	badNested := bytes.Clone(body)
+	excBlobOff := idxOff + 2*2
+	h, hn := binary.Uvarint(badNested[excBlobOff:])
+	nestedHead := binary.AppendUvarint(nil, (h&^3)|blobPacked)
+	if len(nestedHead) == hn {
+		copy(badNested[excBlobOff:], nestedHead)
+		if _, err := readSymbols(nil, badNested, len(payload), &s); !errors.Is(err, ErrCorrupt) {
+			t.Fatalf("nested blobPacked in excBlob: err=%v, want ErrCorrupt", err)
+		}
+	}
+}
+
+func TestPackedUniformOverMaxPackedSlotsAndWeighNoIncompatLeak(t *testing.T) {
+	t.Parallel()
+	// Uniform > maxPackedSlots (65536) must still use standard blobPacked
+	// without setting IncompatPackedExceptions.
+	const bigN = maxPackedSlots + 16
+	lens := make([]int64, bigN)
+	for i := range lens {
+		lens[i] = 16
+	}
+	stride, nonEmpty, lenOut := modalLength(lens)
+	if stride != 16 || nonEmpty != bigN || lenOut != 0 {
+		t.Fatalf("modalLength(>65536 uniform) = (%d,%d,%d), want (16,%d,0)", stride, nonEmpty, lenOut, bigN)
+	}
+	lens[0] = 10 // non-uniform over maxPackedSlots cannot use uint16 exception indices
+	stride, _, _ = modalLength(lens)
+	if stride != 0 {
+		t.Fatalf("modalLength(>65536 non-uniform) = %d, want 0", stride)
+	}
+
+	// Dry-run weigh() on an outlier-packable column chosen for encShared must
+	// not leak IncompatPackedExceptions onto a part with zero packedExceptions.
+	rng := rand.New(rand.NewPCG(77, 88))
+	vals := make([]string, 128)
+	for i := range vals {
+		vals[i] = makeCIDv1(rng)
+	}
+	vals[0] = makeCIDv0(rng) // length+alphabet outlier that makes block-local dict use packedExceptions
+
+	var buf bytes.Buffer
+	w := NewWriter(&buf, Options{Ordered: true, Dictionary: true, NoTokenFilter: true})
+	const blkRows = 2048
+	for blk := range 3 {
+		batch := shred.NewBatch(shred.Options{})
+		for r := range blkRows {
+			batch.Times = append(batch.Times, int64(blk*blkRows+r)*1000)
+			batch.Col("cid", vec.KindString).AppendBytes(r, []byte(vals[r%len(vals)]))
+		}
+		batch.Rows = blkRows
+		if err := w.WriteBatch(batch); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	p, err := Open(buf.Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var b Block
+	if err := p.OpenBlock(0, &b); err != nil {
+		t.Fatal(err)
+	}
+	cidID, _ := p.PathID("cid")
+	ref, _ := b.Column(cidID, vec.KindString)
+	if ref.Shared() && p.IncompatFlags()&IncompatPackedExceptions != 0 {
+		t.Fatalf("IncompatPackedExceptions leaked by dry-run weigh() on encShared column: %#x", p.IncompatFlags())
+	}
 }
