@@ -551,7 +551,8 @@ func parseHTTP1StatusCode(line []byte) (int, bool) {
 	if sp < 0 || sp+4 > len(line) {
 		return 0, false
 	}
-	c0, c1, c2 := line[sp+1], line[sp+2], line[sp+3]
+	digits := line[sp+1 : sp+4]
+	c0, c1, c2 := digits[0], digits[1], digits[2]
 	if c0 < '0' || c0 > '9' || c1 < '0' || c1 > '9' || c2 < '0' || c2 > '9' {
 		return 0, false
 	}
@@ -560,16 +561,14 @@ func parseHTTP1StatusCode(line []byte) (int, bool) {
 }
 
 func trimASCIISpaceBytes(b []byte) []byte {
-	start := 0
-	for start < len(b) && (b[start] == ' ' || b[start] == '\t') {
-		start++
+	for len(b) > 0 && (b[0] == ' ' || b[0] == '\t') {
+		b = b[1:]
 	}
-	end := len(b)
-	for end > start && (b[end-1] == ' ' || b[end-1] == '\t') {
-		end--
+	for len(b) > 0 && (b[len(b)-1] == ' ' || b[len(b)-1] == '\t') {
+		b = b[:len(b)-1]
 	}
 
-	return b[start:end]
+	return b
 }
 
 func parsePositiveInt64Bytes(b []byte) (int64, error) {
@@ -595,8 +594,11 @@ func asciiEqualFold(b []byte, lowerLiteral string) bool {
 	if len(b) != len(lowerLiteral) {
 		return false
 	}
-	for i := range len(b) {
-		c := b[i]
+	if len(b) == 0 {
+		return true
+	}
+	_ = lowerLiteral[len(b)-1]
+	for i, c := range b {
 		if c >= 'A' && c <= 'Z' {
 			c += 'a' - 'A'
 		}
