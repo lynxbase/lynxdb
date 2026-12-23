@@ -2,6 +2,7 @@ package part
 
 import (
 	"cmp"
+	"hash/crc32"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -41,6 +42,8 @@ type colEncodeResult struct {
 	ngChars      tokenfilter.ByteMask
 	idxFrom      int
 	idxTo        int
+	pfFrom       int
+	pfTo         int
 }
 
 func columnWeight(c *shred.Column) int {
@@ -315,7 +318,12 @@ func (w *Writer) writeColumnsParallel(b *shred.Batch, cols []*shred.Column, rows
 			ic := &wk.ix.cols[res.ixColIdx]
 			ent := &wk.ents[ic.ent]
 			budget := preIndexBlockLen / indexShare * int(ent.length) / max(indexedTextLen, 1)
-			idxBytes := wk.columnIndex(ic, budget)
+			idxBytes, pfBytes := wk.columnIndex(ic, budget)
+			if len(pfBytes) > 0 {
+				res.pfFrom = len(wk.ix.pageFilterBuf)
+				wk.ix.pageFilterBuf = append(wk.ix.pageFilterBuf, pfBytes...)
+				res.pfTo = len(wk.ix.pageFilterBuf)
+			}
 			if len(idxBytes) == 0 {
 				return
 			}
@@ -366,6 +374,9 @@ func (w *Writer) writeColumnsParallel(b *shred.Batch, cols []*shred.Column, rows
 	releaseHelpers()
 
 	finalLen := preIndexBlockLen
+	for tIdx := range results {
+		finalLen += results[tIdx].pfTo - results[tIdx].pfFrom
+	}
 	if cap(w.block) < finalLen {
 		grown := make([]byte, len(w.block), max(finalLen, cap(w.block)+cap(w.block)/2))
 		copy(grown, w.block)
@@ -379,7 +390,27 @@ func (w *Writer) writeColumnsParallel(b *shred.Batch, cols []*shred.Column, rows
 		wk := &workers[res.worker]
 		ent := wk.ents[res.entIdx]
 		ent.off = uint32(len(w.block))
-		w.block = append(w.block, wk.block[res.chunkFrom:res.chunkTo]...)
+		if res.pfTo > res.pfFrom {
+			pf := wk.ix.pageFilterBuf[res.pfFrom:res.pfTo]
+			pfLen := uint32(len(pf))
+			front := int(ent.front)
+			w.block = append(w.block, wk.block[res.chunkFrom:res.chunkFrom+front]...)
+			w.block = append(w.block, pf...)
+			w.block = append(w.block, wk.block[res.chunkFrom+front:res.chunkTo]...)
+			ent.flags |= flagPageFilter
+			ent.front += pfLen
+			ent.frontCRC = crc32.Update(ent.frontCRC, castagnoli, pf)
+			ent.length += pfLen
+			if ent.enc == encDict {
+				ent.head += pfLen
+				ent.headCRC = crc32.Checksum(w.block[ent.off:ent.off+ent.head], castagnoli)
+			} else {
+				ent.crc = crc32.Checksum(w.block[ent.off:ent.off+ent.length], castagnoli)
+			}
+			w.hasPageFilter = true
+		} else {
+			w.block = append(w.block, wk.block[res.chunkFrom:res.chunkTo]...)
+		}
 		if res.idxTo > res.idxFrom {
 			idxBytes := wk.stats[res.idxFrom:res.idxTo]
 			w.stageBlockWordIndex(&ent, idxBytes)

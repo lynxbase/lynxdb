@@ -38,8 +38,11 @@ const (
 	// directories and list sections live in contiguous GroupWordDirs and
 	// GroupWordLists runs behind each FilterGroup instead of inside chunks.
 	IncompatGroupWordIndex uint64 = 1 << 3
+	// IncompatPageFilter marks parts containing flagPageFilter paged columns
+	// whose chunk fronts end with an unlisted-token page-mask filter.
+	IncompatPageFilter uint64 = 1 << 4
 
-	supportedIncompatFlags = IncompatPartDict | IncompatZstdFooter | IncompatGroupWordIndex
+	supportedIncompatFlags = IncompatPartDict | IncompatZstdFooter | IncompatGroupWordIndex | IncompatPageFilter
 )
 
 // Compatible feature flags stored in trailer bytes [24..32). Older v1 readers
