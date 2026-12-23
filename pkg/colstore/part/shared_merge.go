@@ -13,11 +13,34 @@ import (
 // path: the chunks and values of the blocks that store the strings
 // themselves, and the values of those that store codes.
 type pathShare struct {
-	path                              string
-	ownBytes, ownValues, sharedValues uint64
-	ownBlocks, residualBlocks         int
-	maxCount                          int
-	starved                           bool
+	path                                  string
+	ownBytes, ownValues, sharedValues     uint64
+	ownDictHead, ownDictMax, ownDictIndex uint64
+	ownFlatGain                           uint64
+	ownBlocks, residualBlocks             int
+	maxCount                              int
+	starved                               bool
+}
+
+// worthTrying reports whether a column that no source part shares yet holds
+// enough values and potentially reclaimable bytes to justify sampling it.
+// Chunks averaging at least minFlatValue bytes per value pass as before;
+// columns stored in block dictionaries also pass when their repeated
+// dictionary payloads (plus any eliminated word indexes and flat chunks) can
+// cover at least one part in sharedGain of their stored size.
+func (sh *pathShare) worthTrying() bool {
+	if sh.ownValues < minSharedValues {
+		return false
+	}
+	if sh.ownBytes >= minFlatBytes && sh.ownBytes >= minFlatValue*sh.ownValues {
+		return true
+	}
+	if sh.ownDictHead == 0 {
+		return false
+	}
+	saved := sh.ownDictHead - sh.ownDictMax + sh.ownDictIndex + sh.ownFlatGain
+
+	return saved >= minFlatBytes/sharedGain && saved*sharedGain >= sh.ownBytes
 }
 
 // sharedBuf holds a column of a merge cursor's block that the output
@@ -130,10 +153,26 @@ func (m *merger) planShared() error {
 						}
 					}
 				} else {
-					sh.ownBytes += uint64(ref.length) + uint64(ref.index)
+					size := uint64(ref.length) + uint64(ref.index)
+					sh.ownBytes += size
 					sh.ownValues += uint64(ref.Count)
 					sh.ownBlocks++
 					sh.maxCount = max(sh.maxCount, ref.Count)
+					inlinePres := uint64(0)
+					if ref.hasInlinePresence() {
+						inlinePres = uint64(ref.presence)
+					}
+					switch ref.enc {
+					case encDict:
+						head := uint64(ref.head) - inlinePres
+						sh.ownDictHead += head
+						sh.ownDictMax = max(sh.ownDictMax, head)
+						sh.ownDictIndex += uint64(ref.index)
+					case encFlat:
+						if body := size - inlinePres; body > uint64(ref.Count) {
+							sh.ownFlatGain += body - uint64(ref.Count)
+						}
+					}
 				}
 			}
 		}
@@ -143,9 +182,7 @@ func (m *merger) planShared() error {
 		if sh.starved || sh.path == TimePath || m.w.isKey(sh.path) {
 			continue
 		}
-		// Chunks of a few bytes a value are timed or of few values, which
-		// codes do not beat.
-		if sh.sharedValues == 0 && (sh.ownValues < minSharedValues || sh.ownBytes < minFlatBytes || sh.ownBytes < minFlatValue*sh.ownValues) {
+		if sh.sharedValues == 0 && !sh.worthTrying() {
 			continue
 		}
 		// A column that a merge found not worth sharing is looked at again
@@ -482,7 +519,7 @@ func (m *merger) gather(sp *sharedPlan, sh *pathShare) (ok, dilution bool, err e
 
 				return false, false, nil
 			}
-			if !sp.take(gw.part, gw.block, col, ref.Count) {
+			if !sp.take(gw.part, gw.block, col, ref.Count, &m.dictSeen) {
 				return false, false, nil
 			}
 			if pass == 0 {
@@ -509,7 +546,7 @@ func (m *merger) gather(sp *sharedPlan, sh *pathShare) (ok, dilution bool, err e
 			}
 		}
 	}
-	if introduce && uint64(set.len())*sharedGain > sh.ownValues*(sharedGain-1) {
+	if introduce && (set.len() <= maxCounted || uint64(set.len())*sharedGain > sh.ownValues*(sharedGain-1)) {
 		return false, false, nil
 	}
 	// seal builds order and rank (two uint32s) and radix sorts two
@@ -983,7 +1020,8 @@ func (sp *sharedPlan) promising(sh *pathShare, seen [][2]uint64) bool {
 	if sp.layout.lead == dictLeadCompact {
 		entry += 0.25
 	}
-	room := float64(sh.ownBytes)*(sharedGain-1)/sharedGain - all*float64(bits.Len64(sh.ownValues))/8
+	codeBits := bits.Len64(max(uint64(math.Ceil(strings)), 2) - 1)
+	room := float64(sh.ownBytes)*(sharedGain-1)/sharedGain - all*float64(codeBits)/8
 
 	return strings*entry <= room*1.25
 }
@@ -1236,7 +1274,7 @@ func (c *mergeCursor) decodeShared(j int, sp *sharedPlan) (*sharedBuf, error) {
 // take adds the count values of col, the strings of block b of the part
 // src, decoded by value, to the set of the plan and notes the number of
 // each; it reports whether the set had room.
-func (sp *sharedPlan) take(src *Part, b int, col *vec.Column, count int) bool {
+func (sp *sharedPlan) take(src *Part, b int, col *vec.Column, count int, seenBuf *[]uint8) bool {
 	sp.numbersAt[blockKey{src, b}] = len(sp.numbers)
 	set := sp.set
 	if col.Layout == vec.Flat {
@@ -1270,7 +1308,9 @@ func (sp *sharedPlan) take(src *Part, b int, col *vec.Column, count int) bool {
 			sp.numbers = append(sp.numbers, num)
 		}
 	} else {
-		seen := make([]uint8, entries)
+		seen := grow(*seenBuf, entries)
+		clear(seen)
+		*seenBuf = seen
 		for i := 0; i < count; i++ {
 			code := col.Code(i)
 			num := sp.numbers[at+code]

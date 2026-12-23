@@ -47,12 +47,13 @@ const (
 	// again of sharing a column that it found not worth it, unless a part
 	// holds twice as many of its values.
 	shareSkip = 16
-	// minFlatValue is the bytes a value that a column takes in the forms of
-	// single blocks from which a merge thinks of sharing it: the codes
-	// alone take two or three.
+	// minFlatValue is the bytes a value that a column without enough
+	// block-dictionary overhead takes in single-block forms from which a
+	// merge thinks of sharing it.
 	minFlatValue = 4
 	// minFlatBytes is the least such bytes of a column in the parts of a
-	// merge for the same.
+	// merge for the same; block-dictionary columns require at least one
+	// part in sharedGain of this in reclaimable dictionary bytes.
 	minFlatBytes = 64 << 10
 	// setAhead is how many times the strings of the values looked at first
 	// a set makes room for at once.
