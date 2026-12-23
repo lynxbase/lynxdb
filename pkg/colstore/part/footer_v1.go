@@ -51,8 +51,12 @@ const (
 	// IncompatPackedExceptions marks parts containing blobPacked sections with
 	// packedExceptions (0x80) outlier trailers.
 	IncompatPackedExceptions uint64 = 1 << 7
+	// IncompatSharedWordIndex marks parts whose filter groups include a
+	// co-located (noPath, 0) small-column WordIndex in GroupWordDirs /
+	// GroupWordLists, with per-block locators in SEC_SHARED_WORDS.
+	IncompatSharedWordIndex uint64 = 1 << 8
 
-	supportedIncompatFlags = IncompatPartDict | IncompatZstdFooter | IncompatGroupWordIndex | IncompatPageFilter | IncompatSharedResidual | IncompatCompactDictExceptions | IncompatPackedExceptions
+	supportedIncompatFlags = IncompatPartDict | IncompatZstdFooter | IncompatGroupWordIndex | IncompatPageFilter | IncompatSharedResidual | IncompatCompactDictExceptions | IncompatPackedExceptions | IncompatSharedWordIndex
 )
 
 // Compatible feature flags stored in trailer bytes [24..32). Older v1 readers
@@ -121,6 +125,7 @@ const (
 	secNumRanges    uint16 = 0x0009
 	secRecent       uint16 = 0x000A
 	secColumnKinds  uint16 = 0x000B
+	secSharedWords  uint16 = 0x000C
 
 	// hotTailMaxBytes caps EOF - dirsOff for which hotTailOff starts at dirsOff
 	// so a single ranged GET brings dirs and footer together.
@@ -135,12 +140,13 @@ const (
 	maxFooterSectionBytes = 64 << 20
 
 	// Minimum raw payload sizes before Zstd-compressing eligible TLV sections.
-	footerPathsZstdMin      = 16 << 10
-	footerSortKeyZstdMin    = 32 << 10
-	footerFiltersZstdMin    = 4 << 10
-	footerCountsZstdMin     = 4 << 10
-	footerNumRangesZstdMin  = 4 << 10
-	footerTimeCountsZstdMin = minCompressSize
+	footerPathsZstdMin       = 16 << 10
+	footerSortKeyZstdMin     = 32 << 10
+	footerFiltersZstdMin     = 4 << 10
+	footerCountsZstdMin      = 4 << 10
+	footerNumRangesZstdMin   = 4 << 10
+	footerSharedWordsZstdMin = 4 << 10
+	footerTimeCountsZstdMin  = minCompressSize
 
 	// validColumnKindsMask covers vec.KindNull (1) through vec.KindVariant (6).
 	validColumnKindsMask uint8 = (1 << (vec.KindVariant + 1)) - (1 << vec.KindNull)
@@ -379,7 +385,7 @@ func parseSectionTable(footer []byte, dst []sectionDesc) ([]sectionDesc, error) 
 		} else if uint64(d.rawLen) > maxFooterSectionBytes {
 			return nil, ErrCorrupt
 		}
-		if d.id >= secPaths && d.id <= secColumnKinds {
+		if d.id >= secPaths && d.id <= secSharedWords {
 			bit := uint32(1) << d.id
 			if seenKnown&bit != 0 {
 				return nil, ErrCorrupt
@@ -609,6 +615,8 @@ func footerRegionName(id uint16) string {
 		return "footer.recent"
 	case secColumnKinds:
 		return "footer.column_kinds"
+	case secSharedWords:
+		return "footer.shared_words"
 	default:
 		return "footer.other"
 	}

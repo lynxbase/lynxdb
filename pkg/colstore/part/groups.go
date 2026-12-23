@@ -40,9 +40,15 @@ func (w *Writer) encodeGroups(c *indexColumn, order []int32, most int) (index []
 	values := c.values
 	at := grow(g.valAt, values+1)
 	clear(at)
+	hasAllRows := false
 	for _, i := range byWord {
 		t := &ix.tokens[i]
-		for _, v := range ix.postings[t.at : t.at+t.n] {
+		if t.rows == uint32(values) {
+			hasAllRows = true
+
+			continue
+		}
+		for _, v := range w.groupPostings(t) {
 			at[v+1]++
 		}
 	}
@@ -53,13 +59,18 @@ func (w *Writer) encodeGroups(c *indexColumn, order []int32, most int) (index []
 	copy(fill, at[:values])
 	for j, i := range byWord {
 		t := &ix.tokens[i]
-		for _, v := range ix.postings[t.at : t.at+t.n] {
+		if t.rows == uint32(values) {
+			continue
+		}
+		for _, v := range w.groupPostings(t) {
 			words[fill[v]] = uint32(j)
 			fill[v]++
 		}
 	}
 	// Values with the same words share a group, found by a hash of them
-	// and an equal list.
+	// and an equal list. Words present in every value (t.rows == values)
+	// cannot split two values and are omitted from valWords/hashing; rows
+	// holding only those words share emptyGroup instead of group 0.
 	size := 1 << bits.Len(uint(2*values+1))
 	slots := grow(g.slots, size)
 	for i := range slots {
@@ -67,10 +78,25 @@ func (w *Writer) encodeGroups(c *indexColumn, order []int32, most int) (index []
 	}
 	mask := uint64(size - 1)
 	rep, groupOf := append(g.rep[:0], 0), grow(g.valGroup, values)
+	var emptyGroup uint32
 	for v := range values {
 		ws := words[at[v]:at[v+1]]
 		if len(ws) == 0 {
-			groupOf[v] = 0
+			if !hasAllRows {
+				groupOf[v] = 0
+
+				continue
+			}
+			if emptyGroup == 0 {
+				if len(rep) == most {
+					g.valAt, g.valWords, g.fill, g.slots, g.rep, g.valGroup = at, words, fill, slots, rep, groupOf
+
+					return nil, 0, false
+				}
+				emptyGroup = uint32(len(rep))
+				rep = append(rep, uint32(v))
+			}
+			groupOf[v] = emptyGroup
 
 			continue
 		}
@@ -112,6 +138,13 @@ func (w *Writer) encodeGroups(c *indexColumn, order []int32, most int) (index []
 			listAt[j+1]++
 		}
 	}
+	if hasAllRows {
+		for j, i := range byWord {
+			if ix.tokens[i].rows == uint32(values) {
+				listAt[j+1] = uint32(groups - 1)
+			}
+		}
+	}
 	for j := range byWord {
 		listAt[j+1] += listAt[j]
 	}
@@ -123,6 +156,17 @@ func (w *Writer) encodeGroups(c *indexColumn, order []int32, most int) (index []
 		for _, j := range words[at[r]:at[r+1]] {
 			glists[fill[j]] = uint32(k)
 			fill[j]++
+		}
+	}
+	if hasAllRows {
+		for j, i := range byWord {
+			if ix.tokens[i].rows == uint32(values) {
+				dst := glists[fill[j] : fill[j]+uint32(groups-1)]
+				for k := range dst {
+					dst[k] = uint32(k + 1)
+				}
+				fill[j] += uint32(groups - 1)
+			}
 		}
 	}
 	forms, sizes := g.forms[:0], g.sizes[:0]
@@ -184,7 +228,7 @@ func (w *Writer) encodeGroups(c *indexColumn, order []int32, most int) (index []
 			clear(codesRaw)
 			for v := range values {
 				row := v
-				if c.col.Sparse {
+				if c.col != nil && c.col.Sparse {
 					row = c.col.Row(v)
 				}
 				setBits(codesRaw, row*int(width), uint64(groupOf[v]), width)
@@ -212,7 +256,7 @@ func (w *Writer) encodeGroups(c *indexColumn, order []int32, most int) (index []
 	data = append(data, make([]byte, codesBytes)...)
 	for v := range values {
 		row := v
-		if c.col.Sparse {
+		if c.col != nil && c.col.Sparse {
 			row = c.col.Row(v)
 		}
 		setBits(data[codes:], row*int(width), uint64(groupOf[v]), width)

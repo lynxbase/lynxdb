@@ -1254,6 +1254,9 @@ func (w *Writer) encodeShared(ent *dirEntry, c *shred.Column, sp *sharedPlan) bo
 		ent.enc = encShared
 		w.noSum(ent.pathID)
 		w.mergedSharedBounds(ent, sp, codes, !w.opts.NoTokenFilter)
+		if !w.wordless && w.collectsSmall() && n*sp.layout.stride < w.columnBytes {
+			w.smallMergedCol, w.smallMergedPairs, w.smallMergedOK = w.addSmallMergedShared(c, sp, codes)
+		}
 		sp.block, sp.local, sp.from = sp.block[:0], sp.local[:0], sp.from[:0]
 		sp.resData, sp.resOffs = sp.resData[:0], sp.resOffs[:0]
 
@@ -1283,6 +1286,10 @@ func (w *Writer) encodeShared(ent *dirEntry, c *shred.Column, sp *sharedPlan) bo
 		}
 		acc.apply(ent)
 		stAcc.apply(ent)
+		if !w.wordless && w.collectsSmall() && n*sp.layout.stride < w.columnBytes {
+			w.smallMergedCol, w.smallMergedPairs = w.addSmallMergedAllResidual(c, sp)
+			w.smallMergedOK = true
+		}
 		sp.block, sp.local, sp.from = sp.block[:0], sp.local[:0], sp.from[:0]
 		sp.resData, sp.resOffs = sp.resData[:0], sp.resOffs[:0]
 
@@ -1306,6 +1313,9 @@ func (w *Writer) encodeShared(ent *dirEntry, c *shred.Column, sp *sharedPlan) bo
 	w.hasSharedResidual = true
 	w.noSum(ent.pathID)
 	w.mergedSharedBounds(ent, sp, codes, !w.opts.NoTokenFilter)
+	if !w.wordless && w.collectsSmall() && n*sp.layout.stride < w.columnBytes {
+		w.smallMergedCol, w.smallMergedPairs, w.smallMergedOK = w.addSmallMergedShared(c, sp, codes)
+	}
 	sp.block, sp.local, sp.from = sp.block[:0], sp.local[:0], sp.from[:0]
 	sp.resData, sp.resOffs = sp.resData[:0], sp.resOffs[:0]
 

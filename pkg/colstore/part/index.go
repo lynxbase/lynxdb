@@ -379,7 +379,7 @@ func (ix *indexBuffers) held() int {
 		int(unsafe.Sizeof(wordRep{}))*cap(ix.reps) + int(unsafe.Sizeof(wordSlot{}))*(cap(ix.wordSet.slots)+cap(ix.wordSet.extra)) +
 		8*cap(ix.keyHashes) + 8*cap(ix.pageCuts) + cap(ix.lastPage) +
 		cap(ix.pageFilter) + cap(ix.pageFilterBuf) + int(unsafe.Sizeof(stagedPageFilter{}))*cap(ix.pageFilterRefs) +
-		8*cap(ix.wordSet.keys) + 8*cap(ix.wordSet.overflowPrefixes) + cap(ix.words) +
+		8*cap(ix.wordSet.keys) + 8*cap(ix.wordSet.overflowPrefixes) + 4*cap(ix.wordSet.dirty) + cap(ix.words) +
 		int(unsafe.Sizeof(rankKey{}))*cap(ix.rankKeys) +
 		cap(ix.lists) + cap(ix.encoded) + cap(ix.section) + cap(ix.index) + cap(ix.tail) + cap(ix.foldBuf) +
 		cap(ix.secOf) + cap(ix.wordSec) +
@@ -442,8 +442,20 @@ func (w *Writer) addTokens(text []byte) {
 	}
 	n := len(ix.pairTokens)
 	ix.pairTokens = w.addWords(&ix.wordSet, w.hashes, ix.spans, text, ix.pairTokens)
-	for range len(ix.pairTokens) - n {
-		ix.pairIDs = append(ix.pairIDs, ix.id)
+	added := len(ix.pairTokens) - n
+	if added == 0 {
+		return
+	}
+	need := len(ix.pairIDs) + added
+	if cap(ix.pairIDs) < need {
+		ix.pairIDs = growUint32(ix.pairIDs, need)
+	}
+	base := len(ix.pairIDs)
+	ix.pairIDs = ix.pairIDs[:need]
+	id := ix.id
+	fill := ix.pairIDs[base:need]
+	for i := range fill {
+		fill[i] = id
 	}
 }
 
@@ -461,7 +473,7 @@ func (w *Writer) columnKeys() []uint64 {
 		s := &w.ix.wordSet
 		w.column.Add(s.keys)
 		wantNgrams := !w.opts.NoNgramFilter
-		w.addWordSlotKeys(s.slots, wantNgrams)
+		w.addWordDirtySlotKeys(s.slots, s.dirty, wantNgrams)
 		if s.extraCount > 0 {
 			w.addWordSlotKeys(s.extra, wantNgrams)
 		}
@@ -472,6 +484,25 @@ func (w *Writer) columnKeys() []uint64 {
 	}
 
 	return w.column.Keys()
+}
+
+func (w *Writer) addWordDirtySlotKeys(slots []wordSlot, dirty []uint32, wantNgrams bool) {
+	for _, idx := range dirty {
+		sl := &slots[idx]
+		if sl.unlisted {
+			continue
+		}
+		if sl.n >= tokenfilter.MinPrefixLen {
+			w.column.AddOne(tokenfilter.PrefixHashWord(sl.head))
+		}
+		if wantNgrams && !w.colNgrams.Overflowed() && sl.n > 0 {
+			if sl.n <= 8 && sl.head&asciiHigh == 0 {
+				w.colNgrams.AddASCIIWord(sl.head, int(sl.n))
+			} else {
+				w.colNgrams.AddFoldedToken(w.ix.words[sl.at : sl.at+uint32(sl.n)])
+			}
+		}
+	}
 }
 
 func (w *Writer) addWordSlotKeys(slots []wordSlot, wantNgrams bool) {
@@ -548,15 +579,20 @@ func (w *Writer) indexed(c *shred.Column, from, size int) {
 	ix.cols = append(ix.cols, col)
 }
 
-// buildIndexes builds the WordIndex of each indexed column of the block within
-// the budget of the block's bytes and stages its directory and list sections
-// for co-located writing behind the block's filter group.
+// buildIndexes builds the WordIndex of each indexed column of the block and
+// the shared small-column WordIndex within the block's 1/16 budget, staging
+// their directory and list sections for co-located writing behind the filter
+// group.
 func (w *Writer) buildIndexes() {
 	ix := &w.ix
-	if len(ix.cols) == 0 {
+	smallText := 0
+	if w.small.rawBytes >= w.pagedFrom && w.small.textBytes > 0 {
+		smallText = w.small.textBytes
+	}
+	if len(ix.cols) == 0 && smallText == 0 {
 		return
 	}
-	text := 0
+	text := smallText
 	for _, c := range ix.cols {
 		text += int(w.ents[c.ent].length)
 	}
@@ -566,7 +602,7 @@ func (w *Writer) buildIndexes() {
 	for k := len(ix.cols) - 1; k >= 0; k-- {
 		c := &ix.cols[k]
 		ent := &w.ents[c.ent]
-		budget := block / indexShare * int(ent.length) / max(text, 1)
+		budget := int(int64(block/indexShare) * int64(ent.length) / int64(max(text, 1)))
 		index, pf := w.columnIndex(c, budget)
 		if len(pf) > 0 {
 			pfFrom := len(ix.pageFilterBuf)
@@ -581,6 +617,13 @@ func (w *Writer) buildIndexes() {
 	}
 	if len(ix.pageFilterRefs) > 0 {
 		w.splicePageFilters()
+	}
+	if smallText > 0 {
+		smallBudget := int(int64(block/indexShare) * int64(smallText) / int64(max(text, 1)))
+		if smallIdx := w.buildSmallIndex(smallBudget); len(smallIdx) > 0 {
+			w.stageBlockSharedWordIndex(smallIdx)
+			indexed = true
+		}
 	}
 	if indexed {
 		w.listed++
@@ -648,6 +691,49 @@ func (w *Writer) resetBlockWordIndexes() {
 	w.blockWordListBuf = w.blockWordListBuf[:0]
 	w.blockWordEntries = w.blockWordEntries[:0]
 	w.blockSecLens = w.blockSecLens[:0]
+	w.blockSharedWord = sharedWordLoc{}
+}
+
+// stageBlockSharedWordIndex splits an encoded shared small-column WordIndex
+// ([lists][dir]) and stages it under (noPath, 0) for co-located writing behind
+// the block's filter group.
+func (w *Writer) stageBlockSharedWordIndex(index []byte) {
+	listsLen := int(binary.LittleEndian.Uint32(index[len(index)-indexTrailer+4:]))
+	_, dirLen, lLen, err := w.stageWordIndexBytes(noPath, 0, index[listsLen:], index[:listsLen], false)
+	if err != nil {
+		w.err = err
+
+		return
+	}
+	w.blockSharedWord = sharedWordLoc{dirLen: dirLen, listsLen: lLen}
+}
+
+// copySharedWordIndex verifies and copies blockIdx's shared small-column
+// WordIndex from src into w's per-block staging buffers without re-encoding.
+func (w *Writer) copySharedWordIndex(src *Part, blockIdx int) error {
+	sw := src.sharedWords[blockIdx]
+	if sw.dirLen == 0 {
+		return nil
+	}
+	ref := ColumnRef{
+		PathID:       noPath,
+		Kind:         0,
+		enc:          encFlat,
+		flags:        flagIndexed,
+		slot:         src.sharedWordSlotBase + uint32(blockIdx),
+		wordDirOff:   sw.dirOff,
+		indexDir:     sw.dirLen,
+		wordListsOff: sw.listsOff,
+		wordListsLen: sw.listsLen,
+		index:        sw.dirLen + sw.listsLen,
+	}
+	_, dirLen, listsLen, err := w.copyWordIndex(src, blockIdx, &ref, nil)
+	if err != nil {
+		return err
+	}
+	w.blockSharedWord = sharedWordLoc{dirLen: dirLen, listsLen: listsLen}
+
+	return nil
 }
 
 // stageBlockWordIndex splits an encoded WordIndex ([lists][dir]) and stages it
@@ -994,7 +1080,12 @@ func verifyWordIndexDirAndLists(src *Part, slot uint32, dirBytes, listsBytes []b
 // into the open filter group's staging buffers after filterBlock/joinGroup has
 // assigned the block to its group.
 func (w *Writer) promoteBlockWordIndexes(blockIdx int32, dirBase uint32) {
+	w.sharedWords = append(w.sharedWords, w.blockSharedWord)
+	if w.blockSharedWord.dirLen > 0 {
+		w.hasSharedWordIndex = true
+	}
 	if len(w.blockWordEntries) == 0 {
+		w.resetBlockWordIndexes()
 		w.reserveGroupMem()
 
 		return
@@ -1009,8 +1100,10 @@ func (w *Writer) promoteBlockWordIndexes(blockIdx int32, dirBase uint32) {
 	for i := range w.blockWordEntries {
 		e := w.blockWordEntries[i]
 		e.blockIdx = blockIdx
-		e.dirPatchOff += dirBase
-		e.listsOffPatch += dirBase
+		if e.pathID != noPath {
+			e.dirPatchOff += dirBase
+			e.listsOffPatch += dirBase
+		}
 		e.dirFrom += dirBufBase
 		e.dirTo += dirBufBase
 		e.listsFrom += listBufBase
@@ -1119,9 +1212,15 @@ func (w *Writer) writeGroupWordIndexes(cg *closedGroupEntry) {
 	dirty := w.groupDirtyBlocks[:0]
 	for i := range entries {
 		e := &entries[i]
-		binary.LittleEndian.PutUint32(w.dirs[e.dirPatchOff:], e.finalDirOff)
-		binary.LittleEndian.PutUint32(w.dirs[e.listsOffPatch:], e.finalListsOff)
-		dirty = append(dirty, e.blockIdx)
+		if e.pathID == noPath {
+			sw := &w.sharedWords[e.blockIdx]
+			sw.dirOff = e.finalDirOff
+			sw.listsOff = e.finalListsOff
+		} else {
+			binary.LittleEndian.PutUint32(w.dirs[e.dirPatchOff:], e.finalDirOff)
+			binary.LittleEndian.PutUint32(w.dirs[e.listsOffPatch:], e.finalListsOff)
+			dirty = append(dirty, e.blockIdx)
+		}
 		if e.secCount >= 2 {
 			dirBuf := w.groupWordDirBuf[e.dirFrom:e.dirTo]
 			tr := dirBuf[len(dirBuf)-indexTrailer:]
@@ -1242,6 +1341,7 @@ func (w *Writer) resetIndexes() {
 	ix.cols, ix.entryRows = ix.cols[:0], ix.entryRows[:0]
 	ix.pageFilterBuf, ix.pageFilterRefs = ix.pageFilterBuf[:0], ix.pageFilterRefs[:0]
 	ix.collecting, ix.idKind = false, 0
+	w.small.reset()
 }
 
 // columnIndex returns the index of column c whose lists and directory take
@@ -1776,11 +1876,22 @@ func (w *Writer) gatherPostings(c *indexColumn, least uint32) {
 	ix.postings = postings
 }
 
+func (w *Writer) groupPostings(t *indexToken) []uint32 {
+	if t.at == allRowsPostings {
+		return w.allRowsSlice()
+	}
+
+	return w.ix.postings[t.at : t.at+t.n]
+}
+
 // listIDs returns the values that the list of t holds: its entries in a
 // dictionary chunk, the rows of its values in a flat one.
 func (w *Writer) listIDs(c *indexColumn, t *indexToken) []uint32 {
+	if t.at == allRowsPostings {
+		return w.allRowsSlice()
+	}
 	ids := w.ix.postings[t.at : t.at+t.n]
-	if c.dict || !c.col.Sparse {
+	if c.dict || c.col == nil || !c.col.Sparse {
 		return ids
 	}
 	rows := w.ix.rowIDs[:0]
@@ -2397,6 +2508,64 @@ func (b *Block) hasWords(ref *ColumnRef) bool {
 	}
 
 	return false
+}
+
+// HasSharedWords reports whether the open block carries a shared small-column
+// WordIndex.
+func (b *Block) HasSharedWords() bool {
+	return b.part != nil && b.part.HasSharedWords(b.index)
+}
+
+func (b *Block) sharedWordRef() (ColumnRef, bool) {
+	if !b.HasSharedWords() {
+		return ColumnRef{}, false
+	}
+	sw := b.part.sharedWords[b.index]
+
+	return ColumnRef{
+		PathID:       noPath,
+		Kind:         0,
+		enc:          encFlat,
+		flags:        flagIndexed,
+		slot:         b.part.sharedWordSlotBase + uint32(b.index),
+		wordDirOff:   sw.dirOff,
+		indexDir:     sw.dirLen,
+		wordListsOff: sw.listsOff,
+		wordListsLen: sw.listsLen,
+		index:        sw.dirLen + sw.listsLen,
+	}, true
+}
+
+// AheadSharedWords advises (local mmap) or pins (remote PartSource) the
+// block's shared small-column WordIndex directory (and lists when lists is
+// true and the lists section is small enough to fetch whole).
+func (b *Block) AheadSharedWords(lists bool) {
+	ref, ok := b.sharedWordRef()
+	if !ok {
+		return
+	}
+	b.aheadGroupWordDirs(&ref)
+	if lists && ref.wordListsLen <= aheadFullIndexListsMax {
+		b.aheadGroupWordLists(&ref)
+	}
+}
+
+// SharedWords returns the block's shared small-column WordIndex, read once
+// while the block is open, or nil when the block has none.
+func (b *Block) SharedWords() (*WordIndex, error) {
+	if b.sharedWordsOpen {
+		return &b.sharedWords, nil
+	}
+	ref, ok := b.sharedWordRef()
+	if !ok {
+		return nil, nil
+	}
+	if _, err := b.WordIndex(&ref, &b.sharedWords); err != nil {
+		return nil, err
+	}
+	b.sharedWordsOpen = true
+
+	return &b.sharedWords, nil
 }
 
 // Words returns the index of the words of the column of ref, read once
