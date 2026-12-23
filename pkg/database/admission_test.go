@@ -1013,7 +1013,9 @@ func TestFairQueueWorkConservingBurstAndYield(t *testing.T) {
 	}
 
 	// Enqueue 2 more for Key A, then 2 for Key B.
+	// Hold newly granted slots until checked so the first 2 releases wake exactly 2 waiters.
 	gotOrder := make(chan string, 4)
+	releaseGranted := make(chan struct{})
 	var wg sync.WaitGroup
 	enqueue := func(keyID string) {
 		wg.Add(1)
@@ -1025,6 +1027,7 @@ func TestFairQueueWorkConservingBurstAndYield(t *testing.T) {
 				return
 			}
 			gotOrder <- keyID
+			<-releaseGranted
 			rel()
 		}()
 	}
@@ -1049,6 +1052,7 @@ func TestFairQueueWorkConservingBurstAndYield(t *testing.T) {
 		t.Fatalf("first two granted = (%s, %s), want (ak_b, ak_b)", first, second)
 	}
 
+	close(releaseGranted)
 	for _, rel := range aRels[2:] {
 		rel()
 	}
