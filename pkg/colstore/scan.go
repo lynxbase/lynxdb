@@ -631,7 +631,7 @@ var scanListsPool = sync.Pool{New: func() any { return new(scanLists) }}
 func (s *Snapshot) Scan(ctx context.Context, opts ScanOptions, fn BlockFunc) (ScanStats, error) {
 	parts := s.v.parts
 	if opts.ByTime >= 0 || opts.Bound == nil || len(parts) < 2 {
-		return s.scanParts(ctx, parts, opts, fn, false)
+		return s.scanParts(ctx, parts, nil, opts, fn, false)
 	}
 	// Build block queues only for parts whose times can still reach the
 	// answer. Overlapping parts share a queue and a cutoff, including
@@ -662,7 +662,7 @@ func (s *Snapshot) Scan(ctx context.Context, opts ScanOptions, fn BlockFunc) (Sc
 			lo = min(lo, parts[end].MinTime)
 			end++
 		}
-		st, err := s.scanParts(ctx, parts[:end], opts, fn, partBatch > 1)
+		st, err := s.scanParts(ctx, parts[:end], nil, opts, fn, partBatch > 1)
 		total.Blocks += st.Blocks
 		total.SkippedByTime += st.SkippedByTime
 		total.Limited += st.Limited
@@ -685,7 +685,25 @@ func (s *Snapshot) Scan(ctx context.Context, opts ScanOptions, fn BlockFunc) (Sc
 	return total, nil
 }
 
-func (s *Snapshot) scanParts(ctx context.Context, parts []*Handle, opts ScanOptions, fn BlockFunc, probeTokens bool) (ScanStats, error) {
+// ScanPartBlocks scans blocks [start, end) of a single part handle h belonging
+// to s, applying the same time, sort-key, token, and miss pruning as Scan.
+func (s *Snapshot) ScanPartBlocks(ctx context.Context, h *Handle, start, end int, opts ScanOptions, fn BlockFunc) (ScanStats, error) {
+	if h == nil || start < 0 || end <= start {
+		return ScanStats{}, nil
+	}
+	if n := h.NumBlocks(); end > n {
+		end = n
+	}
+	if start >= end {
+		return ScanStats{}, nil
+	}
+	var one [1]*Handle
+	one[0] = h
+	br := [2]int{start, end}
+	return s.scanParts(ctx, one[:], &br, opts, fn, false)
+}
+
+func (s *Snapshot) scanParts(ctx context.Context, parts []*Handle, blockRange *[2]int, opts ScanOptions, fn BlockFunc, probeTokens bool) (ScanStats, error) {
 	minT, maxT := opts.MinTime, opts.MaxTime
 	if minT == 0 && maxT == 0 {
 		minT, maxT = math.MinInt64, math.MaxInt64
@@ -693,7 +711,11 @@ func (s *Snapshot) scanParts(ctx context.Context, parts []*Handle, opts ScanOpti
 	if minT > maxT {
 		var stats ScanStats
 		for _, h := range parts {
-			stats.SkippedByTime += int64(h.NumBlocks())
+			if blockRange != nil {
+				stats.SkippedByTime += int64(blockRange[1] - blockRange[0])
+			} else {
+				stats.SkippedByTime += int64(h.NumBlocks())
+			}
 		}
 
 		return stats, nil
@@ -719,8 +741,13 @@ func (s *Snapshot) scanParts(ctx context.Context, parts []*Handle, opts ScanOpti
 		if err := ctx.Err(); err != nil {
 			return stats, err
 		}
+		loBlk, hiBlk := 0, h.NumBlocks()
+		if blockRange != nil {
+			loBlk, hiBlk = blockRange[0], blockRange[1]
+		}
+		totalBlk := hiBlk - loBlk
 		if h.MaxTime < minT || h.MinTime > maxT {
-			stats.SkippedByTime += int64(h.NumBlocks())
+			stats.SkippedByTime += int64(totalBlk)
 
 			continue
 		}
@@ -728,7 +755,7 @@ func (s *Snapshot) scanParts(ctx context.Context, parts []*Handle, opts ScanOpti
 		var named bool
 		ids, named = resolveTokens(ids, h.Part, sets)
 		if named && !decideCounted(ids[at:], h.Part, sets) {
-			stats.SkippedByToken += int64(h.NumBlocks())
+			stats.SkippedByToken += int64(totalBlk)
 
 			continue
 		}
@@ -740,7 +767,7 @@ func (s *Snapshot) scanParts(ctx context.Context, parts []*Handle, opts ScanOpti
 			empty = h.Misses(opts.Condition)
 			empties[n] = empty
 		}
-		runs := append(lists.runs[:0], [2]int{0, h.NumBlocks()})
+		runs := append(lists.runs[:0], [2]int{loBlk, hiBlk})
 		if h.Ordered() && key.covers(h.SortKey()) {
 			if len(key.In) == 0 && !key.InRange {
 				first, end := h.BlocksWithKeyPrefix(keyPrefix)
@@ -748,7 +775,18 @@ func (s *Snapshot) scanParts(ctx context.Context, parts []*Handle, opts ScanOpti
 			} else {
 				runs = keyBlocks(ctx, runs[:0], h.Part, keyRanges)
 			}
-			stats.SkippedByKey += int64(h.NumBlocks())
+			if blockRange != nil {
+				kept := runs[:0]
+				for _, r := range runs {
+					r[0] = max(r[0], loBlk)
+					r[1] = min(r[1], hiBlk)
+					if r[0] < r[1] {
+						kept = append(kept, r)
+					}
+				}
+				runs = kept
+			}
+			stats.SkippedByKey += int64(totalBlk)
 			for _, r := range runs {
 				stats.SkippedByKey -= int64(r[1] - r[0])
 			}

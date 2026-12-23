@@ -15,6 +15,9 @@ type Handle struct {
 	*part.Part
 	// PartMeta is zero for a part that no directory manages.
 	PartMeta
+	// Transient marks an ephemeral in-memory part built from unflushed write
+	// buffers; result caches never store entries for transient parts.
+	Transient bool
 
 	refs    atomic.Int64
 	release func()
@@ -189,6 +192,9 @@ func keep(parts []*Handle) *Snapshot {
 
 // Parts returns the parts visible to the snapshot.
 func (s *Snapshot) Parts() []*Handle { return s.v.parts }
+
+// HasKeyFilter reports whether the snapshot was narrowed by a sort-key filter.
+func (s *Snapshot) HasKeyFilter() bool { return !s.key.empty() }
 
 // Release ends the snapshot, after which its parts must not be used.
 func (s *Snapshot) Release() {
