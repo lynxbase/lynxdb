@@ -129,8 +129,19 @@ func PrepareServer(cfg Config) (*Server, error) {
 		runtimeCfg.Query.Timeout = cfg.Query.Timeout
 		if cfg.Query.SyncTimeout > 0 {
 			runtimeCfg.Query = cfg.Query
-		} else if cfg.Query.MaxMemory > 0 {
-			runtimeCfg.Query.MaxMemory = cfg.Query.MaxMemory
+		} else {
+			if cfg.Query.MaxMemory > 0 {
+				runtimeCfg.Query.MaxMemory = cfg.Query.MaxMemory
+			}
+			if cfg.Query.MaxConcurrent > 0 {
+				runtimeCfg.Query.MaxConcurrent = cfg.Query.MaxConcurrent
+			}
+			if cfg.Query.MaxQueued > 0 {
+				runtimeCfg.Query.MaxQueued = cfg.Query.MaxQueued
+			}
+			if cfg.Query.QueueTimeout > 0 {
+				runtimeCfg.Query.QueueTimeout = cfg.Query.QueueTimeout
+			}
 		}
 		if cfg.Ingest.MaxBodySize > 0 {
 			runtimeCfg.Ingest = cfg.Ingest
@@ -166,6 +177,8 @@ func PrepareServer(cfg Config) (*Server, error) {
 			NoWordIndex:    !cfg.Storage.WordIndexOn(),
 			NoNgramFilter:  !cfg.Storage.NgramFilterOn(),
 			MaxConcurrent:  cfg.Query.MaxConcurrent,
+			MaxQueued:      cfg.Query.MaxQueued,
+			QueueTimeout:   cfg.Query.QueueTimeout.Duration(),
 			JobTTL:         cfg.Query.JobTTL,
 			RootPool:       rootPool,
 			Logger:         cfg.Logger,
@@ -194,6 +207,7 @@ func PrepareServer(cfg Config) (*Server, error) {
 	s.promMetrics = promMetrics
 	httpMetrics := newHTTPMetrics(promMetrics)
 	s.dbCfg.WriteObserver = promMetrics
+	s.dbCfg.AdmissionObserver = promMetrics
 	promMetrics.SetListenerUp("es", false)
 	promMetrics.SetListenerUp("otlp_http", false)
 	promMetrics.SetListenerUp("otlp_grpc", false)
@@ -483,6 +497,10 @@ func (s *Server) openDatabase() error {
 		Name: "lynxdb_queries_running",
 		Help: "Queries holding an execution slot, including jobs and streams.",
 	}, func() float64 { return float64(db.ActiveQueries()) }))
+	s.promMetrics.registry.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+		Name: "lynxdb_query_queue_depth",
+		Help: "Queries currently waiting in the admission queue.",
+	}, func() float64 { return float64(db.QueuedQueries()) }))
 	s.promMetrics.CountExpired(db.Expired)
 	s.promMetrics.CountRemovedBySize(db.RemovedBySize)
 	s.promMetrics.registerStorage(db)

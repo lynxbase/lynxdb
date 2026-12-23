@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strconv"
 	"time"
 
 	"github.com/lynxbase/lynxdb/pkg/auth"
@@ -52,6 +53,14 @@ func compileQuery(w http.ResponseWriter, r *http.Request, src string, req QueryR
 	}
 
 	opts.Timeout = time.Duration(req.Timeout)
+	if req.Wait != nil && *req.Wait <= 0 {
+		opts.Class = database.ClassBackground
+	}
+	if DetectResultType(c.Plan) == ResultTypeAggregate {
+		opts.Weight = 2
+	} else {
+		opts.Weight = 1
+	}
 	if key := auth.KeyInfoFromContext(r.Context()); key != nil {
 		opts.KeyID = key.ID
 	}
@@ -81,6 +90,9 @@ func (s *Server) submit(cq *compiledQuery) (*database.Job, error) {
 	rt := DetectResultType(cq.c.Plan)
 	go func() {
 		elapsed, err := job.Wait()
+		if errors.Is(err, database.ErrTooManyQueries) {
+			return
+		}
 		s.recordQuery(string(rt), elapsed, err)
 	}()
 
@@ -161,8 +173,11 @@ func respondQueryFailure(w http.ResponseWriter, err error, restricted bool) {
 		w.Header().Set("X-Query-ID", internal.QueryID)
 	}
 	if code == ErrCodeTooManyRequests {
-		// A query slot frees the instant any running query finishes.
-		w.Header().Set("Retry-After", "1")
+		retryAfter := 1
+		if ae, ok := errors.AsType[*database.AdmissionError](err); ok && ae.RetryAfter > 0 {
+			retryAfter = ae.RetryAfter
+		}
+		w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
 	}
 	respondError(w, code, status, queryErrorMessage(code, err, restricted))
 }

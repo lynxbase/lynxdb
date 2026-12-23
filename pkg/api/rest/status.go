@@ -46,6 +46,7 @@ func sumStats(stats []columnar.IndexStats) storeTotals {
 // jobCounts counts the jobs the database keeps by their state.
 func (s *Server) jobCounts() map[string]int {
 	counts := map[string]int{
+		string(database.JobQueued):    0,
 		string(database.JobCanceling): 0,
 		string(database.JobRunning):   0,
 		string(database.JobDone):      0,
@@ -95,6 +96,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	totals := sumStats(s.db.Stats())
 	status, reasons := healthStatus(s.db.Health())
 
+	adm := s.db.AdmissionStats()
 	data := map[string]interface{}{
 		"version":        buildinfo.Version,
 		"uptime_seconds": int(time.Since(s.started).Seconds()),
@@ -107,7 +109,10 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 			"total": totals.events,
 		},
 		"queries": map[string]interface{}{
-			"active": s.db.ActiveQueries(),
+			"active":     adm.Active,
+			"max_active": adm.MaxActive,
+			"queued":     adm.Queued,
+			"max_queued": adm.MaxQueued,
 		},
 	}
 	if s.rootPool != nil {

@@ -34,6 +34,10 @@ func (s *Server) runInternalQuery(r *http.Request, src string, from, to time.Tim
 	}
 	opts, _ := queryTimeRange("", "")
 	opts.From, opts.To = from, to
+	opts.Weight = 1
+	if key := auth.KeyInfoFromContext(r.Context()); key != nil {
+		opts.KeyID = key.ID
+	}
 
 	return s.runQuery(r.Context(), c, opts)
 }
