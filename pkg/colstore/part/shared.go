@@ -833,6 +833,7 @@ func (w *Writer) dropPlan(sp *sharedPlan, skip bool) {
 
 // dropPlans gives up every plan.
 func (w *Writer) dropPlans() {
+	w.releaseRecent()
 	w.needMemory.release(w.needMemory.bytes)
 	w.needMemory = mergeReservation{}
 	for _, sp := range w.plans {

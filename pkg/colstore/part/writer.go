@@ -82,6 +82,9 @@ type Options struct {
 	// FilterGroupBytes caps filter payload bytes per group (default 6 MiB;
 	// Tier-1+ compaction 24 MiB).
 	FilterGroupBytes int
+	// RecentRows tracks the 256 newest rows while writing an ordered keyed part
+	// and appends the SEC_RECENT block directly in Close.
+	RecentRows bool
 }
 
 // Writer encodes batches into a part, one block per batch.
@@ -144,6 +147,9 @@ type Writer struct {
 	hasSingleToken      bool
 	hasWordRows         bool
 	hasPackedExceptions bool
+	noCounts            bool
+	recent              *recentTracker
+	needsRecentFallback bool
 	groupMem            mergeReservation
 	groupMemCapHit      bool
 	// filters holds an entry for every filter of the part, the last
@@ -548,6 +554,11 @@ func (w *Writer) Reset(out io.Writer, opts Options) {
 	w.hasSingleToken = false
 	w.hasWordRows = false
 	w.hasPackedExceptions = false
+	w.noCounts = false
+	w.needsRecentFallback = false
+	if opts.RecentRows && opts.Ordered && len(opts.SortKey) > 0 {
+		w.recent = recentTrackerPool.Get()
+	}
 	w.groupMem.release(w.groupMem.bytes)
 	w.groupMem = mergeReservation{budget: opts.DictionaryBudget}
 	w.groupMemCapHit = false
@@ -619,6 +630,13 @@ func (w *Writer) WriteBatch(b *shred.Batch) error {
 
 	minT, maxT := vec.MinMaxInt64(b.Times)
 	cols := b.Columns()
+	if w.recent != nil {
+		if err := w.recent.observeBatch(w, b, int32(len(w.index)/indexEntrySize), maxT); err != nil {
+			w.err = err
+
+			return err
+		}
+	}
 	w.sharePresence(cols, rows)
 	ent := dirEntry{pathID: 0, kind: vec.KindInt, count: rows}
 	start := len(w.block)
@@ -1265,6 +1283,11 @@ func (w *Writer) copyBlock(src *Part, i int, pathMap []uint32, raw int, follows 
 	w.lastKey = append(w.lastKey[:0], src.upperKey(i)...)
 	if err := w.copyTimeCounts(src, i); err != nil {
 		return err
+	}
+	if w.recent != nil {
+		if err := w.recent.observeCopiedBlock(src, i, data, blockIdx, pathMap); err != nil {
+			return err
+		}
 	}
 
 	if w.rows == 0 || minT < w.minT {
@@ -2010,7 +2033,7 @@ func (w *Writer) sumCopied(src *Part, i int, pathMap []uint32) error {
 
 // sumEach adds the values of a column that stores each of them.
 func (w *Writer) sumEach(pathID uint32, c *shred.Column) {
-	if w.dry {
+	if w.dry || w.noCounts {
 		return
 	}
 	if c.Kind != vec.KindString {
@@ -2026,8 +2049,11 @@ func (w *Writer) sumEach(pathID uint32, c *shred.Column) {
 
 // sum adds rows that hold value at a path.
 func (w *Writer) sum(pathID uint32, value []byte, rows uint64) {
+	if w.dry || w.noCounts {
+		return
+	}
 	s := w.pathSum(pathID)
-	if s.off || w.dry {
+	if s.off {
 		return
 	}
 	at, ok := s.index[string(value)]
@@ -2050,7 +2076,7 @@ func (w *Writer) sum(pathID uint32, value []byte, rows uint64) {
 
 // noSum tells that a block holds values at a path that are not counted.
 func (w *Writer) noSum(pathID uint32) {
-	if w.dry {
+	if w.dry || w.noCounts {
 		return
 	}
 	s := w.pathSum(pathID)
@@ -2533,8 +2559,10 @@ func (w *Writer) Close() error {
 	fb.addRaw(secTotals, secRequired, totals)
 
 	// SEC_COUNTS (optional, present iff at least one path is counted)
-	if sums := w.appendSums(nil); len(sums) > 1 {
-		fb.addCompressible(secCounts, 0, sums, footerCountsZstdMin, w.opts.Level)
+	if !w.noCounts {
+		if sums := w.appendSums(nil); len(sums) > 1 {
+			fb.addCompressible(secCounts, 0, sums, footerCountsZstdMin, w.opts.Level)
+		}
 	}
 
 	// SEC_TIME_COUNTS (optional, Zstd-compressed and lazily decoded on read)
@@ -2574,13 +2602,41 @@ func (w *Writer) Close() error {
 		fb.addCompressible(secSharedWords, secRequired, swBuf, footerSharedWordsZstdMin, w.opts.Level)
 	}
 
+	hotTailFallback := w.off
+	hasRecent := false
+	if w.recent != nil && w.err == nil {
+		payload, places, fallback, err := w.recent.encode(w)
+		if err != nil {
+			w.err = err
+		} else if fallback {
+			w.needsRecentFallback = true
+		} else if len(payload) > 0 {
+			recentOff := w.off
+			recentSec := encodeRecentSection(recentOff, uint64(len(payload)), places)
+			basePartBytes := w.off + uint64(fb.encodedLen()) + trailerSize
+			added := uint64(len(payload) + sectionDescSize + len(recentSec))
+			if recentFits(w.rows, basePartBytes, added) {
+				w.write(payload)
+				fb.addRaw(secRecent, 0, recentSec)
+				hasRecent = true
+				hotTailFallback = recentOff
+			}
+		}
+	}
+
 	footer := fb.finish(nil)
 	footerOff := w.off
 	footerLen := uint64(len(footer))
 	w.write(footer)
+	if !hasRecent {
+		hotTailFallback = footerOff
+	}
 
 	var compatFlags, incompatFlags uint64
 	compatFlags |= CompatColumnKinds | CompatIndexDirLen
+	if hasRecent {
+		compatFlags |= CompatRecentBlock
+	}
 	if len(w.closedGroups) > 0 && !w.opts.NoNgramFilter {
 		compatFlags |= CompatNgramFilters
 	}
@@ -2624,7 +2680,7 @@ func (w *Writer) Close() error {
 	encodeTrailerV1(trailer[:], trailerV1{
 		footerOff:       footerOff,
 		footerLen:       footerLen,
-		hotTailOff:      computeHotTailOff(dirsOff, footerOff, eof),
+		hotTailOff:      computeHotTailOff(dirsOff, hotTailFallback, eof),
 		compatFlags:     compatFlags,
 		incompatFlags:   incompatFlags,
 		footerCRC:       crc32.Checksum(footer, castagnoli),
@@ -2880,6 +2936,29 @@ func (d *dictBuilder) sampleAllDistinct(c *shred.Column) bool {
 
 	return true
 }
+
+func (w *Writer) noWordPaths() []string {
+	var paths []string
+	for id, no := range w.noWords {
+		if no {
+			paths = append(paths, w.paths[id])
+		}
+	}
+
+	return paths
+}
+
+func (w *Writer) releaseRecent() {
+	if w.recent != nil {
+		recentTrackerPool.Put(w.recent)
+		w.recent = nil
+	}
+}
+
+// NeedsRecentFallback reports whether online recent-row tracking hit its
+// in-memory byte cap before later rows evicted the oversized entries, so
+// the caller should append SEC_RECENT via Part.RecentSuffix after Close.
+func (w *Writer) NeedsRecentFallback() bool { return w.needsRecentFallback }
 
 // Counts returns the rows and blocks of the part so far, the blocks of them
 // taken over as their source stored them, and those whose lists of words

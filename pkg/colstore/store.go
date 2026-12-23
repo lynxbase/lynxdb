@@ -2065,6 +2065,7 @@ func (rm *rangeMerges) merge(r *mergeRange) error {
 	opts := rm.opts
 	opts.MergeBytes = r.bytes
 	opts.AcquireCore = rm.acquireCore
+	opts.RecentRows = len(opts.SortKey) > 0
 	var out io.Writer = pf
 	var aw *asyncPartWriter
 	if rm.s.opts.MergeBudget.TryAcquire(asyncWriteReserve) {
@@ -2100,7 +2101,7 @@ func (rm *rangeMerges) merge(r *mergeRange) error {
 		return nil
 	}
 	rm.s.countWrites(rm.meta.Tier, w)
-	if len(rm.opts.SortKey) > 0 && pf.size >= 64<<20 {
+	if w.NeedsRecentFallback() {
 		if err := pf.writeRecentFields(); err != nil {
 			return err
 		}

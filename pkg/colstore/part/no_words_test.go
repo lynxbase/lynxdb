@@ -93,7 +93,7 @@ func TestRecentFieldsKeepPathsWithoutWords(t *testing.T) {
 	w := NewWriter(&data, Options{Ordered: true, SortKey: []string{"key"}, NoWords: []string{"stamp"}})
 	rng := rand.NewChaCha8([32]byte{18})
 	batch := shred.NewBatch(shred.Options{})
-	// The recent fields must fit in 1/1024 of the encoded part.
+	// The recent fields must fit in 1/8 of the encoded part.
 	noise := make([]byte, 1024)
 	const rows = 8192
 	for block := range 2 {

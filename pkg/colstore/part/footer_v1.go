@@ -514,6 +514,15 @@ func (b *tlvFooterBuilder) addCompressible(id, flags uint16, raw []byte, minByte
 	b.addRaw(id, flags, raw)
 }
 
+func (b *tlvFooterBuilder) encodedLen() int {
+	total := footerTableHeaderSize + len(b.sections)*sectionDescSize
+	for _, s := range b.sections {
+		total += len(s.payload)
+	}
+
+	return total
+}
+
 func (b *tlvFooterBuilder) finish(dst []byte) []byte {
 	tableSize := footerTableHeaderSize + len(b.sections)*sectionDescSize
 	total := tableSize
