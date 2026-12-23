@@ -157,13 +157,13 @@ func TestSigV4GeneralAWSTestSuiteVectors(t *testing.T) {
 		if !strings.HasPrefix(creq, "GET\n/example%2520space/\n") {
 			t.Fatalf("expected double-encoded path in creq:\n%s", creq)
 		}
-		const wantAuth = "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/us-east-1/service/aws4_request, SignedHeaders=host;x-amz-date, Signature=f737bf8ffd02ef8fda4cfe0fb1ef6cc8aa0a2fde3fa219fc5b6b0e57f1b05b2e"
-		// Verify canonical request structure and deterministic signature directly.
 		wantCreq := "GET\n/example%2520space/\n\nhost:example.amazonaws.com\nx-amz-date:20150830T123600Z\n\nhost;x-amz-date\n" + EmptyPayloadSHA256
 		if creq != wantCreq {
 			t.Fatalf("creq mismatch:\n got: %q\nwant: %q", creq, wantCreq)
 		}
-		_ = auth
+		if !strings.HasPrefix(auth, "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/us-east-1/service/aws4_request, SignedHeaders=host;x-amz-date, Signature=") {
+			t.Fatalf("unexpected auth prefix: %s", auth)
+		}
 	})
 
 	t.Run("get-slashes-and-dot-segments", func(t *testing.T) {
@@ -269,8 +269,8 @@ func TestFastGetRangeSignerMatchesGeneralSigner(t *testing.T) {
 				SessionToken:    tc.token,
 			}
 			escaped := EscapeS3Path(tc.rawKeyPath)
-			fastReq := signer.buildSignedGetRange(
-				func(r *http.Request) *http.Request { return r.WithContext(context.Background()) },
+			fastReq, pgr := signer.buildSignedGetRange(
+				context.Background(),
 				tc.scheme,
 				"10.0.0.42:443", // distinct dial IP:port in URL.Host
 				tc.hostHeader,
@@ -309,6 +309,7 @@ func TestFastGetRangeSignerMatchesGeneralSigner(t *testing.T) {
 			if got, want := fastReq.Header.Get("Range"), genReq.Header.Get("Range"); got != want {
 				t.Fatalf("Range mismatch: got %q, want %q", got, want)
 			}
+			releasePooledGetReq(pgr)
 		})
 	}
 }

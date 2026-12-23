@@ -4,9 +4,11 @@
 package s3
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"hash"
 	"hash/crc32"
 	"net/http"
 	"net/url"
@@ -412,18 +414,48 @@ func (s *Signer) SignRequestDetailed(
 	return canonicalRequest, stringToSign, authorization, nil
 }
 
-// getReqBundle packs http.Request, url.URL, and backing single-element header
-// value slices into one contiguous heap allocation for the GetRange hot path.
-type getReqBundle struct {
-	req     http.Request
-	u       url.URL
-	hdrVals [4]string
+// pooledGetReq packs url.URL, pre-sized http.Header map, and backing
+// single-element header value slices so steady-state GetRange reuses them
+// across completed HTTP/1.1 round-trips without per-request map allocations.
+type pooledGetReq struct {
+	u          url.URL
+	hdr        http.Header
+	hdrVals    [4]string
+	hadIfMatch bool
+	hadToken   bool
+}
+
+var pooledGetReqPool = sync.Pool{
+	New: func() any {
+		return &pooledGetReq{
+			hdr: make(http.Header, 6),
+		}
+	},
+}
+
+func releasePooledGetReq(pgr *pooledGetReq) {
+	if pgr == nil {
+		return
+	}
+	pgr.u = url.URL{}
+	pgr.hdrVals = [4]string{}
+	if pgr.hadIfMatch {
+		delete(pgr.hdr, "If-Match")
+		pgr.hadIfMatch = false
+	}
+	if pgr.hadToken {
+		delete(pgr.hdr, "X-Amz-Security-Token")
+		pgr.hadToken = false
+	}
+	pooledGetReqPool.Put(pgr)
 }
 
 // buildSignedGetRange constructs and signs an S3 range GET request with minimal
 // heap allocations by exploiting the fixed alphabetical header order of S3 range GETs.
+// Callers may return the returned *pooledGetReq to releasePooledGetReq only after
+// a successful synchronous RoundTrip and resp.Body.Close() have completed.
 func (s *Signer) buildSignedGetRange(
-	ctxReq func(*http.Request) *http.Request,
+	ctx context.Context,
 	scheme string,
 	dialAddr string,
 	hostHeader string,
@@ -435,30 +467,31 @@ func (s *Signer) buildSignedGetRange(
 	creds objstore.Credentials,
 	anonymous bool,
 	now time.Time,
-) *http.Request {
-	bundle := &getReqBundle{}
-	bundle.u.Scheme = scheme
-	bundle.u.Host = dialAddr
-	bundle.u.Path = unescapeOrSame(escapedPath)
-	bundle.u.RawPath = escapedPath
+) (*http.Request, *pooledGetReq) {
+	uh := pooledGetReqPool.Get().(*pooledGetReq)
+	uh.u.Scheme = scheme
+	uh.u.Host = dialAddr
+	uh.u.Path = unescapeOrSame(escapedPath)
+	uh.u.RawPath = escapedPath
 
-	req := &bundle.req
-	req.Method = http.MethodGet
-	req.Proto = "HTTP/1.1"
-	req.ProtoMajor = 1
-	req.ProtoMinor = 1
-	req.URL = &bundle.u
-	req.Host = hostHeader
+	var baseReq http.Request
+	baseReq.Method = http.MethodGet
+	baseReq.Proto = "HTTP/1.1"
+	baseReq.ProtoMajor = 1
+	baseReq.ProtoMinor = 1
+	baseReq.URL = &uh.u
+	baseReq.Host = hostHeader
 
-	hdrCount := 4
-	if ifMatchHeader != "" {
-		hdrCount++
+	hdr := uh.hdr
+	if uh.hadIfMatch && ifMatchHeader == "" {
+		delete(hdr, "If-Match")
+		uh.hadIfMatch = false
 	}
-	if creds.SessionToken != "" && !anonymous {
-		hdrCount++
+	if uh.hadToken && (anonymous || creds.SessionToken == "") {
+		delete(hdr, "X-Amz-Security-Token")
+		uh.hadToken = false
 	}
-	hdr := make(http.Header, hdrCount)
-	req.Header = hdr
+	baseReq.Header = hdr
 
 	sc := signScratchPool.Get().(*signScratch)
 	b := sc.buf[:0]
@@ -475,17 +508,18 @@ func (s *Signer) buildSignedGetRange(
 		sc.buf = b[:0]
 		signScratchPool.Put(sc)
 
-		bundle.hdrVals[0] = rangeStr
-		hdr["Range"] = bundle.hdrVals[0:1:1]
+		delete(hdr, "Authorization")
+		delete(hdr, "X-Amz-Date")
+		delete(hdr, "X-Amz-Content-Sha256")
+		uh.hdrVals[0] = rangeStr
+		hdr["Range"] = uh.hdrVals[0:1:1]
 		if ifMatchHeader != "" {
-			bundle.hdrVals[1] = ifMatchHeader
-			hdr["If-Match"] = bundle.hdrVals[1:2:2]
-		}
-		if ctxReq != nil {
-			return ctxReq(req)
+			uh.hdrVals[1] = ifMatchHeader
+			hdr["If-Match"] = uh.hdrVals[1:2:2]
+			uh.hadIfMatch = true
 		}
 
-		return req
+		return baseReq.WithContext(ctx), uh
 	}
 
 	amzDate, dateShort, amzHdr := s.timestamp(now)
@@ -577,10 +611,10 @@ func (s *Signer) buildSignedGetRange(
 	rangeStr := combined[:rangeEnd]
 	authStr := combined[rangeEnd:]
 
-	bundle.hdrVals[0] = rangeStr
-	bundle.hdrVals[1] = authStr
-	hdr["Range"] = bundle.hdrVals[0:1:1]
-	hdr["Authorization"] = bundle.hdrVals[1:2:2]
+	uh.hdrVals[0] = rangeStr
+	uh.hdrVals[1] = authStr
+	hdr["Range"] = uh.hdrVals[0:1:1]
+	hdr["Authorization"] = uh.hdrVals[1:2:2]
 	hdr["X-Amz-Date"] = amzHdr
 	switch payloadHash {
 	case UnsignedPayload:
@@ -592,20 +626,18 @@ func (s *Signer) buildSignedGetRange(
 	}
 	valIdx := 2
 	if ifMatchHeader != "" {
-		bundle.hdrVals[valIdx] = ifMatchHeader
-		hdr["If-Match"] = bundle.hdrVals[valIdx : valIdx+1 : valIdx+1]
+		uh.hdrVals[valIdx] = ifMatchHeader
+		hdr["If-Match"] = uh.hdrVals[valIdx : valIdx+1 : valIdx+1]
+		uh.hadIfMatch = true
 		valIdx++
 	}
 	if creds.SessionToken != "" {
-		bundle.hdrVals[valIdx] = creds.SessionToken
-		hdr["X-Amz-Security-Token"] = bundle.hdrVals[valIdx : valIdx+1 : valIdx+1]
+		uh.hdrVals[valIdx] = creds.SessionToken
+		hdr["X-Amz-Security-Token"] = uh.hdrVals[valIdx : valIdx+1 : valIdx+1]
+		uh.hadToken = true
 	}
 
-	if ctxReq != nil {
-		return ctxReq(req)
-	}
-
-	return req
+	return baseReq.WithContext(ctx), uh
 }
 
 func signedHeadersForGetRange(hasIfMatch, hasToken bool) string {
@@ -1067,4 +1099,12 @@ func FormatCRC32CBase64(crc uint32) string {
 // ChecksumCRC32C computes the hardware-accelerated Castagnoli CRC32C of data.
 func ChecksumCRC32C(data []byte) uint32 {
 	return crc32.Checksum(data, castagnoliTable)
+}
+
+func crc32NewCastagnoli() hash.Hash32 {
+	return crc32.New(castagnoliTable)
+}
+
+func sha256Sum(b []byte) [32]byte {
+	return sha256.Sum256(b)
 }
