@@ -137,8 +137,9 @@ type QueryConfig struct {
 	Timeout            Duration      `yaml:"timeout" json:"timeout"`
 	SyncTimeout        time.Duration `yaml:"sync_timeout"         json:"sync_timeout"`
 	JobTTL             time.Duration `yaml:"job_ttl"              json:"job_ttl"`
-	MaxConcurrent      int           `yaml:"max_concurrent"       json:"max_concurrent"`
-	MaxQueued          int           `yaml:"max_queued"           json:"max_queued"`
+	MaxConcurrent       int           `yaml:"max_concurrent"         json:"max_concurrent"`
+	MaxConcurrentPerKey int           `yaml:"max_concurrent_per_key" json:"max_concurrent_per_key"`
+	MaxQueued           int           `yaml:"max_queued"             json:"max_queued"`
 	QueueTimeout       Duration      `yaml:"queue_timeout"        json:"queue_timeout"`
 	DefaultResultLimit int           `yaml:"default_result_limit" json:"default_result_limit"`
 	MaxResultLimit     int           `yaml:"max_result_limit"     json:"max_result_limit"`
