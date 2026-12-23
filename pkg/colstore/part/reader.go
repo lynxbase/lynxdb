@@ -94,6 +94,12 @@ type Part struct {
 	// filter, and a part without filters has neither.
 	filters []byte
 	groups  []filterGroup
+	// sharedWords holds, per block, the co-located small-column WordIndex
+	// locator when IncompatSharedWordIndex is set; sharedWordSlotBase is
+	// the first slot in soundIndex/soundLists/soundListSecs reserved for
+	// block-level shared word indexes.
+	sharedWords        []sharedWordLoc
+	sharedWordSlotBase uint32
 	// readAhead, when set, is told which bytes of block data are about to
 	// be read; dirReadAhead, when set, is told which bytes of block
 	// directories are about to be read on the directory mapping.
@@ -156,6 +162,15 @@ type Part struct {
 	MaxTime int64
 }
 
+// sharedWordLoc locates one block's co-located small-column WordIndex inside
+// its filter group's GroupWordDirs and GroupWordLists runs.
+type sharedWordLoc struct {
+	dirOff   uint32
+	dirLen   uint32
+	listsOff uint32
+	listsLen uint32
+}
+
 // groupWordCol locates one indexed (pathID, kind) column's contiguous runs
 // inside a filter group's GroupWordDirs and GroupWordLists regions.
 type groupWordCol struct {
@@ -216,6 +231,11 @@ func (g *filterGroup) findWordCol(pathID uint32, kind vec.Kind) (int, *groupWord
 
 func (p *Part) hasGroupWordIndex() bool {
 	return p.incompatFlags&IncompatGroupWordIndex != 0
+}
+
+// HasSharedWords reports whether block i carries a shared small-column WordIndex.
+func (p *Part) HasSharedWords(i int) bool {
+	return i >= 0 && i < len(p.sharedWords) && p.sharedWords[i].dirLen > 0
 }
 
 // filterSpan is the range of filter blocks, from and to in the halves of
@@ -332,10 +352,10 @@ func openAt(buf []byte, baseOff, totalSize uint64, budget *mem.Budget) (*Part, e
 	if err != nil {
 		return nil, err
 	}
-	var sec [secColumnKinds + 1]sectionDesc
-	var has [secColumnKinds + 1]bool
+	var sec [secSharedWords + 1]sectionDesc
+	var has [secSharedWords + 1]bool
 	for _, d := range descs {
-		if d.id >= secPaths && d.id <= secColumnKinds {
+		if d.id >= secPaths && d.id <= secSharedWords {
 			sec[d.id] = d
 			has[d.id] = true
 		}
@@ -474,6 +494,14 @@ func openAt(buf []byte, baseOff, totalSize uint64, budget *mem.Budget) (*Part, e
 	p.index = idxPayload
 	nBlocks := uint64(len(idxPayload) / indexEntrySize)
 
+	hasSharedWI := tr.incompatFlags&IncompatSharedWordIndex != 0
+	if hasSharedWI && (!has[secFilters] || tr.incompatFlags&IncompatGroupWordIndex == 0 || !has[secSharedWords]) {
+		return nil, ErrCorrupt
+	}
+	if !hasSharedWI && has[secSharedWords] {
+		return nil, ErrCorrupt
+	}
+
 	// 4. SEC_FILTERS (optional).
 	if has[secFilters] {
 		filtPayload, releaseFilt, err := decodeSectionPayload(footer, sec[secFilters], acctPtr, true)
@@ -545,8 +573,8 @@ func openAt(buf []byte, baseOff, totalSize uint64, budget *mem.Budget) (*Part, e
 						break
 					}
 				} else {
-					if wDirsOff < end || wDirsOff > dirsOff || wDirsLen > dirsOff-wDirsOff ||
-						wListsLen == 0 || wListsOff < wDirsOff+wDirsLen || wListsOff > dirsOff || wListsLen > dirsOff-wListsOff {
+					if wDirsOff != end || wDirsLen > dirsOff-wDirsOff ||
+						wListsLen == 0 || wListsOff != wDirsOff+wDirsLen || wListsLen > dirsOff-wListsOff {
 						groupsOK = false
 
 						break
@@ -563,7 +591,11 @@ func openAt(buf []byte, baseOff, totalSize uint64, budget *mem.Budget) (*Part, e
 			for g := range p.groups {
 				fg := &p.groups[g]
 				nCols := fr.uvarint()
-				if fr.bad || (fg.wordDirsLen == 0 && nCols != 0) || (fg.wordDirsLen > 0 && nCols == 0) || nCols > uint64(len(p.paths))*2 {
+				maxCols := uint64(len(p.paths)) * 2
+				if hasSharedWI {
+					maxCols++
+				}
+				if fr.bad || (fg.wordDirsLen == 0 && nCols != 0) || (fg.wordDirsLen > 0 && nCols == 0) || nCols > maxCols {
 					groupsOK = false
 
 					break
@@ -581,14 +613,20 @@ func openAt(buf []byte, baseOff, totalSize uint64, budget *mem.Budget) (*Part, e
 					dLen := fr.uvarint()
 					lOff := fr.uvarint()
 					lLen := fr.uvarint()
-					if fr.bad || pid >= uint64(len(p.paths)) || kb == nil {
+					if fr.bad || kb == nil {
 						groupsOK = false
 
 						break
 					}
 					kind := vec.Kind(kb[0])
+					isShared := hasSharedWI && pid == uint64(noPath) && kind == 0
+					if !isShared && (pid >= uint64(len(p.paths)) || (kind != vec.KindString && kind != vec.KindVariant)) {
+						groupsOK = false
+
+						break
+					}
 					key := pid<<8 | uint64(kind)
-					if (kind != vec.KindString && kind != vec.KindVariant) || (ci > 0 && key <= prevKey) ||
+					if (ci > 0 && key <= prevKey) ||
 						dOff != prevDirsEnd || dLen == 0 || dLen > fg.wordDirsLen-dOff ||
 						lOff != prevListsEnd || lLen == 0 || lLen > fg.wordListsLen-lOff {
 						groupsOK = false
@@ -825,7 +863,22 @@ func openAt(buf []byte, baseOff, totalSize uint64, budget *mem.Budget) (*Part, e
 		g.blocks++
 	}
 
-	// 12. SEC_RECENT (optional).
+	// 12. SEC_SHARED_WORDS (required when IncompatSharedWordIndex is set).
+	if has[secSharedWords] {
+		swPayload, releaseSW, err := decodeSectionPayload(footer, sec[secSharedWords], acctPtr, true)
+		if err != nil {
+			return nil, err
+		}
+		ok := p.readSharedWords(swPayload, int(nBlocks))
+		if releaseSW != nil {
+			releaseSW()
+		}
+		if !ok {
+			return nil, ErrCorrupt
+		}
+	}
+
+	// 13. SEC_RECENT (optional).
 	if has[secRecent] {
 		recentPayload, releaseRecent, err := decodeSectionPayload(footer, sec[secRecent], acctPtr, true)
 		if err != nil {
@@ -841,6 +894,72 @@ func openAt(buf []byte, baseOff, totalSize uint64, budget *mem.Budget) (*Part, e
 	}
 
 	return p, nil
+}
+
+// readSharedWords decodes and validates SEC_SHARED_WORDS (one entry per block)
+// against each filter group's (noPath, 0) word-index span and extends the
+// part's WordIndex verification bitsets with one slot per block.
+func (p *Part) readSharedWords(payload []byte, nBlocks int) bool {
+	sr := reader{buf: payload}
+	locs := make([]sharedWordLoc, nBlocks)
+	groupDirs := make([]uint64, len(p.groups))
+	groupLists := make([]uint64, len(p.groups))
+	anyShared := false
+	for i := range nBlocks {
+		dLen := sr.uvarint()
+		if sr.bad {
+			return false
+		}
+		if dLen == 0 {
+			continue
+		}
+		dOff := sr.uvarint()
+		lOff := sr.uvarint()
+		lLen := sr.uvarint()
+		if sr.bad || dLen < indexTrailer || dLen > math.MaxUint32 ||
+			lLen == 0 || lLen > math.MaxUint32 || dLen+lLen > math.MaxUint32 ||
+			dOff > math.MaxUint32 || lOff > math.MaxUint32 {
+			return false
+		}
+		gi := p.groupOf(i)
+		grp := &p.groups[gi]
+		_, col := grp.findWordCol(noPath, 0)
+		if col == nil ||
+			dOff < col.dirsOff || dOff > col.dirsOff+col.dirsLen || dLen > col.dirsOff+col.dirsLen-dOff ||
+			lOff < col.listsOff || lOff > col.listsOff+col.listsLen || lLen > col.listsLen {
+			return false
+		}
+		locs[i] = sharedWordLoc{
+			dirOff:   uint32(dOff),
+			dirLen:   uint32(dLen),
+			listsOff: uint32(lOff),
+			listsLen: uint32(lLen),
+		}
+		groupDirs[gi] += dLen
+		groupLists[gi] += lLen
+		anyShared = true
+	}
+	if sr.bad || len(sr.buf) != 0 || !anyShared {
+		return false
+	}
+	for gi := range p.groups {
+		_, col := p.groups[gi].findWordCol(noPath, 0)
+		if col == nil {
+			if groupDirs[gi] != 0 || groupLists[gi] != 0 {
+				return false
+			}
+		} else if groupDirs[gi] != col.dirsLen || groupLists[gi] != col.listsLen {
+			return false
+		}
+	}
+	p.sharedWords = locs
+	p.sharedWordSlotBase = uint32(len(p.sound) * 64)
+	extraWords := (nBlocks + 63) / 64
+	p.soundIndex = make([]atomic.Uint64, len(p.sound)+extraWords)
+	p.soundLists = make([]atomic.Uint64, len(p.sound)+extraWords)
+	p.soundListSecs = make([]atomic.Uint32, int(p.sharedWordSlotBase)+nBlocks)
+
+	return true
 }
 
 // groupOf returns the number of the filter group of block i.
@@ -1762,6 +1881,9 @@ type Block struct {
 	// of column wordCols[k] at k.
 	words    []WordIndex
 	wordCols []int32
+	// sharedWords holds the block's shared small-column WordIndex once opened.
+	sharedWords     WordIndex
+	sharedWordsOpen bool
 	// noAhead suppresses per-column readAhead when a sequential merge cursor
 	// has already prefetched whole blocks ahead.
 	noAhead bool
@@ -1786,6 +1908,7 @@ func (b *Block) ReleaseBlock() {
 	for i := range b.words {
 		b.words[i].releaseMem()
 	}
+	b.sharedWords.releaseMem()
 	if b.nPins == 0 && len(b.extraPins) == 0 {
 		return
 	}
@@ -2223,6 +2346,7 @@ func (p *Part) OpenBlock(i int, b *Block) error {
 	b.parsed = grow(b.parsed, vec.BitmapWords(int(n)))
 	clear(b.parsed)
 	b.wordCols = b.wordCols[:0]
+	b.sharedWordsOpen = false
 	b.timesRead, b.depth = false, 0
 	if b.d == nil {
 		b.d = &b.ownD
@@ -2601,6 +2725,264 @@ func (b *Block) ColumnsMayContainWithPrefixes(dst vec.Bitmap, hashes, prefixes [
 	return b.ColumnsMayContainProbe(dst, FilterProbe{Hashes: hashes, Prefixes: prefixes})
 }
 
+// SearchProbe holds the result of Block.ProbeSearch for one FilterProbe,
+// separating columns with an own token filter from the block's shared
+// small-column space without parsing small-column directory entries.
+type SearchProbe struct {
+	Filtered   bool
+	SharedMay  bool
+	OwnRefs    []*ColumnRef
+	OwnSkipped int
+	OwnMask    vec.Bitmap
+}
+
+// ProbeSearch probes the open block's token filters for fp, populating dst
+// with whether the shared small-column filter admitted fp and the ColumnRefs
+// of own-filter columns that admitted fp (excluding paths in excluded or
+// NoWords). Small-column directory entries are not parsed.
+func (b *Block) ProbeSearch(dst *SearchProbe, fp FilterProbe, excluded vec.Bitmap) error {
+	p := b.part
+	dst.OwnRefs = dst.OwnRefs[:0]
+	dst.OwnSkipped = 0
+	dst.OwnMask = grow(dst.OwnMask, vec.BitmapWords(len(b.cols)))
+	clear(dst.OwnMask)
+	wantWords := len(fp.Hashes) > 0 || len(fp.Prefixes) > 0
+	wantNgrams := p.hasNgrams && len(fp.Ngrams) > 0
+	if len(p.groups) == 0 {
+		dst.Filtered = false
+		dst.SharedMay = true
+
+		return nil
+	}
+	gi := p.groupOf(b.index)
+	g, first, end := p.blockFilters(b.index)
+	filtered := wantWords || wantNgrams
+	dst.Filtered = filtered
+	if !filtered {
+		dst.SharedMay = true
+		for f := first; f < end; f++ {
+			e := p.filters[f*filterEntrySize:]
+			if e[6]&filterNgram != 0 {
+				continue
+			}
+			path := binary.LittleEndian.Uint32(e)
+			if path == noPath {
+				continue
+			}
+			kind := vec.Kind(e[4])
+			key := uint64(path)<<8 | uint64(kind)
+			i := b.seek(key)
+			if i == len(b.cols) || b.dirKey(i) != key {
+				continue
+			}
+			dst.OwnMask.Set(i)
+			if (excluded != nil && excluded.Get(int(path))) || p.NoWords(path) {
+				continue
+			}
+			ref := b.col(i)
+			if ref.Count == 0 {
+				continue
+			}
+			if kind == vec.KindString && ref.SingleToken() && !ref.MayHoldMatch(fp.Words, fp.Prefix, fp.ExactSub) {
+				continue
+			}
+			dst.OwnRefs = append(dst.OwnRefs, ref)
+		}
+
+		return nil
+	}
+	var fc FilterCursor
+	if p.blocks == nil {
+		fc = FilterCursor{p: p, ctx: b.context(), groupIdx: -1}
+		defer fc.Close()
+	}
+	if p.blocks != nil {
+		if wantWords {
+			p.aheadStripeFirst(gi, fp.Hashes, fp.Prefixes)
+		} else {
+			p.aheadStripeFirst(gi, fp.Ngrams, fp.Chars)
+		}
+	}
+	dst.SharedMay = false
+	for f := first; f < end; f++ {
+		e := p.filters[f*filterEntrySize:]
+		if e[6]&filterNgram != 0 {
+			continue
+		}
+		path := binary.LittleEndian.Uint32(e)
+		kind := vec.Kind(e[4])
+		if path == noPath {
+			if kind != 0 {
+				continue
+			}
+			may := true
+			if wantWords {
+				var err error
+				if p.blocks != nil {
+					may, err = p.holdsWithPrefixes(g, f, fp.Hashes, fp.Prefixes)
+				} else {
+					may, err = fc.holdsWithPrefixes(gi, g, f, fp.Hashes, fp.Prefixes)
+				}
+				if err != nil {
+					return err
+				}
+			}
+			if may && wantNgrams {
+				if fn, _ := p.columnNgramFilter(first, end, noPath, 0); fn >= 0 {
+					var err error
+					if p.blocks != nil {
+						may, err = p.holdsNgrams(g, fn, fp.Ngrams, fp.Chars)
+					} else {
+						may, err = fc.holdsNgrams(gi, g, fn, fp.Ngrams, fp.Chars)
+					}
+					if err != nil {
+						return err
+					}
+				}
+			}
+			dst.SharedMay = may
+
+			continue
+		}
+		key := uint64(path)<<8 | uint64(kind)
+		i := b.seek(key)
+		if i == len(b.cols) || b.dirKey(i) != key {
+			continue
+		}
+		dst.OwnMask.Set(i)
+		if (excluded != nil && excluded.Get(int(path))) || p.NoWords(path) {
+			continue
+		}
+		ref := b.col(i)
+		if ref.Count == 0 {
+			continue
+		}
+		if kind == vec.KindString && ref.SingleToken() && !ref.MayHoldMatch(fp.Words, fp.Prefix, fp.ExactSub) {
+			if !ref.Const() {
+				dst.OwnSkipped++
+			}
+
+			continue
+		}
+		may := true
+		if wantWords {
+			var err error
+			if p.blocks != nil {
+				may, err = p.holdsWithPrefixes(g, f, fp.Hashes, fp.Prefixes)
+			} else {
+				may, err = fc.holdsWithPrefixes(gi, g, f, fp.Hashes, fp.Prefixes)
+			}
+			if err != nil {
+				return err
+			}
+		}
+		if may && wantNgrams {
+			if fn, _ := p.columnNgramFilter(first, end, path, kind); fn >= 0 {
+				var err error
+				if p.blocks != nil {
+					may, err = p.holdsNgrams(g, fn, fp.Ngrams, fp.Chars)
+				} else {
+					may, err = fc.holdsNgrams(gi, g, fn, fp.Ngrams, fp.Chars)
+				}
+				if err != nil {
+					return err
+				}
+			}
+		}
+		if may {
+			dst.OwnRefs = append(dst.OwnRefs, ref)
+		} else if !ref.Const() {
+			dst.OwnSkipped++
+		}
+	}
+
+	return nil
+}
+
+// CountSmallStringColumns returns the number of non-constant, non-excluded,
+// non-NoWords string and variant columns in b not marked in ownMask, scanning
+// fixed directory entries without decoding column statistics.
+func (b *Block) CountSmallStringColumns(ownMask, excluded vec.Bitmap) int {
+	p := b.part
+	n := len(b.cols)
+	dir := b.dir
+	count := 0
+	for i := range n {
+		if ownMask != nil && ownMask.Get(i) {
+			continue
+		}
+		e := dir[i*dirEntrySize:]
+		kind := vec.Kind(e[4])
+		if kind != vec.KindString && kind != vec.KindVariant {
+			continue
+		}
+		if e[5] == encConst || binary.LittleEndian.Uint32(e[8:]) == 0 {
+			continue
+		}
+		pathID := binary.LittleEndian.Uint32(e)
+		if p.NoWords(pathID) || (excluded != nil && excluded.Get(int(pathID))) {
+			continue
+		}
+		count++
+	}
+
+	return count
+}
+
+// HasSmallStringColumn reports whether b holds at least one non-excluded,
+// non-NoWords string or variant column not marked in ownMask.
+func (b *Block) HasSmallStringColumn(ownMask, excluded vec.Bitmap) bool {
+	p := b.part
+	n := len(b.cols)
+	dir := b.dir
+	for i := range n {
+		if ownMask != nil && ownMask.Get(i) {
+			continue
+		}
+		e := dir[i*dirEntrySize:]
+		kind := vec.Kind(e[4])
+		if kind != vec.KindString && kind != vec.KindVariant {
+			continue
+		}
+		if binary.LittleEndian.Uint32(e[8:]) == 0 {
+			continue
+		}
+		pathID := binary.LittleEndian.Uint32(e)
+		if p.NoWords(pathID) || (excluded != nil && excluded.Get(int(pathID))) {
+			continue
+		}
+
+		return true
+	}
+
+	return false
+}
+
+// AnySmallExcluded reports whether any pathID in excludedIDs exists in b as a
+// non-NoWords string or variant column not marked in ownMask.
+func (b *Block) AnySmallExcluded(ownMask vec.Bitmap, excludedIDs []uint32) bool {
+	for _, pid := range excludedIDs {
+		if b.part.NoWords(pid) {
+			continue
+		}
+		for _, kind := range [2]vec.Kind{vec.KindString, vec.KindVariant} {
+			key := uint64(pid)<<8 | uint64(kind)
+			i := b.seek(key)
+			if i == len(b.cols) || b.dirKey(i) != key {
+				continue
+			}
+			if ownMask != nil && ownMask.Get(i) {
+				continue
+			}
+			if binary.LittleEndian.Uint32(b.dir[i*dirEntrySize+8:]) > 0 {
+				return true
+			}
+		}
+	}
+
+	return false
+}
+
 // ColumnsMayContainProbe returns dst, resized to a bit for every column of the
 // block in the order of Columns, with the bit set of each column whose strings
 // may satisfy fp across token, prefix, and n-gram filters.
@@ -2861,6 +3243,8 @@ func (p *Part) Recheck() {
 		p.soundFront[i].Store(0)
 		p.soundCodes[i].Store(0)
 		p.soundPresence[i].Store(0)
+	}
+	for i := range p.soundIndex {
 		p.soundIndex[i].Store(0)
 		p.soundLists[i].Store(0)
 	}

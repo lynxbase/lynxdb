@@ -449,6 +449,14 @@ func TestPartReadsChunksFromItsBlockData(t *testing.T) {
 		g := &whole.groups[i]
 		copy(chunks[g.off:g.off+g.size], rest[g.off:g.off+g.size])
 		clear(rest[g.off : g.off+g.size])
+		if g.wordDirsLen > 0 {
+			copy(chunks[g.wordDirsOff:g.wordDirsOff+g.wordDirsLen], rest[g.wordDirsOff:g.wordDirsOff+g.wordDirsLen])
+			clear(rest[g.wordDirsOff : g.wordDirsOff+g.wordDirsLen])
+		}
+		if g.wordListsLen > 0 {
+			copy(chunks[g.wordListsOff:g.wordListsOff+g.wordListsLen], rest[g.wordListsOff:g.wordListsOff+g.wordListsLen])
+			clear(rest[g.wordListsOff : g.wordListsOff+g.wordListsLen])
+		}
 	}
 	whole.SetBlockData(chunks[:len(chunks)-1])
 	if _, err := whole.MayContainToken(0, 1); err != nil {

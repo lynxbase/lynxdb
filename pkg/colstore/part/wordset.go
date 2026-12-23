@@ -15,6 +15,7 @@ import (
 // place, so each word keeps its own postings and row count.
 type wordSet struct {
 	slots            []wordSlot
+	dirty            []uint32
 	extra            []wordSlot
 	extraCount       int
 	extraSeed        maphash.Seed
@@ -45,7 +46,15 @@ func (s *wordSet) reset() {
 	if len(s.keys) == 0 {
 		return
 	}
-	clear(s.slots)
+	if len(s.dirty)*8 < len(s.slots) {
+		slots := s.slots
+		for _, idx := range s.dirty {
+			slots[idx] = wordSlot{}
+		}
+	} else {
+		clear(s.slots)
+	}
+	s.dirty = s.dirty[:0]
 	if s.extraCount > 0 {
 		clear(s.extra)
 		s.extraCount = 0
@@ -59,6 +68,7 @@ func (s *wordSet) reset() {
 func (s *wordSet) grow() {
 	old := s.slots
 	s.slots = make([]wordSlot, max(2*len(old), 256))
+	s.dirty = s.dirty[:0]
 	mask := uint(len(s.slots) - 1)
 	for _, sl := range old {
 		if sl.hash == 0 {
@@ -69,6 +79,7 @@ func (s *wordSet) grow() {
 			i = (i + 1) & mask
 		}
 		s.slots[i] = sl
+		s.dirty = append(s.dirty, uint32(i))
 	}
 }
 
@@ -150,6 +161,7 @@ func (w *Writer) addWords(s *wordSet, hashes []uint64, spans []uint32, text []by
 				sl = &slots[i]
 			}
 			*sl = wordSlot{hash: h, place: uint32(len(s.keys)), unlisted: true}
+			s.dirty = append(s.dirty, uint32(i))
 			s.keys = append(s.keys, h)
 			w.newWord(s, sl, text[spans[2*k]:spans[2*k+1]])
 			out[k] = sl.place
@@ -243,6 +255,7 @@ func (w *Writer) addWordsUnbounded(s *wordSet, hashes []uint64, text []byte, dst
 				sl = &slots[i]
 			}
 			*sl = wordSlot{hash: h, place: uint32(len(s.keys)), unlisted: true}
+			s.dirty = append(s.dirty, uint32(i))
 			s.keys = append(s.keys, h)
 			dst = append(dst, sl.place)
 
@@ -406,14 +419,18 @@ func (w *Writer) newWord(s *wordSet, sl *wordSlot, token []byte) {
 // appendReps appends the word of every place of s, in the order of places.
 func (s *wordSet) appendReps(dst []wordRep) []wordRep {
 	from := len(dst)
-	for range s.keys {
-		dst = append(dst, wordRep{})
+	need := from + len(s.keys)
+	if cap(dst) < need {
+		grown := make([]wordRep, need, max(2*cap(dst), need))
+		copy(grown, dst)
+		dst = grown
+	} else {
+		dst = dst[:need]
 	}
-	reps := dst[from:]
-	for _, sl := range s.slots {
-		if sl.hash == 0 {
-			continue
-		}
+	reps := dst[from:need]
+	slots := s.slots
+	for _, idx := range s.dirty {
+		sl := &slots[idx]
 		reps[sl.place] = wordRep{head: sl.head, at: sl.at, n: sl.n, unlisted: sl.unlisted}
 	}
 	if s.extraCount > 0 {

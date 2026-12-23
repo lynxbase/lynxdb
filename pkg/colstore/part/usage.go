@@ -273,6 +273,14 @@ func (p *Part) AddUsage(u *Usage, sections func(path string) bool) error {
 		}
 	}
 	// Only the alignment of large filter groups leaves gaps between regions.
+	for i := range p.sharedWords {
+		sw := &p.sharedWords[i]
+		if sw.dirLen == 0 {
+			continue
+		}
+		u.Regions["index.shared.directory"] += int64(sw.dirLen)
+		u.Regions["index.shared.lists"] += int64(sw.listsLen)
+	}
 	u.Regions["filters.padding"] += int64(p.totalSize) - placed
 
 	return nil

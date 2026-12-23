@@ -34,6 +34,7 @@ type colEncodeResult struct {
 	ngOverflow   bool
 	entIdx       int32
 	ixColIdx     int32
+	smallColIdx  int32
 	chunkFrom    int
 	chunkTo      int
 	tokFrom      int
@@ -231,6 +232,7 @@ func (w *Writer) writeColumnsParallel(b *shred.Batch, cols []*shred.Column, rows
 			c := cols[colIdx]
 			chunkFrom := len(wk.block)
 			ixBefore := len(wk.ix.cols)
+			smallBefore := len(wk.small.cols)
 			wk.encodeColumn(c, rows, w.presenceOf[colIdx])
 			res := colEncodeResult{
 				worker:       int16(workerID),
@@ -240,6 +242,7 @@ func (w *Writer) writeColumnsParallel(b *shred.Batch, cols []*shred.Column, rows
 				ngOverflow:   wk.lastNgOverflow,
 				entIdx:       int32(len(wk.ents) - 1),
 				ixColIdx:     -1,
+				smallColIdx:  -1,
 				chunkFrom:    chunkFrom,
 				chunkTo:      len(wk.block),
 				tokFrom:      wk.lastTokFrom,
@@ -251,6 +254,9 @@ func (w *Writer) writeColumnsParallel(b *shred.Batch, cols []*shred.Column, rows
 			if len(wk.ix.cols) > ixBefore {
 				res.ixColIdx = int32(ixBefore)
 				ixTasks[workerID] = append(ixTasks[workerID], tIdx)
+			}
+			if len(wk.small.cols) > smallBefore {
+				res.smallColIdx = int32(smallBefore)
 			}
 			results[tIdx] = res
 		}
@@ -286,12 +292,20 @@ func (w *Writer) writeColumnsParallel(b *shred.Batch, cols []*shred.Column, rows
 
 	preIndexBlockLen := len(w.block)
 	indexedTextLen := 0
+	smallTextLen := 0
+	smallRawLen := 0
 	numIndexed := 0
 	dupIndexedPath := false
 	var seenIndexed vec.Bitmap
 	for tIdx := range results {
 		res := &results[tIdx]
 		preIndexBlockLen += res.chunkTo - res.chunkFrom
+		if res.smallColIdx >= 0 {
+			wk := &workers[res.worker]
+			sc := &wk.small.cols[res.smallColIdx]
+			smallTextLen += int(sc.length)
+			smallRawLen += sc.rawBytes
+		}
 		if res.ixColIdx < 0 {
 			continue
 		}
@@ -307,6 +321,45 @@ func (w *Writer) writeColumnsParallel(b *shred.Batch, cols []*shred.Column, rows
 		} else {
 			seenIndexed.Set(int(ent.pathID))
 		}
+	}
+	if smallRawLen < w.pagedFrom {
+		smallTextLen = 0
+	}
+	totalTextLen := indexedTextLen + smallTextLen
+
+	var smallIdx []byte
+	buildSmall := func() {
+		if smallTextLen == 0 {
+			return
+		}
+		var workerReps [maxParallelColWorkers][]wordRep
+		var workerMap [maxParallelColWorkers][]uint32
+		const unmapped = ^uint32(0)
+		for k := range numWorkers {
+			wsm := &workers[k].small
+			if len(wsm.wordSet.keys) == 0 {
+				continue
+			}
+			wsm.localReps = wsm.wordSet.appendReps(wsm.localReps[:0])
+			workerReps[k] = wsm.localReps
+			m := grow(wsm.tokMap, len(workerReps[k]))
+			for i := range m {
+				m[i] = unmapped
+			}
+			wsm.tokMap = m
+			workerMap[k] = m
+		}
+		for tIdx := range results {
+			res := &results[tIdx]
+			if res.smallColIdx < 0 {
+				continue
+			}
+			k := res.worker
+			sc := &workers[k].small.cols[res.smallColIdx]
+			mergeSmallFromWorker(&w.small, &workers[k].small, sc, workerReps[k], workerMap[k])
+		}
+		smallBudget := int(int64(preIndexBlockLen/indexShare) * int64(smallTextLen) / int64(max(totalTextLen, 1)))
+		smallIdx = w.buildSmallIndex(smallBudget)
 	}
 
 	if numIndexed > 0 {
@@ -325,7 +378,7 @@ func (w *Writer) writeColumnsParallel(b *shred.Batch, cols []*shred.Column, rows
 			wk := &workers[res.worker]
 			ic := &wk.ix.cols[res.ixColIdx]
 			ent := &wk.ents[ic.ent]
-			budget := preIndexBlockLen / indexShare * int(ent.length) / max(indexedTextLen, 1)
+			budget := int(int64(preIndexBlockLen/indexShare) * int64(ent.length) / int64(max(totalTextLen, 1)))
 			idxBytes, pfBytes := wk.columnIndex(ic, budget)
 			if len(pfBytes) > 0 {
 				res.pfFrom = len(wk.ix.pageFilterBuf)
@@ -339,7 +392,7 @@ func (w *Writer) writeColumnsParallel(b *shred.Batch, cols []*shred.Column, rows
 			wk.stats = append(wk.stats, idxBytes...)
 			res.idxTo = len(wk.stats)
 		}
-		if !dupIndexedPath && indexWorkers > 1 {
+		if !dupIndexedPath && (indexWorkers > 1 || (indexWorkers == 1 && smallTextLen > 0)) {
 			var ixWG sync.WaitGroup
 			var ixPanics panicerr.Group
 			firstWorker := -1
@@ -347,7 +400,7 @@ func (w *Writer) writeColumnsParallel(b *shred.Batch, cols []*shred.Column, rows
 				if len(ixTasks[k]) == 0 {
 					continue
 				}
-				if firstWorker < 0 {
+				if firstWorker < 0 && smallTextLen == 0 {
 					firstWorker = k
 					continue
 				}
@@ -361,7 +414,9 @@ func (w *Writer) writeColumnsParallel(b *shred.Batch, cols []*shred.Column, rows
 					}
 				}()
 			}
-			if firstWorker >= 0 {
+			if smallTextLen > 0 {
+				buildSmall()
+			} else if firstWorker >= 0 {
 				for _, tIdx := range ixTasks[firstWorker] {
 					buildOne(tIdx)
 				}
@@ -376,7 +431,10 @@ func (w *Writer) writeColumnsParallel(b *shred.Batch, cols []*shred.Column, rows
 					buildOne(tIdx)
 				}
 			}
+			buildSmall()
 		}
+	} else {
+		buildSmall()
 	}
 
 	releaseHelpers()
@@ -452,6 +510,10 @@ func (w *Writer) writeColumnsParallel(b *shred.Batch, cols []*shred.Column, rows
 				}
 			}
 		}
+	}
+	if len(smallIdx) > 0 {
+		w.stageBlockSharedWordIndex(smallIdx)
+		indexed = true
 	}
 	if indexed {
 		w.listed++

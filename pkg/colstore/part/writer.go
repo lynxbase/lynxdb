@@ -134,7 +134,10 @@ type Writer struct {
 	// IncompatGroupWordIndex.
 	closedGroups        []closedGroupEntry
 	closedGroupCols     []groupWordCol
+	sharedWords         []sharedWordLoc
+	blockSharedWord     sharedWordLoc
 	hasGroupWordIndex   bool
+	hasSharedWordIndex  bool
 	hasPageFilter       bool
 	hasSharedResidual   bool
 	hasStringBounds     bool
@@ -206,6 +209,9 @@ type Writer struct {
 	lastNgChars                   tokenfilter.ByteMask
 	lastSharedFilter, lastHasToks bool
 	lastSingleToken               bool
+	smallMergedOK                 bool
+	smallMergedCol                int
+	smallMergedPairs              int
 
 	// Close hands the buffers on to the next writer.
 	*writerBuffers
@@ -278,8 +284,10 @@ type writerBuffers struct {
 	flatCuts, dictCuts        []int
 	flatRaw, flatStored       int
 	dictRaw, dictStored       int
-	// ix gathers the indexes of the block's large text columns.
-	ix indexBuffers
+	// ix gathers the indexes of the block's large text columns, and small
+	// gathers the shared small-column WordIndex of the block.
+	ix    indexBuffers
+	small smallBuffers
 	// wordRows gathers sampled token postings for large flat string columns
 	// without a WordIndex in keyed parts.
 	wordRows wordRowBuilder
@@ -429,6 +437,8 @@ func resetWriterBuffers(b *writerBuffers, limit int) bool {
 
 	clear(b.own[:cap(b.own)])
 	clear(b.presenceGroups[:cap(b.presenceGroups)])
+	b.small.reset()
+	b.small.clearRefs()
 	b.wordRows.reset()
 	b.dictw.w, b.dictw.l = nil, nil
 
@@ -445,7 +455,7 @@ func resetWriterBuffers(b *writerBuffers, limit int) bool {
 		8*cap(b.groupSecCursor)+
 		80*(cap(b.blockWordEntries)+cap(b.groupWordEntries))+
 		b.wordRows.retained()+
-		b.ix.held() <= limit
+		b.ix.held()+b.small.held() <= limit
 }
 
 var writerPool = mem.Pool[writerBuffers]{Reset: func(b *writerBuffers) bool {
@@ -519,6 +529,7 @@ func (w *Writer) Reset(out io.Writer, opts Options) {
 	clear(w.tried)
 	clear(w.trials)
 	w.ix.scales = w.ix.scales[:0]
+	w.small.scale = 1
 	w.paths, w.noWords, w.colKinds = w.paths[:0], w.noWords[:0], w.colKinds[:0]
 	clear(w.ids)
 	w.index, w.dirs, w.keys, w.lastKey, w.keyStats = w.index[:0], w.dirs[:0], w.keys[:0], w.lastKey[:0], w.keyStats[:0]
@@ -528,7 +539,9 @@ func (w *Writer) Reset(out io.Writer, opts Options) {
 	clear(w.sums)
 	w.sums = w.sums[:0]
 	w.closedGroups, w.closedGroupCols, w.filters, w.filterData = w.closedGroups[:0], w.closedGroupCols[:0], w.filters[:0], w.filterData[:0]
+	w.sharedWords = w.sharedWords[:0]
 	w.hasGroupWordIndex = false
+	w.hasSharedWordIndex = false
 	w.hasPageFilter = false
 	w.hasSharedResidual = false
 	w.hasStringBounds = false
@@ -1164,10 +1177,18 @@ func (w *Writer) copyBlock(src *Part, i int, pathMap []uint32, raw int, follows 
 	}
 	for k := range w.blockWordEntries {
 		srcID := w.blockWordEntries[k].pathID
+		if srcID == noPath {
+			continue
+		}
 		if uint64(srcID) >= uint64(len(pathMap)) || pathMap[srcID] == noPath {
 			return ErrCorrupt
 		}
 		w.blockWordEntries[k].pathID = pathMap[srcID]
+	}
+	if !w.opts.NoTokenFilter && src.HasSharedWords(i) {
+		if err := w.copySharedWordIndex(src, i); err != nil {
+			return err
+		}
 	}
 	if !sorted {
 		w.e.tmp = sortEntries(w.e.tmp[:0], ents)
@@ -1355,13 +1376,12 @@ func (w *Writer) encodeColumn(c *shred.Column, rows int, shared int32) {
 			stAcc = scanSingleTokenColumn(c)
 		}
 		w.singleToken = stAcc.ok()
-		w.ix.collecting, w.ix.idKind = !w.singleToken && (sp == nil || c.Kind != vec.KindString || sp.tentative) && w.collects(c), 0
+		collectSmall := !w.wordless && w.collectsSmall()
+		collected := !w.singleToken && (sp == nil || c.Kind != vec.KindString || sp.tentative) && (w.collects(c) || collectSmall)
+		w.ix.collecting, w.ix.idKind = collected, 0
+		w.smallMergedOK = false
 		w.collectWords()
-		defer func(collected bool) {
-			if collected {
-				w.indexed(c, pairs, max(size, int(w.ents[len(w.ents)-1].length)))
-			}
-		}(w.ix.collecting)
+		isShared := false
 		if sp == nil || c.Kind != vec.KindString || !w.encodeShared(&ent, c, sp) {
 			w.encodeBytes(&ent, c)
 			stAcc.apply(&ent)
@@ -1375,6 +1395,7 @@ func (w *Writer) encodeColumn(c *shred.Column, rows int, shared int32) {
 				size = len(c.Data)
 			}
 		} else {
+			isShared = true
 			if !sp.merged {
 				stAcc.apply(&ent)
 			}
@@ -1384,10 +1405,51 @@ func (w *Writer) encodeColumn(c *shred.Column, rows int, shared int32) {
 			// filter of its own where the strings in the block would.
 			size = c.Count * sp.layout.stride
 		}
+		encoded := max(size, len(w.block)-start)
 		if !w.opts.NoTokenFilter && !w.wordless {
-			w.filterColumn(ent.pathID, c.Kind, max(size, len(w.block)-start), ent.extFlags&flagSingleToken != 0)
+			w.filterColumn(ent.pathID, c.Kind, encoded, ent.extFlags&flagSingleToken != 0)
 		}
+		idKind := w.ix.idKind
+		singleTok := w.singleToken
 		w.wordless, w.singleToken, w.ix.collecting = false, false, false
+		w.finish(&ent, start)
+		if encoded >= w.columnBytes {
+			if collected {
+				w.indexed(c, pairs, encoded)
+			}
+			if w.smallMergedOK {
+				w.small.cols = w.small.cols[:w.smallMergedCol]
+				w.small.pairToks = w.small.pairToks[:w.smallMergedPairs]
+				w.small.pairIDs = w.small.pairIDs[:w.smallMergedPairs]
+				w.smallMergedOK = false
+			}
+		} else if collectSmall {
+			switch {
+			case isShared:
+				if w.smallMergedOK {
+					sc := &w.small.cols[w.smallMergedCol]
+					sc.length = ent.length
+					w.small.textBytes += int(ent.length)
+					w.small.rawBytes += sc.rawBytes
+					w.smallMergedOK = false
+				} else if singleTok {
+					w.addSmallSingleToken(c, &ent, 1)
+				} else {
+					w.addSmallFlatDirect(c, ent.length)
+				}
+				if collected {
+					w.ix.pairTokens, w.ix.pairIDs, w.ix.words = w.ix.pairTokens[:pairs], w.ix.pairIDs[:pairs], w.ix.words[:w.ix.wordsFrom]
+				}
+			case collected:
+				w.addSmallFromCollected(c, &ent, pairs, idKind)
+			default:
+				w.addSmallSingleToken(c, &ent, idKind)
+			}
+		} else if collected {
+			w.ix.pairTokens, w.ix.pairIDs, w.ix.words = w.ix.pairTokens[:pairs], w.ix.pairIDs[:pairs], w.ix.words[:w.ix.wordsFrom]
+		}
+
+		return
 	}
 	w.finish(&ent, start)
 }
@@ -2497,6 +2559,21 @@ func (w *Writer) Close() error {
 	// SEC_COLUMN_KINDS (optional, raw 1 byte per path for cold CachedKinds)
 	fb.addRaw(secColumnKinds, 0, w.colKinds)
 
+	// SEC_SHARED_WORDS (required when IncompatSharedWordIndex is set)
+	if w.hasSharedWordIndex {
+		swBuf := make([]byte, 0, len(w.sharedWords)*12)
+		for i := range w.sharedWords {
+			sw := &w.sharedWords[i]
+			swBuf = binary.AppendUvarint(swBuf, uint64(sw.dirLen))
+			if sw.dirLen > 0 {
+				swBuf = binary.AppendUvarint(swBuf, uint64(sw.dirOff))
+				swBuf = binary.AppendUvarint(swBuf, uint64(sw.listsOff))
+				swBuf = binary.AppendUvarint(swBuf, uint64(sw.listsLen))
+			}
+		}
+		fb.addCompressible(secSharedWords, secRequired, swBuf, footerSharedWordsZstdMin, w.opts.Level)
+	}
+
 	footer := fb.finish(nil)
 	footerOff := w.off
 	footerLen := uint64(len(footer))
@@ -2522,6 +2599,9 @@ func (w *Writer) Close() error {
 	}
 	if w.hasGroupWordIndex {
 		incompatFlags |= IncompatGroupWordIndex
+	}
+	if w.hasSharedWordIndex {
+		incompatFlags |= IncompatSharedWordIndex
 	}
 	if w.hasPageFilter {
 		incompatFlags |= IncompatPageFilter

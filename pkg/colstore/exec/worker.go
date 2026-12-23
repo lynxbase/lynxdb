@@ -49,6 +49,22 @@ const (
 	prefixRange
 )
 
+// sharedWordEntry caches the open block's shared small-column WordIndex lookup
+// for one predAny probe.
+type sharedWordEntry struct {
+	state uint8
+	lo    int32
+	hi    int32
+}
+
+const (
+	sharedUnknown uint8 = iota
+	sharedFallback
+	sharedAbsent
+	sharedAll
+	sharedRange
+)
+
 // scratch is the memory a worker keeps between queries.
 type scratch struct {
 	pathID []uint32
@@ -61,6 +77,7 @@ type scratch struct {
 	probed   []uint8
 	wordAt   []int32
 	prefixAt []prefixEntry
+	sharedAt []sharedWordEntry
 	// entryCols holds, per path, the codes of the dictionary of the open
 	// block's string column there, read without its entries when
 	// entryColsOK marks them.
@@ -122,19 +139,21 @@ type scratch struct {
 	dictCounts []uint32
 	entryBits  vec.Bitmap
 	// anyCol and idx2 serve a match over every string column of a block;
-	// anyMay holds, per probe of the filter, which columns of the open block
-	// may contain its pattern when anyMayOK marks it (slot 0 is uncached
-	// scratch for unprobed predicates), anyRefs holds the candidate columns
-	// passed to read-ahead and decoded, and anyRows holds the rows of the
-	// values of a column with gaps.
-	anyCol   vec.Column
-	anyCode  vec.Column
-	hexCol   part.Hex16Column
-	idx2     []uint32
-	anyMay   []vec.Bitmap
-	anyMayOK []bool
-	anyRefs  []*part.ColumnRef
-	anyRows  []uint32
+	// anyProbe holds, per probe of the filter, the block's ProbeSearch result
+	// when anyMayOK marks it (slot 0 is uncached scratch for unprobed
+	// predicates), anyRefs holds the candidate columns passed to read-ahead
+	// and decoded, anyRows holds the rows of the values of a column with gaps,
+	// and partExcluded / excludedIDs cache w.q.excluded for the open part.
+	anyCol       vec.Column
+	anyCode      vec.Column
+	hexCol       part.Hex16Column
+	idx2         []uint32
+	anyProbe     []part.SearchProbe
+	anyMayOK     []bool
+	anyRefs      []*part.ColumnRef
+	anyRows      []uint32
+	partExcluded vec.Bitmap
+	excludedIDs  []uint32
 	// anyString tests one string inside a variant against anyMatcher and
 	// notes a match in anyHit; it is made once, so a value costs no
 	// closure.
@@ -233,12 +252,17 @@ func newWorker(x *execution) *worker {
 	s.probed = fit(s.probed, q.probes+1)
 	s.wordAt = fit(s.wordAt, q.probes+1)
 	s.prefixAt = fit(s.prefixAt, q.probes+1)
-	s.anyMay, s.anyMayOK = fit(s.anyMay, q.probes+1), fit(s.anyMayOK, q.probes+1)
+	s.sharedAt = fit(s.sharedAt, q.probes+1)
+	s.anyProbe, s.anyMayOK = fit(s.anyProbe, q.probes+1), fit(s.anyMayOK, q.probes+1)
 	clear(s.anyMayOK)
-	for i := range s.anyMay {
-		s.anyMay[i] = s.anyMay[i][:0]
+	for i := range s.anyProbe {
+		clear(s.anyProbe[i].OwnRefs[:cap(s.anyProbe[i].OwnRefs)])
+		s.anyProbe[i].OwnRefs = s.anyProbe[i].OwnRefs[:0]
+		s.anyProbe[i].OwnMask = s.anyProbe[i].OwnMask[:0]
 	}
 	s.anyRefs = s.anyRefs[:0]
+	s.partExcluded = s.partExcluded[:0]
+	s.excludedIDs = s.excludedIDs[:0]
 	s.entryCols, s.entryColsOK = fit(s.entryCols, len(q.paths)), fit(s.entryColsOK, len(q.paths))
 	s.refs = fit(s.refs, slots)
 	s.state = fit(s.state, slots)
@@ -324,6 +348,10 @@ func (w *worker) release() {
 	clear(w.refs)
 	clear(w.anyRefs[:cap(w.anyRefs)])
 	w.anyRefs = w.anyRefs[:0]
+	for i := range w.anyProbe {
+		clear(w.anyProbe[i].OwnRefs[:cap(w.anyProbe[i].OwnRefs)])
+		w.anyProbe[i].OwnRefs = w.anyProbe[i].OwnRefs[:0]
+	}
 	for i := range w.views {
 		w.views[i].Drop()
 	}
@@ -416,9 +444,10 @@ func (w *worker) held() int {
 		n += 8*used(w.ints[i]) + used(w.valids[i])
 	}
 
-	for i := range w.anyMay {
-		n += 8 * used(w.anyMay[i])
+	for i := range w.anyProbe {
+		n += 8*used(w.anyProbe[i].OwnMask) + int(unsafe.Sizeof((*part.ColumnRef)(nil)))*used(w.anyProbe[i].OwnRefs)
 	}
+	n += 8*used(w.partExcluded) + 4*used(w.excludedIDs)
 	n += 4*cap(w.cands) + 4*cap(w.other) + w.candText.Retained() + 4*used(w.dictRemap) + 4*used(w.dictHT) +
 		w.reState.HeldBytes() +
 		int(unsafe.Sizeof((*part.ColumnRef)(nil)))*used(w.anyRefs)
@@ -436,6 +465,27 @@ func (w *worker) open(p *part.Part, b *part.Block) {
 		for i, name := range w.q.paths {
 			w.pathID[i], w.pathOK[i] = p.PathID(name)
 		}
+		if len(w.q.excluded) > 0 {
+			paths := p.Paths()
+			w.excludedIDs = w.excludedIDs[:0]
+			for id, name := range paths {
+				if w.q.excluded.Hides(name) {
+					w.excludedIDs = append(w.excludedIDs, uint32(id))
+				}
+			}
+			if len(w.excludedIDs) > 0 {
+				w.partExcluded = sized(w.partExcluded, vec.BitmapWords(len(paths)))
+				clear(w.partExcluded)
+				for _, id := range w.excludedIDs {
+					w.partExcluded.Set(int(id))
+				}
+			} else {
+				w.partExcluded = w.partExcluded[:0]
+			}
+		} else {
+			w.excludedIDs = w.excludedIDs[:0]
+			w.partExcluded = w.partExcluded[:0]
+		}
 		w.wants = w.wantedAhead(w.wants[:0])
 	}
 	if w.x.ords != nil {
@@ -448,6 +498,7 @@ func (w *worker) open(p *part.Part, b *part.Block) {
 	clear(w.probed)
 	clear(w.wordAt)
 	clear(w.prefixAt)
+	clear(w.sharedAt)
 	clear(w.anyMayOK)
 	clear(w.entryColsOK)
 	clear(w.state)

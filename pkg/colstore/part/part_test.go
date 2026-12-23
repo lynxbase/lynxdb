@@ -549,6 +549,13 @@ func corruptPartsFail(t *testing.T, opts Options) {
 					failed = true
 				}
 			}
+			if sx, err := b.SharedWords(); err != nil {
+				failed = true
+			} else if sx != nil {
+				if _, err := sx.AppendRange(0, sx.Words(), nil); err != nil {
+					failed = true
+				}
+			}
 		}
 
 		return failed
@@ -609,7 +616,15 @@ func corruptPartsFail(t *testing.T, opts Options) {
 			places = append(places, index+i*indexEntrySize+at)
 		}
 	}
+	// Skip filter entries' cells-log byte (offset 5): with a recomputed footer
+	// CRC, incrementing cells-log on a filter with even blocks-per-cell yields
+	// another structurally valid filter layout.
+	filtEntriesStart := filtStart + uvarintLen(uint64(len(p.filters)/filterEntrySize)) + uvarintLen(uint64(len(p.groups)))
+	filtEntriesEnd := filtEntriesStart + len(p.filters)
 	for at := filtStart; at < filtStart+int(filtDesc.storedLen); at++ {
+		if at >= filtEntriesStart && at < filtEntriesEnd && (at-filtEntriesStart)%filterEntrySize == 5 {
+			continue
+		}
 		places = append(places, at)
 	}
 	for trial := range trials {

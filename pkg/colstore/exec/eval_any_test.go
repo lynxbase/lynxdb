@@ -198,7 +198,9 @@ func TestEvalAnyOptimizationsParityAndPruning(t *testing.T) {
 		}
 	})
 
-	// Verify coalesced read-ahead requests across the ~20 small candidate columns.
+	// Verify shared small-column WordIndex settles frequent words without
+	// searching small columns, while case-sensitive fallback still coalesces
+	// read-ahead across the ~20 small candidate columns.
 	t.Run("coalesced read-ahead on wide logs", func(t *testing.T) {
 		var mu sync.Mutex
 		var asks [][2]int
@@ -210,12 +212,24 @@ func TestEvalAnyOptimizationsParityAndPruning(t *testing.T) {
 			})
 			h.Part.ForgetReadAhead()
 		}
-		res, err := exec.Run(context.Background(), snap, countPlan(anyWord("error")), exec.Options{Workers: 1, Forgetful: true})
+		listedRes, err := exec.Run(context.Background(), snap, countPlan(anyWord("error")), exec.Options{Workers: 1, Forgetful: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if listedRes.Stats.ColumnsSearched != 0 || listedRes.Stats.CountedByDirectory != 1 {
+			t.Fatalf("expected listed small-column word answered from directory with 0 columns searched, got %+v", listedRes.Stats)
+		}
+
+		asks = asks[:0]
+		for _, h := range snap.Parts() {
+			h.Part.ForgetReadAhead()
+		}
+		res, err := exec.Run(context.Background(), snap, countPlan(exec.MatchAny(tokenfilter.Word("ERROR"))), exec.Options{Workers: 1, Forgetful: true})
 		if err != nil {
 			t.Fatal(err)
 		}
 		if res.Stats.ColumnsSearched < 15 {
-			t.Fatalf("expected at least 15 small noPath columns searched, got %+v", res.Stats)
+			t.Fatalf("expected at least 15 small noPath columns searched for case-sensitive fallback, got %+v", res.Stats)
 		}
 		if len(asks) == 0 || int64(len(asks)) >= res.Stats.ColumnsSearched {
 			t.Fatalf("got %d read-ahead requests for %d searched columns; expected coalescing: %v",
@@ -238,7 +252,8 @@ func TestEvalAnySkipsCodesOnZeroHitDictColumns(t *testing.T) {
 			'a'+i%8, 'a'+i%6))
 	}
 	var buf bytes.Buffer
-	w := part.NewWriter(&buf, part.Options{})
+	// Disable WordIndex so evalAny exercises the block-dictionary entry-scan path.
+	w := part.NewWriter(&buf, part.Options{NoWordIndex: true})
 	batch := shred.NewBatch(shred.Options{TimeField: "ts"})
 	for _, doc := range docs {
 		if err := batch.AddJSON(doc, 0); err != nil {
