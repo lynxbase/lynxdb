@@ -2059,3 +2059,182 @@ func TestGroupWordListsSectionTierOrderingAndCopyBlock(t *testing.T) {
 		t.Fatalf("unaccounted bytes in merged multi-section part: %+v", u.Regions)
 	}
 }
+
+func TestWordIndexListSingleAndDigitTieBreak(t *testing.T) {
+	t.Parallel()
+
+	// Build a flat paged block where "error" and "panic" appear in 1 row each,
+	// tied with thousands of 1-row digit/hex tokens that exceed the WordIndex
+	// budget. Non-digit words must be admitted ahead of digit-bearing ties and
+	// stored inline via listSingle (0 bytes in lists).
+	const rows = 4096
+	batch := shred.NewBatch(shred.Options{})
+	for r := range rows {
+		var body string
+		switch r {
+		case 137:
+			body = fmt.Sprintf("service request error tok%06x val%06d", r*17+3, r)
+		case 2049:
+			body = fmt.Sprintf("service request panic tok%06x val%06d", r*17+3, r)
+		default:
+			body = fmt.Sprintf("service request ok tok%06x val%06d hex%08x", r*17+3, r, r*2654435761)
+		}
+		if err := batch.AddJSON([]byte(fmt.Sprintf(`{"body":%q}`, body)), int64(r)*1000); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var buf bytes.Buffer
+	w := NewWriter(&buf, Options{})
+	if err := w.WriteBatch(batch); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	p, err := Open(buf.Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkIndexes(t, p)
+
+	var b Block
+	if err := p.OpenBlock(0, &b); err != nil {
+		t.Fatal(err)
+	}
+	bodyID, ok := p.PathID("body")
+	if !ok {
+		t.Fatal("missing body path")
+	}
+	ref, ok := b.Column(bodyID, vec.KindString)
+	if !ok {
+		t.Fatal("missing body column")
+	}
+	var x WordIndex
+	if ok, err := b.WordIndex(ref, &x); err != nil || !ok {
+		t.Fatalf("WordIndex: ok=%v err=%v", ok, err)
+	}
+	if x.Complete() {
+		t.Fatal("expected digit-bearing 1-row tokens to be omitted under budget")
+	}
+
+	wantSingle := map[string]uint32{"error": 137, "panic": 2049}
+	var singleIDs []int
+	for word, wantRow := range wantSingle {
+		idx, found := x.Find([]byte(word))
+		if !found {
+			t.Fatalf("expected non-digit 1-row word %q to be listed ahead of digit ties", word)
+		}
+		if x.Rows(idx) != 1 {
+			t.Fatalf("%q: Rows=%d, want 1", word, x.Rows(idx))
+		}
+		meta := binary.LittleEndian.Uint16(x.meta[idx*wordEntry+2:])
+		if meta>>14 != listSingle {
+			t.Fatalf("%q: form=%d, want listSingle (%d)", word, meta>>14, listSingle)
+		}
+		if x.ListBytes(idx, idx+1) != 0 {
+			t.Fatalf("%q: ListBytes=%d, want 0", word, x.ListBytes(idx, idx+1))
+		}
+		got, err := x.AppendList(idx, nil)
+		if err != nil || !slices.Equal(got, []uint32{wantRow}) {
+			t.Fatalf("%q: AppendList=(%v, %v), want [%d]", word, got, err, wantRow)
+		}
+		singleIDs = append(singleIDs, idx)
+	}
+	// Reading listSingle words with groups==0 must not decompress lists at all.
+	if x.groups == 0 && (x.read || x.secLoaded != 0) {
+		t.Fatalf("AppendList on listSingle unexpectedly loaded lists (read=%v secLoaded=%x)", x.read, x.secLoaded)
+	}
+	bits := make(vec.Bitmap, vec.BitmapWords(x.Universe()))
+	if err := x.OrWords(singleIDs, bits); err != nil {
+		t.Fatalf("OrWords(listSingle): %v", err)
+	}
+	if x.groups == 0 && (x.read || x.secLoaded != 0) {
+		t.Fatalf("OrWords on listSingle unexpectedly loaded lists (read=%v secLoaded=%x)", x.read, x.secLoaded)
+	}
+	if !bits.Get(137) || !bits.Get(2049) || bits.Count() != 2 {
+		t.Fatalf("OrWords(listSingle) unexpected bitmap count=%d", bits.Count())
+	}
+
+	// Standalone EncodeWordIndexSplit: all-singleton postings (0 raw list bytes),
+	// 1-template dict with rows > 1, and > maxListBytes fallback to listRuns.
+	in := WordIndexSplitInput{
+		Universe: 20000,
+		Complete: true,
+		Postings: []WordPosting{
+			{Word: []byte("alpha"), IDs: []uint32{42}, Rows: 500},
+			{Word: []byte("beta"), IDs: []uint32{16383}, Rows: 1},
+			{Word: []byte("gamma"), IDs: []uint32{16384}, Rows: 1},
+		},
+	}
+	lists, dir, err := EncodeWordIndexSplit(nil, nil, in, nil)
+	if err != nil {
+		t.Fatalf("EncodeWordIndexSplit: %v", err)
+	}
+	var sx WordIndex
+	if err := DecodeWordDir(dir, in.Universe, true, &sx); err != nil {
+		t.Fatalf("DecodeWordDir: %v", err)
+	}
+	// alpha and beta are inline listSingle and work even before DecodeWordLists.
+	if got, err := sx.AppendList(0, nil); err != nil || !slices.Equal(got, []uint32{42}) || sx.Rows(0) != 500 {
+		t.Fatalf("alpha before DecodeWordLists: ids=%v rows=%d err=%v", got, sx.Rows(0), err)
+	}
+	if got, err := sx.AppendList(1, nil); err != nil || !slices.Equal(got, []uint32{16383}) || sx.Rows(1) != 1 {
+		t.Fatalf("beta before DecodeWordLists: ids=%v rows=%d err=%v", got, sx.Rows(1), err)
+	}
+	if got, err := sx.AppendRange(0, 2, nil); err != nil || !slices.Equal(got, []uint32{42, 16383}) {
+		t.Fatalf("AppendRange(0,2) before DecodeWordLists: ids=%v err=%v", got, err)
+	}
+	// gamma (ID 16384 > maxListBytes) uses listRuns and needs DecodeWordLists.
+	if _, err := sx.AppendList(2, nil); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("gamma before DecodeWordLists: err=%v, want ErrCorrupt", err)
+	}
+	if err := DecodeWordLists(&sx, lists); err != nil {
+		t.Fatalf("DecodeWordLists: %v", err)
+	}
+	if got, err := sx.AppendList(2, nil); err != nil || !slices.Equal(got, []uint32{16384}) {
+		t.Fatalf("gamma after DecodeWordLists: ids=%v err=%v", got, err)
+	}
+
+	// All-listSingle postings produce a valid 1-byte empty lists blob.
+	allSingle := WordIndexSplitInput{
+		Universe: 100,
+		Complete: true,
+		Postings: []WordPosting{
+			{Word: []byte("one"), IDs: []uint32{7}, Rows: 10},
+			{Word: []byte("two"), IDs: []uint32{99}, Rows: 20},
+		},
+	}
+	sLists, sDir, err := EncodeWordIndexSplit(nil, nil, allSingle, nil)
+	if err != nil {
+		t.Fatalf("EncodeWordIndexSplit(allSingle): %v", err)
+	}
+	var ax WordIndex
+	if err := DecodeWordDir(sDir, allSingle.Universe, true, &ax); err != nil {
+		t.Fatalf("DecodeWordDir(allSingle): %v", err)
+	}
+	if err := DecodeWordLists(&ax, sLists); err != nil {
+		t.Fatalf("DecodeWordLists(allSingle): %v", err)
+	}
+	if got, err := ax.AppendRange(0, 2, nil); err != nil || !slices.Equal(got, []uint32{7, 99}) {
+		t.Fatalf("allSingle AppendRange: ids=%v err=%v", got, err)
+	}
+
+	// Forged out-of-range listSingle ID (>= universe) must fail with ErrCorrupt.
+	badDir := slices.Clone(sDir)
+	wordBytes := int(binary.LittleEndian.Uint32(badDir[len(badDir)-indexTrailer+8:]))
+	binary.LittleEndian.PutUint16(badDir[wordBytes+2:], listSingle<<14|uint16(allSingle.Universe))
+	binary.LittleEndian.PutUint32(badDir[len(badDir)-4:], crc32.Checksum(badDir[:len(badDir)-4], castagnoli))
+	var bx WordIndex
+	if err := DecodeWordDir(badDir, allSingle.Universe, true, &bx); err != nil {
+		t.Fatalf("DecodeWordDir(badDir): %v", err)
+	}
+	if _, err := bx.AppendList(0, nil); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("out-of-range listSingle AppendList: err=%v, want ErrCorrupt", err)
+	}
+	if _, err := bx.AppendRange(0, 2, nil); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("out-of-range listSingle AppendRange: err=%v, want ErrCorrupt", err)
+	}
+	if err := bx.OrWords([]int{0}, make(vec.Bitmap, vec.BitmapWords(allSingle.Universe))); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("out-of-range listSingle OrWords: err=%v, want ErrCorrupt", err)
+	}
+}

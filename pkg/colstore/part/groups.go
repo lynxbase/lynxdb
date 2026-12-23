@@ -310,12 +310,17 @@ func (w *Writer) appendWordDirectory(c *indexColumn, section []byte, byWord []in
 	words := len(out) - from
 	for j, i := range byWord {
 		t := &ix.tokens[i]
-		form, size := t.form, t.size
+		form, metaVal := t.form, t.size
 		if forms != nil {
-			form, size = forms[j], sizes[j]
+			form, metaVal = forms[j], sizes[j]
+			if form == listSingle {
+				metaVal = uint16(ix.groups.lists[ix.groups.listAt[j]])
+			}
+		} else if form == listSingle {
+			metaVal = uint16(w.listIDs(c, t)[0])
 		}
 		out = binary.LittleEndian.AppendUint16(out, uint16(t.rows-1))
-		out = binary.LittleEndian.AppendUint16(out, form<<14|size)
+		out = binary.LittleEndian.AppendUint16(out, form<<14|metaVal)
 	}
 	ix.buckets = buckets
 	complete := !c.hasOverflow && len(byWord) == c.keysTo-c.keysFrom

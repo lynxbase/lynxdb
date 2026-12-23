@@ -268,10 +268,11 @@ func TestOrWordGroupListedFirstAndLiveMask(t *testing.T) {
 
 	// 1. Paged encDict with WordIndex:
 	// - Block 0: "payment" (even entries) and "exception" (odd entries) are both
-	//   listed and together cover every dictionary entry; "rareone" appears in 1
-	//   entry so it stays unlisted. Listed-first must short-circuit without
-	//   scanning text for "rareone".
-	// - Block 1: "payment" is listed (1/4 of entries), "rareone" and "raretwo"
+	//   listed and together cover every dictionary entry; "rare1" (digit-bearing)
+	//   appears in 1 entry and ties with the 1-entry hex tokens so it stays
+	//   unlisted. Listed-first must short-circuit without scanning text for
+	//   "rare1".
+	// - Block 1: "payment" is listed (1/4 of entries), "rare1" and "rare2"
 	//   appear in 1 entry each (unlisted), "absentword" is absent.
 	dictDocs := make([][]byte, 2*blockRows)
 	for i := range dictDocs {
@@ -286,17 +287,17 @@ func TestOrWordGroupListedFirstAndLiveMask(t *testing.T) {
 				tpl += " exception"
 			}
 			if entry == 1 {
-				tpl += " rareone"
+				tpl += " rare1"
 			}
 		} else {
 			if entry%4 == 0 {
 				tpl += " payment"
 			}
 			if entry == 3 {
-				tpl += " rareone"
+				tpl += " rare1"
 			}
 			if entry == 5 {
-				tpl += " raretwo"
+				tpl += " rare2"
 			}
 		}
 		if i%17 == 0 {
@@ -311,8 +312,8 @@ func TestOrWordGroupListedFirstAndLiveMask(t *testing.T) {
 		f := exec.Or(
 			word("msg", "payment"),
 			word("msg", "exception"),
-			word("msg", "rareone"),
-			word("msg", "raretwo"),
+			word("msg", "rare1"),
+			word("msg", "rare2"),
 			word("msg", "absentword"),
 		)
 		// Count only over block 0 (first half timestamps): payment + exception cover

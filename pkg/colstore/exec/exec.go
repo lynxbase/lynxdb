@@ -618,6 +618,22 @@ func (x *execution) block(n int, p *part.Part, b *part.Block) error {
 
 				return nil
 			}
+			n, ok, err = w.dictCount(q.filter)
+			if err = w.faulted(err); err != nil {
+				return err
+			}
+			if ok {
+				if n == 0 {
+					x.empty(p, b)
+
+					return nil
+				}
+				w.agg.words[q.agg.rows] += int64(n)
+				w.blocks++
+				w.matched += int64(n)
+
+				return nil
+			}
 		}
 		v, floor, err := w.evalBlock()
 		if err != nil {

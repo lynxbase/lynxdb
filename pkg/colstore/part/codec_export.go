@@ -326,13 +326,28 @@ func EncodeWordIndexSplit(listsDst, dirDst []byte, in WordIndexSplitInput, scrat
 		freqSorted := true
 		for i := range n {
 			byFreq[i] = int32(i)
-			if i > 0 && in.Postings[i-1].Rows < in.Postings[i].Rows {
-				freqSorted = false
+			if i > 0 && freqSorted {
+				prev, cur := &in.Postings[i-1], &in.Postings[i]
+				if prev.Rows < cur.Rows || (prev.Rows == cur.Rows && wordHasDigit(prev.Word) && !wordHasDigit(cur.Word)) {
+					freqSorted = false
+				}
 			}
 		}
 		if !freqSorted {
 			slices.SortStableFunc(byFreq, func(a, b int32) int {
-				return cmp.Compare(in.Postings[b].Rows, in.Postings[a].Rows)
+				if r := cmp.Compare(in.Postings[b].Rows, in.Postings[a].Rows); r != 0 {
+					return r
+				}
+				da, db := wordHasDigit(in.Postings[a].Word), wordHasDigit(in.Postings[b].Word)
+				if da != db {
+					if !da {
+						return -1
+					}
+
+					return 1
+				}
+
+				return 0
 			})
 		}
 		scratch.byFreq = byFreq
@@ -427,8 +442,12 @@ func EncodeWordIndexSplit(listsDst, dirDst []byte, in WordIndexSplitInput, scrat
 	}
 	wordsBytes := len(dirDst) - dirBase
 	for _, idx := range byWord {
+		metaVal := sizes[idx]
+		if forms[idx] == listSingle {
+			metaVal = uint16(in.Postings[idx].IDs[0])
+		}
 		dirDst = binary.LittleEndian.AppendUint16(dirDst, uint16(in.Postings[idx].Rows-1))
-		dirDst = binary.LittleEndian.AppendUint16(dirDst, forms[idx]<<14|sizes[idx])
+		dirDst = binary.LittleEndian.AppendUint16(dirDst, forms[idx]<<14|metaVal)
 	}
 	scratch.buckets = buckets
 	dirDst = appendWordDirTail(dirDst, dirBase, listsDst[listsBase:], wordsBytes, n, in.Universe, in.Groups, in.Complete, &in.Summary, wordSec, buckets, secDescs, secCount)

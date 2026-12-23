@@ -660,6 +660,13 @@ func (w *Writer) startFilters(entry []byte, first int) {
 	w.grouped++
 }
 
+// dictFilterBytes returns the minimum distinct dictionary text bytes for an
+// unpaged encDict column (whose decoded rows reach pagedFrom) to get its own
+// token filter and WordIndex when its compressed chunk is below columnBytes.
+func (w *Writer) dictFilterBytes() int {
+	return max(w.columnBytes/16, 1)
+}
+
 // filterColumn gives the column whose tokens columnKeys holds, encoded in
 // encoded bytes, a filter of its own when it is large, and leaves them to the
 // filter of the block's other columns when it is small.
@@ -1299,6 +1306,9 @@ func (w *Writer) encodeColumn(c *shred.Column, rows int, shared int32) {
 			w.encodeBytes(&ent, c)
 			if ent.enc == encFlat && w.valuesPaged || ent.enc == encDict && w.entriesPaged {
 				ent.flags |= flagPaged
+			}
+			if ent.flags&flagPaged != 0 || (ent.enc == encDict && (len(w.dictBytes) >= w.dictFilterBytes() || !w.counted)) {
+				size = len(c.Data)
 			}
 		} else {
 			// A false answer of the filter costs the strings of the

@@ -379,7 +379,7 @@ func TestFiltersAgreeAcrossStoreStates(t *testing.T) {
 			}
 			// Flushed runs answer from their text until a merge lists their
 			// words.
-			if listed := st.blockRows != 0 && strings.Contains(st.steps, "c") && !st.noLists; (used.WordsByList > 0) != listed ||
+			if listed := strings.Contains(st.steps, "c") && !st.noLists; (used.WordsByList > 0) != listed ||
 				(used.CountedByDirectory > 0) != listed || (used.TextPagesRead > 0) != listed {
 				t.Errorf("%d words settled by lists, %d blocks counted by directory, %d pages read for some values",
 					used.WordsByList, used.CountedByDirectory, used.TextPagesRead)

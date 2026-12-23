@@ -66,7 +66,7 @@ func TestWordsOfOneHashAgreeWithText(t *testing.T) {
 				for k, f := range filters {
 					count := &exec.Aggregate{Input: &exec.Scan{Filter: f}, Aggs: []exec.Agg{{Name: "count", Func: exec.Count}}}
 					s := agreeCompare(t, snap, count, false, fmt.Sprintf("count %v", f))
-					if k == 0 && (s.CountedByDirectory > 0) != (word == c.listed) {
+					if k == 0 && (s.CountedByDirectory > 0) != (c.listed != "") {
 						t.Errorf("%s: %d counts from directories", word, s.CountedByDirectory)
 					}
 					ids := &exec.Project{Input: &exec.Scan{Filter: f}, Exprs: []exec.Named{named("ts", num("ts"))}}
