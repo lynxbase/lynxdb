@@ -3311,6 +3311,23 @@ func (p *Part) holdsAny(g *filterGroup, f int, hashes []uint64) (bool, error) {
 	return false, nil
 }
 
+func verifyFilterPageCRC(page []byte) bool {
+	return len(page) > 4 && crc32.Checksum(page[4:], castagnoli) == binary.LittleEndian.Uint32(page)
+}
+
+func splitCellMayContainFrom(base []byte, baseOff, groupOff, n, size, h uint64, cells int) bool {
+	var buf [1024]byte
+	cell := buf[:0]
+	for at, end := n, n+size; at < end; {
+		from := groupOff + at/pageBlocks*filterPage + (1+at%pageBlocks)*tokenfilter.BlockBytes - baseOff
+		take := min(end-at, pageBlocks-at%pageBlocks)
+		cell = append(cell, base[from:from+take*tokenfilter.BlockBytes]...)
+		at += take
+	}
+
+	return tokenfilter.CellMayContain(cell, h, cells)
+}
+
 // checkPages checks the pages that hold the size filter blocks of group g
 // from block n on against their checksums, each the first time it is read.
 func (p *Part) checkPages(g *filterGroup, n, size uint64) error {
@@ -3320,7 +3337,7 @@ func (p *Part) checkPages(g *filterGroup, n, size uint64) error {
 		}
 		// The view of the part that reads the pages asked for and no others.
 		page := p.blocks[g.off+pg*filterPage : g.off+min((pg+1)*filterPage, g.size)]
-		if crc32.Checksum(page[4:], castagnoli) != binary.LittleEndian.Uint32(page) {
+		if !verifyFilterPageCRC(page) {
 			return ErrCorrupt
 		}
 		g.sound[pg>>6].Or(1 << (pg & 63))
@@ -3332,16 +3349,7 @@ func (p *Part) checkPages(g *filterGroup, n, size uint64) error {
 // splitCellMayContain is CellMayContain for a cell of size filter blocks,
 // from block n of group g on, that two pages or more hold.
 func (p *Part) splitCellMayContain(g *filterGroup, n, size, h uint64, cells int) bool {
-	var buf [1024]byte
-	cell := buf[:0]
-	for at, end := n, n+size; at < end; {
-		from := g.off + at/pageBlocks*filterPage + (1+at%pageBlocks)*tokenfilter.BlockBytes
-		take := min(end-at, pageBlocks-at%pageBlocks)
-		cell = append(cell, p.blocks[from:from+take*tokenfilter.BlockBytes]...)
-		at += take
-	}
-
-	return tokenfilter.CellMayContain(cell, h, cells)
+	return splitCellMayContainFrom(p.blocks, 0, g.off, n, size, h, cells)
 }
 
 // FilterColumns is Block.FilterColumns for block i, without opening it.

@@ -3,8 +3,6 @@ package part
 import (
 	"encoding/binary"
 	"math"
-
-	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
 )
 
 // Every block records how many of its rows fall in each bucket of time, so
@@ -49,7 +47,7 @@ type bucketScratch struct {
 // from minT to maxT, to dst. The rows are counted once, in the narrowest
 // buckets whose span fits, and the wider buckets add those up.
 func appendTimeCounts(dst []byte, times []int64, minT, maxT int64, s *bucketScratch) []byte {
-	if len(times) == 0 {
+	if len(times) == 0 || minT > maxT {
 		return dst
 	}
 	code := 1
@@ -270,23 +268,12 @@ func (p *Part) TimeCounts(i int, granule int64, dst []TimeCount) ([]TimeCount, i
 	if p.ensureTimeCounts() != nil || i < 0 || 2*i+1 >= len(p.timeCountAt) || granule <= 0 {
 		return dst, 0
 	}
-	records := p.timeCounts[p.timeCountAt[2*i]:p.timeCountAt[2*i+1]]
-	for len(records) > 0 {
-		record, rest, ok := nextTimeRecord(records)
-		if !ok {
-			return dst, 0
-		}
-		if code := record[0]; int(code) < len(timeWidths) && code > 0 && granule%timeWidths[code] == 0 {
-			if counts, width, ok := parseTimeRecord(record, dst); ok {
-				return counts, width
-			}
-
-			return dst, 0
-		}
-		records = rest
+	counts, width, err := decodeTimeCounts(p.timeCounts[p.timeCountAt[2*i]:p.timeCountAt[2*i+1]], granule, dst)
+	if err != nil {
+		return dst, 0
 	}
 
-	return dst, 0
+	return counts, width
 }
 
 // NarrowTimeCounts appends to dst the rows of block i by bucket of time, in
@@ -294,62 +281,121 @@ func (p *Part) TimeCounts(i int, granule int64, dst []TimeCount) ([]TimeCount, i
 // rows in, and returns them with the width of the buckets; a block without
 // a record returns a width of zero.
 func (p *Part) NarrowTimeCounts(i int, dst []TimeCount) ([]TimeCount, int64) {
-	record := p.narrowTimeRecord(i)
-	if record == nil {
+	if p.ensureTimeCounts() != nil || i < 0 || 2*i+1 >= len(p.timeCountAt) {
 		return dst, 0
 	}
-	if counts, width, ok := parseTimeRecord(record, dst); ok {
-		return counts, width
+	counts, width, err := decodeTimeCounts(p.timeCounts[p.timeCountAt[2*i]:p.timeCountAt[2*i+1]], 0, dst)
+	if err != nil {
+		return dst, 0
 	}
 
-	return dst, 0
+	return counts, width
 }
 
-// narrowTimeRecord returns the record of block i in its narrowest buckets,
-// the last of the block's records, or nil when it has none.
-func (p *Part) narrowTimeRecord(i int) []byte {
-	if p.ensureTimeCounts() != nil || i < 0 || 2*i+1 >= len(p.timeCountAt) {
-		return nil
-	}
-	records := p.timeCounts[p.timeCountAt[2*i]:p.timeCountAt[2*i+1]]
+// narrowTimeRecordSlice returns the narrowest (last) record in blockRecords
+// and validates record framing. Returns (nil, true) when blockRecords is empty,
+// and (nil, false) on corrupt framing.
+func narrowTimeRecordSlice(blockRecords []byte) ([]byte, bool) {
 	var last []byte
+	for len(blockRecords) > 0 {
+		record, rest, ok := nextTimeRecord(blockRecords)
+		if !ok {
+			return nil, false
+		}
+		last, blockRecords = record, rest
+	}
+
+	return last, true
+}
+
+func decodeTimeCounts(blockRecords []byte, granule int64, dst []TimeCount) ([]TimeCount, int64, error) {
+	if len(blockRecords) == 0 {
+		return dst, 0, nil
+	}
+	if granule == 0 {
+		record, ok := narrowTimeRecordSlice(blockRecords)
+		if !ok {
+			return dst, 0, ErrCorrupt
+		}
+		if record == nil {
+			return dst, 0, nil
+		}
+		counts, width, ok := parseTimeRecord(record, dst)
+		if !ok {
+			return dst, 0, ErrCorrupt
+		}
+
+		return counts, width, nil
+	}
+	var chosen []byte
+	records := blockRecords
 	for len(records) > 0 {
 		record, rest, ok := nextTimeRecord(records)
 		if !ok {
-			return nil
+			return dst, 0, ErrCorrupt
 		}
-		last, records = record, rest
+		code := record[0]
+		if int(code) >= len(timeWidths) || code == 0 {
+			return dst, 0, ErrCorrupt
+		}
+		if chosen == nil && granule > 0 && granule%timeWidths[code] == 0 {
+			chosen = record
+		}
+		records = rest
+	}
+	if chosen == nil {
+		return dst, 0, nil
+	}
+	counts, width, ok := parseTimeRecord(chosen, dst)
+	if !ok {
+		return dst, 0, ErrCorrupt
 	}
 
-	return last
+	return counts, width, nil
 }
 
 // NoneWithin reports whether the records of block i show that none of its
 // rows has a time from lo to hi, both included: no bucket that the range
 // meets holds a row. It is false for a block without a record.
 func (p *Part) NoneWithin(i int, lo, hi int64) bool {
-	record := p.narrowTimeRecord(i)
-	if record == nil || int(record[0]) >= len(timeWidths) || record[0] == 0 {
+	if p.ensureTimeCounts() != nil || i < 0 || 2*i+1 >= len(p.timeCountAt) {
+		return false
+	}
+
+	return timeCountsNoneWithin(p.timeCounts[p.timeCountAt[2*i]:p.timeCountAt[2*i+1]], lo, hi)
+}
+
+func timeCountsNoneWithin(blockRecords []byte, lo, hi int64) bool {
+	record, ok := narrowTimeRecordSlice(blockRecords)
+	if !ok || record == nil || int(record[0]) >= len(timeWidths) || record[0] == 0 {
 		return false
 	}
 	width := timeWidths[record[0]]
 	r := reader{buf: record[1:]}
 	held := r.uvarint()
 	bucket := unzigzag(r.uvarint())
+	if r.bad || held == 0 {
+		return false
+	}
+	minB, maxB := math.MinInt64/width, math.MaxInt64/width-1
+	if bucket < minB || bucket > maxB {
+		return false
+	}
 	// Buckets come in order: the first that ends at lo or later decides.
 	first, last := floorDiv(lo, width), floorDiv(hi, width)
-	for ; held > 0; held-- {
-		bucket += int64(r.uvarint())
-		r.uvarint()
-		if r.bad {
+	for i := uint64(0); i < held; i++ {
+		step := r.uvarint()
+		rows := r.uvarint()
+		if r.bad || rows == 0 || rows > math.MaxUint32 || (step == 0) != (i == 0) || step > uint64(maxB-bucket) {
 			return false
 		}
+		bucket += int64(step)
 		if bucket >= first {
 			return bucket > last
 		}
 	}
 
-	return true
+	return len(r.buf) == 0
 }
 
 // nextTimeRecord splits the record at the start of records from those that
@@ -370,25 +416,30 @@ func parseTimeRecord(record []byte, dst []TimeCount) ([]TimeCount, int64, bool) 
 	if int(code) >= len(timeWidths) || code == 0 {
 		return dst, 0, false
 	}
+	width := timeWidths[code]
 	r := reader{buf: record[1:]}
 	held := r.uvarint()
 	bucket := unzigzag(r.uvarint())
-	if held == 0 || held > uint64(len(r.buf)) {
+	if r.bad || held == 0 || held > uint64(len(r.buf)) {
+		return dst, 0, false
+	}
+	minB, maxB := math.MinInt64/width, math.MaxInt64/width-1
+	if bucket < minB || bucket > maxB {
 		return dst, 0, false
 	}
 	start := len(dst)
 	for ; held > 0 && !r.bad; held-- {
 		step := r.uvarint()
-		bucket += int64(step)
 		n := r.uvarint()
-		if n == 0 || n > shred.MaxRows || (step == 0) != (len(dst) == start) {
+		if r.bad || n == 0 || n > math.MaxUint32 || (step == 0) != (len(dst) == start) || step > uint64(maxB-bucket) {
 			return dst[:start], 0, false
 		}
+		bucket += int64(step)
 		dst = append(dst, TimeCount{Bucket: bucket, Rows: uint32(n)})
 	}
 	if r.bad || len(r.buf) != 0 {
 		return dst[:start], 0, false
 	}
 
-	return dst, timeWidths[code], true
+	return dst, width, true
 }

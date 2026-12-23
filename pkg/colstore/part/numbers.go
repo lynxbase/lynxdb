@@ -220,7 +220,7 @@ func mergeNumRanges(ranges [][2]uint64) [][2]uint64 {
 	out := ranges[:1]
 	for _, r := range ranges[1:] {
 		last := &out[len(out)-1]
-		if r[0] <= last[1]+1 {
+		if last[1] == math.MaxUint64 || r[0] <= last[1]+1 {
 			if r[1] > last[1] {
 				last[1] = r[1]
 			}
@@ -245,54 +245,77 @@ func mergeNumRanges(ranges [][2]uint64) [][2]uint64 {
 // appendNumRanges delta-varint encodes one block's merged fallback ranges into
 // w.numRanges.
 func (w *Writer) appendNumRanges(ranges [][2]uint64) {
-	w.numRanges = append(w.numRanges, byte(len(ranges)))
+	w.numRanges = encodeNumRanges(w.numRanges, ranges)
+}
+
+func encodeNumRanges(dst []byte, ranges [][2]uint64) []byte {
+	dst = append(dst, byte(len(ranges)))
 	prev := uint64(0)
 	for _, r := range ranges {
-		w.numRanges = binary.AppendUvarint(w.numRanges, r[0]-prev)
-		w.numRanges = binary.AppendUvarint(w.numRanges, r[1]-r[0])
+		dst = binary.AppendUvarint(dst, r[0]-prev)
+		dst = binary.AppendUvarint(dst, r[1]-r[0])
 		prev = r[1] + 1
 	}
+
+	return dst
+}
+
+func decodeNumRanges(src []byte, dst [][2]uint64) ([][2]uint64, []byte, error) {
+	if len(src) == 0 {
+		return dst, nil, ErrCorrupt
+	}
+	cnt := int(src[0])
+	if cnt > maxNumRanges {
+		return dst, nil, ErrCorrupt
+	}
+	r := reader{buf: src[1:]}
+	start := len(dst)
+	prev := uint64(0)
+	for range cnt {
+		gap, span := r.uvarint(), r.uvarint()
+		if r.bad || gap > maxFloatSearchNumber || prev > maxFloatSearchNumber-gap {
+			return dst[:start], nil, ErrCorrupt
+		}
+		lo := prev + gap
+		if span > maxFloatSearchNumber-lo {
+			return dst[:start], nil, ErrCorrupt
+		}
+		hi := lo + span
+		dst = append(dst, [2]uint64{lo, hi})
+		prev = hi + 1
+	}
+
+	return dst, r.buf, nil
+}
+
+func mayContainNumRangeAbs(ranges [][2]uint64, u, nf uint64) bool {
+	for _, r := range ranges {
+		if (u >= r[0] && u <= r[1]) || (nf != u && nf >= r[0] && nf <= r[1]) {
+			return true
+		}
+	}
+
+	return false
 }
 
 // readNumRanges reads per-block fallback numeric ranges from SEC_NUM_RANGES.
 func (p *Part) readNumRanges(r *reader, nBlocks int) bool {
 	p.numRangeAt = make([]uint32, nBlocks+1)
+	buf := r.buf
 	for i := 0; i < nBlocks; i++ {
 		p.numRangeAt[i] = uint32(len(p.numRanges))
-		if len(r.buf) == 0 {
+		var err error
+		p.numRanges, buf, err = decodeNumRanges(buf, p.numRanges)
+		if err != nil {
 			r.bad = true
 
 			return false
-		}
-		cnt := int(r.buf[0])
-		r.buf = r.buf[1:]
-		if cnt > maxNumRanges {
-			r.bad = true
-
-			return false
-		}
-		prev := uint64(0)
-		for range cnt {
-			gap, span := r.uvarint(), r.uvarint()
-			if r.bad || gap > maxFloatSearchNumber || prev > maxFloatSearchNumber-gap {
-				r.bad = true
-
-				return false
-			}
-			lo := prev + gap
-			if span > maxFloatSearchNumber-lo {
-				r.bad = true
-
-				return false
-			}
-			hi := lo + span
-			p.numRanges = append(p.numRanges, [2]uint64{lo, hi})
-			prev = hi + 1
 		}
 	}
 	p.numRangeAt[nBlocks] = uint32(len(p.numRanges))
+	r.buf = buf
 
-	return !r.bad && len(r.buf) == 0
+	return !r.bad && len(buf) == 0
 }
 
 func (p *Part) blockNumRanges(i int) [][2]uint64 {
@@ -328,10 +351,8 @@ func (p *Part) MayContainNumber(i int, n int64) (bool, error) {
 		return false, nil
 	}
 	nf := uint64(float64(u))
-	for _, r := range p.blockNumRanges(i) {
-		if (u >= r[0] && u <= r[1]) || (nf != u && nf >= r[0] && nf <= r[1]) {
-			return true, nil
-		}
+	if mayContainNumRangeAbs(p.blockNumRanges(i), u, nf) {
+		return true, nil
 	}
 	g, first, end := p.blockFilters(i)
 	f := p.numberFilter(first, end)
