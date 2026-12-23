@@ -461,6 +461,13 @@ func walkChunk(c *ColumnUsage, ref *ColumnRef, count int, chunk []byte, groupWI 
 			s.pageFilter("page.filter", count)
 		}
 		s.text("values", count, flags&flagPaged != 0)
+		if s.ok && ref.extFlags&flagWordRows != 0 {
+			if int(ref.wordRows) <= len(s.src) {
+				s.take("word.rows", int(ref.wordRows), count, 0)
+			} else {
+				s.ok = false
+			}
+		}
 	case enc == encTimed:
 		s.timed(count)
 	case enc == encShared:

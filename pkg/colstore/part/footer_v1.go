@@ -79,6 +79,10 @@ const (
 	// column directories carry flagSingleToken and trailing 8-byte
 	// singleTokenMeta bounds and character masks.
 	CompatSingleToken uint64 = 1 << 6
+	// CompatWordRows marks parts whose unindexed flat string columns carry
+	// flagWordRows and trailing sampled token postings at the end of their
+	// chunks, located by a trailing uvarint suffix length in directory stats.
+	CompatWordRows uint64 = 1 << 7
 )
 
 // Fixed 64-byte trailer field offsets (relative to trailer start = EOF - 64).

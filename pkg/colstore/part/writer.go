@@ -139,6 +139,7 @@ type Writer struct {
 	hasSharedResidual   bool
 	hasStringBounds     bool
 	hasSingleToken      bool
+	hasWordRows         bool
 	hasPackedExceptions bool
 	groupMem            mergeReservation
 	groupMemCapHit      bool
@@ -279,6 +280,9 @@ type writerBuffers struct {
 	dictRaw, dictStored       int
 	// ix gathers the indexes of the block's large text columns.
 	ix indexBuffers
+	// wordRows gathers sampled token postings for large flat string columns
+	// without a WordIndex in keyed parts.
+	wordRows wordRowBuilder
 	// counted is set when the dictionary last written holds the rows of
 	// its entries, which dictRows then holds too; dictEnd is where its codes
 	// begin in the block.
@@ -425,6 +429,7 @@ func resetWriterBuffers(b *writerBuffers, limit int) bool {
 
 	clear(b.own[:cap(b.own)])
 	clear(b.presenceGroups[:cap(b.presenceGroups)])
+	b.wordRows.reset()
 	b.dictw.w, b.dictw.l = nil, nil
 
 	e := &b.e
@@ -439,6 +444,7 @@ func resetWriterBuffers(b *writerBuffers, limit int) bool {
 		4*(cap(b.blockSecLens)+cap(b.groupSecLens)+cap(b.groupWordOrder)+cap(b.groupDirtyBlocks))+
 		8*cap(b.groupSecCursor)+
 		80*(cap(b.blockWordEntries)+cap(b.groupWordEntries))+
+		b.wordRows.retained()+
 		b.ix.held() <= limit
 }
 
@@ -487,6 +493,7 @@ type dirEntry struct {
 	maxStrPfx       uint64
 	strMeta         uint8
 	singleTokenMeta uint64
+	wordRows        uint32
 	// constVal aliases batch memory, which outlives the block being built.
 	constVal  []byte
 	constBits uint64
@@ -526,6 +533,7 @@ func (w *Writer) Reset(out io.Writer, opts Options) {
 	w.hasSharedResidual = false
 	w.hasStringBounds = false
 	w.hasSingleToken = false
+	w.hasWordRows = false
 	w.hasPackedExceptions = false
 	w.groupMem.release(w.groupMem.bytes)
 	w.groupMem = mergeReservation{budget: opts.DictionaryBudget}
@@ -1143,6 +1151,9 @@ func (w *Writer) copyBlock(src *Part, i int, pathMap []uint32, raw int, follows 
 		if ents[at+7]&flagSingleToken != 0 {
 			w.hasSingleToken = true
 		}
+		if ents[at+7]&flagWordRows != 0 {
+			w.hasWordRows = true
+		}
 		binary.LittleEndian.PutUint32(ents[at:], pathMap[id])
 		key := uint64(pathMap[id])<<8 | uint64(ents[at+4])
 		sorted = sorted && key >= prev
@@ -1277,7 +1288,9 @@ func (w *Writer) finish(ent *dirEntry, start int) {
 		codes = ent.dictEnd
 		ent.head, ent.headCRC = uint32(codes-start), crc32.Checksum(w.block[start:codes], castagnoli)
 	}
-	ent.crc = crc32.Checksum(w.block[codes:], castagnoli)
+	if ent.extFlags&flagWordRows == 0 {
+		ent.crc = crc32.Checksum(w.block[codes:], castagnoli)
+	}
 	if ent.flags&flagPaged != 0 {
 		front := pagesFront(w.block[start:], ent.enc, ent.flags, ent.count)
 		ent.front, ent.frontCRC = uint32(front), crc32.Checksum(w.block[start:start+front], castagnoli)
@@ -1354,6 +1367,9 @@ func (w *Writer) encodeColumn(c *shred.Column, rows int, shared int32) {
 			stAcc.apply(&ent)
 			if ent.enc == encFlat && w.valuesPaged || ent.enc == encDict && w.entriesPaged {
 				ent.flags |= flagPaged
+			}
+			if ent.enc == encFlat && w.wordRows.used > 0 {
+				w.block = w.wordRows.appendTo(w.block, start, &ent)
 			}
 			if ent.flags&flagPaged != 0 || (ent.enc == encDict && (len(w.dictBytes) >= w.dictFilterBytes() || !w.counted)) {
 				size = len(c.Data)
@@ -1618,6 +1634,7 @@ func (w *Writer) tokenize(kind vec.Kind, val []byte) {
 
 func (w *Writer) encodeBytes(ent *dirEntry, c *shred.Column) {
 	w.valuesPaged, w.entriesPaged = false, false
+	w.wordRows.reset()
 	distinct, ok := w.dict.build(c, false)
 	if ok && distinct == 1 {
 		ent.enc = encConst
@@ -1688,12 +1705,25 @@ func (w *Writer) encodeBytes(ent *dirEntry, c *shred.Column) {
 	w.sumEach(ent.pathID, c)
 	ent.enc = encFlat
 	w.ix.id, w.ix.idKind = 0, 1
+	if !w.dry && w.opts.NoWordIndex && !w.opts.NoTokenFilter && !w.wordless && !w.singleToken &&
+		len(w.opts.SortKey) > 0 && c.Kind == vec.KindString && stride <= 0 && len(c.Data) >= wordRowsMinBytes {
+		w.wordRows.sample(c)
+	}
 	if c.Kind == vec.KindString {
 		var acc strBoundsAcc
-		for i := 0; i < c.Count; i++ {
-			val := c.Bytes(i)
-			acc.add(val)
-			w.tokenize(c.Kind, val)
+		if w.wordRows.used != 0 {
+			for i := 0; i < c.Count; i++ {
+				val := c.Bytes(i)
+				acc.add(val)
+				w.tokenize(c.Kind, val)
+				w.wordRows.add(c.Row(i), w.hashes)
+			}
+		} else {
+			for i := 0; i < c.Count; i++ {
+				val := c.Bytes(i)
+				acc.add(val)
+				w.tokenize(c.Kind, val)
+			}
 		}
 		acc.apply(ent)
 	} else {
@@ -2244,6 +2274,10 @@ func (w *Writer) appendDirectory() {
 			w.hasSingleToken = true
 			w.stats = binary.LittleEndian.AppendUint64(w.stats, e.singleTokenMeta)
 		}
+		if e.extFlags&flagWordRows != 0 {
+			w.hasWordRows = true
+			w.stats = binary.AppendUvarint(w.stats, uint64(e.wordRows))
+		}
 	}
 	w.block = append(w.block, w.stats...)
 }
@@ -2497,6 +2531,9 @@ func (w *Writer) Close() error {
 	}
 	if w.hasSingleToken {
 		compatFlags |= CompatSingleToken
+	}
+	if w.hasWordRows {
+		compatFlags |= CompatWordRows
 	}
 	if w.hasPackedExceptions {
 		incompatFlags |= IncompatPackedExceptions

@@ -170,6 +170,10 @@ const (
 	// flagSingleTokenLower marks a flagSingleToken column whose every non-empty
 	// value contains only lowercase ASCII letters and digits ([0-9a-z]+).
 	flagSingleTokenLower uint8 = 1 << 1
+	// flagWordRows marks a flat string column without a WordIndex whose chunk
+	// ends with sampled token postings (word_rows.go), located by a trailing
+	// uvarint suffix length in its directory statistics.
+	flagWordRows uint8 = 1 << 2
 )
 
 // Filter entry flags stored in byte 6 of each filterEntry.
