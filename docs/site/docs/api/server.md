@@ -69,6 +69,16 @@ curl -s localhost:3100/api/v1/status
     "storage": {"used_bytes": 53424},
     "events": {"total": 1060},
     "queries": {"active": 0},
+    "memory": {
+      "effective_limit_bytes": 58411555225,
+      "cache_evicted_for_query_bytes": 0,
+      "pools": {
+        "ingest": {"limit_bytes": 8761733283, "used_bytes": 0, "peak_bytes": 0},
+        "merge": {"limit_bytes": 11682311045, "used_bytes": 0, "peak_bytes": 0},
+        "cache": {"limit_bytes": 11682311045, "used_bytes": 0, "peak_bytes": 0},
+        "query": {"limit_bytes": 26285199852, "used_bytes": 0, "peak_bytes": 0}
+      }
+    },
     "retention": {"oldest_event": "2025-01-15T08:00:00Z"}
   }
 }
@@ -80,6 +90,9 @@ curl -s localhost:3100/api/v1/status
 | `storage.used_bytes` | Size of the files of every index |
 | `events.total` | Events stored |
 | `queries.active` | Admitted queries, including streams and jobs still stopping |
+| `memory.effective_limit_bytes` | Process memory ceiling (`GOMEMLIMIT` when set, otherwise 85% of host or cgroup RAM) |
+| `memory.cache_evicted_for_query_bytes` | L1 cache bytes evicted on demand to satisfy query memory pressure |
+| `memory.pools` | Byte `limit_bytes`, `used_bytes` and `peak_bytes` for the `ingest`, `merge`, `cache` and `query` pools |
 | `retention.policy` | The `retention` setting, when events expire |
 | `retention.oldest_event` | Time of the oldest event, when there is one |
 

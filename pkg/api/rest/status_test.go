@@ -65,6 +65,26 @@ func TestStatus_Unified(t *testing.T) {
 	if queries["active"] != float64(0) {
 		t.Fatalf("queries.active = %v, want 0", queries["active"])
 	}
+	memory, ok := data["memory"].(map[string]interface{})
+	if !ok {
+		t.Fatalf("missing memory in status: %v", data)
+	}
+	effLimit, _ := memory["effective_limit_bytes"].(float64)
+	pools, ok := memory["pools"].(map[string]interface{})
+	if !ok || len(pools) != 4 {
+		t.Fatalf("memory.pools = %v, want 4 pools", memory)
+	}
+	var sumLimits float64
+	for _, name := range []string{"ingest", "merge", "cache", "query"} {
+		entry, ok := pools[name].(map[string]interface{})
+		if !ok {
+			t.Fatalf("missing memory.pools.%s in %v", name, pools)
+		}
+		sumLimits += entry["limit_bytes"].(float64)
+	}
+	if sumLimits != effLimit {
+		t.Fatalf("pool limits sum = %v, want effective_limit_bytes %v", sumLimits, effLimit)
+	}
 	retention, _ := data["retention"].(map[string]interface{})
 	if retention["oldest_event"] == nil {
 		t.Fatalf("retention = %v, want oldest_event", data["retention"])

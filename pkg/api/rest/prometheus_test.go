@@ -12,6 +12,7 @@ import (
 	dto "github.com/prometheus/client_model/go"
 
 	"github.com/lynxbase/lynxdb/internal/buildinfo"
+	"github.com/lynxbase/lynxdb/pkg/mem"
 )
 
 func TestPrometheusMetrics_RecordQuery(t *testing.T) {
@@ -396,3 +397,78 @@ func assertGaugeVecValue(t *testing.T, families map[string]*dto.MetricFamily, na
 
 	t.Errorf("metric %q: label %s=%q not found", name, labelName, labelValue)
 }
+
+func TestPrometheusMetrics_MemoryPools(t *testing.T) {
+	t.Parallel()
+	const total = 100 << 20
+	root := mem.NewRootPool(total)
+	root.Cache.SetEvictor(testEvictorFunc(func(target int64) int64 {
+		avail := root.Cache.Used() - root.Cache.Floor()
+		if avail <= 0 {
+			return 0
+		}
+		drop := min(target, avail)
+		root.Cache.Release(drop)
+		return drop
+	}))
+
+	if err := root.Ingest.Reserve(4 << 20); err != nil {
+		t.Fatal(err)
+	}
+	root.Ingest.Release(1 << 20)
+	if err := root.Cache.Reserve(18 << 20); err != nil {
+		t.Fatal(err)
+	}
+	if err := root.Query.Reserve(50 << 20); err != nil {
+		t.Fatal(err)
+	}
+
+	pm := NewPrometheusMetrics()
+	pm.RegisterMemoryPools(root)
+
+	families := gatherMetrics(t, pm)
+	if got := families["lynxdb_memory_effective_limit_bytes"].GetMetric()[0].GetGauge().GetValue(); got != float64(total) {
+		t.Fatalf("lynxdb_memory_effective_limit_bytes = %v, want %v", got, total)
+	}
+	assertGaugeVecValue(t, families, "lynxdb_memory_pool_limit_bytes", "pool", "ingest", float64(15<<20))
+	assertGaugeVecValue(t, families, "lynxdb_memory_pool_limit_bytes", "pool", "merge", float64(20<<20))
+	assertGaugeVecValue(t, families, "lynxdb_memory_pool_limit_bytes", "pool", "cache", float64(20<<20))
+	assertGaugeVecValue(t, families, "lynxdb_memory_pool_limit_bytes", "pool", "query", float64(45<<20))
+
+	assertGaugeVecValue(t, families, "lynxdb_memory_pool_used_bytes", "pool", "ingest", float64(3<<20))
+	assertGaugeVecValue(t, families, "lynxdb_memory_pool_peak_bytes", "pool", "ingest", float64(4<<20))
+	assertGaugeVecValue(t, families, "lynxdb_memory_pool_used_bytes", "pool", "query", float64(50<<20))
+	if evicted := root.EvictedForQueryBytes(); evicted <= 0 {
+		t.Fatalf("expected positive cache eviction bytes, got %d", evicted)
+	} else {
+		assertCounterValue(t, families, "lynxdb_cache_evicted_for_query_bytes_total", float64(evicted))
+	}
+
+	srv, cleanup := startTestServer(t)
+	defer cleanup()
+	resp, err := http.Get("http://" + srv.Addr() + "/metrics")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	bodyStr := string(body)
+	for _, want := range []string{
+		"lynxdb_memory_effective_limit_bytes",
+		`lynxdb_memory_pool_limit_bytes{pool="ingest"}`,
+		`lynxdb_memory_pool_limit_bytes{pool="merge"}`,
+		`lynxdb_memory_pool_limit_bytes{pool="cache"}`,
+		`lynxdb_memory_pool_limit_bytes{pool="query"}`,
+		`lynxdb_memory_pool_used_bytes{pool="query"}`,
+		`lynxdb_memory_pool_peak_bytes{pool="query"}`,
+		"lynxdb_cache_evicted_for_query_bytes_total",
+	} {
+		if !strings.Contains(bodyStr, want) {
+			t.Errorf("server /metrics missing %q", want)
+		}
+	}
+}
+
+type testEvictorFunc func(target int64) int64
+
+func (f testEvictorFunc) EvictBytes(target int64) int64 { return f(target) }

@@ -11,6 +11,7 @@ import (
 	"github.com/spf13/pflag"
 
 	"github.com/lynxbase/lynxdb/pkg/config"
+	"github.com/lynxbase/lynxdb/pkg/mem"
 )
 
 // resetConfigFlags clears the Changed state and resets values of config
@@ -556,5 +557,64 @@ func TestProjectRCCannotChooseServer(t *testing.T) {
 	}
 	if globalFormat != "csv" {
 		t.Errorf("format = %q, want csv from .lynxdbrc", globalFormat)
+	}
+}
+
+func TestConfigShow_DisplaysMemoryPoolsAndGOMEMLIMIT(t *testing.T) {
+	resetConfigFlags(t)
+	t.Setenv("LYNXDB_CONFIG", "")
+	t.Setenv("GOMEMLIMIT", "16GiB")
+
+	tmpDir := t.TempDir()
+	t.Chdir(tmpDir)
+
+	cmd := rootCmd
+	cmd.SetArgs([]string{"config"})
+
+	output, err := captureStdout(t, cmd.Execute)
+	if err != nil {
+		t.Fatalf("config show: %v", err)
+	}
+	for _, want := range []string{
+		"Memory",
+		"memory.effective_limit:",
+		"16.0 GB",
+		"(GOMEMLIMIT)",
+		"memory.pool.ingest:",
+		"memory.pool.merge:",
+		"memory.pool.cache:",
+		"memory.pool.query:",
+	} {
+		if !strings.Contains(output, want) {
+			t.Errorf("config show missing %q in:\n%s", want, output)
+		}
+	}
+}
+
+func TestStartupBanner_PrintsMemorySummary(t *testing.T) {
+	root := mem.NewRootPool(10 << 30)
+	output, err := captureStdout(t, func() error {
+		printStartupBanner("", config.DefaultConfig(), nil, nil, root)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"Memory", "10.0 GB", "ingest 1.5 GB", "merge 2.0 GB", "cache 2.0 GB", "query 4.5 GB"} {
+		if !strings.Contains(output, want) {
+			t.Errorf("startup banner missing %q in:\n%s", want, output)
+		}
+	}
+}
+
+func TestQueryGarbageAllowance(t *testing.T) {
+	if got := queryGarbageAllowance(16 << 30); got != garbageAllowance {
+		t.Fatalf("16 GiB host: got %d, want %d", got, garbageAllowance)
+	}
+	if got := queryGarbageAllowance(0); got != garbageAllowance {
+		t.Fatalf("unknown host RAM: got %d, want %d", got, garbageAllowance)
+	}
+	if got := queryGarbageAllowance(256 << 20); got != 128<<20 {
+		t.Fatalf("256 MiB host: got %d, want %d", got, 128<<20)
 	}
 }

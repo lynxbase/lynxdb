@@ -1,12 +1,12 @@
 //go:build darwin
 
-package colstore
+package mem
 
 import "golang.org/x/sys/unix"
 
-// physicalMemory returns the bytes of memory of the machine, zero when
-// unknown.
-func physicalMemory() uint64 {
+// PhysicalMemory returns the bytes of physical RAM on the machine, or zero
+// when unknown.
+func PhysicalMemory() uint64 {
 	n, err := unix.SysctlUint64("hw.memsize")
 	if err != nil {
 		return 0

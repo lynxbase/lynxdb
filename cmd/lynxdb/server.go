@@ -81,7 +81,10 @@ func init() {
 }
 
 func runServer(cmd *cobra.Command, args []string) error {
-	defer mem.BoundGarbage(garbageAllowance)()
+	effectiveMem := mem.EffectiveMemoryLimit()
+	defer mem.ConfigureRuntime(effectiveMem)()
+	rootPool := mem.NewRootPool(effectiveMem)
+
 	cfg, cfgPath, envOverrides, warnings, err := config.LoadWithOverrides(flagConfigPath)
 	if err != nil {
 		return err
@@ -171,7 +174,7 @@ func runServer(cmd *cobra.Command, args []string) error {
 	}
 	defer removePIDFile(pidPath)
 
-	printStartupBanner(cfgPath, cfg, envOverrides, cliOverrides)
+	printStartupBanner(cfgPath, cfg, envOverrides, cliOverrides, rootPool)
 
 	var keyStore *auth.KeyStore
 
@@ -211,6 +214,7 @@ func runServer(cmd *cobra.Command, args []string) error {
 		RuntimeConfig: cfg,
 		KeyStore:      keyStore,
 		TLSConfig:     tlsCfg,
+		RootPool:      rootPool,
 		Logger:        logger,
 		LevelVar:      &levelVar,
 		Storage:       cfg.Storage,
@@ -272,6 +276,9 @@ func runServer(cmd *cobra.Command, args []string) error {
 	if cfg.Auth.Enabled {
 		logAttrs = append(logAttrs, "auth", true)
 	}
+	if rootPool.EffectiveLimit > 0 {
+		logAttrs = append(logAttrs, "effective_memory_bytes", rootPool.EffectiveLimit)
+	}
 	logger.Info("starting LynxDB", logAttrs...)
 	loadProgram()
 
@@ -310,7 +317,7 @@ func removePIDFile(path string) {
 	}
 }
 
-func printStartupBanner(cfgPath string, cfg *config.Config, envOverrides []config.Override, cliFlags []string) {
+func printStartupBanner(cfgPath string, cfg *config.Config, envOverrides []config.Override, cliFlags []string, rootPool *mem.RootPool) {
 	t := ui.Stdout
 
 	if cfgPath != "" {
@@ -335,7 +342,20 @@ func printStartupBanner(cfgPath string, cfg *config.Config, envOverrides []confi
 	}
 
 	fmt.Println(t.KeyValue("Listen", cfg.Listen))
+	if rootPool != nil && rootPool.EffectiveLimit > 0 {
+		fmt.Println(t.KeyValue("Memory", formatMemorySummary(rootPool)))
+	}
 	fmt.Println()
+}
+
+func formatMemorySummary(root *mem.RootPool) string {
+	return fmt.Sprintf("%s (ingest %s, merge %s, cache %s, query %s)",
+		formatBytes(root.EffectiveLimit),
+		formatBytes(root.Ingest.Limit()),
+		formatBytes(root.Merge.Limit()),
+		formatBytes(root.Cache.Limit()),
+		formatBytes(root.Query.Limit()),
+	)
 }
 
 func parseLogLevel(s string) slog.Level {

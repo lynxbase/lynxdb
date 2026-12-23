@@ -110,6 +110,21 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 			"active": s.db.ActiveQueries(),
 		},
 	}
+	if s.rootPool != nil {
+		pools := make(map[string]interface{}, 4)
+		for _, p := range s.rootPool.Pools() {
+			pools[p.Name()] = map[string]interface{}{
+				"limit_bytes": p.Limit(),
+				"used_bytes":  p.Used(),
+				"peak_bytes":  p.Peak(),
+			}
+		}
+		data["memory"] = map[string]interface{}{
+			"effective_limit_bytes":         s.rootPool.EffectiveLimit,
+			"cache_evicted_for_query_bytes": s.rootPool.EvictedForQueryBytes(),
+			"pools":                         pools,
+		}
+	}
 	retention := map[string]interface{}{}
 	s.cfgMu.RLock()
 	if s.runtimeCfg.Retention > 0 {
