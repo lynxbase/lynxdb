@@ -11,6 +11,7 @@ import (
 	"github.com/cespare/xxhash/v2"
 
 	"github.com/lynxbase/lynxdb/pkg/mem"
+	"github.com/lynxbase/lynxdb/pkg/vec"
 )
 
 // valueSet gathers the distinct strings of a column and, once sealed,
@@ -21,6 +22,10 @@ type valueSet struct {
 	hash []uint64
 	// slots holds the number of a string plus one, zero when empty.
 	slots []uint32
+	// multi marks entries seen at least twice (exact count >= 2), and
+	// multiCount counts how many distinct entries have multi set.
+	multi      vec.Bitmap
+	multiCount int
 	// order holds the strings by place and rank the place of each.
 	order, rank []uint32
 	keys, spare []dictKey
@@ -46,12 +51,15 @@ var valueSets = mem.Pool[valueSet]{Reset: func(v *valueSet) bool {
 func (v *valueSet) reset() {
 	v.data, v.ends, v.hash, v.order, v.rank = v.data[:0], v.ends[:0], v.hash[:0], v.order[:0], v.rank[:0]
 	clear(v.slots)
+	clear(v.multi)
+	v.multi = v.multi[:0]
+	v.multiCount = 0
 	v.lens, v.added = [maxDictStride + 2]uint32{}, 0
 }
 
 // retained returns the bytes of the buffers that v holds.
 func (v *valueSet) retained() int {
-	return cap(v.data) + 4*(cap(v.ends)+cap(v.slots)+cap(v.order)+cap(v.rank)) + 8*cap(v.hash) + 16*(cap(v.keys)+cap(v.spare))
+	return cap(v.data) + 4*(cap(v.ends)+cap(v.slots)+cap(v.order)+cap(v.rank)) + 8*(cap(v.hash)+cap(v.multi)) + 16*(cap(v.keys)+cap(v.spare))
 }
 
 // sortKeys orders keys by their heads, a byte of the heads at a time from
@@ -128,6 +136,8 @@ func (v *valueSet) number(val []byte) (uint32, bool) {
 			break
 		}
 		if v.hash[e-1] == h && string(v.data[v.start(e-1):v.ends[e-1]]) == string(val) {
+			v.markMulti(e - 1)
+
 			return e - 1, true
 		}
 		slot = (slot + 1) & mask
@@ -142,6 +152,65 @@ func (v *valueSet) number(val []byte) (uint32, bool) {
 	v.lens[min(len(val), len(v.lens)-1)]++
 
 	return uint32(len(v.ends)) - 1, true
+}
+
+// markMulti records that entry idx occurred at least twice.
+func (v *valueSet) markMulti(idx uint32) {
+	need := vec.BitmapWords(int(idx) + 1)
+	if len(v.multi) < need {
+		oldLen := len(v.multi)
+		target := max(need, oldLen*2)
+		if cap(v.multi) < target {
+			next := make(vec.Bitmap, target)
+			copy(next, v.multi)
+			v.multi = next
+		} else {
+			v.multi = v.multi[:target]
+			clear(v.multi[oldLen:])
+		}
+	}
+	if !v.multi.Get(int(idx)) {
+		v.multi.Set(int(idx))
+		v.multiCount++
+	}
+}
+
+// compactMulti compacts v in place to keep only entries with multi set
+// (exact count >= 2). Must be called before seal (or followed by a fresh seal).
+func (v *valueSet) compactMulti() {
+	oldN := len(v.ends)
+	v.lens = [maxDictStride + 2]uint32{}
+	writeOff := uint32(0)
+	newN := 0
+	prevEnd := uint32(0)
+	for i := 0; i < oldN; i++ {
+		end := v.ends[i]
+		start := prevEnd
+		prevEnd = end
+		if i>>6 >= len(v.multi) || !v.multi.Get(i) {
+			continue
+		}
+		l := end - start
+		if writeOff != start {
+			copy(v.data[writeOff:], v.data[start:end])
+		}
+		writeOff += l
+		v.ends[newN] = writeOff
+		v.hash[newN] = v.hash[i]
+		v.lens[min(int(l), len(v.lens)-1)]++
+		newN++
+	}
+	v.data = v.data[:writeOff]
+	v.ends = v.ends[:newN]
+	v.hash = v.hash[:newN]
+	clear(v.multi)
+	v.multi = v.multi[:0]
+	v.multiCount = newN
+	slots := 1024
+	for slots < 2*newN {
+		slots *= 2
+	}
+	v.widenTo(slots)
 }
 
 // place returns the place in the order of bytes of the string with a

@@ -94,7 +94,7 @@ type Amount struct {
 
 var (
 	encodingNames = [...]string{
-		encNone: "presence", encConst: "const", encFlat: "flat", encDict: "dict", encTime: "time", encTimed: "timed", encShared: "shared",
+		encNone: "presence", encConst: "const", encFlat: "flat", encDict: "dict", encTime: "time", encTimed: "timed", encShared: "shared", encSharedResidual: "shared_residual",
 	}
 	sharedNames   = [...]string{sharedPacked: "shared.codes.packed", sharedRuns: "shared.codes.runs"}
 	blobNames     = [...]string{blobStored: "stored", blobZstd: "zstd", blobLZ4: "lz4", blobPacked: "packed"}
@@ -467,6 +467,29 @@ func walkChunk(c *ColumnUsage, ref *ColumnRef, count int, chunk []byte, groupWI 
 		if len(s.src) > 0 && s.src[0] <= sharedRuns {
 			s.take(sharedNames[s.src[0]], len(s.src), count, 0)
 		}
+	case enc == encSharedResidual:
+		codesLen, n := binary.Uvarint(s.src)
+		if n <= 0 || codesLen > uint64(len(s.src)-n) {
+			s.ok = false
+
+			break
+		}
+		codesBody := s.src[n : n+int(codesLen)]
+		if len(codesBody) == 0 || codesBody[0] > sharedRuns {
+			s.ok = false
+
+			break
+		}
+		s.take(sharedNames[codesBody[0]], n+int(codesLen), count, 0)
+		resCount, m := binary.Uvarint(s.src)
+		if m <= 0 || resCount == 0 || resCount > uint64(count) {
+			s.ok = false
+
+			break
+		}
+		s.src = s.src[m:]
+		s.ints("residual.lengths", int(resCount), m)
+		s.blob("residual.values", int(resCount), 0)
 	case enc == encDict:
 		entries, n := binary.Uvarint(s.src)
 		if n <= 0 || entries > maxDictSize {

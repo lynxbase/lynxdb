@@ -41,8 +41,15 @@ const (
 	// IncompatPageFilter marks parts containing flagPageFilter paged columns
 	// whose chunk fronts end with an unlisted-token page-mask filter.
 	IncompatPageFilter uint64 = 1 << 4
+	// IncompatSharedResidual marks parts containing encSharedResidual chunks
+	// referencing SEC_DICTIONARIES with per-block singleton residuals.
+	IncompatSharedResidual uint64 = 1 << 5
+	// IncompatCompactDictExceptions marks parts whose SEC_DICTIONARIES entries
+	// with lead == dictLeadCompact store a separate rank-indexed isException
+	// bitmap and paged compressed exception payloads instead of inline lead bits.
+	IncompatCompactDictExceptions uint64 = 1 << 6
 
-	supportedIncompatFlags = IncompatPartDict | IncompatZstdFooter | IncompatGroupWordIndex | IncompatPageFilter
+	supportedIncompatFlags = IncompatPartDict | IncompatZstdFooter | IncompatGroupWordIndex | IncompatPageFilter | IncompatSharedResidual | IncompatCompactDictExceptions
 )
 
 // Compatible feature flags stored in trailer bytes [24..32). Older v1 readers

@@ -244,6 +244,7 @@ type gatherBlock struct {
 	block       int
 	id          uint32
 	off, length int
+	residual    bool
 }
 
 // merger is the state of one merge, reused between merges.
@@ -459,7 +460,11 @@ var cursorPool = mem.Pool[mergeCursor]{Reset: func(c *mergeCursor) bool {
 	}
 	for i := range c.sbufs {
 		c.sbufs[i].plan = nil
-		retained += 4 * (cap(c.sbufs[i].codes) + cap(c.sbufs[i].locals))
+		c.sbufs[i].mixed = false
+		c.sbufs[i].srcs = c.sbufs[i].srcs[:0]
+		c.sbufs[i].resData = c.sbufs[i].resData[:0]
+		c.sbufs[i].resOffs = c.sbufs[i].resOffs[:0]
+		retained += 4*(cap(c.sbufs[i].codes)+cap(c.sbufs[i].locals)+cap(c.sbufs[i].srcs)+cap(c.sbufs[i].resOffs)) + cap(c.sbufs[i].resData)
 	}
 	c.retained = int64(retained)
 	for i := range c.dense {
@@ -1092,7 +1097,7 @@ func (c *mergeCursor) emit(m *merger, n int) error {
 			p.lazy.put(oc, a, o, n)
 		case denseShared:
 			sb := p.shared
-			sb.plan.put(sb.src, sb.codes[a:a+n], sb.locals[a:a+n])
+			sb.plan.putBuf(sb, a, n)
 			oc.AppendPlaces(o, n)
 		default:
 			for i := 0; i < n; i++ {
@@ -1143,7 +1148,7 @@ func emitEvents[T uint16 | int](c *mergeCursor, events []T, start, end, shift in
 				continue
 			}
 			if sb := c.sbuf[j]; sb != nil {
-				sb.plan.put(sb.src, sb.codes[at:at+1], sb.locals[at:at+1])
+				sb.plan.putBuf(sb, at, 1)
 				c.outs[j].AppendNull(row + shift)
 
 				continue

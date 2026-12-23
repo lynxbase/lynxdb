@@ -211,7 +211,7 @@ func (r *resolver) ahead(parts []*colstore.Handle, names *fieldNames, picks []pl
 	refs := r.b.Columns()
 	for i := range refs {
 		// A column that cannot be asked for fails when it is read.
-		if refs[i].Shared() && !names.skip(paths[refs[i].PathID]) && r.b.AheadRows(&refs[i], r.rows) != nil {
+		if (refs[i].Shared() || refs[i].SharedResidual()) && !names.skip(paths[refs[i].PathID]) && r.b.AheadRows(&refs[i], r.rows) != nil {
 			return
 		}
 	}

@@ -274,6 +274,9 @@ func (w *Writer) writeColumnsParallel(b *shred.Batch, cols []*shred.Column, rows
 		if workers[k].err != nil && w.err == nil {
 			w.err = workers[k].err
 		}
+		if workers[k].hasSharedResidual {
+			w.hasSharedResidual = true
+		}
 	}
 
 	preIndexBlockLen := len(w.block)

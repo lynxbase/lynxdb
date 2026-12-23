@@ -724,7 +724,7 @@ func (k *BlockKeys) loadSample(sb sampledBlock, b *Block, times *vec.Column, hol
 		refs := b.Path(b.part.ids[path])
 		for j := range refs {
 			ref := &refs[j]
-			if ref.bad || ref.Shared() {
+			if ref.bad || ref.Shared() || ref.SharedResidual() {
 				return false
 			}
 			need += 16*int64(b.Rows) + 2*int64(b.dataSize(ref))

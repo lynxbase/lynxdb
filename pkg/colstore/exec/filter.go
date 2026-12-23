@@ -1431,7 +1431,7 @@ func (w *worker) filterSelectedStrings(path int, s *selection, match func([]byte
 
 		return true, nil
 	}
-	if ref.Shared() || ref.Timed() {
+	if ref.Shared() || ref.SharedResidual() || ref.Timed() {
 		if err := w.b.DecodeRows(ref, s.list, &w.candText); err != nil {
 			return false, err
 		}
