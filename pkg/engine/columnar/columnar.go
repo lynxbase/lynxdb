@@ -60,6 +60,14 @@ type Options struct {
 	scanText   bool
 	// pageRows is the visible prefix of a bounded event result.
 	pageRows int
+	// ResultCache enables per-part and aligned-chunk partial aggregate reuse
+	// across repeated queries when non-nil and enabled.
+	ResultCache *exec.ResultCache
+	// ResultScope cryptographically isolates cached entries across access
+	// policies (e.g. query.Policy.ID()).
+	ResultScope [32]byte
+	// NoCache bypasses reading from and writing to ResultCache for this query.
+	NoCache bool
 }
 
 // Result is the rows of a query. Maps gives them as maps and AppendJSON as
@@ -298,7 +306,14 @@ func (r *run) columnar(n ir.Node, root bool) (*pushed, error) {
 
 		return &pushed{plan: plan, snap: snap, schema: n.Schema()}, nil
 	}
-	opts := exec.Options{ScanText: r.opts.scanText, Workers: r.opts.Workers, Budget: r.budget}
+	opts := exec.Options{
+		ScanText:      r.opts.scanText,
+		Workers:       r.opts.Workers,
+		Budget:        r.budget,
+		ResultCache:   r.opts.ResultCache,
+		ResultScope:   r.opts.ResultScope,
+		NoResultReuse: r.opts.NoCache,
+	}
 	if root {
 		opts.PageRows = r.opts.pageRows
 	}

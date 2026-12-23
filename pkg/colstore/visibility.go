@@ -151,7 +151,9 @@ func memoryBlock(b *shred.Batch, key, noWords []string) (*Handle, error) {
 	if err != nil {
 		return nil, err
 	}
-	return NewHandle(p, nil), nil
+	h := NewHandle(p, nil)
+	h.Transient = true
+	return h, nil
 }
 
 // publishFlush exchanges the buffers for their disk parts under the same

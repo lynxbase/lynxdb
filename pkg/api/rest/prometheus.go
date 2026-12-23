@@ -437,6 +437,67 @@ func (c memoryPoolCollector) Collect(ch chan<- prometheus.Metric) {
 	ch <- prometheus.MustNewConstMetric(queryMemoryElasticLimitDesc, prometheus.GaugeValue, float64(c.root.Query.ElasticLimit()))
 }
 
+var (
+	resultCacheBytesDesc = prometheus.NewDesc(
+		"lynxdb_query_result_cache_bytes",
+		"Current bytes held in the query partial-aggregate result cache.",
+		nil, nil,
+	)
+	resultCacheLimitDesc = prometheus.NewDesc(
+		"lynxdb_query_result_cache_limit_bytes",
+		"Configured byte cap for the query partial-aggregate result cache (0 = disabled).",
+		nil, nil,
+	)
+	resultCacheHitsDesc = prometheus.NewDesc(
+		"lynxdb_query_result_cache_hits_total",
+		"Total part/chunk lookups satisfied by the query result cache.",
+		nil, nil,
+	)
+	resultCacheMissesDesc = prometheus.NewDesc(
+		"lynxdb_query_result_cache_misses_total",
+		"Total part/chunk lookups that missed the query result cache.",
+		nil, nil,
+	)
+	resultCacheEvictionsDesc = prometheus.NewDesc(
+		"lynxdb_query_result_cache_evictions_total",
+		"Total entries evicted from the query result cache.",
+		nil, nil,
+	)
+	resultCacheReusedBlocksDesc = prometheus.NewDesc(
+		"lynxdb_query_result_cache_reused_blocks_total",
+		"Total blocks answered from cached partial aggregates without opening.",
+		nil, nil,
+	)
+)
+
+func (pm *PrometheusMetrics) registerResultCache(db *database.DB) {
+	if pm == nil || db == nil {
+		return
+	}
+	pm.registry.MustRegister(resultCacheCollector{db: db})
+}
+
+type resultCacheCollector struct{ db *database.DB }
+
+func (c resultCacheCollector) Describe(ch chan<- *prometheus.Desc) {
+	ch <- resultCacheBytesDesc
+	ch <- resultCacheLimitDesc
+	ch <- resultCacheHitsDesc
+	ch <- resultCacheMissesDesc
+	ch <- resultCacheEvictionsDesc
+	ch <- resultCacheReusedBlocksDesc
+}
+
+func (c resultCacheCollector) Collect(ch chan<- prometheus.Metric) {
+	st := c.db.ResultCacheStats()
+	ch <- prometheus.MustNewConstMetric(resultCacheBytesDesc, prometheus.GaugeValue, float64(st.Bytes))
+	ch <- prometheus.MustNewConstMetric(resultCacheLimitDesc, prometheus.GaugeValue, float64(st.MaxBytes))
+	ch <- prometheus.MustNewConstMetric(resultCacheHitsDesc, prometheus.CounterValue, float64(st.Hits))
+	ch <- prometheus.MustNewConstMetric(resultCacheMissesDesc, prometheus.CounterValue, float64(st.Misses))
+	ch <- prometheus.MustNewConstMetric(resultCacheEvictionsDesc, prometheus.CounterValue, float64(st.Evictions))
+	ch <- prometheus.MustNewConstMetric(resultCacheReusedBlocksDesc, prometheus.CounterValue, float64(st.ReusedBlocks))
+}
+
 const maxMetricActiveKeys = 50
 
 var queryActiveByKeyDesc = prometheus.NewDesc(

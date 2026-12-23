@@ -335,3 +335,81 @@ storage:
 		}
 	}
 }
+
+func TestStorageCacheConfigFileAndEnvOverrides(t *testing.T) {
+	tmpDir := t.TempDir()
+	cfgPath := filepath.Join(tmpDir, "config.yaml")
+	if err := os.WriteFile(cfgPath, []byte(`
+storage:
+  cache:
+    ram_bytes: 512mb
+    dir: "/mnt/nvme0/lynxdb-cache"
+    disk_bytes: 64gb
+    segment_bytes: 32mb
+    direct_io: false
+    write_through: false
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv(LYNXDB_STORAGE_CACHE_DISK_BYTES, "128gb")
+	t.Setenv(LYNXDB_STORAGE_CACHE_WRITE_THROUGH, "true")
+
+	cfg, _, _, warnings, err := LoadWithOverrides(cfgPath)
+	if err != nil {
+		t.Fatalf("LoadWithOverrides: %v", err)
+	}
+	if len(warnings) != 0 {
+		t.Fatalf("unexpected warnings: %v", warnings)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+	if cfg.Storage.Cache.RAMBytes != 512*MB {
+		t.Fatalf("Cache.RAMBytes = %s, want 512mb", cfg.Storage.Cache.RAMBytes)
+	}
+	if cfg.Storage.Cache.Dir != "/mnt/nvme0/lynxdb-cache" {
+		t.Fatalf("Cache.Dir = %q, want /mnt/nvme0/lynxdb-cache", cfg.Storage.Cache.Dir)
+	}
+	if cfg.Storage.Cache.DiskBytes != 128*GB {
+		t.Fatalf("Cache.DiskBytes = %s, want 128gb", cfg.Storage.Cache.DiskBytes)
+	}
+	if cfg.Storage.Cache.SegmentBytes != 32*MB {
+		t.Fatalf("Cache.SegmentBytes = %s, want 32mb", cfg.Storage.Cache.SegmentBytes)
+	}
+	if cfg.Storage.Cache.DirectIO {
+		t.Fatal("Cache.DirectIO = true, want false")
+	}
+	if !cfg.Storage.Cache.WriteThrough {
+		t.Fatal("Cache.WriteThrough = false, want true")
+	}
+
+	for _, e := range Entries(cfgPath) {
+		switch e.Key {
+		case "storage.cache.ram_bytes":
+			if e.Value != "512mb" || e.Source != "config file" {
+				t.Fatalf("cache.ram_bytes entry = %+v", e)
+			}
+		case "storage.cache.dir":
+			if e.Value != "/mnt/nvme0/lynxdb-cache" || e.Source != "config file" {
+				t.Fatalf("cache.dir entry = %+v", e)
+			}
+		case "storage.cache.disk_bytes":
+			if e.Value != "128gb" || e.Source != "env var" {
+				t.Fatalf("cache.disk_bytes entry = %+v", e)
+			}
+		case "storage.cache.segment_bytes":
+			if e.Value != "32mb" || e.Source != "config file" {
+				t.Fatalf("cache.segment_bytes entry = %+v", e)
+			}
+		case "storage.cache.direct_io":
+			if e.Value != "false" || e.Source != "config file" {
+				t.Fatalf("cache.direct_io entry = %+v", e)
+			}
+		case "storage.cache.write_through":
+			if e.Value != "true" || e.Source != "env var" {
+				t.Fatalf("cache.write_through entry = %+v", e)
+			}
+		}
+	}
+}

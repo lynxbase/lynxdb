@@ -89,6 +89,9 @@ const (
 	// LYNXDB_QUERY_MAX_TOTAL_MEMORY is the max memory all running queries hold together (0 = auto).
 	// YAML key: query.max_total_memory. Default: 0 (auto).
 	LYNXDB_QUERY_MAX_TOTAL_MEMORY = "LYNXDB_QUERY_MAX_TOTAL_MEMORY"
+	// LYNXDB_QUERY_RESULT_CACHE_BYTES is the max memory reused query results may hold (0 = disabled).
+	// YAML key: query.result_cache_bytes. Default: 128mb.
+	LYNXDB_QUERY_RESULT_CACHE_BYTES = "LYNXDB_QUERY_RESULT_CACHE_BYTES"
 	// LYNXDB_QUERY_MAX_RESULT_LIMIT is the maximum allowed result row limit.
 	// YAML key: query.max_result_limit. Default: 50000.
 	LYNXDB_QUERY_MAX_RESULT_LIMIT = "LYNXDB_QUERY_MAX_RESULT_LIMIT"
@@ -101,6 +104,24 @@ const (
 	// LYNXDB_RETENTION is the global data retention period; events older than this are deleted.
 	// YAML key: retention. Default: 7d.
 	LYNXDB_RETENTION = "LYNXDB_RETENTION"
+	// LYNXDB_STORAGE_CACHE_DIR sets the local NVMe L2 segment cache directory (empty = disabled in local mode, <data_dir>/cache in S3 mode).
+	// YAML key: storage.cache.dir. Default: "".
+	LYNXDB_STORAGE_CACHE_DIR = "LYNXDB_STORAGE_CACHE_DIR"
+	// LYNXDB_STORAGE_CACHE_DIRECT_IO enables Linux O_DIRECT for L2 NVMe segment I/O with automatic fallback on EINVAL.
+	// YAML key: storage.cache.direct_io. Default: true.
+	LYNXDB_STORAGE_CACHE_DIRECT_IO = "LYNXDB_STORAGE_CACHE_DIRECT_IO"
+	// LYNXDB_STORAGE_CACHE_DISK_BYTES caps the L2 NVMe segment pool size in bytes (0 = bounded by volume free-space headroom).
+	// YAML key: storage.cache.disk_bytes. Default: 0.
+	LYNXDB_STORAGE_CACHE_DISK_BYTES = "LYNXDB_STORAGE_CACHE_DISK_BYTES"
+	// LYNXDB_STORAGE_CACHE_RAM_BYTES caps the L1 RAM slab cache size in bytes (0 = auto min(20% RAM, 4 GiB) when object_store is set; 0 in local mode).
+	// YAML key: storage.cache.ram_bytes. Default: 0.
+	LYNXDB_STORAGE_CACHE_RAM_BYTES = "LYNXDB_STORAGE_CACHE_RAM_BYTES"
+	// LYNXDB_STORAGE_CACHE_SEGMENT_BYTES sets the fixed pre-allocated O_DIRECT segment file size.
+	// YAML key: storage.cache.segment_bytes. Default: 64mb.
+	LYNXDB_STORAGE_CACHE_SEGMENT_BYTES = "LYNXDB_STORAGE_CACHE_SEGMENT_BYTES"
+	// LYNXDB_STORAGE_CACHE_WRITE_THROUGH enables non-blocking L1/L2 cache warming during flush and merge S3 uploads.
+	// YAML key: storage.cache.write_through. Default: true.
+	LYNXDB_STORAGE_CACHE_WRITE_THROUGH = "LYNXDB_STORAGE_CACHE_WRITE_THROUGH"
 	// LYNXDB_STORAGE_FLUSH_INTERVAL is the longest wait before ingested events are written (0 = store default).
 	// YAML key: storage.flush_interval. Default: 0s.
 	LYNXDB_STORAGE_FLUSH_INTERVAL = "LYNXDB_STORAGE_FLUSH_INTERVAL"

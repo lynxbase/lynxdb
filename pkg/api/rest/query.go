@@ -87,11 +87,21 @@ func (s *Server) handleQueryGet(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	var noCache bool
+	if value := r.URL.Query().Get("no_cache"); value != "" {
+		var err error
+		noCache, err = strconv.ParseBool(value)
+		if err != nil {
+			respondError(w, ErrCodeValidationError, http.StatusBadRequest, "no_cache must be a boolean")
+			return
+		}
+	}
 	req := QueryRequest{ExactTotal: exact,
-		Q:      q,
-		From:   r.URL.Query().Get("from"),
-		To:     r.URL.Query().Get("to"),
-		Format: format,
+		NoCache: noCache,
+		Q:       q,
+		From:    r.URL.Query().Get("from"),
+		To:      r.URL.Query().Get("to"),
+		Format:  format,
 	}
 	if err := req.Timeout.fromURL(r.URL.Query()); err != nil {
 		respondError(w, ErrCodeValidationError, http.StatusBadRequest, err.Error())

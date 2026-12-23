@@ -53,6 +53,7 @@ func compileQuery(w http.ResponseWriter, r *http.Request, src string, req QueryR
 	}
 
 	opts.Timeout = time.Duration(req.Timeout)
+	opts.NoCache = req.NoCache
 	if req.Wait != nil && *req.Wait <= 0 {
 		opts.Class = database.ClassBackground
 	}

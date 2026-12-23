@@ -15,6 +15,7 @@ import (
 
 	"github.com/lynxbase/lynxdb/internal/panicerr"
 	"github.com/lynxbase/lynxdb/pkg/colstore"
+	"github.com/lynxbase/lynxdb/pkg/colstore/exec"
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
 	"github.com/lynxbase/lynxdb/pkg/engine/columnar"
 	"github.com/lynxbase/lynxdb/pkg/ir"
@@ -98,6 +99,9 @@ type Config struct {
 	AdmissionObserver AdmissionObserver
 	// MaxMemory caps the memory a single query may hold; zero means no limit.
 	MaxMemory int64
+	// ResultCacheBytes caps the memory reused partial aggregates may hold;
+	// zero disables result reuse.
+	ResultCacheBytes int64
 	// QueryTimeout limits execution after admission. Zero means unlimited.
 	QueryTimeout time.Duration
 	// JobTTL is how long a finished job stays; zero means five minutes.
@@ -121,6 +125,7 @@ type DB struct {
 
 	scheduler     AdmissionScheduler
 	fastScheduler *FairQueueScheduler
+	resultCache   *exec.ResultCache
 	jobs          jobs
 	maxMemory     atomic.Int64
 	queryTimeout  atomic.Int64
@@ -153,11 +158,20 @@ func Open(cfg Config) (*DB, error) {
 		cfg.Logger = slog.Default()
 	}
 	db := &DB{cfg: cfg, log: cfg.Logger, stop: make(chan struct{})}
+	var cachePool *mem.BytePool
+	if cfg.RootPool != nil {
+		cachePool = cfg.RootPool.Cache
+	}
+	db.resultCache = exec.NewResultCache(cfg.ResultCacheBytes, cachePool)
+	if cachePool != nil {
+		cachePool.SetEvictor(mem.ChainEvictor(cachePool.Evictor(), db.resultCache))
+	}
 	core, err := columnar.Open(columnar.Config{Dir: cfg.Dir, Retention: cfg.Retention, OnDamagedIndex: func(name string, err error) {
 		cfg.Logger.Error("index unavailable at startup", "index", name, "error", err)
 	}, Store: colstore.StoreOptions{
 		WriteObserver: cfg.WriteObserver,
 		OnDiskFull:    db.noteFull,
+		OnPartRetire:  db.resultCache.InvalidatePart,
 		DataDir:       cfg.DataDir,
 		MergeMemory:   cfg.MergeMemory,
 		TimeFields:    cfg.TimeFields,
@@ -418,6 +432,8 @@ type QueryOptions struct {
 	// Timeout caps the database execution limit. Zero inherits it and a
 	// negative value exempts an internal caller from the limit.
 	Timeout time.Duration
+	// NoCache bypasses result reuse for this query execution.
+	NoCache bool
 }
 
 // SetMaxMemory updates the per-query memory limit used for subsequent queries;
@@ -433,6 +449,30 @@ func (db *DB) queryPool() *mem.BytePool {
 		return nil
 	}
 	return db.cfg.RootPool.Query
+}
+
+// SetResultCacheBytes updates the result cache byte limit; zero disables reuse
+// and evicts all cached entries.
+func (db *DB) SetResultCacheBytes(limit int64) {
+	if db.resultCache != nil {
+		db.resultCache.SetMaxBytes(limit)
+	}
+}
+
+// ResultCacheBytes returns the configured result cache byte limit.
+func (db *DB) ResultCacheBytes() int64 {
+	if db.resultCache == nil {
+		return 0
+	}
+	return db.resultCache.MaxBytes()
+}
+
+// ResultCacheStats returns current occupancy and cumulative reuse counters.
+func (db *DB) ResultCacheStats() exec.ResultCacheStats {
+	if db.resultCache == nil {
+		return exec.ResultCacheStats{}
+	}
+	return db.resultCache.Stats()
 }
 
 func (db *DB) queryMemoryLimit(opts QueryOptions) int64 {
@@ -638,7 +678,13 @@ func (db *DB) query(ctx context.Context, c *query.Compiled, opts QueryOptions, b
 		plan = &ir.Plan{Root: narrow(plan.Root, opts.From, opts.To, opts.Now)}
 	}
 
-	res, err := db.core.QueryPage(ctx, plan, columnar.Options{DefaultSource: DefaultSource, Now: opts.Now}, opts.PageBound, opts.acceptPage)
+	res, err := db.core.QueryPage(ctx, plan, columnar.Options{
+		DefaultSource: DefaultSource,
+		Now:           opts.Now,
+		ResultCache:   db.resultCache,
+		ResultScope:   c.PolicyID,
+		NoCache:       opts.NoCache,
+	}, opts.PageBound, opts.acceptPage)
 	if err != nil {
 		if _, ok := errors.AsType[*panicerr.Error](err); ok {
 			err = db.reportPanics(id, err)
@@ -766,6 +812,9 @@ func (db *DB) Close() error {
 			db.scheduler.Close()
 		}
 		err = db.core.Close()
+		if db.resultCache != nil {
+			db.resultCache.Clear()
+		}
 	})
 
 	return err

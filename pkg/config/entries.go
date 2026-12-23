@@ -115,6 +115,12 @@ func EntriesWithCLI(configPath string, cli []CLIOverride) []Entry {
 	add("storage.object_store.coalesce_gap_metadata", cfg.Storage.ObjectStore.CoalesceGapMetadata.String(), dflt.Storage.ObjectStore.CoalesceGapMetadata.String(), fileCfg.Storage.ObjectStore.CoalesceGapMetadata.String(), LYNXDB_STORAGE_OBJECT_STORE_COALESCE_GAP_METADATA)
 	add("storage.object_store.coalesce_gap_data", cfg.Storage.ObjectStore.CoalesceGapData.String(), dflt.Storage.ObjectStore.CoalesceGapData.String(), fileCfg.Storage.ObjectStore.CoalesceGapData.String(), LYNXDB_STORAGE_OBJECT_STORE_COALESCE_GAP_DATA)
 	add("storage.object_store.max_coalesced_range", cfg.Storage.ObjectStore.MaxCoalescedRange.String(), dflt.Storage.ObjectStore.MaxCoalescedRange.String(), fileCfg.Storage.ObjectStore.MaxCoalescedRange.String(), LYNXDB_STORAGE_OBJECT_STORE_MAX_COALESCED_RANGE)
+	add("storage.cache.ram_bytes", cfg.Storage.Cache.RAMBytes.String(), dflt.Storage.Cache.RAMBytes.String(), fileCfg.Storage.Cache.RAMBytes.String(), LYNXDB_STORAGE_CACHE_RAM_BYTES)
+	add("storage.cache.dir", cfg.Storage.Cache.Dir, dflt.Storage.Cache.Dir, fileCfg.Storage.Cache.Dir, LYNXDB_STORAGE_CACHE_DIR)
+	add("storage.cache.disk_bytes", cfg.Storage.Cache.DiskBytes.String(), dflt.Storage.Cache.DiskBytes.String(), fileCfg.Storage.Cache.DiskBytes.String(), LYNXDB_STORAGE_CACHE_DISK_BYTES)
+	add("storage.cache.segment_bytes", cfg.Storage.Cache.SegmentBytes.String(), dflt.Storage.Cache.SegmentBytes.String(), fileCfg.Storage.Cache.SegmentBytes.String(), LYNXDB_STORAGE_CACHE_SEGMENT_BYTES)
+	add("storage.cache.direct_io", strconv.FormatBool(cfg.Storage.Cache.DirectIO), strconv.FormatBool(dflt.Storage.Cache.DirectIO), strconv.FormatBool(fileCfg.Storage.Cache.DirectIO), LYNXDB_STORAGE_CACHE_DIRECT_IO)
+	add("storage.cache.write_through", strconv.FormatBool(cfg.Storage.Cache.WriteThrough), strconv.FormatBool(dflt.Storage.Cache.WriteThrough), strconv.FormatBool(fileCfg.Storage.Cache.WriteThrough), LYNXDB_STORAGE_CACHE_WRITE_THROUGH)
 
 	// Helper for duration fields.
 	durationEntry := func(key string, val, dfltVal, fileVal time.Duration, envVar string) {
@@ -134,6 +140,7 @@ func EntriesWithCLI(configPath string, cli []CLIOverride) []Entry {
 	add("query.max_query_length", strconv.Itoa(cfg.Query.MaxQueryLength), strconv.Itoa(dflt.Query.MaxQueryLength), strconv.Itoa(fileCfg.Query.MaxQueryLength), "")
 	add("query.max_memory", cfg.Query.MaxMemory.String(), dflt.Query.MaxMemory.String(), fileCfg.Query.MaxMemory.String(), LYNXDB_QUERY_MAX_MEMORY)
 	add("query.max_total_memory", cfg.Query.MaxTotalMemory.String(), dflt.Query.MaxTotalMemory.String(), fileCfg.Query.MaxTotalMemory.String(), LYNXDB_QUERY_MAX_TOTAL_MEMORY)
+	add("query.result_cache_bytes", cfg.Query.ResultCacheBytes.String(), dflt.Query.ResultCacheBytes.String(), fileCfg.Query.ResultCacheBytes.String(), LYNXDB_QUERY_RESULT_CACHE_BYTES)
 
 	// Ingest.
 	add("ingest.max_body_size", cfg.Ingest.MaxBodySize.String(), dflt.Ingest.MaxBodySize.String(), fileCfg.Ingest.MaxBodySize.String(), LYNXDB_INGEST_MAX_BODY_SIZE)

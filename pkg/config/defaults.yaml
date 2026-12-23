@@ -40,6 +40,13 @@
 #     coalesce_gap_metadata: 128kb   # Max read-hole gap bridged for metadata and index ranges
 #     coalesce_gap_data: 256kb       # Max read-hole gap bridged for columnar and text-blob ranges
 #     max_coalesced_range: 8mb       # Maximum byte length of a single coalesced S3 range GET
+#   cache:
+#     ram_bytes: 0                   # L1 RAM slab cache cap (0 = min(20% RAM, 4 GiB) when object_store set; 0 in local mode)
+#     dir: ""                        # Local NVMe cache dir (empty = disabled in local mode, <data_dir>/cache in S3 mode)
+#     disk_bytes: 0                  # Hard cap on L2 NVMe segment pool (0 = bounded by volume free-space headroom)
+#     segment_bytes: 64mb            # Fixed pre-allocated O_DIRECT segment size
+#     direct_io: true                # Linux O_DIRECT; auto-fallback to buffered I/O on EINVAL
+#     write_through: true            # Populate L1/L2 during flush & merge S3 uploads
 
 # Query execution configuration.
 # query:
@@ -55,6 +62,7 @@
 #   max_query_length: 1048576        # Max query text length, bytes (1 MiB)
 #   max_memory: 0                    # Max memory one query may hold (0 = auto: min(32gb, 80% of query pool))
 #   max_total_memory: 0              # Max memory all running queries hold together (0 = auto: 45% of effective memory, elastic 60%)
+#   result_cache_bytes: 128mb        # Max memory reused query results may hold (0 = disabled)
 
 # Ingestion configuration.
 # ingest:
