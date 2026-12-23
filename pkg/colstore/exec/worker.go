@@ -771,14 +771,46 @@ const (
 	earlyLists
 )
 
+// aheadWordRows reports whether a newest-first query's time bound already cuts
+// the open block, so unindexed columns with sampled word rows should advise
+// only their word-rows suffix rather than their full text.
+func (w *worker) aheadWordRows() bool {
+	p := w.q.filter
+
+	return w.q.byTime < 0 && w.x.first != nil && p != nil &&
+		(p.kind == predAnd || p.kind == predStr && p.op == OpMatch) &&
+		w.x.first.bound.Load() > w.b.MinTime
+}
+
 // aheadEarly advises the filter's word-index paths when a block opens. For a
-// row-count query that may settle from WordIndex directories (q.countsWords),
-// it inspects block stats and token filters first so single-survivor blocks
-// advise UseCounts (skipping dictionary codes) while multi-survivor or
-// partially-filtered blocks upgrade to UseLists in one coalesced request.
+// newest-first query whose time bound already cuts the block, unindexed
+// columns with sampled word rows ask only for those word rows rather than
+// their whole text. For a row-count query that may settle from WordIndex
+// directories (q.countsWords), it inspects block stats and token filters first
+// so single-survivor blocks advise UseCounts (skipping dictionary codes) while
+// multi-survivor or partially-filtered blocks upgrade to UseLists in one
+// coalesced request.
 func (w *worker) aheadEarly() {
 	if !w.q.countsWords {
-		w.b.Ahead(w.wants[:w.early])
+		if !w.aheadWordRows() {
+			w.b.Ahead(w.wants[:w.early])
+
+			return
+		}
+		var stack [8]part.Want
+		var buf []part.Want
+		if w.early <= len(stack) {
+			buf = stack[:w.early]
+		} else {
+			buf = make([]part.Want, w.early)
+		}
+		copy(buf, w.wants[:w.early])
+		for i := range buf {
+			if buf[i].Use == part.UseLists || buf[i].Use == part.UseBoth {
+				buf[i].Use = part.UseWordRows
+			}
+		}
+		w.b.Ahead(buf)
 
 		return
 	}
