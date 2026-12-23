@@ -15,6 +15,9 @@ import (
 // DefaultConfig() stays deterministic and mirrors defaults.yaml.
 const defaultMaxConcurrent = 32
 
+// RedactedSecret masks non-empty secret credentials in config display and API output.
+const RedactedSecret = "****"
+
 // Config holds all LynxDB configuration values.
 type Config struct {
 	Listen    string   `yaml:"listen"    json:"listen"`
@@ -82,6 +85,35 @@ type StorageConfig struct {
 	// NgramFilter gives the blocks of an index created after it is set bounded
 	// 4-gram filters for substring searches; nil gives them filters, as true does.
 	NgramFilter *bool `yaml:"ngram_filter" json:"ngram_filter"`
+	// ObjectStore configures optional S3-compatible object storage; an empty URI
+	// keeps local-disk mmap storage unchanged.
+	ObjectStore ObjectStoreConfig `yaml:"object_store" json:"object_store"`
+}
+
+// ObjectStoreConfig holds S3-compatible object storage client parameters.
+type ObjectStoreConfig struct {
+	URI                     string   `yaml:"uri"                         json:"uri"`
+	Endpoint                string   `yaml:"endpoint"                    json:"endpoint"`
+	Region                  string   `yaml:"region"                      json:"region"`
+	ForcePathStyle          bool     `yaml:"force_path_style"            json:"force_path_style"`
+	Anonymous               bool     `yaml:"anonymous"                   json:"anonymous"`
+	AccessKeyID             string   `yaml:"access_key_id"               json:"access_key_id"`
+	SecretAccessKey         string   `yaml:"secret_access_key"           json:"secret_access_key"`
+	MaxInflightGets         int      `yaml:"max_inflight_gets"           json:"max_inflight_gets"`
+	PerQueryMaxInflightGets int      `yaml:"per_query_max_inflight_gets" json:"per_query_max_inflight_gets"`
+	HedgeEnabled            bool     `yaml:"hedge_enabled"               json:"hedge_enabled"`
+	HedgeMinDelay           Duration `yaml:"hedge_min_delay"             json:"hedge_min_delay"`
+}
+
+// Redacted returns a copy of c with non-empty secrets masked for CLI or REST output.
+func (c *Config) Redacted() *Config {
+	if c == nil || c.Storage.ObjectStore.SecretAccessKey == "" {
+		return c
+	}
+	cp := *c
+	cp.Storage.ObjectStore.SecretAccessKey = RedactedSecret
+
+	return &cp
 }
 
 // WordIndexOn reports whether new indexes keep lists of the words of their
@@ -202,6 +234,11 @@ func DefaultConfig() *Config {
 			SortKey:     []string{},
 			WordIndex:   &wordIndex,
 			NgramFilter: &ngramFilter,
+			ObjectStore: ObjectStoreConfig{
+				PerQueryMaxInflightGets: 64,
+				HedgeEnabled:            true,
+				HedgeMinDelay:           Duration(150 * time.Millisecond),
+			},
 		},
 
 		Query: QueryConfig{

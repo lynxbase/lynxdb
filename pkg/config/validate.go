@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"net"
+	"net/url"
 	"regexp"
 	"strings"
 	"time"
@@ -102,6 +103,45 @@ func (s *StorageConfig) validate() error {
 		if f == "" {
 			return validationErr("storage", "sort_key", strings.Join(s.SortKey, ","), "must not name an empty field")
 		}
+	}
+
+	return s.ObjectStore.validate()
+}
+
+func (o *ObjectStoreConfig) validate() error {
+	if o.URI != "" {
+		u, err := url.Parse(strings.TrimSpace(o.URI))
+		if err != nil || !strings.EqualFold(u.Scheme, "s3") || u.Host == "" || u.RawQuery != "" || u.Fragment != "" {
+			return validationErr("storage", "object_store.uri", o.URI, "must be a valid s3://<bucket>[/<prefix>] URI")
+		}
+	}
+	if o.Endpoint != "" {
+		rawEP := strings.TrimSpace(o.Endpoint)
+		if !strings.Contains(rawEP, "://") {
+			rawEP = "https://" + rawEP
+		}
+		u, err := url.Parse(rawEP)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.RawQuery != "" || u.Fragment != "" {
+			return validationErr("storage", "object_store.endpoint", o.Endpoint, "must be a valid http(s)://host[:port] URL")
+		}
+	}
+	if o.AccessKeyID != "" && o.SecretAccessKey == "" {
+		return validationErr("storage", "object_store.secret_access_key", "", "must be set when access_key_id is provided")
+	}
+	if o.SecretAccessKey != "" && o.AccessKeyID == "" {
+		return validationErr("storage", "object_store.access_key_id", "", "must be set when secret_access_key is provided")
+	}
+	if o.Anonymous && (o.AccessKeyID != "" || o.SecretAccessKey != "") {
+		return validationErr("storage", "object_store.anonymous", "true", "must not be combined with static access_key_id or secret_access_key")
+	}
+	if o.MaxInflightGets < 0 {
+		return validationErr("storage", "object_store.max_inflight_gets", fmt.Sprintf("%d", o.MaxInflightGets), "must not be negative (0 = automatic)")
+	}
+	if o.PerQueryMaxInflightGets < 0 {
+		return validationErr("storage", "object_store.per_query_max_inflight_gets", fmt.Sprintf("%d", o.PerQueryMaxInflightGets), "must not be negative")
+	}
+	if o.HedgeMinDelay < 0 {
+		return validationErr("storage", "object_store.hedge_min_delay", o.HedgeMinDelay.String(), "must not be negative")
 	}
 
 	return nil

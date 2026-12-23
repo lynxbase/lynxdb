@@ -25,6 +25,18 @@
 #   part_dictionary: false           # Keep one dictionary per part for string columns that repeat across blocks, in new indexes
 #   word_index: true                 # Keep lists of the frequent words of large text columns, in new indexes
 #   ngram_filter: true               # Keep per-block 4-gram filters for substring searches, in new indexes
+#   object_store:
+#     uri: ""                        # S3 root URI, e.g. s3://my-bucket/lynxdb/ (empty = local disk only)
+#     endpoint: ""                   # Custom endpoint for R2, MinIO, or S3-compatible stores
+#     region: ""                     # Bucket region (empty = auto-discover via HEAD x-amz-bucket-region)
+#     force_path_style: false        # Force path-style addressing (auto-on for IP/localhost custom endpoints)
+#     anonymous: false               # Unsigned requests for public buckets
+#     access_key_id: ""              # Optional static credentials (prefer IAM, IRSA, or Pod Identity)
+#     secret_access_key: ""          # Redacted in config entries output
+#     max_inflight_gets: 0           # Global concurrent range GET cap (0 = max(64, 8*GOMAXPROCS))
+#     per_query_max_inflight_gets: 64 # Per-query concurrent range GET cap
+#     hedge_enabled: true            # Adaptive p95 tail-latency hedging across S3 IPs
+#     hedge_min_delay: 150ms         # Minimum TTFB delay before dispatching a hedged GET
 
 # Query execution configuration.
 # query:

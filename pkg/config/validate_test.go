@@ -71,6 +71,19 @@ func TestValidateStorage(t *testing.T) {
 		{"negative partition", func(s *StorageConfig) { s.Partition = Duration(-time.Hour) }, "storage.partition"},
 		{"negative flush_interval", func(s *StorageConfig) { s.FlushInterval = Duration(-time.Second) }, "storage.flush_interval"},
 		{"empty time field", func(s *StorageConfig) { s.TimeFields = []string{"ts", ""} }, "storage.time_fields"},
+		{"bad object_store uri scheme", func(s *StorageConfig) { s.ObjectStore.URI = "http://my-bucket/pfx" }, "storage.object_store.uri"},
+		{"missing object_store bucket", func(s *StorageConfig) { s.ObjectStore.URI = "s3:///only-path" }, "storage.object_store.uri"},
+		{"bad object_store endpoint", func(s *StorageConfig) { s.ObjectStore.Endpoint = "ftp://minio:9000" }, "storage.object_store.endpoint"},
+		{"access_key_id without secret", func(s *StorageConfig) { s.ObjectStore.AccessKeyID = "AKIA1" }, "storage.object_store.secret_access_key"},
+		{"secret without access_key_id", func(s *StorageConfig) { s.ObjectStore.SecretAccessKey = "SEC1" }, "storage.object_store.access_key_id"},
+		{"anonymous with static creds", func(s *StorageConfig) {
+			s.ObjectStore.Anonymous = true
+			s.ObjectStore.AccessKeyID = "AKIA1"
+			s.ObjectStore.SecretAccessKey = "SEC1"
+		}, "storage.object_store.anonymous"},
+		{"negative max_inflight_gets", func(s *StorageConfig) { s.ObjectStore.MaxInflightGets = -1 }, "storage.object_store.max_inflight_gets"},
+		{"negative per_query_max_inflight_gets", func(s *StorageConfig) { s.ObjectStore.PerQueryMaxInflightGets = -1 }, "storage.object_store.per_query_max_inflight_gets"},
+		{"negative hedge_min_delay", func(s *StorageConfig) { s.ObjectStore.HedgeMinDelay = Duration(-time.Millisecond) }, "storage.object_store.hedge_min_delay"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

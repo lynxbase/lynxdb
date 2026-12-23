@@ -1,0 +1,165 @@
+// Package objstore defines backend-agnostic object storage contracts,
+// context-propagated I/O statistics, per-query concurrency limiters, and
+// deterministic in-memory and fault-injecting stores.
+//
+// All extension seams (Store, CredentialsProvider, PriorityClass, IOStats, and
+// QueryLimiter) live in pkg/objstore so external or enterprise modules can
+// provide custom credential brokers or alternative storage backends without
+// modifying core packages.
+package objstore
+
+import (
+	"context"
+	"io"
+	"strings"
+	"time"
+)
+
+// PriorityClass governs cache tier floors, range-coalescing gaps, and
+// tail-latency hedging policy across object-store reads.
+type PriorityClass uint8
+
+const (
+	// ClassTextBlob covers paged _raw and large string blobs (1 MiB pages).
+	ClassTextBlob PriorityClass = 0
+	// ClassColumnar covers numeric, timestamp, and dict/flat/shared column chunks.
+	ClassColumnar PriorityClass = 1
+	// ClassIndex covers token/4-gram filter stripes, WordIndex dirs/lists, and part dictionaries.
+	ClassIndex PriorityClass = 2
+	// ClassMetadata covers LXMF manifests, LXPT v1 trailer+footer, block directories, and misses.
+	ClassMetadata PriorityClass = 3
+)
+
+// String returns the bounded Prometheus label name for c.
+func (c PriorityClass) String() string {
+	switch c {
+	case ClassTextBlob:
+		return "text_blob"
+	case ClassColumnar:
+		return "columnar"
+	case ClassIndex:
+		return "index"
+	case ClassMetadata:
+		return "metadata"
+	default:
+		return "unknown"
+	}
+}
+
+// CoalesceGapBytes returns the default read-hole coalescing gap for c.
+func (c PriorityClass) CoalesceGapBytes() int64 {
+	switch c {
+	case ClassMetadata, ClassIndex:
+		return 128 << 10
+	default:
+		return 256 << 10
+	}
+}
+
+// ByteRange specifies a contiguous [Offset, Offset+Length) byte span inside an object.
+type ByteRange struct {
+	Offset int64
+	Length int64 // > 0
+}
+
+// GetOptions configures a single or coalesced byte-range read.
+type GetOptions struct {
+	// IfMatchETag pins the read to an expected immutable object version and
+	// returns ErrPreconditionFailed on HTTP 412 without retrying.
+	IfMatchETag string
+	// Class selects the range-coalescing gap and hedging policy.
+	Class PriorityClass
+}
+
+// PutOptions configures an object write.
+//
+// For future GCS backend portability, IfNoneMatch maps to ifGenerationMatch=0
+// and IfMatchETag maps the opaque ETag carrying GCS generation to
+// ifGenerationMatch=<generation>.
+type PutOptions struct {
+	ContentType   string
+	IfNoneMatch   bool   // Sends If-None-Match: * (atomic create-if-absent)
+	IfMatchETag   string // Sends If-Match: "<etag>" (atomic CAS update)
+	CRC32C        uint32 // Optional Castagnoli checksum -> x-amz-checksum-crc32c
+	HasCRC32C     bool
+	ContentLength int64 // > 0 allows streaming single-shot PUT without buffering
+}
+
+// ObjectMeta describes stored object metadata returned by Head, Put, and List.
+type ObjectMeta struct {
+	Key          string
+	Size         int64
+	ETag         string
+	LastModified time.Time
+}
+
+// Credentials holds static or temporary object-store signing credentials.
+type Credentials struct {
+	AccessKeyID     string
+	SecretAccessKey string
+	SessionToken    string
+	ExpiresAt       time.Time
+}
+
+// Expired reports whether c has a non-zero expiration time at or before now.
+func (c Credentials) Expired(now time.Time) bool {
+	return !c.ExpiresAt.IsZero() && !now.Before(c.ExpiresAt)
+}
+
+// CredentialsProvider supplies signing credentials for object-store requests.
+// Exported in pkg/objstore so external auth plugins (such as AWS SSO or custom
+// STS/KMS brokers) can integrate without modifying core storage packages.
+type CredentialsProvider interface {
+	Retrieve(ctx context.Context) (Credentials, error)
+}
+
+// Store abstracts byte-range reads, atomic conditional writes, metadata
+// queries, prefix listing, and object deletion over S3-compatible object stores.
+type Store interface {
+	// GetRange reads exactly r.Length bytes into dst[:r.Length] (len(dst) >= r.Length).
+	// Returns n written; avoids heap allocations on the steady-state hot path.
+	GetRange(ctx context.Context, key string, r ByteRange, dst []byte, opts GetOptions) (int, error)
+
+	// GetRangesCoalesced fetches multiple disjoint ranges using read-hole merging.
+	// Invokes onRange(idx, data) as each coalesced GET completes; data is valid only
+	// for the duration of the callback unless copied or backed by caller buffers.
+	GetRangesCoalesced(ctx context.Context, key string, ranges []ByteRange, opts GetOptions,
+		onRange func(idx int, data []byte) error) error
+
+	Put(ctx context.Context, key string, body io.Reader, opts PutOptions) (ObjectMeta, error)
+	PutIfNoneMatch(ctx context.Context, key string, body io.Reader, opts PutOptions) (ObjectMeta, error)
+	PutIfMatch(ctx context.Context, key string, etag string, body io.Reader, opts PutOptions) (ObjectMeta, error)
+	Head(ctx context.Context, key string) (ObjectMeta, error)
+	List(ctx context.Context, prefix string, fn func(ObjectMeta) error) error
+	Delete(ctx context.Context, key string) error
+	Close() error
+}
+
+// NormalizeETag strips optional weak prefix and surrounding ASCII double quotes
+// so ETag values round-trip cleanly between HTTP headers, XML responses, and
+// conditional If-Match calls.
+func NormalizeETag(etag string) string {
+	etag = strings.TrimSpace(etag)
+	if strings.HasPrefix(etag, "W/") || strings.HasPrefix(etag, "w/") {
+		etag = etag[2:]
+	}
+	if len(etag) >= 2 && etag[0] == '"' && etag[len(etag)-1] == '"' {
+		return etag[1 : len(etag)-1]
+	}
+
+	return etag
+}
+
+// FormatETagHeader formats etag as an RFC 7232 quoted entity-tag suitable for
+// HTTP If-Match headers unless it is already quoted or the wildcard "*".
+func FormatETagHeader(etag string) string {
+	etag = strings.TrimSpace(etag)
+	if etag == "" || etag == "*" {
+		return etag
+	}
+	if strings.HasPrefix(etag, `"`) || strings.HasPrefix(etag, `W/"`) || strings.HasPrefix(etag, `w/"`) {
+		return etag
+	}
+
+	return `"` + etag + `"`
+}

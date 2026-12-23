@@ -119,6 +119,39 @@ const (
 	// LYNXDB_STORAGE_NGRAM_FILTER gives the blocks of new indexes bounded 4-gram filters for substring searches.
 	// YAML key: storage.ngram_filter. Default: true.
 	LYNXDB_STORAGE_NGRAM_FILTER = "LYNXDB_STORAGE_NGRAM_FILTER"
+	// LYNXDB_STORAGE_OBJECT_STORE_ACCESS_KEY_ID sets the static S3 access key ID.
+	// YAML key: storage.object_store.access_key_id. Default: "".
+	LYNXDB_STORAGE_OBJECT_STORE_ACCESS_KEY_ID = "LYNXDB_STORAGE_OBJECT_STORE_ACCESS_KEY_ID"
+	// LYNXDB_STORAGE_OBJECT_STORE_ANONYMOUS enables unsigned requests for public S3 buckets.
+	// YAML key: storage.object_store.anonymous. Default: false.
+	LYNXDB_STORAGE_OBJECT_STORE_ANONYMOUS = "LYNXDB_STORAGE_OBJECT_STORE_ANONYMOUS"
+	// LYNXDB_STORAGE_OBJECT_STORE_ENDPOINT overrides the S3 endpoint URL for R2, MinIO, or S3-compatible stores.
+	// YAML key: storage.object_store.endpoint. Default: "".
+	LYNXDB_STORAGE_OBJECT_STORE_ENDPOINT = "LYNXDB_STORAGE_OBJECT_STORE_ENDPOINT"
+	// LYNXDB_STORAGE_OBJECT_STORE_FORCE_PATH_STYLE forces path-style S3 addressing.
+	// YAML key: storage.object_store.force_path_style. Default: false.
+	LYNXDB_STORAGE_OBJECT_STORE_FORCE_PATH_STYLE = "LYNXDB_STORAGE_OBJECT_STORE_FORCE_PATH_STYLE"
+	// LYNXDB_STORAGE_OBJECT_STORE_HEDGE_ENABLED enables adaptive p95 tail-latency hedging across S3 IPs.
+	// YAML key: storage.object_store.hedge_enabled. Default: true.
+	LYNXDB_STORAGE_OBJECT_STORE_HEDGE_ENABLED = "LYNXDB_STORAGE_OBJECT_STORE_HEDGE_ENABLED"
+	// LYNXDB_STORAGE_OBJECT_STORE_HEDGE_MIN_DELAY sets the minimum TTFB delay before dispatching a hedged S3 GET.
+	// YAML key: storage.object_store.hedge_min_delay. Default: 150ms.
+	LYNXDB_STORAGE_OBJECT_STORE_HEDGE_MIN_DELAY = "LYNXDB_STORAGE_OBJECT_STORE_HEDGE_MIN_DELAY"
+	// LYNXDB_STORAGE_OBJECT_STORE_MAX_INFLIGHT_GETS caps global concurrent S3 range GETs (0 = max(64, 8*GOMAXPROCS)).
+	// YAML key: storage.object_store.max_inflight_gets. Default: 0.
+	LYNXDB_STORAGE_OBJECT_STORE_MAX_INFLIGHT_GETS = "LYNXDB_STORAGE_OBJECT_STORE_MAX_INFLIGHT_GETS"
+	// LYNXDB_STORAGE_OBJECT_STORE_PER_QUERY_MAX_INFLIGHT_GETS caps concurrent S3 range GETs per query.
+	// YAML key: storage.object_store.per_query_max_inflight_gets. Default: 64.
+	LYNXDB_STORAGE_OBJECT_STORE_PER_QUERY_MAX_INFLIGHT_GETS = "LYNXDB_STORAGE_OBJECT_STORE_PER_QUERY_MAX_INFLIGHT_GETS"
+	// LYNXDB_STORAGE_OBJECT_STORE_REGION sets the S3 bucket region (empty = auto-discover via HEAD x-amz-bucket-region).
+	// YAML key: storage.object_store.region. Default: "".
+	LYNXDB_STORAGE_OBJECT_STORE_REGION = "LYNXDB_STORAGE_OBJECT_STORE_REGION"
+	// LYNXDB_STORAGE_OBJECT_STORE_SECRET_ACCESS_KEY sets the static S3 secret access key (redacted in config output).
+	// YAML key: storage.object_store.secret_access_key. Default: "".
+	LYNXDB_STORAGE_OBJECT_STORE_SECRET_ACCESS_KEY = "LYNXDB_STORAGE_OBJECT_STORE_SECRET_ACCESS_KEY"
+	// LYNXDB_STORAGE_OBJECT_STORE_URI sets the root S3 URI, e.g. s3://my-bucket/lynxdb/ (empty = local disk only).
+	// YAML key: storage.object_store.uri. Default: "".
+	LYNXDB_STORAGE_OBJECT_STORE_URI = "LYNXDB_STORAGE_OBJECT_STORE_URI"
 	// LYNXDB_SYSLOG_BATCH_SIZE is the flush after this many events.
 	// YAML key: syslog.batch_size. Default: 1000.
 	LYNXDB_SYSLOG_BATCH_SIZE = "LYNXDB_SYSLOG_BATCH_SIZE"

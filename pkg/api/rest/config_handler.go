@@ -19,7 +19,7 @@ func (s *Server) handleGetConfig(w http.ResponseWriter, r *http.Request) {
 	s.cfgMu.RLock()
 	cfg := s.runtimeCfg
 	s.cfgMu.RUnlock()
-	respondData(w, http.StatusOK, cfg)
+	respondData(w, http.StatusOK, cfg.Redacted())
 }
 
 // handlePatchConfig applies a JSON patch of the settings that take effect
@@ -101,7 +101,7 @@ func (s *Server) handlePatchConfig(w http.ResponseWriter, r *http.Request) {
 	s.cfgMu.RLock()
 	applied := s.runtimeCfg
 	s.cfgMu.RUnlock()
-	respondData(w, http.StatusOK, map[string]interface{}{"config": applied})
+	respondData(w, http.StatusOK, map[string]interface{}{"config": applied.Redacted()})
 }
 
 // ReloadConfig validates the supplied config, applies the settings that

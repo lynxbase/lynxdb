@@ -255,6 +255,107 @@ var envBindings = []envBinding{
 			return nil
 		},
 		func(c *Config) string { return strconv.FormatBool(c.Storage.NgramFilterOn()) }},
+	{LYNXDB_STORAGE_OBJECT_STORE_URI, "storage.object_store.uri",
+		func(c *Config, v string) error {
+			c.Storage.ObjectStore.URI = v
+
+			return nil
+		},
+		func(c *Config) string { return c.Storage.ObjectStore.URI }},
+	{LYNXDB_STORAGE_OBJECT_STORE_ENDPOINT, "storage.object_store.endpoint",
+		func(c *Config, v string) error {
+			c.Storage.ObjectStore.Endpoint = v
+
+			return nil
+		},
+		func(c *Config) string { return c.Storage.ObjectStore.Endpoint }},
+	{LYNXDB_STORAGE_OBJECT_STORE_REGION, "storage.object_store.region",
+		func(c *Config, v string) error {
+			c.Storage.ObjectStore.Region = v
+
+			return nil
+		},
+		func(c *Config) string { return c.Storage.ObjectStore.Region }},
+	{LYNXDB_STORAGE_OBJECT_STORE_FORCE_PATH_STYLE, "storage.object_store.force_path_style",
+		func(c *Config, v string) error {
+			b, err := strconv.ParseBool(v)
+			if err != nil {
+				return err
+			}
+			c.Storage.ObjectStore.ForcePathStyle = b
+
+			return nil
+		},
+		func(c *Config) string { return strconv.FormatBool(c.Storage.ObjectStore.ForcePathStyle) }},
+	{LYNXDB_STORAGE_OBJECT_STORE_ANONYMOUS, "storage.object_store.anonymous",
+		func(c *Config, v string) error {
+			b, err := strconv.ParseBool(v)
+			if err != nil {
+				return err
+			}
+			c.Storage.ObjectStore.Anonymous = b
+
+			return nil
+		},
+		func(c *Config) string { return strconv.FormatBool(c.Storage.ObjectStore.Anonymous) }},
+	{LYNXDB_STORAGE_OBJECT_STORE_ACCESS_KEY_ID, "storage.object_store.access_key_id",
+		func(c *Config, v string) error {
+			c.Storage.ObjectStore.AccessKeyID = v
+
+			return nil
+		},
+		func(c *Config) string { return c.Storage.ObjectStore.AccessKeyID }},
+	{LYNXDB_STORAGE_OBJECT_STORE_SECRET_ACCESS_KEY, "storage.object_store.secret_access_key",
+		func(c *Config, v string) error {
+			c.Storage.ObjectStore.SecretAccessKey = v
+
+			return nil
+		},
+		func(c *Config) string { return redactSecret(c.Storage.ObjectStore.SecretAccessKey) }},
+	{LYNXDB_STORAGE_OBJECT_STORE_MAX_INFLIGHT_GETS, "storage.object_store.max_inflight_gets",
+		func(c *Config, v string) error {
+			n, err := strconv.Atoi(v)
+			if err != nil {
+				return err
+			}
+			c.Storage.ObjectStore.MaxInflightGets = n
+
+			return nil
+		},
+		func(c *Config) string { return strconv.Itoa(c.Storage.ObjectStore.MaxInflightGets) }},
+	{LYNXDB_STORAGE_OBJECT_STORE_PER_QUERY_MAX_INFLIGHT_GETS, "storage.object_store.per_query_max_inflight_gets",
+		func(c *Config, v string) error {
+			n, err := strconv.Atoi(v)
+			if err != nil {
+				return err
+			}
+			c.Storage.ObjectStore.PerQueryMaxInflightGets = n
+
+			return nil
+		},
+		func(c *Config) string { return strconv.Itoa(c.Storage.ObjectStore.PerQueryMaxInflightGets) }},
+	{LYNXDB_STORAGE_OBJECT_STORE_HEDGE_ENABLED, "storage.object_store.hedge_enabled",
+		func(c *Config, v string) error {
+			b, err := strconv.ParseBool(v)
+			if err != nil {
+				return err
+			}
+			c.Storage.ObjectStore.HedgeEnabled = b
+
+			return nil
+		},
+		func(c *Config) string { return strconv.FormatBool(c.Storage.ObjectStore.HedgeEnabled) }},
+	{LYNXDB_STORAGE_OBJECT_STORE_HEDGE_MIN_DELAY, "storage.object_store.hedge_min_delay",
+		func(c *Config, v string) error {
+			d, err := ParseDuration(v)
+			if err != nil {
+				return err
+			}
+			c.Storage.ObjectStore.HedgeMinDelay = d
+
+			return nil
+		},
+		func(c *Config) string { return c.Storage.ObjectStore.HedgeMinDelay.String() }},
 
 	// Query
 	{LYNXDB_QUERY_TIMEOUT, "query.timeout",
@@ -911,14 +1012,8 @@ func SetValueInFile(path, key, value string) error {
 		return fmt.Errorf("unknown config key %q", key)
 	}
 
-	// Split dotted key: "storage.partition" -> section="storage", field="partition".
-	var section, field string
-	if idx := strings.IndexByte(key, '.'); idx >= 0 {
-		section = key[:idx]
-		field = key[idx+1:]
-	} else {
-		field = key
-	}
+	parts := strings.Split(key, ".")
+	field := parts[len(parts)-1]
 
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -945,16 +1040,11 @@ func SetValueInFile(path, key, value string) error {
 		}
 	}
 
-	root := doc.Content[0] // root mapping node
-
-	if section == "" {
-		// Top-level key.
-		setYAMLKey(root, field, value)
-	} else {
-		// Nested key — find or create the section mapping.
-		sectionNode := findOrCreateMapping(root, section)
-		setYAMLKey(sectionNode, field, value)
+	targetNode := doc.Content[0] // root mapping node
+	for _, section := range parts[:len(parts)-1] {
+		targetNode = findOrCreateMapping(targetNode, section)
 	}
+	setYAMLKey(targetNode, field, value)
 
 	// Marshal back and write.
 	out, err := yaml.Marshal(&doc)

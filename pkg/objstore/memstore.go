@@ -1,0 +1,294 @@
+package objstore
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"hash/crc32"
+	"io"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+)
+
+var castagnoliTable = crc32.MakeTable(crc32.Castagnoli)
+
+type memObject struct {
+	data         []byte
+	etag         string
+	contentType  string
+	lastModified time.Time
+}
+
+// MemStore is a deterministic, concurrency-safe in-memory Store implementation
+// for unit and integration tests across storage and manifest layers.
+type MemStore struct {
+	mu      sync.RWMutex // guards objects, seq, and closed
+	objects map[string]memObject
+	seq     uint64
+	closed  bool
+	nowFn   func() time.Time
+}
+
+// NewMemStore creates an empty in-memory object store.
+func NewMemStore() *MemStore {
+	return &MemStore{
+		objects: make(map[string]memObject),
+		nowFn:   time.Now,
+	}
+}
+
+// SetClock overrides the clock used to stamp LastModified timestamps in tests.
+func (m *MemStore) SetClock(nowFn func() time.Time) {
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	m.mu.Lock()
+	m.nowFn = nowFn
+	m.mu.Unlock()
+}
+
+// GetRange reads [r.Offset, r.Offset+r.Length) of key into dst.
+func (m *MemStore) GetRange(ctx context.Context, key string, r ByteRange, dst []byte, opts GetOptions) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if r.Offset < 0 || r.Length <= 0 {
+		return 0, ErrInvalidRange
+	}
+	if int64(len(dst)) < r.Length {
+		return 0, ErrBufferTooSmall
+	}
+	if ql := QueryLimiterFrom(ctx); ql != nil {
+		if err := ql.Acquire(ctx); err != nil {
+			return 0, err
+		}
+		defer ql.Release()
+	}
+
+	start := time.Now()
+	m.mu.RLock()
+	if m.closed {
+		m.mu.RUnlock()
+
+		return 0, ErrClosed
+	}
+	obj, ok := m.objects[key]
+	if !ok {
+		m.mu.RUnlock()
+
+		return 0, fmt.Errorf("memstore get %s: %w", key, ErrNotFound)
+	}
+	if opts.IfMatchETag != "" && NormalizeETag(opts.IfMatchETag) != obj.etag {
+		m.mu.RUnlock()
+
+		return 0, fmt.Errorf("memstore get %s: etag mismatch: %w", key, ErrPreconditionFailed)
+	}
+	size := int64(len(obj.data))
+	if r.Offset >= size {
+		m.mu.RUnlock()
+
+		return 0, fmt.Errorf("memstore get %s: offset %d >= size %d: %w", key, r.Offset, size, ErrShortRead)
+	}
+	end := r.Offset + r.Length
+	if end > size {
+		n := copy(dst, obj.data[r.Offset:size])
+		m.mu.RUnlock()
+
+		return n, fmt.Errorf("memstore get %s: read %d of %d bytes: %w", key, n, r.Length, ErrShortRead)
+	}
+	n := copy(dst[:r.Length], obj.data[r.Offset:end])
+	m.mu.RUnlock()
+
+	IOStatsFrom(ctx).RecordGet(int64(n), time.Since(start).Nanoseconds())
+
+	return n, nil
+}
+
+// GetRangesCoalesced merges nearby ranges and invokes onRange for each requested slice.
+func (m *MemStore) GetRangesCoalesced(
+	ctx context.Context,
+	key string,
+	ranges []ByteRange,
+	opts GetOptions,
+	onRange func(idx int, data []byte) error,
+) error {
+	return ExecuteCoalescedGroups(ctx, m, key, ranges, opts, onRange)
+}
+
+// Put writes key unconditionally unless opts specifies conditional flags.
+func (m *MemStore) Put(ctx context.Context, key string, body io.Reader, opts PutOptions) (ObjectMeta, error) {
+	if err := ctx.Err(); err != nil {
+		return ObjectMeta{}, err
+	}
+	if opts.IfNoneMatch && opts.IfMatchETag != "" {
+		return ObjectMeta{}, fmt.Errorf("memstore put %s: cannot combine IfNoneMatch and IfMatchETag", key)
+	}
+
+	var data []byte
+	if body != nil {
+		var err error
+		if opts.ContentLength > 0 {
+			data = make([]byte, opts.ContentLength)
+			if _, err = io.ReadFull(body, data); err != nil {
+				if err == io.EOF || err == io.ErrUnexpectedEOF {
+					return ObjectMeta{}, fmt.Errorf("memstore put %s: %w", key, ErrShortRead)
+				}
+
+				return ObjectMeta{}, fmt.Errorf("memstore put %s: %w", key, err)
+			}
+		} else {
+			data, err = io.ReadAll(body)
+			if err != nil {
+				return ObjectMeta{}, fmt.Errorf("memstore put %s: %w", key, err)
+			}
+		}
+	} else if opts.ContentLength > 0 {
+		return ObjectMeta{}, fmt.Errorf("memstore put %s: nil body with content length %d: %w", key, opts.ContentLength, ErrShortRead)
+	}
+
+	sum := crc32.Checksum(data, castagnoliTable)
+	if opts.HasCRC32C && sum != opts.CRC32C {
+		return ObjectMeta{}, fmt.Errorf("memstore put %s: got crc32c %08x, want %08x: %w", key, sum, opts.CRC32C, ErrChecksumMismatch)
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return ObjectMeta{}, ErrClosed
+	}
+
+	existing, exists := m.objects[key]
+	if opts.IfNoneMatch && exists {
+		return ObjectMeta{}, fmt.Errorf("memstore put %s: key already exists: %w", key, ErrPreconditionFailed)
+	}
+	if opts.IfMatchETag != "" {
+		if !exists || NormalizeETag(opts.IfMatchETag) != existing.etag {
+			return ObjectMeta{}, fmt.Errorf("memstore put %s: etag mismatch: %w", key, ErrPreconditionFailed)
+		}
+	}
+
+	m.seq++
+	etag := fmt.Sprintf("%08x-%016x", sum, m.seq)
+	now := m.nowFn().UTC()
+	m.objects[key] = memObject{
+		data:         bytes.Clone(data),
+		etag:         etag,
+		contentType:  opts.ContentType,
+		lastModified: now,
+	}
+
+	return ObjectMeta{
+		Key:          key,
+		Size:         int64(len(data)),
+		ETag:         etag,
+		LastModified: now,
+	}, nil
+}
+
+// PutIfNoneMatch writes key only if it does not currently exist.
+func (m *MemStore) PutIfNoneMatch(ctx context.Context, key string, body io.Reader, opts PutOptions) (ObjectMeta, error) {
+	opts.IfNoneMatch = true
+	opts.IfMatchETag = ""
+
+	return m.Put(ctx, key, body, opts)
+}
+
+// PutIfMatch overwrites key only if its current ETag matches etag.
+func (m *MemStore) PutIfMatch(ctx context.Context, key string, etag string, body io.Reader, opts PutOptions) (ObjectMeta, error) {
+	if strings.TrimSpace(etag) == "" {
+		return ObjectMeta{}, fmt.Errorf("memstore put %s: empty if-match etag: %w", key, ErrPreconditionFailed)
+	}
+	opts.IfNoneMatch = false
+	opts.IfMatchETag = etag
+
+	return m.Put(ctx, key, body, opts)
+}
+
+// Head returns metadata for key without reading its payload.
+func (m *MemStore) Head(ctx context.Context, key string) (ObjectMeta, error) {
+	if err := ctx.Err(); err != nil {
+		return ObjectMeta{}, err
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.closed {
+		return ObjectMeta{}, ErrClosed
+	}
+	obj, ok := m.objects[key]
+	if !ok {
+		return ObjectMeta{}, fmt.Errorf("memstore head %s: %w", key, ErrNotFound)
+	}
+
+	return ObjectMeta{
+		Key:          key,
+		Size:         int64(len(obj.data)),
+		ETag:         obj.etag,
+		LastModified: obj.lastModified,
+	}, nil
+}
+
+// List invokes fn in lexicographical key order for every object matching prefix.
+func (m *MemStore) List(ctx context.Context, prefix string, fn func(ObjectMeta) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	m.mu.RLock()
+	if m.closed {
+		m.mu.RUnlock()
+
+		return ErrClosed
+	}
+	metas := make([]ObjectMeta, 0, len(m.objects))
+	for k, obj := range m.objects {
+		if strings.HasPrefix(k, prefix) {
+			metas = append(metas, ObjectMeta{
+				Key:          k,
+				Size:         int64(len(obj.data)),
+				ETag:         obj.etag,
+				LastModified: obj.lastModified,
+			})
+		}
+	}
+	m.mu.RUnlock()
+
+	slices.SortFunc(metas, func(a, b ObjectMeta) int {
+		return strings.Compare(a.Key, b.Key)
+	})
+
+	for _, meta := range metas {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := fn(meta); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// Delete removes key idempotently (matching S3 DeleteObject 204 semantics).
+func (m *MemStore) Delete(ctx context.Context, key string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return ErrClosed
+	}
+	delete(m.objects, key)
+
+	return nil
+}
+
+// Close marks m closed; subsequent operations return ErrClosed.
+func (m *MemStore) Close() error {
+	m.mu.Lock()
+	m.closed = true
+	m.mu.Unlock()
+
+	return nil
+}
