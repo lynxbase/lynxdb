@@ -107,19 +107,32 @@ type sharedPlan struct {
 	numbers   []uint32
 	numbersAt map[blockKey]int
 	starved   bool
-	// block and local hold, for the values of the block being gathered, the
-	// code and the number of the string in its source, which for the set is
-	// the number it got there, and from the sources of runs of them.
-	// resData and resOffs hold residual strings for the block being gathered
-	// during a merge.
+	// sharedBlock holds the per-block codes, source runs, and residual strings
+	// gathered for the active output block during a merge; held holds the
+	// previous full block while the merger waits to see if a short tail follows.
+	sharedBlock
+	held sharedBlock
+	seen [sharedSeen]uint32
+	heap []int32
+	walk []planWalk
+	last []byte
+}
+
+// sharedBlock holds the per-block values of one merged shared string column.
+type sharedBlock struct {
 	block, local []uint32
 	from         []fromRun
 	resData      []byte
 	resOffs      []uint32
-	seen         [sharedSeen]uint32
-	heap         []int32
-	walk         []planWalk
-	last         []byte
+}
+
+func (sb *sharedBlock) reset() {
+	sb.block, sb.local, sb.from = sb.block[:0], sb.local[:0], sb.from[:0]
+	sb.resData, sb.resOffs = sb.resData[:0], sb.resOffs[:0]
+}
+
+func (sb *sharedBlock) retained() int {
+	return 4*(cap(sb.block)+cap(sb.local)+cap(sb.resOffs)) + 8*cap(sb.from) + cap(sb.resData)
 }
 
 // blockKey names a block of a part being merged.
@@ -225,7 +238,7 @@ type planWalk struct {
 const maxPlanBytes = 8 << 20
 
 var sharedPlans = mem.Pool[sharedPlan]{Reset: func(sp *sharedPlan) bool {
-	retained := 8*cap(sp.used) + 4*(cap(sp.block)+cap(sp.local)) + sp.setCodes.retained()
+	retained := 8*cap(sp.used) + sp.setCodes.retained()
 	srcs := sp.srcs[:cap(sp.srcs)]
 	for i := range srcs {
 		srcs[i].part, srcs[i].dict, srcs[i].need = nil, nil, nil
@@ -240,12 +253,12 @@ var sharedPlans = mem.Pool[sharedPlan]{Reset: func(sp *sharedPlan) bool {
 	sp.merged, sp.tentative, sp.residual, sp.starved = false, false, false, false
 	sp.codes, sp.planned, sp.flat, sp.values = 0, 0, 0, 0
 	sp.estHeavyVals, sp.estResVals, sp.estResBytes = 0, 0, 0
-	sp.block, sp.local, sp.from = sp.block[:0], sp.local[:0], sp.from[:0]
-	sp.resData, sp.resOffs = sp.resData[:0], sp.resOffs[:0]
+	sp.sharedBlock.reset()
+	sp.held.reset()
 	sp.srcFilter.words, sp.srcFilter.mask = sp.srcFilter.words[:0], 0
 	sp.numbers = sp.numbers[:0]
 	sp.numbersAt = nil
-	sp.pooled = retained + 4*(cap(sp.numbers)+cap(sp.heap)+cap(sp.resOffs)) + 8*(cap(sp.from)+cap(sp.srcFilter.words)) + cap(sp.last) + cap(sp.resData)
+	sp.pooled = retained + sp.sharedBlock.retained() + sp.held.retained() + 4*(cap(sp.numbers)+cap(sp.heap)) + 8*cap(sp.srcFilter.words) + cap(sp.last)
 	sp.memory = mergeReservation{}
 
 	return sp.pooled <= maxPlanBytes

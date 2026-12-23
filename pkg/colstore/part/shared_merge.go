@@ -336,7 +336,12 @@ func (m *merger) planPath(sh *pathShare) error {
 	}
 	// Each output value has a code, a local number and at most
 	// one source run. Don't allocate these until the plan pays.
-	if !sp.memory.take(16 * int64(m.blockRows)) {
+	perBlock := 16 * int64(m.blockRows)
+	blocks := int64(1)
+	if m.minTail >= 2 {
+		blocks = 2
+	}
+	if !sp.memory.take(blocks * perBlock) {
 		return nil
 	}
 	sp.block = grow(sp.block, m.blockRows)[:0]
@@ -344,6 +349,7 @@ func (m *merger) planPath(sh *pathShare) error {
 	sp.from = grow(sp.from, m.blockRows)[:0]
 	m.w.setPlan(sp)
 	installed = true
+	m.activePlans = append(m.activePlans, sp)
 	for _, c := range m.cursors {
 		if c.done {
 			continue
