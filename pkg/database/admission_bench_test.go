@@ -12,6 +12,15 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/query"
 )
 
+type benchQuotaProvider struct {
+	limits map[string]int
+	names  map[string]string
+}
+
+func (b *benchQuotaProvider) KeyMaxConcurrent(keyID string) (int, string) {
+	return b.limits[keyID], b.names[keyID]
+}
+
 // BenchmarkFairQueueAcquireRelease measures fast-path Acquire/release latency
 // and allocations across unauthenticated, keyed, memory-monitored, and
 // unbounded configurations.
@@ -40,6 +49,31 @@ func BenchmarkFairQueueAcquireRelease(b *testing.B) {
 			MaxConcurrent: 32,
 			MaxQueued:     128,
 			QueueTimeout:  10 * time.Second,
+		})
+		defer sched.Close()
+		ctx := context.Background()
+		req := AdmissionRequest{KeyID: "key_prod_1", Class: ClassInteractive, Weight: 1}
+		b.ReportAllocs()
+		for b.Loop() {
+			rel, _, err := sched.Acquire(ctx, req)
+			if err != nil {
+				b.Fatal(err)
+			}
+			rel()
+		}
+	})
+
+	b.Run("bounded_with_key_and_quota", func(b *testing.B) {
+		qp := &benchQuotaProvider{
+			limits: map[string]int{"key_prod_1": 8},
+			names:  map[string]string{"key_prod_1": "agent"},
+		}
+		sched := NewFairQueueScheduler(FairQueueConfig{
+			MaxConcurrent:       32,
+			MaxConcurrentPerKey: 16,
+			MaxQueued:           128,
+			QueueTimeout:        10 * time.Second,
+			KeyQuota:            qp,
 		})
 		defer sched.Close()
 		ctx := context.Background()
@@ -238,6 +272,41 @@ func BenchmarkFairQueueBurstContended(b *testing.B) {
 				}
 				rel()
 			}(cls)
+		}
+		wg.Wait()
+	}
+}
+
+// BenchmarkFairQueueMultiKeyContended measures DRR selection across 5 active
+// keys (1 noisy + 4 normal) contending for 16 slots.
+func BenchmarkFairQueueMultiKeyContended(b *testing.B) {
+	keys := []string{"ak_noisy", "ak_dash1", "ak_dash2", "ak_alert1", "ak_alert2"}
+	sched := NewFairQueueScheduler(FairQueueConfig{
+		MaxConcurrent:       16,
+		MaxConcurrentPerKey: 8,
+		MaxQueued:           128,
+		QueueTimeout:        5 * time.Second,
+	})
+	defer sched.Close()
+	ctx := context.Background()
+	b.ReportAllocs()
+	for b.Loop() {
+		var wg sync.WaitGroup
+		for i := range 40 {
+			wg.Add(1)
+			kid := keys[0]
+			if i >= 24 {
+				kid = keys[1+(i-24)%4]
+			}
+			go func(k string) {
+				defer wg.Done()
+				rel, _, err := sched.Acquire(ctx, AdmissionRequest{KeyID: k, Class: ClassInteractive, Weight: 1})
+				if err != nil {
+					b.Error(err)
+					return
+				}
+				rel()
+			}(kid)
 		}
 		wg.Wait()
 	}
