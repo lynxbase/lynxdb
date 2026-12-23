@@ -770,14 +770,32 @@ func TestTailHedgeDistinctIPStallReductionAndZeroLeaks(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Warm up histogram and 16-way keep-alive connection pool across all 4 IPs
-	// so idle http.Transport readLoop/writeLoop goroutines are at steady state.
-	var warmWG sync.WaitGroup
+	countIdleH1Conns := func() int {
+		r := client.pool.ring.Load()
+		if r == nil {
+			return 0
+		}
+		var total int
+		for _, slot := range r.slots {
+			slot.h1Idle.mu.Lock()
+			total += len(slot.h1Idle.conns)
+			slot.h1Idle.mu.Unlock()
+		}
+
+		return total
+	}
+
+	// Warm up TTFB histogram and 16-way keep-alive connection pool across all 4 IPs.
+	startWarm := make(chan struct{})
+	var warmReady, warmWG sync.WaitGroup
 	for range 16 {
+		warmReady.Add(1)
 		warmWG.Add(1)
 		go func() {
 			defer warmWG.Done()
 			warmBuf := make([]byte, 1024)
+			warmReady.Done()
+			<-startWarm
 			for range 4 {
 				if _, err := client.GetRange(ctx, "block.part", objstore.ByteRange{Offset: 0, Length: 1024}, warmBuf, objstore.GetOptions{}); err != nil {
 					t.Errorf("warm GetRange: %v", err)
@@ -787,11 +805,13 @@ func TestTailHedgeDistinctIPStallReductionAndZeroLeaks(t *testing.T) {
 			}
 		}()
 	}
+	warmReady.Wait()
+	close(startWarm)
 	warmWG.Wait()
 
 	runtime.GC()
 	time.Sleep(20 * time.Millisecond)
-	baseGoroutines := runtime.NumGoroutine()
+	baseNonIdleGoroutines := runtime.NumGoroutine() - countIdleH1Conns()
 
 	st := &objstore.IOStats{}
 	hCtx := objstore.WithIOStats(ctx, st)
@@ -845,10 +865,12 @@ func TestTailHedgeDistinctIPStallReductionAndZeroLeaks(t *testing.T) {
 		t.Fatalf("extra hedged GET rate = %.2f%%, must be <= 5.0%%", extraRatio*100)
 	}
 
-	// Verify primary stalled sockets were canceled promptly and zero goroutines leaked.
+	// Verify primary stalled sockets were canceled promptly and zero non-keepalive
+	// goroutines leaked (each pooled idle h1Conn has 1 httptest.Server conn.serve goroutine).
 	deadline := time.Now().Add(500 * time.Millisecond)
 	for time.Now().Before(deadline) {
-		if canceledStall.Load() >= stalledConns.Load() && runtime.NumGoroutine() <= baseGoroutines+4 {
+		nonIdle := runtime.NumGoroutine() - countIdleH1Conns()
+		if canceledStall.Load() >= stalledConns.Load() && nonIdle <= baseNonIdleGoroutines+2 {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
@@ -856,8 +878,9 @@ func TestTailHedgeDistinctIPStallReductionAndZeroLeaks(t *testing.T) {
 	if canceledStall.Load() < stalledConns.Load() {
 		t.Fatalf("stalled primary sockets not canceled: stalled=%d canceled=%d", stalledConns.Load(), canceledStall.Load())
 	}
-	if leaked := runtime.NumGoroutine() - baseGoroutines; leaked > 4 {
-		t.Fatalf("goroutine leak detected after hedged burst: baseline=%d current=%d", baseGoroutines, runtime.NumGoroutine())
+	if curNonIdle := runtime.NumGoroutine() - countIdleH1Conns(); curNonIdle-baseNonIdleGoroutines > 2 {
+		t.Fatalf("goroutine leak detected after hedged burst: baseNonIdle=%d curNonIdle=%d (idleConns=%d)",
+			baseNonIdleGoroutines, curNonIdle, countIdleH1Conns())
 	}
 
 	if err := client.Close(); err != nil {
@@ -1079,7 +1102,7 @@ func TestMinIOIntegration(t *testing.T) {
 
 	ctx := context.Background()
 	req := testcontainers.ContainerRequest{
-		Image:        "quay.io/minio/minio:RELEASE.2025-04-22T22-12-26Z",
+		Image:        "pgsty/minio:RELEASE.2026-08-04T00-00-00Z",
 		Cmd:          []string{"server", "/data"},
 		ExposedPorts: []string{"9000/tcp"},
 		Env: map[string]string{
