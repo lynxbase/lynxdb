@@ -47,6 +47,8 @@
 #   sync_timeout: 30s                # Max wait for synchronous query completion
 #   job_ttl: 5m                      # Completed job retention time
 #   max_concurrent: 32               # Max concurrent queries
+#   max_queued: 128                  # Max queued queries waiting for a slot (0 = reject immediately)
+#   queue_timeout: 10s               # Max time a query waits in queue (0 = reject immediately)
 #   default_result_limit: 1000       # Default result row limit
 #   max_result_limit: 50000          # Maximum allowed result row limit
 #   max_query_length: 1048576        # Max query text length, bytes (1 MiB)

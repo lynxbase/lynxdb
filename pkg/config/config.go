@@ -13,7 +13,11 @@ import (
 // generous ceiling avoids spurious 429s under normal interactive/dashboard load
 // while still bounding worst-case resource use. Kept a fixed value so
 // DefaultConfig() stays deterministic and mirrors defaults.yaml.
-const defaultMaxConcurrent = 32
+const (
+	defaultMaxConcurrent = 32
+	defaultMaxQueued     = 128
+	defaultQueueTimeout  = 10 * time.Second
+)
 
 // RedactedSecret masks non-empty secret credentials in config display and API output.
 const RedactedSecret = "****"
@@ -134,6 +138,8 @@ type QueryConfig struct {
 	SyncTimeout        time.Duration `yaml:"sync_timeout"         json:"sync_timeout"`
 	JobTTL             time.Duration `yaml:"job_ttl"              json:"job_ttl"`
 	MaxConcurrent      int           `yaml:"max_concurrent"       json:"max_concurrent"`
+	MaxQueued          int           `yaml:"max_queued"           json:"max_queued"`
+	QueueTimeout       Duration      `yaml:"queue_timeout"        json:"queue_timeout"`
 	DefaultResultLimit int           `yaml:"default_result_limit" json:"default_result_limit"`
 	MaxResultLimit     int           `yaml:"max_result_limit"     json:"max_result_limit"`
 
@@ -252,6 +258,8 @@ func DefaultConfig() *Config {
 			SyncTimeout:        30 * time.Second,
 			JobTTL:             5 * time.Minute,
 			MaxConcurrent:      defaultMaxConcurrent,
+			MaxQueued:          defaultMaxQueued,
+			QueueTimeout:       Duration(defaultQueueTimeout),
 			DefaultResultLimit: 1000,
 			MaxResultLimit:     50000,
 			MaxQueryLength:     1 << 20, // 1 MB

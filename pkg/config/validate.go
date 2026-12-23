@@ -177,6 +177,12 @@ func (q *QueryConfig) validate() error {
 	if q.MaxConcurrent < 1 {
 		return validationErr("query", "max_concurrent", fmt.Sprintf("%d", q.MaxConcurrent), "must be at least 1")
 	}
+	if q.MaxQueued < 0 {
+		return validationErr("query", "max_queued", fmt.Sprintf("%d", q.MaxQueued), "must not be negative (0 = reject immediately)")
+	}
+	if q.QueueTimeout < 0 {
+		return validationErr("query", "queue_timeout", q.QueueTimeout.String(), "must not be negative (0 = reject immediately)")
+	}
 	if q.DefaultResultLimit < 1 {
 		return validationErr("query", "default_result_limit", fmt.Sprintf("%d", q.DefaultResultLimit), "must be at least 1")
 	}
