@@ -17,9 +17,23 @@ const (
 	DefaultCacheFloorPct int64 = 5
 	DefaultQueryPoolPct  int64 = 45
 
-	defaultSoftRatioPct int64 = 75
+	// DefaultAutoMaxQueryMemory is the upper bound for auto-sized per-query
+	// memory when query.max_memory is 0.
+	DefaultAutoMaxQueryMemory int64 = 32 * gib
+
+	defaultSoftRatioPct int32 = 75
 	maxEvictAttempts    int   = 3
 )
+
+// AutoQueryMaxMemory returns the effective per-query hard limit when
+// query.max_memory is 0 (auto): min(32 GiB, floor(0.80 * queryPoolLimit)),
+// or 0 when queryPoolLimit <= 0.
+func AutoQueryMaxMemory(queryPoolLimit int64) int64 {
+	if queryPoolLimit <= 0 {
+		return 0
+	}
+	return min(DefaultAutoMaxQueryMemory, max(int64(1), pctOf(queryPoolLimit, 80)))
+}
 
 // PressureLevel indicates memory pressure on a Budget or BytePool for
 // cooperative operator spilling and admission control.
@@ -76,7 +90,8 @@ type BytePool struct {
 	releaseLimit atomic.Int64
 	limit        atomic.Int64
 	floor        atomic.Int64
-	softRatioPct atomic.Int64
+	softRatioPct atomic.Int32
+	elasticOff   atomic.Bool
 	donor        atomic.Pointer[BytePool]
 	borrower     atomic.Pointer[BytePool]
 	hooks        atomic.Pointer[poolHooks]
@@ -138,7 +153,7 @@ func (p *BytePool) refreshFastLimits() {
 	if donor := p.donor.Load(); donor != nil {
 		relLimit = limit
 		if dh := donor.hooks.Load(); dh != nil && dh.evictor != nil {
-			p.fastLimit.Store(pctOf(limit, p.softRatioPct.Load()))
+			p.fastLimit.Store(pctOf(limit, int64(p.softRatioPct.Load())))
 		} else {
 			p.fastLimit.Store(limit)
 		}
@@ -168,6 +183,7 @@ func (p *BytePool) Limit() int64 {
 }
 
 // SetLimit updates the base byte limit of p. Values <= 0 disable enforcement.
+// Elastic borrowing from any linked donor pool remains enabled.
 func (p *BytePool) SetLimit(limit int64) {
 	if p == nil {
 		return
@@ -175,6 +191,27 @@ func (p *BytePool) SetLimit(limit int64) {
 	if limit < 0 {
 		limit = 0
 	}
+	p.elasticOff.Store(false)
+	p.limit.Store(limit)
+	p.refreshFastLimits()
+	if h := p.hooks.Load(); h != nil && h.onRelease != nil && h.onReleaseBelowPct > 0 {
+		if limit <= 0 || p.used.Load() <= pctOf(limit, h.onReleaseBelowPct) {
+			h.onRelease()
+		}
+	}
+}
+
+// SetFixedLimit sets an explicit hard byte ceiling on p and disables elastic
+// borrowing past limit (while keeping proactive soft-limit cache eviction).
+// Passing limit <= 0 disables enforcement.
+func (p *BytePool) SetFixedLimit(limit int64) {
+	if p == nil {
+		return
+	}
+	if limit < 0 {
+		limit = 0
+	}
+	p.elasticOff.Store(limit > 0)
 	p.limit.Store(limit)
 	p.refreshFastLimits()
 	if h := p.hooks.Load(); h != nil && h.onRelease != nil && h.onReleaseBelowPct > 0 {
@@ -213,6 +250,9 @@ func (p *BytePool) ElasticLimit() int64 {
 	if limit <= 0 {
 		return 0
 	}
+	if p.elasticOff.Load() {
+		return limit
+	}
 	donor := p.donor.Load()
 	if donor == nil {
 		return limit
@@ -234,7 +274,7 @@ func (p *BytePool) SoftLimit() int64 {
 	if limit <= 0 {
 		return 0
 	}
-	return pctOf(limit, p.softRatioPct.Load())
+	return pctOf(limit, int64(p.softRatioPct.Load()))
 }
 
 // SetSoftRatioPercent sets the percentage of Limit() (in [1, 100]) at which
@@ -243,7 +283,7 @@ func (p *BytePool) SetSoftRatioPercent(pct int64) {
 	if p == nil {
 		return
 	}
-	p.softRatioPct.Store(max(1, min(100, pct)))
+	p.softRatioPct.Store(int32(max(1, min(100, pct))))
 	p.refreshFastLimits()
 }
 
@@ -276,7 +316,7 @@ func (p *BytePool) Pressure() PressureLevel {
 	if used >= p.ElasticLimit() {
 		return PressureHard
 	}
-	if used >= pctOf(limit, p.softRatioPct.Load()) {
+	if used >= pctOf(limit, int64(p.softRatioPct.Load())) {
 		return PressureSoft
 	}
 	return PressureNone
@@ -485,7 +525,7 @@ func (p *BytePool) tryReserveElastic(bytes int64, donor *BytePool) bool {
 				donor.repay(haveLoan)
 				haveLoan = 0
 			}
-			if !proactiveTried && next > pctOf(limit, p.softRatioPct.Load()) && donor.Evictor() != nil {
+			if !proactiveTried && next > pctOf(limit, int64(p.softRatioPct.Load())) && donor.Evictor() != nil {
 				proactiveTried = true
 				if evictable := donor.Used() - donor.Floor(); evictable > 0 {
 					donor.evictForBorrower(min(bytes, evictable))
@@ -590,8 +630,17 @@ func (p *BytePool) repay(amount int64) {
 	if amount <= 0 {
 		return
 	}
-	p.claimed.Add(-amount)
-	p.loaned.Add(-amount)
+	for {
+		cur := p.loaned.Load()
+		if cur <= 0 {
+			return
+		}
+		drop := min(amount, cur)
+		if p.loaned.CompareAndSwap(cur, cur-drop) {
+			p.claimed.Add(-drop)
+			return
+		}
+	}
 }
 
 // evictForBorrower invokes p's registered Evictor synchronously with zero locks
@@ -746,6 +795,29 @@ func (r *RootPool) Used() int64 {
 		return 0
 	}
 	return r.Ingest.Used() + r.Merge.Used() + r.Cache.Used() + r.Query.Used()
+}
+
+// ConfigureQueryLimit applies query.max_total_memory to r.Query. When
+// maxTotalMemory > 0, r.Query uses an explicit fixed ceiling of maxTotalMemory
+// bytes (no elastic borrowing past it). When maxTotalMemory <= 0, r.Query
+// reverts to its auto-sized 45% share of r.EffectiveLimit with elastic
+// borrowing from r.Cache above r.Cache.Floor().
+func (r *RootPool) ConfigureQueryLimit(maxTotalMemory int64) {
+	if r == nil || r.Query == nil {
+		return
+	}
+	if maxTotalMemory > 0 {
+		r.Query.SetFixedLimit(maxTotalMemory)
+		return
+	}
+	var autoLimit int64
+	if r.EffectiveLimit > 0 {
+		ingestLimit := pctOf(r.EffectiveLimit, DefaultIngestPoolPct)
+		mergeLimit := pctOf(r.EffectiveLimit, DefaultMergePoolPct)
+		cacheLimit := pctOf(r.EffectiveLimit, DefaultCachePoolPct)
+		autoLimit = r.EffectiveLimit - ingestLimit - mergeLimit - cacheLimit
+	}
+	r.Query.SetLimit(autoLimit)
 }
 
 // EvictedForQueryBytes returns the cumulative bytes reclaimed from Cache via
