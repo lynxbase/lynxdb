@@ -115,7 +115,12 @@ func MaskLookup32(dst []uint8, codes []uint32, table []uint8) {
 
 // MaskFromBitmap selects in mask the rows whose bit in b is set.
 func MaskFromBitmap(mask []uint8, b Bitmap) {
-	for i := range mask {
+	n := len(mask)
+	i := 0
+	for ; i+8 <= n; i += 8 {
+		binary.LittleEndian.PutUint64(mask[i:], spread[uint8(b[i>>6]>>(uint(i)&63))])
+	}
+	for ; i < n; i++ {
 		mask[i] = uint8(0) - uint8(b[i>>6]>>(uint(i)&63)&1)
 	}
 }
@@ -162,31 +167,29 @@ func Histogram16(counts []uint32, codes []uint16) {
 // CountLookup8 returns the sum of table[codes[i]] across codes; table holds 0
 // or 1 per code and must cover every code.
 func CountLookup8(codes, table []uint8) int {
-	n := len(codes)
 	var c0, c1, c2, c3 int
-	i := 0
 	if len(table) >= 256 {
 		t := (*[256]uint8)(table)
-		for ; i+4 <= n; i += 4 {
-			c0 += int(t[codes[i]])
-			c1 += int(t[codes[i+1]])
-			c2 += int(t[codes[i+2]])
-			c3 += int(t[codes[i+3]])
+		for ; len(codes) >= 4; codes = codes[4:] {
+			c0 += int(t[codes[0]])
+			c1 += int(t[codes[1]])
+			c2 += int(t[codes[2]])
+			c3 += int(t[codes[3]])
 		}
-		for ; i < n; i++ {
-			c0 += int(t[codes[i]])
+		for _, code := range codes {
+			c0 += int(t[code])
 		}
 
 		return c0 + c1 + c2 + c3
 	}
-	for ; i+4 <= n; i += 4 {
-		c0 += int(table[codes[i]])
-		c1 += int(table[codes[i+1]])
-		c2 += int(table[codes[i+2]])
-		c3 += int(table[codes[i+3]])
+	for ; len(codes) >= 4; codes = codes[4:] {
+		c0 += int(table[codes[0]])
+		c1 += int(table[codes[1]])
+		c2 += int(table[codes[2]])
+		c3 += int(table[codes[3]])
 	}
-	for ; i < n; i++ {
-		c0 += int(table[codes[i]])
+	for _, code := range codes {
+		c0 += int(table[code])
 	}
 
 	return c0 + c1 + c2 + c3
@@ -194,31 +197,29 @@ func CountLookup8(codes, table []uint8) int {
 
 // CountLookup16 is CountLookup8 for 16-bit codes.
 func CountLookup16(codes []uint16, table []uint8) int {
-	n := len(codes)
 	var c0, c1, c2, c3 int
-	i := 0
 	if len(table) >= 65536 {
 		t := (*[65536]uint8)(table)
-		for ; i+4 <= n; i += 4 {
-			c0 += int(t[codes[i]])
-			c1 += int(t[codes[i+1]])
-			c2 += int(t[codes[i+2]])
-			c3 += int(t[codes[i+3]])
+		for ; len(codes) >= 4; codes = codes[4:] {
+			c0 += int(t[codes[0]])
+			c1 += int(t[codes[1]])
+			c2 += int(t[codes[2]])
+			c3 += int(t[codes[3]])
 		}
-		for ; i < n; i++ {
-			c0 += int(t[codes[i]])
+		for _, code := range codes {
+			c0 += int(t[code])
 		}
 
 		return c0 + c1 + c2 + c3
 	}
-	for ; i+4 <= n; i += 4 {
-		c0 += int(table[codes[i]])
-		c1 += int(table[codes[i+1]])
-		c2 += int(table[codes[i+2]])
-		c3 += int(table[codes[i+3]])
+	for ; len(codes) >= 4; codes = codes[4:] {
+		c0 += int(table[codes[0]])
+		c1 += int(table[codes[1]])
+		c2 += int(table[codes[2]])
+		c3 += int(table[codes[3]])
 	}
-	for ; i < n; i++ {
-		c0 += int(table[codes[i]])
+	for _, code := range codes {
+		c0 += int(table[code])
 	}
 
 	return c0 + c1 + c2 + c3
