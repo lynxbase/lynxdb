@@ -102,6 +102,35 @@ var ErrMaxIndexes = errors.New("columnar: maximum index count reached")
 // ErrIndexName reports an index name that cannot name a directory.
 var ErrIndexName = errors.New("columnar: index names hold letters, digits, dots, dashes and underscores and do not start with a dot")
 
+// ErrIndexUnavailable reports an index set aside because it could not be opened.
+var ErrIndexUnavailable = errors.New("columnar: index unavailable")
+
+// ErrIndexExists reports an attempt to restore or create an index whose name is already taken.
+var ErrIndexExists = errors.New("columnar: index already exists")
+
+// UnavailableIndexError identifies a set-aside index and the reason it failed to open.
+type UnavailableIndexError struct {
+	Index string
+	Cause error
+}
+
+func (e *UnavailableIndexError) Error() string {
+	if e.Cause != nil {
+		return fmt.Sprintf("columnar: index %s is unavailable: %v", e.Index, e.Cause)
+	}
+	return fmt.Sprintf("columnar: index %s is unavailable", e.Index)
+}
+
+func (e *UnavailableIndexError) Unwrap() error { return e.Cause }
+
+func (e *UnavailableIndexError) Is(target error) bool { return target == ErrIndexUnavailable }
+
+// UnavailableIndex describes an index set aside at startup because it failed to open.
+type UnavailableIndex struct {
+	Name  string
+	Error string
+}
+
 // MaxTimeRangeSnapshot is an immutable lock-free view of per-index
 // max_time_range overrides. A nil snapshot means no index sets an override.
 type MaxTimeRangeSnapshot struct {
@@ -237,8 +266,8 @@ func Open(cfg Config) (*DB, error) {
 			}
 			continue
 		}
-		if cfg.OnDamagedIndex != nil && errors.Is(err, colstore.ErrManifest) {
-			db.unavailable[name] = fmt.Errorf("columnar: index %s is unavailable", name)
+		if cfg.OnDamagedIndex != nil && err != nil {
+			db.unavailable[name] = &UnavailableIndexError{Index: name, Cause: err}
 			cfg.OnDamagedIndex(name, err)
 			continue
 		}
@@ -330,6 +359,59 @@ func (db *DB) DrainStagingOnce(ctx context.Context) error {
 // HasUnavailableIndexes reports whether Open set any indexes aside.
 func (db *DB) HasUnavailableIndexes() bool { return len(db.unavailable) != 0 }
 
+// UnavailableIndexCount returns the number of indexes set aside at startup.
+func (db *DB) UnavailableIndexCount() int { return len(db.unavailable) }
+
+// IsUnavailable reports whether name was set aside at startup.
+func (db *DB) IsUnavailable(name string) bool {
+	_, ok := db.unavailable[name]
+	return ok
+}
+
+// UnavailableError returns the error for a set-aside index, or nil if it is not set aside.
+func (db *DB) UnavailableError(name string) error { return db.unavailable[name] }
+
+// UnavailableIndexes returns all set-aside indexes sorted by name.
+func (db *DB) UnavailableIndexes() []UnavailableIndex {
+	if len(db.unavailable) == 0 {
+		return nil
+	}
+	out := make([]UnavailableIndex, 0, len(db.unavailable))
+	for name, err := range db.unavailable {
+		msg := ""
+		if err != nil {
+			var ue *UnavailableIndexError
+			if errors.As(err, &ue) && ue.Cause != nil {
+				msg = ue.Cause.Error()
+			} else {
+				msg = err.Error()
+			}
+		}
+		out = append(out, UnavailableIndex{Name: name, Error: msg})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
+}
+
+// HasDamagedParts reports whether any open index detected an unreadable part at runtime.
+func (db *DB) HasDamagedParts() bool {
+	for _, s := range db.all() {
+		if s.HasDamagedParts() {
+			return true
+		}
+	}
+	return false
+}
+
+// DamagedPartCount returns the total number of live parts marked unreadable at runtime.
+func (db *DB) DamagedPartCount() int {
+	total := 0
+	for _, s := range db.all() {
+		total += s.DamagedPartCount()
+	}
+	return total
+}
+
 func validIndex(name string) bool {
 	if name == "" || len(name) > 255 || name[0] == '.' {
 		return false
@@ -375,15 +457,27 @@ func (db *DB) openFromCatalog() error {
 		if len(entry.Settings) > 0 {
 			s, decErr := decodeSettingsJSON(entry.Settings)
 			if decErr != nil {
-				return fmt.Errorf("columnar: catalog index %s (%s): %w", entry.Name, entry.IndexID, decErr)
+				err := fmt.Errorf("columnar: catalog index %s (%s): %w", entry.Name, entry.IndexID, decErr)
+				if db.cfg.OnDamagedIndex != nil {
+					db.unavailable[entry.Name] = &UnavailableIndexError{Index: entry.Name, Cause: err}
+					db.cfg.OnDamagedIndex(entry.Name, err)
+					continue
+				}
+				return err
 			}
 			if _, werr := writeSettings(root, entry.IndexID, s); werr != nil {
-				return fmt.Errorf("columnar: catalog index %s (%s): %w", entry.Name, entry.IndexID, werr)
+				err := fmt.Errorf("columnar: catalog index %s (%s): %w", entry.Name, entry.IndexID, werr)
+				if db.cfg.OnDamagedIndex != nil {
+					db.unavailable[entry.Name] = &UnavailableIndexError{Index: entry.Name, Cause: err}
+					db.cfg.OnDamagedIndex(entry.Name, err)
+					continue
+				}
+				return err
 			}
 		}
 		s, settings, openErr := db.openAt(entry.Name, entry.IndexID)
-		if db.cfg.OnDamagedIndex != nil && errors.Is(openErr, colstore.ErrManifest) {
-			db.unavailable[entry.Name] = fmt.Errorf("columnar: index %s is unavailable", entry.Name)
+		if db.cfg.OnDamagedIndex != nil && openErr != nil && !errors.Is(openErr, colstore.ErrColdVolumeUnavailable) {
+			db.unavailable[entry.Name] = &UnavailableIndexError{Index: entry.Name, Cause: openErr}
 			db.cfg.OnDamagedIndex(entry.Name, openErr)
 			continue
 		}
@@ -468,12 +562,10 @@ func (db *DB) openAt(index, dirName string) (*colstore.Store, Settings, error) {
 		settings.IndexID = dirName
 	}
 	needIndexID := db.cfg.ColdLocalDir != "" || (db.cfg.StorageMode != colstore.StorageModeLocal && db.cfg.ObjStore != nil)
+	mintedIndexID := false
 	if needIndexID && settings.IndexID == "" {
 		settings.IndexID = manifest.NewULID()
-		if root, rerr := os.OpenRoot(db.cfg.Dir); rerr == nil {
-			_, _ = writeSettings(root, dirName, settings)
-			_ = root.Close()
-		}
+		mintedIndexID = true
 	}
 	opts := settings.options(db.cfg.Store)
 	if opts.Logger == nil {
@@ -545,6 +637,12 @@ func (db *DB) openAt(index, dirName string) (*colstore.Store, Settings, error) {
 			_ = s3Manifest.Close()
 		}
 		return nil, Settings{}, fmt.Errorf("columnar: index %s: %w", index, err)
+	}
+	if mintedIndexID {
+		if root, rerr := os.OpenRoot(db.cfg.Dir); rerr == nil {
+			_, _ = writeSettings(root, dirName, settings)
+			_ = root.Close()
+		}
 	}
 
 	return s, settings, nil
@@ -1501,11 +1599,12 @@ func (db *DB) Query(ctx context.Context, plan *ir.Plan, opts Options) (*Result, 
 // queryTables pins one version of each source for every scan of the query,
 // including later reads by joins, schema discovery and subqueries.
 type queryTables struct {
-	parts       map[string]*colstore.Snapshot
-	missingCold map[string][]manifest.PartEntry
-	coldDir     string
-	names       func() []string
-	maxColumns  func(string) int
+	parts              map[string]*colstore.Snapshot
+	missingCold        map[string][]manifest.PartEntry
+	skippedUnavailable map[string]error
+	coldDir            string
+	names              func() []string
+	maxColumns         func(string) int
 }
 
 func (t queryTables) Names() []string { return t.names() }
@@ -1532,6 +1631,18 @@ func (t queryTables) MissingCold(name string) ([]manifest.PartEntry, string) {
 		return nil, ""
 	}
 	return t.missingCold[name], t.coldDir
+}
+
+func (t queryTables) SkippedUnavailable() map[string]error {
+	return t.skippedUnavailable
+}
+
+func (t queryTables) IsSkippedUnavailable(name string) bool {
+	if len(t.skippedUnavailable) == 0 {
+		return false
+	}
+	_, ok := t.skippedUnavailable[name]
+	return ok
 }
 
 func (t queryTables) release() {
@@ -1571,7 +1682,8 @@ func (db *DB) querySources(ctx context.Context, plan *ir.Plan, defaultSource str
 		coldDir:    db.cfg.ColdLocalDir,
 		maxColumns: db.MaxColumns,
 		names: sync.OnceValue(func() []string {
-			// A wildcard must not silently return incomplete results.
+			// Include unavailable indexes so scans either fail (when only
+			// unavailable indexes match) or emit an explicit incomplete warning.
 			names := db.Names()
 			for name := range db.unavailable {
 				names = append(names, name)
@@ -1589,23 +1701,53 @@ func (db *DB) querySources(ctx context.Context, plan *ir.Plan, defaultSource str
 	var pinErr error
 	pin := func(sources []ir.Source) {
 		names, _ := sourceNames(sources, defaultSource, tables.Names)
+		var unavail []string
+		available := 0
 		for _, name := range names {
 			if pinErr = ctx.Err(); pinErr != nil {
 				return
 			}
-			if _, seen := tables.parts[name]; seen {
+			if _, isUnavail := db.unavailable[name]; isUnavail {
+				unavail = append(unavail, name)
 				continue
 			}
+			if snap, seen := tables.parts[name]; seen {
+				if snap != nil {
+					available++
+				}
+				continue
+			}
+			var snap *colstore.Snapshot
 			var missing []manifest.PartEntry
-			tables.parts[name], missing, pinErr = db.pinSource(ctx, name)
+			snap, missing, pinErr = db.pinSource(ctx, name)
 			if pinErr != nil {
 				return
+			}
+			tables.parts[name] = snap
+			if snap != nil {
+				available++
 			}
 			if len(missing) > 0 {
 				if tables.missingCold == nil {
 					tables.missingCold = make(map[string][]manifest.PartEntry)
 				}
 				tables.missingCold[name] = missing
+			}
+		}
+		if len(unavail) > 0 {
+			if available == 0 {
+				// Every resolved index for this scan is unavailable: fail the query.
+				sort.Strings(unavail)
+				pinErr = db.unavailable[unavail[0]]
+				return
+			}
+			// Multi-index scan with at least one healthy index: run on the healthy
+			// indexes and warn in meta.warnings about each skipped unavailable index.
+			if tables.skippedUnavailable == nil {
+				tables.skippedUnavailable = make(map[string]error, len(unavail))
+			}
+			for _, name := range unavail {
+				tables.skippedUnavailable[name] = db.unavailable[name]
 			}
 		}
 	}

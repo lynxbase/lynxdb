@@ -444,9 +444,13 @@ func (s *Server) handleESBulk(w http.ResponseWriter, r *http.Request) {
 				}
 				return
 			}
+			itemStatus, itemType := http.StatusInternalServerError, "ingest_exception"
+			if errors.Is(err, columnar.ErrIndexUnavailable) {
+				itemStatus, itemType = http.StatusServiceUnavailable, "service_unavailable"
+			}
 			for _, p := range d.items {
 				items[p.itemIdx] = makeErrorItem(p.action, index, p.docID,
-					http.StatusInternalServerError, "ingest_exception", err.Error())
+					itemStatus, itemType, err.Error())
 				s.recordESBulkItem(p.action, "rejected")
 			}
 			d.items = nil

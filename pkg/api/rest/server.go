@@ -463,7 +463,8 @@ func PrepareServerWithOptions(cfg Config, opts ...ServerOption) (*Server, error)
 					errors.Is(err, wal.ErrFenced) ||
 					errors.Is(err, manifest.ErrFenced) ||
 					errors.Is(err, colstore.ErrS3Unavailable) ||
-					errors.Is(err, colstore.ErrStagingFull) {
+					errors.Is(err, colstore.ErrStagingFull) ||
+					errors.Is(err, columnar.ErrIndexUnavailable) {
 					return otlpcommon.SubmitBatchResult{}, status.Error(codes.Unavailable, err.Error())
 				}
 				if errors.Is(err, colstore.ErrIngestBufferFull) {

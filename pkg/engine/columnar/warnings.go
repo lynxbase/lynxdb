@@ -2,6 +2,7 @@ package columnar
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -366,4 +367,40 @@ func (r *run) missingColdWarnings(n ir.Node) ([]string, bool) {
 		return true
 	})
 	return warnings, incomplete
+}
+
+type unavailableTables interface {
+	SkippedUnavailable() map[string]error
+	IsSkippedUnavailable(name string) bool
+}
+
+// unavailableWarnings returns deterministic warnings and sets incomplete=true
+// when a multi-index query skipped one or more set-aside indexes.
+func (r *run) unavailableWarnings() ([]string, bool) {
+	ut, ok := r.tables.(unavailableTables)
+	if !ok {
+		return nil, false
+	}
+	skipped := ut.SkippedUnavailable()
+	if len(skipped) == 0 {
+		return nil, false
+	}
+	names := make([]string, 0, len(skipped))
+	for name := range skipped {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	warnings := make([]string, 0, len(names))
+	for _, name := range names {
+		err := skipped[name]
+		var ue *UnavailableIndexError
+		if errors.As(err, &ue) && ue.Cause != nil {
+			warnings = append(warnings, fmt.Sprintf("index %s is unavailable and was skipped: %v", name, ue.Cause))
+		} else if err != nil {
+			warnings = append(warnings, fmt.Sprintf("index %s is unavailable and was skipped: %v", name, err))
+		} else {
+			warnings = append(warnings, fmt.Sprintf("index %s is unavailable and was skipped", name))
+		}
+	}
+	return warnings, true
 }

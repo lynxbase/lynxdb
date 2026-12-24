@@ -119,6 +119,7 @@ type statusJSON struct {
 	StorageBytes          int64              `json:"storage_bytes"`
 	TotalEvents           int64              `json:"total_events"`
 	IndexCount            int                `json:"index_count"`
+	UnavailableIndexCount int                `json:"unavailable_index_count"`
 	PartCount             int                `json:"part_count"`
 	QueryMemoryUsedBytes  int64              `json:"query_memory_used_bytes"`
 	QueryMemoryLimitBytes int64              `json:"query_memory_limit_bytes"`
@@ -141,6 +142,7 @@ func printStatus(stats *client.StatsResult, h *client.HealthResult) error {
 			StorageBytes:          stats.StorageBytes,
 			TotalEvents:           stats.TotalEvents,
 			IndexCount:            stats.IndexCount,
+			UnavailableIndexCount: stats.UnavailableIndexCount,
 			PartCount:             stats.PartCount,
 			QueryMemoryUsedBytes:  stats.QueryMemoryUsedBytes,
 			QueryMemoryLimitBytes: stats.QueryMemoryLimitBytes,
@@ -158,6 +160,7 @@ func printStatus(stats *client.StatsResult, h *client.HealthResult) error {
 			{"storage_bytes", stats.StorageBytes},
 			{"total_events", stats.TotalEvents},
 			{"index_count", stats.IndexCount},
+			{"unavailable_index_count", stats.UnavailableIndexCount},
 			{"part_count", stats.PartCount},
 			{"query_memory_used_bytes", stats.QueryMemoryUsedBytes},
 			{"query_memory_limit_bytes", stats.QueryMemoryLimitBytes},
@@ -184,6 +187,12 @@ func printStatus(stats *client.StatsResult, h *client.HealthResult) error {
 		{Label: "Parts", Value: formatCount(int64(stats.PartCount))},
 		{Label: "Indexes", Value: formatCount(int64(stats.IndexCount))},
 	}
+	if stats.UnavailableIndexCount > 0 {
+		metrics = append(metrics, ui.Metric{
+			Label: "Failed Indexes",
+			Value: t.Error.Render(formatCount(int64(stats.UnavailableIndexCount))),
+		})
+	}
 	if stats.QueryMemoryLimitBytes > 0 {
 		metrics = append(metrics, ui.Metric{
 			Label: "Query Mem",
@@ -195,7 +204,9 @@ func printStatus(stats *client.StatsResult, h *client.HealthResult) error {
 	if len(stats.Indexes) > 0 {
 		parts := make([]string, 0, len(stats.Indexes))
 		for _, ix := range stats.Indexes {
-			if stats.TotalEvents > 0 {
+			if ix.State == "failed" {
+				parts = append(parts, fmt.Sprintf("%s (%s)", ix.Name, t.Error.Render("failed")))
+			} else if stats.TotalEvents > 0 {
 				pct := float64(ix.Events) / float64(stats.TotalEvents) * 100
 				parts = append(parts, fmt.Sprintf("%s (%.0f%%)", ix.Name, pct))
 			} else {
@@ -341,8 +352,16 @@ func runIndexes(cmd *cobra.Command, _ []string) error {
 		return err
 	}
 
+	hasError := false
+	for _, idx := range indexes {
+		if idx.Error != "" {
+			hasError = true
+			break
+		}
+	}
 	header := []output.Column{
 		{Key: "name", Header: "NAME"},
+		{Key: "state", Header: "STATE"},
 		{Key: "events", Header: "EVENTS"},
 		{Key: "bytes", Header: "BYTES"},
 		{Key: "local_hot_bytes", Header: "HOT_BYTES"},
@@ -352,6 +371,9 @@ func runIndexes(cmd *cobra.Command, _ []string) error {
 		{Key: "retention", Header: "RETENTION"},
 		{Key: "first_event", Header: "FIRST"},
 		{Key: "last_event", Header: "LAST"},
+	}
+	if hasError {
+		header = append(header, output.Column{Key: "error", Header: "ERROR"})
 	}
 	if len(indexes) == 0 {
 		if !humanOutputActive() {
@@ -368,7 +390,15 @@ func runIndexes(cmd *cobra.Command, _ []string) error {
 	t := ui.Stdout
 	rows := make([][]any, 0, len(indexes))
 	for _, idx := range indexes {
-		rows = append(rows, []any{idx.Name, idx.Events, idx.Bytes, idx.LocalHotBytes, idx.LocalColdBytes, idx.S3Bytes, idx.Parts, idx.Retention, idx.FirstEvent, idx.LastEvent})
+		state := idx.State
+		if state == "" {
+			state = "active"
+		}
+		row := []any{idx.Name, state, idx.Events, idx.Bytes, idx.LocalHotBytes, idx.LocalColdBytes, idx.S3Bytes, idx.Parts, idx.Retention, idx.FirstEvent, idx.LastEvent}
+		if hasError {
+			row = append(row, idx.Error)
+		}
+		rows = append(rows, row)
 	}
 	if err := renderTabular(os.Stdout, header, rows, t); err != nil {
 		return err

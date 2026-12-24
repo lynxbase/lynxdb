@@ -1559,6 +1559,7 @@ func (r *run) openSnapshot(scan *ir.Scan) (*colstore.Snapshot, error) {
 			snap.Release()
 		}
 	}()
+	ut, _ := r.tables.(unavailableTables)
 	names, named := r.sources(scan)
 	for _, name := range names {
 		if err := r.ctx.Err(); err != nil {
@@ -1568,6 +1569,8 @@ func (r *run) openSnapshot(scan *ir.Scan) (*colstore.Snapshot, error) {
 		switch {
 		case ok:
 			snaps = append(snaps, snap)
+		case ut != nil && ut.IsSkippedUnavailable(name):
+			// Multi-index scan already recorded a warning for this set-aside index.
 		case named[name] && name != defaultIndex:
 			return nil, fmt.Errorf("%w: %s", ErrNoIndex, name)
 		}

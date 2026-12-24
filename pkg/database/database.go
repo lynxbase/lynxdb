@@ -671,6 +671,18 @@ func (db *DB) Stats() []columnar.IndexStats { return db.core.Stats() }
 // Index describes an index; it reports false when there is no such index.
 func (db *DB) Index(name string) (columnar.IndexStats, bool) { return db.core.Index(name) }
 
+// UnavailableIndexes returns indexes set aside at startup, sorted by name.
+func (db *DB) UnavailableIndexes() []columnar.UnavailableIndex { return db.core.UnavailableIndexes() }
+
+// UnavailableIndexCount returns how many indexes were set aside at startup.
+func (db *DB) UnavailableIndexCount() int { return db.core.UnavailableIndexCount() }
+
+// UnavailableIndexError returns the error for a set-aside index, or nil if open/missing.
+func (db *DB) UnavailableIndexError(name string) error { return db.core.UnavailableError(name) }
+
+// DamagedPartCount returns how many live parts failed to read at runtime.
+func (db *DB) DamagedPartCount() int { return db.core.DamagedPartCount() }
+
 // DeleteIndex removes the index and reports its events and committed bytes.
 func (db *DB) DeleteIndex(index string) (columnar.DeletedIndex, bool, error) {
 	removed, found, err := db.core.DeleteIndex(index)

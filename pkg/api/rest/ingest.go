@@ -88,6 +88,9 @@ func respondIngestErrorAfter(w http.ResponseWriter, err error, taken string) boo
 	case errors.Is(err, colstore.ErrStagingFull), errors.Is(err, colstore.ErrS3Unavailable):
 		w.Header().Set("Retry-After", "1")
 		respondError(w, ErrCodeS3Unavailable, http.StatusServiceUnavailable, err.Error()+taken)
+	case errors.Is(err, columnar.ErrIndexUnavailable):
+		w.Header().Set("Retry-After", "5")
+		respondError(w, ErrCodeIndexUnavailable, http.StatusServiceUnavailable, err.Error()+taken)
 	case errors.Is(err, columnar.ErrIndexName):
 		respondError(w, ErrCodeValidationError, http.StatusBadRequest, err.Error()+taken)
 	case errors.Is(err, columnar.ErrClosed), errors.Is(err, colstore.ErrClosed):
