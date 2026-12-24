@@ -1053,6 +1053,32 @@ func (p *Part) KeyRuns(i, depth int) int {
 	return int(p.keyStats[i*(len(p.sortKey)+1)+depth])
 }
 
+// FirstBound returns the inclusive lower (sort key, timestamp) bound of p.
+// For an empty or nil part it returns the zero Bound.
+func (p *Part) FirstBound() Bound {
+	if p == nil || p.Rows == 0 {
+		return Bound{}
+	}
+	if len(p.firstKeys) > 0 && len(p.firstKeys[0]) > 0 {
+		_, minT, _ := p.BlockStats(0)
+		return Bound{Key: p.firstKeys[0], Time: minT, HasTime: true}
+	}
+	return Bound{Time: p.MinTime, HasTime: true}
+}
+
+// LastBound returns the inclusive upper (sort key, timestamp) bound of p.
+// For an empty or nil part it returns the zero Bound.
+func (p *Part) LastBound() Bound {
+	if p == nil || p.Rows == 0 {
+		return Bound{}
+	}
+	if len(p.lastKey) > 0 {
+		_, _, maxT := p.BlockStats(p.NumBlocks() - 1)
+		return Bound{Key: p.lastKey, Time: maxT, HasTime: true}
+	}
+	return Bound{Time: p.MaxTime, HasTime: true}
+}
+
 // SetBlockData makes the part read the column chunks of its blocks and the
 // pages of its token filters from data, which holds the same bytes as the
 // data it was opened on; a part mapped from a file gives the two mappings

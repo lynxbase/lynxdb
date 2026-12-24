@@ -273,7 +273,7 @@ func (s *Snapshot) NeedsPrepare() bool {
 		return false
 	}
 	for _, h := range s.v.parts {
-		if h.Part == nil || h.Entry.Location == manifest.LocationS3 {
+		if !h.IsOpen() || h.Entry.Location == manifest.LocationS3 {
 			return true
 		}
 	}

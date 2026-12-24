@@ -92,6 +92,15 @@ type StorageConfig struct {
 	StagingMaxBytes ByteSize `yaml:"staging_max_bytes" json:"staging_max_bytes"`
 	// TierBandwidthLimit optionally caps partition copy throughput in bytes/sec (0 = unlimited).
 	TierBandwidthLimit ByteSize `yaml:"tier_bandwidth_limit" json:"tier_bandwidth_limit"`
+	// ColdRecompactRatio triggers range-scoped cold re-compaction when delta rows
+	// exceed this fraction of a cold base run's rows (default 0.125).
+	ColdRecompactRatio float64 `yaml:"cold_recompact_ratio" json:"cold_recompact_ratio"`
+	// ColdRecompactMaxDeltas triggers range-scoped cold re-compaction when a cold
+	// partition accumulates more than this many delta runs (default 8).
+	ColdRecompactMaxDeltas int `yaml:"cold_recompact_max_deltas" json:"cold_recompact_max_deltas"`
+	// ColdRecompactAfter triggers range-scoped cold re-compaction after this much
+	// quiet time since the last arrival on a cold partition (default 24h).
+	ColdRecompactAfter Duration `yaml:"cold_recompact_after" json:"cold_recompact_after"`
 	// Partition is the span of time whose events are kept apart; retention drops whole spans.
 	Partition Duration `yaml:"partition" json:"partition"`
 	// FlushInterval bounds how long ingested events wait in memory; zero means the store's default.
@@ -356,15 +365,18 @@ func DefaultConfig() *Config {
 		LogLevel:  "info",
 
 		Storage: StorageConfig{
-			Mode:               "local",
-			ColdLocalOnMissing: "fail",
-			MoveFactor:         0.2,
-			StagingMaxBytes:    100 * GB,
-			Partition:          Duration(24 * time.Hour),
-			TimeFields:         []string{"_time", "timestamp", "@timestamp", "time", "ts"},
-			SortKey:            []string{},
-			WordIndex:          &wordIndex,
-			NgramFilter:        &ngramFilter,
+			Mode:                   "local",
+			ColdLocalOnMissing:     "fail",
+			MoveFactor:             0.2,
+			StagingMaxBytes:        100 * GB,
+			ColdRecompactRatio:     0.125,
+			ColdRecompactMaxDeltas: 8,
+			ColdRecompactAfter:     Duration(24 * time.Hour),
+			Partition:              Duration(24 * time.Hour),
+			TimeFields:             []string{"_time", "timestamp", "@timestamp", "time", "ts"},
+			SortKey:                []string{},
+			WordIndex:              &wordIndex,
+			NgramFilter:            &ngramFilter,
 			ObjectStore: ObjectStoreConfig{
 				PerQueryMaxInflightGets: 64,
 				HedgeEnabled:            true,

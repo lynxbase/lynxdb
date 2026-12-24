@@ -472,3 +472,15 @@ func TestPrometheusMetrics_MemoryPools(t *testing.T) {
 type testEvictorFunc func(target int64) int64
 
 func (f testEvictorFunc) EvictBytes(target int64) int64 { return f(target) }
+
+func TestPrometheusMetrics_ColdCompactionCounters(t *testing.T) {
+	t.Parallel()
+	pm := NewPrometheusMetrics()
+	pm.ObserveColdCompaction(31, 320<<20)
+	pm.ObserveColdCompaction(15, 64<<20)
+
+	families := gatherMetrics(t, pm)
+	assertCounterValue(t, families, "lynxdb_cold_compactions_total", 2)
+	assertCounterValue(t, families, "lynxdb_cold_compaction_parts_skipped_total", 46)
+	assertCounterValue(t, families, "lynxdb_cold_compaction_bytes_read_total", float64((320+64)<<20))
+}
