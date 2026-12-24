@@ -12,6 +12,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/colstore"
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
 	"github.com/lynxbase/lynxdb/pkg/mem"
+	"github.com/lynxbase/lynxdb/pkg/spill"
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
 
@@ -36,6 +37,9 @@ type Options struct {
 	// Budget caps the working memory of the query; nil falls back to any
 	// budget attached to ctx.
 	Budget *mem.Budget
+	// Spill provides local scratch storage for out-of-core operators; nil
+	// falls back to any spill.Store attached to ctx.
+	Spill spill.Store
 	// ResultCache enables per-part and aligned-chunk partial aggregate reuse
 	// across repeated queries when non-nil and enabled.
 	ResultCache *ResultCache
@@ -111,11 +115,15 @@ func (s *otherGroups) release() {
 	s.acct.ReleaseAll()
 }
 
-// check runs at block and merge batch boundaries. A memory limit can
-// cancel the context too, so report the budget error first.
+// check runs at block and merge batch boundaries. A spill disk-full or I/O
+// error takes precedence over cancellation; a memory limit can cancel the
+// context too, so report the budget error before context.Canceled.
 func (x *execution) check() error {
 	if x == nil {
 		return nil
+	}
+	if p := x.spillErr.Load(); p != nil {
+		return *p
 	}
 	if x.ctx != nil {
 		return x.budget.Check(x.ctx.Err())
@@ -143,9 +151,19 @@ type execution struct {
 	limits   aggLimits
 	ctx      context.Context
 	budget   *mem.Budget
+	spill    spill.Store
+	queryID  string
 	op       string
 	pageRows int
 	hasMore  bool
+	// Out-of-core spill coordination for group aggregation and exact distinct.
+	spillMu      sync.Mutex
+	spilling     atomic.Bool
+	dSpilling    atomic.Bool
+	keyEmbedded  atomic.Bool
+	spillErr     atomic.Pointer[error]
+	aggSpill     *aggSpillState
+	spilledBytes atomic.Int64
 	// scanText is Options.ScanText: no token filter rules text out.
 	scanText bool
 	q        *query
@@ -337,6 +355,11 @@ func run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options, 
 	if budget == nil {
 		budget = mem.BudgetFrom(ctx)
 	}
+	store := opts.Spill
+	if store == nil {
+		store = spill.StoreFrom(ctx)
+	}
+	queryID := spill.QueryIDFrom(ctx)
 	if budget != nil && (q.agg != nil || len(q.order) > 0 || q.dedup != nil) {
 		budget.RegisterSpillable()
 		defer budget.UnregisterSpillable()
@@ -349,7 +372,7 @@ func run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options, 
 	// hashedFor says why a plan that could run in key order did not.
 	hashedFor := ""
 	if q.ordered != nil {
-		x := &execution{limits: limits, ctx: ctx, budget: budget, op: op, q: q, workers: make([]*worker, n), streaming: true, ords: ords, scanText: opts.ScanText}
+		x := &execution{limits: limits, ctx: ctx, budget: budget, spill: store, queryID: queryID, op: op, q: q, workers: make([]*worker, n), streaming: true, ords: ords, scanText: opts.ScanText}
 		res, err := x.runOrdered(ctx, snap)
 		err = budget.Check(err)
 		if !errors.Is(err, errUnordered) {
@@ -357,7 +380,11 @@ func run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options, 
 		}
 		hashedFor = err.Error()
 	}
-	x := &execution{limits: limits, ctx: ctx, budget: budget, op: op, q: q, workers: make([]*worker, n), ords: ords, partBits: partitionBitsFor(n, memStage)}
+	partBits := partitionBitsFor(n, memStage)
+	if store != nil {
+		partBits = spillPartitionBits(n)
+	}
+	x := &execution{limits: limits, ctx: ctx, budget: budget, spill: store, queryID: queryID, op: op, q: q, workers: make([]*worker, n), ords: ords, partBits: partBits}
 	if q.agg != nil && q.agg.group >= 0 {
 		if err := budget.Reserve(sharedGroupBytes, op); err != nil {
 			return nil, err
@@ -467,6 +494,7 @@ func run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options, 
 		SkippedByTime:  stats.SkippedByTime + recentSkipped,
 		SkippedAsEmpty: stats.SkippedAsEmpty,
 		HeldBytes:      x.held(),
+		SpilledBytes:   x.spilledBytes.Load(),
 		HashedFor:      hashedFor,
 	}
 	if counted != nil {
@@ -514,6 +542,22 @@ func (x *execution) held() int64 {
 	for _, w := range x.workers {
 		if w != nil {
 			n += w.arena.Size() + w.held() + w.sink.held() + w.agg.coded.held()
+			if w.agg.tableArena != nil {
+				n += w.agg.tableArena.Size()
+			}
+			if w.agg.stageArena != nil {
+				n += w.agg.stageArena.Size()
+			}
+			for _, a := range w.agg.dlogArenas {
+				if a != nil {
+					n += a.Size()
+				}
+			}
+			for _, a := range w.agg.kdlogArenas {
+				if a != nil {
+					n += a.Size()
+				}
+			}
 			if w.agg.table != nil {
 				n += w.agg.table.Retained() + 8*cap(w.agg.words)
 			}
@@ -543,6 +587,10 @@ func (x *execution) held() int64 {
 func (x *execution) release() {
 	x.releaseCoded()
 	x.releaseVerdicts()
+	if x.aggSpill != nil {
+		x.aggSpill.close()
+		x.aggSpill = nil
+	}
 	if x.dedup != nil {
 		x.dedup.release()
 	}
@@ -576,7 +624,7 @@ func (x *execution) release() {
 			}
 			m.setAcct.ReleaseAll()
 			m.usersAcct.ReleaseAll()
-			m.sink.acct.ReleaseAll()
+			m.sink.release()
 			m.arena.Free()
 			for c := range m.batch {
 				m.batch[c].keys, m.batch[c].isConst, m.batch[c].constVal = nil, false, Value{}

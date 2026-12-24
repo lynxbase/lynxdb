@@ -229,6 +229,23 @@ func (s *ExtSorter) Len() int { return len(s.entries) }
 // SpilledRuns returns the number of sorted runs spilled to disk so far.
 func (s *ExtSorter) SpilledRuns() int { return len(s.runs) }
 
+// AdoptFrom flushes any remaining buffered rows in other into a sorted run and
+// transfers ownership of all of other's spilled runs into s in O(1) without
+// re-reading or re-writing disk data.
+func (s *ExtSorter) AdoptFrom(other *ExtSorter) error {
+	if other == nil || (len(other.entries) == 0 && len(other.runs) == 0) {
+		return nil
+	}
+	if len(other.entries) > 0 {
+		if err := other.SpillRun(); err != nil {
+			return err
+		}
+	}
+	s.runs = append(s.runs, other.runs...)
+	other.runs = nil
+	return nil
+}
+
 // Add appends one (memcomparable key, row payload) pair to the current run.
 // Spills the current run to disk if memory approaches 0.75 * SoftLimit().
 func (s *ExtSorter) Add(key, payload []byte) error {

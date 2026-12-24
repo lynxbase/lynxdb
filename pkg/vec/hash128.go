@@ -124,6 +124,22 @@ func (s *HashSet128) Clear() {
 	s.n, s.zero = 0, false
 }
 
+// Each invokes fn for every 128-bit value currently in the set.
+func (s *HashSet128) Each(fn func(lo, hi uint64)) {
+	if s == nil {
+		return
+	}
+	if s.zero {
+		fn(0, 0)
+	}
+	for j := 0; j < len(s.slots); j += 2 {
+		lo, hi := s.slots[j], s.slots[j+1]
+		if lo|hi != 0 {
+			fn(lo, hi)
+		}
+	}
+}
+
 // slot128 folds both words into the probe start, so values that share one
 // word still spread over the slots.
 func slot128(lo, hi uint64) uint64 { return lo + hi*0x9e3779b97f4a7c15 }

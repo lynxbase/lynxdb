@@ -321,6 +321,7 @@ func newWorker(x *execution) *worker {
 	}
 	w.sink.init(q)
 	w.sink.initBudget(x.budget, x.op)
+	w.sink.initSpill(x.spill, x.queryID, x)
 	if x.first != nil {
 		w.sink.first, w.sink.top.bound = x.first, &x.first.bound
 	}
@@ -341,9 +342,25 @@ func (w *worker) release() {
 		w.agg.table.Release()
 		wordPool.Put(w.agg.words)
 	}
+	if w.agg.tableArena != nil {
+		w.agg.tableArena.Free()
+	}
+	if w.agg.stageArena != nil {
+		w.agg.stageArena.Free()
+	}
+	for _, a := range w.agg.dlogArenas {
+		if a != nil {
+			a.Free()
+		}
+	}
+	for _, a := range w.agg.kdlogArenas {
+		if a != nil {
+			a.Free()
+		}
+	}
 	w.agg.coded.release()
 	w.agg.acct.ReleaseAll()
-	w.sink.acct.ReleaseAll()
+	w.sink.release()
 	w.arena.Free()
 	clear(w.refs)
 	clear(w.anyRefs[:cap(w.anyRefs)])

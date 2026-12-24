@@ -403,7 +403,8 @@ func (x *execution) finish(snap *colstore.Snapshot, sinks []*sink) ([]Column, in
 	var last sink
 	last.initFinal(q)
 	last.initBudget(x.budget, x.op)
-	defer last.acct.ReleaseAll()
+	last.initSpill(x.spill, x.queryID, x)
+	defer last.release()
 	if n > 0 {
 		if err := last.add(out); err != nil {
 			return nil, 0, err
