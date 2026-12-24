@@ -1,6 +1,7 @@
 package database
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -53,6 +54,7 @@ func (db *DB) watchSpace() {
 			return
 		case <-tick.C:
 			db.checkSpace()
+			db.truncateWAL(context.Background())
 		}
 	}
 }
