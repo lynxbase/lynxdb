@@ -16,7 +16,6 @@ import (
 )
 
 func TestCompactSplitsSkewedSingleAndKeylessRunsEvenly(t *testing.T) {
-	t.Parallel()
 	if testing.Short() {
 		t.Skip("writes enough rows for multi-part range merges")
 	}
@@ -189,7 +188,6 @@ func TestCompactSplitsSkewedSingleAndKeylessRunsEvenly(t *testing.T) {
 }
 
 func TestRangeMergeStealsInsideSingleKeyValue(t *testing.T) {
-	t.Parallel()
 	if testing.Short() {
 		t.Skip("writes enough rows for intra-key work stealing")
 	}

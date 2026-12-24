@@ -150,7 +150,6 @@ func columnFilterAnswers(t testing.TB, snap *Snapshot, r *rand.Rand) (blocks map
 }
 
 func TestStoreKeepsColumnFiltersThroughFlushesAndMerges(t *testing.T) {
-	t.Parallel()
 	skipSyncs(t)
 	path := filepath.Join(t.TempDir(), "store")
 	// The runs stay as flushed until the store is opened again to merge.

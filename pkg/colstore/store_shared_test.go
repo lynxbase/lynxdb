@@ -40,7 +40,6 @@ func sharedColumns(t *testing.T, s *Store) map[string]int {
 // whose options do not: both hold the same rows after every step, the
 // first stores the columns that repeat as codes and the second none.
 func TestStoreKeepsItsRowsWithPartDictionaries(t *testing.T) {
-	t.Parallel()
 	skipSyncs(t)
 	const blockRows = 2048
 	const runRows = 4 * blockRows
