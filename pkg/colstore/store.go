@@ -17,6 +17,8 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/colstore/manifest"
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
 	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
+	"github.com/lynxbase/lynxdb/pkg/mem"
+	"github.com/lynxbase/lynxdb/pkg/objstore"
 )
 
 // WriteObserver receives one observation per committed buffer flush or
@@ -41,6 +43,26 @@ type StoreOptions struct {
 	// ColdOnMissing controls startup behavior when ColdDir is missing for
 	// LocationLocalCold entries: ColdOnMissingFail (default) or ColdOnMissingSetAside.
 	ColdOnMissing ColdVolumePolicy
+	// Mode selects local (default), hybrid, or s3_primary storage.
+	Mode StorageMode
+	// ObjStore provides S3-compatible object storage for hybrid and s3_primary modes.
+	ObjStore objstore.Store
+	// ObjPrefix is the per-index S3 prefix (e.g. "indexes/<index_id>").
+	ObjPrefix string
+	// S3Manifest is the per-index S3 LXMF v1 manifest store.
+	S3Manifest *manifest.S3Store
+	// OpenRemoteSource constructs a part.PartSource (such as *cache.TieredReader)
+	// for lazy LocationS3 handles.
+	OpenRemoteSource func(entry manifest.PartEntry) part.PartSource
+	// WarmCache optionally pre-warms L1/L2 caches directly from a local part
+	// file before unlinking it after an S3 upload or offload.
+	WarmCache func(ctx context.Context, meta objstore.ObjectMeta, localPath string)
+	// StagingMaxBytes caps local NVMe outage staging in s3_primary mode.
+	StagingMaxBytes int64
+	// UploadPool bounds multipart upload memory reservations.
+	UploadPool *mem.BytePool
+	// UploadFile optionally overrides part uploads (e.g. paced StorageIOBudget).
+	UploadFile UploadFileFunc
 	// SortKey orders the rows of every run, rows equal in it by their
 	// time; empty orders them by time alone.
 	SortKey []string
@@ -335,10 +357,21 @@ func OpenStore(path string, opts StoreOptions) (*Store, error) {
 	}
 	var dir *Dir
 	var err error
-	if opts.ColdDir != "" || opts.ColdOnMissing != ColdOnMissingFail {
+	if opts.ColdDir != "" || opts.ColdOnMissing != ColdOnMissingFail ||
+		opts.Mode != StorageModeLocal || opts.ObjStore != nil || opts.S3Manifest != nil {
 		dir, err = OpenDirWithOptions(path, DirOptions{
-			ColdDir:       opts.ColdDir,
-			ColdOnMissing: opts.ColdOnMissing,
+			ColdDir:          opts.ColdDir,
+			ColdOnMissing:    opts.ColdOnMissing,
+			Mode:             opts.Mode,
+			IndexName:        opts.StoreID,
+			ObjStore:         opts.ObjStore,
+			ObjPrefix:        opts.ObjPrefix,
+			S3Manifest:       opts.S3Manifest,
+			OpenRemoteSource: opts.OpenRemoteSource,
+			WarmCache:        opts.WarmCache,
+			StagingMaxBytes:  opts.StagingMaxBytes,
+			UploadPool:       opts.UploadPool,
+			UploadFile:       opts.UploadFile,
 		})
 	} else {
 		dir, err = OpenDir(path)
@@ -407,6 +440,24 @@ func (s *Store) ColdDirPath() string { return s.dir.ColdPath() }
 
 // ColdUnavailable reports whether cold parts were set aside at startup.
 func (s *Store) ColdUnavailable() bool { return s.dir.ColdUnavailable() }
+
+// Mode returns the configured storage mode of this store.
+func (s *Store) Mode() StorageMode { return s.dir.Mode() }
+
+// StagingBacklogBytes returns local NVMe staging bytes awaiting S3 drain in s3_primary mode.
+func (s *Store) StagingBacklogBytes() int64 { return s.dir.StagingBacklogBytes() }
+
+// DrainStagingOnce synchronously drains queued s3_primary staged files FIFO.
+func (s *Store) DrainStagingOnce(ctx context.Context) error { return s.dir.DrainStagingOnce(ctx) }
+
+// S3Manifest returns the configured S3 LXMF v1 manifest store, or nil.
+func (s *Store) S3Manifest() *manifest.S3Store { return s.dir.S3Manifest() }
+
+// ObjStore returns the configured object store, or nil.
+func (s *Store) ObjStore() objstore.Store { return s.dir.ObjStore() }
+
+// PartitionSpan returns the partition width configured on this store.
+func (s *Store) PartitionSpan() time.Duration { return s.opts.Partition }
 
 // MissingColdParts returns the LocationLocalCold manifest entries set aside at startup.
 func (s *Store) MissingColdParts() []manifest.PartEntry { return s.dir.MissingColdParts() }
@@ -2244,6 +2295,9 @@ func (s *Store) mergeRuns(runs []sortedRun, intermediate, lone bool) (err error)
 	var rows uint64
 	tier := 0
 	targetLoc := manifest.LocationLocal
+	if s.dir.mode == StorageModeS3Primary {
+		targetLoc = manifest.LocationS3
+	}
 	canWriteCold := s.dir.ColdPath() != "" && !s.dir.ColdUnavailable()
 	for _, r := range runs {
 		tier = max(tier, r.tier)
@@ -2255,7 +2309,9 @@ func (s *Store) mergeRuns(runs []sortedRun, intermediate, lone bool) (err error)
 			inputs = append(inputs, h)
 			srcs = append(srcs, p)
 			rows += p.Rows
-			if canWriteCold && h.Entry.Location == manifest.LocationLocalCold {
+			if h.Entry.Location == manifest.LocationS3 && s.dir.objStore != nil && s.dir.s3Manifest != nil {
+				targetLoc = manifest.LocationS3
+			} else if targetLoc != manifest.LocationS3 && canWriteCold && h.Entry.Location == manifest.LocationLocalCold {
 				targetLoc = manifest.LocationLocalCold
 			}
 		}
