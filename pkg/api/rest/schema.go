@@ -28,9 +28,11 @@ func indexEntry(ix columnar.IndexStats) map[string]interface{} {
 		"sort_key":         ix.Settings.SortKey,
 		"time_fields":      ix.Settings.TimeFields,
 		"partition":        config.Duration(ix.Settings.Partition).String(),
-		"part_dictionary":  ix.Settings.PartDictionary,
-		"word_index":       ix.Settings.WordIndex,
-		"ngram_filter":     ix.Settings.NgramFilter,
+		"part_dictionary":         ix.Settings.PartDictionary,
+		"word_index":              ix.Settings.WordIndex,
+		"ngram_filter":            ix.Settings.NgramFilter,
+		"max_columns":             ix.Settings.EffectiveMaxColumns(),
+		"fold_indexed_attributes": ix.Settings.FoldIndexedAttributes,
 	}
 	if ix.Settings.Retention != nil {
 		entry["retention_override"] = config.Duration(*ix.Settings.Retention).String()

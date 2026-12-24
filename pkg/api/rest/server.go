@@ -282,6 +282,8 @@ func PrepareServer(cfg Config) (*Server, error) {
 			PartDictionary:          cfg.Storage.PartDictionary,
 			NoWordIndex:             !cfg.Storage.WordIndexOn(),
 			NoNgramFilter:           !cfg.Storage.NgramFilterOn(),
+			MaxColumns:              cfg.Storage.MaxColumns,
+			FoldIndexedAttributes:   cfg.Storage.FoldIndexedAttributes,
 			MaxConcurrent:           cfg.Query.MaxConcurrent,
 			MaxConcurrentPerKey:     maxPerKey,
 			MaxQueued:               cfg.Query.MaxQueued,
@@ -356,9 +358,11 @@ func PrepareServer(cfg Config) (*Server, error) {
 	if cfg.Ingest.OTLP.HTTPListen != "" {
 		routing := cfg.Ingest.OTLP.Routing
 		otlpCfg := otlphttp.Config{
-			RecordRefused: s.recordOTLPRefused,
-			Listen:        cfg.Ingest.OTLP.HTTPListen,
-			Routing:       &routing,
+			RecordRefused:         s.recordOTLPRefused,
+			Listen:                cfg.Ingest.OTLP.HTTPListen,
+			Routing:               &routing,
+			MaxColumns:            cfg.Storage.MaxColumns,
+			FoldIndexedAttributes: cfg.Storage.FoldIndexedAttributes,
 			Limits: limits.Config{
 				MaxCompressedBytes:   int64(cfg.Ingest.Limits.MaxCompressedBodyBytes),
 				MaxDecompressedBytes: int64(cfg.Ingest.Limits.MaxDecompressedBodyBytes),
@@ -388,11 +392,13 @@ func PrepareServer(cfg Config) (*Server, error) {
 		}
 		routing := cfg.Ingest.OTLP.Routing
 		otlpCfg := otlpgrpc.Config{
-			RecordRefused: s.recordOTLPRefused,
-			ObserveExport: func(d time.Duration) { promMetrics.observeIngestDuration("otlp", d) },
-			Listen:        cfg.Ingest.OTLP.GRPCListen,
-			MaxRecvBytes:  int(grpcMaxRecvBytes),
-			Routing:       &routing,
+			RecordRefused:         s.recordOTLPRefused,
+			ObserveExport:         func(d time.Duration) { promMetrics.observeIngestDuration("otlp", d) },
+			Listen:                cfg.Ingest.OTLP.GRPCListen,
+			MaxRecvBytes:          int(grpcMaxRecvBytes),
+			Routing:               &routing,
+			MaxColumns:            cfg.Storage.MaxColumns,
+			FoldIndexedAttributes: cfg.Storage.FoldIndexedAttributes,
 		}
 		if s.keyStore != nil {
 			otlpCfg.UnaryInterceptor = s.otlpGRPCAuth

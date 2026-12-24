@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"runtime"
 	"slices"
 	"sort"
@@ -148,8 +149,17 @@ type StoreOptions struct {
 	// per-store BufferBytes enforcement only.
 	IngestBudget *IngestBudget
 	// StoreID identifies this store (typically the index name) for
-	// IngestBudget diagnostics.
+	// IngestBudget diagnostics and spill logs.
 	StoreID string
+	// MaxColumns bounds the physical columns per batch (256..65536; zero uses
+	// shred.DefaultMaxColumns). Fields beyond it spill into _rest.
+	MaxColumns int
+	// FoldIndexedAttributes folds flattened numbered-array paths into
+	// KindVariant arrays on ingest.
+	FoldIndexedAttributes bool
+	// Logger receives operational warnings (such as _rest column spill).
+	// Nil falls back to slog.Default().
+	Logger *slog.Logger
 }
 
 const (
@@ -341,6 +351,9 @@ func OpenStore(path string, opts StoreOptions) (*Store, error) {
 	if opts.BlockRows <= 0 || opts.BlockRows > shred.MaxRows {
 		opts.BlockRows = defaultStoreBlockRows
 	}
+	if opts.MaxColumns <= 0 {
+		opts.MaxColumns = shred.DefaultMaxColumns
+	}
 	if opts.FlushBytes <= 0 {
 		opts.FlushBytes = defaultFlushBytes
 	}
@@ -451,6 +464,23 @@ func OpenStore(path string, opts StoreOptions) (*Store, error) {
 
 // Table returns the table of live parts.
 func (s *Store) Table() *Table { return s.dir.Table() }
+
+// MaxColumns returns the configured per-batch column limit of this store.
+func (s *Store) MaxColumns() int {
+	if s.opts.MaxColumns > 0 {
+		return s.opts.MaxColumns
+	}
+
+	return shred.DefaultMaxColumns
+}
+
+func (s *Store) logger() *slog.Logger {
+	if s.opts.Logger != nil {
+		return s.opts.Logger
+	}
+
+	return slog.Default()
+}
 
 // DirPath returns the store's primary (hot) directory path.
 func (s *Store) DirPath() string { return s.dir.Path() }
@@ -778,7 +808,12 @@ type Appended struct {
 // keep and counts the lines skipped before it. It uses the same decoder and
 // partition boundary as AppendRows so a rejected body needs no store.
 func (o *StoreOptions) FirstRow(lines []byte, at int64, in Intake) ([]byte, Appended) {
-	b := shred.Get(shred.Options{TimeField: o.TimeField, TimeFields: o.TimeFields})
+	b := shred.Get(shred.Options{
+		TimeField:             o.TimeField,
+		TimeFields:            o.TimeFields,
+		MaxColumns:            o.MaxColumns,
+		FoldIndexedAttributes: o.FoldIndexedAttributes,
+	})
 	defer shred.Put(b)
 	how := shred.Intake{Text: in.Text, Since: o.partitionStart(in.Since)}
 	var skipped Appended
@@ -904,6 +939,11 @@ func (s *Store) AppendBatchContext(ctx context.Context, src *shred.Batch, since 
 		done.Rows += taken.Rows
 		done.Expired += taken.Expired
 		pos = end
+	}
+	if done.Rows > 0 {
+		if spilled := src.TakeRestSpilled(); spilled > 0 {
+			s.recordRestSpill(spilled)
+		}
 	}
 	if s.flushDue() {
 		s.askFlush()
@@ -1277,6 +1317,9 @@ func (s *Store) appendPiece(lines []byte, at int64, in shred.Intake, cost int64)
 	var expired int
 	sh.errs, expired = sh.batch.AddNDJSON(lines, at, in, sh.errs[:0])
 	decoded = true
+	if spilled := sh.batch.TakeRestSpilled(); spilled > 0 {
+		s.recordRestSpill(spilled)
+	}
 	if sh.buffered == 0 {
 		sh.since = time.Now()
 	}
@@ -1403,7 +1446,12 @@ func (s *Store) dropSpare() {
 }
 
 func (s *Store) shredOptions() shred.Options {
-	return shred.Options{TimeField: s.opts.TimeField, TimeFields: s.opts.TimeFields}
+	return shred.Options{
+		TimeField:             s.opts.TimeField,
+		TimeFields:            s.opts.TimeFields,
+		MaxColumns:            s.opts.MaxColumns,
+		FoldIndexedAttributes: s.opts.FoldIndexedAttributes,
+	}
 }
 
 // Sync writes everything Append has buffered and returns once it is durable.

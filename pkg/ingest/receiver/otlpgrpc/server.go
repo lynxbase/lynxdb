@@ -13,6 +13,7 @@ import (
 
 	"github.com/lynxbase/lynxdb/internal/panicerr"
 	"github.com/lynxbase/lynxdb/pkg/colstore"
+	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
 	"github.com/lynxbase/lynxdb/pkg/ingest/receiver/otlpcommon"
 	logscollector "go.opentelemetry.io/proto/otlp/collector/logs/v1"
 	"google.golang.org/grpc"
@@ -39,6 +40,11 @@ type Config struct {
 	// MaxIndexesPerRequest caps distinct destination indexes per single OTLP
 	// request; 0 uses otlpcommon.DefaultMaxIndexesPerRequest (64).
 	MaxIndexesPerRequest int
+	// MaxColumns bounds physical columns per batch (0 uses shred.DefaultMaxColumns).
+	MaxColumns int
+	// FoldIndexedAttributes folds flattened numbered-array attribute keys into
+	// KindVariant arrays.
+	FoldIndexedAttributes bool
 	// AuthorizeIndex, when non-nil, checks whether the request context may write
 	// to the resolved destination index (extension hook for index-scoped API keys, #175).
 	AuthorizeIndex func(ctx context.Context, index string) bool
@@ -230,9 +236,14 @@ func (s *logsService) Export(ctx context.Context, req *logscollector.ExportLogsS
 
 	var batchBuf [1]otlpcommon.IndexBatch
 	mapOpts := otlpcommon.MapOptions{
-		Router:               router,
-		HeaderIndex:          headerIdx,
-		MaxIndexesPerRequest: s.receiver.cfg.MaxIndexesPerRequest,
+		Shred: shred.Options{
+			MaxColumns:            s.receiver.cfg.MaxColumns,
+			FoldIndexedAttributes: s.receiver.cfg.FoldIndexedAttributes,
+		},
+		Router:                router,
+		HeaderIndex:           headerIdx,
+		MaxIndexesPerRequest:  s.receiver.cfg.MaxIndexesPerRequest,
+		FoldIndexedAttributes: s.receiver.cfg.FoldIndexedAttributes,
 	}
 	if headerIdx == "" && s.receiver.cfg.AuthorizeIndex != nil {
 		authFn := s.receiver.cfg.AuthorizeIndex

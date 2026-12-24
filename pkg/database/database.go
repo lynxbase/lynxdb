@@ -140,6 +140,12 @@ type Config struct {
 	// NoNgramFilter leaves the blocks of the parts of an index without 4-gram
 	// filters for substring searches.
 	NoNgramFilter bool
+	// MaxColumns bounds physical columns per batch for new indexes (256..65536;
+	// zero uses shred.DefaultMaxColumns).
+	MaxColumns int
+	// FoldIndexedAttributes folds flattened numbered-array keys into KindVariant
+	// arrays for new indexes.
+	FoldIndexedAttributes bool
 	// MaxConcurrent bounds the queries that run at once; zero means no
 	// bound.
 	MaxConcurrent int
@@ -324,6 +330,9 @@ func Open(cfg Config) (*DB, error) {
 			ColdRecompactMaxDeltas: cfg.ColdRecompactMaxDeltas,
 			ColdRecompactAfter:     cfg.ColdRecompactAfter,
 			FlushInterval:          cfg.FlushInterval,
+			MaxColumns:             cfg.MaxColumns,
+			FoldIndexedAttributes:  cfg.FoldIndexedAttributes,
+			Logger:                 cfg.Logger,
 			// Merges rewrite flushed runs soon, at the level of merged parts.
 			FlushLevel: part.LevelFastest,
 			Part:       part.Options{Dictionary: cfg.PartDictionary, NoWordIndex: cfg.NoWordIndex, NoNgramFilter: cfg.NoNgramFilter},
