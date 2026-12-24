@@ -13,7 +13,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
 )
 
-func buildTimeSliceTestPart(t *testing.T, blocks [][]int64, opts Options) (*Part, []byte) {
+func buildTimeSliceTestPart(t testing.TB, blocks [][]int64, opts Options) (*Part, []byte) {
 	t.Helper()
 	var buf bytes.Buffer
 	w := NewWriter(&buf, opts)

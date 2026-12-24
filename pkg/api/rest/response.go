@@ -122,6 +122,7 @@ type queryStats struct {
 	CountedByEntries            int64   `json:"counted_by_entries"`
 	ReusedBlocks                int64   `json:"reused_blocks"`
 	CountedByTime               int64   `json:"counted_by_time"`
+	CountedByTimePartial        int64   `json:"counted_by_time_partial"`
 	TimeMissedFilter            int64   `json:"time_missed_filter"`
 	TimeMissedRecord            int64   `json:"time_missed_record"`
 	TimeMissedKeys              int64   `json:"time_missed_keys"`
@@ -216,7 +217,7 @@ func WithStats(st exec.Stats) MetaOpt {
 		m.Stats = &queryStats{
 			Blocks: st.Blocks, SkippedByKey: st.SkippedByKey, SkippedByToken: st.SkippedByToken,
 			SkippedByTime: st.SkippedByTime, SkippedAsEmpty: st.SkippedAsEmpty, SkippedByStats: st.SkippedByStats,
-			CountedByIndex: st.CountedByIndex, CountedByEntries: st.CountedByEntries, ReusedBlocks: st.ReusedBlocks, CountedByTime: st.CountedByTime,
+			CountedByIndex: st.CountedByIndex, CountedByEntries: st.CountedByEntries, ReusedBlocks: st.ReusedBlocks, CountedByTime: st.CountedByTime, CountedByTimePartial: st.CountedByTimePartial,
 			TimeMissedFilter: st.TimeMissedFilter, TimeMissedRecord: st.TimeMissedRecord,
 			TimeMissedKeys: st.TimeMissedKeys, TimeMissedNulls: st.TimeMissedNulls,
 			ColumnsSearched: st.ColumnsSearched, ColumnsSkippedByToken: st.ColumnsSkippedByToken,

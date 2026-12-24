@@ -928,11 +928,22 @@ func KeyKind(key []byte, column int) vec.Kind {
 // KeyString appends to dst the string that an encoded sort key holds at
 // column, and reports false when the key holds no string there.
 func KeyString(dst, key []byte, column int) ([]byte, bool) {
+	return KeyBytes(dst, key, column, vec.KindString)
+}
+
+// KeyBytes appends to dst the bytes of a KindString or KindVariant value that
+// an encoded sort key holds at column, and reports false when the key does not
+// hold that kind there.
+func KeyBytes(dst, key []byte, column int, kind vec.Kind) ([]byte, bool) {
 	key = key[len(KeyPrefix(key, column)):]
-	if len(key) == 0 || vec.Kind(key[0]) != vec.KindString {
+	if len(key) == 0 || vec.Kind(key[0]) != kind {
 		return dst, false
 	}
-	body := key[1 : keyColumnSize(key)-2]
+	size := keyColumnSize(key)
+	if size < 3 {
+		return dst, false
+	}
+	body := key[1 : size-2]
 	for {
 		i := bytes.IndexByte(body, 0)
 		if i < 0 {
@@ -942,6 +953,26 @@ func KeyString(dst, key []byte, column int) ([]byte, bool) {
 		dst = append(dst, body[:i+1]...)
 		body = body[i+2:]
 	}
+}
+
+// KeyInt returns the int64 value an encoded sort key holds at column.
+func KeyInt(key []byte, column int) (int64, bool) {
+	key = key[len(KeyPrefix(key, column)):]
+	if len(key) < 9 || vec.Kind(key[0]) != vec.KindInt {
+		return 0, false
+	}
+
+	return int64(binary.BigEndian.Uint64(key[1:9]) ^ (1 << 63)), true
+}
+
+// KeyBool returns the bool value an encoded sort key holds at column.
+func KeyBool(key []byte, column int) (bool, bool) {
+	key = key[len(KeyPrefix(key, column)):]
+	if len(key) < 2 || vec.Kind(key[0]) != vec.KindBool {
+		return false, false
+	}
+
+	return key[1] != 0, true
 }
 
 // startsRun reports whether the part's index proves that no row before

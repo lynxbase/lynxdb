@@ -34,6 +34,9 @@ type Stats struct {
 	// a count by buckets of time, and those that the time range of any
 	// count of rows cuts.
 	CountedByTime int64
+	// CountedByTimePartial counts blocks counted by bucket of time that had
+	// to decode _time on at least one partial boundary bucket via timesWithin.
+	CountedByTimePartial int64
 	// TimeMissedFilter, TimeMissedRecord, TimeMissedKeys and
 	// TimeMissedNulls count the blocks that such a count could not take
 	// from the buckets and counted row by row: the filter passed only some
