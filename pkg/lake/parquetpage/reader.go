@@ -42,7 +42,11 @@ type DecodeOptions struct {
 	CoalesceGap    int64
 	MaxRangeBytes  int64
 	BinaryAsString bool
-	Budget         *mem.Budget
+	// PreserveDict keeps dictionary-encoded string/text leaves in zero-copy
+	// vec.Dict layout (Codes8/Codes16 aliasing the cached dictionary buffer)
+	// instead of expanding strings per row into vec.Flat.
+	PreserveDict bool
+	Budget       *mem.Budget
 }
 
 // DecodeStats reports I/O and decode counters for one DecodeColumns call.
@@ -65,6 +69,7 @@ type dictKey struct {
 type decodedDict struct {
 	raw        rawPage
 	ownedBytes int64
+	textView   dictTextView
 }
 
 // DecodeScratch holds reusable per-worker buffers and an optional lock-free
@@ -112,6 +117,13 @@ func NewDecodeScratch(budget *mem.Budget) *DecodeScratch {
 func (s *DecodeScratch) ClearDictCache() {
 	clear(s.dictCache)
 	s.dictAcct.ReleaseAll()
+}
+
+// ResetBudget rebinds s's dictionary cache accounting to budget for pooled reuse.
+func (s *DecodeScratch) ResetBudget(budget *mem.Budget) {
+	s.ClearDictCache()
+	s.budget = budget
+	s.dictAcct.Init(budget, "parquetpage.scratch.dict")
 }
 
 // Close releases codec and budgeted cache resources held by s.
@@ -301,6 +313,8 @@ func (r *Reader) DecodeColumnsWithScratch(
 	// Prepare output columns and nested leaf streams, reserving output memory upfront.
 	for i := range plan.targets {
 		t := &plan.targets[i]
+		t.preferDict = r.opts.PreserveDict && !t.isNested && t.defaultKind == vec.KindString && !t.wantIntNanos &&
+			len(t.leaves) == 1 && t.leaves[0].span.DictLen > 0
 		if err := initOutputColumn(t, len(rgRows), &callAcct); err != nil {
 			return DecodeStats{}, budget.Check(err)
 		}
@@ -434,6 +448,9 @@ type decodeTarget struct {
 	isNested     bool
 	promotedVar  bool // OutNumber column promoted to KindVariant due to >MaxInt64 value
 	anyNull      bool
+	preferDict   bool // skip upfront Flat Offsets allocation when PreserveDict expects Dict
+	dictActive   bool // outCol is currently accumulating zero-copy vec.Dict codes
+	dict         *decodedDict
 	leaves       []*leafPlan
 	leafByColIdx map[uint32]*nestedLeafStream
 }
@@ -686,6 +703,14 @@ func collectMapKeyLeaves(n *Node) map[uint32]bool {
 }
 
 func resetEmptyColumn(c *vec.Column, kind vec.Kind) {
+	if c.Layout == vec.Dict {
+		// Detach aliased cached dictionary buffers before clearing.
+		c.Offsets = nil
+		c.Data = nil
+	} else {
+		c.Offsets = c.Offsets[:0]
+		c.Data = c.Data[:0]
+	}
 	c.Kind = kind
 	c.Layout = vec.Flat
 	c.Rows = 0
@@ -693,14 +718,20 @@ func resetEmptyColumn(c *vec.Column, kind vec.Kind) {
 	c.Ints = c.Ints[:0]
 	c.Floats = c.Floats[:0]
 	c.Bools = c.Bools[:0]
-	c.Offsets = c.Offsets[:0]
-	c.Data = c.Data[:0]
 	c.Codes8 = c.Codes8[:0]
 	c.Codes16 = c.Codes16[:0]
 }
 
 func initOutputColumn(t *decodeTarget, rows int, acct *mem.Account) error {
 	c := t.outCol
+	if c.Layout == vec.Dict {
+		// Never reuse slices aliasing a cached decodedDict buffer.
+		c.Offsets = nil
+		c.Data = nil
+	} else {
+		c.Offsets = c.Offsets[:0]
+		c.Data = c.Data[:0]
+	}
 	c.Kind = t.defaultKind
 	c.Layout = vec.Flat
 	c.Rows = rows
@@ -710,8 +741,6 @@ func initOutputColumn(t *decodeTarget, rows int, acct *mem.Account) error {
 	c.Ints = c.Ints[:0]
 	c.Floats = c.Floats[:0]
 	c.Bools = c.Bools[:0]
-	c.Offsets = c.Offsets[:0]
-	c.Data = c.Data[:0]
 
 	switch c.Kind {
 	case vec.KindInt:
@@ -746,6 +775,9 @@ func initOutputColumn(t *decodeTarget, rows int, acct *mem.Account) error {
 			clear(c.Bools)
 		}
 	case vec.KindString, vec.KindVariant:
+		if t.preferDict {
+			break
+		}
 		if err := acct.ReserveNow(int64(rows+1) * 4); err != nil {
 			return err
 		}
@@ -823,6 +855,20 @@ func selectAndExpandPages(pages []lxidx.PageLocation, targetRows []uint32, dst [
 	nPages := len(pages)
 	if nPages == 0 || len(targetRows) == 0 {
 		return dst
+	}
+
+	// O(log P + K) fast path for contiguous row slices [first..last] (common
+	// Stage 1 and unfiltered Stage 2 batches): avoids iterating over every row.
+	first := targetRows[0]
+	last := targetRows[len(targetRows)-1]
+	if last-first == uint32(len(targetRows)-1) {
+		pStart := upperBoundPageLoc(pages, 0, first)
+		pEnd := upperBoundPageLoc(pages, pStart, last)
+		// Expand FlagRowSpanPrev boundaries if needed.
+		lo, _ := expandRowSpanLoc(pages, pStart, first)
+		_, hi := expandRowSpanLoc(pages, pEnd, last)
+
+		return append(dst, pages[lo:hi+1]...)
 	}
 
 	cursor := 0
@@ -1476,6 +1522,26 @@ func (r *Reader) decodeDataPage(
 		}
 
 		return consumeNestedPage(sc, lp, loc, reps, defs, numValues, present, srcRaw, idx, rgRows, callAcct)
+	}
+
+	if isDict && r.opts.PreserveDict && !lp.isNested && lp.target.defaultKind == vec.KindString && !lp.target.wantIntNanos &&
+		lp.dict != nil && lp.dict.raw.n > 0 && lp.dict.raw.n <= maxPreserveDictEntries &&
+		(lp.rowCursor == 0 || lp.target.dictActive) {
+		return consumeFlatDictCodesPage(sc, lp, loc, defs, numValues, idx, rgRows, callAcct)
+	}
+	if lp.target.dictActive {
+		if err := demoteDictToFlat(lp.target, lp.rowCursor, callAcct); err != nil {
+			return err
+		}
+	} else if lp.target.preferDict && len(lp.target.outCol.Offsets) == 0 {
+		// First page was non-dictionary despite DictLen > 0; initialize Flat offsets lazily.
+		c := lp.target.outCol
+		if err := callAcct.ReserveNow(int64(c.Rows+1) * 4); err != nil {
+			return err
+		}
+		c.Offsets = make([]uint32, 1, c.Rows+1)
+		c.Offsets[0] = 0
+		lp.target.preferDict = false
 	}
 
 	if plainE {
