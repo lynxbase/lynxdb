@@ -72,6 +72,71 @@ func appendTimeCounts(dst []byte, times []int64, minT, maxT int64, s *bucketScra
 	clear(rows)
 	countBuckets(rows, times, lo*width, code)
 
+	return appendTimeCountsFromRows(dst, lo, code, rows, s)
+}
+
+// countBuckets adds every time to rows at its bucket of width code, the
+// first of which starts at base, no later than any time.
+func countBuckets(rows []uint32, times []int64, base int64, code int) {
+	// Widths known to the compiler divide by multiplying.
+	switch code {
+	case 1:
+		for _, t := range times {
+			rows[uint64(t-base)/60e9]++
+		}
+	case 2:
+		for _, t := range times {
+			rows[uint64(t-base)/3600e9]++
+		}
+	default:
+		for _, t := range times {
+			rows[uint64(t-base)/86400e9]++
+		}
+	}
+}
+
+// addTimeCounts appends to the part's section the records of a block whose
+// rows have times, from minT to maxT, and records its minute time slices in
+// the same pass over times whenever the block fits in maxTimeBuckets minutes.
+func (w *Writer) addTimeCounts(blockIdx uint32, times []int64, minT, maxT int64) {
+	if len(times) == 0 || minT > maxT {
+		w.timeCounts = binary.AppendUvarint(w.timeCounts, 0)
+
+		return
+	}
+	if !w.dry && !w.ts.disabled {
+		const width = minuteNanos
+		lo, hi := floorDiv(minT, width), floorDiv(maxT, width)
+		if hi-lo < maxTimeBuckets && lo >= math.MinInt64/width && hi < math.MaxInt64/width {
+			span := int(hi-lo) + 1
+			s := &w.timeBuckets
+			if cap(s.rows) < span {
+				s.rows = make([]uint32, span)
+			}
+			if cap(w.ts.secMin) < span {
+				w.ts.secMin = make([]uint8, span)
+				w.ts.secMax = make([]uint8, span)
+			}
+			rows := s.rows[:span]
+			secMin := w.ts.secMin[:span]
+			secMax := w.ts.secMax[:span]
+			clear(rows)
+			countMinuteSecBuckets(rows, secMin, secMax, times, lo*width)
+			w.ts.appendDenseBlock(blockIdx, lo, rows, secMin, secMax)
+			w.timeRecord = appendTimeCountsFromRows(w.timeRecord[:0], lo, 1, rows, s)
+			w.timeCounts = binary.AppendUvarint(w.timeCounts, uint64(len(w.timeRecord)))
+			w.timeCounts = append(w.timeCounts, w.timeRecord...)
+
+			return
+		}
+		w.ts.appendWideBlock(blockIdx, times, minT, maxT)
+	}
+	w.timeRecord = appendTimeCounts(w.timeRecord[:0], times, minT, maxT, &w.timeBuckets)
+	w.timeCounts = binary.AppendUvarint(w.timeCounts, uint64(len(w.timeRecord)))
+	w.timeCounts = append(w.timeCounts, w.timeRecord...)
+}
+
+func appendTimeCountsFromRows(dst []byte, lo int64, code int, rows []uint32, s *bucketScratch) []byte {
 	// at[c] is where the buckets of width code c start in s.buckets.
 	var at [len(timeWidths) + 1]int
 	b := s.buckets[:0]
@@ -122,34 +187,6 @@ func appendTimeCounts(dst []byte, times []int64, minT, maxT int64, s *bucketScra
 	}
 
 	return dst
-}
-
-// countBuckets adds every time to rows at its bucket of width code, the
-// first of which starts at base, no later than any time.
-func countBuckets(rows []uint32, times []int64, base int64, code int) {
-	// Widths known to the compiler divide by multiplying.
-	switch code {
-	case 1:
-		for _, t := range times {
-			rows[uint64(t-base)/60e9]++
-		}
-	case 2:
-		for _, t := range times {
-			rows[uint64(t-base)/3600e9]++
-		}
-	default:
-		for _, t := range times {
-			rows[uint64(t-base)/86400e9]++
-		}
-	}
-}
-
-// addTimeCounts appends to the part's section the records of a block whose
-// rows have times, from minT to maxT.
-func (w *Writer) addTimeCounts(times []int64, minT, maxT int64) {
-	w.timeRecord = appendTimeCounts(w.timeRecord[:0], times, minT, maxT, &w.timeBuckets)
-	w.timeCounts = binary.AppendUvarint(w.timeCounts, uint64(len(w.timeRecord)))
-	w.timeCounts = append(w.timeCounts, w.timeRecord...)
 }
 
 // copyTimeCounts appends to the part's section the records of block i of

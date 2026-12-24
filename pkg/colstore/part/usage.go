@@ -130,6 +130,15 @@ func (p *Part) AddUsage(u *Usage, sections func(path string) bool) error {
 		u.Regions["recent"] += int64(p.recent.size)
 		placed += int64(p.recent.size)
 	}
+	if p.timeSlicesRaw != nil {
+		if err := p.ensureTimeSlices(); err != nil {
+			return err
+		}
+		if d := p.timeSlices.Load(); d != nil {
+			u.Regions["time_slices"] += int64(d.bodyLen)
+			placed += int64(d.bodyLen)
+		}
+	}
 
 	cols := make([]*ColumnUsage, len(p.paths)*kindSlots)
 	walk := make([]bool, len(p.paths))

@@ -382,6 +382,9 @@ type writerBuffers struct {
 	groupWordOrder   []int32
 	groupDirtyBlocks []int32
 	groupSecCursor   []int
+
+	// ts accumulates per-block minute time slices for the time-major directory.
+	ts timeSliceWriter
 }
 
 type closedGroupEntry struct {
@@ -453,6 +456,7 @@ func resetWriterBuffers(b *writerBuffers, limit int) bool {
 	b.small.reset()
 	b.small.clearRefs()
 	b.wordRows.reset()
+	b.ts.clearRefs()
 	b.dictw.w, b.dictw.l = nil, nil
 
 	e := &b.e
@@ -468,6 +472,7 @@ func resetWriterBuffers(b *writerBuffers, limit int) bool {
 		8*cap(b.groupSecCursor)+
 		80*(cap(b.blockWordEntries)+cap(b.groupWordEntries))+
 		b.wordRows.retained()+
+		b.ts.capBytes()+
 		b.ix.held()+b.small.held() <= limit
 }
 
@@ -548,6 +553,7 @@ func (w *Writer) Reset(out io.Writer, opts Options) {
 	clear(w.ids)
 	w.index, w.dirs, w.keys, w.lastKey, w.keyStats = w.index[:0], w.dirs[:0], w.keys[:0], w.lastKey[:0], w.keyStats[:0]
 	w.timeCounts = w.timeCounts[:0]
+	w.ts.reset()
 	w.numRanges = w.numRanges[:0]
 	w.rows, w.raw, w.minT, w.maxT = 0, 0, 0, 0
 	clear(w.sums)
@@ -711,7 +717,7 @@ func (w *Writer) WriteBatch(b *shred.Batch) error {
 		w.appendKeyStats(b, w.e.tmp)
 		w.lastKey = appendEdgeKey(w.lastKey[:0], b, w.opts.SortKey, true)
 	}
-	w.addTimeCounts(b.Times, minT, maxT)
+	w.addTimeCounts(uint32(blockIdx), b.Times, minT, maxT)
 
 	if w.rows == 0 || minT < w.minT {
 		w.minT = minT
@@ -1295,6 +1301,9 @@ func (w *Writer) copyBlock(src *Part, i int, pathMap []uint32, raw int, follows 
 	}
 	w.lastKey = append(w.lastKey[:0], src.upperKey(i)...)
 	if err := w.copyTimeCounts(src, i); err != nil {
+		return err
+	}
+	if err := w.copyTimeSliceBlock(src, i, uint32(blockIdx)); err != nil {
 		return err
 	}
 	if w.recent != nil {
@@ -2484,6 +2493,8 @@ func (w *Writer) Close() error {
 		dicts, hasDicts, hasCompactExc = w.writeDictionaries()
 	}
 
+	timeSlicesSec, hasTimeSlices := w.writeTimeSlices()
+
 	dirsOff := w.off
 	dirsLen := uint64(len(w.dirs))
 	var dirsCRC uint32
@@ -2581,6 +2592,11 @@ func (w *Writer) Close() error {
 	// SEC_TIME_COUNTS (optional, Zstd-compressed and lazily decoded on read)
 	if len(w.timeCounts) > 0 {
 		fb.addCompressible(secTimeCounts, 0, w.timeCounts, footerTimeCountsZstdMin, w.opts.Level)
+	}
+
+	// SEC_TIME_SLICES (optional, Zstd-compressed and lazily decoded on read)
+	if hasTimeSlices {
+		fb.addCompressible(secTimeSlices, 0, timeSlicesSec, footerTimeSlicesZstdMin, w.opts.Level)
 	}
 
 	// SEC_DICTIONARIES (required iff IncompatPartDict; optional if only tried is present)
@@ -2689,6 +2705,9 @@ func (w *Writer) Close() error {
 	}
 	if w.opts.NoWordIndex {
 		compatFlags |= CompatNoWordIndex
+	}
+	if hasTimeSlices {
+		compatFlags |= CompatTimeSlices
 	}
 	if w.hasPackedExceptions {
 		incompatFlags |= IncompatPackedExceptions

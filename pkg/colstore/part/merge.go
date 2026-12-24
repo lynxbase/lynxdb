@@ -220,6 +220,9 @@ func MergeBoundsLimit(w *Writer, srcs []*Part, blockRows int, lo, hi Bound, limi
 	if err == nil {
 		err = m.run()
 	}
+	if err == nil {
+		err = w.flushCopiedTimeSlices()
+	}
 	complete = err == nil
 	mergerPool.Put(m)
 
