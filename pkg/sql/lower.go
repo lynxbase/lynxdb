@@ -746,7 +746,7 @@ func exprMentionsAnyAlias(e ast.Expr, other *fromScope) bool {
 	found := false
 	walkASTExpr(e, func(x ast.Expr) bool {
 		if id, ok := x.(*ast.IdentRef); ok && len(id.Parts) >= 2 {
-			if _, ok := other.aliases[id.Parts[0].Name]; ok {
+			if _, ok := other.lookupAlias(id.Parts[0].Name); ok {
 				found = true
 				return false
 			}
@@ -764,7 +764,7 @@ func exprBelongsToSide(e ast.Expr, side, other *fromScope) bool {
 			return ok
 		}
 		if len(id.Parts) >= 2 {
-			if _, inSide := side.aliases[id.Parts[0].Name]; inSide {
+			if _, inSide := side.lookupAlias(id.Parts[0].Name); inSide {
 				return true
 			}
 		}
@@ -912,7 +912,7 @@ func exprReferencesOuter(e ast.Expr, outerScope, innerScope *fromScope) bool {
 			return true
 		}
 		if len(id.Parts) >= 2 {
-			if _, ok := outerScope.aliases[id.Parts[0].Name]; ok {
+			if _, ok := outerScope.lookupAlias(id.Parts[0].Name); ok {
 				hasOuter = true
 				return false
 			}
@@ -967,10 +967,13 @@ func (c *compiler) lowerSelect(sel *ast.SelectBody, outer *ast.QueryStmt) (ir.No
 		node = &ir.Filter{Input: node, Cond: cond}
 	}
 
-	// Build SELECT alias map for GROUP BY / HAVING / ORDER BY / QUALIFY.
-	selectAliases := make(map[string]ast.Expr, len(sel.Targets))
+	// Build SELECT alias map lazily only when at least one target has an alias.
+	var selectAliases map[string]ast.Expr
 	for _, t := range sel.Targets {
 		if !t.Star && t.Alias != "" {
+			if selectAliases == nil {
+				selectAliases = make(map[string]ast.Expr, len(sel.Targets))
+			}
 			selectAliases[t.Alias] = t.Expr
 		}
 	}
@@ -1624,8 +1627,8 @@ func (c *compiler) lowerProjectionAndModifiers(node ir.Node, sel *ast.SelectBody
 		sourceCol string
 	}
 
-	var targets []boundTarget
-	usedNames := map[string]bool{}
+	targets := make([]boundTarget, 0, len(sel.Targets))
+	var usedNames nameSet
 	var excludeCols []string
 	var replaceAssigns []ir.Assign
 	hasOpenStar := false
@@ -1634,7 +1637,7 @@ func (c *compiler) lowerProjectionAndModifiers(node ir.Node, sel *ast.SelectBody
 		if item.Star {
 			if item.StarSpec != nil && len(item.StarSpec.Table) > 0 {
 				qual := joinIdentParts(item.StarSpec.Table)
-				rel, ok := scope.aliases[qual]
+				rel, ok := scope.lookupAlias(qual)
 				if !ok {
 					return nil, semanticErr(item, "unknown table alias %s in %s.*", ir.QuoteName(qual), qual)
 				}
@@ -1671,7 +1674,7 @@ func (c *compiler) lowerProjectionAndModifiers(node ir.Node, sel *ast.SelectBody
 					} else {
 						expr = qualifiedRef(rel, len(scope.rels) > 1, col.Name, col.Type)
 					}
-					name := uniqueName(col.Name, usedNames)
+					name := usedNames.unique(col.Name)
 					fr, isRef := expr.(*ir.FieldRef)
 					targets = append(targets, boundTarget{
 						name:      name,
@@ -1718,7 +1721,7 @@ func (c *compiler) lowerProjectionAndModifiers(node ir.Node, sel *ast.SelectBody
 						return nil, err
 					}
 				}
-				name := uniqueName(col.Name, usedNames)
+				name := usedNames.unique(col.Name)
 				fr, isRef := expr.(*ir.FieldRef)
 				targets = append(targets, boundTarget{
 					name:      name,
@@ -1741,7 +1744,7 @@ func (c *compiler) lowerProjectionAndModifiers(node ir.Node, sel *ast.SelectBody
 				name = fr.Name
 				if len(scope.rels) > 1 {
 					if dot := strings.IndexByte(name, '.'); dot > 0 {
-						if _, isAlias := scope.aliases[name[:dot]]; isAlias {
+						if _, isAlias := scope.lookupAlias(name[:dot]); isAlias {
 							name = name[dot+1:]
 						}
 					}
@@ -1750,7 +1753,7 @@ func (c *compiler) lowerProjectionAndModifiers(node ir.Node, sel *ast.SelectBody
 				name = irExpr.String()
 			}
 		}
-		name = uniqueName(name, usedNames)
+		name = usedNames.unique(name)
 		fr, isRef := irExpr.(*ir.FieldRef)
 		targets = append(targets, boundTarget{
 			name:     name,
@@ -1795,16 +1798,10 @@ func (c *compiler) lowerProjectionAndModifiers(node ir.Node, sel *ast.SelectBody
 		return node, nil
 	}
 
-	// Build output column names & check if ORDER BY needs columns not in SELECT.
+	// Build output column names.
 	outNames := make([]string, len(targets))
-	targetExprByPos := make([]ir.Expr, len(targets))
-	targetExprByAlias := make(map[string]ir.Expr, len(targets))
 	for i, t := range targets {
 		outNames[i] = t.name
-		targetExprByPos[i] = &ir.FieldRef{Name: t.name, T: t.expr.Type()}
-		if t.alias != "" {
-			targetExprByAlias[t.alias] = &ir.FieldRef{Name: t.name, T: t.expr.Type()}
-		}
 	}
 
 	// Check if node's schema ALREADY matches targets 1:1 (common for Aggregate).
@@ -1821,12 +1818,10 @@ func (c *compiler) lowerProjectionAndModifiers(node ir.Node, sel *ast.SelectBody
 		return true
 	}()
 
-	// Emit Compute for non-direct targets (checking whether any computed target
-	// name would overwrite a column needed by ORDER BY).
 	var sortKeys []ir.SortKey
 	var err error
 	if outer != nil && (outer.OrderAll || len(outer.OrderBy) > 0) {
-		sortKeys, err = c.bindOrderBy(outer, targets, outNames, binder)
+		sortKeys, err = c.bindOrderBy(outer, outNames, binder)
 		if err != nil {
 			return nil, err
 		}
@@ -1888,7 +1883,7 @@ func (c *compiler) applyStarSpec(node ir.Node, item ast.SelectItem, scope *fromS
 	sp := item.StarSpec
 	if len(sp.Table) > 0 {
 		qual := joinIdentParts(sp.Table)
-		rel, ok := scope.aliases[qual]
+		rel, ok := scope.lookupAlias(qual)
 		if !ok {
 			return nil, semanticErr(item, "unknown table alias %s in %s.*", ir.QuoteName(qual), qual)
 		}
@@ -1942,7 +1937,7 @@ func (c *compiler) applyDistinctOn(node ir.Node, keys []ast.Expr, outer *ast.Que
 	return &ir.Dedup{Input: node, Keys: irKeys, Count: 1, Nulls: ir.DedupNullGroups}, nil
 }
 
-func (c *compiler) bindOrderBy(outer *ast.QueryStmt, targets any, outNames []string, binder *exprBinder) ([]ir.SortKey, error) {
+func (c *compiler) bindOrderBy(outer *ast.QueryStmt, outNames []string, binder *exprBinder) ([]ir.SortKey, error) {
 	if outer.OrderAll {
 		keys := make([]ir.SortKey, len(outNames))
 		for i, name := range outNames {
@@ -1954,29 +1949,18 @@ func (c *compiler) bindOrderBy(outer *ast.QueryStmt, targets any, outNames []str
 		return nil, nil
 	}
 
-	// Build alias -> output column name map from SELECT targets.
-	type aliasInfo struct {
-		colName string
-		typ     ir.Type
-	}
-	aliasMap := map[string]aliasInfo{}
-	var posCols []aliasInfo
-	switch ts := targets.(type) {
-	case nil:
-		for _, name := range outNames {
-			posCols = append(posCols, aliasInfo{colName: name, typ: ir.Any})
-			aliasMap[name] = aliasInfo{colName: name, typ: ir.Any}
+	var outColMap map[string]bool
+	if len(outNames) > 12 {
+		outColMap = make(map[string]bool, len(outNames))
+		for _, n := range outNames {
+			outColMap[n] = true
 		}
-	default:
-		// Use reflection-free check via outNames + binder.
-		_ = ts
 	}
-
-	// Build a binder that resolves SELECT aliases directly to their computed
-	// output column names so ORDER BY u DESC sorts by the projected column u.
-	outCols := make(map[string]bool, len(outNames))
-	for _, n := range outNames {
-		outCols[n] = true
+	hasOutCol := func(name string) bool {
+		if outColMap != nil {
+			return outColMap[name]
+		}
+		return slices.Contains(outNames, name)
 	}
 
 	keys := make([]ir.SortKey, len(outer.OrderBy))
@@ -1990,7 +1974,7 @@ func (c *compiler) bindOrderBy(outer *ast.QueryStmt, targets any, outNames []str
 		// 2. Single unquoted identifier matching an output column alias.
 		if id, ok := item.Expr.(*ast.IdentRef); ok && len(id.Parts) == 1 && !id.Parts[0].Quoted {
 			name := id.Parts[0].Name
-			if outCols[name] {
+			if hasOutCol(name) {
 				keys[i] = makeSortKey(&ir.FieldRef{Name: name, T: ir.Any}, item.Desc, item.NullsFirst)
 				continue
 			}
@@ -2008,8 +1992,6 @@ func (c *compiler) bindOrderBy(outer *ast.QueryStmt, targets any, outNames []str
 		}
 		keys[i] = makeSortKey(e, item.Desc, item.NullsFirst)
 	}
-	_ = aliasMap
-	_ = posCols
 	return keys, nil
 }
 
@@ -2213,6 +2195,39 @@ func exprHasWindow(e ast.Expr) bool {
 		return !found
 	})
 	return found
+}
+
+// nameSet deduplicates output column names with an inline small-slice fast
+// path to avoid map allocation for queries with <= 12 targets.
+type nameSet struct {
+	small [12]string
+	n     int
+	large map[string]bool
+}
+
+func (s *nameSet) unique(base string) string {
+	if s.large == nil {
+		for i := 0; i < s.n; i++ {
+			if s.small[i] == base {
+				s.promote()
+				return uniqueName(base, s.large)
+			}
+		}
+		if s.n < len(s.small) {
+			s.small[s.n] = base
+			s.n++
+			return base
+		}
+		s.promote()
+	}
+	return uniqueName(base, s.large)
+}
+
+func (s *nameSet) promote() {
+	s.large = make(map[string]bool, s.n*2+4)
+	for i := 0; i < s.n; i++ {
+		s.large[s.small[i]] = true
+	}
 }
 
 func uniqueName(base string, used map[string]bool) string {

@@ -114,7 +114,7 @@ func (b *exprBinder) lowerParadeCall(m *ast.MatchExpr, lhs *ir.FieldRef, call *a
 	if b.scope != nil && len(b.scope.rels) > 1 {
 		if dot := strings.IndexByte(lhs.Name, '.'); dot > 0 {
 			prefix := lhs.Name[:dot]
-			if _, ok := b.scope.aliases[prefix]; ok {
+			if _, ok := b.scope.lookupAlias(prefix); ok {
 				qualPrefix = prefix + "."
 			}
 		}

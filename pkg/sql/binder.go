@@ -25,34 +25,55 @@ type relBinding struct {
 }
 
 // fromScope tracks all relations visible in a SELECT block's FROM clause.
+// Single-table queries (the common case) store the sole relation inline in
+// relsBuf without allocating an aliases map.
 type fromScope struct {
 	rels    []*relBinding
+	relsBuf [1]*relBinding
 	aliases map[string]*relBinding
 	outer   *fromScope
 }
 
 func newFromScope(outer *fromScope) *fromScope {
-	return &fromScope{
-		aliases: map[string]*relBinding{},
-		outer:   outer,
-	}
+	return &fromScope{outer: outer}
 }
 
 func (s *fromScope) addRel(r *relBinding) {
+	if len(s.rels) == 0 {
+		s.relsBuf[0] = r
+		s.rels = s.relsBuf[:1]
+		return
+	}
+	if s.aliases == nil {
+		s.aliases = make(map[string]*relBinding, 4)
+		if first := s.rels[0]; first.alias != "" {
+			s.aliases[first.alias] = first
+		}
+	}
 	s.rels = append(s.rels, r)
 	if r.alias != "" {
 		s.aliases[r.alias] = r
 	}
 }
 
-func (s *fromScope) clone() *fromScope {
-	cp := &fromScope{
-		rels:    append([]*relBinding(nil), s.rels...),
-		aliases: make(map[string]*relBinding, len(s.aliases)),
-		outer:   s.outer,
+func (s *fromScope) lookupAlias(name string) (*relBinding, bool) {
+	if s == nil {
+		return nil, false
 	}
-	for k, v := range s.aliases {
-		cp.aliases[k] = v
+	if s.aliases != nil {
+		r, ok := s.aliases[name]
+		return r, ok
+	}
+	if len(s.rels) == 1 && s.rels[0].alias == name {
+		return s.rels[0], true
+	}
+	return nil, false
+}
+
+func (s *fromScope) clone() *fromScope {
+	cp := &fromScope{outer: s.outer}
+	for _, r := range s.rels {
+		cp.addRel(r)
 	}
 	return cp
 }
@@ -278,7 +299,7 @@ func (b *exprBinder) resolveIdent(n *ast.IdentRef) (ir.Expr, error) {
 		// In post-aggregate scope, still allow single-table alias stripping if the
 		// base alias is referenced on a grouped column (e.g. SELECT t.a FROM t GROUP BY t.a ORDER BY t.a).
 		if b.scope != nil && len(b.scope.rels) == 1 {
-			if _, isAlias := b.scope.aliases[s0]; isAlias {
+			if _, isAlias := b.scope.lookupAlias(s0); isAlias {
 				if t, ok := b.postSchema.Resolve(rest); ok {
 					return &ir.FieldRef{Name: rest, T: t}, nil
 				}
@@ -300,7 +321,7 @@ func (b *exprBinder) resolveIdent(n *ast.IdentRef) (ir.Expr, error) {
 	}
 
 	// Stage 2: Active FROM alias match (s_0 in scope.aliases).
-	if rel, ok := b.scope.aliases[s0]; ok {
+	if rel, ok := b.scope.lookupAlias(s0); ok {
 		t, found := rel.schema.Resolve(rest)
 		if !found {
 			return nil, semanticErr(n, "column %s not found in %s", ir.QuoteName(rest), ir.QuoteName(s0))

@@ -237,31 +237,72 @@ func (b *builder) chartSeries(x *ir.ChartSeries) (pipeline.Iterator, error) {
 	return it, nil
 }
 
-func (b *builder) window(x *ir.Window) (pipeline.Iterator, error) {
-	child, err := b.input(x)
-	if err != nil {
-		return nil, err
-	}
-	trend := 0
-	sqlWin := false
+func isSQLWindow(x *ir.Window) (sqlWin, hasTrend bool) {
 	for _, f := range x.Funcs {
 		if f.Agg.Func.Kind == ir.WindowFunc {
 			switch f.Agg.Func.Name {
 			case "moving_avg", "weighted_moving_avg":
-				trend++
+				hasTrend = true
 			default:
 				sqlWin = true
 			}
 		}
 	}
-	if trend > 0 {
+	if !hasTrend && (len(x.OrderBy) > 0 || x.Frame.Kind == ir.FrameBounds) {
+		sqlWin = true
+	}
+	return sqlWin, hasTrend
+}
+
+func (b *builder) window(x *ir.Window) (pipeline.Iterator, error) {
+	sqlWin, hasTrend := isSQLWindow(x)
+	if hasTrend {
+		child, err := b.input(x)
+		if err != nil {
+			return nil, err
+		}
+		trend := 0
+		for _, f := range x.Funcs {
+			if f.Agg.Func.Kind == ir.WindowFunc {
+				trend++
+			}
+		}
 		if trend != len(x.Funcs) || len(x.PartitionBy) > 0 || len(x.OrderBy) > 0 || x.Frame.Kind != ir.FrameRunning {
 			return nil, unsupported("moving averages mixed with other window functions")
 		}
 		return b.movingAverages(child, x)
 	}
-	if sqlWin || len(x.OrderBy) > 0 || x.Frame.Kind == ir.FrameBounds {
-		return b.sqlWindow(child, x)
+	if sqlWin {
+		// Fuse consecutive SQL Window operators into a single blocking pass so
+		// multi-window queries drain input rows once instead of re-packing
+		// batches between stages.
+		var chain []*ir.Window
+		cur := ir.Node(x)
+		for {
+			w, ok := cur.(*ir.Window)
+			if !ok {
+				break
+			}
+			isSQL, trend := isSQLWindow(w)
+			if !isSQL || trend {
+				break
+			}
+			chain = append(chain, w)
+			cur = w.Input
+		}
+		// Reverse chain so bottom-most window executes first.
+		for i, j := 0, len(chain)-1; i < j; i, j = i+1, j-1 {
+			chain[i], chain[j] = chain[j], chain[i]
+		}
+		child, err := b.node(cur)
+		if err != nil {
+			return nil, err
+		}
+		return b.sqlWindowChain(child, chain)
+	}
+	child, err := b.input(x)
+	if err != nil {
+		return nil, err
 	}
 	var temps []ir.Assign
 	groupBy := make([]string, len(x.PartitionBy))
@@ -312,7 +353,18 @@ type sqlWinFunc struct {
 	defExpr    *pipeline.Expr
 }
 
-func (b *builder) sqlWindow(child pipeline.Iterator, x *ir.Window) (pipeline.Iterator, error) {
+type sqlWinStage struct {
+	partExprs     []*pipeline.Expr
+	orderExprs    []*pipeline.Expr
+	orderBy       []ir.SortKey
+	funcs         []sqlWinFunc
+	aggFuncs      []pipeline.AggFunc
+	aggSpecs      []exec.RowAgg
+	frame         ir.Frame
+	dropNullParts bool
+}
+
+func (b *builder) compileSQLWindowStage(x *ir.Window) (*sqlWinStage, error) {
 	partExprs := make([]*pipeline.Expr, len(x.PartitionBy))
 	for i, p := range x.PartitionBy {
 		e, err := b.compile(p.Expr)
@@ -410,219 +462,258 @@ func (b *builder) sqlWindow(child pipeline.Iterator, x *ir.Window) (pipeline.Ite
 		}
 	}
 
-	frame := x.Frame
-	orderBy := x.OrderBy
-	dropNullParts := x.DropNullPartitions
+	return &sqlWinStage{
+		partExprs:     partExprs,
+		orderExprs:    orderExprs,
+		orderBy:       x.OrderBy,
+		funcs:         funcs,
+		aggFuncs:      aggFuncs,
+		aggSpecs:      aggSpecs,
+		frame:         x.Frame,
+		dropNullParts: x.DropNullPartitions,
+	}, nil
+}
+
+func (b *builder) sqlWindowChain(child pipeline.Iterator, chain []*ir.Window) (pipeline.Iterator, error) {
+	stages := make([]*sqlWinStage, len(chain))
+	for i, w := range chain {
+		st, err := b.compileSQLWindowStage(w)
+		if err != nil {
+			return nil, err
+		}
+		stages[i] = st
+	}
 
 	return newBlockingIterator(child, b.batchSize(), func(ctx context.Context, acct *mem.Account, rows []map[string]event.Value) ([]map[string]event.Value, error) {
 		if len(rows) == 0 {
 			return rows, nil
 		}
 		budget := mem.BudgetFrom(ctx)
-
-		// 1. Partition row indices.
-		var partitions [][]int
-		if len(partExprs) == 0 {
-			p := make([]int, len(rows))
-			for i := range p {
-				p[i] = i
-			}
-			if err := acct.ReserveNow(int64(len(p)) * 8); err != nil {
-				return nil, err
-			}
-			partitions = [][]int{p}
-		} else {
-			partMap := make(map[string]int)
-			var keyBuf []byte
-			for i, row := range rows {
-				if i&1023 == 0 {
-					if err := budget.Check(ctx.Err()); err != nil {
-						return nil, err
-					}
-				}
-				keyBuf = keyBuf[:0]
-				hasNull := false
-				for _, pe := range partExprs {
-					v := pe.Exec(row)
-					if v.IsNull() {
-						hasNull = true
-					}
-					keyBuf = exec.AppendKey(keyBuf, v)
-				}
-				if hasNull && dropNullParts {
-					for _, wf := range funcs {
-						row[wf.alias] = event.NullValue()
-					}
-					continue
-				}
-				idx, ok := partMap[string(keyBuf)]
-				if !ok {
-					k := string(keyBuf)
-					idx = len(partitions)
-					partMap[k] = idx
-					partitions = append(partitions, nil)
-					if err := acct.Add(int64(len(k)) + 64); err != nil {
-						return nil, err
-					}
-				}
-				prevCap := cap(partitions[idx])
-				partitions[idx] = append(partitions[idx], i)
-				if newCap := cap(partitions[idx]); newCap > prevCap {
-					if err := acct.Add(int64(newCap-prevCap) * 8); err != nil {
-						return nil, err
-					}
-				}
-			}
-			if err := acct.Flush(); err != nil {
+		for _, st := range stages {
+			if err := runSQLWindowStage(ctx, budget, acct, rows, st); err != nil {
 				return nil, err
 			}
 		}
-
-		// Allocate accumulator once across partitions when aggregate window functions exist.
-		var acc *exec.Accumulator
-		if len(aggSpecs) > 0 {
-			var err error
-			acc, err = exec.NewAccumulator(aggSpecs)
-			if err != nil {
-				return nil, err
-			}
-			acc.SetBudget(budget, "window")
-			defer acc.Release()
-		}
-
-		nOrder := len(orderExprs)
-		var aggVals []exec.Value
-
-		// 2. Process each partition.
-		for _, part := range partitions {
-			if err := budget.Check(ctx.Err()); err != nil {
-				return nil, err
-			}
-			P := len(part)
-			if P == 0 {
-				continue
-			}
-
-			// Evaluate ORDER BY keys and stably sort partition indices.
-			var sortKeys []exec.Value
-			var peerStart, peerEnd []int
-			if nOrder > 0 {
-				keyBytes := int64(P) * int64(nOrder) * int64(unsafe.Sizeof(exec.Value{}))
-				if err := acct.ReserveNow(keyBytes); err != nil {
-					return nil, err
-				}
-				sortKeys = make([]exec.Value, P*nOrder)
-				type sortEntry struct {
-					rowIdx  int
-					keyBase int
-				}
-				entryBytes := int64(P) * int64(unsafe.Sizeof(sortEntry{}))
-				if err := acct.ReserveNow(entryBytes); err != nil {
-					acct.Release(keyBytes)
-					return nil, err
-				}
-				entries := make([]sortEntry, P)
-				for i, rIdx := range part {
-					if i&1023 == 0 {
-						if err := budget.Check(ctx.Err()); err != nil {
-							acct.Release(keyBytes + entryBytes)
-							return nil, err
-						}
-					}
-					base := i * nOrder
-					entries[i] = sortEntry{rowIdx: rIdx, keyBase: base}
-					row := rows[rIdx]
-					for k, oe := range orderExprs {
-						v := oe.Exec(row)
-						if v.Kind == vec.KindString || v.Kind == vec.KindVariant {
-							// Copy transient bytes so slice stays valid across rows.
-							if len(v.Bytes) > 0 {
-								cp := make([]byte, len(v.Bytes))
-								copy(cp, v.Bytes)
-								v.Bytes = cp
-								if err := acct.Add(int64(len(cp))); err != nil {
-									acct.Release(keyBytes + entryBytes)
-									return nil, err
-								}
-							}
-						}
-						sortKeys[base+k] = v
-					}
-				}
-				cmpEntry := func(a, b sortEntry) int {
-					for k := 0; k < nOrder; k++ {
-						if c := exec.Compare(sortKeys[a.keyBase+k], sortKeys[b.keyBase+k], orderBy[k].Desc, orderBy[k].NullsFirst); c != 0 {
-							return c
-						}
-					}
-					return 0
-				}
-				if err := querysort.Stable(ctx, entries, cmpEntry); err != nil {
-					acct.Release(keyBytes + entryBytes)
-					return nil, err
-				}
-				// Reorder part indices and compact sorted keys for O(1) peer/range lookups.
-				sortedKeys := make([]exec.Value, P*nOrder)
-				if err := acct.ReserveNow(keyBytes); err != nil {
-					acct.Release(keyBytes + entryBytes)
-					return nil, err
-				}
-				for i, e := range entries {
-					part[i] = e.rowIdx
-					copy(sortedKeys[i*nOrder:(i+1)*nOrder], sortKeys[e.keyBase:e.keyBase+nOrder])
-				}
-				sortKeys = sortedKeys
-				acct.Release(keyBytes + entryBytes)
-				deferFuncRelease := keyBytes
-
-				// Compute peer group spans [peerStart[i], peerEnd[i]].
-				peerBytes := int64(P) * 16
-				if err := acct.ReserveNow(peerBytes); err != nil {
-					acct.Release(deferFuncRelease)
-					return nil, err
-				}
-				peerStart = make([]int, P)
-				peerEnd = make([]int, P)
-				for i := 0; i < P; {
-					j := i + 1
-					for j < P && peersEqual(sortKeys, i, j, nOrder, orderBy) {
-						j++
-					}
-					for k := i; k < j; k++ {
-						peerStart[k] = i
-						peerEnd[k] = j - 1
-					}
-					i = j
-				}
-				// Release partition sort buffers after this partition finishes.
-				deferRelease := func() {
-					acct.Release(deferFuncRelease + peerBytes)
-				}
-				// Use closure at end of loop iteration rather than function-level defer.
-				if err := evalPartitionWindow(ctx, budget, acct, rows, part, funcs, aggFuncs, acc, &aggVals, frame, orderBy, sortKeys, peerStart, peerEnd); err != nil {
-					deferRelease()
-					return nil, err
-				}
-				deferRelease()
-				continue
-			}
-
-			// No ORDER BY: all rows in the partition are peers.
-			peerStart = make([]int, P)
-			peerEnd = make([]int, P)
-			for i := range peerEnd {
-				peerEnd[i] = P - 1
-			}
-			if err := evalPartitionWindow(ctx, budget, acct, rows, part, funcs, aggFuncs, acc, &aggVals, frame, orderBy, nil, peerStart, peerEnd); err != nil {
-				return nil, err
-			}
-		}
-
 		if err := acct.Flush(); err != nil {
 			return nil, err
 		}
 		return rows, nil
 	}), nil
+}
+
+func runSQLWindowStage(ctx context.Context, budget *mem.Budget, acct *mem.Account, rows []map[string]event.Value, st *sqlWinStage) error {
+	partExprs := st.partExprs
+	orderExprs := st.orderExprs
+	orderBy := st.orderBy
+	funcs := st.funcs
+	aggFuncs := st.aggFuncs
+	aggSpecs := st.aggSpecs
+	frame := st.frame
+	dropNullParts := st.dropNullParts
+
+	// 1. Partition row indices.
+	var partitions [][]int
+	var partIndexBytes int64
+	if len(partExprs) == 0 {
+		p := make([]int, len(rows))
+		for i := range p {
+			p[i] = i
+		}
+		partIndexBytes = int64(len(p)) * 8
+		if err := acct.ReserveNow(partIndexBytes); err != nil {
+			return err
+		}
+		defer acct.Release(partIndexBytes)
+		partitions = [][]int{p}
+	} else {
+		partMap := make(map[string]int)
+		var keyBuf []byte
+		for i, row := range rows {
+			if i&1023 == 0 {
+				if err := budget.Check(ctx.Err()); err != nil {
+					acct.Release(partIndexBytes)
+					return err
+				}
+			}
+			keyBuf = keyBuf[:0]
+			hasNull := false
+			for _, pe := range partExprs {
+				v := pe.Exec(row)
+				if v.IsNull() {
+					hasNull = true
+				}
+				keyBuf = exec.AppendKey(keyBuf, v)
+			}
+			if hasNull && dropNullParts {
+				for _, wf := range funcs {
+					row[wf.alias] = event.NullValue()
+				}
+				continue
+			}
+			idx, ok := partMap[string(keyBuf)]
+			if !ok {
+				k := string(keyBuf)
+				idx = len(partitions)
+				partMap[k] = idx
+				partitions = append(partitions, nil)
+				delta := int64(len(k)) + 64
+				partIndexBytes += delta
+				if err := acct.Add(delta); err != nil {
+					acct.Release(partIndexBytes)
+					return err
+				}
+			}
+			prevCap := cap(partitions[idx])
+			partitions[idx] = append(partitions[idx], i)
+			if newCap := cap(partitions[idx]); newCap > prevCap {
+				delta := int64(newCap-prevCap) * 8
+				partIndexBytes += delta
+				if err := acct.Add(delta); err != nil {
+					acct.Release(partIndexBytes)
+					return err
+				}
+			}
+		}
+		defer acct.Release(partIndexBytes)
+		if err := acct.Flush(); err != nil {
+			return err
+		}
+	}
+
+	// Allocate accumulator once across partitions when aggregate window functions exist.
+	var acc *exec.Accumulator
+	if len(aggSpecs) > 0 {
+		var err error
+		acc, err = exec.NewAccumulator(aggSpecs)
+		if err != nil {
+			return err
+		}
+		acc.SetBudget(budget, "window")
+		defer acc.Release()
+	}
+
+	nOrder := len(orderExprs)
+	var aggVals []exec.Value
+	var resultsBuf []event.Value
+	var partArgsBuf []exec.Value
+	var partTimesBuf []int64
+
+	// 2. Process each partition.
+	for _, part := range partitions {
+		if err := budget.Check(ctx.Err()); err != nil {
+			return err
+		}
+		P := len(part)
+		if P == 0 {
+			continue
+		}
+
+		// Evaluate ORDER BY keys and stably sort partition indices.
+		var sortKeys []exec.Value
+		var peerStart, peerEnd []int
+		if nOrder > 0 {
+			keyBytes := int64(P) * int64(nOrder) * int64(unsafe.Sizeof(exec.Value{}))
+			if err := acct.ReserveNow(keyBytes); err != nil {
+				return err
+			}
+			sortKeys = make([]exec.Value, P*nOrder)
+			type sortEntry struct {
+				rowIdx  int
+				keyBase int
+			}
+			entryBytes := int64(P) * int64(unsafe.Sizeof(sortEntry{}))
+			if err := acct.ReserveNow(entryBytes); err != nil {
+				acct.Release(keyBytes)
+				return err
+			}
+			entries := make([]sortEntry, P)
+			var strCopyBytes int64
+			for i, rIdx := range part {
+				if i&1023 == 0 {
+					if err := budget.Check(ctx.Err()); err != nil {
+						acct.Release(keyBytes + entryBytes + strCopyBytes)
+						return err
+					}
+				}
+				base := i * nOrder
+				entries[i] = sortEntry{rowIdx: rIdx, keyBase: base}
+				row := rows[rIdx]
+				for k, oe := range orderExprs {
+					v := oe.Exec(row)
+					if (v.Kind == vec.KindString || v.Kind == vec.KindVariant) && len(v.Bytes) > 0 {
+						cp := make([]byte, len(v.Bytes))
+						copy(cp, v.Bytes)
+						v.Bytes = cp
+						strCopyBytes += int64(len(cp))
+						if err := acct.Add(int64(len(cp))); err != nil {
+							acct.Release(keyBytes + entryBytes + strCopyBytes)
+							return err
+						}
+					}
+					sortKeys[base+k] = v
+				}
+			}
+			cmpEntry := func(a, b sortEntry) int {
+				for k := 0; k < nOrder; k++ {
+					if c := exec.Compare(sortKeys[a.keyBase+k], sortKeys[b.keyBase+k], orderBy[k].Desc, orderBy[k].NullsFirst); c != 0 {
+						return c
+					}
+				}
+				return 0
+			}
+			if err := querysort.Stable(ctx, entries, cmpEntry); err != nil {
+				acct.Release(keyBytes + entryBytes + strCopyBytes)
+				return err
+			}
+			sortedKeys := make([]exec.Value, P*nOrder)
+			if err := acct.ReserveNow(keyBytes); err != nil {
+				acct.Release(keyBytes + entryBytes + strCopyBytes)
+				return err
+			}
+			for i, e := range entries {
+				part[i] = e.rowIdx
+				copy(sortedKeys[i*nOrder:(i+1)*nOrder], sortKeys[e.keyBase:e.keyBase+nOrder])
+			}
+			sortKeys = sortedKeys
+			acct.Release(keyBytes + entryBytes)
+
+			peerBytes := int64(P) * 16
+			if err := acct.ReserveNow(peerBytes); err != nil {
+				acct.Release(keyBytes + strCopyBytes)
+				return err
+			}
+			peerStart = make([]int, P)
+			peerEnd = make([]int, P)
+			for i := 0; i < P; {
+				j := i + 1
+				for j < P && peersEqual(sortKeys, i, j, nOrder, orderBy) {
+					j++
+				}
+				for k := i; k < j; k++ {
+					peerStart[k] = i
+					peerEnd[k] = j - 1
+				}
+				i = j
+			}
+			err := evalPartitionWindow(ctx, budget, acct, rows, part, funcs, aggFuncs, acc, &aggVals, &resultsBuf, &partArgsBuf, &partTimesBuf, frame, orderBy, sortKeys, peerStart, peerEnd)
+			acct.Release(keyBytes + peerBytes + strCopyBytes)
+			if err != nil {
+				return err
+			}
+			continue
+		}
+
+		// No ORDER BY: all rows in the partition are peers.
+		peerStart = make([]int, P)
+		peerEnd = make([]int, P)
+		for i := range peerEnd {
+			peerEnd[i] = P - 1
+		}
+		if err := evalPartitionWindow(ctx, budget, acct, rows, part, funcs, aggFuncs, acc, &aggVals, &resultsBuf, &partArgsBuf, &partTimesBuf, frame, orderBy, nil, peerStart, peerEnd); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func peersEqual(keys []exec.Value, i, j, nOrder int, orderBy []ir.SortKey) bool {
@@ -645,6 +736,9 @@ func evalPartitionWindow(
 	aggFuncs []pipeline.AggFunc,
 	acc *exec.Accumulator,
 	aggVals *[]exec.Value,
+	resultsBuf *[]event.Value,
+	partArgsBuf *[]exec.Value,
+	partTimesBuf *[]int64,
 	frame ir.Frame,
 	orderBy []ir.SortKey,
 	sortKeys []exec.Value,
@@ -653,15 +747,21 @@ func evalPartitionWindow(
 	P := len(part)
 	nOrder := len(orderBy)
 
-	// Buffer output values per function so no function mutates row fields read by a sibling function.
-	outBytes := int64(len(funcs)) * int64(P) * int64(unsafe.Sizeof(event.Value{}))
+	// Reuse a flat output buffer across partitions so no function mutates row
+	// fields read by a sibling function and per-partition allocations stay O(1).
+	needResults := len(funcs) * P
+	outBytes := int64(needResults) * int64(unsafe.Sizeof(event.Value{}))
 	if err := acct.ReserveNow(outBytes); err != nil {
 		return err
 	}
 	defer acct.Release(outBytes)
+	if cap(*resultsBuf) < needResults {
+		*resultsBuf = make([]event.Value, needResults)
+	}
+	flatResults := (*resultsBuf)[:needResults]
 	results := make([][]event.Value, len(funcs))
 	for fi := range funcs {
-		results[fi] = make([]event.Value, P)
+		results[fi] = flatResults[fi*P : (fi+1)*P]
 	}
 
 	// Precompute frame bounds [lo, hi] for row i.
@@ -717,17 +817,19 @@ func evalPartitionWindow(
 		out := results[fi]
 		switch wf.kind {
 		case winKindRowNumber:
-			for i := 0; i < P; i++ {
+			for i := range out {
 				out[i] = event.IntValue(int64(i + 1))
 			}
 		case winKindRank:
-			for i := 0; i < P; i++ {
-				out[i] = event.IntValue(int64(peerStart[i] + 1))
+			ps := peerStart[:len(out)]
+			for i := range out {
+				out[i] = event.IntValue(int64(ps[i] + 1))
 			}
 		case winKindDenseRank:
+			ps := peerStart[:len(out)]
 			var dr int64
-			for i := 0; i < P; i++ {
-				if i == 0 || peerStart[i] != peerStart[i-1] {
+			for i := range out {
+				if i == 0 || ps[i] != ps[i-1] {
 					dr++
 				}
 				out[i] = event.IntValue(dr)
@@ -832,8 +934,15 @@ func evalPartitionWindow(
 			return err
 		}
 		defer acct.Release(argBufBytes)
-		partArgs := make([]exec.Value, P*nAgg)
-		partTimes := make([]int64, P)
+		needArgs := P * nAgg
+		if cap(*partArgsBuf) < needArgs {
+			*partArgsBuf = make([]exec.Value, needArgs)
+		}
+		partArgs := (*partArgsBuf)[:needArgs]
+		if cap(*partTimesBuf) < P {
+			*partTimesBuf = make([]int64, P)
+		}
+		partTimes := (*partTimesBuf)[:P]
 		for i, rIdx := range part {
 			if i&1023 == 0 {
 				if err := budget.Check(ctx.Err()); err != nil {
