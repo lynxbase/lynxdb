@@ -7,9 +7,11 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"net"
 	"net/http"
@@ -302,6 +304,7 @@ type Client struct {
 	tlsServerName        string
 	pathStyle            bool
 	isCustomEndpoint     bool
+	isExpress            bool
 	useProxy             bool
 	anonymous            bool
 	requirePayloadSHA256 bool
@@ -412,7 +415,15 @@ func New(ctx context.Context, cfg Config) (*Client, error) {
 		maxCoalesceHoleRatio = objstore.DefaultMaxHoleRatio
 	}
 
-	addrInfo, err := resolveEndpointAddressing(bucket, cfg.Region, cfg.Endpoint, cfg.ForcePathStyle)
+	_, isExpressBucket := parseExpressBucketAZ(bucket)
+	isExpress := isExpressBucket || isExpressEndpoint(cfg.Endpoint)
+
+	region := strings.TrimSpace(cfg.Region)
+	if region == "" && isExpress {
+		region = fallbackRegion(cfg, cfg.Endpoint)
+	}
+
+	addrInfo, err := resolveEndpointAddressing(bucket, region, cfg.Endpoint, cfg.ForcePathStyle)
 	if err != nil {
 		return nil, err
 	}
@@ -433,7 +444,6 @@ func New(ctx context.Context, cfg Config) (*Client, error) {
 		nowFn:           nowFn,
 	})
 
-	region := strings.TrimSpace(cfg.Region)
 	if region == "" {
 		discovered, derr := discoverBucketRegion(ctx, pool, tr, addrInfo, bucket)
 		if derr == nil && discovered != "" {
@@ -500,6 +510,18 @@ func New(ctx context.Context, cfg Config) (*Client, error) {
 		rawPrefixPath = addrInfo.basePath + "/" + prefix
 	}
 
+	signer := NewS3Signer(region)
+	if isExpress && !anon {
+		signer = NewSigner(SignerOptions{
+			Service:              "s3express",
+			Region:               region,
+			DoubleEncodePath:     false,
+			NormalizePath:        false,
+			ExpressSessionHeader: true,
+		})
+		credsProv = newExpressSessionProvider(credsProv, region, addrInfo, bucket, pool, tr, nowFn)
+	}
+
 	c := &Client{
 		bucket:               bucket,
 		prefix:               prefix,
@@ -512,6 +534,7 @@ func New(ctx context.Context, cfg Config) (*Client, error) {
 		tlsServerName:        addrInfo.tlsServerName,
 		pathStyle:            addrInfo.pathStyle,
 		isCustomEndpoint:     addrInfo.isCustomEndpoint,
+		isExpress:            isExpress,
 		useProxy:             proxyURL != nil,
 		anonymous:            anon,
 		requirePayloadSHA256: cfg.RequirePayloadSHA256,
@@ -525,7 +548,7 @@ func New(ctx context.Context, cfg Config) (*Client, error) {
 		maxCoalesceHoleRatio: maxCoalesceHoleRatio,
 		nowFn:                nowFn,
 		credsProvider:        credsProv,
-		signer:               NewS3Signer(region),
+		signer:               signer,
 		pool:                 pool,
 		transport:            tr,
 		sched: newScheduler(schedulerOptions{
@@ -568,6 +591,24 @@ type endpointAddressing struct {
 func resolveEndpointAddressing(bucket, region, rawEndpoint string, forcePathStyle bool) (endpointAddressing, error) {
 	rawEndpoint = strings.TrimSpace(rawEndpoint)
 	if rawEndpoint == "" {
+		if azID, ok := parseExpressBucketAZ(bucket); ok {
+			reg := region
+			if reg == "" || reg == "auto" {
+				reg = "us-east-1"
+			}
+			host := "s3express-" + azID + "." + reg + ".amazonaws.com"
+			dialHost := bucket + "." + host
+			return endpointAddressing{
+				scheme:           "https",
+				endpointHost:     host,
+				dialHost:         dialHost,
+				dialPort:         "443",
+				hostHeader:       dialHost,
+				tlsServerName:    dialHost,
+				pathStyle:        false,
+				isCustomEndpoint: false,
+			}, nil
+		}
 		host := "s3.amazonaws.com"
 		if region != "" && region != "auto" {
 			host = "s3." + region + ".amazonaws.com"
@@ -621,7 +662,7 @@ func resolveEndpointAddressing(bucket, region, rawEndpoint string, forcePathStyl
 	// or dotted bucket names over HTTPS, or when force_path_style is true.
 	pathStyle := forcePathStyle || !isAWS || isIPOrLocal || (u.Scheme == "https" && strings.Contains(bucket, "."))
 	dialHost := host
-	if !pathStyle {
+	if !pathStyle && !strings.HasPrefix(strings.ToLower(host), strings.ToLower(bucket)+".") {
 		dialHost = bucket + "." + host
 	}
 	hostHdr := dialHost
@@ -1998,10 +2039,16 @@ func (c *Client) DeleteBatch(ctx context.Context, keys []string) error {
 	for off := 0; off < len(fullKeys); off += maxS3DeleteBatch {
 		end := min(off+maxS3DeleteBatch, len(fullKeys))
 		payload := encodeDeleteObjectsXML(fullKeys[off:end])
-		sumMD5 := md5.Sum(payload)
 		hdrs := http.Header{
 			"Content-Type": []string{"application/xml"},
-			"Content-MD5":  []string{base64.StdEncoding.EncodeToString(sumMD5[:])},
+		}
+		if c.isExpress {
+			var crcBytes [4]byte
+			binary.BigEndian.PutUint32(crcBytes[:], crc32.Checksum(payload, castagnoliTable))
+			hdrs["X-Amz-Checksum-Crc32c"] = []string{base64.StdEncoding.EncodeToString(crcBytes[:])}
+		} else {
+			sumMD5 := md5.Sum(payload)
+			hdrs["Content-MD5"] = []string{base64.StdEncoding.EncodeToString(sumMD5[:])}
 		}
 		payloadHash := UnsignedPayload
 		if !c.useUnsignedPayload() {

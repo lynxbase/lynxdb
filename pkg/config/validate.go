@@ -64,7 +64,7 @@ func (c *Config) Validate() error {
 	if err := c.Query.validate(); err != nil {
 		return err
 	}
-	if err := c.Ingest.validate(); err != nil {
+	if err := c.Ingest.validate(c.Storage.EffectiveObjectStore()); err != nil {
 		return err
 	}
 
@@ -353,7 +353,7 @@ func (q *QueryConfig) validate() error {
 	return nil
 }
 
-func (i *IngestConfig) validate() error {
+func (i *IngestConfig) validate(effObjStore ObjectStoreConfig) error {
 	if i.MaxBodySize < 1*KB {
 		return validationErr("ingest", "max_body_size", i.MaxBodySize.String(), "must be at least 1kb")
 	}
@@ -371,6 +371,40 @@ func (i *IngestConfig) validate() error {
 	}
 	if i.MaxIndexes < 0 {
 		return validationErr("ingest", "max_indexes", fmt.Sprintf("%d", i.MaxIndexes), "must not be negative (0 = unlimited)")
+	}
+	dur := strings.ToLower(strings.TrimSpace(i.Durability))
+	switch dur {
+	case "", "memory", "local_wal", "s3_durable":
+	default:
+		return validationErr("ingest", "durability", i.Durability, "must be memory, local_wal, or s3_durable")
+	}
+	if i.WAL.BatchBytes < 0 {
+		return validationErr("ingest", "wal.batch_bytes", i.WAL.BatchBytes.String(), "must not be negative (0 = automatic)")
+	}
+	if i.WAL.BatchBytes > 0 && i.WAL.BatchBytes < 1*KB {
+		return validationErr("ingest", "wal.batch_bytes", i.WAL.BatchBytes.String(), "must be 0 or at least 1kb")
+	}
+	if i.WAL.CommitInterval < 0 {
+		return validationErr("ingest", "wal.commit_interval", i.WAL.CommitInterval.String(), "must not be negative (0 = automatic)")
+	}
+	if i.WAL.SegmentBytes < 0 {
+		return validationErr("ingest", "wal.segment_bytes", i.WAL.SegmentBytes.String(), "must not be negative (0 = 64mb)")
+	}
+	if i.WAL.SegmentBytes > 0 && i.WAL.SegmentBytes < 64*KB {
+		return validationErr("ingest", "wal.segment_bytes", i.WAL.SegmentBytes.String(), "must be 0 or at least 64kb")
+	}
+	if i.WAL.S3Endpoint != "" {
+		rawEP := strings.TrimSpace(i.WAL.S3Endpoint)
+		if !strings.Contains(rawEP, "://") {
+			rawEP = "https://" + rawEP
+		}
+		u, err := url.Parse(rawEP)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.RawQuery != "" || u.Fragment != "" {
+			return validationErr("ingest", "wal.s3_endpoint", i.WAL.S3Endpoint, "must be a valid http(s)://host[:port] URL")
+		}
+	}
+	if dur == "s3_durable" && strings.TrimSpace(i.WAL.S3Bucket) == "" && strings.TrimSpace(effObjStore.URI) == "" {
+		return validationErr("ingest", "durability", i.Durability, "s3_durable requires ingest.wal.s3_bucket, storage.s3.bucket, or storage.object_store.uri")
 	}
 	if i.Limits.MaxCompressedBodyBytes < 1*KB {
 		return validationErr("ingest", "limits.max_compressed_body_bytes", i.Limits.MaxCompressedBodyBytes.String(), "must be at least 1kb")

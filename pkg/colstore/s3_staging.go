@@ -577,8 +577,9 @@ func (q *s3StagingQueue) drainItem(ctx context.Context, it *stagedItem) error {
 	}
 
 	seq, cerr := d.s3Manifest.Commit(ctx, manifest.CommitDelta{
-		Add:       []manifest.PartEntry{entry},
-		NextRunID: d.nextRun.Load(),
+		Add:             []manifest.PartEntry{entry},
+		WALWatermarkSeq: d.walWatermarkSeq.Load(),
+		NextRunID:       d.nextRun.Load(),
 	})
 	if cerr != nil {
 		if errors.Is(cerr, manifest.ErrFenced) {
@@ -667,11 +668,11 @@ func parseStagedSeq(name string) uint64 {
 	return seq
 }
 
-// commitS3 uploads added PartFiles to S3, warms L1/L2 caches write-through,
-// commits S3 LXMF v1 CAS (plus local LXMF v1 in hybrid mode), swaps lazy
-// remote handles into Table, and deletes temporary files. In s3_primary mode,
-// flush commits degrade to the local FIFO staging queue on S3 outage.
-func (d *Dir) commitS3(add []*PartFile, remove []*Handle, publish func(add, remove []*Handle) error) (handles []*Handle, err error) {
+// commitS3WithWAL uploads added PartFiles to S3, warms L1/L2 caches write-through,
+// commits S3 LXMF v1 CAS (plus local LXMF v1 in hybrid mode) with WALWatermarkSeq,
+// swaps lazy remote handles into Table, and deletes temporary files. In s3_primary
+// mode, flush commits degrade to the local FIFO staging queue on S3 outage.
+func (d *Dir) commitS3WithWAL(add []*PartFile, remove []*Handle, walFn walWatermarkFunc, publish func(add, remove []*Handle) error) (handles []*Handle, err error) {
 	ctx := context.Background()
 	stagedFallback := false
 	defer func() {
@@ -757,16 +758,36 @@ func (d *Dir) commitS3(add []*PartFile, remove []*Handle, publish func(add, remo
 		}
 	}
 
+	walWM := d.walWatermarkSeq.Load()
+	var walAbove []uint64
+	if walFn != nil {
+		newWM, newAbove := walFn()
+		if newWM > walWM {
+			walWM = newWM
+		}
+		for _, seq := range newAbove {
+			if seq > walWM {
+				walAbove = append(walAbove, seq)
+			}
+		}
+	}
+
 	var s3Seq uint64
 	if len(s3Entries) > 0 || len(s3Gone) > 0 {
 		if d.s3Manifest == nil {
 			d.mu.Unlock()
 			return nil, ErrS3Unavailable
 		}
+		var s3Exts []manifest.Extension
+		if len(walAbove) > 0 {
+			s3Exts = append(s3Exts, manifest.EncodeWALCommittedSeqs(walAbove))
+		}
 		seq, cerr := d.s3Manifest.Commit(ctx, manifest.CommitDelta{
-			Add:       s3Entries,
-			Remove:    s3Gone,
-			NextRunID: d.nextRun.Load(),
+			Add:             s3Entries,
+			Remove:          s3Gone,
+			WALWatermarkSeq: walWM,
+			NextRunID:       d.nextRun.Load(),
+			Extensions:      s3Exts,
 		})
 		if cerr != nil {
 			if errors.Is(cerr, manifest.ErrFenced) {
@@ -792,19 +813,23 @@ func (d *Dir) commitS3(add []*PartFile, remove []*Handle, publish func(add, remo
 		var exts []manifest.Extension
 		if s3Seq > 0 {
 			d.s3SyncSeq = s3Seq
-			exts = []manifest.Extension{manifest.EncodeS3SyncSeq(s3Seq)}
+			exts = append(exts, manifest.EncodeS3SyncSeq(s3Seq))
+		}
+		if len(walAbove) > 0 {
+			exts = append(exts, manifest.EncodeWALCommittedSeqs(walAbove))
 		}
 		rec := manifest.DeltaRecord{
-			Seq:           nextSeq,
-			ParentSeq:     d.seq,
-			WriterEpoch:   d.epoch,
-			WriterID:      d.writerID,
-			CommitNonce:   manifest.NewUUIDv7(),
-			CommittedAtMs: nowMs,
-			NextRunID:     d.nextRun.Load(),
-			Add:           s3Entries,
-			Remove:        allGone,
-			Extensions:    exts,
+			Seq:             nextSeq,
+			ParentSeq:       d.seq,
+			WriterEpoch:     d.epoch,
+			WriterID:        d.writerID,
+			CommitNonce:     manifest.NewUUIDv7(),
+			CommittedAtMs:   nowMs,
+			WALWatermarkSeq: walWM,
+			NextRunID:       d.nextRun.Load(),
+			Add:             s3Entries,
+			Remove:          allGone,
+			Extensions:      exts,
 		}
 		encoded, encErr := manifest.EncodeRecord(nil, &rec, false)
 		if encErr != nil {
@@ -820,6 +845,7 @@ func (d *Dir) commitS3(add []*PartFile, remove []*Handle, publish func(add, remo
 		d.seq = s3Seq
 		d.s3SyncSeq = s3Seq
 	}
+	d.applyWALStateLocked(walWM, walAbove)
 
 	handles = make([]*Handle, len(s3Entries))
 	refs := make([]*partFileRef, len(s3Entries))
@@ -928,8 +954,9 @@ func (d *Dir) CommitS3Offload(
 
 	// Step 3: Commit S3 LXMF v1 CAS adding remote PartEntries.
 	s3Seq, cerr := d.s3Manifest.Commit(ctx, manifest.CommitDelta{
-		Add:       s3Entries,
-		NextRunID: d.nextRun.Load(),
+		Add:             s3Entries,
+		WALWatermarkSeq: d.walWatermarkSeq.Load(),
+		NextRunID:       d.nextRun.Load(),
 	})
 	if cerr != nil {
 		if errors.Is(cerr, manifest.ErrFenced) {
@@ -966,16 +993,17 @@ func (d *Dir) CommitS3Offload(
 		}
 	}
 	rec := manifest.DeltaRecord{
-		Seq:           nextSeq,
-		ParentSeq:     d.seq,
-		WriterEpoch:   d.epoch,
-		WriterID:      d.writerID,
-		CommitNonce:   manifest.NewUUIDv7(),
-		CommittedAtMs: nowMs,
-		NextRunID:     d.nextRun.Load(),
-		Add:           s3Entries,
-		Remove:        localGone,
-		Extensions:    []manifest.Extension{manifest.EncodeS3SyncSeq(s3Seq)},
+		Seq:             nextSeq,
+		ParentSeq:       d.seq,
+		WriterEpoch:     d.epoch,
+		WriterID:        d.writerID,
+		CommitNonce:     manifest.NewUUIDv7(),
+		CommittedAtMs:   nowMs,
+		WALWatermarkSeq: d.walWatermarkSeq.Load(),
+		NextRunID:       d.nextRun.Load(),
+		Add:             s3Entries,
+		Remove:          localGone,
+		Extensions:      []manifest.Extension{manifest.EncodeS3SyncSeq(s3Seq)},
 	}
 	encoded, encErr := manifest.EncodeRecord(nil, &rec, false)
 	if encErr != nil {

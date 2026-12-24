@@ -159,11 +159,22 @@ func memoryBlock(b *shred.Batch, key, noWords []string) (*Handle, error) {
 // publishFlush exchanges the buffers for their disk parts under the same
 // lock as pinBuffers. File and manifest I/O precede the exchange.
 func (s *Store) publishFlush(rec *flushRecord, files []*PartFile) error {
-	_, err := s.dir.commit(files, nil, func(add, remove []*Handle) error {
+	var walFn walWatermarkFunc
+	if rec.maxWALSeq > 0 || len(rec.walSeqs) > 0 {
+		walFn = func() (uint64, []uint64) {
+			s.takeMu.Lock()
+			defer s.takeMu.Unlock()
+			return s.computeFlushWALWatermarkLocked(rec)
+		}
+	}
+	_, err := s.dir.commitWithWAL(files, nil, walFn, func(add, remove []*Handle) error {
 		s.takeMu.Lock()
 		defer s.takeMu.Unlock()
 		if err := s.Table().Apply(add, remove); err != nil {
 			return err
+		}
+		if rec.maxWALSeq > s.committedMaxWALSeq {
+			s.committedMaxWALSeq = rec.maxWALSeq
 		}
 		s.forgetFlush(rec)
 		return nil
@@ -171,10 +182,49 @@ func (s *Store) publishFlush(rec *flushRecord, files []*PartFile) error {
 	return err
 }
 
+func (s *Store) computeFlushWALWatermarkLocked(rec *flushRecord) (uint64, []uint64) {
+	minUncommitted := s.minUncommittedWALSeqLocked(rec)
+	if s.opts.MinPendingWALSeq != nil {
+		if mp := s.opts.MinPendingWALSeq(); mp > 0 {
+			minUncommitted = minPosSeq(minUncommitted, mp)
+		}
+	}
+	candidate := max(s.committedMaxWALSeq, rec.maxWALSeq)
+	wm := s.dir.WALWatermarkSeq()
+	if minUncommitted == 0 {
+		if candidate > wm {
+			wm = candidate
+		}
+		return wm, nil
+	}
+	if safe := min(candidate, minUncommitted-1); safe > wm {
+		wm = safe
+	}
+	// Only emit sparse committed seqs when an out-of-order flush committed
+	// entries strictly above the conservative watermark.
+	if rec.maxWALSeq <= wm {
+		return wm, nil
+	}
+	var above []uint64
+	for _, seq := range rec.walSeqs {
+		if seq <= wm {
+			continue
+		}
+		if s.opts.IsPendingWALSeq != nil && s.opts.IsPendingWALSeq(seq) {
+			continue
+		}
+		if s.hasUncommittedWALSeqLocked(seq, rec) {
+			continue
+		}
+		above = append(above, seq)
+	}
+	return wm, above
+}
+
 func (s *Store) forgetFlush(rec *flushRecord) {
 	i := slices.Index(s.reading, rec)
 	s.reading = slices.Delete(s.reading, i, i+1)
-	rec.batches, rec.view = nil, nil
+	rec.batches, rec.view, rec.walSeqs = nil, nil, nil
 }
 
 // committedSnapshot returns a disk snapshot if it covers all appends at

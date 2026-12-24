@@ -120,7 +120,79 @@ const (
 	// sort-key bounds for 0-GET cold range-overlap compaction pruning.
 	// Even tag (bit0 == 0) keeps LXMF v1 forward-compatible with older readers.
 	ExtTagPartKeyBounds uint64 = 6
+	// ExtTagWALCommittedSeqs carries the small sorted set of WAL sequence numbers
+	// already committed in this index strictly above WALWatermarkSeq when an
+	// out-of-order flush commits ahead of an older in-flight WAL record.
+	// Even tag (bit0 == 0) keeps LXMF v1 forward-compatible with older readers.
+	ExtTagWALCommittedSeqs uint64 = 8
 )
+
+// EncodeWALCommittedSeqs encodes seqs as delta-uvarints in an optional LXMF v1
+// extension so crash replay skips already-committed out-of-order WAL records.
+func EncodeWALCommittedSeqs(seqs []uint64) Extension {
+	if len(seqs) == 0 {
+		return Extension{}
+	}
+	sorted := make([]uint64, len(seqs))
+	copy(sorted, seqs)
+	for i := 1; i < len(sorted); i++ {
+		v := sorted[i]
+		j := i - 1
+		for j >= 0 && sorted[j] > v {
+			sorted[j+1] = sorted[j]
+			j--
+		}
+		sorted[j+1] = v
+	}
+	buf := make([]byte, 0, len(sorted)*2+4)
+	var prev uint64
+	for i, s := range sorted {
+		if i > 0 && s == prev {
+			continue
+		}
+		if i == 0 {
+			buf = binary.AppendUvarint(buf, s)
+		} else {
+			buf = binary.AppendUvarint(buf, s-prev)
+		}
+		prev = s
+	}
+	return Extension{Tag: ExtTagWALCommittedSeqs, Value: buf}
+}
+
+// DecodeWALCommittedSeqs extracts all committed WAL sequence numbers strictly
+// greater than watermark from ExtTagWALCommittedSeqs extensions.
+func DecodeWALCommittedSeqs(exts []Extension, watermark uint64) map[uint64]struct{} {
+	var out map[uint64]struct{}
+	for _, ext := range exts {
+		if ext.Tag != ExtTagWALCommittedSeqs || len(ext.Value) == 0 {
+			continue
+		}
+		b := ext.Value
+		var cur uint64
+		first := true
+		for len(b) > 0 {
+			v, n := binary.Uvarint(b)
+			if n <= 0 {
+				break
+			}
+			b = b[n:]
+			if first {
+				cur = v
+				first = false
+			} else {
+				cur += v
+			}
+			if cur > watermark {
+				if out == nil {
+					out = make(map[uint64]struct{}, 4)
+				}
+				out[cur] = struct{}{}
+			}
+		}
+	}
+	return out
+}
 
 // EncodeS3SyncSeq builds the optional TLV extension recording s3Seq in a local
 // hybrid manifest record.

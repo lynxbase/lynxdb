@@ -254,13 +254,14 @@ func (s *Signer) appendSignedWireGetRange(
 	b = append(b, amzDate...)
 	b = append(b, '\n')
 	if creds.SessionToken != "" {
-		b = append(b, "x-amz-security-token:"...)
+		b = append(b, s.sessionHeaderLower()...)
+		b = append(b, ':')
 		b = append(b, creds.SessionToken...)
 		b = append(b, '\n')
 	}
 	b = append(b, '\n')
 
-	signedHdrs := signedHeadersForGetRange(ifMatchHeader != "", creds.SessionToken != "")
+	signedHdrs := s.signedHeadersForGetRange(ifMatchHeader != "", creds.SessionToken != "")
 	b = append(b, signedHdrs...)
 	b = append(b, '\n')
 	b = append(b, payloadHash...)
@@ -304,7 +305,9 @@ func (s *Signer) appendSignedWireGetRange(
 		b = append(b, ifMatchHeader...)
 	}
 	if creds.SessionToken != "" {
-		b = append(b, "\r\nX-Amz-Security-Token: "...)
+		b = append(b, "\r\n"...)
+		b = append(b, s.sessionHeaderName()...)
+		b = append(b, ": "...)
 		b = append(b, creds.SessionToken...)
 	}
 	b = append(b, "\r\nAuthorization: "...)

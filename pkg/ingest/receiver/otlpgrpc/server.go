@@ -14,6 +14,7 @@ import (
 	"github.com/lynxbase/lynxdb/internal/panicerr"
 	"github.com/lynxbase/lynxdb/pkg/colstore"
 	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
+	"github.com/lynxbase/lynxdb/pkg/colstore/wal"
 	"github.com/lynxbase/lynxdb/pkg/ingest/receiver/otlpcommon"
 	logscollector "go.opentelemetry.io/proto/otlp/collector/logs/v1"
 	"google.golang.org/grpc"
@@ -224,7 +225,6 @@ func (s *logsService) Export(ctx context.Context, req *logscollector.ExportLogsS
 		start := time.Now()
 		defer func() { observe(time.Since(start)) }()
 	}
-
 	router := s.receiver.router.Load()
 	headerIdx, err := extractGRPCMetadataIndex(ctx, router)
 	if err != nil {
@@ -233,7 +233,15 @@ func (s *logsService) Export(ctx context.Context, req *logscollector.ExportLogsS
 	if headerIdx != "" && s.receiver.cfg.AuthorizeIndex != nil && !s.receiver.cfg.AuthorizeIndex(ctx, headerIdx) {
 		return nil, status.Errorf(codes.PermissionDenied, "the API key is not authorized for index %s", headerIdx)
 	}
-
+	if md, ok := metadata.FromIncomingContext(ctx); ok {
+		if vals := md.Get("x-lynxdb-durability"); len(vals) > 0 && vals[0] != "" {
+			d, err := wal.ParseDurability(vals[0])
+			if err != nil {
+				return nil, status.Error(codes.InvalidArgument, err.Error())
+			}
+			ctx = wal.WithDurability(ctx, d)
+		}
+	}
 	var batchBuf [1]otlpcommon.IndexBatch
 	mapOpts := otlpcommon.MapOptions{
 		Shred: shred.Options{
@@ -283,7 +291,8 @@ func (s *logsService) Export(ctx context.Context, req *logscollector.ExportLogsS
 			if errors.Is(err, colstore.ErrIngestBufferFull) {
 				return nil, status.Error(codes.ResourceExhausted, err.Error())
 			}
-			if colstore.IsDiskFull(err) || errors.Is(err, colstore.ErrClosed) {
+			if colstore.IsDiskFull(err) || errors.Is(err, colstore.ErrClosed) ||
+				errors.Is(err, wal.ErrUnavailable) || errors.Is(err, wal.ErrFenced) {
 				return nil, status.Error(codes.Unavailable, err.Error())
 			}
 			return nil, status.Error(codes.Internal, err.Error())

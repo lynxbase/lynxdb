@@ -101,6 +101,15 @@
 #   max_buffer_bytes: 0              # Max combined ingest buffer memory across all indexes (0 = auto: 15% of effective memory)
 #   buffer_wait_timeout: 5s          # Max wait for ingest buffer headroom before 429 (0 = reject immediately)
 #   max_indexes: 0                   # Optional safety cap on total indexes (0 = unlimited)
+#   durability: memory               # Default ingest durability: memory, local_wal, or s3_durable
+#   wal:
+#     batch_bytes: 0                 # Group-commit uncompressed threshold (0 = auto: 1mb local_wal, 4mb S3, 2mb S3EOZ)
+#     commit_interval: 0s            # Group-commit max wait (0 = auto: 5ms local_wal, 250ms S3, 50ms S3EOZ)
+#     segment_bytes: 64mb            # Local WAL segment file rotation size
+#     s3_bucket: ""                  # Optional S3 or S3 Express One Zone bucket for s3_durable WAL
+#     s3_endpoint: ""                # Optional custom endpoint (e.g. S3 Express One Zone AZ endpoint)
+#     s3_region: ""                  # Optional AWS region for the WAL S3 bucket
+#     s3_prefix: ""                  # Optional key prefix ahead of _wal/
 #   es_compat:
 #     enabled: true                  # Enable drop-in Elasticsearch shipper endpoints
 #     advertised_version: 8.15.0     # Version shown to Filebeat/Fluent Bit/Vector

@@ -28,6 +28,7 @@ const (
 	ErrCodeShuttingDown        ErrorCode = "SHUTTING_DOWN"
 	ErrCodeWriterFenced        ErrorCode = "WRITER_FENCED"
 	ErrCodeS3Unavailable       ErrorCode = "S3_UNAVAILABLE"
+	ErrCodeWALUnavailable      ErrorCode = "WAL_UNAVAILABLE"
 	ErrCodeAuthRequired        ErrorCode = "AUTH_REQUIRED"
 	ErrCodeInvalidToken        ErrorCode = "INVALID_TOKEN"
 	ErrCodeForbidden           ErrorCode = "FORBIDDEN"

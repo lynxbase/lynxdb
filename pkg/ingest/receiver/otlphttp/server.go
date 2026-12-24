@@ -18,6 +18,7 @@ import (
 
 	"github.com/lynxbase/lynxdb/pkg/colstore"
 	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
+	"github.com/lynxbase/lynxdb/pkg/colstore/wal"
 	"github.com/lynxbase/lynxdb/pkg/ingest/limits"
 	"github.com/lynxbase/lynxdb/pkg/ingest/receiver/otlpcommon"
 	logscollector "go.opentelemetry.io/proto/otlp/collector/logs/v1"
@@ -196,6 +197,11 @@ func (r *Receiver) handleLogs(w http.ResponseWriter, req *http.Request) {
 			return
 		}
 	}
+	submitCtx, durErr := parseOTLPHTTPDurability(req)
+	if durErr != nil {
+		http.Error(w, durErr.Error(), http.StatusBadRequest)
+		return
+	}
 
 	var export logscollector.ExportLogsServiceRequest
 	bytes, ok := decodeRequest(w, req, encoding, &export)
@@ -253,7 +259,7 @@ func (r *Receiver) handleLogs(w http.ResponseWriter, req *http.Request) {
 	var accepted, refused int
 	var submitReason string
 	for _, ib := range batches {
-		res, err := r.submit(req.Context(), ib.Index, ib.Batch)
+		res, err := r.submit(submitCtx, ib.Index, ib.Batch)
 		if err != nil {
 			var bufFull *colstore.IngestBufferFullError
 			if errors.As(err, &bufFull) {
@@ -474,4 +480,33 @@ func requestEncoding(req *http.Request) (string, bool) {
 	default:
 		return "unsupported", true
 	}
+}
+
+func parseOTLPHTTPDurability(req *http.Request) (context.Context, error) {
+	ctx := req.Context()
+	if q := strings.TrimSpace(req.URL.Query().Get("durability")); q != "" {
+		d, err := wal.ParseDurability(q)
+		if err != nil {
+			return ctx, err
+		}
+		return wal.WithDurability(ctx, d), nil
+	}
+	if h := strings.TrimSpace(req.Header.Get("X-LynxDB-Durability")); h != "" {
+		d, err := wal.ParseDurability(h)
+		if err != nil {
+			return ctx, err
+		}
+		return wal.WithDurability(ctx, d), nil
+	}
+	if ack := strings.ToLower(strings.TrimSpace(req.Header.Get("X-Ack"))); ack != "" {
+		switch ack {
+		case "stored":
+			return wal.WithDurability(ctx, wal.DurabilityLocalWAL), nil
+		case "memory":
+			return wal.WithDurability(ctx, wal.DurabilityMemory), nil
+		default:
+			return ctx, fmt.Errorf("invalid X-Ack value %q (want stored or memory)", ack)
+		}
+	}
+	return ctx, nil
 }

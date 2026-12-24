@@ -293,6 +293,8 @@ type IngestConfig struct {
 	MaxBufferBytes    ByteSize           `yaml:"max_buffer_bytes"    json:"max_buffer_bytes"`
 	BufferWaitTimeout Duration           `yaml:"buffer_wait_timeout" json:"buffer_wait_timeout"`
 	MaxIndexes        int                `yaml:"max_indexes"         json:"max_indexes"`
+	Durability        string             `yaml:"durability"          json:"durability"`
+	WAL               WALConfig          `yaml:"wal"                 json:"wal"`
 	ESCompat          ESCompatConfig     `yaml:"es_compat" json:"es_compat"`
 	OTLP              OTLPConfig         `yaml:"otlp" json:"otlp"`
 	SplunkHEC         SplunkHECConfig    `yaml:"splunk_hec" json:"splunk_hec"`
@@ -304,6 +306,18 @@ type IngestConfig struct {
 	// sourcetype, level, index), leaving all other data in _raw for query-time
 	// extraction via rex or spath. Reduces ingest CPU by ~30-40%.
 	Mode string `yaml:"mode" json:"mode"`
+}
+
+// WALConfig holds group-committed Write-Ahead Log parameters for local_wal
+// and s3_durable ingest durability modes.
+type WALConfig struct {
+	BatchBytes     ByteSize `yaml:"batch_bytes"     json:"batch_bytes"`
+	CommitInterval Duration `yaml:"commit_interval" json:"commit_interval"`
+	SegmentBytes   ByteSize `yaml:"segment_bytes"   json:"segment_bytes"`
+	S3Bucket       string   `yaml:"s3_bucket"       json:"s3_bucket"`
+	S3Endpoint     string   `yaml:"s3_endpoint"     json:"s3_endpoint"`
+	S3Region       string   `yaml:"s3_region"       json:"s3_region"`
+	S3Prefix       string   `yaml:"s3_prefix"       json:"s3_prefix"`
 }
 
 type IngestLimitsConfig struct {
@@ -429,7 +443,11 @@ func DefaultConfig() *Config {
 			MaxLineBytes:      1 << 20, // 1 MB
 			MaxBufferBytes:    0,       // auto: 15% of effective memory
 			BufferWaitTimeout: Duration(5 * time.Second),
-			MaxIndexes:        0, // unlimited
+			MaxIndexes:        0,        // unlimited
+			Durability:        "memory", // zero WAL overhead unless opted in
+			WAL: WALConfig{
+				SegmentBytes: 64 * MB,
+			},
 			ESCompat: ESCompatConfig{
 				Enabled:           true,
 				AdvertisedVersion: "8.15.0",

@@ -146,6 +146,43 @@ func TestLXMFCodecExtensionsOptionalVsMandatory(t *testing.T) {
 	}
 }
 
+func TestLXMFCodecWALCommittedSeqsRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	rec := DeltaRecord{
+		Seq:             1,
+		WriterEpoch:     1,
+		WALWatermarkSeq: 100,
+		Extensions:      []Extension{EncodeWALCommittedSeqs([]uint64{105, 102, 105, 110})},
+	}
+	raw, err := EncodeRecord(nil, &rec, false)
+	if err != nil {
+		t.Fatalf("EncodeRecord: %v", err)
+	}
+	got, err := DecodeRecord(raw)
+	if err != nil {
+		t.Fatalf("DecodeRecord: %v", err)
+	}
+	above := DecodeWALCommittedSeqs(got.Extensions, got.WALWatermarkSeq)
+	for _, want := range []uint64{102, 105, 110} {
+		if _, ok := above[want]; !ok {
+			t.Fatalf("decoded WAL committed seqs %v missing %d", above, want)
+		}
+	}
+	if len(above) != 3 {
+		t.Fatalf("decoded WAL committed seqs len = %d want 3 (%v)", len(above), above)
+	}
+
+	snap, _, _, err := ParseLog(raw)
+	if err != nil {
+		t.Fatalf("ParseLog: %v", err)
+	}
+	aboveSnap := DecodeWALCommittedSeqs(snap.Extensions, snap.WALWatermarkSeq)
+	if len(aboveSnap) != 3 {
+		t.Fatalf("ParseLog WAL committed seqs = %v want 3 entries", aboveSnap)
+	}
+}
+
 func TestLXMFCodecBitFlipCorruptionDetection(t *testing.T) {
 	t.Parallel()
 

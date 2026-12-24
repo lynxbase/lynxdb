@@ -57,6 +57,14 @@ type PrometheusMetrics struct {
 	ingestOTLPRequestBytes     prometheus.Histogram
 	ingestListenerUp           *prometheus.GaugeVec
 	decompressionRejectedTotal *prometheus.CounterVec
+
+	walCommitDuration    *prometheus.HistogramVec
+	walCommitRecords     *prometheus.HistogramVec
+	walBytesWritten      *prometheus.CounterVec
+	walRawBytes          *prometheus.CounterVec
+	walS3PutsTotal       prometheus.Counter
+	walErrorsTotal       *prometheus.CounterVec
+	walSegmentsTruncated *prometheus.CounterVec
 }
 
 // NewPrometheusMetrics creates and registers all LynxDB Prometheus metrics.
@@ -218,6 +226,36 @@ func NewPrometheusMetrics() *PrometheusMetrics {
 			Name: "lynxdb_ingest_decompression_rejected_total",
 			Help: "Total shipper ingest requests rejected by compressed or decompressed body limits.",
 		}, []string{"stage", "encoding"}),
+		walCommitDuration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
+			Name:    "lynxdb_wal_commit_duration_seconds",
+			Help:    "Group-commit latency for durable WAL frames by mode.",
+			Buckets: prometheus.ExponentialBuckets(0.0005, 2, 16), // 0.5ms to 16s
+		}, []string{"mode"}),
+		walCommitRecords: prometheus.NewHistogramVec(prometheus.HistogramOpts{
+			Name:    "lynxdb_wal_commit_records",
+			Help:    "Number of ingest records coalesced per WAL group-commit frame.",
+			Buckets: prometheus.ExponentialBuckets(1, 2, 12), // 1 to 2048
+		}, []string{"mode"}),
+		walBytesWritten: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "lynxdb_wal_bytes_written_total",
+			Help: "Total compressed LXWL frame bytes written to WAL storage by mode.",
+		}, []string{"mode"}),
+		walRawBytes: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "lynxdb_wal_raw_bytes_total",
+			Help: "Total uncompressed WAL payload bytes written by mode.",
+		}, []string{"mode"}),
+		walS3PutsTotal: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "lynxdb_wal_s3_puts_total",
+			Help: "Total S3 PutIfNoneMatch requests issued by the shared S3 WAL.",
+		}),
+		walErrorsTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "lynxdb_wal_errors_total",
+			Help: "Total failed WAL group-commit attempts by mode.",
+		}, []string{"mode"}),
+		walSegmentsTruncated: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "lynxdb_wal_segments_truncated_total",
+			Help: "Total WAL segments deleted after watermark advancement by mode.",
+		}, []string{"mode"}),
 	}
 
 	reg.MustRegister(
@@ -263,6 +301,13 @@ func NewPrometheusMetrics() *PrometheusMetrics {
 		pm.ingestOTLPRequestBytes,
 		pm.ingestListenerUp,
 		pm.decompressionRejectedTotal,
+		pm.walCommitDuration,
+		pm.walCommitRecords,
+		pm.walBytesWritten,
+		pm.walRawBytes,
+		pm.walS3PutsTotal,
+		pm.walErrorsTotal,
+		pm.walSegmentsTruncated,
 	)
 
 	return pm
@@ -322,6 +367,35 @@ func (pm *PrometheusMetrics) ObserveIngestBufferWait(wait time.Duration) {
 // ObserveIngestRejected counts an ingest request rejected for reason (such as "buffer_full").
 func (pm *PrometheusMetrics) ObserveIngestRejected(reason string) {
 	pm.ingestRejectedTotal.WithLabelValues(reason).Inc()
+}
+
+// ObserveWALCommit records one durable WAL group-commit frame.
+func (pm *PrometheusMetrics) ObserveWALCommit(mode string, elapsed time.Duration, records int, rawBytes, compressedBytes int64, s3Puts int) {
+	pm.walCommitDuration.WithLabelValues(mode).Observe(elapsed.Seconds())
+	if records > 0 {
+		pm.walCommitRecords.WithLabelValues(mode).Observe(float64(records))
+	}
+	if rawBytes > 0 {
+		pm.walRawBytes.WithLabelValues(mode).Add(float64(rawBytes))
+	}
+	if compressedBytes > 0 {
+		pm.walBytesWritten.WithLabelValues(mode).Add(float64(compressedBytes))
+	}
+	if s3Puts > 0 {
+		pm.walS3PutsTotal.Add(float64(s3Puts))
+	}
+}
+
+// ObserveWALError counts one failed WAL commit attempt.
+func (pm *PrometheusMetrics) ObserveWALError(mode string) {
+	pm.walErrorsTotal.WithLabelValues(mode).Inc()
+}
+
+// ObserveWALTruncate counts deleted WAL segments after watermark advancement.
+func (pm *PrometheusMetrics) ObserveWALTruncate(mode string, segments int) {
+	if segments > 0 {
+		pm.walSegmentsTruncated.WithLabelValues(mode).Add(float64(segments))
+	}
 }
 
 // RecordQuery records the duration of a finished query and, when it failed,

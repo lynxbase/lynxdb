@@ -78,6 +78,15 @@ type Config struct {
 	UploadPool *mem.BytePool
 	// UploadFile optionally overrides part uploads (e.g. paced StorageIOBudget).
 	UploadFile colstore.UploadFileFunc
+	// MinPendingWALSeq, when set, returns the lowest WAL sequence number
+	// durable in the shared WAL for index that has not yet finished applying.
+	MinPendingWALSeq func(index string) uint64
+	// IsPendingWALSeq, when set, reports whether seq for index is still in
+	// flight between WAL commit and shard append.
+	IsPendingWALSeq func(index string, seq uint64) bool
+	// OnWALSeqBuffered, when set, is called under the append shard lock once
+	// the final piece of seq is buffered in index's store.
+	OnWALSeqBuffered func(index string, seq uint64)
 }
 
 // ErrClosed reports the use of a database after Close.
@@ -467,6 +476,21 @@ func (db *DB) openAt(index, dirName string) (*colstore.Store, Settings, error) {
 		opts.Logger = db.logger()
 	}
 	opts.StoreID = index
+	if db.cfg.MinPendingWALSeq != nil {
+		idxName := index
+		minFn := db.cfg.MinPendingWALSeq
+		opts.MinPendingWALSeq = func() uint64 { return minFn(idxName) }
+	}
+	if db.cfg.IsPendingWALSeq != nil {
+		idxName := index
+		isFn := db.cfg.IsPendingWALSeq
+		opts.IsPendingWALSeq = func(seq uint64) bool { return isFn(idxName, seq) }
+	}
+	if db.cfg.OnWALSeqBuffered != nil {
+		idxName := index
+		bufFn := db.cfg.OnWALSeqBuffered
+		opts.OnWALSeqBuffered = func(seq uint64) { bufFn(idxName, seq) }
+	}
 	if db.cfg.ColdLocalDir != "" {
 		opts.ColdDir = db.coldIndexDir(settings.IndexID)
 	}
@@ -1037,16 +1061,24 @@ func (db *DB) AppendRows(index string, lines []byte, in colstore.Intake) (colsto
 // AppendRowsContext is AppendRows honoring ctx cancellation while waiting for
 // index creation or shared IngestBudget headroom.
 func (db *DB) AppendRowsContext(ctx context.Context, index string, lines []byte, in colstore.Intake) (colstore.Appended, error) {
+	return db.AppendRowsWithSeq(ctx, index, lines, 0, in, 0)
+}
+
+// AppendRowsWithSeq is AppendRowsContext with an explicit arrival timestamp at
+// (0 uses current time) and WAL sequence tag walSeq (0 disables WAL tracking).
+func (db *DB) AppendRowsWithSeq(ctx context.Context, index string, lines []byte, at int64, in colstore.Intake, walSeq uint64) (colstore.Appended, error) {
 	s, retention, err := db.forWrite(ctx, index)
 	if err != nil {
 		return colstore.Appended{Unprocessed: colstore.UnprocessedLines(lines)}, err
 	}
-	at := time.Now().UnixNano()
+	if at == 0 {
+		at = time.Now().UnixNano()
+	}
 	if in.Since == 0 && retention > 0 {
 		in.Since = at - int64(retention)
 	}
 	if s != nil {
-		done, err := s.AppendRowsContext(ctx, lines, at, in)
+		done, err := s.AppendRowsWithSeq(ctx, lines, at, in, walSeq)
 		s.RecordIngest(done.IngestTotals(len(lines)))
 		return done, err
 	}
@@ -1066,7 +1098,7 @@ func (db *DB) AppendRowsContext(ctx context.Context, index string, lines []byte,
 	if err != nil {
 		return colstore.Appended{Unprocessed: colstore.UnprocessedLines(lines)}, err
 	}
-	done, err := s.AppendRowsContext(ctx, rest, at, in)
+	done, err := s.AppendRowsWithSeq(ctx, rest, at, in, walSeq)
 	done.Rejected += skipped.Rejected
 	done.Expired += skipped.Expired
 	s.RecordIngest(done.IngestTotals(len(lines)))
@@ -1077,6 +1109,12 @@ func (db *DB) AppendRowsContext(ctx context.Context, index string, lines []byte,
 // AppendBatchContext adds the rows of b to index, creating the index only when
 // at least one row survives retention.
 func (db *DB) AppendBatchContext(ctx context.Context, index string, b *shred.Batch) (colstore.Appended, error) {
+	return db.AppendBatchWithSeq(ctx, index, b, 0, 0)
+}
+
+// AppendBatchWithSeq is AppendBatchContext with an explicit retention cutoff
+// since (0 computes from index retention) and WAL sequence tag walSeq.
+func (db *DB) AppendBatchWithSeq(ctx context.Context, index string, b *shred.Batch, since int64, walSeq uint64) (colstore.Appended, error) {
 	if b == nil || b.Rows == 0 {
 		return colstore.Appended{}, nil
 	}
@@ -1084,12 +1122,11 @@ func (db *DB) AppendBatchContext(ctx context.Context, index string, b *shred.Bat
 	if err != nil {
 		return colstore.Appended{Unprocessed: int64(b.Rows)}, err
 	}
-	var since int64
-	if retention > 0 {
+	if since == 0 && retention > 0 {
 		since = time.Now().UnixNano() - int64(retention)
 	}
 	if s != nil {
-		done, err := s.AppendBatchContext(ctx, b, since)
+		done, err := s.AppendBatchWithSeq(ctx, b, since, walSeq)
 		s.RecordIngest(done.IngestTotals(b.Bytes))
 		return done, err
 	}
@@ -1110,10 +1147,115 @@ func (db *DB) AppendBatchContext(ctx context.Context, index string, b *shred.Bat
 	if err != nil {
 		return colstore.Appended{Unprocessed: int64(b.Rows)}, err
 	}
-	done, err := s.AppendBatchContext(ctx, b, since)
+	done, err := s.AppendBatchWithSeq(ctx, b, since, walSeq)
 	s.RecordIngest(done.IngestTotals(b.Bytes))
 
 	return done, err
+}
+
+// ValidateIndexName reports whether index is a valid index name.
+func (db *DB) ValidateIndexName(index string) error {
+	if !validIndex(index) {
+		return fmt.Errorf("%w: %q", ErrIndexName, index)
+	}
+	return nil
+}
+
+// CanWriteIndex checks cheap admission invariants (index name, closed,
+// unavailable, max_indexes) before committing a record to the WAL.
+func (db *DB) CanWriteIndex(index string) error {
+	if !validIndex(index) {
+		return fmt.Errorf("%w: %q", ErrIndexName, index)
+	}
+	if err := db.unavailable[index]; err != nil {
+		return err
+	}
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+	if db.closed {
+		return ErrClosed
+	}
+	if db.stores[index] != nil {
+		return nil
+	}
+	if limit := db.maxIndexes.Load(); limit > 0 && int64(len(db.stores)+len(db.creating)) >= limit {
+		return fmt.Errorf("%w (%d)", ErrMaxIndexes, limit)
+	}
+	return nil
+}
+
+// ResolveRetentionSince computes the effective retention cutoff timestamp (Unix
+// nanos) for index at arrival time at, or 0 if retention is disabled.
+func (db *DB) ResolveRetentionSince(index string, at int64) int64 {
+	db.mu.RLock()
+	var retention time.Duration
+	if st, ok := db.settings[index]; ok {
+		retention = st.EffectiveRetention(db.cfg.Retention)
+	} else {
+		retention = db.cfg.Retention
+	}
+	db.mu.RUnlock()
+	if retention <= 0 {
+		return 0
+	}
+	return at - int64(retention)
+}
+
+// ShredOptions returns the NDJSON shredder options and partition width (in
+// nanoseconds) for an existing open index so durable ingest can overlap pure-CPU
+// shredding with background WAL fdatasync or S3 PUT.
+func (db *DB) ShredOptions(index string) (shred.Options, int64, bool) {
+	s, err := db.store(index)
+	if err != nil || s == nil {
+		return shred.Options{}, 0, false
+	}
+	opts, width := s.ShredOptions()
+	return opts, width, true
+}
+
+// WALWatermarkSeq returns the committed WALWatermarkSeq for index (0 if index
+// does not exist).
+func (db *DB) WALWatermarkSeq(index string) uint64 {
+	s, err := db.store(index)
+	if err != nil || s == nil {
+		return 0
+	}
+	return s.WALWatermarkSeq()
+}
+
+// IsWALSeqCommitted reports whether seq is already durably committed in index's
+// LXMF v1 manifest (false if index does not exist).
+func (db *DB) IsWALSeqCommitted(index string, seq uint64) bool {
+	s, err := db.store(index)
+	if err != nil || s == nil {
+		return false
+	}
+	return s.IsWALSeqCommitted(seq)
+}
+
+// MaxCommittedWALSeq returns the highest WAL sequence number committed across
+// all open indexes, used to initialize monotonic WAL sequences after restart.
+func (db *DB) MaxCommittedWALSeq() uint64 {
+	var best uint64
+	for _, s := range db.all() {
+		if seq := s.MaxCommittedWALSeq(); seq > best {
+			best = seq
+		}
+	}
+	return best
+}
+
+// MinUncommittedWALSeq returns the lowest WAL sequence number currently
+// buffered, unwritten, or in-flight in a flush across all open indexes (0 if none).
+func (db *DB) MinUncommittedWALSeq() uint64 {
+	var best uint64
+	for _, s := range db.all() {
+		seq := s.MinUncommittedWALSeq()
+		if seq > 0 && (best == 0 || seq < best) {
+			best = seq
+		}
+	}
+	return best
 }
 
 // RecordIngest attributes events refused before admission to an existing

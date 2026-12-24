@@ -21,6 +21,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
 	"github.com/lynxbase/lynxdb/pkg/colstore/tier"
 	"github.com/lynxbase/lynxdb/pkg/colstore/variant"
+	"github.com/lynxbase/lynxdb/pkg/colstore/wal"
 	"github.com/lynxbase/lynxdb/pkg/engine/columnar"
 	"github.com/lynxbase/lynxdb/pkg/ir"
 	"github.com/lynxbase/lynxdb/pkg/mem"
@@ -194,7 +195,31 @@ type Config struct {
 	// MaxIndexes optionally caps the number of indexes in the database;
 	// zero leaves index count unlimited.
 	MaxIndexes int
-	Logger     *slog.Logger
+	// Durability selects the server-wide default ingest durability mode
+	// (DurabilityMemory, DurabilityLocalWAL, or DurabilityS3Durable).
+	Durability wal.Durability
+	// WALDir overrides the local WAL directory (empty defaults to <DataDir>/wal).
+	WALDir string
+	// WALBatchBytes overrides WAL group-commit uncompressed byte threshold (0 = mode default).
+	WALBatchBytes int
+	// WALCommitInterval overrides WAL group-commit wait interval (0 = mode default).
+	WALCommitInterval time.Duration
+	// WALSegmentBytes overrides local WAL segment rotation size (0 = 64 MiB).
+	WALSegmentBytes int64
+	// WALObjStore optionally supplies a dedicated S3 object store for s3_durable
+	// WAL (e.g., an S3 Express One Zone directory bucket); nil falls back to ObjStore.
+	WALObjStore objstore.Store
+	// WALS3Bucket and WALS3Endpoint select S3 Express One Zone defaults when applicable.
+	WALS3Bucket   string
+	WALS3Endpoint string
+	// WALS3Prefix optionally scopes _wal/ keys under a bucket prefix.
+	WALS3Prefix string
+	// WALObserver optionally receives WAL commit, error, and truncation telemetry.
+	WALObserver wal.Observer
+	// CustomWAL optionally overrides the WAL implementation (open-core extension seam
+	// for enterprise KMS-encrypted or Raft-replicated WAL wrappers).
+	CustomWAL wal.WAL
+	Logger    *slog.Logger
 }
 
 // ErrTooManyQueries reports a query refused because MaxConcurrent queries
@@ -207,28 +232,36 @@ type DB struct {
 	core *columnar.DB
 	log  *slog.Logger
 
-	ingestBudget    *colstore.IngestBudget
-	mergeBudget     *colstore.MergeBudget
-	spillQuota      *spill.DiskQuota
-	spillStore      *spill.LocalStore
-	tierManager     *tier.Manager
-	storageIOBudget *tier.StorageIOBudget
-	scheduler       AdmissionScheduler
-	fastScheduler   *FairQueueScheduler
-	resultCache     *exec.ResultCache
-	jobs            jobs
-	maxMemory       atomic.Int64
-	queryTimeout    atomic.Int64
-	maxTimeRange    atomic.Int64
-	timeRangeActive atomic.Int64
-	timeRangeMu     sync.Mutex
-	retentionMu     sync.Mutex
-	retention       RetentionStats
-	pressure        atomic.Pointer[pressure]
-	spaceUnknown    atomic.Bool
-	coldLowSpace    atomic.Bool
-	coldSpaceUnk    atomic.Bool
-	freeSpaceFn     func(dir string) (uint64, error)
+	ingestBudget        *colstore.IngestBudget
+	mergeBudget         *colstore.MergeBudget
+	walTracker          *walTracker
+	walMu               sync.Mutex
+	walClosed           atomic.Bool
+	localWAL            atomic.Pointer[wal.LocalWAL]
+	s3WAL               atomic.Pointer[wal.S3WAL]
+	lastLocalTruncated  atomic.Uint64
+	lastS3Truncated     atomic.Uint64
+	lastCustomTruncated atomic.Uint64
+	spillQuota          *spill.DiskQuota
+	spillStore          *spill.LocalStore
+	tierManager         *tier.Manager
+	storageIOBudget     *tier.StorageIOBudget
+	scheduler           AdmissionScheduler
+	fastScheduler       *FairQueueScheduler
+	resultCache         *exec.ResultCache
+	jobs                jobs
+	maxMemory           atomic.Int64
+	queryTimeout        atomic.Int64
+	maxTimeRange        atomic.Int64
+	timeRangeActive     atomic.Int64
+	timeRangeMu         sync.Mutex
+	retentionMu         sync.Mutex
+	retention           RetentionStats
+	pressure            atomic.Pointer[pressure]
+	spaceUnknown        atomic.Bool
+	coldLowSpace        atomic.Bool
+	coldSpaceUnk        atomic.Bool
+	freeSpaceFn         func(dir string) (uint64, error)
 	// expired counts the events refused for being older than the
 	// retention, and told how many of them the log has reported.
 	expired atomic.Int64
@@ -253,7 +286,7 @@ func Open(cfg Config) (*DB, error) {
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
-	db := &DB{cfg: cfg, log: cfg.Logger, stop: make(chan struct{}), freeSpaceFn: freeSpace}
+	db := &DB{cfg: cfg, log: cfg.Logger, walTracker: newWALTracker(), stop: make(chan struct{}), freeSpaceFn: freeSpace}
 	var cachePool *mem.BytePool
 	var ingestBudget *colstore.IngestBudget
 	var mergeBudget *colstore.MergeBudget
@@ -314,6 +347,9 @@ func Open(cfg Config) (*DB, error) {
 		GCGracePeriod:      cfg.GCGracePeriod,
 		UploadPool:         mergePool,
 		UploadFile:         uploadFileFn,
+		MinPendingWALSeq:   db.walTracker.MinPending,
+		IsPendingWALSeq:    db.walTracker.IsPending,
+		OnWALSeqBuffered:   db.walTracker.Complete,
 		Logger:             cfg.Logger,
 		OnDamagedIndex: func(name string, err error) {
 			cfg.Logger.Error("index unavailable at startup", "index", name, "error", err)
@@ -349,6 +385,9 @@ func Open(cfg Config) (*DB, error) {
 		return nil, errors.Join(err, core.Close())
 	}
 	db.core = core
+	if err := db.initAndReplayWAL(); err != nil {
+		return nil, errors.Join(err, db.closeWAL(false), core.Close())
+	}
 	spillDataDir := cfg.DataDir
 	if spillDataDir == "" {
 		spillDataDir = core.Dir()
@@ -629,6 +668,11 @@ func (db *DB) DeleteIndex(index string) (columnar.DeletedIndex, bool, error) {
 	removed, found, err := db.core.DeleteIndex(index)
 	if found {
 		db.refreshTimeRangeActive()
+		if db.hasAnyOpenWAL() {
+			if serr := db.core.Sync(); serr == nil {
+				db.truncateWAL(context.Background())
+			}
+		}
 	}
 	return removed, found, db.writeError(err)
 }
@@ -1185,6 +1229,7 @@ func (db *DB) Close() error {
 			db.scheduler.Close()
 		}
 		err = db.core.Close()
+		err = errors.Join(err, db.closeWAL(err == nil))
 		if db.resultCache != nil {
 			db.resultCache.Clear()
 		}

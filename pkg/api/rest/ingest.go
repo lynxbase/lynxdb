@@ -12,12 +12,15 @@ import (
 	"net/http"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/lynxbase/lynxdb/internal/panicerr"
 	"github.com/lynxbase/lynxdb/pkg/auth"
 	"github.com/lynxbase/lynxdb/pkg/colstore"
+	"github.com/lynxbase/lynxdb/pkg/colstore/manifest"
+	"github.com/lynxbase/lynxdb/pkg/colstore/wal"
 	"github.com/lynxbase/lynxdb/pkg/config"
 	"github.com/lynxbase/lynxdb/pkg/database"
 	"github.com/lynxbase/lynxdb/pkg/engine/columnar"
@@ -76,6 +79,12 @@ func respondIngestErrorAfter(w http.ResponseWriter, err error, taken string) boo
 	case errors.Is(err, database.ErrLowSpace):
 		w.Header().Set("Retry-After", "1")
 		respondError(w, ErrCodeLowSpace, http.StatusServiceUnavailable, database.ErrLowSpace.Error()+taken)
+	case errors.Is(err, manifest.ErrFenced), errors.Is(err, wal.ErrFenced):
+		w.Header().Set("Retry-After", "1")
+		respondError(w, ErrCodeWriterFenced, http.StatusServiceUnavailable, err.Error()+taken)
+	case errors.Is(err, wal.ErrUnavailable):
+		w.Header().Set("Retry-After", "1")
+		respondError(w, ErrCodeWALUnavailable, http.StatusServiceUnavailable, err.Error()+taken)
 	case errors.Is(err, colstore.ErrStagingFull), errors.Is(err, colstore.ErrS3Unavailable):
 		w.Header().Set("Retry-After", "1")
 		respondError(w, ErrCodeS3Unavailable, http.StatusServiceUnavailable, err.Error()+taken)
@@ -101,6 +110,38 @@ func linesTaken(lines int64, before string) string {
 	}
 
 	return fmt.Sprintf("; the %d lines before %s were taken", lines, before)
+}
+
+// requestDurability resolves the effective durability mode for r from:
+//  1. ?durability=memory|local_wal|s3_durable
+//  2. X-LynxDB-Durability header
+//  3. X-Ack: stored|memory header
+//  4. Server-wide default (ingest.durability).
+func (s *Server) requestDurability(r *http.Request) (wal.Durability, error) {
+	def := wal.DurabilityMemory
+	if s.db != nil {
+		def = s.db.DefaultDurability()
+	}
+	if q := strings.TrimSpace(r.URL.Query().Get("durability")); q != "" {
+		return wal.ParseDurability(q)
+	}
+	if h := strings.TrimSpace(r.Header.Get("X-LynxDB-Durability")); h != "" {
+		return wal.ParseDurability(h)
+	}
+	if ack := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Ack"))); ack != "" {
+		switch ack {
+		case "stored":
+			if def == wal.DurabilityS3Durable {
+				return wal.DurabilityS3Durable, nil
+			}
+			return wal.DurabilityLocalWAL, nil
+		case "memory":
+			return wal.DurabilityMemory, nil
+		default:
+			return wal.DurabilityMemory, fmt.Errorf("invalid X-Ack value %q (want stored or memory)", ack)
+		}
+	}
+	return def, nil
 }
 
 // requestIndex returns the index a request names in ?index= or the X-Index
@@ -265,16 +306,32 @@ func (s *Server) handleIngestEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	index := requestIndex(r, false)
+	dur, durErr := s.requestDurability(r)
+	if durErr != nil {
+		respondError(w, ErrCodeValidationError, http.StatusBadRequest, durErr.Error())
+		return
+	}
 	body := bufio.NewReaderSize(r.Body, bodyPeek)
 	if isParquet(r, body) {
 		s.handleIngestParquet(w, r, index, body)
 		return
 	}
 	var accepted, rejected, expired int64
+	var maxWALSeq uint64
 	size := 0
 	var appendErr error
 	readErr := readLines(w, body, func(lines []byte) error {
-		done, err := s.db.AppendObjectsContext(r.Context(), index, lines)
+		var done colstore.Appended
+		var seq uint64
+		var err error
+		if dur == wal.DurabilityMemory {
+			done, err = s.db.AppendObjectsContext(r.Context(), index, lines)
+		} else {
+			done, seq, err = s.db.AppendWithDurability(r.Context(), index, lines, colstore.Intake{}, dur)
+			if seq > maxWALSeq {
+				maxWALSeq = seq
+			}
+		}
 		s.promMetrics.recordProtocol("native", done.IngestTotals(len(lines)))
 		accepted, rejected, expired = accepted+done.Rows, rejected+done.Rejected, expired+done.Expired
 		size += len(lines)
@@ -320,11 +377,15 @@ func (s *Server) handleIngestEvents(w http.ResponseWriter, r *http.Request) {
 			WithSuggestion("Send one JSON object per line, or send log text to /api/v1/ingest/raw."))
 		return
 	}
-	respondData(w, http.StatusOK, map[string]interface{}{
+	resp := map[string]interface{}{
 		"accepted": accepted,
 		"failed":   rejected,
 		"expired":  expired,
-	})
+	}
+	if maxWALSeq > 0 {
+		resp["wal_seq"] = maxWALSeq
+	}
+	respondData(w, http.StatusOK, resp)
 }
 
 // handleIngestRaw takes lines of log text; the ingest pipeline extracts the
@@ -344,6 +405,11 @@ func (s *Server) handleIngestRaw(w http.ResponseWriter, r *http.Request) {
 	}
 	host := r.Header.Get("X-Host")
 	index := requestIndex(r, true)
+	dur, durErr := s.requestDurability(r)
+	if durErr != nil {
+		respondError(w, ErrCodeValidationError, http.StatusBadRequest, durErr.Error())
+		return
+	}
 	for name, v := range map[string]string{"X-Source": source, "X-Source-Type": sourceType, "X-Host": host, "X-Index": index} {
 		if len(v) > maxHeaderValue {
 			respondError(w, ErrCodeValidationError, http.StatusBadRequest,
@@ -360,9 +426,20 @@ func (s *Server) handleIngestRaw(w http.ResponseWriter, r *http.Request) {
 	conv.Source, conv.SourceType, conv.Host = source, sourceType, host
 
 	accepted, failed, expired := 0, 0, 0
+	var maxWALSeq uint64
 	var appendErr error
 	readErr := conv.Read(r.Body, func(chunk []byte) error {
-		done, err := s.db.AppendLinesContext(r.Context(), index, chunk)
+		var done colstore.Appended
+		var seq uint64
+		var err error
+		if dur == wal.DurabilityMemory {
+			done, err = s.db.AppendLinesContext(r.Context(), index, chunk)
+		} else {
+			done, seq, err = s.db.AppendWithDurability(r.Context(), index, chunk, colstore.Intake{Text: true}, dur)
+			if seq > maxWALSeq {
+				maxWALSeq = seq
+			}
+		}
 		s.promMetrics.recordProtocol("native", done.IngestTotals(len(chunk)))
 		accepted += int(done.Rows)
 		failed += int(done.Rejected)
@@ -392,6 +469,9 @@ func (s *Server) handleIngestRaw(w http.ResponseWriter, r *http.Request) {
 		"accepted": accepted,
 		"failed":   failed,
 		"expired":  expired,
+	}
+	if maxWALSeq > 0 {
+		resp["wal_seq"] = maxWALSeq
 	}
 	if truncated {
 		resp["truncated"] = true

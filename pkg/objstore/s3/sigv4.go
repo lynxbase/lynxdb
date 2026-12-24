@@ -54,6 +54,9 @@ type SignerOptions struct {
 	// NormalizePath resolves "." / ".." segments and collapses repeated slashes.
 	// Disabled for S3 object keys; enabled for general AWS services.
 	NormalizePath bool
+	// ExpressSessionHeader sends temporary session tokens in X-Amz-S3session-Token
+	// instead of X-Amz-Security-Token (required by S3 Express One Zone data plane).
+	ExpressSessionHeader bool
 }
 
 type cachedSigningKey struct {
@@ -103,9 +106,10 @@ var signScratchPool = sync.Pool{
 // Signer computes AWS Signature Version 4 headers while caching daily derived
 // signing keys and per-second UTC timestamps to avoid per-request allocations.
 type Signer struct {
-	service          string
-	doubleEncodePath bool
-	normalizePath    bool
+	service              string
+	doubleEncodePath     bool
+	normalizePath        bool
+	expressSessionHeader bool
 
 	region    atomic.Pointer[string]
 	cachedKey atomic.Pointer[cachedSigningKey]
@@ -120,13 +124,28 @@ func NewSigner(opts SignerOptions) *Signer {
 	}
 	r := opts.Region
 	s := &Signer{
-		service:          service,
-		doubleEncodePath: opts.DoubleEncodePath,
-		normalizePath:    opts.NormalizePath,
+		service:              service,
+		doubleEncodePath:     opts.DoubleEncodePath,
+		normalizePath:        opts.NormalizePath,
+		expressSessionHeader: opts.ExpressSessionHeader,
 	}
 	s.region.Store(&r)
 
 	return s
+}
+
+func (s *Signer) sessionHeaderName() string {
+	if s.expressSessionHeader {
+		return "X-Amz-S3session-Token"
+	}
+	return "X-Amz-Security-Token"
+}
+
+func (s *Signer) sessionHeaderLower() string {
+	if s.expressSessionHeader {
+		return "x-amz-s3session-token"
+	}
+	return "x-amz-security-token"
 }
 
 // NewS3Signer creates a SigV4 Signer with S3 single-encode, unnormalized path rules.
@@ -303,7 +322,7 @@ func (s *Signer) SignRequestDetailed(
 	} else if req.Header.Get("Date") == "" {
 		req.Header["X-Amz-Date"] = amzHdr
 	}
-	if s.service == "s3" && req.Header.Get("X-Amz-Content-Sha256") == "" {
+	if (s.service == "s3" || s.service == "s3express") && req.Header.Get("X-Amz-Content-Sha256") == "" {
 		switch payloadHash {
 		case UnsignedPayload:
 			req.Header["X-Amz-Content-Sha256"] = unsignedPayloadHeader
@@ -313,8 +332,9 @@ func (s *Signer) SignRequestDetailed(
 			req.Header["X-Amz-Content-Sha256"] = []string{payloadHash}
 		}
 	}
-	if creds.SessionToken != "" && req.Header.Get("X-Amz-Security-Token") == "" {
-		req.Header["X-Amz-Security-Token"] = []string{creds.SessionToken}
+	tokHdr := s.sessionHeaderName()
+	if creds.SessionToken != "" && req.Header.Get(tokHdr) == "" {
+		req.Header[tokHdr] = []string{creds.SessionToken}
 	}
 
 	sc := signScratchPool.Get().(*signScratch)
@@ -445,6 +465,7 @@ func releasePooledGetReq(pgr *pooledGetReq) {
 	}
 	if pgr.hadToken {
 		delete(pgr.hdr, "X-Amz-Security-Token")
+		delete(pgr.hdr, "X-Amz-S3session-Token")
 		pgr.hadToken = false
 	}
 	pooledGetReqPool.Put(pgr)
@@ -489,6 +510,7 @@ func (s *Signer) buildSignedGetRange(
 	}
 	if uh.hadToken && (anonymous || creds.SessionToken == "") {
 		delete(hdr, "X-Amz-Security-Token")
+		delete(hdr, "X-Amz-S3session-Token")
 		uh.hadToken = false
 	}
 	baseReq.Header = hdr
@@ -549,13 +571,14 @@ func (s *Signer) buildSignedGetRange(
 	b = append(b, amzDate...)
 	b = append(b, '\n')
 	if creds.SessionToken != "" {
-		b = append(b, "x-amz-security-token:"...)
+		b = append(b, s.sessionHeaderLower()...)
+		b = append(b, ':')
 		b = append(b, creds.SessionToken...)
 		b = append(b, '\n')
 	}
 	b = append(b, '\n')
 
-	signedHdrs := signedHeadersForGetRange(ifMatchHeader != "", creds.SessionToken != "")
+	signedHdrs := s.signedHeadersForGetRange(ifMatchHeader != "", creds.SessionToken != "")
 	b = append(b, signedHdrs...)
 	b = append(b, '\n')
 	b = append(b, payloadHash...)
@@ -633,11 +656,21 @@ func (s *Signer) buildSignedGetRange(
 	}
 	if creds.SessionToken != "" {
 		uh.hdrVals[valIdx] = creds.SessionToken
-		hdr["X-Amz-Security-Token"] = uh.hdrVals[valIdx : valIdx+1 : valIdx+1]
+		hdr[s.sessionHeaderName()] = uh.hdrVals[valIdx : valIdx+1 : valIdx+1]
 		uh.hadToken = true
 	}
 
 	return baseReq.WithContext(ctx), uh
+}
+
+func (s *Signer) signedHeadersForGetRange(hasIfMatch, hasToken bool) string {
+	if s.expressSessionHeader && hasToken {
+		if hasIfMatch {
+			return "host;if-match;range;x-amz-content-sha256;x-amz-date;x-amz-s3session-token"
+		}
+		return "host;range;x-amz-content-sha256;x-amz-date;x-amz-s3session-token"
+	}
+	return signedHeadersForGetRange(hasIfMatch, hasToken)
 }
 
 func signedHeadersForGetRange(hasIfMatch, hasToken bool) string {

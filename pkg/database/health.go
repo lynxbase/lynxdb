@@ -28,6 +28,9 @@ func (db *DB) Health() Health {
 	h.IndexUnavailable = db.core.HasUnavailableIndexes()
 	h.WriteFailed, h.MergesBehind = db.core.WriteHealth()
 	h.WriterFenced = db.core.WriterFenced()
+	if sw := db.s3WAL.Load(); sw != nil && sw.Fenced() {
+		h.WriterFenced = true
+	}
 	h.RetentionFailed = db.RetentionStats().LastFailed
 	if db.cfg.CircuitBreaker != nil {
 		h.S3Unreachable = db.cfg.CircuitBreaker.IsOpen()
