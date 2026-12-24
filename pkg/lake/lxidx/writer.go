@@ -9,6 +9,7 @@ import (
 	"io"
 	"math"
 	"math/bits"
+	"os"
 	"slices"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
@@ -19,23 +20,26 @@ import (
 
 // WriterOptions configures an immutable .lxidx sidecar build.
 type WriterOptions struct {
-	Source             SourceBinding
-	VBlockRows         uint32  // default 16384; must be in [4096..65536] when set
-	MaxOverheadRatio   float64 // default 0.055; hard cap relative to Source.Size
-	DisableOverheadCap bool    // disables MaxOverheadRatio enforcement when true
-	IndexShareRatio    float64 // default 0.025; target WORD_DIRS+WORD_LISTS budget share
-	FilterStripes      int     // default 128; power of two in [1..256]
-	FilterGroupVBlocks int     // default 128; max vblocks per filter group
-	ParquetFooterOff   uint64
-	ParquetFooterLen   uint32
-	IcebergSchemaID    int32 // -1 when absent (zero value treated as -1 unless HasIcebergSchemaID)
-	HasIcebergSchemaID bool
-	NoNgramFilter      bool
-	NoWordIndex        bool
-	NoNumericFilter    bool
-	NoCounts           bool
-	NoTimeCounts       bool
-	Budget             *mem.Budget
+	Source              SourceBinding
+	VBlockRows          uint32  // default 16384; must be in [4096..65536] when set
+	MaxOverheadRatio    float64 // default 0.055; hard cap relative to Source.Size
+	DisableOverheadCap  bool    // disables MaxOverheadRatio enforcement when true
+	IndexShareRatio     float64 // default 0.025; target WORD_DIRS+WORD_LISTS budget share
+	FilterStripes       int     // default 128; power of two in [1..256]
+	FilterGroupVBlocks  int     // default 128; max vblocks per filter group
+	FilterGroupMaxBytes int64   // optional active filter-group key budget (bytes)
+	SpillThresholdBytes int64   // when > 0, spill flushed Region 1 and word blobs beyond this RAM cap
+	SpillDir            string  // optional directory for temporary spill files (default os.TempDir)
+	ParquetFooterOff    uint64
+	ParquetFooterLen    uint32
+	IcebergSchemaID     int32 // -1 when absent (zero value treated as -1 unless HasIcebergSchemaID)
+	HasIcebergSchemaID  bool
+	NoNgramFilter       bool
+	NoWordIndex         bool
+	NoNumericFilter     bool
+	NoCounts            bool
+	NoTimeCounts        bool
+	Budget              *mem.Budget
 }
 
 // VBlockColumn carries one indexed column's values or precomputed stats for a
@@ -48,6 +52,9 @@ type VBlockColumn struct {
 	Strings        [][]byte
 	StringData     []byte
 	StringOffs     []uint32 // len = N+1 when present; value i is StringData[StringOffs[i]:StringOffs[i+1]]
+	DictData       []byte   // optional dictionary string payload
+	DictOffs       []uint32 // len = numDict+1 when dictionary-encoded
+	DictCodes      []int32  // len = N non-null dictionary codes indexing DictData/DictOffs
 	StringRows     []uint16 // optional sparse row IDs; nil means dense 0..N-1
 	Ints           []int64
 	Floats         []float64
@@ -123,11 +130,15 @@ type pendingFilterSpec struct {
 }
 
 type stagedWordIndex struct {
-	vblockIdx  int
-	colStatIdx int
-	dirBytes   []byte
-	listsBytes []byte
-	words      int
+	vblockIdx    int
+	colStatIdx   int
+	dirBytes     []byte
+	listsBytes   []byte
+	dirSpillOff  int64 // >= 0 when dirBytes lives in Writer.wordSpill
+	dirLen       int
+	listSpillOff int64 // >= 0 when listsBytes lives in Writer.wordSpill
+	listLen      int
+	words        int
 }
 
 // wordCollector accumulates folded token -> sorted row postings for one string
@@ -393,6 +404,113 @@ func (wc *wordCollector) buildPostings() []part.WordPosting {
 	return wc.postings
 }
 
+// registerDictEntry interns all folded tokens of one dictionary value into wc
+// and appends their distinct wordIdx values to dst.
+func (wc *wordCollector) registerDictEntry(
+	text []byte,
+	hashes []uint64,
+	spans []uint32,
+	ngrams *tokenfilter.NgramCollector,
+	dst []uint32,
+) []uint32 {
+	if len(spans) != 2*len(hashes) {
+		wc.overflow.AddAll()
+		wc.hasOverflow = true
+		if ngrams != nil {
+			ngrams.AddText(text)
+		}
+
+		return dst
+	}
+	if len(hashes) == 0 {
+		return dst
+	}
+	if len(wc.slots) == 0 {
+		wc.grow()
+	}
+	slots := wc.slots
+	mask := uint64(len(slots) - 1)
+	for k, h := range hashes {
+		from, to := spans[2*k], spans[2*k+1]
+		n := to - from
+		if n == 0 {
+			continue
+		}
+		if h == 0 {
+			h = 1
+		}
+		i := h & mask
+		var wordIdx uint32
+		found := false
+		for {
+			sl := &slots[i]
+			if sl.wordIdx == 0 {
+				break
+			}
+			if sl.hash == h {
+				tok := text[from:to]
+				wIdx := sl.wordIdx - 1
+				off := wc.wordOffs[wIdx]
+				word := wc.wordArena[off : off+uint32(sl.wordLen)]
+				if bytes.Equal(tok, word) || tokenfilter.FoldsTo(tok, word) {
+					wordIdx = wIdx
+					found = true
+
+					break
+				}
+			}
+			i = (i + 1) & mask
+		}
+		if !found {
+			tok := text[from:to]
+			wc.foldBuf = tokenfilter.AppendFolded(wc.foldBuf[:0], tok)
+			folded := wc.foldBuf
+			if len(folded) == 0 {
+				continue
+			}
+			if len(folded) > part.MaxWordBytes {
+				wc.overflow.Add(folded)
+				if len(folded) >= tokenfilter.MinPrefixLen {
+					wc.overflowPrefixes = append(wc.overflowPrefixes, tokenfilter.PrefixHash(folded))
+				}
+				if ngrams != nil {
+					ngrams.AddFoldedToken(folded)
+				}
+				wc.hasOverflow = true
+
+				continue
+			}
+			if 2*(len(wc.wordOffs)+1) > len(slots) {
+				wc.grow()
+				slots = wc.slots
+				mask = uint64(len(slots) - 1)
+				i = h & mask
+				for slots[i].wordIdx != 0 {
+					i = (i + 1) & mask
+				}
+			}
+			wIdx := uint32(len(wc.wordOffs))
+			off := uint32(len(wc.wordArena))
+			wc.wordArena = append(wc.wordArena, folded...)
+			wc.wordOffs = append(wc.wordOffs, off)
+			wc.wordLens = append(wc.wordLens, uint8(len(folded)))
+			wc.wordCounts = append(wc.wordCounts, 0)
+			wc.wordLastRow = append(wc.wordLastRow, -1)
+			slots[i] = wcSlot{
+				hash:    h,
+				head:    headOfFolded(folded),
+				wordIdx: wIdx + 1,
+				wordLen: uint8(len(folded)),
+			}
+			wc.dirty = append(wc.dirty, uint32(i))
+			wordIdx = wIdx
+		}
+		dst = append(dst, wordIdx)
+	}
+
+	return dst
+}
+
 // Writer builds an immutable LXIX v1 (.lxidx) sidecar file and writes it to w
 // on Close while enforcing WriterOptions.MaxOverheadRatio and mem.Budget.
 type Writer struct {
@@ -424,57 +542,69 @@ type Writer struct {
 	pageDirs      []PageDirEntry
 
 	// Region 1 (FILTER_GROUPS) staging.
-	region1Buf     []byte
-	filterEntries  []byte
-	filterGroups   []FilterGroupEntry
-	pendingFilters []pendingFilterSpec
-	pendingVBStart int
-	pendingVBCount int
-	droppedNgrams  bool
+	region1Buf         []byte
+	region1Spill       *os.File
+	region1SpillPath   string
+	region1Spilled     int64
+	filterEntries      []byte
+	filterGroups       []FilterGroupEntry
+	pendingFilters     []pendingFilterSpec
+	pendingFilterBytes int64
+	pendingVBStart     int
+	pendingVBCount     int
+	droppedNgrams      bool
 
 	// Region 2 & 3 (WORD_DIRS / WORD_LISTS) staging.
 	stagedWords    []stagedWordIndex
 	stagedWordCost int64
+	stagedWordRAM  int64
+	wordSpill      *os.File
+	wordSpillPath  string
+	wordSpillSize  int64
+	rgRAMBytes     int64 // transient per-RowGroup staging bytes held by active RowGroupWriter
 
 	// Reusable per-vblock scratch.
-	tfScratch    tokenfilter.Scratch
-	fgScratch    part.FilterGroupScratch
-	wiScratch    part.WordIndexScratch
-	ownToks      tokenfilter.Set
-	sharedToks   tokenfilter.Set
-	numToks      tokenfilter.Set
-	colNums      tokenfilter.Set
-	ownNgrams    tokenfilter.NgramCollector
-	sharedNgrams tokenfilter.NgramCollector
-	hashBuf      []uint64
-	spanBuf      []uint32
-	blockRanges  [][2]uint64
-	wc           wordCollector
-	colSeen      []uint32
-	colSeenGen   uint32
+	tfScratch     tokenfilter.Scratch
+	fgScratch     part.FilterGroupScratch
+	wiScratch     part.WordIndexScratch
+	ownToks       tokenfilter.Set
+	sharedToks    tokenfilter.Set
+	numToks       tokenfilter.Set
+	colNums       tokenfilter.Set
+	ownNgrams     tokenfilter.NgramCollector
+	sharedNgrams  tokenfilter.NgramCollector
+	hashBuf       []uint64
+	spanBuf       []uint32
+	blockRanges   [][2]uint64
+	wc            wordCollector
+	dictCountsBuf []uint32
+	dictWordStart []uint32
+	dictWordEnd   []uint32
+	dictWordIDs   []uint32
+	colSeen       []uint32
+	colSeenGen    uint32
 }
 
-// NewWriter constructs a streaming .lxidx sidecar writer targeting w.
-func NewWriter(w io.Writer, cols []ColumnDesc, opts WriterOptions) (*Writer, error) {
+func normalizeWriterOptions(w io.Writer, opts WriterOptions) (WriterOptions, int64, int64, error) {
 	if w == nil {
-		return nil, fmt.Errorf("%w: nil writer", ErrInvalidConfig)
+		return opts, 0, 0, fmt.Errorf("%w: nil writer", ErrInvalidConfig)
 	}
 	if opts.Source.Size < 0 {
-		return nil, fmt.Errorf("%w: negative source size", ErrInvalidConfig)
+		return opts, 0, 0, fmt.Errorf("%w: negative source size", ErrInvalidConfig)
 	}
 	if opts.VBlockRows == 0 {
 		opts.VBlockRows = DefaultVBlockRows
 	} else if opts.VBlockRows < MinVBlockRows || opts.VBlockRows > MaxVBlockRows {
-		return nil, fmt.Errorf("%w: vblock rows %d out of [%d..%d]", ErrInvalidConfig, opts.VBlockRows, MinVBlockRows, MaxVBlockRows)
+		return opts, 0, 0, fmt.Errorf("%w: vblock rows %d out of [%d..%d]", ErrInvalidConfig, opts.VBlockRows, MinVBlockRows, MaxVBlockRows)
 	}
 	if opts.MaxOverheadRatio < 0 {
-		return nil, fmt.Errorf("%w: negative MaxOverheadRatio", ErrInvalidConfig)
+		return opts, 0, 0, fmt.Errorf("%w: negative MaxOverheadRatio", ErrInvalidConfig)
 	}
 	if opts.MaxOverheadRatio == 0 {
 		opts.MaxOverheadRatio = DefaultMaxOverheadRatio
 	}
 	if opts.IndexShareRatio < 0 {
-		return nil, fmt.Errorf("%w: negative IndexShareRatio", ErrInvalidConfig)
+		return opts, 0, 0, fmt.Errorf("%w: negative IndexShareRatio", ErrInvalidConfig)
 	}
 	if opts.IndexShareRatio == 0 {
 		opts.IndexShareRatio = DefaultIndexShareRatio
@@ -486,7 +616,7 @@ func NewWriter(w io.Writer, cols []ColumnDesc, opts WriterOptions) (*Writer, err
 		opts.FilterStripes = part.DefaultFilterStripes
 	}
 	if opts.FilterStripes <= 0 || opts.FilterStripes > part.MaxFilterStripes || opts.FilterStripes&(opts.FilterStripes-1) != 0 {
-		return nil, fmt.Errorf("%w: FilterStripes must be power of two in [1..%d]", ErrInvalidConfig, part.MaxFilterStripes)
+		return opts, 0, 0, fmt.Errorf("%w: FilterStripes must be power of two in [1..%d]", ErrInvalidConfig, part.MaxFilterStripes)
 	}
 	if opts.FilterGroupVBlocks <= 0 {
 		opts.FilterGroupVBlocks = part.DefaultFilterGroupBlocks
@@ -495,8 +625,6 @@ func NewWriter(w io.Writer, cols []ColumnDesc, opts WriterOptions) (*Writer, err
 		opts.IcebergSchemaID = -1
 	}
 
-	colsCopy := make([]ColumnDesc, len(cols))
-	copy(colsCopy, cols)
 	var maxBytes int64
 	var wordCap int64
 	if !opts.DisableOverheadCap && opts.Source.Size > 0 {
@@ -504,18 +632,102 @@ func NewWriter(w io.Writer, cols []ColumnDesc, opts WriterOptions) (*Writer, err
 		wordCap = int64(math.Floor(float64(opts.Source.Size) * opts.IndexShareRatio))
 	}
 
-	wr := &Writer{
-		w:            w,
-		opts:         opts,
-		cols:         colsCopy,
-		acct:         mem.NewAccount(opts.Budget, "lxidx.writer"),
-		maxBytes:     maxBytes,
-		wordShareCap: wordCap,
-		counts:       make([]countTrack, len(colsCopy)),
-		colSeen:      make([]uint32, len(colsCopy)),
+	return opts, maxBytes, wordCap, nil
+}
+
+// NewWriter constructs a streaming .lxidx sidecar writer targeting w.
+func NewWriter(w io.Writer, cols []ColumnDesc, opts WriterOptions) (*Writer, error) {
+	wr := &Writer{}
+	if err := wr.Reset(w, cols, opts); err != nil {
+		return nil, err
 	}
 
 	return wr, nil
+}
+
+// Reset reinitializes w for a new .lxidx build while retaining internal
+// scratch buffers (wordCollector, NgramCollector, WordIndexScratch, and
+// FilterGroupScratch) to eliminate per-file allocation churn in worker pools.
+func (w *Writer) Reset(out io.Writer, cols []ColumnDesc, opts WriterOptions) error {
+	normOpts, maxBytes, wordCap, err := normalizeWriterOptions(out, opts)
+	if err != nil {
+		return err
+	}
+	w.closeRegion1Spill()
+	w.closeWordSpill()
+	w.acct.ReleaseAll()
+
+	w.w = out
+	w.opts = normOpts
+	w.closed = false
+	w.stats = WriteStats{}
+	w.acct = mem.NewAccount(normOpts.Budget, "lxidx.writer")
+
+	if cap(w.cols) < len(cols) {
+		w.cols = make([]ColumnDesc, len(cols))
+	} else {
+		w.cols = w.cols[:len(cols)]
+	}
+	copy(w.cols, cols)
+
+	w.totalRows = 0
+	w.lastRG = 0
+	w.rgRowCursor = 0
+	w.hasVBlocks = false
+	w.maxRGSeen = 0
+	w.headerFlags = 0
+	w.maxBytes = maxBytes
+	w.wordShareCap = wordCap
+
+	w.vblocks = w.vblocks[:0]
+	clear(w.colStats)
+	w.colStats = w.colStats[:0]
+	if cap(w.constArena) > 2<<20 {
+		w.constArena = nil
+	} else {
+		w.constArena = w.constArena[:0]
+	}
+	if cap(w.counts) < len(cols) {
+		w.counts = make([]countTrack, len(cols))
+	} else {
+		w.counts = w.counts[:len(cols)]
+		clear(w.counts)
+	}
+	w.timeCountsBuf = w.timeCountsBuf[:0]
+	w.numRangesBuf = w.numRangesBuf[:0]
+	clear(w.pageDirs)
+	w.pageDirs = w.pageDirs[:0]
+
+	if cap(w.region1Buf) > 2<<20 {
+		w.region1Buf = nil
+	} else {
+		w.region1Buf = w.region1Buf[:0]
+	}
+	w.filterEntries = w.filterEntries[:0]
+	w.filterGroups = w.filterGroups[:0]
+	clear(w.pendingFilters)
+	w.pendingFilters = w.pendingFilters[:0]
+	w.pendingFilterBytes = 0
+	w.pendingVBStart = 0
+	w.pendingVBCount = 0
+	w.droppedNgrams = false
+
+	clear(w.stagedWords)
+	w.stagedWords = w.stagedWords[:0]
+	w.stagedWordCost = 0
+	w.stagedWordRAM = 0
+	w.rgRAMBytes = 0
+
+	if cap(w.colSeen) < len(cols) {
+		w.colSeen = make([]uint32, len(cols))
+		w.colSeenGen = 0
+	} else {
+		w.colSeen = w.colSeen[:len(cols)]
+		clear(w.colSeen)
+		w.colSeenGen = 0
+	}
+
+	return nil
 }
 
 // AddPageDir registers a synthesized Parquet PageDir entry for one (RowGroupIdx, LeafColIdx).
@@ -688,9 +900,11 @@ func (w *Writer) AddVBlock(in VBlockInput) error {
 	// 3. numeric filter
 	// 4. own n-gram / char-only filters
 	// 5. shared n-gram / char-only filter
-	w.pendingFilters = append(w.pendingFilters, ownStringSpecs...)
+	for i := range ownStringSpecs {
+		w.appendPendingFilter(ownStringSpecs[i])
+	}
 	if sharedKeys := w.sharedToks.Keys(); len(sharedKeys) > 0 {
-		w.pendingFilters = append(w.pendingFilters, pendingFilterSpec{
+		w.appendPendingFilter(pendingFilterSpec{
 			vblockIdx: vbIdx,
 			colID:     part.NoPath,
 			kind:      0,
@@ -700,7 +914,7 @@ func (w *Writer) AddVBlock(in VBlockInput) error {
 	}
 	if numKeys := w.numToks.Keys(); len(numKeys) > 0 {
 		w.headerFlags |= FlagHasNumericFilters
-		w.pendingFilters = append(w.pendingFilters, pendingFilterSpec{
+		w.appendPendingFilter(pendingFilterSpec{
 			vblockIdx: vbIdx,
 			colID:     part.NoPath,
 			kind:      uint8(vec.KindInt),
@@ -709,12 +923,14 @@ func (w *Writer) AddVBlock(in VBlockInput) error {
 		})
 	}
 	if !w.opts.NoNgramFilter && !w.droppedNgrams {
-		w.pendingFilters = append(w.pendingFilters, ownNgramSpecs...)
+		for i := range ownNgramSpecs {
+			w.appendPendingFilter(ownNgramSpecs[i])
+		}
 		if w.sharedNgrams.Overflowed() {
 			ck := w.sharedNgrams.Chars().AppendHashes(nil)
 			if len(ck) > 0 {
 				w.headerFlags |= FlagHasNgramFilters
-				w.pendingFilters = append(w.pendingFilters, pendingFilterSpec{
+				w.appendPendingFilter(pendingFilterSpec{
 					vblockIdx: vbIdx,
 					colID:     part.NoPath,
 					kind:      0,
@@ -725,7 +941,7 @@ func (w *Writer) AddVBlock(in VBlockInput) error {
 			}
 		} else if nk := w.sharedNgrams.Keys(); len(nk) > 0 {
 			w.headerFlags |= FlagHasNgramFilters
-			w.pendingFilters = append(w.pendingFilters, pendingFilterSpec{
+			w.appendPendingFilter(pendingFilterSpec{
 				vblockIdx: vbIdx,
 				colID:     part.NoPath,
 				kind:      0,
@@ -753,7 +969,7 @@ func (w *Writer) AddVBlock(in VBlockInput) error {
 	}
 	w.pendingVBCount++
 
-	if w.pendingVBCount >= w.opts.FilterGroupVBlocks {
+	if w.shouldFlushFilterGroup() {
 		if err := w.flushFilterGroup(); err != nil {
 			return err
 		}
@@ -940,14 +1156,11 @@ func (w *Writer) indexStringCol(
 						return err
 					}
 					if kept > 0 {
-						w.stagedWords = append(w.stagedWords, stagedWordIndex{
-							vblockIdx:  vbIdx,
-							colStatIdx: len(w.colStats), // index st will occupy
-							dirBytes:   dir,
-							listsBytes: lists,
-							words:      kept,
-						})
-						w.stagedWordCost += int64(len(dir) + len(lists))
+						sw, err := w.makeStagedWord(vbIdx, len(w.colStats), dir, lists, kept)
+						if err != nil {
+							return err
+						}
+						w.stagedWords = append(w.stagedWords, sw)
 					}
 				}
 			}
@@ -1197,6 +1410,156 @@ func (w *Writer) buildFilterSpecs(pending []pendingFilterSpec, stripes int, forc
 	return out
 }
 
+func (w *Writer) appendPendingFilter(sp pendingFilterSpec) {
+	w.pendingFilters = append(w.pendingFilters, sp)
+	w.pendingFilterBytes += int64(len(sp.keys))*8 + 48
+}
+
+func (w *Writer) shouldFlushFilterGroup() bool {
+	if w.pendingVBCount >= w.opts.FilterGroupVBlocks {
+		return true
+	}
+	return w.opts.FilterGroupMaxBytes > 0 && w.pendingFilterBytes >= w.opts.FilterGroupMaxBytes
+}
+
+func (w *Writer) region1Len() int64 {
+	return w.region1Spilled + int64(len(w.region1Buf))
+}
+
+func (w *Writer) spillRegion1IfNeeded() error {
+	if w.opts.SpillThresholdBytes <= 0 || int64(len(w.region1Buf)) < w.opts.SpillThresholdBytes {
+		return nil
+	}
+	if w.region1Spill == nil {
+		f, err := os.CreateTemp(w.opts.SpillDir, "lxidx-r1-*.tmp")
+		if err != nil {
+			return err
+		}
+		w.region1Spill = f
+		w.region1SpillPath = f.Name()
+	}
+	if err := writeAll(w.region1Spill, w.region1Buf); err != nil {
+		return err
+	}
+	w.region1Spilled += int64(len(w.region1Buf))
+	w.region1Buf = w.region1Buf[:0]
+
+	return nil
+}
+
+func (w *Writer) makeStagedWord(vbIdx, colStatIdx int, dir, lists []byte, words int) (stagedWordIndex, error) {
+	cost := int64(len(dir) + len(lists))
+	w.stagedWordCost += cost
+	if w.opts.SpillThresholdBytes > 0 && w.stagedWordRAM+cost > w.opts.SpillThresholdBytes {
+		if w.wordSpill == nil {
+			f, err := os.CreateTemp(w.opts.SpillDir, "lxidx-words-*.tmp")
+			if err != nil {
+				return stagedWordIndex{}, err
+			}
+			w.wordSpill = f
+			w.wordSpillPath = f.Name()
+		}
+		dirOff := w.wordSpillSize
+		if err := writeAll(w.wordSpill, dir); err != nil {
+			return stagedWordIndex{}, err
+		}
+		w.wordSpillSize += int64(len(dir))
+		listOff := w.wordSpillSize
+		if err := writeAll(w.wordSpill, lists); err != nil {
+			return stagedWordIndex{}, err
+		}
+		w.wordSpillSize += int64(len(lists))
+
+		return stagedWordIndex{
+			vblockIdx:    vbIdx,
+			colStatIdx:   colStatIdx,
+			dirSpillOff:  dirOff,
+			dirLen:       len(dir),
+			listSpillOff: listOff,
+			listLen:      len(lists),
+			words:        words,
+		}, nil
+	}
+	w.stagedWordRAM += cost
+
+	return stagedWordIndex{
+		vblockIdx:    vbIdx,
+		colStatIdx:   colStatIdx,
+		dirBytes:     dir,
+		listsBytes:   lists,
+		dirSpillOff:  -1,
+		dirLen:       len(dir),
+		listSpillOff: -1,
+		listLen:      len(lists),
+		words:        words,
+	}, nil
+}
+
+func (w *Writer) readStagedDir(sw *stagedWordIndex, dst []byte) ([]byte, error) {
+	if sw.dirSpillOff < 0 {
+		return append(dst, sw.dirBytes...), nil
+	}
+	start := len(dst)
+	dst = slices.Grow(dst, sw.dirLen)[:start+sw.dirLen]
+	if _, err := w.wordSpill.ReadAt(dst[start:], sw.dirSpillOff); err != nil {
+		return nil, err
+	}
+
+	return dst, nil
+}
+
+func (w *Writer) writeStagedLists(out io.Writer, sw *stagedWordIndex, scratch []byte) ([]byte, error) {
+	if sw.listSpillOff < 0 {
+		return scratch, writeAll(out, sw.listsBytes)
+	}
+	if cap(scratch) < sw.listLen {
+		scratch = make([]byte, sw.listLen)
+	} else {
+		scratch = scratch[:sw.listLen]
+	}
+	if _, err := w.wordSpill.ReadAt(scratch, sw.listSpillOff); err != nil {
+		return scratch, err
+	}
+
+	return scratch, writeAll(out, scratch)
+}
+
+func (w *Writer) closeRegion1Spill() {
+	if w.region1Spill != nil {
+		_ = w.region1Spill.Close()
+		w.region1Spill = nil
+	}
+	if w.region1SpillPath != "" {
+		_ = os.Remove(w.region1SpillPath)
+		w.region1SpillPath = ""
+	}
+	w.region1Spilled = 0
+}
+
+func (w *Writer) closeWordSpill() {
+	if w.wordSpill != nil {
+		_ = w.wordSpill.Close()
+		w.wordSpill = nil
+	}
+	if w.wordSpillPath != "" {
+		_ = os.Remove(w.wordSpillPath)
+		w.wordSpillPath = ""
+	}
+	w.wordSpillSize = 0
+}
+
+// Abort releases all memory budget charges and removes temporary spill files
+// when the caller abandons a Writer without calling Close.
+func (w *Writer) Abort() {
+	if w.closed {
+		return
+	}
+	w.closed = true
+	w.closeRegion1Spill()
+	w.closeWordSpill()
+	w.acct.ReleaseAll()
+}
+
 func (w *Writer) flushFilterGroup() error {
 	if w.pendingVBCount == 0 {
 		return nil
@@ -1204,7 +1567,9 @@ func (w *Writer) flushFilterGroup() error {
 	vbStart := w.pendingVBStart
 	vbEnd := vbStart + w.pendingVBCount
 	defer func() {
+		clear(w.pendingFilters)
 		w.pendingFilters = w.pendingFilters[:0]
+		w.pendingFilterBytes = 0
 		w.pendingVBCount = 0
 	}()
 
@@ -1250,7 +1615,7 @@ func (w *Writer) flushFilterGroup() error {
 	// 3. Merge own string filters into shared string filter per vblock.
 	// 4. If still over filterCap, skip filter group for these vblocks.
 	projected := func(encLen int) int64 {
-		curOff := int64(HeaderSize) + int64(len(w.region1Buf))
+		curOff := int64(HeaderSize) + w.region1Len()
 		alignedOff := (curOff + FilterPageSize - 1) &^ (FilterPageSize - 1)
 
 		return alignedOff - HeaderSize + int64(encLen)
@@ -1302,7 +1667,7 @@ func (w *Writer) flushFilterGroup() error {
 	}
 
 	// 4 KiB page-align every emitted filter group in Region 1.
-	absOff := uint64(HeaderSize + len(w.region1Buf))
+	absOff := uint64(HeaderSize) + uint64(w.region1Len())
 	alignedOff := (absOff + FilterPageSize - 1) &^ (FilterPageSize - 1)
 	if pad := int(alignedOff - absOff); pad > 0 {
 		w.region1Buf = append(w.region1Buf, make([]byte, pad)...)
@@ -1329,6 +1694,10 @@ func (w *Writer) flushFilterGroup() error {
 		}
 		w.vblocks[vb].FilterGroupIdx = groupIdx
 		w.vblocks[vb].FirstFilterIdx = baseFilterIdx + uint32(spIdx)
+	}
+
+	if err := w.spillRegion1IfNeeded(); err != nil {
+		return err
 	}
 
 	return w.updateMemAccount()
@@ -1370,13 +1739,15 @@ func coalesceOwnToShared(specs []pendingFilterSpec) []pendingFilterSpec {
 
 func (w *Writer) updateMemAccount() error {
 	total := int64(len(w.region1Buf)) +
+		w.pendingFilterBytes +
 		int64(len(w.filterEntries)) +
 		int64(len(w.vblocks))*VBlockEntrySize +
 		int64(len(w.colStats))*96 +
 		int64(len(w.constArena)) +
 		int64(len(w.timeCountsBuf)) +
 		int64(len(w.numRangesBuf)) +
-		w.stagedWordCost
+		w.stagedWordRAM +
+		w.rgRAMBytes
 
 	return w.acct.SetNow(total)
 }
@@ -1391,7 +1762,11 @@ func (w *Writer) Close() error {
 		return nil
 	}
 	w.closed = true
-	defer w.acct.ReleaseAll()
+	defer func() {
+		w.closeRegion1Spill()
+		w.closeWordSpill()
+		w.acct.ReleaseAll()
+	}()
 
 	if err := w.flushFilterGroup(); err != nil {
 		return err
@@ -1414,24 +1789,27 @@ func (w *Writer) Close() error {
 	if len(w.filterGroups) > 0 {
 		region1Off = w.filterGroups[0].Off
 	}
-	region2Off := uint64(HeaderSize + len(w.region1Buf))
+	region2Off := uint64(HeaderSize) + uint64(w.region1Len())
 
 	keepWords := len(w.stagedWords)
-	var region2Buf, region3Buf, hotcacheBuf []byte
+	var region2Buf, hotcacheBuf []byte
 	var wordDirGroups []WordDirGroupEntry
-	var region3Off, hotcacheOff uint64
+	var region3Len, region3Off, hotcacheOff uint64
 
 	for {
-		region2Buf, region3Buf, wordDirGroups = w.assembleWordRegions(region2Off, keepWords)
+		var err error
+		region2Buf, region3Len, wordDirGroups, err = w.assembleWordRegions(region2Off, keepWords)
+		if err != nil {
+			return err
+		}
 		region3Off = region2Off + uint64(len(region2Buf))
-		hotcacheOff = region3Off + uint64(len(region3Buf))
+		hotcacheOff = region3Off + region3Len
 		if keepWords > 0 && len(wordDirGroups) > 0 {
 			w.headerFlags |= FlagHasWordIndex
 		} else {
 			w.headerFlags &^= FlagHasWordIndex
 		}
 
-		var err error
 		hotcacheBuf, err = w.encodeHotcache(region1Off, region2Off, region3Off, hotcacheOff, wordDirGroups)
 		if err != nil {
 			return err
@@ -1446,13 +1824,14 @@ func (w *Writer) Close() error {
 			dropped := int64(0)
 			for keepWords > 0 && dropped < over {
 				keepWords--
-				dropped += int64(len(w.stagedWords[keepWords].dirBytes) + len(w.stagedWords[keepWords].listsBytes))
+				dropped += int64(w.stagedWords[keepWords].dirLen + w.stagedWords[keepWords].listLen)
 			}
 
 			continue
 		}
 		// Even with 0 word indexes we exceed maxBytes: try dropping optional filter groups.
 		if len(w.filterGroups) > 0 {
+			w.closeRegion1Spill()
 			w.region1Buf = nil
 			w.filterEntries = nil
 			w.filterGroups = nil
@@ -1517,14 +1896,24 @@ func (w *Writer) Close() error {
 	if err := writeAll(w.w, hdrBytes); err != nil {
 		return err
 	}
+	if w.region1Spill != nil {
+		if _, err := w.region1Spill.Seek(0, io.SeekStart); err != nil {
+			return err
+		}
+		if _, err := io.CopyBuffer(w.w, w.region1Spill, make([]byte, 64<<10)); err != nil {
+			return err
+		}
+	}
 	if err := writeAll(w.w, w.region1Buf); err != nil {
 		return err
 	}
 	if err := writeAll(w.w, region2Buf); err != nil {
 		return err
 	}
-	if err := writeAll(w.w, region3Buf); err != nil {
-		return err
+	if keepWords > 0 {
+		if err := w.writeRegion3(w.w, keepWords); err != nil {
+			return err
+		}
 	}
 	if err := writeAll(w.w, hotcacheBuf); err != nil {
 		return err
@@ -1540,9 +1929,9 @@ func (w *Writer) Close() error {
 	}
 	w.stats = WriteStats{
 		TotalBytes:    totalBytes,
-		Region1Bytes:  int64(len(w.region1Buf)),
+		Region1Bytes:  w.region1Len(),
 		Region2Bytes:  int64(len(region2Buf)),
-		Region3Bytes:  int64(len(region3Buf)),
+		Region3Bytes:  int64(region3Len),
 		HotcacheBytes: int64(len(hotcacheBuf)),
 		HotcacheOff:   hotcacheOff,
 		VBlocks:       len(w.vblocks),
@@ -1554,7 +1943,34 @@ func (w *Writer) Close() error {
 	return nil
 }
 
-func (w *Writer) assembleWordRegions(region2Off uint64, keepWords int) (region2Buf, region3Buf []byte, groups []WordDirGroupEntry) {
+func (w *Writer) writeRegion3(out io.Writer, keepWords int) error {
+	active := w.stagedWords[:keepWords]
+	numWordGroups := (len(w.vblocks) + WordDirGroupSize - 1) / WordDirGroupSize
+	idx := 0
+	var scratch []byte
+	for bg := range numWordGroups {
+		vbLo := bg * WordDirGroupSize
+		vbHi := min(vbLo+WordDirGroupSize, len(w.vblocks))
+		for idx < len(active) && active[idx].vblockIdx < vbHi {
+			sw := &active[idx]
+			if sw.vblockIdx < vbLo {
+				idx++
+
+				continue
+			}
+			var err error
+			scratch, err = w.writeStagedLists(out, sw, scratch)
+			if err != nil {
+				return err
+			}
+			idx++
+		}
+	}
+
+	return nil
+}
+
+func (w *Writer) assembleWordRegions(region2Off uint64, keepWords int) (region2Buf []byte, region3Len uint64, groups []WordDirGroupEntry, err error) {
 	// Clear prior word-index locators on VBlocks and ColStats.
 	for i := range w.vblocks {
 		w.vblocks[i].WordDirGroupIdx = NoGroupIdx
@@ -1567,7 +1983,7 @@ func (w *Writer) assembleWordRegions(region2Off uint64, keepWords int) (region2B
 		w.colStats[i].WordListsLen = 0
 	}
 	if keepWords == 0 {
-		return nil, nil, nil
+		return nil, 0, nil, nil
 	}
 
 	enc, _ := zstdCodecs()
@@ -1593,17 +2009,20 @@ func (w *Writer) assembleWordRegions(region2Off uint64, keepWords int) (region2B
 			}
 			hasAny = true
 			dirOff := uint32(len(rawGroup))
-			rawGroup = append(rawGroup, sw.dirBytes...)
+			rawGroup, err = w.readStagedDir(sw, rawGroup)
+			if err != nil {
+				return nil, 0, nil, err
+			}
 
-			listsOff := uint64(len(region3Buf))
-			region3Buf = append(region3Buf, sw.listsBytes...)
+			listsOff := region3Len
+			region3Len += uint64(sw.listLen)
 
 			st := &w.colStats[sw.colStatIdx]
 			st.Flags |= StatHasWordIndex
 			st.WordDirOff = dirOff
-			st.WordDirLen = uint32(len(sw.dirBytes))
+			st.WordDirLen = uint32(sw.dirLen)
 			st.WordListsOff = listsOff
-			st.WordListsLen = uint32(len(sw.listsBytes))
+			st.WordListsLen = uint32(sw.listLen)
 			idx++
 		}
 		if !hasAny {
@@ -1635,7 +2054,7 @@ func (w *Writer) assembleWordRegions(region2Off uint64, keepWords int) (region2B
 		})
 	}
 
-	return region2Buf, region3Buf, groups
+	return region2Buf, region3Len, groups, nil
 }
 
 type hotSection struct {

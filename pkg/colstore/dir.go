@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -111,6 +112,8 @@ type DirOptions struct {
 	// LedgerRetention controls how long committed LoadLedgerEntry records are
 	// retained across manifest compaction/rewrites (default 30 days).
 	LedgerRetention time.Duration
+	// Logger receives runtime diagnostics such as unreadable part errors.
+	Logger *slog.Logger
 }
 
 const defaultLedgerRetention = 30 * 24 * time.Hour
@@ -137,6 +140,7 @@ type Dir struct {
 	warmCache        func(ctx context.Context, meta objstore.ObjectMeta, localPath string)
 	uploadPool       *mem.BytePool
 	uploadFileFn     UploadFileFunc
+	logger           *slog.Logger
 	staging          *s3StagingQueue
 	table            *Table
 	nextID           atomic.Uint64
@@ -144,6 +148,9 @@ type Dir struct {
 	// flushed and merged count the bytes of the part files committed
 	// without and with parts they replace.
 	flushed, merged atomic.Int64
+	hasDamaged      atomic.Bool
+	damagedMu       sync.Mutex
+	damagedParts    map[*Handle]struct{}
 
 	mu        sync.Mutex
 	log       *os.File
@@ -246,6 +253,7 @@ func OpenDirWithOptions(path string, opts DirOptions) (*Dir, error) {
 		uploadPool:       opts.UploadPool,
 		uploadFileFn:     opts.UploadFile,
 		ledgerRetention:  ledgerRetention,
+		logger:           opts.Logger,
 		table:            NewTable(),
 		writerID:         manifest.NewUUIDv7(),
 		live:             map[*Handle]*partFileRef{},
@@ -752,6 +760,7 @@ func (d *Dir) newRemoteHandle(entry manifest.PartEntry) (*Handle, *partFileRef) 
 	}
 	h := NewLazyHandle(entry, openFn, releaseFn)
 	h.IndexName = d.indexName
+	h.onDamaged = d.markHandleDamaged
 	ref := &partFileRef{
 		name: entry.Key,
 		loc:  manifest.LocationS3,
@@ -806,6 +815,8 @@ func (d *Dir) openStagedFile(filePath, name string, meta PartMeta) (*Handle, *pa
 	h.PartMeta = meta
 	h.Entry = entry
 	h.IndexName = d.indexName
+	h.setMappedRanges(data, nil)
+	h.onDamaged = d.markHandleDamaged
 	return h, ref, nil
 }
 
@@ -1332,8 +1343,58 @@ func (d *Dir) openAt(name string, loc manifest.Location, meta PartMeta) (*Handle
 	h.PartMeta = meta
 	h.Entry = entry
 	h.IndexName = d.indexName
+	h.setMappedRanges(data, blocks)
+	h.onDamaged = d.markHandleDamaged
 
 	return h, ref, nil
+}
+
+func (d *Dir) slog() *slog.Logger {
+	if d.logger != nil {
+		return d.logger
+	}
+	return slog.Default()
+}
+
+func (d *Dir) markHandleDamaged(h *Handle, err *PartReadError) {
+	d.damagedMu.Lock()
+	if d.damagedParts == nil {
+		d.damagedParts = make(map[*Handle]struct{})
+	}
+	d.damagedParts[h] = struct{}{}
+	d.hasDamaged.Store(true)
+	d.damagedMu.Unlock()
+	d.slog().Error("part unreadable during query",
+		"index", err.Index,
+		"part", err.Part,
+		"error", err.Cause,
+	)
+}
+
+func (d *Dir) clearRetiredDamaged(removed []*Handle) {
+	if !d.hasDamaged.Load() || len(removed) == 0 {
+		return
+	}
+	d.damagedMu.Lock()
+	for _, h := range removed {
+		delete(d.damagedParts, h)
+	}
+	d.hasDamaged.Store(len(d.damagedParts) > 0)
+	d.damagedMu.Unlock()
+}
+
+// HasDamagedParts reports whether any live part failed to read at runtime.
+func (d *Dir) HasDamagedParts() bool { return d.hasDamaged.Load() }
+
+// DamagedPartCount returns how many live parts have failed to read at runtime.
+func (d *Dir) DamagedPartCount() int {
+	if !d.hasDamaged.Load() {
+		return 0
+	}
+	d.damagedMu.Lock()
+	n := len(d.damagedParts)
+	d.damagedMu.Unlock()
+	return n
 }
 
 // SetOnRetire registers a callback invoked when committed parts are retired
@@ -2085,6 +2146,7 @@ func (d *Dir) commitWithWALAndLedger(add []*PartFile, remove []*Handle, walFn wa
 		delete(d.live, h)
 	}
 	d.retiredMu.Unlock()
+	d.clearRetiredDamaged(remove)
 	if err := publish(handles, remove); err != nil {
 		// The record stands, so the table must follow it or stop.
 		failure := fmt.Errorf("%w: %w", ErrFailed, err)

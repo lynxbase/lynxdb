@@ -39,14 +39,27 @@ func TestUnavailableIndex(t *testing.T) {
 	if _, _, err := db.CreateIndex("broken", columnar.Settings{}); err == nil {
 		t.Fatal("recreated an unavailable index")
 	}
-	for _, src := range []string{"source=broken", "source=`*`"} {
-		c, err := query.Compile(src)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := db.Query(t.Context(), c, QueryOptions{}); err == nil || !strings.Contains(err.Error(), "unavailable") {
-			t.Fatalf("%s: %v", src, err)
-		}
+	c, err := query.Compile("source=broken")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Query(t.Context(), c, QueryOptions{}); err == nil || !strings.Contains(err.Error(), "unavailable") {
+		t.Fatalf("source=broken: %v", err)
+	}
+	// Multi-index query runs on healthy indexes and warns about the set-aside one.
+	wc, err := query.Compile("source=`*`")
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := db.Query(t.Context(), wc, QueryOptions{})
+	if err != nil {
+		t.Fatalf("source=*: %v", err)
+	}
+	if len(res.Maps()) != 1 {
+		t.Fatalf("source=* rows: got %d, want 1", len(res.Maps()))
+	}
+	if len(res.Warnings) == 0 || !strings.Contains(res.Warnings[0], "broken") || !strings.Contains(res.Warnings[0], "unavailable") {
+		t.Fatalf("source=* warnings: got %v, want warning naming broken", res.Warnings)
 	}
 	if got := run(t, db, "source=good", QueryOptions{}); len(got) != 1 {
 		t.Fatalf("good index: %v", got)
@@ -60,6 +73,37 @@ func TestUnavailableIndex(t *testing.T) {
 	db = openTest(t, cfg)
 	if db.Health().IndexUnavailable || len(run(t, db, "source=broken", QueryOptions{})) != 1 {
 		t.Fatal("index unavailable after repair")
+	}
+}
+
+func TestUnavailableIndexCorruptSettingsAndWALReplay(t *testing.T) {
+	dir := t.TempDir()
+	db := openTest(t, Config{Dir: dir})
+	for _, name := range []string{"good", "badsettings"} {
+		if _, err := db.AppendLines(name, []byte("event-"+name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Corrupt badsettings/settings.json without touching good.
+	settingsPath := filepath.Join(dir, "badsettings", "settings.json")
+	if err := os.WriteFile(settingsPath, []byte("{corrupt-json"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	db = openTest(t, Config{Dir: dir})
+	if !db.Health().IndexUnavailable || db.UnavailableIndexCount() != 1 {
+		t.Fatalf("expected 1 unavailable index for corrupt settings, health=%+v", db.Health())
+	}
+	unavail := db.UnavailableIndexes()
+	if len(unavail) != 1 || unavail[0].Name != "badsettings" || unavail[0].Error == "" {
+		t.Fatalf("UnavailableIndexes = %+v", unavail)
+	}
+	if got := run(t, db, "source=good", QueryOptions{}); len(got) != 1 {
+		t.Fatalf("good index rows = %d, want 1", len(got))
 	}
 }
 

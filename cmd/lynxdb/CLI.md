@@ -14,7 +14,7 @@ User documentation lives in `docs/site/docs/cli/`; the query language is describ
 - [Connection settings](#connection-settings)
 - [Root command](#root-command)
 - Query: [query](#query), [explain](#explain), [fields](#fields)
-- Load data: [ingest](#ingest)
+- Load data: [ingest](#ingest), [index-lake](#index-lake)
 - Server: [server](#server)
 - Inspect: [status](#status), [indexes](#indexes), [jobs](#jobs)
 - Manage partitions: [partitions](#partitions)
@@ -226,6 +226,45 @@ lynxdb ingest events.ndjson --index web
 lynxdb ingest export.csv --index orders
 lynxdb ingest dump.json --format esbulk
 lynxdb ingest 'otel/part_*.parquet' --index otel_logs
+```
+
+---
+
+## index-lake
+
+```
+lynxdb index-lake <s3-prefix-or-iceberg-uri> --index-prefix s3://<bucket>/<prefix>/ [flags]
+```
+
+Indexes immutable Apache Parquet and Apache Iceberg objects on S3 into `.lxidx` sidecars under a deterministic 4-hex-sharded shadow prefix without writing to the source bucket. Each worker streams files in a single 4 MiB read-ahead pass capped at 48 MiB under `mem.Budget`, publishes sidecars with `If-None-Match: *`, and maintains a Zstd-compressed Sidecar Manifest under `v1/_lxidx_manifest/`.
+
+Runs embedded in the CLI by default without a running server. Pass `--remote` (or an explicit `--server`) to dispatch an asynchronous job via `POST /api/v1/lake/index`, pollable with `lynxdb jobs`.
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--index-prefix` | | Destination shadow S3 prefix (`s3://<bucket>/<prefix>/`, required) |
+| `--workers` | `16` | Maximum concurrent file indexing workers |
+| `--max-memory` | `2gb` | Aggregate memory budget across indexing workers |
+| `--max-overhead` | `0.055` | Maximum `.lxidx` byte overhead relative to source Parquet size |
+| `--vblock-rows` | `16384` | Rows per non-straddling virtual block (`4096..65536`) |
+| `--puffin` | `false` | Wrap emitted LXIX v1 sidecars in Apache Iceberg Puffin (`PFA1`) containers |
+| `--dry-run` | `false` | Scan and check the manifest without building or uploading sidecars |
+| `--remote` | `false` | Submit an asynchronous job to `--server` via `POST /api/v1/lake/index` |
+| `--wait` | `false` | Wait for a remote job to complete before returning |
+| `--endpoint` | | Custom S3 endpoint URL for the source bucket |
+| `--region` | | AWS region for the source bucket |
+| `--index-endpoint` | | Custom S3 endpoint URL for `--index-prefix` (defaults to `--endpoint`) |
+| `--index-region` | | AWS region for `--index-prefix` (defaults to `--region`) |
+| `--force-path-style` | `false` | Use path-style S3 URLs |
+| `--anonymous` | `false` | Send unsigned S3 requests |
+| `--binary-as-string` | `false` | Read unannotated Parquet binary columns as UTF-8 text |
+| `--time-field` | | Parquet column names to use as event timestamp (repeatable) |
+
+```bash
+lynxdb index-lake s3://otel-lake/logs/ --index-prefix s3://lynxdb-indexes/otel/
+lynxdb index-lake s3://otel-lake/logs/ --index-prefix s3://lynxdb-indexes/otel/ --workers 16 --max-memory 2gb --format json
+lynxdb index-lake s3://iceberg-lake/data/ --index-prefix s3://lynxdb-indexes/iceberg/ --puffin
+lynxdb index-lake s3://otel-lake/logs/ --index-prefix s3://lynxdb-indexes/otel/ --remote --wait
 ```
 
 ---

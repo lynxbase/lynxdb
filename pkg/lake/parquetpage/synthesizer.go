@@ -544,17 +544,17 @@ func SynthesizeChunkFromBytes(
 		if err := validatePageHeader(&hdr); err != nil {
 			return ChunkMeta{}, err
 		}
-		compSize := int(hdr.CompressedPageSize)
-		totalPageBytes := hdrBytes + compSize
-		if totalPageBytes <= 0 || totalPageBytes > math.MaxUint32 || pos+totalPageBytes > len(data) {
+		compSize := int64(hdr.CompressedPageSize)
+		totalPageBytes := int64(hdrBytes) + compSize
+		if totalPageBytes <= 0 || totalPageBytes > math.MaxUint32 || int64(pos)+totalPageBytes > int64(len(data)) {
 			return ChunkMeta{}, fmt.Errorf("%w: truncated page at offset %d", ErrCorruptPage, fileOff)
 		}
 
-		payload := data[pos+hdrBytes : pos+totalPageBytes]
+		payload := data[pos+hdrBytes : pos+int(totalPageBytes)]
 		if hdr.CRC != 0 && crc32.ChecksumIEEE(payload) != uint32(hdr.CRC) {
 			return ChunkMeta{}, fmt.Errorf("%w: crc32 mismatch at offset %d", ErrCorruptPage, fileOff)
 		}
-		pos += totalPageBytes
+		pos += int(totalPageBytes)
 
 		firstRep, rowsInPage, err := inspectPageRows(&hdr, payload, colMeta.Codec, maxRepLevel, scratch)
 		if err != nil {

@@ -69,26 +69,31 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	stats := s.db.Stats()
+	unavail := s.db.UnavailableIndexes()
 	totals := sumStats(stats)
-	indexes := make([]map[string]interface{}, 0, len(stats))
+	indexes := make([]map[string]interface{}, 0, len(stats)+len(unavail))
 	for _, ix := range stats {
 		indexes = append(indexes, indexEntry(ix))
 	}
+	for _, u := range unavail {
+		indexes = append(indexes, failedIndexEntry(u))
+	}
 	response := map[string]interface{}{
-		"uptime_seconds":   int(time.Since(s.started).Seconds()),
-		"storage_bytes":    totals.bytes,
-		"local_hot_bytes":  totals.localHot,
-		"local_cold_bytes": totals.localCold,
-		"s3_bytes":         totals.s3Bytes,
-		"filter_bytes":     totals.filters,
-		"ngram_bytes":      totals.ngrams,
-		"total_events":     totals.events,
-		"index_count":      len(stats),
-		"part_count":       totals.parts,
-		"merges_running":   totals.merges,
-		"runs_to_merge":    totals.runs,
-		"indexes":          indexes,
-		"jobs":             s.jobCounts(),
+		"uptime_seconds":          int(time.Since(s.started).Seconds()),
+		"storage_bytes":           totals.bytes,
+		"local_hot_bytes":         totals.localHot,
+		"local_cold_bytes":        totals.localCold,
+		"s3_bytes":                totals.s3Bytes,
+		"filter_bytes":            totals.filters,
+		"ngram_bytes":             totals.ngrams,
+		"total_events":            totals.events,
+		"index_count":             len(stats),
+		"unavailable_index_count": len(unavail),
+		"part_count":              totals.parts,
+		"merges_running":          totals.merges,
+		"runs_to_merge":           totals.runs,
+		"indexes":                 indexes,
+		"jobs":                    s.jobCounts(),
 	}
 	if s.rootPool != nil {
 		response["query_memory_used_bytes"] = s.rootPool.Query.Used()
@@ -145,15 +150,17 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"health":         status,
 		"reasons":        reasons,
 		"storage": map[string]interface{}{
-			"used_bytes":           totals.bytes,
-			"local_hot_bytes":      totals.localHot,
-			"local_cold_bytes":     totals.localCold,
-			"s3_bytes":             totals.s3Bytes,
-			"merge_workers_active": s.db.MergeWorkersActive(),
-			"merge_workers_limit":  s.db.MergeWorkersLimit(),
-			"merge_runs_backlog":   s.db.MergeRunsBacklog(),
-			"spill_used_bytes":     s.db.SpillQuota().Used(),
-			"spill_limit_bytes":    s.db.SpillQuota().Limit(),
+			"used_bytes":              totals.bytes,
+			"local_hot_bytes":         totals.localHot,
+			"local_cold_bytes":        totals.localCold,
+			"s3_bytes":                totals.s3Bytes,
+			"unavailable_index_count": s.db.UnavailableIndexCount(),
+			"damaged_part_count":      s.db.DamagedPartCount(),
+			"merge_workers_active":    s.db.MergeWorkersActive(),
+			"merge_workers_limit":     s.db.MergeWorkersLimit(),
+			"merge_runs_backlog":      s.db.MergeRunsBacklog(),
+			"spill_used_bytes":        s.db.SpillQuota().Used(),
+			"spill_limit_bytes":       s.db.SpillQuota().Limit(),
 		},
 		"events": map[string]interface{}{
 			"total": totals.events,

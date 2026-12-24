@@ -57,6 +57,9 @@ func (s *S3Store) SweepGC(ctx context.Context) (int, error) {
 		newGCWatermark = s.gcSeq
 	)
 	for key, entry := range s.pendingGC {
+		if s.pinnedKeys[key] > 0 {
+			continue
+		}
 		if nowMs-entry.RetiredAtMs >= graceMs {
 			eligibleKeys = append(eligibleKeys, key)
 			if entry.RetiredAtSeq > newGCWatermark {

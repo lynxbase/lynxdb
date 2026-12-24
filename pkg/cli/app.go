@@ -124,11 +124,13 @@ func NewRootCmd(opts ...AppOption) *cobra.Command {
 
 	root.AddCommand(
 		newAuthCmd(),
+		newBackupCmd(),
 		newCompletionCmd(),
 		newConfigCmd(app),
 		newExplainCmd(),
 		newFieldsCmd(),
 		newHealthCmd(),
+		newIndexLakeCmd(),
 		newIndexesCmd(),
 		newIngestCmd(),
 		newJobsCmd(),
@@ -137,6 +139,7 @@ func NewRootCmd(opts ...AppOption) *cobra.Command {
 		newLogoutCmd(),
 		newPartitionsCmd(),
 		newQueryCmd(),
+		newRestoreCmd(),
 		newServerCmd(app),
 		newStatusCmd(),
 		newVersionCmd(),

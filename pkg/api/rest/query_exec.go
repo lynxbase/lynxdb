@@ -175,6 +175,8 @@ func queryErrorCode(err error) (ErrorCode, int) {
 		return ErrCodeTimeRangeTooWide, http.StatusBadRequest
 	case errors.Is(err, colstore.ErrS3Unavailable), errors.Is(err, objstore.ErrUnavailable):
 		return ErrCodeS3Unavailable, http.StatusServiceUnavailable
+	case errors.Is(err, columnar.ErrIndexUnavailable):
+		return ErrCodeIndexUnavailable, http.StatusServiceUnavailable
 	case errors.Is(err, columnar.ErrNoIndex):
 		return ErrCodeNotFound, http.StatusNotFound
 	}

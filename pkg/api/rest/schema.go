@@ -1,7 +1,9 @@
 package rest
 
 import (
+	"errors"
 	"net/http"
+	"sort"
 	"time"
 
 	"github.com/lynxbase/lynxdb/pkg/auth"
@@ -13,6 +15,7 @@ import (
 func indexEntry(ix columnar.IndexStats) map[string]interface{} {
 	entry := map[string]interface{}{
 		"name":                    ix.Name,
+		"state":                   "active",
 		"events":                  ix.Rows,
 		"retention":               config.Duration(ix.Retention).String(),
 		"retention_size":          config.ByteSize(ix.Settings.SizeLimit()).String(),
@@ -58,14 +61,48 @@ func indexEntry(ix columnar.IndexStats) map[string]interface{} {
 	return entry
 }
 
+func failedIndexEntry(u columnar.UnavailableIndex) map[string]interface{} {
+	return map[string]interface{}{
+		"name":             u.Name,
+		"state":            "failed",
+		"error":            u.Error,
+		"events":           uint64(0),
+		"bytes":            int64(0),
+		"local_hot_bytes":  int64(0),
+		"local_cold_bytes": int64(0),
+		"s3_bytes":         int64(0),
+		"parts":            0,
+	}
+}
+
+func unavailableCause(err error) string {
+	var ue *columnar.UnavailableIndexError
+	if errors.As(err, &ue) && ue.Cause != nil {
+		return ue.Cause.Error()
+	}
+	if err != nil {
+		return err.Error()
+	}
+	return ""
+}
+
 func (s *Server) handleListIndexes(w http.ResponseWriter, r *http.Request) {
 	if !s.requireScope(w, r, auth.ScopeQuery) {
 		return
 	}
 	stats := s.db.Stats()
-	indexes := make([]map[string]interface{}, 0, len(stats))
+	unavail := s.db.UnavailableIndexes()
+	indexes := make([]map[string]interface{}, 0, len(stats)+len(unavail))
 	for _, ix := range stats {
 		indexes = append(indexes, indexEntry(ix))
+	}
+	for _, u := range unavail {
+		indexes = append(indexes, failedIndexEntry(u))
+	}
+	if len(unavail) > 0 {
+		sort.Slice(indexes, func(i, j int) bool {
+			return indexes[i]["name"].(string) < indexes[j]["name"].(string)
+		})
 	}
 	respondData(w, http.StatusOK, map[string]interface{}{
 		"indexes": indexes,

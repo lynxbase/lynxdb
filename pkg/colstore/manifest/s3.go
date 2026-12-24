@@ -109,6 +109,7 @@ type S3Store struct {
 	live        map[string]orderedPart
 	nextOrder   int
 	pendingGC   map[string]RetiredEntry
+	pinnedKeys  map[string]int
 	extensions  []Extension
 
 	bgMu     sync.Mutex
@@ -1080,4 +1081,43 @@ func (m *manifestState) snapshot() Snapshot {
 	}
 
 	return snap
+}
+
+// PinKeys protects keys from deferred S3 GC sweeps until the returned release
+// function is called. Safe for concurrent and overlapping backups.
+func (s *S3Store) PinKeys(keys []string) func() {
+	if s == nil || len(keys) == 0 {
+		return func() {}
+	}
+	pinned := slices.Clone(keys)
+	s.mu.Lock()
+	if s.pinnedKeys == nil {
+		s.pinnedKeys = make(map[string]int, len(pinned))
+	}
+	for _, k := range pinned {
+		s.pinnedKeys[k]++
+	}
+	s.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			s.mu.Lock()
+			for _, k := range pinned {
+				if n := s.pinnedKeys[k]; n <= 1 {
+					delete(s.pinnedKeys, k)
+				} else {
+					s.pinnedKeys[k] = n - 1
+				}
+			}
+			s.mu.Unlock()
+		})
+	}
+}
+
+// CurrentMeta returns the current sequence, WAL watermark, and nextRunID held
+// in memory without performing remote I/O.
+func (s *S3Store) CurrentMeta() (seq, walSeq, nextRunID uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.localSeq, s.walSeq, s.nextRunID
 }

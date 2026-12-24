@@ -129,6 +129,10 @@ func Run(ctx context.Context, plan *ir.Plan, tables Tables, opts Options) (*Resu
 	if fused, ok, err := tryFusedSemiJoinDC(r, plan.Root); err != nil {
 		return nil, budget.Check(err)
 	} else if ok {
+		if unavailWarnings, unavailInc := r.unavailableWarnings(); unavailInc {
+			fused.Warnings = append(fused.Warnings, unavailWarnings...)
+			fused.incomplete = true
+		}
 		return fused, nil
 	}
 	root, warnings, err := resolved(r, plan.Root)
@@ -137,9 +141,11 @@ func Run(ctx context.Context, plan *ir.Plan, tables Tables, opts Options) (*Resu
 	}
 	warnings = append(warnings, r.absentFields(root)...)
 	coldWarnings, coldIncomplete := r.missingColdWarnings(root)
+	unavailWarnings, unavailIncomplete := r.unavailableWarnings()
 	warnings = append(warnings, r.coldWarnings...)
 	warnings = append(warnings, coldWarnings...)
-	coldIncomplete = coldIncomplete || r.coldIncomplete
+	warnings = append(warnings, unavailWarnings...)
+	coldIncomplete = coldIncomplete || r.coldIncomplete || unavailIncomplete
 	if root, err = r.push(prepareAggs(root), true); err != nil {
 		return nil, budget.Check(err)
 	}

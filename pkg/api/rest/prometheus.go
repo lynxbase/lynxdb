@@ -12,6 +12,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/buildinfo"
 	"github.com/lynxbase/lynxdb/pkg/colstore"
 	"github.com/lynxbase/lynxdb/pkg/database"
+	"github.com/lynxbase/lynxdb/pkg/lake/indexer"
 	"github.com/lynxbase/lynxdb/pkg/mem"
 	"github.com/lynxbase/lynxdb/pkg/panicerr"
 )
@@ -65,6 +66,19 @@ type PrometheusMetrics struct {
 	walS3PutsTotal       prometheus.Counter
 	walErrorsTotal       *prometheus.CounterVec
 	walSegmentsTruncated *prometheus.CounterVec
+
+	backupsTotal      *prometheus.CounterVec
+	backupBytesCopied prometheus.Counter
+	backupBytesReused prometheus.Counter
+	backupDuration    prometheus.Histogram
+	restoresTotal     *prometheus.CounterVec
+	restoreBytesTotal prometheus.Counter
+	restoreDuration   prometheus.Histogram
+
+	lakeIndexFilesTotal        *prometheus.CounterVec
+	lakeIndexSourceBytesTotal  prometheus.Counter
+	lakeIndexSidecarBytesTotal prometheus.Counter
+	lakeIndexDurationSeconds   prometheus.Histogram
 }
 
 // NewPrometheusMetrics creates and registers all LynxDB Prometheus metrics.
@@ -256,6 +270,53 @@ func NewPrometheusMetrics() *PrometheusMetrics {
 			Name: "lynxdb_wal_segments_truncated_total",
 			Help: "Total WAL segments deleted after watermark advancement by mode.",
 		}, []string{"mode"}),
+		backupsTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "lynxdb_backups_total",
+			Help: "Total completed or failed online backups.",
+		}, []string{"result"}),
+		backupBytesCopied: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "lynxdb_backup_bytes_copied_total",
+			Help: "Total part bytes copied by online backups.",
+		}),
+		backupBytesReused: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "lynxdb_backup_bytes_reused_total",
+			Help: "Total part bytes reused incrementally by online backups.",
+		}),
+		backupDuration: prometheus.NewHistogram(prometheus.HistogramOpts{
+			Name:    "lynxdb_backup_duration_seconds",
+			Help:    "Wall time of online backup operations.",
+			Buckets: prometheus.ExponentialBuckets(0.05, 2, 16),
+		}),
+		restoresTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "lynxdb_restores_total",
+			Help: "Total completed or failed online restores.",
+		}, []string{"result"}),
+		restoreBytesTotal: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "lynxdb_restore_bytes_total",
+			Help: "Total part bytes restored into live indexes.",
+		}),
+		restoreDuration: prometheus.NewHistogram(prometheus.HistogramOpts{
+			Name:    "lynxdb_restore_duration_seconds",
+			Help:    "Wall time of online restore operations.",
+			Buckets: prometheus.ExponentialBuckets(0.05, 2, 16),
+		}),
+		lakeIndexFilesTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "lynxdb_lake_index_files_total",
+			Help: "Total external lake Parquet files processed by result.",
+		}, []string{"result"}),
+		lakeIndexSourceBytesTotal: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "lynxdb_lake_index_source_bytes_total",
+			Help: "Total source Parquet bytes indexed into .lxidx sidecars.",
+		}),
+		lakeIndexSidecarBytesTotal: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "lynxdb_lake_index_sidecar_bytes_total",
+			Help: "Total .lxidx sidecar bytes produced by lake indexing.",
+		}),
+		lakeIndexDurationSeconds: prometheus.NewHistogram(prometheus.HistogramOpts{
+			Name:    "lynxdb_lake_index_duration_seconds",
+			Help:    "Wall time to index one external lake Parquet file into a .lxidx sidecar.",
+			Buckets: prometheus.ExponentialBuckets(0.01, 2, 16),
+		}),
 	}
 
 	reg.MustRegister(
@@ -308,9 +369,38 @@ func NewPrometheusMetrics() *PrometheusMetrics {
 		pm.walS3PutsTotal,
 		pm.walErrorsTotal,
 		pm.walSegmentsTruncated,
+		pm.backupsTotal,
+		pm.backupBytesCopied,
+		pm.backupBytesReused,
+		pm.backupDuration,
+		pm.restoresTotal,
+		pm.restoreBytesTotal,
+		pm.restoreDuration,
+		pm.lakeIndexFilesTotal,
+		pm.lakeIndexSourceBytesTotal,
+		pm.lakeIndexSidecarBytesTotal,
+		pm.lakeIndexDurationSeconds,
 	)
 
 	return pm
+}
+
+// ObserveFile implements indexer.MetricsObserver to record per-file lake
+// indexing outcomes, bytes, and latency.
+func (pm *PrometheusMetrics) ObserveFile(result indexer.FileResult, sourceBytes, sidecarBytes int64, duration time.Duration) {
+	if pm == nil {
+		return
+	}
+	pm.lakeIndexFilesTotal.WithLabelValues(string(result)).Inc()
+	if result == indexer.ResultIndexed || result == indexer.ResultRaced412 {
+		if sourceBytes > 0 {
+			pm.lakeIndexSourceBytesTotal.Add(float64(sourceBytes))
+		}
+		if sidecarBytes > 0 {
+			pm.lakeIndexSidecarBytesTotal.Add(float64(sidecarBytes))
+		}
+		pm.lakeIndexDurationSeconds.Observe(duration.Seconds())
+	}
 }
 
 // ObserveFlush records a committed buffer flush.
@@ -395,6 +485,37 @@ func (pm *PrometheusMetrics) ObserveWALError(mode string) {
 func (pm *PrometheusMetrics) ObserveWALTruncate(mode string, segments int) {
 	if segments > 0 {
 		pm.walSegmentsTruncated.WithLabelValues(mode).Add(float64(segments))
+	}
+}
+
+// ObserveBackup records metrics for one completed or failed online backup.
+func (pm *PrometheusMetrics) ObserveBackup(elapsed time.Duration, copiedBytes, reusedBytes int64, err error) {
+	result := "ok"
+	if err != nil {
+		result = "error"
+	}
+	pm.backupsTotal.WithLabelValues(result).Inc()
+	pm.backupDuration.Observe(elapsed.Seconds())
+	if err == nil {
+		if copiedBytes > 0 {
+			pm.backupBytesCopied.Add(float64(copiedBytes))
+		}
+		if reusedBytes > 0 {
+			pm.backupBytesReused.Add(float64(reusedBytes))
+		}
+	}
+}
+
+// ObserveRestore records metrics for one completed or failed online restore.
+func (pm *PrometheusMetrics) ObserveRestore(elapsed time.Duration, restoredBytes int64, err error) {
+	result := "ok"
+	if err != nil {
+		result = "error"
+	}
+	pm.restoresTotal.WithLabelValues(result).Inc()
+	pm.restoreDuration.Observe(elapsed.Seconds())
+	if err == nil && restoredBytes > 0 {
+		pm.restoreBytesTotal.Add(float64(restoredBytes))
 	}
 }
 

@@ -96,6 +96,14 @@ func (pm *PrometheusMetrics) registerStorage(db *database.DB) {
 			Help: "Object store circuit breaker state (0=closed, 1=open, 2=half_open).",
 		}, func() float64 { return float64(cb.State()) }))
 	}
+	pm.registry.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+		Name: "lynxdb_indexes_unavailable",
+		Help: "Number of indexes set aside because they could not be opened.",
+	}, func() float64 { return float64(db.UnavailableIndexCount()) }))
+	pm.registry.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+		Name: "lynxdb_parts_damaged",
+		Help: "Number of live parts that turned unreadable at runtime.",
+	}, func() float64 { return float64(db.DamagedPartCount()) }))
 	pm.registry.MustRegister(spillBytesCollector{db})
 }
 
