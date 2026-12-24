@@ -100,9 +100,13 @@ run = ["actionlint", "zizmor --offline .github"]
 description = "Check that compiled Go dependencies use approved permissive licenses"
 run = "go run ./tools/lint/licenses"
 
+[tasks."lint:pkgboundary"]
+description = "Check that non-test packages under ./pkg/... do not import internal/..."
+run = "go run ./tools/lint/pkgboundary"
+
 [tasks.lint]
 description = "Run every linter"
-depends = ["lint:go", "lint:mod", "lint:shell", "lint:commits", "lint:actions", "lint:licenses"]
+depends = ["lint:go", "lint:mod", "lint:shell", "lint:commits", "lint:actions", "lint:licenses", "lint:pkgboundary"]
 
 [tasks.ci]
 description = "Run the linters and the unit tests"
