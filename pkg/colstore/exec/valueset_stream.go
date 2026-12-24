@@ -388,7 +388,7 @@ func CollectValueSet(ctx context.Context, snap *colstore.Snapshot, plan Node, op
 			// Filtered block (idx != nil): use sparse hex16 / dict paths before
 			// full-block DecodePackedHex16.
 			slot := keyExpr.path*kindSlots + int(vec.KindString) - 1
-			if w.state[slot] != slotDecoded && !ref.Paged() && !ref.Const() {
+			if w.state[slot] != slotDecoded && !ref.Paged() && !ref.Blob() && !ref.Const() {
 				if ref.Dict() && len(idx) < w.rows/2 {
 					c, err := w.entryCodes(keyExpr.path)
 					if err != nil {

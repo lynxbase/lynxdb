@@ -397,7 +397,7 @@ func streamIntoBuckets(ctx context.Context, snap *colstore.Snapshot, plan Node, 
 				if ref.Const() {
 					return wr.addBytes(ref.ConstBytes())
 				}
-				if !ref.Paged() {
+				if !ref.Paged() && !ref.Blob() {
 					vals, hasEmpty, ok, err := b.DecodePackedHex16Values(ref, w.hexVals)
 					if err != nil {
 						return err
@@ -452,7 +452,7 @@ func streamIntoBuckets(ctx context.Context, snap *colstore.Snapshot, plan Node, 
 
 			// Filtered block (idx != nil): use sparse hex16 / dict paths.
 			slot := keyExpr.path*kindSlots + int(vec.KindString) - 1
-			if w.state[slot] != slotDecoded && !ref.Paged() && !ref.Const() {
+			if w.state[slot] != slotDecoded && !ref.Paged() && !ref.Blob() && !ref.Const() {
 				if ref.Dict() && len(idx) < w.rows/2 {
 					c, err := w.entryCodes(keyExpr.path)
 					if err != nil {

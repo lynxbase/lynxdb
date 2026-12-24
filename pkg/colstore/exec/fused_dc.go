@@ -367,7 +367,7 @@ func (w *worker) fusedMarkStrings(path int, vs *ValueSet, havePre bool, sel *sel
 
 			return nil
 		}
-		if !ref.Paged() {
+		if !ref.Paged() && !ref.Blob() {
 			vals, hasEmpty, ok, err := w.b.DecodePackedHex16Values(ref, w.hexVals)
 			if err != nil {
 				return err
@@ -456,7 +456,7 @@ func (w *worker) fusedMarkStrings(path int, vs *ValueSet, havePre bool, sel *sel
 	}
 
 	// Dense selection: try DecodePackedHex16 before falling back to full column.
-	if !ref.Paged() {
+	if !ref.Paged() && !ref.Blob() {
 		ok, err := w.b.DecodePackedHex16(ref, &w.hexCol)
 		if err != nil {
 			return err
@@ -596,7 +596,7 @@ func (w *worker) fusedMarkSparseFlat(path int, ref *part.ColumnRef, sel *selecti
 			}
 		}
 	}
-	if ref.Paged() {
+	if ref.Paged() || ref.Blob() {
 		read, pages, err := w.b.TextOf(ref, sel.list, &w.candText)
 		if err != nil {
 			return err
@@ -966,7 +966,7 @@ func (w *worker) fusedCollectStringMatches(path int, vs *ValueSet, havePre bool,
 		if ref == nil {
 			return nil
 		}
-		if slot := path*kindSlots + int(vec.KindString) - 1; w.state[slot] != slotDecoded && !ref.Paged() && !ref.Const() {
+		if slot := path*kindSlots + int(vec.KindString) - 1; w.state[slot] != slotDecoded && !ref.Paged() && !ref.Blob() && !ref.Const() {
 			if havePre && !ref.Dict() && len(idx) <= w.rows/4 {
 				if ref.Count < w.rows {
 					valid, err := w.presence(path, vec.KindString)

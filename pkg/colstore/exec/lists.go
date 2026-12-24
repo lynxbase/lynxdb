@@ -938,7 +938,7 @@ func (w *worker) testCandidates(p *pred, ref *part.ColumnRef, entries bool) erro
 
 		return nil
 	}
-	if !ref.Paged() {
+	if !ref.Paged() && !ref.Blob() {
 		if used, err := w.b.PackedTextOf(ref, w.cands, &w.candText); err != nil {
 			return err
 		} else if used {
@@ -1548,7 +1548,7 @@ func (w *worker) anyListed(p *pred, ref *part.ColumnRef, inside bool, m []uint8,
 	if len(w.cands)*8 > values {
 		return false, false, false, nil
 	}
-	if !ref.Paged() {
+	if !ref.Paged() && !ref.Blob() {
 		used, err := w.b.PackedTextOf(ref, w.cands, &w.candText)
 		if err != nil {
 			return true, false, false, err
