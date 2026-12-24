@@ -22,9 +22,9 @@ import (
 
 // s3Target stores backups inside an S3-compatible bucket/prefix via pkg/objstore.
 type s3Target struct {
-	store     objstore.Store
-	prefix    string // normalized without leading/trailing slash
-	owned     bool
+	store  objstore.Store
+	prefix string // normalized without leading/trailing slash
+	owned  bool
 }
 
 func openS3Target(ctx context.Context, t Target) (*s3Target, error) {

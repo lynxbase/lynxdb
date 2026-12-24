@@ -24,16 +24,16 @@ const (
 
 // StorageJobStatus is an immutable point-in-time view of an async backup or restore job.
 type StorageJobStatus struct {
-	ID         string                  `json:"job_id"`
-	Kind       StorageJobKind          `json:"kind"`
-	State      JobState                `json:"status"`
-	Started    time.Time               `json:"created_at"`
-	Finished   time.Time               `json:"completed_at,omitzero"`
-	Elapsed    time.Duration           `json:"-"`
-	Progress   backup.ProgressSnapshot `json:"progress"`
-	Backup     *backup.Summary         `json:"backup,omitempty"`
-	Restore    *backup.RestoreSummary  `json:"restore,omitempty"`
-	Err        error                   `json:"-"`
+	ID       string                  `json:"job_id"`
+	Kind     StorageJobKind          `json:"kind"`
+	State    JobState                `json:"status"`
+	Started  time.Time               `json:"created_at"`
+	Finished time.Time               `json:"completed_at,omitzero"`
+	Elapsed  time.Duration           `json:"-"`
+	Progress backup.ProgressSnapshot `json:"progress"`
+	Backup   *backup.Summary         `json:"backup,omitempty"`
+	Restore  *backup.RestoreSummary  `json:"restore,omitempty"`
+	Err      error                   `json:"-"`
 }
 
 // StorageJob tracks a running or recently finished online backup or restore.

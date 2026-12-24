@@ -94,7 +94,7 @@ func validSimpleName(s string) bool {
 	return true
 }
 
-func validBackupID(id string) bool { return validSimpleName(id) }
+func validBackupID(id string) bool    { return validSimpleName(id) }
 func validIndexName(name string) bool { return validSimpleName(name) }
 func validPartName(name string) bool {
 	return validSimpleName(name) && strings.HasSuffix(name, ".part")
