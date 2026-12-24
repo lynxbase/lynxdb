@@ -13,9 +13,11 @@ const MaxFuzzyEdits = 2
 // exchanges two characters that stand next to each other, which a match
 // then does not edit again.
 type fuzzy struct {
-	// head is the lowered bytes that a token starts with, of headRunes
-	// runes, and tail the runes of the rest of the word, which the rest of
-	// the token is within edits of.
+	// word is the full lowered UTF-8 bytes of the target word, head the
+	// lowered bytes that a token starts with (of headRunes runes), and tail
+	// the runes of the rest of the word, which the rest of the token is
+	// within edits of.
+	word      []byte
 	head      []byte
 	headRunes int
 	tail      []rune
@@ -51,7 +53,7 @@ func Fuzzy(word string, edits, prefix int, swaps bool) Pattern {
 	if edits == 0 {
 		return Word(word).IgnoreCase()
 	}
-	f := &fuzzy{head: []byte(string(runes[:prefix])), headRunes: prefix, tail: runes[prefix:], edits: edits, swaps: swaps, ascii: true}
+	f := &fuzzy{word: lower, head: []byte(string(runes[:prefix])), headRunes: prefix, tail: runes[prefix:], edits: edits, swaps: swaps, ascii: true}
 	for i, r := range f.tail {
 		f.ascii = f.ascii && r < utf8.RuneSelf
 		f.set |= setOf(r)
@@ -84,6 +86,7 @@ func Fuzzy(word string, edits, prefix int, swaps bool) Pattern {
 	if tokenRunes(string(f.head)) {
 		t.anchorOn(string(f.head))
 	}
+	t.initWordPattern()
 
 	return Pattern{token: t}
 }
