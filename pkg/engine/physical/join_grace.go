@@ -423,15 +423,14 @@ type joinIterator struct {
 	keyBuf, rowBuf             []byte
 
 	// In-RAM fast-path state (also used for Cross join when not spilled).
-	inMem       *joinHashTable
-	input       *pipeline.Batch
-	pos         int
-	curCand     int32 // current rowID in chain (or cross-join index)
-	hits        int64
-	tail        int
-	leftDone    bool
-	buildBytes  int64
-	probeBytes  int64
+	inMem      *joinHashTable
+	input      *pipeline.Batch
+	pos        int
+	curCand    int32 // current rowID in chain (or cross-join index)
+	hits       int64
+	tail       int
+	buildBytes int64
+	probeBytes int64
 
 	// Hybrid Grace Hash Join state (only allocated when build spills).
 	spilled       bool

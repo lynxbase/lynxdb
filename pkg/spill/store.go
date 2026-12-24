@@ -3,7 +3,6 @@ package spill
 import (
 	"context"
 	"errors"
-	"io"
 
 	"github.com/lynxbase/lynxdb/pkg/mem"
 )
@@ -137,9 +136,4 @@ func QueryIDFrom(ctx context.Context) string {
 		return id
 	}
 	return "q"
-}
-
-// isEOF reports whether err indicates end of stream.
-func isEOF(err error) bool {
-	return errors.Is(err, io.EOF)
 }

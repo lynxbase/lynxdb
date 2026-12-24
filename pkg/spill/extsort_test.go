@@ -15,13 +15,13 @@ import (
 
 func TestSortKeyEncodingEdgeCases(t *testing.T) {
 	type sample struct {
-		name  string
-		kind  vec.Kind
-		iv    int64
-		fv    float64
-		bv    bool
-		raw   []byte
-		rank  int // expected ascending order group (equal rank => equal key)
+		name string
+		kind vec.Kind
+		iv   int64
+		fv   float64
+		bv   bool
+		raw  []byte
+		rank int // expected ascending order group (equal rank => equal key)
 	}
 
 	// Ordered ascending (NullsFirst=false => nulls last).

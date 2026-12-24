@@ -27,7 +27,7 @@ func buildHighCardDocs(n, distinctKeys, distinctSpans int, zipfSkew bool) [][]by
 			kIdx = 1 + rng.IntN(max(1, distinctKeys-1))
 		}
 		spanIdx := rng.IntN(distinctSpans)
-		dur := float64(10 + rng.IntN(5000)) + float64(rng.IntN(100))/100.0
+		dur := float64(10+rng.IntN(5000)) + float64(rng.IntN(100))/100.0
 		svc := fmt.Sprintf("svc-%02d", i%8)
 		docs[i] = fmt.Appendf(nil,
 			`{"ts":%d,"trace_id":"%016x-%s","service":"%s","span_id":"span-%08d","duration":%.2f,"msg":"msg-%04d"}`,
@@ -82,24 +82,6 @@ func sortStrings(a []string) {
 			a[j], a[j-1] = a[j-1], a[j]
 		}
 	}
-}
-
-func newTightSpillBudget(softLimit, hardLimit int64) (*mem.BytePool, *mem.Budget, context.Context, context.CancelFunc) {
-	pool := mem.NewBytePool("query", hardLimit)
-	pool.SetFixedLimit(hardLimit)
-	// SoftRatioPercent sets pool.SoftLimit(), while Budget.SoftLimit() is
-	// min(0.70*limit, 0.75*pool.Limit()/active). Use pool.SetSoftRatioPercent
-	// and a query limit whose 70% equals softLimit.
-	queryLimit := hardLimit
-	if softLimit > 0 {
-		// Budget.softCap = 70% of budget.limit; pool soft triggers at 80% of pool.Limit().
-		// Size queryLimit so softCap ~ softLimit while hard limit allows spill buffers.
-		queryLimit = max(hardLimit, (softLimit*10)/7)
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	budget := mem.NewBudgetWithPool(queryLimit, pool, cancel)
-	ctx = mem.WithBudget(ctx, budget)
-	return pool, budget, ctx, cancel
 }
 
 func TestForcedSpillDifferentialParity_AggDistinctDDSketchAndSort(t *testing.T) {
