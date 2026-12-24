@@ -103,6 +103,20 @@ func (c *compiler) join(st *pipe, n *ast.JoinCommand) error {
 	for a := range left.names {
 		st.aliases[a] = true
 	}
+	if j.Kind != ir.JoinSemi && j.Kind != ir.JoinAnti {
+		if j.LeftQualifier != "" || j.RightQualifier != "" {
+			if st.joinQualifiers == nil {
+				st.joinQualifiers = map[string]bool{}
+			}
+			if j.LeftQualifier != "" {
+				st.joinQualifiers[j.LeftQualifier] = true
+				delete(st.sourceAliases, j.LeftQualifier)
+			}
+			if j.RightQualifier != "" {
+				st.joinQualifiers[j.RightQualifier] = true
+			}
+		}
+	}
 	return nil
 }
 

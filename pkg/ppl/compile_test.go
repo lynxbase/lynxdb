@@ -72,6 +72,27 @@ func TestUncorrelatedSubqueriesCompile(t *testing.T) {
 	}
 }
 
+// TestCorrelatedExistsCompile pins equality-correlated EXISTS and NOT EXISTS
+// subqueries, including table aliases, search-level exists, and nested
+// single-level correlations.
+func TestCorrelatedExistsCompile(t *testing.T) {
+	for _, q := range []string{
+		"source=t1 as a | where exists [ source=t2 | where a.id = id ]",
+		"source=t1 as a | where not exists [ source=t2 as b | where a.id = b.id ]",
+		"source=otel_logs as a | where a.TraceId != '' AND match(a.Body, 'error failed') | where exists [ source=otel_logs as b | where b.ServiceName = 'payment' AND a.TraceId = b.TraceId ] | stats dc(TraceId)",
+		"source=table as t1 exists [ source=table as t2 | where t1.a = t2.a ]",
+		"source=table as t1 not exists [ source=table as t2 | where t1.a = t2.a ]",
+		"source=a | where exists [ source=b | where exists [ source=c | where b.x = y ] ]",
+		"source=t1 as a | where exists [ source=t2 as b | where a.k1 = b.k1 AND a.k2 = b.k2 ]",
+		"source=logs | where exists [ source=users | where host = logs.host ] | fields host",
+		"source=logs | eval k = 1 | where exists [ source=users | fields u | where u = k ]",
+	} {
+		if _, err := Compile(q); err != nil {
+			t.Errorf("%s: %v", q, err)
+		}
+	}
+}
+
 func TestCompileErrors(t *testing.T) {
 	cases := []struct {
 		q    string
@@ -165,11 +186,12 @@ func TestCompileErrors(t *testing.T) {
 		{"source=t | stats earliest(status, event_time) by host", ErrUnsupportedFeature, "earliest ordered by event_time is not supported"},
 		{"source=t | eventstats latest(msg, date_add(_time, INTERVAL 1 DAY)) as m", ErrUnsupportedFeature, "latest ordered by an expression is not supported"},
 		{"source=outer | eval m = [ source=inner | where outer.b = inner.d | stats max(c) ]", ErrUnsupportedFeature, "correlated subqueries are not supported: the subquery refers to outer.b"},
-		{"source=t1 as a | where exists [ source=t2 | where a.id = id ]", ErrUnsupportedFeature, "the subquery refers to a.id of the outer query"},
+		{"source=t1 as a | where exists [ source=t2 | where a.id > id ]", ErrUnsupportedFeature, "the subquery refers to a.id of the outer query"},
+		{"source=t1 as a | where exists [ source=t2 as b | where a.id = b.id OR b.x = 1 ]", ErrUnsupportedFeature, "the subquery refers to a.id of the outer query"},
+		{"source=t1 as a | where exists [ source=t2 as b | where a.id = b.id | stats count() ]", ErrUnsupportedFeature, "outer fields before stats"},
 		{"source=outer | where a in [ source=inner | where b > 1 ]", ErrSemantic, "an IN subquery must name the columns it returns"},
 		{"source=outer | where a in [ source=inner | fields b, c ]", ErrSemantic, "the IN subquery returns 2 columns for 1 values"},
 		{"source=a | where exists [ source=b | where exists [ source=c | where a.x = y ] ]", ErrUnsupportedFeature, "the subquery refers to a.x"},
-		{"source=a | where exists [ source=b | where exists [ source=c | where b.x = y ] ]", ErrUnsupportedFeature, "the subquery refers to b.x"},
 		{"source=logs | eval lim = 10 | where exists [ source=users | fields owner, n | where n > lim ]", ErrUnsupportedFeature, "the subquery refers to field lim of the outer query"},
 		{"source=logs | eval lim = 10 | where host in [ source=users | stats count() by host | sort lim | fields host ]", ErrUnsupportedFeature, "the subquery refers to field lim"},
 		{"source=a | eval k = 1 | where exists [ source=b | where exists [ source=c | fields n | where n = k ] ]", ErrUnsupportedFeature, "the subquery refers to field k of the outer query"},

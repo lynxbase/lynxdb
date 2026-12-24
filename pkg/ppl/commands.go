@@ -251,6 +251,104 @@ func jsonLiteral(v any) *ir.Literal {
 }
 
 func (c *compiler) command(st *pipe, cmd ast.Command) error {
+	if cs := c.activeCorr(); cs != nil && cs.hasCorr {
+		return c.commandAfterCorr(st, cs, cmd)
+	}
+	return c.runCommand(st, cmd)
+}
+
+func (c *compiler) materializeCorr(st *pipe, cs *corrScope) {
+	if cs.materialized {
+		return
+	}
+	assigns := make([]ir.Assign, len(cs.pairs))
+	for i := range cs.pairs {
+		col := "\x00corr_" + strconv.Itoa(i)
+		cs.pairs[i].col = col
+		assigns[i] = ir.Assign{Name: col, Expr: cs.pairs[i].inner}
+	}
+	st.node = &ir.Compute{Input: st.node, Assigns: assigns}
+	cs.materialized = true
+}
+
+func (c *compiler) commandAfterCorr(st *pipe, cs *corrScope, cmd ast.Command) error {
+	switch n := cmd.(type) {
+	case *ast.WhereCommand:
+		return c.where(st, n)
+	case *ast.FieldsCommand:
+		c.materializeCorr(st, cs)
+		if err := c.fields(st, n); err != nil {
+			return err
+		}
+		// Keep materialized correlation columns alive through projection.
+		if p, ok := st.node.(*ir.Project); ok {
+			if !p.Drop {
+				cp := *p
+				cp.Names = append(append([]string(nil), p.Names...), corrCols(cs)...)
+				st.node = &cp
+			}
+		}
+		return nil
+	case *ast.RenameCommand, *ast.ReplaceCommand, *ast.EvalCommand, *ast.FillnullCommand,
+		*ast.ConvertCommand, *ast.ParseCommand, *ast.RexCommand, *ast.RegexCommand, *ast.BinCommand:
+		c.materializeCorr(st, cs)
+		return c.runCommand(st, cmd)
+	case *ast.HeadCommand:
+		if n.Count < 0 || n.From < 0 {
+			return semanticErr(n, "head size and offset must not be negative")
+		}
+		if n.Count == 0 || n.From > 0 {
+			return correlated(n, "outer fields before head")
+		}
+		return nil
+	case *ast.SortCommand:
+		if _, err := c.sortKeys(n.Keys, st.schema()); err != nil {
+			return err
+		}
+		if n.Count > 0 {
+			return correlated(n, "outer fields before sort %d", n.Count)
+		}
+		return nil
+	case *ast.ReverseCommand:
+		return nil
+	case *ast.DedupCommand:
+		if n.Count < 1 {
+			return semanticErr(n, "dedup count must be greater than 0")
+		}
+		s := st.schema()
+		for _, f := range n.Fields {
+			ref, err := c.resolveField(f, s)
+			if err != nil {
+				return err
+			}
+			if !n.KeepEmpty && !isCorrInnerField(cs, ref.Name) {
+				return correlated(n, "outer fields before dedup")
+			}
+		}
+		return nil
+	default:
+		return correlated(cmd, "outer fields before %s", cmd.Name())
+	}
+}
+
+func corrCols(cs *corrScope) []string {
+	cols := make([]string, len(cs.pairs))
+	for i, p := range cs.pairs {
+		cols[i] = p.col
+	}
+	return cols
+}
+
+func isCorrInnerField(cs *corrScope, name string) bool {
+	for _, p := range cs.pairs {
+		if ref, ok := p.inner.(*ir.FieldRef); ok && ref.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *compiler) runCommand(st *pipe, cmd ast.Command) error {
 	var err error
 	switch n := cmd.(type) {
 	case *ast.WhereCommand:
@@ -334,6 +432,9 @@ func (c *compiler) command(st *pipe, cmd ast.Command) error {
 }
 
 func (c *compiler) where(st *pipe, n *ast.WhereCommand) error {
+	if cs := c.activeCorr(); cs != nil {
+		return c.whereCorr(st, cs, n)
+	}
 	x := c.ectx(st.schema())
 	cond, err := x.expr(n.Cond)
 	if err != nil {
@@ -346,13 +447,76 @@ func (c *compiler) where(st *pipe, n *ast.WhereCommand) error {
 	return nil
 }
 
+func appendASTConjuncts(dst []ast.Expr, e ast.Expr) []ast.Expr {
+	if b, ok := e.(*ast.Binary); ok && b.Op == "and" {
+		return appendASTConjuncts(appendASTConjuncts(dst, b.L), b.R)
+	}
+	return append(dst, e)
+}
+
+func (c *compiler) whereCorr(st *pipe, cs *corrScope, n *ast.WhereCommand) error {
+	x := c.ectx(st.schema())
+	var keep []ir.Expr
+	var newPairs []corrPair
+	for _, conj := range appendASTConjuncts(nil, n.Cond) {
+		e, err := x.expr(conj)
+		if err == nil {
+			if err := requireBool(conj, e); err != nil {
+				return err
+			}
+			keep = append(keep, e)
+			continue
+		}
+		if b, ok := conj.(*ast.Binary); ok && (b.Op == "=" || b.Op == "==") {
+			pair, matched, cerr := c.tryCorrEquality(st, cs, b)
+			if cerr != nil {
+				return cerr
+			}
+			if matched {
+				if !hasCorrPair(cs.pairs, pair) && !hasCorrPair(newPairs, pair) {
+					newPairs = append(newPairs, pair)
+				}
+				continue
+			}
+		}
+		return err
+	}
+	if len(keep) > 0 {
+		st.node = &ir.Filter{Input: st.node, Cond: ir.And(keep...)}
+	}
+	if len(newPairs) > 0 {
+		cs.hasCorr = true
+		if cs.materialized {
+			assigns := make([]ir.Assign, len(newPairs))
+			for i := range newPairs {
+				col := "\x00corr_" + strconv.Itoa(len(cs.pairs)+i)
+				newPairs[i].col = col
+				assigns[i] = ir.Assign{Name: col, Expr: newPairs[i].inner}
+			}
+			st.node = &ir.Compute{Input: st.node, Assigns: assigns}
+		}
+		cs.pairs = append(cs.pairs, newPairs...)
+	}
+	return nil
+}
+
+func hasCorrPair(pairs []corrPair, target corrPair) bool {
+	os, is := target.outer.String(), target.inner.String()
+	for _, p := range pairs {
+		if p.outer.String() == os && p.inner.String() == is {
+			return true
+		}
+	}
+	return false
+}
+
 func (c *compiler) fields(st *pipe, n *ast.FieldsCommand) error {
 	s := st.schema()
 	names := make([]string, len(n.Fields))
 	var paths []ir.Assign
 	var renames []ir.Rename
 	for i, f := range n.Fields {
-		name := canonicalField(f)
+		name := canonicalField(c.stripSelfQualifier(f, s))
 		if !ir.IsNamePattern(name) {
 			t, ok := s.Resolve(name)
 			if !ok {
@@ -412,7 +576,7 @@ func (c *compiler) replace(st *pipe, n *ast.ReplaceCommand) error {
 	s := st.schema()
 	comp := &ir.Compute{Input: st.node}
 	for _, f := range n.Fields {
-		ref, err := resolve(f, s)
+		ref, err := c.resolveField(f, s)
 		if err != nil {
 			return err
 		}
@@ -492,7 +656,7 @@ func (c *compiler) groupKeys(by *ast.ByClause, s ir.Schema) ([]ir.NamedExpr, err
 		if field == nil {
 			field = &ast.Field{Parts: []string{ir.TimeColumn}}
 		}
-		ref, err := resolve(field, s)
+		ref, err := c.resolveField(field, s)
 		if err != nil {
 			return err
 		}
@@ -516,7 +680,7 @@ func (c *compiler) groupKeys(by *ast.ByClause, s ir.Schema) ([]ir.NamedExpr, err
 		}
 	}
 	for _, f := range by.Fields {
-		ref, err := resolve(f, s)
+		ref, err := c.resolveField(f, s)
 		if err != nil {
 			return nil, err
 		}
@@ -678,7 +842,7 @@ func (c *compiler) dedup(st *pipe, n *ast.DedupCommand) error {
 		d.Nulls = ir.DedupKeepNulls
 	}
 	for _, f := range n.Fields {
-		ref, err := resolve(f, s)
+		ref, err := c.resolveField(f, s)
 		if err != nil {
 			return err
 		}
@@ -691,7 +855,7 @@ func (c *compiler) dedup(st *pipe, n *ast.DedupCommand) error {
 func (c *compiler) sortKeys(keys []ast.SortField, s ir.Schema) ([]ir.SortKey, error) {
 	var out []ir.SortKey
 	for _, k := range keys {
-		ref, err := resolve(k.Field, s)
+		ref, err := c.resolveField(k.Field, s)
 		if err != nil {
 			return nil, err
 		}

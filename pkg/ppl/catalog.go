@@ -29,7 +29,7 @@ type CommandSupport struct {
 var commandCatalog = map[string]CommandSupport{
 	"search":           {Support: Partial, Notes: "free-text terms match whole tokens of the string values of every field of the event, also inside arrays and objects, and a term of digits matches numbers; =, != and IN match the tokens of a field in any case, and numbers or booleans for numeric or boolean values; wildcards match within a token, or the whole field value in any case when the pattern holds punctuation; a quoted phrase matches its tokens one after another, whatever separates them; <, <=, > and >= compare values; time modifiers supported; cross-cluster prefixes are read as part of the index name"},
 	"where":            {Support: Full},
-	"subquery":         {Support: Partial, Notes: "uncorrelated IN, EXISTS and scalar subqueries; a subquery is evaluated once before the outer query; correlated subqueries are not supported: a reference through the outer source name or alias (outer.b), or to a field only the outer query has, fails to compile, and an unqualified name the subquery can also have reads the subquery's own field"},
+	"subquery":         {Support: Partial, Notes: "IN, EXISTS, NOT EXISTS and scalar subqueries, including equality-correlated EXISTS and NOT EXISTS with table aliases; non-equality correlations, multi-level outer correlations, and correlated IN or scalar subqueries are not supported"},
 	"fields":           {Support: Full},
 	"table":            {Support: Full},
 	"rename":           {Support: Full},
