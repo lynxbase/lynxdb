@@ -200,7 +200,7 @@ func (l *Loader) Batch() *shred.Batch {
 	}
 	l.mu.Unlock()
 
-	return l.s.spare.take(l.s.shredOptions())
+	return l.s.spare.take(l.s.shredOptions(), l.s.opts.IngestBudget)
 }
 
 // release takes back batches whose rows were written; the caller holds l.mu.
@@ -530,7 +530,7 @@ func (l *Loader) finish() error {
 	l.release(l.group)
 	l.group = nil
 	for i, b := range l.free {
-		l.s.spare.keep(b, len(l.s.shards))
+		l.s.spare.keep(b, l.s.maxShards, l.s.opts.IngestBudget)
 		l.free[i] = nil
 	}
 	l.free = nil

@@ -280,7 +280,7 @@ func killWrite(s *Store, w int64, cfg killConfig, acked *atomic.Int64) {
 		// AppendRows cuts a request where the buffers run out of room, and a
 		// flush may take what comes before the cut alone. One piece is in one
 		// buffer, which one flush takes and commits whole.
-		done := s.appendPiece(buf, 0, shred.Intake{})
+		done := s.appendPiece(buf, 0, shred.Intake{}, 0)
 		if err := s.Sync(); err != nil || done.Rejected != 0 {
 			say("error flush: %d lines rejected, %v", done.Rejected, err)
 

@@ -232,7 +232,7 @@ func (s *Store) writeRunPart(p *runPart, staged bool) (out *PartFile, err error)
 	} else {
 		pw.Reset(pf, flushed)
 	}
-	block := s.cut.take(shred.Options{})
+	block := s.cut.take(shred.Options{}, s.opts.IngestBudget)
 	runs := make([]shred.Run, len(p.segs))
 	for i, sg := range p.segs {
 		runs[i] = shred.Run{Batch: sg.b, From: sg.from, To: sg.to}
@@ -274,7 +274,7 @@ func (s *Store) writeRunPart(p *runPart, staged bool) (out *PartFile, err error)
 		return nil, err
 	}
 	s.countWrites(0, pw)
-	s.cut.keep(block, runtime.GOMAXPROCS(0))
+	s.cut.keep(block, s.maxShards, s.opts.IngestBudget)
 	runWriters.Put(pw)
 
 	return pf, nil

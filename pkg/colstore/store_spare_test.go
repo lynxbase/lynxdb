@@ -22,7 +22,7 @@ func TestWrittenBatchesAreFilledAgain(t *testing.T) {
 
 		return len(s.spare.held)
 	}
-	for round := 0; round < 3*len(s.shards); round++ {
+	for round := 0; round < 3*s.maxShards; round++ {
 		if _, err := s.Append(storeDocs(round*100, 100)); err != nil {
 			t.Fatal(err)
 		}
@@ -56,7 +56,7 @@ func TestWrittenBatchesAreFilledAgain(t *testing.T) {
 	for _, h := range snap.Parts() {
 		rows += h.Rows
 	}
-	if want := uint64(3*len(s.shards)*100 + 100); rows != want {
+	if want := uint64(3*s.maxShards*100 + 100); rows != want {
 		t.Fatalf("%d rows, want %d", rows, want)
 	}
 }

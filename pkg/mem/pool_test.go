@@ -551,6 +551,21 @@ func TestQueryPool32ConcurrentBudgets(t *testing.T) {
 	}
 }
 
+func TestRootPoolConfigureIngestLimit(t *testing.T) {
+	root := NewRootPool(100 << 20) // Ingest auto = 15 MiB
+	if got := root.Ingest.Limit(); got != 15<<20 {
+		t.Fatalf("auto Ingest.Limit = %d, want 15 MiB", got)
+	}
+	root.ConfigureIngestLimit(32 << 20)
+	if got := root.Ingest.Limit(); got != 32<<20 {
+		t.Fatalf("configured Ingest.Limit = %d, want 32 MiB", got)
+	}
+	root.ConfigureIngestLimit(0)
+	if got := root.Ingest.Limit(); got != 15<<20 {
+		t.Fatalf("restored auto Ingest.Limit = %d, want 15 MiB", got)
+	}
+}
+
 func TestRootPoolConfigureQueryLimitAndAutoMaxMemory(t *testing.T) {
 	root := NewRootPool(100 << 20) // Query auto = 45 MiB, elastic = 60 MiB
 	if got := root.Query.ElasticLimit(); got != 60<<20 {

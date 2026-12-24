@@ -797,6 +797,25 @@ func (r *RootPool) Used() int64 {
 	return r.Ingest.Used() + r.Merge.Used() + r.Cache.Used() + r.Query.Used()
 }
 
+// ConfigureIngestLimit applies ingest.max_buffer_bytes to r.Ingest. When
+// maxBufferBytes > 0, r.Ingest uses that explicit ceiling. When
+// maxBufferBytes <= 0, r.Ingest reverts to its auto-sized 15% share of
+// r.EffectiveLimit.
+func (r *RootPool) ConfigureIngestLimit(maxBufferBytes int64) {
+	if r == nil || r.Ingest == nil {
+		return
+	}
+	if maxBufferBytes > 0 {
+		r.Ingest.SetFixedLimit(maxBufferBytes)
+		return
+	}
+	var autoLimit int64
+	if r.EffectiveLimit > 0 {
+		autoLimit = pctOf(r.EffectiveLimit, DefaultIngestPoolPct)
+	}
+	r.Ingest.SetLimit(autoLimit)
+}
+
 // ConfigureQueryLimit applies query.max_total_memory to r.Query. When
 // maxTotalMemory > 0, r.Query uses an explicit fixed ceiling of maxTotalMemory
 // bytes (no elastic borrowing past it). When maxTotalMemory <= 0, r.Query
