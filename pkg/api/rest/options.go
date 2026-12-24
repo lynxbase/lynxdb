@@ -3,6 +3,7 @@ package rest
 import (
 	"net/http"
 
+	"github.com/lynxbase/lynxdb/pkg/auth"
 	"github.com/lynxbase/lynxdb/pkg/lake"
 	"github.com/lynxbase/lynxdb/pkg/load"
 	"github.com/lynxbase/lynxdb/pkg/objstore"
@@ -93,6 +94,44 @@ func WithLoadS3Factory(fn load.S3ClientFactory) ServerOption {
 func WithLakeCatalog(cat lake.Catalog) ServerOption {
 	return func(s *Server) error {
 		s.lakeCatalog = cat
+		return nil
+	}
+}
+
+// WithAuthenticator replaces the default KeyStoreAuthenticator across REST,
+// Elasticsearch compatibility, Splunk HEC, and OTLP HTTP/gRPC transports.
+// Exported as an open-core extension seam for OIDC/SAML/custom identity providers (#175).
+func WithAuthenticator(a auth.Authenticator) ServerOption {
+	return func(s *Server) error {
+		s.authenticator = a
+		return nil
+	}
+}
+
+// WithPolicyResolver attaches a PolicyResolver that computes the base
+// query.Policy for each authenticated query/metadata request before caller
+// restrict parameters are narrowed monotonically (#175, #350).
+func WithPolicyResolver(r auth.PolicyResolver) ServerOption {
+	return func(s *Server) error {
+		s.policyResolver = r
+		return nil
+	}
+}
+
+// WithQuotaEnforcer attaches a QuotaEnforcer for per-tenant/per-key query
+// admission, ingest admission, and S3 scan byte accounting (#175, #334).
+func WithQuotaEnforcer(q auth.QuotaEnforcer) ServerOption {
+	return func(s *Server) error {
+		s.quotaEnforcer = q
+		return nil
+	}
+}
+
+// WithAuditSink attaches an AuditSink that receives compliance records for
+// authentication, query, ingest, key management, and DDL events (#175).
+func WithAuditSink(sink auth.AuditSink) ServerOption {
+	return func(s *Server) error {
+		s.auditSink = sink
 		return nil
 	}
 }

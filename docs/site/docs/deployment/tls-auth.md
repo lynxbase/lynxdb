@@ -71,9 +71,12 @@ lynxdb server --data-dir /var/lib/lynxdb --auth
 ```yaml
 auth:
   enabled: true
+  root_key_file: "/run/secrets/lynxdb_root_key" # optional: pre-provision first root key
 ```
 
-On the first start with no keys, the server generates a root key and prints it once to stderr:
+To supply the initial root key without scraping stderr logs in automated deployments, set `auth.root_key_file` (`LYNXDB_AUTH_ROOT_KEY_FILE` / `LYNXDB_ROOT_KEY_FILE` or `--auth-root-key-file`) to a mounted secret file, or set `auth.root_key` (`LYNXDB_AUTH_ROOT_KEY` / `LYNXDB_ROOT_KEY`). A single trailing newline in the file is ignored, and the server prints no key at startup. Invalid values stop startup with an error naming the setting and without printing the value. `auth.root_key` is redacted to `****` in `GET /api/v1/config` and `lynxdb config show`. Once `<data_dir>/auth/keys.json` already holds keys, the bootstrap setting is not re-applied so a rotated root key is never resurrected on restart.
+
+Without a configured root key, on the first start with no keys, the server generates a root key and prints it once to stderr:
 
 ```text
   ⚠  Auth enabled — no API keys exist. Generated root key:
@@ -104,14 +107,14 @@ Credentials are saved per server URL in `credentials.yaml` under the user config
 Key management needs the root key.
 
 ```bash
-lynxdb auth create --name filebeat-prod --scope ingest
-lynxdb auth create --name dashboards --scope query --expires 90d --description "read-only dashboards"
+lynxdb auth create --name filebeat-prod --scope ingest --indexes 'app-*'
+lynxdb auth create --name dashboards --scope query --read-indexes 'app-*,metrics' --expires 90d --description "read-only dashboards"
 lynxdb auth list
 lynxdb auth revoke <id>
 lynxdb auth rotate-root
 ```
 
-`create` prints the token once; for an `ingest` key it also prints a ready-to-paste Filebeat `output.elasticsearch` block with the key in `api_key` form. `--expires` takes `30d`, `90d`, `1y` or `never` (default). `rotate-root` creates a root key, revokes the current one, and stores the replacement in the local credentials.
+`create` prints the token once; for an `ingest` key it also prints a ready-to-paste Filebeat `output.elasticsearch` block with the key in `api_key` form. `--expires` takes `30d`, `90d`, `1y` or `never` (default). `--indexes`, `--read-indexes`, and `--write-indexes` restrict a key to named indexes or `*` glob patterns across queries, subsearches, metadata endpoints, ingest protocols, and index DDL; omitting them leaves the key unrestricted. Writes to the reserved `system.*` namespace are always denied, and `source=*` never expands to `system.*`. `rotate-root` creates a root key, revokes the current one, and stores the replacement in the local credentials.
 
 ### Scopes
 

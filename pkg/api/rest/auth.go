@@ -4,7 +4,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -19,14 +21,28 @@ func (s *Server) handleCreateKey(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var input struct {
-		Name          string `json:"name"`
-		Scope         string `json:"scope"`
-		Description   string `json:"description"`
-		ExpiresIn     string `json:"expires_in"`
-		MaxConcurrent int    `json:"max_concurrent"`
+		Name          string   `json:"name"`
+		Scope         string   `json:"scope"`
+		Description   string   `json:"description"`
+		ExpiresIn     string   `json:"expires_in"`
+		MaxConcurrent int      `json:"max_concurrent"`
+		Indexes       []string `json:"indexes"`
+		ReadIndexes   []string `json:"read_indexes"`
+		WriteIndexes  []string `json:"write_indexes"`
 	}
 
-	if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&input); err != nil {
+		if strings.HasPrefix(err.Error(), "json: unknown field ") {
+			respondError(w, ErrCodeValidationError, http.StatusBadRequest, err.Error())
+			return
+		}
+		respondError(w, ErrCodeInvalidJSON, http.StatusBadRequest, "Invalid JSON body")
+
+		return
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
 		respondError(w, ErrCodeInvalidJSON, http.StatusBadRequest, "Invalid JSON body")
 
 		return
@@ -54,6 +70,12 @@ func (s *Server) handleCreateKey(w http.ResponseWriter, r *http.Request) {
 		scope = auth.Scope(input.Scope)
 	}
 
+	indexAccess, err := resolveKeyIndexAccess(scope, input.Indexes, input.ReadIndexes, input.WriteIndexes)
+	if err != nil {
+		respondError(w, ErrCodeValidationError, http.StatusBadRequest, err.Error())
+		return
+	}
+
 	var expiresAt time.Time
 	if input.ExpiresIn != "" && input.ExpiresIn != "never" {
 		dur, err := parseExpiresIn(input.ExpiresIn)
@@ -72,14 +94,49 @@ func (s *Server) handleCreateKey(w http.ResponseWriter, r *http.Request) {
 		Description:   input.Description,
 		ExpiresAt:     expiresAt,
 		MaxConcurrent: input.MaxConcurrent,
+		Indexes:       indexAccess,
 	})
 	if err != nil {
+		if errors.Is(err, auth.ErrInvalidIndexPattern) || errors.Is(err, auth.ErrSystemIndexWrite) {
+			respondError(w, ErrCodeValidationError, http.StatusBadRequest, err.Error())
+			return
+		}
 		respondInternalError(w, "Failed to create API key")
 
 		return
 	}
 
+	s.emitAudit(r.Context(), r, auth.AuditEvent{
+		Action:     "key.create",
+		Resource:   created.ID,
+		StatusCode: http.StatusCreated,
+	})
 	respondData(w, http.StatusCreated, created)
+}
+
+func resolveKeyIndexAccess(scope auth.Scope, indexes, readIndexes, writeIndexes []string) (auth.IndexAccess, error) {
+	if len(indexes) > 0 && (len(readIndexes) > 0 || len(writeIndexes) > 0) {
+		return auth.IndexAccess{}, fmt.Errorf("cannot combine indexes with read_indexes or write_indexes")
+	}
+	var access auth.IndexAccess
+	if len(indexes) > 0 {
+		switch scope {
+		case auth.ScopeQuery:
+			access.Read = slices.Clone(indexes)
+		case auth.ScopeIngest:
+			access.Write = slices.Clone(indexes)
+		default:
+			access.Read = slices.Clone(indexes)
+			access.Write = slices.Clone(indexes)
+		}
+	} else {
+		access.Read = slices.Clone(readIndexes)
+		access.Write = slices.Clone(writeIndexes)
+	}
+	if err := auth.ValidateIndexAccess(access); err != nil {
+		return auth.IndexAccess{}, err
+	}
+	return access, nil
 }
 
 // parseExpiresIn parses a human-readable duration string like "30d", "90d", "1y".
@@ -180,6 +237,11 @@ func (s *Server) handleUpdateKey(w http.ResponseWriter, r *http.Request) {
 		s.db.NotifyKeyQuotaChanged()
 	}
 
+	s.emitAudit(r.Context(), r, auth.AuditEvent{
+		Action:     "key.update",
+		Resource:   updated.ID,
+		StatusCode: http.StatusOK,
+	})
 	respondData(w, http.StatusOK, updated)
 }
 
@@ -210,6 +272,11 @@ func (s *Server) handleRevokeKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	s.emitAudit(r.Context(), r, auth.AuditEvent{
+		Action:     "key.revoke",
+		Resource:   id,
+		StatusCode: http.StatusNoContent,
+	})
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -221,40 +288,51 @@ func (s *Server) handleRotateRoot(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Use the caller's own key as the one to rotate.
-	info := auth.KeyInfoFromContext(r.Context())
-	if info == nil {
+	principal := auth.PrincipalFromContext(r.Context())
+	if principal == nil {
 		respondInternalError(w, "Failed to determine current key")
 
 		return
 	}
 
-	created, err := s.keyStore.RotateRoot(info.ID)
+	created, err := s.keyStore.RotateRoot(principal.ID)
 	if err != nil {
 		respondInternalError(w, "Failed to rotate root key")
 
 		return
 	}
 
+	s.emitAudit(r.Context(), r, auth.AuditEvent{
+		Action:     "key.rotate_root",
+		Resource:   created.ID,
+		StatusCode: http.StatusOK,
+	})
 	respondData(w, http.StatusOK, map[string]interface{}{
 		"id":             created.ID,
 		"name":           created.Name,
 		"prefix":         created.Prefix,
 		"token":          created.Token,
 		"is_root":        created.IsRoot,
-		"revoked_key_id": info.ID,
+		"revoked_key_id": principal.ID,
 		"created_at":     created.CreatedAt,
 	})
 }
 
 // requireRoot checks that the request was authenticated with a root key.
-// When auth is disabled (no keyStore), all requests pass through.
+// When auth is disabled (no authenticator), all requests pass through.
 // Writes an error response and returns false if not.
 func (s *Server) requireRoot(w http.ResponseWriter, r *http.Request) bool {
-	// When auth is disabled (no keyStore), all requests pass through.
-	if s.keyStore == nil {
+	// When auth is disabled (no authenticator), all requests pass through.
+	if !s.authEnabled() {
 		return true
 	}
 	if !auth.IsRoot(r.Context()) {
+		s.emitAudit(r.Context(), r, auth.AuditEvent{
+			Action:     "auth.forbid",
+			Resource:   r.URL.Path,
+			StatusCode: http.StatusForbidden,
+			ErrorCode:  string(ErrCodeForbidden),
+		})
 		respondError(w, ErrCodeForbidden, http.StatusForbidden,
 			"This operation requires a root key")
 

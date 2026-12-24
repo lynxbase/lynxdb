@@ -19,7 +19,11 @@ func (s *Server) handleListPartitions(w http.ResponseWriter, r *http.Request) {
 	if !s.requireScope(w, r, auth.ScopeQuery, auth.ScopeAdmin) {
 		return
 	}
-	parts, err := s.db.ListPartitions(r.Context(), r.PathValue("index"))
+	index := r.PathValue("index")
+	if !s.requireIndexRead(w, r, index) {
+		return
+	}
+	parts, err := s.db.ListPartitions(r.Context(), index)
 	s.partitionResponse(w, map[string]any{"partitions": parts}, err)
 }
 
@@ -27,16 +31,27 @@ func (s *Server) handleDropPartition(w http.ResponseWriter, r *http.Request) {
 	if !s.requireScope(w, r, auth.ScopeAdmin) {
 		return
 	}
+	index := r.PathValue("index")
+	if !s.requireIndexWrite(w, r, index) {
+		return
+	}
 	start, ok := partitionStart(w, r)
 	if !ok {
 		return
 	}
-	p, err := s.db.DropPartition(r.Context(), r.PathValue("index"), start)
+	p, err := s.db.DropPartition(r.Context(), index, start)
+	if err == nil {
+		s.emitAudit(r.Context(), r, auth.AuditEvent{Action: "partition.drop", Resource: index, StatusCode: http.StatusOK})
+	}
 	s.partitionResponse(w, p, err)
 }
 
 func (s *Server) handleDetachPartition(w http.ResponseWriter, r *http.Request) {
 	if !s.requireScope(w, r, auth.ScopeAdmin) {
+		return
+	}
+	index := r.PathValue("index")
+	if !s.requireIndexWrite(w, r, index) {
 		return
 	}
 	start, ok := partitionStart(w, r)
@@ -49,12 +64,19 @@ func (s *Server) handleDetachPartition(w http.ResponseWriter, r *http.Request) {
 	if !decodeArchiveRequest(w, r, &dest) {
 		return
 	}
-	p, err := s.db.DetachPartition(r.Context(), r.PathValue("index"), start, dest.To)
+	p, err := s.db.DetachPartition(r.Context(), index, start, dest.To)
+	if err == nil {
+		s.emitAudit(r.Context(), r, auth.AuditEvent{Action: "partition.detach", Resource: index, StatusCode: http.StatusOK})
+	}
 	s.partitionResponse(w, p, err)
 }
 
 func (s *Server) handleAttachPartition(w http.ResponseWriter, r *http.Request) {
 	if !s.requireScope(w, r, auth.ScopeAdmin) {
+		return
+	}
+	index := r.PathValue("index")
+	if !s.requireIndexWrite(w, r, index) {
 		return
 	}
 	var src struct {
@@ -63,12 +85,19 @@ func (s *Server) handleAttachPartition(w http.ResponseWriter, r *http.Request) {
 	if !decodeArchiveRequest(w, r, &src) {
 		return
 	}
-	p, err := s.db.AttachPartition(r.Context(), r.PathValue("index"), src.From)
+	p, err := s.db.AttachPartition(r.Context(), index, src.From)
+	if err == nil {
+		s.emitAudit(r.Context(), r, auth.AuditEvent{Action: "partition.attach", Resource: index, StatusCode: http.StatusOK})
+	}
 	s.partitionResponse(w, p, err)
 }
 
 func (s *Server) handleMovePartition(w http.ResponseWriter, r *http.Request) {
 	if !s.requireScope(w, r, auth.ScopeAdmin) {
+		return
+	}
+	index := r.PathValue("index")
+	if !s.requireIndexWrite(w, r, index) {
 		return
 	}
 	start, ok := partitionStart(w, r)
@@ -93,7 +122,10 @@ func (s *Server) handleMovePartition(w http.ResponseWriter, r *http.Request) {
 		respondError(w, ErrCodeValidationError, http.StatusBadRequest, `tier must be "cold_local", "hot", or "s3"`)
 		return
 	}
-	p, err := s.db.MovePartition(r.Context(), r.PathValue("index"), start, target)
+	p, err := s.db.MovePartition(r.Context(), index, start, target)
+	if err == nil {
+		s.emitAudit(r.Context(), r, auth.AuditEvent{Action: "partition.move", Resource: index, StatusCode: http.StatusOK})
+	}
 	s.partitionResponse(w, p, err)
 }
 

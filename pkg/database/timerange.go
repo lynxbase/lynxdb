@@ -153,6 +153,7 @@ type timeRangeCheck struct {
 	now           time.Time
 	serverLimit   time.Duration
 	snap          *columnar.MaxTimeRangeSnapshot
+	allowIndex    func(string) bool
 	explicitLimit bool
 }
 
@@ -164,9 +165,10 @@ func (db *DB) checkTimeRange(c *query.Compiled, opts QueryOptions) error {
 		return nil
 	}
 	rc := timeRangeCheck{
-		from: opts.From,
-		to:   opts.To,
-		now:  opts.Now,
+		from:       opts.From,
+		to:         opts.To,
+		now:        opts.Now,
+		allowIndex: opts.AllowIndex,
 	}
 	if opts.MaxTimeRange > 0 {
 		rc.serverLimit = opts.MaxTimeRange
@@ -370,7 +372,7 @@ func (db *DB) checkScanTimeRange(scan *ir.Scan, cond ir.Expr, rc *timeRangeCheck
 	limit := rc.serverLimit
 	var limitIndex string
 	if !rc.explicitLimit && rc.snap != nil {
-		limit, limitIndex = db.core.ResolveMaxTimeRange(scan.Sources, DefaultSource, rc.serverLimit)
+		limit, limitIndex = db.core.ResolveMaxTimeRangeAllowed(scan.Sources, DefaultSource, rc.serverLimit, rc.allowIndex)
 	}
 	if limit <= 0 {
 		return nil

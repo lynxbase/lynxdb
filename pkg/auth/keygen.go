@@ -55,6 +55,31 @@ func KeyIDFromToken(token string) (string, bool) {
 	return id, true
 }
 
+// ValidateRootToken reports whether token has the exact format of a LynxDB
+// root API key (lynx_rk_<12 alnum>_<32 alnum>) and returns its key ID.
+func ValidateRootToken(token string) (string, bool) {
+	id, ok := KeyIDFromToken(token)
+	if !ok || KeyType(id[:2]) != KeyTypeRoot {
+		return "", false
+	}
+	idRand := id[3:]
+	secret := token[len(keyPrefix)+keyIDLen+1:]
+	if !isAlphanumericASCII(idRand) || !isAlphanumericASCII(secret) {
+		return "", false
+	}
+	return id, true
+}
+
+func isAlphanumericASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9') {
+			return false
+		}
+	}
+	return len(s) > 0
+}
+
 // validKeyID reports whether id has the form of a key ID.
 func validKeyID(id string) bool {
 	if len(id) != keyIDLen || id[2] != '_' {

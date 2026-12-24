@@ -309,6 +309,14 @@ func (s *Server) handleIngestEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	index := requestIndex(r, false)
+	if !s.requireIndexWrite(w, r, index) {
+		return
+	}
+	if err := s.admitIngestQuota(r.Context(), r, index, max(r.ContentLength, 0)); err != nil {
+		w.Header().Set("Retry-After", "1")
+		respondError(w, ErrCodeTooManyRequests, http.StatusTooManyRequests, err.Error())
+		return
+	}
 	dur, durErr := s.requestDurability(r)
 	if durErr != nil {
 		respondError(w, ErrCodeValidationError, http.StatusBadRequest, durErr.Error())
@@ -401,6 +409,12 @@ func (s *Server) handleIngestEvents(w http.ResponseWriter, r *http.Request) {
 	if maxWALSeq > 0 {
 		resp["wal_seq"] = maxWALSeq
 	}
+	s.emitAudit(r.Context(), r, auth.AuditEvent{
+		Action:       "ingest.write",
+		Resource:     index,
+		StatusCode:   http.StatusOK,
+		RowsReturned: accepted,
+	})
 	respondData(w, http.StatusOK, resp)
 }
 
@@ -421,6 +435,14 @@ func (s *Server) handleIngestRaw(w http.ResponseWriter, r *http.Request) {
 	}
 	host := r.Header.Get("X-Host")
 	index := requestIndex(r, true)
+	if !s.requireIndexWrite(w, r, index) {
+		return
+	}
+	if err := s.admitIngestQuota(r.Context(), r, index, max(r.ContentLength, 0)); err != nil {
+		w.Header().Set("Retry-After", "1")
+		respondError(w, ErrCodeTooManyRequests, http.StatusTooManyRequests, err.Error())
+		return
+	}
 	dur, durErr := s.requestDurability(r)
 	if durErr != nil {
 		respondError(w, ErrCodeValidationError, http.StatusBadRequest, durErr.Error())
@@ -529,6 +551,12 @@ func (s *Server) handleIngestRaw(w http.ResponseWriter, r *http.Request) {
 		resp["warning"] = "Request body exceeded max_body_size limit. Some events were not processed. " +
 			"Use smaller batches or increase ingest.max_body_size."
 	}
+	s.emitAudit(r.Context(), r, auth.AuditEvent{
+		Action:       "ingest.write",
+		Resource:     index,
+		StatusCode:   http.StatusOK,
+		RowsReturned: int64(accepted),
+	})
 	respondData(w, http.StatusOK, resp)
 }
 

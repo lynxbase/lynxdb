@@ -11,6 +11,7 @@ import (
 
 	"github.com/lynxbase/lynxdb/pkg/auth"
 	"github.com/lynxbase/lynxdb/pkg/config"
+	"github.com/lynxbase/lynxdb/pkg/database"
 	"github.com/lynxbase/lynxdb/pkg/load"
 )
 
@@ -27,6 +28,14 @@ func (s *Server) handleCreateLoad(w http.ResponseWriter, r *http.Request) {
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&spec); err != nil {
 		respondError(w, ErrCodeInvalidJSON, http.StatusBadRequest, fmt.Sprintf("invalid load request body: %v", err))
+		return
+	}
+
+	targetIndex := spec.Index
+	if targetIndex == "" {
+		targetIndex = database.DefaultSource
+	}
+	if !s.requireIndexWrite(w, r, targetIndex) {
 		return
 	}
 
@@ -133,6 +142,9 @@ func (s *Server) handlePruneLoadLedger(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if !s.requireIndexWrite(w, r, index) {
+		return
+	}
 	olderThan := s.ingestCfg.Load.LedgerRetention.Duration()
 	if raw := strings.TrimSpace(r.URL.Query().Get("older_than")); raw != "" {
 		d, err := config.ParseDuration(raw)
@@ -154,17 +166,17 @@ func (s *Server) handlePruneLoadLedger(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) canAccessLoadJob(r *http.Request, snap *load.JobSnapshot) bool {
-	if s.keyStore == nil {
+	if !s.authEnabled() {
 		return true
 	}
-	key := auth.KeyInfoFromContext(r.Context())
-	if key == nil {
+	p := auth.PrincipalFromContext(r.Context())
+	if p == nil {
 		return false
 	}
-	if key.Allows(auth.ScopeAdmin) || snap.KeyID == "" {
+	if (p.IsRoot || (p.Allows(auth.ScopeAdmin) && !p.HasIndexRestriction())) || snap.KeyID == "" {
 		return true
 	}
-	return key.ID == snap.KeyID
+	return p.ID == snap.KeyID
 }
 
 func (s *Server) respondLoadError(w http.ResponseWriter, err error) {

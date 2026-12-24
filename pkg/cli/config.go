@@ -186,6 +186,7 @@ func applyCLIOverrides(cmd *cobra.Command, cfg *config.Config) ([]config.CLIOver
 	checkStr("addr", "listen", flagAddr, func() { cfg.Listen = flagAddr })
 	checkStr("data-dir", "data_dir", flagDataDir, func() { cfg.DataDir = flagDataDir })
 	checkStr("log-level", "log_level", flagLogLevel, func() { cfg.LogLevel = flagLogLevel })
+	checkStr("auth-root-key-file", "auth.root_key_file", flagAuthRootKeyFile, func() { cfg.Auth.RootKeyFile = flagAuthRootKeyFile })
 
 	if cmd.Flags().Changed("ingest-es-enabled") {
 		cfg.Ingest.ESCompat.Enabled = flagIngestESEnabled

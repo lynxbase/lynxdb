@@ -284,6 +284,9 @@ func (s *logsService) Export(ctx context.Context, req *logscollector.ExportLogsS
 	}
 	if mapStats.UnauthorizedRecords > 0 {
 		s.receiver.recordDropped("otlp", "unauthorized_index", mapStats.UnauthorizedRecords)
+		if len(batches) == 0 && mapStats.UnauthorizedRecords == mapStats.Rejected {
+			return nil, status.Error(codes.PermissionDenied, "the API key is not authorized for the target index")
+		}
 	}
 	if mapStats.Rejected > 0 && s.receiver.cfg.RecordRefused != nil {
 		// Submission can create the destination index for this batch.
@@ -395,6 +398,9 @@ func (s *traceService) Export(ctx context.Context, req *tracecollector.ExportTra
 	}
 	if mapStats.UnauthorizedRecords > 0 {
 		s.receiver.recordDropped("otlp", "unauthorized_index", mapStats.UnauthorizedRecords)
+		if len(batches) == 0 && mapStats.UnauthorizedRecords == mapStats.Rejected {
+			return nil, status.Error(codes.PermissionDenied, "the API key is not authorized for the target index")
+		}
 	}
 	if mapStats.Rejected > 0 && s.receiver.cfg.RecordRefused != nil {
 		defer s.receiver.cfg.RecordRefused(mapStats.Rejected)

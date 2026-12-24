@@ -44,12 +44,21 @@ func NewHandler(cfg Config, submit SubmitFunc) *Handler {
 }
 
 func (h *Handler) HandleEvent(w http.ResponseWriter, r *http.Request) {
-	if err := h.cfg.Auth.Authorize(r); err != nil {
+	r, err := h.cfg.Auth.AuthorizeRequest(r)
+	if err != nil {
 		respondAuthError(w, err)
+		return
+	}
+	if h.cfg.Auth.AuthorizeIndex != nil && !h.cfg.Auth.AuthorizeIndex(r.Context(), "main") {
+		respondAuthError(w, ErrForbiddenIndex)
 		return
 	}
 	skipped, err := h.scanObjects(r)
 	if err != nil {
+		if errors.Is(err, ErrForbiddenIndex) {
+			respondAuthError(w, err)
+			return
+		}
 		h.respondIngestError(w, err)
 		return
 	}
@@ -67,18 +76,27 @@ func (h *Handler) HandleEvent(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) HandleRaw(w http.ResponseWriter, r *http.Request) {
-	if err := h.cfg.Auth.Authorize(r); err != nil {
+	r, err := h.cfg.Auth.AuthorizeRequest(r)
+	if err != nil {
 		respondAuthError(w, err)
+		return
+	}
+	if h.cfg.Auth.AuthorizeIndex != nil && !h.cfg.Auth.AuthorizeIndex(r.Context(), "main") {
+		respondAuthError(w, ErrForbiddenIndex)
 		return
 	}
 	source := r.URL.Query().Get("source")
 	sourceType := r.URL.Query().Get("sourcetype")
 	host := r.URL.Query().Get("host")
 	index := r.URL.Query().Get("index")
-	_, err := h.scan(r, func(line string) (*event.Event, bool) {
+	_, err = h.scan(r, func(line string) (*event.Event, bool) {
 		return RawEvent(line, source, sourceType, host, index), true
 	})
 	if err != nil {
+		if errors.Is(err, ErrForbiddenIndex) {
+			respondAuthError(w, err)
+			return
+		}
 		h.respondIngestError(w, err)
 		return
 	}
@@ -97,7 +115,8 @@ func (h *Handler) HandleHealth(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) HandleAck(w http.ResponseWriter, r *http.Request) {
-	if err := h.cfg.Auth.Authorize(r); err != nil {
+	r, err := h.cfg.Auth.AuthorizeRequest(r)
+	if err != nil {
 		respondAuthError(w, err)
 		return
 	}
@@ -498,6 +517,8 @@ func respondAuthError(w http.ResponseWriter, err error) {
 		respond(w, http.StatusUnauthorized, "Token is required", 2)
 	case errors.Is(err, ErrInvalidToken):
 		respond(w, http.StatusUnauthorized, "Invalid token", 3)
+	case errors.Is(err, ErrForbiddenIndex):
+		respond(w, http.StatusForbidden, "Incorrect index", 7)
 	case errors.Is(err, ErrForbidden):
 		respond(w, http.StatusForbidden, "Token may not send events", 1)
 	default:

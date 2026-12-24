@@ -128,14 +128,25 @@ func RequestIDMiddleware(next http.Handler) http.Handler {
 //   - ApiKey <base64(id:secret)> — Elasticsearch/Filebeat compatible
 //   - Basic <base64(user:pass)>  — password is used as token, username informational
 //
-// Verifies the token with the key store and attaches the authenticated key
-// info to the request context.
+// Verifies the token with the key store and attaches the authenticated
+// principal to the request context.
 //
 // When ks is nil, auth is disabled and all requests pass through.
 func KeyAuthMiddleware(ks *auth.KeyStore, next http.Handler) http.Handler {
 	if ks == nil {
 		return next
 	}
+	return AuthMiddleware(auth.NewKeyStoreAuthenticator(ks), nil, next)
+}
+
+// AuthMiddleware authenticates HTTP requests using a and optionally emits
+// failure audit records to audit. When a is nil, auth is disabled and all
+// requests pass through with zero overhead.
+func AuthMiddleware(a auth.Authenticator, audit auth.AuditSink, next http.Handler) http.Handler {
+	if a == nil {
+		return next
+	}
+	_, isKeyStore := a.(*auth.KeyStoreAuthenticator)
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if keyAuthExempt(r.URL.Path) || (r.URL.Path == "/metrics" && r.Header.Get("Authorization") == "") {
@@ -144,14 +155,24 @@ func KeyAuthMiddleware(ks *auth.KeyStore, next http.Handler) http.Handler {
 			return
 		}
 
-		info, err := authenticate(ks, r.Header.Get("Authorization"))
+		principal, err := authenticateRequest(r.Context(), a, isKeyStore, r.Header.Get("Authorization"), r.Header)
 		if err != nil {
+			if audit != nil {
+				audit.Emit(r.Context(), auth.AuditEvent{
+					Timestamp:  time.Now().UTC(),
+					RequestID:  r.Header.Get("X-Request-ID"),
+					Action:     "auth.fail",
+					Resource:   r.URL.Path,
+					StatusCode: http.StatusUnauthorized,
+					ErrorCode:  string(ErrCodeInvalidToken),
+				})
+			}
 			respondAuthError(w, r, err)
 
 			return
 		}
 
-		ctx := auth.WithKeyInfo(r.Context(), info)
+		ctx := auth.WithPrincipal(r.Context(), principal)
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
@@ -171,26 +192,40 @@ func keyAuthExempt(path string) bool {
 }
 
 var (
-	errNoCredentials  = errors.New("authentication required")
-	errBadCredentials = errors.New("invalid Authorization header format")
-	errInvalidKey     = errors.New("invalid API key")
+	errNoCredentials  = auth.ErrMissingCredentials
+	errBadCredentials = auth.ErrBadCredentials
+	errInvalidKey     = auth.ErrInvalidCredentials
 )
 
-// authenticate returns the key named by the value of an Authorization header.
-func authenticate(ks *auth.KeyStore, header string) (*auth.KeyInfo, error) {
+func authenticateHeader(ctx context.Context, a auth.Authenticator, header string) (*auth.Principal, error) {
+	return authenticateRequest(ctx, a, true, header, nil)
+}
+
+func authenticateRequest(ctx context.Context, a auth.Authenticator, keyStoreOnly bool, header string, headers http.Header) (*auth.Principal, error) {
 	if header == "" {
+		if !keyStoreOnly && headers != nil {
+			if cookie := headers.Get("Cookie"); cookie != "" {
+				p, err := a.Authenticate(ctx, auth.Credentials{
+					Scheme: "Cookie",
+					Header: cookie,
+				})
+				if err != nil || p == nil {
+					return nil, errInvalidKey
+				}
+				return p, nil
+			}
+		}
 		return nil, errNoCredentials
 	}
-	keyID, token, ok := extractToken(header)
+	creds, ok := extractCredentials(header)
 	if !ok {
 		return nil, errBadCredentials
 	}
-	info := ks.Verify(token)
-	if info == nil || (keyID != "" && keyID != info.ID) {
+	p, err := a.Authenticate(ctx, creds)
+	if err != nil || p == nil {
 		return nil, errInvalidKey
 	}
-
-	return info, nil
+	return p, nil
 }
 
 // Elasticsearch clients get the challenges Elasticsearch sends. Some
@@ -216,104 +251,165 @@ func respondAuthError(w http.ResponseWriter, r *http.Request, err error) {
 	}
 }
 
-// otlpHTTPAuth requires a key with the ingest scope on the OTLP/HTTP listener.
+// otlpHTTPAuth requires a principal with the ingest scope on the OTLP/HTTP listener.
 func (s *Server) otlpHTTPAuth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		info, err := authenticate(s.keyStore, r.Header.Get("Authorization"))
+		p, err := authenticateHeader(r.Context(), s.authenticator, r.Header.Get("Authorization"))
 		if err != nil {
+			s.emitAudit(r.Context(), r, auth.AuditEvent{
+				Action:     "auth.fail",
+				Resource:   r.URL.Path,
+				StatusCode: http.StatusUnauthorized,
+				ErrorCode:  string(ErrCodeInvalidToken),
+			})
 			http.Error(w, err.Error(), http.StatusUnauthorized)
 
 			return
 		}
-		if !info.Allows(auth.ScopeIngest) {
+		if !p.Allows(auth.ScopeIngest) {
+			s.emitAudit(auth.WithPrincipal(r.Context(), p), r, auth.AuditEvent{
+				Action:     "ingest.reject",
+				Resource:   r.URL.Path,
+				StatusCode: http.StatusForbidden,
+				ErrorCode:  string(ErrCodeForbidden),
+			})
 			http.Error(w, "the API key lacks the ingest scope", http.StatusForbidden)
 
 			return
 		}
-		next.ServeHTTP(w, r.WithContext(auth.WithKeyInfo(r.Context(), info)))
+		next.ServeHTTP(w, r.WithContext(auth.WithPrincipal(r.Context(), p)))
 	})
 }
 
-// otlpGRPCAuth requires a key with the ingest scope, in the authorization
+// otlpGRPCAuth requires a principal with the ingest scope, in the authorization
 // metadata, on the OTLP/gRPC listener.
-func (s *Server) otlpGRPCAuth(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+func (s *Server) otlpGRPCAuth(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
 	var header string
 	if md, ok := metadata.FromIncomingContext(ctx); ok {
 		if v := md.Get("authorization"); len(v) > 0 {
 			header = v[0]
 		}
 	}
-	info, err := authenticate(s.keyStore, header)
+	p, err := authenticateHeader(ctx, s.authenticator, header)
 	if err != nil {
+		resource := "otlp/grpc"
+		if info != nil {
+			resource = info.FullMethod
+		}
+		s.emitAudit(ctx, nil, auth.AuditEvent{
+			Action:     "auth.fail",
+			Resource:   resource,
+			StatusCode: http.StatusUnauthorized,
+			ErrorCode:  string(ErrCodeInvalidToken),
+		})
 		return nil, status.Error(codes.Unauthenticated, err.Error())
 	}
-	if !info.Allows(auth.ScopeIngest) {
+	if !p.Allows(auth.ScopeIngest) {
+		resource := "otlp/grpc"
+		if info != nil {
+			resource = info.FullMethod
+		}
+		s.emitAudit(auth.WithPrincipal(ctx, p), nil, auth.AuditEvent{
+			Action:     "ingest.reject",
+			Resource:   resource,
+			StatusCode: http.StatusForbidden,
+			ErrorCode:  string(ErrCodeForbidden),
+		})
 		return nil, status.Error(codes.PermissionDenied, "the API key lacks the ingest scope")
 	}
 
-	return handler(auth.WithKeyInfo(ctx, info), req)
+	return handler(auth.WithPrincipal(ctx, p), req)
 }
 
 // extractToken parses the Authorization header and returns (keyID, token, ok).
 // keyID is non-empty only for the ApiKey scheme, whose id must name the key
 // of the token.
 func extractToken(header string) (keyID, token string, ok bool) {
+	creds, ok := extractCredentials(header)
+	if !ok {
+		return "", "", false
+	}
+	return creds.KeyID, creds.Secret, true
+}
+
+// extractCredentials parses the Authorization header into auth.Credentials.
+// On the Bearer fast path it performs zero heap allocations.
+func extractCredentials(header string) (auth.Credentials, bool) {
 	switch {
 	case strings.HasPrefix(header, "Bearer "):
-		return "", strings.TrimSpace(header[7:]), true
+		return auth.Credentials{
+			Scheme: "Bearer",
+			Secret: strings.TrimSpace(header[7:]),
+			Header: header,
+		}, true
 
 	case strings.HasPrefix(header, "ApiKey "):
 		// Filebeat format: ApiKey <base64(id:secret)>
 		decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(header[7:]))
 		if err != nil {
-			return "", "", false
+			return auth.Credentials{}, false
 		}
 		parts := strings.SplitN(string(decoded), ":", 2)
 		if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
-			return "", "", false
+			return auth.Credentials{}, false
 		}
-		return parts[0], parts[1], true
+		return auth.Credentials{
+			Scheme: "ApiKey",
+			KeyID:  parts[0],
+			Secret: parts[1],
+			Header: header,
+		}, true
 
 	case strings.HasPrefix(header, "Basic "):
 		// Basic base64(username:password) — password = token, username informational.
 		decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(header[6:]))
 		if err != nil {
-			return "", "", false
+			return auth.Credentials{}, false
 		}
 		parts := strings.SplitN(string(decoded), ":", 2)
 		if len(parts) != 2 || parts[1] == "" {
-			return "", "", false
+			return auth.Credentials{}, false
 		}
-		return "", parts[1], true
+		return auth.Credentials{
+			Scheme: "Basic",
+			Secret: parts[1],
+			Header: header,
+		}, true
 	}
 
-	return "", "", false
+	return auth.Credentials{}, false
 }
 
-// requireScope checks that the request was authenticated with a key that has
-// at least one of the required scopes. Root keys and full-scope keys pass all
-// checks. Returns true if access is allowed; writes an error response and
+// requireScope checks that the request was authenticated with a principal that
+// has at least one of the required scopes. Root and full-scope principals pass
+// all checks. Returns true if access is allowed; writes an error response and
 // returns false otherwise.
 func (s *Server) requireScope(w http.ResponseWriter, r *http.Request, required ...auth.Scope) bool {
-	// When auth is disabled (no keyStore), all requests pass through.
-	if s.keyStore == nil {
+	// When auth is disabled (no authenticator), all requests pass through.
+	if !s.authEnabled() {
 		return true
 	}
 
-	info := auth.KeyInfoFromContext(r.Context())
-	if info == nil {
+	p := auth.PrincipalFromContext(r.Context())
+	if p == nil {
 		respondError(w, ErrCodeAuthRequired, http.StatusUnauthorized, "Authentication required")
 		return false
 	}
 
 	for _, req := range required {
-		if info.Allows(req) {
+		if p.Allows(req) {
 			return true
 		}
 	}
 
+	s.emitAudit(r.Context(), r, auth.AuditEvent{
+		Action:     "auth.forbid",
+		Resource:   r.URL.Path,
+		StatusCode: http.StatusForbidden,
+		ErrorCode:  string(ErrCodeForbidden),
+	})
 	respondError(w, ErrCodeForbidden, http.StatusForbidden,
-		fmt.Sprintf("This operation requires scope: %s (your key has scope: %s)", required[0], info.Scope))
+		fmt.Sprintf("This operation requires scope: %s (your key has scope: %s)", required[0], p.PrimaryScope()))
 	return false
 }
 

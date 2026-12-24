@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/lynxbase/lynxdb/pkg/auth"
 	"github.com/lynxbase/lynxdb/pkg/ingest/receiver/otlpcommon"
 )
 
@@ -74,12 +75,27 @@ func (c *Config) Validate() error {
 	if err := c.Syslog.validate(); err != nil {
 		return err
 	}
-	// The keys live under data_dir; without one the server would run open.
-	if c.Auth.Enabled && c.DataDir == "" {
-		return validationErr("auth", "enabled", "true", "requires data_dir, which holds the API keys")
+	if err := c.Auth.validate(c.DataDir); err != nil {
+		return err
 	}
 
 	return c.TLS.validate()
+}
+
+func (a *AuthConfig) validate(dataDir string) error {
+	// The keys live under data_dir; without one the server would run open.
+	if a.Enabled && dataDir == "" {
+		return validationErr("auth", "enabled", "true", "requires data_dir, which holds the API keys")
+	}
+	if a.RootKey != "" && a.RootKeyFile != "" {
+		return validationErr("auth", "root_key", RedactedSecret, "cannot be set together with auth.root_key_file")
+	}
+	if a.RootKey != "" {
+		if _, ok := auth.ValidateRootToken(a.RootKey); !ok {
+			return validationErr("auth", "root_key", RedactedSecret, "must be a valid root key (format lynx_rk_<12 alnum>_<32 alnum>)")
+		}
+	}
+	return nil
 }
 
 // ValidateWarnings returns non-fatal validation warnings against the host's

@@ -33,6 +33,16 @@ data:
 
     auth:
       enabled: true
+      root_key_file: "/etc/lynxdb/auth/root-key"
+```
+
+### Secret
+
+Create a Secret containing the initial root key (`lynx_rk_<12 alnum>_<32 alnum>`) before deploying the StatefulSet:
+
+```bash
+kubectl -n lynxdb create secret generic lynxdb-root-key \
+  --from-literal=root-key="$LYNXDB_INITIAL_ROOT_KEY"
 ```
 
 ### StatefulSet and Services
@@ -69,6 +79,9 @@ spec:
             - name: config
               mountPath: /etc/lynxdb
               readOnly: true
+            - name: root-key
+              mountPath: /etc/lynxdb/auth
+              readOnly: true
           resources:
             requests:
               memory: "2Gi"
@@ -90,6 +103,9 @@ spec:
         - name: config
           configMap:
             name: lynxdb-config
+        - name: root-key
+          secret:
+            secretName: lynxdb-root-key
   volumeClaimTemplates:
     - metadata:
         name: data
@@ -120,9 +136,10 @@ spec:
 
 ```bash
 kubectl create namespace lynxdb
+kubectl -n lynxdb create secret generic lynxdb-root-key \
+  --from-literal=root-key="$LYNXDB_INITIAL_ROOT_KEY"
 kubectl apply -f configmap.yaml -f statefulset.yaml
 kubectl -n lynxdb rollout status statefulset/lynxdb
-kubectl -n lynxdb logs lynxdb-0 | grep -A2 'Generated root key'
 ```
 
 Notes:
@@ -130,7 +147,7 @@ Notes:
 - Use [`/ready`](../api/server.md#get-ready) to route traffic and `/health` for liveness. Neither probe needs an API key. With TLS on, set `scheme: HTTPS` on both probes.
 - A server with an index set aside still serves the others. Monitor [health reasons](../operations/monitoring.md#health-reasons) to detect this condition.
 - Each running server needs its own data directory. The `volumeClaimTemplates` entry gives each pod its own volume. Do not point two servers at one data directory: the second one exits at startup with an error naming the directory. To feed several servers from one shipper, with each server on its own data directory, see [#165](https://github.com/lynxbase/lynxdb/issues/165).
-- On the first start with auth on, the root key is printed once to the pod log. Keys live in the volume under `/data/auth`.
+- On the first start with an empty key store, the server imports the key from `auth.root_key_file` (or `LYNXDB_AUTH_ROOT_KEY_FILE` / `LYNXDB_ROOT_KEY_FILE`) as the root key without printing it to pod logs. You can also pass `LYNXDB_AUTH_ROOT_KEY` via `secretKeyRef`. Keys live in the volume under `/data/auth`.
 - The image has no shell. Use `kubectl -n lynxdb exec lynxdb-0 -- lynxdb health --ready` or `kubectl -n lynxdb port-forward svc/lynxdb 3100` to reach the server.
 - With auth on, the OTLP listener needs a key with the `ingest` scope, sent as `Authorization: Bearer <key>`. It has no TLS; keep the `otlp-http` port on an internal Service if the cluster network is shared, or omit `ingest.otlp.http_listen` and the `otlp-http` port when OTLP is not used.
 

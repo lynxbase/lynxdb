@@ -26,7 +26,7 @@ func (db *DB) QueryPage(ctx context.Context, plan *ir.Plan, opts Options, bound 
 	if page == nil {
 		return db.Query(ctx, plan, opts)
 	}
-	sources, err := db.querySources(ctx, plan, opts.DefaultSource)
+	sources, err := db.querySourcesAllowed(ctx, plan, opts.DefaultSource, opts.AllowIndex)
 	defer sources.release()
 	if err != nil {
 		return nil, err

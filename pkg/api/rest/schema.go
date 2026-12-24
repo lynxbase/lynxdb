@@ -94,9 +94,15 @@ func (s *Server) handleListIndexes(w http.ResponseWriter, r *http.Request) {
 	unavail := s.db.UnavailableIndexes()
 	indexes := make([]map[string]interface{}, 0, len(stats)+len(unavail))
 	for _, ix := range stats {
+		if !s.canReadIndex(r, ix.Name) {
+			continue
+		}
 		indexes = append(indexes, indexEntry(ix))
 	}
 	for _, u := range unavail {
+		if !s.canReadIndex(r, u.Name) {
+			continue
+		}
 		indexes = append(indexes, failedIndexEntry(u))
 	}
 	if len(unavail) > 0 {

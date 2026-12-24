@@ -47,8 +47,8 @@ func sumStats(stats []columnar.IndexStats) storeTotals {
 	return t
 }
 
-// jobCounts counts the jobs the database keeps by their state.
-func (s *Server) jobCounts() map[string]int {
+// jobCounts counts the jobs visible to r by their state.
+func (s *Server) jobCounts(r *http.Request) map[string]int {
 	counts := map[string]int{
 		string(database.JobQueued):    0,
 		string(database.JobCanceling): 0,
@@ -58,6 +58,9 @@ func (s *Server) jobCounts() map[string]int {
 		string(database.JobCanceled):  0,
 	}
 	for _, job := range s.db.Jobs() {
+		if !s.canReadJob(r, job.KeyID) {
+			continue
+		}
 		counts[string(job.Status().State)]++
 	}
 
@@ -68,8 +71,20 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 	if !s.requireScope(w, r, auth.ScopeQuery, auth.ScopeAdmin) {
 		return
 	}
-	stats := s.db.Stats()
-	unavail := s.db.UnavailableIndexes()
+	rawStats := s.db.Stats()
+	rawUnavail := s.db.UnavailableIndexes()
+	stats := make([]columnar.IndexStats, 0, len(rawStats))
+	for _, ix := range rawStats {
+		if s.canReadIndex(r, ix.Name) {
+			stats = append(stats, ix)
+		}
+	}
+	unavail := make([]columnar.UnavailableIndex, 0, len(rawUnavail))
+	for _, u := range rawUnavail {
+		if s.canReadIndex(r, u.Name) {
+			unavail = append(unavail, u)
+		}
+	}
 	totals := sumStats(stats)
 	indexes := make([]map[string]interface{}, 0, len(stats)+len(unavail))
 	for _, ix := range stats {
@@ -93,7 +108,7 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 		"merges_running":          totals.merges,
 		"runs_to_merge":           totals.runs,
 		"indexes":                 indexes,
-		"jobs":                    s.jobCounts(),
+		"jobs":                    s.jobCounts(r),
 	}
 	if s.rootPool != nil {
 		response["query_memory_used_bytes"] = s.rootPool.Query.Used()
@@ -109,7 +124,25 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 // handleStatus returns a unified server status from the stats of the
 // indexes and the jobs.
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
-	totals := sumStats(s.db.Stats())
+	principal := s.requestPrincipal(r)
+	rawStats := s.db.Stats()
+	unavailCount := s.db.UnavailableIndexCount()
+	if principal != nil && principal.HasReadRestriction() {
+		filtered := make([]columnar.IndexStats, 0, len(rawStats))
+		for _, ix := range rawStats {
+			if s.canReadIndex(r, ix.Name) {
+				filtered = append(filtered, ix)
+			}
+		}
+		rawStats = filtered
+		unavailCount = 0
+		for _, u := range s.db.UnavailableIndexes() {
+			if s.canReadIndex(r, u.Name) {
+				unavailCount++
+			}
+		}
+	}
+	totals := sumStats(rawStats)
 	status, reasons := healthStatus(s.db.Health())
 
 	adm := s.db.AdmissionStats()
@@ -120,11 +153,11 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"max_queued":  adm.MaxQueued,
 		"workers_cap": s.db.QueryWorkersCap(),
 	}
-	if s.keyStore != nil {
-		if key := auth.KeyInfoFromContext(r.Context()); key != nil {
+	if s.authEnabled() {
+		if principal != nil {
 			activeByKey := map[string]int{}
 			queuedByKey := map[string]int{}
-			if key.Allows(auth.ScopeAdmin) {
+			if principal.Allows(auth.ScopeAdmin) && !principal.HasIndexRestriction() {
 				for k, v := range adm.ActiveByKey {
 					activeByKey[k] = v
 				}
@@ -132,11 +165,11 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 					queuedByKey[k] = v
 				}
 			} else {
-				if v := adm.ActiveByKey[key.ID]; v > 0 {
-					activeByKey[key.ID] = v
+				if v := adm.ActiveByKey[principal.ID]; v > 0 {
+					activeByKey[principal.ID] = v
 				}
-				if v := adm.QueuedByKey[key.ID]; v > 0 {
-					queuedByKey[key.ID] = v
+				if v := adm.QueuedByKey[principal.ID]; v > 0 {
+					queuedByKey[principal.ID] = v
 				}
 			}
 			queries["active_by_key"] = activeByKey
@@ -154,7 +187,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 			"local_hot_bytes":         totals.localHot,
 			"local_cold_bytes":        totals.localCold,
 			"s3_bytes":                totals.s3Bytes,
-			"unavailable_index_count": s.db.UnavailableIndexCount(),
+			"unavailable_index_count": unavailCount,
 			"damaged_part_count":      s.db.DamagedPartCount(),
 			"merge_workers_active":    s.db.MergeWorkersActive(),
 			"merge_workers_limit":     s.db.MergeWorkersLimit(),

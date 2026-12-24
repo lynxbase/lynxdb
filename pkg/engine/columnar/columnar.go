@@ -91,6 +91,9 @@ type Options struct {
 	NoCache bool
 	// OnUnavailable selects fail (default) or partial when cold S3 parts are unreachable.
 	OnUnavailable colstore.OnUnavailablePolicy
+	// AllowIndex optionally filters which indexes wildcard scans may expand to.
+	// Nil leaves all non-system indexes eligible with zero hot-path overhead.
+	AllowIndex func(name string) bool
 }
 
 // Result is the rows of a query. Maps gives them as maps and AppendJSON as
@@ -652,7 +655,11 @@ func sourceNames(sources []ir.Source, defaultSource string, tables func() []stri
 		if all == nil {
 			all = tables()
 		}
+		explicitSystem := strings.HasPrefix(s.Name, "system.")
 		for _, name := range all {
+			if !explicitSystem && strings.HasPrefix(name, "system.") {
+				continue
+			}
 			if s.Name == "*" || ir.MatchName(s.Name, name) {
 				add(name)
 			}

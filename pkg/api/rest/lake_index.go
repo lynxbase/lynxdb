@@ -158,8 +158,8 @@ func (s *Server) handleLakeIndex(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var keyID string
-	if keyInfo := auth.KeyInfoFromContext(r.Context()); keyInfo != nil {
-		keyID = keyInfo.ID
+	if p := auth.PrincipalFromContext(r.Context()); p != nil {
+		keyID = p.ID
 	}
 	now := time.Now().UTC()
 	job := &lakeIndexJob{
@@ -396,13 +396,10 @@ func (s *Server) respondLakeJob(w http.ResponseWriter, job *lakeIndexJob) {
 }
 
 func (s *Server) handleCancelLakeJob(w http.ResponseWriter, r *http.Request, job *lakeIndexJob) {
-	if s.keyStore != nil {
-		key := auth.KeyInfoFromContext(r.Context())
-		if !key.Allows(auth.ScopeAdmin) && (key.ID == "" || key.ID != job.keyID) {
-			respondError(w, ErrCodeForbidden, http.StatusForbidden, "cannot cancel another key's job")
+	if !s.canCancelJob(r, job.keyID) {
+		respondError(w, ErrCodeForbidden, http.StatusForbidden, "cannot cancel another key's job")
 
-			return
-		}
+		return
 	}
 	job.cancelRun()
 	select {
@@ -427,11 +424,11 @@ func (s *Server) handleCancelLakeJob(w http.ResponseWriter, r *http.Request, job
 	respondData(w, http.StatusOK, data)
 }
 
-func (s *Server) listLakeJobEntries(policyID [32]byte, filter database.JobState) []map[string]any {
+func (s *Server) listLakeJobEntries(r *http.Request, policyID [32]byte, filter database.JobState) []map[string]any {
 	s.lakeJobsMu.RLock()
 	jobs := make([]*lakeIndexJob, 0, len(s.lakeJobs))
 	for _, j := range s.lakeJobs {
-		if j.policyID == policyID {
+		if j.policyID == policyID && s.canReadJob(r, j.keyID) {
 			jobs = append(jobs, j)
 		}
 	}

@@ -51,6 +51,20 @@ func (s *Server) handleQueryExplain(w http.ResponseWriter, r *http.Request) {
 
 		return
 	}
+	principal := s.requestPrincipal(r)
+	if principal != nil {
+		if denied, ok := checkPlanReadAccess(principal, c.Logical.Root, database.DefaultSource); !ok {
+			s.emitAudit(r.Context(), r, auth.AuditEvent{
+				Action:     "query.reject",
+				Resource:   denied,
+				StatusCode: http.StatusForbidden,
+				ErrorCode:  string(ErrCodeForbidden),
+			})
+			respondError(w, ErrCodeForbidden, http.StatusForbidden,
+				"this key may not read the index "+denied)
+			return
+		}
+	}
 	opts, err := queryTimeRange(from, to)
 	if err != nil {
 		respondError(w, ErrCodeValidationError, http.StatusBadRequest, err.Error())
@@ -61,7 +75,7 @@ func (s *Server) handleQueryExplain(w http.ResponseWriter, r *http.Request) {
 	resp := map[string]interface{}{
 		"is_valid": true,
 		"errors":   []interface{}{},
-		"parsed":   s.explainParsed(c, opts, compileTook),
+		"parsed":   s.explainParsed(c, opts, compileTook, principal),
 	}
 	if r.URL.Query().Get("analyze") == "true" {
 		var timeout queryTimeout
@@ -69,10 +83,19 @@ func (s *Server) handleQueryExplain(w http.ResponseWriter, r *http.Request) {
 			respondError(w, ErrCodeValidationError, http.StatusBadRequest, err.Error())
 			return
 		}
+		quota, releaseQuota, admitted := s.admitQueryQuota(w, r)
+		if !admitted {
+			return
+		}
+		defer releaseQuota()
 		opts.Timeout = time.Duration(timeout)
 		opts.Weight = 1
-		if key := auth.KeyInfoFromContext(r.Context()); key != nil {
-			opts.KeyID = key.ID
+		applyTenantQuota(&opts, quota)
+		if principal != nil {
+			opts.KeyID = principal.ID
+			if principal.HasReadRestriction() {
+				opts.AllowIndex = principal.CanReadIndexFunc()
+			}
 		}
 		runStart := time.Now()
 		res, err := s.runQuery(r.Context(), c, opts)
@@ -80,6 +103,7 @@ func (s *Server) handleQueryExplain(w http.ResponseWriter, r *http.Request) {
 			respondQueryFailure(w, err, requestPolicy(r).Active())
 			return
 		}
+		s.chargeScanQuota(r.Context(), principal, opts.IOStats)
 		resp["execution"] = map[string]interface{}{
 			"took_ms": durationMS(time.Since(runStart)),
 			"rows":    res.Len(),
@@ -106,7 +130,7 @@ func explainError(pe *ppl.Error) map[string]interface{} {
 	return obj
 }
 
-func (s *Server) explainParsed(c *query.Compiled, opts database.QueryOptions, compileTook time.Duration) map[string]interface{} {
+func (s *Server) explainParsed(c *query.Compiled, opts database.QueryOptions, compileTook time.Duration, principal *auth.Principal) map[string]interface{} {
 	hints := physical.PlanHints(c.Plan, database.DefaultSource, opts.Now)
 	hasTimeBounds := hints.TimeBounds != nil || !opts.From.IsZero() || !opts.To.IsZero()
 	hasSearchHints := len(hints.SearchTerms) > 0 || len(hints.TokenGlobs) > 0 || len(hints.FieldPredicates) > 0 || len(hints.FieldTerms) > 0
@@ -138,7 +162,17 @@ func (s *Server) explainParsed(c *query.Compiled, opts database.QueryOptions, co
 			"type": hints.SourceScopeType,
 		}
 		if c.PolicyID == [32]byte{} {
-			scope["total_sources_available"] = len(s.db.Names())
+			names := s.db.Names()
+			avail := len(names)
+			if principal != nil && principal.HasReadRestriction() {
+				avail = 0
+				for _, n := range names {
+					if !auth.IsSystemIndex(n) && principal.CanReadIndex(n) {
+						avail++
+					}
+				}
+			}
+			scope["total_sources_available"] = avail
 		}
 		if len(hints.SourceScopeSources) > 0 {
 			scope["sources"] = hints.SourceScopeSources

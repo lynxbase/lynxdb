@@ -118,9 +118,16 @@ func (s *Server) handleQueryStream(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	quota, releaseQuota, admitted := s.admitQueryQuota(w, r)
+	if !admitted {
+		return
+	}
+	defer releaseQuota()
+	applyTenantQuota(&cq.opts, quota)
+
 	start := time.Now()
 	rt := string(DetectResultType(cq.c.Plan))
-	if s.remoteStorageActive() && cq.opts.IOStats == nil {
+	if (s.remoteStorageActive() || s.quotaEnforcer != nil || s.auditSink != nil) && cq.opts.IOStats == nil {
 		cq.opts.IOStats = &objstore.IOStats{}
 	}
 	if s.beforeQuery != nil {
@@ -131,9 +138,11 @@ func (s *Server) handleQueryStream(w http.ResponseWriter, r *http.Request) {
 	}
 	var took time.Duration
 	var metaSent bool
+	var rowsReturned int64
 	sw := &statusWriter{ResponseWriter: w}
 	err := s.db.QueryInto(r.Context(), cq.c, cq.opts, func(res *columnar.Result) {
 		took = time.Since(start)
+		rowsReturned = int64(res.Len())
 		metaSent = writeQueryStream(sw, r, res, took)
 		if metaSent {
 			_ = http.NewResponseController(sw).Flush()
@@ -144,6 +153,28 @@ func (s *Server) handleQueryStream(w http.ResponseWriter, r *http.Request) {
 	}
 	if !errors.Is(err, database.ErrTimeRangeTooWide) {
 		s.recordQuery(rt, took, err)
+	}
+	s.chargeScanQuota(r.Context(), s.requestPrincipal(r), cq.opts.IOStats)
+	if s.auditSink != nil {
+		var s3Bytes int64
+		if cq.opts.IOStats != nil {
+			s3Bytes = cq.opts.IOStats.Snapshot().S3BytesFetched
+		}
+		ev := auth.AuditEvent{
+			Action:       "query.run",
+			PolicyID:     cq.c.PolicyID,
+			Resource:     r.URL.Path,
+			StatusCode:   http.StatusOK,
+			Duration:     took,
+			RowsReturned: rowsReturned,
+			S3BytesRead:  s3Bytes,
+		}
+		if err != nil {
+			code, status := queryErrorCode(err)
+			ev.StatusCode = status
+			ev.ErrorCode = string(code)
+		}
+		s.emitAudit(r.Context(), r, ev)
 	}
 	// A panic flushing the terminal line cannot add a second one.
 	if err == nil || metaSent {

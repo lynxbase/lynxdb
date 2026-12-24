@@ -117,6 +117,9 @@ func (s *Server) handleIndexColumns(w http.ResponseWriter, r *http.Request) {
 		sections = b
 	}
 	index := r.PathValue("index")
+	if !s.requireIndexRead(w, r, index) {
+		return
+	}
 	if path := r.URL.Query().Get("explain"); path != "" {
 		s.handleExplainColumn(w, r, index, path)
 

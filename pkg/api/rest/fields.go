@@ -41,8 +41,11 @@ func (s *Server) runInternalQueryWithLimit(r *http.Request, src string, from, to
 	opts.From, opts.To = from, to
 	opts.MaxTimeRange = maxTimeRange
 	opts.Weight = 1
-	if key := auth.KeyInfoFromContext(r.Context()); key != nil {
-		opts.KeyID = key.ID
+	if principal := auth.PrincipalFromContext(r.Context()); principal != nil {
+		opts.KeyID = principal.ID
+		if principal.HasReadRestriction() {
+			opts.AllowIndex = principal.CanReadIndexFunc()
+		}
 	}
 
 	return s.runQuery(r.Context(), c, opts)
@@ -55,10 +58,32 @@ func (s *Server) handleListFields(w http.ResponseWriter, r *http.Request) {
 	if !s.requireScope(w, r, auth.ScopeQuery) {
 		return
 	}
-	s.syncForRead()
-	names := s.db.Names()
+	var names []string
 	if index := firstNonEmpty(r.URL.Query().Get("index"), r.URL.Query().Get("source")); index != "" {
-		names = []string{index}
+		if index == "*" || strings.ContainsRune(index, '*') {
+			s.syncForRead()
+			for _, n := range s.db.Names() {
+				if !strings.HasPrefix(index, auth.SystemNamespacePrefix) && auth.IsSystemIndex(n) {
+					continue
+				}
+				if auth.MatchIndex([]string{index}, n) && s.canReadIndex(r, n) {
+					names = append(names, n)
+				}
+			}
+		} else {
+			if !s.requireIndexRead(w, r, index) {
+				return
+			}
+			s.syncForRead()
+			names = []string{index}
+		}
+	} else {
+		s.syncForRead()
+		for _, n := range s.db.Names() {
+			if s.canReadIndex(r, n) {
+				names = append(names, n)
+			}
+		}
 	}
 	prefix := strings.TrimSpace(r.URL.Query().Get("prefix"))
 	byField := map[string][]string{}
@@ -122,7 +147,13 @@ func (s *Server) handleFieldValues(w http.ResponseWriter, r *http.Request) {
 		respondError(w, ErrCodeValidationError, http.StatusBadRequest, err.Error())
 		return
 	}
-	index, err := pplName(firstNonEmpty(r.URL.Query().Get("index"), "*"))
+	rawIndex := firstNonEmpty(r.URL.Query().Get("index"), "*")
+	if rawIndex != "*" && !strings.ContainsRune(rawIndex, '*') {
+		if !s.requireIndexRead(w, r, rawIndex) {
+			return
+		}
+	}
+	index, err := pplName(rawIndex)
 	if err != nil {
 		respondError(w, ErrCodeValidationError, http.StatusBadRequest, err.Error())
 		return

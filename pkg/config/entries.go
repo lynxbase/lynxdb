@@ -61,7 +61,7 @@ func EntriesWithCLI(configPath string, cli []CLIOverride) []Entry {
 		// CLI flag takes highest precedence.
 		if o, ok := cliMap[key]; ok {
 			val := o.Value
-			if key == "storage.object_store.secret_access_key" {
+			if key == "storage.object_store.secret_access_key" || key == "auth.root_key" {
 				val = redactSecret(val)
 			}
 			entries = append(entries, Entry{Key: key, Value: val, Source: o.Flag})
@@ -244,6 +244,16 @@ func EntriesWithCLI(configPath string, cli []CLIOverride) []Entry {
 
 	// Auth.
 	add("auth.enabled", strconv.FormatBool(cfg.Auth.Enabled), strconv.FormatBool(dflt.Auth.Enabled), strconv.FormatBool(fileCfg.Auth.Enabled), LYNXDB_AUTH_ENABLED)
+	rootKeyEnv := LYNXDB_AUTH_ROOT_KEY
+	if os.Getenv(rootKeyEnv) == "" && os.Getenv(LYNXDB_ROOT_KEY) != "" {
+		rootKeyEnv = LYNXDB_ROOT_KEY
+	}
+	add("auth.root_key", redactSecret(cfg.Auth.RootKey), dflt.Auth.RootKey, fileCfg.Auth.RootKey, rootKeyEnv)
+	rootKeyFileEnv := LYNXDB_AUTH_ROOT_KEY_FILE
+	if os.Getenv(rootKeyFileEnv) == "" && os.Getenv(LYNXDB_ROOT_KEY_FILE) != "" {
+		rootKeyFileEnv = LYNXDB_ROOT_KEY_FILE
+	}
+	add("auth.root_key_file", cfg.Auth.RootKeyFile, dflt.Auth.RootKeyFile, fileCfg.Auth.RootKeyFile, rootKeyFileEnv)
 
 	return entries
 }

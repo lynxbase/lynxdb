@@ -178,6 +178,8 @@
 # Authentication configuration.
 # auth:
 #   enabled: false                   # Enable API key authentication
+#   root_key: ""                     # Initial root API key (prefer root_key_file in containers)
+#   root_key_file: ""                # Path to file holding initial root API key
 
 # Connection profiles for multi-server setups.
 # profiles:

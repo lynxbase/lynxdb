@@ -89,6 +89,9 @@ func (s *Server) handleCreateIndex(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if !s.requireIndexWrite(w, r, index) {
+		return
+	}
 	var req indexSettingsRequest
 	if !decodeIndexSettings(w, r, &req) {
 		return
@@ -138,6 +141,11 @@ func (s *Server) handleCreateIndex(w http.ResponseWriter, r *http.Request) {
 	if created {
 		status = http.StatusCreated
 	}
+	s.emitAudit(r.Context(), r, auth.AuditEvent{
+		Action:     "index.create",
+		Resource:   index,
+		StatusCode: status,
+	})
 	respondData(w, status, indexEntry(stats))
 }
 
@@ -151,6 +159,9 @@ func (s *Server) handleGetIndex(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if !s.requireIndexRead(w, r, index) {
+		return
+	}
 	s.respondIndex(w, index)
 }
 
@@ -161,6 +172,9 @@ func (s *Server) handlePatchIndex(w http.ResponseWriter, r *http.Request) {
 	}
 	index, ok := requirePathValue(r, w, "index")
 	if !ok {
+		return
+	}
+	if !s.requireIndexWrite(w, r, index) {
 		return
 	}
 	var req struct {
@@ -208,6 +222,11 @@ func (s *Server) handlePatchIndex(w http.ResponseWriter, r *http.Request) {
 		s.respondIndexError(w, index, "update", err)
 		return
 	}
+	s.emitAudit(r.Context(), r, auth.AuditEvent{
+		Action:     "index.update",
+		Resource:   index,
+		StatusCode: http.StatusOK,
+	})
 	s.respondIndex(w, index)
 }
 
@@ -220,11 +239,19 @@ func (s *Server) handleDeleteIndex(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if !s.requireIndexWrite(w, r, index) {
+		return
+	}
 	removed, found, err := s.db.DeleteIndex(index)
 	if err != nil || !found {
 		s.respondIndexError(w, index, "delete", err)
 		return
 	}
+	s.emitAudit(r.Context(), r, auth.AuditEvent{
+		Action:     "index.delete",
+		Resource:   index,
+		StatusCode: http.StatusOK,
+	})
 	respondData(w, http.StatusOK, map[string]any{"index": index, "events": removed.Events, "bytes": removed.Bytes})
 }
 
