@@ -23,6 +23,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/colstore/wal"
 	"github.com/lynxbase/lynxdb/pkg/engine/columnar"
 	"github.com/lynxbase/lynxdb/pkg/ir"
+	"github.com/lynxbase/lynxdb/pkg/lake"
 	"github.com/lynxbase/lynxdb/pkg/mem"
 	"github.com/lynxbase/lynxdb/pkg/objstore"
 	"github.com/lynxbase/lynxdb/pkg/objstore/cache"
@@ -275,9 +276,11 @@ type DB struct {
 	expired atomic.Int64
 	told    int64
 
-	stop chan struct{}
-	wg   sync.WaitGroup
-	once sync.Once
+	stop        chan struct{}
+	wg          sync.WaitGroup
+	once        sync.Once
+	lakeMu      sync.RWMutex
+	lakeCatalog lake.Catalog
 }
 
 // Open opens the database in cfg.Dir and starts its retention.

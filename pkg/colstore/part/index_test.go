@@ -1903,6 +1903,9 @@ func convertToLegacyInlinePart(t *testing.T, raw []byte, keepCompatIndexDirLen b
 			totals = binary.AppendUvarint(totals, newDirsOff)
 			totals = binary.AppendUvarint(totals, uint64(len(newDirs)))
 			fb.addRaw(secTotals, secRequired, totals)
+		case secTimeSlices:
+			// Legacy parts precede SEC_TIME_SLICES.
+			continue
 		default:
 			payload := oldFooter[d.off : d.off+d.storedLen]
 			fb.sections = append(fb.sections, footerSection{
@@ -1917,7 +1920,7 @@ func convertToLegacyInlinePart(t *testing.T, raw []byte, keepCompatIndexDirLen b
 	footerOff := uint64(len(out))
 	out = append(out, newFooter...)
 	eof := footerOff + uint64(len(newFooter)) + trailerSize
-	compat := p.compatFlags
+	compat := p.compatFlags &^ CompatTimeSlices
 	if !keepCompatIndexDirLen {
 		compat &^= CompatIndexDirLen
 	}

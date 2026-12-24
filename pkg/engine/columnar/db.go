@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore"
+	"github.com/lynxbase/lynxdb/pkg/colstore/exec"
 	"github.com/lynxbase/lynxdb/pkg/colstore/manifest"
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
 	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
@@ -161,6 +162,15 @@ type DB struct {
 	creating    map[string]chan struct{}
 	closed      bool
 	unavailable map[string]error // immutable after Open
+	extResolver func(ctx context.Context, name string, scan *ir.Scan, now time.Time) (exec.ExternalSource, bool, error)
+}
+
+// SetExternalResolver installs an optional resolver for external URIs and
+// registered external tables.
+func (db *DB) SetExternalResolver(fn func(ctx context.Context, name string, scan *ir.Scan, now time.Time) (exec.ExternalSource, bool, error)) {
+	db.mu.Lock()
+	db.extResolver = fn
+	db.mu.Unlock()
 }
 
 // Open opens the database in cfg.Dir with the indexes it holds.
@@ -1605,6 +1615,15 @@ type queryTables struct {
 	coldDir            string
 	names              func() []string
 	maxColumns         func(string) int
+	external           func(ctx context.Context, name string, scan *ir.Scan, now time.Time) (exec.ExternalSource, bool, error)
+}
+
+func (t queryTables) External(ctx context.Context, name string, scan *ir.Scan, now time.Time) (exec.ExternalSource, bool, error) {
+	if t.external == nil {
+		return nil, false, nil
+	}
+
+	return t.external(ctx, name, scan, now)
 }
 
 func (t queryTables) Names() []string { return t.names() }
@@ -1677,10 +1696,14 @@ func (db *DB) pinSource(ctx context.Context, name string) (*colstore.Snapshot, [
 }
 
 func (db *DB) querySources(ctx context.Context, plan *ir.Plan, defaultSource string) (out queryTables, err error) {
+	db.mu.RLock()
+	extResolver := db.extResolver
+	db.mu.RUnlock()
 	tables := queryTables{
 		parts:      make(map[string]*colstore.Snapshot),
 		coldDir:    db.cfg.ColdLocalDir,
 		maxColumns: db.MaxColumns,
+		external:   extResolver,
 		names: sync.OnceValue(func() []string {
 			// Include unavailable indexes so scans either fail (when only
 			// unavailable indexes match) or emit an explicit incomplete warning.
@@ -1709,6 +1732,10 @@ func (db *DB) querySources(ctx context.Context, plan *ir.Plan, defaultSource str
 			}
 			if _, isUnavail := db.unavailable[name]; isUnavail {
 				unavail = append(unavail, name)
+				continue
+			}
+			if isExternalURISource(name) {
+				available++
 				continue
 			}
 			if snap, seen := tables.parts[name]; seen {

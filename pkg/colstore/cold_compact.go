@@ -691,7 +691,7 @@ func (s *Store) mergeColdOverlap(job coldCompactJob) (err error) {
 		s:          s,
 		srcs:       srcs,
 		runs:       numRuns,
-		opts:       s.opts.Part,
+		opts:       s.partOptions(),
 		workerPool: s.workerPool,
 		targetLoc:  job.baseLoc,
 	}

@@ -207,6 +207,9 @@ type Store struct {
 	ingest ingestCounters
 	dir    *Dir
 	opts   StoreOptions
+	// noWordIndex mirrors opts.Part.NoWordIndex and can be updated atomically
+	// via SetWordIndex without racing with concurrent flushes, loads, or merges.
+	noWordIndex atomic.Bool
 	// writes counts, by tier, what the writes of parts held since the
 	// store opened.
 	writes [maxCountedTier + 1]tierCounts
@@ -443,6 +446,7 @@ func OpenStore(path string, opts StoreOptions) (*Store, error) {
 		closingCh:          make(chan struct{}),
 		committedMaxWALSeq: dir.MaxCommittedWALSeq(),
 	}
+	s.noWordIndex.Store(opts.Part.NoWordIndex)
 	s.mergeCtx, s.stopMerges = context.WithCancel(context.Background())
 	dir.SetOnFence(func(err error) {
 		s.stopMerges()
@@ -602,6 +606,25 @@ func (s *Store) ObjStore() objstore.Store { return s.dir.ObjStore() }
 
 // PartitionSpan returns the partition width configured on this store.
 func (s *Store) PartitionSpan() time.Duration { return s.opts.Partition }
+
+// SetWordIndex controls whether subsequent merges and loads build word lists
+// for parts of this store. Existing parts continue to be read alike; call
+// Compact to rewrite existing single-run partitions to match.
+func (s *Store) SetWordIndex(on bool) {
+	s.noWordIndex.Store(!on)
+}
+
+// WordIndex reports whether subsequent merges and loads build word lists.
+func (s *Store) WordIndex() bool {
+	return !s.noWordIndex.Load()
+}
+
+func (s *Store) partOptions() part.Options {
+	opts := s.opts.Part
+	opts.NoWordIndex = s.noWordIndex.Load()
+
+	return opts
+}
 
 // MissingColdParts returns the LocationLocalCold manifest entries set aside at startup.
 func (s *Store) MissingColdParts() []manifest.PartEntry { return s.dir.MissingColdParts() }
@@ -2331,6 +2354,10 @@ type sortedRun struct {
 // the runs of each tier in sets of fanIn, oldest first, leaving out what
 // does not fill a set.
 func pickMerges(parts []*Handle, fanIn int, compact bool) [][]sortedRun {
+	return pickMergesWith(parts, fanIn, compact, nil)
+}
+
+func pickMergesWith(parts []*Handle, fanIn int, compact bool, rewriteLone func(sortedRun) bool) [][]sortedRun {
 	index := map[uint64]int{}
 	var runs []sortedRun
 	for _, h := range parts {
@@ -2365,8 +2392,9 @@ func pickMerges(parts []*Handle, fanIn int, compact bool) [][]sortedRun {
 		}
 		if compact {
 			// A flushed run alone in its partition is written again too: a
-			// merge builds the lists of its words.
-			if end-first > 1 || runs[first].tier == 0 {
+			// merge builds the lists of its words. A single higher-tier run is
+			// rewritten when rewriteLone asks for it (e.g. after word_index changed).
+			if end-first > 1 || runs[first].tier == 0 || (rewriteLone != nil && rewriteLone(runs[first])) {
 				sets = append(sets, runs[first:end])
 			}
 		} else {
@@ -2378,6 +2406,27 @@ func pickMerges(parts []*Handle, fanIn int, compact bool) [][]sortedRun {
 	}
 
 	return sets
+}
+
+func (s *Store) runWordIndexMismatch(run sortedRun) bool {
+	if s.opts.Part.NoTokenFilter {
+		return false
+	}
+	wantWordIndex := !s.noWordIndex.Load()
+	for _, h := range run.parts {
+		if !h.IsOpen() || h.Part == nil {
+			continue
+		}
+		if wantWordIndex {
+			if h.Part.NoWordIndex() && h.Part.HasStringColumns() {
+				return true
+			}
+		} else if h.Part.HasWordIndex() {
+			return true
+		}
+	}
+
+	return false
 }
 
 // widest sets the target width before the range planner accounts for the
@@ -2672,7 +2721,7 @@ func (s *Store) startMerges(compact bool) (started, deferred bool) {
 	}
 	if compact {
 		if !s.mayHaveColdParts() {
-			sets := pickMerges(free, s.opts.MergeFanIn, true)
+			sets := pickMergesWith(free, s.opts.MergeFanIn, true, s.runWordIndexMismatch)
 			for _, runs := range narrowed(sets, s.widest()) {
 				enqueue(runs, false)
 			}
@@ -2696,7 +2745,7 @@ func (s *Store) startMerges(compact bool) (started, deferred bool) {
 						continue
 					}
 				}
-				for _, runs := range narrowed(pickMerges(ph, s.opts.MergeFanIn, true), s.widest()) {
+				for _, runs := range narrowed(pickMergesWith(ph, s.opts.MergeFanIn, true, s.runWordIndexMismatch), s.widest()) {
 					enqueue(runs, false)
 				}
 			}
@@ -2930,7 +2979,7 @@ func (s *Store) mergeRuns(runs []sortedRun, intermediate, lone bool) (err error)
 		coresLimit = max(1, cap(s.opts.MergeWorkers))
 	}
 	n := mergeRangeCount(rows, coresLimit, len(runs), s.opts.BlockRows)
-	rm := &rangeMerges{s: s, srcs: srcs, runs: len(runs), opts: s.opts.Part, lone: lone, workerPool: s.workerPool, targetLoc: targetLoc}
+	rm := &rangeMerges{s: s, srcs: srcs, runs: len(runs), opts: s.partOptions(), lone: lone, workerPool: s.workerPool, targetLoc: targetLoc}
 	rm.opts.Intermediate = intermediate
 	if rm.opts.FilterGroupBlocks == 0 {
 		rm.opts.FilterGroupBlocks = part.CompactFilterGroupBlocks

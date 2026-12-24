@@ -466,6 +466,9 @@ func (w *worker) window(sb *colstore.SharedBlock, from, to int) {
 // sharedColumn returns the rows of the open window that a column slot holds
 // in the block of a range scan.
 func (w *worker) sharedColumn(path int, kind vec.Kind) *vec.Column {
+	if w.ext != nil {
+		return w.extColumn(path, kind)
+	}
 	o := w.q.ordered
 	s := path*kindSlots + int(kind) - 1
 	var c *vec.Column

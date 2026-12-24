@@ -37,6 +37,8 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/ingest/receiver/otlphttp"
 	"github.com/lynxbase/lynxdb/pkg/ingest/receiver/splunkhec"
 	syslogrecv "github.com/lynxbase/lynxdb/pkg/ingest/receiver/syslog"
+	"github.com/lynxbase/lynxdb/pkg/lake"
+	"github.com/lynxbase/lynxdb/pkg/lake/parquetscan"
 	"github.com/lynxbase/lynxdb/pkg/load"
 	"github.com/lynxbase/lynxdb/pkg/mem"
 	"github.com/lynxbase/lynxdb/pkg/objstore"
@@ -96,6 +98,7 @@ type Server struct {
 	loadManager            *load.Manager
 	loadPolicyGuard        load.PolicyGuard
 	loadS3Factory          load.S3ClientFactory
+	lakeCatalog            lake.Catalog
 	beforeQuery            func(*query.Compiled) // tests can inject a fault into a private plan
 	beforeSubmit           func(*compiledQuery)  // tests can inspect or exercise per-query options
 
@@ -570,6 +573,9 @@ func PrepareServerWithOptions(cfg Config, opts ...ServerOption) (*Server, error)
 	mux.HandleFunc("DELETE /api/v1/load/{id}", s.handleCancelLoad)
 	mux.HandleFunc("GET /api/v1/loads", s.handleListLoads)
 	mux.HandleFunc("POST /api/v1/indexes/{index}/load-ledger/prune", s.handlePruneLoadLedger)
+	mux.HandleFunc("POST /api/v1/tables/external", s.handleCreateExternalTable)
+	mux.HandleFunc("GET /api/v1/tables/external", s.handleListExternalTables)
+	mux.HandleFunc("DELETE /api/v1/tables/external/{name}", s.handleDeleteExternalTable)
 	mux.HandleFunc("POST /services/collector/event", s.handleSplunkHECEvent)
 	mux.HandleFunc("POST /services/collector", s.handleSplunkHECEvent)
 	mux.HandleFunc("POST /services/collector/event/1.0", s.handleSplunkHECEvent)
@@ -939,6 +945,35 @@ func (s *Server) openDatabase() error {
 		S3Factory:   s.loadS3Factory,
 		Logger:      s.logger,
 	})
+	if s.lakeCatalog == nil {
+		guard := s.loadPolicyGuard
+		if guard == nil {
+			guard = load.NewDefaultPolicyGuard(s.ingestCfg.Load)
+		}
+		provider := parquetscan.NewProvider(parquetscan.ProviderOptions{
+			PolicyGuard: guard,
+			S3Factory:   s.loadS3Factory,
+			L1Cache:     s.l1Cache,
+			NVMeCache:   s.nvmeCache,
+		})
+		var persistPath string
+		if s.dbCfg.Dir != "" {
+			persistPath = filepath.Join(s.dbCfg.Dir, "external_tables.json")
+		}
+		reg, regErr := lake.NewRegistry(lake.RegistryOptions{
+			PolicyGuard: guard,
+			PersistPath: persistPath,
+			Providers:   []lake.TableProvider{provider},
+		})
+		if regErr != nil {
+			s.loadManager.Close()
+			_ = db.Close()
+			s.closeRemoteStorage()
+			return fmt.Errorf("open external table registry: %w", regErr)
+		}
+		s.lakeCatalog = reg
+	}
+	db.SetLakeCatalog(s.lakeCatalog)
 	s.promMetrics.registry.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{
 		Name: "lynxdb_queries_running",
 		Help: "Queries holding an execution slot, including jobs and streams.",

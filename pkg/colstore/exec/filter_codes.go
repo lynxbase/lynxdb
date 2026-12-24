@@ -1,6 +1,7 @@
 package exec
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"math/bits"
@@ -978,5 +979,264 @@ func (x *execution) releaseVerdicts() {
 		}
 	}
 	x.verdicts = nil
+	for _, ev := range x.extVerdicts {
+		if ev.lut != nil {
+			lutBytes.Put(ev.lut)
+		}
+	}
+	x.extVerdicts = nil
 	x.verdictAcct.ReleaseAll()
+}
+
+const (
+	settledEqCode uint8 = settledAll + 1
+	settledNeCode uint8 = settledAll + 2
+)
+
+// extVerdictKey identifies a cached unsorted Parquet dictionary verdict for
+// one compiled predicate and one stable row-group column chunk dictionary ID.
+type extVerdictKey struct {
+	p           *pred
+	chunkDictID uint64
+}
+
+// extVerdict caches the evaluated predicate result over an unsorted Parquet
+// RLE_DICTIONARY (insertion-ordered entries) across all data pages and batches
+// of a row group.
+type extVerdict struct {
+	mode uint8  // settledNone, settledAll, settledMixed, settledEqCode, settledNeCode
+	code uint32 // matching/excluded code for settledEqCode / settledNeCode
+	lut  []uint8
+}
+
+func (w *worker) lookupExtVerdict(key extVerdictKey) *extVerdict {
+	if key.chunkDictID == 0 {
+		return nil
+	}
+	if w.ext != nil {
+		if ev := w.ext.verdicts[key]; ev != nil {
+			return ev
+		}
+	}
+	x := w.x
+	x.verdictMu.Lock()
+	ev := x.extVerdicts[key]
+	x.verdictMu.Unlock()
+	if ev != nil {
+		if w.ext == nil {
+			w.ext = &extWorkerState{}
+		}
+		if w.ext.verdicts == nil {
+			w.ext.verdicts = make(map[extVerdictKey]*extVerdict, 8)
+		}
+		w.ext.verdicts[key] = ev
+	}
+
+	return ev
+}
+
+func (w *worker) storeExtVerdict(key extVerdictKey, ev *extVerdict) *extVerdict {
+	if key.chunkDictID == 0 {
+		return ev
+	}
+	x := w.x
+	x.verdictMu.Lock()
+	if x.extVerdicts == nil {
+		x.extVerdicts = make(map[extVerdictKey]*extVerdict, 8)
+	}
+	if existing := x.extVerdicts[key]; existing != nil {
+		x.verdictMu.Unlock()
+		if ev.lut != nil {
+			lutBytes.Put(ev.lut)
+		}
+		if w.ext == nil {
+			w.ext = &extWorkerState{}
+		}
+		if w.ext.verdicts == nil {
+			w.ext.verdicts = make(map[extVerdictKey]*extVerdict, 8)
+		}
+		w.ext.verdicts[key] = existing
+
+		return existing
+	}
+	x.extVerdicts[key] = ev
+	x.verdictMu.Unlock()
+	if w.ext == nil {
+		w.ext = &extWorkerState{}
+	}
+	if w.ext.verdicts == nil {
+		w.ext.verdicts = make(map[extVerdictKey]*extVerdict, 8)
+	}
+	w.ext.verdicts[key] = ev
+
+	return ev
+}
+
+// extVerdictForEq computes or retrieves the cached verdict for p (predStrEq)
+// against an unsorted Parquet dictionary c.
+func (w *worker) extVerdictForEq(p *pred, c *vec.Column, chunkID uint64) *extVerdict {
+	key := extVerdictKey{p: p, chunkDictID: chunkID}
+	if ev := w.lookupExtVerdict(key); ev != nil {
+		return ev
+	}
+	want := p.lit.Bytes
+	n := c.DictLen()
+	ev := &extVerdict{mode: settledNone}
+	for code := 0; code < n; code++ {
+		if bytes.Equal(c.DictValue(code), want) {
+			if n == 1 {
+				ev.mode = settledAll
+			} else {
+				ev.mode = settledEqCode
+				ev.code = uint32(code)
+			}
+
+			break
+		}
+	}
+
+	return w.storeExtVerdict(key, ev)
+}
+
+// extVerdictFor computes or retrieves the cached verdict LUT for p (predStr:
+// !=, <, <=, >, >=, IN, InSet, LIKE/regex) against an unsorted Parquet
+// dictionary c.
+func (w *worker) extVerdictFor(p *pred, c *vec.Column, chunkID uint64) *extVerdict {
+	key := extVerdictKey{p: p, chunkDictID: chunkID}
+	if ev := w.lookupExtVerdict(key); ev != nil {
+		return ev
+	}
+	n := c.DictLen()
+	if n == 0 {
+		return w.storeExtVerdict(key, &extVerdict{mode: settledNone})
+	}
+	if p.op == OpNe && p.lit.Kind == vec.KindString {
+		want := p.lit.Bytes
+		ev := &extVerdict{mode: settledAll}
+		for code := 0; code < n; code++ {
+			if bytes.Equal(c.DictValue(code), want) {
+				if n == 1 {
+					ev.mode = settledNone
+				} else {
+					ev.mode = settledNeCode
+					ev.code = uint32(code)
+				}
+
+				break
+			}
+		}
+
+		return w.storeExtVerdict(key, ev)
+	}
+	if p.op == OpEq && p.lit.Kind == vec.KindString {
+		return w.extVerdictForEq(p, c, chunkID)
+	}
+
+	lutLen := max(n, 256)
+	lut := lutBytes.Get(lutLen)
+	clear(lut)
+	matched := 0
+	switch p.op {
+	case OpMatch:
+		w.idx = p.pat.AppendMatches(w.idx[:0], c.Offsets[:n+1], c.Data)
+		for _, code := range w.idx {
+			lut[code] = lutPass
+		}
+		matched = len(w.idx)
+	case OpInSet:
+		vs, neg := p.vset, p.not
+		for code := 0; code < n; code++ {
+			if vs.ContainsBytes(c.DictValue(code)) != neg {
+				lut[code] = lutPass
+				matched++
+			}
+		}
+	default:
+		for code := 0; code < n; code++ {
+			if p.test(c.DictValue(code)) {
+				lut[code] = lutPass
+				matched++
+			}
+		}
+	}
+	var ev *extVerdict
+	switch {
+	case matched == 0:
+		lutBytes.Put(lut)
+		ev = &extVerdict{mode: settledNone}
+	case matched == n:
+		lutBytes.Put(lut)
+		ev = &extVerdict{mode: settledAll}
+	default:
+		ev = &extVerdict{mode: settledMixed, lut: lut}
+	}
+
+	return w.storeExtVerdict(key, ev)
+}
+
+// evalUnsortedDictEq evaluates predStrEq against an unsorted Parquet dictionary
+// using the cached code verdict and SIMD MaskEq8/16.
+func (w *worker) evalUnsortedDictEq(p *pred, c *vec.Column, depth int) verdict {
+	ev := w.extVerdictForEq(p, c, w.ext.batch.chunkDictID(p.path))
+
+	return w.applyExtVerdict(ev, c, depth)
+}
+
+// evalUnsortedDict evaluates predStr against an unsorted Parquet dictionary
+// using a cached 1-byte-per-code verdict LUT and SIMD MaskLookup8/16.
+func (w *worker) evalUnsortedDict(p *pred, c *vec.Column, depth int) verdict {
+	ev := w.extVerdictFor(p, c, w.ext.batch.chunkDictID(p.path))
+
+	return w.applyExtVerdict(ev, c, depth)
+}
+
+func (w *worker) applyExtVerdict(ev *extVerdict, c *vec.Column, depth int) verdict {
+	switch ev.mode {
+	case settledNone:
+		return none
+	case settledAll:
+		return w.present(c, depth)
+	case settledEqCode:
+		m := w.mask(depth)
+		if len(c.Codes8) != 0 {
+			vec.MaskEq8(m, c.Codes8, uint8(ev.code))
+		} else {
+			vec.MaskEq16(m, c.Codes16, uint16(ev.code))
+		}
+		// Rows without a value are decoded as code 0.
+		if c.Valid != nil && ev.code == 0 {
+			vec.MaskAndBitmap(m, c.Valid)
+		}
+
+		return some
+	case settledNeCode:
+		m := w.mask(depth)
+		if len(c.Codes8) != 0 {
+			vec.MaskNe8(m, c.Codes8, uint8(ev.code))
+		} else {
+			vec.MaskNe16(m, c.Codes16, uint16(ev.code))
+		}
+		if c.Valid != nil && ev.code != 0 {
+			vec.MaskAndBitmap(m, c.Valid)
+		}
+
+		return some
+	default:
+		m := w.mask(depth)
+		lut := ev.lut
+		if len(c.Codes8) != 0 {
+			tbl := lut
+			if c.DictLen() <= 64 {
+				tbl = lut[:c.DictLen()]
+			}
+			vec.MaskLookup8(m, c.Codes8, tbl)
+		} else {
+			vec.MaskLookup16(m, c.Codes16, lut)
+		}
+		if c.Valid != nil && lut[0] != 0 {
+			vec.MaskAndBitmap(m, c.Valid)
+		}
+
+		return some
+	}
 }

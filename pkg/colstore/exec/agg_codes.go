@@ -1392,3 +1392,330 @@ func (x *execution) releaseCoded() {
 	}
 	x.coded, x.queue = nil, nil
 }
+
+// extCodedState accumulates single-key GROUP BY aggregations over an external
+// Parquet RLE_DICTIONARY column in a per-row-group dense array indexed by
+// dictionary code. Each surviving dictionary code is resolved to its []byte
+// key and merged into the worker's hash table once per row group rather than
+// once per batch or row.
+type extCodedState struct {
+	active   bool
+	rowsOnly bool
+	chunkID  uint64
+	dictLen  int
+	dictData []byte
+	dictOffs []uint32
+	counts   []int64
+	words    []int64
+	seen     []uint8
+}
+
+func (ec *extCodedState) held() int {
+	return cap(ec.dictData) + 4*cap(ec.dictOffs) + 8*cap(ec.counts) + 8*cap(ec.words) + cap(ec.seen)
+}
+
+func (ec *extCodedState) release() {
+	if ec.words != nil {
+		wordPool.Put(ec.words)
+		ec.words = nil
+	}
+	ec.active = false
+	ec.chunkID = 0
+	ec.dictLen = 0
+	ec.dictData = nil
+	ec.dictOffs = nil
+	ec.counts = nil
+	ec.seen = nil
+}
+
+// tryExtCodedBlock attempts to aggregate an external batch's single string
+// dictionary key into the worker's per-row-group dense code table.
+func (a *aggWorker) tryExtCodedBlock(n int, idx []uint32) (bool, error) {
+	if n == 0 || len(a.plan.keys) != 1 || len(a.plan.states) != 0 || a.plan.group >= 0 || a.plan.chart != nil || a.streaming || a.w.x.least != nil {
+		return false, nil
+	}
+	keyExpr := a.plan.keys[0]
+	if keyExpr.op != OpColumn || (keyExpr.kind != KindAny && keyExpr.kind != vec.KindString) {
+		return false, nil
+	}
+	c := a.w.extColumn(keyExpr.path, vec.KindString)
+	if c == nil || c.Layout != vec.Dict {
+		return false, nil
+	}
+	dictLen := c.DictLen()
+	if dictLen == 0 || dictLen > maxCodes {
+		return false, nil
+	}
+	chunkID := a.w.ext.batch.chunkDictID(keyExpr.path)
+	if chunkID == 0 {
+		return false, nil
+	}
+	ec := &a.w.ext.coded
+	if ec.active && ec.chunkID != chunkID {
+		a.flushExtCoded()
+	}
+	slots := dictLen + 1 // slot dictLen holds null keys
+	if !ec.active {
+		ec.active = true
+		ec.rowsOnly = a.plan.rowsOnly
+		ec.chunkID = chunkID
+		ec.dictLen = dictLen
+		ec.dictData = append(ec.dictData[:0], c.Data...)
+		ec.dictOffs = append(ec.dictOffs[:0], c.Offsets[:dictLen+1]...)
+		if ec.rowsOnly {
+			ec.counts = sized(ec.counts, slots)
+			clear(ec.counts)
+		} else {
+			need := slots * a.stride
+			if cap(ec.words) < need {
+				if ec.words != nil {
+					wordPool.Put(ec.words)
+				}
+				ec.words = wordPool.Get(need)
+			} else {
+				ec.words = ec.words[:need]
+			}
+			for i := 0; i < need; i += a.stride {
+				copy(ec.words[i:], a.plan.init)
+			}
+			ec.seen = sized(ec.seen, slots)
+			clear(ec.seen)
+		}
+	}
+
+	if ec.rowsOnly {
+		counts := ec.counts
+		nullSlot := dictLen
+		switch {
+		case idx == nil && len(c.Codes8) != 0:
+			var h [256]uint32
+			vec.Histogram8(&h, c.Codes8[:n])
+			if c.Valid != nil {
+				missing := uint32(n - c.Valid.Count())
+				h[0] -= missing
+				counts[nullSlot] += int64(missing)
+			}
+			for code := 0; code < dictLen; code++ {
+				counts[code] += int64(h[code])
+			}
+		case idx == nil && len(c.Codes16) != 0:
+			s := a.s
+			s.hist = sized(s.hist, max(slots, 256))
+			hist := s.hist[:slots]
+			clear(hist)
+			vec.Histogram16(hist, c.Codes16[:n])
+			if c.Valid != nil {
+				missing := uint32(n - c.Valid.Count())
+				hist[0] -= missing
+				counts[nullSlot] += int64(missing)
+			}
+			for code := 0; code < dictLen; code++ {
+				counts[code] += int64(hist[code])
+			}
+		case idx == nil:
+			for r := 0; r < n; r++ {
+				if c.IsValid(r) {
+					counts[c.Code(r)]++
+				} else {
+					counts[nullSlot]++
+				}
+			}
+		case len(c.Codes8) != 0 && c.Valid == nil:
+			codes := c.Codes8
+			for _, r := range idx[:n] {
+				counts[codes[r]]++
+			}
+		case len(c.Codes16) != 0 && c.Valid == nil:
+			codes := c.Codes16
+			for _, r := range idx[:n] {
+				counts[codes[r]]++
+			}
+		default:
+			for _, r := range idx[:n] {
+				ri := int(r)
+				if c.IsValid(ri) {
+					counts[c.Code(ri)]++
+				} else {
+					counts[nullSlot]++
+				}
+			}
+		}
+
+		return true, nil
+	}
+
+	// General aggregates (sum, min, max, avg, count, var, stdev): map each row
+	// directly to its dictionary code slot and invoke a.feed into ec.words.
+	s := a.s
+	s.gid = sized(s.gid, n)
+	gid := s.gid
+	seen := ec.seen
+	nullSlot := uint32(dictLen)
+	switch {
+	case idx == nil && len(c.Codes8) != 0 && c.Valid == nil:
+		codes := c.Codes8[:n]
+		for j, code := range codes {
+			gid[j] = uint32(code)
+			seen[code] = 1
+		}
+	case idx == nil && len(c.Codes16) != 0 && c.Valid == nil:
+		codes := c.Codes16[:n]
+		for j, code := range codes {
+			gid[j] = uint32(code)
+			seen[code] = 1
+		}
+	case idx == nil:
+		for j := 0; j < n; j++ {
+			g := nullSlot
+			if c.IsValid(j) {
+				g = uint32(c.Code(j))
+			}
+			gid[j] = g
+			seen[g] = 1
+		}
+	case len(c.Codes8) != 0 && c.Valid == nil:
+		codes := c.Codes8
+		for j, r := range idx[:n] {
+			code := codes[r]
+			gid[j] = uint32(code)
+			seen[code] = 1
+		}
+	case len(c.Codes16) != 0 && c.Valid == nil:
+		codes := c.Codes16
+		for j, r := range idx[:n] {
+			code := codes[r]
+			gid[j] = uint32(code)
+			seen[code] = 1
+		}
+	default:
+		for j, r := range idx[:n] {
+			ri := int(r)
+			g := nullSlot
+			if c.IsValid(ri) {
+				g = uint32(c.Code(ri))
+			}
+			gid[j] = g
+			seen[g] = 1
+		}
+	}
+	err := a.feed(&target{words: ec.words, gid: gid}, n, idx)
+
+	return true, err
+}
+
+// flushExtCoded resolves each surviving dictionary code from the current row
+// group to its []byte key once and merges its dense state into a.table.
+func (a *aggWorker) flushExtCoded() {
+	if a.w.ext == nil {
+		return
+	}
+	ec := &a.w.ext.coded
+	if !ec.active {
+		return
+	}
+	dictLen := ec.dictLen
+	offs := ec.dictOffs
+	data := ec.dictData
+	s := a.s
+	if ec.rowsOnly {
+		for code, cnt := range ec.counts[:dictLen+1] {
+			if cnt == 0 {
+				continue
+			}
+			s.key = s.key[:0]
+			if code == dictLen {
+				s.key = append(s.key, tagNull)
+			} else {
+				s.key = appendKeyBytes(s.key, tagString, data[offs[code]:offs[code+1]], true)
+			}
+			g := a.group(s.key, keyHash(s.key))
+			if a.plan.rows >= 0 {
+				a.words[g*a.stride+a.plan.rows] += cnt
+			}
+		}
+	} else {
+		stride := a.stride
+		for code, ok := range ec.seen[:dictLen+1] {
+			if ok == 0 {
+				continue
+			}
+			s.key = s.key[:0]
+			if code == dictLen {
+				s.key = append(s.key, tagNull)
+			} else {
+				s.key = appendKeyBytes(s.key, tagString, data[offs[code]:offs[code+1]], true)
+			}
+			g := a.group(s.key, keyHash(s.key))
+			a.plan.merge(&a.heap, a.words[g*stride:], &a.heap, ec.words[code*stride:(code+1)*stride])
+		}
+	}
+	ec.active = false
+	ec.chunkID = 0
+	if a.groups > a.w.x.limits.TableGroups || (a.table != nil && a.table.Full()) || (a.groups > 0 && a.w.x.shouldSpill()) {
+		a.spill()
+		if a.staged != nil && a.w.x.shouldSpill() {
+			a.spillStagedToDisk()
+		}
+	}
+}
+
+// classifyExtKey classifies a plain column group key from an ExternalBatch
+// without touching part.ColumnRef metadata.
+func (a *aggWorker) classifyExtKey(e *sexpr, p *keyPart) error {
+	w := a.w
+	kind, found := e.kind, 0
+	if e.kind == KindAny {
+		for k := vec.KindBool; k <= vec.KindVariant; k++ {
+			if w.extColumn(e.path, k) != nil {
+				kind = k
+				found++
+			}
+		}
+	} else if e.kind != vec.KindNull && w.extColumn(e.path, kind) != nil {
+		found = 1
+	}
+	p.kind = kind
+	switch {
+	case found == 0:
+		p.mode = partNull
+
+		return nil
+	case found > 1:
+		p.mode = partRows
+		for k := vec.KindNull; k <= vec.KindVariant; k++ {
+			p.cols[k] = nil
+			if k == vec.KindNull {
+				continue
+			}
+			p.cols[k] = w.extColumn(e.path, k)
+		}
+
+		return nil
+	}
+	c := w.extColumn(e.path, kind)
+	switch kind {
+	case vec.KindString, vec.KindVariant:
+		return a.spell(e, p)
+	case vec.KindInt:
+		if c.Layout == vec.Const {
+			p.mode, p.lo, p.card, p.one, p.col, p.ints, p.nullable = partInts, c.Ints[0], 1, true, c, c.Ints, c.Valid != nil
+		} else if c.Rows > 0 {
+			lo, hi := vec.MinMaxInt64(c.Ints[:c.Rows])
+			if uint64(hi)-uint64(lo) < maxCodes {
+				p.mode, p.lo, p.card, p.col, p.ints, p.nullable = partInts, lo, int(hi-lo)+1, c, c.Ints, c.Valid != nil
+			}
+		}
+	}
+	if p.mode == partRows {
+		p.col = c
+		p.cols = [kindSlots + 1]*vec.Column{}
+		p.cols[kind] = c
+
+		return nil
+	}
+	if p.nullable {
+		p.card++
+	}
+
+	return nil
+}

@@ -313,3 +313,37 @@ func StringNotInFilter(col, strNotIn *Expr, nums *NumberSet, hasNonNumeric bool)
 		return Or(branches...)
 	}
 }
+
+// IntBounds returns the minimum and maximum exact integer values in s.
+func (s *NumberSet) IntBounds() (lo, hi int64, ok bool) {
+	if s == nil || len(s.ints) == 0 {
+		return 0, 0, false
+	}
+
+	return s.minInt, s.maxInt, true
+}
+
+// FloatBounds returns the minimum and maximum float64 values across all numbers in s.
+func (s *NumberSet) FloatBounds() (lo, hi float64, ok bool) {
+	if s == nil || s.Len() == 0 {
+		return 0, 0, false
+	}
+
+	return s.minFloat, s.maxFloat, true
+}
+
+// Values returns all numbers in s when s.Len() <= maxN; otherwise returns (nil, false).
+func (s *NumberSet) Values(maxN int) ([]Value, bool) {
+	if s == nil || s.Len() == 0 || s.Len() > maxN {
+		return nil, false
+	}
+	out := make([]Value, 0, s.Len())
+	for n := range s.ints {
+		out = append(out, Value{Kind: vec.KindInt, Int: n})
+	}
+	for bits := range s.floats {
+		out = append(out, Value{Kind: vec.KindFloat, Float: math.Float64frombits(bits)})
+	}
+
+	return out, true
+}

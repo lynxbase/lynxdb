@@ -472,7 +472,7 @@ func (l *Loader) mergeStagedGroup(partition int64, runs []stagedRun, srcs []*par
 
 		return nil
 	}
-	opts := l.s.opts.Part
+	opts := l.s.partOptions()
 	if opts.FilterGroupBlocks == 0 {
 		opts.FilterGroupBlocks = part.CompactFilterGroupBlocks
 	}

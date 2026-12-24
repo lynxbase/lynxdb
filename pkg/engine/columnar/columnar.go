@@ -9,10 +9,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"slices"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore"
@@ -44,6 +46,13 @@ type Tables interface {
 // such as s3(), parquet(), iceberg(), or ndjson(). Callers attach external
 // Parquet/Iceberg scanners through Options.TableFuncResolver.
 type TableFuncResolver func(ctx context.Context, scan *ir.Scan) (pipeline.Iterator, error)
+
+// ExternalTables is an optional extension of Tables that resolves quoted
+// external URIs (s3://..., file://...) and registered external tables into
+// zero-copy exec.ExternalSource scanners.
+type ExternalTables interface {
+	External(ctx context.Context, name string, scan *ir.Scan, now time.Time) (exec.ExternalSource, bool, error)
+}
 
 // Options sets how a query runs.
 type Options struct {
@@ -235,6 +244,8 @@ type run struct {
 	ran map[string]*pushed
 	// snaps are the tables' rows that the query reads until it ends.
 	snaps []*colstore.Snapshot
+	// extClosers are external sources opened during this query, closed on release.
+	extClosers []io.Closer
 	// sets are the IN-subquery ValueSets held alive until the outer query ends.
 	sets []*exec.ValueSet
 	// coldWarnings and coldIncomplete carry missing-cold diagnostics from
@@ -251,6 +262,7 @@ type pushed struct {
 	rows       []map[string]event.Value
 	plan       exec.Node
 	snap       *colstore.Snapshot
+	ext        exec.ExternalSource
 	schema     ir.Schema
 	maxColumns int
 }
@@ -264,6 +276,10 @@ func (r *run) release() {
 	for _, snap := range r.snaps {
 		snap.Release()
 	}
+	for _, c := range r.extClosers {
+		_ = c.Close()
+	}
+	r.extClosers = nil
 }
 
 // handsOver reports whether plan gives rows as it scans them: a projection
@@ -385,6 +401,47 @@ func (r *run) columnar(n ir.Node, root bool) (*pushed, error) {
 		// row operators to run or to refuse.
 		return nil, nil
 	}
+	if ext, isExt, err := r.externalSource(scan); err != nil {
+		_ = r.acct.Set(before)
+
+		return nil, err
+	} else if isExt {
+		if !root && handsOver(plan) {
+			if exec.SupportsExternal(ext, plan) != nil {
+				_ = r.acct.Set(before)
+
+				return nil, nil
+			}
+
+			return &pushed{plan: plan, ext: ext, schema: n.Schema()}, nil
+		}
+		opts := exec.Options{
+			ScanText:   r.opts.scanText,
+			Workers:    r.opts.Workers,
+			MaxWorkers: r.opts.MaxWorkers,
+			Budget:     r.budget,
+			Spill:      spill.StoreFrom(r.ctx),
+		}
+		if root {
+			opts.PageRows = r.opts.pageRows
+		}
+		res, err := exec.RunExternal(r.ctx, ext, plan, opts)
+		switch {
+		case errors.Is(err, exec.ErrUnsupported):
+			_ = r.acct.Set(before)
+
+			return nil, nil
+		case err != nil:
+			_ = r.acct.Set(before)
+
+			return nil, r.budget.Check(err)
+		}
+		if err := r.acct.ReserveNow(res.RetainedBytes()); err != nil {
+			return nil, err
+		}
+
+		return &pushed{table: res, schema: n.Schema(), maxColumns: shred.DefaultMaxColumns}, nil
+	}
 	snap, err := r.snapshot(scan)
 	if err != nil {
 		_ = r.acct.Set(before)
@@ -436,6 +493,42 @@ func (r *run) columnar(n ir.Node, root bool) (*pushed, error) {
 	return &pushed{table: res, schema: n.Schema(), maxColumns: maxCols}, nil
 }
 
+// externalSource resolves scan against ExternalTables when scan names a
+// single external URI (s3://..., file://...) or registered external table.
+func (r *run) externalSource(scan *ir.Scan) (exec.ExternalSource, bool, error) {
+	et, ok := r.tables.(ExternalTables)
+	if !ok || scan == nil {
+		return nil, false, nil
+	}
+	var name string
+	switch len(scan.Sources) {
+	case 0:
+		name = r.opts.DefaultSource
+		if name == "" {
+			name = defaultIndex
+		}
+	case 1:
+		name = scan.Sources[0].Name
+		if strings.HasPrefix(name, pushedSource) {
+			return nil, false, nil
+		}
+	default:
+		return nil, false, nil
+	}
+	src, found, err := et.External(r.ctx, name, scan, r.opts.Now)
+	if err != nil {
+		return nil, true, err
+	}
+	if !found {
+		return nil, false, nil
+	}
+	if cl, ok := src.(io.Closer); ok {
+		r.extClosers = append(r.extClosers, cl)
+	}
+
+	return src, true, nil
+}
+
 // snapshot returns the rows of the tables that a scan reads, which stay
 // until the query ends; it fails for a name of a table that is not there.
 func (r *run) snapshot(scan *ir.Scan) (*colstore.Snapshot, error) {
@@ -452,6 +545,12 @@ func (r *run) snapshot(scan *ir.Scan) (*colstore.Snapshot, error) {
 // them it names as they are rather than by a pattern.
 func (r *run) sources(scan *ir.Scan) ([]string, map[string]bool) {
 	return sourceNames(scan.Sources, r.opts.DefaultSource, r.tables.Names)
+}
+
+func isExternalURISource(name string) bool {
+	lower := strings.ToLower(name)
+
+	return strings.HasPrefix(lower, "s3://") || strings.HasPrefix(lower, "file://")
 }
 
 // sourceNames returns the names of the tables that sources name, those of
@@ -509,7 +608,7 @@ func (r *run) source(scan *ir.Scan) (pipeline.Iterator, error) {
 	if len(scan.Sources) == 1 {
 		if part, ok := r.ran[scan.Sources[0].Name]; ok {
 			if part.plan != nil {
-				return &stream{r: r, snap: part.snap, plan: part.plan, schema: part.schema}, nil
+				return &stream{r: r, snap: part.snap, ext: part.ext, plan: part.plan, schema: part.schema}, nil
 			}
 			if part.rows != nil {
 				copied := make([]map[string]event.Value, len(part.rows))
@@ -526,6 +625,27 @@ func (r *run) source(scan *ir.Scan) (pipeline.Iterator, error) {
 
 			return pipeline.NewRowScanIterator(rows, r.opts.BatchSize), nil
 		}
+	}
+	if ext, isExt, err := r.externalSource(scan); err != nil {
+		return nil, err
+	} else if isExt {
+		plan, err := irplan.Rows(scan, irplan.Options{Now: r.opts.Now, Ctx: r.ctx, Account: &r.acct})
+		if err != nil {
+			return nil, r.budget.Check(err)
+		}
+		if handsOver(plan) {
+			return &stream{r: r, ext: ext, plan: plan, schema: ir.Schema{Open: true}}, nil
+		}
+		res, err := exec.RunExternal(r.ctx, ext, plan, exec.Options{ScanText: r.opts.scanText, Workers: r.opts.Workers, MaxWorkers: r.opts.MaxWorkers, Budget: r.budget})
+		if err != nil {
+			return nil, r.budget.Check(err)
+		}
+		rows, err := rowsOfChecked(r.ctx, res, ir.Schema{Open: true}, &r.acct)
+		if err != nil {
+			return nil, r.budget.Check(err)
+		}
+
+		return pipeline.NewRowScanIterator(rows, r.opts.BatchSize), nil
 	}
 	snap, err := r.snapshot(scan)
 	if err != nil {
@@ -577,6 +697,7 @@ func snapshotHasPath(snap *colstore.Snapshot, name string) bool {
 type stream struct {
 	r      *run
 	snap   *colstore.Snapshot
+	ext    exec.ExternalSource
 	plan   exec.Node
 	schema ir.Schema
 
@@ -608,7 +729,7 @@ func (s *stream) Init(ctx context.Context) error {
 				s.err = panicerr.New(v)
 			}
 		}()
-		s.err = exec.Each(ctx, s.snap, s.plan, exec.Options{ScanText: s.r.opts.scanText, Workers: s.r.opts.Workers, MaxWorkers: s.r.opts.MaxWorkers, Budget: s.r.budget}, func(res *exec.Result) error {
+		emitFn := func(res *exec.Result) error {
 			batch, err := batchOf(ctx, res, s.schema)
 			if err != nil {
 				return err
@@ -622,7 +743,13 @@ func (s *stream) Init(ctx context.Context) error {
 			}
 
 			return nil
-		})
+		}
+		execOpts := exec.Options{ScanText: s.r.opts.scanText, Workers: s.r.opts.Workers, MaxWorkers: s.r.opts.MaxWorkers, Budget: s.r.budget}
+		if s.ext != nil {
+			s.err = exec.EachExternal(ctx, s.ext, s.plan, execOpts, emitFn)
+		} else {
+			s.err = exec.Each(ctx, s.snap, s.plan, execOpts, emitFn)
+		}
 	}()
 
 	return nil

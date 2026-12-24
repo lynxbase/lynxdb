@@ -610,7 +610,7 @@ paths:
       description: |
         Omitted storage settings take their defaults at creation. An index without a retention override
         follows the server age limit. Repeating the call returns `200` for matching settings or `409`
-        for a conflict. Use PATCH to change retention. Requires `ingest` or `admin` scope.
+        for a conflict. Use PATCH to change retention, max_time_range, or word_index. Requires `ingest` or `admin` scope.
       requestBody:
         content:
           application/json:
@@ -644,10 +644,14 @@ paths:
         '503':
           $ref: '#/components/responses/WriteUnavailable'
     patch:
-      operationId: updateIndexRetention
+      operationId: updateIndexSettings
       tags: [Schema]
-      summary: Change the age limit of an existing index
-      description: Requires `admin` scope. Ingest uses the new limit immediately. The next retention pass permanently deletes expired partitions.
+      summary: Change mutable settings of an existing index
+      description: |
+        Requires `admin` scope. Updates `retention`, `max_time_range`, and/or `word_index`.
+        Subsequent merges build or omit word lists according to the updated `word_index`;
+        existing parts continue to be read alike, and `POST /api/v1/indexes/{index}/compact`
+        rewrites single-run partitions to match.
       requestBody:
         required: true
         content:
@@ -655,10 +659,16 @@ paths:
             schema:
               type: object
               additionalProperties: false
-              required: [retention]
+              minProperties: 1
               properties:
                 retention:
                   $ref: '#/components/schemas/IndexRetention'
+                max_time_range:
+                  type: [string, 'null']
+                  description: Query time range override (e.g. `7d`, `0` to disable, or `null` to inherit `query.max_time_range`).
+                word_index:
+                  type: boolean
+                  description: Whether subsequent merges build word lists for large text columns.
       responses:
         '200':
           description: The updated index
