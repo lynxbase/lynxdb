@@ -440,7 +440,9 @@ func TestFairQueueRandomMidWaitCancelZeroSlotLeaks(t *testing.T) {
 	// Cancel waiters in random order while concurrently releasing slots to stress
 	// the cancellation-vs-grant race window.
 	perm := rand.Perm(waiters)
+	wg.Add(1)
 	go func() {
+		defer wg.Done()
 		for _, rel := range rels {
 			time.Sleep(time.Duration(rand.IntN(200)) * time.Microsecond)
 			rel()
