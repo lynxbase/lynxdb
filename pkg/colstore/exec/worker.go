@@ -962,11 +962,28 @@ func (w *worker) decideCheap(p *pred) verdict {
 
 				return v
 			}
-			if !w.x.scanText && p.op == OpMatch && ref.SingleToken() && !ref.MayHoldMatch(p.tokenWords, p.prefix, p.exactSub) {
-				return none
-			}
-			if w.filtersRuleOut(p) {
-				return none
+			if !w.x.scanText {
+				switch {
+				case p.kind == predStrEq:
+					if !ref.MayEqualBytes(p.lit.Bytes) {
+						return none
+					}
+				case p.op == OpNe && p.lit.Kind == vec.KindString:
+					if !ref.MayEqualBytes(p.lit.Bytes) || w.filtersRuleOut(p) {
+						if ref.Count == w.rows {
+							return all
+						}
+
+						return some
+					}
+
+					return some
+				case p.op == OpMatch && ref.SingleToken() && !ref.MayHoldMatch(p.tokenWords, p.prefix, p.exactSub):
+					return none
+				}
+				if w.filtersRuleOut(p) {
+					return none
+				}
 			}
 
 			return some
