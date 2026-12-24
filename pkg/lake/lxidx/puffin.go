@@ -73,6 +73,24 @@ func WritePuffin(w io.Writer, lxidxBytes []byte, src SourceBinding, opts PuffinO
 		return PuffinFileMetadata{}, err
 	}
 
+	return WritePuffinReader(w, bytes.NewReader(lxidxBytes), int64(len(lxidxBytes)), tr.HotcacheLen, src, opts)
+}
+
+// WritePuffinReader streams an LXIX v1 .lxidx payload from lxidxReader into a
+// spec-compliant Apache Iceberg Puffin v1 (PFA1) container without buffering
+// the entire sidecar blob in memory.
+func WritePuffinReader(
+	w io.Writer,
+	lxidxReader io.Reader,
+	lxidxSize int64,
+	hotcacheLen uint64,
+	src SourceBinding,
+	opts PuffinOptions,
+) (PuffinFileMetadata, error) {
+	if w == nil || lxidxReader == nil || lxidxSize < HeaderSize+TrailerSize || hotcacheLen == 0 {
+		return PuffinFileMetadata{}, ErrSidecarInvalid
+	}
+
 	fields := opts.Fields
 	if fields == nil {
 		fields = []int32{}
@@ -82,7 +100,7 @@ func WritePuffin(w io.Writer, lxidxBytes []byte, src SourceBinding, opts PuffinO
 		"source-file-size": strconv.FormatInt(src.Size, 10),
 		"source-etag":      src.ETag,
 		"lxidx-version":    strconv.FormatUint(uint64(FormatVersion), 10),
-		"hotcache-len":     strconv.FormatUint(tr.HotcacheLen, 10),
+		"hotcache-len":     strconv.FormatUint(hotcacheLen, 10),
 	}
 	meta := PuffinFileMetadata{
 		Blobs: []PuffinBlobMetadata{
@@ -92,7 +110,7 @@ func WritePuffin(w io.Writer, lxidxBytes []byte, src SourceBinding, opts PuffinO
 				SequenceNumber:   opts.SequenceNumber,
 				Fields:           fields,
 				Offset:           puffinMagicSize,
-				Length:           int64(len(lxidxBytes)),
+				Length:           lxidxSize,
 				CompressionCodec: "none",
 				Properties:       props,
 			},
@@ -131,8 +149,12 @@ func WritePuffin(w io.Writer, lxidxBytes []byte, src SourceBinding, opts PuffinO
 	if err := writeAll(w, puffinMagicBytes[:]); err != nil {
 		return PuffinFileMetadata{}, err
 	}
-	if err := writeAll(w, lxidxBytes); err != nil {
+	copied, err := io.Copy(w, io.LimitReader(lxidxReader, lxidxSize))
+	if err != nil {
 		return PuffinFileMetadata{}, err
+	}
+	if copied != lxidxSize {
+		return PuffinFileMetadata{}, ErrSidecarInvalid
 	}
 	if err := writeAll(w, puffinMagicBytes[:]); err != nil {
 		return PuffinFileMetadata{}, err

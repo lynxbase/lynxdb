@@ -130,6 +130,7 @@ func NewRootCmd(opts ...AppOption) *cobra.Command {
 		newExplainCmd(),
 		newFieldsCmd(),
 		newHealthCmd(),
+		newIndexLakeCmd(),
 		newIndexesCmd(),
 		newIngestCmd(),
 		newJobsCmd(),

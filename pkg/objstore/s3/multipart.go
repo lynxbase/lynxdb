@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/lynxbase/lynxdb/pkg/mem"
@@ -83,12 +84,14 @@ func (c *Client) putMultipart(
 		mu       sync.Mutex
 		parts    []completedPartInfo
 		firstErr error
+		failed   atomic.Bool
 		errOnce  sync.Once
 		wg       sync.WaitGroup
 	)
 	setErr := func(e error) {
 		errOnce.Do(func() {
 			firstErr = e
+			failed.Store(true)
 			cancelUpload()
 		})
 	}
@@ -101,7 +104,7 @@ func (c *Client) putMultipart(
 		case partSlots <- struct{}{}:
 			return true
 		case <-uploadCtx.Done():
-			if err := uploadCtx.Err(); err != nil && firstErr == nil {
+			if err := uploadCtx.Err(); err != nil && !failed.Load() {
 				setErr(err)
 			}
 
@@ -149,7 +152,7 @@ func (c *Client) putMultipart(
 			return true
 		case <-uploadCtx.Done():
 			releaseFn()
-			if err := uploadCtx.Err(); err != nil && firstErr == nil {
+			if err := uploadCtx.Err(); err != nil && !failed.Load() {
 				setErr(err)
 			}
 
@@ -158,7 +161,7 @@ func (c *Client) putMultipart(
 	}
 
 	for _, initChunk := range initialChunks {
-		if firstErr != nil {
+		if failed.Load() {
 			break
 		}
 		if !acquireSlot() {
@@ -184,7 +187,7 @@ func (c *Client) putMultipart(
 		}
 	}
 
-	for firstErr == nil && rem != nil {
+	for !failed.Load() && rem != nil {
 		if err := uploadCtx.Err(); err != nil {
 			setErr(err)
 
