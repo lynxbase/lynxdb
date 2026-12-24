@@ -619,7 +619,11 @@ func (t *topK) offer(batch []colVec, n int, publishRowTop, leadNonNumStr bool) {
 				for len(t.slotGen) < len(t.rows)-1 {
 					t.slotGen = append(t.slotGen, 0)
 				}
-				if publishRowTop && t.rowTop != nil {
+				// When exactTie is false, a row tying snap's worst lead value
+				// cannot tighten the shared bound; skip pending/publish work.
+				canPublish := publishRowTop && t.rowTop != nil &&
+					(snap == nil || exactTie || (snapInt && lead.ints[i] != snapWorstInt) || (!snapInt && canImproveSnap(lead.value(i), 0, snap, first, false)))
+				if canPublish {
 					t.slotGen = append(t.slotGen, batchGen)
 					changed = true
 					if !overflow {
@@ -665,10 +669,19 @@ func (t *topK) offer(batch []colVec, n int, publishRowTop, leadNonNumStr bool) {
 		if !leadFastStr {
 			t.leadNonNum = false
 		}
+		// Capture whether the lead key itself improved before overwriting root:
+		// when exactTie is false, replacing root with the same lead value leaves
+		// the multiset of top-K lead values unchanged and cannot tighten rowTop.
+		leadImproved := true
+		if !exactTie && lead.kind == vec.KindInt && root[first.col].Kind == vec.KindInt && lead.ints[i] == root[first.col].Int {
+			leadImproved = false
+		}
 		for c := range batch {
 			copyValue(&root[c], batch[c].value(i))
 		}
-		if publishRowTop && t.rowTop != nil {
+		canPublish := leadImproved && publishRowTop && t.rowTop != nil &&
+			(snap == nil || exactTie || (snapInt && lead.ints[i] != snapWorstInt) || (!snapInt && canImproveSnap(lead.value(i), 0, snap, first, false)))
+		if canPublish {
 			if len(t.slotGen) < len(t.rows) {
 				t.slotGen = make([]uint64, len(t.rows))
 			}

@@ -262,6 +262,30 @@ func prune(n ir.Node, req colSet) ir.Node {
 
 		return out
 	}
+	if u, ok := n.(*ir.Union); ok && !req.all() {
+		var nins []ir.Node
+		for i, c := range ins {
+			branchReq := make(colSet, len(req)+1)
+			for k := range req {
+				branchReq[k] = true
+			}
+			if u.Mode == ir.UnionByTime {
+				branchReq[ir.TimeColumn] = true
+			}
+			p := prune(c, branchReq)
+			if p != c && nins == nil {
+				nins = make([]ir.Node, len(ins))
+				copy(nins, ins[:i])
+			}
+			if nins != nil {
+				nins[i] = p
+			}
+		}
+		if nins == nil {
+			return n
+		}
+		return n.WithInputs(nins)
+	}
 	var nins []ir.Node
 	for i, c := range ins {
 		p := prune(c, nil)

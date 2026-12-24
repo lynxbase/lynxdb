@@ -112,6 +112,7 @@ type Result struct {
 	rowBytes   int64
 	table      *exec.Result
 	schema     ir.Schema
+	stats      *exec.Stats
 }
 
 // pushedSource starts the name of the source that stands for a part of a
@@ -227,9 +228,63 @@ func runPlan(ctx context.Context, plan *ir.Plan, tables Tables, opts Options, in
 		return nil, budget.Check(err)
 	}
 	out.rowBytes = rows.Held()
+	if st, ok := r.combinedStats(root); ok {
+		out.stats = &st
+	}
 	applySkippedS3()
 
 	return out, nil
+}
+
+// combinedStats sums exec.Stats across all pushed columnar scans in root when
+// every Scan in root ran through the columnar executor.
+func (r *run) combinedStats(root ir.Node) (exec.Stats, bool) {
+	if len(r.ran) == 0 {
+		return exec.Stats{}, false
+	}
+	allColumnar := true
+	anyStats := false
+	var combined exec.Stats
+	ir.WalkPlan(root, func(n ir.Node) bool {
+		if !allColumnar {
+			return false
+		}
+		scan, ok := n.(*ir.Scan)
+		if !ok {
+			return true
+		}
+		if scan.TableFunc != nil || len(scan.Sources) != 1 {
+			allColumnar = false
+			return false
+		}
+		part, ok := r.ran[scan.Sources[0].Name]
+		if !ok {
+			allColumnar = false
+			return false
+		}
+		var st exec.Stats
+		switch {
+		case part.table != nil:
+			st = part.table.Stats
+		case part.plan != nil:
+			if part.stats == nil {
+				return true
+			}
+			st = *part.stats
+		default:
+			allColumnar = false
+			return false
+		}
+		if !anyStats {
+			combined = st
+			anyStats = true
+		} else {
+			combined.Add(st)
+		}
+		return true
+	})
+
+	return combined, allColumnar && anyStats
 }
 
 // run is the state of one query.
@@ -265,6 +320,7 @@ type pushed struct {
 	ext        exec.ExternalSource
 	schema     ir.Schema
 	maxColumns int
+	stats      *exec.Stats
 }
 
 func (r *run) release() {
@@ -608,7 +664,7 @@ func (r *run) source(scan *ir.Scan) (pipeline.Iterator, error) {
 	if len(scan.Sources) == 1 {
 		if part, ok := r.ran[scan.Sources[0].Name]; ok {
 			if part.plan != nil {
-				return &stream{r: r, snap: part.snap, ext: part.ext, plan: part.plan, schema: part.schema}, nil
+				return &stream{r: r, part: part, snap: part.snap, ext: part.ext, plan: part.plan, schema: part.schema}, nil
 			}
 			if part.rows != nil {
 				copied := make([]map[string]event.Value, len(part.rows))
@@ -696,6 +752,7 @@ func snapshotHasPath(snap *colstore.Snapshot, name string) bool {
 // executor scans them.
 type stream struct {
 	r      *run
+	part   *pushed
 	snap   *colstore.Snapshot
 	ext    exec.ExternalSource
 	plan   exec.Node
@@ -745,6 +802,11 @@ func (s *stream) Init(ctx context.Context) error {
 			return nil
 		}
 		execOpts := exec.Options{ScanText: s.r.opts.scanText, Workers: s.r.opts.Workers, MaxWorkers: s.r.opts.MaxWorkers, Budget: s.r.budget}
+		if s.part != nil {
+			var st exec.Stats
+			execOpts.Stats = &st
+			s.part.stats = &st
+		}
 		if s.ext != nil {
 			s.err = exec.EachExternal(ctx, s.ext, s.plan, execOpts, emitFn)
 		} else {
