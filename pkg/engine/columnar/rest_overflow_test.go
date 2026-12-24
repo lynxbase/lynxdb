@@ -112,66 +112,56 @@ func TestIssue169RestOverflowEndToEnd(t *testing.T) {
 		t.Helper()
 
 		// 1. where isnotnull(attrs.k8200) | stats count() -> 1
-		for _, rowsOnly := range []bool{false, true} {
-			res := runPPL(t, db, `source=hikeys | where isnotnull(attrs.k8200) | stats count()`, rowsOnly)
-			maps := res.Maps()
-			if len(maps) != 1 || maps[0]["count()"].AsInt() != 1 {
-				t.Fatalf("[%s rows=%v] isnotnull(attrs.k8200) = %v, want count()=1", phase, rowsOnly, maps)
-			}
-			wantWarn := "field attrs.k8200 resolved from _rest overflow (max_columns=8192)"
-			if !strings.Contains(strings.Join(res.Warnings, ";"), wantWarn) {
-				t.Fatalf("[%s rows=%v] missing _rest warning %q; got %v", phase, rowsOnly, wantWarn, res.Warnings)
-			}
-			for _, w := range res.Warnings {
-				if strings.Contains(w, "holds the field attrs.k8200") {
-					t.Fatalf("[%s rows=%v] unexpected false absent-field warning: %q", phase, rowsOnly, w)
-				}
+		res := runPPL(t, db, `source=hikeys | where isnotnull(attrs.k8200) | stats count()`, false)
+		maps := res.Maps()
+		if len(maps) != 1 || maps[0]["count()"].AsInt() != 1 {
+			t.Fatalf("[%s] isnotnull(attrs.k8200) = %v, want count()=1", phase, maps)
+		}
+		wantWarn := "field attrs.k8200 resolved from _rest overflow (max_columns=8192)"
+		if !strings.Contains(strings.Join(res.Warnings, ";"), wantWarn) {
+			t.Fatalf("[%s] missing _rest warning %q; got %v", phase, wantWarn, res.Warnings)
+		}
+		for _, w := range res.Warnings {
+			if strings.Contains(w, "holds the field attrs.k8200") {
+				t.Fatalf("[%s] unexpected false absent-field warning: %q", phase, w)
 			}
 		}
 
 		// 2. where level="ERROR" | stats count() -> 10
-		for _, rowsOnly := range []bool{false, true} {
-			res := runPPL(t, db, `source=hikeys | where level="ERROR" | stats count()`, rowsOnly)
-			maps := res.Maps()
-			if len(maps) != 1 || maps[0]["count()"].AsInt() != 10 {
-				t.Fatalf("[%s rows=%v] where level=ERROR count = %v, want 10", phase, rowsOnly, maps)
-			}
-			wantWarn := "field level resolved from _rest overflow (max_columns=8192)"
-			if !strings.Contains(strings.Join(res.Warnings, ";"), wantWarn) {
-				t.Fatalf("[%s rows=%v] missing _rest warning %q; got %v", phase, rowsOnly, wantWarn, res.Warnings)
-			}
+		res = runPPL(t, db, `source=hikeys | where level="ERROR" | stats count()`, false)
+		maps = res.Maps()
+		if len(maps) != 1 || maps[0]["count()"].AsInt() != 10 {
+			t.Fatalf("[%s] where level=ERROR count = %v, want 10", phase, maps)
+		}
+		wantWarn = "field level resolved from _rest overflow (max_columns=8192)"
+		if !strings.Contains(strings.Join(res.Warnings, ";"), wantWarn) {
+			t.Fatalf("[%s] missing _rest warning %q; got %v", phase, wantWarn, res.Warnings)
 		}
 
 		// 3. stats count() by level -> ERROR: 10, null: 8300
 		colRes := runPPL(t, db, `source=hikeys | stats count() by level`, false)
-		rowRes := runPPL(t, db, `source=hikeys | stats count() by level`, true)
-		checkGroupCounts := func(label string, rows []map[string]event.Value) {
-			if len(rows) != 2 {
-				t.Fatalf("[%s %s] stats count() by level got %d groups: %v", phase, label, len(rows), rows)
-			}
-			got := map[string]int64{}
-			for _, r := range rows {
-				lvl := r["level"]
-				key := "<null>"
-				if !lvl.IsNull() && lvl.Type() != event.FieldTypeNull {
-					key = lvl.AsString()
-				}
-				got[key] = r["count()"].AsInt()
-			}
-			if got["ERROR"] != 10 || got["<null>"] != 8300 {
-				t.Fatalf("[%s %s] stats count() by level = %v, want ERROR=10 <null>=8300", phase, label, got)
-			}
+		rows := colRes.Maps()
+		if len(rows) != 2 {
+			t.Fatalf("[%s] stats count() by level got %d groups: %v", phase, len(rows), rows)
 		}
-		checkGroupCounts("columnar", colRes.Maps())
-		checkGroupCounts("rows", rowRes.Maps())
+		got := map[string]int64{}
+		for _, r := range rows {
+			lvl := r["level"]
+			key := "<null>"
+			if !lvl.IsNull() && lvl.Type() != event.FieldTypeNull {
+				key = lvl.AsString()
+			}
+			got[key] = r["count()"].AsInt()
+		}
+		if got["ERROR"] != 10 || got["<null>"] != 8300 {
+			t.Fatalf("[%s] stats count() by level = %v, want ERROR=10 <null>=8300", phase, got)
+		}
 
 		// 4. where attrs.k8200="v8200" | fields attrs.k8200
-		for _, rowsOnly := range []bool{false, true} {
-			res := runPPL(t, db, `source=hikeys | where attrs.k8200="v8200" | fields attrs.k8200`, rowsOnly)
-			maps := res.Maps()
-			if len(maps) != 1 || maps[0]["attrs.k8200"].AsString() != "v8200" {
-				t.Fatalf("[%s rows=%v] fields attrs.k8200 = %v", phase, rowsOnly, maps)
-			}
+		res = runPPL(t, db, `source=hikeys | where attrs.k8200="v8200" | fields attrs.k8200`, false)
+		maps = res.Maps()
+		if len(maps) != 1 || maps[0]["attrs.k8200"].AsString() != "v8200" {
+			t.Fatalf("[%s] fields attrs.k8200 = %v", phase, maps)
 		}
 
 		// 5. Truly absent field still emits "no event ... holds the field".
@@ -204,7 +194,7 @@ func TestIssue169RestOverflowEndToEnd(t *testing.T) {
 	checkQueries("committed")
 
 	// Add a second write with native level="WARN" (few columns, no _rest) and
-	// compact into a merged part that mixes native level + _rest level!
+	// compact into a merged part that mixes native level + _rest level.
 	var second bytes.Buffer
 	for i := 0; i < 5; i++ {
 		fmt.Fprintf(&second, `{"ts":%d,"level":"WARN","msg":"native %d"}`+"\n", baseMS+9000+int64(i), i)
@@ -216,7 +206,6 @@ func TestIssue169RestOverflowEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 	colMerged := runPPL(t, db, `source=hikeys | stats count() by level`, false).Maps()
-	rowMerged := runPPL(t, db, `source=hikeys | stats count() by level`, true).Maps()
 	toMap := func(rows []map[string]event.Value) map[string]int64 {
 		out := map[string]int64{}
 		for _, r := range rows {
@@ -229,10 +218,65 @@ func TestIssue169RestOverflowEndToEnd(t *testing.T) {
 		}
 		return out
 	}
-	gotCol, gotRow := toMap(colMerged), toMap(rowMerged)
+	gotCol := toMap(colMerged)
 	wantMerged := map[string]int64{"ERROR": 10, "WARN": 5, "<null>": 8300}
-	if !reflect.DeepEqual(gotCol, wantMerged) || !reflect.DeepEqual(gotRow, wantMerged) {
-		t.Fatalf("merged stats count() by level: columnar=%v rows=%v want=%v", gotCol, gotRow, wantMerged)
+	if !reflect.DeepEqual(gotCol, wantMerged) {
+		t.Fatalf("merged stats count() by level: columnar=%v want=%v", gotCol, wantMerged)
+	}
+}
+
+func TestRestOverflowColumnarMatchesRowOperators(t *testing.T) {
+	dir := t.TempDir()
+	db, err := Open(testConfig(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	mc := 256
+	if _, _, err := db.Create("diff", Settings{MaxColumns: &mc}); err != nil {
+		t.Fatal(err)
+	}
+	var payload bytes.Buffer
+	baseMS := testNow.Add(-time.Minute).UnixMilli()
+	for i := 0; i < 300; i++ {
+		fmt.Fprintf(&payload, `{"ts":%d,"attrs":{"k%d":"v%d"}}`+"\n", baseMS+int64(i), i, i)
+	}
+	for i := 0; i < 10; i++ {
+		fmt.Fprintf(&payload, `{"ts":%d,"level":"ERROR","code":500,"ok":false}`+"\n", baseMS+400+int64(i))
+	}
+	if _, err := appendTo(db, "diff", payload.Bytes()); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	var second bytes.Buffer
+	for i := 0; i < 5; i++ {
+		fmt.Fprintf(&second, `{"ts":%d,"level":"WARN","code":200,"ok":true}`+"\n", baseMS+500+int64(i))
+	}
+	if _, err := appendTo(db, "diff", second.Bytes()); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := db.Compact("diff"); err != nil {
+		t.Fatal(err)
+	}
+
+	queries := []string{
+		`source=diff | where isnotnull(attrs.k280) | stats count()`,
+		`source=diff | where isnull(attrs.k280) | stats count()`,
+		`source=diff | where level="ERROR" | stats count()`,
+		`source=diff | where code=500 | stats count()`,
+		`source=diff | where ok=false | stats count()`,
+		`source=diff | stats count() by level | sort level`,
+		`source=diff | where attrs.k280="v280" | fields attrs.k280`,
+	}
+	for _, q := range queries {
+		col := runPPL(t, db, q, false).Maps()
+		row := runPPL(t, db, q, true).Maps()
+		if !reflect.DeepEqual(col, row) {
+			t.Fatalf("query %q mismatch:\ncolumnar=%v\nrows    =%v", q, col, row)
+		}
 	}
 }
 
