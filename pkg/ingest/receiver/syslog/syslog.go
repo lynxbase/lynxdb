@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/lynxbase/lynxdb/internal/panicerr"
+	"github.com/lynxbase/lynxdb/pkg/colstore"
 	"github.com/lynxbase/lynxdb/pkg/config"
 	"github.com/lynxbase/lynxdb/pkg/event"
 	"github.com/lynxbase/lynxdb/pkg/ingest/pipeline"
@@ -257,10 +258,35 @@ func (r *Receiver) processBatch(transport string, batch []*event.Event) error {
 			e.ParseError = parseErrors[i]
 		}
 	}
-	if err := r.sink.Write(batch); err != nil {
+	if err := r.writeBatch(transport, batch); err != nil {
 		return fmt.Errorf("sink: %w", err)
 	}
 	return nil
+}
+
+// writeBatch writes processed events to the sink. For TCP, buffer-full errors
+// pause reads (applying TCP window backpressure) and retry until buffer space
+// frees or the receiver stops. For UDP, the error is returned immediately so
+// the caller drops the batch and increments buffer_full counters.
+func (r *Receiver) writeBatch(transport string, batch []*event.Event) error {
+	for {
+		err := r.sink.Write(batch)
+		if err == nil || transport != "tcp" || !errors.Is(err, colstore.ErrIngestBufferFull) {
+			return err
+		}
+		wait := 50 * time.Millisecond
+		var bufFull *colstore.IngestBufferFullError
+		if errors.As(err, &bufFull) && bufFull.RetryAfter > 0 {
+			wait = min(bufFull.RetryAfter, 200*time.Millisecond)
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-r.stop:
+			timer.Stop()
+			return context.Canceled
+		case <-timer.C:
+		}
+	}
 }
 
 func normalizeConfig(cfg config.SyslogConfig) (*runtimeConfig, error) {

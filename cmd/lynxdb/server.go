@@ -46,6 +46,9 @@ var (
 	flagOTLPGRPCMaxRecvBytes           string
 	flagIngestMaxCompressedBodyBytes   string
 	flagIngestMaxDecompressedBodyBytes string
+	flagIngestMaxBufferBytes           string
+	flagIngestBufferWaitTimeout        string
+	flagIngestMaxIndexes               int
 	flagQueryMaxMemory                 string
 	flagQueryMaxTotalMemory            string
 )
@@ -78,6 +81,9 @@ func init() {
 	serverCmd.Flags().StringVar(&flagOTLPGRPCMaxRecvBytes, "otlp-grpc-max-recv-bytes", "", "OTLP gRPC max receive message size")
 	serverCmd.Flags().StringVar(&flagIngestMaxCompressedBodyBytes, "ingest-max-compressed-body-bytes", "", "Max compressed shipper body size")
 	serverCmd.Flags().StringVar(&flagIngestMaxDecompressedBodyBytes, "ingest-max-decompressed-body-bytes", "", "Max decompressed shipper body size")
+	serverCmd.Flags().StringVar(&flagIngestMaxBufferBytes, "ingest-max-buffer-bytes", "", "Max combined ingest buffer memory across all indexes (0 = auto 15% RAM)")
+	serverCmd.Flags().StringVar(&flagIngestBufferWaitTimeout, "ingest-buffer-wait-timeout", "", "Max wait for ingest buffer headroom before 429 (0 = reject immediately)")
+	serverCmd.Flags().IntVar(&flagIngestMaxIndexes, "ingest-max-indexes", 0, "Optional safety cap on total indexes (0 = unlimited)")
 	serverCmd.Flags().StringVar(&flagQueryMaxMemory, "query-max-memory", "", "Max memory a single query may hold (0 = auto)")
 	serverCmd.Flags().StringVar(&flagQueryMaxTotalMemory, "query-max-total-memory", "", "Max memory all running queries may hold together (0 = auto)")
 
@@ -148,6 +154,9 @@ func runServer(cmd *cobra.Command, args []string) error {
 
 	if cfg.Query.MaxTotalMemory > 0 {
 		rootPool.ConfigureQueryLimit(int64(cfg.Query.MaxTotalMemory))
+	}
+	if cfg.Ingest.MaxBufferBytes > 0 {
+		rootPool.ConfigureIngestLimit(int64(cfg.Ingest.MaxBufferBytes))
 	}
 
 	if cmd.Flags().Changed("tls") {

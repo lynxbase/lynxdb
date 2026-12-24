@@ -216,6 +216,10 @@ Refusal counters include invalid records, expired events and events the database
 | `lynxdb_ingest_batches_total` | | Batches ingested |
 | `lynxdb_ingest_bytes_total` | | NDJSON bytes taken by `/api/v1/ingest`, `/api/v1/ingest/raw` and the bulk routes |
 | `lynxdb_ingest_errors_total` | | Batches the database refused |
+| `lynxdb_ingest_buffer_used_bytes` | | Bytes currently reserved by buffered, unwritten, in-flight, and spare ingest buffers across all indexes |
+| `lynxdb_ingest_buffer_limit_bytes` | | Configured or auto-sized shared ingest buffer memory ceiling in bytes |
+| `lynxdb_ingest_buffer_wait_seconds` | | Time spent waiting for shared ingest buffer headroom (histogram) |
+| `lynxdb_ingest_rejected_total` | `reason` | Ingest requests rejected by memory governance (`buffer_full`) |
 | `lynxdb_ingest_dropped_records_total` | `source`, `reason` | Records dropped by a receiver |
 | `lynxdb_ingest_decompression_rejected_total` | `stage`, `encoding` | Requests refused with `413` by `ingest.max_body_size` or `ingest.limits.*` |
 | `lynxdb_ingest_listener_up` | `listener` | `1` while the `es`, `otlp_http` or `otlp_grpc` listener is bound |

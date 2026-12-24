@@ -179,10 +179,13 @@ type QueryConfig struct {
 
 // IngestConfig holds ingestion parameters.
 type IngestConfig struct {
-	MaxBodySize  ByteSize           `yaml:"max_body_size"  json:"max_body_size"`
-	MaxBatchSize int                `yaml:"max_batch_size" json:"max_batch_size"`
-	MaxLineBytes int                `yaml:"max_line_bytes" json:"max_line_bytes"`
-	ESCompat     ESCompatConfig     `yaml:"es_compat" json:"es_compat"`
+	MaxBodySize       ByteSize           `yaml:"max_body_size"       json:"max_body_size"`
+	MaxBatchSize      int                `yaml:"max_batch_size"      json:"max_batch_size"`
+	MaxLineBytes      int                `yaml:"max_line_bytes"      json:"max_line_bytes"`
+	MaxBufferBytes    ByteSize           `yaml:"max_buffer_bytes"    json:"max_buffer_bytes"`
+	BufferWaitTimeout Duration           `yaml:"buffer_wait_timeout" json:"buffer_wait_timeout"`
+	MaxIndexes        int                `yaml:"max_indexes"         json:"max_indexes"`
+	ESCompat          ESCompatConfig     `yaml:"es_compat" json:"es_compat"`
 	OTLP         OTLPConfig         `yaml:"otlp" json:"otlp"`
 	SplunkHEC    SplunkHECConfig    `yaml:"splunk_hec" json:"splunk_hec"`
 	Limits       IngestLimitsConfig `yaml:"limits" json:"limits"`
@@ -298,9 +301,12 @@ func DefaultConfig() *Config {
 		},
 
 		Ingest: IngestConfig{
-			MaxBodySize:  100 * MB,
-			MaxBatchSize: 1000,
-			MaxLineBytes: 1 << 20, // 1 MB
+			MaxBodySize:       100 * MB,
+			MaxBatchSize:      1000,
+			MaxLineBytes:      1 << 20, // 1 MB
+			MaxBufferBytes:    0,       // auto: 15% of effective memory
+			BufferWaitTimeout: Duration(5 * time.Second),
+			MaxIndexes:        0, // unlimited
 			ESCompat: ESCompatConfig{
 				Enabled:           true,
 				AdvertisedVersion: "8.15.0",

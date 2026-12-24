@@ -39,6 +39,8 @@ type PrometheusMetrics struct {
 	ingestBatchesTotal         prometheus.Counter
 	ingestBytesTotal           prometheus.Counter
 	ingestErrorsTotal          prometheus.Counter
+	ingestBufferWait           prometheus.Histogram
+	ingestRejectedTotal        *prometheus.CounterVec
 	ingestESBulkRequestsTotal  *prometheus.CounterVec
 	ingestESBulkItemsTotal     *prometheus.CounterVec
 	ingestESHandshakeTotal     *prometheus.CounterVec
@@ -134,6 +136,15 @@ func NewPrometheusMetrics() *PrometheusMetrics {
 			Name: "lynxdb_ingest_errors_total",
 			Help: "Total ingest errors.",
 		}),
+		ingestBufferWait: prometheus.NewHistogram(prometheus.HistogramOpts{
+			Name:    "lynxdb_ingest_buffer_wait_seconds",
+			Help:    "Time spent waiting for shared ingest buffer headroom in seconds.",
+			Buckets: prometheus.ExponentialBuckets(0.001, 2, 15), // 1ms to 16.384s
+		}),
+		ingestRejectedTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "lynxdb_ingest_rejected_total",
+			Help: "Ingest requests rejected by memory governance or guardrails by reason.",
+		}, []string{"reason"}),
 		ingestESBulkRequestsTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "lynxdb_ingest_es_bulk_requests_total",
 			Help: "Total Elasticsearch bulk requests by result.",
@@ -203,6 +214,8 @@ func NewPrometheusMetrics() *PrometheusMetrics {
 		pm.ingestBatchesTotal,
 		pm.ingestBytesTotal,
 		pm.ingestErrorsTotal,
+		pm.ingestBufferWait,
+		pm.ingestRejectedTotal,
 		pm.ingestESBulkRequestsTotal,
 		pm.ingestESBulkItemsTotal,
 		pm.ingestESHandshakeTotal,
@@ -238,6 +251,16 @@ func (pm *PrometheusMetrics) ObserveAdmissionWait(wait time.Duration) {
 // ObserveAdmissionReject counts a query rejected by the admission scheduler.
 func (pm *PrometheusMetrics) ObserveAdmissionReject(reason string) {
 	pm.queryAdmissionRejected.WithLabelValues(reason).Inc()
+}
+
+// ObserveIngestBufferWait records time spent waiting for ingest buffer headroom.
+func (pm *PrometheusMetrics) ObserveIngestBufferWait(wait time.Duration) {
+	pm.ingestBufferWait.Observe(wait.Seconds())
+}
+
+// ObserveIngestRejected counts an ingest request rejected for reason (such as "buffer_full").
+func (pm *PrometheusMetrics) ObserveIngestRejected(reason string) {
+	pm.ingestRejectedTotal.WithLabelValues(reason).Inc()
 }
 
 // RecordQuery records the duration of a finished query and, when it failed,
@@ -399,6 +422,16 @@ var (
 		"Elastic total memory ceiling for running queries including evictable cache headroom in bytes.",
 		nil, nil,
 	)
+	ingestBufferUsedDesc = prometheus.NewDesc(
+		"lynxdb_ingest_buffer_used_bytes",
+		"Bytes currently reserved by buffered, unwritten, in-flight, and spare ingest buffers across all indexes.",
+		nil, nil,
+	)
+	ingestBufferLimitDesc = prometheus.NewDesc(
+		"lynxdb_ingest_buffer_limit_bytes",
+		"Configured or auto-sized shared ingest buffer memory ceiling in bytes.",
+		nil, nil,
+	)
 )
 
 // RegisterMemoryPools exposes the effective memory ceiling, per-pool limits,
@@ -421,6 +454,8 @@ func (c memoryPoolCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- queryMemoryUsedDesc
 	ch <- queryMemoryLimitDesc
 	ch <- queryMemoryElasticLimitDesc
+	ch <- ingestBufferUsedDesc
+	ch <- ingestBufferLimitDesc
 }
 
 func (c memoryPoolCollector) Collect(ch chan<- prometheus.Metric) {
@@ -435,6 +470,8 @@ func (c memoryPoolCollector) Collect(ch chan<- prometheus.Metric) {
 	ch <- prometheus.MustNewConstMetric(queryMemoryUsedDesc, prometheus.GaugeValue, float64(c.root.Query.Used()))
 	ch <- prometheus.MustNewConstMetric(queryMemoryLimitDesc, prometheus.GaugeValue, float64(c.root.Query.Limit()))
 	ch <- prometheus.MustNewConstMetric(queryMemoryElasticLimitDesc, prometheus.GaugeValue, float64(c.root.Query.ElasticLimit()))
+	ch <- prometheus.MustNewConstMetric(ingestBufferUsedDesc, prometheus.GaugeValue, float64(c.root.Ingest.Used()))
+	ch <- prometheus.MustNewConstMetric(ingestBufferLimitDesc, prometheus.GaugeValue, float64(c.root.Ingest.Limit()))
 }
 
 var (

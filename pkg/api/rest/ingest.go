@@ -3,6 +3,7 @@ package rest
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -43,6 +44,15 @@ func respondIngestError(w http.ResponseWriter, err error) bool {
 	return respondIngestErrorAfter(w, err, "")
 }
 
+func ingestRetryAfterHeader(err error) string {
+	var bufFull *colstore.IngestBufferFullError
+	if errors.As(err, &bufFull) && bufFull.RetryAfter > 0 {
+		secs := max(1, int((bufFull.RetryAfter+time.Second-1)/time.Second))
+		return strconv.Itoa(secs)
+	}
+	return "1"
+}
+
 // respondIngestErrorAfter is respondIngestError for a body that was appended
 // as it was read: taken ends the message with the lines appended before err.
 func respondIngestErrorAfter(w http.ResponseWriter, err error, taken string) bool {
@@ -51,6 +61,15 @@ func respondIngestErrorAfter(w http.ResponseWriter, err error, taken string) boo
 	}
 	var memory *colstore.MergeMemoryError
 	switch {
+	case errors.Is(err, colstore.ErrIngestBufferFull):
+		w.Header().Set("Retry-After", ingestRetryAfterHeader(err))
+		respondError(w, ErrCodeTooManyRequests, http.StatusTooManyRequests, err.Error()+taken,
+			WithSuggestion("Retry after the Retry-After interval, reduce ingest concurrency, or raise ingest.max_buffer_bytes."))
+	case errors.Is(err, columnar.ErrMaxIndexes):
+		respondError(w, ErrCodeTooManyRequests, http.StatusTooManyRequests, err.Error()+taken,
+			WithSuggestion("Reuse existing indexes or raise ingest.max_indexes."))
+	case errors.Is(err, context.Canceled):
+		return true
 	case errors.As(err, &memory):
 		respondError(w, ErrCodeMergeMemoryLimit, http.StatusUnprocessableEntity, memory.Error()+taken,
 			WithSuggestion("Increase storage.merge_memory and restart the server."))
@@ -252,7 +271,7 @@ func (s *Server) handleIngestEvents(w http.ResponseWriter, r *http.Request) {
 	size := 0
 	var appendErr error
 	readErr := readLines(w, body, func(lines []byte) error {
-		done, err := s.db.AppendObjects(index, lines)
+		done, err := s.db.AppendObjectsContext(r.Context(), index, lines)
 		s.promMetrics.recordProtocol("native", done.IngestTotals(len(lines)))
 		accepted, rejected, expired = accepted+done.Rows, rejected+done.Rejected, expired+done.Expired
 		size += len(lines)
@@ -340,7 +359,7 @@ func (s *Server) handleIngestRaw(w http.ResponseWriter, r *http.Request) {
 	accepted, failed, expired := 0, 0, 0
 	var appendErr error
 	readErr := conv.Read(r.Body, func(chunk []byte) error {
-		done, err := s.db.AppendLines(index, chunk)
+		done, err := s.db.AppendLinesContext(r.Context(), index, chunk)
 		s.promMetrics.recordProtocol("native", done.IngestTotals(len(chunk)))
 		accepted += int(done.Rows)
 		failed += int(done.Rejected)

@@ -21,6 +21,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/lynxbase/lynxdb/pkg/auth"
+	"github.com/lynxbase/lynxdb/pkg/colstore"
 	"github.com/lynxbase/lynxdb/pkg/config"
 	"github.com/lynxbase/lynxdb/pkg/database"
 	"github.com/lynxbase/lynxdb/pkg/event"
@@ -154,6 +155,19 @@ func PrepareServer(cfg Config) (*Server, error) {
 		}
 		if cfg.Ingest.MaxBodySize > 0 {
 			runtimeCfg.Ingest = cfg.Ingest
+			if runtimeCfg.Ingest.BufferWaitTimeout == 0 {
+				runtimeCfg.Ingest.BufferWaitTimeout = config.DefaultConfig().Ingest.BufferWaitTimeout
+			}
+		} else {
+			if cfg.Ingest.MaxBufferBytes > 0 {
+				runtimeCfg.Ingest.MaxBufferBytes = cfg.Ingest.MaxBufferBytes
+			}
+			if cfg.Ingest.BufferWaitTimeout > 0 {
+				runtimeCfg.Ingest.BufferWaitTimeout = cfg.Ingest.BufferWaitTimeout
+			}
+			if cfg.Ingest.MaxIndexes > 0 {
+				runtimeCfg.Ingest.MaxIndexes = cfg.Ingest.MaxIndexes
+			}
 		}
 		if cfg.HTTP.IdleTimeout > 0 {
 			runtimeCfg.HTTP = cfg.HTTP
@@ -171,6 +185,14 @@ func PrepareServer(cfg Config) (*Server, error) {
 	}
 	if cfg.Query.MaxTotalMemory > 0 {
 		rootPool.ConfigureQueryLimit(int64(cfg.Query.MaxTotalMemory))
+	}
+	if runtimeCfg.Ingest.MaxBufferBytes > 0 {
+		rootPool.ConfigureIngestLimit(int64(runtimeCfg.Ingest.MaxBufferBytes))
+	}
+	ingestWaitTimeout := runtimeCfg.Ingest.BufferWaitTimeout.Duration()
+	if cfg.RuntimeConfig != nil && runtimeCfg.Ingest.BufferWaitTimeout == 0 {
+		// Explicit 0s in loaded config means reject immediately when full.
+		ingestWaitTimeout = -1
 	}
 
 	maxPerKey := cfg.Query.MaxConcurrentPerKey
@@ -202,9 +224,11 @@ func PrepareServer(cfg Config) (*Server, error) {
 			MaxQueued:           cfg.Query.MaxQueued,
 			QueueTimeout:        cfg.Query.QueueTimeout.Duration(),
 			KeyQuota:            keyQuota,
-			JobTTL:              cfg.Query.JobTTL,
-			RootPool:            rootPool,
-			Logger:              cfg.Logger,
+			JobTTL:                  cfg.Query.JobTTL,
+			RootPool:                rootPool,
+			IngestBufferWaitTimeout: ingestWaitTimeout,
+			MaxIndexes:              runtimeCfg.Ingest.MaxIndexes,
+			Logger:                  cfg.Logger,
 		},
 		rootPool:        rootPool,
 		started:         time.Now(),
@@ -231,6 +255,7 @@ func PrepareServer(cfg Config) (*Server, error) {
 	httpMetrics := newHTTPMetrics(promMetrics)
 	s.dbCfg.WriteObserver = promMetrics
 	s.dbCfg.AdmissionObserver = promMetrics
+	s.dbCfg.IngestBudgetObserver = promMetrics
 	promMetrics.SetListenerUp("es", false)
 	promMetrics.SetListenerUp("otlp_http", false)
 	promMetrics.SetListenerUp("otlp_grpc", false)
@@ -243,6 +268,7 @@ func PrepareServer(cfg Config) (*Server, error) {
 		metrics := syslogrecv.NewMetrics(promMetrics.Registry())
 		metrics.ObserveBatch = func(d time.Duration) { promMetrics.observeIngestDuration("syslog", d) }
 		metrics.RecordRefused = func(index string, n int) { s.recordRefused("syslog", index, n) }
+		metrics.RecordDroppedRecords = promMetrics.RecordDroppedRecords
 		syslogReceiver, err := syslogrecv.New(
 			cfg.Syslog,
 			dbSink{s: s},
@@ -303,6 +329,9 @@ func PrepareServer(cfg Config) (*Server, error) {
 				err := s.submitOTLP(ctx, events)
 				if errors.Is(err, database.ErrLowSpace) {
 					return status.Error(codes.Unavailable, database.ErrLowSpace.Error())
+				}
+				if errors.Is(err, colstore.ErrIngestBufferFull) {
+					return status.Error(codes.ResourceExhausted, err.Error())
 				}
 				return err
 			},
@@ -700,7 +729,7 @@ func (s *Server) closeDB() {
 type dbSink struct{ s *Server }
 
 func (d dbSink) Write(events []*event.Event) error {
-	return d.s.submitEvents("syslog", events)
+	return d.s.submitEvents(context.Background(), "syslog", events)
 }
 
 // recordRefused counts only events that never reached an append.
@@ -711,13 +740,13 @@ func (s *Server) recordRefused(protocol, index string, count int) {
 
 func (s *Server) recordOTLPRefused(n int) { s.recordRefused("otlp", database.DefaultSource, n) }
 
-func (s *Server) submitOTLP(_ context.Context, events []*event.Event) error {
-	return s.submitPipelineEvents("otlp", events)
+func (s *Server) submitOTLP(ctx context.Context, events []*event.Event) error {
+	return s.submitPipelineEvents(ctx, "otlp", events)
 }
 
 // submitEvents adds decoded events to the indexes they name.
-func (s *Server) submitEvents(protocol string, events []*event.Event) error {
-	totals, err := s.db.AppendEventsWithStats(events)
+func (s *Server) submitEvents(ctx context.Context, protocol string, events []*event.Event) error {
+	totals, err := s.db.AppendEventsWithStatsContext(ctx, events)
 	s.promMetrics.recordProtocol(protocol, totals)
 	if err != nil {
 		s.promMetrics.RecordIngestError()
@@ -731,7 +760,7 @@ func (s *Server) submitEvents(protocol string, events []*event.Event) error {
 	return nil
 }
 
-func (s *Server) submitPipelineEvents(protocol string, events []*event.Event) error {
+func (s *Server) submitPipelineEvents(ctx context.Context, protocol string, events []*event.Event) error {
 	processed, err := ingestPipelineForConfig(s.currentIngestConfig()).Process(events)
 	if err != nil {
 		for _, e := range events {
@@ -739,7 +768,7 @@ func (s *Server) submitPipelineEvents(protocol string, events []*event.Event) er
 		}
 		return err
 	}
-	return s.submitEvents(protocol, processed)
+	return s.submitEvents(ctx, protocol, processed)
 }
 
 // checkSplunkToken accepts a Splunk HEC token that is an API key with the
@@ -766,7 +795,7 @@ func (s *Server) splunkHECHandler() *splunkhec.Handler {
 		AckFlush:           func(context.Context) error { return s.db.Sync() },
 		RespondIngestError: func(w http.ResponseWriter, err error) { respondIngestError(w, err) },
 		RecordRefused:      func(n int) { s.recordRefused("hec", database.DefaultSource, n) },
-	}, func(_ context.Context, events []*event.Event) error { return s.submitPipelineEvents("hec", events) })
+	}, func(ctx context.Context, events []*event.Event) error { return s.submitPipelineEvents(ctx, "hec", events) })
 }
 
 func (s *Server) handleSplunkHECEvent(w http.ResponseWriter, r *http.Request) {

@@ -128,7 +128,7 @@ Applied on reload:
 
 - `log_level`
 - `query.timeout`, `query.sync_timeout`, `query.max_memory`, `query.max_total_memory`, `query.default_result_limit`, `query.max_result_limit`, `query.max_query_length`
-- `ingest.max_batch_size`, `ingest.max_line_bytes`
+- `ingest.max_batch_size`, `ingest.max_line_bytes`, `ingest.max_buffer_bytes`, `ingest.buffer_wait_timeout`, `ingest.max_indexes`
 - `ingest.es_compat.enabled`
 - `ingest.splunk_hec.enabled`
 - `http.shutdown_timeout`

@@ -76,6 +76,9 @@ lynxdb query 'source=main level=ERROR | stats count() by host'
 | `LYNXDB_INGEST_MAX_BODY_SIZE` | `ingest.max_body_size` | `100mb` |
 | `LYNXDB_INGEST_MAX_BATCH_SIZE` | `ingest.max_batch_size` | `1000` |
 | `LYNXDB_INGEST_MAX_LINE_BYTES` | `ingest.max_line_bytes` | `1048576` |
+| `LYNXDB_INGEST_MAX_BUFFER_BYTES` | `ingest.max_buffer_bytes` | `0` (auto) |
+| `LYNXDB_INGEST_BUFFER_WAIT_TIMEOUT` | `ingest.buffer_wait_timeout` | `5s` |
+| `LYNXDB_INGEST_MAX_INDEXES` | `ingest.max_indexes` | `0` (unlimited) |
 | `LYNXDB_INGEST_MODE` | `ingest.mode` | empty (`full`) |
 | `LYNXDB_INGEST_LIMITS_MAX_COMPRESSED_BODY_BYTES` | `ingest.limits.max_compressed_body_bytes` | `32mb` |
 | `LYNXDB_INGEST_LIMITS_MAX_DECOMPRESSED_BODY_BYTES` | `ingest.limits.max_decompressed_body_bytes` | `256mb` |

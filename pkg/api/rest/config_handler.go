@@ -131,10 +131,22 @@ func (s *Server) ReloadConfig(updated *config.Config) ([]string, error) {
 	if s.rootPool != nil && applied.Query.MaxTotalMemory != old.Query.MaxTotalMemory {
 		s.rootPool.ConfigureQueryLimit(int64(applied.Query.MaxTotalMemory))
 	}
+	if s.rootPool != nil && applied.Ingest.MaxBufferBytes != old.Ingest.MaxBufferBytes {
+		s.rootPool.ConfigureIngestLimit(int64(applied.Ingest.MaxBufferBytes))
+		if s.db != nil {
+			s.db.IngestBudget().NotifyLimitChanged()
+		}
+	}
 	if s.db != nil {
 		s.db.SetMaxMemory(int64(applied.Query.MaxMemory))
 		s.db.SetResultCacheBytes(int64(applied.Query.ResultCacheBytes))
 		s.db.SetQueryTimeout(applied.Query.Timeout.Duration())
+		if applied.Ingest.BufferWaitTimeout != old.Ingest.BufferWaitTimeout {
+			s.db.SetIngestBufferWaitTimeout(applied.Ingest.BufferWaitTimeout.Duration())
+		}
+		if applied.Ingest.MaxIndexes != old.Ingest.MaxIndexes {
+			s.db.SetMaxIndexes(applied.Ingest.MaxIndexes)
+		}
 	}
 	s.cfgMu.Unlock()
 

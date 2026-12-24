@@ -1,0 +1,207 @@
+package rest
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/lynxbase/lynxdb/pkg/config"
+	"github.com/lynxbase/lynxdb/pkg/mem"
+)
+
+func TestIngestBufferFullProtocolResponsesAndMetrics(t *testing.T) {
+	t.Parallel()
+	const capBytes int64 = 128 << 10 // 128 KiB shared ingest pool
+	root := mem.NewRootPool(16 << 20)
+	root.ConfigureIngestLimit(capBytes)
+
+	srv, err := NewServer(Config{
+		Addr:     "127.0.0.1:0",
+		DataDir:  t.TempDir(),
+		RootPool: root,
+		Logger:   testLogger(),
+		Ingest: config.IngestConfig{
+			MaxBufferBytes:    config.ByteSize(capBytes),
+			BufferWaitTimeout: config.Duration(40 * time.Millisecond),
+			ESCompat:          config.ESCompatConfig{Enabled: true, AdvertisedVersion: "8.15.0", ClusterName: "lynxdb"},
+			SplunkHEC:         config.SplunkHECConfig{Enabled: true},
+		},
+		Storage: config.StorageConfig{FlushInterval: config.Duration(time.Hour)},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer srv.db.Close()
+
+	// Pin the entire ingest pool to deterministically trigger wait-timeout 429s.
+	rel, err := srv.db.IngestBudget().Reserve(t.Context(), "pin", capBytes)
+	if err != nil {
+		t.Fatalf("pin ingest pool: %v", err)
+	}
+	defer rel()
+
+	handler := srv.httpServer.Handler
+
+	// 1. Native /api/v1/ingest -> 429 TOO_MANY_REQUESTS + Retry-After.
+	{
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/ingest?index=native", strings.NewReader(`{"msg":"hello"}`+"\n"))
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusTooManyRequests {
+			t.Fatalf("/api/v1/ingest status = %d, want 429; body=%s", rec.Code, rec.Body.String())
+		}
+		if rec.Header().Get("Retry-After") == "" {
+			t.Fatal("/api/v1/ingest missing Retry-After header")
+		}
+		var body struct{ Error errorBody }
+		if err := json.NewDecoder(rec.Body).Decode(&body); err != nil || body.Error.Code != ErrCodeTooManyRequests {
+			t.Fatalf("/api/v1/ingest body = %+v, err=%v", body, err)
+		}
+	}
+
+	// 2. Native /api/v1/ingest/raw -> 429 TOO_MANY_REQUESTS + Retry-After.
+	{
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/ingest/raw?index=raw", strings.NewReader("raw log line\n"))
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusTooManyRequests {
+			t.Fatalf("/api/v1/ingest/raw status = %d, want 429; body=%s", rec.Code, rec.Body.String())
+		}
+		if rec.Header().Get("Retry-After") == "" {
+			t.Fatal("/api/v1/ingest/raw missing Retry-After header")
+		}
+	}
+
+	// 3. Splunk HEC /services/collector/event -> 429 TOO_MANY_REQUESTS + Retry-After.
+	{
+		req := httptest.NewRequest(http.MethodPost, "/services/collector/event", strings.NewReader(`{"event":"hec test"}`+"\n"))
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusTooManyRequests {
+			t.Fatalf("HEC status = %d, want 429; body=%s", rec.Code, rec.Body.String())
+		}
+		if rec.Header().Get("Retry-After") == "" {
+			t.Fatal("HEC missing Retry-After header")
+		}
+	}
+
+	// 4. Elasticsearch /_bulk -> HTTP 429 + Retry-After + es_rejected_execution_exception.
+	{
+		bulkBody := "{\"index\":{\"_index\":\"es-idx\"}}\n{\"msg\":\"es test\"}\n"
+		req := httptest.NewRequest(http.MethodPost, "/_bulk", strings.NewReader(bulkBody))
+		req.Header.Set("Content-Type", "application/x-ndjson")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusTooManyRequests {
+			t.Fatalf("ES _bulk status = %d, want 429; body=%s", rec.Code, rec.Body.String())
+		}
+		if rec.Header().Get("Retry-After") == "" {
+			t.Fatal("ES _bulk missing Retry-After header")
+		}
+		var esResp struct {
+			Error struct {
+				Type string `json:"type"`
+			} `json:"error"`
+			Status int `json:"status"`
+		}
+		if err := json.NewDecoder(rec.Body).Decode(&esResp); err != nil {
+			t.Fatalf("decode ES error: %v", err)
+		}
+		if esResp.Error.Type != "es_rejected_execution_exception" || esResp.Status != http.StatusTooManyRequests {
+			t.Fatalf("ES error = %+v, want es_rejected_execution_exception/429", esResp)
+		}
+	}
+
+	// 5. Prometheus metrics report buffer used, limit, wait histogram, and buffer_full rejections.
+	families := gatherMetrics(t, srv.promMetrics)
+	if got := families["lynxdb_ingest_buffer_used_bytes"].GetMetric()[0].GetGauge().GetValue(); got != float64(capBytes) {
+		t.Fatalf("lynxdb_ingest_buffer_used_bytes = %v, want %v", got, capBytes)
+	}
+	if got := families["lynxdb_ingest_buffer_limit_bytes"].GetMetric()[0].GetGauge().GetValue(); got != float64(capBytes) {
+		t.Fatalf("lynxdb_ingest_buffer_limit_bytes = %v, want %v", got, capBytes)
+	}
+	assertHistogramCount(t, families, "lynxdb_ingest_buffer_wait_seconds", 4)
+	assertCounterVecLabelValue(t, families, "lynxdb_ingest_rejected_total", "reason", "buffer_full", 4)
+
+	// 6. Hot-reload ingest.max_buffer_bytes raises the pool limit live without restart.
+	updated := *srv.runtimeCfg
+	updated.Ingest.MaxBufferBytes = config.ByteSize(4 << 20)
+	updated.Ingest.BufferWaitTimeout = config.Duration(2 * time.Second)
+	restartRequired, err := srv.ReloadConfig(&updated)
+	if err != nil {
+		t.Fatalf("ReloadConfig: %v", err)
+	}
+	if slices.Contains(restartRequired, "ingest.max_buffer_bytes") || slices.Contains(restartRequired, "ingest.buffer_wait_timeout") {
+		t.Fatalf("ingest buffer settings should hot-reload, got restartRequired=%v", restartRequired)
+	}
+	if got := root.Ingest.Limit(); got != 4<<20 {
+		t.Fatalf("after reload Ingest.Limit() = %d, want 4 MiB", got)
+	}
+
+	// Now ingest succeeds with the raised limit.
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/ingest?index=native", bytes.NewReader([]byte(`{"msg":"ok"}`+"\n")))
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("ingest after reload status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestIngestMaxIndexesEnforcement(t *testing.T) {
+	t.Parallel()
+	srv, err := NewServer(Config{
+		DataDir: t.TempDir(),
+		Logger:  testLogger(),
+		Ingest: config.IngestConfig{
+			MaxIndexes: 2,
+			ESCompat:   config.ESCompatConfig{Enabled: true, AdvertisedVersion: "8.15.0", ClusterName: "lynxdb"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer srv.db.Close()
+	handler := srv.httpServer.Handler
+
+	for _, idx := range []string{"idx1", "idx2"} {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/ingest?index="+idx, strings.NewReader(`{"n":1}`+"\n"))
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("ingest %s status = %d, want 200", idx, rec.Code)
+		}
+	}
+
+	// Third index fails with 429 on native ingest, ES _bulk, and PUT /api/v1/indexes.
+	{
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/ingest?index=idx3", strings.NewReader(`{"n":1}`+"\n"))
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusTooManyRequests {
+			t.Fatalf("native 3rd index status = %d, want 429", rec.Code)
+		}
+	}
+	{
+		req := httptest.NewRequest(http.MethodPut, "/api/v1/indexes/idx3", http.NoBody)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusTooManyRequests {
+			t.Fatalf("PUT 3rd index status = %d, want 429", rec.Code)
+		}
+	}
+	{
+		bulkBody := "{\"index\":{\"_index\":\"idx3\"}}\n{\"n\":1}\n"
+		req := httptest.NewRequest(http.MethodPost, "/_bulk", strings.NewReader(bulkBody))
+		req.Header.Set("Content-Type", "application/x-ndjson")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusTooManyRequests {
+			t.Fatalf("ES _bulk 3rd index status = %d, want 429", rec.Code)
+		}
+	}
+}

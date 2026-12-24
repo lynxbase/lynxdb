@@ -228,6 +228,29 @@ func applyCLIOverrides(cmd *cobra.Command, cfg *config.Config) ([]config.CLIOver
 		cli = append(cli, config.CLIOverride{Key: "ingest.limits.max_decompressed_body_bytes", Value: b.String(), Flag: "--ingest-max-decompressed-body-bytes"})
 		flags = append(flags, "--ingest-max-decompressed-body-bytes")
 	}
+	if cmd.Flags().Changed("ingest-max-buffer-bytes") {
+		b, err := config.ParseByteSize(flagIngestMaxBufferBytes)
+		if err != nil {
+			return nil, nil, fmt.Errorf("invalid --ingest-max-buffer-bytes: %w", err)
+		}
+		cfg.Ingest.MaxBufferBytes = b
+		cli = append(cli, config.CLIOverride{Key: "ingest.max_buffer_bytes", Value: b.String(), Flag: "--ingest-max-buffer-bytes"})
+		flags = append(flags, "--ingest-max-buffer-bytes")
+	}
+	if cmd.Flags().Changed("ingest-buffer-wait-timeout") {
+		d, err := config.ParseDuration(flagIngestBufferWaitTimeout)
+		if err != nil {
+			return nil, nil, fmt.Errorf("invalid --ingest-buffer-wait-timeout: %w", err)
+		}
+		cfg.Ingest.BufferWaitTimeout = d
+		cli = append(cli, config.CLIOverride{Key: "ingest.buffer_wait_timeout", Value: d.String(), Flag: "--ingest-buffer-wait-timeout"})
+		flags = append(flags, "--ingest-buffer-wait-timeout")
+	}
+	if cmd.Flags().Changed("ingest-max-indexes") {
+		cfg.Ingest.MaxIndexes = flagIngestMaxIndexes
+		cli = append(cli, config.CLIOverride{Key: "ingest.max_indexes", Value: strconv.Itoa(flagIngestMaxIndexes), Flag: "--ingest-max-indexes"})
+		flags = append(flags, "--ingest-max-indexes")
+	}
 	if cmd.Flags().Changed("query-max-memory") {
 		b, err := config.ParseByteSize(flagQueryMaxMemory)
 		if err != nil {
@@ -306,7 +329,10 @@ func runConfigShow(cmd *cobra.Command, args []string) error {
 	if cfg.Query.MaxTotalMemory > 0 {
 		rootPool.ConfigureQueryLimit(int64(cfg.Query.MaxTotalMemory))
 	}
-	if rootPool.EffectiveLimit > 0 || rootPool.Query.Limit() > 0 {
+	if cfg.Ingest.MaxBufferBytes > 0 {
+		rootPool.ConfigureIngestLimit(int64(cfg.Ingest.MaxBufferBytes))
+	}
+	if rootPool.EffectiveLimit > 0 || rootPool.Query.Limit() > 0 || rootPool.Ingest.Limit() > 0 {
 		if prevSection != "\x00" {
 			fmt.Println()
 		}
@@ -320,7 +346,15 @@ func runConfigShow(cmd *cobra.Command, args []string) error {
 		}
 		if rootPool.EffectiveLimit > 0 {
 			printMemRow("memory.effective_limit", formatBytes(rootPool.EffectiveLimit), memSource)
-			printMemRow("memory.pool.ingest", formatBytes(rootPool.Ingest.Limit()), "15%")
+		}
+		ingestPoolSrc := "15%"
+		if cfg.Ingest.MaxBufferBytes > 0 {
+			ingestPoolSrc = "ingest.max_buffer_bytes"
+		}
+		if rootPool.Ingest.Limit() > 0 {
+			printMemRow("memory.pool.ingest", formatBytes(rootPool.Ingest.Limit()), ingestPoolSrc)
+		}
+		if rootPool.EffectiveLimit > 0 {
 			printMemRow("memory.pool.merge", formatBytes(rootPool.Merge.Limit()), "20%")
 			printMemRow("memory.pool.cache", formatBytes(rootPool.Cache.Limit()), "20%, 5% floor")
 		}
