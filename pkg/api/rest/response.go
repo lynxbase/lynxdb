@@ -27,6 +27,7 @@ const (
 	ErrCodeStartingUp          ErrorCode = "STARTING_UP"
 	ErrCodeShuttingDown        ErrorCode = "SHUTTING_DOWN"
 	ErrCodeWriterFenced        ErrorCode = "WRITER_FENCED"
+	ErrCodeS3Unavailable       ErrorCode = "S3_UNAVAILABLE"
 	ErrCodeAuthRequired        ErrorCode = "AUTH_REQUIRED"
 	ErrCodeInvalidToken        ErrorCode = "INVALID_TOKEN"
 	ErrCodeForbidden           ErrorCode = "FORBIDDEN"
@@ -136,10 +137,14 @@ type queryStats struct {
 	AggregatedByCode            int64  `json:"aggregated_by_code"`
 	BlocksMatched               int64  `json:"blocks_matched"`
 	RowsMatched                 int64  `json:"rows_matched"`
-	HeldBytes                   int64  `json:"held_bytes"`
-	SpilledBytes                int64  `json:"spilled_bytes"`
-	Ordered                     bool   `json:"ordered"`
-	HashedFor                   string `json:"hashed_for,omitempty"`
+	HeldBytes                   int64   `json:"held_bytes"`
+	SpilledBytes                int64   `json:"spilled_bytes"`
+	S3PartsRead                 int64   `json:"s3_parts_read,omitempty"`
+	S3BytesRead                 int64   `json:"s3_bytes_read,omitempty"`
+	S3GetRequests               int64   `json:"s3_get_requests,omitempty"`
+	S3WaitMS                    float64 `json:"s3_wait_ms,omitempty"`
+	Ordered                     bool    `json:"ordered"`
+	HashedFor                   string  `json:"hashed_for,omitempty"`
 }
 
 // MetaOpt configures optional metadata fields.
@@ -187,11 +192,18 @@ func WithWarnings(warnings []string) MetaOpt {
 
 // WithIOStats adds object-store and tiered-cache I/O counters to the meta,
 // omitting meta.io when snap is empty so local-disk responses stay unchanged.
+// Also mirrors S3 read counters into meta.stats when stats are present.
 func WithIOStats(snap objstore.IOStatsSnapshot) MetaOpt {
 	return func(m *metaFields) {
 		if !snap.Empty() {
 			cp := snap
 			m.IO = &cp
+			if m.Stats != nil {
+				m.Stats.S3PartsRead = snap.S3PartsRead
+				m.Stats.S3BytesRead = snap.S3BytesFetched
+				m.Stats.S3GetRequests = snap.S3GetsTotal
+				m.Stats.S3WaitMS = snap.S3WaitMS
+			}
 		}
 	}
 }

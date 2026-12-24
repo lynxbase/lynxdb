@@ -87,8 +87,10 @@ func (s *Server) handleMovePartition(w http.ResponseWriter, r *http.Request) {
 		target = manifest.LocationLocalCold
 	case "hot":
 		target = manifest.LocationLocal
+	case "s3":
+		target = manifest.LocationS3
 	default:
-		respondError(w, ErrCodeValidationError, http.StatusBadRequest, `tier must be "cold_local" or "hot"`)
+		respondError(w, ErrCodeValidationError, http.StatusBadRequest, `tier must be "cold_local", "hot", or "s3"`)
 		return
 	}
 	p, err := s.db.MovePartition(r.Context(), r.PathValue("index"), start, target)
@@ -141,6 +143,9 @@ func (s *Server) partitionResponse(w http.ResponseWriter, data any, err error) {
 		respondError(w, ErrCodeValidationError, http.StatusBadRequest, err.Error())
 	case errors.Is(err, colstore.ErrColdVolumeUnavailable):
 		respondError(w, ErrCodeInternalError, http.StatusServiceUnavailable, err.Error())
+	case errors.Is(err, colstore.ErrS3Unavailable):
+		w.Header().Set("Retry-After", "1")
+		respondError(w, ErrCodeS3Unavailable, http.StatusServiceUnavailable, err.Error())
 	case errors.Is(err, database.ErrLowSpace):
 		respondIngestError(w, err)
 		return

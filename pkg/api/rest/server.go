@@ -22,6 +22,8 @@ import (
 
 	"github.com/lynxbase/lynxdb/pkg/auth"
 	"github.com/lynxbase/lynxdb/pkg/colstore"
+	"github.com/lynxbase/lynxdb/pkg/colstore/manifest"
+	"github.com/lynxbase/lynxdb/pkg/colstore/tier"
 	"github.com/lynxbase/lynxdb/pkg/config"
 	"github.com/lynxbase/lynxdb/pkg/database"
 	"github.com/lynxbase/lynxdb/pkg/event"
@@ -44,6 +46,9 @@ type Server struct {
 	dbCfg            database.Config
 	storageCfg       config.StorageConfig
 	objStore         objstore.Store
+	circuitBreaker   *objstore.CircuitBreaker
+	s3Catalog        *manifest.S3Catalog
+	storageIOBudget  *tier.StorageIOBudget
 	l1Cache          *cache.L1Cache
 	nvmeCache        *cache.NVMeCache
 	ownsObjStore     bool
@@ -99,13 +104,12 @@ type Config struct {
 	HTTP      config.HTTPConfig
 	Syslog    config.SyslogConfig
 
-	// ObjectStore, L1Cache, and NVMeCache optionally supply pre-configured
-	// remote storage and tiered cache instances (used by fault-injection tests
-	// and custom storage backends). When nil and Storage.ObjectStore.URI is
-	// non-empty, openDatabase initializes them from Storage.
-	ObjectStore objstore.Store
-	L1Cache     *cache.L1Cache
-	NVMeCache   *cache.NVMeCache
+	// ObjectStore, L1Cache, NVMeCache, and StorageIOBudget optionally supply
+	// pre-configured remote storage, cache, and I/O budget instances.
+	ObjectStore     objstore.Store
+	L1Cache         *cache.L1Cache
+	NVMeCache       *cache.NVMeCache
+	StorageIOBudget *tier.StorageIOBudget
 }
 
 // NewServer opens the database in cfg.DataDir and builds the API server.
@@ -148,8 +152,11 @@ func PrepareServer(cfg Config) (*Server, error) {
 		runtimeCfg.Storage.MaxSpillBytes = cfg.Storage.MaxSpillBytes
 		if cfg.Storage.Partition > 0 {
 			runtimeCfg.Storage = cfg.Storage
-		} else if cfg.Storage.ObjectStore.URI != "" {
+		} else if cfg.Storage.EffectiveObjectStore().URI != "" || cfg.Storage.Mode != "" {
+			runtimeCfg.Storage.Mode = cfg.Storage.Mode
+			runtimeCfg.Storage.StagingMaxBytes = cfg.Storage.StagingMaxBytes
 			runtimeCfg.Storage.ObjectStore = cfg.Storage.ObjectStore
+			runtimeCfg.Storage.S3 = cfg.Storage.S3
 			runtimeCfg.Storage.Cache = cfg.Storage.Cache
 		}
 		runtimeCfg.Query.Timeout = cfg.Query.Timeout
@@ -281,6 +288,7 @@ func PrepareServer(cfg Config) (*Server, error) {
 		},
 		storageCfg:      cfg.Storage,
 		objStore:        cfg.ObjectStore,
+		storageIOBudget: cfg.StorageIOBudget,
 		l1Cache:         cfg.L1Cache,
 		nvmeCache:       cfg.NVMeCache,
 		rootPool:        rootPool,
@@ -592,7 +600,7 @@ func (s *Server) remoteStorageActive() bool {
 	return s.objStore != nil ||
 		s.l1Cache != nil ||
 		s.nvmeCache != nil ||
-		strings.TrimSpace(s.storageCfg.ObjectStore.URI) != ""
+		strings.TrimSpace(s.storageCfg.EffectiveObjectStore().URI) != ""
 }
 
 // ObjectStore returns the active object store when remote storage is configured, or nil.
@@ -612,12 +620,28 @@ func (s *Server) NVMeCache() *cache.NVMeCache {
 }
 
 func (s *Server) initRemoteStorage() error {
-	uri := strings.TrimSpace(s.storageCfg.ObjectStore.URI)
+	oc := s.storageCfg.EffectiveObjectStore()
+	uri := strings.TrimSpace(oc.URI)
 	if uri == "" && s.objStore == nil {
 		return nil
 	}
+	mode, err := colstore.ParseStorageMode(s.storageCfg.EffectiveMode())
+	if err != nil {
+		return fmt.Errorf("init storage mode: %w", err)
+	}
+	onUnavail, err := colstore.ParseOnUnavailablePolicy(s.storageCfg.EffectiveOnUnavailable())
+	if err != nil {
+		return fmt.Errorf("init on_unavailable: %w", err)
+	}
 	if s.objStore == nil && uri != "" {
-		oc := s.storageCfg.ObjectStore
+		uploadPartBytes := s.storageCfg.S3.UploadPartBytes.Int64()
+		if uploadPartBytes <= 0 {
+			uploadPartBytes = 16 << 20
+		}
+		uploadWorkers := s.storageCfg.S3.UploadConcurrency
+		if uploadWorkers <= 0 {
+			uploadWorkers = 4
+		}
 		client, err := s3.New(context.Background(), s3.Config{
 			URI:                     oc.URI,
 			Endpoint:                oc.Endpoint,
@@ -634,12 +658,25 @@ func (s *Server) initRemoteStorage() error {
 			CoalesceGapMetadata:     oc.CoalesceGapMetadata.Int64(),
 			CoalesceGapData:         oc.CoalesceGapData.Int64(),
 			MaxCoalescedRange:       oc.MaxCoalescedRange.Int64(),
+			SinglePutMaxBytes:       uploadPartBytes,
+			MultipartPartBytes:      uploadPartBytes,
+			MultipartWorkers:        uploadWorkers,
 		})
 		if err != nil {
 			return fmt.Errorf("init object store: %w", err)
 		}
 		s.objStore = client
 		s.ownsObjStore = true
+	}
+
+	if s.objStore != nil && mode != colstore.StorageModeLocal {
+		if cbStore, ok := s.objStore.(*objstore.CircuitBreakerStore); ok {
+			s.circuitBreaker = cbStore.Breaker()
+		} else {
+			cb := objstore.NewCircuitBreaker(objstore.CircuitBreakerConfig{})
+			s.objStore = objstore.NewCircuitBreakerStore(s.objStore, cb)
+			s.circuitBreaker = cb
+		}
 	}
 
 	cc := s.storageCfg.Cache
@@ -678,10 +715,39 @@ func (s *Server) initRemoteStorage() error {
 		s.nvmeCache = l2
 		s.ownsNVMeCache = l2 != nil
 	}
+
+	if mode != colstore.StorageModeLocal && s.objStore != nil {
+		if mode == colstore.StorageModeS3Primary && s.dbCfg.Catalog == nil {
+			s.s3Catalog = manifest.NewS3Catalog(manifest.S3CatalogOptions{
+				Store:         s.objStore,
+				ForceTakeover: s.storageCfg.S3.ForceTakeover,
+			})
+			s.dbCfg.Catalog = s.s3Catalog
+		}
+		s.dbCfg.StorageMode = mode
+		s.dbCfg.ObjStore = s.objStore
+		s.dbCfg.CircuitBreaker = s.circuitBreaker
+		s.dbCfg.L1Cache = s.l1Cache
+		s.dbCfg.NVMeCache = s.nvmeCache
+		s.dbCfg.WriteThrough = cc.WriteThrough || (!cc.DirectIO && cc.RAMBytes == 0 && cc.DiskBytes == 0 && s.storageCfg.Mode != "")
+		s.dbCfg.OnUnavailable = onUnavail
+		s.dbCfg.S3ColdAfter = s.storageCfg.S3.ColdAfter.Duration()
+		s.dbCfg.StagingMaxBytes = s.storageCfg.StagingMaxBytes.Int64()
+		s.dbCfg.GCGracePeriod = s.storageCfg.S3.GCGracePeriod.Duration()
+		if s.storageIOBudget != nil {
+			s.dbCfg.StorageIOBudget = s.storageIOBudget
+		}
+	}
 	return nil
 }
 
 func (s *Server) closeRemoteStorage() {
+	if s.s3Catalog != nil {
+		if err := s.s3Catalog.Close(); err != nil {
+			s.logger.Error("s3 catalog close error", "error", err)
+		}
+		s.s3Catalog = nil
+	}
 	if s.ownsNVMeCache && s.nvmeCache != nil {
 		if err := s.nvmeCache.Close(); err != nil {
 			s.logger.Error("nvme cache close error", "error", err)

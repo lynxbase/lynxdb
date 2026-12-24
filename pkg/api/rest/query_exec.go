@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/lynxbase/lynxdb/pkg/auth"
+	"github.com/lynxbase/lynxdb/pkg/colstore"
 	"github.com/lynxbase/lynxdb/pkg/database"
 	"github.com/lynxbase/lynxdb/pkg/engine/columnar"
 	"github.com/lynxbase/lynxdb/pkg/engine/physical"
@@ -172,6 +173,8 @@ func queryErrorCode(err error) (ErrorCode, int) {
 		return ErrCodeTooManyRequests, http.StatusTooManyRequests
 	case errors.Is(err, database.ErrTimeRangeTooWide):
 		return ErrCodeTimeRangeTooWide, http.StatusBadRequest
+	case errors.Is(err, colstore.ErrS3Unavailable), errors.Is(err, objstore.ErrUnavailable):
+		return ErrCodeS3Unavailable, http.StatusServiceUnavailable
 	case errors.Is(err, columnar.ErrNoIndex):
 		return ErrCodeNotFound, http.StatusNotFound
 	}

@@ -12,11 +12,12 @@ import (
 
 // storeTotals sums the stats of the indexes.
 type storeTotals struct {
-	events                 uint64
-	bytes, filters, ngrams int64
-	parts                  int
-	merges, runs           int
-	oldest, newest         time.Time
+	events                        uint64
+	bytes, filters, ngrams        int64
+	localHot, localCold, s3Bytes  int64
+	parts                         int
+	merges, runs                  int
+	oldest, newest                time.Time
 }
 
 func sumStats(stats []columnar.IndexStats) storeTotals {
@@ -24,6 +25,9 @@ func sumStats(stats []columnar.IndexStats) storeTotals {
 	for _, ix := range stats {
 		t.events += ix.Rows
 		t.bytes += ix.Bytes
+		t.localHot += ix.LocalHotBytes
+		t.localCold += ix.LocalColdBytes
+		t.s3Bytes += ix.S3Bytes
 		t.filters += ix.FilterBytes
 		t.ngrams += ix.NgramBytes
 		t.parts += ix.Parts
@@ -71,9 +75,12 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 		indexes = append(indexes, indexEntry(ix))
 	}
 	response := map[string]interface{}{
-		"uptime_seconds": int(time.Since(s.started).Seconds()),
-		"storage_bytes":  totals.bytes,
-		"filter_bytes":   totals.filters,
+		"uptime_seconds":   int(time.Since(s.started).Seconds()),
+		"storage_bytes":    totals.bytes,
+		"local_hot_bytes":  totals.localHot,
+		"local_cold_bytes": totals.localCold,
+		"s3_bytes":         totals.s3Bytes,
+		"filter_bytes":     totals.filters,
 		"ngram_bytes":    totals.ngrams,
 		"total_events":   totals.events,
 		"index_count":    len(stats),
@@ -138,6 +145,9 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"reasons":        reasons,
 		"storage": map[string]interface{}{
 			"used_bytes":           totals.bytes,
+			"local_hot_bytes":      totals.localHot,
+			"local_cold_bytes":     totals.localCold,
+			"s3_bytes":             totals.s3Bytes,
 			"merge_workers_active": s.db.MergeWorkersActive(),
 			"merge_workers_limit":  s.db.MergeWorkersLimit(),
 			"merge_runs_backlog":   s.db.MergeRunsBacklog(),
@@ -187,8 +197,18 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
-	status, reasons := healthStatus(s.db.Health())
-	respondHealth(w, status, reasons)
+	h := s.db.Health()
+	status, reasons := healthStatus(h)
+	payload := map[string]interface{}{
+		"status":  status,
+		"reasons": reasons,
+		"version": buildinfo.Version,
+	}
+	if s.remoteStorageActive() || h.S3Unreachable || h.S3StagingBacklogBytes > 0 {
+		payload["s3_unreachable"] = h.S3Unreachable
+		payload["s3_staging_backlog_bytes"] = h.S3StagingBacklogBytes
+	}
+	respondData(w, http.StatusOK, payload)
 }
 
 func respondHealth(w http.ResponseWriter, status string, reasons []string) {

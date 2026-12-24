@@ -28,6 +28,8 @@ func healthChecks(h database.Health) []healthCheck {
 		{"writer_fenced", writerFencedReason, h.WriterFenced},
 		{"retention_failed", "last retention pass failed", h.RetentionFailed},
 		{"merge_backlog", "merges falling behind ingest", h.MergesBehind},
+		{"s3_unreachable", "s3_unreachable", h.S3Unreachable},
+		{"s3_staging_backlog", "s3_staging_backlog", h.S3StagingBacklogBytes > 0},
 	}
 }
 
