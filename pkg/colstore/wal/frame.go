@@ -4,6 +4,8 @@ import (
 	"encoding/binary"
 	"fmt"
 	"hash/crc32"
+	"slices"
+	"sync"
 
 	"github.com/klauspost/compress/zstd"
 	"github.com/pierrec/lz4/v4"
@@ -39,7 +41,18 @@ const (
 	CodecZstd Codec = 2
 )
 
-var crc32cTable = crc32.MakeTable(crc32.Castagnoli)
+var (
+	crc32cTable = crc32.MakeTable(crc32.Castagnoli)
+	lz4CompPool = sync.Pool{
+		New: func() any { return new(lz4.Compressor) },
+	}
+	decodeBufPool = sync.Pool{
+		New: func() any {
+			b := make([]byte, 0, 256<<10)
+			return &b
+		},
+	}
+)
 
 // FrameHeader holds the fixed 44-byte LXWL frame header fields.
 type FrameHeader struct {
@@ -55,21 +68,28 @@ type FrameHeader struct {
 	HeaderCRC32C    uint32
 }
 
-// appendRecordPayload encodes one WAL record into dst without heap allocations.
+// appendRecordPayload encodes one WAL record into dst with a single capacity
+// check so the hot mutex-guarded staging path avoids per-field growslice checks.
 func appendRecordPayload(dst []byte, firstSeq, seq uint64, rec Record) []byte {
-	dst = binary.AppendUvarint(dst, seq-firstSeq)
-	dst = binary.AppendUvarint(dst, uint64(len(rec.Index)))
-	dst = append(dst, rec.Index...)
-	var flags uint8
+	maxNeed := 5*binary.MaxVarintLen64 + 1 + len(rec.Index) + len(rec.Lines)
+	base := len(dst)
+	dst = slices.Grow(dst, maxNeed)[:base+maxNeed]
+	buf := dst[base:]
+
+	pos := binary.PutUvarint(buf, seq-firstSeq)
+	pos += binary.PutUvarint(buf[pos:], uint64(len(rec.Index)))
+	pos += copy(buf[pos:], rec.Index)
 	if rec.Text {
-		flags |= intakeFlagText
+		buf[pos] = intakeFlagText
+	} else {
+		buf[pos] = 0
 	}
-	dst = append(dst, flags)
-	dst = binary.AppendVarint(dst, rec.Since)
-	dst = binary.AppendVarint(dst, rec.AtNS)
-	dst = binary.AppendUvarint(dst, uint64(len(rec.Lines)))
-	dst = append(dst, rec.Lines...)
-	return dst
+	pos++
+	pos += binary.PutVarint(buf[pos:], rec.Since)
+	pos += binary.PutVarint(buf[pos:], rec.AtNS)
+	pos += binary.PutUvarint(buf[pos:], uint64(len(rec.Lines)))
+	pos += copy(buf[pos:], rec.Lines)
+	return dst[:base+pos]
 }
 
 // finalizeRawPayload writes uvarint(recordCount) immediately ahead of
@@ -112,14 +132,12 @@ func encodeFrameFromRaw(
 		bound := lz4.CompressBlockBound(uncompressedLen)
 		need := frameHeaderSize + max(bound, uncompressedLen) + frameTrailerSize
 		dst = ensureCap(dst, need)[:need]
-		var n int
-		var err error
-		if lz4Comp != nil {
-			n, err = lz4Comp.CompressBlock(rawPayload, dst[frameHeaderSize:frameHeaderSize+bound])
-		} else {
-			var c lz4.Compressor
-			n, err = c.CompressBlock(rawPayload, dst[frameHeaderSize:frameHeaderSize+bound])
+		comp := lz4Comp
+		if comp == nil {
+			comp = lz4CompPool.Get().(*lz4.Compressor)
+			defer lz4CompPool.Put(comp)
 		}
+		n, err := comp.CompressBlock(rawPayload, dst[frameHeaderSize:frameHeaderSize+bound])
 		if err != nil || n <= 0 || n >= uncompressedLen {
 			// Incompressible payload: store raw to avoid expansion.
 			actualCodec = CodecNone
@@ -260,11 +278,14 @@ func DecodeFrames(
 	allowTornTail bool,
 	fn func(hdr FrameHeader, seq uint64, rec Record) error,
 ) (validBytes int, err error) {
-	var (
-		rawBuf  []byte
-		zstdDec *zstd.Decoder
-	)
+	rawPtr := decodeBufPool.Get().(*[]byte)
+	rawBuf := *rawPtr
+	var zstdDec *zstd.Decoder
 	defer func() {
+		if cap(rawBuf) <= 16<<20 {
+			*rawPtr = rawBuf[:0]
+			decodeBufPool.Put(rawPtr)
+		}
 		if zstdDec != nil {
 			zstdDec.Close()
 		}
