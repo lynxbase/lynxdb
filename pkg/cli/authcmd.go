@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -22,6 +23,9 @@ var (
 	flagAuthExpires       string
 	flagAuthDescription   string
 	flagAuthMaxConcurrent int
+	flagAuthIndexes       []string
+	flagAuthReadIndexes   []string
+	flagAuthWriteIndexes  []string
 	flagAuthYes           bool
 )
 
@@ -34,8 +38,8 @@ func newAuthCmd() *cobra.Command {
 	authCreateKeyCmd := &cobra.Command{
 		Use:   "create",
 		Short: "Create a new API key",
-		Example: `  lynxdb auth create --name web-01 --scope ingest
-  lynxdb auth create --name dashboards --scope query --expires 90d
+		Example: `  lynxdb auth create --name web-01 --scope ingest --indexes 'app-*'
+  lynxdb auth create --name dashboards --scope query --read-indexes 'app-*,metrics' --expires 90d
   lynxdb auth create --name agent --scope query --max-concurrent 4
   lynxdb auth create --name ci-pipeline
   lynxdb auth create --name web-01 --scope ingest --format json | jq -r .api_key`,
@@ -83,6 +87,9 @@ func newAuthCmd() *cobra.Command {
 	authCreateKeyCmd.Flags().StringVar(&flagAuthExpires, "expires", "never", "Expiration: 30d|90d|1y|never")
 	authCreateKeyCmd.Flags().StringVar(&flagAuthDescription, "description", "", "Optional description")
 	authCreateKeyCmd.Flags().IntVar(&flagAuthMaxConcurrent, "max-concurrent", 0, "Strict concurrent query limit for this key (0 = server default)")
+	authCreateKeyCmd.Flags().StringSliceVar(&flagAuthIndexes, "indexes", nil, "Index glob allowlist (read for query, write for ingest, both for full/admin)")
+	authCreateKeyCmd.Flags().StringSliceVar(&flagAuthReadIndexes, "read-indexes", nil, "Read index glob allowlist (comma-separated or repeated)")
+	authCreateKeyCmd.Flags().StringSliceVar(&flagAuthWriteIndexes, "write-indexes", nil, "Write index glob allowlist (comma-separated or repeated)")
 
 	authUpdateKeyCmd.Flags().IntVar(&flagAuthMaxConcurrent, "max-concurrent", 0, "Strict concurrent query limit for this key (0 = server default)")
 	_ = authUpdateKeyCmd.MarkFlagRequired("max-concurrent")
@@ -107,12 +114,18 @@ func runAuthCreateKey(_ *cobra.Command, _ []string) error {
 	if flagAuthMaxConcurrent < 0 {
 		return fmt.Errorf("invalid --max-concurrent %d: must not be negative", flagAuthMaxConcurrent)
 	}
+	if len(flagAuthIndexes) > 0 && (len(flagAuthReadIndexes) > 0 || len(flagAuthWriteIndexes) > 0) {
+		return fmt.Errorf("cannot combine --indexes with --read-indexes or --write-indexes")
+	}
 
 	input := client.CreateKeyInput{
 		Name:          flagAuthKeyName,
 		Scope:         flagAuthScope,
 		Description:   flagAuthDescription,
 		MaxConcurrent: flagAuthMaxConcurrent,
+		Indexes:       flagAuthIndexes,
+		ReadIndexes:   flagAuthReadIndexes,
+		WriteIndexes:  flagAuthWriteIndexes,
 	}
 	if flagAuthExpires != "" && flagAuthExpires != "never" {
 		input.ExpiresIn = flagAuthExpires
@@ -150,6 +163,9 @@ func runAuthCreateKey(_ *cobra.Command, _ []string) error {
 	}
 	if created.MaxConcurrent > 0 {
 		fmt.Fprintln(os.Stderr, t.KeyValue("Max Concurrent", fmt.Sprintf("%d", created.MaxConcurrent)))
+	}
+	if !created.Indexes.IsEmpty() {
+		fmt.Fprintln(os.Stderr, t.KeyValue("Indexes", formatKeyIndexes(created.Indexes)))
 	}
 
 	fmt.Fprintln(os.Stderr)
@@ -206,10 +222,28 @@ var authKeyColumns = []output.Column{
 	{Key: "id", Header: "ID"},
 	{Key: "name", Header: "NAME"},
 	{Key: "scope", Header: "SCOPE"},
+	{Key: "indexes", Header: "INDEXES"},
 	{Key: "max_concurrent", Header: "MAX CONCURRENT"},
 	{Key: "expires", Header: "EXPIRES"},
 	{Key: "last_used", Header: "LAST USED"},
 	{Key: "created", Header: "CREATED"},
+}
+
+func formatKeyIndexes(access auth.IndexAccess) string {
+	if access.IsEmpty() {
+		return "*"
+	}
+	if slices.Equal(access.Read, access.Write) {
+		return strings.Join(access.Read, ",")
+	}
+	var parts []string
+	if len(access.Read) > 0 {
+		parts = append(parts, "r:"+strings.Join(access.Read, ","))
+	}
+	if len(access.Write) > 0 {
+		parts = append(parts, "w:"+strings.Join(access.Write, ","))
+	}
+	return strings.Join(parts, " ")
 }
 
 func runAuthUpdateKey(_ *cobra.Command, args []string) error {
@@ -315,10 +349,16 @@ func runAuthListKeys(_ *cobra.Command, _ []string) error {
 			}
 		}
 
+		indexesValue := formatKeyIndexes(k.Indexes)
+		if humanOutputActive() {
+			indexesValue = truncateStr(indexesValue, 24)
+		}
+
 		rows = append(rows, []any{
 			idValue,
 			nameValue,
 			scope,
+			indexesValue,
 			maxConc,
 			expires,
 			lastUsed,

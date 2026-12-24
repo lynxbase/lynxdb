@@ -30,6 +30,7 @@ import (
 
 var (
 	flagAuthEnabled                    bool
+	flagAuthRootKeyFile                string
 	flagTLSEnabled                     bool
 	flagTLSCert                        string
 	flagTLSKey                         string
@@ -86,6 +87,7 @@ func newServerCmd(app *App) *cobra.Command {
 	serverCmd.Flags().StringVar(&flagDataDir, "data-dir", "", "Root directory for data storage (overrides config)")
 	serverCmd.Flags().StringVar(&flagLogLevel, "log-level", "", "Log level: debug, info, warn, error")
 	serverCmd.Flags().BoolVar(&flagAuthEnabled, "auth", false, "Enable API key authentication")
+	serverCmd.Flags().StringVar(&flagAuthRootKeyFile, "auth-root-key-file", "", "Path to a file holding the initial root API key")
 	serverCmd.Flags().BoolVar(&flagTLSEnabled, "tls", false, "Enable TLS (auto-generates self-signed cert if no --tls-cert)")
 	serverCmd.Flags().StringVar(&flagTLSCert, "tls-cert", "", "Path to TLS certificate PEM file")
 	serverCmd.Flags().StringVar(&flagTLSKey, "tls-key", "", "Path to TLS private key PEM file")
@@ -246,7 +248,7 @@ func runServer(app *App, cmd *cobra.Command, args []string) error {
 	var keyStore *auth.KeyStore
 
 	if cfg.Auth.Enabled {
-		keyStore, err = bootstrapAuth(cfg.DataDir)
+		keyStore, err = bootstrapAuth(cfg.DataDir, cfg.Auth)
 		if err != nil {
 			return fmt.Errorf("auth init: %w", err)
 		}
@@ -514,8 +516,44 @@ func normalizeSyslogAddr(addr, defaultPort string) string {
 	return net.JoinHostPort(addr, defaultPort)
 }
 
-// bootstrapAuth opens the key store and generates a root key if none exist.
-func bootstrapAuth(dataDir string) (*auth.KeyStore, error) {
+// resolveConfiguredRootKey reads and validates any bootstrap root key
+// configured via auth.root_key or auth.root_key_file. Errors always name the
+// setting and never include key material.
+func resolveConfiguredRootKey(authCfg config.AuthConfig) (token, setting string, err error) {
+	if authCfg.RootKey != "" && authCfg.RootKeyFile != "" {
+		return "", "auth.root_key", fmt.Errorf("auth.root_key and auth.root_key_file cannot both be set")
+	}
+	switch {
+	case authCfg.RootKey != "":
+		setting = "auth.root_key"
+		token = authCfg.RootKey
+	case authCfg.RootKeyFile != "":
+		setting = "auth.root_key_file"
+		raw, readErr := os.ReadFile(authCfg.RootKeyFile)
+		if readErr != nil {
+			return "", setting, fmt.Errorf("%s: %w", setting, readErr)
+		}
+		s := string(raw)
+		s = strings.TrimSuffix(s, "\n")
+		s = strings.TrimSuffix(s, "\r")
+		token = s
+	default:
+		return "", "", nil
+	}
+	if _, ok := auth.ValidateRootToken(token); !ok {
+		return "", setting, fmt.Errorf("%s: invalid root key (must match lynx_rk_<12 alnum>_<32 alnum>)", setting)
+	}
+	return token, setting, nil
+}
+
+// bootstrapAuth opens the key store and either imports a configured initial
+// root key or generates and prints one when no keys exist.
+func bootstrapAuth(dataDir string, authCfg config.AuthConfig) (*auth.KeyStore, error) {
+	configuredToken, setting, err := resolveConfiguredRootKey(authCfg)
+	if err != nil {
+		return nil, err
+	}
+
 	authDir := filepath.Join(dataDir, "auth")
 	if err := os.MkdirAll(authDir, 0o700); err != nil {
 		return nil, fmt.Errorf("create auth dir: %w", err)
@@ -527,6 +565,16 @@ func bootstrapAuth(dataDir string) (*auth.KeyStore, error) {
 	}
 
 	if ks.IsEmpty() {
+		if configuredToken != "" {
+			if _, importErr := ks.ImportRootKey("root", configuredToken); importErr != nil {
+				return nil, fmt.Errorf("%s: %w", setting, importErr)
+			}
+			if ui.Stderr != nil {
+				fmt.Fprintln(os.Stderr, ui.Stderr.KeyValue("Auth", fmt.Sprintf("enabled (root key from %s)", setting)))
+			}
+			return ks, nil
+		}
+
 		created, createErr := ks.CreateKey("root", true)
 		if createErr != nil {
 			return nil, fmt.Errorf("generate root key: %w", createErr)
@@ -540,7 +588,20 @@ func bootstrapAuth(dataDir string) (*auth.KeyStore, error) {
 		fmt.Fprintf(os.Stderr, "  %s\n", t.Dim.Render("Use it to authenticate:  lynxdb login"))
 		fmt.Fprintf(os.Stderr, "  %s\n\n", t.Dim.Render("Or generate new keys:    lynxdb auth create"))
 	} else {
-		fmt.Fprintln(os.Stderr, ui.Stderr.KeyValue("Auth", fmt.Sprintf("enabled (%d keys)", ks.Len())))
+		if configuredToken != "" {
+			matched, idConflict := ks.MatchesToken(configuredToken)
+			if idConflict {
+				return nil, fmt.Errorf("%s: key ID collides with an existing key in %s with a different secret",
+					setting, filepath.Join(authDir, "keys.json"))
+			}
+			if !matched {
+				slog.Info("auth: key store already initialized; ignoring configured bootstrap root key",
+					"setting", setting)
+			}
+		}
+		if ui.Stderr != nil {
+			fmt.Fprintln(os.Stderr, ui.Stderr.KeyValue("Auth", fmt.Sprintf("enabled (%d keys)", ks.Len())))
+		}
 	}
 
 	return ks, nil

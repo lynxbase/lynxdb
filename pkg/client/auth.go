@@ -3,20 +3,23 @@ package client
 import (
 	"context"
 	"time"
+
+	"github.com/lynxbase/lynxdb/pkg/auth"
 )
 
 // AuthKeyInfo is the public representation of an API key (no token or hash).
 type AuthKeyInfo struct {
-	ID            string    `json:"id"`
-	Name          string    `json:"name"`
-	Prefix        string    `json:"prefix"`
-	Scope         string    `json:"scope"`
-	Description   string    `json:"description,omitempty"`
-	ExpiresAt     time.Time `json:"expires_at,omitzero"`
-	IsRoot        bool      `json:"is_root"`
-	MaxConcurrent int       `json:"max_concurrent,omitempty"`
-	CreatedAt     time.Time `json:"created_at"`
-	LastUsedAt    time.Time `json:"last_used_at,omitzero"`
+	ID            string           `json:"id"`
+	Name          string           `json:"name"`
+	Prefix        string           `json:"prefix"`
+	Scope         string           `json:"scope"`
+	Description   string           `json:"description,omitempty"`
+	ExpiresAt     time.Time        `json:"expires_at,omitzero"`
+	IsRoot        bool             `json:"is_root"`
+	MaxConcurrent int              `json:"max_concurrent,omitempty"`
+	Indexes       auth.IndexAccess `json:"indexes,omitempty"`
+	CreatedAt     time.Time        `json:"created_at"`
+	LastUsedAt    time.Time        `json:"last_used_at,omitzero"`
 }
 
 // AuthCreatedKey is returned when a new key is created, including the one-time token.
@@ -39,11 +42,14 @@ type AuthRotatedKey struct {
 
 // CreateKeyInput holds parameters for creating a new API key.
 type CreateKeyInput struct {
-	Name          string `json:"name"`
-	Scope         string `json:"scope,omitempty"`
-	Description   string `json:"description,omitempty"`
-	ExpiresIn     string `json:"expires_in,omitempty"`
-	MaxConcurrent int    `json:"max_concurrent,omitempty"`
+	Name          string   `json:"name"`
+	Scope         string   `json:"scope,omitempty"`
+	Description   string   `json:"description,omitempty"`
+	ExpiresIn     string   `json:"expires_in,omitempty"`
+	MaxConcurrent int      `json:"max_concurrent,omitempty"`
+	Indexes       []string `json:"indexes,omitempty"`
+	ReadIndexes   []string `json:"read_indexes,omitempty"`
+	WriteIndexes  []string `json:"write_indexes,omitempty"`
 }
 
 // UpdateKeyInput holds mutable fields for updating an existing API key.
