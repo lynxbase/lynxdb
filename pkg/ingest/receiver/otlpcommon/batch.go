@@ -1,0 +1,1268 @@
+package otlpcommon
+
+import (
+	"context"
+	"encoding/hex"
+	"errors"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
+	"github.com/lynxbase/lynxdb/pkg/colstore/variant"
+	commonpb "go.opentelemetry.io/proto/otlp/common/v1"
+	logspb "go.opentelemetry.io/proto/otlp/logs/v1"
+)
+
+const (
+	// DefaultIndex is the destination index for OTLP log records.
+	DefaultIndex = "main"
+
+	maxFlattenDepth       = 64
+	maxVariantDepth       = 256
+	maxPooledScratchBytes = 4 << 20
+	smallAttrCap          = 16
+)
+
+var (
+	errNestingTooDeep = errors.New("otlp: value nested too deeply")
+	emptyVariantObj   = func() []byte {
+		dst, mark := variant.BeginObject(nil)
+		return variant.End(dst, mark)
+	}()
+)
+
+// SubmitBatchResult reports per-batch acceptance and storage-level refusals
+// (such as retention-expired records).
+type SubmitBatchResult struct {
+	Accepted int
+	Refused  int // e.g. older than index retention
+	Reason   string
+}
+
+// SubmitBatchFunc writes a pre-shredded columnar batch to destination index.
+// Callers retain ownership of b and return it to shred.Put after SubmitBatchFunc returns.
+type SubmitBatchFunc func(ctx context.Context, index string, b *shred.Batch) (SubmitBatchResult, error)
+
+// MapStats summarizes how MapLogsToBatches classified incoming OTLP records.
+type MapStats struct {
+	Accepted       int
+	Rejected       int
+	EmptyRecords   int
+	InvalidRecords int
+	ErrorMessage   string
+}
+
+// IndexBatch pairs a destination index with its pooled shredded batch.
+type IndexBatch struct {
+	Index string
+	Batch *shred.Batch
+}
+
+// ReleaseBatches returns every batch in batches to shred.Put.
+func ReleaseBatches(batches []IndexBatch) {
+	for i := range batches {
+		if batches[i].Batch != nil {
+			shred.Put(batches[i].Batch)
+			batches[i].Batch = nil
+		}
+	}
+}
+
+// JoinRejectionReason combines two optional PartialSuccess error messages.
+func JoinRejectionReason(a, b string) string {
+	switch {
+	case a == "":
+		return b
+	case b == "" || a == b:
+		return a
+	default:
+		return a + "; " + b
+	}
+}
+
+type resKind uint8
+
+const (
+	resNull resKind = iota
+	resString
+	resInt
+	resFloat
+	resBool
+	resBytesHex
+	resVariant
+)
+
+type resEntry struct {
+	field    *shred.Field
+	path     string
+	kind     resKind
+	i        int64
+	f        float64
+	b        bool
+	s        string
+	bufStart int
+	bufEnd   int
+}
+
+type fieldHint struct {
+	key   string
+	field *shred.Field
+}
+
+type batchMapper struct {
+	times      []int64
+	variantBuf []byte
+	pathBuf    []byte
+	hexBuf     []byte
+
+	attrSmall  []string
+	attrMap    map[string]struct{}
+	useAttrMap bool
+
+	// Positional field caches avoid per-record map hashing when records in a
+	// ScopeLogs batch share attribute or structured-body layouts.
+	attrHints   []fieldHint
+	nestedHints []fieldHint
+	nestedIdx   int
+
+	resEntries []resEntry
+	resBuf     []byte
+}
+
+var mapperPool = sync.Pool{
+	New: func() any {
+		return &batchMapper{
+			times:       make([]int64, 0, 64),
+			variantBuf:  make([]byte, 0, 1024),
+			pathBuf:     make([]byte, 0, 128),
+			hexBuf:      make([]byte, 0, 128),
+			attrSmall:   make([]string, 0, smallAttrCap),
+			attrHints:   make([]fieldHint, 0, 16),
+			nestedHints: make([]fieldHint, 0, 16),
+			resEntries:  make([]resEntry, 0, 16),
+			resBuf:      make([]byte, 0, 256),
+		}
+	},
+}
+
+func getMapper() *batchMapper {
+	return mapperPool.Get().(*batchMapper)
+}
+
+func putMapper(m *batchMapper) {
+	// Drop oversized buffers back to GC so a single multi-MiB record does not
+	// pin large backing arrays in the pool.
+	if cap(m.variantBuf) > maxPooledScratchBytes {
+		m.variantBuf = nil
+	} else {
+		m.variantBuf = m.variantBuf[:0]
+	}
+	if cap(m.pathBuf) > maxPooledScratchBytes {
+		m.pathBuf = nil
+	} else {
+		m.pathBuf = m.pathBuf[:0]
+	}
+	if cap(m.hexBuf) > maxPooledScratchBytes {
+		m.hexBuf = nil
+	} else {
+		m.hexBuf = m.hexBuf[:0]
+	}
+	if cap(m.resBuf) > maxPooledScratchBytes {
+		m.resBuf = nil
+	} else {
+		m.resBuf = m.resBuf[:0]
+	}
+	if cap(m.times) > maxPooledScratchBytes/8 {
+		m.times = nil
+	} else {
+		m.times = m.times[:0]
+	}
+	clear(m.attrSmall)
+	m.attrSmall = m.attrSmall[:0]
+	if m.attrMap != nil {
+		if len(m.attrMap) > 1024 {
+			m.attrMap = nil
+		} else {
+			clear(m.attrMap)
+		}
+	}
+	m.useAttrMap = false
+	clear(m.attrHints)
+	m.attrHints = m.attrHints[:0]
+	clear(m.nestedHints)
+	m.nestedHints = m.nestedHints[:0]
+	m.nestedIdx = 0
+	clear(m.resEntries)
+	m.resEntries = m.resEntries[:0]
+	mapperPool.Put(m)
+}
+
+func (m *batchMapper) fieldStrHint(b *shred.Batch, slot int, key string) *shred.Field {
+	if uint(slot) < uint(len(m.attrHints)) {
+		if h := m.attrHints[slot]; h.key == key {
+			return h.field
+		}
+		f := b.FieldOfString(key)
+		if f != nil {
+			m.attrHints[slot] = fieldHint{key: f.Path(), field: f}
+		}
+		return f
+	}
+	f := b.FieldOfString(key)
+	if f != nil && slot == len(m.attrHints) && slot < 64 {
+		m.attrHints = append(m.attrHints, fieldHint{key: f.Path(), field: f})
+	}
+	return f
+}
+
+func (m *batchMapper) fieldBytesHint(b *shred.Batch, path []byte) *shred.Field {
+	slot := m.nestedIdx
+	m.nestedIdx++
+	if uint(slot) < uint(len(m.nestedHints)) {
+		if h := m.nestedHints[slot]; len(h.key) == len(path) && h.key == string(path) {
+			return h.field
+		}
+		f := b.FieldOf(path)
+		if f != nil {
+			m.nestedHints[slot] = fieldHint{key: f.Path(), field: f}
+		}
+		return f
+	}
+	f := b.FieldOf(path)
+	if f != nil && slot == len(m.nestedHints) && slot < 64 {
+		m.nestedHints = append(m.nestedHints, fieldHint{key: f.Path(), field: f})
+	}
+	return f
+}
+
+func (m *batchMapper) resetAttrKeys() {
+	clear(m.attrSmall)
+	m.attrSmall = m.attrSmall[:0]
+	if m.useAttrMap {
+		clear(m.attrMap)
+		m.useAttrMap = false
+	}
+}
+
+func (m *batchMapper) addAttrKeyStr(k string) {
+	if !m.useAttrMap {
+		if len(m.attrSmall) < smallAttrCap {
+			m.attrSmall = append(m.attrSmall, k)
+			return
+		}
+		if m.attrMap == nil {
+			m.attrMap = make(map[string]struct{}, 32)
+		}
+		for _, existing := range m.attrSmall {
+			m.attrMap[existing] = struct{}{}
+		}
+		clear(m.attrSmall)
+		m.attrSmall = m.attrSmall[:0]
+		m.useAttrMap = true
+	}
+	m.attrMap[k] = struct{}{}
+}
+
+func (m *batchMapper) addAttrKey(f *shred.Field, path []byte) {
+	if f != nil {
+		m.addAttrKeyStr(f.Path())
+		return
+	}
+	m.addAttrKeyStr(string(path))
+}
+
+func (m *batchMapper) hasAttrKeyStr(k string) bool {
+	if m.useAttrMap {
+		_, ok := m.attrMap[k]
+		return ok
+	}
+	for _, s := range m.attrSmall {
+		if s == k {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *batchMapper) hasAttrKeyBytes(k []byte) bool {
+	if m.useAttrMap {
+		_, ok := m.attrMap[string(k)]
+		return ok
+	}
+	for _, s := range m.attrSmall {
+		if len(s) == len(k) && s == string(k) {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *batchMapper) encodeHex(src []byte) []byte {
+	need := hex.EncodedLen(len(src))
+	if cap(m.hexBuf) < need {
+		m.hexBuf = make([]byte, need)
+	}
+	dst := m.hexBuf[:need]
+	hex.Encode(dst, src)
+	return dst
+}
+
+// MapLogsToBatches converts OTLP ResourceLogs directly into pooled typed
+// shred.Batch values without intermediate event.Event or NDJSON serialization.
+// Callers must release returned batches via ReleaseBatches (or shred.Put).
+func MapLogsToBatches(resourceLogs []*logspb.ResourceLogs, opts shred.Options) ([]IndexBatch, MapStats) {
+	return MapLogsToBatchesInto(nil, resourceLogs, opts)
+}
+
+// MapLogsToBatchesInto appends mapped batches to dst (allowing callers to
+// supply a stack-backed [1]IndexBatch slice for zero-allocation mapping).
+func MapLogsToBatchesInto(dst []IndexBatch, resourceLogs []*logspb.ResourceLogs, opts shred.Options) (batches []IndexBatch, stats MapStats) {
+	if len(resourceLogs) == 0 {
+		return nil, MapStats{}
+	}
+	m := getMapper()
+	defer putMapper(m)
+
+	var b *shred.Batch
+	ok := false
+	defer func() {
+		if !ok && b != nil {
+			shred.Put(b)
+		}
+	}()
+
+	now := time.Now().UnixNano()
+	var (
+		fSource       *shred.Field
+		fSourceType   *shred.Field
+		fHost         *shred.Field
+		fScopeName    *shred.Field
+		fScopeVersion *shred.Field
+		fEventName    *shred.Field
+		fLevel        *shred.Field
+		fTraceID      *shred.Field
+		fSpanID       *shred.Field
+		fRaw          *shred.Field
+	)
+
+	ensureBatch := func() *shred.Batch {
+		if b == nil {
+			b = shred.Get(opts)
+			fSource = b.FieldOfString("source")
+			fSourceType = b.FieldOfString("sourcetype")
+		}
+		return b
+	}
+
+	row := 0
+	totalBytes := 0
+	var idBuf [64]byte
+	var sevBuf [32]byte
+
+	for _, rl := range resourceLogs {
+		if rl == nil {
+			continue
+		}
+		scopeLogs := rl.GetScopeLogs()
+		if len(scopeLogs) == 0 {
+			continue
+		}
+
+		resResolved := false
+		var source, host string
+
+		for _, sl := range scopeLogs {
+			if sl == nil {
+				continue
+			}
+			records := sl.GetLogRecords()
+			if len(records) == 0 {
+				continue
+			}
+			scope := sl.GetScope()
+			scopeName := scope.GetName()
+			scopeVersion := scope.GetVersion()
+
+			for _, rec := range records {
+				if !isNonVacuous(rec) {
+					stats.EmptyRecords++
+					stats.Rejected++
+					continue
+				}
+
+				batch := ensureBatch()
+				if !resResolved {
+					source, host = m.resolveResource(batch, rl.GetResource().GetAttributes())
+					resResolved = true
+				}
+
+				batch.NextRow()
+				rowBytes := 16 // base envelope & timestamp accounting
+
+				body := rec.GetBody()
+				kvBody, isKvlistBody := kvlistOf(body)
+				trackAttrs := isKvlistBody && len(rec.Attributes) > 0
+				if trackAttrs {
+					m.resetAttrKeys()
+				}
+
+				var err error
+				m.nestedIdx = 0
+				// 1. Emit LogRecord.Attributes first so explicit OTel attributes take
+				// precedence over KvlistValue body members sharing the same path.
+				for ai, attr := range rec.Attributes {
+					if attr == nil {
+						continue
+					}
+					var n int
+					n, err = m.emitTopAttr(batch, row, ai, attr.Key, attr.Value, trackAttrs)
+					if err != nil {
+						break
+					}
+					rowBytes += n
+				}
+
+				// 2. Emit LogRecord.Body (omitting _raw when body is nil, "", or KvlistValue).
+				if err == nil && body != nil && body.Value != nil {
+					if isKvlistBody {
+						var n int
+						n, err = m.emitBodyKvlist(batch, row, kvBody, trackAttrs)
+						rowBytes += n
+					} else {
+						var n int
+						n, err = m.emitBodyScalarOrArray(batch, row, &fRaw, body)
+						rowBytes += n
+					}
+				}
+
+				if err != nil {
+					batch.RollbackRow(row)
+					stats.InvalidRecords++
+					stats.Rejected++
+					continue
+				}
+
+				// 3. Emit envelope metadata and resource attributes (without clobbering
+				// or gathering onto explicit attributes/body fields).
+				if eventName := rec.GetEventName(); eventName != "" {
+					if fEventName == nil {
+						fEventName = batch.FieldOfString("event.name")
+					}
+					if fEventName != nil && !batch.Holds(fEventName, row) {
+						batch.PutStr(fEventName, row, eventName)
+						rowBytes += len("event.name") + len(eventName)
+					}
+				}
+
+				if sevNum, sevText := rec.GetSeverityNumber(), rec.GetSeverityText(); sevNum != 0 || sevText != "" {
+					if fLevel == nil {
+						fLevel = batch.FieldOfString("level")
+					}
+					if fLevel != nil && !batch.Holds(fLevel, row) {
+						rowBytes += m.putSeverity(batch, fLevel, row, sevNum, sevText, &sevBuf)
+					}
+				}
+
+				if tid := rec.GetTraceId(); len(tid) > 0 {
+					if fTraceID == nil {
+						fTraceID = batch.FieldOfString("trace_id")
+					}
+					if fTraceID != nil && !batch.Holds(fTraceID, row) {
+						hexBytes := m.encodeIDHex(tid, &idBuf)
+						batch.PutString(fTraceID, row, hexBytes)
+						rowBytes += len("trace_id") + len(hexBytes)
+					}
+				}
+
+				if sid := rec.GetSpanId(); len(sid) > 0 {
+					if fSpanID == nil {
+						fSpanID = batch.FieldOfString("span_id")
+					}
+					if fSpanID != nil && !batch.Holds(fSpanID, row) {
+						hexBytes := m.encodeIDHex(sid, &idBuf)
+						batch.PutString(fSpanID, row, hexBytes)
+						rowBytes += len("span_id") + len(hexBytes)
+					}
+				}
+
+				if scopeName != "" {
+					if fScopeName == nil {
+						fScopeName = batch.FieldOfString("scope.name")
+					}
+					if fScopeName != nil && !batch.Holds(fScopeName, row) {
+						batch.PutStr(fScopeName, row, scopeName)
+						rowBytes += len("scope.name") + len(scopeName)
+					}
+				}
+
+				if scopeVersion != "" {
+					if fScopeVersion == nil {
+						fScopeVersion = batch.FieldOfString("scope.version")
+					}
+					if fScopeVersion != nil && !batch.Holds(fScopeVersion, row) {
+						batch.PutStr(fScopeVersion, row, scopeVersion)
+						rowBytes += len("scope.version") + len(scopeVersion)
+					}
+				}
+
+				if fSource != nil && !batch.Holds(fSource, row) {
+					batch.PutStr(fSource, row, source)
+					rowBytes += len("source") + len(source)
+				}
+				if fSourceType != nil && !batch.Holds(fSourceType, row) {
+					batch.PutStr(fSourceType, row, "otlp")
+					rowBytes += len("sourcetype") + 4
+				}
+				if host != "" {
+					if fHost == nil {
+						fHost = batch.FieldOfString("host")
+					}
+					if fHost != nil && !batch.Holds(fHost, row) {
+						batch.PutStr(fHost, row, host)
+						rowBytes += len("host") + len(host)
+					}
+				}
+
+				rowBytes += m.emitResourceEntries(batch, row)
+
+				ts := now
+				if t := rec.GetTimeUnixNano(); t != 0 {
+					ts = int64(t)
+				} else if t := rec.GetObservedTimeUnixNano(); t != 0 {
+					ts = int64(t)
+				}
+				m.times = append(m.times, ts)
+				totalBytes += rowBytes
+				row++
+				stats.Accepted++
+			}
+		}
+	}
+
+	if stats.EmptyRecords > 0 && stats.InvalidRecords > 0 {
+		stats.ErrorMessage = "dropped empty and invalid log records"
+	} else if stats.EmptyRecords > 0 {
+		stats.ErrorMessage = "dropped empty log records"
+	} else if stats.InvalidRecords > 0 {
+		stats.ErrorMessage = "dropped invalid log records"
+	}
+
+	if b != nil {
+		if row > 0 {
+			b.AppendRows(m.times, totalBytes)
+			batches = append(dst, IndexBatch{Index: DefaultIndex, Batch: b})
+		} else {
+			shred.Put(b)
+			b = nil
+		}
+	}
+	ok = true
+	return batches, stats
+}
+
+func isNonVacuous(rec *logspb.LogRecord) bool {
+	if rec == nil {
+		return false
+	}
+	return hasBodyValue(rec.GetBody()) ||
+		len(rec.GetAttributes()) > 0 ||
+		rec.GetEventName() != "" ||
+		len(rec.GetTraceId()) > 0 ||
+		len(rec.GetSpanId()) > 0 ||
+		rec.GetSeverityNumber() != 0 ||
+		rec.GetSeverityText() != ""
+}
+
+func hasBodyValue(v *commonpb.AnyValue) bool {
+	if v == nil || v.Value == nil {
+		return false
+	}
+	switch x := v.Value.(type) {
+	case *commonpb.AnyValue_StringValue:
+		return x.StringValue != ""
+	case *commonpb.AnyValue_IntValue, *commonpb.AnyValue_DoubleValue, *commonpb.AnyValue_BoolValue:
+		return true
+	case *commonpb.AnyValue_BytesValue:
+		return len(x.BytesValue) > 0
+	case *commonpb.AnyValue_ArrayValue:
+		return x.ArrayValue != nil
+	case *commonpb.AnyValue_KvlistValue:
+		return x.KvlistValue != nil && len(x.KvlistValue.Values) > 0
+	default:
+		return false
+	}
+}
+
+func kvlistOf(v *commonpb.AnyValue) (*commonpb.KeyValueList, bool) {
+	if v == nil {
+		return nil, false
+	}
+	kv, ok := v.Value.(*commonpb.AnyValue_KvlistValue)
+	if !ok || kv.KvlistValue == nil || len(kv.KvlistValue.Values) == 0 {
+		return nil, false
+	}
+	return kv.KvlistValue, true
+}
+
+func (m *batchMapper) encodeIDHex(id []byte, stackBuf *[64]byte) []byte {
+	need := hex.EncodedLen(len(id))
+	if need <= len(stackBuf) {
+		hex.Encode(stackBuf[:need], id)
+		return stackBuf[:need]
+	}
+	return m.encodeHex(id)
+}
+
+func (m *batchMapper) putSeverity(b *shred.Batch, f *shred.Field, row int, num logspb.SeverityNumber, text string, stackBuf *[32]byte) int {
+	if text != "" {
+		switch text {
+		case "INFO", "info":
+			b.PutStr(f, row, "info")
+			return len("level") + 4
+		case "WARN", "warn":
+			b.PutStr(f, row, "warn")
+			return len("level") + 4
+		case "ERROR", "error":
+			b.PutStr(f, row, "error")
+			return len("level") + 5
+		case "DEBUG", "debug":
+			b.PutStr(f, row, "debug")
+			return len("level") + 5
+		case "TRACE", "trace":
+			b.PutStr(f, row, "trace")
+			return len("level") + 5
+		case "FATAL", "fatal":
+			b.PutStr(f, row, "fatal")
+			return len("level") + 5
+		case "WARNING", "warning":
+			b.PutStr(f, row, "warning")
+			return len("level") + 7
+		}
+		if len(text) <= len(stackBuf) {
+			ascii := true
+			for i := 0; i < len(text); i++ {
+				c := text[i]
+				if c >= 0x80 {
+					ascii = false
+					break
+				}
+				if c >= 'A' && c <= 'Z' {
+					c += 'a' - 'A'
+				}
+				stackBuf[i] = c
+			}
+			if ascii {
+				b.PutString(f, row, stackBuf[:len(text)])
+				return len("level") + len(text)
+			}
+		}
+		lower := strings.ToLower(text)
+		b.PutStr(f, row, lower)
+		return len("level") + len(lower)
+	}
+	if level := severityText(num, ""); level != "" {
+		b.PutStr(f, row, level)
+		return len("level") + len(level)
+	}
+	return 0
+}
+
+func (m *batchMapper) emitTopAttr(b *shred.Batch, row, slot int, key string, val *commonpb.AnyValue, track bool) (int, error) {
+	lookupField := func() *shred.Field {
+		if slot >= 0 {
+			return m.fieldStrHint(b, slot, key)
+		}
+		return b.FieldOfString(key)
+	}
+	if val == nil || val.Value == nil {
+		f := lookupField()
+		if track {
+			m.addAttrKeyStr(key)
+		}
+		if f != nil {
+			b.PutNull(f, row)
+		} else {
+			m.variantBuf = variant.AppendNull(m.variantBuf[:0])
+			b.PutRestStr(row, key, m.variantBuf)
+		}
+		return len(key) + 1, nil
+	}
+	switch x := val.Value.(type) {
+	case *commonpb.AnyValue_StringValue:
+		f := lookupField()
+		if track {
+			m.addAttrKeyStr(key)
+		}
+		if f != nil {
+			b.PutStr(f, row, x.StringValue)
+		} else {
+			m.variantBuf = variant.AppendStr(m.variantBuf[:0], x.StringValue)
+			b.PutRestStr(row, key, m.variantBuf)
+		}
+		return len(key) + len(x.StringValue), nil
+	case *commonpb.AnyValue_IntValue:
+		f := lookupField()
+		if track {
+			m.addAttrKeyStr(key)
+		}
+		if f != nil {
+			b.PutInt(f, row, x.IntValue)
+		} else {
+			m.variantBuf = variant.AppendInt(m.variantBuf[:0], x.IntValue)
+			b.PutRestStr(row, key, m.variantBuf)
+		}
+		return len(key) + 8, nil
+	case *commonpb.AnyValue_DoubleValue:
+		f := lookupField()
+		if track {
+			m.addAttrKeyStr(key)
+		}
+		if f != nil {
+			b.PutFloat(f, row, x.DoubleValue)
+		} else {
+			m.variantBuf = variant.AppendFloat(m.variantBuf[:0], x.DoubleValue)
+			b.PutRestStr(row, key, m.variantBuf)
+		}
+		return len(key) + 8, nil
+	case *commonpb.AnyValue_BoolValue:
+		f := lookupField()
+		if track {
+			m.addAttrKeyStr(key)
+		}
+		if f != nil {
+			b.PutBool(f, row, x.BoolValue)
+		} else {
+			m.variantBuf = variant.AppendBool(m.variantBuf[:0], x.BoolValue)
+			b.PutRestStr(row, key, m.variantBuf)
+		}
+		return len(key) + 1, nil
+	case *commonpb.AnyValue_BytesValue:
+		f := lookupField()
+		if track {
+			m.addAttrKeyStr(key)
+		}
+		hexBytes := m.encodeHex(x.BytesValue)
+		if f != nil {
+			b.PutString(f, row, hexBytes)
+		} else {
+			m.variantBuf = variant.AppendString(m.variantBuf[:0], hexBytes)
+			b.PutRestStr(row, key, m.variantBuf)
+		}
+		return len(key) + len(hexBytes), nil
+	case *commonpb.AnyValue_ArrayValue:
+		var err error
+		m.variantBuf, err = m.appendVariantAnyValue(m.variantBuf[:0], val, 0)
+		if err != nil {
+			return 0, err
+		}
+		f := lookupField()
+		if track {
+			m.addAttrKeyStr(key)
+		}
+		if f != nil {
+			b.PutVariant(f, row, m.variantBuf)
+		} else {
+			b.PutRestStr(row, key, m.variantBuf)
+		}
+		return len(key) + len(m.variantBuf), nil
+	case *commonpb.AnyValue_KvlistValue:
+		if x.KvlistValue == nil || len(x.KvlistValue.Values) == 0 {
+			f := lookupField()
+			if track {
+				m.addAttrKeyStr(key)
+			}
+			if f != nil {
+				b.PutVariant(f, row, emptyVariantObj)
+			} else {
+				b.PutRestStr(row, key, emptyVariantObj)
+			}
+			return len(key) + len(emptyVariantObj), nil
+		}
+		m.pathBuf = append(m.pathBuf[:0], key...)
+		return m.emitNestedKvlist(b, row, x.KvlistValue, 1, track, false)
+	default:
+		return 0, nil
+	}
+}
+
+func (m *batchMapper) emitBodyKvlist(b *shred.Batch, row int, kvlist *commonpb.KeyValueList, skipAttrs bool) (int, error) {
+	total := 0
+	for _, kv := range kvlist.Values {
+		if kv == nil {
+			continue
+		}
+		val := kv.Value
+		if val != nil {
+			if sub, ok := val.Value.(*commonpb.AnyValue_KvlistValue); ok && sub.KvlistValue != nil && len(sub.KvlistValue.Values) > 0 {
+				m.pathBuf = append(m.pathBuf[:0], kv.Key...)
+				n, err := m.emitNestedKvlist(b, row, sub.KvlistValue, 1, false, skipAttrs)
+				if err != nil {
+					return 0, err
+				}
+				total += n
+				continue
+			}
+		}
+		if skipAttrs && m.hasAttrKeyStr(kv.Key) {
+			continue
+		}
+		n, err := m.emitTopAttr(b, row, -1, kv.Key, val, false)
+		if err != nil {
+			return 0, err
+		}
+		total += n
+	}
+	return total, nil
+}
+
+func (m *batchMapper) emitNestedKvlist(b *shred.Batch, row int, kvlist *commonpb.KeyValueList, depth int, track, skipAttrs bool) (int, error) {
+	total := 0
+	baseLen := len(m.pathBuf)
+	for _, kv := range kvlist.Values {
+		if kv == nil {
+			continue
+		}
+		m.pathBuf = m.pathBuf[:baseLen]
+		if baseLen > 0 {
+			m.pathBuf = append(m.pathBuf, '.')
+		}
+		m.pathBuf = append(m.pathBuf, kv.Key...)
+		n, err := m.emitPathValue(b, row, kv.Value, depth+1, track, skipAttrs)
+		if err != nil {
+			m.pathBuf = m.pathBuf[:baseLen]
+			return 0, err
+		}
+		total += n
+	}
+	m.pathBuf = m.pathBuf[:baseLen]
+	return total, nil
+}
+
+func (m *batchMapper) emitPathValue(b *shred.Batch, row int, val *commonpb.AnyValue, depth int, track, skipAttrs bool) (int, error) {
+	if val != nil {
+		if sub, ok := val.Value.(*commonpb.AnyValue_KvlistValue); ok {
+			if sub.KvlistValue != nil && len(sub.KvlistValue.Values) > 0 && depth < maxFlattenDepth {
+				return m.emitNestedKvlist(b, row, sub.KvlistValue, depth, track, skipAttrs)
+			}
+			if skipAttrs && m.hasAttrKeyBytes(m.pathBuf) {
+				return 0, nil
+			}
+			var vbytes []byte
+			if sub.KvlistValue == nil || len(sub.KvlistValue.Values) == 0 {
+				vbytes = emptyVariantObj
+			} else {
+				var err error
+				m.variantBuf, err = m.appendVariantAnyValue(m.variantBuf[:0], val, 0)
+				if err != nil {
+					return 0, err
+				}
+				vbytes = m.variantBuf
+			}
+			f := m.fieldBytesHint(b, m.pathBuf)
+			if track {
+				m.addAttrKey(f, m.pathBuf)
+			}
+			if f != nil {
+				b.PutVariant(f, row, vbytes)
+			} else {
+				b.PutRest(row, m.pathBuf, vbytes)
+			}
+			return len(m.pathBuf) + len(vbytes), nil
+		}
+	}
+
+	if skipAttrs && m.hasAttrKeyBytes(m.pathBuf) {
+		return 0, nil
+	}
+
+	if val == nil || val.Value == nil {
+		f := m.fieldBytesHint(b, m.pathBuf)
+		if track {
+			m.addAttrKey(f, m.pathBuf)
+		}
+		if f != nil {
+			b.PutNull(f, row)
+		} else {
+			m.variantBuf = variant.AppendNull(m.variantBuf[:0])
+			b.PutRest(row, m.pathBuf, m.variantBuf)
+		}
+		return len(m.pathBuf) + 1, nil
+	}
+
+	switch x := val.Value.(type) {
+	case *commonpb.AnyValue_StringValue:
+		f := m.fieldBytesHint(b, m.pathBuf)
+		if track {
+			m.addAttrKey(f, m.pathBuf)
+		}
+		if f != nil {
+			b.PutStr(f, row, x.StringValue)
+		} else {
+			m.variantBuf = variant.AppendStr(m.variantBuf[:0], x.StringValue)
+			b.PutRest(row, m.pathBuf, m.variantBuf)
+		}
+		return len(m.pathBuf) + len(x.StringValue), nil
+	case *commonpb.AnyValue_IntValue:
+		f := m.fieldBytesHint(b, m.pathBuf)
+		if track {
+			m.addAttrKey(f, m.pathBuf)
+		}
+		if f != nil {
+			b.PutInt(f, row, x.IntValue)
+		} else {
+			m.variantBuf = variant.AppendInt(m.variantBuf[:0], x.IntValue)
+			b.PutRest(row, m.pathBuf, m.variantBuf)
+		}
+		return len(m.pathBuf) + 8, nil
+	case *commonpb.AnyValue_DoubleValue:
+		f := m.fieldBytesHint(b, m.pathBuf)
+		if track {
+			m.addAttrKey(f, m.pathBuf)
+		}
+		if f != nil {
+			b.PutFloat(f, row, x.DoubleValue)
+		} else {
+			m.variantBuf = variant.AppendFloat(m.variantBuf[:0], x.DoubleValue)
+			b.PutRest(row, m.pathBuf, m.variantBuf)
+		}
+		return len(m.pathBuf) + 8, nil
+	case *commonpb.AnyValue_BoolValue:
+		f := m.fieldBytesHint(b, m.pathBuf)
+		if track {
+			m.addAttrKey(f, m.pathBuf)
+		}
+		if f != nil {
+			b.PutBool(f, row, x.BoolValue)
+		} else {
+			m.variantBuf = variant.AppendBool(m.variantBuf[:0], x.BoolValue)
+			b.PutRest(row, m.pathBuf, m.variantBuf)
+		}
+		return len(m.pathBuf) + 1, nil
+	case *commonpb.AnyValue_BytesValue:
+		f := m.fieldBytesHint(b, m.pathBuf)
+		if track {
+			m.addAttrKey(f, m.pathBuf)
+		}
+		hexBytes := m.encodeHex(x.BytesValue)
+		if f != nil {
+			b.PutString(f, row, hexBytes)
+		} else {
+			m.variantBuf = variant.AppendString(m.variantBuf[:0], hexBytes)
+			b.PutRest(row, m.pathBuf, m.variantBuf)
+		}
+		return len(m.pathBuf) + len(hexBytes), nil
+	case *commonpb.AnyValue_ArrayValue:
+		var err error
+		m.variantBuf, err = m.appendVariantAnyValue(m.variantBuf[:0], val, 0)
+		if err != nil {
+			return 0, err
+		}
+		f := m.fieldBytesHint(b, m.pathBuf)
+		if track {
+			m.addAttrKey(f, m.pathBuf)
+		}
+		if f != nil {
+			b.PutVariant(f, row, m.variantBuf)
+		} else {
+			b.PutRest(row, m.pathBuf, m.variantBuf)
+		}
+		return len(m.pathBuf) + len(m.variantBuf), nil
+	default:
+		return 0, nil
+	}
+}
+
+func (m *batchMapper) emitBodyScalarOrArray(b *shred.Batch, row int, fRaw **shred.Field, body *commonpb.AnyValue) (int, error) {
+	switch x := body.Value.(type) {
+	case *commonpb.AnyValue_StringValue:
+		if x.StringValue == "" {
+			return 0, nil
+		}
+		if *fRaw == nil {
+			*fRaw = b.FieldOfString(shred.RawPath)
+		}
+		if *fRaw != nil && !b.Holds(*fRaw, row) {
+			b.PutStr(*fRaw, row, x.StringValue)
+			return len(shred.RawPath) + len(x.StringValue), nil
+		}
+		return 0, nil
+	case *commonpb.AnyValue_IntValue:
+		if *fRaw == nil {
+			*fRaw = b.FieldOfString(shred.RawPath)
+		}
+		if *fRaw != nil && !b.Holds(*fRaw, row) {
+			b.PutInt(*fRaw, row, x.IntValue)
+			return len(shred.RawPath) + 8, nil
+		}
+		return 0, nil
+	case *commonpb.AnyValue_DoubleValue:
+		if *fRaw == nil {
+			*fRaw = b.FieldOfString(shred.RawPath)
+		}
+		if *fRaw != nil && !b.Holds(*fRaw, row) {
+			b.PutFloat(*fRaw, row, x.DoubleValue)
+			return len(shred.RawPath) + 8, nil
+		}
+		return 0, nil
+	case *commonpb.AnyValue_BoolValue:
+		if *fRaw == nil {
+			*fRaw = b.FieldOfString(shred.RawPath)
+		}
+		if *fRaw != nil && !b.Holds(*fRaw, row) {
+			b.PutBool(*fRaw, row, x.BoolValue)
+			return len(shred.RawPath) + 1, nil
+		}
+		return 0, nil
+	case *commonpb.AnyValue_BytesValue:
+		if len(x.BytesValue) == 0 {
+			return 0, nil
+		}
+		if *fRaw == nil {
+			*fRaw = b.FieldOfString(shred.RawPath)
+		}
+		if *fRaw != nil && !b.Holds(*fRaw, row) {
+			hexBytes := m.encodeHex(x.BytesValue)
+			b.PutString(*fRaw, row, hexBytes)
+			return len(shred.RawPath) + len(hexBytes), nil
+		}
+		return 0, nil
+	case *commonpb.AnyValue_ArrayValue:
+		if x.ArrayValue == nil {
+			return 0, nil
+		}
+		var err error
+		m.variantBuf, err = m.appendVariantAnyValue(m.variantBuf[:0], body, 0)
+		if err != nil {
+			return 0, err
+		}
+		if *fRaw == nil {
+			*fRaw = b.FieldOfString(shred.RawPath)
+		}
+		if *fRaw != nil && !b.Holds(*fRaw, row) {
+			b.PutVariant(*fRaw, row, m.variantBuf)
+			return len(shred.RawPath) + len(m.variantBuf), nil
+		}
+		return 0, nil
+	default:
+		return 0, nil
+	}
+}
+
+func (m *batchMapper) appendVariantAnyValue(dst []byte, v *commonpb.AnyValue, depth int) ([]byte, error) {
+	if depth > maxVariantDepth {
+		return dst, errNestingTooDeep
+	}
+	if v == nil || v.Value == nil {
+		return variant.AppendNull(dst), nil
+	}
+	switch x := v.Value.(type) {
+	case *commonpb.AnyValue_StringValue:
+		return variant.AppendStr(dst, x.StringValue), nil
+	case *commonpb.AnyValue_IntValue:
+		return variant.AppendInt(dst, x.IntValue), nil
+	case *commonpb.AnyValue_DoubleValue:
+		return variant.AppendFloat(dst, x.DoubleValue), nil
+	case *commonpb.AnyValue_BoolValue:
+		return variant.AppendBool(dst, x.BoolValue), nil
+	case *commonpb.AnyValue_BytesValue:
+		return variant.AppendString(dst, m.encodeHex(x.BytesValue)), nil
+	case *commonpb.AnyValue_ArrayValue:
+		dst, mark := variant.BeginArray(dst)
+		if x.ArrayValue != nil {
+			var err error
+			for _, elem := range x.ArrayValue.Values {
+				dst, err = m.appendVariantAnyValue(dst, elem, depth+1)
+				if err != nil {
+					return dst, err
+				}
+			}
+		}
+		return variant.End(dst, mark), nil
+	case *commonpb.AnyValue_KvlistValue:
+		dst, mark := variant.BeginObject(dst)
+		if x.KvlistValue != nil {
+			var err error
+			for _, kv := range x.KvlistValue.Values {
+				if kv == nil {
+					continue
+				}
+				dst = variant.AppendKeyStr(dst, kv.Key)
+				dst, err = m.appendVariantAnyValue(dst, kv.Value, depth+1)
+				if err != nil {
+					return dst, err
+				}
+			}
+		}
+		return variant.End(dst, mark), nil
+	default:
+		return variant.AppendNull(dst), nil
+	}
+}
+
+func (m *batchMapper) resolveResource(b *shred.Batch, attrs []*commonpb.KeyValue) (source, host string) {
+	clear(m.resEntries)
+	m.resEntries = m.resEntries[:0]
+	m.resBuf = m.resBuf[:0]
+
+	var serviceName string
+	for _, attr := range attrs {
+		if attr == nil {
+			continue
+		}
+		if attr.Key == "service.name" {
+			serviceName = anyValueScalarString(attr.Value)
+		} else if attr.Key == "host.name" {
+			host = anyValueScalarString(attr.Value)
+		}
+		m.pathBuf = append(m.pathBuf[:0], "resource."...)
+		m.pathBuf = append(m.pathBuf, attr.Key...)
+		m.collectResourceValue(b, attr.Value, 1)
+	}
+	source = firstNonEmpty(serviceName, host, "otlp")
+	return source, host
+}
+
+func (m *batchMapper) collectResourceValue(b *shred.Batch, val *commonpb.AnyValue, depth int) {
+	if val != nil {
+		if sub, ok := val.Value.(*commonpb.AnyValue_KvlistValue); ok && sub.KvlistValue != nil && len(sub.KvlistValue.Values) > 0 && depth < maxFlattenDepth {
+			baseLen := len(m.pathBuf)
+			for _, kv := range sub.KvlistValue.Values {
+				if kv == nil {
+					continue
+				}
+				m.pathBuf = m.pathBuf[:baseLen]
+				m.pathBuf = append(m.pathBuf, '.')
+				m.pathBuf = append(m.pathBuf, kv.Key...)
+				m.collectResourceValue(b, kv.Value, depth+1)
+			}
+			m.pathBuf = m.pathBuf[:baseLen]
+			return
+		}
+	}
+
+	f := b.FieldOf(m.pathBuf)
+	var pathStr string
+	if f != nil {
+		pathStr = f.Path()
+	} else {
+		pathStr = string(m.pathBuf)
+	}
+
+	if val == nil || val.Value == nil {
+		if f != nil {
+			m.resEntries = append(m.resEntries, resEntry{field: f, path: pathStr, kind: resNull})
+		} else {
+			start := len(m.resBuf)
+			m.resBuf = variant.AppendNull(m.resBuf)
+			m.resEntries = append(m.resEntries, resEntry{path: pathStr, kind: resVariant, bufStart: start, bufEnd: len(m.resBuf)})
+		}
+		return
+	}
+
+	switch x := val.Value.(type) {
+	case *commonpb.AnyValue_StringValue:
+		if f != nil {
+			m.resEntries = append(m.resEntries, resEntry{field: f, path: pathStr, kind: resString, s: x.StringValue})
+		} else {
+			start := len(m.resBuf)
+			m.resBuf = variant.AppendStr(m.resBuf, x.StringValue)
+			m.resEntries = append(m.resEntries, resEntry{path: pathStr, kind: resVariant, bufStart: start, bufEnd: len(m.resBuf)})
+		}
+	case *commonpb.AnyValue_IntValue:
+		if f != nil {
+			m.resEntries = append(m.resEntries, resEntry{field: f, path: pathStr, kind: resInt, i: x.IntValue})
+		} else {
+			start := len(m.resBuf)
+			m.resBuf = variant.AppendInt(m.resBuf, x.IntValue)
+			m.resEntries = append(m.resEntries, resEntry{path: pathStr, kind: resVariant, bufStart: start, bufEnd: len(m.resBuf)})
+		}
+	case *commonpb.AnyValue_DoubleValue:
+		if f != nil {
+			m.resEntries = append(m.resEntries, resEntry{field: f, path: pathStr, kind: resFloat, f: x.DoubleValue})
+		} else {
+			start := len(m.resBuf)
+			m.resBuf = variant.AppendFloat(m.resBuf, x.DoubleValue)
+			m.resEntries = append(m.resEntries, resEntry{path: pathStr, kind: resVariant, bufStart: start, bufEnd: len(m.resBuf)})
+		}
+	case *commonpb.AnyValue_BoolValue:
+		if f != nil {
+			m.resEntries = append(m.resEntries, resEntry{field: f, path: pathStr, kind: resBool, b: x.BoolValue})
+		} else {
+			start := len(m.resBuf)
+			m.resBuf = variant.AppendBool(m.resBuf, x.BoolValue)
+			m.resEntries = append(m.resEntries, resEntry{path: pathStr, kind: resVariant, bufStart: start, bufEnd: len(m.resBuf)})
+		}
+	case *commonpb.AnyValue_BytesValue:
+		hexBytes := m.encodeHex(x.BytesValue)
+		start := len(m.resBuf)
+		if f != nil {
+			m.resBuf = append(m.resBuf, hexBytes...)
+			m.resEntries = append(m.resEntries, resEntry{field: f, path: pathStr, kind: resBytesHex, bufStart: start, bufEnd: len(m.resBuf)})
+		} else {
+			m.resBuf = variant.AppendString(m.resBuf, hexBytes)
+			m.resEntries = append(m.resEntries, resEntry{path: pathStr, kind: resVariant, bufStart: start, bufEnd: len(m.resBuf)})
+		}
+	case *commonpb.AnyValue_ArrayValue, *commonpb.AnyValue_KvlistValue:
+		start := len(m.resBuf)
+		var err error
+		m.resBuf, err = m.appendVariantAnyValue(m.resBuf, val, 0)
+		if err != nil {
+			m.resBuf = m.resBuf[:start]
+			return
+		}
+		m.resEntries = append(m.resEntries, resEntry{field: f, path: pathStr, kind: resVariant, bufStart: start, bufEnd: len(m.resBuf)})
+	}
+}
+
+func (m *batchMapper) emitResourceEntries(b *shred.Batch, row int) int {
+	total := 0
+	for i := range m.resEntries {
+		e := &m.resEntries[i]
+		if e.field != nil {
+			if b.Holds(e.field, row) {
+				continue
+			}
+			switch e.kind {
+			case resNull:
+				b.PutNull(e.field, row)
+				total += len(e.path) + 1
+			case resString:
+				b.PutStr(e.field, row, e.s)
+				total += len(e.path) + len(e.s)
+			case resInt:
+				b.PutInt(e.field, row, e.i)
+				total += len(e.path) + 8
+			case resFloat:
+				b.PutFloat(e.field, row, e.f)
+				total += len(e.path) + 8
+			case resBool:
+				b.PutBool(e.field, row, e.b)
+				total += len(e.path) + 1
+			case resBytesHex:
+				raw := m.resBuf[e.bufStart:e.bufEnd]
+				b.PutString(e.field, row, raw)
+				total += len(e.path) + len(raw)
+			case resVariant:
+				raw := m.resBuf[e.bufStart:e.bufEnd]
+				b.PutVariant(e.field, row, raw)
+				total += len(e.path) + len(raw)
+			}
+		} else {
+			raw := m.resBuf[e.bufStart:e.bufEnd]
+			b.PutRestStr(row, e.path, raw)
+			total += len(e.path) + len(raw)
+		}
+	}
+	return total
+}
+
+func anyValueScalarString(v *commonpb.AnyValue) string {
+	if v == nil || v.Value == nil {
+		return ""
+	}
+	if s, ok := v.Value.(*commonpb.AnyValue_StringValue); ok {
+		return s.StringValue
+	}
+	return anyValueString(v)
+}

@@ -3,11 +3,11 @@ package otlpcommon
 
 import (
 	"encoding/hex"
-	"encoding/json"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/lynxbase/lynxdb/pkg/colstore/variant"
 	"github.com/lynxbase/lynxdb/pkg/event"
 	commonpb "go.opentelemetry.io/proto/otlp/common/v1"
 	logspb "go.opentelemetry.io/proto/otlp/logs/v1"
@@ -29,8 +29,7 @@ func LogsToEvents(resourceLogs []*logspb.ResourceLogs) []*event.Event {
 		for _, sl := range rl.ScopeLogs {
 			scope := sl.GetScope()
 			for _, rec := range sl.LogRecords {
-				raw := anyValueString(rec.GetBody())
-				if raw == "" {
+				if !isNonVacuous(rec) {
 					continue
 				}
 				ts := now
@@ -40,11 +39,17 @@ func LogsToEvents(resourceLogs []*logspb.ResourceLogs) []*event.Event {
 					ts = time.Unix(0, int64(t))
 				}
 
+				raw := ""
+				if body := rec.GetBody(); body != nil {
+					if _, isKv := kvlistOf(body); !isKv {
+						raw = anyValueString(body)
+					}
+				}
 				ev := event.NewEvent(ts, raw)
 				ev.Source = source
 				ev.SourceType = "otlp"
 				ev.Host = host
-				ev.Index = "main"
+				ev.Index = DefaultIndex
 
 				for k, v := range resourceAttrs {
 					ev.SetField("resource."+k, event.StringValue(v))
@@ -55,6 +60,9 @@ func LogsToEvents(resourceLogs []*logspb.ResourceLogs) []*event.Event {
 				if scope.GetVersion() != "" {
 					ev.SetField("scope.version", event.StringValue(scope.GetVersion()))
 				}
+				if rec.GetEventName() != "" {
+					ev.SetField("event.name", event.StringValue(rec.GetEventName()))
+				}
 				if level := severityText(rec.GetSeverityNumber(), rec.GetSeverityText()); level != "" {
 					ev.SetField("level", event.StringValue(level))
 				}
@@ -64,14 +72,57 @@ func LogsToEvents(resourceLogs []*logspb.ResourceLogs) []*event.Event {
 				if sid := rec.GetSpanId(); len(sid) > 0 {
 					ev.SetField("span_id", event.StringValue(hex.EncodeToString(sid)))
 				}
+				if kv, isKv := kvlistOf(rec.GetBody()); isKv {
+					setKvlistEventFields(ev, "", kv, 0)
+				}
 				for _, attr := range rec.Attributes {
-					ev.SetField(attr.GetKey(), event.StringValue(anyValueString(attr.GetValue())))
+					ev.SetField(attr.GetKey(), anyValueEventValue(attr.GetValue()))
 				}
 				out = append(out, ev)
 			}
 		}
 	}
 	return out
+}
+
+func setKvlistEventFields(ev *event.Event, prefix string, kvlist *commonpb.KeyValueList, depth int) {
+	if kvlist == nil {
+		return
+	}
+	for _, kv := range kvlist.Values {
+		if kv == nil {
+			continue
+		}
+		path := kv.Key
+		if prefix != "" {
+			path = prefix + "." + kv.Key
+		}
+		if sub, isKv := kvlistOf(kv.Value); isKv && depth < maxFlattenDepth {
+			setKvlistEventFields(ev, path, sub, depth+1)
+			continue
+		}
+		ev.SetField(path, anyValueEventValue(kv.Value))
+	}
+}
+
+func anyValueEventValue(v *commonpb.AnyValue) event.Value {
+	if v == nil || v.Value == nil {
+		return event.NullValue()
+	}
+	switch x := v.Value.(type) {
+	case *commonpb.AnyValue_StringValue:
+		return event.StringValue(x.StringValue)
+	case *commonpb.AnyValue_IntValue:
+		return event.IntValue(x.IntValue)
+	case *commonpb.AnyValue_DoubleValue:
+		return event.FloatValue(x.DoubleValue)
+	case *commonpb.AnyValue_BoolValue:
+		return event.BoolValue(x.BoolValue)
+	case *commonpb.AnyValue_BytesValue:
+		return event.StringValue(hex.EncodeToString(x.BytesValue))
+	default:
+		return event.StringValue(anyValueString(v))
+	}
 }
 
 func CountLogRecords(resourceLogs []*logspb.ResourceLogs) int {
@@ -110,12 +161,19 @@ func anyValueString(v *commonpb.AnyValue) string {
 		return strconv.FormatBool(x.BoolValue)
 	case *commonpb.AnyValue_BytesValue:
 		return hex.EncodeToString(x.BytesValue)
-	case *commonpb.AnyValue_ArrayValue:
-		b, _ := json.Marshal(x.ArrayValue)
-		return string(b)
-	case *commonpb.AnyValue_KvlistValue:
-		b, _ := json.Marshal(x.KvlistValue)
-		return string(b)
+	case *commonpb.AnyValue_ArrayValue, *commonpb.AnyValue_KvlistValue:
+		m := getMapper()
+		defer putMapper(m)
+		var err error
+		m.variantBuf, err = m.appendVariantAnyValue(m.variantBuf[:0], v, 0)
+		if err != nil {
+			return ""
+		}
+		out, err := variant.AppendJSON(nil, m.variantBuf)
+		if err != nil {
+			return ""
+		}
+		return string(out)
 	default:
 		return ""
 	}
