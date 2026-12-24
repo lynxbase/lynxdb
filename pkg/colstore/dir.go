@@ -174,9 +174,9 @@ type Dir struct {
 type partFileRef struct {
 	name string
 	loc  manifest.Location
-	meta PartMeta
-	// stagedPath is non-empty for locally staged files in s3_primary mode.
-	stagedPath string
+	// staged is true for locally staged outage files in s3_primary mode.
+	staged bool
+	meta   PartMeta
 	// data maps the part file, and blocks maps it once more for the
 	// column chunks when they have advice of their own.
 	data   []byte
@@ -740,7 +740,7 @@ func (d *Dir) openStagedFile(filePath, name string, meta PartMeta) (*Handle, *pa
 		return nil, nil, err
 	}
 	entry := buildPartEntry(name, manifest.LocationLocal, meta, p, uint64(len(data)))
-	ref := &partFileRef{name: name, loc: manifest.LocationLocal, meta: meta, stagedPath: filePath, data: data}
+	ref := &partFileRef{name: name, loc: manifest.LocationLocal, staged: true, meta: meta, data: data}
 	rk := retiredKey{name: name, loc: manifest.LocationLocal}
 	h := NewHandle(p, func() {
 		_ = data.Unmap()

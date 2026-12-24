@@ -835,7 +835,7 @@ func (d *Dir) commitS3(add []*PartFile, remove []*Handle, publish func(add, remo
 			d.retired[retiredKey{name: ref.name, loc: ref.loc}] = struct{}{}
 		}
 		delete(d.live, h)
-		if ref.stagedPath != "" && d.staging != nil {
+		if ref.staged && d.staging != nil {
 			d.staging.removeStaged(h)
 		}
 	}
