@@ -206,21 +206,23 @@ type DurationHistogram struct {
 }
 
 // ObserveNS records one latency sample in nanoseconds without locks or allocations.
+// Indexing requestDurationBoundsNS by i (rather than 2-var range over the value
+// array) avoids copying the 88-byte bounds array onto the caller's stack and
+// lets Go's bounds-check prover elide all slice/array bounds checks.
 func (h *DurationHistogram) ObserveNS(ns int64) {
-	if ns < 0 {
-		ns = 0
-	}
-	idx := NumDurationBuckets
-	for i, bound := range requestDurationBoundsNS {
-		if ns <= bound {
-			idx = i
-			break
-		}
-	}
-	h.buckets[idx].Add(1)
 	if ns > 0 {
 		h.sumNS.Add(uint64(ns))
+	} else {
+		ns = 0
 	}
+	for i := range NumDurationBuckets {
+		if ns <= requestDurationBoundsNS[i] {
+			h.buckets[i].Add(1)
+
+			return
+		}
+	}
+	h.buckets[NumDurationBuckets].Add(1)
 }
 
 // Snapshot returns a guaranteed-monotonic cumulative histogram snapshot.
