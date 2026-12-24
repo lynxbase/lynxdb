@@ -468,6 +468,12 @@ func (db *DB) appendRows(ctx context.Context, index string, lines []byte, in col
 		db.core.RecordIngest(index, done.IngestTotals(len(lines)))
 		return done, ErrLowSpace
 	}
+	if db.cfg.StorageMode == colstore.StorageModeS3Primary && db.cfg.StagingMaxBytes > 0 &&
+		(db.core.StagingFull() || db.core.StagingBacklogBytes() >= db.cfg.StagingMaxBytes) {
+		done := colstore.Appended{Unprocessed: colstore.UnprocessedLines(lines)}
+		db.core.RecordIngest(index, done.IngestTotals(len(lines)))
+		return done, colstore.ErrStagingFull
+	}
 	done, err := db.core.AppendRowsContext(ctx, index, lines, in)
 	if err != nil {
 		panicerr.ReportAll(db.log, "ingest panicked", err, "index", index)

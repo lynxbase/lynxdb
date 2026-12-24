@@ -771,6 +771,9 @@ func (d *Dir) S3Manifest() *manifest.S3Store { return d.s3Manifest }
 // awaiting upload to S3 in s3_primary mode.
 func (d *Dir) StagingBacklogBytes() int64 { return d.staging.backlog() }
 
+// StagingFull reports whether local NVMe outage staging hit staging_max_bytes.
+func (d *Dir) StagingFull() bool { return d.staging.isFull() }
+
 // DrainStagingOnce synchronously drains queued s3_primary staged files FIFO.
 func (d *Dir) DrainStagingOnce(ctx context.Context) error { return d.staging.drainOnce(ctx) }
 

@@ -290,6 +290,16 @@ func (db *DB) StagingBacklogBytes() int64 {
 	return total
 }
 
+// StagingFull reports whether any open s3_primary store reached staging_max_bytes.
+func (db *DB) StagingFull() bool {
+	for _, s := range db.all() {
+		if s.StagingFull() {
+			return true
+		}
+	}
+	return false
+}
+
 // DrainStagingOnce synchronously drains queued s3_primary staged files across
 // all open stores.
 func (db *DB) DrainStagingOnce(ctx context.Context) error {

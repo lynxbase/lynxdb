@@ -424,7 +424,9 @@ func OpenStore(path string, opts StoreOptions) (*Store, error) {
 	s.flushing = make(chan struct{})
 	go s.mergeLoop()
 	go s.flushLoop()
-	s.kick()
+	if opts.Mode != StorageModeS3Primary {
+		s.kick()
+	}
 
 	return s, nil
 }
@@ -446,6 +448,9 @@ func (s *Store) Mode() StorageMode { return s.dir.Mode() }
 
 // StagingBacklogBytes returns local NVMe staging bytes awaiting S3 drain in s3_primary mode.
 func (s *Store) StagingBacklogBytes() int64 { return s.dir.StagingBacklogBytes() }
+
+// StagingFull reports whether local NVMe outage staging hit staging_max_bytes.
+func (s *Store) StagingFull() bool { return s.dir.StagingFull() }
 
 // DrainStagingOnce synchronously drains queued s3_primary staged files FIFO.
 func (s *Store) DrainStagingOnce(ctx context.Context) error { return s.dir.DrainStagingOnce(ctx) }

@@ -194,6 +194,7 @@ type s3StagingQueue struct {
 	maxBytes   int64
 
 	backlogBytes atomic.Int64
+	full         atomic.Bool
 	nextSeq      atomic.Uint64
 
 	mu     sync.Mutex
@@ -242,6 +243,13 @@ func (q *s3StagingQueue) backlog() int64 {
 		return 0
 	}
 	return q.backlogBytes.Load()
+}
+
+func (q *s3StagingQueue) isFull() bool {
+	if q == nil {
+		return false
+	}
+	return q.full.Load()
 }
 
 func (q *s3StagingQueue) notify() {
@@ -351,6 +359,7 @@ func (q *s3StagingQueue) enqueue(add []*PartFile, publish func(add, remove []*Ha
 		return nil, ErrClosed
 	}
 	if q.maxBytes > 0 && q.backlogBytes.Load()+totalBytes > q.maxBytes {
+		q.full.Store(true)
 		q.mu.Unlock()
 		return nil, fmt.Errorf("%w: backlog %d + %d exceeds staging_max_bytes %d",
 			ErrStagingFull, q.backlogBytes.Load(), totalBytes, q.maxBytes)
@@ -451,6 +460,7 @@ func (q *s3StagingQueue) removeStaged(h *Handle) {
 		if it.handle == h {
 			q.items = slices.Delete(q.items, i, i+1)
 			q.backlogBytes.Add(-it.size)
+			q.full.Store(false)
 			_ = os.Remove(it.metaPath)
 			break
 		}
@@ -601,6 +611,7 @@ func (q *s3StagingQueue) drainItem(ctx context.Context, it *stagedItem) error {
 	if len(q.items) > 0 && q.items[0] == it {
 		q.items = q.items[1:]
 		q.backlogBytes.Add(-it.size)
+		q.full.Store(false)
 	}
 	q.mu.Unlock()
 	_ = os.Remove(it.metaPath)
