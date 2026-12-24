@@ -438,6 +438,21 @@ func (p *BytePool) TryReserve(bytes int64) bool {
 	return p.tryReserveSlow(bytes)
 }
 
+// TryReserveUsed is TryReserve that also returns the post-reservation usage
+// directly from the fast-path register without a second atomic load on p.used.
+func (p *BytePool) TryReserveUsed(bytes int64) (int64, bool) {
+	if p == nil || bytes <= 0 {
+		return p.Used(), true
+	}
+	if cur := p.used.Load(); uint64(cur)+uint64(bytes) <= uint64(min(p.fastLimit.Load(), p.peak.Load())) && p.used.CompareAndSwap(cur, cur+bytes) {
+		return cur + bytes, true
+	}
+	if p.tryReserveSlow(bytes) {
+		return p.used.Load(), true
+	}
+	return 0, false
+}
+
 //go:noinline
 func (p *BytePool) tryReserveSlow(bytes int64) bool {
 	if p.borrower.Load() != nil {

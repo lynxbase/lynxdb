@@ -233,13 +233,16 @@ func (b *IngestBudget) ReserveBytes(ctx context.Context, storeID string, bytes i
 }
 
 func (b *IngestBudget) reserve(ctx context.Context, stopCh <-chan struct{}, storeID string, bytes int64) error {
-	if b == nil || b.pool == nil || bytes <= 0 {
+	if b == nil || bytes <= 0 {
 		return nil
 	}
-	if b.pool.TryReserve(bytes) {
-		limit := b.pool.Limit()
-		if limit > 0 && b.pool.Used() >= limit-limit>>2 {
-			b.triggerPressure(b.pool.Used()-limit>>1, false)
+	p := b.pool
+	if p == nil {
+		return nil
+	}
+	if used, ok := p.TryReserveUsed(bytes); ok {
+		if limit := p.Limit(); limit > 0 && used >= limit-limit>>2 {
+			b.triggerPressure(used-limit>>1, false)
 		}
 		return nil
 	}

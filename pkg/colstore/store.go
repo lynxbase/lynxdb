@@ -489,7 +489,8 @@ func (s *Store) releaseAllBuffers() {
 	s.takeMu.Unlock()
 	s.buffered.Store(0)
 	s.opts.IngestBudget.Release(release)
-	s.DropSpareNow()
+	s.spare.discard(s.opts.IngestBudget)
+	s.cut.discard(s.opts.IngestBudget)
 }
 
 type shardTable struct {
@@ -748,10 +749,11 @@ func (s *Store) AskFlush() {
 	s.askFlush()
 }
 
-// DropSpareNow immediately releases retained idle spare and cut batches back
-// to the Go pool and returns the bytes released from IngestBudget.
+// DropSpareNow immediately drops retained idle spare and cut batches so Go's
+// GC can reclaim their backing slabs without pinning them in sync.Pool, and
+// returns the bytes released from IngestBudget.
 func (s *Store) DropSpareNow() int64 {
-	return s.spare.clear(s.opts.IngestBudget) + s.cut.clear(s.opts.IngestBudget)
+	return s.spare.discard(s.opts.IngestBudget) + s.cut.discard(s.opts.IngestBudget)
 }
 
 // askFlush has the flusher write the buffers that are full.
@@ -977,9 +979,11 @@ func (sp *spareBatches) keep(b *shred.Batch, most int, budget *IngestBudget) {
 	sp.mu.Unlock()
 }
 
-// drop gives the batches up once none was asked for during idle (or
-// immediately when idle <= 0) and returns the bytes released from budget.
-func (sp *spareBatches) drop(idle time.Duration, budget *IngestBudget) int64 {
+// drop gives the batches up once none was asked for during idle and returns
+// the bytes released from budget. When recycle is true, dropped batches go
+// back to shred.Put; under pressure or Close (recycle == false), references
+// are dropped directly so GC can reclaim them immediately.
+func (sp *spareBatches) drop(idle time.Duration, budget *IngestBudget, recycle bool) int64 {
 	sp.mu.Lock()
 	if len(sp.held) == 0 || (idle > 0 && time.Since(sp.used) < idle) {
 		sp.mu.Unlock()
@@ -996,23 +1000,25 @@ func (sp *spareBatches) drop(idle time.Duration, budget *IngestBudget) int64 {
 	}
 	sp.mu.Unlock()
 	for i, e := range old {
-		shred.Put(e.batch)
+		if recycle {
+			shred.Put(e.batch)
+		}
 		old[i] = spareEntry{}
 	}
 	budget.Release(freed)
 	return freed
 }
 
-func (sp *spareBatches) clear(budget *IngestBudget) int64 {
-	return sp.drop(0, budget)
+func (sp *spareBatches) discard(budget *IngestBudget) int64 {
+	return sp.drop(0, budget, false)
 }
 
 // dropSpare gives the kept batches up once the store has not used them for
 // spareIdle, and the buffers of sorting once no sort began for as long, so
 // that a store nobody writes to holds no memory for writes.
 func (s *Store) dropSpare() {
-	s.spare.drop(spareIdle, s.opts.IngestBudget)
-	s.cut.drop(spareIdle, s.opts.IngestBudget)
+	s.spare.drop(spareIdle, s.opts.IngestBudget, true)
+	s.cut.drop(spareIdle, s.opts.IngestBudget, true)
 	shred.ReleaseSorting(spareIdle)
 }
 
