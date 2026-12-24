@@ -60,10 +60,11 @@ type keyPart struct {
 	one  bool
 	lo   int64
 	// step is what the values of a partInts are multiples of, counted
-	// from lo; stepDiv accelerates division by step when stepFast is set.
-	step     int64
-	stepDiv  binDiv
-	stepFast bool
+	// from lo; stepMul/stepShift accelerate division by step when stepFast is set.
+	step      int64
+	stepMul   uint64
+	stepShift uint8
+	stepFast  bool
 	// dense is set when the part's columns and ints hold one value per
 	// selected row instead of one per block row.
 	dense bool
@@ -541,7 +542,7 @@ func (a *aggWorker) classifyKey(e *sexpr, p *keyPart, n int, idx []uint32, onlyV
 	p.mode, p.col, p.val, p.card, p.nullable, p.one, p.valid, p.dense, p.computed = partRows, nil, nil, 1, false, false, nil, false, false
 	p.counts, p.codes, p.dict, p.wide = p.counts[:0], nil, nil, false
 	// Rows without a value, null or missing, have the null key.
-	p.step, p.stepDiv, p.stepFast, p.absent = 1, binDiv{}, false, tagNull
+	p.step, p.stepMul, p.stepShift, p.stepFast, p.absent = 1, 0, 0, false, tagNull
 	if e.op != OpColumn {
 		return a.classifyComputed(e, p, n, idx)
 	}
@@ -730,15 +731,15 @@ func (a *aggWorker) classifyOperand(e *sexpr, o *operand, p *keyPart) {
 		}
 		// Bucket starts are multiples of the bucket width.
 		if e.op == OpBin && e.bin.d > 1 && lo%e.bin.d == 0 {
-			p.step, p.stepDiv = e.bin.d, e.bin
+			p.step, p.stepMul, p.stepShift = e.bin.d, e.bin.mul, e.bin.shift
 		}
 		span := uint64(hi) - uint64(lo)
 		if span/uint64(p.step) >= maxCodes {
-			p.step, p.stepDiv, p.stepFast = 1, binDiv{}, false
+			p.step, p.stepMul, p.stepShift, p.stepFast = 1, 0, 0, false
 
 			return
 		}
-		p.stepFast = span <= 1<<63
+		p.stepFast = p.step > 1 && span <= 1<<63
 		p.mode, p.lo, p.card, p.ints = partInts, lo, int(span/uint64(p.step))+1, c.Ints
 	default:
 		return
@@ -778,16 +779,16 @@ func (a *aggWorker) classifyComputed(e *sexpr, p *keyPart, n int, idx []uint32) 
 		lo, hi = vec.MinMaxInt64(vals[:n])
 	}
 	if e.op == OpBin && e.bin.d > 1 && lo%e.bin.d == 0 {
-		p.step, p.stepDiv = e.bin.d, e.bin
+		p.step, p.stepMul, p.stepShift = e.bin.d, e.bin.mul, e.bin.shift
 	}
 	span := uint64(hi) - uint64(lo)
 	if span/uint64(p.step) >= maxCodes {
-		p.step, p.stepDiv, p.stepFast = 1, binDiv{}, false
+		p.step, p.stepMul, p.stepShift, p.stepFast = 1, 0, 0, false
 		p.mode = partRows
 
 		return nil
 	}
-	p.stepFast = span <= 1<<63
+	p.stepFast = p.step > 1 && span <= 1<<63
 	p.mode, p.lo, p.card = partInts, lo, int(span/uint64(p.step))+1
 	p.one = p.card == 1
 	if p.nullable {
@@ -884,8 +885,8 @@ func (a *aggWorker) partCodes(p *keyPart, dst []uint16, idx []uint32) {
 					}
 					dst[j] = c
 				}
-			case p.stepFast && p.stepDiv.d > 1:
-				lo, mul, shift := uint64(p.lo), p.stepDiv.mul, p.stepDiv.shift&63
+			case p.stepFast:
+				lo, mul, shift := uint64(p.lo), p.stepMul, p.stepShift&63
 				if mul == 0 {
 					for j, v := range p.ints[:len(dst)] {
 						dst[j] = uint16((uint64(v) - lo) >> shift)

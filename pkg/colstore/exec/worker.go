@@ -885,7 +885,7 @@ func (w *worker) aheadWordRows() bool {
 // so single-survivor blocks advise UseCounts (skipping dictionary codes) while
 // multi-survivor or partially-filtered blocks upgrade to UseLists in one
 // coalesced request.
-func (w *worker) aheadEarly() {
+func (w *worker) aheadEarly(constGroup bool) {
 	if !w.q.countsWords {
 		if !w.aheadWordRows() {
 			w.b.Ahead(w.wants[:w.early])
@@ -909,7 +909,11 @@ func (w *worker) aheadEarly() {
 
 		return
 	}
-	switch w.earlyWordMode(w.q.filter) {
+	mode := w.earlyWordMode(w.q.filter)
+	if mode == earlyCounts && len(w.q.agg.keys) > 0 && !constGroup {
+		mode = earlyLists
+	}
+	switch mode {
 	case earlySkip:
 		return
 	case earlyCounts:
@@ -1110,7 +1114,7 @@ func (w *worker) earlyWordMode(p *pred) earlyMode {
 // whole word, single-token prefix, or disjunction of them, alone or with
 // conditions that may hold for every row of a block.
 func countsWords(q *query) bool {
-	if q.agg == nil || !q.agg.rowsOnly || len(q.agg.keys) != 0 || q.filter == nil {
+	if q.agg == nil || !q.agg.rowsOnly || (len(q.agg.keys) != 0 && q.timeKeys == nil) || q.filter == nil {
 		return false
 	}
 

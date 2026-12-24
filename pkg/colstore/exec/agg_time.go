@@ -1,11 +1,14 @@
 package exec
 
 import (
+	"encoding/binary"
 	"math"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
+
+var hourBinDiv = makeBinDiv(hourNanos)
 
 // timeKey says how a count of rows by buckets of time computes one key of
 // the aggregate: from the start of a bucket, for a function of the row time
@@ -13,8 +16,14 @@ import (
 // starts at a multiple of granule, or from the block, for a column whose
 // value is the same in every row of the block.
 type timeKey struct {
-	op      Op // OpHourOfDay or OpBin, zero for a column
 	granule int64
+	mul     uint64
+	shift   uint8
+	op      Op // OpHourOfDay or OpBin, zero for a column
+}
+
+func (tk timeKey) binDiv() binDiv {
+	return binDiv{d: tk.granule, mul: tk.mul, shift: tk.shift}
 }
 
 // timeMiss says why a block of a count by buckets of time was counted row
@@ -55,16 +64,17 @@ func timeKeysOf(q *query) []timeKey {
 		return nil
 	}
 	isTime := func(e *sexpr) bool {
-		return e.op == OpColumn && e.kind == vec.KindInt && q.paths[e.path] == part.TimePath
+		return e.op == OpColumn && (e.kind == vec.KindInt || e.kind == KindAny) && q.paths[e.path] == part.TimePath
 	}
 	keys := make([]timeKey, len(ap.keys))
 	for k, e := range ap.keys {
 		switch {
-		case e.op == OpColumn && q.paths[e.path] != part.TimePath:
+		case e.op == OpColumn && len(e.members) == 0 && q.paths[e.path] != part.TimePath:
 		case e.op == OpHourOfDay && isTime(e.args[0]):
-			keys[k] = timeKey{op: OpHourOfDay, granule: hourNanos}
+			keys[k] = timeKey{op: OpHourOfDay, granule: hourNanos, mul: hourBinDiv.mul, shift: hourBinDiv.shift}
 		case e.op == OpBin && isTime(e.args[0]) && e.args[1].op == OpLiteral && e.args[1].lit.Kind == vec.KindInt && e.args[1].lit.Int > 0:
-			keys[k] = timeKey{op: OpBin, granule: e.args[1].lit.Int}
+			bd := makeBinDiv(e.args[1].lit.Int)
+			keys[k] = timeKey{op: OpBin, granule: bd.d, mul: bd.mul, shift: bd.shift}
 		default:
 			return nil
 		}
@@ -273,7 +283,7 @@ func (a *aggWorker) byTime(p *part.Part, i int, lo, hi int64) (uint64, timeMiss,
 			case OpHourOfDay:
 				v = hourOfDay(start)
 			case OpBin:
-				v = floorTo(start, tk.granule)
+				v = tk.binDiv().floorDiv(start) * tk.granule
 			default:
 				continue
 			}
@@ -347,4 +357,123 @@ func (w *worker) timesWithin(lo, hi int64) (uint64, error) {
 	}
 
 	return n, nil
+}
+
+// constantGroup reports whether every key of a row-count aggregate holds a
+// single value across the open block from block and column directory metadata
+// alone. When ok is true and drop is false, key holds the encoded group key
+// in a.s.key; when drop is true, ChartSeries drops the block's null series.
+func (a *aggWorker) constantGroup() (key []byte, ok, drop bool) {
+	w := a.w
+	if w.shared != nil || w.rows == 0 {
+		return nil, false, false
+	}
+	tkeys := w.q.timeKeys
+	if len(tkeys) == 0 {
+		return nil, false, false
+	}
+	cs := a.plan.chart
+	key = a.s.key[:0]
+	last := len(tkeys) - 1
+	minT, maxT := w.b.MinTime, w.b.MaxTime
+	for k, tk := range tkeys {
+		if tk.op != 0 {
+			bd := tk.binDiv()
+			qMin := bd.floorDiv(minT)
+			if qMin != bd.floorDiv(maxT) {
+				return nil, false, false
+			}
+			var v int64
+			if tk.op == OpHourOfDay {
+				v = hourOfDay(minT)
+			} else {
+				v = qMin * tk.granule
+			}
+			key = appendKeyInt(key, v)
+
+			continue
+		}
+		e := a.plan.keys[k]
+		kind, found := e.kind, 0
+		if e.kind == KindAny {
+			for ck := vec.KindBool; ck <= vec.KindVariant; ck++ {
+				if w.ref(e.path, ck) != nil {
+					kind = ck
+					found++
+				}
+			}
+		} else if e.kind != vec.KindNull && w.ref(e.path, kind) != nil {
+			found = 1
+		}
+		if found == 0 {
+			if cs != nil && !cs.UseNull && k == cs.SeriesKey {
+				drop = true
+			}
+			key = append(key, tagNull)
+
+			continue
+		}
+		if found > 1 {
+			return nil, false, false
+		}
+		ref := w.ref(e.path, kind)
+		if ref.Count != w.rows {
+			return nil, false, false
+		}
+		switch kind {
+		case vec.KindString, vec.KindVariant:
+			if !ref.Const() {
+				return nil, false, false
+			}
+			key = appendKeyBytes(key, bytesTag(kind), ref.ConstBytes(), k == last)
+		case vec.KindInt:
+			if ref.MinInt != ref.MaxInt {
+				return nil, false, false
+			}
+			key = appendKeyInt(key, ref.MinInt)
+		case vec.KindBool:
+			if !ref.Const() || len(ref.ConstBytes()) != 1 {
+				return nil, false, false
+			}
+			key = appendKeyBool(key, ref.ConstBytes()[0]&1 != 0)
+		case vec.KindFloat:
+			rawFloat := cs != nil && k == cs.SeriesKey
+			var v float64
+			switch {
+			case ref.Const() && len(ref.ConstBytes()) == 8:
+				v = math.Float64frombits(binary.LittleEndian.Uint64(ref.ConstBytes()))
+			case !rawFloat && ref.NoNaN() && ref.MinFloat == ref.MaxFloat:
+				v = ref.MinFloat
+			default:
+				return nil, false, false
+			}
+			if rawFloat {
+				key = appendKeyFloatRaw(key, v)
+			} else {
+				key = appendKeyFloat(key, v)
+			}
+		default:
+			return nil, false, false
+		}
+	}
+	a.s.key = key
+
+	return key, true, drop
+}
+
+// addConstGroup adds n rows to the single block-constant group key, enforcing
+// worker table spill and memory budget limits.
+func (a *aggWorker) addConstGroup(key []byte, n int) error {
+	if n == 0 {
+		return nil
+	}
+	a.addRows(key, uint64(n))
+	if a.groups > a.w.x.limits.TableGroups || (a.table != nil && a.table.Full()) || (a.groups > 0 && a.w.x.shouldSpill()) {
+		a.spill()
+		if a.staged != nil && a.w.x.shouldSpill() {
+			a.spillStagedToDisk()
+		}
+	}
+
+	return a.charge()
 }
