@@ -45,6 +45,13 @@ func NewHandle(p *part.Part, release func()) *Handle {
 	h := &Handle{Part: p, release: release}
 	if p != nil {
 		h.opened.Store(p)
+		fk, lk := p.KeyRange()
+		if len(fk) > 0 {
+			h.Entry.FirstKey = unsafe.String(unsafe.SliceData(fk), len(fk))
+		}
+		if len(lk) > 0 {
+			h.Entry.LastKey = unsafe.String(unsafe.SliceData(lk), len(lk))
+		}
 	}
 
 	return h
@@ -123,21 +130,8 @@ func (h *Handle) MetaTimeBounds() (minTime, maxTime int64) {
 }
 
 // MetaKeyBounds returns the encoded (FirstKey, LastKey) sort-key bounds from
-// the opened Part or manifest Entry without triggering lazy remote I/O or
-// allocating. Callers must treat the returned strings as read-only byte keys.
+// immutable Handle metadata without triggering lazy remote I/O or allocating.
 func (h *Handle) MetaKeyBounds() (firstKey, lastKey string) {
-	if p := h.opened.Load(); p != nil {
-		fk, lk := p.KeyRange()
-		var fks, lks string
-		if len(fk) > 0 {
-			fks = unsafe.String(unsafe.SliceData(fk), len(fk))
-		}
-		if len(lk) > 0 {
-			lks = unsafe.String(unsafe.SliceData(lk), len(lk))
-		}
-		return fks, lks
-	}
-
 	return h.Entry.FirstKey, h.Entry.LastKey
 }
 
