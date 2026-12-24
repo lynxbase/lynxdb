@@ -184,6 +184,7 @@ func (b *Batch) Reserve(sizes []ColumnSize) {
 		case vec.KindFloat:
 			c.Floats = fit(c.Floats, s.Values)
 		case vec.KindString, vec.KindVariant:
+			c.Ends64 = nil
 			c.Ends = fit(c.Ends, s.Values)
 			c.Data = fit(c.Data, s.Bytes)
 		}
@@ -196,7 +197,7 @@ func (b *Batch) Reserve(sizes []ColumnSize) {
 	for _, c := range b.cols {
 		if !c.fitted {
 			c.Bools, c.Ints, c.Floats = fit(c.Bools, 0), fit(c.Ints, 0), fit(c.Floats, 0)
-			c.Ends, c.Data, c.RowIDs = fit(c.Ends, 0), fit(c.Data, 0), fit(c.RowIDs, 0)
+			c.Ends, c.Ends64, c.Data, c.RowIDs = fit(c.Ends, 0), nil, fit(c.Data, 0), fit(c.RowIDs, 0)
 		}
 		c.fitted = false
 	}
@@ -242,7 +243,10 @@ func (b *Batch) Reset() {
 	b.restLater, b.restEntries = b.restLater[:0], b.restEntries[:0]
 }
 
-const maxRetainedBytes = 256 << 20
+const (
+	maxRetainedBytes = 256 << 20
+	maxPooledColumns = 2 * defaultMaxColumns
+)
 
 // Retained returns the capacity in bytes of the row and column buffers,
 // including those kept across a Reset.
@@ -254,8 +258,18 @@ func (b *Batch) Retained() int {
 	return retained
 }
 
+func (b *Batch) hasEnds64() bool {
+	for _, c := range b.cols {
+		if c.Ends64 != nil {
+			return true
+		}
+	}
+
+	return false
+}
+
 var batchPool = mem.Pool[Batch]{Reset: func(b *Batch) bool {
-	if b.Retained() > maxRetainedBytes || len(b.cols) > 2*b.opts.MaxColumns {
+	if b.Retained() > maxRetainedBytes || len(b.cols) > min(2*b.opts.MaxColumns, maxPooledColumns) || b.hasEnds64() {
 		return false
 	}
 	b.Reset()
@@ -331,7 +345,7 @@ func (b *Batch) gather(f *Field, row int) *Column {
 	vc.place(row)
 	vc.Data, _ = variant.BeginArray(vc.Data)
 	vc.Data = append(vc.Data, b.elem...)
-	vc.Ends = append(vc.Ends, uint32(len(vc.Data)))
+	vc.appendEnd(len(vc.Data))
 	f.last, f.gathered = vc, true
 
 	return vc
@@ -341,7 +355,7 @@ func (b *Batch) gather(f *Field, row int) *Column {
 func closeArray(vc *Column) {
 	last := vc.Count - 1
 	vc.Data = variant.End(vc.Data, int(vc.start(last))+arrayHeader)
-	vc.Ends[last] = uint32(len(vc.Data))
+	vc.setLastEnd(len(vc.Data))
 }
 
 // arrayHeader is the bytes of an array's tag and length.
@@ -460,7 +474,7 @@ func (b *Batch) addText(text []byte, ts, since int64) bool {
 	b.seq++
 	c := b.put(b.field(RawPath), vec.KindString)
 	c.Data = append(c.Data, text...)
-	c.Ends = append(c.Ends, uint32(len(c.Data)))
+	c.appendEnd(len(c.Data))
 	b.Times = append(b.Times, ts)
 	b.Bytes += len(text)
 	b.Rows++
@@ -523,7 +537,7 @@ func (b *Batch) endRow(ts, since int64, size int) bool {
 		b.rest = variant.End(b.rest, b.restMark)
 		c := b.put(b.field(RestPath), vec.KindVariant)
 		c.Data = append(c.Data, b.rest...)
-		c.Ends = append(c.Ends, uint32(len(c.Data)))
+		c.appendEnd(len(c.Data))
 		b.rest, b.restMark = b.rest[:0], 0
 	}
 	b.Times = append(b.Times, ts)

@@ -32,6 +32,7 @@ type sortScratch struct {
 	floats []float64
 	bools  []uint8
 	ends   []uint32
+	ends64 []uint64
 	data   []byte
 	times  []int64
 	ids    []uint32
@@ -52,7 +53,7 @@ type headID struct {
 // reserve gives the buffers that hold one column at a time the room of the
 // largest column of b, so that none of them grows while the rows move.
 func (s *sortScratch) reserve(b *Batch) {
-	var data, strs, ints, floats, bools, sparse int
+	var data, strs, strs64, ints, floats, bools, sparse int
 	for _, c := range b.cols {
 		switch c.Kind {
 		case vec.KindBool:
@@ -63,6 +64,9 @@ func (s *sortScratch) reserve(b *Batch) {
 			floats = max(floats, c.Count)
 		case vec.KindString, vec.KindVariant:
 			data, strs = max(data, len(c.Data)), max(strs, c.Count)
+			if c.Ends64 != nil {
+				strs64 = max(strs64, c.Count)
+			}
 		}
 		if c.Count < b.Rows {
 			sparse = max(sparse, c.Count)
@@ -73,6 +77,9 @@ func (s *sortScratch) reserve(b *Batch) {
 	}
 	if cap(s.ends) < strs {
 		s.ends = make([]uint32, 0, strs)
+	}
+	if cap(s.ends64) < strs64 {
+		s.ends64 = make([]uint64, 0, strs64)
 	}
 	if cap(s.ints) < ints {
 		s.ints = make([]int64, 0, ints)
@@ -513,7 +520,7 @@ func (b *Batch) permuteRuns() bool {
 			continue
 		}
 		whole := !c.Sparse && c.Count == n
-		s.rows, s.bools, s.ints, s.floats, s.data, s.ends = s.rows[:0], s.bools[:0], s.ints[:0], s.floats[:0], s.data[:0], s.ends[:0]
+		s.rows, s.bools, s.ints, s.floats, s.data, s.ends, s.ends64 = s.rows[:0], s.bools[:0], s.ints[:0], s.floats[:0], s.data[:0], s.ends[:0], s.ends64[:0]
 		at := 0
 		for _, r := range s.runs {
 			// first and end bound the values whose rows are in the run.
@@ -539,10 +546,18 @@ func (b *Batch) permuteRuns() bool {
 				s.floats = append(s.floats, c.Floats[first:end]...)
 			case vec.KindString, vec.KindVariant:
 				start := c.start(first)
-				shift := uint32(len(s.data)) - start
-				s.data = append(s.data, c.Data[start:c.Ends[end-1]]...)
-				for _, e := range c.Ends[first:end] {
-					s.ends = append(s.ends, e+shift)
+				if c.Ends64 == nil {
+					shift := uint32(len(s.data)) - uint32(start)
+					s.data = append(s.data, c.Data[start:c.Ends[end-1]]...)
+					for _, e := range c.Ends[first:end] {
+						s.ends = append(s.ends, e+shift)
+					}
+				} else {
+					shift := uint64(len(s.data)) - start
+					s.data = append(s.data, c.Data[start:c.Ends64[end-1]]...)
+					for _, e := range c.Ends64[first:end] {
+						s.ends64 = append(s.ends64, e+shift)
+					}
 				}
 			}
 		}
@@ -560,7 +575,11 @@ func (b *Batch) permuteRuns() bool {
 			copy(c.Floats, s.floats)
 		case vec.KindString, vec.KindVariant:
 			copy(c.Data, s.data)
-			copy(c.Ends, s.ends)
+			if c.Ends64 == nil {
+				copy(c.Ends, s.ends)
+			} else {
+				copy(c.Ends64, s.ends64)
+			}
 		}
 	}
 
@@ -651,13 +670,24 @@ func (b *Batch) permute() {
 			}
 			copy(c.Floats, s.floats)
 		case vec.KindString, vec.KindVariant:
-			s.data, s.ends = s.data[:0], s.ends[:0]
-			for _, i := range s.order {
-				s.data = append(s.data, c.Bytes(int(i))...)
-				s.ends = append(s.ends, uint32(len(s.data)))
+			s.data = s.data[:0]
+			if c.Ends64 == nil {
+				s.ends = s.ends[:0]
+				for _, i := range s.order {
+					s.data = append(s.data, c.Bytes(int(i))...)
+					s.ends = append(s.ends, uint32(len(s.data)))
+				}
+				copy(c.Data, s.data)
+				copy(c.Ends, s.ends)
+			} else {
+				s.ends64 = s.ends64[:0]
+				for _, i := range s.order {
+					s.data = append(s.data, c.Bytes(int(i))...)
+					s.ends64 = append(s.ends64, uint64(len(s.data)))
+				}
+				copy(c.Data, s.data)
+				copy(c.Ends64, s.ends64)
 			}
-			copy(c.Data, s.data)
-			copy(c.Ends, s.ends)
 		}
 	}
 }

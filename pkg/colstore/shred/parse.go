@@ -64,7 +64,7 @@ func (b *Batch) object(n *node, depth int) error {
 			if gathered {
 				closeArray(c)
 			} else {
-				c.Ends = append(c.Ends, uint32(len(c.Data)))
+				c.appendEnd(len(c.Data))
 			}
 		}
 
@@ -170,14 +170,14 @@ func (b *Batch) value(n *node, depth int) error {
 		col := b.put(n.cols, vec.KindString)
 		if escaped {
 			if col.Data, err = unescape(col.Data, s); err != nil {
-				col.Ends = append(col.Ends, uint32(len(col.Data)))
+				col.appendEnd(len(col.Data))
 
 				return b.syntax(err.Error())
 			}
 		} else {
 			col.Data = append(col.Data, s...)
 		}
-		col.Ends = append(col.Ends, uint32(len(col.Data)))
+		col.appendEnd(len(col.Data))
 
 		return nil
 	case '{', '[':
@@ -214,7 +214,7 @@ func (b *Batch) value(n *node, depth int) error {
 		case num.digits != nil:
 			col := b.put(n.cols, vec.KindVariant)
 			col.Data = variant.AppendNumber(col.Data, num.digits)
-			col.Ends = append(col.Ends, uint32(len(col.Data)))
+			col.appendEnd(len(col.Data))
 		case num.isInt:
 			col := b.put(n.cols, vec.KindInt)
 			col.Ints = append(col.Ints, num.i)
@@ -231,7 +231,7 @@ func (b *Batch) variantInto(n *node) error {
 	col := b.put(n.cols, vec.KindVariant)
 	var err error
 	col.Data, err = b.variantValue(col.Data, 0)
-	col.Ends = append(col.Ends, uint32(len(col.Data)))
+	col.appendEnd(len(col.Data))
 
 	return err
 }

@@ -103,7 +103,7 @@ func (c *Column) AppendFloats(row int, vals []float64) {
 func (c *Column) AppendBytes(row int, v []byte) {
 	c.placeRun(row, 1)
 	c.Data = append(c.Data, v...)
-	c.Ends = append(c.Ends, uint32(len(c.Data)))
+	c.appendEnd(len(c.Data))
 }
 
 // AppendByteRun appends payloads for the consecutive rows starting at row;
@@ -114,10 +114,20 @@ func (c *Column) AppendByteRun(row int, data []byte, offsets []uint32) {
 		return
 	}
 	c.placeRun(row, n)
-	shift := uint32(len(c.Data)) - offsets[0]
+	base := uint64(len(c.Data))
+	span := uint64(offsets[n] - offsets[0])
 	c.Data = append(c.Data, data[offsets[0]:offsets[n]]...)
+	if c.Ends64 == nil && base+span <= ends64Threshold {
+		shift := uint32(base) - offsets[0]
+		for _, end := range offsets[1:] {
+			c.Ends = append(c.Ends, end+shift)
+		}
+
+		return
+	}
+	off0 := uint64(offsets[0])
 	for _, end := range offsets[1:] {
-		c.Ends = append(c.Ends, end+shift)
+		c.appendEnd64(base + uint64(end) - off0)
 	}
 }
 
@@ -127,9 +137,16 @@ func (c *Column) AppendByteRun(row int, data []byte, offsets []uint32) {
 func (c *Column) ReserveRun(row, n, width int) []byte {
 	c.placeRun(row, n)
 	start := len(c.Data)
-	c.Data = slices.Grow(c.Data, n*width)[:start+n*width]
-	for end := start + width; end <= start+n*width; end += width {
-		c.Ends = append(c.Ends, uint32(end))
+	total := start + n*width
+	c.Data = slices.Grow(c.Data, n*width)[:total]
+	if c.Ends64 == nil && uint64(total) <= ends64Threshold {
+		for end := start + width; end <= total; end += width {
+			c.Ends = append(c.Ends, uint32(end))
+		}
+	} else {
+		for end := start + width; end <= total; end += width {
+			c.appendEnd64(uint64(end))
+		}
 	}
 
 	return c.Data[start:]
@@ -167,14 +184,22 @@ func (b *Batch) CopyRows(dst *Batch, from, to int) {
 		case vec.KindFloat:
 			out.Floats = append(out.Floats, c.Floats[first:end]...)
 		case vec.KindString, vec.KindVariant:
-			if len(c.Ends) == 0 {
+			if !c.HasPayloads() {
 				continue
 			}
 			start := c.start(first)
-			shift := uint32(len(out.Data)) - start
-			out.Data = append(out.Data, c.Data[start:c.Ends[end-1]]...)
-			for _, e := range c.Ends[first:end] {
-				out.Ends = append(out.Ends, e+shift)
+			srcEnd := c.End(end - 1)
+			base := uint64(len(out.Data))
+			out.Data = append(out.Data, c.Data[start:srcEnd]...)
+			if c.Ends64 == nil && out.Ends64 == nil && base+(srcEnd-start) <= ends64Threshold {
+				shift := uint32(base - start)
+				for _, e := range c.Ends[first:end] {
+					out.Ends = append(out.Ends, e+shift)
+				}
+			} else {
+				for i := first; i < end; i++ {
+					out.appendEnd64(base + (c.End(i) - start))
+				}
 			}
 		}
 	}
@@ -195,6 +220,7 @@ type splitCol struct {
 	floats []float64
 	bools  []uint8
 	ends   []uint32
+	ends64 []uint64
 	data   []byte
 }
 
@@ -240,6 +266,7 @@ func (b *Batch) SplitHead(n int, fn func(*Batch) error) error {
 			floats: c.Floats,
 			bools:  c.Bools,
 			ends:   c.Ends,
+			ends64: c.Ends64,
 			data:   c.Data,
 		})
 		c.Count = k
@@ -250,6 +277,9 @@ func (b *Batch) SplitHead(n int, fn func(*Batch) error) error {
 			c.Floats = c.Floats[:0]
 			c.Bools = c.Bools[:0]
 			c.Ends = c.Ends[:0]
+			if c.Ends64 != nil {
+				c.Ends64 = c.Ends64[:0]
+			}
 			c.Data = c.Data[:0]
 			c.lastRow = -1
 
@@ -275,7 +305,10 @@ func (b *Batch) SplitHead(n int, fn func(*Batch) error) error {
 		case vec.KindFloat:
 			c.Floats = c.Floats[:k]
 		case vec.KindString, vec.KindVariant:
-			if len(c.Ends) > 0 {
+			if len(c.Ends64) > 0 {
+				c.Ends64 = c.Ends64[:k]
+				c.Data = c.Data[:c.Ends64[k-1]]
+			} else if len(c.Ends) > 0 {
 				c.Ends = c.Ends[:k]
 				c.Data = c.Data[:c.Ends[k-1]]
 			}
@@ -336,7 +369,23 @@ func (b *Batch) SplitHead(n int, fn func(*Batch) error) error {
 			copy(s.floats[:remVals], s.floats[k:s.count])
 			c.Floats = s.floats[:remVals]
 		case vec.KindString, vec.KindVariant:
-			if len(s.ends) > 0 {
+			if len(s.ends64) > 0 {
+				var startOff uint64
+				if k > 0 {
+					startOff = s.ends64[k-1]
+				}
+				endOff := s.ends64[s.count-1]
+				dataLen := endOff - startOff
+				copy(s.data[:dataLen], s.data[startOff:endOff])
+				c.Data = s.data[:dataLen]
+				dstEnds := s.ends64[:remVals]
+				srcEnds := s.ends64[k:s.count]
+				for j, e := range srcEnds {
+					dstEnds[j] = e - startOff
+				}
+				c.Ends = nil
+				c.Ends64 = dstEnds
+			} else if len(s.ends) > 0 {
 				var startOff uint32
 				if k > 0 {
 					startOff = s.ends[k-1]
@@ -351,9 +400,11 @@ func (b *Batch) SplitHead(n int, fn func(*Batch) error) error {
 					dstEnds[j] = e - startOff
 				}
 				c.Ends = dstEnds
+				c.Ends64 = nil
 			} else {
 				c.Data = s.data[:0]
 				c.Ends = s.ends[:0]
+				c.Ends64 = nil
 			}
 		}
 	}

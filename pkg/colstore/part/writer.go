@@ -1917,7 +1917,7 @@ func (w *Writer) appendFlat(slot int, c *shred.Column, stride, lenOutliers int) 
 		w.ints = append(w.ints, int64(len(c.Bytes(i))))
 	}
 	w.block = appendInts(w.block, w.ints, &w.blobs, &w.e)
-	data := c.Data[:c.Ends[c.Count-1]]
+	data := c.Data[:c.DataEnd()]
 	w.valuesPaged = false
 	// Values that repeat are left to the general codec, which finds the
 	// repeats; packing cannot.

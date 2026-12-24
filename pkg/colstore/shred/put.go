@@ -130,7 +130,7 @@ func (b *Batch) PutString(f *Field, row int, s []byte) {
 	}
 	c := b.putAt(f, vec.KindString, row)
 	c.Data = append(c.Data, s...)
-	c.Ends = append(c.Ends, uint32(len(c.Data)))
+	c.appendEnd(len(c.Data))
 }
 
 //go:noinline
@@ -148,7 +148,7 @@ func (b *Batch) PutStr(f *Field, row int, s string) {
 	}
 	c := b.putAt(f, vec.KindString, row)
 	c.Data = append(c.Data, s...)
-	c.Ends = append(c.Ends, uint32(len(c.Data)))
+	c.appendEnd(len(c.Data))
 }
 
 //go:noinline
@@ -166,7 +166,7 @@ func (b *Batch) PutVariant(f *Field, row int, v []byte) {
 	}
 	c := b.putAt(f, vec.KindVariant, row)
 	c.Data = append(c.Data, v...)
-	c.Ends = append(c.Ends, uint32(len(c.Data)))
+	c.appendEnd(len(c.Data))
 }
 
 //go:noinline
@@ -182,14 +182,14 @@ func (b *Batch) gatherVariant(f *Field, row int, v []byte) {
 func (b *Batch) PutRest(row int, path, v []byte) {
 	b.restLater = variant.AppendKey(b.restLater, path)
 	b.restLater = append(b.restLater, v...)
-	b.restEntries = append(b.restEntries, restEntry{row: int32(row), end: uint32(len(b.restLater))})
+	b.restEntries = append(b.restEntries, restEntry{row: int32(row), end: uint64(len(b.restLater))})
 }
 
 // PutRestStr is PutRest for a string path without converting it to a byte slice.
 func (b *Batch) PutRestStr(row int, path string, v []byte) {
 	b.restLater = variant.AppendKeyStr(b.restLater, path)
 	b.restLater = append(b.restLater, v...)
-	b.restEntries = append(b.restEntries, restEntry{row: int32(row), end: uint32(len(b.restLater))})
+	b.restEntries = append(b.restEntries, restEntry{row: int32(row), end: uint64(len(b.restLater))})
 }
 
 // RollbackRow removes values placed on an uncommitted row via the Put methods.
@@ -216,7 +216,7 @@ func (b *Batch) RollbackRow(row int) {
 
 type restEntry struct {
 	row int32
-	end uint32
+	end uint64
 }
 
 // Gathered lists the paths for which a row since the last Reset kept
@@ -230,10 +230,10 @@ func (b *Batch) placeRest() {
 	}
 	type member struct {
 		row        int32
-		start, end uint32
+		start, end uint64
 	}
 	members := make([]member, len(b.restEntries))
-	start := uint32(0)
+	start := uint64(0)
 	for i, e := range b.restEntries {
 		members[i] = member{e.row, start, e.end}
 		start = e.end
@@ -249,7 +249,7 @@ func (b *Batch) placeRest() {
 			c.Data = append(c.Data, b.restLater[members[i].start:members[i].end]...)
 		}
 		c.Data = variant.End(c.Data, mark)
-		c.Ends = append(c.Ends, uint32(len(c.Data)))
+		c.appendEnd(len(c.Data))
 	}
 	b.restLater, b.restEntries = b.restLater[:0], b.restEntries[:0]
 }

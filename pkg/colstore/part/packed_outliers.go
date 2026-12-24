@@ -85,25 +85,49 @@ func modalLength(lens []int64) (stride, nonEmpty, lenOutliers int) {
 func packStrideInfo(c *shred.Column) (stride, lenOutliers int) {
 	cand, votes, nonEmpty, first := 0, 0, 0, 0
 	uniform := true
-	start := uint32(0)
-	for _, end := range c.Ends[:c.Count] {
-		n := int(end - start)
-		start = end
-		if n == 0 {
-			continue
+	if c.Ends64 == nil {
+		start := uint32(0)
+		for _, end := range c.Ends[:c.Count] {
+			n := int(end - start)
+			start = end
+			if n == 0 {
+				continue
+			}
+			nonEmpty++
+			if first == 0 {
+				first = n
+			} else if n != first {
+				uniform = false
+			}
+			if votes == 0 {
+				cand, votes = n, 1
+			} else if n == cand {
+				votes++
+			} else {
+				votes--
+			}
 		}
-		nonEmpty++
-		if first == 0 {
-			first = n
-		} else if n != first {
-			uniform = false
-		}
-		if votes == 0 {
-			cand, votes = n, 1
-		} else if n == cand {
-			votes++
-		} else {
-			votes--
+	} else {
+		start := uint64(0)
+		for _, end := range c.Ends64[:c.Count] {
+			n := int(end - start)
+			start = end
+			if n == 0 {
+				continue
+			}
+			nonEmpty++
+			if first == 0 {
+				first = n
+			} else if n != first {
+				uniform = false
+			}
+			if votes == 0 {
+				cand, votes = n, 1
+			} else if n == cand {
+				votes++
+			} else {
+				votes--
+			}
 		}
 	}
 	if nonEmpty < minPackedStrings || cand <= 0 {
@@ -115,12 +139,23 @@ func packStrideInfo(c *shred.Column) (stride, lenOutliers int) {
 	if nonEmpty > maxPackedSlots {
 		return 0, 0
 	}
-	start = 0
-	for _, end := range c.Ends[:c.Count] {
-		n := int(end - start)
-		start = end
-		if n > 0 && n != cand {
-			lenOutliers++
+	if c.Ends64 == nil {
+		start := uint32(0)
+		for _, end := range c.Ends[:c.Count] {
+			n := int(end - start)
+			start = end
+			if n > 0 && n != cand {
+				lenOutliers++
+			}
+		}
+	} else {
+		start := uint64(0)
+		for _, end := range c.Ends64[:c.Count] {
+			n := int(end - start)
+			start = end
+			if n > 0 && n != cand {
+				lenOutliers++
+			}
 		}
 	}
 	maxOut := maxPackedOutliers(nonEmpty)
