@@ -463,6 +463,13 @@ func (v *validator) expr(n Node, e Expr, in Schema, inLambdaArg bool, scope []*L
 		if x.Set == nil {
 			v.fail(n, "InSet without a set")
 		}
+	case *Lookup:
+		if x.Table == nil {
+			v.fail(n, "Lookup without a table")
+		}
+		if len(x.Keys) == 0 {
+			v.fail(n, "Lookup without keys")
+		}
 	case *Search:
 		if x.Pattern == "" {
 			v.fail(n, "empty search pattern")

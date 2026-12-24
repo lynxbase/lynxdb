@@ -1,6 +1,7 @@
 package opt
 
 import (
+	"maps"
 	"sort"
 	"strings"
 	"time"
@@ -52,10 +53,50 @@ func (s colSet) addCols(e ir.Expr) colSet {
 // columnPruning records on each scan the columns the plan above it reads,
 // when they are known.
 func columnPruning(root ir.Node) ir.Node {
-	return prune(root, nil)
+	return pruneNode(root, nil, nil)
 }
 
-func prune(n ir.Node, req colSet) ir.Node {
+type cteScope struct {
+	reqs   map[string]colSet
+	all    map[string]bool
+	used   map[string]bool
+	parent *cteScope
+}
+
+func (s *cteScope) record(name string, req colSet) {
+	for cur := s; cur != nil; cur = cur.parent {
+		set, ok := cur.reqs[name]
+		if !ok {
+			continue
+		}
+		cur.used[name] = true
+		if req.all() {
+			cur.all[name] = true
+			return
+		}
+		if cur.all[name] {
+			return
+		}
+		for c := range req {
+			set[c] = true
+		}
+		return
+	}
+}
+
+func pruneNode(n ir.Node, req colSet, scope *cteScope) ir.Node {
+	if scope != nil {
+		// Record CTERef column requirements inside any subqueries carried by n.
+		for _, e := range ir.NodeExprs(n) {
+			ir.WalkExpr(e, func(x ir.Expr) bool {
+				if sq, ok := x.(*ir.Subquery); ok && sq.Plan != nil {
+					pruneNode(sq.Plan, nil, scope)
+				}
+				return true
+			})
+		}
+	}
+
 	var in colSet
 	switch x := n.(type) {
 	case *ir.Scan:
@@ -71,6 +112,15 @@ func prune(n ir.Node, req colSet) ir.Node {
 		cp := *x
 		cp.Columns = cols
 		return &cp
+	case *ir.CTERef:
+		if scope != nil {
+			scope.record(x.Name, req)
+		}
+		return n
+	case *ir.With:
+		return pruneWith(x, req, scope)
+	case *ir.Join:
+		return pruneJoin(x, req, scope)
 	case *ir.Project:
 		switch {
 		case x.Drop:
@@ -137,10 +187,7 @@ func prune(n ir.Node, req colSet) ir.Node {
 			in = req
 		}
 	case *ir.Window:
-		// Prune columns through SQL ordered/bounded windows; leave legacy PPL
-		// eventstats/streamstats windows unpruned so existing PPL golden plans
-		// remain unchanged.
-		if !req.all() && (len(x.OrderBy) > 0 || x.Frame.Kind == ir.FrameBounds) {
+		if !req.all() {
 			for _, f := range x.Funcs {
 				delete(req, f.Name)
 			}
@@ -152,6 +199,20 @@ func prune(n ir.Node, req colSet) ir.Node {
 			}
 			for _, f := range x.Funcs {
 				req = req.addCols(f.Agg)
+			}
+			in = req
+		}
+	case *ir.FillNull:
+		if !req.all() {
+			if len(x.Fields) > 0 {
+				for _, f := range x.Fields {
+					if colOverlaps(req, f.Name) {
+						req = req.addCols(f.Expr)
+					}
+				}
+			}
+			if x.Default != nil {
+				req = req.addCols(x.Default)
 			}
 			in = req
 		}
@@ -217,7 +278,7 @@ func prune(n ir.Node, req colSet) ir.Node {
 	case 0:
 		return n
 	case 1:
-		pruned := prune(ins[0], in)
+		pruned := pruneNode(ins[0], in, scope)
 		if pruned == ins[0] {
 			return n
 		}
@@ -265,14 +326,11 @@ func prune(n ir.Node, req colSet) ir.Node {
 	if u, ok := n.(*ir.Union); ok && !req.all() {
 		var nins []ir.Node
 		for i, c := range ins {
-			branchReq := make(colSet, len(req)+1)
-			for k := range req {
-				branchReq[k] = true
-			}
+			branchReq := maps.Clone(req)
 			if u.Mode == ir.UnionByTime {
 				branchReq[ir.TimeColumn] = true
 			}
-			p := prune(c, branchReq)
+			p := pruneNode(c, branchReq, scope)
 			if p != c && nins == nil {
 				nins = make([]ir.Node, len(ins))
 				copy(nins, ins[:i])
@@ -288,7 +346,7 @@ func prune(n ir.Node, req colSet) ir.Node {
 	}
 	var nins []ir.Node
 	for i, c := range ins {
-		p := prune(c, nil)
+		p := pruneNode(c, nil, scope)
 		if p != c && nins == nil {
 			nins = make([]ir.Node, len(ins))
 			copy(nins, ins[:i])
@@ -301,6 +359,198 @@ func prune(n ir.Node, req colSet) ir.Node {
 		return n
 	}
 	return n.WithInputs(nins)
+}
+
+func pruneWith(w *ir.With, req colSet, parent *cteScope) ir.Node {
+	sc := &cteScope{
+		reqs:   make(map[string]colSet, len(w.CTEs)),
+		all:    make(map[string]bool, len(w.CTEs)),
+		used:   make(map[string]bool, len(w.CTEs)),
+		parent: parent,
+	}
+	for _, cte := range w.CTEs {
+		sc.reqs[cte.Name] = colSet{}
+	}
+	body := pruneNode(w.Body, req, sc)
+	changed := body != w.Body
+
+	ctes := make([]ir.NamedCTE, len(w.CTEs))
+	copy(ctes, w.CTEs)
+	var updatedSchemas map[string]ir.Schema
+	for i := len(ctes) - 1; i >= 0; i-- {
+		cte := ctes[i]
+		var cteReq colSet
+		if sc.used[cte.Name] && !sc.all[cte.Name] {
+			cteReq = sc.reqs[cte.Name]
+		}
+		np := pruneNode(cte.Plan, cteReq, sc)
+		if np != cte.Plan {
+			changed = true
+			oldSchema := cte.Plan.Schema()
+			newSchema := np.Schema()
+			if !sameSchema(oldSchema, newSchema) {
+				if updatedSchemas == nil {
+					updatedSchemas = make(map[string]ir.Schema)
+				}
+				updatedSchemas[cte.Name] = newSchema
+			}
+			ctes[i].Plan = np
+		}
+	}
+	if !changed {
+		return w
+	}
+	if len(updatedSchemas) > 0 {
+		body = updateCTERefSchemas(body, updatedSchemas)
+		for i := range ctes {
+			ctes[i].Plan = updateCTERefSchemas(ctes[i].Plan, updatedSchemas)
+		}
+	}
+	return &ir.With{CTEs: ctes, Body: body}
+}
+
+func sameSchema(a, b ir.Schema) bool {
+	if a.Open != b.Open || len(a.Columns) != len(b.Columns) {
+		return false
+	}
+	for i := range a.Columns {
+		if a.Columns[i] != b.Columns[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func updateCTERefSchemas(root ir.Node, updated map[string]ir.Schema) ir.Node {
+	return ir.Transform(root, func(n ir.Node) ir.Node {
+		if ref, ok := n.(*ir.CTERef); ok {
+			if s, found := updated[ref.Name]; found {
+				cp := *ref
+				cp.Out = s
+				return &cp
+			}
+		}
+		return ir.RewriteNodeExprs(n, func(e ir.Expr) ir.Expr {
+			if sq, ok := e.(*ir.Subquery); ok && sq.Plan != nil {
+				np := updateCTERefSchemas(sq.Plan, updated)
+				if np != sq.Plan {
+					cp := *sq
+					cp.Plan = np
+					return &cp
+				}
+			}
+			return e
+		})
+	})
+}
+
+func pruneJoin(j *ir.Join, req colSet, scope *cteScope) ir.Node {
+	if req.all() {
+		pl := pruneNode(j.Left, nil, scope)
+		pr := pruneNode(j.Right, nil, scope)
+		if pl == j.Left && pr == j.Right {
+			return j
+		}
+		return j.WithInputs([]ir.Node{pl, pr})
+	}
+	leftReq, rightReq := joinChildReqs(j, req)
+	pl := pruneNode(j.Left, leftReq, scope)
+	pr := pruneNode(j.Right, rightReq, scope)
+	if pl == j.Left && pr == j.Right {
+		return j
+	}
+	return j.WithInputs([]ir.Node{pl, pr})
+}
+
+func joinChildReqs(j *ir.Join, req colSet) (leftReq, rightReq colSet) {
+	ls, rs := j.Left.Schema(), j.Right.Schema()
+	lq, rq := j.LeftQualifier, j.RightQualifier
+
+	leftReq = colSet{}
+	rightReq = colSet{}
+
+	routeCol := func(c string) {
+		if j.Kind == ir.JoinSemi || j.Kind == ir.JoinAnti {
+			if leftReq != nil {
+				leftReq[c] = true
+			}
+			return
+		}
+		if lq != "" && lq != rq && hasObjectPrefix(c, lq) {
+			if leftReq != nil {
+				leftReq[c[len(lq)+1:]] = true
+			}
+			return
+		}
+		if rq != "" && rq != lq && hasObjectPrefix(c, rq) {
+			if rightReq != nil {
+				rightReq[c[len(rq)+1:]] = true
+			}
+			return
+		}
+		if lq != "" && c == lq {
+			leftReq = nil
+			return
+		}
+		if rq != "" && c == rq {
+			rightReq = nil
+			return
+		}
+		inL := ls.Open || schemaHasColOrChild(ls, c)
+		inR := rs.Open || schemaHasColOrChild(rs, c)
+		// Synthetic compiler.lookup columns (__lookup_*) come exclusively from
+		// Right's closed schema even when Left has an open schema.
+		if inL && inR && ls.Open && !rs.Open && strings.HasPrefix(c, "__lookup_") {
+			if _, ok := rs.Lookup(c); ok {
+				inL = false
+			}
+		}
+		if inL && leftReq != nil {
+			leftReq[c] = true
+		}
+		if inR && rightReq != nil {
+			rightReq[c] = true
+		}
+	}
+
+	for c := range req {
+		routeCol(c)
+	}
+	for _, k := range j.LeftKeys {
+		leftReq = leftReq.addCols(k)
+	}
+	for _, k := range j.RightKeys {
+		rightReq = rightReq.addCols(k)
+	}
+	if j.Cond != nil {
+		ir.WalkExpr(j.Cond, func(x ir.Expr) bool {
+			switch v := x.(type) {
+			case *ir.FieldRef:
+				routeCol(v.Name)
+			case *ir.Search:
+				if v.Field == "" {
+					leftReq = nil
+					rightReq = nil
+					return false
+				}
+				routeCol(v.Field)
+			}
+			return leftReq != nil || rightReq != nil
+		})
+	}
+	return leftReq, rightReq
+}
+
+func colOverlaps(req colSet, name string) bool {
+	if req[name] {
+		return true
+	}
+	for c := range req {
+		if hasObjectPrefix(c, name) || hasObjectPrefix(name, c) {
+			return true
+		}
+	}
+	return false
 }
 
 func colNeeded(req colSet, name string) bool {

@@ -187,9 +187,13 @@ type sexpr struct {
 	jsonGroup int
 	jsonOut   int
 	shred     *shredJSONPlan
+	// lookup, lookupCol, and lookupField configure an OpLookup node.
+	lookup *LookupTable
 	// Packed small fields to avoid alignment padding on every scalar node.
-	op   Op
-	kind vec.Kind
+	lookupCol   int32
+	lookupField bool
+	op          Op
+	kind        vec.Kind
 	// kinds is the set of kinds the expression can give, a bit per kind.
 	kinds uint8
 	// ints is set for a tree of integer columns, integer literals and
@@ -334,7 +338,7 @@ func compilePlanWithExt(ctx context.Context, snap *colstore.Snapshot, plan Node,
 				return nil, err
 			}
 			q.rowExprs = append(q.rowExprs, s)
-			isField := e.Expr.Op == OpColumn || (e.Expr.Op == OpJSONExtract && e.Expr.JSON != nil && e.Expr.JSON.AsVariant)
+			isField := e.Expr.Op == OpColumn || (e.Expr.Op == OpLookup && e.Expr.LookupField) || (e.Expr.Op == OpJSONExtract && e.Expr.JSON != nil && e.Expr.JSON.AsVariant)
 			q.names, q.fields = append(q.names, e.Name), append(q.fields, isField)
 		}
 	default:
@@ -1175,6 +1179,34 @@ func (q *query) scanExpr(e *Expr, depth int, readsObject bool) (*sexpr, error) {
 				if !e.Strict && arg.op == OpColumn && arg.kind == KindAny {
 					arg.kinds |= nullBit
 				}
+			}
+			s.args = append(s.args, arg)
+		}
+
+		return s, nil
+	}
+	if e.Op == OpLookup {
+		if e.Lookup == nil || len(e.Args) == 0 || len(e.Args) != e.Lookup.NumKeys() {
+			return nil, unsupported("invalid lookup expression")
+		}
+		if e.LookupCol != LookupMatchCol && (e.LookupCol < 0 || e.LookupCol >= e.Lookup.NumCols()) {
+			return nil, unsupported("invalid lookup column %d", e.LookupCol)
+		}
+		s := &sexpr{
+			op:          OpLookup,
+			lookup:      e.Lookup,
+			lookupCol:   int32(e.LookupCol),
+			lookupField: e.LookupField,
+			strict:      true,
+			depth:       depth,
+			slot:        q.slots,
+			kinds:       e.Lookup.ColKinds(e.LookupCol),
+		}
+		q.slots++
+		for i, a := range e.Args {
+			arg, err := q.scanExpr(a, depth+1+i, false)
+			if err != nil {
+				return nil, err
 			}
 			s.args = append(s.args, arg)
 		}

@@ -328,7 +328,7 @@ func isQueryConstExpr(e ir.Expr) bool {
 	switch x := e.(type) {
 	case *ir.Literal, *ir.RelativeTime:
 		return true
-	case *ir.FieldRef, *ir.LambdaParam, *ir.Lambda, *ir.Subquery, *ir.AggCall, *ir.Search, *ir.InSet:
+	case *ir.FieldRef, *ir.LambdaParam, *ir.Lambda, *ir.Subquery, *ir.AggCall, *ir.Search, *ir.InSet, *ir.Lookup:
 		return false
 	case *ir.Call:
 		if x.Func == nil || x.Func.Kind != ir.ScalarFunc || x.Func.Volatile {

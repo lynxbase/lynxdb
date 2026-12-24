@@ -73,7 +73,7 @@ func havingPred(e *Expr, in []string, slots, ids *int) (*hpred, error) {
 		return &hpred{op: e.Op, left: left, right: right, id: *ids - 1}, nil
 	}
 
-	if e.Op != OpFunc && e.Op != OpIsNull && e.Op != OpIsMissing {
+	if e.Op != OpFunc && e.Op != OpIsNull && e.Op != OpIsMissing && e.Op != OpLookup {
 		return nil, unsupported("filter over an aggregate")
 	}
 	// A function or presence test passes the rows it gives true for.

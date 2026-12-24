@@ -27,7 +27,15 @@ func (x *execution) countParts(snap *colstore.Snapshot) *countedParts {
 		return nil
 	}
 	e := ap.keys[0]
-	if e.op != OpColumn || (e.kind != KindAny && e.kind != vec.KindString) {
+	var lt *LookupTable
+	lookupCol := 0
+	keyCol := e
+	if e.op == OpLookup && len(e.args) == 1 && e.lookup != nil && ap.chart == nil {
+		lt = e.lookup
+		lookupCol = int(e.lookupCol)
+		keyCol = e.args[0]
+	}
+	if keyCol.op != OpColumn || (keyCol.kind != KindAny && keyCol.kind != vec.KindString) {
 		return nil
 	}
 	var c *countedParts
@@ -43,7 +51,7 @@ func (x *execution) countParts(snap *colstore.Snapshot) *countedParts {
 			continue
 		}
 		var counts *part.Counts
-		if id, ok := h.PathID(q.paths[e.path]); ok {
+		if id, ok := h.PathID(q.paths[keyCol.path]); ok {
 			if counts, ok = h.Counts(id); !ok {
 				continue
 			}
@@ -69,6 +77,18 @@ func (x *execution) countParts(snap *colstore.Snapshot) *countedParts {
 				if i&1023 == 0 && x.check() != nil {
 					return nil
 				}
+				if lt != nil {
+					outVal := lt.LookupString(lookupCol, v)
+					if outVal.IsNull() {
+						missing += counts.Rows[i]
+
+						continue
+					}
+					a.s.key = appendSingleKey(a.s.key[:0], outVal)
+					a.addRows(a.s.key, counts.Rows[i])
+
+					continue
+				}
 				a.s.key = appendKeyBytes(a.s.key[:0], tagString, v, true)
 				a.addRows(a.s.key, counts.Rows[i])
 			}
@@ -80,6 +100,21 @@ func (x *execution) countParts(snap *colstore.Snapshot) *countedParts {
 	}
 
 	return c
+}
+
+func appendSingleKey(dst []byte, v Value) []byte {
+	switch v.Kind {
+	case vec.KindBool:
+		return appendKeyBool(dst, v.Bool)
+	case vec.KindInt:
+		return appendKeyInt(dst, v.Int)
+	case vec.KindFloat:
+		return appendKeyFloat(dst, v.Float)
+	case vec.KindString, vec.KindVariant:
+		return appendKeyBytes(dst, bytesTag(v.Kind), v.Bytes, true)
+	}
+
+	return append(dst, tagNull)
 }
 
 // addRows adds rows to the group of key.

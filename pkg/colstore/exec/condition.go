@@ -10,7 +10,7 @@ import (
 // condition returns bytes that two filters share only when they pass the
 // same rows, or false for a filter with a function, which has no name.
 func condition(dst []byte, e *Expr) ([]byte, bool) {
-	if e.Op == OpFunc || e.Op == OpInSet {
+	if e.Op == OpFunc || e.Op == OpInSet || e.Op == OpLookup {
 		return dst, false
 	}
 	dst = append(dst, byte(e.Op), byte(e.Kind), byte(e.Value.Kind), 0)

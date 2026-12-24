@@ -31,6 +31,10 @@ type rule struct {
 
 var rules = [...]rule{
 	{"fold-constants", foldConstants},
+	{"push-filter-below-project", pushFilterBelowProject},
+	{"push-filter-below-rename", pushFilterBelowRename},
+	{"push-filter-below-compute", pushFilterBelowCompute},
+	{"push-filter-below-join", pushFilterBelowJoin},
 	{"push-filter-below-dedup", pushFilterBelowDedup},
 	{"dedup-count-to-dc", dedupCountToDC},
 	{"merge-filters", mergeFilters},
@@ -145,7 +149,7 @@ func hasFoldable(e ir.Expr) bool {
 // that is not already a literal.
 func foldable(e ir.Expr) bool {
 	switch x := e.(type) {
-	case *ir.Literal, *ir.FieldRef, *ir.LambdaParam, *ir.Lambda, *ir.Subquery, *ir.AggCall, *ir.Search, *ir.RelativeTime:
+	case *ir.Literal, *ir.FieldRef, *ir.LambdaParam, *ir.Lambda, *ir.Subquery, *ir.AggCall, *ir.Search, *ir.RelativeTime, *ir.InSet, *ir.Lookup:
 		return false
 	case *ir.Call:
 		if !x.Func.Foldable() {

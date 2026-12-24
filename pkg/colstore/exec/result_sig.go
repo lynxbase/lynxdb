@@ -194,7 +194,7 @@ func appendCanonicalExpr(dst []byte, e *Expr) ([]byte, bool) {
 		return append(dst, 0), true
 	}
 	switch e.Op {
-	case OpInSet, OpTotal, opPlace, opShredJSON:
+	case OpInSet, OpTotal, opPlace, opShredJSON, OpLookup:
 		return dst, false
 	case OpFunc:
 		if e.Name == "" {
@@ -290,7 +290,7 @@ func appendCanonicalSExpr(dst []byte, q *query, s *sexpr) ([]byte, bool) {
 		return append(dst, 0), true
 	}
 	switch s.op {
-	case OpInSet, OpTotal, opPlace:
+	case OpInSet, OpTotal, opPlace, OpLookup:
 		return dst, false
 	case OpFunc:
 		if s.name == "" {
