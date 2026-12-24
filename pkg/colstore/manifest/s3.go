@@ -107,6 +107,7 @@ type S3Store struct {
 	gcSeq       uint64
 	nextRunID   uint64
 	live        map[string]orderedPart
+	sidecarRefs map[string]int
 	nextOrder   int
 	pendingGC   map[string]RetiredEntry
 	pinnedKeys  map[string]int
@@ -177,6 +178,7 @@ func NewS3Store(opts S3Options) *S3Store {
 		memPool:             opts.MemPool,
 		onFenced:            opts.OnFenced,
 		live:                make(map[string]orderedPart),
+		sidecarRefs:         make(map[string]int),
 		pendingGC:           make(map[string]RetiredEntry),
 		nextRunID:           1,
 	}
@@ -498,10 +500,14 @@ func (s *S3Store) loadSnapshotLocked(snap Snapshot, ckptSeq uint64) {
 	s.nextRunID = max(snap.NextRunID, 1)
 	if !s.readOnly {
 		s.live = make(map[string]orderedPart, len(snap.Parts))
+		s.sidecarRefs = make(map[string]int)
 		s.nextOrder = 0
 		for _, p := range snap.Parts {
 			s.nextOrder++
 			s.live[p.Key] = orderedPart{entry: p, order: s.nextOrder}
+			if p.BlobSidecar != nil && p.BlobSidecar.Name != "" {
+				s.sidecarRefs[p.BlobSidecar.Name]++
+			}
 		}
 		s.pendingGC = make(map[string]RetiredEntry, len(snap.PendingGC))
 		for _, r := range snap.PendingGC {
@@ -663,13 +669,46 @@ func (s *S3Store) applyCommittedLocked(rec *DeltaRecord) {
 	s.gcSeq = rec.GCWatermarkSeq
 	s.nextRunID = rec.NextRunID
 	for _, p := range rec.Add {
+		if prev, exists := s.live[p.Key]; exists && prev.entry.BlobSidecar != nil && prev.entry.BlobSidecar.Name != "" {
+			name := prev.entry.BlobSidecar.Name
+			if s.sidecarRefs[name] <= 1 {
+				delete(s.sidecarRefs, name)
+			} else {
+				s.sidecarRefs[name]--
+			}
+		}
 		s.nextOrder++
 		s.live[p.Key] = orderedPart{entry: p, order: s.nextOrder}
+		if p.BlobSidecar != nil && p.BlobSidecar.Name != "" {
+			if s.sidecarRefs == nil {
+				s.sidecarRefs = make(map[string]int)
+			}
+			s.sidecarRefs[p.BlobSidecar.Name]++
+			delete(s.pendingGC, p.BlobSidecar.Name)
+		}
 	}
 	for _, r := range rec.Remove {
+		old, existed := s.live[r.Key]
 		delete(s.live, r.Key)
 		if r.Location == LocationS3 {
 			s.pendingGC[r.Key] = r
+		}
+		if existed && old.entry.BlobSidecar != nil && old.entry.BlobSidecar.Name != "" {
+			name := old.entry.BlobSidecar.Name
+			if s.sidecarRefs[name] <= 1 {
+				delete(s.sidecarRefs, name)
+				if r.Location == LocationS3 {
+					s.pendingGC[name] = RetiredEntry{
+						Key:          name,
+						Location:     LocationS3,
+						Size:         old.entry.BlobSidecar.Size,
+						RetiredAtMs:  r.RetiredAtMs,
+						RetiredAtSeq: r.RetiredAtSeq,
+					}
+				}
+			} else {
+				s.sidecarRefs[name]--
+			}
 		}
 	}
 	for _, k := range rec.PurgedGCKeys {
@@ -943,9 +982,10 @@ type manifestState struct {
 	walSeq     uint64
 	gcSeq      uint64
 	nextRunID  uint64
-	parts      []PartEntry
-	liveIdx    map[string]int
-	hasDead    bool
+	parts       []PartEntry
+	liveIdx     map[string]int
+	sidecarRefs map[string]int
+	hasDead     bool
 	pendingGC  map[string]RetiredEntry
 	extensions []Extension
 }
@@ -958,6 +998,7 @@ func newManifestState() *manifestState {
 
 func (m *manifestState) applyCheckpoint(rec *DeltaRecord) {
 	m.liveIdx = nil
+	m.sidecarRefs = nil
 	m.hasDead = false
 	m.parts = rec.Add
 	m.seq = rec.Seq
@@ -968,6 +1009,12 @@ func (m *manifestState) applyCheckpoint(rec *DeltaRecord) {
 	for i := range m.parts {
 		if m.parts[i].Run >= m.nextRunID {
 			m.nextRunID = m.parts[i].Run + 1
+		}
+		if bs := m.parts[i].BlobSidecar; bs != nil && bs.Name != "" {
+			if m.sidecarRefs == nil {
+				m.sidecarRefs = make(map[string]int)
+			}
+			m.sidecarRefs[bs.Name]++
 		}
 	}
 	if len(rec.PendingGC) > 0 {
@@ -1019,17 +1066,33 @@ func (m *manifestState) applyDelta(rec *DeltaRecord) error {
 	}
 	for _, p := range rec.Add {
 		if prev, exists := m.liveIdx[p.Key]; exists {
+			if oldBS := m.parts[prev].BlobSidecar; oldBS != nil && oldBS.Name != "" {
+				if m.sidecarRefs[oldBS.Name] <= 1 {
+					delete(m.sidecarRefs, oldBS.Name)
+				} else {
+					m.sidecarRefs[oldBS.Name]--
+				}
+			}
 			m.parts[prev].Key = ""
 			m.hasDead = true
 		}
 		m.liveIdx[p.Key] = len(m.parts)
 		m.parts = append(m.parts, p)
+		if p.BlobSidecar != nil && p.BlobSidecar.Name != "" {
+			if m.sidecarRefs == nil {
+				m.sidecarRefs = make(map[string]int)
+			}
+			m.sidecarRefs[p.BlobSidecar.Name]++
+			delete(m.pendingGC, p.BlobSidecar.Name)
+		}
 		if p.Run >= m.nextRunID {
 			m.nextRunID = p.Run + 1
 		}
 	}
 	for _, r := range rec.Remove {
+		var oldBS *BlobSidecarRef
 		if idx, ok := m.liveIdx[r.Key]; ok {
+			oldBS = m.parts[idx].BlobSidecar
 			m.parts[idx].Key = ""
 			delete(m.liveIdx, r.Key)
 			m.hasDead = true
@@ -1039,6 +1102,25 @@ func (m *manifestState) applyDelta(rec *DeltaRecord) error {
 				m.pendingGC = make(map[string]RetiredEntry)
 			}
 			m.pendingGC[r.Key] = r
+		}
+		if oldBS != nil && oldBS.Name != "" {
+			if m.sidecarRefs[oldBS.Name] <= 1 {
+				delete(m.sidecarRefs, oldBS.Name)
+				if r.Location == LocationS3 {
+					if m.pendingGC == nil {
+						m.pendingGC = make(map[string]RetiredEntry)
+					}
+					m.pendingGC[oldBS.Name] = RetiredEntry{
+						Key:          oldBS.Name,
+						Location:     LocationS3,
+						Size:         oldBS.Size,
+						RetiredAtMs:  r.RetiredAtMs,
+						RetiredAtSeq: r.RetiredAtSeq,
+					}
+				}
+			} else {
+				m.sidecarRefs[oldBS.Name]--
+			}
 		}
 	}
 	for _, k := range rec.PurgedGCKeys {

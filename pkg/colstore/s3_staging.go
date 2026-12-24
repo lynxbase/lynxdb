@@ -697,10 +697,28 @@ func (d *Dir) commitS3WithWALAndLedger(add []*PartFile, remove []*Handle, walFn 
 	}
 
 	s3Entries := make([]manifest.PartEntry, len(add))
+	var stagedSidecarPaths []string
 	for i, pf := range add {
 		entry, ierr := inspectLocalPartFile(pf.tmp, pf.name, manifest.LocationS3, pf.Meta)
 		if ierr != nil {
 			return nil, ierr
+		}
+		if entry.BlobSidecar != nil && entry.BlobSidecar.Name != "" {
+			localSidecar := filepath.Join(filepath.Dir(pf.tmp), filepath.Base(entry.BlobSidecar.Name))
+			if st, serr := os.Stat(localSidecar); serr == nil {
+				sidecarKey := entry.BlobSidecar.Name
+				if !strings.Contains(sidecarKey, "/") {
+					sidecarKey = d.partsPrefix() + sidecarKey
+				}
+				if _, _, uerr := d.uploadFile(ctx, sidecarKey, localSidecar, st.Size()); uerr != nil {
+					if objstore.IsUnavailable(uerr) {
+						return nil, fmt.Errorf("%w: %w", ErrS3Unavailable, uerr)
+					}
+					return nil, uerr
+				}
+				entry.BlobSidecar.Name = sidecarKey
+				stagedSidecarPaths = append(stagedSidecarPaths, localSidecar)
+			}
 		}
 		s3Key := manifest.FormatPartKey(d.partsPrefix())
 		meta, shaSum, uerr := d.uploadFile(ctx, s3Key, pf.tmp, pf.size)
@@ -896,6 +914,9 @@ func (d *Dir) commitS3WithWALAndLedger(add []*PartFile, remove []*Handle, walFn 
 
 	for _, pf := range add {
 		_ = os.Remove(pf.tmp)
+	}
+	for _, sp := range stagedSidecarPaths {
+		_ = os.Remove(sp)
 	}
 	written := &d.flushed
 	if len(remove) > 0 {

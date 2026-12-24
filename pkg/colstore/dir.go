@@ -359,12 +359,18 @@ func OpenDirWithOptions(path string, opts DirOptions) (*Dir, error) {
 		liveNames = make(map[string]struct{}, len(snap.Parts))
 		for i := range snap.Parts {
 			liveNames[snap.Parts[i].Key] = struct{}{}
+			if bs := snap.Parts[i].BlobSidecar; bs != nil && bs.Name != "" {
+				liveNames[filepath.Base(bs.Name)] = struct{}{}
+			}
 		}
 	} else {
 		liveLoc = make(map[string]manifest.Location, len(snap.Parts))
 		for i := range snap.Parts {
 			pe := &snap.Parts[i]
 			liveLoc[pe.Key] = pe.Location
+			if bs := pe.BlobSidecar; bs != nil && bs.Name != "" {
+				liveLoc[filepath.Base(bs.Name)] = pe.Location
+			}
 		}
 	}
 
@@ -381,7 +387,7 @@ func OpenDirWithOptions(path string, opts DirOptions) (*Dir, error) {
 	var staleHot []string
 	for _, e := range entries {
 		name := e.Name()
-		if !strings.HasSuffix(name, partSuffix) && !strings.HasSuffix(name, tmpSuffix) {
+		if !strings.HasSuffix(name, partSuffix) && !strings.HasSuffix(name, part.BlobSidecarSuffix) && !strings.HasSuffix(name, tmpSuffix) {
 			continue
 		}
 		d.skipID(name)
@@ -726,6 +732,53 @@ func (d *Dir) uploadFile(ctx context.Context, key, srcPath string, size int64) (
 	return StreamUploadPartFile(ctx, d.objStore, key, srcPath, size, d.uploadPool)
 }
 
+// remoteSidecarSource adapts a remote part.PartSource to also implement
+// part.BlobSidecarOpener so external .lxblob sidecars open lazily through
+// Dir.openRemoteSource on the first cold blob read.
+type remoteSidecarSource struct {
+	part.PartSource
+	open func(entry manifest.PartEntry) part.PartSource
+}
+
+func (s *remoteSidecarSource) PinSectionClass(ctx context.Context, off, length int64, class objstore.PriorityClass) (part.SectionView, error) {
+	if cs, ok := s.PartSource.(part.ClassPartSource); ok {
+		return cs.PinSectionClass(ctx, off, length, class)
+	}
+
+	return s.PartSource.PinRange(ctx, off, length)
+}
+
+func (s *remoteSidecarSource) PrefetchSectionClass(ctx context.Context, ranges []part.ByteRange, class objstore.PriorityClass) {
+	if cs, ok := s.PartSource.(part.ClassPartSource); ok {
+		cs.PrefetchSectionClass(ctx, ranges, class)
+
+		return
+	}
+	s.PartSource.PrefetchRanges(ctx, ranges)
+}
+
+func (s *remoteSidecarSource) InvalidateRange(off, length int64) {
+	if inv, ok := s.PartSource.(part.RangeInvalidator); ok {
+		inv.InvalidateRange(off, length)
+	}
+}
+
+func (s *remoteSidecarSource) OpenBlobSidecar(_ context.Context, ref part.BlobSidecarRef) (part.PartSource, error) {
+	if s.open == nil {
+		return nil, ErrS3Unavailable
+	}
+	src := s.open(manifest.PartEntry{
+		Key:      ref.Name,
+		Size:     ref.Size,
+		Location: manifest.LocationS3,
+	})
+	if src == nil {
+		return nil, ErrS3Unavailable
+	}
+
+	return src, nil
+}
+
 // newRemoteHandle builds a lazy Handle backed by OpenRemoteSource +
 // part.OpenSource with 0 S3 GETs until first query selection.
 func (d *Dir) newRemoteHandle(entry manifest.PartEntry) (*Handle, *partFileRef) {
@@ -739,7 +792,13 @@ func (d *Dir) newRemoteHandle(entry manifest.PartEntry) (*Handle, *partFileRef) 
 		if src == nil {
 			return nil, ErrS3Unavailable
 		}
-		p, err := part.OpenSource(ctx, src, ManifestTailHint(entry))
+		openSrc := src
+		if entry.BlobSidecar != nil && entry.BlobSidecar.Name != "" {
+			if _, ok := src.(part.BlobSidecarOpener); !ok {
+				openSrc = &remoteSidecarSource{PartSource: src, open: d.openRemoteSource}
+			}
+		}
+		p, err := part.OpenSource(ctx, openSrc, ManifestTailHint(entry))
 		if err != nil {
 			_ = src.Close()
 			return nil, err
@@ -1013,25 +1072,35 @@ func buildPartEntry(name string, loc manifest.Location, meta PartMeta, p *part.P
 		}
 	}
 
+	var blobSidecar *manifest.BlobSidecarRef
+	if bs, ok := p.BlobSidecar(); ok {
+		blobSidecar = &manifest.BlobSidecarRef{
+			Name:         bs.Name,
+			Size:         bs.Size,
+			SHA256Prefix: bs.SHA256Prefix,
+		}
+	}
+
 	return manifest.PartEntry{
-		PartID:    id,
-		Key:       name,
-		Location:  loc,
-		Size:      size,
-		Run:       meta.Run,
-		Tier:      meta.Tier,
-		Partition: meta.Partition,
-		Rows:      p.Rows,
-		RawBytes:  p.RawBytes,
-		MinTime:   p.MinTime,
-		MaxTime:   p.MaxTime,
+		PartID:      id,
+		Key:         name,
+		Location:    loc,
+		Size:        size,
+		Run:         meta.Run,
+		Tier:        meta.Tier,
+		Partition:   meta.Partition,
+		Rows:        p.Rows,
+		RawBytes:    p.RawBytes,
+		MinTime:     p.MinTime,
+		MaxTime:     p.MaxTime,
 		Tail: manifest.TailHint{
 			FooterOff: uint64(max(0, th.FooterOff)),
 			FooterLen: uint64(max(0, th.FooterLen)),
 			DirsOff:   p.DirsOff(),
 			DirsLen:   p.DirsLen(),
 		},
-		KeyBounds: kb,
+		KeyBounds:   kb,
+		BlobSidecar: blobSidecar,
 	}
 }
 
@@ -1074,9 +1143,21 @@ type localMMapSource struct {
 	blocks mmap.MMap
 	policy part.IOPolicy
 	advise bool
+	dir    string
 }
 
-var _ part.DirectPartSource = (*localMMapSource)(nil)
+var (
+	_ part.DirectPartSource  = (*localMMapSource)(nil)
+	_ part.BlobSidecarOpener = (*localMMapSource)(nil)
+)
+
+func (s *localMMapSource) OpenBlobSidecar(_ context.Context, ref part.BlobSidecarRef) (part.PartSource, error) {
+	if s.dir == "" || ref.Name == "" {
+		return nil, part.ErrCorrupt
+	}
+
+	return part.OpenLocalBlobSidecar(filepath.Join(s.dir, filepath.Base(ref.Name)), ref.Name)
+}
 
 func (s *localMMapSource) ID() part.PartID         { return s.id }
 func (s *localMMapSource) Size() int64             { return int64(len(s.data)) }
@@ -1309,6 +1390,7 @@ func (d *Dir) openAt(name string, loc manifest.Location, meta PartMeta) (*Handle
 		blocks: blocks,
 		policy: part.LocalIOPolicy(),
 		advise: readAdvice,
+		dir:    d.dirForLocation(loc),
 	}
 	p, err := part.OpenSource(context.Background(), src, hint)
 	if err != nil {
