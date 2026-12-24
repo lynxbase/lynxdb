@@ -191,16 +191,14 @@ func TestHandler_LogsRefusesOtherContentTypes(t *testing.T) {
 	}
 }
 
-func TestHandler_TracesAndMetricsAreNotFound(t *testing.T) {
-	for _, path := range []string{"/v1/traces", "/v1/metrics"} {
-		for _, contentType := range []string{"application/x-protobuf", "application/json"} {
-			r := newTestReceiver(t, new([]capturedBatch))
+func TestHandler_MetricsIsNotFound(t *testing.T) {
+	for _, contentType := range []string{"application/x-protobuf", "application/json"} {
+		r := newTestReceiver(t, new([]capturedBatch))
 
-			rr := post(r, path, contentType, []byte(`{}`))
+		rr := post(r, "/v1/metrics", contentType, []byte(`{}`))
 
-			if rr.Code != http.StatusNotFound {
-				t.Errorf("%s (%s): status = %d, want 404", path, contentType, rr.Code)
-			}
+		if rr.Code != http.StatusNotFound {
+			t.Errorf("/v1/metrics (%s): status = %d, want 404", contentType, rr.Code)
 		}
 	}
 }

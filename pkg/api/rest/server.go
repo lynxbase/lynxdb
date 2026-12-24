@@ -28,6 +28,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/colstore/wal"
 	"github.com/lynxbase/lynxdb/pkg/config"
 	"github.com/lynxbase/lynxdb/pkg/database"
+	"github.com/lynxbase/lynxdb/pkg/engine/columnar"
 	"github.com/lynxbase/lynxdb/pkg/event"
 	"github.com/lynxbase/lynxdb/pkg/ingest/limits"
 	"github.com/lynxbase/lynxdb/pkg/ingest/receiver/eshttp"
@@ -79,6 +80,7 @@ type Server struct {
 	syslogReceiver         *syslogrecv.Receiver
 	otlpHTTPReceiver       *otlphttp.Receiver
 	otlpGRPCReceiver       *otlpgrpc.Receiver
+	defaultTracesIndex     atomic.Pointer[string]
 	esHandshake            *eshttp.Handshake
 	esStubs                *eshttp.Stubs
 	promMetrics            *PrometheusMetrics
@@ -360,6 +362,17 @@ func PrepareServerWithOptions(cfg Config, opts ...ServerOption) (*Server, error)
 	s.dbCfg.AdmissionObserver = promMetrics
 	s.dbCfg.IngestBudgetObserver = promMetrics
 	s.dbCfg.WALObserver = promMetrics
+	defaultTraces := runtimeCfg.Ingest.OTLP.Routing.DefaultTracesIndex
+	if defaultTraces == "" {
+		defaultTraces = otlpcommon.DefaultTracesIndex
+	}
+	s.defaultTracesIndex.Store(&defaultTraces)
+	s.dbCfg.DefaultPresetForIndex = func(index string) string {
+		if p := s.defaultTracesIndex.Load(); p != nil && index == *p {
+			return columnar.PresetTraces
+		}
+		return columnar.PresetDefault
+	}
 	promMetrics.SetListenerUp("es", false)
 	promMetrics.SetListenerUp("otlp_http", false)
 	promMetrics.SetListenerUp("otlp_grpc", false)
@@ -393,6 +406,7 @@ func PrepareServerWithOptions(cfg Config, opts ...ServerOption) (*Server, error)
 			RecordRefused:         s.recordOTLPRefused,
 			Listen:                cfg.Ingest.OTLP.HTTPListen,
 			Routing:               &routing,
+			MaxSpanBytes:          int(cfg.Ingest.OTLP.MaxSpanBytes),
 			MaxColumns:            cfg.Storage.MaxColumns,
 			FoldIndexedAttributes: cfg.Storage.FoldIndexedAttributes,
 			Limits: limits.Config{
@@ -429,6 +443,7 @@ func PrepareServerWithOptions(cfg Config, opts ...ServerOption) (*Server, error)
 			Listen:                cfg.Ingest.OTLP.GRPCListen,
 			MaxRecvBytes:          int(grpcMaxRecvBytes),
 			Routing:               &routing,
+			MaxSpanBytes:          int(cfg.Ingest.OTLP.MaxSpanBytes),
 			MaxColumns:            cfg.Storage.MaxColumns,
 			FoldIndexedAttributes: cfg.Storage.FoldIndexedAttributes,
 		}
@@ -1086,6 +1101,9 @@ func (s *Server) recordRefused(protocol, index string, count int) {
 func (s *Server) recordOTLPRefused(n int) { s.recordRefused("otlp", database.DefaultSource, n) }
 
 func (s *Server) submitOTLPBatch(ctx context.Context, index string, b *shred.Batch) (otlpcommon.SubmitBatchResult, error) {
+	if otlpcommon.SignalFromContext(ctx) == otlpcommon.SignalTraces {
+		ctx = columnar.WithAutoCreatePreset(ctx, columnar.PresetTraces)
+	}
 	dur, ok := wal.DurabilityFromContext(ctx)
 	if !ok {
 		dur = s.db.DefaultDurability()
