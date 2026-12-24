@@ -199,6 +199,66 @@ func (t *ByteTable) KeyHash(id int) uint64 { return t.hashes[id>>tableChunkBits]
 // ID returns the id of key, adding it when absent.
 func (t *ByteTable) ID(key []byte) int { return t.IDHashed(key, Hash(key)) }
 
+// LookupHashed returns the id of key if present, or (-1, false) without
+// modifying the table. Uses SIMD SwissTable probing when enabled.
+func (t *ByteTable) LookupHashed(key []byte, h uint64) (int, bool) {
+	if t == nil || t.n == 0 {
+		return -1, false
+	}
+	h2 := ctrlH2(h)
+	entries := t.entries
+	mask := uint64(len(entries) - 1)
+	i := h & mask
+	switch t.ctrl[i] {
+	case h2:
+		s := entries[i]
+		kp := t.pages[s>>(32+tablePageBits)][s>>32&(tablePage-1):]
+		switch n := int(kp[0]); {
+		case n >= 0x80:
+			if string(longKey(kp)) == string(key) {
+				return int(uint32(s)) - 1, true
+			}
+		case n == len(key) && string(kp[1:1+n]) == string(key):
+			return int(uint32(s)) - 1, true
+		}
+	case 0:
+		return -1, false
+	}
+	ctrlBase := unsafe.Pointer(unsafe.SliceData(t.ctrl))
+	stride := uint64(0)
+	for {
+		p := unsafe.Add(ctrlBase, i)
+		var eqMask, emptyMask uint64
+		if SIMD {
+			eqMask = matchCtrlByte16SIMD(p, h2)
+			emptyMask = matchCtrlEmpty16SIMD(p)
+		} else {
+			eqMask = matchCtrlByte16Scalar(p, h2)
+			emptyMask = matchCtrlByte16Scalar(p, 0)
+		}
+		for eqMask != 0 {
+			b := uint64(bits.TrailingZeros64(eqMask) >> ctrlBitShift)
+			eqMask &= eqMask - 1
+			s := entries[(i+b)&mask]
+			kp := t.pages[s>>(32+tablePageBits)][s>>32&(tablePage-1):]
+			switch n := int(kp[0]); {
+			case n >= 0x80:
+				if string(longKey(kp)) != string(key) {
+					continue
+				}
+			case n != len(key) || string(kp[1:1+n]) != string(key):
+				continue
+			}
+			return int(uint32(s)) - 1, true
+		}
+		if emptyMask != 0 {
+			return -1, false
+		}
+		stride += ctrlGroupSize
+		i = (i + stride) & mask
+	}
+}
+
 // IDHashed is ID for a caller that already has Hash(key).
 func (t *ByteTable) IDHashed(key []byte, h uint64) int {
 	h2 := ctrlH2(h)
