@@ -1265,7 +1265,7 @@ type withIterator struct {
 	bufs []*cteBuffer
 }
 
-func (w *withIterator) Init(ctx context.Context) error          { return w.body.Init(ctx) }
+func (w *withIterator) Init(ctx context.Context) error                    { return w.body.Init(ctx) }
 func (w *withIterator) Next(ctx context.Context) (*pipeline.Batch, error) { return w.body.Next(ctx) }
 func (w *withIterator) Close() error {
 	err := w.body.Close()

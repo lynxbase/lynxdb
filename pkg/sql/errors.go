@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/lynxbase/lynxdb/pkg/sql/ast"
 	"github.com/lynxbase/lynxdb/pkg/sql/lexer"
 	"github.com/lynxbase/lynxdb/pkg/sql/parser"
 )
@@ -104,11 +103,4 @@ func unsupportedFeature(n spannable, format string, args ...any) *Error {
 
 func unsupportedFunction(n spannable, format string, args ...any) *Error {
 	return errAt(ErrUnsupportedFunction, n, format, args...)
-}
-
-func exprSpan(e ast.Expr) (lexer.Pos, lexer.Pos) {
-	if e == nil {
-		return lexer.Pos{}, lexer.Pos{}
-	}
-	return e.Span()
 }

@@ -89,8 +89,8 @@ type exprBinder struct {
 	postSchema *ir.Schema
 	// aggSubs replaces bound aggregate AST expressions (and structural matches)
 	// with their output FieldRefs from the Aggregate operator.
-	aggSubs     map[ast.Expr]ir.Expr
-	aggByCanon  map[string]ir.Expr
+	aggSubs      map[ast.Expr]ir.Expr
+	aggByCanon   map[string]ir.Expr
 	groupByCanon map[string]*ir.FieldRef
 	// winSubs replaces bound WindowExpr AST nodes with their output FieldRefs.
 	winSubs map[ast.Expr]*ir.FieldRef
@@ -99,10 +99,6 @@ type exprBinder struct {
 	selectAliases map[string]ast.Expr
 	// aliasStack guards against recursive SELECT alias expansion (e.g. SELECT a + 1 AS a GROUP BY a).
 	aliasStack map[string]bool
-	// allowAgg and allowWindow control whether unbound aggregate/window calls
-	// are accepted in the current expression context.
-	allowAgg    bool
-	allowWindow bool
 	// outerOnly restricts resolution to outer columns only (used when extracting
 	// correlated EXISTS equalities).
 	outerOnly bool
