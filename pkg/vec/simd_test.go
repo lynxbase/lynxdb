@@ -158,6 +158,92 @@ func TestMaskLookup8AllTableSizes(t *testing.T) {
 	}
 }
 
+func TestMaskRangeUintAndLookup32(t *testing.T) {
+	t.Parallel()
+	r := rand.New(rand.NewSource(304))
+	lengths := []int{0, 1, 3, 7, 8, 9, 15, 16, 17, 31, 32, 33, 48, 63, 64, 65, 131, 1025}
+	for _, off := range []int{0, 1, 7} {
+		for _, n := range lengths {
+			u8 := make([]uint8, n+off)[off:]
+			u16 := make([]uint16, n+off)[off:]
+			u32 := make([]uint32, n+off)[off:]
+			for i := range n {
+				u8[i] = uint8(r.Intn(256))
+				u16[i] = uint16(r.Intn(65536))
+				u32[i] = uint32(r.Intn(100000))
+			}
+			if n >= 3 {
+				u8[0], u8[1], u8[2] = 0, 128, 255
+				u16[0], u16[1], u16[2] = 0, 32768, 65535
+				u32[0], u32[1], u32[2] = 0, 50000, math.MaxUint32
+			}
+			dst := make([]uint8, n+off)[off:]
+
+			for _, rg := range [][2]uint8{{0, 0}, {0, 100}, {50, 200}, {200, 255}, {0, 255}} {
+				MaskRangeUint8(dst, u8, rg[0], rg[1])
+				for i, v := range u8 {
+					var want uint8
+					if v >= rg[0] && v <= rg[1] {
+						want = 0xFF
+					}
+					if dst[i] != want {
+						t.Fatalf("off=%d n=%d MaskRangeUint8([%d,%d])[%d] v=%d got %#x want %#x", off, n, rg[0], rg[1], i, v, dst[i], want)
+					}
+				}
+			}
+
+			for _, rg := range [][2]uint16{{0, 0}, {0, 1000}, {500, 40000}, {32768, 65535}, {0, 65535}} {
+				MaskRangeUint16(dst, u16, rg[0], rg[1])
+				for i, v := range u16 {
+					var want uint8
+					if v >= rg[0] && v <= rg[1] {
+						want = 0xFF
+					}
+					if dst[i] != want {
+						t.Fatalf("off=%d n=%d MaskRangeUint16([%d,%d])[%d] v=%d got %#x want %#x", off, n, rg[0], rg[1], i, v, dst[i], want)
+					}
+				}
+			}
+
+			for _, rg := range [][2]uint32{{0, 0}, {0, 1000}, {1000, 50000}, {50000, math.MaxUint32}, {0, math.MaxUint32}} {
+				MaskRangeUint32(dst, u32, rg[0], rg[1])
+				for i, v := range u32 {
+					var want uint8
+					if v >= rg[0] && v <= rg[1] {
+						want = 0xFF
+					}
+					if dst[i] != want {
+						t.Fatalf("off=%d n=%d MaskRangeUint32([%d,%d])[%d] v=%d got %#x want %#x", off, n, rg[0], rg[1], i, v, dst[i], want)
+					}
+				}
+			}
+		}
+	}
+
+	tableSizes := []int{1, 2, 7, 15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64, 65, 128, 255, 256, 4096, 65537}
+	for _, ts := range tableSizes {
+		table := make([]uint8, ts)
+		for i := range table {
+			if r.Intn(3) == 0 {
+				table[i] = 0xFF
+			}
+		}
+		for _, n := range lengths {
+			codes := make([]uint32, n)
+			for i := range codes {
+				codes[i] = uint32(r.Intn(ts))
+			}
+			dst := make([]uint8, n)
+			MaskLookup32(dst, codes, table)
+			for i, c := range codes {
+				if dst[i] != table[c] {
+					t.Fatalf("table=%d n=%d MaskLookup32[%d] (code=%d) = %#x, want %#x", ts, n, i, c, dst[i], table[c])
+				}
+			}
+		}
+	}
+}
+
 func TestFloatReductionsParityAndNaN(t *testing.T) {
 	t.Parallel()
 	r := rand.New(rand.NewSource(404))

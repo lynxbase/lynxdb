@@ -85,6 +85,42 @@ func maskEq32Wide(dst []uint8, src []uint32, c uint32) int {
 	return n
 }
 
+func maskRangeUint8Wide(dst, src []uint8, lo, hi uint8) int {
+	if !SIMD || len(src) < minMaskSIMDBytes {
+		return 0
+	}
+	n := maskRangeUint8SIMD(dst, src, lo, hi)
+	if n != 0 {
+		clearAVXUpperBits()
+	}
+
+	return n
+}
+
+func maskRangeUint16Wide(dst []uint8, src []uint16, lo, hi uint16) int {
+	if !SIMD || len(src) < 8 {
+		return 0
+	}
+	n := maskRangeUint16SIMD(dst, src, lo, hi)
+	if n != 0 {
+		clearAVXUpperBits()
+	}
+
+	return n
+}
+
+func maskRangeUint32Wide(dst []uint8, src []uint32, lo, hi uint32) int {
+	if !SIMD || len(src) < 8 {
+		return 0
+	}
+	n := maskRangeUint32SIMD(dst, src, lo, hi)
+	if n != 0 {
+		clearAVXUpperBits()
+	}
+
+	return n
+}
+
 func maskRangeInt64Wide(dst []uint8, src []int64, lo, hi int64) int {
 	if !SIMD || len(src) < 8 {
 		return 0

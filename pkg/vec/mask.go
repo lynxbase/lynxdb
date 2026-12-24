@@ -46,6 +46,48 @@ func MaskEq32(dst []uint8, src []uint32, c uint32) {
 	}
 }
 
+// MaskRangeUint8 writes into dst which elements of src lie in [lo, hi].
+func MaskRangeUint8(dst, src []uint8, lo, hi uint8) {
+	dst = dst[:len(src)]
+	i := maskRangeUint8Wide(dst, src, lo, hi)
+	span := hi - lo
+	for ; i < len(src); i++ {
+		var m uint8
+		if src[i]-lo <= span {
+			m = 0xFF
+		}
+		dst[i] = m
+	}
+}
+
+// MaskRangeUint16 writes into dst which elements of src lie in [lo, hi].
+func MaskRangeUint16(dst []uint8, src []uint16, lo, hi uint16) {
+	dst = dst[:len(src)]
+	i := maskRangeUint16Wide(dst, src, lo, hi)
+	span := hi - lo
+	for ; i < len(src); i++ {
+		var m uint8
+		if src[i]-lo <= span {
+			m = 0xFF
+		}
+		dst[i] = m
+	}
+}
+
+// MaskRangeUint32 writes into dst which elements of src lie in [lo, hi].
+func MaskRangeUint32(dst []uint8, src []uint32, lo, hi uint32) {
+	dst = dst[:len(src)]
+	i := maskRangeUint32Wide(dst, src, lo, hi)
+	span := hi - lo
+	for ; i < len(src); i++ {
+		var m uint8
+		if src[i]-lo <= span {
+			m = 0xFF
+		}
+		dst[i] = m
+	}
+}
+
 // MaskRangeInt64 writes into dst which elements of src lie in [lo, hi].
 func MaskRangeInt64(dst []uint8, src []int64, lo, hi int64) {
 	dst = dst[:len(src)]

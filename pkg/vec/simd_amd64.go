@@ -29,6 +29,10 @@ var (
 		0, 2, 4, 6, 8, 10, 12, 14, -1, -1, -1, -1, -1, -1, -1, -1,
 	}
 	packEven16x8 = [16]int8{0, 2, 4, 6, 8, 10, 12, 14, -1, -1, -1, -1, -1, -1, -1, -1}
+	packByte32x8 = [32]int8{
+		0, 4, 8, 12, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+		0, 4, 8, 12, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+	}
 )
 
 func clearAVXUpperBits() {
@@ -106,6 +110,131 @@ func maskEq32SIMD(dst []uint8, src []uint32, c uint32) int {
 	for len(s) >= 8 {
 		b0 := archsimd.LoadUint32x4(s).Equal(bc).ToBits()
 		b1 := archsimd.LoadUint32x4(s[4:]).Equal(bc).ToBits()
+		binary.LittleEndian.PutUint64(o, spread[b0|b1<<4])
+		s = s[8:]
+		o = o[8:]
+	}
+
+	return len(src) - len(s)
+}
+
+func maskRangeUint8SIMD(dst, src []uint8, lo, hi uint8) int {
+	s := src
+	o := asInt8(dst[:len(src)])
+	span := hi - lo
+	if simdHasAVX512 {
+		loVec := archsimd.BroadcastUint8x64(lo)
+		spanVec := archsimd.BroadcastUint8x64(span)
+		for len(s) >= 64 {
+			archsimd.LoadUint8x64(s).Sub(loVec).LessEqual(spanVec).ToInt8x64().Store(o)
+			s = s[64:]
+			o = o[64:]
+		}
+
+		return len(src) - len(s)
+	}
+	if simdHasAVX2 {
+		loVec := archsimd.BroadcastUint8x32(lo)
+		spanVec := archsimd.BroadcastUint8x32(span)
+		for len(s) >= 32 {
+			archsimd.LoadUint8x32(s).Sub(loVec).LessEqual(spanVec).ToInt8x32().Store(o)
+			s = s[32:]
+			o = o[32:]
+		}
+
+		return len(src) - len(s)
+	}
+	loVec := archsimd.BroadcastUint8x16(lo)
+	spanVec := archsimd.BroadcastUint8x16(span)
+	var zero archsimd.Uint8x16
+	for len(s) >= 16 {
+		archsimd.LoadUint8x16(s).Sub(loVec).SubSaturated(spanVec).Equal(zero).ToInt8x16().Store(o)
+		s = s[16:]
+		o = o[16:]
+	}
+
+	return len(src) - len(s)
+}
+
+func maskRangeUint16SIMD(dst []uint8, src []uint16, lo, hi uint16) int {
+	s := src
+	o := dst[:len(src)]
+	span := hi - lo
+	if simdHasAVX512 {
+		loVec := archsimd.BroadcastUint16x32(lo)
+		spanVec := archsimd.BroadcastUint16x32(span)
+		oi := asInt8(o)
+		for len(s) >= 32 {
+			m := archsimd.LoadUint16x32(s).Sub(loVec).LessEqual(spanVec).ToBits()
+			archsimd.Mask8x32FromBits(m).ToInt8x32().Store(oi)
+			s = s[32:]
+			oi = oi[32:]
+		}
+
+		return len(src) - len(s)
+	}
+	if simdHasAVX2 {
+		loVec := archsimd.BroadcastUint16x16(lo)
+		spanVec := archsimd.BroadcastUint16x16(span)
+		pack := archsimd.LoadInt8x32Array(&packEven16x16)
+		for len(s) >= 16 {
+			m := archsimd.LoadUint16x16(s).Sub(loVec).LessEqual(spanVec).ToInt16x16().ToBits().ReshapeToUint8s().PermuteOrZeroGrouped(pack)
+			lo64 := m.GetLo().ReshapeToUint64s()
+			hi64 := m.GetHi().ReshapeToUint64s()
+			lo64.InterleaveLo(hi64).ReshapeToUint8s().Store(o)
+			s = s[16:]
+			o = o[16:]
+		}
+
+		return len(src) - len(s)
+	}
+	loVec := archsimd.BroadcastUint16x8(lo)
+	spanVec := archsimd.BroadcastUint16x8(span)
+	pack := archsimd.LoadInt8x16Array(&packEven16x8)
+	for len(s) >= 8 {
+		m := archsimd.LoadUint16x8(s).Sub(loVec).LessEqual(spanVec).ToInt16x8().ToBits().ReshapeToUint8s().PermuteOrZero(pack)
+		binary.LittleEndian.PutUint64(o, m.ReshapeToUint64s().GetElem(0))
+		s = s[8:]
+		o = o[8:]
+	}
+
+	return len(src) - len(s)
+}
+
+func maskRangeUint32SIMD(dst []uint8, src []uint32, lo, hi uint32) int {
+	s := src
+	o := dst[:len(src)]
+	span := hi - lo
+	if simdHasAVX512 {
+		loVec := archsimd.BroadcastUint32x16(lo)
+		spanVec := archsimd.BroadcastUint32x16(span)
+		oi := asInt8(o)
+		for len(s) >= 16 {
+			m := archsimd.LoadUint32x16(s).Sub(loVec).LessEqual(spanVec).ToBits()
+			archsimd.Mask8x16FromBits(m).ToInt8x16().Store(oi)
+			s = s[16:]
+			oi = oi[16:]
+		}
+
+		return len(src) - len(s)
+	}
+	if simdHasAVX2 {
+		loVec := archsimd.BroadcastUint32x8(lo)
+		spanVec := archsimd.BroadcastUint32x8(span)
+		for len(s) >= 8 {
+			b := archsimd.LoadUint32x8(s).Sub(loVec).LessEqual(spanVec).ToBits()
+			binary.LittleEndian.PutUint64(o, spread[b])
+			s = s[8:]
+			o = o[8:]
+		}
+
+		return len(src) - len(s)
+	}
+	loVec := archsimd.BroadcastUint32x4(lo)
+	spanVec := archsimd.BroadcastUint32x4(span)
+	for len(s) >= 8 {
+		b0 := archsimd.LoadUint32x4(s).Sub(loVec).LessEqual(spanVec).ToBits()
+		b1 := archsimd.LoadUint32x4(s[4:]).Sub(loVec).LessEqual(spanVec).ToBits()
 		binary.LittleEndian.PutUint64(o, spread[b0|b1<<4])
 		s = s[8:]
 		o = o[8:]
@@ -363,6 +492,133 @@ func maskLookup8SIMD(dst, codes, table []uint8) int {
 		v3 := archsimd.LoadUint8x32Array(&t3a)
 		for len(s) >= 32 {
 			c := archsimd.LoadUint8x32(s)
+			r := v0.PermuteOrZeroGrouped(c.Add(b70).BitsToInt8()).
+				Or(v1.PermuteOrZeroGrouped(c.Xor(b10).Add(b70).BitsToInt8())).
+				Or(v2.PermuteOrZeroGrouped(c.Xor(b20).Add(b70).BitsToInt8())).
+				Or(v3.PermuteOrZeroGrouped(c.Xor(b30).Add(b70).BitsToInt8()))
+			r.Store(d)
+			s = s[32:]
+			d = d[32:]
+		}
+
+		return n - len(s)
+	}
+
+	return 0
+}
+
+func loadNarrow32To8x16AVX2(s []uint32, pack archsimd.Int8x32) archsimd.Uint8x16 {
+	m0 := archsimd.LoadUint32x8(s).ReshapeToUint8s().PermuteOrZeroGrouped(pack)
+	m1 := archsimd.LoadUint32x8(s[8:]).ReshapeToUint8s().PermuteOrZeroGrouped(pack)
+	p0 := m0.GetLo().ReshapeToUint32s().InterleaveLo(m0.GetHi().ReshapeToUint32s()).ReshapeToUint64s()
+	p1 := m1.GetLo().ReshapeToUint32s().InterleaveLo(m1.GetHi().ReshapeToUint32s()).ReshapeToUint64s()
+
+	return p0.InterleaveLo(p1).ReshapeToUint8s()
+}
+
+func loadNarrow32To8x32AVX2(s []uint32, pack archsimd.Int8x32) archsimd.Uint8x32 {
+	var v archsimd.Uint8x32
+	v = v.SetLo(loadNarrow32To8x16AVX2(s, pack))
+	v = v.SetHi(loadNarrow32To8x16AVX2(s[16:], pack))
+
+	return v
+}
+
+func loadNarrow32To8x64AVX512(s []uint32) archsimd.Uint8x64 {
+	var lo, hi archsimd.Uint8x32
+	lo = lo.SetLo(archsimd.LoadUint32x16(s).TruncToUint8())
+	lo = lo.SetHi(archsimd.LoadUint32x16(s[16:]).TruncToUint8())
+	hi = hi.SetLo(archsimd.LoadUint32x16(s[32:]).TruncToUint8())
+	hi = hi.SetHi(archsimd.LoadUint32x16(s[48:]).TruncToUint8())
+	var v archsimd.Uint8x64
+	v = v.SetLo(lo)
+	v = v.SetHi(hi)
+
+	return v
+}
+
+func maskLookup32SIMD(dst []uint8, codes []uint32, table []uint8) int {
+	n := len(codes)
+	s := codes
+	d := dst[:n]
+	if len(table) <= 16 {
+		if simdHasAVX512 {
+			t64 := dup16x4(table)
+			tbl := archsimd.LoadUint8x64Array(&t64)
+			for len(s) >= 64 {
+				tbl.PermuteOrZeroGrouped(loadNarrow32To8x64AVX512(s).BitsToInt8()).Store(d)
+				s = s[64:]
+				d = d[64:]
+			}
+			var t16 [16]uint8
+			copy(t16[:], table)
+			tbl16 := archsimd.LoadUint8x16Array(&t16)
+			for len(s) >= 16 {
+				tbl16.PermuteOrZero(archsimd.LoadUint32x16(s).TruncToUint8().BitsToInt8()).Store(d)
+				s = s[16:]
+				d = d[16:]
+			}
+
+			return n - len(s)
+		}
+		if simdHasAVX2 {
+			t32 := dup16x2(table)
+			tbl := archsimd.LoadUint8x32Array(&t32)
+			pack := archsimd.LoadInt8x32Array(&packByte32x8)
+			for len(s) >= 32 {
+				tbl.PermuteOrZeroGrouped(loadNarrow32To8x32AVX2(s, pack).BitsToInt8()).Store(d)
+				s = s[32:]
+				d = d[32:]
+			}
+
+			return n - len(s)
+		}
+
+		return 0
+	}
+	if simdHasAVX512VBMI {
+		var t64 [64]uint8
+		copy(t64[:], table)
+		tbl := archsimd.LoadUint8x64Array(&t64)
+		for len(s) >= 64 {
+			tbl.Permute(loadNarrow32To8x64AVX512(s)).Store(d)
+			s = s[64:]
+			d = d[64:]
+		}
+
+		return n - len(s)
+	}
+	if simdHasAVX2 {
+		b70 := archsimd.BroadcastUint8x32(0x70)
+		b10 := archsimd.BroadcastUint8x32(0x10)
+		t0a := dup16x2(table[:16])
+		t1a := dup16x2(table[16:min(32, len(table))])
+		v0 := archsimd.LoadUint8x32Array(&t0a)
+		v1 := archsimd.LoadUint8x32Array(&t1a)
+		pack := archsimd.LoadInt8x32Array(&packByte32x8)
+		if len(table) <= 32 {
+			for len(s) >= 32 {
+				c := loadNarrow32To8x32AVX2(s, pack)
+				r := v0.PermuteOrZeroGrouped(c.Add(b70).BitsToInt8()).
+					Or(v1.PermuteOrZeroGrouped(c.Xor(b10).Add(b70).BitsToInt8()))
+				r.Store(d)
+				s = s[32:]
+				d = d[32:]
+			}
+
+			return n - len(s)
+		}
+		b20 := archsimd.BroadcastUint8x32(0x20)
+		b30 := archsimd.BroadcastUint8x32(0x30)
+		t2a := dup16x2(table[32:min(48, len(table))])
+		v2 := archsimd.LoadUint8x32Array(&t2a)
+		var t3a [32]uint8
+		if len(table) > 48 {
+			t3a = dup16x2(table[48:])
+		}
+		v3 := archsimd.LoadUint8x32Array(&t3a)
+		for len(s) >= 32 {
+			c := loadNarrow32To8x32AVX2(s, pack)
 			r := v0.PermuteOrZeroGrouped(c.Add(b70).BitsToInt8()).
 				Or(v1.PermuteOrZeroGrouped(c.Xor(b10).Add(b70).BitsToInt8())).
 				Or(v2.PermuteOrZeroGrouped(c.Xor(b20).Add(b70).BitsToInt8())).
