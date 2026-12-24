@@ -631,3 +631,197 @@ func BenchmarkWords(b *testing.B) {
 		})
 	}
 }
+
+func TestSubstringsAgreeWithSubstring(t *testing.T) {
+	t.Parallel()
+	if got, ok := Substring("Status=503").IgnoreCase().ASCIISubstring(); !ok || got != "status=503" {
+		t.Fatalf("ASCIISubstring(Substring): got (%q, %v)", got, ok)
+	}
+	if gp, err := Glob("*nnec*"); err != nil {
+		t.Fatal(err)
+	} else if got, ok := gp.ASCIISubstring(); !ok || got != "nnec" {
+		t.Fatalf("ASCIISubstring(Glob *nnec*): got (%q, %v)", got, ok)
+	}
+	for _, reject := range []Pattern{
+		Substring("exact"),
+		Word("error").IgnoreCase(),
+		Prefix("err").IgnoreCase(),
+		Substring("café").IgnoreCase(),
+		Substring("").IgnoreCase(),
+	} {
+		if got, ok := reject.ASCIISubstring(); ok {
+			t.Errorf("ASCIISubstring unexpectedly accepted %q", got)
+		}
+	}
+	if gp, err := Glob("*tion"); err != nil {
+		t.Fatal(err)
+	} else if got, ok := gp.ASCIISubstring(); ok {
+		t.Errorf("ASCIISubstring unexpectedly accepted *tion: %q", got)
+	}
+
+	r := rand.New(rand.NewSource(83))
+	pieces := []string{
+		"error_timeout", "ERROR_TIMEOUT", "status=503", "POST /api", "user@host",
+		"connection", "nnec", "ware", "software", "a_b", "A_B", "a`b", "a@b",
+		"[x]", "{X}", "ok", "id", "z", "=", " ", "-", "_", "/", ":", "\xff", "\x00", "é",
+	}
+	sets := [][]string{
+		{"error_timeout", "status=503", "post /", "user@host", "nnec", "ware", "a_b", "[x]"},
+		{"ok", "id", "a=", "_b", "POST /", "status=503"},
+		{"error_timeout", "a", "=", "ok", "nnec", "status=503"},
+		func() []string {
+			out := make([]string, 64)
+			for i := range out {
+				out[i] = string([]byte{
+					byte('a' + (i*5)%26),
+					byte("=_/:@-"[i%6]),
+					byte('0' + i%10),
+					byte('a' + (i*11+3)%26),
+				})
+			}
+			out[0] = "error_timeout"
+			out[31] = "status=503"
+			out[63] = "a_b"
+
+			return out
+		}(),
+	}
+
+	const numEntries = 2048
+	alignOff := 13
+	raw := make([]byte, alignOff)
+	offsets := make([]uint32, 0, numEntries+1)
+	offsets = append(offsets, 0)
+	for range numEntries {
+		for k := r.Intn(8); k > 0; k-- {
+			raw = append(raw, pieces[r.Intn(len(pieces))]...)
+		}
+		offsets = append(offsets, uint32(len(raw)-alignOff))
+	}
+	data := raw[alignOff:]
+
+	for si, needles := range sets {
+		ws := NewSubstrings(needles)
+		pats := make([]Pattern, len(needles))
+		for j, s := range needles {
+			pats[j] = Substring(s).IgnoreCase()
+		}
+		allMask := ^uint64(0)
+		if len(needles) < 64 {
+			allMask = (uint64(1) << len(needles)) - 1
+		}
+		for _, live := range []uint64{allMask, 1, allMask & 0x5555555555555555, allMask & 0xAAAAAAAAAAAAAAAA} {
+			skip := make([]uint64, (numEntries+63)/64)
+			for i := 0; i < numEntries; i++ {
+				if r.Intn(4) == 0 {
+					skip[i>>6] |= 1 << (uint(i) & 63)
+				}
+			}
+			var want []uint32
+			for i := 0; i < numEntries; i++ {
+				v := data[offsets[i]:offsets[i+1]]
+				if i < 200 {
+					gotHolds := ws.Holds(v, live, 0)
+					var wantHolds uint64
+					for j := range needles {
+						if live&(1<<j) != 0 && pats[j].Match(v) {
+							wantHolds |= 1 << j
+						}
+					}
+					if gotHolds != wantHolds {
+						t.Fatalf("set %d Holds(%q): got %x, want %x", si, v, gotHolds, wantHolds)
+					}
+				}
+				if skipBit(skip, i) {
+					continue
+				}
+				for j := range needles {
+					if live&(1<<j) != 0 && pats[j].Match(v) {
+						want = append(want, uint32(i))
+
+						break
+					}
+				}
+			}
+			got := ws.AppendHoldersMask(nil, offsets, data, live, skip)
+			if len(got) != len(want) {
+				t.Fatalf("set %d live=%x: got %d matches, want %d", si, live, len(got), len(want))
+			}
+			for k := range want {
+				if got[k] != want[k] {
+					t.Fatalf("set %d live=%x match %d: got %d, want %d", si, live, k, got[k], want[k])
+				}
+			}
+			outBits := make([]uint64, len(skip))
+			copy(outBits, skip)
+			ws.OrHoldersMask(outBits, offsets, data, live)
+			wantBits := make([]uint64, len(skip))
+			copy(wantBits, skip)
+			for _, idx := range want {
+				wantBits[idx>>6] |= 1 << (idx & 63)
+			}
+			for w := range wantBits {
+				if outBits[w] != wantBits[w] {
+					t.Fatalf("set %d live=%x OrHoldersMask[%d]=%x want %x", si, live, w, outBits[w], wantBits[w])
+				}
+			}
+		}
+	}
+}
+
+func FuzzSubstringsParity(f *testing.F) {
+	f.Add([]byte("STATUS=503 POST /api ERROR_TIMEOUT a_b [X] software"), uint8(0), uint64(0xFFF))
+	f.Add([]byte("a`b {X} 0123456789abcdef NNEC ware _z"), uint8(11), uint64(0x3F))
+	f.Add(make([]byte, 257), uint8(19), uint64(0xFFFF))
+	f.Fuzz(func(t *testing.T, raw []byte, offsetByte uint8, liveMask uint64) {
+		needles := []string{
+			"error_timeout", "status=503", "post /", "user@host",
+			"nnec", "ware", "a_b", "[x]", "ok", "_z", "t:1", "c-d",
+			"x1", "y2", "z3", "q4",
+		}
+		ws := NewSubstrings(needles)
+		pats := make([]Pattern, len(needles))
+		for j, s := range needles {
+			pats[j] = Substring(s).IgnoreCase()
+		}
+		off := int(offsetByte) & 31
+		if off > len(raw) {
+			off = 0
+		}
+		data := raw[off:]
+		if len(data) == 0 {
+			return
+		}
+		offsets := []uint32{0}
+		for pos := 0; pos < len(data); {
+			step := int(data[pos]&31) + 1
+			if pos+step > len(data) {
+				step = len(data) - pos
+			}
+			pos += step
+			offsets = append(offsets, uint32(pos))
+		}
+		n := len(offsets) - 1
+		live := liveMask & ((uint64(1) << len(needles)) - 1)
+		var want []uint32
+		for i := 0; i < n; i++ {
+			v := data[offsets[i]:offsets[i+1]]
+			for j := range needles {
+				if live&(1<<j) != 0 && pats[j].Match(v) {
+					want = append(want, uint32(i))
+
+					break
+				}
+			}
+		}
+		got := ws.AppendHoldersMask(nil, offsets, data, live, nil)
+		if len(got) != len(want) {
+			t.Fatalf("got %d matches, want %d", len(got), len(want))
+		}
+		for i := range want {
+			if got[i] != want[i] {
+				t.Fatalf("match %d: got %d, want %d", i, got[i], want[i])
+			}
+		}
+	})
+}

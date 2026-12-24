@@ -11,16 +11,31 @@ const MaxWords = 64
 
 const fold20 = lowBits * 0x20
 
-// byteRarity ranks lowercase ASCII letters and digits by approximate
-// -log2(frequency) in English/log text (higher means rarer), used to choose
-// low-false-positive 2-byte and 3-byte fingerprints per word.
+// byteRarity ranks lowercase ASCII letters, digits, and non-alphanumeric bytes
+// by approximate -log2(frequency) in English/log text (higher means rarer),
+// used to choose low-false-positive anchors and 2/3-byte fingerprints.
 var byteRarity = func() (t [256]uint8) {
+	// Default non-alphanumeric ASCII punctuation/control bytes to rarer than
+	// any letter ('q'/'z' = 92), and non-ASCII bytes higher still.
+	for i := range t {
+		if i < utf8.RuneSelf {
+			t[i] = 96
+		} else {
+			t[i] = 100
+		}
+	}
 	scores := map[byte]uint8{
+		// Common log/JSON/English separators (below adaptive IndexByte threshold).
+		' ': 16, '"': 24, ',': 28, '.': 34, '-': 38, '\n': 42,
+		// Lowercase ASCII letters and digits.
 		'e': 32, 't': 36, 'a': 37, 'o': 38, 'i': 38, 'n': 39, 's': 40, 'r': 41,
 		'0': 42, '1': 42, '2': 44, '3': 48, '4': 48, '5': 48, '6': 48, '7': 48, '8': 48, '9': 48,
 		'd': 46, 'l': 46, 'c': 48, 'h': 48, 'u': 50, 'm': 52,
 		'p': 54, 'f': 56, 'g': 56, 'b': 58, 'w': 58, 'y': 60,
 		'v': 68, 'k': 70, 'j': 88, 'x': 88, 'q': 92, 'z': 92,
+		// Moderately rare log/structured-text punctuation (exact single byte).
+		'_': 56, ':': 58, '/': 60, '{': 62, '}': 62, '(': 64, ')': 64,
+		'[': 66, ']': 66, '\'': 72, ';': 74, '=': 76, '\t': 78,
 	}
 	for c, s := range scores {
 		t[c] = s
@@ -38,7 +53,7 @@ type wordBigram struct {
 	words  uint64
 	delta  int
 	c0, c1 byte
-	c2     byte
+	c2, m2 byte
 	hasC2  bool
 }
 
@@ -85,6 +100,9 @@ type Words struct {
 	// teddyGroups is populated only when len(words) > 8 so each 8-bucket
 	// Slim Teddy pass keeps at most one word per bucket.
 	teddyGroups []teddyGroup
+	// substrings disables token-boundary checks so the same Slim Teddy / SWAR
+	// engine matches arbitrary case-folded ASCII substrings.
+	substrings bool
 }
 
 // ASCIIWord returns the word of a pattern that a Words matcher can take: a
@@ -97,6 +115,25 @@ func (p Pattern) ASCIIWord() (string, bool) {
 		if asciiFold[c] != c {
 			return "", false
 		}
+	}
+
+	return string(p.needle), true
+}
+
+// ASCIISubstring returns the lowercase ASCII needle of a case-folded,
+// unanchored substring pattern (including ASCII "*literal*" globs), and
+// reports whether p is one.
+func (p Pattern) ASCIISubstring() (string, bool) {
+	if p.token != nil {
+		t := p.token
+		if t.inside && !t.lower && !t.never && t.anchor.fold && t.anchor.foldMask != nil && len(t.anchor.needle) > 0 {
+			return string(t.anchor.needle), true
+		}
+
+		return "", false
+	}
+	if p.phrase != nil || p.re != nil || !p.fold || p.foldMask == nil || p.wordStart || p.wordEnd || len(p.needle) == 0 {
+		return "", false
 	}
 
 	return string(p.needle), true
@@ -163,22 +200,45 @@ func thirdByte(w []byte, off2 int) (delta int, c2 byte, ok bool) {
 // NewWords returns the matcher of words, each lowercase ASCII letters and
 // digits as ASCIIWord returns them; it panics for more than MaxWords.
 func NewWords(words []string) *Words {
+	return newWords(words, false)
+}
+
+// NewSubstrings returns a multi-needle matcher for up to MaxWords ASCII
+// substrings matched without regard to letter case and without token-boundary
+// checks, each matching as Substring(s).IgnoreCase() does. It panics for more
+// than MaxWords needles.
+func NewSubstrings(needles []string) *Words {
+	return newWords(needles, true)
+}
+
+func newWords(words []string, substrings bool) *Words {
 	if len(words) > MaxWords {
 		panic("tokenfilter: more than MaxWords words")
 	}
 	ws := &Words{
-		words:  make([][]byte, 0, len(words)),
-		masks:  make([][]byte, 0, len(words)),
-		fp2Off: make([]int, len(words)),
-		fp3Off: make([]int, len(words)),
+		words:      make([][]byte, 0, len(words)),
+		masks:      make([][]byte, 0, len(words)),
+		fp2Off:     make([]int, len(words)),
+		fp3Off:     make([]int, len(words)),
+		substrings: substrings,
 	}
 	if len(words) > 8 {
 		ws.teddyGroups = make([]teddyGroup, (len(words)+7)/8)
 	}
 	for j, w := range words {
 		lw := []byte(w)
+		if len(lw) == 0 {
+			ws.words = append(ws.words, nil)
+			ws.masks = append(ws.masks, nil)
+
+			continue
+		}
 		mask := make([]byte, len(lw))
 		for i, c := range lw {
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+				lw[i] = c
+			}
 			if c >= 'a' && c <= 'z' {
 				mask[i] = 0x20
 			}
@@ -229,14 +289,19 @@ func NewWords(words []string) *Words {
 						ws.bigramC1[c1-0x20] |= rbit
 					}
 				}
+				var m2 byte
+				if hasC2 && c2 >= 'a' && c2 <= 'z' {
+					m2 = 0x20
+				}
 				ws.bigrams = append(ws.bigrams, wordBigram{
-					ca:    lowBits * uint64(c0),
-					cb:    lowBits * uint64(c1),
+					ca:    lowBits * uint64(c0|0x20),
+					cb:    lowBits * uint64(c1|0x20),
 					words: bit,
 					delta: delta,
 					c0:    c0,
 					c1:    c1,
 					c2:    c2,
+					m2:    m2,
 					hasC2: hasC2,
 				})
 			}
@@ -282,6 +347,9 @@ func NewWords(words []string) *Words {
 	if ws.short1 != 0 || len(ws.bigrams) > 16 {
 		var t [3][256]uint64
 		for j, lw := range ws.words {
+			if len(lw) == 0 {
+				continue
+			}
 			bit := uint64(1) << j
 			for k := range t {
 				if k >= len(lw) {
@@ -306,14 +374,15 @@ func NewWords(words []string) *Words {
 	return ws
 }
 
-// verify returns the words of cand that occur as whole tokens at i.
+// verify returns the words of cand that occur at i (with whole-token
+// boundaries unless ws.substrings is set).
 func (ws *Words) verify(text []byte, i int, cand uint64) uint64 {
 	var found uint64
 	for ; cand != 0; cand &= cand - 1 {
 		j := bits.TrailingZeros64(cand)
 		w := ws.words[j]
 		if i+len(w) <= len(text) && equalFold(text[i:i+len(w)], w, ws.masks[j]) &&
-			!tokenRuneBefore(text, i) && !tokenRuneAt(text, i+len(w)) {
+			(ws.substrings || (!tokenRuneBefore(text, i) && !tokenRuneAt(text, i+len(w)))) {
 			found |= 1 << j
 		}
 	}
@@ -332,22 +401,24 @@ func (ws *Words) verifyAnyAt(data []byte, lo, hi, at int, cand uint64, fpOff []i
 		if start < lo || endW > hi {
 			continue
 		}
-		if start > lo {
-			if c := data[start-1]; c < utf8.RuneSelf {
-				if asciiFold[c] != 0 {
+		if !ws.substrings {
+			if start > lo {
+				if c := data[start-1]; c < utf8.RuneSelf {
+					if asciiFold[c] != 0 {
+						continue
+					}
+				} else if tokenRuneBefore(data[lo:hi], start-lo) {
 					continue
 				}
-			} else if tokenRuneBefore(data[lo:hi], start-lo) {
-				continue
 			}
-		}
-		if endW < hi {
-			if c := data[endW]; c < utf8.RuneSelf {
-				if asciiFold[c] != 0 {
+			if endW < hi {
+				if c := data[endW]; c < utf8.RuneSelf {
+					if asciiFold[c] != 0 {
+						continue
+					}
+				} else if tokenRuneAt(data[lo:hi], endW-lo) {
 					continue
 				}
-			} else if tokenRuneAt(data[lo:hi], endW-lo) {
-				continue
 			}
 		}
 		if equalFold(data[start:endW], w, ws.masks[j]) {
@@ -385,6 +456,9 @@ func (ws *Words) Holds(value []byte, live, stop uint64) uint64 {
 	if ws.t == nil {
 		return ws.holdsDirect(value, live, stop)
 	}
+	if ws.substrings {
+		return ws.holdsSubstringsTable(value, live, stop)
+	}
 	var found uint64
 	n := len(value)
 	var prev uint64 // 0x80 when the byte before the window is a letter or digit
@@ -419,6 +493,23 @@ func (ws *Words) Holds(value []byte, live, stop uint64) uint64 {
 	return found
 }
 
+func (ws *Words) holdsSubstringsTable(value []byte, live, stop uint64) uint64 {
+	var found uint64
+	for i := 0; i < len(value); i++ {
+		m := ws.t[0][value[i]] & (live &^ found)
+		if m == 0 {
+			continue
+		}
+		if m = ws.candidates(value, i, m); m != 0 {
+			if found |= ws.verify(value, i, m); found == live || found&stop != 0 {
+				return found
+			}
+		}
+	}
+
+	return found
+}
+
 // holdsDirect runs Holds without the 6 KiB token-start table when every word
 // in ws has length >= 2 and len(ws.bigrams) <= 16.
 func (ws *Words) holdsDirect(value []byte, live, stop uint64) uint64 {
@@ -435,7 +526,7 @@ func (ws *Words) holdsDirect(value []byte, live, stop uint64) uint64 {
 			start := i - ws.fp2Off[j]
 			w := ws.words[j]
 			if start >= 0 && start+len(w) <= n && equalFold(value[start:start+len(w)], w, ws.masks[j]) &&
-				!tokenRuneBefore(value, start) && !tokenRuneAt(value, start+len(w)) {
+				(ws.substrings || (!tokenRuneBefore(value, start) && !tokenRuneAt(value, start+len(w)))) {
 				found |= 1 << j
 				if found == live || found&stop != 0 {
 					return found
@@ -631,7 +722,7 @@ func (ws *Words) scanBigramsSWAR(dst []uint32, outBits []uint64, offsets []uint3
 				b := &ws.bigrams[bits.TrailingZeros16(rm)]
 				if b.hasC2 {
 					p2 := at + b.delta
-					if p2 < 0 || p2 >= end || buf[p2]|0x20 != b.c2 {
+					if p2 < 0 || p2 >= end || buf[p2]|b.m2 != b.c2 {
 						continue
 					}
 				}
@@ -688,7 +779,7 @@ func (ws *Words) scanBigramsSWAR(dst []uint32, outBits []uint64, offsets []uint3
 			b := &ws.bigrams[bits.TrailingZeros16(rm)]
 			if b.hasC2 {
 				p2 := at + b.delta
-				if p2 < 0 || p2 >= end || buf[p2]|0x20 != b.c2 {
+				if p2 < 0 || p2 >= end || buf[p2]|b.m2 != b.c2 {
 					continue
 				}
 			}

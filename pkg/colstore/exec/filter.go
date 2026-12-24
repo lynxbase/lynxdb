@@ -2162,24 +2162,26 @@ func (w *worker) evalWordGroup(p *pred, g *wordPass, depth int) (verdict, bool, 
 		if w.decide(a) == none {
 			continue
 		}
-		wx, id, ok, err := w.listedWord(a)
-		if err != nil {
-			return none, true, err
-		}
-		if ok {
-			if id < 0 {
+		if !g.substrings {
+			wx, id, ok, err := w.listedWord(a)
+			if err != nil {
+				return none, true, err
+			}
+			if ok {
+				if id < 0 {
+					continue
+				}
+				if wx.Rows(id) == w.rows {
+					return all, true, nil
+				}
+				x = wx
+				listedArgs++
+				if !slices.Contains(listedIDs, id) {
+					listedIDs = append(listedIDs, id)
+				}
+
 				continue
 			}
-			if wx.Rows(id) == w.rows {
-				return all, true, nil
-			}
-			x = wx
-			listedArgs++
-			if !slices.Contains(listedIDs, id) {
-				listedIDs = append(listedIDs, id)
-			}
-
-			continue
 		}
 		liveMask |= uint64(1) << k
 		liveCount++
@@ -2320,15 +2322,17 @@ func (w *worker) evalWordGroup(p *pred, g *wordPass, depth int) (verdict, bool, 
 		return some, true, nil
 	}
 
-	slot := g.path*kindSlots + int(vec.KindString) - 1
-	if ref := w.ref(g.path, vec.KindString); !w.x.scanText && w.state[slot] != slotDecoded && ref != nil && ref.HasPageFilter() {
-		_, _, values, err := w.scanWordGroupPages(p, g, ref, liveMask)
-		if err != nil {
-			return none, true, err
-		}
-		w.wordsByText += int64(liveCount)
+	if !g.substrings {
+		slot := g.path*kindSlots + int(vec.KindString) - 1
+		if ref := w.ref(g.path, vec.KindString); !w.x.scanText && w.state[slot] != slotDecoded && ref != nil && ref.HasPageFilter() {
+			_, _, values, err := w.scanWordGroupPages(p, g, ref, liveMask)
+			if err != nil {
+				return none, true, err
+			}
+			w.wordsByText += int64(liveCount)
 
-		return w.pageFilteredVerdict(g.path, ref, values, depth)
+			return w.pageFilteredVerdict(g.path, ref, values, depth)
+		}
 	}
 
 	c, err := w.column(g.path, vec.KindString)

@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"unsafe"
 )
 
 func TestPatternBoundaries(t *testing.T) {
@@ -335,4 +336,244 @@ func TestTokenHashesComeLongestFirstAndAgreeWithAppendHashes(t *testing.T) {
 			}
 		}
 	}
+}
+
+// indexFoldRef is a simple byte-by-byte reference implementation of indexFold.
+func indexFoldRef(text, needle, mask []byte) int {
+	n := len(needle)
+	if n == 0 || n > len(text) {
+		return -1
+	}
+	for i := 0; i+n <= len(text); i++ {
+		ok := true
+		for j := 0; j < n; j++ {
+			if text[i+j]|mask[j] != needle[j] {
+				ok = false
+
+				break
+			}
+		}
+		if ok {
+			return i
+		}
+	}
+
+	return -1
+}
+
+func TestPatternPaddingAndPickFoldPair(t *testing.T) {
+	t.Parallel()
+	// foldA, foldB, and foldSkip fit inside Pattern's existing 3-byte bool
+	// padding (total size stays 96 bytes on 64-bit platforms).
+	if unsafe.Sizeof(uintptr(0)) == 8 && unsafe.Sizeof(Pattern{}) != 96 {
+		t.Fatalf("Pattern size = %d, want 96", unsafe.Sizeof(Pattern{}))
+	}
+
+	cases := []struct {
+		needle   string
+		wantA    byte
+		wantB    byte
+		wantSkip bool
+	}{
+		{"expected", 'x', 'p', false},
+		{"service", 'v', 'c', false},
+		{"connection", 'c', 'c', false},
+		{"deadline", 'd', 'l', false},
+		{"error_timeout", '_', 'm', true},
+		{"status=503", '=', 'u', true},
+		{"POST /", '/', 'p', true},
+		{"user@host", '@', 'u', true},
+		{"charg", 'g', 'c', false},
+		{"tion", 'n', 'i', false},
+		{"nnec", 'c', 'n', false},
+	}
+	for _, tc := range cases {
+		p := Substring(tc.needle).IgnoreCase()
+		if p.foldA == p.foldB {
+			t.Fatalf("%q: foldA == foldB == %d", tc.needle, p.foldA)
+		}
+		gotA, gotB := p.needle[p.foldA], p.needle[p.foldB]
+		if gotA != tc.wantA || gotB != tc.wantB || p.foldSkip != tc.wantSkip {
+			t.Errorf("%q: got (%q@%d, %q@%d, skip=%v), want (%q, %q, skip=%v)",
+				tc.needle, gotA, p.foldA, gotB, p.foldB, p.foldSkip, tc.wantA, tc.wantB, tc.wantSkip)
+		}
+	}
+
+	// Tie-breaking by wider byte distance |a - b|.
+	p := Substring("aeaeaea").IgnoreCase()
+	if p.foldA != 0 || p.foldB != 6 {
+		t.Errorf("tie distance on %q: got (%d, %d), want (0, 6)", p.needle, p.foldA, p.foldB)
+	}
+
+	// Needles longer than 256 bytes clamp anchor selection to [:256].
+	longNeedle := strings.Repeat("a", 260) + "z"
+	lp := Substring(longNeedle).IgnoreCase()
+	if int(lp.foldA) >= 256 || int(lp.foldB) >= 256 || lp.foldA == lp.foldB {
+		t.Errorf("long needle anchors out of range: (%d, %d)", lp.foldA, lp.foldB)
+	}
+}
+
+func TestIndexFoldParityExhaustive(t *testing.T) {
+	t.Parallel()
+	needles := []string{
+		"a", "z", "=", "@", "9",
+		"ab", "a=", "_x", "@@",
+		"error", "expected", "deadline", "service", "connection",
+		"error_timeout", "status=503", "POST /", "dense:colon",
+		"charg", "tion", "nnec", "a@b", "[x]",
+		strings.Repeat("ab", 130) + "xyz",
+	}
+	r := rand.New(rand.NewSource(47))
+
+	// Cover text lengths 0..512, unaligned starts 0..31, overlapping matches,
+	// non-letter fold edge cases (@/`, [/{), and dense IndexByte cutover.
+	for _, rawNeedle := range needles {
+		p := Substring(rawNeedle).IgnoreCase()
+		for _, size := range []int{0, 1, 2, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 255, 256, 260, 320, 512} {
+			if size < len(rawNeedle) {
+				buf := make([]byte, size)
+				if got := p.index(buf, 0); got != -1 {
+					t.Fatalf("%q in %dB: got %d, want -1", rawNeedle, size, got)
+				}
+
+				continue
+			}
+			positions := []int{0, size - len(rawNeedle)}
+			for _, off := range []int{1, 7, 8, 15, 16, 31, 32, 63, 64, 127, 128, size / 2, size - len(rawNeedle) - 1} {
+				if off >= 0 && off+len(rawNeedle) <= size {
+					positions = append(positions, off)
+				}
+			}
+			for _, at := range positions {
+				alignOff := r.Intn(32)
+				raw := make([]byte, alignOff+size)
+				text := raw[alignOff:]
+				fill := byte(':')
+				if p.foldSkip {
+					fill = p.needle[p.foldA]
+				}
+				for i := range text {
+					if i%3 == 0 {
+						text[i] = fill
+					} else {
+						text[i] = byte('a' + (i*7)%26)
+					}
+				}
+				for j := 0; j < len(p.needle); j++ {
+					c := p.needle[j]
+					if c >= 'a' && c <= 'z' && (at+j)%2 == 0 {
+						c -= 0x20
+					}
+					text[at+j] = c
+				}
+				want := indexFoldRef(text, p.needle, p.foldMask)
+				if got := p.index(text, 0); got != want {
+					t.Fatalf("p.index(%q) size=%d at=%d align=%d: got %d, want %d", rawNeedle, size, at, alignOff, got, want)
+				}
+				if got := indexFold(text, p.needle, p.foldMask); got != want {
+					t.Fatalf("indexFold(%q) size=%d at=%d: got %d, want %d", rawNeedle, size, at, got, want)
+				}
+				if len(p.needle) >= 2 {
+					if got := indexFold2SWAR(text, p.needle, p.foldMask, p.foldA, p.foldB); got != want {
+						t.Fatalf("indexFold2SWAR(%q) size=%d at=%d: got %d, want %d", rawNeedle, size, at, got, want)
+					}
+				}
+			}
+		}
+	}
+
+	var data []byte
+	offsets := []uint32{0}
+	for i := 0; i < 600; i++ {
+		if i%5 == 0 {
+			data = append(data, "STATUS=503 POST /api ERROR_TIMEOUT Connection Expected "...)
+		} else if i%3 == 0 {
+			data = append(data, "a:b:c:d:e:f:g:h:i:j:k:l:m:n:o:p:q:r:s:t:u:v:w:x:y:z "...)
+		} else {
+			data = append(data, "alpha beta gamma delta epsilon zeta eta theta "...)
+		}
+		offsets = append(offsets, uint32(len(data)))
+	}
+	for _, rawNeedle := range []string{"a", "=", "ab", "status=503", "POST /", "error_timeout", "connection", "expected", "dense:colon", "absent"} {
+		for _, p := range []Pattern{
+			Substring(rawNeedle).IgnoreCase(),
+			Word(rawNeedle).IgnoreCase(),
+			Prefix(rawNeedle).IgnoreCase(),
+		} {
+			var want []uint32
+			for i := 0; i < len(offsets)-1; i++ {
+				if p.Match(data[offsets[i]:offsets[i+1]]) {
+					want = append(want, uint32(i))
+				}
+			}
+			got := p.AppendMatches(nil, offsets, data)
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("AppendMatches(%q) got %d hits, want %d hits", rawNeedle, len(got), len(want))
+			}
+		}
+	}
+}
+
+func FuzzIndexFoldParity(f *testing.F) {
+	f.Add([]byte("Status=503 ERROR_TIMEOUT connection expected deadline"), []byte("error_timeout"), uint8(0))
+	f.Add([]byte("::::::::::::::::::::::::::::::dense:colon"), []byte("dense:colon"), uint8(7))
+	f.Add([]byte("a`b {X} [X] POST /api/v1"), []byte("POST /"), uint8(15))
+	f.Add(make([]byte, 512), []byte("ab"), uint8(31))
+	f.Fuzz(func(t *testing.T, raw, rawNeedle []byte, alignByte uint8) {
+		if len(rawNeedle) == 0 || len(rawNeedle) > 300 {
+			return
+		}
+		needleBytes := make([]byte, len(rawNeedle))
+		for i, c := range rawNeedle {
+			needleBytes[i] = c & 0x7F
+		}
+		p := Substring(string(needleBytes)).IgnoreCase()
+		off := int(alignByte) & 31
+		if off > len(raw) {
+			off = 0
+		}
+		text := raw[off:]
+		if len(text) > 512 {
+			text = text[:512]
+		}
+		want := indexFoldRef(text, p.needle, p.foldMask)
+		if got := p.index(text, 0); got != want {
+			t.Fatalf("p.index(%q) in %dB (align=%d): got %d, want %d", p.needle, len(text), off, got, want)
+		}
+		if len(p.needle) == 1 && p.foldMask[0] != 0 {
+			if got := indexFold1SWAR(text, p.needle[0]); got != want {
+				t.Fatalf("indexFold1SWAR(%q): got %d, want %d", p.needle, got, want)
+			}
+		} else if len(p.needle) >= 2 {
+			if got := indexFold2SWAR(text, p.needle, p.foldMask, p.foldA, p.foldB); got != want {
+				t.Fatalf("indexFold2SWAR(%q): got %d, want %d", p.needle, got, want)
+			}
+		}
+		if len(text) > 0 {
+			offsets := []uint32{0}
+			for pos := 0; pos < len(text); {
+				step := int(text[pos]&31) + 1
+				if pos+step > len(text) {
+					step = len(text) - pos
+				}
+				pos += step
+				offsets = append(offsets, uint32(pos))
+			}
+			var wantEntries []uint32
+			for i := 0; i < len(offsets)-1; i++ {
+				if indexFoldRef(text[offsets[i]:offsets[i+1]], p.needle, p.foldMask) >= 0 {
+					wantEntries = append(wantEntries, uint32(i))
+				}
+			}
+			gotEntries := p.AppendMatches(nil, offsets, text)
+			if len(gotEntries) != len(wantEntries) {
+				t.Fatalf("AppendMatches(%q): got %v, want %v", p.needle, gotEntries, wantEntries)
+			}
+			for i := range wantEntries {
+				if gotEntries[i] != wantEntries[i] {
+					t.Fatalf("AppendMatches(%q)[%d]: got %d, want %d", p.needle, i, gotEntries[i], wantEntries[i])
+				}
+			}
+		}
+	})
 }

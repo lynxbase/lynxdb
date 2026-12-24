@@ -3,7 +3,6 @@ package tokenfilter
 import (
 	"regexp"
 	"regexp/syntax"
-	"sort"
 	"unicode/utf8"
 )
 
@@ -167,7 +166,7 @@ func (p Pattern) appendRegexpMatches(dst, offsets []uint32, data []byte) []uint3
 		if at < 0 {
 			break
 		}
-		entry += sort.Search(n-entry-1, func(k int) bool { return int(offsets[entry+k+1]) > at })
+		entry = advanceEntry(offsets, entry, n, at)
 		lo, hi := int(offsets[entry]), int(offsets[entry+1])
 		// A needle that runs past the end of its value is not in it.
 		if at+len(p.needle) > hi {
