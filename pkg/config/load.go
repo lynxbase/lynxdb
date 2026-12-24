@@ -342,6 +342,114 @@ var envBindings = []envBinding{
 			return nil
 		},
 		func(c *Config) string { return strconv.FormatBool(c.Storage.NgramFilterOn()) }},
+	{LYNXDB_STORAGE_MODE, "storage.mode",
+		func(c *Config, v string) error {
+			c.Storage.Mode = v
+
+			return nil
+		},
+		func(c *Config) string { return c.Storage.Mode }},
+	{LYNXDB_STORAGE_STAGING_MAX_BYTES, "storage.staging_max_bytes",
+		func(c *Config, v string) error {
+			b, err := ParseByteSize(v)
+			if err != nil {
+				return err
+			}
+			c.Storage.StagingMaxBytes = b
+
+			return nil
+		},
+		func(c *Config) string { return c.Storage.StagingMaxBytes.String() }},
+	{LYNXDB_STORAGE_S3_BUCKET, "storage.s3.bucket",
+		func(c *Config, v string) error {
+			c.Storage.S3.Bucket = v
+
+			return nil
+		},
+		func(c *Config) string { return c.Storage.S3.Bucket }},
+	{LYNXDB_STORAGE_S3_PREFIX, "storage.s3.prefix",
+		func(c *Config, v string) error {
+			c.Storage.S3.Prefix = v
+
+			return nil
+		},
+		func(c *Config) string { return c.Storage.S3.Prefix }},
+	{LYNXDB_STORAGE_S3_ENDPOINT, "storage.s3.endpoint",
+		func(c *Config, v string) error {
+			c.Storage.S3.Endpoint = v
+
+			return nil
+		},
+		func(c *Config) string { return c.Storage.S3.Endpoint }},
+	{LYNXDB_STORAGE_S3_REGION, "storage.s3.region",
+		func(c *Config, v string) error {
+			c.Storage.S3.Region = v
+
+			return nil
+		},
+		func(c *Config) string { return c.Storage.S3.Region }},
+	{LYNXDB_STORAGE_S3_COLD_AFTER, "storage.s3.cold_after",
+		func(c *Config, v string) error {
+			d, err := ParseDuration(v)
+			if err != nil {
+				return err
+			}
+			c.Storage.S3.ColdAfter = d
+
+			return nil
+		},
+		func(c *Config) string { return c.Storage.S3.ColdAfter.String() }},
+	{LYNXDB_STORAGE_S3_ON_UNAVAILABLE, "storage.s3.on_unavailable",
+		func(c *Config, v string) error {
+			c.Storage.S3.OnUnavailable = v
+
+			return nil
+		},
+		func(c *Config) string { return c.Storage.S3.OnUnavailable }},
+	{LYNXDB_STORAGE_S3_UPLOAD_CONCURRENCY, "storage.s3.upload_concurrency",
+		func(c *Config, v string) error {
+			n, err := strconv.Atoi(v)
+			if err != nil {
+				return err
+			}
+			c.Storage.S3.UploadConcurrency = n
+
+			return nil
+		},
+		func(c *Config) string { return strconv.Itoa(c.Storage.S3.UploadConcurrency) }},
+	{LYNXDB_STORAGE_S3_UPLOAD_PART_BYTES, "storage.s3.upload_part_bytes",
+		func(c *Config, v string) error {
+			b, err := ParseByteSize(v)
+			if err != nil {
+				return err
+			}
+			c.Storage.S3.UploadPartBytes = b
+
+			return nil
+		},
+		func(c *Config) string { return c.Storage.S3.UploadPartBytes.String() }},
+	{LYNXDB_STORAGE_S3_GC_GRACE_PERIOD, "storage.s3.gc_grace_period",
+		func(c *Config, v string) error {
+			d, err := ParseDuration(v)
+			if err != nil {
+				return err
+			}
+			c.Storage.S3.GCGracePeriod = d
+
+			return nil
+		},
+		func(c *Config) string { return c.Storage.S3.GCGracePeriod.String() }},
+	{LYNXDB_STORAGE_S3_FORCE_TAKEOVER, "storage.s3.force_takeover",
+		func(c *Config, v string) error {
+			b, err := strconv.ParseBool(v)
+			if err != nil {
+				return err
+			}
+			c.Storage.S3.ForceTakeover = b
+
+			return nil
+		},
+		func(c *Config) string { return strconv.FormatBool(c.Storage.S3.ForceTakeover) }},
 	{LYNXDB_STORAGE_OBJECT_STORE_URI, "storage.object_store.uri",
 		func(c *Config, v string) error {
 			c.Storage.ObjectStore.URI = v

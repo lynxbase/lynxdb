@@ -56,7 +56,7 @@ func (c *Config) Validate() error {
 		return validationErr("", "log_level", c.LogLevel, "must be debug, info, warn, or error")
 	}
 
-	if err := c.Storage.validate(c.DataDir); err != nil {
+	if err := c.Storage.validate(c.DataDir, c.Query.Timeout.Duration()); err != nil {
 		return err
 	}
 	if err := c.Query.validate(); err != nil {
@@ -93,7 +93,15 @@ func (c *Config) ValidateWarnings(effectiveMemory int64) []string {
 	return warnings
 }
 
-func (s *StorageConfig) validate(dataDir string) error {
+func (s *StorageConfig) validate(dataDir string, queryTimeout time.Duration) error {
+	switch strings.ToLower(strings.TrimSpace(s.Mode)) {
+	case "", "local", "hybrid", "s3_primary":
+	default:
+		return validationErr("storage", "mode", s.Mode, "must be local, hybrid, or s3_primary")
+	}
+	if s.StagingMaxBytes < 0 {
+		return validationErr("storage", "staging_max_bytes", s.StagingMaxBytes.String(), "must not be negative")
+	}
 	if s.MaxBytes < 0 {
 		return validationErr("storage", "max_bytes", s.MaxBytes.String(), "must not be negative")
 	}
@@ -151,8 +159,57 @@ func (s *StorageConfig) validate(dataDir string) error {
 	if err := s.ObjectStore.validate(); err != nil {
 		return err
 	}
+	if err := s.S3.validate(s.EffectiveMode(), s.EffectiveObjectStore(), queryTimeout); err != nil {
+		return err
+	}
 
 	return s.Cache.validate()
+}
+
+func (s3 *S3StorageConfig) validate(mode string, eff ObjectStoreConfig, queryTimeout time.Duration) error {
+	if s3.ColdAfter < 0 {
+		return validationErr("storage", "s3.cold_after", s3.ColdAfter.String(), "must not be negative")
+	}
+	switch strings.ToLower(strings.TrimSpace(s3.OnUnavailable)) {
+	case "", "fail", "partial":
+	default:
+		return validationErr("storage", "s3.on_unavailable", s3.OnUnavailable, "must be fail or partial")
+	}
+	if s3.UploadConcurrency < 0 {
+		return validationErr("storage", "s3.upload_concurrency", fmt.Sprintf("%d", s3.UploadConcurrency), "must not be negative")
+	}
+	if s3.UploadPartBytes < 0 {
+		return validationErr("storage", "s3.upload_part_bytes", s3.UploadPartBytes.String(), "must not be negative")
+	}
+	if s3.UploadPartBytes > 0 && s3.UploadPartBytes < 5*MB {
+		return validationErr("storage", "s3.upload_part_bytes", s3.UploadPartBytes.String(), "must be 0 or at least 5mb")
+	}
+	if s3.Endpoint != "" {
+		rawEP := strings.TrimSpace(s3.Endpoint)
+		if !strings.Contains(rawEP, "://") {
+			rawEP = "https://" + rawEP
+		}
+		u, err := url.Parse(rawEP)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.RawQuery != "" || u.Fragment != "" {
+			return validationErr("storage", "s3.endpoint", s3.Endpoint, "must be a valid http(s)://host[:port] URL")
+		}
+	}
+	if s3.GCGracePeriod < 0 {
+		return validationErr("storage", "s3.gc_grace_period", s3.GCGracePeriod.String(), "must not be negative")
+	}
+	if s3.GCGracePeriod > 0 {
+		if s3.GCGracePeriod.Duration() < 10*time.Minute {
+			return validationErr("storage", "s3.gc_grace_period", s3.GCGracePeriod.String(), "must be at least 10m")
+		}
+		if queryTimeout > 0 && s3.GCGracePeriod.Duration() < queryTimeout {
+			return validationErr("storage", "s3.gc_grace_period", s3.GCGracePeriod.String(),
+				fmt.Sprintf("must be >= query.timeout (%s)", queryTimeout))
+		}
+	}
+	if (mode == "hybrid" || mode == "s3_primary") && strings.TrimSpace(eff.URI) == "" {
+		return validationErr("storage", "mode", mode, "requires storage.s3.bucket or storage.object_store.uri")
+	}
+	return nil
 }
 
 func (c *CacheConfig) validate() error {
