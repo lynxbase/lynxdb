@@ -260,8 +260,8 @@ func findTeddy3AVX2(buf []byte, lo0, hi0, lo1, hi1, lo2, hi2 archsimd.Uint8x32) 
 	i := 0
 	for ; i+32 <= n; i += 32 {
 		v := archsimd.LoadUint8x32Array((*[32]uint8)(unsafe.Add(base, i)))
-		lo := v.And(mask0F).AsInt8x32()
-		hi := v.AsUint16x16().ShiftAllRight(4).AsUint8x32().And(mask0F).AsInt8x32()
+		lo := v.And(mask0F).BitsToInt8()
+		hi := v.ReshapeToUint16s().ShiftAllRight(4).ReshapeToUint8s().And(mask0F).BitsToInt8()
 
 		r0 := lo0.PermuteOrZeroGrouped(lo).And(hi0.PermuteOrZeroGrouped(hi))
 		r1 := lo1.PermuteOrZeroGrouped(lo).And(hi1.PermuteOrZeroGrouped(hi))
@@ -300,16 +300,16 @@ func findTeddy3AVX512(buf []byte, lo0, hi0, lo1, hi1, lo2, hi2 archsimd.Uint8x64
 	i := 0
 	for ; i+64 <= n; i += 64 {
 		v := archsimd.LoadUint8x64Array((*[64]uint8)(unsafe.Add(base, i)))
-		lo := v.And(mask0F).AsInt8x64()
-		hi := v.AsUint16x32().ShiftAllRight(4).AsUint8x64().And(mask0F).AsInt8x64()
+		lo := v.And(mask0F).BitsToInt8()
+		hi := v.ReshapeToUint16s().ShiftAllRight(4).ReshapeToUint8s().And(mask0F).BitsToInt8()
 
 		r0 := lo0.PermuteOrZeroGrouped(lo).And(hi0.PermuteOrZeroGrouped(hi))
 		r1 := lo1.PermuteOrZeroGrouped(lo).And(hi1.PermuteOrZeroGrouped(hi))
 		r2 := lo2.PermuteOrZeroGrouped(lo).And(hi2.PermuteOrZeroGrouped(hi))
 
-		y0 := prev0.AsUint64x8().ConcatPermute(r0.AsUint64x8(), shiftIdx).AsUint8x64()
+		y0 := prev0.ReshapeToUint64s().ConcatPermute(r0.ReshapeToUint64s(), shiftIdx).ReshapeToUint8s()
 		s0 := r0.ConcatShiftBytesRightGrouped(y0, 14)
-		y1 := prev1.AsUint64x8().ConcatPermute(r1.AsUint64x8(), shiftIdx).AsUint8x64()
+		y1 := prev1.ReshapeToUint64s().ConcatPermute(r1.ReshapeToUint64s(), shiftIdx).ReshapeToUint8s()
 		s1 := r1.ConcatShiftBytesRightGrouped(y1, 15)
 
 		cand := s0.And(s1).And(r2)
@@ -493,8 +493,8 @@ func findTeddy2AVX2(buf []byte, lo0, hi0, lo1, hi1 archsimd.Uint8x32) (rel, scan
 	i := 0
 	for ; i+32 <= n; i += 32 {
 		v := archsimd.LoadUint8x32Array((*[32]uint8)(unsafe.Add(base, i)))
-		lo := v.And(mask0F).AsInt8x32()
-		hi := v.AsUint16x16().ShiftAllRight(4).AsUint8x32().And(mask0F).AsInt8x32()
+		lo := v.And(mask0F).BitsToInt8()
+		hi := v.ReshapeToUint16s().ShiftAllRight(4).ReshapeToUint8s().And(mask0F).BitsToInt8()
 
 		r0 := lo0.PermuteOrZeroGrouped(lo).And(hi0.PermuteOrZeroGrouped(hi))
 		r1 := lo1.PermuteOrZeroGrouped(lo).And(hi1.PermuteOrZeroGrouped(hi))
@@ -528,13 +528,13 @@ func findTeddy2AVX512(buf []byte, lo0, hi0, lo1, hi1 archsimd.Uint8x64) (rel, sc
 	i := 0
 	for ; i+64 <= n; i += 64 {
 		v := archsimd.LoadUint8x64Array((*[64]uint8)(unsafe.Add(base, i)))
-		lo := v.And(mask0F).AsInt8x64()
-		hi := v.AsUint16x32().ShiftAllRight(4).AsUint8x64().And(mask0F).AsInt8x64()
+		lo := v.And(mask0F).BitsToInt8()
+		hi := v.ReshapeToUint16s().ShiftAllRight(4).ReshapeToUint8s().And(mask0F).BitsToInt8()
 
 		r0 := lo0.PermuteOrZeroGrouped(lo).And(hi0.PermuteOrZeroGrouped(hi))
 		r1 := lo1.PermuteOrZeroGrouped(lo).And(hi1.PermuteOrZeroGrouped(hi))
 
-		y0 := prev0.AsUint64x8().ConcatPermute(r0.AsUint64x8(), shiftIdx).AsUint8x64()
+		y0 := prev0.ReshapeToUint64s().ConcatPermute(r0.ReshapeToUint64s(), shiftIdx).ReshapeToUint8s()
 		s0 := r0.ConcatShiftBytesRightGrouped(y0, 15)
 
 		cand := s0.And(r1)
