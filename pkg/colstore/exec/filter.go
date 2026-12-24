@@ -763,6 +763,9 @@ func (w *worker) evalAny(p *pred, depth int) (verdict, error) {
 	if w.ext != nil {
 		return w.evalAnyExternal(p, depth), nil
 	}
+	if w.b == nil {
+		return w.evalAnyLake(p, depth)
+	}
 	excluded := w.excludedBitmap()
 	cands := w.anyRefs[:0]
 	var sx *part.WordIndex

@@ -381,6 +381,13 @@ func Run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options) 
 	return run(ctx, snap, plan, opts, true, defaultLimits())
 }
 
+// RunLake executes plan over an external LakeSource (Tier 0 metadata fast paths
+// and Tier 1/2 virtual-block streams) while leaving the local *colstore.Snapshot
+// mmap execution path untouched.
+func RunLake(ctx context.Context, src LakeSource, plan Node, opts Options) (*Result, error) {
+	return runLake(ctx, src, plan, opts)
+}
+
 func run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options, allowRowTop bool, limits aggLimits) (*Result, error) {
 	if snap.NeedsPrepare() {
 		minT, maxT := scanTimeBounds(plan)
