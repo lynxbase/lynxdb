@@ -66,6 +66,17 @@ type StoreOptions struct {
 	// MergeMemory sets a private budget in bytes, zero for automatic.
 	MergeBudget *MergeBudget
 	MergeMemory int64
+	// MergeWorkers optionally shares a server-wide merge worker semaphore
+	// across stores. When nil (and MergeWorkerPool is nil), each store sizes
+	// its own worker channel to GOMAXPROCS.
+	MergeWorkers chan struct{}
+	// MergeWorkerPool optionally provides adaptive server-wide merge worker
+	// pacing backed by a shared permit channel. When set, it overrides
+	// MergeWorkers with its backing channel.
+	MergeWorkerPool *MergeWorkerPool
+	// IngestActivity optionally tracks server-wide active and recent flushes
+	// across all stores for dynamic query and merge worker pacing.
+	IngestActivity *IngestActivity
 	// MergeBlocks limits the width of merge groups. When neither byte
 	// setting is supplied, each unit also contributes 8 MiB to the budget.
 	MergeBlocks int
@@ -140,6 +151,7 @@ type Store struct {
 	done       chan struct{}
 	stopped    chan struct{}
 	cores      chan struct{}
+	workerPool *MergeWorkerPool
 	mergeCtx   context.Context
 	stopMerges context.CancelFunc
 
@@ -321,13 +333,21 @@ func OpenStore(path string, opts StoreOptions) (*Store, error) {
 	if opts.OnPartRetire != nil {
 		dir.SetOnRetire(opts.OnPartRetire)
 	}
+	cores := opts.MergeWorkers
+	if opts.MergeWorkerPool != nil {
+		cores = opts.MergeWorkerPool.Channel()
+	}
+	if cores == nil {
+		cores = make(chan struct{}, runtime.GOMAXPROCS(0))
+	}
 	s := &Store{
 		dir: dir, opts: opts,
 		wake: make(chan struct{}, 1), done: make(chan struct{}), stopped: make(chan struct{}),
-		cores:     make(chan struct{}, runtime.GOMAXPROCS(0)),
-		maxShards: max(1, runtime.GOMAXPROCS(0)),
-		roomCh:    make(chan struct{}),
-		closingCh: make(chan struct{}),
+		cores:      cores,
+		workerPool: opts.MergeWorkerPool,
+		maxShards:  max(1, runtime.GOMAXPROCS(0)),
+		roomCh:     make(chan struct{}),
+		closingCh:  make(chan struct{}),
 	}
 	s.mergeCtx, s.stopMerges = context.WithCancel(context.Background())
 	s.rewriteWaiter.wake = s.kick
@@ -367,6 +387,29 @@ func (s *Store) WriteFailed() bool {
 // the threshold at which merges stop yielding to ingest.
 func (s *Store) MergesBehind() bool {
 	return s.opts.MergeBacklog > 0 && int(s.due.Load()) >= s.opts.MergeBacklog
+}
+
+// RunsDue returns the number of sorted runs currently waiting to merge
+// without taking snapshots or acquiring locks.
+func (s *Store) RunsDue() int {
+	return int(s.due.Load())
+}
+
+// HasMergeBacklog reports whether pending merge runs have reached half of
+// MergeBacklog, signaling adaptive merge worker boost under contention.
+func (s *Store) HasMergeBacklog() bool {
+	if s.opts.MergeBacklog <= 0 {
+		return false
+	}
+	return int(s.due.Load()) >= max(1, s.opts.MergeBacklog/2)
+}
+
+// IsCompacting reports whether an explicit Compact() request is active.
+func (s *Store) IsCompacting() bool {
+	s.mu.Lock()
+	c := s.compact
+	s.mu.Unlock()
+	return c
 }
 
 // Written is Dir.Written for the store's directory.
@@ -1169,7 +1212,15 @@ func (s *Store) flushBuffers(age time.Duration, full bool) (*flushRecord, error)
 
 func (s *Store) writeFlush(rec *flushRecord) (err error) {
 	s.flushWrites.Add(1)
-	defer s.flushWrites.Add(-1)
+	if s.opts.IngestActivity != nil {
+		s.opts.IngestActivity.BeginFlush()
+	}
+	defer func() {
+		s.flushWrites.Add(-1)
+		if s.opts.IngestActivity != nil {
+			s.opts.IngestActivity.EndFlush()
+		}
+	}()
 	defer recoverWrite(&err)
 	files, err := s.writeRuns(rec.batches, rec.sorted, nil, false)
 	if err != nil {
@@ -2131,8 +2182,14 @@ func (s *Store) mergeRuns(runs []sortedRun, intermediate, lone bool) (err error)
 			rows += h.Rows
 		}
 	}
-	n := mergeRangeCount(rows, runtime.GOMAXPROCS(0), len(runs), s.opts.BlockRows)
-	rm := &rangeMerges{s: s, srcs: srcs, runs: len(runs), opts: s.opts.Part, lone: lone}
+	coresLimit := runtime.GOMAXPROCS(0)
+	if s.workerPool != nil {
+		coresLimit = max(1, s.workerPool.Limit())
+	} else if s.opts.MergeWorkers != nil {
+		coresLimit = max(1, cap(s.opts.MergeWorkers))
+	}
+	n := mergeRangeCount(rows, coresLimit, len(runs), s.opts.BlockRows)
+	rm := &rangeMerges{s: s, srcs: srcs, runs: len(runs), opts: s.opts.Part, lone: lone, workerPool: s.workerPool}
 	rm.opts.Intermediate = intermediate
 	if rm.opts.FilterGroupBlocks == 0 {
 		rm.opts.FilterGroupBlocks = part.CompactFilterGroupBlocks
@@ -2241,6 +2298,7 @@ type rangeMerges struct {
 	onError     func(error)
 	unparked    bool
 	lone        bool
+	workerPool  *MergeWorkerPool
 	acquireCore func() (func(), bool)
 
 	// mu guards ranges, the ends of the ranges and started, which is set
@@ -2286,8 +2344,14 @@ func (rm *rangeMerges) plan(ctx context.Context, n int) error {
 	if rm.samples != nil && len(rm.ranges) > 0 {
 		rm.minPartRows = (rm.samples.Total() / len(rm.ranges)) / 3
 	}
+	planWorkers := runtime.GOMAXPROCS(0)
+	if rm.workerPool != nil {
+		planWorkers = max(1, rm.workerPool.Limit())
+	} else if rm.s.opts.MergeWorkers != nil {
+		planWorkers = max(1, cap(rm.s.opts.MergeWorkers))
+	}
 	estimates := make([]part.MergeEstimate, len(rm.ranges))
-	err := sideBySide(len(rm.ranges), runtime.GOMAXPROCS(0), func(i int) error {
+	err := sideBySide(len(rm.ranges), planWorkers, func(i int) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -2317,7 +2381,12 @@ func (rm *rangeMerges) plan(ctx context.Context, n int) error {
 // background work. Neither holds a core while waiting for memory.
 func (rm *rangeMerges) run(ctx context.Context, cores chan struct{}) (err error) {
 	budget := rm.s.opts.MergeBudget
-	rm.acquireCore = coreGate(cores).acquirer(budget)
+	pool := rm.workerPool
+	if pool != nil {
+		rm.acquireCore = pool.acquirer(budget)
+	} else {
+		rm.acquireCore = coreGate(cores).acquirer(budget)
+	}
 	var wg sync.WaitGroup
 	// All writers must stop before any output can be aborted, even if
 	// launching a later range panics.
@@ -2347,19 +2416,32 @@ func (rm *rangeMerges) run(ctx context.Context, cores chan struct{}) (err error)
 		if err = budget.acquire(ctx, r.bytes); err != nil {
 			break
 		}
-		select {
-		case cores <- struct{}{}:
-		case <-ctx.Done():
-			budget.Release(r.bytes)
-			err = ctx.Err()
-		}
-		if err != nil {
-			break
+		if pool != nil {
+			if err = pool.Acquire(ctx); err != nil {
+				budget.Release(r.bytes)
+				break
+			}
+		} else {
+			select {
+			case cores <- struct{}{}:
+			case <-ctx.Done():
+				budget.Release(r.bytes)
+				err = ctx.Err()
+			}
+			if err != nil {
+				break
+			}
 		}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			defer func() { <-cores }()
+			defer func() {
+				if pool != nil {
+					pool.Release()
+				} else {
+					<-cores
+				}
+			}()
 			rm.work(r)
 		}()
 	}
@@ -2547,6 +2629,9 @@ func (s *Store) countRuns() {
 		due += len(set)
 	}
 	s.due.Store(int32(due))
+	if s.workerPool != nil && s.HasMergeBacklog() {
+		s.workerPool.Notify()
+	}
 }
 
 // pressingBytes is the input in Append's buffers from which a flush is

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -35,6 +36,12 @@ type Config struct {
 	// MaxIndexes optionally caps the number of indexes in the database;
 	// zero leaves index count unlimited.
 	MaxIndexes int
+	// MergeWorkers sets the explicit server-wide background merge worker cap
+	// across all stores; zero enables automatic adaptive pacing.
+	MergeWorkers int
+	// MaxQueryWorkers caps per-query scan parallelism; zero uses GOMAXPROCS
+	// when idle and 3/4 of GOMAXPROCS under active ingest pressure.
+	MaxQueryWorkers int
 }
 
 // ErrClosed reports the use of a database after Close.
@@ -50,10 +57,14 @@ var ErrIndexName = errors.New("columnar: index names hold letters, digits, dots,
 // their own under one directory. An index comes into being with its first
 // events or with Create; its directory holds its settings.
 type DB struct {
-	cfg          Config
-	temporary    bool
-	createFailed atomic.Pointer[error]
-	maxIndexes   atomic.Int64
+	cfg             Config
+	temporary       bool
+	createFailed    atomic.Pointer[error]
+	maxIndexes      atomic.Int64
+	maxQueryWorkers atomic.Int64
+	mergeWorkers    *colstore.MergeWorkerPool
+	ingestActivity  *colstore.IngestActivity
+	queryBusy       atomic.Pointer[func() bool]
 
 	retentionMu sync.RWMutex // retention passes exclude deletions and policy changes
 	mu          sync.RWMutex
@@ -69,13 +80,41 @@ func Open(cfg Config) (*DB, error) {
 	if cfg.Store.MergeMemory < 0 {
 		return nil, errors.New("columnar: merge memory must not be negative")
 	}
+	if cfg.MergeWorkers < 0 {
+		return nil, errors.New("columnar: merge workers must not be negative")
+	}
+	if cfg.MaxQueryWorkers < 0 {
+		return nil, errors.New("columnar: max query workers must not be negative")
+	}
 	cfg.Store.MergeBudget = cfg.Store.MergeMemoryBudget()
+	if cfg.Store.IngestActivity == nil {
+		cfg.Store.IngestActivity = &colstore.IngestActivity{}
+	}
+	mergeWorkers := cfg.Store.MergeWorkerPool
+	if mergeWorkers == nil && cfg.Store.MergeWorkers == nil {
+		mergeWorkers = colstore.NewMergeWorkerPool(cfg.MergeWorkers)
+		cfg.Store.MergeWorkerPool = mergeWorkers
+		cfg.Store.MergeWorkers = mergeWorkers.Channel()
+	} else if mergeWorkers != nil && cfg.Store.MergeWorkers == nil {
+		cfg.Store.MergeWorkers = mergeWorkers.Channel()
+	}
 	db := &DB{
-		cfg: cfg, stores: map[string]*colstore.Store{}, settings: map[string]Settings{},
-		creating: map[string]chan struct{}{}, unavailable: map[string]error{},
+		cfg:            cfg,
+		mergeWorkers:   mergeWorkers,
+		ingestActivity: cfg.Store.IngestActivity,
+		stores:         map[string]*colstore.Store{},
+		settings:       map[string]Settings{},
+		creating:       map[string]chan struct{}{},
+		unavailable:    map[string]error{},
 	}
 	if cfg.MaxIndexes > 0 {
 		db.maxIndexes.Store(int64(cfg.MaxIndexes))
+	}
+	if cfg.MaxQueryWorkers > 0 {
+		db.maxQueryWorkers.Store(int64(cfg.MaxQueryWorkers))
+	}
+	if mergeWorkers != nil {
+		mergeWorkers.SetProbes(db.mergeBusy, db.hasMergeBacklog)
 	}
 	if cfg.Store.IngestBudget != nil {
 		cfg.Store.IngestBudget.SetOnPressure(db.flushLargestStores)
@@ -332,6 +371,146 @@ func (db *DB) SetMaxIndexes(limit int) {
 	db.maxIndexes.Store(int64(limit))
 }
 
+// SetMaxQueryWorkers updates the explicit per-query scan worker cap; values
+// <= 0 restore automatic adaptive sizing.
+func (db *DB) SetMaxQueryWorkers(limit int) {
+	if limit < 0 {
+		limit = 0
+	}
+	db.maxQueryWorkers.Store(int64(limit))
+}
+
+// SetQueryBusyProbe registers a callback reporting whether any queries are
+// currently executing, so auto-paced background merges yield CPU to queries.
+func (db *DB) SetQueryBusyProbe(fn func() bool) {
+	if fn == nil {
+		db.queryBusy.Store(nil)
+		return
+	}
+	db.queryBusy.Store(&fn)
+}
+
+// IngestPressure reports whether sustained ingest or recent flush activity is
+// active (IngestPool.Used() > 25% of Limit or a flush active/completed within
+// the last 2 seconds).
+func (db *DB) IngestPressure() bool {
+	if b := db.cfg.Store.IngestBudget; b != nil {
+		if limit := b.Limit(); limit > 0 && b.Used() > limit/4 {
+			return true
+		}
+	}
+	return db.ingestActivity != nil && db.ingestActivity.Active(colstore.DefaultIngestPressureWindow)
+}
+
+// QueryWorkersCap returns the effective per-query scan worker ceiling right
+// now, honoring explicit query.max_workers or dynamically reserving >= 25% CPU
+// headroom when ingest pressure is active.
+func (db *DB) QueryWorkersCap() int {
+	cpus := max(1, runtime.GOMAXPROCS(0))
+	if configured := int(db.maxQueryWorkers.Load()); configured > 0 {
+		return min(cpus, configured)
+	}
+	if db.IngestPressure() {
+		return colstore.DefaultQueryWorkersUnderPressure(cpus)
+	}
+	return cpus
+}
+
+// QueryWorkersCapForBackground returns the effective scan worker ceiling for
+// background query jobs. Under ingest pressure or active interactive queries,
+// background jobs yield more CPU than interactive queries unless query.max_workers
+// is explicitly configured.
+func (db *DB) QueryWorkersCapForBackground() int {
+	capW := db.QueryWorkersCap()
+	if db.maxQueryWorkers.Load() > 0 {
+		return capW
+	}
+	queryActive := false
+	if fn := db.queryBusy.Load(); fn != nil && (*fn)() {
+		queryActive = true
+	}
+	if db.IngestPressure() || queryActive {
+		cpus := max(1, runtime.GOMAXPROCS(0))
+		return min(capW, colstore.DefaultBackgroundQueryWorkersUnderPressure(cpus))
+	}
+	return capW
+}
+
+// MergeWorkersActive returns the number of background merge workers currently
+// holding a server-wide worker permit.
+func (db *DB) MergeWorkersActive() int {
+	if db.mergeWorkers != nil {
+		return db.mergeWorkers.Active()
+	}
+	if db.cfg.Store.MergeWorkers != nil {
+		return len(db.cfg.Store.MergeWorkers)
+	}
+	return 0
+}
+
+// MergeWorkersLimit returns the current server-wide merge worker permit limit.
+func (db *DB) MergeWorkersLimit() int {
+	if db.mergeWorkers != nil {
+		return db.mergeWorkers.Limit()
+	}
+	if db.cfg.Store.MergeWorkers != nil {
+		return cap(db.cfg.Store.MergeWorkers)
+	}
+	return max(1, runtime.GOMAXPROCS(0))
+}
+
+// MergeRunsBacklog returns the total number of sorted runs waiting to merge
+// across all open indexes using O(1) atomic reads per index.
+func (db *DB) MergeRunsBacklog() int {
+	total := 0
+	for _, s := range db.all() {
+		total += s.RunsDue()
+	}
+	return total
+}
+
+func (db *DB) hasMergeBacklog() bool {
+	for _, s := range db.all() {
+		if s.HasMergeBacklog() {
+			return true
+		}
+	}
+	return false
+}
+
+func (db *DB) mergeBusy() bool {
+	if fn := db.queryBusy.Load(); fn != nil && (*fn)() {
+		return true
+	}
+	if db.ingestActivity != nil && db.ingestActivity.ActiveFlushes() > 0 {
+		return true
+	}
+	if b := db.cfg.Store.IngestBudget; b != nil {
+		if limit := b.Limit(); limit > 0 && b.Used() > limit/4 {
+			return true
+		}
+	}
+	if db.ingestActivity != nil && db.ingestActivity.Active(colstore.DefaultIngestPressureWindow) {
+		// Preserve idle single-index Compact() throughput when explicit
+		// compaction runs right after Sync() with no active queries, no
+		// active flushes, and no buffered ingest data.
+		stores := db.all()
+		compacting := false
+		for _, s := range stores {
+			if s.BufferedBytes() > 0 {
+				return true
+			}
+			if s.IsCompacting() {
+				compacting = true
+			}
+		}
+		if !compacting {
+			return true
+		}
+	}
+	return false
+}
+
 // flushLargestStores reclaims idle spare/cut batches first, then triggers
 // asynchronous flushes on the stores with the most buffered bytes until
 // projected reclaimable bytes cover targetBytes.
@@ -559,6 +738,9 @@ func (db *DB) Names() []string {
 
 // Query runs a plan over the disk parts and buffered rows of its indexes.
 func (db *DB) Query(ctx context.Context, plan *ir.Plan, opts Options) (*Result, error) {
+	if opts.Workers <= 0 && opts.MaxWorkers <= 0 {
+		opts.MaxWorkers = db.QueryWorkersCap()
+	}
 	sources, err := db.querySources(ctx, plan, opts.DefaultSource)
 	defer sources.release()
 	if err != nil {

@@ -16,6 +16,9 @@ func (db *DB) QueryPage(ctx context.Context, plan *ir.Plan, opts Options, bound 
 	if opts.Now.IsZero() {
 		opts.Now = time.Now()
 	}
+	if opts.Workers <= 0 && opts.MaxWorkers <= 0 {
+		opts.MaxWorkers = db.QueryWorkersCap()
+	}
 	if bound <= 0 || bound == math.MaxInt {
 		return db.Query(ctx, plan, opts)
 	}

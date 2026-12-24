@@ -53,6 +53,12 @@ type Config struct {
 	MinFreeSpace int64
 	// MergeMemory sets the byte budget shared by merges across all indexes. Zero selects it automatically.
 	MergeMemory int64
+	// MergeWorkers sets the explicit server-wide background merge worker cap
+	// across all indexes. Zero enables automatic adaptive pacing.
+	MergeWorkers int
+	// MaxQueryWorkers caps per-query scan parallelism. Zero uses GOMAXPROCS
+	// when idle and 3/4 of GOMAXPROCS under active ingest pressure.
+	MaxQueryWorkers int
 	// Partition, TimeFields, SortKey, PartDictionary and NoWordIndex are
 	// the settings that an index created by ingest, or with a request that
 	// leaves them out, takes; an index keeps its settings from then on.
@@ -134,6 +140,7 @@ type DB struct {
 	log  *slog.Logger
 
 	ingestBudget  *colstore.IngestBudget
+	mergeBudget   *colstore.MergeBudget
 	scheduler     AdmissionScheduler
 	fastScheduler *FairQueueScheduler
 	resultCache   *exec.ResultCache
@@ -171,6 +178,7 @@ func Open(cfg Config) (*DB, error) {
 	db := &DB{cfg: cfg, log: cfg.Logger, stop: make(chan struct{})}
 	var cachePool *mem.BytePool
 	var ingestBudget *colstore.IngestBudget
+	var mergeBudget *colstore.MergeBudget
 	if cfg.RootPool != nil {
 		cachePool = cfg.RootPool.Cache
 		if cfg.RootPool.Ingest != nil {
@@ -180,19 +188,31 @@ func Open(cfg Config) (*DB, error) {
 				Observer:    cfg.IngestBudgetObserver,
 			})
 		}
+		if cfg.RootPool.Merge != nil {
+			if cfg.MergeMemory > 0 {
+				if clamped := cfg.RootPool.ConfigureMergeLimit(cfg.MergeMemory); clamped {
+					cfg.Logger.Warn("storage.merge_memory exceeds effective memory limit; clamping",
+						"configured_bytes", cfg.MergeMemory,
+						"effective_limit_bytes", cfg.RootPool.EffectiveLimit)
+				}
+			}
+			mergeBudget = colstore.NewMergeBudgetWithPool(cfg.RootPool.Merge)
+		}
 	}
 	db.ingestBudget = ingestBudget
+	db.mergeBudget = mergeBudget
 	db.resultCache = exec.NewResultCache(cfg.ResultCacheBytes, cachePool)
 	if cachePool != nil {
 		cachePool.SetEvictor(mem.ChainEvictor(cachePool.Evictor(), db.resultCache))
 	}
-	core, err := columnar.Open(columnar.Config{Dir: cfg.Dir, Retention: cfg.Retention, MaxIndexes: cfg.MaxIndexes, OnDamagedIndex: func(name string, err error) {
+	core, err := columnar.Open(columnar.Config{Dir: cfg.Dir, Retention: cfg.Retention, MaxIndexes: cfg.MaxIndexes, MergeWorkers: cfg.MergeWorkers, MaxQueryWorkers: cfg.MaxQueryWorkers, OnDamagedIndex: func(name string, err error) {
 		cfg.Logger.Error("index unavailable at startup", "index", name, "error", err)
 	}, Store: colstore.StoreOptions{
 		WriteObserver: cfg.WriteObserver,
 		OnDiskFull:    db.noteFull,
 		OnPartRetire:  db.resultCache.InvalidatePart,
 		IngestBudget:  ingestBudget,
+		MergeBudget:   mergeBudget,
 		DataDir:       cfg.DataDir,
 		MergeMemory:   cfg.MergeMemory,
 		TimeFields:    cfg.TimeFields,
@@ -236,6 +256,7 @@ func Open(cfg Config) (*DB, error) {
 		db.scheduler = fq
 		db.fastScheduler = fq
 	}
+	db.core.SetQueryBusyProbe(func() bool { return db.ActiveQueries() > 0 })
 	db.wg.Add(2)
 	go db.watchSpace()
 	go db.maintain()
@@ -292,6 +313,27 @@ func (db *DB) appendRows(ctx context.Context, index string, lines []byte, in col
 // IngestBudget returns the shared ingest buffer budget, or nil when RootPool
 // is not configured.
 func (db *DB) IngestBudget() *colstore.IngestBudget { return db.ingestBudget }
+
+// MergeBudget returns the shared merge memory budget backed by RootPool.Merge,
+// or nil when RootPool is not configured.
+func (db *DB) MergeBudget() *colstore.MergeBudget { return db.mergeBudget }
+
+// SetMaxQueryWorkers updates the explicit per-query scan worker cap; values
+// <= 0 restore automatic adaptive sizing.
+func (db *DB) SetMaxQueryWorkers(limit int) { db.core.SetMaxQueryWorkers(limit) }
+
+// QueryWorkersCap returns the current effective per-query scan worker cap.
+func (db *DB) QueryWorkersCap() int { return db.core.QueryWorkersCap() }
+
+// MergeWorkersActive returns the number of active background merge workers.
+func (db *DB) MergeWorkersActive() int { return db.core.MergeWorkersActive() }
+
+// MergeWorkersLimit returns the current dynamic or explicit merge worker limit.
+func (db *DB) MergeWorkersLimit() int { return db.core.MergeWorkersLimit() }
+
+// MergeRunsBacklog returns the total sorted runs waiting to merge across all
+// open indexes.
+func (db *DB) MergeRunsBacklog() int { return db.core.MergeRunsBacklog() }
 
 // SetIngestBufferWaitTimeout updates the maximum wait when the shared ingest
 // buffer pool is full. Values <= 0 reject immediately.
@@ -726,9 +768,14 @@ func (db *DB) query(ctx context.Context, c *query.Compiled, opts QueryOptions, b
 		plan = &ir.Plan{Root: narrow(plan.Root, opts.From, opts.To, opts.Now)}
 	}
 
+	maxWorkers := db.core.QueryWorkersCap()
+	if opts.Class == ClassBackground {
+		maxWorkers = db.core.QueryWorkersCapForBackground()
+	}
 	res, err := db.core.QueryPage(ctx, plan, columnar.Options{
 		DefaultSource: DefaultSource,
 		Now:           opts.Now,
+		MaxWorkers:    maxWorkers,
 		ResultCache:   db.resultCache,
 		ResultScope:   c.PolicyID,
 		NoCache:       opts.NoCache,

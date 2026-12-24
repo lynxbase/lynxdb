@@ -48,6 +48,9 @@ type Options struct {
 	// Workers is the number of goroutines of a columnar scan; zero lets
 	// the executor share the CPUs among the queries that run.
 	Workers int
+	// MaxWorkers optionally caps automatic per-query scan parallelism when
+	// Workers <= 0. Zero uses GOMAXPROCS.
+	MaxWorkers int
 	// BatchSize is the number of rows the row operators take at a time;
 	// zero means their default.
 	BatchSize int
@@ -309,6 +312,7 @@ func (r *run) columnar(n ir.Node, root bool) (*pushed, error) {
 	opts := exec.Options{
 		ScanText:      r.opts.scanText,
 		Workers:       r.opts.Workers,
+		MaxWorkers:    r.opts.MaxWorkers,
 		Budget:        r.budget,
 		ResultCache:   r.opts.ResultCache,
 		ResultScope:   r.opts.ResultScope,
@@ -430,7 +434,7 @@ func (r *run) source(scan *ir.Scan) (pipeline.Iterator, error) {
 	if handsOver(plan) {
 		return &stream{r: r, snap: snap, plan: plan, schema: ir.Schema{Open: true}}, nil
 	}
-	res, err := exec.Run(r.ctx, snap, plan, exec.Options{ScanText: r.opts.scanText, Workers: r.opts.Workers, Budget: r.budget})
+	res, err := exec.Run(r.ctx, snap, plan, exec.Options{ScanText: r.opts.scanText, Workers: r.opts.Workers, MaxWorkers: r.opts.MaxWorkers, Budget: r.budget})
 	if err != nil {
 		return nil, r.budget.Check(err)
 	}
@@ -491,7 +495,7 @@ func (s *stream) Init(ctx context.Context) error {
 				s.err = panicerr.New(v)
 			}
 		}()
-		s.err = exec.Each(ctx, s.snap, s.plan, exec.Options{ScanText: s.r.opts.scanText, Workers: s.r.opts.Workers, Budget: s.r.budget}, func(res *exec.Result) error {
+		s.err = exec.Each(ctx, s.snap, s.plan, exec.Options{ScanText: s.r.opts.scanText, Workers: s.r.opts.Workers, MaxWorkers: s.r.opts.MaxWorkers, Budget: s.r.budget}, func(res *exec.Result) error {
 			batch, err := batchOf(ctx, res, s.schema)
 			if err != nil {
 				return err

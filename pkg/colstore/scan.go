@@ -24,6 +24,9 @@ import (
 type ScanOptions struct {
 	// Workers is the number of goroutines; zero means one per CPU.
 	Workers int
+	// MaxWorkers optionally caps Workers (and the default GOMAXPROCS count
+	// when Workers <= 0). Zero leaves no additional cap.
+	MaxWorkers int
 	// MinTime and MaxTime bound row timestamps, inclusive; both zero means no
 	// bound.
 	MinTime int64
@@ -831,6 +834,9 @@ func (s *Snapshot) scanParts(ctx context.Context, parts []*Handle, blockRange *[
 	workers := opts.Workers
 	if workers <= 0 {
 		workers = runtime.GOMAXPROCS(0)
+	}
+	if opts.MaxWorkers > 0 && workers > opts.MaxWorkers {
+		workers = opts.MaxWorkers
 	}
 	workers = min(workers, len(units))
 
