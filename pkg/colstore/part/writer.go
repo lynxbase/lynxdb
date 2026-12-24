@@ -1083,7 +1083,11 @@ func (w *Writer) writePages(pages []byte) {
 // another level. A block that stores columns as codes of the dictionaries of
 // src is copied with the codes of w's, when w shares those columns too.
 func (w *Writer) copies(src *Part, i int) bool {
-	return (w.opts.NoTokenFilter || src.hasNgrams == !w.opts.NoNgramFilter) &&
+	wordIndexMatch := w.opts.NoTokenFilter ||
+		(w.opts.NoWordIndex && !src.hasGroupWordIndex()) ||
+		(!w.opts.NoWordIndex && (!src.NoWordIndex() || !src.HasStringColumns()))
+	return wordIndexMatch &&
+		(w.opts.NoTokenFilter || src.hasNgrams == !w.opts.NoNgramFilter) &&
 		w.opts.Level != LevelCompact && w.opts.Codec == CodecZstd &&
 		(w.opts.NoTokenFilter || len(src.groups) > 0) && (w.opts.Stored == nil || w.opts.Stored(src)) &&
 		((w.planned == 0 && src.dicts == nil) || w.sharesAlike(src, i))
@@ -2682,6 +2686,9 @@ func (w *Writer) Close() error {
 	}
 	if w.hasWordRows {
 		compatFlags |= CompatWordRows
+	}
+	if w.opts.NoWordIndex {
+		compatFlags |= CompatNoWordIndex
 	}
 	if w.hasPackedExceptions {
 		incompatFlags |= IncompatPackedExceptions

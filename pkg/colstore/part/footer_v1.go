@@ -91,6 +91,9 @@ const (
 	// flagWordRows and trailing sampled token postings at the end of their
 	// chunks, located by a trailing uvarint suffix length in directory stats.
 	CompatWordRows uint64 = 1 << 7
+	// CompatNoWordIndex marks parts written with Options.NoWordIndex set so
+	// later merges know to re-encode string columns when word_index is enabled.
+	CompatNoWordIndex uint64 = 1 << 8
 )
 
 // Fixed 64-byte trailer field offsets (relative to trailer start = EOF - 64).

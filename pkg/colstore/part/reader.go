@@ -245,6 +245,32 @@ func (p *Part) hasGroupWordIndex() bool {
 	return p.incompatFlags&IncompatGroupWordIndex != 0
 }
 
+// HasWordIndex reports whether the part carries co-located word lists.
+func (p *Part) HasWordIndex() bool {
+	return p.hasGroupWordIndex()
+}
+
+// NoWordIndex reports whether the part was written with word lists disabled.
+func (p *Part) NoWordIndex() bool {
+	return p.compatFlags&(CompatNoWordIndex|CompatWordRows) != 0
+}
+
+// HasStringColumns reports whether the part contains any string or variant
+// columns according to SEC_COLUMN_KINDS (or true when SEC_COLUMN_KINDS is absent).
+func (p *Part) HasStringColumns() bool {
+	if len(p.footerKinds) == 0 {
+		return p.Rows > 0
+	}
+	const strMask = (1 << vec.KindString) | (1 << vec.KindVariant)
+	for _, k := range p.footerKinds {
+		if k&strMask != 0 {
+			return true
+		}
+	}
+
+	return false
+}
+
 // HasSharedWords reports whether block i carries a shared small-column WordIndex.
 func (p *Part) HasSharedWords(i int) bool {
 	return i >= 0 && i < len(p.sharedWords) && p.sharedWords[i].dirLen > 0
