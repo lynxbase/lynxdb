@@ -1259,8 +1259,12 @@ func compactDenseDict(
 			srcCodes := src.Codes8
 			switch {
 			case !srcValid && !gather:
-				for j, sc := range srcCodes[:outRows] {
-					dstCodes[j] = map8[sc]
+				if len(remap) <= 64 {
+					vec.MaskLookup8(dstCodes, srcCodes[:outRows], map8[:len(remap)])
+				} else {
+					for j, sc := range srcCodes[:outRows] {
+						dstCodes[j] = map8[sc]
+					}
 				}
 			case !srcValid:
 				for j, r := range idx[:outRows] {

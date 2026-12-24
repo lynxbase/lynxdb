@@ -21,6 +21,9 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
 	"github.com/lynxbase/lynxdb/pkg/colstore/tier"
 	"github.com/lynxbase/lynxdb/pkg/ir"
+	"github.com/lynxbase/lynxdb/pkg/mem"
+	"github.com/lynxbase/lynxdb/pkg/objstore"
+	"github.com/lynxbase/lynxdb/pkg/objstore/cache"
 )
 
 // Config sets up a database.
@@ -59,6 +62,22 @@ type Config struct {
 	// to an S3 CAS catalog assigning immutable 26-char ULID index_id directories
 	// in _catalog/*.cman so deleting and recreating an index never collides.
 	Catalog *manifest.S3Catalog
+	// StorageMode selects local (default), hybrid, or s3_primary storage.
+	StorageMode colstore.StorageMode
+	// ObjStore provides S3-compatible object storage for hybrid and s3_primary modes.
+	ObjStore objstore.Store
+	// L1Cache and NVMeCache back remote TieredReader reads and write-through warming.
+	L1Cache      *cache.L1Cache
+	NVMeCache    *cache.NVMeCache
+	WriteThrough bool
+	// StagingMaxBytes caps local NVMe outage staging in s3_primary mode.
+	StagingMaxBytes int64
+	// GCGracePeriod sets the S3 manifest deferred GC grace period (0 = default 1h).
+	GCGracePeriod time.Duration
+	// UploadPool bounds multipart upload memory reservations.
+	UploadPool *mem.BytePool
+	// UploadFile optionally overrides part uploads (e.g. paced StorageIOBudget).
+	UploadFile colstore.UploadFileFunc
 }
 
 // ErrClosed reports the use of a database after Close.
@@ -263,6 +282,38 @@ func (db *DB) TierTargets() []tier.IndexTarget {
 	return out
 }
 
+// StagingBacklogBytes returns combined local NVMe outage staging bytes across
+// all open stores in s3_primary mode.
+func (db *DB) StagingBacklogBytes() int64 {
+	var total int64
+	for _, s := range db.all() {
+		total += s.StagingBacklogBytes()
+	}
+	return total
+}
+
+// StagingFull reports whether any open s3_primary store reached staging_max_bytes.
+func (db *DB) StagingFull() bool {
+	for _, s := range db.all() {
+		if s.StagingFull() {
+			return true
+		}
+	}
+	return false
+}
+
+// DrainStagingOnce synchronously drains queued s3_primary staged files across
+// all open stores.
+func (db *DB) DrainStagingOnce(ctx context.Context) error {
+	var errs []error
+	for _, s := range db.all() {
+		if err := s.DrainStagingOnce(ctx); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
 // HasUnavailableIndexes reports whether Open set any indexes aside.
 func (db *DB) HasUnavailableIndexes() bool { return len(db.unavailable) != 0 }
 
@@ -403,7 +454,8 @@ func (db *DB) openAt(index, dirName string) (*colstore.Store, Settings, error) {
 	if db.cfg.Catalog != nil && settings.IndexID == "" {
 		settings.IndexID = dirName
 	}
-	if db.cfg.ColdLocalDir != "" && settings.IndexID == "" {
+	needIndexID := db.cfg.ColdLocalDir != "" || (db.cfg.StorageMode != colstore.StorageModeLocal && db.cfg.ObjStore != nil)
+	if needIndexID && settings.IndexID == "" {
 		settings.IndexID = manifest.NewULID()
 		if root, rerr := os.OpenRoot(db.cfg.Dir); rerr == nil {
 			_, _ = writeSettings(root, dirName, settings)
@@ -416,8 +468,51 @@ func (db *DB) openAt(index, dirName string) (*colstore.Store, Settings, error) {
 		opts.ColdDir = db.coldIndexDir(settings.IndexID)
 	}
 	opts.ColdOnMissing = db.cfg.ColdLocalOnMissing
+
+	var s3Manifest *manifest.S3Store
+	if db.cfg.StorageMode != colstore.StorageModeLocal && db.cfg.ObjStore != nil {
+		objPrefix := "indexes/" + settings.IndexID
+		if db.cfg.Catalog != nil {
+			objPrefix = db.cfg.Catalog.IndexPrefix(settings.IndexID)
+		}
+		var lease *manifest.LeaseManager
+		if db.cfg.Catalog != nil {
+			lease = db.cfg.Catalog.Lease()
+		}
+		s3Manifest = manifest.NewS3Store(manifest.S3Options{
+			Store:             db.cfg.ObjStore,
+			Prefix:            objPrefix,
+			Lease:             lease,
+			GCGracePeriod:     db.cfg.GCGracePeriod,
+			StartBackgroundGC: true,
+			MemPool:           db.cfg.UploadPool,
+		})
+		opts.Mode = db.cfg.StorageMode
+		opts.ObjStore = db.cfg.ObjStore
+		opts.ObjPrefix = objPrefix
+		opts.S3Manifest = s3Manifest
+		opts.StagingMaxBytes = db.cfg.StagingMaxBytes
+		opts.UploadPool = db.cfg.UploadPool
+		opts.UploadFile = db.cfg.UploadFile
+		opts.OpenRemoteSource = func(entry manifest.PartEntry) part.PartSource {
+			return cache.NewTieredReader(db.cfg.ObjStore, db.cfg.L1Cache, db.cfg.NVMeCache, objstore.ObjectMeta{
+				Key:  entry.Key,
+				Size: int64(entry.Size),
+				ETag: entry.ETag,
+			})
+		}
+		if db.cfg.WriteThrough && (db.cfg.L1Cache != nil || db.cfg.NVMeCache != nil) {
+			opts.WarmCache = func(ctx context.Context, meta objstore.ObjectMeta, localPath string) {
+				cache.AdmitLocalFile(ctx, db.cfg.L1Cache, db.cfg.NVMeCache, meta, localPath, nil)
+			}
+		}
+	}
+
 	s, err := colstore.OpenStore(dir, opts)
 	if err != nil {
+		if s3Manifest != nil {
+			_ = s3Manifest.Close()
+		}
 		return nil, Settings{}, fmt.Errorf("columnar: index %s: %w", index, err)
 	}
 
@@ -445,7 +540,7 @@ func (db *DB) create(index string, settings Settings, load func(string) (bool, e
 		dirName = entry.IndexID
 		catalogID = entry.IndexID
 		settings.IndexID = entry.IndexID
-	} else if db.cfg.ColdLocalDir != "" && settings.IndexID == "" {
+	} else if (db.cfg.ColdLocalDir != "" || (db.cfg.StorageMode != colstore.StorageModeLocal && db.cfg.ObjStore != nil)) && settings.IndexID == "" {
 		settings.IndexID = manifest.NewULID()
 		catalogID = settings.IndexID
 	}
@@ -1312,6 +1407,7 @@ type IndexStats struct {
 	Bytes          int64
 	LocalHotBytes  int64
 	LocalColdBytes int64
+	S3Bytes        int64
 	// BufferedBytes counts input bytes waiting for a committed flush.
 	BufferedBytes int64
 	Removed       colstore.RemovalTotals
@@ -1400,22 +1496,28 @@ func (db *DB) Index(name string) (IndexStats, bool) {
 	st.Ingested = s.Ingested()
 	first, last := buffered.First, buffered.Last
 	for _, h := range snap.Parts() {
-		if st.Rows == 0 || h.MinTime < first {
-			first = h.MinTime
+		lo, hi := h.MetaTimeBounds()
+		if st.Rows == 0 || lo < first {
+			first = lo
 		}
-		if st.Rows == 0 || h.MaxTime > last {
-			last = h.MaxTime
+		if st.Rows == 0 || hi > last {
+			last = hi
 		}
-		st.Rows += h.Rows
-		sz := int64(h.Size())
+		st.Rows += h.MetaRows()
+		sz := int64(h.MetaSize())
 		st.Bytes += sz
-		if h.Entry.Location == manifest.LocationLocalCold {
+		switch h.Entry.Location {
+		case manifest.LocationLocalCold:
 			st.LocalColdBytes += sz
-		} else {
+		case manifest.LocationS3:
+			st.S3Bytes += sz
+		default:
 			st.LocalHotBytes += sz
 		}
-		st.FilterBytes += h.FilterBytes()
-		st.NgramBytes += h.NgramBytes()
+		if h.IsOpen() {
+			st.FilterBytes += h.FilterBytes()
+			st.NgramBytes += h.NgramBytes()
+		}
 		st.Parts++
 	}
 	if st.Rows != 0 {
@@ -1450,6 +1552,9 @@ func (db *DB) Usage(index string, sections func(path string) bool) (u IndexUsage
 	defer snap.Release()
 	u.Tiers = map[int]*TierUsage{}
 	for _, h := range snap.Parts() {
+		if _, err := h.EnsureOpen(context.Background()); err != nil {
+			return u, true, fmt.Errorf("columnar: index %s: %w", index, err)
+		}
 		if err := h.AddUsage(&u.Usage, sections); err != nil {
 			return u, true, fmt.Errorf("columnar: index %s: %w", index, err)
 		}
@@ -1501,7 +1606,7 @@ func partsAndBytes(s *colstore.Store) (parts int, bytes int64) {
 	defer snap.Release()
 	for _, h := range snap.Parts() {
 		parts++
-		bytes += int64(h.Size())
+		bytes += int64(h.MetaSize())
 	}
 
 	return parts, bytes
@@ -1582,12 +1687,12 @@ func (db *DB) Close() error {
 		<-ready
 		db.mu.Lock()
 	}
+	// Release db.mu before closing stores so in-flight merge workers
+	// calling mergeBusy -> all() cannot deadlock waiting for db.mu.
 	stores := db.stores
 	db.stores, db.settings = nil, nil
 	db.mu.Unlock()
 
-	// Close stores without holding db.mu: background merges stopped inside
-	// s.Close() may call MergeWorkerPool.Limit() -> db.all() -> db.mu.RLock().
 	var errs []error
 	for name, s := range stores {
 		if err := s.Close(); err != nil {

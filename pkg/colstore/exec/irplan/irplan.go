@@ -1505,6 +1505,42 @@ func (t *translator) operationCall(c *ir.Call) (*exec.Expr, error) {
 		}
 
 		return exec.ByteLength(a), nil
+	case name == "lower" && len(c.Args) == 1 && !hasTemporalArg(c.Args):
+		a, err := t.expr(c.Args[0])
+		if err != nil {
+			return nil, err
+		}
+
+		return exec.Lower(a), nil
+	case name == "upper" && len(c.Args) == 1 && !hasTemporalArg(c.Args):
+		a, err := t.expr(c.Args[0])
+		if err != nil {
+			return nil, err
+		}
+
+		return exec.Upper(a), nil
+	case (name == "substring" || name == "substr") && (len(c.Args) == 2 || len(c.Args) == 3) && !hasTemporalArg(c.Args):
+		args := make([]*exec.Expr, len(c.Args))
+		for i, a := range c.Args {
+			e, err := t.expr(a)
+			if err != nil {
+				return nil, err
+			}
+			args[i] = e
+		}
+
+		return exec.Substr(args...), nil
+	case name == "concat" && len(c.Args) >= 1 && !hasTemporalArg(c.Args):
+		args := make([]*exec.Expr, len(c.Args))
+		for i, a := range c.Args {
+			e, err := t.expr(a)
+			if err != nil {
+				return nil, err
+			}
+			args[i] = e
+		}
+
+		return exec.Concat(args...), nil
 	case (name == "regexp_replace" || name == "regexp_replace_first") && len(c.Args) == 3 &&
 		c.Args[0].Type().Kind != ir.KindTimestamp && c.Args[0].Type().Kind != ir.KindDuration:
 		pat, ok := text(c.Args[1])
@@ -1586,6 +1622,16 @@ func (t *translator) operationCall(c *ir.Call) (*exec.Expr, error) {
 	}
 
 	return &exec.Expr{Op: op, Args: args}, nil
+}
+
+func hasTemporalArg(args []ir.Expr) bool {
+	for _, a := range args {
+		if k := a.Type().Kind; k == ir.KindTimestamp || k == ir.KindDuration {
+			return true
+		}
+	}
+
+	return false
 }
 
 // diffUnits holds the units of a difference of times that have one length.

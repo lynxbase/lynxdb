@@ -147,6 +147,7 @@ func (r *run) absentFrom(scan *ir.Scan, read []string) []string {
 	names, _ := r.sources(scan)
 	held := make([]bool, len(read))
 	events := false
+	hasUnopened := false
 	var indexes []string
 	for _, name := range names {
 		snap, ok := r.tables.Snapshot(name)
@@ -157,6 +158,10 @@ func (r *run) absentFrom(scan *ir.Scan, read []string) []string {
 		func() {
 			defer snap.Release()
 			for _, h := range snap.Parts() {
+				if !h.IsOpen() {
+					hasUnopened = true
+					continue
+				}
 				events = events || h.Rows > 0
 				for i, f := range read {
 					if _, ok := h.PathID(f); ok || h.HasObject(f) {
@@ -166,7 +171,7 @@ func (r *run) absentFrom(scan *ir.Scan, read []string) []string {
 			}
 		}()
 	}
-	if !events {
+	if !events || hasUnopened {
 		return nil
 	}
 	var out []string

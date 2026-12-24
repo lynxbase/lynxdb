@@ -5,6 +5,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -63,6 +64,8 @@ type Profile struct {
 
 // StorageConfig holds storage engine parameters.
 type StorageConfig struct {
+	// Mode selects the storage architecture: "local" (default), "hybrid", or "s3_primary".
+	Mode string `yaml:"mode" json:"mode"`
 	// MaxBytes limits the combined size of committed index parts. Zero keeps all sizes.
 	MaxBytes ByteSize `yaml:"max_bytes" json:"max_bytes"`
 	// MinFreeSpace pauses ingest below this many available bytes. Zero disables the threshold.
@@ -85,6 +88,8 @@ type StorageConfig struct {
 	HotMaxBytes ByteSize `yaml:"hot_max_bytes" json:"hot_max_bytes"`
 	// MoveFactor sets the free-space headroom fraction on HotMaxBytes before hot-to-cold moves start (default 0.2).
 	MoveFactor float64 `yaml:"move_factor" json:"move_factor"`
+	// StagingMaxBytes caps local NVMe outage staging backlog in s3_primary mode (default 100gb).
+	StagingMaxBytes ByteSize `yaml:"staging_max_bytes" json:"staging_max_bytes"`
 	// TierBandwidthLimit optionally caps partition copy throughput in bytes/sec (0 = unlimited).
 	TierBandwidthLimit ByteSize `yaml:"tier_bandwidth_limit" json:"tier_bandwidth_limit"`
 	// Partition is the span of time whose events are kept apart; retention drops whole spans.
@@ -110,9 +115,67 @@ type StorageConfig struct {
 	// ObjectStore configures optional S3-compatible object storage; an empty URI
 	// keeps local-disk mmap storage unchanged.
 	ObjectStore ObjectStoreConfig `yaml:"object_store" json:"object_store"`
+	// S3 configures tiered hybrid and s3_primary object storage lifecycle,
+	// bucket/prefix shorthand, upload tuning, and outage policy.
+	S3 S3StorageConfig `yaml:"s3" json:"s3"`
 	// Cache configures Tier-1 RAM slab and Tier-2 local NVMe segment caching for
 	// remote object storage; disabled with zero overhead in local-disk mode.
 	Cache CacheConfig `yaml:"cache" json:"cache"`
+}
+
+// S3StorageConfig configures tiered S3 storage policy and upload parameters.
+type S3StorageConfig struct {
+	Bucket            string   `yaml:"bucket"             json:"bucket"`
+	Prefix            string   `yaml:"prefix"             json:"prefix"`
+	Endpoint          string   `yaml:"endpoint"           json:"endpoint"`
+	Region            string   `yaml:"region"             json:"region"`
+	ColdAfter         Duration `yaml:"cold_after"         json:"cold_after"`
+	OnUnavailable     string   `yaml:"on_unavailable"     json:"on_unavailable"`
+	UploadConcurrency int      `yaml:"upload_concurrency" json:"upload_concurrency"`
+	UploadPartBytes   ByteSize `yaml:"upload_part_bytes"  json:"upload_part_bytes"`
+	GCGracePeriod     Duration `yaml:"gc_grace_period"    json:"gc_grace_period"`
+	ForceTakeover     bool     `yaml:"force_takeover"     json:"force_takeover"`
+}
+
+// EffectiveMode returns the resolved storage mode: "local", "hybrid", or "s3_primary".
+func (s StorageConfig) EffectiveMode() string {
+	if m := strings.ToLower(strings.TrimSpace(s.Mode)); m != "" {
+		return m
+	}
+	if strings.TrimSpace(s.S3.Bucket) != "" {
+		return "hybrid"
+	}
+	return "local"
+}
+
+// EffectiveObjectStore merges storage.s3 shorthand fields into storage.object_store
+// so callers can configure either section seamlessly.
+func (s StorageConfig) EffectiveObjectStore() ObjectStoreConfig {
+	oc := s.ObjectStore
+	if strings.TrimSpace(oc.URI) == "" && strings.TrimSpace(s.S3.Bucket) != "" {
+		bucket := strings.TrimSpace(s.S3.Bucket)
+		prefix := strings.TrimLeft(strings.TrimSpace(s.S3.Prefix), "/")
+		if prefix != "" {
+			oc.URI = "s3://" + bucket + "/" + prefix
+		} else {
+			oc.URI = "s3://" + bucket
+		}
+	}
+	if strings.TrimSpace(oc.Endpoint) == "" && strings.TrimSpace(s.S3.Endpoint) != "" {
+		oc.Endpoint = strings.TrimSpace(s.S3.Endpoint)
+	}
+	if strings.TrimSpace(oc.Region) == "" && strings.TrimSpace(s.S3.Region) != "" {
+		oc.Region = strings.TrimSpace(s.S3.Region)
+	}
+	return oc
+}
+
+// EffectiveOnUnavailable returns "fail" (default) or "partial".
+func (s StorageConfig) EffectiveOnUnavailable() string {
+	if v := strings.ToLower(strings.TrimSpace(s.S3.OnUnavailable)); v != "" {
+		return v
+	}
+	return "fail"
 }
 
 // CacheConfig holds Tier-1 RAM slab and Tier-2 local NVMe segment cache parameters.
@@ -293,8 +356,10 @@ func DefaultConfig() *Config {
 		LogLevel:  "info",
 
 		Storage: StorageConfig{
+			Mode:               "local",
 			ColdLocalOnMissing: "fail",
 			MoveFactor:         0.2,
+			StagingMaxBytes:    100 * GB,
 			Partition:          Duration(24 * time.Hour),
 			TimeFields:         []string{"_time", "timestamp", "@timestamp", "time", "ts"},
 			SortKey:            []string{},
@@ -307,6 +372,12 @@ func DefaultConfig() *Config {
 				CoalesceGapMetadata:     128 * KB,
 				CoalesceGapData:         256 * KB,
 				MaxCoalescedRange:       8 * MB,
+			},
+			S3: S3StorageConfig{
+				OnUnavailable:     "fail",
+				UploadConcurrency: 4,
+				UploadPartBytes:   16 * MB,
+				GCGracePeriod:     Duration(time.Hour),
 			},
 			Cache: CacheConfig{
 				SegmentBytes: 64 * MB,

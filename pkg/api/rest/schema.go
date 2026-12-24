@@ -19,6 +19,7 @@ func indexEntry(ix columnar.IndexStats) map[string]interface{} {
 		"bytes":            ix.Bytes,
 		"local_hot_bytes":  ix.LocalHotBytes,
 		"local_cold_bytes": ix.LocalColdBytes,
+		"s3_bytes":         ix.S3Bytes,
 		"filter_bytes":     ix.FilterBytes,
 		"ngram_bytes":      ix.NgramBytes,
 		"parts":            ix.Parts,

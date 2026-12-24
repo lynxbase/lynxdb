@@ -610,6 +610,73 @@ func refApply(e *exec.Expr, args []exec.Value) exec.Value {
 		}
 
 		return refBool(!a.Bool)
+	case exec.OpLower, exec.OpUpper:
+		s, ok := refCanonicalText(a)
+		if !ok {
+			return null
+		}
+		if e.Op == exec.OpUpper {
+			return refText(strings.ToUpper(s))
+		}
+
+		return refText(strings.ToLower(s))
+	case exec.OpConcat:
+		var b strings.Builder
+		for _, arg := range args {
+			s, ok := refCanonicalText(arg)
+			if !ok {
+				return null
+			}
+			b.WriteString(s)
+		}
+
+		return refText(b.String())
+	case exec.OpSubstr:
+		for _, arg := range args {
+			if arg.IsNull() || (arg.Kind == vec.KindVariant && (len(arg.Bytes) == 0 || arg.Bytes[0] == 0x00)) {
+				return null
+			}
+		}
+		s, ok := refCanonicalText(args[0])
+		if !ok {
+			return null
+		}
+		start, ok := refNumInt(args[1])
+		if !ok {
+			return null
+		}
+		if start == 0 {
+			return refText("")
+		}
+		runes := []rune(s)
+		count := int64(len(runes))
+		var from int64
+		if start > 0 {
+			from = start - 1
+		} else {
+			from = count + start
+		}
+		if from < 0 || from >= count {
+			return refText("")
+		}
+		to := count
+		if len(args) > 2 {
+			l, ok := refNumInt(args[2])
+			if !ok {
+				return null
+			}
+			if l < 0 {
+				return refText("")
+			}
+			if from+l < to {
+				to = from + l
+			}
+			if to < from {
+				return null
+			}
+		}
+
+		return refText(string(runes[from:to]))
 	}
 	if !isString(a) {
 		return null
@@ -630,6 +697,108 @@ func refApply(e *exec.Expr, args []exec.Value) exec.Value {
 }
 
 // refSameSort orders two numbers, two strings or two booleans.
+func refCanonicalText(a exec.Value) (string, bool) {
+	switch a.Kind {
+	case vec.KindString:
+		return string(a.Bytes), true
+	case vec.KindInt:
+		return strconv.FormatInt(a.Int, 10), true
+	case vec.KindFloat:
+		s := strconv.FormatFloat(a.Float, 'g', -1, 64)
+		if !math.IsInf(a.Float, 0) && !math.IsNaN(a.Float) && !strings.ContainsAny(s, "e.") {
+			s += ".0"
+		}
+
+		return s, true
+	case vec.KindBool:
+		return strconv.FormatBool(a.Bool), true
+	case vec.KindVariant:
+		if len(a.Bytes) == 0 || a.Bytes[0] == 0x00 {
+			return "", false
+		}
+		raw, err := variant.AppendJSON(nil, a.Bytes)
+		if err != nil {
+			return "", false
+		}
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		dec.UseNumber()
+		var x any
+		if dec.Decode(&x) != nil {
+			return "", false
+		}
+		if a.Bytes[0] == 0x06 || a.Bytes[0] == 0x07 {
+			j, err := json.Marshal(x)
+			if err != nil {
+				return "", true
+			}
+
+			return string(j), true
+		}
+		switch v := x.(type) {
+		case nil:
+			return "", false
+		case bool:
+			return strconv.FormatBool(v), true
+		case string:
+			return v, true
+		case json.Number:
+			if n, err := v.Int64(); err == nil {
+				return strconv.FormatInt(n, 10), true
+			}
+			if f, err := v.Float64(); err == nil {
+				s := strconv.FormatFloat(f, 'g', -1, 64)
+				if !math.IsInf(f, 0) && !math.IsNaN(f) && !strings.ContainsAny(s, "e.") {
+					s += ".0"
+				}
+
+				return s, true
+			}
+
+			return v.String(), true
+		}
+	}
+
+	return "", false
+}
+
+func refNumInt(v exec.Value) (int64, bool) {
+	switch v.Kind {
+	case vec.KindInt:
+		return v.Int, true
+	case vec.KindFloat:
+		if math.IsNaN(v.Float) || math.IsInf(v.Float, 0) {
+			return 0, false
+		}
+		switch {
+		case v.Float >= 1<<63:
+			return math.MaxInt64, true
+		case v.Float < -(1 << 63):
+			return math.MinInt64, true
+		}
+
+		return int64(v.Float), true
+	case vec.KindBool:
+		return boolInt(v.Bool), true
+	case vec.KindString:
+		s := strings.TrimSpace(string(v.Bytes))
+		if n, err := strconv.ParseInt(s, 10, 64); err == nil {
+			return n, true
+		}
+		if f, err := strconv.ParseFloat(s, 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
+			switch {
+			case f >= 1<<63:
+				return math.MaxInt64, true
+			case f < -(1 << 63):
+				return math.MinInt64, true
+			}
+
+			return int64(f), true
+		}
+	}
+
+	return 0, false
+}
+
 func refSameSort(a, b exec.Value) (int, bool) {
 	switch {
 	case a.Kind == vec.KindString && b.Kind == vec.KindString:

@@ -120,6 +120,18 @@ const (
 	// OpJSONExtract extracts one or more constant JSON or spath paths from a
 	// JSON string or binary variant operand.
 	OpJSONExtract
+	// OpConcat concatenates the canonical text forms of its arguments, giving
+	// no value where any argument is null or missing.
+	OpConcat
+	// OpLower returns the lower-case text form of its argument, giving no
+	// value where the argument is null or missing.
+	OpLower
+	// OpUpper returns the upper-case text form of its argument, giving no
+	// value where the argument is null or missing.
+	OpUpper
+	// OpSubstr returns the 1-based rune substring of the text form of its
+	// first argument, giving no value where any argument is null or missing.
+	OpSubstr
 
 	// opPlace is where a row is in the table, for reading its fields once
 	// the rows of the result are known.
@@ -491,6 +503,19 @@ func RegexpReplace(x *Expr, spec *ReplaceSpec) *Expr {
 func JSONExtract(x *Expr, spec *JSONSpec) *Expr {
 	return &Expr{Op: OpJSONExtract, JSON: spec, Args: []*Expr{x}}
 }
+
+// Concat concatenates the canonical text forms of args.
+func Concat(args ...*Expr) *Expr { return call(OpConcat, args...) }
+
+// Lower returns the lower-case text form of x.
+func Lower(x *Expr) *Expr { return call(OpLower, x) }
+
+// Upper returns the upper-case text form of x.
+func Upper(x *Expr) *Expr { return call(OpUpper, x) }
+
+// Substr returns the 1-based substring of the text form of args[0] starting at
+// args[1] with optional rune length args[2].
+func Substr(args ...*Expr) *Expr { return call(OpSubstr, args...) }
 
 // Total is the sum of the numbers that a column of an aggregate holds over
 // its groups: all of them in the filter above the aggregate, and those that

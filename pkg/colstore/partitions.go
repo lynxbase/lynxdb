@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore/manifest"
+	"github.com/lynxbase/lynxdb/pkg/objstore"
 )
 
 // ErrPartitionNotFound reports a span with no events.
@@ -32,6 +33,7 @@ type PartitionStats struct {
 	Bytes          int64     `json:"bytes"`
 	LocalHotBytes  int64     `json:"local_hot_bytes"`
 	LocalColdBytes int64     `json:"local_cold_bytes"`
+	S3Bytes        int64     `json:"s3_bytes"`
 	Parts          int       `json:"parts"`
 	Tier           string    `json:"tier"`
 }
@@ -44,12 +46,26 @@ func (st *PartitionStats) add(h *Handle) {
 	switch h.Entry.Location {
 	case manifest.LocationLocalCold:
 		st.LocalColdBytes += sz
+	case manifest.LocationS3:
+		st.S3Bytes += sz
 	default:
 		st.LocalHotBytes += sz
 	}
+	tiers := 0
+	if st.LocalHotBytes > 0 {
+		tiers++
+	}
+	if st.LocalColdBytes > 0 {
+		tiers++
+	}
+	if st.S3Bytes > 0 {
+		tiers++
+	}
 	switch {
-	case st.LocalHotBytes > 0 && st.LocalColdBytes > 0:
+	case tiers > 1:
 		st.Tier = "mixed"
+	case st.S3Bytes > 0:
+		st.Tier = "s3"
 	case st.LocalColdBytes > 0:
 		st.Tier = "cold_local"
 	default:
@@ -321,14 +337,16 @@ type MoveFileFunc func(ctx context.Context, dst *os.File, srcPath string, expect
 // crash boundaries around the manifest commit.
 type MoveTestHooks struct {
 	BeforeManifestCommit    func() error
+	AfterS3ManifestCommit   func() error
 	AfterManifestCommit     func() error
 	KeepStagedOnBeforeError bool
 }
 
 // MoveOptions customizes MovePartition I/O buffering/rate limiting and test hooks.
 type MoveOptions struct {
-	CopyFile MoveFileFunc
-	Hooks    *MoveTestHooks
+	CopyFile   MoveFileFunc
+	UploadFile UploadFileFunc
+	Hooks      *MoveTestHooks
 }
 
 const defaultMoveCopyBufSize = 4 << 20
@@ -344,10 +362,10 @@ var (
 )
 
 // MovePartition atomically moves the committed parts of the partition starting
-// at start to target (LocationLocal or LocationLocalCold) without holding
-// appending or blocking concurrent queries.
+// at start to target (LocationLocal, LocationLocalCold, or LocationS3) without
+// holding appending or blocking concurrent queries.
 func (s *Store) MovePartition(ctx context.Context, start time.Time, target manifest.Location, opts ...MoveOptions) (PartitionStats, error) {
-	if target != manifest.LocationLocal && target != manifest.LocationLocalCold {
+	if target != manifest.LocationLocal && target != manifest.LocationLocalCold && target != manifest.LocationS3 {
 		return PartitionStats{}, fmt.Errorf("%w: unsupported location %d", ErrInvalidTier, target)
 	}
 	s.dropping.Lock()
@@ -358,7 +376,10 @@ func (s *Store) MovePartition(ctx context.Context, start time.Time, target manif
 	if target == manifest.LocationLocalCold && s.dir.ColdPath() == "" {
 		return PartitionStats{}, ErrColdVolumeNotConfigured
 	}
-	if s.dir.ColdUnavailable() {
+	if target == manifest.LocationS3 && (s.dir.objStore == nil || s.dir.s3Manifest == nil) {
+		return PartitionStats{}, ErrS3Unavailable
+	}
+	if target != manifest.LocationS3 && s.dir.ColdUnavailable() {
 		return PartitionStats{}, ErrColdVolumeUnavailable
 	}
 
@@ -412,6 +433,10 @@ func (s *Store) MovePartition(ctx context.Context, start time.Time, target manif
 			st.add(h)
 		}
 		return st, nil
+	}
+
+	if target == manifest.LocationS3 {
+		return s.offloadPartitionToS3(ctx, id, st, toMove, opt)
 	}
 
 	destDir := s.dir.dirForLocation(target)
@@ -488,6 +513,88 @@ func (s *Store) MovePartition(ctx context.Context, start time.Time, target manif
 		st.add(h)
 	}
 	return st, nil
+}
+
+// offloadPartitionToS3 streams local/cold parts of partition id to S3, commits
+// the S3 + local LXMF v1 manifests, pre-warms the NVMe L2 cache, and swaps
+// handles atomically without holding appending.
+func (s *Store) offloadPartitionToS3(
+	ctx context.Context,
+	id int64,
+	st PartitionStats,
+	toMove []*Handle,
+	opt MoveOptions,
+) (PartitionStats, error) {
+	uploadFn := opt.UploadFile
+	if uploadFn == nil {
+		uploadFn = func(ctx context.Context, store objstore.Store, key, srcPath string, size int64) (objstore.ObjectMeta, [32]byte, error) {
+			return s.dir.uploadFile(ctx, key, srcPath, size)
+		}
+	}
+
+	s3Entries := make([]manifest.PartEntry, len(toMove))
+	srcPaths := make([]string, len(toMove))
+	for i, h := range toMove {
+		srcPath := s.dir.partPath(h.Entry.Key, h.Entry.Location)
+		expectedSize := int64(h.MetaSize())
+		s3Key := manifest.FormatPartKey(s.dir.partsPrefix())
+		meta, shaSum, uerr := uploadFn(ctx, s.dir.objStore, s3Key, srcPath, expectedSize)
+		if uerr != nil {
+			if objstore.IsUnavailable(uerr) {
+				return PartitionStats{}, fmt.Errorf("%w: %w", ErrS3Unavailable, uerr)
+			}
+			return PartitionStats{}, uerr
+		}
+		entry := h.Entry
+		entry.Key = s3Key
+		entry.ETag = meta.ETag
+		entry.SHA256 = shaSum
+		entry.Location = manifest.LocationS3
+		entry.Size = uint64(expectedSize)
+		s3Entries[i] = entry
+		srcPaths[i] = srcPath
+	}
+
+	if _, _, err := s.dir.CommitS3Offload(ctx, toMove, s3Entries, srcPaths, opt.Hooks); err != nil {
+		return PartitionStats{}, err
+	}
+
+	updated := s.partitionSnapshot(id)
+	defer updated.Release()
+	for _, h := range updated.Parts() {
+		st.add(h)
+	}
+	return st, nil
+}
+
+// PartitionQuietForOffload reports whether the partition starting at start is
+// closed past the late-arrival grace window (endsBy(p, now-grace)) and either
+// quiet for >= closedQuiet or already compacted to Tier >= 1.
+func (s *Store) PartitionQuietForOffload(start, now time.Time) bool {
+	width := int64(s.opts.Partition)
+	if width <= 0 {
+		return false
+	}
+	id := partitionID(start.UnixNano(), s.opts.Partition)
+	grace := min(width, int64(time.Hour))
+	nowNS := now.UnixNano()
+	if !s.endsBy(id, nowNS-grace) {
+		return false
+	}
+	s.mu.Lock()
+	lastArr := s.arrived[id]
+	s.mu.Unlock()
+	if lastArr == 0 || nowNS-lastArr >= int64(closedQuiet) {
+		return true
+	}
+	snap := s.partitionSnapshot(id)
+	defer snap.Release()
+	for _, h := range snap.Parts() {
+		if h.Tier >= 1 {
+			return true
+		}
+	}
+	return false
 }
 
 func defaultMoveCopyFile(ctx context.Context, dst *os.File, srcPath string, expectedSize int64) (uint32, error) {

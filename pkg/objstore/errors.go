@@ -1,6 +1,10 @@
 package objstore
 
-import "errors"
+import (
+	"context"
+	"errors"
+	"net"
+)
 
 var (
 	// ErrNotFound reports that the target object key (or upload) does not exist (HTTP 404).
@@ -14,6 +18,9 @@ var (
 
 	// ErrThrottled reports HTTP 503 SlowDown or 429 rate limiting after retry exhaustion.
 	ErrThrottled = errors.New("objstore: request throttled")
+
+	// ErrUnavailable reports that the object store is unreachable or its circuit breaker is open.
+	ErrUnavailable = errors.New("objstore: object store unavailable")
 
 	// ErrShortRead reports that the object ended before satisfying the requested ByteRange.
 	ErrShortRead = errors.New("objstore: short read")
@@ -30,3 +37,40 @@ var (
 	// ErrClosed reports an operation attempted on a closed Store.
 	ErrClosed = errors.New("objstore: store closed")
 )
+
+// IsUnavailable reports whether err indicates an object-store outage,
+// open circuit breaker, throttling exhaustion, or network/timeout failure
+// (as opposed to logical responses like 404, 412, 403, or caller cancellation).
+func IsUnavailable(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrUnavailable) || errors.Is(err, ErrThrottled) {
+		return true
+	}
+	if errors.Is(err, ErrNotFound) ||
+		errors.Is(err, ErrPreconditionFailed) ||
+		errors.Is(err, ErrAccessDenied) ||
+		errors.Is(err, ErrInvalidRange) ||
+		errors.Is(err, ErrBufferTooSmall) ||
+		errors.Is(err, ErrChecksumMismatch) ||
+		errors.Is(err, ErrShortRead) ||
+		errors.Is(err, ErrClosed) ||
+		errors.Is(err, context.Canceled) {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return true
+	}
+	var statusErr interface{ HTTPStatusCode() int }
+	if errors.As(err, &statusErr) {
+		code := statusErr.HTTPStatusCode()
+		return code >= 500 || code == 429
+	}
+
+	return false
+}

@@ -275,6 +275,14 @@ func scalarValue(op Op, pat *tokenfilter.Pattern, args []Value, buf []byte) (Val
 		}
 
 		return Value{}, buf
+	case OpLower:
+		return evalCaseValue(a, buf, false)
+	case OpUpper:
+		return evalCaseValue(a, buf, true)
+	case OpConcat:
+		return evalConcatValue(args, buf)
+	case OpSubstr:
+		return evalSubstrValue(args, buf)
 	}
 	// The rest are functions of strings.
 	if a.Kind != vec.KindString {

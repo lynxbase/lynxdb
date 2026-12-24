@@ -23,6 +23,8 @@ type Handle struct {
 	PartMeta
 	// Entry holds self-describing LXMF v1 manifest metadata for this part.
 	Entry manifest.PartEntry
+	// IndexName optionally identifies the owning index for multi-index degraded-read warnings.
+	IndexName string
 	// Transient marks an ephemeral in-memory part built from unflushed write
 	// buffers; result caches never store entries for transient parts.
 	Transient bool
@@ -65,11 +67,15 @@ func NewLazyHandle(entry manifest.PartEntry, openFn func(ctx context.Context) (*
 
 // EnsureOpen returns the opened *part.Part for h, invoking the lazy opener
 // once for cold S3/remote handles. Local mmap handles hit the single atomic
-// pointer load with zero locking or allocations.
+// pointer load and inline cleanly with zero locking or allocations.
 func (h *Handle) EnsureOpen(ctx context.Context) (*part.Part, error) {
 	if p := h.opened.Load(); p != nil {
 		return p, nil
 	}
+	return h.ensureOpenSlow(ctx)
+}
+
+func (h *Handle) ensureOpenSlow(ctx context.Context) (*part.Part, error) {
 	if h.Part != nil {
 		return h.Part, nil
 	}
@@ -277,13 +283,17 @@ func Union(snaps ...*Snapshot) *Snapshot {
 // keep returns a snapshot of parts alone, which the caller holds through
 // another snapshot; it is released on its own.
 func keep(parts []*Handle) *Snapshot {
+	return keepWithKey(parts, KeyFilter{})
+}
+
+func keepWithKey(parts []*Handle, key KeyFilter) *Snapshot {
 	v := &version{parts: parts}
 	for _, h := range parts {
 		h.refs.Add(1)
 	}
 	v.refs.Store(1)
 
-	return &Snapshot{v: v}
+	return &Snapshot{v: v, key: key}
 }
 
 // Parts returns the parts visible to the snapshot.
