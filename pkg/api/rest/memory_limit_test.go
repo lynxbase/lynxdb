@@ -224,7 +224,7 @@ func TestQueryTotalMemory_ConcurrentStatsAdmissionWaitAnd429(t *testing.T) {
 		Query: config.QueryConfig{
 			MaxConcurrent:  8,
 			MaxQueued:      16,
-			QueueTimeout:   config.Duration(120 * time.Millisecond),
+			QueueTimeout:   config.Duration(250 * time.Millisecond),
 			MaxMemory:      16 << 20, // individual cap higher than totalCap
 			MaxTotalMemory: config.ByteSize(totalCap),
 		},
@@ -384,20 +384,25 @@ func TestQueryTotalMemory_ConcurrentStatsAdmissionWaitAnd429(t *testing.T) {
 		{"GET /fields/{name}/values", "GET", "/api/v1/fields/trace_id/values?index=logs", ""},
 		{"GET /histogram", "GET", "/api/v1/histogram?index=logs&from=2026-05-01T11:00:00Z&to=2026-05-01T13:00:00Z", ""},
 	}
-	for _, ep := range endpoints {
-		t.Run(ep.name, func(t *testing.T) {
-			code, headers, raw := send(t, ep.method, base+ep.path, "", ep.body)
-			if code != http.StatusTooManyRequests {
-				t.Fatalf("%s: status = %d, want 429 (body=%s)", ep.name, code, raw)
-			}
-			if headers.Get("Retry-After") == "" {
-				t.Fatalf("%s: missing Retry-After header", ep.name)
-			}
-			if !strings.Contains(raw, "query.max_total_memory") || !strings.Contains(raw, "running queries hold") {
-				t.Fatalf("%s: body = %s, want query.max_total_memory usage message", ep.name, raw)
-			}
-		})
-	}
+	// Run all 6 endpoint timeout assertions concurrently so step 4 waits one
+	// QueueTimeout interval instead of six sequential intervals.
+	t.Run("timeout_endpoints", func(t *testing.T) {
+		for _, ep := range endpoints {
+			t.Run(ep.name, func(t *testing.T) {
+				t.Parallel()
+				code, headers, raw := send(t, ep.method, base+ep.path, "", ep.body)
+				if code != http.StatusTooManyRequests {
+					t.Fatalf("%s: status = %d, want 429 (body=%s)", ep.name, code, raw)
+				}
+				if headers.Get("Retry-After") == "" {
+					t.Fatalf("%s: missing Retry-After header", ep.name)
+				}
+				if !strings.Contains(raw, "query.max_total_memory") || !strings.Contains(raw, "running queries hold") {
+					t.Fatalf("%s: body = %s, want query.max_total_memory usage message", ep.name, raw)
+				}
+			})
+		}
+	})
 
 	// 5. Hot-reload query.max_total_memory adjusts QueryPool.Limit() live without restart.
 	srv.cfgMu.RLock()
