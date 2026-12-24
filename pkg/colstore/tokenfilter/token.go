@@ -5,7 +5,6 @@ import (
 	"math/bits"
 	"regexp"
 	"regexp/syntax"
-	"sort"
 	"strings"
 	"sync"
 )
@@ -250,7 +249,7 @@ func (t *tokenTest) appendMatches(dst, offsets []uint32, data []byte) []uint32 {
 		if at < 0 {
 			break
 		}
-		entry += sort.Search(n-entry-1, func(k int) bool { return int(offsets[entry+k+1]) > at })
+		entry = advanceEntry(offsets, entry, n, at)
 		lo, hi := int(offsets[entry]), int(offsets[entry+1])
 		// An anchor that runs past the end of its value is not in it.
 		if at+len(t.anchor.needle) > hi {

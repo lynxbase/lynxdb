@@ -10,6 +10,7 @@ import (
 	"sync"
 	"unicode"
 	"unicode/utf8"
+	"unsafe"
 )
 
 // Pattern is a byte string searched in text, with its ends optionally
@@ -36,8 +37,14 @@ type Pattern struct {
 	wordStart, wordEnd       bool
 	// fold marks a pattern that ignores case; its needle is lowercase, and
 	// foldMask has 0x20 under each ASCII letter of an all-ASCII needle and
-	// is nil for any other.
+	// is nil for any other. foldA and foldB store the two rarest distinct
+	// byte positions in needle[:min(len(needle), 256)] inside struct padding;
+	// foldSkip marks when needle[foldA] is a rare non-letter byte suited to
+	// adaptive bytes.IndexByte skipping.
 	fold     bool
+	foldA    uint8
+	foldB    uint8
+	foldSkip bool
 	foldMask []byte
 }
 
@@ -146,9 +153,61 @@ func (p Pattern) IgnoreCase() Pattern {
 				p.foldMask[i] = 0x20
 			}
 		}
+		p.foldA, p.foldB, p.foldSkip = pickFoldPair(p.needle, p.foldMask)
 	}
 
 	return p
+}
+
+// foldSkipMinRarity is the minimum byteRarity score required for a non-letter
+// anchor byte (mask == 0) to start on the adaptive bytes.IndexByte fast skip
+// (includes digits '3'..'9', ':', '/', '=', '@', and rare punctuation while
+// excluding spaces, quotes, commas, dots, hyphens, underscores, and '0'..'2').
+const foldSkipMinRarity = 48
+
+// pickFoldPair selects the two rarest distinct byte positions in
+// needle[:min(len(needle), 256)] using byteRarity, breaking ties by wider
+// byte separation |a - b|. The rarer position is returned in foldA (preferring
+// mask == 0 on equal score); foldSkip is true when foldA is a rare non-letter
+// byte suitable for adaptive bytes.IndexByte skipping.
+func pickFoldPair(needle, mask []byte) (foldA, foldB uint8, foldSkip bool) {
+	m := min(len(needle), 256)
+	if m < 2 {
+		return 0, 0, false
+	}
+	s1, s2 := -1, -1
+	var first1, last1, first2, last2 int
+	for i := 0; i < m; i++ {
+		s := int(byteRarity[needle[i]])
+		switch {
+		case s > s1:
+			s2, first2, last2 = s1, first1, last1
+			s1, first1, last1 = s, i, i
+		case s == s1:
+			last1 = i
+		case s > s2:
+			s2, first2, last2 = s, i, i
+		case s == s2:
+			last2 = i
+		}
+	}
+	var a, b int
+	if first1 != last1 {
+		a, b = first1, last1
+		if mask[a] != 0 && mask[b] == 0 {
+			a, b = b, a
+		}
+	} else {
+		a = first1
+		if a-first2 >= last2-a {
+			b = first2
+		} else {
+			b = last2
+		}
+	}
+	skip := mask[a] == 0 && byteRarity[needle[a]] >= foldSkipMinRarity
+
+	return uint8(a), uint8(b), skip
 }
 
 // appendLower appends text with every rune in lowercase; bytes that are not
@@ -182,7 +241,7 @@ func appendLower(dst, text []byte) []byte {
 func (p Pattern) index(text []byte, from int) int {
 	var i int
 	if p.foldMask != nil {
-		i = indexFold(text[from:], p.needle, p.foldMask)
+		i = indexFoldPair(text[from:], p.needle, p.foldMask, p.foldA, p.foldB, p.foldSkip)
 	} else {
 		i = bytes.Index(text[from:], p.needle)
 	}
@@ -194,31 +253,203 @@ func (p Pattern) index(text []byte, from int) int {
 }
 
 // indexFold returns the first position where needle, lowercase ASCII with
-// mask marking its letters, occurs in text in any letter case, or -1. It
-// tests the needle's first and last bytes at eight positions per step.
+// mask marking its letters, occurs in text in any letter case, or -1.
 func indexFold(text, needle, mask []byte) int {
+	foldA, foldB, foldSkip := pickFoldPair(needle, mask)
+
+	return indexFoldPair(text, needle, mask, foldA, foldB, foldSkip)
+}
+
+func indexFoldPair(text, needle, mask []byte, foldA, foldB uint8, foldSkip bool) int {
 	n := len(needle)
 	if n == 0 || n > len(text) {
 		return -1
 	}
-	first, last := lowBits*uint64(needle[0]), lowBits*uint64(needle[n-1])
-	firstFold, lastFold := lowBits*uint64(mask[0]), lowBits*uint64(mask[n-1])
+	if n == 1 {
+		if mask[0] == 0 {
+			return bytes.IndexByte(text, needle[0])
+		}
+
+		return indexFold1(text, needle[0])
+	}
+	if foldSkip {
+		return indexFoldSkip(text, needle, mask, foldA, foldB)
+	}
+	if pos, ok := indexFoldWide(text, needle, mask, foldA, foldB); ok {
+		return pos
+	}
+
+	return indexFold2SWAR(text, needle, mask, foldA, foldB)
+}
+
+// indexFold1 finds the first byte in text matching lowercase ASCII letter c in
+// either letter case.
+func indexFold1(text []byte, c byte) int {
+	if pos, ok := indexFold1Wide(text, c); ok {
+		return pos
+	}
+
+	return indexFold1SWAR(text, c)
+}
+
+func indexFold1SWAR(text []byte, c byte) int {
+	n := len(text)
+	target := lowBits * uint64(c)
+	base := unsafe.Pointer(unsafe.SliceData(text))
 	i := 0
-	for ; i+n+7 <= len(text); i += 8 {
-		a := binary.LittleEndian.Uint64(text[i:]) | firstFold
-		b := binary.LittleEndian.Uint64(text[i+n-1:]) | lastFold
-		differ := (a ^ first) | (b ^ last)
-		// A zero byte marks a candidate; a borrow can mark the byte above
-		// one as well, which the comparison then rejects.
-		for found := (differ - lowBits) &^ differ & highBits; found != 0; found &= found - 1 {
+	for ; i+32 <= n; i += 32 {
+		p := unsafe.Add(base, i)
+		d0 := (binary.LittleEndian.Uint64((*[8]byte)(p)[:]) | fold20) ^ target
+		h0 := (d0 - lowBits) &^ d0 & highBits
+		d1 := (binary.LittleEndian.Uint64((*[8]byte)(unsafe.Add(p, 8))[:]) | fold20) ^ target
+		h1 := (d1 - lowBits) &^ d1 & highBits
+		d2 := (binary.LittleEndian.Uint64((*[8]byte)(unsafe.Add(p, 16))[:]) | fold20) ^ target
+		h2 := (d2 - lowBits) &^ d2 & highBits
+		d3 := (binary.LittleEndian.Uint64((*[8]byte)(unsafe.Add(p, 24))[:]) | fold20) ^ target
+		h3 := (d3 - lowBits) &^ d3 & highBits
+		if h0|h1|h2|h3 != 0 {
+			if h0 != 0 {
+				return i + bits.TrailingZeros64(h0)>>3
+			}
+			if h1 != 0 {
+				return i + 8 + bits.TrailingZeros64(h1)>>3
+			}
+			if h2 != 0 {
+				return i + 16 + bits.TrailingZeros64(h2)>>3
+			}
+
+			return i + 24 + bits.TrailingZeros64(h3)>>3
+		}
+	}
+	for ; i+8 <= n; i += 8 {
+		d := (binary.LittleEndian.Uint64((*[8]byte)(unsafe.Add(base, i))[:]) | fold20) ^ target
+		if h := (d - lowBits) &^ d & highBits; h != 0 {
+			return i + bits.TrailingZeros64(h)>>3
+		}
+	}
+	for ; i < n; i++ {
+		if text[i]|0x20 == c {
+			return i
+		}
+	}
+
+	return -1
+}
+
+// indexFoldSkip scans for a rare non-letter anchor byte via bytes.IndexByte,
+// verifying the second anchor and full needle on hits, and adaptively cuts
+// over to indexFold2 if false positives become dense.
+func indexFoldSkip(text, needle, mask []byte, foldA, foldB uint8) int {
+	n := len(needle)
+	a, b := int(foldA), int(foldB)
+	ca := needle[a]
+	cb, mb := needle[b], mask[b]
+	hay := text[a : len(text)-n+a+1]
+	fails := 0
+	off := 0
+	for off < len(hay) {
+		idx := bytes.IndexByte(hay[off:], ca)
+		if idx < 0 {
+			return -1
+		}
+		pos := off + idx
+		if text[pos+b]|mb == cb && (n == 2 || equalFold(text[pos:pos+n], needle, mask)) {
+			return pos
+		}
+		fails++
+		off = pos + 1
+		if fails >= 4+off>>5 {
+			if off >= len(hay) {
+				return -1
+			}
+			rel, ok := indexFoldWide(text[off:], needle, mask, foldA, foldB)
+			if !ok {
+				rel = indexFold2SWAR(text[off:], needle, mask, foldA, foldB)
+			}
+			if rel >= 0 {
+				return off + rel
+			}
+
+			return -1
+		}
+	}
+
+	return -1
+}
+
+// indexFold2SWAR is the 4x-unrolled bounds-check-free SWAR rare-pair scanner
+// used on scalar builds, short slices, and pre-AVX/GODEBUG=simd=0 fallbacks.
+func indexFold2SWAR(text, needle, mask []byte, foldA, foldB uint8) int {
+	n := len(needle)
+	limit := len(text) - n + 1
+	a, b := int(foldA), int(foldB)
+	na, nb := lowBits*uint64(needle[a]), lowBits*uint64(needle[b])
+	ma, mb := lowBits*uint64(mask[a]), lowBits*uint64(mask[b])
+	base := unsafe.Pointer(unsafe.SliceData(text))
+	baseA := unsafe.Add(base, a)
+	baseB := unsafe.Add(base, b)
+	i := 0
+	for ; i+32 <= limit; i += 32 {
+		pA := unsafe.Add(baseA, i)
+		pB := unsafe.Add(baseB, i)
+
+		d0 := ((binary.LittleEndian.Uint64((*[8]byte)(pA)[:]) | ma) ^ na) |
+			((binary.LittleEndian.Uint64((*[8]byte)(pB)[:]) | mb) ^ nb)
+		h0 := (d0 - lowBits) &^ d0 & highBits
+
+		d1 := ((binary.LittleEndian.Uint64((*[8]byte)(unsafe.Add(pA, 8))[:]) | ma) ^ na) |
+			((binary.LittleEndian.Uint64((*[8]byte)(unsafe.Add(pB, 8))[:]) | mb) ^ nb)
+		h1 := (d1 - lowBits) &^ d1 & highBits
+
+		d2 := ((binary.LittleEndian.Uint64((*[8]byte)(unsafe.Add(pA, 16))[:]) | ma) ^ na) |
+			((binary.LittleEndian.Uint64((*[8]byte)(unsafe.Add(pB, 16))[:]) | mb) ^ nb)
+		h2 := (d2 - lowBits) &^ d2 & highBits
+
+		d3 := ((binary.LittleEndian.Uint64((*[8]byte)(unsafe.Add(pA, 24))[:]) | ma) ^ na) |
+			((binary.LittleEndian.Uint64((*[8]byte)(unsafe.Add(pB, 24))[:]) | mb) ^ nb)
+		h3 := (d3 - lowBits) &^ d3 & highBits
+
+		if h0|h1|h2|h3 != 0 {
+			for ; h0 != 0; h0 &= h0 - 1 {
+				at := i + bits.TrailingZeros64(h0)>>3
+				if n == 2 || equalFold(text[at:at+n], needle, mask) {
+					return at
+				}
+			}
+			for ; h1 != 0; h1 &= h1 - 1 {
+				at := i + 8 + bits.TrailingZeros64(h1)>>3
+				if n == 2 || equalFold(text[at:at+n], needle, mask) {
+					return at
+				}
+			}
+			for ; h2 != 0; h2 &= h2 - 1 {
+				at := i + 16 + bits.TrailingZeros64(h2)>>3
+				if n == 2 || equalFold(text[at:at+n], needle, mask) {
+					return at
+				}
+			}
+			for ; h3 != 0; h3 &= h3 - 1 {
+				at := i + 24 + bits.TrailingZeros64(h3)>>3
+				if n == 2 || equalFold(text[at:at+n], needle, mask) {
+					return at
+				}
+			}
+		}
+	}
+	for ; i+8 <= limit; i += 8 {
+		d := ((binary.LittleEndian.Uint64((*[8]byte)(unsafe.Add(baseA, i))[:]) | ma) ^ na) |
+			((binary.LittleEndian.Uint64((*[8]byte)(unsafe.Add(baseB, i))[:]) | mb) ^ nb)
+		for found := (d - lowBits) &^ d & highBits; found != 0; found &= found - 1 {
 			at := i + bits.TrailingZeros64(found)>>3
-			if equalFold(text[at:at+n], needle, mask) {
+			if n == 2 || equalFold(text[at:at+n], needle, mask) {
 				return at
 			}
 		}
 	}
-	for ; i+n <= len(text); i++ {
-		if text[i]|mask[0] == needle[0] && equalFold(text[i:i+n], needle, mask) {
+	ca, cb := needle[a], needle[b]
+	fa, fb := mask[a], mask[b]
+	for ; i < limit; i++ {
+		if text[i+a]|fa == ca && text[i+b]|fb == cb && (n == 2 || equalFold(text[i:i+n], needle, mask)) {
 			return i
 		}
 	}
@@ -228,6 +459,8 @@ func indexFold(text, needle, mask []byte) int {
 
 // equalFold reports whether text equals needle once the bits under mask are
 // set, which lowers ASCII capitals at the needle's letters and nothing else.
+// Kept within the compiler's inline budget (cost <= 80) so hot verifiers
+// (verifyNEON16, verifyAnyAt, indexFoldAVX*) inline it directly.
 func equalFold(text, needle, mask []byte) bool {
 	i := 0
 	for ; i+8 <= len(needle); i += 8 {
@@ -281,7 +514,7 @@ func tokenRuneBefore(text []byte, i int) bool {
 
 // bounded reports whether the needle found at text[at:] meets the pattern's
 // boundary rules.
-func (p Pattern) bounded(text []byte, at int) bool {
+func (p *Pattern) bounded(text []byte, at int) bool {
 	if p.wordStart && p.startInToken && tokenRuneBefore(text, at) {
 		return false
 	}
@@ -422,15 +655,48 @@ func (p Pattern) AppendMatches(dst, offsets []uint32, data []byte) []uint32 {
 		return dst
 	}
 	end := int(offsets[n])
+	buf := data[:end]
+	needle := p.needle
+	nlen := len(needle)
+	checkBounds := (p.wordStart && p.startInToken) || (p.wordEnd && p.endInToken)
+	if mask := p.foldMask; mask != nil {
+		if !p.foldSkip && nlen >= 2 {
+			if out, ok := p.appendMatchesFoldWide(dst, offsets, data, n, checkBounds); ok {
+				return out
+			}
+		}
+		foldA, foldB, foldSkip := p.foldA, p.foldB, p.foldSkip
+		for pos, entry := int(offsets[0]), 0; entry < n; {
+			rel := indexFoldPair(buf[pos:], needle, mask, foldA, foldB, foldSkip)
+			if rel < 0 {
+				break
+			}
+			at := pos + rel
+			entry = advanceEntry(offsets, entry, n, at)
+			lo, hi := int(offsets[entry]), int(offsets[entry+1])
+			// A needle that runs past the end of its value is no match.
+			if at+nlen <= hi && (!checkBounds || p.bounded(data[lo:hi], at-lo)) {
+				dst = append(dst, uint32(entry))
+				pos = hi
+				entry++
+
+				continue
+			}
+			pos = at + 1
+		}
+
+		return dst
+	}
 	for pos, entry := int(offsets[0]), 0; entry < n; {
-		at := p.index(data[:end], pos)
-		if at < 0 {
+		rel := bytes.Index(buf[pos:], needle)
+		if rel < 0 {
 			break
 		}
-		entry += sort.Search(n-entry-1, func(k int) bool { return int(offsets[entry+k+1]) > at })
+		at := pos + rel
+		entry = advanceEntry(offsets, entry, n, at)
 		lo, hi := int(offsets[entry]), int(offsets[entry+1])
 		// A needle that runs past the end of its value is no match.
-		if at+len(p.needle) <= hi && p.bounded(data[lo:hi], at-lo) {
+		if at+nlen <= hi && (!checkBounds || p.bounded(data[lo:hi], at-lo)) {
 			dst = append(dst, uint32(entry))
 			pos = hi
 			entry++
