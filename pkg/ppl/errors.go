@@ -51,6 +51,15 @@ func (e *Error) Error() string {
 	return s
 }
 
+// ErrorKind returns the machine-readable error kind string.
+func (e *Error) ErrorKind() string { return string(e.Kind) }
+
+// Span returns the half-open byte range [start, end) in the query text.
+func (e *Error) Span() (start, end int) { return e.Pos.Offset, e.End.Offset }
+
+// Suggestion returns the optional hint for fixing the query.
+func (e *Error) Suggestion() string { return e.Hint }
+
 // AsError returns the *Error inside err, converting parser syntax errors.
 func AsError(err error) (*Error, bool) {
 	var pe *Error

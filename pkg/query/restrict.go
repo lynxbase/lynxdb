@@ -68,9 +68,16 @@ func (p Policy) Narrow(filter string, hide []string) (Policy, error) {
 }
 
 // Compile applies the policy to a private rewrite of the cached logical
-// plan. Optimized scans may already carry a user limit or pruning hints.
+// plan compiled as PPL. Optimized scans may already carry a user limit or
+// pruning hints.
 func (p Policy) Compile(src string) (*Compiled, error) {
-	c, err := Compile(src)
+	return p.CompileWith(src, Options{Dialect: DialectPPL})
+}
+
+// CompileWith applies the policy to a private rewrite of the cached logical
+// plan compiled with opts (supporting both PPL and SQL dialects).
+func (p Policy) CompileWith(src string, opts Options) (*Compiled, error) {
+	c, err := CompileWith(src, opts)
 	if err != nil || !p.Active() {
 		return c, err
 	}
