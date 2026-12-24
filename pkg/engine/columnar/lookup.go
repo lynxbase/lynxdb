@@ -792,7 +792,7 @@ func buildLookupTableFromRows(
 	rejectDuplicates bool,
 	limit int,
 ) (*exec.LookupTable, error) {
-	b := exec.NewLookupBuilder(r.budget, len(keyNames), len(valNames), rejectDuplicates, limit)
+	b := exec.NewLookupBuilderHint(r.budget, len(keyNames), len(valNames), rejectDuplicates, limit, len(rows))
 	defer b.Close()
 
 	keys := make([]exec.Value, len(keyNames))

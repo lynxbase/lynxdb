@@ -46,7 +46,6 @@ type LookupTable struct {
 	id      uint64
 	numKeys int
 	keyMode lookupKeyMode
-	mask    uint64
 	tags    []uint8  // (hash>>56)|1; 0 means empty slot
 	slots   []uint32 // dense row index 0..Entries-1
 
@@ -184,14 +183,17 @@ func (t *LookupTable) ColKinds(col int) uint8 {
 // probeString returns the row index matching b when t.keyMode == lookupKeyString,
 // or -1 on miss.
 func (t *LookupTable) probeString(b []byte) int {
-	h := vec.Hash(b)
-	tag := uint8(h>>56) | 1
-	mask := t.mask
 	tags := t.tags
 	slots := t.slots
+	if len(tags) == 0 || len(slots) < len(tags) {
+		return -1
+	}
+	mask := len(tags) - 1
+	h := vec.Hash(b)
+	tag := uint8(h>>56) | 1
 	offs := t.keyOffs
 	data := t.keyData
-	for i := h & mask; ; i = (i + 1) & mask {
+	for i := int(h) & mask; ; i = (i + 1) & mask {
 		tg := tags[i]
 		if tg == 0 {
 			return -1
@@ -208,13 +210,16 @@ func (t *LookupTable) probeString(b []byte) int {
 // probeInt returns the row index matching v when t.keyMode == lookupKeyInt,
 // or -1 on miss.
 func (t *LookupTable) probeInt(v int64) int {
-	h := vec.Mix64(uint64(v))
-	tag := uint8(h>>56) | 1
-	mask := t.mask
 	tags := t.tags
 	slots := t.slots
+	if len(tags) == 0 || len(slots) < len(tags) {
+		return -1
+	}
+	mask := len(tags) - 1
+	h := vec.Mix64(uint64(v))
+	tag := uint8(h>>56) | 1
 	keys := t.intKeys
-	for i := h & mask; ; i = (i + 1) & mask {
+	for i := int(h) & mask; ; i = (i + 1) & mask {
 		tg := tags[i]
 		if tg == 0 {
 			return -1
@@ -231,14 +236,17 @@ func (t *LookupTable) probeInt(v int64) int {
 // probeEncoded returns the row index matching canonical AppendKey bytes when
 // t.keyMode == lookupKeyEncoded, or -1 on miss.
 func (t *LookupTable) probeEncoded(key []byte) int {
-	h := vec.Hash(key)
-	tag := uint8(h>>56) | 1
-	mask := t.mask
 	tags := t.tags
 	slots := t.slots
+	if len(tags) == 0 || len(slots) < len(tags) {
+		return -1
+	}
+	mask := len(tags) - 1
+	h := vec.Hash(key)
+	tag := uint8(h>>56) | 1
 	offs := t.keyOffs
 	data := t.keyData
-	for i := h & mask; ; i = (i + 1) & mask {
+	for i := int(h) & mask; ; i = (i + 1) & mask {
 		tg := tags[i]
 		if tg == 0 {
 			return -1
@@ -505,9 +513,30 @@ type lookupColBuilder struct {
 // NewLookupBuilder starts building a LookupTable with numKeys join keys and
 // numCols payload columns charged to budget.
 func NewLookupBuilder(budget *mem.Budget, numKeys, numCols int, rejectDuplicates bool, maxRows int) *LookupBuilder {
+	return NewLookupBuilderHint(budget, numKeys, numCols, rejectDuplicates, maxRows, 0)
+}
+
+// NewLookupBuilderHint starts building a LookupTable pre-sized for hintRows
+// expected entries when hintRows > 0.
+func NewLookupBuilderHint(budget *mem.Budget, numKeys, numCols int, rejectDuplicates bool, maxRows, hintRows int) *LookupBuilder {
+	if hintRows < 0 {
+		hintRows = 0
+	}
+	if maxRows > 0 && hintRows > maxRows {
+		hintRows = maxRows
+	}
 	cols := make([]lookupColBuilder, numCols)
 	for i := range cols {
+		if hintRows > 0 {
+			cols[i].rowKinds = make([]vec.Kind, 0, hintRows)
+			cols[i].rowSlots = make([]uint32, 0, hintRows)
+		}
 		cols[i].offs = []uint32{0}
+	}
+	encOffs := make([]uint32, 1, hintRows+1)
+	var rawStrOffs []uint32
+	if numKeys == 1 {
+		rawStrOffs = make([]uint32, 1, hintRows+1)
 	}
 
 	return &LookupBuilder{
@@ -519,8 +548,8 @@ func NewLookupBuilder(budget *mem.Budget, numKeys, numCols int, rejectDuplicates
 		rejectDuplicates: rejectDuplicates,
 		allStringKeys:    numKeys == 1,
 		allIntKeys:       numKeys == 1,
-		rawStrOffs:       []uint32{0},
-		encOffs:          []uint32{0},
+		rawStrOffs:       rawStrOffs,
+		encOffs:          encOffs,
 		cols:             cols,
 	}
 }
@@ -774,7 +803,7 @@ func (b *LookupBuilder) Freeze() (*LookupTable, error) {
 	for htSize < b.entries*2 {
 		htSize <<= 1
 	}
-	lt.mask = uint64(htSize - 1)
+	mask := uint64(htSize - 1)
 	lt.tags = make([]uint8, htSize)
 	lt.slots = make([]uint32, htSize)
 
@@ -789,7 +818,7 @@ func (b *LookupBuilder) Freeze() (*LookupTable, error) {
 			k := lt.keyData[lt.keyOffs[row]:lt.keyOffs[row+1]]
 			h := vec.Hash(k)
 			tg := uint8(h>>56) | 1
-			for i := h & lt.mask; ; i = (i + 1) & lt.mask {
+			for i := h & mask; ; i = (i + 1) & mask {
 				if lt.tags[i] == 0 {
 					lt.tags[i] = tg
 					lt.slots[i] = uint32(row)
@@ -806,7 +835,7 @@ func (b *LookupBuilder) Freeze() (*LookupTable, error) {
 		for row := 0; row < b.entries; row++ {
 			h := vec.Mix64(uint64(lt.intKeys[row]))
 			tg := uint8(h>>56) | 1
-			for i := h & lt.mask; ; i = (i + 1) & lt.mask {
+			for i := h & mask; ; i = (i + 1) & mask {
 				if lt.tags[i] == 0 {
 					lt.tags[i] = tg
 					lt.slots[i] = uint32(row)
@@ -827,7 +856,7 @@ func (b *LookupBuilder) Freeze() (*LookupTable, error) {
 			k := lt.keyData[lt.keyOffs[row]:lt.keyOffs[row+1]]
 			h := vec.Hash(k)
 			tg := uint8(h>>56) | 1
-			for i := h & lt.mask; ; i = (i + 1) & lt.mask {
+			for i := h & mask; ; i = (i + 1) & mask {
 				if lt.tags[i] == 0 {
 					lt.tags[i] = tg
 					lt.slots[i] = uint32(row)
@@ -1046,7 +1075,18 @@ func BuildLookupTableFromResult(
 	rejectDuplicates bool,
 	maxRows int,
 ) (*LookupTable, error) {
-	b := NewLookupBuilder(budget, len(keyCols), len(valCols), rejectDuplicates, maxRows)
+	if res != nil && res.Rows > 0 && len(keyCols) == 1 && keyCols[0] >= 0 && keyCols[0] < len(res.Columns) &&
+		res.Columns[keyCols[0]].Kind == vec.KindString {
+		if lt, ok, err := buildSingleStringLookupFromResult(ctx, budget, res, keyCols[0], valCols, rejectDuplicates, maxRows); ok || err != nil {
+			return lt, err
+		}
+	}
+
+	hint := 0
+	if res != nil {
+		hint = res.Rows
+	}
+	b := NewLookupBuilderHint(budget, len(keyCols), len(valCols), rejectDuplicates, maxRows, hint)
 	defer b.Close()
 
 	if res == nil || res.Rows == 0 {
@@ -1071,7 +1111,7 @@ func BuildLookupTableFromResult(
 			if vc >= 0 && vc < len(res.Columns) {
 				vals[i] = res.Value(row, vc)
 			} else {
-				vals[i] = Value{Kind: vec.KindNull}
+				vals[i] = Value{}
 			}
 		}
 		if err := b.AddRow(keys, vals); err != nil {
@@ -1080,6 +1120,403 @@ func BuildLookupTableFromResult(
 	}
 
 	return b.Freeze()
+}
+
+// buildSingleStringLookupFromResult builds a lookupKeyString LookupTable in
+// one pass directly from a columnar exec.Result without AppendKey staging,
+// slice doublings, or a second rehash.
+func buildSingleStringLookupFromResult(
+	ctx context.Context,
+	budget *mem.Budget,
+	res *Result,
+	keyCol int,
+	valCols []int,
+	rejectDuplicates bool,
+	maxRows int,
+) (*LookupTable, bool, error) {
+	n := res.Rows
+	if maxRows > 0 && n > maxRows {
+		// Check whether deduplication or null skipping brings it under maxRows
+		// via the general builder.
+		return nil, false, nil
+	}
+	// Require every value column to be absent or a single fixed non-mixed kind
+	// so we can populate dense arrays in one pass.
+	for _, vc := range valCols {
+		if vc >= 0 && vc < len(res.Columns) {
+			k := res.Columns[vc].Kind
+			if k == KindAny || k == vec.KindVariant {
+				return nil, false, nil
+			}
+		}
+	}
+
+	htSize := 16
+	for htSize < n*2 {
+		htSize <<= 1
+	}
+	kc := &res.Columns[keyCol]
+	keyBytesEst := len(kc.strs.data)
+	estBytes := int64(htSize)*5 + int64(n+1)*4 + int64(keyBytesEst) + int64(n)*4
+	lt := &LookupTable{
+		id:         nextLookupID.Add(1),
+		numKeys:    1,
+		KeyKind:    vec.KindString,
+		ValueKinds: make([]vec.Kind, len(valCols)),
+		keyMode:    lookupKeyString,
+		cols:       make([]lookupCol, len(valCols)),
+		acct:       mem.NewAccount(budget, "lookup"),
+	}
+	if err := lt.acct.ReserveNow(estBytes); err != nil {
+		lt.Release()
+
+		return nil, true, err
+	}
+
+	tags := make([]uint8, htSize)
+	slots := make([]uint32, htSize)
+	mask := uint64(htSize - 1)
+	keyOffs := make([]uint32, 1, n+1)
+	keyData := make([]byte, 0, keyBytesEst)
+	keptRows := make([]int32, 0, n)
+
+	for row := 0; row < n; row++ {
+		if row&1023 == 0 {
+			if err := ctx.Err(); err != nil {
+				lt.Release()
+
+				return nil, true, err
+			}
+		}
+		kv := res.Value(row, keyCol)
+		if kv.Kind != vec.KindString {
+			continue
+		}
+		b := kv.Bytes
+		h := vec.Hash(b)
+		tg := uint8(h>>56) | 1
+		dup := false
+		var insertSlot uint64
+		for i := h & mask; ; i = (i + 1) & mask {
+			t := tags[i]
+			if t == 0 {
+				insertSlot = i
+
+				break
+			}
+			if t == tg {
+				prev := slots[i]
+				if string(keyData[keyOffs[prev]:keyOffs[prev+1]]) == string(b) {
+					if rejectDuplicates {
+						lt.Release()
+
+						return nil, true, ErrLookupDuplicateKey
+					}
+					dup = true
+
+					break
+				}
+			}
+		}
+		if dup {
+			continue
+		}
+		if uint64(len(keyData))+uint64(len(b)) > math.MaxUint32 {
+			lt.Release()
+
+			return nil, true, errComputedStrings
+		}
+		rowID := uint32(len(keptRows))
+		keyData = append(keyData, b...)
+		keyOffs = append(keyOffs, uint32(len(keyData)))
+		tags[insertSlot] = tg
+		slots[insertSlot] = rowID
+		keptRows = append(keptRows, int32(row))
+	}
+
+	entries := len(keptRows)
+	lt.Entries = entries
+	if entries == 0 {
+		lt.keyMode = lookupKeyEmpty
+		lt.KeyKind = KindAny
+		for i := range lt.cols {
+			lt.cols[i].kind = vec.KindNull
+			lt.ValueKinds[i] = vec.KindNull
+		}
+		_ = lt.acct.Set(lt.heldBytes())
+
+		return lt, true, nil
+	}
+	lt.tags, lt.slots, lt.keyOffs, lt.keyData = tags, slots, keyOffs, keyData
+
+	// Populate each output column directly from keptRows.
+	for ci, vc := range valCols {
+		dst := &lt.cols[ci]
+		if vc < 0 || vc >= len(res.Columns) {
+			dst.kind = vec.KindNull
+			lt.ValueKinds[ci] = vec.KindNull
+
+			continue
+		}
+		srcCol := &res.Columns[vc]
+		k := srcCol.Kind
+		switch k {
+		case vec.KindString:
+			if err := fillDirectLookupStrings(dst, res, vc, keptRows, &lt.acct, lt.heldBytes()); err != nil {
+				lt.Release()
+
+				return nil, true, err
+			}
+			lt.ValueKinds[ci] = dst.kind
+		case vec.KindInt:
+			dst.ints = make([]int64, entries)
+			hasNull := false
+			for i, srcRow := range keptRows {
+				v := res.Value(int(srcRow), vc)
+				if v.Kind == vec.KindInt {
+					dst.ints[i] = v.Int
+					if dst.valid != nil {
+						dst.valid.Set(i)
+					}
+				} else {
+					if !hasNull {
+						hasNull = true
+						dst.valid = make(vec.Bitmap, vec.BitmapWords(entries))
+						for prev := 0; prev < i; prev++ {
+							dst.valid.Set(prev)
+						}
+					}
+					if v.Kind == vec.KindNull {
+						if dst.explicitNull == nil {
+							dst.explicitNull = make(vec.Bitmap, vec.BitmapWords(entries))
+						}
+						dst.explicitNull.Set(i)
+					}
+				}
+			}
+			if dst.valid != nil && dst.valid.Count() == 0 {
+				dst.ints = nil
+				dst.valid = nil
+				dst.kind = vec.KindNull
+			} else {
+				dst.kind = vec.KindInt
+				dst.kindsMask = kindBit(vec.KindInt)
+			}
+			lt.ValueKinds[ci] = dst.kind
+		case vec.KindFloat:
+			dst.floats = make([]float64, entries)
+			hasNull := false
+			for i, srcRow := range keptRows {
+				v := res.Value(int(srcRow), vc)
+				if v.Kind == vec.KindFloat {
+					dst.floats[i] = v.Float
+					if dst.valid != nil {
+						dst.valid.Set(i)
+					}
+				} else {
+					if !hasNull {
+						hasNull = true
+						dst.valid = make(vec.Bitmap, vec.BitmapWords(entries))
+						for prev := 0; prev < i; prev++ {
+							dst.valid.Set(prev)
+						}
+					}
+					if v.Kind == vec.KindNull {
+						if dst.explicitNull == nil {
+							dst.explicitNull = make(vec.Bitmap, vec.BitmapWords(entries))
+						}
+						dst.explicitNull.Set(i)
+					}
+				}
+			}
+			if dst.valid != nil && dst.valid.Count() == 0 {
+				dst.floats = nil
+				dst.valid = nil
+				dst.kind = vec.KindNull
+			} else {
+				dst.kind = vec.KindFloat
+				dst.kindsMask = kindBit(vec.KindFloat)
+			}
+			lt.ValueKinds[ci] = dst.kind
+		case vec.KindBool:
+			dst.bools = make(vec.Bitmap, vec.BitmapWords(entries))
+			hasNull := false
+			for i, srcRow := range keptRows {
+				v := res.Value(int(srcRow), vc)
+				if v.Kind == vec.KindBool {
+					if v.Bool {
+						dst.bools.Set(i)
+					}
+					if dst.valid != nil {
+						dst.valid.Set(i)
+					}
+				} else {
+					if !hasNull {
+						hasNull = true
+						dst.valid = make(vec.Bitmap, vec.BitmapWords(entries))
+						for prev := 0; prev < i; prev++ {
+							dst.valid.Set(prev)
+						}
+					}
+					if v.Kind == vec.KindNull {
+						if dst.explicitNull == nil {
+							dst.explicitNull = make(vec.Bitmap, vec.BitmapWords(entries))
+						}
+						dst.explicitNull.Set(i)
+					}
+				}
+			}
+			if dst.valid != nil && dst.valid.Count() == 0 {
+				dst.bools = nil
+				dst.valid = nil
+				dst.kind = vec.KindNull
+			} else {
+				dst.kind = vec.KindBool
+				dst.kindsMask = kindBit(vec.KindBool)
+			}
+			lt.ValueKinds[ci] = dst.kind
+		default:
+			dst.kind = vec.KindNull
+			lt.ValueKinds[ci] = vec.KindNull
+		}
+	}
+
+	if err := lt.acct.Set(lt.heldBytes()); err != nil {
+		lt.Release()
+
+		return nil, true, err
+	}
+
+	return lt, true, nil
+}
+
+func fillDirectLookupStrings(dst *lookupCol, res *Result, vc int, keptRows []int32, acct *mem.Account, baseHeld int64) error {
+	entries := len(keptRows)
+	htSize := 16
+	for htSize < entries*2 && htSize < 1<<18 {
+		htSize <<= 1
+	}
+	// Charge temporary intern table + codes before allocating.
+	if err := acct.Set(baseHeld + int64(htSize)*4 + int64(entries)*2); err != nil {
+		return err
+	}
+	ht := make([]uint32, htSize)
+	htMask := uint64(htSize - 1)
+	dictOffs := make([]uint32, 1, min(entries, 256)+1)
+	dictData := make([]byte, 0, min(len(res.Columns[vc].strs.data), 4096))
+	codes := make([]uint16, entries)
+	validCount := 0
+	tooMany := false
+
+	for i, srcRow := range keptRows {
+		v := res.Value(int(srcRow), vc)
+		if v.Kind != vec.KindString {
+			if dst.valid == nil {
+				dst.valid = make(vec.Bitmap, vec.BitmapWords(entries))
+				for prev := 0; prev < i; prev++ {
+					dst.valid.Set(prev)
+				}
+			}
+			if v.Kind == vec.KindNull {
+				if dst.explicitNull == nil {
+					dst.explicitNull = make(vec.Bitmap, vec.BitmapWords(entries))
+				}
+				dst.explicitNull.Set(i)
+			}
+
+			continue
+		}
+		if dst.valid != nil {
+			dst.valid.Set(i)
+		}
+		validCount++
+		b := v.Bytes
+		h := vec.Hash(b)
+		for slot := h & htMask; ; slot = (slot + 1) & htMask {
+			ent := ht[slot]
+			if ent == 0 {
+				u := len(dictOffs) - 1
+				if u >= 1<<16 {
+					tooMany = true
+
+					break
+				}
+				dictData = append(dictData, b...)
+				dictOffs = append(dictOffs, uint32(len(dictData)))
+				ht[slot] = uint32(u + 1)
+				codes[i] = uint16(u)
+
+				break
+			}
+			code := int(ent - 1)
+			if string(dictData[dictOffs[code]:dictOffs[code+1]]) == string(b) {
+				codes[i] = uint16(code)
+
+				break
+			}
+		}
+		if tooMany {
+			break
+		}
+	}
+
+	if validCount == 0 {
+		dst.valid = nil
+		dst.kind = vec.KindNull
+
+		return nil
+	}
+	dst.kind = vec.KindString
+	dst.kindsMask = kindBit(vec.KindString)
+	if !tooMany {
+		u := len(dictOffs) - 1
+		dst.dictValid = true
+		dst.dictLen = u
+		dst.dictOffs = dictOffs
+		dst.dictData = dictData
+		if u <= 256 {
+			c8 := make([]uint8, entries)
+			for i, c := range codes {
+				c8[i] = uint8(c)
+			}
+			dst.rowCodes8 = c8
+		} else {
+			dst.rowCodes16 = codes
+		}
+
+		return nil
+	}
+
+	// Fallback: >65536 unique strings stored flat.
+	dst.valid = nil
+	dst.explicitNull = nil
+	dst.offs = make([]uint32, entries+1)
+	dst.data = make([]byte, 0, len(res.Columns[vc].strs.data))
+	for i, srcRow := range keptRows {
+		v := res.Value(int(srcRow), vc)
+		if v.Kind == vec.KindString {
+			if dst.valid != nil {
+				dst.valid.Set(i)
+			}
+			dst.data = append(dst.data, v.Bytes...)
+		} else {
+			if dst.valid == nil {
+				dst.valid = make(vec.Bitmap, vec.BitmapWords(entries))
+				for prev := 0; prev < i; prev++ {
+					dst.valid.Set(prev)
+				}
+			}
+			if v.Kind == vec.KindNull {
+				if dst.explicitNull == nil {
+					dst.explicitNull = make(vec.Bitmap, vec.BitmapWords(entries))
+				}
+				dst.explicitNull.Set(i)
+			}
+		}
+		dst.offs[i+1] = uint32(len(dst.data))
+	}
+
+	return nil
 }
 
 // evalLookup evaluates OpLookup for n selected rows using dictionary-preserving
@@ -1328,10 +1765,19 @@ func (w *worker) evalLookupDictString(e *sexpr, src *vec.Column, dense bool, n i
 		s.buf = table
 		clear(table[:entries])
 		offs, data := src.Offsets, src.Data
-		for code := 0; code < entries; code++ {
-			if lt.probeStringAny(data[offs[code]:offs[code+1]]) >= 0 {
-				table[code] = 0xFF
-				matchedCount++
+		if lt.keyMode == lookupKeyString {
+			for code := 0; code < entries; code++ {
+				if lt.probeString(data[offs[code]:offs[code+1]]) >= 0 {
+					table[code] = 0xFF
+					matchedCount++
+				}
+			}
+		} else {
+			for code := 0; code < entries; code++ {
+				if lt.probeStringAny(data[offs[code]:offs[code+1]]) >= 0 {
+					table[code] = 0xFF
+					matchedCount++
+				}
 			}
 		}
 		if matchedCount == 0 {
@@ -1367,8 +1813,14 @@ func (w *worker) evalLookupDictString(e *sexpr, src *vec.Column, dense bool, n i
 		validEntries := 0
 		firstCode := uint32(0)
 		singleCode := true
+		directStr := lt.keyMode == lookupKeyString
 		for code := 0; code < entries; code++ {
-			row := lt.probeStringAny(data[offs[code]:offs[code+1]])
+			var row int
+			if directStr {
+				row = lt.probeString(data[offs[code]:offs[code+1]])
+			} else {
+				row = lt.probeStringAny(data[offs[code]:offs[code+1]])
+			}
 			if row < 0 || (col.valid != nil && !col.valid.Get(row)) {
 				remap[code] = 0
 
@@ -1680,7 +2132,8 @@ func buildDictValidBitmap(s *scalarOut, src *vec.Column, table []byte, outRows i
 }
 
 // evalLookupFlatString evaluates a single-key string lookup on Flat (or
-// high-cardinality Dict) string inputs directly without Value boxing.
+// high-cardinality Dict) string inputs directly without Value boxing or
+// per-row closure dispatch.
 func (w *worker) evalLookupFlatString(e *sexpr, src *vec.Column, dense bool, n int, idx []uint32) (operand, bool) {
 	lt := e.lookup
 	colIdx := e.lookupCol
@@ -1688,18 +2141,8 @@ func (w *worker) evalLookupFlatString(e *sexpr, src *vec.Column, dense bool, n i
 	srcValid := src.Valid != nil
 	gather := idx != nil && !dense
 	isDict := src.Layout == vec.Dict
+	directStr := lt.keyMode == lookupKeyString
 	offs, data := src.Offsets, src.Data
-
-	probeRow := func(r int) int {
-		var key []byte
-		if isDict {
-			key = src.DictValue(src.Code(r))
-		} else {
-			key = data[offs[r]:offs[r+1]]
-		}
-
-		return lt.probeStringAny(key)
-	}
 
 	if colIdx == LookupMatchCol {
 		dstValid := vec.Bitmap(sized(s.bools, vec.BitmapWords(n)))
@@ -1714,7 +2157,19 @@ func (w *worker) evalLookupFlatString(e *sexpr, src *vec.Column, dense bool, n i
 			if srcValid && !src.Valid.Get(r) {
 				continue
 			}
-			if probeRow(r) >= 0 {
+			var key []byte
+			if isDict {
+				key = src.DictValue(src.Code(r))
+			} else {
+				key = data[offs[r]:offs[r+1]]
+			}
+			var row int
+			if directStr {
+				row = lt.probeString(key)
+			} else {
+				row = lt.probeStringAny(key)
+			}
+			if row >= 0 {
 				dstValid[j>>6] |= 1 << (uint(j) & 63)
 				validCount++
 			}
@@ -1758,7 +2213,18 @@ func (w *worker) evalLookupFlatString(e *sexpr, src *vec.Column, dense bool, n i
 
 				continue
 			}
-			row := probeRow(r)
+			var key []byte
+			if isDict {
+				key = src.DictValue(src.Code(r))
+			} else {
+				key = data[offs[r]:offs[r+1]]
+			}
+			var row int
+			if directStr {
+				row = lt.probeString(key)
+			} else {
+				row = lt.probeStringAny(key)
+			}
 			if row >= 0 && (colValid == nil || colValid.Get(row)) {
 				dstCodes[j] = c8[row]
 				dstValid[j>>6] |= 1 << (uint(j) & 63)
@@ -1805,7 +2271,18 @@ func (w *worker) evalLookupFlatString(e *sexpr, src *vec.Column, dense bool, n i
 
 				continue
 			}
-			row := probeRow(r)
+			var key []byte
+			if isDict {
+				key = src.DictValue(src.Code(r))
+			} else {
+				key = data[offs[r]:offs[r+1]]
+			}
+			var row int
+			if directStr {
+				row = lt.probeString(key)
+			} else {
+				row = lt.probeStringAny(key)
+			}
 			if row >= 0 && (colValid == nil || colValid.Get(row)) {
 				out[j] = col.ints[row]
 				dstValid[j>>6] |= 1 << (uint(j) & 63)
@@ -1844,7 +2321,18 @@ func (w *worker) evalLookupFlatString(e *sexpr, src *vec.Column, dense bool, n i
 
 				continue
 			}
-			row := probeRow(r)
+			var key []byte
+			if isDict {
+				key = src.DictValue(src.Code(r))
+			} else {
+				key = data[offs[r]:offs[r+1]]
+			}
+			var row int
+			if directStr {
+				row = lt.probeString(key)
+			} else {
+				row = lt.probeStringAny(key)
+			}
 			if row >= 0 && (colValid == nil || colValid.Get(row)) {
 				out[j] = col.floats[row]
 				dstValid[j>>6] |= 1 << (uint(j) & 63)
