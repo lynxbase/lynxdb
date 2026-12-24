@@ -130,3 +130,30 @@ func TestNumberKeepsEveryDigit(t *testing.T) {
 		}
 	}
 }
+
+func TestAppendJSONString_AllBytesAndLanes(t *testing.T) {
+	// Exhaustively test every byte value 0..255 placed at every lane 0..15 of a
+	// 16-byte string to verify the 8-byte SWAR scan never has false negatives
+	// or false positives across word boundaries.
+	buf := make([]byte, 16)
+	for pos := range len(buf) {
+		for b := range 256 {
+			for i := range buf {
+				buf[i] = 'a'
+			}
+			buf[pos] = byte(b)
+			got := AppendJSONString(nil, buf)
+			var decoded string
+			if err := json.Unmarshal(got, &decoded); err != nil {
+				t.Fatalf("pos=%d byte=0x%02x produced invalid JSON %q: %v", pos, b, got, err)
+			}
+			if b < 0x80 {
+				if decoded != string(buf) {
+					t.Fatalf("pos=%d byte=0x%02x round-trip mismatch: got %q want %q", pos, b, decoded, string(buf))
+				}
+			} else if decoded != string(buf[:pos])+"\ufffd"+string(buf[pos+1:]) {
+				t.Fatalf("pos=%d byte=0x%02x invalid UTF-8 mismatch: got %q", pos, b, decoded)
+			}
+		}
+	}
+}

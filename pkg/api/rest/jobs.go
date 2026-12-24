@@ -9,6 +9,7 @@ import (
 
 	"github.com/lynxbase/lynxdb/pkg/auth"
 	"github.com/lynxbase/lynxdb/pkg/database"
+	"github.com/lynxbase/lynxdb/pkg/encode"
 )
 
 func normalizeJobStatusFilter(raw string) (database.JobState, error) {
@@ -115,7 +116,10 @@ func (s *Server) handleGetJob(w http.ResponseWriter, r *http.Request) {
 		data["completed_at"] = completedAt.UTC()
 		meta := []MetaOpt{WithTook(st.Elapsed), WithQueryID(st.ID), WithRowCount(st.Rows, st.RowsPartial)}
 		if res != nil {
-			data["results"] = json.RawMessage(appendResultData(nil, res, DetectResultType(job.Plan), s.jobResultLimit(), 0))
+			buf := encode.GetBuffer()
+			defer encode.PutBuffer(buf)
+			buf.B = appendResultData(buf.B, res, DetectResultType(job.Plan), s.jobResultLimit(), 0)
+			data["results"] = json.RawMessage(buf.B)
 			meta = append(meta, WithWarnings(res.Warnings))
 		}
 		if ioSt := job.IOStats(); ioSt != nil && !ioSt.Empty() {

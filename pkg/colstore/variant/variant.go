@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"math"
+	"slices"
 	"strconv"
 	"unicode/utf8"
 
@@ -242,13 +243,68 @@ func AppendJSONFloat(dst []byte, f float64) []byte {
 
 const hex = "0123456789abcdef"
 
+// jsonSafe marks ASCII bytes (0x20..0x7F excluding '"' and '\\') that require
+// no JSON string escaping.
+var jsonSafe = [256]bool{
+	0x20: true, 0x21: true, 0x23: true, 0x24: true, 0x25: true, 0x26: true, 0x27: true,
+	0x28: true, 0x29: true, 0x2a: true, 0x2b: true, 0x2c: true, 0x2d: true, 0x2e: true, 0x2f: true,
+	0x30: true, 0x31: true, 0x32: true, 0x33: true, 0x34: true, 0x35: true, 0x36: true, 0x37: true,
+	0x38: true, 0x39: true, 0x3a: true, 0x3b: true, 0x3c: true, 0x3d: true, 0x3e: true, 0x3f: true,
+	0x40: true, 0x41: true, 0x42: true, 0x43: true, 0x44: true, 0x45: true, 0x46: true, 0x47: true,
+	0x48: true, 0x49: true, 0x4a: true, 0x4b: true, 0x4c: true, 0x4d: true, 0x4e: true, 0x4f: true,
+	0x50: true, 0x51: true, 0x52: true, 0x53: true, 0x54: true, 0x55: true, 0x56: true, 0x57: true,
+	0x58: true, 0x59: true, 0x5a: true, 0x5b: true, 0x5d: true, 0x5e: true, 0x5f: true,
+	0x60: true, 0x61: true, 0x62: true, 0x63: true, 0x64: true, 0x65: true, 0x66: true, 0x67: true,
+	0x68: true, 0x69: true, 0x6a: true, 0x6b: true, 0x6c: true, 0x6d: true, 0x6e: true, 0x6f: true,
+	0x70: true, 0x71: true, 0x72: true, 0x73: true, 0x74: true, 0x75: true, 0x76: true, 0x77: true,
+	0x78: true, 0x79: true, 0x7a: true, 0x7b: true, 0x7c: true, 0x7d: true, 0x7e: true, 0x7f: true,
+}
+
 // AppendJSONString appends s as a quoted JSON string.
+// Safe ASCII strings scan 8 bytes per step using branchless SWAR and copy into
+// dst with a single capacity check.
 func AppendJSONString(dst, s []byte) []byte {
+	const (
+		lo8    = 0x0101010101010101
+		hi8    = 0x8080808080808080
+		ctrl8  = 0x2020202020202020
+		quote8 = 0x2222222222222222
+		slash8 = 0x5c5c5c5c5c5c5c5c
+	)
+	rem := s
+	for len(rem) >= 8 {
+		w := binary.LittleEndian.Uint64(rem)
+		q := w ^ quote8
+		bs := w ^ slash8
+		if ((w | (w - ctrl8) | ((q - lo8) &^ q) | ((bs - lo8) &^ bs)) & hi8) != 0 {
+			break
+		}
+		rem = rem[8:]
+	}
+	for j, c := range rem {
+		if !jsonSafe[c] {
+			return appendJSONStringSlow(dst, s, len(s)-len(rem)+j)
+		}
+	}
+	n := len(dst)
+	need := n + len(s) + 2
+	if cap(dst) < need {
+		dst = slices.Grow(dst, len(s)+2)
+	}
+	dst = dst[:need]
+	dst[n] = '"'
+	copy(dst[n+1:], s)
+	dst[need-1] = '"'
+
+	return dst
+}
+
+func appendJSONStringSlow(dst, s []byte, i int) []byte {
 	dst = append(dst, '"')
 	start := 0
-	for i := 0; i < len(s); {
+	for i < len(s) {
 		c := s[i]
-		if c >= 0x20 && c != '"' && c != '\\' && c < utf8.RuneSelf {
+		if jsonSafe[c] {
 			i++
 
 			continue
