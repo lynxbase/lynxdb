@@ -47,6 +47,7 @@ func (ti testInspector) Fingerprint(id uint32) uint64 {
 }
 
 func TestBlockKeyLayoutAndComputeObjID(t *testing.T) {
+	t.Parallel()
 	if got := unsafe.Sizeof(BlockKey{}); got != 32 {
 		t.Fatalf("sizeof(BlockKey) = %d, want 32", got)
 	}
@@ -123,6 +124,7 @@ func TestBlockKeyLayoutAndComputeObjID(t *testing.T) {
 }
 
 func TestGhostRingFIFOBoundsAndBackwardShift(t *testing.T) {
+	t.Parallel()
 	g := NewGhostRing(64)
 	for i := uint64(1); i <= 200; i++ {
 		g.Record(i * 0x9e3779b1)
@@ -161,6 +163,7 @@ func TestGhostRingFIFOBoundsAndBackwardShift(t *testing.T) {
 }
 
 func TestS3FIFOPromotionGhostAndOneHitScanResistance(t *testing.T) {
+	t.Parallel()
 	const capSlots = 100
 	q := NewS3FIFO(capSlots)
 	slots := make([]testSlot, capSlots)
@@ -219,6 +222,7 @@ func TestS3FIFOPromotionGhostAndOneHitScanResistance(t *testing.T) {
 }
 
 func TestS3FIFOPinnedSafetyAndAllPinnedNonDeadlock(t *testing.T) {
+	t.Parallel()
 	const capSlots = 20
 	q := NewS3FIFO(capSlots)
 	slots := make([]testSlot, capSlots)

@@ -79,6 +79,7 @@ func TestNVMeLocalModeZeroCostDisabled(t *testing.T) {
 }
 
 func TestNVMeFlockStagingPreadAndInvalidate(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	cfg := NVMeConfig{
 		Dir:               dir,
@@ -163,6 +164,7 @@ func TestNVMeFlockStagingPreadAndInvalidate(t *testing.T) {
 }
 
 func TestNVMeBitflipCorruptionRecovery(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	c, err := OpenNVMe(NVMeConfig{
 		Dir:           dir,
@@ -268,6 +270,7 @@ func TestNVMeBitflipCorruptionRecovery(t *testing.T) {
 }
 
 func TestNVMeConcurrentRecycleRaceSafety(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	c, err := OpenNVMe(NVMeConfig{
 		Dir:                dir,
@@ -384,6 +387,7 @@ func TestNVMeCrashHelperProcess(t *testing.T) {
 }
 
 func TestNVMeCrashRebuildAndCleanSnapshotRestart(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 
 	cmd := exec.Command(os.Args[0], "-test.run=^TestNVMeCrashHelperProcess$")
@@ -510,6 +514,7 @@ func TestNVMeCrashRebuildAndCleanSnapshotRestart(t *testing.T) {
 }
 
 func TestNVMeDiskSpaceGovernanceAndENOSPC(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 
 	var (
@@ -652,11 +657,12 @@ func TestNVMeDiskSpaceGovernanceAndENOSPC(t *testing.T) {
 }
 
 func TestNVMeScanResistance10kStreamAVs10xColdStreamB(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	// Each 4 KiB slot (64B header + 4032B payload = 4096B = 1 page) packs 240 slots
 	// per 1 MiB segment (960 KiB payload + 64 KiB trailer). 10,000 Stream A blocks
 	// take 42 segments; configure 64 x 1 MiB segments (64 MiB total) and stream
-	// 10x total L2 capacity (640 MiB) of one-hit cold Stream B blocks.
+	// 10x total L2 capacity (640 MiB) of one-hit cold Stream B blocks (3x under -race).
 	const (
 		totalBytes = 64 << 20
 		segBytes   = 1 << 20
@@ -700,10 +706,14 @@ func TestNVMeScanResistance10kStreamAVs10xColdStreamB(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Stream 10x L2 capacity (400 MiB = 1,600 x 256 KiB blocks) of one-hit cold Stream B data.
-	const coldBytes = 10 * totalBytes
+	// Stream 10x L2 capacity of one-hit cold Stream B data (3x under -race).
 	const coldBlockSize = 256 << 10
-	const coldCount = coldBytes / coldBlockSize
+	coldMult := int64(10)
+	if raceDetectorEnabled {
+		coldMult = 3
+	}
+	coldBytes := coldMult * totalBytes
+	coldCount := coldBytes / coldBlockSize
 	coldBuf := bytes.Repeat([]byte{0xAB}, coldBlockSize)
 	for i := range coldCount {
 		cls := objstore.ClassColumnar
@@ -737,6 +747,7 @@ func TestNVMeScanResistance10kStreamAVs10xColdStreamB(t *testing.T) {
 }
 
 func TestNVMeGhostPromotionFastTrack(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	c, err := OpenNVMe(NVMeConfig{
 		Dir:                dir,

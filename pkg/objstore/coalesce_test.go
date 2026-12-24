@@ -2,10 +2,12 @@ package objstore
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"slices"
 	"testing"
 	"unsafe"
 
@@ -244,7 +246,11 @@ func verifyCoalesceInvariants(tb testing.TB, object []byte, ranges []ByteRange, 
 				sIdx, ratio, sp.HoleBytes, sp.Range.Length, maxHoleRatio)
 		}
 
-		covered := make([]bool, sp.Range.Length)
+		type relInterval struct {
+			start int64
+			end   int64
+		}
+		intervals := make([]relInterval, 0, len(sp.Items))
 		spanSlice := object[sp.Range.Offset : sp.Range.Offset+sp.Range.Length]
 		for _, it := range sp.Items {
 			if it.CallerIdx < 0 || it.CallerIdx >= len(ranges) {
@@ -263,17 +269,32 @@ func verifyCoalesceInvariants(tb testing.TB, object []byte, ranges []ByteRange, 
 			if !bytes.Equal(gotBytes, wantBytes) {
 				tb.Fatalf("CallerIdx %d byte mismatch", it.CallerIdx)
 			}
-			for b := it.RelOffset; b < it.RelOffset+it.Length; b++ {
-				covered[b] = true
-			}
+			intervals = append(intervals, relInterval{start: it.RelOffset, end: it.RelOffset + it.Length})
 		}
 
-		var exactHoles int64
-		for _, cov := range covered {
-			if !cov {
-				exactHoles++
+		slices.SortFunc(intervals, func(a, b relInterval) int {
+			return cmp.Compare(a.start, b.start)
+		})
+		var coveredBytes, curStart, curEnd int64
+		for i, iv := range intervals {
+			if i == 0 {
+				curStart, curEnd = iv.start, iv.end
+
+				continue
+			}
+			if iv.start <= curEnd {
+				if iv.end > curEnd {
+					curEnd = iv.end
+				}
+			} else {
+				coveredBytes += curEnd - curStart
+				curStart, curEnd = iv.start, iv.end
 			}
 		}
+		if len(intervals) > 0 {
+			coveredBytes += curEnd - curStart
+		}
+		exactHoles := sp.Range.Length - coveredBytes
 		if exactHoles != sp.HoleBytes {
 			tb.Fatalf("span[%d] HoleBytes=%d != exact uncovered bytes %d", sIdx, sp.HoleBytes, exactHoles)
 		}
