@@ -494,8 +494,8 @@ func (s *Store) Delete(detach func() error) (events uint64, bytes int64, err err
 		snap, buffered := s.StatsSnapshot()
 		events = buffered.Rows
 		for _, h := range snap.Parts() {
-			events += h.Rows
-			bytes += int64(h.Size())
+			events += h.MetaRows()
+			bytes += int64(h.MetaSize())
 		}
 		snap.Release()
 	}
@@ -1627,8 +1627,8 @@ func (s *Store) DropStoredBefore(cutoff time.Time) ([]PartitionStats, error) {
 	s.mu.Lock()
 	for _, h := range old {
 		delete(s.arrived, h.Partition)
-		s.removed.Events += h.Rows
-		s.removed.Bytes += int64(h.Size())
+		s.removed.Events += h.MetaRows()
+		s.removed.Bytes += int64(h.MetaSize())
 	}
 	s.removed.Partitions += uint64(len(parts))
 	s.mu.Unlock()
@@ -1948,8 +1948,9 @@ type partRun struct {
 func wholeRuns(parts []*Handle) (map[partRun]bool, map[int64]bool) {
 	rows, held := map[int64]uint64{}, map[partRun]uint64{}
 	for _, h := range parts {
-		rows[h.Partition] += h.Rows
-		held[partRun{h.Partition, h.Run}] += h.Rows
+		r := h.MetaRows()
+		rows[h.Partition] += r
+		held[partRun{h.Partition, h.Run}] += r
 	}
 	settled := map[int64]bool{}
 	for _, h := range parts {
@@ -2006,7 +2007,9 @@ func (s *Store) recheck() {
 	snap := s.Table().Snapshot()
 	defer snap.Release()
 	for _, h := range snap.Parts() {
-		h.Recheck()
+		if h.IsOpen() {
+			h.Recheck()
+		}
 	}
 }
 
@@ -2245,9 +2248,13 @@ func (s *Store) mergeRuns(runs []sortedRun, intermediate, lone bool) (err error)
 	for _, r := range runs {
 		tier = max(tier, r.tier)
 		for _, h := range r.parts {
+			p, oerr := h.EnsureOpen(s.mergeCtx)
+			if oerr != nil {
+				return oerr
+			}
 			inputs = append(inputs, h)
-			srcs = append(srcs, h.Part)
-			rows += h.Rows
+			srcs = append(srcs, p)
+			rows += p.Rows
 			if canWriteCold && h.Entry.Location == manifest.LocationLocalCold {
 				targetLoc = manifest.LocationLocalCold
 			}

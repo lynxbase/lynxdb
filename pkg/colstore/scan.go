@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"fmt"
 	"math"
 	"runtime"
 	"runtime/debug"
@@ -14,9 +15,11 @@ import (
 
 	"github.com/lynxbase/lynxdb/internal/panicerr"
 	"github.com/lynxbase/lynxdb/internal/querysort"
+	"github.com/lynxbase/lynxdb/pkg/colstore/manifest"
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
 	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
 	"github.com/lynxbase/lynxdb/pkg/mem"
+	"github.com/lynxbase/lynxdb/pkg/objstore"
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
 
@@ -640,7 +643,11 @@ func (s *Snapshot) Scan(ctx context.Context, opts ScanOptions, fn BlockFunc) (Sc
 	// answer. Overlapping parts share a queue and a cutoff, including
 	// late writes and buffers that span several disk partitions.
 	parts = slices.Clone(parts)
-	if err := querysort.Stable(ctx, parts, func(a, b *Handle) int { return cmp.Compare(b.MaxTime, a.MaxTime) }); err != nil {
+	if err := querysort.Stable(ctx, parts, func(a, b *Handle) int {
+		_, aMax := a.MetaTimeBounds()
+		_, bMax := b.MetaTimeBounds()
+		return cmp.Compare(bMax, aMax)
+	}); err != nil {
 		return ScanStats{}, err
 	}
 	// If nearly all blocks miss a literal equality, checking disjoint parts
@@ -652,17 +659,25 @@ func (s *Snapshot) Scan(ctx context.Context, opts ScanOptions, fn BlockFunc) (Sc
 		if err := ctx.Err(); err != nil {
 			return total, err
 		}
-		if parts[0].MaxTime < opts.Bound.Load() {
+		lo, hi := parts[0].MetaTimeBounds()
+		if hi < opts.Bound.Load() {
 			for _, h := range parts {
-				n := int64(h.NumBlocks())
+				var n int64 = 1
+				if h.IsOpen() {
+					n = int64(h.NumBlocks())
+				}
 				total.SkippedByTime += n
 				total.Limited += n
 			}
 			break
 		}
-		lo, end := parts[0].MinTime, 1
-		for end < len(parts) && (end < partBatch || parts[end].MaxTime >= lo) {
-			lo = min(lo, parts[end].MinTime)
+		end := 1
+		for end < len(parts) {
+			eLo, eHi := parts[end].MetaTimeBounds()
+			if end >= partBatch && eHi < lo {
+				break
+			}
+			lo = min(lo, eLo)
 			end++
 		}
 		st, err := s.scanParts(ctx, parts[:end], nil, opts, fn, partBatch > 1)
@@ -694,6 +709,18 @@ func (s *Snapshot) ScanPartBlocks(ctx context.Context, h *Handle, start, end int
 	if h == nil || start < 0 || end <= start {
 		return ScanStats{}, nil
 	}
+	if !h.IsOpen() {
+		if _, err := h.EnsureOpen(ctx); err != nil {
+			if h.Entry.Location == manifest.LocationS3 && objstore.IsUnavailable(err) {
+				if tracker := SkippedS3TrackerFrom(ctx); tracker != nil && tracker.Policy() == OnUnavailablePartial {
+					tracker.Record(h.IndexName, h)
+					return ScanStats{}, nil
+				}
+				return ScanStats{}, fmt.Errorf("%w: %w", ErrS3Unavailable, err)
+			}
+			return ScanStats{}, err
+		}
+	}
 	if n := h.NumBlocks(); end > n {
 		end = n
 	}
@@ -716,8 +743,10 @@ func (s *Snapshot) scanParts(ctx context.Context, parts []*Handle, blockRange *[
 		for _, h := range parts {
 			if blockRange != nil {
 				stats.SkippedByTime += int64(blockRange[1] - blockRange[0])
-			} else {
+			} else if h.IsOpen() {
 				stats.SkippedByTime += int64(h.NumBlocks())
+			} else {
+				stats.SkippedByTime++
 			}
 		}
 
@@ -739,21 +768,42 @@ func (s *Snapshot) scanParts(ctx context.Context, parts []*Handle, blockRange *[
 	for range parts {
 		empties = append(empties, nil)
 	}
+	tracker := SkippedS3TrackerFrom(ctx)
+	partialS3 := tracker != nil && tracker.Policy() == OnUnavailablePartial
 	sets := opts.ColumnTokens
 	for n, h := range parts {
 		if err := ctx.Err(); err != nil {
 			return stats, err
+		}
+		hMinT, hMaxT := h.MetaTimeBounds()
+		if hMaxT < minT || hMinT > maxT {
+			if blockRange != nil {
+				stats.SkippedByTime += int64(blockRange[1] - blockRange[0])
+			} else if h.IsOpen() {
+				stats.SkippedByTime += int64(h.NumBlocks())
+			} else {
+				stats.SkippedByTime++
+			}
+
+			continue
+		}
+		if !h.IsOpen() {
+			if _, err := h.EnsureOpen(ctx); err != nil {
+				if h.Entry.Location == manifest.LocationS3 && objstore.IsUnavailable(err) {
+					if partialS3 {
+						tracker.Record(h.IndexName, h)
+						continue
+					}
+					return stats, fmt.Errorf("%w: %w", ErrS3Unavailable, err)
+				}
+				return stats, err
+			}
 		}
 		loBlk, hiBlk := 0, h.NumBlocks()
 		if blockRange != nil {
 			loBlk, hiBlk = blockRange[0], blockRange[1]
 		}
 		totalBlk := hiBlk - loBlk
-		if h.MaxTime < minT || h.MinTime > maxT {
-			stats.SkippedByTime += int64(totalBlk)
-
-			continue
-		}
 		at := len(ids)
 		var named bool
 		ids, named = resolveTokens(ids, h.Part, sets)
@@ -844,7 +894,10 @@ func (s *Snapshot) scanParts(ctx context.Context, parts []*Handle, blockRange *[
 	defer cancel(nil)
 	r := &scanRun{
 		ctx: ctx, cancel: cancel, opts: &opts, fn: fn, parts: parts, units: units, ids: ids, empties: empties,
-		minT: minT, maxT: maxT, workers: workers,
+		minT: minT, maxT: maxT, workers: workers, tracker: tracker, partialS3: partialS3,
+	}
+	if partialS3 {
+		r.skippedPart = make([]atomic.Bool, len(parts))
 	}
 	if probeTokens && len(units) > 0 {
 		// Check adjacent token pages together before ordering the few blocks
@@ -940,6 +993,11 @@ type scanRun struct {
 	empties    []*part.Misses
 	minT, maxT int64
 	workers    int
+	tracker    *SkippedS3Tracker
+	partialS3  bool
+	// skippedPart marks LocationS3 parts already skipped mid-scan under
+	// OnUnavailablePartial so subsequent blocks of the same part skip without I/O.
+	skippedPart []atomic.Bool
 	// next numbers what the goroutines of each take next, and stop what
 	// they take no more from.
 	next, stop atomic.Int64
@@ -960,9 +1018,29 @@ func (r *scanRun) ruledOut(u *scanUnit, bound int64) bool {
 	return (r.opts.ByTime < 0 && u.last < bound) || (r.opts.ByTime > 0 && u.first > bound)
 }
 
+func (r *scanRun) handlePartErr(partIdx int32, err error) bool {
+	h := r.parts[partIdx]
+	if h.Entry.Location == manifest.LocationS3 && objstore.IsUnavailable(err) {
+		if r.partialS3 {
+			if int(partIdx) < len(r.skippedPart) {
+				r.skippedPart[partIdx].Store(true)
+			}
+			r.tracker.Record(h.IndexName, h)
+			return true
+		}
+		r.cancel(fmt.Errorf("%w: %w", ErrS3Unavailable, err))
+		return false
+	}
+	r.cancel(err)
+	return false
+}
+
 // admit reports whether u is to be opened: whether it may hold a row within
 // the range of the scan and with its tokens. It opens no block.
 func (r *scanRun) admit(fc *part.FilterCursor, u *scanUnit) bool {
+	if r.partialS3 && r.skippedPart[u.part].Load() {
+		return false
+	}
 	p := r.parts[u.part].Part
 	// A block that the range cuts may hold no row inside it, which its
 	// rows by bucket of time tell; reading them takes microseconds a
@@ -996,7 +1074,7 @@ func (r *scanRun) admit(fc *part.FilterCursor, u *scanUnit) bool {
 		may, err = passTestsCursor(r.ctx, fc, p, int(u.block), r.opts.Either, r.ids[int(u.ids)+len(sets):])
 	}
 	if err != nil {
-		r.cancel(err)
+		r.handlePartErr(u.part, err)
 
 		return false
 	}
@@ -1013,11 +1091,12 @@ func (r *scanRun) admit(fc *part.FilterCursor, u *scanUnit) bool {
 // open hands the block of u to the scan's function and reports whether the
 // scan goes on.
 func (r *scanRun) open(worker int, b *part.Block, u *scanUnit) bool {
+	if r.partialS3 && r.skippedPart[u.part].Load() {
+		return true
+	}
 	p := r.parts[u.part].Part
 	if err := p.OpenBlock(int(u.block), b); err != nil {
-		r.cancel(err)
-
-		return false
+		return r.handlePartErr(u.part, err)
 	}
 	defer b.ReleaseBlock()
 	r.read.Add(1)
@@ -1025,9 +1104,7 @@ func (r *scanRun) open(worker int, b *part.Block, u *scanUnit) bool {
 		return false
 	}
 	if err := r.fn(worker, p, b); err != nil {
-		r.cancel(err)
-
-		return false
+		return r.handlePartErr(u.part, err)
 	}
 
 	return true
