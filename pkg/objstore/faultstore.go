@@ -176,6 +176,48 @@ func (f *FaultStore) Get(ctx context.Context, key string, opts GetOptions) ([]by
 	return data, meta, nil
 }
 
+// GetTail delegates suffix-range tail reads through FaultStore's fault hooks.
+func (f *FaultStore) GetTail(ctx context.Context, key string, maxBytes int64, opts GetOptions) ([]byte, ObjectMeta, error) {
+	seq := f.gets.Add(1) - 1
+	innerMetrics := f.innerProvidesMetrics()
+	start := time.Now()
+	if !innerMetrics {
+		f.metrics.BeginOp(StoreOpGetRange)
+	}
+
+	act, err := f.eval(ctx, OpGetRange, key, seq)
+	if err != nil {
+		waitNS := time.Since(start).Nanoseconds()
+		if innerMetrics {
+			f.metrics.BeginOp(StoreOpGetRange)
+		}
+		f.metrics.EndOp(StoreOpGetRange, SizeClassForBytes(maxBytes), waitNS)
+		f.metrics.RecordGet(opts.Class, getStatusFromErr(err), 0)
+		IOStatsFrom(ctx).AddWaitNS(waitNS)
+
+		return nil, ObjectMeta{}, err
+	}
+
+	data, meta, err := GetTail(ctx, f.inner, key, maxBytes, opts)
+	if err != nil {
+		if !innerMetrics {
+			f.metrics.EndOp(StoreOpGetRange, SizeClassForBytes(maxBytes), time.Since(start).Nanoseconds())
+			f.metrics.RecordGet(opts.Class, getStatusFromErr(err), 0)
+		}
+
+		return nil, ObjectMeta{}, err
+	}
+	if act.CorruptByte && len(data) > 0 {
+		data[0] ^= 0xff
+	}
+	if !innerMetrics {
+		f.metrics.EndOp(StoreOpGetRange, SizeClassForBytes(int64(len(data))), time.Since(start).Nanoseconds())
+		f.metrics.RecordGet(opts.Class, GetStatusOK, int64(len(data)))
+	}
+
+	return data, meta, nil
+}
+
 // GetRange delegates to the wrapped Store unless intercepted by the active FaultHook.
 func (f *FaultStore) GetRange(ctx context.Context, key string, r ByteRange, dst []byte, opts GetOptions) (int, error) {
 	seq := f.gets.Add(1) - 1

@@ -97,6 +97,56 @@ func (m *MemStore) Get(ctx context.Context, key string, opts GetOptions) ([]byte
 	return out, meta, nil
 }
 
+// GetTail reads up to maxBytes from the end of key in a single operation
+// without issuing a separate Head call.
+func (m *MemStore) GetTail(ctx context.Context, key string, maxBytes int64, opts GetOptions) ([]byte, ObjectMeta, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, ObjectMeta{}, err
+	}
+	if maxBytes <= 0 {
+		return nil, ObjectMeta{}, ErrInvalidRange
+	}
+	if ql := QueryLimiterFrom(ctx); ql != nil {
+		if err := ql.Acquire(ctx); err != nil {
+			return nil, ObjectMeta{}, err
+		}
+		defer ql.Release()
+	}
+
+	start := time.Now()
+	m.mu.RLock()
+	if m.closed {
+		m.mu.RUnlock()
+
+		return nil, ObjectMeta{}, ErrClosed
+	}
+	obj, ok := m.objects[key]
+	if !ok {
+		m.mu.RUnlock()
+
+		return nil, ObjectMeta{}, fmt.Errorf("memstore get tail %s: %w", key, ErrNotFound)
+	}
+	if opts.IfMatchETag != "" && NormalizeETag(opts.IfMatchETag) != obj.etag {
+		m.mu.RUnlock()
+
+		return nil, ObjectMeta{}, fmt.Errorf("memstore get tail %s: etag mismatch: %w", key, ErrPreconditionFailed)
+	}
+	size := int64(len(obj.data))
+	tailLen := min(size, maxBytes)
+	out := bytes.Clone(obj.data[size-tailLen:])
+	meta := ObjectMeta{
+		Key:          key,
+		Size:         size,
+		ETag:         obj.etag,
+		LastModified: obj.lastModified,
+	}
+	m.mu.RUnlock()
+
+	IOStatsFrom(ctx).RecordGet(int64(len(out)), time.Since(start).Nanoseconds())
+
+	return out, meta, nil
+}
+
 // GetRange reads [r.Offset, r.Offset+r.Length) of key into dst.
 func (m *MemStore) GetRange(ctx context.Context, key string, r ByteRange, dst []byte, opts GetOptions) (int, error) {
 	if err := ctx.Err(); err != nil {
