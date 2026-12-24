@@ -1,6 +1,10 @@
 package rest
 
-import "net/http"
+import (
+	"net/http"
+
+	"github.com/lynxbase/lynxdb/pkg/ingest/limits"
+)
 
 // Only probes can run before the database opens or after shutdown starts.
 // Register each admitted request before shutdown can begin waiting for it.
@@ -45,6 +49,10 @@ func serveUnavailable(w http.ResponseWriter, r *http.Request, code ErrorCode, re
 func (s *Server) handleReady(w http.ResponseWriter, _ *http.Request) {
 	h := s.db.Health()
 	reasons := []string{}
+	if h.WriterFenced {
+		limits.SetErrorReason(w, string(ErrCodeWriterFenced))
+		reasons = append(reasons, writerFencedReason)
+	}
 	if h.LowSpace {
 		reasons = append(reasons, lowSpaceReason)
 	}

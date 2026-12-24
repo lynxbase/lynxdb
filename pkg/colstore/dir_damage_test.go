@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/lynxbase/lynxdb/pkg/colstore/manifest"
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
 )
 
@@ -352,7 +353,7 @@ func TestPartsSetAsideKeepTheirNamesToThemselves(t *testing.T) {
 func TestOpenDirRefusesADamagedManifestAndKeepsEveryFile(t *testing.T) {
 	h := buildDirHistory(t)
 	file := filepath.Join(h.path, manifestName)
-	manifest, err := os.ReadFile(file)
+	manifestBytes, err := os.ReadFile(file)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -378,10 +379,10 @@ func TestOpenDirRefusesADamagedManifestAndKeepsEveryFile(t *testing.T) {
 			t.Fatalf("%s: the refused manifest was rewritten: %v", when, err)
 		}
 	}
-	for i := 0; i < len(manifest)*8; i++ {
-		damaged := append([]byte(nil), manifest...)
+	for i := 0; i < len(manifestBytes)*8; i++ {
+		damaged := append([]byte(nil), manifestBytes...)
 		damaged[i/8] ^= 1 << (i % 8)
-		if _, _, _, err := parseManifest(damaged); !errors.Is(err, ErrManifest) {
+		if _, _, _, err := manifest.ParseLog(damaged); !errors.Is(err, manifest.ErrCorrupt) {
 			t.Fatalf("bit %d flipped: the manifest reads with %v", i, err)
 		}
 		// One open for every byte shows that the refusal touches nothing.
@@ -392,12 +393,12 @@ func TestOpenDirRefusesADamagedManifestAndKeepsEveryFile(t *testing.T) {
 	// Bytes behind the last record that hold a whole record of their own are
 	// not what an interrupted append leaves.
 	last := len(h.bounds) - 1
-	lastRecord := manifest[h.bounds[last-1]:]
-	refuse("garbage before a whole record", append(append(append([]byte(nil), manifest...), 0xff, 0x7f, 0, 1, 2), lastRecord...))
+	lastRecord := manifestBytes[h.bounds[last-1]:]
+	refuse("garbage before a whole record", append(append(append([]byte(nil), manifestBytes...), 0xff, 0x7f, 0, 1, 2), lastRecord...))
 
 	// What an interrupted append does leave is cut off.
 	for _, tail := range [][]byte{{0}, make([]byte, 7), make([]byte, 300), lastRecord[:5], lastRecord[:len(lastRecord)-1]} {
-		if err := os.WriteFile(file, append(append([]byte(nil), manifest...), tail...), 0o644); err != nil {
+		if err := os.WriteFile(file, append(append([]byte(nil), manifestBytes...), tail...), 0o644); err != nil {
 			t.Fatal(err)
 		}
 		d, err := OpenDir(h.path)
@@ -410,7 +411,7 @@ func TestOpenDirRefusesADamagedManifestAndKeepsEveryFile(t *testing.T) {
 		if err := d.Close(); err != nil {
 			t.Fatal(err)
 		}
-		if after, err := os.ReadFile(file); err != nil || !bytes.Equal(after, manifest) {
+		if after, err := os.ReadFile(file); err != nil || !bytes.Equal(after, manifestBytes) {
 			t.Fatalf("a tail of %d bytes was not cut off: %v", len(tail), err)
 		}
 	}
@@ -464,7 +465,15 @@ func crashedDir(t testing.TB) (path string, rows, sum int64, live string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	torn := appendRecord(nil, []string{unlisted.name}, []PartMeta{{Run: 99}}, nil)
+	tornRec := manifest.DeltaRecord{
+		Seq:       99,
+		ParentSeq: 98,
+		Add:       []manifest.PartEntry{{Key: unlisted.name, Run: 99}},
+	}
+	torn, err := manifest.EncodeRecord(nil, &tornRec, false)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if _, err := f.Write(torn[:len(torn)-4]); err != nil {
 		t.Fatal(err)
 	}
@@ -501,8 +510,8 @@ func TestOpenDirRemovesWhatAKillLeavesBehind(t *testing.T) {
 	if after["NOTES"] != before["NOTES"] {
 		t.Fatal("a file that is neither a part nor a temporary file was touched")
 	}
-	if names, _, valid, err := parseManifest([]byte(after[manifestName])); err != nil || valid != len(after[manifestName]) || len(names) != len(live) {
-		t.Fatalf("the manifest names %d parts in %d of %d bytes: %v", len(names), valid, len(after[manifestName]), err)
+	if snap, _, valid, err := manifest.ParseLog([]byte(after[manifestName])); err != nil || valid != len(after[manifestName]) || len(snap.Parts) != len(live) {
+		t.Fatalf("the manifest names %d parts in %d of %d bytes: %v", len(snap.Parts), valid, len(after[manifestName]), err)
 	}
 	if _, err := d.Commit([]*PartFile{writePartFile(t, d, 5000, 10, "next")}, nil); err != nil {
 		t.Fatal(err)
@@ -740,9 +749,8 @@ func TestRewriteToTheSameRecordLeavesAManifestThatOpens(t *testing.T) {
 		t.Fatal(err)
 	}
 	// A part that comes and goes leaves the live parts as they were, so
-	// every rewrite writes the bytes the manifest began with: a manifest
-	// that is shorter than the one it replaces and has the same first record.
-	same := 0
+	// every rewrite compacts back down to a single live-part checkpoint record.
+	compacted := 0
 	for round := 0; round < 6; round++ {
 		added, err := d.Commit([]*PartFile{writePartFile(t, d, 1000, 10, "passing")}, nil)
 		if err != nil {
@@ -753,8 +761,8 @@ func TestRewriteToTheSameRecordLeavesAManifestThatOpens(t *testing.T) {
 		}
 		if now, err := os.ReadFile(filepath.Join(path, manifestName)); err != nil {
 			t.Fatal(err)
-		} else if bytes.Equal(now, first) {
-			same++
+		} else if snap, recs, valid, perr := manifest.ParseLog(now); perr == nil && valid == len(now) && recs == 1 && len(snap.Parts) == 1 && len(now) <= len(first)+32 {
+			compacted++
 		}
 		if err := d.Close(); err != nil {
 			t.Fatal(err)
@@ -772,7 +780,7 @@ func TestRewriteToTheSameRecordLeavesAManifestThatOpens(t *testing.T) {
 	if err := d.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if same == 0 {
-		t.Fatal("no rewrite left the record the manifest began with")
+	if compacted == 0 {
+		t.Fatal("no rewrite compacted the manifest back to one live-part record")
 	}
 }

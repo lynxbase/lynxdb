@@ -3,21 +3,33 @@
 package colstore
 
 import (
+	"context"
 	"errors"
 	"sync"
 	"sync/atomic"
 
+	"github.com/lynxbase/lynxdb/pkg/colstore/manifest"
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
 )
 
 // Handle is a part that belongs to a table.
+// For local mmap parts, Part is populated eagerly at offset 0 so local scans
+// incur zero extra indirection or allocations. For cold S3/remote parts,
+// Entry carries self-describing LXMF v1 metadata (MinTime, MaxTime, Rows,
+// Size, ETag, TailHint) while Part is opened lazily on demand.
 type Handle struct {
 	*part.Part
 	// PartMeta is zero for a part that no directory manages.
 	PartMeta
+	// Entry holds self-describing LXMF v1 manifest metadata for this part.
+	Entry manifest.PartEntry
 	// Transient marks an ephemeral in-memory part built from unflushed write
 	// buffers; result caches never store entries for transient parts.
 	Transient bool
+
+	lazyMu   sync.Mutex
+	lazyOpen func(ctx context.Context) (*part.Part, error)
+	opened   atomic.Pointer[part.Part]
 
 	refs    atomic.Int64
 	release func()
@@ -27,12 +39,96 @@ type Handle struct {
 // referencing the part are gone, and is where a mapping is unmapped or a file
 // deleted.
 func NewHandle(p *part.Part, release func()) *Handle {
-	return &Handle{Part: p, release: release}
+	h := &Handle{Part: p, release: release}
+	if p != nil {
+		h.opened.Store(p)
+	}
+
+	return h
+}
+
+// NewLazyHandle creates a cold handle populated solely from LXMF v1 manifest
+// metadata with 0 .part GETs at boot. openFn is invoked at most once when a
+// query actually selects this part and calls EnsureOpen.
+func NewLazyHandle(entry manifest.PartEntry, openFn func(ctx context.Context) (*part.Part, error), release func()) *Handle {
+	return &Handle{
+		PartMeta: PartMeta{
+			Run:       entry.Run,
+			Tier:      entry.Tier,
+			Partition: entry.Partition,
+		},
+		Entry:    entry,
+		lazyOpen: openFn,
+		release:  release,
+	}
+}
+
+// EnsureOpen returns the opened *part.Part for h, invoking the lazy opener
+// once for cold S3/remote handles. Local mmap handles hit the single atomic
+// pointer load with zero locking or allocations.
+func (h *Handle) EnsureOpen(ctx context.Context) (*part.Part, error) {
+	if p := h.opened.Load(); p != nil {
+		return p, nil
+	}
+	if h.Part != nil {
+		return h.Part, nil
+	}
+	if h.lazyOpen == nil {
+		return nil, part.ErrCorrupt
+	}
+	h.lazyMu.Lock()
+	defer h.lazyMu.Unlock()
+	if p := h.opened.Load(); p != nil {
+		return p, nil
+	}
+	p, err := h.lazyOpen(ctx)
+	if err != nil {
+		return nil, err
+	}
+	h.Part = p
+	h.opened.Store(p)
+
+	return p, nil
+}
+
+// IsOpen reports whether h already holds an opened *part.Part without triggering
+// lazy remote I/O.
+func (h *Handle) IsOpen() bool {
+	return h.Part != nil || h.opened.Load() != nil
+}
+
+// MetaRows returns the part's row count from the opened Part or manifest Entry.
+func (h *Handle) MetaRows() uint64 {
+	if p := h.opened.Load(); p != nil {
+		return p.Rows
+	}
+
+	return h.Entry.Rows
+}
+
+// MetaTimeBounds returns [MinTime, MaxTime] from the opened Part or manifest Entry.
+func (h *Handle) MetaTimeBounds() (minTime, maxTime int64) {
+	if p := h.opened.Load(); p != nil {
+		return p.MinTime, p.MaxTime
+	}
+
+	return h.Entry.MinTime, h.Entry.MaxTime
+}
+
+// MetaSize returns the exact part byte size from the opened Part or manifest Entry.
+func (h *Handle) MetaSize() uint64 {
+	if p := h.opened.Load(); p != nil {
+		return uint64(p.Size())
+	}
+
+	return h.Entry.Size
 }
 
 func (h *Handle) unref() {
 	if h.refs.Add(-1) == 0 {
-		if h.Part != nil {
+		if p := h.opened.Load(); p != nil {
+			_ = p.Close()
+		} else if h.Part != nil {
 			_ = h.Part.Close()
 		}
 		if h.release != nil {

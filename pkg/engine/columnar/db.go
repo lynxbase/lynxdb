@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore"
+	"github.com/lynxbase/lynxdb/pkg/colstore/manifest"
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
 	"github.com/lynxbase/lynxdb/pkg/ir"
 )
@@ -42,6 +43,10 @@ type Config struct {
 	// MaxQueryWorkers caps per-query scan parallelism; zero uses GOMAXPROCS
 	// when idle and 3/4 of GOMAXPROCS under active ingest pressure.
 	MaxQueryWorkers int
+	// Catalog optionally binds index lifecycle (create, settings update, delete)
+	// to an S3 CAS catalog assigning immutable 26-char ULID index_id directories
+	// in _catalog/*.cman so deleting and recreating an index never collides.
+	Catalog *manifest.S3Catalog
 }
 
 // ErrClosed reports the use of a database after Close.
@@ -70,6 +75,7 @@ type DB struct {
 	mu          sync.RWMutex
 	stores      map[string]*colstore.Store
 	settings    map[string]Settings
+	indexIDs    map[string]string // logical index name -> immutable ULID when Catalog is active
 	creating    map[string]chan struct{}
 	closed      bool
 	unavailable map[string]error // immutable after Open
@@ -104,6 +110,7 @@ func Open(cfg Config) (*DB, error) {
 		ingestActivity: cfg.Store.IngestActivity,
 		stores:         map[string]*colstore.Store{},
 		settings:       map[string]Settings{},
+		indexIDs:       map[string]string{},
 		creating:       map[string]chan struct{}{},
 		unavailable:    map[string]error{},
 	}
@@ -131,6 +138,13 @@ func Open(cfg Config) (*DB, error) {
 	}
 	if err := os.MkdirAll(db.cfg.Dir, 0o755); err != nil {
 		return nil, err
+	}
+	if cfg.Catalog != nil {
+		if err := db.openFromCatalog(); err != nil {
+			return nil, errors.Join(err, db.Close())
+		}
+
+		return db, nil
 	}
 	entries, err := os.ReadDir(db.cfg.Dir)
 	if err != nil {
@@ -188,9 +202,86 @@ func validIndex(name string) bool {
 	return true
 }
 
+// openFromCatalog discovers active indexes from the S3 CAS catalog using each
+// index's immutable ULID index_id directory, ensuring deleted-and-recreated
+// index names remain isolated from stale objects.
+func (db *DB) openFromCatalog() error {
+	var catalogEntries []manifest.CatalogEntry
+	if db.cfg.Catalog.Epoch() == 0 {
+		var err error
+		catalogEntries, err = db.cfg.Catalog.Open(context.Background())
+		if err != nil {
+			return err
+		}
+	} else {
+		catalogEntries = db.cfg.Catalog.List()
+	}
+	root, err := os.OpenRoot(db.cfg.Dir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	for _, entry := range catalogEntries {
+		if entry.State != manifest.IndexStateActive || !validIndex(entry.Name) || !manifest.IsValidULID(entry.IndexID) {
+			continue
+		}
+		dir := filepath.Join(db.cfg.Dir, entry.IndexID)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return err
+		}
+		if len(entry.Settings) > 0 {
+			s, decErr := decodeSettingsJSON(entry.Settings)
+			if decErr != nil {
+				return fmt.Errorf("columnar: catalog index %s (%s): %w", entry.Name, entry.IndexID, decErr)
+			}
+			if _, werr := writeSettings(root, entry.IndexID, s); werr != nil {
+				return fmt.Errorf("columnar: catalog index %s (%s): %w", entry.Name, entry.IndexID, werr)
+			}
+		}
+		s, settings, openErr := db.openAt(entry.Name, entry.IndexID)
+		if db.cfg.OnDamagedIndex != nil && errors.Is(openErr, colstore.ErrManifest) {
+			db.unavailable[entry.Name] = fmt.Errorf("columnar: index %s is unavailable", entry.Name)
+			db.cfg.OnDamagedIndex(entry.Name, openErr)
+			continue
+		}
+		if openErr != nil {
+			return openErr
+		}
+		db.stores[entry.Name] = s
+		db.settings[entry.Name] = settings
+		db.indexIDs[entry.Name] = entry.IndexID
+	}
+
+	return nil
+}
+
+// IndexID returns the immutable 26-char ULID index_id for name when an S3
+// catalog is active, or ("", false) in local-only mode.
+func (db *DB) IndexID(name string) (string, bool) {
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+	id, ok := db.indexIDs[name]
+
+	return id, ok
+}
+
+// dirNameLocked returns the on-disk directory name for index (its immutable
+// ULID index_id when Catalog is active, else the index name).
+func (db *DB) dirNameLocked(index string) string {
+	if id, ok := db.indexIDs[index]; ok && id != "" {
+		return id
+	}
+
+	return index
+}
+
 // open opens the store with the settings its directory holds.
 func (db *DB) open(index string) (*colstore.Store, Settings, error) {
-	dir := filepath.Join(db.cfg.Dir, index)
+	return db.openAt(index, index)
+}
+
+func (db *DB) openAt(index, dirName string) (*colstore.Store, Settings, error) {
+	dir := filepath.Join(db.cfg.Dir, dirName)
 	settings, err := readSettings(dir)
 	if err != nil {
 		return nil, Settings{}, fmt.Errorf("columnar: index %s: %w", index, err)
@@ -211,14 +302,29 @@ func (db *DB) recordCreateFailure(err error) {
 
 // create opens a new store after its settings and any initial load are
 // in place. The caller publishes it once the first write has finished.
-func (db *DB) create(index string, settings Settings, load func(string) (bool, error)) (*colstore.Store, Settings, error) {
+func (db *DB) create(index string, settings Settings, load func(string) (bool, error)) (*colstore.Store, Settings, string, error) {
+	dirName := index
+	var catalogID string
+	if db.cfg.Catalog != nil {
+		rawSettings, err := encodeSettingsJSON(settings)
+		if err != nil {
+			return nil, Settings{}, "", fmt.Errorf("columnar: index %s: %w", index, err)
+		}
+		entry, _, err := db.cfg.Catalog.CreateIndex(context.Background(), index, rawSettings)
+		if err != nil {
+			return nil, Settings{}, "", fmt.Errorf("columnar: index %s: %w", index, err)
+		}
+		dirName = entry.IndexID
+		catalogID = entry.IndexID
+	}
+
 	root, err := os.OpenRoot(db.cfg.Dir)
 	if err != nil {
 		db.recordCreateFailure(err)
-		return nil, Settings{}, fmt.Errorf("columnar: index %s: %w", index, err)
+		return nil, Settings{}, "", fmt.Errorf("columnar: index %s: %w", index, err)
 	}
 	defer root.Close()
-	created, err := makeIndexDir(root, index, settings, load)
+	created, err := makeIndexDir(root, dirName, settings, load)
 	if err != nil {
 		// A rejected load or an invalid name says nothing about the volume.
 		if colstore.IsDiskFull(err) || errors.Is(err, syscall.EIO) || errors.Is(err, syscall.EROFS) || errors.Is(err, os.ErrPermission) {
@@ -227,11 +333,11 @@ func (db *DB) create(index string, settings Settings, load func(string) (bool, e
 		err = fmt.Errorf("columnar: index %s: %w", index, err)
 	}
 	if !created {
-		return nil, Settings{}, err
+		return nil, Settings{}, "", err
 	}
 	var s *colstore.Store
 	if err == nil {
-		s, settings, err = db.open(index)
+		s, settings, err = db.openAt(index, dirName)
 		if err != nil {
 			db.recordCreateFailure(err)
 		} else {
@@ -240,10 +346,10 @@ func (db *DB) create(index string, settings Settings, load func(string) (bool, e
 	}
 	if err != nil && load == nil {
 		// Only an empty directory can be discarded after the rename.
-		err = errors.Join(err, root.RemoveAll(index))
+		err = errors.Join(err, root.RemoveAll(dirName))
 	}
 
-	return s, settings, err
+	return s, settings, catalogID, err
 }
 
 // lockCreate takes the write lock once any first write to this name has
@@ -307,11 +413,14 @@ func (db *DB) forWrite(ctx context.Context, index string) (*colstore.Store, time
 	return s, db.settings[index].EffectiveRetention(db.cfg.Retention), nil
 }
 
-func (db *DB) finishCreate(index string, s *colstore.Store, settings Settings) {
+func (db *DB) finishCreate(index string, s *colstore.Store, settings Settings, indexID string) {
 	db.mu.Lock()
 	defer db.mu.Unlock()
 	if s != nil {
 		db.stores[index], db.settings[index] = s, settings
+		if indexID != "" {
+			db.indexIDs[index] = indexID
+		}
 	}
 	close(db.creating[index])
 	delete(db.creating, index)
@@ -342,11 +451,14 @@ func (db *DB) Create(index string, want Settings) (Settings, bool, error) {
 	if limit := db.maxIndexes.Load(); limit > 0 && int64(len(db.stores)+len(db.creating)) >= limit {
 		return Settings{}, false, fmt.Errorf("%w (%d)", ErrMaxIndexes, limit)
 	}
-	s, settings, err := db.create(index, want.fill(storeSettings(db.cfg.Store)), nil)
+	s, settings, indexID, err := db.create(index, want.fill(storeSettings(db.cfg.Store)), nil)
 	if err != nil {
 		return Settings{}, false, err
 	}
 	db.stores[index], db.settings[index] = s, settings
+	if indexID != "" {
+		db.indexIDs[index] = indexID
+	}
 
 	return settings.clone(), true, nil
 }
@@ -574,13 +686,14 @@ func (db *DB) AppendRowsContext(ctx context.Context, index string, lines []byte,
 	}
 
 	settings := storeSettings(db.cfg.Store)
-	defer func() { db.finishCreate(index, s, settings) }()
+	var indexID string
+	defer func() { db.finishCreate(index, s, settings, indexID) }()
 	opts := settings.options(db.cfg.Store)
 	rest, skipped := opts.FirstRow(lines, at, in)
 	if len(rest) == 0 {
 		return skipped, nil
 	}
-	s, settings, err = db.create(index, settings, nil)
+	s, settings, indexID, err = db.create(index, settings, nil)
 	if err != nil {
 		return colstore.Appended{Unprocessed: colstore.UnprocessedLines(lines)}, err
 	}
@@ -633,9 +746,10 @@ func (db *DB) LoadWithStats(ctx context.Context, index string, since int64, core
 	}
 
 	settings := storeSettings(db.cfg.Store)
-	defer func() { db.finishCreate(index, s, settings) }()
+	var indexID string
+	defer func() { db.finishCreate(index, s, settings, indexID) }()
 	opts := settings.options(db.cfg.Store)
-	s, settings, err = db.create(index, settings, func(dir string) (bool, error) {
+	s, settings, indexID, err = db.create(index, settings, func(dir string) (bool, error) {
 		staged, err := colstore.OpenStore(dir, opts)
 		if err != nil {
 			return false, err
@@ -667,6 +781,21 @@ func (db *DB) WriteHealth() (failed, behind bool) {
 	}
 
 	return failed, behind
+}
+
+// WriterFenced reports whether the S3 catalog or any open index store has been
+// fenced by a higher manifest WriterEpoch.
+func (db *DB) WriterFenced() bool {
+	if db.cfg.Catalog != nil && db.cfg.Catalog.Fenced() {
+		return true
+	}
+	for _, s := range db.all() {
+		if s.Fenced() {
+			return true
+		}
+	}
+
+	return false
 }
 
 // ResumeWrites clears full disk errors after a successful write probe.

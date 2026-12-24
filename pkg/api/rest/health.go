@@ -7,8 +7,9 @@ import (
 )
 
 const (
-	lowSpaceReason    = "insufficient disk space for ingest"
-	writeFailedReason = "storage write failed"
+	lowSpaceReason     = "insufficient disk space for ingest"
+	writeFailedReason  = "storage write failed"
+	writerFencedReason = string(ErrCodeWriterFenced)
 )
 
 type healthCheck struct {
@@ -22,6 +23,7 @@ func healthChecks(h database.Health) []healthCheck {
 		{"disk_space_unknown", "cannot check free disk space", h.SpaceUnknown},
 		{"index_unavailable", "index set aside at startup", h.IndexUnavailable},
 		{"write_failed", writeFailedReason, h.WriteFailed},
+		{"writer_fenced", writerFencedReason, h.WriterFenced},
 		{"retention_failed", "last retention pass failed", h.RetentionFailed},
 		{"merge_backlog", "merges falling behind ingest", h.MergesBehind},
 	}
@@ -35,7 +37,7 @@ func healthStatus(h database.Health) (string, []string) {
 		}
 	}
 	switch {
-	case h.WriteFailed:
+	case h.WriteFailed || h.WriterFenced:
 		return "unhealthy", reasons
 	case len(reasons) > 0:
 		return "degraded", reasons

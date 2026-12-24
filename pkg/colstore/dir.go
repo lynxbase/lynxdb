@@ -1,15 +1,10 @@
 package colstore
 
 import (
-	"bytes"
-	"cmp"
 	"context"
-	"encoding/binary"
 	"errors"
 	"fmt"
-	"hash/crc32"
 	"io"
-	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -18,16 +13,18 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/blevesearch/mmap-go"
 
+	"github.com/lynxbase/lynxdb/pkg/colstore/manifest"
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
 )
 
 const (
-	manifestName = "MANIFEST"
+	manifestName = manifest.LocalManifestName
 	// endName is the file of marks that say how far the manifest reached.
-	endName = manifestName + ".end"
+	endName = manifest.LocalEndMarkName
 	// lostName is the directory for parts that no record names and that
 	// no mark allows to be removed.
 	lostName   = "lost+found"
@@ -40,10 +37,8 @@ const (
 var readAdvice = true
 
 // manifestRewriteAfter is the number of manifest records after which the
-// manifest is replaced by a single record listing the live parts.
-var manifestRewriteAfter = 1024
-
-var castagnoli = crc32.MakeTable(crc32.Castagnoli)
+// manifest is replaced by a single LXMF v1 checkpoint record listing live parts.
+var manifestRewriteAfter = manifest.DefaultLocalRewriteAfter
 
 // syncFile makes the bytes of a file or the entries of a directory durable;
 // tests replace it to fail or to hold a write.
@@ -73,18 +68,22 @@ type Dir struct {
 	// without and with parts they replace.
 	flushed, merged atomic.Int64
 
-	mu      sync.Mutex
-	log     *os.File
-	records int
-	// size is the length of the records in the log and first the checksum
+	mu       sync.Mutex
+	log      *os.File
+	records  int
+	seq      uint64
+	epoch    uint64
+	writerID [16]byte
+	// size is the length of the records in the log and first the HeaderCRC32C
 	// of the first of them, zero for an empty log.
 	size  int64
 	first uint32
 	// end holds the marks; slot is the one of the log in use.
-	end  *os.File
-	slot int
-	lost []string
-	live map[*Handle]*partFileRef
+	end    *os.File
+	slot   int
+	lost   []string
+	live   map[*Handle]*partFileRef
+	mstore manifest.Store
 	// Retired parts can outlive the directory through a snapshot. Close
 	// unlinks those still pinned before a new directory can reuse their names.
 	retiredMu sync.Mutex
@@ -92,6 +91,7 @@ type Dir struct {
 	// failed, once set, is what every further change returns.
 	failed   atomic.Pointer[error] // read by health probes without waiting for a manifest sync
 	onRetire func(cacheID uint64)
+	onFence  func(error)
 	closed   bool
 }
 
@@ -124,7 +124,13 @@ func OpenDir(path string) (*Dir, error) {
 	if err := os.MkdirAll(path, 0o755); err != nil {
 		return nil, err
 	}
-	d := &Dir{path: path, table: NewTable(), live: map[*Handle]*partFileRef{}, retired: map[string]struct{}{}}
+	d := &Dir{
+		path:     path,
+		table:    NewTable(),
+		writerID: manifest.NewUUIDv7(),
+		live:     map[*Handle]*partFileRef{},
+		retired:  map[string]struct{}{},
+	}
 	// Run 0 is left to parts without a run.
 	d.nextRun.Store(1)
 	file := filepath.Join(path, manifestName)
@@ -133,17 +139,31 @@ func OpenDir(path string) (*Dir, error) {
 	if err != nil && !missing {
 		return nil, err
 	}
-	names, records, valid, err := parseManifest(log)
+	snap, records, valid, err := manifest.ParseLog(log)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", ErrManifest, err)
 	}
 	d.records, d.size = records, int64(valid)
-	if valid > 0 {
-		d.first = binary.LittleEndian.Uint32(log[4:])
+	d.seq = snap.Seq
+	d.epoch = snap.WriterEpoch + 1
+	if snap.NextRunID > d.nextRun.Load() {
+		d.nextRun.Store(snap.NextRunID)
 	}
-	slot, err := readEnd(path, endMark{size: d.size, first: d.first})
+	if valid > 0 {
+		d.first = manifest.HeaderCRC(log[:valid])
+	}
+	slot, err := manifest.ReadEndMark(path, manifest.EndMark{Size: d.size, First: d.first})
 	if err != nil {
+		if errors.Is(err, manifest.ErrCorrupt) {
+			return nil, fmt.Errorf("%w: %w", ErrManifest, err)
+		}
+
 		return nil, err
+	}
+
+	liveNames := make(map[string]struct{}, len(snap.Parts))
+	for i := range snap.Parts {
+		liveNames[snap.Parts[i].Key] = struct{}{}
 	}
 
 	entries, err := os.ReadDir(path)
@@ -162,7 +182,7 @@ func OpenDir(path string) (*Dir, error) {
 			continue
 		}
 		d.skipID(name)
-		if _, ok := names[name]; !ok {
+		if _, ok := liveNames[name]; !ok {
 			// A finished part is written after the manifest exists, so one
 			// without a manifest lost it and may be live.
 			if missing && strings.HasSuffix(name, partSuffix) {
@@ -173,12 +193,12 @@ func OpenDir(path string) (*Dir, error) {
 	}
 
 	// Restore the same part positions used by the live table before the restart.
-	ordered := slices.SortedFunc(maps.Keys(names), func(a, b string) int {
-		return cmp.Compare(names[a].offset, names[b].offset)
-	})
-	metas := make([]PartMeta, len(ordered))
-	for i, name := range ordered {
-		meta := names[name].PartMeta
+	ordered := make([]string, len(snap.Parts))
+	metas := make([]PartMeta, len(snap.Parts))
+	for i := range snap.Parts {
+		pe := &snap.Parts[i]
+		ordered[i] = pe.Key
+		meta := PartMeta{Run: pe.Run, Tier: pe.Tier, Partition: pe.Partition}
 		if meta.Run >= d.nextRun.Load() {
 			d.nextRun.Store(meta.Run + 1)
 		}
@@ -213,10 +233,42 @@ func OpenDir(path string) (*Dir, error) {
 		return nil, err
 	}
 	d.slot = max(slot, 0)
-	d.mark(d.slot, endMark{size: d.size, first: d.first})
+	d.mark(d.slot, manifest.EndMark{Size: d.size, First: d.first})
 	d.trim()
 
 	return d, nil
+}
+
+// OpenRemoteTable populates a Table with lazy *Handle entries from a remote
+// LXMF v1 Snapshot using 0 .part GET requests. Each handle carries full
+// PartEntry metadata (MinTime, MaxTime, Rows, Size, ETag, TailHint) and opens
+// its underlying part on first query selection via opener.
+func OpenRemoteTable(
+	snap manifest.Snapshot,
+	opener func(ctx context.Context, entry manifest.PartEntry) (*part.Part, error),
+) (*Table, error) {
+	tbl := NewTable()
+	if len(snap.Parts) == 0 {
+		return tbl, nil
+	}
+	handles := make([]*Handle, len(snap.Parts))
+	for i := range snap.Parts {
+		entry := snap.Parts[i]
+		var openFn func(ctx context.Context) (*part.Part, error)
+		if opener != nil {
+			openFn = func(ctx context.Context) (*part.Part, error) {
+				return opener(ctx, entry)
+			}
+		}
+		handles[i] = NewLazyHandle(entry, openFn, nil)
+	}
+	if err := tbl.Apply(handles, nil); err != nil {
+		tbl.Close()
+
+		return nil, err
+	}
+
+	return tbl, nil
 }
 
 // tidy cuts the manifest to the size of its whole records and clears away
@@ -254,61 +306,12 @@ func tidy(path string, unnamed []string, valid, size int, whole bool) (lost []st
 // lost+found directory of the table.
 func (d *Dir) Lost() []string { return d.lost }
 
-// endMark says how far a manifest reached: the size of its records, and the
-// checksum of the first of them, which tells a rewritten manifest from the
-// one it replaced. A manifest shorter than its mark has lost records.
-type endMark struct {
-	size  int64
-	first uint32
-}
-
-const endMarkSize = 16
-
-func (m endMark) bytes() []byte {
-	b := make([]byte, endMarkSize)
-	binary.LittleEndian.PutUint64(b, uint64(m.size))
-	binary.LittleEndian.PutUint32(b[8:], m.first)
-	binary.LittleEndian.PutUint32(b[12:], crc32.Checksum(b[:12], castagnoli))
-
-	return b
-}
-
-// readEnd compares the manifest that log describes with the marks of the
-// directory. It returns the slot of a mark that says the manifest is whole,
-// -1 when no mark speaks of it, and ErrManifest when it is shorter than a
-// mark of it.
-func readEnd(path string, log endMark) (slot int, err error) {
-	data, err := os.ReadFile(filepath.Join(path, endName))
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return 0, err
-	}
-	slot = -1
-	for i := 0; len(data) >= (i+1)*endMarkSize; i++ {
-		b := data[i*endMarkSize:]
-		if crc32.Checksum(b[:12], castagnoli) != binary.LittleEndian.Uint32(b[12:]) {
-			continue
-		}
-		size, first := int64(binary.LittleEndian.Uint64(b)), binary.LittleEndian.Uint32(b[8:])
-		switch {
-		// A manifest never goes back to no records, whatever replaced it.
-		case size > log.size && (first == log.first || log.size == 0):
-			return 0, fmt.Errorf("%w: %d bytes of records are left of %d", ErrManifest, log.size, size)
-		// The mark of an empty manifest stays until the first record is
-		// marked, which a crash can come before.
-		case first == log.first || size == 0:
-			slot = i
-		}
-	}
-
-	return slot, nil
-}
-
 // mark notes in a slot of the end file how far a manifest has reached. The
 // file is not synced: a mark that is behind its manifest claims less. A mark
 // follows the sync of its record, so a crash between the two that is followed
 // by the loss of exactly that record goes unseen.
-func (d *Dir) mark(slot int, m endMark) {
-	_, _ = d.end.WriteAt(m.bytes(), int64(slot)*endMarkSize)
+func (d *Dir) mark(slot int, m manifest.EndMark) {
+	_, _ = d.end.WriteAt(m.Bytes(), int64(slot)*16)
 }
 
 func (d *Dir) skipID(name string) {
@@ -324,136 +327,30 @@ func partID(name string) (uint64, bool) {
 	return id, err == nil
 }
 
-type manifestPart struct {
-	PartMeta
-	offset int // position of its addition in the log
-}
+// buildPartEntry constructs the self-describing LXMF v1 PartEntry for a local part.
+func buildPartEntry(name string, meta PartMeta, p *part.Part, size uint64) manifest.PartEntry {
+	id, _ := partID(name)
+	th := p.TailHint()
 
-// parseManifest returns the live part names the records of data describe,
-// the number of records and their size; bytes behind them are a torn append.
-func parseManifest(data []byte) (names map[string]manifestPart, records, valid int, err error) {
-	names = map[string]manifestPart{}
-	for valid < len(data) {
-		payload, ok := wholeRecord(data[valid:])
-		if !ok {
-			if !tornAppend(data[valid:]) {
-				return nil, 0, 0, fmt.Errorf("%w: record %d is damaged", ErrManifest, records)
-			}
-
-			break
-		}
-		if !applyRecord(names, payload, valid+8+len(payload)) {
-			return nil, 0, 0, fmt.Errorf("%w: record %d is malformed", ErrManifest, records)
-		}
-		valid += 8 + len(payload)
-		records++
+	return manifest.PartEntry{
+		PartID:    id,
+		Key:       name,
+		Location:  manifest.LocationLocal,
+		Size:      size,
+		Run:       meta.Run,
+		Tier:      meta.Tier,
+		Partition: meta.Partition,
+		Rows:      p.Rows,
+		RawBytes:  p.RawBytes,
+		MinTime:   p.MinTime,
+		MaxTime:   p.MaxTime,
+		Tail: manifest.TailHint{
+			FooterOff: uint64(max(0, th.FooterOff)),
+			FooterLen: uint64(max(0, th.FooterLen)),
+			DirsOff:   p.DirsOff(),
+			DirsLen:   p.DirsLen(),
+		},
 	}
-
-	return names, records, valid, nil
-}
-
-// wholeRecord returns the payload of the record that data starts with when
-// all of it is there and matches its checksum.
-func wholeRecord(data []byte) ([]byte, bool) {
-	if len(data) < 8 {
-		return nil, false
-	}
-	size := uint64(binary.LittleEndian.Uint32(data))
-	// Zeros pass for an empty record, which no change writes.
-	if size == 0 || size > uint64(len(data)-8) || crc32.Checksum(data[8:8+size], castagnoli) != binary.LittleEndian.Uint32(data[4:]) {
-		return nil, false
-	}
-
-	return data[8 : 8+size], true
-}
-
-// tornAppend reports whether tail, which does not start with a whole record,
-// is what a crash during an append leaves: zeros, or the first bytes of one
-// record. Anything else is damage, and cutting it off would drop the records
-// behind it.
-func tornAppend(tail []byte) bool {
-	if len(bytes.TrimLeft(tail, "\x00")) == 0 || len(tail) < 8 {
-		return true
-	}
-	size := uint64(binary.LittleEndian.Uint32(tail))
-	if size <= uint64(len(tail)-8) {
-		return false
-	}
-	// A record that is whole under another size has a damaged size.
-	if crc32.Checksum(tail[8:], castagnoli) == binary.LittleEndian.Uint32(tail[4:]) {
-		return false
-	}
-	for at := 1; at <= len(tail)-8; at++ {
-		if _, ok := wholeRecord(tail[at:]); ok {
-			return false
-		}
-	}
-
-	return true
-}
-
-// A manifest record lists the parts a change adds, each with its run, tier
-// and partition, and then the parts it removes.
-func applyRecord(names map[string]manifestPart, payload []byte, end int) bool {
-	for pass := 0; pass < 2; pass++ {
-		n, used := binary.Uvarint(payload)
-		if used <= 0 {
-			return false
-		}
-		payload = payload[used:]
-		for ; n > 0; n-- {
-			size, used := binary.Uvarint(payload)
-			if used <= 0 || size > uint64(len(payload)-used) {
-				return false
-			}
-			name := string(payload[used : used+int(size)])
-			payload = payload[used+int(size):]
-			if pass == 1 {
-				delete(names, name)
-
-				continue
-			}
-			run, used := binary.Uvarint(payload)
-			if used <= 0 {
-				return false
-			}
-			tier, used2 := binary.Uvarint(payload[used:])
-			if used2 <= 0 {
-				return false
-			}
-			partition, used3 := binary.Varint(payload[used+used2:])
-			if used3 <= 0 {
-				return false
-			}
-			payload = payload[used+used2+used3:]
-			names[name] = manifestPart{PartMeta: PartMeta{Run: run, Tier: int(tier), Partition: partition}, offset: end - len(payload)}
-		}
-	}
-
-	return len(payload) == 0
-}
-
-func appendRecord(dst []byte, add []string, meta []PartMeta, remove []string) []byte {
-	start := len(dst)
-	dst = append(dst, 0, 0, 0, 0, 0, 0, 0, 0)
-	dst = binary.AppendUvarint(dst, uint64(len(add)))
-	for i, name := range add {
-		dst = binary.AppendUvarint(dst, uint64(len(name)))
-		dst = append(dst, name...)
-		dst = binary.AppendUvarint(dst, meta[i].Run)
-		dst = binary.AppendUvarint(dst, uint64(meta[i].Tier))
-		dst = binary.AppendVarint(dst, meta[i].Partition)
-	}
-	dst = binary.AppendUvarint(dst, uint64(len(remove)))
-	for _, name := range remove {
-		dst = binary.AppendUvarint(dst, uint64(len(name)))
-		dst = append(dst, name...)
-	}
-	payload := dst[start+8:]
-	binary.LittleEndian.PutUint32(dst[start:], uint32(len(payload)))
-	binary.LittleEndian.PutUint32(dst[start+4:], crc32.Checksum(payload, castagnoli))
-
-	return dst
 }
 
 // localMMapSource adapts a local memory-mapped part file to part.DirectPartSource.
@@ -623,6 +520,7 @@ func (d *Dir) open(name string, meta PartMeta) (*Handle, *partFileRef, error) {
 		p.Detach()
 		p.SetDirReadAhead(func(off, n int) { adviseWillNeed(data, off, n) })
 	}
+	entry := buildPartEntry(name, meta, p, uint64(len(data)))
 	ref := &partFileRef{name: name, meta: meta, data: data, blocks: blocks}
 	h := NewHandle(p, func() {
 		_ = data.Unmap()
@@ -638,6 +536,7 @@ func (d *Dir) open(name string, meta PartMeta) (*Handle, *partFileRef, error) {
 		d.retiredMu.Unlock()
 	})
 	h.PartMeta = meta
+	h.Entry = entry
 
 	return h, ref, nil
 }
@@ -648,6 +547,49 @@ func (d *Dir) SetOnRetire(fn func(cacheID uint64)) {
 	d.mu.Lock()
 	d.onRetire = fn
 	d.mu.Unlock()
+}
+
+// SetOnFence registers a callback invoked when this directory is fenced by a
+// higher manifest WriterEpoch so background flush and merge loops halt.
+func (d *Dir) SetOnFence(fn func(error)) {
+	d.mu.Lock()
+	d.onFence = fn
+	d.mu.Unlock()
+}
+
+// SetManifestStore attaches an external manifest.Store (such as *manifest.S3Store)
+// for synchronized CAS commits and writer fencing.
+func (d *Dir) SetManifestStore(store manifest.Store) {
+	d.mu.Lock()
+	d.mstore = store
+	d.mu.Unlock()
+}
+
+// Fence transitions d into the fenced state so all subsequent writes fail with
+// manifest.ErrFenced and health probes report writer_fenced.
+func (d *Dir) Fence(err error) {
+	if err == nil {
+		err = manifest.ErrFenced
+	} else if !errors.Is(err, manifest.ErrFenced) {
+		err = fmt.Errorf("%w: %w", manifest.ErrFenced, err)
+	}
+	if d.failed.CompareAndSwap(nil, &err) {
+		d.mu.Lock()
+		cb := d.onFence
+		d.mu.Unlock()
+		if cb != nil {
+			cb(err)
+		}
+	}
+}
+
+// Fenced reports whether d has been fenced by a higher manifest WriterEpoch.
+func (d *Dir) Fenced() bool {
+	if f := d.failed.Load(); f != nil {
+		return errors.Is(*f, manifest.ErrFenced)
+	}
+
+	return false
 }
 
 // NewRun returns a run number no part of the table has.
@@ -1078,13 +1020,25 @@ func (d *Dir) commit(add []*PartFile, remove []*Handle, publish func(add, remove
 	if failed := d.failed.Load(); failed != nil {
 		return handles, *failed
 	}
-	gone := make([]string, 0, len(remove))
+	nowMs := time.Now().UTC().UnixMilli()
+	nextSeq := d.seq + 1
+	addEntries := make([]manifest.PartEntry, len(handles))
+	for i, h := range handles {
+		addEntries[i] = h.Entry
+	}
+	gone := make([]manifest.RetiredEntry, 0, len(remove))
 	for i, h := range remove {
 		ref := d.live[h]
 		if ref == nil || slices.Contains(remove[:i], h) {
 			return handles, ErrUnknownPart
 		}
-		gone = append(gone, ref.name)
+		gone = append(gone, manifest.RetiredEntry{
+			Key:          ref.name,
+			Location:     h.Entry.Location,
+			Size:         h.Entry.Size,
+			RetiredAtMs:  nowMs,
+			RetiredAtSeq: nextSeq,
+		})
 	}
 	// Once the manifest may name the files, an interrupted commit is
 	// unsafe to retry. Fence further writes before releasing the lock.
@@ -1102,10 +1056,46 @@ func (d *Dir) commit(add []*PartFile, remove []*Handle, publish func(add, remove
 		}
 	}()
 	recorded = true
-	if err := d.appendLog(appendRecord(nil, names, metas, gone)); err != nil {
-		recorded = d.failed.Load() != nil
+	if d.mstore != nil {
+		seq, cerr := d.mstore.Commit(context.Background(), manifest.CommitDelta{
+			Add:       addEntries,
+			Remove:    gone,
+			NextRunID: d.nextRun.Load(),
+		})
+		if cerr != nil {
+			if errors.Is(cerr, manifest.ErrFenced) {
+				d.failed.Store(&cerr)
+				if d.onFence != nil {
+					d.onFence(cerr)
+				}
+			}
+			recorded = d.failed.Load() != nil
 
-		return handles, err
+			return handles, cerr
+		}
+		d.seq = seq
+	} else {
+		rec := manifest.DeltaRecord{
+			Seq:           nextSeq,
+			ParentSeq:     d.seq,
+			WriterEpoch:   d.epoch,
+			WriterID:      d.writerID,
+			CommitNonce:   manifest.NewUUIDv7(),
+			CommittedAtMs: nowMs,
+			NextRunID:     d.nextRun.Load(),
+			Add:           addEntries,
+			Remove:        gone,
+		}
+		encoded, encErr := manifest.EncodeRecord(nil, &rec, false)
+		if encErr != nil {
+			return handles, encErr
+		}
+		if err := d.appendLog(encoded); err != nil {
+			recorded = d.failed.Load() != nil
+
+			return handles, err
+		}
+		d.seq = nextSeq
 	}
 	for i, h := range handles {
 		d.live[h] = refs[i]
@@ -1156,11 +1146,11 @@ func (d *Dir) appendLog(record []byte) error {
 	}
 	if err == nil {
 		if d.size == 0 {
-			d.first = binary.LittleEndian.Uint32(record[4:])
+			d.first = manifest.HeaderCRC(record)
 		}
 		d.records++
 		d.size += int64(len(record))
-		d.mark(d.slot, endMark{size: d.size, first: d.first})
+		d.mark(d.slot, manifest.EndMark{Size: d.size, First: d.first})
 
 		return nil
 	}
@@ -1201,16 +1191,16 @@ func (d *Dir) trim() {
 	}
 }
 
-// rewrite replaces the manifest by one record listing the live parts.
+// rewrite replaces the manifest by one LXMF v1 checkpoint record listing the live parts.
 func (d *Dir) rewrite() error {
-	names := make([]string, 0, len(d.live))
-	metas := make([]PartMeta, 0, len(d.live))
+	if d.mstore != nil {
+		return nil
+	}
+	entries := make([]manifest.PartEntry, 0, len(d.live))
 	snap := d.table.Snapshot()
 	defer snap.Release()
 	for _, h := range snap.Parts() {
-		ref := d.live[h]
-		names = append(names, ref.name)
-		metas = append(metas, ref.meta)
+		entries = append(entries, h.Entry)
 	}
 	file := filepath.Join(d.path, manifestName)
 	tmp := file + tmpSuffix
@@ -1218,8 +1208,29 @@ func (d *Dir) rewrite() error {
 	if err != nil {
 		return err
 	}
-	record := appendRecord(nil, names, metas, nil)
-	next := endMark{size: int64(len(record)), first: binary.LittleEndian.Uint32(record[4:])}
+	var parentSeq uint64
+	if d.seq > 0 {
+		parentSeq = d.seq - 1
+	}
+	rec := manifest.DeltaRecord{
+		Seq:           d.seq,
+		ParentSeq:     parentSeq,
+		WriterEpoch:   d.epoch,
+		WriterID:      d.writerID,
+		CommitNonce:   manifest.NewUUIDv7(),
+		CommittedAtMs: time.Now().UTC().UnixMilli(),
+		NextRunID:     d.nextRun.Load(),
+		IsCheckpoint:  true,
+		Add:           entries,
+	}
+	record, err := manifest.EncodeRecord(nil, &rec, false)
+	if err != nil {
+		f.Close()
+		os.Remove(tmp)
+
+		return err
+	}
+	next := manifest.EndMark{Size: int64(len(record)), First: manifest.HeaderCRC(record)}
 	if _, err = f.Write(record); err == nil {
 		err = syncFile(f)
 	}
@@ -1229,8 +1240,8 @@ func (d *Dir) rewrite() error {
 		d.mark(1-d.slot, next)
 		// A manifest that begins like the one in use cannot be told from
 		// it, so no mark of that beginning may claim more than it holds.
-		if next.first == d.first {
-			d.mark(d.slot, endMark{size: min(next.size, d.size), first: d.first})
+		if next.First == d.first {
+			d.mark(d.slot, manifest.EndMark{Size: min(next.Size, d.size), First: d.first})
 		}
 		err = os.Rename(tmp, file)
 	}
@@ -1244,8 +1255,8 @@ func (d *Dir) rewrite() error {
 	// cannot be synced: records appended to the file it replaced would be
 	// lost. The next change syncs the directory before it adds a record.
 	d.log.Close()
-	d.log, d.records, d.size = f, 1, next.size
-	d.slot, d.first = 1-d.slot, next.first
+	d.log, d.records, d.size = f, 1, next.Size
+	d.slot, d.first = 1-d.slot, next.First
 	// Errors of the log then carry its name and not the temporary one.
 	if named, err := os.OpenFile(file, os.O_WRONLY|os.O_APPEND, 0o644); err == nil {
 		f.Close()

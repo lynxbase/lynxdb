@@ -10,6 +10,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+
+	"github.com/lynxbase/lynxdb/pkg/colstore/manifest"
 )
 
 // skipSyncs leaves the syncs out of a test that kills nothing: what a sync
@@ -37,26 +39,36 @@ func TestManifestRewriteNamesThePartsTheLogNamed(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer d.Close()
-	manifest := filepath.Join(path, manifestName)
+	manifestPath := filepath.Join(path, manifestName)
 	var rewrites atomic.Int64
 	var wrong atomic.Pointer[string]
 	// Nothing is synced, so that commits follow each other closely. A
 	// rewrite is compared, once its file is complete, with the log it
 	// replaces: a part of a change still under way is in neither.
 	replaceSyncFile(t, func(f *os.File) error {
-		if f.Name() != manifest+tmpSuffix {
+		if f.Name() != manifestPath+tmpSuffix {
 			return nil
 		}
-		old, oldErr := os.ReadFile(manifest)
+		old, oldErr := os.ReadFile(manifestPath)
 		next, nextErr := os.ReadFile(f.Name())
-		before, _, _, beforeErr := parseManifest(old)
-		after, _, _, afterErr := parseManifest(next)
+		beforeSnap, _, _, beforeErr := manifest.ParseLog(old)
+		afterSnap, _, _, afterErr := manifest.ParseLog(next)
 		if err := errors.Join(oldErr, nextErr, beforeErr, afterErr); err != nil {
 			msg := err.Error()
 			wrong.CompareAndSwap(nil, &msg)
-		} else if !maps.EqualFunc(before, after, func(a, b manifestPart) bool { return a.PartMeta == b.PartMeta }) {
-			msg := fmt.Sprintf("a rewrite names %d parts, the log it replaces %d", len(after), len(before))
-			wrong.CompareAndSwap(nil, &msg)
+		} else {
+			beforeMap := make(map[string]PartMeta, len(beforeSnap.Parts))
+			for _, p := range beforeSnap.Parts {
+				beforeMap[p.Key] = PartMeta{Run: p.Run, Tier: p.Tier, Partition: p.Partition}
+			}
+			afterMap := make(map[string]PartMeta, len(afterSnap.Parts))
+			for _, p := range afterSnap.Parts {
+				afterMap[p.Key] = PartMeta{Run: p.Run, Tier: p.Tier, Partition: p.Partition}
+			}
+			if !maps.Equal(beforeMap, afterMap) {
+				msg := fmt.Sprintf("a rewrite names %d parts, the log it replaces %d", len(afterMap), len(beforeMap))
+				wrong.CompareAndSwap(nil, &msg)
+			}
 		}
 		rewrites.Add(1)
 
@@ -158,16 +170,16 @@ func checkDirMatchesManifest(t testing.TB, d *Dir, when string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	named, _, valid, err := parseManifest(log)
+	snap, _, valid, err := manifest.ParseLog(log)
 	if err != nil || valid != len(log) {
 		t.Fatalf("%s: the manifest reads %d of %d bytes: %v", when, valid, len(log), err)
 	}
-	if len(named) != len(live) {
-		t.Fatalf("%s: the manifest names %d parts, %d are live", when, len(named), len(live))
+	if len(snap.Parts) != len(live) {
+		t.Fatalf("%s: the manifest names %d parts, %d are live", when, len(snap.Parts), len(live))
 	}
-	for name := range named {
-		if _, ok := live[name]; !ok {
-			t.Fatalf("%s: the manifest names %s, which is not live", when, name)
+	for _, pe := range snap.Parts {
+		if _, ok := live[pe.Key]; !ok {
+			t.Fatalf("%s: the manifest names %s, which is not live", when, pe.Key)
 		}
 	}
 }

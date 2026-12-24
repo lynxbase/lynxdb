@@ -199,6 +199,12 @@ func (p *Part) TailHint() TailHint {
 	}
 }
 
+// DirsOff returns the byte offset of the contiguous block directory region.
+func (p *Part) DirsOff() uint64 { return uint64(p.dirsOff) }
+
+// DirsLen returns the byte length of the contiguous block directory region.
+func (p *Part) DirsLen() uint64 { return uint64(p.dirsLen) }
+
 // TokenUnicodeVersion returns the (major, minor, patch) Unicode version used
 // to build the part's token filters and word directories.
 func (p *Part) TokenUnicodeVersion() (major, minor, patch uint8) {
