@@ -750,21 +750,21 @@ func (x *execution) block(n int, p *part.Part, b *part.Block) error {
 			if ok {
 				w.byDirectory++
 
-				return x.finishSingleGroup(w, p, b, n, constKey, constDrop, miss, false)
+				return x.finishSingleGroup(w, n, constKey, constDrop, miss, false)
 			}
 			n, ok = w.presenceCount(q.filter)
 			if err = w.faulted(nil); err != nil {
 				return err
 			}
 			if ok {
-				return x.finishSingleGroup(w, p, b, n, constKey, constDrop, miss, cut || q.timeGranule != 0)
+				return x.finishSingleGroup(w, n, constKey, constDrop, miss, cut || q.timeGranule != 0)
 			}
 			n, ok, err = w.dictCount(q.filter)
 			if err = w.faulted(err); err != nil {
 				return err
 			}
 			if ok {
-				return x.finishSingleGroup(w, p, b, n, constKey, constDrop, miss, cut || q.timeGranule != 0)
+				return x.finishSingleGroup(w, n, constKey, constDrop, miss, cut || q.timeGranule != 0)
 			}
 		}
 		v, floor, err := w.evalBlock()
@@ -774,8 +774,8 @@ func (x *execution) block(n int, p *part.Part, b *part.Block) error {
 		if floor != math.MinInt64 {
 			w.partialCount = true
 			if v == none {
-				if x.condition != "" {
-					p.Misses(x.condition).SetLatest(b.Index(), floor-1)
+				if w.misses != nil {
+					w.misses.SetLatest(b.Index(), floor-1)
 				}
 				return nil
 			}
@@ -785,20 +785,20 @@ func (x *execution) block(n int, p *part.Part, b *part.Block) error {
 			if !w.decoded {
 				w.undecoded++
 			}
-			x.empty(p, b)
+			x.empty(w)
 
 			return nil
 		case v == all:
 		case singleGroup:
 			// A count of rows in one group needs their number alone.
-			return x.finishSingleGroup(w, p, b, w.count(s), constKey, constDrop, miss, cut || q.timeGranule != 0)
+			return x.finishSingleGroup(w, w.count(s), constKey, constDrop, miss, cut || q.timeGranule != 0)
 		default:
 			idx = w.toIndexes(s)
 			count = len(idx)
 		}
 		switch count {
 		case 0:
-			x.empty(p, b)
+			x.empty(w)
 
 			return nil
 		case w.rows:
@@ -890,9 +890,9 @@ func (x *execution) block(n int, p *part.Part, b *part.Block) error {
 
 // finishSingleGroup records n matching rows for a row-count aggregate that
 // resolved to one group (either unkeyed or a block-constant group key).
-func (x *execution) finishSingleGroup(w *worker, p *part.Part, b *part.Block, n int, constKey []byte, constDrop bool, miss timeMiss, recordMiss bool) error {
+func (x *execution) finishSingleGroup(w *worker, n int, constKey []byte, constDrop bool, miss timeMiss, recordMiss bool) error {
 	if n == 0 {
-		x.empty(p, b)
+		x.empty(w)
 
 		return nil
 	}
@@ -959,11 +959,11 @@ func (x *execution) kept() (have, want int) {
 	return 0, q.limit
 }
 
-// empty remembers that no row of block b passes the filter, for the scans
-// with the same filter that follow.
-func (x *execution) empty(p *part.Part, b *part.Block) {
-	if x.condition != "" {
-		p.Misses(x.condition).Add(b.Index())
+// empty remembers that no row of the worker's open block passes the filter,
+// for the scans with the same filter that follow.
+func (x *execution) empty(w *worker) {
+	if w.misses != nil {
+		w.misses.Add(w.b.Index())
 	}
 }
 
