@@ -24,6 +24,9 @@ type PrometheusMetrics struct {
 	mergeDuration    prometheus.Histogram
 	mergeInputBytes  prometheus.Counter
 	mergeOutputBytes prometheus.Counter
+	tierMovesTotal   *prometheus.CounterVec
+	tierMoveBytes    *prometheus.CounterVec
+	tierMoveDuration *prometheus.HistogramVec
 
 	queryDuration          *prometheus.HistogramVec
 	queryErrorsTotal       *prometheus.CounterVec
@@ -81,6 +84,19 @@ func NewPrometheusMetrics() *PrometheusMetrics {
 			Name: "lynxdb_storage_merge_output_bytes_total",
 			Help: "Part bytes produced by committed merges.",
 		}),
+		tierMovesTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "lynxdb_tier_moves_total",
+			Help: "Total partition tier moves by direction and result.",
+		}, []string{"direction", "result"}),
+		tierMoveBytes: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "lynxdb_tier_move_bytes_total",
+			Help: "Committed part bytes moved between storage tiers by direction.",
+		}, []string{"direction"}),
+		tierMoveDuration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
+			Name:    "lynxdb_tier_move_duration_seconds",
+			Help:    "Wall time to move a partition between storage tiers.",
+			Buckets: prometheus.ExponentialBuckets(0.01, 2, 16),
+		}, []string{"direction"}),
 		queryDuration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Name:    "lynxdb_query_duration_seconds",
 			Help:    "Query execution duration in seconds.",
@@ -203,6 +219,9 @@ func NewPrometheusMetrics() *PrometheusMetrics {
 		pm.mergeDuration,
 		pm.mergeInputBytes,
 		pm.mergeOutputBytes,
+		pm.tierMovesTotal,
+		pm.tierMoveBytes,
+		pm.tierMoveDuration,
 		pm.queryDuration,
 		pm.queryErrorsTotal,
 		pm.queryRejected,
@@ -241,6 +260,19 @@ func (pm *PrometheusMetrics) ObserveMerge(elapsed time.Duration, inputBytes, out
 	pm.mergeDuration.Observe(elapsed.Seconds())
 	pm.mergeInputBytes.Add(float64(inputBytes))
 	pm.mergeOutputBytes.Add(float64(outputBytes))
+}
+
+// ObserveTierMove records a partition move between storage tiers.
+func (pm *PrometheusMetrics) ObserveTierMove(direction string, elapsed time.Duration, bytes int64, err error) {
+	result := "ok"
+	if err != nil {
+		result = "error"
+	}
+	pm.tierMovesTotal.WithLabelValues(direction, result).Inc()
+	pm.tierMoveDuration.WithLabelValues(direction).Observe(elapsed.Seconds())
+	if err == nil && bytes > 0 {
+		pm.tierMoveBytes.WithLabelValues(direction).Add(float64(bytes))
+	}
 }
 
 // ObserveAdmissionWait records time a query waited in the admission queue.

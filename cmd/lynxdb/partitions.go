@@ -18,7 +18,7 @@ func init() {
 func newPartitionsCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "partitions",
-		Short: "List, drop, detach or attach index partitions",
+		Short: "List, move, drop, detach or attach index partitions",
 	}
 	timeout := cmd.PersistentFlags().Duration("timeout", 0, "Maximum time to wait for the server (0 = no timeout)")
 	partitionClient := func() *client.Client { return newAPIClient(client.WithTimeout(*timeout)) }
@@ -73,7 +73,21 @@ func newPartitionsCmd() *cobra.Command {
 			return printPartitionResult(partitionClient().AttachPartition(cmd.Context(), args[0], args[1]))
 		},
 	}
-	cmd.AddCommand(list, drop, detach, attach)
+
+	var moveTo string
+	move := &cobra.Command{
+		Use:     "move <index> <start> --to cold_local|hot",
+		Short:   "Move a live partition between hot and cold local storage volumes",
+		Example: "  lynxdb partitions move web 2026-10-01 --to cold_local",
+		Args:    cobra.ExactArgs(2),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return printPartitionResult(partitionClient().MovePartition(cmd.Context(), args[0], args[1], moveTo))
+		},
+	}
+	move.Flags().StringVar(&moveTo, "to", "", "Target storage tier: cold_local or hot")
+	_ = move.MarkFlagRequired("to")
+
+	cmd.AddCommand(list, drop, detach, attach, move)
 	return cmd
 }
 
@@ -91,10 +105,11 @@ func printPartitions(partitions []client.PartitionInfo) error {
 		{Key: "events", Header: "EVENTS"},
 		{Key: "bytes", Header: "BYTES"},
 		{Key: "parts", Header: "PARTS"},
+		{Key: "tier", Header: "TIER"},
 	}
 	rows := make([][]any, 0, len(partitions))
 	for _, p := range partitions {
-		rows = append(rows, []any{p.Start, p.End, p.Events, p.Bytes, p.Parts})
+		rows = append(rows, []any{p.Start, p.End, p.Events, p.Bytes, p.Parts, p.Tier})
 	}
 	return renderTabular(os.Stdout, cols, rows, ui.Stdout)
 }

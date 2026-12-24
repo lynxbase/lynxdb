@@ -21,6 +21,8 @@ func healthChecks(h database.Health) []healthCheck {
 	return []healthCheck{
 		{"low_disk_space", lowSpaceReason, h.LowSpace},
 		{"disk_space_unknown", "cannot check free disk space", h.SpaceUnknown},
+		{"cold_volume_low_space", "cold_volume_low_space", h.ColdVolumeLowSpace},
+		{"cold_volume_unavailable", "cold_volume_unavailable", h.ColdVolumeUnavailable},
 		{"index_unavailable", "index set aside at startup", h.IndexUnavailable},
 		{"write_failed", writeFailedReason, h.WriteFailed},
 		{"writer_fenced", writerFencedReason, h.WriterFenced},

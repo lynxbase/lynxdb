@@ -10,6 +10,7 @@ import (
 
 	"github.com/lynxbase/lynxdb/pkg/auth"
 	"github.com/lynxbase/lynxdb/pkg/colstore"
+	"github.com/lynxbase/lynxdb/pkg/colstore/manifest"
 	"github.com/lynxbase/lynxdb/pkg/database"
 	"github.com/lynxbase/lynxdb/pkg/engine/columnar"
 )
@@ -66,6 +67,41 @@ func (s *Server) handleAttachPartition(w http.ResponseWriter, r *http.Request) {
 	s.partitionResponse(w, p, err)
 }
 
+func (s *Server) handleMovePartition(w http.ResponseWriter, r *http.Request) {
+	if !s.requireScope(w, r, auth.ScopeAdmin) {
+		return
+	}
+	start, ok := partitionStart(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		Tier string `json:"tier"`
+	}
+	if !decodeArchiveRequest(w, r, &req) {
+		return
+	}
+	var target manifest.Location
+	switch req.Tier {
+	case "cold_local":
+		target = manifest.LocationLocalCold
+	case "hot":
+		target = manifest.LocationLocal
+	default:
+		respondError(w, ErrCodeValidationError, http.StatusBadRequest, `tier must be "cold_local" or "hot"`)
+		return
+	}
+	p, err := s.db.MovePartition(r.Context(), r.PathValue("index"), start, target)
+	s.partitionResponse(w, p, err)
+}
+
+func parseColdOnMissing(mode string) colstore.ColdVolumePolicy {
+	if mode == "set_aside" {
+		return colstore.ColdOnMissingSetAside
+	}
+	return colstore.ColdOnMissingFail
+}
+
 func partitionStart(w http.ResponseWriter, r *http.Request) (time.Time, bool) {
 	value := r.PathValue("start")
 	t, err := time.Parse(time.DateOnly, value)
@@ -101,8 +137,10 @@ func (s *Server) partitionResponse(w http.ResponseWriter, data any, err error) {
 		respondError(w, ErrCodeNotFound, http.StatusNotFound, err.Error())
 	case errors.Is(err, colstore.ErrPartitionExists), errors.Is(err, colstore.ErrIncompatibleArchive), errors.Is(err, colstore.ErrArchiveExists):
 		respondError(w, ErrCodeConflict, http.StatusConflict, err.Error())
-	case errors.Is(err, colstore.ErrInvalidPartition), errors.Is(err, colstore.ErrInvalidArchive):
+	case errors.Is(err, colstore.ErrInvalidPartition), errors.Is(err, colstore.ErrInvalidArchive), errors.Is(err, colstore.ErrInvalidTier), errors.Is(err, colstore.ErrColdVolumeNotConfigured):
 		respondError(w, ErrCodeValidationError, http.StatusBadRequest, err.Error())
+	case errors.Is(err, colstore.ErrColdVolumeUnavailable):
+		respondError(w, ErrCodeInternalError, http.StatusServiceUnavailable, err.Error())
 	case errors.Is(err, database.ErrLowSpace):
 		respondIngestError(w, err)
 		return

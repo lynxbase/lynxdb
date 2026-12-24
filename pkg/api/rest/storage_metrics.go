@@ -50,6 +50,18 @@ func (pm *PrometheusMetrics) registerStorage(db *database.DB) {
 		}
 		return float64(free)
 	}))
+	if db.ColdLocalDir() != "" {
+		pm.registry.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+			Name: "lynxdb_storage_cold_free_bytes",
+			Help: "Bytes available to the server on the cold local storage volume.",
+		}, func() float64 {
+			free, err := db.ColdFreeSpace()
+			if err != nil {
+				return math.NaN()
+			}
+			return float64(free)
+		}))
+	}
 	pm.registry.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{
 		Name: "lynxdb_merge_workers_active",
 		Help: "Background merge workers currently holding a server-wide merge worker permit.",
@@ -131,6 +143,8 @@ var (
 	indexesOmitted         = prometheus.NewDesc("lynxdb_storage_indexes_omitted", "Indexes outside the per-scrape limit.", nil, nil)
 	indexEvents            = indexDesc("storage_events", "Events visible to queries, including buffered rows.")
 	indexBytes             = indexDesc("storage_bytes", "Bytes of committed parts.")
+	indexLocalHotBytes     = indexDesc("storage_local_hot_bytes", "Bytes of committed parts on the hot local volume.")
+	indexLocalColdBytes    = indexDesc("storage_local_cold_bytes", "Bytes of committed parts on the cold local volume.")
 	indexParts             = indexDesc("storage_parts", "Committed parts.")
 	indexMerges            = indexDesc("storage_merges_running", "Merges in progress.")
 	indexRuns              = indexDesc("storage_runs_to_merge", "Sorted runs waiting to merge.")
@@ -149,7 +163,7 @@ type indexCollector struct{ db *database.DB }
 
 func (c indexCollector) Describe(ch chan<- *prometheus.Desc) {
 	for _, d := range []*prometheus.Desc{
-		indexesOmitted, indexEvents, indexBytes, indexParts, indexMerges, indexRuns, indexBuffered,
+		indexesOmitted, indexEvents, indexBytes, indexLocalHotBytes, indexLocalColdBytes, indexParts, indexMerges, indexRuns, indexBuffered,
 		indexIngestEvents, indexIngestBytes, indexIngestRefused,
 		indexRemovedEvents, indexRemovedPartitions, indexRemovedBytes,
 	} {
@@ -163,6 +177,8 @@ func (c indexCollector) Collect(ch chan<- prometheus.Metric) {
 	for _, st := range stats {
 		ch <- prometheus.MustNewConstMetric(indexEvents, prometheus.GaugeValue, float64(st.Rows), st.Name)
 		ch <- prometheus.MustNewConstMetric(indexBytes, prometheus.GaugeValue, float64(st.Bytes), st.Name)
+		ch <- prometheus.MustNewConstMetric(indexLocalHotBytes, prometheus.GaugeValue, float64(st.LocalHotBytes), st.Name)
+		ch <- prometheus.MustNewConstMetric(indexLocalColdBytes, prometheus.GaugeValue, float64(st.LocalColdBytes), st.Name)
 		ch <- prometheus.MustNewConstMetric(indexParts, prometheus.GaugeValue, float64(st.Parts), st.Name)
 		ch <- prometheus.MustNewConstMetric(indexMerges, prometheus.GaugeValue, float64(st.Merges), st.Name)
 		ch <- prometheus.MustNewConstMetric(indexRuns, prometheus.GaugeValue, float64(st.RunsToMerge), st.Name)

@@ -248,6 +248,12 @@ func PrepareServer(cfg Config) (*Server, error) {
 			MinFreeSpace:            cfg.Storage.MinFreeSpace.Int64(),
 			SpillDir:                cfg.Storage.SpillDir,
 			MaxSpillBytes:           cfg.Storage.MaxSpillBytes.Int64(),
+			ColdLocalDir:            cfg.Storage.ColdLocalDir,
+			ColdLocalAfter:          cfg.Storage.ColdLocalAfter.Duration(),
+			ColdLocalOnMissing:      parseColdOnMissing(cfg.Storage.ColdLocalOnMissing),
+			HotMaxBytes:             cfg.Storage.HotMaxBytes.Int64(),
+			MoveFactor:              cfg.Storage.MoveFactor,
+			TierBandwidthLimit:      cfg.Storage.TierBandwidthLimit.Int64(),
 			MergeMemory:             cfg.Storage.MergeMemory.Int64(),
 			MergeWorkers:            cfg.Storage.MergeWorkers,
 			MaxQueryWorkers:         runtimeCfg.Query.MaxWorkers,
@@ -297,6 +303,7 @@ func PrepareServer(cfg Config) (*Server, error) {
 	s.promMetrics = promMetrics
 	httpMetrics := newHTTPMetrics(promMetrics)
 	s.dbCfg.WriteObserver = promMetrics
+	s.dbCfg.TierObserver = promMetrics
 	s.dbCfg.AdmissionObserver = promMetrics
 	s.dbCfg.IngestBudgetObserver = promMetrics
 	promMetrics.SetListenerUp("es", false)
@@ -450,6 +457,7 @@ func PrepareServer(cfg Config) (*Server, error) {
 	mux.HandleFunc("GET /api/v1/indexes/{index}/partitions", s.handleListPartitions)
 	mux.HandleFunc("DELETE /api/v1/indexes/{index}/partitions/{start}", s.handleDropPartition)
 	mux.HandleFunc("POST /api/v1/indexes/{index}/partitions/{start}/detach", s.handleDetachPartition)
+	mux.HandleFunc("POST /api/v1/indexes/{index}/partitions/{start}/move", s.handleMovePartition)
 	mux.HandleFunc("POST /api/v1/indexes/{index}/partitions/attach", s.handleAttachPartition)
 
 	mux.HandleFunc("POST /api/v1/ingest", s.handleIngestEvents)

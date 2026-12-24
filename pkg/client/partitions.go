@@ -9,11 +9,14 @@ import (
 // PartitionInfo describes the parts of an index in [Start, End).
 // Both boundaries are RFC 3339 timestamps in UTC.
 type PartitionInfo struct {
-	Start  string `json:"start"`
-	End    string `json:"end"`
-	Events int64  `json:"events"`
-	Bytes  int64  `json:"bytes"`
-	Parts  int    `json:"parts"`
+	Start          string `json:"start"`
+	End            string `json:"end"`
+	Events         int64  `json:"events"`
+	Bytes          int64  `json:"bytes"`
+	LocalHotBytes  int64  `json:"local_hot_bytes"`
+	LocalColdBytes int64  `json:"local_cold_bytes"`
+	Parts          int    `json:"parts"`
+	Tier           string `json:"tier"`
 }
 
 func partitionsPath(index string) string {
@@ -47,6 +50,12 @@ func (c *Client) DetachPartition(ctx context.Context, index, start, to string) (
 // AttachPartition imports a partition from a detached directory on the server.
 func (c *Client) AttachPartition(ctx context.Context, index, from string) (*PartitionInfo, error) {
 	return c.changePartition(ctx, http.MethodPost, partitionsPath(index)+"/attach", map[string]string{"from": from})
+}
+
+// MovePartition moves a live partition between storage tiers ("cold_local" or "hot").
+func (c *Client) MovePartition(ctx context.Context, index, start, tier string) (*PartitionInfo, error) {
+	path := partitionsPath(index) + "/" + url.PathEscape(start) + "/move"
+	return c.changePartition(ctx, http.MethodPost, path, map[string]string{"tier": tier})
 }
 
 func (c *Client) changePartition(ctx context.Context, method, path string, body any) (*PartitionInfo, error) {
