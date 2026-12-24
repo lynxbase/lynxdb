@@ -67,9 +67,25 @@ func (x *execution) getPartTimeWindow(p *part.Part, lo, hi int64) (*partTimeWind
 	return pw, true
 }
 
+var winBufPool = sync.Pool{New: func() any { return new(part.WindowBlocksBuf) }}
+
+func getWinBuf() *part.WindowBlocksBuf {
+	return winBufPool.Get().(*part.WindowBlocksBuf)
+}
+
+func putWinBuf(wb *part.WindowBlocksBuf) {
+	if cap(wb.Bounds) <= 65536 {
+		winBufPool.Put(wb)
+	}
+}
+
 // timeSlicedParts tracks parts and individual blocks already settled from
-// part-level SEC_TIME_SLICES before snap.Scan runs.
+// part-level SEC_TIME_SLICES before snap.Scan runs. Single-part queries store
+// the part inline to avoid map allocations.
 type timeSlicedParts struct {
+	singlePart    *part.Part
+	singleWhole   bool
+	singleBM      []uint64
 	whole         map[*part.Part]struct{}
 	blockBitmaps  map[*part.Part][]uint64
 	skippedByTime int64
@@ -80,12 +96,23 @@ func (ts *timeSlicedParts) skip(p *part.Part, block int) bool {
 	if ts == nil {
 		return false
 	}
-	if _, ok := ts.whole[p]; ok {
-		return true
-	}
-	if bm := ts.blockBitmaps[p]; bm != nil {
+	if p == ts.singlePart {
+		if ts.singleWhole {
+			return true
+		}
 		word := block >> 6
-		return word < len(bm) && bm[word]&(uint64(1)<<(uint(block)&63)) != 0
+		return word < len(ts.singleBM) && ts.singleBM[word]&(uint64(1)<<(uint(block)&63)) != 0
+	}
+	if ts.whole != nil {
+		if _, ok := ts.whole[p]; ok {
+			return true
+		}
+	}
+	if ts.blockBitmaps != nil {
+		if bm := ts.blockBitmaps[p]; bm != nil {
+			word := block >> 6
+			return word < len(bm) && bm[word]&(uint64(1)<<(uint(block)&63)) != 0
+		}
 	}
 
 	return false
@@ -143,7 +170,13 @@ func (x *execution) countByTimeSlices(ctx context.Context, snap *colstore.Snapsh
 	}
 
 	parts := snap.Parts()
-	jobs := make([]partJob, 0, len(parts))
+	var jobs []partJob
+	if len(parts) > 1 {
+		jobs = make([]partJob, 0, len(parts))
+	}
+	var singleJob partJob
+	var singleColPos [4]int
+	jobCount := 0
 	var skippedOutOfRange int64
 	allPartsCovered := true
 
@@ -181,7 +214,13 @@ func (x *execution) countByTimeSlices(ctx context.Context, snap *colstore.Snapsh
 			continue
 		}
 		if !hasColKeys {
-			jobs = append(jobs, partJob{h: h})
+			if len(parts) == 1 {
+				singleJob = partJob{h: h}
+				jobCount = 1
+			} else {
+				jobs = append(jobs, partJob{h: h})
+				jobCount = len(jobs)
+			}
 			continue
 		}
 		if !h.Ordered() || h.HasRest() {
@@ -189,7 +228,12 @@ func (x *execution) countByTimeSlices(ctx context.Context, snap *colstore.Snapsh
 			continue
 		}
 		sortKey := h.SortKey()
-		colPos := make([]int, len(q.timeKeys))
+		var colPos []int
+		if len(parts) == 1 && len(q.timeKeys) <= len(singleColPos) {
+			colPos = singleColPos[:len(q.timeKeys)]
+		} else {
+			colPos = make([]int, len(q.timeKeys))
+		}
 		maxDepth := 0
 		ok := true
 		for k, tk := range q.timeKeys {
@@ -228,21 +272,62 @@ func (x *execution) countByTimeSlices(ctx context.Context, snap *colstore.Snapsh
 			allPartsCovered = false
 			continue
 		}
-		jobs = append(jobs, partJob{h: h, colPos: colPos, maxDepth: maxDepth})
+		if len(parts) == 1 {
+			singleJob = partJob{h: h, colPos: colPos, maxDepth: maxDepth}
+			jobCount = 1
+		} else {
+			jobs = append(jobs, partJob{h: h, colPos: colPos, maxDepth: maxDepth})
+			jobCount = len(jobs)
+		}
 	}
-	if len(jobs) == 0 {
+	if jobCount == 0 {
 		return nil, nil
 	}
 
-	nWorkers := min(max(workers, 1), len(jobs))
-	type partResult struct {
-		p          *part.Part
-		whole      bool
-		settledBM  []uint64
-		skipped    int64
-		unsettled  bool
+	if len(parts) == 1 {
+		w := x.workers[0]
+		if w == nil {
+			w = newWorker(x)
+			x.workers[0] = w
+		}
+		var winBuf *part.WindowBlocksBuf
+		if hasColKeys && q.timeGranule == 0 {
+			winBuf = getWinBuf()
+			defer putWinBuf(winBuf)
+		}
+		keyScratch := w.agg.s.key[:0]
+		strScratch := w.agg.s.value[:0]
+		var res partTimeSliceResult
+		var err error
+		if !hasColKeys {
+			res, err = x.settlePartNoColKeys(ctx, w, singleJob.h.Part, lo, hi, winBuf)
+		} else if q.timeGranule == 0 {
+			res, err = x.settlePartSortKeyNoTimeKey(ctx, w, singleJob.h.Part, lo, hi, singleJob.colPos, singleJob.maxDepth, winBuf, &keyScratch, &strScratch)
+		} else {
+			res, err = x.settlePartSortKeyWithTimeKey(ctx, w, singleJob.h.Part, lo, hi, singleJob.colPos, singleJob.maxDepth, &keyScratch, &strScratch)
+		}
+		w.agg.s.key = keyScratch
+		w.agg.s.value = strScratch
+		if err != nil {
+			return nil, err
+		}
+		if err := x.check(); err != nil {
+			return nil, err
+		}
+		if res.p == nil || (!res.whole && res.settledBM == nil) {
+			return nil, nil
+		}
+		return &timeSlicedParts{
+			singlePart:    res.p,
+			singleWhole:   res.whole,
+			singleBM:      res.settledBM,
+			skippedByTime: skippedOutOfRange + res.skipped,
+			allDone:       allPartsCovered && !res.unsettled && (rp == nil || (len(rp.hits) == 0 && len(rp.missed) == 0)),
+		}, nil
 	}
-	results := make([]partResult, len(jobs))
+
+	nWorkers := min(max(workers, 1), len(jobs))
+	results := make([]partTimeSliceResult, len(jobs))
 	var nextJob atomic.Int64
 	var firstErr atomic.Pointer[error]
 
@@ -252,34 +337,37 @@ func (x *execution) countByTimeSlices(ctx context.Context, snap *colstore.Snapsh
 			w = newWorker(x)
 			x.workers[wi] = w
 		}
-		var winBuf part.WindowBlocksBuf
-		var keyScratch []byte
-		var strScratch []byte
+		winBuf := getWinBuf()
+		defer putWinBuf(winBuf)
+		keyScratch := w.agg.s.key[:0]
+		strScratch := w.agg.s.value[:0]
 		for {
 			if firstErr.Load() != nil || x.check() != nil {
-				return
+				break
 			}
 			ji := int(nextJob.Add(1) - 1)
 			if ji >= len(jobs) {
-				return
+				break
 			}
 			job := &jobs[ji]
-			var res partResult
+			var res partTimeSliceResult
 			var err error
 			if !hasColKeys {
-				res, err = x.settlePartNoColKeys(ctx, w, job.h.Part, lo, hi, &winBuf)
+				res, err = x.settlePartNoColKeys(ctx, w, job.h.Part, lo, hi, winBuf)
 			} else if q.timeGranule == 0 {
-				res, err = x.settlePartSortKeyNoTimeKey(ctx, w, job.h.Part, lo, hi, job.colPos, job.maxDepth, &winBuf, &keyScratch, &strScratch)
+				res, err = x.settlePartSortKeyNoTimeKey(ctx, w, job.h.Part, lo, hi, job.colPos, job.maxDepth, winBuf, &keyScratch, &strScratch)
 			} else {
 				res, err = x.settlePartSortKeyWithTimeKey(ctx, w, job.h.Part, lo, hi, job.colPos, job.maxDepth, &keyScratch, &strScratch)
 			}
 			if err != nil {
 				e := err
 				firstErr.CompareAndSwap(nil, &e)
-				return
+				break
 			}
 			results[ji] = res
 		}
+		w.agg.s.key = keyScratch
+		w.agg.s.value = strScratch
 	}
 
 	if nWorkers == 1 {
@@ -300,6 +388,7 @@ func (x *execution) countByTimeSlices(ctx context.Context, snap *colstore.Snapsh
 
 	ts := &timeSlicedParts{skippedByTime: skippedOutOfRange}
 	anySettled := false
+	settledParts := 0
 	for i := range results {
 		r := &results[i]
 		if r.p == nil {
@@ -307,17 +396,8 @@ func (x *execution) countByTimeSlices(ctx context.Context, snap *colstore.Snapsh
 			continue
 		}
 		ts.skippedByTime += r.skipped
-		if r.whole {
-			if ts.whole == nil {
-				ts.whole = make(map[*part.Part]struct{}, len(results))
-			}
-			ts.whole[r.p] = struct{}{}
-			anySettled = true
-		} else if r.settledBM != nil {
-			if ts.blockBitmaps == nil {
-				ts.blockBitmaps = make(map[*part.Part][]uint64, len(results))
-			}
-			ts.blockBitmaps[r.p] = r.settledBM
+		if r.whole || r.settledBM != nil {
+			settledParts++
 			anySettled = true
 			if r.unsettled {
 				allPartsCovered = false
@@ -329,9 +409,46 @@ func (x *execution) countByTimeSlices(ctx context.Context, snap *colstore.Snapsh
 	if !anySettled {
 		return nil, nil
 	}
+	if settledParts == 1 {
+		for i := range results {
+			r := &results[i]
+			if r.p != nil && (r.whole || r.settledBM != nil) {
+				ts.singlePart = r.p
+				ts.singleWhole = r.whole
+				ts.singleBM = r.settledBM
+				break
+			}
+		}
+	} else {
+		for i := range results {
+			r := &results[i]
+			if r.p == nil {
+				continue
+			}
+			if r.whole {
+				if ts.whole == nil {
+					ts.whole = make(map[*part.Part]struct{}, settledParts)
+				}
+				ts.whole[r.p] = struct{}{}
+			} else if r.settledBM != nil {
+				if ts.blockBitmaps == nil {
+					ts.blockBitmaps = make(map[*part.Part][]uint64, settledParts)
+				}
+				ts.blockBitmaps[r.p] = r.settledBM
+			}
+		}
+	}
 	ts.allDone = allPartsCovered && (rp == nil || (len(rp.hits) == 0 && len(rp.missed) == 0))
 
 	return ts, nil
+}
+
+type partTimeSliceResult struct {
+	p         *part.Part
+	whole     bool
+	settledBM []uint64
+	skipped   int64
+	unsettled bool
 }
 
 // settlePartNoColKeys aggregates a part when every group key (if any) is a
@@ -343,13 +460,7 @@ func (x *execution) settlePartNoColKeys(
 	p *part.Part,
 	lo, hi int64,
 	winBuf *part.WindowBlocksBuf,
-) (res struct {
-	p         *part.Part
-	whole     bool
-	settledBM []uint64
-	skipped   int64
-	unsettled bool
-}, err error) {
+) (res partTimeSliceResult, err error) {
 	a := &w.agg
 	keys := x.q.timeKeys
 	numBlocks := p.NumBlocks()
@@ -556,6 +667,10 @@ func (x *execution) settlePartNoColKeys(
 	if len(keys) == 0 {
 		nSlices, sliceBytes, tsOK := p.TimeSliceWindowInfo(lo, hi)
 		if tsOK && (nSlices <= maxAggTimeSlices || sliceBytes <= maxAggTimeSliceBytes) {
+			if winBuf == nil {
+				winBuf = getWinBuf()
+				defer putWinBuf(winBuf)
+			}
 			okW, werr := p.WindowBlocks(ctx, lo, hi, winBuf)
 			if werr != nil {
 				return res, werr
@@ -609,13 +724,7 @@ func (x *execution) settlePartSortKeyNoTimeKey(
 	winBuf *part.WindowBlocksBuf,
 	keyScratch *[]byte,
 	strScratch *[]byte,
-) (res struct {
-	p         *part.Part
-	whole     bool
-	settledBM []uint64
-	skipped   int64
-	unsettled bool
-}, err error) {
+) (res partTimeSliceResult, err error) {
 	ok, werr := p.WindowBlocks(ctx, lo, hi, winBuf)
 	if werr != nil || !ok {
 		return res, werr
@@ -719,13 +828,7 @@ func (x *execution) settlePartSortKeyWithTimeKey(
 	maxDepth int,
 	keyScratch *[]byte,
 	strScratch *[]byte,
-) (res struct {
-	p         *part.Part
-	whole     bool
-	settledBM []uint64
-	skipped   int64
-	unsettled bool
-}, err error) {
+) (res partTimeSliceResult, err error) {
 	a := &w.agg
 	keys := x.q.timeKeys
 	numBlocks := p.NumBlocks()

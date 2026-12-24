@@ -206,13 +206,9 @@ func (x *execution) cutByTime(w *worker, p *part.Part, b *part.Block) (timeMiss,
 func (a *aggWorker) byTime(p *part.Part, i int, lo, hi int64) (uint64, timeMiss, bool, error) {
 	s, ts := a.s, &a.s.time
 	granule := a.w.q.timeGranule
-	var pw *partTimeWindow
-	useSliceWin := false
-	if granule == 0 && (lo > math.MinInt64 || hi < math.MaxInt64) {
-		pw, useSliceWin = a.w.x.getPartTimeWindow(p, lo, hi)
-	}
+	wantSliceWin := granule == 0 && (lo > math.MinInt64 || hi < math.MaxInt64) && p.HasTimeSlices()
 	var width int64
-	if !useSliceWin {
+	if !wantSliceWin {
 		if granule != 0 {
 			ts.counts, width = p.TimeCounts(i, granule, ts.counts[:0])
 		} else {
@@ -241,37 +237,43 @@ func (a *aggWorker) byTime(p *part.Part, i int, lo, hi int64) (uint64, timeMiss,
 			return 0, missKeys, false, nil
 		}
 	}
-	if useSliceWin {
-		var total uint64
-		decodedTime := false
-		if pw.buf.Has(i) {
-			tb := pw.buf.At(i)
-			if tb.Exact {
-				total = uint64(tb.Rows)
-			} else {
-				var err error
-				total, err = a.w.timesWithin(lo, hi)
-				if err != nil {
-					return 0, missRecord, false, err
+	if wantSliceWin {
+		if pw, ok := a.w.x.getPartTimeWindow(p, lo, hi); ok {
+			var total uint64
+			decodedTime := false
+			if pw.buf.Has(i) {
+				tb := pw.buf.At(i)
+				if tb.Exact {
+					total = uint64(tb.Rows)
+				} else {
+					var err error
+					total, err = a.w.timesWithin(lo, hi)
+					if err != nil {
+						return 0, missRecord, false, err
+					}
+					decodedTime = true
 				}
-				decodedTime = true
 			}
-		}
-		if cs := a.plan.chart; cs != nil && !cs.UseNull && keys[cs.SeriesKey].op == 0 && s.parts[cs.SeriesKey].mode == partNull {
+			if cs := a.plan.chart; cs != nil && !cs.UseNull && keys[cs.SeriesKey].op == 0 && s.parts[cs.SeriesKey].mode == partNull {
+				return total, timeCounted, decodedTime, nil
+			}
+			switch {
+			case total == 0:
+			case len(keys) == 0:
+				a.words[a.plan.rows] += int64(total)
+			default:
+				a.addRows(a.timeKey(nil), total)
+			}
+			if a.groups > a.w.x.limits.TableGroups {
+				a.spill()
+			}
+
 			return total, timeCounted, decodedTime, nil
 		}
-		switch {
-		case total == 0:
-		case len(keys) == 0:
-			a.words[a.plan.rows] += int64(total)
-		default:
-			a.addRows(a.timeKey(nil), total)
+		ts.counts, width = p.NarrowTimeCounts(i, ts.counts[:0])
+		if width == 0 {
+			return 0, missRecord, false, nil
 		}
-		if a.groups > a.w.x.limits.TableGroups {
-			a.spill()
-		}
-
-		return total, timeCounted, decodedTime, nil
 	}
 	if cs := a.plan.chart; cs != nil && !cs.UseNull && keys[cs.SeriesKey].op == 0 && s.parts[cs.SeriesKey].mode == partNull {
 		if lo == math.MinInt64 && hi == math.MaxInt64 {

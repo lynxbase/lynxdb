@@ -72,7 +72,56 @@ func appendTimeCounts(dst []byte, times []int64, minT, maxT int64, s *bucketScra
 	clear(rows)
 	countBuckets(rows, times, lo*width, code)
 
-	return appendTimeCountsFromRows(dst, lo, code, rows, s)
+	// at[c] is where the buckets of width code c start in s.buckets.
+	var at [len(timeWidths) + 1]int
+	b := s.buckets[:0]
+	for k, n := range rows {
+		if n != 0 {
+			b = append(b, TimeCount{Bucket: lo + int64(k), Rows: n})
+		}
+	}
+	for c := code + 1; c < len(timeWidths); c++ {
+		at[c] = len(b)
+		ratio := timeWidths[c] / timeWidths[c-1]
+		for _, n := range b[at[c-1]:at[c]] {
+			bucket := floorDiv(n.Bucket, ratio)
+			if last := len(b) - 1; last >= at[c] && b[last].Bucket == bucket {
+				b[last].Rows += n.Rows
+
+				continue
+			}
+			b = append(b, TimeCount{Bucket: bucket, Rows: n.Rows})
+		}
+	}
+	at[len(timeWidths)] = len(b)
+	s.buckets = b
+
+	var room [binary.MaxVarintLen64]byte
+	for c := len(timeWidths) - 1; c >= code; c-- {
+		buckets := b[at[c]:at[c+1]]
+		if w := timeWidths[c]; buckets[0].Bucket < math.MinInt64/w || buckets[len(buckets)-1].Bucket >= math.MaxInt64/w {
+			continue
+		}
+		// The record is built behind room for its length.
+		start := len(dst) + len(room)
+		record := append(append(dst, room[:]...), byte(c))
+		record = binary.AppendUvarint(record, uint64(len(buckets)))
+		record = binary.AppendUvarint(record, zigzag(buckets[0].Bucket))
+		prev := buckets[0].Bucket
+		for _, n := range buckets {
+			record = binary.AppendUvarint(record, uint64(n.Bucket-prev))
+			record = binary.AppendUvarint(record, uint64(n.Rows))
+			if prev = n.Bucket; len(record)-start > maxTimeCountBytes {
+				break
+			}
+		}
+		if size := len(record) - start; size <= maxTimeCountBytes {
+			head := binary.AppendUvarint(room[:0], uint64(size))
+			dst = append(append(dst, head...), record[start:]...)
+		}
+	}
+
+	return dst
 }
 
 // countBuckets adds every time to rows at its bucket of width code, the

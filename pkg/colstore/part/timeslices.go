@@ -242,54 +242,68 @@ func timeSliceEntryLen(blockDelta, rows uint32, minSec, maxSec uint8) int {
 }
 
 // decodeTimeSlicePayload reads (rows, minSec, maxSec) from buf[pos:] and
-// returns the updated offset, or ok=false if corrupt.
+// returns the updated offset, or ok=false if corrupt. The 1-byte rows=1/2
+// fast path stays below Go's inlining budget.
 func decodeTimeSlicePayload(buf []byte, pos int) (rows uint32, minSec, maxSec uint8, next int, ok bool) {
-	if pos >= len(buf) {
+	if uint(pos) >= uint(len(buf)) {
 		return 0, 0, 0, pos, false
 	}
 	b0 := buf[pos]
+	if b0 < 0x80 {
+		sec := b0 & 0x3F
+		if sec >= 60 {
+			return 0, 0, 0, pos, false
+		}
+
+		return uint32(b0>>6) + 1, sec, sec, pos + 1, true
+	}
+
+	return decodeTimeSlicePayloadMulti(buf, pos, b0)
+}
+
+func decodeTimeSlicePayloadMulti(buf []byte, pos int, b0 byte) (rows uint32, minSec, maxSec uint8, next int, ok bool) {
 	pos++
 	minSec = b0 & 0x3F
 	if minSec >= 60 {
 		return 0, 0, 0, pos, false
 	}
-	switch b0 >> 6 {
-	case 0:
-		return 1, minSec, minSec, pos, true
-	case 1:
-		return 2, minSec, minSec, pos, true
-	case 2:
+	if b0 < 0xC0 {
+		if uint(pos) < uint(len(buf)) && buf[pos] < 0x80 {
+			return uint32(buf[pos]) + 3, minSec, minSec, pos + 1, true
+		}
 		v, n := binary.Uvarint(buf[pos:])
 		if n <= 0 || v > math.MaxUint32-3 {
 			return 0, 0, 0, pos, false
 		}
 
 		return uint32(v) + 3, minSec, minSec, pos + n, true
+	}
+	if uint(pos) >= uint(len(buf)) {
+		return 0, 0, 0, pos, false
+	}
+	b1 := buf[pos]
+	pos++
+	maxSec = b1 & 0x3F
+	if maxSec >= 60 || maxSec <= minSec {
+		return 0, 0, 0, pos, false
+	}
+	switch b1 >> 6 {
+	case 0:
+		return 2, minSec, maxSec, pos, true
+	case 1:
+		return 3, minSec, maxSec, pos, true
+	case 2:
+		return 4, minSec, maxSec, pos, true
 	default:
-		if pos >= len(buf) {
+		if uint(pos) < uint(len(buf)) && buf[pos] < 0x80 {
+			return uint32(buf[pos]) + 5, minSec, maxSec, pos + 1, true
+		}
+		v, n := binary.Uvarint(buf[pos:])
+		if n <= 0 || v > math.MaxUint32-5 {
 			return 0, 0, 0, pos, false
 		}
-		b1 := buf[pos]
-		pos++
-		maxSec = b1 & 0x3F
-		if maxSec >= 60 || maxSec <= minSec {
-			return 0, 0, 0, pos, false
-		}
-		switch b1 >> 6 {
-		case 0:
-			return 2, minSec, maxSec, pos, true
-		case 1:
-			return 3, minSec, maxSec, pos, true
-		case 2:
-			return 4, minSec, maxSec, pos, true
-		default:
-			v, n := binary.Uvarint(buf[pos:])
-			if n <= 0 || v > math.MaxUint32-5 {
-				return 0, 0, 0, pos, false
-			}
 
-			return uint32(v) + 5, minSec, maxSec, pos + n, true
-		}
+		return uint32(v) + 5, minSec, maxSec, pos + n, true
 	}
 }
 
@@ -611,11 +625,21 @@ func (p *Part) WindowBlocks(ctx context.Context, lo, hi int64, dst *WindowBlocks
 		var blk uint64
 		first := true
 		for pos < len(payload) {
-			delta, n := binary.Uvarint(payload[pos:])
-			if n <= 0 || (!first && delta == 0) {
+			var delta uint64
+			if b := payload[pos]; b < 0x80 {
+				delta = uint64(b)
+				pos++
+			} else {
+				var n int
+				delta, n = binary.Uvarint(payload[pos:])
+				if n <= 0 {
+					return false, ErrCorrupt
+				}
+				pos += n
+			}
+			if !first && delta == 0 {
 				return false, ErrCorrupt
 			}
-			pos += n
 			if first {
 				blk = delta
 				first = false
@@ -628,11 +652,28 @@ func (p *Part) WindowBlocks(ctx context.Context, lo, hi int64, dst *WindowBlocks
 			if blk >= nBlk {
 				return false, ErrCorrupt
 			}
-			rows, minSec, maxSec, nextPos, ok := decodeTimeSlicePayload(payload, pos)
-			if !ok {
+			var rows uint32
+			var minSec, maxSec uint8
+			if uint(pos) >= uint(len(payload)) {
 				return false, ErrCorrupt
 			}
-			pos = nextPos
+			if b0 := payload[pos]; b0 < 0x80 {
+				sec := b0 & 0x3F
+				if sec >= 60 {
+					return false, ErrCorrupt
+				}
+				rows = uint32(b0>>6) + 1
+				minSec, maxSec = sec, sec
+				pos++
+			} else {
+				var nextPos int
+				var ok bool
+				rows, minSec, maxSec, nextPos, ok = decodeTimeSlicePayloadMulti(payload, pos, b0)
+				if !ok {
+					return false, ErrCorrupt
+				}
+				pos = nextPos
+			}
 			eLo := mStart + int64(minSec)*secondNanos
 			eHi := mStart + int64(maxSec+1)*secondNanos - 1
 			if interior {
@@ -726,11 +767,21 @@ func (p *Part) ForEachTimeSlice(ctx context.Context, lo, hi int64, fn func(minut
 		var blk uint64
 		first := true
 		for pos < len(payload) {
-			delta, n := binary.Uvarint(payload[pos:])
-			if n <= 0 || (!first && delta == 0) {
+			var delta uint64
+			if b := payload[pos]; b < 0x80 {
+				delta = uint64(b)
+				pos++
+			} else {
+				var n int
+				delta, n = binary.Uvarint(payload[pos:])
+				if n <= 0 {
+					return false, ErrCorrupt
+				}
+				pos += n
+			}
+			if !first && delta == 0 {
 				return false, ErrCorrupt
 			}
-			pos += n
 			if first {
 				blk = delta
 				first = false
@@ -743,11 +794,28 @@ func (p *Part) ForEachTimeSlice(ctx context.Context, lo, hi int64, fn func(minut
 			if blk >= nBlk {
 				return false, ErrCorrupt
 			}
-			rows, minSec, maxSec, nextPos, ok := decodeTimeSlicePayload(payload, pos)
-			if !ok {
+			var rows uint32
+			var minSec, maxSec uint8
+			if uint(pos) >= uint(len(payload)) {
 				return false, ErrCorrupt
 			}
-			pos = nextPos
+			if b0 := payload[pos]; b0 < 0x80 {
+				sec := b0 & 0x3F
+				if sec >= 60 {
+					return false, ErrCorrupt
+				}
+				rows = uint32(b0>>6) + 1
+				minSec, maxSec = sec, sec
+				pos++
+			} else {
+				var nextPos int
+				var ok bool
+				rows, minSec, maxSec, nextPos, ok = decodeTimeSlicePayloadMulti(payload, pos, b0)
+				if !ok {
+					return false, ErrCorrupt
+				}
+				pos = nextPos
+			}
 			if !fn(m, uint32(blk), rows, minSec, maxSec) {
 				return true, nil
 			}
@@ -1512,10 +1580,19 @@ func (w *Writer) buildTimeSlicesGeneral() (body []byte, minutes []int64, sliceLe
 // countMinuteSecBuckets counts rows and 1-second [minSec, maxSec] bounds per
 // UTC minute in a single pass over times, where base <= t for every t in times.
 func countMinuteSecBuckets(rows []uint32, secMin, secMax []uint8, times []int64, base int64) {
+	if len(rows) == 0 {
+		return
+	}
+	// Prove equal lengths to eliminate redundant bounds checks on secMin/secMax.
+	secMin = secMin[:len(rows):len(rows)]
+	secMax = secMax[:len(rows):len(rows)]
 	for _, t := range times {
 		secTotal := uint64(t-base) / uint64(secondNanos)
 		m := secTotal / 60
 		sec := uint8(secTotal - m*60)
+		if m >= uint64(len(rows)) {
+			continue
+		}
 		if rows[m] == 0 {
 			rows[m] = 1
 			secMin[m] = sec
