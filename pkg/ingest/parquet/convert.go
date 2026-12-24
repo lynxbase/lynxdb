@@ -3,54 +3,53 @@ package parquet
 import (
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"math"
 	"math/big"
 	"strconv"
-	"unicode/utf8"
 
 	"github.com/lynxbase/parquet-go/deprecated"
 	"github.com/lynxbase/parquet-go/format"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
+	"github.com/lynxbase/lynxdb/pkg/lake/parquetpage"
 	"github.com/lynxbase/lynxdb/pkg/timestamp"
 )
 
 // op is how the values of a leaf become the values of a field.
-type op uint8
+type op = parquetpage.Op
 
 const (
-	opNull op = iota // a column of the NULL logical type holds no value
-	opInt32
-	opUint32
-	opInt64
-	opUint64
-	opFloat32
-	opFloat64
-	opFloat16
-	opBool
-	opString // text as it is: STRING, ENUM and JSON
-	opHex    // binary as lowercase hex
-	opUTF8   // binary as UTF-8 text, invalid bytes replaced
-	opUUID
-	opTimestamp // an INT64 count of unit
-	opInt96     // a legacy INT96 timestamp
-	opDate      // an INT32 count of days
-	opTime      // a time of day, a count of unit
-	opDecimal
+	opNull      = parquetpage.OpNull
+	opInt32     = parquetpage.OpInt32
+	opUint32    = parquetpage.OpUint32
+	opInt64     = parquetpage.OpInt64
+	opUint64    = parquetpage.OpUint64
+	opFloat32   = parquetpage.OpFloat32
+	opFloat64   = parquetpage.OpFloat64
+	opFloat16   = parquetpage.OpFloat16
+	opBool      = parquetpage.OpBool
+	opString    = parquetpage.OpString
+	opHex       = parquetpage.OpHex
+	opUTF8      = parquetpage.OpUTF8
+	opUUID      = parquetpage.OpUUID
+	opTimestamp = parquetpage.OpTimestamp
+	opInt96     = parquetpage.OpInt96
+	opDate      = parquetpage.OpDate
+	opTime      = parquetpage.OpTime
+	opDecimal   = parquetpage.OpDecimal
 )
 
 // out is the kind of value a conversion gives.
-type out uint8
+type out = parquetpage.OutKind
 
 const (
-	outInt out = iota
-	outFloat
-	outBool
-	outText
-	// outNumber is an integer that may not fit int64: an int, or the
-	// digits of a larger one.
-	outNumber
+	outInt    = parquetpage.OutInt
+	outFloat  = parquetpage.OutFloat
+	outBool   = parquetpage.OutBool
+	outText   = parquetpage.OutText
+	outNumber = parquetpage.OutNumber
 )
 
 // conversion describes the values of a leaf.
@@ -69,158 +68,24 @@ type conversion struct {
 func (c conversion) isTime() bool { return c.op == opTimestamp || c.op == opInt96 }
 
 func conversionOf(e *format.SchemaElement, binaryAsString bool) (conversion, error) {
-	if !e.Type.Valid {
-		return conversion{}, fmt.Errorf("%w: leaf %s has no type", ErrSchema, e.Name)
-	}
-	c := conversion{physical: e.Type.V}
-	conv := deprecated.ConvertedType(-1)
-	if e.ConvertedType.Valid {
-		conv = e.ConvertedType.V
-	}
-	switch lt := e.LogicalType.Value.(type) {
-	case *format.NullType:
-		return conversion{op: opNull}, nil
-	case *format.StringType, *format.EnumType, *format.JsonType:
-		c.op = opString
-	case *format.BsonType, *format.GeometryType, *format.GeographyType:
-		// Binary of a known kind stays hex, read as text or not.
-		c.op = opHex
-	case *format.UUIDType:
-		c.op = opUUID
-	case *format.Float16Type:
-		c.op = opFloat16
-	case *format.TimestampType:
-		c.op, c.unit = opTimestamp, unitNanos(&lt.Unit)
-	case *format.TimeType:
-		c.op, c.unit = opTime, unitNanos(&lt.Unit)
-	case *format.DateType:
-		c.op = opDate
-	case *format.DecimalType:
-		c.op, c.scale, c.precision = opDecimal, lt.Scale, lt.Precision
-	case *format.IntType:
-		switch {
-		case lt.IsSigned && e.Type.V == format.Int64:
-			c.op = opInt64
-		case lt.IsSigned:
-			c.op = opInt32
-		case e.Type.V == format.Int64:
-			c.op = opUint64
-		default:
-			c.op = opUint32
+	pc, err := parquetpage.ConversionOf(e, binaryAsString)
+	if err != nil {
+		if errors.Is(err, parquetpage.ErrSchema) {
+			return conversion{}, fmt.Errorf("%w: %w", ErrSchema, err)
 		}
-	}
-	if c.op == opNull {
-		switch conv {
-		case deprecated.UTF8, deprecated.Enum, deprecated.Json:
-			c.op = opString
-		case deprecated.Date:
-			c.op = opDate
-		case deprecated.TimeMillis:
-			c.op, c.unit = opTime, 1e6
-		case deprecated.TimeMicros:
-			c.op, c.unit = opTime, 1e3
-		case deprecated.TimestampMillis:
-			c.op, c.unit = opTimestamp, 1e6
-		case deprecated.TimestampMicros:
-			c.op, c.unit = opTimestamp, 1e3
-		case deprecated.Decimal:
-			c.op, c.scale, c.precision = opDecimal, e.Scale.V, e.Precision.V
-		case deprecated.Uint8, deprecated.Uint16, deprecated.Uint32:
-			c.op = opUint32
-		case deprecated.Uint64:
-			c.op = opUint64
-		case deprecated.Bson, deprecated.Interval:
-			c.op = opHex
-		}
-	}
-	if c.op == opNull {
-		switch e.Type.V {
-		case format.Boolean:
-			c.op = opBool
-		case format.Int32:
-			c.op = opInt32
-		case format.Int64:
-			c.op = opInt64
-		case format.Int96:
-			c.op = opInt96
-		case format.Float:
-			c.op = opFloat32
-		case format.Double:
-			c.op = opFloat64
-		case format.ByteArray, format.FixedLenByteArray:
-			c.op = opHex
-			if binaryAsString {
-				c.op = opUTF8
-			}
-		}
-	}
-	if err := c.check(e); err != nil {
+
 		return conversion{}, err
 	}
-	c.out = c.outKind()
 
-	return c, nil
+	return conversion{
+		op:        pc.Op,
+		out:       pc.Out,
+		physical:  pc.Physical,
+		unit:      pc.Unit,
+		scale:     pc.Scale,
+		precision: pc.Precision,
+	}, nil
 }
-
-func unitNanos(u *format.TimeUnit) int64 {
-	if u.Value == nil {
-		return 1e3
-	}
-
-	return int64(u.Value.Duration())
-}
-
-// check refuses an annotation on a physical type that cannot hold it.
-func (c conversion) check(e *format.SchemaElement) error {
-	ok := true
-	switch c.op {
-	case opInt32, opUint32, opDate:
-		ok = c.physical == format.Int32
-	case opInt64, opUint64, opTimestamp:
-		ok = c.physical == format.Int64
-	case opTime:
-		ok = c.physical == format.Int32 || c.physical == format.Int64
-	case opString, opHex, opUTF8:
-		ok = c.physical == format.ByteArray || c.physical == format.FixedLenByteArray
-	case opUUID:
-		ok = c.physical == format.FixedLenByteArray && e.TypeLength.V == 16
-	case opFloat16:
-		ok = c.physical == format.FixedLenByteArray && e.TypeLength.V == 2
-	case opDecimal:
-		ok = c.physical == format.Int32 || c.physical == format.Int64 || c.physical == format.ByteArray || c.physical == format.FixedLenByteArray
-	}
-	if !ok {
-		return fmt.Errorf("%w: column %s has a %v annotation on %v values", ErrSchema, e.Name, e.LogicalType.String(), c.physical)
-	}
-
-	return nil
-}
-
-func (c conversion) outKind() out {
-	switch c.op {
-	case opInt32, opUint32, opInt64:
-		return outInt
-	case opUint64:
-		return outNumber
-	case opFloat32, opFloat64, opFloat16:
-		return outFloat
-	case opBool:
-		return outBool
-	case opDecimal:
-		switch {
-		case c.scale == 0:
-			return outNumber
-		case c.precision <= maxFloatDigits:
-			return outFloat
-		}
-	}
-
-	return outText
-}
-
-// maxFloatDigits is the most decimal digits that a float64 keeps: a decimal
-// of more becomes text, every digit kept.
-const maxFloatDigits = 15
 
 // values are the values of a page, or of a dictionary, after conversion:
 // value i is ints[i], floats[i] or bools[i], or the text data[offs[i]:
@@ -316,7 +181,7 @@ func (c *conversion) convert(v *values, r *raw, n int) error {
 	case opFloat16:
 		v.floats = grow(v.floats, n)
 		for i := range n {
-			v.floats[i] = halfFloat(binary.LittleEndian.Uint16(r.data[2*i:]))
+			v.floats[i] = parquetpage.HalfFloat(binary.LittleEndian.Uint16(r.data[2*i:]))
 		}
 	case opBool:
 		v.bools = grow(v.bools, n)
@@ -371,16 +236,16 @@ func (c *conversion) appendText(dst []byte, r *raw, i int) []byte {
 	case opHex:
 		return hex.AppendEncode(dst, r.bytesAt(i))
 	case opUTF8:
-		return appendValidUTF8(dst, r.bytesAt(i))
+		return parquetpage.AppendValidUTF8(dst, r.bytesAt(i))
 	case opUUID:
-		return appendUUID(dst, r.bytesAt(i))
+		return parquetpage.AppendUUID(dst, r.bytesAt(i))
 	case opTimestamp:
 		perSec := 1e9 / c.unit
-		secs, steps := floorDiv(r.i64[i], perSec)
+		secs, steps := parquetpage.FloorDiv(r.i64[i], perSec)
 
 		return timestamp.AppendUnixRFC3339(dst, secs, steps*c.unit)
 	case opInt96:
-		secs, frac := int96Seconds(r.i96[i])
+		secs, frac := parquetpage.Int96Seconds(r.i96[i])
 
 		return timestamp.AppendUnixRFC3339(dst, secs, frac)
 	case opDate:
@@ -393,9 +258,9 @@ func (c *conversion) appendText(dst []byte, r *raw, i int) []byte {
 			v = r.i64[i]
 		}
 
-		t, _ := scaled(v, c.unit)
+		t, _ := parquetpage.ScaledNanos(v, c.unit)
 
-		return appendTimeOfDay(dst, t)
+		return parquetpage.AppendTimeOfDay(dst, t)
 	}
 
 	return dst
@@ -414,17 +279,17 @@ func (c *conversion) nanos(v *values, r *raw, n int) bool {
 	switch c.op {
 	case opTimestamp:
 		for i, x := range r.i64[:n] {
-			t, ok := scaled(x, c.unit)
+			t, ok := parquetpage.ScaledNanos(x, c.unit)
 			v.ints[i], v.bools[i] = t, bit(ok)
 		}
 	case opInt96:
 		for i, x := range r.i96[:n] {
-			t, ok := int96Nanos(x)
+			t, ok := parquetpage.Int96Nanos(x)
 			v.ints[i], v.bools[i] = t, bit(ok)
 		}
 	case opDate:
 		for i, x := range r.i32[:n] {
-			t, ok := scaled(int64(x), 86400e9)
+			t, ok := parquetpage.ScaledNanos(int64(x), 86400e9)
 			v.ints[i], v.bools[i] = t, bit(ok)
 		}
 	}
@@ -445,27 +310,6 @@ func (c *conversion) timeUnit() (int64, bool) {
 	}
 
 	return 0, false
-}
-
-// scaled returns v steps of unit nanoseconds, and false when that is
-// beyond the nanoseconds an int64 holds.
-func scaled(v, unit int64) (int64, bool) {
-	if v > math.MaxInt64/unit || v < math.MinInt64/unit {
-		return 0, false
-	}
-
-	return v * unit, true
-}
-
-// floorDiv returns the quotient of a and b rounded down and the remainder,
-// which is not negative.
-func floorDiv(a, b int64) (int64, int64) {
-	q, r := a/b, a%b
-	if r < 0 {
-		q, r = q-1, r+b
-	}
-
-	return q, r
 }
 
 // convertTimes sets v.ints to the times of the n values of r in unix
@@ -511,108 +355,6 @@ func bit(ok bool) uint8 {
 	return 0
 }
 
-// int96Seconds returns the time of a legacy INT96 timestamp, nanoseconds
-// of the day and then the Julian day, as seconds and nanoseconds since the
-// Unix epoch.
-func int96Seconds(v deprecated.Int96) (secs, frac int64) {
-	const unixJulianDay = 2440588
-	nanos := int64(v[1])<<32 | int64(v[0])
-	secs, frac = floorDiv(nanos, 1e9)
-
-	return (int64(v[2])-unixJulianDay)*86400 + secs, frac
-}
-
-// int96Nanos returns the time of a legacy INT96 timestamp in nanoseconds,
-// and false when it is beyond them.
-func int96Nanos(v deprecated.Int96) (int64, bool) {
-	secs, frac := int96Seconds(v)
-	t, ok := scaled(secs, 1e9)
-	if !ok || t > math.MaxInt64-frac {
-		return 0, false
-	}
-
-	return t + frac, true
-}
-
-func appendTimeOfDay(dst []byte, nanos int64) []byte {
-	if nanos < 0 || nanos >= 86400e9 {
-		return strconv.AppendInt(dst, nanos, 10)
-	}
-	secs := nanos / 1e9
-	two := func(dst []byte, v int64) []byte { return append(dst, byte('0'+v/10), byte('0'+v%10)) }
-	dst = two(dst, secs/3600)
-	dst = two(append(dst, ':'), secs/60%60)
-	dst = two(append(dst, ':'), secs%60)
-	if frac := nanos % 1e9; frac != 0 {
-		var digits [9]byte
-		for i := 8; i >= 0; i-- {
-			digits[i] = byte('0' + frac%10)
-			frac /= 10
-		}
-		n := 9
-		for digits[n-1] == '0' {
-			n--
-		}
-		dst = append(append(dst, '.'), digits[:n]...)
-	}
-
-	return dst
-}
-
-func appendUUID(dst, b []byte) []byte {
-	var buf [36]byte
-	hex.Encode(buf[0:8], b[0:4])
-	buf[8] = '-'
-	hex.Encode(buf[9:13], b[4:6])
-	buf[13] = '-'
-	hex.Encode(buf[14:18], b[6:8])
-	buf[18] = '-'
-	hex.Encode(buf[19:23], b[8:10])
-	buf[23] = '-'
-	hex.Encode(buf[24:], b[10:16])
-
-	return append(dst, buf[:]...)
-}
-
-// appendValidUTF8 appends b with every byte that is not part of a valid
-// UTF-8 sequence replaced by U+FFFD.
-func appendValidUTF8(dst, b []byte) []byte {
-	if utf8.Valid(b) {
-		return append(dst, b...)
-	}
-	for len(b) > 0 {
-		r, size := utf8.DecodeRune(b)
-		if r == utf8.RuneError && size == 1 {
-			dst = append(dst, "�"...)
-		} else {
-			dst = append(dst, b[:size]...)
-		}
-		b = b[size:]
-	}
-
-	return dst
-}
-
-func halfFloat(h uint16) float64 {
-	sign := 1.0
-	if h&0x8000 != 0 {
-		sign = -1
-	}
-	exp, frac := int(h>>10&0x1F), float64(h&0x3FF)
-	switch exp {
-	case 0:
-		return sign * math.Ldexp(frac, -24)
-	case 0x1F:
-		if frac != 0 {
-			return math.NaN()
-		}
-
-		return math.Inf(int(sign))
-	}
-
-	return sign * math.Ldexp(1024+frac, exp-25)
-}
-
 // decimals converts the decimals of r: those without a fraction are
 // integers, as JSON stores them, those of at most maxFloatDigits digits
 // floats, and longer ones text with every digit.
@@ -640,7 +382,7 @@ func (c *conversion) decimals(v *values, r *raw, n int) error {
 			if len(b) > 16 {
 				return fmt.Errorf("parquet: decimal of %d bytes", len(b))
 			}
-			small, fits = twosComplement(b, &scratch)
+			small, fits = parquetpage.TwosComplement(b, &scratch)
 		}
 		switch c.out {
 		case outNumber:
@@ -657,78 +399,12 @@ func (c *conversion) decimals(v *values, r *raw, n int) error {
 			if fits {
 				scratch.SetInt64(small)
 			}
-			v.data = appendScaled(v.data, &scratch, int(c.scale))
+			v.data = parquetpage.AppendScaledDecimal(v.data, &scratch, int(c.scale))
 			v.offs = append(v.offs, uint32(len(v.data)))
 		}
 	}
 
 	return nil
-}
-
-// twosComplement reads a big-endian two's complement integer: as an int64
-// when it fits, else into x.
-func twosComplement(b []byte, x *big.Int) (int64, bool) {
-	neg := len(b) > 0 && b[0]&0x80 != 0
-	skip := 0
-	for skip < len(b)-1 {
-		lead := b[skip]
-		if !(lead == 0 && b[skip+1]&0x80 == 0) && !(lead == 0xFF && b[skip+1]&0x80 != 0) {
-			break
-		}
-		skip++
-	}
-	b = b[skip:]
-	if len(b) <= 8 {
-		var v int64
-		if neg {
-			v = -1
-		}
-		for _, d := range b {
-			v = v<<8 | int64(d)
-		}
-
-		return v, true
-	}
-	x.SetBytes(b)
-	if neg {
-		var full big.Int
-		full.Lsh(big.NewInt(1), uint(8*len(b)))
-		x.Sub(x, &full)
-	}
-
-	return 0, false
-}
-
-// appendScaled appends the decimal text of x scaled down by scale digits.
-func appendScaled(dst []byte, x *big.Int, scale int) []byte {
-	start := len(dst)
-	dst = x.Append(dst, 10)
-	if scale <= 0 {
-		return dst
-	}
-	digits := dst[start:]
-	neg := len(digits) > 0 && digits[0] == '-'
-	if neg {
-		digits = digits[1:]
-	}
-	var buf []byte
-	if pad := scale + 1 - len(digits); pad > 0 {
-		buf = make([]byte, 0, pad+len(digits))
-		for range pad {
-			buf = append(buf, '0')
-		}
-		buf = append(buf, digits...)
-	} else {
-		buf = append([]byte(nil), digits...)
-	}
-	dst = dst[:start]
-	if neg {
-		dst = append(dst, '-')
-	}
-	dst = append(dst, buf[:len(buf)-scale]...)
-	dst = append(dst, '.')
-
-	return append(dst, buf[len(buf)-scale:]...)
 }
 
 func grow[T any](s []T, n int) []T {

@@ -3,20 +3,27 @@
 package parquet
 
 import (
+	"bytes"
 	"context"
+	"fmt"
+	"math"
 	"os"
 	"runtime"
 	"runtime/metrics"
 	"runtime/pprof"
 	"slices"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
+	pq "github.com/lynxbase/parquet-go"
+
 	"github.com/lynxbase/lynxdb/pkg/colstore"
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
+	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
 	"github.com/lynxbase/lynxdb/pkg/config"
 )
 
@@ -230,4 +237,87 @@ func processCPU() time.Duration {
 	syscall.Getrusage(syscall.RUSAGE_SELF, &ru)
 
 	return time.Duration(ru.Utime.Nano() + ru.Stime.Nano())
+}
+
+type discardSink struct {
+	pool sync.Pool
+}
+
+func newDiscardSink() *discardSink {
+	s := &discardSink{}
+	s.pool.New = func() any { return shred.NewBatch(shred.Options{}) }
+
+	return s
+}
+
+func (s *discardSink) Batch() *shred.Batch {
+	b := s.pool.Get().(*shred.Batch)
+	b.Reset()
+
+	return b
+}
+
+func (s *discardSink) Put(b *shred.Batch) error {
+	s.pool.Put(b)
+
+	return nil
+}
+
+// BenchmarkLoadParquet measures end-to-end sequential Parquet ingestion
+// throughput and allocations through Read.
+func BenchmarkLoadParquet(b *testing.B) {
+	type row struct {
+		Timestamp int64   `parquet:"ts,timestamp(microsecond)"`
+		Service   string  `parquet:"service,dict"`
+		Severity  string  `parquet:"severity,dict"`
+		Status    int32   `parquet:"status"`
+		Latency   float64 `parquet:"latency_ms"`
+		Body      string  `parquet:"body"`
+	}
+	const numRows = 50_000
+	var buf bytes.Buffer
+	w := pq.NewGenericWriter[row](&buf,
+		pq.Compression(&pq.Zstd),
+		pq.PageBufferSize(64<<10),
+	)
+	services := []string{"checkout", "payments", "auth", "inventory", "shipping", "gateway"}
+	severities := []string{"INFO", "WARN", "ERROR", "DEBUG"}
+	batch := make([]row, 4096)
+	baseTS := int64(1_700_000_000_000_000)
+	for written := 0; written < numRows; {
+		n := min(len(batch), numRows-written)
+		for i := range n {
+			r := written + i
+			batch[i] = row{
+				Timestamp: baseTS + int64(r)*1000,
+				Service:   services[r%len(services)],
+				Severity:  severities[r%len(severities)],
+				Status:    int32(200 + r%5),
+				Latency:   float64(r%500) * 0.25,
+				Body:      fmt.Sprintf("handled http request trace=%016x path=/api/v1/orders/%04d ok", r*2654435761, r%1000),
+			}
+		}
+		if _, err := w.Write(batch[:n]); err != nil {
+			b.Fatal(err)
+		}
+		written += n
+	}
+	if err := w.Close(); err != nil {
+		b.Fatal(err)
+	}
+	raw := buf.Bytes()
+	sink := newDiscardSink()
+	opts := Options{
+		TimeFields: []string{"ts"},
+		Since:      math.MinInt64,
+		Workers:    1,
+	}
+
+	b.SetBytes(int64(len(raw)))
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := Read(context.Background(), bytes.NewReader(raw), int64(len(raw)), opts, sink); err != nil {
+			b.Fatal(err)
+		}
+	}
 }
