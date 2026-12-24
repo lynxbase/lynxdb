@@ -112,16 +112,34 @@ func (a *arena) reset() {
 	*a = arena{}
 }
 
-// chunkCap picks an overflow chunk capacity that scales with query token count
-// so wide queries like ClickBench Q30 allocate one chunk per node kind instead
-// of many tiny chunks.
+// stmtHeader packs the root statement structs for wide queries (> 128 tokens)
+// that skip the inline querySlab so they don't pay 4 tiny allocations for
+// QueryStmt, SelectBody, TableRef, and TableName.
+type stmtHeader struct {
+	stmt       ast.QueryStmt
+	body       ast.SelectBody
+	tableRefs  [2]ast.TableRef
+	tableNames [2]ast.TableName
+}
+
+func (a *arena) initWideQuery(tokCount int) {
+	h := new(stmtHeader)
+	a.stmtSlot = &h.stmt
+	a.bodySlot = &h.body
+	a.tableRefs = h.tableRefs[:0]
+	a.tableNames = h.tableNames[:0]
+	a.tokHint = tokCount
+}
+
+// chunkCap picks a chunk capacity scaled to the query token count so wide
+// queries like ClickBench Q30 allocate one tight chunk per node kind.
 func (a *arena) chunkCap(curCap, minCap int) int {
 	c := max(curCap*2, minCap)
-	if est := a.tokHint / 6; est > c {
+	if est := a.tokHint/7 + 8; est > c {
 		c = est
 	}
-	if c > 256 {
-		c = 256
+	if c > 128 {
+		c = 128
 	}
 	return c
 }
@@ -274,7 +292,9 @@ func (a *arena) allocTableRefs(n int) []ast.TableRef {
 }
 
 type parser struct {
-	toks         []lexer.Token
+	src          string
+	toks         []lexer.CompactToken
+	unescaped    []string
 	selScratch   []ast.SelectItem
 	exprScratch  []ast.Expr
 	orderScratch []ast.OrderItem
@@ -286,30 +306,51 @@ type parser struct {
 var parserPool = sync.Pool{New: func() any { return new(parser) }}
 
 func (p *parser) release() {
-	clear(p.toks)
+	// p.toks is pointer-free ([]lexer.CompactToken), so resetting length to 0
+	// requires zero memory clearing and zero GC write barriers.
 	if cap(p.toks) > maxPooledTokens {
 		p.toks = nil
+	} else {
+		p.toks = p.toks[:0]
 	}
-	p.toks = p.toks[:0]
 
-	clear(p.selScratch)
+	if len(p.unescaped) > 0 {
+		clear(p.unescaped)
+		if cap(p.unescaped) > maxPooledScratch {
+			p.unescaped = nil
+		} else {
+			p.unescaped = p.unescaped[:0]
+		}
+	}
+
+	if len(p.selScratch) > 0 {
+		clear(p.selScratch)
+	}
 	if cap(p.selScratch) > maxPooledScratch {
 		p.selScratch = nil
+	} else {
+		p.selScratch = p.selScratch[:0]
 	}
-	p.selScratch = p.selScratch[:0]
 
-	clear(p.exprScratch)
+	if len(p.exprScratch) > 0 {
+		clear(p.exprScratch)
+	}
 	if cap(p.exprScratch) > maxPooledScratch {
 		p.exprScratch = nil
+	} else {
+		p.exprScratch = p.exprScratch[:0]
 	}
-	p.exprScratch = p.exprScratch[:0]
 
-	clear(p.orderScratch)
+	if len(p.orderScratch) > 0 {
+		clear(p.orderScratch)
+	}
 	if cap(p.orderScratch) > maxPooledScratch {
 		p.orderScratch = nil
+	} else {
+		p.orderScratch = p.orderScratch[:0]
 	}
-	p.orderScratch = p.orderScratch[:0]
 
+	p.src = ""
 	p.i = 0
 	p.depth = 0
 	p.arena.reset()
@@ -347,15 +388,21 @@ func runParse[T any](src string, withQuerySlab bool, fn func(*parser) T) (out T,
 		}
 	}
 	p := parserPool.Get().(*parser)
-	toks, lexErrs := lexer.AppendTokensLimit(p.toks[:0], src, MaxTokens)
+	toks, unesc, lexErrs := lexer.AppendCompactTokensLimit(p.toks[:0], p.unescaped[:0], src, MaxTokens)
+	p.src = src
 	p.toks = toks
+	p.unescaped = unesc
 	if len(lexErrs) > 0 {
 		e := lexErrs[0]
 		p.release()
 		return out, &SyntaxError{Pos: e.Pos, End: e.End, Msg: e.Msg}
 	}
 	if withQuerySlab {
-		p.arena.initQuerySlab(len(toks))
+		if len(toks) <= 128 {
+			p.arena.initQuerySlab(len(toks))
+		} else {
+			p.arena.initWideQuery(len(toks))
+		}
 	} else {
 		p.arena.tokHint = len(toks)
 	}
@@ -387,9 +434,9 @@ func (p *parser) failDepth() {
 
 func (p *parser) leave() { p.depth-- }
 
-func (p *parser) peek() *lexer.Token { return &p.toks[p.i] }
+func (p *parser) peek() *lexer.CompactToken { return &p.toks[p.i] }
 
-func (p *parser) peekAt(n int) *lexer.Token {
+func (p *parser) peekAt(n int) *lexer.CompactToken {
 	idx := p.i + n
 	if idx < len(p.toks) {
 		return &p.toks[idx]
@@ -397,7 +444,7 @@ func (p *parser) peekAt(n int) *lexer.Token {
 	return &p.toks[len(p.toks)-1]
 }
 
-func (p *parser) next() *lexer.Token {
+func (p *parser) next() *lexer.CompactToken {
 	t := &p.toks[p.i]
 	if t.Kind != lexer.EOF {
 		p.i++
@@ -405,11 +452,19 @@ func (p *parser) next() *lexer.Token {
 	return t
 }
 
+func (p *parser) tokVal(t *lexer.CompactToken) string {
+	return t.Value(p.src, p.unescaped)
+}
+
+func (p *parser) tokRaw(t *lexer.CompactToken) string {
+	return t.Raw(p.src)
+}
+
 func (p *parser) prevEnd() lexer.Pos {
 	if p.i == 0 {
-		return p.toks[0].Pos
+		return p.toks[0].StartPos()
 	}
-	return p.toks[p.i-1].End
+	return p.toks[p.i-1].EndPos()
 }
 
 func (p *parser) at(k lexer.Kind) bool { return p.toks[p.i].Kind == k }
@@ -434,7 +489,7 @@ func (p *parser) acceptKW(kw lexer.Keyword) bool {
 	return false
 }
 
-func (p *parser) expect(k lexer.Kind) *lexer.Token {
+func (p *parser) expect(k lexer.Kind) *lexer.CompactToken {
 	t := &p.toks[p.i]
 	if t.Kind != k {
 		p.failExpectedKind(k)
@@ -450,7 +505,7 @@ func (p *parser) failExpectedKind(k lexer.Kind) {
 	p.fail(p.peek(), "", k.String())
 }
 
-func (p *parser) expectKW(kw lexer.Keyword) *lexer.Token {
+func (p *parser) expectKW(kw lexer.Keyword) *lexer.CompactToken {
 	t := &p.toks[p.i]
 	if t.KW != kw {
 		p.failExpectedKW(kw)
@@ -465,23 +520,23 @@ func (p *parser) failExpectedKW(kw lexer.Keyword) {
 	name := kw.String()
 	hint := ""
 	if t.Kind == lexer.Ident && !t.Quoted {
-		hint = formatHint(t.Raw, []string{name})
+		hint = formatHint(p.tokRaw(t), []string{name})
 	}
 	p.failHint(t, "", hint, name)
 }
 
-func (p *parser) fail(t *lexer.Token, msg string, expected ...string) {
+func (p *parser) fail(t *lexer.CompactToken, msg string, expected ...string) {
 	p.failHint(t, msg, "", expected...)
 }
 
-func (p *parser) failHint(t *lexer.Token, msg, hint string, expected ...string) {
-	found := describeToken(t)
+func (p *parser) failHint(t *lexer.CompactToken, msg, hint string, expected ...string) {
+	found := p.describeToken(t)
 	if msg == "" {
 		msg = "unexpected " + found
 	}
 	panic(bailout{&SyntaxError{
-		Pos:      t.Pos,
-		End:      t.End,
+		Pos:      t.StartPos(),
+		End:      t.EndPos(),
 		Msg:      msg,
 		Hint:     hint,
 		Expected: expected,
@@ -489,14 +544,14 @@ func (p *parser) failHint(t *lexer.Token, msg, hint string, expected ...string) 
 	}})
 }
 
-func describeToken(t *lexer.Token) string {
+func (p *parser) describeToken(t *lexer.CompactToken) string {
 	switch t.Kind {
 	case lexer.EOF:
 		return "end of query"
 	case lexer.String:
-		return "string " + strconv.Quote(t.Value)
+		return "string " + strconv.Quote(p.tokVal(t))
 	default:
-		return strconv.Quote(t.Raw)
+		return strconv.Quote(p.tokRaw(t))
 	}
 }
 
@@ -539,7 +594,7 @@ func (p *parser) parseStatement() ast.Statement {
 		}
 		hint := ""
 		if t.Kind == lexer.Ident && !t.Quoted {
-			hint = formatHint(t.Raw, clauseKeywords)
+			hint = formatHint(p.tokRaw(t), clauseKeywords)
 		}
 		p.failHint(t, "", hint, "end of query")
 	}
@@ -563,7 +618,7 @@ func (p *parser) parseTopStatement() ast.Statement {
 	default:
 		hint := ""
 		if t.Kind == lexer.Ident && !t.Quoted {
-			hint = formatHint(t.Raw, statementKeywords)
+			hint = formatHint(p.tokRaw(t), statementKeywords)
 		}
 		p.failHint(t, "", hint, "SELECT", "WITH", "EXPLAIN", "DESCRIBE", "SHOW")
 		return nil

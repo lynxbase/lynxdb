@@ -806,7 +806,7 @@ func AppendTokens(dst []Token, src string) ([]Token, []*Error) {
 // AppendTokensLimit appends the tokens of src to dst, aborting with a lexical
 // error if more than maxTokens non-EOF tokens are encountered.
 func AppendTokensLimit(dst []Token, src string, maxTokens int) ([]Token, []*Error) {
-	est := len(src)/4 + 8
+	est := len(src)/3 + 16
 	if maxTokens > 0 && est > maxTokens+1 {
 		est = maxTokens + 1
 	}
@@ -816,72 +816,196 @@ func AppendTokensLimit(dst []Token, src string, maxTokens int) ([]Token, []*Erro
 		dst = grown
 	}
 	base := len(dst)
-	l := scanner{
-		src:       src,
-		base:      base,
-		line:      1,
-		col:       1,
-		toks:      dst,
-		maxTokens: maxTokens,
-	}
+	toks := dst
 	n := len(src)
+	off := 0
+	line := 1
+	col := 1
+	var errs []*Error
+
 	for {
-		// Fast inline ASCII whitespace skip (handles >95% of inter-token gaps).
-		for l.off < n {
-			c := src[l.off]
-			if c == ' ' || c == '\t' {
-				l.off++
-				l.col++
+		// Fast ASCII whitespace skip: all SQL tokens start with bytes > ' '.
+		for off < n {
+			c := src[off]
+			if c > ' ' {
+				break
+			}
+			if c == ' ' || c == '\t' || c == '\r' || c == '\f' || c == '\v' {
+				off++
+				col++
 				continue
 			}
 			if c == '\n' {
-				l.off++
-				l.line++
-				l.col = 1
-				continue
-			}
-			if c == '\r' || c == '\f' || c == '\v' {
-				l.off++
-				l.col++
-				continue
-			}
-			if (c == '-' && l.off+1 < n && src[l.off+1] == '-') ||
-				(c == '/' && l.off+1 < n && src[l.off+1] == '*') {
-				l.skipComments()
+				off++
+				line++
+				col = 1
 				continue
 			}
 			break
 		}
-		if l.off >= n {
-			p := Pos{Offset: l.off, Line: l.line, Col: l.col}
-			l.toks = append(l.toks, Token{Kind: EOF, Pos: p, End: p})
-			return l.toks, l.errs
+		if off >= n {
+			p := Pos{Offset: off, Line: line, Col: col}
+			toks = append(toks, Token{Kind: EOF, Pos: p, End: p})
+			return toks, errs
 		}
-		if l.maxTokens > 0 && len(l.toks)-base >= l.maxTokens {
-			p := Pos{Offset: l.off, Line: l.line, Col: l.col}
-			l.errs = append(l.errs, &Error{
+
+		c := src[off]
+
+		// Handle comments before reserving a token slot.
+		if c == '-' && off+1 < n && src[off+1] == '-' {
+			off += 2
+			col += 2
+			l := scanner{src: src, off: off, line: line, col: col, errs: errs}
+			l.skipLineComment()
+			off, line, col, errs = l.off, l.line, l.col, l.errs
+			continue
+		}
+		if c == '/' && off+1 < n && src[off+1] == '*' {
+			l := scanner{src: src, off: off, line: line, col: col, errs: errs}
+			l.skipBlockComment()
+			off, line, col, errs = l.off, l.line, l.col, l.errs
+			continue
+		}
+
+		if maxTokens > 0 && len(toks)-base >= maxTokens {
+			p := Pos{Offset: off, Line: line, Col: col}
+			errs = append(errs, &Error{
 				Pos: p,
 				End: p,
-				Msg: "query exceeds maximum token limit of " + strconv.Itoa(l.maxTokens),
+				Msg: "query exceeds maximum token limit of " + strconv.Itoa(maxTokens),
 			})
-			l.toks = append(l.toks, Token{Kind: EOF, Pos: p, End: p})
-			return l.toks, l.errs
+			toks = append(toks, Token{Kind: EOF, Pos: p, End: p})
+			return toks, errs
 		}
-		l.toks = append(l.toks, Token{})
-		tok := &l.toks[len(l.toks)-1]
-		l.next(tok)
+
+		// Reserve next slot without zero-copying an 88-byte Token{}.
+		ti := len(toks)
+		if ti == cap(toks) {
+			grown := make([]Token, ti+1, ti*2+16)
+			copy(grown, toks)
+			toks = grown
+		} else {
+			toks = toks[:ti+1]
+		}
+		tok := &toks[ti]
+		start := Pos{Offset: off, Line: line, Col: col}
+		cls := charClass[c]
+
+		if cls&clsIdentStart != 0 {
+			if (c == 'E' || c == 'e') && off+1 < n && src[off+1] == '\'' {
+				l := scanner{src: src, base: base, off: off, line: line, col: col, toks: toks, errs: errs}
+				l.escapeString(tok, start)
+				off, line, col, errs = l.off, l.line, l.col, l.errs
+				continue
+			}
+			i := off + 1
+			for i < n && charClass[src[i]]&clsIdentPart != 0 {
+				i++
+			}
+			col += i - off
+			off = i
+			raw := src[start.Offset:i]
+			tok.Kind = Ident
+			tok.Raw = raw
+			tok.Value = raw
+			tok.Pos = start
+			tok.End = Pos{Offset: i, Line: line, Col: col}
+			tok.Quoted = false
+			tok.KW = lookupKeyword(raw)
+			continue
+		}
+
+		if cls&clsDigit != 0 {
+			i := off + 1
+			for i < n && charClass[src[i]]&clsDigit != 0 {
+				i++
+			}
+			if i >= n || (src[i] != '.' && src[i] != 'e' && src[i] != 'E' &&
+				(c != '0' || i != off+1 || (src[i] != 'x' && src[i] != 'X'))) {
+				col += i - off
+				off = i
+				raw := src[start.Offset:i]
+				tok.Kind = Int
+				tok.Raw = raw
+				tok.Value = raw
+				tok.Pos = start
+				tok.End = Pos{Offset: i, Line: line, Col: col}
+				tok.Quoted = false
+				tok.KW = KWNone
+				continue
+			}
+			l := scanner{src: src, base: base, off: off, line: line, col: col, toks: toks, errs: errs}
+			l.number(tok, start)
+			off, line, col, errs = l.off, l.line, l.col, l.errs
+			continue
+		}
+
+		// Fast path for single-character punctuation that never prefixes a
+		// multi-character operator.
+		if k := pureSinglePunct[c]; k != EOF {
+			off++
+			col++
+			tok.Kind = k
+			tok.Raw = src[start.Offset:off]
+			tok.Value = ""
+			tok.Pos = start
+			tok.End = Pos{Offset: off, Line: line, Col: col}
+			tok.Quoted = false
+			tok.KW = KWNone
+			continue
+		}
+
+		// Fast path for single-line ASCII SQL string literals without escapes.
+		if c == '\'' {
+			body := off + 1
+			i := body
+			fast := false
+			for i < n {
+				sc := src[i]
+				if sc == '\'' {
+					if i+1 < n && src[i+1] == '\'' {
+						break
+					}
+					col += i + 1 - off
+					off = i + 1
+					tok.Kind = String
+					tok.Raw = src[start.Offset:off]
+					tok.Value = src[body:i]
+					tok.Pos = start
+					tok.End = Pos{Offset: off, Line: line, Col: col}
+					tok.Quoted = false
+					tok.KW = KWNone
+					fast = true
+					break
+				}
+				if sc == '\n' || sc >= utf8.RuneSelf {
+					break
+				}
+				i++
+			}
+			if fast {
+				continue
+			}
+			l := scanner{src: src, base: base, off: off, line: line, col: col, toks: toks, errs: errs}
+			l.sqlStringSlow(tok, start)
+			off, line, col, errs = l.off, l.line, l.col, l.errs
+			continue
+		}
+
+		l := scanner{src: src, base: base, off: off, line: line, col: col, toks: toks, errs: errs}
+		l.nextSlow(tok, start)
+		off, line, col, errs = l.off, l.line, l.col, l.errs
 	}
 }
 
 type scanner struct {
-	src       string
-	base      int
-	off       int
-	line      int
-	col       int
-	toks      []Token
-	errs      []*Error
-	maxTokens int
+	src  string
+	base int
+	off  int
+	line int
+	col  int
+	toks []Token
+	errs []*Error
 }
 
 func (l *scanner) pos() Pos {
@@ -907,27 +1031,17 @@ func (l *scanner) emit(tok *Token, kind Kind, start Pos, value string) {
 	tok.Value = value
 	tok.Pos = start
 	tok.End = Pos{Offset: l.off, Line: l.line, Col: l.col}
+	tok.KW = KWNone
 }
 
 func (l *scanner) emitPunct(tok *Token, kind Kind, start Pos) {
 	tok.Kind = kind
 	tok.Raw = l.src[start.Offset:l.off]
+	tok.Value = ""
 	tok.Pos = start
 	tok.End = Pos{Offset: l.off, Line: l.line, Col: l.col}
-}
-
-func (l *scanner) skipComments() {
-	src := l.src
-	n := len(src)
-	if l.off+1 < n && src[l.off] == '-' && src[l.off+1] == '-' {
-		l.off += 2
-		l.col += 2
-		l.skipLineComment()
-		return
-	}
-	if l.off+1 < n && src[l.off] == '/' && src[l.off+1] == '*' {
-		l.skipBlockComment()
-	}
+	tok.Quoted = false
+	tok.KW = KWNone
 }
 
 func (l *scanner) skipLineComment() {
@@ -1028,6 +1142,22 @@ var charClass = func() (t [256]uint8) {
 	return t
 }()
 
+// pureSinglePunct maps characters that are always 1-byte tokens (never prefix
+// a multi-character operator or float).
+var pureSinglePunct = [256]Kind{
+	'(': LParen,
+	')': RParen,
+	'[': LBracket,
+	']': RBracket,
+	',': Comma,
+	';': Semicolon,
+	'?': Question,
+	'+': Plus,
+	'*': Star,
+	'/': Slash,
+	'%': Percent,
+}
+
 var singlePunct = [256]Kind{
 	'(': LParen,
 	')': RParen,
@@ -1048,73 +1178,10 @@ var singlePunct = [256]Kind{
 	'>': Gt,
 }
 
-func (l *scanner) next(tok *Token) {
-	start := Pos{Offset: l.off, Line: l.line, Col: l.col}
+func (l *scanner) nextSlow(tok *Token, start Pos) {
 	src := l.src
 	c := src[l.off]
-	cls := charClass[c]
-
-	if cls&clsIdentStart != 0 {
-		if (c == 'E' || c == 'e') && l.off+1 < len(src) && src[l.off+1] == '\'' {
-			l.escapeString(tok, start)
-			return
-		}
-		n := len(src)
-		i := l.off + 1
-		for i < n && charClass[src[i]]&clsIdentPart != 0 {
-			i++
-		}
-		l.col += i - l.off
-		l.off = i
-		raw := src[start.Offset:i]
-		tok.Kind = Ident
-		tok.Raw = raw
-		tok.Value = raw
-		tok.Pos = start
-		tok.End = Pos{Offset: i, Line: l.line, Col: l.col}
-		tok.KW = lookupKeyword(raw)
-		return
-	}
-
-	if cls&clsDigit != 0 {
-		l.number(tok, start)
-		return
-	}
-
 	switch c {
-	case '(':
-		l.off++
-		l.col++
-		l.emitPunct(tok, LParen, start)
-		return
-	case ')':
-		l.off++
-		l.col++
-		l.emitPunct(tok, RParen, start)
-		return
-	case ',':
-		l.off++
-		l.col++
-		l.emitPunct(tok, Comma, start)
-		return
-	case '+':
-		l.off++
-		l.col++
-		l.emitPunct(tok, Plus, start)
-		return
-	case '*':
-		l.off++
-		l.col++
-		l.emitPunct(tok, Star, start)
-		return
-	case ';':
-		l.off++
-		l.col++
-		l.emitPunct(tok, Semicolon, start)
-		return
-	case '\'':
-		l.sqlString(tok, start)
-		return
 	case '"', '`':
 		l.quotedIdent(tok, c, start)
 		return
@@ -1220,7 +1287,7 @@ func (l *scanner) next(tok *Token) {
 	if c < utf8.RuneSelf {
 		l.advanceASCII(1)
 		l.errs = append(l.errs, &Error{Pos: start, End: l.pos(), Msg: fmt.Sprintf("unexpected character %q", rune(c))})
-		l.emit(tok, Illegal, start, "")
+		l.emitPunct(tok, Illegal, start)
 		return
 	}
 
@@ -1232,7 +1299,7 @@ func (l *scanner) next(tok *Token) {
 	} else {
 		l.errs = append(l.errs, &Error{Pos: start, End: l.pos(), Msg: fmt.Sprintf("unexpected character %q", r)})
 	}
-	l.emit(tok, Illegal, start, "")
+	l.emitPunct(tok, Illegal, start)
 }
 
 func (l *scanner) prevAllowsMember() bool {
@@ -1259,6 +1326,7 @@ func (l *scanner) param(tok *Token, start Pos) {
 			i++
 		}
 		l.advanceASCII(i - l.off)
+		tok.Quoted = false
 		l.emit(tok, Param, start, src[start.Offset+1:l.off])
 		return
 	}
@@ -1267,12 +1335,13 @@ func (l *scanner) param(tok *Token, start Pos) {
 			i++
 		}
 		l.advanceASCII(i - l.off)
+		tok.Quoted = false
 		l.emit(tok, Param, start, src[start.Offset+1:l.off])
 		return
 	}
 	l.advanceASCII(1)
 	l.errs = append(l.errs, &Error{Pos: start, End: l.pos(), Msg: "expected parameter number or name after '$'"})
-	l.emit(tok, Illegal, start, "")
+	l.emitPunct(tok, Illegal, start)
 }
 
 func (l *scanner) number(tok *Token, start Pos) {
@@ -1289,11 +1358,12 @@ func (l *scanner) number(tok *Token, start Pos) {
 		if j == i+2 {
 			l.advanceASCII(2)
 			l.errs = append(l.errs, &Error{Pos: start, End: l.pos(), Msg: "invalid hexadecimal literal"})
-			l.emit(tok, Illegal, start, "")
+			l.emitPunct(tok, Illegal, start)
 			return
 		}
 		l.advanceASCII(j - l.off)
 		raw := src[start.Offset:l.off]
+		tok.Quoted = false
 		l.emit(tok, Int, start, raw)
 		return
 	}
@@ -1328,36 +1398,12 @@ func (l *scanner) number(tok *Token, start Pos) {
 
 	l.advanceASCII(i - l.off)
 	raw := src[start.Offset:l.off]
+	tok.Quoted = false
 	if isFloat {
 		l.emit(tok, Float, start, raw)
 		return
 	}
 	l.emit(tok, Int, start, raw)
-}
-
-// sqlString scans a standard SQL single-quoted string where ” escapes a
-// single quote and backslashes are literal characters.
-func (l *scanner) sqlString(tok *Token, start Pos) {
-	src := l.src
-	n := len(src)
-	body := l.off + 1
-	i := body
-	for i < n {
-		c := src[i]
-		if c == '\'' {
-			if i+1 < n && src[i+1] == '\'' {
-				break
-			}
-			l.advanceASCII(i + 1 - l.off)
-			l.emit(tok, String, start, src[body:i])
-			return
-		}
-		if c == '\n' || c >= utf8.RuneSelf {
-			break
-		}
-		i++
-	}
-	l.sqlStringSlow(tok, start)
 }
 
 func (l *scanner) sqlStringSlow(tok *Token, start Pos) {
@@ -1386,6 +1432,7 @@ func (l *scanner) sqlStringSlow(tok *Token, start Pos) {
 			endBody := l.off
 			l.off++
 			l.col++
+			tok.Quoted = false
 			if !hasEsc {
 				l.emit(tok, String, start, src[body:endBody])
 			} else {
@@ -1428,7 +1475,7 @@ func (l *scanner) sqlStringSlow(tok *Token, start Pos) {
 		l.col++
 	}
 	l.errs = append(l.errs, &Error{Pos: start, End: l.pos(), Msg: "unterminated string literal"})
-	l.emit(tok, Illegal, start, "")
+	l.emitPunct(tok, Illegal, start)
 }
 
 // escapeString scans a PostgreSQL/ClickHouse E'...' string with C-style
@@ -1445,6 +1492,7 @@ func (l *scanner) escapeString(tok *Token, start Pos) {
 		c := src[i]
 		if c == '\'' && (i+1 >= n || src[i+1] != '\'') {
 			l.advanceASCII(i + 1 - l.off)
+			tok.Quoted = false
 			l.emit(tok, String, start, src[body:i])
 			return
 		}
@@ -1466,6 +1514,7 @@ func (l *scanner) escapeString(tok *Token, start Pos) {
 			}
 			l.off++
 			l.col++
+			tok.Quoted = false
 			l.emit(tok, String, start, buf.String())
 			return
 		}
@@ -1579,7 +1628,7 @@ func (l *scanner) escapeString(tok *Token, start Pos) {
 		l.col++
 	}
 	l.errs = append(l.errs, &Error{Pos: start, End: l.pos(), Msg: "unterminated string literal"})
-	l.emit(tok, Illegal, start, "")
+	l.emitPunct(tok, Illegal, start)
 }
 
 func parseHexEscape(s string, maxDigits int) (uint32, int, bool) {
@@ -1710,5 +1759,5 @@ func (l *scanner) quotedIdentSlow(tok *Token, q byte, start Pos) {
 		l.col++
 	}
 	l.errs = append(l.errs, &Error{Pos: start, End: l.pos(), Msg: "unterminated quoted identifier"})
-	l.emit(tok, Illegal, start, "")
+	l.emitPunct(tok, Illegal, start)
 }

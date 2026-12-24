@@ -13,6 +13,7 @@ const (
 	kwMaskTableStopper
 	kwMaskGroupAllEnd
 	kwMaskOrderAllEnd
+	kwMaskCallSuffix
 )
 
 var kwFlags = [128]uint8{
@@ -49,12 +50,15 @@ var kwFlags = [128]uint8{
 	lexer.KWAsc:       kwMaskOrderAllEnd,
 	lexer.KWDesc:      kwMaskOrderAllEnd,
 	lexer.KWNulls:     kwMaskOrderAllEnd,
+	lexer.KWWithin:    kwMaskCallSuffix,
+	lexer.KWFilter:    kwMaskCallSuffix,
+	lexer.KWOver:      kwMaskCallSuffix,
 }
 
 func (p *parser) parseExplain() *ast.ExplainStmt {
 	p.enter()
 	defer p.leave()
-	start := p.next().Pos // EXPLAIN
+	start := p.next().StartPos() // EXPLAIN
 	ex := &ast.ExplainStmt{Start: start}
 
 	if p.accept(lexer.LParen) {
@@ -70,7 +74,7 @@ func (p *parser) parseExplain() *ast.ExplainStmt {
 			case lexer.KWFormat:
 				p.next()
 				ft := p.expect(lexer.Ident)
-				ex.Format = strings.ToLower(ft.Value)
+				ex.Format = strings.ToLower(p.tokVal(ft))
 			default:
 				p.fail(t, "unknown EXPLAIN option", "ANALYZE", "FORMAT")
 			}
@@ -87,7 +91,7 @@ func (p *parser) parseExplain() *ast.ExplainStmt {
 			}
 			if p.acceptKW(lexer.KWFormat) {
 				ft := p.expect(lexer.Ident)
-				ex.Format = strings.ToLower(ft.Value)
+				ex.Format = strings.ToLower(p.tokVal(ft))
 				continue
 			}
 			break
@@ -102,7 +106,7 @@ func (p *parser) parseExplain() *ast.ExplainStmt {
 func (p *parser) parseDescribe() *ast.DescribeStmt {
 	p.enter()
 	defer p.leave()
-	start := p.next().Pos // DESCRIBE or DESC
+	start := p.next().StartPos() // DESCRIBE or DESC
 	p.acceptKW(lexer.KWTable)
 	target := p.parseTableFactor()
 	return &ast.DescribeStmt{
@@ -115,11 +119,11 @@ func (p *parser) parseDescribe() *ast.DescribeStmt {
 func (p *parser) parseShow() *ast.ShowTablesStmt {
 	p.enter()
 	defer p.leave()
-	start := p.next().Pos // SHOW
+	start := p.next().StartPos() // SHOW
 	p.expectKW(lexer.KWTables)
 	like := ""
 	if p.acceptKW(lexer.KWLike) {
-		like = p.expect(lexer.String).Value
+		like = p.tokVal(p.expect(lexer.String))
 	}
 	return &ast.ShowTablesStmt{
 		Like:  like,
@@ -130,7 +134,7 @@ func (p *parser) parseShow() *ast.ShowTablesStmt {
 
 func (p *parser) parseQuery() *ast.QueryStmt {
 	p.enter()
-	start := p.peek().Pos
+	start := p.peek().StartPos()
 	q := p.arena.newQueryStmt()
 	q.Start = start
 
@@ -151,13 +155,13 @@ func (p *parser) parseQuery() *ast.QueryStmt {
 func (p *parser) parseCTEs() []ast.CTEDef {
 	var ctes []ast.CTEDef
 	for {
-		cteStart := p.peek().Pos
-		name := p.expect(lexer.Ident).Value
+		cteStart := p.peek().StartPos()
+		name := p.tokVal(p.expect(lexer.Ident))
 		var cols []string
 		if p.accept(lexer.LParen) {
-			cols = append(cols, p.expect(lexer.Ident).Value)
+			cols = append(cols, p.tokVal(p.expect(lexer.Ident)))
 			for p.accept(lexer.Comma) {
-				cols = append(cols, p.expect(lexer.Ident).Value)
+				cols = append(cols, p.tokVal(p.expect(lexer.Ident)))
 			}
 			p.expect(lexer.RParen)
 		}
@@ -310,15 +314,14 @@ func (p *parser) isOrderByAllEnd(offset int) bool {
 
 func (p *parser) parseSelect() *ast.SelectBody {
 	p.enter()
-	start := p.expectKW(lexer.KWSelect).Pos
+	start := p.expectKW(lexer.KWSelect).StartPos()
 	sel := p.arena.newSelectBody()
 	sel.Start = start
 
 	if p.acceptKW(lexer.KWDistinct) {
 		sel.Distinct = true
 		if p.atKW(lexer.KWOn) && p.peekAt(1).Kind == lexer.LParen {
-			p.next() // ON
-			p.next() // (
+			p.i += 2
 			sel.DistinctOn = p.parseExprList()
 			p.expect(lexer.RParen)
 		}
@@ -337,7 +340,7 @@ func (p *parser) parseSelect() *ast.SelectBody {
 	if p.acceptKW(lexer.KWGroup) {
 		p.expectKW(lexer.KWBy)
 		if p.atKW(lexer.KWAll) && p.isGroupByAllEnd(1) {
-			p.next()
+			p.i++
 			sel.GroupAll = true
 		} else {
 			sel.GroupBy = p.parseExprList()
@@ -372,10 +375,19 @@ func (p *parser) isGroupByAllEnd(offset int) bool {
 func (p *parser) parseSelectList() []ast.SelectItem {
 	base := len(p.selScratch)
 	for {
-		p.selScratch = append(p.selScratch, p.parseSelectItem())
-		if !p.accept(lexer.Comma) {
+		idx := len(p.selScratch)
+		if idx == cap(p.selScratch) {
+			grown := make([]ast.SelectItem, idx+1, max(idx*2, 16))
+			copy(grown, p.selScratch)
+			p.selScratch = grown
+		} else {
+			p.selScratch = p.selScratch[:idx+1]
+		}
+		p.parseSelectItemAt(idx)
+		if p.toks[p.i].Kind != lexer.Comma {
 			break
 		}
+		p.i++
 	}
 	n := len(p.selScratch) - base
 	out := p.arena.allocSelectItems(n)
@@ -385,39 +397,52 @@ func (p *parser) parseSelectList() []ast.SelectItem {
 	return out
 }
 
-func (p *parser) parseSelectItem() ast.SelectItem {
-	start := p.peek().Pos
+func (p *parser) parseSelectItemAt(idx int) {
+	t := &p.toks[p.i]
+	start := t.StartPos()
 
-	if p.accept(lexer.Star) {
-		item := ast.SelectItem{Star: true, Start: start}
+	if t.Kind == lexer.Star {
+		p.i++
+		var item ast.SelectItem
+		item.Star = true
 		p.parseStarModifiers(&item)
-		item.End = p.prevEnd()
-		return item
+		item.SetSpan(start, p.prevEnd())
+		p.selScratch[idx] = item
+		return
 	}
 
-	if p.toks[p.i].Kind == lexer.Ident && p.peekAt(1).Kind == lexer.Dot && p.isQualifiedStar() {
+	if t.Kind == lexer.Ident && p.toks[p.i+1].Kind == lexer.Dot && p.isQualifiedStar() {
 		parts := p.parseQualifiedStarPrefix()
 		p.expect(lexer.Star)
-		item := ast.SelectItem{Star: true, Table: parts, Start: start}
+		var item ast.SelectItem
+		item.Star = true
+		item.StarSpec = &ast.StarSpec{Table: parts}
 		p.parseStarModifiers(&item)
-		item.End = p.prevEnd()
-		return item
+		item.SetSpan(start, p.prevEnd())
+		p.selScratch[idx] = item
+		return
 	}
 
 	expr := p.parseExpr(0)
-	item := ast.SelectItem{Expr: expr, Start: start}
+	// Index p.selScratch after parseExpr so nested scalar subqueries may grow
+	// p.selScratch without invalidating the destination pointer.
+	item := &p.selScratch[idx]
+	item.Expr = expr
 
-	if p.acceptKW(lexer.KWAs) {
-		at := p.expect(lexer.Ident)
-		item.Alias = at.Value
-		item.AliasQuoted = at.Quoted
-	} else if p.toks[p.i].Kind == lexer.Ident && p.canBeSelectBareAlias() {
-		at := p.next()
-		item.Alias = at.Value
-		item.AliasQuoted = at.Quoted
+	nt := &p.toks[p.i]
+	if nt.Kind == lexer.Ident {
+		if nt.KW == lexer.KWAs {
+			p.i++
+			at := p.expect(lexer.Ident)
+			item.Alias = p.tokVal(at)
+			item.AliasQuoted = at.Quoted
+		} else if p.canBeSelectBareAlias() {
+			p.i++
+			item.Alias = p.tokVal(nt)
+			item.AliasQuoted = nt.Quoted
+		}
 	}
-	item.End = p.prevEnd()
-	return item
+	item.SetSpan(start, p.prevEnd())
 }
 
 func (p *parser) isQualifiedStar() bool {
@@ -442,7 +467,7 @@ func (p *parser) parseQualifiedStarPrefix() []ast.IdentPart {
 	parts := stack[:0]
 	for {
 		t := p.expect(lexer.Ident)
-		parts = append(parts, ast.IdentPart{Name: t.Value, Quoted: t.Quoted})
+		parts = append(parts, ast.IdentPart{Name: p.tokVal(t), Quoted: t.Quoted})
 		p.expect(lexer.Dot)
 		if p.at(lexer.Star) {
 			break
@@ -456,25 +481,31 @@ func (p *parser) parseQualifiedStarPrefix() []ast.IdentPart {
 func (p *parser) parseStarModifiers(item *ast.SelectItem) {
 	for {
 		if p.acceptKW(lexer.KWExclude) {
+			if item.StarSpec == nil {
+				item.StarSpec = &ast.StarSpec{}
+			}
 			if p.accept(lexer.LParen) {
-				item.Exclude = append(item.Exclude, p.expect(lexer.Ident).Value)
+				item.StarSpec.Exclude = append(item.StarSpec.Exclude, p.tokVal(p.expect(lexer.Ident)))
 				for p.accept(lexer.Comma) {
-					item.Exclude = append(item.Exclude, p.expect(lexer.Ident).Value)
+					item.StarSpec.Exclude = append(item.StarSpec.Exclude, p.tokVal(p.expect(lexer.Ident)))
 				}
 				p.expect(lexer.RParen)
 			} else {
-				item.Exclude = append(item.Exclude, p.expect(lexer.Ident).Value)
+				item.StarSpec.Exclude = append(item.StarSpec.Exclude, p.tokVal(p.expect(lexer.Ident)))
 			}
 			continue
 		}
 		if p.acceptKW(lexer.KWReplace) {
+			if item.StarSpec == nil {
+				item.StarSpec = &ast.StarSpec{}
+			}
 			p.expect(lexer.LParen)
 			for {
-				rStart := p.peek().Pos
+				rStart := p.peek().StartPos()
 				expr := p.parseExpr(0)
 				p.expectKW(lexer.KWAs)
-				alias := p.expect(lexer.Ident).Value
-				item.Replace = append(item.Replace, ast.ReplaceItem{
+				alias := p.tokVal(p.expect(lexer.Ident))
+				item.StarSpec.Replace = append(item.StarSpec.Replace, ast.ReplaceItem{
 					Expr:  expr,
 					Alias: alias,
 					Start: rStart,
@@ -540,9 +571,9 @@ func (p *parser) parseTableRef() ast.TableRef {
 			j.On = p.parseExpr(0)
 		} else if p.acceptKW(lexer.KWUsing) {
 			p.expect(lexer.LParen)
-			j.Using = append(j.Using, p.expect(lexer.Ident).Value)
+			j.Using = append(j.Using, p.tokVal(p.expect(lexer.Ident)))
 			for p.accept(lexer.Comma) {
-				j.Using = append(j.Using, p.expect(lexer.Ident).Value)
+				j.Using = append(j.Using, p.tokVal(p.expect(lexer.Ident)))
 			}
 			p.expect(lexer.RParen)
 		}
@@ -559,18 +590,18 @@ func (p *parser) acceptJoinPrefix() (ast.JoinKind, bool, bool) {
 	}
 	switch p.peek().KW {
 	case lexer.KWJoin:
-		p.next()
+		p.i++
 		return ast.JoinInner, natural, true
 	case lexer.KWInner:
-		p.next()
+		p.i++
 		p.expectKW(lexer.KWJoin)
 		return ast.JoinInner, natural, true
 	case lexer.KWCross:
-		p.next()
+		p.i++
 		p.expectKW(lexer.KWJoin)
 		return ast.JoinCross, natural, true
 	case lexer.KWLeft:
-		p.next()
+		p.i++
 		if p.acceptKW(lexer.KWSemi) {
 			p.expectKW(lexer.KWJoin)
 			return ast.JoinSemi, natural, true
@@ -583,7 +614,7 @@ func (p *parser) acceptJoinPrefix() (ast.JoinKind, bool, bool) {
 		p.expectKW(lexer.KWJoin)
 		return ast.JoinLeft, natural, true
 	case lexer.KWRight:
-		p.next()
+		p.i++
 		if p.acceptKW(lexer.KWSemi) {
 			p.expectKW(lexer.KWJoin)
 			return ast.JoinRightSemi, natural, true
@@ -596,16 +627,16 @@ func (p *parser) acceptJoinPrefix() (ast.JoinKind, bool, bool) {
 		p.expectKW(lexer.KWJoin)
 		return ast.JoinRight, natural, true
 	case lexer.KWFull:
-		p.next()
+		p.i++
 		p.acceptKW(lexer.KWOuter)
 		p.expectKW(lexer.KWJoin)
 		return ast.JoinFull, natural, true
 	case lexer.KWSemi:
-		p.next()
+		p.i++
 		p.expectKW(lexer.KWJoin)
 		return ast.JoinSemi, natural, true
 	case lexer.KWAnti:
-		p.next()
+		p.i++
 		p.expectKW(lexer.KWJoin)
 		return ast.JoinAnti, natural, true
 	}
@@ -620,7 +651,7 @@ func (p *parser) parseTableFactor() ast.TableRef {
 	p.enter()
 
 	if p.at(lexer.LParen) {
-		start := p.next().Pos
+		start := p.next().StartPos()
 		if p.atKW(lexer.KWSelect) || p.atKW(lexer.KWWith) || p.at(lexer.LParen) && p.looksLikeSubquery() {
 			sub := p.parseQuery()
 			p.expect(lexer.RParen)
@@ -640,7 +671,7 @@ func (p *parser) parseTableFactor() ast.TableRef {
 		return ref
 	}
 
-	start := p.peek().Pos
+	start := p.peek().StartPos()
 	if p.at(lexer.Ident) && p.peekAt(1).Kind == lexer.LParen {
 		tf := p.parseTableFunc(start)
 		p.leave()
@@ -687,19 +718,19 @@ func (p *parser) parseTableNameParts() []ast.IdentPart {
 func (p *parser) parseTableNameSegment() ast.IdentPart {
 	t := p.peek()
 	if t.Kind == lexer.Ident && t.Quoted {
-		p.next()
-		return ast.IdentPart{Name: t.Value, Quoted: true}
+		p.i++
+		return ast.IdentPart{Name: p.tokVal(t), Quoted: true}
 	}
 	if t.Kind != lexer.Ident && t.Kind != lexer.Star {
 		p.fail(t, "expected a table name", "table name")
 	}
 	first := p.next()
-	endOff := first.End.Offset
-	var sb strings.Builder
+	startOff := first.StartOff
+	endOff := first.EndOff
 	merged := false
 	for {
 		nt := p.peek()
-		if nt.Pos.Offset != endOff {
+		if nt.StartOff != endOff {
 			break
 		}
 		switch nt.Kind {
@@ -707,25 +738,22 @@ func (p *parser) parseTableNameSegment() ast.IdentPart {
 			if nt.Quoted {
 				break
 			}
-			if !merged {
-				sb.WriteString(first.Raw)
-				merged = true
-			}
-			sb.WriteString(nt.Raw)
-			endOff = nt.End.Offset
-			p.next()
+			merged = true
+			endOff = nt.EndOff
+			p.i++
 			continue
 		}
 		break
 	}
 	if merged {
-		return ast.IdentPart{Name: sb.String()}
+		// Contiguous unquoted glob segments slice directly into p.src with zero allocation.
+		return ast.IdentPart{Name: p.src[startOff:endOff]}
 	}
-	return ast.IdentPart{Name: first.Value}
+	return ast.IdentPart{Name: p.tokVal(first)}
 }
 
 func (p *parser) parseTableFunc(start lexer.Pos) *ast.TableFunc {
-	name := p.next().Value
+	name := p.tokVal(p.next())
 	p.expect(lexer.LParen)
 	tf := &ast.TableFunc{
 		Name:  name,
@@ -734,9 +762,9 @@ func (p *parser) parseTableFunc(start lexer.Pos) *ast.TableFunc {
 	if !p.at(lexer.RParen) {
 		for {
 			if p.at(lexer.Ident) && !p.peek().Quoted && (p.peekAt(1).Kind == lexer.Eq || p.peekAt(1).Kind == lexer.FatArrow) {
-				argStart := p.peek().Pos
-				argName := p.next().Value
-				p.next() // = or =>
+				argStart := p.peek().StartPos()
+				argName := p.tokVal(p.next())
+				p.i++ // = or =>
 				val := p.parseExpr(0)
 				tf.NamedArgs = append(tf.NamedArgs, ast.NamedArg{
 					Name:  argName,
@@ -761,17 +789,17 @@ func (p *parser) parseTableFunc(start lexer.Pos) *ast.TableFunc {
 func (p *parser) parseTableAlias() (string, []string) {
 	alias := ""
 	if p.acceptKW(lexer.KWAs) {
-		alias = p.expect(lexer.Ident).Value
+		alias = p.tokVal(p.expect(lexer.Ident))
 	} else if p.toks[p.i].Kind == lexer.Ident && p.canBeTableBareAlias() {
-		alias = p.next().Value
+		alias = p.tokVal(p.next())
 	} else {
 		return "", nil
 	}
 	var cols []string
 	if p.accept(lexer.LParen) {
-		cols = append(cols, p.expect(lexer.Ident).Value)
+		cols = append(cols, p.tokVal(p.expect(lexer.Ident)))
 		for p.accept(lexer.Comma) {
-			cols = append(cols, p.expect(lexer.Ident).Value)
+			cols = append(cols, p.tokVal(p.expect(lexer.Ident)))
 		}
 		p.expect(lexer.RParen)
 	}
@@ -796,9 +824,9 @@ func (p *parser) canBeTableBareAlias() bool {
 func (p *parser) parseOrderItems() []ast.OrderItem {
 	base := len(p.orderScratch)
 	for {
-		start := p.peek().Pos
+		start := p.peek().StartPos()
 		expr := p.parseExpr(0)
-		item := ast.OrderItem{Expr: expr, Start: start}
+		item := ast.OrderItem{Expr: expr}
 		if p.acceptKW(lexer.KWDesc) {
 			item.Desc = true
 		} else {
@@ -813,7 +841,7 @@ func (p *parser) parseOrderItems() []ast.OrderItem {
 				p.fail(p.peek(), "", "FIRST", "LAST")
 			}
 		}
-		item.End = p.prevEnd()
+		item.SetSpan(start, p.prevEnd())
 		p.orderScratch = append(p.orderScratch, item)
 		if !p.accept(lexer.Comma) {
 			break
@@ -830,8 +858,8 @@ func (p *parser) parseOrderItems() []ast.OrderItem {
 func (p *parser) parseNamedWindows() []ast.NamedWindow {
 	var wins []ast.NamedWindow
 	for {
-		start := p.peek().Pos
-		name := p.expect(lexer.Ident).Value
+		start := p.peek().StartPos()
+		name := p.tokVal(p.expect(lexer.Ident))
 		p.expectKW(lexer.KWAs)
 		spec := p.parseWindowSpec()
 		wins = append(wins, ast.NamedWindow{
@@ -848,13 +876,13 @@ func (p *parser) parseNamedWindows() []ast.NamedWindow {
 }
 
 func (p *parser) parseWindowSpec() ast.WindowSpec {
-	start := p.expect(lexer.LParen).Pos
+	start := p.expect(lexer.LParen).StartPos()
 	spec := ast.WindowSpec{Start: start}
 
 	t := p.peek()
 	if t.Kind == lexer.Ident && t.KW != lexer.KWPartition && t.KW != lexer.KWOrder &&
 		t.KW != lexer.KWRows && t.KW != lexer.KWRange && t.KW != lexer.KWGroups {
-		spec.RefName = p.next().Value
+		spec.RefName = p.tokVal(p.next())
 	}
 	if p.acceptKW(lexer.KWPartition) {
 		p.expectKW(lexer.KWBy)
@@ -873,7 +901,7 @@ func (p *parser) parseWindowSpec() ast.WindowSpec {
 }
 
 func (p *parser) parseWindowFrame() *ast.WindowFrame {
-	start := p.peek().Pos
+	start := p.peek().StartPos()
 	var unit ast.FrameUnit
 	switch p.next().KW {
 	case lexer.KWRows:

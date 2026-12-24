@@ -199,3 +199,31 @@ func TestTokenizeUnicodeMultiline(t *testing.T) {
 		t.Errorf("quoted ident = %+v", toks[3])
 	}
 }
+
+func TestCompactTokensParity(t *testing.T) {
+	inputs := []string{
+		`SELECT a, "b.c", ` + "`d``e`" + `, 'hi''there', E'line1\n\t\x41', 42, 0xFF, 1.5e-3, .5, $1, $foo, ? FROM t;`,
+		`-- comment\nSELECT /* nested /* block */ */ body @@@ 'err', data::JSON->'a'->>'b' FROM app-*`,
+		`SELECT 'unterminated`,
+	}
+	for _, src := range inputs {
+		full, fullErrs := Tokenize(src)
+		comp, unesc, compErrs := AppendCompactTokensLimit(nil, nil, src, DefaultMaxTokens)
+		if len(fullErrs) != len(compErrs) {
+			t.Fatalf("src=%q: fullErrs=%d compErrs=%d", src, len(fullErrs), len(compErrs))
+		}
+		if len(full) != len(comp) {
+			t.Fatalf("src=%q: full=%d comp=%d", src, len(full), len(comp))
+		}
+		for i := range full {
+			ft := full[i]
+			ct := comp[i]
+			if ft.Kind != ct.Kind || ft.Quoted != ct.Quoted || ft.KW != ct.KW ||
+				ft.Pos != ct.StartPos() || ft.End != ct.EndPos() ||
+				ft.Raw != ct.Raw(src) || ft.Value != ct.Value(src, unesc) {
+				t.Errorf("src=%q tok[%d]: full=%+v compact={kind=%v raw=%q val=%q pos=%v end=%v quoted=%v kw=%v}",
+					src, i, ft, ct.Kind, ct.Raw(src), ct.Value(src, unesc), ct.StartPos(), ct.EndPos(), ct.Quoted, ct.KW)
+			}
+		}
+	}
+}

@@ -22,6 +22,41 @@ const (
 	precCast    = 10 // ::
 )
 
+// Pratt operator precedence tables for O(1) infix/exit checks.
+var kindPrec = [64]uint8{
+	lexer.DoubleColon: precCast,
+	lexer.Arrow:       precAccess,
+	lexer.ArrowText:   precAccess,
+	lexer.LBracket:    precAccess,
+	lexer.Star:        precMul,
+	lexer.Slash:       precMul,
+	lexer.Percent:     precMul,
+	lexer.Plus:        precAdd,
+	lexer.Minus:       precAdd,
+	lexer.Concat:      precConcat,
+	lexer.HashHash:    precConcat,
+	lexer.Eq:          precCompare,
+	lexer.NotEq:       precCompare,
+	lexer.Lt:          precCompare,
+	lexer.Le:          precCompare,
+	lexer.Gt:          precCompare,
+	lexer.Ge:          precCompare,
+	lexer.NullSafeEq:  precCompare,
+	lexer.AtAt:        precCompare,
+	lexer.MatchOp:     precCompare,
+}
+
+var kwPrec = [128]uint8{
+	lexer.KWOr:      precOr,
+	lexer.KWAnd:     precAnd,
+	lexer.KWIs:      precCompare,
+	lexer.KWNot:     precCompare,
+	lexer.KWIn:      precCompare,
+	lexer.KWBetween: precCompare,
+	lexer.KWLike:    precCompare,
+	lexer.KWILike:   precCompare,
+}
+
 func (p *parser) parseExprList() []ast.Expr {
 	base := len(p.exprScratch)
 	for {
@@ -44,65 +79,28 @@ func (p *parser) parseExpr(minPrec int) ast.Expr {
 
 	for {
 		t := &p.toks[p.i]
+		var prec uint8
+		if t.Kind == lexer.Ident {
+			prec = kwPrec[t.KW]
+		} else {
+			prec = kindPrec[t.Kind]
+		}
+		if prec == 0 || int(prec) < minPrec {
+			p.depth--
+			return left
+		}
+
 		switch t.Kind {
-		case lexer.DoubleColon:
-			if precCast < minPrec {
-				p.leave()
-				return left
+		case lexer.Plus, lexer.Minus:
+			op := ast.OpAdd
+			if t.Kind == lexer.Minus {
+				op = ast.OpSub
 			}
 			p.i++
-			typ := p.parseTypeName()
-			ls, _ := left.Span()
-			left = &ast.CastExpr{
-				Expr:    left,
-				Type:    typ,
-				Postfix: true,
-				Start:   ls,
-				End:     typ.End,
-			}
-			continue
-
-		case lexer.Arrow, lexer.ArrowText:
-			if precAccess < minPrec {
-				p.leave()
-				return left
-			}
-			asText := t.Kind == lexer.ArrowText
-			p.i++
-			right := p.parseExpr(precAccess + 1)
-			ls, _ := left.Span()
-			_, re := right.Span()
-			left = &ast.JSONAccessExpr{
-				Base:   left,
-				Path:   right,
-				AsText: asText,
-				Start:  ls,
-				End:    re,
-			}
-			continue
-
-		case lexer.LBracket:
-			if precAccess < minPrec {
-				p.leave()
-				return left
-			}
-			p.i++
-			idx := p.parseExpr(0)
-			endTok := p.expect(lexer.RBracket)
-			ls, _ := left.Span()
-			left = &ast.SubscriptExpr{
-				Base:  left,
-				Index: idx,
-				Start: ls,
-				End:   endTok.End,
-			}
+			left = p.makeBinary(op, left, p.parseExpr(precAdd+1))
 			continue
 
 		case lexer.Star, lexer.Slash, lexer.Percent:
-			if precMul < minPrec {
-				p.leave()
-				return left
-			}
 			op := ast.OpMul
 			if t.Kind == lexer.Slash {
 				op = ast.OpDiv
@@ -113,24 +111,81 @@ func (p *parser) parseExpr(minPrec int) ast.Expr {
 			left = p.makeBinary(op, left, p.parseExpr(precMul+1))
 			continue
 
-		case lexer.Plus, lexer.Minus:
-			if precAdd < minPrec {
-				p.leave()
+		case lexer.Eq, lexer.NotEq, lexer.Lt, lexer.Le, lexer.Gt, lexer.Ge, lexer.NullSafeEq, lexer.AtAt:
+			op := tokenBinaryOp(t.Kind)
+			p.i++
+			left = p.makeBinary(op, left, p.parseExpr(precCompare+1))
+			if p.atNonAssocCompare() {
+				p.depth--
 				return left
 			}
-			op := ast.OpAdd
-			if t.Kind == lexer.Minus {
-				op = ast.OpSub
+			continue
+
+		case lexer.Ident:
+			switch t.KW {
+			case lexer.KWAnd:
+				p.i++
+				left = p.makeBinary(ast.OpAnd, left, p.parseExpr(precAnd+1))
+				continue
+			case lexer.KWOr:
+				p.i++
+				left = p.makeBinary(ast.OpOr, left, p.parseExpr(precOr+1))
+				continue
+			default:
+				if nextLeft, ok := p.parseCompareKeyword(left); ok {
+					left = nextLeft
+					if p.atNonAssocCompare() {
+						p.depth--
+						return left
+					}
+					continue
+				}
+				p.depth--
+				return left
 			}
+
+		case lexer.DoubleColon:
 			p.i++
-			left = p.makeBinary(op, left, p.parseExpr(precAdd+1))
+			typ := p.parseTypeName()
+			ls, _ := left.Span()
+			c := &ast.CastExpr{
+				Expr:    left,
+				Type:    typ,
+				Postfix: true,
+			}
+			c.SetSpan(ls, typ.End)
+			left = c
+			continue
+
+		case lexer.Arrow, lexer.ArrowText:
+			asText := t.Kind == lexer.ArrowText
+			p.i++
+			right := p.parseExpr(precAccess + 1)
+			ls, _ := left.Span()
+			_, re := right.Span()
+			j := &ast.JSONAccessExpr{
+				Base:   left,
+				Path:   right,
+				AsText: asText,
+			}
+			j.SetSpan(ls, re)
+			left = j
+			continue
+
+		case lexer.LBracket:
+			p.i++
+			idx := p.parseExpr(0)
+			endTok := p.expect(lexer.RBracket)
+			ls, _ := left.Span()
+			s := &ast.SubscriptExpr{
+				Base:  left,
+				Index: idx,
+			}
+			s.SetSpan(ls, endTok.EndPos())
+			left = s
 			continue
 
 		case lexer.Concat, lexer.HashHash:
-			if precConcat < minPrec {
-				p.leave()
-				return left
-			}
 			op := ast.OpConcat
 			if t.Kind == lexer.HashHash {
 				op = ast.OpHashHash
@@ -139,74 +194,25 @@ func (p *parser) parseExpr(minPrec int) ast.Expr {
 			left = p.makeBinary(op, left, p.parseExpr(precConcat+1))
 			continue
 
-		case lexer.Eq, lexer.NotEq, lexer.Lt, lexer.Le, lexer.Gt, lexer.Ge, lexer.NullSafeEq, lexer.AtAt:
-			if precCompare < minPrec {
-				p.leave()
-				return left
-			}
-			op := tokenBinaryOp(t.Kind)
-			p.i++
-			left = p.makeBinary(op, left, p.parseExpr(precCompare+1))
-			if p.atNonAssocCompare() {
-				p.leave()
-				return left
-			}
-			continue
-
 		case lexer.MatchOp:
-			if precCompare < minPrec {
-				p.leave()
-				return left
-			}
 			p.i++
 			right := p.parseExpr(precCompare + 1)
 			ls, _ := left.Span()
 			_, re := right.Span()
-			left = &ast.MatchExpr{
+			m := &ast.MatchExpr{
 				Column:   left,
 				Query:    right,
 				Operator: true,
-				Start:    ls,
-				End:      re,
 			}
+			m.SetSpan(ls, re)
+			left = m
 			if p.atNonAssocCompare() {
-				p.leave()
+				p.depth--
 				return left
 			}
 			continue
-
-		case lexer.Ident:
-			switch t.KW {
-			case lexer.KWOr:
-				if precOr < minPrec {
-					p.leave()
-					return left
-				}
-				p.i++
-				left = p.makeBinary(ast.OpOr, left, p.parseExpr(precOr+1))
-				continue
-			case lexer.KWAnd:
-				if precAnd < minPrec {
-					p.leave()
-					return left
-				}
-				p.i++
-				left = p.makeBinary(ast.OpAnd, left, p.parseExpr(precAnd+1))
-				continue
-			case lexer.KWIs, lexer.KWNot, lexer.KWIn, lexer.KWBetween, lexer.KWLike, lexer.KWILike:
-				if precCompare >= minPrec {
-					if nextLeft, ok := p.parseCompareKeyword(left); ok {
-						left = nextLeft
-						if p.atNonAssocCompare() {
-							p.leave()
-							return left
-						}
-						continue
-					}
-				}
-			}
 		}
-		p.leave()
+		p.depth--
 		return left
 	}
 }
@@ -249,8 +255,7 @@ func (p *parser) makeBinary(op ast.BinaryOp, left, right ast.Expr) *ast.BinaryEx
 	b.Op = op
 	b.Left = left
 	b.Right = right
-	b.Start = ls
-	b.End = re
+	b.SetSpan(ls, re)
 	return b
 }
 
@@ -263,11 +268,17 @@ func (p *parser) parseCompareKeyword(left ast.Expr) (ast.Expr, bool) {
 		not := p.acceptKW(lexer.KWNot)
 		switch {
 		case p.acceptKW(lexer.KWNull):
-			return &ast.IsNullExpr{Expr: left, Not: not, Start: ls, End: p.prevEnd()}, true
+			n := &ast.IsNullExpr{Expr: left, Not: not}
+			n.SetSpan(ls, p.prevEnd())
+			return n, true
 		case p.acceptKW(lexer.KWTrue):
-			return &ast.IsBoolExpr{Expr: left, Value: true, Not: not, Start: ls, End: p.prevEnd()}, true
+			b := &ast.IsBoolExpr{Expr: left, Value: true, Not: not}
+			b.SetSpan(ls, p.prevEnd())
+			return b, true
 		case p.acceptKW(lexer.KWFalse):
-			return &ast.IsBoolExpr{Expr: left, Value: false, Not: not, Start: ls, End: p.prevEnd()}, true
+			b := &ast.IsBoolExpr{Expr: left, Value: false, Not: not}
+			b.SetSpan(ls, p.prevEnd())
+			return b, true
 		default:
 			p.fail(p.peek(), "", "NULL", "TRUE", "FALSE")
 		}
@@ -291,14 +302,18 @@ func (p *parser) parseCompareKeyword(left ast.Expr) (ast.Expr, bool) {
 		if p.atKW(lexer.KWSelect) || p.atKW(lexer.KWWith) {
 			sub := p.parseQuery()
 			endTok := p.expect(lexer.RParen)
-			return &ast.InExpr{Expr: left, Subquery: sub, Not: not, Start: ls, End: endTok.End}, true
+			in := &ast.InExpr{Expr: left, Subquery: sub, Not: not}
+			in.SetSpan(ls, endTok.EndPos())
+			return in, true
 		}
 		var list []ast.Expr
 		if !p.at(lexer.RParen) {
 			list = p.parseExprList()
 		}
 		endTok := p.expect(lexer.RParen)
-		return &ast.InExpr{Expr: left, List: list, Not: not, Start: ls, End: endTok.End}, true
+		in := &ast.InExpr{Expr: left, List: list, Not: not}
+		in.SetSpan(ls, endTok.EndPos())
+		return in, true
 
 	case lexer.KWBetween:
 		p.i++
@@ -307,15 +322,15 @@ func (p *parser) parseCompareKeyword(left ast.Expr) (ast.Expr, bool) {
 		p.expectKW(lexer.KWAnd)
 		high := p.parseExpr(precConcat)
 		_, he := high.Span()
-		return &ast.BetweenExpr{
+		bw := &ast.BetweenExpr{
 			Expr:      left,
 			Low:       low,
 			High:      high,
 			Not:       not,
 			Symmetric: sym,
-			Start:     ls,
-			End:       he,
-		}, true
+		}
+		bw.SetSpan(ls, he)
+		return bw, true
 
 	case lexer.KWLike, lexer.KWILike:
 		ilike := t.KW == lexer.KWILike
@@ -325,15 +340,15 @@ func (p *parser) parseCompareKeyword(left ast.Expr) (ast.Expr, bool) {
 		if p.acceptKW(lexer.KWEscape) {
 			esc = p.parseExpr(precConcat)
 		}
-		return &ast.LikeExpr{
+		lk := &ast.LikeExpr{
 			Expr:    left,
 			Pattern: pat,
 			Escape:  esc,
 			ILike:   ilike,
 			Not:     not,
-			Start:   ls,
-			End:     p.prevEnd(),
-		}, true
+		}
+		lk.SetSpan(ls, p.prevEnd())
+		return lk, true
 	}
 
 	return nil, false
@@ -357,30 +372,36 @@ func (p *parser) parsePrefix() ast.Expr {
 	case lexer.String:
 		p.i++
 		s := p.arena.newStringLit()
-		s.Value = t.Value
-		s.Start = t.Pos
-		s.End = t.End
+		s.Value = p.tokVal(t)
+		s.SetSpan(t.StartPos(), t.EndPos())
 		return s
 
 	case lexer.Float:
 		p.i++
-		val, err := strconv.ParseFloat(t.Value, 64)
+		raw := p.tokRaw(t)
+		val, err := strconv.ParseFloat(raw, 64)
 		if err != nil {
 			p.fail(t, "invalid floating-point literal")
 		}
-		return &ast.FloatLit{Raw: t.Raw, Value: val, Start: t.Pos, End: t.End}
+		f := &ast.FloatLit{Raw: raw, Value: val}
+		f.SetSpan(t.StartPos(), t.EndPos())
+		return f
 
 	case lexer.Question:
 		p.i++
-		return &ast.ParamExpr{Raw: t.Raw, Start: t.Pos, End: t.End}
+		pe := &ast.ParamExpr{Raw: p.tokRaw(t)}
+		pe.SetSpan(t.StartPos(), t.EndPos())
+		return pe
 
 	case lexer.Param:
 		p.i++
-		pe := &ast.ParamExpr{Raw: t.Raw, Start: t.Pos, End: t.End}
-		if idx, err := strconv.Atoi(t.Value); err == nil && idx > 0 {
+		val := p.tokVal(t)
+		pe := &ast.ParamExpr{Raw: p.tokRaw(t)}
+		pe.SetSpan(t.StartPos(), t.EndPos())
+		if idx, err := strconv.Atoi(val); err == nil && idx > 0 {
 			pe.Index = idx
 		} else {
-			pe.Name = t.Value
+			pe.Name = val
 		}
 		return pe
 
@@ -389,17 +410,22 @@ func (p *parser) parsePrefix() ast.Expr {
 		if t.Kind == lexer.Minus {
 			op = ast.UnaryMinus
 		}
+		start := t.StartPos()
 		p.i++
 		operand := p.parseExpr(precUnary)
 		_, oe := operand.Span()
-		return &ast.UnaryExpr{Op: op, Expr: operand, Start: t.Pos, End: oe}
+		u := &ast.UnaryExpr{Op: op, Expr: operand}
+		u.SetSpan(start, oe)
+		return u
 
 	case lexer.Star:
 		p.i++
-		return &ast.StarExpr{Start: t.Pos, End: t.End}
+		st := &ast.StarExpr{}
+		st.SetSpan(t.StartPos(), t.EndPos())
+		return st
 
 	case lexer.LBracket:
-		return p.parseArrayLit(t.Pos)
+		return p.parseArrayLit(t.StartPos())
 
 	case lexer.LParen:
 		return p.parseParenExpr()
@@ -409,12 +435,11 @@ func (p *parser) parsePrefix() ast.Expr {
 	return nil
 }
 
-func (p *parser) makeIntLit(t *lexer.Token) *ast.IntLit {
-	s := t.Value
+func (p *parser) makeIntLit(t *lexer.CompactToken) *ast.IntLit {
+	s := p.src[t.StartOff:t.EndOff]
 	lit := p.arena.newIntLit()
-	lit.Raw = t.Raw
-	lit.Start = t.Pos
-	lit.End = t.End
+	lit.Raw = s
+	lit.SetSpan(t.StartPos(), t.EndPos())
 
 	// Fast path for decimal integers guaranteed not to overflow int64.
 	if len(s) > 0 && len(s) <= 18 && (s[0] != '0' || len(s) == 1) {
@@ -445,15 +470,19 @@ func (p *parser) parseArrayLit(start lexer.Pos) *ast.ArrayLit {
 		elems = p.parseExprList()
 	}
 	endTok := p.expect(lexer.RBracket)
-	return &ast.ArrayLit{Elems: elems, Start: start, End: endTok.End}
+	arr := &ast.ArrayLit{Elems: elems}
+	arr.SetSpan(start, endTok.EndPos())
+	return arr
 }
 
 func (p *parser) parseParenExpr() ast.Expr {
-	start := p.next().Pos // (
+	start := p.next().StartPos() // (
 	if p.atKW(lexer.KWSelect) || p.atKW(lexer.KWWith) {
 		sub := p.parseQuery()
 		endTok := p.expect(lexer.RParen)
-		return &ast.SubqueryExpr{Query: sub, Start: start, End: endTok.End}
+		sq := &ast.SubqueryExpr{Query: sub}
+		sq.SetSpan(start, endTok.EndPos())
+		return sq
 	}
 	first := p.parseExpr(0)
 	if p.accept(lexer.Comma) {
@@ -471,40 +500,56 @@ func (p *parser) parseParenExpr() ast.Expr {
 		copy(out, p.exprScratch[base:])
 		clear(p.exprScratch[base:])
 		p.exprScratch = p.exprScratch[:base]
-		return &ast.TupleExpr{Elems: out, Start: start, End: endTok.End}
+		tup := &ast.TupleExpr{Elems: out}
+		tup.SetSpan(start, endTok.EndPos())
+		return tup
 	}
 	p.expect(lexer.RParen)
 	return first
 }
 
-func (p *parser) parseKeywordPrefix(t *lexer.Token) (ast.Expr, bool) {
+func (p *parser) parseKeywordPrefix(t *lexer.CompactToken) (ast.Expr, bool) {
 	switch t.KW {
 	case lexer.KWTrue:
 		p.i++
-		return &ast.BoolLit{Value: true, Start: t.Pos, End: t.End}, true
+		b := &ast.BoolLit{Value: true}
+		b.SetSpan(t.StartPos(), t.EndPos())
+		return b, true
 	case lexer.KWFalse:
 		p.i++
-		return &ast.BoolLit{Value: false, Start: t.Pos, End: t.End}, true
+		b := &ast.BoolLit{Value: false}
+		b.SetSpan(t.StartPos(), t.EndPos())
+		return b, true
 	case lexer.KWNull:
 		p.i++
-		return &ast.NullLit{Start: t.Pos, End: t.End}, true
+		n := &ast.NullLit{}
+		n.SetSpan(t.StartPos(), t.EndPos())
+		return n, true
 	case lexer.KWNot:
+		start := t.StartPos()
 		p.i++
 		if p.atKW(lexer.KWExists) && p.peekAt(1).Kind == lexer.LParen {
 			p.i += 2
 			sub := p.parseQuery()
 			endTok := p.expect(lexer.RParen)
-			return &ast.ExistsExpr{Query: sub, Not: true, Start: t.Pos, End: endTok.End}, true
+			ex := &ast.ExistsExpr{Query: sub, Not: true}
+			ex.SetSpan(start, endTok.EndPos())
+			return ex, true
 		}
 		operand := p.parseExpr(precNot)
 		_, oe := operand.Span()
-		return &ast.UnaryExpr{Op: ast.UnaryNot, Expr: operand, Start: t.Pos, End: oe}, true
+		u := &ast.UnaryExpr{Op: ast.UnaryNot, Expr: operand}
+		u.SetSpan(start, oe)
+		return u, true
 	case lexer.KWExists:
 		if p.peekAt(1).Kind == lexer.LParen {
+			start := t.StartPos()
 			p.i += 2
 			sub := p.parseQuery()
 			endTok := p.expect(lexer.RParen)
-			return &ast.ExistsExpr{Query: sub, Start: t.Pos, End: endTok.End}, true
+			ex := &ast.ExistsExpr{Query: sub}
+			ex.SetSpan(start, endTok.EndPos())
+			return ex, true
 		}
 	case lexer.KWCase:
 		return p.parseCaseExpr(), true
@@ -522,7 +567,7 @@ func (p *parser) parseKeywordPrefix(t *lexer.Token) (ast.Expr, bool) {
 		}
 	case lexer.KWArray:
 		if p.peekAt(1).Kind == lexer.LBracket {
-			start := p.next().Pos
+			start := p.next().StartPos()
 			return p.parseArrayLit(start), true
 		}
 	case lexer.KWInterval:
@@ -531,14 +576,16 @@ func (p *parser) parseKeywordPrefix(t *lexer.Token) (ast.Expr, bool) {
 		}
 	case lexer.KWTimestamp, lexer.KWTimestamptz, lexer.KWDate, lexer.KWTime, lexer.KWUUID:
 		if p.peekAt(1).Kind == lexer.String {
+			start := t.StartPos()
+			typName := t.KW.String()
 			p.i++
 			str := p.next()
-			return &ast.TypedLit{
-				Type:  t.KW.String(),
-				Value: str.Value,
-				Start: t.Pos,
-				End:   str.End,
-			}, true
+			tl := &ast.TypedLit{
+				Type:  typName,
+				Value: p.tokVal(str),
+			}
+			tl.SetSpan(start, str.EndPos())
+			return tl, true
 		}
 	}
 	return nil, false
@@ -553,42 +600,42 @@ func (p *parser) startsIntervalLit() bool {
 }
 
 func (p *parser) parseIntervalLit() *ast.IntervalLit {
-	start := p.next().Pos // INTERVAL
+	start := p.next().StartPos() // INTERVAL
 	val := p.parseExpr(precAdd)
 	unit := ""
-	if p.at(lexer.Ident) && !p.peek().Quoted && isIntervalUnit(p.peek()) {
-		unit = upperASCII(p.next().Raw)
+	if p.at(lexer.Ident) && !p.peek().Quoted && p.isIntervalUnit(p.peek()) {
+		unit = upperASCII(p.tokRaw(p.next()))
 	}
-	return &ast.IntervalLit{
+	iv := &ast.IntervalLit{
 		Value: val,
 		Unit:  unit,
-		Start: start,
-		End:   p.prevEnd(),
 	}
+	iv.SetSpan(start, p.prevEnd())
+	return iv
 }
 
-func isIntervalUnit(t *lexer.Token) bool {
-	return t.Is("NANOSECOND") || t.Is("NANOSECONDS") ||
-		t.Is("MICROSECOND") || t.Is("MICROSECONDS") ||
-		t.Is("MILLISECOND") || t.Is("MILLISECONDS") ||
-		t.Is("SECOND") || t.Is("SECONDS") ||
-		t.Is("MINUTE") || t.Is("MINUTES") ||
-		t.Is("HOUR") || t.Is("HOURS") ||
-		t.Is("DAY") || t.Is("DAYS") ||
-		t.Is("WEEK") || t.Is("WEEKS") ||
-		t.Is("MONTH") || t.Is("MONTHS") ||
-		t.Is("QUARTER") || t.Is("QUARTERS") ||
-		t.Is("YEAR") || t.Is("YEARS")
+func (p *parser) isIntervalUnit(t *lexer.CompactToken) bool {
+	return t.Is(p.src, "NANOSECOND") || t.Is(p.src, "NANOSECONDS") ||
+		t.Is(p.src, "MICROSECOND") || t.Is(p.src, "MICROSECONDS") ||
+		t.Is(p.src, "MILLISECOND") || t.Is(p.src, "MILLISECONDS") ||
+		t.Is(p.src, "SECOND") || t.Is(p.src, "SECONDS") ||
+		t.Is(p.src, "MINUTE") || t.Is(p.src, "MINUTES") ||
+		t.Is(p.src, "HOUR") || t.Is(p.src, "HOURS") ||
+		t.Is(p.src, "DAY") || t.Is(p.src, "DAYS") ||
+		t.Is(p.src, "WEEK") || t.Is(p.src, "WEEKS") ||
+		t.Is(p.src, "MONTH") || t.Is(p.src, "MONTHS") ||
+		t.Is(p.src, "QUARTER") || t.Is(p.src, "QUARTERS") ||
+		t.Is(p.src, "YEAR") || t.Is(p.src, "YEARS")
 }
 
 func (p *parser) parseCaseExpr() *ast.CaseExpr {
-	start := p.next().Pos // CASE
-	c := &ast.CaseExpr{Start: start}
+	start := p.next().StartPos() // CASE
+	c := &ast.CaseExpr{}
 	if !p.atKW(lexer.KWWhen) {
 		c.Operand = p.parseExpr(0)
 	}
 	for p.acceptKW(lexer.KWWhen) {
-		wStart := p.peekAt(-1).Pos
+		wStart := p.peekAt(-1).StartPos()
 		cond := p.parseExpr(0)
 		p.expectKW(lexer.KWThen)
 		res := p.parseExpr(0)
@@ -606,45 +653,45 @@ func (p *parser) parseCaseExpr() *ast.CaseExpr {
 		c.Else = p.parseExpr(0)
 	}
 	endTok := p.expectKW(lexer.KWEnd)
-	c.End = endTok.End
+	c.SetSpan(start, endTok.EndPos())
 	return c
 }
 
 func (p *parser) parseCastExpr(try bool) *ast.CastExpr {
-	start := p.next().Pos // CAST or TRY_CAST
+	start := p.next().StartPos() // CAST or TRY_CAST
 	p.expect(lexer.LParen)
 	expr := p.parseExpr(0)
 	p.expectKW(lexer.KWAs)
 	typ := p.parseTypeName()
 	endTok := p.expect(lexer.RParen)
-	return &ast.CastExpr{
-		Expr:  expr,
-		Type:  typ,
-		Try:   try,
-		Start: start,
-		End:   endTok.End,
+	c := &ast.CastExpr{
+		Expr: expr,
+		Type: typ,
+		Try:  try,
 	}
+	c.SetSpan(start, endTok.EndPos())
+	return c
 }
 
 func (p *parser) parseExtractExpr() *ast.ExtractExpr {
-	start := p.next().Pos // EXTRACT
+	start := p.next().StartPos() // EXTRACT
 	p.expect(lexer.LParen)
 	fieldTok := p.expect(lexer.Ident)
 	p.expectKW(lexer.KWFrom)
 	expr := p.parseExpr(0)
 	endTok := p.expect(lexer.RParen)
-	return &ast.ExtractExpr{
-		Field: upperASCII(fieldTok.Value),
+	e := &ast.ExtractExpr{
+		Field: upperASCII(p.tokVal(fieldTok)),
 		Expr:  expr,
-		Start: start,
-		End:   endTok.End,
 	}
+	e.SetSpan(start, endTok.EndPos())
+	return e
 }
 
 func (p *parser) parseTypeName() ast.TypeName {
-	start := p.peek().Pos
+	start := p.peek().StartPos()
 	nameTok := p.expect(lexer.Ident)
-	name := upperASCII(nameTok.Value)
+	name := upperASCII(p.tokVal(nameTok))
 
 	switch name {
 	case "DOUBLE":
@@ -664,7 +711,7 @@ func (p *parser) parseTypeName() ast.TypeName {
 			if t.Kind != lexer.Int && t.Kind != lexer.Ident {
 				p.fail(t, "expected type parameter", "integer", "identifier")
 			}
-			params = append(params, p.next().Value)
+			params = append(params, p.tokVal(p.next()))
 			if !p.accept(lexer.Comma) {
 				break
 			}
@@ -701,17 +748,21 @@ func (p *parser) parseTypeName() ast.TypeName {
 
 func (p *parser) parseIdentOrCall() ast.Expr {
 	first := &p.toks[p.i]
-	start := first.Pos
+	start := first.StartPos()
 	p.i++
 
 	nt := &p.toks[p.i]
 	if nt.Kind != lexer.Dot && nt.Kind != lexer.LParen {
-		parts := p.arena.allocIdentParts(1)
-		parts[0] = ast.IdentPart{Name: first.Value, Quoted: first.Quoted}
-		ref := p.arena.newIdentRef()
-		ref.Parts = parts
-		ref.Start = start
-		ref.End = first.End
+		a := &p.arena
+		if len(a.identParts) == cap(a.identParts) {
+			a.growIdentParts(1)
+		}
+		pi := len(a.identParts)
+		a.identParts = a.identParts[:pi+1]
+		a.identParts[pi] = ast.IdentPart{Name: p.tokVal(first), Quoted: first.Quoted}
+		ref := a.newIdentRef()
+		ref.Parts = a.identParts[pi : pi+1 : pi+1]
+		ref.SetSpan(start, first.EndPos())
 		return ref
 	}
 
@@ -720,12 +771,14 @@ func (p *parser) parseIdentOrCall() ast.Expr {
 	}
 
 	var stack [4]ast.IdentPart
-	parts := append(stack[:0], ast.IdentPart{Name: first.Value, Quoted: first.Quoted})
+	parts := append(stack[:0], ast.IdentPart{Name: p.tokVal(first), Quoted: first.Quoted})
 	for p.accept(lexer.Dot) {
 		if p.accept(lexer.Star) {
 			out := p.arena.allocIdentParts(len(parts))
 			copy(out, parts)
-			return &ast.StarExpr{Table: out, Start: start, End: p.prevEnd()}
+			st := &ast.StarExpr{Table: out}
+			st.SetSpan(start, p.prevEnd())
+			return st
 		}
 		seg := p.expect(lexer.Ident)
 		if p.at(lexer.LParen) {
@@ -733,18 +786,17 @@ func (p *parser) parseIdentOrCall() ast.Expr {
 			copy(qual, parts)
 			return p.parseCall(start, qual, seg)
 		}
-		parts = append(parts, ast.IdentPart{Name: seg.Value, Quoted: seg.Quoted})
+		parts = append(parts, ast.IdentPart{Name: p.tokVal(seg), Quoted: seg.Quoted})
 	}
 	out := p.arena.allocIdentParts(len(parts))
 	copy(out, parts)
 	ref := p.arena.newIdentRef()
 	ref.Parts = out
-	ref.Start = start
-	ref.End = p.prevEnd()
+	ref.SetSpan(start, p.prevEnd())
 	return ref
 }
 
-func (p *parser) parseCall(start lexer.Pos, qual []ast.IdentPart, nameTok *lexer.Token) ast.Expr {
+func (p *parser) parseCall(start lexer.Pos, qual []ast.IdentPart, nameTok *lexer.CompactToken) ast.Expr {
 	if len(qual) == 0 && nameTok.KW != lexer.KWNone {
 		switch nameTok.KW {
 		case lexer.KWMatch:
@@ -758,23 +810,85 @@ func (p *parser) parseCall(start lexer.Pos, qual []ast.IdentPart, nameTok *lexer
 		}
 	}
 
-	p.expect(lexer.LParen)
+	// Caller verified p.toks[p.i].Kind == lexer.LParen.
+	p.i++
 	distinct := false
-	if p.acceptKW(lexer.KWDistinct) {
+	if kw := p.toks[p.i].KW; kw == lexer.KWDistinct {
 		distinct = true
-	} else {
-		p.acceptKW(lexer.KWAll)
+		p.i++
+	} else if kw == lexer.KWAll {
+		p.i++
+	}
+
+	// Fast path for single-argument function calls (SUM(x), COUNT(*), MIN(x), ...).
+	cur := &p.toks[p.i]
+	if cur.Kind != lexer.RParen && !(cur.Kind == lexer.Ident && !cur.Quoted && p.toks[p.i+1].Kind == lexer.FatArrow) {
+		arg0 := p.parseExpr(0)
+		if p.toks[p.i].Kind == lexer.RParen {
+			endPos := p.toks[p.i].EndPos()
+			p.i++
+			a := &p.arena
+			if len(a.exprs) == cap(a.exprs) {
+				a.growExprs(1)
+			}
+			ei := len(a.exprs)
+			a.exprs = a.exprs[:ei+1]
+			a.exprs[ei] = arg0
+			args := a.exprs[ei : ei+1 : ei+1]
+
+			nt := &p.toks[p.i]
+			if nt.Kind != lexer.LParen && kwFlags[nt.KW]&kwMaskCallSuffix == 0 {
+				call := a.newCallExpr()
+				call.Name = p.tokVal(nameTok)
+				call.Distinct = distinct
+				call.Args = args
+				if len(qual) > 0 {
+					call.Extra = &ast.CallExtra{Qualifier: qual}
+				}
+				call.SetSpan(start, endPos)
+				return call
+			}
+			return p.finishCall(start, qual, nameTok, distinct, args, nil, nil)
+		}
+		base := len(p.exprScratch)
+		p.exprScratch = append(p.exprScratch, arg0)
+		return p.parseCallRest(start, qual, nameTok, distinct, base, true)
 	}
 
 	base := len(p.exprScratch)
+	return p.parseCallRest(start, qual, nameTok, distinct, base, false)
+}
+
+func (p *parser) parseCallRest(start lexer.Pos, qual []ast.IdentPart, nameTok *lexer.CompactToken, distinct bool, base int, hadFirst bool) ast.Expr {
 	var namedArgs []ast.NamedArg
 	var inCallOrder []ast.OrderItem
 
-	if !p.at(lexer.RParen) {
+	if hadFirst {
+		for p.accept(lexer.Comma) {
+			if p.at(lexer.Ident) && !p.peek().Quoted && p.peekAt(1).Kind == lexer.FatArrow {
+				aStart := p.peek().StartPos()
+				aName := p.tokVal(p.next())
+				p.i++ // =>
+				val := p.parseExpr(0)
+				namedArgs = append(namedArgs, ast.NamedArg{
+					Name:  aName,
+					Value: val,
+					Start: aStart,
+					End:   p.prevEnd(),
+				})
+			} else {
+				p.exprScratch = append(p.exprScratch, p.parseExpr(0))
+			}
+		}
+		if p.acceptKW(lexer.KWOrder) {
+			p.expectKW(lexer.KWBy)
+			inCallOrder = p.parseOrderItems()
+		}
+	} else if !p.at(lexer.RParen) {
 		for {
 			if p.at(lexer.Ident) && !p.peek().Quoted && p.peekAt(1).Kind == lexer.FatArrow {
-				aStart := p.peek().Pos
-				aName := p.next().Value
+				aStart := p.peek().StartPos()
+				aName := p.tokVal(p.next())
 				p.i++ // =>
 				val := p.parseExpr(0)
 				namedArgs = append(namedArgs, ast.NamedArg{
@@ -806,6 +920,10 @@ func (p *parser) parseCall(start lexer.Pos, qual []ast.IdentPart, nameTok *lexer
 		p.exprScratch = p.exprScratch[:base]
 	}
 
+	return p.finishCall(start, qual, nameTok, distinct, args, namedArgs, inCallOrder)
+}
+
+func (p *parser) finishCall(start lexer.Pos, qual []ast.IdentPart, nameTok *lexer.CompactToken, distinct bool, args []ast.Expr, namedArgs []ast.NamedArg, inCallOrder []ast.OrderItem) ast.Expr {
 	// ClickHouse parametric aggregate: fn(params...)(args...)
 	if len(qual) == 0 && len(namedArgs) == 0 && len(inCallOrder) == 0 && !distinct && p.at(lexer.LParen) {
 		p.i++ // (
@@ -819,41 +937,47 @@ func (p *parser) parseCall(start lexer.Pos, qual []ast.IdentPart, nameTok *lexer
 		}
 		p.expect(lexer.RParen)
 		pc := &ast.ParamCallExpr{
-			Name:     nameTok.Value,
+			Name:     p.tokVal(nameTok),
 			Params:   args,
 			Args:     callArgs,
 			Distinct: pDistinct,
-			Start:    start,
 		}
 		if p.atKW(lexer.KWFilter) {
 			pc.Filter = p.parseFilterClause()
 		}
-		pc.End = p.prevEnd()
+		pc.SetSpan(start, p.prevEnd())
 		return p.maybeParseOver(pc, start)
 	}
 
 	call := p.arena.newCallExpr()
-	call.Qualifier = qual
-	call.Name = nameTok.Value
+	call.Name = p.tokVal(nameTok)
 	call.Distinct = distinct
 	call.Args = args
-	call.NamedArgs = namedArgs
-	call.OrderBy = inCallOrder
-	call.Start = start
 
+	var filter ast.Expr
+	withinGroup := false
 	if p.acceptKW(lexer.KWWithin) {
 		p.expectKW(lexer.KWGroup)
 		p.expect(lexer.LParen)
 		p.expectKW(lexer.KWOrder)
 		p.expectKW(lexer.KWBy)
-		call.OrderBy = p.parseOrderItems()
-		call.WithinGroup = true
+		inCallOrder = p.parseOrderItems()
+		withinGroup = true
 		p.expect(lexer.RParen)
 	}
 	if p.atKW(lexer.KWFilter) {
-		call.Filter = p.parseFilterClause()
+		filter = p.parseFilterClause()
 	}
-	call.End = p.prevEnd()
+	if len(qual) > 0 || len(namedArgs) > 0 || len(inCallOrder) > 0 || filter != nil || withinGroup {
+		call.Extra = &ast.CallExtra{
+			Qualifier:   qual,
+			NamedArgs:   namedArgs,
+			OrderBy:     inCallOrder,
+			Filter:      filter,
+			WithinGroup: withinGroup,
+		}
+	}
+	call.SetSpan(start, p.prevEnd())
 	return p.maybeParseOver(call, start)
 }
 
@@ -870,14 +994,14 @@ func (p *parser) maybeParseOver(call ast.Expr, start lexer.Pos) ast.Expr {
 	if !p.acceptKW(lexer.KWOver) {
 		return call
 	}
-	w := &ast.WindowExpr{Call: call, Start: start}
+	w := &ast.WindowExpr{Call: call}
 	if p.at(lexer.LParen) {
 		spec := p.parseWindowSpec()
 		w.Spec = &spec
 	} else {
-		w.WindowName = p.expect(lexer.Ident).Value
+		w.WindowName = p.tokVal(p.expect(lexer.Ident))
 	}
-	w.End = p.prevEnd()
+	w.SetSpan(start, p.prevEnd())
 	return w
 }
 
@@ -890,13 +1014,12 @@ func (p *parser) parseMatchFunc(start lexer.Pos, phrase bool) *ast.MatchExpr {
 		Column: col,
 		Query:  query,
 		Phrase: phrase,
-		Start:  start,
 	}
 	for p.accept(lexer.Comma) {
 		if p.at(lexer.Ident) && !p.peek().Quoted &&
 			(p.peekAt(1).Kind == lexer.Eq || p.peekAt(1).Kind == lexer.FatArrow) {
-			aStart := p.peek().Pos
-			aName := p.next().Value
+			aStart := p.peek().StartPos()
+			aName := p.tokVal(p.next())
 			p.i++
 			val := p.parseExpr(0)
 			m.NamedOpts = append(m.NamedOpts, ast.NamedArg{
@@ -910,7 +1033,7 @@ func (p *parser) parseMatchFunc(start lexer.Pos, phrase bool) *ast.MatchExpr {
 		}
 	}
 	endTok := p.expect(lexer.RParen)
-	m.End = endTok.End
+	m.SetSpan(start, endTok.EndPos())
 	return m
 }
 
@@ -918,11 +1041,7 @@ func (p *parser) parseBM25Func(start lexer.Pos) *ast.BM25Expr {
 	p.expect(lexer.LParen)
 	args := p.parseExprList()
 	endTok := p.expect(lexer.RParen)
-	b := &ast.BM25Expr{
-		Args:  args,
-		Start: start,
-		End:   endTok.End,
-	}
+	b := &ast.BM25Expr{Args: args}
 	if len(args) >= 1 {
 		b.Column = args[0]
 	}
@@ -935,6 +1054,7 @@ func (p *parser) parseBM25Func(start lexer.Pos) *ast.BM25Expr {
 	if len(args) >= 4 {
 		b.B = args[3]
 	}
+	b.SetSpan(start, endTok.EndPos())
 	return b
 }
 
@@ -945,9 +1065,7 @@ func (p *parser) parseScoreFunc(start lexer.Pos) *ast.ScoreExpr {
 		args = p.parseExprList()
 	}
 	endTok := p.expect(lexer.RParen)
-	return &ast.ScoreExpr{
-		Args:  args,
-		Start: start,
-		End:   endTok.End,
-	}
+	sc := &ast.ScoreExpr{Args: args}
+	sc.SetSpan(start, endTok.EndPos())
+	return sc
 }

@@ -238,10 +238,10 @@ func TestDuckDBErgonomics(t *testing.T) {
 	if !sel.Distinct || len(sel.DistinctOn) != 1 {
 		t.Fatalf("expected DISTINCT ON (service), got distinct=%v len=%d", sel.Distinct, len(sel.DistinctOn))
 	}
-	if !sel.Targets[0].Star || len(sel.Targets[0].Exclude) != 2 || len(sel.Targets[0].Replace) != 1 {
+	if !sel.Targets[0].Star || sel.Targets[0].StarSpec == nil || len(sel.Targets[0].StarSpec.Exclude) != 2 || len(sel.Targets[0].StarSpec.Replace) != 1 {
 		t.Fatalf("target 0 = %+v", sel.Targets[0])
 	}
-	if !sel.Targets[1].Star || len(sel.Targets[1].Table) != 1 || len(sel.Targets[1].Exclude) != 1 {
+	if !sel.Targets[1].Star || sel.Targets[1].StarSpec == nil || len(sel.Targets[1].StarSpec.Table) != 1 || len(sel.Targets[1].StarSpec.Exclude) != 1 {
 		t.Fatalf("target 1 = %+v", sel.Targets[1])
 	}
 	if !sel.GroupAll {
@@ -279,7 +279,7 @@ func TestClickHouseParametricAndAggregates(t *testing.T) {
 		t.Fatalf("target 1 = %#v", sel.Targets[1].Expr)
 	}
 	c2, ok := sel.Targets[2].Expr.(*ast.CallExpr)
-	if !ok || !c2.WithinGroup || len(c2.OrderBy) != 1 || !c2.OrderBy[0].Desc {
+	if !ok || !c2.WithinGroup() || len(c2.OrderBy()) != 1 || !c2.OrderBy()[0].Desc {
 		t.Fatalf("target 2 = %#v", sel.Targets[2].Expr)
 	}
 	w3, ok := sel.Targets[3].Expr.(*ast.WindowExpr)
