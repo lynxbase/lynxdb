@@ -4741,6 +4741,67 @@ func (b *Block) DecodeCodes(ref *ColumnRef, dst *vec.Column) (int, bool, error) 
 	return int(size), true, b.readDictCodes(codes, size, ref.Count, sparse, b.Rows, dst)
 }
 
+// CountDictCodes sums table[code] across the ref.Count valid rows of an encDict
+// column without materializing a row codes slice or reading column presence.
+// len(table) must equal the dictionary entry count, and each entry holds 0 or 1.
+func (b *Block) CountDictCodes(ref *ColumnRef, table []uint8) (int, error) {
+	if ref.bad || ref.enc != encDict || len(table) < 2 || len(table) > maxDictSize {
+		return 0, ErrCorrupt
+	}
+	b.aheadCodes(ref)
+	src, err := b.codesSpan(ref)
+	if err != nil {
+		return 0, err
+	}
+	if len(src) == 0 {
+		return 0, ErrCorrupt
+	}
+	mode, codes := src[0], src[1:]
+	size := len(table)
+	width := uint(bits.Len64(uint64(size - 1)))
+	if mode == codesPacked {
+		if len(codes) != packedSize(ref.Count, width) {
+			return 0, ErrCorrupt
+		}
+		var total int
+		var ok bool
+		if size <= 256 {
+			total, ok = countPacked8(codes, ref.Count, width, table)
+		} else {
+			total, ok = countPacked16(codes, ref.Count, width, table)
+		}
+		if !ok {
+			return 0, ErrCorrupt
+		}
+
+		return total, nil
+	}
+	if mode != codesRuns {
+		return 0, ErrCorrupt
+	}
+	n, total := 0, 0
+	for len(codes) > 0 {
+		code, a := binary.Uvarint(codes)
+		if a <= 0 {
+			return 0, ErrCorrupt
+		}
+		run, c := binary.Uvarint(codes[a:])
+		if c <= 0 || code >= uint64(size) || run == 0 || run > uint64(ref.Count-n) {
+			return 0, ErrCorrupt
+		}
+		codes = codes[a+c:]
+		if table[code] != 0 {
+			total += int(run)
+		}
+		n += int(run)
+	}
+	if n != ref.Count {
+		return 0, ErrCorrupt
+	}
+
+	return total, nil
+}
+
 // DecodeEntries fills dst with the distinct values of a string or variant
 // column held as a dictionary or a constant, in byte order, one per row of
 // a flat column, without reading which rows hold which; it reports false,
