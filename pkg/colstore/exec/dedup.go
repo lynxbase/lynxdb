@@ -738,7 +738,7 @@ func selectBestRows(s *dedupWorkerScratch, tc *vec.Column, flip int64, count int
 // variable-length column data.
 func (x *execution) trySingleKeyConst(w *worker, tc *vec.Column, count int, rows []uint32) (handled bool, err error) {
 	d := x.dedup
-	if len(d.plan.keys) != 1 || !d.plan.plainCols || w.shared != nil {
+	if len(d.plan.keys) != 1 || !d.plan.plainCols || w.shared != nil || w.blockHasRest {
 		return false, nil
 	}
 	ke := d.plan.keys[0]
@@ -958,7 +958,7 @@ func (x *execution) dedupBlock(w *worker, count int, idx []uint32) error {
 	// max(2*L*Count, 256) rows via DecodeRows before touching the rest of the
 	// block.
 	probe := max(2*d.plan.limit*d.plan.count, dedupProbeMin)
-	if count > probe && d.plan.plainCols && w.shared == nil && d.probed.CompareAndSwap(false, true) {
+	if count > probe && d.plan.plainCols && w.shared == nil && !w.blockHasRest && d.probed.CompareAndSwap(false, true) {
 		selectBestRows(s, tc, d.flip, count, rows, probe)
 		worstProbe := s.probeHeap[0]
 		pr := s.probeRows[:0]
@@ -1008,7 +1008,7 @@ func (x *execution) dedupBlock(w *worker, count int, idx []uint32) error {
 		count, rows = len(rem), rem
 	}
 
-	if count <= w.rows/8 && d.plan.plainCols && w.shared == nil {
+	if count <= w.rows/8 && d.plan.plainCols && w.shared == nil && !w.blockHasRest {
 		if rows == nil {
 			out := s.rows[:0]
 			for j := 0; j < count; j++ {

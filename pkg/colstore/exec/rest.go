@@ -9,6 +9,8 @@ import (
 	"github.com/lynxbase/lynxdb/internal/querysort"
 	"github.com/lynxbase/lynxdb/pkg/colstore"
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
+	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
+	"github.com/lynxbase/lynxdb/pkg/colstore/variant"
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
 
@@ -187,6 +189,57 @@ func (r *resolver) fields(x *execution, parts []*colstore.Handle, names *fieldNa
 			r.cells = append(r.cells, cell{pk.row, v})
 		}
 		r.spans = append(r.spans, fieldSpan{field: h.field, block: block, from: int32(from), to: int32(len(r.cells))})
+	}
+	if names.q.under != nil {
+		if restID, hasRest := p.PathID(shred.RestPath); hasRest {
+			if restRef, has := r.b.Column(restID, vec.KindVariant); has && restRef.Count > 0 {
+				if err := r.decode(restRef, picks); err != nil {
+					return err
+				}
+				var matchedKeys []string
+				seenKeys := map[string]struct{}{}
+				for _, pk := range picks {
+					row := int(pk.loc & 0xFFFF)
+					if !r.col.IsValid(row) {
+						continue
+					}
+					variant.ForEachObjectKey(r.col.Bytes(row), func(k []byte, _ byte) bool {
+						ks := string(k)
+						if !names.skip(ks) {
+							if _, dup := seenKeys[ks]; !dup {
+								seenKeys[ks] = struct{}{}
+								matchedKeys = append(matchedKeys, ks)
+							}
+						}
+
+						return true
+					})
+				}
+				for _, ks := range matchedKeys {
+					id := names.id(ks)
+					if id < 0 {
+						continue
+					}
+					from := len(r.cells)
+					for _, pk := range picks {
+						row := int(pk.loc & 0xFFFF)
+						if !r.col.IsValid(row) {
+							continue
+						}
+						if rv, ok := r.jsonScratch.scanVariantRestPath(r.col.Bytes(row), ks, nil, true); ok {
+							if rv.Kind == vec.KindString || rv.Kind == vec.KindVariant {
+								rv.Bytes = r.keep(rv.Bytes)
+							}
+							r.cells = append(r.cells, cell{pk.row, rv})
+						}
+					}
+					if len(r.cells) > from {
+						r.spans = append(r.spans, fieldSpan{field: id, block: block, from: int32(from), to: int32(len(r.cells))})
+						x.markRestResolved(ks)
+					}
+				}
+			}
+		}
 	}
 
 	return nil

@@ -18,7 +18,9 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/colstore/exec"
 	"github.com/lynxbase/lynxdb/pkg/colstore/manifest"
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
+	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
 	"github.com/lynxbase/lynxdb/pkg/colstore/tier"
+	"github.com/lynxbase/lynxdb/pkg/colstore/variant"
 	"github.com/lynxbase/lynxdb/pkg/engine/columnar"
 	"github.com/lynxbase/lynxdb/pkg/ir"
 	"github.com/lynxbase/lynxdb/pkg/mem"
@@ -26,6 +28,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/objstore/cache"
 	"github.com/lynxbase/lynxdb/pkg/query"
 	"github.com/lynxbase/lynxdb/pkg/spill"
+	"github.com/lynxbase/lynxdb/pkg/vec"
 )
 
 // DefaultSource is the index that a query without a source reads and that
@@ -670,11 +673,48 @@ func (db *DB) Fields(index string) ([]string, bool) {
 	defer snap.Release()
 	seen := map[string]bool{}
 	var out []string
+	var b part.Block
+	defer b.Release()
+	var restCol vec.Column
 	for _, h := range snap.Parts() {
 		for _, p := range h.Paths() {
 			if !seen[p] {
 				seen[p] = true
 				out = append(out, p)
+			}
+		}
+		restID, hasRest := h.PathID(shred.RestPath)
+		if !hasRest || !h.IsOpen() {
+			continue
+		}
+		for i := 0; i < h.NumBlocks(); i++ {
+			has, err := h.HasColumnKindContext(context.Background(), i, restID, vec.KindVariant)
+			if err != nil || !has {
+				continue
+			}
+			if err := h.OpenBlock(i, &b); err != nil {
+				continue
+			}
+			ref, ok := b.Column(restID, vec.KindVariant)
+			if !ok || ref.Count == 0 {
+				continue
+			}
+			if err := b.Decode(ref, &restCol); err != nil {
+				continue
+			}
+			for row := 0; row < restCol.Rows; row++ {
+				if !restCol.IsValid(row) {
+					continue
+				}
+				variant.ForEachObjectKey(restCol.Bytes(row), func(k []byte, _ byte) bool {
+					ks := string(k)
+					if !seen[ks] {
+						seen[ks] = true
+						out = append(out, ks)
+					}
+
+					return true
+				})
 			}
 		}
 	}

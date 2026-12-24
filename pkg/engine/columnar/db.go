@@ -1314,9 +1314,18 @@ type queryTables struct {
 	missingCold map[string][]manifest.PartEntry
 	coldDir     string
 	names       func() []string
+	maxColumns  func(string) int
 }
 
 func (t queryTables) Names() []string { return t.names() }
+
+func (t queryTables) MaxColumns(name string) int {
+	if t.maxColumns != nil {
+		return t.maxColumns(name)
+	}
+
+	return shred.DefaultMaxColumns
+}
 
 func (t queryTables) Snapshot(name string) (*colstore.Snapshot, bool) {
 	s := t.parts[name]
@@ -1367,8 +1376,9 @@ func (db *DB) pinSource(ctx context.Context, name string) (*colstore.Snapshot, [
 
 func (db *DB) querySources(ctx context.Context, plan *ir.Plan, defaultSource string) (out queryTables, err error) {
 	tables := queryTables{
-		parts:   make(map[string]*colstore.Snapshot),
-		coldDir: db.cfg.ColdLocalDir,
+		parts:      make(map[string]*colstore.Snapshot),
+		coldDir:    db.cfg.ColdLocalDir,
+		maxColumns: db.MaxColumns,
 		names: sync.OnceValue(func() []string {
 			// A wildcard must not silently return incomplete results.
 			names := db.Names()

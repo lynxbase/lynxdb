@@ -176,8 +176,10 @@ func (f *fields) Field(path string) exec.Value {
 	v, ok := f.row[path]
 	if !ok {
 		if v, ok = member(f.row, path); !ok {
-			if v, ok = objectFromMembers(f.row, path); !ok {
-				return exec.Value{}
+			if v, ok = restMember(f.row, path); !ok {
+				if v, ok = objectFromMembers(f.row, path); !ok {
+					return exec.Value{}
+				}
 			}
 		}
 	}
@@ -185,6 +187,40 @@ func (f *fields) Field(path string) exec.Value {
 	x, f.buf = ExecValue(v, f.buf)
 
 	return x
+}
+
+// restMember looks up path inside row[shred.RestPath], checking exact flattened
+// dotted keys and nested ancestor objects stored inside _rest.
+func restMember(row map[string]event.Value, path string) (event.Value, bool) {
+	if path == shred.RestPath {
+		return event.Value{}, false
+	}
+	rest, ok := row[shred.RestPath]
+	if !ok || rest.Type() != event.FieldTypeObject {
+		return event.Value{}, false
+	}
+	obj := rest.AsObject()
+	if v, ok := obj[path]; ok {
+		return v, true
+	}
+	for at := strings.LastIndexByte(path, '.'); at > 0; at = strings.LastIndexByte(path[:at], '.') {
+		v, ok := obj[path[:at]]
+		if !ok {
+			continue
+		}
+		for _, name := range strings.Split(path[at+1:], ".") {
+			if v.Type() != event.FieldTypeObject {
+				return event.Value{}, false
+			}
+			if v, ok = v.AsObject()[name]; !ok {
+				return event.Value{}, false
+			}
+		}
+
+		return v, true
+	}
+
+	return event.Value{}, false
 }
 
 func (f *fields) Values(fn func(exec.Value) bool) {

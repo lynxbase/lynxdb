@@ -113,9 +113,12 @@ type Result struct {
 	HasMore bool
 	// MatchedAll reports that the scan counted every matching input row.
 	MatchedAll bool
-	Columns    []Column
-	Rows       int
-	Stats      Stats
+	Columns []Column
+	Rows    int
+	Stats   Stats
+	// RestResolved names fields that were resolved from _rest overflow columns
+	// during execution, sorted without repeats.
+	RestResolved []string
 }
 
 // RetainedBytes returns the heap capacity, in bytes, retained by the result's

@@ -208,6 +208,7 @@ type scratch struct {
 	anyMask          []uint8
 	verdictWordCache *[1024]verdictWordSlot
 	verdictCacheGen  uint64
+	restCache        []restCacheEntry
 }
 
 // worker is the state one scan goroutine owns for one query.
@@ -237,6 +238,10 @@ type worker struct {
 	// place is the place in the table of the first row that the worker sees
 	// of the open block, for plans that locate rows.
 	place int64
+	// blockHasRest is set while the open block holds a _rest overflow column.
+	// restHit marks plan paths that actually resolved values from _rest.
+	blockHasRest bool
+	restHit      []bool
 
 	blocks, matched, undecoded int64
 	partialCount               bool
@@ -479,6 +484,9 @@ func (w *worker) held() int {
 	for i := range w.outs {
 		n += w.outs[i].held()
 	}
+	for i := range w.restCache {
+		n += w.restCache[i].held()
+	}
 	for i := range w.sels {
 		n += used(w.sels[i].mask) + 4*used(w.sels[i].list) + 8*used(w.sels[i].bits)
 	}
@@ -549,13 +557,14 @@ func (w *worker) open(p *part.Part, b *part.Block) {
 	clear(w.seenOK)
 	clear(w.lensOK)
 	clear(w.codesOK)
+	w.blockHasRest = w.q.restPath >= 0 && w.pathOK[w.q.restPath] && w.ref(w.q.restPath, vec.KindVariant) != nil
 }
 
 // dictionary returns the dictionary of the open part whose codes the open
 // block stores in place of the strings at path, or nil when the block has
 // the strings themselves or none.
 func (w *worker) dictionary(path int) (*part.Dictionary, *part.ColumnRef) {
-	if w.shared != nil {
+	if w.shared != nil || w.blockHasRest {
 		return nil, nil
 	}
 	ref := w.ref(path, vec.KindString)
@@ -629,8 +638,17 @@ func (w *worker) ref(path int, kind vec.Kind) *part.ColumnRef {
 }
 
 // column decodes the block's column of kind at path once, and returns nil
-// when no row holds such a value.
+// when no row holds such a value. When the open block carries _rest overflow,
+// non-system columns transparently project matching _rest entries.
 func (w *worker) column(path int, kind vec.Kind) (*vec.Column, error) {
+	if w.blockHasRest && path != w.q.restPath && w.q.paths[path] != part.TimePath {
+		return w.restColumn(path, kind)
+	}
+
+	return w.nativeColumn(path, kind)
+}
+
+func (w *worker) nativeColumn(path int, kind vec.Kind) (*vec.Column, error) {
 	if w.shared != nil {
 		return w.sharedColumn(path, kind), nil
 	}
@@ -686,7 +704,7 @@ func (w *worker) useLengths(path int) bool {
 // when the column is absent, already decoded, lives in a shared window, or uses
 // an encoding DecodeLengths does not handle, so callers fall back cleanly.
 func (w *worker) stringLengths(path int) (*vec.Column, error) {
-	if w.shared != nil || w.b == nil {
+	if w.shared != nil || w.b == nil || w.blockHasRest {
 		return nil, nil
 	}
 	s := path*kindSlots + int(vec.KindString) - 1

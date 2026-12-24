@@ -198,6 +198,8 @@ type execution struct {
 	others *otherGroups
 	// verdicts holds what the predicates of the filter give for the
 	// strings of part dictionaries.
+	restMu       sync.Mutex
+	restResolved map[string]struct{}
 	verdictMu   sync.Mutex
 	verdicts    map[verdictKey]*verdicts
 	verdictAcct mem.Account
@@ -552,6 +554,7 @@ func run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options, 
 		return nil, budget.Check(err)
 	}
 	res.HasMore = x.hasMore || x.pageRows > 0 && x.first != nil && !x.first.waitExtra
+	res.RestResolved = x.collectRestResolved(active)
 	res.Stats = Stats{
 		Blocks:         stats.Blocks,
 		SkippedByKey:   stats.SkippedByKey + x.skippedByKey.Load(),
@@ -729,7 +732,7 @@ func (x *execution) block(n int, p *part.Part, b *part.Block) error {
 	}
 	count, idx := w.rows, []uint32(nil)
 	if q.filter != nil {
-		if q.agg != nil && q.agg.rowsOnly && len(q.agg.keys) == 0 {
+		if !w.blockHasRest && q.agg != nil && q.agg.rowsOnly && len(q.agg.keys) == 0 {
 			n, ok, err := w.directoryCount(q.filter)
 			if err = w.faulted(err); err != nil {
 				return err
