@@ -158,3 +158,68 @@ func Histogram16(counts []uint32, codes []uint16) {
 		counts[c]++
 	}
 }
+
+// CountLookup8 returns the sum of table[codes[i]] across codes; table holds 0
+// or 1 per code and must cover every code.
+func CountLookup8(codes, table []uint8) int {
+	n := len(codes)
+	var c0, c1, c2, c3 int
+	i := 0
+	if len(table) >= 256 {
+		t := (*[256]uint8)(table)
+		for ; i+4 <= n; i += 4 {
+			c0 += int(t[codes[i]])
+			c1 += int(t[codes[i+1]])
+			c2 += int(t[codes[i+2]])
+			c3 += int(t[codes[i+3]])
+		}
+		for ; i < n; i++ {
+			c0 += int(t[codes[i]])
+		}
+
+		return c0 + c1 + c2 + c3
+	}
+	for ; i+4 <= n; i += 4 {
+		c0 += int(table[codes[i]])
+		c1 += int(table[codes[i+1]])
+		c2 += int(table[codes[i+2]])
+		c3 += int(table[codes[i+3]])
+	}
+	for ; i < n; i++ {
+		c0 += int(table[codes[i]])
+	}
+
+	return c0 + c1 + c2 + c3
+}
+
+// CountLookup16 is CountLookup8 for 16-bit codes.
+func CountLookup16(codes []uint16, table []uint8) int {
+	n := len(codes)
+	var c0, c1, c2, c3 int
+	i := 0
+	if len(table) >= 65536 {
+		t := (*[65536]uint8)(table)
+		for ; i+4 <= n; i += 4 {
+			c0 += int(t[codes[i]])
+			c1 += int(t[codes[i+1]])
+			c2 += int(t[codes[i+2]])
+			c3 += int(t[codes[i+3]])
+		}
+		for ; i < n; i++ {
+			c0 += int(t[codes[i]])
+		}
+
+		return c0 + c1 + c2 + c3
+	}
+	for ; i+4 <= n; i += 4 {
+		c0 += int(table[codes[i]])
+		c1 += int(table[codes[i+1]])
+		c2 += int(table[codes[i+2]])
+		c3 += int(table[codes[i+3]])
+	}
+	for ; i < n; i++ {
+		c0 += int(table[codes[i]])
+	}
+
+	return c0 + c1 + c2 + c3
+}
