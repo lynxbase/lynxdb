@@ -132,11 +132,18 @@ func (m *mockS3Server) serveS3(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusOK)
 		case http.MethodGet:
 			if q.Get("list-type") == "2" {
-				m.handleListV2(w, q.Get("prefix"), q.Get("continuation-token"))
+				m.handleListV2(w, q.Get("prefix"), q.Get("start-after"), q.Get("continuation-token"))
 
 				return
 			}
 			w.WriteHeader(http.StatusOK)
+		case http.MethodPost:
+			if _, hasDelete := q["delete"]; hasDelete {
+				m.handleDeleteBatch(w, r)
+
+				return
+			}
+			w.WriteHeader(http.StatusMethodNotAllowed)
 		default:
 			w.WriteHeader(http.StatusMethodNotAllowed)
 		}
@@ -380,11 +387,37 @@ func (m *mockS3Server) serveS3(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (m *mockS3Server) handleListV2(w http.ResponseWriter, prefix, token string) {
+func (m *mockS3Server) handleDeleteBatch(w http.ResponseWriter, r *http.Request) {
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		m.writeError(w, http.StatusBadRequest, "IncompleteBody", err.Error())
+
+		return
+	}
+	var req struct {
+		Objects []struct {
+			Key string `xml:"Key"`
+		} `xml:"Object"`
+	}
+	if err := xml.Unmarshal(body, &req); err != nil {
+		m.writeError(w, http.StatusBadRequest, "MalformedXML", err.Error())
+
+		return
+	}
+	m.mu.Lock()
+	for _, obj := range req.Objects {
+		delete(m.objects, obj.Key)
+	}
+	m.mu.Unlock()
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(`<DeleteResult></DeleteResult>`))
+}
+
+func (m *mockS3Server) handleListV2(w http.ResponseWriter, prefix, startAfter, token string) {
 	m.mu.RLock()
 	keys := make([]string, 0, len(m.objects))
 	for k := range m.objects {
-		if strings.HasPrefix(k, prefix) {
+		if strings.HasPrefix(k, prefix) && (startAfter == "" || k > startAfter) {
 			keys = append(keys, k)
 		}
 	}
@@ -595,6 +628,23 @@ func TestS3ClientCRUDConditionalRegionAndHTTP1OnlyTLS(t *testing.T) {
 		t.Fatalf("unexpected paginated List output: %v", listed)
 	}
 
+	var listedAfter []string
+	if err := client.ListAfter(ctx, "parts/", "parts/0002.part", func(om objstore.ObjectMeta) error {
+		listedAfter = append(listedAfter, om.Key)
+
+		return nil
+	}); err != nil {
+		t.Fatalf("ListAfter: %v", err)
+	}
+	if len(listedAfter) != 2 || listedAfter[0] != "parts/0003.part" || listedAfter[1] != "parts/0004.part" {
+		t.Fatalf("unexpected ListAfter output: %v", listedAfter)
+	}
+
+	gotAll, gotMeta, err := client.Get(ctx, "parts/0003.part", objstore.GetOptions{Class: objstore.ClassMetadata})
+	if err != nil || string(gotAll) != "part-3" || gotMeta.ETag == "" {
+		t.Fatalf("Get: (%q, %+v, %v)", gotAll, gotMeta, err)
+	}
+
 	head, err := client.Head(ctx, "parts/0002.part")
 	if err != nil || head.Size != 6 {
 		t.Fatalf("Head: meta=%+v err=%v", head, err)
@@ -604,6 +654,14 @@ func TestS3ClientCRUDConditionalRegionAndHTTP1OnlyTLS(t *testing.T) {
 	}
 	if _, err := client.Head(ctx, "parts/0002.part"); !errors.Is(err, objstore.ErrNotFound) {
 		t.Fatalf("Head after Delete: got %v, want ErrNotFound", err)
+	}
+	if err := client.DeleteBatch(ctx, []string{"parts/0003.part", "parts/0004.part"}); err != nil {
+		t.Fatalf("DeleteBatch: %v", err)
+	}
+	for _, k := range []string{"parts/0003.part", "parts/0004.part"} {
+		if _, err := client.Head(ctx, k); !errors.Is(err, objstore.ErrNotFound) {
+			t.Fatalf("Head %s after DeleteBatch: got %v, want ErrNotFound", k, err)
+		}
 	}
 
 	// Confirm HTTP/2 was never negotiated over TLS despite EnableHTTP2=true on server.

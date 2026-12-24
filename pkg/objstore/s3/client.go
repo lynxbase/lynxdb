@@ -3,8 +3,10 @@ package s3
 import (
 	"bytes"
 	"context"
+	"crypto/md5"
 	"crypto/sha256"
 	"crypto/tls"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -1799,8 +1801,75 @@ func (c *Client) Head(ctx context.Context, key string) (objstore.ObjectMeta, err
 	}, nil
 }
 
+func getStatusForErr(err error) objstore.GetStatus {
+	var apiErr *APIError
+	if errors.As(err, &apiErr) {
+		return getStatusFromHTTP(apiErr.StatusCode)
+	}
+	switch {
+	case errors.Is(err, objstore.ErrNotFound):
+		return objstore.GetStatus404
+	case errors.Is(err, objstore.ErrPreconditionFailed):
+		return objstore.GetStatus412
+	default:
+		return objstore.GetStatusErr
+	}
+}
+
+// Get reads an entire object and its metadata in a single HTTP GET request.
+func (c *Client) Get(ctx context.Context, key string, opts objstore.GetOptions) ([]byte, objstore.ObjectMeta, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, objstore.ObjectMeta{}, err
+	}
+	if c.closed.Load() {
+		return nil, objstore.ObjectMeta{}, objstore.ErrClosed
+	}
+
+	fullKey := c.objectFullKey(key)
+	var hdrs http.Header
+	if opts.IfMatchETag != "" {
+		hdrs = http.Header{
+			"If-Match": []string{objstore.FormatETagHeader(opts.IfMatchETag)},
+		}
+	}
+
+	waitStart := c.now()
+	c.metrics.BeginOp(objstore.StoreOpGetRange)
+
+	body, respHdr, err := c.doBufferedRequest(ctx, http.MethodGet, fullKey, "", hdrs, nil, c.emptyPayloadHash())
+	if err != nil {
+		c.endOp(objstore.StoreOpGetRange, objstore.SizeClassLE256K, waitStart)
+		c.metrics.RecordGet(opts.Class, getStatusForErr(err), 0)
+
+		return nil, objstore.ObjectMeta{}, fmt.Errorf("s3 get %s: %w", key, err)
+	}
+
+	elapsedNS := c.now().Sub(waitStart).Nanoseconds()
+	c.endOp(objstore.StoreOpGetRange, objstore.SizeClassForBytes(int64(len(body))), waitStart)
+	c.metrics.RecordGet(opts.Class, objstore.GetStatusOK, int64(len(body)))
+	objstore.IOStatsFrom(ctx).RecordGet(int64(len(body)), elapsedNS)
+
+	meta := objstore.ObjectMeta{
+		Key:          key,
+		Size:         int64(len(body)),
+		ETag:         objstore.NormalizeETag(respHdr.Get("ETag")),
+		LastModified: parseS3Time(respHdr.Get("Last-Modified")),
+	}
+
+	return body, meta, nil
+}
+
 // List iterates over every object matching prefix using S3 ListObjectsV2 pagination.
 func (c *Client) List(ctx context.Context, prefix string, fn func(objstore.ObjectMeta) error) error {
+	return c.ListAfter(ctx, prefix, "", fn)
+}
+
+// ListAfter iterates over objects matching prefix strictly greater than startAfter
+// using S3 ListObjectsV2 start-after pagination.
+func (c *Client) ListAfter(ctx context.Context, prefix, startAfter string, fn func(objstore.ObjectMeta) error) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1812,6 +1881,10 @@ func (c *Client) List(ctx context.Context, prefix string, fn func(objstore.Objec
 	}
 
 	fullPrefix := c.objectFullKey(prefix)
+	fullStartAfter := ""
+	if startAfter != "" {
+		fullStartAfter = c.objectFullKey(startAfter)
+	}
 	continuation := ""
 	waitStart := c.now()
 	c.metrics.BeginOp(objstore.StoreOpList)
@@ -1830,6 +1903,9 @@ func (c *Client) List(ctx context.Context, prefix string, fn func(objstore.Objec
 		if continuation != "" {
 			q.WriteString("&continuation-token=")
 			q.WriteString(encodeRFC3986String(continuation, true))
+		} else if fullStartAfter != "" {
+			q.WriteString("&start-after=")
+			q.WriteString(encodeRFC3986String(fullStartAfter, true))
 		}
 
 		body, _, err := c.doBufferedRequest(ctx, http.MethodGet, "", q.String(), nil, nil, c.emptyPayloadHash())
@@ -1890,6 +1966,64 @@ func (c *Client) Delete(ctx context.Context, key string) error {
 
 	return nil
 }
+
+const maxS3DeleteBatch = 1000
+
+// DeleteBatch removes up to 1,000 keys per S3 DeleteObjects (POST /?delete)
+// request idempotently.
+func (c *Client) DeleteBatch(ctx context.Context, keys []string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if c.closed.Load() {
+		return objstore.ErrClosed
+	}
+	if len(keys) == 0 {
+		return nil
+	}
+
+	fullKeys := make([]string, len(keys))
+	for i, k := range keys {
+		fullKeys[i] = c.objectFullKey(k)
+	}
+
+	for off := 0; off < len(fullKeys); off += maxS3DeleteBatch {
+		end := min(off+maxS3DeleteBatch, len(fullKeys))
+		payload := encodeDeleteObjectsXML(fullKeys[off:end])
+		sumMD5 := md5.Sum(payload)
+		hdrs := http.Header{
+			"Content-Type": []string{"application/xml"},
+			"Content-MD5":  []string{base64.StdEncoding.EncodeToString(sumMD5[:])},
+		}
+		payloadHash := UnsignedPayload
+		if !c.useUnsignedPayload() {
+			sumSHA := sha256.Sum256(payload)
+			payloadHash = hex.EncodeToString(sumSHA[:])
+		}
+
+		waitStart := c.now()
+		c.metrics.BeginOp(objstore.StoreOpDelete)
+		body, _, err := c.doBufferedRequest(ctx, http.MethodPost, "", "delete=", hdrs, payload, payloadHash)
+		c.endOp(objstore.StoreOpDelete, objstore.SizeClassForBytes(int64(len(payload))), waitStart)
+		if err != nil {
+			return fmt.Errorf("s3 delete batch (%d keys): %w", end-off, err)
+		}
+		if err := parseDeleteObjectsXML(body); err != nil {
+			return fmt.Errorf("s3 delete batch (%d keys): %w", end-off, err)
+		}
+	}
+
+	return nil
+}
+
+var (
+	_ objstore.ObjectGetter = (*Client)(nil)
+	_ objstore.PrefixLister = (*Client)(nil)
+	_ objstore.BatchDeleter = (*Client)(nil)
+)
 
 // Close stops background DNS refreshes, waits for any exiting hedge goroutines,
 // and closes idle HTTP/1.1 connections.

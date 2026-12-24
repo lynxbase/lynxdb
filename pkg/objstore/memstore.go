@@ -53,6 +53,50 @@ func (m *MemStore) SetClock(nowFn func() time.Time) {
 	m.mu.Unlock()
 }
 
+// Get reads the full payload and metadata for key in a single call.
+func (m *MemStore) Get(ctx context.Context, key string, opts GetOptions) ([]byte, ObjectMeta, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, ObjectMeta{}, err
+	}
+	if ql := QueryLimiterFrom(ctx); ql != nil {
+		if err := ql.Acquire(ctx); err != nil {
+			return nil, ObjectMeta{}, err
+		}
+		defer ql.Release()
+	}
+
+	start := time.Now()
+	m.mu.RLock()
+	if m.closed {
+		m.mu.RUnlock()
+
+		return nil, ObjectMeta{}, ErrClosed
+	}
+	obj, ok := m.objects[key]
+	if !ok {
+		m.mu.RUnlock()
+
+		return nil, ObjectMeta{}, fmt.Errorf("memstore get %s: %w", key, ErrNotFound)
+	}
+	if opts.IfMatchETag != "" && NormalizeETag(opts.IfMatchETag) != obj.etag {
+		m.mu.RUnlock()
+
+		return nil, ObjectMeta{}, fmt.Errorf("memstore get %s: etag mismatch: %w", key, ErrPreconditionFailed)
+	}
+	out := bytes.Clone(obj.data)
+	meta := ObjectMeta{
+		Key:          key,
+		Size:         int64(len(obj.data)),
+		ETag:         obj.etag,
+		LastModified: obj.lastModified,
+	}
+	m.mu.RUnlock()
+
+	IOStatsFrom(ctx).RecordGet(int64(len(out)), time.Since(start).Nanoseconds())
+
+	return out, meta, nil
+}
+
 // GetRange reads [r.Offset, r.Offset+r.Length) of key into dst.
 func (m *MemStore) GetRange(ctx context.Context, key string, r ByteRange, dst []byte, opts GetOptions) (int, error) {
 	if err := ctx.Err(); err != nil {
@@ -235,6 +279,12 @@ func (m *MemStore) Head(ctx context.Context, key string) (ObjectMeta, error) {
 
 // List invokes fn in lexicographical key order for every object matching prefix.
 func (m *MemStore) List(ctx context.Context, prefix string, fn func(ObjectMeta) error) error {
+	return m.ListAfter(ctx, prefix, "", fn)
+}
+
+// ListAfter invokes fn in lexicographical key order for every object matching
+// prefix with key > startAfter.
+func (m *MemStore) ListAfter(ctx context.Context, prefix, startAfter string, fn func(ObjectMeta) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -246,7 +296,7 @@ func (m *MemStore) List(ctx context.Context, prefix string, fn func(ObjectMeta) 
 	}
 	metas := make([]ObjectMeta, 0, len(m.objects))
 	for k, obj := range m.objects {
-		if strings.HasPrefix(k, prefix) {
+		if strings.HasPrefix(k, prefix) && (startAfter == "" || k > startAfter) {
 			metas = append(metas, ObjectMeta{
 				Key:          k,
 				Size:         int64(len(obj.data)),
@@ -284,6 +334,23 @@ func (m *MemStore) Delete(ctx context.Context, key string) error {
 		return ErrClosed
 	}
 	delete(m.objects, key)
+
+	return nil
+}
+
+// DeleteBatch removes keys idempotently in one atomic lock acquisition.
+func (m *MemStore) DeleteBatch(ctx context.Context, keys []string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return ErrClosed
+	}
+	for _, key := range keys {
+		delete(m.objects, key)
+	}
 
 	return nil
 }
