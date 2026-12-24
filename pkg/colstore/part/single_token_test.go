@@ -614,3 +614,77 @@ func TestFindTimedBase32OverflowAndRemoteDictMissIO(t *testing.T) {
 		}
 	}
 }
+
+func TestColumnRefMayEqualBytes(t *testing.T) {
+	t.Parallel()
+	const rows = 256
+	batch := shred.NewBatch(shred.Options{})
+	for r := range rows {
+		batch.Times = append(batch.Times, int64(1_700_000_000_000_000+r*1000))
+		// Lowercase hex 16-char single-token column (no empty strings).
+		batch.Col("hex", vec.KindString).AppendBytes(r, []byte(fmt.Sprintf("a%015x", r)))
+		// Lowercase hex with one empty string at row 0.
+		if r == 0 {
+			batch.Col("hex_empty", vec.KindString).AppendBytes(r, nil)
+		} else {
+			batch.Col("hex_empty", vec.KindString).AppendBytes(r, []byte(fmt.Sprintf("a%015x", r)))
+		}
+		// Constant column.
+		batch.Col("cst", vec.KindString).AppendBytes(r, []byte("only-value"))
+	}
+	batch.Rows = rows
+
+	var buf bytes.Buffer
+	w := NewWriter(&buf, Options{NoTokenFilter: true})
+	if err := w.WriteBatch(batch); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	p, err := Open(buf.Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var b Block
+	if err := p.OpenBlock(0, &b); err != nil {
+		t.Fatal(err)
+	}
+	defer b.Release()
+
+	hexID, _ := p.PathID("hex")
+	hexRef, _ := b.Column(hexID, vec.KindString)
+	if hexRef.MayEqualBytes(nil) {
+		t.Fatal("non-empty hex column must rule out empty string")
+	}
+	if hexRef.MayEqualBytes([]byte("a00000000000000z")) {
+		t.Fatal("hex column must rule out char 'z'")
+	}
+	if hexRef.MayEqualBytes([]byte("A000000000000001")) {
+		t.Fatal("lowercase hex column must rule out uppercase 'A'")
+	}
+	if hexRef.MayEqualBytes([]byte("a0000000000000")) {
+		t.Fatal("16-char hex column must rule out 14-char string")
+	}
+	if hexRef.MayEqualBytes([]byte("a0000000-0000001")) {
+		t.Fatal("single-token hex column must rule out separator '-'")
+	}
+	if !hexRef.MayEqualBytes([]byte("a000000000000001")) {
+		t.Fatal("hex column must allow existing value")
+	}
+
+	hexEmptyID, _ := p.PathID("hex_empty")
+	hexEmptyRef, _ := b.Column(hexEmptyID, vec.KindString)
+	if !hexEmptyRef.MayEqualBytes(nil) {
+		t.Fatal("hex_empty column must allow empty string")
+	}
+	if hexEmptyRef.MayEqualBytes([]byte("a00000000000000z")) {
+		t.Fatal("hex_empty column must still rule out char 'z'")
+	}
+
+	cstID, _ := p.PathID("cst")
+	cstRef, _ := b.Column(cstID, vec.KindString)
+	if !cstRef.MayEqualBytes([]byte("only-value")) || cstRef.MayEqualBytes([]byte("other")) {
+		t.Fatal("const column MayEqualBytes mismatch")
+	}
+}

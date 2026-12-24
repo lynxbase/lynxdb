@@ -1,6 +1,8 @@
 package part
 
 import (
+	"bytes"
+
 	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
@@ -255,6 +257,44 @@ func (c *ColumnRef) MayHoldMatch(words [][]byte, prefix, exactSub []byte) bool {
 	}
 	lowerOnly := c.extFlags&flagSingleTokenLower != 0
 	for _, b := range exactSub {
+		bit := singleTokenBit[b]
+		if bit == 0 || charMask&bit == 0 {
+			return false
+		}
+		if lowerOnly && bit&singleTokenUpperBit != 0 {
+			return false
+		}
+	}
+
+	return true
+}
+
+// MayEqualBytes reports whether c may hold a string equal to want, using
+// per-block constant values, string prefix bounds, and single-token metadata.
+func (c *ColumnRef) MayEqualBytes(want []byte) bool {
+	if c.Const() {
+		return bytes.Equal(c.ConstBytes(), want)
+	}
+	if c.HasStringBounds() {
+		lit := MakeStrPrefix(want)
+		if cLo, _ := CompareStrPrefix(c.MinStrPrefix(), lit); cLo > 0 {
+			return false
+		}
+		if cHi, _ := CompareStrPrefix(c.MaxStrPrefix(), lit); cHi < 0 {
+			return false
+		}
+	}
+	if len(want) == 0 || !c.SingleToken() {
+		return true
+	}
+	charMask := c.singleTokenMeta & singleTokenCharMaskAll
+	tokMin := int((c.singleTokenMeta >> singleTokenMinShift) & singleTokenLenCap)
+	tokMax := int((c.singleTokenMeta >> singleTokenMaxShift) & singleTokenLenCap)
+	if len(want) < tokMin || (tokMax < singleTokenLenCap && len(want) > tokMax) {
+		return false
+	}
+	lowerOnly := c.extFlags&flagSingleTokenLower != 0
+	for _, b := range want {
 		bit := singleTokenBit[b]
 		if bit == 0 || charMask&bit == 0 {
 			return false

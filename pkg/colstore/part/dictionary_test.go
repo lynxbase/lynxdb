@@ -953,3 +953,101 @@ func TestDictFillColdPrefetchGuardAndCoalesce(t *testing.T) {
 		t.Fatalf("whole-dict promotion did not cover [%d..%d): %v", d.off, d.off+d.size, requests.spans)
 	}
 }
+
+func TestDictionaryLowerBound(t *testing.T) {
+	t.Parallel()
+	docs := accountDocs(40000, 22000, 97, 0)
+	localPart := plannedPart(t, docs, 4096, Options{})
+	id, _ := localPart.PathID("did")
+	ld, ok := localPart.Dictionary(id)
+	if !ok {
+		t.Fatal("missing local dictionary")
+	}
+
+	src := newMockRemoteSource(localPart.data, remoteS3Policy())
+	rp, err := OpenSource(context.Background(), src, localPart.TailHint())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = rp.Close()
+		if leaked := src.CheckNoLeakedPins(); leaked != 0 {
+			t.Fatalf("leaked pins = %d", leaked)
+		}
+	}()
+	rd, ok := rp.Dictionary(id)
+	if !ok {
+		t.Fatal("missing remote dictionary")
+	}
+
+	// Collect sample keys covering before-first, first, exact fence, between entries,
+	// middle, last, and after-last.
+	firstVal, err := ld.Value(nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	midCode := uint32(ld.Len() / 2)
+	midVal, err := ld.Value(nil, midCode)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lastCode := uint32(ld.Len() - 1)
+	lastVal, err := ld.Value(nil, lastCode)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	type probe struct {
+		name      string
+		key       []byte
+		wantCode  uint32
+		wantExact bool
+	}
+	probes := []probe{
+		{"empty_before_first", nil, 0, false},
+		{"before_first", []byte("000"), 0, false},
+		{"exact_first", firstVal, 0, true},
+		{"just_after_first", append(bytes.Clone(firstVal), 0), 1, false},
+		{"exact_mid", midVal, midCode, true},
+		{"just_after_mid", append(bytes.Clone(midVal), 0), midCode + 1, false},
+		{"exact_last", lastVal, lastCode, true},
+		{"after_last", append(bytes.Clone(lastVal), 0), uint32(ld.Len()), false},
+		{"way_after_last", []byte("\xff\xff\xff\xff"), uint32(ld.Len()), false},
+	}
+	for _, pr := range probes {
+		lc, lexact, lerr := ld.LowerBound(pr.key)
+		if lerr != nil || lc != pr.wantCode || lexact != pr.wantExact {
+			t.Fatalf("local LowerBound(%s): got (%d, %v, %v), want (%d, %v, nil)",
+				pr.name, lc, lexact, lerr, pr.wantCode, pr.wantExact)
+		}
+		rc, rexact, rerr := rd.LowerBoundContext(context.Background(), pr.key)
+		if rerr != nil || rc != pr.wantCode || rexact != pr.wantExact {
+			t.Fatalf("remote LowerBoundContext(%s): got (%d, %v, %v), want (%d, %v, nil)",
+				pr.name, rc, rexact, rerr, pr.wantCode, pr.wantExact)
+		}
+	}
+
+	// Verify fence-exact and before-first incur zero payload GETs on warm remote source.
+	if err := rd.ensureMeta(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(rd.fences) > 0 {
+		fk := rd.fenceKey(0)
+		src.resetStats()
+		c, exact, err := rd.LowerBoundContext(context.Background(), fk)
+		if err != nil || !exact || c != 0 {
+			t.Fatalf("fenceExact got (%d,%v,%v)", c, exact, err)
+		}
+		if gets, _, _, _, _ := src.stats(); gets != 0 {
+			t.Fatalf("fenceExact issued %d remote GETs, want 0", gets)
+		}
+		src.resetStats()
+		c, exact, err = rd.LowerBoundContext(context.Background(), nil)
+		if err != nil || exact || c != 0 {
+			t.Fatalf("fenceBefore got (%d,%v,%v)", c, exact, err)
+		}
+		if gets, _, _, _, _ := src.stats(); gets != 0 {
+			t.Fatalf("fenceBefore issued %d remote GETs, want 0", gets)
+		}
+	}
+}
