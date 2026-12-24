@@ -435,6 +435,12 @@ func (i *IngestConfig) validate(effObjStore ObjectStoreConfig) error {
 	if i.OTLP.GRPCMaxRecvBytes < 1*MB {
 		return validationErr("ingest", "otlp.grpc_max_recv_bytes", i.OTLP.GRPCMaxRecvBytes.String(), "must be at least 1mb")
 	}
+	if i.OTLP.MaxSpanBytes < 0 {
+		return validationErr("ingest", "otlp.max_span_bytes", i.OTLP.MaxSpanBytes.String(), "must not be negative (0 = 16mb)")
+	}
+	if i.OTLP.MaxSpanBytes > 0 && i.OTLP.MaxSpanBytes < 1*KB {
+		return validationErr("ingest", "otlp.max_span_bytes", i.OTLP.MaxSpanBytes.String(), "must be 0 or at least 1kb")
+	}
 	if err := otlpcommon.ValidateRoutingConfig(i.OTLP.Routing); err != nil {
 		return validationErr("ingest", "otlp.routing", "", err.Error())
 	}

@@ -192,6 +192,7 @@ func EntriesWithCLI(configPath string, cli []CLIOverride) []Entry {
 	add("ingest.otlp.http_listen", cfg.Ingest.OTLP.HTTPListen, dflt.Ingest.OTLP.HTTPListen, fileCfg.Ingest.OTLP.HTTPListen, LYNXDB_INGEST_OTLP_HTTP_LISTEN)
 	add("ingest.otlp.grpc_listen", cfg.Ingest.OTLP.GRPCListen, dflt.Ingest.OTLP.GRPCListen, fileCfg.Ingest.OTLP.GRPCListen, LYNXDB_INGEST_OTLP_GRPC_LISTEN)
 	add("ingest.otlp.grpc_max_recv_bytes", cfg.Ingest.OTLP.GRPCMaxRecvBytes.String(), dflt.Ingest.OTLP.GRPCMaxRecvBytes.String(), fileCfg.Ingest.OTLP.GRPCMaxRecvBytes.String(), LYNXDB_INGEST_OTLP_GRPC_MAX_RECV_BYTES)
+	add("ingest.otlp.max_span_bytes", cfg.Ingest.OTLP.MaxSpanBytes.String(), dflt.Ingest.OTLP.MaxSpanBytes.String(), fileCfg.Ingest.OTLP.MaxSpanBytes.String(), LYNXDB_INGEST_OTLP_MAX_SPAN_BYTES)
 	add("ingest.otlp.routing.default_logs_index", cfg.Ingest.OTLP.Routing.DefaultLogsIndex, dflt.Ingest.OTLP.Routing.DefaultLogsIndex, fileCfg.Ingest.OTLP.Routing.DefaultLogsIndex, LYNXDB_INGEST_OTLP_ROUTING_DEFAULT_LOGS_INDEX)
 	add("ingest.otlp.routing.default_traces_index", cfg.Ingest.OTLP.Routing.DefaultTracesIndex, dflt.Ingest.OTLP.Routing.DefaultTracesIndex, fileCfg.Ingest.OTLP.Routing.DefaultTracesIndex, LYNXDB_INGEST_OTLP_ROUTING_DEFAULT_TRACES_INDEX)
 	add("ingest.otlp.routing.header_name", cfg.Ingest.OTLP.Routing.HeaderName, dflt.Ingest.OTLP.Routing.HeaderName, fileCfg.Ingest.OTLP.Routing.HeaderName, LYNXDB_INGEST_OTLP_ROUTING_HEADER_NAME)

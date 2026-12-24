@@ -1,4 +1,4 @@
-// Package otlpgrpc implements the OTLP/gRPC log receiver.
+// Package otlpgrpc implements the OTLP/gRPC log and trace receiver.
 package otlpgrpc
 
 import (
@@ -17,6 +17,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/ingest/receiver/otlpcommon"
 	"github.com/lynxbase/lynxdb/pkg/panicerr"
 	logscollector "go.opentelemetry.io/proto/otlp/collector/logs/v1"
+	tracecollector "go.opentelemetry.io/proto/otlp/collector/trace/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	_ "google.golang.org/grpc/encoding/gzip"
@@ -25,7 +26,7 @@ import (
 	"google.golang.org/grpc/tap"
 )
 
-const DefaultMaxRecvBytes = 16 << 20
+const DefaultMaxRecvBytes = 64 << 20
 
 type Metrics interface {
 	RecordOTLPRequest(signal, encoding, result string, bytes int)
@@ -41,6 +42,9 @@ type Config struct {
 	// MaxIndexesPerRequest caps distinct destination indexes per single OTLP
 	// request; 0 uses otlpcommon.DefaultMaxIndexesPerRequest (64).
 	MaxIndexesPerRequest int
+	// MaxSpanBytes caps a single trace span's payload size before copying into
+	// a batch; 0 uses otlpcommon.DefaultMaxSpanBytes (16 MiB).
+	MaxSpanBytes int
 	// MaxColumns bounds physical columns per batch (0 uses shred.DefaultMaxColumns).
 	MaxColumns int
 	// FoldIndexedAttributes folds flattened numbered-array attribute keys into
@@ -113,9 +117,9 @@ func New(cfg Config, submit otlpcommon.SubmitBatchFunc, logger *slog.Logger, met
 		opts = append(opts, grpc.InTapHandle(r.validateHeaderTap))
 	}
 	r.server = grpc.NewServer(opts...)
-	// Only the logs service is registered: an export of traces or metrics
-	// fails with Unimplemented.
+	// Logs and traces services are registered; metrics still fails with Unimplemented.
 	logscollector.RegisterLogsServiceServer(r.server, &logsService{receiver: r})
+	tracecollector.RegisterTraceServiceServer(r.server, &traceService{receiver: r})
 	return r, nil
 }
 
@@ -195,12 +199,18 @@ func (r *Receiver) ReloadRouting(cfg otlpcommon.RoutingConfig) error {
 }
 
 func (r *Receiver) validateHeaderTap(ctx context.Context, info *tap.Info) (context.Context, error) {
-	if info.FullMethodName != logscollector.LogsService_Export_FullMethodName {
+	var signal string
+	switch info.FullMethodName {
+	case logscollector.LogsService_Export_FullMethodName:
+		signal = otlpcommon.SignalLogs
+	case tracecollector.TraceService_Export_FullMethodName:
+		signal = otlpcommon.SignalTraces
+	default:
 		return ctx, nil
 	}
 	router := r.router.Load()
 	if _, err := extractGRPCMetadataIndex(ctx, router); err != nil {
-		r.recordRequest("logs", "protobuf", "error", 0)
+		r.recordRequest(signal, "protobuf", "error", 0)
 		return ctx, status.Error(codes.InvalidArgument, "invalid index metadata: "+err.Error())
 	}
 	return ctx, nil
@@ -312,6 +322,116 @@ func (s *logsService) Export(ctx context.Context, req *logscollector.ExportLogsS
 		resp.PartialSuccess = &logscollector.ExportLogsPartialSuccess{
 			RejectedLogRecords: int64(rejected),
 			ErrorMessage:       otlpcommon.JoinRejectionReason(mapStats.ErrorMessage, submitReason),
+		}
+	}
+	result = "success"
+	return resp, nil
+}
+
+type traceService struct {
+	tracecollector.UnimplementedTraceServiceServer
+	receiver *Receiver
+}
+
+func (s *traceService) Export(ctx context.Context, req *tracecollector.ExportTraceServiceRequest) (*tracecollector.ExportTraceServiceResponse, error) {
+	result := "error"
+	defer func() { s.receiver.recordRequest(otlpcommon.SignalTraces, "protobuf", result, 0) }()
+	if observe := s.receiver.cfg.ObserveExport; observe != nil {
+		start := time.Now()
+		defer func() { observe(time.Since(start)) }()
+	}
+	router := s.receiver.router.Load()
+	headerIdx, err := extractGRPCMetadataIndex(ctx, router)
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, "invalid index metadata: "+err.Error())
+	}
+	if headerIdx != "" && s.receiver.cfg.AuthorizeIndex != nil && !s.receiver.cfg.AuthorizeIndex(ctx, headerIdx) {
+		return nil, status.Errorf(codes.PermissionDenied, "the API key is not authorized for index %s", headerIdx)
+	}
+	if md, ok := metadata.FromIncomingContext(ctx); ok {
+		if vals := md.Get("x-lynxdb-durability"); len(vals) > 0 && vals[0] != "" {
+			d, err := wal.ParseDurability(vals[0])
+			if err != nil {
+				return nil, status.Error(codes.InvalidArgument, err.Error())
+			}
+			ctx = wal.WithDurability(ctx, d)
+		}
+	}
+	submitCtx := otlpcommon.WithSignal(ctx, otlpcommon.SignalTraces)
+
+	var batchBuf [1]otlpcommon.IndexBatch
+	mapOpts := otlpcommon.MapOptions{
+		Shred: shred.Options{
+			MaxColumns:            s.receiver.cfg.MaxColumns,
+			FoldIndexedAttributes: true,
+		},
+		Router:                router,
+		HeaderIndex:           headerIdx,
+		MaxIndexesPerRequest:  s.receiver.cfg.MaxIndexesPerRequest,
+		MaxSpanBytes:          s.receiver.cfg.MaxSpanBytes,
+		FoldIndexedAttributes: true,
+	}
+	if headerIdx == "" && s.receiver.cfg.AuthorizeIndex != nil {
+		authFn := s.receiver.cfg.AuthorizeIndex
+		mapOpts.AuthorizeIndex = func(index string) bool { return authFn(ctx, index) }
+	}
+	batches, mapStats := otlpcommon.MapTracesToBatchesWithOptions(batchBuf[:0], req.GetResourceSpans(), mapOpts)
+	defer otlpcommon.ReleaseBatches(batches)
+
+	if mapStats.EmptyRecords > 0 {
+		s.receiver.recordDropped("otlp", "empty_record", mapStats.EmptyRecords)
+	}
+	if mapStats.InvalidRecords > 0 {
+		s.receiver.recordDropped("otlp", "invalid_record", mapStats.InvalidRecords)
+	}
+	if mapStats.OversizedRecords > 0 {
+		s.receiver.recordDropped("otlp", "oversized_span", mapStats.OversizedRecords)
+	}
+	if mapStats.InvalidIndexRecords > 0 {
+		s.receiver.recordDropped("otlp", "invalid_index", mapStats.InvalidIndexRecords)
+	}
+	if mapStats.IndexLimitRecords > 0 {
+		s.receiver.recordDropped("otlp", "index_limit", mapStats.IndexLimitRecords)
+	}
+	if mapStats.UnauthorizedRecords > 0 {
+		s.receiver.recordDropped("otlp", "unauthorized_index", mapStats.UnauthorizedRecords)
+	}
+	if mapStats.Rejected > 0 && s.receiver.cfg.RecordRefused != nil {
+		defer s.receiver.cfg.RecordRefused(mapStats.Rejected)
+	}
+
+	var accepted, refused int
+	var submitReason string
+	for _, ib := range batches {
+		res, err := s.receiver.submit(submitCtx, ib.Index, ib.Batch)
+		if err != nil {
+			if _, ok := status.FromError(err); ok {
+				return nil, err
+			}
+			if errors.Is(err, colstore.ErrIngestBufferFull) {
+				return nil, status.Error(codes.ResourceExhausted, err.Error())
+			}
+			if colstore.IsDiskFull(err) || errors.Is(err, colstore.ErrClosed) ||
+				errors.Is(err, wal.ErrUnavailable) || errors.Is(err, wal.ErrFenced) {
+				return nil, status.Error(codes.Unavailable, err.Error())
+			}
+			return nil, status.Error(codes.Internal, err.Error())
+		}
+		accepted += res.Accepted
+		refused += res.Refused
+		submitReason = otlpcommon.JoinRejectionReason(submitReason, res.Reason)
+	}
+
+	rejected := mapStats.Rejected + refused
+	s.receiver.recordRecords(otlpcommon.SignalTraces, "accepted", accepted)
+	s.receiver.recordRecords(otlpcommon.SignalTraces, "dropped", mapStats.Rejected)
+	s.receiver.recordRecords(otlpcommon.SignalTraces, "rejected", rejected)
+
+	resp := &tracecollector.ExportTraceServiceResponse{}
+	if rejected > 0 {
+		resp.PartialSuccess = &tracecollector.ExportTracePartialSuccess{
+			RejectedSpans: int64(rejected),
+			ErrorMessage:  otlpcommon.JoinRejectionReason(mapStats.ErrorMessage, submitReason),
 		}
 	}
 	result = "success"

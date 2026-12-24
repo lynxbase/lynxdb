@@ -108,14 +108,15 @@ lynxdb query 'source=main level=error | where source = "checkout" | stats count(
 Use `http://` for OTLP/HTTP unless LynxDB sits behind a TLS-terminating
 proxy. For gRPC, set `tls.insecure: true` when connecting directly to the
 plaintext listener. Large gRPC batches are limited by
-`--otlp-grpc-max-recv-bytes` (default 16 MB).
+`--otlp-grpc-max-recv-bytes` (default 64 MB), and individual spans are capped
+by `--otlp-max-span-bytes` (default 16 MB).
 
 ## Supported behavior
 
-Supported: OTLP/HTTP with JSON or protobuf, OTLP/gRPC with protobuf, gzip
+Supported: OTLP/HTTP (`POST /v1/logs`, `POST /v1/traces`) with JSON or protobuf,
+OTLP/gRPC (`LogsService.Export`, `TraceService.Export`) with protobuf, gzip
 compression, and partial-success export responses.
 
-Not supported: OTLP traces and metrics. The OTLP/HTTP listener answers
-`404` to `/v1/traces` and `/v1/metrics`, and the gRPC listener answers
-`Unimplemented`, so an exporter that sends them reports the data as not
-sent. Point only logs pipelines at LynxDB.
+Not supported: OTLP metrics. The OTLP/HTTP listener answers `404` to
+`/v1/metrics`, and the gRPC listener answers `Unimplemented`, so an exporter
+that sends metrics reports them as not sent.

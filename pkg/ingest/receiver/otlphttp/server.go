@@ -22,7 +22,9 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/ingest/limits"
 	"github.com/lynxbase/lynxdb/pkg/ingest/receiver/otlpcommon"
 	logscollector "go.opentelemetry.io/proto/otlp/collector/logs/v1"
+	tracecollector "go.opentelemetry.io/proto/otlp/collector/trace/v1"
 	logspb "go.opentelemetry.io/proto/otlp/logs/v1"
+	tracepb "go.opentelemetry.io/proto/otlp/trace/v1"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 )
@@ -50,6 +52,9 @@ type Config struct {
 	// MaxIndexesPerRequest caps distinct destination indexes per single OTLP
 	// request; 0 uses otlpcommon.DefaultMaxIndexesPerRequest (64).
 	MaxIndexesPerRequest int
+	// MaxSpanBytes caps a single trace span's payload size before copying into
+	// a batch; 0 uses otlpcommon.DefaultMaxSpanBytes (16 MiB).
+	MaxSpanBytes int
 	// MaxColumns bounds physical columns per batch (0 uses shred.DefaultMaxColumns).
 	MaxColumns int
 	// FoldIndexedAttributes folds flattened numbered-array attribute keys into
@@ -104,9 +109,9 @@ func New(cfg Config, submit otlpcommon.SubmitBatchFunc, logger *slog.Logger, met
 	}
 	r.router.Store(router)
 	mux := http.NewServeMux()
-	// Only logs are served: an exporter of traces or metrics gets 404 and
-	// reports the data it could not send.
+	// Logs and traces are served; metrics still returns 404.
 	mux.HandleFunc("POST /v1/logs", r.handleLogs)
+	mux.HandleFunc("POST /v1/traces", r.handleTraces)
 	handler := limits.DualLimitMiddleware(cfg.Limits, metrics)(mux)
 	if cfg.Middleware != nil {
 		handler = cfg.Middleware(handler)
@@ -298,6 +303,132 @@ func (r *Receiver) handleLogs(w http.ResponseWriter, req *http.Request) {
 	result = "success"
 }
 
+func (r *Receiver) handleTraces(w http.ResponseWriter, req *http.Request) {
+	encoding, hasCT := requestEncoding(req)
+	result := "error"
+	var bytes int
+	defer func() { r.recordRequest(otlpcommon.SignalTraces, encoding, result, bytes) }()
+
+	router := r.router.Load()
+	var headerIdx string
+	if len(req.Header) > 1 || (!hasCT && len(req.Header) > 0) {
+		var err error
+		headerIdx, err = extractHTTPHeaderIndex(req.Header, router)
+		if err != nil {
+			http.Error(w, "invalid index header: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		if headerIdx != "" && r.cfg.AuthorizeIndex != nil && !r.cfg.AuthorizeIndex(req.Context(), headerIdx) {
+			http.Error(w, "the API key is not authorized for index "+headerIdx, http.StatusForbidden)
+			return
+		}
+	}
+	submitCtx, durErr := parseOTLPHTTPDurability(req)
+	if durErr != nil {
+		http.Error(w, durErr.Error(), http.StatusBadRequest)
+		return
+	}
+	submitCtx = otlpcommon.WithSignal(submitCtx, otlpcommon.SignalTraces)
+
+	var export tracecollector.ExportTraceServiceRequest
+	bytes, ok := decodeRequest(w, req, encoding, &export)
+	if ok && encoding == "json" {
+		if err := traceIDsFromHex(export.GetResourceSpans()); err != nil {
+			if r.cfg.RecordRefused != nil {
+				r.cfg.RecordRefused(otlpcommon.CountSpans(export.GetResourceSpans()))
+			}
+			http.Error(w, "invalid JSON: "+err.Error(), http.StatusBadRequest)
+			ok = false
+		}
+	}
+	if !ok {
+		return
+	}
+
+	var batchBuf [1]otlpcommon.IndexBatch
+	mapOpts := otlpcommon.MapOptions{
+		Shred: shred.Options{
+			MaxColumns:            r.cfg.MaxColumns,
+			FoldIndexedAttributes: true,
+		},
+		Router:                router,
+		HeaderIndex:           headerIdx,
+		MaxIndexesPerRequest:  r.cfg.MaxIndexesPerRequest,
+		MaxSpanBytes:          r.cfg.MaxSpanBytes,
+		FoldIndexedAttributes: true,
+	}
+	if headerIdx == "" && r.cfg.AuthorizeIndex != nil {
+		ctx := req.Context()
+		authFn := r.cfg.AuthorizeIndex
+		mapOpts.AuthorizeIndex = func(index string) bool { return authFn(ctx, index) }
+	}
+	batches, mapStats := otlpcommon.MapTracesToBatchesWithOptions(batchBuf[:0], export.GetResourceSpans(), mapOpts)
+	defer otlpcommon.ReleaseBatches(batches)
+
+	if mapStats.EmptyRecords > 0 {
+		r.recordDropped("otlp", "empty_record", mapStats.EmptyRecords)
+	}
+	if mapStats.InvalidRecords > 0 {
+		r.recordDropped("otlp", "invalid_record", mapStats.InvalidRecords)
+	}
+	if mapStats.OversizedRecords > 0 {
+		r.recordDropped("otlp", "oversized_span", mapStats.OversizedRecords)
+	}
+	if mapStats.InvalidIndexRecords > 0 {
+		r.recordDropped("otlp", "invalid_index", mapStats.InvalidIndexRecords)
+	}
+	if mapStats.IndexLimitRecords > 0 {
+		r.recordDropped("otlp", "index_limit", mapStats.IndexLimitRecords)
+	}
+	if mapStats.UnauthorizedRecords > 0 {
+		r.recordDropped("otlp", "unauthorized_index", mapStats.UnauthorizedRecords)
+	}
+	if mapStats.Rejected > 0 && r.cfg.RecordRefused != nil {
+		defer r.cfg.RecordRefused(mapStats.Rejected)
+	}
+
+	var accepted, refused int
+	var submitReason string
+	for _, ib := range batches {
+		res, err := r.submit(submitCtx, ib.Index, ib.Batch)
+		if err != nil {
+			var bufFull *colstore.IngestBufferFullError
+			if errors.As(err, &bufFull) {
+				secs := max(1, int((bufFull.RetryAfter+time.Second-1)/time.Second))
+				w.Header().Set("Retry-After", strconv.Itoa(secs))
+				http.Error(w, err.Error(), http.StatusTooManyRequests)
+				return
+			}
+			if errors.Is(err, colstore.ErrIngestBufferFull) {
+				w.Header().Set("Retry-After", "1")
+				http.Error(w, err.Error(), http.StatusTooManyRequests)
+				return
+			}
+			w.Header().Set("Retry-After", "1")
+			http.Error(w, err.Error(), http.StatusServiceUnavailable)
+			return
+		}
+		accepted += res.Accepted
+		refused += res.Refused
+		submitReason = otlpcommon.JoinRejectionReason(submitReason, res.Reason)
+	}
+
+	rejected := mapStats.Rejected + refused
+	r.recordRecords(otlpcommon.SignalTraces, "accepted", accepted)
+	r.recordRecords(otlpcommon.SignalTraces, "dropped", mapStats.Rejected)
+	r.recordRecords(otlpcommon.SignalTraces, "rejected", rejected)
+
+	resp := &tracecollector.ExportTraceServiceResponse{}
+	if rejected > 0 {
+		resp.PartialSuccess = &tracecollector.ExportTracePartialSuccess{
+			RejectedSpans: int64(rejected),
+			ErrorMessage:  otlpcommon.JoinRejectionReason(mapStats.ErrorMessage, submitReason),
+		}
+	}
+	writeTracesResponse(w, encoding, resp)
+	result = "success"
+}
+
 func decodeRequest(w http.ResponseWriter, req *http.Request, encoding string, msg proto.Message) (int, bool) {
 	body := req.Body
 	defer func() {
@@ -364,6 +495,56 @@ func idsFromHex(resourceLogs []*logspb.ResourceLogs) error {
 	return nil
 }
 
+// traceIDsFromHex sets the trace, span, parent span, and link IDs of spans
+// read from OTLP/JSON to the raw bytes named by their hex text.
+func traceIDsFromHex(resourceSpans []*tracepb.ResourceSpans) error {
+	for _, rs := range resourceSpans {
+		for _, ss := range rs.GetScopeSpans() {
+			for _, sp := range ss.GetSpans() {
+				if sp == nil {
+					continue
+				}
+				var err error
+				if sp.TraceId, err = hexIDExact(sp.TraceId, 16); err != nil {
+					return fmt.Errorf("traceId: %w", err)
+				}
+				if sp.SpanId, err = hexIDExact(sp.SpanId, 8); err != nil {
+					return fmt.Errorf("spanId: %w", err)
+				}
+				if sp.ParentSpanId, err = hexIDExact(sp.ParentSpanId, 8); err != nil {
+					return fmt.Errorf("parentSpanId: %w", err)
+				}
+				for _, lk := range sp.GetLinks() {
+					if lk == nil {
+						continue
+					}
+					if lk.TraceId, err = hexIDExact(lk.TraceId, 16); err != nil {
+						return fmt.Errorf("link.traceId: %w", err)
+					}
+					if lk.SpanId, err = hexIDExact(lk.SpanId, 8); err != nil {
+						return fmt.Errorf("link.spanId: %w", err)
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func hexIDExact(decoded []byte, wantBytes int) ([]byte, error) {
+	if len(decoded) == 0 {
+		return decoded, nil
+	}
+	out, err := hexID(decoded)
+	if err != nil {
+		return nil, err
+	}
+	if len(out) != wantBytes {
+		return nil, fmt.Errorf("expected %d-byte hex ID, got %d bytes", wantBytes, len(out))
+	}
+	return out, nil
+}
+
 func hexID(decoded []byte) ([]byte, error) {
 	if len(decoded) == 0 {
 		return decoded, nil
@@ -412,6 +593,27 @@ func (r *Receiver) recordDropped(source, reason string, count int) {
 }
 
 func writeLogsResponse(w http.ResponseWriter, encoding string, resp *logscollector.ExportLogsServiceResponse) {
+	if encoding == "json" {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		if resp.PartialSuccess == nil {
+			_, _ = w.Write(emptyJSONResponse)
+			return
+		}
+		b, _ := protojson.Marshal(resp)
+		_, _ = w.Write(b)
+		return
+	}
+	w.Header().Set("Content-Type", "application/x-protobuf")
+	w.WriteHeader(http.StatusOK)
+	if resp.PartialSuccess == nil {
+		return
+	}
+	b, _ := proto.Marshal(resp)
+	_, _ = w.Write(b)
+}
+
+func writeTracesResponse(w http.ResponseWriter, encoding string, resp *tracecollector.ExportTraceServiceResponse) {
 	if encoding == "json" {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)

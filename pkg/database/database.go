@@ -150,6 +150,9 @@ type Config struct {
 	// FoldIndexedAttributes folds flattened numbered-array keys into KindVariant
 	// arrays for new indexes.
 	FoldIndexedAttributes bool
+	// DefaultPresetForIndex, when set, returns a named preset applied when an
+	// append auto-creates a missing index without an explicit context preset.
+	DefaultPresetForIndex func(index string) string
 	// MaxConcurrent bounds the queries that run at once; zero means no
 	// bound.
 	MaxConcurrent int
@@ -330,27 +333,28 @@ func Open(cfg Config) (*DB, error) {
 		uploadFileFn = ioBudget.UploadPartFile
 	}
 	core, err := columnar.Open(columnar.Config{
-		Dir:                cfg.Dir,
-		ColdLocalDir:       cfg.ColdLocalDir,
-		ColdLocalOnMissing: cfg.ColdLocalOnMissing,
-		Retention:          cfg.Retention,
-		MaxIndexes:         cfg.MaxIndexes,
-		MergeWorkers:       cfg.MergeWorkers,
-		MaxQueryWorkers:    cfg.MaxQueryWorkers,
-		Catalog:            cfg.Catalog,
-		StorageMode:        cfg.StorageMode,
-		ObjStore:           cfg.ObjStore,
-		L1Cache:            cfg.L1Cache,
-		NVMeCache:          cfg.NVMeCache,
-		WriteThrough:       cfg.WriteThrough,
-		StagingMaxBytes:    cfg.StagingMaxBytes,
-		GCGracePeriod:      cfg.GCGracePeriod,
-		UploadPool:         mergePool,
-		UploadFile:         uploadFileFn,
-		MinPendingWALSeq:   db.walTracker.MinPending,
-		IsPendingWALSeq:    db.walTracker.IsPending,
-		OnWALSeqBuffered:   db.walTracker.Complete,
-		Logger:             cfg.Logger,
+		Dir:                   cfg.Dir,
+		ColdLocalDir:          cfg.ColdLocalDir,
+		ColdLocalOnMissing:    cfg.ColdLocalOnMissing,
+		Retention:             cfg.Retention,
+		MaxIndexes:            cfg.MaxIndexes,
+		MergeWorkers:          cfg.MergeWorkers,
+		MaxQueryWorkers:       cfg.MaxQueryWorkers,
+		Catalog:               cfg.Catalog,
+		StorageMode:           cfg.StorageMode,
+		ObjStore:              cfg.ObjStore,
+		L1Cache:               cfg.L1Cache,
+		NVMeCache:             cfg.NVMeCache,
+		WriteThrough:          cfg.WriteThrough,
+		StagingMaxBytes:       cfg.StagingMaxBytes,
+		GCGracePeriod:         cfg.GCGracePeriod,
+		UploadPool:            mergePool,
+		UploadFile:            uploadFileFn,
+		MinPendingWALSeq:      db.walTracker.MinPending,
+		IsPendingWALSeq:       db.walTracker.IsPending,
+		OnWALSeqBuffered:      db.walTracker.Complete,
+		DefaultPresetForIndex: cfg.DefaultPresetForIndex,
+		Logger:                cfg.Logger,
 		OnDamagedIndex: func(name string, err error) {
 			cfg.Logger.Error("index unavailable at startup", "index", name, "error", err)
 		},

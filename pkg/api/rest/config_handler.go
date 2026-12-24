@@ -10,6 +10,7 @@ import (
 
 	"github.com/lynxbase/lynxdb/pkg/auth"
 	"github.com/lynxbase/lynxdb/pkg/config"
+	"github.com/lynxbase/lynxdb/pkg/ingest/receiver/otlpcommon"
 )
 
 func (s *Server) handleGetConfig(w http.ResponseWriter, r *http.Request) {
@@ -127,6 +128,11 @@ func (s *Server) ReloadConfig(updated *config.Config) ([]string, error) {
 	s.runtimeCfg = applied
 	s.queryCfg = applied.Query
 	s.ingestCfg = applied.Ingest
+	defaultTraces := applied.Ingest.OTLP.Routing.DefaultTracesIndex
+	if defaultTraces == "" {
+		defaultTraces = otlpcommon.DefaultTracesIndex
+	}
+	s.defaultTracesIndex.Store(&defaultTraces)
 	s.shutdownTimeout = defaultShutdownTimeout(applied.HTTP.ShutdownTimeout)
 	if s.rootPool != nil && applied.Query.MaxTotalMemory != old.Query.MaxTotalMemory {
 		s.rootPool.ConfigureQueryLimit(int64(applied.Query.MaxTotalMemory))

@@ -418,6 +418,28 @@ func (f *IndexedFolder) childByKeyBytes(nodeID int32, key []byte) int32 {
 
 // Add inserts one variant-encoded attribute value for <prefix>.<idx>[.<suffix>].
 func (f *IndexedFolder) Add(prefix string, idx int, suffix string, variantVal []byte) {
+	cur := f.walkPathStr(prefix, idx, suffix)
+	valStart := len(f.valBuf)
+	f.valBuf = append(f.valBuf, variantVal...)
+	n := &f.nodes[cur]
+	n.hasVal = true
+	n.valStart = valStart
+	n.valEnd = len(f.valBuf)
+}
+
+// AddStr encodes s directly as a variant string into f's arena for
+// <prefix>.<idx>[.<suffix>], avoiding an intermediate variant scratch copy.
+func (f *IndexedFolder) AddStr(prefix string, idx int, suffix string, s string) {
+	cur := f.walkPathStr(prefix, idx, suffix)
+	valStart := len(f.valBuf)
+	f.valBuf = variant.AppendStr(f.valBuf, s)
+	n := &f.nodes[cur]
+	n.hasVal = true
+	n.valStart = valStart
+	n.valEnd = len(f.valBuf)
+}
+
+func (f *IndexedFolder) walkPathStr(prefix string, idx int, suffix string) int32 {
 	cur := f.findOrAddGroupStr(prefix)
 	cur = f.childByIdx(cur, int32(idx))
 	rem := suffix
@@ -440,12 +462,7 @@ func (f *IndexedFolder) Add(prefix string, idx int, suffix string, variantVal []
 		}
 		cur = f.childByKeyStr(cur, seg)
 	}
-	valStart := len(f.valBuf)
-	f.valBuf = append(f.valBuf, variantVal...)
-	n := &f.nodes[cur]
-	n.hasVal = true
-	n.valStart = valStart
-	n.valEnd = len(f.valBuf)
+	return cur
 }
 
 // AddBytes inserts one variant-encoded attribute value for
@@ -547,6 +564,13 @@ func (f *IndexedFolder) encodeNode(dst []byte, nodeID int32) []byte {
 // PutRest if MaxColumns is reached), returning the total encoded bytes, and
 // resets f.
 func (f *IndexedFolder) FlushToBatch(b *Batch, row int) int {
+	return f.FlushToBatchWithCallback(b, row, nil)
+}
+
+// FlushToBatchWithCallback is FlushToBatch invoking onGroup for each encoded
+// folded prefix (prefix and variantVal are valid only during the callback) and
+// adding any bytes reported by onGroup to the returned total.
+func (f *IndexedFolder) FlushToBatchWithCallback(b *Batch, row int, onGroup func(prefix []byte, variantVal []byte) int) int {
 	if len(f.groups) == 0 {
 		return 0
 	}
@@ -572,6 +596,9 @@ func (f *IndexedFolder) FlushToBatch(b *Batch, row int) int {
 			b.PutRest(row, prefix, f.outBuf)
 		}
 		totalBytes += len(prefix) + len(f.outBuf)
+		if onGroup != nil {
+			totalBytes += onGroup(prefix, f.outBuf)
+		}
 	}
 	f.Reset()
 

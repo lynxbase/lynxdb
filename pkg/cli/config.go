@@ -210,6 +210,15 @@ func applyCLIOverrides(cmd *cobra.Command, cfg *config.Config) ([]config.CLIOver
 		cli = append(cli, config.CLIOverride{Key: "ingest.otlp.grpc_max_recv_bytes", Value: b.String(), Flag: "--otlp-grpc-max-recv-bytes"})
 		flags = append(flags, "--otlp-grpc-max-recv-bytes")
 	}
+	if cmd.Flags().Changed("otlp-max-span-bytes") {
+		b, err := config.ParseByteSize(flagOTLPMaxSpanBytes)
+		if err != nil {
+			return nil, nil, fmt.Errorf("invalid --otlp-max-span-bytes: %w", err)
+		}
+		cfg.Ingest.OTLP.MaxSpanBytes = b
+		cli = append(cli, config.CLIOverride{Key: "ingest.otlp.max_span_bytes", Value: b.String(), Flag: "--otlp-max-span-bytes"})
+		flags = append(flags, "--otlp-max-span-bytes")
+	}
 	if cmd.Flags().Changed("ingest-max-compressed-body-bytes") {
 		b, err := config.ParseByteSize(flagIngestMaxCompressedBodyBytes)
 		if err != nil {

@@ -212,9 +212,10 @@ The OTLP/HTTP listener runs on its own port when `ingest.otlp.http_listen` is se
 | Route | Behavior |
 |---|---|
 | `POST /v1/logs` | Stores log records. Protobuf (`application/x-protobuf`) or OTLP/JSON (`application/json`); any other content type answers `415`. The answer is an `ExportLogsServiceResponse` in the encoding of the request |
-| `POST /v1/traces`, `POST /v1/metrics` | `404`; LynxDB stores logs only |
+| `POST /v1/traces` | Stores trace spans with GenAI and OpenInference canonical projection. Protobuf (`application/x-protobuf`) or OTLP/JSON (`application/json`); any other content type answers `415`. The answer is an `ExportTraceServiceResponse` in the encoding of the request |
+| `POST /v1/metrics` | `404`; LynxDB does not ingest OTLP metrics |
 
-An OTLP/gRPC listener runs when `ingest.otlp.grpc_listen` is set (empty by default). It serves the logs service only; a trace or metrics export fails with `Unimplemented`. With authentication on, it reads the key from the `authorization` metadata, as `Bearer <key>`, and answers `UNAUTHENTICATED` or `PERMISSION_DENIED` like the HTTP listener. Requests are limited by `ingest.limits` and `ingest.otlp.grpc_max_recv_bytes`.
+An OTLP/gRPC listener runs when `ingest.otlp.grpc_listen` is set (empty by default). It serves the logs and trace services; a metrics export fails with `Unimplemented`. With authentication on, it reads the key from the `authorization` metadata, as `Bearer <key>`, and answers `UNAUTHENTICATED` or `PERMISSION_DENIED` like the HTTP listener. Requests are limited by `ingest.limits`, `ingest.otlp.grpc_max_recv_bytes`, and `ingest.otlp.max_span_bytes`.
 
 ```yaml
 # otel-collector-config.yaml

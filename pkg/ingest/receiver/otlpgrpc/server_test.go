@@ -13,7 +13,6 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/vec"
 	logscollector "go.opentelemetry.io/proto/otlp/collector/logs/v1"
 	metricscollector "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
-	tracecollector "go.opentelemetry.io/proto/otlp/collector/trace/v1"
 	commonpb "go.opentelemetry.io/proto/otlp/common/v1"
 	logspb "go.opentelemetry.io/proto/otlp/logs/v1"
 	"google.golang.org/grpc"
@@ -104,18 +103,14 @@ func TestExportCountsEmptyRecordsSeparatelyFromSinkErrors(t *testing.T) {
 	}
 }
 
-func TestReceiver_TracesAndMetrics_AreUnimplemented(t *testing.T) {
+func TestReceiver_MetricsIsUnimplemented(t *testing.T) {
 	r := startTestReceiver(t, func(_ context.Context, _ string, b *shred.Batch) (otlpcommon.SubmitBatchResult, error) {
 		return otlpcommon.SubmitBatchResult{Accepted: b.Rows}, nil
 	})
 	conn := dialReceiver(t, r)
 	defer conn.Close()
 
-	_, err := tracecollector.NewTraceServiceClient(conn).Export(context.Background(), &tracecollector.ExportTraceServiceRequest{})
-	if status.Code(err) != codes.Unimplemented {
-		t.Fatalf("trace Export: code %v, want Unimplemented; err=%v", status.Code(err), err)
-	}
-	_, err = metricscollector.NewMetricsServiceClient(conn).Export(context.Background(), &metricscollector.ExportMetricsServiceRequest{})
+	_, err := metricscollector.NewMetricsServiceClient(conn).Export(context.Background(), &metricscollector.ExportMetricsServiceRequest{})
 	if status.Code(err) != codes.Unimplemented {
 		t.Fatalf("metrics Export: code %v, want Unimplemented; err=%v", status.Code(err), err)
 	}

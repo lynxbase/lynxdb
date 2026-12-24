@@ -117,7 +117,8 @@
 #   otlp:
 #     http_listen:                   # OTLP/HTTP listen address (empty = disabled)
 #     grpc_listen:                   # OTLP/gRPC listen address (empty = disabled)
-#     grpc_max_recv_bytes: 16mb      # OTLP/gRPC max receive message size
+#     grpc_max_recv_bytes: 64mb      # OTLP/gRPC max receive message size
+#     max_span_bytes: 16mb           # Max byte size of a single OTLP trace span
 #     routing:
 #       default_logs_index: main     # Fallback index for OTLP logs
 #       default_traces_index: traces # Fallback index for OTLP traces

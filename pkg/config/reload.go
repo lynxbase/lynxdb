@@ -56,6 +56,7 @@ var nonHotReloadableExactFields = map[string]struct{}{
 	"ingest.otlp.http_listen":         {},
 	"ingest.otlp.grpc_listen":         {},
 	"ingest.otlp.grpc_max_recv_bytes": {},
+	"ingest.otlp.max_span_bytes":      {},
 	"ingest.max_body_size":            {},
 }
 

@@ -45,6 +45,7 @@ var (
 	flagOTLPHTTPListen                 string
 	flagOTLPGRPCListen                 string
 	flagOTLPGRPCMaxRecvBytes           string
+	flagOTLPMaxSpanBytes               string
 	flagIngestMaxCompressedBodyBytes   string
 	flagIngestMaxDecompressedBodyBytes string
 	flagIngestMaxBufferBytes           string
@@ -100,6 +101,7 @@ func newServerCmd(app *App) *cobra.Command {
 	serverCmd.Flags().StringVar(&flagOTLPHTTPListen, "otlp-http-listen", "", "OTLP HTTP listen address (empty disables)")
 	serverCmd.Flags().StringVar(&flagOTLPGRPCListen, "otlp-grpc-listen", "", "OTLP gRPC listen address (empty disables)")
 	serverCmd.Flags().StringVar(&flagOTLPGRPCMaxRecvBytes, "otlp-grpc-max-recv-bytes", "", "OTLP gRPC max receive message size")
+	serverCmd.Flags().StringVar(&flagOTLPMaxSpanBytes, "otlp-max-span-bytes", "", "OTLP max byte size of a single trace span")
 	serverCmd.Flags().StringVar(&flagIngestMaxCompressedBodyBytes, "ingest-max-compressed-body-bytes", "", "Max compressed shipper body size")
 	serverCmd.Flags().StringVar(&flagIngestMaxDecompressedBodyBytes, "ingest-max-decompressed-body-bytes", "", "Max decompressed shipper body size")
 	serverCmd.Flags().StringVar(&flagIngestMaxBufferBytes, "ingest-max-buffer-bytes", "", "Max combined ingest buffer memory across all indexes (0 = auto 15% RAM)")
