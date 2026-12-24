@@ -21,7 +21,13 @@ const (
 	// numbers inside it addressable with 16 bits.
 	MaxRows = 1 << 16
 
-	defaultMaxColumns = 8192
+	// MinColumns, DefaultMaxColumns, and MaxAllowedColumns bound configurable
+	// per-batch column limits.
+	MinColumns        = 256
+	DefaultMaxColumns = 8192
+	MaxAllowedColumns = 65536
+
+	defaultMaxColumns = DefaultMaxColumns
 	maxDepth          = 64
 	indexThreshold    = 16
 )
@@ -38,10 +44,14 @@ type Options struct {
 	// MaxColumns bounds the columns of one batch; members beyond it are
 	// kept in the RestPath column.
 	MaxColumns int
+	// FoldIndexedAttributes folds flattened numbered-array paths
+	// (<prefix>.<uint>[.<suffix>]) into a single KindVariant array at <prefix>.
+	FoldIndexedAttributes bool
 }
 
 func (o Options) same(other Options) bool {
 	return o.TimeField == other.TimeField && o.MaxColumns == other.MaxColumns &&
+		o.FoldIndexedAttributes == other.FoldIndexedAttributes &&
 		slices.Equal(o.TimeFields, other.TimeFields)
 }
 
@@ -92,6 +102,15 @@ type Batch struct {
 	// of their rows, each ending where its entry says.
 	restLater   []byte
 	restEntries []restEntry
+	// restSpilled counts committed field entries spilled to _rest since the
+	// last Reset or TakeRestSpilled; restSpilledRow stages the current JSON row.
+	restSpilled    int64
+	restSpilledRow int64
+	// folder folds numbered-array paths for the current JSON row when
+	// Options.FoldIndexedAttributes is enabled.
+	folder  *IndexedFolder
+	foldKey []byte
+	foldVal []byte
 }
 
 // Field is a path of a batch with the columns of its values, one per kind.
@@ -241,6 +260,24 @@ func (b *Batch) Reset() {
 	b.epoch++
 	b.gatheredPaths = b.gatheredPaths[:0]
 	b.restLater, b.restEntries = b.restLater[:0], b.restEntries[:0]
+	b.restSpilled, b.restSpilledRow = 0, 0
+	if b.folder != nil {
+		b.folder.Reset()
+	}
+	b.foldKey, b.foldVal = b.foldKey[:0], b.foldVal[:0]
+}
+
+// RestSpilled returns the number of committed field entries spilled into
+// RestPath in this batch since the last Reset or TakeRestSpilled.
+func (b *Batch) RestSpilled() int64 { return b.restSpilled }
+
+// TakeRestSpilled returns and resets the count of committed field entries
+// spilled into RestPath.
+func (b *Batch) TakeRestSpilled() int64 {
+	n := b.restSpilled
+	b.restSpilled = 0
+
+	return n
 }
 
 const (
@@ -254,6 +291,9 @@ func (b *Batch) Retained() int {
 	retained := cap(b.Times) * 8
 	for _, c := range b.cols {
 		retained += c.retained()
+	}
+	if b.folder != nil {
+		retained += b.folder.Retained()
 	}
 	return retained
 }
@@ -533,12 +573,17 @@ func (b *Batch) endRow(ts, since int64, size int) bool {
 
 		return false
 	}
+	if b.folder != nil && b.folder.HasEntries() {
+		b.folder.flushJSONRow(b)
+	}
 	if b.restMark != 0 {
 		b.rest = variant.End(b.rest, b.restMark)
 		c := b.put(b.field(RestPath), vec.KindVariant)
 		c.Data = append(c.Data, b.rest...)
 		c.appendEnd(len(c.Data))
 		b.rest, b.restMark = b.rest[:0], 0
+		b.restSpilled += b.restSpilledRow
+		b.restSpilledRow = 0
 	}
 	b.Times = append(b.Times, ts)
 	b.Bytes += size
@@ -555,6 +600,10 @@ func (b *Batch) rollback() {
 		}
 	}
 	b.rest, b.restMark = b.rest[:0], 0
+	b.restSpilledRow = 0
+	if b.folder != nil {
+		b.folder.Reset()
+	}
 }
 
 func (b *Batch) rowTime() (int64, bool) {

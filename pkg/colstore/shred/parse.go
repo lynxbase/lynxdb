@@ -78,6 +78,10 @@ func (b *Batch) object(n *node, depth int) error {
 		b.pos++
 		var err error
 		var key []byte
+		var folded bool
+		var foldIdx int
+		var foldParent string
+		var foldPrefix, foldSuffix []byte
 		child := b.nextKey(n, &hint)
 		if child == nil {
 			var escaped bool
@@ -90,7 +94,26 @@ func (b *Batch) object(n *node, depth int) error {
 				}
 				key = b.scratch
 			}
-			child = b.child(n, key, &hint)
+			if b.opts.FoldIndexedAttributes {
+				if n != b.root {
+					if idx, ok := IsCanonicalIndexBytes(key); ok {
+						folded, foldIdx, foldParent = true, idx, n.path
+					}
+				}
+				if !folded {
+					if prefix, idx, suffix, ok := SplitIndexedPathBytes(key); ok {
+						folded, foldIdx, foldParent = true, idx, n.path
+						b.foldKey = append(b.foldKey[:0], key...)
+						foldPrefix = b.foldKey[:len(prefix)]
+						if len(suffix) > 0 {
+							foldSuffix = b.foldKey[len(key)-len(suffix):]
+						}
+					}
+				}
+			}
+			if !folded {
+				child = b.child(n, key, &hint)
+			}
 		}
 		b.skipSpace()
 		if b.pos >= len(b.src) || b.src[b.pos] != ':' {
@@ -98,7 +121,19 @@ func (b *Batch) object(n *node, depth int) error {
 		}
 		b.pos++
 		b.skipSpace()
-		if child == nil {
+		if folded {
+			b.foldVal, err = b.variantValue(b.foldVal[:0], 0)
+			if err == nil {
+				if b.folder == nil {
+					b.folder = &IndexedFolder{}
+				}
+				if len(foldPrefix) == 0 {
+					b.folder.Add(foldParent, foldIdx, "", b.foldVal)
+				} else {
+					b.folder.AddBytes(foldParent, foldPrefix, foldIdx, foldSuffix, b.foldVal)
+				}
+			}
+		} else if child == nil {
 			err = b.overflow(n, key)
 		} else {
 			err = b.value(child, depth+1)
@@ -138,6 +173,9 @@ func (b *Batch) overflow(parent *node, key []byte) error {
 	b.rest = variant.AppendKey(b.rest, path)
 	var err error
 	b.rest, err = b.variantValue(b.rest, 0)
+	if err == nil {
+		b.restSpilledRow++
+	}
 
 	return err
 }

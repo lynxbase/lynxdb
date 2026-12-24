@@ -251,5 +251,6 @@ func (b *Batch) placeRest() {
 		c.Data = variant.End(c.Data, mark)
 		c.appendEnd(len(c.Data))
 	}
+	b.restSpilled += int64(len(b.restEntries))
 	b.restLater, b.restEntries = b.restLater[:0], b.restEntries[:0]
 }
