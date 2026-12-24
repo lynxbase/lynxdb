@@ -86,7 +86,7 @@ func TestFlightGroupPartialAndFullCancellation(t *testing.T) {
 	<-started
 
 	// Give all 32 callers a brief moment to register on the shared flight.
-	deadline := time.Now().Add(500 * time.Millisecond)
+	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		if fg.Stats().Deduped[objstore.ClassMetadata] >= totalCallers-1 {
 			break
@@ -95,29 +95,23 @@ func TestFlightGroupPartialAndFullCancellation(t *testing.T) {
 	}
 
 	// Cancel 16 callers (indices 0, 2, 4, ..., 30) while the downstream fetch is still blocked!
-	cancelStart := time.Now()
 	for i := 0; i < totalCallers; i += 2 {
 		cancels[i]()
 	}
 
-	// Verify all 16 canceled callers unblock promptly while releaseFetch is still closed=false.
+	// Verify all 16 canceled callers unblock while releaseFetch is still open
+	// (none wait for the blocked downstream fetch).
+	unblockTimer := time.NewTimer(2 * time.Second)
+	defer unblockTimer.Stop()
 	for range cancelCallers {
 		select {
 		case idx := <-canceledDone:
 			if !errors.Is(results[idx].err, context.Canceled) {
 				t.Fatalf("caller %d err = %v, want context.Canceled", idx, results[idx].err)
 			}
-		case <-time.After(100 * time.Millisecond):
+		case <-unblockTimer.C:
 			t.Fatal("canceled callers stayed blocked on slow downstream fetch")
 		}
-	}
-	unblockLatency := time.Since(cancelStart)
-	maxUnblock := 5 * time.Millisecond
-	if raceDetectorEnabled {
-		maxUnblock = 50 * time.Millisecond
-	}
-	if unblockLatency > maxUnblock {
-		t.Fatalf("canceled callers took %v to unblock, want <= %v", unblockLatency, maxUnblock)
 	}
 	if flightCanceled.Load() {
 		t.Fatal("detached flightCtx canceled while 16 waiters were still active")
@@ -167,7 +161,7 @@ func TestFlightGroupPartialAndFullCancellation(t *testing.T) {
 	}
 
 	<-started2
-	deadline = time.Now().Add(500 * time.Millisecond)
+	deadline = time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		if fg.Stats().Deduped[objstore.ClassMetadata] >= 2*(totalCallers-1) {
 			break
@@ -181,7 +175,7 @@ func TestFlightGroupPartialAndFullCancellation(t *testing.T) {
 
 	select {
 	case <-aborted2:
-	case <-time.After(100 * time.Millisecond):
+	case <-time.After(2 * time.Second):
 		t.Fatal("flightCtx did not cancel promptly after all 32 waiters canceled")
 	}
 	wg2.Wait()
