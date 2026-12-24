@@ -1542,6 +1542,13 @@ func (s *Store) shredOptions() shred.Options {
 	return shred.Options{TimeField: s.opts.TimeField, TimeFields: s.opts.TimeFields}
 }
 
+// ShredOptions returns the store's NDJSON shredding options and partition
+// boundary alignment function for callers that pre-shred batches ahead of
+// AppendBatchWithSeq.
+func (s *Store) ShredOptions() (shred.Options, int64) {
+	return s.shredOptions(), int64(s.opts.Partition)
+}
+
 // Sync writes everything Append has buffered and returns once it is durable.
 // Concurrent callers share a flush, so many small synchronous writes cost
 // one part and one wait for the disk per flush, not one per caller.

@@ -513,6 +513,9 @@ func (db *DB) AppendWithDurability(
 	}
 	effectiveIn := colstore.Intake{Text: in.Text, Since: since}
 
+	asyncWAL, hasAsync := w.(wal.AsyncAppender)
+	shredOpts, partWidth, canPreShred := db.core.ShredOptions(index)
+
 	var (
 		total  colstore.Appended
 		maxSeq uint64
@@ -525,13 +528,56 @@ func (db *DB) AppendWithDurability(
 				chunk = chunk[:walMaxChunkBytes+nl+1]
 			}
 		}
-		seq, werr := w.Append(ctx, wal.Record{
+		rec := wal.Record{
 			Index: index,
 			AtNS:  at,
 			Text:  in.Text,
 			Since: since,
 			Lines: chunk,
-		})
+		}
+		if hasAsync && canPreShred && len(chunk) >= 8<<10 {
+			seq, waitDurable, werr := asyncWAL.Stage(ctx, rec)
+			if werr != nil {
+				total.Unprocessed += colstore.UnprocessedLines(rest)
+				return total, maxSeq, db.writeError(werr)
+			}
+			// Overlap pure-CPU NDJSON shredding on this core with the background
+			// WAL fdatasync / S3 PUT; rows never touch Store until waitDurable succeeds.
+			b := shred.Get(shredOpts)
+			cutoff := walPartitionCutoff(since, partWidth)
+			errs, expired := b.AddNDJSON(chunk, at, shred.Intake{Text: in.Text, Since: cutoff}, nil)
+			if werr := waitDurable(); werr != nil {
+				shred.Put(b)
+				total.Unprocessed += colstore.UnprocessedLines(rest)
+				return total, maxSeq, db.writeError(werr)
+			}
+			var done colstore.Appended
+			var aerr error
+			if b.Rows > 0 {
+				done, aerr = db.core.AppendBatchWithSeq(ctx, index, b, 0, seq)
+			}
+			shred.Put(b)
+			db.walTracker.Complete(index, seq)
+			total.Rows += done.Rows
+			total.Rejected += int64(len(errs))
+			total.Expired += int64(expired) + done.Expired
+			total.Unprocessed += done.Unprocessed
+			if seq > maxSeq {
+				maxSeq = seq
+			}
+			if exp := int64(expired) + done.Expired; exp > 0 {
+				db.expired.Add(exp)
+			}
+			if aerr != nil {
+				panicerr.ReportAll(db.log, "ingest panicked", aerr, "index", index)
+				total.Unprocessed += colstore.UnprocessedLines(rest[len(chunk):])
+				return total, maxSeq, db.writeError(aerr)
+			}
+			rest = rest[len(chunk):]
+			continue
+		}
+
+		seq, werr := w.Append(ctx, rec)
 		if werr != nil {
 			total.Unprocessed += colstore.UnprocessedLines(rest)
 			return total, maxSeq, db.writeError(werr)
@@ -556,6 +602,17 @@ func (db *DB) AppendWithDurability(
 		rest = rest[len(chunk):]
 	}
 	return total, maxSeq, nil
+}
+
+func walPartitionCutoff(t, width int64) int64 {
+	if width <= 0 || t == 0 {
+		return 0
+	}
+	start := t - t%width
+	if t < 0 && t%width != 0 {
+		start -= width
+	}
+	return start
 }
 
 // DurableIndexInput pairs an index name and NDJSON payload for multi-index

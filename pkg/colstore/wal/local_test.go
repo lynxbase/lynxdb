@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -267,5 +268,86 @@ func TestLocalWALTornTailRecoveryOnOpen(t *testing.T) {
 	}
 	if count != 3 {
 		t.Fatalf("replayed %d want 3", count)
+	}
+}
+
+func TestLocalWALMixedSmallAndPrecompressedOrdering(t *testing.T) {
+	dir := t.TempDir()
+	w, err := OpenLocal(LocalConfig{
+		Dir:            dir,
+		CommitInterval: 15 * time.Millisecond,
+		BatchBytes:     4 << 20,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+
+	largePad := strings.Repeat("x", 8192)
+	const n = 24
+	type wantRec struct {
+		seq   uint64
+		index string
+		lines string
+	}
+	var (
+		mu   sync.Mutex
+		want = make(map[uint64]wantRec, n)
+		wg   sync.WaitGroup
+	)
+	for i := range n {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			payload := fmt.Sprintf(`{"id":%d}`+"\n", id)
+			if id%2 == 1 {
+				payload = fmt.Sprintf(`{"id":%d,"pad":"%s"}`+"\n", id, largePad)
+			}
+			idx := fmt.Sprintf("idx_%d", id%3)
+			seq, wait, serr := w.Stage(context.Background(), Record{
+				Index: idx,
+				AtNS:  int64(1000 + id),
+				Lines: []byte(payload),
+			})
+			if serr != nil {
+				t.Errorf("stage %d: %v", id, serr)
+				return
+			}
+			if werr := wait(); werr != nil {
+				t.Errorf("wait %d: %v", id, werr)
+				return
+			}
+			mu.Lock()
+			want[seq] = wantRec{seq: seq, index: idx, lines: payload}
+			mu.Unlock()
+		}(i)
+	}
+	wg.Wait()
+	if len(want) != n {
+		t.Fatalf("staged %d want %d", len(want), n)
+	}
+
+	var prev uint64
+	got := 0
+	if err := w.Replay(context.Background(), 0, func(seq uint64, rec Record) error {
+		if seq <= prev {
+			return fmt.Errorf("non-monotonic replay seq %d <= %d", seq, prev)
+		}
+		prev = seq
+		exp, ok := want[seq]
+		if !ok {
+			return fmt.Errorf("unexpected seq %d", seq)
+		}
+		if rec.Index != exp.index || string(rec.Lines) != exp.lines {
+			return fmt.Errorf("seq %d mismatch: got (%s,%d bytes) want (%s,%d bytes)",
+				seq, rec.Index, len(rec.Lines), exp.index, len(exp.lines))
+		}
+		got++
+		return nil
+	}); err != nil {
+		t.Fatalf("Replay: %v", err)
+	}
+	if got != n {
+		t.Fatalf("replayed %d want %d", got, n)
 	}
 }

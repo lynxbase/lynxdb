@@ -86,10 +86,16 @@ type S3WAL struct {
 	pendingBuf      []byte
 	spareBuf        []byte
 	frameBuf        []byte
+	wireBuf         []byte
+	pendingChunks   []pendingChunk
+	spareChunks     []pendingChunk
 	pendingEntries  []DurableEntry
 	spareEntries    []DurableEntry
 	pendingFirstSeq uint64
 	pendingLastSeq  uint64
+	rawFirstSeq     uint64
+	rawLastSeq      uint64
+	rawCount        uint64
 	pendingRawBytes int
 	pendingSig      *batchSignal
 	pendingFirstAt  time.Time
@@ -106,6 +112,7 @@ type S3WAL struct {
 var (
 	_ WAL                = (*S3WAL)(nil)
 	_ BatchAppender      = (*S3WAL)(nil)
+	_ AsyncAppender      = (*S3WAL)(nil)
 	_ DurableSeqProvider = (*S3WAL)(nil)
 )
 
@@ -153,7 +160,7 @@ func OpenS3(ctx context.Context, cfg S3Config) (*S3WAL, error) {
 	}
 
 	initCap := max(minRetainedBufBytes, cfg.BatchBytes+payloadPrefixReserve)
-	maxRetained := max(4*cfg.BatchBytes, 32<<20)
+	maxRetained := max(8*cfg.BatchBytes, 64<<20)
 
 	w := &S3WAL{
 		cfg:            cfg,
@@ -164,6 +171,9 @@ func OpenS3(ctx context.Context, cfg S3Config) (*S3WAL, error) {
 		pendingBuf:     make([]byte, payloadPrefixReserve, initCap),
 		spareBuf:       make([]byte, payloadPrefixReserve, initCap),
 		frameBuf:       make([]byte, 0, initCap),
+		wireBuf:        make([]byte, 0, initCap),
+		pendingChunks:  make([]pendingChunk, 0, 64),
+		spareChunks:    make([]pendingChunk, 0, 64),
 		pendingEntries: make([]DurableEntry, 0, 256),
 		spareEntries:   make([]DurableEntry, 0, 256),
 		wakeCh:         make(chan struct{}, 1),
@@ -274,38 +284,81 @@ func (w *S3WAL) DurableSeq() uint64 { return w.durableSeq.Load() }
 // Append stages rec into the shared S3 WAL group-commit batch and blocks until
 // PutIfNoneMatch completes or ctx is canceled.
 func (w *S3WAL) Append(ctx context.Context, rec Record) (uint64, error) {
+	seq, wait, err := w.Stage(ctx, rec)
+	if err != nil {
+		return 0, err
+	}
+	if err := wait(); err != nil {
+		return 0, err
+	}
+	return seq, nil
+}
+
+// Stage enqueues rec into the active S3 WAL group-commit batch (pre-compressing
+// payloads >= 4 KiB outside the mutex) and returns a wait function that blocks
+// until PutIfNoneMatch completes or ctx cancels.
+func (w *S3WAL) Stage(ctx context.Context, rec Record) (uint64, func() error, error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
-			return 0, err
+			return 0, nil, err
 		}
 	}
 	if w.closed.Load() {
-		return 0, ErrClosed
+		return 0, nil, ErrClosed
 	}
 	if w.fenced.Load() {
-		return 0, ErrFenced
+		return 0, nil, ErrFenced
+	}
+
+	var (
+		precompPtr *[]byte
+		precompRaw int
+	)
+	if len(rec.Lines) >= precompressMinBytes && w.cfg.Codec != CodecZstd {
+		var perr error
+		precompPtr, precompRaw, perr = precompressSingleRecordFrame(rec, w.cfg.Codec)
+		if perr != nil {
+			return 0, nil, perr
+		}
 	}
 
 	w.mu.Lock()
 	if w.closed.Load() {
 		w.mu.Unlock()
-		return 0, ErrClosed
+		releasePrecompressedFrame(precompPtr)
+		return 0, nil, ErrClosed
 	}
 	if w.fenced.Load() {
 		w.mu.Unlock()
-		return 0, ErrFenced
+		releasePrecompressedFrame(precompPtr)
+		return 0, nil, ErrFenced
 	}
 	w.nextSeq++
 	seq := w.nextSeq
+	now := time.Now()
 	if w.pendingSig == nil {
 		w.pendingSig = newBatchSignal()
 		w.pendingFirstSeq = seq
-		w.pendingFirstAt = time.Now()
+		w.pendingFirstAt = now
 	}
 	w.pendingLastSeq = seq
-	before := len(w.pendingBuf)
-	w.pendingBuf = appendRecordPayload(w.pendingBuf, w.pendingFirstSeq, seq, rec)
-	w.pendingRawBytes += len(w.pendingBuf) - before
+	if precompPtr != nil {
+		if w.rawCount > 0 {
+			w.sealPendingRawLocked()
+		}
+		stampSingleRecordFrame(*precompPtr, seq, now.UnixNano())
+		w.pendingChunks = append(w.pendingChunks, pendingChunk{framePtr: precompPtr})
+		w.pendingRawBytes += precompRaw
+	} else {
+		if w.rawCount == 0 {
+			w.rawFirstSeq = seq
+		}
+		w.rawLastSeq = seq
+		w.rawCount++
+		before := len(w.pendingBuf)
+		w.pendingBuf = appendRecordPayload(w.pendingBuf, w.rawFirstSeq, seq, rec)
+		w.pendingRawBytes += len(w.pendingBuf) - before
+	}
 	w.pendingEntries = append(w.pendingEntries, DurableEntry{Index: rec.Index, Seq: seq})
 	sig := w.pendingSig
 	isFirst := len(w.pendingEntries) == 1
@@ -325,30 +378,42 @@ func (w *S3WAL) Append(ctx context.Context, rec Record) (uint64, error) {
 		}
 	}
 
-	if ctx == nil || ctx.Done() == nil {
-		<-sig.done
-		if sig.err != nil {
-			return 0, sig.err
+	wait := func() error {
+		if ctx == nil || ctx.Done() == nil {
+			<-sig.done
+			return sig.err
 		}
-		return seq, nil
+		select {
+		case <-sig.done:
+			return sig.err
+		case <-ctx.Done():
+			if onCanceled := w.cfg.OnCanceled; onCanceled != nil {
+				go func() {
+					<-sig.done
+					if sig.err == nil {
+						onCanceled(rec.Index, seq)
+					}
+				}()
+			}
+			return ctx.Err()
+		}
 	}
-	select {
-	case <-sig.done:
-		if sig.err != nil {
-			return 0, sig.err
-		}
-		return seq, nil
-	case <-ctx.Done():
-		if onCanceled := w.cfg.OnCanceled; onCanceled != nil {
-			go func() {
-				<-sig.done
-				if sig.err == nil {
-					onCanceled(rec.Index, seq)
-				}
-			}()
-		}
-		return 0, ctx.Err()
-	}
+	return seq, wait, nil
+}
+
+func (w *S3WAL) sealPendingRawLocked() {
+	cp := make([]byte, len(w.pendingBuf))
+	copy(cp, w.pendingBuf)
+	w.pendingChunks = append(w.pendingChunks, pendingChunk{
+		raw:      cp,
+		firstSeq: w.rawFirstSeq,
+		lastSeq:  w.rawLastSeq,
+		count:    w.rawCount,
+	})
+	w.pendingBuf = w.pendingBuf[:payloadPrefixReserve]
+	w.rawFirstSeq = 0
+	w.rawLastSeq = 0
+	w.rawCount = 0
 }
 
 // AppendBatch stages all records in recs into the same S3 WAL group-commit
@@ -391,7 +456,12 @@ func (w *S3WAL) AppendBatch(ctx context.Context, recs []Record) ([]uint64, error
 		seq := w.nextSeq
 		seqs[i] = seq
 		w.pendingLastSeq = seq
-		w.pendingBuf = appendRecordPayload(w.pendingBuf, w.pendingFirstSeq, seq, recs[i])
+		if w.rawCount == 0 {
+			w.rawFirstSeq = seq
+		}
+		w.rawLastSeq = seq
+		w.rawCount++
+		w.pendingBuf = appendRecordPayload(w.pendingBuf, w.rawFirstSeq, seq, recs[i])
 		w.pendingEntries = append(w.pendingEntries, DurableEntry{Index: recs[i].Index, Seq: seq})
 	}
 	w.pendingRawBytes += len(w.pendingBuf) - before
@@ -525,38 +595,46 @@ func (w *S3WAL) flushPendingOnce() {
 		return
 	}
 	staged := w.pendingBuf
+	chunks := w.pendingChunks
 	entries := w.pendingEntries
-	firstSeq := w.pendingFirstSeq
 	lastSeq := w.pendingLastSeq
+	rawFirstSeq := w.rawFirstSeq
+	rawLastSeq := w.rawLastSeq
+	rawCount := w.rawCount
+	rawBytes := w.pendingRawBytes
 	firstAt := w.pendingFirstAt
 
 	w.pendingBuf = w.spareBuf[:payloadPrefixReserve]
 	w.spareBuf = nil
+	w.pendingChunks = w.spareChunks[:0]
+	w.spareChunks = nil
 	w.pendingEntries = w.spareEntries[:0]
 	w.spareEntries = nil
 	w.pendingSig = nil
 	w.pendingFirstSeq = 0
 	w.pendingLastSeq = 0
+	w.rawFirstSeq = 0
+	w.rawLastSeq = 0
+	w.rawCount = 0
 	w.pendingRawBytes = 0
 	w.mu.Unlock()
 
-	raw := finalizeRawPayload(staged, uint64(len(entries)))
 	nowNs := time.Now().UnixNano()
-	frame, err := encodeFrameFromRaw(
-		w.frameBuf[:0], raw, w.cfg.Codec,
-		firstSeq, lastSeq, nowNs,
-		&w.lz4Comp, w.zstdEnc,
+	wire, err := assembleWireFrames(
+		w.wireBuf[:0], chunks, staged,
+		rawFirstSeq, rawLastSeq, rawCount,
+		nowNs, w.cfg.Codec, &w.lz4Comp, w.zstdEnc, &w.frameBuf,
 	)
 
 	var key string
 	if err == nil {
-		w.frameBuf = frame
+		w.wireBuf = wire
 		key = formatS3SegmentKey(w.walPrefix, w.epoch, lastSeq)
-		frameCRC := crc32.Checksum(frame, crc32cTable)
+		frameCRC := crc32.Checksum(wire, crc32cTable)
 		putCtx, cancel := context.WithTimeout(context.Background(), w.cfg.PutTimeout)
-		_, err = w.cfg.Store.PutIfNoneMatch(putCtx, key, bytes.NewReader(frame), objstore.PutOptions{
+		_, err = w.cfg.Store.PutIfNoneMatch(putCtx, key, bytes.NewReader(wire), objstore.PutOptions{
 			ContentType:   "application/octet-stream",
-			ContentLength: int64(len(frame)),
+			ContentLength: int64(len(wire)),
 			IfNoneMatch:   true,
 			CRC32C:        frameCRC,
 			HasCRC32C:     true,
@@ -587,7 +665,7 @@ func (w *S3WAL) flushPendingOnce() {
 		w.durableSeq.Store(lastSeq)
 		close(sig.done)
 		if w.cfg.Observer != nil {
-			w.cfg.Observer.ObserveWALCommit("s3_durable", elapsed, len(entries), int64(len(raw)), int64(len(frame)), 1)
+			w.cfg.Observer.ObserveWALCommit("s3_durable", elapsed, len(entries), int64(rawBytes), int64(len(wire)), 1)
 		}
 	}
 
@@ -599,13 +677,19 @@ func (w *S3WAL) flushPendingOnce() {
 	if cap(w.frameBuf) > w.maxBuf {
 		w.frameBuf = make([]byte, 0, max(minRetainedBufBytes, w.cfg.BatchBytes))
 	}
+	if cap(w.wireBuf) > w.maxBuf {
+		w.wireBuf = make([]byte, 0, max(minRetainedBufBytes, w.cfg.BatchBytes))
+	}
+	clear(chunks)
+	chunks = chunks[:0]
 	clear(entries)
 	entries = entries[:0]
 
 	w.mu.Lock()
 	w.spareBuf = staged
+	w.spareChunks = chunks
 	w.spareEntries = entries
-	totalCap := int64(cap(w.pendingBuf) + cap(w.spareBuf) + cap(w.frameBuf))
+	totalCap := int64(cap(w.pendingBuf) + cap(w.spareBuf) + cap(w.frameBuf) + cap(w.wireBuf))
 	w.mu.Unlock()
 
 	w.adjustPoolReservation(totalCap)

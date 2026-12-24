@@ -29,6 +29,15 @@ const (
 	// against corrupt length fields causing OOM.
 	MaxFrameUncompressedBytes = 256 << 20
 
+	// precompressMinBytes is the payload size threshold above which callers
+	// pre-compress single-record LXWL frames in parallel on their own goroutines
+	// outside the group-commit mutex, avoiding single-core LZ4 bottlenecks.
+	precompressMinBytes = 4 << 10
+
+	// maxPooledPrecompBytes caps buffers returned to the caller-side
+	// pre-compression pools so oversized spikes do not stay pinned.
+	maxPooledPrecompBytes = 8 << 20
+
 	intakeFlagText uint8 = 1 << 0
 )
 
@@ -49,6 +58,18 @@ var (
 	decodeBufPool = sync.Pool{
 		New: func() any {
 			b := make([]byte, 0, 256<<10)
+			return &b
+		},
+	}
+	precompRawPool = sync.Pool{
+		New: func() any {
+			b := make([]byte, payloadPrefixReserve, 128<<10)
+			return &b
+		},
+	}
+	precompFramePool = sync.Pool{
+		New: func() any {
+			b := make([]byte, 0, 128<<10)
 			return &b
 		},
 	}
@@ -199,6 +220,137 @@ func encodeFrameFromRaw(
 	payloadCRC := crc32.Checksum(payload, crc32cTable)
 	binary.LittleEndian.PutUint32(dst[frameHeaderSize+compressedLen:frameLen], payloadCRC)
 
+	return dst, nil
+}
+
+// precompressSingleRecordFrame encodes and compresses rec into a standalone
+// LXWL v1 frame (with placeholder first_seq/last_seq/ts_ns) on the caller's
+// goroutine outside the WAL mutex. The compressed payload and trailing
+// PayloadCRC32C are independent of seq because a single-record frame always
+// encodes seq_delta=0; callers later stamp seq and ts_ns in O(1) via
+// stampSingleRecordFrame.
+func precompressSingleRecordFrame(rec Record, codec Codec) (*[]byte, int, error) {
+	rawPtr := precompRawPool.Get().(*[]byte)
+	staged := appendRecordPayload((*rawPtr)[:payloadPrefixReserve], 0, 0, rec)
+	raw := finalizeRawPayload(staged, 1)
+	rawLen := len(raw)
+
+	framePtr := precompFramePool.Get().(*[]byte)
+	frame, err := encodeFrameFromRaw((*framePtr)[:0], raw, codec, 0, 0, 0, nil, nil)
+
+	if cap(staged) <= maxPooledPrecompBytes {
+		*rawPtr = staged[:payloadPrefixReserve]
+		precompRawPool.Put(rawPtr)
+	}
+	if err != nil {
+		if cap(frame) <= maxPooledPrecompBytes {
+			*framePtr = frame[:0]
+			precompFramePool.Put(framePtr)
+		}
+		return nil, 0, err
+	}
+	*framePtr = frame
+	return framePtr, rawLen, nil
+}
+
+func releasePrecompressedFrame(p *[]byte) {
+	if p == nil {
+		return
+	}
+	if cap(*p) <= maxPooledPrecompBytes {
+		*p = (*p)[:0]
+		precompFramePool.Put(p)
+	}
+}
+
+// stampSingleRecordFrame fills first_seq=last_seq=seq, ts_ns, and HeaderCRC32C
+// on a pre-compressed LXWL frame in ~2 ns without touching the payload.
+func stampSingleRecordFrame(frame []byte, seq uint64, tsNs int64) {
+	binary.LittleEndian.PutUint64(frame[8:16], seq)
+	binary.LittleEndian.PutUint64(frame[16:24], seq)
+	binary.LittleEndian.PutUint64(frame[24:32], uint64(tsNs))
+	hdrCRC := crc32.Checksum(frame[0:40], crc32cTable)
+	binary.LittleEndian.PutUint32(frame[40:44], hdrCRC)
+}
+
+// pendingChunk preserves strict WAL sequence order when a group-commit batch
+// mixes caller-precompressed single-record frames and coalesced small-record
+// raw payloads.
+type pendingChunk struct {
+	framePtr *[]byte
+	raw      []byte
+	firstSeq uint64
+	lastSeq  uint64
+	count    uint64
+}
+
+// assembleWireFrames concatenates all pre-compressed and coalesced chunks in
+// strict sequence order into dst, returning pre-compressed buffers to their pool.
+func assembleWireFrames(
+	dst []byte,
+	chunks []pendingChunk,
+	trailingRaw []byte,
+	rawFirstSeq, rawLastSeq, rawCount uint64,
+	tsNs int64,
+	codec Codec,
+	lz4Comp *lz4.Compressor,
+	zstdEnc *zstd.Encoder,
+	scratchFrame *[]byte,
+) ([]byte, error) {
+	// Pre-size dst to the exact known compressed frame bytes so concatenation
+	// needs at most one growth even for large multi-writer waves.
+	knownBytes := 0
+	for i := range chunks {
+		if chunks[i].framePtr != nil {
+			knownBytes += len(*chunks[i].framePtr)
+		}
+	}
+	if knownBytes > 0 {
+		dst = slices.Grow(dst[:0], knownBytes)
+	} else {
+		dst = dst[:0]
+	}
+
+	var firstErr error
+	for i := range chunks {
+		c := chunks[i]
+		if c.framePtr != nil {
+			if firstErr == nil {
+				dst = append(dst, (*c.framePtr)...)
+			}
+			releasePrecompressedFrame(c.framePtr)
+			continue
+		}
+		if firstErr == nil && c.count > 0 {
+			raw := finalizeRawPayload(c.raw, c.count)
+			frame, err := encodeFrameFromRaw((*scratchFrame)[:0], raw, codec, c.firstSeq, c.lastSeq, tsNs, lz4Comp, zstdEnc)
+			if err != nil {
+				firstErr = err
+				continue
+			}
+			*scratchFrame = frame
+			dst = append(dst, frame...)
+		}
+	}
+	if firstErr != nil {
+		return nil, firstErr
+	}
+	if rawCount > 0 {
+		raw := finalizeRawPayload(trailingRaw, rawCount)
+		if len(dst) == 0 {
+			frame, err := encodeFrameFromRaw(dst[:0], raw, codec, rawFirstSeq, rawLastSeq, tsNs, lz4Comp, zstdEnc)
+			if err != nil {
+				return nil, err
+			}
+			return frame, nil
+		}
+		frame, err := encodeFrameFromRaw((*scratchFrame)[:0], raw, codec, rawFirstSeq, rawLastSeq, tsNs, lz4Comp, zstdEnc)
+		if err != nil {
+			return nil, err
+		}
+		*scratchFrame = frame
+		dst = append(dst, frame...)
+	}
 	return dst, nil
 }
 

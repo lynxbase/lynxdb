@@ -107,6 +107,14 @@ type BatchAppender interface {
 	AppendBatch(ctx context.Context, recs []Record) (seqs []uint64, err error)
 }
 
+// AsyncAppender is an optional extension that stages a record for group-commit
+// and returns a wait function so callers can overlap pure-CPU work (such as
+// NDJSON shredding) with background fdatasync or S3 PUT without exposing rows
+// before durability is confirmed.
+type AsyncAppender interface {
+	Stage(ctx context.Context, rec Record) (seq uint64, wait func() error, err error)
+}
+
 // DurableSeqProvider is an optional extension reporting the highest WAL
 // sequence number durably committed so far.
 type DurableSeqProvider interface {

@@ -1192,6 +1192,18 @@ func (db *DB) ResolveRetentionSince(index string, at int64) int64 {
 	return at - int64(retention)
 }
 
+// ShredOptions returns the NDJSON shredder options and partition width (in
+// nanoseconds) for an existing open index so durable ingest can overlap pure-CPU
+// shredding with background WAL fdatasync or S3 PUT.
+func (db *DB) ShredOptions(index string) (shred.Options, int64, bool) {
+	s, err := db.store(index)
+	if err != nil || s == nil {
+		return shred.Options{}, 0, false
+	}
+	opts, width := s.ShredOptions()
+	return opts, width, true
+}
+
 // WALWatermarkSeq returns the committed WALWatermarkSeq for index (0 if index
 // does not exist).
 func (db *DB) WALWatermarkSeq(index string) uint64 {
