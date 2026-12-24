@@ -258,6 +258,71 @@ func TestOrsOfManyWordsAnswerAsTheirWords(t *testing.T) {
 	}
 }
 
+// An Or of two or more case-folded ASCII substrings (LIKE '%...%' or *...*
+// globs) on one column scans in a single TeddySubstrings pass and matches
+// per-substring evaluation across flat, dict, null, missing, and mixed-type rows.
+func TestOrsOfManySubstringsAnswerAsTheirSubstrings(t *testing.T) {
+	t.Parallel()
+	subs := []string{"err_to", "stat=503", "post /", "nnec", "ware", "a_b", "deadl", "servi", "rare_sub"}
+	var docs [][]byte
+	r := rand.New(rand.NewSource(41))
+	for i := 0; i < 4096; i++ {
+		var text strings.Builder
+		for k := 0; k < 2+r.Intn(5); k++ {
+			s := subs[r.Intn(len(subs)-1)]
+			if (i+k)%2 == 0 {
+				s = strings.ToUpper(s)
+			}
+			text.WriteString("xx")
+			text.WriteString(s)
+			text.WriteString("yy ")
+		}
+		doc := fmt.Sprintf(`{"ts":%d,"flat":%q,"dict":%q`, 1_700_000_000_000_000+int64(i)*1000, text.String(),
+			"p_"+subs[i%5]+"_"+subs[(i/5)%4])
+		switch i % 11 {
+		case 0:
+			doc = fmt.Sprintf(`{"ts":%d,"flat":null,"dict":7`, 1_700_000_000_000_000+int64(i)*1000)
+		case 1:
+			doc = fmt.Sprintf(`{"ts":%d`, 1_700_000_000_000_000+int64(i)*1000)
+		}
+		docs = append(docs, []byte(doc+"}"))
+	}
+	rows := referenceRows(t, docs, "ts")
+	tbl := buildTable(t, docs, "ts", layout{name: "blocks", blockRows: 2048, parts: 2})
+	snap := tbl.Snapshot()
+	defer snap.Release()
+	for _, col := range []string{"flat", "dict"} {
+		for _, n := range []int{2, 5, 9, 18} {
+			args := make([]*exec.Expr, n)
+			for i := range args {
+				if i < len(subs) {
+					args[i] = exec.Match(anyOf(col), tokenfilter.Substring(subs[i]).IgnoreCase())
+				} else {
+					args[i] = exec.Match(anyOf(col), tokenfilter.Substring(fmt.Sprintf("absent_%02d", i)).IgnoreCase())
+				}
+			}
+			count := &exec.Aggregate{Input: &exec.Scan{Filter: exec.Or(args...)}, Aggs: []exec.Agg{{Name: "count", Func: exec.Count}}}
+			check(t, snap, rows, count, false, 2)
+			ids := &exec.Project{Input: &exec.Scan{Filter: exec.And(exec.Or(args...), exec.Ge(num("ts"), exec.Int(0)))},
+				Exprs: []exec.Named{named("ts", num("ts"))}}
+			check(t, snap, rows, ids, false, 2)
+		}
+		// Mix words, substrings, and *literal* globs in one Or.
+		gp, err := tokenfilter.Glob("*nnec*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		mixed := exec.Or(
+			exec.Match(anyOf(col), tokenfilter.Substring("stat=503").IgnoreCase()),
+			exec.Match(anyOf(col), gp),
+			exec.Match(anyOf(col), tokenfilter.Word("rare").IgnoreCase()),
+			exec.Match(anyOf(col), tokenfilter.Word("other").IgnoreCase()),
+		)
+		count := &exec.Aggregate{Input: &exec.Scan{Filter: mixed}, Aggs: []exec.Agg{{Name: "count", Func: exec.Count}}}
+		check(t, snap, rows, count, false, 2)
+	}
+}
+
 func TestOrWordGroupListedFirstAndLiveMask(t *testing.T) {
 	t.Parallel()
 	const blockRows = 4096

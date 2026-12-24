@@ -1404,39 +1404,53 @@ func longestToken(p *pred) int {
 const minPass = 2
 
 // wordPass is the arguments of an Or that search the string column at
-// path for an ASCII word each, and the matcher of their words.
+// path for an ASCII word or case-folded ASCII substring each, and their
+// single-pass matcher.
 type wordPass struct {
-	path  int
-	args  []int
-	words *tokenfilter.Words
+	path       int
+	args       []int
+	words      *tokenfilter.Words
+	substrings bool
 }
 
 // wordGroups returns the groups of at least minPass arguments of an Or that
-// search one column for ASCII words.
+// search one column for ASCII words or for case-folded ASCII substrings of
+// length >= 2.
 func wordGroups(args []*pred) []wordPass {
 	var groups []wordPass
-	var words [][]string
+	var needles [][]string
 	for i, a := range args {
-		if a.kind != predStr || a.op != OpMatch {
+		if a.kind != predStr || a.op != OpMatch || a.lowerFallback != nil {
 			continue
 		}
 		w, ok := a.pat.ASCIIWord()
+		substrings := false
 		if !ok {
-			continue
+			w, ok = a.pat.ASCIISubstring()
+			if !ok || len(w) < 2 {
+				continue
+			}
+			substrings = true
 		}
-		g := slices.IndexFunc(groups, func(g wordPass) bool { return g.path == a.path && len(g.args) < tokenfilter.MaxWords })
+		g := slices.IndexFunc(groups, func(g wordPass) bool {
+			return g.path == a.path && g.substrings == substrings && len(g.args) < tokenfilter.MaxWords
+		})
 		if g < 0 {
 			g = len(groups)
-			groups = append(groups, wordPass{path: a.path})
-			words = append(words, nil)
+			groups = append(groups, wordPass{path: a.path, substrings: substrings})
+			needles = append(needles, nil)
 		}
 		groups[g].args = append(groups[g].args, i)
-		words[g] = append(words[g], w)
+		needles[g] = append(needles[g], w)
 	}
 	out := groups[:0]
 	for g := range groups {
 		if len(groups[g].args) >= minPass {
-			groups[g].words = tokenfilter.NewWords(words[g])
+			if groups[g].substrings {
+				groups[g].words = tokenfilter.NewSubstrings(needles[g])
+			} else {
+				groups[g].words = tokenfilter.NewWords(needles[g])
+			}
 			out = append(out, groups[g])
 		}
 	}
