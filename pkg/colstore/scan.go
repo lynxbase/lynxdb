@@ -697,7 +697,16 @@ type scanLists struct {
 	// run is reused across scans to avoid heap-allocating the padded scanRun
 	// struct on every scanParts call; cleared before returning lists to the pool.
 	run scanRun
+	// winBuf reuses per-block time window bounds from Part.WindowBlocks.
+	winBuf part.WindowBlocksBuf
 }
+
+const (
+	// maxScanTimeSlices and maxScanTimeSliceBytes bound when scanParts reads
+	// part-level minute time slices to prune blocks and clamp scanUnit bounds.
+	maxScanTimeSlices     = 120
+	maxScanTimeSliceBytes = 512 << 10
+)
 
 var scanListsPool = sync.Pool{New: func() any { return new(scanLists) }}
 
@@ -847,6 +856,9 @@ func (s *Snapshot) scanParts(ctx context.Context, parts []*Handle, blockRange *[
 	defer func() {
 		clear(lists.empties)
 		lists.run = scanRun{}
+		if cap(lists.winBuf.Bounds) > 65536 {
+			lists.winBuf = part.WindowBlocksBuf{}
+		}
 		scanListsPool.Put(lists)
 	}()
 	units, ids := lists.units[:0], lists.ids[:0]
@@ -942,6 +954,32 @@ func (s *Snapshot) scanParts(ctx context.Context, parts []*Handle, blockRange *[
 			}
 		}
 		lists.runs = runs
+		useWin, winLoaded, winEmpty := false, false, false
+		if (minT > hMinT || maxT < hMaxT) && h.Part.HasTimeSlices() {
+			if nSlices, sliceBytes, tsOK := h.Part.TimeSliceWindowInfo(minT, maxT); tsOK {
+				if nSlices == 0 {
+					winEmpty = true
+				} else if nSlices <= maxScanTimeSlices || sliceBytes <= maxScanTimeSliceBytes {
+					useWin = true
+				}
+			}
+		}
+		if winEmpty {
+			for _, run := range runs {
+				if opts.Skip == nil {
+					stats.SkippedByTime += int64(run[1] - run[0])
+					continue
+				}
+				for i := run[0]; i < run[1]; i++ {
+					if !opts.Skip(h.Part, i) {
+						stats.SkippedByTime++
+					}
+				}
+			}
+
+			continue
+		}
+		partSkippedS3 := false
 		for _, run := range runs {
 			for i := run[0]; i < run[1]; i++ {
 				if i&255 == 0 && ctx.Err() != nil {
@@ -966,10 +1004,50 @@ func (s *Snapshot) scanParts(ctx context.Context, parts []*Handle, blockRange *[
 
 					continue
 				}
+				if useWin {
+					if !winLoaded {
+						ok, werr := h.Part.WindowBlocks(ctx, minT, maxT, &lists.winBuf)
+						if werr != nil {
+							if h.Entry.Location == manifest.LocationS3 && objstore.IsUnavailable(werr) {
+								if partialS3 {
+									tracker.Record(h.IndexName, h)
+									partSkippedS3 = true
+									break
+								}
+								return stats, fmt.Errorf("%w: %w", ErrS3Unavailable, werr)
+							}
+							if isPartReadFault(werr) {
+								return stats, h.MarkDamaged(werr)
+							}
+							return stats, werr
+						}
+						winLoaded = true
+						if !ok {
+							useWin = false
+						}
+					}
+					if useWin {
+						if !lists.winBuf.Has(i) {
+							stats.SkippedByTime++
+
+							continue
+						}
+						tb := lists.winBuf.At(i)
+						if tb.First > lo {
+							lo = tb.First
+						}
+						if tb.Last < hi {
+							hi = tb.Last
+						}
+					}
+				}
 				if opts.ByTime < 0 && empty != nil {
 					hi = empty.Latest(i, hi)
 				}
 				units = append(units, scanUnit{part: int32(n), block: int32(i), ids: int32(at), first: lo, last: hi})
+			}
+			if partSkippedS3 {
+				break
 			}
 		}
 	}
@@ -1775,6 +1853,9 @@ func (s *Snapshot) SampleBlocks(ctx context.Context, opts ScanOptions, maxSample
 	lists := scanListsPool.Get().(*scanLists)
 	defer func() {
 		clear(lists.empties)
+		if cap(lists.winBuf.Bounds) > 65536 {
+			lists.winBuf = part.WindowBlocksBuf{}
+		}
 		scanListsPool.Put(lists)
 	}()
 	units, ids := lists.units[:0], lists.ids[:0]
