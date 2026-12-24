@@ -346,3 +346,99 @@ func TestChartSeriesValidateAndSchema(t *testing.T) {
 		}
 	}
 }
+
+func TestSQLIRPrimitivesValidateAndRender(t *testing.T) {
+	tfScan := &Scan{
+		TableFunc: &TableFunc{
+			Name:    "parquet",
+			URI:     "s3://bucket/data/*.parquet",
+			Options: map[string]string{"region": "eu-north-1"},
+		},
+		Out: OpenSchema(Column{Name: TimeColumn, Type: Timestamp}),
+	}
+	if err := Validate(&Plan{Root: tfScan}); err != nil {
+		t.Fatalf("Validate TableFunc scan: %v", err)
+	}
+	if !strings.Contains(tfScan.Label(), `parquet("s3://bucket/data/*.parquet", region="eu-north-1")`) {
+		t.Fatalf("unexpected TableFunc label: %s", tfScan.Label())
+	}
+	if err := Validate(&Plan{Root: &Scan{TableFunc: &TableFunc{}, Out: OpenSchema()}}); err == nil {
+		t.Fatal("empty TableFunc name must fail validation")
+	}
+
+	win := &Window{
+		Input:       scan(),
+		PartitionBy: []NamedExpr{{Name: "host", Expr: Field("host")}},
+		OrderBy:     []SortKey{{Expr: &FieldRef{Name: TimeColumn, T: Timestamp}, Desc: true}},
+		Funcs: []NamedAgg{
+			{Name: "rn", Agg: &AggCall{Func: MustFunc("row_number"), T: Int}},
+			{Name: "rk", Agg: &AggCall{Func: MustFunc("rank"), T: Int}},
+			{Name: "drk", Agg: &AggCall{Func: MustFunc("dense_rank"), T: Int}},
+			{Name: "nt", Agg: &AggCall{Func: MustFunc("ntile"), Args: []Expr{IntLit(4)}, T: Int}},
+			{Name: "prev", Agg: &AggCall{Func: MustFunc("lag"), Args: []Expr{Field("latency"), IntLit(1), IntLit(0)}, T: Any}},
+			{Name: "next", Agg: &AggCall{Func: MustFunc("lead"), Args: []Expr{Field("latency")}, T: Any}},
+			{Name: "fv", Agg: &AggCall{Func: MustFunc("first_value"), Args: []Expr{Field("latency")}, T: Any}},
+			{Name: "lv", Agg: &AggCall{Func: MustFunc("last_value"), Args: []Expr{Field("latency")}, T: Any}},
+		},
+		Frame: Frame{
+			Kind:  FrameBounds,
+			Unit:  FrameUnitRows,
+			Start: FrameBound{Kind: BoundPreceding, Offset: 3},
+			End:   FrameBound{Kind: BoundCurrentRow},
+		},
+	}
+	if err := Validate(&Plan{Root: win}); err != nil {
+		t.Fatalf("Validate SQL Window: %v", err)
+	}
+	if !strings.Contains(win.Label(), "ROWS BETWEEN 3 PRECEDING AND CURRENT ROW") || !strings.Contains(win.Label(), "ORDER BY _time DESC") {
+		t.Fatalf("unexpected Window label: %s", win.Label())
+	}
+	// Verify NodeExprs and RewriteNodeExprs visit Window.OrderBy.
+	rewritten := RewriteNodeExprs(win, func(e Expr) Expr {
+		if fr, ok := e.(*FieldRef); ok && fr.Name == TimeColumn {
+			return &FieldRef{Name: "ts", T: Timestamp}
+		}
+		return e
+	}).(*Window)
+	if rewritten.OrderBy[0].Expr.(*FieldRef).Name != "ts" {
+		t.Fatalf("RewriteNodeExprs did not rewrite Window.OrderBy")
+	}
+
+	// Invalid frame bounds must fail validation.
+	badWin := *win
+	badWin.Frame.Start = FrameBound{Kind: BoundUnboundedFollowing}
+	if err := Validate(&Plan{Root: &badWin}); err == nil {
+		t.Fatal("UNBOUNDED FOLLOWING as start must fail validation")
+	}
+	badWin2 := *win
+	badWin2.Frame.Start = FrameBound{Kind: BoundPreceding, Offset: -1}
+	if err := Validate(&Plan{Root: &badWin2}); err == nil {
+		t.Fatal("negative frame offset must fail validation")
+	}
+
+	// With + CTERef validation and rendering.
+	ctePlan := &Project{Input: scan(), Names: []string{"host", "status"}}
+	withPlan := &With{
+		CTEs: []NamedCTE{{Name: "c1", Plan: ctePlan, Materialized: true}},
+		Body: &Join{
+			Left:           &CTERef{Name: "c1", Out: ctePlan.Schema()},
+			Right:          &CTERef{Name: "c1", Out: ctePlan.Schema()},
+			Kind:           JoinInner,
+			LeftKeys:       []Expr{Field("host")},
+			RightKeys:      []Expr{Field("host")},
+			LeftQualifier:  "a",
+			RightQualifier: "b",
+		},
+	}
+	if err := Validate(&Plan{Root: withPlan}); err != nil {
+		t.Fatalf("Validate With: %v", err)
+	}
+	rendered := Render(&Plan{Root: withPlan})
+	if !strings.Contains(rendered, "With(c1)") || !strings.Contains(rendered, "cte c1 [materialized]") || !strings.Contains(rendered, "CTERef(c1)") {
+		t.Fatalf("unexpected With render:\n%s", rendered)
+	}
+	// Unbound CTERef must fail validation.
+	if err := Validate(&Plan{Root: &CTERef{Name: "missing", Out: OpenSchema()}}); err == nil {
+		t.Fatal("unbound CTERef must fail validation")
+	}
+}

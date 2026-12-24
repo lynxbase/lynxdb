@@ -1,5 +1,6 @@
 // Package query is the single entry point that turns query text into an
-// optimized plan: it compiles PPL to the canonical IR and optimizes the plan.
+// optimized plan: it compiles PPL or SQL to the canonical IR and optimizes
+// the plan.
 package query
 
 import (
@@ -13,6 +14,35 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/ir/opt"
 	"github.com/lynxbase/lynxdb/pkg/ppl"
 	"github.com/lynxbase/lynxdb/pkg/ppl/parser"
+	"github.com/lynxbase/lynxdb/pkg/sql"
+)
+
+// Dialect selects the query language frontend.
+type Dialect uint8
+
+const (
+	// DialectPPL compiles OpenSearch Piped Processing Language (zero value for
+	// backwards compatibility).
+	DialectPPL Dialect = iota
+	// DialectSQL compiles SQL queries without implicit PPL _time DESC ordering.
+	DialectSQL
+	// DialectAuto detects leading SQL keywords after skipping comments and
+	// whitespace, defaulting to DialectPPL otherwise.
+	DialectAuto
+)
+
+// CompileError is implemented by both *ppl.Error and *sql.Error so REST,
+// ClickHouse HTTP, and CLI report positions and suggestions uniformly.
+type CompileError interface {
+	error
+	ErrorKind() string
+	Span() (start, end int)
+	Suggestion() string
+}
+
+var (
+	_ CompileError = (*ppl.Error)(nil)
+	_ CompileError = (*sql.Error)(nil)
 )
 
 // Compiled is an optimized plan ready for execution.
@@ -39,6 +69,8 @@ type Options struct {
 	// DefaultSource is the index a query reads when it names none; with it,
 	// a query may start with a command or with search terms.
 	DefaultSource string
+	// Dialect selects the query language frontend (default DialectPPL).
+	Dialect Dialect
 }
 
 // Compile parses, analyzes and optimizes a PPL query. Plans of recent
@@ -71,17 +103,121 @@ func (c *Compiled) copy() *Compiled {
 }
 
 func compile(src string, opts Options) (*Compiled, error) {
-	res, err := ppl.CompileWith(src, parser.Options{DefaultSource: opts.DefaultSource})
-	if err != nil {
-		return nil, err
+	resolvedDialect := opts.Dialect
+	if resolvedDialect == DialectAuto {
+		resolvedDialect = detectDialect(src)
 	}
-	logical := &ir.Plan{Root: eventOrder(ir.Transform(res.Plan.Root, orderSubqueries), true)}
+	var (
+		logical     *ir.Plan
+		explain     bool
+		explainMode string
+		sources     []string
+	)
+	if resolvedDialect == DialectSQL {
+		res, err := sql.CompileWith(src, sql.Options{DefaultSource: opts.DefaultSource})
+		if err != nil {
+			return nil, err
+		}
+		logical = res.Plan
+		explain, explainMode, sources = res.Explain, res.ExplainMode, res.Sources
+	} else {
+		res, err := ppl.CompileWith(src, parser.Options{DefaultSource: opts.DefaultSource})
+		if err != nil {
+			return nil, err
+		}
+		logical = &ir.Plan{Root: eventOrder(ir.Transform(res.Plan.Root, orderSubqueries), true)}
+		explain, explainMode, sources = res.Explain, res.ExplainMode, res.Sources
+	}
 	plan, applied := opt.Optimize(logical, opt.Options{Fold: Fold})
 	if err := ir.Validate(plan); err != nil {
 		return nil, fmt.Errorf("optimizer produced an invalid plan: %w", err)
 	}
 	return &Compiled{Source: src, Logical: logical, Plan: plan, Applied: applied,
-		Explain: res.Explain, ExplainMode: res.ExplainMode, Sources: res.Sources}, nil
+		Explain: explain, ExplainMode: explainMode, Sources: sources}, nil
+}
+
+// detectDialect inspects leading keywords after skipping whitespace and SQL
+// comments. It recognizes SELECT, WITH, EXPLAIN SELECT, EXPLAIN WITH,
+// DESCRIBE, and SHOW TABLES as SQL and defaults to DialectPPL otherwise.
+func detectDialect(src string) Dialect {
+	kw, rest := nextWord(src)
+	switch {
+	case strings.EqualFold(kw, "SELECT"), strings.EqualFold(kw, "WITH"), strings.EqualFold(kw, "DESCRIBE"):
+		return DialectSQL
+	case strings.EqualFold(kw, "SHOW"):
+		next, _ := nextWord(rest)
+		if strings.EqualFold(next, "TABLES") {
+			return DialectSQL
+		}
+	case strings.EqualFold(kw, "EXPLAIN"):
+		cur := skipWSAndComments(rest)
+		if strings.HasPrefix(cur, "(") {
+			if closeIdx := strings.IndexByte(cur, ')'); closeIdx >= 0 {
+				cur = cur[closeIdx+1:]
+			}
+		} else {
+			for {
+				w, after := nextWord(cur)
+				if strings.EqualFold(w, "ANALYZE") {
+					cur = after
+					continue
+				}
+				if strings.EqualFold(w, "FORMAT") {
+					_, cur = nextWord(after)
+					continue
+				}
+				break
+			}
+		}
+		next, afterNext := nextWord(cur)
+		if strings.EqualFold(next, "SELECT") || strings.EqualFold(next, "WITH") || strings.EqualFold(next, "DESCRIBE") {
+			return DialectSQL
+		}
+		if strings.EqualFold(next, "SHOW") {
+			w2, _ := nextWord(afterNext)
+			if strings.EqualFold(w2, "TABLES") {
+				return DialectSQL
+			}
+		}
+	}
+	return DialectPPL
+}
+
+func skipWSAndComments(s string) string {
+	for len(s) > 0 {
+		switch {
+		case s[0] == ' ' || s[0] == '\t' || s[0] == '\n' || s[0] == '\r':
+			s = s[1:]
+		case len(s) >= 2 && s[0] == '-' && s[1] == '-':
+			if nl := strings.IndexByte(s, '\n'); nl >= 0 {
+				s = s[nl+1:]
+			} else {
+				return ""
+			}
+		case len(s) >= 2 && s[0] == '/' && s[1] == '*':
+			if end := strings.Index(s[2:], "*/"); end >= 0 {
+				s = s[2+end+2:]
+			} else {
+				return ""
+			}
+		default:
+			return s
+		}
+	}
+	return s
+}
+
+func nextWord(s string) (string, string) {
+	s = skipWSAndComments(s)
+	i := 0
+	for i < len(s) && isWordByte(s[i]) {
+		i++
+	}
+	return s[:i], s[i:]
+}
+
+func isWordByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
 }
 
 // Fold computes a constant expression as the executor computes it.

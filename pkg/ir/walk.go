@@ -257,6 +257,9 @@ func NodeExprs(n Node) []Expr {
 		for _, g := range x.PartitionBy {
 			out = append(out, g.Expr)
 		}
+		for _, k := range x.OrderBy {
+			out = append(out, k.Expr)
+		}
 		for _, a := range x.Funcs {
 			out = append(out, a.Agg)
 		}
@@ -407,7 +410,7 @@ func RewriteNodeExprs(n Node, rewrite func(Expr) Expr) Node {
 		out = &c
 	case *Window:
 		c := *x
-		c.PartitionBy, c.Funcs = named(x.PartitionBy), aggs(x.Funcs)
+		c.PartitionBy, c.OrderBy, c.Funcs = named(x.PartitionBy), keys(x.OrderBy), aggs(x.Funcs)
 		out = &c
 	case *Sort:
 		c := *x

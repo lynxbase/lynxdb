@@ -205,6 +205,10 @@ type execution struct {
 	verdicts    map[verdictKey]*verdicts
 	extVerdicts map[extVerdictKey]*extVerdict
 	verdictAcct mem.Account
+	// tsWins lazily caches per-part time-slice window bounds for open blocks
+	// falling back to byTime with untimed filters.
+	tsWinMu sync.Mutex
+	tsWins  map[tsWinKey]*partTimeWindow
 	// streaming is set while the aggregation runs in key order.
 	streaming bool
 	// rows is the number of rows the workers aggregated.
@@ -507,6 +511,7 @@ func run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options, 
 	}
 	var stats colstore.ScanStats
 	var counted *countedParts
+	var sliced *timeSlicedParts
 	var reusedBlocks int64
 	if q.agg == nil || !q.agg.chartDrop {
 		counted = x.countParts(snap)
@@ -516,24 +521,41 @@ func run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options, 
 				rp = planResultReuse(snap, sig, counted, opts.ResultCache)
 			}
 		}
+		sliced, err = x.countByTimeSlices(ctx, snap, counted, rp, n)
+		if err != nil {
+			return nil, budget.Check(err)
+		}
 		if rp != nil && (len(rp.hits) > 0 || len(rp.missed) > 0) {
 			reusedBlocks = rp.reusedBlocks
-			stats, err = x.runWithResultReuse(ctx, snap, scan, counted, rp, opts.ResultCache, n)
+			stats, err = x.runWithResultReuse(ctx, snap, scan, counted, sliced, rp, opts.ResultCache, n)
 			if err != nil && !errors.Is(err, errEnough) {
 				return nil, budget.Check(err)
 			}
 			if err := budget.Err(); err != nil {
 				return nil, err
 			}
+		} else if sliced != nil && sliced.allDone {
+			stats.SkippedByTime += sliced.skippedByTime
 		} else {
+			if sliced != nil {
+				stats.SkippedByTime += sliced.skippedByTime
+			}
 			switch {
+			case counted != nil && sliced != nil:
+				scan.Skip = func(p *part.Part, blk int) bool {
+					return counted.skip(p, blk) || sliced.skip(p, blk)
+				}
 			case counted != nil:
 				scan.Skip = counted.skip
+			case sliced != nil:
+				scan.Skip = sliced.skip
 			case (q.firstRowSkip != nil || (q.dedup != nil && q.dedup.skipBySortKey)) &&
 				slices.ContainsFunc(snap.Parts(), func(h *colstore.Handle) bool { return h.Ordered() }):
 				scan.Skip = x.skipKeyBoundary
 			}
-			stats, err = snap.Scan(ctx, scan, x.block)
+			var scanStats colstore.ScanStats
+			scanStats, err = snap.Scan(ctx, scan, x.block)
+			addScanStats(&stats, scanStats)
 			if err != nil && !errors.Is(err, errEnough) {
 				return nil, budget.Check(err)
 			}
@@ -610,6 +632,7 @@ func (x *execution) collectStats(stats colstore.ScanStats, recentSkipped, counte
 		st.ColumnsFilteredByCode += w.judgedColumns
 		st.ColumnsRuledOutByDictionary += w.ruledOut
 		st.CountedByTime += w.byTime
+		st.CountedByTimePartial += w.byTimePartial
 		st.TimeMissedFilter += w.timeMissed[missFilter]
 		st.TimeMissedRecord += w.timeMissed[missRecord]
 		st.TimeMissedKeys += w.timeMissed[missKeys]
@@ -839,12 +862,16 @@ func (x *execution) block(n int, p *part.Part, b *part.Block) error {
 	// from their records: one inside the range has cheaper ways.
 	if q.timeKeys != nil && (cut || q.timeGranule != 0) {
 		if idx == nil && !cut {
-			_, why, err := w.agg.byTime(p, b.Index(), math.MinInt64, math.MaxInt64)
+			_, why, decodedTime, err := w.agg.byTime(p, b.Index(), math.MinInt64, math.MaxInt64)
 			if err != nil {
 				return err
 			}
 			if why == timeCounted {
-				w.byTime++
+				if decodedTime {
+					w.byTimePartial++
+				} else {
+					w.byTime++
+				}
 
 				return nil
 			}

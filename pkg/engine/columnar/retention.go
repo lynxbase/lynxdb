@@ -12,26 +12,53 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/colstore"
 )
 
+// SettingsPatch specifies mutable settings to update on an existing index.
+type SettingsPatch struct {
+	SetRetention    bool
+	Retention       *time.Duration
+	SetMaxTimeRange bool
+	MaxTimeRange    *time.Duration
+	WordIndex       *bool
+}
+
 // SetRetention replaces the override on an existing index. Nil restores
 // inheritance. It waits for any pass already using the previous policy.
 func (db *DB) SetRetention(index string, retention *time.Duration) (bool, error) {
-	return db.UpdatePolicy(index, retention, true, nil, false)
+	return db.UpdateSettings(index, SettingsPatch{SetRetention: true, Retention: retention})
 }
 
 // SetMaxTimeRange replaces the query max_time_range override on an existing
 // index. Nil restores inheritance of query.max_time_range and zero disables
 // the limit for this index.
 func (db *DB) SetMaxTimeRange(index string, limit *time.Duration) (bool, error) {
-	return db.UpdatePolicy(index, nil, false, limit, true)
+	return db.UpdateSettings(index, SettingsPatch{SetMaxTimeRange: true, MaxTimeRange: limit})
+}
+
+// SetWordIndex changes whether subsequent merges and loads of an existing
+// index build word lists. Existing parts continue to be read alike; compact
+// the index to rewrite existing single-run partitions to match.
+func (db *DB) SetWordIndex(index string, on bool) (bool, error) {
+	return db.UpdateSettings(index, SettingsPatch{WordIndex: &on})
 }
 
 // UpdatePolicy atomically updates mutable policy overrides (retention and/or
 // max_time_range) on an existing index.
 func (db *DB) UpdatePolicy(index string, retention *time.Duration, setRetention bool, maxTimeRange *time.Duration, setMaxTimeRange bool) (bool, error) {
-	if setRetention && retention != nil && *retention < 0 {
+	return db.UpdateSettings(index, SettingsPatch{
+		SetRetention:    setRetention,
+		Retention:       retention,
+		SetMaxTimeRange: setMaxTimeRange,
+		MaxTimeRange:    maxTimeRange,
+	})
+}
+
+// UpdateSettings atomically updates mutable settings (retention,
+// max_time_range, and/or word_index) on an existing index.
+func (db *DB) UpdateSettings(index string, patch SettingsPatch) (bool, error) {
+	if patch.SetRetention && patch.Retention != nil && *patch.Retention < 0 {
 		return false, fmt.Errorf("%w: retention must not be negative", ErrSettings)
 	}
-	if setMaxTimeRange && maxTimeRange != nil && *maxTimeRange < 0 {
+	if patch.SetMaxTimeRange && patch.MaxTimeRange != nil && *patch.MaxTimeRange < 0 {
 		return false, fmt.Errorf("%w: max_time_range must not be negative", ErrSettings)
 	}
 	db.retentionMu.RLock()
@@ -50,11 +77,14 @@ func (db *DB) UpdatePolicy(index string, retention *time.Duration, setRetention 
 	db.creating[index] = make(chan struct{})
 	db.mu.Unlock()
 	defer db.finishCreate(index, nil, Settings{}, "")
-	if setRetention {
-		settings.Retention = copySetting(retention)
+	if patch.SetRetention {
+		settings.Retention = copySetting(patch.Retention)
 	}
-	if setMaxTimeRange {
-		settings.MaxTimeRange = copySetting(maxTimeRange)
+	if patch.SetMaxTimeRange {
+		settings.MaxTimeRange = copySetting(patch.MaxTimeRange)
+	}
+	if patch.WordIndex != nil {
+		settings.WordIndex = copySetting(patch.WordIndex)
 	}
 	if db.cfg.Catalog != nil {
 		rawSettings, err := encodeSettingsJSON(settings)
@@ -74,6 +104,11 @@ func (db *DB) UpdatePolicy(index string, retention *time.Duration, setRetention 
 	if published {
 		db.mu.Lock()
 		db.settings[index] = settings
+		if patch.WordIndex != nil {
+			if store := db.stores[index]; store != nil {
+				store.SetWordIndex(*patch.WordIndex)
+			}
+		}
 		db.refreshMaxTimeRangeLocked()
 		db.mu.Unlock()
 	}

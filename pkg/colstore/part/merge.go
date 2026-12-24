@@ -220,6 +220,9 @@ func MergeBoundsLimit(w *Writer, srcs []*Part, blockRows int, lo, hi Bound, limi
 	if err == nil {
 		err = m.run()
 	}
+	if err == nil {
+		err = w.flushCopiedTimeSlices()
+	}
 	complete = err == nil
 	mergerPool.Put(m)
 
@@ -537,7 +540,11 @@ func (m *merger) cursorAheadBytes() int {
 }
 
 func (m *merger) canCopy(src *Part) bool {
-	return m.w.opts.Level != LevelCompact && m.w.opts.Codec == CodecZstd &&
+	wordIndexMatch := m.w.opts.NoTokenFilter ||
+		(m.w.opts.NoWordIndex && !src.hasGroupWordIndex()) ||
+		(!m.w.opts.NoWordIndex && (!src.NoWordIndex() || !src.HasStringColumns()))
+	return wordIndexMatch &&
+		m.w.opts.Level != LevelCompact && m.w.opts.Codec == CodecZstd &&
 		(m.w.opts.NoTokenFilter || len(src.groups) > 0) &&
 		(m.w.opts.Stored == nil || m.w.opts.Stored(src))
 }

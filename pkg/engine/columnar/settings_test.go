@@ -678,3 +678,66 @@ func TestIndexMaxTimeRangeOverridePersistence(t *testing.T) {
 		t.Fatalf("expected nil snapshot after reopen with cleared override")
 	}
 }
+
+func TestIndexWordIndexUpdateAndMixedParts(t *testing.T) {
+	cfg := testConfig(t.TempDir())
+	db, err := Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reopen := func() {
+		t.Helper()
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+		db, err = Open(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	defer func() { _ = db.Close() }()
+
+	off := false
+	if _, _, err := db.Create("logs", Settings{WordIndex: &off}); err != nil {
+		t.Fatalf("Create logs: %v", err)
+	}
+	if ok, err := db.SetWordIndex("missing", true); ok || err != nil {
+		t.Fatalf("SetWordIndex missing: ok=%v err=%v", ok, err)
+	}
+
+	// Flip word_index on and verify persistence, Create conflict/match, and store option.
+	if ok, err := db.SetWordIndex("logs", true); !ok || err != nil {
+		t.Fatalf("SetWordIndex true: ok=%v err=%v", ok, err)
+	}
+	st, ok := db.Index("logs")
+	if !ok || st.Settings.WordIndex == nil || !*st.Settings.WordIndex {
+		t.Fatalf("after enable: ok=%v settings=%+v", ok, st.Settings)
+	}
+	if _, _, err := db.Create("logs", Settings{WordIndex: &off}); !errors.Is(err, ErrSettingsConflict) {
+		t.Fatalf("Create with old word_index=false: got %v, want ErrSettingsConflict", err)
+	}
+	on := true
+	if _, created, err := db.Create("logs", Settings{WordIndex: &on}); err != nil || created {
+		t.Fatalf("Create with updated word_index=true: created=%v err=%v", created, err)
+	}
+	reopen()
+	st, ok = db.Index("logs")
+	if !ok || st.Settings.WordIndex == nil || !*st.Settings.WordIndex {
+		t.Fatalf("after reopen enabled: ok=%v settings=%+v", ok, st.Settings)
+	}
+
+	// Atomic update of retention and word_index together.
+	ret := 24 * time.Hour
+	if ok, err := db.UpdateSettings("logs", SettingsPatch{
+		SetRetention: true,
+		Retention:    &ret,
+		WordIndex:    &off,
+	}); !ok || err != nil {
+		t.Fatalf("UpdateSettings combined: ok=%v err=%v", ok, err)
+	}
+	reopen()
+	st, ok = db.Index("logs")
+	if !ok || st.Settings.WordIndex == nil || *st.Settings.WordIndex || st.Retention != ret {
+		t.Fatalf("after combined reopen: ok=%v retention=%v settings=%+v", ok, st.Retention, st.Settings)
+	}
+}

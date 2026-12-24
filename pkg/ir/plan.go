@@ -2,6 +2,7 @@ package ir
 
 import (
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -88,6 +89,8 @@ func DeriveSchema(n Node, inputs ...Schema) Schema {
 		return x.schemaFrom(inputs[0], inputs[1])
 	case *Union:
 		return UnionSchemas(inputs...)
+	case *With:
+		return inputs[len(inputs)-1]
 	}
 	return n.Schema()
 }
@@ -105,10 +108,21 @@ type Source struct {
 	Pattern bool
 }
 
+// TableFunc describes an external table-valued function source such as s3(),
+// parquet(), iceberg(), or ndjson().
+type TableFunc struct {
+	Name    string // "s3", "parquet", "iceberg", "ndjson"
+	URI     string
+	Options map[string]string
+}
+
 // Scan reads events from one or more sources. Sources empty means the
 // execution environment's default source.
 type Scan struct {
 	Sources []Source
+	// TableFunc, when non-nil, reads from an external table function instead
+	// of local colstore indexes.
+	TableFunc *TableFunc
 	// Time restricts the events read by event time.
 	Time *TimeRange
 	// Prune lists predicates the scan may use to skip data that cannot
@@ -137,14 +151,36 @@ func (*Scan) isNode()          {}
 func (s *Scan) Label() string {
 	var b strings.Builder
 	b.WriteString("Scan(")
-	if len(s.Sources) == 0 {
-		b.WriteString("<default>")
-	}
-	for i, src := range s.Sources {
-		if i > 0 {
-			b.WriteString(", ")
+	if s.TableFunc != nil {
+		b.WriteString(s.TableFunc.Name)
+		b.WriteByte('(')
+		if s.TableFunc.URI != "" {
+			b.WriteString(strconv.Quote(s.TableFunc.URI))
 		}
-		b.WriteString(src.Name)
+		if len(s.TableFunc.Options) > 0 {
+			keys := make([]string, 0, len(s.TableFunc.Options))
+			for k := range s.TableFunc.Options {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			for _, k := range keys {
+				if s.TableFunc.URI != "" || k != keys[0] {
+					b.WriteString(", ")
+				}
+				b.WriteString(k + "=" + strconv.Quote(s.TableFunc.Options[k]))
+			}
+		}
+		b.WriteByte(')')
+	} else {
+		if len(s.Sources) == 0 {
+			b.WriteString("<default>")
+		}
+		for i, src := range s.Sources {
+			if i > 0 {
+				b.WriteString(", ")
+			}
+			b.WriteString(src.Name)
+		}
 	}
 	b.WriteString(")")
 	if !s.Time.IsZero() {
@@ -590,15 +626,76 @@ const (
 	// FrameRunning evaluates each function over the rows of the partition up
 	// to the current row in input order, optionally bounded by Rows.
 	FrameRunning
+	// FrameBounds evaluates each function over an explicit SQL ROWS or RANGE
+	// frame defined by Unit, Start, and End.
+	FrameBounds
 )
 
-// Frame bounds the rows a running window function sees.
+// FrameUnit selects whether a SQL window frame counts physical rows or peer
+// ranges along the ORDER BY keys.
+type FrameUnit uint8
+
+const (
+	FrameUnitRows FrameUnit = iota
+	FrameUnitRange
+)
+
+func (u FrameUnit) String() string {
+	switch u {
+	case FrameUnitRows:
+		return "ROWS"
+	case FrameUnitRange:
+		return "RANGE"
+	default:
+		return "invalid"
+	}
+}
+
+// FrameBoundKind selects one endpoint of a SQL window frame.
+type FrameBoundKind uint8
+
+const (
+	BoundUnboundedPreceding FrameBoundKind = iota
+	BoundPreceding
+	BoundCurrentRow
+	BoundFollowing
+	BoundUnboundedFollowing
+)
+
+// FrameBound is one endpoint of a SQL window frame.
+type FrameBound struct {
+	Kind   FrameBoundKind
+	Offset int64
+}
+
+func (b FrameBound) String() string {
+	switch b.Kind {
+	case BoundUnboundedPreceding:
+		return "UNBOUNDED PRECEDING"
+	case BoundPreceding:
+		return strconv.FormatInt(b.Offset, 10) + " PRECEDING"
+	case BoundCurrentRow:
+		return "CURRENT ROW"
+	case BoundFollowing:
+		return strconv.FormatInt(b.Offset, 10) + " FOLLOWING"
+	case BoundUnboundedFollowing:
+		return "UNBOUNDED FOLLOWING"
+	default:
+		return "INVALID"
+	}
+}
+
+// Frame bounds the rows a window function sees.
 type Frame struct {
 	Kind FrameKind
-	// Rows, when positive, limits a running frame to the last Rows rows.
+	// Rows, when positive, limits a FrameRunning frame to the last Rows rows.
 	Rows int
-	// ExcludeCurrent leaves the current row out of a running frame.
+	// ExcludeCurrent leaves the current row out of a FrameRunning frame.
 	ExcludeCurrent bool
+	// Unit, Start, and End define the bounds of a FrameBounds SQL frame.
+	Unit  FrameUnit
+	Start FrameBound
+	End   FrameBound
 }
 
 // Window evaluates aggregate and window functions per row and appends their
@@ -606,6 +703,7 @@ type Frame struct {
 type Window struct {
 	Input       Node
 	PartitionBy []NamedExpr
+	OrderBy     []SortKey
 	Funcs       []NamedAgg
 	Frame       Frame
 	// DropNullPartitions excludes rows whose partition values contain a
@@ -623,7 +721,8 @@ func (w *Window) WithInputs(in []Node) Node {
 func (*Window) isNode() {}
 func (w *Window) Label() string {
 	var b strings.Builder
-	if w.Frame.Kind == FrameRunning {
+	switch w.Frame.Kind {
+	case FrameRunning:
 		b.WriteString("Window[running")
 		if w.Frame.Rows > 0 {
 			fmt.Fprintf(&b, " rows=%d", w.Frame.Rows)
@@ -632,7 +731,9 @@ func (w *Window) Label() string {
 			b.WriteString(" exclude_current")
 		}
 		b.WriteString("](")
-	} else {
+	case FrameBounds:
+		fmt.Fprintf(&b, "Window[%s BETWEEN %s AND %s](", w.Frame.Unit, w.Frame.Start, w.Frame.End)
+	default:
 		b.WriteString("Window[partition](")
 	}
 	for i, f := range w.Funcs {
@@ -649,6 +750,9 @@ func (w *Window) Label() string {
 			}
 			b.WriteString(p.Expr.String())
 		}
+	}
+	if len(w.OrderBy) > 0 {
+		b.WriteString(" ORDER BY " + sortKeysString(w.OrderBy))
 	}
 	b.WriteString(")")
 	return b.String()
@@ -1434,3 +1538,72 @@ func (c *ChartSeries) Schema() Schema { return c.schemaFrom(c.Input.Schema()) }
 func (c *ChartSeries) schemaFrom(in Schema) Schema {
 	return in.With(Column{Name: c.Series, Type: String, Nullable: true})
 }
+
+// NamedCTE is one common table expression bound by a With operator.
+type NamedCTE struct {
+	Name         string
+	Plan         Node
+	Materialized bool
+}
+
+// With binds named CTE subplans referenced by CTERef inside Body.
+type With struct {
+	CTEs []NamedCTE
+	Body Node
+}
+
+func (w *With) Inputs() []Node {
+	ins := make([]Node, len(w.CTEs)+1)
+	for i, cte := range w.CTEs {
+		ins[i] = cte.Plan
+	}
+	ins[len(w.CTEs)] = w.Body
+	return ins
+}
+
+func (w *With) WithInputs(in []Node) Node {
+	if len(in) != len(w.CTEs)+1 {
+		panic(fmt.Sprintf("ir: With takes %d inputs, got %d", len(w.CTEs)+1, len(in)))
+	}
+	ctes := make([]NamedCTE, len(w.CTEs))
+	for i, cte := range w.CTEs {
+		cte.Plan = in[i]
+		ctes[i] = cte
+	}
+	return &With{CTEs: ctes, Body: in[len(w.CTEs)]}
+}
+
+func (w *With) Schema() Schema {
+	if w.Body == nil {
+		return Schema{}
+	}
+	return w.Body.Schema()
+}
+
+func (*With) isNode() {}
+
+func (w *With) Label() string {
+	names := make([]string, len(w.CTEs))
+	for i, cte := range w.CTEs {
+		names[i] = QuoteName(cte.Name)
+	}
+	return "With(" + strings.Join(names, ", ") + ")"
+}
+
+// CTERef reads rows from a named CTE bound by an enclosing With operator.
+type CTERef struct {
+	Name string
+	Out  Schema
+}
+
+func (*CTERef) Inputs() []Node { return nil }
+func (r *CTERef) WithInputs(in []Node) Node {
+	if len(in) != 0 {
+		panic("ir: CTERef takes no inputs")
+	}
+	c := *r
+	return &c
+}
+func (r *CTERef) Schema() Schema { return r.Out }
+func (*CTERef) isNode()          {}
+func (r *CTERef) Label() string  { return "CTERef(" + QuoteName(r.Name) + ")" }

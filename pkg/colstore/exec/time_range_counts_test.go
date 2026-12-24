@@ -110,8 +110,8 @@ func TestCountsUnderATimeRangeAnswerAsTheTimesOfTheRowsDo(t *testing.T) {
 			if want.Rows == 0 {
 				t.Fatal("the query has no rows")
 			}
-			if counted := got.Stats.CountedByTime; want.Stats.CountedByTime != 0 || (c.byTime == some) != (counted != 0) {
-				t.Fatalf("%d blocks counted by time, of the reference %d: %+v", counted, want.Stats.CountedByTime, got.Stats)
+			if counted := got.Stats.CountedByTime + got.Stats.CountedByTimePartial; want.Stats.CountedByTime != 0 || want.Stats.CountedByTimePartial != 0 || (c.byTime == some) != (counted != 0) {
+				t.Fatalf("%d blocks counted by time (%d partial), of the reference %d: %+v", got.Stats.CountedByTime, got.Stats.CountedByTimePartial, want.Stats.CountedByTime, got.Stats)
 			}
 			if got.Stats.RowsMatched != want.Stats.RowsMatched {
 				t.Fatalf("%d rows matched, the reference %d", got.Stats.RowsMatched, want.Stats.RowsMatched)

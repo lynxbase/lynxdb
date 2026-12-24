@@ -186,8 +186,8 @@ func planResultReuse(snap *colstore.Snapshot, sig resultReuseSig, counted *count
 
 // buildSkip constructs the block skip predicate lazily only when uncacheable
 // blocks need a snap.Scan pass, avoiding map allocations on cache-hit queries.
-func (rp *reusePlan) buildSkip(counted *countedParts) func(*part.Part, int) bool {
-	if counted == nil && len(rp.hits) == 0 && len(rp.missed) == 0 {
+func (rp *reusePlan) buildSkip(counted *countedParts, sliced *timeSlicedParts) func(*part.Part, int) bool {
+	if counted == nil && sliced == nil && len(rp.hits) == 0 && len(rp.missed) == 0 {
 		return nil
 	}
 	var skippedParts map[*part.Part]struct{}
@@ -213,6 +213,9 @@ func (rp *reusePlan) buildSkip(counted *countedParts) func(*part.Part, int) bool
 	}
 	return func(p *part.Part, block int) bool {
 		if counted != nil && counted.skip(p, block) {
+			return true
+		}
+		if sliced != nil && sliced.skip(p, block) {
 			return true
 		}
 		if _, ok := skippedParts[p]; ok {
@@ -246,6 +249,7 @@ func resetWorkerForUnit(w *worker) {
 	clear(w.judged)
 	w.releaseVerdictLUTs()
 	w.byTime = 0
+	w.byTimePartial = 0
 	clear(w.timeMissed[:])
 	w.partialCount = false
 	w.agg.coded.blocks = 0
@@ -280,6 +284,7 @@ func addWorkerStats(dst, src *worker) {
 	dst.judgedColumns += src.judgedColumns
 	dst.ruledOut += src.ruledOut
 	dst.byTime += src.byTime
+	dst.byTimePartial += src.byTimePartial
 	dst.agg.coded.blocks += src.agg.coded.blocks
 	for i := range dst.timeMissed {
 		dst.timeMissed[i] += src.timeMissed[i]
@@ -332,8 +337,11 @@ func allocateUnitWorkers(missed []resultUnit, budget int) []int {
 // runWithResultReuse executes an eligible aggregation using cached per-part
 // and aligned-chunk partial aggregates, scanning only missed units and
 // uncacheable blocks.
-func (x *execution) runWithResultReuse(ctx context.Context, snap *colstore.Snapshot, scan colstore.ScanOptions, counted *countedParts, rp *reusePlan, cache *ResultCache, n int) (colstore.ScanStats, error) {
+func (x *execution) runWithResultReuse(ctx context.Context, snap *colstore.Snapshot, scan colstore.ScanOptions, counted *countedParts, sliced *timeSlicedParts, rp *reusePlan, cache *ResultCache, n int) (colstore.ScanStats, error) {
 	var totalStats colstore.ScanStats
+	if sliced != nil {
+		totalStats.SkippedByTime += sliced.skippedByTime
+	}
 
 	// When both uncacheable blocks and few multi-block missed units exist, run
 	// them concurrently with proportional core allocation so cold misses match
@@ -344,7 +352,7 @@ func (x *execution) runWithResultReuse(ctx context.Context, snap *colstore.Snaps
 		})
 		hasMultiBlock := rp.missed[0].end-rp.missed[0].start > 1
 		if hasMultiBlock || rp.hasUncacheable {
-			st, err := x.runConcurrentMissesAndUncacheable(ctx, snap, scan, counted, rp, cache, n)
+			st, err := x.runConcurrentMissesAndUncacheable(ctx, snap, scan, counted, sliced, rp, cache, n)
 			if err != nil {
 				return st, err
 			}
@@ -359,7 +367,7 @@ func (x *execution) runWithResultReuse(ctx context.Context, snap *colstore.Snaps
 	// 1. Scan uncacheable blocks (edge-cut blocks and transient memory buffers).
 	if rp.hasUncacheable {
 		uncacheableScan := scan
-		uncacheableScan.Skip = rp.buildSkip(counted)
+		uncacheableScan.Skip = rp.buildSkip(counted, sliced)
 		st, err := snap.Scan(ctx, uncacheableScan, x.block)
 		if err != nil && err != errEnough {
 			return totalStats, err
@@ -432,7 +440,7 @@ func (x *execution) mergeHitBlobs(ctx context.Context, rp *reusePlan, cache *Res
 // runConcurrentMissesAndUncacheable runs uncacheable blocks on x concurrently
 // with all missed units on isolated per-unit executions given proportional
 // core budgets, then folds each unit into x.workers.
-func (x *execution) runConcurrentMissesAndUncacheable(ctx context.Context, snap *colstore.Snapshot, baseScan colstore.ScanOptions, counted *countedParts, rp *reusePlan, cache *ResultCache, n int) (colstore.ScanStats, error) {
+func (x *execution) runConcurrentMissesAndUncacheable(ctx context.Context, snap *colstore.Snapshot, baseScan colstore.ScanOptions, counted *countedParts, sliced *timeSlicedParts, rp *reusePlan, cache *ResultCache, n int) (colstore.ScanStats, error) {
 	var totalStats colstore.ScanStats
 
 	coreBudget := n
@@ -580,7 +588,7 @@ func (x *execution) runConcurrentMissesAndUncacheable(ctx context.Context, snap 
 	if rp.hasUncacheable {
 		uncacheableScan := baseScan
 		uncacheableScan.Workers = uncacheableWorkers
-		uncacheableScan.Skip = rp.buildSkip(counted)
+		uncacheableScan.Skip = rp.buildSkip(counted, sliced)
 		st, err := snap.Scan(ctx, uncacheableScan, x.block)
 		if err != nil && err != errEnough {
 			uncacheableErr = err

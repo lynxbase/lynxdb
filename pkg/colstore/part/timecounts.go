@@ -145,11 +145,97 @@ func countBuckets(rows []uint32, times []int64, base int64, code int) {
 }
 
 // addTimeCounts appends to the part's section the records of a block whose
-// rows have times, from minT to maxT.
-func (w *Writer) addTimeCounts(times []int64, minT, maxT int64) {
+// rows have times, from minT to maxT, and records its minute time slices in
+// the same pass over times whenever the block fits in maxTimeBuckets minutes.
+func (w *Writer) addTimeCounts(blockIdx uint32, times []int64, minT, maxT int64) {
+	if len(times) == 0 || minT > maxT {
+		w.timeCounts = binary.AppendUvarint(w.timeCounts, 0)
+
+		return
+	}
+	if !w.dry && !w.ts.disabled {
+		const width = minuteNanos
+		lo, hi := floorDiv(minT, width), floorDiv(maxT, width)
+		if hi-lo < maxTimeBuckets && lo >= math.MinInt64/width && hi < math.MaxInt64/width {
+			span := int(hi-lo) + 1
+			s := &w.timeBuckets
+			if cap(s.rows) < span {
+				s.rows = make([]uint32, span)
+			}
+			if cap(w.ts.secMin) < span {
+				w.ts.secMin = make([]uint8, span)
+				w.ts.secMax = make([]uint8, span)
+			}
+			rows := s.rows[:span]
+			secMin := w.ts.secMin[:span]
+			secMax := w.ts.secMax[:span]
+			clear(rows)
+			countMinuteSecBuckets(rows, secMin, secMax, times, lo*width)
+			w.ts.appendDenseBlock(blockIdx, lo, rows, secMin, secMax)
+			w.timeRecord = appendTimeCountsFromRows(w.timeRecord[:0], lo, 1, rows, s)
+			w.timeCounts = binary.AppendUvarint(w.timeCounts, uint64(len(w.timeRecord)))
+			w.timeCounts = append(w.timeCounts, w.timeRecord...)
+
+			return
+		}
+		w.ts.appendWideBlock(blockIdx, times, minT, maxT)
+	}
 	w.timeRecord = appendTimeCounts(w.timeRecord[:0], times, minT, maxT, &w.timeBuckets)
 	w.timeCounts = binary.AppendUvarint(w.timeCounts, uint64(len(w.timeRecord)))
 	w.timeCounts = append(w.timeCounts, w.timeRecord...)
+}
+
+func appendTimeCountsFromRows(dst []byte, lo int64, code int, rows []uint32, s *bucketScratch) []byte {
+	// at[c] is where the buckets of width code c start in s.buckets.
+	var at [len(timeWidths) + 1]int
+	b := s.buckets[:0]
+	for k, n := range rows {
+		if n != 0 {
+			b = append(b, TimeCount{Bucket: lo + int64(k), Rows: n})
+		}
+	}
+	for c := code + 1; c < len(timeWidths); c++ {
+		at[c] = len(b)
+		ratio := timeWidths[c] / timeWidths[c-1]
+		for _, n := range b[at[c-1]:at[c]] {
+			bucket := floorDiv(n.Bucket, ratio)
+			if last := len(b) - 1; last >= at[c] && b[last].Bucket == bucket {
+				b[last].Rows += n.Rows
+
+				continue
+			}
+			b = append(b, TimeCount{Bucket: bucket, Rows: n.Rows})
+		}
+	}
+	at[len(timeWidths)] = len(b)
+	s.buckets = b
+
+	var room [binary.MaxVarintLen64]byte
+	for c := len(timeWidths) - 1; c >= code; c-- {
+		buckets := b[at[c]:at[c+1]]
+		if w := timeWidths[c]; buckets[0].Bucket < math.MinInt64/w || buckets[len(buckets)-1].Bucket >= math.MaxInt64/w {
+			continue
+		}
+		// The record is built behind room for its length.
+		start := len(dst) + len(room)
+		record := append(append(dst, room[:]...), byte(c))
+		record = binary.AppendUvarint(record, uint64(len(buckets)))
+		record = binary.AppendUvarint(record, zigzag(buckets[0].Bucket))
+		prev := buckets[0].Bucket
+		for _, n := range buckets {
+			record = binary.AppendUvarint(record, uint64(n.Bucket-prev))
+			record = binary.AppendUvarint(record, uint64(n.Rows))
+			if prev = n.Bucket; len(record)-start > maxTimeCountBytes {
+				break
+			}
+		}
+		if size := len(record) - start; size <= maxTimeCountBytes {
+			head := binary.AppendUvarint(room[:0], uint64(size))
+			dst = append(append(dst, head...), record[start:]...)
+		}
+	}
+
+	return dst
 }
 
 // copyTimeCounts appends to the part's section the records of block i of

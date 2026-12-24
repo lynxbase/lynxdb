@@ -91,6 +91,12 @@ const (
 	// flagWordRows and trailing sampled token postings at the end of their
 	// chunks, located by a trailing uvarint suffix length in directory stats.
 	CompatWordRows uint64 = 1 << 7
+	// CompatNoWordIndex marks parts written with Options.NoWordIndex set so
+	// later merges know to re-encode string columns when word_index is enabled.
+	CompatNoWordIndex uint64 = 1 << 8
+	// CompatTimeSlices marks parts carrying a part-level time-major minute
+	// slice body and SEC_TIME_SLICES footer directory.
+	CompatTimeSlices uint64 = 1 << 9
 )
 
 // Fixed 64-byte trailer field offsets (relative to trailer start = EOF - 64).
@@ -130,6 +136,7 @@ const (
 	secRecent       uint16 = 0x000A
 	secColumnKinds  uint16 = 0x000B
 	secSharedWords  uint16 = 0x000C
+	secTimeSlices   uint16 = 0x000D
 
 	// hotTailMaxBytes caps EOF - dirsOff for which hotTailOff starts at dirsOff
 	// so a single ranged GET brings dirs and footer together.
@@ -150,6 +157,7 @@ const (
 	footerCountsZstdMin      = 4 << 10
 	footerNumRangesZstdMin   = 4 << 10
 	footerSharedWordsZstdMin = 4 << 10
+	footerTimeSlicesZstdMin  = 4 << 10
 	footerTimeCountsZstdMin  = minCompressSize
 
 	// validColumnKindsMask covers vec.KindNull (1) through vec.KindVariant (6).
@@ -395,7 +403,7 @@ func parseSectionTable(footer []byte, dst []sectionDesc) ([]sectionDesc, error) 
 		} else if uint64(d.rawLen) > maxFooterSectionBytes {
 			return nil, ErrCorrupt
 		}
-		if d.id >= secPaths && d.id <= secSharedWords {
+		if d.id >= secPaths && d.id <= secTimeSlices {
 			bit := uint32(1) << d.id
 			if seenKnown&bit != 0 {
 				return nil, ErrCorrupt
@@ -636,6 +644,8 @@ func footerRegionName(id uint16) string {
 		return "footer.column_kinds"
 	case secSharedWords:
 		return "footer.shared_words"
+	case secTimeSlices:
+		return "footer.time_slices"
 	default:
 		return "footer.other"
 	}

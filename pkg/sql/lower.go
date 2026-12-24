@@ -1,0 +1,2256 @@
+package sql
+
+import (
+	"fmt"
+	"slices"
+	"strconv"
+	"strings"
+
+	"github.com/lynxbase/lynxdb/pkg/ir"
+	"github.com/lynxbase/lynxdb/pkg/sql/ast"
+)
+
+type cteBinding struct {
+	name         string
+	columns      []string
+	plan         ir.Node
+	schema       ir.Schema
+	materialized bool
+}
+
+type compiler struct {
+	opts    Options
+	sources []string
+	ctes    map[string]*cteBinding
+	temps   int
+}
+
+func (c *compiler) nextTemp(prefix string) string {
+	c.temps++
+	return "__sql_" + prefix + strconv.Itoa(c.temps)
+}
+
+// lowerQuery compiles a QueryStmt including CTEs, body, ORDER BY, LIMIT, OFFSET.
+func (c *compiler) lowerQuery(q *ast.QueryStmt) (ir.Node, error) {
+	if q.Recursive {
+		return nil, unsupportedFeature(q, "WITH RECURSIVE is not supported")
+	}
+
+	var materialized []ir.NamedCTE
+	prevCTEs := c.ctes
+	if len(q.With) > 0 {
+		scoped := make(map[string]*cteBinding, len(prevCTEs)+len(q.With))
+		for k, v := range prevCTEs {
+			scoped[k] = v
+		}
+		c.ctes = scoped
+		defer func() { c.ctes = prevCTEs }()
+
+		refCounts := countCTERefs(q)
+		for _, def := range q.With {
+			ctePlan, err := c.lowerQuery(def.Query)
+			if err != nil {
+				return nil, err
+			}
+			if len(def.Columns) > 0 {
+				ctePlan, err = applyColumnAliasList(def, ctePlan, def.Columns)
+				if err != nil {
+					return nil, err
+				}
+			}
+			refs := refCounts[def.Name]
+			mat := false
+			switch def.Materialized {
+			case ast.MaterializedYes:
+				mat = true
+			case ast.MaterializedNo:
+				mat = false
+			default:
+				mat = refs > 1
+			}
+			if mat {
+				materialized = append(materialized, ir.NamedCTE{
+					Name:         def.Name,
+					Plan:         ctePlan,
+					Materialized: true,
+				})
+			}
+			scoped[def.Name] = &cteBinding{
+				name:         def.Name,
+				columns:      def.Columns,
+				plan:         ctePlan,
+				schema:       ctePlan.Schema(),
+				materialized: mat,
+			}
+		}
+	}
+
+	var body ir.Node
+	var err error
+	switch b := q.Body.(type) {
+	case *ast.SelectBody:
+		body, err = c.lowerSelect(b, q)
+	case *ast.SetOpBody:
+		body, err = c.lowerSetOp(b, q)
+	case *ast.QueryStmt:
+		body, err = c.lowerQuery(b)
+		if err == nil {
+			body, err = c.applyOuterModifiers(body, q, nil)
+		}
+	default:
+		return nil, unsupportedFeature(q, "unsupported query body %T", q.Body)
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	if len(materialized) > 0 {
+		return &ir.With{CTEs: materialized, Body: body}, nil
+	}
+	return body, nil
+}
+
+// countCTERefs counts how many times each CTE declared in q.With is referenced
+// in subsequent CTEs and in q.Body (respecting shadowing by inner WITH blocks).
+func countCTERefs(q *ast.QueryStmt) map[string]int {
+	counts := make(map[string]int, len(q.With))
+	defined := make(map[string]bool, len(q.With))
+	for _, cte := range q.With {
+		defined[cte.Name] = true
+	}
+
+	var walkQuery func(sub *ast.QueryStmt, shadowed map[string]bool)
+	var walkBody func(body ast.QueryBody, shadowed map[string]bool)
+	var walkTable func(ref ast.TableRef, shadowed map[string]bool)
+	var walkExpr func(e ast.Expr, shadowed map[string]bool)
+
+	walkExpr = func(e ast.Expr, shadowed map[string]bool) {
+		if e == nil {
+			return
+		}
+		switch x := e.(type) {
+		case *ast.SubqueryExpr:
+			walkQuery(x.Query, shadowed)
+		case *ast.ExistsExpr:
+			walkQuery(x.Query, shadowed)
+		case *ast.InExpr:
+			walkExpr(x.Expr, shadowed)
+			for _, item := range x.List {
+				walkExpr(item, shadowed)
+			}
+			if x.Subquery != nil {
+				walkQuery(x.Subquery, shadowed)
+			}
+		default:
+			walkASTExpr(e, func(child ast.Expr) bool {
+				if child == e {
+					return true
+				}
+				switch child.(type) {
+				case *ast.SubqueryExpr, *ast.ExistsExpr, *ast.InExpr:
+					walkExpr(child, shadowed)
+					return false
+				}
+				return true
+			})
+		}
+	}
+
+	walkTable = func(ref ast.TableRef, shadowed map[string]bool) {
+		switch t := ref.(type) {
+		case *ast.TableName:
+			if len(t.Parts) == 1 && !t.Parts[0].Quoted {
+				name := t.Parts[0].Name
+				if defined[name] && !shadowed[name] {
+					counts[name]++
+				}
+			}
+		case *ast.SubqueryRef:
+			walkQuery(t.Query, shadowed)
+		case *ast.JoinRef:
+			walkTable(t.Left, shadowed)
+			walkTable(t.Right, shadowed)
+			walkExpr(t.On, shadowed)
+		}
+	}
+
+	walkBody = func(body ast.QueryBody, shadowed map[string]bool) {
+		switch b := body.(type) {
+		case *ast.SelectBody:
+			for _, f := range b.From {
+				walkTable(f, shadowed)
+			}
+			for _, t := range b.Targets {
+				walkExpr(t.Expr, shadowed)
+			}
+			walkExpr(b.Where, shadowed)
+			for _, g := range b.GroupBy {
+				walkExpr(g, shadowed)
+			}
+			walkExpr(b.Having, shadowed)
+			walkExpr(b.Qualify, shadowed)
+		case *ast.SetOpBody:
+			walkBody(b.Left, shadowed)
+			walkBody(b.Right, shadowed)
+		case *ast.QueryStmt:
+			walkQuery(b, shadowed)
+		}
+	}
+
+	walkQuery = func(sub *ast.QueryStmt, shadowed map[string]bool) {
+		nextShadow := shadowed
+		if len(sub.With) > 0 {
+			nextShadow = make(map[string]bool, len(shadowed)+len(sub.With))
+			for k, v := range shadowed {
+				nextShadow[k] = v
+			}
+			for _, cte := range sub.With {
+				walkQuery(cte.Query, nextShadow)
+				nextShadow[cte.Name] = true
+			}
+		}
+		walkBody(sub.Body, nextShadow)
+		for _, o := range sub.OrderBy {
+			walkExpr(o.Expr, nextShadow)
+		}
+	}
+
+	// Walk CTEs sequentially so earlier CTEs referenced by later CTEs are counted.
+	visible := map[string]bool{}
+	for _, cte := range q.With {
+		// Inside cte.Query, names not yet defined are shadowed (cannot be forward-referenced).
+		sh := make(map[string]bool, len(q.With))
+		for name := range defined {
+			if !visible[name] {
+				sh[name] = true
+			}
+		}
+		walkQuery(cte.Query, sh)
+		visible[cte.Name] = true
+	}
+	walkBody(q.Body, nil)
+	for _, o := range q.OrderBy {
+		walkExpr(o.Expr, nil)
+	}
+	return counts
+}
+
+// lowerSetOp lowers UNION [ALL], INTERSECT [ALL], and EXCEPT [ALL] with
+// positional right-hand column alignment onto left-hand column names.
+func (c *compiler) lowerSetOp(s *ast.SetOpBody, outer *ast.QueryStmt) (ir.Node, error) {
+	left, err := c.lowerBodyStandalone(s.Left)
+	if err != nil {
+		return nil, err
+	}
+	right, err := c.lowerBodyStandalone(s.Right)
+	if err != nil {
+		return nil, err
+	}
+	leftSchema := left.Schema()
+	rightSchema := right.Schema()
+	if !leftSchema.Open && !rightSchema.Open {
+		if len(leftSchema.Columns) != len(rightSchema.Columns) {
+			return nil, semanticErr(s, "%s branches have different column counts (%d vs %d)", s.Op, len(leftSchema.Columns), len(rightSchema.Columns))
+		}
+		right = alignColumnsPositionally(right, leftSchema.Names(), rightSchema.Names())
+	} else if leftSchema.Open || rightSchema.Open {
+		// Align known columns when present.
+		if !leftSchema.Open && len(leftSchema.Columns) > 0 {
+			if !rightSchema.Open {
+				right = alignColumnsPositionally(right, leftSchema.Names(), rightSchema.Names())
+			}
+		}
+	}
+
+	var node ir.Node
+	switch s.Op {
+	case ast.SetUnion:
+		node = &ir.Union{Sources: []ir.Node{left, right}, Mode: ir.UnionAll}
+		if !s.All {
+			ns := node.Schema()
+			if ns.Open {
+				return nil, semanticErr(s, "UNION DISTINCT requires explicit column list (cannot deduplicate SELECT *)")
+			}
+			groups := make([]ir.NamedExpr, len(ns.Columns))
+			for i, col := range ns.Columns {
+				groups[i] = ir.NamedExpr{Name: col.Name, Expr: &ir.FieldRef{Name: col.Name, T: col.Type}}
+			}
+			node = &ir.Aggregate{Input: node, Groups: groups, DropNullGroups: false}
+		}
+	case ast.SetIntersect, ast.SetExcept:
+		ls := left.Schema()
+		if ls.Open {
+			return nil, semanticErr(s, "%s requires explicit column list", s.Op)
+		}
+		keys := make([]ir.Expr, len(ls.Columns))
+		for i, col := range ls.Columns {
+			keys[i] = &ir.FieldRef{Name: col.Name, T: col.Type}
+		}
+		kind := ir.JoinSemi
+		if s.Op == ast.SetExcept {
+			kind = ir.JoinAnti
+		}
+		node = &ir.Join{Left: left, Right: right, Kind: kind, LeftKeys: keys, RightKeys: keys}
+		if !s.All {
+			groups := make([]ir.NamedExpr, len(ls.Columns))
+			for i, col := range ls.Columns {
+				groups[i] = ir.NamedExpr{Name: col.Name, Expr: &ir.FieldRef{Name: col.Name, T: col.Type}}
+			}
+			node = &ir.Aggregate{Input: node, Groups: groups, DropNullGroups: false}
+		}
+	default:
+		return nil, unsupportedFeature(s, "unsupported set operation %s", s.Op)
+	}
+
+	if outer != nil {
+		return c.applyOuterModifiers(node, outer, nil)
+	}
+	return node, nil
+}
+
+func (c *compiler) lowerBodyStandalone(body ast.QueryBody) (ir.Node, error) {
+	switch b := body.(type) {
+	case *ast.SelectBody:
+		return c.lowerSelect(b, nil)
+	case *ast.SetOpBody:
+		return c.lowerSetOp(b, nil)
+	case *ast.QueryStmt:
+		return c.lowerQuery(b)
+	default:
+		return nil, unsupportedFeature(body, "unsupported query body %T", body)
+	}
+}
+
+// alignColumnsPositionally projects and renames right's columns so they match
+// leftNames positionally, using temporary names when renames cycle (e.g. a->b, b->a).
+func alignColumnsPositionally(right ir.Node, leftNames, rightNames []string) ir.Node {
+	same := len(leftNames) == len(rightNames)
+	if same {
+		for i := range leftNames {
+			if leftNames[i] != rightNames[i] {
+				same = false
+				break
+			}
+		}
+	}
+	if same {
+		return right
+	}
+	// Project right columns in positional order first.
+	right = &ir.Project{Input: right, Names: rightNames}
+	// Check if any target name collides with a later source name; if so, rename
+	// through temporary names first to avoid clobbering.
+	hasCycle := false
+	for i := range rightNames {
+		if rightNames[i] == leftNames[i] {
+			continue
+		}
+		for j := i + 1; j < len(rightNames); j++ {
+			if leftNames[i] == rightNames[j] {
+				hasCycle = true
+				break
+			}
+		}
+		if hasCycle {
+			break
+		}
+	}
+	if !hasCycle {
+		var renames []ir.Rename
+		for i := range rightNames {
+			if rightNames[i] != leftNames[i] {
+				renames = append(renames, ir.Rename{From: rightNames[i], To: leftNames[i]})
+			}
+		}
+		return &ir.RenameColumns{Input: right, Renames: renames}
+	}
+	step1 := make([]ir.Rename, len(rightNames))
+	step2 := make([]ir.Rename, len(rightNames))
+	for i := range rightNames {
+		tmp := fmt.Sprintf("__union_%d", i)
+		step1[i] = ir.Rename{From: rightNames[i], To: tmp}
+		step2[i] = ir.Rename{From: tmp, To: leftNames[i]}
+	}
+	return &ir.RenameColumns{
+		Input:   &ir.RenameColumns{Input: right, Renames: step1},
+		Renames: step2,
+	}
+}
+
+func applyColumnAliasList(n spannable, plan ir.Node, cols []string) (ir.Node, error) {
+	s := plan.Schema()
+	if s.Open {
+		return nil, semanticErr(n, "column alias list requires an explicit output column list")
+	}
+	if len(s.Columns) != len(cols) {
+		return nil, semanticErr(n, "column alias list has %d names for %d columns", len(cols), len(s.Columns))
+	}
+	return alignColumnsPositionally(plan, cols, s.Names()), nil
+}
+
+// lowerFrom compiles the FROM list into a single ir.Node and populated fromScope.
+func (c *compiler) lowerFrom(refs []ast.TableRef, outer *fromScope) (ir.Node, *fromScope, error) {
+	if len(refs) == 0 {
+		// FROM-less SELECT (e.g. SELECT 1 + 2): emit one empty row.
+		node := &ir.Values{Out: ir.ClosedSchema(), Rows: [][]ir.Expr{{}}}
+		return node, newFromScope(outer), nil
+	}
+	node, scope, err := c.lowerTableRef(refs[0], outer)
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, r := range refs[1:] {
+		rNode, rScope, err := c.lowerTableRef(r, outer)
+		if err != nil {
+			return nil, nil, err
+		}
+		node, scope, err = c.combineJoin(r, node, scope, rNode, rScope, ir.JoinCross, nil, nil, false)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	return node, scope, nil
+}
+
+func (c *compiler) lowerTableRef(ref ast.TableRef, outer *fromScope) (ir.Node, *fromScope, error) {
+	switch t := ref.(type) {
+	case *ast.TableName:
+		name := joinIdentParts(t.Parts)
+		// Check CTEs first for single unquoted identifier.
+		if len(t.Parts) == 1 && !t.Parts[0].Quoted {
+			if cte, ok := c.ctes[name]; ok {
+				var node ir.Node
+				if cte.materialized {
+					node = &ir.CTERef{Name: cte.name, Out: cte.schema}
+				} else {
+					node = cte.plan
+				}
+				if len(t.Columns) > 0 {
+					var err error
+					node, err = applyColumnAliasList(t, node, t.Columns)
+					if err != nil {
+						return nil, nil, err
+					}
+				}
+				alias := t.Alias
+				if alias == "" {
+					alias = name
+				}
+				sc := newFromScope(outer)
+				s := node.Schema()
+				sc.addRel(&relBinding{alias: alias, schema: s, open: s.Open})
+				return node, sc, nil
+			}
+		}
+		c.noteSource(name)
+		var node ir.Node = &ir.Scan{
+			Sources: []ir.Source{{Name: name, Pattern: ir.IsNamePattern(name)}},
+			Out:     EventSchema(),
+		}
+		if len(t.Columns) > 0 {
+			return nil, nil, semanticErr(t, "column alias list is not supported on open-schema table %s", name)
+		}
+		alias := t.Alias
+		if alias == "" {
+			alias = name
+		}
+		sc := newFromScope(outer)
+		sc.addRel(&relBinding{alias: alias, schema: node.Schema(), open: true})
+		return node, sc, nil
+
+	case *ast.TableFunc:
+		tf, err := c.lowerTableFunc(t)
+		if err != nil {
+			return nil, nil, err
+		}
+		node := &ir.Scan{TableFunc: tf, Out: EventSchema()}
+		alias := t.Alias
+		if alias == "" {
+			alias = strings.ToLower(t.Name)
+		}
+		sc := newFromScope(outer)
+		sc.addRel(&relBinding{alias: alias, schema: node.Schema(), open: true})
+		return node, sc, nil
+
+	case *ast.SubqueryRef:
+		sub, err := c.lowerQuery(t.Query)
+		if err != nil {
+			return nil, nil, err
+		}
+		if len(t.Columns) > 0 {
+			sub, err = applyColumnAliasList(t, sub, t.Columns)
+			if err != nil {
+				return nil, nil, err
+			}
+		}
+		sc := newFromScope(outer)
+		s := sub.Schema()
+		sc.addRel(&relBinding{alias: t.Alias, schema: s, open: s.Open})
+		return sub, sc, nil
+
+	case *ast.JoinRef:
+		lNode, lScope, err := c.lowerTableRef(t.Left, outer)
+		if err != nil {
+			return nil, nil, err
+		}
+		rNode, rScope, err := c.lowerTableRef(t.Right, outer)
+		if err != nil {
+			return nil, nil, err
+		}
+		kind := mapJoinKind(t.Kind)
+		if t.Kind == ast.JoinRightSemi || t.Kind == ast.JoinRightAnti {
+			lNode, rNode = rNode, lNode
+			lScope, rScope = rScope, lScope
+		}
+		return c.combineJoin(t, lNode, lScope, rNode, rScope, kind, t.On, t.Using, t.Natural)
+
+	default:
+		return nil, nil, unsupportedFeature(ref, "unsupported FROM item %T", ref)
+	}
+}
+
+func (c *compiler) lowerTableFunc(t *ast.TableFunc) (*ir.TableFunc, error) {
+	lname := strings.ToLower(t.Name)
+	switch lname {
+	case "s3", "parquet", "iceberg", "ndjson":
+	default:
+		return nil, unsupportedFunction(t, "unknown table function %s", t.Name)
+	}
+	if len(t.Args) < 1 {
+		return nil, typeErr(t, "%s() requires a URI string argument", t.Name)
+	}
+	uriLit, ok := t.Args[0].(*ast.StringLit)
+	if !ok {
+		return nil, semanticErr(t.Args[0], "%s(): URI must be a string literal", t.Name)
+	}
+	var opts map[string]string
+	if len(t.NamedArgs) > 0 {
+		opts = make(map[string]string, len(t.NamedArgs))
+		for _, na := range t.NamedArgs {
+			val, err := constOptionString(na.Value)
+			if err != nil {
+				return nil, err
+			}
+			opts[na.Name] = val
+		}
+	}
+	return &ir.TableFunc{
+		Name:    lname,
+		URI:     uriLit.Value,
+		Options: opts,
+	}, nil
+}
+
+func constOptionString(e ast.Expr) (string, error) {
+	switch v := e.(type) {
+	case *ast.StringLit:
+		return v.Value, nil
+	case *ast.IntLit:
+		return strconv.FormatInt(v.Value, 10), nil
+	case *ast.FloatLit:
+		return v.Raw, nil
+	case *ast.BoolLit:
+		return strconv.FormatBool(v.Value), nil
+	default:
+		return "", semanticErr(e, "table function option value must be a constant literal")
+	}
+}
+
+func mapJoinKind(k ast.JoinKind) ir.JoinKind {
+	switch k {
+	case ast.JoinInner:
+		return ir.JoinInner
+	case ast.JoinLeft:
+		return ir.JoinLeft
+	case ast.JoinRight:
+		return ir.JoinRight
+	case ast.JoinFull:
+		return ir.JoinFull
+	case ast.JoinCross:
+		return ir.JoinCross
+	case ast.JoinSemi, ast.JoinRightSemi:
+		return ir.JoinSemi
+	case ast.JoinAnti, ast.JoinRightAnti:
+		return ir.JoinAnti
+	default:
+		return ir.JoinInner
+	}
+}
+
+func (c *compiler) combineJoin(n spannable, lNode ir.Node, lScope *fromScope, rNode ir.Node, rScope *fromScope, kind ir.JoinKind, on ast.Expr, using []string, natural bool) (ir.Node, *fromScope, error) {
+	j := &ir.Join{
+		Left:      lNode,
+		Right:     rNode,
+		Kind:      kind,
+		Collision: ir.CollisionLeft,
+	}
+
+	// Assign LeftQualifier/RightQualifier for single-relation inputs so joined
+	// rows carry "a.<col>" and "b.<col>" without clobbering prior qualifiers in
+	// multi-way joins.
+	leftSingle := len(lScope.rels) == 1 && lScope.rels[0].qualifier == ""
+	rightSingle := len(rScope.rels) == 1 && rScope.rels[0].qualifier == ""
+	if leftSingle && lScope.rels[0].alias != "" {
+		j.LeftQualifier = lScope.rels[0].alias
+	}
+	if rightSingle && rScope.rels[0].alias != "" {
+		j.RightQualifier = rScope.rels[0].alias
+	}
+
+	// Build combined scope for ON residual conditions and downstream clauses.
+	combined := newFromScope(lScope.outer)
+	for _, r := range lScope.rels {
+		cp := *r
+		if leftSingle && j.LeftQualifier != "" {
+			cp.qualifier = j.LeftQualifier
+		}
+		combined.addRel(&cp)
+	}
+	if kind != ir.JoinSemi && kind != ir.JoinAnti {
+		for _, r := range rScope.rels {
+			cp := *r
+			if rightSingle && j.RightQualifier != "" {
+				cp.qualifier = j.RightQualifier
+			}
+			combined.addRel(&cp)
+		}
+	}
+
+	// For Semi/Anti ON clause binding, right relations are visible in ON even
+	// though they are not emitted downstream.
+	onScope := combined
+	if kind == ir.JoinSemi || kind == ir.JoinAnti {
+		onScope = combined.clone()
+		for _, r := range rScope.rels {
+			cp := *r
+			if rightSingle && j.RightQualifier != "" {
+				cp.qualifier = j.RightQualifier
+			}
+			onScope.addRel(&cp)
+		}
+	}
+
+	if natural {
+		ls, rs := lNode.Schema(), rNode.Schema()
+		if ls.Open || rs.Open {
+			return nil, nil, semanticErr(n, "NATURAL JOIN requires known schemas; use ON or USING")
+		}
+		for _, lc := range ls.Columns {
+			if _, ok := rs.Lookup(lc.Name); ok {
+				using = append(using, lc.Name)
+			}
+		}
+	}
+
+	if len(using) > 0 {
+		ls, rs := lNode.Schema(), rNode.Schema()
+		for _, col := range using {
+			lt, lok := ls.Resolve(col)
+			if !lok {
+				return nil, nil, semanticErr(n, "USING column %s not found on left side of join", ir.QuoteName(col))
+			}
+			rt, rok := rs.Resolve(col)
+			if !rok {
+				return nil, nil, semanticErr(n, "USING column %s not found on right side of join", ir.QuoteName(col))
+			}
+			j.LeftKeys = append(j.LeftKeys, &ir.FieldRef{Name: col, T: lt})
+			j.RightKeys = append(j.RightKeys, &ir.FieldRef{Name: col, T: rt})
+		}
+	} else if on != nil {
+		if err := c.bindJoinOn(j, on, lScope, rScope, onScope); err != nil {
+			return nil, nil, err
+		}
+	} else if kind != ir.JoinCross {
+		return nil, nil, semanticErr(n, "%s JOIN requires an ON or USING condition", kind)
+	}
+
+	if kind == ir.JoinSemi || kind == ir.JoinAnti {
+		// Semi/Anti emits left rows directly without LeftQualifier prefixing.
+		j.LeftQualifier = ""
+		return j, lScope, nil
+	}
+	return j, combined, nil
+}
+
+// bindJoinOn extracts equi-join key pairs into LeftKeys/RightKeys and puts any
+// remaining conjuncts into Join.Cond.
+func (c *compiler) bindJoinOn(j *ir.Join, on ast.Expr, lScope, rScope, onScope *fromScope) error {
+	var conjuncts []ast.Expr
+	var split func(ast.Expr)
+	split = func(e ast.Expr) {
+		if b, ok := e.(*ast.BinaryExpr); ok && b.Op == ast.OpAnd {
+			split(b.Left)
+			split(b.Right)
+			return
+		}
+		conjuncts = append(conjuncts, e)
+	}
+	split(on)
+
+	leftBinder := &exprBinder{c: c, scope: lScope}
+	rightBinder := &exprBinder{c: c, scope: rScope}
+	onBinder := &exprBinder{c: c, scope: onScope}
+
+	var residual []ir.Expr
+	for _, conj := range conjuncts {
+		if b, ok := conj.(*ast.BinaryExpr); ok && b.Op == ast.OpEq {
+			// Try Left = Right, then Right = Left, checking that each side references
+			// only its own scope's aliases.
+			if lk, rk, ok := tryJoinKeyPair(b.Left, b.Right, lScope, rScope, leftBinder, rightBinder); ok {
+				j.LeftKeys = append(j.LeftKeys, lk)
+				j.RightKeys = append(j.RightKeys, rk)
+				continue
+			}
+			if lk, rk, ok := tryJoinKeyPair(b.Right, b.Left, lScope, rScope, leftBinder, rightBinder); ok {
+				j.LeftKeys = append(j.LeftKeys, lk)
+				j.RightKeys = append(j.RightKeys, rk)
+				continue
+			}
+		}
+		cond, err := onBinder.expr(conj)
+		if err != nil {
+			return err
+		}
+		if err := requireBool(conj, cond); err != nil {
+			return err
+		}
+		residual = append(residual, cond)
+	}
+	if len(residual) > 0 {
+		j.Cond = ir.And(residual...)
+	}
+	return nil
+}
+
+func tryJoinKeyPair(lExpr, rExpr ast.Expr, lScope, rScope *fromScope, lb, rb *exprBinder) (ir.Expr, ir.Expr, bool) {
+	if exprMentionsAnyAlias(lExpr, rScope) || exprMentionsAnyAlias(rExpr, lScope) {
+		return nil, nil, false
+	}
+	// Require explicit alias match when both sides are open-schema so
+	// unqualified expressions don't bind to the wrong side.
+	if !exprBelongsToSide(lExpr, lScope, rScope) || !exprBelongsToSide(rExpr, rScope, lScope) {
+		return nil, nil, false
+	}
+	lk, err1 := lb.expr(lExpr)
+	if err1 != nil || len(ir.ColumnsRead(lk)) == 0 {
+		return nil, nil, false
+	}
+	rk, err2 := rb.expr(rExpr)
+	if err2 != nil || len(ir.ColumnsRead(rk)) == 0 {
+		return nil, nil, false
+	}
+	return lk, rk, true
+}
+
+func exprMentionsAnyAlias(e ast.Expr, other *fromScope) bool {
+	found := false
+	walkASTExpr(e, func(x ast.Expr) bool {
+		if id, ok := x.(*ast.IdentRef); ok && len(id.Parts) >= 2 {
+			if _, ok := other.lookupAlias(id.Parts[0].Name); ok {
+				found = true
+				return false
+			}
+		}
+		return !found
+	})
+	return found
+}
+
+func exprBelongsToSide(e ast.Expr, side, other *fromScope) bool {
+	ok := true
+	walkASTExpr(e, func(x ast.Expr) bool {
+		id, isID := x.(*ast.IdentRef)
+		if !isID || len(id.Parts) == 0 {
+			return ok
+		}
+		if len(id.Parts) >= 2 {
+			if _, inSide := side.lookupAlias(id.Parts[0].Name); inSide {
+				return true
+			}
+		}
+		// Unqualified column: valid if uniquely found in side's closed schema and not in other.
+		full := joinIdentParts(id.Parts)
+		inSide := false
+		for _, r := range side.rels {
+			if !r.open {
+				if _, found := r.schema.Resolve(full); found {
+					inSide = true
+					break
+				}
+			}
+		}
+		inOther := false
+		for _, r := range other.rels {
+			if r.open {
+				inOther = true
+				break
+			}
+			if _, found := r.schema.Resolve(full); found {
+				inOther = true
+				break
+			}
+		}
+		if !inSide || inOther {
+			ok = false
+		}
+		return ok
+	})
+	return ok
+}
+
+// lowerExistsSubquery lowers an EXISTS subquery, extracting correlated
+// outer = inner equality predicates into ir.Subquery.Args so the columnar
+// engine executes them as vectorized ValueSet semi-joins.
+func (c *compiler) lowerExistsSubquery(q *ast.QueryStmt, outer *fromScope) (ir.Node, []ir.Expr, error) {
+	sel, isSimple := q.Body.(*ast.SelectBody)
+	if !isSimple || outer == nil || len(q.With) > 0 || sel.Where == nil ||
+		len(sel.GroupBy) > 0 || sel.GroupAll || sel.Having != nil || sel.Qualify != nil ||
+		len(sel.Windows) > 0 || len(q.OrderBy) > 0 || q.Limit != nil || q.Offset != nil {
+		plan, err := c.lowerQuery(q)
+		return plan, nil, err
+	}
+
+	node, innerScope, err := c.lowerFrom(sel.From, outer)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	var conjuncts []ast.Expr
+	var split func(ast.Expr)
+	split = func(e ast.Expr) {
+		if b, ok := e.(*ast.BinaryExpr); ok && b.Op == ast.OpAnd {
+			split(b.Left)
+			split(b.Right)
+			return
+		}
+		conjuncts = append(conjuncts, e)
+	}
+	split(sel.Where)
+
+	outerBinder := &exprBinder{c: c, scope: outer, outerOnly: true}
+	innerBinder := &exprBinder{c: c, scope: innerScope}
+
+	var outerArgs []ir.Expr
+	var innerExprs []ir.Expr
+	var innerConds []ir.Expr
+	for _, conj := range conjuncts {
+		if b, ok := conj.(*ast.BinaryExpr); ok && b.Op == ast.OpEq {
+			if oe, ie, matched := tryCorrPair(b.Left, b.Right, outer, innerScope, outerBinder, innerBinder); matched {
+				outerArgs = append(outerArgs, oe)
+				innerExprs = append(innerExprs, ie)
+				continue
+			}
+			if oe, ie, matched := tryCorrPair(b.Right, b.Left, outer, innerScope, outerBinder, innerBinder); matched {
+				outerArgs = append(outerArgs, oe)
+				innerExprs = append(innerExprs, ie)
+				continue
+			}
+		}
+		cond, err := innerBinder.expr(conj)
+		if err != nil {
+			return nil, nil, err
+		}
+		if err := requireBool(conj, cond); err != nil {
+			return nil, nil, err
+		}
+		innerConds = append(innerConds, cond)
+	}
+
+	if len(innerConds) > 0 {
+		node = &ir.Filter{Input: node, Cond: ir.And(innerConds...)}
+	}
+	if len(outerArgs) == 0 {
+		return node, nil, nil
+	}
+
+	// Project inner correlation columns so SubqueryExists matches Args positionally.
+	var assigns []ir.Assign
+	names := make([]string, len(innerExprs))
+	for i, ie := range innerExprs {
+		if fr, ok := ie.(*ir.FieldRef); ok {
+			names[i] = fr.Name
+		} else {
+			tmp := c.nextTemp("corr")
+			assigns = append(assigns, ir.Assign{Name: tmp, Expr: ie})
+			names[i] = tmp
+		}
+	}
+	if len(assigns) > 0 {
+		node = &ir.Compute{Input: node, Assigns: assigns}
+	}
+	node = &ir.Project{Input: node, Names: names}
+	return node, outerArgs, nil
+}
+
+func tryCorrPair(outerAST, innerAST ast.Expr, outerScope, innerScope *fromScope, ob, ib *exprBinder) (ir.Expr, ir.Expr, bool) {
+	if exprMentionsAnyAlias(outerAST, innerScope) || exprMentionsAnyAlias(innerAST, outerScope) {
+		return nil, nil, false
+	}
+	// Outer side must bind cleanly against outerScope (strictly: known closed
+	// column or explicit outer alias).
+	oe, err := ob.expr(outerAST)
+	if err != nil || len(ir.ColumnsRead(oe)) == 0 {
+		return nil, nil, false
+	}
+	// Check outerAST actually references an outer alias or outer-only column
+	// (not an unqualified column that also belongs to innerScope).
+	if !exprReferencesOuter(outerAST, outerScope, innerScope) {
+		return nil, nil, false
+	}
+	ie, err := ib.expr(innerAST)
+	if err != nil || len(ir.ColumnsRead(ie)) == 0 {
+		return nil, nil, false
+	}
+	return oe, ie, true
+}
+
+func exprReferencesOuter(e ast.Expr, outerScope, innerScope *fromScope) bool {
+	hasOuter := false
+	walkASTExpr(e, func(x ast.Expr) bool {
+		id, ok := x.(*ast.IdentRef)
+		if !ok || len(id.Parts) == 0 {
+			return true
+		}
+		if len(id.Parts) >= 2 {
+			if _, ok := outerScope.lookupAlias(id.Parts[0].Name); ok {
+				hasOuter = true
+				return false
+			}
+		}
+		if len(id.Parts) == 1 {
+			name := id.Parts[0].Name
+			inInner := false
+			for _, r := range innerScope.rels {
+				if r.open {
+					inInner = true
+					break
+				}
+				if _, ok := r.schema.Resolve(name); ok {
+					inInner = true
+					break
+				}
+			}
+			if !inInner {
+				hasOuter = true
+				return false
+			}
+		}
+		return true
+	})
+	return hasOuter
+}
+
+// lowerSelect lowers a SelectBody plus optional outer ORDER BY / LIMIT / OFFSET.
+func (c *compiler) lowerSelect(sel *ast.SelectBody, outer *ast.QueryStmt) (ir.Node, error) {
+	node, scope, err := c.lowerFrom(sel.From, nil)
+	if err != nil {
+		return nil, err
+	}
+
+	fromBinder := &exprBinder{c: c, scope: scope}
+
+	// 1. WHERE clause (no aggregates or window functions allowed).
+	if sel.Where != nil {
+		if exprHasAgg(sel.Where) {
+			return nil, semanticErr(sel.Where, "aggregate functions are not allowed in WHERE")
+		}
+		if exprHasWindow(sel.Where) {
+			return nil, semanticErr(sel.Where, "window functions are not allowed in WHERE")
+		}
+		cond, err := fromBinder.expr(sel.Where)
+		if err != nil {
+			return nil, err
+		}
+		if err := requireBool(sel.Where, cond); err != nil {
+			return nil, err
+		}
+		node = &ir.Filter{Input: node, Cond: cond}
+	}
+
+	// Build SELECT alias map lazily only when at least one target has an alias.
+	var selectAliases map[string]ast.Expr
+	for _, t := range sel.Targets {
+		if !t.Star && t.Alias != "" {
+			if selectAliases == nil {
+				selectAliases = make(map[string]ast.Expr, len(sel.Targets))
+			}
+			selectAliases[t.Alias] = t.Expr
+		}
+	}
+
+	var orderBy []ast.OrderItem
+	if outer != nil {
+		orderBy = outer.OrderBy
+	}
+
+	// 2. Detect aggregation.
+	isAgg := len(sel.GroupBy) > 0 || sel.GroupAll || sel.Having != nil ||
+		targetsHaveAgg(sel.Targets) || orderByHasAgg(orderBy)
+
+	curBinder := fromBinder
+	if isAgg {
+		var err error
+		node, curBinder, err = c.lowerAggregateAndHaving(node, sel, orderBy, scope, selectAliases)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	// 3. WINDOW functions & QUALIFY.
+	hasWindows := targetsHaveWindow(sel.Targets) ||
+		(sel.Qualify != nil && exprHasWindow(sel.Qualify)) ||
+		orderByHasWindow(orderBy) ||
+		sel.Qualify != nil
+
+	if hasWindows {
+		var err error
+		node, curBinder, err = c.lowerWindowsAndQualify(node, sel, orderBy, curBinder)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	// 4. SELECT targets, DISTINCT / DISTINCT ON, ORDER BY, LIMIT / OFFSET.
+	return c.lowerProjectionAndModifiers(node, sel, outer, scope, curBinder)
+}
+
+func (c *compiler) lowerAggregateAndHaving(node ir.Node, sel *ast.SelectBody, orderBy []ast.OrderItem, scope *fromScope, selectAliases map[string]ast.Expr) (ir.Node, *exprBinder, error) {
+	gbBinder := &exprBinder{
+		c:             c,
+		scope:         scope,
+		selectAliases: selectAliases,
+	}
+
+	var groups []ir.NamedExpr
+	groupByCanon := map[string]*ir.FieldRef{}
+	usedNames := map[string]bool{}
+
+	addGroup := func(n spannable, rawExpr ast.Expr, preferredName string) error {
+		if exprHasAgg(rawExpr) {
+			return semanticErr(n, "aggregate functions are not allowed in GROUP BY")
+		}
+		if exprHasWindow(rawExpr) {
+			return semanticErr(n, "window functions are not allowed in GROUP BY")
+		}
+		irExpr, err := gbBinder.expr(rawExpr)
+		if err != nil {
+			return err
+		}
+		canon := irExpr.String()
+		if _, dup := groupByCanon[canon]; dup {
+			return nil
+		}
+		name := preferredName
+		if name == "" {
+			if fr, ok := irExpr.(*ir.FieldRef); ok {
+				name = fr.Name
+			} else {
+				name = canon
+			}
+		}
+		name = uniqueName(name, usedNames)
+		groups = append(groups, ir.NamedExpr{Name: name, Expr: irExpr})
+		groupByCanon[canon] = &ir.FieldRef{Name: name, T: irExpr.Type()}
+		return nil
+	}
+
+	if sel.GroupAll {
+		for _, item := range sel.Targets {
+			if item.Star {
+				return nil, nil, semanticErr(item, "SELECT * cannot be combined with GROUP BY ALL")
+			}
+			// Reject nested aggregates inside targets even when skipped as group keys.
+			if err := checkNoNestedAgg(item.Expr); err != nil {
+				return nil, nil, err
+			}
+			if exprHasAgg(item.Expr) || exprHasWindow(item.Expr) {
+				continue
+			}
+			if err := addGroup(item, item.Expr, item.Alias); err != nil {
+				return nil, nil, err
+			}
+		}
+	} else {
+		for _, g := range sel.GroupBy {
+			// Positional 1-based GROUP BY reference (e.g. GROUP BY 1, URL).
+			if il, ok := g.(*ast.IntLit); ok && !il.Overflow && il.Value >= 1 && int(il.Value) <= len(sel.Targets) {
+				target := sel.Targets[il.Value-1]
+				if target.Star {
+					return nil, nil, semanticErr(g, "GROUP BY position %d refers to '*'", il.Value)
+				}
+				if err := addGroup(g, target.Expr, target.Alias); err != nil {
+					return nil, nil, err
+				}
+				continue
+			}
+			// Check if single unquoted identifier matches a SELECT alias.
+			preferred := ""
+			if id, ok := g.(*ast.IdentRef); ok && len(id.Parts) == 1 && !id.Parts[0].Quoted {
+				if _, isAlias := selectAliases[id.Parts[0].Name]; isAlias {
+					preferred = id.Parts[0].Name
+				}
+			}
+			if err := addGroup(g, g, preferred); err != nil {
+				return nil, nil, err
+			}
+		}
+	}
+
+	// Collect all aggregate calls from SELECT targets, HAVING, QUALIFY, and ORDER BY.
+	var aggs []ir.NamedAgg
+	aggSubs := map[ast.Expr]ir.Expr{}
+	aggByCanon := map[string]ir.Expr{}
+	aggInputBinder := &exprBinder{c: c, scope: scope}
+
+	registerAggCall := func(call *ir.AggCall, preferredName string) *ir.FieldRef {
+		canon := call.String()
+		if existing, ok := aggByCanon[canon]; ok {
+			if fr, isRef := existing.(*ir.FieldRef); isRef {
+				return fr
+			}
+		}
+		name := preferredName
+		if name == "" {
+			name = canon
+		}
+		name = uniqueName(name, usedNames)
+		aggs = append(aggs, ir.NamedAgg{Name: name, Agg: call})
+		ref := &ir.FieldRef{Name: name, T: call.Type()}
+		aggByCanon[canon] = ref
+		return ref
+	}
+
+	var collectAggs func(e ast.Expr, topAlias string) error
+	collectAggs = func(e ast.Expr, topAlias string) error {
+		if e == nil {
+			return nil
+		}
+		switch x := e.(type) {
+		case *ast.WindowExpr:
+			// Window call itself is NOT a group aggregate; its arguments may contain
+			// group aggregates (e.g. sum(count(*)) OVER ()).
+			if ce, ok := x.Call.(*ast.CallExpr); ok {
+				for _, a := range ce.Args {
+					if err := collectAggs(a, ""); err != nil {
+						return err
+					}
+				}
+			}
+			if x.Spec != nil {
+				for _, p := range x.Spec.PartitionBy {
+					if err := collectAggs(p, ""); err != nil {
+						return err
+					}
+				}
+				for _, o := range x.Spec.OrderBy {
+					if err := collectAggs(o.Expr, ""); err != nil {
+						return err
+					}
+				}
+			}
+			return nil
+
+		case *ast.CallExpr:
+			if len(x.Qualifier()) == 0 && isAggregateName(x.Name) {
+				for _, a := range x.Args {
+					if exprHasAgg(a) {
+						return semanticErr(x, "nested aggregate functions are not allowed")
+					}
+					if exprHasWindow(a) {
+						return semanticErr(x, "window functions are not allowed inside aggregate functions")
+					}
+				}
+				if f := x.Filter(); f != nil && (exprHasAgg(f) || exprHasWindow(f)) {
+					return semanticErr(f, "aggregate or window functions are not allowed in FILTER")
+				}
+				call, err := aggInputBinder.lowerAggCall(x)
+				if err != nil {
+					return err
+				}
+				aggSubs[x] = registerAggCall(call, topAlias)
+				return nil
+			}
+			for _, a := range x.Args {
+				if err := collectAggs(a, ""); err != nil {
+					return err
+				}
+			}
+			return nil
+
+		case *ast.ParamCallExpr:
+			for _, a := range x.Args {
+				if exprHasAgg(a) {
+					return semanticErr(x, "nested aggregate functions are not allowed")
+				}
+				if exprHasWindow(a) {
+					return semanticErr(x, "window functions are not allowed inside aggregate functions")
+				}
+			}
+			if strings.EqualFold(x.Name, "quantiles") {
+				if len(x.Params) == 0 {
+					return typeErr(x, "quantiles expects at least 1 quantile parameter")
+				}
+				if len(x.Args) != 1 {
+					return typeErr(x, "quantiles expects 1 value argument")
+				}
+				target, err := aggInputBinder.expr(x.Args[0])
+				if err != nil {
+					return err
+				}
+				var filter ir.Expr
+				if x.Filter != nil {
+					filter, err = aggInputBinder.expr(x.Filter)
+					if err != nil {
+						return err
+					}
+					if err := requireBool(x.Filter, filter); err != nil {
+						return err
+					}
+				}
+				refs := make([]ir.Expr, len(x.Params))
+				for i, p := range x.Params {
+					q, err := aggInputBinder.constQuantile(p)
+					if err != nil {
+						return err
+					}
+					call, err := aggInputBinder.checkedAgg(x, "percentile", []ir.Expr{target, ir.FloatLit(q * 100.0)})
+					if err != nil {
+						return err
+					}
+					call.Filter = filter
+					refs[i] = registerAggCall(call, "")
+				}
+				arrExpr, err := aggInputBinder.checkedCall(x, "array", refs)
+				if err != nil {
+					return err
+				}
+				aggSubs[x] = arrExpr
+				return nil
+			}
+			call, err := aggInputBinder.lowerParamAggCall(x)
+			if err != nil {
+				return err
+			}
+			aggSubs[x] = registerAggCall(call, topAlias)
+			return nil
+		}
+
+		// Recurse into children.
+		var firstErr error
+		walkASTExpr(e, func(child ast.Expr) bool {
+			if child == e {
+				return true
+			}
+			if firstErr != nil {
+				return false
+			}
+			switch child.(type) {
+			case *ast.CallExpr, *ast.ParamCallExpr, *ast.WindowExpr:
+				firstErr = collectAggs(child, "")
+				return false
+			}
+			return true
+		})
+		return firstErr
+	}
+
+	for _, item := range sel.Targets {
+		if item.Star {
+			return nil, nil, semanticErr(item, "SELECT * is not allowed with GROUP BY or aggregate functions")
+		}
+		if err := collectAggs(item.Expr, item.Alias); err != nil {
+			return nil, nil, err
+		}
+	}
+	if sel.Having != nil {
+		if err := collectAggs(sel.Having, ""); err != nil {
+			return nil, nil, err
+		}
+	}
+	if sel.Qualify != nil {
+		if err := collectAggs(sel.Qualify, ""); err != nil {
+			return nil, nil, err
+		}
+	}
+	for _, o := range orderBy {
+		if err := collectAggs(o.Expr, ""); err != nil {
+			return nil, nil, err
+		}
+	}
+
+	aggNode := &ir.Aggregate{
+		Input:          node,
+		Groups:         groups,
+		Aggs:           aggs,
+		DropNullGroups: false,
+	}
+	aggSchema := aggNode.Schema()
+
+	postBinder := &exprBinder{
+		c:             c,
+		scope:         scope,
+		postSchema:    &aggSchema,
+		aggSubs:       aggSubs,
+		aggByCanon:    aggByCanon,
+		groupByCanon:  groupByCanon,
+		selectAliases: selectAliases,
+	}
+
+	outNode := ir.Node(aggNode)
+	if sel.Having != nil {
+		if exprHasWindow(sel.Having) {
+			return nil, nil, semanticErr(sel.Having, "window functions are not allowed in HAVING; use QUALIFY")
+		}
+		havingCond, err := postBinder.expr(sel.Having)
+		if err != nil {
+			return nil, nil, err
+		}
+		if err := requireBool(sel.Having, havingCond); err != nil {
+			return nil, nil, err
+		}
+		outNode = &ir.Filter{Input: outNode, Cond: havingCond}
+	}
+	return outNode, postBinder, nil
+}
+
+// lowerWindowsAndQualify lowers all WindowExprs across targets, QUALIFY, and
+// ORDER BY, grouping functions with identical specs into shared *ir.Window nodes,
+// and emits ir.Filter(qualify) directly above ir.Window.
+func (c *compiler) lowerWindowsAndQualify(node ir.Node, sel *ast.SelectBody, orderBy []ast.OrderItem, baseBinder *exprBinder) (ir.Node, *exprBinder, error) {
+	namedWins := make(map[string]ast.WindowSpec, len(sel.Windows))
+	for _, nw := range sel.Windows {
+		namedWins[nw.Name] = nw.Spec
+	}
+
+	type winGroup struct {
+		sig         string
+		partitionBy []ir.NamedExpr
+		orderBy     []ir.SortKey
+		frame       ir.Frame
+		funcs       []ir.NamedAgg
+	}
+
+	var groups []*winGroup
+	groupIdx := map[string]int{}
+	winSubs := map[ast.Expr]*ir.FieldRef{}
+
+	// Map SELECT aliases to their window expressions so QUALIFY/ORDER BY can refer to them.
+	aliasWin := map[string]*ast.WindowExpr{}
+
+	collectWin := func(e ast.Expr, alias string) error {
+		var firstErr error
+		walkASTExpr(e, func(x ast.Expr) bool {
+			if firstErr != nil {
+				return false
+			}
+			w, ok := x.(*ast.WindowExpr)
+			if !ok {
+				return true
+			}
+			if _, seen := winSubs[w]; seen {
+				return false
+			}
+			spec, err := resolveWindowSpec(w, namedWins)
+			if err != nil {
+				firstErr = err
+				return false
+			}
+			partBy := make([]ir.NamedExpr, len(spec.PartitionBy))
+			for i, pe := range spec.PartitionBy {
+				ie, err := baseBinder.expr(pe)
+				if err != nil {
+					firstErr = err
+					return false
+				}
+				name := ie.String()
+				if fr, ok := ie.(*ir.FieldRef); ok {
+					name = fr.Name
+				}
+				partBy[i] = ir.NamedExpr{Name: name, Expr: ie}
+			}
+			ordBy := make([]ir.SortKey, len(spec.OrderBy))
+			for i, oe := range spec.OrderBy {
+				ie, err := baseBinder.expr(oe.Expr)
+				if err != nil {
+					firstErr = err
+					return false
+				}
+				ordBy[i] = makeSortKey(ie, oe.Desc, oe.NullsFirst)
+			}
+			frame, err := lowerWindowFrame(w, spec.Frame, len(ordBy) > 0, baseBinder)
+			if err != nil {
+				firstErr = err
+				return false
+			}
+			call, err := baseBinder.lowerWindowFuncCall(w)
+			if err != nil {
+				firstErr = err
+				return false
+			}
+
+			sig := windowSpecSig(partBy, ordBy, frame)
+			gi, exists := groupIdx[sig]
+			if !exists {
+				gi = len(groups)
+				groupIdx[sig] = gi
+				groups = append(groups, &winGroup{
+					sig:         sig,
+					partitionBy: partBy,
+					orderBy:     ordBy,
+					frame:       frame,
+				})
+			}
+			colName := c.nextTemp("win")
+			groups[gi].funcs = append(groups[gi].funcs, ir.NamedAgg{Name: colName, Agg: call})
+			winSubs[w] = &ir.FieldRef{Name: colName, T: call.Type()}
+			if alias != "" && x == e {
+				aliasWin[alias] = w
+			}
+			return false
+		})
+		return firstErr
+	}
+
+	for _, item := range sel.Targets {
+		if !item.Star {
+			if err := collectWin(item.Expr, item.Alias); err != nil {
+				return nil, nil, err
+			}
+		}
+	}
+	if sel.Qualify != nil {
+		if err := collectWin(sel.Qualify, ""); err != nil {
+			return nil, nil, err
+		}
+	}
+	for _, o := range orderBy {
+		if err := collectWin(o.Expr, ""); err != nil {
+			return nil, nil, err
+		}
+	}
+
+	out := node
+	for _, g := range groups {
+		out = &ir.Window{
+			Input:       out,
+			PartitionBy: g.partitionBy,
+			OrderBy:     g.orderBy,
+			Funcs:       g.funcs,
+			Frame:       g.frame,
+		}
+	}
+
+	winSchema := out.Schema()
+	nextBinder := *baseBinder
+	nextBinder.postSchema = &winSchema
+	nextBinder.winSubs = winSubs
+	_ = aliasWin
+
+	if sel.Qualify != nil {
+		qualCond, err := nextBinder.expr(sel.Qualify)
+		if err != nil {
+			return nil, nil, err
+		}
+		if err := requireBool(sel.Qualify, qualCond); err != nil {
+			return nil, nil, err
+		}
+		out = &ir.Filter{Input: out, Cond: qualCond}
+	}
+	return out, &nextBinder, nil
+}
+
+func resolveWindowSpec(w *ast.WindowExpr, named map[string]ast.WindowSpec) (ast.WindowSpec, error) {
+	if w.Spec == nil {
+		if w.WindowName == "" {
+			return ast.WindowSpec{}, semanticErr(w, "OVER requires a window specification or named window")
+		}
+		sp, ok := named[w.WindowName]
+		if !ok {
+			return ast.WindowSpec{}, semanticErr(w, "unknown window %s", ir.QuoteName(w.WindowName))
+		}
+		return sp, nil
+	}
+	sp := *w.Spec
+	if sp.RefName != "" {
+		base, ok := named[sp.RefName]
+		if !ok {
+			return ast.WindowSpec{}, semanticErr(w, "unknown window %s", ir.QuoteName(sp.RefName))
+		}
+		if len(sp.PartitionBy) == 0 {
+			sp.PartitionBy = base.PartitionBy
+		}
+		if len(sp.OrderBy) == 0 {
+			sp.OrderBy = base.OrderBy
+		}
+		if sp.Frame == nil {
+			sp.Frame = base.Frame
+		}
+	}
+	return sp, nil
+}
+
+func lowerWindowFrame(w *ast.WindowExpr, f *ast.WindowFrame, hasOrderBy bool, b *exprBinder) (ir.Frame, error) {
+	if f == nil {
+		if hasOrderBy {
+			// SQL standard default when ORDER BY is present:
+			// RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW.
+			return ir.Frame{
+				Kind:  ir.FrameBounds,
+				Unit:  ir.FrameUnitRange,
+				Start: ir.FrameBound{Kind: ir.BoundUnboundedPreceding},
+				End:   ir.FrameBound{Kind: ir.BoundCurrentRow},
+			}, nil
+		}
+		return ir.Frame{Kind: ir.FramePartition}, nil
+	}
+	var unit ir.FrameUnit
+	switch f.Unit {
+	case ast.FrameRows:
+		unit = ir.FrameUnitRows
+	case ast.FrameRange:
+		unit = ir.FrameUnitRange
+	default:
+		return ir.Frame{}, unsupportedFeature(w, "%s window frames are not supported; use ROWS or RANGE", f.Unit)
+	}
+	start, err := lowerFrameBound(f.StartBound, b)
+	if err != nil {
+		return ir.Frame{}, err
+	}
+	end := ir.FrameBound{Kind: ir.BoundCurrentRow}
+	if f.EndBound != nil {
+		end, err = lowerFrameBound(*f.EndBound, b)
+		if err != nil {
+			return ir.Frame{}, err
+		}
+	}
+	return ir.Frame{Kind: ir.FrameBounds, Unit: unit, Start: start, End: end}, nil
+}
+
+func lowerFrameBound(fb ast.FrameBound, b *exprBinder) (ir.FrameBound, error) {
+	switch fb.Kind {
+	case ast.BoundUnboundedPreceding:
+		return ir.FrameBound{Kind: ir.BoundUnboundedPreceding}, nil
+	case ast.BoundCurrentRow:
+		return ir.FrameBound{Kind: ir.BoundCurrentRow}, nil
+	case ast.BoundUnboundedFollowing:
+		return ir.FrameBound{Kind: ir.BoundUnboundedFollowing}, nil
+	case ast.BoundPreceding:
+		n, err := b.constIntExpr(fb.Offset)
+		if err != nil || n < 0 {
+			return ir.FrameBound{}, semanticErr(fb.Offset, "frame offset must be a non-negative integer")
+		}
+		return ir.FrameBound{Kind: ir.BoundPreceding, Offset: n}, nil
+	case ast.BoundFollowing:
+		n, err := b.constIntExpr(fb.Offset)
+		if err != nil || n < 0 {
+			return ir.FrameBound{}, semanticErr(fb.Offset, "frame offset must be a non-negative integer")
+		}
+		return ir.FrameBound{Kind: ir.BoundFollowing, Offset: n}, nil
+	default:
+		return ir.FrameBound{}, semanticErr(fb.Offset, "invalid frame bound")
+	}
+}
+
+func windowSpecSig(partBy []ir.NamedExpr, ordBy []ir.SortKey, frame ir.Frame) string {
+	var b strings.Builder
+	b.WriteString("P:")
+	for i, p := range partBy {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(p.Expr.String())
+	}
+	b.WriteString("|O:")
+	for i, k := range ordBy {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(k.Expr.String())
+		if k.Desc {
+			b.WriteString(":D")
+		}
+		if k.NullsFirst {
+			b.WriteString(":NF")
+		}
+	}
+	fmt.Fprintf(&b, "|F:%d:%d:%d:%d:%d:%d", frame.Kind, frame.Unit, frame.Start.Kind, frame.Start.Offset, frame.End.Kind, frame.End.Offset)
+	return b.String()
+}
+
+// lowerProjectionAndModifiers lowers SELECT targets (*, * EXCLUDE, * REPLACE,
+// explicit projections), DISTINCT / DISTINCT ON, ORDER BY / ORDER BY ALL, and
+// LIMIT / OFFSET.
+func (c *compiler) lowerProjectionAndModifiers(node ir.Node, sel *ast.SelectBody, outer *ast.QueryStmt, scope *fromScope, binder *exprBinder) (ir.Node, error) {
+	// Fast path: single wildcard target (SELECT *, SELECT * EXCLUDE (...), SELECT * REPLACE (...)).
+	if len(sel.Targets) == 1 && sel.Targets[0].Star {
+		item := sel.Targets[0]
+		if sel.Distinct && len(sel.DistinctOn) == 0 {
+			if node.Schema().Open {
+				return nil, semanticErr(sel, "SELECT DISTINCT * is not supported on open-schema tables; list columns explicitly")
+			}
+			cols := node.Schema().Columns
+			groups := make([]ir.NamedExpr, len(cols))
+			for i, col := range cols {
+				groups[i] = ir.NamedExpr{Name: col.Name, Expr: &ir.FieldRef{Name: col.Name, T: col.Type}}
+			}
+			node = &ir.Aggregate{Input: node, Groups: groups, DropNullGroups: false}
+			if outer != nil {
+				return c.applyOuterModifiers(node, outer, binder)
+			}
+			return node, nil
+		}
+		var err error
+		node, err = c.applyStarSpec(node, item, scope, binder)
+		if err != nil {
+			return nil, err
+		}
+		if len(sel.DistinctOn) > 0 {
+			node, err = c.applyDistinctOn(node, sel.DistinctOn, outer, binder)
+			if err != nil {
+				return nil, err
+			}
+			return c.applyLimitOffset(node, outer)
+		}
+		if outer != nil {
+			return c.applyOuterModifiers(node, outer, binder)
+		}
+		return node, nil
+	}
+
+	// Expand targets (including qualified stars t.* on closed schemas or single tables).
+	type boundTarget struct {
+		name      string
+		expr      ir.Expr
+		astExpr   ast.Expr
+		alias     string
+		isDirect  bool
+		sourceCol string
+	}
+
+	targets := make([]boundTarget, 0, len(sel.Targets))
+	var usedNames nameSet
+	var excludeCols []string
+	var replaceAssigns []ir.Assign
+	hasOpenStar := false
+
+	for _, item := range sel.Targets {
+		if item.Star {
+			if item.StarSpec != nil && len(item.StarSpec.Table) > 0 {
+				qual := joinIdentParts(item.StarSpec.Table)
+				rel, ok := scope.lookupAlias(qual)
+				if !ok {
+					return nil, semanticErr(item, "unknown table alias %s in %s.*", ir.QuoteName(qual), qual)
+				}
+				if rel.open {
+					hasOpenStar = true
+					if len(item.StarSpec.Exclude) > 0 {
+						excludeCols = append(excludeCols, item.StarSpec.Exclude...)
+					}
+					for _, r := range item.StarSpec.Replace {
+						re, err := binder.expr(r.Expr)
+						if err != nil {
+							return nil, err
+						}
+						replaceAssigns = append(replaceAssigns, ir.Assign{Name: r.Alias, Expr: re})
+					}
+					continue
+				}
+				excluded := toSet(item.StarSpec.Exclude)
+				replaced := map[string]ast.Expr{}
+				for _, r := range item.StarSpec.Replace {
+					replaced[r.Alias] = r.Expr
+				}
+				for _, col := range rel.schema.Columns {
+					if excluded[col.Name] {
+						continue
+					}
+					var expr ir.Expr
+					if rAst, isRep := replaced[col.Name]; isRep {
+						var err error
+						expr, err = binder.expr(rAst)
+						if err != nil {
+							return nil, err
+						}
+					} else {
+						expr = qualifiedRef(rel, len(scope.rels) > 1, col.Name, col.Type)
+					}
+					name := usedNames.unique(col.Name)
+					fr, isRef := expr.(*ir.FieldRef)
+					targets = append(targets, boundTarget{
+						name:      name,
+						expr:      expr,
+						isDirect:  isRef && fr.Name == name,
+						sourceCol: col.Name,
+					})
+				}
+				continue
+			}
+			// Unqualified * mixed with other expressions.
+			s := node.Schema()
+			if s.Open {
+				hasOpenStar = true
+				if item.StarSpec != nil {
+					excludeCols = append(excludeCols, item.StarSpec.Exclude...)
+					for _, r := range item.StarSpec.Replace {
+						re, err := binder.expr(r.Expr)
+						if err != nil {
+							return nil, err
+						}
+						replaceAssigns = append(replaceAssigns, ir.Assign{Name: r.Alias, Expr: re})
+					}
+				}
+				continue
+			}
+			var excluded map[string]bool
+			replaced := map[string]ast.Expr{}
+			if item.StarSpec != nil {
+				excluded = toSet(item.StarSpec.Exclude)
+				for _, r := range item.StarSpec.Replace {
+					replaced[r.Alias] = r.Expr
+				}
+			}
+			for _, col := range s.Columns {
+				if excluded[col.Name] {
+					continue
+				}
+				var expr ir.Expr = &ir.FieldRef{Name: col.Name, T: col.Type}
+				if rAst, isRep := replaced[col.Name]; isRep {
+					var err error
+					expr, err = binder.expr(rAst)
+					if err != nil {
+						return nil, err
+					}
+				}
+				name := usedNames.unique(col.Name)
+				fr, isRef := expr.(*ir.FieldRef)
+				targets = append(targets, boundTarget{
+					name:      name,
+					expr:      expr,
+					isDirect:  isRef && fr.Name == name,
+					sourceCol: col.Name,
+				})
+			}
+			continue
+		}
+
+		irExpr, err := binder.expr(item.Expr)
+		if err != nil {
+			return nil, err
+		}
+		name := item.Alias
+		if name == "" {
+			if fr, ok := irExpr.(*ir.FieldRef); ok {
+				// Strip join qualifier for default output column name (e.g. a.id -> id).
+				name = fr.Name
+				if len(scope.rels) > 1 {
+					if dot := strings.IndexByte(name, '.'); dot > 0 {
+						if _, isAlias := scope.lookupAlias(name[:dot]); isAlias {
+							name = name[dot+1:]
+						}
+					}
+				}
+			} else {
+				name = irExpr.String()
+			}
+		}
+		name = usedNames.unique(name)
+		fr, isRef := irExpr.(*ir.FieldRef)
+		targets = append(targets, boundTarget{
+			name:     name,
+			expr:     irExpr,
+			astExpr:  item.Expr,
+			alias:    item.Alias,
+			isDirect: isRef && fr.Name == name,
+		})
+	}
+
+	// Open star mixed with extra expressions: Compute extra expressions & drop exclusions.
+	if hasOpenStar {
+		var assigns []ir.Assign
+		assigns = append(assigns, replaceAssigns...)
+		for _, t := range targets {
+			if !t.isDirect {
+				assigns = append(assigns, ir.Assign{Name: t.name, Expr: t.expr})
+			}
+		}
+		if len(assigns) > 0 {
+			node = &ir.Compute{Input: node, Assigns: assigns}
+		}
+		if len(excludeCols) > 0 {
+			node = &ir.Project{Input: node, Names: excludeCols, Drop: true}
+		}
+		if outer != nil {
+			return c.applyOuterModifiers(node, outer, binder)
+		}
+		return node, nil
+	}
+
+	// SELECT DISTINCT a, b FROM t -> Aggregate{Groups: [a, b], DropNullGroups: false}.
+	if sel.Distinct && len(sel.DistinctOn) == 0 {
+		groups := make([]ir.NamedExpr, len(targets))
+		for i, t := range targets {
+			groups[i] = ir.NamedExpr{Name: t.name, Expr: t.expr}
+		}
+		node = &ir.Aggregate{Input: node, Groups: groups, DropNullGroups: false}
+		if outer != nil {
+			return c.applyOuterModifiers(node, outer, nil)
+		}
+		return node, nil
+	}
+
+	// Build output column names.
+	outNames := make([]string, len(targets))
+	for i, t := range targets {
+		outNames[i] = t.name
+	}
+
+	// Check if node's schema ALREADY matches targets 1:1 (common for Aggregate).
+	alreadyExact := func() bool {
+		s := node.Schema()
+		if s.Open || len(s.Columns) != len(targets) {
+			return false
+		}
+		for i, t := range targets {
+			if !t.isDirect || s.Columns[i].Name != t.name {
+				return false
+			}
+		}
+		return true
+	}()
+
+	var sortKeys []ir.SortKey
+	var err error
+	if outer != nil && (outer.OrderAll || len(outer.OrderBy) > 0) {
+		sortKeys, err = c.bindOrderBy(outer, outNames, binder)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	// Determine if any non-direct target writes to a column name that sortKeys read
+	// from the pre-projection input.
+	var assigns []ir.Assign
+	for _, t := range targets {
+		if !t.isDirect {
+			assigns = append(assigns, ir.Assign{Name: t.name, Expr: t.expr})
+		}
+	}
+
+	// DISTINCT ON (k1, ...) ...
+	if len(sel.DistinctOn) > 0 {
+		if len(assigns) > 0 {
+			node = &ir.Compute{Input: node, Assigns: assigns}
+		}
+		if len(sortKeys) > 0 {
+			node = &ir.Sort{Input: node, Keys: sortKeys}
+		}
+		dedupKeys := make([]ir.Expr, len(sel.DistinctOn))
+		for i, dk := range sel.DistinctOn {
+			dedupKeys[i], err = binder.expr(dk)
+			if err != nil {
+				return nil, err
+			}
+		}
+		node = &ir.Dedup{Input: node, Keys: dedupKeys, Count: 1, Nulls: ir.DedupNullGroups}
+		if !alreadyExact {
+			node = &ir.Project{Input: node, Names: outNames}
+		}
+		return c.applyLimitOffset(node, outer)
+	}
+
+	if len(assigns) > 0 {
+		node = &ir.Compute{Input: node, Assigns: assigns}
+	}
+
+	// Place Sort BEFORE Project so pre-projection ORDER BY keys (like
+	// SELECT SearchPhrase FROM hits ORDER BY EventTime LIMIT 10) remain visible;
+	// opt.BoundSort and irplan.aboveSort handle Project above Sort/TopN natively.
+	if len(sortKeys) > 0 {
+		node = &ir.Sort{Input: node, Keys: sortKeys}
+	}
+
+	if !alreadyExact {
+		node = &ir.Project{Input: node, Names: outNames}
+	}
+
+	return c.applyLimitOffset(node, outer)
+}
+
+func (c *compiler) applyStarSpec(node ir.Node, item ast.SelectItem, scope *fromScope, binder *exprBinder) (ir.Node, error) {
+	if item.StarSpec == nil {
+		return node, nil
+	}
+	sp := item.StarSpec
+	if len(sp.Table) > 0 {
+		qual := joinIdentParts(sp.Table)
+		rel, ok := scope.lookupAlias(qual)
+		if !ok {
+			return nil, semanticErr(item, "unknown table alias %s in %s.*", ir.QuoteName(qual), qual)
+		}
+		if !rel.open && len(scope.rels) > 1 {
+			excluded := toSet(sp.Exclude)
+			var names []string
+			for _, col := range rel.schema.Columns {
+				if !excluded[col.Name] {
+					names = append(names, rel.qualifier+"."+col.Name)
+				}
+			}
+			if len(names) > 0 {
+				node = &ir.Project{Input: node, Names: names}
+			}
+			return node, nil
+		}
+	}
+	if len(sp.Replace) > 0 {
+		assigns := make([]ir.Assign, len(sp.Replace))
+		for i, r := range sp.Replace {
+			e, err := binder.expr(r.Expr)
+			if err != nil {
+				return nil, err
+			}
+			assigns[i] = ir.Assign{Name: r.Alias, Expr: e}
+		}
+		node = &ir.Compute{Input: node, Assigns: assigns}
+	}
+	if len(sp.Exclude) > 0 {
+		node = &ir.Project{Input: node, Names: slices.Clone(sp.Exclude), Drop: true}
+	}
+	return node, nil
+}
+
+func (c *compiler) applyDistinctOn(node ir.Node, keys []ast.Expr, outer *ast.QueryStmt, binder *exprBinder) (ir.Node, error) {
+	if outer != nil && (outer.OrderAll || len(outer.OrderBy) > 0) {
+		var err error
+		node, err = c.applyOrderOnly(node, outer, binder)
+		if err != nil {
+			return nil, err
+		}
+	}
+	irKeys := make([]ir.Expr, len(keys))
+	for i, k := range keys {
+		e, err := binder.expr(k)
+		if err != nil {
+			return nil, err
+		}
+		irKeys[i] = e
+	}
+	return &ir.Dedup{Input: node, Keys: irKeys, Count: 1, Nulls: ir.DedupNullGroups}, nil
+}
+
+func (c *compiler) bindOrderBy(outer *ast.QueryStmt, outNames []string, binder *exprBinder) ([]ir.SortKey, error) {
+	if outer.OrderAll {
+		keys := make([]ir.SortKey, len(outNames))
+		for i, name := range outNames {
+			keys[i] = makeSortKey(&ir.FieldRef{Name: name, T: ir.Any}, outer.OrderAllDesc, outer.OrderAllNullsFirst)
+		}
+		return keys, nil
+	}
+	if len(outer.OrderBy) == 0 {
+		return nil, nil
+	}
+
+	var outColMap map[string]bool
+	if len(outNames) > 12 {
+		outColMap = make(map[string]bool, len(outNames))
+		for _, n := range outNames {
+			outColMap[n] = true
+		}
+	}
+	hasOutCol := func(name string) bool {
+		if outColMap != nil {
+			return outColMap[name]
+		}
+		return slices.Contains(outNames, name)
+	}
+
+	keys := make([]ir.SortKey, len(outer.OrderBy))
+	for i, item := range outer.OrderBy {
+		// 1. Positional integer 1..len(outNames).
+		if il, ok := item.Expr.(*ast.IntLit); ok && !il.Overflow && il.Value >= 1 && int(il.Value) <= len(outNames) {
+			name := outNames[il.Value-1]
+			keys[i] = makeSortKey(&ir.FieldRef{Name: name, T: ir.Any}, item.Desc, item.NullsFirst)
+			continue
+		}
+		// 2. Single unquoted identifier matching an output column alias.
+		if id, ok := item.Expr.(*ast.IdentRef); ok && len(id.Parts) == 1 && !id.Parts[0].Quoted {
+			name := id.Parts[0].Name
+			if hasOutCol(name) {
+				keys[i] = makeSortKey(&ir.FieldRef{Name: name, T: ir.Any}, item.Desc, item.NullsFirst)
+				continue
+			}
+		}
+		// 3. General expression in binder scope.
+		var e ir.Expr
+		var err error
+		if binder != nil {
+			e, err = binder.expr(item.Expr)
+		} else {
+			e, err = (&exprBinder{c: c}).expr(item.Expr)
+		}
+		if err != nil {
+			return nil, err
+		}
+		keys[i] = makeSortKey(e, item.Desc, item.NullsFirst)
+	}
+	return keys, nil
+}
+
+func (c *compiler) applyOrderOnly(node ir.Node, outer *ast.QueryStmt, binder *exprBinder) (ir.Node, error) {
+	s := node.Schema()
+	if outer.OrderAll {
+		if s.Open && len(s.Columns) == 0 {
+			return nil, semanticErr(outer, "ORDER BY ALL requires explicit SELECT columns")
+		}
+		keys := make([]ir.SortKey, len(s.Columns))
+		for i, col := range s.Columns {
+			keys[i] = makeSortKey(&ir.FieldRef{Name: col.Name, T: col.Type}, outer.OrderAllDesc, outer.OrderAllNullsFirst)
+		}
+		if len(keys) > 0 {
+			return &ir.Sort{Input: node, Keys: keys}, nil
+		}
+		return node, nil
+	}
+	if len(outer.OrderBy) == 0 {
+		return node, nil
+	}
+	b := binder
+	if b == nil {
+		sc := s
+		b = &exprBinder{c: c, postSchema: &sc}
+	}
+	keys := make([]ir.SortKey, len(outer.OrderBy))
+	for i, item := range outer.OrderBy {
+		if il, ok := item.Expr.(*ast.IntLit); ok && !il.Overflow && !s.Open && il.Value >= 1 && int(il.Value) <= len(s.Columns) {
+			col := s.Columns[il.Value-1]
+			keys[i] = makeSortKey(&ir.FieldRef{Name: col.Name, T: col.Type}, item.Desc, item.NullsFirst)
+			continue
+		}
+		e, err := b.expr(item.Expr)
+		if err != nil {
+			return nil, err
+		}
+		keys[i] = makeSortKey(e, item.Desc, item.NullsFirst)
+	}
+	return &ir.Sort{Input: node, Keys: keys}, nil
+}
+
+func (c *compiler) applyOuterModifiers(node ir.Node, outer *ast.QueryStmt, binder *exprBinder) (ir.Node, error) {
+	if outer == nil {
+		return node, nil
+	}
+	var err error
+	if outer.OrderAll || len(outer.OrderBy) > 0 {
+		node, err = c.applyOrderOnly(node, outer, binder)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return c.applyLimitOffset(node, outer)
+}
+
+func (c *compiler) applyLimitOffset(node ir.Node, outer *ast.QueryStmt) (ir.Node, error) {
+	if outer == nil || (outer.Limit == nil && outer.Offset == nil) {
+		return node, nil
+	}
+	b := &exprBinder{c: c}
+	count := int64(-1)
+	if outer.Limit != nil {
+		v, err := b.constIntExpr(outer.Limit)
+		if err != nil || v < 0 {
+			return nil, semanticErr(outer.Limit, "LIMIT must be a non-negative constant integer")
+		}
+		count = v
+	}
+	var offset int64
+	if outer.Offset != nil {
+		v, err := b.constIntExpr(outer.Offset)
+		if err != nil || v < 0 {
+			return nil, semanticErr(outer.Offset, "OFFSET must be a non-negative constant integer")
+		}
+		offset = v
+	}
+	return &ir.Limit{Input: node, Count: count, Offset: offset}, nil
+}
+
+func makeSortKey(e ir.Expr, desc bool, nullsFirst *bool) ir.SortKey {
+	// Default matches LynxDB / PPL / ClickHouse: ASC puts NULLs first when
+	// unspecified? Wait: SQL standard (Postgres/DuckDB) defaults ASC -> NULLS LAST,
+	// DESC -> NULLS FIRST. Respect explicit NULLS FIRST / NULLS LAST always.
+	nf := desc
+	if nullsFirst != nil {
+		nf = *nullsFirst
+	}
+	return ir.SortKey{Expr: e, Desc: desc, NullsFirst: nf}
+}
+
+func targetsHaveAgg(items []ast.SelectItem) bool {
+	for _, item := range items {
+		if !item.Star && exprHasAgg(item.Expr) {
+			return true
+		}
+	}
+	return false
+}
+
+func orderByHasAgg(items []ast.OrderItem) bool {
+	for _, item := range items {
+		if exprHasAgg(item.Expr) {
+			return true
+		}
+	}
+	return false
+}
+
+func targetsHaveWindow(items []ast.SelectItem) bool {
+	for _, item := range items {
+		if !item.Star && exprHasWindow(item.Expr) {
+			return true
+		}
+	}
+	return false
+}
+
+func orderByHasWindow(items []ast.OrderItem) bool {
+	for _, item := range items {
+		if exprHasWindow(item.Expr) {
+			return true
+		}
+	}
+	return false
+}
+
+func exprHasAgg(e ast.Expr) bool {
+	found := false
+	walkASTExpr(e, func(x ast.Expr) bool {
+		if found {
+			return false
+		}
+		switch v := x.(type) {
+		case *ast.WindowExpr:
+			// A window call's outer function is a window op, not a group agg,
+			// though its arguments may hold group aggs.
+			if ce, ok := v.Call.(*ast.CallExpr); ok {
+				for _, a := range ce.Args {
+					if exprHasAgg(a) {
+						found = true
+						return false
+					}
+				}
+			}
+			return false
+		case *ast.CallExpr:
+			if len(v.Qualifier()) == 0 && isAggregateName(v.Name) {
+				found = true
+				return false
+			}
+		case *ast.ParamCallExpr:
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
+}
+
+func checkNoNestedAgg(e ast.Expr) error {
+	var err error
+	walkASTExpr(e, func(x ast.Expr) bool {
+		if err != nil {
+			return false
+		}
+		switch v := x.(type) {
+		case *ast.WindowExpr:
+			return false
+		case *ast.CallExpr:
+			if len(v.Qualifier()) == 0 && isAggregateName(v.Name) {
+				for _, a := range v.Args {
+					if exprHasAgg(a) {
+						err = semanticErr(v, "nested aggregate functions are not allowed")
+						return false
+					}
+				}
+				return false
+			}
+		case *ast.ParamCallExpr:
+			for _, a := range v.Args {
+				if exprHasAgg(a) {
+					err = semanticErr(v, "nested aggregate functions are not allowed")
+					return false
+				}
+			}
+			return false
+		}
+		return true
+	})
+	return err
+}
+
+func exprHasWindow(e ast.Expr) bool {
+	found := false
+	walkASTExpr(e, func(x ast.Expr) bool {
+		if _, ok := x.(*ast.WindowExpr); ok {
+			found = true
+			return false
+		}
+		return !found
+	})
+	return found
+}
+
+// nameSet deduplicates output column names with an inline small-slice fast
+// path to avoid map allocation for queries with <= 12 targets.
+type nameSet struct {
+	small [12]string
+	n     int
+	large map[string]bool
+}
+
+func (s *nameSet) unique(base string) string {
+	if s.large == nil {
+		for i := 0; i < s.n; i++ {
+			if s.small[i] == base {
+				s.promote()
+				return uniqueName(base, s.large)
+			}
+		}
+		if s.n < len(s.small) {
+			s.small[s.n] = base
+			s.n++
+			return base
+		}
+		s.promote()
+	}
+	return uniqueName(base, s.large)
+}
+
+func (s *nameSet) promote() {
+	s.large = make(map[string]bool, s.n*2+4)
+	for i := 0; i < s.n; i++ {
+		s.large[s.small[i]] = true
+	}
+}
+
+func uniqueName(base string, used map[string]bool) string {
+	if !used[base] {
+		used[base] = true
+		return base
+	}
+	for i := 2; ; i++ {
+		cand := base + "_" + strconv.Itoa(i)
+		if !used[cand] {
+			used[cand] = true
+			return cand
+		}
+	}
+}
+
+func toSet(names []string) map[string]bool {
+	if len(names) == 0 {
+		return nil
+	}
+	m := make(map[string]bool, len(names))
+	for _, n := range names {
+		m[n] = true
+	}
+	return m
+}
