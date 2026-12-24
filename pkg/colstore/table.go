@@ -67,11 +67,15 @@ func NewLazyHandle(entry manifest.PartEntry, openFn func(ctx context.Context) (*
 
 // EnsureOpen returns the opened *part.Part for h, invoking the lazy opener
 // once for cold S3/remote handles. Local mmap handles hit the single atomic
-// pointer load with zero locking or allocations.
+// pointer load and inline cleanly with zero locking or allocations.
 func (h *Handle) EnsureOpen(ctx context.Context) (*part.Part, error) {
 	if p := h.opened.Load(); p != nil {
 		return p, nil
 	}
+	return h.ensureOpenSlow(ctx)
+}
+
+func (h *Handle) ensureOpenSlow(ctx context.Context) (*part.Part, error) {
 	if h.Part != nil {
 		return h.Part, nil
 	}

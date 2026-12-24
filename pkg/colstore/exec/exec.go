@@ -261,15 +261,18 @@ func scanTimeBounds(plan Node) (minT, maxT int64) {
 // Supports reports whether plan is one that the executor runs over snap: nil,
 // or an error that wraps ErrUnsupported.
 func Supports(snap *colstore.Snapshot, plan Node) error {
-	minT, maxT := scanTimeBounds(plan)
-	prepared, owned, err := snap.PrepareTimeRange(context.Background(), minT, maxT)
-	if err != nil {
-		return err
+	if snap.NeedsPrepare() {
+		minT, maxT := scanTimeBounds(plan)
+		prepared, owned, err := snap.PrepareTimeRange(context.Background(), minT, maxT)
+		if err != nil {
+			return err
+		}
+		if owned {
+			defer prepared.Release()
+			snap = prepared
+		}
 	}
-	if owned {
-		defer prepared.Release()
-	}
-	_, err = compile(prepared, plan)
+	_, err := compile(snap, plan)
 
 	return err
 }
@@ -280,14 +283,16 @@ func Supports(snap *colstore.Snapshot, plan Node) error {
 // limit ends the scan once that many rows were handed over, and so does an
 // error of fn, which Each returns.
 func Each(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options, fn func(*Result) error) error {
-	minT, maxT := scanTimeBounds(plan)
-	prepared, owned, err := snap.PrepareTimeRange(ctx, minT, maxT)
-	if err != nil {
-		return err
-	}
-	if owned {
-		defer prepared.Release()
-		snap = prepared
+	if snap.NeedsPrepare() {
+		minT, maxT := scanTimeBounds(plan)
+		prepared, owned, err := snap.PrepareTimeRange(ctx, minT, maxT)
+		if err != nil {
+			return err
+		}
+		if owned {
+			defer prepared.Release()
+			snap = prepared
+		}
 	}
 	q, err := compileContext(ctx, snap, plan)
 	if err != nil {
@@ -364,14 +369,16 @@ func Run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options) 
 }
 
 func run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options, allowRowTop bool, limits aggLimits) (*Result, error) {
-	minT, maxT := scanTimeBounds(plan)
-	prepared, owned, err := snap.PrepareTimeRange(ctx, minT, maxT)
-	if err != nil {
-		return nil, err
-	}
-	if owned {
-		defer prepared.Release()
-		snap = prepared
+	if snap.NeedsPrepare() {
+		minT, maxT := scanTimeBounds(plan)
+		prepared, owned, err := snap.PrepareTimeRange(ctx, minT, maxT)
+		if err != nil {
+			return nil, err
+		}
+		if owned {
+			defer prepared.Release()
+			snap = prepared
+		}
 	}
 	q, err := compileContext(ctx, snap, plan)
 	if err != nil {

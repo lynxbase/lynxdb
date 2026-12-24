@@ -264,27 +264,37 @@ func ManifestTailHint(e manifest.PartEntry) part.TailHint {
 	}
 }
 
+// NeedsPrepare reports whether s contains any unopened lazy or LocationS3
+// handle that requires time-range pruning and remote open preparation.
+// In local mmap mode, every handle is eagerly open and non-S3 so this inlines
+// to a tight pointer/location loop with zero allocations.
+func (s *Snapshot) NeedsPrepare() bool {
+	if s == nil {
+		return false
+	}
+	for _, h := range s.v.parts {
+		if h.Part == nil || h.Entry.Location == manifest.LocationS3 {
+			return true
+		}
+	}
+	return false
+}
+
 // PrepareTimeRange prunes parts outside [minT, maxT] using manifest metadata
 // before opening any surviving lazy LocationS3 handles concurrently.
 //
 // In local mmap mode (all handles already open and non-S3), PrepareTimeRange
-// returns (s, false, nil) with zero allocations and zero locking.
+// inlines its fast path and returns (s, false, nil) with zero allocations.
 // When owned is true, the caller must call prepared.Release() when done.
 func (s *Snapshot) PrepareTimeRange(ctx context.Context, minT, maxT int64) (prepared *Snapshot, owned bool, err error) {
-	if s == nil || len(s.v.parts) == 0 {
+	if !s.NeedsPrepare() {
 		return s, false, nil
 	}
+	return s.prepareTimeRangeSlow(ctx, minT, maxT)
+}
+
+func (s *Snapshot) prepareTimeRangeSlow(ctx context.Context, minT, maxT int64) (prepared *Snapshot, owned bool, err error) {
 	parts := s.v.parts
-	hasRemoteOrLazy := false
-	for _, h := range parts {
-		if h.Part == nil || h.Entry.Location == manifest.LocationS3 {
-			hasRemoteOrLazy = true
-			break
-		}
-	}
-	if !hasRemoteOrLazy {
-		return s, false, nil
-	}
 
 	if minT == 0 && maxT == 0 {
 		minT, maxT = math.MinInt64, math.MaxInt64

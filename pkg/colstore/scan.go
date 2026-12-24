@@ -768,8 +768,19 @@ func (s *Snapshot) scanParts(ctx context.Context, parts []*Handle, blockRange *[
 	for range parts {
 		empties = append(empties, nil)
 	}
-	tracker := SkippedS3TrackerFrom(ctx)
-	partialS3 := tracker != nil && tracker.Policy() == OnUnavailablePartial
+	var tracker *SkippedS3Tracker
+	partialS3 := false
+	hasS3 := false
+	for _, h := range parts {
+		if h.Entry.Location == manifest.LocationS3 {
+			hasS3 = true
+			break
+		}
+	}
+	if hasS3 {
+		tracker = SkippedS3TrackerFrom(ctx)
+		partialS3 = tracker != nil && tracker.Policy() == OnUnavailablePartial
+	}
 	sets := opts.ColumnTokens
 	for n, h := range parts {
 		if err := ctx.Err(); err != nil {
