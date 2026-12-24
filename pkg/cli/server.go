@@ -19,10 +19,10 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/lynxbase/lynxdb/pkg/buildinfo"
-	"github.com/lynxbase/lynxdb/pkg/cli/internal/ui"
 	"github.com/lynxbase/lynxdb/pkg/api/rest"
 	"github.com/lynxbase/lynxdb/pkg/auth"
+	"github.com/lynxbase/lynxdb/pkg/buildinfo"
+	"github.com/lynxbase/lynxdb/pkg/cli/internal/ui"
 	"github.com/lynxbase/lynxdb/pkg/colstore/tier"
 	"github.com/lynxbase/lynxdb/pkg/config"
 	"github.com/lynxbase/lynxdb/pkg/mem"

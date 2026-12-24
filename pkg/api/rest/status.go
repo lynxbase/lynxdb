@@ -4,8 +4,8 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/lynxbase/lynxdb/pkg/buildinfo"
 	"github.com/lynxbase/lynxdb/pkg/auth"
+	"github.com/lynxbase/lynxdb/pkg/buildinfo"
 	"github.com/lynxbase/lynxdb/pkg/database"
 	"github.com/lynxbase/lynxdb/pkg/engine/columnar"
 )

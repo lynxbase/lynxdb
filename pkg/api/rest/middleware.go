@@ -19,9 +19,9 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
-	"github.com/lynxbase/lynxdb/pkg/panicerr"
 	"github.com/lynxbase/lynxdb/pkg/auth"
 	"github.com/lynxbase/lynxdb/pkg/ingest/limits"
+	"github.com/lynxbase/lynxdb/pkg/panicerr"
 )
 
 // The request log and metrics share the first final status sent to the client.

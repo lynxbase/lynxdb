@@ -7,8 +7,8 @@ import (
 	"net"
 	"time"
 
-	"github.com/lynxbase/lynxdb/pkg/panicerr"
 	"github.com/lynxbase/lynxdb/pkg/event"
+	"github.com/lynxbase/lynxdb/pkg/panicerr"
 )
 
 func (r *Receiver) serveTCP(ln net.Listener) error {

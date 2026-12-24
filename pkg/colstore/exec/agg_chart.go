@@ -4,8 +4,8 @@ import (
 	"encoding/binary"
 	"math"
 
-	"github.com/lynxbase/lynxdb/pkg/querysort"
 	"github.com/lynxbase/lynxdb/pkg/mem"
+	"github.com/lynxbase/lynxdb/pkg/querysort"
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
 

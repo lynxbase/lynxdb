@@ -45,46 +45,46 @@ import (
 
 // Server is the main LynxDB API server.
 type Server struct {
-	db               *database.DB
-	dbCfg            database.Config
-	storageCfg       config.StorageConfig
-	objStore         objstore.Store
-	walObjStore      objstore.Store
-	circuitBreaker   *objstore.CircuitBreaker
-	s3Catalog        *manifest.S3Catalog
-	storageIOBudget  *tier.StorageIOBudget
-	l1Cache          *cache.L1Cache
-	nvmeCache        *cache.NVMeCache
-	ownsObjStore     bool
-	ownsWALObjStore  bool
-	ownsL1Cache      bool
-	ownsNVMeCache    bool
-	rootPool         *mem.RootPool
-	started          time.Time
-	keyStore         *auth.KeyStore // Nil when auth is disabled.
-	runtimeCfg       *config.Config
-	cfgMu            sync.RWMutex
-	httpServer       *http.Server
-	observeHTTP      func(http.Handler) http.Handler
-	listenAddr       atomic.Value  // stores resolved listen address (string)
-	ready            chan struct{} // closed when server is ready to accept requests
-	stopping         chan struct{} // closed when shutdown begins
-	requestMu        sync.Mutex    // orders request admission before the shutdown wait
-	requests         sync.WaitGroup
-	queryCfg         config.QueryConfig
-	ingestCfg        config.IngestConfig
-	shutdownTimeout  time.Duration
-	rateLimiter      *RateLimiter // nil if rate limiting is disabled
-	tlsConfig        *tls.Config  // non-nil when TLS is enabled
-	syslogReceiver   *syslogrecv.Receiver
-	otlpHTTPReceiver *otlphttp.Receiver
-	otlpGRPCReceiver *otlpgrpc.Receiver
-	esHandshake      *eshttp.Handshake
-	esStubs          *eshttp.Stubs
-	promMetrics      *PrometheusMetrics
-	indexRegistry    *prometheus.Registry
-	splunkAuth       splunkhec.AuthConfig
-	splunkAckStore   *splunkhec.AckStore
+	db                     *database.DB
+	dbCfg                  database.Config
+	storageCfg             config.StorageConfig
+	objStore               objstore.Store
+	walObjStore            objstore.Store
+	circuitBreaker         *objstore.CircuitBreaker
+	s3Catalog              *manifest.S3Catalog
+	storageIOBudget        *tier.StorageIOBudget
+	l1Cache                *cache.L1Cache
+	nvmeCache              *cache.NVMeCache
+	ownsObjStore           bool
+	ownsWALObjStore        bool
+	ownsL1Cache            bool
+	ownsNVMeCache          bool
+	rootPool               *mem.RootPool
+	started                time.Time
+	keyStore               *auth.KeyStore // Nil when auth is disabled.
+	runtimeCfg             *config.Config
+	cfgMu                  sync.RWMutex
+	httpServer             *http.Server
+	observeHTTP            func(http.Handler) http.Handler
+	listenAddr             atomic.Value  // stores resolved listen address (string)
+	ready                  chan struct{} // closed when server is ready to accept requests
+	stopping               chan struct{} // closed when shutdown begins
+	requestMu              sync.Mutex    // orders request admission before the shutdown wait
+	requests               sync.WaitGroup
+	queryCfg               config.QueryConfig
+	ingestCfg              config.IngestConfig
+	shutdownTimeout        time.Duration
+	rateLimiter            *RateLimiter // nil if rate limiting is disabled
+	tlsConfig              *tls.Config  // non-nil when TLS is enabled
+	syslogReceiver         *syslogrecv.Receiver
+	otlpHTTPReceiver       *otlphttp.Receiver
+	otlpGRPCReceiver       *otlpgrpc.Receiver
+	esHandshake            *eshttp.Handshake
+	esStubs                *eshttp.Stubs
+	promMetrics            *PrometheusMetrics
+	indexRegistry          *prometheus.Registry
+	splunkAuth             splunkhec.AuthConfig
+	splunkAckStore         *splunkhec.AckStore
 	levelVar               *slog.LevelVar
 	logger                 *slog.Logger
 	extraRoutes            []func(*http.ServeMux, *Server)

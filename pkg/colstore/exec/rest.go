@@ -6,10 +6,10 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/lynxbase/lynxdb/pkg/querysort"
 	"github.com/lynxbase/lynxdb/pkg/colstore"
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
 	"github.com/lynxbase/lynxdb/pkg/colstore/variant"
+	"github.com/lynxbase/lynxdb/pkg/querysort"
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
 
