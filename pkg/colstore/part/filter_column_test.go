@@ -287,3 +287,50 @@ func TestTokenLookupInEveryColumnReadsOneStripe(t *testing.T) {
 		}
 	}
 }
+
+func TestMayContainProbesInAgrees(t *testing.T) {
+	t.Parallel()
+	r := rand.New(rand.NewSource(99))
+	p := columnSource(t, r, 0, 4*400, 400, 250)
+	probes := make([]FilterProbe, 0, 8)
+	for _, w := range []string{"alpha", "beta", "error", "failed", "missingword", "nowhere"} {
+		pat := tokenfilter.Word(w).IgnoreCase()
+		probes = append(probes, FilterProbe{
+			Hashes: pat.Tokens(nil),
+			Words:  pat.AppendTokenWords(nil),
+		})
+	}
+	sub := tokenfilter.Substring("alph").IgnoreCase()
+	probes = append(probes, FilterProbe{
+		Ngrams: sub.NgramHashes(nil),
+		Chars:  sub.CharHashes(nil),
+	})
+	pfx := tokenfilter.Prefix("bet").IgnoreCase()
+	pre, _ := pfx.AppendPrefix(nil)
+	probes = append(probes, FilterProbe{
+		Prefixes: pfx.PrefixHashes(nil),
+		Prefix:   pre,
+	})
+
+	var b Block
+	got := make([]bool, len(probes))
+	for i := range p.NumBlocks() {
+		if err := p.OpenBlock(i, &b); err != nil {
+			t.Fatal(err)
+		}
+		for pathID := range uint32(len(p.Paths())) {
+			if err := b.MayContainProbesIn(pathID, vec.KindString, probes, got); err != nil {
+				t.Fatal(err)
+			}
+			for k, fp := range probes {
+				want, err := b.MayContainProbeIn(pathID, vec.KindString, fp)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got[k] != want {
+					t.Fatalf("block %d path %d probe %d: MayContainProbesIn = %v, want %v", i, pathID, k, got[k], want)
+				}
+			}
+		}
+	}
+}
