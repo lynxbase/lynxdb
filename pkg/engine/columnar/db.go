@@ -355,11 +355,33 @@ func (db *DB) dirNameLocked(index string) string {
 	return index
 }
 
+// safeSubdir joins base and name only when name is a single local path
+// component contained strictly beneath base.
+func safeSubdir(base, name string) (string, error) {
+	if !filepath.IsLocal(name) || filepath.Base(name) != name || name == "." || name == ".." {
+		return "", fmt.Errorf("%w: %q", ErrIndexName, name)
+	}
+	cleanBase := filepath.Clean(base)
+	joined := filepath.Join(cleanBase, name)
+	prefix := cleanBase
+	if !strings.HasSuffix(prefix, string(filepath.Separator)) {
+		prefix += string(filepath.Separator)
+	}
+	if !strings.HasPrefix(joined, prefix) {
+		return "", fmt.Errorf("%w: %q", ErrIndexName, name)
+	}
+	return joined, nil
+}
+
 func (db *DB) coldIndexDir(indexID string) string {
-	if db.cfg.ColdLocalDir == "" || indexID == "" {
+	if db.cfg.ColdLocalDir == "" || !manifest.IsValidULID(indexID) {
 		return ""
 	}
-	return filepath.Join(db.cfg.ColdLocalDir, "indexes", indexID)
+	dir, err := safeSubdir(filepath.Join(db.cfg.ColdLocalDir, "indexes"), indexID)
+	if err != nil {
+		return ""
+	}
+	return dir
 }
 
 // open opens the store with the settings its directory holds.
@@ -368,7 +390,10 @@ func (db *DB) open(index string) (*colstore.Store, Settings, error) {
 }
 
 func (db *DB) openAt(index, dirName string) (*colstore.Store, Settings, error) {
-	dir := filepath.Join(db.cfg.Dir, dirName)
+	dir, err := safeSubdir(db.cfg.Dir, dirName)
+	if err != nil {
+		return nil, Settings{}, fmt.Errorf("columnar: index %s: %w", index, err)
+	}
 	settings, err := readSettings(dir)
 	if err != nil {
 		return nil, Settings{}, fmt.Errorf("columnar: index %s: %w", index, err)

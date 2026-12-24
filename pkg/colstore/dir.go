@@ -284,7 +284,7 @@ func OpenDirWithOptions(path string, opts DirOptions) (*Dir, error) {
 		coldDirMissing = true
 		d.coldUnavailable.Store(true)
 	} else if d.coldPath != "" {
-		coldEntries, cerr := os.ReadDir(d.coldPath)
+		coldEntries, cerr := readDirEntries(d.coldPath)
 		switch {
 		case cerr == nil:
 			for _, e := range coldEntries {
@@ -372,14 +372,11 @@ func OpenDirWithOptions(path string, opts DirOptions) (*Dir, error) {
 			missingKeys[d.missingCold[i].Key] = struct{}{}
 		}
 	}
-	for _, name := range staleHot {
-		if _, setAside := missingKeys[name]; setAside {
-			continue
-		}
-		_ = os.Remove(filepath.Join(path, name))
+	if len(staleHot) > 0 {
+		removeFilesInDir(path, staleHot, missingKeys)
 	}
-	for _, name := range staleCold {
-		_ = os.Remove(filepath.Join(d.coldPath, name))
+	if len(staleCold) > 0 {
+		removeFilesInDir(d.coldPath, staleCold, nil)
 	}
 	if len(coldLost) > 0 {
 		if lostCold, lerr := tidy(d.coldPath, coldLost, 0, 0, false); lerr == nil {
@@ -1290,7 +1287,7 @@ func (d *Dir) commit(add []*PartFile, remove []*Handle, publish func(add, remove
 			}
 			if !recorded {
 				os.Remove(pf.tmp)
-				os.Remove(d.partPath(pf.name, pf.loc))
+				removeFileInDir(d.dirForLocation(pf.loc), pf.name)
 			}
 		}
 	}()
@@ -1734,13 +1731,55 @@ func (d *Dir) Close() error {
 	d.table.Close()
 	d.retiredMu.Lock()
 	for rk := range d.retired {
-		os.Remove(d.partPath(rk.name, rk.loc))
+		removeFileInDir(d.dirForLocation(rk.loc), rk.name)
 	}
 	clear(d.retired)
 	d.retiredMu.Unlock()
 	d.end.Close()
 
 	return d.log.Close()
+}
+
+func readDirEntries(dir string) ([]os.DirEntry, error) {
+	root, err := os.OpenRoot(filepath.Clean(dir))
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	f, err := root.Open(".")
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return f.ReadDir(-1)
+}
+
+func removeFilesInDir(dir string, names []string, skip map[string]struct{}) {
+	root, err := os.OpenRoot(filepath.Clean(dir))
+	if err != nil {
+		return
+	}
+	defer root.Close()
+	for _, name := range names {
+		if _, omitted := skip[name]; omitted {
+			continue
+		}
+		if filepath.IsLocal(name) && filepath.Base(name) == name {
+			_ = root.Remove(name)
+		}
+	}
+}
+
+func removeFileInDir(dir, name string) {
+	if !filepath.IsLocal(name) || filepath.Base(name) != name {
+		return
+	}
+	root, err := os.OpenRoot(filepath.Clean(dir))
+	if err != nil {
+		return
+	}
+	defer root.Close()
+	_ = root.Remove(name)
 }
 
 // syncDir makes the directory's entries durable.
