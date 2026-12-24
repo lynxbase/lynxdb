@@ -17,7 +17,6 @@ import (
 	"time"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore"
-	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
 	"github.com/lynxbase/lynxdb/pkg/ingest/limits"
 	"github.com/lynxbase/lynxdb/pkg/ingest/receiver/otlpcommon"
 	logscollector "go.opentelemetry.io/proto/otlp/collector/logs/v1"
@@ -44,6 +43,14 @@ type Metrics interface {
 type Config struct {
 	Listen string
 	Limits limits.Config
+	// Routing configures destination index routing. Nil uses DefaultRoutingConfig.
+	Routing *otlpcommon.RoutingConfig
+	// MaxIndexesPerRequest caps distinct destination indexes per single OTLP
+	// request; 0 uses otlpcommon.DefaultMaxIndexesPerRequest (64).
+	MaxIndexesPerRequest int
+	// AuthorizeIndex, when non-nil, checks whether the request context may write
+	// to the resolved destination index (extension hook for index-scoped API keys, #175).
+	AuthorizeIndex func(ctx context.Context, index string) bool
 	// RecordRefused counts decoded records discarded before submission.
 	RecordRefused func(count int)
 	// Middleware, when set, wraps every request before its body is read.
@@ -52,6 +59,7 @@ type Config struct {
 
 type Receiver struct {
 	cfg       Config
+	router    atomic.Pointer[otlpcommon.Router]
 	submit    otlpcommon.SubmitBatchFunc
 	logger    *slog.Logger
 	metrics   Metrics
@@ -69,6 +77,14 @@ func New(cfg Config, submit otlpcommon.SubmitBatchFunc, logger *slog.Logger, met
 	if _, _, err := net.SplitHostPort(cfg.Listen); err != nil {
 		return nil, fmt.Errorf("otlp http listen: %w", err)
 	}
+	routingCfg := otlpcommon.DefaultRoutingConfig()
+	if cfg.Routing != nil {
+		routingCfg = *cfg.Routing
+	}
+	router, err := otlpcommon.NewRouter(routingCfg)
+	if err != nil {
+		return nil, fmt.Errorf("otlp http routing: %w", err)
+	}
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -79,6 +95,7 @@ func New(cfg Config, submit otlpcommon.SubmitBatchFunc, logger *slog.Logger, met
 		metrics: metrics,
 		ready:   make(chan struct{}),
 	}
+	r.router.Store(router)
 	mux := http.NewServeMux()
 	// Only logs are served: an exporter of traces or metrics gets 404 and
 	// reports the data it could not send.
@@ -135,6 +152,16 @@ func (r *Receiver) Addr() string {
 	return r.cfg.Listen
 }
 
+// ReloadRouting compiles and atomically swaps the active OTLP router.
+func (r *Receiver) ReloadRouting(cfg otlpcommon.RoutingConfig) error {
+	router, err := otlpcommon.NewRouter(cfg)
+	if err != nil {
+		return fmt.Errorf("otlp http routing: %w", err)
+	}
+	r.router.Store(router)
+	return nil
+}
+
 func (r *Receiver) markReady(err error) {
 	if err != nil {
 		r.startErr.Store(err)
@@ -143,10 +170,26 @@ func (r *Receiver) markReady(err error) {
 }
 
 func (r *Receiver) handleLogs(w http.ResponseWriter, req *http.Request) {
-	encoding := requestEncoding(req)
+	encoding, hasCT := requestEncoding(req)
 	result := "error"
 	var bytes int
 	defer func() { r.recordRequest("logs", encoding, result, bytes) }()
+
+	router := r.router.Load()
+	var headerIdx string
+	// Skip header map probes when Content-Type is the sole header present.
+	if len(req.Header) > 1 || (!hasCT && len(req.Header) > 0) {
+		var err error
+		headerIdx, err = extractHTTPHeaderIndex(req.Header, router)
+		if err != nil {
+			http.Error(w, "invalid index header: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		if headerIdx != "" && r.cfg.AuthorizeIndex != nil && !r.cfg.AuthorizeIndex(req.Context(), headerIdx) {
+			http.Error(w, "the API key is not authorized for index "+headerIdx, http.StatusForbidden)
+			return
+		}
+	}
 
 	var export logscollector.ExportLogsServiceRequest
 	bytes, ok := decodeRequest(w, req, encoding, &export)
@@ -163,7 +206,17 @@ func (r *Receiver) handleLogs(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	var batchBuf [1]otlpcommon.IndexBatch
-	batches, mapStats := otlpcommon.MapLogsToBatchesInto(batchBuf[:0], export.GetResourceLogs(), shred.Options{})
+	mapOpts := otlpcommon.MapOptions{
+		Router:               router,
+		HeaderIndex:          headerIdx,
+		MaxIndexesPerRequest: r.cfg.MaxIndexesPerRequest,
+	}
+	if headerIdx == "" && r.cfg.AuthorizeIndex != nil {
+		ctx := req.Context()
+		authFn := r.cfg.AuthorizeIndex
+		mapOpts.AuthorizeIndex = func(index string) bool { return authFn(ctx, index) }
+	}
+	batches, mapStats := otlpcommon.MapLogsToBatchesWithOptions(batchBuf[:0], export.GetResourceLogs(), mapOpts)
 	defer otlpcommon.ReleaseBatches(batches)
 
 	if mapStats.EmptyRecords > 0 {
@@ -171,6 +224,15 @@ func (r *Receiver) handleLogs(w http.ResponseWriter, req *http.Request) {
 	}
 	if mapStats.InvalidRecords > 0 {
 		r.recordDropped("otlp", "invalid_record", mapStats.InvalidRecords)
+	}
+	if mapStats.InvalidIndexRecords > 0 {
+		r.recordDropped("otlp", "invalid_index", mapStats.InvalidIndexRecords)
+	}
+	if mapStats.IndexLimitRecords > 0 {
+		r.recordDropped("otlp", "index_limit", mapStats.IndexLimitRecords)
+	}
+	if mapStats.UnauthorizedRecords > 0 {
+		r.recordDropped("otlp", "unauthorized_index", mapStats.UnauthorizedRecords)
 	}
 	if mapStats.Rejected > 0 && r.cfg.RecordRefused != nil {
 		// Submission can create the destination index for this batch.
@@ -353,14 +415,52 @@ func writeLogsResponse(w http.ResponseWriter, encoding string, resp *logscollect
 	_, _ = w.Write(b)
 }
 
-func requestEncoding(req *http.Request) string {
-	ct := strings.ToLower(strings.TrimSpace(strings.Split(req.Header.Get("Content-Type"), ";")[0]))
+func extractHTTPHeaderIndex(h http.Header, router *otlpcommon.Router) (string, error) {
+	if vals := h[router.CanonicalHeaderName()]; len(vals) > 0 {
+		if len(vals) > 1 {
+			return "", fmt.Errorf("multiple %s headers", router.CanonicalHeaderName())
+		}
+		if !router.ValidateIndex(vals[0]) {
+			return "", otlpcommon.ErrInvalidIndex
+		}
+		return vals[0], nil
+	}
+	if router.UseFallbackHeader() {
+		if vals := h[otlpcommon.FallbackHeaderName]; len(vals) > 0 {
+			if len(vals) > 1 {
+				return "", fmt.Errorf("multiple %s headers", otlpcommon.FallbackHeaderName)
+			}
+			if !router.ValidateIndex(vals[0]) {
+				return "", otlpcommon.ErrInvalidIndex
+			}
+			return vals[0], nil
+		}
+	}
+	return "", nil
+}
+
+func requestEncoding(req *http.Request) (string, bool) {
+	vals := req.Header["Content-Type"]
+	if len(vals) == 0 {
+		return "unsupported", false
+	}
+	raw := vals[0]
+	switch raw {
+	case "application/x-protobuf":
+		return "protobuf", true
+	case "application/json":
+		return "json", true
+	}
+	if semi := strings.IndexByte(raw, ';'); semi >= 0 {
+		raw = raw[:semi]
+	}
+	ct := strings.ToLower(strings.TrimSpace(raw))
 	switch ct {
 	case "application/x-protobuf":
-		return "protobuf"
+		return "protobuf", true
 	case "application/json":
-		return "json"
+		return "json", true
 	default:
-		return "unsupported"
+		return "unsupported", true
 	}
 }
