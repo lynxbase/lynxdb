@@ -221,6 +221,7 @@ type worker struct {
 	x     *execution
 	arena *mem.Arena
 
+	misses     *part.Misses
 	pageMisses *part.Misses
 	p          *part.Part
 	b          *part.Block
@@ -511,8 +512,15 @@ func (w *worker) held() int {
 func (w *worker) open(p *part.Part, b *part.Block) {
 	if p != w.p {
 		w.p = p
-		if w.x.condition != "" && w.q.byTime < 0 && (len(w.q.opts.ColumnTokens) != 0 || len(w.q.opts.Either) != 0) {
-			w.pageMisses = p.Misses(w.x.condition)
+		if p != nil && w.x.condition != "" {
+			w.misses = p.Misses(w.x.condition)
+		} else {
+			w.misses = nil
+		}
+		if w.misses != nil && w.q.byTime < 0 && (len(w.q.opts.ColumnTokens) != 0 || len(w.q.opts.Either) != 0) {
+			w.pageMisses = w.misses
+		} else {
+			w.pageMisses = nil
 		}
 		for i, name := range w.q.paths {
 			w.pathID[i], w.pathOK[i] = p.PathID(name)

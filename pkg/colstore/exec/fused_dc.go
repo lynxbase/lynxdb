@@ -249,7 +249,7 @@ func (x *execution) fusedDCBlock(w *worker) error {
 		if !w.decoded {
 			w.undecoded++
 		}
-		x.empty(w.p, w.b)
+		x.empty(w)
 
 		return nil
 	}
@@ -270,12 +270,12 @@ func (x *execution) fusedDCBlock(w *worker) error {
 			if !w.decoded {
 				w.undecoded++
 			}
-			x.empty(w.p, w.b)
+			x.empty(w)
 
 			return nil
 		case some:
 			if w.empty(sel) {
-				x.empty(w.p, w.b)
+				x.empty(w)
 
 				return nil
 			}

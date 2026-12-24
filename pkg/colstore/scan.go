@@ -650,10 +650,21 @@ type ScanStats struct {
 	SkippedAsEmpty int64
 }
 
-// blockPool keeps the decode buffers of scan workers across scans.
-var blockPool = mem.Pool[part.Block]{Reset: func(b *part.Block) bool {
-	b.Release()
-	b.SetContext(context.Background())
+// scanWorker keeps a scan goroutine's decode buffers, filter cursor, and
+// worker-local block counts together in blockPool so neither FilterCursor nor
+// scanCounts allocate per worker.
+type scanWorker struct {
+	block  part.Block
+	fc     part.FilterCursor
+	counts scanCounts
+}
+
+// blockPool keeps the decode buffers and per-worker scan state across scans.
+var blockPool = mem.Pool[scanWorker]{Reset: func(w *scanWorker) bool {
+	w.fc.Close()
+	w.block.Release()
+	w.block.SetContext(context.Background())
+	w.counts = scanCounts{}
 
 	return true
 }}
@@ -683,6 +694,9 @@ type scanLists struct {
 	// opened yet, and checked holds what the checks of a run of units found.
 	waiting []int32
 	checked []bool
+	// run is reused across scans to avoid heap-allocating the padded scanRun
+	// struct on every scanParts call; cleared before returning lists to the pool.
+	run scanRun
 }
 
 var scanListsPool = sync.Pool{New: func() any { return new(scanLists) }}
@@ -832,6 +846,7 @@ func (s *Snapshot) scanParts(ctx context.Context, parts []*Handle, blockRange *[
 	lists := scanListsPool.Get().(*scanLists)
 	defer func() {
 		clear(lists.empties)
+		lists.run = scanRun{}
 		scanListsPool.Put(lists)
 	}()
 	units, ids := lists.units[:0], lists.ids[:0]
@@ -974,7 +989,8 @@ func (s *Snapshot) scanParts(ctx context.Context, parts []*Handle, blockRange *[
 
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
-	r := &scanRun{
+	r := &lists.run
+	*r = scanRun{
 		ctx: ctx, cancel: cancel, opts: &opts, fn: fn, parts: parts, units: units, ids: ids, empties: empties,
 		minT: minT, maxT: maxT, workers: workers, tracker: tracker, partialS3: partialS3,
 	}
@@ -989,13 +1005,13 @@ func (s *Snapshot) scanParts(ctx context.Context, parts []*Handle, blockRange *[
 		}
 		kept := lists.checked[:len(units)]
 		stride := 1 + (len(units)-1)/workers
-		r.each(workers, 0, 1+(len(units)-1)/stride, func(_ int, _ *part.Block, fc *part.FilterCursor, group int) bool {
+		r.each(workers, 0, 1+(len(units)-1)/stride, func(_ int, _ *part.Block, fc *part.FilterCursor, counts *scanCounts, group int) bool {
 			start := group * stride
 			for i := start; i < min(start+stride, len(units)); i++ {
 				if r.ctx.Err() != nil {
 					return false
 				}
-				kept[i] = r.admit(fc, &units[i])
+				kept[i] = r.admit(fc, counts, &units[i])
 			}
 			return true
 		})
@@ -1023,8 +1039,8 @@ func (s *Snapshot) scanParts(ctx context.Context, parts []*Handle, blockRange *[
 			return stats, err
 		}
 	}
-	one := func(worker int, b *part.Block, fc *part.FilterCursor, i int) bool {
-		return r.one(worker, b, fc, i, &units[i])
+	one := func(worker int, b *part.Block, fc *part.FilterCursor, counts *scanCounts, i int) bool {
+		return r.one(worker, b, fc, counts, i, &units[i])
 	}
 	switch n := len(units); {
 	case opts.ByTime != 0 && opts.Bound != nil:
@@ -1062,7 +1078,16 @@ func (s *Snapshot) scanParts(ctx context.Context, parts []*Handle, blockRange *[
 	return stats, nil
 }
 
+// scanCounts accumulates per-worker block counters on the stack and flushes
+// once when the worker exits each, avoiding shared atomic writes per block.
+type scanCounts struct {
+	read, skipped, late int64
+}
+
 // scanRun is what the goroutines of one scan share.
+// Hot atomics are padded onto separate 128-byte cache lines so read-only
+// fields, the work-claim cursor, the early-stop bound, and exit-flushed
+// counters never false-share across cores.
 type scanRun struct {
 	panics     panicerr.Group
 	ctx        context.Context
@@ -1080,12 +1105,29 @@ type scanRun struct {
 	// skippedPart marks LocationS3 parts already skipped mid-scan under
 	// OnUnavailablePartial so subsequent blocks of the same part skip without I/O.
 	skippedPart []atomic.Bool
-	// next numbers what the goroutines of each take next, and stop what
-	// they take no more from.
-	next, stop atomic.Int64
+
+	_ [128]byte
+	// next numbers what the goroutines of each take next.
+	next atomic.Int64
+	_    [120]byte
+	// stop numbers what the goroutines of each take no more from.
+	stop atomic.Int64
+	_    [120]byte
 	// read, skipped and late count the units opened, left out by their
 	// tokens and left out by the range of the scan.
 	read, skipped, late atomic.Int64
+}
+
+func (r *scanRun) flush(c *scanCounts) {
+	if c.read != 0 {
+		r.read.Add(c.read)
+	}
+	if c.skipped != 0 {
+		r.skipped.Add(c.skipped)
+	}
+	if c.late != 0 {
+		r.late.Add(c.late)
+	}
 }
 
 func (r *scanRun) err() error {
@@ -1122,7 +1164,7 @@ func (r *scanRun) handlePartErr(partIdx int32, err error) bool {
 
 // admit reports whether u is to be opened: whether it may hold a row within
 // the range of the scan and with its tokens. It opens no block.
-func (r *scanRun) admit(fc *part.FilterCursor, u *scanUnit) bool {
+func (r *scanRun) admit(fc *part.FilterCursor, counts *scanCounts, u *scanUnit) bool {
 	if r.partialS3 && r.skippedPart[u.part].Load() {
 		return false
 	}
@@ -1140,15 +1182,18 @@ func (r *scanRun) admit(fc *part.FilterCursor, u *scanUnit) bool {
 			// skip against the page bound and leave the predicate cache intact.
 			return false
 		}
-		r.late.Add(1)
+		counts.late++
 		if empty := r.empties[u.part]; empty != nil {
 			empty.Add(int(u.block))
 		}
 
 		return false
 	}
-	fc.Reset(p, r.ctx)
 	sets := r.opts.ColumnTokens
+	if len(r.opts.Tokens) == 0 && len(sets) == 0 && len(r.opts.Either) == 0 {
+		return true
+	}
+	fc.Reset(p, r.ctx)
 	may, err := mayContainAll(fc, int(u.block), r.opts.Tokens)
 	for k := 0; k < len(sets) && may && err == nil; k++ {
 		if id := r.ids[int(u.ids)+k]; id != unprobed {
@@ -1164,7 +1209,7 @@ func (r *scanRun) admit(fc *part.FilterCursor, u *scanUnit) bool {
 		return false
 	}
 	if !may {
-		r.skipped.Add(1)
+		counts.skipped++
 		if empty := r.empties[u.part]; empty != nil {
 			empty.Add(int(u.block))
 		}
@@ -1175,7 +1220,7 @@ func (r *scanRun) admit(fc *part.FilterCursor, u *scanUnit) bool {
 
 // open hands the block of u to the scan's function and reports whether the
 // scan goes on.
-func (r *scanRun) open(worker int, b *part.Block, u *scanUnit) bool {
+func (r *scanRun) open(worker int, b *part.Block, counts *scanCounts, u *scanUnit) bool {
 	if r.partialS3 && r.skippedPart[u.part].Load() {
 		return true
 	}
@@ -1183,12 +1228,14 @@ func (r *scanRun) open(worker int, b *part.Block, u *scanUnit) bool {
 	if err := p.OpenBlock(int(u.block), b); err != nil {
 		return r.handlePartErr(u.part, err)
 	}
-	defer b.ReleaseBlock()
-	r.read.Add(1)
+	counts.read++
 	if r.ctx.Err() != nil {
+		b.ReleaseBlock()
 		return false
 	}
-	if err := r.fn(worker, p, b); err != nil {
+	err := r.fn(worker, p, b)
+	b.ReleaseBlock()
+	if err != nil {
 		return r.handlePartErr(u.part, err)
 	}
 
@@ -1198,23 +1245,23 @@ func (r *scanRun) open(worker int, b *part.Block, u *scanUnit) bool {
 // one scans u, number i of each, and reports whether the scan goes on. In
 // a scan by time a unit that the bound rules out as its turn comes ends
 // each instead: the bound rules out those after it as well.
-func (r *scanRun) one(worker int, b *part.Block, fc *part.FilterCursor, i int, u *scanUnit) bool {
+func (r *scanRun) one(worker int, b *part.Block, fc *part.FilterCursor, counts *scanCounts, i int, u *scanUnit) bool {
 	if r.opts.Bound != nil && r.ruledOut(u, r.opts.Bound.Load()) {
 		r.halt(i)
 
 		return true
 	}
 
-	return r.unbound(worker, b, fc, u)
+	return r.unbound(worker, b, fc, counts, u)
 }
 
 // unbound scans u whatever the bound and reports whether the scan goes on.
-func (r *scanRun) unbound(worker int, b *part.Block, fc *part.FilterCursor, u *scanUnit) bool {
-	if !r.admit(fc, u) {
+func (r *scanRun) unbound(worker int, b *part.Block, fc *part.FilterCursor, counts *scanCounts, u *scanUnit) bool {
+	if !r.admit(fc, counts, u) {
 		return r.ctx.Err() == nil
 	}
 
-	return r.open(worker, b, u)
+	return r.open(worker, b, counts, u)
 }
 
 // halt makes each take no number from i on.
@@ -1227,16 +1274,41 @@ func (r *scanRun) halt(i int) {
 	}
 }
 
+// scanBatchStep is the number of consecutive scan units claimed per atomic
+// increment in the bulk prefix of an unbounded scan before switching to
+// single-unit claims in the tail.
+const scanBatchStep = 8
+
 // each calls do for every number from lo up to hi, in no order, from g
 // goroutines that it numbers from zero, or from the caller's when g is one,
 // until do reports that the scan ends. A panic or a memory fault in do
 // fails the scan.
-func (r *scanRun) each(g, lo, hi int, do func(worker int, b *part.Block, fc *part.FilterCursor, i int) bool) {
-	if r.ctx.Err() != nil {
+func (r *scanRun) each(g, lo, hi int, do func(worker int, b *part.Block, fc *part.FilterCursor, counts *scanCounts, i int) bool) {
+	if r.ctx.Err() != nil || lo >= hi {
 		return
 	}
-	r.next.Store(int64(lo))
+	bounded := r.opts.Bound != nil
+	n := hi - lo
+	var bulkUnits int
+	var bulkTickets, totalTickets int64
+	if g > 1 && !bounded && !r.opts.Ramp {
+		// Keep step = 1 across at least max(8, scanBatchStep)*g tail units so
+		// the last batched claim never outlives the single-unit tail on
+		// variable-cost scans.
+		tail := max(8, scanBatchStep) * g
+		if n > tail {
+			bulkUnits = ((n - tail) / scanBatchStep) * scanBatchStep
+			bulkTickets = int64(bulkUnits / scanBatchStep)
+			totalTickets = bulkTickets + int64(n-bulkUnits)
+		}
+	}
+	if bulkTickets > 0 {
+		r.next.Store(0)
+	} else {
+		r.next.Store(int64(lo))
+	}
 	r.stop.Store(int64(hi))
+	hi64 := int64(hi)
 	work := func(worker int) {
 		// A fault while reading mapped part bytes becomes a panic, which
 		// the recover below turns into a PartReadError (for mmap faults on a
@@ -1251,18 +1323,59 @@ func (r *scanRun) each(g, lo, hi int, do func(worker int, b *part.Block, fc *par
 				r.panics.Record(v, r.cancel)
 			}
 		}()
-		b := blockPool.Get()
+		sw := blockPool.Get()
+		b, fc, counts := &sw.block, &sw.fc, &sw.counts
 		b.SetContext(r.ctx)
 		defer func() {
-			b.Release()
-			b.SetContext(context.Background())
-			blockPool.Put(b)
+			r.flush(counts)
+			blockPool.Put(sw)
 		}()
-		var fc part.FilterCursor
-		defer fc.Close()
+		if g <= 1 {
+			for i := lo; i < hi && r.ctx.Err() == nil; i++ {
+				if (bounded && int64(i) >= r.stop.Load()) || !do(0, b, fc, counts, i) {
+					return
+				}
+			}
+			return
+		}
+		if bounded {
+			for r.ctx.Err() == nil {
+				i := r.next.Add(1) - 1
+				if i >= r.stop.Load() || !do(worker, b, fc, counts, int(i)) {
+					return
+				}
+			}
+			return
+		}
+		if bulkTickets > 0 {
+			for r.ctx.Err() == nil {
+				t := r.next.Add(1) - 1
+				if t >= totalTickets {
+					return
+				}
+				if t < bulkTickets {
+					start := lo + int(t)*scanBatchStep
+					end := start + scanBatchStep
+					for i := start; i < end; i++ {
+						if i > start && r.ctx.Err() != nil {
+							return
+						}
+						if !do(worker, b, fc, counts, i) {
+							return
+						}
+					}
+				} else {
+					i := lo + bulkUnits + int(t-bulkTickets)
+					if !do(worker, b, fc, counts, i) {
+						return
+					}
+				}
+			}
+			return
+		}
 		for r.ctx.Err() == nil {
 			i := r.next.Add(1) - 1
-			if i >= r.stop.Load() || !do(worker, b, &fc, int(i)) {
+			if i >= hi64 || !do(worker, b, fc, counts, int(i)) {
 				return
 			}
 		}
@@ -1352,8 +1465,8 @@ func (r *scanRun) byTime(lists *scanLists) {
 	// every unit is then scanned, and several goroutines take them in no
 	// order anyway.
 	if r.workers > 1 && ((latest && far >= min(near, r.maxT)) || (!latest && far <= max(near, r.minT))) {
-		r.each(r.workers, 0, n, func(worker int, b *part.Block, fc *part.FilterCursor, i int) bool {
-			return r.unbound(worker, b, fc, &r.units[i])
+		r.each(r.workers, 0, n, func(worker int, b *part.Block, fc *part.FilterCursor, counts *scanCounts, i int) bool {
+			return r.unbound(worker, b, fc, counts, &r.units[i])
 		})
 
 		return
@@ -1370,17 +1483,17 @@ func (r *scanRun) byTime(lists *scanLists) {
 	switch {
 	case r.workers == 1:
 		// One goroutine opens no block that the rows before it rule out.
-		r.each(1, 0, n, func(worker int, b *part.Block, fc *part.FilterCursor, i int) bool {
+		r.each(1, 0, n, func(worker int, b *part.Block, fc *part.FilterCursor, counts *scanCounts, i int) bool {
 			if q.fill(i+1) <= i {
 				return false
 			}
 
-			return r.one(worker, b, fc, i, &units[i])
+			return r.one(worker, b, fc, counts, i, &units[i])
 		})
 	case n <= rampFrom && r.opts.Kept == nil:
 		q.fill(n)
-		r.each(r.workers, 0, n, func(worker int, b *part.Block, fc *part.FilterCursor, i int) bool {
-			return r.one(worker, b, fc, i, &units[i])
+		r.each(r.workers, 0, n, func(worker int, b *part.Block, fc *part.FilterCursor, counts *scanCounts, i int) bool {
+			return r.one(worker, b, fc, counts, i, &units[i])
 		})
 	default:
 		// A first block that holds every row the caller keeps rules out
@@ -1470,9 +1583,9 @@ func (r *scanRun) paced(q *unitQueue, lists *scanLists, alone bool) {
 				give(len(q.out) + orderedAhead)
 			}
 			rest := len(waiting) - head
-			r.each(r.workers, 0, rest+max(end-done, 0), func(worker int, b *part.Block, fc *part.FilterCursor, i int) bool {
+			r.each(r.workers, 0, rest+max(end-done, 0), func(worker int, b *part.Block, fc *part.FilterCursor, counts *scanCounts, i int) bool {
 				if i >= rest {
-					return r.one(worker, b, fc, i, &units[done+i-rest])
+					return r.one(worker, b, fc, counts, i, &units[done+i-rest])
 				}
 				u := &units[waiting[head+i]]
 				if r.ruledOut(u, r.opts.Bound.Load()) {
@@ -1481,7 +1594,7 @@ func (r *scanRun) paced(q *unitQueue, lists *scanLists, alone bool) {
 					return true
 				}
 
-				return r.open(worker, b, u)
+				return r.open(worker, b, counts, u)
 			})
 
 			break
@@ -1514,8 +1627,8 @@ func (r *scanRun) paced(q *unitQueue, lists *scanLists, alone bool) {
 				checked = make([]bool, run)
 			}
 			checked = checked[:run]
-			r.each(min(r.workers, run/checksEach+1), done, done+run, func(_ int, _ *part.Block, fc *part.FilterCursor, i int) bool {
-				checked[i-done] = r.admit(fc, &units[i])
+			r.each(min(r.workers, run/checksEach+1), done, done+run, func(_ int, _ *part.Block, fc *part.FilterCursor, counts *scanCounts, i int) bool {
+				checked[i-done] = r.admit(fc, counts, &units[i])
 
 				return true
 			})
@@ -1534,8 +1647,8 @@ func (r *scanRun) paced(q *unitQueue, lists *scanLists, alone bool) {
 		if take == 0 || r.ctx.Err() != nil {
 			break
 		}
-		r.each(min(r.workers, take), head, head+take, func(worker int, b *part.Block, _ *part.FilterCursor, i int) bool {
-			return r.open(worker, b, &units[waiting[i]])
+		r.each(min(r.workers, take), head, head+take, func(worker int, b *part.Block, _ *part.FilterCursor, counts *scanCounts, i int) bool {
+			return r.open(worker, b, counts, &units[waiting[i]])
 		})
 		// A block's neighbour in its part tells how many rows a block of it
 		// holds when the block itself, the last of a key, holds few.
@@ -1758,15 +1871,10 @@ func (s *Snapshot) SampleBlocks(ctx context.Context, opts ScanOptions, maxSample
 		opts: &opts, parts: parts, units: units, ids: ids, empties: empties,
 		minT: minT, maxT: maxT, workers: 1,
 	}
-	b := blockPool.Get()
+	sw := blockPool.Get()
+	b, fc, counts := &sw.block, &sw.fc, &sw.counts
 	b.SetContext(ctx)
-	defer func() {
-		b.Release()
-		b.SetContext(context.Background())
-		blockPool.Put(b)
-	}()
-	var fc part.FilterCursor
-	defer fc.Close()
+	defer blockPool.Put(sw)
 
 	k := min(maxSamples, len(units))
 	for j := 0; j < k; j++ {
@@ -1776,7 +1884,7 @@ func (s *Snapshot) SampleBlocks(ctx context.Context, opts ScanOptions, maxSample
 		u := &units[(j*len(units))/k]
 		p := parts[u.part].Part
 		rows, _, _ := p.BlockStats(int(u.block))
-		if !r.admit(&fc, u) {
+		if !r.admit(fc, counts, u) {
 			if sampleErr != nil {
 				return stats, sampleErr
 			}

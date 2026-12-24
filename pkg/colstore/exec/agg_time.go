@@ -181,7 +181,7 @@ func (x *execution) cutByTime(w *worker, p *part.Part, b *part.Block) (timeMiss,
 	}
 	w.byTime++
 	if rows == 0 {
-		x.empty(p, b)
+		x.empty(w)
 
 		return timeCounted, nil
 	}

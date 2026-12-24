@@ -908,7 +908,7 @@ func (x *execution) dedupBlock(w *worker, count int, idx []uint32) error {
 	if err != nil || tc == nil {
 		return err
 	}
-	if d.plan.latest && x.condition != "" && count < w.rows {
+	if d.plan.latest && w.misses != nil && count < w.rows {
 		last := int64(math.MinInt64)
 		for j := 0; j < count; j++ {
 			r := int(idx[j])
@@ -917,7 +917,7 @@ func (x *execution) dedupBlock(w *worker, count int, idx []uint32) error {
 			}
 		}
 		if last < w.b.MaxTime {
-			w.p.Misses(x.condition).SetLatest(w.b.Index(), last)
+			w.misses.SetLatest(w.b.Index(), last)
 		}
 	}
 
