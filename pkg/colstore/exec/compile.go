@@ -54,11 +54,10 @@ type query struct {
 	agg        *aggPlan
 	// ordered is set when the aggregation can run in key order.
 	ordered *orderedPlan
-	// timeKeys is set when a block can count its rows from its rows by
-	// bucket of time, and cut when the filter limits the row time. An
-	// aggregate with a time key counts so every block whose rows all pass
-	// the filter; one whose keys are all columns, or that has none, only
-	// the blocks that the time range of the filter cuts.
+	// timeKeys is set for row-count aggregates whose keys are each a
+	// non-_time column or a time bucket (hour(_time) or bin(_time, width)),
+	// enabling block-constant group counting and timeCounts shortcuts. cut is
+	// set when the filter limits the row time.
 	timeKeys []timeKey
 	cut      *timeCut
 	// timeGranule is what the buckets of time that count the rows must
@@ -148,19 +147,13 @@ type orderSpec struct {
 
 // sexpr is a scalar expression over the columns of a block.
 type sexpr struct {
-	op      Op
 	path    int
 	members []int
-	kind    vec.Kind
 	lit     Value
 	pat     tokenfilter.Pattern
 	args    []*sexpr
-	// kinds is the set of kinds the expression can give, a bit per kind.
-	kinds uint8
-	// ints is set for a tree of integer columns, integer literals and
-	// integer functions, which evalInt computes at depth.
-	ints  bool
-	depth int
+	depth   int
+	bin     binDiv
 	// slot numbers the buffers of a computed node or a literal.
 	slot int
 	// newFunc makes the function of an OpFunc node, which fn numbers among
@@ -169,14 +162,12 @@ type sexpr struct {
 	newFunc func() Func
 	fn      int
 	name    string
-	strict  bool
 	// refs counts incoming DAG edges to this node; memoize is set when the
 	// worker should cache this node's output per block/selection. parentMemo
 	// links a narrowed-branch copy to the top-level canonical node so it can
 	// reuse a full-block result without aliasing top-level buffers. height
 	// bounds evalInt recursion depth beneath this node.
 	refs       int
-	memoize    bool
 	parentMemo *sexpr
 	height     int
 	// regex, regexProg, group, emptyOnMiss, irText configure an OpExtract node;
@@ -184,8 +175,6 @@ type sexpr struct {
 	regex        *RegexSpec
 	regexProg    *regex.Program
 	group        int
-	emptyOnMiss  bool
-	irText       bool
 	extractGroup int
 	extractOut   int
 	// replace and replacer configure an OpRegexpReplace node.
@@ -197,6 +186,18 @@ type sexpr struct {
 	jsonGroup int
 	jsonOut   int
 	shred     *shredJSONPlan
+	// Packed small fields to avoid alignment padding on every scalar node.
+	op   Op
+	kind vec.Kind
+	// kinds is the set of kinds the expression can give, a bit per kind.
+	kinds uint8
+	// ints is set for a tree of integer columns, integer literals and
+	// integer functions, which evalInt computes at depth.
+	ints        bool
+	strict      bool
+	memoize     bool
+	emptyOnMiss bool
+	irText      bool
 }
 
 func compile(snap *colstore.Snapshot, plan Node) (*query, error) {
@@ -290,8 +291,7 @@ func compilePlan(ctx context.Context, snap *colstore.Snapshot, plan Node, forEst
 				if err := q.planTimeCut(filter); err != nil {
 					return nil, err
 				}
-				// Without a time key the records only serve a time range.
-				if q.timeGranule != 0 || q.cut != nil {
+				if len(keys) > 0 || q.cut != nil {
 					q.timeKeys = keys
 				}
 			}
@@ -1240,7 +1240,7 @@ func (q *query) scanExpr(e *Expr, depth int, readsObject bool) (*sexpr, error) {
 	s := &sexpr{op: e.Op, pat: e.Pattern, strict: strict(e.Op), depth: depth, slot: q.slots}
 	q.slots++
 	switch e.Op {
-	case OpHourOfDay, OpAdd, OpSub, OpMul, OpDiv, OpMod:
+	case OpHourOfDay, OpAdd, OpSub, OpMul, OpDiv, OpMod, OpBin:
 		s.ints = true
 	}
 	for i, a := range e.Args {
@@ -1282,6 +1282,9 @@ func (q *query) scanExpr(e *Expr, depth int, readsObject bool) (*sexpr, error) {
 		s.args = append(s.args, arg)
 	}
 	s.kinds = resultKinds(e.Op, s.args)
+	if e.Op == OpBin && len(s.args) == 2 && s.args[1].op == OpLiteral && s.args[1].lit.Kind == vec.KindInt && s.args[1].lit.Int > 0 {
+		s.bin = makeBinDiv(s.args[1].lit.Int)
+	}
 	if e.Op == OpLength || e.Op == OpByteLength {
 		a := s.args[0]
 		s.ints = a.op == OpColumn || a.op == OpLiteral || a.ints

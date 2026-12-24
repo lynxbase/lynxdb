@@ -714,16 +714,21 @@ func (x *execution) block(n int, p *part.Part, b *part.Block) error {
 	if x.skipByTopBound(w) {
 		return nil
 	}
+	q := x.q
+	var constKey []byte
+	var constOK, constDrop bool
+	if len(q.timeKeys) > 0 && w.shared == nil {
+		constKey, constOK, constDrop = w.agg.constantGroup()
+	}
 	// What the filter reads of the paths it looks words up in is asked for
 	// before it first reads their index. The filter's other paths wait for
 	// aheadOpen, and the rest of the plan waits until a block matches rows.
 	if w.early > 0 {
-		w.aheadEarly()
+		w.aheadEarly(constOK && !w.blockHasRest)
 		if err := w.faulted(nil); err != nil {
 			return err
 		}
 	}
-	q := x.q
 	if q.fusedDC != nil {
 		return x.fusedDCBlock(w)
 	}
@@ -736,50 +741,30 @@ func (x *execution) block(n int, p *part.Part, b *part.Block) error {
 	}
 	count, idx := w.rows, []uint32(nil)
 	if q.filter != nil {
-		if !w.blockHasRest && q.agg != nil && q.agg.rowsOnly && len(q.agg.keys) == 0 {
+		singleGroup := q.agg != nil && q.agg.rowsOnly && (len(q.agg.keys) == 0 || constOK)
+		if !w.blockHasRest && singleGroup {
 			n, ok, err := w.directoryCount(q.filter)
 			if err = w.faulted(err); err != nil {
 				return err
 			}
 			if ok {
 				w.byDirectory++
-				if n == 0 {
-					x.empty(p, b)
 
-					return nil
-				}
-				w.agg.words[q.agg.rows] += int64(n)
-				w.blocks++
-				w.matched += int64(n)
-
-				return nil
+				return x.finishSingleGroup(w, p, b, n, constKey, constDrop, miss, false)
 			}
 			n, ok = w.presenceCount(q.filter)
 			if err = w.faulted(nil); err != nil {
 				return err
 			}
 			if ok {
-				w.agg.words[q.agg.rows] += int64(n)
-				w.blocks++
-				w.matched += int64(n)
-
-				return nil
+				return x.finishSingleGroup(w, p, b, n, constKey, constDrop, miss, cut || q.timeGranule != 0)
 			}
 			n, ok, err = w.dictCount(q.filter)
 			if err = w.faulted(err); err != nil {
 				return err
 			}
 			if ok {
-				if n == 0 {
-					x.empty(p, b)
-
-					return nil
-				}
-				w.agg.words[q.agg.rows] += int64(n)
-				w.blocks++
-				w.matched += int64(n)
-
-				return nil
+				return x.finishSingleGroup(w, p, b, n, constKey, constDrop, miss, cut || q.timeGranule != 0)
 			}
 		}
 		v, floor, err := w.evalBlock()
@@ -804,18 +789,9 @@ func (x *execution) block(n int, p *part.Part, b *part.Block) error {
 
 			return nil
 		case v == all:
-		case q.agg != nil && q.agg.rowsOnly && len(q.agg.keys) == 0:
-			// A count of rows needs their number alone.
-			count = w.count(s)
-			w.agg.words[q.agg.rows] += int64(count)
-			if count > 0 {
-				w.blocks++
-				w.matched += int64(count)
-			} else {
-				x.empty(p, b)
-			}
-
-			return nil
+		case singleGroup:
+			// A count of rows in one group needs their number alone.
+			return x.finishSingleGroup(w, p, b, w.count(s), constKey, constDrop, miss, cut || q.timeGranule != 0)
 		default:
 			idx = w.toIndexes(s)
 			count = len(idx)
@@ -852,6 +828,13 @@ func (x *execution) block(n int, p *part.Part, b *part.Block) error {
 			miss = why
 		}
 		w.timeMissed[miss]++
+	}
+	if constOK {
+		if !constDrop {
+			return w.agg.addConstGroup(constKey, count)
+		}
+
+		return nil
 	}
 	if q.dedup != nil {
 		return x.dedupBlock(w, count, idx)
@@ -900,6 +883,31 @@ func (x *execution) block(n int, p *part.Part, b *part.Block) error {
 	}
 	if limited && x.taken.Add(int64(count)) >= int64(q.limit) {
 		return errEnough
+	}
+
+	return nil
+}
+
+// finishSingleGroup records n matching rows for a row-count aggregate that
+// resolved to one group (either unkeyed or a block-constant group key).
+func (x *execution) finishSingleGroup(w *worker, p *part.Part, b *part.Block, n int, constKey []byte, constDrop bool, miss timeMiss, recordMiss bool) error {
+	if n == 0 {
+		x.empty(p, b)
+
+		return nil
+	}
+	w.blocks++
+	w.matched += int64(n)
+	if len(x.q.agg.keys) == 0 {
+		w.agg.words[x.q.agg.rows] += int64(n)
+
+		return nil
+	}
+	if recordMiss {
+		w.timeMissed[miss]++
+	}
+	if !constDrop {
+		return w.agg.addConstGroup(constKey, n)
 	}
 
 	return nil

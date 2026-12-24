@@ -3,6 +3,7 @@ package exec
 import (
 	"bytes"
 	"math"
+	"math/bits"
 	"strconv"
 	"unicode/utf8"
 	"unsafe"
@@ -104,6 +105,94 @@ func floorTo(x, width int64) int64 {
 	}
 
 	return q * width
+}
+
+// binDiv holds precomputed constants for unsigned division of integers in
+// [0, 2^63] by a positive constant d without a hardware divide instruction.
+// For powers of two, mul is 0 and shift is log2(d); otherwise quotient is
+// bits.Mul64(u, mul).hi >> shift.
+type binDiv struct {
+	d     int64
+	mul   uint64
+	shift uint8
+}
+
+func makeBinDiv(d int64) binDiv {
+	if d <= 0 {
+		return binDiv{}
+	}
+	if d == 1 {
+		return binDiv{d: 1}
+	}
+	ud := uint64(d)
+	if ud&(ud-1) == 0 {
+		return binDiv{d: d, shift: uint8(bits.TrailingZeros64(ud))}
+	}
+	// Since 2^(l-1) < d < 2^l with l = Len64(d-1), shift = l-1 satisfies
+	// 2^shift < d and mul = floor(2^(64+shift)/d) + 1 < 2^64. For every
+	// u <= 2^63, (d-1)*2^(64+shift) + u*(mul*d - 2^(64+shift)) < d*2^(64+shift),
+	// so bits.Mul64(u, mul).hi >> shift equals floor(u/d) exactly.
+	shift := uint8(bits.Len64(ud-1) - 1)
+	q, _ := bits.Div64(uint64(1)<<shift, 0, ud)
+
+	return binDiv{d: d, mul: q + 1, shift: shift}
+}
+
+// floorDiv returns floor(x / b.d) without overflowing at math.MinInt64.
+func (b binDiv) floorDiv(x int64) int64 {
+	shift := b.shift & 63
+	if b.mul == 0 {
+		return x >> shift
+	}
+	if x >= 0 {
+		hi, _ := bits.Mul64(uint64(x), b.mul)
+
+		return int64(hi >> shift)
+	}
+	u := uint64(-x)
+	hi, _ := bits.Mul64(u, b.mul)
+	q := hi >> shift
+	if u != q*uint64(b.d) {
+		q++
+	}
+
+	return -int64(q)
+}
+
+// floorSlice writes floorTo(a[i], b.d) into out[i] for every element of a.
+func (b binDiv) floorSlice(out, a []int64) {
+	if len(a) == 0 {
+		return
+	}
+	out = out[:len(a)]
+	if b.d == 1 {
+		copy(out, a)
+
+		return
+	}
+	if b.mul == 0 {
+		mask := ^(b.d - 1)
+		for i, t := range a {
+			out[i] = t & mask
+		}
+
+		return
+	}
+	mul, shift, d := b.mul, b.shift&63, uint64(b.d)
+	for i, t := range a {
+		if t >= 0 {
+			hi, _ := bits.Mul64(uint64(t), mul)
+			out[i] = int64((hi >> shift) * d)
+		} else {
+			u := uint64(-t)
+			hi, _ := bits.Mul64(u, mul)
+			q := hi >> shift
+			if u != q*d {
+				q++
+			}
+			out[i] = -int64(q * d)
+		}
+	}
 }
 
 // parseInt reads a decimal integer without allocating.
