@@ -13,7 +13,7 @@ import (
 
 	"github.com/lynxbase/lynxdb/internal/panicerr"
 	"github.com/lynxbase/lynxdb/pkg/colstore"
-	"github.com/lynxbase/lynxdb/pkg/event"
+	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
 	"github.com/lynxbase/lynxdb/pkg/ingest/receiver/otlpcommon"
 	logscollector "go.opentelemetry.io/proto/otlp/collector/logs/v1"
 	"google.golang.org/grpc"
@@ -23,8 +23,6 @@ import (
 )
 
 const DefaultMaxRecvBytes = 16 << 20
-
-type SubmitFunc func(context.Context, []*event.Event) error
 
 type Metrics interface {
 	RecordOTLPRequest(signal, encoding, result string, bytes int)
@@ -45,7 +43,7 @@ type Config struct {
 
 type Receiver struct {
 	cfg       Config
-	submit    SubmitFunc
+	submit    otlpcommon.SubmitBatchFunc
 	logger    *slog.Logger
 	metrics   Metrics
 	server    *grpc.Server
@@ -55,7 +53,7 @@ type Receiver struct {
 	startErr  atomic.Value
 }
 
-func New(cfg Config, submit SubmitFunc, logger *slog.Logger, metrics Metrics) (*Receiver, error) {
+func New(cfg Config, submit otlpcommon.SubmitBatchFunc, logger *slog.Logger, metrics Metrics) (*Receiver, error) {
 	if cfg.Listen == "" {
 		return nil, nil
 	}
@@ -170,29 +168,56 @@ func (s *logsService) Export(ctx context.Context, req *logscollector.ExportLogsS
 		start := time.Now()
 		defer func() { observe(time.Since(start)) }()
 	}
-	total := otlpcommon.CountLogRecords(req.GetResourceLogs())
-	events := otlpcommon.LogsToEvents(req.GetResourceLogs())
-	dropped := total - len(events)
-	s.receiver.recordRecords("logs", "accepted", len(events))
-	s.receiver.recordRecords("logs", "dropped", dropped)
-	s.receiver.recordDropped("otlp", "empty_body", dropped)
-	if dropped > 0 && s.receiver.cfg.RecordRefused != nil {
-		// Submission can create the destination index for this batch.
-		defer s.receiver.cfg.RecordRefused(dropped)
+	var batchBuf [1]otlpcommon.IndexBatch
+	batches, mapStats := otlpcommon.MapLogsToBatchesInto(batchBuf[:0], req.GetResourceLogs(), shred.Options{})
+	defer otlpcommon.ReleaseBatches(batches)
+
+	if mapStats.EmptyRecords > 0 {
+		s.receiver.recordDropped("otlp", "empty_record", mapStats.EmptyRecords)
 	}
-	if len(events) > 0 {
-		if err := s.receiver.submit(ctx, events); err != nil {
+	if mapStats.InvalidRecords > 0 {
+		s.receiver.recordDropped("otlp", "invalid_record", mapStats.InvalidRecords)
+	}
+	if mapStats.Rejected > 0 && s.receiver.cfg.RecordRefused != nil {
+		// Submission can create the destination index for this batch.
+		defer s.receiver.cfg.RecordRefused(mapStats.Rejected)
+	}
+
+	var accepted, refused int
+	var submitReason string
+	for _, ib := range batches {
+		res, err := s.receiver.submit(ctx, ib.Index, ib.Batch)
+		if err != nil {
 			if _, ok := status.FromError(err); ok {
 				return nil, err
 			}
 			if errors.Is(err, colstore.ErrIngestBufferFull) {
 				return nil, status.Error(codes.ResourceExhausted, err.Error())
 			}
+			if colstore.IsDiskFull(err) || errors.Is(err, colstore.ErrClosed) {
+				return nil, status.Error(codes.Unavailable, err.Error())
+			}
 			return nil, status.Error(codes.Internal, err.Error())
+		}
+		accepted += res.Accepted
+		refused += res.Refused
+		submitReason = otlpcommon.JoinRejectionReason(submitReason, res.Reason)
+	}
+
+	rejected := mapStats.Rejected + refused
+	s.receiver.recordRecords("logs", "accepted", accepted)
+	s.receiver.recordRecords("logs", "dropped", mapStats.Rejected)
+	s.receiver.recordRecords("logs", "rejected", rejected)
+
+	resp := &logscollector.ExportLogsServiceResponse{}
+	if rejected > 0 {
+		resp.PartialSuccess = &logscollector.ExportLogsPartialSuccess{
+			RejectedLogRecords: int64(rejected),
+			ErrorMessage:       otlpcommon.JoinRejectionReason(mapStats.ErrorMessage, submitReason),
 		}
 	}
 	result = "success"
-	return &logscollector.ExportLogsServiceResponse{}, nil
+	return resp, nil
 }
 
 func (r *Receiver) recordRequest(signal, encoding, result string, bytes int) {

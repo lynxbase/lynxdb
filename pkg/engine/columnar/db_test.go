@@ -252,3 +252,32 @@ func TestFirstLoadPublishesOnlyCommittedRows(t *testing.T) {
 		t.Fatalf("create after failed load: created %v, %v", created, err)
 	}
 }
+
+func TestCloseDoesNotDeadlockWithMergeWorkerLimit(t *testing.T) {
+	t.Parallel()
+	for range 10 {
+		db, err := Open(testConfig(t.TempDir()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := range 6 {
+			if _, err := appendTo(db, "logs", lines("host-a", i*10, 10)); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Sync(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			for range 50 {
+				_ = db.MergeWorkersLimit()
+			}
+		}()
+		if err := db.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		<-done
+	}
+}

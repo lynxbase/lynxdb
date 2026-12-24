@@ -161,8 +161,11 @@ type Dir struct {
 	missingCold     []manifest.PartEntry
 	// Retired parts can outlive the directory through a snapshot. Close
 	// unlinks those still pinned before a new directory can reuse their names.
+	// Keyed by {name, loc} -> exact retired *partFileRef so replacing a file at
+	// the same path (e.g. cold_local -> hot while an older hot snapshot is still
+	// pinned) cancels the stale pending unlink and prevents ABA deletion.
 	retiredMu sync.Mutex
-	retired   map[retiredKey]struct{}
+	retired   map[retiredKey]*partFileRef
 	// failed, once set, is what every further change returns.
 	failed   atomic.Pointer[error] // read by health probes without waiting for a manifest sync
 	onRetire func(cacheID uint64)
@@ -224,7 +227,7 @@ func OpenDirWithOptions(path string, opts DirOptions) (*Dir, error) {
 		table:            NewTable(),
 		writerID:         manifest.NewUUIDv7(),
 		live:             map[*Handle]*partFileRef{},
-		retired:          map[retiredKey]struct{}{},
+		retired:          map[retiredKey]*partFileRef{},
 	}
 	// Run 0 is left to parts without a run.
 	d.nextRun.Store(1)
@@ -746,7 +749,7 @@ func (d *Dir) openStagedFile(filePath, name string, meta PartMeta) (*Handle, *pa
 		_ = data.Unmap()
 		f.Close()
 		d.retiredMu.Lock()
-		if _, dead := d.retired[rk]; dead {
+		if d.retired[rk] == ref {
 			_ = os.Remove(filePath)
 			delete(d.retired, rk)
 		}
@@ -1190,7 +1193,7 @@ func (d *Dir) openAt(name string, loc manifest.Location, meta PartMeta) (*Handle
 		}
 		f.Close()
 		d.retiredMu.Lock()
-		if _, dead := d.retired[rk]; dead {
+		if d.retired[rk] == ref {
 			os.Remove(file)
 			delete(d.retired, rk)
 		}
@@ -1846,7 +1849,7 @@ func (d *Dir) commit(add []*PartFile, remove []*Handle, publish func(add, remove
 	for _, h := range remove {
 		ref := d.live[h]
 		if ref.loc != manifest.LocationS3 {
-			d.retired[retiredKey{name: ref.name, loc: ref.loc}] = struct{}{}
+			d.retired[retiredKey{name: ref.name, loc: ref.loc}] = ref
 		}
 		delete(d.live, h)
 	}
@@ -1992,7 +1995,7 @@ func (d *Dir) CommitLocationSwap(old []*Handle, target manifest.Location, hooks 
 	d.retiredMu.Lock()
 	for _, h := range old {
 		ref := d.live[h]
-		d.retired[retiredKey{name: ref.name, loc: ref.loc}] = struct{}{}
+		d.retired[retiredKey{name: ref.name, loc: ref.loc}] = ref
 		delete(d.live, h)
 	}
 	d.retiredMu.Unlock()
@@ -2010,6 +2013,18 @@ func (d *Dir) CommitLocationSwap(old []*Handle, target manifest.Location, hooks 
 	d.trim()
 
 	return handles, true, nil
+}
+
+// replaceStagedPart atomically cancels any pending deferred unlink of
+// {key, target} from an older retired handle and renames tmpName to key in
+// destRoot under retiredMu, preventing a concurrently releasing pre-move
+// snapshot from unlinking the newly staged destination file.
+func (d *Dir) replaceStagedPart(destRoot *os.Root, tmpName, key string, target manifest.Location) error {
+	d.retiredMu.Lock()
+	delete(d.retired, retiredKey{name: key, loc: target})
+	err := destRoot.Rename(tmpName, key)
+	d.retiredMu.Unlock()
+	return err
 }
 
 // Written returns the bytes of the part files committed so far: those that

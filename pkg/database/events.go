@@ -4,10 +4,37 @@ import (
 	"context"
 	"errors"
 
+	"github.com/lynxbase/lynxdb/internal/panicerr"
 	"github.com/lynxbase/lynxdb/pkg/colstore"
+	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
 	"github.com/lynxbase/lynxdb/pkg/event"
 	"github.com/lynxbase/lynxdb/pkg/ingest/ndjson"
 )
+
+// AppendBatch adds the rows of b to index, creating the index only when at
+// least one row survives retention. An empty index routes to DefaultSource.
+func (db *DB) AppendBatch(ctx context.Context, index string, b *shred.Batch) (colstore.Appended, error) {
+	if index == "" {
+		index = DefaultSource
+	}
+	if b == nil || b.Rows == 0 {
+		return colstore.Appended{}, nil
+	}
+	if db.pressure.Load() != nil {
+		done := colstore.Appended{Unprocessed: int64(b.Rows)}
+		db.core.RecordIngest(index, done.IngestTotals(b.Bytes))
+		return done, ErrLowSpace
+	}
+	done, err := db.core.AppendBatchContext(ctx, index, b)
+	if err != nil {
+		panicerr.ReportAll(db.log, "ingest panicked", err, "index", index)
+	}
+	if done.Expired > 0 {
+		db.expired.Add(done.Expired)
+	}
+
+	return done, db.writeError(err)
+}
 
 // AppendEvents adds events to the indexes they name, each written as one
 // JSON object; an event without an index goes to DefaultSource.

@@ -1,12 +1,12 @@
 package otlphttp
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -17,7 +17,7 @@ import (
 	"time"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore"
-	"github.com/lynxbase/lynxdb/pkg/event"
+	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
 	"github.com/lynxbase/lynxdb/pkg/ingest/limits"
 	"github.com/lynxbase/lynxdb/pkg/ingest/receiver/otlpcommon"
 	logscollector "go.opentelemetry.io/proto/otlp/collector/logs/v1"
@@ -26,7 +26,13 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-type SubmitFunc func(context.Context, []*event.Event) error
+const maxPooledReadBufBytes = 4 << 20
+
+var readBufPool = sync.Pool{
+	New: func() any { return bytes.NewBuffer(make([]byte, 0, 4096)) },
+}
+
+var emptyJSONResponse = []byte("{}")
 
 type Metrics interface {
 	limits.Hook
@@ -46,7 +52,7 @@ type Config struct {
 
 type Receiver struct {
 	cfg       Config
-	submit    SubmitFunc
+	submit    otlpcommon.SubmitBatchFunc
 	logger    *slog.Logger
 	metrics   Metrics
 	server    *http.Server
@@ -56,7 +62,7 @@ type Receiver struct {
 	startErr  atomic.Value
 }
 
-func New(cfg Config, submit SubmitFunc, logger *slog.Logger, metrics Metrics) (*Receiver, error) {
+func New(cfg Config, submit otlpcommon.SubmitBatchFunc, logger *slog.Logger, metrics Metrics) (*Receiver, error) {
 	if cfg.Listen == "" {
 		return nil, nil
 	}
@@ -156,18 +162,26 @@ func (r *Receiver) handleLogs(w http.ResponseWriter, req *http.Request) {
 	if !ok {
 		return
 	}
-	total := otlpcommon.CountLogRecords(export.GetResourceLogs())
-	events := otlpcommon.LogsToEvents(export.GetResourceLogs())
-	dropped := total - len(events)
-	r.recordRecords("logs", "accepted", len(events))
-	r.recordRecords("logs", "dropped", dropped)
-	r.recordDropped("otlp", "empty_body", dropped)
-	if dropped > 0 && r.cfg.RecordRefused != nil {
-		// Submission can create the destination index for this batch.
-		defer r.cfg.RecordRefused(dropped)
+	var batchBuf [1]otlpcommon.IndexBatch
+	batches, mapStats := otlpcommon.MapLogsToBatchesInto(batchBuf[:0], export.GetResourceLogs(), shred.Options{})
+	defer otlpcommon.ReleaseBatches(batches)
+
+	if mapStats.EmptyRecords > 0 {
+		r.recordDropped("otlp", "empty_record", mapStats.EmptyRecords)
 	}
-	if len(events) > 0 {
-		if err := r.submit(req.Context(), events); err != nil {
+	if mapStats.InvalidRecords > 0 {
+		r.recordDropped("otlp", "invalid_record", mapStats.InvalidRecords)
+	}
+	if mapStats.Rejected > 0 && r.cfg.RecordRefused != nil {
+		// Submission can create the destination index for this batch.
+		defer r.cfg.RecordRefused(mapStats.Rejected)
+	}
+
+	var accepted, refused int
+	var submitReason string
+	for _, ib := range batches {
+		res, err := r.submit(req.Context(), ib.Index, ib.Batch)
+		if err != nil {
 			var bufFull *colstore.IngestBufferFullError
 			if errors.As(err, &bufFull) {
 				secs := max(1, int((bufFull.RetryAfter+time.Second-1)/time.Second))
@@ -184,8 +198,24 @@ func (r *Receiver) handleLogs(w http.ResponseWriter, req *http.Request) {
 			http.Error(w, err.Error(), http.StatusServiceUnavailable)
 			return
 		}
+		accepted += res.Accepted
+		refused += res.Refused
+		submitReason = otlpcommon.JoinRejectionReason(submitReason, res.Reason)
 	}
-	writeProtoResponse(w, encoding, &logscollector.ExportLogsServiceResponse{})
+
+	rejected := mapStats.Rejected + refused
+	r.recordRecords("logs", "accepted", accepted)
+	r.recordRecords("logs", "dropped", mapStats.Rejected)
+	r.recordRecords("logs", "rejected", rejected)
+
+	resp := &logscollector.ExportLogsServiceResponse{}
+	if rejected > 0 {
+		resp.PartialSuccess = &logscollector.ExportLogsPartialSuccess{
+			RejectedLogRecords: int64(rejected),
+			ErrorMessage:       otlpcommon.JoinRejectionReason(mapStats.ErrorMessage, submitReason),
+		}
+	}
+	writeLogsResponse(w, encoding, resp)
 	result = "success"
 }
 
@@ -195,32 +225,41 @@ func decodeRequest(w http.ResponseWriter, req *http.Request, encoding string, ms
 		_ = body.Close()
 	}()
 
+	if encoding != "protobuf" && encoding != "json" {
+		http.Error(w, "unsupported content type", http.StatusUnsupportedMediaType)
+		return 0, false
+	}
+
+	buf := readBufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	defer func() {
+		if buf.Cap() <= maxPooledReadBufBytes {
+			buf.Reset()
+			readBufPool.Put(buf)
+		}
+	}()
+	if req.ContentLength > 0 && req.ContentLength <= maxPooledReadBufBytes {
+		buf.Grow(int(req.ContentLength))
+	}
+	if _, err := buf.ReadFrom(body); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return buf.Len(), false
+	}
+	data := buf.Bytes()
+
 	switch encoding {
 	case "protobuf":
-		data, err := io.ReadAll(body)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return len(data), false
-		}
 		if err := proto.Unmarshal(data, msg); err != nil {
 			http.Error(w, "invalid protobuf: "+err.Error(), http.StatusBadRequest)
 			return len(data), false
 		}
 		return len(data), true
-	case "json":
-		data, err := io.ReadAll(body)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return len(data), false
-		}
+	default:
 		if err := (protojson.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(data, msg); err != nil {
 			http.Error(w, "invalid JSON: "+err.Error(), http.StatusBadRequest)
 			return len(data), false
 		}
 		return len(data), true
-	default:
-		http.Error(w, "unsupported content type", http.StatusUnsupportedMediaType)
-		return 0, false
 	}
 }
 
@@ -250,7 +289,29 @@ func hexID(decoded []byte) ([]byte, error) {
 	if len(decoded) == 0 {
 		return decoded, nil
 	}
-	return hex.DecodeString(base64.StdEncoding.EncodeToString(decoded))
+	b64Len := base64.StdEncoding.EncodedLen(len(decoded))
+	var b64Stack [64]byte
+	var b64Buf []byte
+	if b64Len <= len(b64Stack) {
+		b64Buf = b64Stack[:b64Len]
+	} else {
+		b64Buf = make([]byte, b64Len)
+	}
+	base64.StdEncoding.Encode(b64Buf, decoded)
+	hexLen := hex.DecodedLen(b64Len)
+	if hexLen <= len(decoded) {
+		n, err := hex.Decode(decoded[:hexLen], b64Buf)
+		if err != nil {
+			return nil, err
+		}
+		return decoded[:n], nil
+	}
+	out := make([]byte, hexLen)
+	n, err := hex.Decode(out, b64Buf)
+	if err != nil {
+		return nil, err
+	}
+	return out[:n], nil
 }
 
 func (r *Receiver) recordRequest(signal, encoding, result string, bytes int) {
@@ -271,17 +332,24 @@ func (r *Receiver) recordDropped(source, reason string, count int) {
 	}
 }
 
-func writeProtoResponse(w http.ResponseWriter, encoding string, msg proto.Message) {
+func writeLogsResponse(w http.ResponseWriter, encoding string, resp *logscollector.ExportLogsServiceResponse) {
 	if encoding == "json" {
 		w.Header().Set("Content-Type", "application/json")
-		b, _ := protojson.Marshal(msg)
 		w.WriteHeader(http.StatusOK)
+		if resp.PartialSuccess == nil {
+			_, _ = w.Write(emptyJSONResponse)
+			return
+		}
+		b, _ := protojson.Marshal(resp)
 		_, _ = w.Write(b)
 		return
 	}
 	w.Header().Set("Content-Type", "application/x-protobuf")
-	b, _ := proto.Marshal(msg)
 	w.WriteHeader(http.StatusOK)
+	if resp.PartialSuccess == nil {
+		return
+	}
+	b, _ := proto.Marshal(resp)
 	_, _ = w.Write(b)
 }
 

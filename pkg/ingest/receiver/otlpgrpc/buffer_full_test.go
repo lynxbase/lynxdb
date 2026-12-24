@@ -6,7 +6,8 @@ import (
 	"time"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore"
-	"github.com/lynxbase/lynxdb/pkg/event"
+	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
+	"github.com/lynxbase/lynxdb/pkg/ingest/receiver/otlpcommon"
 	logscollector "go.opentelemetry.io/proto/otlp/collector/logs/v1"
 	commonpb "go.opentelemetry.io/proto/otlp/common/v1"
 	logspb "go.opentelemetry.io/proto/otlp/logs/v1"
@@ -17,8 +18,8 @@ import (
 func TestOTLPGRPCBufferFullReturnsResourceExhausted(t *testing.T) {
 	t.Parallel()
 	r := &Receiver{
-		submit: func(context.Context, []*event.Event) error {
-			return &colstore.IngestBufferFullError{Used: 100, Limit: 100, RetryAfter: 2 * time.Second}
+		submit: func(context.Context, string, *shred.Batch) (otlpcommon.SubmitBatchResult, error) {
+			return otlpcommon.SubmitBatchResult{}, &colstore.IngestBufferFullError{Used: 100, Limit: 100, RetryAfter: 2 * time.Second}
 		},
 	}
 	svc := &logsService{receiver: r}

@@ -7,7 +7,10 @@ import (
 	"time"
 
 	"github.com/lynxbase/lynxdb/internal/panicerr"
-	"github.com/lynxbase/lynxdb/pkg/event"
+	"github.com/lynxbase/lynxdb/pkg/colstore"
+	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
+	"github.com/lynxbase/lynxdb/pkg/ingest/receiver/otlpcommon"
+	"github.com/lynxbase/lynxdb/pkg/vec"
 	logscollector "go.opentelemetry.io/proto/otlp/collector/logs/v1"
 	metricscollector "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
 	tracecollector "go.opentelemetry.io/proto/otlp/collector/trace/v1"
@@ -21,9 +24,9 @@ import (
 
 func TestReceiver_ExportLogs_SubmitsEvents(t *testing.T) {
 	var submitted int
-	r := startTestReceiver(t, func(_ context.Context, events []*event.Event) error {
-		submitted += len(events)
-		return nil
+	r := startTestReceiver(t, func(_ context.Context, _ string, b *shred.Batch) (otlpcommon.SubmitBatchResult, error) {
+		submitted += b.Rows
+		return otlpcommon.SubmitBatchResult{Accepted: b.Rows}, nil
 	})
 	conn := dialReceiver(t, r)
 	defer conn.Close()
@@ -38,8 +41,8 @@ func TestReceiver_ExportLogs_SubmitsEvents(t *testing.T) {
 }
 
 func TestReceiver_ExportLogs_InternalError(t *testing.T) {
-	r := startTestReceiver(t, func(context.Context, []*event.Event) error {
-		return errors.New("sink failed")
+	r := startTestReceiver(t, func(context.Context, string, *shred.Batch) (otlpcommon.SubmitBatchResult, error) {
+		return otlpcommon.SubmitBatchResult{}, errors.New("sink failed")
 	})
 	conn := dialReceiver(t, r)
 	defer conn.Close()
@@ -51,11 +54,11 @@ func TestReceiver_ExportLogs_InternalError(t *testing.T) {
 }
 
 func TestReceiver_ExportPanicFailsOnlyOneRequest(t *testing.T) {
-	r := startTestReceiver(t, func(_ context.Context, events []*event.Event) error {
-		if events[0].Raw == "bad" {
+	r := startTestReceiver(t, func(_ context.Context, _ string, b *shred.Batch) (otlpcommon.SubmitBatchResult, error) {
+		if c := b.Lookup(shred.RawPath, vec.KindString); c != nil && c.Count > 0 && string(c.Bytes(0)) == "bad" {
 			panic("private log data")
 		}
-		return nil
+		return otlpcommon.SubmitBatchResult{Accepted: b.Rows}, nil
 	})
 	conn := dialReceiver(t, r)
 	defer conn.Close()
@@ -79,15 +82,19 @@ func TestExportCountsEmptyRecordsSeparatelyFromSinkErrors(t *testing.T) {
 		Listen:        "127.0.0.1:0",
 		ObserveExport: func(time.Duration) { exports++ },
 		RecordRefused: func(n int) { refused += n },
-	}, func(context.Context, []*event.Event) error {
-		return errors.New("sink failed")
+	}, func(context.Context, string, *shred.Batch) (otlpcommon.SubmitBatchResult, error) {
+		return otlpcommon.SubmitBatchResult{}, errors.New("sink failed")
 	}, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	svc := logsService{receiver: r}
-	if _, err := svc.Export(t.Context(), testLogsRequest("")); err != nil {
+	resp, err := svc.Export(t.Context(), testLogsRequest(""))
+	if err != nil {
 		t.Fatal(err)
+	}
+	if resp.GetPartialSuccess().GetRejectedLogRecords() != 1 {
+		t.Fatalf("PartialSuccess.RejectedLogRecords = %d, want 1", resp.GetPartialSuccess().GetRejectedLogRecords())
 	}
 	if _, err := svc.Export(t.Context(), testLogsRequest("one")); status.Code(err) != codes.Internal {
 		t.Fatalf("sink error: %v", err)
@@ -98,7 +105,9 @@ func TestExportCountsEmptyRecordsSeparatelyFromSinkErrors(t *testing.T) {
 }
 
 func TestReceiver_TracesAndMetrics_AreUnimplemented(t *testing.T) {
-	r := startTestReceiver(t, func(context.Context, []*event.Event) error { return nil })
+	r := startTestReceiver(t, func(_ context.Context, _ string, b *shred.Batch) (otlpcommon.SubmitBatchResult, error) {
+		return otlpcommon.SubmitBatchResult{Accepted: b.Rows}, nil
+	})
 	conn := dialReceiver(t, r)
 	defer conn.Close()
 
@@ -112,7 +121,55 @@ func TestReceiver_TracesAndMetrics_AreUnimplemented(t *testing.T) {
 	}
 }
 
-func startTestReceiver(t *testing.T, submit SubmitFunc) *Receiver {
+func TestReceiver_ExportLogs_PartialSuccessAndPoolReleaseOnError(t *testing.T) {
+	var seen *shred.Batch
+	r := startTestReceiver(t, func(_ context.Context, _ string, b *shred.Batch) (otlpcommon.SubmitBatchResult, error) {
+		seen = b
+		if c := b.Lookup("fail", vec.KindString); c != nil && c.Count > 0 {
+			return otlpcommon.SubmitBatchResult{}, colstore.ErrClosed
+		}
+		return otlpcommon.SubmitBatchResult{Accepted: b.Rows - 1, Refused: 1, Reason: "records older than index retention"}, nil
+	})
+	conn := dialReceiver(t, r)
+	defer conn.Close()
+	client := logscollector.NewLogsServiceClient(conn)
+
+	resp, err := client.Export(context.Background(), &logscollector.ExportLogsServiceRequest{
+		ResourceLogs: []*logspb.ResourceLogs{{
+			ScopeLogs: []*logspb.ScopeLogs{{
+				LogRecords: []*logspb.LogRecord{
+					{Attributes: []*commonpb.KeyValue{{Key: "ok", Value: &commonpb.AnyValue{Value: &commonpb.AnyValue_StringValue{StringValue: "1"}}}}},
+					{Attributes: []*commonpb.KeyValue{{Key: "ok", Value: &commonpb.AnyValue{Value: &commonpb.AnyValue_StringValue{StringValue: "2"}}}}},
+					{},
+				},
+			}},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("Export partial success: %v", err)
+	}
+	if resp.GetPartialSuccess().GetRejectedLogRecords() != 2 {
+		t.Fatalf("RejectedLogRecords = %d, want 2", resp.GetPartialSuccess().GetRejectedLogRecords())
+	}
+
+	_, err = client.Export(context.Background(), &logscollector.ExportLogsServiceRequest{
+		ResourceLogs: []*logspb.ResourceLogs{{
+			ScopeLogs: []*logspb.ScopeLogs{{
+				LogRecords: []*logspb.LogRecord{
+					{Attributes: []*commonpb.KeyValue{{Key: "fail", Value: &commonpb.AnyValue{Value: &commonpb.AnyValue_StringValue{StringValue: "yes"}}}}},
+				},
+			}},
+		}},
+	})
+	if status.Code(err) != codes.Unavailable {
+		t.Fatalf("code = %v, want Unavailable (%v)", status.Code(err), err)
+	}
+	if seen == nil || seen.Rows != 0 {
+		t.Fatalf("expected batch to be reset and returned to pool on error, seen=%v", seen)
+	}
+}
+
+func startTestReceiver(t *testing.T, submit otlpcommon.SubmitBatchFunc) *Receiver {
 	t.Helper()
 	r, err := New(Config{Listen: "127.0.0.1:0"}, submit, nil, nil)
 	if err != nil {

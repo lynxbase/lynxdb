@@ -23,12 +23,14 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/auth"
 	"github.com/lynxbase/lynxdb/pkg/colstore"
 	"github.com/lynxbase/lynxdb/pkg/colstore/manifest"
+	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
 	"github.com/lynxbase/lynxdb/pkg/colstore/tier"
 	"github.com/lynxbase/lynxdb/pkg/config"
 	"github.com/lynxbase/lynxdb/pkg/database"
 	"github.com/lynxbase/lynxdb/pkg/event"
 	"github.com/lynxbase/lynxdb/pkg/ingest/limits"
 	"github.com/lynxbase/lynxdb/pkg/ingest/receiver/eshttp"
+	"github.com/lynxbase/lynxdb/pkg/ingest/receiver/otlpcommon"
 	"github.com/lynxbase/lynxdb/pkg/ingest/receiver/otlpgrpc"
 	"github.com/lynxbase/lynxdb/pkg/ingest/receiver/otlphttp"
 	"github.com/lynxbase/lynxdb/pkg/ingest/receiver/splunkhec"
@@ -362,7 +364,7 @@ func PrepareServer(cfg Config) (*Server, error) {
 		}
 		otlpReceiver, err := otlphttp.New(
 			otlpCfg,
-			s.submitOTLP,
+			s.submitOTLPBatch,
 			cfg.Logger,
 			promMetrics,
 		)
@@ -387,15 +389,15 @@ func PrepareServer(cfg Config) (*Server, error) {
 		}
 		otlpReceiver, err := otlpgrpc.New(
 			otlpCfg,
-			func(ctx context.Context, events []*event.Event) error {
-				err := s.submitOTLP(ctx, events)
+			func(ctx context.Context, index string, b *shred.Batch) (otlpcommon.SubmitBatchResult, error) {
+				res, err := s.submitOTLPBatch(ctx, index, b)
 				if errors.Is(err, database.ErrLowSpace) {
-					return status.Error(codes.Unavailable, database.ErrLowSpace.Error())
+					return otlpcommon.SubmitBatchResult{}, status.Error(codes.Unavailable, database.ErrLowSpace.Error())
 				}
 				if errors.Is(err, colstore.ErrIngestBufferFull) {
-					return status.Error(codes.ResourceExhausted, err.Error())
+					return otlpcommon.SubmitBatchResult{}, status.Error(codes.ResourceExhausted, err.Error())
 				}
-				return err
+				return res, err
 			},
 			cfg.Logger,
 			promMetrics,
@@ -984,8 +986,28 @@ func (s *Server) recordRefused(protocol, index string, count int) {
 
 func (s *Server) recordOTLPRefused(n int) { s.recordRefused("otlp", database.DefaultSource, n) }
 
-func (s *Server) submitOTLP(ctx context.Context, events []*event.Event) error {
-	return s.submitPipelineEvents(ctx, "otlp", events)
+func (s *Server) submitOTLPBatch(ctx context.Context, index string, b *shred.Batch) (otlpcommon.SubmitBatchResult, error) {
+	done, err := s.db.AppendBatch(ctx, index, b)
+	totals := done.IngestTotals(b.Bytes)
+	s.promMetrics.recordProtocol("otlp", totals)
+	if err != nil {
+		s.promMetrics.RecordIngestError()
+		if errors.Is(err, database.ErrLowSpace) {
+			return otlpcommon.SubmitBatchResult{}, database.ErrLowSpace
+		}
+		return otlpcommon.SubmitBatchResult{}, err
+	}
+	if done.Rows > 0 {
+		s.promMetrics.RecordIngest(int(done.Rows), 0)
+	}
+	res := otlpcommon.SubmitBatchResult{
+		Accepted: int(done.Rows),
+		Refused:  int(done.Expired + done.Rejected),
+	}
+	if done.Expired > 0 {
+		res.Reason = "records older than index retention"
+	}
+	return res, nil
 }
 
 // submitEvents adds decoded events to the indexes they name.

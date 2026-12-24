@@ -246,6 +246,37 @@ func TestMovePartitionAtomicityConcurrentQueriesAndIngest(t *testing.T) {
 	}
 }
 
+func TestMovePartitionRoundTripWithPinnedOldSnapshot(t *testing.T) {
+	t.Parallel()
+	hotDir := filepath.Join(t.TempDir(), "hot")
+	coldDir := filepath.Join(t.TempDir(), "cold")
+	s := openPartitionedStore(t, hotDir, coldDir, colstore.ColdOnMissingFail)
+	appendDayEvents(t, s, 1, 1, 200)
+	if err := s.Sync(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Hold a pre-move snapshot across BOTH hot -> cold_local and cold_local -> hot.
+	// Releasing it afterward must not unlink the newly moved hot part file.
+	pinned := s.Table().Snapshot()
+	if _, err := s.MovePartition(context.Background(), dayTime(1), manifest.LocationLocalCold); err != nil {
+		pinned.Release()
+		t.Fatalf("move hot -> cold_local: %v", err)
+	}
+	if _, err := s.MovePartition(context.Background(), dayTime(1), manifest.LocationLocal); err != nil {
+		pinned.Release()
+		t.Fatalf("move cold_local -> hot: %v", err)
+	}
+	pinned.Release()
+
+	if hotFiles := listPartFiles(t, hotDir); len(hotFiles) == 0 {
+		t.Fatalf("releasing old pre-move snapshot unlinked live hot part files")
+	}
+	if rows, _ := countRows(t, s); rows != 200 {
+		t.Fatalf("rows after round-trip = %d, want 200", rows)
+	}
+}
+
 func TestMovePartitionCrashBeforeAndAfterManifestCommit(t *testing.T) {
 	t.Parallel()
 	t.Run("crash_before_manifest_commit", func(t *testing.T) {

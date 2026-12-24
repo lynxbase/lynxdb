@@ -18,6 +18,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/colstore"
 	"github.com/lynxbase/lynxdb/pkg/colstore/manifest"
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
+	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
 	"github.com/lynxbase/lynxdb/pkg/colstore/tier"
 	"github.com/lynxbase/lynxdb/pkg/ir"
 	"github.com/lynxbase/lynxdb/pkg/mem"
@@ -110,6 +111,7 @@ type DB struct {
 	queryBusy        atomic.Pointer[func() bool]
 
 	retentionMu sync.RWMutex // retention passes exclude deletions and policy changes
+	closeMu     sync.Mutex   // serializes Close without holding mu across Store.Close
 	mu          sync.RWMutex
 	stores      map[string]*colstore.Store
 	settings    map[string]Settings
@@ -1066,6 +1068,45 @@ func (db *DB) AppendRowsContext(ctx context.Context, index string, lines []byte,
 	return done, err
 }
 
+// AppendBatchContext adds the rows of b to index, creating the index only when
+// at least one row survives retention.
+func (db *DB) AppendBatchContext(ctx context.Context, index string, b *shred.Batch) (colstore.Appended, error) {
+	if b == nil || b.Rows == 0 {
+		return colstore.Appended{}, nil
+	}
+	s, retention, err := db.forWrite(ctx, index)
+	if err != nil {
+		return colstore.Appended{Unprocessed: int64(b.Rows)}, err
+	}
+	var since int64
+	if retention > 0 {
+		since = time.Now().UnixNano() - int64(retention)
+	}
+	if s != nil {
+		done, err := s.AppendBatchContext(ctx, b, since)
+		s.RecordIngest(done.IngestTotals(b.Bytes))
+		return done, err
+	}
+
+	settings := storeSettings(db.cfg.Store)
+	var indexID string
+	defer func() { db.finishCreate(index, s, settings, indexID) }()
+	opts := settings.options(db.cfg.Store)
+	rows := min(b.Rows, len(b.Times))
+	live, expired := opts.CountLiveRows(b.Times[:rows], since)
+	if live == 0 {
+		return colstore.Appended{Expired: expired}, nil
+	}
+	s, settings, indexID, err = db.create(index, settings, nil)
+	if err != nil {
+		return colstore.Appended{Unprocessed: int64(b.Rows)}, err
+	}
+	done, err := s.AppendBatchContext(ctx, b, since)
+	s.RecordIngest(done.IngestTotals(b.Bytes))
+
+	return done, err
+}
+
 // RecordIngest attributes events refused before admission to an existing
 // index. Refusals alone never create an index.
 func (db *DB) RecordIngest(index string, totals colstore.IngestTotals) {
@@ -1625,6 +1666,9 @@ func (db *DB) Drop(index string) (bool, error) {
 
 // Close makes the appended events durable and closes every index.
 func (db *DB) Close() error {
+	db.closeMu.Lock()
+	defer db.closeMu.Unlock()
+
 	db.mu.Lock()
 	if db.closed {
 		db.mu.Unlock()

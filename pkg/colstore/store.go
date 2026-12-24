@@ -19,6 +19,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
 	"github.com/lynxbase/lynxdb/pkg/mem"
 	"github.com/lynxbase/lynxdb/pkg/objstore"
+	"github.com/lynxbase/lynxdb/pkg/vec"
 )
 
 // WriteObserver receives one observation per committed buffer flush or
@@ -778,6 +779,216 @@ func (o *StoreOptions) FirstRow(lines []byte, at int64, in Intake) ([]byte, Appe
 	}
 
 	return lines, skipped
+}
+
+// CountLiveRows counts how many row timestamps survive the partition cutoff
+// implied by since and how many are expired.
+func (o *StoreOptions) CountLiveRows(times []int64, since int64) (live, expired int64) {
+	cutoff := o.partitionStart(since)
+	if cutoff == 0 {
+		return int64(len(times)), 0
+	}
+	for _, t := range times {
+		if t < cutoff {
+			expired++
+		} else {
+			live++
+		}
+	}
+	return live, expired
+}
+
+// AppendBatch buffers the rows of a pre-shredded batch, dropping rows older
+// than the partition cutoff implied by since. ReadSnapshot sees the rows on
+// return. The caller retains ownership of src.
+func (s *Store) AppendBatch(src *shred.Batch, since int64) (Appended, error) {
+	return s.AppendBatchContext(context.Background(), src, since)
+}
+
+// AppendBatchContext is AppendBatch honoring ctx cancellation while waiting
+// for buffer room or shared IngestBudget headroom.
+func (s *Store) AppendBatchContext(ctx context.Context, src *shred.Batch, since int64) (done Appended, err error) {
+	if src == nil || src.Rows == 0 {
+		return Appended{}, nil
+	}
+	rows := min(src.Rows, len(src.Times))
+	if rows == 0 {
+		return Appended{}, nil
+	}
+	cutoff := s.opts.partitionStart(since)
+	pos := 0
+	defer func() {
+		if v := recover(); v != nil {
+			err = panicerr.New(v)
+			done.Unprocessed = countLiveRows(src.Times[pos:rows], cutoff)
+		}
+	}()
+	s.appending.RLock()
+	defer s.appending.RUnlock()
+	if s.closed.Load() {
+		done.Unprocessed = countLiveRows(src.Times[:rows], cutoff)
+		return done, ErrClosed
+	}
+	if failure := s.sortErr.Load(); failure != nil {
+		done.Unprocessed = countLiveRows(src.Times[:rows], cutoff)
+		return done, *failure
+	}
+	totalBytes := effectiveBatchBytes(src)
+	budget := s.opts.IngestBudget
+	for pos < rows {
+		if cutoff != 0 {
+			for pos < rows && src.Times[pos] < cutoff {
+				done.Expired++
+				pos++
+			}
+			if pos >= rows {
+				break
+			}
+		}
+		room := s.room()
+		if room <= 0 {
+			if err := s.makeRoom(ctx); err != nil {
+				done.Unprocessed = countLiveRows(src.Times[pos:rows], cutoff)
+				return done, err
+			}
+
+			continue
+		}
+		maxPiece := int64(appendPiece)
+		if budget != nil {
+			if lim := budget.Limit(); lim > 0 {
+				maxPiece = min(maxPiece, max(int64(1), lim/(2*ingestMemoryFactor)))
+			}
+		}
+		limit := min(room, maxPiece)
+		var end, pieceBytes int
+		if pos == 0 && int64(totalBytes) <= limit {
+			end = rows
+			pieceBytes = totalBytes
+		} else {
+			avgRow := max(1, totalBytes/rows)
+			takeRows := max(1, int(limit)/avgRow)
+			end = min(rows, pos+takeRows)
+			pieceBytes = max(1, int(int64(totalBytes)*int64(end-pos)/int64(rows)))
+		}
+		var cost int64
+		if budget != nil {
+			cost = estimateIngestBytes(pieceBytes)
+			var stopCh <-chan struct{}
+			if done.Rows == 0 && done.Expired == 0 {
+				stopCh = s.closingCh
+			}
+			if err := budget.reserve(ctx, stopCh, s.opts.StoreID, cost); err != nil {
+				done.Unprocessed = countLiveRows(src.Times[pos:rows], cutoff)
+				return done, err
+			}
+		}
+		taken := s.appendBatchPiece(src, pos, end, cutoff, pieceBytes, cost)
+		done.Rows += taken.Rows
+		done.Expired += taken.Expired
+		pos = end
+	}
+	if s.flushDue() {
+		s.askFlush()
+	}
+
+	return done, nil
+}
+
+func countLiveRows(times []int64, cutoff int64) int64 {
+	if cutoff == 0 {
+		return int64(len(times))
+	}
+	var live int64
+	for _, t := range times {
+		if t >= cutoff {
+			live++
+		}
+	}
+	return live
+}
+
+func effectiveBatchBytes(src *shred.Batch) int {
+	if src.Bytes > 0 {
+		return src.Bytes
+	}
+	est := src.Rows * 16
+	for _, c := range src.Columns() {
+		if c.Count == 0 {
+			continue
+		}
+		switch c.Kind {
+		case vec.KindBool:
+			est += len(c.Bools)
+		case vec.KindInt:
+			est += len(c.Ints) * 8
+		case vec.KindFloat:
+			est += len(c.Floats) * 8
+		case vec.KindString, vec.KindVariant:
+			est += len(c.Data)
+		}
+	}
+	return max(src.Rows, est)
+}
+
+func (s *Store) appendBatchPiece(src *shred.Batch, from, to int, cutoff int64, pieceBytes int, cost int64) Appended {
+	sh := s.acquireShard()
+	defer sh.mu.Unlock()
+	if sh.batch == nil {
+		sh.batch = s.spare.take(s.shredOptions(), s.opts.IngestBudget)
+		sh.batch.Reserve(sh.sizes)
+	}
+	before, size := sh.batch.Rows, sh.batch.Bytes
+	copied := false
+	defer func() {
+		if !copied {
+			kept := shred.NewBatch(s.shredOptions())
+			sh.batch.CopyRows(kept, 0, before)
+			kept.Bytes = size
+			sh.batch = kept
+			s.opts.IngestBudget.Release(cost)
+		}
+	}()
+	var expired int64
+	if cutoff == 0 {
+		src.CopyRows(sh.batch, from, to)
+	} else {
+		runStart := -1
+		for i := from; i < to; i++ {
+			if src.Times[i] < cutoff {
+				if runStart >= 0 {
+					src.CopyRows(sh.batch, runStart, i)
+					runStart = -1
+				}
+				expired++
+			} else if runStart < 0 {
+				runStart = i
+			}
+		}
+		if runStart >= 0 {
+			src.CopyRows(sh.batch, runStart, to)
+		}
+	}
+	copied = true
+	added := int64(sh.batch.Rows - before)
+	if added > 0 {
+		if sh.batch.Bytes == size {
+			sh.batch.Bytes += pieceBytes
+		}
+		if sh.buffered == 0 {
+			sh.since = time.Now()
+		}
+		sh.events.addTimes(sh.batch.Times[before:])
+		sh.events.Bytes = int64(sh.batch.Bytes)
+		sh.buffered += pieceBytes
+		sh.reserved += cost
+		s.buffered.Add(int64(pieceBytes))
+		s.appended.Add(1)
+	} else if cost > 0 {
+		s.opts.IngestBudget.Release(cost)
+	}
+
+	return Appended{Rows: added, Expired: expired}
 }
 
 // AppendRows buffers the documents of lines, one per line, that arrived at

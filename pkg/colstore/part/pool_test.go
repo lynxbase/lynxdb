@@ -102,7 +102,11 @@ func holdsPointers(t reflect.Type) bool {
 // arrays, constants and numbers.
 func TestPooledWriterBuffersHoldNoBatch(t *testing.T) {
 	t.Parallel()
-	w := NewWriter(new(bytes.Buffer), Options{})
+	// Start with fresh buffers instead of borrowing from the global writerPool,
+	// where a concurrent large-part test can leave buffers near maxWriterBytes.
+	w := &Writer{ids: make(map[string]uint32, 64), writerBuffers: new(writerBuffers)}
+	w.addStr = w.hashTokens
+	w.Reset(new(bytes.Buffer), Options{})
 	smallPages(w)
 	var spans []memSpan
 	seen := map[uintptr]bool{}

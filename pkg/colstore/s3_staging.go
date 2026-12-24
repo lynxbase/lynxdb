@@ -596,7 +596,7 @@ func (q *s3StagingQueue) drainItem(ctx context.Context, it *stagedItem) error {
 	d.live[remoteHandle] = remoteRef
 	delete(d.live, it.handle)
 	d.retiredMu.Lock()
-	d.retired[retiredKey{name: oldRef.name, loc: oldRef.loc}] = struct{}{}
+	d.retired[retiredKey{name: oldRef.name, loc: oldRef.loc}] = oldRef
 	d.retiredMu.Unlock()
 
 	if err := d.table.Apply([]*Handle{remoteHandle}, []*Handle{it.handle}); err != nil {
@@ -832,7 +832,7 @@ func (d *Dir) commitS3(add []*PartFile, remove []*Handle, publish func(add, remo
 	for _, h := range remove {
 		ref := d.live[h]
 		if ref.loc != manifest.LocationS3 {
-			d.retired[retiredKey{name: ref.name, loc: ref.loc}] = struct{}{}
+			d.retired[retiredKey{name: ref.name, loc: ref.loc}] = ref
 		}
 		delete(d.live, h)
 		if ref.staged && d.staging != nil {
@@ -1004,7 +1004,7 @@ func (d *Dir) CommitS3Offload(
 	for _, h := range old {
 		ref := d.live[h]
 		if ref.loc != manifest.LocationS3 {
-			d.retired[retiredKey{name: ref.name, loc: ref.loc}] = struct{}{}
+			d.retired[retiredKey{name: ref.name, loc: ref.loc}] = ref
 		}
 		delete(d.live, h)
 	}

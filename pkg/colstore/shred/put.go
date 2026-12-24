@@ -15,6 +15,9 @@ import (
 // gives a row's values to several fields before it moves on; AppendRows
 // then adds the rows.
 
+// Path returns the flattened path name of f.
+func (f *Field) Path() string { return f.path }
+
 // FieldOf returns the field of path, or nil when the batch holds as many
 // paths as its options allow and path is not one of them.
 func (b *Batch) FieldOf(path []byte) *Field {
@@ -28,42 +31,80 @@ func (b *Batch) FieldOf(path []byte) *Field {
 	return b.field(string(path))
 }
 
+// FieldOfString returns the field of path, or nil when the batch holds as many
+// paths as its options allow and path is not one of them.
+func (b *Batch) FieldOfString(path string) *Field {
+	if f := b.paths[path]; f != nil {
+		return f
+	}
+	if len(b.paths) >= b.opts.MaxColumns {
+		return nil
+	}
+
+	return b.field(path)
+}
+
+// Holds reports whether row already holds a value of f in the current NextRow
+// sequence.
+func (b *Batch) Holds(f *Field, row int) bool { return b.holds(f, row) }
+
 // NextRow starts the values of another row.
 func (b *Batch) NextRow() { b.seq++ }
+
+// PutNull appends a null.
+func (b *Batch) PutNull(f *Field, row int) {
+	if b.holds(f, row) {
+		b.gatherNull(f, row)
+		return
+	}
+	b.putAt(f, vec.KindNull, row)
+}
+
+//go:noinline
+func (b *Batch) gatherNull(f *Field, row int) {
+	vc := b.gather(f, row)
+	vc.Data = variant.AppendNull(vc.Data)
+	closeArray(vc)
+}
 
 // PutInt appends an integer.
 func (b *Batch) PutInt(f *Field, row int, v int64) {
 	if b.holds(f, row) {
-		vc := b.gather(f, row)
-		vc.Data = variant.AppendInt(vc.Data, v)
-		closeArray(vc)
-
+		b.gatherInt(f, row, v)
 		return
 	}
 	c := b.putAt(f, vec.KindInt, row)
 	c.Ints = append(c.Ints, v)
 }
 
+//go:noinline
+func (b *Batch) gatherInt(f *Field, row int, v int64) {
+	vc := b.gather(f, row)
+	vc.Data = variant.AppendInt(vc.Data, v)
+	closeArray(vc)
+}
+
 // PutFloat appends a float.
 func (b *Batch) PutFloat(f *Field, row int, v float64) {
 	if b.holds(f, row) {
-		vc := b.gather(f, row)
-		vc.Data = variant.AppendFloat(vc.Data, v)
-		closeArray(vc)
-
+		b.gatherFloat(f, row, v)
 		return
 	}
 	c := b.putAt(f, vec.KindFloat, row)
 	c.Floats = append(c.Floats, v)
 }
 
+//go:noinline
+func (b *Batch) gatherFloat(f *Field, row int, v float64) {
+	vc := b.gather(f, row)
+	vc.Data = variant.AppendFloat(vc.Data, v)
+	closeArray(vc)
+}
+
 // PutBool appends a boolean.
 func (b *Batch) PutBool(f *Field, row int, v bool) {
 	if b.holds(f, row) {
-		vc := b.gather(f, row)
-		vc.Data = variant.AppendBool(vc.Data, v)
-		closeArray(vc)
-
+		b.gatherBool(f, row, v)
 		return
 	}
 	bit := uint8(0)
@@ -74,13 +115,17 @@ func (b *Batch) PutBool(f *Field, row int, v bool) {
 	c.Bools = append(c.Bools, bit)
 }
 
+//go:noinline
+func (b *Batch) gatherBool(f *Field, row int, v bool) {
+	vc := b.gather(f, row)
+	vc.Data = variant.AppendBool(vc.Data, v)
+	closeArray(vc)
+}
+
 // PutString appends a string.
 func (b *Batch) PutString(f *Field, row int, s []byte) {
 	if b.holds(f, row) {
-		vc := b.gather(f, row)
-		vc.Data = variant.AppendString(vc.Data, s)
-		closeArray(vc)
-
+		b.gatherString(f, row, s)
 		return
 	}
 	c := b.putAt(f, vec.KindString, row)
@@ -88,18 +133,47 @@ func (b *Batch) PutString(f *Field, row int, s []byte) {
 	c.Ends = append(c.Ends, uint32(len(c.Data)))
 }
 
+//go:noinline
+func (b *Batch) gatherString(f *Field, row int, s []byte) {
+	vc := b.gather(f, row)
+	vc.Data = variant.AppendString(vc.Data, s)
+	closeArray(vc)
+}
+
+// PutStr appends a string without converting it to a byte slice.
+func (b *Batch) PutStr(f *Field, row int, s string) {
+	if b.holds(f, row) {
+		b.gatherStr(f, row, s)
+		return
+	}
+	c := b.putAt(f, vec.KindString, row)
+	c.Data = append(c.Data, s...)
+	c.Ends = append(c.Ends, uint32(len(c.Data)))
+}
+
+//go:noinline
+func (b *Batch) gatherStr(f *Field, row int, s string) {
+	vc := b.gather(f, row)
+	vc.Data = variant.AppendStr(vc.Data, s)
+	closeArray(vc)
+}
+
 // PutVariant appends a value in the encoding of package variant.
 func (b *Batch) PutVariant(f *Field, row int, v []byte) {
 	if b.holds(f, row) {
-		vc := b.gather(f, row)
-		vc.Data = append(vc.Data, v...)
-		closeArray(vc)
-
+		b.gatherVariant(f, row, v)
 		return
 	}
 	c := b.putAt(f, vec.KindVariant, row)
 	c.Data = append(c.Data, v...)
 	c.Ends = append(c.Ends, uint32(len(c.Data)))
+}
+
+//go:noinline
+func (b *Batch) gatherVariant(f *Field, row int, v []byte) {
+	vc := b.gather(f, row)
+	vc.Data = append(vc.Data, v...)
+	closeArray(vc)
 }
 
 // PutRest keeps a member that has no field of its own, for want of room, in
@@ -109,6 +183,35 @@ func (b *Batch) PutRest(row int, path, v []byte) {
 	b.restLater = variant.AppendKey(b.restLater, path)
 	b.restLater = append(b.restLater, v...)
 	b.restEntries = append(b.restEntries, restEntry{row: int32(row), end: uint32(len(b.restLater))})
+}
+
+// PutRestStr is PutRest for a string path without converting it to a byte slice.
+func (b *Batch) PutRestStr(row int, path string, v []byte) {
+	b.restLater = variant.AppendKeyStr(b.restLater, path)
+	b.restLater = append(b.restLater, v...)
+	b.restEntries = append(b.restEntries, restEntry{row: int32(row), end: uint32(len(b.restLater))})
+}
+
+// RollbackRow removes values placed on an uncommitted row via the Put methods.
+func (b *Batch) RollbackRow(row int) {
+	target := int32(row)
+	for _, c := range b.cols {
+		if c.lastRow == target {
+			c.pop()
+		}
+	}
+	n := len(b.restEntries)
+	for n > 0 && b.restEntries[n-1].row == target {
+		n--
+	}
+	if n != len(b.restEntries) {
+		b.restEntries = b.restEntries[:n]
+		if n == 0 {
+			b.restLater = b.restLater[:0]
+		} else {
+			b.restLater = b.restLater[:b.restEntries[n-1].end]
+		}
+	}
 }
 
 type restEntry struct {
