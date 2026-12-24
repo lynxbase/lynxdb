@@ -135,6 +135,79 @@ type Store interface {
 	Close() error
 }
 
+// ObjectGetter is an optional extension implemented by stores that support
+// single-RTT whole-object reads without a preceding Head request.
+type ObjectGetter interface {
+	Get(ctx context.Context, key string, opts GetOptions) ([]byte, ObjectMeta, error)
+}
+
+// PrefixLister is an optional extension implemented by stores that support
+// lexicographical StartAfter pagination (S3 ListObjectsV2 start-after).
+type PrefixLister interface {
+	ListAfter(ctx context.Context, prefix, startAfter string, fn func(ObjectMeta) error) error
+}
+
+// BatchDeleter is an optional extension implemented by stores that support
+// batched multi-object deletion (S3 DeleteObjects, up to 1,000 keys/request).
+type BatchDeleter interface {
+	DeleteBatch(ctx context.Context, keys []string) error
+}
+
+// GetObject reads the entire object at key. Stores implementing ObjectGetter
+// serve this in a single request; others fall back to Head plus GetRange.
+func GetObject(ctx context.Context, store Store, key string, opts GetOptions) ([]byte, ObjectMeta, error) {
+	if og, ok := store.(ObjectGetter); ok {
+		return og.Get(ctx, key, opts)
+	}
+	meta, err := store.Head(ctx, key)
+	if err != nil {
+		return nil, ObjectMeta{}, err
+	}
+	if meta.Size == 0 {
+		return nil, meta, nil
+	}
+	buf := make([]byte, meta.Size)
+	n, err := store.GetRange(ctx, key, ByteRange{Offset: 0, Length: meta.Size}, buf, opts)
+	if err != nil {
+		return nil, ObjectMeta{}, err
+	}
+
+	return buf[:n], meta, nil
+}
+
+// ListAfter iterates over keys matching prefix strictly greater than startAfter.
+// Stores implementing PrefixLister pass startAfter natively; others filter List.
+func ListAfter(ctx context.Context, store Store, prefix, startAfter string, fn func(ObjectMeta) error) error {
+	if pl, ok := store.(PrefixLister); ok {
+		return pl.ListAfter(ctx, prefix, startAfter, fn)
+	}
+
+	return store.List(ctx, prefix, func(meta ObjectMeta) error {
+		if startAfter != "" && meta.Key <= startAfter {
+			return nil
+		}
+
+		return fn(meta)
+	})
+}
+
+// DeleteBatch removes keys idempotently using batch deletion when supported.
+func DeleteBatch(ctx context.Context, store Store, keys []string) error {
+	if len(keys) == 0 {
+		return nil
+	}
+	if bd, ok := store.(BatchDeleter); ok {
+		return bd.DeleteBatch(ctx, keys)
+	}
+	for _, k := range keys {
+		if err := store.Delete(ctx, k); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
 // NormalizeETag strips optional weak prefix and surrounding ASCII double quotes
 // so ETag values round-trip cleanly between HTTP headers, XML responses, and
 // conditional If-Match calls.

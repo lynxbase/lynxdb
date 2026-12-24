@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -23,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lynxbase/lynxdb/pkg/colstore/manifest"
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
 	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
 	"github.com/lynxbase/lynxdb/pkg/vec"
@@ -827,7 +827,7 @@ func (m *killModel) check(t *testing.T, cfg killConfig, r killReport, rng *rand.
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		t.Fatal(err)
 	}
-	named, _, valid, err := parseManifest(log)
+	msnap, _, valid, err := manifest.ParseLog(log)
 	if err != nil {
 		t.Fatalf("the manifest a kill left: %v", err)
 	}
@@ -835,12 +835,16 @@ func (m *killModel) check(t *testing.T, cfg killConfig, r killReport, rng *rand.
 		stats.TornRecords++
 	}
 	if valid > 0 {
-		if first := binary.LittleEndian.Uint32(log[4:]); first != m.first {
+		if first := manifest.HeaderCRC(log[:valid]); first != m.first {
 			if m.first != 0 {
 				stats.Rewrites++
 			}
 			m.first = first
 		}
+	}
+	named := make(map[string]struct{}, len(msnap.Parts))
+	for _, pe := range msnap.Parts {
+		named[pe.Key] = struct{}{}
 	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {

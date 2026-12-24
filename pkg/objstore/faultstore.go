@@ -15,6 +15,7 @@ import (
 type Op string
 
 const (
+	OpGet      Op = "get"
 	OpGetRange Op = "get_range"
 	OpPut      Op = "put"
 	OpHead     Op = "head"
@@ -26,7 +27,8 @@ const (
 type FaultAction struct {
 	Delay       time.Duration // Optional artificial latency before running or failing
 	Err         error         // If non-nil, fail the operation immediately with Err
-	CorruptByte bool          // If true on OpGetRange, flip the first byte after reading
+	AfterErr    error         // If non-nil on OpPut, execute inner write first then return AfterErr (lost-success injection)
+	CorruptByte bool          // If true on OpGet/OpGetRange, flip the first byte after reading
 	ShortBytes  int           // If > 0 on OpGetRange, truncate read to ShortBytes and return ErrShortRead
 }
 
@@ -132,6 +134,48 @@ func (f *FaultStore) eval(ctx context.Context, op Op, key string, seq int64) (Fa
 	return act, nil
 }
 
+// Get delegates whole-object reads to the wrapped Store unless intercepted.
+func (f *FaultStore) Get(ctx context.Context, key string, opts GetOptions) ([]byte, ObjectMeta, error) {
+	seq := f.gets.Add(1) - 1
+	innerMetrics := f.innerProvidesMetrics()
+	start := time.Now()
+	if !innerMetrics {
+		f.metrics.BeginOp(StoreOpGetRange)
+	}
+
+	act, err := f.eval(ctx, OpGet, key, seq)
+	if err != nil {
+		waitNS := time.Since(start).Nanoseconds()
+		if innerMetrics {
+			f.metrics.BeginOp(StoreOpGetRange)
+		}
+		f.metrics.EndOp(StoreOpGetRange, SizeClassLE256K, waitNS)
+		f.metrics.RecordGet(opts.Class, getStatusFromErr(err), 0)
+		IOStatsFrom(ctx).AddWaitNS(waitNS)
+
+		return nil, ObjectMeta{}, err
+	}
+
+	data, meta, err := GetObject(ctx, f.inner, key, opts)
+	if err != nil {
+		if !innerMetrics {
+			f.metrics.EndOp(StoreOpGetRange, SizeClassLE256K, time.Since(start).Nanoseconds())
+			f.metrics.RecordGet(opts.Class, getStatusFromErr(err), 0)
+		}
+
+		return nil, ObjectMeta{}, err
+	}
+	if act.CorruptByte && len(data) > 0 {
+		data[0] ^= 0xff
+	}
+	if !innerMetrics {
+		f.metrics.EndOp(StoreOpGetRange, SizeClassForBytes(int64(len(data))), time.Since(start).Nanoseconds())
+		f.metrics.RecordGet(opts.Class, GetStatusOK, int64(len(data)))
+	}
+
+	return data, meta, nil
+}
+
 // GetRange delegates to the wrapped Store unless intercepted by the active FaultHook.
 func (f *FaultStore) GetRange(ctx context.Context, key string, r ByteRange, dst []byte, opts GetOptions) (int, error) {
 	seq := f.gets.Add(1) - 1
@@ -202,7 +246,8 @@ func (f *FaultStore) Put(ctx context.Context, key string, body io.Reader, opts P
 	if !innerMetrics {
 		f.metrics.BeginOp(StoreOpPut)
 	}
-	if _, err := f.eval(ctx, OpPut, key, seq); err != nil {
+	act, err := f.eval(ctx, OpPut, key, seq)
+	if err != nil {
 		if innerMetrics {
 			f.metrics.BeginOp(StoreOpPut)
 		}
@@ -218,6 +263,9 @@ func (f *FaultStore) Put(ctx context.Context, key string, body io.Reader, opts P
 		}
 		f.metrics.EndOp(StoreOpPut, SizeClassForBytes(sz), time.Since(start).Nanoseconds())
 	}
+	if err == nil && act.AfterErr != nil {
+		return ObjectMeta{}, act.AfterErr
+	}
 
 	return meta, err
 }
@@ -230,7 +278,8 @@ func (f *FaultStore) PutIfNoneMatch(ctx context.Context, key string, body io.Rea
 	if !innerMetrics {
 		f.metrics.BeginOp(StoreOpPut)
 	}
-	if _, err := f.eval(ctx, OpPut, key, seq); err != nil {
+	act, err := f.eval(ctx, OpPut, key, seq)
+	if err != nil {
 		if innerMetrics {
 			f.metrics.BeginOp(StoreOpPut)
 		}
@@ -246,6 +295,9 @@ func (f *FaultStore) PutIfNoneMatch(ctx context.Context, key string, body io.Rea
 		}
 		f.metrics.EndOp(StoreOpPut, SizeClassForBytes(sz), time.Since(start).Nanoseconds())
 	}
+	if err == nil && act.AfterErr != nil {
+		return ObjectMeta{}, act.AfterErr
+	}
 
 	return meta, err
 }
@@ -258,7 +310,8 @@ func (f *FaultStore) PutIfMatch(ctx context.Context, key string, etag string, bo
 	if !innerMetrics {
 		f.metrics.BeginOp(StoreOpPut)
 	}
-	if _, err := f.eval(ctx, OpPut, key, seq); err != nil {
+	act, err := f.eval(ctx, OpPut, key, seq)
+	if err != nil {
 		if innerMetrics {
 			f.metrics.BeginOp(StoreOpPut)
 		}
@@ -273,6 +326,9 @@ func (f *FaultStore) PutIfMatch(ctx context.Context, key string, etag string, bo
 			sz = opts.ContentLength
 		}
 		f.metrics.EndOp(StoreOpPut, SizeClassForBytes(sz), time.Since(start).Nanoseconds())
+	}
+	if err == nil && act.AfterErr != nil {
+		return ObjectMeta{}, act.AfterErr
 	}
 
 	return meta, err
@@ -326,6 +382,30 @@ func (f *FaultStore) List(ctx context.Context, prefix string, fn func(ObjectMeta
 	return err
 }
 
+// ListAfter delegates StartAfter prefix listing to the wrapped Store.
+func (f *FaultStore) ListAfter(ctx context.Context, prefix, startAfter string, fn func(ObjectMeta) error) error {
+	seq := f.lists.Add(1) - 1
+	innerMetrics := f.innerProvidesMetrics()
+	start := time.Now()
+	if !innerMetrics {
+		f.metrics.BeginOp(StoreOpList)
+	}
+	if _, err := f.eval(ctx, OpList, prefix, seq); err != nil {
+		if innerMetrics {
+			f.metrics.BeginOp(StoreOpList)
+		}
+		f.metrics.EndOp(StoreOpList, SizeClassLE256K, time.Since(start).Nanoseconds())
+
+		return err
+	}
+	err := ListAfter(ctx, f.inner, prefix, startAfter, fn)
+	if !innerMetrics {
+		f.metrics.EndOp(StoreOpList, SizeClassLE256K, time.Since(start).Nanoseconds())
+	}
+
+	return err
+}
+
 // Delete delegates object deletion to the wrapped Store.
 func (f *FaultStore) Delete(ctx context.Context, key string) error {
 	seq := f.deletes.Add(1) - 1
@@ -343,6 +423,33 @@ func (f *FaultStore) Delete(ctx context.Context, key string) error {
 		return err
 	}
 	err := f.inner.Delete(ctx, key)
+	if !innerMetrics {
+		f.metrics.EndOp(StoreOpDelete, SizeClassLE256K, time.Since(start).Nanoseconds())
+	}
+
+	return err
+}
+
+// DeleteBatch delegates batched deletion to the wrapped Store.
+func (f *FaultStore) DeleteBatch(ctx context.Context, keys []string) error {
+	if len(keys) == 0 {
+		return nil
+	}
+	seq := f.deletes.Add(1) - 1
+	innerMetrics := f.innerProvidesMetrics()
+	start := time.Now()
+	if !innerMetrics {
+		f.metrics.BeginOp(StoreOpDelete)
+	}
+	if _, err := f.eval(ctx, OpDelete, keys[0], seq); err != nil {
+		if innerMetrics {
+			f.metrics.BeginOp(StoreOpDelete)
+		}
+		f.metrics.EndOp(StoreOpDelete, SizeClassLE256K, time.Since(start).Nanoseconds())
+
+		return err
+	}
+	err := DeleteBatch(ctx, f.inner, keys)
 	if !innerMetrics {
 		f.metrics.EndOp(StoreOpDelete, SizeClassLE256K, time.Since(start).Nanoseconds())
 	}

@@ -16,6 +16,7 @@ import (
 	"github.com/lynxbase/lynxdb/internal/panicerr"
 	"github.com/lynxbase/lynxdb/pkg/colstore"
 	"github.com/lynxbase/lynxdb/pkg/colstore/exec"
+	"github.com/lynxbase/lynxdb/pkg/colstore/manifest"
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
 	"github.com/lynxbase/lynxdb/pkg/engine/columnar"
 	"github.com/lynxbase/lynxdb/pkg/ir"
@@ -63,6 +64,9 @@ type Config struct {
 	// MergeWorkers sets the explicit server-wide background merge worker cap
 	// across all indexes. Zero enables automatic adaptive pacing.
 	MergeWorkers int
+	// Catalog optionally binds index creation, deletion, and settings updates
+	// to an S3 CAS catalog assigning immutable ULID index_id directories.
+	Catalog *manifest.S3Catalog
 	// MaxQueryWorkers caps per-query scan parallelism. Zero uses GOMAXPROCS
 	// when idle and 3/4 of GOMAXPROCS under active ingest pressure.
 	MaxQueryWorkers int
@@ -213,7 +217,7 @@ func Open(cfg Config) (*DB, error) {
 	if cachePool != nil {
 		cachePool.SetEvictor(mem.ChainEvictor(cachePool.Evictor(), db.resultCache))
 	}
-	core, err := columnar.Open(columnar.Config{Dir: cfg.Dir, Retention: cfg.Retention, MaxIndexes: cfg.MaxIndexes, MergeWorkers: cfg.MergeWorkers, MaxQueryWorkers: cfg.MaxQueryWorkers, OnDamagedIndex: func(name string, err error) {
+	core, err := columnar.Open(columnar.Config{Dir: cfg.Dir, Retention: cfg.Retention, MaxIndexes: cfg.MaxIndexes, MergeWorkers: cfg.MergeWorkers, MaxQueryWorkers: cfg.MaxQueryWorkers, Catalog: cfg.Catalog, OnDamagedIndex: func(name string, err error) {
 		cfg.Logger.Error("index unavailable at startup", "index", name, "error", err)
 	}, Store: colstore.StoreOptions{
 		WriteObserver: cfg.WriteObserver,

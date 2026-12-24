@@ -6,6 +6,7 @@ type Health struct {
 	LowSpace, SpaceUnknown bool
 	IndexUnavailable       bool
 	WriteFailed            bool
+	WriterFenced           bool
 	RetentionFailed        bool
 	MergesBehind           bool
 }
@@ -18,6 +19,7 @@ func (db *DB) Health() Health {
 	h.SpaceUnknown = db.spaceUnknown.Load()
 	h.IndexUnavailable = db.core.HasUnavailableIndexes()
 	h.WriteFailed, h.MergesBehind = db.core.WriteHealth()
+	h.WriterFenced = db.core.WriterFenced()
 	h.RetentionFailed = db.RetentionStats().LastFailed
 
 	return h

@@ -26,6 +26,7 @@ const (
 	ErrCodeMergeMemoryLimit    ErrorCode = "MERGE_MEMORY_LIMIT"
 	ErrCodeStartingUp          ErrorCode = "STARTING_UP"
 	ErrCodeShuttingDown        ErrorCode = "SHUTTING_DOWN"
+	ErrCodeWriterFenced        ErrorCode = "WRITER_FENCED"
 	ErrCodeAuthRequired        ErrorCode = "AUTH_REQUIRED"
 	ErrCodeInvalidToken        ErrorCode = "INVALID_TOKEN"
 	ErrCodeForbidden           ErrorCode = "FORBIDDEN"

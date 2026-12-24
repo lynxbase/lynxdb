@@ -10,6 +10,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/lynxbase/lynxdb/pkg/colstore/manifest"
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
 	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
 )
@@ -196,13 +197,21 @@ func TestDirRecoversFromInterruptedWrites(t *testing.T) {
 		t.Fatal(err)
 	}
 	// A manifest record cut short by the crash.
-	manifest := filepath.Join(path, manifestName)
-	whole, err := os.ReadFile(manifest)
+	manifestFile := filepath.Join(path, manifestName)
+	whole, err := os.ReadFile(manifestFile)
 	if err != nil {
 		t.Fatal(err)
 	}
-	torn := appendRecord(nil, []string{unlisted.name}, []PartMeta{{}}, nil)
-	if err := os.WriteFile(manifest, append(append([]byte(nil), whole...), torn[:len(torn)-3]...), 0o644); err != nil {
+	tornRec := manifest.DeltaRecord{
+		Seq:       2,
+		ParentSeq: 1,
+		Add:       []manifest.PartEntry{{Key: unlisted.name}},
+	}
+	torn, err := manifest.EncodeRecord(nil, &tornRec, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(manifestFile, append(append([]byte(nil), whole...), torn[:len(torn)-3]...), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -216,7 +225,7 @@ func TestDirRecoversFromInterruptedWrites(t *testing.T) {
 	if got := partFiles(t, path); len(got) != 1 {
 		t.Fatalf("leftover files survived recovery: %v", got)
 	}
-	if after, _ := os.ReadFile(manifest); string(after) != string(whole) {
+	if after, _ := os.ReadFile(manifestFile); string(after) != string(whole) {
 		t.Fatal("the torn manifest record was not cut off")
 	}
 	if _, err := d.Commit([]*PartFile{writePartFile(t, d, 300, 100, "more")}, nil); err != nil {
@@ -264,7 +273,7 @@ func TestDirRewritesLongManifest(t *testing.T) {
 		last = hs[1:]
 	}
 	info, err := os.Stat(filepath.Join(path, manifestName))
-	if err != nil || info.Size() > 2048 {
+	if err != nil || info.Size() > 8192 {
 		t.Fatalf("manifest was not compacted: %v bytes, %v", info.Size(), err)
 	}
 	if err := d.Close(); err != nil {

@@ -264,3 +264,56 @@ func (a *atomicMax) max() int {
 
 	return a.hi
 }
+
+func TestGetObjectListAfterDeleteBatchAndFaultAfterErr(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	ms := NewMemStore()
+	for _, k := range []string{"m/0001.manifest", "m/0002.manifest", "m/0002.ckpt", "m/0003.manifest"} {
+		if _, err := ms.Put(ctx, k, bytes.NewReader([]byte("val-"+k)), PutOptions{}); err != nil {
+			t.Fatalf("Put %s: %v", k, err)
+		}
+	}
+
+	got, meta, err := GetObject(ctx, ms, "m/0002.manifest", GetOptions{Class: ClassMetadata})
+	if err != nil || string(got) != "val-m/0002.manifest" || meta.ETag == "" {
+		t.Fatalf("GetObject = (%q, %+v, %v)", got, meta, err)
+	}
+
+	var listed []string
+	if err := ListAfter(ctx, ms, "m/", "m/0002.ckpt", func(om ObjectMeta) error {
+		listed = append(listed, om.Key)
+		return nil
+	}); err != nil {
+		t.Fatalf("ListAfter: %v", err)
+	}
+	wantListed := []string{"m/0002.manifest", "m/0003.manifest"}
+	if len(listed) != len(wantListed) || listed[0] != wantListed[0] || listed[1] != wantListed[1] {
+		t.Fatalf("ListAfter = %v, want %v", listed, wantListed)
+	}
+
+	fs := NewFaultStore(ms)
+	fs.SetHook(func(op Op, key string, _ int64) FaultAction {
+		if op == OpPut && key == "m/0004.manifest" {
+			return FaultAction{AfterErr: context.DeadlineExceeded}
+		}
+		return FaultAction{}
+	})
+	if _, err := fs.PutIfNoneMatch(ctx, "m/0004.manifest", bytes.NewReader([]byte("lost-success")), PutOptions{}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("AfterErr PutIfNoneMatch = %v, want DeadlineExceeded", err)
+	}
+	fs.SetHook(nil)
+	got4, _, err := GetObject(ctx, fs, "m/0004.manifest", GetOptions{Class: ClassMetadata})
+	if err != nil || string(got4) != "lost-success" {
+		t.Fatalf("object after AfterErr = (%q, %v), want lost-success", got4, err)
+	}
+
+	if err := DeleteBatch(ctx, fs, []string{"m/0001.manifest", "m/0002.manifest", "m/missing"}); err != nil {
+		t.Fatalf("DeleteBatch: %v", err)
+	}
+	for _, k := range []string{"m/0001.manifest", "m/0002.manifest"} {
+		if _, err := ms.Head(ctx, k); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("Head %s after DeleteBatch = %v, want ErrNotFound", k, err)
+		}
+	}
+}

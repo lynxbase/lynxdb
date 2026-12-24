@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/lynxbase/lynxdb/internal/panicerr"
+	"github.com/lynxbase/lynxdb/pkg/colstore/manifest"
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
 	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
 )
@@ -350,6 +351,19 @@ func OpenStore(path string, opts StoreOptions) (*Store, error) {
 		closingCh:  make(chan struct{}),
 	}
 	s.mergeCtx, s.stopMerges = context.WithCancel(context.Background())
+	dir.SetOnFence(func(err error) {
+		s.stopMerges()
+		s.mu.Lock()
+		if s.err == nil {
+			s.err = err
+		}
+		s.idle.Broadcast()
+		s.mu.Unlock()
+		s.roomMu.Lock()
+		close(s.roomCh)
+		s.roomCh = make(chan struct{})
+		s.roomMu.Unlock()
+	})
 	s.rewriteWaiter.wake = s.kick
 	s.idle = sync.NewCond(&s.mu)
 	s.busy = map[uint64]int64{}
@@ -372,6 +386,18 @@ func (s *Store) Table() *Table { return s.dir.Table() }
 
 // Lost is Dir.Lost for the store's directory.
 func (s *Store) Lost() []string { return s.dir.Lost() }
+
+// Fenced reports whether this store's writer has been fenced by a higher
+// manifest WriterEpoch.
+func (s *Store) Fenced() bool {
+	return s.dir.Fenced()
+}
+
+// Fence marks this store's directory fenced by err (wrapping manifest.ErrFenced),
+// immediately halting background flush and merge loops.
+func (s *Store) Fence(err error) {
+	s.dir.Fence(err)
+}
 
 // WriteFailed reports a failed flush awaiting retry or a manifest that
 // can no longer accept writes.
@@ -1245,7 +1271,7 @@ func (s *Store) writeFlush(rec *flushRecord) (err error) {
 func (s *Store) takeBuffers(age time.Duration, full bool) (rec *flushRecord, taken []*shred.Batch, covers []uint64, size, reserved int64, again bool) {
 	s.takeMu.Lock()
 	defer s.takeMu.Unlock()
-	if s.sortErr.Load() != nil {
+	if s.sortErr.Load() != nil || s.Fenced() {
 		return nil, nil, nil, 0, 0, false
 	}
 	// A failed part may have taken the last free blocks. Leave retries to
@@ -1686,7 +1712,20 @@ func (s *Store) mergeLoop() {
 		for {
 			s.mu.Lock()
 			kicks, compact := s.kicks, s.compact
+			fenced := s.Fenced()
 			s.mu.Unlock()
+			if fenced {
+				s.mu.Lock()
+				if s.err == nil {
+					s.err = manifest.ErrFenced
+				}
+				s.seen = kicks
+				s.compact = false
+				s.idle.Broadcast()
+				s.mu.Unlock()
+
+				break
+			}
 			started, deferred := s.startMerges(compact)
 			s.mu.Lock()
 			// A merge that ends asks for another look, so the merger is

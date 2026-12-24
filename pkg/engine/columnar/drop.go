@@ -50,9 +50,16 @@ func (db *DB) DeleteIndex(index string) (DeletedIndex, bool, error) {
 		db.mu.Unlock()
 		return DeletedIndex{}, false, nil
 	}
+	dirName := db.dirNameLocked(index)
 	db.creating[index] = make(chan struct{})
 	db.mu.Unlock()
-	defer db.finishCreate(index, nil, Settings{})
+	defer db.finishCreate(index, nil, Settings{}, "")
+
+	if db.cfg.Catalog != nil {
+		if _, _, err := db.cfg.Catalog.DeleteIndex(context.Background(), index); err != nil {
+			return DeletedIndex{}, true, err
+		}
+	}
 
 	root, err := os.OpenRoot(db.cfg.Dir)
 	if err != nil {
@@ -64,12 +71,13 @@ func (db *DB) DeleteIndex(index string) (DeletedIndex, bool, error) {
 	events, bytes, err := s.Delete(func() error {
 		db.mu.Lock()
 		defer db.mu.Unlock()
-		if err := root.Rename(index, aside); err != nil {
+		if err := root.Rename(dirName, aside); err != nil {
 			return err
 		}
 		renamed = true
 		delete(db.stores, index)
 		delete(db.settings, index)
+		delete(db.indexIDs, index)
 		return nil
 	})
 	removed := DeletedIndex{Events: events, Bytes: bytes}

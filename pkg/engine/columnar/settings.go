@@ -254,15 +254,7 @@ type settingsFile struct {
 	NgramFilter    *bool    `json:"ngram_filter,omitempty"`
 }
 
-// readSettings reads the settings of the index in dir.
-func readSettings(dir string) (Settings, error) {
-	data, err := os.ReadFile(filepath.Join(dir, settingsName))
-	if errors.Is(err, os.ErrNotExist) {
-		return Settings{}, fmt.Errorf("%s holds no %s and is not an index", dir, settingsName)
-	}
-	if err != nil {
-		return Settings{}, err
-	}
+func decodeSettingsJSON(data []byte) (Settings, error) {
 	var f settingsFile
 	if err := json.Unmarshal(data, &f); err != nil {
 		return Settings{}, fmt.Errorf("%s: %w", settingsName, err)
@@ -295,6 +287,35 @@ func readSettings(dir string) (Settings, error) {
 	return s, nil
 }
 
+func encodeSettingsJSON(s Settings) ([]byte, error) {
+	wordIndex := s.wordIndex()
+	ngramFilter := s.ngramFilter()
+	file := settingsFile{
+		RetentionSize: s.RetentionSize,
+		SortKey:       s.SortKey, TimeFields: s.TimeFields, Partition: s.Partition.String(),
+		PartDictionary: s.partDictionary(), WordIndex: &wordIndex, NgramFilter: &ngramFilter,
+	}
+	if s.Retention != nil {
+		span := s.Retention.String()
+		file.Retention = &span
+	}
+
+	return json.MarshalIndent(file, "", "  ")
+}
+
+// readSettings reads the settings of the index in dir.
+func readSettings(dir string) (Settings, error) {
+	data, err := os.ReadFile(filepath.Join(dir, settingsName))
+	if errors.Is(err, os.ErrNotExist) {
+		return Settings{}, fmt.Errorf("%s holds no %s and is not an index", dir, settingsName)
+	}
+	if err != nil {
+		return Settings{}, err
+	}
+
+	return decodeSettingsJSON(data)
+}
+
 // makeIndexDir publishes the settings and an optional first load in one
 // rename. A failed or empty load leaves no index to open after a restart.
 func makeIndexDir(root *os.Root, index string, s Settings, load func(string) (bool, error)) (bool, error) {
@@ -320,18 +341,7 @@ func makeIndexDir(root *os.Root, index string, s Settings, load func(string) (bo
 // writeSettings reports whether the rename published the new settings.
 // After publication readers must see the new policy even if directory sync fails.
 func writeSettings(root *os.Root, dir string, s Settings) (bool, error) {
-	wordIndex := s.wordIndex()
-	ngramFilter := s.ngramFilter()
-	file := settingsFile{
-		RetentionSize: s.RetentionSize,
-		SortKey:       s.SortKey, TimeFields: s.TimeFields, Partition: s.Partition.String(),
-		PartDictionary: s.partDictionary(), WordIndex: &wordIndex, NgramFilter: &ngramFilter,
-	}
-	if s.Retention != nil {
-		span := s.Retention.String()
-		file.Retention = &span
-	}
-	data, err := json.MarshalIndent(file, "", "  ")
+	data, err := encodeSettingsJSON(s)
 	if err != nil {
 		return false, err
 	}

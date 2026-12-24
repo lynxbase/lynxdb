@@ -41,7 +41,7 @@ func (e *APIError) Unwrap() error {
 	switch e.StatusCode {
 	case http.StatusNotFound:
 		return objstore.ErrNotFound
-	case http.StatusPreconditionFailed:
+	case http.StatusPreconditionFailed, http.StatusConflict:
 		return objstore.ErrPreconditionFailed
 	case http.StatusForbidden:
 		return objstore.ErrAccessDenied
@@ -203,6 +203,50 @@ func parseCompleteMultipartXML(body []byte, reqID string) (etag string, err erro
 	}
 
 	return objstore.NormalizeETag(root.ETag), nil
+}
+
+func encodeDeleteObjectsXML(keys []string) []byte {
+	var b bytes.Buffer
+	b.Grow(64 + len(keys)*64)
+	b.WriteString(`<Delete><Quiet>true</Quiet>`)
+	for _, k := range keys {
+		b.WriteString(`<Object><Key>`)
+		_ = xml.EscapeText(&b, []byte(k))
+		b.WriteString(`</Key></Object>`)
+	}
+	b.WriteString(`</Delete>`)
+
+	return b.Bytes()
+}
+
+func parseDeleteObjectsXML(body []byte) error {
+	if len(bytes.TrimSpace(body)) == 0 {
+		return nil
+	}
+	var out struct {
+		Errors []struct {
+			Key     string `xml:"Key"`
+			Code    string `xml:"Code"`
+			Message string `xml:"Message"`
+		} `xml:"Error"`
+	}
+	if err := xml.Unmarshal(body, &out); err != nil {
+		return fmt.Errorf("decode DeleteObjects XML: %w", err)
+	}
+	for _, e := range out.Errors {
+		code := strings.TrimSpace(e.Code)
+		if code == "NoSuchKey" || code == "NotFound" {
+			continue
+		}
+
+		return &APIError{
+			StatusCode: http.StatusInternalServerError,
+			Code:       code,
+			Message:    fmt.Sprintf("key %s: %s", strings.TrimSpace(e.Key), strings.TrimSpace(e.Message)),
+		}
+	}
+
+	return nil
 }
 
 func parseS3Time(raw string) time.Time {

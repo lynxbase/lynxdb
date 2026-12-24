@@ -30,16 +30,26 @@ func (db *DB) SetRetention(index string, retention *time.Duration) (bool, error)
 	}
 	// Reserve this name against deletion and close, without holding the
 	// catalog lock during filesystem operations. Ingest can use the old policy.
+	dirName := db.dirNameLocked(index)
 	db.creating[index] = make(chan struct{})
 	db.mu.Unlock()
-	defer db.finishCreate(index, nil, Settings{})
+	defer db.finishCreate(index, nil, Settings{}, "")
 	settings.Retention = copySetting(retention)
+	if db.cfg.Catalog != nil {
+		rawSettings, err := encodeSettingsJSON(settings)
+		if err != nil {
+			return true, err
+		}
+		if _, err := db.cfg.Catalog.UpdateIndexSettings(context.Background(), index, rawSettings); err != nil {
+			return true, err
+		}
+	}
 	root, err := os.OpenRoot(db.cfg.Dir)
 	if err != nil {
 		return true, err
 	}
 	defer root.Close()
-	published, err := writeSettings(root, index, settings)
+	published, err := writeSettings(root, dirName, settings)
 	if published {
 		db.mu.Lock()
 		db.settings[index] = settings
