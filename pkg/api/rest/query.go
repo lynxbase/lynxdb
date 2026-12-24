@@ -5,17 +5,15 @@ import (
 	"fmt"
 	"math"
 	"net/http"
-	"sort"
 	"strconv"
 	"time"
 
 	"github.com/lynxbase/lynxdb/pkg/api/apicontracts"
 	"github.com/lynxbase/lynxdb/pkg/auth"
-	"github.com/lynxbase/lynxdb/pkg/colstore/variant"
 	"github.com/lynxbase/lynxdb/pkg/config"
 	"github.com/lynxbase/lynxdb/pkg/database"
+	"github.com/lynxbase/lynxdb/pkg/encode"
 	"github.com/lynxbase/lynxdb/pkg/engine/columnar"
-	"github.com/lynxbase/lynxdb/pkg/event"
 	"github.com/lynxbase/lynxdb/pkg/ir"
 	"github.com/lynxbase/lynxdb/pkg/query"
 )
@@ -232,8 +230,9 @@ func (s *Server) executeQuery(w http.ResponseWriter, r *http.Request, req QueryR
 	if ioSt := job.IOStats(); ioSt != nil && !ioSt.Empty() {
 		meta = append(meta, WithIOStats(ioSt.Snapshot()))
 	}
-	respondRawData(w, http.StatusOK,
-		appendResultData(nil, res, DetectResultType(cq.c.Plan), limit, req.Offset), meta...)
+	b := beginRawResponse()
+	b.B = appendResultData(b.B, res, DetectResultType(cq.c.Plan), limit, req.Offset)
+	finishRawResponse(w, http.StatusOK, b, meta...)
 }
 
 // respondExplainCommand answers a query written with the explain command:
@@ -339,149 +338,23 @@ func appendEventsData(dst []byte, res *columnar.Result, limit, offset int) []byt
 }
 
 // appendAggregateData appends {"type":"aggregate","columns":[...],"rows":[[...]],
-// "total_rows":N,"has_more":b}.
+// "total_rows":N,"has_more":b} directly from res's columnar table or row slice
+// without materializing per-row Go maps.
 func appendAggregateData(dst []byte, res *columnar.Result, limit, offset int) []byte {
-	// Concurrent polls must not share the lazy row map cache.
-	view := *res
-	rows := view.Maps()
-	start, end, hasMore := pageRange(len(rows), limit, offset)
-	cols := resultColumns(res.Columns, rows[start:end])
-	dst = append(dst, `{"type":"aggregate","columns":[`...)
-	for i, c := range cols {
-		if i > 0 {
-			dst = append(dst, ',')
-		}
-		dst = variant.AppendJSONString(dst, []byte(c))
+	total := res.Len()
+	start, end, hasMore := pageRange(total, limit, offset)
+	table, schema := res.Table()
+	opts := encode.AggregateOptions{
+		Columns: res.Columns,
+		Schema:  schema,
+		Start:   start,
+		End:     end,
+		Total:   total,
+		HasMore: hasMore,
 	}
-	dst = append(dst, `],"rows":[`...)
-	for i, row := range rows[start:end] {
-		if i > 0 {
-			dst = append(dst, ',')
-		}
-		dst = append(dst, '[')
-		for j, c := range cols {
-			if j > 0 {
-				dst = append(dst, ',')
-			}
-			v, ok := row[c]
-			if !ok {
-				dst = append(dst, "null"...)
-				continue
-			}
-			dst = appendValue(dst, v)
-		}
-		dst = append(dst, ']')
-	}
-	dst = append(dst, `],"total_rows":`...)
-	dst = strconv.AppendInt(dst, int64(len(rows)), 10)
-	dst = append(dst, `,"has_more":`...)
-	dst = strconv.AppendBool(dst, hasMore)
-
-	return append(dst, '}')
-}
-
-// resultColumns returns the columns of rows: those the plan fixes in their
-// order, then any others in the order of orderColumns.
-func resultColumns(fixed []string, rows []map[string]event.Value) []string {
-	listed := make(map[string]struct{}, len(fixed))
-	for _, c := range fixed {
-		listed[c] = struct{}{}
-	}
-	others := map[string]struct{}{}
-	for _, row := range rows {
-		for k := range row {
-			if _, ok := listed[k]; !ok {
-				others[k] = struct{}{}
-			}
-		}
-	}
-	cols := append([]string{}, fixed...)
-
-	return append(cols, orderColumns(others)...)
-}
-
-// appendValue appends a value of a row as JSON: a time as text in the
-// layout of RFC 3339, a duration as its nanoseconds.
-func appendValue(dst []byte, v event.Value) []byte {
-	switch v.Type() {
-	case event.FieldTypeBool:
-		return strconv.AppendBool(dst, v.AsBool())
-	case event.FieldTypeInt:
-		return strconv.AppendInt(dst, v.AsInt(), 10)
-	case event.FieldTypeFloat:
-		return variant.AppendJSONFloat(dst, v.AsFloat())
-	case event.FieldTypeString:
-		return variant.AppendJSONString(dst, []byte(v.AsString()))
-	case event.FieldTypeTimestamp:
-		dst = append(dst, '"')
-		dst = v.AsTimestamp().UTC().AppendFormat(dst, time.RFC3339Nano)
-		return append(dst, '"')
-	case event.FieldTypeDuration:
-		return strconv.AppendInt(dst, int64(v.AsDuration()), 10)
-	case event.FieldTypeArray:
-		dst = append(dst, '[')
-		for i, e := range v.AsArray() {
-			if i > 0 {
-				dst = append(dst, ',')
-			}
-			dst = appendValue(dst, e)
-		}
-		return append(dst, ']')
-	case event.FieldTypeObject:
-		fields := v.AsObject()
-		names := make([]string, 0, len(fields))
-		for name := range fields {
-			names = append(names, name)
-		}
-		sort.Strings(names)
-		dst = append(dst, '{')
-		for i, name := range names {
-			if i > 0 {
-				dst = append(dst, ',')
-			}
-			dst = append(variant.AppendJSONString(dst, []byte(name)), ':')
-			dst = appendValue(dst, fields[name])
-		}
-		return append(dst, '}')
+	if table != nil {
+		return encode.AppendAggregateJSON(dst, table, opts)
 	}
 
-	return append(dst, "null"...)
-}
-
-// builtinFieldOrder defines the canonical display order for LynxDB internal
-// fields. Matches internal/output.builtinFieldOrder for consistency between
-// REST API and CLI output.
-var builtinFieldOrder = [...]string{
-	"_time", "_raw", "index", "_source", "_sourcetype", "source", "sourcetype", "host",
-}
-
-var builtinFieldRank = func() map[string]int {
-	m := make(map[string]int, len(builtinFieldOrder))
-	for i, name := range builtinFieldOrder {
-		m[name] = i
-	}
-
-	return m
-}()
-
-// orderColumns produces a deterministic column list: builtin fields in
-// canonical order, then user-defined fields alphabetically.
-func orderColumns(seen map[string]struct{}) []string {
-	builtins := make([]string, 0, len(builtinFieldOrder))
-	user := make([]string, 0, len(seen))
-
-	for col := range seen {
-		if _, ok := builtinFieldRank[col]; ok {
-			builtins = append(builtins, col)
-		} else {
-			user = append(user, col)
-		}
-	}
-
-	sort.Slice(builtins, func(i, j int) bool {
-		return builtinFieldRank[builtins[i]] < builtinFieldRank[builtins[j]]
-	})
-	sort.Strings(user)
-
-	return append(builtins, user...)
+	return encode.AppendAggregateRowsJSON(dst, res.RowsSlice(), opts)
 }

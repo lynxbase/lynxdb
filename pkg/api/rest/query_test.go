@@ -1,11 +1,18 @@
 package rest
 
 import (
+	"context"
+	"encoding/json"
 	"fmt"
 	"math"
+	"net/http"
+	"sync"
 	"testing"
+	"time"
 
+	"github.com/lynxbase/lynxdb/pkg/colstore"
 	"github.com/lynxbase/lynxdb/pkg/config"
+	"github.com/lynxbase/lynxdb/pkg/engine/columnar"
 	"github.com/lynxbase/lynxdb/pkg/query"
 )
 
@@ -124,5 +131,170 @@ func TestDefaultEventPage(t *testing.T) {
 	data := reply["data"].(map[string]interface{})
 	if n := len(data["events"].([]interface{})); n != 1000 || data["has_more"] != true {
 		t.Fatalf("rows %d, has_more %v", n, data["has_more"])
+	}
+}
+
+func TestAggregatePagingAndRowFallback(t *testing.T) {
+	t.Parallel()
+	srv, stop := startTestServer(t)
+	defer stop()
+	appendStatusRangeEvents(t, srv, 20)
+
+	// Columnar aggregate with offset/limit paging.
+	code, reply := call(t, "POST", "http://"+srv.Addr()+"/api/v1/query",
+		`{"q":"source=main | stats count() as cnt by status | sort status","limit":5,"offset":3}`)
+	if code != http.StatusOK {
+		t.Fatalf("status=%d reply=%v", code, reply)
+	}
+	data := reply["data"].(map[string]interface{})
+	if data["type"] != "aggregate" || data["total_rows"] != float64(20) || data["has_more"] != true {
+		t.Fatalf("unexpected aggregate metadata: %v", data)
+	}
+	rows := data["rows"].([]interface{})
+	if len(rows) != 5 {
+		t.Fatalf("got %d rows, want 5", len(rows))
+	}
+
+	// Row-pipeline aggregate fallback (rand forces row execution).
+	code, reply = call(t, "POST", "http://"+srv.Addr()+"/api/v1/query",
+		`{"q":"source=main | eval r = rand() | where r >= 0 | stats count() as cnt by status | sort status","limit":4,"offset":2}`)
+	if code != http.StatusOK {
+		t.Fatalf("row fallback status=%d reply=%v", code, reply)
+	}
+	data = reply["data"].(map[string]interface{})
+	if data["type"] != "aggregate" || data["total_rows"] != float64(20) || data["has_more"] != true {
+		t.Fatalf("unexpected row fallback metadata: %v", data)
+	}
+	if len(data["rows"].([]interface{})) != 4 {
+		t.Fatalf("got %d row fallback rows, want 4", len(data["rows"].([]interface{})))
+	}
+}
+
+// TestConcurrentAggregateJobPolls exercises concurrent GET /api/v1/query/jobs/{id}
+// polls against a single completed columnar aggregate job to verify race-free
+// read-only serialization from the columnar table.
+func TestConcurrentAggregateJobPolls(t *testing.T) {
+	t.Parallel()
+	srv, stop := startTestServer(t)
+	defer stop()
+	appendStatusRangeEvents(t, srv, 25)
+
+	code, reply := call(t, "POST", "http://"+srv.Addr()+"/api/v1/query",
+		`{"q":"source=main | stats count() as cnt by status | sort - cnt","wait":0}`)
+	if code != http.StatusAccepted {
+		t.Fatalf("submit async job: status=%d reply=%v", code, reply)
+	}
+	jobID := reply["data"].(map[string]interface{})["job_id"].(string)
+	jobURL := fmt.Sprintf("http://%s/api/v1/query/jobs/%s", srv.Addr(), jobID)
+
+	// Wait until the job completes.
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		c, r := call(t, "GET", jobURL, "")
+		if c != http.StatusOK {
+			t.Fatalf("poll status=%d reply=%v", c, r)
+		}
+		if r["data"].(map[string]interface{})["status"] == "done" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("job %s did not finish: %v", jobID, r)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	const workers = 16
+	const pollsPerWorker = 10
+	errs := make(chan error, workers)
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			client := &http.Client{Timeout: 5 * time.Second}
+			for range pollsPerWorker {
+				resp, err := client.Get(jobURL)
+				if err != nil {
+					errs <- err
+					return
+				}
+				var body struct {
+					Data struct {
+						Status  string `json:"status"`
+						Results struct {
+							Type      string          `json:"type"`
+							Columns   []string        `json:"columns"`
+							Rows      json.RawMessage `json:"rows"`
+							TotalRows int             `json:"total_rows"`
+						} `json:"results"`
+					} `json:"data"`
+				}
+				decErr := json.NewDecoder(resp.Body).Decode(&body)
+				resp.Body.Close()
+				if resp.StatusCode != http.StatusOK || decErr != nil {
+					errs <- fmt.Errorf("status=%d decode=%v", resp.StatusCode, decErr)
+					return
+				}
+				if body.Data.Status != "done" || body.Data.Results.Type != "aggregate" || body.Data.Results.TotalRows != 25 {
+					errs <- fmt.Errorf("unexpected job payload: %+v", body.Data)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+}
+
+type discardResponseWriter struct {
+	hdr http.Header
+}
+
+func (d *discardResponseWriter) Header() http.Header         { return d.hdr }
+func (d *discardResponseWriter) Write(p []byte) (int, error) { return len(p), nil }
+func (d *discardResponseWriter) WriteHeader(int)             {}
+
+// BenchmarkAppendAggregateData_LargeResultSmallPage measures REST aggregate
+// response serialization allocations and latency when encoding a small page
+// (limit=100) from a large columnar aggregate result (20,000 groups).
+func BenchmarkAppendAggregateData_LargeResultSmallPage(b *testing.B) {
+	db, err := columnar.Open(columnar.Config{Dir: b.TempDir(), Store: colstore.StoreOptions{TimeFields: []string{"ts"}}})
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer db.Close()
+
+	const totalGroups = 20_000
+	var payload []byte
+	for i := range totalGroups {
+		payload = fmt.Appendf(payload, "{\"ts\":1732320000,\"did\":\"did:plc:%024x\",\"n\":%d}\n", i, i%10)
+	}
+	if _, err := db.AppendRows("bluesky", payload, colstore.Intake{}); err != nil {
+		b.Fatal(err)
+	}
+	if err := db.Sync(); err != nil {
+		b.Fatal(err)
+	}
+	compiled, err := query.Compile("source=bluesky | stats count() as cnt by did | sort - cnt")
+	if err != nil {
+		b.Fatal(err)
+	}
+	res, err := db.Query(context.Background(), compiled.Plan, columnar.Options{})
+	if err != nil {
+		b.Fatal(err)
+	}
+	if !res.Columnar || res.Len() != totalGroups {
+		b.Fatalf("expected %d columnar groups, got columnar=%v len=%d", totalGroups, res.Columnar, res.Len())
+	}
+
+	w := &discardResponseWriter{hdr: make(http.Header)}
+	b.ReportAllocs()
+	for b.Loop() {
+		buf := beginRawResponse()
+		buf.B = appendAggregateData(buf.B, res, 100, 0)
+		finishRawResponse(w, http.StatusOK, buf)
 	}
 }

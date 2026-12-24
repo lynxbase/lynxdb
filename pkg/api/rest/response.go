@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore/exec"
+	"github.com/lynxbase/lynxdb/pkg/encode"
 	"github.com/lynxbase/lynxdb/pkg/ingest/limits"
 	"github.com/lynxbase/lynxdb/pkg/objstore"
 )
@@ -266,27 +267,38 @@ func respondData(w http.ResponseWriter, httpStatus int, data interface{}, opts .
 	}
 }
 
-// respondRawData writes {"data": data, "meta": {...}} where data is JSON
-// already encoded.
-func respondRawData(w http.ResponseWriter, httpStatus int, data []byte, opts ...MetaOpt) {
+// beginRawResponse acquires a pooled buffer pre-filled with the JSON envelope
+// prefix `{"data":`. The caller appends the JSON data value to b.B and passes
+// b to finishRawResponse, which writes the HTTP response and returns b to the
+// pool.
+func beginRawResponse() *encode.Buffer {
+	b := encode.GetBuffer()
+	b.B = append(b.B, `{"data":`...)
+
+	return b
+}
+
+// finishRawResponse appends the optional meta envelope, writes the HTTP
+// response, and returns b to the shared buffer pool.
+func finishRawResponse(w http.ResponseWriter, httpStatus int, b *encode.Buffer, opts ...MetaOpt) {
+	defer encode.PutBuffer(b)
 	meta := buildMeta(opts)
-	buf := make([]byte, 0, len(data)+96)
-	buf = append(append(append(buf, `{"data":`...), data...), ',')
 	if !meta.empty() {
 		m, err := json.Marshal(meta)
 		if err != nil {
 			slog.Warn("rest: json encode failed", "error", err)
 		} else {
-			buf = append(append(append(buf, `"meta":`...), m...), ',')
+			b.B = append(b.B, `,"meta":`...)
+			b.B = append(b.B, m...)
 		}
 	}
-	buf = append(buf[:len(buf)-1], '}', '\n')
+	b.B = append(b.B, '}', '\n')
 	if meta.QueryID != "" {
 		w.Header().Set("X-Query-ID", meta.QueryID)
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(httpStatus)
-	if _, err := w.Write(buf); err != nil {
+	if _, err := w.Write(b.B); err != nil {
 		slog.Warn("rest: write failed", "error", err)
 	}
 }

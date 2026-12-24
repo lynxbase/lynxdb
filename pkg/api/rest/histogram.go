@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/lynxbase/lynxdb/pkg/auth"
+	"github.com/lynxbase/lynxdb/pkg/encode"
 	"github.com/lynxbase/lynxdb/pkg/timerange"
 )
 
@@ -86,35 +87,16 @@ func (s *Server) handleHistogram(w http.ResponseWriter, r *http.Request) {
 		respondQueryFailure(w, err, requestPolicy(r).Active())
 		return
 	}
-	counts := map[int64]int64{}
-	sum := int64(0)
-	for _, row := range res.Maps() {
-		t, ok := row["_time"]
-		c, okc := row["count"]
-		if !ok || !okc {
-			continue
-		}
-		counts[t.AsTimestamp().UnixNano()] += c.AsInt()
-		sum += c.AsInt()
+	opts := encode.HistogramOptions{
+		Interval: interval,
+		Earliest: tr.Earliest,
+		Latest:   tr.Latest,
 	}
-
-	// span() starts its buckets at multiples of the interval since the epoch.
-	first := tr.Earliest.UnixNano()
-	first -= first % int64(interval)
-	if first > tr.Earliest.UnixNano() {
-		first -= int64(interval)
+	b := beginRawResponse()
+	if table, _ := res.Table(); table != nil {
+		b.B = encode.AppendHistogramJSON(b.B, table, opts)
+	} else {
+		b.B = encode.AppendHistogramRowsJSON(b.B, res.RowsSlice(), opts)
 	}
-	buckets := make([]map[string]interface{}, 0, 2*bucketCount+1)
-	for t := time.Unix(0, first); t.Before(tr.Latest); t = t.Add(interval) {
-		buckets = append(buckets, map[string]interface{}{
-			"time":  t.UTC().Format(time.RFC3339),
-			"count": counts[t.UnixNano()],
-		})
-	}
-
-	respondData(w, http.StatusOK, map[string]interface{}{
-		"interval": interval.String(),
-		"buckets":  buckets,
-		"total":    sum,
-	}, WithTook(time.Since(start)))
+	finishRawResponse(w, http.StatusOK, b, WithTook(time.Since(start)))
 }

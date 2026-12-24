@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/lynxbase/lynxdb/pkg/auth"
+	"github.com/lynxbase/lynxdb/pkg/encode"
 	"github.com/lynxbase/lynxdb/pkg/engine/columnar"
 	"github.com/lynxbase/lynxdb/pkg/timerange"
 )
@@ -146,23 +147,13 @@ func (s *Server) handleFieldValues(w http.ResponseWriter, r *http.Request) {
 		respondQueryFailure(w, err, requestPolicy(r).Active())
 		return
 	}
-	values := make([]map[string]interface{}, 0, res.Len())
-	for _, row := range res.Maps() {
-		var value interface{}
-		if v, ok := row[fieldName]; ok {
-			value = v.Interface()
-		}
-		var count interface{}
-		if v, ok := row["count"]; ok {
-			count = v.Interface()
-		}
-		values = append(values, map[string]interface{}{"value": value, "count": count})
+	b := beginRawResponse()
+	if table, schema := res.Table(); table != nil {
+		b.B = encode.AppendFieldValuesJSON(b.B, fieldName, table, schema)
+	} else {
+		b.B = encode.AppendFieldValuesRowsJSON(b.B, fieldName, res.RowsSlice())
 	}
-
-	respondData(w, http.StatusOK, map[string]interface{}{
-		"field":  fieldName,
-		"values": values,
-	}, WithTook(time.Since(start)))
+	finishRawResponse(w, http.StatusOK, b, WithTook(time.Since(start)))
 }
 
 // sinceParam turns a since of the form 15m into the relative time -15m.
