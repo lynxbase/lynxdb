@@ -122,14 +122,22 @@ func (x *execution) finishAggregate(ws []*worker) ([]*sink, error) {
 	}
 	var distinct [][]int64
 	if plan.distinct > 0 {
-		var err error
-		if x.dSpilling.Load() {
-			distinct, err = x.mergeSpilledDistinct(ws)
+		if x.fusedDC != nil {
+			total := x.fusedDC.count()
+			distinct = make([][]int64, plan.distinct)
+			for d := range distinct {
+				distinct[d] = []int64{total}
+			}
 		} else {
-			distinct, err = x.mergeDistinct(ws)
-		}
-		if err != nil {
-			return nil, err
+			var err error
+			if x.dSpilling.Load() {
+				distinct, err = x.mergeSpilledDistinct(ws)
+			} else {
+				distinct, err = x.mergeDistinct(ws)
+			}
+			if err != nil {
+				return nil, err
+			}
 		}
 	}
 

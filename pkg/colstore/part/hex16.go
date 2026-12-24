@@ -36,22 +36,52 @@ func ParseHex32(b []byte) (lo, hi uint64, ok bool) {
 		return 0, 0, false
 	}
 	_ = b[31]
-	var bad uint8
-	for j := 0; j < 16; j++ {
-		d := hexDigitVal[b[j]]
-		bad |= d
-		lo |= uint64(d) << (4 * uint(j))
-	}
-	for j := 0; j < 16; j++ {
-		d := hexDigitVal[b[16+j]]
-		bad |= d
-		hi |= uint64(d) << (4 * uint(j))
-	}
-	if bad&0x80 != 0 {
+	w0 := binary.LittleEndian.Uint64(b[0:])
+	w1 := binary.LittleEndian.Uint64(b[8:])
+	w2 := binary.LittleEndian.Uint64(b[16:])
+	w3 := binary.LittleEndian.Uint64(b[24:])
+	const (
+		m80  = uint64(0x8080808080808080)
+		dLo  = uint64(0x5050505050505050)
+		dHi  = uint64(0x4646464646464646)
+		aLo  = uint64(0x1F1F1F1F1F1F1F1F)
+		aHi  = uint64(0x1919191919191919)
+		m0F  = uint64(0x0F0F0F0F0F0F0F0F)
+		m00F = uint64(0x00FF00FF00FF00FF)
+		m000 = uint64(0x0000FFFF0000FFFF)
+	)
+	if (w0|w1|w2|w3)&m80 != 0 {
 		return 0, 0, false
 	}
+	a0 := ((w0 + aLo) &^ (w0 + aHi)) & m80
+	a1 := ((w1 + aLo) &^ (w1 + aHi)) & m80
+	a2 := ((w2 + aLo) &^ (w2 + aHi)) & m80
+	a3 := ((w3 + aLo) &^ (w3 + aHi)) & m80
+	ok0 := (((w0 + dLo) &^ (w0 + dHi)) & m80) | a0
+	ok1 := (((w1 + dLo) &^ (w1 + dHi)) & m80) | a1
+	ok2 := (((w2 + dLo) &^ (w2 + dHi)) & m80) | a2
+	ok3 := (((w3 + dLo) &^ (w3 + dHi)) & m80) | a3
+	if (ok0 & ok1 & ok2 & ok3) != m80 {
+		return 0, 0, false
+	}
+	// Each valid byte in 'a'..'f' has a* bit 7 set; (a>>7)|(a>>4) adds 9 to
+	// its low nibble (0x01..0x06 -> 10..15) without multiplication.
+	v0 := (w0 & m0F) + ((a0 >> 7) | (a0 >> 4))
+	v0 = (v0 | (v0 >> 4)) & m00F
+	v0 = (v0 | (v0 >> 8)) & m000
+	v1 := (w1 & m0F) + ((a1 >> 7) | (a1 >> 4))
+	v1 = (v1 | (v1 >> 4)) & m00F
+	v1 = (v1 | (v1 >> 8)) & m000
+	v2 := (w2 & m0F) + ((a2 >> 7) | (a2 >> 4))
+	v2 = (v2 | (v2 >> 4)) & m00F
+	v2 = (v2 | (v2 >> 8)) & m000
+	v3 := (w3 & m0F) + ((a3 >> 7) | (a3 >> 4))
+	v3 = (v3 | (v3 >> 4)) & m00F
+	v3 = (v3 | (v3 >> 8)) & m000
 
-	return lo, hi, true
+	return uint64(uint32(v0|(v0>>16))) | uint64(uint32(v1|(v1>>16)))<<32,
+		uint64(uint32(v2|(v2>>16))) | uint64(uint32(v3|(v3>>16)))<<32,
+		true
 }
 
 // FormatHex32Array formats a canonical packed 16-byte hex value back into its
@@ -146,6 +176,21 @@ func (c *Hex16Column) IsValid(r int) bool {
 // Retained returns the heap bytes retained by reusable buffers on c.
 func (c *Hex16Column) Retained() int {
 	return 16*(cap(c.Values)+cap(c.scratch)) + 8*cap(c.emptyBits) + c.col.Retained()
+}
+
+// Hex16Rows holds packed 16-byte lowercase hex values decoded densely for a
+// caller-supplied ascending list of valid row or dictionary-entry indices.
+// When HasEmpty is true, Empty[k] != 0 marks that item k holds "" instead of
+// Values[k].
+type Hex16Rows struct {
+	Values   [][2]uint64
+	Empty    []uint8
+	HasEmpty bool
+}
+
+// Retained returns the heap bytes retained by reusable buffers on r.
+func (r *Hex16Rows) Retained() int {
+	return 16*cap(r.Values) + cap(r.Empty)
 }
 
 // DecodePackedHex16Values decodes the distinct or flat non-null, non-empty
@@ -418,6 +463,223 @@ func (b *Block) DecodePackedHex16(ref *ColumnRef, dst *Hex16Column) (bool, error
 	return true, nil
 }
 
+// DecodePackedHex16Rows decodes only the requested ascending valid row indices
+// (for encFlat) or dictionary entry indices (for encDict) from a 32-character
+// lowercase hex blobPacked column directly into dst without expanding ASCII
+// strings or touching unselected rows. It reports ok == false when ref is not
+// stored in a compatible packed lowercase hex32 format.
+func (b *Block) DecodePackedHex16Rows(ref *ColumnRef, ids []uint32, dst *Hex16Rows) (bool, error) {
+	if ref.bad {
+		return false, ErrCorrupt
+	}
+	if ref.Kind != vec.KindString || (ref.enc != encFlat && ref.enc != encDict) || ref.flags&flagPaged != 0 {
+		return false, nil
+	}
+	whole, err := b.span(ref.off, ref.length)
+	if err != nil {
+		return false, err
+	}
+	body, lengthsSrc, rawLen, empty, texts, ok, err := packedHexSection(ref, whole)
+	if err != nil || !ok {
+		return false, err
+	}
+	b.ahead(ref)
+	if b.data != nil {
+		if !b.checked(ref, whole) {
+			return false, ErrCorrupt
+		}
+	} else {
+		whole, err = b.chunk(ref)
+		if err != nil {
+			return false, err
+		}
+		body, lengthsSrc, rawLen, empty, texts, ok, err = packedHexSection(ref, whole)
+		if err != nil || !ok {
+			return false, ErrCorrupt
+		}
+	}
+	var dec packedHexDecoder
+	hexOK, err := dec.init(body, rawLen)
+	if err != nil || !hexOK {
+		return false, err
+	}
+	dst.HasEmpty = false
+	if len(ids) == 0 {
+		dst.Values = dst.Values[:0]
+		dst.Empty = dst.Empty[:0]
+
+		return true, nil
+	}
+	dst.Values = grow(dst.Values, len(ids))
+	vals := dst.Values
+
+	if ref.enc == encDict {
+		if empty == 0 {
+			if dec.direct {
+				codes := dec.codes
+				limit := uint32(dec.count)
+				for k, id := range ids {
+					if (k > 0 && id <= ids[k-1]) || id >= limit {
+						return false, ErrCorrupt
+					}
+					off := int(id) * 16
+					vals[k] = [2]uint64{
+						binary.LittleEndian.Uint64(codes[off:]),
+						binary.LittleEndian.Uint64(codes[off+8:]),
+					}
+				}
+
+				return true, nil
+			}
+			for k, id := range ids {
+				if (k > 0 && id <= ids[k-1]) || int(id) >= dec.count {
+					return false, ErrCorrupt
+				}
+				v, err := dec.at(int(id))
+				if err != nil {
+					return false, err
+				}
+				vals[k] = v
+			}
+
+			return true, nil
+		}
+		// encDict with empty == 1: entry 0 is "", entry c >= 1 is packed slot c-1.
+		dst.Empty = grow(dst.Empty, len(ids))
+		clear(dst.Empty)
+		for k, id := range ids {
+			if (k > 0 && id <= ids[k-1]) || int(id) >= texts {
+				return false, ErrCorrupt
+			}
+			if id == 0 {
+				dst.Empty[k] = 1
+				dst.HasEmpty = true
+				vals[k] = [2]uint64{}
+
+				continue
+			}
+			v, err := dec.at(int(id) - empty)
+			if err != nil {
+				return false, err
+			}
+			vals[k] = v
+		}
+
+		return true, nil
+	}
+
+	// encFlat
+	sparse := ref.flags&flagSparse != 0
+	var valid vec.Bitmap
+	if sparse {
+		if err := b.DecodePresence(ref, &b.present); err != nil {
+			return false, err
+		}
+		valid = b.present.Valid
+	}
+	if empty == 0 {
+		if !sparse && dec.direct {
+			codes := dec.codes
+			limit := uint32(dec.count)
+			if dec.count != b.Rows {
+				return false, ErrCorrupt
+			}
+			for k, id := range ids {
+				if (k > 0 && id <= ids[k-1]) || id >= limit {
+					return false, ErrCorrupt
+				}
+				off := int(id) * 16
+				vals[k] = [2]uint64{
+					binary.LittleEndian.Uint64(codes[off:]),
+					binary.LittleEndian.Uint64(codes[off+8:]),
+				}
+			}
+
+			return true, nil
+		}
+		if (!sparse && dec.count != b.Rows) || (sparse && dec.count != ref.Count) {
+			return false, ErrCorrupt
+		}
+		v, prevRow := 0, 0
+		for k, id := range ids {
+			if (k > 0 && id <= ids[k-1]) || int(id) >= b.Rows {
+				return false, ErrCorrupt
+			}
+			valIdx := int(id)
+			if valid != nil {
+				v += bitsBetween(valid, prevRow, valIdx)
+				prevRow = valIdx
+				valIdx = v
+			}
+			if valIdx >= dec.count {
+				return false, ErrCorrupt
+			}
+			hv, err := dec.at(valIdx)
+			if err != nil {
+				return false, err
+			}
+			vals[k] = hv
+		}
+
+		return true, nil
+	}
+
+	// encFlat with mixed empty strings and 32-byte lowercase hex strings.
+	lens, _, err := readInts(b.d.ints, lengthsSrc, ref.Count, b.d)
+	if err != nil {
+		return false, err
+	}
+	b.d.ints = lens
+	dst.Empty = grow(dst.Empty, len(ids))
+	clear(dst.Empty)
+	v, prevRow := 0, 0
+	scanned, slotIdx := 0, 0
+	for k, id := range ids {
+		if (k > 0 && id <= ids[k-1]) || int(id) >= b.Rows {
+			return false, ErrCorrupt
+		}
+		valIdx := int(id)
+		if valid != nil {
+			v += bitsBetween(valid, prevRow, valIdx)
+			prevRow = valIdx
+			valIdx = v
+		}
+		if valIdx >= ref.Count {
+			return false, ErrCorrupt
+		}
+		for ; scanned < valIdx; scanned++ {
+			switch lens[scanned] {
+			case 0:
+			case 32:
+				slotIdx++
+			default:
+				return false, nil
+			}
+		}
+		switch lens[valIdx] {
+		case 0:
+			dst.Empty[k] = 1
+			dst.HasEmpty = true
+			vals[k] = [2]uint64{}
+		case 32:
+			if slotIdx >= dec.count {
+				return false, ErrCorrupt
+			}
+			hv, err := dec.at(slotIdx)
+			if err != nil {
+				return false, err
+			}
+			vals[k] = hv
+			slotIdx++
+		default:
+			return false, nil
+		}
+		scanned = valIdx + 1
+	}
+
+	return true, nil
+}
+
 // packedHexSection locates the blobPacked section body of an encFlat or
 // encDict string column, returning ok == false if it is not blobPacked.
 func packedHexSection(ref *ColumnRef, whole []byte) (body, lengthsSrc []byte, rawLen, empty, texts int, ok bool, err error) {
@@ -501,86 +763,147 @@ func packedHexSection(ref *ColumnRef, whole []byte) (body, lengthsSrc []byte, ra
 	return b, lengths, int(rl), ref.Count - count, ref.Count, true, nil
 }
 
-// decodePackedHex16Body decodes a blobPacked section body of 32-byte lowercase
-// hex strings directly into canonical [2]uint64 values. It returns ok == false
-// when any symbol or template byte is outside lowercase [0-9a-f].
-func decodePackedHex16Body(dst [][2]uint64, body []byte, rawLen int) ([][2]uint64, bool, error) {
+type packedHexDecoder struct {
+	codes         []byte
+	count         int
+	n             int
+	bitsPerString int
+	direct        bool
+	tmplLo        uint64
+	tmplHi        uint64
+	symNib        [1 << maxPackedBits]uint8
+	varPos        [32]uint8
+	varBase       [32]uint8
+	varWidth      [32]uint8
+	numVar        int
+}
+
+func (d *packedHexDecoder) init(body []byte, rawLen int) (bool, error) {
 	stride64, used := binary.Uvarint(body)
 	if used <= 0 || stride64 != 32 || len(body)-used < 1 {
-		return dst[:0], false, ErrCorrupt
+		return false, ErrCorrupt
 	}
 	if body[used]&packedExceptions != 0 {
-		return dst[:0], false, nil
+		return false, nil
 	}
 	if rawLen%32 != 0 {
-		return dst[:0], false, ErrCorrupt
+		return false, ErrCorrupt
 	}
 	count := rawLen / 32
 	n := int(body[used])
 	src := body[used+1:]
 	if n < 1 || n > 1<<maxPackedBits || len(src) < n+3*32 {
-		return dst[:0], false, ErrCorrupt
+		return false, ErrCorrupt
 	}
 	symbols, template, positions, codes := src[:n], src[n:n+32], src[n+32:n+96], src[n+96:]
 
 	// Verify every symbol in the alphabet is lowercase hex [0-9a-f].
-	var symNib [1 << maxPackedBits]uint8
 	for i, c := range symbols {
-		d := hexDigitVal[c]
-		if d == 0xFF {
-			return dst[:0], false, nil
+		nib := hexDigitVal[c]
+		if nib == 0xFF {
+			return false, nil
 		}
-		symNib[i] = d
+		d.symNib[i] = nib
 	}
 
 	// Check whether all 32 positions are full 4-bit standard hex codes 0..15.
 	direct := n == 16 && string(symbols) == "0123456789abcdef"
 	bitsPerString := 0
 	var tmplLo, tmplHi uint64
-	var varPos [32]uint8
-	var varBase [32]uint8
-	var varWidth [32]uint8
 	numVar := 0
 	for p := 0; p < 32; p++ {
 		base, width := positions[2*p], positions[2*p+1]
 		if width == 0 {
 			direct = false
-			d := hexDigitVal[template[p]]
-			if d == 0xFF {
-				return dst[:0], false, nil
+			nib := hexDigitVal[template[p]]
+			if nib == 0xFF {
+				return false, nil
 			}
 			if p < 16 {
-				tmplLo |= uint64(d) << (4 * uint(p))
+				tmplLo |= uint64(nib) << (4 * uint(p))
 			} else {
-				tmplHi |= uint64(d) << (4 * uint(p-16))
+				tmplHi |= uint64(nib) << (4 * uint(p-16))
 			}
 
 			continue
 		}
 		if width > maxPackedBits || int(base) >= n {
-			return dst[:0], false, ErrCorrupt
+			return false, ErrCorrupt
 		}
 		if base != 0 || width != 4 {
 			direct = false
 		}
-		varPos[numVar] = uint8(p)
-		varBase[numVar] = base
-		varWidth[numVar] = width
+		d.varPos[numVar] = uint8(p)
+		d.varBase[numVar] = base
+		d.varWidth[numVar] = width
 		numVar++
 		bitsPerString += int(width)
 	}
 	if bitsPerString == 0 {
-		return dst[:0], false, ErrCorrupt
+		return false, ErrCorrupt
 	}
 	if need := (uint64(count)*uint64(bitsPerString) + 7) / 8; uint64(len(codes)) < need {
-		return dst[:0], false, ErrCorrupt
+		return false, ErrCorrupt
 	}
 
-	dst = grow(dst, count)
-	if direct {
+	d.codes = codes
+	d.count = count
+	d.n = n
+	d.bitsPerString = bitsPerString
+	d.direct = direct
+	d.tmplLo = tmplLo
+	d.tmplHi = tmplHi
+	d.numVar = numVar
+
+	return true, nil
+}
+
+func (d *packedHexDecoder) at(i int) ([2]uint64, error) {
+	if d.direct {
+		off := i * 16
+
+		return [2]uint64{
+			binary.LittleEndian.Uint64(d.codes[off:]),
+			binary.LittleEndian.Uint64(d.codes[off+8:]),
+		}, nil
+	}
+	lo, hi := d.tmplLo, d.tmplHi
+	bitPos := i * d.bitsPerString
+	for k := 0; k < d.numVar; k++ {
+		w := uint(d.varWidth[k])
+		code := uint8(packedBits(d.codes, bitPos)&((uint64(1)<<w)-1)) + d.varBase[k]
+		if int(code) >= d.n {
+			return [2]uint64{}, ErrCorrupt
+		}
+		nib := uint64(d.symNib[code])
+		p := d.varPos[k]
+		if p < 16 {
+			lo |= nib << (4 * uint(p))
+		} else {
+			hi |= nib << (4 * uint(p-16))
+		}
+		bitPos += int(w)
+	}
+
+	return [2]uint64{lo, hi}, nil
+}
+
+// decodePackedHex16Body decodes a blobPacked section body of 32-byte lowercase
+// hex strings directly into canonical [2]uint64 values. It returns ok == false
+// when any symbol or template byte is outside lowercase [0-9a-f].
+func decodePackedHex16Body(dst [][2]uint64, body []byte, rawLen int) ([][2]uint64, bool, error) {
+	var dec packedHexDecoder
+	ok, err := dec.init(body, rawLen)
+	if err != nil || !ok {
+		return dst[:0], false, err
+	}
+
+	dst = grow(dst, dec.count)
+	if dec.direct {
 		// Each 32-char lowercase hex string is already stored as 16 contiguous
 		// little-endian bytes with 4-bit nibbles matching ParseHex32.
-		for i := 0; i < count; i++ {
+		codes := dec.codes
+		for i := 0; i < dec.count; i++ {
 			off := i * 16
 			dst[i] = [2]uint64{
 				binary.LittleEndian.Uint64(codes[off:]),
@@ -592,25 +915,12 @@ func decodePackedHex16Body(dst [][2]uint64, body []byte, rawLen int) ([][2]uint6
 	}
 
 	// General packed lowercase-hex path (constant positions or subset alphabet).
-	for i := 0; i < count; i++ {
-		lo, hi := tmplLo, tmplHi
-		bitPos := i * bitsPerString
-		for k := 0; k < numVar; k++ {
-			w := uint(varWidth[k])
-			code := uint8(packedBits(codes, bitPos)&((uint64(1)<<w)-1)) + varBase[k]
-			if int(code) >= n {
-				return dst[:0], false, ErrCorrupt
-			}
-			d := uint64(symNib[code])
-			p := varPos[k]
-			if p < 16 {
-				lo |= d << (4 * uint(p))
-			} else {
-				hi |= d << (4 * uint(p-16))
-			}
-			bitPos += int(w)
+	for i := 0; i < dec.count; i++ {
+		v, err := dec.at(i)
+		if err != nil {
+			return dst[:0], false, err
 		}
-		dst[i] = [2]uint64{lo, hi}
+		dst[i] = v
 	}
 
 	return dst, true, nil

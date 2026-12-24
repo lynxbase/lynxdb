@@ -64,6 +64,27 @@ func TestParseFormatCompareHex32(t *testing.T) {
 			t.Fatalf("ParseHex32(%q) = true, want false", bad)
 		}
 	}
+
+	// Exhaustively verify every byte value 0..255 in every position 0..31.
+	var probe [32]byte
+	for pos := 0; pos < 32; pos++ {
+		for b := 0; b < 256; b++ {
+			for k := range probe {
+				probe[k] = '0'
+			}
+			probe[pos] = byte(b)
+			wantOK := (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+			lo, hi, gotOK := ParseHex32(probe[:])
+			if gotOK != wantOK {
+				t.Fatalf("ParseHex32(pos=%d, byte=0x%02x) ok=%v, want %v", pos, b, gotOK, wantOK)
+			}
+			if gotOK {
+				if got := string(FormatHex32(nil, lo, hi)); got != string(probe[:]) {
+					t.Fatalf("roundtrip pos=%d byte=0x%02x: got %q, want %q", pos, b, got, string(probe[:]))
+				}
+			}
+		}
+	}
 }
 
 func writeTestPartStrings(t *testing.T, vals []string, present []bool, opts Options) (*Part, *Block, *ColumnRef) {
@@ -214,6 +235,56 @@ func TestDecodePackedHex16MatchesDecode(t *testing.T) {
 				t.Fatalf("values missing %q", k)
 			}
 		}
+
+		// Verify DecodePackedHex16Rows on sparse subsets for encFlat and encDict.
+		if ref.enc == encFlat || ref.enc == encDict {
+			var ids []uint32
+			if ref.enc == encFlat {
+				for r := 0; r < b.Rows; r++ {
+					if col.IsValid(r) && (r%7 == 0 || r == b.Rows-1) {
+						ids = append(ids, uint32(r))
+					}
+				}
+			} else {
+				for e := 0; e < col.DictLen(); e++ {
+					if e == 0 || e%3 == 0 || e == col.DictLen()-1 {
+						ids = append(ids, uint32(e))
+					}
+				}
+			}
+			var hr Hex16Rows
+			rok, rerr := b.DecodePackedHex16Rows(ref, ids, &hr)
+			if rerr != nil {
+				t.Fatalf("DecodePackedHex16Rows err = %v", rerr)
+			}
+			if !rok {
+				t.Fatalf("DecodePackedHex16Rows ok = false, want true")
+			}
+			if len(hr.Values) != len(ids) {
+				t.Fatalf("DecodePackedHex16Rows len = %d, want %d", len(hr.Values), len(ids))
+			}
+			for k, id := range ids {
+				var got string
+				if !hr.HasEmpty || hr.Empty[k] == 0 {
+					v := hr.Values[k]
+					got = string(FormatHex32(nil, v[0], v[1]))
+				}
+				var want string
+				if ref.enc == encFlat {
+					want = string(col.Bytes(int(id)))
+				} else {
+					want = string(col.DictValue(int(id)))
+				}
+				if got != want {
+					t.Fatalf("DecodePackedHex16Rows[%d] (id=%d) = %q, want %q", k, id, got, want)
+				}
+			}
+			// Empty id list should succeed and return empty Values.
+			rok, rerr = b.DecodePackedHex16Rows(ref, nil, &hr)
+			if rerr != nil || !rok || len(hr.Values) != 0 {
+				t.Fatalf("DecodePackedHex16Rows(nil) = (%v, %v, len=%d), want (true, nil, 0)", rok, rerr, len(hr.Values))
+			}
+		}
 	}
 
 	t.Run("flat_dense_direct", func(t *testing.T) {
@@ -359,6 +430,10 @@ func TestDecodePackedHex16MatchesDecode(t *testing.T) {
 		}
 		if _, _, _, err := b.DecodePackedHex16Values(ref, nil); err != ErrCorrupt {
 			t.Fatalf("DecodePackedHex16Values err = %v, want ErrCorrupt", err)
+		}
+		var hr Hex16Rows
+		if _, err := b.DecodePackedHex16Rows(ref, []uint32{0, 1}, &hr); err != ErrCorrupt {
+			t.Fatalf("DecodePackedHex16Rows err = %v, want ErrCorrupt", err)
 		}
 	})
 }

@@ -136,7 +136,9 @@ func Run(ctx context.Context, plan *ir.Plan, tables Tables, opts Options) (*Resu
 	}
 	warnings = append(warnings, r.absentFields(root)...)
 	coldWarnings, coldIncomplete := r.missingColdWarnings(root)
+	warnings = append(warnings, r.coldWarnings...)
 	warnings = append(warnings, coldWarnings...)
+	coldIncomplete = coldIncomplete || r.coldIncomplete
 	if root, err = r.push(prepareAggs(root), true); err != nil {
 		return nil, budget.Check(err)
 	}
@@ -196,6 +198,10 @@ type run struct {
 	snaps []*colstore.Snapshot
 	// sets are the IN-subquery ValueSets held alive until the outer query ends.
 	sets []*exec.ValueSet
+	// coldWarnings and coldIncomplete carry missing-cold diagnostics from
+	// scans replaced during subquery resolution (e.g. partitioned semi-joins).
+	coldWarnings   []string
+	coldIncomplete bool
 }
 
 // pushed is a part of the plan that the columnar executor runs: its rows,
@@ -234,12 +240,31 @@ func handsOver(plan exec.Node) bool {
 	return scans
 }
 
+func (r *run) registerPushed(table *exec.Result, schema ir.Schema) *ir.Scan {
+	name := pushedSource + strconv.Itoa(len(r.ran))
+	if r.ran == nil {
+		r.ran = map[string]*pushed{}
+	}
+	r.ran[name] = &pushed{table: table, schema: schema}
+
+	return &ir.Scan{Sources: []ir.Source{{Name: name}}, Out: schema}
+}
+
+func (r *run) recordColdWarnings(n ir.Node) {
+	w, inc := r.missingColdWarnings(n)
+	r.coldWarnings = append(r.coldWarnings, w...)
+	r.coldIncomplete = r.coldIncomplete || inc
+}
+
 // push returns the plan under n with every part that the columnar executor
 // can run, from a scan upwards, replaced by a scan of that part's rows; root
 // is set for the whole plan, whose rows are the result.
 func (r *run) push(n ir.Node, root bool) (ir.Node, error) {
 	if err := r.ctx.Err(); err != nil {
 		return nil, r.budget.Check(err)
+	}
+	if scan, ok := n.(*ir.Scan); ok && len(scan.Sources) == 1 && r.ran[scan.Sources[0].Name] != nil {
+		return n, nil
 	}
 	if schema, ok := n.(*ir.SourceSchema); ok && schema.Input != nil {
 		return r.visibleSchema(schema)
@@ -303,6 +328,9 @@ func (r *run) columnar(n ir.Node, root bool) (*pushed, error) {
 		default:
 			at = ins[0]
 		}
+	}
+	if len(scan.Sources) == 1 && r.ran[scan.Sources[0].Name] != nil {
+		return nil, nil
 	}
 	before := r.acct.Held()
 	plan, err := irplan.Plan(&ir.Plan{Root: n}, irplan.Options{Now: r.opts.Now, Ctx: r.ctx, Account: &r.acct})

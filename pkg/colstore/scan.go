@@ -1498,3 +1498,220 @@ func mayContainAll(fc *part.FilterCursor, block int, tokens []uint64) (bool, err
 
 	return true, nil
 }
+
+// SampleStats summarizes scan-unit admission across a snapshot without opening
+// every block.
+type SampleStats struct {
+	AdmittedBlocks int
+	AdmittedRows   uint64
+	UnopenRows     uint64
+	// CountedRowsCap is the tightest upper bound on surviving rows across all
+	// open parts derived from part footer Counts, or math.MaxUint64 when any
+	// open part lacked an applicable footer Counts bound.
+	CountedRowsCap uint64
+}
+
+func partCountedRowsCap(p *part.Part, sets []ColumnTokens) (uint64, bool) {
+	capRows := uint64(math.MaxUint64)
+	bounded := false
+	for k := range sets {
+		s := &sets[k]
+		if s.Path == "" || (s.Value == nil && s.Match == nil) {
+			continue
+		}
+		id, ok := p.PathID(s.Path)
+		if !ok {
+			return 0, true
+		}
+		counts, ok := p.Counts(id)
+		if !ok {
+			continue
+		}
+		if s.Value != nil {
+			i := slices.IndexFunc(counts.Values, func(v []byte) bool { return bytes.Equal(v, s.Value) })
+			if i < 0 {
+				return 0, true
+			}
+			capRows = min(capRows, counts.Rows[i])
+			bounded = true
+
+			continue
+		}
+		var sum uint64
+		for i, v := range counts.Values {
+			if s.Match(v) {
+				sum += counts.Rows[i]
+			}
+		}
+		capRows = min(capRows, sum)
+		bounded = true
+	}
+
+	return capRows, bounded
+}
+
+// SampleBlocks computes scan-unit admission from part/block metadata
+// (MinTime/MaxTime, KeyFilter, footer Counts) without opening unopened parts,
+// and visits up to maxSamples evenly spaced admitted blocks. For each sampled
+// block it checks token filters via a FilterCursor and calls fn(p, b, rows),
+// passing b == nil when token filters rule the block out.
+func (s *Snapshot) SampleBlocks(ctx context.Context, opts ScanOptions, maxSamples int, fn func(p *part.Part, b *part.Block, blockRows int) error) (SampleStats, error) {
+	stats := SampleStats{CountedRowsCap: math.MaxUint64}
+	minT, maxT := opts.MinTime, opts.MaxTime
+	if minT == 0 && maxT == 0 {
+		minT, maxT = math.MinInt64, math.MaxInt64
+	}
+	if minT > maxT {
+		stats.CountedRowsCap = 0
+
+		return stats, nil
+	}
+	parts := s.v.parts
+	key := opts.Key
+	if key.empty() {
+		key = s.key
+	}
+	keyPrefix, keyRanges := key.prefix(), key.ranges(ctx)
+
+	lists := scanListsPool.Get().(*scanLists)
+	defer func() {
+		clear(lists.empties)
+		scanListsPool.Put(lists)
+	}()
+	units, ids := lists.units[:0], lists.ids[:0]
+	empties := lists.empties[:0]
+	for range parts {
+		empties = append(empties, nil)
+	}
+	sets := opts.ColumnTokens
+	allCounted := true
+	var countedSum uint64
+
+	for n, h := range parts {
+		if err := ctx.Err(); err != nil {
+			return stats, err
+		}
+		hMinT, hMaxT := h.MetaTimeBounds()
+		if hMaxT < minT || hMinT > maxT {
+			continue
+		}
+		if !h.IsOpen() {
+			stats.UnopenRows += h.Rows
+			allCounted = false
+
+			continue
+		}
+		at := len(ids)
+		var named bool
+		ids, named = resolveTokens(ids, h.Part, sets)
+		if !named || !decideCounted(ids[at:], h.Part, sets) {
+			continue
+		}
+		ids, named = resolveTests(ids, h.Part, opts.Either)
+		if !named {
+			continue
+		}
+		partCap, hasCap := partCountedRowsCap(h.Part, sets)
+		if hasCap && partCap == 0 {
+			continue
+		}
+		runs := append(lists.runs[:0], [2]int{0, h.NumBlocks()})
+		if h.Ordered() && key.covers(h.SortKey()) {
+			if len(key.In) == 0 && !key.InRange {
+				first, end := h.BlocksWithKeyPrefix(keyPrefix)
+				runs[0] = [2]int{first, end}
+			} else {
+				runs = keyBlocks(ctx, runs[:0], h.Part, keyRanges)
+			}
+		}
+		lists.runs = runs
+		var partRows uint64
+		for _, run := range runs {
+			for i := run[0]; i < run[1]; i++ {
+				if i&255 == 0 && ctx.Err() != nil {
+					return stats, ctx.Err()
+				}
+				rows, lo, hi := h.BlockStats(i)
+				if hi < minT || lo > maxT {
+					continue
+				}
+				if opts.Skip != nil && opts.Skip(h.Part, i) {
+					continue
+				}
+				units = append(units, scanUnit{part: int32(n), block: int32(i), ids: int32(at), first: lo, last: hi})
+				stats.AdmittedBlocks++
+				stats.AdmittedRows += uint64(rows)
+				partRows += uint64(rows)
+			}
+		}
+		if partRows == 0 {
+			continue
+		}
+		if hasCap {
+			countedSum += min(partCap, partRows)
+		} else {
+			allCounted = false
+		}
+	}
+	lists.units, lists.ids, lists.empties = units, ids, empties
+	if allCounted && stats.UnopenRows == 0 {
+		stats.CountedRowsCap = countedSum
+	}
+	if len(units) == 0 || maxSamples <= 0 || fn == nil {
+		return stats, nil
+	}
+
+	var sampleErr error
+	r := scanRun{
+		ctx: ctx,
+		cancel: func(err error) {
+			if sampleErr == nil {
+				sampleErr = err
+			}
+		},
+		opts: &opts, parts: parts, units: units, ids: ids, empties: empties,
+		minT: minT, maxT: maxT, workers: 1,
+	}
+	b := blockPool.Get()
+	b.SetContext(ctx)
+	defer func() {
+		b.Release()
+		b.SetContext(context.Background())
+		blockPool.Put(b)
+	}()
+	var fc part.FilterCursor
+	defer fc.Close()
+
+	k := min(maxSamples, len(units))
+	for j := 0; j < k; j++ {
+		if err := ctx.Err(); err != nil {
+			return stats, err
+		}
+		u := &units[(j*len(units))/k]
+		p := parts[u.part].Part
+		rows, _, _ := p.BlockStats(int(u.block))
+		if !r.admit(&fc, u) {
+			if sampleErr != nil {
+				return stats, sampleErr
+			}
+			if err := ctx.Err(); err != nil {
+				return stats, err
+			}
+			if err := fn(p, nil, rows); err != nil {
+				return stats, err
+			}
+
+			continue
+		}
+		if err := p.OpenBlock(int(u.block), b); err != nil {
+			return stats, err
+		}
+		err := fn(p, b, rows)
+		b.ReleaseBlock()
+		if err != nil {
+			return stats, err
+		}
+	}
+
+	return stats, nil
+}

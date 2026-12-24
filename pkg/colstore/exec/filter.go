@@ -1756,11 +1756,202 @@ func (w *worker) inSelected(p *pred, s *selection) (bool, error) {
 	})
 }
 
-// inSetSelected refines a sparse ascending selection s in place against OpInSet
+// inSetSelected narrows a sparse selection s in place for an OpInSet predicate
 // (or NOT(OpInSet) when negateAll is true, which retains NULL/missing/non-string
-// rows). It probes packed 16-byte lowercase hex columns directly without
-// expanding 32-byte strings or writing a full-block mask.
+// rows). When negateAll is false it handles encDict columns up to half the block
+// via code bitmaps and encFlat/blobPacked columns up to a quarter of the block
+// via DecodePackedHex16Rows, PackedTextOf, TextOf, or DecodeRows.
 func (w *worker) inSetSelected(p *pred, s *selection, negateAll bool) (bool, error) {
+	if negateAll {
+		return w.inSetSelectedNegateAll(p, s)
+	}
+	vs, neg := p.vset, p.not
+	if w.shared != nil {
+		if !w.toSparseList(s, w.rows/4) {
+			return false, nil
+		}
+		c := w.sharedColumn(p.path, vec.KindString)
+		if c == nil {
+			s.list = s.list[:0]
+
+			return true, nil
+		}
+		w.filterDecodedInSet(c, s, vs, neg)
+
+		return true, nil
+	}
+	ref := w.ref(p.path, vec.KindString)
+	if ref == nil {
+		s.list = s.list[:0]
+		s.kind = selList
+
+		return true, nil
+	}
+	if slot := p.path*kindSlots + int(vec.KindString) - 1; w.state[slot] == slotDecoded {
+		limit := w.rows / 4
+		if w.cols[slot].Layout == vec.Dict {
+			limit = (w.rows - 1) / 2
+		}
+		if !w.toSparseList(s, limit) {
+			return false, nil
+		}
+		w.filterDecodedInSet(&w.cols[slot], s, vs, neg)
+
+		return true, nil
+	}
+	if ref.Const() {
+		if !w.toSparseList(s, w.rows/4) {
+			return false, nil
+		}
+		if vs.ContainsBytes(ref.ConstBytes()) == neg {
+			s.list = s.list[:0]
+
+			return true, nil
+		}
+		if ref.Count < w.rows {
+			valid, err := w.presence(p.path, vec.KindString)
+			if err != nil {
+				return false, err
+			}
+			if valid != nil {
+				s.list = vec.IndexesAndBitmap(s.list, valid)
+			}
+		}
+
+		return true, nil
+	}
+	if ref.Dict() {
+		if !w.toSparseList(s, (w.rows-1)/2) {
+			return false, nil
+		}
+
+		return w.inSetSelectedDict(p.path, ref, s, vs, neg)
+	}
+	if !w.toSparseList(s, w.rows/4) {
+		return false, nil
+	}
+	if len(s.list) == 0 {
+		return true, nil
+	}
+	if ref.Shared() || ref.SharedResidual() || ref.Timed() {
+		if err := w.b.DecodeRows(ref, s.list, &w.candText); err != nil {
+			return false, err
+		}
+		w.decoded = true
+		w.filterDecodedInSet(&w.candText, s, vs, neg)
+
+		return true, nil
+	}
+	if ref.Count < w.rows {
+		valid, err := w.presence(p.path, vec.KindString)
+		if err != nil {
+			return false, err
+		}
+		if valid != nil {
+			s.list = vec.IndexesAndBitmap(s.list, valid)
+			if len(s.list) == 0 {
+				return true, nil
+			}
+		}
+	}
+	if ref.Paged() {
+		read, pages, err := w.b.TextOf(ref, s.list, &w.candText)
+		if err != nil {
+			return false, err
+		}
+		w.decoded = true
+		w.pagesRead += int64(read)
+		w.pagesSkipped += int64(pages - read)
+		t := &w.candText
+		out := s.list[:0]
+		for k, r := range s.list {
+			if vs.ContainsBytes(t.Data[t.Offsets[k]:t.Offsets[k+1]]) != neg {
+				out = append(out, r)
+			}
+		}
+		s.list = out
+
+		return true, nil
+	}
+	if ok, err := w.b.DecodePackedHex16Rows(ref, s.list, &w.hexRows); err != nil {
+		return false, err
+	} else if ok {
+		w.decoded = true
+		hr := &w.hexRows
+		out := s.list[:0]
+		if !hr.HasEmpty {
+			vals := hr.Values
+			if !neg {
+				if !vs.HasHex() {
+					s.list = out
+
+					return true, nil
+				}
+				for k, r := range s.list {
+					v := vals[k]
+					if vs.ContainsHex16(v[0], v[1]) {
+						out = append(out, r)
+					}
+				}
+			} else {
+				if !vs.HasHex() {
+					return true, nil
+				}
+				for k, r := range s.list {
+					v := vals[k]
+					if !vs.ContainsHex16(v[0], v[1]) {
+						out = append(out, r)
+					}
+				}
+			}
+		} else {
+			vals := hr.Values
+			empty := hr.Empty
+			emptyMatch := vs.ContainsEmpty() != neg
+			for k, r := range s.list {
+				var keep bool
+				if empty[k] != 0 {
+					keep = emptyMatch
+				} else {
+					v := vals[k]
+					keep = vs.ContainsHex16(v[0], v[1]) != neg
+				}
+				if keep {
+					out = append(out, r)
+				}
+			}
+		}
+		s.list = out
+
+		return true, nil
+	}
+	if used, err := w.b.PackedTextOf(ref, s.list, &w.candText); err != nil {
+		return false, err
+	} else if used {
+		w.decoded = true
+		t := &w.candText
+		out := s.list[:0]
+		for k, r := range s.list {
+			if vs.ContainsBytes(t.Data[t.Offsets[k]:t.Offsets[k+1]]) != neg {
+				out = append(out, r)
+			}
+		}
+		s.list = out
+
+		return true, nil
+	}
+	if err := w.b.DecodeRows(ref, s.list, &w.candText); err != nil {
+		return false, err
+	}
+	w.decoded = true
+	w.filterDecodedInSet(&w.candText, s, vs, neg)
+
+	return true, nil
+}
+
+// inSetSelectedNegateAll refines a sparse ascending selection s in place for
+// NOT(OpInSet), retaining NULL, missing, and non-string rows.
+func (w *worker) inSetSelectedNegateAll(p *pred, s *selection) (bool, error) {
 	if !w.toSparseList(s, w.rows/4) {
 		return false, nil
 	}
@@ -1768,14 +1959,9 @@ func (w *worker) inSetSelected(p *pred, s *selection, negateAll bool) (bool, err
 		return true, nil
 	}
 	vs := p.vset
-	neg := p.not || negateAll
 	if w.shared == nil {
 		ref := w.ref(p.path, vec.KindString)
 		if ref == nil {
-			if !negateAll {
-				s.list = s.list[:0]
-			}
-
 			return true, nil
 		}
 		slot := p.path*kindSlots + int(vec.KindString) - 1
@@ -1796,7 +1982,7 @@ func (w *worker) inSetSelected(p *pred, s *selection, negateAll bool) (bool, err
 					} else {
 						hit = vs.ContainsHex16(hc.Values[0][0], hc.Values[0][1])
 					}
-					matchVal := hit != neg
+					matchVal := !hit
 					if hc.Valid == nil {
 						if !matchVal {
 							s.list = s.list[:0]
@@ -1805,11 +1991,7 @@ func (w *worker) inSetSelected(p *pred, s *selection, negateAll bool) (bool, err
 						return true, nil
 					}
 					for _, r := range s.list {
-						if hc.Valid.Get(int(r)) {
-							if matchVal {
-								out = append(out, r)
-							}
-						} else if negateAll {
+						if !hc.Valid.Get(int(r)) || matchVal {
 							out = append(out, r)
 						}
 					}
@@ -1821,9 +2003,7 @@ func (w *worker) inSetSelected(p *pred, s *selection, negateAll bool) (bool, err
 						for _, r := range s.list {
 							ri := int(r)
 							if !hc.IsValid(ri) {
-								if negateAll {
-									out = append(out, r)
-								}
+								out = append(out, r)
 
 								continue
 							}
@@ -1840,7 +2020,7 @@ func (w *worker) inSetSelected(p *pred, s *selection, negateAll bool) (bool, err
 								k := hc.Values[code]
 								hit = vs.ContainsHex16(k[0], k[1])
 							}
-							if hit != neg {
+							if !hit {
 								out = append(out, r)
 							}
 						}
@@ -1856,14 +2036,12 @@ func (w *worker) inSetSelected(p *pred, s *selection, negateAll bool) (bool, err
 					w.table = sized(w.table, max(n, 256))
 					table := w.table
 					clear(table[:n])
-					if hc.HasEmpty && (vs.ContainsEmpty() != neg) {
+					if hc.HasEmpty && !vs.ContainsEmpty() {
 						table[0] = 1
 					}
 					if !vs.HasHex() {
-						if neg {
-							for j := range hc.Values {
-								table[j+off] = 1
-							}
+						for j := range hc.Values {
+							table[j+off] = 1
 						}
 					} else {
 						minHex, maxHex := vs.MinHex(), vs.MaxHex()
@@ -1871,31 +2049,22 @@ func (w *worker) inSetSelected(p *pred, s *selection, negateAll bool) (bool, err
 							var hit bool
 							if part.CompareHex16(k, minHex) >= 0 {
 								if part.CompareHex16(k, maxHex) > 0 {
-									if neg {
-										for rem := j; rem < len(hc.Values); rem++ {
-											table[rem+off] = 1
-										}
+									for rem := j; rem < len(hc.Values); rem++ {
+										table[rem+off] = 1
 									}
 
 									break
 								}
 								hit = vs.ContainsHex16(k[0], k[1])
 							}
-							if hit != neg {
+							if !hit {
 								table[j+off] = 1
 							}
 						}
 					}
 					for _, r := range s.list {
 						ri := int(r)
-						if !hc.IsValid(ri) {
-							if negateAll {
-								out = append(out, r)
-							}
-
-							continue
-						}
-						if table[hc.Code(ri)] != 0 {
+						if !hc.IsValid(ri) || table[hc.Code(ri)] != 0 {
 							out = append(out, r)
 						}
 					}
@@ -1906,9 +2075,7 @@ func (w *worker) inSetSelected(p *pred, s *selection, negateAll bool) (bool, err
 					for _, r := range s.list {
 						ri := int(r)
 						if !hc.IsValid(ri) {
-							if negateAll {
-								out = append(out, r)
-							}
+							out = append(out, r)
 
 							continue
 						}
@@ -1919,7 +2086,7 @@ func (w *worker) inSetSelected(p *pred, s *selection, negateAll bool) (bool, err
 							k := hc.Values[ri]
 							hit = vs.ContainsHex16(k[0], k[1])
 						}
-						if hit != neg {
+						if !hit {
 							out = append(out, r)
 						}
 					}
@@ -1929,11 +2096,6 @@ func (w *worker) inSetSelected(p *pred, s *selection, negateAll bool) (bool, err
 				}
 			}
 		}
-	}
-	if !negateAll {
-		return w.filterSelectedStrings(p.path, s, func(v []byte) bool {
-			return vs.ContainsBytes(v) != p.not
-		})
 	}
 	c, err := w.column(p.path, vec.KindString)
 	if err != nil {
@@ -1952,6 +2114,232 @@ func (w *worker) inSetSelected(p *pred, s *selection, negateAll bool) (bool, err
 	s.list = out
 
 	return true, nil
+}
+
+// collectDictCodes marks every dictionary code referenced by rows in a stack
+// or worker bitmap and returns the strictly ascending unique codes in w.cands.
+func (w *worker) collectDictCodes(c *vec.Column, rows []uint32) []uint32 {
+	if len(c.Codes8) != 0 {
+		var bits [4]uint64
+		codes := c.Codes8
+		for _, r := range rows {
+			code := codes[r]
+			bits[code>>6] |= 1 << (code & 63)
+		}
+		w.cands = vec.Bitmap(bits[:]).AppendSet(w.cands[:0])
+
+		return w.cands
+	}
+	codes := c.Codes16
+	var maxCode uint16
+	for _, r := range rows {
+		if code := codes[r]; code > maxCode {
+			maxCode = code
+		}
+	}
+	w.entryBits = sized(w.entryBits, vec.BitmapWords(int(maxCode)+1))
+	clear(w.entryBits)
+	eb := w.entryBits
+	for _, r := range rows {
+		code := codes[r]
+		eb[code>>6] |= 1 << (code & 63)
+	}
+	w.cands = eb.AppendSet(w.cands[:0])
+
+	return w.cands
+}
+
+// inSetSelectedDict narrows s in place against a block-local encDict column,
+// decoding codes, marking referenced entries in a bitmap, and probing vs only
+// for referenced entries.
+func (w *worker) inSetSelectedDict(path int, ref *part.ColumnRef, s *selection, vs *ValueSet, neg bool) (bool, error) {
+	if len(s.list) == 0 {
+		return true, nil
+	}
+	c, err := w.entryCodes(path)
+	if err != nil {
+		return false, err
+	}
+	if c.Valid != nil {
+		s.list = vec.IndexesAndBitmap(s.list, c.Valid)
+		if len(s.list) == 0 {
+			w.decoded = true
+
+			return true, nil
+		}
+	}
+	cands := w.collectDictCodes(c, s.list)
+	w.table = sized(w.table, max(int(cands[len(cands)-1])+1, 256))
+	tab := w.table
+	matched := 0
+
+	switch {
+	case !ref.Paged():
+		if ok, err := w.b.DecodePackedHex16Rows(ref, cands, &w.hexRows); err != nil {
+			return false, err
+		} else if ok {
+			w.decoded = true
+			hr := &w.hexRows
+			vals := hr.Values
+			if !hr.HasEmpty {
+				for k, code := range cands {
+					v := vals[k]
+					if vs.ContainsHex16(v[0], v[1]) != neg {
+						tab[code] = 1
+						matched++
+					} else {
+						tab[code] = 0
+					}
+				}
+			} else {
+				empty := hr.Empty
+				emptyMatch := vs.ContainsEmpty() != neg
+				for k, code := range cands {
+					var keep bool
+					if empty[k] != 0 {
+						keep = emptyMatch
+					} else {
+						v := vals[k]
+						keep = vs.ContainsHex16(v[0], v[1]) != neg
+					}
+					if keep {
+						tab[code] = 1
+						matched++
+					} else {
+						tab[code] = 0
+					}
+				}
+			}
+
+			break
+		}
+		if used, err := w.b.PackedTextOf(ref, cands, &w.candText); err != nil {
+			return false, err
+		} else if used {
+			w.decoded = true
+			t := &w.candText
+			for k, code := range cands {
+				if vs.ContainsBytes(t.Data[t.Offsets[k]:t.Offsets[k+1]]) != neg {
+					tab[code] = 1
+					matched++
+				} else {
+					tab[code] = 0
+				}
+			}
+
+			break
+		}
+		ok, err := w.b.DecodeEntries(ref, &w.candText)
+		if err != nil || !ok {
+			return false, cmp.Or(err, part.ErrCorrupt)
+		}
+		w.decoded = true
+		t := &w.candText
+		for _, code := range cands {
+			if vs.ContainsBytes(t.Bytes(int(code))) != neg {
+				tab[code] = 1
+				matched++
+			} else {
+				tab[code] = 0
+			}
+		}
+	default:
+		read, pages, err := w.b.TextOf(ref, cands, &w.candText)
+		if err != nil {
+			return false, err
+		}
+		w.decoded = true
+		w.pagesRead += int64(read)
+		w.pagesSkipped += int64(pages - read)
+		t := &w.candText
+		for k, code := range cands {
+			if vs.ContainsBytes(t.Data[t.Offsets[k]:t.Offsets[k+1]]) != neg {
+				tab[code] = 1
+				matched++
+			} else {
+				tab[code] = 0
+			}
+		}
+	}
+
+	if matched == 0 {
+		s.list = s.list[:0]
+
+		return true, nil
+	}
+	if matched == len(cands) {
+		return true, nil
+	}
+	out := s.list[:0]
+	if len(c.Codes8) != 0 {
+		codes := c.Codes8
+		for _, r := range s.list {
+			if tab[codes[r]] != 0 {
+				out = append(out, r)
+			}
+		}
+	} else {
+		codes := c.Codes16
+		for _, r := range s.list {
+			if tab[codes[r]] != 0 {
+				out = append(out, r)
+			}
+		}
+	}
+	s.list = out
+
+	return true, nil
+}
+
+// filterDecodedInSet refines s in place against an already-decoded string
+// column for OpInSet without allocating a closure.
+func (w *worker) filterDecodedInSet(c *vec.Column, s *selection, vs *ValueSet, neg bool) {
+	switch c.Layout {
+	case vec.Const:
+		if vs.ContainsBytes(c.DictValue(0)) == neg {
+			s.list = s.list[:0]
+
+			return
+		}
+		if c.Valid != nil {
+			s.list = vec.IndexesAndBitmap(s.list, c.Valid)
+		}
+	case vec.Dict:
+		n := c.DictLen()
+		w.table = sized(w.table, max(n, 256))
+		tab := w.table[:n]
+		clear(tab)
+		out := s.list[:0]
+		for _, r := range s.list {
+			ri := int(r)
+			if !c.IsValid(ri) {
+				continue
+			}
+			code := c.Code(ri)
+			st := tab[code]
+			if st == 0 {
+				if vs.ContainsBytes(c.DictValue(code)) != neg {
+					st = 2
+				} else {
+					st = 1
+				}
+				tab[code] = st
+			}
+			if st == 2 {
+				out = append(out, r)
+			}
+		}
+		s.list = out
+	default:
+		out := s.list[:0]
+		for _, r := range s.list {
+			ri := int(r)
+			if c.IsValid(ri) && (vs.ContainsBytes(c.Data[c.Offsets[ri]:c.Offsets[ri+1]]) != neg) {
+				out = append(out, r)
+			}
+		}
+		s.list = out
+	}
 }
 
 // filterSelectedStrings refines an ascending listed selection s in place
@@ -2091,41 +2479,9 @@ func (w *worker) filterSelectedStrings(path int, s *selection, match func([]byte
 // filterSelectedDict refines s in place against a block-local dictionary
 // column, decoding and probing only the dictionary entries referenced by s.
 func (w *worker) filterSelectedDict(path int, ref *part.ColumnRef, s *selection, match func([]byte) bool) (bool, error) {
-	var c *vec.Column
-	var packed bool
-	if ref.Paged() {
-		var err error
-		if c, err = w.entryCodes(path); err != nil {
-			return false, err
-		}
-	} else {
-		ec := &w.entryCols[path]
-		if w.entryColsOK[path] {
-			c, packed = ec, true
-		} else {
-			_, ok, err := w.b.DecodePackedCodes(ref, ec)
-			if err != nil {
-				return false, err
-			}
-			if ok {
-				w.entryColsOK[path] = true
-				c, packed = ec, true
-			}
-		}
-	}
-	if c == nil {
-		var err error
-		if c, err = w.column(path, vec.KindString); err != nil {
-			return false, err
-		}
-		if c == nil {
-			s.list = s.list[:0]
-
-			return true, nil
-		}
-		w.filterDecodedStrings(c, s, match)
-
-		return true, nil
+	c, err := w.entryCodes(path)
+	if err != nil {
+		return false, err
 	}
 	if c.Valid != nil {
 		s.list = vec.IndexesAndBitmap(s.list, c.Valid)
@@ -2135,44 +2491,66 @@ func (w *worker) filterSelectedDict(path int, ref *part.ColumnRef, s *selection,
 			return true, nil
 		}
 	}
-	cands := w.cands[:0]
-	for _, r := range s.list {
-		cands = append(cands, uint32(c.Code(int(r))))
-	}
-	slices.Sort(cands)
-	cands = slices.Compact(cands)
-	w.cands = cands
-	if packed {
-		used, err := w.b.PackedTextOf(ref, cands, &w.candText)
-		if err != nil {
-			return false, err
-		}
-		if !used {
-			return false, part.ErrCorrupt
-		}
-	} else {
+	cands := w.collectDictCodes(c, s.list)
+	w.table = sized(w.table, max(int(cands[len(cands)-1])+1, 256))
+	tab := w.table
+	if ref.Paged() {
 		read, pages, err := w.b.TextOf(ref, cands, &w.candText)
 		if err != nil {
 			return false, err
 		}
+		w.decoded = true
 		w.pagesRead += int64(read)
 		w.pagesSkipped += int64(pages - read)
-	}
-	w.decoded = true
-	w.table = sized(w.table, max(int(cands[len(cands)-1])+1, 256))
-	tab := w.table
-	t := &w.candText
-	for k, code := range cands {
-		if match(t.Data[t.Offsets[k]:t.Offsets[k+1]]) {
-			tab[code] = 1
-		} else {
-			tab[code] = 0
+		t := &w.candText
+		for k, code := range cands {
+			if match(t.Data[t.Offsets[k]:t.Offsets[k+1]]) {
+				tab[code] = 1
+			} else {
+				tab[code] = 0
+			}
+		}
+	} else if used, err := w.b.PackedTextOf(ref, cands, &w.candText); err != nil {
+		return false, err
+	} else if used {
+		w.decoded = true
+		t := &w.candText
+		for k, code := range cands {
+			if match(t.Data[t.Offsets[k]:t.Offsets[k+1]]) {
+				tab[code] = 1
+			} else {
+				tab[code] = 0
+			}
+		}
+	} else {
+		ok, err := w.b.DecodeEntries(ref, &w.candText)
+		if err != nil || !ok {
+			return false, cmp.Or(err, part.ErrCorrupt)
+		}
+		w.decoded = true
+		t := &w.candText
+		for _, code := range cands {
+			if match(t.Bytes(int(code))) {
+				tab[code] = 1
+			} else {
+				tab[code] = 0
+			}
 		}
 	}
 	out := s.list[:0]
-	for _, r := range s.list {
-		if tab[c.Code(int(r))] != 0 {
-			out = append(out, r)
+	if len(c.Codes8) != 0 {
+		codes := c.Codes8
+		for _, r := range s.list {
+			if tab[codes[r]] != 0 {
+				out = append(out, r)
+			}
+		}
+	} else {
+		codes := c.Codes16
+		for _, r := range s.list {
+			if tab[codes[r]] != 0 {
+				out = append(out, r)
+			}
 		}
 	}
 	s.list = out
