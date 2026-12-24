@@ -16,6 +16,10 @@ func asInt8(s []uint8) []int8 {
 	return unsafe.Slice((*int8)(unsafe.Pointer(unsafe.SliceData(s))), len(s))
 }
 
+func asUint64(s []int64) []uint64 {
+	return unsafe.Slice((*uint64)(unsafe.Pointer(unsafe.SliceData(s))), len(s))
+}
+
 func maskEq8Wide(dst, src []uint8, c uint8) int {
 	if !SIMD || len(src) < minMaskSIMDBytes {
 		return 0
@@ -57,6 +61,42 @@ func maskEq8SIMD(dst, src []uint8, c uint8) int {
 	return len(src) - len(s)
 }
 
+func maskEq16Wide(dst []uint8, src []uint16, c uint16) int {
+	if !SIMD || len(src) < 8 {
+		return 0
+	}
+	n := maskEq16SIMD(dst, src, c)
+	if n != 0 {
+		clearAVXUpperBits()
+	}
+
+	return n
+}
+
+func maskEq32Wide(dst []uint8, src []uint32, c uint32) int {
+	if !SIMD || len(src) < 8 {
+		return 0
+	}
+	n := maskEq32SIMD(dst, src, c)
+	if n != 0 {
+		clearAVXUpperBits()
+	}
+
+	return n
+}
+
+func maskRangeInt64Wide(dst []uint8, src []int64, lo, hi int64) int {
+	if !SIMD || len(src) < 8 {
+		return 0
+	}
+	n := maskRangeInt64SIMD(dst, src, lo, hi)
+	if n != 0 {
+		clearAVXUpperBits()
+	}
+
+	return n
+}
+
 func maskAndWide(dst, a, b []uint8) int {
 	if !SIMD || len(a) < minMaskSIMDBytes {
 		return 0
@@ -94,6 +134,51 @@ func maskAndSIMD(dst, a, b []uint8) int {
 	}
 	for len(sa) >= width {
 		simd.LoadUint8s(sa).And(simd.LoadUint8s(sb)).Store(sd)
+		sa = sa[width:]
+		sb = sb[width:]
+		sd = sd[width:]
+	}
+
+	return n - len(sa)
+}
+
+func maskOrWide(dst, a, b []uint8) int {
+	if !SIMD || len(a) < minMaskSIMDBytes {
+		return 0
+	}
+	n := maskOrSIMD(dst, a, b)
+	if n != 0 {
+		clearAVXUpperBits()
+	}
+
+	return n
+}
+
+func maskOrSIMD(dst, a, b []uint8) int {
+	var probe simd.Uint8s
+	width := probe.Len()
+	n := len(a)
+	sa := a
+	sb := b[:n]
+	sd := dst[:n]
+	w4 := 4 * width
+	for len(sa) >= w4 {
+		w2 := 2 * width
+		w3 := 3 * width
+		v0 := simd.LoadUint8s(sa).Or(simd.LoadUint8s(sb))
+		v1 := simd.LoadUint8s(sa[width:]).Or(simd.LoadUint8s(sb[width:]))
+		v2 := simd.LoadUint8s(sa[w2:]).Or(simd.LoadUint8s(sb[w2:]))
+		v3 := simd.LoadUint8s(sa[w3:]).Or(simd.LoadUint8s(sb[w3:]))
+		v0.Store(sd)
+		v1.Store(sd[width:])
+		v2.Store(sd[w2:])
+		v3.Store(sd[w3:])
+		sa = sa[w4:]
+		sb = sb[w4:]
+		sd = sd[w4:]
+	}
+	for len(sa) >= width {
+		simd.LoadUint8s(sa).Or(simd.LoadUint8s(sb)).Store(sd)
 		sa = sa[width:]
 		sb = sb[width:]
 		sd = sd[width:]
@@ -169,4 +254,16 @@ func maskCountSIMD(mask []uint8) (count, consumed int) {
 	}
 
 	return count, len(in) - len(s)
+}
+
+func maskIndexesWide(dst []uint32, mask []uint8) ([]uint32, int) {
+	if !SIMD || len(mask) < minMaskSIMDBytes {
+		return dst, 0
+	}
+	dst, n := maskIndexesSIMD(dst, mask)
+	if n != 0 {
+		clearAVXUpperBits()
+	}
+
+	return dst, n
 }
