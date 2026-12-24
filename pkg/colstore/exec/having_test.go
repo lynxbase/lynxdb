@@ -45,6 +45,7 @@ func TestFilterAboveAggregate(t *testing.T) {
 	}
 	for name, cond := range conds {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			filtered := &exec.Filter{Input: byColl, Cond: cond}
 			checkLayouts(t, 3000, filtered, false)
 			checkLayouts(t, 3000, &exec.Sort{Input: &exec.Project{Input: filtered, Exprs: []exec.Named{

@@ -95,6 +95,7 @@ func TestPPLQueries(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
 			plan, err := pplPlan(c.text, time.Time{})
 			if err != nil {
 				t.Fatalf("%s: %v", c.text, err)

@@ -5,8 +5,11 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math/rand"
+	"runtime"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -391,41 +394,80 @@ func TestTimedColumnsRoundTripAtTheEdgesOfTheirShapes(t *testing.T) {
 		seed, trials = 3, 60
 	}
 	r := rand.New(rand.NewSource(seed))
-	stats := timedStats{}
-	for trial := 0; trial < trials; trial++ {
+	type timedSpec struct {
+		docs      []string
+		times     []int64
+		values    []map[string]string
+		cols      []timedColumn
+		blockRows int
+	}
+	specs := make([]timedSpec, trials)
+	for trial := range trials {
 		docs, times, values, cols := timedTrial(r)
-		blockRows := []int{64, 100, 256, 1000, 4096}[r.Intn(5)]
-		var buf bytes.Buffer
-		w := NewWriter(&buf, Options{})
-		batch := shred.NewBatch(shred.Options{})
-		for from := 0; from < len(docs); from += blockRows {
-			batch.Reset()
-			for i := from; i < min(from+blockRows, len(docs)); i++ {
-				if err := batch.AddJSON([]byte(docs[i]), times[i]); err != nil {
-					t.Fatal(err)
+		specs[trial] = timedSpec{
+			docs:      docs,
+			times:     times,
+			values:    values,
+			cols:      cols,
+			blockRows: []int{64, 100, 256, 1000, 4096}[r.Intn(5)],
+		}
+	}
+	workers := min(max(runtime.GOMAXPROCS(0), 1), 8, trials)
+	workerStats := make([]timedStats, workers)
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for wi := range workers {
+		workerStats[wi] = timedStats{}
+		go func(w int) {
+			defer wg.Done()
+			localStats := workerStats[w]
+			var buf bytes.Buffer
+			batch := shred.NewBatch(shred.Options{})
+			for {
+				trial := int(next.Add(1) - 1)
+				if trial >= trials {
+					return
 				}
-			}
-			if err := w.WriteBatch(batch); err != nil {
-				t.Fatal(err)
-			}
-		}
-		if err := w.Close(); err != nil {
-			t.Fatal(err)
-		}
-		p, err := Open(buf.Bytes())
-		if err != nil {
-			t.Fatal(err)
-		}
-		func() {
-			defer func() {
-				if t.Failed() {
-					for _, c := range cols {
-						t.Logf("trial %d %s: %s density %.2f odd %.3f lag %d", trial, c.path, c.family.name, c.density, c.odd, c.lag)
+				sp := specs[trial]
+				buf.Reset()
+				pw := NewWriter(&buf, Options{})
+				for from := 0; from < len(sp.docs); from += sp.blockRows {
+					batch.Reset()
+					for i := from; i < min(from+sp.blockRows, len(sp.docs)); i++ {
+						if err := batch.AddJSON([]byte(sp.docs[i]), sp.times[i]); err != nil {
+							t.Errorf("trial %d: %v", trial, err)
+
+							return
+						}
+					}
+					if err := pw.WriteBatch(batch); err != nil {
+						t.Errorf("trial %d: %v", trial, err)
+
+						return
 					}
 				}
-			}()
-			checkTimedColumns(t, p, values, cols, stats)
-		}()
+				if err := pw.Close(); err != nil {
+					t.Errorf("trial %d: %v", trial, err)
+
+					return
+				}
+				p, err := Open(buf.Bytes())
+				if err != nil {
+					t.Errorf("trial %d: %v", trial, err)
+
+					return
+				}
+				checkTimedColumns(t, p, sp.values, sp.cols, localStats)
+			}
+		}(wi)
+	}
+	wg.Wait()
+	stats := timedStats{}
+	for _, ws := range workerStats {
+		for k, v := range ws {
+			stats[k] += v
+		}
 	}
 	for _, kind := range []string{"timed", "stamps", "digits", "against nothing", "against the time", "against a column",
 		"with exceptions", "with far values", "with low bits", "with tails", "sparse", "in a chain", "against an untimed column", "of one word", "of two words",

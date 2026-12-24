@@ -303,6 +303,7 @@ func TestConstGroupKeys(t *testing.T) {
 
 	for name, c := range plans {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			checkLayouts(t, 2000, c.plan, c.sorted)
 		})
 	}

@@ -11,6 +11,7 @@ import (
 // every core to end as one run with all its rows, merged in sets of two up
 // to the widest a merge reads until twice that many runs are left.
 func TestACompactionOfMoreRunsThanTheBudgetTakesMergesThemInTurns(t *testing.T) {
+	t.Parallel()
 	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(4))
 	skipSyncs(t)
 	s, err := OpenStore(filepath.Join(t.TempDir(), "store"), StoreOptions{SortKey: []string{"k"}, MergeFanIn: -1, MergeBlocks: 16, FlushInterval: -1})
