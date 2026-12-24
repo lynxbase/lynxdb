@@ -11,6 +11,7 @@ package manifest
 import (
 	"context"
 	"crypto/rand"
+	"encoding/binary"
 	"errors"
 
 	"github.com/google/uuid"
@@ -89,7 +90,34 @@ const (
 	ExtTagLoadLedgerEntry uint64 = 1
 	// ExtTagDeleteMeta carries query-delete tombstone bitmap/marker metadata.
 	ExtTagDeleteMeta uint64 = 2
+	// ExtTagS3SyncSeq records the highest S3 LXMF v1 manifest sequence mirrored
+	// into a local hybrid manifest for crash-safe dual-manifest reconciliation.
+	ExtTagS3SyncSeq uint64 = 4
 )
+
+// EncodeS3SyncSeq builds the optional TLV extension recording s3Seq in a local
+// hybrid manifest record.
+func EncodeS3SyncSeq(s3Seq uint64) Extension {
+	var buf [8]byte
+	binary.BigEndian.PutUint64(buf[:], s3Seq)
+	return Extension{Tag: ExtTagS3SyncSeq, Value: buf[:]}
+}
+
+// LatestS3SyncSeq scans extensions and returns the highest recorded s3_seq.
+func LatestS3SyncSeq(exts []Extension) (uint64, bool) {
+	var best uint64
+	var found bool
+	for _, ext := range exts {
+		if ext.Tag == ExtTagS3SyncSeq && len(ext.Value) == 8 {
+			seq := binary.BigEndian.Uint64(ext.Value)
+			if !found || seq > best {
+				best = seq
+				found = true
+			}
+		}
+	}
+	return best, found
+}
 
 // Extension is a forward-compatible TLV record in an LXMF v1 payload.
 // Unknown tags with bit0 == 0 are skipped by length; unknown tags with

@@ -12,6 +12,7 @@ import (
 // Cache counters (L1*, NVMe*, SingleflightDedupedBlocks) serve the tiered L1/L2
 // cache and query profile plumbing (#393, #400, #409).
 type IOStats struct {
+	S3PartsRead               atomic.Int64
 	S3GetsTotal               atomic.Int64
 	S3BytesFetched            atomic.Int64
 	CoalescedHoleBytes        atomic.Int64
@@ -31,6 +32,7 @@ type IOStats struct {
 // IOStatsSnapshot holds a plain-value point-in-time copy of IOStats suitable
 // for JSON serialization in query metadata (#409).
 type IOStatsSnapshot struct {
+	S3PartsRead               int64   `json:"s3_parts_read"`
 	S3GetsTotal               int64   `json:"s3_gets_total"`
 	S3BytesFetched            int64   `json:"s3_bytes_fetched"`
 	CoalescedHoleBytes        int64   `json:"coalesced_hole_bytes"`
@@ -49,7 +51,8 @@ type IOStatsSnapshot struct {
 
 // Empty reports whether all counters in s are zero.
 func (s IOStatsSnapshot) Empty() bool {
-	return s.S3GetsTotal == 0 &&
+	return s.S3PartsRead == 0 &&
+		s.S3GetsTotal == 0 &&
 		s.S3BytesFetched == 0 &&
 		s.CoalescedHoleBytes == 0 &&
 		s.S3WaitMS == 0 &&
@@ -85,6 +88,14 @@ func IOStatsFrom(ctx context.Context) *IOStats {
 	st, _ := ctx.Value(ioStatsContextKey{}).(*IOStats)
 
 	return st
+}
+
+// RecordPartRead increments S3PartsRead by 1 when a query accesses a cold S3 part.
+func (s *IOStats) RecordPartRead() {
+	if s == nil {
+		return
+	}
+	s.S3PartsRead.Add(1)
 }
 
 // RecordGet increments S3GetsTotal by 1 and adds bytes and waitNS.
@@ -140,6 +151,7 @@ func (s *IOStats) Snapshot() IOStatsSnapshot {
 	}
 
 	return IOStatsSnapshot{
+		S3PartsRead:               s.S3PartsRead.Load(),
 		S3GetsTotal:               s.S3GetsTotal.Load(),
 		S3BytesFetched:            s.S3BytesFetched.Load(),
 		CoalescedHoleBytes:        s.CoalescedHoleBytes.Load(),
@@ -163,7 +175,8 @@ func (s *IOStats) Empty() bool {
 		return true
 	}
 
-	return s.S3GetsTotal.Load() == 0 &&
+	return s.S3PartsRead.Load() == 0 &&
+		s.S3GetsTotal.Load() == 0 &&
 		s.S3BytesFetched.Load() == 0 &&
 		s.CoalescedHoleBytes.Load() == 0 &&
 		s.S3WaitNS.Load() == 0 &&
