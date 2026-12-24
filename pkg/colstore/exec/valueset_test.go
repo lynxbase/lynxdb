@@ -12,6 +12,7 @@ import (
 
 	"github.com/lynxbase/lynxdb/pkg/colstore"
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
+	"github.com/lynxbase/lynxdb/pkg/colstore/tokenfilter"
 	"github.com/lynxbase/lynxdb/pkg/mem"
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
@@ -457,6 +458,232 @@ func TestOpInSetBlockExecution(t *testing.T) {
 			gotNotIn, wantNotIn := runCount(notInFilter), runCount(notInRef)
 			if gotNotIn != wantNotIn || gotNotIn == 0 {
 				t.Fatalf("NOT IN count = %d, want %d", gotNotIn, wantNotIn)
+			}
+		})
+	}
+}
+
+func TestOpInSetCostAndSelectedProbing(t *testing.T) {
+	t.Parallel()
+	rng := rand.New(rand.NewPCG(101, 202))
+	hexStrs, hexVals := makeHex32Strings(rng, 400)
+
+	small := NewValueSet(nil, "test")
+	defer small.Release()
+	sw := small.NewWriter(context.Background(), 0)
+	if err := sw.AddHex16Batch(hexVals[:32]); err != nil {
+		t.Fatal(err)
+	}
+	if err := sw.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if err := small.Freeze(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	large := NewValueSet(nil, "test")
+	defer large.Release()
+	lw := large.NewWriter(context.Background(), 0)
+	if err := lw.AddHex16Batch(hexVals[:300]); err != nil {
+		t.Fatal(err)
+	}
+	if err := lw.AddBytes([]byte("00000000000000000000000000000007")); err != nil {
+		t.Fatal(err)
+	}
+	if err := lw.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if err := large.Freeze(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify predicate cost ordering: small OpInSet (2) < listed OpMatch (16)
+	// < large OpInSet (24) < multi-word match_phrase (28) < large NOT OpInSet (32).
+	t.Run("pred_costs", func(t *testing.T) {
+		col := Col("trace", KindAny)
+		body := Col("body", KindAny)
+		wordPat := tokenfilter.Word("failed").IgnoreCase()
+		phrasePat := tokenfilter.Phrase("payment failed", 0).IgnoreCase()
+		q := &query{pathIdx: map[string]int{}}
+
+		pSmall, err := q.pred(InSet(col, small), 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pLarge, err := q.pred(InSet(col, large), 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pLargeNot, err := q.pred(NotInSet(col, large), 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pLargeOr, err := q.pred(StringInFilter(col, InSet(col, large), large.NumericTexts()), 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pWord, err := q.pred(Match(body, wordPat), 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pPhrase, err := q.pred(Match(body, phrasePat), 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !(pSmall.cost < pWord.cost && pWord.cost < pLarge.cost && pLarge.cost < pPhrase.cost && pPhrase.cost < pLargeNot.cost) {
+			t.Fatalf("unexpected costs: small=%d word=%d large=%d phrase=%d largeNot=%d",
+				pSmall.cost, pWord.cost, pLarge.cost, pPhrase.cost, pLargeNot.cost)
+		}
+		if pLargeOr.cost != pLarge.cost {
+			t.Fatalf("stringInOr cost = %d, want %d", pLargeOr.cost, pLarge.cost)
+		}
+	})
+
+	// Build a multi-layout store exercising inSetSelected on:
+	// - flat packed hex16 (dense + sparse + mixed empty)
+	// - dict packed hex16 (Codes8 and Codes16)
+	// - dict general strings and flat general strings
+	// combined with both listed single-word match and multi-word phrase match.
+	const rows = 4096
+	var raw []byte
+	for i := 0; i < rows; i++ {
+		var body string
+		switch {
+		case i%19 == 0:
+			body = "checkout payment failed due to upstream timeout"
+		case i%5 == 0:
+			body = "checkout payment succeeded with ok status"
+		default:
+			body = "routine healthcheck ping completed normally"
+		}
+		var flatTrace string
+		switch {
+		case i%47 == 0:
+			flatTrace = `"t_flat":null`
+		case i%43 == 0:
+			flatTrace = `"t_flat":""`
+		default:
+			flatTrace = fmt.Sprintf(`"t_flat":%q`, hexStrs[i%len(hexStrs)])
+		}
+		var dict8Trace string
+		if i%53 == 0 {
+			dict8Trace = `"t_d8":null`
+		} else {
+			dict8Trace = fmt.Sprintf(`"t_d8":%q`, hexStrs[i%40])
+		}
+		dict16Trace := fmt.Sprintf(`"t_d16":%q`, hexStrs[i%320])
+		genFlat := fmt.Sprintf(`"g_flat":"gen-key-%06d"`, i%500)
+		genDict := fmt.Sprintf(`"g_dict":"grp-%03d"`, i%60)
+		doc := fmt.Sprintf(`{"ts":%d,"body":%q,%s,%s,%s,%s,%s}`,
+			1_700_000_000+i, body, flatTrace, dict8Trace, dict16Trace, genFlat, genDict)
+		raw = append(raw, doc...)
+		raw = append(raw, '\n')
+	}
+
+	genSet := NewValueSet(nil, "test")
+	defer genSet.Release()
+	gw := genSet.NewWriter(context.Background(), 0)
+	for i := 0; i < 300; i++ {
+		if err := gw.AddBytes([]byte(fmt.Sprintf("gen-key-%06d", i))); err != nil {
+			t.Fatal(err)
+		}
+		if i < 20 {
+			if err := gw.AddBytes([]byte(fmt.Sprintf("grp-%03d", i))); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := gw.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if err := genSet.Freeze(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, partDict := range []bool{false, true} {
+		t.Run(fmt.Sprintf("partDict_%v", partDict), func(t *testing.T) {
+			store, err := colstore.OpenStore(t.TempDir(), colstore.StoreOptions{
+				TimeFields:    []string{"ts"},
+				MergeFanIn:    -1,
+				FlushInterval: -1,
+				Part:          part.Options{Dictionary: partDict},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = store.Close() })
+			if _, err := store.Append(raw); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.Sync(); err != nil {
+				t.Fatal(err)
+			}
+			snap, err := store.ReadSnapshot(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer snap.Release()
+
+			bodyCol := Col("body", KindAny)
+			wordCond := Match(bodyCol, tokenfilter.Word("failed").IgnoreCase())
+			phraseCond := Match(bodyCol, tokenfilter.Phrase("payment failed", 0).IgnoreCase())
+
+			checks := []struct {
+				name string
+				col  string
+				vs   *ValueSet
+				cond *Expr
+			}{
+				{"flat_hex_word", "t_flat", large, wordCond},
+				{"flat_hex_phrase", "t_flat", large, phraseCond},
+				{"dict8_hex_word", "t_d8", large, wordCond},
+				{"dict16_hex_word", "t_d16", large, wordCond},
+				{"gen_flat_word", "g_flat", genSet, wordCond},
+				{"gen_dict_word", "g_dict", genSet, wordCond},
+			}
+			for _, tc := range checks {
+				for _, neg := range []bool{false, true} {
+					c := Col(tc.col, KindAny)
+					inExpr := InSet(c, tc.vs)
+					if neg {
+						inExpr = NotInSet(c, tc.vs)
+					}
+					plan := &Aggregate{
+						Input: &Scan{Filter: And(tc.cond, inExpr)},
+						Aggs:  []Agg{{Name: "n", Func: Count}},
+					}
+					got, err := Run(context.Background(), snap, plan, Options{})
+					if err != nil {
+						t.Fatalf("%s neg=%v Run: %v", tc.name, neg, err)
+					}
+					want, err := Run(context.Background(), snap, plan, Options{ScanText: true})
+					if err != nil {
+						t.Fatalf("%s neg=%v ScanText: %v", tc.name, neg, err)
+					}
+					// Also compare against scalar Holds reference.
+					refCall := Call(func() Func {
+						return func(args []Value, buf []byte) (Value, []byte) {
+							is, known := tc.vs.Holds(args[0])
+							if !known {
+								return Value{Kind: vec.KindNull}, buf
+							}
+
+							return boolValue(is != neg), buf
+						}
+					}, c)
+					refPlan := &Aggregate{
+						Input: &Scan{Filter: And(tc.cond, refCall)},
+						Aggs:  []Agg{{Name: "n", Func: Count}},
+					}
+					refRes, err := Run(context.Background(), snap, refPlan, Options{ScanText: true})
+					if err != nil {
+						t.Fatalf("%s neg=%v ref: %v", tc.name, neg, err)
+					}
+					a, b, r := got.Value(0, 0).Int, want.Value(0, 0).Int, refRes.Value(0, 0).Int
+					if a != b || a != r {
+						t.Fatalf("%s neg=%v: got=%d scanText=%d ref=%d", tc.name, neg, a, b, r)
+					}
+				}
 			}
 		})
 	}

@@ -1353,35 +1353,35 @@ type pred struct {
 	lowerASCIISafe bool
 }
 
-// stringInOr reports whether args is a per-kind string IN disjunction on one
-// column path: one OpIn plus numeric-set checks on the same path. Only one
-// kind matches per row, and on string-only blocks decide settles the numeric
-// branches in O(1), so the Or keeps OpIn's cost.
-func stringInOr(args []*pred) bool {
+// stringInOrCost reports whether args is a per-kind string IN disjunction on
+// one column path (one OpIn/OpInSet plus numeric-set checks on the same path)
+// and returns the string predicate's cost. Only one kind matches per row, and
+// on string-only blocks decide settles the numeric branches in O(1).
+func stringInOrCost(args []*pred) (int, bool) {
 	if len(args) < 2 {
-		return false
+		return 0, false
 	}
 	path := -1
-	hasStr := false
+	strCost := -1
 	for _, a := range args {
 		switch {
 		case a.kind == predStr && (a.op == OpIn || a.op == OpInSet):
-			if hasStr {
-				return false
+			if strCost >= 0 {
+				return 0, false
 			}
-			hasStr = true
+			strCost = a.cost
 		case a.kind == predNumIn:
 		default:
-			return false
+			return 0, false
 		}
 		if path < 0 {
 			path = a.path
 		} else if a.path != path {
-			return false
+			return 0, false
 		}
 	}
 
-	return hasStr
+	return strCost, strCost >= 0
 }
 
 // longestToken returns the length of the longest token that a text match
@@ -1522,8 +1522,8 @@ func (q *query) pred(e *Expr, depth int) (*pred, error) {
 				return longestToken(p.args[i]) > longestToken(p.args[j])
 			})
 		} else {
-			if stringInOr(p.args) {
-				p.cost = 2
+			if cost, ok := stringInOrCost(p.args); ok {
+				p.cost = cost
 			}
 			if len(p.args) <= 64 {
 				p.words = wordGroups(p.args)
@@ -1594,15 +1594,18 @@ func (q *query) pred(e *Expr, depth int) (*pred, error) {
 		}
 		// A whole word or single-token prefix is looked up in the lists;
 		// another match with tokens, as a phrase, narrows the values to test
-		// by their lists.
+		// by their lists and reads text pages, so it stays costlier than a
+		// selective OpInSet.
 		switch {
 		case p.exact, p.prefixed:
 			p.path = q.wordPath(col.Path)
 		case len(p.tokens) != 0:
 			p.path = q.path(col.Path)
 			q.wordPath(col.Path)
+			p.cost = 28
 		default:
 			p.path = q.path(col.Path)
+			p.cost = 28
 		}
 
 		return p, nil
@@ -1659,7 +1662,15 @@ func (q *query) pred(e *Expr, depth int) (*pred, error) {
 			return &pred{kind: predHas, path: q.pathAt(col.Path), kinds: kindBit(vec.KindString), cost: 1}, nil
 		}
 
-		return &pred{kind: predStr, op: OpInSet, path: q.path(col.Path), vset: e.ValueSet, not: e.Not, cost: 2}, nil
+		cost := 2
+		if e.ValueSet.Len() > 256 {
+			cost = 24
+			if e.Not {
+				cost = 32
+			}
+		}
+
+		return &pred{kind: predStr, op: OpInSet, path: q.path(col.Path), vset: e.ValueSet, not: e.Not, cost: cost}, nil
 	case OpEq, OpNe, OpLt, OpLe, OpGt, OpGe:
 		if len(e.Args) != 2 || e.Args[0] == nil || e.Args[1] == nil {
 			return nil, unsupported("a comparison takes two arguments")
@@ -2137,7 +2148,7 @@ func (q *query) lowerMatchPred(e *Expr, depth int) (*pred, bool, error) {
 		pat:            foldPat,
 		ngrams:         foldPat.NgramHashes(nil),
 		chars:          foldPat.CharHashes(nil),
-		cost:           16,
+		cost:           28,
 		lowerFallback:  fallback,
 		lowerAnyKind:   !stringOnly,
 		lowerASCIISafe: asciiSafe,
