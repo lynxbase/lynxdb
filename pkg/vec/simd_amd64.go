@@ -617,91 +617,104 @@ func loadNarrow32To8x64AVX512(s []uint32) archsimd.Uint8x64 {
 }
 
 func maskLookup32SIMD(dst []uint8, codes []uint32, table []uint8) int {
-	n := len(codes)
-	s := codes
-	d := dst[:n]
 	if len(table) <= 16 {
 		if simdHasAVX512 {
-			t64 := dup16x4(table)
-			tbl := archsimd.LoadUint8x64Array(&t64)
-			for len(s) >= 64 {
-				tbl.PermuteOrZeroGrouped(loadNarrow32To8x64AVX512(s).BitsToInt8()).Store(d)
-				s = s[64:]
-				d = d[64:]
-			}
-			var t16 [16]uint8
-			copy(t16[:], table)
-			tbl16 := archsimd.LoadUint8x16Array(&t16)
-			for len(s) >= 16 {
-				tbl16.PermuteOrZero(archsimd.LoadUint32x16(s).TruncToUint8().BitsToInt8()).Store(d)
-				s = s[16:]
-				d = d[16:]
-			}
-
-			return n - len(s)
+			return maskLookup32AVX512Small(dst, codes, table)
 		}
 		if simdHasAVX2 {
-			t32 := dup16x2(table)
-			tbl := archsimd.LoadUint8x32Array(&t32)
-			pack := archsimd.LoadInt8x32Array(&packByte32x8)
-			for len(s) >= 32 {
-				tbl.PermuteOrZeroGrouped(loadNarrow32To8x32AVX2(s, pack).BitsToInt8()).Store(d)
-				s = s[32:]
-				d = d[32:]
-			}
-
-			return n - len(s)
+			return maskLookup32AVX2Small(dst, codes, table)
 		}
 
 		return 0
 	}
 	if simdHasAVX512VBMI {
-		var t64 [64]uint8
-		copy(t64[:], table)
-		tbl := archsimd.LoadUint8x64Array(&t64)
-		for len(s) >= 64 {
-			tbl.Permute(loadNarrow32To8x64AVX512(s)).Store(d)
-			s = s[64:]
-			d = d[64:]
-		}
-
-		return n - len(s)
+		return maskLookup32AVX512VBMI(dst, codes, table)
 	}
 	if simdHasAVX2 {
-		b70 := archsimd.BroadcastUint8x32(0x70)
-		b10 := archsimd.BroadcastUint8x32(0x10)
-		t0a := dup16x2(table[:16])
-		t1a := dup16x2(table[16:min(32, len(table))])
-		v0 := archsimd.LoadUint8x32Array(&t0a)
-		v1 := archsimd.LoadUint8x32Array(&t1a)
-		pack := archsimd.LoadInt8x32Array(&packByte32x8)
-		if len(table) <= 32 {
-			for len(s) >= 32 {
-				c := loadNarrow32To8x32AVX2(s, pack)
-				r := v0.PermuteOrZeroGrouped(c.Add(b70).BitsToInt8()).
-					Or(v1.PermuteOrZeroGrouped(c.Xor(b10).Add(b70).BitsToInt8()))
-				r.Store(d)
-				s = s[32:]
-				d = d[32:]
-			}
+		return maskLookup32AVX2Wide(dst, codes, table)
+	}
 
-			return n - len(s)
-		}
-		b20 := archsimd.BroadcastUint8x32(0x20)
-		b30 := archsimd.BroadcastUint8x32(0x30)
-		t2a := dup16x2(table[32:min(48, len(table))])
-		v2 := archsimd.LoadUint8x32Array(&t2a)
-		var t3a [32]uint8
-		if len(table) > 48 {
-			t3a = dup16x2(table[48:])
-		}
-		v3 := archsimd.LoadUint8x32Array(&t3a)
+	return 0
+}
+
+// Keep ISA-specific kernels out of maskLookup32SIMD so Go's SSA cannot hoist
+// zero-initialized ZMM/YMM temporaries above the runtime CPU feature guards.
+//
+//go:noinline
+func maskLookup32AVX512Small(dst []uint8, codes []uint32, table []uint8) int {
+	n := len(codes)
+	s := codes
+	d := dst[:n]
+	t64 := dup16x4(table)
+	tbl := archsimd.LoadUint8x64Array(&t64)
+	for len(s) >= 64 {
+		tbl.PermuteOrZeroGrouped(loadNarrow32To8x64AVX512(s).BitsToInt8()).Store(d)
+		s = s[64:]
+		d = d[64:]
+	}
+	var t16 [16]uint8
+	copy(t16[:], table)
+	tbl16 := archsimd.LoadUint8x16Array(&t16)
+	for len(s) >= 16 {
+		tbl16.PermuteOrZero(archsimd.LoadUint32x16(s).TruncToUint8().BitsToInt8()).Store(d)
+		s = s[16:]
+		d = d[16:]
+	}
+
+	return n - len(s)
+}
+
+//go:noinline
+func maskLookup32AVX512VBMI(dst []uint8, codes []uint32, table []uint8) int {
+	n := len(codes)
+	s := codes
+	d := dst[:n]
+	var t64 [64]uint8
+	copy(t64[:], table)
+	tbl := archsimd.LoadUint8x64Array(&t64)
+	for len(s) >= 64 {
+		tbl.Permute(loadNarrow32To8x64AVX512(s)).Store(d)
+		s = s[64:]
+		d = d[64:]
+	}
+
+	return n - len(s)
+}
+
+//go:noinline
+func maskLookup32AVX2Small(dst []uint8, codes []uint32, table []uint8) int {
+	n := len(codes)
+	s := codes
+	d := dst[:n]
+	t32 := dup16x2(table)
+	tbl := archsimd.LoadUint8x32Array(&t32)
+	pack := archsimd.LoadInt8x32Array(&packByte32x8)
+	for len(s) >= 32 {
+		tbl.PermuteOrZeroGrouped(loadNarrow32To8x32AVX2(s, pack).BitsToInt8()).Store(d)
+		s = s[32:]
+		d = d[32:]
+	}
+
+	return n - len(s)
+}
+
+//go:noinline
+func maskLookup32AVX2Wide(dst []uint8, codes []uint32, table []uint8) int {
+	n := len(codes)
+	s := codes
+	d := dst[:n]
+	b70 := archsimd.BroadcastUint8x32(0x70)
+	b10 := archsimd.BroadcastUint8x32(0x10)
+	t0a := dup16x2(table[:16])
+	t1a := dup16x2(table[16:min(32, len(table))])
+	v0 := archsimd.LoadUint8x32Array(&t0a)
+	v1 := archsimd.LoadUint8x32Array(&t1a)
+	pack := archsimd.LoadInt8x32Array(&packByte32x8)
+	if len(table) <= 32 {
 		for len(s) >= 32 {
 			c := loadNarrow32To8x32AVX2(s, pack)
 			r := v0.PermuteOrZeroGrouped(c.Add(b70).BitsToInt8()).
-				Or(v1.PermuteOrZeroGrouped(c.Xor(b10).Add(b70).BitsToInt8())).
-				Or(v2.PermuteOrZeroGrouped(c.Xor(b20).Add(b70).BitsToInt8())).
-				Or(v3.PermuteOrZeroGrouped(c.Xor(b30).Add(b70).BitsToInt8()))
+				Or(v1.PermuteOrZeroGrouped(c.Xor(b10).Add(b70).BitsToInt8()))
 			r.Store(d)
 			s = s[32:]
 			d = d[32:]
@@ -709,8 +722,27 @@ func maskLookup32SIMD(dst []uint8, codes []uint32, table []uint8) int {
 
 		return n - len(s)
 	}
+	b20 := archsimd.BroadcastUint8x32(0x20)
+	b30 := archsimd.BroadcastUint8x32(0x30)
+	t2a := dup16x2(table[32:min(48, len(table))])
+	v2 := archsimd.LoadUint8x32Array(&t2a)
+	var t3a [32]uint8
+	if len(table) > 48 {
+		t3a = dup16x2(table[48:])
+	}
+	v3 := archsimd.LoadUint8x32Array(&t3a)
+	for len(s) >= 32 {
+		c := loadNarrow32To8x32AVX2(s, pack)
+		r := v0.PermuteOrZeroGrouped(c.Add(b70).BitsToInt8()).
+			Or(v1.PermuteOrZeroGrouped(c.Xor(b10).Add(b70).BitsToInt8())).
+			Or(v2.PermuteOrZeroGrouped(c.Xor(b20).Add(b70).BitsToInt8())).
+			Or(v3.PermuteOrZeroGrouped(c.Xor(b30).Add(b70).BitsToInt8()))
+		r.Store(d)
+		s = s[32:]
+		d = d[32:]
+	}
 
-	return 0
+	return n - len(s)
 }
 
 func minInt64SIMD(src []int64) (int64, int) {
