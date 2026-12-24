@@ -251,11 +251,13 @@ type DB struct {
 	spillQuota          *spill.DiskQuota
 	spillStore          *spill.LocalStore
 	tierManager         *tier.Manager
+	ioBudgetMu          sync.Mutex
 	storageIOBudget     *tier.StorageIOBudget
 	scheduler           AdmissionScheduler
 	fastScheduler       *FairQueueScheduler
 	resultCache         *exec.ResultCache
 	jobs                jobs
+	storageJobs         storageJobs
 	maxMemory           atomic.Int64
 	queryTimeout        atomic.Int64
 	maxTimeRange        atomic.Int64
@@ -1232,6 +1234,7 @@ func (db *DB) expire(now time.Time) {
 		db.log.Warn("retention removed partition", args...)
 	}
 	db.jobs.expire(now.Add(-db.cfg.JobTTL))
+	db.storageJobs.expire(now.Add(-db.cfg.JobTTL))
 }
 
 // Close cancels the running jobs, makes the appended events durable and
@@ -1244,6 +1247,7 @@ func (db *DB) Close() error {
 		if db.tierManager != nil {
 			db.tierManager.Close()
 		}
+		db.storageJobs.cancelAll()
 		db.jobs.cancelAll()
 		if db.scheduler != nil {
 			db.scheduler.Close()
