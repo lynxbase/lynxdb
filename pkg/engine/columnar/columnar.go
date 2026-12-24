@@ -40,10 +40,17 @@ type Tables interface {
 	Names() []string
 }
 
+// TableFuncResolver opens a row iterator for an external table-function scan
+// such as s3(), parquet(), iceberg(), or ndjson(). Callers attach external
+// Parquet/Iceberg scanners through Options.TableFuncResolver.
+type TableFuncResolver func(ctx context.Context, scan *ir.Scan) (pipeline.Iterator, error)
+
 // Options sets how a query runs.
 type Options struct {
 	// DefaultSource is the table that a scan without sources reads.
 	DefaultSource string
+	// TableFuncResolver handles external table-function scans (ir.Scan.TableFunc).
+	TableFuncResolver TableFuncResolver
 	// Now is the time that relative times count from; the zero time means
 	// the time of the call.
 	Now time.Time
@@ -174,7 +181,7 @@ func Run(ctx context.Context, plan *ir.Plan, tables Tables, opts Options) (*Resu
 	if schema := plan.Root.Schema(); !schema.Open {
 		out.Columns = schema.Names()
 	}
-	if scan, ok := root.(*ir.Scan); ok && len(scan.Sources) == 1 && r.ran[scan.Sources[0].Name] != nil {
+	if scan, ok := root.(*ir.Scan); ok && len(scan.Sources) == 1 && r.ran[scan.Sources[0].Name] != nil && r.ran[scan.Sources[0].Name].table != nil {
 		out.table, out.schema, out.Columnar = r.ran[scan.Sources[0].Name].table, plan.Root.Schema(), true
 		applySkippedS3()
 
@@ -231,6 +238,7 @@ type run struct {
 // that gives them and the rows of the tables it reads.
 type pushed struct {
 	table      *exec.Result
+	rows       []map[string]event.Value
 	plan       exec.Node
 	snap       *colstore.Snapshot
 	schema     ir.Schema
@@ -352,7 +360,7 @@ func (r *run) columnar(n ir.Node, root bool) (*pushed, error) {
 			at = ins[0]
 		}
 	}
-	if len(scan.Sources) == 1 && r.ran[scan.Sources[0].Name] != nil {
+	if scan.TableFunc != nil || (len(scan.Sources) == 1 && r.ran[scan.Sources[0].Name] != nil) {
 		return nil, nil
 	}
 	before := r.acct.Held()
@@ -482,10 +490,23 @@ func sourceNames(sources []ir.Source, defaultSource string, tables func() []stri
 // plan that the columnar executor runs, or the events of the scan's tables
 // as its hints ask for them. Rows that need no order come block by block.
 func (r *run) source(scan *ir.Scan) (pipeline.Iterator, error) {
+	if scan.TableFunc != nil {
+		if r.opts.TableFuncResolver == nil {
+			return nil, fmt.Errorf("columnar: external table function %s() requires a TableFuncResolver", scan.TableFunc.Name)
+		}
+		return r.opts.TableFuncResolver(r.ctx, scan)
+	}
 	if len(scan.Sources) == 1 {
 		if part, ok := r.ran[scan.Sources[0].Name]; ok {
 			if part.plan != nil {
 				return &stream{r: r, snap: part.snap, plan: part.plan, schema: part.schema}, nil
+			}
+			if part.rows != nil {
+				copied := make([]map[string]event.Value, len(part.rows))
+				for i, row := range part.rows {
+					copied[i] = maps.Clone(row)
+				}
+				return pipeline.NewRowScanIterator(copied, r.opts.BatchSize), nil
 			}
 
 			rows, err := rowsOfChecked(r.ctx, part.table, part.schema, &r.acct)

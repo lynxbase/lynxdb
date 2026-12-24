@@ -41,6 +41,9 @@ func resolved(r *run, n ir.Node) (ir.Node, []string, error) {
 	if err := r.ctx.Err(); err != nil {
 		return nil, nil, err
 	}
+	if w, ok := n.(*ir.With); ok {
+		return resolveWith(r, w)
+	}
 	if agg, ok := n.(*ir.Aggregate); ok {
 		if rewritten, warned, handled, err := resolveSymmetricSemiJoinDC(r, agg); handled || err != nil {
 			return rewritten, warned, err
@@ -96,6 +99,84 @@ func resolved(r *run, n ir.Node) (ir.Node, []string, error) {
 	}
 
 	return out, warnings, nil
+}
+
+// resolveWith materializes each multi-reference CTE once (using the columnar
+// executor when eligible, otherwise the row engine) and substitutes CTERef
+// nodes in subsequent CTEs and Body (including inside subqueries) with scans
+// over the materialized result.
+func resolveWith(r *run, w *ir.With) (ir.Node, []string, error) {
+	var warnings []string
+	cteScans := make(map[string]*ir.Scan, len(w.CTEs))
+	for _, cte := range w.CTEs {
+		ctePlan := substituteCTERefs(cte.Plan, cteScans)
+		ctePlan, w1, err := resolved(r, ctePlan)
+		if err != nil {
+			return nil, nil, err
+		}
+		warnings = append(warnings, w1...)
+		warnings = append(warnings, r.absentFields(ctePlan)...)
+		r.recordColdWarnings(ctePlan)
+
+		pushedPlan, err := r.push(prepareAggs(ctePlan), false)
+		if err != nil {
+			return nil, nil, err
+		}
+		// If the CTE ran completely in the columnar executor as a materialized table, reuse it directly.
+		if scan, ok := pushedPlan.(*ir.Scan); ok && len(scan.Sources) == 1 {
+			if p := r.ran[scan.Sources[0].Name]; p != nil && p.table != nil {
+				cteScans[cte.Name] = scan
+				continue
+			}
+		}
+		// Otherwise materialize rows once into r.acct against the query budget.
+		bound := irplan.BindScanTime(pushedPlan, r.opts.Now)
+		it, err := r.build(bound)
+		if err != nil {
+			return nil, nil, err
+		}
+		rows, err := pipeline.CollectAllInto(r.ctx, it, &r.acct)
+		if err != nil {
+			return nil, nil, r.budget.Check(err)
+		}
+		name := fmt.Sprintf("%s_cte_%d", pushedSource, len(r.ran))
+		if r.ran == nil {
+			r.ran = map[string]*pushed{}
+		}
+		schema := ctePlan.Schema()
+		r.ran[name] = &pushed{rows: rows, schema: schema}
+		cteScans[cte.Name] = &ir.Scan{Sources: []ir.Source{{Name: name}}, Out: schema}
+	}
+	body := substituteCTERefs(w.Body, cteScans)
+	resBody, w2, err := resolved(r, body)
+	if err != nil {
+		return nil, nil, err
+	}
+	warnings = append(warnings, w2...)
+	return resBody, warnings, nil
+}
+
+func substituteCTERefs(root ir.Node, cteScans map[string]*ir.Scan) ir.Node {
+	if len(cteScans) == 0 {
+		return root
+	}
+	return ir.Transform(root, func(n ir.Node) ir.Node {
+		if ref, ok := n.(*ir.CTERef); ok {
+			if scan, found := cteScans[ref.Name]; found {
+				cp := *scan
+				cp.Out = ref.Out
+				return &cp
+			}
+		}
+		return ir.RewriteNodeExprs(n, func(e ir.Expr) ir.Expr {
+			if sq, ok := e.(*ir.Subquery); ok {
+				cp := *sq
+				cp.Plan = substituteCTERefs(sq.Plan, cteScans)
+				return &cp
+			}
+			return e
+		})
+	})
 }
 
 type symmetricSemiJoinDC struct {
