@@ -1098,9 +1098,10 @@ func (s *Server) submitOTLPBatch(ctx context.Context, index string, b *shred.Bat
 	return res, nil
 }
 
-// submitEvents adds decoded events to the indexes they name.
+// submitEvents adds decoded events to the indexes they name using the
+// database's default durability mode.
 func (s *Server) submitEvents(ctx context.Context, protocol string, events []*event.Event) error {
-	return s.submitEventsWithDurability(ctx, protocol, events, wal.DurabilityMemory)
+	return s.submitEventsWithDurability(ctx, protocol, events, s.db.DefaultDurability())
 }
 
 func (s *Server) submitEventsWithDurability(ctx context.Context, protocol string, events []*event.Event, dur wal.Durability) error {
@@ -1122,10 +1123,6 @@ func (s *Server) submitEventsWithDurability(ctx context.Context, protocol string
 	s.promMetrics.RecordIngest(len(events), 0)
 
 	return nil
-}
-
-func (s *Server) submitPipelineEvents(ctx context.Context, protocol string, events []*event.Event) error {
-	return s.submitPipelineEventsWithDurability(ctx, protocol, events, wal.DurabilityMemory)
 }
 
 func (s *Server) submitPipelineEventsWithDurability(ctx context.Context, protocol string, events []*event.Event, dur wal.Durability) error {

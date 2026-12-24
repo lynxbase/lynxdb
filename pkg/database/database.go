@@ -223,36 +223,36 @@ type DB struct {
 	core *columnar.DB
 	log  *slog.Logger
 
-	ingestBudget    *colstore.IngestBudget
-	mergeBudget     *colstore.MergeBudget
-	walTracker      *walTracker
-	walMu           sync.Mutex
-	walClosed       atomic.Bool
-	localWAL        atomic.Pointer[wal.LocalWAL]
-	s3WAL           atomic.Pointer[wal.S3WAL]
+	ingestBudget        *colstore.IngestBudget
+	mergeBudget         *colstore.MergeBudget
+	walTracker          *walTracker
+	walMu               sync.Mutex
+	walClosed           atomic.Bool
+	localWAL            atomic.Pointer[wal.LocalWAL]
+	s3WAL               atomic.Pointer[wal.S3WAL]
 	lastLocalTruncated  atomic.Uint64
 	lastS3Truncated     atomic.Uint64
 	lastCustomTruncated atomic.Uint64
-	spillQuota      *spill.DiskQuota
-	spillStore      *spill.LocalStore
-	tierManager     *tier.Manager
-	storageIOBudget *tier.StorageIOBudget
-	scheduler       AdmissionScheduler
-	fastScheduler   *FairQueueScheduler
-	resultCache     *exec.ResultCache
-	jobs            jobs
-	maxMemory       atomic.Int64
-	queryTimeout    atomic.Int64
-	maxTimeRange    atomic.Int64
-	timeRangeActive atomic.Int64
-	timeRangeMu     sync.Mutex
-	retentionMu     sync.Mutex
-	retention       RetentionStats
-	pressure        atomic.Pointer[pressure]
-	spaceUnknown    atomic.Bool
-	coldLowSpace    atomic.Bool
-	coldSpaceUnk    atomic.Bool
-	freeSpaceFn     func(dir string) (uint64, error)
+	spillQuota          *spill.DiskQuota
+	spillStore          *spill.LocalStore
+	tierManager         *tier.Manager
+	storageIOBudget     *tier.StorageIOBudget
+	scheduler           AdmissionScheduler
+	fastScheduler       *FairQueueScheduler
+	resultCache         *exec.ResultCache
+	jobs                jobs
+	maxMemory           atomic.Int64
+	queryTimeout        atomic.Int64
+	maxTimeRange        atomic.Int64
+	timeRangeActive     atomic.Int64
+	timeRangeMu         sync.Mutex
+	retentionMu         sync.Mutex
+	retention           RetentionStats
+	pressure            atomic.Pointer[pressure]
+	spaceUnknown        atomic.Bool
+	coldLowSpace        atomic.Bool
+	coldSpaceUnk        atomic.Bool
+	freeSpaceFn         func(dir string) (uint64, error)
 	// expired counts the events refused for being older than the
 	// retention, and told how many of them the log has reported.
 	expired atomic.Int64

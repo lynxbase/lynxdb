@@ -165,5 +165,5 @@ func (o *testObserver) ObserveWALCommit(_ string, _ time.Duration, _ int, _, _ i
 	}
 }
 
-func (o *testObserver) ObserveWALError(_ string)        {}
+func (o *testObserver) ObserveWALError(_ string)           {}
 func (o *testObserver) ObserveWALTruncate(_ string, _ int) {}

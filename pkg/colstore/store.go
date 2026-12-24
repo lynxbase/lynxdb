@@ -244,12 +244,12 @@ type Store struct {
 	// flushes left for the next one, under it and gets the next number.
 	// buffered counts the input bytes in the buffers and in unwritten, and
 	// inflight those that flushes write.
-	slots             chan struct{}
-	launched          atomic.Int32
-	loopFlushes       sync.WaitGroup
-	takeMu            sync.Mutex
-	flushSeq          uint64
-	reading           []*flushRecord // taken batches not yet published as disk parts, under takeMu
+	slots              chan struct{}
+	launched           atomic.Int32
+	loopFlushes        sync.WaitGroup
+	takeMu             sync.Mutex
+	flushSeq           uint64
+	reading            []*flushRecord // taken batches not yet published as disk parts, under takeMu
 	unwritten          []*shred.Batch
 	unwrittenBytes     int64
 	unwrittenReserved  int64

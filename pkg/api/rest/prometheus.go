@@ -58,12 +58,12 @@ type PrometheusMetrics struct {
 	ingestListenerUp           *prometheus.GaugeVec
 	decompressionRejectedTotal *prometheus.CounterVec
 
-	walCommitDuration   *prometheus.HistogramVec
-	walCommitRecords    *prometheus.HistogramVec
-	walBytesWritten     *prometheus.CounterVec
-	walRawBytes         *prometheus.CounterVec
-	walS3PutsTotal      prometheus.Counter
-	walErrorsTotal      *prometheus.CounterVec
+	walCommitDuration    *prometheus.HistogramVec
+	walCommitRecords     *prometheus.HistogramVec
+	walBytesWritten      *prometheus.CounterVec
+	walRawBytes          *prometheus.CounterVec
+	walS3PutsTotal       prometheus.Counter
+	walErrorsTotal       *prometheus.CounterVec
 	walSegmentsTruncated *prometheus.CounterVec
 }
 
