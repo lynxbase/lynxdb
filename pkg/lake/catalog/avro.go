@@ -7,10 +7,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"math"
+	"strings"
 	"sync"
 
+	"github.com/klauspost/compress/snappy"
 	"github.com/klauspost/compress/zstd"
 )
 
@@ -73,13 +76,17 @@ type avroSchema struct {
 }
 
 func parseAvroSchema(raw any, named map[string]*avroSchema) (*avroSchema, error) {
+	return parseAvroSchemaNS(raw, named, "")
+}
+
+func parseAvroSchemaNS(raw any, named map[string]*avroSchema, parentNS string) (*avroSchema, error) {
 	switch v := raw.(type) {
 	case string:
-		return parseAvroPrimitiveOrRef(v, named)
+		return parseAvroPrimitiveOrRef(v, named, parentNS)
 	case []any:
 		branches := make([]*avroSchema, len(v))
 		for i, b := range v {
-			bs, err := parseAvroSchema(b, named)
+			bs, err := parseAvroSchemaNS(b, named, parentNS)
 			if err != nil {
 				return nil, err
 			}
@@ -92,9 +99,15 @@ func parseAvroSchema(raw any, named map[string]*avroSchema) (*avroSchema, error)
 		switch t {
 		case "record":
 			name, _ := v["name"].(string)
-			ns, _ := v["namespace"].(string)
+			ns, hasNS := v["namespace"].(string)
+			if !hasNS {
+				ns = parentNS
+			}
 			fullName := name
-			if ns != "" && name != "" && !bytes.Contains([]byte(name), []byte(".")) {
+			effectiveNS := ns
+			if idx := strings.LastIndexByte(name, '.'); idx >= 0 {
+				effectiveNS = name[:idx]
+			} else if ns != "" && name != "" {
 				fullName = ns + "." + name
 			}
 			rec := &avroSchema{Kind: avroRecord, Name: fullName}
@@ -112,7 +125,7 @@ func parseAvroSchema(raw any, named map[string]*avroSchema) (*avroSchema, error)
 					return nil, fmt.Errorf("avro: invalid record field")
 				}
 				fn, _ := fm["name"].(string)
-				fs, err := parseAvroSchema(fm["type"], named)
+				fs, err := parseAvroSchemaNS(fm["type"], named, effectiveNS)
 				if err != nil {
 					return nil, fmt.Errorf("avro: field %q: %w", fn, err)
 				}
@@ -121,14 +134,14 @@ func parseAvroSchema(raw any, named map[string]*avroSchema) (*avroSchema, error)
 
 			return rec, nil
 		case "array":
-			items, err := parseAvroSchema(v["items"], named)
+			items, err := parseAvroSchemaNS(v["items"], named, parentNS)
 			if err != nil {
 				return nil, err
 			}
 
 			return &avroSchema{Kind: avroArray, Items: items}, nil
 		case "map":
-			vals, err := parseAvroSchema(v["values"], named)
+			vals, err := parseAvroSchemaNS(v["values"], named, parentNS)
 			if err != nil {
 				return nil, err
 			}
@@ -136,12 +149,23 @@ func parseAvroSchema(raw any, named map[string]*avroSchema) (*avroSchema, error)
 			return &avroSchema{Kind: avroMap, Values: vals}, nil
 		case "enum":
 			name, _ := v["name"].(string)
+			ns, hasNS := v["namespace"].(string)
+			if !hasNS {
+				ns = parentNS
+			}
+			fullName := name
+			if ns != "" && name != "" && !strings.ContainsRune(name, '.') {
+				fullName = ns + "." + name
+			}
 			rawSyms, _ := v["symbols"].([]any)
 			syms := make([]string, len(rawSyms))
 			for i, s := range rawSyms {
 				syms[i], _ = s.(string)
 			}
-			es := &avroSchema{Kind: avroEnum, Name: name, Symbols: syms}
+			es := &avroSchema{Kind: avroEnum, Name: fullName, Symbols: syms}
+			if fullName != "" {
+				named[fullName] = es
+			}
 			if name != "" {
 				named[name] = es
 			}
@@ -149,8 +173,19 @@ func parseAvroSchema(raw any, named map[string]*avroSchema) (*avroSchema, error)
 			return es, nil
 		case "fixed":
 			name, _ := v["name"].(string)
+			ns, hasNS := v["namespace"].(string)
+			if !hasNS {
+				ns = parentNS
+			}
+			fullName := name
+			if ns != "" && name != "" && !strings.ContainsRune(name, '.') {
+				fullName = ns + "." + name
+			}
 			szF, _ := v["size"].(float64)
-			fs := &avroSchema{Kind: avroFixed, Name: name, FixedSize: int(szF)}
+			fs := &avroSchema{Kind: avroFixed, Name: fullName, FixedSize: int(szF)}
+			if fullName != "" {
+				named[fullName] = fs
+			}
 			if name != "" {
 				named[name] = fs
 			}
@@ -158,17 +193,17 @@ func parseAvroSchema(raw any, named map[string]*avroSchema) (*avroSchema, error)
 			return fs, nil
 		default:
 			if t != "" {
-				return parseAvroPrimitiveOrRef(t, named)
+				return parseAvroPrimitiveOrRef(t, named, parentNS)
 			}
 			// Nested schema object with non-string "type" (e.g. union/record).
-			return parseAvroSchema(v["type"], named)
+			return parseAvroSchemaNS(v["type"], named, parentNS)
 		}
 	default:
 		return nil, fmt.Errorf("avro: unsupported schema node %T", raw)
 	}
 }
 
-func parseAvroPrimitiveOrRef(name string, named map[string]*avroSchema) (*avroSchema, error) {
+func parseAvroPrimitiveOrRef(name string, named map[string]*avroSchema, parentNS string) (*avroSchema, error) {
 	switch name {
 	case "null":
 		return &avroSchema{Kind: avroNull}, nil
@@ -189,6 +224,11 @@ func parseAvroPrimitiveOrRef(name string, named map[string]*avroSchema) (*avroSc
 	default:
 		if ref, ok := named[name]; ok {
 			return ref, nil
+		}
+		if parentNS != "" && !strings.ContainsRune(name, '.') {
+			if ref, ok := named[parentNS+"."+name]; ok {
+				return ref, nil
+			}
 		}
 
 		return nil, fmt.Errorf("avro: unknown type %q", name)
@@ -525,6 +565,30 @@ func decompressAvroBlock(codec string, payload []byte) ([]byte, error) {
 		}
 
 		return out, nil
+	case "snappy":
+		// Per Avro 1.11 spec: snappy block is compressed bytes followed by
+		// 4-byte big-endian IEEE CRC-32 of the uncompressed block.
+		if len(payload) < 4 {
+			return nil, errors.New("avro: truncated snappy block")
+		}
+		compressed := payload[:len(payload)-4]
+		wantCRC := binary.BigEndian.Uint32(payload[len(payload)-4:])
+		decLen, err := snappy.DecodedLen(compressed)
+		if err != nil {
+			return nil, fmt.Errorf("avro: snappy decoded length: %w", err)
+		}
+		if decLen < 0 || decLen > maxAvroBlockBytes {
+			return nil, errors.New("avro: snappy block exceeds safety ceiling")
+		}
+		out, err := snappy.Decode(make([]byte, decLen), compressed)
+		if err != nil {
+			return nil, fmt.Errorf("avro: snappy decode: %w", err)
+		}
+		if gotCRC := crc32.ChecksumIEEE(out); gotCRC != wantCRC {
+			return nil, fmt.Errorf("avro: snappy crc32 mismatch got %#x want %#x", gotCRC, wantCRC)
+		}
+
+		return out, nil
 	case "zstd", "zstandard":
 		_, dec := avroZstd()
 		out, err := dec.DecodeAll(payload, nil)
@@ -579,6 +643,9 @@ func encodeAvroOCF(schemaJSON string, codec string, records []map[string]any) ([
 			return nil, err
 		}
 		payload = cb.Bytes()
+	case "snappy":
+		comp := snappy.Encode(nil, blockBuf)
+		payload = binary.BigEndian.AppendUint32(comp, crc32.ChecksumIEEE(blockBuf))
 	case "zstd":
 		enc, _ := avroZstd()
 		payload = enc.EncodeAll(blockBuf, nil)
