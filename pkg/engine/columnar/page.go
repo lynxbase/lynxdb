@@ -90,7 +90,7 @@ func pagePlan(plan *ir.Plan, bound int) (*ir.Plan, int64) {
 }
 
 // Total returns the number of rows before API pagination and whether the
-// count is exact. An early stop reports the number known to exist.
+// count is exact. An early stop or unavailable cold partitions report exact=false.
 func (r *Result) Total() (int, bool) {
-	return max(r.total, r.Len()), !r.partial
+	return max(r.total, r.Len()), !r.partial && !r.incomplete
 }

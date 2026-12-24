@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/lynxbase/lynxdb/pkg/colstore/manifest"
 	"github.com/lynxbase/lynxdb/pkg/ir"
 )
 
@@ -181,4 +182,65 @@ func (r *run) absentFrom(scan *ir.Scan, read []string) []string {
 	}
 
 	return out
+}
+
+type missingColdTables interface {
+	MissingCold(name string) ([]manifest.PartEntry, string)
+}
+
+// missingColdWarnings reports warnings and sets incomplete=true whenever any
+// scan in n overlaps unavailable LocationLocalCold parts set aside at startup.
+func (r *run) missingColdWarnings(n ir.Node) ([]string, bool) {
+	mt, ok := r.tables.(missingColdTables)
+	if !ok {
+		return nil, false
+	}
+	var (
+		warnings   []string
+		warnedIdx  map[string]bool
+		incomplete bool
+	)
+	ir.WalkPlan(n, func(node ir.Node) bool {
+		scan, isScan := node.(*ir.Scan)
+		if !isScan || (len(scan.Sources) == 1 && strings.HasPrefix(scan.Sources[0].Name, pushedSource)) {
+			return true
+		}
+		earliest, latest := scan.Time.Resolve(r.opts.Now)
+		names, _ := r.sources(scan)
+		for _, name := range names {
+			if warnedIdx[name] {
+				continue
+			}
+			missing, coldDir := mt.MissingCold(name)
+			if len(missing) == 0 {
+				continue
+			}
+			overlap := 0
+			for i := range missing {
+				p := &missing[i]
+				if !earliest.IsZero() && p.MaxTime < earliest.UnixNano() {
+					continue
+				}
+				if !latest.IsZero() && p.MinTime >= latest.UnixNano() {
+					continue
+				}
+				overlap++
+			}
+			if overlap == 0 {
+				continue
+			}
+			if warnedIdx == nil {
+				warnedIdx = make(map[string]bool)
+			}
+			warnedIdx[name] = true
+			incomplete = true
+			if coldDir != "" {
+				warnings = append(warnings, fmt.Sprintf("index %s has %d unavailable cold part(s) on %s; results are incomplete", name, overlap, coldDir))
+			} else {
+				warnings = append(warnings, fmt.Sprintf("index %s has %d unavailable cold part(s); results are incomplete", name, overlap))
+			}
+		}
+		return true
+	})
+	return warnings, incomplete
 }
