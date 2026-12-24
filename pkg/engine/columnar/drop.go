@@ -83,6 +83,7 @@ func (db *DB) DeleteIndex(index string) (DeletedIndex, bool, error) {
 		delete(db.stores, index)
 		delete(db.settings, index)
 		delete(db.indexIDs, index)
+		db.refreshMaxTimeRangeLocked()
 		return nil
 	})
 	removed := DeletedIndex{Events: events, Bytes: bytes}

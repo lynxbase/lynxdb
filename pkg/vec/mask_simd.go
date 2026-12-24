@@ -85,6 +85,107 @@ func maskEq32Wide(dst []uint8, src []uint32, c uint32) int {
 	return n
 }
 
+func maskNe8Wide(dst, src []uint8, c uint8) int {
+	if !SIMD || len(src) < minMaskSIMDBytes {
+		return 0
+	}
+	n := maskNe8SIMD(dst, src, c)
+	if n != 0 {
+		clearAVXUpperBits()
+	}
+
+	return n
+}
+
+func maskNe8SIMD(dst, src []uint8, c uint8) int {
+	bc := simd.BroadcastUint8s(c)
+	width := bc.Len()
+	s := src
+	o := asInt8(dst[:len(src)])
+	w4 := 4 * width
+	for len(s) >= w4 {
+		w2 := 2 * width
+		w3 := 3 * width
+		v0 := simd.LoadUint8s(s).NotEqual(bc).ToInt8s()
+		v1 := simd.LoadUint8s(s[width:]).NotEqual(bc).ToInt8s()
+		v2 := simd.LoadUint8s(s[w2:]).NotEqual(bc).ToInt8s()
+		v3 := simd.LoadUint8s(s[w3:]).NotEqual(bc).ToInt8s()
+		v0.Store(o)
+		v1.Store(o[width:])
+		v2.Store(o[w2:])
+		v3.Store(o[w3:])
+		s = s[w4:]
+		o = o[w4:]
+	}
+	for len(s) >= width {
+		simd.LoadUint8s(s).NotEqual(bc).ToInt8s().Store(o)
+		s = s[width:]
+		o = o[width:]
+	}
+
+	return len(src) - len(s)
+}
+
+func maskNe16Wide(dst []uint8, src []uint16, c uint16) int {
+	if !SIMD || len(src) < 8 {
+		return 0
+	}
+	n := maskNe16SIMD(dst, src, c)
+	if n != 0 {
+		clearAVXUpperBits()
+	}
+
+	return n
+}
+
+func maskNe32Wide(dst []uint8, src []uint32, c uint32) int {
+	if !SIMD || len(src) < 8 {
+		return 0
+	}
+	n := maskNe32SIMD(dst, src, c)
+	if n != 0 {
+		clearAVXUpperBits()
+	}
+
+	return n
+}
+
+func maskRangeUint8Wide(dst, src []uint8, lo, hi uint8) int {
+	if !SIMD || len(src) < minMaskSIMDBytes {
+		return 0
+	}
+	n := maskRangeUint8SIMD(dst, src, lo, hi)
+	if n != 0 {
+		clearAVXUpperBits()
+	}
+
+	return n
+}
+
+func maskRangeUint16Wide(dst []uint8, src []uint16, lo, hi uint16) int {
+	if !SIMD || len(src) < 8 {
+		return 0
+	}
+	n := maskRangeUint16SIMD(dst, src, lo, hi)
+	if n != 0 {
+		clearAVXUpperBits()
+	}
+
+	return n
+}
+
+func maskRangeUint32Wide(dst []uint8, src []uint32, lo, hi uint32) int {
+	if !SIMD || len(src) < 8 {
+		return 0
+	}
+	n := maskRangeUint32SIMD(dst, src, lo, hi)
+	if n != 0 {
+		clearAVXUpperBits()
+	}
+
+	return n
+}
+
 func maskRangeInt64Wide(dst []uint8, src []int64, lo, hi int64) int {
 	if !SIMD || len(src) < 8 {
 		return 0

@@ -28,12 +28,17 @@ func pplName(name string) (string, error) {
 // runInternalQuery compiles and runs a query the server builds itself over
 // [from, to); a zero end leaves that side open.
 func (s *Server) runInternalQuery(r *http.Request, src string, from, to time.Time) (*columnar.Result, error) {
+	return s.runInternalQueryWithLimit(r, src, from, to, 0)
+}
+
+func (s *Server) runInternalQueryWithLimit(r *http.Request, src string, from, to time.Time, maxTimeRange time.Duration) (*columnar.Result, error) {
 	c, err := requestPolicy(r).Compile(src)
 	if err != nil {
 		return nil, err
 	}
 	opts, _ := queryTimeRange("", "")
 	opts.From, opts.To = from, to
+	opts.MaxTimeRange = maxTimeRange
 	opts.Weight = 1
 	if key := auth.KeyInfoFromContext(r.Context()); key != nil {
 		opts.KeyID = key.ID
@@ -64,7 +69,8 @@ func (s *Server) handleListFields(w http.ResponseWriter, r *http.Request) {
 				respondError(w, ErrCodeValidationError, http.StatusBadRequest, err.Error())
 				return
 			}
-			res, err := s.runInternalQuery(r, "describe "+name, time.Time{}, time.Time{})
+			// /api/v1/fields discovers column metadata and takes no time range parameters.
+			res, err := s.runInternalQueryWithLimit(r, "describe "+name, time.Time{}, time.Time{}, -1)
 			if errors.Is(err, columnar.ErrNoIndex) {
 				continue
 			}

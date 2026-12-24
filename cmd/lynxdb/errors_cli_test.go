@@ -147,6 +147,21 @@ func TestIsQueryParseError_WrappedInQueryError(t *testing.T) {
 	}
 }
 
+func TestTimeRangeTooWideErrorClassification(t *testing.T) {
+	inner := &client.APIError{
+		HTTPStatus: 400,
+		Code:       client.ErrCodeTimeRangeTooWide,
+		Message:    "the query covers 30d, more than the 7d allowed by query.max_time_range; narrow it with from and to, or earliest=",
+	}
+	qe := &queryError{inner: inner, query: "source=logs earliest=-30d"}
+	if !client.IsTimeRangeTooWide(qe) {
+		t.Error("expected IsTimeRangeTooWide to match wrapped APIError")
+	}
+	if !isQueryParseError(qe) {
+		t.Error("expected 400 TIME_RANGE_TOO_WIDE to exit with query error status")
+	}
+}
+
 func TestIsQueryParseError_StringMatch(t *testing.T) {
 	tests := []struct {
 		msg  string

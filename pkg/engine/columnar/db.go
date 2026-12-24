@@ -69,18 +69,26 @@ var ErrMaxIndexes = errors.New("columnar: maximum index count reached")
 // ErrIndexName reports an index name that cannot name a directory.
 var ErrIndexName = errors.New("columnar: index names hold letters, digits, dots, dashes and underscores and do not start with a dot")
 
+// MaxTimeRangeSnapshot is an immutable lock-free view of per-index
+// max_time_range overrides. A nil snapshot means no index sets an override.
+type MaxTimeRangeSnapshot struct {
+	Overrides   map[string]time.Duration
+	HasPositive bool
+}
+
 // DB is a database: indexes that each keep their events in a store of
 // their own under one directory. An index comes into being with its first
 // events or with Create; its directory holds its settings.
 type DB struct {
-	cfg             Config
-	temporary       bool
-	createFailed    atomic.Pointer[error]
-	maxIndexes      atomic.Int64
-	maxQueryWorkers atomic.Int64
-	mergeWorkers    *colstore.MergeWorkerPool
-	ingestActivity  *colstore.IngestActivity
-	queryBusy       atomic.Pointer[func() bool]
+	cfg              Config
+	temporary        bool
+	createFailed     atomic.Pointer[error]
+	maxIndexes       atomic.Int64
+	maxQueryWorkers  atomic.Int64
+	maxTimeRangeSnap atomic.Pointer[MaxTimeRangeSnapshot]
+	mergeWorkers     *colstore.MergeWorkerPool
+	ingestActivity   *colstore.IngestActivity
+	queryBusy        atomic.Pointer[func() bool]
 
 	retentionMu sync.RWMutex // retention passes exclude deletions and policy changes
 	mu          sync.RWMutex
@@ -216,6 +224,7 @@ func Open(cfg Config) (*DB, error) {
 			db.Close(),
 		)
 	}
+	db.refreshMaxTimeRangeLocked()
 
 	return db, nil
 }
@@ -319,6 +328,7 @@ func (db *DB) openFromCatalog() error {
 		db.settings[entry.Name] = settings
 		db.indexIDs[entry.Name] = entry.IndexID
 	}
+	db.refreshMaxTimeRangeLocked()
 
 	return nil
 }
@@ -516,6 +526,7 @@ func (db *DB) finishCreate(index string, s *colstore.Store, settings Settings, i
 		if indexID != "" {
 			db.indexIDs[index] = indexID
 		}
+		db.refreshMaxTimeRangeLocked()
 	}
 	close(db.creating[index])
 	delete(db.creating, index)
@@ -554,8 +565,143 @@ func (db *DB) Create(index string, want Settings) (Settings, bool, error) {
 	if indexID != "" {
 		db.indexIDs[index] = indexID
 	}
+	db.refreshMaxTimeRangeLocked()
 
 	return settings.clone(), true, nil
+}
+
+// MaxTimeRangeSnapshot returns the current lock-free snapshot of per-index
+// max_time_range overrides, or nil when no index sets an override.
+func (db *DB) MaxTimeRangeSnapshot() *MaxTimeRangeSnapshot {
+	return db.maxTimeRangeSnap.Load()
+}
+
+// ResolveMaxTimeRange returns the strictest effective max_time_range limit for
+// a scan reading sources against server default fallback. A zero limit means
+// unlimited. Index is non-empty when the returned limit comes strictly from an
+// index override rather than fallback.
+func (db *DB) ResolveMaxTimeRange(sources []ir.Source, defaultSource string, fallback time.Duration) (limit time.Duration, index string) {
+	snap := db.maxTimeRangeSnap.Load()
+	if snap == nil {
+		return fallback, ""
+	}
+	if len(sources) == 0 {
+		name := defaultSource
+		if name == "" {
+			name = defaultIndex
+		}
+		if ov, ok := snap.Overrides[name]; ok {
+			if ov == fallback {
+				return ov, ""
+			}
+			return ov, name
+		}
+		return fallback, ""
+	}
+
+	var hasPattern bool
+	for _, s := range sources {
+		if s.Pattern || s.Name == "*" {
+			hasPattern = true
+			break
+		}
+	}
+	if !hasPattern {
+		for _, s := range sources {
+			var lim time.Duration
+			var srcIdx string
+			if ov, ok := snap.Overrides[s.Name]; ok {
+				lim = ov
+				if ov != fallback {
+					srcIdx = s.Name
+				}
+			} else {
+				lim = fallback
+			}
+			limit, index = stricterTimeRange(limit, index, lim, srcIdx)
+		}
+		return limit, index
+	}
+
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+	for _, s := range sources {
+		if !s.Pattern && s.Name != "*" {
+			var lim time.Duration
+			var srcIdx string
+			if ov, ok := snap.Overrides[s.Name]; ok {
+				lim = ov
+				if ov != fallback {
+					srcIdx = s.Name
+				}
+			} else {
+				lim = fallback
+			}
+			limit, index = stricterTimeRange(limit, index, lim, srcIdx)
+			continue
+		}
+		matched := false
+		for name, st := range db.settings {
+			if s.Name != "*" && !ir.MatchName(s.Name, name) {
+				continue
+			}
+			matched = true
+			var lim time.Duration
+			var srcIdx string
+			if st.MaxTimeRange != nil {
+				lim = *st.MaxTimeRange
+				if lim != fallback {
+					srcIdx = name
+				}
+			} else {
+				lim = fallback
+			}
+			limit, index = stricterTimeRange(limit, index, lim, srcIdx)
+		}
+		if !matched {
+			limit, index = stricterTimeRange(limit, index, fallback, "")
+		}
+	}
+	return limit, index
+}
+
+func stricterTimeRange(curLim time.Duration, curIdx string, candLim time.Duration, candIdx string) (time.Duration, string) {
+	if candLim <= 0 {
+		return curLim, curIdx
+	}
+	if curLim <= 0 || candLim < curLim {
+		return candLim, candIdx
+	}
+	if candLim == curLim && curIdx != "" && (candIdx == "" || candIdx < curIdx) {
+		return candLim, candIdx
+	}
+	return curLim, curIdx
+}
+
+func (db *DB) refreshMaxTimeRangeLocked() {
+	var overrides map[string]time.Duration
+	hasPositive := false
+	for name, st := range db.settings {
+		if st.MaxTimeRange == nil {
+			continue
+		}
+		if overrides == nil {
+			overrides = make(map[string]time.Duration, 4)
+		}
+		v := *st.MaxTimeRange
+		overrides[name] = v
+		if v > 0 {
+			hasPositive = true
+		}
+	}
+	if overrides == nil {
+		db.maxTimeRangeSnap.Store(nil)
+		return
+	}
+	db.maxTimeRangeSnap.Store(&MaxTimeRangeSnapshot{
+		Overrides:   overrides,
+		HasPositive: hasPositive,
+	})
 }
 
 // store returns the store of an index, or nil if it does not exist.

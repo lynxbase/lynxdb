@@ -2,6 +2,7 @@ package rest
 
 import (
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
 	"strconv"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/lynxbase/lynxdb/pkg/api/apicontracts"
 	"github.com/lynxbase/lynxdb/pkg/auth"
+	"github.com/lynxbase/lynxdb/pkg/database"
 	"github.com/lynxbase/lynxdb/pkg/engine/columnar"
 	"github.com/lynxbase/lynxdb/pkg/objstore"
 	"github.com/lynxbase/lynxdb/pkg/query"
@@ -140,7 +142,9 @@ func (s *Server) handleQueryStream(w http.ResponseWriter, r *http.Request) {
 	if took == 0 {
 		took = time.Since(start)
 	}
-	s.recordQuery(rt, took, err)
+	if !errors.Is(err, database.ErrTimeRangeTooWide) {
+		s.recordQuery(rt, took, err)
+	}
 	// A panic flushing the terminal line cannot add a second one.
 	if err == nil || metaSent {
 		return

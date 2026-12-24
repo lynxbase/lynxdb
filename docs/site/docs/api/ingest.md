@@ -220,6 +220,7 @@ curl -s localhost:3100/api/v1/indexes
 | `first_event`, `last_event` | Times of the earliest and latest event; absent for an index without stored events |
 | `retention` | Effective age limit for this index. `0s` disables age-based expiry. |
 | `retention_override` | Explicit age limit, including `0s`. Absent when the index follows the server default. |
+| `max_time_range_override` | Explicit query time range limit, including `0s`. Absent when the index follows `query.max_time_range`. |
 | `sort_key`, `time_fields`, `partition`, `retention_size`, `part_dictionary`, `word_index`, `ngram_filter` | The settings of the index, see [`PUT /indexes/{index}`](#put-indexesindex) |
 
 Query an index with `source=<name>`:
@@ -265,6 +266,7 @@ curl -s -X PUT localhost:3100/api/v1/indexes/bluesky \
 | `partition` | `storage.partition` | The span of time whose events are kept apart, from `1m` to `366d`, such as `1h` or `1d`; retention drops whole partitions |
 | `retention` | Server `retention` | Age limit such as `365d` or `6h`. Set `0` to disable age-based expiry. Size limits still apply. |
 | `retention_size` | `0` | Maximum committed part bytes for this index, as bytes or a size such as `20gb`. Zero disables the index limit. [Size retention](../operations/retention.md#limit-storage-by-size) can remove the last partition. |
+| `max_time_range` | Server `query.max_time_range` | Widest query time span allowed for scans reading this index, such as `90d` or `6h`. Set `0` to disable the limit for this index. |
 | `part_dictionary` | `storage.part_dictionary` | `true` keeps one dictionary per part for the string columns whose values repeat across its blocks, `false` none; see [Part dictionary](../configuration/storage.md#part-dictionary) for what it costs and gains |
 | `word_index` | `storage.word_index` | `true` keeps in each block lists of the rows of the frequent words of large text columns, `false` none; see [Word index](../configuration/storage.md#word-index) |
 | `ngram_filter` | `storage.ngram_filter` | `true` keeps per-block 4-gram (and high-entropy character) filters for substring, wildcard and regex pruning, `false` none; see [N-gram filter](../configuration/storage.md#ngram-filter) |
@@ -281,15 +283,15 @@ It needs `ingest` or `admin` scope when authentication is on.
 
 ## PATCH /indexes/\{index\}
 
-Change the age limit of an existing index without restarting the server. With authentication on, this requires `admin` scope.
+Change mutable policy overrides (`retention` and/or `max_time_range`) of an existing index without restarting the server. With authentication on, this requires `admin` scope.
 
 ```bash
 curl -s -X PATCH localhost:3100/api/v1/indexes/audit \
   -H 'Content-Type: application/json' \
-  -d '{"retention":"365d"}'
+  -d '{"retention":"365d","max_time_range":"90d"}'
 ```
 
-Send only `retention`. Use `{"retention":0}` to disable expiry by age or `{"retention":null}` to resume following the server setting. A successful request returns `200` with the updated [index](#get-indexesindex). A missing index returns `404 NOT_FOUND`.
+Send `retention`, `max_time_range`, or both. Use `0` to disable a limit for the index or `null` to resume following the server setting. A successful request returns `200` with the updated [index](#get-indexesindex). A missing index returns `404 NOT_FOUND`.
 
 New ingest requests use the updated limit immediately. Shortening it permanently removes expired partitions on the next [retention pass](../operations/retention.md#how-retention-works).
 

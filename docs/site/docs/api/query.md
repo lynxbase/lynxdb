@@ -290,6 +290,7 @@ That second error comes from `source=main | stats count() as n by host | where s
 | `EXECUTION_ERROR` | 500 | The query failed while running |
 | `QUERY_INTERNAL_ERROR` | 500 | LynxDB recovered a panic. Use the query ID in the message to find the stack in the server log. A background job reports the same error with `status: "error"`. |
 | `QUERY_TOO_LARGE` | 400 | The query is longer than `query.max_query_length` bytes |
+| `TIME_RANGE_TOO_WIDE` | 400 | At least one scan of the query (including subsearches) covers a wider time range than `query.max_time_range` (or an index override) allows, or has no lower time bound |
 | `TOO_MANY_REQUESTS` | 429 | `query.max_concurrent` queries are already running, or the per-IP rate limit was hit. The `Retry-After` header says when to retry |
 | `VALIDATION_ERROR` | 400 | The request is malformed: no query, a `format` other than `json`, an unparsable `from` or `to`, `from` after `to`, an unsupported field on `/query/stream`, an invalid job status filter |
 | `INVALID_JSON` | 400 | The body is not valid JSON |

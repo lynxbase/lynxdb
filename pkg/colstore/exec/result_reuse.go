@@ -243,6 +243,8 @@ func resetWorkerForUnit(w *worker) {
 	w.pagesSkipped = 0
 	w.judgedColumns = 0
 	w.ruledOut = 0
+	clear(w.judged)
+	w.releaseVerdictLUTs()
 	w.byTime = 0
 	clear(w.timeMissed[:])
 	w.partialCount = false
@@ -716,7 +718,7 @@ func (x *execution) runMissedUnitsParallel(ctx context.Context, snap *colstore.S
 			return err
 		}
 		clear(sr.ux.coded)
-		clear(sr.ux.verdicts)
+		sr.ux.releaseVerdicts()
 
 		dst := x.workers[slot]
 		if dst == nil {

@@ -311,6 +311,11 @@ func (j *Job) finish(ctx context.Context, release func(), res *columnar.Result, 
 // queuing is enabled, the job registers immediately in JobQueued state and
 // transitions to JobRunning upon admission.
 func (db *DB) Submit(c *query.Compiled, src string, opts QueryOptions) (*Job, error) {
+	if db.timeRangeLimitActive(opts) {
+		if err := db.checkTimeRangeAdmission(c, &opts); err != nil {
+			return nil, err
+		}
+	}
 	req := db.admissionRequest(opts)
 	limit := db.executionLimit(opts.Timeout)
 	now := time.Now()

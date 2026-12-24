@@ -275,6 +275,9 @@ func (q *QueryConfig) validate() error {
 	if q.ResultCacheBytes < 0 {
 		return validationErr("query", "result_cache_bytes", q.ResultCacheBytes.String(), "must not be negative (0 = disabled)")
 	}
+	if q.MaxTimeRange < 0 {
+		return validationErr("query", "max_time_range", q.MaxTimeRange.String(), "must not be negative (0 = unlimited)")
+	}
 
 	return nil
 }

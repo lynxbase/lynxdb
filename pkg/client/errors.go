@@ -31,6 +31,7 @@ const (
 	ErrCodeQueryInternalError  ErrorCode = "QUERY_INTERNAL_ERROR"
 	ErrCodeQueryTimeout        ErrorCode = "QUERY_TIMEOUT"
 	ErrCodeQueryMemoryLimit    ErrorCode = "QUERY_MEMORY_LIMIT"
+	ErrCodeTimeRangeTooWide    ErrorCode = "TIME_RANGE_TOO_WIDE"
 	ErrCodeExecutionError      ErrorCode = "EXECUTION_ERROR"
 )
 
@@ -86,6 +87,12 @@ func IsInvalidQuery(err error) bool {
 // IsQueryTimeout reports whether execution exceeded the server or request limit.
 func IsQueryTimeout(err error) bool {
 	return hasCode(err, ErrCodeQueryTimeout)
+}
+
+// IsTimeRangeTooWide reports whether the server rejected the query for covering
+// a wider time range than allowed by query.max_time_range or an index override.
+func IsTimeRangeTooWide(err error) bool {
+	return hasCode(err, ErrCodeTimeRangeTooWide)
 }
 
 // IsValidationError reports whether the error is a VALIDATION_ERROR API error.

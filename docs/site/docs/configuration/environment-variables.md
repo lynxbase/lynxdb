@@ -71,6 +71,7 @@ lynxdb query 'source=main level=ERROR | stats count() by host'
 | `LYNXDB_QUERY_MAX_RESULT_LIMIT` | `query.max_result_limit` | `50000` |
 | `LYNXDB_QUERY_MAX_MEMORY` | `query.max_memory` | `0` (auto) |
 | `LYNXDB_QUERY_MAX_TOTAL_MEMORY` | `query.max_total_memory` | `0` (auto) |
+| `LYNXDB_QUERY_MAX_TIME_RANGE` | `query.max_time_range` | `0s` (unlimited) |
 | `LYNXDB_QUERY_MAX_WORKERS` | `query.max_workers` | `0` (auto) |
 
 ### Ingest

@@ -57,3 +57,15 @@ func maskLookup8Wide(dst, codes, table []uint8) int {
 
 	return n
 }
+
+func maskLookup32Wide(dst []uint8, codes []uint32, table []uint8) int {
+	if !SIMD || len(codes) < minMaskSIMDBytes || len(table) == 0 || len(table) > 64 {
+		return 0
+	}
+	n := maskLookup32SIMD(dst, codes, table)
+	if n != 0 {
+		clearAVXUpperBits()
+	}
+
+	return n
+}

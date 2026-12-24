@@ -34,6 +34,9 @@ func indexEntry(ix columnar.IndexStats) map[string]interface{} {
 	if ix.Settings.Retention != nil {
 		entry["retention_override"] = config.Duration(*ix.Settings.Retention).String()
 	}
+	if ix.Settings.MaxTimeRange != nil {
+		entry["max_time_range_override"] = config.Duration(*ix.Settings.MaxTimeRange).String()
+	}
 	if ix.Rows > 0 {
 		entry["first_event"] = ix.First.Format(time.RFC3339Nano)
 		entry["last_event"] = ix.Last.Format(time.RFC3339Nano)

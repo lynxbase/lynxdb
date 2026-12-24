@@ -151,6 +151,7 @@ func EntriesWithCLI(configPath string, cli []CLIOverride) []Entry {
 	add("query.max_memory", cfg.Query.MaxMemory.String(), dflt.Query.MaxMemory.String(), fileCfg.Query.MaxMemory.String(), LYNXDB_QUERY_MAX_MEMORY)
 	add("query.max_total_memory", cfg.Query.MaxTotalMemory.String(), dflt.Query.MaxTotalMemory.String(), fileCfg.Query.MaxTotalMemory.String(), LYNXDB_QUERY_MAX_TOTAL_MEMORY)
 	add("query.result_cache_bytes", cfg.Query.ResultCacheBytes.String(), dflt.Query.ResultCacheBytes.String(), fileCfg.Query.ResultCacheBytes.String(), LYNXDB_QUERY_RESULT_CACHE_BYTES)
+	add("query.max_time_range", cfg.Query.MaxTimeRange.String(), dflt.Query.MaxTimeRange.String(), fileCfg.Query.MaxTimeRange.String(), LYNXDB_QUERY_MAX_TIME_RANGE)
 
 	// Ingest.
 	add("ingest.max_body_size", cfg.Ingest.MaxBodySize.String(), dflt.Ingest.MaxBodySize.String(), fileCfg.Ingest.MaxBodySize.String(), LYNXDB_INGEST_MAX_BODY_SIZE)

@@ -180,6 +180,9 @@ func PrepareServer(cfg Config) (*Server, error) {
 			if cfg.Query.QueueTimeout > 0 {
 				runtimeCfg.Query.QueueTimeout = cfg.Query.QueueTimeout
 			}
+			if cfg.Query.MaxTimeRange > 0 {
+				runtimeCfg.Query.MaxTimeRange = cfg.Query.MaxTimeRange
+			}
 		}
 		if cfg.Ingest.MaxBodySize > 0 {
 			runtimeCfg.Ingest = cfg.Ingest
@@ -268,6 +271,7 @@ func PrepareServer(cfg Config) (*Server, error) {
 			MaxConcurrentPerKey:     maxPerKey,
 			MaxQueued:               cfg.Query.MaxQueued,
 			QueueTimeout:            cfg.Query.QueueTimeout.Duration(),
+			MaxTimeRange:            runtimeCfg.Query.MaxTimeRange.Duration(),
 			KeyQuota:                keyQuota,
 			JobTTL:                  cfg.Query.JobTTL,
 			RootPool:                rootPool,
@@ -711,6 +715,7 @@ func (s *Server) openDatabase() error {
 	s.dbCfg.MaxMemory = int64(s.queryCfg.MaxMemory)
 	s.dbCfg.ResultCacheBytes = int64(s.queryCfg.ResultCacheBytes)
 	s.dbCfg.QueryTimeout = s.queryCfg.Timeout.Duration()
+	s.dbCfg.MaxTimeRange = s.queryCfg.MaxTimeRange.Duration()
 	s.dbCfg.MaxQueryWorkers = s.queryCfg.MaxWorkers
 	db, err := database.Open(s.dbCfg)
 	if err != nil {

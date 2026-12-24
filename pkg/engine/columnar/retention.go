@@ -15,8 +15,24 @@ import (
 // SetRetention replaces the override on an existing index. Nil restores
 // inheritance. It waits for any pass already using the previous policy.
 func (db *DB) SetRetention(index string, retention *time.Duration) (bool, error) {
-	if retention != nil && *retention < 0 {
+	return db.UpdatePolicy(index, retention, true, nil, false)
+}
+
+// SetMaxTimeRange replaces the query max_time_range override on an existing
+// index. Nil restores inheritance of query.max_time_range and zero disables
+// the limit for this index.
+func (db *DB) SetMaxTimeRange(index string, limit *time.Duration) (bool, error) {
+	return db.UpdatePolicy(index, nil, false, limit, true)
+}
+
+// UpdatePolicy atomically updates mutable policy overrides (retention and/or
+// max_time_range) on an existing index.
+func (db *DB) UpdatePolicy(index string, retention *time.Duration, setRetention bool, maxTimeRange *time.Duration, setMaxTimeRange bool) (bool, error) {
+	if setRetention && retention != nil && *retention < 0 {
 		return false, fmt.Errorf("%w: retention must not be negative", ErrSettings)
+	}
+	if setMaxTimeRange && maxTimeRange != nil && *maxTimeRange < 0 {
+		return false, fmt.Errorf("%w: max_time_range must not be negative", ErrSettings)
 	}
 	db.retentionMu.RLock()
 	defer db.retentionMu.RUnlock()
@@ -34,7 +50,12 @@ func (db *DB) SetRetention(index string, retention *time.Duration) (bool, error)
 	db.creating[index] = make(chan struct{})
 	db.mu.Unlock()
 	defer db.finishCreate(index, nil, Settings{}, "")
-	settings.Retention = copySetting(retention)
+	if setRetention {
+		settings.Retention = copySetting(retention)
+	}
+	if setMaxTimeRange {
+		settings.MaxTimeRange = copySetting(maxTimeRange)
+	}
 	if db.cfg.Catalog != nil {
 		rawSettings, err := encodeSettingsJSON(settings)
 		if err != nil {
@@ -53,6 +74,7 @@ func (db *DB) SetRetention(index string, retention *time.Duration) (bool, error)
 	if published {
 		db.mu.Lock()
 		db.settings[index] = settings
+		db.refreshMaxTimeRangeLocked()
 		db.mu.Unlock()
 	}
 	return true, err

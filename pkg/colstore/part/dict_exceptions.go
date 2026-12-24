@@ -453,7 +453,7 @@ func (d *Dictionary) valueCompactRemoteMacro(ctx context.Context, dst []byte, i 
 
 // findCompactRemote binary-searches [loEntry, hiEntry) on a remote
 // compact-exception dictionary.
-func (d *Dictionary) findCompactRemote(ctx context.Context, value []byte, loEntry, hiEntry int) (uint32, bool, error) {
+func (d *Dictionary) searchCompactRemote(ctx context.Context, value []byte, loEntry, hiEntry int, needBound bool) (uint32, bool, error) {
 	bm, bv, err := d.pinDictSlice(ctx, d.slotsLen, d.excBitmapLen)
 	if err != nil {
 		return 0, false, err
@@ -564,12 +564,20 @@ func (d *Dictionary) findCompactRemote(ctx context.Context, value []byte, loEntr
 		if searchErr != nil {
 			return 0, false, searchErr
 		}
-		if foundIdx < 0 {
+		if foundIdx >= 0 {
+			code, err := d.codeRemote(ctx, foundIdx)
+
+			return code, err == nil, err
+		}
+		if !needBound {
 			return 0, false, nil
 		}
-		code, err := d.codeRemote(ctx, foundIdx)
+		if lo >= d.stored {
+			return uint32(d.codes), false, nil
+		}
+		code, err := d.codeRemote(ctx, lo)
 
-		return code, err == nil, err
+		return code, false, err
 	}
 
 	return 0, false, ErrCorrupt

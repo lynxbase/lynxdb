@@ -1498,8 +1498,19 @@ var findBuffers = sync.Pool{New: func() any { return new([]byte) }}
 // DictMetaTail is present, it binary-searches the resident 256 KiB macro-page
 // fence index in RAM first and then searches only the single target macro-page.
 func (d *Dictionary) Find(value []byte) (code uint32, ok bool, err error) {
+	return d.search(value, false)
+}
+
+// LowerBound returns the smallest live code whose string is >= value (or
+// uint32(d.Len()) when every stored string is < value) and whether that entry
+// equals value.
+func (d *Dictionary) LowerBound(value []byte) (code uint32, exact bool, err error) {
+	return d.search(value, true)
+}
+
+func (d *Dictionary) search(value []byte, needBound bool) (code uint32, exact bool, err error) {
 	if d.data == nil {
-		return d.FindContext(context.Background(), value)
+		return d.searchContext(context.Background(), value, needBound)
 	}
 	if err = d.ensureMeta(context.Background()); err != nil {
 		return 0, false, err
@@ -1509,7 +1520,15 @@ func (d *Dictionary) Find(value []byte) (code uint32, ok bool, err error) {
 		loEntry, hiEntry, exactIdx, status := d.fenceBounds(value)
 		switch status {
 		case fenceBefore:
-			return 0, false, nil
+			if !needBound {
+				return 0, false, nil
+			}
+			if d.stored == 0 {
+				return uint32(d.codes), false, nil
+			}
+			code, err = d.code(0)
+
+			return code, false, err
 		case fenceExact:
 			code, err = d.code(exactIdx)
 
@@ -1558,39 +1577,57 @@ func (d *Dictionary) Find(value []byte) (code uint32, ok bool, err error) {
 			}
 		}
 	}
-	buf := findBuffers.Get().(*[]byte)
-	defer findBuffers.Put(buf)
-	var cur *excPageCursor
-	if d.compactExc {
-		cur = excPageCursors.Get().(*excPageCursor)
-		defer putExcCursor(cur)
-	}
-	for lo < hi {
-		mid := int(uint(lo+hi) >> 1)
-		if *buf, err = d.entryCached((*buf)[:0], mid, cur); err != nil {
-			return 0, false, err
+	if lo < hi {
+		buf := findBuffers.Get().(*[]byte)
+		defer findBuffers.Put(buf)
+		var cur *excPageCursor
+		if d.compactExc {
+			cur = excPageCursors.Get().(*excPageCursor)
+			defer putExcCursor(cur)
 		}
-		switch c := bytes.Compare(*buf, value); {
-		case c < 0:
-			lo = mid + 1
-		case c > 0:
-			hi = mid
-		default:
-			code, err = d.code(mid)
+		for lo < hi {
+			mid := int(uint(lo+hi) >> 1)
+			if *buf, err = d.entryCached((*buf)[:0], mid, cur); err != nil {
+				return 0, false, err
+			}
+			switch c := bytes.Compare(*buf, value); {
+			case c < 0:
+				lo = mid + 1
+			case c > 0:
+				hi = mid
+			default:
+				code, err = d.code(mid)
 
-			return code, err == nil, err
+				return code, err == nil, err
+			}
 		}
 	}
+	if !needBound {
+		return 0, false, nil
+	}
+	if lo >= d.stored {
+		return uint32(d.codes), false, nil
+	}
+	code, err = d.code(lo)
 
-	return 0, false, nil
+	return code, false, err
 }
 
 // FindContext locates value using DictMetaTail's fence index (<= 2 GETs cold,
 // 1 GET warm on remote PartSources, 0 payload GETs on exact fence hits or
 // out-of-range keys).
 func (d *Dictionary) FindContext(ctx context.Context, value []byte) (code uint32, ok bool, err error) {
+	return d.searchContext(ctx, value, false)
+}
+
+// LowerBoundContext is LowerBound bound to ctx for remote PartSource dictionaries.
+func (d *Dictionary) LowerBoundContext(ctx context.Context, value []byte) (code uint32, exact bool, err error) {
+	return d.searchContext(ctx, value, true)
+}
+
+func (d *Dictionary) searchContext(ctx context.Context, value []byte, needBound bool) (code uint32, exact bool, err error) {
 	if d.data != nil {
-		return d.Find(value)
+		return d.search(value, needBound)
 	}
 	if d.source == nil {
 		return 0, false, ErrCorrupt
@@ -1602,22 +1639,38 @@ func (d *Dictionary) FindContext(ctx context.Context, value []byte) (code uint32
 		return 0, false, err
 	}
 	if len(d.fences) == 0 {
-		return d.findRemoteLegacy(ctx, value)
+		return d.searchRemoteLegacy(ctx, value, needBound)
 	}
 	loEntry, hiEntry, exactIdx, status := d.fenceBounds(value)
 	switch status {
 	case fenceBefore:
-		return 0, false, nil
+		if !needBound {
+			return 0, false, nil
+		}
+		if d.stored == 0 {
+			return uint32(d.codes), false, nil
+		}
+		code, err = d.codeRemote(ctx, 0)
+
+		return code, false, err
 	case fenceExact:
 		code, err = d.codeRemote(ctx, exactIdx)
 
 		return code, err == nil, err
 	}
 	if loEntry >= hiEntry {
-		return 0, false, nil
+		if !needBound {
+			return 0, false, nil
+		}
+		if loEntry >= d.stored {
+			return uint32(d.codes), false, nil
+		}
+		code, err = d.codeRemote(ctx, loEntry)
+
+		return code, false, err
 	}
 	if d.compactExc {
-		return d.findCompactRemote(ctx, value, loEntry, hiEntry)
+		return d.searchCompactRemote(ctx, value, loEntry, hiEntry, needBound)
 	}
 	slotBits := uint64(d.reader.slot)
 	slotSpan := uint64(d.reader.slot+7)/8 + 8
@@ -1685,12 +1738,20 @@ func (d *Dictionary) FindContext(ctx context.Context, value []byte) (code uint32
 		if searchErr != nil {
 			return 0, false, searchErr
 		}
-		if foundIdx < 0 {
+		if foundIdx >= 0 {
+			code, err = d.codeRemote(ctx, foundIdx)
+
+			return code, err == nil, err
+		}
+		if !needBound {
 			return 0, false, nil
 		}
-		code, err = d.codeRemote(ctx, foundIdx)
+		if lo >= d.stored {
+			return uint32(d.codes), false, nil
+		}
+		code, err = d.codeRemote(ctx, lo)
 
-		return code, err == nil, err
+		return code, false, err
 	}
 
 	return 0, false, ErrCorrupt
@@ -1722,7 +1783,7 @@ func (d *Dictionary) entryFromPinned(ctx context.Context, dst []byte, i int, pin
 	return dst, false, nil
 }
 
-func (d *Dictionary) findRemoteLegacy(ctx context.Context, value []byte) (uint32, bool, error) {
+func (d *Dictionary) searchRemoteLegacy(ctx context.Context, value []byte, needBound bool) (uint32, bool, error) {
 	for attempt := range 2 {
 		view, err := d.pinDataZone(ctx)
 		if err != nil {
@@ -1730,7 +1791,7 @@ func (d *Dictionary) findRemoteLegacy(ctx context.Context, value []byte) (uint32
 		}
 		var v Dictionary
 		d.initBoundView(&v, view.Data)
-		code, ok, err := v.Find(value)
+		code, ok, err := v.search(value, needBound)
 		view.Release()
 		if err == nil {
 			return code, ok, nil

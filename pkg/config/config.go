@@ -197,6 +197,12 @@ type QueryConfig struct {
 	// ResultCacheBytes caps the memory reused partial aggregate results may
 	// hold across repeated queries. Set to 0 to disable result reuse.
 	ResultCacheBytes ByteSize `yaml:"result_cache_bytes" json:"result_cache_bytes"`
+
+	// MaxTimeRange limits the widest time range any scan of a query may cover.
+	// Queries covering a wider span or lacking a lower time bound are rejected
+	// with HTTP 400 TIME_RANGE_TOO_WIDE before opening data blocks.
+	// Set to 0 to disable the server-wide limit.
+	MaxTimeRange Duration `yaml:"max_time_range" json:"max_time_range"`
 }
 
 // IngestConfig holds ingestion parameters.
