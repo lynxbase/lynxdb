@@ -404,29 +404,22 @@ func OpenStore(path string, opts StoreOptions) (*Store, error) {
 	if opts.TimeField != "" {
 		opts.Part.NoWords = append([]string{opts.TimeField}, opts.TimeFields...)
 	}
-	var dir *Dir
-	var err error
-	if opts.ColdDir != "" || opts.ColdOnMissing != ColdOnMissingFail ||
-		opts.Mode != StorageModeLocal || opts.ObjStore != nil || opts.S3Manifest != nil ||
-		opts.LedgerRetention > 0 {
-		dir, err = OpenDirWithOptions(path, DirOptions{
-			ColdDir:          opts.ColdDir,
-			ColdOnMissing:    opts.ColdOnMissing,
-			Mode:             opts.Mode,
-			IndexName:        opts.StoreID,
-			ObjStore:         opts.ObjStore,
-			ObjPrefix:        opts.ObjPrefix,
-			S3Manifest:       opts.S3Manifest,
-			OpenRemoteSource: opts.OpenRemoteSource,
-			WarmCache:        opts.WarmCache,
-			StagingMaxBytes:  opts.StagingMaxBytes,
-			UploadPool:       opts.UploadPool,
-			UploadFile:       opts.UploadFile,
-			LedgerRetention:  opts.LedgerRetention,
-		})
-	} else {
-		dir, err = OpenDir(path)
-	}
+	dir, err := OpenDirWithOptions(path, DirOptions{
+		ColdDir:          opts.ColdDir,
+		ColdOnMissing:    opts.ColdOnMissing,
+		Mode:             opts.Mode,
+		IndexName:        opts.StoreID,
+		ObjStore:         opts.ObjStore,
+		ObjPrefix:        opts.ObjPrefix,
+		S3Manifest:       opts.S3Manifest,
+		OpenRemoteSource: opts.OpenRemoteSource,
+		WarmCache:        opts.WarmCache,
+		StagingMaxBytes:  opts.StagingMaxBytes,
+		UploadPool:       opts.UploadPool,
+		UploadFile:       opts.UploadFile,
+		LedgerRetention:  opts.LedgerRetention,
+		Logger:           opts.Logger,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -511,6 +504,12 @@ func (s *Store) ColdDirPath() string { return s.dir.ColdPath() }
 
 // ColdUnavailable reports whether cold parts were set aside at startup.
 func (s *Store) ColdUnavailable() bool { return s.dir.ColdUnavailable() }
+
+// HasDamagedParts reports whether any live part failed to read at runtime.
+func (s *Store) HasDamagedParts() bool { return s.dir.HasDamagedParts() }
+
+// DamagedPartCount returns how many live parts failed to read at runtime.
+func (s *Store) DamagedPartCount() int { return s.dir.DamagedPartCount() }
 
 // Mode returns the configured storage mode of this store.
 func (s *Store) Mode() StorageMode { return s.dir.Mode() }

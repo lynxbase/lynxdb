@@ -38,6 +38,17 @@ type Handle struct {
 	lazyOpen func(ctx context.Context) (*part.Part, error)
 	opened   atomic.Pointer[part.Part]
 
+	// Mapped virtual address bounds of local mmap slices, stored as pointer-free
+	// uintptrs so SIGBUS recovery identifies the exact faulting part with zero
+	// hot-path cost or GC scan overhead.
+	dataBase   uintptr
+	dataLen    uintptr
+	blocksBase uintptr
+	blocksLen  uintptr
+
+	damagedLogged atomic.Bool
+	onDamaged     func(h *Handle, err *PartReadError)
+
 	refs    atomic.Int64
 	release func()
 }
@@ -166,6 +177,54 @@ func (h *Handle) MetaSize() uint64 {
 	}
 
 	return h.Entry.Size
+}
+
+func (h *Handle) setMappedRanges(data, blocks []byte) {
+	if len(data) > 0 {
+		h.dataBase = uintptr(unsafe.Pointer(unsafe.SliceData(data)))
+		h.dataLen = uintptr(len(data))
+	}
+	if len(blocks) > 0 {
+		h.blocksBase = uintptr(unsafe.Pointer(unsafe.SliceData(blocks)))
+		h.blocksLen = uintptr(len(blocks))
+	}
+}
+
+// OwnsMappedAddr reports whether addr falls inside one of h's local mmap mappings.
+func (h *Handle) OwnsMappedAddr(addr uintptr) bool {
+	if h.dataLen > 0 && addr >= h.dataBase && addr-h.dataBase < h.dataLen {
+		return true
+	}
+	if h.blocksLen > 0 && addr >= h.blocksBase && addr-h.blocksBase < h.blocksLen {
+		return true
+	}
+	return false
+}
+
+// PartFileName returns the base filename of the part represented by h.
+func (h *Handle) PartFileName() string {
+	if h.Entry.Key != "" {
+		return partBaseName(h.Entry.Key)
+	}
+	return ""
+}
+
+// MarkDamaged wraps cause in a PartReadError identifying h's index and part
+// file, notifying the owning directory once so the incident is logged once at
+// ERROR and reflected in server health.
+func (h *Handle) MarkDamaged(cause error) *PartReadError {
+	if existing, ok := errors.AsType[*PartReadError](cause); ok {
+		return existing
+	}
+	pre := &PartReadError{
+		Index: h.IndexName,
+		Part:  h.PartFileName(),
+		Cause: cause,
+	}
+	if h.onDamaged != nil && h.damagedLogged.CompareAndSwap(false, true) {
+		h.onDamaged(h, pre)
+	}
+	return pre
 }
 
 func (h *Handle) unref() {

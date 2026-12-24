@@ -774,6 +774,9 @@ func (s *Snapshot) ScanPartBlocks(ctx context.Context, h *Handle, start, end int
 				}
 				return ScanStats{}, fmt.Errorf("%w: %w", ErrS3Unavailable, err)
 			}
+			if isPartReadFault(err) {
+				return ScanStats{}, h.MarkDamaged(err)
+			}
 			return ScanStats{}, err
 		}
 	}
@@ -789,7 +792,19 @@ func (s *Snapshot) ScanPartBlocks(ctx context.Context, h *Handle, start, end int
 	return s.scanParts(ctx, one[:], &br, opts, fn, false)
 }
 
-func (s *Snapshot) scanParts(ctx context.Context, parts []*Handle, blockRange *[2]int, opts ScanOptions, fn BlockFunc, probeTokens bool) (ScanStats, error) {
+func (s *Snapshot) scanParts(ctx context.Context, parts []*Handle, blockRange *[2]int, opts ScanOptions, fn BlockFunc, probeTokens bool) (outStats ScanStats, err error) {
+	// Guard pre-scan part metadata/dictionary reads on the caller goroutine
+	// against SIGBUS if a mapped .part file was truncated on disk.
+	defer debug.SetPanicOnFault(debug.SetPanicOnFault(true))
+	defer func() {
+		if v := recover(); v != nil {
+			if pre, ok := recoverPartFault(v, parts); ok {
+				err = pre
+				return
+			}
+			panic(v)
+		}
+	}()
 	minT, maxT := opts.MinTime, opts.MaxTime
 	if minT == 0 && maxT == 0 {
 		minT, maxT = math.MinInt64, math.MaxInt64
@@ -1098,6 +1113,9 @@ func (r *scanRun) handlePartErr(partIdx int32, err error) bool {
 		r.cancel(fmt.Errorf("%w: %w", ErrS3Unavailable, err))
 		return false
 	}
+	if isPartReadFault(err) {
+		err = h.MarkDamaged(err)
+	}
 	r.cancel(err)
 	return false
 }
@@ -1221,9 +1239,18 @@ func (r *scanRun) each(g, lo, hi int, do func(worker int, b *part.Block, fc *par
 	r.stop.Store(int64(hi))
 	work := func(worker int) {
 		// A fault while reading mapped part bytes becomes a panic, which
-		// the recover below turns into a scan error.
+		// the recover below turns into a PartReadError (for mmap faults on a
+		// scanned part) or a panicerr scan error (for runtime bugs).
 		defer debug.SetPanicOnFault(debug.SetPanicOnFault(true))
-		defer r.panics.Recover(r.cancel)
+		defer func() {
+			if v := recover(); v != nil {
+				if pre, ok := recoverPartFault(v, r.parts); ok {
+					r.cancel(pre)
+					return
+				}
+				r.panics.Record(v, r.cancel)
+			}
+		}()
 		b := blockPool.Get()
 		b.SetContext(r.ctx)
 		defer func() {

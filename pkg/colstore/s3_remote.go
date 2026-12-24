@@ -364,6 +364,9 @@ func (s *Snapshot) prepareTimeRangeSlow(ctx context.Context, minT, maxT int64) (
 				}
 				return nil, false, fmt.Errorf("%w: %w", ErrS3Unavailable, oerr)
 			}
+			if isPartReadFault(oerr) {
+				return nil, false, h.MarkDamaged(oerr)
+			}
 			return nil, false, oerr
 		}
 	}

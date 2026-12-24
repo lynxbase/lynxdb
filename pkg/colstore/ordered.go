@@ -45,6 +45,7 @@ type KeyPlan struct {
 	// group, the ones rows must share to belong together.
 	columns int
 	parts   []*part.Part
+	handles []*Handle
 	streams [][]*part.Part
 	spans   []BlockSpan
 	// Blocks and Rows count the blocks that can hold matching rows.
@@ -69,8 +70,9 @@ func (s *Snapshot) PlanKeyRangesContext(ctx context.Context, key KeyFilter, grou
 	paths := append(append([]string(nil), key.Paths...), group...)
 	plan := &KeyPlan{ctx: ctx, prefix: key.prefix(), columns: len(paths)}
 	type plannedPart struct {
-		part *part.Part
-		run  uint64
+		part   *part.Part
+		handle *Handle
+		run    uint64
 	}
 	var planned []plannedPart
 	for _, h := range s.v.parts {
@@ -103,7 +105,7 @@ func (s *Snapshot) PlanKeyRangesContext(ctx context.Context, key KeyFilter, grou
 			rows, _, _ := h.BlockStats(i)
 			plan.Rows += rows
 		}
-		planned = append(planned, plannedPart{part: h.Part, run: h.Run})
+		planned = append(planned, plannedPart{part: h.Part, handle: h, run: h.Run})
 		plan.spans = append(plan.spans, BlockSpan{Part: h.Part, First: first, End: end})
 	}
 	if querysort.Stable(ctx, planned, func(a, b plannedPart) int {
@@ -122,10 +124,12 @@ func (s *Snapshot) PlanKeyRangesContext(ctx context.Context, key KeyFilter, grou
 	// A part joins the first stream whose tail ends strictly below its first
 	// key, or at the same key in the same run or an earlier time span.
 	plan.parts = make([]*part.Part, len(planned))
+	plan.handles = make([]*Handle, len(planned))
 	var streamRuns []uint64
 	for idx, item := range planned {
 		p := item.part
 		plan.parts[idx] = p
+		plan.handles[idx] = item.handle
 		first, _ := p.KeyRange()
 		placed := false
 		for i, st := range plan.streams {
@@ -173,7 +177,7 @@ func (p *KeyPlan) Ranges(n int, columns ...ColumnID) *RangeScan {
 	// Every key that starts with the prefix is below the prefix followed by
 	// 0xFF, which no value kind starts with.
 	bounds = append(bounds, append(append([]byte(nil), p.prefix...), 0xFF))
-	scan := &RangeScan{columns: columns, keyColumns: p.columns, left: map[blockID]int{}, open: map[blockID]*SharedBlock{}}
+	scan := &RangeScan{columns: columns, keyColumns: p.columns, handles: p.handles, left: map[blockID]int{}, open: map[blockID]*SharedBlock{}}
 	var rows []int
 	total := 0
 	for i := 0; i+1 < len(bounds); i++ {
@@ -239,7 +243,7 @@ func (p *KeyPlan) BlockRanges(n int, columns ...ColumnID) *RangeScan {
 		return p.Ranges(n, columns...)
 	}
 	lo, hi := p.prefix, append(append([]byte(nil), p.prefix...), 0xFF)
-	scan := &RangeScan{columns: columns, keyColumns: p.columns, left: map[blockID]int{}, open: map[blockID]*SharedBlock{}}
+	scan := &RangeScan{columns: columns, keyColumns: p.columns, handles: p.handles, left: map[blockID]int{}, open: map[blockID]*SharedBlock{}}
 	share := max(1, (p.Rows+n-1)/n)
 	var spans []BlockSpan
 	held := 0
@@ -316,6 +320,7 @@ type RangeScan struct {
 	Decoded atomic.Int64
 
 	columns []ColumnID
+	handles []*Handle
 	// keyColumns is the number of sort key columns that rows of one group
 	// share.
 	keyColumns int
@@ -518,18 +523,36 @@ func (s *RangeScan) acquireFor(id blockID, b *part.Block, wait bool) (*SharedBlo
 	return sb, sb.err
 }
 
+func (s *RangeScan) handleForPart(p *part.Part) *Handle {
+	for _, h := range s.handles {
+		if h != nil && h.Part == p {
+			return h
+		}
+	}
+	return nil
+}
+
+func (s *RangeScan) wrapDecodeErr(p *part.Part, err error) error {
+	if err != nil && isPartReadFault(err) {
+		if h := s.handleForPart(p); h != nil {
+			return h.MarkDamaged(err)
+		}
+	}
+	return err
+}
+
 func (s *RangeScan) decode(id blockID, b *part.Block, sb *SharedBlock) error {
 	if err := s.ctx.Err(); err != nil {
 		return err
 	}
 	if err := id.part.OpenBlock(id.block, b); err != nil {
-		return err
+		return s.wrapDecodeErr(id.part, err)
 	}
 	defer b.Release()
 	s.Decoded.Add(1)
 	sb.Rows = b.Rows
 	if err := sb.Keys.Load(b); err != nil {
-		return err
+		return s.wrapDecodeErr(id.part, err)
 	}
 	for i, c := range s.columns {
 		if err := s.ctx.Err(); err != nil {
@@ -551,7 +574,7 @@ func (s *RangeScan) decode(id blockID, b *part.Block, sb *SharedBlock) error {
 			err = b.Decode(ref, &sb.columns[i])
 		}
 		if err != nil {
-			return err
+			return s.wrapDecodeErr(id.part, err)
 		}
 		sb.present[i] = true
 	}
@@ -643,9 +666,17 @@ func (s *RangeScan) Run(ctx context.Context, workers int, fn func(worker int, r 
 		go func(worker int) {
 			defer wg.Done()
 			// A fault while reading mapped part bytes becomes a panic,
-			// which the recover below turns into a scan error.
-			debug.SetPanicOnFault(true)
-			defer panics.Recover(cancel)
+			// which the recover below turns into a PartReadError or scan error.
+			defer debug.SetPanicOnFault(debug.SetPanicOnFault(true))
+			defer func() {
+				if v := recover(); v != nil {
+					if pre, ok := recoverPartFault(v, s.handles); ok {
+						cancel(pre)
+						return
+					}
+					panics.Record(v, cancel)
+				}
+			}()
 			b := blockPool.Get()
 			b.SetContext(ctx)
 			defer func() {

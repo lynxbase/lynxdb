@@ -15,12 +15,17 @@ type Group struct {
 // Recover runs as a defer in each worker and stops its peers on panic.
 func (g *Group) Recover(stop func(error)) {
 	if v := recover(); v != nil {
-		p := New(v)
-		stop(p)
-		g.mu.Lock()
-		g.errs = append(g.errs, p)
-		g.mu.Unlock()
+		g.Record(v, stop)
 	}
+}
+
+// Record records a recovered panic value and stops peers.
+func (g *Group) Record(v any, stop func(error)) {
+	p := New(v)
+	stop(p)
+	g.mu.Lock()
+	g.errs = append(g.errs, p)
+	g.mu.Unlock()
 }
 
 // Err returns all panics after the workers have stopped.
