@@ -31,6 +31,7 @@ var ErrSpillDiskFull = errors.New("spill: disk quota or free-space headroom exce
 // DiskFullError carries detailed quota and volume-headroom state for
 // ErrSpillDiskFull diagnostics and HTTP 422 reporting.
 type DiskFullError struct {
+	Op                string
 	Requested         int64
 	Used              int64
 	Limit             int64
@@ -40,16 +41,23 @@ type DiskFullError struct {
 }
 
 func (e *DiskFullError) Error() string {
+	opPrefix := ""
+	if e.Op != "" {
+		opPrefix = fmt.Sprintf(" (op=%s)", e.Op)
+	}
 	switch e.Reason {
 	case "min_free_space_headroom":
-		return fmt.Sprintf("%v: requested %d bytes with %d bytes free on spill volume (need >= %d bytes free)",
-			ErrSpillDiskFull, e.Requested, e.FreeBytes, e.RequiredFreeBytes)
+		return fmt.Sprintf("%v%s: requested %d bytes with %d bytes free on spill volume (need >= %d bytes free; adjust storage.min_free_space or storage.max_spill_bytes)",
+			ErrSpillDiskFull, opPrefix, e.Requested, e.FreeBytes, e.RequiredFreeBytes)
 	case "free_space_check_failed":
-		return fmt.Sprintf("%v: could not verify free space on spill volume (need >= %d bytes free)",
-			ErrSpillDiskFull, e.RequiredFreeBytes)
+		return fmt.Sprintf("%v%s: could not verify free space on spill volume (need >= %d bytes free; storage.max_spill_bytes)",
+			ErrSpillDiskFull, opPrefix, e.RequiredFreeBytes)
+	case "enospc":
+		return fmt.Sprintf("%v%s: spill volume out of disk space (ENOSPC; adjust storage.max_spill_bytes or storage.spill_dir)",
+			ErrSpillDiskFull, opPrefix)
 	default:
-		return fmt.Sprintf("%v: requested %d bytes, used %d of %d bytes",
-			ErrSpillDiskFull, e.Requested, e.Used, e.Limit)
+		return fmt.Sprintf("%v%s: requested %d bytes, used %d of %d bytes (storage.max_spill_bytes)",
+			ErrSpillDiskFull, opPrefix, e.Requested, e.Used, e.Limit)
 	}
 }
 
