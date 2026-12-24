@@ -106,7 +106,7 @@ func runLake(ctx context.Context, src LakeSource, plan Node, opts Options) (*Res
 	// Expand Project.Rest into explicit columns using the lake schema so
 	// RunLake avoids *colstore.Snapshot place-based row lookups while
 	// preserving Stage 2 late materialization.
-	expandedPlan, expandedRest, err := expandLakeRestProject(ctx, src, plan)
+	expandedPlan, _, err := expandLakeRestProject(ctx, src, plan)
 	if err != nil {
 		return nil, err
 	}
@@ -182,7 +182,7 @@ func runLake(ctx context.Context, src LakeSource, plan Node, opts Options) (*Res
 	}
 	defer x.release()
 
-	lp := buildLakePlan(plan, q, expandedRest)
+	lp := buildLakePlan(plan, q)
 
 	var (
 		tier0       *LakeTier0Outcome
@@ -295,7 +295,7 @@ func runLake(ctx context.Context, src LakeSource, plan Node, opts Options) (*Res
 	return res, nil
 }
 
-func buildLakePlan(plan Node, q *query, expandedRest bool) LakePlan {
+func buildLakePlan(plan Node, q *query) LakePlan {
 	scan := findScanNode(plan)
 	var filter *Expr
 	if scan != nil {
@@ -323,7 +323,7 @@ func buildLakePlan(plan Node, q *query, expandedRest bool) LakePlan {
 		TimedOnly:   q.timed,
 		FilterCols:  filterCols,
 		ProjectCols: projectCols,
-		AllCols:     expandedRest || exprHasMatchAny(filter),
+		AllCols:     exprHasMatchAny(filter),
 	}
 
 	if q.agg != nil && q.agg.rowsOnly && q.agg.chart == nil {

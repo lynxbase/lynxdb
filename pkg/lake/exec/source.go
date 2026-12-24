@@ -470,17 +470,72 @@ type ioKindTag struct {
 	kind string
 }
 
+var (
+	tagT0Manifest    = ioKindTag{tier: tierLabel0, kind: kindManifest}
+	tagT0Hotcache    = ioKindTag{tier: tierLabel0, kind: kindHotcache}
+	tagT0WordDir     = ioKindTag{tier: tierLabel0, kind: kindWordDir}
+	tagT0WordLists   = ioKindTag{tier: tierLabel0, kind: kindWordLists}
+	tagT1Hotcache    = ioKindTag{tier: tierLabel1, kind: kindHotcache}
+	tagT1Filter      = ioKindTag{tier: tierLabel1, kind: kindFilter}
+	tagT1WordDir     = ioKindTag{tier: tierLabel1, kind: kindWordDir}
+	tagT1WordLists   = ioKindTag{tier: tierLabel1, kind: kindWordLists}
+	tagT1ParquetDict = ioKindTag{tier: tierLabel1, kind: kindParquetDict}
+	tagT1ParquetPage = ioKindTag{tier: tierLabel1, kind: kindParquetPage}
+	tagT2RawParquet  = ioKindTag{tier: tierLabel2, kind: kindRawParquet}
+)
+
+func staticIOKindTag(tier, kind string) *ioKindTag {
+	switch tier {
+	case tierLabel0:
+		switch kind {
+		case kindManifest:
+			return &tagT0Manifest
+		case kindHotcache:
+			return &tagT0Hotcache
+		case kindWordDir:
+			return &tagT0WordDir
+		case kindWordLists:
+			return &tagT0WordLists
+		}
+	case tierLabel1:
+		switch kind {
+		case kindHotcache:
+			return &tagT1Hotcache
+		case kindFilter:
+			return &tagT1Filter
+		case kindWordDir:
+			return &tagT1WordDir
+		case kindWordLists:
+			return &tagT1WordLists
+		case kindParquetDict:
+			return &tagT1ParquetDict
+		case kindParquetPage:
+			return &tagT1ParquetPage
+		}
+	case tierLabel2:
+		if kind == kindRawParquet {
+			return &tagT2RawParquet
+		}
+	}
+
+	return &ioKindTag{tier: tier, kind: kind}
+}
+
 func withIOKind(ctx context.Context, tier, kind string) context.Context {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	ptr := staticIOKindTag(tier, kind)
+	if cur, ok := ctx.Value(ioKindCtxKey{}).(*ioKindTag); ok && cur == ptr {
+		return ctx
+	}
 
-	return context.WithValue(ctx, ioKindCtxKey{}, ioKindTag{tier: tier, kind: kind})
+	return context.WithValue(ctx, ioKindCtxKey{}, ptr)
 }
 
 func ioKindFromCtx(ctx context.Context, defTier, defKind string) (string, string) {
 	if ctx != nil {
-		if tag, ok := ctx.Value(ioKindCtxKey{}).(ioKindTag); ok {
+		if tag, ok := ctx.Value(ioKindCtxKey{}).(*ioKindTag); ok && tag != nil {
 			return tag.tier, tag.kind
 		}
 	}
@@ -697,15 +752,10 @@ func (t *taggedStore) Delete(ctx context.Context, key string) error {
 
 func (t *taggedStore) Close() error { return nil }
 
-func (s *LakeSource) openParquetPartSource(file catalog.LakeFile, defTier, defKind string) *cache.TieredReader {
+func (s *LakeSource) openParquetPartSource(file catalog.LakeFile, defTier, defKind string) part.PartSource {
 	key := s.resolveSourceKey(file.URI)
 	ts := s.wrapStore(s.SourceStore, defTier, defKind)
-	tr := cache.NewTieredReader(ts, s.L1Cache, s.L2Cache, objstore.ObjectMeta{
-		Key:  key,
-		Size: file.Size,
-		ETag: objstore.NormalizeETag(file.ETag),
-	})
-	tr.SetIOPolicy(part.IOPolicy{
+	policy := part.IOPolicy{
 		CoalesceGap:       s.coalesceGap(),
 		MinReadSize:       16 << 10,
 		MaxReadSize:       s.maxRangeBytes(),
@@ -713,23 +763,197 @@ func (s *LakeSource) openParquetPartSource(file catalog.LakeFile, defTier, defKi
 		WholeDictRatio:    0.40,
 		DictMacroPageSize: 256 << 10,
 		SkipHeaderCheck:   true,
-	})
+	}
+	if s.L1Cache != nil || s.L2Cache != nil {
+		tr := cache.NewTieredReader(ts, s.L1Cache, s.L2Cache, objstore.ObjectMeta{
+			Key:  key,
+			Size: file.Size,
+			ETag: objstore.NormalizeETag(file.ETag),
+		})
+		tr.SetIOPolicy(policy)
 
-	return tr
+		return tr
+	}
+
+	return newDirectStoreSource(ts, key, objstore.NormalizeETag(file.ETag), file.Size, policy)
 }
 
-func (s *LakeSource) openSidecarPartSource(ref indexer.SidecarRef, defTier, defKind string) *cache.TieredReader {
+func (s *LakeSource) openSidecarPartSource(ref indexer.SidecarRef, defTier, defKind string) part.PartSource {
 	key := s.resolveIndexKey(ref.SidecarURI)
 	ts := s.wrapStore(s.indexStore(), defTier, defKind)
 	// SidecarRef.SourceETag is the Parquet source object's ETag, not the
 	// .lxidx sidecar object's ETag; the sidecar key itself is content-addressed
 	// by (sha256_uri, source_size, source_etag), so leave ETag empty here.
-	tr := cache.NewTieredReader(ts, s.L1Cache, s.L2Cache, objstore.ObjectMeta{
-		Key:  key,
-		Size: ref.SidecarSize,
-	})
+	if s.L1Cache != nil || s.L2Cache != nil {
+		return cache.NewTieredReader(ts, s.L1Cache, s.L2Cache, objstore.ObjectMeta{
+			Key:  key,
+			Size: ref.SidecarSize,
+		})
+	}
 
-	return tr
+	return newDirectStoreSource(ts, key, "", ref.SidecarSize, cache.RemoteIOPolicy())
+}
+
+// directStoreSource is a lean, zero-amplification part.PartSource over an
+// objstore.Store used when L1/L2 caching is disabled (RAM-only streaming mode).
+// It avoids 64-shard FlightGroup allocation and 128 KiB block rounding while
+// supporting coalesced PrefetchRanges buffering and RangeInvalidator eviction.
+type directStoreSource struct {
+	store  objstore.Store
+	key    string
+	etag   string
+	size   atomic.Int64
+	policy part.IOPolicy
+
+	mu       sync.Mutex
+	prefBufs map[part.ByteRange][]byte
+}
+
+var (
+	_ part.PartSource       = (*directStoreSource)(nil)
+	_ part.RangeInvalidator = (*directStoreSource)(nil)
+)
+
+func newDirectStoreSource(store objstore.Store, key, etag string, size int64, policy part.IOPolicy) *directStoreSource {
+	d := &directStoreSource{
+		store:  store,
+		key:    key,
+		etag:   etag,
+		policy: policy,
+	}
+	if size > 0 {
+		d.size.Store(size)
+	}
+
+	return d
+}
+
+func (d *directStoreSource) ID() part.PartID {
+	return part.PartID{Key: d.key, ETag: d.etag, Size: d.size.Load()}
+}
+func (d *directStoreSource) Size() int64             { return d.size.Load() }
+func (d *directStoreSource) IOPolicy() part.IOPolicy { return d.policy }
+func (d *directStoreSource) Close() error {
+	d.mu.Lock()
+	d.prefBufs = nil
+	d.mu.Unlock()
+
+	return nil
+}
+
+func (d *directStoreSource) InvalidateRange(off, length int64) {
+	d.mu.Lock()
+	if len(d.prefBufs) > 0 {
+		end := off + length
+		for r := range d.prefBufs {
+			if r.Off < end && r.Off+r.Len > off {
+				delete(d.prefBufs, r)
+			}
+		}
+	}
+	d.mu.Unlock()
+}
+
+func (d *directStoreSource) ensureSize(ctx context.Context) (int64, error) {
+	if sz := d.size.Load(); sz > 0 {
+		return sz, nil
+	}
+	meta, err := d.store.Head(ctx, d.key)
+	if err != nil {
+		return 0, err
+	}
+	d.size.Store(meta.Size)
+	if d.etag == "" {
+		d.etag = objstore.NormalizeETag(meta.ETag)
+	}
+
+	return meta.Size, nil
+}
+
+func (d *directStoreSource) PinRange(ctx context.Context, off, length int64) (part.SectionView, error) {
+	if off < 0 || length < 0 {
+		return part.SectionView{}, part.ErrCorrupt
+	}
+	if length == 0 {
+		return part.SectionView{}, nil
+	}
+	// Serve exact or subsumed prefetched range with 0 extra S3 GETs.
+	d.mu.Lock()
+	if len(d.prefBufs) > 0 {
+		if b, ok := d.prefBufs[part.ByteRange{Off: off, Len: length}]; ok {
+			d.mu.Unlock()
+
+			return part.SectionView{Data: b}, nil
+		}
+		end := off + length
+		for r, b := range d.prefBufs {
+			if r.Off <= off && r.Off+r.Len >= end {
+				rel := off - r.Off
+				d.mu.Unlock()
+
+				return part.SectionView{Data: b[rel : rel+length]}, nil
+			}
+		}
+	}
+	d.mu.Unlock()
+
+	buf := make([]byte, length)
+	n, err := d.store.GetRange(ctx, d.key, objstore.ByteRange{Offset: off, Length: length}, buf, objstore.GetOptions{
+		IfMatchETag: d.etag,
+	})
+	if err != nil {
+		return part.SectionView{}, err
+	}
+
+	return part.SectionView{Data: buf[:n]}, nil
+}
+
+func (d *directStoreSource) PinTail(ctx context.Context, hint part.TailHint) (part.SectionView, int64, int64, error) {
+	totalSize, err := d.ensureSize(ctx)
+	if err != nil {
+		return part.SectionView{}, 0, 0, err
+	}
+	spec := hint.SpeculativeBytes
+	if spec <= 0 || spec > totalSize {
+		spec = totalSize
+	}
+	off := totalSize - spec
+	view, err := d.PinRange(ctx, off, spec)
+	if err != nil {
+		return part.SectionView{}, 0, 0, err
+	}
+
+	return view, off, totalSize, nil
+}
+
+func (d *directStoreSource) PrefetchRanges(ctx context.Context, ranges []part.ByteRange) {
+	if len(ranges) == 0 {
+		return
+	}
+	objRanges := make([]objstore.ByteRange, len(ranges))
+	for i, r := range ranges {
+		objRanges[i] = objstore.ByteRange{Offset: r.Off, Length: r.Len}
+	}
+	fetched := make(map[part.ByteRange][]byte, len(ranges))
+	err := d.store.GetRangesCoalesced(ctx, d.key, objRanges, objstore.GetOptions{
+		IfMatchETag: d.etag,
+	}, func(idx int, data []byte) error {
+		fetched[ranges[idx]] = append([]byte(nil), data...)
+
+		return nil
+	})
+	if err != nil || len(fetched) == 0 {
+		return
+	}
+	d.mu.Lock()
+	if d.prefBufs == nil {
+		d.prefBufs = fetched
+	} else {
+		for k, v := range fetched {
+			d.prefBufs[k] = v
+		}
+	}
+	d.mu.Unlock()
 }
 
 func (s *LakeSource) openSidecar(ctx context.Context, file catalog.LakeFile, ref indexer.SidecarRef, budget *mem.Budget) (*lxidx.Index, part.PartSource, error) {

@@ -28,18 +28,18 @@ import (
 // materialization and Slim Teddy SIMD verification over one .lxidx-indexed
 // Parquet/Iceberg file.
 type IndexedSplit struct {
-	source   *LakeSource
-	file     catalog.LakeFile
-	ref      indexer.SidecarRef
-	ix       *lxidx.Index
-	ixSrc    part.PartSource
-	plan     exec.LakePlan
-	opts     exec.Options
-	budget   *mem.Budget
-	vblocks  []int // explicit subset of vblocks to scan (nil = all vblocks)
-	pruned   bool
-	cursor   int
-	lastRow  uint64 // FileRowOffset of the next un-emitted vblock for Tier 2 recovery
+	source  *LakeSource
+	file    catalog.LakeFile
+	ref     indexer.SidecarRef
+	ix      *lxidx.Index
+	ixSrc   part.PartSource
+	plan    exec.LakePlan
+	opts    exec.Options
+	budget  *mem.Budget
+	vblocks []int // explicit subset of vblocks to scan (nil = all vblocks)
+	pruned  bool
+	cursor  int
+	lastRow uint64 // FileRowOffset of the next un-emitted vblock for Tier 2 recovery
 
 	// Lazily opened Parquet reader (0 Parquet GETs if all vblocks prune out).
 	pqSrc     part.PartSource
@@ -70,7 +70,6 @@ type IndexedSplit struct {
 	stage1ColsV []vec.Column
 	stage2ColsV []vec.Column
 	compactCols []vec.Column
-	eqDelColsV  []vec.Column
 	timesBuf    []int64
 }
 
@@ -596,7 +595,9 @@ func (sp *IndexedSplit) processVBlock(ctx context.Context, vbIdx int, dst *Block
 	sp.candA = sp.candA[:0]
 
 	if !sp.opts.ScanText && sp.plan.Filter != nil {
-		narrowed, rows, err := sp.narrowRowsStageB(ctx, vbIdx, sp.plan.Filter)
+		dirCtx := withIOKind(ctx, tierLabel1, kindWordDir)
+		listCtx := withIOKind(ctx, tierLabel1, kindWordLists)
+		narrowed, rows, err := sp.narrowRowsStageB(dirCtx, listCtx, vbIdx, sp.plan.Filter)
 		if err != nil {
 			return false, err
 		}
@@ -659,6 +660,7 @@ func (sp *IndexedSplit) processVBlock(ctx context.Context, vbIdx int, dst *Block
 	if err := sp.ensureParquetReader(ctx); err != nil {
 		return false, err
 	}
+	pqCtx := withIOKind(ctx, tierLabel1, kindParquetPage)
 
 	// Stage C Pass 1 (Filter Pass): fetch ONLY filter columns + time (if bounded) + eq-delete cols.
 	stage1Decoded := make(map[string]*vec.Column, len(sp.stage1Cols)+2)
@@ -754,7 +756,6 @@ func (sp *IndexedSplit) processVBlock(ctx context.Context, vbIdx int, dst *Block
 				outPtrs[idx] = &sp.stage1ColsV[idx]
 			}
 
-			pqCtx := withIOKind(ctx, tierLabel1, kindParquetPage)
 			st, err := sp.pqReader.DecodeColumnsWithScratch(pqCtx, sp.pqScratch, sp.spansBuf, sp.rgRowsBuf, outPtrs)
 			if err != nil {
 				return false, err
@@ -940,7 +941,6 @@ func (sp *IndexedSplit) processVBlock(ctx context.Context, vbIdx int, dst *Block
 				}
 				outPtrs[i] = &sp.stage2ColsV[i]
 			}
-			pqCtx := withIOKind(ctx, tierLabel1, kindParquetPage)
 			st, err := sp.pqReader.DecodeColumnsWithScratch(pqCtx, sp.pqScratch, sp.spansBuf, sp.rgRowsBuf, outPtrs)
 			if err != nil {
 				return false, err
@@ -1005,7 +1005,7 @@ func (sp *IndexedSplit) processVBlock(ctx context.Context, vbIdx int, dst *Block
 
 // narrowRowsStageB narrows vblock vbIdx to exact surviving uint16 local row IDs
 // using Region 2 WORD_DIRS and Region 3 WORD_LISTS.
-func (sp *IndexedSplit) narrowRowsStageB(ctx context.Context, vbIdx int, e *exec.Expr) (narrowed bool, rows []uint16, err error) {
+func (sp *IndexedSplit) narrowRowsStageB(dirCtx, listCtx context.Context, vbIdx int, e *exec.Expr) (narrowed bool, rows []uint16, err error) {
 	if e == nil {
 		return false, nil, nil
 	}
@@ -1014,7 +1014,7 @@ func (sp *IndexedSplit) narrowRowsStageB(ctx context.Context, vbIdx int, e *exec
 		var cur []uint16
 		hasCur := false
 		for _, a := range e.Args {
-			n, r, err := sp.narrowRowsStageB(ctx, vbIdx, a)
+			n, r, err := sp.narrowRowsStageB(dirCtx, listCtx, vbIdx, a)
 			if err != nil {
 				return false, nil, err
 			}
@@ -1041,7 +1041,7 @@ func (sp *IndexedSplit) narrowRowsStageB(ctx context.Context, vbIdx int, e *exec
 		}
 		var union []uint16
 		for _, a := range e.Args {
-			n, r, err := sp.narrowRowsStageB(ctx, vbIdx, a)
+			n, r, err := sp.narrowRowsStageB(dirCtx, listCtx, vbIdx, a)
 			if err != nil {
 				return false, nil, err
 			}
@@ -1058,7 +1058,7 @@ func (sp *IndexedSplit) narrowRowsStageB(ctx context.Context, vbIdx int, e *exec
 			return false, nil, nil
 		}
 
-		return sp.narrowMatchWordIndex(ctx, vbIdx, e.Args[0].Path, e.Pattern)
+		return sp.narrowMatchWordIndex(dirCtx, listCtx, vbIdx, e.Args[0].Path, e.Pattern)
 
 	case exec.OpEq:
 		col, lit, op, ok := extractColLitOp(e)
@@ -1066,13 +1066,13 @@ func (sp *IndexedSplit) narrowRowsStageB(ctx context.Context, vbIdx int, e *exec
 			return false, nil, nil
 		}
 
-		return sp.narrowExactStringWordIndex(ctx, vbIdx, col, lit.Bytes)
+		return sp.narrowExactStringWordIndex(dirCtx, listCtx, vbIdx, col, lit.Bytes)
 	}
 
 	return false, nil, nil
 }
 
-func (sp *IndexedSplit) narrowMatchWordIndex(ctx context.Context, vbIdx int, colName string, pat tokenfilter.Pattern) (bool, []uint16, error) {
+func (sp *IndexedSplit) narrowMatchWordIndex(dirCtx, listCtx context.Context, vbIdx int, colName string, pat tokenfilter.Pattern) (bool, []uint16, error) {
 	colID, exists := resolveLxIdxColumnID(sp.ix, sp.file, colName)
 	if !exists {
 		return false, nil, nil
@@ -1081,9 +1081,6 @@ func (sp *IndexedSplit) narrowMatchWordIndex(ctx context.Context, vbIdx int, col
 	if !hasStat || st.Flags&lxidx.StatHasWordIndex == 0 {
 		return false, nil, nil
 	}
-
-	dirCtx := withIOKind(ctx, tierLabel1, kindWordDir)
-	listCtx := withIOKind(ctx, tierLabel1, kindWordLists)
 
 	// 1. Exact single word.
 	if w, isWord := pat.AppendWord(nil); isWord && len(w) > 0 {
@@ -1105,7 +1102,7 @@ func (sp *IndexedSplit) narrowMatchWordIndex(ctx context.Context, vbIdx int, col
 			return false, nil, err
 		}
 
-		return true, slices.Clone(sp.listBuf), nil
+		return true, sp.listBuf, nil
 	}
 
 	// 2. Settled prefix.
@@ -1176,7 +1173,7 @@ func (sp *IndexedSplit) narrowMatchWordIndex(ctx context.Context, vbIdx int, col
 	return hasCur, cur, nil
 }
 
-func (sp *IndexedSplit) narrowExactStringWordIndex(ctx context.Context, vbIdx int, colName string, lit []byte) (bool, []uint16, error) {
+func (sp *IndexedSplit) narrowExactStringWordIndex(dirCtx, listCtx context.Context, vbIdx int, colName string, lit []byte) (bool, []uint16, error) {
 	colID, exists := resolveLxIdxColumnID(sp.ix, sp.file, colName)
 	if !exists {
 		return false, nil, nil
@@ -1190,8 +1187,6 @@ func (sp *IndexedSplit) narrowExactStringWordIndex(ctx context.Context, vbIdx in
 	if len(spans) < 2 {
 		return false, nil, nil
 	}
-	dirCtx := withIOKind(ctx, tierLabel1, kindWordDir)
-	listCtx := withIOKind(ctx, tierLabel1, kindWordLists)
 
 	hasDir, nextScratch, err := sp.ix.WordDirInto(dirCtx, vbIdx, colID, &sp.wordDir, sp.dirScratch)
 	sp.dirScratch = nextScratch

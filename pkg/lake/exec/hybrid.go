@@ -624,6 +624,7 @@ func (s *LakeSource) planSplits(
 	ctx context.Context,
 	plan exec.LakePlan,
 	opts exec.Options,
+	workers int,
 ) ([]*splitAssignment, *exec.LakeTier0Outcome, error) {
 	files, err := s.resolveFiles(ctx)
 	if err != nil {
@@ -663,120 +664,229 @@ func (s *LakeSource) planSplits(
 		}
 	}
 
-	tier0 := &exec.LakeTier0Outcome{}
-	assignments := make([]*splitAssignment, 0, len(files))
+	hotTier := tierLabel1
+	if plan.CountOnly && !opts.ScanText {
+		hotTier = tierLabel0
+	}
+	hotCtx := withIOKind(ctx, hotTier, kindHotcache)
 
-	for _, f := range files {
-		if err := ctx.Err(); err != nil {
-			for _, a := range assignments {
-				a.closeSidecar()
-			}
-
-			return nil, nil, err
-		}
-
-		// File-level partition pruning before touching S3 sidecars or Parquet!
-		if !opts.ScanText && plan.Filter != nil && evalExprOnPartition(plan.Filter, f.PartitionValues) == triFalse {
-			continue
-		}
-
-		if s.DisableSidecars || s.Registry == nil {
-			assignments = append(assignments, &splitAssignment{file: f, useRaw: true})
-
-			continue
-		}
-
-		ref, found := refs[f.URI]
-		if !found {
-			s.recordFallback(fallbackReasonMissing)
-			assignments = append(assignments, &splitAssignment{file: f, useRaw: true})
-
-			continue
-		}
-
-		normFileETag := objstore.NormalizeETag(f.ETag)
-		normRefETag := objstore.NormalizeETag(ref.SourceETag)
-		if normFileETag != "" && normRefETag != "" && normFileETag != normRefETag {
-			s.recordFallback(fallbackReasonETagDrift)
-			assignments = append(assignments, &splitAssignment{file: f, useRaw: true})
-
-			continue
-		}
-
-		hotTier := tierLabel1
-		if plan.CountOnly && !f.HasEqualityDeletes && !opts.ScanText {
-			hotTier = tierLabel0
-		}
-		ix, ixSrc, oerr := s.openSidecar(withIOKind(ctx, hotTier, kindHotcache), f, ref, budget)
-		if oerr != nil {
-			if ctx.Err() != nil {
-				for _, a := range assignments {
-					a.closeSidecar()
+	if workers <= 1 || len(files) <= 1 {
+		tier0 := &exec.LakeTier0Outcome{}
+		assignments := make([]*splitAssignment, 0, len(files))
+		for _, f := range files {
+			a, t0, perr := s.planOneFile(ctx, hotCtx, f, refs, plan, opts, budget)
+			if perr != nil {
+				for _, prev := range assignments {
+					prev.closeSidecar()
 				}
 
-				return nil, nil, ctx.Err()
+				return nil, nil, perr
 			}
-			reason := classifyFallbackReason(oerr)
-			s.recordFallback(reason)
-			if reason == fallbackReasonCorrupt && s.OnCorruptSidecar != nil {
-				s.OnCorruptSidecar(f, ref, oerr)
+			if t0.handled {
+				t0.mergeInto(tier0)
+				s.recordTierBlocks(0, t0.blocks)
 			}
-			assignments = append(assignments, &splitAssignment{file: f, useRaw: true})
-
-			continue
-		}
-
-		// Attempt Tier 0 metadata-only execution (0 Parquet GETs).
-		t0Res, t0Err := tryTier0File(ctx, ix, f, plan, opts)
-		if t0Err != nil {
-			if ctx.Err() != nil {
-				_ = ix.Close()
-				_ = ixSrc.Close()
-				for _, a := range assignments {
-					a.closeSidecar()
-				}
-
-				return nil, nil, ctx.Err()
-			}
-			// Runtime .lxidx corruption during Tier 0 WORD_DIRS/WORD_LISTS -> evict and fallback to Tier 2.
-			evictSidecarCache(ixSrc)
-			_ = ix.Close()
-			_ = ixSrc.Close()
-			s.recordFallback(fallbackReasonCorrupt)
-			if s.OnCorruptSidecar != nil {
-				s.OnCorruptSidecar(f, ref, t0Err)
-			}
-			assignments = append(assignments, &splitAssignment{file: f, useRaw: true})
-
-			continue
-		}
-
-		if t0Res.handled {
-			t0Res.mergeInto(tier0)
-			s.recordTierBlocks(0, t0Res.blocks)
-			if t0Res.allSettled {
-				_ = ix.Close()
-				_ = ixSrc.Close()
-
-				continue
+			if a != nil {
+				assignments = append(assignments, a)
 			}
 		}
+		if !tier0.Handled {
+			tier0 = nil
+		}
 
-		assignments = append(assignments, &splitAssignment{
-			file:             f,
-			hasSidecar:       true,
-			ref:              ref,
-			ix:               ix,
-			ixSrc:            ixSrc,
-			remainingVBlocks: t0Res.remainingVBlocks,
-		})
+		return assignments, tier0, nil
 	}
 
+	nWorkers := min(workers, len(files))
+	slots := make([]*splitAssignment, len(files))
+	tier0Parts := make([]exec.LakeTier0Outcome, nWorkers)
+	var (
+		nextIdx atomic.Int64
+		stop    atomic.Bool
+		errMu   sync.Mutex
+		first   error
+		wg      sync.WaitGroup
+	)
+	wg.Add(nWorkers)
+	for w := range nWorkers {
+		go func(slot int) {
+			defer wg.Done()
+			localT0 := &tier0Parts[slot]
+			for !stop.Load() {
+				i := int(nextIdx.Add(1)) - 1
+				if i >= len(files) {
+					return
+				}
+				a, t0, perr := s.planOneFile(ctx, hotCtx, files[i], refs, plan, opts, budget)
+				if perr != nil {
+					errMu.Lock()
+					if first == nil {
+						first = perr
+					}
+					errMu.Unlock()
+					stop.Store(true)
+
+					return
+				}
+				if t0.handled {
+					t0.mergeInto(localT0)
+					s.recordTierBlocks(0, t0.blocks)
+				}
+				slots[i] = a
+			}
+		}(w)
+	}
+	wg.Wait()
+
+	if first != nil {
+		for _, a := range slots {
+			if a != nil {
+				a.closeSidecar()
+			}
+		}
+
+		return nil, nil, first
+	}
+
+	tier0 := &exec.LakeTier0Outcome{}
+	for i := range tier0Parts {
+		mergeTier0Outcomes(tier0, &tier0Parts[i])
+	}
 	if !tier0.Handled {
 		tier0 = nil
 	}
 
+	assignments := make([]*splitAssignment, 0, len(files))
+	for _, a := range slots {
+		if a != nil {
+			assignments = append(assignments, a)
+		}
+	}
+
 	return assignments, tier0, nil
+}
+
+func (s *LakeSource) planOneFile(
+	ctx context.Context,
+	hotCtx context.Context,
+	f catalog.LakeFile,
+	refs map[string]indexer.SidecarRef,
+	plan exec.LakePlan,
+	opts exec.Options,
+	budget *mem.Budget,
+) (*splitAssignment, tier0FileResult, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, tier0FileResult{}, err
+	}
+
+	// File-level partition pruning before touching S3 sidecars or Parquet!
+	if !opts.ScanText && plan.Filter != nil && evalExprOnPartition(plan.Filter, f.PartitionValues) == triFalse {
+		return nil, tier0FileResult{}, nil
+	}
+
+	if s.DisableSidecars || s.Registry == nil {
+		return &splitAssignment{file: f, useRaw: true}, tier0FileResult{}, nil
+	}
+
+	ref, found := refs[f.URI]
+	if !found {
+		s.recordFallback(fallbackReasonMissing)
+
+		return &splitAssignment{file: f, useRaw: true}, tier0FileResult{}, nil
+	}
+
+	normFileETag := objstore.NormalizeETag(f.ETag)
+	normRefETag := objstore.NormalizeETag(ref.SourceETag)
+	if normFileETag != "" && normRefETag != "" && normFileETag != normRefETag {
+		s.recordFallback(fallbackReasonETagDrift)
+
+		return &splitAssignment{file: f, useRaw: true}, tier0FileResult{}, nil
+	}
+
+	openCtx := hotCtx
+	if f.HasEqualityDeletes && plan.CountOnly && !opts.ScanText {
+		openCtx = withIOKind(ctx, tierLabel1, kindHotcache)
+	}
+	ix, ixSrc, oerr := s.openSidecar(openCtx, f, ref, budget)
+	if oerr != nil {
+		if ctx.Err() != nil {
+			return nil, tier0FileResult{}, ctx.Err()
+		}
+		reason := classifyFallbackReason(oerr)
+		s.recordFallback(reason)
+		if reason == fallbackReasonCorrupt && s.OnCorruptSidecar != nil {
+			s.OnCorruptSidecar(f, ref, oerr)
+		}
+
+		return &splitAssignment{file: f, useRaw: true}, tier0FileResult{}, nil
+	}
+
+	// Attempt Tier 0 metadata-only execution (0 Parquet GETs).
+	t0Res, t0Err := tryTier0File(ctx, ix, f, plan, opts)
+	if t0Err != nil {
+		if ctx.Err() != nil {
+			_ = ix.Close()
+			_ = ixSrc.Close()
+
+			return nil, tier0FileResult{}, ctx.Err()
+		}
+		// Runtime .lxidx corruption during Tier 0 WORD_DIRS/WORD_LISTS -> evict and fallback to Tier 2.
+		evictSidecarCache(ixSrc)
+		_ = ix.Close()
+		_ = ixSrc.Close()
+		s.recordFallback(fallbackReasonCorrupt)
+		if s.OnCorruptSidecar != nil {
+			s.OnCorruptSidecar(f, ref, t0Err)
+		}
+
+		return &splitAssignment{file: f, useRaw: true}, tier0FileResult{}, nil
+	}
+
+	if t0Res.handled && t0Res.allSettled {
+		_ = ix.Close()
+		_ = ixSrc.Close()
+
+		return nil, t0Res, nil
+	}
+
+	return &splitAssignment{
+		file:             f,
+		hasSidecar:       true,
+		ref:              ref,
+		ix:               ix,
+		ixSrc:            ixSrc,
+		remainingVBlocks: t0Res.remainingVBlocks,
+	}, t0Res, nil
+}
+
+func mergeTier0Outcomes(dst, src *exec.LakeTier0Outcome) {
+	if src == nil || !src.Handled {
+		return
+	}
+	dst.Handled = true
+	dst.TotalCount += src.TotalCount
+	dst.NullCount += src.NullCount
+	dst.Blocks += src.Blocks
+	dst.CountedByIndex += src.CountedByIndex
+	dst.CountedByTime += src.CountedByTime
+	dst.CountedByDirectory += src.CountedByDirectory
+	dst.RowsMatched += src.RowsMatched
+	if len(src.StringCounts) > 0 {
+		if dst.StringCounts == nil {
+			dst.StringCounts = make(map[string]uint64, len(src.StringCounts))
+		}
+		for k, v := range src.StringCounts {
+			dst.StringCounts[k] += v
+		}
+	}
+	if len(src.TimeCounts) > 0 {
+		if dst.TimeCounts == nil {
+			dst.TimeCounts = make(map[int64]uint64, len(src.TimeCounts))
+		}
+		for k, v := range src.TimeCounts {
+			dst.TimeCounts[k] += v
+		}
+	}
 }
 
 func classifyFallbackReason(err error) string {
@@ -934,7 +1044,7 @@ func (s *LakeSource) OpenStream(
 	if budget == nil {
 		budget = mem.BudgetFrom(ctx)
 	}
-	assignments, tier0, err := s.planSplits(ctx, plan, opts)
+	assignments, tier0, err := s.planSplits(ctx, plan, opts, max(opts.Workers, 1))
 	if err != nil {
 		return nil, nil, err
 	}
@@ -968,7 +1078,7 @@ func (s *LakeSource) RunParallel(
 	if budget == nil {
 		budget = mem.BudgetFrom(ctx)
 	}
-	assignments, tier0, err := s.planSplits(ctx, plan, opts)
+	assignments, tier0, err := s.planSplits(ctx, plan, opts, workers)
 	if err != nil {
 		return nil, err
 	}
