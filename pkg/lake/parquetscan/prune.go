@@ -22,6 +22,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
 	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
 	"github.com/lynxbase/lynxdb/pkg/ir"
+	"github.com/lynxbase/lynxdb/pkg/lake/catalog"
 	"github.com/lynxbase/lynxdb/pkg/lake/parquetpage"
 	"github.com/lynxbase/lynxdb/pkg/objstore"
 	"github.com/lynxbase/lynxdb/pkg/objstore/cache"
@@ -537,7 +538,9 @@ func hiveCompare(partVal string, lit exec.Value) (int, bool) {
 func pruneRowGroupStats(
 	rg *format.RowGroup,
 	schema *parquetpage.Schema,
+	hasFieldIDs bool,
 	dupNodes map[string][]*parquetpage.Node,
+	icebergSchema *catalog.TableSchema,
 	timeLeaf *parquetpage.Leaf,
 	tree *predNode,
 	minT, maxT int64,
@@ -562,17 +565,17 @@ func pruneRowGroupStats(
 		return false
 	}
 
-	return pruneRGNode(rg, schema, dupNodes, timeLeaf, tree)
+	return pruneRGNode(rg, schema, hasFieldIDs, dupNodes, icebergSchema, timeLeaf, tree)
 }
 
-func pruneRGNode(rg *format.RowGroup, schema *parquetpage.Schema, dupNodes map[string][]*parquetpage.Node, timeLeaf *parquetpage.Leaf, n *predNode) bool {
+func pruneRGNode(rg *format.RowGroup, schema *parquetpage.Schema, hasFieldIDs bool, dupNodes map[string][]*parquetpage.Node, icebergSchema *catalog.TableSchema, timeLeaf *parquetpage.Leaf, n *predNode) bool {
 	if n == nil {
 		return false
 	}
 	switch n.op {
 	case pAnd:
 		for _, a := range n.args {
-			if pruneRGNode(rg, schema, dupNodes, timeLeaf, a) {
+			if pruneRGNode(rg, schema, hasFieldIDs, dupNodes, icebergSchema, timeLeaf, a) {
 				return true
 			}
 		}
@@ -583,7 +586,7 @@ func pruneRGNode(rg *format.RowGroup, schema *parquetpage.Schema, dupNodes map[s
 			return false
 		}
 		for _, a := range n.args {
-			if !pruneRGNode(rg, schema, dupNodes, timeLeaf, a) {
+			if !pruneRGNode(rg, schema, hasFieldIDs, dupNodes, icebergSchema, timeLeaf, a) {
 				return false
 			}
 		}
@@ -597,11 +600,18 @@ func pruneRGNode(rg *format.RowGroup, schema *parquetpage.Schema, dupNodes map[s
 		leaf = timeLeaf
 		isTimeCol = true
 	} else {
-		if len(dupNodes[n.path]) > 1 {
+		node, multi, iceField, absent := resolveLogicalNode(schema, hasFieldIDs, dupNodes, icebergSchema, n.path)
+		if len(multi) > 1 {
 			return false
 		}
-		node, ok := schema.ByPath(n.path)
-		if !ok || node.Shape != parquetpage.ShapeLeaf || node.Leaf == nil || node.Leaf.MaxRepLevel > 0 {
+		if absent {
+			if icebergSchema != nil {
+				return pruneConstDefault(n, iceField)
+			}
+
+			return false
+		}
+		if node == nil || node.Shape != parquetpage.ShapeLeaf || node.Leaf == nil || node.Leaf.MaxRepLevel > 0 {
 			return false
 		}
 		leaf = node.Leaf
@@ -1072,7 +1082,7 @@ type bloomTarget struct {
 
 // collectBloomTargets extracts top-level AND equality / small-IN predicates
 // whose columns can be tested against Parquet XXH64 split-block Bloom filters.
-func collectBloomTargets(tree *predNode, schema *parquetpage.Schema, dupNodes map[string][]*parquetpage.Node) []bloomTarget {
+func collectBloomTargets(tree *predNode, schema *parquetpage.Schema, hasFieldIDs bool, dupNodes map[string][]*parquetpage.Node, icebergSchema *catalog.TableSchema) []bloomTarget {
 	if tree == nil || schema == nil {
 		return nil
 	}
@@ -1092,11 +1102,8 @@ func collectBloomTargets(tree *predNode, schema *parquetpage.Schema, dupNodes ma
 		if n.op != pEq && n.op != pIn {
 			return
 		}
-		if len(dupNodes[n.path]) > 1 {
-			return
-		}
-		node, ok := schema.ByPath(n.path)
-		if !ok || node.Shape != parquetpage.ShapeLeaf || node.Leaf == nil || node.Leaf.MaxRepLevel > 0 {
+		node, multi, _, absent := resolveLogicalNode(schema, hasFieldIDs, dupNodes, icebergSchema, n.path)
+		if absent || len(multi) > 1 || node == nil || node.Shape != parquetpage.ShapeLeaf || node.Leaf == nil || node.Leaf.MaxRepLevel > 0 {
 			return
 		}
 		leaf := node.Leaf
@@ -1587,6 +1594,7 @@ func pruneRowGroupPages(
 	fh *openFileHandle,
 	rgIdx int,
 	timeLeaf *parquetpage.Leaf,
+	icebergSchema *catalog.TableSchema,
 	tree *predNode,
 	minT, maxT int64,
 	hasMinT, hasMaxT bool,
@@ -1627,7 +1635,7 @@ func pruneRowGroupPages(
 
 			return
 		}
-		ivs, skipped, ok := evalPredPageIndex(fh, uint32(rgIdx), timeLeaf, n, numRows)
+		ivs, skipped, ok := evalPredPageIndex(fh, uint32(rgIdx), timeLeaf, icebergSchema, n, numRows)
 		if !ok {
 			return
 		}
@@ -1683,6 +1691,7 @@ func evalPredPageIndex(
 	fh *openFileHandle,
 	rgIdx uint32,
 	timeLeaf *parquetpage.Leaf,
+	icebergSchema *catalog.TableSchema,
 	n *predNode,
 	numRows uint32,
 ) ([]rowInterval, int, bool) {
@@ -1690,7 +1699,7 @@ func evalPredPageIndex(
 		// Union surviving intervals across OR children if all children are indexable.
 		var union []rowInterval
 		for _, a := range n.args {
-			sub, _, ok := evalPredPageIndex(fh, rgIdx, timeLeaf, a, numRows)
+			sub, _, ok := evalPredPageIndex(fh, rgIdx, timeLeaf, icebergSchema, a, numRows)
 			if !ok {
 				return nil, 0, false
 			}
@@ -1705,11 +1714,8 @@ func evalPredPageIndex(
 		leaf = timeLeaf
 		isTimeCol = true
 	} else {
-		if len(fh.meta.DupNodes[n.path]) > 1 {
-			return nil, 0, false
-		}
-		node, ok := fh.meta.Schema.ByPath(n.path)
-		if !ok || node.Shape != parquetpage.ShapeLeaf || node.Leaf == nil || node.Leaf.MaxRepLevel > 0 {
+		node, multi, _, absent := resolveLogicalNode(fh.meta.Schema, fh.meta.HasFieldIDs, fh.meta.DupNodes, icebergSchema, n.path)
+		if absent || len(multi) > 1 || node == nil || node.Shape != parquetpage.ShapeLeaf || node.Leaf == nil || node.Leaf.MaxRepLevel > 0 {
 			return nil, 0, false
 		}
 		leaf = node.Leaf

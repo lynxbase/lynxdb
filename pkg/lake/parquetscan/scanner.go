@@ -12,9 +12,12 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/RoaringBitmap/roaring/v2/roaring64"
+
 	"github.com/lynxbase/lynxdb/pkg/auth"
 	"github.com/lynxbase/lynxdb/pkg/colstore/exec"
 	"github.com/lynxbase/lynxdb/pkg/lake"
+	"github.com/lynxbase/lynxdb/pkg/lake/catalog"
 	"github.com/lynxbase/lynxdb/pkg/lake/parquetpage"
 	"github.com/lynxbase/lynxdb/pkg/load"
 	"github.com/lynxbase/lynxdb/pkg/mem"
@@ -36,14 +39,16 @@ type SourceOptions struct {
 // fileTarget describes one resolved local or remote Parquet file before its
 // footer is opened.
 type fileTarget struct {
-	uri       string
-	localPath string
-	store     objstore.Store
-	bucket    string
-	key       string
-	size      int64
-	etag      string
-	hiveParts map[string]string
+	uri        string
+	localPath  string
+	store      objstore.Store
+	bucket     string
+	key        string
+	size       int64
+	etag       string
+	hiveParts  map[string]string
+	posDeletes *roaring64.Bitmap
+	eqDeletes  []*catalog.EqualityDeleteFilter
 }
 
 // Source implements exec.ExternalSource over one or more local or remote S3
@@ -52,6 +57,7 @@ type fileTarget struct {
 type Source struct {
 	files          []fileTarget
 	schemaPaths    []string
+	icebergSchema  *catalog.TableSchema
 	binaryAsString bool
 	timeFields     []string
 	metaCache      *MetadataCache
@@ -295,12 +301,15 @@ func (s *Source) Scan(ctx context.Context, req exec.ExternalScanReq, fn func(wor
 		rgIdx   int
 	}
 	type preparedFile struct {
-		fh          *openFileHandle
-		owned       bool
-		timeLeaf    *parquetpage.Leaf
-		bindings    []colBinding
-		hasTimeSlot bool
-		reader      *parquetpage.Reader
+		fh            *openFileHandle
+		owned         bool
+		timeLeaf      *parquetpage.Leaf
+		bindings      []colBinding
+		hasTimeSlot   bool
+		reader        *parquetpage.Reader
+		rgBaseOffsets []int64
+		posDeletes    *roaring64.Bitmap
+		eqDeletes     []*catalog.EqualityDeleteFilter
 	}
 
 	prepared := make([]*preparedFile, len(liveFiles))
@@ -327,8 +336,8 @@ func (s *Source) Scan(ctx context.Context, req exec.ExternalScanReq, fn func(wor
 		if err != nil {
 			return budget.Check(err)
 		}
-		timeLeaf := resolveTimeLeaf(fh.meta.Schema, s.timeFields)
-		bindings, hasTimeSlot := bindColumns(fh, timeLeaf, req)
+		timeLeaf := resolveTimeLeafForIceberg(fh.meta.Schema, fh.meta.HasFieldIDs, s.icebergSchema, s.timeFields)
+		bindings, hasTimeSlot := bindColumns(fh, timeLeaf, s.icebergSchema, req)
 
 		coalesceGap := LocalCoalesceGapBytes
 		if fh.isRemote {
@@ -341,24 +350,33 @@ func (s *Source) Scan(ctx context.Context, req exec.ExternalScanReq, fn func(wor
 			PreserveDict:   true,
 			Budget:         budget,
 		})
+		rgs := fh.meta.Meta.RowGroups
+		rgBaseOffsets := make([]int64, len(rgs))
+		var rowOff int64
+		for i := range rgs {
+			rgBaseOffsets[i] = rowOff
+			rowOff += rgs[i].NumRows
+		}
 		pf := &preparedFile{
-			fh:          fh,
-			owned:       owned,
-			timeLeaf:    timeLeaf,
-			bindings:    bindings,
-			hasTimeSlot: hasTimeSlot,
-			reader:      reader,
+			fh:            fh,
+			owned:         owned,
+			timeLeaf:      timeLeaf,
+			bindings:      bindings,
+			hasTimeSlot:   hasTimeSlot,
+			reader:        reader,
+			rgBaseOffsets: rgBaseOffsets,
+			posDeletes:    ft.posDeletes,
+			eqDeletes:     ft.eqDeletes,
 		}
 		prepared[fi] = pf
 
 		// Level 1a: RowGroup min/max/nullCount statistics pruning.
-		rgs := fh.meta.Meta.RowGroups
 		survivingRGs := make([]int, 0, len(rgs))
 		for rgIdx := range rgs {
 			if metrics != nil {
 				metrics.RowGroupsTotal.Add(1)
 			}
-			if pruneRowGroupStats(&rgs[rgIdx], fh.meta.Schema, fh.meta.DupNodes, timeLeaf, tree, req.MinTime, req.MaxTime, req.HasMinTime, req.HasMaxTime) {
+			if pruneRowGroupStats(&rgs[rgIdx], fh.meta.Schema, fh.meta.HasFieldIDs, fh.meta.DupNodes, s.icebergSchema, timeLeaf, tree, req.MinTime, req.MaxTime, req.HasMinTime, req.HasMaxTime) {
 				if metrics != nil {
 					metrics.RowGroupsPrunedStats.Add(1)
 				}
@@ -372,7 +390,7 @@ func (s *Source) Scan(ctx context.Context, req exec.ExternalScanReq, fn func(wor
 		}
 
 		// Level 1b: Coalesced XXH64 Split-Block Bloom filter pruning.
-		if targets := collectBloomTargets(tree, fh.meta.Schema, fh.meta.DupNodes); len(targets) > 0 {
+		if targets := collectBloomTargets(tree, fh.meta.Schema, fh.meta.HasFieldIDs, fh.meta.DupNodes, s.icebergSchema); len(targets) > 0 {
 			var prunedBloom int
 			survivingRGs, prunedBloom, err = pruneRowGroupsBloom(ctx, fh, survivingRGs, targets)
 			if err != nil {
@@ -388,7 +406,7 @@ func (s *Source) Scan(ctx context.Context, req exec.ExternalScanReq, fn func(wor
 
 		// Level 2 prefetch: Coalesce ColumnIndex + OffsetIndex for all referenced
 		// filter + projected columns across surviving row groups in 1 GET batch.
-		neededLeaves := collectNeededLeaves(bindings, timeLeaf)
+		neededLeaves := collectNeededLeaves(bindings, timeLeaf, fh.meta.Schema, pf.eqDeletes)
 		if err := prefetchPageIndexes(ctx, fh, survivingRGs, neededLeaves); err != nil {
 			return budget.Check(err)
 		}
@@ -417,8 +435,8 @@ func (s *Source) Scan(ctx context.Context, req exec.ExternalScanReq, fn func(wor
 		for _, w := range work {
 			pf := prepared[w.fileIdx]
 			err := scanRowGroup(
-				ctx, 0, pf.fh, w.rgIdx, pf.timeLeaf, pf.bindings, pf.hasTimeSlot,
-				tree, req, s.rowFilter.Deletes, pf.reader, st, fn,
+				ctx, 0, pf.fh, w.rgIdx, pf.rgBaseOffsets[w.rgIdx], pf.timeLeaf, pf.bindings, pf.hasTimeSlot,
+				s.icebergSchema, tree, req, s.rowFilter.Deletes, pf.posDeletes, pf.eqDeletes, pf.reader, st, fn,
 			)
 			if err != nil {
 				return budget.Check(err)
@@ -461,8 +479,8 @@ func (s *Source) Scan(ctx context.Context, req exec.ExternalScanReq, fn func(wor
 				w := work[i]
 				pf := prepared[w.fileIdx]
 				err := scanRowGroup(
-					scanCtx, workerID, pf.fh, w.rgIdx, pf.timeLeaf, pf.bindings, pf.hasTimeSlot,
-					tree, req, s.rowFilter.Deletes, pf.reader, st, fn,
+					scanCtx, workerID, pf.fh, w.rgIdx, pf.rgBaseOffsets[w.rgIdx], pf.timeLeaf, pf.bindings, pf.hasTimeSlot,
+					s.icebergSchema, tree, req, s.rowFilter.Deletes, pf.posDeletes, pf.eqDeletes, pf.reader, st, fn,
 				)
 				if err != nil {
 					setErr(err)
@@ -507,7 +525,7 @@ func (s *Source) openFile(ctx context.Context, ft fileTarget, budget *mem.Budget
 	)
 }
 
-func collectNeededLeaves(bindings []colBinding, timeLeaf *parquetpage.Leaf) []uint32 {
+func collectNeededLeaves(bindings []colBinding, timeLeaf *parquetpage.Leaf, pqSchema *parquetpage.Schema, eqDeletes []*catalog.EqualityDeleteFilter) []uint32 {
 	seen := make(map[uint32]bool, len(bindings)+1)
 	var out []uint32
 	add := func(idx uint32) {
@@ -528,6 +546,15 @@ func collectNeededLeaves(bindings []colBinding, timeLeaf *parquetpage.Leaf) []ui
 		case bindNode, bindMapSubkey:
 			if b.node != nil {
 				for _, lf := range b.node.Leaves {
+					add(lf.ColIdx)
+				}
+			}
+		}
+	}
+	if pqSchema != nil {
+		for _, eq := range eqDeletes {
+			for _, fid := range eq.FieldIDs {
+				if lf, ok := pqSchema.LeafByFieldID(fid); ok {
 					add(lf.ColIdx)
 				}
 			}
