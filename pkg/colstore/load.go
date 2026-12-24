@@ -10,9 +10,11 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/blevesearch/mmap-go"
 
+	"github.com/lynxbase/lynxdb/pkg/colstore/manifest"
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
 	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
 )
@@ -595,6 +597,14 @@ func (l *Loader) survivingFiles() []*PartFile {
 // keeps at most cores cores busy, its producer's work counted through Enter;
 // zero or more than GOMAXPROCS means GOMAXPROCS.
 func (s *Store) Load(ctx context.Context, since int64, cores int, fill func(*Loader) error) error {
+	return s.LoadWithLedger(ctx, since, cores, nil, fill)
+}
+
+// LoadWithLedger is like Load, and when entry is non-nil with a non-empty URI,
+// atomically commits *entry alongside the produced part files in one LXMF v1
+// manifest record so interrupted loads can resume without duplicates. Callers
+// may populate entry.Rows and entry.Expired inside fill before returning nil.
+func (s *Store) LoadWithLedger(ctx context.Context, since int64, cores int, entry *manifest.LoadLedgerEntry, fill func(*Loader) error) error {
 	s.appending.RLock()
 	if s.closed.Load() {
 		s.appending.RUnlock()
@@ -659,7 +669,7 @@ func (s *Store) Load(ctx context.Context, since int64, cores int, fill func(*Loa
 		l.mu.Unlock()
 	}
 	if err == nil {
-		err = s.commitLoad(surviving)
+		err = s.commitLoad(surviving, entry)
 	} else {
 		abortFiles(surviving)
 	}
@@ -667,9 +677,26 @@ func (s *Store) Load(ctx context.Context, since int64, cores int, fill func(*Loa
 	return err
 }
 
+// LoadedEntries returns all LoadLedgerEntry records persisted in this store's
+// LXMF v1 manifest.
+func (s *Store) LoadedEntries() []manifest.LoadLedgerEntry {
+	return s.dir.LoadedEntries()
+}
+
+// PruneLoadLedger removes LoadLedgerEntry records older than olderThan from
+// this store's LXMF v1 manifest. A zero or negative olderThan prunes all
+// ledger entries.
+func (s *Store) PruneLoadLedger(olderThan time.Duration) (int, error) {
+	cutoff := timeNow().UnixNano()
+	if olderThan > 0 {
+		cutoff = timeNow().Add(-olderThan).UnixNano()
+	}
+	return s.dir.PruneLoadLedger(cutoff)
+}
+
 // commitLoad publishes the parts of a load in one record. Partition changes
 // and Close fence it as they fence Append.
-func (s *Store) commitLoad(files []*PartFile) error {
+func (s *Store) commitLoad(files []*PartFile, entry *manifest.LoadLedgerEntry) error {
 	s.appending.RLock()
 	defer s.appending.RUnlock()
 	if s.closed.Load() {
@@ -677,15 +704,28 @@ func (s *Store) commitLoad(files []*PartFile) error {
 
 		return ErrClosed
 	}
-	if len(files) == 0 {
+	hasLedger := entry != nil && entry.URI != ""
+	if len(files) == 0 && !hasLedger {
 		return nil
 	}
-	if _, err := s.dir.Commit(files, nil); err != nil {
-		return err
+	if hasLedger {
+		e := *entry
+		if e.CommittedUnixNS == 0 {
+			e.CommittedUnixNS = timeNow().UnixNano()
+		}
+		if _, err := s.dir.CommitWithLedger(files, nil, e); err != nil {
+			return err
+		}
+	} else {
+		if _, err := s.dir.Commit(files, nil); err != nil {
+			return err
+		}
 	}
-	s.noteArrival(files)
-	s.countRuns()
-	s.kick()
+	if len(files) > 0 {
+		s.noteArrival(files)
+		s.countRuns()
+		s.kick()
+	}
 
 	return nil
 }

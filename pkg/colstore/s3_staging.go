@@ -672,7 +672,7 @@ func parseStagedSeq(name string) uint64 {
 // commits S3 LXMF v1 CAS (plus local LXMF v1 in hybrid mode) with WALWatermarkSeq,
 // swaps lazy remote handles into Table, and deletes temporary files. In s3_primary
 // mode, flush commits degrade to the local FIFO staging queue on S3 outage.
-func (d *Dir) commitS3WithWAL(add []*PartFile, remove []*Handle, walFn walWatermarkFunc, publish func(add, remove []*Handle) error) (handles []*Handle, err error) {
+func (d *Dir) commitS3WithWALAndLedger(add []*PartFile, remove []*Handle, walFn walWatermarkFunc, ledger []manifest.LoadLedgerEntry, publish func(add, remove []*Handle) error) (handles []*Handle, err error) {
 	ctx := context.Background()
 	stagedFallback := false
 	defer func() {
@@ -773,7 +773,7 @@ func (d *Dir) commitS3WithWAL(add []*PartFile, remove []*Handle, walFn walWaterm
 	}
 
 	var s3Seq uint64
-	if len(s3Entries) > 0 || len(s3Gone) > 0 {
+	if len(s3Entries) > 0 || len(s3Gone) > 0 || len(ledger) > 0 {
 		if d.s3Manifest == nil {
 			d.mu.Unlock()
 			return nil, ErrS3Unavailable
@@ -781,6 +781,9 @@ func (d *Dir) commitS3WithWAL(add []*PartFile, remove []*Handle, walFn walWaterm
 		var s3Exts []manifest.Extension
 		if len(walAbove) > 0 {
 			s3Exts = append(s3Exts, manifest.EncodeWALCommittedSeqs(walAbove))
+		}
+		if len(ledger) > 0 {
+			s3Exts = append(s3Exts, manifest.EncodeLoadLedgerEntries(ledger))
 		}
 		seq, cerr := d.s3Manifest.Commit(ctx, manifest.CommitDelta{
 			Add:             s3Entries,
@@ -818,6 +821,9 @@ func (d *Dir) commitS3WithWAL(add []*PartFile, remove []*Handle, walFn walWaterm
 		if len(walAbove) > 0 {
 			exts = append(exts, manifest.EncodeWALCommittedSeqs(walAbove))
 		}
+		if len(ledger) > 0 {
+			exts = append(exts, manifest.EncodeLoadLedgerEntries(ledger))
+		}
 		rec := manifest.DeltaRecord{
 			Seq:             nextSeq,
 			ParentSeq:       d.seq,
@@ -846,6 +852,9 @@ func (d *Dir) commitS3WithWAL(add []*PartFile, remove []*Handle, walFn walWaterm
 		d.s3SyncSeq = s3Seq
 	}
 	d.applyWALStateLocked(walWM, walAbove)
+	if len(ledger) > 0 {
+		d.loadLedger = manifest.MergeLoadLedgerEntries(d.loadLedger, ledger)
+	}
 
 	handles = make([]*Handle, len(s3Entries))
 	refs := make([]*partFileRef, len(s3Entries))

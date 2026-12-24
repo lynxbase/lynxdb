@@ -1277,6 +1277,13 @@ func (db *DB) Load(ctx context.Context, index string, since int64, cores int, fi
 // LoadWithStats records the input reported by fill on the store that commits
 // the load. A concurrent drop can release its name for another store.
 func (db *DB) LoadWithStats(ctx context.Context, index string, since int64, cores int, fill func(*colstore.Loader) (colstore.IngestTotals, error)) error {
+	return db.LoadWithStatsAndLedger(ctx, index, since, cores, nil, fill)
+}
+
+// LoadWithStatsAndLedger is like LoadWithStats, atomically committing entry
+// (when non-nil with a non-empty URI) alongside the produced parts in one
+// LXMF v1 manifest record.
+func (db *DB) LoadWithStatsAndLedger(ctx context.Context, index string, since int64, cores int, entry *manifest.LoadLedgerEntry, fill func(*colstore.Loader) (colstore.IngestTotals, error)) error {
 	s, retention, err := db.forWrite(ctx, index)
 	if err != nil {
 		return err
@@ -1291,7 +1298,7 @@ func (db *DB) LoadWithStats(ctx context.Context, index string, since int64, core
 		return err
 	}
 	if s != nil {
-		if err := s.Load(ctx, since, cores, load); err != nil {
+		if err := s.LoadWithLedger(ctx, since, cores, entry, load); err != nil {
 			return err
 		}
 		s.RecordIngest(totals)
@@ -1305,14 +1312,15 @@ func (db *DB) LoadWithStats(ctx context.Context, index string, since int64, core
 	if opts.Logger == nil {
 		opts.Logger = db.logger()
 	}
+	hasLedger := entry != nil && entry.URI != ""
 	s, settings, indexID, err = db.create(index, settings, func(dir string) (bool, error) {
 		staged, err := colstore.OpenStore(dir, opts)
 		if err != nil {
 			return false, err
 		}
-		err = staged.Load(ctx, since, cores, load)
+		err = staged.LoadWithLedger(ctx, since, cores, entry, load)
 		snap := staged.Table().Snapshot()
-		kept := len(snap.Parts()) != 0
+		kept := len(snap.Parts()) != 0 || (err == nil && hasLedger)
 		snap.Release()
 
 		return kept, errors.Join(err, staged.Close())
@@ -1322,6 +1330,29 @@ func (db *DB) LoadWithStats(ctx context.Context, index string, since int64, core
 	}
 
 	return err
+}
+
+// LoadedEntries returns all persisted LoadLedgerEntry records for index, or
+// nil when the index does not exist yet.
+func (db *DB) LoadedEntries(index string) []manifest.LoadLedgerEntry {
+	s, err := db.store(index)
+	if err != nil || s == nil {
+		return nil
+	}
+	return s.LoadedEntries()
+}
+
+// PruneLoadLedger removes LoadLedgerEntry records older than olderThan from
+// index's manifest.
+func (db *DB) PruneLoadLedger(index string, olderThan time.Duration) (int, error) {
+	s, err := db.store(index)
+	if err != nil {
+		return 0, err
+	}
+	if s == nil {
+		return 0, nil
+	}
+	return s.PruneLoadLedger(olderThan)
 }
 
 // Dir returns the directory that holds the indexes.

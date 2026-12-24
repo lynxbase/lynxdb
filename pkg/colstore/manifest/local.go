@@ -307,9 +307,10 @@ type LocalStore struct {
 	gcSeq     uint64
 	nextRunID uint64
 	live      map[string]orderedPart
-	nextOrder int
-	pendingGC map[string]RetiredEntry
-	history   []DeltaRecord
+	nextOrder  int
+	pendingGC  map[string]RetiredEntry
+	extensions []Extension
+	history    []DeltaRecord
 }
 
 var _ Store = (*LocalStore)(nil)
@@ -415,6 +416,7 @@ func (s *LocalStore) Open(ctx context.Context) (Snapshot, error) {
 	for _, r := range snap.PendingGC {
 		s.pendingGC[r.Key] = r
 	}
+	s.extensions = compactExtensions(snap.Extensions)
 	s.opened = true
 	s.markLocked(s.slot, EndMark{Size: s.size, First: s.first})
 	if s.records > s.rewriteAfter {
@@ -498,6 +500,9 @@ func (s *LocalStore) Commit(ctx context.Context, delta CommitDelta) (uint64, err
 	}
 	for _, k := range delta.PurgedGCKeys {
 		delete(s.pendingGC, k)
+	}
+	if len(delta.Extensions) > 0 {
+		s.extensions = compactExtensions(append(s.extensions, delta.Extensions...))
 	}
 	s.history = append(s.history, rec)
 	if len(s.history) > s.rewriteAfter {
@@ -626,6 +631,7 @@ func (s *LocalStore) rewriteLocked() error {
 		IsCheckpoint:    true,
 		Add:             parts,
 		PendingGC:       pending,
+		Extensions:      slices.Clone(s.extensions),
 	}
 	record, err := EncodeRecord(nil, &rec, false)
 	if err != nil {

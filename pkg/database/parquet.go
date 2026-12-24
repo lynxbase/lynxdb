@@ -7,8 +7,10 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore"
+	"github.com/lynxbase/lynxdb/pkg/colstore/manifest"
 	"github.com/lynxbase/lynxdb/pkg/ingest/parquet"
 	"github.com/lynxbase/lynxdb/pkg/panicerr"
 )
@@ -109,3 +111,49 @@ func (db *DB) LoadParquetFrom(ctx context.Context, index string, body io.Reader,
 
 // ErrBody reports a body that could not be read whole.
 var ErrBody = errors.New("database: the body could not be read")
+
+// LoadWithLedger executes fill against index and atomically commits its parts
+// together with entry in one LXMF v1 manifest record.
+func (db *DB) LoadWithLedger(ctx context.Context, index string, cores int, entry *manifest.LoadLedgerEntry, fill func(*colstore.Loader) (colstore.IngestTotals, error)) error {
+	if db.pressure.Load() != nil {
+		return ErrLowSpace
+	}
+	if index == "" {
+		index = DefaultSource
+	}
+	var expired int64
+	err := db.core.LoadWithStatsAndLedger(ctx, index, 0, cores, entry, func(l *colstore.Loader) (colstore.IngestTotals, error) {
+		totals, err := fill(l)
+		expired = totals.Refused
+		return totals, err
+	})
+	if err != nil {
+		panicerr.ReportAll(db.log, "Server-side load panicked", err, "index", index)
+		return db.writeError(err)
+	}
+	if expired > 0 {
+		db.expired.Add(expired)
+	}
+	return nil
+}
+
+// LoadedEntries returns all persisted LoadLedgerEntry records for index.
+func (db *DB) LoadedEntries(index string) []manifest.LoadLedgerEntry {
+	if index == "" {
+		index = DefaultSource
+	}
+	return db.core.LoadedEntries(index)
+}
+
+// PruneLoadLedger removes LoadLedgerEntry records older than olderThan from
+// index's manifest.
+func (db *DB) PruneLoadLedger(index string, olderThan time.Duration) (int, error) {
+	if index == "" {
+		index = DefaultSource
+	}
+	n, err := db.core.PruneLoadLedger(index, olderThan)
+	if err != nil {
+		return 0, db.writeError(err)
+	}
+	return n, nil
+}

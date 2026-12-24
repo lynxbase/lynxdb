@@ -171,6 +171,9 @@ type StoreOptions struct {
 	// Logger receives operational warnings (such as _rest column spill).
 	// Nil falls back to slog.Default().
 	Logger *slog.Logger
+	// LedgerRetention controls how long committed LoadLedgerEntry records are
+	// retained across manifest rewrites (zero uses default 30 days).
+	LedgerRetention time.Duration
 }
 
 const (
@@ -404,7 +407,8 @@ func OpenStore(path string, opts StoreOptions) (*Store, error) {
 	var dir *Dir
 	var err error
 	if opts.ColdDir != "" || opts.ColdOnMissing != ColdOnMissingFail ||
-		opts.Mode != StorageModeLocal || opts.ObjStore != nil || opts.S3Manifest != nil {
+		opts.Mode != StorageModeLocal || opts.ObjStore != nil || opts.S3Manifest != nil ||
+		opts.LedgerRetention > 0 {
 		dir, err = OpenDirWithOptions(path, DirOptions{
 			ColdDir:          opts.ColdDir,
 			ColdOnMissing:    opts.ColdOnMissing,
@@ -418,6 +422,7 @@ func OpenStore(path string, opts StoreOptions) (*Store, error) {
 			StagingMaxBytes:  opts.StagingMaxBytes,
 			UploadPool:       opts.UploadPool,
 			UploadFile:       opts.UploadFile,
+			LedgerRetention:  opts.LedgerRetention,
 		})
 	} else {
 		dir, err = OpenDir(path)
