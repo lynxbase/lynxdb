@@ -21,6 +21,7 @@ import (
 type indexSettingsRequest struct {
 	Retention      json.RawMessage  `json:"retention"`
 	RetentionSize  *config.ByteSize `json:"retention_size"`
+	MaxTimeRange   json.RawMessage  `json:"max_time_range"`
 	SortKey        []string         `json:"sort_key"`
 	TimeFields     []string         `json:"time_fields"`
 	Partition      *string          `json:"partition"`
@@ -60,6 +61,20 @@ func parseIndexRetention(w http.ResponseWriter, raw json.RawMessage) (*time.Dura
 	return &span, true
 }
 
+// A null override inherits the server max_time_range. Explicit zero disables the limit.
+func parseIndexMaxTimeRange(w http.ResponseWriter, raw json.RawMessage) (*time.Duration, bool) {
+	if raw == nil || string(raw) == "null" {
+		return nil, true
+	}
+	var d config.Duration
+	if err := json.Unmarshal(raw, &d); err != nil || d < 0 {
+		respondError(w, ErrCodeValidationError, http.StatusBadRequest, "max_time_range must be a nonnegative duration such as 7d, 0 to allow any range, or null to use query.max_time_range")
+		return nil, false
+	}
+	span := d.Duration()
+	return &span, true
+}
+
 // handleCreateIndex creates an index with the settings of the body, or
 // answers with the index when it exists with every setting the body gives.
 // PUT /api/v1/indexes/{index}.
@@ -79,7 +94,11 @@ func (s *Server) handleCreateIndex(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	want := columnar.Settings{Retention: retention, SortKey: req.SortKey, TimeFields: req.TimeFields, PartDictionary: req.PartDictionary,
+	maxTimeRange, ok := parseIndexMaxTimeRange(w, req.MaxTimeRange)
+	if !ok {
+		return
+	}
+	want := columnar.Settings{Retention: retention, MaxTimeRange: maxTimeRange, SortKey: req.SortKey, TimeFields: req.TimeFields, PartDictionary: req.PartDictionary,
 		WordIndex: req.WordIndex, NgramFilter: req.NgramFilter}
 	if req.RetentionSize != nil {
 		size := req.RetentionSize.Int64()
@@ -124,7 +143,7 @@ func (s *Server) handleGetIndex(w http.ResponseWriter, r *http.Request) {
 	s.respondIndex(w, index)
 }
 
-// PATCH /api/v1/indexes/{index} changes only the age limit.
+// PATCH /api/v1/indexes/{index} updates mutable policy overrides (retention and/or max_time_range).
 func (s *Server) handlePatchIndex(w http.ResponseWriter, r *http.Request) {
 	if !s.requireScope(w, r, auth.ScopeAdmin) {
 		return
@@ -134,20 +153,31 @@ func (s *Server) handlePatchIndex(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Retention json.RawMessage `json:"retention"`
+		Retention    json.RawMessage `json:"retention"`
+		MaxTimeRange json.RawMessage `json:"max_time_range"`
 	}
 	if !decodeIndexSettings(w, r, &req) {
 		return
 	}
-	if req.Retention == nil {
-		respondError(w, ErrCodeValidationError, http.StatusBadRequest, "retention is required")
+	if req.Retention == nil && req.MaxTimeRange == nil {
+		respondError(w, ErrCodeValidationError, http.StatusBadRequest, "retention or max_time_range is required")
 		return
 	}
-	retention, ok := parseIndexRetention(w, req.Retention)
-	if !ok {
-		return
+	var retention *time.Duration
+	if req.Retention != nil {
+		retention, ok = parseIndexRetention(w, req.Retention)
+		if !ok {
+			return
+		}
 	}
-	found, err := s.db.SetRetention(index, retention)
+	var maxTimeRange *time.Duration
+	if req.MaxTimeRange != nil {
+		maxTimeRange, ok = parseIndexMaxTimeRange(w, req.MaxTimeRange)
+		if !ok {
+			return
+		}
+	}
+	found, err := s.db.UpdateIndexPolicy(index, retention, req.Retention != nil, maxTimeRange, req.MaxTimeRange != nil)
 	if err != nil || !found {
 		s.respondIndexError(w, index, "update", err)
 		return
@@ -189,7 +219,7 @@ func (s *Server) respondIndexError(w http.ResponseWriter, index, op string, err 
 	case errors.Is(err, columnar.ErrSettings), errors.Is(err, columnar.ErrIndexName):
 		respondError(w, ErrCodeValidationError, http.StatusBadRequest, err.Error())
 	case errors.Is(err, columnar.ErrSettingsConflict):
-		respondError(w, ErrCodeConflict, http.StatusConflict, err.Error(), WithSuggestion("Use PATCH to change retention. Other settings require a new index."))
+		respondError(w, ErrCodeConflict, http.StatusConflict, err.Error(), WithSuggestion("Use PATCH to change retention or max_time_range. Other settings require a new index."))
 	case errors.Is(err, database.ErrLowSpace), errors.Is(err, columnar.ErrMaxIndexes):
 		respondIngestError(w, err)
 	case errors.Is(err, columnar.ErrClosed), errors.Is(err, colstore.ErrClosed):

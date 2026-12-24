@@ -22,6 +22,7 @@ Set `query.timeout` to stop long-running queries. The default of `5m` gives the 
 | `query.max_query_length` | none | `1048576` | Longest accepted query text in bytes; a longer one gets `400 QUERY_TOO_LARGE`. `0` disables the check. Reloadable. |
 | `query.max_memory` | `LYNXDB_QUERY_MAX_MEMORY` | `0` | Hard memory limit for one query, including subqueries and retained job results. `0` auto-sizes to `min(32gb, 80% of query.max_total_memory)`. A query exceeding it fails with `422 QUERY_MEMORY_LIMIT`. Reloadable. |
 | `query.max_total_memory` | `LYNXDB_QUERY_MAX_TOTAL_MEMORY` | `0` | Shared memory limit across all running queries and retained job results. `0` auto-sizes to `45%` of effective host or cgroup memory (elastic up to `60%` by evicting cold cache entries above the `5%` floor). Above `90%` usage, new queries wait in the admission queue until usage drops to `85%` or `queue_timeout` expires with `429 TOO_MANY_REQUESTS` and `Retry-After`. Reloadable. |
+| `query.max_time_range` | `LYNXDB_QUERY_MAX_TIME_RANGE` | `0s` | Widest time span any scan of a query (including subsearches) may cover. Wider or lower-unbounded queries fail at admission with `400 TIME_RANGE_TOO_WIDE` before taking a slot or opening data blocks. `0s` disables the server-wide limit. Per-index overrides can be set with `PUT` or `PATCH /api/v1/indexes/{index}`. Reloadable. |
 
 A request can [shorten execution time](../api/query.md#execution-timeout) with `timeout`. The server stops the workers when the limit expires and releases their slot after cleanup. The timer ends before NDJSON writes begin. A slow reader holds the slot and result memory until the stream ends.
 
@@ -43,6 +44,7 @@ query:
   max_query_length: 1048576
   max_memory: 0
   max_total_memory: 0
+  max_time_range: 0s
 ```
 
 ## Tuning Guidelines
