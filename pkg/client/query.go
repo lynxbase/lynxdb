@@ -21,6 +21,17 @@ func (c *Client) Query(ctx context.Context, req QueryRequest) (*QueryResult, err
 	return c.parseQueryResult(status, data, meta)
 }
 
+// QuerySQL executes a SQL query via POST /api/v1/sql and returns a polymorphic
+// result (Events, Aggregate, or Job handle).
+func (c *Client) QuerySQL(ctx context.Context, req QueryRequest) (*QueryResult, error) {
+	status, data, meta, err := c.doJSONWithStatus(ctx, http.MethodPost, "/sql", req)
+	if err != nil {
+		return nil, err
+	}
+
+	return c.parseQueryResult(status, data, meta)
+}
+
 // QuerySync is a convenience wrapper that forces synchronous execution.
 func (c *Client) QuerySync(ctx context.Context, q, from, to string) (*QueryResult, error) {
 	return c.Query(ctx, QueryRequest{Q: q, From: from, To: to})
@@ -73,10 +84,35 @@ func (c *Client) QueryGetWithTimeout(ctx context.Context, q, from, to string, li
 
 // Explain returns the query execution plan without running the query.
 func (c *Client) Explain(ctx context.Context, q string) (*ExplainResult, error) {
+	return c.ExplainWithLang(ctx, q, "")
+}
+
+// ExplainWithLang returns the query execution plan for a query compiled in
+// lang ("ppl", "sql", "auto", or "" for default PPL).
+func (c *Client) ExplainWithLang(ctx context.Context, q, lang string) (*ExplainResult, error) {
+	if lang == "sql" {
+		return c.ExplainSQL(ctx, q)
+	}
 	path := "/query/explain?q=" + urlEncode(q)
+	if lang != "" {
+		path += "&lang=" + urlEncode(lang)
+	}
 
 	var result ExplainResult
 	if _, err := c.doJSON(ctx, http.MethodGet, path, nil, &result); err != nil {
+		return nil, err
+	}
+
+	return &result, nil
+}
+
+// ExplainSQL returns the execution plan of a SQL query via POST /api/v1/sql/explain.
+func (c *Client) ExplainSQL(ctx context.Context, q string) (*ExplainResult, error) {
+	var result ExplainResult
+	req := struct {
+		Query string `json:"query"`
+	}{Query: q}
+	if _, err := c.doJSON(ctx, http.MethodPost, "/sql/explain", req, &result); err != nil {
 		return nil, err
 	}
 
