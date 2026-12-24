@@ -150,6 +150,13 @@ type StoreOptions struct {
 	// StoreID identifies this store (typically the index name) for
 	// IngestBudget diagnostics.
 	StoreID string
+	// MinPendingWALSeq, when set, returns the lowest WAL sequence number
+	// durable in the shared WAL for this store that has not yet finished
+	// AppendRowsWithSeq / AppendBatchWithSeq (0 if none).
+	MinPendingWALSeq func() uint64
+	// IsPendingWALSeq, when set, reports whether a specific WAL sequence number
+	// for this store is still in flight between WAL commit and shard append.
+	IsPendingWALSeq func(seq uint64) bool
 }
 
 const (
@@ -243,12 +250,16 @@ type Store struct {
 	takeMu            sync.Mutex
 	flushSeq          uint64
 	reading           []*flushRecord // taken batches not yet published as disk parts, under takeMu
-	unwritten         []*shred.Batch
-	unwrittenBytes    int64
-	unwrittenReserved int64
-	unwrittenSeqs     []uint64
-	buffered          atomic.Int64
-	inflight          atomic.Int64
+	unwritten          []*shred.Batch
+	unwrittenBytes     int64
+	unwrittenReserved  int64
+	unwrittenSeqs      []uint64
+	unwrittenWALSeqs   []uint64
+	unwrittenMinWALSeq uint64
+	unwrittenMaxWALSeq uint64
+	committedMaxWALSeq uint64
+	buffered           atomic.Int64
+	inflight           atomic.Int64
 	// pending holds the flushes, by number, from the first whose rows are
 	// not durable yet; pendingMu guards it and ended tells of a flush that
 	// ended.
@@ -410,11 +421,12 @@ func OpenStore(path string, opts StoreOptions) (*Store, error) {
 	s := &Store{
 		dir: dir, opts: opts,
 		wake: make(chan struct{}, 1), done: make(chan struct{}), stopped: make(chan struct{}),
-		cores:      cores,
-		workerPool: opts.MergeWorkerPool,
-		maxShards:  max(1, runtime.GOMAXPROCS(0)),
-		roomCh:     make(chan struct{}),
-		closingCh:  make(chan struct{}),
+		cores:              cores,
+		workerPool:         opts.MergeWorkerPool,
+		maxShards:          max(1, runtime.GOMAXPROCS(0)),
+		roomCh:             make(chan struct{}),
+		closingCh:          make(chan struct{}),
+		committedMaxWALSeq: dir.MaxCommittedWALSeq(),
 	}
 	s.mergeCtx, s.stopMerges = context.WithCancel(context.Background())
 	dir.SetOnFence(func(err error) {
@@ -472,6 +484,77 @@ func (s *Store) StagingFull() bool { return s.dir.StagingFull() }
 
 // DrainStagingOnce synchronously drains queued s3_primary staged files FIFO.
 func (s *Store) DrainStagingOnce(ctx context.Context) error { return s.dir.DrainStagingOnce(ctx) }
+
+// WALWatermarkSeq returns the highest contiguous WAL sequence number committed
+// in LXMF v1 for this store.
+func (s *Store) WALWatermarkSeq() uint64 { return s.dir.WALWatermarkSeq() }
+
+// IsWALSeqCommitted reports whether seq is already durably materialized in this
+// store's committed parts.
+func (s *Store) IsWALSeqCommitted(seq uint64) bool { return s.dir.IsWALSeqCommitted(seq) }
+
+// MaxCommittedWALSeq returns the highest WAL sequence number committed in this
+// store, including any sparse out-of-order entries above WALWatermarkSeq.
+func (s *Store) MaxCommittedWALSeq() uint64 { return s.dir.MaxCommittedWALSeq() }
+
+// MinUncommittedWALSeq returns the lowest WAL sequence number currently
+// buffered, unwritten, or in-flight in a flush on this store (0 if none).
+func (s *Store) MinUncommittedWALSeq() uint64 {
+	s.takeMu.Lock()
+	defer s.takeMu.Unlock()
+	return s.minUncommittedWALSeqLocked(nil)
+}
+
+func minPosSeq(a, b uint64) uint64 {
+	if a == 0 {
+		return b
+	}
+	if b == 0 {
+		return a
+	}
+	return min(a, b)
+}
+
+func (s *Store) minUncommittedWALSeqLocked(exclude *flushRecord) uint64 {
+	best := s.unwrittenMinWALSeq
+	for _, r := range s.reading {
+		if r != exclude && r.minWALSeq > 0 {
+			best = minPosSeq(best, r.minWALSeq)
+		}
+	}
+	for _, sh := range s.loadShards() {
+		sh.mu.Lock()
+		if sh.minWALSeq > 0 {
+			best = minPosSeq(best, sh.minWALSeq)
+		}
+		sh.mu.Unlock()
+	}
+	return best
+}
+
+func (s *Store) hasUncommittedWALSeqLocked(seq uint64, exclude *flushRecord) bool {
+	if s.unwrittenMinWALSeq > 0 && seq >= s.unwrittenMinWALSeq && seq <= s.unwrittenMaxWALSeq {
+		if slices.Contains(s.unwrittenWALSeqs, seq) {
+			return true
+		}
+	}
+	for _, r := range s.reading {
+		if r != exclude && r.minWALSeq > 0 && seq >= r.minWALSeq && seq <= r.maxWALSeq {
+			if slices.Contains(r.walSeqs, seq) {
+				return true
+			}
+		}
+	}
+	for _, sh := range s.loadShards() {
+		sh.mu.Lock()
+		hit := sh.minWALSeq > 0 && seq >= sh.minWALSeq && seq <= sh.maxWALSeq && slices.Contains(sh.walSeqs, seq)
+		sh.mu.Unlock()
+		if hit {
+			return true
+		}
+	}
+	return false
+}
 
 // S3Manifest returns the configured S3 LXMF v1 manifest store, or nil.
 func (s *Store) S3Manifest() *manifest.S3Store { return s.dir.S3Manifest() }
@@ -644,12 +727,18 @@ func (s *Store) releaseAllBuffers() {
 	}
 	s.unwritten = nil
 	s.unwrittenSeqs = nil
+	s.unwrittenWALSeqs = nil
+	s.unwrittenMinWALSeq = 0
+	s.unwrittenMaxWALSeq = 0
 	for _, sh := range s.loadShards() {
 		sh.mu.Lock()
 		release += sh.reserved
 		sh.reserved = 0
 		sh.buffered = 0
 		sh.since = time.Time{}
+		sh.minWALSeq = 0
+		sh.maxWALSeq = 0
+		sh.walSeqs = nil
 		if sh.batch != nil {
 			shred.Put(sh.batch)
 			sh.batch = nil
@@ -671,15 +760,18 @@ type shardTable struct {
 // row arrived, and sizes what the columns of the last batch written from it
 // held, for the next to reserve.
 type appendShard struct {
-	mu       sync.Mutex
-	batch    *shred.Batch
-	buffered int   // input bytes in batch
-	reserved int64 // bytes reserved in IngestBudget for this shard's buffered rows
-	since    time.Time
-	errs     []shred.LineError
-	sizes    []shred.ColumnSize
-	view     batchView
-	events   EventRange
+	mu        sync.Mutex
+	batch     *shred.Batch
+	buffered  int   // input bytes in batch
+	reserved  int64 // bytes reserved in IngestBudget for this shard's buffered rows
+	since     time.Time
+	errs      []shred.LineError
+	sizes     []shred.ColumnSize
+	view      batchView
+	events    EventRange
+	minWALSeq uint64
+	maxWALSeq uint64
+	walSeqs   []uint64
 }
 
 func (s *Store) loadShards() []*appendShard {
@@ -825,6 +917,12 @@ func (s *Store) AppendBatch(src *shred.Batch, since int64) (Appended, error) {
 // AppendBatchContext is AppendBatch honoring ctx cancellation while waiting
 // for buffer room or shared IngestBudget headroom.
 func (s *Store) AppendBatchContext(ctx context.Context, src *shred.Batch, since int64) (done Appended, err error) {
+	return s.AppendBatchWithSeq(ctx, src, since, 0)
+}
+
+// AppendBatchWithSeq is AppendBatchContext tagging buffered rows with walSeq
+// so committed LXMF v1 manifests advance WALWatermarkSeq accurately.
+func (s *Store) AppendBatchWithSeq(ctx context.Context, src *shred.Batch, since int64, walSeq uint64) (done Appended, err error) {
 	if src == nil || src.Rows == 0 {
 		return Appended{}, nil
 	}
@@ -900,7 +998,7 @@ func (s *Store) AppendBatchContext(ctx context.Context, src *shred.Batch, since 
 				return done, err
 			}
 		}
-		taken := s.appendBatchPiece(src, pos, end, cutoff, pieceBytes, cost)
+		taken := s.appendBatchPiece(src, pos, end, cutoff, pieceBytes, cost, walSeq)
 		done.Rows += taken.Rows
 		done.Expired += taken.Expired
 		pos = end
@@ -948,7 +1046,7 @@ func effectiveBatchBytes(src *shred.Batch) int {
 	return max(src.Rows, est)
 }
 
-func (s *Store) appendBatchPiece(src *shred.Batch, from, to int, cutoff int64, pieceBytes int, cost int64) Appended {
+func (s *Store) appendBatchPiece(src *shred.Batch, from, to int, cutoff int64, pieceBytes int, cost int64, walSeq uint64) Appended {
 	sh := s.acquireShard()
 	defer sh.mu.Unlock()
 	if sh.batch == nil {
@@ -999,6 +1097,9 @@ func (s *Store) appendBatchPiece(src *shred.Batch, from, to int, cutoff int64, p
 		sh.events.Bytes = int64(sh.batch.Bytes)
 		sh.buffered += pieceBytes
 		sh.reserved += cost
+		if walSeq != 0 {
+			sh.recordWALSeq(walSeq)
+		}
 		s.buffered.Add(int64(pieceBytes))
 		s.appended.Add(1)
 	} else if cost > 0 {
@@ -1019,6 +1120,12 @@ func (s *Store) AppendRows(lines []byte, at int64, in Intake) (done Appended, er
 // AppendRowsContext is AppendRows honoring ctx cancellation while waiting for
 // buffer room or shared IngestBudget headroom.
 func (s *Store) AppendRowsContext(ctx context.Context, lines []byte, at int64, in Intake) (done Appended, err error) {
+	return s.AppendRowsWithSeq(ctx, lines, at, in, 0)
+}
+
+// AppendRowsWithSeq is AppendRowsContext tagging buffered rows with walSeq so
+// committed LXMF v1 manifests advance WALWatermarkSeq accurately.
+func (s *Store) AppendRowsWithSeq(ctx context.Context, lines []byte, at int64, in Intake, walSeq uint64) (done Appended, err error) {
 	// A single request can span several pieces. Only the interrupted
 	// piece and the lines that follow it still need to be sent.
 	defer func() {
@@ -1079,7 +1186,7 @@ func (s *Store) AppendRowsContext(ctx context.Context, lines []byte, at int64, i
 				return done, err
 			}
 		}
-		taken := s.appendPiece(piece, at, how, cost)
+		taken := s.appendPieceWithSeq(piece, at, how, cost, walSeq)
 		done.Rows += taken.Rows
 		done.Rejected += taken.Rejected
 		done.Expired += taken.Expired
@@ -1255,6 +1362,10 @@ func (s *Store) makeRoom(ctx context.Context) error {
 }
 
 func (s *Store) appendPiece(lines []byte, at int64, in shred.Intake, cost int64) Appended {
+	return s.appendPieceWithSeq(lines, at, in, cost, 0)
+}
+
+func (s *Store) appendPieceWithSeq(lines []byte, at int64, in shred.Intake, cost int64, walSeq uint64) Appended {
 	sh := s.acquireShard()
 	defer sh.mu.Unlock()
 	if sh.batch == nil {
@@ -1286,6 +1397,9 @@ func (s *Store) appendPiece(lines []byte, at int64, in shred.Intake, cost int64)
 	added := int64(sh.batch.Rows - before)
 	if added > 0 {
 		sh.reserved += cost
+		if walSeq != 0 {
+			sh.recordWALSeq(walSeq)
+		}
 	} else if cost > 0 {
 		s.opts.IngestBudget.Release(cost)
 	}
@@ -1293,6 +1407,18 @@ func (s *Store) appendPiece(lines []byte, at int64, in shred.Intake, cost int64)
 	s.appended.Add(1)
 
 	return Appended{Rows: added, Rejected: int64(len(sh.errs)), Expired: int64(expired)}
+}
+
+func (sh *appendShard) recordWALSeq(seq uint64) {
+	if sh.minWALSeq == 0 || seq < sh.minWALSeq {
+		sh.minWALSeq = seq
+	}
+	if seq > sh.maxWALSeq {
+		sh.maxWALSeq = seq
+	}
+	if n := len(sh.walSeqs); n == 0 || sh.walSeqs[n-1] != seq {
+		sh.walSeqs = append(sh.walSeqs, seq)
+	}
 }
 
 type spareEntry struct {
@@ -1448,15 +1574,18 @@ const flushSlots = 2
 // it took. durable is set once its rows are, by it or by a later flush that
 // took them over; err is what it met while they are not.
 type flushRecord struct {
-	batches []*shred.Batch
-	sorted  chan struct{} // closed after the last in-place change to batches
-	view    []readBlock
-	events  EventRange
-	seq     uint64
-	found   uint64
-	ended   bool
-	durable bool
-	err     error
+	batches   []*shred.Batch
+	sorted    chan struct{} // closed after the last in-place change to batches
+	view      []readBlock
+	events    EventRange
+	seq       uint64
+	found     uint64
+	minWALSeq uint64
+	maxWALSeq uint64
+	walSeqs   []uint64
+	ended     bool
+	durable   bool
+	err       error
 }
 
 // flushFull writes the buffers when they hold their budget; a caller that
@@ -1517,6 +1646,13 @@ func (s *Store) flushBuffers(age time.Duration, full bool) (*flushRecord, error)
 		s.unwrittenBytes += size
 		s.unwrittenReserved += reserved
 		s.unwrittenSeqs = append(append(s.unwrittenSeqs, covers...), rec.seq)
+		if len(rec.walSeqs) > 0 {
+			s.unwrittenWALSeqs = append(s.unwrittenWALSeqs, rec.walSeqs...)
+			s.unwrittenMinWALSeq = minPosSeq(s.unwrittenMinWALSeq, rec.minWALSeq)
+			if rec.maxWALSeq > s.unwrittenMaxWALSeq {
+				s.unwrittenMaxWALSeq = rec.maxWALSeq
+			}
+		}
 		s.takeMu.Unlock()
 	} else {
 		// Clear batch rows and release the in-flight reservation before
@@ -1617,9 +1753,15 @@ func (s *Store) takeBuffers(age time.Duration, full bool) (rec *flushRecord, tak
 	s.pressureFlush.Store(false)
 	// Rows of the calls counted so far are in the buffers taken below or in
 	// those of the flushes before.
-	rec = &flushRecord{found: s.appended.Load()}
+	rec = &flushRecord{
+		found:     s.appended.Load(),
+		minWALSeq: s.unwrittenMinWALSeq,
+		maxWALSeq: s.unwrittenMaxWALSeq,
+		walSeqs:   s.unwrittenWALSeqs,
+	}
 	taken, size, covers, reserved = s.unwritten, s.unwrittenBytes, s.unwrittenSeqs, s.unwrittenReserved
 	s.unwritten, s.unwrittenBytes, s.unwrittenSeqs, s.unwrittenReserved = nil, 0, nil, 0
+	s.unwrittenWALSeqs, s.unwrittenMinWALSeq, s.unwrittenMaxWALSeq = nil, 0, 0
 	for _, sh := range s.loadShards() {
 		sh.mu.Lock()
 		if sh.buffered > 0 || sh.reserved > 0 {
@@ -1632,6 +1774,15 @@ func (s *Store) takeBuffers(age time.Duration, full bool) (rec *flushRecord, tak
 				rec.events.add(sh.events)
 				sh.events, sh.view = EventRange{}, batchView{}
 				sh.batch = nil
+			}
+			if sh.minWALSeq > 0 {
+				rec.minWALSeq = minPosSeq(rec.minWALSeq, sh.minWALSeq)
+				if sh.maxWALSeq > rec.maxWALSeq {
+					rec.maxWALSeq = sh.maxWALSeq
+				}
+				rec.walSeqs = append(rec.walSeqs, sh.walSeqs...)
+				sh.minWALSeq, sh.maxWALSeq = 0, 0
+				sh.walSeqs = sh.walSeqs[:0]
 			}
 			sh.buffered, sh.since = 0, time.Time{}
 		}

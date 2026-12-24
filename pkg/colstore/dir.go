@@ -171,6 +171,13 @@ type Dir struct {
 	onRetire func(cacheID uint64)
 	onFence  func(error)
 	closed   bool
+
+	// walWatermarkSeq is the highest WAL sequence number guaranteed committed in
+	// LXMF v1 for this index; walCommittedAbove (guarded by mu) holds any sparse
+	// sequences > walWatermarkSeq committed out of order so crash replay stays
+	// exact-once with zero duplicates.
+	walWatermarkSeq   atomic.Uint64
+	walCommittedAbove map[uint64]struct{}
 }
 
 // partFileRef ties a live handle to its file.
@@ -249,6 +256,8 @@ func OpenDirWithOptions(path string, opts DirOptions) (*Dir, error) {
 	d.records, d.size = records, int64(valid)
 	d.seq = snap.Seq
 	d.epoch = snap.WriterEpoch + 1
+	d.walWatermarkSeq.Store(snap.WALWatermarkSeq)
+	d.walCommittedAbove = manifest.DecodeWALCommittedSeqs(snap.Extensions, snap.WALWatermarkSeq)
 	if s3Seq, ok := manifest.LatestS3SyncSeq(snap.Extensions); ok {
 		d.s3SyncSeq = s3Seq
 	}
@@ -280,6 +289,18 @@ func OpenDirWithOptions(path string, opts DirOptions) (*Dir, error) {
 		}
 		if s3Snap.NextRunID > d.nextRun.Load() {
 			d.nextRun.Store(s3Snap.NextRunID)
+		}
+		if s3Snap.WALWatermarkSeq > d.walWatermarkSeq.Load() {
+			d.walWatermarkSeq.Store(s3Snap.WALWatermarkSeq)
+		}
+		if s3Above := manifest.DecodeWALCommittedSeqs(s3Snap.Extensions, d.walWatermarkSeq.Load()); len(s3Above) > 0 {
+			if d.walCommittedAbove == nil {
+				d.walCommittedAbove = s3Above
+			} else {
+				for seq := range s3Above {
+					d.walCommittedAbove[seq] = struct{}{}
+				}
+			}
 		}
 		if s3Snap.Seq > d.s3SyncSeq || len(s3Snap.Parts) > 0 {
 			reconciledParts, addDiff, remDiff, changed := reconcileHybridManifest(snap.Parts, s3Snap.Parts)
@@ -484,16 +505,17 @@ func OpenDirWithOptions(path string, opts DirOptions) (*Dir, error) {
 	if reconcileS3Seq > d.s3SyncSeq || len(reconcileAdd) > 0 || len(reconcileRemove) > 0 {
 		nextSeq := d.seq + 1
 		rec := manifest.DeltaRecord{
-			Seq:           nextSeq,
-			ParentSeq:     d.seq,
-			WriterEpoch:   d.epoch,
-			WriterID:      d.writerID,
-			CommitNonce:   manifest.NewUUIDv7(),
-			CommittedAtMs: time.Now().UTC().UnixMilli(),
-			NextRunID:     d.nextRun.Load(),
-			Add:           reconcileAdd,
-			Remove:        reconcileRemove,
-			Extensions:    []manifest.Extension{manifest.EncodeS3SyncSeq(reconcileS3Seq)},
+			Seq:             nextSeq,
+			ParentSeq:       d.seq,
+			WriterEpoch:     d.epoch,
+			WriterID:        d.writerID,
+			CommitNonce:     manifest.NewUUIDv7(),
+			CommittedAtMs:   time.Now().UTC().UnixMilli(),
+			WALWatermarkSeq: d.walWatermarkSeq.Load(),
+			NextRunID:       d.nextRun.Load(),
+			Add:             reconcileAdd,
+			Remove:          reconcileRemove,
+			Extensions:      []manifest.Extension{manifest.EncodeS3SyncSeq(reconcileS3Seq)},
 		}
 		if encoded, encErr := manifest.EncodeRecord(nil, &rec, false); encErr != nil {
 			d.Close()
@@ -524,6 +546,8 @@ func (d *Dir) openS3Primary(stagingMaxBytes int64) (*Dir, error) {
 	d.seq = s3Snap.Seq
 	d.s3SyncSeq = s3Snap.Seq
 	d.epoch = s3Snap.WriterEpoch
+	d.walWatermarkSeq.Store(s3Snap.WALWatermarkSeq)
+	d.walCommittedAbove = manifest.DecodeWALCommittedSeqs(s3Snap.Extensions, s3Snap.WALWatermarkSeq)
 	if s3Snap.NextRunID > d.nextRun.Load() {
 		d.nextRun.Store(s3Snap.NextRunID)
 	}
@@ -779,6 +803,78 @@ func (d *Dir) StagingFull() bool { return d.staging.isFull() }
 
 // DrainStagingOnce synchronously drains queued s3_primary staged files FIFO.
 func (d *Dir) DrainStagingOnce(ctx context.Context) error { return d.staging.drainOnce(ctx) }
+
+// WALWatermarkSeq returns the highest contiguous WAL sequence number committed
+// in LXMF v1 for this directory.
+func (d *Dir) WALWatermarkSeq() uint64 { return d.walWatermarkSeq.Load() }
+
+// IsWALSeqCommitted reports whether seq is already durably materialized in this
+// directory's committed parts (either <= WALWatermarkSeq or in the sparse
+// out-of-order committed set).
+func (d *Dir) IsWALSeqCommitted(seq uint64) bool {
+	if seq == 0 {
+		return false
+	}
+	if seq <= d.walWatermarkSeq.Load() {
+		return true
+	}
+	d.mu.Lock()
+	_, ok := d.walCommittedAbove[seq]
+	d.mu.Unlock()
+	return ok
+}
+
+// MaxCommittedWALSeq returns the highest WAL sequence number committed in this
+// directory, including any sparse out-of-order entries above WALWatermarkSeq.
+func (d *Dir) MaxCommittedWALSeq() uint64 {
+	best := d.walWatermarkSeq.Load()
+	d.mu.Lock()
+	for seq := range d.walCommittedAbove {
+		if seq > best {
+			best = seq
+		}
+	}
+	d.mu.Unlock()
+	return best
+}
+
+func (d *Dir) applyWALStateLocked(newWM uint64, newAbove []uint64) {
+	if newWM > d.walWatermarkSeq.Load() {
+		d.walWatermarkSeq.Store(newWM)
+	}
+	wm := d.walWatermarkSeq.Load()
+	for _, seq := range newAbove {
+		if seq > wm {
+			if d.walCommittedAbove == nil {
+				d.walCommittedAbove = make(map[uint64]struct{}, len(newAbove))
+			}
+			d.walCommittedAbove[seq] = struct{}{}
+		}
+	}
+	if len(d.walCommittedAbove) > 0 {
+		for seq := range d.walCommittedAbove {
+			if seq <= wm {
+				delete(d.walCommittedAbove, seq)
+			}
+		}
+		if len(d.walCommittedAbove) == 0 {
+			d.walCommittedAbove = nil
+		}
+	}
+}
+
+func (d *Dir) walCommittedAboveSliceLocked(wm uint64) []uint64 {
+	if len(d.walCommittedAbove) == 0 {
+		return nil
+	}
+	out := make([]uint64, 0, len(d.walCommittedAbove))
+	for seq := range d.walCommittedAbove {
+		if seq > wm {
+			out = append(out, seq)
+		}
+	}
+	return out
+}
 
 // OpenRemoteTable populates a Table with lazy *Handle entries from a remote
 // LXMF v1 Snapshot using 0 .part GET requests. Each handle carries full
@@ -1685,8 +1781,14 @@ func (d *Dir) Commit(add []*PartFile, remove []*Handle) ([]*Handle, error) {
 }
 
 func (d *Dir) commit(add []*PartFile, remove []*Handle, publish func(add, remove []*Handle) error) (handles []*Handle, err error) {
+	return d.commitWithWAL(add, remove, nil, publish)
+}
+
+type walWatermarkFunc func() (watermark uint64, committedAbove []uint64)
+
+func (d *Dir) commitWithWAL(add []*PartFile, remove []*Handle, walFn walWatermarkFunc, publish func(add, remove []*Handle) error) (handles []*Handle, err error) {
 	if d.mode == StorageModeS3Primary || slices.ContainsFunc(add, func(pf *PartFile) bool { return pf.loc == manifest.LocationS3 }) {
-		return d.commitS3(add, remove, publish)
+		return d.commitS3WithWAL(add, remove, walFn, publish)
 	}
 	// Files a record may name stay for the next open to judge.
 	recorded := false
@@ -1783,11 +1885,30 @@ func (d *Dir) commit(add []*PartFile, remove []*Handle, publish func(add, remove
 		}
 	}()
 	recorded = true
+	walWM := d.walWatermarkSeq.Load()
+	var walAbove []uint64
+	if walFn != nil {
+		newWM, newAbove := walFn()
+		if newWM > walWM {
+			walWM = newWM
+		}
+		for _, seq := range newAbove {
+			if seq > walWM {
+				walAbove = append(walAbove, seq)
+			}
+		}
+	}
 	if d.mstore != nil {
+		var exts []manifest.Extension
+		if len(walAbove) > 0 {
+			exts = append(exts, manifest.EncodeWALCommittedSeqs(walAbove))
+		}
 		seq, cerr := d.mstore.Commit(context.Background(), manifest.CommitDelta{
-			Add:       addEntries,
-			Remove:    gone,
-			NextRunID: d.nextRun.Load(),
+			Add:             addEntries,
+			Remove:          gone,
+			WALWatermarkSeq: walWM,
+			NextRunID:       d.nextRun.Load(),
+			Extensions:      exts,
 		})
 		if cerr != nil {
 			if errors.Is(cerr, manifest.ErrFenced) {
@@ -1812,8 +1933,9 @@ func (d *Dir) commit(add []*PartFile, remove []*Handle, publish func(add, remove
 			}
 			if len(s3Gone) > 0 {
 				s3Seq, cerr := d.s3Manifest.Commit(context.Background(), manifest.CommitDelta{
-					Remove:    s3Gone,
-					NextRunID: d.nextRun.Load(),
+					Remove:          s3Gone,
+					WALWatermarkSeq: walWM,
+					NextRunID:       d.nextRun.Load(),
 				})
 				if cerr != nil {
 					if errors.Is(cerr, manifest.ErrFenced) {
@@ -1826,20 +1948,24 @@ func (d *Dir) commit(add []*PartFile, remove []*Handle, publish func(add, remove
 					return handles, cerr
 				}
 				d.s3SyncSeq = s3Seq
-				exts = []manifest.Extension{manifest.EncodeS3SyncSeq(s3Seq)}
+				exts = append(exts, manifest.EncodeS3SyncSeq(s3Seq))
 			}
 		}
+		if len(walAbove) > 0 {
+			exts = append(exts, manifest.EncodeWALCommittedSeqs(walAbove))
+		}
 		rec := manifest.DeltaRecord{
-			Seq:           nextSeq,
-			ParentSeq:     d.seq,
-			WriterEpoch:   d.epoch,
-			WriterID:      d.writerID,
-			CommitNonce:   manifest.NewUUIDv7(),
-			CommittedAtMs: nowMs,
-			NextRunID:     d.nextRun.Load(),
-			Add:           addEntries,
-			Remove:        gone,
-			Extensions:    exts,
+			Seq:             nextSeq,
+			ParentSeq:       d.seq,
+			WriterEpoch:     d.epoch,
+			WriterID:        d.writerID,
+			CommitNonce:     manifest.NewUUIDv7(),
+			CommittedAtMs:   nowMs,
+			WALWatermarkSeq: walWM,
+			NextRunID:       d.nextRun.Load(),
+			Add:             addEntries,
+			Remove:          gone,
+			Extensions:      exts,
 		}
 		encoded, encErr := manifest.EncodeRecord(nil, &rec, false)
 		if encErr != nil {
@@ -1852,6 +1978,7 @@ func (d *Dir) commit(add []*PartFile, remove []*Handle, publish func(add, remove
 		}
 		d.seq = nextSeq
 	}
+	d.applyWALStateLocked(walWM, walAbove)
 	for i, h := range handles {
 		d.live[h] = refs[i]
 	}
@@ -1955,8 +2082,9 @@ func (d *Dir) CommitLocationSwap(old []*Handle, target manifest.Location, hooks 
 	// Remove or replay would delete the newly moved part.
 	if d.mstore != nil {
 		seq, cerr := d.mstore.Commit(context.Background(), manifest.CommitDelta{
-			Add:       addEntries,
-			NextRunID: d.nextRun.Load(),
+			Add:             addEntries,
+			WALWatermarkSeq: d.walWatermarkSeq.Load(),
+			NextRunID:       d.nextRun.Load(),
 		})
 		if cerr != nil {
 			if errors.Is(cerr, manifest.ErrFenced) {
@@ -1970,14 +2098,15 @@ func (d *Dir) CommitLocationSwap(old []*Handle, target manifest.Location, hooks 
 		d.seq = seq
 	} else {
 		rec := manifest.DeltaRecord{
-			Seq:           nextSeq,
-			ParentSeq:     d.seq,
-			WriterEpoch:   d.epoch,
-			WriterID:      d.writerID,
-			CommitNonce:   manifest.NewUUIDv7(),
-			CommittedAtMs: nowMs,
-			NextRunID:     d.nextRun.Load(),
-			Add:           addEntries,
+			Seq:             nextSeq,
+			ParentSeq:       d.seq,
+			WriterEpoch:     d.epoch,
+			WriterID:        d.writerID,
+			CommitNonce:     manifest.NewUUIDv7(),
+			CommittedAtMs:   nowMs,
+			WALWatermarkSeq: d.walWatermarkSeq.Load(),
+			NextRunID:       d.nextRun.Load(),
+			Add:             addEntries,
 		}
 		encoded, encErr := manifest.EncodeRecord(nil, &rec, false)
 		if encErr != nil {
@@ -2102,8 +2231,9 @@ func (d *Dir) CommitPromoteParts(old []*Handle, run uint64, tier int) (handles [
 			return handles, ErrS3Unavailable
 		}
 		seq, cerr := d.s3Manifest.Commit(ctx, manifest.CommitDelta{
-			Add:       entries,
-			NextRunID: d.nextRun.Load(),
+			Add:             entries,
+			WALWatermarkSeq: d.walWatermarkSeq.Load(),
+			NextRunID:       d.nextRun.Load(),
 		})
 		if cerr != nil {
 			if errors.Is(cerr, manifest.ErrFenced) {
@@ -2121,15 +2251,16 @@ func (d *Dir) CommitPromoteParts(old []*Handle, run uint64, tier int) (handles [
 		if d.mode == StorageModeHybrid {
 			d.s3SyncSeq = s3Seq
 			rec := manifest.DeltaRecord{
-				Seq:           nextSeq,
-				ParentSeq:     d.seq,
-				WriterEpoch:   d.epoch,
-				WriterID:      d.writerID,
-				CommitNonce:   manifest.NewUUIDv7(),
-				CommittedAtMs: nowMs,
-				NextRunID:     d.nextRun.Load(),
-				Add:           entries,
-				Extensions:    []manifest.Extension{manifest.EncodeS3SyncSeq(s3Seq)},
+				Seq:             nextSeq,
+				ParentSeq:       d.seq,
+				WriterEpoch:     d.epoch,
+				WriterID:        d.writerID,
+				CommitNonce:     manifest.NewUUIDv7(),
+				CommittedAtMs:   nowMs,
+				WALWatermarkSeq: d.walWatermarkSeq.Load(),
+				NextRunID:       d.nextRun.Load(),
+				Add:             entries,
+				Extensions:      []manifest.Extension{manifest.EncodeS3SyncSeq(s3Seq)},
 			}
 			encoded, encErr := manifest.EncodeRecord(nil, &rec, false)
 			if encErr != nil {
@@ -2145,8 +2276,9 @@ func (d *Dir) CommitPromoteParts(old []*Handle, run uint64, tier int) (handles [
 		}
 	} else if d.mstore != nil {
 		seq, cerr := d.mstore.Commit(ctx, manifest.CommitDelta{
-			Add:       entries,
-			NextRunID: d.nextRun.Load(),
+			Add:             entries,
+			WALWatermarkSeq: d.walWatermarkSeq.Load(),
+			NextRunID:       d.nextRun.Load(),
 		})
 		if cerr != nil {
 			if errors.Is(cerr, manifest.ErrFenced) {
@@ -2160,14 +2292,15 @@ func (d *Dir) CommitPromoteParts(old []*Handle, run uint64, tier int) (handles [
 		d.seq = seq
 	} else {
 		rec := manifest.DeltaRecord{
-			Seq:           nextSeq,
-			ParentSeq:     d.seq,
-			WriterEpoch:   d.epoch,
-			WriterID:      d.writerID,
-			CommitNonce:   manifest.NewUUIDv7(),
-			CommittedAtMs: nowMs,
-			NextRunID:     d.nextRun.Load(),
-			Add:           entries,
+			Seq:             nextSeq,
+			ParentSeq:       d.seq,
+			WriterEpoch:     d.epoch,
+			WriterID:        d.writerID,
+			CommitNonce:     manifest.NewUUIDv7(),
+			CommittedAtMs:   nowMs,
+			WALWatermarkSeq: d.walWatermarkSeq.Load(),
+			NextRunID:       d.nextRun.Load(),
+			Add:             entries,
 		}
 		encoded, encErr := manifest.EncodeRecord(nil, &rec, false)
 		if encErr != nil {
@@ -2295,19 +2428,24 @@ func (d *Dir) rewrite() error {
 	}
 	var exts []manifest.Extension
 	if d.s3SyncSeq > 0 {
-		exts = []manifest.Extension{manifest.EncodeS3SyncSeq(d.s3SyncSeq)}
+		exts = append(exts, manifest.EncodeS3SyncSeq(d.s3SyncSeq))
+	}
+	wm := d.walWatermarkSeq.Load()
+	if above := d.walCommittedAboveSliceLocked(wm); len(above) > 0 {
+		exts = append(exts, manifest.EncodeWALCommittedSeqs(above))
 	}
 	rec := manifest.DeltaRecord{
-		Seq:           d.seq,
-		ParentSeq:     parentSeq,
-		WriterEpoch:   d.epoch,
-		WriterID:      d.writerID,
-		CommitNonce:   manifest.NewUUIDv7(),
-		CommittedAtMs: time.Now().UTC().UnixMilli(),
-		NextRunID:     d.nextRun.Load(),
-		IsCheckpoint:  true,
-		Add:           entries,
-		Extensions:    exts,
+		Seq:             d.seq,
+		ParentSeq:       parentSeq,
+		WriterEpoch:     d.epoch,
+		WriterID:        d.writerID,
+		CommitNonce:     manifest.NewUUIDv7(),
+		CommittedAtMs:   time.Now().UTC().UnixMilli(),
+		WALWatermarkSeq: wm,
+		NextRunID:       d.nextRun.Load(),
+		IsCheckpoint:    true,
+		Add:             entries,
+		Extensions:      exts,
 	}
 	record, err := manifest.EncodeRecord(nil, &rec, false)
 	if err != nil {
