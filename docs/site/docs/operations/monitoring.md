@@ -160,6 +160,11 @@ The server anchors subsystem memory pools to `GOMEMLIMIT` when set, or to 85% of
 | `lynxdb_memory_pool_used_bytes` | `pool` | Bytes currently reserved in the pool |
 | `lynxdb_memory_pool_peak_bytes` | `pool` | Peak bytes reserved in the pool since startup |
 | `lynxdb_cache_evicted_for_query_bytes_total` | | L1 cache bytes evicted on demand to satisfy query memory pressure |
+| `lynxdb_merge_workers_active` | | Background merge workers currently holding a server-wide worker permit |
+| `lynxdb_merge_runs_backlog` | | Sorted runs waiting to merge across all open indexes |
+| `lynxdb_query_workers_cap` | | Current effective per-query scan worker ceiling |
+| `lynxdb_spill_disk_used_bytes` | | Disk bytes currently reserved by out-of-core spill scratch files |
+| `lynxdb_spill_disk_limit_bytes` | | Effective disk byte quota for out-of-core spill scratch files |
 
 The histograms count only successful commits. For example, `rate(lynxdb_storage_merge_duration_seconds_count[5m])` gives merges per second, including explicit compaction. Merge bytes measure part sizes on disk. A retention pass runs at startup and once a minute. If one index fails, the removal counters still include partitions successfully removed from other indexes.
 

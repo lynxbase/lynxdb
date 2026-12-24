@@ -248,12 +248,14 @@ func (p *MergeWorkerPool) TryAcquire() bool {
 
 // Acquire blocks until a merge worker permit is available or ctx is canceled.
 func (p *MergeWorkerPool) Acquire(ctx context.Context) error {
-	if p == nil {
+	if p == nil || p.TryAcquire() {
 		return nil
 	}
-	if p.TryAcquire() {
-		return nil
-	}
+	return p.acquireSlow(ctx)
+}
+
+//go:noinline
+func (p *MergeWorkerPool) acquireSlow(ctx context.Context) error {
 	if ctx != nil && ctx.Err() != nil {
 		return ctx.Err()
 	}

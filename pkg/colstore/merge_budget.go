@@ -162,13 +162,18 @@ func (b *MergeBudget) acquire(ctx context.Context, n int64) error {
 	if n == 0 {
 		return nil
 	}
+	if err := b.space.Acquire(ctx, n); err != nil {
+		return err
+	}
+	if b.pool == nil || b.pool.TryReserve(n) {
+		return nil
+	}
+	return b.acquirePoolSlow(ctx, n)
+}
+
+//go:noinline
+func (b *MergeBudget) acquirePoolSlow(ctx context.Context, n int64) error {
 	for {
-		if err := b.space.Acquire(ctx, n); err != nil {
-			return err
-		}
-		if b.pool == nil || b.pool.TryReserve(n) {
-			return nil
-		}
 		// Another reservation against b.pool (outside this MergeBudget) or a
 		// reduced pool limit left insufficient room; release the semaphore
 		// permit so other stores do not starve while waiting.
@@ -182,6 +187,12 @@ func (b *MergeBudget) acquire(ctx context.Context, n int64) error {
 			timer.Stop()
 			return ctx.Err()
 		case <-timer.C:
+		}
+		if err := b.space.Acquire(ctx, n); err != nil {
+			return err
+		}
+		if b.pool.TryReserve(n) {
+			return nil
 		}
 	}
 }

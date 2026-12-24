@@ -15,9 +15,9 @@ import (
 type ValueSetOptions struct {
 	Workers    int
 	MaxWorkers int
-	Forgetful bool
-	ScanText  bool
-	Budget    *mem.Budget
+	Forgetful  bool
+	ScanText   bool
+	Budget     *mem.Budget
 	// MaxKeys caps distinct string keys before returning ErrValueSetTooLarge.
 	// Zero disables the cardinality cap.
 	MaxKeys int

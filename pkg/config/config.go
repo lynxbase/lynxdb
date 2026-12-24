@@ -153,19 +153,19 @@ func (s StorageConfig) NgramFilterOn() bool { return s.NgramFilter == nil || *s.
 // QueryConfig holds query execution parameters.
 type QueryConfig struct {
 	// Timeout bounds execution, including background jobs. Zero disables it.
-	Timeout             Duration      `yaml:"timeout" json:"timeout"`
-	SyncTimeout         time.Duration `yaml:"sync_timeout"         json:"sync_timeout"`
-	JobTTL              time.Duration `yaml:"job_ttl"              json:"job_ttl"`
-	MaxConcurrent       int           `yaml:"max_concurrent"         json:"max_concurrent"`
+	Timeout       Duration      `yaml:"timeout" json:"timeout"`
+	SyncTimeout   time.Duration `yaml:"sync_timeout"         json:"sync_timeout"`
+	JobTTL        time.Duration `yaml:"job_ttl"              json:"job_ttl"`
+	MaxConcurrent int           `yaml:"max_concurrent"         json:"max_concurrent"`
 	// MaxConcurrentPerKey sets the server-wide per-key concurrent query cap.
 	MaxConcurrentPerKey int `yaml:"max_concurrent_per_key" json:"max_concurrent_per_key"`
 	// MaxWorkers caps per-query scan worker parallelism. Set to 0 for automatic
 	// sizing (GOMAXPROCS when idle, 3/4 of GOMAXPROCS under active ingest pressure).
-	MaxWorkers int `yaml:"max_workers" json:"max_workers"`
-	MaxQueued           int           `yaml:"max_queued"             json:"max_queued"`
-	QueueTimeout        Duration      `yaml:"queue_timeout"        json:"queue_timeout"`
-	DefaultResultLimit  int           `yaml:"default_result_limit" json:"default_result_limit"`
-	MaxResultLimit      int           `yaml:"max_result_limit"     json:"max_result_limit"`
+	MaxWorkers         int      `yaml:"max_workers" json:"max_workers"`
+	MaxQueued          int      `yaml:"max_queued"             json:"max_queued"`
+	QueueTimeout       Duration `yaml:"queue_timeout"        json:"queue_timeout"`
+	DefaultResultLimit int      `yaml:"default_result_limit" json:"default_result_limit"`
+	MaxResultLimit     int      `yaml:"max_result_limit"     json:"max_result_limit"`
 
 	// MaxQueryLength is the maximum allowed length of a query string in bytes.
 	// Requests exceeding this limit are rejected with HTTP 400.
