@@ -1,5 +1,7 @@
 package database
 
+import "github.com/lynxbase/lynxdb/pkg/objstore"
+
 // Health describes current storage problems without exposing index names
 // or filesystem paths to unauthenticated probes.
 type Health struct {
@@ -11,6 +13,8 @@ type Health struct {
 	WriterFenced           bool
 	RetentionFailed        bool
 	MergesBehind           bool
+	S3Unreachable          bool
+	S3StagingBacklogBytes  int64
 }
 
 // Health reports the latest volume check, the state of the last retention pass
@@ -25,6 +29,19 @@ func (db *DB) Health() Health {
 	h.WriteFailed, h.MergesBehind = db.core.WriteHealth()
 	h.WriterFenced = db.core.WriterFenced()
 	h.RetentionFailed = db.RetentionStats().LastFailed
+	if db.cfg.CircuitBreaker != nil {
+		h.S3Unreachable = db.cfg.CircuitBreaker.IsOpen()
+	}
+	h.S3StagingBacklogBytes = db.core.StagingBacklogBytes()
 
 	return h
 }
+
+// CircuitBreaker returns the object-store circuit breaker, or nil in local mode.
+func (db *DB) CircuitBreaker() *objstore.CircuitBreaker { return db.cfg.CircuitBreaker }
+
+// EmergencyOffloads returns the cumulative count of emergency S3 offloads.
+func (db *DB) EmergencyOffloads() int64 { return db.tierManager.EmergencyOffloads() }
+
+// StagingBacklogBytes returns local NVMe staging bytes awaiting S3 drain in s3_primary mode.
+func (db *DB) StagingBacklogBytes() int64 { return db.core.StagingBacklogBytes() }

@@ -31,7 +31,14 @@ func (db *DB) noteFull(err error) {
 	if db.pressure.Swap(&pressure{writeFailed: true}) == nil {
 		db.log.Warn("ingest paused after disk full", "error", err)
 	}
-	if db.tierManager != nil && !db.coldLowSpace.Load() && !db.core.HasUnavailableColdVolume() {
+	db.triggerDiskPressureRelief()
+}
+
+func (db *DB) triggerDiskPressureRelief() {
+	if db.cfg.StorageMode == colstore.StorageModeS3Primary && db.cfg.NVMeCache != nil {
+		db.cfg.NVMeCache.CheckSpace()
+	}
+	if db.tierManager != nil {
 		db.tierManager.TriggerEmergencyOffload()
 	}
 }
@@ -126,9 +133,7 @@ func (db *DB) checkSpace() {
 		if p == nil && db.pressure.CompareAndSwap(nil, &pressure{}) {
 			db.log.Warn("ingest paused for low disk space", "free_bytes", free, "min_free_space", minFree)
 		}
-		if db.tierManager != nil && !db.coldLowSpace.Load() && !db.core.HasUnavailableColdVolume() {
-			db.tierManager.TriggerEmergencyOffload()
-		}
+		db.triggerDiskPressureRelief()
 		return
 	}
 	if p == nil {

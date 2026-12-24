@@ -72,6 +72,8 @@ type Options struct {
 	ResultScope [32]byte
 	// NoCache bypasses reading from and writing to ResultCache for this query.
 	NoCache bool
+	// OnUnavailable selects fail (default) or partial when cold S3 parts are unreachable.
+	OnUnavailable colstore.OnUnavailablePolicy
 }
 
 // Result is the rows of a query. Maps gives them as maps and AppendJSON as
@@ -111,6 +113,9 @@ func Run(ctx context.Context, plan *ir.Plan, tables Tables, opts Options) (*Resu
 	if opts.Now.IsZero() {
 		opts.Now = time.Now()
 	}
+	if opts.OnUnavailable == colstore.OnUnavailablePartial && colstore.SkippedS3TrackerFrom(ctx) == nil {
+		ctx = colstore.WithSkippedS3Tracker(ctx, colstore.NewSkippedS3Tracker(colstore.OnUnavailablePartial))
+	}
 	budget := mem.BudgetFrom(ctx)
 	r := &run{
 		ctx:    ctx,
@@ -131,11 +136,18 @@ func Run(ctx context.Context, plan *ir.Plan, tables Tables, opts Options) (*Resu
 		return nil, budget.Check(err)
 	}
 	out := &Result{Warnings: warnings, incomplete: coldIncomplete}
+	applySkippedS3 := func() {
+		if tracker := colstore.SkippedS3TrackerFrom(r.ctx); tracker != nil && tracker.HasSkipped() {
+			out.Warnings = append(out.Warnings, tracker.Warnings()...)
+			out.incomplete = true
+		}
+	}
 	if schema := plan.Root.Schema(); !schema.Open {
 		out.Columns = schema.Names()
 	}
 	if scan, ok := root.(*ir.Scan); ok && len(scan.Sources) == 1 && r.ran[scan.Sources[0].Name] != nil {
 		out.table, out.schema, out.Columnar = r.ran[scan.Sources[0].Name].table, plan.Root.Schema(), true
+		applySkippedS3()
 
 		return out, nil
 	}
@@ -160,6 +172,7 @@ func Run(ctx context.Context, plan *ir.Plan, tables Tables, opts Options) (*Resu
 		return nil, budget.Check(err)
 	}
 	out.rowBytes = rows.Held()
+	applySkippedS3()
 
 	return out, nil
 }
@@ -456,6 +469,9 @@ func snapshotHasPath(snap *colstore.Snapshot, name string) bool {
 		return false
 	}
 	for _, h := range snap.Parts() {
+		if !h.IsOpen() {
+			continue
+		}
 		if _, ok := h.PathID(name); ok {
 			return true
 		}

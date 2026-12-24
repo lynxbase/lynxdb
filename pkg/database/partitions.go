@@ -44,7 +44,8 @@ func (db *DB) AttachPartition(ctx context.Context, index, src string) (colstore.
 }
 
 // MovePartition atomically moves the partition starting at start between the
-// hot volume (LocationLocal) and cold_local_dir (LocationLocalCold).
+// hot volume (LocationLocal), cold_local_dir (LocationLocalCold), and S3
+// (LocationS3).
 func (db *DB) MovePartition(ctx context.Context, index string, start time.Time, target manifest.Location) (colstore.PartitionStats, error) {
 	switch target {
 	case manifest.LocationLocalCold:
@@ -61,31 +62,48 @@ func (db *DB) MovePartition(ctx context.Context, index string, start time.Time, 
 		if db.pressure.Load() != nil {
 			return colstore.PartitionStats{}, ErrLowSpace
 		}
+	case manifest.LocationS3:
+		if db.cfg.ObjStore == nil {
+			return colstore.PartitionStats{}, colstore.ErrS3Unavailable
+		}
 	default:
 		return colstore.PartitionStats{}, colstore.ErrInvalidTier
 	}
 
 	var opts []colstore.MoveOptions
-	if db.tierManager != nil {
-		opts = []colstore.MoveOptions{{CopyFile: db.tierManager.Budget().CopyFile}}
+	if db.storageIOBudget != nil {
+		opts = []colstore.MoveOptions{{
+			CopyFile:   db.storageIOBudget.CopyFile,
+			UploadFile: db.storageIOBudget.UploadPartFile,
+		}}
 	}
 	started := time.Now()
 	stats, err := db.core.MovePartition(ctx, index, start, target, opts...)
 	if db.cfg.TierObserver != nil {
 		dir := tier.DirectionHotToCold
-		if target == manifest.LocationLocal {
-			dir = tier.DirectionColdToHot
-		}
 		var movedBytes int64
-		if err == nil {
-			movedBytes = stats.Bytes
+		switch target {
+		case manifest.LocationLocal:
+			dir = tier.DirectionColdToHot
+			if err == nil {
+				movedBytes = stats.Bytes
+			}
+		case manifest.LocationS3:
+			dir = tier.DirectionHotToS3
+			if err == nil {
+				movedBytes = stats.S3Bytes
+			}
+		default:
+			if err == nil {
+				movedBytes = stats.Bytes
+			}
 		}
 		db.cfg.TierObserver.ObserveTierMove(dir, time.Since(started), movedBytes, err)
 	}
 	if target == manifest.LocationLocal {
 		return stats, db.writeError(err)
 	}
-	if colstore.IsDiskFull(err) {
+	if target == manifest.LocationLocalCold && colstore.IsDiskFull(err) {
 		db.coldLowSpace.Store(true)
 		return stats, ErrLowSpace
 	}
@@ -99,4 +117,9 @@ func (db *DB) RunTieringOnce(ctx context.Context) ([]tier.MovedPartition, error)
 		return nil, nil
 	}
 	return db.tierManager.RunOnce(ctx)
+}
+
+// DrainStagingOnce synchronously drains queued s3_primary staged files FIFO.
+func (db *DB) DrainStagingOnce(ctx context.Context) error {
+	return db.core.DrainStagingOnce(ctx)
 }
