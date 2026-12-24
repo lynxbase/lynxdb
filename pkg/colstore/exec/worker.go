@@ -150,9 +150,9 @@ type scratch struct {
 	views  []vec.Window
 	viewed []bool
 
-	sels       []selection
-	ints       [][]int64
-	valids     [][]uint8
+	sels        []selection
+	ints        [][]int64
+	valids      [][]uint8
 	table       []uint8
 	idx         []uint32
 	dictCounts  []uint32

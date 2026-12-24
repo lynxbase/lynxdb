@@ -199,10 +199,6 @@ func (w *worker) entryCountBuf(edepth, n int) []uint8 {
 	return b
 }
 
-func setAllEntries(dst vec.Bitmap, n int) {
-	dst.SetAll(n)
-}
-
 func invertEntries(dst vec.Bitmap, n int) {
 	for i := range dst {
 		dst[i] = ^dst[i]
@@ -628,7 +624,7 @@ func (c *dictEntryCtx) evalNode(p *pred, dst vec.Bitmap, edepth int) (nullTrue b
 
 		return false, nil
 	case all:
-		setAllEntries(dst, c.n)
+		dst.SetAll(c.n)
 
 		return true, nil
 	}
@@ -664,7 +660,7 @@ func (c *dictEntryCtx) evalAtLeast(p *pred, dst vec.Bitmap, edepth int) (bool, e
 	need, open := c.w.settled(p)
 	switch {
 	case need <= 0:
-		setAllEntries(dst, c.n)
+		dst.SetAll(c.n)
 
 		return true, nil
 	case open < need:
@@ -1126,7 +1122,7 @@ func (c *dictEntryCtx) evalAnd(p *pred, dst vec.Bitmap, edepth int) (bool, error
 	}
 
 	if !have {
-		setAllEntries(dst, c.n)
+		dst.SetAll(c.n)
 	}
 
 	return nullTrue, nil
@@ -1483,7 +1479,7 @@ func (c *dictEntryCtx) orLeaf(p *pred, dst vec.Bitmap) error {
 		if p.isBinarySearchStr() {
 			if p.op == OpNe {
 				code, ok := col.DictFind(p.lit.Bytes)
-				setAllEntries(dst, c.n)
+				dst.SetAll(c.n)
 				if ok {
 					dst[code>>6] &^= 1 << (uint(code) & 63)
 				}
@@ -1613,8 +1609,7 @@ func (c *dictEntryCtx) narrowLeaf(p *pred, neg bool, dst vec.Bitmap) error {
 		}
 		w.idx = p.pat.AppendMatches(w.idx[:0], col.Offsets[:c.n+1], col.Data)
 		if !neg {
-			var keep vec.Bitmap
-			keep = sized(w.entryBits, c.words)
+			keep := sized(w.entryBits, c.words)
 			w.entryBits = keep
 			clear(keep)
 			for _, e := range w.idx {
