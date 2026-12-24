@@ -61,9 +61,10 @@ With auth off, the `/services/collector` routes accept every request. With auth 
 
 | Key | Flag | Env var | Default | Description |
 |-----|------|---------|---------|-------------|
-| `ingest.otlp.http_listen` | `--otlp-http-listen` | `LYNXDB_INGEST_OTLP_HTTP_LISTEN` | empty | Separate OTLP/HTTP listener (`POST /v1/logs`). Empty disables it. |
-| `ingest.otlp.grpc_listen` | `--otlp-grpc-listen` | `LYNXDB_INGEST_OTLP_GRPC_LISTEN` | empty | OTLP/gRPC listener. Empty disables it. |
-| `ingest.otlp.grpc_max_recv_bytes` | `--otlp-grpc-max-recv-bytes` | `LYNXDB_INGEST_OTLP_GRPC_MAX_RECV_BYTES` | `16mb` | Largest gRPC message. Minimum `1mb`. |
+| `ingest.otlp.http_listen` | `--otlp-http-listen` | `LYNXDB_INGEST_OTLP_HTTP_LISTEN` | empty | Separate OTLP/HTTP listener (`POST /v1/logs`, `POST /v1/traces`). Empty disables it. |
+| `ingest.otlp.grpc_listen` | `--otlp-grpc-listen` | `LYNXDB_INGEST_OTLP_GRPC_LISTEN` | empty | OTLP/gRPC listener (`LogsService`, `TraceService`). Empty disables it. |
+| `ingest.otlp.grpc_max_recv_bytes` | `--otlp-grpc-max-recv-bytes` | `LYNXDB_INGEST_OTLP_GRPC_MAX_RECV_BYTES` | `64mb` | Largest gRPC message. Minimum `1mb`. |
+| `ingest.otlp.max_span_bytes` | `--otlp-max-span-bytes` | `LYNXDB_INGEST_OTLP_MAX_SPAN_BYTES` | `16mb` | Max byte size of a single trace span. `0` uses `16mb`, otherwise minimum `1kb`. |
 
 Both OTLP listeners are off by default; set an address such as `localhost:4318` or `0.0.0.0:4318` to turn OTLP/HTTP on. Both listeners serve plain HTTP and gRPC without TLS. With auth on they need a key with the `ingest` scope, as `Authorization: Bearer <key>` on OTLP/HTTP and as the `authorization` metadata on OTLP/gRPC.
 

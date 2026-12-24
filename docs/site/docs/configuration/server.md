@@ -82,6 +82,7 @@ Every flag of `lynxdb server`, with the config key it sets:
 | `--ingest-es-version` | `ingest.es_compat.advertised_version` |
 | `--otlp-http-listen`, `--otlp-grpc-listen` | `ingest.otlp.http_listen`, `ingest.otlp.grpc_listen` |
 | `--otlp-grpc-max-recv-bytes` | `ingest.otlp.grpc_max_recv_bytes` |
+| `--otlp-max-span-bytes` | `ingest.otlp.max_span_bytes` |
 | `--ingest-max-compressed-body-bytes` | `ingest.limits.max_compressed_body_bytes` |
 | `--ingest-max-decompressed-body-bytes` | `ingest.limits.max_decompressed_body_bytes` |
 | `--profile-runtime` | none: turns on mutex and block profiling for the pprof endpoints under `/api/v1/debug/pprof/` (2 to 5% overhead) |
