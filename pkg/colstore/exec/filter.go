@@ -2998,13 +2998,12 @@ func (w *worker) evalDict(p *pred, c *vec.Column, depth int) verdict {
 			}
 			m := w.mask(depth)
 			if len(c.Codes8) != 0 {
-				vec.MaskEq8(m, c.Codes8, uint8(code))
+				vec.MaskNe8(m, c.Codes8, uint8(code))
 			} else {
-				vec.MaskEq16(m, c.Codes16, uint16(code))
+				vec.MaskNe16(m, c.Codes16, uint16(code))
 			}
-			vec.MaskNot(m, m)
 			// Rows without a value are decoded as code 0; when code == 0,
-			// MaskEq+MaskNot already cleared them.
+			// MaskNe already cleared them.
 			if c.Valid != nil && code != 0 {
 				vec.MaskAndBitmap(m, c.Valid)
 			}

@@ -118,6 +118,85 @@ func maskEq32SIMD(dst []uint8, src []uint32, c uint32) int {
 	return len(src) - len(s)
 }
 
+func maskNe16SIMD(dst []uint8, src []uint16, c uint16) int {
+	s := src
+	o := dst[:len(src)]
+	if simdHasAVX512 {
+		bc := archsimd.BroadcastUint16x32(c)
+		oi := asInt8(o)
+		for len(s) >= 32 {
+			m := archsimd.LoadUint16x32(s).NotEqual(bc).ToBits()
+			archsimd.Mask8x32FromBits(m).ToInt8x32().Store(oi)
+			s = s[32:]
+			oi = oi[32:]
+		}
+
+		return len(src) - len(s)
+	}
+	if simdHasAVX2 {
+		bc := archsimd.BroadcastUint16x16(c)
+		pack := archsimd.LoadInt8x32Array(&packEven16x16)
+		for len(s) >= 16 {
+			m := archsimd.LoadUint16x16(s).NotEqual(bc).ToInt16x16().ToBits().ReshapeToUint8s().PermuteOrZeroGrouped(pack)
+			lo := m.GetLo().ReshapeToUint64s()
+			hi := m.GetHi().ReshapeToUint64s()
+			lo.InterleaveLo(hi).ReshapeToUint8s().Store(o)
+			s = s[16:]
+			o = o[16:]
+		}
+
+		return len(src) - len(s)
+	}
+	bc := archsimd.BroadcastUint16x8(c)
+	pack := archsimd.LoadInt8x16Array(&packEven16x8)
+	for len(s) >= 8 {
+		m := archsimd.LoadUint16x8(s).NotEqual(bc).ToInt16x8().ToBits().ReshapeToUint8s().PermuteOrZero(pack)
+		binary.LittleEndian.PutUint64(o, m.ReshapeToUint64s().GetElem(0))
+		s = s[8:]
+		o = o[8:]
+	}
+
+	return len(src) - len(s)
+}
+
+func maskNe32SIMD(dst []uint8, src []uint32, c uint32) int {
+	s := src
+	o := dst[:len(src)]
+	if simdHasAVX512 {
+		bc := archsimd.BroadcastUint32x16(c)
+		oi := asInt8(o)
+		for len(s) >= 16 {
+			m := archsimd.LoadUint32x16(s).NotEqual(bc).ToBits()
+			archsimd.Mask8x16FromBits(m).ToInt8x16().Store(oi)
+			s = s[16:]
+			oi = oi[16:]
+		}
+
+		return len(src) - len(s)
+	}
+	if simdHasAVX2 {
+		bc := archsimd.BroadcastUint32x8(c)
+		for len(s) >= 8 {
+			b := archsimd.LoadUint32x8(s).NotEqual(bc).ToBits()
+			binary.LittleEndian.PutUint64(o, spread[b])
+			s = s[8:]
+			o = o[8:]
+		}
+
+		return len(src) - len(s)
+	}
+	bc := archsimd.BroadcastUint32x4(c)
+	for len(s) >= 8 {
+		b0 := archsimd.LoadUint32x4(s).NotEqual(bc).ToBits()
+		b1 := archsimd.LoadUint32x4(s[4:]).NotEqual(bc).ToBits()
+		binary.LittleEndian.PutUint64(o, spread[b0|b1<<4])
+		s = s[8:]
+		o = o[8:]
+	}
+
+	return len(src) - len(s)
+}
+
 func maskRangeUint8SIMD(dst, src []uint8, lo, hi uint8) int {
 	s := src
 	o := asInt8(dst[:len(src)])

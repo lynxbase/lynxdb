@@ -46,6 +46,45 @@ func MaskEq32(dst []uint8, src []uint32, c uint32) {
 	}
 }
 
+// MaskNe8 writes into dst which elements of src do not equal c.
+func MaskNe8(dst, src []uint8, c uint8) {
+	dst = dst[:len(src)]
+	i := maskNe8Wide(dst, src, c)
+	for ; i < len(src); i++ {
+		var m uint8
+		if src[i] != c {
+			m = 0xFF
+		}
+		dst[i] = m
+	}
+}
+
+// MaskNe16 writes into dst which elements of src do not equal c.
+func MaskNe16(dst []uint8, src []uint16, c uint16) {
+	dst = dst[:len(src)]
+	i := maskNe16Wide(dst, src, c)
+	for ; i < len(src); i++ {
+		var m uint8
+		if src[i] != c {
+			m = 0xFF
+		}
+		dst[i] = m
+	}
+}
+
+// MaskNe32 writes into dst which elements of src do not equal c.
+func MaskNe32(dst []uint8, src []uint32, c uint32) {
+	dst = dst[:len(src)]
+	i := maskNe32Wide(dst, src, c)
+	for ; i < len(src); i++ {
+		var m uint8
+		if src[i] != c {
+			m = 0xFF
+		}
+		dst[i] = m
+	}
+}
+
 // MaskRangeUint8 writes into dst which elements of src lie in [lo, hi].
 func MaskRangeUint8(dst, src []uint8, lo, hi uint8) {
 	dst = dst[:len(src)]

@@ -179,6 +179,37 @@ func TestMaskRangeUintAndLookup32(t *testing.T) {
 			}
 			dst := make([]uint8, n+off)[off:]
 
+			MaskNe8(dst, u8, 128)
+			for i, v := range u8 {
+				want := uint8(0xFF)
+				if v == 128 {
+					want = 0
+				}
+				if dst[i] != want {
+					t.Fatalf("off=%d n=%d MaskNe8[%d] v=%d got %#x want %#x", off, n, i, v, dst[i], want)
+				}
+			}
+			MaskNe16(dst, u16, 32768)
+			for i, v := range u16 {
+				want := uint8(0xFF)
+				if v == 32768 {
+					want = 0
+				}
+				if dst[i] != want {
+					t.Fatalf("off=%d n=%d MaskNe16[%d] v=%d got %#x want %#x", off, n, i, v, dst[i], want)
+				}
+			}
+			MaskNe32(dst, u32, 50000)
+			for i, v := range u32 {
+				want := uint8(0xFF)
+				if v == 50000 {
+					want = 0
+				}
+				if dst[i] != want {
+					t.Fatalf("off=%d n=%d MaskNe32[%d] v=%d got %#x want %#x", off, n, i, v, dst[i], want)
+				}
+			}
+
 			for _, rg := range [][2]uint8{{0, 0}, {0, 100}, {50, 200}, {200, 255}, {0, 255}} {
 				MaskRangeUint8(dst, u8, rg[0], rg[1])
 				for i, v := range u8 {

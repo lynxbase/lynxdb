@@ -61,6 +61,50 @@ func maskEq32SIMD(dst []uint8, src []uint32, c uint32) int {
 	return len(src) - len(s)
 }
 
+func maskNe16SIMD(dst []uint8, src []uint16, c uint16) int {
+	bc := archsimd.BroadcastUint16x8(c)
+	s := src
+	o := dst[:len(src)]
+	for len(s) >= 32 {
+		m0 := archsimd.LoadUint16x8(s).NotEqual(bc).ToInt16x8().ToBits().ReshapeToUint8s()
+		m1 := archsimd.LoadUint16x8(s[8:]).NotEqual(bc).ToInt16x8().ToBits().ReshapeToUint8s()
+		m2 := archsimd.LoadUint16x8(s[16:]).NotEqual(bc).ToInt16x8().ToBits().ReshapeToUint8s()
+		m3 := archsimd.LoadUint16x8(s[24:]).NotEqual(bc).ToInt16x8().ToBits().ReshapeToUint8s()
+		m0.ConcatEven(m1).Store(o)
+		m2.ConcatEven(m3).Store(o[16:])
+		s = s[32:]
+		o = o[32:]
+	}
+	for len(s) >= 16 {
+		m0 := archsimd.LoadUint16x8(s).NotEqual(bc).ToInt16x8().ToBits().ReshapeToUint8s()
+		m1 := archsimd.LoadUint16x8(s[8:]).NotEqual(bc).ToInt16x8().ToBits().ReshapeToUint8s()
+		m0.ConcatEven(m1).Store(o)
+		s = s[16:]
+		o = o[16:]
+	}
+
+	return len(src) - len(s)
+}
+
+func maskNe32SIMD(dst []uint8, src []uint32, c uint32) int {
+	bc := archsimd.BroadcastUint32x4(c)
+	s := src
+	o := dst[:len(src)]
+	for len(s) >= 16 {
+		m0 := archsimd.LoadUint32x4(s).NotEqual(bc).ToInt32x4().ToBits().ReshapeToUint16s()
+		m1 := archsimd.LoadUint32x4(s[4:]).NotEqual(bc).ToInt32x4().ToBits().ReshapeToUint16s()
+		m2 := archsimd.LoadUint32x4(s[8:]).NotEqual(bc).ToInt32x4().ToBits().ReshapeToUint16s()
+		m3 := archsimd.LoadUint32x4(s[12:]).NotEqual(bc).ToInt32x4().ToBits().ReshapeToUint16s()
+		p0 := m0.ConcatEven(m1).ReshapeToUint8s()
+		p1 := m2.ConcatEven(m3).ReshapeToUint8s()
+		p0.ConcatEven(p1).Store(o)
+		s = s[16:]
+		o = o[16:]
+	}
+
+	return len(src) - len(s)
+}
+
 func maskRangeUint8SIMD(dst, src []uint8, lo, hi uint8) int {
 	loVec := archsimd.BroadcastUint8x16(lo)
 	spanVec := archsimd.BroadcastUint8x16(hi - lo)
