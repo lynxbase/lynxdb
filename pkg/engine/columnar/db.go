@@ -92,6 +92,7 @@ type DB struct {
 	queryBusy        atomic.Pointer[func() bool]
 
 	retentionMu sync.RWMutex // retention passes exclude deletions and policy changes
+	closeMu     sync.Mutex   // serializes Close without holding mu across Store.Close
 	mu          sync.RWMutex
 	stores      map[string]*colstore.Store
 	settings    map[string]Settings
@@ -1560,26 +1561,39 @@ func (db *DB) Drop(index string) (bool, error) {
 
 // Close makes the appended events durable and closes every index.
 func (db *DB) Close() error {
+	db.closeMu.Lock()
+	defer db.closeMu.Unlock()
+
 	db.mu.Lock()
-	defer db.mu.Unlock()
 	if db.closed {
+		db.mu.Unlock()
 		return nil
 	}
 	db.closed = true
 	// No more names can be reserved. Let the first writes publish their
 	// stores before closing them or removing the temporary directory.
-	for _, ready := range db.creating {
+	for len(db.creating) > 0 {
+		var ready chan struct{}
+		for _, ch := range db.creating {
+			ready = ch
+			break
+		}
 		db.mu.Unlock()
 		<-ready
 		db.mu.Lock()
 	}
+	stores := db.stores
+	db.stores, db.settings = nil, nil
+	db.mu.Unlock()
+
+	// Close stores without holding db.mu: background merges stopped inside
+	// s.Close() may call MergeWorkerPool.Limit() -> db.all() -> db.mu.RLock().
 	var errs []error
-	for name, s := range db.stores {
+	for name, s := range stores {
 		if err := s.Close(); err != nil {
 			errs = append(errs, fmt.Errorf("columnar: index %s: %w", name, err))
 		}
 	}
-	db.stores, db.settings = nil, nil
 	if db.temporary {
 		errs = append(errs, os.RemoveAll(db.cfg.Dir))
 	}
