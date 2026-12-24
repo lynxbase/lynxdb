@@ -31,6 +31,10 @@ type rule struct {
 
 var rules = [...]rule{
 	{"fold-constants", foldConstants},
+	{"push-filter-below-project", pushFilterBelowProject},
+	{"push-filter-below-rename", pushFilterBelowRename},
+	{"push-filter-below-compute", pushFilterBelowCompute},
+	{"push-filter-below-join", pushFilterBelowJoin},
 	{"push-filter-below-dedup", pushFilterBelowDedup},
 	{"dedup-count-to-dc", dedupCountToDC},
 	{"merge-filters", mergeFilters},
