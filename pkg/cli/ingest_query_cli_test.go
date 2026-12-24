@@ -1,6 +1,9 @@
 package cli
 
 import (
+	"bytes"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -142,5 +145,81 @@ func TestIngestAndQuery_Table(t *testing.T) {
 
 	if !strings.Contains(stdout, "level") {
 		t.Errorf("expected 'level' column in table output")
+	}
+}
+
+func TestCompressedAccessLogCountsAndStdin(t *testing.T) {
+	accessPath := filepath.Join(cliProjectRoot(), "testdata", "logs", "access.log")
+	plain, err := os.ReadFile(accessPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	half := bytes.IndexByte(plain[len(plain)/2:], '\n') + len(plain)/2 + 1
+	multiGz := append(compressGzip(t, plain[:half]), compressGzip(t, plain[half:])...)
+	gz := compressGzip(t, plain)
+	zs := compressZstd(t, plain)
+
+	cases := []struct {
+		name string
+		data []byte
+	}{
+		{"access.log", plain},
+		{"access.log.gz", gz},
+		{"access_multi.log.gz", multiGz},
+		{"access.log.zst", zs},
+		// Magic wins over extension.
+		{"access_gzip_noext.log", gz},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := writeTempBytes(t, tc.name, tc.data)
+
+			// 1. query --file
+			stdout, stderr, err := runCmd(t, "query", "--file", path, "--format", "json", "stats count()")
+			if err != nil {
+				t.Fatalf("query --file %s: %v\n%s", tc.name, err, stderr)
+			}
+			if got := jsonCount(t, stdout); got != 1000 {
+				t.Fatalf("query --file %s: count=%d, want 1000", tc.name, got)
+			}
+
+			// 2. query --file - (stdin)
+			stdout, stderr, err = runCmdWithStdinBytes(t, tc.data, "query", "--file", "-", "--format", "json", "stats count()")
+			if err != nil {
+				t.Fatalf("query --file - (%s): %v\n%s", tc.name, err, stderr)
+			}
+			if got := jsonCount(t, stdout); got != 1000 {
+				t.Fatalf("query --file - (%s): count=%d, want 1000", tc.name, got)
+			}
+
+			// 3. lynxdb ingest + server query
+			url := newTestServer(t)
+			_, stderr, err = runCmd(t, "--server", url, "ingest", path)
+			if err != nil {
+				t.Fatalf("ingest %s: %v\n%s", tc.name, err, stderr)
+			}
+			stdout, stderr, err = runCmd(t, "--server", url, "query", "--format", "json", "source=main | stats count()")
+			if err != nil {
+				t.Fatalf("server query after ingest %s: %v\n%s", tc.name, err, stderr)
+			}
+			if got := jsonCount(t, stdout); got != 1000 {
+				t.Fatalf("after ingest %s: count=%d, want 1000", tc.name, got)
+			}
+
+			// 4. lynxdb ingest - (stdin)
+			_, stderr, err = runCmdWithStdinBytes(t, tc.data, "--server", url, "ingest", "-", "--index", "from_stdin")
+			if err != nil {
+				t.Fatalf("ingest - (%s): %v\n%s", tc.name, err, stderr)
+			}
+			stdout, stderr, err = runCmd(t, "--server", url, "query", "--format", "json", "source=from_stdin | stats count()")
+			if err != nil {
+				t.Fatalf("server query after ingest - (%s): %v\n%s", tc.name, err, stderr)
+			}
+			if got := jsonCount(t, stdout); got != 1000 {
+				t.Fatalf("after ingest - (%s): count=%d, want 1000", tc.name, got)
+			}
+		})
 	}
 }

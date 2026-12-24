@@ -1,7 +1,6 @@
 package rest
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"errors"
@@ -23,6 +22,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/config"
 	"github.com/lynxbase/lynxdb/pkg/database"
 	"github.com/lynxbase/lynxdb/pkg/engine/columnar"
+	"github.com/lynxbase/lynxdb/pkg/ingest/compress"
 	"github.com/lynxbase/lynxdb/pkg/ingest/limits"
 	"github.com/lynxbase/lynxdb/pkg/ingest/ndjson"
 	"github.com/lynxbase/lynxdb/pkg/ingest/parquet"
@@ -311,16 +311,29 @@ func (s *Server) handleIngestEvents(w http.ResponseWriter, r *http.Request) {
 		respondError(w, ErrCodeValidationError, http.StatusBadRequest, durErr.Error())
 		return
 	}
-	body := bufio.NewReaderSize(r.Body, bodyPeek)
-	if isParquet(r, body) {
-		s.handleIngestParquet(w, r, index, body)
+	if isParquetMediaType(r) {
+		s.handleIngestParquet(w, r, index, r.Body)
+		return
+	}
+	maxDec, setting := s.maxDecompressedIngestBytes()
+	stream, openErr := compress.Open(r.Body, "", compress.Options{
+		MaxDecompressedBytes:   maxDec,
+		MaxDecompressedSetting: setting,
+	})
+	if openErr != nil {
+		respondCompressOpenError(w, openErr)
+		return
+	}
+	defer stream.Close()
+	if stream.IsParquet {
+		s.handleIngestParquet(w, r, index, stream)
 		return
 	}
 	var accepted, rejected, expired int64
 	var maxWALSeq uint64
 	size := 0
 	var appendErr error
-	readErr := readLines(w, body, func(lines []byte) error {
+	readErr := readLines(w, stream, func(lines []byte) error {
 		var done colstore.Appended
 		var seq uint64
 		var err error
@@ -364,7 +377,7 @@ func (s *Server) handleIngestEvents(w http.ResponseWriter, r *http.Request) {
 		case errors.As(readErr, &decoded):
 			respondError(w, ErrCodeInvalidRequest, http.StatusRequestEntityTooLarge,
 				decoded.Error()+linesTaken(accepted+rejected+expired, "the limit"),
-				WithSuggestion("Send smaller batches or raise ingest.max_body_size."))
+				WithSuggestion(tooLargeSuggestion(decoded.Setting)))
 		default:
 			respondError(w, ErrCodeInvalidRequest, http.StatusBadRequest,
 				"request body is cut short or does not decode"+linesTaken(accepted+rejected+expired, "that"))
@@ -418,6 +431,23 @@ func (s *Server) handleIngestRaw(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	maxDec, setting := s.maxDecompressedIngestBytes()
+	stream, openErr := compress.Open(r.Body, "", compress.Options{
+		MaxDecompressedBytes:   maxDec,
+		MaxDecompressedSetting: setting,
+	})
+	if openErr != nil {
+		respondCompressOpenError(w, openErr)
+		return
+	}
+	defer stream.Close()
+	if stream.IsParquet {
+		respondError(w, ErrCodeInvalidRequest, http.StatusBadRequest,
+			"request body is a Parquet file; /api/v1/ingest/raw accepts text lines",
+			WithSuggestion("Send Parquet files to POST /api/v1/ingest."))
+		return
+	}
+
 	conv, err := ndjson.NewText("syslog")
 	if err != nil {
 		respondInternalError(w, err.Error())
@@ -428,7 +458,7 @@ func (s *Server) handleIngestRaw(w http.ResponseWriter, r *http.Request) {
 	accepted, failed, expired := 0, 0, 0
 	var maxWALSeq uint64
 	var appendErr error
-	readErr := conv.Read(r.Body, func(chunk []byte) error {
+	readErr := conv.Read(stream, func(chunk []byte) error {
 		var done colstore.Appended
 		var seq uint64
 		var err error
@@ -457,6 +487,24 @@ func (s *Server) handleIngestRaw(w http.ResponseWriter, r *http.Request) {
 	}
 	truncated := false
 	if readErr != nil {
+		var wire *http.MaxBytesError
+		var decoded *limits.TooLargeError
+		switch {
+		case errors.As(readErr, &wire):
+			respondError(w, ErrCodeInvalidRequest, http.StatusRequestEntityTooLarge,
+				fmt.Sprintf("request body exceeds %d bytes", wire.Limit)+linesTaken(int64(accepted+failed+expired), "the limit"),
+				WithSuggestion("Send smaller batches or raise ingest.max_body_size."))
+			return
+		case errors.As(readErr, &decoded):
+			respondError(w, ErrCodeInvalidRequest, http.StatusRequestEntityTooLarge,
+				decoded.Error()+linesTaken(int64(accepted+failed+expired), "the limit"),
+				WithSuggestion(tooLargeSuggestion(decoded.Setting)))
+			return
+		case stream.Codec != compress.CodecNone:
+			respondError(w, ErrCodeInvalidRequest, http.StatusBadRequest,
+				"request body is cut short or does not decode"+linesTaken(int64(accepted+failed+expired), "that"))
+			return
+		}
 		if accepted == 0 {
 			respondError(w, ErrCodeInvalidRequest, http.StatusBadRequest, "request body read error")
 			return
@@ -481,20 +529,55 @@ func (s *Server) handleIngestRaw(w http.ResponseWriter, r *http.Request) {
 	respondData(w, http.StatusOK, resp)
 }
 
-// bodyPeek is the buffer that the start of an ingest body is read into to
-// tell its format.
-const bodyPeek = 64 << 10
+// isParquetMediaType reports whether Content-Type declares a Parquet payload.
+func isParquetMediaType(r *http.Request) bool {
+	mt, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	return err == nil && mt == parquet.MediaType
+}
 
-// isParquet reports whether a body to POST /ingest is a Parquet file: its
-// media type says so, or it starts with the magic bytes of one, which no
-// JSON object does.
-func isParquet(r *http.Request, body *bufio.Reader) bool {
-	if mt, _, err := mime.ParseMediaType(r.Header.Get("Content-Type")); err == nil && mt == parquet.MediaType {
-		return true
+// maxDecompressedIngestBytes returns the byte cap and setting name applied to
+// magic-decompressed bodies on native ingest endpoints.
+func (s *Server) maxDecompressedIngestBytes() (int64, string) {
+	cfg := s.currentIngestConfig()
+	if n := int64(cfg.Limits.MaxDecompressedBodyBytes); n > 0 {
+		if maxBody := int64(cfg.MaxBodySize); maxBody > 0 && maxBody < n {
+			return maxBody, "ingest.max_body_size"
+		}
+		return n, "ingest.limits.max_decompressed_body_bytes"
 	}
-	head, _ := body.Peek(len(parquet.Magic))
+	if maxBody := int64(cfg.MaxBodySize); maxBody > 0 {
+		return maxBody, "ingest.max_body_size"
+	}
+	return 0, ""
+}
 
-	return parquet.IsParquet(head)
+func respondCompressOpenError(w http.ResponseWriter, err error) {
+	var wire *http.MaxBytesError
+	var decoded *limits.TooLargeError
+	switch {
+	case errors.As(err, &wire):
+		respondError(w, ErrCodeInvalidRequest, http.StatusRequestEntityTooLarge,
+			fmt.Sprintf("request body exceeds %d bytes", wire.Limit),
+			WithSuggestion("Send smaller batches or raise ingest.max_body_size."))
+	case errors.As(err, &decoded):
+		respondError(w, ErrCodeInvalidRequest, http.StatusRequestEntityTooLarge,
+			decoded.Error(),
+			WithSuggestion(tooLargeSuggestion(decoded.Setting)))
+	case errors.Is(err, compress.ErrUnsupportedCompression),
+		errors.Is(err, compress.ErrBinaryInput),
+		errors.Is(err, compress.ErrCompressedParquet):
+		respondError(w, ErrCodeInvalidRequest, http.StatusBadRequest, err.Error())
+	default:
+		respondError(w, ErrCodeInvalidRequest, http.StatusBadRequest,
+			"request body is cut short or does not decode")
+	}
+}
+
+func tooLargeSuggestion(setting string) string {
+	if setting != "" && setting != "ingest.max_body_size" {
+		return fmt.Sprintf("Send smaller batches or raise %s.", setting)
+	}
+	return "Send smaller batches or raise ingest.max_body_size."
 }
 
 // handleIngestParquet loads a Parquet file, which the body holds whole, into

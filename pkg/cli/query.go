@@ -21,6 +21,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/cli/internal/ui"
 	"github.com/lynxbase/lynxdb/pkg/client"
 	"github.com/lynxbase/lynxdb/pkg/database"
+	"github.com/lynxbase/lynxdb/pkg/ingest/compress"
 	"github.com/lynxbase/lynxdb/pkg/ingest/ndjson"
 	"github.com/lynxbase/lynxdb/pkg/ingest/parquet"
 	ingestpipeline "github.com/lynxbase/lynxdb/pkg/ingest/pipeline"
@@ -331,6 +332,29 @@ func (lq localQuery) detectParquet() bool {
 
 // loadLocal appends one file or standard input to the index main.
 func loadLocal(ctx context.Context, db *database.DB, r io.Reader, path string, lq localQuery) error {
+	name := path
+	if name == "" {
+		name = "stdin"
+	}
+	stream, err := compress.Open(r, name, compress.Options{})
+	if err != nil {
+		return err
+	}
+	defer stream.Close()
+
+	innerPath, extCodec := compress.StripExtension(path)
+	if extCodec != compress.CodecNone && extCodec != stream.Codec {
+		warnCompressionMismatch(path, extCodec, stream.Codec)
+	}
+	if stream.IsParquet {
+		if lq.detectParquet() {
+			_, err := db.LoadParquetFrom(ctx, database.DefaultSource, stream, lq.parquetOptions())
+			return err
+		}
+		return fmt.Errorf("input is a Parquet file; use --input-format parquet")
+	}
+	r = stream
+
 	appendLines := func(b []byte) error {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -344,11 +368,11 @@ func loadLocal(ctx context.Context, db *database.DB, r io.Reader, path string, l
 		input.format = ingestFormatText
 	} else if input.format == "" || input.format == ingestFormatAuto {
 		var err error
-		input.format, r, err = detectIngestFormat(path, r)
+		input.format, r, err = detectIngestFormat(innerPath, r)
 		if err != nil {
 			return fmt.Errorf("read: %w", err)
 		}
-		if input.format == ingestFormatCSV && strings.EqualFold(filepath.Ext(path), ".tsv") {
+		if input.format == ingestFormatCSV && strings.EqualFold(filepath.Ext(innerPath), ".tsv") {
 			input.delimiter = "\t"
 		}
 	}
@@ -427,15 +451,7 @@ func runQueryStdin(ctx context.Context, lq localQuery) error {
 		}()
 		input = reader
 	}
-	in := bufio.NewReaderSize(input, 64*1024)
-	if head, _ := in.Peek(len(parquet.Magic)); lq.detectParquet() && parquet.IsParquet(head) {
-		if _, err := db.LoadParquetFrom(ctx, database.DefaultSource, in, lq.parquetOptions()); err != nil {
-			return fmt.Errorf("load stdin: %w", err)
-		}
-
-		return runLocalQuery(ctx, db, lq, start)
-	}
-	if err := loadLocal(ctx, db, in, "", lq); err != nil {
+	if err := loadLocal(ctx, db, input, "", lq); err != nil {
 		return fmt.Errorf("load stdin: %w", err)
 	}
 

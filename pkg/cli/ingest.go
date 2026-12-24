@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -18,6 +17,7 @@ import (
 
 	"github.com/lynxbase/lynxdb/pkg/cli/internal/ui"
 	"github.com/lynxbase/lynxdb/pkg/client"
+	"github.com/lynxbase/lynxdb/pkg/ingest/compress"
 	"github.com/lynxbase/lynxdb/pkg/ingest/parquet"
 )
 
@@ -192,24 +192,37 @@ func runIngest(path string, opts ingestOptions) (*ingester, error) {
 	counted := &countingReader{r: input}
 	in := &ingester{opts: opts, read: counted, fileSize: max(fileSize, 0), start: time.Now()}
 
-	// A Parquet file is told by its first bytes, whatever its name.
-	br := bufio.NewReaderSize(counted, 64*1024)
-	head, _ := br.Peek(len(parquet.Magic))
-	isParquet := parquet.IsParquet(head)
-	r := io.Reader(br)
+	name := path
+	if name == "" {
+		name = "stdin"
+	}
+	stream, err := compress.Open(counted, name, compress.Options{})
+	if err != nil {
+		return nil, err
+	}
+	defer stream.Close()
+
+	innerPath, extCodec := compress.StripExtension(path)
+	if extCodec != compress.CodecNone && extCodec != stream.Codec {
+		warnCompressionMismatch(path, extCodec, stream.Codec)
+	}
+
+	r := io.Reader(stream)
+	isParquet := stream.IsParquet
 	format := opts.format
 	switch {
 	case format == ingestFormatParquet && !isParquet:
 		return nil, fmt.Errorf("the input is not a Parquet file: it does not start with %s", parquet.Magic)
+	case format != ingestFormatAuto && format != ingestFormatParquet && isParquet:
+		return nil, fmt.Errorf("%s: input is a Parquet file; use --format parquet", name)
 	case format == ingestFormatAuto && isParquet:
 		format = ingestFormatParquet
 		printHint("Detected format %s. Use --format to override.", format)
 	case format == ingestFormatAuto:
-		var err error
-		if format, r, err = detectIngestFormat(path, br); err != nil {
+		if format, r, err = detectIngestFormat(innerPath, stream); err != nil {
 			return nil, fmt.Errorf("read: %w", err)
 		}
-		if format == ingestFormatCSV && strings.EqualFold(filepath.Ext(path), ".tsv") && !opts.delimiterSet {
+		if format == ingestFormatCSV && strings.EqualFold(filepath.Ext(innerPath), ".tsv") && !opts.delimiterSet {
 			in.opts.delimiter = `\t`
 		}
 		printHint("Detected format %s. Use --format to override.", format)
@@ -218,7 +231,6 @@ func runIngest(path string, opts ingestOptions) (*ingester, error) {
 		return nil, err
 	}
 
-	var err error
 	switch format {
 	case ingestFormatText, ingestFormatNDJSON, ingestFormatJSON, ingestFormatCSV:
 		in.opts.format = format
