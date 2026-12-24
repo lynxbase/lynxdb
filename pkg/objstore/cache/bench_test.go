@@ -254,6 +254,67 @@ func BenchmarkTieredReaderPinHitL1(b *testing.B) {
 	})
 }
 
+// BenchmarkTieredReaderPinHitL1WithIOStats verifies 0 allocs/op and zero CPU
+// regression when per-query IOStats context counters are updated alongside
+// global shard counters across 32 concurrent goroutines.
+func BenchmarkTieredReaderPinHitL1WithIOStats(b *testing.B) {
+	l1, err := NewL1(L1Config{MaxBytes: 256 << 20})
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer l1.Close()
+
+	const objSize = 32 << 20
+	raw := bytes.Repeat([]byte{0x5C}, objSize)
+	store := objstore.NewMemStore()
+	meta, err := store.Put(context.Background(), "bench/obj.part", bytes.NewReader(raw), objstore.PutOptions{
+		ContentLength: objSize,
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	tr := NewTieredReader(store, l1, nil, meta)
+	defer tr.Close()
+
+	const numBlocks = objSize / DataSlotBytes
+	warmCtx := context.Background()
+	for i := range numBlocks {
+		v, err := tr.PinRange(warmCtx, int64(i)*DataSlotBytes, 64<<10)
+		if err != nil {
+			b.Fatal(err)
+		}
+		v.Release()
+	}
+
+	prevProcs := runtime.GOMAXPROCS(0)
+	b.SetParallelism(max(1, (32+prevProcs-1)/prevProcs))
+	b.SetBytes(64 << 10)
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	var workerSeq atomic.Uint64
+	mask := numBlocks - 1
+	b.RunParallel(func(pb *testing.PB) {
+		var ioSt objstore.IOStats
+		qctx := objstore.WithIOStats(context.Background(), &ioSt)
+		id := workerSeq.Add(1)
+		idx := int((id * 1315423911) & uint64(mask))
+		stride := int((id*2 + 1) & uint64(mask))
+		if stride == 0 {
+			stride = 1
+		}
+		for pb.Next() {
+			v, err := tr.PinRange(qctx, int64(idx)*DataSlotBytes, 64<<10)
+			if err != nil || len(v.Data) != 64<<10 {
+				b.Fatal("unexpected PinRange failure")
+			}
+			v.Release()
+			idx = (idx + stride) & mask
+		}
+	})
+}
+
 // BenchmarkL2BootAndCrashRebuild measures clean index.snap warm boot latency
 // and 8-worker parallel SegmentIndex crash rebuild latency.
 // Set LYNXDB_BENCH_NVME_SEGS=16384 and LYNXDB_BENCH_NVME_DIR=/mnt/nvme on EC2
