@@ -206,13 +206,14 @@ func (l *localTarget) WritePartFromLocal(
 		return partWriteResult{}, err
 	}
 	cleanup = false
-	if err := l.syncRelDir("parts"); err != nil {
-		return partWriteResult{}, err
-	}
 
 	var sum [32]byte
 	shaH.Sum(sum[:0])
 	return partWriteResult{Size: written, SHA256: sum}, nil
+}
+
+func (l *localTarget) SyncPartsDir(_ context.Context) error {
+	return l.syncRelDir("parts")
 }
 
 func (l *localTarget) WritePartFromS3(
@@ -314,9 +315,6 @@ func (l *localTarget) WritePartFromS3(
 		return partWriteResult{}, err
 	}
 	cleanup = false
-	if err := l.syncRelDir("parts"); err != nil {
-		return partWriteResult{}, err
-	}
 	return partWriteResult{Size: off, SHA256: sum, ETag: expectedETag}, nil
 }
 
@@ -337,7 +335,7 @@ func (l *localTarget) ReadPartToLocal(
 	defer src.Close()
 	tier.AdviseFileSequential(src)
 
-	dst, err := os.OpenFile(dstPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
+	dst, err := os.OpenFile(dstPath, os.O_CREATE|os.O_TRUNC|os.O_RDWR, 0o644)
 	if err != nil {
 		return 0, err
 	}
@@ -358,6 +356,8 @@ func (l *localTarget) ReadPartToLocal(
 
 	shaH := sha256.New()
 	var written, begun int64
+	var hdr [lxptHeaderSize]byte
+	hdrHave := 0
 	for {
 		if err := ctx.Err(); err != nil {
 			return 0, err
@@ -365,6 +365,10 @@ func (l *localTarget) ReadPartToLocal(
 		n, rerr := src.Read(buf)
 		if n > 0 {
 			chunk := buf[:n]
+			if hdrHave < lxptHeaderSize {
+				cp := copy(hdr[hdrHave:], chunk)
+				hdrHave += cp
+			}
 			_, _ = shaH.Write(chunk)
 			nw, werr := dst.Write(chunk)
 			written += int64(nw)
@@ -394,20 +398,26 @@ func (l *localTarget) ReadPartToLocal(
 	if expectedSize > 0 && written != expectedSize {
 		return 0, fmt.Errorf("%w: part %s size=%d want=%d", ErrCorruptBackup, poolName, written, expectedSize)
 	}
+	if hdrHave < lxptHeaderSize {
+		return 0, fmt.Errorf("%w: part %s truncated LXPT header", ErrCorruptBackup, poolName)
+	}
+	if err := verifyLXPTHeader(hdr[:]); err != nil {
+		return 0, fmt.Errorf("%s: %w", poolName, err)
+	}
 	var sum [32]byte
 	shaH.Sum(sum[:0])
 	if expectedSHA256 != ([32]byte{}) && sum != expectedSHA256 {
 		return 0, fmt.Errorf("%w: part %s sha256 mismatch: got %s want %s",
 			ErrCorruptBackup, poolName, hex.EncodeToString(sum[:]), hex.EncodeToString(expectedSHA256[:]))
 	}
+	// Verify LXPT v1 trailer & footer CRC32C directly from the open fd using the pooled buf.
+	if err := verifyOpenPartFooterWithBuf(dst, poolName, written, buf); err != nil {
+		return 0, err
+	}
 	if err := dst.Sync(); err != nil {
 		return 0, err
 	}
 	if err := dst.Close(); err != nil {
-		return 0, err
-	}
-	// Verify LXPT v1 header & footer CRC32C on the restored file.
-	if err := verifyLocalPartFile(ctx, dstPath, written, [32]byte{}, budget); err != nil {
 		return 0, err
 	}
 	cleanup = false
@@ -452,13 +462,13 @@ func (l *localTarget) VerifyPart(
 	if !validPartName(poolName) {
 		return fmt.Errorf("%w: %q", ErrInvalidName, poolName)
 	}
-	// Open through os.Root first to guarantee the path stays strictly inside root.
+	// Open once through os.Root to guarantee path containment and avoid double open.
 	f, err := l.root.Open("parts/" + poolName)
 	if err != nil {
 		return fmt.Errorf("%w: part %s: %v", ErrCorruptBackup, poolName, err)
 	}
-	_ = f.Close()
-	return verifyLocalPartFile(ctx, filepath.Join(l.dir, "parts", poolName), expectedSize, expectedSHA256, budget)
+	defer f.Close()
+	return verifyOpenPartFile(ctx, f, poolName, expectedSize, expectedSHA256, budget)
 }
 
 func (l *localTarget) WriteFileAtomic(_ context.Context, relPath string, data []byte) error {

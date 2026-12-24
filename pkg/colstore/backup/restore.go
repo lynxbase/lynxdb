@@ -39,8 +39,10 @@ func Restore(
 	if concurrency <= 0 {
 		concurrency = DefaultConcurrency
 	}
-	ioBudget := effectiveBudget(budget, opts.BandwidthBytes)
-	defer ioBudget.DropIdle()
+	ioBudget, ownedBudget := effectiveBudget(budget, opts.BandwidthBytes)
+	if ownedBudget {
+		defer ioBudget.DropIdle()
+	}
 
 	src, err := openTarget(ctx, target, false)
 	if err != nil {

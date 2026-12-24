@@ -113,8 +113,10 @@ func Verify(ctx context.Context, target Target, opts VerifyOptions, budget *tier
 	if concurrency <= 0 {
 		concurrency = DefaultConcurrency
 	}
-	ioBudget := effectiveBudget(budget, 0)
-	defer ioBudget.DropIdle()
+	ioBudget, ownedBudget := effectiveBudget(budget, 0)
+	if ownedBudget {
+		defer ioBudget.DropIdle()
+	}
 
 	src, err := openTarget(ctx, target, false)
 	if err != nil {

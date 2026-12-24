@@ -42,6 +42,7 @@ type storeTarget interface {
 	ListExistingParts(ctx context.Context) (map[string]partObjectInfo, error)
 	WritePartFromLocal(ctx context.Context, poolName, srcPath string, expectedSize int64, budget *tier.StorageIOBudget) (partWriteResult, error)
 	WritePartFromS3(ctx context.Context, poolName string, srcStore objstore.Store, srcKey string, expectedSize int64, expectedETag string, expectedSHA256 [32]byte, budget *tier.StorageIOBudget) (partWriteResult, error)
+	SyncPartsDir(ctx context.Context) error
 	ReadPartToLocal(ctx context.Context, poolName, dstPath string, expectedSize int64, expectedSHA256 [32]byte, budget *tier.StorageIOBudget) (int64, error)
 	CopyPartToS3(ctx context.Context, poolName string, dstStore objstore.Store, dstKey string, expectedSize int64, expectedSHA256 [32]byte, expectedETag string, budget *tier.StorageIOBudget) (objstore.ObjectMeta, error)
 	VerifyPart(ctx context.Context, poolName string, expectedSize int64, expectedSHA256 [32]byte, expectedETag string, budget *tier.StorageIOBudget) error
@@ -186,91 +187,175 @@ func verifyLocalPartFile(
 		return fmt.Errorf("%w: open %s: %v", ErrCorruptBackup, filePath, err)
 	}
 	defer f.Close()
+	return verifyOpenPartFile(ctx, f, filePath, expectedSize, expectedSHA256, budget)
+}
+
+// verifyOpenPartFile validates an already-open part file in a single pass when
+// it fits inside one pooled CopyBufferSize (4 MiB) buffer, avoiding double open,
+// double read, and heap tail allocations.
+func verifyOpenPartFile(
+	ctx context.Context,
+	f *os.File,
+	label string,
+	expectedSize int64,
+	expectedSHA256 [32]byte,
+	budget *tier.StorageIOBudget,
+) error {
 	tier.AdviseFileSequential(f)
 
 	fi, err := f.Stat()
 	if err != nil {
-		return fmt.Errorf("%w: stat %s: %v", ErrCorruptBackup, filePath, err)
+		return fmt.Errorf("%w: stat %s: %v", ErrCorruptBackup, label, err)
 	}
 	size := fi.Size()
 	if expectedSize > 0 && size != expectedSize {
-		return fmt.Errorf("%w: %s size=%d want=%d", ErrCorruptBackup, filePath, size, expectedSize)
+		return fmt.Errorf("%w: %s size=%d want=%d", ErrCorruptBackup, label, size, expectedSize)
 	}
 	if size < lxptHeaderSize+lxptTrailerSize {
-		return fmt.Errorf("%w: %s too small (%d bytes)", ErrCorruptBackup, filePath, size)
+		return fmt.Errorf("%w: %s too small (%d bytes)", ErrCorruptBackup, label, size)
 	}
 
-	var hdr [lxptHeaderSize]byte
-	if _, err := f.ReadAt(hdr[:], 0); err != nil {
-		return fmt.Errorf("%w: read header %s: %v", ErrCorruptBackup, filePath, err)
+	bufPtr, err := budget.AcquireBuf(ctx)
+	if err != nil {
+		return err
 	}
-	if err := verifyLXPTHeader(hdr[:]); err != nil {
-		return fmt.Errorf("%s: %w", filePath, err)
+	defer budget.ReleaseBuf(bufPtr)
+	buf := *bufPtr
+
+	// Fast single-read path when the entire part fits in the pooled 4 MiB buffer.
+	if size <= int64(len(buf)) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		data := buf[:size]
+		n, rerr := readFullAt(f, data, 0)
+		if rerr != nil || int64(n) != size {
+			return fmt.Errorf("%w: read %s (%d/%d): %v", ErrCorruptBackup, label, n, size, rerr)
+		}
+		tier.DropFileCacheRange(f, 0, size)
+		if err := verifyLXPTHeader(data[:lxptHeaderSize]); err != nil {
+			return fmt.Errorf("%s: %w", label, err)
+		}
+		hint, err := part.ParseTailHint(data[size-lxptTrailerSize:], size)
+		if err != nil {
+			return fmt.Errorf("%w: invalid trailer %s: %v", ErrCorruptBackup, label, err)
+		}
+		if hint.FooterOff < 0 || hint.FooterOff >= size {
+			return fmt.Errorf("%w: invalid footer offset %d in %s", ErrCorruptBackup, hint.FooterOff, label)
+		}
+		p, err := part.OpenTail(data[hint.FooterOff:size], size)
+		if err != nil {
+			return fmt.Errorf("%w: open footer %s: %v", ErrCorruptBackup, label, err)
+		}
+		_ = p.Close()
+		if expectedSHA256 != ([32]byte{}) {
+			got := sha256.Sum256(data)
+			if got != expectedSHA256 {
+				return fmt.Errorf("%w: %s sha256 mismatch: got %s want %s",
+					ErrCorruptBackup, label, hex.EncodeToString(got[:]), hex.EncodeToString(expectedSHA256[:]))
+			}
+		}
+		return nil
 	}
 
-	// Verify LXPT v1 trailer + footer CRC32C + section table via part.OpenTail.
+	// Large part path (> 4 MiB): verify trailer/footer reusing buf when possible,
+	// then stream chunks with FADV_DONTNEED.
+	if err := verifyOpenPartFooterWithBuf(f, label, size, buf); err != nil {
+		return err
+	}
+	if expectedSHA256 == ([32]byte{}) {
+		var hdr [lxptHeaderSize]byte
+		if _, err := f.ReadAt(hdr[:], 0); err != nil {
+			return fmt.Errorf("%w: read header %s: %v", ErrCorruptBackup, label, err)
+		}
+		if err := verifyLXPTHeader(hdr[:]); err != nil {
+			return fmt.Errorf("%s: %w", label, err)
+		}
+		return nil
+	}
+
+	h := sha256.New()
+	var off int64
+	for off < size {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		n, rerr := f.ReadAt(buf[:min(int64(len(buf)), size-off)], off)
+		if n > 0 {
+			if off == 0 {
+				if err := verifyLXPTHeader(buf[:n]); err != nil {
+					return fmt.Errorf("%s: %w", label, err)
+				}
+			}
+			_, _ = h.Write(buf[:n])
+			tier.DropFileCacheRange(f, off, int64(n))
+			off += int64(n)
+		}
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			return fmt.Errorf("%w: read %s: %v", ErrCorruptBackup, label, rerr)
+		}
+	}
+	if off != size {
+		return fmt.Errorf("%w: short read %s (%d/%d)", ErrCorruptBackup, label, off, size)
+	}
+	var got [32]byte
+	h.Sum(got[:0])
+	if got != expectedSHA256 {
+		return fmt.Errorf("%w: %s sha256 mismatch: got %s want %s",
+			ErrCorruptBackup, label, hex.EncodeToString(got[:]), hex.EncodeToString(expectedSHA256[:]))
+	}
+	return nil
+}
+
+func verifyOpenPartFooterWithBuf(f *os.File, label string, size int64, buf []byte) error {
+	if size < lxptHeaderSize+lxptTrailerSize {
+		return fmt.Errorf("%w: %s too small (%d bytes)", ErrCorruptBackup, label, size)
+	}
 	var tr [lxptTrailerSize]byte
 	if _, err := f.ReadAt(tr[:], size-lxptTrailerSize); err != nil {
-		return fmt.Errorf("%w: read trailer %s: %v", ErrCorruptBackup, filePath, err)
+		return fmt.Errorf("%w: read trailer %s: %v", ErrCorruptBackup, label, err)
 	}
 	hint, err := part.ParseTailHint(tr[:], size)
 	if err != nil {
-		return fmt.Errorf("%w: invalid trailer %s: %v", ErrCorruptBackup, filePath, err)
+		return fmt.Errorf("%w: invalid trailer %s: %v", ErrCorruptBackup, label, err)
 	}
-	tailOff := hint.FooterOff
-	if tailOff < 0 || tailOff >= size {
-		return fmt.Errorf("%w: invalid footer offset %d in %s", ErrCorruptBackup, tailOff, filePath)
+	if hint.FooterOff < 0 || hint.FooterOff >= size {
+		return fmt.Errorf("%w: invalid footer offset %d in %s", ErrCorruptBackup, hint.FooterOff, label)
 	}
-	tailLen := size - tailOff
-	tailBuf := make([]byte, tailLen)
-	if _, err := f.ReadAt(tailBuf, tailOff); err != nil {
-		return fmt.Errorf("%w: read footer %s: %v", ErrCorruptBackup, filePath, err)
+	tailLen := size - hint.FooterOff
+	var tailBuf []byte
+	if tailLen <= int64(len(buf)) {
+		tailBuf = buf[:tailLen]
+	} else {
+		tailBuf = make([]byte, tailLen)
+	}
+	if _, err := readFullAt(f, tailBuf, hint.FooterOff); err != nil {
+		return fmt.Errorf("%w: read footer %s: %v", ErrCorruptBackup, label, err)
 	}
 	p, err := part.OpenTail(tailBuf, size)
 	if err != nil {
-		return fmt.Errorf("%w: open footer %s: %v", ErrCorruptBackup, filePath, err)
+		return fmt.Errorf("%w: open footer %s: %v", ErrCorruptBackup, label, err)
 	}
 	_ = p.Close()
+	return nil
+}
 
-	// Stream full file for SHA-256 verification using pooled buffer + FADV_DONTNEED.
-	if expectedSHA256 != ([32]byte{}) {
-		bufPtr, err := budget.AcquireBuf(ctx)
+func readFullAt(f *os.File, dst []byte, off int64) (int, error) {
+	total := 0
+	for total < len(dst) {
+		n, err := f.ReadAt(dst[total:], off+int64(total))
+		total += n
 		if err != nil {
-			return err
-		}
-		defer budget.ReleaseBuf(bufPtr)
-		buf := *bufPtr
-
-		h := sha256.New()
-		var off int64
-		for off < size {
-			if err := ctx.Err(); err != nil {
-				return err
+			if err == io.EOF && total == len(dst) {
+				return total, nil
 			}
-			n, rerr := f.ReadAt(buf[:min(int64(len(buf)), size-off)], off)
-			if n > 0 {
-				_, _ = h.Write(buf[:n])
-				tier.DropFileCacheRange(f, off, int64(n))
-				off += int64(n)
-			}
-			if rerr == io.EOF {
-				break
-			}
-			if rerr != nil {
-				return fmt.Errorf("%w: read %s: %v", ErrCorruptBackup, filePath, rerr)
-			}
-		}
-		if off != size {
-			return fmt.Errorf("%w: short read %s (%d/%d)", ErrCorruptBackup, filePath, off, size)
-		}
-		var got [32]byte
-		h.Sum(got[:0])
-		if got != expectedSHA256 {
-			return fmt.Errorf("%w: %s sha256 mismatch: got %s want %s",
-				ErrCorruptBackup, filePath, hex.EncodeToString(got[:]), hex.EncodeToString(expectedSHA256[:]))
+			return total, err
 		}
 	}
-	return nil
+	return total, nil
 }
 
 // isSinglePartETag reports whether etag looks like an un-multiparted S3 MD5 hex ETag.
@@ -279,19 +364,19 @@ func isSinglePartETag(etag string) bool {
 	return len(etag) == 32 && !strings.Contains(etag, "-")
 }
 
-func effectiveBudget(budget *tier.StorageIOBudget, bandwidthBytes int64) *tier.StorageIOBudget {
+func effectiveBudget(budget *tier.StorageIOBudget, bandwidthBytes int64) (*tier.StorageIOBudget, bool) {
 	if bandwidthBytes > 0 {
-		var pool = budget.Pool()
+		pool := budget.Pool()
 		maxBytes := int64(tier.DefaultIOBudgetBytes)
 		if budget != nil && budget.MaxBytes() > 0 {
 			maxBytes = budget.MaxBytes()
 		}
-		return tier.NewStorageIOBudget(maxBytes, pool, bandwidthBytes)
+		return tier.NewStorageIOBudget(maxBytes, pool, bandwidthBytes), true
 	}
 	if budget != nil {
-		return budget
+		return budget, false
 	}
-	return tier.NewStorageIOBudget(tier.DefaultIOBudgetBytes, nil, 0)
+	return tier.NewStorageIOBudget(tier.DefaultIOBudgetBytes, nil, 0), true
 }
 
 func errorsIsNotExist(err error) bool {

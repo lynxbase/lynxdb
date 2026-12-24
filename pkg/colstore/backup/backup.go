@@ -49,8 +49,10 @@ func Run(
 		concurrency = DefaultConcurrency
 	}
 
-	ioBudget := effectiveBudget(budget, opts.BandwidthBytes)
-	defer ioBudget.DropIdle()
+	ioBudget, ownedBudget := effectiveBudget(budget, opts.BandwidthBytes)
+	if ownedBudget {
+		defer ioBudget.DropIdle()
+	}
 
 	dst, err := openTarget(ctx, target, true)
 	if err != nil {
@@ -330,6 +332,10 @@ func Run(
 		}
 		if err := ctx.Err(); err != nil {
 			return nil, err
+		}
+		// Sync the parts/ directory once after all part renames finish.
+		if err := dst.SyncPartsDir(ctx); err != nil {
+			return nil, fmt.Errorf("backup: sync parts directory: %w", err)
 		}
 	}
 

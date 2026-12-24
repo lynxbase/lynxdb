@@ -71,6 +71,8 @@ func (s *s3Target) key(rel string) string {
 
 func (s *s3Target) EnsureLayout(_ context.Context) error { return nil }
 
+func (s *s3Target) SyncPartsDir(_ context.Context) error { return nil }
+
 func (s *s3Target) ListExistingParts(ctx context.Context) (map[string]partObjectInfo, error) {
 	out := make(map[string]partObjectInfo)
 	pfx := s.key("parts/")
@@ -362,7 +364,7 @@ func (s *s3Target) ReadPartToLocal(
 	}
 	size := meta.Size
 
-	dst, err := os.OpenFile(dstPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
+	dst, err := os.OpenFile(dstPath, os.O_CREATE|os.O_TRUNC|os.O_RDWR, 0o644)
 	if err != nil {
 		return 0, err
 	}
@@ -383,6 +385,8 @@ func (s *s3Target) ReadPartToLocal(
 
 	shaH := sha256.New()
 	var off int64
+	var hdr [lxptHeaderSize]byte
+	hdrHave := 0
 	for off < size {
 		if err := ctx.Err(); err != nil {
 			return 0, err
@@ -394,6 +398,9 @@ func (s *s3Target) ReadPartToLocal(
 		})
 		if rerr != nil {
 			return 0, fmt.Errorf("%w: read part %s: %v", ErrCorruptBackup, poolName, rerr)
+		}
+		if hdrHave < lxptHeaderSize {
+			hdrHave += copy(hdr[hdrHave:], buf[:n])
 		}
 		_, _ = shaH.Write(buf[:n])
 		nw, werr := dst.Write(buf[:n])
@@ -409,19 +416,25 @@ func (s *s3Target) ReadPartToLocal(
 			return 0, perr
 		}
 	}
+	if hdrHave < lxptHeaderSize {
+		return 0, fmt.Errorf("%w: part %s truncated LXPT header", ErrCorruptBackup, poolName)
+	}
+	if err := verifyLXPTHeader(hdr[:]); err != nil {
+		return 0, fmt.Errorf("%s: %w", poolName, err)
+	}
 	var sum [32]byte
 	shaH.Sum(sum[:0])
 	if expectedSHA256 != ([32]byte{}) && sum != expectedSHA256 {
 		return 0, fmt.Errorf("%w: part %s sha256 mismatch: got %s want %s",
 			ErrCorruptBackup, poolName, hex.EncodeToString(sum[:]), hex.EncodeToString(expectedSHA256[:]))
 	}
+	if err := verifyOpenPartFooterWithBuf(dst, poolName, size, buf); err != nil {
+		return 0, err
+	}
 	if err := dst.Sync(); err != nil {
 		return 0, err
 	}
 	if err := dst.Close(); err != nil {
-		return 0, err
-	}
-	if err := verifyLocalPartFile(ctx, dstPath, size, [32]byte{}, budget); err != nil {
 		return 0, err
 	}
 	cleanup = false
