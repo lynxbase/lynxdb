@@ -285,16 +285,16 @@ a230afb207809f16	source = outer | where (a,b,c) not in [ source = inner | fields
 7f9706d63df5f2d9	source = outer | where a in [ source = inner1 | where b not in [ source = inner2 | fields c ] | fields b ]
 7cdf94dd3073a246	source = table1 | inner join left = l right = r on l.a = r.a AND r.a in [ source = inner | fields d ] | fields l.a, r.a, b, c
 e48147f7482f29f5	source = outer | where exists [ source = inner | where a = c ]
-c37b29f6b48047e7	source = outer | where not exists [ source = inner | where a = c ]
+414cd5f36f31d2d1	source = outer | where not exists [ source = inner | where a = c ]
 3c9bb8f0039f503d	source = outer | where exists [ source = inner | where a = c and b = d ]
-559d353539be5f4b	source = outer | where not exists [ source = inner | where a = c and b = d ]
-c93d35e37e7e5699	source = outer exists [ source = inner | where a = c ]
-3905f62318cedd32	source = outer not exists [ source = inner | where a = c ]
-8196dde5c187da9e	source = table as t1 exists [ source = table as t2 | where t1.a = t2.a ]
+f982ffd88e6cda61	source = outer | where not exists [ source = inner | where a = c and b = d ]
+4ceebe24c1f12970	source = outer exists [ source = inner | where a = c ]
+7fe28f13c646b74d	source = outer not exists [ source = inner | where a = c ]
+2c1813b8c2e0bbd7	source = table as t1 exists [ source = table as t2 | where t1.a = t2.a ]
 f1879d185ec7e676	source = outer | where exists [ source = inner1 | where a = c and exists [ source = nested | where c = e ] ]
 2f9b35e7704e09ad	source = outer | where exists [ source = inner1 | where a = c | where exists [ source = nested | where c = e ] ]
 782ddabe696e4a79	source = outer | where exists [ source = inner | where c > 10 ]
-069ffa329a4b3fa5	source = outer | where not exists [ source = inner | where c > 10 ]
+9164189f58716f51	source = outer | where not exists [ source = inner | where c > 10 ]
 2446a1452d3aa3a1	source = outer | where exists [ source = inner ] | eval l = "nonEmpty" | fields l
 a5b4e7c6f9115016	source = outer | eval m = [ source = inner | stats max(c) ] | fields m, a
 9de6b9113605c6c2	source = outer | eval m = [ source = inner | stats max(c) ] + b | fields m, a
@@ -313,7 +313,7 @@ ad5e45ba56e3ef93	source = outer | where a = [ source = inner | stats max(c) | so
 f793e7f72589e15e	source = table1 | join left = l right = r on condition [ source = table2 | where d > 10 | head 5 ]
 f433e89db1bcc3b3	source = [ source = table1 | join left = l right = r [ source = table2 | where d > 10 | head 5 ] | stats count(a) by b ] as outer | head 1
 8f016867218d1658	source = supplier | join ON s_nationkey = n_nationkey nation | where n_name = 'CANADA' and s_suppkey in [ source = partsupp | where ps_partkey in [ source = part | where like(p_name, 'forest%') | fields p_partkey ] and ps_availqty > [ source = lineitem | where l_partkey = ps_partkey and l_suppkey = ps_suppkey and l_shipdate >= date('1994-01-01') and l_shipdate < date_add(date('1994-01-01'), interval 1 year) | stats sum(l_quantity) as sum_l_quantity | eval half_sum_l_quantity = 0.5 * sum_l_quantity | fields half_sum_l_quantity ] | fields ps_suppkey ]
-fe224eb6d72860ed	source = [ source = customer | where substring(c_phone, 1, 2) in ('13', '31', '23', '29', '30', '18', '17') and c_acctbal > [ source = customer | where c_acctbal > 0.00 and substring(c_phone, 1, 2) in ('13', '31', '23', '29', '30', '18', '17') | stats avg(c_acctbal) ] and not exists [ source = orders | where o_custkey = c_custkey ] | eval cntrycode = substring(c_phone, 1, 2) | fields cntrycode, c_acctbal ] as custsale | stats count() as numcust, sum(c_acctbal) as totacctbal by cntrycode | sort cntrycode
+f367426802a66891	source = [ source = customer | where substring(c_phone, 1, 2) in ('13', '31', '23', '29', '30', '18', '17') and c_acctbal > [ source = customer | where c_acctbal > 0.00 and substring(c_phone, 1, 2) in ('13', '31', '23', '29', '30', '18', '17') | stats avg(c_acctbal) ] and not exists [ source = orders | where o_custkey = c_custkey ] | eval cntrycode = substring(c_phone, 1, 2) | fields cntrycode, c_acctbal ] as custsale | stats count() as numcust, sum(c_acctbal) as totacctbal by cntrycode | sort cntrycode
 3b836aa723deb1ec	search source=otellogs | where severityText = 'ERROR' | fields severityText, `resource.attributes.service.name`
 c5cb9ef0984cf662	source=otellogs | head 5 | fields severityText, `resource.attributes.service.name`, body
 fd83785d6a1651d4	source=otellogs severityText = 'ERROR' AND `resource.attributes.service.name` = 'payment' | fields severityText, `resource.attributes.service.name`, body

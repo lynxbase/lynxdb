@@ -33,9 +33,10 @@ func (c *compiler) search(cmd *ast.SearchCommand) (*pipe, error) {
 		}
 		node = scan
 	}
-	st := &pipe{node: node}
+	st := &pipe{node: node, origin: node}
 	if cmd.Alias != "" {
 		st.aliases = map[string]bool{cmd.Alias: true}
+		st.sourceAliases = map[string]bool{cmd.Alias: true}
 	}
 	if cmd.Filter != nil {
 		rest, tr, err := splitTimeModifiers(cmd.Filter)
@@ -50,9 +51,13 @@ func (c *compiler) search(cmd *ast.SearchCommand) (*pipe, error) {
 			cp := *scan
 			cp.Time = tr
 			node = &cp
+			st.node, st.origin = node, node
 		}
 		if rest != nil {
+			prev := c.st
+			c.st = st
 			pred, err := c.searchPredicate(rest, node.Schema())
+			c.st = prev
 			if err != nil {
 				return nil, err
 			}
@@ -152,11 +157,16 @@ func (c *compiler) searchPredicate(e ast.SearchExpr, s ir.Schema) (ir.Expr, erro
 		}
 		return &ir.Binary{Op: ir.OpOr, L: l, R: r, T: ir.Bool}, nil
 	case *ast.SearchNot:
+		if ex, ok := n.X.(*ast.SearchExists); ok {
+			return c.ectx(s).subquery(&ast.Subquery{Base: n.Base, Kind: ast.SubqueryExists, Not: true, Pipeline: ex.Pipeline})
+		}
 		x, err := c.searchPredicate(n.X, s)
 		if err != nil {
 			return nil, err
 		}
 		return &ir.Unary{Op: ir.OpNot, X: definitely(x), T: ir.Bool}, nil
+	case *ast.SearchExists:
+		return c.ectx(s).subquery(&ast.Subquery{Base: n.Base, Kind: ast.SubqueryExists, Pipeline: n.Pipeline})
 	case *ast.SearchText:
 		return textSearch(n), nil
 	case *ast.SearchCompare:
@@ -214,7 +224,7 @@ func tokenize(s string) []string {
 var searchOps = map[string]ir.BinaryOp{"=": ir.OpEq, "!=": ir.OpNe, "<": ir.OpLt, "<=": ir.OpLe, ">": ir.OpGt, ">=": ir.OpGe}
 
 func (c *compiler) searchCompare(n *ast.SearchCompare, s ir.Schema) (ir.Expr, error) {
-	f, err := resolve(n.Field, s)
+	f, err := c.resolveField(n.Field, s)
 	if err != nil {
 		return nil, err
 	}

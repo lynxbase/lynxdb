@@ -1,9 +1,13 @@
 package exec
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"math/bits"
 	"runtime"
+	"sync"
+	"sync/atomic"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore"
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
@@ -11,7 +15,12 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
 
-// ValueSetOptions configures CollectValueSet and IntersectValueSet.
+// ErrSpillRequired is returned by ValueSet builders when StopOnSpill is set
+// and the query memory budget crosses its cooperative SoftLimit.
+var ErrSpillRequired = errors.New("exec: value set reached memory soft limit")
+
+// ValueSetOptions configures CollectValueSet, IntersectValueSet,
+// CountValueSetMatches, and EstimateFilterRows.
 type ValueSetOptions struct {
 	Workers    int
 	MaxWorkers int
@@ -23,6 +32,10 @@ type ValueSetOptions struct {
 	MaxKeys int
 	// DropNulls skips NULL and missing values instead of recording HasNull.
 	DropNulls bool
+	// StopOnSpill aborts CollectValueSet with ErrSpillRequired if Budget
+	// reaches its cooperative SoftLimit so spillable joins can fall back to
+	// disk-backed execution.
+	StopOnSpill bool
 	// Op names the operator in memory-limit errors (defaults to "subquery").
 	Op string
 	// ShardStart and ShardEnd restrict string keys collected to shards in
@@ -98,7 +111,13 @@ func CollectValueSet(ctx context.Context, snap *colstore.Snapshot, plan Node, op
 	defer x.release()
 
 	writers := make([]*ValueSetWriter, n)
+	defer func() {
+		for _, wr := range writers {
+			wr.Release()
+		}
+	}()
 	hexBufs := make([][][2]uint64, n)
+	seenCodes := make([][]uint64, n)
 	sawAny := make([]bool, n)
 	keyExpr := q.rowExprs[0]
 	filter := opts.Filter
@@ -112,6 +131,18 @@ func CollectValueSet(ctx context.Context, snap *colstore.Snapshot, plan Node, op
 	}
 	if x.scanText = opts.ScanText; x.scanText {
 		scanText(q, &scan)
+	}
+	if filter != nil && opts.DropNulls && keyExpr.op == OpColumn &&
+		!filter.HasNumber() && !filter.HasBool() && !filter.HasOther() {
+		if hashes := filter.TokenHashes(); len(hashes) > 0 {
+			scan.ColumnTokens = append(scan.ColumnTokens, colstore.ColumnTokens{
+				Path:   q.paths[keyExpr.path],
+				Hashes: hashes,
+				Match:  filter.ContainsBytes,
+				Any:    true,
+			})
+			scan.Condition = ""
+		}
 	}
 	x.condition = scan.Condition
 
@@ -251,6 +282,9 @@ func CollectValueSet(ctx context.Context, snap *colstore.Snapshot, plan Node, op
 		if err := budget.Err(); err != nil {
 			return err
 		}
+		if opts.StopOnSpill && budget != nil && budget.ShouldSpill() {
+			return ErrSpillRequired
+		}
 		w := x.workers[id]
 		if w == nil {
 			w = newWorker(x)
@@ -386,6 +420,18 @@ func CollectValueSet(ctx context.Context, snap *colstore.Snapshot, plan Node, op
 
 						return nil
 					case vec.Dict:
+						dedup := len(idx) > 64 && len(idx) > len(hc.Values)/2
+						var seen []uint64
+						if dedup {
+							words := (len(hc.Values) + 1 + 63) >> 6
+							if cap(seenCodes[id]) < words {
+								seenCodes[id] = make([]uint64, words)
+							} else {
+								seenCodes[id] = seenCodes[id][:words]
+								clear(seenCodes[id])
+							}
+							seen = seenCodes[id]
+						}
 						for _, r := range idx {
 							ri := int(r)
 							if !hc.IsValid(ri) {
@@ -397,6 +443,14 @@ func CollectValueSet(ctx context.Context, snap *colstore.Snapshot, plan Node, op
 								continue
 							}
 							code := hc.Code(ri)
+							if dedup {
+								wi := code >> 6
+								bit := uint64(1) << (uint(code) & 63)
+								if seen[wi]&bit != 0 {
+									continue
+								}
+								seen[wi] |= bit
+							}
 							if hc.HasEmpty {
 								if code == 0 {
 									if err := addBytes(wr, nil, id); err != nil {
@@ -448,6 +502,39 @@ func CollectValueSet(ctx context.Context, snap *colstore.Snapshot, plan Node, op
 			c, err := w.column(keyExpr.path, vec.KindString)
 			if err != nil {
 				return err
+			}
+			if c != nil && c.Layout == vec.Dict && len(idx) > 64 && len(idx) > c.DictLen()/2 {
+				words := (c.DictLen() + 63) >> 6
+				if cap(seenCodes[id]) < words {
+					seenCodes[id] = make([]uint64, words)
+				} else {
+					seenCodes[id] = seenCodes[id][:words]
+					clear(seenCodes[id])
+				}
+				seen := seenCodes[id]
+				for _, r := range idx {
+					ri := int(r)
+					if !c.IsValid(ri) {
+						if !opts.DropNulls {
+							sawAny[id] = true
+							wr.AddNull()
+						}
+
+						continue
+					}
+					code := c.Code(ri)
+					wi := code >> 6
+					bit := uint64(1) << (uint(code) & 63)
+					if seen[wi]&bit != 0 {
+						continue
+					}
+					seen[wi] |= bit
+					if err := addBytes(wr, c.DictValue(code), id); err != nil {
+						return err
+					}
+				}
+
+				return nil
 			}
 			for _, r := range idx {
 				ri := int(r)
@@ -537,6 +624,11 @@ func IntersectValueSet(ctx context.Context, snap *colstore.Snapshot, plan Node, 
 	defer x.release()
 
 	writers := make([]*ValueSetWriter, n)
+	defer func() {
+		for _, wr := range writers {
+			wr.Release()
+		}
+	}()
 	hexBufs := make([][][2]uint64, n)
 	keyExpr := q.rowExprs[0]
 	sharded := shardEnd > 0
@@ -633,6 +725,9 @@ func IntersectValueSet(ctx context.Context, snap *colstore.Snapshot, plan Node, 
 		}
 		if err := budget.Err(); err != nil {
 			return err
+		}
+		if opts.StopOnSpill && budget != nil && budget.ShouldSpill() {
+			return ErrSpillRequired
 		}
 		w := x.workers[id]
 		if w == nil {
@@ -833,4 +928,617 @@ func IntersectValueSet(ctx context.Context, snap *colstore.Snapshot, plan Node, 
 	}
 
 	return budget.Err()
+}
+
+// IntScalarResult constructs a 1-row, 1-column integer Result.
+func IntScalarResult(name string, v int64) *Result {
+	return &Result{
+		Rows: 1,
+		Columns: []Column{{
+			Name:   name,
+			Kind:   vec.KindInt,
+			values: vec.Column{Kind: vec.KindInt, Layout: vec.Flat, Rows: 1, Ints: []int64{v}},
+		}},
+	}
+}
+
+const estimateSampleBlocks = 16
+
+var estimateBlockPool = mem.Pool[part.Block]{Reset: func(b *part.Block) bool {
+	b.Release()
+	b.SetContext(context.Background())
+
+	return true
+}}
+
+// EstimateFilterRows estimates the number of rows matching plan's scan filter
+// over snap by evaluating only the filter on up to 16 evenly-spaced blocks
+// across time-matching parts without decoding the projected key column.
+func EstimateFilterRows(ctx context.Context, snap *colstore.Snapshot, plan Node, opts ValueSetOptions) (estRows, totalRows uint64, err error) {
+	q, err := compileContext(ctx, snap, plan)
+	if err != nil {
+		return 0, 0, err
+	}
+	type partBlocks struct {
+		h      *colstore.Handle
+		blocks int
+	}
+	var plist []partBlocks
+	totalBlocks := 0
+	hasTime := q.opts.MinTime != 0 || q.opts.MaxTime != 0
+	for _, h := range snap.Parts() {
+		lo, hi := h.MetaTimeBounds()
+		if hasTime && (hi < q.opts.MinTime || lo > q.opts.MaxTime) {
+			continue
+		}
+		totalRows += h.Rows
+		if q.filter == nil {
+			continue
+		}
+		if !h.IsOpen() {
+			if _, err := h.EnsureOpen(ctx); err != nil {
+				return 0, 0, err
+			}
+		}
+		nb := h.NumBlocks()
+		if nb > 0 {
+			plist = append(plist, partBlocks{h: h, blocks: nb})
+			totalBlocks += nb
+		}
+	}
+	if q.filter == nil || totalBlocks == 0 {
+		return totalRows, totalRows, nil
+	}
+
+	type sampleRef struct {
+		h  *colstore.Handle
+		bi int
+	}
+	sampleCount := min(totalBlocks, estimateSampleBlocks)
+	samples := make([]sampleRef, 0, sampleCount)
+	locate := func(idx int) sampleRef {
+		for _, pb := range plist {
+			if idx < pb.blocks {
+				return sampleRef{h: pb.h, bi: idx}
+			}
+			idx -= pb.blocks
+		}
+		last := plist[len(plist)-1]
+		return sampleRef{h: last.h, bi: last.blocks - 1}
+	}
+	if sampleCount == totalBlocks {
+		for _, pb := range plist {
+			for bi := 0; bi < pb.blocks; bi++ {
+				samples = append(samples, sampleRef{h: pb.h, bi: bi})
+			}
+		}
+	} else {
+		for i := 0; i < sampleCount; i++ {
+			pos := i * (totalBlocks - 1) / (sampleCount - 1)
+			samples = append(samples, locate(pos))
+		}
+	}
+
+	n, tracked := resolveWorkers(opts.Workers, opts.MaxWorkers)
+	if tracked {
+		defer running.Add(-1)
+	}
+	n = min(n, len(samples), 4)
+	budget := opts.Budget
+	if budget == nil {
+		budget = mem.BudgetFrom(ctx)
+	}
+	op := opts.Op
+	if op == "" {
+		op = "subquery"
+	}
+	x := &execution{ctx: ctx, budget: budget, op: op, q: q, workers: make([]*worker, n)}
+	defer x.release()
+	if x.scanText = opts.ScanText; x.scanText {
+		scan := q.opts
+		scanText(q, &scan)
+	}
+
+	var (
+		nextIdx     atomic.Int64
+		matchedRows atomic.Uint64
+		sampledRows atomic.Uint64
+		firstErr    atomic.Pointer[error]
+		wg          sync.WaitGroup
+	)
+	runWorker := func(id int) {
+		defer wg.Done()
+		w := newWorker(x)
+		x.workers[id] = w
+		b := estimateBlockPool.Get()
+		b.SetContext(ctx)
+		defer estimateBlockPool.Put(b)
+		var localMatch, localSample uint64
+		for {
+			if ctx.Err() != nil || firstErr.Load() != nil {
+				break
+			}
+			i := int(nextIdx.Add(1) - 1)
+			if i >= len(samples) {
+				break
+			}
+			s := samples[i]
+			p, err := s.h.EnsureOpen(ctx)
+			if err != nil {
+				firstErr.CompareAndSwap(nil, &err)
+				break
+			}
+			if err := s.h.OpenBlock(s.bi, b); err != nil {
+				firstErr.CompareAndSwap(nil, &err)
+				break
+			}
+			w.open(p, b)
+			localSample += uint64(w.rows)
+			v, _, err := w.evalBlock()
+			if err != nil {
+				firstErr.CompareAndSwap(nil, &err)
+				break
+			}
+			switch v {
+			case all:
+				localMatch += uint64(w.rows)
+			case some:
+				localMatch += uint64(w.count(&w.sels[0]))
+			}
+		}
+		matchedRows.Add(localMatch)
+		sampledRows.Add(localSample)
+	}
+	wg.Add(n)
+	for id := 0; id < n; id++ {
+		if id == n-1 {
+			runWorker(id)
+		} else {
+			go runWorker(id)
+		}
+	}
+	wg.Wait()
+	if ep := firstErr.Load(); ep != nil {
+		return 0, 0, budget.Check(*ep)
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, 0, budget.Check(err)
+	}
+	sr := sampledRows.Load()
+	mr := matchedRows.Load()
+	if sr == 0 {
+		return 0, totalRows, nil
+	}
+	if sampleCount == totalBlocks {
+		return mr, totalRows, nil
+	}
+	est := uint64(float64(mr) / float64(sr) * float64(totalRows))
+	return min(est, totalRows), totalRows, nil
+}
+
+// ValueSetMatchStats reports the exact distinct-key overlap between a scanned
+// 1-column projection and a frozen string-only ValueSet.
+type ValueSetMatchStats struct {
+	Matched  int64
+	SawNull  bool
+	SawOther bool
+}
+
+// CountValueSetMatches scans plan (a 1-column Project over a Scan) over snap
+// and counts how many distinct string keys in frozen string-only probe appear
+// in plan, using probe's dense IDs 0..probe.StringLen()-1 in a bitset.
+// When requireStringOnly is true, encountering a non-string column in any
+// matching block returns ErrUnsupported so the caller can fall back for
+// cross-type numeric-string coercion. When pruneByProbe is true, probe's
+// token hashes are pushed into the storage scan to skip non-matching blocks.
+func CountValueSetMatches(ctx context.Context, snap *colstore.Snapshot, plan Node, opts ValueSetOptions, probe *ValueSet, requireStringOnly, pruneByProbe bool) (ValueSetMatchStats, error) {
+	if probe == nil || !probe.HasStrings() || probe.HasNumber() || probe.HasBool() || probe.HasOther() || probe.HasNaN() {
+		return ValueSetMatchStats{}, unsupported("count matches requires a frozen string-only value set")
+	}
+	q, err := compileContext(ctx, snap, plan)
+	if err != nil {
+		return ValueSetMatchStats{}, err
+	}
+	if q.agg != nil || len(q.order) != 0 || q.limit != 0 || q.rest || len(q.rowExprs) != 1 {
+		return ValueSetMatchStats{}, unsupported("count matches requires a single-column scan projection")
+	}
+	n, tracked := resolveWorkers(opts.Workers, opts.MaxWorkers)
+	if tracked {
+		defer running.Add(-1)
+	}
+	budget := opts.Budget
+	if budget == nil {
+		budget = mem.BudgetFrom(ctx)
+	}
+	op := opts.Op
+	if op == "" {
+		op = "subquery"
+	}
+
+	strCount := probe.StringLen()
+	words := (strCount + 63) >> 6
+	usePerWorker := int64(words)*8*int64(n) <= 4<<20
+
+	var (
+		workerBits [][]uint64
+		sharedBits []atomic.Uint64
+		bitBytes   int64
+	)
+	if usePerWorker {
+		bitBytes = int64(words) * 8 * int64(n)
+		if budget != nil {
+			if err := budget.Reserve(bitBytes, op); err != nil {
+				return ValueSetMatchStats{}, err
+			}
+			defer budget.Release(bitBytes)
+		}
+		flat := valueSetEntries64.Get(words * n)
+		clear(flat)
+		defer valueSetEntries64.Put(flat)
+		workerBits = make([][]uint64, n)
+		for i := range n {
+			workerBits[i] = flat[i*words : (i+1)*words]
+		}
+	} else {
+		bitBytes = int64(words) * 8
+		if budget != nil {
+			if err := budget.Reserve(bitBytes, op); err != nil {
+				return ValueSetMatchStats{}, err
+			}
+			defer budget.Release(bitBytes)
+		}
+		sharedBits = make([]atomic.Uint64, words)
+	}
+
+	x := &execution{ctx: ctx, budget: budget, op: op, q: q, workers: make([]*worker, n)}
+	defer x.release()
+
+	hexBufs := make([][][2]uint64, n)
+	seenCodes := make([][]uint64, n)
+	sawNull := make([]bool, n)
+	sawOther := make([]bool, n)
+	keyExpr := q.rowExprs[0]
+
+	scan := q.opts
+	scan.Workers = n
+	if opts.Forgetful {
+		scan.Condition = ""
+	}
+	if x.scanText = opts.ScanText; x.scanText {
+		scanText(q, &scan)
+	}
+	if pruneByProbe && keyExpr.op == OpColumn {
+		if hashes := probe.TokenHashes(); len(hashes) > 0 {
+			scan.ColumnTokens = append(scan.ColumnTokens, colstore.ColumnTokens{
+				Path:   q.paths[keyExpr.path],
+				Hashes: hashes,
+				Match:  probe.ContainsBytes,
+				Any:    true,
+			})
+			scan.Condition = ""
+		}
+	}
+	x.condition = scan.Condition
+
+	markID := func(id int, keyID uint32) {
+		wi := keyID >> 6
+		bit := uint64(1) << (keyID & 63)
+		if usePerWorker {
+			workerBits[id][wi] |= bit
+		} else if sharedBits[wi].Load()&bit == 0 {
+			sharedBits[wi].Or(bit)
+		}
+	}
+
+	minHex, maxHex := probe.MinHex(), probe.MaxHex()
+	minKey, maxKey := probe.MinKey(), probe.MaxKey()
+	hasHex := probe.HasHex()
+
+	blockFn := func(id int, p *part.Part, b *part.Block) error {
+		if err := ctx.Err(); err != nil {
+			return budget.Check(err)
+		}
+		if err := budget.Err(); err != nil {
+			return err
+		}
+		w := x.workers[id]
+		if w == nil {
+			w = newWorker(x)
+			x.workers[id] = w
+		}
+		w.open(p, b)
+
+		var idx []uint32
+		rows := w.rows
+		if q.filter != nil {
+			v, _, err := w.evalBlock()
+			if err != nil {
+				return err
+			}
+			switch v {
+			case none:
+				return nil
+			case some:
+				idx = w.toIndexes(&w.sels[0])
+				rows = len(idx)
+				if rows == 0 {
+					return nil
+				}
+			}
+		}
+
+		if keyExpr.op == OpColumn && onlyStringInBlock(w, keyExpr.path, keyExpr.kind) {
+			ref := w.ref(keyExpr.path, vec.KindString)
+			if ref == nil {
+				sawNull[id] = true
+				return nil
+			}
+			if idx == nil {
+				if ref.Count < w.rows {
+					sawNull[id] = true
+				}
+				vals, hasEmpty, ok, err := b.DecodePackedHex16Values(ref, hexBufs[id])
+				if err != nil {
+					return err
+				}
+				if ok {
+					hexBufs[id] = vals
+					if hasEmpty {
+						if keyID, hit := probe.LookupBytes(nil); hit {
+							markID(id, keyID)
+						}
+					}
+					if hasHex {
+						for _, k := range vals {
+							if keyID, hit := probe.LookupHex16(k[0], k[1]); hit {
+								markID(id, keyID)
+							}
+						}
+					}
+					return nil
+				}
+				c, err := w.column(keyExpr.path, vec.KindString)
+				if err != nil || c == nil {
+					return err
+				}
+				switch c.Layout {
+				case vec.Const:
+					if keyID, hit := probe.LookupBytes(c.DictValue(0)); hit {
+						markID(id, keyID)
+					}
+					return nil
+				case vec.Dict:
+					dn := c.DictLen()
+					for code := 0; code < dn; code++ {
+						v := c.DictValue(code)
+						if bytes.Compare(v, minKey) < 0 {
+							continue
+						}
+						if bytes.Compare(v, maxKey) > 0 {
+							break
+						}
+						if keyID, hit := probe.LookupBytes(v); hit {
+							markID(id, keyID)
+						}
+					}
+					return nil
+				default:
+					for r := 0; r < w.rows; r++ {
+						if c.IsValid(r) {
+							if keyID, hit := probe.LookupBytes(c.Bytes(r)); hit {
+								markID(id, keyID)
+							}
+						}
+					}
+					return nil
+				}
+			}
+
+			// Filtered block (idx != nil).
+			slot := keyExpr.path*kindSlots + int(vec.KindString) - 1
+			if w.state[slot] != slotDecoded {
+				ok, err := b.DecodePackedHex16(ref, &w.hexCol)
+				if err != nil {
+					return err
+				}
+				if ok {
+					hc := &w.hexCol
+					switch hc.Layout {
+					case vec.Const:
+						gotVal, gotNull := false, false
+						for _, r := range idx {
+							if hc.IsValid(int(r)) {
+								if !gotVal {
+									gotVal = true
+									if hc.HasEmpty {
+										if keyID, hit := probe.LookupBytes(nil); hit {
+											markID(id, keyID)
+										}
+									} else if hasHex {
+										if keyID, hit := probe.LookupHex16(hc.Values[0][0], hc.Values[0][1]); hit {
+											markID(id, keyID)
+										}
+									}
+								}
+							} else if !gotNull {
+								gotNull = true
+								sawNull[id] = true
+							}
+							if gotVal && gotNull {
+								break
+							}
+						}
+						return nil
+					case vec.Dict:
+						dedup := len(idx) > 64 && len(idx) > len(hc.Values)/2
+						var seen []uint64
+						if dedup {
+							wlen := (len(hc.Values) + 1 + 63) >> 6
+							if cap(seenCodes[id]) < wlen {
+								seenCodes[id] = make([]uint64, wlen)
+							} else {
+								seenCodes[id] = seenCodes[id][:wlen]
+								clear(seenCodes[id])
+							}
+							seen = seenCodes[id]
+						}
+						for _, r := range idx {
+							ri := int(r)
+							if !hc.IsValid(ri) {
+								sawNull[id] = true
+								continue
+							}
+							code := hc.Code(ri)
+							if dedup {
+								wi := code >> 6
+								bit := uint64(1) << (uint(code) & 63)
+								if seen[wi]&bit != 0 {
+									continue
+								}
+								seen[wi] |= bit
+							}
+							if hc.HasEmpty {
+								if code == 0 {
+									if keyID, hit := probe.LookupBytes(nil); hit {
+										markID(id, keyID)
+									}
+								} else if hasHex {
+									k := hc.Values[code-1]
+									if part.CompareHex16(k, minHex) >= 0 && part.CompareHex16(k, maxHex) <= 0 {
+										if keyID, hit := probe.LookupHex16(k[0], k[1]); hit {
+											markID(id, keyID)
+										}
+									}
+								}
+							} else if hasHex {
+								k := hc.Values[code]
+								if part.CompareHex16(k, minHex) >= 0 && part.CompareHex16(k, maxHex) <= 0 {
+									if keyID, hit := probe.LookupHex16(k[0], k[1]); hit {
+										markID(id, keyID)
+									}
+								}
+							}
+						}
+						return nil
+					default:
+						for _, r := range idx {
+							ri := int(r)
+							if !hc.IsValid(ri) {
+								sawNull[id] = true
+								continue
+							}
+							if hc.Empty != nil && hc.Empty.Get(ri) {
+								if keyID, hit := probe.LookupBytes(nil); hit {
+									markID(id, keyID)
+								}
+							} else if hasHex {
+								k := hc.Values[ri]
+								if keyID, hit := probe.LookupHex16(k[0], k[1]); hit {
+									markID(id, keyID)
+								}
+							}
+						}
+						return nil
+					}
+				}
+			}
+
+			c, err := w.column(keyExpr.path, vec.KindString)
+			if err != nil {
+				return err
+			}
+			if c != nil && c.Layout == vec.Dict && len(idx) > 64 && len(idx) > c.DictLen()/2 {
+				wlen := (c.DictLen() + 63) >> 6
+				if cap(seenCodes[id]) < wlen {
+					seenCodes[id] = make([]uint64, wlen)
+				} else {
+					seenCodes[id] = seenCodes[id][:wlen]
+					clear(seenCodes[id])
+				}
+				seen := seenCodes[id]
+				for _, r := range idx {
+					ri := int(r)
+					if !c.IsValid(ri) {
+						sawNull[id] = true
+						continue
+					}
+					code := c.Code(ri)
+					wi := code >> 6
+					bit := uint64(1) << (uint(code) & 63)
+					if seen[wi]&bit != 0 {
+						continue
+					}
+					seen[wi] |= bit
+					if keyID, hit := probe.LookupBytes(c.DictValue(code)); hit {
+						markID(id, keyID)
+					}
+				}
+				return nil
+			}
+			for _, r := range idx {
+				ri := int(r)
+				if c == nil || !c.IsValid(ri) {
+					sawNull[id] = true
+					continue
+				}
+				if keyID, hit := probe.LookupBytes(c.Bytes(ri)); hit {
+					markID(id, keyID)
+				}
+			}
+			return nil
+		}
+
+		if requireStringOnly {
+			return unsupported("mixed-kind block requires full value set evaluation")
+		}
+		o, err := w.operand(keyExpr, rows, idx)
+		if err != nil {
+			return err
+		}
+		for j := 0; j < rows; j++ {
+			r := j
+			if idx != nil && !o.dense {
+				r = int(idx[j])
+			}
+			v := o.at(r)
+			switch {
+			case v.IsNull():
+				sawNull[id] = true
+			case v.Kind == vec.KindString:
+				if keyID, hit := probe.LookupBytes(v.Bytes); hit {
+					markID(id, keyID)
+				}
+			default:
+				sawOther[id] = true
+			}
+		}
+		return nil
+	}
+
+	if _, err := snap.Scan(ctx, scan, blockFn); err != nil {
+		return ValueSetMatchStats{}, budget.Check(err)
+	}
+	var out ValueSetMatchStats
+	for id := range n {
+		if sawNull[id] {
+			out.SawNull = true
+		}
+		if sawOther[id] {
+			out.SawOther = true
+		}
+	}
+	if usePerWorker {
+		for w := 0; w < words; w++ {
+			var acc uint64
+			for id := range n {
+				acc |= workerBits[id][w]
+			}
+			out.Matched += int64(bits.OnesCount64(acc))
+		}
+	} else {
+		for w := 0; w < words; w++ {
+			out.Matched += int64(bits.OnesCount64(sharedBits[w].Load()))
+		}
+	}
+	return out, nil
 }

@@ -1991,7 +1991,7 @@ func (t *translator) pred(e ir.Expr, not, twoValued bool) (*exec.Expr, error) {
 
 		return exec.Or(any...), nil
 	case *ir.InSet:
-		return t.inSet(e.X, e.Set, e.Not != not, twoValued)
+		return t.inSet(e.X, e.Set, e.Not != not, e.Mode, twoValued)
 	case *ir.Search:
 		p, err := t.search(e)
 		if err != nil || !not {

@@ -31,6 +31,8 @@ type rule struct {
 
 var rules = [...]rule{
 	{"fold-constants", foldConstants},
+	{"push-filter-below-dedup", pushFilterBelowDedup},
+	{"dedup-count-to-dc", dedupCountToDC},
 	{"merge-filters", mergeFilters},
 	{"remove-true-filter", removeTrueFilter},
 	{"prune-scan", pruneScan},
@@ -165,6 +167,104 @@ func mergeFilters(n ir.Node, _ *Options) (ir.Node, bool) {
 		return n, false
 	}
 	return &ir.Filter{Input: inner.Input, Cond: ir.And(inner.Cond, f.Cond)}, true
+}
+
+// pushFilterBelowDedup moves deterministic conjuncts that depend only on a
+// non-consecutive Dedup's key columns below the Dedup. Every row sharing a
+// key evaluates those conjuncts identically, so filtering before dedup keeps
+// the exact same winners while letting storage filters and columnar dedup run.
+func pushFilterBelowDedup(n ir.Node, _ *Options) (ir.Node, bool) {
+	f, ok := n.(*ir.Filter)
+	if !ok {
+		return n, false
+	}
+	d, ok := f.Input.(*ir.Dedup)
+	if !ok || d.Consecutive || d.Count < 1 || len(d.Keys) == 0 {
+		return n, false
+	}
+	keyNames := make(map[string]bool, len(d.Keys))
+	for _, k := range d.Keys {
+		ref, isRef := k.(*ir.FieldRef)
+		if !isRef {
+			return n, false
+		}
+		keyNames[ref.Name] = true
+	}
+	var push, keep []ir.Expr
+	for _, c := range ir.AppendConjuncts(nil, f.Cond) {
+		if canPushBelowDedup(c, keyNames) {
+			push = append(push, c)
+		} else {
+			keep = append(keep, c)
+		}
+	}
+	if len(push) == 0 {
+		return n, false
+	}
+	nd := *d
+	nd.Input = &ir.Filter{Input: d.Input, Cond: ir.And(push...)}
+	if len(keep) == 0 {
+		return &nd, true
+	}
+	return &ir.Filter{Input: &nd, Cond: ir.And(keep...)}, true
+}
+
+func canPushBelowDedup(e ir.Expr, keyNames map[string]bool) bool {
+	ok := true
+	ir.WalkExpr(e, func(x ir.Expr) bool {
+		switch v := x.(type) {
+		case *ir.FieldRef:
+			if !keyNames[v.Name] {
+				ok = false
+			}
+		case *ir.Search:
+			if v.Field == "" || !keyNames[v.Field] {
+				ok = false
+			}
+		case *ir.Call:
+			if v.Func != nil && v.Func.Volatile {
+				ok = false
+			}
+		}
+		return ok
+	})
+	return ok
+}
+
+// dedupCountToDC rewrites an ungrouped count() over a single-key, count=1,
+// drop-nulls, non-consecutive Dedup into distinct_count(key) so the columnar
+// executor runs it in one pass without materializing deduplicated rows.
+func dedupCountToDC(n ir.Node, _ *Options) (ir.Node, bool) {
+	agg, ok := n.(*ir.Aggregate)
+	if !ok || len(agg.Groups) != 0 || len(agg.Aggs) == 0 {
+		return n, false
+	}
+	d, ok := agg.Input.(*ir.Dedup)
+	if !ok || d.Count != 1 || d.Consecutive || d.Nulls != ir.DedupDropNulls || len(d.Keys) != 1 {
+		return n, false
+	}
+	key := d.Keys[0]
+	keyStr := key.String()
+	for _, a := range agg.Aggs {
+		if a.Agg == nil || a.Agg.Func == nil || a.Agg.Func.Name != "count" || a.Agg.Filter != nil {
+			return n, false
+		}
+		if len(a.Agg.Args) > 1 {
+			return n, false
+		}
+		if len(a.Agg.Args) == 1 && a.Agg.Args[0].String() != keyStr {
+			return n, false
+		}
+	}
+	dcFunc := ir.MustFunc("distinct_count")
+	aggs := make([]ir.NamedAgg, len(agg.Aggs))
+	for i, a := range agg.Aggs {
+		aggs[i] = ir.NamedAgg{
+			Name: a.Name,
+			Agg:  &ir.AggCall{Func: dcFunc, Args: []ir.Expr{key}, T: ir.Int},
+		}
+	}
+	return &ir.Aggregate{Input: d.Input, Aggs: aggs}, true
 }
 
 func removeTrueFilter(n ir.Node, _ *Options) (ir.Node, bool) {

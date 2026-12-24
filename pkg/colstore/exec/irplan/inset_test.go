@@ -69,7 +69,7 @@ func TestInSetMatchesComparisons(t *testing.T) {
 		for _, not := range []bool{false, true} {
 			for _, twoValued := range []bool{false, true} {
 				tr := newTranslator(Options{})
-				gotExpr, err := tr.inSet(x, vs, not, twoValued)
+				gotExpr, err := tr.inSet(x, vs, not, ir.InSetSQL, twoValued)
 				if err != nil {
 					t.Fatalf("%s not=%v tv=%v: %v", name, not, twoValued, err)
 				}
@@ -106,6 +106,39 @@ func TestInSetMatchesComparisons(t *testing.T) {
 						got, want := gotRow.Value(oneField(p)), refRow.Value(oneField(p))
 						if fmt.Sprint(got.Kind, got.Bool) != fmt.Sprint(want.Kind, want.Bool) {
 							t.Errorf("%s not=%v tv=false probe=(%v %q %v %v): got (%v %v), want (%v %v)", name, not, p.Kind, p.Bytes, p.Int, p.Float, got.Kind, got.Bool, want.Kind, want.Bool)
+						}
+					}
+				}
+			}
+		}
+
+		// Also verify InSetExists (two-valued IR =) and InSetKey (exec.AppendKey).
+		for _, mode := range []ir.InSetMode{ir.InSetExists, ir.InSetKey} {
+			for _, not := range []bool{false, true} {
+				for _, twoValued := range []bool{false, true} {
+					tr := newTranslator(Options{})
+					gotExpr, err := tr.inSet(x, vs, not, mode, twoValued)
+					if err != nil {
+						t.Fatalf("%s mode=%v not=%v tv=%v: %v", name, mode, not, twoValued, err)
+					}
+					gotRow := exec.NewRowExpr(gotExpr)
+					for _, p := range probes {
+						var wantHit bool
+						if mode == ir.InSetExists {
+							wantHit, _ = vs.Holds(p)
+						} else {
+							wantHit = vs.HoldsKey(p)
+						}
+						want := wantHit != not
+						if twoValued {
+							if got := gotRow.True(oneField(p)); got != want {
+								t.Errorf("%s mode=%v not=%v tv=true probe=(%v %q %v %v): got %v, want %v", name, mode, not, p.Kind, p.Bytes, p.Int, p.Float, got, want)
+							}
+						} else {
+							got := gotRow.Value(oneField(p))
+							if got.Kind != vec.KindBool || got.Bool != want {
+								t.Errorf("%s mode=%v not=%v tv=false probe=(%v %q %v %v): got (%v %v), want (bool %v)", name, mode, not, p.Kind, p.Bytes, p.Int, p.Float, got.Kind, got.Bool, want)
+							}
 						}
 					}
 				}

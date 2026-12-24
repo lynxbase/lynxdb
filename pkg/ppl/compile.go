@@ -9,6 +9,7 @@
 package ppl
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/lynxbase/lynxdb/pkg/ir"
@@ -68,8 +69,47 @@ type compiler struct {
 }
 
 type enclosing struct {
-	st   *pipe
-	next *enclosing
+	st     *pipe
+	schema ir.Schema
+	corr   *corrScope
+	next   *enclosing
+}
+
+// corrPair records one outer = inner equality extracted from a correlated
+// EXISTS subquery.
+type corrPair struct {
+	outer ir.Expr
+	inner ir.Expr
+	col   string // column name once materialized through later commands
+}
+
+// corrScope tracks equality correlations extracted while compiling the
+// immediate pipeline of an EXISTS subquery.
+type corrScope struct {
+	outer        *enclosing
+	pairs        []corrPair
+	hasCorr      bool
+	materialized bool
+	inPipeline   bool
+}
+
+func (c *compiler) activeCorr() *corrScope {
+	if c.outer != nil && c.outer.corr != nil && c.outer.corr.inPipeline {
+		return c.outer.corr
+	}
+	return nil
+}
+
+// suspendCorr temporarily marks any active correlation scope as outside its
+// direct pipeline (for sub-pipelines such as join, union, append, or nested
+// subqueries) and returns a restore function.
+func (c *compiler) suspendCorr() func() {
+	if c.outer == nil || c.outer.corr == nil || !c.outer.corr.inPipeline {
+		return func() {}
+	}
+	cs := c.outer.corr
+	cs.inPipeline = false
+	return func() { cs.inPipeline = true }
 }
 
 func (c *compiler) noteSource(name string) {
@@ -89,6 +129,11 @@ type pipe struct {
 	origin ir.Node
 	// aliases maps join and source aliases to their qualifier.
 	aliases map[string]bool
+	// sourceAliases maps table aliases declared by "source = ... as <alias>".
+	sourceAliases map[string]bool
+	// joinQualifiers maps join side aliases whose qualified columns ("a.col")
+	// exist directly in the output rows of a non-semi/anti join.
+	joinQualifiers map[string]bool
 	// sch is the output schema of schNode, an earlier value of node.
 	sch     ir.Schema
 	schNode ir.Node
@@ -128,16 +173,31 @@ func deriveSchema(n, known ir.Node, s ir.Schema) ir.Schema {
 }
 
 func (c *compiler) pipeline(pl *ast.Pipeline) (ir.Node, error) {
+	return c.pipelineWithCorr(pl, nil)
+}
+
+func (c *compiler) pipelineWithCorr(pl *ast.Pipeline, cs *corrScope) (ir.Node, error) {
+	defer c.suspendCorr()()
 	st, err := c.sourceCommand(pl.Commands[0])
 	if err != nil {
 		return nil, err
 	}
 	enclosing := c.st
 	c.st = st
+	if cs != nil {
+		cs.inPipeline = true
+	}
 	for _, cmd := range pl.Commands[1:] {
 		if err := c.command(st, cmd); err != nil {
+			if cs != nil {
+				cs.inPipeline = false
+			}
+			c.st = enclosing
 			return nil, err
 		}
+	}
+	if cs != nil {
+		cs.inPipeline = false
 	}
 	c.st = enclosing
 	return st.node, nil
@@ -145,16 +205,54 @@ func (c *compiler) pipeline(pl *ast.Pipeline) (ir.Node, error) {
 
 // commands applies commands without a source command to an existing input.
 func (c *compiler) commands(input ir.Node, origin ir.Node, cmds []ast.Command) (ir.Node, error) {
+	defer c.suspendCorr()()
 	st := &pipe{node: input, origin: origin}
 	enclosing := c.st
 	c.st = st
 	for _, cmd := range cmds {
 		if err := c.command(st, cmd); err != nil {
+			c.st = enclosing
 			return nil, err
 		}
 	}
 	c.st = enclosing
 	return st.node, nil
+}
+
+// stripSelfQualifier strips a leading "<alias>." or "<source>." prefix from
+// name when it qualifies the current pipeline's source and is not a real
+// join-qualified column.
+func (c *compiler) stripSelfQualifier(name string, s ir.Schema) string {
+	if c == nil || c.st == nil {
+		return name
+	}
+	dot := strings.IndexByte(name, '.')
+	if dot <= 0 || dot == len(name)-1 {
+		return name
+	}
+	prefix, rest := name[:dot], name[dot+1:]
+	if c.st.joinQualifiers[prefix] {
+		return name
+	}
+	if !s.Open {
+		if _, ok := s.Lookup(name); ok {
+			return name
+		}
+	}
+	if c.st.sourceAliases[prefix] || slices.Contains(sourceNames(c.st.origin), prefix) {
+		return rest
+	}
+	return name
+}
+
+// resolveField resolves f against s, stripping the current pipeline's own
+// source alias or source name qualifier when present.
+func (c *compiler) resolveField(f *ast.Field, s ir.Schema) (*ir.FieldRef, error) {
+	name := f.Name()
+	if len(f.Parts) > 1 {
+		name = c.stripSelfQualifier(name, s)
+	}
+	return resolveName(f, name, s)
 }
 
 // EventSchema is the schema of events read from a source: the time and raw

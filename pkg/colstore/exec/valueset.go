@@ -54,8 +54,9 @@ const (
 var ErrValueSetTooLarge = errors.New("exec: value set exceeds cardinality threshold")
 
 var (
-	valueSetSlots32   mem.Sized[uint32]
-	valueSetEntries64 mem.Sized[uint64]
+	valueSetSlots32    mem.Sized[uint32]
+	valueSetEntries64  mem.Sized[uint64]
+	valueSetWriterPool = sync.Pool{New: func() any { return new(ValueSetWriter) }}
 )
 
 // ValueSet holds the distinct scalar values of an IN subquery in 64
@@ -130,6 +131,9 @@ type hexShard struct {
 	maxHex  [2]uint64
 	charged int64
 	bytes   int64
+	// Pad to 128 bytes (power of two) to avoid false sharing between adjacent
+	// shard mutexes and turn shard indexing into a single bit shift.
+	_ [16]byte
 }
 
 type genShard struct {
@@ -728,11 +732,38 @@ type genItem struct {
 	hash uint64
 }
 
-// NewWriter returns a per-goroutine batched writer targeting s. When maxKeys >
-// 0, flushes fail with ErrValueSetTooLarge once distinct string keys exceed
-// maxKeys. Call Flush before Freeze.
+// NewWriter returns a pooled per-goroutine batched writer targeting s. When
+// maxKeys > 0, flushes fail with ErrValueSetTooLarge once distinct string keys
+// exceed maxKeys. Call Flush before Freeze and Release when done.
 func (s *ValueSet) NewWriter(ctx context.Context, maxKeys int) *ValueSetWriter {
-	return &ValueSetWriter{s: s, ctx: ctx, maxKeys: maxKeys}
+	w := valueSetWriterPool.Get().(*ValueSetWriter)
+	w.s = s
+	w.ctx = ctx
+	w.maxKeys = maxKeys
+	clear(w.hexCount[:])
+	clear(w.genCount[:])
+	w.genData = w.genData[:0]
+	w.genTotal = 0
+	w.hasNull = false
+	w.hasEmpty = false
+	w.hasNonNumeric = false
+	return w
+}
+
+// Release returns w to the pool. Safe to call on a nil receiver.
+func (w *ValueSetWriter) Release() {
+	if w == nil {
+		return
+	}
+	w.s = nil
+	w.ctx = nil
+	w.maxKeys = 0
+	if cap(w.genData) > 64<<10 {
+		w.genData = nil
+	} else {
+		w.genData = w.genData[:0]
+	}
+	valueSetWriterPool.Put(w)
 }
 
 // AddHex16 buffers a packed 16-byte lowercase hex key.
@@ -1118,7 +1149,7 @@ func (s *ValueSet) Freeze(ctx context.Context) error {
 }
 
 func (s *ValueSet) buildTokenHashes(ctx context.Context) error {
-	hashes := make([]uint64, 0, s.strCount)
+	hashes := valueSetEntries64.Get(s.strCount)[:0]
 	var tmp [8]uint64
 	checked := 0
 	for i := range s.hexShards {
@@ -1126,17 +1157,15 @@ func (s *ValueSet) buildTokenHashes(ctx context.Context) error {
 		for localID := uint32(0); localID < sh.count; localID++ {
 			if checked&1023 == 0 && ctx != nil {
 				if err := ctx.Err(); err != nil {
+					valueSetEntries64.Put(hashes)
 					return s.budget.Check(err)
 				}
 			}
 			checked++
 			lo, hi := sh.keyAt(localID)
 			arr := part.FormatHex32Array(lo, hi)
-			hs := tokenfilter.AppendHashesLongestFirst(tmp[:0], arr[:])
-			if len(hs) == 0 {
-				return nil
-			}
-			hashes = append(hashes, hs[0])
+			tokHash, _, _ := tokenfilter.HashSingleASCIIToken(arr[:])
+			hashes = append(hashes, tokHash)
 		}
 	}
 	if s.genShards != nil {
@@ -1145,12 +1174,14 @@ func (s *ValueSet) buildTokenHashes(ctx context.Context) error {
 			for localID := uint32(0); localID < sh.count; localID++ {
 				if checked&1023 == 0 && ctx != nil {
 					if err := ctx.Err(); err != nil {
+						valueSetEntries64.Put(hashes)
 						return s.budget.Check(err)
 					}
 				}
 				checked++
 				hs := tokenfilter.AppendHashesLongestFirst(tmp[:0], sh.keyAt(localID))
 				if len(hs) == 0 {
+					valueSetEntries64.Put(hashes)
 					return nil
 				}
 				hashes = append(hashes, hs[0])
@@ -1162,6 +1193,7 @@ func (s *ValueSet) buildTokenHashes(ctx context.Context) error {
 	need := int64(cap(hashes)) * 8
 	if s.budget != nil && need > 0 {
 		if err := s.budget.Reserve(need, s.op); err != nil {
+			valueSetEntries64.Put(hashes)
 			return err
 		}
 		s.tokenCharged = need
@@ -1195,6 +1227,7 @@ func (s *ValueSet) LookupHex16(lo, hi uint64) (uint32, bool) {
 			localID := (slot & slotIDMask) - 1
 			p := pages[localID>>hexPageShift]
 			off := (localID & hexPageMask) << 1
+			_ = p[off+1]
 			if p[off] == lo && p[off+1] == hi {
 				return sh.baseID + localID, true
 			}
@@ -1224,6 +1257,7 @@ func (s *ValueSet) ContainsHex16(lo, hi uint64) bool {
 			localID := (slot & slotIDMask) - 1
 			p := pages[localID>>hexPageShift]
 			off := (localID & hexPageMask) << 1
+			_ = p[off+1]
 			if p[off] == lo && p[off+1] == hi {
 				return true
 			}
@@ -1354,6 +1388,39 @@ func (s *ValueSet) Holds(v Value) (is, known bool) {
 
 	return false, !unknown
 }
+
+// HoldsKey reports whether s holds v under join-key semantics matching
+// exec.AppendKey: strings match strings, integers equal whole floats, NaN
+// matches NaN, booleans match booleans, and NULL/missing/variant never match.
+func (s *ValueSet) HoldsKey(v Value) bool {
+	if s == nil {
+		return false
+	}
+	switch v.Kind {
+	case vec.KindString:
+		return s.ContainsBytes(v.Bytes)
+	case vec.KindInt:
+		return s.numbers.HasInt(v.Int)
+	case vec.KindFloat:
+		if v.Float != v.Float {
+			return s.hasNaN
+		}
+		return s.numbers.HasFloat(v.Float)
+	case vec.KindBool:
+		if !s.hasBool {
+			return false
+		}
+		if v.Bool {
+			return s.bools[1]
+		}
+		return s.bools[0]
+	default:
+		return false
+	}
+}
+
+// HasNaN reports whether s saw at least one NaN float value.
+func (s *ValueSet) HasNaN() bool { return s != nil && s.hasNaN }
 
 // AllKeys returns copies of all string keys in s, sorted ascending. Intended
 // for small sets (e.g. <= maxTestLeaves for exact sort-key pushdown).
@@ -1595,8 +1662,11 @@ func (s *ValueSet) Release() {
 		releaseTotal += s.arenaBytes + s.metaCharged + s.tokenCharged
 		s.budget.Release(releaseTotal)
 	}
+	if s.tokenHashes != nil {
+		valueSetEntries64.Put(s.tokenHashes)
+		s.tokenHashes = nil
+	}
 	s.arenaBytes = 0
 	s.metaCharged, s.tokenCharged, s.extraBytes = 0, 0, 0
-	s.tokenHashes = nil
 	s.texts, s.numbers = nil, nil
 }

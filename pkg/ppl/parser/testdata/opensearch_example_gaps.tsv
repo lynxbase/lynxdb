@@ -6,9 +6,6 @@ compile	source=people | eval some_field = 'x' | fields some_field | head 1 | mve
 parse	source = outer a in [ source = inner | fields b ]	the official grammar has no subqueries inside search expressions; use where
 parse	source = outer a not in [ source = inner | fields b ]	the official grammar has no subqueries inside search expressions; use where
 parse	source = table1 | inner join left = l right = r on l.a = r.a AND r.a in [ source = inner | fields d ] | fields l.a, r.a, b, c	the join has no right-side dataset after its condition
-parse	source = outer exists [ source = inner | where a = c ]	the official grammar has no subqueries inside search expressions; use where
-parse	source = outer not exists [ source = inner | where a = c ]	the official grammar has no subqueries inside search expressions; use where
-parse	source = table as t1 exists [ source = table as t2 | where t1.a = t2.a ]	the official grammar has no subqueries inside search expressions; use where
 parse	source = outer a > [ source = inner | stats min(c) ] | fields a	the official grammar has no subqueries inside search expressions; use where
 parse	source = outer a = [ source = inner | where b = d | stats max(c) ]	the official grammar has no subqueries inside search expressions; use where
 parse	source = outer [ source = inner | where outer.b = inner.d OR inner.d = 1 | stats count() ] > 0 | fields a	the official grammar has no subqueries inside search expressions; use where

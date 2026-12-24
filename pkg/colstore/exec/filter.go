@@ -1454,8 +1454,7 @@ func (w *worker) evalAnd(p *pred, depth int, have bool) (verdict, error) {
 					case OpIn:
 						used, err = w.inSelected(sp, acc)
 					case OpInSet:
-						// Selected-row probing for OpInSet stays on evalStr /
-						// evalHex16InSet; packed selected-row probing is #284.
+						used, err = w.inSetSelected(sp, acc, false)
 					default:
 						if acc.kind != selMask && w.toSparseList(acc, w.rows/4) {
 							if (sp.op == OpEq || sp.op == OpNe) && sp.lit.Kind == vec.KindString && len(sp.lit.Bytes) == 0 {
@@ -1471,6 +1470,16 @@ func (w *worker) evalAnd(p *pred, depth int, have bool) (verdict, error) {
 					}
 					if used {
 						continue
+					}
+				} else if a.kind == predNot && !a.within && len(a.args) == 1 {
+					if sp := w.openStrPred(a.args[0]); sp != nil && sp.op == OpInSet && !sp.not {
+						used, err := w.inSetSelected(sp, acc, true)
+						if err != nil || used && len(acc.list) == 0 {
+							return none, err
+						}
+						if used {
+							continue
+						}
 					}
 				}
 			}
@@ -1745,6 +1754,204 @@ func (w *worker) inSelected(p *pred, s *selection) (bool, error) {
 
 		return ok
 	})
+}
+
+// inSetSelected refines a sparse ascending selection s in place against OpInSet
+// (or NOT(OpInSet) when negateAll is true, which retains NULL/missing/non-string
+// rows). It probes packed 16-byte lowercase hex columns directly without
+// expanding 32-byte strings or writing a full-block mask.
+func (w *worker) inSetSelected(p *pred, s *selection, negateAll bool) (bool, error) {
+	if !w.toSparseList(s, w.rows/4) {
+		return false, nil
+	}
+	if len(s.list) == 0 {
+		return true, nil
+	}
+	vs := p.vset
+	neg := p.not || negateAll
+	if w.shared == nil {
+		ref := w.ref(p.path, vec.KindString)
+		if ref == nil {
+			if !negateAll {
+				s.list = s.list[:0]
+			}
+
+			return true, nil
+		}
+		slot := p.path*kindSlots + int(vec.KindString) - 1
+		if w.state[slot] != slotDecoded && !ref.Const() {
+			ok, err := w.b.DecodePackedHex16(ref, &w.hexCol)
+			if err != nil {
+				return false, err
+			}
+			if ok {
+				w.decoded = true
+				hc := &w.hexCol
+				out := s.list[:0]
+				switch hc.Layout {
+				case vec.Const:
+					var hit bool
+					if hc.HasEmpty {
+						hit = vs.ContainsEmpty()
+					} else {
+						hit = vs.ContainsHex16(hc.Values[0][0], hc.Values[0][1])
+					}
+					matchVal := hit != neg
+					if hc.Valid == nil {
+						if !matchVal {
+							s.list = s.list[:0]
+						}
+
+						return true, nil
+					}
+					for _, r := range s.list {
+						if hc.Valid.Get(int(r)) {
+							if matchVal {
+								out = append(out, r)
+							}
+						} else if negateAll {
+							out = append(out, r)
+						}
+					}
+					s.list = out
+
+					return true, nil
+				case vec.Dict:
+					if len(s.list) <= len(hc.Values) {
+						for _, r := range s.list {
+							ri := int(r)
+							if !hc.IsValid(ri) {
+								if negateAll {
+									out = append(out, r)
+								}
+
+								continue
+							}
+							code := hc.Code(ri)
+							var hit bool
+							if hc.HasEmpty {
+								if code == 0 {
+									hit = vs.ContainsEmpty()
+								} else {
+									k := hc.Values[code-1]
+									hit = vs.ContainsHex16(k[0], k[1])
+								}
+							} else {
+								k := hc.Values[code]
+								hit = vs.ContainsHex16(k[0], k[1])
+							}
+							if hit != neg {
+								out = append(out, r)
+							}
+						}
+						s.list = out
+
+						return true, nil
+					}
+					off := 0
+					if hc.HasEmpty {
+						off = 1
+					}
+					n := len(hc.Values) + off
+					w.table = sized(w.table, max(n, 256))
+					table := w.table
+					clear(table[:n])
+					if hc.HasEmpty && (vs.ContainsEmpty() != neg) {
+						table[0] = 1
+					}
+					if !vs.HasHex() {
+						if neg {
+							for j := range hc.Values {
+								table[j+off] = 1
+							}
+						}
+					} else {
+						minHex, maxHex := vs.MinHex(), vs.MaxHex()
+						for j, k := range hc.Values {
+							var hit bool
+							if part.CompareHex16(k, minHex) >= 0 {
+								if part.CompareHex16(k, maxHex) > 0 {
+									if neg {
+										for rem := j; rem < len(hc.Values); rem++ {
+											table[rem+off] = 1
+										}
+									}
+
+									break
+								}
+								hit = vs.ContainsHex16(k[0], k[1])
+							}
+							if hit != neg {
+								table[j+off] = 1
+							}
+						}
+					}
+					for _, r := range s.list {
+						ri := int(r)
+						if !hc.IsValid(ri) {
+							if negateAll {
+								out = append(out, r)
+							}
+
+							continue
+						}
+						if table[hc.Code(ri)] != 0 {
+							out = append(out, r)
+						}
+					}
+					s.list = out
+
+					return true, nil
+				default:
+					for _, r := range s.list {
+						ri := int(r)
+						if !hc.IsValid(ri) {
+							if negateAll {
+								out = append(out, r)
+							}
+
+							continue
+						}
+						var hit bool
+						if hc.Empty != nil && hc.Empty.Get(ri) {
+							hit = vs.ContainsEmpty()
+						} else {
+							k := hc.Values[ri]
+							hit = vs.ContainsHex16(k[0], k[1])
+						}
+						if hit != neg {
+							out = append(out, r)
+						}
+					}
+					s.list = out
+
+					return true, nil
+				}
+			}
+		}
+	}
+	if !negateAll {
+		return w.filterSelectedStrings(p.path, s, func(v []byte) bool {
+			return vs.ContainsBytes(v) != p.not
+		})
+	}
+	c, err := w.column(p.path, vec.KindString)
+	if err != nil {
+		return false, err
+	}
+	if c == nil {
+		return true, nil
+	}
+	out := s.list[:0]
+	for _, r := range s.list {
+		ri := int(r)
+		if !c.IsValid(ri) || !vs.ContainsBytes(c.Bytes(ri)) {
+			out = append(out, r)
+		}
+	}
+	s.list = out
+
+	return true, nil
 }
 
 // filterSelectedStrings refines an ascending listed selection s in place
