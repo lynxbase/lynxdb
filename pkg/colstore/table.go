@@ -77,10 +77,10 @@ func (h *Handle) EnsureOpen(ctx context.Context) (*part.Part, error) {
 }
 
 func (h *Handle) ensureOpenSlow(ctx context.Context) (*part.Part, error) {
-	if h.Part != nil {
-		return h.Part, nil
-	}
 	if h.lazyOpen == nil {
+		if p := h.opened.Load(); p != nil {
+			return p, nil
+		}
 		return nil, part.ErrCorrupt
 	}
 	h.lazyMu.Lock()
@@ -101,7 +101,7 @@ func (h *Handle) ensureOpenSlow(ctx context.Context) (*part.Part, error) {
 // IsOpen reports whether h already holds an opened *part.Part without triggering
 // lazy remote I/O.
 func (h *Handle) IsOpen() bool {
-	return h.Part != nil || h.opened.Load() != nil
+	return h.opened.Load() != nil
 }
 
 // MetaRows returns the part's row count from the opened Part or manifest Entry.
