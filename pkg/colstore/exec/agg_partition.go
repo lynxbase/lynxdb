@@ -295,6 +295,14 @@ func (a *aggWorker) stage(h uint64, tag byte, tagged bool, key []byte, words []i
 			a.spillStagedToDisk()
 			return
 		}
+		// Avoid allocating 1<<partBits in-RAM groupPartition ByteTables when
+		// their combined baseline footprint exceeds SoftLimit/2; let staged
+		// keep buffering until ShouldSpill() triggers disk spill instead.
+		if x.spill != nil && x.budget != nil {
+			if soft := x.budget.SoftLimit(); soft > 0 && int64(1<<x.partBits)*partitionBaseBytes > soft/2 {
+				return
+			}
+		}
 		a.unstage()
 	}
 }

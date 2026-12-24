@@ -1985,6 +1985,7 @@ components:
             blocks_matched: {type: integer}
             rows_matched: {type: integer}
             held_bytes: {type: integer}
+            spilled_bytes: {type: integer}
             ordered:
               type: boolean
               description: The groups were aggregated in sort key order

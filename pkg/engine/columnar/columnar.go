@@ -26,6 +26,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/event"
 	"github.com/lynxbase/lynxdb/pkg/ir"
 	"github.com/lynxbase/lynxdb/pkg/mem"
+	"github.com/lynxbase/lynxdb/pkg/spill"
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
 
@@ -314,6 +315,7 @@ func (r *run) columnar(n ir.Node, root bool) (*pushed, error) {
 		Workers:       r.opts.Workers,
 		MaxWorkers:    r.opts.MaxWorkers,
 		Budget:        r.budget,
+		Spill:         spill.StoreFrom(r.ctx),
 		ResultCache:   r.opts.ResultCache,
 		ResultScope:   r.opts.ResultScope,
 		NoResultReuse: r.opts.NoCache,

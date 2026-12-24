@@ -16,6 +16,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/objstore"
 	"github.com/lynxbase/lynxdb/pkg/ppl"
 	"github.com/lynxbase/lynxdb/pkg/query"
+	"github.com/lynxbase/lynxdb/pkg/spill"
 	"github.com/lynxbase/lynxdb/pkg/timerange"
 )
 
@@ -161,6 +162,8 @@ func queryErrorCode(err error) (ErrorCode, int) {
 		return ErrCodeQueryTimeout, http.StatusUnprocessableEntity
 	case errors.As(err, &me):
 		return ErrCodeQueryMemoryLimit, http.StatusUnprocessableEntity
+	case errors.Is(err, spill.ErrSpillDiskFull):
+		return ErrCodeSpillDiskFull, http.StatusUnprocessableEntity
 	case errors.As(err, &ue):
 		return ErrCodeUnsupportedFeature, http.StatusUnprocessableEntity
 	case errors.Is(err, database.ErrTooManyQueries):
@@ -210,6 +213,8 @@ func queryErrorMessage(code ErrorCode, err error, restricted bool) string {
 				return "restricted query exceeded query.max_total_memory"
 			}
 			return "restricted query exceeded query.max_memory"
+		case ErrCodeSpillDiskFull:
+			return "restricted query exceeded storage.max_spill_bytes"
 		}
 	}
 	return err.Error()
