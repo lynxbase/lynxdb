@@ -140,6 +140,7 @@ func NewRootCmd(opts ...AppOption) *cobra.Command {
 		newPartitionsCmd(),
 		newQueryCmd(),
 		newRestoreCmd(),
+		newSQLCmd(),
 		newServerCmd(app),
 		newStatusCmd(),
 		newVersionCmd(),

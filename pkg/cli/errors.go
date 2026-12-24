@@ -15,6 +15,8 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/cli/internal/ui"
 	"github.com/lynxbase/lynxdb/pkg/client"
 	"github.com/lynxbase/lynxdb/pkg/ppl"
+	"github.com/lynxbase/lynxdb/pkg/query"
+	"github.com/lynxbase/lynxdb/pkg/sql"
 )
 
 // queryError wraps an error with the original query string so that
@@ -106,7 +108,8 @@ func isQueryParseError(err error) bool {
 		return true
 	}
 
-	if _, ok := ppl.AsError(err); ok {
+	var ce query.CompileError
+	if errors.As(err, &ce) {
 		return true
 	}
 
@@ -157,8 +160,9 @@ func renderErrorWithLynx(root *cobra.Command, err error, showLynx bool) {
 			return
 		}
 
-		if pe, ok := ppl.AsError(qe.inner); ok {
-			renderLocalCompileError(pe, qe.query)
+		var ce query.CompileError
+		if errors.As(qe.inner, &ce) {
+			renderLocalCompileError(ce, qe.query)
 
 			return
 		}
@@ -308,39 +312,49 @@ func renderQueryParseError(ae *client.APIError, query string) {
 	ui.Stderr.RenderQueryErrorWithCode(query, pos, 1, ae.Message, ae.Suggestion, string(ae.Code))
 }
 
-func pplErrorCode(kind ppl.ErrorKind) string {
+func compileErrorCode(kind string) string {
 	switch kind {
-	case ppl.ErrSyntax:
+	case "syntax":
 		return string(client.ErrCodeSyntaxError)
-	case ppl.ErrSemantic:
+	case "semantic":
 		return string(client.ErrCodeSemanticError)
-	case ppl.ErrType:
+	case "type":
 		return string(client.ErrCodeTypeError)
-	case ppl.ErrUnsupportedCommand:
+	case "unsupported_command":
 		return string(client.ErrCodeUnsupportedCommand)
-	case ppl.ErrUnsupportedFunction:
+	case "unsupported_function":
 		return string(client.ErrCodeUnsupportedFunction)
-	case ppl.ErrUnsupportedFeature:
+	case "unsupported_feature":
 		return string(client.ErrCodeUnsupportedFeature)
 	default:
 		return "ERROR"
 	}
 }
 
-// renderLocalCompileError renders a local PPL compile error with its code,
-// failing line, caret position and optional suggestion.
-func renderLocalCompileError(pe *ppl.Error, query string) {
-	line := query
+// renderLocalCompileError renders a local PPL or SQL compile error with its
+// code, failing line, caret position and optional suggestion.
+func renderLocalCompileError(ce query.CompileError, queryText string) {
+	line := queryText
 	pos := -1
-	if pe.Pos.Line > 0 {
-		lines := strings.Split(query, "\n")
-		if pe.Pos.Line <= len(lines) {
-			line = lines[pe.Pos.Line-1]
-			pos = pe.Pos.Col - 1
+	msg := ce.Error()
+	var lineNum, colNum int
+	var shortMsg string
+	if pe, ok := ppl.AsError(ce); ok {
+		lineNum, colNum, shortMsg = pe.Pos.Line, pe.Pos.Col, pe.Msg
+	} else if se, ok := sql.AsError(ce); ok {
+		lineNum, colNum, shortMsg = se.Pos.Line, se.Pos.Col, se.Msg
+	}
+	if lineNum > 0 {
+		lines := strings.Split(queryText, "\n")
+		if lineNum <= len(lines) {
+			line = lines[lineNum-1]
+			pos = colNum - 1
+		}
+		if shortMsg != "" {
+			msg = fmt.Sprintf("%s error at line %d, column %d: %s", ce.ErrorKind(), lineNum, colNum, shortMsg)
 		}
 	}
-	msg := fmt.Sprintf("%s error at line %d, column %d: %s", pe.Kind, pe.Pos.Line, pe.Pos.Col, pe.Msg)
-	ui.Stderr.RenderQueryErrorWithCode(line, pos, 1, msg, pe.Hint, pplErrorCode(pe.Kind))
+	ui.Stderr.RenderQueryErrorWithCode(line, pos, 1, msg, ce.Suggestion(), compileErrorCode(ce.ErrorKind()))
 }
 
 // isRequiredFlagError reports whether err is a cobra "required flag(s) not set" error.

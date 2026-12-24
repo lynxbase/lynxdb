@@ -12,6 +12,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/colstore/exec"
 	"github.com/lynxbase/lynxdb/pkg/colstore/exec/irplan"
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
+	"github.com/lynxbase/lynxdb/pkg/database"
 	"github.com/lynxbase/lynxdb/pkg/lake/catalog"
 	lakeexec "github.com/lynxbase/lynxdb/pkg/lake/exec"
 	"github.com/lynxbase/lynxdb/pkg/lake/indexer"
@@ -27,6 +28,8 @@ import (
 
 type lakeQueryOptions struct {
 	query          string
+	dialect        query.Dialect
+	limit          int
 	earliest       string
 	latest         string
 	outputFile     string
@@ -91,7 +94,7 @@ func runQueryLake(ctx context.Context, opts lakeQueryOptions) error {
 	if err != nil {
 		return err
 	}
-	if done, err := checkLocalQuery(opts.query); done || err != nil {
+	if done, err := checkLocalQuery(opts.query, query.Options{DefaultSource: database.DefaultSource, Dialect: opts.dialect}); done || err != nil {
 		return err
 	}
 
@@ -182,7 +185,7 @@ func executeLakeQuery(
 	st := &stats.QueryStats{}
 
 	compileStart := time.Now()
-	c, err := query.CompileWith(opts.query, localQueryOptions)
+	c, err := query.CompileWith(opts.query, query.Options{DefaultSource: database.DefaultSource, Dialect: opts.dialect})
 	if err != nil {
 		return compileError(opts.query, err)
 	}
@@ -233,6 +236,9 @@ func executeLakeQuery(
 	rows := execResultToMaps(ctx, res)
 	if ctx.Err() != nil {
 		return ctx.Err()
+	}
+	if opts.limit > 0 && len(rows) > opts.limit {
+		rows = rows[:opts.limit]
 	}
 
 	if len(rows) == 0 {

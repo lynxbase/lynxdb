@@ -63,8 +63,8 @@ func checkOutputFormat(cmd *cobra.Command, _ []string) error {
 	if err != nil {
 		return err
 	}
-	if f == output.FormatParquet && cmd.HasParent() && cmd.Name() != "query" {
-		return usageError(fmt.Sprintf("%s cannot write parquet; only lynxdb query writes it", cmd.CommandPath()))
+	if f == output.FormatParquet && cmd.HasParent() && cmd.Name() != "query" && cmd.Name() != "sql" {
+		return usageError(fmt.Sprintf("%s cannot write parquet; only lynxdb query writes it (or lynxdb sql)", cmd.CommandPath()))
 	}
 	globalFormat = string(f)
 

@@ -32,7 +32,6 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/lake"
 	"github.com/lynxbase/lynxdb/pkg/lake/parquetscan"
 	"github.com/lynxbase/lynxdb/pkg/mem"
-	"github.com/lynxbase/lynxdb/pkg/ppl"
 	"github.com/lynxbase/lynxdb/pkg/query"
 	"github.com/lynxbase/lynxdb/pkg/stats"
 	"github.com/lynxbase/lynxdb/pkg/timerange"
@@ -49,6 +48,10 @@ type noResultsError struct{}
 func (noResultsError) Error() string { return "no results found" }
 
 func newQueryCmd() *cobra.Command {
+	return newQueryCommand(query.DialectPPL)
+}
+
+func newQueryCommand(defaultDialect query.Dialect) *cobra.Command {
 	var (
 		file           string
 		inputFormat    string
@@ -56,6 +59,9 @@ func newQueryCmd() *cobra.Command {
 		source         string
 		outputFile     string
 		timeout        string
+		lang           string
+		limit          int
+		sqlMode        bool
 		analyze        bool
 		failEmpty      bool
 		copyFlag       bool
@@ -65,26 +71,58 @@ func newQueryCmd() *cobra.Command {
 		lakeOpts       lakeQueryOptions
 	)
 
-	cmd := &cobra.Command{
-		Use:     "query [PPL query]",
-		Aliases: []string{"q"},
-		Short:   "Run a PPL query",
-		Long: `Run a PPL query against a LynxDB server, with --file against local
-files, or with --lake directly against S3 Apache Parquet and Apache Iceberg
-lakes (optionally accelerated by .lxidx sidecars via --index-prefix).
+	isSQLCmd := defaultDialect == query.DialectSQL
+	use := "query [PPL query]"
+	aliases := []string{"q"}
+	short := "Run a PPL or SQL query"
+	long := `Run a PPL (or SQL via --sql / --lang sql) query against a LynxDB server,
+with --file against local files, or with --lake directly against S3 Apache
+Parquet and Apache Iceberg lakes (optionally accelerated by .lxidx sidecars
+via --index-prefix).
 --file - reads standard input. Local input is loaded into the index main,
-and a local or lake query that names no source reads main.`,
-		Example: `  lynxdb query 'source=main | where level = "error"'                     Search errors
+and a local or lake query that names no source reads main.`
+	example := `  lynxdb query 'source=main | where level = "error"'                     Search errors
+  lynxdb query --sql 'SELECT host, count(*) FROM main GROUP BY host'     Run a SQL query
   lynxdb query 'source=main | where level = "error" | stats count() by host'
   lynxdb query 'source=main | where status >= 500 | top 10 uri' --since 1h
   lynxdb query 'source=main level=ERROR' --from -1d@d --to @d             Yesterday, in UTC
   lynxdb query --file app.log 'stats count() by level'                    Query a local file
   cat app.log | lynxdb query --file - 'where duration_ms > 1000'          Query standard input
-  lynxdb query --lake s3://my-lake/otel/ --index-prefix s3://my-idx/otel/ 'stats count() by severity_text'`,
-		Args: cobra.ArbitraryArgs,
+  lynxdb query --lake s3://my-lake/otel/ --index-prefix s3://my-idx/otel/ 'stats count() by severity_text'`
+	if isSQLCmd {
+		use = "sql [SQL query]"
+		aliases = nil
+		short = "Run a SQL query"
+		long = `Run a SQL query against a LynxDB server, with --file against local
+files, or with --lake directly against S3 Apache Parquet and Apache Iceberg
+lakes. --file - reads standard input. Local input is loaded into table main.`
+		example = `  lynxdb sql 'SELECT host, count(*) AS cnt FROM main GROUP BY host ORDER BY cnt DESC LIMIT 10'
+  lynxdb sql --since 1h 'SELECT status, count(*) FROM main GROUP BY status'
+  lynxdb sql --file app.ndjson 'SELECT level, count(*) FROM main GROUP BY level'
+  lynxdb sql --file hits.parquet 'SELECT count(*) FROM main' -o out.parquet
+  lynxdb sql --explain 'SELECT count(*) FROM main WHERE status >= 500'`
+	}
+
+	cmd := &cobra.Command{
+		Use:     use,
+		Aliases: aliases,
+		Short:   short,
+		Long:    long,
+		Example: example,
+		Args:    cobra.ArbitraryArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if len(args) == 0 {
+				if isSQLCmd {
+					return fmt.Errorf("requires a SQL query")
+				}
 				return fmt.Errorf("requires a PPL query")
+			}
+			dialect, langStr, err := resolveQueryDialect(sqlMode, lang, defaultDialect)
+			if err != nil {
+				return err
+			}
+			if limit < 0 {
+				return usageError("--limit must not be negative")
 			}
 			if lakeOpts.lakeURI != "" && file != "" {
 				return usageError("--lake and --file cannot be used together")
@@ -113,7 +151,7 @@ and a local or lake query that names no source reads main.`,
 					return usageError(fmt.Sprintf("unknown input format %q", inputFormat))
 				}
 			}
-			query := strings.Join(args, " ")
+			queryText := strings.Join(args, " ")
 			if projectRC != nil && projectRC.DefaultSource != "" && !cmd.Flags().Changed("source") {
 				source = projectRC.DefaultSource
 			}
@@ -145,19 +183,23 @@ and a local or lake query that names no source reads main.`,
 					return usageError("--timeout requires a positive duration")
 				}
 			}
+			localOpts := query.Options{DefaultSource: database.DefaultSource, Dialect: dialect}
+			serverOpts := query.Options{Dialect: dialect}
 			if lakeOpts.lakeURI != "" {
 				if copyFlag {
 					return fmt.Errorf("--copy is only supported in server mode")
 				}
 				if explain {
-					return runLocalExplain(query, localQueryOptions)
+					return runLocalExplain(queryText, localOpts)
 				}
 				if timeout != "" {
 					var cancel context.CancelFunc
 					ctx, cancel = context.WithTimeout(ctx, dur)
 					defer cancel()
 				}
-				lakeOpts.query = query
+				lakeOpts.query = queryText
+				lakeOpts.dialect = dialect
+				lakeOpts.limit = limit
 				lakeOpts.earliest = tr.from
 				lakeOpts.latest = tr.to
 				lakeOpts.outputFile = outputFile
@@ -173,9 +215,9 @@ and a local or lake query that names no source reads main.`,
 			}
 			if file == "" {
 				if explain {
-					return runLocalExplain(query, serverQueryOptions)
+					return runLocalExplain(queryText, serverOpts)
 				}
-				err := runQueryServer(ctx, query, tr, dur, outputFile, failEmpty, analyze)
+				err := runQueryServer(ctx, queryText, dialect, langStr, tr, dur, limit, outputFile, failEmpty, analyze)
 				if err != nil {
 					return err
 				}
@@ -189,10 +231,12 @@ and a local or lake query that names no source reads main.`,
 				return fmt.Errorf("--copy is only supported in server mode")
 			}
 			if explain {
-				return runLocalExplain(query, localQueryOptions)
+				return runLocalExplain(queryText, localOpts)
 			}
 			lq := localQuery{
-				query:          query,
+				query:          queryText,
+				dialect:        dialect,
+				limit:          limit,
 				earliest:       tr.from,
 				latest:         tr.to,
 				source:         source,
@@ -231,6 +275,11 @@ and a local or lake query that names no source reads main.`,
 	f.StringVar(&source, "source", "", "Set source metadata")
 	f.StringVarP(&outputFile, "output", "o", "", "Write results to file")
 	f.StringVar(&timeout, "timeout", "", "Limit client wait and request a server execution limit (e.g., 10s, 5m)")
+	f.IntVar(&limit, "limit", 0, "Maximum number of result rows to return (0 = default)")
+	if !isSQLCmd {
+		f.BoolVar(&sqlMode, "sql", false, "Compile and run the query as SQL (shorthand for --lang sql)")
+		f.StringVar(&lang, "lang", "", "Query language dialect: ppl, sql, or auto (default: ppl)")
+	}
 	f.BoolVar(&analyze, "analyze", false, "Profile query execution")
 	f.BoolVar(&failEmpty, "fail-on-empty", false, "Exit with code 6 if no results")
 	f.BoolVar(&copyFlag, "copy", false, "Copy results to clipboard as TSV")
@@ -242,16 +291,11 @@ and a local or lake query that names no source reads main.`,
 	return cmd
 }
 
-// serverQueryOptions compiles a query as the server does.
-var serverQueryOptions = query.Options{}
-
-// localQueryOptions compiles a query over local input: a query that names no
-// source reads the index the input is loaded into.
-var localQueryOptions = query.Options{DefaultSource: database.DefaultSource}
-
 // localQuery is a query over local files or standard input.
 type localQuery struct {
-	query string
+	query   string
+	dialect query.Dialect
+	limit   int
 	// earliest and latest bound the time of the events the query reads.
 	earliest, latest string
 	// source and sourcetype are the metadata of the loaded events.
@@ -267,6 +311,10 @@ type localQuery struct {
 	binaryAsString bool
 }
 
+func (lq localQuery) compileOptions() query.Options {
+	return query.Options{DefaultSource: database.DefaultSource, Dialect: lq.dialect}
+}
+
 func runQueryFile(ctx context.Context, lq localQuery, file string) error {
 	matches, err := filepath.Glob(file)
 	if err != nil {
@@ -275,7 +323,7 @@ func runQueryFile(ctx context.Context, lq localQuery, file string) error {
 	if len(matches) == 0 {
 		return noFilesMatchingError{pattern: file}
 	}
-	if done, err := checkLocalQuery(lq.query); done || err != nil {
+	if done, err := checkLocalQuery(lq.query, lq.compileOptions()); done || err != nil {
 		return err
 	}
 
@@ -397,7 +445,7 @@ func runLocalParquetDirect(ctx context.Context, matches []string, lq localQuery)
 	start := time.Now()
 	st := &stats.QueryStats{}
 	compileStart := time.Now()
-	c, err := query.CompileWith(lq.query, localQueryOptions)
+	c, err := query.CompileWith(lq.query, lq.compileOptions())
 	if err != nil {
 		return compileError(lq.query, err)
 	}
@@ -472,7 +520,7 @@ func loadLocalParquet(ctx context.Context, db *database.DB, f *os.File, lq local
 // its scans read.
 func (lq localQuery) parquetOptions() database.ParquetOptions {
 	opts := database.ParquetOptions{BinaryAsString: lq.binaryAsString}
-	if c, err := query.CompileWith(lq.query, localQueryOptions); err == nil {
+	if c, err := query.CompileWith(lq.query, lq.compileOptions()); err == nil {
 		opts.Fields = scannedFields(c.Plan)
 	}
 
@@ -601,7 +649,7 @@ func loadLocal(ctx context.Context, db *database.DB, r io.Reader, path string, l
 }
 
 func runQueryStdin(ctx context.Context, lq localQuery) error {
-	if done, err := checkLocalQuery(lq.query); done || err != nil {
+	if done, err := checkLocalQuery(lq.query, lq.compileOptions()); done || err != nil {
 		return err
 	}
 
@@ -648,8 +696,8 @@ func runQueryStdin(ctx context.Context, lq localQuery) error {
 // query fails fast with its position and hint. A query that asks for its
 // plan with explain gets it here, and done reports that nothing is left to
 // run.
-func checkLocalQuery(q string) (done bool, err error) {
-	c, err := query.CompileWith(q, localQueryOptions)
+func checkLocalQuery(q string, opts query.Options) (done bool, err error) {
+	c, err := query.CompileWith(q, opts)
 	if err != nil {
 		return true, compileError(q, err)
 	}
@@ -686,7 +734,7 @@ func runLocalQuery(ctx context.Context, db *database.DB, lq localQuery, start ti
 		st.ScannedRows += int64(ix.Rows)
 	}
 	compileStart := time.Now()
-	c, err := query.CompileWith(lq.query, localQueryOptions)
+	c, err := query.CompileWith(lq.query, lq.compileOptions())
 	if err != nil {
 		return compileError(lq.query, err)
 	}
@@ -722,6 +770,9 @@ func emitLocalResult(ctx context.Context, res *columnar.Result, st *stats.QueryS
 		}
 		rows[i] = row
 	}
+	if lq.limit > 0 && len(rows) > lq.limit {
+		rows = rows[:lq.limit]
+	}
 	if len(rows) == 0 {
 		if lq.failEmpty {
 			printQueryWarnings(res.Warnings)
@@ -742,15 +793,15 @@ func printQueryWarnings(warnings []string) {
 	}
 }
 
-// compileError wraps a PPL compile error with its query text so that
+// compileError wraps a PPL or SQL compile error with its query text so that
 // renderError renders its code, caret position and suggestion; other
 // errors pass through.
 func compileError(q string, err error) error {
-	pe, ok := ppl.AsError(err)
-	if !ok {
+	var ce query.CompileError
+	if !errors.As(err, &ce) {
 		return err
 	}
-	return &queryError{inner: pe, query: q}
+	return &queryError{inner: ce, query: q}
 }
 
 // runLocalExplain prints the logical and optimized plans of a query without
@@ -862,7 +913,7 @@ func printLocalResults(rows []map[string]interface{}, warnings []string, st *sta
 	return nil
 }
 
-func runQueryServer(parent context.Context, query string, tr timeRange, timeout time.Duration, outputFile string, failEmpty, analyze bool) error {
+func runQueryServer(parent context.Context, queryText string, dialect query.Dialect, langStr string, tr timeRange, timeout time.Duration, limit int, outputFile string, failEmpty, analyze bool) error {
 	var requestTimeout string
 	if timeout == 0 {
 		timeout = defaultQueryTimeout
@@ -877,12 +928,22 @@ func runQueryServer(parent context.Context, query string, tr timeRange, timeout 
 	defer cancel()
 	c := newAPIClient(client.WithUseNumber(), client.WithTimeout(0))
 	wait := min(timeout, 30*time.Second).Seconds()
-	result, err := c.Query(request, client.QueryRequest{Q: query, From: tr.from, To: tr.to, Wait: &wait, Timeout: requestTimeout})
+	req := client.QueryRequest{Q: queryText, From: tr.from, To: tr.to, Limit: limit, Wait: &wait, Timeout: requestTimeout}
+	var (
+		result *client.QueryResult
+		err    error
+	)
+	if dialect == query.DialectSQL {
+		result, err = c.QuerySQL(request, req)
+	} else {
+		req.Lang = langStr
+		result, err = c.Query(request, req)
+	}
 	if err != nil {
 		if request.Err() != nil {
 			return interruptedQuery(request.Err(), timeout, "", c)
 		}
-		return &queryError{inner: err, query: query}
+		return &queryError{inner: err, query: queryText}
 	}
 	ctx, stop := context.WithDeadline(parent, deadline)
 	defer stop()
@@ -896,7 +957,7 @@ func runQueryServer(parent context.Context, query string, tr timeRange, timeout 
 	rows := queryResultToRows(result)
 	if len(rows) == 0 {
 		printQueryWarnings(result.Meta.Warnings)
-		printEmptyResultGuidance(query, since)
+		printEmptyResultGuidance(queryText, since)
 
 		if failEmpty {
 			return noResultsError{}

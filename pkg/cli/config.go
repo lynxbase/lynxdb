@@ -202,6 +202,9 @@ func applyCLIOverrides(cmd *cobra.Command, cfg *config.Config) ([]config.CLIOver
 	checkStr("otlp-grpc-listen", "ingest.otlp.grpc_listen", flagOTLPGRPCListen, func() {
 		cfg.Ingest.OTLP.GRPCListen = flagOTLPGRPCListen
 	})
+	checkStr("ch-http-addr", "http.ch_listen", flagCHHTTPAddr, func() {
+		cfg.HTTP.CHListen = flagCHHTTPAddr
+	})
 	if cmd.Flags().Changed("otlp-grpc-max-recv-bytes") {
 		b, err := config.ParseByteSize(flagOTLPGRPCMaxRecvBytes)
 		if err != nil {
