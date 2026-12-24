@@ -279,3 +279,125 @@ func TestIngestCutShortByACloseTellsOfTheLinesTaken(t *testing.T) {
 		t.Fatalf("a reply of %d %s for a body of which %d rows were kept", r.code, r.body, st.Rows)
 	}
 }
+
+func TestIngestMagicDecompressionAndBinaryRejection(t *testing.T) {
+	t.Parallel()
+	var cfg Config
+	cfg.Ingest = config.DefaultConfig().Ingest
+	cfg.Ingest.MaxBodySize = config.ByteSize(2 << 20)
+	cfg.Ingest.Limits.MaxDecompressedBodyBytes = config.ByteSize(64 << 10)
+	srv, cleanup := startTestServerWithConfig(t, cfg)
+	defer cleanup()
+	base := "http://" + srv.Addr()
+
+	ndjson := []byte(`{"level":"INFO","msg":"one"}` + "\n" + `{"level":"ERROR","msg":"two"}` + "\n")
+	rawLines := []byte("2026-01-01T00:00:00Z level=INFO msg=one\n2026-01-01T00:00:01Z level=ERROR msg=two\n")
+
+	gzipBuf := func(src []byte) []byte {
+		var buf bytes.Buffer
+		w := gzip.NewWriter(&buf)
+		_, _ = w.Write(src)
+		_ = w.Close()
+		return buf.Bytes()
+	}
+	zstdBuf := func(src []byte) []byte {
+		var buf bytes.Buffer
+		w, err := zstd.NewWriter(&buf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = w.Write(src)
+		_ = w.Close()
+		return buf.Bytes()
+	}
+
+	post := func(path string, body []byte) (int, string) {
+		t.Helper()
+		resp, err := http.Post(base+path, "application/octet-stream", bytes.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		out, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(out)
+	}
+
+	// Raw gzip and zstd without Content-Encoding succeed on /api/v1/ingest and /api/v1/ingest/raw.
+	for _, tc := range []struct {
+		path  string
+		index string
+		body  []byte
+	}{
+		{"/api/v1/ingest?index=gz_ndjson", "gz_ndjson", gzipBuf(ndjson)},
+		{"/api/v1/ingest?index=zst_ndjson", "zst_ndjson", zstdBuf(ndjson)},
+		{"/api/v1/ingest/raw?index=gz_raw", "gz_raw", gzipBuf(rawLines)},
+		{"/api/v1/ingest/raw?index=zst_raw", "zst_raw", zstdBuf(rawLines)},
+	} {
+		code, out := post(tc.path, tc.body)
+		if code != http.StatusOK || !strings.Contains(out, `"accepted":2`) {
+			t.Fatalf("POST %s: %d %s", tc.path, code, out)
+		}
+		if rows := indexRows(t, srv, tc.index); rows != 2 {
+			t.Fatalf("%s: stored %d rows, want 2", tc.index, rows)
+		}
+	}
+
+	// PAR1 on /api/v1/ingest/raw returns 400 with a Parquet hint.
+	pqData := parquetFixture(t, "duckdb.parquet")
+	if code, out := post("/api/v1/ingest/raw?index=pq_raw", pqData); code != http.StatusBadRequest || !strings.Contains(out, "/api/v1/ingest") {
+		t.Fatalf("PAR1 to /api/v1/ingest/raw: %d %s", code, out)
+	}
+	if rows := indexRows(t, srv, "pq_raw"); rows != 0 {
+		t.Fatalf("pq_raw stored %d rows", rows)
+	}
+
+	// Compressed Parquet on /api/v1/ingest returns 400.
+	if code, out := post("/api/v1/ingest?index=pq_gz", gzipBuf(pqData)); code != http.StatusBadRequest || !strings.Contains(out, "block-compressed") {
+		t.Fatalf("compressed parquet to /api/v1/ingest: %d %s", code, out)
+	}
+
+	// Unsupported compression and binary payloads return 400 with 0 rows stored.
+	for _, tc := range []struct {
+		name string
+		body []byte
+	}{
+		{"bzip2", []byte("BZh91AY&SY\x00\x00")},
+		{"xz", []byte{0xFD, 0x37, 0x7A, 0x58, 0x5A, 0x00, 0x00}},
+		{"zip", []byte{0x50, 0x4B, 0x03, 0x04, 0x14, 0x00}},
+		{"lz4", []byte{0x04, 0x22, 0x4D, 0x18, 0x64, 0x40}},
+		{"elf", append([]byte{0x7F, 'E', 'L', 'F'}, make([]byte, 32)...)},
+		{"pdf", []byte("%PDF-1.7\n1 0 obj\n")},
+		{"nul", []byte("text\x00binary\n")},
+	} {
+		for _, path := range []string{"/api/v1/ingest?index=bad_bin", "/api/v1/ingest/raw?index=bad_bin"} {
+			if code, out := post(path, tc.body); code != http.StatusBadRequest {
+				t.Errorf("%s -> %s: got %d %s, want 400", tc.name, path, code, out)
+			}
+		}
+	}
+	if rows := indexRows(t, srv, "bad_bin"); rows != 0 {
+		t.Fatalf("bad_bin stored %d rows, want 0", rows)
+	}
+
+	// Magic-decompressed body exceeding ingest.limits.max_decompressed_body_bytes returns 413.
+	bigNDJSON := ndjsonBody(3000) // ~180 KiB > 64 KiB decompressed limit
+	if code, out := post("/api/v1/ingest?index=bomb_ndjson", zstdBuf(bigNDJSON)); code != http.StatusRequestEntityTooLarge ||
+		!strings.Contains(out, "ingest.limits.max_decompressed_body_bytes") {
+		t.Fatalf("bomb to /api/v1/ingest: %d %s", code, out)
+	}
+	bigRaw := bytes.Repeat([]byte("2026-01-01T00:00:00Z level=INFO msg=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n"), 2000)
+	if code, out := post("/api/v1/ingest/raw?index=bomb_raw", zstdBuf(bigRaw)); code != http.StatusRequestEntityTooLarge ||
+		!strings.Contains(out, "ingest.limits.max_decompressed_body_bytes") {
+		t.Fatalf("bomb to /api/v1/ingest/raw: %d %s", code, out)
+	}
+
+	// Truncated raw zstd without Content-Encoding returns 400.
+	truncZst := zstdBuf(ndjson)
+	truncZst = truncZst[:len(truncZst)-4]
+	if code, out := post("/api/v1/ingest?index=trunc_zst", truncZst); code != http.StatusBadRequest {
+		t.Fatalf("truncated raw zstd to /api/v1/ingest: %d %s", code, out)
+	}
+	if code, out := post("/api/v1/ingest/raw?index=trunc_raw_zst", truncZst); code != http.StatusBadRequest {
+		t.Fatalf("truncated raw zstd to /api/v1/ingest/raw: %d %s", code, out)
+	}
+}
