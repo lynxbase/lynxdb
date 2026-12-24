@@ -62,25 +62,43 @@ func newQueryCmd() *cobra.Command {
 		explain        bool
 		rawMode        bool
 		binaryAsString bool
+		lakeOpts       lakeQueryOptions
 	)
 
 	cmd := &cobra.Command{
 		Use:     "query [PPL query]",
 		Aliases: []string{"q"},
 		Short:   "Run a PPL query",
-		Long: `Run a PPL query against a LynxDB server, or with --file against local
-files. --file - reads standard input. Local input is loaded into the index
-main, and a local query that names no source reads main.`,
+		Long: `Run a PPL query against a LynxDB server, with --file against local
+files, or with --lake directly against S3 Apache Parquet and Apache Iceberg
+lakes (optionally accelerated by .lxidx sidecars via --index-prefix).
+--file - reads standard input. Local input is loaded into the index main,
+and a local or lake query that names no source reads main.`,
 		Example: `  lynxdb query 'source=main | where level = "error"'                     Search errors
   lynxdb query 'source=main | where level = "error" | stats count() by host'
   lynxdb query 'source=main | where status >= 500 | top 10 uri' --since 1h
   lynxdb query 'source=main level=ERROR' --from -1d@d --to @d             Yesterday, in UTC
   lynxdb query --file app.log 'stats count() by level'                    Query a local file
-  cat app.log | lynxdb query --file - 'where duration_ms > 1000'          Query standard input`,
+  cat app.log | lynxdb query --file - 'where duration_ms > 1000'          Query standard input
+  lynxdb query --lake s3://my-lake/otel/ --index-prefix s3://my-idx/otel/ 'stats count() by severity_text'`,
 		Args: cobra.ArbitraryArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if len(args) == 0 {
 				return fmt.Errorf("requires a PPL query")
+			}
+			if lakeOpts.lakeURI != "" && file != "" {
+				return usageError("--lake and --file cannot be used together")
+			}
+			if lakeOpts.lakeURI == "" {
+				if cmd.Flags().Changed("index-prefix") {
+					return usageError("--index-prefix requires --lake")
+				}
+				if cmd.Flags().Changed("lake-snapshot") {
+					return usageError("--lake-snapshot requires --lake")
+				}
+				if cmd.Flags().Changed("no-sidecar") {
+					return usageError("--no-sidecar requires --lake")
+				}
 			}
 			if cmd.Flags().Changed("input-format") {
 				if file == "" {
@@ -100,9 +118,9 @@ main, and a local query that names no source reads main.`,
 				source = projectRC.DefaultSource
 			}
 			var defaultSince string
-			if file == "" && projectRC != nil {
+			if file == "" && lakeOpts.lakeURI == "" && projectRC != nil {
 				// default_since of .lynxdbrc bounds server queries only:
-				// local files hold data of any age.
+				// local files and external lakes hold data of any age.
 				defaultSince = projectRC.DefaultSince
 			}
 			tr, err := timeRangeOf(cmd.Flags(), defaultSince, time.Now())
@@ -126,6 +144,32 @@ main, and a local query that names no source reads main.`,
 				if err != nil || dur <= 0 {
 					return usageError("--timeout requires a positive duration")
 				}
+			}
+			if lakeOpts.lakeURI != "" {
+				if copyFlag {
+					return fmt.Errorf("--copy is only supported in server mode")
+				}
+				if explain {
+					return runLocalExplain(query, localQueryOptions)
+				}
+				if timeout != "" {
+					var cancel context.CancelFunc
+					ctx, cancel = context.WithTimeout(ctx, dur)
+					defer cancel()
+				}
+				lakeOpts.query = query
+				lakeOpts.earliest = tr.from
+				lakeOpts.latest = tr.to
+				lakeOpts.outputFile = outputFile
+				lakeOpts.failEmpty = failEmpty
+				lakeOpts.analyze = analyze
+				lakeOpts.binaryAsString = binaryAsString
+				err = runQueryLake(ctx, lakeOpts)
+				if ctx.Err() != nil {
+					return interruptedQuery(ctx.Err(), dur, "", nil)
+				}
+
+				return err
 			}
 			if file == "" {
 				if explain {
@@ -193,6 +237,7 @@ main, and a local query that names no source reads main.`,
 	f.BoolVar(&explain, "explain", false, "Show query plan without executing")
 	f.BoolVar(&rawMode, "raw", false, "Disable auto-format detection (treat input as plain text)")
 	f.BoolVar(&binaryAsString, "binary-as-string", false, "Read Parquet binary columns without a string annotation as UTF-8 text, not hex")
+	registerLakeQueryFlags(f, &lakeOpts)
 
 	return cmd
 }
