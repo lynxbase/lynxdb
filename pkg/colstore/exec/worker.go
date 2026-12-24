@@ -229,8 +229,12 @@ type worker struct {
 	// shared, when set, is the block of a range scan that columns come from
 	// instead of b: its rows from from on, or all of them when whole is set.
 	shared *colstore.SharedBlock
-	from   int
-	whole  bool
+	// ext holds external-scan state (batch, time wrapper, unsorted dict
+	// verdicts, per-RG dense code agg); nil on local mmap scans so worker
+	// stays in its original size class with zero GC scan overhead.
+	ext   *extWorkerState
+	from  int
+	whole bool
 	// decoded records that the block had a column decoded.
 	decoded bool
 	// fault holds an error that a probe of the token filters or a read of an
@@ -383,6 +387,10 @@ func (w *worker) release() {
 	}
 	w.agg.sp.releaseArenas()
 	w.agg.coded.release()
+	if w.ext != nil {
+		w.ext.release()
+		w.ext = nil
+	}
 	w.agg.acct.ReleaseAll()
 	w.sink.release()
 	w.releaseVerdictLUTs()
@@ -551,7 +559,7 @@ func (w *worker) open(p *part.Part, b *part.Block) {
 	if w.x.ords != nil {
 		w.place = int64(w.x.ords[p])<<44 | int64(b.Index())<<16
 	}
-	w.b, w.shared, w.rows, w.decoded, w.fault = b, nil, b.Rows, false, nil
+	w.b, w.shared, w.ext, w.rows, w.decoded, w.fault = b, nil, nil, b.Rows, false, nil
 	w.blockGen++
 	w.nextSelGen++
 	w.selGen = w.nextSelGen
@@ -681,6 +689,13 @@ func (w *worker) nativeColumn(path int, kind vec.Kind) (*vec.Column, error) {
 // presence returns which rows of the open block hold a value of kind at
 // path, some of which do and some do not, without decoding the values.
 func (w *worker) presence(path int, kind vec.Kind) (vec.Bitmap, error) {
+	if w.ext != nil {
+		if c := w.extColumn(path, kind); c != nil {
+			return c.Valid, nil
+		}
+
+		return nil, nil
+	}
 	s := path*kindSlots + int(kind) - 1
 	if w.state[s] == slotDecoded {
 		return w.cols[s].Valid, nil

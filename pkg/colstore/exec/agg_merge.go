@@ -90,6 +90,9 @@ func (x *execution) finishAggregate(ws []*worker) ([]*sink, error) {
 	slots := len(x.workers)
 	x.mergers = make([]merger, slots)
 	floats := make([]bool, len(plan.args))
+	for _, w := range ws {
+		w.agg.flushExtCoded()
+	}
 	if err := x.finishCoded(ws); err != nil {
 		return nil, err
 	}

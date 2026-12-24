@@ -201,6 +201,7 @@ type execution struct {
 	restState   *restExecState
 	verdictMu   sync.Mutex
 	verdicts    map[verdictKey]*verdicts
+	extVerdicts map[extVerdictKey]*extVerdict
 	verdictAcct mem.Account
 	// streaming is set while the aggregation runs in key order.
 	streaming bool
@@ -617,6 +618,9 @@ func (x *execution) held() int64 {
 	for _, w := range x.workers {
 		if w != nil {
 			n += w.arena.Size() + w.held() + w.sink.held() + w.agg.coded.held() + w.agg.sp.held()
+			if w.ext != nil {
+				n += w.ext.coded.held()
+			}
 			if w.agg.table != nil {
 				n += w.agg.table.Retained() + 8*cap(w.agg.words)
 			}

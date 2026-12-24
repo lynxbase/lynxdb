@@ -36,6 +36,7 @@ const kindSlots = 6
 type query struct {
 	excluded ir.HiddenFields
 	snap     *colstore.Snapshot
+	extPaths []string
 	objects  map[string][]int
 	paths    []string
 	pathIdx  map[string]int
@@ -208,10 +209,14 @@ func compileContext(ctx context.Context, snap *colstore.Snapshot, plan Node) (*q
 }
 
 func compilePlan(ctx context.Context, snap *colstore.Snapshot, plan Node, forEstimate bool) (*query, error) {
+	return compilePlanWithExt(ctx, snap, plan, forEstimate, nil)
+}
+
+func compilePlanWithExt(ctx context.Context, snap *colstore.Snapshot, plan Node, forEstimate bool, extPaths []string) (*query, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	q := &query{snap: snap, pathIdx: map[string]int{}, restPath: -1}
+	q := &query{snap: snap, extPaths: extPaths, pathIdx: map[string]int{}, restPath: -1}
 	n := plan
 	srt, _ := n.(*Sort)
 	if srt != nil {
@@ -604,7 +609,7 @@ const placeName = "\x00place"
 // sort with a limit, the columns the sort does not read, and every field
 // that the projection does not name.
 func (q *query) lateRows(snap *colstore.Snapshot, prj *Project) {
-	if q.limit > 0 && len(q.order) > 0 {
+	if snap != nil && q.limit > 0 && len(q.order) > 0 {
 		for i, e := range q.rowExprs {
 			sorts := false
 			for _, o := range q.order {
@@ -689,6 +694,12 @@ func (q *query) pathAt(name string) int {
 // object at name.
 func (q *query) hasObject(name string) bool {
 	if q.snap == nil {
+		for _, p := range q.extPaths {
+			if len(p) > len(name) && p[len(name)] == '.' && strings.HasPrefix(p, name) {
+				return true
+			}
+		}
+
 		return false
 	}
 	for _, h := range q.snap.Parts() {
@@ -717,7 +728,7 @@ func (q *query) hasRest() bool {
 // hasColumn reports whether any part of the snapshot holds a column at name.
 func (q *query) hasColumn(name string) bool {
 	if q.snap == nil {
-		return false
+		return slices.Contains(q.extPaths, name)
 	}
 	for _, h := range q.snap.Parts() {
 		if _, ok := h.PathID(name); ok {
@@ -984,7 +995,29 @@ func (q *query) compileShreddedJSON(col *Expr, spec *JSONSpec, depth int) (*sexp
 // object at name across the snapshot.
 func (q *query) objectMembers(name string) []int {
 	if q.snap == nil {
-		return nil
+		if len(q.extPaths) == 0 {
+			return nil
+		}
+		if ids, ok := q.objects[name]; ok {
+			return ids
+		}
+		var ids []int
+		seen := map[int]bool{}
+		for _, pName := range q.extPaths {
+			if len(pName) > len(name) && pName[len(name)] == '.' && strings.HasPrefix(pName, name) {
+				p := q.pathAt(pName)
+				if !seen[p] {
+					seen[p] = true
+					ids = append(ids, p)
+				}
+			}
+		}
+		if q.objects == nil {
+			q.objects = map[string][]int{}
+		}
+		q.objects[name] = ids
+
+		return ids
 	}
 	if ids, ok := q.objects[name]; ok {
 		return ids
