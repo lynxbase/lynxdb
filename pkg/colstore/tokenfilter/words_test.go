@@ -338,11 +338,15 @@ func TestWordsTeddyTablesBitExact(t *testing.T) {
 		fpLen int
 		live  uint64
 	}{
+		{"neon-3B", 16, 3, live3},
 		{"avx2-3B", 32, 3, live3},
 		{"avx512-3B", 64, 3, live3},
+		{"neon-2B", 16, 2, live2},
 		{"avx2-2B", 32, 2, live2},
 		{"avx512-2B", 64, 2, live2},
+		{"neon-3B-subset", 16, 3, 0b1010101010},
 		{"avx2-3B-subset", 32, 3, 0b1010101010},
+		{"neon-2B-subset", 16, 2, 0b110000101010},
 		{"avx512-2B-subset", 64, 2, 0b110000101010},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -358,6 +362,191 @@ func TestWordsTeddyTablesBitExact(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestWordsParityExhaustive exercises 1..64 words, 2-byte and 3+ byte needles,
+// non-aligned data slice offsets, input sizes up to 128 KiB, and skip bitmaps,
+// asserting bit-exact parity with Word(w).IgnoreCase().Match across every SIMD width.
+func TestWordsParityExhaustive(t *testing.T) {
+	t.Parallel()
+	r := rand.New(rand.NewSource(71))
+
+	makeWords := func(n int, include2Byte bool) []string {
+		out := make([]string, n)
+		for i := 0; i < n; i++ {
+			if include2Byte && i == n-1 {
+				out[i] = "ok"
+				continue
+			}
+			if include2Byte && i == n/2 {
+				out[i] = "id"
+				continue
+			}
+			out[i] = string([]byte{
+				byte('a' + (i*7)%26),
+				byte('a' + (i*11+3)%26),
+				byte('a' + (i*13+5)%26),
+				byte('0' + i%10),
+			})
+		}
+		return out
+	}
+
+	// Test sizes from 1B through >128 KiB with unaligned backing slices.
+	for _, tc := range []struct {
+		name     string
+		numWords int
+		twoByte  bool
+		entries  int
+		entryLen int
+		alignOff int
+	}{
+		{"1B-unaligned", 8, false, 1, 1, 1},
+		{"15B-unaligned", 8, true, 3, 5, 3},
+		{"31B-unaligned", 16, false, 4, 8, 7},
+		{"64B-boundary", 32, false, 4, 16, 15},
+		{"129B-boundary", 64, true, 5, 26, 31},
+		{"128KiB-64words-3B", 64, false, 2048, 64, 13},
+		{"128KiB-64words-2B", 64, true, 2048, 64, 29},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			words := makeWords(tc.numWords, tc.twoByte)
+			ws := NewWords(words)
+			pats := make([]Pattern, len(words))
+			for j, w := range words {
+				pats[j] = Word(w).IgnoreCase()
+			}
+
+			raw := make([]byte, tc.alignOff)
+			offsets := make([]uint32, 0, tc.entries+1)
+			offsets = append(offsets, 0)
+			for e := 0; e < tc.entries; e++ {
+				start := len(raw) - tc.alignOff
+				for len(raw)-tc.alignOff-start < tc.entryLen {
+					switch r.Intn(8) {
+					case 0:
+						w := words[r.Intn(len(words))]
+						for k := 0; k < len(w); k++ {
+							c := w[k]
+							if r.Intn(2) == 0 && c >= 'a' && c <= 'z' {
+								c -= 0x20
+							}
+							raw = append(raw, c)
+						}
+					case 1:
+						raw = append(raw, ' ', '-', '/', '.', '\n')
+					default:
+						raw = append(raw, byte('a'+r.Intn(26)))
+					}
+				}
+				raw = raw[:tc.alignOff+start+tc.entryLen]
+				offsets = append(offsets, uint32(len(raw)-tc.alignOff))
+			}
+			data := raw[tc.alignOff:]
+
+			allLive := ^uint64(0)
+			if tc.numWords < 64 {
+				allLive = (uint64(1) << tc.numWords) - 1
+			}
+			lives := []uint64{allLive, allLive & 0x5555555555555555}
+			for _, live := range lives {
+				skip := make([]uint64, (tc.entries+63)/64)
+				for i := 0; i < tc.entries; i++ {
+					if r.Intn(5) == 0 {
+						skip[i>>6] |= 1 << (uint(i) & 63)
+					}
+				}
+				var want []uint32
+				for i := 0; i < tc.entries; i++ {
+					if skipBit(skip, i) {
+						continue
+					}
+					v := data[offsets[i]:offsets[i+1]]
+					for j := range words {
+						if live&(1<<j) != 0 && pats[j].Match(v) {
+							want = append(want, uint32(i))
+							break
+						}
+					}
+				}
+				got := ws.AppendHoldersMask(nil, offsets, data, live, skip)
+				if len(got) != len(want) {
+					t.Fatalf("live=%x got %d matches, want %d", live, len(got), len(want))
+				}
+				for i := range want {
+					if got[i] != want[i] {
+						t.Fatalf("live=%x match %d: got %d, want %d", live, i, got[i], want[i])
+					}
+				}
+				outBits := make([]uint64, len(skip))
+				copy(outBits, skip)
+				ws.OrHoldersMask(outBits, offsets, data, live)
+				wantBits := make([]uint64, len(skip))
+				copy(wantBits, skip)
+				for _, idx := range want {
+					wantBits[idx>>6] |= 1 << (idx & 63)
+				}
+				for i := range wantBits {
+					if outBits[i] != wantBits[i] {
+						t.Fatalf("live=%x OrHoldersMask[%d]=%x want %x", live, i, outBits[i], wantBits[i])
+					}
+				}
+			}
+		})
+	}
+}
+
+func FuzzWordsParity(f *testing.F) {
+	f.Add([]byte("failed to send payment confirmation email ok id"), uint8(0), uint64(0xFFF))
+	f.Add([]byte("0123456789abcdef DEADLINE EXCEPTION ok"), uint8(7), uint64(0x3F))
+	f.Add(make([]byte, 193), uint8(15), uint64(0xFF))
+	f.Fuzz(func(t *testing.T, raw []byte, offsetByte uint8, liveMask uint64) {
+		words := []string{"payment", "exception", "refused", "deadline", "confirmation", "email", "timeout", "retry", "ok", "id", "w10", "w11"}
+		ws := NewWords(words)
+		pats := make([]Pattern, len(words))
+		for j, w := range words {
+			pats[j] = Word(w).IgnoreCase()
+		}
+		off := int(offsetByte) & 31
+		if off > len(raw) {
+			off = 0
+		}
+		data := raw[off:]
+		if len(data) == 0 {
+			return
+		}
+		// Split data into irregular entries across vector boundaries.
+		offsets := []uint32{0}
+		for pos := 0; pos < len(data); {
+			step := int(data[pos]&31) + 1
+			if pos+step > len(data) {
+				step = len(data) - pos
+			}
+			pos += step
+			offsets = append(offsets, uint32(pos))
+		}
+		n := len(offsets) - 1
+		live := liveMask & ((uint64(1) << len(words)) - 1)
+		var want []uint32
+		for i := 0; i < n; i++ {
+			v := data[offsets[i]:offsets[i+1]]
+			for j := range words {
+				if live&(1<<j) != 0 && pats[j].Match(v) {
+					want = append(want, uint32(i))
+					break
+				}
+			}
+		}
+		got := ws.AppendHoldersMask(nil, offsets, data, live, nil)
+		if len(got) != len(want) {
+			t.Fatalf("got %d matches, want %d", len(got), len(want))
+		}
+		for i := range want {
+			if got[i] != want[i] {
+				t.Fatalf("match %d: got %d, want %d", i, got[i], want[i])
+			}
+		}
+	})
 }
 
 // benchValues returns log-like values: words of a vocabulary, ids and
@@ -383,6 +572,31 @@ func benchValues(n int) ([]uint32, []byte) {
 	}
 
 	return offsets, data
+}
+
+// BenchmarkWordsScan measures multi-word OR scan throughput across 2, 8, 32, and 64 words.
+func BenchmarkWordsScan(b *testing.B) {
+	offsets, data := benchValues(16384)
+	pool := make([]string, 64)
+	for i := range pool {
+		pool[i] = string([]byte{
+			byte('k' + i%15),
+			byte('q' + (i/15)%10),
+			byte('v' + (i*3)%5),
+			byte('0' + i%10),
+			byte('a' + (i*7)%26),
+		})
+	}
+	for _, k := range []int{2, 8, 32, 64} {
+		ws := NewWords(pool[:k])
+		b.Run("words="+string([]byte{byte('0' + k/10), byte('0' + k%10)}), func(b *testing.B) {
+			b.SetBytes(int64(len(data)))
+			var dst []uint32
+			for b.Loop() {
+				dst = ws.AppendHolders(dst[:0], offsets, data)
+			}
+		})
+	}
 }
 
 // BenchmarkWords compares one pass for k rare words with a pass per word.

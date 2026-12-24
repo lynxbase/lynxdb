@@ -418,7 +418,7 @@ A reload reads the config file and the environment, not the server's flags. It a
 lynxdb version [--short | --json]
 ```
 
-`--short` prints the version string; `--json` (also the default when stdout is not a terminal) prints name, version, commit, build date, Go version, OS and architecture.
+`--short` prints the version string; `--json` (also the default when stdout is not a terminal) prints name, version, commit, build date, Go version, OS, architecture, SIMD build state, active runtime ISA and PGO state.
 
 ## completion
 

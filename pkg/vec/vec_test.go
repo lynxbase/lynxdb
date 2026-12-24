@@ -221,12 +221,136 @@ func BenchmarkMaskEq8(b *testing.B) {
 	}
 }
 
+func BenchmarkMaskAnd(b *testing.B) {
+	a := make([]uint8, len(benchMask))
+	rhs := make([]uint8, len(benchMask))
+	MaskEq8(a, benchCodes, 3)
+	MaskEq8(rhs, benchCodes, 5)
+	b.SetBytes(int64(len(benchMask)))
+	for i := 0; i < b.N; i++ {
+		MaskAnd(benchMask, a, rhs)
+	}
+}
+
 func BenchmarkMaskCount(b *testing.B) {
 	MaskEq8(benchMask, benchCodes, 3)
 	b.SetBytes(int64(len(benchMask)))
 	for i := 0; i < b.N; i++ {
 		benchSink = MaskCount(benchMask)
 	}
+}
+
+func TestMaskKernelsParityAndAlignment(t *testing.T) {
+	t.Parallel()
+	r := rand.New(rand.NewSource(99))
+	// Cover lengths up to 128 KiB, including 127*4*width accumulator boundaries
+	// for 128-bit (8128), 256-bit (16256), and 512-bit (32512) vectors.
+	lengths := []int{
+		0, 1, 2, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 65,
+		127, 128, 129, 255, 256, 257, 511, 512, 513,
+		8127, 8128, 8129, 16255, 16256, 16257, 32511, 32512, 32513, 131072,
+	}
+	maxLen := 131072 + 64
+	rawSrc := make([]uint8, maxLen)
+	rawOther := make([]uint8, maxLen)
+	for i := range rawSrc {
+		rawSrc[i] = uint8(r.Intn(4))
+		if r.Intn(3) == 0 {
+			rawOther[i] = 0xFF
+		}
+	}
+	rawDst := make([]uint8, maxLen)
+	rawAnd := make([]uint8, maxLen)
+
+	for _, off := range []int{0, 1, 7, 15, 31, 63} {
+		for _, n := range lengths {
+			if off > 0 && n > 32768 {
+				continue
+			}
+			src := rawSrc[off : off+n]
+			other := rawOther[off : off+n]
+			dst := rawDst[off : off+n]
+			andDst := rawAnd[off : off+n]
+
+			MaskEq8(dst, src, 2)
+			MaskAnd(andDst, dst, other)
+
+			wantEqCount := 0
+			wantAndCount := 0
+			for i := 0; i < n; i++ {
+				wantEq := uint8(0)
+				if src[i] == 2 {
+					wantEq = 0xFF
+					wantEqCount++
+				}
+				if dst[i] != wantEq {
+					t.Fatalf("off=%d n=%d MaskEq8[%d]=%#x want %#x", off, n, i, dst[i], wantEq)
+				}
+				wantAnd := wantEq & other[i]
+				if wantAnd != 0 {
+					wantAndCount++
+				}
+				if andDst[i] != wantAnd {
+					t.Fatalf("off=%d n=%d MaskAnd[%d]=%#x want %#x", off, n, i, andDst[i], wantAnd)
+				}
+			}
+			if got := MaskCount(dst); got != wantEqCount {
+				t.Fatalf("off=%d n=%d MaskCount(eq)=%d want %d", off, n, got, wantEqCount)
+			}
+			if got := MaskCount(andDst); got != wantAndCount {
+				t.Fatalf("off=%d n=%d MaskCount(and)=%d want %d", off, n, got, wantAndCount)
+			}
+		}
+	}
+}
+
+func FuzzMaskKernels(f *testing.F) {
+	f.Add([]byte{0, 1, 2, 3, 2, 0}, uint8(2), uint8(0))
+	f.Add(make([]byte, 131), uint8(0), uint8(3))
+	f.Add(make([]byte, 4097), uint8(7), uint8(15))
+	f.Fuzz(func(t *testing.T, raw []byte, needle, shift uint8) {
+		off := int(shift) & 31
+		if off > len(raw) {
+			off = 0
+		}
+		src := raw[off:]
+		n := len(src)
+		eq := make([]uint8, n+off)[off:]
+		other := make([]uint8, n+off)[off:]
+		and := make([]uint8, n+off)[off:]
+		for i, b := range src {
+			if b&1 == 0 {
+				other[i] = 0xFF
+			}
+		}
+		MaskEq8(eq, src, needle)
+		MaskAnd(and, eq, other)
+
+		wantEq, wantAnd := 0, 0
+		for i := 0; i < n; i++ {
+			we := uint8(0)
+			if src[i] == needle {
+				we = 0xFF
+				wantEq++
+			}
+			if eq[i] != we {
+				t.Fatalf("MaskEq8[%d]=%#x want %#x", i, eq[i], we)
+			}
+			wa := we & other[i]
+			if wa != 0 {
+				wantAnd++
+			}
+			if and[i] != wa {
+				t.Fatalf("MaskAnd[%d]=%#x want %#x", i, and[i], wa)
+			}
+		}
+		if got := MaskCount(eq); got != wantEq {
+			t.Fatalf("MaskCount(eq)=%d want %d", got, wantEq)
+		}
+		if got := MaskCount(and); got != wantAnd {
+			t.Fatalf("MaskCount(and)=%d want %d", got, wantAnd)
+		}
+	})
 }
 
 func BenchmarkHistogram8(b *testing.B) {

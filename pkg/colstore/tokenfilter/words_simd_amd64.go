@@ -8,77 +8,82 @@ import (
 	"unsafe"
 )
 
-var (
-	teddyHasAVX512 = archsimd.X86.AVX512()
-	teddyHasAVX2   = archsimd.X86.AVX2()
-)
+var teddyHasAVX512, teddyHasAVX2 = initTeddyX86()
+
+func initTeddyX86() (hasAVX512, hasAVX2 bool) {
+	hasAVX512 = archsimd.X86.AVX512()
+	hasAVX2 = archsimd.X86.AVX2()
+	if maxBits, explicit := godebugSIMDMaxBits(); explicit {
+		if maxBits < 512 {
+			hasAVX512 = false
+		}
+		if maxBits < 256 {
+			hasAVX2 = false
+		}
+	}
+
+	return hasAVX512, hasAVX2
+}
 
 // WordsSIMD reports whether hardware SIMD Teddy kernels are active on this build and CPU.
 func WordsSIMD() bool { return teddyHasAVX512 || teddyHasAVX2 }
 
-func broadcast16x2(src [16]uint8) archsimd.Uint8x32 {
+func dup16x2(src [16]uint8) [32]uint8 {
 	var a [32]uint8
 	copy(a[0:16], src[:])
 	copy(a[16:32], src[:])
 
-	return archsimd.LoadUint8x32Array(&a)
+	return a
 }
 
-func broadcast16x4(src [16]uint8) archsimd.Uint8x64 {
+func dup16x4(src [16]uint8) [64]uint8 {
 	var a [64]uint8
 	copy(a[0:16], src[:])
 	copy(a[16:32], src[:])
 	copy(a[32:48], src[:])
 	copy(a[48:64], src[:])
 
-	return archsimd.LoadUint8x64Array(&a)
-}
-
-func (ws *Words) activeBucketMask(live uint64) uint8 {
-	var mask uint8
-	for b := 0; b < 8; b++ {
-		if ws.bucketWords[b]&live != 0 {
-			mask |= 1 << b
-		}
-	}
-
-	return mask
+	return a
 }
 
 func (ws *Words) scanRangeSIMD(dst []uint32, outBits []uint64, offsets []uint32, data []byte, startEntry, endEntry int, live uint64, skip []uint64) ([]uint32, bool) {
 	if !teddyHasAVX512 && !teddyHasAVX2 {
 		return dst, false
 	}
+
+	return ws.scanTeddyGroups(dst, outBits, offsets, data, startEntry, endEntry, live, skip), true
+}
+
+func (ws *Words) scanTeddyGroupSIMD(
+	dst []uint32,
+	outBits []uint64,
+	offsets []uint32,
+	data []byte,
+	startEntry, endEntry int,
+	live uint64,
+	skip []uint64,
+	lo2, hi2 *[2][16]uint8,
+	lo3, hi3 *[3][16]uint8,
+) []uint32 {
 	bmask := ws.activeBucketMask(live)
 	if bmask == 0 {
-		return dst, true
+		return dst
 	}
 	if live&ws.short2 == 0 {
 		if teddyHasAVX512 {
-			return ws.scanTeddy3AVX512(dst, outBits, offsets, data, startEntry, endEntry, live, bmask, skip), true
+			return ws.scanTeddy3AVX512(dst, outBits, offsets, data, startEntry, endEntry, live, bmask, skip, lo3, hi3)
 		}
 
-		return ws.scanTeddy3AVX2(dst, outBits, offsets, data, startEntry, endEntry, live, bmask, skip), true
+		return ws.scanTeddy3AVX2(dst, outBits, offsets, data, startEntry, endEntry, live, bmask, skip, lo3, hi3)
 	}
 	if teddyHasAVX512 {
-		return ws.scanTeddy2AVX512(dst, outBits, offsets, data, startEntry, endEntry, live, bmask, skip), true
+		return ws.scanTeddy2AVX512(dst, outBits, offsets, data, startEntry, endEntry, live, bmask, skip, lo2, hi2)
 	}
 
-	return ws.scanTeddy2AVX2(dst, outBits, offsets, data, startEntry, endEntry, live, bmask, skip), true
+	return ws.scanTeddy2AVX2(dst, outBits, offsets, data, startEntry, endEntry, live, bmask, skip, lo2, hi2)
 }
 
-func (ws *Words) verifyBuckets(data []byte, lo, hi, at int, live uint64, bmask uint8, fpOff []int) bool {
-	for bm := bmask; bm != 0; bm &= bm - 1 {
-		b := bits.TrailingZeros8(bm)
-		if cand := ws.bucketWords[b] & live; cand != 0 && ws.verifyAnyAt(data, lo, hi, at, cand, fpOff) {
-			return true
-		}
-	}
-
-	return false
-}
-
-func (ws *Words) scanTeddy3AVX2(dst []uint32, outBits []uint64, offsets []uint32, data []byte, startEntry, endEntry int, live uint64, activeBuckets uint8, skip []uint64) []uint32 {
+func (ws *Words) scanTeddy3AVX2(dst []uint32, outBits []uint64, offsets []uint32, data []byte, startEntry, endEntry int, live uint64, activeBuckets uint8, skip []uint64, loT, hiT *[3][16]uint8) []uint32 {
 	entry := startEntry
 	if skip != nil {
 		for entry < endEntry && skipBit(skip, entry) {
@@ -91,13 +96,22 @@ func (ws *Words) scanTeddy3AVX2(dst []uint32, outBits []uint64, offsets []uint32
 	end := int(offsets[endEntry])
 	pos := int(offsets[entry])
 
+	// Materialize all byte-replicated tables before loading YMM registers so
+	// scalar SSE stack copies do not interleave with 256-bit AVX instructions.
+	tLo0 := dup16x2(loT[0])
+	tHi0 := dup16x2(hiT[0])
+	tLo1 := dup16x2(loT[1])
+	tHi1 := dup16x2(hiT[1])
+	tLo2 := dup16x2(loT[2])
+	tHi2 := dup16x2(hiT[2])
+
 	ab := archsimd.BroadcastUint8x32(activeBuckets)
-	lo0 := broadcast16x2(ws.teddy3Lo[0]).And(ab)
-	hi0 := broadcast16x2(ws.teddy3Hi[0])
-	lo1 := broadcast16x2(ws.teddy3Lo[1])
-	hi1 := broadcast16x2(ws.teddy3Hi[1])
-	lo2 := broadcast16x2(ws.teddy3Lo[2])
-	hi2 := broadcast16x2(ws.teddy3Hi[2])
+	lo0 := archsimd.LoadUint8x32Array(&tLo0).And(ab)
+	hi0 := archsimd.LoadUint8x32Array(&tHi0)
+	lo1 := archsimd.LoadUint8x32Array(&tLo1)
+	hi1 := archsimd.LoadUint8x32Array(&tHi1)
+	lo2 := archsimd.LoadUint8x32Array(&tLo2)
+	hi2 := archsimd.LoadUint8x32Array(&tHi2)
 
 	for pos+2 < end && entry < endEntry {
 		rel, scanned, bm := findTeddy3AVX2(data[pos:end], lo0, hi0, lo1, hi1, lo2, hi2)
@@ -106,7 +120,7 @@ func (ws *Words) scanTeddy3AVX2(dst []uint32, outBits []uint64, offsets []uint32
 			if pos+2 >= end {
 				break
 			}
-			rel, bm = ws.findTeddy3Tail(data[pos:end], activeBuckets)
+			rel, bm = findTeddy3Tail(data[pos:end], loT, hiT, activeBuckets)
 			if rel < 0 {
 				break
 			}
@@ -148,10 +162,12 @@ func (ws *Words) scanTeddy3AVX2(dst []uint32, outBits []uint64, offsets []uint32
 		pos = at + 1
 	}
 
+	archsimd.ClearAVXUpperBits()
+
 	return dst
 }
 
-func (ws *Words) scanTeddy3AVX512(dst []uint32, outBits []uint64, offsets []uint32, data []byte, startEntry, endEntry int, live uint64, activeBuckets uint8, skip []uint64) []uint32 {
+func (ws *Words) scanTeddy3AVX512(dst []uint32, outBits []uint64, offsets []uint32, data []byte, startEntry, endEntry int, live uint64, activeBuckets uint8, skip []uint64, loT, hiT *[3][16]uint8) []uint32 {
 	entry := startEntry
 	if skip != nil {
 		for entry < endEntry && skipBit(skip, entry) {
@@ -164,13 +180,20 @@ func (ws *Words) scanTeddy3AVX512(dst []uint32, outBits []uint64, offsets []uint
 	end := int(offsets[endEntry])
 	pos := int(offsets[entry])
 
+	tLo0 := dup16x4(loT[0])
+	tHi0 := dup16x4(hiT[0])
+	tLo1 := dup16x4(loT[1])
+	tHi1 := dup16x4(hiT[1])
+	tLo2 := dup16x4(loT[2])
+	tHi2 := dup16x4(hiT[2])
+
 	ab := archsimd.BroadcastUint8x64(activeBuckets)
-	lo0 := broadcast16x4(ws.teddy3Lo[0]).And(ab)
-	hi0 := broadcast16x4(ws.teddy3Hi[0])
-	lo1 := broadcast16x4(ws.teddy3Lo[1])
-	hi1 := broadcast16x4(ws.teddy3Hi[1])
-	lo2 := broadcast16x4(ws.teddy3Lo[2])
-	hi2 := broadcast16x4(ws.teddy3Hi[2])
+	lo0 := archsimd.LoadUint8x64Array(&tLo0).And(ab)
+	hi0 := archsimd.LoadUint8x64Array(&tHi0)
+	lo1 := archsimd.LoadUint8x64Array(&tLo1)
+	hi1 := archsimd.LoadUint8x64Array(&tHi1)
+	lo2 := archsimd.LoadUint8x64Array(&tLo2)
+	hi2 := archsimd.LoadUint8x64Array(&tHi2)
 
 	for pos+2 < end && entry < endEntry {
 		rel, scanned, bm := findTeddy3AVX512(data[pos:end], lo0, hi0, lo1, hi1, lo2, hi2)
@@ -179,7 +202,7 @@ func (ws *Words) scanTeddy3AVX512(dst []uint32, outBits []uint64, offsets []uint
 			if pos+2 >= end {
 				break
 			}
-			rel, bm = ws.findTeddy3Tail(data[pos:end], activeBuckets)
+			rel, bm = findTeddy3Tail(data[pos:end], loT, hiT, activeBuckets)
 			if rel < 0 {
 				break
 			}
@@ -221,26 +244,9 @@ func (ws *Words) scanTeddy3AVX512(dst []uint32, outBits []uint64, offsets []uint
 		pos = at + 1
 	}
 
+	archsimd.ClearAVXUpperBits()
+
 	return dst
-}
-
-func (ws *Words) findTeddy3Tail(buf []byte, activeBuckets uint8) (int, uint8) {
-	for i := 0; i+2 < len(buf); i++ {
-		c0, c1, c2 := buf[i], buf[i+1], buf[i+2]
-		m0 := ws.teddy3Lo[0][c0&0x0F] & ws.teddy3Hi[0][c0>>4] & activeBuckets
-		if m0 == 0 {
-			continue
-		}
-		m1 := m0 & ws.teddy3Lo[1][c1&0x0F] & ws.teddy3Hi[1][c1>>4]
-		if m1 == 0 {
-			continue
-		}
-		if m2 := m1 & ws.teddy3Lo[2][c2&0x0F] & ws.teddy3Hi[2][c2>>4]; m2 != 0 {
-			return i, m2
-		}
-	}
-
-	return -1, 0
 }
 
 func findTeddy3AVX2(buf []byte, lo0, hi0, lo1, hi1, lo2, hi2 archsimd.Uint8x32) (rel, scanned int, bmask uint8) {
@@ -254,8 +260,8 @@ func findTeddy3AVX2(buf []byte, lo0, hi0, lo1, hi1, lo2, hi2 archsimd.Uint8x32) 
 	i := 0
 	for ; i+32 <= n; i += 32 {
 		v := archsimd.LoadUint8x32Array((*[32]uint8)(unsafe.Add(base, i)))
-		lo := v.And(mask0F).AsInt8x32()
-		hi := v.AsUint16x16().ShiftAllRight(4).AsUint8x32().And(mask0F).AsInt8x32()
+		lo := v.And(mask0F).BitsToInt8()
+		hi := v.ReshapeToUint16s().ShiftAllRight(4).ReshapeToUint8s().And(mask0F).BitsToInt8()
 
 		r0 := lo0.PermuteOrZeroGrouped(lo).And(hi0.PermuteOrZeroGrouped(hi))
 		r1 := lo1.PermuteOrZeroGrouped(lo).And(hi1.PermuteOrZeroGrouped(hi))
@@ -294,16 +300,16 @@ func findTeddy3AVX512(buf []byte, lo0, hi0, lo1, hi1, lo2, hi2 archsimd.Uint8x64
 	i := 0
 	for ; i+64 <= n; i += 64 {
 		v := archsimd.LoadUint8x64Array((*[64]uint8)(unsafe.Add(base, i)))
-		lo := v.And(mask0F).AsInt8x64()
-		hi := v.AsUint16x32().ShiftAllRight(4).AsUint8x64().And(mask0F).AsInt8x64()
+		lo := v.And(mask0F).BitsToInt8()
+		hi := v.ReshapeToUint16s().ShiftAllRight(4).ReshapeToUint8s().And(mask0F).BitsToInt8()
 
 		r0 := lo0.PermuteOrZeroGrouped(lo).And(hi0.PermuteOrZeroGrouped(hi))
 		r1 := lo1.PermuteOrZeroGrouped(lo).And(hi1.PermuteOrZeroGrouped(hi))
 		r2 := lo2.PermuteOrZeroGrouped(lo).And(hi2.PermuteOrZeroGrouped(hi))
 
-		y0 := prev0.AsUint64x8().ConcatPermute(r0.AsUint64x8(), shiftIdx).AsUint8x64()
+		y0 := prev0.ReshapeToUint64s().ConcatPermute(r0.ReshapeToUint64s(), shiftIdx).ReshapeToUint8s()
 		s0 := r0.ConcatShiftBytesRightGrouped(y0, 14)
-		y1 := prev1.AsUint64x8().ConcatPermute(r1.AsUint64x8(), shiftIdx).AsUint8x64()
+		y1 := prev1.ReshapeToUint64s().ConcatPermute(r1.ReshapeToUint64s(), shiftIdx).ReshapeToUint8s()
 		s1 := r1.ConcatShiftBytesRightGrouped(y1, 15)
 
 		cand := s0.And(s1).And(r2)
@@ -320,7 +326,7 @@ func findTeddy3AVX512(buf []byte, lo0, hi0, lo1, hi1, lo2, hi2 archsimd.Uint8x64
 	return -1, i - 2, 0
 }
 
-func (ws *Words) scanTeddy2AVX2(dst []uint32, outBits []uint64, offsets []uint32, data []byte, startEntry, endEntry int, live uint64, activeBuckets uint8, skip []uint64) []uint32 {
+func (ws *Words) scanTeddy2AVX2(dst []uint32, outBits []uint64, offsets []uint32, data []byte, startEntry, endEntry int, live uint64, activeBuckets uint8, skip []uint64, loT, hiT *[2][16]uint8) []uint32 {
 	entry := startEntry
 	if skip != nil {
 		for entry < endEntry && skipBit(skip, entry) {
@@ -333,11 +339,16 @@ func (ws *Words) scanTeddy2AVX2(dst []uint32, outBits []uint64, offsets []uint32
 	end := int(offsets[endEntry])
 	pos := int(offsets[entry])
 
+	tLo0 := dup16x2(loT[0])
+	tHi0 := dup16x2(hiT[0])
+	tLo1 := dup16x2(loT[1])
+	tHi1 := dup16x2(hiT[1])
+
 	ab := archsimd.BroadcastUint8x32(activeBuckets)
-	lo0 := broadcast16x2(ws.teddy2Lo[0]).And(ab)
-	hi0 := broadcast16x2(ws.teddy2Hi[0])
-	lo1 := broadcast16x2(ws.teddy2Lo[1])
-	hi1 := broadcast16x2(ws.teddy2Hi[1])
+	lo0 := archsimd.LoadUint8x32Array(&tLo0).And(ab)
+	hi0 := archsimd.LoadUint8x32Array(&tHi0)
+	lo1 := archsimd.LoadUint8x32Array(&tLo1)
+	hi1 := archsimd.LoadUint8x32Array(&tHi1)
 
 	for pos+1 < end && entry < endEntry {
 		rel, scanned, bm := findTeddy2AVX2(data[pos:end], lo0, hi0, lo1, hi1)
@@ -346,7 +357,7 @@ func (ws *Words) scanTeddy2AVX2(dst []uint32, outBits []uint64, offsets []uint32
 			if pos+1 >= end {
 				break
 			}
-			rel, bm = ws.findTeddy2Tail(data[pos:end], activeBuckets)
+			rel, bm = findTeddy2Tail(data[pos:end], loT, hiT, activeBuckets)
 			if rel < 0 {
 				break
 			}
@@ -388,10 +399,12 @@ func (ws *Words) scanTeddy2AVX2(dst []uint32, outBits []uint64, offsets []uint32
 		pos = at + 1
 	}
 
+	archsimd.ClearAVXUpperBits()
+
 	return dst
 }
 
-func (ws *Words) scanTeddy2AVX512(dst []uint32, outBits []uint64, offsets []uint32, data []byte, startEntry, endEntry int, live uint64, activeBuckets uint8, skip []uint64) []uint32 {
+func (ws *Words) scanTeddy2AVX512(dst []uint32, outBits []uint64, offsets []uint32, data []byte, startEntry, endEntry int, live uint64, activeBuckets uint8, skip []uint64, loT, hiT *[2][16]uint8) []uint32 {
 	entry := startEntry
 	if skip != nil {
 		for entry < endEntry && skipBit(skip, entry) {
@@ -404,11 +417,16 @@ func (ws *Words) scanTeddy2AVX512(dst []uint32, outBits []uint64, offsets []uint
 	end := int(offsets[endEntry])
 	pos := int(offsets[entry])
 
+	tLo0 := dup16x4(loT[0])
+	tHi0 := dup16x4(hiT[0])
+	tLo1 := dup16x4(loT[1])
+	tHi1 := dup16x4(hiT[1])
+
 	ab := archsimd.BroadcastUint8x64(activeBuckets)
-	lo0 := broadcast16x4(ws.teddy2Lo[0]).And(ab)
-	hi0 := broadcast16x4(ws.teddy2Hi[0])
-	lo1 := broadcast16x4(ws.teddy2Lo[1])
-	hi1 := broadcast16x4(ws.teddy2Hi[1])
+	lo0 := archsimd.LoadUint8x64Array(&tLo0).And(ab)
+	hi0 := archsimd.LoadUint8x64Array(&tHi0)
+	lo1 := archsimd.LoadUint8x64Array(&tLo1)
+	hi1 := archsimd.LoadUint8x64Array(&tHi1)
 
 	for pos+1 < end && entry < endEntry {
 		rel, scanned, bm := findTeddy2AVX512(data[pos:end], lo0, hi0, lo1, hi1)
@@ -417,7 +435,7 @@ func (ws *Words) scanTeddy2AVX512(dst []uint32, outBits []uint64, offsets []uint
 			if pos+1 >= end {
 				break
 			}
-			rel, bm = ws.findTeddy2Tail(data[pos:end], activeBuckets)
+			rel, bm = findTeddy2Tail(data[pos:end], loT, hiT, activeBuckets)
 			if rel < 0 {
 				break
 			}
@@ -459,22 +477,9 @@ func (ws *Words) scanTeddy2AVX512(dst []uint32, outBits []uint64, offsets []uint
 		pos = at + 1
 	}
 
+	archsimd.ClearAVXUpperBits()
+
 	return dst
-}
-
-func (ws *Words) findTeddy2Tail(buf []byte, activeBuckets uint8) (int, uint8) {
-	for i := 0; i+1 < len(buf); i++ {
-		c0, c1 := buf[i], buf[i+1]
-		m0 := ws.teddy2Lo[0][c0&0x0F] & ws.teddy2Hi[0][c0>>4] & activeBuckets
-		if m0 == 0 {
-			continue
-		}
-		if m1 := m0 & ws.teddy2Lo[1][c1&0x0F] & ws.teddy2Hi[1][c1>>4]; m1 != 0 {
-			return i, m1
-		}
-	}
-
-	return -1, 0
 }
 
 func findTeddy2AVX2(buf []byte, lo0, hi0, lo1, hi1 archsimd.Uint8x32) (rel, scanned int, bmask uint8) {
@@ -488,8 +493,8 @@ func findTeddy2AVX2(buf []byte, lo0, hi0, lo1, hi1 archsimd.Uint8x32) (rel, scan
 	i := 0
 	for ; i+32 <= n; i += 32 {
 		v := archsimd.LoadUint8x32Array((*[32]uint8)(unsafe.Add(base, i)))
-		lo := v.And(mask0F).AsInt8x32()
-		hi := v.AsUint16x16().ShiftAllRight(4).AsUint8x32().And(mask0F).AsInt8x32()
+		lo := v.And(mask0F).BitsToInt8()
+		hi := v.ReshapeToUint16s().ShiftAllRight(4).ReshapeToUint8s().And(mask0F).BitsToInt8()
 
 		r0 := lo0.PermuteOrZeroGrouped(lo).And(hi0.PermuteOrZeroGrouped(hi))
 		r1 := lo1.PermuteOrZeroGrouped(lo).And(hi1.PermuteOrZeroGrouped(hi))
@@ -523,13 +528,13 @@ func findTeddy2AVX512(buf []byte, lo0, hi0, lo1, hi1 archsimd.Uint8x64) (rel, sc
 	i := 0
 	for ; i+64 <= n; i += 64 {
 		v := archsimd.LoadUint8x64Array((*[64]uint8)(unsafe.Add(base, i)))
-		lo := v.And(mask0F).AsInt8x64()
-		hi := v.AsUint16x32().ShiftAllRight(4).AsUint8x64().And(mask0F).AsInt8x64()
+		lo := v.And(mask0F).BitsToInt8()
+		hi := v.ReshapeToUint16s().ShiftAllRight(4).ReshapeToUint8s().And(mask0F).BitsToInt8()
 
 		r0 := lo0.PermuteOrZeroGrouped(lo).And(hi0.PermuteOrZeroGrouped(hi))
 		r1 := lo1.PermuteOrZeroGrouped(lo).And(hi1.PermuteOrZeroGrouped(hi))
 
-		y0 := prev0.AsUint64x8().ConcatPermute(r0.AsUint64x8(), shiftIdx).AsUint8x64()
+		y0 := prev0.ReshapeToUint64s().ConcatPermute(r0.ReshapeToUint64s(), shiftIdx).ReshapeToUint8s()
 		s0 := r0.ConcatShiftBytesRightGrouped(y0, 15)
 
 		cand := s0.And(r1)

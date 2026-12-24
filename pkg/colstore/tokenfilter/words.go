@@ -42,14 +42,24 @@ type wordBigram struct {
 	hasC2  bool
 }
 
+// teddyGroup holds 8-bucket Slim Teddy nibble LUTs for up to 8 words (at most
+// 1 word per bucket), preventing cross-word nibble saturation on 9..64 word sets.
+type teddyGroup struct {
+	liveMask uint64
+	teddy2Lo [2][16]uint8
+	teddy2Hi [2][16]uint8
+	teddy3Lo [3][16]uint8
+	teddy3Hi [3][16]uint8
+}
+
 // Words finds, in one pass over values, which of up to MaxWords words they
 // hold, each matched as Word(w).IgnoreCase() matches it: a token of ASCII
 // letters and digits in any case, with no letter or digit beside it.
 //
 // Contiguous batch scans use rare 2-byte SWAR fingerprints with a 3rd-byte
 // pre-check on scalar builds and 8-bucket 2/3-byte Slim Teddy (Hyperscan,
-// NSDI'19) on amd64 builds with AVX2 or AVX-512, verifying candidate words
-// within each entry's bounds.
+// NSDI'19) on amd64 builds with AVX2 or AVX-512 and arm64 builds with NEON,
+// verifying candidate words within each entry's bounds.
 type Words struct {
 	// t is allocated only when short1 != 0 or len(bigrams) > 16 (fallback
 	// token-start scanner), keeping compiled OR queries small.
@@ -72,6 +82,9 @@ type Words struct {
 	teddy2Hi    [2][16]uint8
 	teddy3Lo    [3][16]uint8
 	teddy3Hi    [3][16]uint8
+	// teddyGroups is populated only when len(words) > 8 so each 8-bucket
+	// Slim Teddy pass keeps at most one word per bucket.
+	teddyGroups []teddyGroup
 }
 
 // ASCIIWord returns the word of a pattern that a Words matcher can take: a
@@ -159,6 +172,9 @@ func NewWords(words []string) *Words {
 		fp2Off: make([]int, len(words)),
 		fp3Off: make([]int, len(words)),
 	}
+	if len(words) > 8 {
+		ws.teddyGroups = make([]teddyGroup, (len(words)+7)/8)
+	}
 	for j, w := range words {
 		lw := []byte(w)
 		mask := make([]byte, len(lw))
@@ -174,6 +190,11 @@ func NewWords(words []string) *Words {
 		bucket := j & 7
 		bbit := uint8(1) << bucket
 		ws.bucketWords[bucket] |= bit
+		var grp *teddyGroup
+		if len(ws.teddyGroups) > 0 {
+			grp = &ws.teddyGroups[j>>3]
+			grp.liveMask |= bit
+		}
 
 		if len(lw) < 2 {
 			ws.short1 |= bit
@@ -226,6 +247,13 @@ func NewWords(words []string) *Words {
 				if c >= 'a' && c <= 'z' {
 					ws.teddy2Hi[k][(c-0x20)>>4] |= bbit
 				}
+				if grp != nil {
+					grp.teddy2Lo[k][c&0x0F] |= bbit
+					grp.teddy2Hi[k][c>>4] |= bbit
+					if c >= 'a' && c <= 'z' {
+						grp.teddy2Hi[k][(c-0x20)>>4] |= bbit
+					}
+				}
 			}
 			if len(lw) < 3 {
 				ws.short2 |= bit
@@ -238,6 +266,13 @@ func NewWords(words []string) *Words {
 					ws.teddy3Hi[k][c>>4] |= bbit
 					if c >= 'a' && c <= 'z' {
 						ws.teddy3Hi[k][(c-0x20)>>4] |= bbit
+					}
+					if grp != nil {
+						grp.teddy3Lo[k][c&0x0F] |= bbit
+						grp.teddy3Hi[k][c>>4] |= bbit
+						if c >= 'a' && c <= 'z' {
+							grp.teddy3Hi[k][(c-0x20)>>4] |= bbit
+						}
 					}
 				}
 			}

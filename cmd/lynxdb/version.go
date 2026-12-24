@@ -52,6 +52,9 @@ func runVersion(short, jsonOut bool) error {
 		fmt.Println(t.KeyValue("Commit", buildinfo.Commit))
 		fmt.Println(t.KeyValue("Built", buildinfo.Date))
 		fmt.Println(t.KeyValue("Go", buildinfo.Runtime()))
+		fmt.Println(t.KeyValue("SIMD", buildinfo.SIMD()))
+		fmt.Println(t.KeyValue("ISA", buildinfo.ISA()))
+		fmt.Println(t.KeyValue("PGO", buildinfo.PGO()))
 		fmt.Println()
 	}
 

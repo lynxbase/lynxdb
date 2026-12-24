@@ -94,6 +94,8 @@ jobs:
           persist-credentials: false
       - uses: $/.github/actions/mise
       - run: mise run test
+      - run: mise run test:simd-widths
+      - run: mise run test:nosimd
       - if: matrix.platform == 'linux amd64'
         run: mise run test:e2e
 

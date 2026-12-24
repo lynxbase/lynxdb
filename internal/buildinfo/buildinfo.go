@@ -15,6 +15,7 @@ package buildinfo
 import (
 	"fmt"
 	"runtime"
+	"runtime/debug"
 )
 
 // Version, Commit, and Date are set at build time via -ldflags.
@@ -31,8 +32,33 @@ func Runtime() string {
 	return fmt.Sprintf("%s %s/%s", runtime.Version(), runtime.GOOS, runtime.GOARCH)
 }
 
+// PGO reports whether the binary was compiled with profile-guided optimization
+// ("on" or "off"), detected from the embedded Go build settings.
+func PGO() string {
+	bi, ok := debug.ReadBuildInfo()
+	if !ok {
+		return "off"
+	}
+
+	return pgoFromSettings(bi.Settings)
+}
+
+func pgoFromSettings(settings []debug.BuildSetting) string {
+	for _, s := range settings {
+		if s.Key == "-pgo" {
+			if s.Value != "" && s.Value != "off" {
+				return "on"
+			}
+
+			return "off"
+		}
+	}
+
+	return "off"
+}
+
 // Info returns a structured map of build information suitable for JSON
-// serialization. Keys: version, commit, date, go, os, arch.
+// serialization. Keys: name, version, commit, date, go, os, arch, simd, isa, pgo.
 func Info() map[string]string {
 	return map[string]string{
 		"name":    "LynxDB",
@@ -42,5 +68,8 @@ func Info() map[string]string {
 		"go":      runtime.Version(),
 		"os":      runtime.GOOS,
 		"arch":    runtime.GOARCH,
+		"simd":    SIMD(),
+		"isa":     ISA(),
+		"pgo":     PGO(),
 	}
 }

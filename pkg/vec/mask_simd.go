@@ -1,4 +1,4 @@
-//go:build goexperiment.simd && go1.27
+//go:build goexperiment.simd && (amd64 || arm64) && go1.27
 
 package vec
 
@@ -7,52 +7,160 @@ import (
 	"unsafe"
 )
 
-// SIMD reports whether the wide kernels use hardware vectors.
-const SIMD = true
+// minMaskSIMDBytes is the minimum vector width (128-bit = 16 bytes) below
+// which dispatching into wide SIMD kernels and clearing AVX upper state cannot
+// process a single vector.
+const minMaskSIMDBytes = 16
 
 func asInt8(s []uint8) []int8 {
 	return unsafe.Slice((*int8)(unsafe.Pointer(unsafe.SliceData(s))), len(s))
 }
 
 func maskEq8Wide(dst, src []uint8, c uint8) int {
-	bc := simd.BroadcastUint8s(c)
-	width := bc.Len()
-	out := asInt8(dst)
-	i := 0
-	for ; i+width <= len(src); i += width {
-		simd.LoadUint8s(src[i:]).Equal(bc).ToInt8s().Store(out[i:])
+	if !SIMD || len(src) < minMaskSIMDBytes {
+		return 0
+	}
+	n := maskEq8SIMD(dst, src, c)
+	if n != 0 {
+		clearAVXUpperBits()
 	}
 
-	return i
+	return n
+}
+
+func maskEq8SIMD(dst, src []uint8, c uint8) int {
+	bc := simd.BroadcastUint8s(c)
+	width := bc.Len()
+	s := src
+	o := asInt8(dst[:len(src)])
+	w4 := 4 * width
+	for len(s) >= w4 {
+		w2 := 2 * width
+		w3 := 3 * width
+		v0 := simd.LoadUint8s(s).Equal(bc).ToInt8s()
+		v1 := simd.LoadUint8s(s[width:]).Equal(bc).ToInt8s()
+		v2 := simd.LoadUint8s(s[w2:]).Equal(bc).ToInt8s()
+		v3 := simd.LoadUint8s(s[w3:]).Equal(bc).ToInt8s()
+		v0.Store(o)
+		v1.Store(o[width:])
+		v2.Store(o[w2:])
+		v3.Store(o[w3:])
+		s = s[w4:]
+		o = o[w4:]
+	}
+	for len(s) >= width {
+		simd.LoadUint8s(s).Equal(bc).ToInt8s().Store(o)
+		s = s[width:]
+		o = o[width:]
+	}
+
+	return len(src) - len(s)
 }
 
 func maskAndWide(dst, a, b []uint8) int {
-	var probe simd.Uint8s
-	width := probe.Len()
-	i := 0
-	for ; i+width <= len(a); i += width {
-		simd.LoadUint8s(a[i:]).And(simd.LoadUint8s(b[i:])).Store(dst[i:])
+	if !SIMD || len(a) < minMaskSIMDBytes {
+		return 0
+	}
+	n := maskAndSIMD(dst, a, b)
+	if n != 0 {
+		clearAVXUpperBits()
 	}
 
-	return i
+	return n
+}
+
+func maskAndSIMD(dst, a, b []uint8) int {
+	var probe simd.Uint8s
+	width := probe.Len()
+	n := len(a)
+	sa := a
+	sb := b[:n]
+	sd := dst[:n]
+	w4 := 4 * width
+	for len(sa) >= w4 {
+		w2 := 2 * width
+		w3 := 3 * width
+		v0 := simd.LoadUint8s(sa).And(simd.LoadUint8s(sb))
+		v1 := simd.LoadUint8s(sa[width:]).And(simd.LoadUint8s(sb[width:]))
+		v2 := simd.LoadUint8s(sa[w2:]).And(simd.LoadUint8s(sb[w2:]))
+		v3 := simd.LoadUint8s(sa[w3:]).And(simd.LoadUint8s(sb[w3:]))
+		v0.Store(sd)
+		v1.Store(sd[width:])
+		v2.Store(sd[w2:])
+		v3.Store(sd[w3:])
+		sa = sa[w4:]
+		sb = sb[w4:]
+		sd = sd[w4:]
+	}
+	for len(sa) >= width {
+		simd.LoadUint8s(sa).And(simd.LoadUint8s(sb)).Store(sd)
+		sa = sa[width:]
+		sb = sb[width:]
+		sd = sd[width:]
+	}
+
+	return n - len(sa)
 }
 
 func maskCountWide(mask []uint8) (count, consumed int) {
+	if !SIMD || len(mask) < minMaskSIMDBytes {
+		return 0, 0
+	}
+	count, consumed = maskCountSIMD(mask)
+	if consumed != 0 {
+		clearAVXUpperBits()
+	}
+
+	return count, consumed
+}
+
+func maskCountSIMD(mask []uint8) (count, consumed int) {
 	var probe simd.Int8s
 	width := probe.Len()
 	in := asInt8(mask)
 	var lanes [64]int8
-	i := 0
-	for i+width <= len(in) {
-		// Each vector adds at most 1 to a lane, so 127 of them cannot overflow it.
-		steps := (len(in) - i) / width
-		if steps > 127 {
-			steps = 127
+	s := in
+	w4 := 4 * width
+	for len(s) >= w4 {
+		// Four accumulators keep 4 independent vector pipelines busy and each
+		// lane sums at most 127 values (-1 per selected row), never overflowing int8.
+		chunks := len(s) / w4
+		if chunks > 127 {
+			chunks = 127
 		}
+		var a0, a1, a2, a3 simd.Int8s
+		w2 := 2 * width
+		w3 := 3 * width
+		for k := 0; k < chunks; k++ {
+			a0 = a0.Sub(simd.LoadInt8s(s))
+			a1 = a1.Sub(simd.LoadInt8s(s[width:]))
+			a2 = a2.Sub(simd.LoadInt8s(s[w2:]))
+			a3 = a3.Sub(simd.LoadInt8s(s[w3:]))
+			s = s[w4:]
+		}
+		a0.Store(lanes[:])
+		for _, v := range lanes[:width] {
+			count += int(v)
+		}
+		a1.Store(lanes[:])
+		for _, v := range lanes[:width] {
+			count += int(v)
+		}
+		a2.Store(lanes[:])
+		for _, v := range lanes[:width] {
+			count += int(v)
+		}
+		a3.Store(lanes[:])
+		for _, v := range lanes[:width] {
+			count += int(v)
+		}
+	}
+	// At most 3 vectors remain (< 4*width), so acc cannot overflow int8.
+	if len(s) >= width {
 		var acc simd.Int8s
-		for s := 0; s < steps; s++ {
-			acc = acc.Sub(simd.LoadInt8s(in[i:]))
-			i += width
+		for len(s) >= width {
+			acc = acc.Sub(simd.LoadInt8s(s))
+			s = s[width:]
 		}
 		acc.Store(lanes[:])
 		for _, v := range lanes[:width] {
@@ -60,5 +168,5 @@ func maskCountWide(mask []uint8) (count, consumed int) {
 		}
 	}
 
-	return count, i
+	return count, len(in) - len(s)
 }
