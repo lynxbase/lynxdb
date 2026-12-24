@@ -121,6 +121,9 @@ func (p *parser) parseShow() *ast.ShowTablesStmt {
 	defer p.leave()
 	start := p.next().StartPos() // SHOW
 	p.expectKW(lexer.KWTables)
+	if p.acceptKW(lexer.KWFrom) || p.acceptKW(lexer.KWIn) {
+		p.expect(lexer.Ident)
+	}
 	like := ""
 	if p.acceptKW(lexer.KWLike) {
 		like = p.tokVal(p.expect(lexer.String))

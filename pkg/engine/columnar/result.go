@@ -15,6 +15,22 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
 
+// NewTableResult wraps an exec.Result table and schema as a columnar Result
+// without materializing row maps. Used by catalog probes such as SHOW TABLES.
+func NewTableResult(table *exec.Result, schema ir.Schema, columns []string) *Result {
+	total := 0
+	if table != nil {
+		total = table.Rows
+	}
+	return &Result{
+		Columns:  columns,
+		Columnar: true,
+		total:    total,
+		table:    table,
+		schema:   schema,
+	}
+}
+
 // Len returns the number of rows.
 func (r *Result) Len() int {
 	if r.table != nil {
