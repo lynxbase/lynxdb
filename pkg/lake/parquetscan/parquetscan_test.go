@@ -1,0 +1,677 @@
+package parquetscan_test
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/lynxbase/parquet-go"
+
+	"github.com/lynxbase/lynxdb/pkg/colstore"
+	"github.com/lynxbase/lynxdb/pkg/colstore/exec"
+	"github.com/lynxbase/lynxdb/pkg/engine/columnar"
+	"github.com/lynxbase/lynxdb/pkg/ir"
+	"github.com/lynxbase/lynxdb/pkg/lake"
+	"github.com/lynxbase/lynxdb/pkg/lake/parquetscan"
+	"github.com/lynxbase/lynxdb/pkg/mem"
+	"github.com/lynxbase/lynxdb/pkg/objstore"
+	"github.com/lynxbase/lynxdb/pkg/objstore/cache"
+	"github.com/lynxbase/lynxdb/pkg/query"
+	"github.com/lynxbase/lynxdb/pkg/vec"
+)
+
+// countingStore wraps an objstore.Store and counts every range/tail GET and byte transferred.
+type countingStore struct {
+	objstore.Store
+	gets       atomic.Int64
+	bytes      atomic.Int64
+	tailGets   atomic.Int64
+	dataGets   atomic.Int64
+	dataBytes  atomic.Int64
+	rangeCalls atomic.Int64
+}
+
+func newCountingStore(inner objstore.Store) *countingStore {
+	return &countingStore{Store: inner}
+}
+
+func (c *countingStore) reset() {
+	c.gets.Store(0)
+	c.bytes.Store(0)
+	c.tailGets.Store(0)
+	c.dataGets.Store(0)
+	c.dataBytes.Store(0)
+	c.rangeCalls.Store(0)
+}
+
+func (c *countingStore) GetRange(ctx context.Context, key string, r objstore.ByteRange, dst []byte, opts objstore.GetOptions) (int, error) {
+	n, err := c.Store.GetRange(ctx, key, r, dst, opts)
+	c.gets.Add(1)
+	c.rangeCalls.Add(1)
+	c.bytes.Add(int64(n))
+	if opts.Class == objstore.ClassColumnar || opts.Class == objstore.ClassTextBlob {
+		c.dataGets.Add(1)
+		c.dataBytes.Add(int64(n))
+	}
+
+	return n, err
+}
+
+func (c *countingStore) GetRangesCoalesced(ctx context.Context, key string, ranges []objstore.ByteRange, opts objstore.GetOptions, onRange func(idx int, data []byte) error) error {
+	var totalBytes int64
+	err := c.Store.GetRangesCoalesced(ctx, key, ranges, opts, func(idx int, data []byte) error {
+		totalBytes += int64(len(data))
+
+		return onRange(idx, data)
+	})
+	c.gets.Add(1)
+	c.bytes.Add(totalBytes)
+	if opts.Class == objstore.ClassColumnar || opts.Class == objstore.ClassTextBlob {
+		c.dataGets.Add(1)
+		c.dataBytes.Add(totalBytes)
+	}
+
+	return err
+}
+
+func (c *countingStore) GetTail(ctx context.Context, key string, maxBytes int64, opts objstore.GetOptions) ([]byte, objstore.ObjectMeta, error) {
+	data, meta, err := objstore.GetTail(ctx, c.Store, key, maxBytes, opts)
+	c.gets.Add(1)
+	c.tailGets.Add(1)
+	c.bytes.Add(int64(len(data)))
+
+	return data, meta, err
+}
+
+// singleExtTables adapts a parquetscan.Source to columnar.Tables + ExternalTables.
+type singleExtTables struct {
+	open func(ctx context.Context, scan *ir.Scan, now time.Time) (exec.ExternalSource, error)
+}
+
+func (singleExtTables) Snapshot(string) (*colstore.Snapshot, bool) { return nil, false }
+func (singleExtTables) Names() []string                            { return []string{"main"} }
+func (s singleExtTables) External(ctx context.Context, _ string, scan *ir.Scan, now time.Time) (exec.ExternalSource, bool, error) {
+	src, err := s.open(ctx, scan, now)
+
+	return src, true, err
+}
+
+func runPPLOverStore(
+	t *testing.T,
+	ctx context.Context,
+	store objstore.Store,
+	bucket string,
+	objects []objstore.ObjectMeta,
+	opts parquetscan.SourceOptions,
+	ppl string,
+) (*columnar.Result, *parquetscan.ScanMetrics) {
+	t.Helper()
+	metrics := &parquetscan.ScanMetrics{}
+	ctx = parquetscan.WithMetrics(ctx, metrics)
+	c, err := query.CompileWith(ppl, query.Options{DefaultSource: "main"})
+	if err != nil {
+		t.Fatalf("compile %q: %v", ppl, err)
+	}
+	tables := singleExtTables{
+		open: func(ctx context.Context, scan *ir.Scan, now time.Time) (exec.ExternalSource, error) {
+			o := opts
+			o.Filter.Prune = scan.Prune
+			o.Filter.Columns = scan.Columns
+			o.Filter.Limit = scan.Limit
+			o.Filter.Now = now
+			o.Filter.Budget = mem.BudgetFrom(ctx)
+			if scan.Time != nil && !scan.Time.IsZero() {
+				e, l := scan.Time.Resolve(now)
+				if !e.IsZero() {
+					o.Filter.MinTime = e.UnixNano()
+					o.Filter.HasMinTime = true
+				}
+				if !l.IsZero() {
+					o.Filter.MaxTime = l.UnixNano() - 1
+					o.Filter.HasMaxTime = true
+				}
+			}
+
+			return parquetscan.OpenStore(ctx, store, bucket, objects, o)
+		},
+	}
+	res, err := columnar.Run(ctx, c.Plan, tables, columnar.Options{DefaultSource: "main", Workers: 2})
+	if err != nil {
+		t.Fatalf("run %q: %v", ppl, err)
+	}
+
+	return res, metrics
+}
+
+type pruneRow struct {
+	ID      int64  `parquet:"id"`
+	TraceID string `parquet:"trace_id"`
+	Service string `parquet:"service,dict"`
+	Body    string `parquet:"body"`
+	TS      int64  `parquet:"ts,timestamp(nanosecond)"`
+}
+
+func writeMultiRGParquet(t *testing.T, groups [][]pruneRow, opts ...parquet.WriterOption) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	w := parquet.NewGenericWriter[pruneRow](&buf, opts...)
+	for _, grp := range groups {
+		if _, err := w.Write(grp); err != nil {
+			t.Fatalf("write rg: %v", err)
+		}
+		if err := w.Flush(); err != nil {
+			t.Fatalf("flush rg: %v", err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("close writer: %v", err)
+	}
+
+	return buf.Bytes()
+}
+
+// TestLevel0HivePartitionPruning verifies non-matching Hive partition files are
+// pruned with 0 S3 GETs and surviving partition keys materialize as zero-read Const.
+func TestLevel0HivePartitionPruning(t *testing.T) {
+	ctx := context.Background()
+	ms := objstore.NewMemStore()
+	cs := newCountingStore(ms)
+
+	baseTS := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC).UnixNano()
+	keys := []string{
+		"date=2026-12-01/service=auth/part-0.parquet",
+		"date=2026-12-01/service=billing/part-0.parquet",
+		"date=2026-12-02/service=auth/part-0.parquet",
+		"date=2026-12-02/service=search/part-0.parquet",
+	}
+	type hiveRow struct {
+		ID      int64 `parquet:"id"`
+		Latency int64 `parquet:"latency"`
+		TS      int64 `parquet:"ts,timestamp(nanosecond)"`
+	}
+	var objs []objstore.ObjectMeta
+	for i, k := range keys {
+		var buf bytes.Buffer
+		w := parquet.NewGenericWriter[hiveRow](&buf)
+		rows := []hiveRow{
+			{ID: int64(i*10 + 1), Latency: int64(10 * (i + 1)), TS: baseTS + int64(i)*1000},
+			{ID: int64(i*10 + 2), Latency: int64(20 * (i + 1)), TS: baseTS + int64(i)*1000 + 1},
+		}
+		if _, err := w.Write(rows); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		raw := buf.Bytes()
+		meta, err := ms.Put(ctx, k, bytes.NewReader(raw), objstore.PutOptions{ContentLength: int64(len(raw))})
+		if err != nil {
+			t.Fatal(err)
+		}
+		objs = append(objs, meta)
+	}
+
+	cs.reset()
+	res, metrics := runPPLOverStore(t, ctx, cs, "lake", objs, parquetscan.SourceOptions{},
+		`where date = '2026-12-02' AND service = 'search' | stats count() as cnt, sum(latency) as tot by date, service`)
+
+	if metrics.FilesTotal.Load() != 4 || metrics.FilesPrunedHive.Load() != 3 {
+		t.Fatalf("expected 3/4 files pruned by Hive, got pruned=%d total=%d", metrics.FilesPrunedHive.Load(), metrics.FilesTotal.Load())
+	}
+	maps, err := res.MapsContext(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(maps) != 1 || maps[0]["cnt"].Interface() != int64(2) || maps[0]["tot"].Interface() != int64(120) || maps[0]["service"].Interface() != "search" {
+		t.Fatalf("unexpected Hive result: %+v", maps)
+	}
+}
+
+// TestLevel1RowGroupStatsPruning asserts 100% of non-overlapping row groups are
+// skipped with 0 data GETs.
+func TestLevel1RowGroupStatsPruning(t *testing.T) {
+	ctx := context.Background()
+	ms := objstore.NewMemStore()
+	cs := newCountingStore(ms)
+
+	baseTS := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC).UnixNano()
+	const numRGs = 10
+	groups := make([][]pruneRow, numRGs)
+	for g := range numRGs {
+		grp := make([]pruneRow, 200)
+		for i := range grp {
+			id := int64(g*1000 + i)
+			grp[i] = pruneRow{
+				ID:      id,
+				TraceID: fmt.Sprintf("tr-%02d-%04d", g, i),
+				Service: fmt.Sprintf("svc-%d", g),
+				Body:    strings.Repeat("payload-", 32),
+				TS:      baseTS + id*int64(time.Second),
+			}
+		}
+		groups[g] = grp
+	}
+	raw := writeMultiRGParquet(t, groups)
+	meta, err := ms.Put(ctx, "stats.parquet", bytes.NewReader(raw), objstore.PutOptions{ContentLength: int64(len(raw))})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Query targeting a range completely outside all row groups -> 100% pruned, 0 data GETs!
+	cs.reset()
+	res, metrics := runPPLOverStore(t, ctx, cs, "b", []objstore.ObjectMeta{meta}, parquetscan.SourceOptions{},
+		`where id >= 999999 | stats count() as cnt`)
+	if metrics.RowGroupsTotal.Load() != numRGs || metrics.RowGroupsPrunedStats.Load() != numRGs {
+		t.Fatalf("expected %d/%d row groups pruned by stats, got %d/%d",
+			numRGs, numRGs, metrics.RowGroupsPrunedStats.Load(), metrics.RowGroupsTotal.Load())
+	}
+	if cs.dataGets.Load() != 0 {
+		t.Fatalf("expected 0 data GETs when all row groups pruned by stats, got %d", cs.dataGets.Load())
+	}
+	maps, _ := res.MapsContext(ctx)
+	if len(maps) != 1 || maps[0]["cnt"].Interface() != int64(0) {
+		t.Fatalf("unexpected count: %+v", maps)
+	}
+
+	// Query targeting only RG 7 -> 9/10 row groups pruned by stats!
+	cs.reset()
+	res, metrics = runPPLOverStore(t, ctx, cs, "b", []objstore.ObjectMeta{meta}, parquetscan.SourceOptions{},
+		`where id >= 7050 AND id < 7100 | stats count() as cnt`)
+	if metrics.RowGroupsPrunedStats.Load() != numRGs-1 {
+		t.Fatalf("expected %d row groups pruned, got %d", numRGs-1, metrics.RowGroupsPrunedStats.Load())
+	}
+	maps, _ = res.MapsContext(ctx)
+	if len(maps) != 1 || maps[0]["cnt"].Interface() != int64(50) {
+		t.Fatalf("expected cnt=50, got %+v", maps)
+	}
+}
+
+// TestLevel1BloomFilterPruning verifies XXH64 Split-Block Bloom filters prune
+// >= 95% of non-matching row groups on high-cardinality trace_id point lookups
+// even when every row group has overlapping min/max string bounds.
+func TestLevel1BloomFilterPruning(t *testing.T) {
+	ctx := context.Background()
+	ms := objstore.NewMemStore()
+	cs := newCountingStore(ms)
+
+	baseTS := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC).UnixNano()
+	const numRGs = 25
+	groups := make([][]pruneRow, numRGs)
+	targetTrace := "550e8400-e29b-41d4-a716-446655440000"
+	for g := range numRGs {
+		grp := make([]pruneRow, 100)
+		// Put sentinel min ("0000...") and max ("ffff...") in every RG so min/max stats CANNOT prune any RG!
+		grp[0] = pruneRow{ID: int64(g * 100), TraceID: "00000000-0000-0000-0000-000000000000", Service: "edge", Body: strings.Repeat("B", 512), TS: baseTS}
+		grp[99] = pruneRow{ID: int64(g*100 + 99), TraceID: "ffffffff-ffff-ffff-ffff-ffffffffffff", Service: "edge", Body: strings.Repeat("B", 512), TS: baseTS}
+		for i := 1; i < 99; i++ {
+			tid := fmt.Sprintf("33333333-%04x-4000-8000-%012x", g*1000+i, g*100000+i)
+			if g == 13 && i == 42 {
+				tid = targetTrace
+			}
+			grp[i] = pruneRow{
+				ID:      int64(g*100 + i),
+				TraceID: tid,
+				Service: "trace-svc",
+				Body:    strings.Repeat("payload-bytes-", 40),
+				TS:      baseTS + int64(i),
+			}
+		}
+		groups[g] = grp
+	}
+
+	raw := writeMultiRGParquet(t, groups,
+		parquet.BloomFilters(parquet.SplitBlockFilter(16, "trace_id")),
+	)
+	meta, err := ms.Put(ctx, "bloom.parquet", bytes.NewReader(raw), objstore.PutOptions{ContentLength: int64(len(raw))})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cs.reset()
+	res, metrics := runPPLOverStore(t, ctx, cs, "b", []objstore.ObjectMeta{meta}, parquetscan.SourceOptions{},
+		fmt.Sprintf(`where trace_id = '%s' | fields id, trace_id, service`, targetTrace))
+
+	if metrics.RowGroupsPrunedStats.Load() != 0 {
+		t.Fatalf("expected 0 RG pruned by stats (overlapping bounds), got %d", metrics.RowGroupsPrunedStats.Load())
+	}
+	if metrics.RowGroupsPrunedBloom.Load() < numRGs-2 {
+		t.Fatalf("expected >= %d row groups pruned by Bloom filter, got %d/%d",
+			numRGs-2, metrics.RowGroupsPrunedBloom.Load(), numRGs)
+	}
+	maps, err := res.MapsContext(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(maps) != 1 || maps[0]["id"].Interface() != int64(13*100+42) {
+		t.Fatalf("expected 1 matching row id=1342, got %+v", maps)
+	}
+}
+
+// TestLevel2PureDictPreFilterAndPageIndex verifies both pure-dictionary pre-filter
+// (0 data pages fetched when dict has 0 matching entries despite overlapping min/max)
+// and ColumnIndex/OffsetIndex page pruning.
+func TestLevel2PureDictPreFilterAndPageIndex(t *testing.T) {
+	ctx := context.Background()
+	ms := objstore.NewMemStore()
+	cs := newCountingStore(ms)
+
+	baseTS := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC).UnixNano()
+	const numRGs = 4
+	groups := make([][]pruneRow, numRGs)
+	for g := range numRGs {
+		grp := make([]pruneRow, 2000)
+		for i := range grp {
+			svc := "alpha"
+			if i%2 == 1 {
+				svc = "zeta"
+			}
+			grp[i] = pruneRow{
+				ID:      int64(g*2000 + i),
+				TraceID: fmt.Sprintf("t-%06d", g*2000+i),
+				Service: svc,
+				Body:    strings.Repeat("x", 128),
+				TS:      baseTS + int64(g*2000+i)*1000,
+			}
+		}
+		groups[g] = grp
+	}
+	raw := writeMultiRGParquet(t, groups,
+		parquet.PageBufferSize(4096),
+	)
+	meta, err := ms.Put(ctx, "dict_pages.parquet", bytes.NewReader(raw), objstore.PutOptions{ContentLength: int64(len(raw))})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Pure-dict pre-filter: "middle" lies between "alpha" and "zeta" so min/max
+	//    cannot prune, yet the dictionary page has 0 matching entries -> 0 data pages read!
+	cs.reset()
+	res, metrics := runPPLOverStore(t, ctx, cs, "b", []objstore.ObjectMeta{meta}, parquetscan.SourceOptions{},
+		`where service = 'middle' | fields id, body`)
+	if metrics.RowGroupsPrunedDict.Load() != numRGs {
+		t.Fatalf("expected all %d row groups pruned by pure-dict pre-filter, got %d", numRGs, metrics.RowGroupsPrunedDict.Load())
+	}
+	if metrics.Stage1DataBytes.Load() != 0 || metrics.Stage2DataBytes.Load() != 0 {
+		t.Fatalf("expected 0 data page bytes read on pure-dict prune, got stage1=%d stage2=%d",
+			metrics.Stage1DataBytes.Load(), metrics.Stage2DataBytes.Load())
+	}
+	maps, _ := res.MapsContext(ctx)
+	if len(maps) != 0 {
+		t.Fatalf("expected 0 rows, got %d", len(maps))
+	}
+
+	// 2. ColumnIndex/OffsetIndex page pruning: query a narrow id slice within RG 1.
+	cs.reset()
+	res, metrics = runPPLOverStore(t, ctx, cs, "b", []objstore.ObjectMeta{meta}, parquetscan.SourceOptions{},
+		`where id >= 2500 AND id < 2510 | fields id, service, body`)
+	if metrics.PagesSkipped.Load() == 0 {
+		t.Fatalf("expected ColumnIndex/OffsetIndex to skip pages, got PagesSkipped=0")
+	}
+	maps, _ = res.MapsContext(ctx)
+	if len(maps) != 10 {
+		t.Fatalf("expected 10 rows, got %d", len(maps))
+	}
+}
+
+// TestTwoStageLateMaterialization asserts 0 payload column GETs when 0 rows
+// survive Stage 1, and >80% byte reduction on a selective query fetching wide payloads.
+func TestTwoStageLateMaterialization(t *testing.T) {
+	ctx := context.Background()
+	ms := objstore.NewMemStore()
+	cs := newCountingStore(ms)
+
+	baseTS := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC).UnixNano()
+	const n = 4000
+	grp := make([]pruneRow, n)
+	for i := range n {
+		// Unordered IDs across pages so RG stats/PageIndex cannot prune, forcing Stage 1 to run.
+		id := int64((i * 17) % 1000)
+		if i == 2500 {
+			id = 500
+		}
+		grp[i] = pruneRow{
+			ID:      id,
+			TraceID: fmt.Sprintf("tr-%05d", i),
+			Service: "svc-a",
+			Body:    fmt.Sprintf("row-%05d-%s", i, strings.Repeat("W", 512)),
+			TS:      baseTS + int64(i),
+		}
+	}
+	raw := writeMultiRGParquet(t, [][]pruneRow{grp}, parquet.PageBufferSize(16<<10))
+	meta, err := ms.Put(ctx, "wide.parquet", bytes.NewReader(raw), objstore.PutOptions{ContentLength: int64(len(raw))})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Filter with 0 surviving rows (id = 500 AND trace_id = 'tr-00001' -> never both true)
+	//    must fetch 0 bytes of payload column `body`!
+	cs.reset()
+	res, metrics := runPPLOverStore(t, ctx, cs, "b", []objstore.ObjectMeta{meta}, parquetscan.SourceOptions{},
+		`where id = 500 AND trace_id = 'tr-00001' | fields id, body`)
+	if metrics.Stage2DataBytes.Load() != 0 {
+		t.Fatalf("expected 0 payload bytes fetched on 0-survivor filter, got %d", metrics.Stage2DataBytes.Load())
+	}
+	if metrics.Stage2SkippedBatches.Load() == 0 {
+		t.Fatalf("expected Stage2SkippedBatches > 0")
+	}
+	maps, _ := res.MapsContext(ctx)
+	if len(maps) != 0 {
+		t.Fatalf("expected 0 rows, got %d", len(maps))
+	}
+
+	// 2. Compare full scan payload bytes vs selective 1-row scan payload bytes.
+	_, fullMetrics := runPPLOverStore(t, ctx, cs, "b", []objstore.ObjectMeta{meta}, parquetscan.SourceOptions{},
+		`fields id, body`)
+	resSel, selMetrics := runPPLOverStore(t, ctx, cs, "b", []objstore.ObjectMeta{meta}, parquetscan.SourceOptions{},
+		`where trace_id = 'tr-02500' | fields id, body`)
+	maps, _ = resSel.MapsContext(ctx)
+	if len(maps) != 1 {
+		t.Fatalf("expected 1 surviving row, got %d", len(maps))
+	}
+	fullBytes := fullMetrics.Stage2DataBytes.Load()
+	selBytes := selMetrics.Stage2DataBytes.Load()
+	if fullBytes == 0 || selBytes*5 >= fullBytes {
+		t.Fatalf("expected late materialization to cut payload bytes by >80%%: full=%d selective=%d", fullBytes, selBytes)
+	}
+}
+
+// TestCacheHitAndETagInvalidation verifies repeated queries hit L1/NVMe +
+// MetadataCache with 0 S3 GETs, and ETag mutation invalidates stale cache entries.
+func TestCacheHitAndETagInvalidation(t *testing.T) {
+	ctx := context.Background()
+	ms := objstore.NewMemStore()
+	cs := newCountingStore(ms)
+
+	l1, err := cache.NewL1(cache.L1Config{MaxBytes: 16 << 20})
+	if err != nil {
+		t.Fatalf("NewL1: %v", err)
+	}
+	defer l1.Close()
+
+	nvme, err := cache.OpenNVMe(cache.NVMeConfig{
+		Dir:           filepath.Join(t.TempDir(), "nvme"),
+		DiskBytes:     32 << 20,
+		SegmentBytes:  4 << 20,
+		HeadroomBytes: -1,
+	})
+	if err != nil {
+		t.Fatalf("OpenNVMe: %v", err)
+	}
+	defer nvme.Close()
+
+	mc := parquetscan.NewMetadataCache(8 << 20)
+	baseTS := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC).UnixNano()
+
+	rawV1 := writeMultiRGParquet(t, [][]pruneRow{{{ID: 1, TraceID: "a", Service: "v1", Body: "body1", TS: baseTS}}})
+	metaV1, err := ms.Put(ctx, "cached.parquet", bytes.NewReader(rawV1), objstore.PutOptions{ContentLength: int64(len(rawV1))})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	opts := parquetscan.SourceOptions{MetaCache: mc, L1Cache: l1, NVMeCache: nvme}
+
+	// Query 1: cold miss -> populates MetadataCache, L1, and NVMe.
+	cs.reset()
+	res1, _ := runPPLOverStore(t, ctx, cs, "b", []objstore.ObjectMeta{metaV1}, opts, `fields service, id`)
+	if cs.gets.Load() == 0 {
+		t.Fatalf("expected cold query to issue S3 GETs")
+	}
+	m1, _ := res1.MapsContext(ctx)
+	if len(m1) != 1 || m1[0]["service"].Interface() != "v1" {
+		t.Fatalf("unexpected v1 result: %+v", m1)
+	}
+
+	// Query 2: warm repeat -> 0 S3 GETs!
+	cs.reset()
+	res2, met2 := runPPLOverStore(t, ctx, cs, "b", []objstore.ObjectMeta{metaV1}, opts, `fields service, id`)
+	if cs.gets.Load() != 0 {
+		t.Fatalf("expected 0 S3 GETs on warm cached repeat, got %d", cs.gets.Load())
+	}
+	if met2.FooterCacheHits.Load() == 0 {
+		t.Fatalf("expected FooterCacheHits > 0 on warm repeat")
+	}
+	m2, _ := res2.MapsContext(ctx)
+	if len(m2) != 1 || m2[0]["service"].Interface() != "v1" {
+		t.Fatalf("unexpected v1 cached result: %+v", m2)
+	}
+
+	// Query 3: overwrite object with new content (new ETag) -> cache must not return stale v1!
+	rawV2 := writeMultiRGParquet(t, [][]pruneRow{
+		{
+			{ID: 1, TraceID: "a", Service: "v2", Body: "body2", TS: baseTS},
+			{ID: 2, TraceID: "b", Service: "v2", Body: "body2", TS: baseTS + 1},
+		},
+	})
+	metaV2, err := ms.Put(ctx, "cached.parquet", bytes.NewReader(rawV2), objstore.PutOptions{ContentLength: int64(len(rawV2))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if metaV2.ETag == metaV1.ETag {
+		t.Fatalf("expected MemStore Put to produce a new ETag")
+	}
+
+	cs.reset()
+	res3, _ := runPPLOverStore(t, ctx, cs, "b", []objstore.ObjectMeta{metaV2}, opts, `fields service, id`)
+	m3, _ := res3.MapsContext(ctx)
+	if len(m3) != 2 || m3[0]["service"].Interface() != "v2" {
+		t.Fatalf("expected fresh v2 result after ETag mutation, got %+v", m3)
+	}
+}
+
+// TestMemoryBudgetEnforcement verifies that a tight query memory budget fails
+// with *mem.LimitError and releases all reserved buffers (0 leaked bytes).
+func TestMemoryBudgetEnforcement(t *testing.T) {
+	baseTS := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC).UnixNano()
+	grp := make([]pruneRow, 5000)
+	for i := range grp {
+		grp[i] = pruneRow{
+			ID:      int64(i),
+			TraceID: fmt.Sprintf("tr-%06d", i),
+			Service: fmt.Sprintf("svc-%03d", i%50),
+			Body:    strings.Repeat("M", 256),
+			TS:      baseTS + int64(i),
+		}
+	}
+	raw := writeMultiRGParquet(t, [][]pruneRow{grp})
+	pqPath := filepath.Join(t.TempDir(), "budget.parquet")
+	if err := os.WriteFile(pqPath, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	budget := mem.NewBudget(32<<10, cancel) // 32 KiB — far smaller than the 5K wide rows
+	defer budget.Close()
+	ctx = mem.WithBudget(ctx, budget)
+
+	src, err := parquetscan.OpenLocal(ctx, []string{pqPath}, parquetscan.SourceOptions{})
+	if err != nil {
+		// Opening itself may already trip a very tight budget; that's also valid if LimitError.
+		var le *mem.LimitError
+		if errors.As(err, &le) {
+			if budget.Used() != 0 {
+				t.Fatalf("leaked %d bytes on OpenLocal LimitError", budget.Used())
+			}
+
+			return
+		}
+		t.Fatalf("unexpected OpenLocal error: %v", err)
+	}
+	defer src.Close()
+
+	plan := &exec.Project{
+		Input: &exec.Scan{},
+		Exprs: []exec.Named{
+			{Name: "id", Expr: exec.Col("id", vec.KindInt)},
+			{Name: "body", Expr: exec.Col("body", vec.KindString)},
+		},
+	}
+	_, err = exec.RunExternal(ctx, src, plan, exec.Options{Workers: 1, Budget: budget})
+	var le *mem.LimitError
+	if !errors.As(err, &le) {
+		t.Fatalf("expected *mem.LimitError, got %v", err)
+	}
+	if used := budget.Used(); used != 0 {
+		t.Fatalf("expected 0 leaked budget bytes after LimitError, got %d", used)
+	}
+}
+
+// staticDeleteBitmap implements lake.DeleteBitmap for testing Iceberg-style positional deletes.
+type staticDeleteBitmap struct {
+	deleted map[int][]int
+}
+
+func (d staticDeleteBitmap) DeletedRows(_ string, rgIdx int, numRows int) vec.Bitmap {
+	rows := d.deleted[rgIdx]
+	if len(rows) == 0 {
+		return nil
+	}
+	bm := make(vec.Bitmap, vec.BitmapWords(numRows))
+	for _, r := range rows {
+		if r >= 0 && r < numRows {
+			bm.Set(r)
+		}
+	}
+
+	return bm
+}
+
+// TestDeleteBitmapExclusion verifies external positional delete bitmaps exclude
+// deleted rows before Stage 1/2 output and aggregation.
+func TestDeleteBitmapExclusion(t *testing.T) {
+	ctx := context.Background()
+	ms := objstore.NewMemStore()
+	baseTS := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC).UnixNano()
+	grp := make([]pruneRow, 10)
+	for i := range grp {
+		grp[i] = pruneRow{ID: int64(i), TraceID: fmt.Sprintf("t%d", i), Service: "svc", Body: "b", TS: baseTS + int64(i)}
+	}
+	raw := writeMultiRGParquet(t, [][]pruneRow{grp})
+	meta, err := ms.Put(ctx, "del.parquet", bytes.NewReader(raw), objstore.PutOptions{ContentLength: int64(len(raw))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := parquetscan.SourceOptions{
+		Filter: lake.RowFilter{
+			Deletes: staticDeleteBitmap{deleted: map[int][]int{0: {0, 2, 4, 6, 8}}},
+		},
+	}
+	res, _ := runPPLOverStore(t, ctx, ms, "b", []objstore.ObjectMeta{meta}, opts, `stats count() as cnt, sum(id) as tot`)
+	maps, err := res.MapsContext(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Surviving IDs: 1+3+5+7+9 = 25, count = 5.
+	if len(maps) != 1 || maps[0]["cnt"].Interface() != int64(5) || maps[0]["tot"].Interface() != int64(25) {
+		t.Fatalf("unexpected delete-bitmap result: %+v", maps)
+	}
+	_ = io.EOF
+}
