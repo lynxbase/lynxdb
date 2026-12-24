@@ -28,6 +28,10 @@ func FormatTTY(w io.Writer, s *QueryStats, verbose, quiet bool) {
 	if s.ScannedRows > 0 {
 		headline += fmt.Sprintf("  %s scanned", formatHumanInt64(s.ScannedRows))
 	}
+	if s.IO != nil && !s.IO.Empty() {
+		headline += fmt.Sprintf("  s3: %d parts, %s, %d GETs, %.1fms wait",
+			s.IO.S3PartsRead, formatIOBytes(s.IO.S3BytesFetched), s.IO.S3GetsTotal, s.IO.S3WaitMS)
+	}
 	fmt.Fprintln(w, headline)
 
 	if s.ScannedRows > 0 && s.ResultRows > 0 {
@@ -71,6 +75,12 @@ func FormatJSON(w io.Writer, s *QueryStats) error {
 	if rate := int64(s.ScanRateRowsPerSec()); rate > 0 {
 		js.ScanRatePerSec = &rate
 	}
+	if s.IO != nil && !s.IO.Empty() {
+		js.S3PartsRead = s.IO.S3PartsRead
+		js.S3BytesRead = s.IO.S3BytesFetched
+		js.S3GetRequests = s.IO.S3GetsTotal
+		js.S3WaitMS = s.IO.S3WaitMS
+	}
 	enc := json.NewEncoder(w)
 	enc.SetEscapeHTML(false)
 
@@ -85,6 +95,10 @@ type jsonStats struct {
 	ScannedRows    int64    `json:"scanned_rows"`
 	ResultRows     int64    `json:"result_rows"`
 	ScanRatePerSec *int64   `json:"scan_rate_per_sec,omitempty"`
+	S3PartsRead    int64    `json:"s3_parts_read,omitempty"`
+	S3BytesRead    int64    `json:"s3_bytes_read,omitempty"`
+	S3GetRequests  int64    `json:"s3_get_requests,omitempty"`
+	S3WaitMS       float64  `json:"s3_wait_ms,omitempty"`
 }
 
 func writeTimingBreakdown(w io.Writer, s *QueryStats) {

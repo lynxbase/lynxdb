@@ -352,6 +352,7 @@ func runIndexes(cmd *cobra.Command, _ []string) error {
 		{Key: "bytes", Header: "BYTES"},
 		{Key: "local_hot_bytes", Header: "HOT_BYTES"},
 		{Key: "local_cold_bytes", Header: "COLD_BYTES"},
+		{Key: "s3_bytes", Header: "S3_BYTES"},
 		{Key: "parts", Header: "PARTS"},
 		{Key: "retention", Header: "RETENTION"},
 		{Key: "first_event", Header: "FIRST"},
@@ -372,7 +373,7 @@ func runIndexes(cmd *cobra.Command, _ []string) error {
 	t := ui.Stdout
 	rows := make([][]any, 0, len(indexes))
 	for _, idx := range indexes {
-		rows = append(rows, []any{idx.Name, idx.Events, idx.Bytes, idx.LocalHotBytes, idx.LocalColdBytes, idx.Parts, idx.Retention, idx.FirstEvent, idx.LastEvent})
+		rows = append(rows, []any{idx.Name, idx.Events, idx.Bytes, idx.LocalHotBytes, idx.LocalColdBytes, idx.S3Bytes, idx.Parts, idx.Retention, idx.FirstEvent, idx.LastEvent})
 	}
 	if err := renderTabular(os.Stdout, header, rows, t); err != nil {
 		return err

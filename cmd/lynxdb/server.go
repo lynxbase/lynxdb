@@ -23,6 +23,7 @@ import (
 	"github.com/lynxbase/lynxdb/internal/ui"
 	"github.com/lynxbase/lynxdb/pkg/api/rest"
 	"github.com/lynxbase/lynxdb/pkg/auth"
+	"github.com/lynxbase/lynxdb/pkg/colstore/tier"
 	"github.com/lynxbase/lynxdb/pkg/config"
 	"github.com/lynxbase/lynxdb/pkg/mem"
 )
@@ -57,7 +58,15 @@ var (
 	flagStorageColdLocalOnMissing      string
 	flagStorageHotMaxBytes             string
 	flagStorageMoveFactor              float64
+	flagStorageStagingMaxBytes         string
 	flagStorageTierBandwidthLimit      string
+	flagStorageMode                    string
+	flagStorageS3Bucket                string
+	flagStorageS3Prefix                string
+	flagStorageS3Endpoint              string
+	flagStorageS3Region                string
+	flagStorageS3ColdAfter             string
+	flagStorageS3OnUnavailable         string
 	flagQueryMaxMemory                 string
 	flagQueryMaxTotalMemory            string
 	flagQueryMaxWorkers                int
@@ -102,7 +111,15 @@ func init() {
 	serverCmd.Flags().StringVar(&flagStorageColdLocalOnMissing, "storage-cold-local-on-missing", "", "Behavior if cold_local_dir is missing at startup: fail or set_aside")
 	serverCmd.Flags().StringVar(&flagStorageHotMaxBytes, "storage-hot-max-bytes", "", "Trigger hot-to-cold offload above hot_max_bytes*(1-move_factor) (0 = disabled)")
 	serverCmd.Flags().Float64Var(&flagStorageMoveFactor, "storage-move-factor", 0.2, "Free-space headroom fraction for hot_max_bytes (0.0 <= move_factor < 1.0)")
+	serverCmd.Flags().StringVar(&flagStorageStagingMaxBytes, "storage-staging-max-bytes", "", "Max local NVMe staging backlog during S3 outages in s3_primary mode")
 	serverCmd.Flags().StringVar(&flagStorageTierBandwidthLimit, "storage-tier-bandwidth-limit", "", "Optional copy throughput limit in bytes/sec during partition moves (0 = unlimited)")
+	serverCmd.Flags().StringVar(&flagStorageMode, "storage-mode", "", "Storage mode: local, hybrid, or s3_primary")
+	serverCmd.Flags().StringVar(&flagStorageS3Bucket, "storage-s3-bucket", "", "S3 bucket name for hybrid or s3_primary storage")
+	serverCmd.Flags().StringVar(&flagStorageS3Prefix, "storage-s3-prefix", "", "Optional S3 key prefix")
+	serverCmd.Flags().StringVar(&flagStorageS3Endpoint, "storage-s3-endpoint", "", "Custom S3 endpoint URL for R2, MinIO, or GCS")
+	serverCmd.Flags().StringVar(&flagStorageS3Region, "storage-s3-region", "", "AWS region for S3 storage")
+	serverCmd.Flags().StringVar(&flagStorageS3ColdAfter, "storage-s3-cold-after", "", "Offload quiet closed partitions older than this to S3 in hybrid mode")
+	serverCmd.Flags().StringVar(&flagStorageS3OnUnavailable, "storage-s3-on-unavailable", "", "Query behavior when cold S3 parts are unreachable: fail or partial")
 	serverCmd.Flags().StringVar(&flagQueryMaxMemory, "query-max-memory", "", "Max memory a single query may hold (0 = auto)")
 	serverCmd.Flags().StringVar(&flagQueryMaxTotalMemory, "query-max-total-memory", "", "Max memory all running queries may hold together (0 = auto)")
 	serverCmd.Flags().IntVar(&flagQueryMaxWorkers, "query-max-workers", 0, "Per-query scan worker cap (0 = auto)")
@@ -250,21 +267,31 @@ func runServer(cmd *cobra.Command, args []string) error {
 		logger.Info("runtime profiling enabled", "mutex_fraction", 5, "block_rate_ns", 1000)
 	}
 
+	var storageIOBudget *tier.StorageIOBudget
+	if cfg.Storage.ColdLocalDir != "" || cfg.Storage.EffectiveMode() != "local" {
+		storageIOBudget = tier.NewStorageIOBudget(
+			tier.DefaultIOBudgetBytes,
+			rootPool.Merge,
+			cfg.Storage.TierBandwidthLimit.Int64(),
+		)
+	}
+
 	srv, err := rest.PrepareServer(rest.Config{
-		Addr:          cfg.Listen,
-		DataDir:       cfg.DataDir,
-		Retention:     time.Duration(cfg.Retention),
-		RuntimeConfig: cfg,
-		KeyStore:      keyStore,
-		TLSConfig:     tlsCfg,
-		RootPool:      rootPool,
-		Logger:        logger,
-		LevelVar:      &levelVar,
-		Storage:       cfg.Storage,
-		Query:         cfg.Query,
-		Ingest:        cfg.Ingest,
-		HTTP:          cfg.HTTP,
-		Syslog:        cfg.Syslog,
+		Addr:            cfg.Listen,
+		DataDir:         cfg.DataDir,
+		Retention:       time.Duration(cfg.Retention),
+		RuntimeConfig:   cfg,
+		KeyStore:        keyStore,
+		TLSConfig:       tlsCfg,
+		RootPool:        rootPool,
+		StorageIOBudget: storageIOBudget,
+		Logger:          logger,
+		LevelVar:        &levelVar,
+		Storage:         cfg.Storage,
+		Query:           cfg.Query,
+		Ingest:          cfg.Ingest,
+		HTTP:            cfg.HTTP,
+		Syslog:          cfg.Syslog,
 	})
 	if err != nil {
 		return fmt.Errorf("server init: %w", err)

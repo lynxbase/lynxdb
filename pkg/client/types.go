@@ -263,7 +263,10 @@ type ServerStatus struct {
 
 // StatusStorage holds storage usage info.
 type StatusStorage struct {
-	UsedBytes int64 `json:"used_bytes"`
+	UsedBytes      int64 `json:"used_bytes"`
+	LocalHotBytes  int64 `json:"local_hot_bytes"`
+	LocalColdBytes int64 `json:"local_cold_bytes"`
+	S3Bytes        int64 `json:"s3_bytes"`
 }
 
 // StatusEvents holds event counts.
@@ -289,9 +292,11 @@ type StatusRetention struct {
 
 // HealthResult is the response from Health().
 type HealthResult struct {
-	Status  string   `json:"status"`
-	Reasons []string `json:"reasons"`
-	Version string   `json:"version,omitempty"`
+	Status                string   `json:"status"`
+	Reasons               []string `json:"reasons"`
+	Version               string   `json:"version,omitempty"`
+	S3Unreachable         bool     `json:"s3_unreachable,omitempty"`
+	S3StagingBacklogBytes int64    `json:"s3_staging_backlog_bytes,omitempty"`
 }
 
 // ReadyResult is the response from Ready().
@@ -304,6 +309,9 @@ type ReadyResult struct {
 type StatsResult struct {
 	UptimeSeconds         int            `json:"uptime_seconds"`
 	StorageBytes          int64          `json:"storage_bytes"`
+	LocalHotBytes         int64          `json:"local_hot_bytes"`
+	LocalColdBytes        int64          `json:"local_cold_bytes"`
+	S3Bytes               int64          `json:"s3_bytes"`
 	TotalEvents           int64          `json:"total_events"`
 	IndexCount            int            `json:"index_count"`
 	PartCount             int            `json:"part_count"`
@@ -322,6 +330,7 @@ type IndexInfo struct {
 	Bytes                int64  `json:"bytes"`
 	LocalHotBytes        int64  `json:"local_hot_bytes"`
 	LocalColdBytes       int64  `json:"local_cold_bytes"`
+	S3Bytes              int64  `json:"s3_bytes"`
 	Parts                int    `json:"parts"`
 	Retention            string `json:"retention,omitempty"`
 	RetentionOverride    string `json:"retention_override,omitempty"`
