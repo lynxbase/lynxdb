@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/lynxbase/lynxdb/pkg/auth"
@@ -67,12 +68,26 @@ func (g *DefaultPolicyGuard) AuthorizeSource(_ context.Context, _ auth.KeyInfo, 
 
 	lower := strings.ToLower(raw)
 	switch {
+	case strings.HasPrefix(lower, "iceberg:rest://"),
+		strings.HasPrefix(lower, "iceberg:rest+http://"),
+		strings.HasPrefix(lower, "iceberg:rest+https://"):
+		return g.authorizeIcebergREST(raw)
+	case strings.HasPrefix(lower, "iceberg://"):
+		return g.authorizeIcebergDirect(raw)
 	case strings.HasPrefix(lower, "s3://"):
-		return g.authorizeS3(raw)
+		base, err := stripOptionalSnapshotSuffix(raw)
+		if err != nil {
+			return ResolvedURI{}, err
+		}
+		return g.authorizeS3(base)
 	case strings.HasPrefix(lower, "http://"), strings.HasPrefix(lower, "https://"):
 		return g.authorizeHTTP(raw)
 	case strings.HasPrefix(lower, "file://"):
-		u, err := url.Parse(raw)
+		base, err := stripOptionalSnapshotSuffix(raw)
+		if err != nil {
+			return ResolvedURI{}, err
+		}
+		u, err := url.Parse(base)
 		if err != nil {
 			return ResolvedURI{}, fmt.Errorf("%w: invalid file URI %q: %v", ErrInvalidSpec, raw, err)
 		}
@@ -85,6 +100,109 @@ func (g *DefaultPolicyGuard) AuthorizeSource(_ context.Context, _ auth.KeyInfo, 
 	default:
 		return g.authorizeLocal(raw, raw)
 	}
+}
+
+func stripOptionalSnapshotSuffix(raw string) (string, error) {
+	idx := strings.LastIndex(raw, "@snapshot=")
+	if idx < 0 {
+		return raw, nil
+	}
+	idStr := strings.TrimSpace(raw[idx+len("@snapshot="):])
+	id, err := strconv.ParseInt(idStr, 10, 64)
+	if err != nil || id <= 0 {
+		return "", fmt.Errorf("%w: invalid @snapshot=%q in %q", ErrInvalidSpec, idStr, raw)
+	}
+	return raw[:idx], nil
+}
+
+func (g *DefaultPolicyGuard) authorizeIcebergDirect(raw string) (ResolvedURI, error) {
+	base, err := stripOptionalSnapshotSuffix(raw)
+	if err != nil {
+		return ResolvedURI{}, err
+	}
+	lower := strings.ToLower(base)
+	if strings.HasPrefix(lower, "iceberg://file://") {
+		u, uerr := url.Parse(base[len("iceberg://"):])
+		if uerr != nil {
+			return ResolvedURI{}, fmt.Errorf("%w: invalid iceberg file URI %q: %v", ErrInvalidSpec, raw, uerr)
+		}
+		if u.Host != "" && !strings.EqualFold(u.Host, "localhost") {
+			return ResolvedURI{}, fmt.Errorf("%w: file URI host %q is not permitted", ErrForbidden, u.Host)
+		}
+		return g.authorizeLocal(raw, u.Path)
+	}
+	if strings.HasPrefix(lower, "iceberg:///") {
+		return g.authorizeLocal(raw, base[len("iceberg://"):])
+	}
+	s3URI := "s3://" + base[len("iceberg://"):]
+	res, err := g.authorizeS3(s3URI)
+	if err != nil {
+		return ResolvedURI{}, err
+	}
+	res.Raw = raw
+	return res, nil
+}
+
+func (g *DefaultPolicyGuard) authorizeIcebergREST(raw string) (ResolvedURI, error) {
+	base, err := stripOptionalSnapshotSuffix(raw)
+	if err != nil {
+		return ResolvedURI{}, err
+	}
+	lower := strings.ToLower(base)
+	var rest string
+	var forcedScheme string
+	switch {
+	case strings.HasPrefix(lower, "iceberg:rest+http://"):
+		forcedScheme = "http"
+		rest = base[len("iceberg:rest+http://"):]
+	case strings.HasPrefix(lower, "iceberg:rest+https://"):
+		forcedScheme = "https"
+		rest = base[len("iceberg:rest+https://"):]
+	default:
+		rest = base[len("iceberg:rest://"):]
+	}
+	slash := strings.IndexByte(rest, '/')
+	if slash <= 0 || slash == len(rest)-1 {
+		return ResolvedURI{}, fmt.Errorf("%w: invalid iceberg REST URI %q", ErrInvalidSpec, raw)
+	}
+	host := rest[:slash]
+	if strings.ContainsRune(host, '@') {
+		return ResolvedURI{}, fmt.Errorf("%w: embedded credentials not allowed in iceberg REST URI %q", ErrForbidden, raw)
+	}
+	ident := strings.Trim(rest[slash+1:], "/")
+	for _, seg := range strings.Split(ident, "/") {
+		if seg == ".." {
+			return ResolvedURI{}, fmt.Errorf("%w: path traversal rejected in %q", ErrForbidden, raw)
+		}
+	}
+	parts := strings.Split(ident, ".")
+	if len(parts) < 2 {
+		return ResolvedURI{}, fmt.Errorf("%w: invalid iceberg REST table identifier %q", ErrInvalidSpec, ident)
+	}
+	for _, p := range parts {
+		if p == "" {
+			return ResolvedURI{}, fmt.Errorf("%w: empty namespace/table segment in %q", ErrInvalidSpec, raw)
+		}
+	}
+
+	if forcedScheme != "" {
+		res, aerr := g.authorizeHTTP(forcedScheme + "://" + host + "/v1")
+		if aerr != nil {
+			return ResolvedURI{}, aerr
+		}
+		res.Raw = raw
+		return res, nil
+	}
+	if res, aerr := g.authorizeHTTP("https://" + host + "/v1"); aerr == nil {
+		res.Raw = raw
+		return res, nil
+	}
+	res, aerr := g.authorizeHTTP("http://" + host + "/v1")
+	if aerr != nil {
+		return ResolvedURI{}, aerr
+	}
+	res.Raw = raw
+	return res, nil
 }
 
 func (g *DefaultPolicyGuard) authorizeS3(raw string) (ResolvedURI, error) {

@@ -618,9 +618,14 @@ func (r *run) sources(scan *ir.Scan) ([]string, map[string]bool) {
 }
 
 func isExternalURISource(name string) bool {
-	lower := strings.ToLower(name)
+	lower := strings.ToLower(strings.TrimSpace(name))
 
-	return strings.HasPrefix(lower, "s3://") || strings.HasPrefix(lower, "file://")
+	return strings.HasPrefix(lower, "s3://") ||
+		strings.HasPrefix(lower, "file://") ||
+		strings.HasPrefix(lower, "iceberg://") ||
+		strings.HasPrefix(lower, "iceberg:rest://") ||
+		strings.HasPrefix(lower, "iceberg:rest+http://") ||
+		strings.HasPrefix(lower, "iceberg:rest+https://")
 }
 
 // sourceNames returns the names of the tables that sources name, those of

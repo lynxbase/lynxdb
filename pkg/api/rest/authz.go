@@ -4,11 +4,11 @@ import (
 	"context"
 	"fmt"
 	"net/http"
-	"strings"
 	"time"
 
 	"github.com/lynxbase/lynxdb/pkg/auth"
 	"github.com/lynxbase/lynxdb/pkg/ir"
+	"github.com/lynxbase/lynxdb/pkg/lake"
 	"github.com/lynxbase/lynxdb/pkg/objstore"
 )
 
@@ -364,6 +364,9 @@ func checkExprReadAccess(p *auth.Principal, e ir.Expr, defaultSource string) (st
 }
 
 func principalCanReadConcrete(p *auth.Principal, name string) bool {
+	if base, _, hasSnap, err := lake.SplitSnapshotSuffix(name); hasSnap && err == nil && base != "" {
+		name = base
+	}
 	if auth.IsSystemIndex(name) {
 		return p.CanReadSystemTable(name, systemTableMinScope(name))
 	}
@@ -371,8 +374,7 @@ func principalCanReadConcrete(p *auth.Principal, name string) bool {
 }
 
 func isExternalURISource(name string) bool {
-	return strings.HasPrefix(name, "s3://") || strings.HasPrefix(name, "file://") ||
-		strings.HasPrefix(strings.ToLower(name), "s3://") || strings.HasPrefix(strings.ToLower(name), "file://")
+	return lake.IsExternalURI(name)
 }
 
 func (s *Server) admitQueryQuota(w http.ResponseWriter, r *http.Request) (auth.TenantQuota, func(), bool) {

@@ -102,6 +102,7 @@ type Server struct {
 	loadManager            *load.Manager
 	loadPolicyGuard        load.PolicyGuard
 	loadS3Factory          load.S3ClientFactory
+	icebergHTTPClient      *http.Client
 	lakeCatalog            lake.Catalog
 	beforeQuery            func(*query.Compiled) // tests can inject a fault into a private plan
 	beforeSubmit           func(*compiledQuery)  // tests can inspect or exercise per-query options
@@ -1005,6 +1006,14 @@ func (s *Server) openDatabase() error {
 			L1Cache:     s.l1Cache,
 			NVMeCache:   s.nvmeCache,
 		})
+		icebergProvider := parquetscan.NewIcebergProvider(parquetscan.IcebergProviderOptions{
+			PolicyGuard: guard,
+			S3Factory:   s.loadS3Factory,
+			HTTPClient:  s.icebergHTTPClient,
+			MetaCache:   provider.MetaCache(),
+			L1Cache:     s.l1Cache,
+			NVMeCache:   s.nvmeCache,
+		})
 		var persistPath string
 		if s.dbCfg.Dir != "" {
 			persistPath = filepath.Join(s.dbCfg.Dir, "external_tables.json")
@@ -1012,7 +1021,7 @@ func (s *Server) openDatabase() error {
 		reg, regErr := lake.NewRegistry(lake.RegistryOptions{
 			PolicyGuard: guard,
 			PersistPath: persistPath,
-			Providers:   []lake.TableProvider{provider},
+			Providers:   []lake.TableProvider{provider, icebergProvider},
 		})
 		if regErr != nil {
 			s.loadManager.Close()
