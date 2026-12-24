@@ -6,12 +6,12 @@ set -eu
 
 cd "$(dirname -- "$0")/../.."
 
-[ $# -gt 0 ] || set -- ./pkg/vec/... ./pkg/colstore/tokenfilter/... ./pkg/colstore/part/... ./internal/buildinfo/...
+[ $# -gt 0 ] || set -- ./pkg/vec/... ./pkg/colstore/tokenfilter/... ./pkg/colstore/part/... ./pkg/buildinfo/...
 
 export GOEXPERIMENT=simd
 widths="0"
 for w in 128 256 512; do
-    if GODEBUG="simd=$w" go test -count=1 -run '^TestSIMDWidthProbe$' ./internal/buildinfo >/dev/null 2>&1; then
+    if GODEBUG="simd=$w" go test -count=1 -run '^TestSIMDWidthProbe$' ./pkg/buildinfo >/dev/null 2>&1; then
         widths="$widths $w"
     fi
 done

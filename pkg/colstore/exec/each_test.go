@@ -7,9 +7,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/lynxbase/lynxdb/internal/panicerr"
 	"github.com/lynxbase/lynxdb/pkg/colstore"
 	"github.com/lynxbase/lynxdb/pkg/colstore/exec"
+	"github.com/lynxbase/lynxdb/pkg/panicerr"
 )
 
 // named renders the rows of a result with the names of their columns, since

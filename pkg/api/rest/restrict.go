@@ -21,9 +21,21 @@ func requestPolicy(r *http.Request) query.Policy {
 	return p
 }
 
+// WithRequestPolicy attaches a query.Policy to ctx so restrictRoutes enforces
+// it on the request alongside any URL or body restrict parameters.
+func WithRequestPolicy(ctx context.Context, p query.Policy) context.Context {
+	return context.WithValue(ctx, policyKey{}, p)
+}
+
+// RequestPolicy returns the active query.Policy from r's context, or an
+// inactive zero policy when none is attached.
+func RequestPolicy(r *http.Request) query.Policy {
+	return requestPolicy(r)
+}
+
 // Restriction-aware routes opt in. New routes cannot accidentally serve
 // unrestricted metadata to a request carrying a policy.
-func restrictRoutes(mux *http.ServeMux) http.Handler {
+func restrictRoutes(mux *http.ServeMux, extra map[string]struct{}) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p := requestPolicy(r)
 		if r.URL.RawQuery != "" {
@@ -59,8 +71,12 @@ func restrictRoutes(mux *http.ServeMux) http.Handler {
 				"GET /api/v1/fields", "GET /api/v1/fields/{name}/values", "GET /api/v1/histogram":
 				r = r.WithContext(context.WithValue(r.Context(), policyKey{}, p))
 			default:
-				respondError(w, ErrCodeValidationError, http.StatusBadRequest, "restrict is not supported on this route")
-				return
+				if _, ok := extra[route]; ok {
+					r = r.WithContext(context.WithValue(r.Context(), policyKey{}, p))
+				} else {
+					respondError(w, ErrCodeValidationError, http.StatusBadRequest, "restrict is not supported on this route")
+					return
+				}
 			}
 		}
 		mux.ServeHTTP(w, r)

@@ -10,8 +10,8 @@ import (
 
 	"github.com/lynxbase/parquet-go"
 
-	"github.com/lynxbase/lynxdb/internal/panicerr"
 	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
+	"github.com/lynxbase/lynxdb/pkg/panicerr"
 )
 
 const panicValue = "private event data"

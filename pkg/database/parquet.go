@@ -8,9 +8,9 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/lynxbase/lynxdb/internal/panicerr"
 	"github.com/lynxbase/lynxdb/pkg/colstore"
 	"github.com/lynxbase/lynxdb/pkg/ingest/parquet"
+	"github.com/lynxbase/lynxdb/pkg/panicerr"
 )
 
 // ParquetOptions says how a Parquet file loads.
