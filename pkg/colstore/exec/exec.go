@@ -49,6 +49,8 @@ type Options struct {
 	// NoResultReuse bypasses reading from and writing to ResultCache for this
 	// single query execution.
 	NoResultReuse bool
+	// Stats, when non-nil, receives execution stats from Each or EachExternal.
+	Stats *Stats
 }
 
 func (q *query) memOp() string {
@@ -359,7 +361,11 @@ func Each(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options,
 	// A plan that takes its first rows as they come ends the scan early.
 	scan.Ramp = q.limit > 0 && len(q.order) == 0
 	scan.Kept = x.kept
-	if _, err := snap.Scan(ctx, scan, x.block); err != nil && !errors.Is(err, errEnough) {
+	scanStats, err := snap.Scan(ctx, scan, x.block)
+	if opts.Stats != nil {
+		*opts.Stats = x.collectStats(scanStats, 0, 0, 0, "")
+	}
+	if err != nil && !errors.Is(err, errEnough) {
 		return budget.Check(err)
 	}
 
@@ -560,44 +566,57 @@ func run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options, 
 	if q.restPath >= 0 {
 		res.RestResolved = x.collectRestResolved(active)
 	}
-	res.Stats = Stats{
+	var countedBlocks int64
+	if counted != nil {
+		countedBlocks = counted.blocks
+	}
+	res.Stats = x.collectStats(stats, recentSkipped, countedBlocks, reusedBlocks, hashedFor)
+	for _, w := range active {
+		res.MatchedAll = res.MatchedAll && !w.partialCount
+	}
+
+	return res, nil
+}
+
+func (x *execution) collectStats(stats colstore.ScanStats, recentSkipped, countedBlocks, reusedBlocks int64, hashedFor string) Stats {
+	st := Stats{
 		Blocks:         stats.Blocks,
 		SkippedByKey:   stats.SkippedByKey + x.skippedByKey.Load(),
 		SkippedByToken: stats.SkippedByToken,
 		SkippedByTime:  stats.SkippedByTime + recentSkipped,
 		SkippedAsEmpty: stats.SkippedAsEmpty,
+		CountedByIndex: countedBlocks,
+		ReusedBlocks:   reusedBlocks,
 		HeldBytes:      x.held(),
 		SpilledBytes:   x.spilledBytes.Load(),
 		HashedFor:      hashedFor,
 	}
-	if counted != nil {
-		res.Stats.CountedByIndex = counted.blocks
-	}
-	res.Stats.ReusedBlocks = reusedBlocks
-	for _, w := range active {
-		res.MatchedAll = res.MatchedAll && !w.partialCount
-		res.Stats.SkippedByStats += w.undecoded
-		res.Stats.ColumnsSearched += w.searched
-		res.Stats.ColumnsSkippedByToken += w.unsearched
-		res.Stats.WordsByList += w.wordsByList
-		res.Stats.WordsByFilter += w.wordsByFilter
-		res.Stats.WordsByText += w.wordsByText
-		res.Stats.CountedByDirectory += w.byDirectory
-		res.Stats.TextPagesRead += w.pagesRead
-		res.Stats.TextPagesSkipped += w.pagesSkipped
-		res.Stats.BlocksMatched += w.blocks
-		res.Stats.RowsMatched += w.matched
-		res.Stats.AggregatedByCode += w.agg.coded.blocks
-		res.Stats.ColumnsFilteredByCode += w.judgedColumns
-		res.Stats.ColumnsRuledOutByDictionary += w.ruledOut
-		res.Stats.CountedByTime += w.byTime
-		res.Stats.TimeMissedFilter += w.timeMissed[missFilter]
-		res.Stats.TimeMissedRecord += w.timeMissed[missRecord]
-		res.Stats.TimeMissedKeys += w.timeMissed[missKeys]
-		res.Stats.TimeMissedNulls += w.timeMissed[missNulls]
+	for _, w := range x.workers {
+		if w == nil {
+			continue
+		}
+		st.SkippedByStats += w.undecoded
+		st.ColumnsSearched += w.searched
+		st.ColumnsSkippedByToken += w.unsearched
+		st.WordsByList += w.wordsByList
+		st.WordsByFilter += w.wordsByFilter
+		st.WordsByText += w.wordsByText
+		st.CountedByDirectory += w.byDirectory
+		st.TextPagesRead += w.pagesRead
+		st.TextPagesSkipped += w.pagesSkipped
+		st.BlocksMatched += w.blocks
+		st.RowsMatched += w.matched
+		st.AggregatedByCode += w.agg.coded.blocks
+		st.ColumnsFilteredByCode += w.judgedColumns
+		st.ColumnsRuledOutByDictionary += w.ruledOut
+		st.CountedByTime += w.byTime
+		st.TimeMissedFilter += w.timeMissed[missFilter]
+		st.TimeMissedRecord += w.timeMissed[missRecord]
+		st.TimeMissedKeys += w.timeMissed[missKeys]
+		st.TimeMissedNulls += w.timeMissed[missNulls]
 	}
 
-	return res, nil
+	return st
 }
 
 // held returns the bytes the execution holds in arenas and buffers.

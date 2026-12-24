@@ -44,13 +44,16 @@ func (r *Result) RetainedBytes() int64 {
 }
 
 // Stats reports what the columnar executor read to produce the rows; ok is
-// false when it did not run the whole plan.
+// true when the columnar executor ran the plan's scans.
 func (r *Result) Stats() (stats exec.Stats, ok bool) {
-	if r.table == nil {
-		return exec.Stats{}, false
+	if r.table != nil {
+		return r.table.Stats, true
+	}
+	if r.stats != nil {
+		return *r.stats, true
 	}
 
-	return r.table.Stats, true
+	return exec.Stats{}, false
 }
 
 // Maps returns the rows as maps of their fields; a row has no entry for a

@@ -410,6 +410,9 @@ func EachExternal(ctx context.Context, src ExternalSource, plan Node, opts Optio
 	err = src.Scan(ctx, req, func(workerID int, batch *ExternalBatch) error {
 		return x.externalBlock(workerID, batch, batchSeq.Add(1))
 	})
+	if opts.Stats != nil {
+		*opts.Stats = x.collectStats(colstore.ScanStats{Blocks: batchSeq.Load()}, 0, 0, 0, "")
+	}
 	if err != nil && !errors.Is(err, errEnough) {
 		return budget.Check(err)
 	}

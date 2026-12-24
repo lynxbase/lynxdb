@@ -89,6 +89,43 @@ type Stats struct {
 	HashedFor string
 }
 
+// Add merges another execution's stats into s.
+func (s *Stats) Add(other Stats) {
+	s.Blocks += other.Blocks
+	s.SkippedByKey += other.SkippedByKey
+	s.SkippedByToken += other.SkippedByToken
+	s.SkippedByTime += other.SkippedByTime
+	s.SkippedAsEmpty += other.SkippedAsEmpty
+	s.SkippedByStats += other.SkippedByStats
+	s.CountedByIndex += other.CountedByIndex
+	s.CountedByEntries += other.CountedByEntries
+	s.ReusedBlocks += other.ReusedBlocks
+	s.CountedByTime += other.CountedByTime
+	s.TimeMissedFilter += other.TimeMissedFilter
+	s.TimeMissedRecord += other.TimeMissedRecord
+	s.TimeMissedKeys += other.TimeMissedKeys
+	s.TimeMissedNulls += other.TimeMissedNulls
+	s.ColumnsSearched += other.ColumnsSearched
+	s.ColumnsSkippedByToken += other.ColumnsSkippedByToken
+	s.WordsByList += other.WordsByList
+	s.WordsByFilter += other.WordsByFilter
+	s.WordsByText += other.WordsByText
+	s.CountedByDirectory += other.CountedByDirectory
+	s.TextPagesRead += other.TextPagesRead
+	s.TextPagesSkipped += other.TextPagesSkipped
+	s.BlocksMatched += other.BlocksMatched
+	s.RowsMatched += other.RowsMatched
+	s.AggregatedByCode += other.AggregatedByCode
+	s.ColumnsFilteredByCode += other.ColumnsFilteredByCode
+	s.ColumnsRuledOutByDictionary += other.ColumnsRuledOutByDictionary
+	s.HeldBytes += other.HeldBytes
+	s.SpilledBytes += other.SpilledBytes
+	s.Ordered = s.Ordered && other.Ordered
+	if s.HashedFor == "" {
+		s.HashedFor = other.HashedFor
+	}
+}
+
 // Column is one column of a result, whose rows Result.Value reads.
 type Column struct {
 	Name string
