@@ -6,21 +6,82 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
 
-// inSet translates an ir.InSet into columnar OpInSet (plus OpInNum side checks
-// when numeric-looking string keys are present) in two-valued scan filters, or
-// falls back to ValueSet.Holds in three-valued/scalar/mixed-type contexts.
-func (t *translator) inSet(x ir.Expr, set ir.ValueSet, not, twoValued bool) (*exec.Expr, error) {
+// inSet translates an ir.InSet into columnar OpInSet / OpInNum filters in
+// two-valued scan contexts, or falls back to ValueSet.Holds / HoldsKey in
+// three-valued, scalar, or mixed-type contexts.
+func (t *translator) inSet(x ir.Expr, set ir.ValueSet, not bool, mode ir.InSetMode, twoValued bool) (*exec.Expr, error) {
 	vs, ok := set.(*exec.ValueSet)
 	if !ok || vs == nil {
 		return nil, unsupported("value set")
 	}
-	if vs.IsEmpty() {
+	if mode == ir.InSetSQL {
+		if vs.IsEmpty() {
+			return exec.Bool(not), nil
+		}
+	} else if vs.Len() == 0 && !(mode == ir.InSetKey && vs.HasNaN()) {
 		return exec.Bool(not), nil
 	}
 	arg, err := t.expr(x)
 	if err != nil {
 		return nil, err
 	}
+
+	switch mode {
+	case ir.InSetExists:
+		if twoValued && arg.Op == exec.OpColumn {
+			if !vs.HasNumber() && !vs.HasBool() && !vs.HasOther() {
+				var strIn *exec.Expr
+				if vs.HasStrings() {
+					strIn = exec.InSet(arg, vs)
+				}
+				pos := exec.StringInFilter(arg, strIn, vs.NumericTexts())
+				if not {
+					return exec.Not(pos), nil
+				}
+
+				return pos, nil
+			}
+		}
+		call := exec.Call(func() exec.Func {
+			return func(args []exec.Value, buf []byte) (exec.Value, []byte) {
+				is, _ := vs.Holds(args[0])
+
+				return exec.Value{Kind: vec.KindBool, Bool: is != not}, buf
+			}
+		}, arg)
+		call.Kind = vec.KindBool
+
+		return call, nil
+
+	case ir.InSetKey:
+		if twoValued && arg.Op == exec.OpColumn {
+			if vs.HasStrings() && !vs.HasNumber() && !vs.HasBool() && !vs.HasOther() && !vs.HasNaN() {
+				pos := exec.InSet(arg, vs)
+				if not {
+					return exec.Not(pos), nil
+				}
+
+				return pos, nil
+			}
+			if vs.HasNumber() && !vs.HasStrings() && !vs.HasBool() && !vs.HasOther() && !vs.HasNaN() {
+				pos := exec.InNum(arg, vs.Numbers())
+				if not {
+					return exec.Not(pos), nil
+				}
+
+				return pos, nil
+			}
+		}
+		call := exec.Call(func() exec.Func {
+			return func(args []exec.Value, buf []byte) (exec.Value, []byte) {
+				return exec.Value{Kind: vec.KindBool, Bool: vs.HoldsKey(args[0]) != not}, buf
+			}
+		}, arg)
+		call.Kind = vec.KindBool
+
+		return call, nil
+	}
+
 	if arg.Op == exec.OpColumn {
 		if !not {
 			if !vs.HasNumber() && !vs.HasBool() && !vs.HasOther() {

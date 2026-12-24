@@ -20,13 +20,16 @@ import (
 type PrometheusMetrics struct {
 	registry *prometheus.Registry
 
-	flushDuration    prometheus.Histogram
-	mergeDuration    prometheus.Histogram
-	mergeInputBytes  prometheus.Counter
-	mergeOutputBytes prometheus.Counter
-	tierMovesTotal   *prometheus.CounterVec
-	tierMoveBytes    *prometheus.CounterVec
-	tierMoveDuration *prometheus.HistogramVec
+	flushDuration              prometheus.Histogram
+	mergeDuration              prometheus.Histogram
+	mergeInputBytes            prometheus.Counter
+	mergeOutputBytes           prometheus.Counter
+	coldCompactionsTotal       prometheus.Counter
+	coldCompactionPartsSkipped prometheus.Counter
+	coldCompactionBytesRead    prometheus.Counter
+	tierMovesTotal             *prometheus.CounterVec
+	tierMoveBytes              *prometheus.CounterVec
+	tierMoveDuration           *prometheus.HistogramVec
 
 	queryDuration          *prometheus.HistogramVec
 	queryErrorsTotal       *prometheus.CounterVec
@@ -83,6 +86,18 @@ func NewPrometheusMetrics() *PrometheusMetrics {
 		mergeOutputBytes: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "lynxdb_storage_merge_output_bytes_total",
 			Help: "Part bytes produced by committed merges.",
+		}),
+		coldCompactionsTotal: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "lynxdb_cold_compactions_total",
+			Help: "Committed range-scoped cold partition compactions.",
+		}),
+		coldCompactionPartsSkipped: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "lynxdb_cold_compaction_parts_skipped_total",
+			Help: "Untouched cold parts skipped by range-scoped cold compactions.",
+		}),
+		coldCompactionBytesRead: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "lynxdb_cold_compaction_bytes_read_total",
+			Help: "Bytes of overlapping cold parts read by range-scoped cold compactions.",
 		}),
 		tierMovesTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "lynxdb_tier_moves_total",
@@ -219,6 +234,9 @@ func NewPrometheusMetrics() *PrometheusMetrics {
 		pm.mergeDuration,
 		pm.mergeInputBytes,
 		pm.mergeOutputBytes,
+		pm.coldCompactionsTotal,
+		pm.coldCompactionPartsSkipped,
+		pm.coldCompactionBytesRead,
 		pm.tierMovesTotal,
 		pm.tierMoveBytes,
 		pm.tierMoveDuration,
@@ -260,6 +278,17 @@ func (pm *PrometheusMetrics) ObserveMerge(elapsed time.Duration, inputBytes, out
 	pm.mergeDuration.Observe(elapsed.Seconds())
 	pm.mergeInputBytes.Add(float64(inputBytes))
 	pm.mergeOutputBytes.Add(float64(outputBytes))
+}
+
+// ObserveColdCompaction records a committed range-scoped cold compaction.
+func (pm *PrometheusMetrics) ObserveColdCompaction(partsSkipped int, coldBytesRead int64) {
+	pm.coldCompactionsTotal.Inc()
+	if partsSkipped > 0 {
+		pm.coldCompactionPartsSkipped.Add(float64(partsSkipped))
+	}
+	if coldBytesRead > 0 {
+		pm.coldCompactionBytesRead.Add(float64(coldBytesRead))
+	}
 }
 
 // ObserveTierMove records a partition move between storage tiers.

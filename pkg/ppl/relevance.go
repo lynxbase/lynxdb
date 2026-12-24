@@ -318,6 +318,9 @@ func (x *ectx) fieldQuery(n *ast.Call, allowed []string) (field, text string, o 
 	if !ok {
 		return "", "", nil, semanticErr(n.Args[0], "%s: the first argument must be a field", n.Name)
 	}
+	if f, isField := n.Args[0].(*ast.Field); isField && len(f.Parts) > 1 {
+		name = x.c.stripSelfQualifier(name, x.schema)
+	}
 	ref, err := resolveName(n.Args[0], name, x.schema)
 	if err != nil {
 		return "", "", nil, err
@@ -400,6 +403,9 @@ func (x *ectx) queryField(n *ast.Call, at ast.Node, name string) (queryField, er
 		return queryField{}, semanticErr(at, "%s: a field without a name", n.Name)
 	case strings.ContainsAny(name, "*?"):
 		return queryField{}, unsupportedFeature(at, "%s: a pattern of field names, %s, is not supported; name the fields, or use * for every field", n.Name, name)
+	}
+	if f, isField := at.(*ast.Field); isField && len(f.Parts) > 1 {
+		name = x.c.stripSelfQualifier(name, x.schema)
 	}
 	ref, err := resolveName(at, name, x.schema)
 	return queryField{ref: ref}, err

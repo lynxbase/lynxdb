@@ -372,6 +372,9 @@ func (v *validator) expr(n Node, e Expr, in Schema, inLambdaArg bool, scope []*L
 			if x.Mode == SubqueryIn && !s.Open && len(s.Columns) != len(x.Args) {
 				v.fail(n, "IN subquery returns %d columns for %d values", len(s.Columns), len(x.Args))
 			}
+			if x.Mode == SubqueryExists && len(x.Args) > 0 && !s.Open && len(s.Columns) != len(x.Args) {
+				v.fail(n, "EXISTS subquery returns %d columns for %d correlated values", len(s.Columns), len(x.Args))
+			}
 		}
 	case *InSet:
 		if x.Set == nil {

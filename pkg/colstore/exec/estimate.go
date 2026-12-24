@@ -11,7 +11,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
 
-const estimateSampleBlocks = 32
+const estimateRowsSampleBlocks = 32
 
 // EstimateRows estimates the number of rows surviving plan's scan filter over
 // snap in sub-millisecond time from scan-unit admission (MinTime/MaxTime,
@@ -47,7 +47,7 @@ func EstimateRows(ctx context.Context, snap *colstore.Snapshot, plan Node, opts 
 	var sampledEst, sampledTotal float64
 	sampledBlocks := 0
 
-	st, err := snap.SampleBlocks(ctx, scan, estimateSampleBlocks, func(p *part.Part, b *part.Block, blockRows int) error {
+	st, err := snap.SampleBlocks(ctx, scan, estimateRowsSampleBlocks, func(p *part.Part, b *part.Block, blockRows int) error {
 		sampledBlocks++
 		sampledTotal += float64(blockRows)
 		if b == nil {

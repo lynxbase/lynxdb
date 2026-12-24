@@ -7,11 +7,12 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/ppl"
 )
 
-// TestCorrelatedSubqueriesFailToCompile pins subqueries that read a field of
-// the query around them: they fail to compile instead of matching nothing.
+// TestCorrelatedSubqueriesFailToCompile pins unsupported correlated subqueries
+// (non-equality EXISTS and correlated IN): they fail to compile instead of
+// matching nothing.
 func TestCorrelatedSubqueriesFailToCompile(t *testing.T) {
 	for q, field := range map[string]string{
-		"source=logs | where exists [ source=users | where host = logs.host ] | fields host":                                   "logs.host",
+		"source=logs | where exists [ source=users | where score > logs.score ] | fields host":                                 "logs.score",
 		"source=logs | eval top = 100 | where host in [ source=users | fields host, owner | where owner = top | fields host ]": "field top",
 	} {
 		_, err := Compile(q)

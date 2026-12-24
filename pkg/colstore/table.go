@@ -7,6 +7,7 @@ import (
 	"errors"
 	"sync"
 	"sync/atomic"
+	"unsafe"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore/manifest"
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
@@ -23,6 +24,10 @@ type Handle struct {
 	PartMeta
 	// Entry holds self-describing LXMF v1 manifest metadata for this part.
 	Entry manifest.PartEntry
+	// firstKey and lastKey cache immutable sort-key bounds flat on Handle so
+	// MetaKeyBounds inlines without pointer indirection or allocations.
+	firstKey string
+	lastKey  string
 	// IndexName optionally identifies the owning index for multi-index degraded-read warnings.
 	IndexName string
 	// Transient marks an ephemeral in-memory part built from unflushed write
@@ -44,6 +49,13 @@ func NewHandle(p *part.Part, release func()) *Handle {
 	h := &Handle{Part: p, release: release}
 	if p != nil {
 		h.opened.Store(p)
+		fk, lk := p.KeyRange()
+		if len(fk) > 0 {
+			h.firstKey = unsafe.String(unsafe.SliceData(fk), len(fk))
+		}
+		if len(lk) > 0 {
+			h.lastKey = unsafe.String(unsafe.SliceData(lk), len(lk))
+		}
 	}
 
 	return h
@@ -53,6 +65,7 @@ func NewHandle(p *part.Part, release func()) *Handle {
 // metadata with 0 .part GETs at boot. openFn is invoked at most once when a
 // query actually selects this part and calls EnsureOpen.
 func NewLazyHandle(entry manifest.PartEntry, openFn func(ctx context.Context) (*part.Part, error), release func()) *Handle {
+	fk, lk := entry.KeyRange()
 	return &Handle{
 		PartMeta: PartMeta{
 			Run:       entry.Run,
@@ -60,6 +73,8 @@ func NewLazyHandle(entry manifest.PartEntry, openFn func(ctx context.Context) (*
 			Partition: entry.Partition,
 		},
 		Entry:    entry,
+		firstKey: fk,
+		lastKey:  lk,
 		lazyOpen: openFn,
 		release:  release,
 	}
@@ -76,10 +91,10 @@ func (h *Handle) EnsureOpen(ctx context.Context) (*part.Part, error) {
 }
 
 func (h *Handle) ensureOpenSlow(ctx context.Context) (*part.Part, error) {
-	if h.Part != nil {
-		return h.Part, nil
-	}
 	if h.lazyOpen == nil {
+		if p := h.opened.Load(); p != nil {
+			return p, nil
+		}
 		return nil, part.ErrCorrupt
 	}
 	h.lazyMu.Lock()
@@ -100,7 +115,7 @@ func (h *Handle) ensureOpenSlow(ctx context.Context) (*part.Part, error) {
 // IsOpen reports whether h already holds an opened *part.Part without triggering
 // lazy remote I/O.
 func (h *Handle) IsOpen() bool {
-	return h.Part != nil || h.opened.Load() != nil
+	return h.opened.Load() != nil
 }
 
 // MetaRows returns the part's row count from the opened Part or manifest Entry.
@@ -119,6 +134,29 @@ func (h *Handle) MetaTimeBounds() (minTime, maxTime int64) {
 	}
 
 	return h.Entry.MinTime, h.Entry.MaxTime
+}
+
+// MetaKeyBounds returns the encoded (FirstKey, LastKey) sort-key bounds from
+// immutable Handle metadata without triggering lazy remote I/O or allocating.
+func (h *Handle) MetaKeyBounds() (firstKey, lastKey string) {
+	return h.firstKey, h.lastKey
+}
+
+// MetaBounds returns the conservative inclusive (FirstBound, LastBound) of h
+// from the opened Part or manifest Entry without triggering lazy remote I/O.
+func (h *Handle) MetaBounds() (lo, hi part.Bound) {
+	if p := h.opened.Load(); p != nil {
+		return p.FirstBound(), p.LastBound()
+	}
+	var fk, lk []byte
+	if len(h.firstKey) > 0 {
+		fk = []byte(h.firstKey)
+	}
+	if len(h.lastKey) > 0 {
+		lk = []byte(h.lastKey)
+	}
+	return part.Bound{Key: fk, Time: h.Entry.MinTime, HasTime: true},
+		part.Bound{Key: lk, Time: h.Entry.MaxTime, HasTime: true}
 }
 
 // MetaSize returns the exact part byte size from the opened Part or manifest Entry.

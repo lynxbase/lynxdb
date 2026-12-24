@@ -149,7 +149,7 @@ func withChildren(e Expr, f func(Expr) Expr) Expr {
 		}
 	case *InSet:
 		if nx := f(x.X); nx != x.X {
-			return &InSet{X: nx, Set: x.Set, Not: x.Not}
+			return &InSet{X: nx, Set: x.Set, Not: x.Not, Mode: x.Mode}
 		}
 	case *Subquery:
 		if args, ok := mapExprs(x.Args, f); ok {

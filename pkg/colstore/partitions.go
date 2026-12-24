@@ -265,6 +265,7 @@ func (s *Store) dropParts(id int64, old []*Handle) (PartitionStats, error) {
 	}
 	s.mu.Lock()
 	delete(s.arrived, id)
+	delete(s.coldQuietSince, id)
 	s.mu.Unlock()
 	s.countRuns()
 	return st, nil

@@ -50,6 +50,12 @@ type SearchIn struct {
 	Values []SearchCompare
 }
 
+// SearchExists is "exists [ subsearch ]" inside a search expression.
+type SearchExists struct {
+	Base
+	Pipeline *Pipeline
+}
+
 // TimeModifier is earliest=<v> or latest=<v>.
 type TimeModifier struct {
 	Base
@@ -64,6 +70,7 @@ func (*SearchNot) isSearch()     {}
 func (*SearchText) isSearch()    {}
 func (*SearchCompare) isSearch() {}
 func (*SearchIn) isSearch()      {}
+func (*SearchExists) isSearch()  {}
 func (*TimeModifier) isSearch()  {}
 
 // SourceRef names an index or index pattern.

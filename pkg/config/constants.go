@@ -146,6 +146,15 @@ const (
 	// LYNXDB_STORAGE_COLD_LOCAL_ON_MISSING sets startup behavior when cold_local_dir is missing: fail or set_aside.
 	// YAML key: storage.cold_local_on_missing. Default: fail.
 	LYNXDB_STORAGE_COLD_LOCAL_ON_MISSING = "LYNXDB_STORAGE_COLD_LOCAL_ON_MISSING"
+	// LYNXDB_STORAGE_COLD_RECOMPACT_AFTER coalesces late stragglers into cold partitions after this quiet duration.
+	// YAML key: storage.cold_recompact_after. Default: 24h.
+	LYNXDB_STORAGE_COLD_RECOMPACT_AFTER = "LYNXDB_STORAGE_COLD_RECOMPACT_AFTER"
+	// LYNXDB_STORAGE_COLD_RECOMPACT_MAX_DELTAS triggers cold range re-compaction above this many delta runs.
+	// YAML key: storage.cold_recompact_max_deltas. Default: 8.
+	LYNXDB_STORAGE_COLD_RECOMPACT_MAX_DELTAS = "LYNXDB_STORAGE_COLD_RECOMPACT_MAX_DELTAS"
+	// LYNXDB_STORAGE_COLD_RECOMPACT_RATIO triggers cold range re-compaction when delta rows exceed this fraction of cold rows.
+	// YAML key: storage.cold_recompact_ratio. Default: 0.125.
+	LYNXDB_STORAGE_COLD_RECOMPACT_RATIO = "LYNXDB_STORAGE_COLD_RECOMPACT_RATIO"
 	// LYNXDB_STORAGE_FLUSH_INTERVAL is the longest wait before ingested events are written (0 = store default).
 	// YAML key: storage.flush_interval. Default: 0s.
 	LYNXDB_STORAGE_FLUSH_INTERVAL = "LYNXDB_STORAGE_FLUSH_INTERVAL"

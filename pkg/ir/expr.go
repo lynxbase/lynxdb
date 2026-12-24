@@ -362,13 +362,31 @@ type ValueSet interface {
 	Release()
 }
 
-// InSet tests membership in a pre-built ValueSet with InList NULL semantics:
-// TRUE on a match, NULL when there is no match and X or any element is NULL,
-// FALSE otherwise. Not negates the result under three-valued logic.
+// InSetMode selects the matching and NULL semantics of an InSet expression.
+type InSetMode uint8
+
+const (
+	// InSetSQL uses three-valued IN / NOT IN semantics: TRUE on an IR = match,
+	// NULL when there is no match and X or any set element is NULL, FALSE
+	// otherwise.
+	InSetSQL InSetMode = iota
+	// InSetExists uses two-valued EXISTS / NOT EXISTS semantics: TRUE on an
+	// IR = match, FALSE otherwise (including when X is NULL or missing), never
+	// NULL.
+	InSetExists
+	// InSetKey uses two-valued join-key semantics matching exec.AppendKey
+	// (int equals whole float, no string-to-number coercion, NULL never
+	// matches), always returning TRUE or FALSE.
+	InSetKey
+)
+
+// InSet tests membership in a pre-built ValueSet according to Mode. Not
+// negates the result under the mode's logic.
 type InSet struct {
-	X   Expr
-	Set ValueSet
-	Not bool
+	X    Expr
+	Set  ValueSet
+	Not  bool
+	Mode InSetMode
 }
 
 func (*InSet) Type() Type { return Bool }
@@ -516,7 +534,10 @@ const (
 	SubqueryScalar
 )
 
-// Subquery embeds an uncorrelated plan in an expression.
+// Subquery embeds a subquery plan in an expression. For SubqueryExists,
+// Args holds the outer correlation expressions when the subquery is correlated
+// by equalities with the columns returned by Plan, or is empty when
+// uncorrelated.
 type Subquery struct {
 	Mode SubqueryMode
 	Plan Node
@@ -534,6 +555,9 @@ func (s *Subquery) String() string {
 	}
 	switch s.Mode {
 	case SubqueryExists:
+		if len(s.Args) > 0 {
+			return not + "EXISTS(" + joinExprs(s.Args) + "; subquery)"
+		}
 		return not + "EXISTS(subquery)"
 	case SubqueryIn:
 		return "(" + joinExprs(s.Args) + ") " + not + "IN (subquery)"

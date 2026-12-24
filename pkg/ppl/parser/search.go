@@ -185,6 +185,11 @@ func (p *parser) searchPrimary() ast.SearchExpr {
 		v, quoted := p.timeModifierValue()
 		return &ast.TimeModifier{Base: ast.Base{Span: p.span(start)}, Latest: latest, Value: v, Quoted: quoted}
 	}
+	if p.atKw("exists") && p.peekAt(1).Kind == lexer.LBracket {
+		p.next()
+		sub := p.subSearch()
+		return &ast.SearchExists{Base: ast.Base{Span: p.span(start)}, Pipeline: sub}
+	}
 	if p.isSearchFieldStart() {
 		f := p.field()
 		if op, ok := p.searchCompareOp(); ok {

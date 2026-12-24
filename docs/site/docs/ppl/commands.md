@@ -60,7 +60,7 @@ Every PPL command of the OpenSearch command reference and how LynxDB executes it
 | `spath` | partial | auto-extract keeps JSON value types; a JSON null stays NULL |
 | `stats` | partial | bucket_nullable supported; partitions, allnum and delim accepted without effect; dedup_splitvalues unsupported; output row order is unspecified |
 | `streamstats` | partial | current, window and global=false supported; bucket_nullable=false with a by clause, reset_before, reset_after, time_window, and window with global=true and a by clause are unsupported |
-| `subquery` | partial | uncorrelated IN, EXISTS and scalar subqueries; a subquery is evaluated once before the outer query; correlated subqueries are not supported: a reference through the outer source name or alias (outer.b), or to a field only the outer query has, fails to compile, and an unqualified name the subquery can also have reads the subquery's own field |
+| `subquery` | partial | IN, EXISTS, NOT EXISTS and scalar subqueries, including equality-correlated EXISTS and NOT EXISTS with table aliases; non-equality correlations, multi-level outer correlations, and correlated IN or scalar subqueries are not supported |
 | `table` | full |  |
 | `timechart` | partial | span, limit, useother, usenull, nullstr and timefield supported (the default time field is _time); bins and minspan unsupported; per_second, per_minute, per_hour and per_day supported |
 | `timewrap` | unsupported | period-over-period wrapping is not implemented; compute the shifted period with eval and join |

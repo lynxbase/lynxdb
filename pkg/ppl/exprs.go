@@ -15,6 +15,13 @@ type ectx struct {
 	c      *compiler
 	schema ir.Schema
 	params []*ir.LambdaParam
+	// forbid rejects qualifiers belonging exclusively to this pipe when
+	// compiling the outer side of a correlated EXISTS equality.
+	forbid *pipe
+	// outerOnly restricts unqualified field resolution to columns explicitly
+	// known in schema (not open-schema fallback) when compiling the outer side
+	// of a correlated EXISTS equality.
+	outerOnly bool
 }
 
 func (c *compiler) ectx(s ir.Schema) *ectx { return &ectx{c: c, schema: s} }
@@ -258,10 +265,24 @@ func (x *ectx) field(n *ast.Field) (ir.Expr, error) {
 			return e, nil
 		}
 	}
+	if x.forbid != nil && len(n.Parts) > 1 && qualifies(x.forbid, n.Parts[0]) && !qualifies(x.c.st, n.Parts[0]) {
+		return nil, correlated(n, "%s of the inner query", name)
+	}
 	if x.c.outer != nil && len(n.Parts) > 1 && x.c.outerQualifier(n.Parts[0]) {
 		return nil, correlated(n, "%s of the outer query", name)
 	}
-	return resolve(&ast.Field{Base: n.Base, Parts: []string{name}}, x.schema)
+	qualifiedSelf := false
+	if len(n.Parts) > 1 {
+		stripped := x.c.stripSelfQualifier(name, x.schema)
+		qualifiedSelf = stripped != name
+		name = stripped
+	}
+	if x.outerOnly && !qualifiedSelf {
+		if _, known := x.schema.Lookup(canonicalField(name)); !known {
+			return nil, unknownField(n, canonicalField(name), x.schema)
+		}
+	}
+	return resolveName(n, name, x.schema)
 }
 
 // outerQualifier reports whether q names a source or alias of an outer query only.
@@ -304,6 +325,11 @@ func (x *ectx) unary(n *ast.Unary) (ir.Expr, error) {
 	if n.Op == "not" {
 		if err := requireBool(n.X, v); err != nil {
 			return nil, err
+		}
+		if sq, ok := v.(*ir.Subquery); ok && sq.Mode == ir.SubqueryExists {
+			cp := *sq
+			cp.Not = !cp.Not
+			return &cp, nil
 		}
 		return &ir.Unary{Op: ir.OpNot, X: v, T: ir.Bool}, nil
 	}
@@ -648,15 +674,53 @@ func (x *ectx) cast(n *ast.Cast) (ir.Expr, error) {
 func (x *ectx) subquery(n *ast.Subquery) (ir.Expr, error) {
 	c := x.c
 	around := c.outer
-	c.outer = &enclosing{st: c.st, next: around}
-	plan, err := c.pipeline(n.Pipeline)
+	var cs *corrScope
+	if n.Kind == ast.SubqueryExists {
+		cs = &corrScope{}
+	}
+	enc := &enclosing{st: c.st, schema: x.schema, corr: cs, next: around}
+	if cs != nil {
+		cs.outer = enc
+	}
+	c.outer = enc
+	plan, err := c.pipelineWithCorr(n.Pipeline, cs)
 	c.outer = around
 	if err != nil {
 		return nil, outerField(err, x.schema)
 	}
 	switch n.Kind {
 	case ast.SubqueryExists:
-		return &ir.Subquery{Mode: ir.SubqueryExists, Plan: plan, Not: n.Not, T: ir.Bool}, nil
+		if len(cs.pairs) == 0 {
+			return &ir.Subquery{Mode: ir.SubqueryExists, Plan: plan, Not: n.Not, T: ir.Bool}, nil
+		}
+		args := make([]ir.Expr, len(cs.pairs))
+		names := make([]string, len(cs.pairs))
+		if cs.materialized {
+			for i, p := range cs.pairs {
+				args[i] = p.outer
+				names[i] = p.col
+			}
+			plan = &ir.Project{Input: plan, Names: names}
+		} else {
+			seen := make(map[string]bool, len(cs.pairs))
+			var assigns []ir.Assign
+			for i, p := range cs.pairs {
+				args[i] = p.outer
+				if ref, ok := p.inner.(*ir.FieldRef); ok && !seen[ref.Name] {
+					seen[ref.Name] = true
+					names[i] = ref.Name
+					continue
+				}
+				col := "\x00corr_" + strconv.Itoa(i)
+				assigns = append(assigns, ir.Assign{Name: col, Expr: p.inner})
+				names[i] = col
+			}
+			if len(assigns) > 0 {
+				plan = &ir.Compute{Input: plan, Assigns: assigns}
+			}
+			plan = &ir.Project{Input: plan, Names: names}
+		}
+		return &ir.Subquery{Mode: ir.SubqueryExists, Plan: plan, Args: args, Not: n.Not, T: ir.Bool}, nil
 	case ast.SubqueryIn:
 		args := make([]ir.Expr, len(n.Values))
 		for i, v := range n.Values {
@@ -678,6 +742,57 @@ func (x *ectx) subquery(n *ast.Subquery) (ir.Expr, error) {
 		return nil, semanticErr(n, "a scalar subquery must return exactly one column; end it with stats or fields")
 	}
 	return &ir.Subquery{Mode: ir.SubqueryScalar, Plan: plan, T: s.Columns[0].Type}, nil
+}
+
+func hasSubqueryExpr(e ir.Expr) bool {
+	found := false
+	ir.WalkExpr(e, func(x ir.Expr) bool {
+		if _, ok := x.(*ir.Subquery); ok {
+			found = true
+			return false
+		}
+		return !found
+	})
+	return found
+}
+
+// tryCorrEquality extracts an outer = inner equality conjunct for a correlated
+// EXISTS subquery. It returns matched=true when one side reads only the
+// immediate outer query and the other reads only the inner query.
+func (c *compiler) tryCorrEquality(st *pipe, cs *corrScope, b *ast.Binary) (corrPair, bool, error) {
+	if b.Op != "=" && b.Op != "==" {
+		return corrPair{}, false, nil
+	}
+	tryOrder := func(outerAST, innerAST ast.Expr) (corrPair, bool, error) {
+		savedSt, savedOuter := c.st, c.outer
+		c.st, c.outer = cs.outer.st, cs.outer.next
+		ox := &ectx{c: c, schema: cs.outer.schema, forbid: st, outerOnly: true}
+		oe, oerr := ox.expr(outerAST)
+		c.st, c.outer = savedSt, savedOuter
+		if oerr != nil || len(ir.ColumnsRead(oe)) == 0 || hasSubqueryExpr(oe) {
+			return corrPair{}, false, nil
+		}
+		ix := c.ectx(st.schema())
+		ie, ierr := ix.expr(innerAST)
+		if ierr != nil || len(ir.ColumnsRead(ie)) == 0 || hasSubqueryExpr(ie) {
+			return corrPair{}, false, nil
+		}
+		var err error
+		if ie, err = ix.coerceForCompare(innerAST, oe, ie); err != nil {
+			return corrPair{}, false, err
+		}
+		if oe, err = ix.coerceForCompare(outerAST, ie, oe); err != nil {
+			return corrPair{}, false, err
+		}
+		if err := comparable(b, oe.Type(), ie.Type()); err != nil {
+			return corrPair{}, false, err
+		}
+		return corrPair{outer: oe, inner: ie}, true, nil
+	}
+	if pair, ok, err := tryOrder(b.L, b.R); ok || err != nil {
+		return pair, ok, err
+	}
+	return tryOrder(b.R, b.L)
 }
 
 // outerField reports a field the subquery lacks and outer has as correlated.

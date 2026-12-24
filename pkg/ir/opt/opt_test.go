@@ -260,3 +260,59 @@ func TestPruneUnreferencedAggregates(t *testing.T) {
 		}
 	})
 }
+
+func TestDedupFilterPushdownAndCountRewrite(t *testing.T) {
+	trace := &ir.FieldRef{Name: "TraceId", T: ir.String}
+	other := &ir.FieldRef{Name: "ServiceName", T: ir.String}
+	scan := &ir.Scan{Sources: []ir.Source{{Name: "otel_logs"}}, Out: ir.OpenSchema()}
+
+	t.Run("push_key_filter_and_rewrite_count", func(t *testing.T) {
+		dedup := &ir.Dedup{Input: scan, Keys: []ir.Expr{trace}, Count: 1, Nulls: ir.DedupDropNulls}
+		filt := &ir.Filter{Input: dedup, Cond: &ir.Binary{Op: ir.OpEq, L: trace, R: ir.StringLit("abc"), T: ir.Bool}}
+		agg := &ir.Aggregate{
+			Input: filt,
+			Aggs:  []ir.NamedAgg{{Name: "count()", Agg: &ir.AggCall{Func: ir.MustFunc("count"), T: ir.Int}}},
+		}
+		optPlan, _ := Optimize(&ir.Plan{Root: agg}, Options{})
+		if err := ir.Validate(optPlan); err != nil {
+			t.Fatal(err)
+		}
+		outAgg, ok := optPlan.Root.(*ir.Aggregate)
+		if !ok || len(outAgg.Aggs) != 1 || outAgg.Aggs[0].Agg.Func.Name != "distinct_count" {
+			t.Fatalf("expected distinct_count rewrite, got:\n%s", ir.Render(optPlan))
+		}
+		if _, ok := outAgg.Input.(*ir.Filter); !ok {
+			t.Fatalf("expected pushed Filter under Aggregate, got:\n%s", ir.Render(optPlan))
+		}
+	})
+
+	t.Run("do_not_push_non_key_filter", func(t *testing.T) {
+		dedup := &ir.Dedup{Input: scan, Keys: []ir.Expr{trace}, Count: 1, Nulls: ir.DedupDropNulls}
+		filt := &ir.Filter{Input: dedup, Cond: &ir.Binary{Op: ir.OpEq, L: other, R: ir.StringLit("pay"), T: ir.Bool}}
+		optPlan, _ := Optimize(&ir.Plan{Root: filt}, Options{})
+		if _, ok := optPlan.Root.(*ir.Filter); !ok {
+			t.Fatalf("non-key filter should stay above Dedup:\n%s", ir.Render(optPlan))
+		}
+		if _, ok := optPlan.Root.(*ir.Filter).Input.(*ir.Dedup); !ok {
+			t.Fatalf("expected Dedup below Filter:\n%s", ir.Render(optPlan))
+		}
+	})
+
+	t.Run("do_not_rewrite_keep_nulls_or_consecutive", func(t *testing.T) {
+		for _, d := range []*ir.Dedup{
+			{Input: scan, Keys: []ir.Expr{trace}, Count: 1, Nulls: ir.DedupKeepNulls},
+			{Input: scan, Keys: []ir.Expr{trace}, Count: 1, Consecutive: true, Nulls: ir.DedupDropNulls},
+			{Input: scan, Keys: []ir.Expr{trace}, Count: 2, Nulls: ir.DedupDropNulls},
+		} {
+			agg := &ir.Aggregate{
+				Input: d,
+				Aggs:  []ir.NamedAgg{{Name: "count()", Agg: &ir.AggCall{Func: ir.MustFunc("count"), T: ir.Int}}},
+			}
+			optPlan, _ := Optimize(&ir.Plan{Root: agg}, Options{})
+			outAgg := optPlan.Root.(*ir.Aggregate)
+			if outAgg.Aggs[0].Agg.Func.Name != "count" {
+				t.Fatalf("unexpected rewrite for %s:\n%s", d.Label(), ir.Render(optPlan))
+			}
+		}
+	})
+}

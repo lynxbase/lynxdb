@@ -13,88 +13,69 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/query"
 )
 
-func buildSemiJoinBenchTables(b *testing.B, rows int) testTables {
+func buildSemiJoinBenchTables(b *testing.B, totalRows int) Tables {
 	b.Helper()
-	rng := rand.New(rand.NewPCG(28401, 28402))
-	base := testNow.Add(-1e9).UnixMicro()
-
-	const digits = "0123456789abcdef"
-	distinctTraces := rows / 2
-	traces := make([]string, distinctTraces)
-	var hbuf [32]byte
+	rng := rand.New(rand.NewPCG(201, 2026))
+	const numTraces = 120_000
+	traces := make([]string, numTraces)
 	for i := range traces {
-		for j := range hbuf {
-			hbuf[j] = digits[rng.IntN(16)]
-		}
-		traces[i] = string(hbuf[:])
+		traces[i] = fmt.Sprintf("%016x%016x", rng.Uint64(), rng.Uint64())
 	}
 
-	const blockRows = 16384
-	const numParts = 4
-	perPart := (rows + numParts - 1) / numParts
-	// Services in ascending sort order so Ordered: true parts are validly keyed.
-	type svcSpec struct {
-		name  string
-		share int
-		pool  int
-	}
-	specs := []svcSpec{
-		{"cart", 65, distinctTraces},
-		{"frontend", 25, distinctTraces / 2},
-		{"payment", 10, distinctTraces / 5},
-	}
+	const blockRows = 32_768
+	const partBlocks = 4
+	const partRows = blockRows * partBlocks
+	tbl := colstore.NewTable()
+	b.Cleanup(tbl.Close)
 
+	baseMicro := testNow.Add(-1e9).UnixMicro()
 	var handles []*colstore.Handle
-	rowID := 0
-	for partIdx := 0; partIdx < numParts; partIdx++ {
-		partN := min(perPart, rows-partIdx*perPart)
-		if partN <= 0 {
-			break
-		}
+	for offset := 0; offset < totalRows; offset += partRows {
+		partEnd := min(offset+partRows, totalRows)
 		var buf bytes.Buffer
-		w := part.NewWriter(&buf, part.Options{
-			SortKey: []string{"ServiceName"},
-			Ordered: true,
-		})
-		block := shred.NewBatch(shred.Options{TimeField: "ts"})
-		flushBlock := func() {
-			if block.Rows == 0 {
-				return
-			}
-			if err := w.WriteBatch(block); err != nil {
-				b.Fatal(err)
-			}
-			block.Reset()
-		}
-		for _, sp := range specs {
-			n := partN * sp.share / 100
-			for j := 0; j < n; j++ {
-				traceIdx := rng.IntN(sp.pool)
-				var body string
-				switch r := rowID % 100; {
-				case r < 3:
-					body = "checkout payment failed while authorizing order transaction timeout"
-				case r < 15:
-					body = "order failed during inventory reservation retry exhausted"
-				case r < 20:
-					body = "payment settled successfully for customer checkout invoice"
-				case r < 45:
-					body = "cart order item updated in session cache store"
+		w := part.NewWriter(&buf, part.Options{})
+		for bOff := offset; bOff < partEnd; bOff += blockRows {
+			bEnd := min(bOff+blockRows, partEnd)
+			batch := shred.NewBatch(shred.Options{TimeField: "ts"})
+			for i := bOff; i < bEnd; i++ {
+				r := rng.IntN(100)
+				var svc string
+				var tid string
+				switch {
+				case r < 43:
+					svc = "cart"
+					// cart spans a large share of traces.
+					tid = traces[rng.IntN(numTraces)]
+				case r < 51:
+					svc = "payment"
+					// payment spans a smaller subset of traces (~15k).
+					tid = traces[rng.IntN(15_000)]
+				case r < 71:
+					svc = "frontend"
+					tid = traces[rng.IntN(numTraces)]
+				case r < 86:
+					svc = "auth"
+					tid = traces[rng.IntN(numTraces)]
 				default:
-					body = "service healthcheck heartbeat completed with status ok"
+					svc = "shipping"
+					tid = traces[rng.IntN(numTraces)]
 				}
-				doc := fmt.Appendf(nil, `{"ts":%d,"ServiceName":%q,"TraceId":%q,"Body":%q}`,
-					base+int64(rowID), sp.name, traces[traceIdx], body)
-				if err := block.AddJSON(doc, 0); err != nil {
+				body := "request completed ok"
+				switch rng.IntN(40) {
+				case 0:
+					body = "request error talking to backend"
+				case 1:
+					body = "operation failed with timeout"
+				}
+				doc := fmt.Sprintf(`{"ts":%d,"ServiceName":%q,"TraceId":%q,"Body":%q}`, baseMicro+int64(i), svc, tid, body)
+				if err := batch.AddJSON([]byte(doc), 0); err != nil {
 					b.Fatal(err)
 				}
-				rowID++
-				if block.Rows == blockRows {
-					flushBlock()
-				}
+			}
+			if err := w.WriteBatch(batch); err != nil {
+				b.Fatal(err)
 			}
 		}
-		flushBlock()
 		if err := w.Close(); err != nil {
 			b.Fatal(err)
 		}
@@ -104,74 +85,96 @@ func buildSemiJoinBenchTables(b *testing.B, rows int) testTables {
 		}
 		handles = append(handles, colstore.NewHandle(p, nil))
 	}
-	tbl := colstore.NewTable()
 	if err := tbl.Apply(handles, nil); err != nil {
 		b.Fatal(err)
 	}
-	b.Cleanup(tbl.Close)
-
 	return testTables{"otel_logs": tbl}
 }
 
-func BenchmarkSemiJoinDC(b *testing.B) {
-	const rows = 400_000
-	tables := buildSemiJoinBenchTables(b, rows)
+func BenchmarkSemiJoinForms(b *testing.B) {
+	tables := buildSemiJoinBenchTables(b, 500_000)
 
 	cases := []struct {
-		name      string
-		ppl       string
-		threshold int
+		name string
+		ppl  string
 	}{
 		{
-			name:      "Q84_FusedAndSelected",
-			ppl:       `source=otel_logs | where TraceId != '' AND ServiceName = 'frontend' AND match(Body, 'failed') AND TraceId IN [ source=otel_logs | where TraceId != '' AND ServiceName = 'payment' | stats count() by TraceId | fields TraceId ] | stats dc(TraceId) as d`,
-			threshold: 40_000_000,
+			name: "IN_stats_by_fields",
+			ppl:  `source=otel_logs | where TraceId != '' AND match(Body, 'error failed') AND TraceId IN [ source=otel_logs | where ServiceName = 'payment' | stats count() by TraceId | fields TraceId ] | stats dc(TraceId) as c`,
 		},
 		{
-			name:      "Q84_Rows_Selected",
-			ppl:       `source=otel_logs | where TraceId != '' AND ServiceName = 'frontend' AND match(Body, 'failed') AND TraceId IN [ source=otel_logs | where TraceId != '' AND ServiceName = 'payment' | stats count() by TraceId | fields TraceId ] | stats count() as c`,
-			threshold: 40_000_000,
+			name: "IN_fields_only",
+			ppl:  `source=otel_logs | where TraceId != '' AND match(Body, 'error failed') AND TraceId IN [ source=otel_logs | where ServiceName = 'payment' | fields TraceId ] | stats dc(TraceId) as c`,
 		},
 		{
-			name:      "Q86_PhraseAndInSet",
-			ppl:       `source=otel_logs | where TraceId != '' AND ServiceName = 'frontend' AND match_phrase(Body, 'payment failed') AND TraceId IN [ source=otel_logs | where TraceId != '' AND ServiceName = 'payment' | stats count() by TraceId | fields TraceId ] | stats dc(TraceId) as d`,
-			threshold: 40_000_000,
+			name: "IN_dedup_fields",
+			ppl:  `source=otel_logs | where TraceId != '' AND match(Body, 'error failed') AND TraceId IN [ source=otel_logs | where ServiceName = 'payment' | dedup TraceId | fields TraceId ] | stats dc(TraceId) as c`,
 		},
 		{
-			name:      "Q88_PartitionedIntersect",
-			ppl:       `source=otel_logs | where TraceId != '' AND match(Body, 'failed') AND match(Body, 'order') AND TraceId IN [ source=otel_logs | where TraceId != '' AND ServiceName = 'cart' | stats count() by TraceId | fields TraceId ] | stats dc(TraceId) as d`,
-			threshold: 25_000,
+			name: "IN_swapped_big_subquery_dc",
+			ppl:  `source=otel_logs | where TraceId != '' AND match(Body, 'error failed') AND TraceId IN [ source=otel_logs | where ServiceName = 'cart' | fields TraceId ] | stats dc(TraceId) as c`,
 		},
 		{
-			name:      "Q89_SwapPaymentCart",
-			ppl:       `source=otel_logs | where TraceId != '' AND ServiceName = 'payment' AND TraceId IN [ source=otel_logs | where TraceId != '' AND ServiceName = 'cart' | stats count() by TraceId | fields TraceId ] | stats dc(TraceId) as d`,
-			threshold: 40_000_000,
+			name: "IN_unswapped_small_subquery_dc",
+			ppl:  `source=otel_logs | where TraceId != '' AND ServiceName = 'cart' AND TraceId IN [ source=otel_logs | where match(Body, 'error failed') | fields TraceId ] | stats dc(TraceId) as c`,
 		},
 		{
-			name:      "Q90_SwapBodyFrontend",
-			ppl:       `source=otel_logs | where TraceId != '' AND match(Body, 'payment') AND TraceId IN [ source=otel_logs | where TraceId != '' AND ServiceName = 'frontend' | stats count() by TraceId | fields TraceId ] | stats dc(TraceId) as d`,
-			threshold: 40_000_000,
+			name: "IN_swapped_big_subquery_count",
+			ppl:  `source=otel_logs | where TraceId != '' AND match(Body, 'error failed') AND TraceId IN [ source=otel_logs | where ServiceName = 'cart' | fields TraceId ] | stats count() as c`,
+		},
+		{
+			name: "Dedup_IN_count",
+			ppl:  `source=otel_logs | where TraceId != '' AND match(Body, 'error failed') | dedup TraceId | where TraceId IN [ source=otel_logs | where ServiceName = 'payment' | fields TraceId ] | stats count() as c`,
+		},
+		{
+			name: "LeftSemiJoin_dc",
+			ppl:  `source=otel_logs | where TraceId != '' AND match(Body, 'error failed') | left semi join left=a right=b on a.TraceId = b.TraceId [ source=otel_logs | where ServiceName = 'payment' ] | stats dc(TraceId) as c`,
+		},
+		{
+			name: "LeftAntiJoin_dc",
+			ppl:  `source=otel_logs | where TraceId != '' AND match(Body, 'error failed') | left anti join left=a right=b on a.TraceId = b.TraceId [ source=otel_logs | where ServiceName = 'payment' ] | stats dc(TraceId) as c`,
+		},
+		{
+			name: "NotIn_dc",
+			ppl:  `source=otel_logs | where TraceId != '' AND match(Body, 'error failed') AND TraceId NOT IN [ source=otel_logs | where ServiceName = 'payment' | dedup TraceId | fields TraceId ] | stats dc(TraceId) as c`,
+		},
+		{
+			name: "Exists_dc",
+			ppl:  `source=otel_logs as a | where a.TraceId != '' AND match(a.Body, 'error failed') | where exists [ source=otel_logs as b | where b.ServiceName = 'payment' AND a.TraceId = b.TraceId ] | stats dc(TraceId) as c`,
+		},
+		{
+			name: "Exists_swapped_big_subquery_dc",
+			ppl:  `source=otel_logs as a | where a.TraceId != '' AND match(a.Body, 'error failed') | where exists [ source=otel_logs as b | where b.ServiceName = 'cart' AND a.TraceId = b.TraceId ] | stats dc(TraceId) as c`,
+		},
+		{
+			name: "Exists_unswapped_small_subquery_dc",
+			ppl:  `source=otel_logs as a | where a.TraceId != '' AND a.ServiceName = 'cart' | where exists [ source=otel_logs as b | where match(b.Body, 'error failed') AND a.TraceId = b.TraceId ] | stats dc(TraceId) as c`,
+		},
+		{
+			name: "NotExists_dc",
+			ppl:  `source=otel_logs as a | where a.TraceId != '' AND match(a.Body, 'error failed') | where not exists [ source=otel_logs as b | where b.ServiceName = 'payment' AND a.TraceId = b.TraceId ] | stats dc(TraceId) as c`,
+		},
+		{
+			name: "LeftSemiJoin_swapped_big_subquery_dc",
+			ppl:  `source=otel_logs | where TraceId != '' AND match(Body, 'error failed') | left semi join left=a right=b on a.TraceId = b.TraceId [ source=otel_logs | where ServiceName = 'cart' ] | stats dc(TraceId) as c`,
 		},
 	}
 
-	oldThresh := valueSetCardinalityThreshold
-	b.Cleanup(func() { valueSetCardinalityThreshold = oldThresh })
-
+	ctx := context.Background()
 	for _, tc := range cases {
 		compiled, err := query.Compile(tc.ppl)
 		if err != nil {
 			b.Fatalf("compile %s: %v", tc.name, err)
 		}
 		b.Run(tc.name, func(b *testing.B) {
-			valueSetCardinalityThreshold = tc.threshold
 			b.ReportAllocs()
 			for b.Loop() {
-				res, err := Run(context.Background(), compiled.Plan, tables, Options{Now: testNow})
+				res, err := Run(ctx, compiled.Plan, tables, Options{Now: testNow})
 				if err != nil {
 					b.Fatal(err)
 				}
 				if res.Len() != 1 {
-					b.Fatalf("rows = %d, want 1", res.Len())
+					b.Fatalf("unexpected len %d", res.Len())
 				}
 			}
 		})
