@@ -457,3 +457,112 @@ func TestInSubqueryDifferentialRandomized(t *testing.T) {
 		})
 	}
 }
+
+func TestSymmetricSemiJoinSwapAndPartitioned(t *testing.T) {
+	old := valueSetCardinalityThreshold
+	t.Cleanup(func() { valueSetCardinalityThreshold = old })
+
+	rng := rand.New(rand.NewPCG(284, 2026))
+	base := testNow.Add(-1e9).UnixMicro()
+	const n = 3000
+	const digits = "0123456789abcdef"
+	hexPool := make([]string, 600)
+	var hbuf [32]byte
+	for i := range hexPool {
+		for j := range hbuf {
+			hbuf[j] = digits[rng.IntN(16)]
+		}
+		hexPool[i] = string(hbuf[:])
+	}
+
+	var docs []string
+	for i := 0; i < n; i++ {
+		var svc string
+		switch r := i % 100; {
+		case r < 10:
+			svc = "payment"
+		case r < 35:
+			svc = "frontend"
+		default:
+			svc = "cart"
+		}
+		var body string
+		switch {
+		case i%13 == 0:
+			body = "payment failed while charging order"
+		case i%5 == 0:
+			body = "order failed in downstream service"
+		case i%9 == 0:
+			body = "payment completed for customer"
+		default:
+			body = "healthcheck ok"
+		}
+		var traceField string
+		switch {
+		case i%97 == 0:
+			traceField = `,"trace":null`
+		case i%89 == 0:
+			traceField = `,"trace":""`
+		case i%73 == 0:
+			traceField = ""
+		default:
+			traceField = fmt.Sprintf(`,"trace":%q`, hexPool[rng.IntN(len(hexPool))])
+		}
+		genTrace := fmt.Sprintf("gen-%04d", rng.IntN(400))
+		docs = append(docs, fmt.Sprintf(`{"ts":%d,"svc":%q,"body":%q,"gtrace":%q%s}`,
+			base+int64(i), svc, body, genTrace, traceField))
+	}
+
+	queries := []string{
+		// Q84 shape: frontend AND failed outer vs payment inner.
+		`source=logs | where trace != '' AND svc = 'frontend' AND match(body, 'failed') AND trace IN [ source=logs | where trace != '' AND svc = 'payment' | stats count() by trace | fields trace ] | stats dc(trace) as d`,
+		// Q86 shape: frontend AND match_phrase outer vs payment inner.
+		`source=logs | where trace != '' AND svc = 'frontend' AND match_phrase(body, 'payment failed') AND trace IN [ source=logs | where trace != '' AND svc = 'payment' | stats count() by trace | fields trace ] | stats dc(trace) as d`,
+		// Q88 shape: failed AND order outer vs cart inner (hits 64-part intersect at low threshold).
+		`source=logs | where trace != '' AND match(body, 'failed') AND match(body, 'order') AND trace IN [ source=logs | where trace != '' AND svc = 'cart' | stats count() by trace | fields trace ] | stats dc(trace) as d`,
+		// Q89 shape: payment outer (10%) vs cart inner (65%) -> swaps build/probe.
+		`source=logs | where trace != '' AND svc = 'payment' AND trace IN [ source=logs | where trace != '' AND svc = 'cart' | stats count() by trace | fields trace ] | stats dc(trace) as d`,
+		// Q90 shape: match(body, 'payment') outer (~18%) vs frontend inner (25%) -> swaps build/probe.
+		`source=logs | where trace != '' AND match(body, 'payment') AND trace IN [ source=logs | where trace != '' AND svc = 'frontend' | stats count() by trace | fields trace ] | stats dc(trace) as d`,
+		// Empty inner & empty outer short-circuit to 0.
+		`source=logs | where svc = 'payment' AND trace IN [ source=logs | where svc = 'missing' | fields trace ] | stats dc(trace) as d`,
+		`source=logs | where svc = 'missing' AND trace IN [ source=logs | where svc = 'cart' | fields trace ] | stats dc(trace) as d`,
+		// Empty string in join key without != '' filter.
+		`source=logs | where svc = 'payment' AND trace IN [ source=logs | where svc = 'cart' | fields trace ] | stats dc(trace) as d`,
+		// General (non-hex) string column across swap and partitioned paths.
+		`source=logs | where svc = 'payment' AND gtrace IN [ source=logs | where svc = 'cart' | dedup gtrace | fields gtrace ] | stats dc(gtrace) as d`,
+		// Post-aggregate eval and having above symmetric semi-join dc.
+		`source=logs | where svc = 'payment' AND trace IN [ source=logs | where svc = 'cart' | fields trace ] | stats dc(trace) as d | eval doubled = d * 2 | where doubled > 0 | fields d, doubled`,
+	}
+
+	for _, opts := range []part.Options{
+		{SortKey: []string{"svc"}},
+		{SortKey: []string{"svc"}, Dictionary: true},
+	} {
+		name := "packed"
+		if opts.Dictionary {
+			name = "part_dict"
+		}
+		t.Run(name, func(t *testing.T) {
+			tables := testTables{"logs": tableOfOpts(t, opts, docs...)}
+			for _, thresh := range []int{40_000_000, 150} {
+				valueSetCardinalityThreshold = thresh
+				for _, q := range queries {
+					res := assertQueriesAgree(t, tables, q)
+					// Also verify ScanText agrees.
+					compiled, err := query.Compile(q)
+					if err != nil {
+						t.Fatalf("compile %q: %v", q, err)
+					}
+					stRes, err := Run(context.Background(), compiled.Plan, tables, Options{Now: testNow, scanText: true})
+					if err != nil {
+						t.Fatalf("scanText %q: %v", q, err)
+					}
+					if !slices.Equal(renderResult(t, res), renderResult(t, stRes)) {
+						t.Fatalf("query %q (thresh=%d): got %v, scanText %v", q, thresh, renderResult(t, res), renderResult(t, stRes))
+					}
+				}
+			}
+		})
+	}
+}

@@ -13,6 +13,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/event"
 	"github.com/lynxbase/lynxdb/pkg/ir"
 	"github.com/lynxbase/lynxdb/pkg/mem"
+	"github.com/lynxbase/lynxdb/pkg/vec"
 )
 
 // valueSetCardinalityThreshold is the distinct-key cap above which an IN
@@ -23,41 +24,487 @@ var valueSetCardinalityThreshold = 40_000_000
 // resolved returns the plan under n with every subquery replaced by what it
 // gives, after running it once: an EXISTS by whether it has a row, a scalar
 // subquery by the value of its row, and a test for membership among its
-// rows by a compact ValueSet (ir.InSet) or a literal InList. It returns the
-// warnings of the subqueries too.
+// rows by a compact ValueSet (ir.InSet) or a literal InList. Symmetric
+// ungrouped dc(X) semi-joins are intercepted top-down so build/probe sides
+// can be swapped by estimated cardinality or evaluated via 64-partition hash
+// intersection. It returns the warnings of the subqueries too.
 func resolved(r *run, n ir.Node) (ir.Node, []string, error) {
 	if err := r.ctx.Err(); err != nil {
 		return nil, nil, err
 	}
-	var failed error
+	if agg, ok := n.(*ir.Aggregate); ok {
+		if rewritten, warned, handled, err := resolveSymmetricSemiJoinDC(r, agg); handled || err != nil {
+			return rewritten, warned, err
+		}
+	}
 	var warnings []string
-	out := ir.Transform(n, func(node ir.Node) ir.Node {
-		if failed != nil {
-			return node
-		}
-		answer := func(e ir.Expr) ir.Expr {
-			sq, ok := e.(*ir.Subquery)
-			if !ok || failed != nil {
-				return e
-			}
-			if failed = r.ctx.Err(); failed != nil {
-				return e
-			}
-			res, warned, err := answered(r, sq, node)
+	if ins := n.Inputs(); len(ins) > 0 {
+		changed := false
+		nins := make([]ir.Node, len(ins))
+		for i, in := range ins {
+			nin, w, err := resolved(r, in)
 			if err != nil {
-				failed = err
-
-				return e
+				return nil, nil, err
 			}
-			warnings = append(warnings, warned...)
+			warnings = append(warnings, w...)
+			nins[i] = nin
+			changed = changed || nin != in
+		}
+		if changed {
+			n = n.WithInputs(nins)
+		}
+	}
+	var failed error
+	out := ir.RewriteNodeExprs(n, func(e ir.Expr) ir.Expr {
+		sq, ok := e.(*ir.Subquery)
+		if !ok || failed != nil {
+			return e
+		}
+		if failed = r.ctx.Err(); failed != nil {
+			return e
+		}
+		res, warned, err := answered(r, sq, n)
+		if err != nil {
+			failed = err
 
-			return res
+			return e
+		}
+		warnings = append(warnings, warned...)
+
+		return res
+	})
+	if failed != nil {
+		return nil, nil, failed
+	}
+
+	return out, warnings, nil
+}
+
+type symmetricSemiJoinDC struct {
+	outerCol    string
+	innerCol    string
+	outerFilter *ir.Filter
+	outerBase   ir.Node
+	outerScan   *ir.Scan
+	innerBase   ir.Node
+	innerScan   *ir.Scan
+	sq          *ir.Subquery
+	keepConjs   []ir.Expr
+}
+
+// matchSymmetricSemiJoinDC recognizes an ungrouped distinct_count(X) over a
+// positive single-column IN subquery on X where both sides scan direct columns
+// without nested subqueries.
+func matchSymmetricSemiJoinDC(agg *ir.Aggregate) (symmetricSemiJoinDC, bool) {
+	var zero symmetricSemiJoinDC
+	if agg == nil || len(agg.Groups) != 0 || len(agg.Aggs) == 0 {
+		return zero, false
+	}
+	var outerCol string
+	for _, ag := range agg.Aggs {
+		if ag.Agg == nil || ag.Agg.Func == nil || ag.Agg.Func.Name != "distinct_count" ||
+			ag.Agg.Filter != nil || len(ag.Agg.Args) != 1 {
+			return zero, false
+		}
+		ref, ok := ag.Agg.Args[0].(*ir.FieldRef)
+		if !ok || ref.Name == "" {
+			return zero, false
+		}
+		if outerCol == "" {
+			outerCol = ref.Name
+		} else if outerCol != ref.Name {
+			return zero, false
+		}
+	}
+	in := unwrapPassthroughProjects(agg.Input, outerCol)
+	outerFilter, ok := in.(*ir.Filter)
+	if !ok {
+		return zero, false
+	}
+	conjs := ir.AppendConjuncts(nil, outerFilter.Cond)
+	var sq *ir.Subquery
+	var keep []ir.Expr
+	for _, c := range conjs {
+		if cand, isSQ := c.(*ir.Subquery); isSQ {
+			if sq != nil || cand.Mode != ir.SubqueryIn || cand.Not || len(cand.Args) != 1 {
+				return zero, false
+			}
+			ref, ok := cand.Args[0].(*ir.FieldRef)
+			if !ok || ref.Name != outerCol {
+				return zero, false
+			}
+			sq = cand
+
+			continue
+		}
+		if hasSubquery(c) {
+			return zero, false
+		}
+		keep = append(keep, c)
+	}
+	if sq == nil {
+		return zero, false
+	}
+	outerBase := outerFilter.Input
+	if len(keep) > 0 {
+		outerBase = &ir.Filter{Input: outerBase, Cond: ir.And(keep...)}
+	}
+	outerScan, ok := linearScanOf(outerBase)
+	if !ok || !isDirectScanColumn(outerBase, outerCol) || planHasSubquery(outerBase) {
+		return zero, false
+	}
+
+	streamPlan, innerScan, _, ok := extractValueSetSubquery(sq.Plan)
+	if !ok {
+		return zero, false
+	}
+	innerProj, ok := streamPlan.(*ir.Project)
+	if !ok || innerProj.Drop || len(innerProj.Names) != 1 {
+		return zero, false
+	}
+	innerCol := innerProj.Names[0]
+	innerBase := innerProj.Input
+	if !isDirectScanColumn(innerBase, innerCol) || planHasSubquery(innerBase) {
+		return zero, false
+	}
+
+	return symmetricSemiJoinDC{
+		outerCol:    outerCol,
+		innerCol:    innerCol,
+		outerFilter: outerFilter,
+		outerBase:   outerBase,
+		outerScan:   outerScan,
+		innerBase:   innerBase,
+		innerScan:   innerScan,
+		sq:          sq,
+		keepConjs:   keep,
+	}, true
+}
+
+func isDirectScanColumn(n ir.Node, col string) bool {
+	for cur := n; cur != nil; {
+		switch x := cur.(type) {
+		case *ir.Scan:
+			return true
+		case *ir.Filter:
+			cur = x.Input
+		case *ir.Project:
+			if x.Drop {
+				if slices.Contains(x.Names, col) || slices.ContainsFunc(x.Names, ir.IsNamePattern) {
+					return false
+				}
+			} else if !slices.Contains(x.Names, col) {
+				return false
+			}
+			cur = x.Input
+		case *ir.Hide:
+			if x.Fields.Hides(col) {
+				return false
+			}
+			cur = x.Input
+		case *ir.Compute:
+			for _, a := range x.Assigns {
+				if a.Name == col {
+					return false
+				}
+			}
+			cur = x.Input
+		default:
+			return false
+		}
+	}
+
+	return false
+}
+
+func planHasSubquery(n ir.Node) bool {
+	found := false
+	ir.WalkPlan(n, func(node ir.Node) bool {
+		if found {
+			return false
+		}
+		for _, e := range ir.NodeExprs(node) {
+			if hasSubquery(e) {
+				found = true
+
+				return false
+			}
 		}
 
-		return ir.RewriteNodeExprs(node, answer)
+		return true
 	})
 
-	return out, warnings, failed
+	return found
+}
+
+// snapshotStringOnly reports whether every part in snap is open and holds only
+// string (and possibly null) values at path, with no shredded sub-objects.
+// When true on both sides of a dc(X) semi-join, membership is pure string
+// equality so build and probe sides are mathematically symmetric.
+func snapshotStringOnly(snap *colstore.Snapshot, path string) bool {
+	if snap == nil {
+		return false
+	}
+	const strOrNull = uint8(1<<vec.KindString) | uint8(1<<vec.KindNull)
+	for _, h := range snap.Parts() {
+		if !h.IsOpen() || h.HasObject(path) {
+			return false
+		}
+		id, ok := h.PathID(path)
+		if !ok {
+			continue
+		}
+		kinds, ok := h.CachedKinds(id)
+		if !ok || kinds&^strOrNull != 0 {
+			return false
+		}
+	}
+
+	return true
+}
+
+func (r *run) prepareScanSnapshot(scan *ir.Scan) (*colstore.Snapshot, error) {
+	snap, err := r.openSnapshot(scan)
+	if err != nil {
+		return nil, err
+	}
+	if !snap.NeedsPrepare() {
+		return snap, nil
+	}
+	earliest, latest := scan.Time.Resolve(r.opts.Now)
+	minT, maxT := int64(-1<<63), int64(1<<63-1)
+	if !earliest.IsZero() {
+		minT = earliest.UnixNano()
+	}
+	if !latest.IsZero() {
+		maxT = latest.UnixNano()
+	}
+	prepared, owned, err := snap.PrepareTimeRange(r.ctx, minT, maxT)
+	if err != nil {
+		snap.Release()
+
+		return nil, err
+	}
+	if owned {
+		snap.Release()
+
+		return prepared, nil
+	}
+
+	return snap, nil
+}
+
+// resolveSymmetricSemiJoinDC handles symmetric string-only ungrouped dc(X)
+// semi-joins using sub-millisecond row estimation:
+//   - When both sides exceed valueSetCardinalityThreshold, runs 64-partitioned
+//     hash intersection directly and replaces agg with the 1-row count.
+//   - Otherwise builds ValueSet on the smaller estimated side and probes the
+//     larger side (which fuses onto ValueSet's atomic bitmap in exec).
+func resolveSymmetricSemiJoinDC(r *run, agg *ir.Aggregate) (ir.Node, []string, bool, error) {
+	if r.opts.rows || r.opts.noValueSet {
+		return nil, nil, false, nil
+	}
+	m, ok := matchSymmetricSemiJoinDC(agg)
+	if !ok {
+		return nil, nil, false, nil
+	}
+
+	outerSnap, err := r.prepareScanSnapshot(m.outerScan)
+	if err != nil {
+		return nil, nil, true, err
+	}
+	defer outerSnap.Release()
+	innerSnap, err := r.prepareScanSnapshot(m.innerScan)
+	if err != nil {
+		return nil, nil, true, fmt.Errorf("subquery: %w", err)
+	}
+	defer innerSnap.Release()
+
+	if !snapshotStringOnly(outerSnap, m.outerCol) || !snapshotStringOnly(innerSnap, m.innerCol) {
+		return nil, nil, false, nil
+	}
+
+	before := r.acct.Held()
+	outerProjIR := &ir.Project{Input: irplan.BindScanTime(m.outerBase, r.opts.Now), Names: []string{m.outerCol}}
+	innerProjIR := &ir.Project{Input: irplan.BindScanTime(m.innerBase, r.opts.Now), Names: []string{m.innerCol}}
+	outerExecPlan, err := irplan.Plan(&ir.Plan{Root: outerProjIR}, irplan.Options{Now: r.opts.Now, Ctx: r.ctx, Account: &r.acct})
+	if err != nil {
+		_ = r.acct.Set(before)
+		var le *mem.LimitError
+		if errors.As(err, &le) || r.budget.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return nil, nil, true, r.budget.Check(err)
+		}
+
+		return nil, nil, false, nil
+	}
+	innerExecPlan, err := irplan.Plan(&ir.Plan{Root: innerProjIR}, irplan.Options{Now: r.opts.Now, Ctx: r.ctx, Account: &r.acct})
+	if err != nil {
+		_ = r.acct.Set(before)
+		var le *mem.LimitError
+		if errors.As(err, &le) || r.budget.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return nil, nil, true, fmt.Errorf("subquery: %w", r.budget.Check(err))
+		}
+
+		return nil, nil, false, nil
+	}
+
+	estOpts := exec.Options{ScanText: r.opts.scanText}
+	estOuter, err := exec.EstimateRows(r.ctx, outerSnap, outerExecPlan, estOpts)
+	if err != nil {
+		_ = r.acct.Set(before)
+		if errors.Is(err, exec.ErrUnsupported) {
+			return nil, nil, false, nil
+		}
+
+		return nil, nil, true, r.budget.Check(err)
+	}
+	estInner, err := exec.EstimateRows(r.ctx, innerSnap, innerExecPlan, estOpts)
+	if err != nil {
+		_ = r.acct.Set(before)
+		if errors.Is(err, exec.ErrUnsupported) {
+			return nil, nil, false, nil
+		}
+
+		return nil, nil, true, fmt.Errorf("subquery: %w", r.budget.Check(err))
+	}
+
+	aggNames := make([]string, len(agg.Aggs))
+	for i, ag := range agg.Aggs {
+		aggNames[i] = ag.Name
+	}
+	makeScalarNode := func(count int64) (ir.Node, []string, bool, error) {
+		r.recordColdWarnings(agg)
+		r.recordColdWarnings(m.sq.Plan)
+		warnings := append(r.absentFields(m.sq.Plan), r.absentFields(agg)...)
+		res := exec.NewScalarIntResult(aggNames, count)
+
+		return r.registerPushed(res, agg.Schema()), warnings, true, nil
+	}
+	makeSwappedNode := func(vs *exec.ValueSet) (ir.Node, []string, bool, error) {
+		r.sets = append(r.sets, vs)
+		r.recordColdWarnings(m.outerBase)
+		warnings := r.absentFields(agg)
+		swappedFilter := &ir.Filter{
+			Input: m.innerBase,
+			Cond:  &ir.InSet{X: &ir.FieldRef{Name: m.innerCol, T: ir.Any}, Set: vs},
+		}
+		swappedAggs := make([]ir.NamedAgg, len(agg.Aggs))
+		for i, ag := range agg.Aggs {
+			cp := *ag.Agg
+			cp.Args = []ir.Expr{&ir.FieldRef{Name: m.innerCol, T: ir.Any}}
+			swappedAggs[i] = ir.NamedAgg{Name: ag.Name, Agg: &cp}
+		}
+
+		return &ir.Aggregate{Input: swappedFilter, Aggs: swappedAggs}, warnings, true, nil
+	}
+	makeDirectNode := func(vs *exec.ValueSet) (ir.Node, []string, bool, error) {
+		r.sets = append(r.sets, vs)
+		warnings := r.absentFields(m.sq.Plan)
+		inSet := &ir.InSet{X: m.sq.Args[0], Set: vs}
+		var cond ir.Expr = inSet
+		if len(m.keepConjs) > 0 {
+			cond = ir.And(append(slices.Clone(m.keepConjs), inSet)...)
+		}
+		outFilter := &ir.Filter{Input: m.outerFilter.Input, Cond: cond}
+		cp := *agg
+		cp.Input = outFilter
+
+		return &cp, warnings, true, nil
+	}
+
+	threshold := valueSetCardinalityThreshold
+	vsOpts := exec.ValueSetOptions{
+		ScanText:   r.opts.scanText,
+		Workers:    r.opts.Workers,
+		MaxWorkers: r.opts.MaxWorkers,
+		Budget:     r.budget,
+		DropNulls:  true,
+		Op:         "subquery",
+	}
+
+	runPartitioned := func() (ir.Node, []string, bool, error) {
+		cnt, ierr := exec.IntersectDistinct(r.ctx, outerSnap, outerExecPlan, innerSnap, innerExecPlan, estOuter, estInner, vsOpts)
+		if errors.Is(ierr, exec.ErrUnsupported) {
+			_ = r.acct.Set(before)
+
+			return nil, nil, false, nil
+		}
+		if ierr != nil {
+			return nil, nil, true, fmt.Errorf("subquery: %w", r.budget.Check(ierr))
+		}
+
+		return makeScalarNode(cnt)
+	}
+
+	// Both sides exceed threshold: run 64-partitioned hash intersection directly.
+	if threshold > 0 && estOuter > uint64(threshold) && estInner > uint64(threshold) {
+		return runPartitioned()
+	}
+
+	buildOpts := vsOpts
+	buildOpts.MaxKeys = threshold
+
+	if estOuter < estInner {
+		// Outer is estimated smaller: build ValueSet on outer and probe inner.
+		vs, cerr := exec.CollectValueSet(r.ctx, outerSnap, outerExecPlan, buildOpts)
+		switch {
+		case errors.Is(cerr, exec.ErrUnsupported):
+			_ = r.acct.Set(before)
+
+			return nil, nil, false, nil
+		case errors.Is(cerr, exec.ErrValueSetTooLarge):
+			return runPartitioned()
+		case cerr != nil:
+			return nil, nil, true, fmt.Errorf("subquery: %w", r.budget.Check(cerr))
+		}
+		if vs.IsEmpty() {
+			vs.Release()
+
+			return makeScalarNode(0)
+		}
+
+		return makeSwappedNode(vs)
+	}
+
+	// Inner is estimated smaller or equal: build ValueSet on inner and probe outer.
+	vs, cerr := exec.CollectValueSet(r.ctx, innerSnap, innerExecPlan, buildOpts)
+	switch {
+	case errors.Is(cerr, exec.ErrUnsupported):
+		_ = r.acct.Set(before)
+
+		return nil, nil, false, nil
+	case errors.Is(cerr, exec.ErrValueSetTooLarge):
+		// Inner exceeded threshold; try building on outer if it fits, else
+		// fall back to 64-partitioned hash intersection.
+		outerVS, oerr := exec.CollectValueSet(r.ctx, outerSnap, outerExecPlan, buildOpts)
+		switch {
+		case oerr == nil:
+			if outerVS.IsEmpty() {
+				outerVS.Release()
+
+				return makeScalarNode(0)
+			}
+
+			return makeSwappedNode(outerVS)
+		case errors.Is(oerr, exec.ErrValueSetTooLarge):
+			return runPartitioned()
+		case errors.Is(oerr, exec.ErrUnsupported):
+			_ = r.acct.Set(before)
+
+			return nil, nil, false, nil
+		default:
+			return nil, nil, true, fmt.Errorf("subquery: %w", r.budget.Check(oerr))
+		}
+	case cerr != nil:
+		return nil, nil, true, fmt.Errorf("subquery: %w", r.budget.Check(cerr))
+	}
+	if vs.IsEmpty() {
+		vs.Release()
+
+		return makeScalarNode(0)
+	}
+
+	return makeDirectNode(vs)
 }
 
 // answered runs a subquery and returns the expression that stands for it

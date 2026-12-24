@@ -350,9 +350,78 @@ func CollectValueSet(ctx context.Context, snap *colstore.Snapshot, plan Node, op
 				}
 			}
 
-			// Filtered block (idx != nil): try packed hex16 decode if not already decoded.
+			// Filtered block (idx != nil): use sparse hex16 / dict paths before
+			// full-block DecodePackedHex16.
 			slot := keyExpr.path*kindSlots + int(vec.KindString) - 1
-			if w.state[slot] != slotDecoded {
+			if w.state[slot] != slotDecoded && !ref.Paged() && !ref.Const() {
+				if ref.Dict() && len(idx) < w.rows/2 {
+					c, err := w.entryCodes(keyExpr.path)
+					if err != nil {
+						return err
+					}
+					if c.Valid != nil {
+						before := len(idx)
+						idx = vec.IndexesAndBitmap(idx, c.Valid)
+						if !opts.DropNulls && len(idx) < before {
+							sawAny[id] = true
+							wr.AddNull()
+						}
+						if len(idx) == 0 {
+							return nil
+						}
+					}
+					cands := w.collectDictCodes(c, idx)
+					if ok, err := b.DecodePackedHex16Rows(ref, cands, &w.hexRows); err != nil {
+						return err
+					} else if ok {
+						hr := &w.hexRows
+						for k, v := range hr.Values {
+							if hr.HasEmpty && hr.Empty[k] != 0 {
+								if err := addBytes(wr, nil, id); err != nil {
+									return err
+								}
+							} else if err := addHex(wr, v[0], v[1], id); err != nil {
+								return err
+							}
+						}
+
+						return nil
+					}
+				} else if !ref.Dict() && len(idx) <= w.rows/4 {
+					if ref.Count < w.rows {
+						valid, err := w.presence(keyExpr.path, vec.KindString)
+						if err != nil {
+							return err
+						}
+						if valid != nil {
+							before := len(idx)
+							idx = vec.IndexesAndBitmap(idx, valid)
+							if !opts.DropNulls && len(idx) < before {
+								sawAny[id] = true
+								wr.AddNull()
+							}
+							if len(idx) == 0 {
+								return nil
+							}
+						}
+					}
+					if ok, err := b.DecodePackedHex16Rows(ref, idx, &w.hexRows); err != nil {
+						return err
+					} else if ok {
+						hr := &w.hexRows
+						for k, v := range hr.Values {
+							if hr.HasEmpty && hr.Empty[k] != 0 {
+								if err := addBytes(wr, nil, id); err != nil {
+									return err
+								}
+							} else if err := addHex(wr, v[0], v[1], id); err != nil {
+								return err
+							}
+						}
+
+						return nil
+					}
+				}
 				ok, err := b.DecodePackedHex16(ref, &w.hexCol)
 				if err != nil {
 					return err

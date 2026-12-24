@@ -874,6 +874,190 @@ func holdsFunc(vs *ValueSet) func() Func {
 	}
 }
 
+func TestEstimateRowsAndIntersectDistinct(t *testing.T) {
+	t.Parallel()
+	rng := rand.New(rand.NewPCG(707, 808))
+	hexStrs, _ := makeHex32Strings(rng, 2500)
+
+	const total = 10000
+	var raw []byte
+	for i := 0; i < total; i++ {
+		var svc string
+		switch r := i % 100; {
+		case r < 10:
+			svc = "payment"
+		case r < 35:
+			svc = "frontend"
+		default:
+			svc = "cart"
+		}
+		var body string
+		switch {
+		case i%11 == 0:
+			body = "checkout order failed during payment authorization"
+		case i%4 == 0:
+			body = "cart order created and queued"
+		case i%5 == 0:
+			body = "request failed with retry"
+		default:
+			body = "health check ok"
+		}
+		var trace string
+		switch {
+		case i%101 == 0:
+			trace = `"trace":null`
+		case i%97 == 0:
+			trace = `"trace":""`
+		case i%29 == 0:
+			trace = fmt.Sprintf(`"trace":"non-hex-trace-%04d"`, i%300)
+		default:
+			trace = fmt.Sprintf(`"trace":%q`, hexStrs[i%len(hexStrs)])
+		}
+		doc := fmt.Sprintf(`{"ts":%d,"svc":%q,"body":%q,%s}`, 1_700_000_000+i, svc, body, trace)
+		raw = append(raw, doc...)
+		raw = append(raw, '\n')
+	}
+
+	store, err := colstore.OpenStore(t.TempDir(), colstore.StoreOptions{
+		SortKey:       []string{"svc"},
+		TimeFields:    []string{"ts"},
+		MergeFanIn:    -1,
+		FlushInterval: -1,
+		Part:          part.Options{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	if _, err := store.Append(raw); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := store.ReadSnapshot(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer snap.Release()
+
+	svcCol := Col("svc", KindAny)
+	bodyCol := Col("body", KindAny)
+	traceCol := Col("trace", KindAny)
+	makePlan := func(f *Expr) Node {
+		return &Project{
+			Input: &Scan{Filter: f},
+			Exprs: []Named{{Name: "trace", Expr: traceCol}},
+		}
+	}
+
+	payPlan := makePlan(Eq(svcCol, Str("payment")))
+	fePlan := makePlan(Eq(svcCol, Str("frontend")))
+	cartPlan := makePlan(Eq(svcCol, Str("cart")))
+	payBodyPlan := makePlan(Match(bodyCol, tokenfilter.Word("payment").IgnoreCase()))
+	failOrderPlan := makePlan(And(
+		Match(bodyCol, tokenfilter.Word("failed").IgnoreCase()),
+		Match(bodyCol, tokenfilter.Word("order").IgnoreCase()),
+	))
+
+	estPay, err := EstimateRows(context.Background(), snap, payPlan, Options{})
+	if err != nil {
+		t.Fatalf("EstimateRows(payment): %v", err)
+	}
+	estFE, err := EstimateRows(context.Background(), snap, fePlan, Options{})
+	if err != nil {
+		t.Fatalf("EstimateRows(frontend): %v", err)
+	}
+	estCart, err := EstimateRows(context.Background(), snap, cartPlan, Options{})
+	if err != nil {
+		t.Fatalf("EstimateRows(cart): %v", err)
+	}
+	estPayBody, err := EstimateRows(context.Background(), snap, payBodyPlan, Options{})
+	if err != nil {
+		t.Fatalf("EstimateRows(payBody): %v", err)
+	}
+	estFailOrder, err := EstimateRows(context.Background(), snap, failOrderPlan, Options{})
+	if err != nil {
+		t.Fatalf("EstimateRows(failOrder): %v", err)
+	}
+	if !(estPay < estFE && estFE < estCart) {
+		t.Fatalf("expected payment < frontend < cart, got %d, %d, %d", estPay, estFE, estCart)
+	}
+	if !(estPayBody < estFE) {
+		t.Fatalf("expected match(body,'payment') < frontend, got %d vs %d", estPayBody, estFE)
+	}
+	if estFailOrder == 0 || estFailOrder >= estCart {
+		t.Fatalf("unexpected failed AND order estimate: %d (cart=%d)", estFailOrder, estCart)
+	}
+
+	// Verify IntersectDistinct exactness against CollectValueSet + fused dc.
+	exactDC := func(a, b Node) int64 {
+		vs, err := CollectValueSet(context.Background(), snap, b, ValueSetOptions{DropNulls: true})
+		if err != nil {
+			t.Fatalf("CollectValueSet: %v", err)
+		}
+		defer vs.Release()
+		scanA := a.(*Project).Input.(*Scan)
+		plan := &Aggregate{
+			Input: &Scan{Filter: And(scanA.Filter, InSet(traceCol, vs))},
+			Aggs:  []Agg{{Name: "d", Func: CountDistinct, Arg: traceCol}},
+		}
+		res, err := Run(context.Background(), snap, plan, Options{})
+		if err != nil {
+			t.Fatalf("Run exactDC: %v", err)
+		}
+
+		return res.Value(0, 0).Int
+	}
+
+	pairs := []struct {
+		name string
+		a, b Node
+	}{
+		{"pay_vs_cart", payPlan, cartPlan},
+		{"failOrder_vs_cart", failOrderPlan, cartPlan},
+		{"payBody_vs_fe", payBodyPlan, fePlan},
+	}
+	for _, tc := range pairs {
+		want := exactDC(tc.a, tc.b)
+		got, err := IntersectDistinct(context.Background(), snap, tc.a, snap, tc.b, 5000, 5000, ValueSetOptions{})
+		if err != nil {
+			t.Fatalf("%s IntersectDistinct: %v", tc.name, err)
+		}
+		if got != want {
+			t.Fatalf("%s IntersectDistinct = %d, want %d", tc.name, got, want)
+		}
+
+		// Force multi-round execution via a tight budget that still fits 1/8th.
+		ctx, cancel := context.WithCancel(context.Background())
+		budget := mem.NewBudget(16<<20, cancel)
+		gotBudget, err := IntersectDistinct(ctx, snap, tc.a, snap, tc.b, 2_000_000, 2_000_000, ValueSetOptions{Budget: budget})
+		cancel()
+		if err != nil {
+			t.Fatalf("%s IntersectDistinct multi-round: %v", tc.name, err)
+		}
+		if gotBudget != want {
+			t.Fatalf("%s IntersectDistinct multi-round = %d, want %d", tc.name, gotBudget, want)
+		}
+		if used := budget.Used(); used != 0 {
+			t.Fatalf("%s budget leak = %d bytes", tc.name, used)
+		}
+	}
+
+	// Verify tiny budget trips *mem.LimitError and releases all memory.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	tiny := mem.NewBudget(32<<10, cancel)
+	_, err = IntersectDistinct(ctx, snap, failOrderPlan, snap, cartPlan, 5000, 5000, ValueSetOptions{Budget: tiny})
+	var le *mem.LimitError
+	if !errors.As(err, &le) {
+		t.Fatalf("tiny budget err = %v, want *mem.LimitError", err)
+	}
+	if used := tiny.Used(); used != 0 {
+		t.Fatalf("tiny budget leaked %d bytes", used)
+	}
+}
+
 func BenchmarkValueSetBuildHex(b *testing.B) {
 	const n = 200_000
 	rng := rand.New(rand.NewPCG(1, 2))
