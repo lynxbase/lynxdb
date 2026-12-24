@@ -65,7 +65,11 @@ type Server struct {
 	ownsNVMeCache          bool
 	rootPool               *mem.RootPool
 	started                time.Time
-	keyStore               *auth.KeyStore // Nil when auth is disabled.
+	keyStore               *auth.KeyStore // Nil when local key store is disabled.
+	authenticator          auth.Authenticator
+	policyResolver         auth.PolicyResolver
+	quotaEnforcer          auth.QuotaEnforcer
+	auditSink              auth.AuditSink
 	runtimeCfg             *config.Config
 	cfgMu                  sync.RWMutex
 	httpServer             *http.Server
@@ -282,6 +286,11 @@ func PrepareServerWithOptions(cfg Config, opts ...ServerOption) (*Server, error)
 		return nil, fmt.Errorf("invalid ingest.durability: %w", err)
 	}
 
+	var defaultAuth auth.Authenticator
+	if cfg.KeyStore != nil {
+		defaultAuth = auth.NewKeyStoreAuthenticator(cfg.KeyStore)
+	}
+
 	s := &Server{
 		dbCfg: database.Config{
 			Dir:                     indexDir(cfg.DataDir),
@@ -340,6 +349,7 @@ func PrepareServerWithOptions(cfg Config, opts ...ServerOption) (*Server, error)
 		rootPool:        rootPool,
 		started:         time.Now(),
 		keyStore:        cfg.KeyStore,
+		authenticator:   defaultAuth,
 		runtimeCfg:      runtimeCfg,
 		ready:           make(chan struct{}),
 		stopping:        make(chan struct{}),
@@ -362,8 +372,20 @@ func PrepareServerWithOptions(cfg Config, opts ...ServerOption) (*Server, error)
 		}
 	}
 
-	if s.keyStore != nil {
-		s.splunkAuth.Check = s.checkSplunkToken
+	if s.authEnabled() {
+		s.splunkAuth.Authenticate = s.authenticateSplunkToken
+		s.splunkAuth.AuthorizeIndex = func(ctx context.Context, index string) bool {
+			if !s.canWriteIndexCtx(ctx, index) {
+				s.emitAudit(ctx, nil, auth.AuditEvent{
+					Action:     "ingest.reject",
+					Resource:   index,
+					StatusCode: http.StatusForbidden,
+					ErrorCode:  string(ErrCodeForbidden),
+				})
+				return false
+			}
+			return true
+		}
 	}
 
 	promMetrics := NewPrometheusMetrics()
@@ -428,10 +450,24 @@ func PrepareServerWithOptions(cfg Config, opts ...ServerOption) (*Server, error)
 			},
 		}
 		otlpCfg.Middleware = func(next http.Handler) http.Handler {
-			if s.keyStore != nil {
+			if s.authEnabled() {
 				next = s.otlpHTTPAuth(next)
 			}
 			return httpMetrics.observe(nil, RecoveryMiddleware(cfg.Logger, next))
+		}
+		if s.authEnabled() {
+			otlpCfg.AuthorizeIndex = func(ctx context.Context, index string) bool {
+				if !s.canWriteIndexCtx(ctx, index) {
+					s.emitAudit(ctx, nil, auth.AuditEvent{
+						Action:     "ingest.reject",
+						Resource:   index,
+						StatusCode: http.StatusForbidden,
+						ErrorCode:  string(ErrCodeForbidden),
+					})
+					return false
+				}
+				return true
+			}
 		}
 		otlpReceiver, err := otlphttp.New(
 			otlpCfg,
@@ -460,8 +496,20 @@ func PrepareServerWithOptions(cfg Config, opts ...ServerOption) (*Server, error)
 			MaxColumns:            cfg.Storage.MaxColumns,
 			FoldIndexedAttributes: cfg.Storage.FoldIndexedAttributes,
 		}
-		if s.keyStore != nil {
+		if s.authEnabled() {
 			otlpCfg.UnaryInterceptor = s.otlpGRPCAuth
+			otlpCfg.AuthorizeIndex = func(ctx context.Context, index string) bool {
+				if !s.canWriteIndexCtx(ctx, index) {
+					s.emitAudit(ctx, nil, auth.AuditEvent{
+						Action:     "ingest.reject",
+						Resource:   index,
+						StatusCode: http.StatusForbidden,
+						ErrorCode:  string(ErrCodeForbidden),
+					})
+					return false
+				}
+				return true
+			}
 		}
 		otlpReceiver, err := otlpgrpc.New(
 			otlpCfg,
@@ -647,9 +695,10 @@ func PrepareServerWithOptions(cfg Config, opts ...ServerOption) (*Server, error)
 	}
 
 	// Build middleware chain (execution order, outer → inner):
-	// Recovery → RequestID → Logging → Auth → RateLimit → MaxBody → DualLimit → [custom] → esIndexHead → restrictRoutes → mux.
+	// Recovery → RequestID → Logging → Auth → RateLimit → MaxBody → DualLimit → [custom] → esIndexHead → policyResolver → restrictRoutes → mux.
 	// Auth runs before rate limiting so unauthenticated requests don't consume quota.
 	var handler http.Handler = restrictRoutes(mux, s.restrictionAwareRoutes)
+	handler = s.policyResolverMiddleware(mux, handler)
 	handler = s.esIndexHeadMiddleware(handler)
 	for i := len(s.extraMiddleware) - 1; i >= 0; i-- {
 		handler = s.extraMiddleware[i](handler)
@@ -660,7 +709,7 @@ func PrepareServerWithOptions(cfg Config, opts ...ServerOption) (*Server, error)
 		s.rateLimiter = NewRateLimiter(cfg.HTTP.RateLimit, int(cfg.HTTP.RateLimit)*2)
 		handler = RateLimitMiddleware(s.rateLimiter, handler)
 	}
-	handler = KeyAuthMiddleware(cfg.KeyStore, handler)
+	handler = AuthMiddleware(s.authenticator, s.auditSink, handler)
 	handler = LoggingMiddleware(cfg.Logger, handler)
 	handler = RequestIDMiddleware(handler)
 	handler = RecoveryMiddleware(cfg.Logger, handler)
@@ -1176,6 +1225,18 @@ func (s *Server) recordRefused(protocol, index string, count int) {
 func (s *Server) recordOTLPRefused(n int) { s.recordRefused("otlp", database.DefaultSource, n) }
 
 func (s *Server) submitOTLPBatch(ctx context.Context, index string, b *shred.Batch) (otlpcommon.SubmitBatchResult, error) {
+	if s.authEnabled() && !s.canWriteIndexCtx(ctx, index) {
+		s.emitAudit(ctx, nil, auth.AuditEvent{
+			Action:     "ingest.reject",
+			Resource:   index,
+			StatusCode: http.StatusForbidden,
+			ErrorCode:  string(ErrCodeForbidden),
+		})
+		return otlpcommon.SubmitBatchResult{}, status.Errorf(codes.PermissionDenied, "the API key is not authorized for index %s", index)
+	}
+	if err := s.admitIngestQuota(ctx, nil, index, int64(b.Bytes)); err != nil {
+		return otlpcommon.SubmitBatchResult{}, fmt.Errorf("%w: %v", colstore.ErrIngestBufferFull, err)
+	}
 	if otlpcommon.SignalFromContext(ctx) == otlpcommon.SignalTraces {
 		ctx = columnar.WithAutoCreatePreset(ctx, columnar.PresetTraces)
 	}
@@ -1201,6 +1262,12 @@ func (s *Server) submitOTLPBatch(ctx context.Context, index string, b *shred.Bat
 	}
 	if done.Rows > 0 {
 		s.promMetrics.RecordIngest(int(done.Rows), 0)
+		s.emitAudit(ctx, nil, auth.AuditEvent{
+			Action:       "ingest.write",
+			Resource:     index,
+			StatusCode:   http.StatusOK,
+			RowsReturned: done.Rows,
+		})
 	}
 	res := otlpcommon.SubmitBatchResult{
 		Accepted: int(done.Rows),
@@ -1250,18 +1317,35 @@ func (s *Server) submitPipelineEventsWithDurability(ctx context.Context, protoco
 	return s.submitEventsWithDurability(ctx, protocol, processed, dur)
 }
 
-// checkSplunkToken accepts a Splunk HEC token that is an API key with the
-// ingest scope.
-func (s *Server) checkSplunkToken(token string) error {
-	info := s.keyStore.Verify(token)
-	if info == nil {
-		return splunkhec.ErrInvalidToken
+// authenticateSplunkToken authenticates a Splunk HEC token via s.authenticator
+// and attaches the resolved Principal to r's context.
+func (s *Server) authenticateSplunkToken(r *http.Request, token string) (context.Context, error) {
+	p, err := s.authenticator.Authenticate(r.Context(), auth.Credentials{
+		Scheme: "Splunk",
+		Secret: token,
+		Header: r.Header.Get("Authorization"),
+	})
+	if err != nil || p == nil {
+		s.emitAudit(r.Context(), r, auth.AuditEvent{
+			Action:     "auth.fail",
+			Resource:   r.URL.Path,
+			StatusCode: http.StatusUnauthorized,
+			ErrorCode:  string(ErrCodeInvalidToken),
+		})
+		return nil, splunkhec.ErrInvalidToken
 	}
-	if !info.Allows(auth.ScopeIngest) {
-		return splunkhec.ErrForbidden
+	ctx := auth.WithPrincipal(r.Context(), p)
+	if !p.Allows(auth.ScopeIngest) {
+		s.emitAudit(ctx, r, auth.AuditEvent{
+			Action:     "ingest.reject",
+			Resource:   r.URL.Path,
+			StatusCode: http.StatusForbidden,
+			ErrorCode:  string(ErrCodeForbidden),
+		})
+		return nil, splunkhec.ErrForbidden
 	}
 
-	return nil
+	return ctx, nil
 }
 
 func (s *Server) splunkHECHandler() *splunkhec.Handler {
@@ -1283,7 +1367,46 @@ func (s *Server) splunkHECHandlerFor(dur wal.Durability) *splunkhec.Handler {
 		RespondIngestError: func(w http.ResponseWriter, err error) { respondIngestError(w, err) },
 		RecordRefused:      func(n int) { s.recordRefused("hec", database.DefaultSource, n) },
 	}, func(ctx context.Context, events []*event.Event) error {
-		return s.submitPipelineEventsWithDurability(ctx, "hec", events, dur)
+		if s.authEnabled() {
+			for _, ev := range events {
+				idx := ev.Index
+				if idx == "" {
+					idx = database.DefaultSource
+				}
+				if !s.canWriteIndexCtx(ctx, idx) {
+					s.emitAudit(ctx, nil, auth.AuditEvent{
+						Action:     "ingest.reject",
+						Resource:   idx,
+						StatusCode: http.StatusForbidden,
+						ErrorCode:  string(ErrCodeForbidden),
+					})
+					return splunkhec.ErrForbiddenIndex
+				}
+			}
+		}
+		if s.quotaEnforcer != nil && len(events) > 0 {
+			var totalBytes int64
+			for _, ev := range events {
+				totalBytes += int64(len(ev.Raw))
+			}
+			idx := events[0].Index
+			if idx == "" {
+				idx = database.DefaultSource
+			}
+			if err := s.admitIngestQuota(ctx, nil, idx, totalBytes); err != nil {
+				return fmt.Errorf("%w: %v", colstore.ErrIngestBufferFull, err)
+			}
+		}
+		if err := s.submitPipelineEventsWithDurability(ctx, "hec", events, dur); err != nil {
+			return err
+		}
+		s.emitAudit(ctx, nil, auth.AuditEvent{
+			Action:       "ingest.write",
+			Resource:     database.DefaultSource,
+			StatusCode:   http.StatusOK,
+			RowsReturned: int64(len(events)),
+		})
+		return nil
 	})
 }
 

@@ -51,6 +51,14 @@ func compileQuery(w http.ResponseWriter, r *http.Request, src string, req QueryR
 		}
 		return nil, false
 	}
+	principal := auth.PrincipalFromContext(r.Context())
+	if principal != nil {
+		if denied, ok := checkPlanReadAccess(principal, c.Logical.Root, database.DefaultSource); !ok {
+			respondError(w, ErrCodeForbidden, http.StatusForbidden,
+				"this key may not read the index "+denied)
+			return nil, false
+		}
+	}
 	opts, err := queryTimeRange(req.effectiveFrom(), req.effectiveTo())
 	if err != nil {
 		respondError(w, ErrCodeValidationError, http.StatusBadRequest, err.Error())
@@ -67,10 +75,22 @@ func compileQuery(w http.ResponseWriter, r *http.Request, src string, req QueryR
 	} else {
 		opts.Weight = 1
 	}
-	if key := auth.KeyInfoFromContext(r.Context()); key != nil {
-		opts.KeyID = key.ID
+	if principal != nil {
+		opts.KeyID = principal.ID
+		if principal.HasReadRestriction() {
+			opts.AllowIndex = principal.CanReadIndexFunc()
+		}
 	}
 	return &compiledQuery{src: src, c: c, opts: opts}, true
+}
+
+func applyTenantQuota(opts *database.QueryOptions, q auth.TenantQuota) {
+	if q.MaxQueryMemoryBytes > 0 && (opts.MaxMemory <= 0 || q.MaxQueryMemoryBytes < opts.MaxMemory) {
+		opts.MaxMemory = q.MaxQueryMemoryBytes
+	}
+	if q.MaxQueryTimeout > 0 && (opts.Timeout <= 0 || q.MaxQueryTimeout < opts.Timeout) {
+		opts.Timeout = q.MaxQueryTimeout
+	}
 }
 
 // queryTimeRange parses the from and to of a request into query options.
@@ -84,9 +104,10 @@ func queryTimeRange(from, to string) (database.QueryOptions, error) {
 	return database.QueryOptions{From: tr.Earliest, To: tr.Latest, Now: now}, nil
 }
 
-// submit starts a query as a job and records its duration when it ends.
-func (s *Server) submit(cq *compiledQuery) (*database.Job, error) {
-	if s.remoteStorageActive() && cq.opts.IOStats == nil {
+// submit starts a query as a job, holds releaseQuota until completion, records
+// metrics, charges S3 scan quota, and emits an audit event when configured.
+func (s *Server) submit(cq *compiledQuery, principal *auth.Principal, releaseQuota func(), req *http.Request) (*database.Job, error) {
+	if (s.remoteStorageActive() || s.quotaEnforcer != nil || s.auditSink != nil) && cq.opts.IOStats == nil {
 		cq.opts.IOStats = &objstore.IOStats{}
 	}
 	if s.beforeQuery != nil {
@@ -97,15 +118,55 @@ func (s *Server) submit(cq *compiledQuery) (*database.Job, error) {
 	}
 	job, err := s.db.Submit(cq.c, cq.src, cq.opts)
 	if err != nil {
+		if releaseQuota != nil {
+			releaseQuota()
+		}
 		return nil, err
 	}
 	rt := DetectResultType(cq.c.Plan)
+	reqID := ""
+	if req != nil {
+		reqID = req.Header.Get("X-Request-ID")
+	}
 	go func() {
-		elapsed, err := job.Wait()
-		if errors.Is(err, database.ErrTooManyQueries) {
-			return
+		if releaseQuota != nil {
+			defer releaseQuota()
 		}
-		s.recordQuery(string(rt), elapsed, err)
+		elapsed, err := job.Wait()
+		if !errors.Is(err, database.ErrTooManyQueries) {
+			s.recordQuery(string(rt), elapsed, err)
+		}
+		ioSt := job.IOStats()
+		s.chargeScanQuota(context.Background(), principal, ioSt)
+		if s.auditSink != nil {
+			st := job.Status()
+			var s3Bytes int64
+			if ioSt != nil {
+				s3Bytes = ioSt.Snapshot().S3BytesFetched
+			}
+			ev := auth.AuditEvent{
+				Timestamp:    time.Now().UTC(),
+				RequestID:    reqID,
+				QueryID:      job.ID,
+				Action:       "query.run",
+				PolicyID:     cq.c.PolicyID,
+				Resource:     "/api/v1/query",
+				StatusCode:   http.StatusOK,
+				Duration:     elapsed,
+				RowsReturned: int64(st.Rows),
+				S3BytesRead:  s3Bytes,
+			}
+			if principal != nil {
+				ev.PrincipalID = principal.ID
+				ev.TenantID = principal.TenantID
+			}
+			if err != nil {
+				code, status := queryErrorCode(err)
+				ev.StatusCode = status
+				ev.ErrorCode = string(code)
+			}
+			s.auditSink.Emit(context.Background(), ev)
+		}
 	}()
 
 	return job, nil

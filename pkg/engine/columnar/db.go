@@ -841,7 +841,15 @@ func (db *DB) MaxTimeRangeSnapshot() *MaxTimeRangeSnapshot {
 // a scan reading sources against server default fallback. A zero limit means
 // unlimited. Index is non-empty when the returned limit comes strictly from an
 // index override rather than fallback.
+// ResolveMaxTimeRange computes the strictest effective max_time_range across
+// all indexes resolved by sources.
 func (db *DB) ResolveMaxTimeRange(sources []ir.Source, defaultSource string, fallback time.Duration) (limit time.Duration, index string) {
+	return db.ResolveMaxTimeRangeAllowed(sources, defaultSource, fallback, nil)
+}
+
+// ResolveMaxTimeRangeAllowed is ResolveMaxTimeRange filtered by allowIndex
+// when expanding wildcard patterns.
+func (db *DB) ResolveMaxTimeRangeAllowed(sources []ir.Source, defaultSource string, fallback time.Duration, allowIndex func(string) bool) (limit time.Duration, index string) {
 	snap := db.maxTimeRangeSnap.Load()
 	if snap == nil {
 		return fallback, ""
@@ -902,7 +910,14 @@ func (db *DB) ResolveMaxTimeRange(sources []ir.Source, defaultSource string, fal
 			continue
 		}
 		matched := false
+		explicitSystem := strings.HasPrefix(s.Name, "system.")
 		for name, st := range db.settings {
+			if !explicitSystem && strings.HasPrefix(name, "system.") {
+				continue
+			}
+			if allowIndex != nil && !allowIndex(name) {
+				continue
+			}
 			if s.Name != "*" && !ir.MatchName(s.Name, name) {
 				continue
 			}
@@ -1598,7 +1613,7 @@ func (db *DB) Query(ctx context.Context, plan *ir.Plan, opts Options) (*Result, 
 	if opts.Workers <= 0 && opts.MaxWorkers <= 0 {
 		opts.MaxWorkers = db.QueryWorkersCap()
 	}
-	sources, err := db.querySources(ctx, plan, opts.DefaultSource)
+	sources, err := db.querySourcesAllowed(ctx, plan, opts.DefaultSource, opts.AllowIndex)
 	defer sources.release()
 	if err != nil {
 		return nil, err
@@ -1695,7 +1710,11 @@ func (db *DB) pinSource(ctx context.Context, name string) (*colstore.Snapshot, [
 	return snap, missing, nil
 }
 
-func (db *DB) querySources(ctx context.Context, plan *ir.Plan, defaultSource string) (out queryTables, err error) {
+func (db *DB) querySources(ctx context.Context, plan *ir.Plan, defaultSource string) (queryTables, error) {
+	return db.querySourcesAllowed(ctx, plan, defaultSource, nil)
+}
+
+func (db *DB) querySourcesAllowed(ctx context.Context, plan *ir.Plan, defaultSource string, allowIndex func(string) bool) (out queryTables, err error) {
 	db.mu.RLock()
 	extResolver := db.extResolver
 	db.mu.RUnlock()
@@ -1711,7 +1730,16 @@ func (db *DB) querySources(ctx context.Context, plan *ir.Plan, defaultSource str
 			for name := range db.unavailable {
 				names = append(names, name)
 			}
-			return names
+			if allowIndex == nil {
+				return names
+			}
+			filtered := names[:0]
+			for _, name := range names {
+				if allowIndex(name) {
+					filtered = append(filtered, name)
+				}
+			}
+			return filtered
 		}),
 	}
 	// A panic while pinning a later source leaves no caller to release

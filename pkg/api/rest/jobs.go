@@ -69,6 +69,10 @@ func (s *Server) handleGetJob(w http.ResponseWriter, r *http.Request) {
 	job, ok := s.db.Job(jobID)
 	if !ok {
 		if ljob, lok := s.getLakeJob(jobID); lok && ljob.policyID == requestPolicy(r).ID() {
+			if !s.canReadJob(r, ljob.keyID) {
+				respondError(w, ErrCodeForbidden, http.StatusForbidden, "cannot access another key's job")
+				return
+			}
 			s.respondLakeJob(w, ljob)
 
 			return
@@ -79,6 +83,11 @@ func (s *Server) handleGetJob(w http.ResponseWriter, r *http.Request) {
 	}
 	if job.PolicyID != requestPolicy(r).ID() {
 		respondError(w, ErrCodeNotFound, http.StatusNotFound, "job not found")
+
+		return
+	}
+	if !s.canReadJob(r, job.KeyID) {
+		respondError(w, ErrCodeForbidden, http.StatusForbidden, "cannot access another key's query job")
 
 		return
 	}
@@ -146,12 +155,9 @@ func (s *Server) handleCancelJob(w http.ResponseWriter, r *http.Request) {
 	}
 	// Cancel returns no query text or rows. Ownership follows the key even
 	// when the submission narrowed its policy for this request.
-	if s.keyStore != nil {
-		key := auth.KeyInfoFromContext(r.Context())
-		if !key.Allows(auth.ScopeAdmin) && (key.ID == "" || key.ID != job.KeyID) {
-			respondError(w, ErrCodeForbidden, http.StatusForbidden, "cannot cancel another key's query")
-			return
-		}
+	if !s.canCancelJob(r, job.KeyID) {
+		respondError(w, ErrCodeForbidden, http.StatusForbidden, "cannot cancel another key's query")
+		return
 	}
 	job.Cancel()
 	select {
@@ -193,6 +199,9 @@ func (s *Server) handleListJobs(w http.ResponseWriter, r *http.Request) {
 		if job.PolicyID != policy.ID() {
 			continue
 		}
+		if !s.canReadJob(r, job.KeyID) {
+			continue
+		}
 		st := job.Status()
 		if state != "" && st.State != state {
 			continue
@@ -210,6 +219,6 @@ func (s *Server) handleListJobs(w http.ResponseWriter, r *http.Request) {
 		}
 		entries = append(entries, entry)
 	}
-	entries = append(entries, s.listLakeJobEntries(policy.ID(), state)...)
+	entries = append(entries, s.listLakeJobEntries(r, policy.ID(), state)...)
 	respondData(w, http.StatusOK, map[string]interface{}{"jobs": entries})
 }

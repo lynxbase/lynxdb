@@ -15,7 +15,7 @@ import (
 // Anonymous scrapes skip per-index merge planning.
 func (s *Server) metricsHandler() http.Handler {
 	public := s.promMetrics.Handler()
-	if s.keyStore == nil {
+	if !s.authEnabled() {
 		s.indexRegistry = s.promMetrics.registry
 		return public
 	}
@@ -24,13 +24,19 @@ func (s *Server) metricsHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Add("Vary", "Authorization")
 		w.Header().Set("Cache-Control", "no-store")
-		if auth.KeyInfoFromContext(r.Context()) == nil {
+		p := auth.PrincipalFromContext(r.Context())
+		if p == nil {
 			public.ServeHTTP(w, r)
 			return
 		}
-		if s.requireScope(w, r, auth.ScopeQuery, auth.ScopeAdmin) {
-			full.ServeHTTP(w, r)
+		if !s.requireScope(w, r, auth.ScopeQuery, auth.ScopeAdmin) {
+			return
 		}
+		if p.HasReadRestriction() {
+			public.ServeHTTP(w, r)
+			return
+		}
+		full.ServeHTTP(w, r)
 	})
 }
 

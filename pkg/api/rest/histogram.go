@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/lynxbase/lynxdb/pkg/auth"
@@ -73,7 +74,13 @@ func (s *Server) handleHistogram(w http.ResponseWriter, r *http.Request) {
 		respondError(w, ErrCodeValidationError, http.StatusBadRequest, "from must be before to")
 		return
 	}
-	index, err := pplName(firstNonEmpty(r.URL.Query().Get("index"), "*"))
+	rawIndex := firstNonEmpty(r.URL.Query().Get("index"), "*")
+	if rawIndex != "*" && !strings.ContainsRune(rawIndex, '*') {
+		if !s.requireIndexRead(w, r, rawIndex) {
+			return
+		}
+	}
+	index, err := pplName(rawIndex)
 	if err != nil {
 		respondError(w, ErrCodeValidationError, http.StatusBadRequest, err.Error())
 		return

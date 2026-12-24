@@ -271,6 +271,8 @@ func (s *Server) handleESBulk(w http.ResponseWriter, r *http.Request) {
 	byIndex := map[string]*esIndexDocs{}
 	var order []string
 	hasErrors := false
+	forbiddenCount := 0
+	var firstForbiddenReason string
 	// A valid item later in the same request can create the target index.
 	// Wait for appends before attributing rejected items to live indexes.
 	refused := make(map[string]int)
@@ -339,6 +341,21 @@ func (s *Server) handleESBulk(w http.ResponseWriter, r *http.Request) {
 			reject(actionName, index, meta.ID, http.StatusBadRequest, "invalid_index_name_exception", err.Error())
 			continue
 		}
+		if s.authEnabled() && !s.canWriteIndexCtx(r.Context(), index) {
+			reason := fmt.Sprintf("this key may not write to index %s", index)
+			if firstForbiddenReason == "" {
+				firstForbiddenReason = reason
+			}
+			forbiddenCount++
+			s.emitAudit(r.Context(), r, auth.AuditEvent{
+				Action:     "ingest.reject",
+				Resource:   index,
+				StatusCode: http.StatusForbidden,
+				ErrorCode:  string(ErrCodeForbidden),
+			})
+			reject(actionName, index, meta.ID, http.StatusForbidden, "security_exception", reason)
+			continue
+		}
 
 		docID := meta.ID
 		if docID == "" {
@@ -364,6 +381,19 @@ func (s *Server) handleESBulk(w http.ResponseWriter, r *http.Request) {
 		}
 		respondESError(w, http.StatusBadRequest, "mapper_parsing_exception", err.Error())
 		return
+	}
+	if len(order) == 0 && forbiddenCount > 0 && forbiddenCount == len(items) {
+		respondESError(w, http.StatusForbidden, "security_exception", firstForbiddenReason)
+		return
+	}
+	if s.quotaEnforcer != nil && len(order) > 0 {
+		for _, index := range order {
+			if err := s.admitIngestQuota(r.Context(), r, index, int64(len(byIndex[index].docs))); err != nil {
+				w.Header().Set("Retry-After", "1")
+				respondESError(w, http.StatusTooManyRequests, "es_rejected_execution_exception", err.Error())
+				return
+			}
+		}
 	}
 
 	if dur != wal.DurabilityMemory && len(order) > 0 {
@@ -478,6 +508,14 @@ func (s *Server) handleESBulk(w http.ResponseWriter, r *http.Request) {
 	} else {
 		metricResult = "success"
 	}
+	if len(order) > 0 {
+		s.emitAudit(r.Context(), r, auth.AuditEvent{
+			Action:       "ingest.write",
+			Resource:     strings.Join(order, ","),
+			StatusCode:   http.StatusOK,
+			RowsReturned: int64(len(items) - forbiddenCount),
+		})
+	}
 	respondJSON(w, http.StatusOK, esBulkResponse{
 		Took:   time.Since(start).Milliseconds(),
 		Errors: hasErrors,
@@ -486,14 +524,20 @@ func (s *Server) handleESBulk(w http.ResponseWriter, r *http.Request) {
 }
 
 // requireESIngestKey answers 403 in the Elasticsearch format unless auth is
-// off or the key of the request has the ingest scope.
+// off or the principal of the request has the ingest scope.
 func (s *Server) requireESIngestKey(w http.ResponseWriter, r *http.Request) bool {
-	if s.keyStore == nil {
+	if !s.authEnabled() {
 		return true
 	}
-	if info := auth.KeyInfoFromContext(r.Context()); info != nil && info.Allows(auth.ScopeIngest) {
+	if p := auth.PrincipalFromContext(r.Context()); p != nil && p.Allows(auth.ScopeIngest) {
 		return true
 	}
+	s.emitAudit(r.Context(), r, auth.AuditEvent{
+		Action:     "ingest.reject",
+		Resource:   r.URL.Path,
+		StatusCode: http.StatusForbidden,
+		ErrorCode:  string(ErrCodeForbidden),
+	})
 	respondESError(w, http.StatusForbidden, "security_exception", "the API key lacks the ingest scope")
 
 	return false
@@ -564,6 +608,22 @@ func (s *Server) handleESIndexDoc(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		s.promMetrics.protocolRefused.WithLabelValues("bulk").Inc()
 		respondESError(w, http.StatusBadRequest, "invalid_index_name_exception", err.Error())
+		return
+	}
+	if s.authEnabled() && !s.canWriteIndexCtx(r.Context(), indexName) {
+		s.emitAudit(r.Context(), r, auth.AuditEvent{
+			Action:     "ingest.reject",
+			Resource:   indexName,
+			StatusCode: http.StatusForbidden,
+			ErrorCode:  string(ErrCodeForbidden),
+		})
+		respondESError(w, http.StatusForbidden, "security_exception",
+			fmt.Sprintf("this key may not write to index %s", indexName))
+		return
+	}
+	if err := s.admitIngestQuota(r.Context(), r, indexName, max(r.ContentLength, 0)); err != nil {
+		w.Header().Set("Retry-After", "1")
+		respondESError(w, http.StatusTooManyRequests, "es_rejected_execution_exception", err.Error())
 		return
 	}
 

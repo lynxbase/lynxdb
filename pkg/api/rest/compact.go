@@ -22,6 +22,9 @@ func (s *Server) handleCompactIndex(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if !s.requireIndexWrite(w, r, index) {
+		return
+	}
 	// A compaction takes as long as the index is large: the request ends when
 	// shutdown begins, and closing the database then stops the merges.
 	type outcome struct {
@@ -62,6 +65,11 @@ func (s *Server) handleCompactIndex(w http.ResponseWriter, r *http.Request) {
 
 		return
 	}
+	s.emitAudit(r.Context(), r, auth.AuditEvent{
+		Action:     "index.compact",
+		Resource:   index,
+		StatusCode: http.StatusOK,
+	})
 	respondData(w, http.StatusOK, map[string]interface{}{
 		"index":        index,
 		"parts_before": c.PartsBefore,

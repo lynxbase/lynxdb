@@ -255,6 +255,10 @@ func (r *Receiver) handleLogs(w http.ResponseWriter, req *http.Request) {
 	}
 	if mapStats.UnauthorizedRecords > 0 {
 		r.recordDropped("otlp", "unauthorized_index", mapStats.UnauthorizedRecords)
+		if len(batches) == 0 && mapStats.UnauthorizedRecords == mapStats.Rejected {
+			http.Error(w, "the API key is not authorized for the target index", http.StatusForbidden)
+			return
+		}
 	}
 	if mapStats.Rejected > 0 && r.cfg.RecordRefused != nil {
 		// Submission can create the destination index for this batch.
@@ -382,6 +386,10 @@ func (r *Receiver) handleTraces(w http.ResponseWriter, req *http.Request) {
 	}
 	if mapStats.UnauthorizedRecords > 0 {
 		r.recordDropped("otlp", "unauthorized_index", mapStats.UnauthorizedRecords)
+		if len(batches) == 0 && mapStats.UnauthorizedRecords == mapStats.Rejected {
+			http.Error(w, "the API key is not authorized for the target index", http.StatusForbidden)
+			return
+		}
 	}
 	if mapStats.Rejected > 0 && r.cfg.RecordRefused != nil {
 		defer r.cfg.RecordRefused(mapStats.Rejected)

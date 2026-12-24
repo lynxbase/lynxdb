@@ -28,6 +28,10 @@ func (s *Server) handleCreateExternalTable(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
+	if spec.Name != "" && !s.requireIndexWrite(w, r, spec.Name) {
+		return
+	}
+
 	var principal auth.KeyInfo
 	if key := auth.KeyInfoFromContext(r.Context()); key != nil {
 		principal = *key
@@ -49,9 +53,12 @@ func (s *Server) handleListExternalTables(w http.ResponseWriter, r *http.Request
 		respondError(w, ErrCodeStartingUp, http.StatusServiceUnavailable, "external table catalog not initialized")
 		return
 	}
-	tables := s.lakeCatalog.List()
-	if tables == nil {
-		tables = []lake.ExternalTableSpec{}
+	all := s.lakeCatalog.List()
+	tables := make([]lake.ExternalTableSpec, 0, len(all))
+	for _, t := range all {
+		if s.canReadIndex(r, t.Name) {
+			tables = append(tables, t)
+		}
 	}
 	respondData(w, http.StatusOK, map[string]any{"tables": tables})
 }
@@ -66,6 +73,9 @@ func (s *Server) handleDeleteExternalTable(w http.ResponseWriter, r *http.Reques
 	}
 	name, ok := requirePathValue(r, w, "name")
 	if !ok {
+		return
+	}
+	if !s.requireIndexWrite(w, r, name) {
 		return
 	}
 	if err := s.lakeCatalog.Delete(name); err != nil {

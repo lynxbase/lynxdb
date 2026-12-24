@@ -853,6 +853,9 @@ type QueryOptions struct {
 	// IOStats optionally accumulates per-query object-store and tiered-cache
 	// I/O counters (#409). Nil in local-disk mode for zero overhead.
 	IOStats *objstore.IOStats
+	// AllowIndex optionally filters which indexes wildcard scans may expand to
+	// for index-scoped API keys (#175). Nil leaves all non-system indexes eligible.
+	AllowIndex func(name string) bool
 }
 
 // SetMaxMemory updates the per-query memory limit used for subsequent queries;
@@ -1123,6 +1126,7 @@ func (db *DB) query(ctx context.Context, c *query.Compiled, opts QueryOptions, b
 		ResultScope:   c.PolicyID,
 		NoCache:       opts.NoCache,
 		OnUnavailable: db.cfg.OnUnavailable,
+		AllowIndex:    opts.AllowIndex,
 	}, opts.PageBound, opts.acceptPage)
 	if err != nil {
 		if _, ok := errors.AsType[*panicerr.Error](err); ok {

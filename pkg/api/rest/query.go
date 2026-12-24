@@ -174,7 +174,13 @@ func (s *Server) executeQuery(w http.ResponseWriter, r *http.Request, req QueryR
 		}
 	}
 
-	job, err := s.submit(cq)
+	quota, releaseQuota, admitted := s.admitQueryQuota(w, r)
+	if !admitted {
+		return
+	}
+	applyTenantQuota(&cq.opts, quota)
+
+	job, err := s.submit(cq, s.requestPrincipal(r), releaseQuota, r)
 	if err != nil {
 		respondQueryFailure(w, err, cq.c.PolicyID != [32]byte{})
 		return

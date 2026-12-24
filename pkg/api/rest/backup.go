@@ -141,6 +141,21 @@ func (s *Server) handleCreateBackup(w http.ResponseWriter, r *http.Request) {
 	if !decodeStrictJSON(w, r, &req, "backup") {
 		return
 	}
+	if p := s.requestPrincipal(r); p != nil && p.HasReadRestriction() {
+		if len(req.Indexes) == 0 {
+			for _, name := range s.db.Names() {
+				if p.CanReadIndex(name) {
+					req.Indexes = append(req.Indexes, name)
+				}
+			}
+		} else {
+			for _, name := range req.Indexes {
+				if !s.requireIndexRead(w, r, name) {
+					return
+				}
+			}
+		}
+	}
 	tgt, err := s.buildBackupTarget(req.Target, req.Endpoint, req.Region, req.ForcePathStyle)
 	if err != nil {
 		respondError(w, ErrCodeValidationError, http.StatusBadRequest, err.Error())
@@ -274,6 +289,20 @@ func (s *Server) handleRestore(w http.ResponseWriter, r *http.Request) {
 	var req restoreRequest
 	if !decodeStrictJSON(w, r, &req, "restore") {
 		return
+	}
+	if p := s.requestPrincipal(r); p != nil && len(p.Indexes.Write) > 0 {
+		for _, name := range req.Indexes {
+			target := name
+			if renamed, ok := req.Rename[name]; ok && renamed != "" {
+				target = renamed
+			}
+			if !s.requireIndexWrite(w, r, target) {
+				return
+			}
+		}
+		if req.As != "" && !s.requireIndexWrite(w, r, req.As) {
+			return
+		}
 	}
 	source := strings.TrimSpace(req.Source)
 	if source == "" {
