@@ -23,6 +23,9 @@ const (
 	// LYNXDB_INGEST_BUFFER_WAIT_TIMEOUT is the max wait for ingest buffer headroom before 429.
 	// YAML key: ingest.buffer_wait_timeout. Default: 5s.
 	LYNXDB_INGEST_BUFFER_WAIT_TIMEOUT = "LYNXDB_INGEST_BUFFER_WAIT_TIMEOUT"
+	// LYNXDB_INGEST_DURABILITY is the default ingest durability mode: memory, local_wal, or s3_durable.
+	// YAML key: ingest.durability. Default: memory.
+	LYNXDB_INGEST_DURABILITY = "LYNXDB_INGEST_DURABILITY"
 	// LYNXDB_INGEST_ES_COMPAT_ADVERTISED_VERSION is the version shown to Elasticsearch shippers.
 	// YAML key: ingest.es_compat.advertised_version. Default: 8.15.0.
 	LYNXDB_INGEST_ES_COMPAT_ADVERTISED_VERSION = "LYNXDB_INGEST_ES_COMPAT_ADVERTISED_VERSION"
@@ -83,6 +86,27 @@ const (
 	// LYNXDB_INGEST_SPLUNK_HEC_ENABLED is the enable Splunk HEC-compatible routes.
 	// YAML key: ingest.splunk_hec.enabled. Default: true.
 	LYNXDB_INGEST_SPLUNK_HEC_ENABLED = "LYNXDB_INGEST_SPLUNK_HEC_ENABLED"
+	// LYNXDB_INGEST_WAL_BATCH_BYTES sets the WAL group-commit byte threshold (0 = mode default).
+	// YAML key: ingest.wal.batch_bytes. Default: 0.
+	LYNXDB_INGEST_WAL_BATCH_BYTES = "LYNXDB_INGEST_WAL_BATCH_BYTES"
+	// LYNXDB_INGEST_WAL_COMMIT_INTERVAL sets the WAL group-commit wait interval (0 = mode default).
+	// YAML key: ingest.wal.commit_interval. Default: 0s.
+	LYNXDB_INGEST_WAL_COMMIT_INTERVAL = "LYNXDB_INGEST_WAL_COMMIT_INTERVAL"
+	// LYNXDB_INGEST_WAL_S3_BUCKET sets the optional S3 / S3 Express One Zone bucket for s3_durable WAL.
+	// YAML key: ingest.wal.s3_bucket. Default: "".
+	LYNXDB_INGEST_WAL_S3_BUCKET = "LYNXDB_INGEST_WAL_S3_BUCKET"
+	// LYNXDB_INGEST_WAL_S3_ENDPOINT sets the optional S3 endpoint for s3_durable WAL.
+	// YAML key: ingest.wal.s3_endpoint. Default: "".
+	LYNXDB_INGEST_WAL_S3_ENDPOINT = "LYNXDB_INGEST_WAL_S3_ENDPOINT"
+	// LYNXDB_INGEST_WAL_S3_PREFIX sets the optional S3 key prefix for s3_durable WAL.
+	// YAML key: ingest.wal.s3_prefix. Default: "".
+	LYNXDB_INGEST_WAL_S3_PREFIX = "LYNXDB_INGEST_WAL_S3_PREFIX"
+	// LYNXDB_INGEST_WAL_S3_REGION sets the optional AWS region for s3_durable WAL.
+	// YAML key: ingest.wal.s3_region. Default: "".
+	LYNXDB_INGEST_WAL_S3_REGION = "LYNXDB_INGEST_WAL_S3_REGION"
+	// LYNXDB_INGEST_WAL_SEGMENT_BYTES sets the local WAL segment rotation size.
+	// YAML key: ingest.wal.segment_bytes. Default: 64mb.
+	LYNXDB_INGEST_WAL_SEGMENT_BYTES = "LYNXDB_INGEST_WAL_SEGMENT_BYTES"
 	// LYNXDB_LISTEN is the listen address for the HTTP API server.
 	// YAML key: listen. Default: localhost:3100.
 	LYNXDB_LISTEN = "LYNXDB_LISTEN"

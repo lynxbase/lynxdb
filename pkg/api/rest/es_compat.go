@@ -16,6 +16,7 @@ import (
 
 	"github.com/lynxbase/lynxdb/pkg/auth"
 	"github.com/lynxbase/lynxdb/pkg/colstore"
+	"github.com/lynxbase/lynxdb/pkg/colstore/wal"
 	"github.com/lynxbase/lynxdb/pkg/config"
 	"github.com/lynxbase/lynxdb/pkg/database"
 	"github.com/lynxbase/lynxdb/pkg/engine/columnar"
@@ -225,6 +226,11 @@ func (s *Server) handleESBulk(w http.ResponseWriter, r *http.Request) {
 			"bulk endpoint requires application/x-ndjson or application/json")
 		return
 	}
+	dur, durErr := s.requestDurability(r)
+	if durErr != nil {
+		respondESError(w, http.StatusBadRequest, "illegal_argument_exception", durErr.Error())
+		return
+	}
 
 	start := time.Now()
 	metricResult := "error"
@@ -360,58 +366,103 @@ func (s *Server) handleESBulk(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	appended := 0
-	for i, index := range order {
-		d := byIndex[index]
-		done, err := s.db.AppendLinesContext(r.Context(), index, d.docs)
-		s.promMetrics.recordProtocol("bulk", done.IngestTotals(len(d.docs)))
-		if err == nil {
-			appended += len(d.items)
-			s.promMetrics.RecordIngest(len(d.items), len(d.docs))
-			continue
+	if dur != wal.DurabilityMemory && len(order) > 0 {
+		inputs := make([]database.DurableIndexInput, len(order))
+		for i, index := range order {
+			inputs[i] = database.DurableIndexInput{
+				Index: index,
+				Lines: byIndex[index].docs,
+				Text:  true,
+			}
 		}
-		s.promMetrics.RecordIngestError()
-		if errors.Is(err, colstore.ErrIngestBufferFull) || errors.Is(err, columnar.ErrMaxIndexes) {
-			for _, pending := range order[i+1:] {
-				refused[pending] += len(byIndex[pending].items)
-			}
-			if errors.Is(err, colstore.ErrIngestBufferFull) {
-				w.Header().Set("Retry-After", ingestRetryAfterHeader(err))
-			}
-			respondESError(w, http.StatusTooManyRequests, "es_rejected_execution_exception", err.Error())
-			for _, p := range d.items {
-				s.recordESBulkItem(p.action, "rejected")
-			}
-			return
+		results, _, err := s.db.AppendMultiWithDurability(r.Context(), inputs, dur)
+		for i, done := range results {
+			s.promMetrics.recordProtocol("bulk", done.IngestTotals(len(inputs[i].Lines)))
 		}
-		if appended == 0 || errors.Is(err, database.ErrLowSpace) {
-			for _, pending := range order[i+1:] {
-				refused[pending] += len(byIndex[pending].items)
+		if err != nil {
+			s.promMetrics.RecordIngestError()
+			if errors.Is(err, colstore.ErrIngestBufferFull) || errors.Is(err, columnar.ErrMaxIndexes) {
+				if errors.Is(err, colstore.ErrIngestBufferFull) {
+					w.Header().Set("Retry-After", ingestRetryAfterHeader(err))
+				}
+				respondESError(w, http.StatusTooManyRequests, "es_rejected_execution_exception", err.Error())
+				for _, index := range order {
+					for _, p := range byIndex[index].items {
+						s.recordESBulkItem(p.action, "rejected")
+					}
+				}
+				return
 			}
 			respondIngestError(w, err)
-			for _, p := range d.items {
-				s.recordESBulkItem(p.action, "rejected")
+			for _, index := range order {
+				for _, p := range byIndex[index].items {
+					s.recordESBulkItem(p.action, "rejected")
+				}
 			}
 			return
 		}
-		for _, p := range d.items {
-			items[p.itemIdx] = makeErrorItem(p.action, index, p.docID,
-				http.StatusInternalServerError, "ingest_exception", err.Error())
-			s.recordESBulkItem(p.action, "rejected")
+		for _, index := range order {
+			d := byIndex[index]
+			s.promMetrics.RecordIngest(len(d.items), len(d.docs))
+			for _, p := range d.items {
+				items[p.itemIdx] = makeSuccessItem(p.action, index, p.docID)
+				s.recordESBulkItem(p.action, "ok")
+			}
 		}
-		d.items = nil
-		hasErrors = true
-	}
-	// Shippers count a 200 as stored, so the documents are durable first.
-	for _, index := range order {
-		if len(byIndex[index].items) > 0 && respondIngestError(w, s.db.SyncIndex(index)) {
-			return
+	} else {
+		appended := 0
+		for i, index := range order {
+			d := byIndex[index]
+			done, err := s.db.AppendLinesContext(r.Context(), index, d.docs)
+			s.promMetrics.recordProtocol("bulk", done.IngestTotals(len(d.docs)))
+			if err == nil {
+				appended += len(d.items)
+				s.promMetrics.RecordIngest(len(d.items), len(d.docs))
+				continue
+			}
+			s.promMetrics.RecordIngestError()
+			if errors.Is(err, colstore.ErrIngestBufferFull) || errors.Is(err, columnar.ErrMaxIndexes) {
+				for _, pending := range order[i+1:] {
+					refused[pending] += len(byIndex[pending].items)
+				}
+				if errors.Is(err, colstore.ErrIngestBufferFull) {
+					w.Header().Set("Retry-After", ingestRetryAfterHeader(err))
+				}
+				respondESError(w, http.StatusTooManyRequests, "es_rejected_execution_exception", err.Error())
+				for _, p := range d.items {
+					s.recordESBulkItem(p.action, "rejected")
+				}
+				return
+			}
+			if appended == 0 || errors.Is(err, database.ErrLowSpace) {
+				for _, pending := range order[i+1:] {
+					refused[pending] += len(byIndex[pending].items)
+				}
+				respondIngestError(w, err)
+				for _, p := range d.items {
+					s.recordESBulkItem(p.action, "rejected")
+				}
+				return
+			}
+			for _, p := range d.items {
+				items[p.itemIdx] = makeErrorItem(p.action, index, p.docID,
+					http.StatusInternalServerError, "ingest_exception", err.Error())
+				s.recordESBulkItem(p.action, "rejected")
+			}
+			d.items = nil
+			hasErrors = true
 		}
-	}
-	for _, index := range order {
-		for _, p := range byIndex[index].items {
-			items[p.itemIdx] = makeSuccessItem(p.action, index, p.docID)
-			s.recordESBulkItem(p.action, "ok")
+		// Shippers count a 200 as stored, so the documents are durable first.
+		for _, index := range order {
+			if len(byIndex[index].items) > 0 && respondIngestError(w, s.db.SyncIndex(index)) {
+				return
+			}
+		}
+		for _, index := range order {
+			for _, p := range byIndex[index].items {
+				items[p.itemIdx] = makeSuccessItem(p.action, index, p.docID)
+				s.recordESBulkItem(p.action, "ok")
+			}
 		}
 	}
 
@@ -500,6 +551,11 @@ func (s *Server) handleESIndexDoc(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	dur, durErr := s.requestDurability(r)
+	if durErr != nil {
+		respondESError(w, http.StatusBadRequest, "illegal_argument_exception", durErr.Error())
+		return
+	}
 	indexName, err := validateESIndexName(indexName)
 	if err != nil {
 		s.promMetrics.protocolRefused.WithLabelValues("bulk").Inc()
@@ -532,7 +588,12 @@ func (s *Server) handleESIndexDoc(w http.ResponseWriter, r *http.Request) {
 	}
 	line.WriteByte('\n')
 
-	done, err := s.db.AppendLinesContext(r.Context(), indexName, line.Bytes())
+	var done colstore.Appended
+	if dur == wal.DurabilityMemory {
+		done, err = s.db.AppendLinesContext(r.Context(), indexName, line.Bytes())
+	} else {
+		done, _, err = s.db.AppendWithDurability(r.Context(), indexName, line.Bytes(), colstore.Intake{Text: true}, dur)
+	}
 	s.promMetrics.recordProtocol("bulk", done.IngestTotals(line.Len()))
 	if err != nil {
 		s.promMetrics.RecordIngestError()

@@ -25,6 +25,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/colstore/manifest"
 	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
 	"github.com/lynxbase/lynxdb/pkg/colstore/tier"
+	"github.com/lynxbase/lynxdb/pkg/colstore/wal"
 	"github.com/lynxbase/lynxdb/pkg/config"
 	"github.com/lynxbase/lynxdb/pkg/database"
 	"github.com/lynxbase/lynxdb/pkg/event"
@@ -48,12 +49,14 @@ type Server struct {
 	dbCfg            database.Config
 	storageCfg       config.StorageConfig
 	objStore         objstore.Store
+	walObjStore      objstore.Store
 	circuitBreaker   *objstore.CircuitBreaker
 	s3Catalog        *manifest.S3Catalog
 	storageIOBudget  *tier.StorageIOBudget
 	l1Cache          *cache.L1Cache
 	nvmeCache        *cache.NVMeCache
 	ownsObjStore     bool
+	ownsWALObjStore  bool
 	ownsL1Cache      bool
 	ownsNVMeCache    bool
 	rootPool         *mem.RootPool
@@ -106,9 +109,10 @@ type Config struct {
 	HTTP      config.HTTPConfig
 	Syslog    config.SyslogConfig
 
-	// ObjectStore, L1Cache, NVMeCache, and StorageIOBudget optionally supply
-	// pre-configured remote storage, cache, and I/O budget instances.
+	// ObjectStore, WALObjStore, L1Cache, NVMeCache, and StorageIOBudget optionally
+	// supply pre-configured remote storage, cache, and I/O budget instances.
 	ObjectStore     objstore.Store
+	WALObjStore     objstore.Store
 	L1Cache         *cache.L1Cache
 	NVMeCache       *cache.NVMeCache
 	StorageIOBudget *tier.StorageIOBudget
@@ -211,6 +215,12 @@ func PrepareServer(cfg Config) (*Server, error) {
 			if cfg.Ingest.OTLP.HTTPListen != "" || cfg.Ingest.OTLP.GRPCListen != "" {
 				runtimeCfg.Ingest.OTLP = cfg.Ingest.OTLP
 			}
+			if cfg.Ingest.Durability != "" {
+				runtimeCfg.Ingest.Durability = cfg.Ingest.Durability
+			}
+			if cfg.Ingest.WAL != (config.WALConfig{}) {
+				runtimeCfg.Ingest.WAL = cfg.Ingest.WAL
+			}
 		}
 		if cfg.HTTP.IdleTimeout > 0 {
 			runtimeCfg.HTTP = cfg.HTTP
@@ -254,6 +264,11 @@ func PrepareServer(cfg Config) (*Server, error) {
 		keyQuota = cfg.KeyStore
 	}
 
+	defaultDurability, err := wal.ParseDurability(runtimeCfg.Ingest.Durability)
+	if err != nil {
+		return nil, fmt.Errorf("invalid ingest.durability: %w", err)
+	}
+
 	s := &Server{
 		dbCfg: database.Config{
 			Dir:                     indexDir(cfg.DataDir),
@@ -292,10 +307,18 @@ func PrepareServer(cfg Config) (*Server, error) {
 			RootPool:                rootPool,
 			IngestBufferWaitTimeout: ingestWaitTimeout,
 			MaxIndexes:              runtimeCfg.Ingest.MaxIndexes,
+			Durability:              defaultDurability,
+			WALBatchBytes:           int(runtimeCfg.Ingest.WAL.BatchBytes.Int64()),
+			WALCommitInterval:       runtimeCfg.Ingest.WAL.CommitInterval.Duration(),
+			WALSegmentBytes:         runtimeCfg.Ingest.WAL.SegmentBytes.Int64(),
+			WALS3Bucket:             runtimeCfg.Ingest.WAL.S3Bucket,
+			WALS3Endpoint:           runtimeCfg.Ingest.WAL.S3Endpoint,
+			WALS3Prefix:             runtimeCfg.Ingest.WAL.S3Prefix,
 			Logger:                  cfg.Logger,
 		},
 		storageCfg:      cfg.Storage,
 		objStore:        cfg.ObjectStore,
+		walObjStore:     cfg.WALObjStore,
 		storageIOBudget: cfg.StorageIOBudget,
 		l1Cache:         cfg.L1Cache,
 		nvmeCache:       cfg.NVMeCache,
@@ -326,6 +349,7 @@ func PrepareServer(cfg Config) (*Server, error) {
 	s.dbCfg.TierObserver = promMetrics
 	s.dbCfg.AdmissionObserver = promMetrics
 	s.dbCfg.IngestBudgetObserver = promMetrics
+	s.dbCfg.WALObserver = promMetrics
 	promMetrics.SetListenerUp("es", false)
 	promMetrics.SetListenerUp("otlp_http", false)
 	promMetrics.SetListenerUp("otlp_grpc", false)
@@ -401,8 +425,13 @@ func PrepareServer(cfg Config) (*Server, error) {
 			otlpCfg,
 			func(ctx context.Context, index string, b *shred.Batch) (otlpcommon.SubmitBatchResult, error) {
 				res, err := s.submitOTLPBatch(ctx, index, b)
-				if errors.Is(err, database.ErrLowSpace) {
-					return otlpcommon.SubmitBatchResult{}, status.Error(codes.Unavailable, database.ErrLowSpace.Error())
+				if errors.Is(err, database.ErrLowSpace) ||
+					errors.Is(err, wal.ErrUnavailable) ||
+					errors.Is(err, wal.ErrFenced) ||
+					errors.Is(err, manifest.ErrFenced) ||
+					errors.Is(err, colstore.ErrS3Unavailable) ||
+					errors.Is(err, colstore.ErrStagingFull) {
+					return otlpcommon.SubmitBatchResult{}, status.Error(codes.Unavailable, err.Error())
 				}
 				if errors.Is(err, colstore.ErrIngestBufferFull) {
 					return otlpcommon.SubmitBatchResult{}, status.Error(codes.ResourceExhausted, err.Error())
@@ -634,6 +663,36 @@ func (s *Server) NVMeCache() *cache.NVMeCache {
 func (s *Server) initRemoteStorage() error {
 	oc := s.storageCfg.EffectiveObjectStore()
 	uri := strings.TrimSpace(oc.URI)
+	walCfg := s.runtimeCfg.Ingest.WAL
+	if s.walObjStore == nil && strings.TrimSpace(walCfg.S3Bucket) != "" {
+		walEndpoint := strings.TrimSpace(walCfg.S3Endpoint)
+		if walEndpoint == "" {
+			walEndpoint = oc.Endpoint
+		}
+		walRegion := strings.TrimSpace(walCfg.S3Region)
+		if walRegion == "" {
+			walRegion = oc.Region
+		}
+		walClient, err := s3.New(context.Background(), s3.Config{
+			Bucket:          strings.TrimSpace(walCfg.S3Bucket),
+			Prefix:          strings.TrimSpace(walCfg.S3Prefix),
+			Endpoint:        walEndpoint,
+			Region:          walRegion,
+			ForcePathStyle:  oc.ForcePathStyle,
+			Anonymous:       oc.Anonymous,
+			AllowAnonymous:  oc.Anonymous,
+			AccessKeyID:     oc.AccessKeyID,
+			SecretAccessKey: oc.SecretAccessKey,
+		})
+		if err != nil {
+			return fmt.Errorf("init wal object store: %w", err)
+		}
+		s.walObjStore = walClient
+		s.ownsWALObjStore = true
+	}
+	if s.walObjStore != nil {
+		s.dbCfg.WALObjStore = s.walObjStore
+	}
 	if uri == "" && s.objStore == nil {
 		return nil
 	}
@@ -728,6 +787,9 @@ func (s *Server) initRemoteStorage() error {
 		s.ownsNVMeCache = l2 != nil
 	}
 
+	if s.objStore != nil {
+		s.dbCfg.ObjStore = s.objStore
+	}
 	if mode != colstore.StorageModeLocal && s.objStore != nil {
 		if mode == colstore.StorageModeS3Primary && s.dbCfg.Catalog == nil {
 			s.s3Catalog = manifest.NewS3Catalog(manifest.S3CatalogOptions{
@@ -771,6 +833,12 @@ func (s *Server) closeRemoteStorage() {
 			s.logger.Error("l1 cache close error", "error", err)
 		}
 		s.ownsL1Cache = false
+	}
+	if s.ownsWALObjStore && s.walObjStore != nil {
+		if err := s.walObjStore.Close(); err != nil {
+			s.logger.Error("wal object store close error", "error", err)
+		}
+		s.ownsWALObjStore = false
 	}
 	if s.ownsObjStore && s.objStore != nil {
 		if err := s.objStore.Close(); err != nil {
@@ -997,7 +1065,17 @@ func (s *Server) recordRefused(protocol, index string, count int) {
 func (s *Server) recordOTLPRefused(n int) { s.recordRefused("otlp", database.DefaultSource, n) }
 
 func (s *Server) submitOTLPBatch(ctx context.Context, index string, b *shred.Batch) (otlpcommon.SubmitBatchResult, error) {
-	done, err := s.db.AppendBatch(ctx, index, b)
+	dur, ok := wal.DurabilityFromContext(ctx)
+	if !ok {
+		dur = s.db.DefaultDurability()
+	}
+	var done colstore.Appended
+	var err error
+	if dur == wal.DurabilityMemory {
+		done, err = s.db.AppendBatch(ctx, index, b)
+	} else {
+		done, _, err = s.db.AppendBatchWithDurability(ctx, index, b, dur)
+	}
 	totals := done.IngestTotals(b.Bytes)
 	s.promMetrics.recordProtocol("otlp", totals)
 	if err != nil {
@@ -1022,7 +1100,17 @@ func (s *Server) submitOTLPBatch(ctx context.Context, index string, b *shred.Bat
 
 // submitEvents adds decoded events to the indexes they name.
 func (s *Server) submitEvents(ctx context.Context, protocol string, events []*event.Event) error {
-	totals, err := s.db.AppendEventsWithStatsContext(ctx, events)
+	return s.submitEventsWithDurability(ctx, protocol, events, wal.DurabilityMemory)
+}
+
+func (s *Server) submitEventsWithDurability(ctx context.Context, protocol string, events []*event.Event, dur wal.Durability) error {
+	var totals colstore.IngestTotals
+	var err error
+	if dur == wal.DurabilityMemory {
+		totals, err = s.db.AppendEventsWithStatsContext(ctx, events)
+	} else {
+		totals, err = s.db.AppendEventsWithDurability(ctx, events, dur)
+	}
 	s.promMetrics.recordProtocol(protocol, totals)
 	if err != nil {
 		s.promMetrics.RecordIngestError()
@@ -1037,6 +1125,10 @@ func (s *Server) submitEvents(ctx context.Context, protocol string, events []*ev
 }
 
 func (s *Server) submitPipelineEvents(ctx context.Context, protocol string, events []*event.Event) error {
+	return s.submitPipelineEventsWithDurability(ctx, protocol, events, wal.DurabilityMemory)
+}
+
+func (s *Server) submitPipelineEventsWithDurability(ctx context.Context, protocol string, events []*event.Event, dur wal.Durability) error {
 	processed, err := ingestPipelineForConfig(s.currentIngestConfig()).Process(events)
 	if err != nil {
 		for _, e := range events {
@@ -1044,7 +1136,7 @@ func (s *Server) submitPipelineEvents(ctx context.Context, protocol string, even
 		}
 		return err
 	}
-	return s.submitEvents(ctx, protocol, processed)
+	return s.submitEventsWithDurability(ctx, protocol, processed, dur)
 }
 
 // checkSplunkToken accepts a Splunk HEC token that is an API key with the
@@ -1062,17 +1154,25 @@ func (s *Server) checkSplunkToken(token string) error {
 }
 
 func (s *Server) splunkHECHandler() *splunkhec.Handler {
+	return s.splunkHECHandlerFor(wal.DurabilityMemory)
+}
+
+func (s *Server) splunkHECHandlerFor(dur wal.Durability) *splunkhec.Handler {
 	ingestCfg := s.currentIngestConfig()
+	var ackFlush func(context.Context) error
+	if dur == wal.DurabilityMemory {
+		ackFlush = func(context.Context) error { return s.db.Sync() }
+	}
 	return splunkhec.NewHandler(splunkhec.Config{
 		Auth:               s.splunkAuth,
 		MaxBatchSize:       ingestCfg.MaxBatchSize,
 		MaxLineBytes:       ingestCfg.MaxLineBytes,
 		AckStore:           s.splunkAckStore,
-		AckFlush:           func(context.Context) error { return s.db.Sync() },
+		AckFlush:           ackFlush,
 		RespondIngestError: func(w http.ResponseWriter, err error) { respondIngestError(w, err) },
 		RecordRefused:      func(n int) { s.recordRefused("hec", database.DefaultSource, n) },
 	}, func(ctx context.Context, events []*event.Event) error {
-		return s.submitPipelineEvents(ctx, "hec", events)
+		return s.submitPipelineEventsWithDurability(ctx, "hec", events, dur)
 	})
 }
 
@@ -1081,7 +1181,12 @@ func (s *Server) handleSplunkHECEvent(w http.ResponseWriter, r *http.Request) {
 		respondJSON(w, http.StatusNotFound, map[string]interface{}{"text": "HEC is disabled", "code": 4})
 		return
 	}
-	s.splunkHECHandler().HandleEvent(w, r)
+	dur, err := s.requestDurability(r)
+	if err != nil {
+		respondError(w, ErrCodeValidationError, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.splunkHECHandlerFor(dur).HandleEvent(w, r)
 }
 
 // handleSplunkHECOptions answers the connection check that Docker's Splunk
@@ -1100,7 +1205,12 @@ func (s *Server) handleSplunkHECRaw(w http.ResponseWriter, r *http.Request) {
 		respondJSON(w, http.StatusNotFound, map[string]interface{}{"text": "HEC is disabled", "code": 4})
 		return
 	}
-	s.splunkHECHandler().HandleRaw(w, r)
+	dur, err := s.requestDurability(r)
+	if err != nil {
+		respondError(w, ErrCodeValidationError, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.splunkHECHandlerFor(dur).HandleRaw(w, r)
 }
 
 func (s *Server) handleSplunkHECHealth(w http.ResponseWriter, r *http.Request) {

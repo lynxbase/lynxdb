@@ -901,6 +901,66 @@ var envBindings = []envBinding{
 			return nil
 		},
 		func(c *Config) string { return strconv.Itoa(c.Ingest.MaxIndexes) }},
+	{LYNXDB_INGEST_DURABILITY, "ingest.durability",
+		func(c *Config, v string) error {
+			c.Ingest.Durability = v
+			return nil
+		},
+		func(c *Config) string { return c.Ingest.Durability }},
+	{LYNXDB_INGEST_WAL_BATCH_BYTES, "ingest.wal.batch_bytes",
+		func(c *Config, v string) error {
+			b, err := ParseByteSize(v)
+			if err != nil {
+				return err
+			}
+			c.Ingest.WAL.BatchBytes = b
+			return nil
+		},
+		func(c *Config) string { return c.Ingest.WAL.BatchBytes.String() }},
+	{LYNXDB_INGEST_WAL_COMMIT_INTERVAL, "ingest.wal.commit_interval",
+		func(c *Config, v string) error {
+			d, err := ParseDuration(v)
+			if err != nil {
+				return err
+			}
+			c.Ingest.WAL.CommitInterval = d
+			return nil
+		},
+		func(c *Config) string { return c.Ingest.WAL.CommitInterval.String() }},
+	{LYNXDB_INGEST_WAL_SEGMENT_BYTES, "ingest.wal.segment_bytes",
+		func(c *Config, v string) error {
+			b, err := ParseByteSize(v)
+			if err != nil {
+				return err
+			}
+			c.Ingest.WAL.SegmentBytes = b
+			return nil
+		},
+		func(c *Config) string { return c.Ingest.WAL.SegmentBytes.String() }},
+	{LYNXDB_INGEST_WAL_S3_BUCKET, "ingest.wal.s3_bucket",
+		func(c *Config, v string) error {
+			c.Ingest.WAL.S3Bucket = v
+			return nil
+		},
+		func(c *Config) string { return c.Ingest.WAL.S3Bucket }},
+	{LYNXDB_INGEST_WAL_S3_ENDPOINT, "ingest.wal.s3_endpoint",
+		func(c *Config, v string) error {
+			c.Ingest.WAL.S3Endpoint = v
+			return nil
+		},
+		func(c *Config) string { return c.Ingest.WAL.S3Endpoint }},
+	{LYNXDB_INGEST_WAL_S3_REGION, "ingest.wal.s3_region",
+		func(c *Config, v string) error {
+			c.Ingest.WAL.S3Region = v
+			return nil
+		},
+		func(c *Config) string { return c.Ingest.WAL.S3Region }},
+	{LYNXDB_INGEST_WAL_S3_PREFIX, "ingest.wal.s3_prefix",
+		func(c *Config, v string) error {
+			c.Ingest.WAL.S3Prefix = v
+			return nil
+		},
+		func(c *Config) string { return c.Ingest.WAL.S3Prefix }},
 	{LYNXDB_INGEST_ES_COMPAT_ENABLED, "ingest.es_compat.enabled",
 		func(c *Config, v string) error {
 			b, err := strconv.ParseBool(v)
