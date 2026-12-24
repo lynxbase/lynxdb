@@ -80,8 +80,10 @@ type query struct {
 	under []string
 	order []orderSpec
 	limit int
-	// probes counts the filter nodes with a probe of the token filters.
-	probes int
+	// probes counts the filter nodes with a probe of the token filters;
+	// predCount counts all compiled filter nodes for per-block verdict caching.
+	probes    int
+	predCount int
 	// depth bounds the nesting of the filter and of scalar expressions, and
 	// slots counts the computed nodes of the scalar expressions.
 	depth int
@@ -267,6 +269,7 @@ func compilePlanWithExt(ctx context.Context, snap *colstore.Snapshot, plan Node,
 		if err != nil {
 			return nil, err
 		}
+		q.numberPreds(p)
 		q.filter, q.filtered = p, len(q.paths)
 		q.opts = pushdown(snap, filter)
 		if !forEstimate {
@@ -1455,8 +1458,10 @@ type pred struct {
 	// probe, when not zero, numbers a text match whose tokens the token
 	// filters of an opened block can rule out. An equality goes without:
 	// its column's dictionary answers it for less than the filter pages
-	// cost to read.
+	// cost to read. id numbers each filter node in q.filter (1..q.predCount)
+	// for per-block decide verdict caching.
 	probe int
+	id    int
 	// lowerFallback holds the scalar predExpr fallback for an OpMatch over
 	// lower(col) when a block contains a variant column at path or non-ASCII
 	// strings that could fold U+0130/U+212A or invalid UTF-8 differently.
@@ -1579,6 +1584,23 @@ func (q *query) newProbe() int {
 	q.probes++
 
 	return q.probes
+}
+
+func (q *query) numberPreds(p *pred) {
+	if p == nil || p.id != 0 {
+		return
+	}
+	q.predCount++
+	p.id = q.predCount
+	for _, a := range p.args {
+		q.numberPreds(a)
+	}
+	if p.lowerFallback != nil {
+		q.numberPreds(p.lowerFallback)
+	}
+	if p.restFallback != nil {
+		q.numberPreds(p.restFallback)
+	}
 }
 
 // presence returns the filter node for Exists, IsNull or IsMissing of a

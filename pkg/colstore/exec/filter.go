@@ -236,6 +236,7 @@ const (
 	probeNot uint8 = iota
 	probeMay
 	probeNone
+	probeBatchNone
 )
 
 func (p *pred) filterProbe() part.FilterProbe {
@@ -263,6 +264,11 @@ func (w *worker) filtersRuleOut(p *pred) bool {
 		return false
 	case probeNone:
 		return true
+	case probeBatchNone:
+		w.probed[p.probe] = probeNone
+		w.wordsByFilter++
+
+		return true
 	}
 	may, err := true, error(nil)
 	if p.kind == predAny {
@@ -280,6 +286,78 @@ func (w *worker) filtersRuleOut(p *pred) bool {
 	}
 
 	return !may
+}
+
+// probeBatchArgs probes unprobed single-column predStr leaves in args that
+// share a present non-constant string column in one MayContainProbesIn call
+// per column, caching results in w.probed without counting unvisited misses.
+func (w *worker) probeBatchArgs(args []*pred) {
+	if w.shared != nil || w.b == nil || w.x.scanText || w.blockHasRest || len(args) < 2 {
+		return
+	}
+	var probesBuf [16]part.FilterProbe
+	var idxBuf [16]int
+	var outBuf [16]bool
+	var done uint64
+	for i, a := range args {
+		if i < 64 && done&(1<<i) != 0 {
+			continue
+		}
+		if a.kind != predStr || a.probe == 0 || w.probed[a.probe] != probeNot {
+			continue
+		}
+		if !w.pathOK[a.path] {
+			continue
+		}
+		ref := w.ref(a.path, vec.KindString)
+		if ref == nil || ref.Const() {
+			continue
+		}
+		fp0 := a.filterProbe()
+		if fp0.Empty() {
+			continue
+		}
+		path := a.path
+		probes := append(probesBuf[:0], fp0)
+		ids := append(idxBuf[:0], a.probe)
+		if i < 64 {
+			done |= 1 << i
+		}
+		for j := i + 1; j < len(args) && len(probes) < len(probesBuf); j++ {
+			b := args[j]
+			if b.kind != predStr || b.path != path || b.probe == 0 || w.probed[b.probe] != probeNot {
+				continue
+			}
+			fp := b.filterProbe()
+			if fp.Empty() {
+				continue
+			}
+			if j < 64 {
+				done |= 1 << j
+			}
+			probes = append(probes, fp)
+			ids = append(ids, b.probe)
+		}
+		if len(probes) < 2 {
+			continue
+		}
+		out := outBuf[:len(probes)]
+		if err := w.b.MayContainProbesIn(w.pathID[path], vec.KindString, probes, out); err != nil {
+			w.fault = err
+			for _, id := range ids {
+				w.probed[id] = probeMay
+			}
+
+			continue
+		}
+		for k, id := range ids {
+			if out[k] {
+				w.probed[id] = probeMay
+			} else {
+				w.probed[id] = probeBatchNone
+			}
+		}
+	}
 }
 
 func (w *worker) excludedBitmap() vec.Bitmap {
@@ -335,8 +413,23 @@ func (w *worker) anyMayHold(p *pred) (bool, error) {
 
 // decide settles a filter node from the block's column directory and
 // token filters alone: constant values, integer bounds, absent columns and
-// tokens that no string of a column holds.
+// tokens that no string of a column holds. Verdicts are cached per node for
+// the open block.
 func (w *worker) decide(p *pred) verdict {
+	if w.shared == nil && p.id > 0 {
+		if cached := w.decided[p.id]; cached != 0 {
+			return verdict(cached - 1)
+		}
+		v := w.decideUncached(p)
+		w.decided[p.id] = uint8(v) + 1
+
+		return v
+	}
+
+	return w.decideUncached(p)
+}
+
+func (w *worker) decideUncached(p *pred) verdict {
 	// The block of a range scan comes without a column directory.
 	if w.shared != nil && p.kind >= predStrEq {
 		return some
@@ -559,6 +652,7 @@ func (w *worker) decidePath(path int, kinds uint8) verdict {
 // beside those that pass every row of the open block, and how many of them
 // the block leaves open.
 func (w *worker) settled(p *pred) (need, open int) {
+	w.probeBatchArgs(p.args)
 	need = p.need
 	for _, a := range p.args {
 		switch w.decide(a) {
@@ -582,6 +676,9 @@ func (w *worker) evalAtLeast(p *pred, depth int) (verdict, error) {
 		return all, nil
 	case open < need:
 		return none, nil
+	}
+	if v, ok, err := w.evalDictEntry(p, depth); ok || err != nil {
+		return v, err
 	}
 	counts := w.mask(depth)
 	clear(counts)
@@ -664,6 +761,9 @@ func (w *worker) decideWithin(p *pred) verdict {
 func (w *worker) evalWithin(p *pred, depth int) (verdict, error) {
 	if !w.has(p.path, vec.KindString) {
 		return none, nil
+	}
+	if v, ok, err := w.evalDictEntry(p, depth); ok || err != nil {
+		return v, err
 	}
 	v, err := w.settle(p.args[0], depth)
 	if err != nil || v == all {
@@ -1440,6 +1540,11 @@ func (w *worker) evalAnd(p *pred, depth int, have bool) (verdict, error) {
 			return none, nil
 		}
 	}
+	if !have {
+		if v, ok, err := w.evalDictEntry(p, depth); ok || err != nil {
+			return v, err
+		}
+	}
 	acc, next := &w.sels[depth], &w.sels[depth+1]
 	var done uint64
 	if !w.blockHasRest {
@@ -1453,6 +1558,11 @@ func (w *worker) evalAnd(p *pred, depth int, have bool) (verdict, error) {
 				return none, nil
 			}
 			have = true
+		}
+		var empty bool
+		done, have, empty, err = w.andDictEntries(p, depth, have, done)
+		if err != nil || empty {
+			return none, err
 		}
 	}
 	// The words that the block lists go first: their lists cost no text, and
@@ -2708,6 +2818,9 @@ func (w *worker) evalOr(p *pred, depth int) (verdict, error) {
 		if w.decide(a) == all {
 			return all, nil
 		}
+	}
+	if v, ok, err := w.evalDictEntry(p, depth); ok || err != nil {
+		return v, err
 	}
 	acc, next := &w.sels[depth], &w.sels[depth+1]
 	have := false
