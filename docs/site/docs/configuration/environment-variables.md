@@ -107,6 +107,8 @@ lynxdb query 'source=main level=ERROR | stats count() by host'
 | `LYNXDB_TLS_CERT_FILE` | `tls.cert_file` | empty |
 | `LYNXDB_TLS_KEY_FILE` | `tls.key_file` | empty |
 | `LYNXDB_AUTH_ENABLED` | `auth.enabled` | `false` |
+| `LYNXDB_AUTH_ROOT_KEY` (`LYNXDB_ROOT_KEY`) | `auth.root_key` | empty |
+| `LYNXDB_AUTH_ROOT_KEY_FILE` (`LYNXDB_ROOT_KEY_FILE`) | `auth.root_key_file` | empty |
 
 ### Syslog
 

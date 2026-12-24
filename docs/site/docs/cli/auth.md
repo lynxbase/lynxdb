@@ -52,7 +52,7 @@ lynxdb auth <subcommand>
 ### auth create
 
 ```
-lynxdb auth create --name <name> [--scope <scope>] [--expires <duration>] [--description <text>]
+lynxdb auth create --name <name> [--scope <scope>] [--expires <duration>] [--description <text>] [--indexes <patterns>] [--read-indexes <patterns>] [--write-indexes <patterns>]
 ```
 
 | Flag | Default | Description |
@@ -61,6 +61,9 @@ lynxdb auth create --name <name> [--scope <scope>] [--expires <duration>] [--des
 | `--scope` | `full` | `ingest`, `query`, `admin` or `full` |
 | `--expires` | `never` | Lifetime: `30d`, `12w`, `1y`, or a Go duration such as `720h` |
 | `--description` | | Free text |
+| `--indexes` | | Index glob allowlist (`*` wildcards); sets read for `query`, write for `ingest`, both for `admin`/`full` |
+| `--read-indexes` | | Explicit read index glob allowlist (comma-separated or repeated) |
+| `--write-indexes` | | Explicit write index glob allowlist (comma-separated or repeated; `system.*` is rejected) |
 
 | Scope | Allows |
 |-------|--------|
@@ -110,7 +113,7 @@ lynxdb auth list
 
 **Alias:** `ls`
 
-Lists keys with ID, name, scope, expiry, last use and age. The root key shows as `[root]`, and the summary counts keys that expire within 30 days.
+Lists keys with ID, name, scope, index allowlist, concurrency cap, expiry, last use and age. The root key shows as `[root]`, unrestricted keys show `*` in the `INDEXES` column, and the summary counts keys that expire within 30 days.
 
 ```
 ┌─────────────────┬─────────┬────────┬────────────┬───────────┬──────────┐

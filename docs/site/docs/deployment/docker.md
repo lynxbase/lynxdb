@@ -51,20 +51,23 @@ With an empty data directory the server keeps its indexes in a temporary directo
 
 ### Persistent, with TLS and auth
 
+Mount a root key secret file and point `LYNXDB_AUTH_ROOT_KEY_FILE` (or `LYNXDB_ROOT_KEY_FILE`) at it so the server stores your key on first start without printing credentials to container logs:
+
 ```bash
 docker run -d --name lynxdb -p 3100:3100 \
   -v lynxdb-data:/data \
   -v /srv/lynxdb/tls:/tls:ro \
+  -v /srv/lynxdb/root-key:/run/secrets/lynxdb_root_key:ro \
   -e LYNXDB_LISTEN=0.0.0.0:3100 \
   -e LYNXDB_DATA_DIR=/data \
   -e LYNXDB_RETENTION=30d \
+  -e LYNXDB_AUTH_ENABLED=true \
+  -e LYNXDB_AUTH_ROOT_KEY_FILE=/run/secrets/lynxdb_root_key \
   ghcr.io/lynxbase/lynxdb:latest server \
-    --tls-cert /tls/server.crt --tls-key /tls/server.key --auth
-
-docker logs lynxdb 2>&1 | grep -A2 'Generated root key'
+    --tls-cert /tls/server.crt --tls-key /tls/server.key
 ```
 
-The root key is printed once, on the first start with an empty key store; the keys are stored in the volume under `/data/auth`.
+The secret file holds a root key in `lynx_rk_<12 alnum>_<32 alnum>` format (a single trailing newline is ignored). Keys are stored as SHA-256 digests in the volume under `/data/auth`. If `LYNXDB_AUTH_ROOT_KEY_FILE` and `LYNXDB_AUTH_ROOT_KEY` are omitted, the first start with an empty key store generates a root key and prints it once to stderr.
 
 ### With a config file
 

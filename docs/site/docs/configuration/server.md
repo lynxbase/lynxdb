@@ -47,8 +47,10 @@ lynxdb server --tls-cert /etc/lynxdb/tls/server.crt --tls-key /etc/lynxdb/tls/se
 | Key | Flag | Env var | Default |
 |-----|------|---------|---------|
 | `auth.enabled` | `--auth` | `LYNXDB_AUTH_ENABLED` | `false` |
+| `auth.root_key` | none | `LYNXDB_AUTH_ROOT_KEY` (`LYNXDB_ROOT_KEY`) | empty |
+| `auth.root_key_file` | `--auth-root-key-file` | `LYNXDB_AUTH_ROOT_KEY_FILE` (`LYNXDB_ROOT_KEY_FILE`) | empty |
 
-With auth on, API routes under `/api/` require an API key. Keys are stored in `<data_dir>/auth/`, so auth needs a `data_dir`: with an empty one the server refuses to start. `GET /api/v1/config` reports `auth.enabled: true` whether auth came from the flag, the environment or the file. On the first start with no keys, the server generates a root key and prints it once to stderr. Manage keys with `lynxdb auth create`, `list`, `revoke` and `rotate-root`, which take the root key; scopes are `ingest`, `query`, `admin` and `full`.
+With auth on, API routes under `/api/` require an API key. Keys are stored in `<data_dir>/auth/`, so auth needs a `data_dir`: with an empty one the server refuses to start. `GET /api/v1/config` reports `auth.enabled: true` and redacts `auth.root_key` to `****` (showing only the path for `auth.root_key_file`). On the first start with no keys, the server imports the key from `auth.root_key` or `auth.root_key_file` without printing it, or generates and prints a root key to stderr when neither is set. `auth.root_key` and `auth.root_key_file` are mutually exclusive. Manage keys with `lynxdb auth create`, `list`, `revoke` and `rotate-root`, which take the root key; scopes are `ingest`, `query`, `admin` and `full` with optional index glob allowlists.
 
 See [TLS and Authentication](../deployment/tls-auth.md) for the request schemes, the routes that stay open, and the client setup.
 
@@ -74,6 +76,7 @@ Every flag of `lynxdb server`, with the config key it sets:
 | `--tls` | `tls.enabled` |
 | `--tls-cert`, `--tls-key` | `tls.cert_file`, `tls.key_file` |
 | `--auth` | `auth.enabled` |
+| `--auth-root-key-file` | `auth.root_key_file` |
 | `--syslog <addr>` | `syslog.udp` and `syslog.tcp` (port `5514` when omitted) |
 | `--syslog-udp`, `--syslog-tcp` | `syslog.udp`, `syslog.tcp` |
 | `--syslog-tls` | `syslog.tls` (TCP port `6514` when omitted) |
