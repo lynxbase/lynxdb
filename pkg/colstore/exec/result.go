@@ -116,6 +116,9 @@ type Result struct {
 	Columns    []Column
 	Rows       int
 	Stats      Stats
+	// RestResolved names fields that were resolved from _rest overflow columns
+	// during execution, sorted without repeats.
+	RestResolved []string
 }
 
 // RetainedBytes returns the heap capacity, in bytes, retained by the result's

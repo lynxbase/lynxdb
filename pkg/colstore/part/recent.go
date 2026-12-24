@@ -774,7 +774,7 @@ func (rt *recentTracker) observeBatch(w *Writer, b *shred.Batch, blockIdx int32,
 		}
 		pathID := w.pathID(c.Path)
 		var sp *sharedPlan
-		if c.Kind == vec.KindString && len(c.Ends) == 0 {
+		if c.Kind == vec.KindString && !c.HasPayloads() {
 			sp = w.sharedPlan(c.Path)
 			if sp == nil || !sp.merged || len(sp.block) != c.Count {
 				return errShared

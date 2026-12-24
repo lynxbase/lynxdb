@@ -31,7 +31,7 @@ type interleaveScratch struct {
 	// the marks in the words before each, and lens the lengths of payloads.
 	present []uint64
 	before  []uint32
-	lens    []uint32
+	lens    []uint64
 }
 
 // Interleave appends to b one row at a time from runs in the order that
@@ -156,7 +156,7 @@ func (b *Batch) interleaveColumn(out *Column, cols []*Column, runs []Run, base, 
 	case vec.KindFloat:
 		out.Floats = slices.Grow(out.Floats, total)[:start+total]
 	case vec.KindString, vec.KindVariant:
-		g.lens = append(g.lens[:0], make([]uint32, total)...)
+		g.lens = append(g.lens[:0], make([]uint64, total)...)
 	}
 	for ri, c := range cols {
 		if c == nil || g.taken[ri] == 0 {
@@ -175,16 +175,31 @@ func (b *Batch) interleaveColumn(out *Column, cols []*Column, runs []Run, base, 
 			case vec.KindFloat:
 				out.Floats[i] = c.Floats[v]
 			case vec.KindString, vec.KindVariant:
-				g.lens[i-start] = c.Ends[v] - c.start(v)
+				g.lens[i-start] = c.End(v) - c.start(v)
 			}
 		}
 	}
 	if out.Kind == vec.KindString || out.Kind == vec.KindVariant {
-		end := uint32(len(out.Data))
-		out.Ends = slices.Grow(out.Ends, total)
+		end := uint64(len(out.Data))
+		var addBytes uint64
 		for _, l := range g.lens {
-			end += l
-			out.Ends = append(out.Ends, end)
+			addBytes += l
+		}
+		if out.Ends64 == nil && end+addBytes <= ends64Threshold {
+			out.Ends = slices.Grow(out.Ends, total)
+			for _, l := range g.lens {
+				end += l
+				out.Ends = append(out.Ends, uint32(end))
+			}
+		} else {
+			if out.Ends64 == nil {
+				out.promoteEnds()
+			}
+			out.Ends64 = slices.Grow(out.Ends64, total)
+			for _, l := range g.lens {
+				end += l
+				out.Ends64 = append(out.Ends64, end)
+			}
 		}
 		data := len(out.Data)
 		out.Data = slices.Grow(out.Data, int(end)-data)[:end]
@@ -197,7 +212,7 @@ func (b *Batch) interleaveColumn(out *Column, cols []*Column, runs []Run, base, 
 			at := g.at[g.starts[ri]:]
 			for v := first; v < last; v++ {
 				i := start + rank(at[c.Row(v)-from])
-				copy(out.Data[out.start(i):out.Ends[i]], c.Bytes(v))
+				copy(out.Data[out.start(i):out.End(i)], c.Bytes(v))
 			}
 		}
 	}

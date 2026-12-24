@@ -393,10 +393,7 @@ func (p *Part) walkGroupWordIndex(c *ColumnUsage, blockIdx int, ref *ColumnRef) 
 		wordSecBytes := (words + 1) / 2
 		bucketsBytes := ((words + wordBucket - 1) / wordBucket) * 4
 		secTableStart := wordBytes + words*wordEntry + wordSecBytes + bucketsBytes
-		summaryBytes := 0
-		if flags&flagIndexSummary != 0 {
-			summaryBytes = unlistedSummarySize
-		}
+		summaryBytes := summaryBytesForFlags(flags)
 		secTable := dirBuf[secTableStart : len(dirBuf)-indexTrailer-summaryBytes]
 		nListSecs := int(secTable[0])
 		totalSecs := nListSecs

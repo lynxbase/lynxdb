@@ -472,6 +472,9 @@ func (db *DB) openAt(index, dirName string) (*colstore.Store, Settings, error) {
 		}
 	}
 	opts := settings.options(db.cfg.Store)
+	if opts.Logger == nil {
+		opts.Logger = db.logger()
+	}
 	opts.StoreID = index
 	if db.cfg.MinPendingWALSeq != nil {
 		idxName := index
@@ -1084,6 +1087,9 @@ func (db *DB) AppendRowsWithSeq(ctx context.Context, index string, lines []byte,
 	var indexID string
 	defer func() { db.finishCreate(index, s, settings, indexID) }()
 	opts := settings.options(db.cfg.Store)
+	if opts.Logger == nil {
+		opts.Logger = db.logger()
+	}
 	rest, skipped := opts.FirstRow(lines, at, in)
 	if len(rest) == 0 {
 		return skipped, nil
@@ -1129,6 +1135,9 @@ func (db *DB) AppendBatchWithSeq(ctx context.Context, index string, b *shred.Bat
 	var indexID string
 	defer func() { db.finishCreate(index, s, settings, indexID) }()
 	opts := settings.options(db.cfg.Store)
+	if opts.Logger == nil {
+		opts.Logger = db.logger()
+	}
 	rows := min(b.Rows, len(b.Times))
 	live, expired := opts.CountLiveRows(b.Times[:rows], since)
 	if live == 0 {
@@ -1293,6 +1302,9 @@ func (db *DB) LoadWithStats(ctx context.Context, index string, since int64, core
 	var indexID string
 	defer func() { db.finishCreate(index, s, settings, indexID) }()
 	opts := settings.options(db.cfg.Store)
+	if opts.Logger == nil {
+		opts.Logger = db.logger()
+	}
 	s, settings, indexID, err = db.create(index, settings, func(dir string) (bool, error) {
 		staged, err := colstore.OpenStore(dir, opts)
 		if err != nil {
@@ -1383,6 +1395,21 @@ func (db *DB) all() []*colstore.Store {
 	return out
 }
 
+// MaxColumns returns the configured per-batch column limit of index, or
+// shred.DefaultMaxColumns when the index is not open.
+func (db *DB) MaxColumns(index string) int {
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+	if s, ok := db.settings[index]; ok {
+		return s.EffectiveMaxColumns()
+	}
+	if db.cfg.Store.MaxColumns > 0 {
+		return db.cfg.Store.MaxColumns
+	}
+
+	return shred.DefaultMaxColumns
+}
+
 // Snapshot returns the events that an index holds now, for the caller to
 // release.
 func (db *DB) Snapshot(name string) (*colstore.Snapshot, bool) {
@@ -1429,9 +1456,18 @@ type queryTables struct {
 	missingCold map[string][]manifest.PartEntry
 	coldDir     string
 	names       func() []string
+	maxColumns  func(string) int
 }
 
 func (t queryTables) Names() []string { return t.names() }
+
+func (t queryTables) MaxColumns(name string) int {
+	if t.maxColumns != nil {
+		return t.maxColumns(name)
+	}
+
+	return shred.DefaultMaxColumns
+}
 
 func (t queryTables) Snapshot(name string) (*colstore.Snapshot, bool) {
 	s := t.parts[name]
@@ -1482,8 +1518,9 @@ func (db *DB) pinSource(ctx context.Context, name string) (*colstore.Snapshot, [
 
 func (db *DB) querySources(ctx context.Context, plan *ir.Plan, defaultSource string) (out queryTables, err error) {
 	tables := queryTables{
-		parts:   make(map[string]*colstore.Snapshot),
-		coldDir: db.cfg.ColdLocalDir,
+		parts:      make(map[string]*colstore.Snapshot),
+		coldDir:    db.cfg.ColdLocalDir,
+		maxColumns: db.MaxColumns,
 		names: sync.OnceValue(func() []string {
 			// A wildcard must not silently return incomplete results.
 			names := db.Names()

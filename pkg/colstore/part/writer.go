@@ -146,6 +146,7 @@ type Writer struct {
 	blockSharedWord     sharedWordLoc
 	hasGroupWordIndex   bool
 	hasSharedWordIndex  bool
+	hasWordSummaryExt   bool
 	hasPageFilter       bool
 	hasSharedResidual   bool
 	hasStringBounds     bool
@@ -555,6 +556,7 @@ func (w *Writer) Reset(out io.Writer, opts Options) {
 	w.sharedWords = w.sharedWords[:0]
 	w.hasGroupWordIndex = false
 	w.hasSharedWordIndex = false
+	w.hasWordSummaryExt = false
 	w.hasPageFilter = false
 	w.hasSharedResidual = false
 	w.hasStringBounds = false
@@ -1915,7 +1917,7 @@ func (w *Writer) appendFlat(slot int, c *shred.Column, stride, lenOutliers int) 
 		w.ints = append(w.ints, int64(len(c.Bytes(i))))
 	}
 	w.block = appendInts(w.block, w.ints, &w.blobs, &w.e)
-	data := c.Data[:c.Ends[c.Count-1]]
+	data := c.Data[:c.DataEnd()]
 	w.valuesPaged = false
 	// Values that repeat are left to the general codec, which finds the
 	// repeats; packing cannot.
@@ -2665,6 +2667,9 @@ func (w *Writer) Close() error {
 	}
 	if w.hasSharedWordIndex {
 		incompatFlags |= IncompatSharedWordIndex
+	}
+	if w.hasWordSummaryExt {
+		incompatFlags |= IncompatWordSummaryExt
 	}
 	if w.hasPageFilter {
 		incompatFlags |= IncompatPageFilter

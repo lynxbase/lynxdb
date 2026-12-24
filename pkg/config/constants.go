@@ -278,6 +278,12 @@ const (
 	// LYNXDB_STORAGE_NGRAM_FILTER gives the blocks of new indexes bounded 4-gram filters for substring searches.
 	// YAML key: storage.ngram_filter. Default: true.
 	LYNXDB_STORAGE_NGRAM_FILTER = "LYNXDB_STORAGE_NGRAM_FILTER"
+	// LYNXDB_STORAGE_MAX_COLUMNS bounds the physical columns per batch (256..65536).
+	// YAML key: storage.max_columns. Default: 8192.
+	LYNXDB_STORAGE_MAX_COLUMNS = "LYNXDB_STORAGE_MAX_COLUMNS"
+	// LYNXDB_STORAGE_FOLD_INDEXED_ATTRIBUTES folds numbered-array keys into KindVariant arrays.
+	// YAML key: storage.fold_indexed_attributes. Default: false.
+	LYNXDB_STORAGE_FOLD_INDEXED_ATTRIBUTES = "LYNXDB_STORAGE_FOLD_INDEXED_ATTRIBUTES"
 	// LYNXDB_STORAGE_OBJECT_STORE_ACCESS_KEY_ID sets the static S3 access key ID.
 	// YAML key: storage.object_store.access_key_id. Default: "".
 	LYNXDB_STORAGE_OBJECT_STORE_ACCESS_KEY_ID = "LYNXDB_STORAGE_OBJECT_STORE_ACCESS_KEY_ID"

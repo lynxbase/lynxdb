@@ -156,6 +156,9 @@ func (s *StorageConfig) validate(dataDir string, queryTimeout time.Duration) err
 	if s.FlushInterval < 0 {
 		return validationErr("storage", "flush_interval", s.FlushInterval.String(), "must not be negative")
 	}
+	if s.MaxColumns != 0 && (s.MaxColumns < 256 || s.MaxColumns > 65536) {
+		return validationErr("storage", "max_columns", fmt.Sprintf("%d", s.MaxColumns), "must be between 256 and 65536 (or 0 for default 8192)")
+	}
 	for _, f := range s.TimeFields {
 		if f == "" {
 			return validationErr("storage", "time_fields", strings.Join(s.TimeFields, ","), "must not name an empty field")

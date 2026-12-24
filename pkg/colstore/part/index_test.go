@@ -583,12 +583,20 @@ func TestUnlistedSummary(t *testing.T) {
 	for _, w := range words {
 		s.Add([]byte(w))
 	}
-	var raw [unlistedSummarySize]byte
+	var raw [unlistedSummaryFullSize]byte
 	s.put(raw[:])
 	var rt UnlistedSummary
 	rt.readFrom(raw[:])
 	if rt != s {
 		t.Fatal("UnlistedSummary roundtrip mismatch")
+	}
+	// Legacy 80-byte summary reads back base fields and saturates extended fields.
+	var legacyRaw [unlistedSummarySize]byte
+	s.put(legacyRaw[:])
+	var legacyRT UnlistedSummary
+	legacyRT.readFrom(legacyRaw[:])
+	if legacyRT.lenMask != s.lenMask || legacyRT.anyChar != s.anyChar || legacyRT.lastChar != ^uint64(0) {
+		t.Fatal("legacy 80-byte UnlistedSummary read mismatch")
 	}
 	// Every prefix of every added word must match (zero false negatives).
 	for _, w := range words {
@@ -1796,10 +1804,7 @@ func convertToLegacyInlinePart(t *testing.T, raw []byte, keepCompatIndexDirLen b
 				wordSecBytes := (words + 1) / 2
 				bucketsBytes := ((words + wordBucket - 1) / wordBucket) * 4
 				secTableStart := wordBytes + words*wordEntry + wordSecBytes + bucketsBytes
-				summaryBytes := 0
-				if flags&flagIndexSummary != 0 {
-					summaryBytes = unlistedSummarySize
-				}
+				summaryBytes := summaryBytesForFlags(flags)
 				secTableEnd := len(origDir) - indexTrailer - summaryBytes
 				legacyDir = append(legacyDir, origDir[:secTableStart]...)
 				legacySecStart := len(legacyDir)

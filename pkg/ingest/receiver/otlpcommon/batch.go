@@ -51,6 +51,9 @@ type MapOptions struct {
 	Router               *Router
 	HeaderIndex          string
 	MaxIndexesPerRequest int
+	// FoldIndexedAttributes folds flattened numbered-array attribute keys
+	// (such as OpenInference llm.input_messages.0.*) into KindVariant arrays.
+	FoldIndexedAttributes bool
 	// AuthorizeIndex, when non-nil, checks whether the caller may write to a
 	// resolved destination index (extension hook for index-scoped API keys, #175).
 	// Unauthorized resources are rejected in PartialSuccess.
@@ -179,6 +182,7 @@ type batchMapper struct {
 
 	resEntries []resEntry
 	resBuf     []byte
+	folder     shred.IndexedFolder
 }
 
 var mapperPool = sync.Pool{
@@ -258,6 +262,11 @@ func putMapper(m *batchMapper) {
 	clear(m.nestedHints)
 	m.nestedHints = m.nestedHints[:0]
 	m.nestedIdx = 0
+	if m.folder.Retained() > maxPooledScratchBytes {
+		m.folder = shred.IndexedFolder{}
+	} else {
+		m.folder.Reset()
+	}
 	clear(m.resEntries)
 	m.resEntries = m.resEntries[:0]
 	mapperPool.Put(m)
@@ -611,7 +620,7 @@ func MapLogsToBatchesWithOptions(dst []IndexBatch, resourceLogs []*logspb.Resour
 				source, host = m.resolveResource(batch, resAttrs)
 				resResolvedBatch = batch
 			}
-			m.appendScopeRecords(t, batch, records[first:], source, host, scopeName, scopeVersion, now, &stats)
+			m.appendScopeRecords(t, batch, records[first:], source, host, scopeName, scopeVersion, now, opts.FoldIndexedAttributes || opts.Shred.FoldIndexedAttributes, &stats)
 		}
 	}
 
@@ -674,7 +683,7 @@ func lookupFieldCold(b *shred.Batch, name string) *shred.Field {
 // appendScopeRecords encodes records into batch with all cached *shred.Field
 // pointers and counters held in local variables to keep the per-record loop
 // compact and register-resident.
-func (m *batchMapper) appendScopeRecords(t *batchTarget, batch *shred.Batch, records []*logspb.LogRecord, source, host, scopeName, scopeVersion string, now int64, stats *MapStats) {
+func (m *batchMapper) appendScopeRecords(t *batchTarget, batch *shred.Batch, records []*logspb.LogRecord, source, host, scopeName, scopeVersion string, now int64, fold bool, stats *MapStats) {
 	var (
 		startRow      = t.row
 		row           = t.row
@@ -714,11 +723,28 @@ func (m *batchMapper) appendScopeRecords(t *batchTarget, batch *shred.Batch, rec
 
 		var err error
 		m.nestedIdx = 0
+		if fold {
+			m.folder.Reset()
+		}
 		// 1. Emit LogRecord.Attributes first so explicit OTel attributes take
 		// precedence over KvlistValue body members sharing the same path.
 		for ai, attr := range rec.Attributes {
 			if attr == nil {
 				continue
+			}
+			if fold {
+				if prefix, arrIdx, suffix, ok := shred.SplitIndexedPath(attr.Key); ok {
+					m.variantBuf, err = m.appendVariantAnyValue(m.variantBuf[:0], attr.Value, 0)
+					if err != nil {
+						break
+					}
+					m.folder.Add(prefix, arrIdx, suffix, m.variantBuf)
+					if trackAttrs {
+						m.addAttrKeyStr(prefix)
+					}
+
+					continue
+				}
 			}
 			var n int
 			n, err = m.emitTopAttr(batch, row, ai, attr.Key, attr.Value, trackAttrs)
@@ -726,6 +752,9 @@ func (m *batchMapper) appendScopeRecords(t *batchTarget, batch *shred.Batch, rec
 				break
 			}
 			rowBytes += n
+		}
+		if err == nil && fold && m.folder.HasEntries() {
+			rowBytes += m.folder.FlushToBatch(batch, row)
 		}
 
 		// 2. Emit LogRecord.Body (omitting _raw when body is nil, "", or KvlistValue).
@@ -742,6 +771,9 @@ func (m *batchMapper) appendScopeRecords(t *batchTarget, batch *shred.Batch, rec
 		}
 
 		if err != nil {
+			if fold {
+				m.folder.Reset()
+			}
 			batch.RollbackRow(row)
 			invalidCount++
 			continue

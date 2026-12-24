@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore"
+	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
 	"github.com/lynxbase/lynxdb/pkg/colstore/wal"
 	"github.com/lynxbase/lynxdb/pkg/ingest/limits"
 	"github.com/lynxbase/lynxdb/pkg/ingest/receiver/otlpcommon"
@@ -49,6 +50,11 @@ type Config struct {
 	// MaxIndexesPerRequest caps distinct destination indexes per single OTLP
 	// request; 0 uses otlpcommon.DefaultMaxIndexesPerRequest (64).
 	MaxIndexesPerRequest int
+	// MaxColumns bounds physical columns per batch (0 uses shred.DefaultMaxColumns).
+	MaxColumns int
+	// FoldIndexedAttributes folds flattened numbered-array attribute keys into
+	// KindVariant arrays.
+	FoldIndexedAttributes bool
 	// AuthorizeIndex, when non-nil, checks whether the request context may write
 	// to the resolved destination index (extension hook for index-scoped API keys, #175).
 	AuthorizeIndex func(ctx context.Context, index string) bool
@@ -213,9 +219,14 @@ func (r *Receiver) handleLogs(w http.ResponseWriter, req *http.Request) {
 	}
 	var batchBuf [1]otlpcommon.IndexBatch
 	mapOpts := otlpcommon.MapOptions{
-		Router:               router,
-		HeaderIndex:          headerIdx,
-		MaxIndexesPerRequest: r.cfg.MaxIndexesPerRequest,
+		Shred: shred.Options{
+			MaxColumns:            r.cfg.MaxColumns,
+			FoldIndexedAttributes: r.cfg.FoldIndexedAttributes,
+		},
+		Router:                router,
+		HeaderIndex:           headerIdx,
+		MaxIndexesPerRequest:  r.cfg.MaxIndexesPerRequest,
+		FoldIndexedAttributes: r.cfg.FoldIndexedAttributes,
 	}
 	if headerIdx == "" && r.cfg.AuthorizeIndex != nil {
 		ctx := req.Context()

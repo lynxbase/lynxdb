@@ -312,12 +312,12 @@ func appendWordDirTail(out []byte, dirBase int, listsSection []byte, wordsBytes,
 	if complete {
 		groupsWord |= flagIndexComplete
 	} else {
-		var sumBuf [unlistedSummarySize]byte
+		var sumBuf [unlistedSummaryFullSize]byte
 		if summary != nil {
 			summary.put(sumBuf[:])
 		}
 		out = append(out, sumBuf[:]...)
-		groupsWord |= flagIndexSummary
+		groupsWord |= flagIndexSummary | flagIndexSummaryExt
 	}
 	out = binary.LittleEndian.AppendUint32(out, uint32(numWords))
 	out = binary.LittleEndian.AppendUint32(out, uint32(len(listsSection)))
@@ -368,7 +368,7 @@ func (w *Writer) appendWordDirectory(c *indexColumn, section []byte, byWord []in
 	}
 	ix.buckets = buckets
 	complete := !c.hasOverflow && len(byWord) == c.keysTo-c.keysFrom
-	// When !complete, passing nil summary reserves 80 zero bytes that
+	// When !complete, passing nil summary reserves 120 zero bytes that
 	// fillUnlistedSummary populates once the winning index is chosen.
 	out = appendWordDirTail(out, from, section, words, len(byWord), universe, groups, complete, nil, wordSec, buckets, secDescs, numListSecs)
 	ix.index = out

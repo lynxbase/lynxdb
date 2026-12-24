@@ -49,6 +49,21 @@ const (
 	prefixRange
 )
 
+// patWordEntry caches the open block's WordIndex pattern match word IDs
+// (sliced from scratch.patIDs[from:to]) for one probe.
+type patWordEntry struct {
+	state uint8
+	from  int32
+	to    int32
+}
+
+const (
+	patUnknown uint8 = iota
+	patFallback
+	patEmpty
+	patMatched
+)
+
 // sharedWordEntry caches the open block's shared small-column WordIndex lookup
 // for one predAny probe.
 type sharedWordEntry struct {
@@ -63,6 +78,7 @@ const (
 	sharedAbsent
 	sharedAll
 	sharedRange
+	sharedWords
 )
 
 // scratch is the memory a worker keeps between queries.
@@ -77,6 +93,8 @@ type scratch struct {
 	probed   []uint8
 	wordAt   []int32
 	prefixAt []prefixEntry
+	patAt    []patWordEntry
+	patIDs   []int
 	sharedAt []sharedWordEntry
 	// entryCols holds, per path, the codes of the dictionary of the open
 	// block's string column there, read without its entries when
@@ -190,6 +208,7 @@ type scratch struct {
 	anyMask          []uint8
 	verdictWordCache *[1024]verdictWordSlot
 	verdictCacheGen  uint64
+	restCache        []restCacheEntry
 }
 
 // worker is the state one scan goroutine owns for one query.
@@ -219,6 +238,10 @@ type worker struct {
 	// place is the place in the table of the first row that the worker sees
 	// of the open block, for plans that locate rows.
 	place int64
+	// blockHasRest is set while the open block holds a _rest overflow column.
+	// restHit is allocated lazily only when a worker resolves a field from _rest.
+	blockHasRest bool
+	restHit      *[]bool
 
 	blocks, matched, undecoded int64
 	partialCount               bool
@@ -263,6 +286,8 @@ func newWorker(x *execution) *worker {
 	s.probed = fit(s.probed, q.probes+1)
 	s.wordAt = fit(s.wordAt, q.probes+1)
 	s.prefixAt = fit(s.prefixAt, q.probes+1)
+	s.patAt = fit(s.patAt, q.probes+1)
+	s.patIDs = s.patIDs[:0]
 	s.sharedAt = fit(s.sharedAt, q.probes+1)
 	s.anyProbe, s.anyMayOK = fit(s.anyProbe, q.probes+1), fit(s.anyMayOK, q.probes+1)
 	clear(s.anyMayOK)
@@ -459,6 +484,11 @@ func (w *worker) held() int {
 	for i := range w.outs {
 		n += w.outs[i].held()
 	}
+	if len(w.restCache) > 0 {
+		for i := range w.restCache {
+			n += w.restCache[i].held()
+		}
+	}
 	for i := range w.sels {
 		n += used(w.sels[i].mask) + 4*used(w.sels[i].list) + 8*used(w.sels[i].bits)
 	}
@@ -470,7 +500,7 @@ func (w *worker) held() int {
 		n += 8*used(w.anyProbe[i].OwnMask) + int(unsafe.Sizeof((*part.ColumnRef)(nil)))*used(w.anyProbe[i].OwnRefs)
 	}
 	n += 8*used(w.partExcluded) + 4*used(w.excludedIDs)
-	n += 4*cap(w.cands) + 4*cap(w.other) + w.candText.Retained() + 4*used(w.dictRemap) + 4*used(w.dictHT) +
+	n += 4*cap(w.cands) + 4*cap(w.other) + int(unsafe.Sizeof(int(0)))*used(w.patIDs) + w.candText.Retained() + 4*used(w.dictRemap) + 4*used(w.dictHT) +
 		w.reState.HeldBytes() +
 		int(unsafe.Sizeof((*part.ColumnRef)(nil)))*used(w.anyRefs)
 
@@ -520,6 +550,8 @@ func (w *worker) open(p *part.Part, b *part.Block) {
 	clear(w.probed)
 	clear(w.wordAt)
 	clear(w.prefixAt)
+	clear(w.patAt)
+	w.patIDs = w.patIDs[:0]
 	clear(w.sharedAt)
 	clear(w.anyMayOK)
 	clear(w.entryColsOK)
@@ -527,13 +559,14 @@ func (w *worker) open(p *part.Part, b *part.Block) {
 	clear(w.seenOK)
 	clear(w.lensOK)
 	clear(w.codesOK)
+	w.blockHasRest = w.q.restPath >= 0 && w.pathOK[w.q.restPath] && w.ref(w.q.restPath, vec.KindVariant) != nil
 }
 
 // dictionary returns the dictionary of the open part whose codes the open
 // block stores in place of the strings at path, or nil when the block has
 // the strings themselves or none.
 func (w *worker) dictionary(path int) (*part.Dictionary, *part.ColumnRef) {
-	if w.shared != nil {
+	if w.shared != nil || w.blockHasRest {
 		return nil, nil
 	}
 	ref := w.ref(path, vec.KindString)
@@ -607,8 +640,17 @@ func (w *worker) ref(path int, kind vec.Kind) *part.ColumnRef {
 }
 
 // column decodes the block's column of kind at path once, and returns nil
-// when no row holds such a value.
+// when no row holds such a value. When the open block carries _rest overflow,
+// non-system columns transparently project matching _rest entries.
 func (w *worker) column(path int, kind vec.Kind) (*vec.Column, error) {
+	if w.blockHasRest && path != w.q.restPath && w.q.paths[path] != part.TimePath {
+		return w.restColumn(path, kind)
+	}
+
+	return w.nativeColumn(path, kind)
+}
+
+func (w *worker) nativeColumn(path int, kind vec.Kind) (*vec.Column, error) {
 	if w.shared != nil {
 		return w.sharedColumn(path, kind), nil
 	}
@@ -664,7 +706,7 @@ func (w *worker) useLengths(path int) bool {
 // when the column is absent, already decoded, lives in a shared window, or uses
 // an encoding DecodeLengths does not handle, so callers fall back cleanly.
 func (w *worker) stringLengths(path int) (*vec.Column, error) {
-	if w.shared != nil || w.b == nil {
+	if w.shared != nil || w.b == nil || w.blockHasRest {
 		return nil, nil
 	}
 	s := path*kindSlots + int(vec.KindString) - 1
@@ -1072,7 +1114,7 @@ func (w *worker) earlyWordMode(p *pred) earlyMode {
 			case none, all:
 				return earlySkip
 			}
-			if p.exact || p.prefixed {
+			if p.exact || p.prefixed || p.wordPat {
 				return earlyCounts
 			}
 
@@ -1100,7 +1142,7 @@ func countsWordsPred(p *pred) bool {
 	case predNot:
 		return countsWordsPred(p.args[0])
 	case predStr:
-		return p.exact || p.prefixed
+		return p.exact || p.prefixed || p.wordPat
 	case predAnd:
 		var word *pred
 		for _, a := range p.args {
@@ -1132,9 +1174,10 @@ func countsWordsPred(p *pred) bool {
 	return false
 }
 
-// looksUpWords reports whether p or a node under it looks up a word or prefix.
+// looksUpWords reports whether p or a node under it looks up a word, prefix, or
+// single-token word pattern.
 func looksUpWords(p *pred) bool {
-	if p.kind == predStr && (p.exact || p.prefixed) {
+	if p.kind == predStr && (p.exact || p.prefixed || p.wordPat) {
 		return true
 	}
 	for _, a := range p.args {

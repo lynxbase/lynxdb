@@ -27,7 +27,9 @@ type tokenTest struct {
 	re     *regexp.Regexp
 	auto   *automaton
 	reInfo *regexpInfo
+	reMeta *tokenRegexpMeta
 	fuzzy  *fuzzy
+	wp     WordPatternInfo
 	// anchor finds the bytes that every passing token holds; its needle is
 	// empty when the test names none.
 	anchor Pattern
@@ -330,7 +332,9 @@ func TokenRegexp(expr string) (Pattern, error) {
 	}
 	if !t.never {
 		t.reInfo = analyzeRegexp(tree)
+		t.reMeta = analyzeTokenRegexp(tree)
 	}
+	t.initWordPattern()
 
 	return Pattern{token: t}, nil
 }

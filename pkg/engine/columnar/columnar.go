@@ -21,6 +21,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/colstore/exec/irplan"
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
 	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
+	"github.com/lynxbase/lynxdb/pkg/colstore/variant"
 	"github.com/lynxbase/lynxdb/pkg/engine/physical"
 	"github.com/lynxbase/lynxdb/pkg/engine/pipeline"
 	"github.com/lynxbase/lynxdb/pkg/event"
@@ -142,6 +143,21 @@ func Run(ctx context.Context, plan *ir.Plan, tables Tables, opts Options) (*Resu
 	if root, err = r.push(prepareAggs(root), true); err != nil {
 		return nil, budget.Check(err)
 	}
+	for _, p := range r.ran {
+		if p == nil || p.table == nil || len(p.table.RestResolved) == 0 {
+			continue
+		}
+		maxCols := r.maxColumnsOf(r.opts.DefaultSource)
+		if p.maxColumns > 0 {
+			maxCols = p.maxColumns
+		}
+		for _, field := range p.table.RestResolved {
+			msg := fmt.Sprintf("field %s resolved from _rest overflow (max_columns=%d)", field, maxCols)
+			if !slices.Contains(warnings, msg) {
+				warnings = append(warnings, msg)
+			}
+		}
+	}
 	out := &Result{Warnings: warnings, incomplete: coldIncomplete}
 	applySkippedS3 := func() {
 		if tracker := colstore.SkippedS3TrackerFrom(r.ctx); tracker != nil && tracker.HasSkipped() {
@@ -208,10 +224,11 @@ type run struct {
 // or for a part whose rows the row operators take block by block the plan
 // that gives them and the rows of the tables it reads.
 type pushed struct {
-	table  *exec.Result
-	plan   exec.Node
-	snap   *colstore.Snapshot
-	schema ir.Schema
+	table      *exec.Result
+	plan       exec.Node
+	snap       *colstore.Snapshot
+	schema     ir.Schema
+	maxColumns int
 }
 
 func (r *run) release() {
@@ -387,7 +404,12 @@ func (r *run) columnar(n ir.Node, root bool) (*pushed, error) {
 		return nil, err
 	}
 
-	return &pushed{table: res, schema: n.Schema()}, nil
+	maxCols := shred.DefaultMaxColumns
+	if names, _ := r.sources(scan); len(names) > 0 {
+		maxCols = r.maxColumnsOf(names[0])
+	}
+
+	return &pushed{table: res, schema: n.Schema(), maxColumns: maxCols}, nil
 }
 
 // snapshot returns the rows of the tables that a scan reads, which stay
@@ -689,6 +711,7 @@ func (r *run) describe(src ir.Source) ([]map[string]event.Value, error) {
 	var b part.Block
 	b.SetContext(r.ctx)
 	defer b.Release()
+	var restCol vec.Column
 	for _, h := range snap.Parts() {
 		if err := r.ctx.Err(); err != nil {
 			return nil, err
@@ -700,6 +723,7 @@ func (r *run) describe(src ir.Source) ([]map[string]event.Value, error) {
 				names = append(names, path)
 			}
 		}
+		restID, hasRest := h.PathID(shred.RestPath)
 		// The first and the last block, then blocks spread between them.
 		n := h.NumBlocks()
 		for _, i := range spread(n, describedBlocks) {
@@ -712,6 +736,26 @@ func (r *run) describe(src ir.Source) ([]map[string]event.Value, error) {
 			for _, ref := range b.Columns() {
 				if ref.Count > 0 {
 					kinds[paths[ref.PathID]] |= 1 << ref.Kind
+				}
+			}
+			if hasRest {
+				if ref, ok := b.Column(restID, vec.KindVariant); ok && ref.Count > 0 {
+					if err := b.Decode(ref, &restCol); err == nil {
+						for row := 0; row < restCol.Rows; row++ {
+							if !restCol.IsValid(row) {
+								continue
+							}
+							variant.ForEachObjectKey(restCol.Bytes(row), func(k []byte, tag byte) bool {
+								ks := string(k)
+								if _, seen := kinds[ks]; !seen {
+									names = append(names, ks)
+								}
+								kinds[ks] |= 1 << variant.KindOfTag(tag)
+
+								return true
+							})
+						}
+					}
 				}
 			}
 		}
@@ -878,6 +922,9 @@ func (r *run) visibleSchema(schema *ir.SourceSchema) (ir.Node, error) {
 					kind = vec.KindNull
 				}
 				kinds[name] |= 1 << kind
+				if name == shred.RestPath && v.Type() == event.FieldTypeObject {
+					collectRestVisibleKinds("", v.AsObject(), kinds)
+				}
 			}
 		}
 	}
@@ -886,4 +933,31 @@ func (r *run) visibleSchema(schema *ir.SourceSchema) (ir.Node, error) {
 		out.Rows = append(out.Rows, []ir.Expr{ir.StringLit(schema.Source.Name), ir.StringLit(name), ir.StringLit(typeName(name, kinds[name])), ir.IntLit(int64(i + 1))})
 	}
 	return out, nil
+}
+
+func collectRestVisibleKinds(prefix string, obj map[string]event.Value, kinds map[string]uint8) {
+	for k, v := range obj {
+		full := k
+		if prefix != "" {
+			full = prefix + "." + k
+		}
+		if v.Type() == event.FieldTypeObject && len(v.AsObject()) > 0 {
+			collectRestVisibleKinds(full, v.AsObject(), kinds)
+			continue
+		}
+		kind := vec.KindString
+		switch v.Type() {
+		case event.FieldTypeInt:
+			kind = vec.KindInt
+		case event.FieldTypeFloat:
+			kind = vec.KindFloat
+		case event.FieldTypeArray, event.FieldTypeObject:
+			kind = vec.KindVariant
+		case event.FieldTypeBool:
+			kind = vec.KindBool
+		case event.FieldTypeNull:
+			kind = vec.KindNull
+		}
+		kinds[full] |= 1 << kind
+	}
 }

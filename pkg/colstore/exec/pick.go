@@ -8,6 +8,7 @@ import (
 	"github.com/lynxbase/lynxdb/internal/querysort"
 	"github.com/lynxbase/lynxdb/pkg/colstore"
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
+	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
 	"github.com/lynxbase/lynxdb/pkg/mem"
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
@@ -42,6 +43,8 @@ type resolver struct {
 	rows  []uint32
 	wants []part.Want
 	held  []heldField
+	// jsonScratch decodes _rest overflow members on demand during late resolution.
+	jsonScratch jsonScratch
 }
 
 func (r *resolver) resetBytes() {
@@ -111,14 +114,15 @@ const (
 
 // read stores in vals the values that column e holds in the rows of picks,
 // all of which are in one block.
-func (r *resolver) read(parts []*colstore.Handle, q *query, e *sexpr, picks []placed, vals []Value) error {
+func (r *resolver) read(x *execution, parts []*colstore.Handle, q *query, e *sexpr, picks []placed, vals []Value) error {
 	block := picks[0].loc >> 16
 	p := parts[block>>28].Part
 	if err := p.OpenBlock(int(block&(1<<28-1)), &r.b); err != nil {
 		return err
 	}
 	defer r.b.Release()
-	pathID, ok := p.PathID(q.paths[e.path])
+	targetPath := q.paths[e.path]
+	pathID, ok := p.PathID(targetPath)
 	// A row that holds values of several kinds gives the lowest.
 	for kind := vec.KindVariant; ok && kind >= vec.KindNull; kind-- {
 		ref, has := r.b.Column(pathID, kind)
@@ -153,6 +157,50 @@ func (r *resolver) read(parts []*colstore.Handle, q *query, e *sexpr, picks []pl
 				v.Bytes = r.keep(r.col.Bytes(row))
 			}
 			vals[pk.row] = v
+		}
+	}
+	if q.restPath >= 0 && targetPath != shred.RestPath && targetPath != part.TimePath {
+		if restID, hasRest := p.RestPathID(); hasRest {
+			if ref, has := r.b.Column(restID, vec.KindVariant); has && ref.Count > 0 {
+				missing := false
+				for _, pk := range picks {
+					if vals[pk.row].Kind == KindAny {
+						missing = true
+						break
+					}
+				}
+				if missing {
+					if err := r.decode(ref, picks); err != nil {
+						return err
+					}
+					hit := false
+					for _, pk := range picks {
+						if vals[pk.row].Kind != KindAny {
+							continue
+						}
+						row := int(pk.loc & 0xFFFF)
+						if !r.col.IsValid(row) {
+							continue
+						}
+						rv, found := r.jsonScratch.scanVariantRestPath(r.col.Bytes(row), targetPath, nil, true)
+						if !found {
+							continue
+						}
+						wanted := e.kinds&kindBit(rv.Kind) != 0 || (rv.Kind == vec.KindNull && e.kind == KindAny)
+						if !wanted {
+							continue
+						}
+						if rv.Kind == vec.KindString || rv.Kind == vec.KindVariant {
+							rv.Bytes = r.keep(rv.Bytes)
+						}
+						vals[pk.row] = rv
+						hit = true
+					}
+					if hit {
+						x.markRestResolved(targetPath)
+					}
+				}
+			}
 		}
 	}
 
@@ -265,7 +313,7 @@ func (x *execution) resolveColumns(snap *colstore.Snapshot, q *query, located []
 				r = &s.rs[slot]
 			}
 			r.b.SetContext(x.ctx)
-			return r.read(parts, q, e, picks[starts[i]:starts[i+1]], vals)
+			return r.read(x, parts, q, e, picks[starts[i]:starts[i+1]], vals)
 		})
 		if err != nil {
 			return err

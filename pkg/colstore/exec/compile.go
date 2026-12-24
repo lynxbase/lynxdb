@@ -124,9 +124,10 @@ type query struct {
 	// negative for the latest first, positive for the earliest; timeCol is
 	// the column of the time. The scan then takes the blocks in that order
 	// and leaves out those that the rows kept so far rule out.
-	byTime  int
-	timeCol int
-	rowTop  *rowTopPlan
+	byTime   int
+	timeCol  int
+	restPath int
+	rowTop   *rowTopPlan
 	// least is set for an aggregate that a sort with a limit orders by its
 	// groups' earliest or latest times.
 	least        *leastPlan
@@ -209,7 +210,7 @@ func compilePlan(ctx context.Context, snap *colstore.Snapshot, plan Node, forEst
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	q := &query{snap: snap, pathIdx: map[string]int{}}
+	q := &query{snap: snap, pathIdx: map[string]int{}, restPath: -1}
 	n := plan
 	srt, _ := n.(*Sort)
 	if srt != nil {
@@ -246,6 +247,9 @@ func compilePlan(ctx context.Context, snap *colstore.Snapshot, plan Node, forEst
 			}
 		}
 	}
+	if q.hasRest() {
+		q.restPath = q.path(shred.RestPath)
+	}
 	filter := q.rewriteShreddedFilter(scan.Filter)
 	q.minT, q.maxT, q.timed = timeRange(filter)
 	if filter != nil {
@@ -275,7 +279,7 @@ func compilePlan(ctx context.Context, snap *colstore.Snapshot, plan Node, forEst
 		if err := q.aggregate(agg); err != nil {
 			return nil, err
 		}
-		if q.agg.chart == nil && !q.agg.chartDrop {
+		if q.agg.chart == nil && !q.agg.chartDrop && q.restPath < 0 {
 			q.ordered = q.planOrdered(ctx, snap, filter)
 			if err := ctx.Err(); err != nil {
 				return nil, err
@@ -390,7 +394,9 @@ func compilePlan(ctx context.Context, snap *colstore.Snapshot, plan Node, forEst
 			q.order = append(q.order, orderSpec{col: len(q.names) - 1})
 			q.ranked = q.order
 		}
-		q.planRowTop()
+		if q.restPath < 0 {
+			q.planRowTop()
+		}
 	}
 	if srt != nil {
 		for _, name := range srt.Hide {
@@ -400,13 +406,15 @@ func compilePlan(ctx context.Context, snap *colstore.Snapshot, plan Node, forEst
 		}
 		q.hide = srt.Hide
 	}
-	if q.agg != nil && q.agg.chart == nil && !q.agg.chartDrop {
+	if q.agg != nil && q.agg.chart == nil && !q.agg.chartDrop && q.restPath < 0 {
 		q.firstRowSkip = q.planFirstRowSkip(scan.Filter)
 	}
-	if q.fusedDC = q.planFusedDC(); q.fusedDC != nil {
-		q.ordered = nil
-		q.timeKeys = nil
-		q.firstRowSkip = nil
+	if q.restPath < 0 {
+		if q.fusedDC = q.planFusedDC(); q.fusedDC != nil {
+			q.ordered = nil
+			q.timeKeys = nil
+			q.firstRowSkip = nil
+		}
 	}
 	q.optimizeScalars()
 	q.markScanAhead()
@@ -615,9 +623,10 @@ func (q *query) lateRows(snap *colstore.Snapshot, prj *Project) {
 		return
 	}
 	if len(prj.Under) > 0 {
-		// Objects that no part holds members of leave nothing to read.
-		held := false
-		for i := 0; snap != nil && i < len(snap.Parts()); i++ {
+		// Objects that no part holds members of leave nothing to read,
+		// unless a part carries _rest overflow that may hold them.
+		held := q.restPath >= 0
+		for i := 0; !held && snap != nil && i < len(snap.Parts()); i++ {
 			for _, path := range prj.Under {
 				held = held || snap.Parts()[i].HasObject(path)
 			}
@@ -684,6 +693,20 @@ func (q *query) hasObject(name string) bool {
 	}
 	for _, h := range q.snap.Parts() {
 		if h.HasObject(name) {
+			return true
+		}
+	}
+
+	return false
+}
+
+// hasRest reports whether any part of the snapshot carries a _rest column.
+func (q *query) hasRest() bool {
+	if q.snap == nil {
+		return false
+	}
+	for _, h := range q.snap.Parts() {
+		if h.HasRest() {
 			return true
 		}
 	}
@@ -1324,13 +1347,15 @@ type pred struct {
 	// when prefixed is set, is the folded single-token prefix that a string
 	// holds when it matches; prefixIK marks an all-ASCII prefix containing
 	// 'i' or 'k', which falls back to text if matched words are non-ASCII.
-	word     []byte
-	exact    bool
-	prefix   []byte
-	prefixed bool
-	prefixIK bool
-	exactSub []byte
-	args     []*pred
+	word      []byte
+	exact     bool
+	prefix    []byte
+	prefixed  bool
+	prefixIK  bool
+	wordPat   bool
+	wordPatIK bool
+	exactSub  []byte
+	args      []*pred
 	// onInt and onFloat say which numeric columns a predNum reads; lo, hi
 	// and ne state the comparison for integers, and none that no integer
 	// satisfies it.
@@ -1367,7 +1392,10 @@ type pred struct {
 	// lowerFallback holds the scalar predExpr fallback for an OpMatch over
 	// lower(col) when a block contains a variant column at path or non-ASCII
 	// strings that could fold U+0130/U+212A or invalid UTF-8 differently.
-	lowerFallback  *pred
+	lowerFallback *pred
+	// restFallback holds the scalar predExpr fallback used only on blocks that
+	// carry a _rest overflow column.
+	restFallback   *pred
 	lowerAnyKind   bool
 	lowerASCIISafe bool
 }
@@ -1510,6 +1538,46 @@ func (q *query) presence(e *Expr) *pred {
 }
 
 func (q *query) pred(e *Expr, depth int) (*pred, error) {
+	p, err := q.predInner(e, depth)
+	if err != nil || p == nil || q.restPath < 0 {
+		return p, err
+	}
+	q.attachRestFallback(p, e, depth)
+
+	return p, nil
+}
+
+// attachRestFallback compiles a scalar predExpr fallback for leaf predicates
+// when the snapshot carries a _rest overflow column. Blocks without _rest never
+// touch restFallback; blocks with _rest probe restTokens (if any) and fall back
+// to restFallback so overflowed fields evaluate identically to native columns.
+func (q *query) attachRestFallback(p *pred, e *Expr, depth int) {
+	if p.restFallback != nil || e == nil {
+		return
+	}
+	switch e.Op {
+	case OpAnd, OpOr, OpAtLeast, OpMatchAny, OpLiteral:
+		return
+	case OpNot:
+		if !p.within {
+			return
+		}
+	}
+	if p.kind == predConst || p.kind == predExpr || p.kind == predInts {
+		return
+	}
+	if p.kind != predOr && (p.path == q.restPath || (p.path >= 0 && p.path < len(q.paths) && q.paths[p.path] == part.TimePath)) {
+		return
+	}
+	if p.kind == predStrEq && p.lit.Kind == vec.KindString && len(p.lit.Bytes) > 0 && len(p.tokens) == 0 {
+		p.tokens = tokenfilter.AppendHashesLongestFirst(nil, p.lit.Bytes)
+	}
+	if fb, err := q.predExpr(e, depth); err == nil {
+		p.restFallback = fb
+	}
+}
+
+func (q *query) predInner(e *Expr, depth int) (*pred, error) {
 	if e == nil {
 		return nil, unsupported("missing filter expression")
 	}
@@ -1608,15 +1676,24 @@ func (q *query) pred(e *Expr, depth int) (*pred, error) {
 		} else if pre, ok := e.Pattern.AppendPrefix(nil); ok {
 			p.prefix, p.prefixed, p.prefixIK = pre, true, e.Pattern.PrefixHasIK()
 			p.probe = q.newProbe()
-		} else if len(p.prefixes) != 0 || len(p.ngrams) != 0 {
-			p.probe = q.newProbe()
+		} else {
+			if len(p.prefixes) != 0 || len(p.ngrams) != 0 {
+				p.probe = q.newProbe()
+			}
+			if e.Pattern.IsWordPattern() {
+				p.wordPat = true
+				p.wordPatIK = e.Pattern.WordPatternHasIK()
+				if p.probe == 0 {
+					p.probe = q.newProbe()
+				}
+			}
 		}
-		// A whole word or single-token prefix is looked up in the lists;
-		// another match with tokens, as a phrase, narrows the values to test
-		// by their lists and reads text pages, so it stays costlier than a
-		// selective OpInSet.
+		// A whole word, single-token prefix, or single-token pattern is looked
+		// up in the lists; another match with tokens, as a phrase, narrows the
+		// values to test by their lists and reads text pages, so it stays
+		// costlier than a selective OpInSet.
 		switch {
-		case p.exact, p.prefixed:
+		case p.exact, p.prefixed, p.wordPat:
 			p.path = q.wordPath(col.Path)
 		case len(p.tokens) != 0:
 			p.path = q.path(col.Path)
@@ -1729,9 +1806,12 @@ func (q *query) pred(e *Expr, depth int) (*pred, error) {
 		if !p.exact {
 			if pre, ok := e.Pattern.AppendPrefix(nil); ok {
 				p.prefix, p.prefixed, p.prefixIK = pre, true, e.Pattern.PrefixHasIK()
+			} else if e.Pattern.IsWordPattern() {
+				p.wordPat = true
+				p.wordPatIK = e.Pattern.WordPatternHasIK()
 			}
 		}
-		if len(p.tokens) != 0 || len(p.prefixes) != 0 || len(p.ngrams) != 0 || p.numbered {
+		if len(p.tokens) != 0 || len(p.prefixes) != 0 || len(p.ngrams) != 0 || p.numbered || p.wordPat {
 			p.probe = q.newProbe()
 		}
 
@@ -2160,19 +2240,31 @@ func (q *query) lowerMatchPred(e *Expr, depth int) (*pred, bool, error) {
 			return nil, false, err
 		}
 	}
+	isWordPat := asciiSafe && foldPat.IsWordPattern()
+	pathIdx := q.path(col.Path)
+	cost := 28
+	if isWordPat {
+		if fallback == nil {
+			pathIdx = q.wordPath(col.Path)
+		} else {
+			q.wordPath(col.Path)
+		}
+		cost = 16
+	}
 	p := &pred{
 		kind:           predStr,
 		op:             OpMatch,
-		path:           q.path(col.Path),
+		path:           pathIdx,
 		pat:            foldPat,
 		ngrams:         foldPat.NgramHashes(nil),
 		chars:          foldPat.CharHashes(nil),
-		cost:           28,
+		wordPat:        isWordPat,
+		cost:           cost,
 		lowerFallback:  fallback,
 		lowerAnyKind:   !stringOnly,
 		lowerASCIISafe: asciiSafe,
 	}
-	if len(p.ngrams) != 0 {
+	if len(p.ngrams) != 0 || p.wordPat {
 		p.probe = q.newProbe()
 	}
 

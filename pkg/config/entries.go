@@ -116,6 +116,8 @@ func EntriesWithCLI(configPath string, cli []CLIOverride) []Entry {
 		fileNgramFilter = strconv.FormatBool(*fileCfg.Storage.NgramFilter)
 	}
 	add("storage.ngram_filter", strconv.FormatBool(cfg.Storage.NgramFilterOn()), strconv.FormatBool(dflt.Storage.NgramFilterOn()), fileNgramFilter, LYNXDB_STORAGE_NGRAM_FILTER)
+	add("storage.max_columns", strconv.Itoa(cfg.Storage.MaxColumns), strconv.Itoa(dflt.Storage.MaxColumns), strconv.Itoa(fileCfg.Storage.MaxColumns), LYNXDB_STORAGE_MAX_COLUMNS)
+	add("storage.fold_indexed_attributes", strconv.FormatBool(cfg.Storage.FoldIndexedAttributes), strconv.FormatBool(dflt.Storage.FoldIndexedAttributes), strconv.FormatBool(fileCfg.Storage.FoldIndexedAttributes), LYNXDB_STORAGE_FOLD_INDEXED_ATTRIBUTES)
 	add("storage.object_store.uri", cfg.Storage.ObjectStore.URI, dflt.Storage.ObjectStore.URI, fileCfg.Storage.ObjectStore.URI, LYNXDB_STORAGE_OBJECT_STORE_URI)
 	add("storage.object_store.endpoint", cfg.Storage.ObjectStore.Endpoint, dflt.Storage.ObjectStore.Endpoint, fileCfg.Storage.ObjectStore.Endpoint, LYNXDB_STORAGE_OBJECT_STORE_ENDPOINT)
 	add("storage.object_store.region", cfg.Storage.ObjectStore.Region, dflt.Storage.ObjectStore.Region, fileCfg.Storage.ObjectStore.Region, LYNXDB_STORAGE_OBJECT_STORE_REGION)

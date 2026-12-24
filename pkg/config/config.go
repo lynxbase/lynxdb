@@ -123,6 +123,12 @@ type StorageConfig struct {
 	// NgramFilter gives the blocks of an index created after it is set bounded
 	// 4-gram filters for substring searches; nil gives them filters, as true does.
 	NgramFilter *bool `yaml:"ngram_filter" json:"ngram_filter"`
+	// MaxColumns bounds the physical columns per batch for new indexes
+	// (default 8192, valid range 256..65536); fields beyond it spill to _rest.
+	MaxColumns int `yaml:"max_columns" json:"max_columns"`
+	// FoldIndexedAttributes folds flattened numbered-array keys
+	// (<prefix>.<uint>.<suffix>) into KindVariant arrays on JSON/OTLP ingest.
+	FoldIndexedAttributes bool `yaml:"fold_indexed_attributes" json:"fold_indexed_attributes"`
 	// ObjectStore configures optional S3-compatible object storage; an empty URI
 	// keeps local-disk mmap storage unchanged.
 	ObjectStore ObjectStoreConfig `yaml:"object_store" json:"object_store"`
@@ -394,6 +400,7 @@ func DefaultConfig() *Config {
 			SortKey:                []string{},
 			WordIndex:              &wordIndex,
 			NgramFilter:            &ngramFilter,
+			MaxColumns:             8192,
 			ObjectStore: ObjectStoreConfig{
 				PerQueryMaxInflightGets: 64,
 				HedgeEnabled:            true,

@@ -39,6 +39,8 @@
 #   part_dictionary: false           # Keep one dictionary per part for string columns that repeat across blocks, in new indexes
 #   word_index: true                 # Keep lists of the frequent words of large text columns, in new indexes
 #   ngram_filter: true               # Keep per-block 4-gram filters for substring searches, in new indexes
+#   max_columns: 8192                # Maximum physical columns per batch (256..65536); overflow spills into _rest
+#   fold_indexed_attributes: false   # Fold numbered-array keys (<prefix>.<uint>.*) into KindVariant arrays on ingest
 #   object_store:
 #     uri: ""                        # S3 root URI, e.g. s3://my-bucket/lynxdb/ (empty = local disk only)
 #     endpoint: ""                   # Custom endpoint for R2, MinIO, or S3-compatible stores
