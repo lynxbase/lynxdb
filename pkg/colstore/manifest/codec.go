@@ -331,6 +331,9 @@ func estimatePayloadSize(rec *DeltaRecord) int {
 	n := 32
 	for i := range rec.Add {
 		n += 76 + len(rec.Add[i].Key) + len(rec.Add[i].ETag)
+		if len(rec.Add[i].FirstKey) > 0 || len(rec.Add[i].LastKey) > 0 {
+			n += 8 + len(rec.Add[i].FirstKey) + len(rec.Add[i].LastKey)
+		}
 	}
 	for i := range rec.Remove {
 		n += 24 + len(rec.Remove[i].Key)
@@ -583,15 +586,51 @@ func appendPayloadTail(dst []byte, rec *DeltaRecord) []byte {
 		dst = append(dst, k...)
 	}
 
-	dst = binary.AppendUvarint(dst, uint64(len(rec.Extensions)))
+	hasKeyBounds := false
+	var keyBoundsLen int
+	for i := range rec.Add {
+		fkLen := len(rec.Add[i].FirstKey)
+		lkLen := len(rec.Add[i].LastKey)
+		if fkLen > 0 || lkLen > 0 {
+			hasKeyBounds = true
+		}
+		keyBoundsLen += uvarintSize(uint64(fkLen)) + fkLen + uvarintSize(uint64(lkLen)) + lkLen
+	}
+
+	extCount := len(rec.Extensions)
+	if hasKeyBounds {
+		extCount++
+	}
+	dst = binary.AppendUvarint(dst, uint64(extCount))
 	for i := range rec.Extensions {
 		ext := &rec.Extensions[i]
 		dst = binary.AppendUvarint(dst, ext.Tag)
 		dst = binary.AppendUvarint(dst, uint64(len(ext.Value)))
 		dst = append(dst, ext.Value...)
 	}
+	if hasKeyBounds {
+		dst = binary.AppendUvarint(dst, ExtTagPartKeyBounds)
+		dst = binary.AppendUvarint(dst, uint64(keyBoundsLen))
+		for i := range rec.Add {
+			fk := rec.Add[i].FirstKey
+			lk := rec.Add[i].LastKey
+			dst = binary.AppendUvarint(dst, uint64(len(fk)))
+			dst = append(dst, fk...)
+			dst = binary.AppendUvarint(dst, uint64(len(lk)))
+			dst = append(dst, lk...)
+		}
+	}
 
 	return dst
+}
+
+func uvarintSize(v uint64) int {
+	n := 1
+	for v >= 0x80 {
+		v >>= 7
+		n++
+	}
+	return n
 }
 
 func appendRetiredEntry(dst []byte, r *RetiredEntry) []byte {
@@ -1236,6 +1275,10 @@ func decodePayloadTail(r *payloadReader, arena *stringArena, rec *DeltaRecord) e
 				cp := make([]byte, len(val))
 				copy(cp, val)
 				exts = append(exts, Extension{Tag: tag, Value: cp})
+			case ExtTagPartKeyBounds:
+				if err := decodePartKeyBounds(val, arena, rec.Add); err != nil {
+					return err
+				}
 			default:
 				// Unknown mandatory tags (bit0 == 1) fail decode; optional tags
 				// (bit0 == 0) are skipped by length for forward compatibility.
@@ -1251,6 +1294,29 @@ func decodePayloadTail(r *payloadReader, arena *stringArena, rec *DeltaRecord) e
 		return fmt.Errorf("%w: %d unparsed payload bytes", ErrCorrupt, len(r.buf))
 	}
 
+	return nil
+}
+
+func decodePartKeyBounds(val []byte, arena *stringArena, added []PartEntry) error {
+	kr := payloadReader{buf: val}
+	for i := range added {
+		fkLen := kr.uvarint()
+		fk := kr.readBytes(fkLen)
+		lkLen := kr.uvarint()
+		lk := kr.readBytes(lkLen)
+		if kr.bad {
+			return fmt.Errorf("%w: truncated part key bounds at %d", ErrCorrupt, i)
+		}
+		if len(fk) > 0 {
+			added[i].FirstKey = arena.clone(fk)
+		}
+		if len(lk) > 0 {
+			added[i].LastKey = arena.clone(lk)
+		}
+	}
+	if len(kr.buf) != 0 {
+		return fmt.Errorf("%w: %d trailing bytes in part key bounds", ErrCorrupt, len(kr.buf))
+	}
 	return nil
 }
 

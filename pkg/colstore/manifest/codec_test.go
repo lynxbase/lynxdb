@@ -311,6 +311,53 @@ func TestLXMF50kCheckpointSizeBudget(t *testing.T) {
 	}
 }
 
+func TestLXMFCodecPartKeyBoundsRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	for _, compress := range []bool{false, true} {
+		name := "raw"
+		if compress {
+			name = "zstd"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			parts := make([]PartEntry, 96)
+			for i := range parts {
+				p := makeTestPartEntry(i)
+				if i%3 != 0 {
+					p.FirstKey = fmt.Sprintf("\x04svc-%03d\x00\x00", i)
+					p.LastKey = fmt.Sprintf("\x04svc-%03d-z\x00\x00", i)
+				}
+				parts[i] = p
+			}
+			want := DeltaRecord{
+				Seq:           10,
+				ParentSeq:     9,
+				WriterEpoch:   2,
+				WriterID:      NewUUIDv7(),
+				CommitNonce:   NewUUIDv7(),
+				CommittedAtMs: 1735000000000,
+				IsCheckpoint:  compress,
+				Add:           parts,
+				Extensions: []Extension{
+					{Tag: ExtTagLoadLedgerEntry, Value: []byte("load-meta")},
+				},
+			}
+			buf, err := EncodeRecord(nil, &want, compress)
+			if err != nil {
+				t.Fatalf("EncodeRecord: %v", err)
+			}
+			got, err := DecodeRecord(buf)
+			if err != nil {
+				t.Fatalf("DecodeRecord: %v", err)
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("round-trip mismatch:\ngot[1]:  %+v\nwant[1]: %+v", got.Add[1], want.Add[1])
+			}
+		})
+	}
+}
+
 func FuzzLXMFCodec(f *testing.F) {
 	rec := DeltaRecord{
 		Seq:         1,

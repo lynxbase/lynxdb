@@ -872,6 +872,13 @@ func partID(name string) (uint64, bool) {
 func buildPartEntry(name string, loc manifest.Location, meta PartMeta, p *part.Part, size uint64) manifest.PartEntry {
 	id, _ := partID(name)
 	th := p.TailHint()
+	firstKey, lastKey := p.KeyRange()
+	var fk, lk string
+	if len(firstKey) > 0 && len(lastKey) > 0 &&
+		len(firstKey) <= manifest.MaxPartKeyBoundBytes && len(lastKey) <= manifest.MaxPartKeyBoundBytes {
+		fk = string(firstKey)
+		lk = string(lastKey)
+	}
 
 	return manifest.PartEntry{
 		PartID:    id,
@@ -891,6 +898,8 @@ func buildPartEntry(name string, loc manifest.Location, meta PartMeta, p *part.P
 			DirsOff:   p.DirsOff(),
 			DirsLen:   p.DirsLen(),
 		},
+		FirstKey: fk,
+		LastKey:  lk,
 	}
 }
 
@@ -2013,6 +2022,180 @@ func (d *Dir) CommitLocationSwap(old []*Handle, target manifest.Location, hooks 
 	d.trim()
 
 	return handles, true, nil
+}
+
+// CommitPromoteParts atomically updates the Run and Tier metadata of existing
+// live cold parts in place (same Key and Location, zero file/S3 data copy) so
+// a non-overlapping cold delta part can join a disjoint cold base run without
+// downloading or rewriting any data.
+func (d *Dir) CommitPromoteParts(old []*Handle, run uint64, tier int) (handles []*Handle, err error) {
+	if len(old) == 0 {
+		return nil, nil
+	}
+	defer func() {
+		if err == nil {
+			return
+		}
+		for _, h := range handles {
+			if h != nil {
+				h.release()
+			}
+		}
+		handles = nil
+	}()
+	defer recoverWrite(&err)
+
+	ctx := context.Background()
+	isS3 := old[0].Entry.Location == manifest.LocationS3
+	entries := make([]manifest.PartEntry, len(old))
+	for i, h := range old {
+		if (h.Entry.Location == manifest.LocationS3) != isS3 {
+			return nil, errors.New("colstore: mixed locations in CommitPromoteParts")
+		}
+		e := h.Entry
+		e.Run = run
+		e.Tier = tier
+		entries[i] = e
+	}
+
+	var refs []*partFileRef
+	if isS3 {
+		handles = make([]*Handle, len(entries))
+		refs = make([]*partFileRef, len(entries))
+		for i := range entries {
+			handles[i], refs[i] = d.newRemoteHandle(entries[i])
+		}
+	} else {
+		names := make([]string, len(entries))
+		locs := make([]manifest.Location, len(entries))
+		metas := make([]PartMeta, len(entries))
+		for i, e := range entries {
+			names[i] = e.Key
+			locs[i] = e.Location
+			metas[i] = PartMeta{Run: e.Run, Tier: e.Tier, Partition: e.Partition}
+		}
+		var openedRefs []*partFileRef
+		handles, openedRefs, _, err = d.openManyAt(names, locs, metas)
+		if err != nil {
+			return nil, err
+		}
+		refs = openedRefs
+	}
+
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if failed := d.failed.Load(); failed != nil {
+		return handles, *failed
+	}
+	for i, h := range old {
+		if d.live[h] == nil || slices.Contains(old[:i], h) {
+			return handles, ErrUnknownPart
+		}
+	}
+
+	nowMs := time.Now().UTC().UnixMilli()
+	nextSeq := d.seq + 1
+	var s3Seq uint64
+	if isS3 {
+		if d.s3Manifest == nil {
+			return handles, ErrS3Unavailable
+		}
+		seq, cerr := d.s3Manifest.Commit(ctx, manifest.CommitDelta{
+			Add:       entries,
+			NextRunID: d.nextRun.Load(),
+		})
+		if cerr != nil {
+			if errors.Is(cerr, manifest.ErrFenced) {
+				d.failed.Store(&cerr)
+				if d.onFence != nil {
+					d.onFence(cerr)
+				}
+			}
+			if objstore.IsUnavailable(cerr) {
+				return handles, fmt.Errorf("%w: %w", ErrS3Unavailable, cerr)
+			}
+			return handles, cerr
+		}
+		s3Seq = seq
+		if d.mode == StorageModeHybrid {
+			d.s3SyncSeq = s3Seq
+			rec := manifest.DeltaRecord{
+				Seq:           nextSeq,
+				ParentSeq:     d.seq,
+				WriterEpoch:   d.epoch,
+				WriterID:      d.writerID,
+				CommitNonce:   manifest.NewUUIDv7(),
+				CommittedAtMs: nowMs,
+				NextRunID:     d.nextRun.Load(),
+				Add:           entries,
+				Extensions:    []manifest.Extension{manifest.EncodeS3SyncSeq(s3Seq)},
+			}
+			encoded, encErr := manifest.EncodeRecord(nil, &rec, false)
+			if encErr != nil {
+				return handles, encErr
+			}
+			if aerr := d.appendLog(encoded); aerr != nil {
+				return handles, aerr
+			}
+			d.seq = nextSeq
+		} else {
+			d.seq = s3Seq
+			d.s3SyncSeq = s3Seq
+		}
+	} else if d.mstore != nil {
+		seq, cerr := d.mstore.Commit(ctx, manifest.CommitDelta{
+			Add:       entries,
+			NextRunID: d.nextRun.Load(),
+		})
+		if cerr != nil {
+			if errors.Is(cerr, manifest.ErrFenced) {
+				d.failed.Store(&cerr)
+				if d.onFence != nil {
+					d.onFence(cerr)
+				}
+			}
+			return handles, cerr
+		}
+		d.seq = seq
+	} else {
+		rec := manifest.DeltaRecord{
+			Seq:           nextSeq,
+			ParentSeq:     d.seq,
+			WriterEpoch:   d.epoch,
+			WriterID:      d.writerID,
+			CommitNonce:   manifest.NewUUIDv7(),
+			CommittedAtMs: nowMs,
+			NextRunID:     d.nextRun.Load(),
+			Add:           entries,
+		}
+		encoded, encErr := manifest.EncodeRecord(nil, &rec, false)
+		if encErr != nil {
+			return handles, encErr
+		}
+		if aerr := d.appendLog(encoded); aerr != nil {
+			return handles, aerr
+		}
+		d.seq = nextSeq
+	}
+
+	// Swap live handles without marking old files retired: the underlying
+	// immutable object/file stays live under the promoted Run/Tier.
+	for i, h := range handles {
+		d.live[h] = refs[i]
+	}
+	for _, h := range old {
+		delete(d.live, h)
+	}
+	if err := d.table.Apply(handles, old); err != nil {
+		failure := fmt.Errorf("%w: %w", ErrFailed, err)
+		d.failed.Store(&failure)
+		return nil, failure
+	}
+	if d.mode != StorageModeS3Primary {
+		d.trim()
+	}
+
+	return handles, nil
 }
 
 // replaceStagedPart atomically cancels any pending deferred unlink of

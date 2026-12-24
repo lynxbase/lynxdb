@@ -55,6 +55,10 @@ type TailHint struct {
 	DirsLen   uint64
 }
 
+// MaxPartKeyBoundBytes caps the length of encoded sort-key bounds carried in
+// PartEntry so pathological multi-kilobyte keys never bloat manifest payloads.
+const MaxPartKeyBoundBytes = 1024
+
 // PartEntry stores self-describing metadata for one live immutable part so
 // cold nodes populate colstore.Table with 0 .part GETs.
 type PartEntry struct {
@@ -72,6 +76,8 @@ type PartEntry struct {
 	MinTime   int64
 	MaxTime   int64
 	Tail      TailHint
+	FirstKey  string
+	LastKey   string
 }
 
 // RetiredEntry tracks a part removed from the live table while waiting for
@@ -93,6 +99,10 @@ const (
 	// ExtTagS3SyncSeq records the highest S3 LXMF v1 manifest sequence mirrored
 	// into a local hybrid manifest for crash-safe dual-manifest reconciliation.
 	ExtTagS3SyncSeq uint64 = 4
+	// ExtTagPartKeyBounds carries optional per-Add-entry encoded (FirstKey, LastKey)
+	// sort-key bounds for 0-GET cold range-overlap compaction pruning.
+	// Even tag (bit0 == 0) keeps LXMF v1 forward-compatible with older readers.
+	ExtTagPartKeyBounds uint64 = 6
 )
 
 // EncodeS3SyncSeq builds the optional TLV extension recording s3Seq in a local

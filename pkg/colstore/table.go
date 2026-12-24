@@ -7,6 +7,7 @@ import (
 	"errors"
 	"sync"
 	"sync/atomic"
+	"unsafe"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore/manifest"
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
@@ -119,6 +120,42 @@ func (h *Handle) MetaTimeBounds() (minTime, maxTime int64) {
 	}
 
 	return h.Entry.MinTime, h.Entry.MaxTime
+}
+
+// MetaKeyBounds returns the encoded (FirstKey, LastKey) sort-key bounds from
+// the opened Part or manifest Entry without triggering lazy remote I/O or
+// allocating. Callers must treat the returned strings as read-only byte keys.
+func (h *Handle) MetaKeyBounds() (firstKey, lastKey string) {
+	if p := h.opened.Load(); p != nil {
+		fk, lk := p.KeyRange()
+		var fks, lks string
+		if len(fk) > 0 {
+			fks = unsafe.String(unsafe.SliceData(fk), len(fk))
+		}
+		if len(lk) > 0 {
+			lks = unsafe.String(unsafe.SliceData(lk), len(lk))
+		}
+		return fks, lks
+	}
+
+	return h.Entry.FirstKey, h.Entry.LastKey
+}
+
+// MetaBounds returns the conservative inclusive (FirstBound, LastBound) of h
+// from the opened Part or manifest Entry without triggering lazy remote I/O.
+func (h *Handle) MetaBounds() (lo, hi part.Bound) {
+	if p := h.opened.Load(); p != nil {
+		return p.FirstBound(), p.LastBound()
+	}
+	var fk, lk []byte
+	if len(h.Entry.FirstKey) > 0 {
+		fk = []byte(h.Entry.FirstKey)
+	}
+	if len(h.Entry.LastKey) > 0 {
+		lk = []byte(h.Entry.LastKey)
+	}
+	return part.Bound{Key: fk, Time: h.Entry.MinTime, HasTime: true},
+		part.Bound{Key: lk, Time: h.Entry.MaxTime, HasTime: true}
 }
 
 // MetaSize returns the exact part byte size from the opened Part or manifest Entry.
