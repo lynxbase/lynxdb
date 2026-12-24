@@ -3,18 +3,31 @@ package exec
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"math"
 	"sync"
 	"sync/atomic"
+	"unsafe"
 
 	"github.com/lynxbase/lynxdb/internal/querysort"
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
 	"github.com/lynxbase/lynxdb/pkg/mem"
+	"github.com/lynxbase/lynxdb/pkg/spill"
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
 
 // sink receives the rows a plan produces on one goroutine: it keeps the
 // best rows when the plan sorts with a limit and every row otherwise.
+type sinkSpill struct {
+	budget  *mem.Budget
+	store   spill.Store
+	queryID string
+	x       *execution
+	extSort *spill.ExtSorter
+	keyBuf  []byte
+	payBuf  []byte
+}
+
 type sink struct {
 	q    *query
 	cols []colVec
@@ -26,10 +39,36 @@ type sink struct {
 	// it, for what the plan does above the aggregate to run afterwards.
 	raw  bool
 	acct mem.Account
+	sp   *sinkSpill
 }
 
 func (s *sink) initBudget(b *mem.Budget, op string) {
 	s.acct.Init(b, op)
+}
+
+func (s *sink) initSpill(store spill.Store, queryID string, x *execution) {
+	if store == nil || x == nil || x.budget == nil {
+		return
+	}
+	if len(s.q.order) == 0 || s.q.limit > 0 {
+		return
+	}
+	s.sp = &sinkSpill{
+		budget:  x.budget,
+		store:   store,
+		queryID: queryID,
+		x:       x,
+	}
+}
+
+func (s *sink) release() {
+	if s.sp != nil && s.sp.extSort != nil {
+		_ = s.sp.extSort.Close()
+		s.sp.extSort = nil
+	}
+	s.sp = nil
+	s.cols = nil
+	s.acct.ReleaseAll()
 }
 
 func (s *sink) init(q *query) {
@@ -90,12 +129,116 @@ func (s *sink) addBatch(batch []colVec, publishRowTop, leadNonNumStr bool) error
 			}
 		}
 	default:
+		if s.sp != nil && !s.raw &&
+			(s.sp.extSort != nil || (len(s.cols) > 0 && s.cols[0].len() >= 1024 && s.sp.budget.ShouldSpill())) {
+			if err := s.spillBatchToExtSort(batch, n); err != nil {
+				return err
+			}
+			return s.acct.Set(int64(s.held()))
+		}
 		for c := range batch {
 			s.cols[c].appendAll(&batch[c])
 		}
 	}
 
 	return s.acct.Set(int64(s.held()))
+}
+
+func (s *sink) spillBatchToExtSort(batch []colVec, n int) error {
+	sp := s.sp
+	if sp.extSort == nil {
+		sp.extSort = spill.NewExtSorter(spill.ExtSorterConfig{
+			Store:   sp.store,
+			QueryID: sp.queryID,
+			Budget:  sp.budget,
+		})
+		// Move any rows already buffered in s.cols into sp.extSort first.
+		if len(s.cols) > 0 && s.cols[0].len() > 0 {
+			prevN := s.cols[0].len()
+			for i := range prevN {
+				sp.keyBuf = appendOrderKey(sp.keyBuf[:0], s.q, s.cols, i)
+				sp.payBuf = encodeColVecRow(sp.payBuf[:0], s.cols, i)
+				if err := sp.extSort.Add(sp.keyBuf, sp.payBuf); err != nil {
+					return err
+				}
+			}
+			for c := range s.cols {
+				s.cols[c] = colVec{}
+			}
+			_ = s.acct.SetNow(0)
+		}
+	}
+	for i := range n {
+		sp.keyBuf = appendOrderKey(sp.keyBuf[:0], s.q, batch, i)
+		sp.payBuf = encodeColVecRow(sp.payBuf[:0], batch, i)
+		if err := sp.extSort.Add(sp.keyBuf, sp.payBuf); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func appendOrderKey(dst []byte, q *query, cols []colVec, row int) []byte {
+	for _, o := range q.order {
+		v := cols[o.col].value(row)
+		dst = spill.AppendSortKey(dst, v.Kind, v.Int, v.Float, v.Bool, v.Bytes, o.desc, o.nullsFirst)
+	}
+	return dst
+}
+
+func encodeColVecRow(dst []byte, cols []colVec, row int) []byte {
+	for c := range cols {
+		v := cols[c].value(row)
+		dst = append(dst, byte(v.Kind))
+		switch v.Kind {
+		case vec.KindBool:
+			if v.Bool {
+				dst = append(dst, 1)
+			} else {
+				dst = append(dst, 0)
+			}
+		case vec.KindInt:
+			dst = binary.LittleEndian.AppendUint64(dst, uint64(v.Int))
+		case vec.KindFloat:
+			dst = binary.LittleEndian.AppendUint64(dst, math.Float64bits(v.Float))
+		case vec.KindString, vec.KindVariant:
+			var lbuf [10]byte
+			ln := binary.PutUvarint(lbuf[:], uint64(len(v.Bytes)))
+			dst = append(dst, lbuf[:ln]...)
+			dst = append(dst, v.Bytes...)
+		}
+	}
+	return dst
+}
+
+func decodeColVecRow(src []byte, out []colVec) {
+	at := 0
+	for c := range out {
+		kind := vec.Kind(src[at])
+		at++
+		switch kind {
+		case KindAny:
+			out[c].appendNull()
+		case vec.KindNull:
+			out[c].appendPresentNull()
+		case vec.KindBool:
+			out[c].appendInt(vec.KindBool, int64(src[at]))
+			at++
+		case vec.KindInt:
+			out[c].appendInt(vec.KindInt, int64(binary.LittleEndian.Uint64(src[at:])))
+			at += 8
+		case vec.KindFloat:
+			out[c].appendFloat(math.Float64frombits(binary.LittleEndian.Uint64(src[at:])))
+			at += 8
+		case vec.KindString, vec.KindVariant:
+			ln, n := binary.Uvarint(src[at:])
+			at += n
+			out[c].appendBytes(kind, src[at:at+int(ln)])
+			at += int(ln)
+		default:
+			out[c].appendNull()
+		}
+	}
 }
 
 // firstTimes holds the times of the first rows by time that the goroutines
@@ -629,6 +772,34 @@ func gather(ctx context.Context, q *query, sinks []*sink, budget *mem.Budget, op
 	acct := mem.NewAccount(budget, op)
 	defer acct.ReleaseAll()
 	out := make([]colVec, len(q.names))
+	anyExtSort := false
+	var store spill.Store
+	queryID := "q"
+	var execRef *execution
+	for _, s := range sinks {
+		if s.sp == nil {
+			continue
+		}
+		if s.sp.extSort != nil {
+			anyExtSort = true
+		}
+		if store == nil && s.sp.store != nil {
+			store = s.sp.store
+			queryID = s.sp.queryID
+			execRef = s.sp.x
+		}
+	}
+	if anyExtSort && len(q.order) > 0 && q.limit == 0 {
+		out, err := gatherExtSort(ctx, q, sinks, budget, store, queryID, execRef, &acct)
+		if err != nil {
+			return nil, 0, err
+		}
+		n := 0
+		if len(out) > 0 {
+			n = out[0].len()
+		}
+		return out, n, nil
+	}
 	switch {
 	case q.limit > 0 && len(q.order) > 0:
 		top := topK{k: q.limit, order: q.ranked}
@@ -682,7 +853,7 @@ func gather(ctx context.Context, q *query, sinks []*sink, budget *mem.Budget, op
 	}
 	if len(q.order) > 0 && q.limit == 0 {
 		var err error
-		if out, err = sorted(ctx, q, out, &acct, budget); err != nil {
+		if out, err = sorted(ctx, q, out, &acct, budget, store, queryID, execRef); err != nil {
 			return nil, 0, err
 		}
 	}
@@ -737,40 +908,190 @@ func estimateMergedBytes(cols int, sinks []*sink) int64 {
 	return total
 }
 
-// sorted returns the rows of cols in the query's order.
-func sorted(ctx context.Context, q *query, cols []colVec, acct *mem.Account, budget *mem.Budget) ([]colVec, error) {
-	n := cols[0].len()
-	permBytes := 8 * int64(n)
-	copyBytes := colVecsHeld(cols)
-	if err := acct.ReserveNow(permBytes + copyBytes); err != nil {
+func gatherExtSort(ctx context.Context, q *query, sinks []*sink, budget *mem.Budget, store spill.Store, queryID string, x *execution, acct *mem.Account) ([]colVec, error) {
+	merged := spill.NewExtSorter(spill.ExtSorterConfig{
+		Store:   store,
+		QueryID: queryID,
+		Budget:  budget,
+	})
+	defer merged.Close()
+
+	var keyBuf, payBuf []byte
+	for _, s := range sinks {
+		if s.sp != nil && s.sp.extSort != nil {
+			if err := merged.AdoptFrom(s.sp.extSort); err != nil {
+				return nil, err
+			}
+			_ = s.sp.extSort.Close()
+			s.sp.extSort = nil
+		}
+		if len(s.cols) > 0 && s.cols[0].len() > 0 {
+			n := s.cols[0].len()
+			for i := range n {
+				if i&1023 == 0 && ctx != nil && ctx.Err() != nil {
+					return nil, budget.Check(ctx.Err())
+				}
+				keyBuf = appendOrderKey(keyBuf[:0], q, s.cols, i)
+				payBuf = encodeColVecRow(payBuf[:0], s.cols, i)
+				if err := merged.Add(keyBuf, payBuf); err != nil {
+					return nil, err
+				}
+			}
+			for c := range s.cols {
+				s.cols[c] = colVec{}
+			}
+			_ = s.acct.SetNow(0)
+		}
+	}
+	reader, err := merged.Finish(ctx)
+	if err != nil {
 		return nil, err
 	}
-	defer acct.Release(permBytes)
-	perm := make([]int, n)
-	for i := range perm {
-		if i&4095 == 0 && ctx != nil && ctx.Err() != nil {
-			return nil, budget.Check(ctx.Err())
+	defer reader.Close()
+	if x != nil && budget != nil {
+		if sp := budget.SpilledBytes(); sp > x.spilledBytes.Load() {
+			x.spilledBytes.Store(sp)
 		}
-		perm[i] = i
 	}
-	err := querysort.Indices(ctx, perm, func(a, b int) int {
-		for _, o := range q.order {
-			if c := compareOrdered(cols[o.col].value(a), cols[o.col].value(b), o); c != 0 {
-				return c
+	out := make([]colVec, len(q.names))
+	rows := 0
+	for {
+		if rows&1023 == 0 {
+			if ctx != nil && ctx.Err() != nil {
+				return nil, budget.Check(ctx.Err())
+			}
+			if err := acct.Set(colVecsHeld(out)); err != nil {
+				return nil, err
 			}
 		}
-		return 0
-	})
-	if err != nil {
-		return nil, budget.Check(err)
+		_, payload, ok, err := reader.Next()
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			break
+		}
+		decodeColVecRow(payload, out)
+		rows++
 	}
+	if err := acct.SetNow(colVecsHeld(out)); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// sorted returns the rows of cols in the query's order using 8-byte inline
+// radix prefix sort in memory, or external .lxsp merge sort when working
+// memory approaches SoftLimit().
+func sorted(ctx context.Context, q *query, cols []colVec, acct *mem.Account, budget *mem.Budget, store spill.Store, queryID string, x *execution) ([]colVec, error) {
+	n := cols[0].len()
+	if n <= 1 {
+		return cols, nil
+	}
+	entryBytes := int64(n) * int64(unsafe.Sizeof(spill.SortEntry{}))
+	copyBytes := colVecsHeld(cols)
+
+	// External sort path when spilling is configured and sorting in place would
+	// push past SoftLimit().
+	if store != nil && budget != nil && (budget.ShouldSpill() || (budget.SoftLimit() > 0 && entryBytes+copyBytes >= budget.SoftLimit())) {
+		sorter := spill.NewExtSorter(spill.ExtSorterConfig{
+			Store:   store,
+			QueryID: queryID,
+			Budget:  budget,
+		})
+		defer sorter.Close()
+		var keyBuf, payBuf []byte
+		for i := range n {
+			if i&1023 == 0 && ctx != nil && ctx.Err() != nil {
+				return nil, budget.Check(ctx.Err())
+			}
+			keyBuf = appendOrderKey(keyBuf[:0], q, cols, i)
+			payBuf = encodeColVecRow(payBuf[:0], cols, i)
+			if err := sorter.Add(keyBuf, payBuf); err != nil {
+				return nil, err
+			}
+		}
+		// Release unsorted source columns before materializing sorted output.
+		for c := range cols {
+			cols[c] = colVec{}
+		}
+		_ = acct.SetNow(0)
+		reader, err := sorter.Finish(ctx)
+		if err != nil {
+			return nil, err
+		}
+		defer reader.Close()
+		if x != nil {
+			if sp := budget.SpilledBytes(); sp > x.spilledBytes.Load() {
+				x.spilledBytes.Store(sp)
+			}
+		}
+		out := make([]colVec, len(cols))
+		for row := 0; ; row++ {
+			if row&1023 == 0 {
+				if ctx != nil && ctx.Err() != nil {
+					return nil, budget.Check(ctx.Err())
+				}
+				if err := acct.Set(colVecsHeld(out)); err != nil {
+					return nil, err
+				}
+			}
+			_, payload, ok, err := reader.Next()
+			if err != nil {
+				return nil, err
+			}
+			if !ok {
+				break
+			}
+			decodeColVecRow(payload, out)
+		}
+		if err := acct.SetNow(colVecsHeld(out)); err != nil {
+			return nil, err
+		}
+		return out, nil
+	}
+
+	// Fast in-RAM path: encode memcomparable keys once and radix-sort 8-byte
+	// inline prefixes (zero virtual compareOrdered dispatch per comparison).
+	if err := acct.ReserveNow(entryBytes + copyBytes); err != nil {
+		return nil, err
+	}
+	keyArenaCharged := int64(0)
+	defer func() {
+		acct.Release(entryBytes + keyArenaCharged)
+	}()
+	entries := make([]spill.SortEntry, n)
+	keyArena := make([]byte, 0, n*16)
+	for i := range n {
+		if i&4095 == 0 {
+			if ctx != nil && ctx.Err() != nil {
+				return nil, budget.Check(ctx.Err())
+			}
+			if kc := int64(cap(keyArena)); kc > keyArenaCharged {
+				if err := acct.Add(kc - keyArenaCharged); err != nil {
+					return nil, err
+				}
+				keyArenaCharged = kc
+			}
+		}
+		off := len(keyArena)
+		keyArena = appendOrderKey(keyArena, q, cols, i)
+		key := keyArena[off:]
+		entries[i] = spill.SortEntry{
+			Prefix: spill.SortKeyPrefix(key),
+			KeyOff: uint32(off),
+			KeyLen: uint32(len(key)),
+			RowIdx: uint32(i),
+		}
+	}
+	spill.SortEntries(entries, keyArena)
 	out := make([]colVec, len(cols))
 	for c := range cols {
-		for at, i := range perm {
+		for at, e := range entries {
 			if at&4095 == 0 && ctx != nil && ctx.Err() != nil {
 				return nil, budget.Check(ctx.Err())
 			}
-			out[c].appendFrom(&cols[c], i)
+			out[c].appendFrom(&cols[c], int(e.RowIdx))
 		}
 	}
 

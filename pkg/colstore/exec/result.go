@@ -79,6 +79,9 @@ type Stats struct {
 	// HeldBytes is the memory the query held at its end: arenas, logs and
 	// reusable buffers.
 	HeldBytes int64
+	// SpilledBytes is the total on-disk bytes written to out-of-core spill
+	// files during this query execution.
+	SpilledBytes int64
 	// Ordered is set when the groups were aggregated in sort key order.
 	Ordered bool
 	// HashedFor says what in the rows kept a plan that was laid out for

@@ -189,6 +189,10 @@ type target struct {
 	one int
 	// global maps a group to the id every worker shares for it.
 	global []uint32
+	// Key lookup fields used only when x.keyEmbedded is active.
+	localPart *keyPart
+	inPlace   bool
+	fromTable bool
 }
 
 // aggWorker is the aggregation state of one worker for one query.
@@ -215,6 +219,9 @@ type aggWorker struct {
 	// distinct count and shared group.
 	dlogs []*vec.KeyPartitions
 	users [][]int64
+	// sp holds out-of-core spill arenas and file handles; nil when spilling is
+	// disabled so in-RAM workers pay zero struct bloat or GC scan cost.
+	sp *aggWorkerSpill
 	// floats records which arguments read a float.
 	floats []bool
 	one    [1]uint32
@@ -238,7 +245,12 @@ func (a *aggWorker) init(w *worker) {
 	a.w, a.s, a.plan = w, &w.scratch.agg, w.q.agg
 	a.acct.Init(w.x.budget, w.x.op)
 	a.stride = len(a.plan.words)
-	a.heap.init(w.arena)
+	tableArena := w.arena
+	if w.x.spill != nil && w.x.budget != nil {
+		a.sp = &aggWorkerSpill{tableArena: mem.NewArenaWithBudget(w.x.budget, w.x.op)}
+		tableArena = a.sp.tableArena
+	}
+	a.heap.init(tableArena)
 	a.floats = make([]bool, len(a.plan.args))
 	a.s.parts = fit(a.s.parts, len(a.plan.keys))
 	a.s.okeys, a.s.ohas = fit(a.s.okeys, len(a.plan.orders)), fit(a.s.ohas, len(a.plan.orders))
@@ -247,19 +259,35 @@ func (a *aggWorker) init(w *worker) {
 		a.counted = w.q.ordered.estimated
 	}
 	for i := 0; i < a.plan.distinct && !a.streaming; i++ {
-		a.dlogs = append(a.dlogs, vec.NewKeyPartitions(w.arena, partitionBits))
+		da := w.arena
+		if a.sp != nil {
+			da = mem.NewArenaWithBudget(w.x.budget, w.x.op)
+			a.sp.dlogArenas = append(a.sp.dlogArenas, da)
+		}
+		a.dlogs = append(a.dlogs, vec.NewKeyPartitions(da, partitionBits))
 	}
 	if len(a.plan.keys) == 0 {
-		a.words = append(mem.Grow(w.arena, a.words, a.stride), a.plan.init...)
+		a.words = append(mem.Grow(tableArena, a.words, a.stride), a.plan.init...)
 		a.groups = 1
 	}
 	a.coded.init(a)
 }
 
+func (a *aggWorker) tableArena() *mem.Arena {
+	if a.sp != nil {
+		if a.sp.tableArena == nil {
+			a.sp.tableArena = mem.NewArenaWithBudget(a.w.x.budget, a.w.x.op)
+			a.heap.init(a.sp.tableArena)
+		}
+		return a.sp.tableArena
+	}
+	return a.w.arena
+}
+
 // group returns the worker's number for the group with the encoded key.
 func (a *aggWorker) group(key []byte, h uint64) int {
 	if a.table == nil {
-		a.table = vec.NewByteTable(a.w.arena)
+		a.table = vec.NewByteTable(a.tableArena())
 	}
 	id := a.table.IDHashed(key, h)
 	if id != a.groups {
@@ -275,7 +303,7 @@ func (a *aggWorker) group(key []byte, h uint64) int {
 		a.words = append(a.words, a.plan.init...)
 		if a.plan.group >= 0 {
 			shared := a.w.x.shared.id(a.w, key, h)
-			a.global = append(mem.Grow(a.w.arena, a.global, 1), shared)
+			a.global = append(mem.Grow(a.tableArena(), a.global, 1), shared)
 			a.words[id*a.stride+a.plan.group] = int64(shared)
 		}
 	}
@@ -288,13 +316,36 @@ func (a *aggWorker) spill() {
 	if a.groups == 0 || a.table == nil {
 		return
 	}
-	if !a.plan.sharedOnly {
+	x := a.w.x
+	if !a.plan.sharedOnly || x.keyEmbedded.Load() {
 		for g := 0; g < a.groups; g++ {
-			if g&1023 == 0 && a.w.x.check() != nil {
+			if g&1023 == 0 && x.check() != nil {
 				return
 			}
-			a.stage(a.table.KeyHash(g), 0, false, a.table.Key(g), a.words[g*a.stride:(g+1)*a.stride])
+			var words []int64
+			if a.stride > 0 {
+				words = a.words[g*a.stride : (g+1)*a.stride]
+			}
+			a.stage(a.table.KeyHash(g), 0, false, a.table.Key(g), words)
 		}
+	}
+	// When spilling to disk, drop the worker's table arena slabs immediately
+	// so RAM is returned to the budget.
+	if a.sp != nil && (x.spilling.Load() || x.shouldSpill()) {
+		a.table.Release()
+		a.table = nil
+		if a.words != nil {
+			wordPool.Put(a.words)
+			a.words = nil
+		}
+		a.global = nil
+		a.groups = 0
+		if a.sp.tableArena != nil {
+			a.heap.drop()
+			a.sp.tableArena.Free()
+			a.heap.init(a.sp.tableArena)
+		}
+		return
 	}
 	// Every state the heap holds belonged to a group of the table.
 	a.heap.reset()
@@ -372,7 +423,7 @@ func (a *aggWorker) block(n int, idx []uint32) error {
 	switch {
 	case domain == 1:
 		g := a.group(a.codeKey(0))
-		err = a.feed(&target{words: a.words, one: g, global: a.global}, n, idx)
+		err = a.feed(&target{words: a.words, one: g, global: a.global, fromTable: true}, n, idx)
 	case a.plan.rowsOnly:
 		a.histogram(n, idx, domain)
 	default:
@@ -393,11 +444,14 @@ func (a *aggWorker) block(n int, idx []uint32) error {
 			}
 			gid[j] = uint32(g)
 		}
-		err = a.feed(&target{words: a.words, gid: gid, global: a.global}, n, idx)
+		err = a.feed(&target{words: a.words, gid: gid, global: a.global, fromTable: true}, n, idx)
 	}
 	// Keys too long for the table to hold many of count as that many.
-	if a.groups > a.w.x.limits.TableGroups || (a.table != nil && a.table.Full()) {
+	if a.groups > a.w.x.limits.TableGroups || (a.table != nil && a.table.Full()) || (a.groups > 0 && a.w.x.shouldSpill()) {
 		a.spill()
+		if a.staged != nil && a.w.x.shouldSpill() {
+			a.spillStagedToDisk()
+		}
 	}
 	if err == nil {
 		err, a.err = a.err, nil
@@ -980,8 +1034,11 @@ func (a *aggWorker) byRow(n int, idx []uint32) error {
 	}
 	if fold {
 		err := a.foldRuns(p, inPlace, n, idx)
-		if a.groups >= min(warmGroups, a.w.x.limits.TableGroups) || a.table.Full() {
+		if a.groups >= min(warmGroups, a.w.x.limits.TableGroups) || (a.table != nil && a.table.Full()) || (a.groups > 0 && a.w.x.shouldSpill()) {
 			a.spill()
+			if a.staged != nil && a.w.x.shouldSpill() {
+				a.spillStagedToDisk()
+			}
 		}
 		return err
 	}
@@ -989,10 +1046,25 @@ func (a *aggWorker) byRow(n int, idx []uint32) error {
 		s.lglobal = sized(s.lglobal, groups)
 		a.sharedRunIDs(p, inPlace)
 		if a.plan.sharedOnly {
-			t := target{gid: gid, global: s.lglobal}
+			t := target{gid: gid, global: s.lglobal, localPart: p, inPlace: inPlace}
 			for i := range a.plan.args {
 				if err := a.feedArg(i, &t, n, idx); err != nil {
 					return err
+				}
+			}
+			if a.w.x.keyEmbedded.Load() {
+				start := uint32(0)
+				for g := 0; g < groups; g++ {
+					switch {
+					case !inPlace:
+						a.stage(s.lhash[g], 0, false, s.lkeys[start:s.lends[g]], a.plan.init)
+						start = s.lends[g]
+					case p.col.Valid != nil && !p.col.Valid.Get(int(s.lrows[g])):
+						a.stage(s.lhash[g], p.absent, true, nil, a.plan.init)
+					default:
+						r := s.lrows[g]
+						a.stage(s.lhash[g], bytesTag(p.kind), true, p.col.Data[p.col.Offsets[r]:p.col.Offsets[r+1]], a.plan.init)
+					}
 				}
 			}
 			return nil
@@ -1003,7 +1075,7 @@ func (a *aggWorker) byRow(n int, idx []uint32) error {
 		for g := 0; g < groups; g++ {
 			copy(s.lwords[g*a.stride:], a.plan.init)
 		}
-		t := target{words: s.lwords, gid: gid}
+		t := target{words: s.lwords, gid: gid, localPart: p, inPlace: inPlace}
 		if a.plan.distinct > 0 {
 			for g, id := range s.lglobal {
 				s.lwords[g*a.stride+a.plan.group] = int64(id)
@@ -1150,7 +1222,7 @@ func (a *aggWorker) foldRuns(p *keyPart, inPlace bool, n int, idx []uint32) erro
 	for j, g := range s.gid {
 		s.gid[j] = s.lglobal[g]
 	}
-	return a.feed(&target{words: a.words, gid: s.gid, global: a.global}, n, idx)
+	return a.feed(&target{words: a.words, gid: s.gid, global: a.global, fromTable: true}, n, idx)
 }
 
 // localKey returns the encoded key of a group of the block.
@@ -1903,6 +1975,7 @@ func (a *aggWorker) floatWords(arg *aggArg, t *target, gid []uint32, vals []floa
 
 // distinctFloats logs n floats for the distinct counts of an argument.
 func (a *aggWorker) distinctFloats(arg *aggArg, t *target, gid []uint32, vals []float64, rows []uint32, n int) {
+	embedded := a.w.x.keyEmbedded.Load()
 	for _, d := range arg.distinct {
 		if a.streaming {
 			break
@@ -1918,12 +1991,17 @@ func (a *aggWorker) distinctFloats(arg *aggArg, t *target, gid []uint32, vals []
 				v = vals[rows[j]]
 			}
 			// A float that equals an integer counts as that integer.
+			var lo, hi uint64
 			if i, ok := whole(v); ok {
-				a.addDistinct(log, t.global[g], vec.Mix64(uint64(i)), vec.Mix64(uint64(i)^kindSeeds[vec.KindInt]))
-
-				continue
+				lo, hi = vec.Mix64(uint64(i)), vec.Mix64(uint64(i)^kindSeeds[vec.KindInt])
+			} else {
+				lo, hi = vec.Mix64(math.Float64bits(v)), vec.Mix64(math.Float64bits(v)^kindSeeds[vec.KindFloat])
 			}
-			a.addDistinct(log, t.global[g], vec.Mix64(math.Float64bits(v)), vec.Mix64(math.Float64bits(v)^kindSeeds[vec.KindFloat]))
+			if !embedded {
+				a.addDistinct(log, t.global[g], lo, hi)
+			} else {
+				a.addDistinctFor(d, log, t, g, lo, hi)
+			}
 		}
 		a.settle(d)
 	}
@@ -1945,9 +2023,40 @@ func (a *aggWorker) addDistinct(log *vec.KeyPartitions, group uint32, lo, hi uin
 	log.AddPair(lo^vec.Mix64(uint64(group)+1), hi, group)
 }
 
+// addDistinctFor routes a distinct value when keyEmbedded is active.
+func (a *aggWorker) addDistinctFor(d int, log *vec.KeyPartitions, t *target, g int, lo, hi uint64) {
+	if gid := t.global[g]; gid != keyEmbeddedGroupID {
+		a.addDistinct(log, gid, lo, hi)
+		return
+	}
+	if t.fromTable {
+		a.addDistinctKey(d, a.table.KeyHash(g), a.table.Key(g), lo, hi)
+		return
+	}
+	a.addDistinctKey(d, a.s.lhash[g], a.localKey(t.localPart, t.inPlace, g), lo, hi)
+}
+
 func (a *aggWorker) distinctInts(d int, t *target, gid []uint32, vals []int64, rows []uint32, n int) {
 	log := a.dlogs[d]
 	lastG, last := -1, int64(0)
+	if !a.w.x.keyEmbedded.Load() {
+		for j := 0; j < n; j++ {
+			g := t.one
+			if t.gid != nil {
+				g = int(gid[j])
+			}
+			v := vals[j]
+			if rows != nil {
+				v = vals[rows[j]]
+			}
+			if g == lastG && v == last {
+				continue
+			}
+			lastG, last = g, v
+			a.addDistinct(log, t.global[g], vec.Mix64(uint64(v)), vec.Mix64(uint64(v)^kindSeeds[vec.KindInt]))
+		}
+		return
+	}
 	for j := 0; j < n; j++ {
 		g := t.one
 		if t.gid != nil {
@@ -1961,7 +2070,7 @@ func (a *aggWorker) distinctInts(d int, t *target, gid []uint32, vals []int64, r
 			continue
 		}
 		lastG, last = g, v
-		a.addDistinct(log, t.global[g], vec.Mix64(uint64(v)), vec.Mix64(uint64(v)^kindSeeds[vec.KindInt]))
+		a.addDistinctFor(d, log, t, g, vec.Mix64(uint64(v)), vec.Mix64(uint64(v)^kindSeeds[vec.KindInt]))
 	}
 }
 
@@ -1970,6 +2079,7 @@ func (a *aggWorker) distinctInts(d int, t *target, gid []uint32, vals []int64, r
 func (a *aggWorker) distinctBytes(d int, t *target, c *vec.Column, kind vec.Kind, gid, rows []uint32, n int) {
 	log := a.dlogs[d]
 	seed := kindSeeds[kind]
+	embedded := a.w.x.keyEmbedded.Load()
 	if kind == vec.KindBool {
 		for j := 0; j < n; j++ {
 			g, r := t.one, j
@@ -1983,7 +2093,11 @@ func (a *aggWorker) distinctBytes(d int, t *target, c *vec.Column, kind vec.Kind
 			if c.Bool(r) {
 				v = 1
 			}
-			a.addDistinct(log, t.global[g], vec.Mix64(v), vec.Mix64(v^seed))
+			if !embedded {
+				a.addDistinct(log, t.global[g], vec.Mix64(v), vec.Mix64(v^seed))
+			} else {
+				a.addDistinctFor(d, log, t, g, vec.Mix64(v), vec.Mix64(v^seed))
+			}
 		}
 
 		return
@@ -2011,7 +2125,11 @@ func (a *aggWorker) distinctBytes(d int, t *target, c *vec.Column, kind vec.Kind
 				hashes[2*code], hashes[2*code+1] = vec.Hash128(c.DictValue(code))
 			}
 			added[code] = uint32(g) + 1
-			a.addDistinct(log, t.global[g], hashes[2*code], hashes[2*code+1]^seed)
+			if !embedded {
+				a.addDistinct(log, t.global[g], hashes[2*code], hashes[2*code+1]^seed)
+			} else {
+				a.addDistinctFor(d, log, t, g, hashes[2*code], hashes[2*code+1]^seed)
+			}
 		}
 
 		return
@@ -2039,7 +2157,11 @@ func (a *aggWorker) distinctBytes(d int, t *target, c *vec.Column, kind vec.Kind
 		}
 		lastG, last = g, v
 		lo, hi := vec.Hash128(v)
-		a.addDistinct(log, t.global[g], lo, hi^seed)
+		if !embedded {
+			a.addDistinct(log, t.global[g], lo, hi^seed)
+		} else {
+			a.addDistinctFor(d, log, t, g, lo, hi^seed)
+		}
 	}
 }
 

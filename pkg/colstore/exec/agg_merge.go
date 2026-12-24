@@ -76,6 +76,7 @@ func (x *execution) merger(slot int) *merger {
 		m.own.table = vec.NewByteTable(m.arena)
 		m.sink.init(x.q)
 		m.sink.initBudget(x.budget, x.op)
+		m.sink.initSpill(x.spill, x.queryID, x)
 	}
 
 	return m
@@ -107,12 +108,42 @@ func (x *execution) finishAggregate(ws []*worker) ([]*sink, error) {
 	if plan.chart != nil {
 		return x.finishChart(ws, floats, staged, total)
 	}
+	if x.keyEmbedded.Load() {
+		if err := x.finishKeyEmbeddedAggregate(ws, floats); err != nil {
+			return nil, err
+		}
+		var sinks []*sink
+		for i := range x.mergers {
+			if x.mergers[i].arena != nil {
+				sinks = append(sinks, &x.mergers[i].sink)
+			}
+		}
+		return sinks, nil
+	}
 	var distinct [][]int64
 	if plan.distinct > 0 {
 		var err error
-		if distinct, err = x.mergeDistinct(ws); err != nil {
+		if x.dSpilling.Load() {
+			distinct, err = x.mergeSpilledDistinct(ws)
+		} else {
+			distinct, err = x.mergeDistinct(ws)
+		}
+		if err != nil {
 			return nil, err
 		}
+	}
+
+	if x.spilling.Load() && len(plan.keys) > 0 && !plan.sharedOnly {
+		if err := x.finishSpilledGroups(ws, floats, distinct); err != nil {
+			return nil, err
+		}
+		var sinks []*sink
+		for i := range x.mergers {
+			if x.mergers[i].arena != nil {
+				sinks = append(sinks, &x.mergers[i].sink)
+			}
+		}
+		return sinks, nil
 	}
 
 	m := x.merger(0)

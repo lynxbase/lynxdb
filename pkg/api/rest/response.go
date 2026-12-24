@@ -36,6 +36,7 @@ const (
 	ErrCodeQueryInternalError  ErrorCode = "QUERY_INTERNAL_ERROR"
 	ErrCodeQueryTimeout        ErrorCode = "QUERY_TIMEOUT"
 	ErrCodeQueryMemoryLimit    ErrorCode = "QUERY_MEMORY_LIMIT"
+	ErrCodeSpillDiskFull       ErrorCode = "SPILL_DISK_FULL"
 	ErrCodeUnsupportedCommand  ErrorCode = "UNSUPPORTED_COMMAND"
 	ErrCodeSyntaxError         ErrorCode = "SYNTAX_ERROR"
 	ErrCodeSemanticError       ErrorCode = "SEMANTIC_ERROR"
@@ -135,6 +136,7 @@ type queryStats struct {
 	BlocksMatched               int64  `json:"blocks_matched"`
 	RowsMatched                 int64  `json:"rows_matched"`
 	HeldBytes                   int64  `json:"held_bytes"`
+	SpilledBytes                int64  `json:"spilled_bytes"`
 	Ordered                     bool   `json:"ordered"`
 	HashedFor                   string `json:"hashed_for,omitempty"`
 }
@@ -208,7 +210,8 @@ func WithStats(st exec.Stats) MetaOpt {
 			ColumnsFilteredByCode: st.ColumnsFilteredByCode, ColumnsRuledOutByDictionary: st.ColumnsRuledOutByDictionary,
 			AggregatedByCode: st.AggregatedByCode,
 			BlocksMatched:    st.BlocksMatched, RowsMatched: st.RowsMatched, HeldBytes: st.HeldBytes,
-			Ordered: st.Ordered, HashedFor: st.HashedFor,
+			SpilledBytes: st.SpilledBytes,
+			Ordered:      st.Ordered, HashedFor: st.HashedFor,
 		}
 	}
 }

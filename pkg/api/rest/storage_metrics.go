@@ -70,6 +70,26 @@ func (pm *PrometheusMetrics) registerStorage(db *database.DB) {
 		Name: "lynxdb_spill_disk_limit_bytes",
 		Help: "Effective disk byte quota for out-of-core spill scratch files.",
 	}, func() float64 { return float64(db.SpillQuota().Limit()) }))
+	pm.registry.MustRegister(spillBytesCollector{db})
+}
+
+var spillBytesTotal = prometheus.NewDesc(
+	"lynxdb_spill_bytes_total",
+	"Cumulative bytes written to out-of-core spill files by operator.",
+	[]string{"op"},
+	nil,
+)
+
+type spillBytesCollector struct{ db *database.DB }
+
+func (c spillBytesCollector) Describe(ch chan<- *prometheus.Desc) {
+	ch <- spillBytesTotal
+}
+
+func (c spillBytesCollector) Collect(ch chan<- prometheus.Metric) {
+	for _, entry := range c.db.SpillStore().BytesByOp() {
+		ch <- prometheus.MustNewConstMetric(spillBytesTotal, prometheus.CounterValue, float64(entry.Bytes), entry.Op)
+	}
 }
 
 var (

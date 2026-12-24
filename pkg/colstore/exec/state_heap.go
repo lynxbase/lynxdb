@@ -44,6 +44,14 @@ func (h *stateHeap) reset() {
 	clear(h.free[:])
 }
 
+// drop releases references to all arena-backed chunks; must be called whenever
+// the underlying arena is freed so subsequent allocations carve fresh chunks.
+func (h *stateHeap) drop() {
+	h.chunks = nil
+	h.cur, h.at = 0, 0
+	clear(h.free[:])
+}
+
 func (h *stateHeap) block(ref stateRef) (b []byte, size int) {
 	c := h.chunks[int(ref>>32&0xffffff)-1]
 	off := int(uint32(ref))

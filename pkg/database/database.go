@@ -153,6 +153,7 @@ type DB struct {
 	ingestBudget  *colstore.IngestBudget
 	mergeBudget   *colstore.MergeBudget
 	spillQuota    *spill.DiskQuota
+	spillStore    *spill.LocalStore
 	scheduler     AdmissionScheduler
 	fastScheduler *FairQueueScheduler
 	resultCache   *exec.ResultCache
@@ -253,6 +254,18 @@ func Open(cfg Config) (*DB, error) {
 		MaxSpillBytes: cfg.MaxSpillBytes,
 		MinFreeSpace:  cfg.MinFreeSpace,
 	})
+	db.spillStore = spill.NewLocalStore(spill.Config{
+		Dir:        db.spillQuota.Dir(),
+		ChunkBytes: spill.DefaultChunkBytes,
+		Compress:   true,
+		Quota:      db.spillQuota,
+	})
+	if removed, reclaimed, serr := db.spillStore.SweepStale(); serr != nil {
+		db.log.Warn("spill stale sweep failed", "dir", db.spillStore.Dir(), "error", serr)
+	} else if removed > 0 {
+		db.log.Info("reclaimed orphaned spill files on startup",
+			"dir", db.spillStore.Dir(), "files", removed, "bytes", reclaimed)
+	}
 	db.checkSpace()
 	db.maxMemory.Store(cfg.MaxMemory)
 	db.SetQueryTimeout(cfg.QueryTimeout)
@@ -675,6 +688,9 @@ func (db *DB) queryContext(parent context.Context, opts QueryOptions, start time
 	if opts.IOStats != nil && objstore.IOStatsFrom(ctx) == nil {
 		ctx = objstore.WithIOStats(ctx, opts.IOStats)
 	}
+	if db.spillStore != nil && spill.StoreFrom(ctx) == nil {
+		ctx = spill.WithStore(ctx, db.spillStore)
+	}
 	return ctx, cancel, budget
 }
 
@@ -722,6 +738,9 @@ func (db *DB) NotifyKeyQuotaChanged() {
 		db.fastScheduler.NotifyKeyQuotaChanged()
 	}
 }
+
+// SpillStore returns the server's local out-of-core spill store.
+func (db *DB) SpillStore() *spill.LocalStore { return db.spillStore }
 
 // RootPool returns the server-wide memory pool hierarchy configured on db, or nil.
 func (db *DB) RootPool() *mem.RootPool { return db.cfg.RootPool }
@@ -941,6 +960,9 @@ func (db *DB) Close() error {
 		err = db.core.Close()
 		if db.resultCache != nil {
 			db.resultCache.Clear()
+		}
+		if db.spillStore != nil {
+			_ = db.spillStore.Close()
 		}
 	})
 

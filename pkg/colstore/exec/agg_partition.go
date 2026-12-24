@@ -91,12 +91,20 @@ func partitionBitsFor(workers, budgetBytes int) int {
 	return min(b, capBits)
 }
 
+// spillPartitionBits returns the radix partition fanout [8..12] (256..4096)
+// used when out-of-core spilling is enabled so disk partitions always divide
+// state cleanly regardless of how tight the RAM SoftLimit is.
+func spillPartitionBits(workers int) int {
+	return min(max(bits.Len(uint(8*workers-1)), minPartitionBits), maxPartitionBits)
+}
+
 // groupPartition holds the groups whose keys hash into one partition, for
 // all workers of a query: the table numbers the groups, words holds their
 // states of fixed size, a row per group, and heap the others. A worker
 // takes the partition to merge the groups it has staged for it.
 type groupPartition struct {
 	mu    sync.Mutex
+	arena *mem.Arena
 	table *vec.ByteTable
 	words []int64
 	heap  stateHeap
@@ -122,8 +130,12 @@ func (gp *groupPartition) held() int {
 	if gp.table == nil {
 		return 0
 	}
+	n := gp.table.Retained() + 8*cap(gp.words)
+	if gp.arena != nil {
+		n += gp.arena.Size()
+	}
 
-	return gp.table.Retained() + 8*cap(gp.words)
+	return n
 }
 
 func (gp *groupPartition) release() {
@@ -133,6 +145,10 @@ func (gp *groupPartition) release() {
 		gp.table = nil
 		gp.words = nil
 		gp.n = 0
+	}
+	if gp.arena != nil {
+		gp.arena.Free()
+		gp.arena = nil
 	}
 	gp.acct.ReleaseAll()
 }
@@ -262,7 +278,14 @@ func (a *aggWorker) stage(h uint64, tag byte, tagged bool, key []byte, words []i
 	}
 	x := a.w.x
 	if a.staged == nil {
-		a.staged = vec.NewKeyPartitions(a.w.arena, x.partBits)
+		stageArena := a.w.arena
+		if a.sp != nil {
+			if a.sp.stageArena == nil {
+				a.sp.stageArena = mem.NewArenaWithBudget(x.budget, x.op)
+			}
+			stageArena = a.sp.stageArena
+		}
+		a.staged = vec.NewKeyPartitions(stageArena, x.partBits)
 	}
 	a.staged.AddKey(h, tag, tagged, key, words, tail)
 	// What the worker holds for the codes of a part is of its share too.
@@ -270,7 +293,20 @@ func (a *aggWorker) stage(h uint64, tag byte, tagged bool, key []byte, words []i
 	if a.coded.part != nil {
 		held += a.coded.waiting()
 	}
-	if held > x.limits.StageBudget/len(x.workers) {
+	share := x.limits.StageBudget / len(x.workers)
+	if held > share || (x.spill != nil && a.staged.Size() >= 256<<10 && (x.spilling.Load() || x.shouldSpill())) {
+		if x.spill != nil && (x.spilling.Load() || x.shouldSpill()) {
+			a.spillStagedToDisk()
+			return
+		}
+		// Avoid allocating 1<<partBits in-RAM groupPartition ByteTables when
+		// their combined baseline footprint exceeds SoftLimit/2; let staged
+		// keep buffering until ShouldSpill() triggers disk spill instead.
+		if x.spill != nil && x.budget != nil {
+			if soft := x.budget.SoftLimit(); soft > 0 && int64(1<<x.partBits)*partitionBaseBytes > soft/2 {
+				return
+			}
+		}
 		a.unstage()
 	}
 }
@@ -284,11 +320,18 @@ func (a *aggWorker) unstage() {
 			return
 		}
 		gp := x.partition(p)
+		arena := a.w.arena
+		if x.spill != nil && x.budget != nil {
+			if gp.arena == nil {
+				gp.arena = mem.NewArenaWithBudget(x.budget, x.op)
+			}
+			arena = gp.arena
+		}
 		a.staged.Drain(p, func(chunk []byte) {
 			if x.check() != nil {
 				return
 			}
-			_ = gp.merge(a.plan, chunk, a.w.arena, &a.s.lookup, true, x)
+			_ = gp.merge(a.plan, chunk, arena, &a.s.lookup, true, x)
 		})
 	})
 }
@@ -352,7 +395,19 @@ type distinctPartition struct {
 func (a *aggWorker) settle(d int) {
 	x := a.w.x
 	log := a.dlogs[d]
-	if log.Size() <= x.limits.StageBudget/len(x.workers) {
+	if log == nil {
+		return
+	}
+	share := x.limits.StageBudget / len(x.workers)
+	if log.Size() <= share && !(x.spill != nil && log.Size() >= 256<<10 && (x.dSpilling.Load() || x.shouldSpill())) {
+		return
+	}
+	// When out-of-core spill is configured and memory pressure triggers (or
+	// sharedGroups is active alongside a spill store), flush dlogs to .lxsp
+	// instead of pinning 256 HashSet128s in RAM so both distinct spill and
+	// key-embedded fallback stay lossless.
+	if x.spill != nil && (x.dSpilling.Load() || x.shouldSpill() || x.shared != nil) {
+		a.spillDlogToDisk(d)
 		return
 	}
 	if a.users == nil {

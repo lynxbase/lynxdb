@@ -710,6 +710,9 @@ func (cg *codedGroups) count(t *codeTable, r int, codes []uint32) {
 // hold; domain is the number of combined codes of those. It reports false
 // when the rows are to be grouped by the strings instead.
 func (a *aggWorker) codedBlock(n int, idx []uint32, domain int) (bool, error) {
+	if a.w.x.keyEmbedded.Load() {
+		return false, nil
+	}
 	s, c := a.s, &a.coded
 	p := &s.parts[s.wide]
 	// What the other keys hold is numbered for all workers, a lookup for
@@ -856,6 +859,9 @@ func (c *codedWorker) otherID(code int) uint32 {
 // false when the values are to be read as strings instead: the bits of the
 // groups would take more than the rows brought to the part so far warrant.
 func (a *aggWorker) codedValues(i int, ref *part.ColumnRef, d *part.Dictionary, t *target, n int, idx []uint32) (bool, error) {
+	if a.w.x.keyEmbedded.Load() {
+		return false, nil
+	}
 	c := &a.coded
 	arg := &a.plan.args[i]
 	c.enter()

@@ -12,41 +12,62 @@ import (
 // sharedGroups assigns the same dense ID to every occurrence of a group,
 // including occurrences on different workers or on opposite sides of a spill.
 type sharedGroups struct {
-	count  atomic.Uint32
-	shards [64]groupShard
+	count     atomic.Uint32
+	heldBytes atomic.Int64
+	shards    [64]groupShard
 }
 
 const sharedGroupBytes = int64(unsafe.Sizeof(sharedGroups{}))
 
 type groupShard struct {
-	mu    sync.Mutex
-	table *vec.ByteTable
-	ids   []uint32
-	acct  mem.Account
+	mu       sync.Mutex
+	arena    *mem.Arena
+	table    *vec.ByteTable
+	ids      []uint32
+	acct     mem.Account
+	lastHeld int64
 	// Keep adjacent locks off the same cache line on ARM64.
 	_ [128]byte
 }
 
 func (s *sharedGroups) id(w *worker, key []byte, hash uint64) uint32 {
+	if w.x.keyEmbedded.Load() {
+		return keyEmbeddedGroupID
+	}
 	if len(w.x.workers) == 1 {
 		sh := &s.shards[0]
 		sh.use(w)
-		return sh.id(s, w, key, hash)
+		id := sh.id(s, w, key, hash)
+		if w.x.spill != nil && w.x.budget != nil {
+			w.x.checkKeyEmbedded()
+		}
+		return id
 	}
 	sh := &s.shards[hash>>58]
 	sh.mu.Lock()
-	defer sh.mu.Unlock()
 	sh.use(w)
-	return sh.id(s, w, key, hash)
+	id := sh.id(s, w, key, hash)
+	sh.mu.Unlock()
+	if id&127 == 0 && w.x.spill != nil && w.x.budget != nil {
+		w.x.checkKeyEmbedded()
+	}
+	return id
 }
 
 func (sh *groupShard) use(w *worker) {
 	if sh.table == nil {
-		sh.table = vec.NewByteTable(w.arena)
+		if w.x.spill != nil && w.x.budget != nil {
+			sh.arena = mem.NewArenaWithBudget(w.x.budget, w.x.op)
+			sh.table = vec.NewByteTable(sh.arena)
+		} else {
+			sh.table = vec.NewByteTable(w.arena)
+		}
 		sh.acct.Init(w.x.budget, w.x.op)
-	} else {
-		// All worker arenas outlive the merge. Borrow the caller's arena so
-		// touching a shard does not require a separate slab for its first key.
+		return
+	}
+	if sh.arena == nil {
+		// In-RAM fast path: borrow caller's arena (all worker arenas outlive
+		// the merge) so touching a shard never allocates a dedicated slab.
 		sh.table.SetArena(w.arena)
 	}
 }
@@ -55,13 +76,26 @@ func (sh *groupShard) id(s *sharedGroups, w *worker, key []byte, hash uint64) ui
 	before := sh.table.Len()
 	local := sh.table.IDHashed(key, hash)
 	if local == before {
+		arena := sh.arena
+		if arena == nil {
+			arena = w.arena
+		}
 		if len(w.x.workers) == 1 {
 			s.count.Store(uint32(local + 1))
 		} else {
-			sh.ids = append(mem.Grow(w.arena, sh.ids, 1), s.count.Add(1)-1)
+			sh.ids = append(mem.Grow(arena, sh.ids, 1), s.count.Add(1)-1)
 		}
-		if r := int64(sh.table.Retained()); r != sh.acct.Held() {
+		r := int64(sh.table.Retained())
+		if r != sh.acct.Held() {
 			_ = sh.acct.SetNow(r)
+		}
+		curHeld := r
+		if sh.arena != nil {
+			curHeld += int64(sh.arena.Size())
+		}
+		if delta := curHeld - sh.lastHeld; delta != 0 {
+			sh.lastHeld = curHeld
+			s.heldBytes.Add(delta)
 		}
 	}
 	return sh.global(local)
@@ -75,14 +109,9 @@ func (sh *groupShard) global(local int) uint32 {
 	return sh.ids[local]
 }
 
+// held returns a race-free snapshot of the bytes held across all shards.
 func (s *sharedGroups) held() int {
-	n := int(sharedGroupBytes)
-	for i := range s.shards {
-		if t := s.shards[i].table; t != nil {
-			n += t.Retained()
-		}
-	}
-	return n
+	return int(sharedGroupBytes + s.heldBytes.Load())
 }
 
 func (s *sharedGroups) release() {
@@ -90,20 +119,44 @@ func (s *sharedGroups) release() {
 		sh := &s.shards[i]
 		if sh.table != nil {
 			sh.table.Release()
-			sh.acct.ReleaseAll()
+			sh.table = nil
 		}
+		if sh.arena != nil {
+			sh.arena.Free()
+			sh.arena = nil
+		}
+		sh.ids = nil
+		sh.lastHeld = 0
+		sh.acct.ReleaseAll()
 	}
+	s.heldBytes.Store(0)
 }
 
 // sharedRunIDs groups the block's lookups by shard so one lock acquisition
 // resolves all the runs of that shard.
 func (a *aggWorker) sharedRunIDs(p *keyPart, inPlace bool) {
 	shared, s := a.w.x.shared, a.s
+	if a.w.x.keyEmbedded.Load() {
+		for g := range s.lhash {
+			s.lglobal[g] = keyEmbeddedGroupID
+		}
+		return
+	}
 	if len(a.w.x.workers) == 1 {
 		sh := &shared.shards[0]
 		sh.use(a.w)
 		for g, h := range s.lhash {
+			if a.w.x.keyEmbedded.Load() {
+				s.lglobal[g] = keyEmbeddedGroupID
+				continue
+			}
 			s.lglobal[g] = sh.id(shared, a.w, a.localKey(p, inPlace, g), h)
+			if g&127 == 127 && a.w.x.spill != nil && a.w.x.budget != nil {
+				a.w.x.checkKeyEmbedded()
+			}
+		}
+		if a.w.x.spill != nil && a.w.x.budget != nil {
+			a.w.x.checkKeyEmbedded()
 		}
 		return
 	}
@@ -126,8 +179,15 @@ func (a *aggWorker) sharedRunIDs(p *keyPart, inPlace bool) {
 			for head != 0 {
 				g := int(head - 1)
 				head = s.lglobal[g]
+				if a.w.x.keyEmbedded.Load() {
+					s.lglobal[g] = keyEmbeddedGroupID
+					continue
+				}
 				s.lglobal[g] = sh.id(shared, a.w, a.localKey(p, inPlace, g), s.lhash[g])
 			}
 		}()
+		if a.w.x.spill != nil && a.w.x.budget != nil {
+			a.w.x.checkKeyEmbedded()
+		}
 	}
 }
