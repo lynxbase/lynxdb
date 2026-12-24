@@ -2,13 +2,13 @@ package exec
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"maps"
 	"math"
 	"slices"
-	"sort"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -1591,27 +1591,24 @@ func (q *query) predInner(e *Expr, depth int) (*pred, error) {
 		if e.Op == OpOr {
 			kind = predOr
 		}
-		p := &pred{kind: kind}
-		for _, a := range e.Args {
-			arg, err := q.pred(a, depth+1)
-			if err != nil {
-				return nil, err
-			}
-			p.args = append(p.args, arg)
-			p.cost += arg.cost
+		args, err := q.appendFlatPredArgs(e.Op, kind, e.Args, depth, make([]*pred, 0, flatExprCount(e.Op, e.Args)))
+		if err != nil {
+			return nil, err
 		}
 		if kind == predAnd {
-			p.args = mergeRanges(p.args)
-			sort.SliceStable(p.args, func(i, j int) bool {
-				if p.args[i].cost != p.args[j].cost {
-					return p.args[i].cost < p.args[j].cost
-				}
-				// Of two words, the longer is rarer as a rule: a block
-				// searched for it first leaves fewer rows to search for the
-				// other.
-				return longestToken(p.args[i]) > longestToken(p.args[j])
-			})
-		} else {
+			args = mergeRanges(args)
+			if len(args) == 1 {
+				return args[0], nil
+			}
+			slices.SortStableFunc(args, comparePredCost)
+		} else if len(args) == 1 {
+			return args[0], nil
+		}
+		p := &pred{kind: kind, args: args}
+		for _, arg := range p.args {
+			p.cost += arg.cost
+		}
+		if kind == predOr {
 			if cost, ok := stringInOrCost(p.args); ok {
 				p.cost = cost
 			}
@@ -1868,29 +1865,88 @@ func (q *query) predExpr(e *Expr, depth int) (*pred, error) {
 	return &pred{kind: predExpr, left: s, cost: 12}, nil
 }
 
-// mergeRanges folds the integer range comparisons of one column among the
-// arguments of an And into one, so that a block is read once for them.
-func mergeRanges(args []*pred) []*pred {
-	out := args[:0]
+func flatExprCount(op Op, args []*Expr) int {
+	n := 0
 	for _, a := range args {
-		ranged := a.kind == predNum && a.onInt && !a.onFloat && !a.ne
-		merged := false
-		for _, b := range out {
-			if !ranged || b.kind != predNum || b.path != a.path || !b.onInt || b.onFloat || b.ne {
-				continue
-			}
-			b.lo, b.hi, b.none = max(b.lo, a.lo), min(b.hi, a.hi), b.none || a.none
-			b.none = b.none || b.lo > b.hi
-			merged = true
-
-			break
-		}
-		if !merged {
-			out = append(out, a)
+		if a != nil && a.Op == op {
+			n += flatExprCount(op, a.Args)
+		} else {
+			n++
 		}
 	}
 
-	return out
+	return n
+}
+
+func comparePredCost(a, b *pred) int {
+	if a.cost != b.cost {
+		return cmp.Compare(a.cost, b.cost)
+	}
+	// Of two words, the longer is rarer as a rule: a block searched for it
+	// first leaves fewer rows to search for the other.
+	return cmp.Compare(longestToken(b), longestToken(a))
+}
+
+// appendFlatPredArgs compiles the children of an OpAnd or OpOr expression
+// into dst, flattening nested nodes of the same operator before range merging,
+// cost sorting, or word-group construction.
+func (q *query) appendFlatPredArgs(op Op, kind predKind, args []*Expr, depth int, dst []*pred) ([]*pred, error) {
+	for _, a := range args {
+		if a == nil {
+			return nil, unsupported("missing filter expression")
+		}
+		if a.Op == op {
+			var err error
+			dst, err = q.appendFlatPredArgs(op, kind, a.Args, depth, dst)
+			if err != nil {
+				return nil, err
+			}
+
+			continue
+		}
+		arg, err := q.pred(a, depth+1)
+		if err != nil {
+			return nil, err
+		}
+		// Preserve a child node that carries its own _rest scalar fallback
+		// (such as either() over a KindAny comparison) so _rest blocks still
+		// dispatch through that fallback.
+		if arg.kind == kind && arg.restFallback == nil {
+			dst = append(dst, arg.args...)
+		} else {
+			dst = append(dst, arg)
+		}
+	}
+
+	return dst, nil
+}
+
+// mergeRanges folds the integer range comparisons of one column among the
+// arguments of an And into one, so that a block is read once for them.
+func mergeRanges(args []*pred) []*pred {
+	n := 0
+	for _, a := range args {
+		if a.kind == predNum && a.onInt && !a.onFloat && !a.ne && a.restFallback == nil {
+			merged := false
+			for _, b := range args[:n] {
+				if b.kind != predNum || b.path != a.path || !b.onInt || b.onFloat || b.ne || b.restFallback != nil {
+					continue
+				}
+				b.lo, b.hi, b.none = max(b.lo, a.lo), min(b.hi, a.hi), b.none || a.none
+				b.none = b.none || b.lo > b.hi
+				merged = true
+
+				break
+			}
+			if merged {
+				continue
+			}
+		}
+		args[n] = a
+		n++
+	}
+
+	return args[:n]
 }
 
 // flip returns the comparison that holds for (b, a) when op holds for (a, b).
