@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
@@ -1007,44 +1008,78 @@ func BenchmarkMayContainAnyTokenIn(b *testing.B) {
 	})
 }
 
+type indexed512CacheKey struct {
+	nBlocks     int
+	groupBlocks int
+	groupBytes  int
+}
+
+type indexed512CacheEntry struct {
+	once sync.Once
+	raw  []byte
+	err  error
+}
+
+var indexed512PartCache sync.Map
+
 // buildIndexed512BlockPart writes nBlocks identical-schema blocks with two
-// indexed text columns ("body" and "message") using opts.
+// indexed text columns ("body" and "message") using opts, memoizing the
+// immutable encoded bytes across tests with identical parameters.
 func buildIndexed512BlockPart(tb testing.TB, nBlocks int, opts Options) []byte {
 	tb.Helper()
-	r := rand.New(rand.NewSource(221))
-	words := []string{"error", "warn", "timeout", "retry", "connect", "closed", "ok", "auth"}
-	b := shred.NewBatch(shred.Options{})
-	for i := range 256 {
-		var body, msg strings.Builder
-		if i%2 == 0 {
-			body.WriteString("error ")
-		}
-		fmt.Fprintf(&body, "%s %s svc-%d req-%06x ", words[i%len(words)], words[(i*3)%len(words)], i%16, r.Uint32())
-		for k := range 12 {
-			fmt.Fprintf(&body, "b%02d_%04x ", k, (i*13+k*7)&0xfff)
-		}
-		fmt.Fprintf(&msg, "%s msg-%d trace-%06x ", words[(i+1)%len(words)], i%32, r.Uint32())
-		for k := range 12 {
-			fmt.Fprintf(&msg, "m%02d_%04x ", k, (i*17+k*5)&0xfff)
-		}
-		doc := fmt.Sprintf(`{"k":"k%04d","body":%q,"message":%q}`, i, body.String(), msg.String())
-		if err := b.AddJSON([]byte(doc), int64(i+1)); err != nil {
-			tb.Fatal(err)
-		}
+	key := indexed512CacheKey{
+		nBlocks:     nBlocks,
+		groupBlocks: opts.FilterGroupBlocks,
+		groupBytes:  opts.FilterGroupBytes,
 	}
-	var buf bytes.Buffer
-	w := NewWriter(&buf, opts)
-	w.pagedFrom, w.columnBytes, w.pageBytes = 4096, 1024, 4096
-	for range nBlocks {
-		if err := w.WriteBatch(b); err != nil {
-			tb.Fatal(err)
+	v, _ := indexed512PartCache.LoadOrStore(key, &indexed512CacheEntry{})
+	entry := v.(*indexed512CacheEntry)
+	entry.once.Do(func() {
+		r := rand.New(rand.NewSource(221))
+		words := []string{"error", "warn", "timeout", "retry", "connect", "closed", "ok", "auth"}
+		b := shred.NewBatch(shred.Options{})
+		for i := range 256 {
+			var body, msg strings.Builder
+			if i%2 == 0 {
+				body.WriteString("error ")
+			}
+			fmt.Fprintf(&body, "%s %s svc-%d req-%06x ", words[i%len(words)], words[(i*3)%len(words)], i%16, r.Uint32())
+			for k := range 12 {
+				fmt.Fprintf(&body, "b%02d_%04x ", k, (i*13+k*7)&0xfff)
+			}
+			fmt.Fprintf(&msg, "%s msg-%d trace-%06x ", words[(i+1)%len(words)], i%32, r.Uint32())
+			for k := range 12 {
+				fmt.Fprintf(&msg, "m%02d_%04x ", k, (i*17+k*5)&0xfff)
+			}
+			doc := fmt.Sprintf(`{"k":"k%04d","body":%q,"message":%q}`, i, body.String(), msg.String())
+			if err := b.AddJSON([]byte(doc), int64(i+1)); err != nil {
+				entry.err = err
+
+				return
+			}
 		}
-	}
-	if err := w.Close(); err != nil {
-		tb.Fatal(err)
+		var buf bytes.Buffer
+		w := NewWriter(&buf, opts)
+		w.pagedFrom, w.columnBytes, w.pageBytes = 4096, 1024, 4096
+		for range nBlocks {
+			if err := w.WriteBatch(b); err != nil {
+				entry.err = err
+
+				return
+			}
+		}
+		if err := w.Close(); err != nil {
+			entry.err = err
+
+			return
+		}
+		entry.raw = buf.Bytes()
+	})
+	if entry.err != nil {
+		tb.Fatal(entry.err)
 	}
 
-	return buf.Bytes()
+	return entry.raw
 }
 
 func TestCompact512BlockSingleGroupAndCoLocatedWordIndex(t *testing.T) {

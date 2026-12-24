@@ -232,6 +232,7 @@ func TestTieredReaderLXPTColdS3WarmL2AndHotL1(t *testing.T) {
 }
 
 func TestTieredReaderL2BitflipAndTransientS3CorruptionRecovery(t *testing.T) {
+	t.Parallel()
 	raw := buildTestLXPTPart(t, 4, 256)
 	localPart, err := part.Open(raw)
 	if err != nil {
@@ -346,6 +347,7 @@ func TestTieredReaderL2BitflipAndTransientS3CorruptionRecovery(t *testing.T) {
 }
 
 func TestTieredReaderSingleflightAndPerQueryIOStatsIsolation(t *testing.T) {
+	t.Parallel()
 	payload := make([]byte, 512<<10)
 	for i := range payload {
 		payload[i] = byte(i * 31)
@@ -414,6 +416,7 @@ func TestTieredReaderSingleflightAndPerQueryIOStatsIsolation(t *testing.T) {
 }
 
 func TestWriteThroughLocalFileReaderAndNonBlockingBackpressure(t *testing.T) {
+	t.Parallel()
 	raw := buildTestLXPTPart(t, 8, 512)
 	localPart, err := part.Open(raw)
 	if err != nil {
@@ -562,6 +565,7 @@ func TestWriteThroughLocalFileReaderAndNonBlockingBackpressure(t *testing.T) {
 }
 
 func TestTieredMixedColdBlobScanConcurrentWithHotInteractiveQueries(t *testing.T) {
+	t.Parallel()
 	// Populate hot interactive Metadata + Index blocks in L1 + L2, then run
 	// continuous interactive queries concurrently with a 10x cold ClassTextBlob
 	// _raw scan and verify ClassMetadata + ClassIndex hit rate drop <= 2%.

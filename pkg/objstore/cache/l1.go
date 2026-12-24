@@ -107,6 +107,16 @@ type L1Stats struct {
 	Evicted         [numPriorityClasses]int64
 }
 
+// L1MetricsSnapshot captures lock-free atomic L1 RAM cache counters by
+// PriorityClass for Prometheus scraping without acquiring shard locks (#409).
+type L1MetricsSnapshot struct {
+	ClassBytes          [numPriorityClasses]int64
+	ClassCapacityBytes  [numPriorityClasses]int64
+	HitBytes            [numPriorityClasses]int64
+	MissBytes           [numPriorityClasses]int64
+	SingleflightDeduped [numPriorityClasses]int64
+}
+
 // Handle pins an immutable byte slice inside a 4 MiB L1 slab (or wraps an
 // ephemeral caller-owned fallback buffer when admission bypasses L1).
 // Callers must invoke Release when finished reading Data; calling Release
@@ -359,11 +369,7 @@ func (in l1ShardInspector) Fingerprint(id uint32) uint64 {
 	return meta.hash
 }
 
-// L1Cache is a 64-shard Tier-1 RAM block cache backed by 4 MiB pointer-free
-// (noscan) Go heap slabs, priority S3-FIFO eviction floors, dual-lane lock
-// isolation between Hot/Control and Data pools, and lock-free pin-counted
-// zero-copy handles.
-type L1Cache struct {
+type l1CacheHeader struct {
 	maxBytes        int64
 	metaFloorBytes  int64
 	classFloorBytes [numPriorityClasses]int64
@@ -375,17 +381,31 @@ type L1Cache struct {
 
 	pool *mem.BytePool
 
-	usedBytes       atomic.Int64
-	externalBytes   atomic.Int64
-	allocatedSlabs  atomic.Int64
-	hotFrames       atomic.Int64
-	dataFrames      atomic.Int64
-	pressureEvicted atomic.Int64
-	evictCursor     atomic.Uint64
-	closed          atomic.Bool
+	usedBytes           atomic.Int64
+	externalBytes       atomic.Int64
+	allocatedSlabs      atomic.Int64
+	hotFrames           atomic.Int64
+	dataFrames          atomic.Int64
+	pressureEvicted     atomic.Int64
+	evictCursor         atomic.Uint64
+	closed              atomic.Bool
+	singleflightDeduped [numPriorityClasses]atomic.Int64
+}
+
+// L1Cache is a 64-shard Tier-1 RAM block cache backed by 4 MiB pointer-free
+// (noscan) Go heap slabs, priority S3-FIFO eviction floors, dual-lane lock
+// isolation between Hot/Control and Data pools, and lock-free pin-counted
+// zero-copy handles.
+type L1Cache struct {
+	l1CacheHeader
+	// Pad header to an exact 128-byte boundary so every shard's RWMutex
+	// stays isolated from its read-mostly open-addressed bucket slice.
+	_ [(128 - (unsafe.Sizeof(l1CacheHeader{}) % 128)) % 128]byte
 
 	shards [NumShards]l1Shard
 }
+
+var _ [unsafe.Offsetof(L1Cache{}.shards) % 128]byte
 
 // ResolveL1MaxBytes computes the effective L1 RAM byte budget from configured
 // ram_bytes, object_store.uri, and detected host/cgroup memory.
@@ -460,13 +480,15 @@ func NewL1(cfg L1Config) (*L1Cache, error) {
 	blobFloor := max(0, maxBytes-hotFloor-colFloor)
 
 	c := &L1Cache{
-		maxBytes:       maxBytes,
-		metaFloorBytes: metaFloor,
-		metaPct:        metaPct,
-		indexPct:       indexPct,
-		colPct:         colPct,
-		blobPct:        blobPct,
-		pool:           cfg.Pool,
+		l1CacheHeader: l1CacheHeader{
+			maxBytes:       maxBytes,
+			metaFloorBytes: metaFloor,
+			metaPct:        metaPct,
+			indexPct:       indexPct,
+			colPct:         colPct,
+			blobPct:        blobPct,
+			pool:           cfg.Pool,
+		},
 	}
 	c.classFloorBytes[objstore.ClassTextBlob] = blobFloor
 	c.classFloorBytes[objstore.ClassColumnar] = colFloor
@@ -2411,6 +2433,32 @@ func (c *L1Cache) Stats() L1Stats {
 
 	st.ClassBytes[objstore.ClassMetadata] += extBytes
 	return st
+}
+
+// MetricsSnapshot reads an atomic point-in-time snapshot of L1 occupancy,
+// floor capacities, byte hits/misses, and singleflight deduplication counters
+// without acquiring shard locks or scanning slot pages (#409).
+func (c *L1Cache) MetricsSnapshot() L1MetricsSnapshot {
+	if c == nil {
+		return L1MetricsSnapshot{}
+	}
+	snap := L1MetricsSnapshot{
+		ClassCapacityBytes: c.classFloorBytes,
+	}
+	for cls := range numPriorityClasses {
+		snap.SingleflightDeduped[cls] = c.singleflightDeduped[cls].Load()
+	}
+	for i := range c.shards {
+		s := &c.shards[i]
+		for cls := range numPriorityClasses {
+			cnt := s.countersFor(objstore.PriorityClass(cls))
+			snap.ClassBytes[cls] += cnt.classBytes.Load()
+			snap.HitBytes[cls] += cnt.hitBytes.Load()
+			snap.MissBytes[cls] += cnt.missBytes.Load()
+		}
+	}
+	snap.ClassBytes[objstore.ClassMetadata] += c.externalBytes.Load()
+	return snap
 }
 
 // Close releases all 4 MiB slabs, clears all shard tables, unregisters c from

@@ -365,6 +365,50 @@ func isThrottleStatus(code int) bool {
 	return code == http.StatusServiceUnavailable || code == http.StatusTooManyRequests
 }
 
+func getStatusFromHTTP(code int) objstore.GetStatus {
+	switch code {
+	case http.StatusOK, http.StatusPartialContent:
+		return objstore.GetStatusOK
+	case http.StatusNotFound:
+		return objstore.GetStatus404
+	case http.StatusPreconditionFailed:
+		return objstore.GetStatus412
+	case http.StatusTooManyRequests:
+		return objstore.GetStatus429
+	case http.StatusServiceUnavailable:
+		return objstore.GetStatus503
+	default:
+		return objstore.GetStatusErr
+	}
+}
+
+func classifyRetryReason(code int, err error) objstore.RetryReason {
+	switch {
+	case code == http.StatusServiceUnavailable:
+		return objstore.RetryReason503SlowDown
+	case code == http.StatusTooManyRequests:
+		return objstore.RetryReason429
+	case code >= 500 && code < 600:
+		return objstore.RetryReason5xx
+	case code == http.StatusRequestTimeout:
+		return objstore.RetryReasonTimeout
+	}
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return objstore.RetryReasonTimeout
+		}
+		var ne net.Error
+		if errors.As(err, &ne) && ne.Timeout() {
+			return objstore.RetryReasonTimeout
+		}
+		if strings.Contains(err.Error(), "timeout") {
+			return objstore.RetryReasonTimeout
+		}
+	}
+
+	return objstore.RetryReasonReset
+}
+
 func isRetryableTransportError(ctx context.Context, err error) bool {
 	if err == nil {
 		return false

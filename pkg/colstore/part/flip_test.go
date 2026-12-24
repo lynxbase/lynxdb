@@ -4,8 +4,11 @@ import (
 	"fmt"
 	"hash/crc64"
 	"math/rand"
+	"runtime"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore/tokenfilter"
@@ -264,25 +267,51 @@ func TestFlippedBytesOfIndexedPartsFailOrReadTheSame(t *testing.T) {
 		t.Fatal("the intact part failed a read")
 	}
 	r := rand.New(rand.NewSource(13))
-	// Under the race detector, where each read takes far longer and no
-	// goroutines meet, one in six of the flips.
+	// Under the race detector or -short, where each read takes far longer and no
+	// goroutines meet, run 30 flips instead of 600.
 	trials := 600
-	if raceDetector {
+	if testing.Short() || raceDetector {
 		trials = 30
 	}
-	for trial := 0; trial < trials; trial++ {
-		bad := slices.Clone(good)
-		at := r.Intn(len(bad))
+	type flipSpec struct {
+		at   int
+		mask byte
+	}
+	specs := make([]flipSpec, trials)
+	for trial := range trials {
+		at := r.Intn(len(good))
 		if trial%2 == 0 {
 			h := hot[r.Intn(len(hot))]
-			at = min(h[0]+r.Intn(h[1]-h[0]), len(bad)-1)
+			at = min(h[0]+r.Intn(h[1]-h[0]), len(good)-1)
 		}
-		bad[at] ^= byte(1 + r.Intn(255))
-		got, _ := readEverything(bad)
-		for key, h := range got {
-			if want[key] != h {
-				t.Fatalf("flipping byte %d of %d changed what %s reads", at, len(bad), key)
-			}
-		}
+		specs[trial] = flipSpec{at: at, mask: byte(1 + r.Intn(255))}
 	}
+	workers := min(max(runtime.GOMAXPROCS(0), 1), 8, trials)
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			bad := make([]byte, len(good))
+			for {
+				idx := int(next.Add(1) - 1)
+				if idx >= trials {
+					return
+				}
+				sp := specs[idx]
+				copy(bad, good)
+				bad[sp.at] ^= sp.mask
+				got, _ := readEverything(bad)
+				for key, h := range got {
+					if want[key] != h {
+						t.Errorf("flipping byte %d of %d changed what %s reads", sp.at, len(bad), key)
+
+						return
+					}
+				}
+			}
+		}()
+	}
+	wg.Wait()
 }

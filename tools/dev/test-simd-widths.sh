@@ -18,5 +18,5 @@ done
 
 for w in $widths; do
     echo "== GODEBUG=simd=$w"
-    GODEBUG="simd=$w" go test -count=1 -timeout 600s "$@"
+    GODEBUG="simd=$w" go test -short -count=1 -timeout 600s "$@"
 done

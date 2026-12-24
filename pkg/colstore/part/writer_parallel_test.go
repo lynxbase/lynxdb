@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
@@ -48,7 +49,7 @@ func TestParallelWriteBatchAndMergeAreBitIdentical(t *testing.T) {
 	mixed.SortBy([]string{"ServiceName"})
 	blocks = append(blocks, mixed)
 
-	encodeWithCores := func(cores int, level Level) []byte {
+	encodeWithCores := func(cores int, level Level) ([]byte, error) {
 		var buf bytes.Buffer
 		w := NewWriter(&buf, Options{
 			Ordered:     true,
@@ -58,26 +59,68 @@ func TestParallelWriteBatchAndMergeAreBitIdentical(t *testing.T) {
 		})
 		for _, blk := range blocks {
 			if err := w.WriteBatch(blk); err != nil {
-				t.Fatal(err)
+				return nil, err
 			}
 		}
 		if err := w.Close(); err != nil {
-			t.Fatal(err)
+			return nil, err
 		}
 
-		return bytes.Clone(buf.Bytes())
+		return bytes.Clone(buf.Bytes()), nil
 	}
 
-	seqFast := encodeWithCores(1, LevelFast)
-	for _, cores := range []int{2, 4, 16} {
-		got := encodeWithCores(cores, LevelFast)
-		if !bytes.Equal(got, seqFast) {
-			t.Fatalf("WriteBatch LevelFast with %d cores produced %d bytes differing from sequential %d bytes", cores, len(got), len(seqFast))
+	fastCoreCounts := []int{2, 4, 16}
+	mergeCoreCounts := []int{2, 8, 16}
+	if testing.Short() || raceDetector {
+		fastCoreCounts = []int{2, 4}
+		mergeCoreCounts = []int{2, 8}
+	}
+
+	var (
+		seqFast, seqCompact, gotCompact          []byte
+		seqFastErr, seqCompactErr, gotCompactErr error
+	)
+	fastOuts := make([][]byte, len(fastCoreCounts))
+	fastErrs := make([]error, len(fastCoreCounts))
+	var encodeWG sync.WaitGroup
+	encodeWG.Add(3 + len(fastCoreCounts))
+	go func() {
+		defer encodeWG.Done()
+		seqFast, seqFastErr = encodeWithCores(1, LevelFast)
+	}()
+	for i, cores := range fastCoreCounts {
+		go func(idx, c int) {
+			defer encodeWG.Done()
+			fastOuts[idx], fastErrs[idx] = encodeWithCores(c, LevelFast)
+		}(i, cores)
+	}
+	go func() {
+		defer encodeWG.Done()
+		seqCompact, seqCompactErr = encodeWithCores(1, LevelCompact)
+	}()
+	go func() {
+		defer encodeWG.Done()
+		gotCompact, gotCompactErr = encodeWithCores(8, LevelCompact)
+	}()
+	encodeWG.Wait()
+
+	if seqFastErr != nil {
+		t.Fatal(seqFastErr)
+	}
+	if seqCompactErr != nil {
+		t.Fatal(seqCompactErr)
+	}
+	if gotCompactErr != nil {
+		t.Fatal(gotCompactErr)
+	}
+	for i, cores := range fastCoreCounts {
+		if fastErrs[i] != nil {
+			t.Fatal(fastErrs[i])
+		}
+		if !bytes.Equal(fastOuts[i], seqFast) {
+			t.Fatalf("WriteBatch LevelFast with %d cores produced %d bytes differing from sequential %d bytes", cores, len(fastOuts[i]), len(seqFast))
 		}
 	}
-
-	seqCompact := encodeWithCores(1, LevelCompact)
-	gotCompact := encodeWithCores(8, LevelCompact)
 	if !bytes.Equal(gotCompact, seqCompact) {
 		t.Fatalf("WriteBatch LevelCompact with 8 cores produced %d bytes differing from sequential %d bytes", len(gotCompact), len(seqCompact))
 	}
@@ -92,7 +135,7 @@ func TestParallelWriteBatchAndMergeAreBitIdentical(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	mergeWithCores := func(cores int) []byte {
+	mergeWithCores := func(cores int) ([]byte, error) {
 		var buf bytes.Buffer
 		w := NewWriter(&buf, Options{
 			Ordered:     true,
@@ -103,19 +146,42 @@ func TestParallelWriteBatchAndMergeAreBitIdentical(t *testing.T) {
 			AcquireCore: testCoreAcquirer(cores),
 		})
 		if err := MergeBounds(w, []*Part{pA, pB}, 3000, Bound{}, Bound{}); err != nil {
-			t.Fatal(err)
+			return nil, err
 		}
 		if err := w.Close(); err != nil {
-			t.Fatal(err)
+			return nil, err
 		}
 
-		return bytes.Clone(buf.Bytes())
+		return bytes.Clone(buf.Bytes()), nil
 	}
-	seqMerged := mergeWithCores(1)
-	for _, cores := range []int{2, 8, 16} {
-		got := mergeWithCores(cores)
-		if !bytes.Equal(got, seqMerged) {
-			t.Fatalf("MergeBounds with %d cores produced %d bytes differing from sequential %d bytes", cores, len(got), len(seqMerged))
+	var (
+		seqMerged    []byte
+		seqMergedErr error
+	)
+	mergeOuts := make([][]byte, len(mergeCoreCounts))
+	mergeErrs := make([]error, len(mergeCoreCounts))
+	var mergeWG sync.WaitGroup
+	mergeWG.Add(1 + len(mergeCoreCounts))
+	go func() {
+		defer mergeWG.Done()
+		seqMerged, seqMergedErr = mergeWithCores(1)
+	}()
+	for i, cores := range mergeCoreCounts {
+		go func(idx, c int) {
+			defer mergeWG.Done()
+			mergeOuts[idx], mergeErrs[idx] = mergeWithCores(c)
+		}(i, cores)
+	}
+	mergeWG.Wait()
+	if seqMergedErr != nil {
+		t.Fatal(seqMergedErr)
+	}
+	for i, cores := range mergeCoreCounts {
+		if mergeErrs[i] != nil {
+			t.Fatal(mergeErrs[i])
+		}
+		if !bytes.Equal(mergeOuts[i], seqMerged) {
+			t.Fatalf("MergeBounds with %d cores produced %d bytes differing from sequential %d bytes", cores, len(mergeOuts[i]), len(seqMerged))
 		}
 	}
 }

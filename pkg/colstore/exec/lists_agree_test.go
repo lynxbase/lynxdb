@@ -164,8 +164,9 @@ func TestListsAgreeWithTextOnLargeBlocks(t *testing.T) {
 		name, steps string
 		rows        int
 	}{{"merged16k", "asasasc", 16384}, {"merged8k", "asasasc", 8192}, {"flushed8k", "asasas", 8192}} {
-		snap := diffStore(t, docs, nil, st.steps, false, st.rows)
 		t.Run(st.name, func(t *testing.T) {
+			t.Parallel()
+			snap := diffStore(t, docs, nil, st.steps, false, st.rows)
 			var used exec.Stats
 			for k, f := range agreeFilters() {
 				if k%2 != 0 {
@@ -230,8 +231,9 @@ func TestListsAgreeWithTextOnDecodedAndKeyedBlocks(t *testing.T) {
 		sortKey []string
 		rows    int
 	}{{"time 32k", nil, 32768}, {"keyed 32k", []string{"kind"}, 32768}, {"keyed 8k", []string{"kind"}, 8192}} {
-		snap := diffStore(t, docs, st.sortKey, "asasasc", false, st.rows)
 		t.Run(st.name, func(t *testing.T) {
+			t.Parallel()
+			snap := diffStore(t, docs, st.sortKey, "asasasc", false, st.rows)
 			for _, f := range fs {
 				count := &exec.Aggregate{Input: &exec.Scan{Filter: f}, Aggs: []exec.Agg{{Name: "count", Func: exec.Count}}}
 				agreeCompare(t, snap, count, false, fmt.Sprintf("count %v", f))

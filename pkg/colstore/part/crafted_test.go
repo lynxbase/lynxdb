@@ -6,8 +6,11 @@ import (
 	"fmt"
 	"hash/crc32"
 	"math/rand"
+	"runtime"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore/tokenfilter"
@@ -153,59 +156,77 @@ func TestCraftedDirectoriesDoNotPanic(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	fewer, other := 0, 0
-	r := rand.New(rand.NewSource(17))
+	var fewer, other atomic.Int64
 	trials := 3000
-	if raceDetector {
+	if testing.Short() || raceDetector {
 		trials = 300
 	}
-	for trial := range trials {
-		bad := slices.Clone(good)
-		d := dirs[r.Intn(len(dirs))]
-		dirBuf := bad[d[0]:d[1]]
-		tr := dirBuf[len(dirBuf)-indexTrailer:]
-		wordBytes := int(binary.LittleEndian.Uint32(tr[8:]))
-		words := int(binary.LittleEndian.Uint32(tr[0:]))
-		flags := binary.LittleEndian.Uint32(tr[16:]) &^ indexGroupsMask
-		wordSecBytes := 0
-		if flags&flagIndexSections != 0 {
-			wordSecBytes = (words + 1) / 2
-		}
-		bucketsOff := wordBytes + 4*words + wordSecBytes
-		bucketsEnd := bucketsOff + 4*((words+wordBucket-1)/wordBucket)
-		// The words, the entries, the bucket starts.
-		region := [][2]int{{0, wordBytes}, {wordBytes, wordBytes + 4*words},
-			{bucketsOff, bucketsEnd}}[r.Intn(3)]
-		if region[1] <= region[0] {
-			continue
-		}
-		for range 1 + r.Intn(4) {
-			at := region[0] + r.Intn(region[1]-region[0])
-			switch r.Intn(3) {
-			case 0:
-				dirBuf[at] ^= byte(1 + r.Intn(255))
-			case 1:
-				dirBuf[at] = byte(r.Intn(4)) * 0x55
-			default:
-				dirBuf[at] = 0xff
+	workers := min(max(runtime.GOMAXPROCS(0), 1), 8, trials)
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			bad := make([]byte, len(good))
+			for {
+				trial := int(next.Add(1) - 1)
+				if trial >= trials {
+					return
+				}
+				r := rand.New(rand.NewSource(17 + int64(trial)))
+				copy(bad, good)
+				d := dirs[r.Intn(len(dirs))]
+				dirBuf := bad[d[0]:d[1]]
+				tr := dirBuf[len(dirBuf)-indexTrailer:]
+				wordBytes := int(binary.LittleEndian.Uint32(tr[8:]))
+				words := int(binary.LittleEndian.Uint32(tr[0:]))
+				flags := binary.LittleEndian.Uint32(tr[16:]) &^ indexGroupsMask
+				wordSecBytes := 0
+				if flags&flagIndexSections != 0 {
+					wordSecBytes = (words + 1) / 2
+				}
+				bucketsOff := wordBytes + 4*words + wordSecBytes
+				bucketsEnd := bucketsOff + 4*((words+wordBucket-1)/wordBucket)
+				// The words, the entries, the bucket starts.
+				region := [][2]int{{0, wordBytes}, {wordBytes, wordBytes + 4*words},
+					{bucketsOff, bucketsEnd}}[r.Intn(3)]
+				if region[1] <= region[0] {
+					continue
+				}
+				for range 1 + r.Intn(4) {
+					at := region[0] + r.Intn(region[1]-region[0])
+					switch r.Intn(3) {
+					case 0:
+						dirBuf[at] ^= byte(1 + r.Intn(255))
+					case 1:
+						dirBuf[at] = byte(r.Intn(4)) * 0x55
+					default:
+						dirBuf[at] = 0xff
+					}
+				}
+				binary.LittleEndian.PutUint32(tr[24:], crc32.Checksum(dirBuf[:len(dirBuf)-4], castagnoli))
+				got, err := probeIndex(bad, probes)
+				if err != nil {
+					t.Errorf("trial %d: %v", trial, err)
+
+					return
+				}
+				if len(got) < len(want) {
+					fewer.Add(1)
+				}
+				for k, at := range got {
+					if wat, ok := want[k]; !ok || wat != at {
+						other.Add(1)
+
+						break
+					}
+				}
 			}
-		}
-		binary.LittleEndian.PutUint32(tr[24:], crc32.Checksum(dirBuf[:len(dirBuf)-4], castagnoli))
-		got, err := probeIndex(bad, probes)
-		if err != nil {
-			t.Fatalf("trial %d: %v", trial, err)
-		}
-		if len(got) < len(want) {
-			fewer++
-		}
-		for k, at := range got {
-			if wat, ok := want[k]; !ok || wat != at {
-				other++
-				break
-			}
-		}
+		}()
 	}
-	t.Logf("%d of %d crafted directories find fewer words, %d find a word elsewhere", fewer, trials, other)
+	wg.Wait()
+	t.Logf("%d of %d crafted directories find fewer words, %d find a word elsewhere", fewer.Load(), trials, other.Load())
 }
 
 // A directory crafted case by case: a shared prefix longer than the word

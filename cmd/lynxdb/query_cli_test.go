@@ -912,3 +912,77 @@ func TestQueryFile_ParquetNestedObjectPresence(t *testing.T) {
 		}
 	}
 }
+
+func TestQueryServer_AnalyzeIncludesIOStats(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"data":{"type":"aggregate","columns":["count()"],"rows":[[42]],"total_rows":1,"has_more":false},
+			"meta":{
+				"took_ms":12.5,
+				"query_id":"qry_io_test",
+				"rows":1,
+				"io":{
+					"s3_gets_total":2,
+					"s3_bytes_fetched":524288,
+					"coalesced_hole_bytes":65536,
+					"s3_wait_ms":9.5,
+					"s3_retries_total":1,
+					"s3_hedges_won":1,
+					"l1_hit_bytes":262144,
+					"l1_hit_blocks":4,
+					"l1_miss_blocks":1,
+					"nvme_cache_hit_bytes":65536,
+					"nvme_cache_hit_blocks":1,
+					"nvme_cache_miss_blocks":1,
+					"nvme_wait_ms":0.75,
+					"singleflight_deduped_blocks":2
+				}
+			}
+		}`))
+	}))
+	defer srv.Close()
+
+	_, stderrTTY, err := runCmd(t, "--server", srv.URL, "query", "--analyze", "source=main | stats count()")
+	if err != nil {
+		t.Fatalf("query --analyze failed: %v", err)
+	}
+	for _, want := range []string{
+		"Object Storage & Cache I/O:",
+		"80.0% hit",
+		"50.0% hit",
+		"2 GETs",
+		"12.5% coalesced holes",
+		"1 retries, 1 hedges won, 2 singleflight deduped blocks",
+	} {
+		if !strings.Contains(stderrTTY, want) {
+			t.Errorf("stderr missing %q:\n%s", want, stderrTTY)
+		}
+	}
+
+	_, stderrJSON, err := runCmd(t, "--server", srv.URL, "--format", "json", "query", "--analyze", "source=main | stats count()")
+	if err != nil {
+		t.Fatalf("query --analyze --format json failed: %v", err)
+	}
+	var parsed struct {
+		Profile struct {
+			IO struct {
+				S3GetsTotal               int64 `json:"s3_gets_total"`
+				CoalescedHoleBytes        int64 `json:"coalesced_hole_bytes"`
+				L1HitBlocks               int64 `json:"l1_hit_blocks"`
+				NVMeCacheHitBlocks        int64 `json:"nvme_cache_hit_blocks"`
+				SingleflightDedupedBlocks int64 `json:"singleflight_deduped_blocks"`
+			} `json:"io"`
+		} `json:"profile"`
+	}
+	if err := json.Unmarshal([]byte(stderrJSON), &parsed); err != nil {
+		t.Fatalf("decode profile json: %v\n%s", err, stderrJSON)
+	}
+	if parsed.Profile.IO.S3GetsTotal != 2 ||
+		parsed.Profile.IO.CoalescedHoleBytes != 65536 ||
+		parsed.Profile.IO.L1HitBlocks != 4 ||
+		parsed.Profile.IO.NVMeCacheHitBlocks != 1 ||
+		parsed.Profile.IO.SingleflightDedupedBlocks != 2 {
+		t.Fatalf("unexpected profile.io JSON: %+v", parsed.Profile.IO)
+	}
+}

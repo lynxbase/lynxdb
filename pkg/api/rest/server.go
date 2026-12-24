@@ -32,6 +32,9 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/ingest/receiver/splunkhec"
 	syslogrecv "github.com/lynxbase/lynxdb/pkg/ingest/receiver/syslog"
 	"github.com/lynxbase/lynxdb/pkg/mem"
+	"github.com/lynxbase/lynxdb/pkg/objstore"
+	"github.com/lynxbase/lynxdb/pkg/objstore/cache"
+	"github.com/lynxbase/lynxdb/pkg/objstore/s3"
 	"github.com/lynxbase/lynxdb/pkg/query"
 )
 
@@ -39,6 +42,13 @@ import (
 type Server struct {
 	db               *database.DB
 	dbCfg            database.Config
+	storageCfg       config.StorageConfig
+	objStore         objstore.Store
+	l1Cache          *cache.L1Cache
+	nvmeCache        *cache.NVMeCache
+	ownsObjStore     bool
+	ownsL1Cache      bool
+	ownsNVMeCache    bool
 	rootPool         *mem.RootPool
 	started          time.Time
 	keyStore         *auth.KeyStore // Nil when auth is disabled.
@@ -68,6 +78,7 @@ type Server struct {
 	levelVar         *slog.LevelVar
 	logger           *slog.Logger
 	beforeQuery      func(*query.Compiled) // tests can inject a fault into a private plan
+	beforeSubmit     func(*compiledQuery)  // tests can inspect or exercise per-query options
 }
 
 // Config configures the API server.
@@ -87,6 +98,14 @@ type Config struct {
 	Ingest    config.IngestConfig
 	HTTP      config.HTTPConfig
 	Syslog    config.SyslogConfig
+
+	// ObjectStore, L1Cache, and NVMeCache optionally supply pre-configured
+	// remote storage and tiered cache instances (used by fault-injection tests
+	// and custom storage backends). When nil and Storage.ObjectStore.URI is
+	// non-empty, openDatabase initializes them from Storage.
+	ObjectStore objstore.Store
+	L1Cache     *cache.L1Cache
+	NVMeCache   *cache.NVMeCache
 }
 
 // NewServer opens the database in cfg.DataDir and builds the API server.
@@ -129,6 +148,9 @@ func PrepareServer(cfg Config) (*Server, error) {
 		runtimeCfg.Storage.MaxSpillBytes = cfg.Storage.MaxSpillBytes
 		if cfg.Storage.Partition > 0 {
 			runtimeCfg.Storage = cfg.Storage
+		} else if cfg.Storage.ObjectStore.URI != "" {
+			runtimeCfg.Storage.ObjectStore = cfg.Storage.ObjectStore
+			runtimeCfg.Storage.Cache = cfg.Storage.Cache
 		}
 		runtimeCfg.Query.Timeout = cfg.Query.Timeout
 		if cfg.Query.SyncTimeout > 0 {
@@ -247,6 +269,10 @@ func PrepareServer(cfg Config) (*Server, error) {
 			MaxIndexes:              runtimeCfg.Ingest.MaxIndexes,
 			Logger:                  cfg.Logger,
 		},
+		storageCfg:      cfg.Storage,
+		objStore:        cfg.ObjectStore,
+		l1Cache:         cfg.L1Cache,
+		nvmeCache:       cfg.NVMeCache,
 		rootPool:        rootPool,
 		started:         time.Now(),
 		keyStore:        cfg.KeyStore,
@@ -550,6 +576,120 @@ func normalizedESCompatConfig(ingest config.IngestConfig) config.ESCompatConfig 
 	return out
 }
 
+func (s *Server) remoteStorageActive() bool {
+	return s.objStore != nil ||
+		s.l1Cache != nil ||
+		s.nvmeCache != nil ||
+		strings.TrimSpace(s.storageCfg.ObjectStore.URI) != ""
+}
+
+// ObjectStore returns the active object store when remote storage is configured, or nil.
+// Serves remote manifest, lake scanner, and server telemetry integration (#405, #409, #411).
+func (s *Server) ObjectStore() objstore.Store {
+	return s.objStore
+}
+
+// L1Cache returns the active Tier-1 RAM block cache in remote storage mode, or nil.
+func (s *Server) L1Cache() *cache.L1Cache {
+	return s.l1Cache
+}
+
+// NVMeCache returns the active Tier-2 local NVMe segment cache in remote storage mode, or nil.
+func (s *Server) NVMeCache() *cache.NVMeCache {
+	return s.nvmeCache
+}
+
+func (s *Server) initRemoteStorage() error {
+	uri := strings.TrimSpace(s.storageCfg.ObjectStore.URI)
+	if uri == "" && s.objStore == nil {
+		return nil
+	}
+	if s.objStore == nil && uri != "" {
+		oc := s.storageCfg.ObjectStore
+		client, err := s3.New(context.Background(), s3.Config{
+			URI:                     oc.URI,
+			Endpoint:                oc.Endpoint,
+			Region:                  oc.Region,
+			ForcePathStyle:          oc.ForcePathStyle,
+			Anonymous:               oc.Anonymous,
+			AllowAnonymous:          oc.Anonymous,
+			AccessKeyID:             oc.AccessKeyID,
+			SecretAccessKey:         oc.SecretAccessKey,
+			MaxInflightGets:         oc.MaxInflightGets,
+			PerQueryMaxInflightGets: oc.PerQueryMaxInflightGets,
+			HedgeEnabled:            oc.HedgeEnabled,
+			HedgeMinDelay:           oc.HedgeMinDelay.Duration(),
+			CoalesceGapMetadata:     oc.CoalesceGapMetadata.Int64(),
+			CoalesceGapData:         oc.CoalesceGapData.Int64(),
+			MaxCoalescedRange:       oc.MaxCoalescedRange.Int64(),
+		})
+		if err != nil {
+			return fmt.Errorf("init object store: %w", err)
+		}
+		s.objStore = client
+		s.ownsObjStore = true
+	}
+
+	cc := s.storageCfg.Cache
+	if s.l1Cache == nil && (uri != "" || cc.RAMBytes > 0) {
+		var cachePool *mem.BytePool
+		if s.rootPool != nil {
+			cachePool = s.rootPool.Cache
+		}
+		l1, err := cache.NewL1(cache.L1Config{
+			MaxBytes:       cc.RAMBytes.Int64(),
+			ObjectStoreURI: uri,
+			Pool:           cachePool,
+		})
+		if err != nil {
+			s.closeRemoteStorage()
+			return fmt.Errorf("init l1 cache: %w", err)
+		}
+		s.l1Cache = l1
+		s.ownsL1Cache = l1 != nil
+	}
+
+	if s.nvmeCache == nil && (uri != "" || strings.TrimSpace(cc.Dir) != "") {
+		l2, err := cache.OpenNVMe(cache.NVMeConfig{
+			Dir:            cc.Dir,
+			DataDir:        s.dbCfg.DataDir,
+			ObjectStoreURI: uri,
+			DiskBytes:      cc.DiskBytes.Int64(),
+			SegmentBytes:   cc.SegmentBytes.Int64(),
+			DirectIO:       cc.DirectIO,
+			MinFreeSpace:   s.dbCfg.MinFreeSpace,
+		})
+		if err != nil {
+			s.closeRemoteStorage()
+			return fmt.Errorf("init nvme cache: %w", err)
+		}
+		s.nvmeCache = l2
+		s.ownsNVMeCache = l2 != nil
+	}
+	return nil
+}
+
+func (s *Server) closeRemoteStorage() {
+	if s.ownsNVMeCache && s.nvmeCache != nil {
+		if err := s.nvmeCache.Close(); err != nil {
+			s.logger.Error("nvme cache close error", "error", err)
+		}
+		s.ownsNVMeCache = false
+	}
+	if s.ownsL1Cache && s.l1Cache != nil {
+		if err := s.l1Cache.Close(); err != nil {
+			s.logger.Error("l1 cache close error", "error", err)
+		}
+		s.ownsL1Cache = false
+	}
+	if s.ownsObjStore && s.objStore != nil {
+		if err := s.objStore.Close(); err != nil {
+			s.logger.Error("object store close error", "error", err)
+		}
+		s.ownsObjStore = false
+	}
+}
+
 func (s *Server) openDatabase() error {
 	// A reload during startup must apply to the opened database.
 	s.cfgMu.Lock()
@@ -557,12 +697,16 @@ func (s *Server) openDatabase() error {
 	if s.db != nil {
 		return nil
 	}
+	if err := s.initRemoteStorage(); err != nil {
+		return err
+	}
 	s.dbCfg.MaxMemory = int64(s.queryCfg.MaxMemory)
 	s.dbCfg.ResultCacheBytes = int64(s.queryCfg.ResultCacheBytes)
 	s.dbCfg.QueryTimeout = s.queryCfg.Timeout.Duration()
 	s.dbCfg.MaxQueryWorkers = s.queryCfg.MaxWorkers
 	db, err := database.Open(s.dbCfg)
 	if err != nil {
+		s.closeRemoteStorage()
 		return fmt.Errorf("open database: %w", err)
 	}
 	s.db = db
@@ -578,6 +722,9 @@ func (s *Server) openDatabase() error {
 	s.promMetrics.CountRemovedBySize(db.RemovedBySize)
 	s.promMetrics.registerStorage(db)
 	s.promMetrics.registerResultCache(db)
+	if s.objStore != nil || s.l1Cache != nil || s.nvmeCache != nil {
+		s.promMetrics.registerObjStore(s.objStore, s.l1Cache, s.nvmeCache)
+	}
 	s.indexRegistry.MustRegister(indexCollector{db: db})
 	s.indexRegistry.MustRegister(activeByKeyCollector{db: db})
 	s.promMetrics.registry.MustRegister(healthCollector{db: db, desc: prometheus.NewDesc(
@@ -735,12 +882,12 @@ func (s *Server) syncForRead() {
 }
 
 func (s *Server) closeDB() {
-	if s.db == nil {
-		return
+	if s.db != nil {
+		if err := s.db.Close(); err != nil {
+			s.logger.Error("database close error", "error", err)
+		}
 	}
-	if err := s.db.Close(); err != nil {
-		s.logger.Error("database close error", "error", err)
-	}
+	s.closeRemoteStorage()
 }
 
 // dbSink hands the events of the syslog receiver to the database.

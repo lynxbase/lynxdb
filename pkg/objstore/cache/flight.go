@@ -108,7 +108,8 @@ type FlightGroup[V any] struct {
 	Retain  func(V) V
 	Release func(V)
 
-	shards [NumShards]flightShard[V]
+	dedupSink *[numPriorityClasses]atomic.Int64
+	shards    [NumShards]flightShard[V]
 }
 
 // NewFlightGroup returns a new 64-shard context-aware FlightGroup.
@@ -157,6 +158,9 @@ func (g *FlightGroup[V]) Do(
 		s.mu.Unlock()
 
 		s.deduped[cls].Add(1)
+		if g.dedupSink != nil {
+			g.dedupSink[cls].Add(1)
+		}
 		if st := objstore.IOStatsFrom(ctx); st != nil {
 			st.SingleflightDedupedBlocks.Add(1)
 		}

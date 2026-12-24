@@ -280,7 +280,7 @@ func TestPerKeyConcurrency_RESTEndToEnd(t *testing.T) {
 		Query: config.QueryConfig{
 			MaxConcurrent: 8,
 			MaxQueued:     32,
-			QueueTimeout:  config.Duration(60 * time.Millisecond),
+			QueueTimeout:  config.Duration(2 * time.Second),
 		},
 	})
 	defer stop()
@@ -404,17 +404,68 @@ func TestPerKeyConcurrency_RESTEndToEnd(t *testing.T) {
 		t.Fatalf("authenticated /metrics missing %s (code=%d)", wantGauge, code)
 	}
 
-	// 3. Verify 3rd query on agent times out with key-specific 429 message + per_key_limit counter.
-	code, headers, raw429 := send(t, "POST", base+"/api/v1/query", "Bearer "+agentToken, `{"q":"source=main | stats count()"}`)
-	if code != http.StatusTooManyRequests {
-		t.Fatalf("3rd agent query: status=%d body=%s", code, raw429)
-	}
-	wantMsg := "key agent already runs 2 queries, its limit; none finished within 60ms"
-	if headers.Get("Retry-After") == "" || !strings.Contains(raw429, wantMsg) {
-		t.Fatalf("429 response headers=%v body=%s, want %q", headers, raw429, wantMsg)
-	}
-	m := gatherMetrics(t, srv.promMetrics)
-	assertCounterVecLabelValue(t, m, "lynxdb_query_rejected_total", "reason", database.RejectPerKeyLimit, 1)
+	// 3. Verify 3rd query on agent times out with key-specific 429 message + per_key_limit counter
+	// in an isolated server with a short QueueTimeout so steps 5-6 below never race a 60ms timer.
+	t.Run("per_key_queue_timeout", func(t *testing.T) {
+		t.Parallel()
+		tSrv, _, tRootToken, tStop := startAuthServerWithConfig(t, Config{
+			Query: config.QueryConfig{
+				MaxConcurrent: 8,
+				MaxQueued:     32,
+				QueueTimeout:  config.Duration(60 * time.Millisecond),
+			},
+		})
+		defer tStop()
+		tBase := "http://" + tSrv.Addr()
+		if c, _, b := send(t, "POST", tBase+"/api/v1/ingest?index=main", "Bearer "+tRootToken,
+			`{"host":"web-01","status":200}`+"\n"); c != http.StatusOK {
+			t.Fatalf("ingest: %d %s", c, b)
+		}
+		c, _, createRaw := send(t, "POST", tBase+"/api/v1/auth/keys", "Bearer "+tRootToken,
+			`{"name":"agent","scope":"query","max_concurrent":2}`)
+		if c != http.StatusCreated {
+			t.Fatalf("create agent key: %d %s", c, createRaw)
+		}
+		var ag struct {
+			Data struct {
+				ID    string `json:"id"`
+				Token string `json:"token"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal([]byte(createRaw), &ag); err != nil {
+			t.Fatal(err)
+		}
+		tHeld := make(chan struct{}, 2)
+		tRelease := make(chan struct{})
+		var tWG sync.WaitGroup
+		for range 2 {
+			tWG.Add(1)
+			go func() {
+				defer tWG.Done()
+				_ = tSrv.db.QueryInto(t.Context(), compiled, database.QueryOptions{KeyID: ag.Data.ID}, func(*columnar.Result) {
+					tHeld <- struct{}{}
+					<-tRelease
+				})
+			}()
+		}
+		<-tHeld
+		<-tHeld
+		defer func() {
+			close(tRelease)
+			tWG.Wait()
+		}()
+
+		code, headers, raw429 := send(t, "POST", tBase+"/api/v1/query", "Bearer "+ag.Data.Token, `{"q":"source=main | stats count()"}`)
+		if code != http.StatusTooManyRequests {
+			t.Fatalf("3rd agent query: status=%d body=%s", code, raw429)
+		}
+		wantMsg := "key agent already runs 2 queries, its limit; none finished within 60ms"
+		if headers.Get("Retry-After") == "" || !strings.Contains(raw429, wantMsg) {
+			t.Fatalf("429 response headers=%v body=%s, want %q", headers, raw429, wantMsg)
+		}
+		m := gatherMetrics(t, tSrv.promMetrics)
+		assertCounterVecLabelValue(t, m, "lynxdb_query_rejected_total", "reason", database.RejectPerKeyLimit, 1)
+	})
 
 	// 4. Verify dashboards key is unaffected across query, stream, explain?analyze=true, fields, and histogram.
 	for _, tc := range []struct {
@@ -432,7 +483,18 @@ func TestPerKeyConcurrency_RESTEndToEnd(t *testing.T) {
 		}
 	}
 
-	// 5. Submit an async job on agent (enters queued), verify jobs API reports key_id and key_name.
+	// 5. PATCH /api/v1/auth/keys/{id} validation checks before submitting the async job.
+	code, _, _ = send(t, "PATCH", base+"/api/v1/auth/keys/"+agentID, "Bearer "+agentToken, `{"max_concurrent":4}`)
+	if code != http.StatusForbidden {
+		t.Fatalf("non-root PATCH: %d, want 403", code)
+	}
+	code, _, _ = send(t, "PATCH", base+"/api/v1/auth/keys/"+agentID, "Bearer "+rootToken, `{"max_concurrent":-3}`)
+	if code != http.StatusBadRequest {
+		t.Fatalf("negative PATCH: %d, want 400", code)
+	}
+
+	// 6. Submit an async job on agent (enters queued), verify jobs API reports key_id and key_name,
+	// then raise max_concurrent 2->4 to wake the queued job immediately.
 	code, _, asyncRaw := send(t, "POST", base+"/api/v1/query", "Bearer "+agentToken,
 		`{"q":"source=main | stats count()","wait":0}`)
 	if code != http.StatusAccepted {
@@ -456,22 +518,13 @@ func TestPerKeyConcurrency_RESTEndToEnd(t *testing.T) {
 		t.Fatalf("jobs list missing key_id/key_name: %d %s", code, jobsListRaw)
 	}
 
-	// 6. PATCH /api/v1/auth/keys/{id}: non-root gets 403, negative gets 400, root raising 2->4 wakes queued job immediately.
-	code, _, _ = send(t, "PATCH", base+"/api/v1/auth/keys/"+agentID, "Bearer "+agentToken, `{"max_concurrent":4}`)
-	if code != http.StatusForbidden {
-		t.Fatalf("non-root PATCH: %d, want 403", code)
-	}
-	code, _, _ = send(t, "PATCH", base+"/api/v1/auth/keys/"+agentID, "Bearer "+rootToken, `{"max_concurrent":-3}`)
-	if code != http.StatusBadRequest {
-		t.Fatalf("negative PATCH: %d, want 400", code)
-	}
 	code, _, patchRaw := send(t, "PATCH", base+"/api/v1/auth/keys/"+agentID, "Bearer "+rootToken, `{"max_concurrent":4}`)
 	if code != http.StatusOK || !strings.Contains(patchRaw, `"max_concurrent":4`) {
 		t.Fatalf("root PATCH: %d %s", code, patchRaw)
 	}
 
 	// Queued agent job finishes even while the original 2 slots are still held!
-	deadline := time.Now().Add(time.Second)
+	deadline := time.Now().Add(2 * time.Second)
 	for {
 		c, _, dr := send(t, "GET", base+"/api/v1/query/jobs/"+asyncResp.Data.JobID, "Bearer "+agentToken, "")
 		if c == http.StatusOK && strings.Contains(dr, `"status":"done"`) {

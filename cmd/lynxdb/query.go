@@ -844,9 +844,9 @@ func queryResultToRows(result *client.QueryResult) []map[string]interface{} {
 }
 
 // buildQueryStatsFromMeta turns the meta of a REST API response into a
-// *stats.QueryStats for FormatTTY / FormatJSON display.
+// *stats.QueryStats for FormatTTY / FormatJSON / FormatProfile display.
 func buildQueryStatsFromMeta(meta client.Meta, rowsReturned int64, totalDuration time.Duration) *stats.QueryStats {
-	st := stats.FromMeta(meta.TookMS, 0, rowsReturned)
+	st := stats.FromMetaWithIO(meta.TookMS, 0, rowsReturned, meta.IO)
 	st.TotalDuration = totalDuration
 
 	return st

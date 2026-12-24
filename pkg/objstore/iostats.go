@@ -47,6 +47,24 @@ type IOStatsSnapshot struct {
 	SingleflightDedupedBlocks int64   `json:"singleflight_deduped_blocks"`
 }
 
+// Empty reports whether all counters in s are zero.
+func (s IOStatsSnapshot) Empty() bool {
+	return s.S3GetsTotal == 0 &&
+		s.S3BytesFetched == 0 &&
+		s.CoalescedHoleBytes == 0 &&
+		s.S3WaitMS == 0 &&
+		s.S3RetriesTotal == 0 &&
+		s.S3HedgesWon == 0 &&
+		s.L1HitBytes == 0 &&
+		s.L1HitBlocks == 0 &&
+		s.L1MissBlocks == 0 &&
+		s.NVMeCacheHitBytes == 0 &&
+		s.NVMeCacheHitBlocks == 0 &&
+		s.NVMeCacheMissBlocks == 0 &&
+		s.NVMeWaitMS == 0 &&
+		s.SingleflightDedupedBlocks == 0
+}
+
 type ioStatsContextKey struct{}
 
 // WithIOStats attaches st to ctx so object-store and cache readers can record

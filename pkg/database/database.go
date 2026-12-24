@@ -20,6 +20,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/engine/columnar"
 	"github.com/lynxbase/lynxdb/pkg/ir"
 	"github.com/lynxbase/lynxdb/pkg/mem"
+	"github.com/lynxbase/lynxdb/pkg/objstore"
 	"github.com/lynxbase/lynxdb/pkg/query"
 	"github.com/lynxbase/lynxdb/pkg/spill"
 )
@@ -545,6 +546,9 @@ type QueryOptions struct {
 	Timeout time.Duration
 	// NoCache bypasses result reuse for this query execution.
 	NoCache bool
+	// IOStats optionally accumulates per-query object-store and tiered-cache
+	// I/O counters (#409). Nil in local-disk mode for zero overhead.
+	IOStats *objstore.IOStats
 }
 
 // SetMaxMemory updates the per-query memory limit used for subsequent queries;
@@ -663,6 +667,9 @@ func (db *DB) queryContext(parent context.Context, opts QueryOptions, start time
 			budget = mem.NewBudgetWithPool(memLimit, qp, cancel)
 			ctx = mem.WithBudget(ctx, budget)
 		}
+	}
+	if opts.IOStats != nil && objstore.IOStatsFrom(ctx) == nil {
+		ctx = objstore.WithIOStats(ctx, opts.IOStats)
 	}
 	return ctx, cancel, budget
 }

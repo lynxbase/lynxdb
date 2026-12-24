@@ -12,6 +12,7 @@ import (
 )
 
 func TestFlightGroupPartialAndFullCancellation(t *testing.T) {
+	t.Parallel()
 	fg := NewFlightGroup[[]byte]()
 	key := NewBlockKey(42, 99, 0, 65536, objstore.ClassMetadata)
 
@@ -191,6 +192,7 @@ func TestFlightGroupPartialAndFullCancellation(t *testing.T) {
 }
 
 func TestFlightGroupRefcountedLifecyclePinConservation(t *testing.T) {
+	t.Parallel()
 	type refBuf struct {
 		pins *atomic.Int32
 	}

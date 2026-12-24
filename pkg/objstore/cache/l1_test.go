@@ -280,6 +280,7 @@ func TestL1GCScanOverhead512MiB(t *testing.T) {
 }
 
 func TestL1PinSafetyConcurrentReadersWritersAndAllPinnedBypass(t *testing.T) {
+	t.Parallel()
 	// Single-shard collision stress: 16 MiB cache (4 slabs total), all keys
 	// routed deterministically to shard 7 so 32 readers and 16 writers hammer
 	// the exact same shard through >10x capacity evictions.
@@ -508,6 +509,7 @@ func FuzzL1PinAndEvict(f *testing.F) {
 }
 
 func TestL1PriorityFloorAndScanResistance(t *testing.T) {
+	t.Parallel()
 	// 1 GiB L1 cache (256 x 4 MiB slabs):
 	// Hot/Control 65% floor = ceil(256 * 0.65) = 167 slabs = 10,688 x 64 KiB slots (668 MiB).
 	// Data Pool 35% share = 89 slabs = 1,424 x 256 KiB slots (356 MiB).
@@ -572,11 +574,15 @@ func TestL1PriorityFloorAndScanResistance(t *testing.T) {
 		hit.Release()
 	}
 
-	// 3. Stream 10x L1 capacity (10 GiB = 40,960 x 256 KiB blocks!) of one-hit
-	// ClassColumnar and ClassTextBlob blocks.
-	const scanBlocks = (10 * cacheBytes) / DataSlotBytes // 40,960 blocks = 10 GiB
+	// 3. Stream 10x L1 capacity (10 GiB = 40,960 x 256 KiB blocks) of one-hit
+	// ClassColumnar and ClassTextBlob blocks (3x = 3 GiB under -race, still >8x Data pool).
+	scanMult := int64(10)
+	if raceDetectorEnabled {
+		scanMult = 3
+	}
+	scanBlocks := uint64((scanMult * cacheBytes) / DataSlotBytes)
 	var textBlobFirstReadAdmitted int
-	for i := range uint64(scanBlocks) {
+	for i := range scanBlocks {
 		cls := objstore.ClassColumnar
 		if i%4 == 0 {
 			cls = objstore.ClassTextBlob
@@ -632,6 +638,7 @@ func TestL1PriorityFloorAndScanResistance(t *testing.T) {
 }
 
 func TestL1MetadataSubFloorProtectedFromIndexFlood(t *testing.T) {
+	t.Parallel()
 	// 64 MiB cache (16 slabs); Metadata floor 15% (~2.4 slabs = 153 slots), Index floor 50%.
 	c, err := NewL1(L1Config{MaxBytes: 64 << 20})
 	if err != nil {
@@ -677,6 +684,7 @@ func TestL1MetadataSubFloorProtectedFromIndexFlood(t *testing.T) {
 }
 
 func TestL1EvictorDataFirstPinSafetyAndRootPoolIntegration(t *testing.T) {
+	t.Parallel()
 	// Part 1: Standalone Evict(targetBytes) order (Data Pool slabs first, never pinned, exact bytes).
 	c, err := NewL1(L1Config{MaxBytes: 32 << 20}) // 8 x 4 MiB slabs
 	if err != nil {
@@ -799,6 +807,7 @@ func TestL1EvictorDataFirstPinSafetyAndRootPoolIntegration(t *testing.T) {
 }
 
 func TestL1ExternalMetadataAccounting(t *testing.T) {
+	t.Parallel()
 	// 40 MiB cache -> 15% Metadata floor budget = 6 MiB.
 	root := mem.NewRootPool(200 << 20) // Cache pool = 40 MiB
 	c, err := NewL1(L1Config{

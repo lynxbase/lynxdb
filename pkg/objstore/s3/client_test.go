@@ -61,7 +61,18 @@ type mockS3Server struct {
 	reqsTotal   atomic.Int64
 	protosSeen  sync.Map
 
-	intercept func(w http.ResponseWriter, r *http.Request, backendIP string) bool
+	intercept atomic.Pointer[mockInterceptFunc]
+}
+
+type mockInterceptFunc func(w http.ResponseWriter, r *http.Request, backendIP string) bool
+
+func (m *mockS3Server) setIntercept(fn mockInterceptFunc) {
+	if fn == nil {
+		m.intercept.Store(nil)
+
+		return
+	}
+	m.intercept.Store(&fn)
 }
 
 func newMockS3Server(bucket, region string) *mockS3Server {
@@ -80,7 +91,7 @@ func (m *mockS3Server) handlerForIP(backendIP string) http.Handler {
 		w.Header().Set("X-Amz-Bucket-Region", m.region)
 		w.Header().Set("X-Amz-Request-Id", "req-mock")
 
-		if m.intercept != nil && m.intercept(w, r, backendIP) {
+		if fn := m.intercept.Load(); fn != nil && (*fn)(w, r, backendIP) {
 			return
 		}
 		m.serveS3(w, r)
@@ -619,7 +630,7 @@ func TestAIMDSlowDownStormAndRecovery(t *testing.T) {
 
 	var stormActive atomic.Bool
 	var reqSeq atomic.Uint64
-	mock.intercept = func(w http.ResponseWriter, r *http.Request, _ string) bool {
+	mock.setIntercept(func(w http.ResponseWriter, r *http.Request, _ string) bool {
 		if !stormActive.Load() || r.Method != http.MethodGet {
 			return false
 		}
@@ -631,7 +642,7 @@ func TestAIMDSlowDownStormAndRecovery(t *testing.T) {
 		}
 
 		return false
-	}
+	})
 
 	client, err := New(ctx, Config{
 		Bucket:          "aimd-bucket",
@@ -728,7 +739,7 @@ func TestTailHedgeDistinctIPStallReductionAndZeroLeaks(t *testing.T) {
 		canceledStall atomic.Int64
 	)
 
-	mock.intercept = func(w http.ResponseWriter, r *http.Request, backendIP string) bool {
+	mock.setIntercept(func(w http.ResponseWriter, r *http.Request, backendIP string) bool {
 		if !injectStall.Load() || r.Method != http.MethodGet || backendIP != degradedIP {
 			return false
 		}
@@ -749,7 +760,7 @@ func TestTailHedgeDistinctIPStallReductionAndZeroLeaks(t *testing.T) {
 		}
 
 		return false
-	}
+	})
 
 	preClientGoroutines := runtime.NumGoroutine()
 
@@ -916,7 +927,7 @@ func TestMidBodyTCPResetUnhealthyIPFailoverAndMaxConnAge(t *testing.T) {
 	}
 
 	var resetCount atomic.Int64
-	mock.intercept = func(w http.ResponseWriter, r *http.Request, _ string) bool {
+	mock.setIntercept(func(w http.ResponseWriter, r *http.Request, _ string) bool {
 		if r.Method == http.MethodGet && resetCount.Add(1) == 1 {
 			// Write 206 headers claiming 128 KiB, flush 16 KiB, then abruptly close raw TCP socket.
 			w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
@@ -934,7 +945,7 @@ func TestMidBodyTCPResetUnhealthyIPFailoverAndMaxConnAge(t *testing.T) {
 		}
 
 		return false
-	}
+	})
 
 	var clockMu sync.Mutex
 	curNow := time.Date(2026, 12, 23, 16, 0, 0, 0, time.UTC)
@@ -1059,7 +1070,7 @@ func TestMultipartUploadConditionalErrorsAndCancelAbort(t *testing.T) {
 
 	// Test asynchronous 200-OK XML <Error><Code>PreconditionFailed</Code></Error> on CompleteMultipartUpload.
 	var inject200Err atomic.Bool
-	mock.intercept = func(w http.ResponseWriter, r *http.Request, _ string) bool {
+	mock.setIntercept(func(w http.ResponseWriter, r *http.Request, _ string) bool {
 		if inject200Err.Load() && r.Method == http.MethodPost && r.URL.Query().Get("uploadId") != "" {
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte(`<Error><Code>PreconditionFailed</Code><Message>At least one of the pre-conditions you specified did not hold</Message></Error>`))
@@ -1068,7 +1079,7 @@ func TestMultipartUploadConditionalErrorsAndCancelAbort(t *testing.T) {
 		}
 
 		return false
-	}
+	})
 	inject200Err.Store(true)
 	_, err = client.PutIfMatch(ctx, "big.part", meta.ETag, bytes.NewReader(largeData), objstore.PutOptions{})
 	if !errors.Is(err, objstore.ErrPreconditionFailed) {
@@ -1317,7 +1328,7 @@ func TestClientGetRangesCoalescedAlignedBudgetAndFault(t *testing.T) {
 		disjoint[i] = objstore.ByteRange{Offset: int64(i) * (512 << 10), Length: 64 << 10}
 	}
 	var getSeq atomic.Int64
-	mock.intercept = func(w http.ResponseWriter, r *http.Request, _ string) bool {
+	mock.setIntercept(func(w http.ResponseWriter, r *http.Request, _ string) bool {
 		if r.Method == http.MethodGet && getSeq.Add(1) == 4 {
 			mock.writeError(w, http.StatusForbidden, "AccessDenied", "injected fault")
 
@@ -1325,14 +1336,14 @@ func TestClientGetRangesCoalescedAlignedBudgetAndFault(t *testing.T) {
 		}
 
 		return false
-	}
+	})
 
 	faultBudget := mem.NewBudget(64<<20, nil)
 	faultCtx := mem.WithBudget(ctx, faultBudget)
 	err = client.GetRangesCoalesced(faultCtx, "parts/01.part", disjoint, objstore.GetOptions{Class: objstore.ClassIndex}, func(_ int, _ []byte) error {
 		return nil
 	})
-	mock.intercept = nil
+	mock.setIntercept(nil)
 	if !errors.Is(err, objstore.ErrAccessDenied) {
 		t.Fatalf("expected ErrAccessDenied, got %v", err)
 	}

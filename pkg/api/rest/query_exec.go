@@ -13,6 +13,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/engine/physical"
 	"github.com/lynxbase/lynxdb/pkg/ingest/limits"
 	"github.com/lynxbase/lynxdb/pkg/mem"
+	"github.com/lynxbase/lynxdb/pkg/objstore"
 	"github.com/lynxbase/lynxdb/pkg/ppl"
 	"github.com/lynxbase/lynxdb/pkg/query"
 	"github.com/lynxbase/lynxdb/pkg/timerange"
@@ -81,8 +82,14 @@ func queryTimeRange(from, to string) (database.QueryOptions, error) {
 
 // submit starts a query as a job and records its duration when it ends.
 func (s *Server) submit(cq *compiledQuery) (*database.Job, error) {
+	if s.remoteStorageActive() && cq.opts.IOStats == nil {
+		cq.opts.IOStats = &objstore.IOStats{}
+	}
 	if s.beforeQuery != nil {
 		s.beforeQuery(cq.c)
+	}
+	if s.beforeSubmit != nil {
+		s.beforeSubmit(cq)
 	}
 	job, err := s.db.Submit(cq.c, cq.src, cq.opts)
 	if err != nil {
@@ -102,6 +109,9 @@ func (s *Server) submit(cq *compiledQuery) (*database.Job, error) {
 
 func (s *Server) runQuery(ctx context.Context, c *query.Compiled, opts database.QueryOptions) (*columnar.Result, error) {
 	start := time.Now()
+	if s.remoteStorageActive() && opts.IOStats == nil {
+		opts.IOStats = &objstore.IOStats{}
+	}
 	if s.beforeQuery != nil {
 		s.beforeQuery(c)
 	}

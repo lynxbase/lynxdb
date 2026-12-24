@@ -2,7 +2,11 @@
 // for the CLI.
 package stats
 
-import "time"
+import (
+	"time"
+
+	"github.com/lynxbase/lynxdb/pkg/objstore"
+)
 
 // QueryStats holds the statistics of one query run.
 type QueryStats struct {
@@ -18,15 +22,31 @@ type QueryStats struct {
 	ScannedRows int64
 	// ResultRows is the number of rows the query returned.
 	ResultRows int64
+	// IO holds per-query object-store and tiered-cache counters when remote
+	// storage I/O occurred; nil in local-disk mode.
+	IO *objstore.IOStatsSnapshot
 }
 
 // FromMeta builds QueryStats from the took_ms and row counts of a REST API
 // response.
 func FromMeta(tookMS float64, scanned, rowsReturned int64) *QueryStats {
+	return FromMetaWithIO(tookMS, scanned, rowsReturned, nil)
+}
+
+// FromMetaWithIO builds QueryStats from REST API metadata including optional
+// object-store and tiered-cache I/O counters.
+func FromMetaWithIO(tookMS float64, scanned, rowsReturned int64, io *objstore.IOStatsSnapshot) *QueryStats {
+	var ioCopy *objstore.IOStatsSnapshot
+	if io != nil && !io.Empty() {
+		cp := *io
+		ioCopy = &cp
+	}
+
 	return &QueryStats{
 		ExecDuration: timeDurFromMS(tookMS),
 		ScannedRows:  scanned,
 		ResultRows:   rowsReturned,
+		IO:           ioCopy,
 	}
 }
 

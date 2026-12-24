@@ -325,9 +325,12 @@ type Client struct {
 	closed  atomic.Bool
 	wg      sync.WaitGroup
 
+	metrics      objstore.MetricsRecorder
 	coalescePool mem.Pool[objstore.CoalesceScratch]
 	alignedPool  mem.AlignedPool
 }
+
+var _ objstore.MetricsProvider = (*Client)(nil)
 
 // New constructs and initializes an S3-compatible Client.
 // When Config.Region is empty, New performs a single unsigned HEAD against the
@@ -709,6 +712,27 @@ func (c *Client) HedgesWon() int64 {
 	return c.hedger.hedgesWon.Load()
 }
 
+// MetricsSnapshot returns an atomic point-in-time snapshot of S3 request,
+// byte, latency, AIMD, retry, and tail-hedging counters for Prometheus scraping (#409).
+func (c *Client) MetricsSnapshot() objstore.MetricsSnapshot {
+	if c == nil {
+		return objstore.MetricsSnapshot{}
+	}
+
+	return c.metrics.Snapshot(int64(c.AIMDLimit()))
+}
+
+func (c *Client) endOp(op objstore.StoreOp, sc objstore.SizeClass, start time.Time) {
+	c.metrics.EndOp(op, sc, c.now().Sub(start).Nanoseconds())
+}
+
+func (c *Client) endOpWithWait(op objstore.StoreOp, sc objstore.SizeClass, start time.Time, waitNS int64) {
+	if waitNS < 0 {
+		waitNS = c.now().Sub(start).Nanoseconds()
+	}
+	c.metrics.EndOp(op, sc, waitNS)
+}
+
 // CoalescePolicy returns the active range-coalescing policy for class on c.
 func (c *Client) CoalescePolicy(class objstore.PriorityClass) objstore.CoalescePolicy {
 	gap := c.coalesceGapData
@@ -838,13 +862,27 @@ func (c *Client) GetRange(ctx context.Context, key string, r objstore.ByteRange,
 	}
 
 	waitStart := c.now()
+	sc := objstore.SizeClassForBytes(r.Length)
+	c.metrics.BeginOp(objstore.StoreOpGetRange)
+
 	ql, err := c.sched.acquire(ctx)
 	if err != nil {
+		c.endOp(objstore.StoreOpGetRange, sc, waitStart)
+
 		return 0, err
 	}
-	defer c.sched.release(ql)
+	waitNS := int64(-1)
+	defer c.finishGetRange(ql, sc, waitStart, &waitNS)
 
-	return c.getRangeWithSlot(ctx, key, r, dst, opts, waitStart)
+	var n int
+	n, waitNS, err = c.getRangeWithSlot(ctx, key, r, dst, opts, waitStart)
+
+	return n, err
+}
+
+func (c *Client) finishGetRange(ql *objstore.QueryLimiter, sc objstore.SizeClass, start time.Time, waitNS *int64) {
+	c.sched.release(ql)
+	c.endOpWithWait(objstore.StoreOpGetRange, sc, start, *waitNS)
 }
 
 func (c *Client) getRangeWithSlot(
@@ -854,7 +892,7 @@ func (c *Client) getRangeWithSlot(
 	dst []byte,
 	opts objstore.GetOptions,
 	waitStart time.Time,
-) (int, error) {
+) (int, int64, error) {
 	rawUserKey := strings.TrimPrefix(key, "/")
 	ifMatchHdr := ""
 	if opts.IfMatchETag != "" {
@@ -862,46 +900,60 @@ func (c *Client) getRangeWithSlot(
 	}
 	payloadHash := c.emptyPayloadHash()
 	st := objstore.IOStatsFrom(ctx)
+	cls := opts.Class
+	if cls >= objstore.NumPriorityClasses {
+		cls = objstore.ClassColumnar
+	}
 
-	var lastErr error
+	var (
+		lastErr    error
+		prevReason objstore.RetryReason
+	)
 	for attempt := range c.sched.maxAttempts {
 		if err := ctx.Err(); err != nil {
-			return 0, err
+			return 0, -1, err
 		}
 		if c.closed.Load() {
-			return 0, objstore.ErrClosed
+			return 0, -1, objstore.ErrClosed
 		}
 		if attempt > 0 {
 			st.AddRetry()
+			c.metrics.RecordRetry(prevReason)
 		}
 
 		creds, anon, cerr := c.retrieveCreds(ctx)
 		if cerr != nil {
-			return 0, fmt.Errorf("s3 get %s credentials: %w", key, cerr)
+			c.metrics.RecordGet(cls, objstore.GetStatusErr, 0)
+
+			return 0, -1, fmt.Errorf("s3 get %s credentials: %w", key, cerr)
 		}
 
-		n, retryable, retryAfter, rerr := c.doGetRangeAttempt(ctx, key, rawUserKey, r, dst[:r.Length], ifMatchHdr, payloadHash, creds, anon)
+		n, retryable, retryAfter, reason, rerr := c.doGetRangeAttempt(ctx, key, rawUserKey, r, dst[:r.Length], ifMatchHdr, payloadHash, creds, anon, cls)
 		if rerr == nil {
 			c.sched.onSuccess()
-			st.RecordGet(int64(n), c.now().Sub(waitStart).Nanoseconds())
+			ns := c.now().Sub(waitStart).Nanoseconds()
+			st.RecordGet(int64(n), ns)
 
-			return n, nil
+			return n, ns, nil
 		}
 
 		lastErr = rerr
+		prevReason = reason
 		if !retryable || attempt == c.sched.maxAttempts-1 {
-			st.AddWaitNS(c.now().Sub(waitStart).Nanoseconds())
+			ns := c.now().Sub(waitStart).Nanoseconds()
+			st.AddWaitNS(ns)
 
-			return n, lastErr
+			return n, ns, lastErr
 		}
 		if berr := c.sched.sleepBackoff(ctx, attempt, retryAfter); berr != nil {
-			st.AddWaitNS(c.now().Sub(waitStart).Nanoseconds())
+			ns := c.now().Sub(waitStart).Nanoseconds()
+			st.AddWaitNS(ns)
 
-			return 0, berr
+			return 0, ns, berr
 		}
 	}
 
-	return 0, lastErr
+	return 0, -1, lastErr
 }
 
 func (c *Client) doGetRangeAttempt(
@@ -914,11 +966,12 @@ func (c *Client) doGetRangeAttempt(
 	payloadHash string,
 	creds objstore.Credentials,
 	anonymous bool,
-) (n int, retryable bool, retryAfter string, err error) {
+	cls objstore.PriorityClass,
+) (n int, retryable bool, retryAfter string, retryReason objstore.RetryReason, err error) {
 	if c.useProxy {
 		escapedPath := c.buildEscapedObjectPath(c.objectFullKey(userKey))
 
-		return c.doGetRangeViaHTTPTransport(ctx, userKey, escapedPath, r, target, ifMatchHdr, payloadHash, creds, anonymous)
+		return c.doGetRangeViaHTTPTransport(ctx, userKey, escapedPath, r, target, ifMatchHdr, payloadHash, creds, anonymous, cls)
 	}
 
 	c.hedger.onPrimaryRequest()
@@ -948,7 +1001,9 @@ func (c *Client) doGetRangeAttempt(
 		)
 		ttfb := c.now().Sub(t0)
 		if rerr != nil {
-			return 0, isRetryableTransportError(ctx, rerr), "", fmt.Errorf("s3 get %s: %w", userKey, rerr)
+			c.metrics.RecordGet(cls, objstore.GetStatusErr, 0)
+
+			return 0, isRetryableTransportError(ctx, rerr), "", classifyRetryReason(0, rerr), fmt.Errorf("s3 get %s: %w", userKey, rerr)
 		}
 		if hdrs.statusCode == http.StatusPartialContent || hdrs.statusCode == http.StatusOK {
 			c.hedger.recordTTFB(r.Length, ttfb)
@@ -996,7 +1051,9 @@ func (c *Client) doGetRangeAttempt(
 			}
 
 			if primaryErr != nil {
-				return 0, isRetryableTransportError(ctx, primaryErr), "", fmt.Errorf("s3 get %s: %w", userKey, primaryErr)
+				c.metrics.RecordGet(cls, objstore.GetStatusErr, 0)
+
+				return 0, isRetryableTransportError(ctx, primaryErr), "", classifyRetryReason(0, primaryErr), fmt.Errorf("s3 get %s: %w", userKey, primaryErr)
 			}
 			if primaryHdrs.statusCode == http.StatusPartialContent || primaryHdrs.statusCode == http.StatusOK {
 				c.hedger.recordTTFB(r.Length, ttfb)
@@ -1016,6 +1073,7 @@ func (c *Client) doGetRangeAttempt(
 				primaryConn.close()
 			}
 			c.hedger.hedgesWon.Add(1)
+			c.metrics.RecordHedge(objstore.HedgeOutcomeWon)
 			objstore.IOStatsFrom(ctx).AddHedgeWon()
 
 			winSlot = hSlot
@@ -1033,11 +1091,16 @@ func (c *Client) doGetRangeAttempt(
 				if hedgeWait != nil {
 					<-hedgeWait
 				}
+				c.metrics.RecordHedge(objstore.HedgeOutcomeAborted)
+				c.metrics.RecordGet(cls, objstore.GetStatusErr, 0)
 
-				return 0, isRetryableTransportError(ctx, primaryErr), "", fmt.Errorf("s3 get %s: %w", userKey, primaryErr)
+				return 0, isRetryableTransportError(ctx, primaryErr), "", classifyRetryReason(0, primaryErr), fmt.Errorf("s3 get %s: %w", userKey, primaryErr)
 			}
 			if primaryHdrs.statusCode == http.StatusPartialContent || primaryHdrs.statusCode == http.StatusOK {
 				c.hedger.recordTTFB(r.Length, ttfb)
+				c.metrics.RecordHedge(objstore.HedgeOutcomeLost)
+			} else {
+				c.metrics.RecordHedge(objstore.HedgeOutcomeAborted)
 			}
 			winSlot = primarySlot
 			winConn = primaryConn
@@ -1072,8 +1135,9 @@ func (c *Client) doGetRangeAttempt(
 		errBody := readH1ErrorBody(winConn, winHdrs)
 		recycleConn = !winConn.closeAfter
 		apiErr := parseS3ErrorResponse(status, errBody, winHdrs.requestID)
+		c.metrics.RecordGet(cls, getStatusFromHTTP(status), 0)
 
-		return 0, isRetryableStatus(status), winHdrs.retryAfter, fmt.Errorf("s3 get %s: %w", userKey, apiErr)
+		return 0, isRetryableStatus(status), winHdrs.retryAfter, classifyRetryReason(status, nil), fmt.Errorf("s3 get %s: %w", userKey, apiErr)
 	}
 
 	var stopBodyCancel func() bool
@@ -1098,7 +1162,9 @@ func (c *Client) doGetRangeAttempt(
 	if status == http.StatusOK && r.Offset > 0 {
 		skipped, serr := io.CopyN(io.Discard, bodyReader, r.Offset)
 		if serr != nil || skipped < r.Offset {
-			return 0, false, "", fmt.Errorf("s3 get %s: %w", userKey, objstore.ErrShortRead)
+			c.metrics.RecordGet(cls, objstore.GetStatusErr, 0)
+
+			return 0, false, "", objstore.RetryReasonReset, fmt.Errorf("s3 get %s: %w", userKey, objstore.ErrShortRead)
 		}
 		if availContentLen >= r.Offset {
 			availContentLen -= r.Offset
@@ -1108,24 +1174,27 @@ func (c *Client) doGetRangeAttempt(
 	if availContentLen >= 0 && availContentLen < r.Length {
 		readN, _ := io.ReadFull(io.LimitReader(bodyReader, availContentLen), target[:availContentLen])
 		recycleConn = readN == int(availContentLen) && !winConn.closeAfter
+		c.metrics.RecordGet(cls, objstore.GetStatusErr, 0)
 
-		return readN, false, "", fmt.Errorf("s3 get %s: read %d of %d bytes: %w", userKey, readN, r.Length, objstore.ErrShortRead)
+		return readN, false, "", objstore.RetryReasonReset, fmt.Errorf("s3 get %s: read %d of %d bytes: %w", userKey, readN, r.Length, objstore.ErrShortRead)
 	}
 
 	readN, readErr := io.ReadFull(bodyReader, target)
 	if readErr != nil {
+		c.metrics.RecordGet(cls, objstore.GetStatusErr, 0)
 		if errors.Is(readErr, io.EOF) || errors.Is(readErr, io.ErrUnexpectedEOF) {
-			return 0, ctx.Err() == nil, "", fmt.Errorf("s3 get %s mid-body eof after %d bytes: %w", userKey, readN, readErr)
+			return 0, ctx.Err() == nil, "", objstore.RetryReasonReset, fmt.Errorf("s3 get %s mid-body eof after %d bytes: %w", userKey, readN, readErr)
 		}
 
-		return 0, isRetryableTransportError(ctx, readErr), "", fmt.Errorf("s3 get %s read body: %w", userKey, readErr)
+		return 0, isRetryableTransportError(ctx, readErr), "", classifyRetryReason(0, readErr), fmt.Errorf("s3 get %s read body: %w", userKey, readErr)
 	}
 
 	if availContentLen == r.Length && !winConn.closeAfter {
 		recycleConn = true
 	}
+	c.metrics.RecordGet(cls, objstore.GetStatusOK, int64(readN))
 
-	return readN, false, "", nil
+	return readN, false, "", 0, nil
 }
 
 func (c *Client) doGetRangeViaHTTPTransport(
@@ -1138,7 +1207,8 @@ func (c *Client) doGetRangeViaHTTPTransport(
 	payloadHash string,
 	creds objstore.Credentials,
 	anonymous bool,
-) (n int, retryable bool, retryAfter string, err error) {
+	cls objstore.PriorityClass,
+) (n int, retryable bool, retryAfter string, retryReason objstore.RetryReason, err error) {
 	slot := c.pool.pick("")
 	ct, reqCtx := acquireConnTracker(ctx)
 	req, pgr := c.signer.buildSignedGetRange(
@@ -1158,8 +1228,9 @@ func (c *Client) doGetRangeViaHTTPTransport(
 	resp, rtErr := c.transport.RoundTrip(req)
 	if rtErr != nil {
 		ct.release(c.now().UnixNano())
+		c.metrics.RecordGet(cls, objstore.GetStatusErr, 0)
 
-		return 0, isRetryableTransportError(ctx, rtErr), "", fmt.Errorf("s3 get %s: %w", userKey, rtErr)
+		return 0, isRetryableTransportError(ctx, rtErr), "", classifyRetryReason(0, rtErr), fmt.Errorf("s3 get %s: %w", userKey, rtErr)
 	}
 	clean := false
 	defer func() {
@@ -1179,21 +1250,24 @@ func (c *Client) doGetRangeViaHTTPTransport(
 		retryAfter = resp.Header.Get("Retry-After")
 		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 32<<10))
 		apiErr := parseS3ErrorResponse(resp.StatusCode, errBody, resp.Header.Get("X-Amz-Request-Id"))
+		c.metrics.RecordGet(cls, getStatusFromHTTP(resp.StatusCode), 0)
 
-		return 0, isRetryableStatus(resp.StatusCode), retryAfter, fmt.Errorf("s3 get %s: %w", userKey, apiErr)
+		return 0, isRetryableStatus(resp.StatusCode), retryAfter, classifyRetryReason(resp.StatusCode, nil), fmt.Errorf("s3 get %s: %w", userKey, apiErr)
 	}
 	readN, readErr := io.ReadFull(resp.Body, target)
 	if readErr != nil {
+		c.metrics.RecordGet(cls, objstore.GetStatusErr, 0)
 		if (errors.Is(readErr, io.EOF) || errors.Is(readErr, io.ErrUnexpectedEOF)) &&
 			resp.ContentLength >= 0 && resp.ContentLength < r.Length {
-			return readN, false, "", fmt.Errorf("s3 get %s: %w", userKey, objstore.ErrShortRead)
+			return readN, false, "", objstore.RetryReasonReset, fmt.Errorf("s3 get %s: %w", userKey, objstore.ErrShortRead)
 		}
 
-		return 0, ctx.Err() == nil, "", fmt.Errorf("s3 get %s: %w", userKey, readErr)
+		return 0, ctx.Err() == nil, "", classifyRetryReason(0, readErr), fmt.Errorf("s3 get %s: %w", userKey, readErr)
 	}
 	clean = true
+	c.metrics.RecordGet(cls, objstore.GetStatusOK, int64(readN))
 
-	return readN, false, "", nil
+	return readN, false, "", 0, nil
 }
 
 // GetRangesCoalesced merges nearby ranges within opts.Class's coalescing policy,
@@ -1243,19 +1317,26 @@ func (c *Client) GetRangesCoalesced(
 	st := objstore.IOStatsFrom(ctx)
 	if len(spans) == 1 {
 		sp := spans[0]
+		sc := objstore.SizeClassForBytes(sp.Range.Length)
 		waitStart := c.now()
+		c.metrics.BeginOp(objstore.StoreOpGetRange)
 		ql, err := c.sched.acquire(ctx)
 		if err != nil {
+			c.endOp(objstore.StoreOpGetRange, sc, waitStart)
+
 			return budget.Check(err)
 		}
 		abuf, err := c.alignedPool.Get(ctx, int(sp.Range.Length), "s3.coalesce")
 		if err != nil {
 			c.sched.release(ql)
+			c.endOp(objstore.StoreOpGetRange, sc, waitStart)
 
 			return budget.Check(err)
 		}
-		_, err = c.getRangeWithSlot(ctx, key, sp.Range, abuf.Bytes, opts, waitStart)
+		var waitNS int64
+		_, waitNS, err = c.getRangeWithSlot(ctx, key, sp.Range, abuf.Bytes, opts, waitStart)
 		c.sched.release(ql)
+		c.endOpWithWait(objstore.StoreOpGetRange, sc, waitStart, waitNS)
 		if err != nil {
 			c.alignedPool.Put(abuf)
 
@@ -1263,6 +1344,7 @@ func (c *Client) GetRangesCoalesced(
 		}
 
 		st.AddCoalescedHoleBytes(sp.HoleBytes)
+		c.metrics.AddCoalescedHoleBytes(opts.Class, sp.HoleBytes)
 		for _, it := range sp.Items {
 			end := it.RelOffset + it.Length
 			if err := onRange(it.CallerIdx, abuf.Bytes[it.RelOffset:end:end]); err != nil {
@@ -1334,9 +1416,12 @@ func (c *Client) getRangesCoalescedParallel(
 					return
 				}
 				sp := spans[idx]
+				sc := objstore.SizeClassForBytes(sp.Range.Length)
 				waitStart := c.now()
+				c.metrics.BeginOp(objstore.StoreOpGetRange)
 				ql, err := c.sched.acquire(spanCtx)
 				if err != nil {
+					c.endOp(objstore.StoreOpGetRange, sc, waitStart)
 					setErr(err)
 
 					return
@@ -1344,12 +1429,15 @@ func (c *Client) getRangesCoalescedParallel(
 				abuf, err := c.alignedPool.Get(spanCtx, int(sp.Range.Length), "s3.coalesce")
 				if err != nil {
 					c.sched.release(ql)
+					c.endOp(objstore.StoreOpGetRange, sc, waitStart)
 					setErr(err)
 
 					return
 				}
-				_, err = c.getRangeWithSlot(spanCtx, key, sp.Range, abuf.Bytes, opts, waitStart)
+				var waitNS int64
+				_, waitNS, err = c.getRangeWithSlot(spanCtx, key, sp.Range, abuf.Bytes, opts, waitStart)
 				c.sched.release(ql)
+				c.endOpWithWait(objstore.StoreOpGetRange, sc, waitStart, waitNS)
 				if err != nil {
 					c.alignedPool.Put(abuf)
 					setErr(err)
@@ -1358,6 +1446,7 @@ func (c *Client) getRangesCoalescedParallel(
 				}
 
 				st.AddCoalescedHoleBytes(sp.HoleBytes)
+				c.metrics.AddCoalescedHoleBytes(opts.Class, sp.HoleBytes)
 				cbMu.Lock()
 				var cbErr error
 				for _, it := range sp.Items {
@@ -1450,6 +1539,10 @@ func (c *Client) putSingleBuffered(
 	payload []byte,
 	opts objstore.PutOptions,
 ) (objstore.ObjectMeta, error) {
+	waitStart := c.now()
+	c.metrics.BeginOp(objstore.StoreOpPut)
+	defer c.endOp(objstore.StoreOpPut, objstore.SizeClassForBytes(int64(len(payload))), waitStart)
+
 	computedCRC := ChecksumCRC32C(payload)
 	if opts.HasCRC32C && computedCRC != opts.CRC32C {
 		return objstore.ObjectMeta{}, fmt.Errorf("s3 put %s: payload crc32c %08x != expected %08x: %w",
@@ -1509,6 +1602,10 @@ func (c *Client) putSingleSeekable(
 	rs io.ReadSeeker,
 	opts objstore.PutOptions,
 ) (objstore.ObjectMeta, error) {
+	waitStart := c.now()
+	c.metrics.BeginOp(objstore.StoreOpPut)
+	defer c.endOp(objstore.StoreOpPut, objstore.SizeClassForBytes(opts.ContentLength), waitStart)
+
 	startPos, err := rs.Seek(0, io.SeekCurrent)
 	if err != nil {
 		return objstore.ObjectMeta{}, fmt.Errorf("s3 put %s seek: %w", userKey, err)
@@ -1544,10 +1641,18 @@ func (c *Client) putSingleSeekable(
 	defer c.sched.release(ql)
 
 	escapedPath := c.buildEscapedObjectPath(fullKey)
-	var lastErr error
+	st := objstore.IOStatsFrom(ctx)
+	var (
+		lastErr    error
+		prevReason objstore.RetryReason
+	)
 	for attempt := range c.sched.maxAttempts {
 		if err := ctx.Err(); err != nil {
 			return objstore.ObjectMeta{}, err
+		}
+		if attempt > 0 {
+			st.AddRetry()
+			c.metrics.RecordRetry(prevReason)
 		}
 		if _, serr := rs.Seek(startPos, io.SeekStart); serr != nil {
 			return objstore.ObjectMeta{}, fmt.Errorf("s3 put %s rewind: %w", userKey, serr)
@@ -1583,6 +1688,7 @@ func (c *Client) putSingleSeekable(
 		if rtErr != nil {
 			ct.release(c.now().UnixNano())
 			lastErr = rtErr
+			prevReason = classifyRetryReason(0, rtErr)
 			if !isRetryableTransportError(ctx, rtErr) || attempt == c.sched.maxAttempts-1 {
 				return objstore.ObjectMeta{}, fmt.Errorf("s3 put %s: %w", userKey, lastErr)
 			}
@@ -1627,6 +1733,7 @@ func (c *Client) putSingleSeekable(
 
 		apiErr := parseS3ErrorResponse(status, errBody, respHdr.Get("X-Amz-Request-Id"))
 		lastErr = apiErr
+		prevReason = classifyRetryReason(status, nil)
 		if !isRetryableStatus(status) || attempt == c.sched.maxAttempts-1 {
 			return objstore.ObjectMeta{}, fmt.Errorf("s3 put %s: %w", userKey, lastErr)
 		}
@@ -1670,6 +1777,10 @@ func (c *Client) Head(ctx context.Context, key string) (objstore.ObjectMeta, err
 	}
 
 	fullKey := c.objectFullKey(key)
+	waitStart := c.now()
+	c.metrics.BeginOp(objstore.StoreOpHead)
+	defer c.endOp(objstore.StoreOpHead, objstore.SizeClassLE256K, waitStart)
+
 	_, hdr, err := c.doBufferedRequest(ctx, http.MethodHead, fullKey, "", nil, nil, c.emptyPayloadHash())
 	if err != nil {
 		return objstore.ObjectMeta{}, fmt.Errorf("s3 head %s: %w", key, err)
@@ -1702,6 +1813,9 @@ func (c *Client) List(ctx context.Context, prefix string, fn func(objstore.Objec
 
 	fullPrefix := c.objectFullKey(prefix)
 	continuation := ""
+	waitStart := c.now()
+	c.metrics.BeginOp(objstore.StoreOpList)
+	defer c.endOp(objstore.StoreOpList, objstore.SizeClassLE256K, waitStart)
 
 	for {
 		if err := ctx.Err(); err != nil {
@@ -1762,6 +1876,10 @@ func (c *Client) Delete(ctx context.Context, key string) error {
 	}
 
 	fullKey := c.objectFullKey(key)
+	waitStart := c.now()
+	c.metrics.BeginOp(objstore.StoreOpDelete)
+	defer c.endOp(objstore.StoreOpDelete, objstore.SizeClassLE256K, waitStart)
+
 	_, _, err := c.doBufferedRequest(ctx, http.MethodDelete, fullKey, "", nil, nil, c.emptyPayloadHash())
 	if errors.Is(err, objstore.ErrNotFound) {
 		return nil
@@ -1808,7 +1926,10 @@ func (c *Client) doBufferedRequest(
 	escapedPath := c.buildEscapedObjectPath(fullKey)
 	st := objstore.IOStatsFrom(ctx)
 
-	var lastErr error
+	var (
+		lastErr    error
+		prevReason objstore.RetryReason
+	)
 	for attempt := range c.sched.maxAttempts {
 		if err := ctx.Err(); err != nil {
 			return nil, nil, err
@@ -1818,6 +1939,7 @@ func (c *Client) doBufferedRequest(
 		}
 		if attempt > 0 {
 			st.AddRetry()
+			c.metrics.RecordRetry(prevReason)
 		}
 
 		creds, anon, cerr := c.retrieveCreds(ctx)
@@ -1870,6 +1992,7 @@ func (c *Client) doBufferedRequest(
 		if rtErr != nil {
 			ct.release(c.now().UnixNano())
 			lastErr = rtErr
+			prevReason = classifyRetryReason(0, rtErr)
 			if !isRetryableTransportError(ctx, rtErr) || attempt == c.sched.maxAttempts-1 {
 				st.AddWaitNS(c.now().Sub(waitStart).Nanoseconds())
 
@@ -1897,6 +2020,7 @@ func (c *Client) doBufferedRequest(
 
 			if rerr != nil {
 				lastErr = rerr
+				prevReason = classifyRetryReason(0, rerr)
 				if !isRetryableTransportError(ctx, rerr) || attempt == c.sched.maxAttempts-1 {
 					st.AddWaitNS(c.now().Sub(waitStart).Nanoseconds())
 
@@ -1931,6 +2055,7 @@ func (c *Client) doBufferedRequest(
 
 		apiErr := parseS3ErrorResponse(status, errBody, rHdr.Get("X-Amz-Request-Id"))
 		lastErr = apiErr
+		prevReason = classifyRetryReason(status, nil)
 		if !isRetryableStatus(status) || attempt == c.sched.maxAttempts-1 {
 			st.AddWaitNS(c.now().Sub(waitStart).Nanoseconds())
 

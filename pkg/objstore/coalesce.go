@@ -536,6 +536,7 @@ func executeCoalescedRanges(
 
 	budget := mem.BudgetFrom(ctx)
 	st := IOStatsFrom(ctx)
+	hr, _ := store.(holeBytesRecorder)
 	if len(spans) == 1 {
 		sp := spans[0]
 		abuf, err := pool.Get(ctx, int(sp.Range.Length), "objstore.coalesce")
@@ -548,6 +549,9 @@ func executeCoalescedRanges(
 			return budget.Check(err)
 		}
 		st.AddCoalescedHoleBytes(sp.HoleBytes)
+		if hr != nil {
+			hr.recordCoalescedHoleBytes(opts.Class, sp.HoleBytes)
+		}
 		for _, it := range sp.Items {
 			end := it.RelOffset + it.Length
 			if err := onRange(it.CallerIdx, abuf.Bytes[it.RelOffset:end:end]); err != nil {
@@ -570,6 +574,10 @@ func executeCoalescedRanges(
 		budget,
 		onRange,
 	)
+}
+
+type holeBytesRecorder interface {
+	recordCoalescedHoleBytes(class PriorityClass, bytes int64)
 }
 
 func executeCoalescedRangesParallel(
@@ -632,6 +640,9 @@ func executeCoalescedRangesParallel(
 					return
 				}
 				st.AddCoalescedHoleBytes(sp.HoleBytes)
+				if hr, ok := store.(holeBytesRecorder); ok {
+					hr.recordCoalescedHoleBytes(opts.Class, sp.HoleBytes)
+				}
 
 				cbMu.Lock()
 				var cbErr error
