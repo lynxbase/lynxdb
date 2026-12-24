@@ -133,18 +133,18 @@ func (p *pacedReader) Read(dst []byte) (int, error) {
 
 // S3TierConfig configures S3TierManager for hybrid mode automatic S3 offloading.
 type S3TierConfig struct {
-	Provider      IndexProvider
-	HotDir        string
-	Policy        S3OffloadPolicy
-	Interval      time.Duration
-	Budget        *StorageIOBudget
-	S3Paused      func() bool
-	HotLowSpace   func() bool
-	FreeSpace     func(dir string) (uint64, error)
-	Clock         func() time.Time
-	Observer      TierObserver
-	Logger        *slog.Logger
-	OnSpaceFreed  func()
+	Provider     IndexProvider
+	HotDir       string
+	Policy       S3OffloadPolicy
+	Interval     time.Duration
+	Budget       *StorageIOBudget
+	S3Paused     func() bool
+	HotLowSpace  func() bool
+	FreeSpace    func(dir string) (uint64, error)
+	Clock        func() time.Time
+	Observer     TierObserver
+	Logger       *slog.Logger
+	OnSpaceFreed func()
 }
 
 // S3TierManager schedules automatic age-based (cold_after), capacity-based

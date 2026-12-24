@@ -95,12 +95,12 @@ type CircuitBreaker struct {
 	trips     atomic.Int64
 	rejected  atomic.Int64
 
-	mu           sync.Mutex
-	state        CircuitState
-	openedAt     time.Time
-	probeActive  bool
-	consecutive  int
-	buckets      [windowBuckets]rateBucket
+	mu          sync.Mutex
+	state       CircuitState
+	openedAt    time.Time
+	probeActive bool
+	consecutive int
+	buckets     [windowBuckets]rateBucket
 }
 
 // NewCircuitBreaker creates a CircuitBreaker initialized in CircuitClosed.

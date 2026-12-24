@@ -120,22 +120,22 @@ type retiredKey struct {
 // set changes, names the live files and their Location; a change is visible to
 // readers only after its record is on disk.
 type Dir struct {
-	path          string
-	coldPath      string
-	coldOnMissing ColdVolumePolicy
-	mode          StorageMode
-	indexName     string
+	path             string
+	coldPath         string
+	coldOnMissing    ColdVolumePolicy
+	mode             StorageMode
+	indexName        string
 	objStore         objstore.Store
 	objPrefix        string
 	s3Manifest       *manifest.S3Store
 	openRemoteSource func(entry manifest.PartEntry) part.PartSource
 	warmCache        func(ctx context.Context, meta objstore.ObjectMeta, localPath string)
 	uploadPool       *mem.BytePool
-	uploadFileFn  UploadFileFunc
-	staging       *s3StagingQueue
-	table         *Table
-	nextID        atomic.Uint64
-	nextRun       atomic.Uint64
+	uploadFileFn     UploadFileFunc
+	staging          *s3StagingQueue
+	table            *Table
+	nextID           atomic.Uint64
+	nextRun          atomic.Uint64
 	// flushed and merged count the bytes of the part files committed
 	// without and with parts they replace.
 	flushed, merged atomic.Int64
@@ -209,22 +209,22 @@ func OpenDirWithOptions(path string, opts DirOptions) (*Dir, error) {
 		return nil, err
 	}
 	d := &Dir{
-		path:          path,
-		coldPath:      opts.ColdDir,
-		coldOnMissing: opts.ColdOnMissing,
-		mode:          opts.Mode,
-		indexName:     opts.IndexName,
+		path:             path,
+		coldPath:         opts.ColdDir,
+		coldOnMissing:    opts.ColdOnMissing,
+		mode:             opts.Mode,
+		indexName:        opts.IndexName,
 		objStore:         opts.ObjStore,
 		objPrefix:        opts.ObjPrefix,
 		s3Manifest:       opts.S3Manifest,
 		openRemoteSource: opts.OpenRemoteSource,
 		warmCache:        opts.WarmCache,
 		uploadPool:       opts.UploadPool,
-		uploadFileFn:  opts.UploadFile,
-		table:         NewTable(),
-		writerID:      manifest.NewUUIDv7(),
-		live:          map[*Handle]*partFileRef{},
-		retired:       map[retiredKey]struct{}{},
+		uploadFileFn:     opts.UploadFile,
+		table:            NewTable(),
+		writerID:         manifest.NewUUIDv7(),
+		live:             map[*Handle]*partFileRef{},
+		retired:          map[retiredKey]struct{}{},
 	}
 	// Run 0 is left to parts without a run.
 	d.nextRun.Store(1)

@@ -12,12 +12,12 @@ import (
 
 // storeTotals sums the stats of the indexes.
 type storeTotals struct {
-	events                        uint64
-	bytes, filters, ngrams        int64
-	localHot, localCold, s3Bytes  int64
-	parts                         int
-	merges, runs                  int
-	oldest, newest                time.Time
+	events                       uint64
+	bytes, filters, ngrams       int64
+	localHot, localCold, s3Bytes int64
+	parts                        int
+	merges, runs                 int
+	oldest, newest               time.Time
 }
 
 func sumStats(stats []columnar.IndexStats) storeTotals {
@@ -81,14 +81,14 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 		"local_cold_bytes": totals.localCold,
 		"s3_bytes":         totals.s3Bytes,
 		"filter_bytes":     totals.filters,
-		"ngram_bytes":    totals.ngrams,
-		"total_events":   totals.events,
-		"index_count":    len(stats),
-		"part_count":     totals.parts,
-		"merges_running": totals.merges,
-		"runs_to_merge":  totals.runs,
-		"indexes":        indexes,
-		"jobs":           s.jobCounts(),
+		"ngram_bytes":      totals.ngrams,
+		"total_events":     totals.events,
+		"index_count":      len(stats),
+		"part_count":       totals.parts,
+		"merges_running":   totals.merges,
+		"runs_to_merge":    totals.runs,
+		"indexes":          indexes,
+		"jobs":             s.jobCounts(),
 	}
 	if s.rootPool != nil {
 		response["query_memory_used_bytes"] = s.rootPool.Query.Used()

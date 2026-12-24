@@ -110,33 +110,33 @@ func (m metaFields) empty() bool {
 
 // queryStats is exec.Stats as a reply shows it.
 type queryStats struct {
-	Blocks                      int64  `json:"blocks"`
-	SkippedByKey                int64  `json:"skipped_by_key"`
-	SkippedByToken              int64  `json:"skipped_by_token"`
-	SkippedByTime               int64  `json:"skipped_by_time"`
-	SkippedAsEmpty              int64  `json:"skipped_as_empty"`
-	SkippedByStats              int64  `json:"skipped_by_stats"`
-	CountedByIndex              int64  `json:"counted_by_index"`
-	CountedByEntries            int64  `json:"counted_by_entries"`
-	ReusedBlocks                int64  `json:"reused_blocks"`
-	CountedByTime               int64  `json:"counted_by_time"`
-	TimeMissedFilter            int64  `json:"time_missed_filter"`
-	TimeMissedRecord            int64  `json:"time_missed_record"`
-	TimeMissedKeys              int64  `json:"time_missed_keys"`
-	TimeMissedNulls             int64  `json:"time_missed_nulls"`
-	ColumnsSearched             int64  `json:"columns_searched"`
-	ColumnsSkippedByToken       int64  `json:"columns_skipped_by_token"`
-	WordsByList                 int64  `json:"words_by_list"`
-	WordsByFilter               int64  `json:"words_by_filter"`
-	WordsByText                 int64  `json:"words_by_text"`
-	CountedByDirectory          int64  `json:"counted_by_directory"`
-	TextPagesRead               int64  `json:"text_pages_read"`
-	TextPagesSkipped            int64  `json:"text_pages_skipped"`
-	ColumnsFilteredByCode       int64  `json:"columns_filtered_by_code"`
-	ColumnsRuledOutByDictionary int64  `json:"columns_ruled_out_by_dictionary"`
-	AggregatedByCode            int64  `json:"aggregated_by_code"`
-	BlocksMatched               int64  `json:"blocks_matched"`
-	RowsMatched                 int64  `json:"rows_matched"`
+	Blocks                      int64   `json:"blocks"`
+	SkippedByKey                int64   `json:"skipped_by_key"`
+	SkippedByToken              int64   `json:"skipped_by_token"`
+	SkippedByTime               int64   `json:"skipped_by_time"`
+	SkippedAsEmpty              int64   `json:"skipped_as_empty"`
+	SkippedByStats              int64   `json:"skipped_by_stats"`
+	CountedByIndex              int64   `json:"counted_by_index"`
+	CountedByEntries            int64   `json:"counted_by_entries"`
+	ReusedBlocks                int64   `json:"reused_blocks"`
+	CountedByTime               int64   `json:"counted_by_time"`
+	TimeMissedFilter            int64   `json:"time_missed_filter"`
+	TimeMissedRecord            int64   `json:"time_missed_record"`
+	TimeMissedKeys              int64   `json:"time_missed_keys"`
+	TimeMissedNulls             int64   `json:"time_missed_nulls"`
+	ColumnsSearched             int64   `json:"columns_searched"`
+	ColumnsSkippedByToken       int64   `json:"columns_skipped_by_token"`
+	WordsByList                 int64   `json:"words_by_list"`
+	WordsByFilter               int64   `json:"words_by_filter"`
+	WordsByText                 int64   `json:"words_by_text"`
+	CountedByDirectory          int64   `json:"counted_by_directory"`
+	TextPagesRead               int64   `json:"text_pages_read"`
+	TextPagesSkipped            int64   `json:"text_pages_skipped"`
+	ColumnsFilteredByCode       int64   `json:"columns_filtered_by_code"`
+	ColumnsRuledOutByDictionary int64   `json:"columns_ruled_out_by_dictionary"`
+	AggregatedByCode            int64   `json:"aggregated_by_code"`
+	BlocksMatched               int64   `json:"blocks_matched"`
+	RowsMatched                 int64   `json:"rows_matched"`
 	HeldBytes                   int64   `json:"held_bytes"`
 	SpilledBytes                int64   `json:"spilled_bytes"`
 	S3PartsRead                 int64   `json:"s3_parts_read,omitempty"`
