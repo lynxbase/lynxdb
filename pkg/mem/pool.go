@@ -831,6 +831,32 @@ func (r *RootPool) ConfigureIngestLimit(maxBufferBytes int64) {
 	r.Ingest.SetLimit(autoLimit)
 }
 
+// ConfigureMergeLimit applies storage.merge_memory to r.Merge. When
+// mergeMemory > 0, r.Merge uses that explicit ceiling, clamped to
+// r.EffectiveLimit when r.EffectiveLimit > 0; clamped reports whether
+// clamping occurred. When mergeMemory <= 0, r.Merge reverts to its
+// auto-sized 20% share of r.EffectiveLimit.
+func (r *RootPool) ConfigureMergeLimit(mergeMemory int64) (clamped bool) {
+	if r == nil || r.Merge == nil {
+		return false
+	}
+	if mergeMemory > 0 {
+		limit := mergeMemory
+		if r.EffectiveLimit > 0 && limit > r.EffectiveLimit {
+			limit = r.EffectiveLimit
+			clamped = true
+		}
+		r.Merge.SetFixedLimit(limit)
+		return clamped
+	}
+	var autoLimit int64
+	if r.EffectiveLimit > 0 {
+		autoLimit = pctOf(r.EffectiveLimit, DefaultMergePoolPct)
+	}
+	r.Merge.SetLimit(autoLimit)
+	return false
+}
+
 // ConfigureQueryLimit applies query.max_total_memory to r.Query. When
 // maxTotalMemory > 0, r.Query uses an explicit fixed ceiling of maxTotalMemory
 // bytes (no elastic borrowing past it). When maxTotalMemory <= 0, r.Query

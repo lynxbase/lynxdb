@@ -3,8 +3,11 @@ package colstore
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/lynxbase/lynxdb/pkg/mem"
 )
 
 func TestDefaultMergeMemory(t *testing.T) {
@@ -257,5 +260,200 @@ func TestPartitionDrainReleasesMemoryAcrossStores(t *testing.T) {
 	})
 	if err := a.Settle(); err != nil || runsOf(a) != 1 {
 		t.Fatal("first store still holds the merge reservation")
+	}
+}
+
+func TestMergeBudgetDelegatesToRootPoolMerge(t *testing.T) {
+	skipSyncs(t)
+	root := mem.NewRootPool(10 << 20) // Merge limit = 2 MiB (20%)
+	budget := NewMergeBudgetWithPool(root.Merge)
+
+	if got, want := budget.Limit(), int64(2<<20); got != want {
+		t.Fatalf("Limit = %d, want %d (20%% of 10 MiB)", got, want)
+	}
+	if budget.Pool() != root.Merge {
+		t.Fatal("Pool() did not return RootPool.Merge")
+	}
+
+	if err := budget.acquire(t.Context(), 1<<20); err != nil {
+		t.Fatalf("acquire 1 MiB: %v", err)
+	}
+	if got := root.Merge.Used(); got != 1<<20 {
+		t.Fatalf("RootPool.Merge.Used = %d, want 1 MiB", got)
+	}
+	if got := budget.Used(); got != 1<<20 {
+		t.Fatalf("budget.Used = %d, want 1 MiB", got)
+	}
+	if !budget.TryAcquire(1 << 20) {
+		t.Fatal("TryAcquire remaining 1 MiB failed")
+	}
+	if got := root.Merge.Used(); got != 2<<20 {
+		t.Fatalf("RootPool.Merge.Used = %d, want 2 MiB", got)
+	}
+	if budget.TryAcquire(1) {
+		t.Fatal("TryAcquire exceeded RootPool.Merge.Limit()")
+	}
+
+	// Verify coherent server-wide sum invariant across all four child pools.
+	if err := root.Ingest.Reserve(root.Ingest.Limit()); err != nil {
+		t.Fatalf("Ingest.Reserve: %v", err)
+	}
+	defer root.Ingest.Release(root.Ingest.Limit())
+	if err := root.Cache.Reserve(root.Cache.Limit()); err != nil {
+		t.Fatalf("Cache.Reserve: %v", err)
+	}
+	defer root.Cache.Release(root.Cache.Limit())
+	if err := root.Query.Reserve(root.Query.Limit()); err != nil {
+		t.Fatalf("Query.Reserve: %v", err)
+	}
+	defer root.Query.Release(root.Query.Limit())
+	if got := root.Used(); got > root.EffectiveLimit {
+		t.Fatalf("RootPool.Used() = %d > EffectiveLimit = %d", got, root.EffectiveLimit)
+	}
+
+	// Blocked waiter resumes deterministically when bytes are released.
+	waitDone := make(chan error, 1)
+	go func() {
+		waitDone <- budget.acquire(t.Context(), 512<<10)
+	}()
+	select {
+	case err := <-waitDone:
+		t.Fatalf("waiter acquired while MergePool full: %v", err)
+	case <-time.After(15 * time.Millisecond):
+	}
+	budget.Release(1 << 20)
+	select {
+	case err := <-waitDone:
+		if err != nil {
+			t.Fatalf("waiter failed after release: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("waiter did not resume after release")
+	}
+	if got := root.Merge.Used(); got != (1<<20)+(512<<10) {
+		t.Fatalf("RootPool.Merge.Used = %d, want 1.5 MiB", got)
+	}
+
+	budget.Release(1 << 20)
+	budget.Release(512 << 10)
+	if got := root.Merge.Used(); got != 0 {
+		t.Fatalf("RootPool.Merge.Used = %d after full release, want 0", got)
+	}
+	if got := root.Merge.Peak(); got != 2<<20 {
+		t.Fatalf("RootPool.Merge.Peak = %d, want 2 MiB", got)
+	}
+}
+
+func TestMergeBudgetWithPoolBlocksAcrossStoresAndRespectsLimit(t *testing.T) {
+	skipSyncs(t)
+	root := mem.NewRootPool(5 << 20) // Merge limit = 1 MiB
+	budget := NewMergeBudgetWithPool(root.Merge)
+	opts := StoreOptions{SortKey: []string{"k"}, BlockRows: 64, MergeBudget: budget, MergeFanIn: -1, FlushInterval: -1}
+
+	const nStores = 4
+	stores := make([]*Store, nStores)
+	for i := range stores {
+		s, err := OpenStore(t.TempDir(), opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+		writeInterleavedRuns(t, s, 512, 4)
+		stores[i] = s
+	}
+
+	stopPoll := make(chan struct{})
+	var maxObserved int64
+	var pollWG sync.WaitGroup
+	pollWG.Add(1)
+	go func() {
+		defer pollWG.Done()
+		for {
+			select {
+			case <-stopPoll:
+				return
+			default:
+				if used := root.Merge.Used(); used > maxObserved {
+					maxObserved = used
+				}
+				time.Sleep(100 * time.Microsecond)
+			}
+		}
+	}()
+
+	var wg sync.WaitGroup
+	errs := make(chan error, nStores)
+	for _, s := range stores {
+		wg.Add(1)
+		go func(st *Store) {
+			defer wg.Done()
+			errs <- st.Compact()
+		}(s)
+	}
+	wg.Wait()
+	close(stopPoll)
+	pollWG.Wait()
+	close(errs)
+
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("Compact failed: %v", err)
+		}
+	}
+	if root.Merge.Used() != 0 {
+		t.Fatalf("RootPool.Merge.Used = %d after compactions finished, want 0", root.Merge.Used())
+	}
+	if root.Merge.Peak() == 0 {
+		t.Fatal("expected RootPool.Merge.Peak > 0 during compaction")
+	}
+	if root.Merge.Peak() > root.Merge.Limit() {
+		t.Fatalf("RootPool.Merge.Peak %d exceeded Limit %d", root.Merge.Peak(), root.Merge.Limit())
+	}
+	if maxObserved > root.Merge.Limit() {
+		t.Fatalf("observed Merge.Used %d exceeded Limit %d", maxObserved, root.Merge.Limit())
+	}
+}
+
+func TestMergeBudgetNeverExceedsExternalPoolReservation(t *testing.T) {
+	root := mem.NewRootPool(5 << 20) // Merge limit = 1 MiB
+	budget := NewMergeBudgetWithPool(root.Merge)
+
+	// External reservation consumes 768 KiB directly from RootPool.Merge.
+	if err := root.Merge.Reserve(768 << 10); err != nil {
+		t.Fatal(err)
+	}
+	if budget.TryAcquire(512 << 10) {
+		t.Fatal("TryAcquire must not exceed remaining RootPool.Merge headroom")
+	}
+	if !budget.TryAcquire(256 << 10) {
+		t.Fatal("TryAcquire within remaining 256 KiB headroom failed")
+	}
+	if root.Merge.Used() != root.Merge.Limit() {
+		t.Fatalf("Used = %d, want Limit = %d", root.Merge.Used(), root.Merge.Limit())
+	}
+	budget.Release(256 << 10)
+
+	// Blocking acquire waits for external holder to release.
+	done := make(chan error, 1)
+	go func() {
+		done <- budget.acquire(t.Context(), 512<<10)
+	}()
+	select {
+	case err := <-done:
+		t.Fatalf("acquire bypassed external pool reservation: %v", err)
+	case <-time.After(15 * time.Millisecond):
+	}
+	root.Merge.Release(768 << 10)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("acquire failed after external release: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("acquire did not resume after external release")
+	}
+	budget.Release(512 << 10)
+	if root.Merge.Used() != 0 {
+		t.Fatalf("Used = %d, want 0", root.Merge.Used())
 	}
 }

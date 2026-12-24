@@ -7,8 +7,11 @@ import (
 	"runtime"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"golang.org/x/sync/semaphore"
+
+	"github.com/lynxbase/lynxdb/pkg/mem"
 )
 
 // ErrMergeMemory reports a range that cannot fit even without competing
@@ -43,9 +46,12 @@ type rewriteWaiter struct {
 }
 
 // MergeBudget limits the bytes reserved by range merges and their dictionaries
-// across stores. Closing a store cancels only its own waiters.
+// across stores. Closing a store cancels only its own waiters. Live byte
+// reservations delegate to pool (typically mem.RootPool.Merge) while space
+// preserves semaphore.Weighted FIFO waiter fairness.
 type MergeBudget struct {
 	limit int64
+	pool  *mem.BytePool
 	space *semaphore.Weighted
 	// A partition change may need memory held by a range of another
 	// store that is yielding to flushes. Let all holders drain together.
@@ -60,15 +66,33 @@ type MergeBudget struct {
 	rewriteWaiters []*rewriteWaiter
 }
 
-// NewMergeBudget creates a budget in bytes. Zero selects a quarter of
-// available memory, capped at 1 GiB per logical processor.
+// NewMergeBudget creates a standalone budget in bytes. Zero selects a quarter
+// of available memory, capped at 1 GiB per logical processor. Servers should
+// use NewMergeBudgetWithPool(rootPool.Merge) so compaction shares the unified
+// process memory ceiling.
 func NewMergeBudget(bytes int64) *MergeBudget {
 	if bytes <= 0 {
 		bytes = defaultMergeMemory(runtime.GOMAXPROCS(0), physicalMemory())
 	}
+	return NewMergeBudgetWithPool(mem.NewBytePool("merge", bytes))
+}
+
+// NewMergeBudgetWithPool creates a MergeBudget backed by pool (typically
+// mem.RootPool.Merge) so live merge reservations are accounted in pool.Used()
+// and bounded by pool.Limit() while retaining FIFO waiter fairness and
+// partition-drain coordination. A nil pool falls back to NewMergeBudget(0).
+func NewMergeBudgetWithPool(pool *mem.BytePool) *MergeBudget {
+	if pool == nil {
+		return NewMergeBudget(0)
+	}
+	limit := pool.Limit()
+	if limit <= 0 {
+		limit = defaultMergeMemory(runtime.GOMAXPROCS(0), physicalMemory())
+	}
 	return &MergeBudget{
-		limit:        bytes,
-		space:        semaphore.NewWeighted(bytes),
+		limit:        limit,
+		pool:         pool,
+		space:        semaphore.NewWeighted(limit),
 		rewriteLimit: defaultLoneRewriteSlots(),
 	}
 }
@@ -93,24 +117,106 @@ func (opts StoreOptions) MergeMemoryBudget() *MergeBudget {
 	return NewMergeBudget(n)
 }
 
+// Pool returns the underlying mem.BytePool, or nil.
+func (b *MergeBudget) Pool() *mem.BytePool {
+	if b == nil {
+		return nil
+	}
+	return b.pool
+}
+
 // Limit returns the configured capacity in bytes.
-func (b *MergeBudget) Limit() int64 { return b.limit }
+func (b *MergeBudget) Limit() int64 {
+	if b == nil {
+		return 0
+	}
+	if b.pool != nil {
+		if pl := b.pool.Limit(); pl > 0 && pl < b.limit {
+			return pl
+		}
+	}
+	return b.limit
+}
+
+// Used returns the bytes currently reserved across all stores sharing b.
+func (b *MergeBudget) Used() int64 {
+	if b == nil || b.pool == nil {
+		return 0
+	}
+	return b.pool.Used()
+}
+
+// Peak returns the highest Used() byte count observed on b.
+func (b *MergeBudget) Peak() int64 {
+	if b == nil || b.pool == nil {
+		return 0
+	}
+	return b.pool.Peak()
+}
 
 func (b *MergeBudget) acquire(ctx context.Context, n int64) error {
-	if n < 0 || n > b.limit {
-		return &MergeMemoryError{Need: n, Limit: b.limit}
+	limit := b.Limit()
+	if n < 0 || n > limit {
+		return &MergeMemoryError{Need: n, Limit: limit}
 	}
-	return b.space.Acquire(ctx, n)
+	if n == 0 {
+		return nil
+	}
+	for {
+		if err := b.space.Acquire(ctx, n); err != nil {
+			return err
+		}
+		if b.pool == nil || b.pool.TryReserve(n) {
+			return nil
+		}
+		// Another reservation against b.pool (outside this MergeBudget) or a
+		// reduced pool limit left insufficient room; release the semaphore
+		// permit so other stores do not starve while waiting.
+		b.space.Release(n)
+		if limit := b.Limit(); n > limit {
+			return &MergeMemoryError{Need: n, Limit: limit}
+		}
+		timer := time.NewTimer(time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
 }
 
 // TryAcquire reserves bytes without waiting. A merge that already holds
 // memory must never wait for more while other merges may do the same.
 func (b *MergeBudget) TryAcquire(bytes int64) bool {
-	return bytes >= 0 && bytes <= b.limit && b.space.TryAcquire(bytes)
+	if bytes < 0 || bytes > b.Limit() {
+		return false
+	}
+	if bytes == 0 {
+		return true
+	}
+	if !b.space.TryAcquire(bytes) {
+		return false
+	}
+	if b.pool != nil && !b.pool.TryReserve(bytes) {
+		b.space.Release(bytes)
+		return false
+	}
+	return true
 }
 
 // Release returns the bytes of a successful reservation.
-func (b *MergeBudget) Release(bytes int64) { b.space.Release(bytes) }
+func (b *MergeBudget) Release(bytes int64) {
+	if bytes <= 0 {
+		return
+	}
+	// Release the BytePool before releasing the semaphore so a woken FIFO
+	// waiter sees reclaimed capacity immediately on the fast path.
+	if b.pool != nil {
+		b.pool.Release(bytes)
+	}
+	b.space.Release(bytes)
+}
 
 func (b *MergeBudget) setLoneRewriteLimit(limit int) {
 	b.rewriteMu.Lock()

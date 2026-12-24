@@ -566,6 +566,31 @@ func TestRootPoolConfigureIngestLimit(t *testing.T) {
 	}
 }
 
+func TestRootPoolConfigureMergeLimit(t *testing.T) {
+	root := NewRootPool(100 << 20)
+	if got := root.Merge.Limit(); got != 20<<20 {
+		t.Fatalf("auto Merge.Limit = %d, want 20 MiB", got)
+	}
+	if clamped := root.ConfigureMergeLimit(32 << 20); clamped {
+		t.Fatal("expected 32 MiB within 100 MiB effective limit not to clamp")
+	}
+	if got := root.Merge.Limit(); got != 32<<20 {
+		t.Fatalf("configured Merge.Limit = %d, want 32 MiB", got)
+	}
+	if clamped := root.ConfigureMergeLimit(200 << 20); !clamped {
+		t.Fatal("expected 200 MiB above 100 MiB effective limit to clamp")
+	}
+	if got := root.Merge.Limit(); got != 100<<20 {
+		t.Fatalf("clamped Merge.Limit = %d, want 100 MiB", got)
+	}
+	if clamped := root.ConfigureMergeLimit(0); clamped {
+		t.Fatal("expected auto restore not to clamp")
+	}
+	if got := root.Merge.Limit(); got != 20<<20 {
+		t.Fatalf("restored auto Merge.Limit = %d, want 20 MiB", got)
+	}
+}
+
 func TestRootPoolConfigureQueryLimitAndAutoMaxMemory(t *testing.T) {
 	root := NewRootPool(100 << 20) // Query auto = 45 MiB, elastic = 60 MiB
 	if got := root.Query.ElasticLimit(); got != 60<<20 {
