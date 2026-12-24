@@ -15,6 +15,7 @@
 
 # Storage engine configuration.
 # storage:
+#   mode: local                     # Storage mode: local, hybrid, or s3_primary
 #   max_bytes: 0                    # Drop oldest partitions above this combined size (0 = unlimited)
 #   min_free_space: 0               # Pause ingest below this much free space (0 = no threshold)
 #   merge_memory: 0                 # Memory for merges across all indexes (0 = auto: 20% of effective memory)
@@ -26,6 +27,7 @@
 #   cold_local_on_missing: fail     # Behavior if cold_local_dir is missing at startup: fail or set_aside
 #   hot_max_bytes: 0                # Trigger hot-to-cold offload above hot_max_bytes*(1-move_factor) (0 = disabled)
 #   move_factor: 0.2                # Free-space headroom fraction for hot_max_bytes (0.0 <= move_factor < 1.0)
+#   staging_max_bytes: 100gb        # Max local NVMe staging backlog during S3 outages in s3_primary mode
 #   tier_bandwidth_limit: 0         # Optional copy throughput limit in bytes/sec during partition moves (0 = unlimited)
 #   partition: 24h                   # Span of time whose events are kept apart
 #   flush_interval: 0s               # Longest wait before ingested events are written (0 = store default)
@@ -49,6 +51,17 @@
 #     coalesce_gap_metadata: 128kb   # Max read-hole gap bridged for metadata and index ranges
 #     coalesce_gap_data: 256kb       # Max read-hole gap bridged for columnar and text-blob ranges
 #     max_coalesced_range: 8mb       # Maximum byte length of a single coalesced S3 range GET
+#   s3:
+#     bucket: ""                     # S3 bucket name for hybrid / s3_primary modes (or use object_store.uri)
+#     prefix: ""                     # Optional S3 key prefix (e.g. prod/)
+#     endpoint: ""                   # Custom endpoint for R2 / MinIO / GCS
+#     region: ""                     # AWS region (empty = auto-discover)
+#     cold_after: 0s                 # Offload quiet closed partitions older than this to S3 in hybrid mode (0 = disabled)
+#     on_unavailable: fail           # Query behavior when cold S3 parts are unreachable: fail or partial
+#     upload_concurrency: 4          # Concurrent multipart upload workers per part
+#     upload_part_bytes: 16mb        # Multipart upload chunk size and single-PUT threshold
+#     gc_grace_period: 1h            # Deferred S3 object GC grace period (must be >= 10m and >= query.timeout)
+#     force_takeover: false          # Override an unexpired advisory writer lease on startup
 #   cache:
 #     ram_bytes: 0                   # L1 RAM slab cache cap (0 = min(20% RAM, 4 GiB) when object_store set; 0 in local mode)
 #     dir: ""                        # Local NVMe cache dir (empty = disabled in local mode, <data_dir>/cache in S3 mode)

@@ -21,6 +21,9 @@ type APIError struct {
 	RequestID  string
 }
 
+// HTTPStatusCode returns the underlying S3 HTTP response status code.
+func (e *APIError) HTTPStatusCode() int { return e.StatusCode }
+
 func (e *APIError) Error() string {
 	if e.Code != "" {
 		if e.Message != "" {

@@ -82,6 +82,20 @@ func (pm *PrometheusMetrics) registerStorage(db *database.DB) {
 		Name: "lynxdb_spill_disk_limit_bytes",
 		Help: "Effective disk byte quota for out-of-core spill scratch files.",
 	}, func() float64 { return float64(db.SpillQuota().Limit()) }))
+	pm.registry.MustRegister(prometheus.NewCounterFunc(prometheus.CounterOpts{
+		Name: "lynxdb_tier_emergency_offloads_total",
+		Help: "Total partitions offloaded to S3 due to hot local volume disk pressure.",
+	}, func() float64 { return float64(db.EmergencyOffloads()) }))
+	pm.registry.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+		Name: "lynxdb_s3_staging_backlog_bytes",
+		Help: "Local NVMe staging bytes awaiting FIFO upload to S3 in s3_primary mode.",
+	}, func() float64 { return float64(db.StagingBacklogBytes()) }))
+	if cb := db.CircuitBreaker(); cb != nil {
+		pm.registry.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+			Name: "lynxdb_objstore_circuit_state",
+			Help: "Object store circuit breaker state (0=closed, 1=open, 2=half_open).",
+		}, func() float64 { return float64(cb.State()) }))
+	}
 	pm.registry.MustRegister(spillBytesCollector{db})
 }
 
@@ -145,6 +159,7 @@ var (
 	indexBytes             = indexDesc("storage_bytes", "Bytes of committed parts.")
 	indexLocalHotBytes     = indexDesc("storage_local_hot_bytes", "Bytes of committed parts on the hot local volume.")
 	indexLocalColdBytes    = indexDesc("storage_local_cold_bytes", "Bytes of committed parts on the cold local volume.")
+	indexS3Bytes           = indexDesc("storage_s3_bytes", "Bytes of committed parts stored on S3 object storage.")
 	indexParts             = indexDesc("storage_parts", "Committed parts.")
 	indexMerges            = indexDesc("storage_merges_running", "Merges in progress.")
 	indexRuns              = indexDesc("storage_runs_to_merge", "Sorted runs waiting to merge.")
@@ -163,7 +178,7 @@ type indexCollector struct{ db *database.DB }
 
 func (c indexCollector) Describe(ch chan<- *prometheus.Desc) {
 	for _, d := range []*prometheus.Desc{
-		indexesOmitted, indexEvents, indexBytes, indexLocalHotBytes, indexLocalColdBytes, indexParts, indexMerges, indexRuns, indexBuffered,
+		indexesOmitted, indexEvents, indexBytes, indexLocalHotBytes, indexLocalColdBytes, indexS3Bytes, indexParts, indexMerges, indexRuns, indexBuffered,
 		indexIngestEvents, indexIngestBytes, indexIngestRefused,
 		indexRemovedEvents, indexRemovedPartitions, indexRemovedBytes,
 	} {
@@ -179,6 +194,7 @@ func (c indexCollector) Collect(ch chan<- prometheus.Metric) {
 		ch <- prometheus.MustNewConstMetric(indexBytes, prometheus.GaugeValue, float64(st.Bytes), st.Name)
 		ch <- prometheus.MustNewConstMetric(indexLocalHotBytes, prometheus.GaugeValue, float64(st.LocalHotBytes), st.Name)
 		ch <- prometheus.MustNewConstMetric(indexLocalColdBytes, prometheus.GaugeValue, float64(st.LocalColdBytes), st.Name)
+		ch <- prometheus.MustNewConstMetric(indexS3Bytes, prometheus.GaugeValue, float64(st.S3Bytes), st.Name)
 		ch <- prometheus.MustNewConstMetric(indexParts, prometheus.GaugeValue, float64(st.Parts), st.Name)
 		ch <- prometheus.MustNewConstMetric(indexMerges, prometheus.GaugeValue, float64(st.Merges), st.Name)
 		ch <- prometheus.MustNewConstMetric(indexRuns, prometheus.GaugeValue, float64(st.RunsToMerge), st.Name)

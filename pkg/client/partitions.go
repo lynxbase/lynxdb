@@ -15,6 +15,7 @@ type PartitionInfo struct {
 	Bytes          int64  `json:"bytes"`
 	LocalHotBytes  int64  `json:"local_hot_bytes"`
 	LocalColdBytes int64  `json:"local_cold_bytes"`
+	S3Bytes        int64  `json:"s3_bytes"`
 	Parts          int    `json:"parts"`
 	Tier           string `json:"tier"`
 }
@@ -52,7 +53,7 @@ func (c *Client) AttachPartition(ctx context.Context, index, from string) (*Part
 	return c.changePartition(ctx, http.MethodPost, partitionsPath(index)+"/attach", map[string]string{"from": from})
 }
 
-// MovePartition moves a live partition between storage tiers ("cold_local" or "hot").
+// MovePartition moves a live partition between storage tiers ("cold_local", "hot", or "s3").
 func (c *Client) MovePartition(ctx context.Context, index, start, tier string) (*PartitionInfo, error) {
 	path := partitionsPath(index) + "/" + url.PathEscape(start) + "/move"
 	return c.changePartition(ctx, http.MethodPost, path, map[string]string{"tier": tier})

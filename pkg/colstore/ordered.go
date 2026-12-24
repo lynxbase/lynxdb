@@ -77,6 +77,11 @@ func (s *Snapshot) PlanKeyRangesContext(ctx context.Context, key KeyFilter, grou
 		if ctx.Err() != nil {
 			return nil, false
 		}
+		if !h.IsOpen() {
+			if _, err := h.EnsureOpen(ctx); err != nil {
+				return nil, false
+			}
+		}
 		sk := h.SortKey()
 		if !h.Ordered() || len(sk) < len(paths) {
 			return nil, false

@@ -11,7 +11,17 @@ import (
 // skipped counts primary blocks replaced or excluded by the time bound.
 func (s *Snapshot) Recent(ctx context.Context, limit int) (view *Snapshot, skipped int64, err error) {
 	parts := s.v.parts
-	if limit <= 0 || !s.key.empty() || !slices.ContainsFunc(parts, func(h *Handle) bool { return h.RecentCount() >= limit }) {
+	if limit <= 0 || !s.key.empty() {
+		return nil, 0, nil
+	}
+	// If any handle is an unopened lazy remote part, defer to the descending
+	// time-bounded Scan path so older cold parts are never opened unnecessarily.
+	for _, h := range parts {
+		if !h.IsOpen() {
+			return nil, 0, nil
+		}
+	}
+	if !slices.ContainsFunc(parts, func(h *Handle) bool { return h.RecentCount() >= limit }) {
 		return nil, 0, nil
 	}
 	// Each block contributes a distinct row at its maximum. The limit-th

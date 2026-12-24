@@ -201,9 +201,15 @@ func (c *Client) putMultipart(
 				break
 			}
 		}
-		buf := make([]byte, partSize)
+		bufPtr := c.uploadBufPool.Get().(*[]byte)
+		buf := *bufPtr
+		if int64(len(buf)) != partSize {
+			buf = make([]byte, partSize)
+			bufPtr = &buf
+		}
 		n, rerr := readFullOrEOF(rem, buf)
 		if rerr != nil && !errors.Is(rerr, io.EOF) {
+			c.uploadBufPool.Put(bufPtr)
 			if budget != nil {
 				budget.Release(partSize)
 			}
@@ -213,6 +219,7 @@ func (c *Client) putMultipart(
 			break
 		}
 		if n == 0 {
+			c.uploadBufPool.Put(bufPtr)
 			if budget != nil {
 				budget.Release(partSize)
 			}
@@ -221,6 +228,7 @@ func (c *Client) putMultipart(
 			break
 		}
 		rel := func() {
+			c.uploadBufPool.Put(bufPtr)
 			if budget != nil {
 				budget.Release(partSize)
 			}

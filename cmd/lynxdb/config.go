@@ -303,6 +303,15 @@ func applyCLIOverrides(cmd *cobra.Command, cfg *config.Config) ([]config.CLIOver
 		cli = append(cli, config.CLIOverride{Key: "storage.move_factor", Value: strconv.FormatFloat(flagStorageMoveFactor, 'f', -1, 64), Flag: "--storage-move-factor"})
 		flags = append(flags, "--storage-move-factor")
 	}
+	if cmd.Flags().Changed("storage-staging-max-bytes") {
+		b, err := config.ParseByteSize(flagStorageStagingMaxBytes)
+		if err != nil {
+			return nil, nil, fmt.Errorf("invalid --storage-staging-max-bytes: %w", err)
+		}
+		cfg.Storage.StagingMaxBytes = b
+		cli = append(cli, config.CLIOverride{Key: "storage.staging_max_bytes", Value: b.String(), Flag: "--storage-staging-max-bytes"})
+		flags = append(flags, "--storage-staging-max-bytes")
+	}
 	if cmd.Flags().Changed("storage-tier-bandwidth-limit") {
 		b, err := config.ParseByteSize(flagStorageTierBandwidthLimit)
 		if err != nil {
@@ -311,6 +320,45 @@ func applyCLIOverrides(cmd *cobra.Command, cfg *config.Config) ([]config.CLIOver
 		cfg.Storage.TierBandwidthLimit = b
 		cli = append(cli, config.CLIOverride{Key: "storage.tier_bandwidth_limit", Value: b.String(), Flag: "--storage-tier-bandwidth-limit"})
 		flags = append(flags, "--storage-tier-bandwidth-limit")
+	}
+	if cmd.Flags().Changed("storage-mode") {
+		cfg.Storage.Mode = flagStorageMode
+		cli = append(cli, config.CLIOverride{Key: "storage.mode", Value: flagStorageMode, Flag: "--storage-mode"})
+		flags = append(flags, "--storage-mode")
+	}
+	if cmd.Flags().Changed("storage-s3-bucket") {
+		cfg.Storage.S3.Bucket = flagStorageS3Bucket
+		cli = append(cli, config.CLIOverride{Key: "storage.s3.bucket", Value: flagStorageS3Bucket, Flag: "--storage-s3-bucket"})
+		flags = append(flags, "--storage-s3-bucket")
+	}
+	if cmd.Flags().Changed("storage-s3-prefix") {
+		cfg.Storage.S3.Prefix = flagStorageS3Prefix
+		cli = append(cli, config.CLIOverride{Key: "storage.s3.prefix", Value: flagStorageS3Prefix, Flag: "--storage-s3-prefix"})
+		flags = append(flags, "--storage-s3-prefix")
+	}
+	if cmd.Flags().Changed("storage-s3-endpoint") {
+		cfg.Storage.S3.Endpoint = flagStorageS3Endpoint
+		cli = append(cli, config.CLIOverride{Key: "storage.s3.endpoint", Value: flagStorageS3Endpoint, Flag: "--storage-s3-endpoint"})
+		flags = append(flags, "--storage-s3-endpoint")
+	}
+	if cmd.Flags().Changed("storage-s3-region") {
+		cfg.Storage.S3.Region = flagStorageS3Region
+		cli = append(cli, config.CLIOverride{Key: "storage.s3.region", Value: flagStorageS3Region, Flag: "--storage-s3-region"})
+		flags = append(flags, "--storage-s3-region")
+	}
+	if cmd.Flags().Changed("storage-s3-cold-after") {
+		d, err := config.ParseDuration(flagStorageS3ColdAfter)
+		if err != nil {
+			return nil, nil, fmt.Errorf("invalid --storage-s3-cold-after: %w", err)
+		}
+		cfg.Storage.S3.ColdAfter = d
+		cli = append(cli, config.CLIOverride{Key: "storage.s3.cold_after", Value: d.String(), Flag: "--storage-s3-cold-after"})
+		flags = append(flags, "--storage-s3-cold-after")
+	}
+	if cmd.Flags().Changed("storage-s3-on-unavailable") {
+		cfg.Storage.S3.OnUnavailable = flagStorageS3OnUnavailable
+		cli = append(cli, config.CLIOverride{Key: "storage.s3.on_unavailable", Value: flagStorageS3OnUnavailable, Flag: "--storage-s3-on-unavailable"})
+		flags = append(flags, "--storage-s3-on-unavailable")
 	}
 	if cmd.Flags().Changed("query-max-memory") {
 		b, err := config.ParseByteSize(flagQueryMaxMemory)

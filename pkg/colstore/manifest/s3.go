@@ -667,7 +667,9 @@ func (s *S3Store) applyCommittedLocked(rec *DeltaRecord) {
 	}
 	for _, r := range rec.Remove {
 		delete(s.live, r.Key)
-		s.pendingGC[r.Key] = r
+		if r.Location == LocationS3 {
+			s.pendingGC[r.Key] = r
+		}
 	}
 	for _, k := range rec.PurgedGCKeys {
 		delete(s.pendingGC, k)
@@ -990,10 +992,12 @@ func (m *manifestState) applyDelta(rec *DeltaRecord) error {
 			delete(m.liveIdx, r.Key)
 			m.hasDead = true
 		}
-		if m.pendingGC == nil {
-			m.pendingGC = make(map[string]RetiredEntry)
+		if r.Location == LocationS3 {
+			if m.pendingGC == nil {
+				m.pendingGC = make(map[string]RetiredEntry)
+			}
+			m.pendingGC[r.Key] = r
 		}
-		m.pendingGC[r.Key] = r
 	}
 	for _, k := range rec.PurgedGCKeys {
 		delete(m.pendingGC, k)

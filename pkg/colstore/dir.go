@@ -19,6 +19,8 @@ import (
 
 	"github.com/lynxbase/lynxdb/pkg/colstore/manifest"
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
+	"github.com/lynxbase/lynxdb/pkg/mem"
+	"github.com/lynxbase/lynxdb/pkg/objstore"
 )
 
 const (
@@ -84,6 +86,28 @@ type DirOptions struct {
 	ColdDir string
 	// ColdOnMissing selects fail (default) or set_aside when cold parts are missing.
 	ColdOnMissing ColdVolumePolicy
+	// Mode selects local (default), hybrid, or s3_primary storage.
+	Mode StorageMode
+	// IndexName labels handles for multi-index degraded-read diagnostics.
+	IndexName string
+	// ObjStore provides S3-compatible object storage for hybrid and s3_primary modes.
+	ObjStore objstore.Store
+	// ObjPrefix is the per-index S3 prefix (e.g. "indexes/<index_id>").
+	ObjPrefix string
+	// S3Manifest is the per-index S3 LXMF v1 manifest store.
+	S3Manifest *manifest.S3Store
+	// OpenRemoteSource constructs a part.PartSource (such as *cache.TieredReader)
+	// for lazy LocationS3 handles.
+	OpenRemoteSource func(entry manifest.PartEntry) part.PartSource
+	// WarmCache optionally pre-warms L1/L2 caches directly from a local part
+	// file before unlinking it after an S3 upload or offload.
+	WarmCache func(ctx context.Context, meta objstore.ObjectMeta, localPath string)
+	// StagingMaxBytes caps local NVMe outage staging in s3_primary mode.
+	StagingMaxBytes int64
+	// UploadPool bounds multipart upload memory reservations.
+	UploadPool *mem.BytePool
+	// UploadFile optionally overrides the part upload function (e.g. paced StorageIOBudget).
+	UploadFile UploadFileFunc
 }
 
 type retiredKey struct {
@@ -96,22 +120,33 @@ type retiredKey struct {
 // set changes, names the live files and their Location; a change is visible to
 // readers only after its record is on disk.
 type Dir struct {
-	path          string
-	coldPath      string
-	coldOnMissing ColdVolumePolicy
-	table         *Table
-	nextID        atomic.Uint64
-	nextRun       atomic.Uint64
+	path             string
+	coldPath         string
+	coldOnMissing    ColdVolumePolicy
+	mode             StorageMode
+	indexName        string
+	objStore         objstore.Store
+	objPrefix        string
+	s3Manifest       *manifest.S3Store
+	openRemoteSource func(entry manifest.PartEntry) part.PartSource
+	warmCache        func(ctx context.Context, meta objstore.ObjectMeta, localPath string)
+	uploadPool       *mem.BytePool
+	uploadFileFn     UploadFileFunc
+	staging          *s3StagingQueue
+	table            *Table
+	nextID           atomic.Uint64
+	nextRun          atomic.Uint64
 	// flushed and merged count the bytes of the part files committed
 	// without and with parts they replace.
 	flushed, merged atomic.Int64
 
-	mu       sync.Mutex
-	log      *os.File
-	records  int
-	seq      uint64
-	epoch    uint64
-	writerID [16]byte
+	mu        sync.Mutex
+	log       *os.File
+	records   int
+	seq       uint64
+	s3SyncSeq uint64
+	epoch     uint64
+	writerID  [16]byte
 	// size is the length of the records in the log and first the HeaderCRC32C
 	// of the first of them, zero for an empty log.
 	size  int64
@@ -139,7 +174,9 @@ type Dir struct {
 type partFileRef struct {
 	name string
 	loc  manifest.Location
-	meta PartMeta
+	// staged is true for locally staged outage files in s3_primary mode.
+	staged bool
+	meta   PartMeta
 	// data maps the part file, and blocks maps it once more for the
 	// column chunks when they have advice of their own.
 	data   []byte
@@ -172,16 +209,30 @@ func OpenDirWithOptions(path string, opts DirOptions) (*Dir, error) {
 		return nil, err
 	}
 	d := &Dir{
-		path:          path,
-		coldPath:      opts.ColdDir,
-		coldOnMissing: opts.ColdOnMissing,
-		table:         NewTable(),
-		writerID:      manifest.NewUUIDv7(),
-		live:          map[*Handle]*partFileRef{},
-		retired:       map[retiredKey]struct{}{},
+		path:             path,
+		coldPath:         opts.ColdDir,
+		coldOnMissing:    opts.ColdOnMissing,
+		mode:             opts.Mode,
+		indexName:        opts.IndexName,
+		objStore:         opts.ObjStore,
+		objPrefix:        opts.ObjPrefix,
+		s3Manifest:       opts.S3Manifest,
+		openRemoteSource: opts.OpenRemoteSource,
+		warmCache:        opts.WarmCache,
+		uploadPool:       opts.UploadPool,
+		uploadFileFn:     opts.UploadFile,
+		table:            NewTable(),
+		writerID:         manifest.NewUUIDv7(),
+		live:             map[*Handle]*partFileRef{},
+		retired:          map[retiredKey]struct{}{},
 	}
 	// Run 0 is left to parts without a run.
 	d.nextRun.Store(1)
+
+	if d.mode == StorageModeS3Primary {
+		return d.openS3Primary(opts.StagingMaxBytes)
+	}
+
 	file := filepath.Join(path, manifestName)
 	log, err := os.ReadFile(file)
 	missing := errors.Is(err, os.ErrNotExist)
@@ -195,6 +246,9 @@ func OpenDirWithOptions(path string, opts DirOptions) (*Dir, error) {
 	d.records, d.size = records, int64(valid)
 	d.seq = snap.Seq
 	d.epoch = snap.WriterEpoch + 1
+	if s3Seq, ok := manifest.LatestS3SyncSeq(snap.Extensions); ok {
+		d.s3SyncSeq = s3Seq
+	}
 	if snap.NextRunID > d.nextRun.Load() {
 		d.nextRun.Store(snap.NextRunID)
 	}
@@ -210,17 +264,45 @@ func OpenDirWithOptions(path string, opts DirOptions) (*Dir, error) {
 		return nil, err
 	}
 
+	// Hybrid dual-manifest reconciliation: if S3 holds newer LocationS3 commits
+	// than local s3SyncSeq (crash between S3 CAS commit and local LXMF append),
+	// reconcile live parts against S3 before opening handles.
+	var reconcileAdd []manifest.PartEntry
+	var reconcileRemove []manifest.RetiredEntry
+	var reconcileS3Seq uint64
+	if d.mode == StorageModeHybrid && d.s3Manifest != nil {
+		s3Snap, rerr := d.s3Manifest.Open(context.Background())
+		if rerr != nil {
+			return nil, fmt.Errorf("open s3 manifest: %w", rerr)
+		}
+		if s3Snap.NextRunID > d.nextRun.Load() {
+			d.nextRun.Store(s3Snap.NextRunID)
+		}
+		if s3Snap.Seq > d.s3SyncSeq || len(s3Snap.Parts) > 0 {
+			reconciledParts, addDiff, remDiff, changed := reconcileHybridManifest(snap.Parts, s3Snap.Parts)
+			if changed || s3Snap.Seq > d.s3SyncSeq {
+				snap.Parts = reconciledParts
+				reconcileAdd = addDiff
+				reconcileRemove = remDiff
+				reconcileS3Seq = s3Snap.Seq
+			}
+		}
+	}
+
 	hasCold := false
+	hasS3 := false
 	for i := range snap.Parts {
-		if snap.Parts[i].Location == manifest.LocationLocalCold {
+		switch snap.Parts[i].Location {
+		case manifest.LocationLocalCold:
 			hasCold = true
-			break
+		case manifest.LocationS3:
+			hasS3 = true
 		}
 	}
 
 	var liveNames map[string]struct{}
 	var liveLoc map[string]manifest.Location
-	if !hasCold && d.coldPath == "" {
+	if !hasCold && !hasS3 && d.coldPath == "" {
 		liveNames = make(map[string]struct{}, len(snap.Parts))
 		for i := range snap.Parts {
 			liveNames[snap.Parts[i].Key] = struct{}{}
@@ -396,10 +478,304 @@ func OpenDirWithOptions(path string, opts DirOptions) (*Dir, error) {
 	}
 	d.slot = max(slot, 0)
 	d.mark(d.slot, manifest.EndMark{Size: d.size, First: d.first})
+	if reconcileS3Seq > d.s3SyncSeq || len(reconcileAdd) > 0 || len(reconcileRemove) > 0 {
+		nextSeq := d.seq + 1
+		rec := manifest.DeltaRecord{
+			Seq:           nextSeq,
+			ParentSeq:     d.seq,
+			WriterEpoch:   d.epoch,
+			WriterID:      d.writerID,
+			CommitNonce:   manifest.NewUUIDv7(),
+			CommittedAtMs: time.Now().UTC().UnixMilli(),
+			NextRunID:     d.nextRun.Load(),
+			Add:           reconcileAdd,
+			Remove:        reconcileRemove,
+			Extensions:    []manifest.Extension{manifest.EncodeS3SyncSeq(reconcileS3Seq)},
+		}
+		if encoded, encErr := manifest.EncodeRecord(nil, &rec, false); encErr != nil {
+			d.Close()
+			return nil, encErr
+		} else if aerr := d.appendLog(encoded); aerr != nil {
+			d.Close()
+			return nil, aerr
+		}
+		d.seq = nextSeq
+		d.s3SyncSeq = reconcileS3Seq
+	}
 	d.trim()
 
 	return d, nil
 }
+
+// openS3Primary initializes a Dir backed solely by S3 LXMF v1 manifests with
+// 0 .part GETs at startup, plus ephemeral local staging recovery.
+func (d *Dir) openS3Primary(stagingMaxBytes int64) (*Dir, error) {
+	if d.objStore == nil || d.s3Manifest == nil {
+		return nil, fmt.Errorf("%w: s3_primary mode requires objstore and s3 manifest", ErrS3Unavailable)
+	}
+	s3Snap, err := d.s3Manifest.Open(context.Background())
+	if err != nil {
+		return nil, fmt.Errorf("open s3 primary manifest: %w", err)
+	}
+	d.mstore = d.s3Manifest
+	d.seq = s3Snap.Seq
+	d.s3SyncSeq = s3Snap.Seq
+	d.epoch = s3Snap.WriterEpoch
+	if s3Snap.NextRunID > d.nextRun.Load() {
+		d.nextRun.Store(s3Snap.NextRunID)
+	}
+
+	// Clean any stray ephemeral .tmp files from an interrupted flush or merge.
+	if entries, rerr := os.ReadDir(d.path); rerr == nil {
+		for _, e := range entries {
+			name := e.Name()
+			if strings.HasSuffix(name, tmpSuffix) {
+				_ = os.Remove(filepath.Join(d.path, name))
+			}
+		}
+	}
+
+	handles := make([]*Handle, 0, len(s3Snap.Parts))
+	for i := range s3Snap.Parts {
+		pe := s3Snap.Parts[i]
+		if pe.Run >= d.nextRun.Load() {
+			d.nextRun.Store(pe.Run + 1)
+		}
+		if pe.PartID >= d.nextID.Load() {
+			d.nextID.Store(pe.PartID + 1)
+		}
+		h, ref := d.newRemoteHandle(pe)
+		d.live[h] = ref
+		handles = append(handles, h)
+	}
+
+	d.staging = newS3StagingQueue(d, stagingMaxBytes)
+	stagedHandles, stagedRefs, err := d.staging.recover()
+	if err != nil {
+		d.table.Close()
+		return nil, err
+	}
+	for i, h := range stagedHandles {
+		d.live[h] = stagedRefs[i]
+		handles = append(handles, h)
+	}
+
+	if err := d.table.Apply(handles, nil); err != nil {
+		d.table.Close()
+		return nil, err
+	}
+	d.staging.start()
+	return d, nil
+}
+
+type hybridPartIdentity struct {
+	partID    uint64
+	run       uint64
+	partition int64
+	rows      uint64
+	size      uint64
+	minTime   int64
+	maxTime   int64
+}
+
+func partIdentity(pe manifest.PartEntry) hybridPartIdentity {
+	return hybridPartIdentity{
+		partID:    pe.PartID,
+		run:       pe.Run,
+		partition: pe.Partition,
+		rows:      pe.Rows,
+		size:      pe.Size,
+		minTime:   pe.MinTime,
+		maxTime:   pe.MaxTime,
+	}
+}
+
+// reconcileHybridManifest reconciles local LXMF v1 live parts against the
+// authoritative S3 LXMF v1 live parts after a crash between S3 CAS commit and
+// local manifest sync. S3 is authoritative for LocationS3 parts; local copies
+// whose identity already committed to S3 are replaced by the S3 PartEntry.
+func reconcileHybridManifest(localParts, s3Parts []manifest.PartEntry) (
+	merged []manifest.PartEntry,
+	add []manifest.PartEntry,
+	remove []manifest.RetiredEntry,
+	changed bool,
+) {
+	s3ByKey := make(map[string]manifest.PartEntry, len(s3Parts))
+	s3ByIdentity := make(map[hybridPartIdentity]manifest.PartEntry, len(s3Parts))
+	for _, pe := range s3Parts {
+		s3ByKey[pe.Key] = pe
+		s3ByIdentity[partIdentity(pe)] = pe
+	}
+
+	localS3Keys := make(map[string]struct{})
+	merged = make([]manifest.PartEntry, 0, len(localParts)+len(s3Parts))
+	nowMs := time.Now().UTC().UnixMilli()
+
+	for _, pe := range localParts {
+		if pe.Location == manifest.LocationS3 {
+			if _, ok := s3ByKey[pe.Key]; !ok {
+				// Retired on S3 before local manifest recorded the removal.
+				remove = append(remove, manifest.RetiredEntry{
+					Key:         pe.Key,
+					Location:    pe.Location,
+					Size:        pe.Size,
+					RetiredAtMs: nowMs,
+				})
+				changed = true
+				continue
+			}
+			localS3Keys[pe.Key] = struct{}{}
+			merged = append(merged, pe)
+			continue
+		}
+		if _, offloaded := s3ByIdentity[partIdentity(pe)]; offloaded {
+			// Crash happened after S3 CAS commit and before local LXMF swap.
+			remove = append(remove, manifest.RetiredEntry{
+				Key:         pe.Key,
+				Location:    pe.Location,
+				Size:        pe.Size,
+				RetiredAtMs: nowMs,
+			})
+			changed = true
+			continue
+		}
+		merged = append(merged, pe)
+	}
+
+	for _, pe := range s3Parts {
+		if _, ok := localS3Keys[pe.Key]; !ok {
+			merged = append(merged, pe)
+			add = append(add, pe)
+			changed = true
+		}
+	}
+	return merged, add, remove, changed
+}
+
+func (d *Dir) partsPrefix() string {
+	p := strings.TrimRight(d.objPrefix, "/")
+	if p == "" {
+		return "parts/"
+	}
+	return p + "/parts/"
+}
+
+func (d *Dir) uploadFile(ctx context.Context, key, srcPath string, size int64) (objstore.ObjectMeta, [32]byte, error) {
+	if d.uploadFileFn != nil {
+		return d.uploadFileFn(ctx, d.objStore, key, srcPath, size)
+	}
+	return StreamUploadPartFile(ctx, d.objStore, key, srcPath, size, d.uploadPool)
+}
+
+// newRemoteHandle builds a lazy Handle backed by OpenRemoteSource +
+// part.OpenSource with 0 S3 GETs until first query selection.
+func (d *Dir) newRemoteHandle(entry manifest.PartEntry) (*Handle, *partFileRef) {
+	var srcMu sync.Mutex
+	var openedSrc part.PartSource
+	openFn := func(ctx context.Context) (*part.Part, error) {
+		if d.openRemoteSource == nil {
+			return nil, ErrS3Unavailable
+		}
+		src := d.openRemoteSource(entry)
+		if src == nil {
+			return nil, ErrS3Unavailable
+		}
+		p, err := part.OpenSource(ctx, src, ManifestTailHint(entry))
+		if err != nil {
+			_ = src.Close()
+			return nil, err
+		}
+		srcMu.Lock()
+		openedSrc = src
+		srcMu.Unlock()
+		return p, nil
+	}
+	releaseFn := func() {
+		srcMu.Lock()
+		src := openedSrc
+		openedSrc = nil
+		srcMu.Unlock()
+		if src != nil {
+			_ = src.Close()
+		}
+	}
+	h := NewLazyHandle(entry, openFn, releaseFn)
+	h.IndexName = d.indexName
+	ref := &partFileRef{
+		name: entry.Key,
+		loc:  manifest.LocationS3,
+		meta: PartMeta{Run: entry.Run, Tier: entry.Tier, Partition: entry.Partition},
+	}
+	return h, ref
+}
+
+// openStagedFile maps a locally staged s3_primary outage file so flushed rows
+// remain immediately queryable while awaiting FIFO upload to S3.
+func (d *Dir) openStagedFile(filePath, name string, meta PartMeta) (*Handle, *partFileRef, error) {
+	f, err := os.Open(filePath)
+	if err != nil {
+		return nil, nil, err
+	}
+	data, err := mmap.Map(f, mmap.RDONLY, 0)
+	if err != nil {
+		f.Close()
+		return nil, nil, err
+	}
+	var hint part.TailHint
+	if len(data) >= 64 {
+		if h, herr := part.ParseTailHint(data[len(data)-64:], int64(len(data))); herr == nil {
+			hint = h
+		}
+	}
+	src := &localMMapSource{
+		id:     part.PartID{Key: name, Size: int64(len(data))},
+		data:   data,
+		policy: part.LocalIOPolicy(),
+		advise: false,
+	}
+	p, err := part.OpenSource(context.Background(), src, hint)
+	if err != nil {
+		_ = data.Unmap()
+		f.Close()
+		return nil, nil, err
+	}
+	entry := buildPartEntry(name, manifest.LocationLocal, meta, p, uint64(len(data)))
+	ref := &partFileRef{name: name, loc: manifest.LocationLocal, staged: true, meta: meta, data: data}
+	rk := retiredKey{name: name, loc: manifest.LocationLocal}
+	h := NewHandle(p, func() {
+		_ = data.Unmap()
+		f.Close()
+		d.retiredMu.Lock()
+		if _, dead := d.retired[rk]; dead {
+			_ = os.Remove(filePath)
+			delete(d.retired, rk)
+		}
+		d.retiredMu.Unlock()
+	})
+	h.PartMeta = meta
+	h.Entry = entry
+	h.IndexName = d.indexName
+	return h, ref, nil
+}
+
+// Mode returns the configured StorageMode of this directory.
+func (d *Dir) Mode() StorageMode { return d.mode }
+
+// ObjStore returns the configured object store, or nil in local mode.
+func (d *Dir) ObjStore() objstore.Store { return d.objStore }
+
+// S3Manifest returns the configured S3 LXMF v1 manifest store, or nil.
+func (d *Dir) S3Manifest() *manifest.S3Store { return d.s3Manifest }
+
+// StagingBacklogBytes returns the bytes currently queued in local NVMe staging
+// awaiting upload to S3 in s3_primary mode.
+func (d *Dir) StagingBacklogBytes() int64 { return d.staging.backlog() }
+
+// StagingFull reports whether local NVMe outage staging hit staging_max_bytes.
+func (d *Dir) StagingFull() bool { return d.staging.isFull() }
+
+// DrainStagingOnce synchronously drains queued s3_primary staged files FIFO.
+func (d *Dir) DrainStagingOnce(ctx context.Context) error { return d.staging.drainOnce(ctx) }
 
 // OpenRemoteTable populates a Table with lazy *Handle entries from a remote
 // LXMF v1 Snapshot using 0 .part GET requests. Each handle carries full
@@ -619,6 +995,10 @@ func (d *Dir) openManyEntries(
 	}
 	if n == 1 {
 		pe := &entries[0]
+		if pe.Location == manifest.LocationS3 {
+			h, ref := d.newRemoteHandle(*pe)
+			return []*Handle{h}, []*partFileRef{ref}, nil, -1, nil
+		}
 		h, ref, err := d.openAt(pe.Key, pe.Location, PartMeta{Run: pe.Run, Tier: pe.Tier, Partition: pe.Partition})
 		if err != nil {
 			if setAsideCold && pe.Location == manifest.LocationLocalCold && errors.Is(err, os.ErrNotExist) {
@@ -641,6 +1021,10 @@ func (d *Dir) openManyEntries(
 			defer wg.Done()
 			for i := int(next.Add(1)) - 1; i < n; i = int(next.Add(1)) - 1 {
 				pe := &entries[i]
+				if pe.Location == manifest.LocationS3 {
+					handles[i], refs[i] = d.newRemoteHandle(*pe)
+					continue
+				}
 				handles[i], refs[i], errs[i] = d.openAt(pe.Key, pe.Location, PartMeta{Run: pe.Run, Tier: pe.Tier, Partition: pe.Partition})
 			}
 		}()
@@ -814,6 +1198,7 @@ func (d *Dir) openAt(name string, loc manifest.Location, meta PartMeta) (*Handle
 	})
 	h.PartMeta = meta
 	h.Entry = entry
+	h.IndexName = d.indexName
 
 	return h, ref, nil
 }
@@ -883,9 +1268,15 @@ func (d *Dir) ReleasePages() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	for h, ref := range d.live {
-		adviseDontNeed(ref.data)
-		adviseDontNeed(ref.blocks)
-		h.ForgetReadAhead()
+		if ref.data != nil {
+			adviseDontNeed(ref.data)
+		}
+		if ref.blocks != nil {
+			adviseDontNeed(ref.blocks)
+		}
+		if h.IsOpen() {
+			h.ForgetReadAhead()
+		}
 	}
 }
 
@@ -915,13 +1306,19 @@ type PartFile struct {
 // the device to start on them.
 const writebackStep = 1 << 20
 
-// Create starts a part file in the primary directory that is a run of its own.
-// Any number of them can be written at once.
+// Create starts a part file in the primary directory (or ephemeral staging in
+// s3_primary mode) that is a run of its own. Any number of them can be written
+// at once.
 func (d *Dir) Create() (*PartFile, error) {
+	if d.mode == StorageModeS3Primary {
+		return d.CreateAt(manifest.LocationS3)
+	}
 	return d.CreateAt(manifest.LocationLocal)
 }
 
-// CreateAt starts a part file at loc (LocationLocal or LocationLocalCold).
+// CreateAt starts a part file at loc (LocationLocal, LocationLocalCold, or
+// LocationS3). LocationS3 files are staged as disposable .tmp files under
+// d.path until Commit uploads them to S3.
 func (d *Dir) CreateAt(loc manifest.Location) (*PartFile, error) {
 	targetDir := d.path
 	if loc == manifest.LocationLocalCold {
@@ -943,7 +1340,11 @@ func (d *Dir) CreateAt(loc manifest.Location) (*PartFile, error) {
 		return nil, err
 	}
 
-	return &PartFile{Meta: PartMeta{Run: d.NewRun()}, f: f, name: name, loc: loc, tmp: tmp}, nil
+	pf := &PartFile{Meta: PartMeta{Run: d.NewRun()}, f: f, name: name, loc: loc, tmp: tmp}
+	if loc == manifest.LocationS3 {
+		pf.noWriteback = true
+	}
+	return pf, nil
 }
 
 // createStaged starts a disposable part file whose writes stay in the OS page
@@ -1271,6 +1672,9 @@ func (d *Dir) Commit(add []*PartFile, remove []*Handle) ([]*Handle, error) {
 }
 
 func (d *Dir) commit(add []*PartFile, remove []*Handle, publish func(add, remove []*Handle) error) (handles []*Handle, err error) {
+	if d.mode == StorageModeS3Primary || slices.ContainsFunc(add, func(pf *PartFile) bool { return pf.loc == manifest.LocationS3 }) {
+		return d.commitS3(add, remove, publish)
+	}
 	// Files a record may name stay for the next open to judge.
 	recorded := false
 	defer func() {
@@ -1385,6 +1789,33 @@ func (d *Dir) commit(add []*PartFile, remove []*Handle, publish func(add, remove
 		}
 		d.seq = seq
 	} else {
+		var exts []manifest.Extension
+		if d.mode == StorageModeHybrid && d.s3Manifest != nil {
+			var s3Gone []manifest.RetiredEntry
+			for _, r := range gone {
+				if r.Location == manifest.LocationS3 {
+					s3Gone = append(s3Gone, r)
+				}
+			}
+			if len(s3Gone) > 0 {
+				s3Seq, cerr := d.s3Manifest.Commit(context.Background(), manifest.CommitDelta{
+					Remove:    s3Gone,
+					NextRunID: d.nextRun.Load(),
+				})
+				if cerr != nil {
+					if errors.Is(cerr, manifest.ErrFenced) {
+						d.failed.Store(&cerr)
+						if d.onFence != nil {
+							d.onFence(cerr)
+						}
+					}
+					recorded = d.failed.Load() != nil
+					return handles, cerr
+				}
+				d.s3SyncSeq = s3Seq
+				exts = []manifest.Extension{manifest.EncodeS3SyncSeq(s3Seq)}
+			}
+		}
 		rec := manifest.DeltaRecord{
 			Seq:           nextSeq,
 			ParentSeq:     d.seq,
@@ -1395,6 +1826,7 @@ func (d *Dir) commit(add []*PartFile, remove []*Handle, publish func(add, remove
 			NextRunID:     d.nextRun.Load(),
 			Add:           addEntries,
 			Remove:        gone,
+			Extensions:    exts,
 		}
 		encoded, encErr := manifest.EncodeRecord(nil, &rec, false)
 		if encErr != nil {
@@ -1413,7 +1845,9 @@ func (d *Dir) commit(add []*PartFile, remove []*Handle, publish func(add, remove
 	d.retiredMu.Lock()
 	for _, h := range remove {
 		ref := d.live[h]
-		d.retired[retiredKey{name: ref.name, loc: ref.loc}] = struct{}{}
+		if ref.loc != manifest.LocationS3 {
+			d.retired[retiredKey{name: ref.name, loc: ref.loc}] = struct{}{}
+		}
 		delete(d.live, h)
 	}
 	d.retiredMu.Unlock()
@@ -1426,7 +1860,9 @@ func (d *Dir) commit(add []*PartFile, remove []*Handle, publish func(add, remove
 	}
 	if d.onRetire != nil {
 		for _, h := range remove {
-			d.onRetire(h.CacheID())
+			if h.IsOpen() {
+				d.onRetire(h.CacheID())
+			}
 		}
 	}
 	published = true
@@ -1658,6 +2094,10 @@ func (d *Dir) rewrite() error {
 	if d.seq > 0 {
 		parentSeq = d.seq - 1
 	}
+	var exts []manifest.Extension
+	if d.s3SyncSeq > 0 {
+		exts = []manifest.Extension{manifest.EncodeS3SyncSeq(d.s3SyncSeq)}
+	}
 	rec := manifest.DeltaRecord{
 		Seq:           d.seq,
 		ParentSeq:     parentSeq,
@@ -1668,6 +2108,7 @@ func (d *Dir) rewrite() error {
 		NextRunID:     d.nextRun.Load(),
 		IsCheckpoint:  true,
 		Add:           entries,
+		Extensions:    exts,
 	}
 	record, err := manifest.EncodeRecord(nil, &rec, false)
 	if err != nil {
@@ -1716,6 +2157,9 @@ func (d *Dir) rewrite() error {
 // snapshots stay readable until those are released. A closed directory
 // returns ErrClosed for every change.
 func (d *Dir) Close() error {
+	if d.staging != nil {
+		d.staging.close()
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.closed {
@@ -1725,19 +2169,32 @@ func (d *Dir) Close() error {
 	d.failed.CompareAndSwap(nil, &ErrClosed)
 	if d.onRetire != nil {
 		for h := range d.live {
-			d.onRetire(h.CacheID())
+			if h.IsOpen() {
+				d.onRetire(h.CacheID())
+			}
 		}
 	}
 	d.table.Close()
 	d.retiredMu.Lock()
 	for rk := range d.retired {
-		removeFileInDir(d.dirForLocation(rk.loc), rk.name)
+		if rk.loc != manifest.LocationS3 {
+			removeFileInDir(d.dirForLocation(rk.loc), rk.name)
+		}
 	}
 	clear(d.retired)
 	d.retiredMu.Unlock()
-	d.end.Close()
+	var err error
+	if d.end != nil {
+		err = errors.Join(err, d.end.Close())
+	}
+	if d.log != nil {
+		err = errors.Join(err, d.log.Close())
+	}
+	if d.s3Manifest != nil {
+		err = errors.Join(err, d.s3Manifest.Close())
+	}
 
-	return d.log.Close()
+	return err
 }
 
 func readDirEntries(dir string) ([]os.DirEntry, error) {

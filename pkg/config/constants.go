@@ -164,6 +164,9 @@ const (
 	// LYNXDB_STORAGE_MERGE_WORKERS sets the server-wide concurrent merge worker cap (0 = auto).
 	// YAML key: storage.merge_workers. Default: 0 (automatic).
 	LYNXDB_STORAGE_MERGE_WORKERS = "LYNXDB_STORAGE_MERGE_WORKERS"
+	// LYNXDB_STORAGE_MODE selects the storage engine mode: local, hybrid, or s3_primary.
+	// YAML key: storage.mode. Default: local.
+	LYNXDB_STORAGE_MODE = "LYNXDB_STORAGE_MODE"
 	// LYNXDB_STORAGE_MIN_FREE_SPACE is the free space below which ingest pauses.
 	// YAML key: storage.min_free_space. Default: 0.
 	LYNXDB_STORAGE_MIN_FREE_SPACE = "LYNXDB_STORAGE_MIN_FREE_SPACE"
@@ -176,6 +179,39 @@ const (
 	// LYNXDB_STORAGE_SPILL_DIR sets the scratch directory for out-of-core spill files (empty = <data_dir>/spill).
 	// YAML key: storage.spill_dir. Default: "".
 	LYNXDB_STORAGE_SPILL_DIR = "LYNXDB_STORAGE_SPILL_DIR"
+	// LYNXDB_STORAGE_STAGING_MAX_BYTES caps local NVMe outage staging backlog in s3_primary mode.
+	// YAML key: storage.staging_max_bytes. Default: 100gb.
+	LYNXDB_STORAGE_STAGING_MAX_BYTES = "LYNXDB_STORAGE_STAGING_MAX_BYTES"
+	// LYNXDB_STORAGE_S3_BUCKET sets the S3 bucket name for hybrid or s3_primary storage.
+	// YAML key: storage.s3.bucket. Default: "".
+	LYNXDB_STORAGE_S3_BUCKET = "LYNXDB_STORAGE_S3_BUCKET"
+	// LYNXDB_STORAGE_S3_COLD_AFTER offloads quiet closed partitions older than this duration to S3 in hybrid mode.
+	// YAML key: storage.s3.cold_after. Default: 0s.
+	LYNXDB_STORAGE_S3_COLD_AFTER = "LYNXDB_STORAGE_S3_COLD_AFTER"
+	// LYNXDB_STORAGE_S3_ENDPOINT overrides the S3 endpoint URL for R2, MinIO, or GCS.
+	// YAML key: storage.s3.endpoint. Default: "".
+	LYNXDB_STORAGE_S3_ENDPOINT = "LYNXDB_STORAGE_S3_ENDPOINT"
+	// LYNXDB_STORAGE_S3_FORCE_TAKEOVER overrides an unexpired advisory writer lease on startup.
+	// YAML key: storage.s3.force_takeover. Default: false.
+	LYNXDB_STORAGE_S3_FORCE_TAKEOVER = "LYNXDB_STORAGE_S3_FORCE_TAKEOVER"
+	// LYNXDB_STORAGE_S3_GC_GRACE_PERIOD sets the deferred S3 GC grace period.
+	// YAML key: storage.s3.gc_grace_period. Default: 1h.
+	LYNXDB_STORAGE_S3_GC_GRACE_PERIOD = "LYNXDB_STORAGE_S3_GC_GRACE_PERIOD"
+	// LYNXDB_STORAGE_S3_ON_UNAVAILABLE sets query behavior when S3 is unreachable: fail or partial.
+	// YAML key: storage.s3.on_unavailable. Default: fail.
+	LYNXDB_STORAGE_S3_ON_UNAVAILABLE = "LYNXDB_STORAGE_S3_ON_UNAVAILABLE"
+	// LYNXDB_STORAGE_S3_PREFIX sets the optional S3 key prefix.
+	// YAML key: storage.s3.prefix. Default: "".
+	LYNXDB_STORAGE_S3_PREFIX = "LYNXDB_STORAGE_S3_PREFIX"
+	// LYNXDB_STORAGE_S3_REGION sets the AWS region for S3 storage.
+	// YAML key: storage.s3.region. Default: "".
+	LYNXDB_STORAGE_S3_REGION = "LYNXDB_STORAGE_S3_REGION"
+	// LYNXDB_STORAGE_S3_UPLOAD_CONCURRENCY sets concurrent multipart upload workers per part.
+	// YAML key: storage.s3.upload_concurrency. Default: 4.
+	LYNXDB_STORAGE_S3_UPLOAD_CONCURRENCY = "LYNXDB_STORAGE_S3_UPLOAD_CONCURRENCY"
+	// LYNXDB_STORAGE_S3_UPLOAD_PART_BYTES sets the multipart upload chunk size and single-PUT threshold.
+	// YAML key: storage.s3.upload_part_bytes. Default: 16mb.
+	LYNXDB_STORAGE_S3_UPLOAD_PART_BYTES = "LYNXDB_STORAGE_S3_UPLOAD_PART_BYTES"
 	// LYNXDB_STORAGE_TIER_BANDWIDTH_LIMIT optionally caps partition move copy throughput in bytes/sec (0 = unlimited).
 	// YAML key: storage.tier_bandwidth_limit. Default: 0.
 	LYNXDB_STORAGE_TIER_BANDWIDTH_LIMIT = "LYNXDB_STORAGE_TIER_BANDWIDTH_LIMIT"

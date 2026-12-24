@@ -23,6 +23,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/ir"
 	"github.com/lynxbase/lynxdb/pkg/mem"
 	"github.com/lynxbase/lynxdb/pkg/objstore"
+	"github.com/lynxbase/lynxdb/pkg/objstore/cache"
 	"github.com/lynxbase/lynxdb/pkg/query"
 	"github.com/lynxbase/lynxdb/pkg/spill"
 )
@@ -82,6 +83,26 @@ type Config struct {
 	// Catalog optionally binds index creation, deletion, and settings updates
 	// to an S3 CAS catalog assigning immutable ULID index_id directories.
 	Catalog *manifest.S3Catalog
+	// StorageMode selects local (default), hybrid, or s3_primary storage.
+	StorageMode colstore.StorageMode
+	// ObjStore provides S3-compatible object storage for hybrid and s3_primary modes.
+	ObjStore objstore.Store
+	// CircuitBreaker tracks object store availability for health checks and tier pacing.
+	CircuitBreaker *objstore.CircuitBreaker
+	// L1Cache and NVMeCache back remote TieredReader reads and write-through warming.
+	L1Cache      *cache.L1Cache
+	NVMeCache    *cache.NVMeCache
+	WriteThrough bool
+	// OnUnavailable selects fail (default) or partial when cold S3 parts are unreachable.
+	OnUnavailable colstore.OnUnavailablePolicy
+	// S3ColdAfter offloads quiet closed partitions older than this to S3 in hybrid mode.
+	S3ColdAfter time.Duration
+	// StagingMaxBytes caps local NVMe outage staging in s3_primary mode.
+	StagingMaxBytes int64
+	// GCGracePeriod sets the S3 manifest deferred GC grace period (0 = default 1h).
+	GCGracePeriod time.Duration
+	// StorageIOBudget optionally supplies a shared server-wide tier copy/upload budget.
+	StorageIOBudget *tier.StorageIOBudget
 	// MaxQueryWorkers caps per-query scan parallelism. Zero uses GOMAXPROCS
 	// when idle and 3/4 of GOMAXPROCS under active ingest pressure.
 	MaxQueryWorkers int
@@ -172,7 +193,8 @@ type DB struct {
 	mergeBudget     *colstore.MergeBudget
 	spillQuota      *spill.DiskQuota
 	spillStore      *spill.LocalStore
-	tierManager     *tier.TierManager
+	tierManager     *tier.Manager
+	storageIOBudget *tier.StorageIOBudget
 	scheduler       AdmissionScheduler
 	fastScheduler   *FairQueueScheduler
 	resultCache     *exec.ResultCache
@@ -243,6 +265,19 @@ func Open(cfg Config) (*DB, error) {
 	if cachePool != nil {
 		cachePool.SetEvictor(mem.ChainEvictor(cachePool.Evictor(), db.resultCache))
 	}
+	var mergePool *mem.BytePool
+	if cfg.RootPool != nil {
+		mergePool = cfg.RootPool.Merge
+	}
+	ioBudget := cfg.StorageIOBudget
+	if ioBudget == nil && (cfg.ColdLocalDir != "" || (cfg.StorageMode != colstore.StorageModeLocal && cfg.ObjStore != nil)) {
+		ioBudget = tier.NewStorageIOBudget(tier.DefaultIOBudgetBytes, mergePool, cfg.TierBandwidthLimit)
+	}
+	db.storageIOBudget = ioBudget
+	var uploadFileFn colstore.UploadFileFunc
+	if ioBudget != nil {
+		uploadFileFn = ioBudget.UploadPartFile
+	}
 	core, err := columnar.Open(columnar.Config{
 		Dir:                cfg.Dir,
 		ColdLocalDir:       cfg.ColdLocalDir,
@@ -252,6 +287,15 @@ func Open(cfg Config) (*DB, error) {
 		MergeWorkers:       cfg.MergeWorkers,
 		MaxQueryWorkers:    cfg.MaxQueryWorkers,
 		Catalog:            cfg.Catalog,
+		StorageMode:        cfg.StorageMode,
+		ObjStore:           cfg.ObjStore,
+		L1Cache:            cfg.L1Cache,
+		NVMeCache:          cfg.NVMeCache,
+		WriteThrough:       cfg.WriteThrough,
+		StagingMaxBytes:    cfg.StagingMaxBytes,
+		GCGracePeriod:      cfg.GCGracePeriod,
+		UploadPool:         mergePool,
+		UploadFile:         uploadFileFn,
 		Logger:             cfg.Logger,
 		OnDamagedIndex: func(name string, err error) {
 			cfg.Logger.Error("index unavailable at startup", "index", name, "error", err)
@@ -303,13 +347,9 @@ func Open(cfg Config) (*DB, error) {
 		db.log.Info("reclaimed orphaned spill files on startup",
 			"dir", db.spillStore.Dir(), "files", removed, "bytes", reclaimed)
 	}
+	var localTier *tier.TierManager
 	if cfg.ColdLocalDir != "" {
-		var mergePool *mem.BytePool
-		if cfg.RootPool != nil {
-			mergePool = cfg.RootPool.Merge
-		}
-		ioBudget := tier.NewStorageIOBudget(tier.DefaultIOBudgetBytes, mergePool, cfg.TierBandwidthLimit)
-		db.tierManager = tier.NewTierManager(tier.LocalTierConfig{
+		localTier = tier.NewTierManager(tier.LocalTierConfig{
 			Provider:       db.core,
 			HotDir:         db.core.Dir(),
 			ColdLocalDir:   cfg.ColdLocalDir,
@@ -324,6 +364,37 @@ func Open(cfg Config) (*DB, error) {
 			Observer:       cfg.TierObserver,
 			Logger:         db.log,
 		})
+	}
+	var s3Tier *tier.S3TierManager
+	if cfg.StorageMode == colstore.StorageModeHybrid && cfg.ObjStore != nil {
+		s3HotMax := cfg.HotMaxBytes
+		// When cold_local_dir is also active, let cold_local_dir handle hot_max_bytes
+		// unless s3.cold_after or emergency low-space triggers S3 offload.
+		if cfg.ColdLocalDir != "" {
+			s3HotMax = 0
+		}
+		s3Tier = tier.NewS3TierManager(tier.S3TierConfig{
+			Provider: db.core,
+			HotDir:   db.core.Dir(),
+			Policy: tier.S3OffloadPolicy{
+				ColdAfter:    cfg.S3ColdAfter,
+				HotMaxBytes:  s3HotMax,
+				MoveFactor:   cfg.MoveFactor,
+				MinFreeSpace: cfg.MinFreeSpace,
+			},
+			Budget: ioBudget,
+			S3Paused: func() bool {
+				return cfg.CircuitBreaker != nil && cfg.CircuitBreaker.IsOpen()
+			},
+			HotLowSpace:  func() bool { return db.pressure.Load() != nil },
+			FreeSpace:    db.sampleFreeSpace,
+			Observer:     cfg.TierObserver,
+			Logger:       db.log,
+			OnSpaceFreed: db.checkSpace,
+		})
+	}
+	if localTier != nil || s3Tier != nil {
+		db.tierManager = tier.NewManager(ioBudget, localTier, s3Tier)
 	}
 	db.checkSpace()
 	if db.tierManager != nil {
@@ -396,6 +467,12 @@ func (db *DB) appendRows(ctx context.Context, index string, lines []byte, in col
 		done := colstore.Appended{Unprocessed: colstore.UnprocessedLines(lines)}
 		db.core.RecordIngest(index, done.IngestTotals(len(lines)))
 		return done, ErrLowSpace
+	}
+	if db.cfg.StorageMode == colstore.StorageModeS3Primary && db.cfg.StagingMaxBytes > 0 &&
+		(db.core.StagingFull() || db.core.StagingBacklogBytes() >= db.cfg.StagingMaxBytes) {
+		done := colstore.Appended{Unprocessed: colstore.UnprocessedLines(lines)}
+		db.core.RecordIngest(index, done.IngestTotals(len(lines)))
+		return done, colstore.ErrStagingFull
 	}
 	done, err := db.core.AppendRowsContext(ctx, index, lines, in)
 	if err != nil {
@@ -915,6 +992,7 @@ func (db *DB) query(ctx context.Context, c *query.Compiled, opts QueryOptions, b
 		ResultCache:   db.resultCache,
 		ResultScope:   c.PolicyID,
 		NoCache:       opts.NoCache,
+		OnUnavailable: db.cfg.OnUnavailable,
 	}, opts.PageBound, opts.acceptPage)
 	if err != nil {
 		if _, ok := errors.AsType[*panicerr.Error](err); ok {

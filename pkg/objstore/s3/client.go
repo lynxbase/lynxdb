@@ -327,9 +327,10 @@ type Client struct {
 	closed  atomic.Bool
 	wg      sync.WaitGroup
 
-	metrics      objstore.MetricsRecorder
-	coalescePool mem.Pool[objstore.CoalesceScratch]
-	alignedPool  mem.AlignedPool
+	metrics       objstore.MetricsRecorder
+	coalescePool  mem.Pool[objstore.CoalesceScratch]
+	alignedPool   mem.AlignedPool
+	uploadBufPool sync.Pool
 }
 
 var _ objstore.MetricsProvider = (*Client)(nil)
@@ -543,6 +544,10 @@ func New(ctx context.Context, cfg Config) (*Client, error) {
 		hs.timer.Stop()
 
 		return hs
+	}
+	c.uploadBufPool.New = func() any {
+		b := make([]byte, mpPartBytes)
+		return &b
 	}
 
 	return c, nil

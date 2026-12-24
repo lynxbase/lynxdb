@@ -233,9 +233,45 @@ var running atomic.Int32
 // errEnough ends a scan whose plan has all the rows it asked for.
 var errEnough = errors.New("exec: enough rows")
 
+// scanTimeBounds extracts conservative [minT, maxT] time bounds from a Scan
+// filter's top-level conjuncts so lazy LocationS3 handles outside the time
+// range are pruned without opening them.
+func scanTimeBounds(plan Node) (minT, maxT int64) {
+	minT, maxT = math.MinInt64, math.MaxInt64
+	scan := findScanNode(plan)
+	if scan == nil || scan.Filter == nil {
+		return minT, maxT
+	}
+	for _, c := range conjuncts(scan.Filter, nil) {
+		switch c.Op {
+		case OpEq, OpLt, OpLe, OpGt, OpGe:
+		default:
+			continue
+		}
+		col, lit, op, ok := columnLiteral(c)
+		if !ok || lit.Kind != vec.KindInt || col.Path != part.TimePath || (col.Kind != vec.KindInt && col.Kind != KindAny) {
+			continue
+		}
+		lo, hi := timeBound(op, lit.Int)
+		minT, maxT = max(minT, lo), min(maxT, hi)
+	}
+	return minT, maxT
+}
+
 // Supports reports whether plan is one that the executor runs over snap: nil,
 // or an error that wraps ErrUnsupported.
 func Supports(snap *colstore.Snapshot, plan Node) error {
+	if snap.NeedsPrepare() {
+		minT, maxT := scanTimeBounds(plan)
+		prepared, owned, err := snap.PrepareTimeRange(context.Background(), minT, maxT)
+		if err != nil {
+			return err
+		}
+		if owned {
+			defer prepared.Release()
+			snap = prepared
+		}
+	}
 	_, err := compile(snap, plan)
 
 	return err
@@ -247,6 +283,17 @@ func Supports(snap *colstore.Snapshot, plan Node) error {
 // limit ends the scan once that many rows were handed over, and so does an
 // error of fn, which Each returns.
 func Each(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options, fn func(*Result) error) error {
+	if snap.NeedsPrepare() {
+		minT, maxT := scanTimeBounds(plan)
+		prepared, owned, err := snap.PrepareTimeRange(ctx, minT, maxT)
+		if err != nil {
+			return err
+		}
+		if owned {
+			defer prepared.Release()
+			snap = prepared
+		}
+	}
 	q, err := compileContext(ctx, snap, plan)
 	if err != nil {
 		return err
@@ -322,6 +369,17 @@ func Run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options) 
 }
 
 func run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options, allowRowTop bool, limits aggLimits) (*Result, error) {
+	if snap.NeedsPrepare() {
+		minT, maxT := scanTimeBounds(plan)
+		prepared, owned, err := snap.PrepareTimeRange(ctx, minT, maxT)
+		if err != nil {
+			return nil, err
+		}
+		if owned {
+			defer prepared.Release()
+			snap = prepared
+		}
+	}
 	q, err := compileContext(ctx, snap, plan)
 	if err != nil {
 		return nil, err
