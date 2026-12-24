@@ -36,6 +36,10 @@ func DetectResultType(plan *ir.Plan) ResultType {
 		switch x := n.(type) {
 		case *ir.Aggregate, *ir.ChartSeries, *ir.SourceSchema, *ir.Transpose:
 			return ResultTypeAggregate
+		case *ir.With:
+			n = x.Body
+		case *ir.Window:
+			n = x.Input
 		case *ir.Filter, *ir.Project, *ir.RenameColumns, *ir.Compute, *ir.Sort,
 			*ir.Limit, *ir.TopN, *ir.Reverse, *ir.Dedup, *ir.FillNull, *ir.Totals:
 			n = x.Inputs()[0]
@@ -97,9 +101,15 @@ func (s *Server) handleQueryGet(w http.ResponseWriter, r *http.Request) {
 	req := QueryRequest{ExactTotal: exact,
 		NoCache: noCache,
 		Q:       q,
+		Lang:    r.URL.Query().Get("lang"),
 		From:    r.URL.Query().Get("from"),
 		To:      r.URL.Query().Get("to"),
 		Format:  format,
+	}
+	dialect, err := parseDialect(req.Lang, query.DialectPPL)
+	if err != nil {
+		respondError(w, ErrCodeValidationError, http.StatusBadRequest, err.Error())
+		return
 	}
 	if err := req.Timeout.fromURL(r.URL.Query()); err != nil {
 		respondError(w, ErrCodeValidationError, http.StatusBadRequest, err.Error())
@@ -115,7 +125,7 @@ func (s *Server) handleQueryGet(w http.ResponseWriter, r *http.Request) {
 			*dst = n
 		}
 	}
-	s.executeQuery(w, r, req)
+	s.executeQueryWithDialect(w, r, req, dialect)
 }
 
 // handleQuery is the three-mode query handler (sync/hybrid/async).
@@ -127,19 +137,26 @@ func (s *Server) handleQuery(w http.ResponseWriter, r *http.Request) {
 	if !decodeQuery(w, r, &req) {
 		return
 	}
+	if req.Lang == "" {
+		req.Lang = r.URL.Query().Get("lang")
+	}
 	if err := validateQueryFormat(req.Format); err != nil {
 		respondError(w, ErrCodeValidationError, http.StatusBadRequest, err.Error(),
 			WithSuggestion(apicontracts.QueryFormatSuggestion))
 
 		return
 	}
-	s.executeQuery(w, r, req)
+	dialect, err := parseDialect(req.Lang, query.DialectPPL)
+	if err != nil {
+		respondError(w, ErrCodeValidationError, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.executeQueryWithDialect(w, r, req, dialect)
 }
 
-// executeQuery runs a query in the mode its request asks for: sync waits for
-// the result, async returns the job handle at once, and hybrid waits up to
-// the wait duration before it returns the handle.
-func (s *Server) executeQuery(w http.ResponseWriter, r *http.Request, req QueryRequest) {
+// executeQueryWithDialect runs a query compiled with dialect in sync, hybrid,
+// or async mode.
+func (s *Server) executeQueryWithDialect(w http.ResponseWriter, r *http.Request, req QueryRequest, dialect query.Dialect) {
 	defer s.recoverQuery(w)
 	src := req.effectiveQuery()
 	if src == "" {
@@ -150,7 +167,7 @@ func (s *Server) executeQuery(w http.ResponseWriter, r *http.Request, req QueryR
 	if !s.checkQueryLength(w, src) {
 		return
 	}
-	cq, ok := compileQuery(w, r, src, req)
+	cq, ok := compileQueryWithDialect(w, r, src, req, dialect)
 	if !ok {
 		return
 	}

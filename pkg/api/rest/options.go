@@ -3,6 +3,7 @@ package rest
 import (
 	"net/http"
 
+	"github.com/lynxbase/lynxdb/pkg/api/transport"
 	"github.com/lynxbase/lynxdb/pkg/auth"
 	"github.com/lynxbase/lynxdb/pkg/lake"
 	"github.com/lynxbase/lynxdb/pkg/load"
@@ -132,6 +133,18 @@ func WithQuotaEnforcer(q auth.QuotaEnforcer) ServerOption {
 func WithAuditSink(sink auth.AuditSink) ServerOption {
 	return func(s *Server) error {
 		s.auditSink = sink
+		return nil
+	}
+}
+
+// WithListener attaches a lifecycle-managed transport.Listener (for example
+// a dedicated ClickHouse HTTP port, future pgwire v3, or downstream Arrow
+// Flight SQL listener) started and shut down with the server (#402).
+func WithListener(l transport.Listener) ServerOption {
+	return func(s *Server) error {
+		if l != nil {
+			s.listeners = append(s.listeners, l)
+		}
 		return nil
 	}
 }

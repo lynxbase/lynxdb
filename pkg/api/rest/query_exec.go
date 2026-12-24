@@ -20,6 +20,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/ppl"
 	"github.com/lynxbase/lynxdb/pkg/query"
 	"github.com/lynxbase/lynxdb/pkg/spill"
+	"github.com/lynxbase/lynxdb/pkg/sql"
 	"github.com/lynxbase/lynxdb/pkg/timerange"
 )
 
@@ -30,9 +31,15 @@ type compiledQuery struct {
 	opts database.QueryOptions
 }
 
-// compileQuery compiles src and parses the from and to of its request; it
-// writes the error response and reports false when either fails.
+// compileQuery compiles src as PPL and parses the from and to of its request;
+// it writes the error response and reports false when either fails.
 func compileQuery(w http.ResponseWriter, r *http.Request, src string, req QueryRequest) (*compiledQuery, bool) {
+	return compileQueryWithDialect(w, r, src, req, query.DialectPPL)
+}
+
+// compileQueryWithDialect compiles src with dialect and parses the from and to
+// of its request; it writes the error response and reports false when either fails.
+func compileQueryWithDialect(w http.ResponseWriter, r *http.Request, src string, req QueryRequest, dialect query.Dialect) (*compiledQuery, bool) {
 	p := requestPolicy(r)
 	if req.Restrict != nil {
 		var err error
@@ -42,9 +49,10 @@ func compileQuery(w http.ResponseWriter, r *http.Request, src string, req QueryR
 			return nil, false
 		}
 	}
-	c, err := p.Compile(src)
+	c, err := p.CompileWith(src, query.Options{Dialect: dialect})
 	if err != nil {
-		if _, ok := ppl.AsError(err); ok {
+		var ce query.CompileError
+		if errors.As(err, &ce) {
 			respondQueryFailure(w, err, p.Active())
 		} else {
 			respondError(w, ErrCodePlanningError, http.StatusBadRequest, err.Error())
@@ -197,23 +205,69 @@ func (s *Server) recordQuery(rt string, elapsed time.Duration, err error) {
 	s.promMetrics.RecordQuery(rt, elapsed, string(code))
 }
 
-// pplErrorCodes maps PPL compile error kinds to API error codes.
-var pplErrorCodes = map[ppl.ErrorKind]ErrorCode{
-	ppl.ErrSyntax:              ErrCodeSyntaxError,
-	ppl.ErrSemantic:            ErrCodeSemanticError,
-	ppl.ErrType:                ErrCodeTypeError,
-	ppl.ErrUnsupportedCommand:  ErrCodeUnsupportedCommand,
-	ppl.ErrUnsupportedFunction: ErrCodeUnsupportedFunction,
-	ppl.ErrUnsupportedFeature:  ErrCodeUnsupportedFeature,
+// compileErrorCodes maps query.CompileError kinds (shared by PPL and SQL) to
+// API error codes.
+var compileErrorCodes = map[string]ErrorCode{
+	"syntax":               ErrCodeSyntaxError,
+	"semantic":             ErrCodeSemanticError,
+	"type":                 ErrCodeTypeError,
+	"unsupported_command":  ErrCodeUnsupportedCommand,
+	"unsupported_function": ErrCodeUnsupportedFunction,
+	"unsupported_feature":  ErrCodeUnsupportedFeature,
+}
+
+type compileErrorInfo struct {
+	kind       string
+	message    string
+	shortMsg   string
+	line       int
+	col        int
+	offset     int
+	end        int
+	expected   []string
+	suggestion string
+}
+
+func extractCompileError(err error) (compileErrorInfo, bool) {
+	var ce query.CompileError
+	if !errors.As(err, &ce) {
+		return compileErrorInfo{}, false
+	}
+	start, end := ce.Span()
+	info := compileErrorInfo{
+		kind:       ce.ErrorKind(),
+		message:    ce.Error(),
+		shortMsg:   ce.Error(),
+		offset:     start,
+		end:        end,
+		suggestion: ce.Suggestion(),
+	}
+	if pe, ok := ppl.AsError(err); ok {
+		info.line = pe.Pos.Line
+		info.col = pe.Pos.Col
+		info.shortMsg = pe.Msg
+		info.expected = pe.Expected
+	} else if se, ok := sql.AsError(err); ok {
+		info.line = se.Pos.Line
+		info.col = se.Pos.Col
+		info.shortMsg = se.Msg
+		info.expected = se.Expected
+	}
+	return info, true
 }
 
 // queryErrorCode returns the API code and HTTP status of an error that a
 // query compiled or ran into.
 func queryErrorCode(err error) (ErrorCode, int) {
-	if pe, ok := ppl.AsError(err); ok {
-		code := pplErrorCodes[pe.Kind]
-		switch pe.Kind {
-		case ppl.ErrUnsupportedCommand, ppl.ErrUnsupportedFunction, ppl.ErrUnsupportedFeature:
+	var ce query.CompileError
+	if errors.As(err, &ce) {
+		kind := ce.ErrorKind()
+		code, ok := compileErrorCodes[kind]
+		if !ok {
+			code = ErrCodePlanningError
+		}
+		switch kind {
+		case "unsupported_command", "unsupported_function", "unsupported_feature":
 			return code, http.StatusUnprocessableEntity
 		}
 		return code, http.StatusBadRequest
@@ -255,8 +309,8 @@ func queryErrorCode(err error) (ErrorCode, int) {
 // respondQueryFailure writes the error response for an error a query
 // compiled or ran into.
 func respondQueryFailure(w http.ResponseWriter, err error, restricted bool) {
-	if pe, ok := ppl.AsError(err); ok {
-		respondCompileError(w, pe)
+	if info, ok := extractCompileError(err); ok {
+		respondCompileError(w, err, info)
 		return
 	}
 	code, status := queryErrorCode(err)
@@ -315,23 +369,32 @@ func (s *Server) recoverQuery(w http.ResponseWriter) {
 	}
 }
 
-// respondCompileError writes a PPL compile error with its kind, position,
-// expected tokens and hint; unsupported features answer 422, the others 400.
-func respondCompileError(w http.ResponseWriter, pe *ppl.Error) {
-	code, status := queryErrorCode(pe)
+// respondCompileError writes a PPL or SQL compile error with its code,
+// position, expected tokens and hint; unsupported features answer 422, the
+// others 400.
+func respondCompileError(w http.ResponseWriter, err error, info compileErrorInfo) {
+	code, status := queryErrorCode(err)
 	limits.SetErrorReason(w, string(code))
 	errObj := map[string]interface{}{
 		"code":    string(code),
-		"message": pe.Error(),
+		"message": info.message,
 	}
-	if pe.Pos.Line > 0 {
-		errObj["position"] = map[string]interface{}{"line": pe.Pos.Line, "column": pe.Pos.Col}
+	if info.line > 0 || info.end > info.offset {
+		pos := map[string]interface{}{
+			"offset": info.offset,
+			"end":    info.end,
+		}
+		if info.line > 0 {
+			pos["line"] = info.line
+			pos["column"] = info.col
+		}
+		errObj["position"] = pos
 	}
-	if len(pe.Expected) > 0 {
-		errObj["expected"] = pe.Expected
+	if len(info.expected) > 0 {
+		errObj["expected"] = info.expected
 	}
-	if pe.Hint != "" {
-		errObj["suggestion"] = pe.Hint
+	if info.suggestion != "" {
+		errObj["suggestion"] = info.suggestion
 	}
 	respondJSON(w, status, map[string]interface{}{"error": errObj})
 }

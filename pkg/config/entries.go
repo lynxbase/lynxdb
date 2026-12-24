@@ -217,6 +217,7 @@ func EntriesWithCLI(configPath string, cli []CLIOverride) []Entry {
 	durationEntry("http.shutdown_timeout", cfg.HTTP.ShutdownTimeout, dflt.HTTP.ShutdownTimeout, fileCfg.HTTP.ShutdownTimeout, LYNXDB_HTTP_SHUTDOWN_TIMEOUT)
 	durationEntry("http.read_header_timeout", cfg.HTTP.ReadHeaderTimeout, dflt.HTTP.ReadHeaderTimeout, fileCfg.HTTP.ReadHeaderTimeout, "")
 	add("http.rate_limit", fmt.Sprintf("%.2f", cfg.HTTP.RateLimit), fmt.Sprintf("%.2f", dflt.HTTP.RateLimit), fmt.Sprintf("%.2f", fileCfg.HTTP.RateLimit), LYNXDB_HTTP_RATE_LIMIT)
+	add("http.ch_listen", cfg.HTTP.CHListen, dflt.HTTP.CHListen, fileCfg.HTTP.CHListen, LYNXDB_HTTP_CH_LISTEN)
 
 	// Syslog.
 	add("syslog.udp", cfg.Syslog.UDP, dflt.Syslog.UDP, fileCfg.Syslog.UDP, LYNXDB_SYSLOG_UDP)

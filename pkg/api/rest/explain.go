@@ -1,6 +1,7 @@
 package rest
 
 import (
+	"encoding/json"
 	"net/http"
 	"time"
 
@@ -8,7 +9,6 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/database"
 	"github.com/lynxbase/lynxdb/pkg/engine/physical"
 	"github.com/lynxbase/lynxdb/pkg/ir"
-	"github.com/lynxbase/lynxdb/pkg/ppl"
 	"github.com/lynxbase/lynxdb/pkg/query"
 )
 
@@ -20,10 +20,33 @@ func (s *Server) handleQueryExplain(w http.ResponseWriter, r *http.Request) {
 	if !s.requireScope(w, r, auth.ScopeQuery) {
 		return
 	}
-	q := r.URL.Query().Get("q")
+	params := r.URL.Query()
+	q := params.Get("q")
 	if q == "" {
-		q = r.URL.Query().Get("query")
+		q = params.Get("query")
 	}
+	dialect, err := parseDialect(params.Get("lang"), query.DialectPPL)
+	if err != nil {
+		respondError(w, ErrCodeValidationError, http.StatusBadRequest, err.Error())
+		return
+	}
+	var timeout queryTimeout
+	if err := timeout.fromURL(params); err != nil {
+		respondError(w, ErrCodeValidationError, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.executeExplain(w, r, q, params.Get("from"), params.Get("to"), dialect, params.Get("analyze") == "true", timeout, nil)
+}
+
+func (s *Server) executeExplain(
+	w http.ResponseWriter,
+	r *http.Request,
+	q, from, to string,
+	dialect query.Dialect,
+	analyze bool,
+	timeout queryTimeout,
+	restrictRaw json.RawMessage,
+) {
 	if q == "" {
 		respondError(w, ErrCodeValidationError, http.StatusBadRequest, "q parameter is required")
 
@@ -32,13 +55,22 @@ func (s *Server) handleQueryExplain(w http.ResponseWriter, r *http.Request) {
 	if !s.checkQueryLength(w, q) {
 		return
 	}
-	from, to := r.URL.Query().Get("from"), r.URL.Query().Get("to")
+
+	p := requestPolicy(r)
+	if restrictRaw != nil {
+		var err error
+		p, err = narrowPolicy(p, restrictRaw)
+		if err != nil {
+			respondError(w, ErrCodeValidationError, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
 
 	start := time.Now()
-	c, err := requestPolicy(r).Compile(q)
+	c, err := p.CompileWith(q, query.Options{Dialect: dialect})
 	compileTook := time.Since(start)
 	if err != nil {
-		pe, ok := ppl.AsError(err)
+		info, ok := extractCompileError(err)
 		if !ok {
 			respondError(w, ErrCodePlanningError, http.StatusBadRequest, err.Error())
 
@@ -46,7 +78,7 @@ func (s *Server) handleQueryExplain(w http.ResponseWriter, r *http.Request) {
 		}
 		respondData(w, http.StatusOK, map[string]interface{}{
 			"is_valid": false,
-			"errors":   []interface{}{explainError(pe)},
+			"errors":   []interface{}{explainError(info)},
 		})
 
 		return
@@ -77,12 +109,7 @@ func (s *Server) handleQueryExplain(w http.ResponseWriter, r *http.Request) {
 		"errors":   []interface{}{},
 		"parsed":   s.explainParsed(c, opts, compileTook, principal),
 	}
-	if r.URL.Query().Get("analyze") == "true" {
-		var timeout queryTimeout
-		if err := timeout.fromURL(r.URL.Query()); err != nil {
-			respondError(w, ErrCodeValidationError, http.StatusBadRequest, err.Error())
-			return
-		}
+	if analyze {
 		quota, releaseQuota, admitted := s.admitQueryQuota(w, r)
 		if !admitted {
 			return
@@ -100,7 +127,7 @@ func (s *Server) handleQueryExplain(w http.ResponseWriter, r *http.Request) {
 		runStart := time.Now()
 		res, err := s.runQuery(r.Context(), c, opts)
 		if err != nil {
-			respondQueryFailure(w, err, requestPolicy(r).Active())
+			respondQueryFailure(w, err, p.Active())
 			return
 		}
 		s.chargeScanQuota(r.Context(), principal, opts.IOStats)
@@ -112,19 +139,27 @@ func (s *Server) handleQueryExplain(w http.ResponseWriter, r *http.Request) {
 	respondData(w, http.StatusOK, resp)
 }
 
-func explainError(pe *ppl.Error) map[string]interface{} {
+func explainError(info compileErrorInfo) map[string]interface{} {
 	obj := map[string]interface{}{
-		"kind":    string(pe.Kind),
-		"message": pe.Msg,
+		"kind":    info.kind,
+		"message": info.shortMsg,
 	}
-	if pe.Pos.Line > 0 {
-		obj["position"] = map[string]interface{}{"line": pe.Pos.Line, "column": pe.Pos.Col}
+	if info.line > 0 || info.end > info.offset {
+		pos := map[string]interface{}{
+			"offset": info.offset,
+			"end":    info.end,
+		}
+		if info.line > 0 {
+			pos["line"] = info.line
+			pos["column"] = info.col
+		}
+		obj["position"] = pos
 	}
-	if len(pe.Expected) > 0 {
-		obj["expected"] = pe.Expected
+	if len(info.expected) > 0 {
+		obj["expected"] = info.expected
 	}
-	if pe.Hint != "" {
-		obj["suggestion"] = pe.Hint
+	if info.suggestion != "" {
+		obj["suggestion"] = info.suggestion
 	}
 
 	return obj

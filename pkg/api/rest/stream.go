@@ -20,6 +20,7 @@ type queryStreamRequest struct {
 	Restrict json.RawMessage `json:"restrict"`
 	Q        string          `json:"q"`
 	Query    string          `json:"query"`
+	Lang     string          `json:"lang,omitempty"`
 	From     string          `json:"from"`
 	To       string          `json:"to"`
 	Earliest string          `json:"earliest"`
@@ -37,6 +38,7 @@ func (r queryStreamRequest) toQueryRequest() QueryRequest {
 		Restrict: r.Restrict,
 		Q:        r.Q,
 		Query:    r.Query,
+		Lang:     r.Lang,
 		From:     r.From,
 		To:       r.To,
 		Earliest: r.Earliest,
@@ -96,6 +98,14 @@ func (s *Server) handleQueryStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req := rawReq.toQueryRequest()
+	if req.Lang == "" {
+		req.Lang = r.URL.Query().Get("lang")
+	}
+	dialect, err := parseDialect(req.Lang, query.DialectPPL)
+	if err != nil {
+		respondError(w, ErrCodeValidationError, http.StatusBadRequest, err.Error())
+		return
+	}
 	src := req.effectiveQuery()
 	if src == "" {
 		respondError(w, ErrCodeValidationError, http.StatusBadRequest, "query is required")
@@ -105,7 +115,7 @@ func (s *Server) handleQueryStream(w http.ResponseWriter, r *http.Request) {
 	if !s.checkQueryLength(w, src) {
 		return
 	}
-	cq, ok := compileQuery(w, r, src, req)
+	cq, ok := compileQueryWithDialect(w, r, src, req, dialect)
 	if !ok {
 		return
 	}
@@ -140,7 +150,7 @@ func (s *Server) handleQueryStream(w http.ResponseWriter, r *http.Request) {
 	var metaSent bool
 	var rowsReturned int64
 	sw := &statusWriter{ResponseWriter: w}
-	err := s.db.QueryInto(r.Context(), cq.c, cq.opts, func(res *columnar.Result) {
+	err = s.db.QueryInto(r.Context(), cq.c, cq.opts, func(res *columnar.Result) {
 		took = time.Since(start)
 		rowsReturned = int64(res.Len())
 		metaSent = writeQueryStream(sw, r, res, took)

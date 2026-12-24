@@ -65,18 +65,11 @@ func restrictRoutes(mux *http.ServeMux, extra map[string]struct{}) http.Handler 
 		}
 		if p.Active() {
 			_, route := mux.Handler(r)
-			switch route {
-			case "GET /api/v1/query", "POST /api/v1/query", "POST /api/v1/query/stream", "GET /api/v1/query/explain",
-				"GET /api/v1/query/jobs", "GET /api/v1/query/jobs/{id}", "DELETE /api/v1/query/jobs/{id}",
-				"GET /api/v1/fields", "GET /api/v1/fields/{name}/values", "GET /api/v1/histogram":
+			if isRestrictionAwareRoute(route, extra) {
 				r = r.WithContext(context.WithValue(r.Context(), policyKey{}, p))
-			default:
-				if _, ok := extra[route]; ok {
-					r = r.WithContext(context.WithValue(r.Context(), policyKey{}, p))
-				} else {
-					respondError(w, ErrCodeValidationError, http.StatusBadRequest, "restrict is not supported on this route")
-					return
-				}
+			} else {
+				respondError(w, ErrCodeValidationError, http.StatusBadRequest, "restrict is not supported on this route")
+				return
 			}
 		}
 		mux.ServeHTTP(w, r)

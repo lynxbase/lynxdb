@@ -53,6 +53,7 @@ var nonHotReloadableExactFields = map[string]struct{}{
 	"http.idle_timeout":               {},
 	"http.read_header_timeout":        {},
 	"http.rate_limit":                 {},
+	"http.ch_listen":                  {},
 	"ingest.otlp.http_listen":         {},
 	"ingest.otlp.grpc_listen":         {},
 	"ingest.otlp.grpc_max_recv_bytes": {},

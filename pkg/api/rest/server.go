@@ -20,6 +20,8 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/lynxbase/lynxdb/pkg/api/chhttp"
+	"github.com/lynxbase/lynxdb/pkg/api/transport"
 	"github.com/lynxbase/lynxdb/pkg/auth"
 	"github.com/lynxbase/lynxdb/pkg/colstore"
 	"github.com/lynxbase/lynxdb/pkg/colstore/manifest"
@@ -87,6 +89,8 @@ type Server struct {
 	syslogReceiver         *syslogrecv.Receiver
 	otlpHTTPReceiver       *otlphttp.Receiver
 	otlpGRPCReceiver       *otlpgrpc.Receiver
+	chListener             *chhttp.Listener
+	listeners              []transport.Listener
 	defaultTracesIndex     atomic.Pointer[string]
 	esHandshake            *eshttp.Handshake
 	esStubs                *eshttp.Stubs
@@ -241,6 +245,8 @@ func PrepareServerWithOptions(cfg Config, opts ...ServerOption) (*Server, error)
 		}
 		if cfg.HTTP.IdleTimeout > 0 {
 			runtimeCfg.HTTP = cfg.HTTP
+		} else if cfg.HTTP.CHListen != "" {
+			runtimeCfg.HTTP.CHListen = cfg.HTTP.CHListen
 		}
 		runtimeCfg.Syslog = cfg.Syslog
 		runtimeCfg.Auth.Enabled = cfg.KeyStore != nil
@@ -411,6 +417,19 @@ func PrepareServerWithOptions(cfg Config, opts ...ServerOption) (*Server, error)
 	promMetrics.SetListenerUp("es", false)
 	promMetrics.SetListenerUp("otlp_http", false)
 	promMetrics.SetListenerUp("otlp_grpc", false)
+
+	if runtimeCfg.HTTP.CHListen != "" {
+		chLn := chhttp.NewListener(chhttp.ListenerConfig{
+			Addr:              runtimeCfg.HTTP.CHListen,
+			TLSConfig:         cfg.TLSConfig,
+			MaxQueryLength:    runtimeCfg.Query.MaxQueryLength,
+			IdleTimeout:       defaultIdleTimeout(runtimeCfg.HTTP.IdleTimeout),
+			ReadHeaderTimeout: defaultReadHeaderTimeout(runtimeCfg.HTTP.ReadHeaderTimeout),
+			Logger:            cfg.Logger,
+		})
+		s.chListener = chLn
+		s.listeners = append(s.listeners, chLn)
+	}
 
 	if cfg.Syslog.Enabled() {
 		tlsCfg := cfg.TLSConfig
@@ -586,6 +605,27 @@ func PrepareServerWithOptions(cfg Config, opts ...ServerOption) (*Server, error)
 	mux.HandleFunc("POST /api/v1/query/stream", s.handleQueryStream)
 	mux.HandleFunc("GET /api/v1/query/explain", s.handleQueryExplain)
 
+	// SQL REST endpoints.
+	mux.HandleFunc("POST /api/v1/sql", s.handleSQL)
+	mux.HandleFunc("GET /api/v1/sql", s.handleSQLGet)
+	mux.HandleFunc("POST /api/v1/sql/explain", s.handleSQLExplain)
+	mux.HandleFunc("GET /api/v1/sql/explain", s.handleSQLExplain)
+
+	// ClickHouse HTTP protocol adapter.
+	chHandler := chhttp.NewHandler(chhttp.Config{
+		Executor:           s.QueryExecutor(),
+		Authenticator:      s.SessionAuthenticator(),
+		MaxQueryLength:     runtimeCfg.Query.MaxQueryLength,
+		Logger:             cfg.Logger,
+		SessionFromRequest: s.chSessionFromRequest,
+	})
+	mux.Handle("GET /ch/ping", chHandler)
+	mux.Handle("HEAD /ch/ping", chHandler)
+	mux.Handle("GET /ch", chHandler)
+	mux.Handle("POST /ch", chHandler)
+	mux.Handle("GET /ch/{$}", chHandler)
+	mux.Handle("POST /ch/{$}", chHandler)
+
 	// Job management (for async/hybrid jobs).
 	mux.HandleFunc("GET /api/v1/query/jobs/{id}", s.handleGetJob)
 	mux.HandleFunc("DELETE /api/v1/query/jobs/{id}", s.handleCancelJob)
@@ -736,7 +776,7 @@ func (s *Server) esIndexHeadMiddleware(next http.Handler) http.Handler {
 
 func isESIndexHeadProbe(path string) bool {
 	trimmed := strings.Trim(path, "/")
-	if trimmed == "health" || trimmed == "ready" || trimmed == "metrics" {
+	if trimmed == "health" || trimmed == "ready" || trimmed == "metrics" || trimmed == "ch" {
 		return false
 	}
 	return trimmed != "" && !strings.Contains(trimmed, "/") && !strings.HasPrefix(trimmed, "_")
@@ -1131,6 +1171,16 @@ func (s *Server) startReceivers(ctx context.Context) error {
 		}
 		s.promMetrics.SetListenerUp("otlp_grpc", true)
 	}
+	if len(s.listeners) > 0 {
+		qExec := s.QueryExecutor()
+		sessAuth := s.SessionAuthenticator()
+		for _, ln := range s.listeners {
+			if err := ln.Start(ctx, qExec, sessAuth); err != nil {
+				return fmt.Errorf("listener %s: %w", ln.Name(), err)
+			}
+			s.promMetrics.SetListenerUp(ln.Name(), true)
+		}
+	}
 
 	return nil
 }
@@ -1146,6 +1196,17 @@ func (s *Server) stopReceivers() {
 	if s.otlpGRPCReceiver != nil {
 		_ = s.otlpGRPCReceiver.Stop(context.Background())
 		s.promMetrics.SetListenerUp("otlp_grpc", false)
+	}
+	if len(s.listeners) > 0 {
+		shutCtx, cancel := context.WithTimeout(context.Background(), s.currentShutdownTimeout())
+		defer cancel()
+		for i := len(s.listeners) - 1; i >= 0; i-- {
+			ln := s.listeners[i]
+			if err := ln.Shutdown(shutCtx); err != nil {
+				s.logger.Error("transport listener shutdown error", "listener", ln.Name(), "error", err)
+			}
+			s.promMetrics.SetListenerUp(ln.Name(), false)
+		}
 	}
 }
 
@@ -1493,6 +1554,15 @@ func (s *Server) OTLPGRPCAddr() string {
 		return ""
 	}
 	return s.otlpGRPCReceiver.Addr()
+}
+
+// CHHTTPAddr returns the resolved canonical ClickHouse HTTP listener address
+// when http.ch_listen is configured, or empty when disabled.
+func (s *Server) CHHTTPAddr() string {
+	if s.chListener == nil {
+		return ""
+	}
+	return s.chListener.Addr()
 }
 
 // TLSEnabled reports whether the server is listening with TLS.

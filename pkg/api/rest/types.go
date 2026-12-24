@@ -37,12 +37,13 @@ func (t *queryTimeout) fromURL(params url.Values) error {
 	return t.parse(params.Get("timeout"))
 }
 
-// QueryRequest is the request body for POST /api/v1/query.
+// QueryRequest is the request body for POST /api/v1/query and POST /api/v1/sql.
 type QueryRequest struct {
 	Restrict   json.RawMessage `json:"restrict,omitempty"`
 	Q          string          `json:"q"`
-	Query      string          `json:"query"` // alias for q
-	From       string          `json:"from"`  // "-1h", "now", ISO 8601
+	Query      string          `json:"query"`          // alias for q
+	Lang       string          `json:"lang,omitempty"` // ppl (default on /query), sql (default on /sql), auto
+	From       string          `json:"from"`           // "-1h", "now", ISO 8601
 	To         string          `json:"to"`
 	Earliest   string          `json:"earliest"` // alias for from
 	Latest     string          `json:"latest"`   // alias for to

@@ -573,6 +573,11 @@ func (h *HTTPConfig) validate() error {
 	if h.RateLimit < 0 {
 		return validationErr("http", "rate_limit", fmt.Sprintf("%.2f", h.RateLimit), "must not be negative")
 	}
+	if h.CHListen != "" {
+		if _, _, err := net.SplitHostPort(h.CHListen); err != nil {
+			return validationErr("http", "ch_listen", h.CHListen, "must be a valid host:port address")
+		}
+	}
 
 	return nil
 }
