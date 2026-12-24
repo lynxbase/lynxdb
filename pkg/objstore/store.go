@@ -220,6 +220,71 @@ func ParseContentRange(hdr string) (start, end, total int64, ok bool) {
 	return start, end, total, true
 }
 
+// CopyOptions configures a server-side CopyObject request.
+type CopyOptions struct {
+	// SourceSize optionally hints the source object byte length so large objects
+	// automatically use parallel multipart UploadPartCopy instead of single PUT copy.
+	SourceSize int64
+	// SourceETag optionally pins the copy with x-amz-copy-source-if-match.
+	SourceETag string
+	// ContentType overrides the destination Content-Type when non-empty.
+	ContentType string
+}
+
+// ObjectCopier is an optional extension implemented by stores that support
+// server-side copy without streaming payload bytes through the client.
+type ObjectCopier interface {
+	CopyObject(ctx context.Context, srcBucket, srcFullKey, dstKey string, opts CopyOptions) (ObjectMeta, error)
+}
+
+// BucketInfo is an optional extension exposing the underlying bucket,
+// prefix-resolved full object key, endpoint, and region so server-side copy
+// can verify same-provider/same-region compatibility.
+type BucketInfo interface {
+	BucketName() string
+	FullKey(key string) string
+	EndpointURL() string
+	RegionName() string
+}
+
+// UnwrapStore peels wrapper layers (such as CircuitBreakerStore) to reveal
+// the underlying Store implementation.
+func UnwrapStore(s Store) Store {
+	for {
+		u, ok := s.(interface{ Inner() Store })
+		if !ok {
+			return s
+		}
+		next := u.Inner()
+		if next == nil || next == s {
+			return s
+		}
+		s = next
+	}
+}
+
+// SameProvider reports whether src and dst target the same S3-compatible
+// endpoint and region so server-side CopyObject can run with zero client egress.
+func SameProvider(src, dst Store) bool {
+	if src == nil || dst == nil {
+		return false
+	}
+	su := UnwrapStore(src)
+	du := UnwrapStore(dst)
+	if su == du {
+		return true
+	}
+	sb, ok1 := su.(BucketInfo)
+	db, ok2 := du.(BucketInfo)
+	if !ok1 || !ok2 {
+		return false
+	}
+	if sb.BucketName() == "" || db.BucketName() == "" {
+		return false
+	}
+	return sb.EndpointURL() == db.EndpointURL() && sb.RegionName() == db.RegionName()
+}
+
 // GetObject reads the entire object at key. Stores implementing ObjectGetter
 // serve this in a single request; others fall back to Head plus GetRange.
 func GetObject(ctx context.Context, store Store, key string, opts GetOptions) ([]byte, ObjectMeta, error) {

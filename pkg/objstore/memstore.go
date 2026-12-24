@@ -413,3 +413,52 @@ func (m *MemStore) Close() error {
 
 	return nil
 }
+
+// BucketName returns a synthetic bucket name for in-memory server-side copy tests.
+func (m *MemStore) BucketName() string { return "memstore" }
+
+// FullKey returns key unchanged for in-memory stores.
+func (m *MemStore) FullKey(key string) string { return key }
+
+// EndpointURL identifies the in-memory provider.
+func (m *MemStore) EndpointURL() string { return "memstore://local" }
+
+// RegionName returns the synthetic region name.
+func (m *MemStore) RegionName() string { return "local" }
+
+// CopyObject copies an object server-side within the same MemStore.
+func (m *MemStore) CopyObject(ctx context.Context, _, srcFullKey, dstKey string, opts CopyOptions) (ObjectMeta, error) {
+	if err := ctx.Err(); err != nil {
+		return ObjectMeta{}, err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return ObjectMeta{}, ErrClosed
+	}
+	src, ok := m.objects[srcFullKey]
+	if !ok {
+		return ObjectMeta{}, fmt.Errorf("memstore copy %s: %w", srcFullKey, ErrNotFound)
+	}
+	if opts.SourceETag != "" && NormalizeETag(opts.SourceETag) != src.etag {
+		return ObjectMeta{}, fmt.Errorf("memstore copy %s: etag mismatch: %w", srcFullKey, ErrPreconditionFailed)
+	}
+	m.seq++
+	now := m.nowFn().UTC()
+	ct := src.contentType
+	if opts.ContentType != "" {
+		ct = opts.ContentType
+	}
+	m.objects[dstKey] = memObject{
+		data:         bytes.Clone(src.data),
+		etag:         src.etag,
+		contentType:  ct,
+		lastModified: now,
+	}
+	return ObjectMeta{
+		Key:          dstKey,
+		Size:         int64(len(src.data)),
+		ETag:         src.etag,
+		LastModified: now,
+	}, nil
+}

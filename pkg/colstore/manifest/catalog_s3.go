@@ -400,6 +400,13 @@ func (c *S3Catalog) listBounds(ctx context.Context, startAfter string, initCkpt 
 // indexes/<index_id>/settings.json, and commits the catalog CAS entry.
 // If name is already active, returns the existing entry with created=false.
 func (c *S3Catalog) CreateIndex(ctx context.Context, name string, settings json.RawMessage) (CatalogEntry, bool, error) {
+	return c.CreateIndexWithID(ctx, name, NewULID(), settings)
+}
+
+// CreateIndexWithID creates active index name using the caller-provided
+// immutable ULID indexID. Used by atomic online restore so parts and manifests
+// can be materialized under indexID before publishing into the catalog.
+func (c *S3Catalog) CreateIndexWithID(ctx context.Context, name, indexID string, settings json.RawMessage) (CatalogEntry, bool, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -408,6 +415,9 @@ func (c *S3Catalog) CreateIndex(ctx context.Context, name string, settings json.
 	}
 	if c.fenced.Load() {
 		return CatalogEntry{}, false, ErrFenced
+	}
+	if !IsValidULID(indexID) {
+		indexID = NewULID()
 	}
 
 	c.mu.Lock()
@@ -420,7 +430,7 @@ func (c *S3Catalog) CreateIndex(ctx context.Context, name string, settings json.
 
 	entry := CatalogEntry{
 		Name:        name,
-		IndexID:     NewULID(),
+		IndexID:     indexID,
 		Settings:    bytes.Clone(settings),
 		State:       IndexStateActive,
 		CreatedAtMs: c.clock().UTC().UnixMilli(),
