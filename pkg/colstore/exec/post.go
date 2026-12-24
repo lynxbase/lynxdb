@@ -35,6 +35,9 @@ type pexpr struct {
 	replacer *regex.Replacer
 	// json configures an OpJSONExtract node.
 	json *JSONSpec
+	// lookup and lookupCol configure an OpLookup node.
+	lookup    *LookupTable
+	lookupCol int
 }
 
 func (q *query) project(p *Project) error {
@@ -252,6 +255,14 @@ func postExpr(e *Expr, in []string, slots *int) (*pexpr, error) {
 			return nil, unsupported("invalid json_extract expression")
 		}
 	}
+	if e.Op == OpLookup {
+		if e.Lookup == nil || len(e.Args) == 0 || len(e.Args) != e.Lookup.NumKeys() {
+			return nil, unsupported("invalid lookup expression")
+		}
+		if e.LookupCol != LookupMatchCol && (e.LookupCol < 0 || e.LookupCol >= e.Lookup.NumCols()) {
+			return nil, unsupported("invalid lookup column %d", e.LookupCol)
+		}
+	}
 	*slots++
 	pe := &pexpr{
 		op:          e.Op,
@@ -267,6 +278,8 @@ func postExpr(e *Expr, in []string, slots *int) (*pexpr, error) {
 		replace:     e.Replace,
 		replacer:    replacer,
 		json:        e.JSON,
+		lookup:      e.Lookup,
+		lookupCol:   e.LookupCol,
 	}
 	for _, a := range e.Args {
 		arg, err := postExpr(a, in, slots)
@@ -517,6 +530,8 @@ func (p *postEval) byValue(e *pexpr, in []colVec, n int) *colVec {
 			}
 		case e.op == OpJSONExtract:
 			v, p.text = p.jsonEval.EvalSpec(e.json, p.vals[0], p.text[:0])
+		case e.op == OpLookup:
+			v, p.text = e.lookup.EvalValue(e.lookupCol, p.vals, p.text[:0])
 		default:
 			v, p.text = scalarValue(e.op, &e.pat, p.vals, p.text[:0])
 		}

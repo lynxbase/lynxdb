@@ -132,6 +132,10 @@ const (
 	// OpSubstr returns the 1-based rune substring of the text form of its
 	// first argument, giving no value where any argument is null or missing.
 	OpSubstr
+	// OpLookup probes Lookup by its key arguments and returns column LookupCol
+	// (or true on match when LookupCol == LookupMatchCol), giving no value on
+	// null keys or unmatched rows.
+	OpLookup
 
 	// opPlace is where a row is in the table, for reading its fields once
 	// the rows of the result are known.
@@ -235,7 +239,10 @@ type Expr struct {
 	Replace *ReplaceSpec
 	// JSON configures an OpJSONExtract node.
 	JSON *JSONSpec
-	Args []*Expr
+	// Lookup and LookupCol configure an OpLookup node.
+	Lookup    *LookupTable
+	LookupCol int
+	Args      []*Expr
 }
 
 // Func computes a value from the values of its arguments in one row; an
@@ -517,6 +524,11 @@ func Upper(x *Expr) *Expr { return call(OpUpper, x) }
 // args[1] with optional rune length args[2].
 func Substr(args ...*Expr) *Expr { return call(OpSubstr, args...) }
 
+// Lookup probes table by keys and returns column col (or LookupMatchCol).
+func Lookup(table *LookupTable, col int, keys ...*Expr) *Expr {
+	return &Expr{Op: OpLookup, Lookup: table, LookupCol: col, Args: keys}
+}
+
 // Total is the sum of the numbers that a column of an aggregate holds over
 // its groups: all of them in the filter above the aggregate, and those that
 // pass that filter in the projection. The groups are then all held until it
@@ -538,7 +550,7 @@ func EvalConst(e *Expr) (Value, bool) {
 		return e.Value, true
 	case OpColumn, OpMatchAny, opPlace, opShredJSON, OpTotal,
 		OpIn, OpInNum, OpInSet, OpAtLeast,
-		OpExtract, OpRegexpReplace, OpJSONExtract:
+		OpExtract, OpRegexpReplace, OpJSONExtract, OpLookup:
 		return Value{}, false
 	case OpFunc:
 		// Volatile functions are left unnamed by irplan and must not fold.

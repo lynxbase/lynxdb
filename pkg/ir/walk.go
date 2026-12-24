@@ -40,6 +40,8 @@ func AppendExprChildren(dst []Expr, e Expr) []Expr {
 		return append(append(dst, x.X), x.List...)
 	case *InSet:
 		return append(dst, x.X)
+	case *Lookup:
+		return append(dst, x.Keys...)
 	case *Subquery:
 		return append(dst, x.Args...)
 	case *AggCall:
@@ -150,6 +152,10 @@ func withChildren(e Expr, f func(Expr) Expr) Expr {
 	case *InSet:
 		if nx := f(x.X); nx != x.X {
 			return &InSet{X: nx, Set: x.Set, Not: x.Not, Mode: x.Mode}
+		}
+	case *Lookup:
+		if keys, ok := mapExprs(x.Keys, f); ok {
+			return &Lookup{Keys: keys, Table: x.Table, Col: x.Col, T: x.T}
 		}
 	case *Subquery:
 		if args, ok := mapExprs(x.Args, f); ok {

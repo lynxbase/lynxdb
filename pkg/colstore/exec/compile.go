@@ -187,6 +187,9 @@ type sexpr struct {
 	jsonGroup int
 	jsonOut   int
 	shred     *shredJSONPlan
+	// lookup and lookupCol configure an OpLookup node.
+	lookup    *LookupTable
+	lookupCol int
 	// Packed small fields to avoid alignment padding on every scalar node.
 	op   Op
 	kind vec.Kind
@@ -1175,6 +1178,33 @@ func (q *query) scanExpr(e *Expr, depth int, readsObject bool) (*sexpr, error) {
 				if !e.Strict && arg.op == OpColumn && arg.kind == KindAny {
 					arg.kinds |= nullBit
 				}
+			}
+			s.args = append(s.args, arg)
+		}
+
+		return s, nil
+	}
+	if e.Op == OpLookup {
+		if e.Lookup == nil || len(e.Args) == 0 || len(e.Args) != e.Lookup.NumKeys() {
+			return nil, unsupported("invalid lookup expression")
+		}
+		if e.LookupCol != LookupMatchCol && (e.LookupCol < 0 || e.LookupCol >= e.Lookup.NumCols()) {
+			return nil, unsupported("invalid lookup column %d", e.LookupCol)
+		}
+		s := &sexpr{
+			op:        OpLookup,
+			lookup:    e.Lookup,
+			lookupCol: e.LookupCol,
+			strict:    true,
+			depth:     depth,
+			slot:      q.slots,
+			kinds:     e.Lookup.ColKinds(e.LookupCol),
+		}
+		q.slots++
+		for i, a := range e.Args {
+			arg, err := q.scanExpr(a, depth+1+i, false)
+			if err != nil {
+				return nil, err
 			}
 			s.args = append(s.args, arg)
 		}

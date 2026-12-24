@@ -36,7 +36,7 @@ func arity(op Op) (least, most int) {
 		return 3, 3
 	case OpCase:
 		return 2, -1
-	case OpCoalesce, OpAnd, OpOr, OpConcat:
+	case OpCoalesce, OpAnd, OpOr, OpConcat, OpLookup:
 		return 1, -1
 	}
 
@@ -493,6 +493,8 @@ func (w *worker) evalOperand(e *sexpr, n int, idx []uint32) (operand, error) {
 	switch {
 	case (e.op == OpLength || e.op == OpByteLength) && (!e.ints || (!e.memoize && e.parentMemo == nil)):
 		return w.evalLength(e, n, idx)
+	case e.op == OpLookup:
+		return w.evalLookup(e, n, idx)
 	case e.op == OpRegexpReplace:
 		return w.evalRegexpReplace(e, n, idx)
 	case e.op == OpLower || e.op == OpUpper:
@@ -1922,6 +1924,9 @@ func (w *worker) byRow(e *sexpr, args []operand, n int, idx []uint32, b *builder
 // value computes the function of e for the values of its arguments in one
 // row.
 func (w *worker) value(e *sexpr, vals []Value, buf []byte) (Value, []byte) {
+	if e.op == OpLookup {
+		return e.lookup.EvalValue(e.lookupCol, vals, buf)
+	}
 	if e.op != OpFunc {
 		return scalarValue(e.op, &e.pat, vals, buf)
 	}

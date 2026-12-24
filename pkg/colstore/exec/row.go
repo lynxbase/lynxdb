@@ -161,7 +161,7 @@ func NewRowExpr(e *Expr) *RowExpr {
 
 		base := len(childIDs)
 		args := make([]*rowNode, len(e.Args))
-		pure := (e.Op != OpFunc || e.Name != "") && e.Op != OpIn && e.Op != OpInNum && e.Op != OpInSet
+		pure := (e.Op != OpFunc || e.Name != "") && e.Op != OpIn && e.Op != OpInNum && e.Op != OpInSet && e.Op != OpLookup
 		for i, a := range e.Args {
 			cn, cid, cpure := build(a)
 			args[i] = cn
@@ -386,6 +386,11 @@ func (n *rowNode) value(row Row, gen uint64) Value {
 		default:
 			v = Value{Kind: vec.KindNull}
 		}
+	case OpLookup:
+		for i, a := range n.args {
+			n.vals[i] = a.value(row, gen)
+		}
+		v, n.buf = e.Lookup.EvalValue(e.LookupCol, n.vals, n.buf[:0])
 	case OpInSet:
 		arg := n.args[0].value(row, gen)
 		if arg.Kind != vec.KindString {

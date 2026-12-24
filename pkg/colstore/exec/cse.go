@@ -129,6 +129,9 @@ func (q *query) optimizeScalars() {
 		case OpJSONExtract:
 			keyBuf = binary.AppendUvarint(keyBuf, uint64(len(s.json.Key)))
 			keyBuf = append(keyBuf, s.json.Key...)
+		case OpLookup:
+			keyBuf = binary.LittleEndian.AppendUint64(keyBuf, s.lookup.id)
+			keyBuf = binary.AppendVarint(keyBuf, int64(s.lookupCol))
 		case opShredJSON:
 			keyBuf = binary.AppendVarint(keyBuf, int64(s.shred.target))
 			keyBuf = binary.AppendVarint(keyBuf, int64(s.shred.restPath))

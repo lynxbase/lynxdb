@@ -1259,6 +1259,21 @@ func (t *translator) operations(e ir.Expr) (*exec.Expr, error) {
 		return t.native(newFunc, "cast to "+e.To.String(), []ir.Expr{e.X}, true, vecKind(e.To))
 	case *ir.InList, *ir.InSet, *ir.Search:
 		return t.pred(e, false, false)
+	case *ir.Lookup:
+		lt, ok := e.Table.(*exec.LookupTable)
+		if !ok || lt == nil {
+			return nil, unsupported("lookup without exec.LookupTable")
+		}
+		keys := make([]*exec.Expr, len(e.Keys))
+		for i, k := range e.Keys {
+			ke, err := t.expr(k)
+			if err != nil {
+				return nil, err
+			}
+			keys[i] = ke
+		}
+
+		return exec.Lookup(lt, e.Col, keys...), nil
 	case *ir.Call:
 		return t.call(e)
 	}

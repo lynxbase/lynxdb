@@ -362,6 +362,32 @@ type ValueSet interface {
 	Release()
 }
 
+// LookupTable is an immutable small dimension table built for a lookup join
+// and probed by Lookup.
+type LookupTable interface {
+	Len() int
+	Release()
+}
+
+// Lookup probes Table by Keys and returns column Col (or a boolean match flag
+// when Col < 0). NULL in any key or an unmatched key yields NULL.
+type Lookup struct {
+	Keys  []Expr
+	Table LookupTable
+	Col   int
+	T     Type
+}
+
+func (l *Lookup) Type() Type { return l.T }
+func (*Lookup) isExpr()      {}
+func (l *Lookup) String() string {
+	n := 0
+	if l.Table != nil {
+		n = l.Table.Len()
+	}
+	return fmt.Sprintf("LOOKUP(%s, col=%d, %d rows)", joinExprs(l.Keys), l.Col, n)
+}
+
 // InSetMode selects the matching and NULL semantics of an InSet expression.
 type InSetMode uint8
 
