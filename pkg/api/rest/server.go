@@ -85,10 +85,13 @@ type Server struct {
 	indexRegistry    *prometheus.Registry
 	splunkAuth       splunkhec.AuthConfig
 	splunkAckStore   *splunkhec.AckStore
-	levelVar         *slog.LevelVar
-	logger           *slog.Logger
-	beforeQuery      func(*query.Compiled) // tests can inject a fault into a private plan
-	beforeSubmit     func(*compiledQuery)  // tests can inspect or exercise per-query options
+	levelVar               *slog.LevelVar
+	logger                 *slog.Logger
+	extraRoutes            []func(*http.ServeMux, *Server)
+	extraMiddleware        []func(http.Handler) http.Handler
+	restrictionAwareRoutes map[string]struct{}
+	beforeQuery            func(*query.Compiled) // tests can inject a fault into a private plan
+	beforeSubmit           func(*compiledQuery)  // tests can inspect or exercise per-query options
 }
 
 // Config configures the API server.
@@ -120,23 +123,19 @@ type Config struct {
 
 // NewServer opens the database in cfg.DataDir and builds the API server.
 func NewServer(cfg Config) (*Server, error) {
-	s, err := PrepareServer(cfg)
-	if err != nil {
-		return nil, err
-	}
-	if err := s.openDatabase(); err != nil {
-		if s.rateLimiter != nil {
-			s.rateLimiter.Stop()
-		}
-		return nil, err
-	}
-
-	return s, nil
+	return NewServerWithOptions(cfg)
 }
 
 // PrepareServer builds a server that opens its indexes in Start, after the
 // HTTP listener can answer liveness and readiness probes.
 func PrepareServer(cfg Config) (*Server, error) {
+	return PrepareServerWithOptions(cfg)
+}
+
+// PrepareServerWithOptions builds a server with optional composition hooks
+// that opens its indexes in Start, after the HTTP listener can answer liveness
+// and readiness probes.
+func PrepareServerWithOptions(cfg Config, opts ...ServerOption) (*Server, error) {
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
@@ -337,6 +336,15 @@ func PrepareServer(cfg Config) (*Server, error) {
 		splunkAckStore:  splunkhec.NewAckStore(10000),
 		levelVar:        cfg.LevelVar,
 		logger:          cfg.Logger,
+	}
+
+	for _, opt := range opts {
+		if opt == nil {
+			continue
+		}
+		if err := opt(s); err != nil {
+			return nil, err
+		}
 	}
 
 	if s.keyStore != nil {
@@ -587,11 +595,18 @@ func PrepareServer(cfg Config) (*Server, error) {
 	mux.HandleFunc("GET /health", s.handleHealth)
 	mux.HandleFunc("GET /ready", s.handleReady)
 
+	for _, register := range s.extraRoutes {
+		register(mux, s)
+	}
+
 	// Build middleware chain (execution order, outer → inner):
-	// Recovery → RequestID → Logging → Auth → RateLimit → MaxBody → DualLimit → mux.
+	// Recovery → RequestID → Logging → Auth → RateLimit → MaxBody → DualLimit → [custom] → esIndexHead → restrictRoutes → mux.
 	// Auth runs before rate limiting so unauthenticated requests don't consume quota.
-	var handler http.Handler = restrictRoutes(mux)
+	var handler http.Handler = restrictRoutes(mux, s.restrictionAwareRoutes)
 	handler = s.esIndexHeadMiddleware(handler)
+	for i := len(s.extraMiddleware) - 1; i >= 0; i-- {
+		handler = s.extraMiddleware[i](handler)
+	}
 	handler = bodyLimits(cfg.Ingest, promMetrics, handler)
 	handler = MaxBodyMiddleware(int64(cfg.Ingest.MaxBodySize), handler)
 	if cfg.HTTP.RateLimit > 0 {

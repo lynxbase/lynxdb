@@ -1,0 +1,85 @@
+package rest
+
+import (
+	"net/http"
+
+	"github.com/lynxbase/lynxdb/pkg/objstore"
+)
+
+// ServerOption customizes a Server during PrepareServerWithOptions or
+// NewServerWithOptions before routes and middleware are frozen.
+type ServerOption func(*Server) error
+
+// WithRoutes registers a callback that mounts additional routes on the
+// server's ServeMux before the middleware chain freezes. Added routes are
+// rejected on requests carrying a query.Policy unless explicitly opted in
+// with WithRestrictionAwareRoutes.
+func WithRoutes(fn func(mux *http.ServeMux, s *Server)) ServerOption {
+	return func(s *Server) error {
+		if fn != nil {
+			s.extraRoutes = append(s.extraRoutes, fn)
+		}
+		return nil
+	}
+}
+
+// WithRestrictionAwareRoutes marks route patterns registered via WithRoutes as
+// restriction-aware so requests carrying a query.Policy may reach them.
+// Patterns must match the exact ServeMux pattern string (for example
+// "POST /api/v1/custom/query").
+func WithRestrictionAwareRoutes(patterns ...string) ServerOption {
+	return func(s *Server) error {
+		if len(patterns) == 0 {
+			return nil
+		}
+		if s.restrictionAwareRoutes == nil {
+			s.restrictionAwareRoutes = make(map[string]struct{}, len(patterns))
+		}
+		for _, p := range patterns {
+			if p != "" {
+				s.restrictionAwareRoutes[p] = struct{}{}
+			}
+		}
+		return nil
+	}
+}
+
+// WithMiddleware appends an HTTP middleware wrapper that runs inside
+// RecoveryMiddleware, RequestIDMiddleware, LoggingMiddleware, and
+// KeyAuthMiddleware, and outside restrictRoutes(mux). Multiple options execute
+// in registration order (first registered is outermost).
+func WithMiddleware(mw func(http.Handler) http.Handler) ServerOption {
+	return func(s *Server) error {
+		if mw != nil {
+			s.extraMiddleware = append(s.extraMiddleware, mw)
+		}
+		return nil
+	}
+}
+
+// WithObjectStore supplies a pre-configured object store to the server.
+// Ownership remains with the caller; the server will not close st on shutdown.
+func WithObjectStore(st objstore.Store) ServerOption {
+	return func(s *Server) error {
+		s.objStore = st
+		s.ownsObjStore = false
+		return nil
+	}
+}
+
+// NewServerWithOptions opens the database in cfg.DataDir and builds the API
+// server with the supplied ServerOptions applied.
+func NewServerWithOptions(cfg Config, opts ...ServerOption) (*Server, error) {
+	s, err := PrepareServerWithOptions(cfg, opts...)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.openDatabase(); err != nil {
+		if s.rateLimiter != nil {
+			s.rateLimiter.Stop()
+		}
+		return nil, err
+	}
+
+	return s, nil
+}
