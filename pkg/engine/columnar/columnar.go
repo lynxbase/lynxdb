@@ -125,6 +125,11 @@ func Run(ctx context.Context, plan *ir.Plan, tables Tables, opts Options) (*Resu
 		opts:   opts,
 	}
 	defer r.release()
+	if fused, ok, err := tryFusedSemiJoinDC(r, plan.Root); err != nil {
+		return nil, budget.Check(err)
+	} else if ok {
+		return fused, nil
+	}
 	root, warnings, err := resolved(r, plan.Root)
 	if err != nil {
 		return nil, budget.Check(err)
