@@ -463,7 +463,7 @@ func (s *Store) MovePartition(ctx context.Context, start time.Time, target manif
 			_ = destRoot.Remove(tmpName)
 			return PartitionStats{}, cerr
 		}
-		if rerr := destRoot.Rename(tmpName, key); rerr != nil {
+		if rerr := s.dir.replaceStagedPart(destRoot, tmpName, key, target); rerr != nil {
 			_ = destRoot.Remove(tmpName)
 			return PartitionStats{}, rerr
 		}
