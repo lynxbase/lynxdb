@@ -13,6 +13,8 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/engine/columnar"
 	"github.com/lynxbase/lynxdb/pkg/engine/physical"
 	"github.com/lynxbase/lynxdb/pkg/ingest/limits"
+	"github.com/lynxbase/lynxdb/pkg/lake"
+	"github.com/lynxbase/lynxdb/pkg/load"
 	"github.com/lynxbase/lynxdb/pkg/mem"
 	"github.com/lynxbase/lynxdb/pkg/objstore"
 	"github.com/lynxbase/lynxdb/pkg/ppl"
@@ -177,8 +179,13 @@ func queryErrorCode(err error) (ErrorCode, int) {
 		return ErrCodeS3Unavailable, http.StatusServiceUnavailable
 	case errors.Is(err, columnar.ErrIndexUnavailable):
 		return ErrCodeIndexUnavailable, http.StatusServiceUnavailable
-	case errors.Is(err, columnar.ErrNoIndex):
+	case errors.Is(err, columnar.ErrNoIndex), errors.Is(err, lake.ErrTableNotFound):
 		return ErrCodeNotFound, http.StatusNotFound
+	case errors.Is(err, load.ErrForbidden):
+		return ErrCodeForbidden, http.StatusForbidden
+	case errors.Is(err, load.ErrNoMatch), errors.Is(err, load.ErrInvalidSpec),
+		errors.Is(err, lake.ErrInvalidTable), errors.Is(err, lake.ErrUnsupportedFormat):
+		return ErrCodeValidationError, http.StatusBadRequest
 	}
 
 	return ErrCodeExecutionError, http.StatusInternalServerError
