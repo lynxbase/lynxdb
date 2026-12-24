@@ -1702,18 +1702,21 @@ type recodedChunk struct {
 func (w *Writer) copyChunks(src *Part, i int, data, ents, _ []byte) error {
 	w.recoded = w.recoded[:0]
 	srcGroupWordIndex := src.incompatFlags&IncompatGroupWordIndex != 0
-	recode, hasIndexed := false, false
+	recode, hasIndexed, hasBlob := false, false, false
 	for at := 0; at < len(ents); at += dirEntrySize {
 		id := binary.LittleEndian.Uint32(ents[at:])
 		if ents[at+6]&flagIndexed != 0 {
 			hasIndexed = true
+		}
+		if ents[at+7]&flagBlob != 0 {
+			hasBlob = true
 		}
 		if ents[at+5] == encShared || ents[at+5] == encSharedResidual || (w.planned > 0 && vec.Kind(ents[at+4]) == vec.KindString &&
 			uint64(id) < uint64(len(src.paths)) && w.plans[src.paths[id]] != nil) {
 			recode = true
 		}
 	}
-	if !recode && (!hasIndexed || srcGroupWordIndex) {
+	if !recode && !hasBlob && (!hasIndexed || srcGroupWordIndex) {
 		w.block = append(w.block[:0], data...)
 		if hasIndexed && !w.opts.NoTokenFilter {
 			b := &w.copiedBlock
@@ -1781,6 +1784,40 @@ func (w *Writer) copyChunks(src *Part, i int, data, ents, _ []byte) error {
 				return ErrCorrupt
 			}
 			rc := recodedChunk{at: int(k), off: uint32(start), length: length, crc: crc}
+			if e[7]&flagBlob != 0 {
+				ref := b.col(int(k))
+				if ref.bad || !ref.Blob() {
+					return ErrCorrupt
+				}
+				if !srcGroupWordIndex && ref.index > 0 {
+					if ref.length > length {
+						return ErrCorrupt
+					}
+					chunk = chunk[:ref.length]
+				}
+				if !b.checked(ref, chunk) {
+					return ErrCorrupt
+				}
+				copied, cerr := w.copyBlobColumn(src, ref, chunk)
+				if cerr != nil {
+					return cerr
+				}
+				rc.length = uint32(len(copied))
+				rc.crc = crc32.Checksum(copied, castagnoli)
+				if e[6]&flagIndexed != 0 && !w.opts.NoTokenFilter {
+					idxPlus1, dirLen, listsLen, err := w.copyWordIndex(src, i, ref, data)
+					if err != nil {
+						return err
+					}
+					rc.blockWordIdx = idxPlus1
+					rc.indexDir = dirLen
+					rc.indexLists = listsLen
+				}
+				w.block = append(w.block, copied...)
+				w.recoded = append(w.recoded, rc)
+
+				continue
+			}
 			if e[6]&flagIndexed != 0 {
 				ref := b.col(int(k))
 				if ref.bad || ref.index == 0 {
@@ -2140,8 +2177,15 @@ func (w *Writer) patchCopied(src *Part, ents, stats []byte, dirEntriesEnd int) (
 						return nil, ErrCorrupt
 					}
 				}
-				prefixLen := statSize(stats, old, vec.Kind(e[4]), e[5], e[6]&^(flagIndexed|flagStringBounds), e[7]&^validExtFlags, srcHasDirLen, srcGroupWordIndex)
-				if prefixLen <= 0 {
+				prefixRef := ColumnRef{
+					Kind:     vec.Kind(e[4]),
+					enc:      e[5],
+					flags:    e[6] &^ (flagIndexed | flagStringBounds),
+					extFlags: e[7] &^ validExtFlags,
+					length:   math.MaxUint32,
+				}
+				prefixLen := readStats(stats, old, &prefixRef, srcHasDirLen, srcGroupWordIndex)
+				if prefixRef.bad {
 					return nil, ErrCorrupt
 				}
 				w.stats = append(w.stats, stats[old:int(old)+prefixLen]...)

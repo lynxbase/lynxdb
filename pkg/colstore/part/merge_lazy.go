@@ -25,7 +25,7 @@ func (l *lazyColumn) put(oc *shred.Column, at, row, n int) {
 // presence of its values.
 func (c *mergeCursor) openLazy(j int) (bool, error) {
 	ref := &c.refs[j]
-	if ref.Kind != vec.KindString || ref.enc != encFlat || ref.bad {
+	if ref.Kind != vec.KindString || ref.enc != encFlat || ref.bad || ref.Blob() {
 		return false, nil
 	}
 	chunk := c.blk.data[ref.off : ref.off+ref.length]

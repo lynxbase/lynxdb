@@ -60,6 +60,12 @@ type decodeScratch struct {
 	// valueOffsets holds the offsets of the values of a sparse timed chunk
 	// before they are spread over its rows.
 	valueOffsets []uint32
+	// Reusable scratch for flagBlob frame table parsing and batch cold reads.
+	blobTable     BlobFrameTable
+	blobFrames    []uint32
+	blobLocalIdxs []uint32
+	blobLens      []uint32
+	blobSpans     []ByteRange
 }
 
 func zigzag(v int64) uint64   { return uint64(v<<1) ^ uint64(v>>63) }

@@ -411,6 +411,9 @@ func (b *Block) AheadRows(ref *ColumnRef, rows []uint32) error {
 // together before it reads the first. For a small selection, timed and
 // packed columns spell only the requested strings.
 func (b *Block) DecodeRows(ref *ColumnRef, rows []uint32, dst *vec.Column) error {
+	if !ref.bad && ref.Blob() {
+		return b.ReadBlobRows(ref, rows, dst)
+	}
 	if !ref.bad && len(rows) <= b.Rows/4 && (ref.Kind == vec.KindString || ref.Kind == vec.KindVariant) {
 		switch ref.enc {
 		case encTimed:

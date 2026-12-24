@@ -9,11 +9,15 @@ import (
 // File layout (LXPT v1):
 //
 //	header   magic "LXPT" (4B), version 1 (4B)
-//	blocks   each: the presence sections that its sparse columns share,
-//	         column chunks; behind the last block of a filter group, the
+//	blocks   [HOT REGION] each: the presence sections that its sparse columns
+//	         share, column chunks (compact BlobChunkHeader + BlobFrameTable for
+//	         flagBlob columns); behind the last block of a filter group, the
 //	         group's token filters in stripes, followed by contiguous
 //	         GroupWordDirs and GroupWordLists runs when IncompatGroupWordIndex
 //	         is set
+//	blobs    [COLD REGION] contiguous sequence of independently compressed
+//	         blob frames for flagBlob columns (optional, IncompatBlobTier; may
+//	         alternatively live in an immutable .lxblob sidecar object)
 //	dicts    the dictionaries of the string columns that blocks store as
 //	         codes of them (optional, IncompatPartDict)
 //	dirs     the column directory of every block
@@ -21,7 +25,7 @@ import (
 //	footer   tagged TLV section table and section payloads (paths, sort key,
 //	         block index, filters, totals, counted values, Zstd time counts,
 //	         dictionaries, numeric fallback ranges, recent block, column kinds,
-//	         shared small-column word index descriptors)
+//	         shared small-column word index descriptors, time slices, blob tier)
 //	trailer  fixed 64-byte trailer (footerOff, footerLen, hotTailOff,
 //	         compatFlags, incompatFlags, footerCRC, trailerCRC, trailerLen,
 //	         tokenUnicodeVer, dirsCRC, version, magic)
@@ -175,6 +179,11 @@ const (
 	// ends with sampled token postings (word_rows.go), located by a trailing
 	// uvarint suffix length in its directory statistics.
 	flagWordRows uint8 = 1 << 2
+	// flagBlob marks a flat string or variant column whose payload frames are
+	// stored out-of-line in [COLD REGION] (or an external .lxblob sidecar)
+	// while its HOT block chunk holds only presence, BlobChunkHeader, and
+	// BlobFrameTable (blob_tier.go).
+	flagBlob uint8 = 1 << 3
 )
 
 // Filter entry flags stored in byte 6 of each filterEntry.

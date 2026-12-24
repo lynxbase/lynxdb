@@ -139,6 +139,10 @@ func (p *Part) AddUsage(u *Usage, sections func(path string) bool) error {
 			placed += int64(d.bodyLen)
 		}
 	}
+	if p.blobTier.ColdLen > 0 {
+		u.Regions["blobs.cold"] += int64(p.blobTier.ColdLen)
+		placed += int64(p.blobTier.ColdLen)
+	}
 
 	cols := make([]*ColumnUsage, len(p.paths)*kindSlots)
 	walk := make([]bool, len(p.paths))
@@ -470,6 +474,10 @@ func walkChunk(c *ColumnUsage, ref *ColumnRef, count int, chunk []byte, groupWI 
 	case kind == vec.KindInt && enc == encFlat:
 		s.ints("ints", count, 0)
 	case enc == encFlat:
+		if ref.Blob() {
+			walkBlobChunk(&s, count)
+			break
+		}
 		s.ints("lengths", count, 0)
 		if flags&flagPageFilter != 0 {
 			s.pageFilter("page.filter", count)

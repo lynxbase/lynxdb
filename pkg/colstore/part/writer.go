@@ -90,6 +90,32 @@ type Options struct {
 	// and sort keys then use a cheaper word-index budget search, while blocks
 	// a later merge can copy verbatim keep the full search.
 	Intermediate bool
+	// BlobTier enables physical hot/cold separation (flagBlob) for large flat
+	// string and variant columns, storing compressed payload frames in
+	// [COLD REGION] (or an immutable .lxblob sidecar).
+	BlobTier bool
+	// BlobMinAvgBytes overrides DefaultBlobMinAvgBytes (4 KiB) for automatic
+	// column promotion to flagBlob. Zero uses the default.
+	BlobMinAvgBytes int
+	// BlobMinColBytes overrides DefaultBlobMinColBytes (2 MiB) for automatic
+	// column promotion to flagBlob. Zero uses the default.
+	BlobMinColBytes int
+	// BlobPaths names column paths that always promote to flagBlob when flat
+	// and non-empty while BlobTier is enabled.
+	BlobPaths []string
+	// BlobSidecarBytes sets the [COLD REGION] byte size threshold above which
+	// Close writes cold frames into an immutable .lxblob sidecar via
+	// BlobSidecar. Zero disables sidecar output (inline [COLD REGION]).
+	BlobSidecarBytes int64
+	// BlobSidecar persists the .lxblob sidecar when BlobSidecarBytes is reached.
+	BlobSidecar BlobSidecarSink
+	// BlobSpillDir overrides os.TempDir() for temporary cold-blob spill files
+	// when staged writer bytes exceed blobWriterSpillBytes (32 MiB).
+	BlobSpillDir string
+	// PassthroughSidecar optionally names an existing immutable .lxblob sidecar
+	// whose cold frames may be retained by reference during copyBlock merges
+	// without re-copying bytes.
+	PassthroughSidecar *BlobSidecarRef
 }
 
 // Writer encodes batches into a part, one block per batch.
@@ -151,9 +177,13 @@ type Writer struct {
 	hasSharedResidual   bool
 	hasStringBounds     bool
 	hasSingleToken      bool
-	hasWordRows         bool
-	hasPackedExceptions bool
-	noCounts            bool
+	hasWordRows            bool
+	hasPackedExceptions    bool
+	hasBlobTier            bool
+	passthroughSidecarUsed bool
+	blockBlobBytes         uint64
+	blobStage              blobStager
+	noCounts               bool
 	recent              *recentTracker
 	needsRecentFallback bool
 	groupMem            mergeReservation
@@ -385,6 +415,11 @@ type writerBuffers struct {
 
 	// ts accumulates per-block minute time slices for the time-major directory.
 	ts timeSliceWriter
+
+	// Cold blob tier encoding scratch reused across columns and blocks.
+	blobTable  BlobFrameTable
+	blobRawBuf []byte
+	blobParBuf []byte
 }
 
 type closedGroupEntry struct {
@@ -473,6 +508,7 @@ func resetWriterBuffers(b *writerBuffers, limit int) bool {
 		80*(cap(b.blockWordEntries)+cap(b.groupWordEntries))+
 		b.wordRows.retained()+
 		b.ts.capBytes()+
+		cap(b.blobRawBuf)+cap(b.blobParBuf)+
 		b.ix.held()+b.small.held() <= limit
 }
 
@@ -522,6 +558,9 @@ type dirEntry struct {
 	strMeta         uint8
 	singleTokenMeta uint64
 	wordRows        uint32
+	// blobLen holds the compressed cold-region byte length of a flagBlob
+	// column for WordIndex budget accounting.
+	blobLen uint64
 	// constVal aliases batch memory, which outlives the block being built.
 	constVal  []byte
 	constBits uint64
@@ -569,6 +608,11 @@ func (w *Writer) Reset(out io.Writer, opts Options) {
 	w.hasSingleToken = false
 	w.hasWordRows = false
 	w.hasPackedExceptions = false
+	w.hasBlobTier = false
+	w.passthroughSidecarUsed = false
+	w.blockBlobBytes = 0
+	w.blobStage.reset(opts)
+	w.blobParBuf = w.blobParBuf[:0]
 	w.noCounts = false
 	w.needsRecentFallback = false
 	if opts.RecentRows && opts.Ordered && len(opts.SortKey) > 0 {
@@ -631,6 +675,7 @@ func (w *Writer) WriteBatch(b *shred.Batch) error {
 	}
 	rows := b.Rows
 	w.blockRows = rows
+	w.blockBlobBytes = 0
 	w.resetIndexes()
 	w.resetBlockWordIndexes()
 	w.block = w.block[:0]
@@ -1094,6 +1139,7 @@ func (w *Writer) copies(src *Part, i int) bool {
 		(!w.opts.NoWordIndex && (!src.NoWordIndex() || !src.HasStringColumns()))
 	return wordIndexMatch &&
 		(w.opts.NoTokenFilter || src.hasNgrams == !w.opts.NoNgramFilter) &&
+		(!src.HasBlobTier() || w.opts.BlobTier) &&
 		w.opts.Level != LevelCompact && w.opts.Codec == CodecZstd &&
 		(w.opts.NoTokenFilter || len(src.groups) > 0) && (w.opts.Stored == nil || w.opts.Stored(src)) &&
 		((w.planned == 0 && src.dicts == nil) || w.sharesAlike(src, i))
@@ -1203,6 +1249,9 @@ func (w *Writer) copyBlock(src *Part, i int, pathMap []uint32, raw int, follows 
 		}
 		if ents[at+7]&flagWordRows != 0 {
 			w.hasWordRows = true
+		}
+		if ents[at+7]&flagBlob != 0 {
+			w.hasBlobTier = true
 		}
 		binary.LittleEndian.PutUint32(ents[at:], pathMap[id])
 		key := uint64(pathMap[id])<<8 | uint64(ents[at+4])
@@ -1436,7 +1485,7 @@ func (w *Writer) encodeColumn(c *shred.Column, rows int, shared int32) {
 			if ent.enc == encFlat && w.wordRows.used > 0 {
 				w.block = w.wordRows.appendTo(w.block, start, &ent)
 			}
-			if ent.flags&flagPaged != 0 || (ent.enc == encDict && (len(w.dictBytes) >= w.dictFilterBytes() || !w.counted)) {
+			if ent.flags&flagPaged != 0 || ent.extFlags&flagBlob != 0 || (ent.enc == encDict && (len(w.dictBytes) >= w.dictFilterBytes() || !w.counted)) {
 				size = len(c.Data)
 			}
 		} else {
@@ -1790,7 +1839,28 @@ func (w *Writer) encodeBytes(ent *dirEntry, c *shred.Column) {
 				} else {
 					w.hasPackedExceptions = prevExc
 					ent.enc, w.block = encFlat, w.block[:start+copy(w.block[start:], w.block[dict:])]
-					w.sumEach(ent.pathID, c)
+					if w.promotesToBlob(c) {
+		w.noSum(ent.pathID)
+		ent.enc = encFlat
+		w.ix.id, w.ix.idKind = 0, 1
+		if c.Kind == vec.KindString {
+			var acc strBoundsAcc
+			for i := 0; i < c.Count; i++ {
+				val := c.Bytes(i)
+				acc.add(val)
+				w.tokenize(c.Kind, val)
+			}
+			acc.apply(ent)
+		} else {
+			for i := 0; i < c.Count; i++ {
+				w.tokenize(c.Kind, c.Bytes(i))
+			}
+		}
+		w.encodeBlobColumn(ent, c)
+
+		return
+	}
+	w.sumEach(ent.pathID, c)
 				}
 				w.setDictStringBounds(ent, c)
 				// The entries are all the values there are.
@@ -1808,6 +1878,27 @@ func (w *Writer) encodeBytes(ent *dirEntry, c *shred.Column) {
 				return
 			}
 		}
+	}
+	if w.promotesToBlob(c) {
+		w.noSum(ent.pathID)
+		ent.enc = encFlat
+		w.ix.id, w.ix.idKind = 0, 1
+		if c.Kind == vec.KindString {
+			var acc strBoundsAcc
+			for i := 0; i < c.Count; i++ {
+				val := c.Bytes(i)
+				acc.add(val)
+				w.tokenize(c.Kind, val)
+			}
+			acc.apply(ent)
+		} else {
+			for i := 0; i < c.Count; i++ {
+				w.tokenize(c.Kind, c.Bytes(i))
+			}
+		}
+		w.encodeBlobColumn(ent, c)
+
+		return
 	}
 	w.sumEach(ent.pathID, c)
 	ent.enc = encFlat
@@ -2035,6 +2126,8 @@ func (w *Writer) sumCopied(src *Part, i int, pathMap []uint32) error {
 			for entry, n := range rows {
 				w.sum(id, w.copiedDict.DictValue(entry), uint64(n))
 			}
+		case ref.Blob():
+			w.noSum(id)
 		case (ref.enc == encFlat || ref.enc == encTimed) && !w.pathSum(id).off:
 			col := &w.copiedDict
 			if err := b.Decode(ref, col); err != nil {
@@ -2484,8 +2577,40 @@ func (w *Writer) Close() error {
 	}
 	defer w.dropPlans()
 	defer func() { w.groupMem.release(w.groupMem.bytes) }()
+	defer w.blobStage.close()
 
 	w.closeGroup(true)
+
+	var blobMeta blobTierMeta
+	if w.hasBlobTier {
+		blobMeta.BlobColumns = w.blobStage.cols
+		if w.passthroughSidecarUsed && w.opts.PassthroughSidecar != nil {
+			sc := *w.opts.PassthroughSidecar
+			blobMeta.Sidecar = &sc
+		}
+		if w.blobStage.total > 0 {
+			if blobMeta.Sidecar == nil && w.opts.BlobSidecar != nil && w.opts.BlobSidecarBytes > 0 && w.blobStage.total >= uint64(w.opts.BlobSidecarBytes) {
+				r, serr := w.blobStage.reader()
+				if serr != nil && w.err == nil {
+					w.err = serr
+				} else if serr == nil {
+					ref, werr := w.opts.BlobSidecar.WriteBlobSidecar(r, w.blobStage.total, w.blobStage.sha256Prefix())
+					if werr != nil && w.err == nil {
+						w.err = werr
+					} else if werr == nil {
+						blobMeta.Sidecar = &ref
+					}
+				}
+			} else {
+				blobMeta.ColdOff = w.off
+				blobMeta.ColdLen = w.blobStage.total
+				if cerr := w.blobStage.copyTo(w.write); cerr != nil && w.err == nil {
+					w.err = cerr
+				}
+			}
+		}
+		w.blobStage.close()
+	}
 
 	var dicts []byte
 	var hasDicts, hasCompactExc bool
@@ -2597,6 +2722,11 @@ func (w *Writer) Close() error {
 	// SEC_TIME_SLICES (optional, Zstd-compressed and lazily decoded on read)
 	if hasTimeSlices {
 		fb.addCompressible(secTimeSlices, 0, timeSlicesSec, footerTimeSlicesZstdMin, w.opts.Level)
+	}
+
+	// SEC_BLOB_TIER (required when IncompatBlobTier is set)
+	if w.hasBlobTier {
+		fb.addRaw(secBlobTier, secRequired, encodeBlobTierSection(blobMeta))
 	}
 
 	// SEC_DICTIONARIES (required iff IncompatPartDict; optional if only tried is present)
@@ -2711,6 +2841,9 @@ func (w *Writer) Close() error {
 	}
 	if w.hasPackedExceptions {
 		incompatFlags |= IncompatPackedExceptions
+	}
+	if w.hasBlobTier {
+		incompatFlags |= IncompatBlobTier
 	}
 
 	eof := footerOff + footerLen + trailerSize

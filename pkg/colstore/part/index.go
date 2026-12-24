@@ -616,7 +616,7 @@ func (w *Writer) indexed(c *shred.Column, from, size int) {
 	ent := &w.ents[len(w.ents)-1]
 	dict := ent.enc == encDict
 	ok := size >= w.columnBytes &&
-		(dict && ix.idKind == 2 || ent.enc == encFlat && ent.flags&flagPaged != 0 && ix.idKind == 1)
+		(dict && ix.idKind == 2 || ent.enc == encFlat && (ent.flags&flagPaged != 0 || ent.extFlags&flagBlob != 0) && ix.idKind == 1)
 	if !ok {
 		ix.pairTokens, ix.pairIDs, ix.words = ix.pairTokens[:from], ix.pairIDs[:from], ix.words[:ix.wordsFrom]
 
@@ -666,17 +666,19 @@ func (w *Writer) buildIndexes() {
 	if len(ix.cols) == 0 && smallText == 0 {
 		return
 	}
-	text := smallText
+	text := int64(smallText)
 	for _, c := range ix.cols {
-		text += int(w.ents[c.ent].length)
+		e := &w.ents[c.ent]
+		text += int64(e.length) + int64(e.blobLen)
 	}
-	block, indexed := len(w.block), false
+	block, indexed := int64(len(w.block))+int64(w.blockBlobBytes), false
 	ix.pageFilterBuf = ix.pageFilterBuf[:0]
 	ix.pageFilterRefs = ix.pageFilterRefs[:0]
 	for k := len(ix.cols) - 1; k >= 0; k-- {
 		c := &ix.cols[k]
 		ent := &w.ents[c.ent]
-		budget := int(int64(block/indexShare) * int64(ent.length) / int64(max(text, 1)))
+		colBytes := int64(ent.length) + int64(ent.blobLen)
+		budget := int((block / indexShare) * colBytes / max(text, 1))
 		index, pf := w.columnIndex(c, budget)
 		if len(pf) > 0 {
 			pfFrom := len(ix.pageFilterBuf)
@@ -693,7 +695,7 @@ func (w *Writer) buildIndexes() {
 		w.splicePageFilters()
 	}
 	if smallText > 0 {
-		smallBudget := int(int64(block/indexShare) * int64(smallText) / int64(max(text, 1)))
+		smallBudget := int((block / indexShare) * int64(smallText) / max(text, 1))
 		if smallIdx := w.buildSmallIndex(smallBudget); len(smallIdx) > 0 {
 			w.stageBlockSharedWordIndex(smallIdx)
 			indexed = true

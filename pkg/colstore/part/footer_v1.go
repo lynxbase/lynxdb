@@ -59,8 +59,12 @@ const (
 	// directories carry the 40-byte UnlistedSummary extension (lastChar +
 	// 256-bit 3-gram bloom, flagIndexSummaryExt).
 	IncompatWordSummaryExt uint64 = 1 << 9
+	// IncompatBlobTier marks parts containing flagBlob columns whose payload
+	// frames live out-of-line in [COLD REGION] or an external .lxblob sidecar,
+	// described by SEC_BLOB_TIER.
+	IncompatBlobTier uint64 = 1 << 10
 
-	supportedIncompatFlags = IncompatPartDict | IncompatZstdFooter | IncompatGroupWordIndex | IncompatPageFilter | IncompatSharedResidual | IncompatCompactDictExceptions | IncompatPackedExceptions | IncompatSharedWordIndex | IncompatWordSummaryExt
+	supportedIncompatFlags = IncompatPartDict | IncompatZstdFooter | IncompatGroupWordIndex | IncompatPageFilter | IncompatSharedResidual | IncompatCompactDictExceptions | IncompatPackedExceptions | IncompatSharedWordIndex | IncompatWordSummaryExt | IncompatBlobTier
 )
 
 // Compatible feature flags stored in trailer bytes [24..32). Older v1 readers
@@ -137,6 +141,7 @@ const (
 	secColumnKinds  uint16 = 0x000B
 	secSharedWords  uint16 = 0x000C
 	secTimeSlices   uint16 = 0x000D
+	secBlobTier     uint16 = 0x000E
 
 	// hotTailMaxBytes caps EOF - dirsOff for which hotTailOff starts at dirsOff
 	// so a single ranged GET brings dirs and footer together.
@@ -403,7 +408,7 @@ func parseSectionTable(footer []byte, dst []sectionDesc) ([]sectionDesc, error) 
 		} else if uint64(d.rawLen) > maxFooterSectionBytes {
 			return nil, ErrCorrupt
 		}
-		if d.id >= secPaths && d.id <= secTimeSlices {
+		if d.id >= secPaths && d.id <= secBlobTier {
 			bit := uint32(1) << d.id
 			if seenKnown&bit != 0 {
 				return nil, ErrCorrupt
@@ -646,6 +651,8 @@ func footerRegionName(id uint16) string {
 		return "footer.shared_words"
 	case secTimeSlices:
 		return "footer.time_slices"
+	case secBlobTier:
+		return "footer.blob_tier"
 	default:
 		return "footer.other"
 	}
