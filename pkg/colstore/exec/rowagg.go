@@ -3,6 +3,8 @@ package exec
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
+	"fmt"
 	"math"
 	"sort"
 	"unsafe"
@@ -101,7 +103,293 @@ func (a *Accumulator) Release() {
 	a.arena.Free()
 	a.words = nil
 	a.slots = nil
+	a.groups = 0
 	a.acct.ReleaseAll()
+}
+
+// ResetAll frees all group states while preserving aggregate configuration,
+// monotonic sequence counter, and observed float flags so the accumulator can
+// be reused across external spill flushes and partition merges.
+func (a *Accumulator) ResetAll() {
+	a.arena.Free()
+	a.heap.init(a.arena)
+	a.words = nil
+	a.slots = nil
+	a.groups = 0
+	a.acct.ReleaseAll()
+}
+
+// Floats returns a copy of the per-argument float-seen flags.
+func (a *Accumulator) Floats() []bool {
+	out := make([]bool, len(a.floats))
+	copy(out, a.floats)
+	return out
+}
+
+// SetFloats merges observed float flags into the accumulator.
+func (a *Accumulator) SetFloats(floats []bool) {
+	for i := 0; i < len(a.floats) && i < len(floats); i++ {
+		a.floats[i] = a.floats[i] || floats[i]
+	}
+}
+
+// AppendState serializes group g's complete aggregate state (fixed words,
+// variable-size stateHeap entries such as DDSketch/HLL, and slot states) into
+// dst for out-of-core spill.
+func (a *Accumulator) AppendState(dst []byte, g int) []byte {
+	ap := &a.plan
+	stride := len(ap.words)
+	w := a.words[g*stride : (g+1)*stride]
+	for _, word := range w {
+		dst = binary.LittleEndian.AppendUint64(dst, uint64(word))
+	}
+	if len(ap.states) != 0 {
+		dst = ap.appendStates(dst, &a.heap, w)
+	}
+	slots := a.slots[g*len(a.aggs) : (g+1)*len(a.aggs)]
+	for i := range a.aggs {
+		s := &slots[i]
+		switch a.aggs[i].Func {
+		case First, Last, Earliest, Latest:
+			if !s.held {
+				dst = append(dst, 0)
+				continue
+			}
+			dst = append(dst, 1)
+			dst = binary.LittleEndian.AppendUint64(dst, uint64(s.at))
+			dst = binary.LittleEndian.AppendUint64(dst, uint64(s.seq))
+			dst = appendExecValue(dst, s.value)
+		case List, Take, Values:
+			dst = binary.AppendUvarint(dst, uint64(len(s.values)))
+			for _, v := range s.values {
+				dst = appendExecValue(dst, v)
+			}
+		case CountDistinct:
+			dst = binary.AppendUvarint(dst, uint64(len(s.distinct)))
+			for h := range s.distinct {
+				dst = binary.LittleEndian.AppendUint64(dst, h[0])
+				dst = binary.LittleEndian.AppendUint64(dst, h[1])
+			}
+		}
+	}
+	return dst
+}
+
+// MergeEncodedState decodes one group state produced by AppendState and folds
+// it into group g (creating group g if g == a.groups).
+func (a *Accumulator) MergeEncodedState(g int, src []byte) error {
+	ap := &a.plan
+	stride := len(ap.words)
+	fixedBytes := 8 * stride
+	if len(src) < fixedBytes {
+		return fmt.Errorf("exec: truncated accumulator state (%d < %d)", len(src), fixedBytes)
+	}
+	isNew := g >= a.groups
+	w := a.group(g)
+	if isNew {
+		for i := range stride {
+			w[i] = int64(binary.LittleEndian.Uint64(src[8*i:]))
+		}
+	} else if stride > 0 {
+		ap.mergeRecord(w, src[:fixedBytes])
+	}
+	at := fixedBytes
+	if len(ap.states) != 0 {
+		// Decode state entries sequentially (matching appendStates format) plus
+		// the trailing 4-byte tail length written by appendStates.
+		tailStart := at
+		for range ap.states {
+			n, sz := binary.Uvarint(src[at:])
+			if sz <= 0 || at+sz+int(n) > len(src) {
+				return fmt.Errorf("exec: corrupt accumulator state tail")
+			}
+			at += sz + int(n)
+		}
+		if at+4 > len(src) {
+			return fmt.Errorf("exec: truncated accumulator state tail length")
+		}
+		tail := src[tailStart:at]
+		at += 4
+		if isNew {
+			ap.adoptStates(&a.heap, w, &stateSource{tail: tail})
+		} else {
+			ap.mergeStates(&a.heap, w, &stateSource{tail: tail})
+		}
+	}
+
+	slots := a.slots[g*len(a.aggs) : (g+1)*len(a.aggs)]
+	for i := range a.aggs {
+		ds := &slots[i]
+		switch fn := a.aggs[i].Func; fn {
+		case First, Last, Earliest, Latest:
+			if at >= len(src) {
+				return fmt.Errorf("exec: truncated pick slot")
+			}
+			held := src[at] != 0
+			at++
+			if !held {
+				continue
+			}
+			if at+16 > len(src) {
+				return fmt.Errorf("exec: truncated pick metadata")
+			}
+			sat := int64(binary.LittleEndian.Uint64(src[at:]))
+			sseq := int64(binary.LittleEndian.Uint64(src[at+8:]))
+			at += 16
+			v, next, err := decodeExecValue(src, at)
+			if err != nil {
+				return err
+			}
+			at = next
+			take := !ds.held
+			if !take {
+				switch fn {
+				case First:
+					take = sseq < ds.seq
+				case Last:
+					take = sseq > ds.seq
+				case Earliest:
+					take = sat < ds.at || (sat == ds.at && sseq < ds.seq)
+				case Latest:
+					take = sat > ds.at || (sat == ds.at && sseq > ds.seq)
+				}
+			}
+			if take {
+				ds.value, ds.at, ds.seq, ds.held = ownValue(ds.value, v), sat, sseq, true
+			}
+		case List, Take:
+			cnt, sz := binary.Uvarint(src[at:])
+			if sz <= 0 {
+				return fmt.Errorf("exec: corrupt list count")
+			}
+			at += sz
+			most := MaxListed
+			if fn == Take {
+				most = a.aggs[i].Size
+			}
+			for range cnt {
+				v, next, err := decodeExecValue(src, at)
+				if err != nil {
+					return err
+				}
+				at = next
+				if len(ds.values) < most {
+					prevCap := cap(ds.values)
+					ov := ownValue(Value{}, v)
+					ds.values = append(ds.values, ov)
+					_ = a.acct.Add(int64(len(ov.Bytes)) + int64(cap(ds.values)-prevCap)*int64(unsafe.Sizeof(Value{})))
+				}
+			}
+		case Values:
+			cnt, sz := binary.Uvarint(src[at:])
+			if sz <= 0 {
+				return fmt.Errorf("exec: corrupt values count")
+			}
+			at += sz
+			for range cnt {
+				v, next, err := decodeExecValue(src, at)
+				if err != nil {
+					return err
+				}
+				at = next
+				pos := sort.Search(len(ds.values), func(j int) bool { return compareValues(ds.values[j], v) >= 0 })
+				if (pos < len(ds.values) && compareValues(ds.values[pos], v) == 0) || pos >= MaxListed {
+					continue
+				}
+				if len(ds.values) == MaxListed {
+					ds.values = ds.values[:MaxListed-1]
+				}
+				prevCap := cap(ds.values)
+				ds.values = append(ds.values, Value{})
+				copy(ds.values[pos+1:], ds.values[pos:])
+				ov := ownValue(Value{}, v)
+				ds.values[pos] = ov
+				_ = a.acct.Add(int64(len(ov.Bytes)) + int64(cap(ds.values)-prevCap)*int64(unsafe.Sizeof(Value{})))
+			}
+		case CountDistinct:
+			cnt, sz := binary.Uvarint(src[at:])
+			if sz <= 0 {
+				return fmt.Errorf("exec: corrupt distinct count")
+			}
+			at += sz
+			if cnt > 0 && ds.distinct == nil {
+				ds.distinct = make(map[[2]uint64]struct{}, cnt)
+				_ = a.acct.Add(64)
+			}
+			before := len(ds.distinct)
+			for range cnt {
+				if at+16 > len(src) {
+					return fmt.Errorf("exec: truncated distinct hash")
+				}
+				h := [2]uint64{
+					binary.LittleEndian.Uint64(src[at:]),
+					binary.LittleEndian.Uint64(src[at+8:]),
+				}
+				at += 16
+				ds.distinct[h] = struct{}{}
+			}
+			if len(ds.distinct) > before {
+				_ = a.acct.Add(24 * int64(len(ds.distinct)-before))
+			}
+		}
+	}
+	return nil
+}
+
+func appendExecValue(dst []byte, v Value) []byte {
+	dst = append(dst, byte(v.Kind))
+	switch v.Kind {
+	case vec.KindBool:
+		if v.Bool {
+			dst = append(dst, 1)
+		} else {
+			dst = append(dst, 0)
+		}
+	case vec.KindInt:
+		dst = binary.LittleEndian.AppendUint64(dst, uint64(v.Int))
+	case vec.KindFloat:
+		dst = binary.LittleEndian.AppendUint64(dst, math.Float64bits(v.Float))
+	case vec.KindString, vec.KindVariant:
+		dst = binary.AppendUvarint(dst, uint64(len(v.Bytes)))
+		dst = append(dst, v.Bytes...)
+	}
+	return dst
+}
+
+func decodeExecValue(src []byte, at int) (Value, int, error) {
+	if at >= len(src) {
+		return Value{}, at, fmt.Errorf("exec: truncated value kind")
+	}
+	kind := vec.Kind(src[at])
+	at++
+	switch kind {
+	case KindAny, vec.KindNull:
+		return Value{Kind: kind}, at, nil
+	case vec.KindBool:
+		if at >= len(src) {
+			return Value{}, at, fmt.Errorf("exec: truncated bool value")
+		}
+		return Value{Kind: vec.KindBool, Bool: src[at] != 0}, at + 1, nil
+	case vec.KindInt:
+		if at+8 > len(src) {
+			return Value{}, at, fmt.Errorf("exec: truncated int value")
+		}
+		return Value{Kind: vec.KindInt, Int: int64(binary.LittleEndian.Uint64(src[at:]))}, at + 8, nil
+	case vec.KindFloat:
+		if at+8 > len(src) {
+			return Value{}, at, fmt.Errorf("exec: truncated float value")
+		}
+		return Value{Kind: vec.KindFloat, Float: math.Float64frombits(binary.LittleEndian.Uint64(src[at:]))}, at + 8, nil
+	case vec.KindString, vec.KindVariant:
+		ln, sz := binary.Uvarint(src[at:])
+		if sz <= 0 || at+sz+int(ln) > len(src) {
+			return Value{}, at, fmt.Errorf("exec: truncated bytes value")
+		}
+		at += sz
+		return Value{Kind: kind, Bytes: src[at : at+int(ln)]}, at + int(ln), nil
+	default:
+		return Value{Kind: kind}, at, nil
+	}
 }
 
 // group returns the words of group g, which it adds with every group below
