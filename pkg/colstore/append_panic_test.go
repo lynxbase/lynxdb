@@ -27,7 +27,7 @@ func TestAppendPanicPreservesAcknowledgedRows(t *testing.T) {
 	// second piece panics after one complete row and one partial row.
 	const row = `{"n":3}`
 	piece := row + strings.Repeat(" ", appendPiece-len(row))
-	b := s.shards[0].batch
+	b := s.loadShards()[0].batch
 	b.Lookup("ts", vec.KindInt).AppendPlaces(b.Rows+2, 1)
 	done, err := s.AppendRows([]byte(piece+"\n{\"n\":100}\n{\"n\":200}"), 1700000000_000000000, Intake{})
 	p, ok := errors.AsType[*panicerr.Error](err)

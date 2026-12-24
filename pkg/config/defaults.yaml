@@ -69,6 +69,9 @@
 #   max_body_size: 100mb             # Max HTTP request body size
 #   max_batch_size: 1000             # Max events per streaming batch
 #   max_line_bytes: 1048576          # Max bytes per single line in streaming ingest (1 MiB)
+#   max_buffer_bytes: 0              # Max combined ingest buffer memory across all indexes (0 = auto: 15% of effective memory)
+#   buffer_wait_timeout: 5s          # Max wait for ingest buffer headroom before 429 (0 = reject immediately)
+#   max_indexes: 0                   # Optional safety cap on total indexes (0 = unlimited)
 #   es_compat:
 #     enabled: true                  # Enable drop-in Elasticsearch shipper endpoints
 #     advertised_version: 8.15.0     # Version shown to Filebeat/Fluent Bit/Vector

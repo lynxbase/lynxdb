@@ -4,16 +4,19 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/lynxbase/lynxdb/pkg/colstore"
 	"github.com/lynxbase/lynxdb/pkg/event"
 	"github.com/lynxbase/lynxdb/pkg/ingest/limits"
 	"github.com/lynxbase/lynxdb/pkg/ingest/receiver/otlpcommon"
@@ -165,6 +168,18 @@ func (r *Receiver) handleLogs(w http.ResponseWriter, req *http.Request) {
 	}
 	if len(events) > 0 {
 		if err := r.submit(req.Context(), events); err != nil {
+			var bufFull *colstore.IngestBufferFullError
+			if errors.As(err, &bufFull) {
+				secs := max(1, int((bufFull.RetryAfter+time.Second-1)/time.Second))
+				w.Header().Set("Retry-After", strconv.Itoa(secs))
+				http.Error(w, err.Error(), http.StatusTooManyRequests)
+				return
+			}
+			if errors.Is(err, colstore.ErrIngestBufferFull) {
+				w.Header().Set("Retry-After", "1")
+				http.Error(w, err.Error(), http.StatusTooManyRequests)
+				return
+			}
 			w.Header().Set("Retry-After", "1")
 			http.Error(w, err.Error(), http.StatusServiceUnavailable)
 			return

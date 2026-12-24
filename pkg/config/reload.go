@@ -18,18 +18,21 @@ type ReloadChanges struct {
 // lifetime when it opens, the listeners their limits and handshake when they
 // are built, and the syslog receiver the ingest mode.
 var hotReloadableExactFields = map[string]struct{}{
-	"log_level":                 {},
-	"ingest.max_batch_size":     {},
-	"ingest.max_line_bytes":     {},
-	"ingest.es_compat.enabled":  {},
-	"ingest.splunk_hec.enabled": {},
-	"http.shutdown_timeout":     {},
-	"syslog.index":              {},
-	"syslog.sourcetype":         {},
-	"syslog.default_timezone":   {},
-	"syslog.default_hostname":   {},
-	"syslog.batch_size":         {},
-	"syslog.batch_timeout":      {},
+	"log_level":                  {},
+	"ingest.max_batch_size":      {},
+	"ingest.max_line_bytes":      {},
+	"ingest.max_buffer_bytes":    {},
+	"ingest.buffer_wait_timeout": {},
+	"ingest.max_indexes":         {},
+	"ingest.es_compat.enabled":   {},
+	"ingest.splunk_hec.enabled":  {},
+	"http.shutdown_timeout":      {},
+	"syslog.index":               {},
+	"syslog.sourcetype":          {},
+	"syslog.default_timezone":    {},
+	"syslog.default_hostname":    {},
+	"syslog.batch_size":          {},
+	"syslog.batch_timeout":       {},
 }
 
 var hotReloadablePrefixes = []string{

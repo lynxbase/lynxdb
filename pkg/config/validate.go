@@ -243,6 +243,15 @@ func (i *IngestConfig) validate() error {
 	if i.MaxLineBytes < 1024 {
 		return validationErr("ingest", "max_line_bytes", fmt.Sprintf("%d", i.MaxLineBytes), "must be at least 1024 bytes")
 	}
+	if i.MaxBufferBytes < 0 {
+		return validationErr("ingest", "max_buffer_bytes", i.MaxBufferBytes.String(), "must not be negative (0 = automatic)")
+	}
+	if i.BufferWaitTimeout < 0 {
+		return validationErr("ingest", "buffer_wait_timeout", i.BufferWaitTimeout.String(), "must not be negative (0 = reject immediately)")
+	}
+	if i.MaxIndexes < 0 {
+		return validationErr("ingest", "max_indexes", fmt.Sprintf("%d", i.MaxIndexes), "must not be negative (0 = unlimited)")
+	}
 	if i.Limits.MaxCompressedBodyBytes < 1*KB {
 		return validationErr("ingest", "limits.max_compressed_body_bytes", i.Limits.MaxCompressedBodyBytes.String(), "must be at least 1kb")
 	}

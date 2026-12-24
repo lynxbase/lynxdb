@@ -110,7 +110,17 @@ type Config struct {
 	// Query) to the process effective memory limit. Nil leaves standalone
 	// callers without server-wide pool accounting.
 	RootPool *mem.RootPool
-	Logger   *slog.Logger
+	// IngestBufferWaitTimeout bounds how long ingest waits when RootPool.Ingest
+	// is full. Zero uses colstore.DefaultIngestBufferWaitTimeout (5s); a
+	// negative value rejects immediately.
+	IngestBufferWaitTimeout time.Duration
+	// IngestBudgetObserver optionally receives ingest buffer wait and
+	// rejection observations.
+	IngestBudgetObserver colstore.IngestBudgetObserver
+	// MaxIndexes optionally caps the number of indexes in the database;
+	// zero leaves index count unlimited.
+	MaxIndexes int
+	Logger     *slog.Logger
 }
 
 // ErrTooManyQueries reports a query refused because MaxConcurrent queries
@@ -123,6 +133,7 @@ type DB struct {
 	core *columnar.DB
 	log  *slog.Logger
 
+	ingestBudget  *colstore.IngestBudget
 	scheduler     AdmissionScheduler
 	fastScheduler *FairQueueScheduler
 	resultCache   *exec.ResultCache
@@ -159,19 +170,29 @@ func Open(cfg Config) (*DB, error) {
 	}
 	db := &DB{cfg: cfg, log: cfg.Logger, stop: make(chan struct{})}
 	var cachePool *mem.BytePool
+	var ingestBudget *colstore.IngestBudget
 	if cfg.RootPool != nil {
 		cachePool = cfg.RootPool.Cache
+		if cfg.RootPool.Ingest != nil {
+			ingestBudget = colstore.NewIngestBudget(colstore.IngestBudgetConfig{
+				Pool:        cfg.RootPool.Ingest,
+				WaitTimeout: cfg.IngestBufferWaitTimeout,
+				Observer:    cfg.IngestBudgetObserver,
+			})
+		}
 	}
+	db.ingestBudget = ingestBudget
 	db.resultCache = exec.NewResultCache(cfg.ResultCacheBytes, cachePool)
 	if cachePool != nil {
 		cachePool.SetEvictor(mem.ChainEvictor(cachePool.Evictor(), db.resultCache))
 	}
-	core, err := columnar.Open(columnar.Config{Dir: cfg.Dir, Retention: cfg.Retention, OnDamagedIndex: func(name string, err error) {
+	core, err := columnar.Open(columnar.Config{Dir: cfg.Dir, Retention: cfg.Retention, MaxIndexes: cfg.MaxIndexes, OnDamagedIndex: func(name string, err error) {
 		cfg.Logger.Error("index unavailable at startup", "index", name, "error", err)
 	}, Store: colstore.StoreOptions{
 		WriteObserver: cfg.WriteObserver,
 		OnDiskFull:    db.noteFull,
 		OnPartRetire:  db.resultCache.InvalidatePart,
+		IngestBudget:  ingestBudget,
 		DataDir:       cfg.DataDir,
 		MergeMemory:   cfg.MergeMemory,
 		TimeFields:    cfg.TimeFields,
@@ -227,16 +248,28 @@ func Open(cfg Config) (*DB, error) {
 // object is rejected. An event whose partition the retention would drop at
 // once is not stored and counts as expired.
 func (db *DB) AppendObjects(index string, ndjson []byte) (colstore.Appended, error) {
-	return db.appendRows(index, ndjson, colstore.Intake{})
+	return db.appendRows(context.Background(), index, ndjson, colstore.Intake{})
+}
+
+// AppendObjectsContext is AppendObjects honoring ctx cancellation while
+// waiting for shared ingest buffer headroom.
+func (db *DB) AppendObjectsContext(ctx context.Context, index string, ndjson []byte) (colstore.Appended, error) {
+	return db.appendRows(ctx, index, ndjson, colstore.Intake{})
 }
 
 // AppendLines is AppendObjects that keeps a line that is not a JSON object
 // as an event holding the text in _raw.
 func (db *DB) AppendLines(index string, lines []byte) (colstore.Appended, error) {
-	return db.appendRows(index, lines, colstore.Intake{Text: true})
+	return db.appendRows(context.Background(), index, lines, colstore.Intake{Text: true})
 }
 
-func (db *DB) appendRows(index string, lines []byte, in colstore.Intake) (colstore.Appended, error) {
+// AppendLinesContext is AppendLines honoring ctx cancellation while waiting
+// for shared ingest buffer headroom.
+func (db *DB) AppendLinesContext(ctx context.Context, index string, lines []byte) (colstore.Appended, error) {
+	return db.appendRows(ctx, index, lines, colstore.Intake{Text: true})
+}
+
+func (db *DB) appendRows(ctx context.Context, index string, lines []byte, in colstore.Intake) (colstore.Appended, error) {
 	if index == "" {
 		index = DefaultSource
 	}
@@ -245,7 +278,7 @@ func (db *DB) appendRows(index string, lines []byte, in colstore.Intake) (colsto
 		db.core.RecordIngest(index, done.IngestTotals(len(lines)))
 		return done, ErrLowSpace
 	}
-	done, err := db.core.AppendRows(index, lines, in)
+	done, err := db.core.AppendRowsContext(ctx, index, lines, in)
 	if err != nil {
 		panicerr.ReportAll(db.log, "ingest panicked", err, "index", index)
 	}
@@ -254,6 +287,21 @@ func (db *DB) appendRows(index string, lines []byte, in colstore.Intake) (colsto
 	}
 
 	return done, db.writeError(err)
+}
+
+// IngestBudget returns the shared ingest buffer budget, or nil when RootPool
+// is not configured.
+func (db *DB) IngestBudget() *colstore.IngestBudget { return db.ingestBudget }
+
+// SetIngestBufferWaitTimeout updates the maximum wait when the shared ingest
+// buffer pool is full. Values <= 0 reject immediately.
+func (db *DB) SetIngestBufferWaitTimeout(d time.Duration) {
+	db.ingestBudget.SetWaitTimeout(d)
+}
+
+// SetMaxIndexes updates the maximum allowed index count (0 = unlimited).
+func (db *DB) SetMaxIndexes(limit int) {
+	db.core.SetMaxIndexes(limit)
 }
 
 // RecordRefused counts events a receiver refused before appending to an existing index.

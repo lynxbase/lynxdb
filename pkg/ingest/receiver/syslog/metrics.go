@@ -12,6 +12,9 @@ type Metrics struct {
 	ObserveBatch func(elapsed time.Duration)
 	// RecordRefused counts messages discarded before reaching the sink.
 	RecordRefused func(index string, count int)
+	// RecordDroppedRecords forwards dropped record counts to the server-wide
+	// lynxdb_ingest_dropped_records_total counter.
+	RecordDroppedRecords func(source, reason string, count int)
 
 	received          *prometheus.CounterVec
 	dropped           *prometheus.CounterVec
@@ -52,8 +55,16 @@ func (m *Metrics) IncReceived(transport, dialect string) {
 }
 
 func (m *Metrics) IncDropped(transport, reason string) {
-	if m != nil {
-		m.dropped.WithLabelValues(transport, reason).Inc()
+	m.AddDropped(transport, reason, 1)
+}
+
+func (m *Metrics) AddDropped(transport, reason string, count int) {
+	if m == nil || count <= 0 {
+		return
+	}
+	m.dropped.WithLabelValues(transport, reason).Add(float64(count))
+	if m.RecordDroppedRecords != nil {
+		m.RecordDroppedRecords("syslog", reason, count)
 	}
 }
 

@@ -187,7 +187,7 @@ func TestInterruptedBufferSortCannotPublishPartialRows(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Remove one column's values so copying and sorting both panic.
-	s.shards[0].batch.Times = nil
+	s.loadShards()[0].batch.Times = nil
 	func() {
 		defer func() {
 			if recover() == nil {

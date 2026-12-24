@@ -5,6 +5,7 @@ import (
 	"net"
 	"time"
 
+	"github.com/lynxbase/lynxdb/pkg/colstore"
 	"github.com/lynxbase/lynxdb/pkg/event"
 )
 
@@ -19,7 +20,7 @@ func (r *Receiver) serveUDP(conn net.PacketConn) error {
 			return
 		}
 		if err := r.processBatch("udp", batch); err != nil {
-			r.metrics.IncDropped("udp", dropReason(err))
+			r.metrics.AddDropped("udp", dropReason(err), len(batch))
 			r.logger.Warn("syslog UDP ingest failed", "error", err, "batch_size", len(batch))
 		}
 		batch = batch[:0]
@@ -82,6 +83,9 @@ func (r *Receiver) serveUDP(conn net.PacketConn) error {
 func dropReason(err error) string {
 	if errors.Is(err, errFrameTooLarge) {
 		return "toolarge"
+	}
+	if errors.Is(err, colstore.ErrIngestBufferFull) {
+		return "buffer_full"
 	}
 	return "backpressure"
 }

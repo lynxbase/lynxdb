@@ -438,6 +438,21 @@ func (p *BytePool) TryReserve(bytes int64) bool {
 	return p.tryReserveSlow(bytes)
 }
 
+// TryReserveUsed is TryReserve that also returns the post-reservation usage
+// directly from the fast-path register without a second atomic load on p.used.
+func (p *BytePool) TryReserveUsed(bytes int64) (int64, bool) {
+	if p == nil || bytes <= 0 {
+		return p.Used(), true
+	}
+	if cur := p.used.Load(); uint64(cur)+uint64(bytes) <= uint64(min(p.fastLimit.Load(), p.peak.Load())) && p.used.CompareAndSwap(cur, cur+bytes) {
+		return cur + bytes, true
+	}
+	if p.tryReserveSlow(bytes) {
+		return p.used.Load(), true
+	}
+	return 0, false
+}
+
 //go:noinline
 func (p *BytePool) tryReserveSlow(bytes int64) bool {
 	if p.borrower.Load() != nil {
@@ -795,6 +810,25 @@ func (r *RootPool) Used() int64 {
 		return 0
 	}
 	return r.Ingest.Used() + r.Merge.Used() + r.Cache.Used() + r.Query.Used()
+}
+
+// ConfigureIngestLimit applies ingest.max_buffer_bytes to r.Ingest. When
+// maxBufferBytes > 0, r.Ingest uses that explicit ceiling. When
+// maxBufferBytes <= 0, r.Ingest reverts to its auto-sized 15% share of
+// r.EffectiveLimit.
+func (r *RootPool) ConfigureIngestLimit(maxBufferBytes int64) {
+	if r == nil || r.Ingest == nil {
+		return
+	}
+	if maxBufferBytes > 0 {
+		r.Ingest.SetFixedLimit(maxBufferBytes)
+		return
+	}
+	var autoLimit int64
+	if r.EffectiveLimit > 0 {
+		autoLimit = pctOf(r.EffectiveLimit, DefaultIngestPoolPct)
+	}
+	r.Ingest.SetLimit(autoLimit)
 }
 
 // ConfigureQueryLimit applies query.max_total_memory to r.Query. When

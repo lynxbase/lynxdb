@@ -15,8 +15,10 @@ import (
 	"time"
 
 	"github.com/lynxbase/lynxdb/pkg/auth"
+	"github.com/lynxbase/lynxdb/pkg/colstore"
 	"github.com/lynxbase/lynxdb/pkg/config"
 	"github.com/lynxbase/lynxdb/pkg/database"
+	"github.com/lynxbase/lynxdb/pkg/engine/columnar"
 	"github.com/lynxbase/lynxdb/pkg/ingest/limits"
 )
 
@@ -361,7 +363,7 @@ func (s *Server) handleESBulk(w http.ResponseWriter, r *http.Request) {
 	appended := 0
 	for i, index := range order {
 		d := byIndex[index]
-		done, err := s.db.AppendLines(index, d.docs)
+		done, err := s.db.AppendLinesContext(r.Context(), index, d.docs)
 		s.promMetrics.recordProtocol("bulk", done.IngestTotals(len(d.docs)))
 		if err == nil {
 			appended += len(d.items)
@@ -369,6 +371,19 @@ func (s *Server) handleESBulk(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		s.promMetrics.RecordIngestError()
+		if errors.Is(err, colstore.ErrIngestBufferFull) || errors.Is(err, columnar.ErrMaxIndexes) {
+			for _, pending := range order[i+1:] {
+				refused[pending] += len(byIndex[pending].items)
+			}
+			if errors.Is(err, colstore.ErrIngestBufferFull) {
+				w.Header().Set("Retry-After", ingestRetryAfterHeader(err))
+			}
+			respondESError(w, http.StatusTooManyRequests, "es_rejected_execution_exception", err.Error())
+			for _, p := range d.items {
+				s.recordESBulkItem(p.action, "rejected")
+			}
+			return
+		}
 		if appended == 0 || errors.Is(err, database.ErrLowSpace) {
 			for _, pending := range order[i+1:] {
 				refused[pending] += len(byIndex[pending].items)
@@ -517,10 +532,17 @@ func (s *Server) handleESIndexDoc(w http.ResponseWriter, r *http.Request) {
 	}
 	line.WriteByte('\n')
 
-	done, err := s.db.AppendLines(indexName, line.Bytes())
+	done, err := s.db.AppendLinesContext(r.Context(), indexName, line.Bytes())
 	s.promMetrics.recordProtocol("bulk", done.IngestTotals(line.Len()))
 	if err != nil {
 		s.promMetrics.RecordIngestError()
+		if errors.Is(err, colstore.ErrIngestBufferFull) || errors.Is(err, columnar.ErrMaxIndexes) {
+			if errors.Is(err, colstore.ErrIngestBufferFull) {
+				w.Header().Set("Retry-After", ingestRetryAfterHeader(err))
+			}
+			respondESError(w, http.StatusTooManyRequests, "es_rejected_execution_exception", err.Error())
+			return
+		}
 		respondIngestError(w, err)
 		return
 	}

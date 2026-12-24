@@ -3,6 +3,7 @@ package otlpgrpc
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/lynxbase/lynxdb/internal/panicerr"
+	"github.com/lynxbase/lynxdb/pkg/colstore"
 	"github.com/lynxbase/lynxdb/pkg/event"
 	"github.com/lynxbase/lynxdb/pkg/ingest/receiver/otlpcommon"
 	logscollector "go.opentelemetry.io/proto/otlp/collector/logs/v1"
@@ -182,6 +184,9 @@ func (s *logsService) Export(ctx context.Context, req *logscollector.ExportLogsS
 		if err := s.receiver.submit(ctx, events); err != nil {
 			if _, ok := status.FromError(err); ok {
 				return nil, err
+			}
+			if errors.Is(err, colstore.ErrIngestBufferFull) {
+				return nil, status.Error(codes.ResourceExhausted, err.Error())
 			}
 			return nil, status.Error(codes.Internal, err.Error())
 		}

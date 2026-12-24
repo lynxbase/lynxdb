@@ -51,9 +51,9 @@ func (s *Store) StatsSnapshot() (*Snapshot, EventRange) {
 	for _, rec := range s.reading {
 		events.add(rec.events)
 	}
-	disk := s.pinShards()
-	for i := range s.shards {
-		sh := &s.shards[i]
+	shards := s.loadShards()
+	disk := s.pinShards(shards)
+	for _, sh := range shards {
 		events.add(sh.events)
 		sh.mu.Unlock()
 	}
@@ -62,9 +62,9 @@ func (s *Store) StatsSnapshot() (*Snapshot, EventRange) {
 
 // pinShards pins the disk version while all append shards are stable. The
 // caller holds takeMu and unlocks each shard once its rows have been captured.
-func (s *Store) pinShards() *Snapshot {
-	for i := range s.shards {
-		s.shards[i].mu.Lock()
+func (s *Store) pinShards(shards []*appendShard) *Snapshot {
+	for _, sh := range shards {
+		sh.mu.Lock()
 	}
 	return s.Table().Snapshot()
 }
@@ -236,8 +236,8 @@ func (s *Store) discardViews() {
 	for _, rec := range s.reading {
 		rec.view = nil
 	}
-	for i := range s.shards {
-		s.shards[i].view = batchView{}
+	for _, sh := range s.loadShards() {
+		sh.view = batchView{}
 	}
 }
 
@@ -263,20 +263,21 @@ func (s *Store) pinBuffers(ctx context.Context) (*Snapshot, []readBlock, error) 
 		}
 		blocks = append(blocks, rec.view...)
 	}
-	disk := s.pinShards()
+	shards := s.loadShards()
+	disk := s.pinShards(shards)
 	i := 0
 	defer func() {
-		if i < len(s.shards) {
+		if i < len(shards) {
 			// A panic interrupted the in-place extension of this view.
-			s.shards[i].view = batchView{}
-			for ; i < len(s.shards); i++ {
-				s.shards[i].mu.Unlock()
+			shards[i].view = batchView{}
+			for ; i < len(shards); i++ {
+				shards[i].mu.Unlock()
 			}
 			disk.Release()
 		}
 	}()
-	for ; i < len(s.shards); i++ {
-		sh := &s.shards[i]
+	for ; i < len(shards); i++ {
+		sh := shards[i]
 		if sh.batch != nil {
 			sh.view.extend(s, sh.batch)
 			blocks = append(blocks, sh.view.blocks...)

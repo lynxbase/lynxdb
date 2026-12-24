@@ -190,7 +190,7 @@ func (s *Server) respondIndexError(w http.ResponseWriter, index, op string, err 
 		respondError(w, ErrCodeValidationError, http.StatusBadRequest, err.Error())
 	case errors.Is(err, columnar.ErrSettingsConflict):
 		respondError(w, ErrCodeConflict, http.StatusConflict, err.Error(), WithSuggestion("Use PATCH to change retention. Other settings require a new index."))
-	case errors.Is(err, database.ErrLowSpace):
+	case errors.Is(err, database.ErrLowSpace), errors.Is(err, columnar.ErrMaxIndexes):
 		respondIngestError(w, err)
 	case errors.Is(err, columnar.ErrClosed), errors.Is(err, colstore.ErrClosed):
 		w.Header().Set("Retry-After", "5")

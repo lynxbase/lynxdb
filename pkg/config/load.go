@@ -619,6 +619,39 @@ var envBindings = []envBinding{
 			return nil
 		},
 		func(c *Config) string { return strconv.Itoa(c.Ingest.MaxLineBytes) }},
+	{LYNXDB_INGEST_MAX_BUFFER_BYTES, "ingest.max_buffer_bytes",
+		func(c *Config, v string) error {
+			b, err := ParseByteSize(v)
+			if err != nil {
+				return err
+			}
+			c.Ingest.MaxBufferBytes = b
+
+			return nil
+		},
+		func(c *Config) string { return c.Ingest.MaxBufferBytes.String() }},
+	{LYNXDB_INGEST_BUFFER_WAIT_TIMEOUT, "ingest.buffer_wait_timeout",
+		func(c *Config, v string) error {
+			d, err := ParseDuration(v)
+			if err != nil {
+				return err
+			}
+			c.Ingest.BufferWaitTimeout = d
+
+			return nil
+		},
+		func(c *Config) string { return c.Ingest.BufferWaitTimeout.String() }},
+	{LYNXDB_INGEST_MAX_INDEXES, "ingest.max_indexes",
+		func(c *Config, v string) error {
+			n, err := strconv.Atoi(v)
+			if err != nil {
+				return err
+			}
+			c.Ingest.MaxIndexes = n
+
+			return nil
+		},
+		func(c *Config) string { return strconv.Itoa(c.Ingest.MaxIndexes) }},
 	{LYNXDB_INGEST_ES_COMPAT_ENABLED, "ingest.es_compat.enabled",
 		func(c *Config, v string) error {
 			b, err := strconv.ParseBool(v)

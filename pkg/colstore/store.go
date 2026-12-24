@@ -92,6 +92,13 @@ type StoreOptions struct {
 	// OnPartRetire, when set, is called with the CacheID of each committed
 	// part retired by compaction, retention, or store close.
 	OnPartRetire func(cacheID uint64)
+	// IngestBudget coordinates buffered, unwritten, in-flight, and spare
+	// ingest memory across stores under a shared mem.BytePool. Nil keeps
+	// per-store BufferBytes enforcement only.
+	IngestBudget *IngestBudget
+	// StoreID identifies this store (typically the index name) for
+	// IngestBudget diagnostics.
+	StoreID string
 }
 
 const (
@@ -142,24 +149,29 @@ type Store struct {
 	dropping sync.Mutex
 	merges   sync.WaitGroup
 
-	// shards are the buffers Append fills, each behind its own lock.
-	shards   []appendShard
-	next     atomic.Uint32
-	flushing chan struct{}
+	// shards are the buffers Append fills, allocated lazily up to maxShards
+	// as concurrency demands, each behind its own lock.
+	maxShards int
+	shardsMu  sync.Mutex // guards growing shards; lock order: takeMu -> shardsMu -> sh.mu
+	shards    atomic.Pointer[shardTable]
+	next      atomic.Uint32
+	flushing  chan struct{}
 	// appending is held shared by every call of Append while it runs.
 	appending sync.RWMutex
 	// flushWrites counts the flushes of the buffers that are writing, and
 	// due the runs in the table that merges are to take.
 	flushWrites atomic.Int32
 	due         atomic.Int32
-	// full asks the flusher to write buffers that hold their budget.
-	// roomWait tells the callers of Append that wait for room that the
-	// buffers were taken or that a flush ended; flushErr is the error of the
-	// first flush of the buffers whose rows are not durable.
-	full     chan struct{}
-	roomMu   sync.Mutex
-	roomWait *sync.Cond
-	flushErr error
+	// full asks the flusher to write buffers that hold their budget or were
+	// selected by shared IngestBudget pressure. roomCh broadcasts to callers
+	// waiting for room when buffers are taken, a flush ends, or the store
+	// closes; flushErr is the error of the first flush whose rows are not
+	// durable.
+	full          chan struct{}
+	pressureFlush atomic.Bool
+	roomMu        sync.Mutex
+	roomCh        chan struct{}
+	flushErr      error
 	// A panic in the in-place sort can leave different columns in
 	// different row orders. Never read or retry that batch as intact.
 	sortErr atomic.Pointer[error]
@@ -173,17 +185,18 @@ type Store struct {
 	// flushes left for the next one, under it and gets the next number.
 	// buffered counts the input bytes in the buffers and in unwritten, and
 	// inflight those that flushes write.
-	slots          chan struct{}
-	launched       atomic.Int32
-	loopFlushes    sync.WaitGroup
-	takeMu         sync.Mutex
-	flushSeq       uint64
-	reading        []*flushRecord // taken batches not yet published as disk parts, under takeMu
-	unwritten      []*shred.Batch
-	unwrittenBytes int64
-	unwrittenSeqs  []uint64
-	buffered       atomic.Int64
-	inflight       atomic.Int64
+	slots             chan struct{}
+	launched          atomic.Int32
+	loopFlushes       sync.WaitGroup
+	takeMu            sync.Mutex
+	flushSeq          uint64
+	reading           []*flushRecord // taken batches not yet published as disk parts, under takeMu
+	unwritten         []*shred.Batch
+	unwrittenBytes    int64
+	unwrittenReserved int64
+	unwrittenSeqs     []uint64
+	buffered          atomic.Int64
+	inflight          atomic.Int64
 	// pending holds the flushes, by number, from the first whose rows are
 	// not durable yet; pendingMu guards it and ended tells of a flush that
 	// ended.
@@ -209,10 +222,14 @@ type Store struct {
 	// loads counts the calls of Load under way, which Close waits for.
 	loads sync.WaitGroup
 
-	// closed is set when Close begins; closing runs it once.
-	closed   atomic.Bool
-	closing  sync.Once
-	closeErr error
+	// closed is set when Close begins; closing runs it once. closingCh is
+	// closed as soon as Close begins so blocked AppendRowsContext callers
+	// unblock immediately instead of stalling Close.
+	closed          atomic.Bool
+	closingCh       chan struct{}
+	closeNotifyOnce sync.Once
+	closing         sync.Once
+	closeErr        error
 
 	mu   sync.Mutex
 	idle *sync.Cond
@@ -307,17 +324,18 @@ func OpenStore(path string, opts StoreOptions) (*Store, error) {
 	s := &Store{
 		dir: dir, opts: opts,
 		wake: make(chan struct{}, 1), done: make(chan struct{}), stopped: make(chan struct{}),
-		cores: make(chan struct{}, runtime.GOMAXPROCS(0)),
+		cores:     make(chan struct{}, runtime.GOMAXPROCS(0)),
+		maxShards: max(1, runtime.GOMAXPROCS(0)),
+		roomCh:    make(chan struct{}),
+		closingCh: make(chan struct{}),
 	}
 	s.mergeCtx, s.stopMerges = context.WithCancel(context.Background())
 	s.rewriteWaiter.wake = s.kick
 	s.idle = sync.NewCond(&s.mu)
 	s.busy = map[uint64]int64{}
 	s.arrived = map[int64]int64{}
-	s.shards = make([]appendShard, runtime.GOMAXPROCS(0))
 	s.countRuns()
 	s.synced = sync.NewCond(&s.syncMu)
-	s.roomWait = sync.NewCond(&s.roomMu)
 	s.ended = sync.NewCond(&s.pendingMu)
 	s.slots = make(chan struct{}, flushSlots)
 	s.full = make(chan struct{}, 1)
@@ -397,6 +415,8 @@ func (s *Store) Delete(detach func() error) (events uint64, bytes int64, err err
 func (s *Store) close(discard bool) error {
 	s.closing.Do(func() {
 		s.closed.Store(true)
+		s.closeNotifyOnce.Do(func() { close(s.closingCh) })
+		s.broadcastRoom()
 		s.stopMerges()
 		s.appending.Lock()
 		//nolint:staticcheck // The lock is taken only to wait for the calls of Append under way.
@@ -413,6 +433,7 @@ func (s *Store) close(discard bool) error {
 			}
 			s.syncMu.Unlock()
 			<-s.stopped
+			s.releaseAllBuffers()
 			s.closeErr = s.dir.Close()
 			return
 		}
@@ -427,6 +448,7 @@ func (s *Store) close(discard bool) error {
 			syncErr = fmt.Errorf("dropped %d buffered events on close: %w", dropped, syncErr)
 		}
 		<-s.stopped
+		s.releaseAllBuffers()
 		s.mu.Lock()
 		err := s.mergeError()
 		s.mu.Unlock()
@@ -438,18 +460,109 @@ func (s *Store) close(discard bool) error {
 	return s.closeErr
 }
 
+// releaseAllBuffers unwinds any buffered, unwritten, spare, or cut batch
+// reservations held in IngestBudget when the store closes or is deleted.
+func (s *Store) releaseAllBuffers() {
+	var release int64
+	s.takeMu.Lock()
+	release += s.unwrittenReserved
+	s.unwrittenReserved = 0
+	s.unwrittenBytes = 0
+	for i, b := range s.unwritten {
+		shred.Put(b)
+		s.unwritten[i] = nil
+	}
+	s.unwritten = nil
+	s.unwrittenSeqs = nil
+	for _, sh := range s.loadShards() {
+		sh.mu.Lock()
+		release += sh.reserved
+		sh.reserved = 0
+		sh.buffered = 0
+		sh.since = time.Time{}
+		if sh.batch != nil {
+			shred.Put(sh.batch)
+			sh.batch = nil
+		}
+		sh.mu.Unlock()
+	}
+	s.takeMu.Unlock()
+	s.buffered.Store(0)
+	s.opts.IngestBudget.Release(release)
+	s.spare.discard(s.opts.IngestBudget)
+	s.cut.discard(s.opts.IngestBudget)
+}
+
+type shardTable struct {
+	list []*appendShard
+}
+
 // appendShard is one buffer of Append; since is when its oldest unwritten
 // row arrived, and sizes what the columns of the last batch written from it
 // held, for the next to reserve.
 type appendShard struct {
 	mu       sync.Mutex
 	batch    *shred.Batch
-	buffered int // input bytes in batch
+	buffered int   // input bytes in batch
+	reserved int64 // bytes reserved in IngestBudget for this shard's buffered rows
 	since    time.Time
 	errs     []shred.LineError
 	sizes    []shred.ColumnSize
 	view     batchView
 	events   EventRange
+}
+
+func (s *Store) loadShards() []*appendShard {
+	if tbl := s.shards.Load(); tbl != nil {
+		return tbl.list
+	}
+	return nil
+}
+
+func (s *Store) acquireShard() *appendShard {
+	if tbl := s.shards.Load(); tbl != nil {
+		for _, sh := range tbl.list {
+			if sh.mu.TryLock() {
+				return sh
+			}
+		}
+		if len(tbl.list) >= s.maxShards {
+			sh := tbl.list[int(s.next.Add(1))%len(tbl.list)]
+			sh.mu.Lock()
+			return sh
+		}
+	}
+	return s.acquireShardSlow()
+}
+
+//go:noinline
+func (s *Store) acquireShardSlow() *appendShard {
+	s.shardsMu.Lock()
+	tbl := s.shards.Load()
+	var cur []*appendShard
+	if tbl != nil {
+		cur = tbl.list
+		for _, sh := range cur {
+			if sh.mu.TryLock() {
+				s.shardsMu.Unlock()
+				return sh
+			}
+		}
+	}
+	if len(cur) < s.maxShards {
+		sh := &appendShard{}
+		sh.mu.Lock()
+		next := make([]*appendShard, len(cur)+1)
+		copy(next, cur)
+		next[len(cur)] = sh
+		s.shards.Store(&shardTable{list: next})
+		s.shardsMu.Unlock()
+		return sh
+	}
+	s.shardsMu.Unlock()
+	sh := cur[int(s.next.Add(1))%len(cur)]
+	sh.mu.Lock()
+	return sh
 }
 
 // appendPiece is the most input Append shreds before it looks at the
@@ -520,6 +633,12 @@ func (o *StoreOptions) FirstRow(lines []byte, at int64, in Intake) ([]byte, Appe
 // carries none. ReadSnapshot sees the rows on return. Sync, the flush interval
 // or a full buffer makes them durable. Concurrent calls are safe.
 func (s *Store) AppendRows(lines []byte, at int64, in Intake) (done Appended, err error) {
+	return s.AppendRowsContext(context.Background(), lines, at, in)
+}
+
+// AppendRowsContext is AppendRows honoring ctx cancellation while waiting for
+// buffer room or shared IngestBudget headroom.
+func (s *Store) AppendRowsContext(ctx context.Context, lines []byte, at int64, in Intake) (done Appended, err error) {
 	// A single request can span several pieces. Only the interrupted
 	// piece and the lines that follow it still need to be sent.
 	defer func() {
@@ -541,27 +660,46 @@ func (s *Store) AppendRows(lines []byte, at int64, in Intake) (done Appended, er
 		return done, *failure
 	}
 	how := shred.Intake{Text: in.Text, Since: s.opts.partitionStart(in.Since)}
+	budget := s.opts.IngestBudget
 	for len(lines) > 0 {
 		// Full buffers, or rows that a failed flush left, are written
 		// before more lines are taken, so that a caller told of a failure
 		// can send all again.
 		room := s.room()
 		if room <= 0 {
-			if err := s.makeRoom(); err != nil {
+			if err := s.makeRoom(ctx); err != nil {
 				done.Unprocessed = UnprocessedLines(lines)
 				return done, err
 			}
 
 			continue
 		}
+		maxPiece := int64(appendPiece)
+		if budget != nil {
+			if lim := budget.Limit(); lim > 0 {
+				maxPiece = min(maxPiece, max(int64(1), lim/(2*ingestMemoryFactor)))
+			}
+		}
 		piece := lines
-		if at := int(min(room, appendPiece)); len(piece) > at {
+		if at := int(min(room, maxPiece)); len(piece) > at {
 			// The buffers take whole lines, so the cut moves to a line end.
 			if nl := bytes.IndexByte(piece[at:], '\n'); nl >= 0 {
 				piece = piece[:at+nl+1]
 			}
 		}
-		taken := s.appendPiece(piece, at, how)
+		var cost int64
+		if budget != nil {
+			cost = estimateIngestBytes(len(piece))
+			var stopCh <-chan struct{}
+			if done.Rows == 0 && done.Rejected == 0 && done.Expired == 0 {
+				stopCh = s.closingCh
+			}
+			if err := budget.reserve(ctx, stopCh, s.opts.StoreID, cost); err != nil {
+				done.Unprocessed = UnprocessedLines(lines)
+				return done, err
+			}
+		}
+		taken := s.appendPiece(piece, at, how, cost)
 		done.Rows += taken.Rows
 		done.Rejected += taken.Rejected
 		done.Expired += taken.Expired
@@ -591,6 +729,33 @@ func (o *StoreOptions) partitionStart(t int64) int64 {
 	return start
 }
 
+// BufferedBytes returns the raw input bytes currently held in append shards
+// and failed-flush retry buffers without locking shards.
+func (s *Store) BufferedBytes() int64 { return s.buffered.Load() }
+
+// InFlightBytes returns the raw input bytes currently being sorted and written
+// by active flushes.
+func (s *Store) InFlightBytes() int64 { return s.inflight.Load() }
+
+// SpareBytes returns the bytes currently reserved in IngestBudget for retained
+// idle spare and cut batches on this store.
+func (s *Store) SpareBytes() int64 { return s.spare.bytes.Load() + s.cut.bytes.Load() }
+
+// AskFlush triggers an asynchronous flush of this store's buffered rows even
+// when they are below the store's own BufferBytes threshold, used by shared
+// IngestBudget pressure relief.
+func (s *Store) AskFlush() {
+	s.pressureFlush.Store(true)
+	s.askFlush()
+}
+
+// DropSpareNow immediately drops retained idle spare and cut batches so Go's
+// GC can reclaim their backing slabs without pinning them in sync.Pool, and
+// returns the bytes released from IngestBudget.
+func (s *Store) DropSpareNow() int64 {
+	return s.spare.discard(s.opts.IngestBudget) + s.cut.discard(s.opts.IngestBudget)
+}
+
 // askFlush has the flusher write the buffers that are full.
 func (s *Store) askFlush() {
 	select {
@@ -599,10 +764,29 @@ func (s *Store) askFlush() {
 	}
 }
 
+func (s *Store) broadcastRoom() {
+	s.roomMu.Lock()
+	close(s.roomCh)
+	s.roomCh = make(chan struct{})
+	s.roomMu.Unlock()
+}
+
+func (s *Store) effectiveBufferBytes() int64 {
+	budget := int64(s.opts.BufferBytes)
+	if b := s.opts.IngestBudget; b != nil {
+		if limit := b.Limit(); limit > 0 {
+			if capInput := max(int64(1), limit/(2*ingestMemoryFactor)); capInput < budget {
+				budget = capInput
+			}
+		}
+	}
+	return budget
+}
+
 // room returns the input the buffers take before Append waits: up to their
 // budget, and up to twice that together with the runs being written.
 func (s *Store) room() int64 {
-	budget, buffered := int64(s.opts.BufferBytes), s.buffered.Load()
+	budget, buffered := s.effectiveBufferBytes(), s.buffered.Load()
 
 	return min(budget-buffered, 2*budget-buffered-s.inflight.Load())
 }
@@ -610,7 +794,7 @@ func (s *Store) room() int64 {
 // flushDue reports whether the buffers are full: they hold their budget,
 // or half of it while the runs being written leave them no more room.
 func (s *Store) flushDue() bool {
-	budget, buffered := int64(s.opts.BufferBytes), s.buffered.Load()
+	budget, buffered := s.effectiveBufferBytes(), s.buffered.Load()
 
 	return buffered >= budget || buffered >= budget/2 && s.room() <= 0
 }
@@ -620,40 +804,81 @@ func (s *Store) flushDue() bool {
 // Rows that a flush could not write fill the buffers until one can: no more
 // are taken then, and the caller is told so that it can send its lines
 // again.
-func (s *Store) makeRoom() error {
-	s.roomMu.Lock()
-	defer s.roomMu.Unlock()
-	for s.room() <= 0 {
+func (s *Store) makeRoom(ctx context.Context) error {
+	var (
+		timer     *time.Timer
+		timeoutCh <-chan time.Time
+		start     time.Time
+	)
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
+	var ctxDone <-chan struct{}
+	if ctx != nil {
+		ctxDone = ctx.Done()
+	}
+	for {
+		s.roomMu.Lock()
+		if s.room() > 0 {
+			s.roomMu.Unlock()
+			if !start.IsZero() && s.opts.IngestBudget != nil {
+				s.opts.IngestBudget.recordWait(time.Since(start))
+			}
+			return nil
+		}
 		if s.flushDue() {
 			s.askFlush()
 		}
 		if s.flushErr != nil {
-			return s.flushErr
+			err := s.flushErr
+			s.roomMu.Unlock()
+			return err
 		}
-		s.roomWait.Wait()
-	}
+		ch := s.roomCh
+		s.roomMu.Unlock()
 
-	return nil
+		if ctx != nil && ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if start.IsZero() {
+			start = time.Now()
+		}
+		if timer == nil {
+			if b := s.opts.IngestBudget; b != nil {
+				wt := b.WaitTimeout()
+				if wt <= 0 {
+					b.recordReject("buffer_full")
+					return b.fullError(0)
+				}
+				timer = time.NewTimer(wt)
+				timeoutCh = timer.C
+			}
+		}
+		select {
+		case <-ch:
+		case <-ctxDone:
+			if s.opts.IngestBudget != nil {
+				s.opts.IngestBudget.recordWait(time.Since(start))
+			}
+			return ctx.Err()
+		case <-timeoutCh:
+			if b := s.opts.IngestBudget; b != nil {
+				b.recordWait(time.Since(start))
+				b.recordReject("buffer_full")
+				return b.fullError(0)
+			}
+			return ErrIngestBufferFull
+		}
+	}
 }
 
-func (s *Store) appendPiece(lines []byte, at int64, in shred.Intake) Appended {
-	var sh *appendShard
-	// The first free buffer in a fixed order, so that a light load fills
-	// one buffer and not all of them.
-	for i := range s.shards {
-		if s.shards[i].mu.TryLock() {
-			sh = &s.shards[i]
-
-			break
-		}
-	}
-	if sh == nil {
-		sh = &s.shards[int(s.next.Add(1))%len(s.shards)]
-		sh.mu.Lock()
-	}
+func (s *Store) appendPiece(lines []byte, at int64, in shred.Intake, cost int64) Appended {
+	sh := s.acquireShard()
 	defer sh.mu.Unlock()
 	if sh.batch == nil {
-		sh.batch = s.spare.take(s.shredOptions())
+		sh.batch = s.spare.take(s.shredOptions(), s.opts.IngestBudget)
 		sh.batch.Reserve(sh.sizes)
 	}
 	before, size := sh.batch.Rows, sh.batch.Bytes
@@ -666,6 +891,7 @@ func (s *Store) appendPiece(lines []byte, at int64, in shred.Intake) Appended {
 			sh.batch.CopyRows(kept, 0, before)
 			kept.Bytes = size
 			sh.batch = kept
+			s.opts.IngestBudget.Release(cost)
 		}
 	}()
 	var expired int
@@ -677,10 +903,21 @@ func (s *Store) appendPiece(lines []byte, at int64, in shred.Intake) Appended {
 	sh.events.addTimes(sh.batch.Times[before:])
 	sh.events.Bytes = int64(sh.batch.Bytes)
 	sh.buffered += len(lines)
+	added := int64(sh.batch.Rows - before)
+	if added > 0 {
+		sh.reserved += cost
+	} else if cost > 0 {
+		s.opts.IngestBudget.Release(cost)
+	}
 	s.buffered.Add(int64(len(lines)))
 	s.appended.Add(1)
 
-	return Appended{Rows: int64(sh.batch.Rows - before), Rejected: int64(len(sh.errs)), Expired: int64(expired)}
+	return Appended{Rows: added, Rejected: int64(len(sh.errs)), Expired: int64(expired)}
+}
+
+type spareEntry struct {
+	batch *shred.Batch
+	bytes int64
 }
 
 // spareBatches keeps batches between the uses a store has for them. The
@@ -688,60 +925,100 @@ func (s *Store) appendPiece(lines []byte, at int64, in shred.Intake) Appended {
 // the size of its use is costly to grow again.
 type spareBatches struct {
 	mu   sync.Mutex
-	held []*shred.Batch
+	held []spareEntry
 	// used is when a batch was last asked for.
-	used time.Time
+	used  time.Time
+	bytes atomic.Int64 // bytes currently reserved in IngestBudget for held batches
 }
 
 // take returns a kept batch, with the room it grew to, or one of the pool.
-func (sp *spareBatches) take(opts shred.Options) *shred.Batch {
+func (sp *spareBatches) take(opts shred.Options, budget *IngestBudget) *shred.Batch {
 	sp.mu.Lock()
-	defer sp.mu.Unlock()
 	sp.used = time.Now()
 	if n := len(sp.held); n > 0 {
-		b := sp.held[n-1]
-		sp.held[n-1] = nil
+		e := sp.held[n-1]
+		sp.held[n-1] = spareEntry{}
 		sp.held = sp.held[:n-1]
-
-		return b
+		if e.bytes > 0 {
+			sp.bytes.Add(-e.bytes)
+		}
+		sp.mu.Unlock()
+		budget.Release(e.bytes)
+		return e.batch
 	}
+	sp.mu.Unlock()
 
 	return shred.Get(opts)
 }
 
-// keep takes a batch back, emptied, unless it holds most already.
-func (sp *spareBatches) keep(b *shred.Batch, most int) {
+// keep takes a batch back, emptied, unless it holds most already or the shared
+// IngestBudget exceeds 50% utilization.
+func (sp *spareBatches) keep(b *shred.Batch, most int, budget *IngestBudget) {
+	b.Reset()
+	var reserved int64
+	if budget != nil {
+		ret := int64(b.Retained())
+		if !budget.TryReserveSpare(ret) {
+			shred.Put(b)
+			return
+		}
+		reserved = ret
+	}
 	sp.mu.Lock()
-	defer sp.mu.Unlock()
 	if len(sp.held) >= most {
+		sp.mu.Unlock()
+		budget.Release(reserved)
 		shred.Put(b)
 
 		return
 	}
-	b.Reset()
-	sp.held = append(sp.held, b)
+	sp.held = append(sp.held, spareEntry{batch: b, bytes: reserved})
+	if reserved > 0 {
+		sp.bytes.Add(reserved)
+	}
+	sp.mu.Unlock()
 }
 
-// drop gives the batches up once none was asked for during idle.
-func (sp *spareBatches) drop(idle time.Duration) {
+// drop gives the batches up once none was asked for during idle and returns
+// the bytes released from budget. When recycle is true, dropped batches go
+// back to shred.Put; under pressure or Close (recycle == false), references
+// are dropped directly so GC can reclaim them immediately.
+func (sp *spareBatches) drop(idle time.Duration, budget *IngestBudget, recycle bool) int64 {
 	sp.mu.Lock()
-	defer sp.mu.Unlock()
-	if len(sp.held) == 0 || time.Since(sp.used) < idle {
-		return
+	if len(sp.held) == 0 || (idle > 0 && time.Since(sp.used) < idle) {
+		sp.mu.Unlock()
+		return 0
 	}
-	for i, b := range sp.held {
-		shred.Put(b)
-		sp.held[i] = nil
+	old := sp.held
+	sp.held = nil
+	var freed int64
+	for _, e := range old {
+		freed += e.bytes
 	}
-	sp.held = sp.held[:0]
+	if freed > 0 {
+		sp.bytes.Add(-freed)
+	}
+	sp.mu.Unlock()
+	for i, e := range old {
+		if recycle {
+			shred.Put(e.batch)
+		}
+		old[i] = spareEntry{}
+	}
+	budget.Release(freed)
+	return freed
+}
+
+func (sp *spareBatches) discard(budget *IngestBudget) int64 {
+	return sp.drop(0, budget, false)
 }
 
 // dropSpare gives the kept batches up once the store has not used them for
 // spareIdle, and the buffers of sorting once no sort began for as long, so
 // that a store nobody writes to holds no memory for writes.
 func (s *Store) dropSpare() {
-	s.spare.drop(spareIdle)
-	s.cut.drop(spareIdle)
+	s.spare.drop(spareIdle, s.opts.IngestBudget, true)
+	s.cut.drop(spareIdle, s.opts.IngestBudget, true)
 	shred.ReleaseSorting(spareIdle)
 }
 
@@ -828,7 +1105,7 @@ func (s *Store) writeBuffers(age time.Duration, full bool) (err error) {
 	}
 	// A flush that failed is tried again when Append, Sync or the flush
 	// interval asks, not at once over and over.
-	if err == nil && s.flushDue() {
+	if err == nil && (s.flushDue() || s.pressureFlush.Load()) {
 		s.askFlush()
 	}
 	if full {
@@ -842,7 +1119,7 @@ func (s *Store) writeBuffers(age time.Duration, full bool) (err error) {
 func (s *Store) flushBuffers(age time.Duration, full bool) (*flushRecord, error) {
 	s.slots <- struct{}{}
 	defer func() { <-s.slots }()
-	rec, taken, covers, size, again := s.takeBuffers(age, full)
+	rec, taken, covers, size, reserved, again := s.takeBuffers(age, full)
 	if rec == nil {
 		if failure := s.sortErr.Load(); failure != nil {
 			return nil, *failure
@@ -858,11 +1135,22 @@ func (s *Store) flushBuffers(age time.Duration, full bool) (*flushRecord, error)
 		s.takeMu.Lock()
 		s.unwritten = append(s.unwritten, taken...)
 		s.unwrittenBytes += size
+		s.unwrittenReserved += reserved
 		s.unwrittenSeqs = append(append(s.unwrittenSeqs, covers...), rec.seq)
 		s.takeMu.Unlock()
 	} else {
+		// Clear batch rows and release the in-flight reservation before
+		// keeping spare batches so TryReserveSpare sees post-flush occupancy
+		// and waiters never see premature release before slabs clear.
 		for _, b := range taken {
-			s.spare.keep(b, len(s.shards))
+			b.Reset()
+		}
+		if reserved > 0 {
+			s.opts.IngestBudget.ObserveFlush(reserved, time.Since(started))
+			s.opts.IngestBudget.Release(reserved)
+		}
+		for _, b := range taken {
+			s.spare.keep(b, s.maxShards, s.opts.IngestBudget)
 		}
 		if len(taken) > 0 {
 			s.kick()
@@ -903,11 +1191,11 @@ func (s *Store) writeFlush(rec *flushRecord) (err error) {
 // a flush has failed and its rows are not durable: the rows then count as
 // buffered until they are written, or every failed attempt would let in as
 // much again.
-func (s *Store) takeBuffers(age time.Duration, full bool) (rec *flushRecord, taken []*shred.Batch, covers []uint64, size int64, again bool) {
+func (s *Store) takeBuffers(age time.Duration, full bool) (rec *flushRecord, taken []*shred.Batch, covers []uint64, size, reserved int64, again bool) {
 	s.takeMu.Lock()
 	defer s.takeMu.Unlock()
 	if s.sortErr.Load() != nil {
-		return nil, nil, nil, 0, false
+		return nil, nil, nil, 0, 0, false
 	}
 	// A failed part may have taken the last free blocks. Leave retries to
 	// the volume monitor instead of encoding it again on every timer tick.
@@ -916,35 +1204,41 @@ func (s *Store) takeBuffers(age time.Duration, full bool) (rec *flushRecord, tak
 		paused := IsDiskFull(s.flushErr)
 		s.roomMu.Unlock()
 		if paused {
-			return nil, nil, nil, 0, false
+			return nil, nil, nil, 0, 0, false
 		}
 	}
-	if full && !s.flushDue() {
-		return nil, nil, nil, 0, false
+	forced := full && s.pressureFlush.Load()
+	if full && !forced && !s.flushDue() {
+		return nil, nil, nil, 0, 0, false
+	}
+	if full && forced && !s.flushDue() && len(s.unwritten) == 0 && s.buffered.Load() == 0 {
+		s.pressureFlush.Store(false)
+		return nil, nil, nil, 0, 0, false
 	}
 	if age > 0 {
 		due := len(s.unwritten) > 0
-		for i := range s.shards {
-			sh := &s.shards[i]
+		for _, sh := range s.loadShards() {
 			sh.mu.Lock()
 			due = due || (sh.buffered > 0 && time.Since(sh.since) >= age)
 			sh.mu.Unlock()
 		}
 		if !due {
-			return nil, nil, nil, 0, false
+			return nil, nil, nil, 0, 0, false
 		}
 	}
+	s.pressureFlush.Store(false)
 	// Rows of the calls counted so far are in the buffers taken below or in
 	// those of the flushes before.
 	rec = &flushRecord{found: s.appended.Load()}
-	taken, size, covers = s.unwritten, s.unwrittenBytes, s.unwrittenSeqs
-	s.unwritten, s.unwrittenBytes, s.unwrittenSeqs = nil, 0, nil
-	for i := range s.shards {
-		sh := &s.shards[i]
+	taken, size, covers, reserved = s.unwritten, s.unwrittenBytes, s.unwrittenSeqs, s.unwrittenReserved
+	s.unwritten, s.unwrittenBytes, s.unwrittenSeqs, s.unwrittenReserved = nil, 0, nil, 0
+	for _, sh := range s.loadShards() {
 		sh.mu.Lock()
-		if sh.buffered > 0 {
+		if sh.buffered > 0 || sh.reserved > 0 {
 			size += int64(sh.buffered)
-			if sh.batch.Rows > 0 {
+			reserved += sh.reserved
+			sh.reserved = 0
+			if sh.batch != nil && sh.batch.Rows > 0 {
 				sh.sizes = sh.batch.Sizes(sh.sizes[:0])
 				taken = append(taken, sh.batch)
 				rec.events.add(sh.events)
@@ -955,6 +1249,7 @@ func (s *Store) takeBuffers(age time.Duration, full bool) (rec *flushRecord, tak
 		}
 		sh.mu.Unlock()
 	}
+	reserved = s.opts.IngestBudget.TransferInFlight(reserved)
 	s.flushSeq++
 	rec.seq = s.flushSeq
 	if len(taken) > 0 {
@@ -976,10 +1271,11 @@ func (s *Store) takeBuffers(age time.Duration, full bool) (rec *flushRecord, tak
 		s.buffered.Add(-size)
 	}
 	s.inflight.Add(size)
-	s.roomWait.Broadcast()
+	close(s.roomCh)
+	s.roomCh = make(chan struct{})
 	s.roomMu.Unlock()
 
-	return rec, taken, covers, size, again
+	return rec, taken, covers, size, reserved, again
 }
 
 // endFlush records how a flush of size input bytes ended, and the rows of
@@ -1022,7 +1318,8 @@ func (s *Store) endFlush(rec *flushRecord, covers []uint64, err error, size int6
 		s.buffered.Add(-size)
 	}
 	s.flushErr = failed
-	s.roomWait.Broadcast()
+	close(s.roomCh)
+	s.roomCh = make(chan struct{})
 	s.roomMu.Unlock()
 	s.ended.Broadcast()
 }

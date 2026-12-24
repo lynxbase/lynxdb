@@ -20,6 +20,9 @@ const (
 	// LYNXDB_HTTP_SHUTDOWN_TIMEOUT is the graceful shutdown timeout.
 	// YAML key: http.shutdown_timeout. Default: 30s.
 	LYNXDB_HTTP_SHUTDOWN_TIMEOUT = "LYNXDB_HTTP_SHUTDOWN_TIMEOUT"
+	// LYNXDB_INGEST_BUFFER_WAIT_TIMEOUT is the max wait for ingest buffer headroom before 429.
+	// YAML key: ingest.buffer_wait_timeout. Default: 5s.
+	LYNXDB_INGEST_BUFFER_WAIT_TIMEOUT = "LYNXDB_INGEST_BUFFER_WAIT_TIMEOUT"
 	// LYNXDB_INGEST_ES_COMPAT_ADVERTISED_VERSION is the version shown to Elasticsearch shippers.
 	// YAML key: ingest.es_compat.advertised_version. Default: 8.15.0.
 	LYNXDB_INGEST_ES_COMPAT_ADVERTISED_VERSION = "LYNXDB_INGEST_ES_COMPAT_ADVERTISED_VERSION"
@@ -41,6 +44,12 @@ const (
 	// LYNXDB_INGEST_MAX_BODY_SIZE is the max HTTP request body size.
 	// YAML key: ingest.max_body_size. Default: 100mb.
 	LYNXDB_INGEST_MAX_BODY_SIZE = "LYNXDB_INGEST_MAX_BODY_SIZE"
+	// LYNXDB_INGEST_MAX_BUFFER_BYTES caps combined ingest buffer memory across all indexes (0 = auto 15% RAM).
+	// YAML key: ingest.max_buffer_bytes. Default: 0.
+	LYNXDB_INGEST_MAX_BUFFER_BYTES = "LYNXDB_INGEST_MAX_BUFFER_BYTES"
+	// LYNXDB_INGEST_MAX_INDEXES caps total open indexes (0 = unlimited).
+	// YAML key: ingest.max_indexes. Default: 0.
+	LYNXDB_INGEST_MAX_INDEXES = "LYNXDB_INGEST_MAX_INDEXES"
 	// LYNXDB_INGEST_MAX_LINE_BYTES is the max bytes per single line in streaming ingest.
 	// YAML key: ingest.max_line_bytes. Default: 1048576.
 	LYNXDB_INGEST_MAX_LINE_BYTES = "LYNXDB_INGEST_MAX_LINE_BYTES"
