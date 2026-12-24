@@ -28,8 +28,8 @@ type PrometheusMetrics struct {
 	coldCompactionPartsSkipped prometheus.Counter
 	coldCompactionBytesRead    prometheus.Counter
 	tierMovesTotal             *prometheus.CounterVec
-	tierMoveBytes    *prometheus.CounterVec
-	tierMoveDuration *prometheus.HistogramVec
+	tierMoveBytes              *prometheus.CounterVec
+	tierMoveDuration           *prometheus.HistogramVec
 
 	queryDuration          *prometheus.HistogramVec
 	queryErrorsTotal       *prometheus.CounterVec
