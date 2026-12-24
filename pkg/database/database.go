@@ -105,6 +105,9 @@ type Config struct {
 	StagingMaxBytes int64
 	// GCGracePeriod sets the S3 manifest deferred GC grace period (0 = default 1h).
 	GCGracePeriod time.Duration
+	// LedgerRetention controls how long committed LoadLedgerEntry records are
+	// retained across manifest rewrites (0 = default 30d).
+	LedgerRetention time.Duration
 	// ColdRecompactRatio triggers range-scoped cold re-compaction when delta rows
 	// exceed this fraction of cold rows (0 = default 0.125).
 	ColdRecompactRatio float64
@@ -371,6 +374,7 @@ func Open(cfg Config) (*DB, error) {
 			FlushInterval:          cfg.FlushInterval,
 			MaxColumns:             cfg.MaxColumns,
 			FoldIndexedAttributes:  cfg.FoldIndexedAttributes,
+			LedgerRetention:        cfg.LedgerRetention,
 			Logger:                 cfg.Logger,
 			// Merges rewrite flushed runs soon, at the level of merged parts.
 			FlushLevel: part.LevelFastest,
