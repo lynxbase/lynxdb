@@ -24,10 +24,16 @@ func TestDetectIngestFormat(t *testing.T) {
 		path, body, want string
 	}{
 		{"a.ndjson", "plain text\n", ingestFormatNDJSON},
+		{"a.ndjson.zst", "plain text\n", ingestFormatNDJSON},
 		{"a.jsonl", "", ingestFormatNDJSON},
+		{"a.jsonl.gz", "", ingestFormatNDJSON},
 		{"a.csv", `{"a":1}` + "\n", ingestFormatCSV},
+		{"orders.csv.gz", `{"a":1}` + "\n", ingestFormatCSV},
 		{"A.TSV", "x\ty\n", ingestFormatCSV},
+		{"orders.tsv.zst", "x\ty\n", ingestFormatCSV},
 		{"a.json", "\n\n" + `{"index":{"_index":"web"}}` + "\n" + `{"a":1}` + "\n", ingestFormatESBulk},
+		{"dump.esbulk.gz", `{"index":{"_index":"web"}}` + "\n" + `{"a":1}` + "\n", ingestFormatESBulk},
+		{"array.json.gz", "{\"a\":1}\n{\n\"b\":2\n}", ingestFormatJSON},
 		{"a.json", `{"create":{}}` + "\n", ingestFormatESBulk},
 		{"a.log", `{"index":"web","msg":"ok"}` + "\n", ingestFormatNDJSON},
 		{"", `{"status":503}` + "\n", ingestFormatNDJSON},

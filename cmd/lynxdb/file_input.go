@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+
+	"github.com/lynxbase/lynxdb/pkg/ingest/compress"
 )
 
 // Input formats of local queries and lynxdb ingest.
@@ -31,7 +33,8 @@ const maxIngestLine = 1 << 20
 // extension, else by its first non-empty line, and returns a reader that
 // still yields every byte of r.
 func detectIngestFormat(path string, r io.Reader) (string, io.Reader, error) {
-	ext := strings.ToLower(filepath.Ext(path))
+	innerPath, _ := compress.StripExtension(path)
+	ext := strings.ToLower(filepath.Ext(innerPath))
 	switch ext {
 	case ".ndjson", ".jsonl":
 		return ingestFormatNDJSON, r, nil
@@ -73,6 +76,16 @@ func detectIngestFormat(path string, r io.Reader) (string, io.Reader, error) {
 	}
 
 	return format, io.MultiReader(&peeked, br, r), nil
+}
+
+// warnCompressionMismatch logs a warning when a filename's compression suffix
+// disagrees with the stream's detected magic bytes.
+func warnCompressionMismatch(path string, extCodec, actual compress.Codec) {
+	if actual == compress.CodecNone {
+		printWarning("%s: filename extension suggests %s, but content is uncompressed; reading as plain input", path, extCodec)
+		return
+	}
+	printWarning("%s: filename extension suggests %s, but content is %s; reading as %s", path, extCodec, actual, actual)
 }
 
 // fileScanner returns an empty token for a skipped line so a bulk action
