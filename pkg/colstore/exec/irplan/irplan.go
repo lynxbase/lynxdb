@@ -164,9 +164,12 @@ type translator struct {
 	env map[string]*exec.Expr
 	// cols lists the output columns once an operator has named them. Until
 	// then the rows are whole events: every stored field less gone, with
-	// the fields of assigned as env defines them.
+	// the fields of assigned as env defines them. scanCols holds the pruned
+	// column list recorded on *ir.Scan when column pruning proved a finite
+	// set of columns suffices for operators above this subplan.
 	cols     []exec.Named
 	named    bool
+	scanCols []string
 	assigned []string
 	gone     []string
 	// unseen holds the columns that order the rows and that an operator
@@ -189,6 +192,7 @@ func (t *translator) node(n ir.Node) error {
 	}
 	switch n := n.(type) {
 	case *ir.Scan:
+		t.scanCols = n.Columns
 		earliest, latest := n.Time.Resolve(t.now)
 		if !earliest.IsZero() {
 			t.filter = append(t.filter, exec.Ge(exec.Time(), exec.Int(earliest.UnixNano())))
@@ -895,8 +899,22 @@ func (t *translator) plan() (exec.Node, error) {
 		return nil, unsupported("rows without a column")
 	case !t.named:
 		// Whole events: what the sort reads and what the query computed,
-		// then every other field.
-		names := t.assigned
+		// then every other field (or only scanCols when column pruning
+		// proved a finite set of scan columns suffices).
+		names := append([]string(nil), t.assigned...)
+		if t.scanCols != nil {
+			for _, name := range t.scanCols {
+				if t.hidden.Hides(name) || slices.ContainsFunc(t.gone, func(g string) bool { return name == g || hasObjectPrefix(name, g) }) {
+					continue
+				}
+				if !slices.Contains(names, name) {
+					names = append(names, name)
+				}
+			}
+			if len(names) == 0 && len(t.unseen) == 0 {
+				names = append(names, ir.TimeColumn)
+			}
+		}
 		if t.sort != nil {
 			for _, by := range t.sort.By {
 				if !slices.Contains(names, by.Column) && !slices.ContainsFunc(t.unseen, func(c exec.Named) bool { return c.Name == by.Column }) {
@@ -913,7 +931,19 @@ func (t *translator) plan() (exec.Node, error) {
 			cols = append(cols, exec.Named{Name: name, Expr: e})
 		}
 		cols = append(cols, t.unseen...)
-		if t.dedup != nil {
+		if t.scanCols != nil {
+			if t.dedup != nil {
+				node = t.firstRows(scan, cols, false)
+			} else {
+				var objects []string
+				for _, c := range cols {
+					if c.Expr.Op == exec.OpColumn && c.Expr.Path == c.Name && c.Name != part.TimePath {
+						objects = append(objects, c.Name)
+					}
+				}
+				node = &exec.Project{Input: scan, Exprs: cols, Rest: len(objects) > 0, Under: objects, Except: t.gone}
+			}
+		} else if t.dedup != nil {
 			node = t.firstRows(scan, cols, true)
 		} else {
 			node = &exec.Project{Input: scan, Exprs: cols, Rest: true, Except: t.gone}

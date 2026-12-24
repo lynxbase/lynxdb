@@ -675,3 +675,249 @@ func TestDeleteBitmapExclusion(t *testing.T) {
 	}
 	_ = io.EOF
 }
+
+type mapExtTables struct {
+	tables map[string]func(ctx context.Context, scan *ir.Scan, now time.Time) (exec.ExternalSource, error)
+}
+
+func (m mapExtTables) Snapshot(string) (*colstore.Snapshot, bool) { return nil, false }
+func (m mapExtTables) Names() []string {
+	names := make([]string, 0, len(m.tables))
+	for k := range m.tables {
+		names = append(names, k)
+	}
+
+	return names
+}
+func (m mapExtTables) External(ctx context.Context, name string, scan *ir.Scan, now time.Time) (exec.ExternalSource, bool, error) {
+	fn, ok := m.tables[name]
+	if !ok {
+		return nil, false, nil
+	}
+	src, err := fn(ctx, scan, now)
+
+	return src, true, err
+}
+
+// TestWideParquetColumnPruningAcrossJoinUnionWindowCTE verifies that column
+// pruning and filter pushdown propagate through SQL CTE, Join, Union, Window,
+// and PPL lookup queries over wide Parquet files, cutting object-store bytes
+// read by >= 80% compared to an unpruned scan.
+func TestWideParquetColumnPruningAcrossJoinUnionWindowCTE(t *testing.T) {
+	ctx := context.Background()
+	ms := objstore.NewMemStore()
+	cs := newCountingStore(ms)
+
+	type wideRow struct {
+		ID      int64  `parquet:"id"`
+		Service string `parquet:"service,dict"`
+		Status  int64  `parquet:"status"`
+		Latency int64  `parquet:"latency"`
+		TS      int64  `parquet:"ts,timestamp(nanosecond)"`
+		P01     string `parquet:"p01"`
+		P02     string `parquet:"p02"`
+		P03     string `parquet:"p03"`
+		P04     string `parquet:"p04"`
+		P05     string `parquet:"p05"`
+		P06     string `parquet:"p06"`
+		P07     string `parquet:"p07"`
+		P08     string `parquet:"p08"`
+		P09     string `parquet:"p09"`
+		P10     string `parquet:"p10"`
+		P11     string `parquet:"p11"`
+		P12     string `parquet:"p12"`
+		P13     string `parquet:"p13"`
+		P14     string `parquet:"p14"`
+		P15     string `parquet:"p15"`
+		P16     string `parquet:"p16"`
+		P17     string `parquet:"p17"`
+		P18     string `parquet:"p18"`
+		P19     string `parquet:"p19"`
+		P20     string `parquet:"p20"`
+		P21     string `parquet:"p21"`
+		P22     string `parquet:"p22"`
+		P23     string `parquet:"p23"`
+		P24     string `parquet:"p24"`
+		P25     string `parquet:"p25"`
+		P26     string `parquet:"p26"`
+		P27     string `parquet:"p27"`
+		P28     string `parquet:"p28"`
+		P29     string `parquet:"p29"`
+		P30     string `parquet:"p30"`
+		P31     string `parquet:"p31"`
+		P32     string `parquet:"p32"`
+		P33     string `parquet:"p33"`
+		P34     string `parquet:"p34"`
+		P35     string `parquet:"p35"`
+	}
+	type dimRow struct {
+		Service string `parquet:"service,dict"`
+		Owner   string `parquet:"owner,dict"`
+		Tier    string `parquet:"tier,dict"`
+	}
+
+	const numRows = 2000
+	svcs := []string{"checkout", "auth", "billing", "search"}
+	baseTS := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC).UnixNano()
+
+	var wideBuf bytes.Buffer
+	ww := parquet.NewGenericWriter[wideRow](&wideBuf)
+	rows := make([]wideRow, numRows)
+	for i := range rows {
+		pad := fmt.Sprintf("payload-%06d-%08x-wide-telemetry-column-value", i, i*2654435761)
+		status := int64(200)
+		if i%10 == 0 {
+			status = 500
+		} else if i%15 == 0 {
+			status = 503
+		}
+		rows[i] = wideRow{
+			ID:      int64(i),
+			Service: svcs[i%len(svcs)],
+			Status:  status,
+			Latency: int64(10 + i%100),
+			TS:      baseTS + int64(i)*1000,
+			P01: pad, P02: pad, P03: pad, P04: pad, P05: pad,
+			P06: pad, P07: pad, P08: pad, P09: pad, P10: pad,
+			P11: pad, P12: pad, P13: pad, P14: pad, P15: pad,
+			P16: pad, P17: pad, P18: pad, P19: pad, P20: pad,
+			P21: pad, P22: pad, P23: pad, P24: pad, P25: pad,
+			P26: pad, P27: pad, P28: pad, P29: pad, P30: pad,
+			P31: pad, P32: pad, P33: pad, P34: pad, P35: pad,
+		}
+	}
+	if _, err := ww.Write(rows); err != nil {
+		t.Fatal(err)
+	}
+	if err := ww.Close(); err != nil {
+		t.Fatal(err)
+	}
+	wideMeta, err := ms.Put(ctx, "wide.parquet", bytes.NewReader(wideBuf.Bytes()), objstore.PutOptions{ContentLength: int64(wideBuf.Len())})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var dimBuf bytes.Buffer
+	dw := parquet.NewGenericWriter[dimRow](&dimBuf)
+	if _, err := dw.Write([]dimRow{
+		{Service: "checkout", Owner: "payments", Tier: "t0"},
+		{Service: "auth", Owner: "identity", Tier: "t0"},
+		{Service: "billing", Owner: "payments", Tier: "t1"},
+		{Service: "search", Owner: "discovery", Tier: "t1"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := dw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	dimMeta, err := ms.Put(ctx, "services.parquet", bytes.NewReader(dimBuf.Bytes()), objstore.PutOptions{ContentLength: int64(dimBuf.Len())})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	openTable := func(objs []objstore.ObjectMeta) func(context.Context, *ir.Scan, time.Time) (exec.ExternalSource, error) {
+		return func(ctx context.Context, scan *ir.Scan, now time.Time) (exec.ExternalSource, error) {
+			var o parquetscan.SourceOptions
+			o.Filter.Prune = scan.Prune
+			o.Filter.Columns = scan.Columns
+			o.Filter.Limit = scan.Limit
+			o.Filter.Now = now
+
+			return parquetscan.OpenStore(ctx, cs, "b", objs, o)
+		}
+	}
+	tables := mapExtTables{
+		tables: map[string]func(context.Context, *ir.Scan, time.Time) (exec.ExternalSource, error){
+			"wide":     openTable([]objstore.ObjectMeta{wideMeta}),
+			"services": openTable([]objstore.ObjectMeta{dimMeta}),
+		},
+	}
+
+	run := func(dialect query.Dialect, q string) (*columnar.Result, int64) {
+		t.Helper()
+		cs.reset()
+		c, err := query.CompileWith(q, query.Options{Dialect: dialect, DefaultSource: "wide"})
+		if err != nil {
+			t.Fatalf("compile %q: %v", q, err)
+		}
+		res, err := columnar.Run(ctx, c.Plan, tables, columnar.Options{DefaultSource: "wide", Workers: 2})
+		if err != nil {
+			t.Fatalf("run %q: %v", q, err)
+		}
+
+		return res, cs.dataBytes.Load()
+	}
+
+	// Unpruned baseline: SELECT * FROM wide
+	_, baselineBytes := run(query.DialectSQL, `SELECT * FROM wide`)
+	if baselineBytes == 0 {
+		t.Fatal("expected non-zero baseline dataBytes")
+	}
+
+	cases := []struct {
+		name          string
+		dialect       query.Dialect
+		query         string
+		wantRows      int
+		baselineScans int64
+		maxRatio      float64 // dataBytes / (baselineBytes*baselineScans) must be <= maxRatio
+	}{
+		{
+			name:          "sql_cte_filter_pushdown",
+			dialect:       query.DialectSQL,
+			query:         `WITH all_rows AS (SELECT * FROM wide) SELECT service, COUNT(*) AS n FROM all_rows WHERE status = 500 GROUP BY service`,
+			wantRows:      2, // i%10==0 -> i is even -> only checkout (0) and billing (2)
+			baselineScans: 1,
+			maxRatio:      0.20,
+		},
+		{
+			name:          "sql_left_join_vectorized",
+			dialect:       query.DialectSQL,
+			query:         `SELECT s.owner, COUNT(*) AS n FROM wide w LEFT JOIN services s ON w.service = s.service WHERE w.status = 500 GROUP BY s.owner`,
+			wantRows:      1, // both checkout & billing belong to payments
+			baselineScans: 1,
+			maxRatio:      0.20,
+		},
+		{
+			name:          "sql_union_all",
+			dialect:       query.DialectSQL,
+			query:         `SELECT service, latency FROM wide WHERE status = 500 UNION ALL SELECT service, latency FROM wide WHERE status = 503`,
+			wantRows:      267, // 200 (i%10==0) + 67 (i%15==0 && i%10!=0)
+			baselineScans: 2,   // two wide table scans
+			maxRatio:      0.20,
+		},
+		{
+			name:          "sql_window",
+			dialect:       query.DialectSQL,
+			query:         `SELECT service, latency, AVG(latency) OVER (PARTITION BY service) AS avg_lat FROM wide WHERE status = 500 LIMIT 10`,
+			wantRows:      10,
+			baselineScans: 1,
+			maxRatio:      0.20,
+		},
+		{
+			name:          "ppl_lookup_stats",
+			dialect:       query.DialectPPL,
+			query:         `source=wide | lookup services service OUTPUT owner | stats count() as n by owner`,
+			wantRows:      3, // payments, identity, discovery
+			baselineScans: 1,
+			maxRatio:      0.20,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res, gotBytes := run(tc.dialect, tc.query)
+			if res.Len() != tc.wantRows {
+				t.Fatalf("got %d rows, want %d", res.Len(), tc.wantRows)
+			}
+			base := baselineBytes * tc.baselineScans
+			ratio := float64(gotBytes) / float64(base)
+			reduction := (1 - ratio) * 100
+			t.Logf("%s: baseline=%d B, pruned=%d B (%.1f%% reduction)", tc.name, base, gotBytes, reduction)
+			if ratio > tc.maxRatio {
+				t.Fatalf("%s: dataBytes=%d vs baseline=%d (ratio=%.3f, reduction=%.1f%% < %.1f%%)",
+					tc.name, gotBytes, base, ratio, reduction, (1-tc.maxRatio)*100)
+			}
+		})
+	}
+}
