@@ -13,13 +13,14 @@ import (
 
 	"github.com/lynxbase/lynxdb/internal/panicerr"
 	"github.com/lynxbase/lynxdb/pkg/colstore"
-	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
 	"github.com/lynxbase/lynxdb/pkg/ingest/receiver/otlpcommon"
 	logscollector "go.opentelemetry.io/proto/otlp/collector/logs/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	_ "google.golang.org/grpc/encoding/gzip"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
+	"google.golang.org/grpc/tap"
 )
 
 const DefaultMaxRecvBytes = 16 << 20
@@ -33,6 +34,14 @@ type Metrics interface {
 type Config struct {
 	Listen       string
 	MaxRecvBytes int
+	// Routing configures destination index routing. Nil uses DefaultRoutingConfig.
+	Routing *otlpcommon.RoutingConfig
+	// MaxIndexesPerRequest caps distinct destination indexes per single OTLP
+	// request; 0 uses otlpcommon.DefaultMaxIndexesPerRequest (64).
+	MaxIndexesPerRequest int
+	// AuthorizeIndex, when non-nil, checks whether the request context may write
+	// to the resolved destination index (extension hook for index-scoped API keys, #175).
+	AuthorizeIndex func(ctx context.Context, index string) bool
 	// RecordRefused counts decoded records discarded before submission.
 	RecordRefused func(count int)
 	// ObserveExport measures the handling of each log export, including errors.
@@ -43,6 +52,7 @@ type Config struct {
 
 type Receiver struct {
 	cfg       Config
+	router    atomic.Pointer[otlpcommon.Router]
 	submit    otlpcommon.SubmitBatchFunc
 	logger    *slog.Logger
 	metrics   Metrics
@@ -63,6 +73,14 @@ func New(cfg Config, submit otlpcommon.SubmitBatchFunc, logger *slog.Logger, met
 	if cfg.MaxRecvBytes <= 0 {
 		cfg.MaxRecvBytes = DefaultMaxRecvBytes
 	}
+	routingCfg := otlpcommon.DefaultRoutingConfig()
+	if cfg.Routing != nil {
+		routingCfg = *cfg.Routing
+	}
+	router, err := otlpcommon.NewRouter(routingCfg)
+	if err != nil {
+		return nil, fmt.Errorf("otlp grpc routing: %w", err)
+	}
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -73,11 +91,21 @@ func New(cfg Config, submit otlpcommon.SubmitBatchFunc, logger *slog.Logger, met
 		metrics: metrics,
 		ready:   make(chan struct{}),
 	}
+	r.router.Store(router)
 	interceptors := []grpc.UnaryServerInterceptor{r.recoverUnary}
 	if cfg.UnaryInterceptor != nil {
 		interceptors = append(interceptors, cfg.UnaryInterceptor)
 	}
-	r.server = grpc.NewServer(grpc.MaxRecvMsgSize(cfg.MaxRecvBytes), grpc.ChainUnaryInterceptor(interceptors...))
+	opts := []grpc.ServerOption{
+		grpc.MaxRecvMsgSize(cfg.MaxRecvBytes),
+		grpc.ChainUnaryInterceptor(interceptors...),
+	}
+	// When no auth interceptor precedes routing, reject malformed routing metadata
+	// in InTapHandle before protobuf message unmarshaling.
+	if cfg.UnaryInterceptor == nil {
+		opts = append(opts, grpc.InTapHandle(r.validateHeaderTap))
+	}
+	r.server = grpc.NewServer(opts...)
 	// Only the logs service is registered: an export of traces or metrics
 	// fails with Unimplemented.
 	logscollector.RegisterLogsServiceServer(r.server, &logsService{receiver: r})
@@ -149,6 +177,28 @@ func (r *Receiver) Addr() string {
 	return r.cfg.Listen
 }
 
+// ReloadRouting compiles and atomically swaps the active OTLP router.
+func (r *Receiver) ReloadRouting(cfg otlpcommon.RoutingConfig) error {
+	router, err := otlpcommon.NewRouter(cfg)
+	if err != nil {
+		return fmt.Errorf("otlp grpc routing: %w", err)
+	}
+	r.router.Store(router)
+	return nil
+}
+
+func (r *Receiver) validateHeaderTap(ctx context.Context, info *tap.Info) (context.Context, error) {
+	if info.FullMethodName != logscollector.LogsService_Export_FullMethodName {
+		return ctx, nil
+	}
+	router := r.router.Load()
+	if _, err := extractGRPCMetadataIndex(ctx, router); err != nil {
+		r.recordRequest("logs", "protobuf", "error", 0)
+		return ctx, status.Error(codes.InvalidArgument, "invalid index metadata: "+err.Error())
+	}
+	return ctx, nil
+}
+
 func (r *Receiver) markReady(err error) {
 	if err != nil {
 		r.startErr.Store(err)
@@ -168,8 +218,27 @@ func (s *logsService) Export(ctx context.Context, req *logscollector.ExportLogsS
 		start := time.Now()
 		defer func() { observe(time.Since(start)) }()
 	}
+
+	router := s.receiver.router.Load()
+	headerIdx, err := extractGRPCMetadataIndex(ctx, router)
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, "invalid index metadata: "+err.Error())
+	}
+	if headerIdx != "" && s.receiver.cfg.AuthorizeIndex != nil && !s.receiver.cfg.AuthorizeIndex(ctx, headerIdx) {
+		return nil, status.Errorf(codes.PermissionDenied, "the API key is not authorized for index %s", headerIdx)
+	}
+
 	var batchBuf [1]otlpcommon.IndexBatch
-	batches, mapStats := otlpcommon.MapLogsToBatchesInto(batchBuf[:0], req.GetResourceLogs(), shred.Options{})
+	mapOpts := otlpcommon.MapOptions{
+		Router:               router,
+		HeaderIndex:          headerIdx,
+		MaxIndexesPerRequest: s.receiver.cfg.MaxIndexesPerRequest,
+	}
+	if headerIdx == "" && s.receiver.cfg.AuthorizeIndex != nil {
+		authFn := s.receiver.cfg.AuthorizeIndex
+		mapOpts.AuthorizeIndex = func(index string) bool { return authFn(ctx, index) }
+	}
+	batches, mapStats := otlpcommon.MapLogsToBatchesWithOptions(batchBuf[:0], req.GetResourceLogs(), mapOpts)
 	defer otlpcommon.ReleaseBatches(batches)
 
 	if mapStats.EmptyRecords > 0 {
@@ -177,6 +246,15 @@ func (s *logsService) Export(ctx context.Context, req *logscollector.ExportLogsS
 	}
 	if mapStats.InvalidRecords > 0 {
 		s.receiver.recordDropped("otlp", "invalid_record", mapStats.InvalidRecords)
+	}
+	if mapStats.InvalidIndexRecords > 0 {
+		s.receiver.recordDropped("otlp", "invalid_index", mapStats.InvalidIndexRecords)
+	}
+	if mapStats.IndexLimitRecords > 0 {
+		s.receiver.recordDropped("otlp", "index_limit", mapStats.IndexLimitRecords)
+	}
+	if mapStats.UnauthorizedRecords > 0 {
+		s.receiver.recordDropped("otlp", "unauthorized_index", mapStats.UnauthorizedRecords)
 	}
 	if mapStats.Rejected > 0 && s.receiver.cfg.RecordRefused != nil {
 		// Submission can create the destination index for this batch.
@@ -218,6 +296,34 @@ func (s *logsService) Export(ctx context.Context, req *logscollector.ExportLogsS
 	}
 	result = "success"
 	return resp, nil
+}
+
+func extractGRPCMetadataIndex(ctx context.Context, router *otlpcommon.Router) (string, error) {
+	md, ok := metadata.FromIncomingContext(ctx)
+	if !ok {
+		return "", nil
+	}
+	if vals := md.Get(router.GRPCHeaderKey()); len(vals) > 0 {
+		if len(vals) > 1 {
+			return "", fmt.Errorf("multiple %s metadata values", router.GRPCHeaderKey())
+		}
+		if !router.ValidateIndex(vals[0]) {
+			return "", otlpcommon.ErrInvalidIndex
+		}
+		return vals[0], nil
+	}
+	if router.UseFallbackHeader() {
+		if vals := md.Get("x-index"); len(vals) > 0 {
+			if len(vals) > 1 {
+				return "", fmt.Errorf("multiple x-index metadata values")
+			}
+			if !router.ValidateIndex(vals[0]) {
+				return "", otlpcommon.ErrInvalidIndex
+			}
+			return vals[0], nil
+		}
+	}
+	return "", nil
 }
 
 func (r *Receiver) recordRequest(signal, encoding, result string, bytes int) {

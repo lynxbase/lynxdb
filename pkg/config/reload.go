@@ -37,6 +37,7 @@ var hotReloadableExactFields = map[string]struct{}{
 
 var hotReloadablePrefixes = []string{
 	"query.",
+	"ingest.otlp.routing.",
 }
 
 var nonHotReloadablePrefixes = []string{
@@ -176,7 +177,9 @@ func changedConfigPaths(oldV, newV reflect.Value, prefix string) []string {
 }
 
 func shouldRecurseReloadStruct(t reflect.Type) bool {
-	return t.Kind() == reflect.Struct && t.PkgPath() == "github.com/lynxbase/lynxdb/pkg/config"
+	return t.Kind() == reflect.Struct &&
+		(t.PkgPath() == "github.com/lynxbase/lynxdb/pkg/config" ||
+			t.PkgPath() == "github.com/lynxbase/lynxdb/pkg/ingest/receiver/otlpcommon")
 }
 
 func taggedFieldName(field reflect.StructField) string {

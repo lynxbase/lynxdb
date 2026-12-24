@@ -3,6 +3,8 @@ package config
 import (
 	"testing"
 	"time"
+
+	"github.com/lynxbase/lynxdb/pkg/ingest/receiver/otlpcommon"
 )
 
 func TestClassifyReloadChanges(t *testing.T) {
@@ -25,6 +27,10 @@ func TestClassifyReloadChanges(t *testing.T) {
 	newCfg.Ingest.ESCompat.AdvertisedVersion = "8.17.0"
 	newCfg.Ingest.Limits.MaxCompressedBodyBytes = 64 * MB
 	newCfg.Ingest.SplunkHEC.Enabled = false
+	newCfg.Ingest.OTLP.Routing.DefaultLogsIndex = "otlp-logs"
+	newCfg.Ingest.OTLP.Routing.Rules = []otlpcommon.RoutingRule{
+		{Signal: otlpcommon.SignalLogs, AttrKey: "service.name", AttrValue: "api", Index: "api-logs"},
+	}
 	newCfg.HTTP.ReadHeaderTimeout = 15 * time.Second
 	newCfg.HTTP.RateLimit = 250
 	newCfg.TLS.Enabled = true
@@ -42,6 +48,8 @@ func TestClassifyReloadChanges(t *testing.T) {
 	assertContains(t, changes.HotReloaded, "query.max_time_range")
 	assertContains(t, changes.HotReloaded, "ingest.max_line_bytes")
 	assertContains(t, changes.HotReloaded, "ingest.splunk_hec.enabled")
+	assertContains(t, changes.HotReloaded, "ingest.otlp.routing.default_logs_index")
+	assertContains(t, changes.HotReloaded, "ingest.otlp.routing.rules")
 
 	assertContains(t, changes.RestartRequired, "retention")
 	assertContains(t, changes.RestartRequired, "query.max_concurrent")
