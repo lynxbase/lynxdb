@@ -288,4 +288,3 @@ func ReplaceLoadLedgerExtensions(exts []Extension, entries []LoadLedgerEntry) []
 	}
 	return out
 }
-

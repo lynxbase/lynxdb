@@ -225,9 +225,9 @@ func (m *Manager) Submit(ctx context.Context, principal auth.KeyInfo, spec Sourc
 	var bytesTotal int64
 	for i, obj := range expanded {
 		jf := &jobFile{
-			obj:        obj,
-			status:     FilePending,
-			doneRGs:    make(map[int]struct{}),
+			obj:     obj,
+			status:  FilePending,
+			doneRGs: make(map[int]struct{}),
 		}
 		if obj.Size > 0 {
 			bytesTotal += obj.Size
@@ -263,21 +263,21 @@ func (m *Manager) Submit(ctx context.Context, principal auth.KeyInfo, spec Sourc
 	jobCtx, cancel := context.WithCancel(context.Background())
 	now := time.Now().UTC()
 	job := &loadJob{
-		id:          newLoadJobID(),
-		spec:        spec,
-		principal:   principal,
-		keyID:       principal.ID,
-		status:      StatusRunning,
-		createdAt:   now,
-		startedAt:   now,
-		bytesTotal:  bytesTotal,
-		files:       files,
-		s3Clients:   s3Clients,
-		ledger:      ledger,
-		ioStats:     &objstore.IOStats{},
-		cancel:      cancel,
-		doneCh:      make(chan struct{}),
-		guard:       guard,
+		id:         newLoadJobID(),
+		spec:       spec,
+		principal:  principal,
+		keyID:      principal.ID,
+		status:     StatusRunning,
+		createdAt:  now,
+		startedAt:  now,
+		bytesTotal: bytesTotal,
+		files:      files,
+		s3Clients:  s3Clients,
+		ledger:     ledger,
+		ioStats:    &objstore.IOStats{},
+		cancel:     cancel,
+		doneCh:     make(chan struct{}),
+		guard:      guard,
 	}
 
 	m.mu.Lock()
@@ -902,7 +902,7 @@ func buildPendingRGSlices(numRGs, checkpointRGs int, doneRGs map[int]struct{}) [
 type ledgerIndex struct {
 	whole    map[manifest.LedgerKey]struct{}
 	slices   map[string]map[string]map[int64]map[rgSliceKey]struct{} // uri -> etag -> size -> slices
-	anySlice map[string][]manifest.LoadLedgerEntry                  // uri -> partial slice entries
+	anySlice map[string][]manifest.LoadLedgerEntry                   // uri -> partial slice entries
 }
 
 func buildLedgerIndex(entries []manifest.LoadLedgerEntry) *ledgerIndex {

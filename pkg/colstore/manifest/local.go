@@ -291,22 +291,22 @@ type LocalStore struct {
 	clock        func() time.Time
 	writerID     [16]byte
 
-	mu        sync.Mutex
-	opened    bool
-	closed    bool
-	failed    atomic.Pointer[error]
-	log       *os.File
-	end       *os.File
-	slot      int
-	size      int64
-	first     uint32
-	records   int
-	seq       uint64
-	epoch     uint64
-	walSeq    uint64
-	gcSeq     uint64
-	nextRunID uint64
-	live      map[string]orderedPart
+	mu         sync.Mutex
+	opened     bool
+	closed     bool
+	failed     atomic.Pointer[error]
+	log        *os.File
+	end        *os.File
+	slot       int
+	size       int64
+	first      uint32
+	records    int
+	seq        uint64
+	epoch      uint64
+	walSeq     uint64
+	gcSeq      uint64
+	nextRunID  uint64
+	live       map[string]orderedPart
 	nextOrder  int
 	pendingGC  map[string]RetiredEntry
 	extensions []Extension

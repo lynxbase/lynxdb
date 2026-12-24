@@ -189,8 +189,8 @@ func (r *rangeSliceReaderAt) ReadAt(p []byte, off int64) (int, error) {
 	if off < r.base {
 		return 0, io.ErrUnexpectedEOF
 	}
-	rel := off - r.base
-	if rel >= int64(len(r.buf)) {
+	rel := uint64(off - r.base)
+	if rel >= uint64(len(r.buf)) {
 		return 0, io.EOF
 	}
 	n := copy(p, r.buf[rel:])
@@ -383,7 +383,7 @@ func PlanRowGroupColumns(rgMeta *format.RowGroup, wantedCols []int, maxGap, maxC
 		maxCoalescedBytes = DefaultMaxCoalescedBytes
 	}
 
-	var spans []ColumnSpan
+	spans := make([]ColumnSpan, 0, len(wantedCols))
 	var oversized []ColumnSpan
 	var totalBytes int64
 	for _, colIdx := range wantedCols {
@@ -402,45 +402,64 @@ func PlanRowGroupColumns(rgMeta *format.RowGroup, wantedCols []int, maxGap, maxC
 		return RowGroupPlan{Oversized: oversized, CompressedBytes: totalBytes}
 	}
 
-	slices.SortFunc(spans, func(a, b ColumnSpan) int {
-		if a.Start < b.Start {
-			return -1
+	// Only sort when spans are not already in ascending offset order (most
+	// Parquet writers emit column chunks sequentially in schema order).
+	sorted := true
+	for i := 1; i < len(spans); i++ {
+		if spans[i].Start < spans[i-1].Start || (spans[i].Start == spans[i-1].Start && spans[i].End < spans[i-1].End) {
+			sorted = false
+			break
 		}
-		if a.Start > b.Start {
-			return 1
-		}
-		if a.End < b.End {
-			return -1
-		}
-		if a.End > b.End {
-			return 1
-		}
-		return 0
-	})
-
-	coalesced := make([]CoalescedRange, 0, len(spans))
-	cur := CoalescedRange{
-		Start:   spans[0].Start,
-		End:     spans[0].End,
-		Columns: []int{spans[0].Column},
 	}
+	if !sorted {
+		slices.SortFunc(spans, func(a, b ColumnSpan) int {
+			if a.Start < b.Start {
+				return -1
+			}
+			if a.Start > b.Start {
+				return 1
+			}
+			if a.End < b.End {
+				return -1
+			}
+			if a.End > b.End {
+				return 1
+			}
+			return 0
+		})
+	}
+
+	// Pack all column indices into one flat backing slice so coalesced ranges
+	// share a single allocation instead of one slice per range.
+	colBacking := make([]int, len(spans))
+	for i := range spans {
+		colBacking[i] = spans[i].Column
+	}
+
+	coalesced := make([]CoalescedRange, 0, min(len(spans), 16))
+	colStart := 0
+	curStart, curEnd := spans[0].Start, spans[0].End
 	for i := 1; i < len(spans); i++ {
 		sp := spans[i]
-		mergedEnd := max(cur.End, sp.End)
-		gap := sp.Start - cur.End
-		if gap <= maxGap && mergedEnd-cur.Start <= maxCoalescedBytes {
-			cur.End = mergedEnd
-			cur.Columns = append(cur.Columns, sp.Column)
+		mergedEnd := max(curEnd, sp.End)
+		gap := sp.Start - curEnd
+		if gap <= maxGap && mergedEnd-curStart <= maxCoalescedBytes {
+			curEnd = mergedEnd
 			continue
 		}
-		coalesced = append(coalesced, cur)
-		cur = CoalescedRange{
-			Start:   sp.Start,
-			End:     sp.End,
-			Columns: []int{sp.Column},
-		}
+		coalesced = append(coalesced, CoalescedRange{
+			Start:   curStart,
+			End:     curEnd,
+			Columns: colBacking[colStart:i:i],
+		})
+		colStart = i
+		curStart, curEnd = sp.Start, sp.End
 	}
-	coalesced = append(coalesced, cur)
+	coalesced = append(coalesced, CoalescedRange{
+		Start:   curStart,
+		End:     curEnd,
+		Columns: colBacking[colStart:len(spans):len(spans)],
+	})
 
 	return RowGroupPlan{
 		Coalesced:       coalesced,
@@ -453,15 +472,15 @@ func PlanRowGroupColumns(rgMeta *format.RowGroup, wantedCols []int, maxGap, maxC
 // through a 2-slot double-buffered ring (active + 1 prefetched window), bounded
 // by PrefetchLimiter so peak RAM stays capped even on huge single-column chunks.
 type windowedReaderAt struct {
-	ctx       context.Context
-	src       RangeSource
-	rgIndex   int
-	rgTotal   int
-	span      ColumnSpan
-	winSize   int64
-	limiter   *PrefetchLimiter
-	pool      *stripeBufferPool
-	pageOffs  []int64 // optional sorted page offsets from OffsetIndex
+	ctx      context.Context
+	src      RangeSource
+	rgIndex  int
+	rgTotal  int
+	span     ColumnSpan
+	winSize  int64
+	limiter  *PrefetchLimiter
+	pool     *stripeBufferPool
+	pageOffs []int64 // optional sorted page offsets from OffsetIndex
 
 	mu       sync.Mutex
 	curStart int64

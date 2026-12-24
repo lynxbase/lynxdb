@@ -478,9 +478,9 @@ func fetchRowGroup(
 		prg.buffers = make([][]byte, 0, len(plan.Coalesced))
 	}
 
-	// Fetch coalesced ranges. When a wide row group splits into multiple 32 MiB
-	// ranges, fetch them sequentially on this I/O goroutine (already P-way parallel
-	// across row groups) or bounded concurrently if only 1 row group exists.
+	// Fetch coalesced ranges. Back all rangeSliceReaderAt structs in one slice
+	// to avoid per-range heap allocations.
+	sliceReaders := make([]rangeSliceReaderAt, len(plan.Coalesced))
 	for i := range plan.Coalesced {
 		cr := &plan.Coalesced[i]
 		length := cr.Length()
@@ -501,7 +501,8 @@ func fetchRowGroup(
 		}
 		buf = buf[:n]
 		prg.buffers = append(prg.buffers, buf)
-		ra := &rangeSliceReaderAt{base: cr.Start, buf: buf}
+		sliceReaders[i] = rangeSliceReaderAt{base: cr.Start, buf: buf}
+		ra := &sliceReaders[i]
 		for _, colIdx := range cr.Columns {
 			prg.readers[colIdx] = ra
 		}
