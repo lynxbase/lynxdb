@@ -20,12 +20,17 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/cli/internal/output"
 	"github.com/lynxbase/lynxdb/pkg/cli/internal/ui"
 	"github.com/lynxbase/lynxdb/pkg/client"
+	"github.com/lynxbase/lynxdb/pkg/colstore"
+	"github.com/lynxbase/lynxdb/pkg/colstore/exec"
 	"github.com/lynxbase/lynxdb/pkg/database"
+	"github.com/lynxbase/lynxdb/pkg/engine/columnar"
 	"github.com/lynxbase/lynxdb/pkg/ingest/compress"
 	"github.com/lynxbase/lynxdb/pkg/ingest/ndjson"
 	"github.com/lynxbase/lynxdb/pkg/ingest/parquet"
 	ingestpipeline "github.com/lynxbase/lynxdb/pkg/ingest/pipeline"
 	"github.com/lynxbase/lynxdb/pkg/ir"
+	"github.com/lynxbase/lynxdb/pkg/lake"
+	"github.com/lynxbase/lynxdb/pkg/lake/parquetscan"
 	"github.com/lynxbase/lynxdb/pkg/mem"
 	"github.com/lynxbase/lynxdb/pkg/ppl"
 	"github.com/lynxbase/lynxdb/pkg/query"
@@ -230,6 +235,14 @@ func runQueryFile(ctx context.Context, lq localQuery, file string) error {
 	}
 
 	defer mem.BoundGarbage(queryGarbageAllowance(mem.PhysicalMemory()))()
+
+	// Zero-copy direct Parquet scan: bypass ephemeral database.Open and .part
+	// disk writes when all matched inputs are uncompressed Parquet files and no
+	// log-source metadata overrides were requested.
+	if lq.detectParquet() && lq.source == "" && lq.sourcetype == "" && allStartAsParquet(matches) {
+		return runLocalParquetDirect(ctx, matches, lq)
+	}
+
 	db, err := database.Open(database.Config{})
 	if err != nil {
 		return err
@@ -268,6 +281,134 @@ func startsAsParquet(f *os.File) bool {
 	n, _ := f.ReadAt(head, 0)
 
 	return parquet.IsParquet(head[:n])
+}
+
+// allStartAsParquet reports whether every path in matches is an uncompressed
+// Parquet file (starts with the PAR1 magic bytes).
+func allStartAsParquet(matches []string) bool {
+	if len(matches) == 0 {
+		return false
+	}
+	for _, path := range matches {
+		f, err := os.Open(path)
+		if err != nil {
+			return false
+		}
+		ok := startsAsParquet(f)
+		_ = f.Close()
+		if !ok {
+			return false
+		}
+	}
+
+	return true
+}
+
+// localParquetTables implements columnar.Tables and columnar.ExternalTables
+// for direct zero-copy CLI queries over local Parquet files.
+type localParquetTables struct {
+	paths          []string
+	binaryAsString bool
+	metaCache      *parquetscan.MetadataCache
+}
+
+func (localParquetTables) Snapshot(string) (*colstore.Snapshot, bool) { return nil, false }
+func (localParquetTables) Names() []string                            { return []string{database.DefaultSource} }
+
+func (t localParquetTables) External(ctx context.Context, _ string, scan *ir.Scan, now time.Time) (exec.ExternalSource, bool, error) {
+	filter := lake.RowFilter{
+		Prune:   scan.Prune,
+		Columns: scan.Columns,
+		Limit:   scan.Limit,
+		Now:     now,
+		Budget:  mem.BudgetFrom(ctx),
+	}
+	if scan.Time != nil && !scan.Time.IsZero() {
+		earliest, latest := scan.Time.Resolve(now)
+		if !earliest.IsZero() {
+			filter.MinTime = earliest.UnixNano()
+			filter.HasMinTime = true
+		}
+		if !latest.IsZero() {
+			filter.MaxTime = latest.UnixNano() - 1
+			filter.HasMaxTime = true
+		}
+	}
+	src, err := parquetscan.OpenLocal(ctx, t.paths, parquetscan.SourceOptions{
+		BinaryAsString: t.binaryAsString,
+		MetaCache:      t.metaCache,
+		Filter:         filter,
+	})
+	if err != nil {
+		return nil, true, err
+	}
+
+	return src, true, nil
+}
+
+// runLocalParquetDirect executes a CLI --file query directly over local
+// Parquet files via pkg/lake/parquetscan with zero ephemeral .part writes.
+func runLocalParquetDirect(ctx context.Context, matches []string, lq localQuery) error {
+	start := time.Now()
+	st := &stats.QueryStats{}
+	compileStart := time.Now()
+	c, err := query.CompileWith(lq.query, localQueryOptions)
+	if err != nil {
+		return compileError(lq.query, err)
+	}
+	st.ParseDuration = time.Since(compileStart)
+	opts, err := lq.options()
+	if err != nil {
+		return err
+	}
+	plan := c.Plan
+	if !opts.From.IsZero() || !opts.To.IsZero() {
+		plan = &ir.Plan{Root: ir.Transform(plan.Root, func(n ir.Node) ir.Node {
+			sc, ok := n.(*ir.Scan)
+			if !ok {
+				return n
+			}
+			cp := *sc
+			var earliest, latest time.Time
+			if cp.Time != nil && !cp.Time.IsZero() {
+				earliest, latest = cp.Time.Resolve(opts.Now)
+			}
+			if !opts.From.IsZero() && (earliest.IsZero() || opts.From.After(earliest)) {
+				earliest = opts.From
+			}
+			if !opts.To.IsZero() && (latest.IsZero() || opts.To.Before(latest)) {
+				latest = opts.To
+			}
+			tr := &ir.TimeRange{}
+			if !earliest.IsZero() {
+				tr.Earliest = ir.AbsoluteBound(earliest)
+			}
+			if !latest.IsZero() {
+				tr.Latest = ir.AbsoluteBound(latest)
+			}
+			cp.Time = tr
+
+			return &cp
+		})}
+	}
+
+	tables := localParquetTables{
+		paths:          matches,
+		binaryAsString: lq.binaryAsString,
+		metaCache:      parquetscan.NewMetadataCache(parquetscan.DefaultMetadataCacheBytes),
+	}
+	execStart := time.Now()
+	res, err := columnar.Run(ctx, plan, tables, columnar.Options{
+		DefaultSource: database.DefaultSource,
+		Now:           opts.Now,
+	})
+	if err != nil {
+		return compileError(lq.query, err)
+	}
+	st.ExecDuration = time.Since(execStart)
+	st.TotalDuration = time.Since(start)
+
+	return emitLocalResult(ctx, res, st, lq)
 }
 
 // loadLocalParquet loads a Parquet file into the index main, reading only
@@ -516,6 +657,11 @@ func runLocalQuery(ctx context.Context, db *database.DB, lq localQuery, start ti
 	}
 	st.ExecDuration = time.Since(execStart)
 	st.TotalDuration = time.Since(start)
+
+	return emitLocalResult(ctx, res, st, lq)
+}
+
+func emitLocalResult(ctx context.Context, res *columnar.Result, st *stats.QueryStats, lq localQuery) error {
 	maps, err := res.MapsContext(ctx)
 	if err != nil {
 		return err

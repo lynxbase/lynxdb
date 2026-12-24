@@ -760,6 +760,9 @@ func (w *worker) markEntryRows(c *vec.Column, entries int, matched []uint32, m [
 // codes, and remaining columns decode their values. Paths that the token
 // filters leave out, the time fields of a store, are not searched.
 func (w *worker) evalAny(p *pred, depth int) (verdict, error) {
+	if w.ext != nil {
+		return w.evalAnyExternal(p, depth), nil
+	}
 	excluded := w.excludedBitmap()
 	cands := w.anyRefs[:0]
 	var sx *part.WordIndex
@@ -3328,6 +3331,9 @@ func (w *worker) evalStrEq(p *pred, depth int) (verdict, error) {
 
 		return w.present(c, depth), nil
 	case vec.Dict:
+		if w.ext != nil && w.ext.batch.isDictUnsorted(p.path) {
+			return w.evalUnsortedDictEq(p, c, depth), nil
+		}
 		code, ok := c.DictFind(want)
 		if !ok {
 			return none, nil
@@ -3519,6 +3525,9 @@ func (w *worker) evalStr(p *pred, depth int) (verdict, error) {
 
 		return w.present(c, depth), nil
 	case vec.Dict:
+		if w.ext != nil && w.ext.batch.isDictUnsorted(p.path) {
+			return w.evalUnsortedDict(p, c, depth), nil
+		}
 		// Binary-searchable string comparisons run in O(log DictLen) even on
 		// windows shorter than the dictionary; other predicates fall back to
 		// per-row evaluation when fewer rows than entries exist.

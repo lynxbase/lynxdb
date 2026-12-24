@@ -3,6 +3,7 @@ package rest
 import (
 	"net/http"
 
+	"github.com/lynxbase/lynxdb/pkg/lake"
 	"github.com/lynxbase/lynxdb/pkg/load"
 	"github.com/lynxbase/lynxdb/pkg/objstore"
 )
@@ -83,6 +84,15 @@ func WithLoadPolicyGuard(g load.PolicyGuard) ServerOption {
 func WithLoadS3Factory(fn load.S3ClientFactory) ServerOption {
 	return func(s *Server) error {
 		s.loadS3Factory = fn
+		return nil
+	}
+}
+
+// WithLakeCatalog injects an external table catalog (such as an Iceberg/Glue
+// catalog in downstream editions) in place of the default local Registry.
+func WithLakeCatalog(cat lake.Catalog) ServerOption {
+	return func(s *Server) error {
+		s.lakeCatalog = cat
 		return nil
 	}
 }

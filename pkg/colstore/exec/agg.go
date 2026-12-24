@@ -363,6 +363,9 @@ func (a *aggWorker) charge() error {
 		return nil
 	}
 	n := int64(a.coded.held())
+	if a.w.ext != nil {
+		n += int64(a.w.ext.coded.held())
+	}
 	if a.table != nil {
 		n += int64(a.table.Retained()) + 8*int64(cap(a.words))
 	}
@@ -391,6 +394,15 @@ func (a *aggWorker) block(n int, idx []uint32) error {
 	}
 	if a.skipNullSeries() {
 		return nil
+	}
+	if a.w.ext != nil {
+		if done, err := a.tryExtCodedBlock(n, idx); done || err != nil {
+			if err != nil {
+				return err
+			}
+
+			return a.charge()
+		}
 	}
 	codes, domain, err := a.classify(n, idx)
 	if err != nil {
@@ -487,7 +499,7 @@ func (a *aggWorker) columnAbsent(e *sexpr) bool {
 	}
 	if e.kind == KindAny {
 		for k := vec.KindBool; k <= vec.KindVariant; k++ {
-			if w.ref(e.path, k) != nil {
+			if w.has(e.path, k) {
 				return false
 			}
 		}
@@ -495,7 +507,7 @@ func (a *aggWorker) columnAbsent(e *sexpr) bool {
 		return true
 	}
 
-	return e.kind == vec.KindNull || w.ref(e.path, e.kind) == nil
+	return e.kind == vec.KindNull || !w.has(e.path, e.kind)
 }
 
 // classify works out how each key presents itself in the block. It reports
@@ -548,6 +560,9 @@ func (a *aggWorker) classifyKey(e *sexpr, p *keyPart, n int, idx []uint32, onlyV
 	p.step, p.stepMul, p.stepShift, p.stepFast, p.absent = 1, 0, 0, false, tagNull
 	if e.op != OpColumn || (w.blockHasRest && e.path != w.q.restPath && w.q.paths[e.path] != part.TimePath) {
 		return a.classifyComputed(e, p, n, idx)
+	}
+	if w.ext != nil {
+		return a.classifyExtKey(e, p)
 	}
 	kind, found := e.kind, 0
 	if e.kind == KindAny {
