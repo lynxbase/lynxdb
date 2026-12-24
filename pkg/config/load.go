@@ -983,6 +983,74 @@ var envBindings = []envBinding{
 			return nil
 		},
 		func(c *Config) string { return c.Ingest.WAL.S3Prefix }},
+	{LYNXDB_INGEST_LOAD_ALLOWED_S3_BUCKETS, "ingest.load.allowed_s3_buckets",
+		func(c *Config, v string) error {
+			c.Ingest.Load.AllowedS3Buckets = splitNonEmptyCSV(v)
+			return nil
+		},
+		func(c *Config) string { return strings.Join(c.Ingest.Load.AllowedS3Buckets, ",") }},
+	{LYNXDB_INGEST_LOAD_ALLOWED_LOCAL_PATHS, "ingest.load.allowed_local_paths",
+		func(c *Config, v string) error {
+			c.Ingest.Load.AllowedLocalPaths = splitNonEmptyCSV(v)
+			return nil
+		},
+		func(c *Config) string { return strings.Join(c.Ingest.Load.AllowedLocalPaths, ",") }},
+	{LYNXDB_INGEST_LOAD_ALLOWED_HTTP_PREFIXES, "ingest.load.allowed_http_prefixes",
+		func(c *Config, v string) error {
+			c.Ingest.Load.AllowedHTTPPrefixes = splitNonEmptyCSV(v)
+			return nil
+		},
+		func(c *Config) string { return strings.Join(c.Ingest.Load.AllowedHTTPPrefixes, ",") }},
+	{LYNXDB_INGEST_LOAD_MAX_PREFETCH_BYTES, "ingest.load.max_prefetch_bytes",
+		func(c *Config, v string) error {
+			b, err := ParseByteSize(v)
+			if err != nil {
+				return err
+			}
+			c.Ingest.Load.MaxPrefetchBytes = b
+			return nil
+		},
+		func(c *Config) string { return c.Ingest.Load.MaxPrefetchBytes.String() }},
+	{LYNXDB_INGEST_LOAD_CHECKPOINT_ROW_GROUPS, "ingest.load.checkpoint_row_groups",
+		func(c *Config, v string) error {
+			n, err := strconv.Atoi(strings.TrimSpace(v))
+			if err != nil {
+				return err
+			}
+			c.Ingest.Load.CheckpointRowGroups = n
+			return nil
+		},
+		func(c *Config) string { return strconv.Itoa(c.Ingest.Load.CheckpointRowGroups) }},
+	{LYNXDB_INGEST_LOAD_LEDGER_RETENTION, "ingest.load.ledger_retention",
+		func(c *Config, v string) error {
+			d, err := ParseDuration(v)
+			if err != nil {
+				return err
+			}
+			c.Ingest.Load.LedgerRetention = d
+			return nil
+		},
+		func(c *Config) string { return c.Ingest.Load.LedgerRetention.String() }},
+	{LYNXDB_INGEST_LOAD_MAX_CONCURRENT_JOBS, "ingest.load.max_concurrent_jobs",
+		func(c *Config, v string) error {
+			n, err := strconv.Atoi(strings.TrimSpace(v))
+			if err != nil {
+				return err
+			}
+			c.Ingest.Load.MaxConcurrentJobs = n
+			return nil
+		},
+		func(c *Config) string { return strconv.Itoa(c.Ingest.Load.MaxConcurrentJobs) }},
+	{LYNXDB_INGEST_LOAD_JOB_TTL, "ingest.load.job_ttl",
+		func(c *Config, v string) error {
+			d, err := ParseDuration(v)
+			if err != nil {
+				return err
+			}
+			c.Ingest.Load.JobTTL = d
+			return nil
+		},
+		func(c *Config) string { return c.Ingest.Load.JobTTL.String() }},
 	{LYNXDB_INGEST_ES_COMPAT_ENABLED, "ingest.es_compat.enabled",
 		func(c *Config, v string) error {
 			b, err := strconv.ParseBool(v)
@@ -1780,4 +1848,14 @@ func PIDFilePath(dataDir string) string {
 	}
 
 	return filepath.Join(os.TempDir(), name)
+}
+
+func splitNonEmptyCSV(v string) []string {
+	out := []string{}
+	for _, item := range strings.Split(v, ",") {
+		if item = strings.TrimSpace(item); item != "" {
+			out = append(out, item)
+		}
+	}
+	return out
 }

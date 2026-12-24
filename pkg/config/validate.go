@@ -406,6 +406,27 @@ func (i *IngestConfig) validate(effObjStore ObjectStoreConfig) error {
 	if dur == "s3_durable" && strings.TrimSpace(i.WAL.S3Bucket) == "" && strings.TrimSpace(effObjStore.URI) == "" {
 		return validationErr("ingest", "durability", i.Durability, "s3_durable requires ingest.wal.s3_bucket, storage.s3.bucket, or storage.object_store.uri")
 	}
+	if i.Load.MaxPrefetchBytes < 0 {
+		return validationErr("ingest", "load.max_prefetch_bytes", i.Load.MaxPrefetchBytes.String(), "must not be negative")
+	}
+	if i.Load.CheckpointRowGroups < 0 {
+		return validationErr("ingest", "load.checkpoint_row_groups", fmt.Sprintf("%d", i.Load.CheckpointRowGroups), "must not be negative")
+	}
+	if i.Load.LedgerRetention < 0 {
+		return validationErr("ingest", "load.ledger_retention", i.Load.LedgerRetention.String(), "must not be negative")
+	}
+	if i.Load.MaxConcurrentJobs < 1 {
+		return validationErr("ingest", "load.max_concurrent_jobs", fmt.Sprintf("%d", i.Load.MaxConcurrentJobs), "must be at least 1")
+	}
+	if i.Load.JobTTL < 0 {
+		return validationErr("ingest", "load.job_ttl", i.Load.JobTTL.String(), "must not be negative")
+	}
+	for _, p := range i.Load.AllowedHTTPPrefixes {
+		u, err := url.Parse(strings.TrimSpace(p))
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+			return validationErr("ingest", "load.allowed_http_prefixes", p, "must be a valid http(s):// URL prefix")
+		}
+	}
 	if i.Limits.MaxCompressedBodyBytes < 1*KB {
 		return validationErr("ingest", "limits.max_compressed_body_bytes", i.Limits.MaxCompressedBodyBytes.String(), "must be at least 1kb")
 	}

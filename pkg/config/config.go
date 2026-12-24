@@ -295,6 +295,7 @@ type IngestConfig struct {
 	MaxIndexes        int                `yaml:"max_indexes"         json:"max_indexes"`
 	Durability        string             `yaml:"durability"          json:"durability"`
 	WAL               WALConfig          `yaml:"wal"                 json:"wal"`
+	Load              LoadConfig         `yaml:"load"                json:"load"`
 	ESCompat          ESCompatConfig     `yaml:"es_compat" json:"es_compat"`
 	OTLP              OTLPConfig         `yaml:"otlp" json:"otlp"`
 	SplunkHEC         SplunkHECConfig    `yaml:"splunk_hec" json:"splunk_hec"`
@@ -318,6 +319,19 @@ type WALConfig struct {
 	S3Endpoint     string   `yaml:"s3_endpoint"     json:"s3_endpoint"`
 	S3Region       string   `yaml:"s3_region"       json:"s3_region"`
 	S3Prefix       string   `yaml:"s3_prefix"       json:"s3_prefix"`
+}
+
+// LoadConfig holds server-side file load allowlists, memory caps, and checkpoint
+// ledger settings for POST /api/v1/load and `lynxdb load`.
+type LoadConfig struct {
+	AllowedS3Buckets    []string `yaml:"allowed_s3_buckets"    json:"allowed_s3_buckets"`
+	AllowedLocalPaths   []string `yaml:"allowed_local_paths"   json:"allowed_local_paths"`
+	AllowedHTTPPrefixes []string `yaml:"allowed_http_prefixes" json:"allowed_http_prefixes"`
+	MaxPrefetchBytes    ByteSize `yaml:"max_prefetch_bytes"    json:"max_prefetch_bytes"`
+	CheckpointRowGroups int      `yaml:"checkpoint_row_groups" json:"checkpoint_row_groups"`
+	LedgerRetention     Duration `yaml:"ledger_retention"      json:"ledger_retention"`
+	MaxConcurrentJobs   int      `yaml:"max_concurrent_jobs"   json:"max_concurrent_jobs"`
+	JobTTL              Duration `yaml:"job_ttl"               json:"job_ttl"`
 }
 
 type IngestLimitsConfig struct {
@@ -447,6 +461,16 @@ func DefaultConfig() *Config {
 			Durability:        "memory", // zero WAL overhead unless opted in
 			WAL: WALConfig{
 				SegmentBytes: 64 * MB,
+			},
+			Load: LoadConfig{
+				AllowedS3Buckets:    []string{},
+				AllowedLocalPaths:   []string{},
+				AllowedHTTPPrefixes: []string{},
+				MaxPrefetchBytes:    0, // auto: min(1.6 GiB, GOMEMLIMIT * 0.20)
+				CheckpointRowGroups: 15,
+				LedgerRetention:     Duration(30 * 24 * time.Hour),
+				MaxConcurrentJobs:   4,
+				JobTTL:              Duration(24 * time.Hour),
 			},
 			ESCompat: ESCompatConfig{
 				Enabled:           true,
