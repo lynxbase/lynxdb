@@ -24,6 +24,10 @@ import (
 // words of their large text columns. PartDictionary and WordIndex are nil in
 // settings that leave them unset and never in those of an index.
 type Settings struct {
+	// IndexID is an optional immutable ULID identifying this index on
+	// secondary volumes (such as storage.cold_local_dir/indexes/<index_id>)
+	// so deleting and recreating an index name never collides.
+	IndexID string
 	// Retention overrides the server's age limit. Nil inherits it and zero disables it.
 	Retention *time.Duration
 	// RetentionSize limits committed bytes. Nil leaves the setting unspecified.
@@ -253,6 +257,7 @@ func (s Settings) options(base colstore.StoreOptions) colstore.StoreOptions {
 // without word_index or ngram_filter that of an index with lists of words
 // and n-gram filters, as those made before the settings have.
 type settingsFile struct {
+	IndexID        string   `json:"index_id,omitempty"`
 	Retention      *string  `json:"retention,omitempty"`
 	RetentionSize  *int64   `json:"retention_size,omitempty"`
 	MaxTimeRange   *string  `json:"max_time_range,omitempty"`
@@ -278,7 +283,7 @@ func decodeSettingsJSON(data []byte) (Settings, error) {
 	if f.RetentionSize != nil && *f.RetentionSize < 0 {
 		return Settings{}, fmt.Errorf("%s: negative retention_size", settingsName)
 	}
-	s := Settings{RetentionSize: f.RetentionSize, SortKey: f.SortKey, TimeFields: f.TimeFields, Partition: partition, PartDictionary: &f.PartDictionary,
+	s := Settings{IndexID: f.IndexID, RetentionSize: f.RetentionSize, SortKey: f.SortKey, TimeFields: f.TimeFields, Partition: partition, PartDictionary: &f.PartDictionary,
 		WordIndex: &wordIndex, NgramFilter: &ngramFilter}
 	if f.Retention != nil {
 		d, err := time.ParseDuration(*f.Retention)
@@ -308,6 +313,7 @@ func encodeSettingsJSON(s Settings) ([]byte, error) {
 	wordIndex := s.wordIndex()
 	ngramFilter := s.ngramFilter()
 	file := settingsFile{
+		IndexID:       s.IndexID,
 		RetentionSize: s.RetentionSize,
 		SortKey:       s.SortKey, TimeFields: s.TimeFields, Partition: s.Partition.String(),
 		PartDictionary: s.partDictionary(), WordIndex: &wordIndex, NgramFilter: &ngramFilter,

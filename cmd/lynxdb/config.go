@@ -270,6 +270,48 @@ func applyCLIOverrides(cmd *cobra.Command, cfg *config.Config) ([]config.CLIOver
 		cli = append(cli, config.CLIOverride{Key: "storage.max_spill_bytes", Value: b.String(), Flag: "--storage-max-spill-bytes"})
 		flags = append(flags, "--storage-max-spill-bytes")
 	}
+	if cmd.Flags().Changed("storage-cold-local-dir") {
+		cfg.Storage.ColdLocalDir = flagStorageColdLocalDir
+		cli = append(cli, config.CLIOverride{Key: "storage.cold_local_dir", Value: flagStorageColdLocalDir, Flag: "--storage-cold-local-dir"})
+		flags = append(flags, "--storage-cold-local-dir")
+	}
+	if cmd.Flags().Changed("storage-cold-local-after") {
+		d, err := config.ParseDuration(flagStorageColdLocalAfter)
+		if err != nil {
+			return nil, nil, fmt.Errorf("invalid --storage-cold-local-after: %w", err)
+		}
+		cfg.Storage.ColdLocalAfter = d
+		cli = append(cli, config.CLIOverride{Key: "storage.cold_local_after", Value: d.String(), Flag: "--storage-cold-local-after"})
+		flags = append(flags, "--storage-cold-local-after")
+	}
+	if cmd.Flags().Changed("storage-cold-local-on-missing") {
+		cfg.Storage.ColdLocalOnMissing = flagStorageColdLocalOnMissing
+		cli = append(cli, config.CLIOverride{Key: "storage.cold_local_on_missing", Value: flagStorageColdLocalOnMissing, Flag: "--storage-cold-local-on-missing"})
+		flags = append(flags, "--storage-cold-local-on-missing")
+	}
+	if cmd.Flags().Changed("storage-hot-max-bytes") {
+		b, err := config.ParseByteSize(flagStorageHotMaxBytes)
+		if err != nil {
+			return nil, nil, fmt.Errorf("invalid --storage-hot-max-bytes: %w", err)
+		}
+		cfg.Storage.HotMaxBytes = b
+		cli = append(cli, config.CLIOverride{Key: "storage.hot_max_bytes", Value: b.String(), Flag: "--storage-hot-max-bytes"})
+		flags = append(flags, "--storage-hot-max-bytes")
+	}
+	if cmd.Flags().Changed("storage-move-factor") {
+		cfg.Storage.MoveFactor = flagStorageMoveFactor
+		cli = append(cli, config.CLIOverride{Key: "storage.move_factor", Value: strconv.FormatFloat(flagStorageMoveFactor, 'f', -1, 64), Flag: "--storage-move-factor"})
+		flags = append(flags, "--storage-move-factor")
+	}
+	if cmd.Flags().Changed("storage-tier-bandwidth-limit") {
+		b, err := config.ParseByteSize(flagStorageTierBandwidthLimit)
+		if err != nil {
+			return nil, nil, fmt.Errorf("invalid --storage-tier-bandwidth-limit: %w", err)
+		}
+		cfg.Storage.TierBandwidthLimit = b
+		cli = append(cli, config.CLIOverride{Key: "storage.tier_bandwidth_limit", Value: b.String(), Flag: "--storage-tier-bandwidth-limit"})
+		flags = append(flags, "--storage-tier-bandwidth-limit")
+	}
 	if cmd.Flags().Changed("query-max-memory") {
 		b, err := config.ParseByteSize(flagQueryMaxMemory)
 		if err != nil {

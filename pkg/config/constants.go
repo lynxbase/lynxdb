@@ -137,9 +137,21 @@ const (
 	// LYNXDB_STORAGE_CACHE_WRITE_THROUGH enables non-blocking L1/L2 cache warming during flush and merge S3 uploads.
 	// YAML key: storage.cache.write_through. Default: true.
 	LYNXDB_STORAGE_CACHE_WRITE_THROUGH = "LYNXDB_STORAGE_CACHE_WRITE_THROUGH"
+	// LYNXDB_STORAGE_COLD_LOCAL_AFTER moves closed partitions older than this duration to cold_local_dir (0 = disabled).
+	// YAML key: storage.cold_local_after. Default: 0s.
+	LYNXDB_STORAGE_COLD_LOCAL_AFTER = "LYNXDB_STORAGE_COLD_LOCAL_AFTER"
+	// LYNXDB_STORAGE_COLD_LOCAL_DIR sets the second local storage volume for older partitions (empty = disabled).
+	// YAML key: storage.cold_local_dir. Default: "".
+	LYNXDB_STORAGE_COLD_LOCAL_DIR = "LYNXDB_STORAGE_COLD_LOCAL_DIR"
+	// LYNXDB_STORAGE_COLD_LOCAL_ON_MISSING sets startup behavior when cold_local_dir is missing: fail or set_aside.
+	// YAML key: storage.cold_local_on_missing. Default: fail.
+	LYNXDB_STORAGE_COLD_LOCAL_ON_MISSING = "LYNXDB_STORAGE_COLD_LOCAL_ON_MISSING"
 	// LYNXDB_STORAGE_FLUSH_INTERVAL is the longest wait before ingested events are written (0 = store default).
 	// YAML key: storage.flush_interval. Default: 0s.
 	LYNXDB_STORAGE_FLUSH_INTERVAL = "LYNXDB_STORAGE_FLUSH_INTERVAL"
+	// LYNXDB_STORAGE_HOT_MAX_BYTES triggers hot-to-cold offload when hot bytes exceed hot_max_bytes*(1-move_factor).
+	// YAML key: storage.hot_max_bytes. Default: 0.
+	LYNXDB_STORAGE_HOT_MAX_BYTES = "LYNXDB_STORAGE_HOT_MAX_BYTES"
 	// LYNXDB_STORAGE_MAX_BYTES limits the combined size of committed index parts.
 	// YAML key: storage.max_bytes. Default: 0.
 	LYNXDB_STORAGE_MAX_BYTES = "LYNXDB_STORAGE_MAX_BYTES"
@@ -155,12 +167,18 @@ const (
 	// LYNXDB_STORAGE_MIN_FREE_SPACE is the free space below which ingest pauses.
 	// YAML key: storage.min_free_space. Default: 0.
 	LYNXDB_STORAGE_MIN_FREE_SPACE = "LYNXDB_STORAGE_MIN_FREE_SPACE"
+	// LYNXDB_STORAGE_MOVE_FACTOR sets the free-space headroom fraction on hot_max_bytes (0.0 <= move_factor < 1.0).
+	// YAML key: storage.move_factor. Default: 0.2.
+	LYNXDB_STORAGE_MOVE_FACTOR = "LYNXDB_STORAGE_MOVE_FACTOR"
 	// LYNXDB_STORAGE_PARTITION is the span of time whose events are kept apart.
 	// YAML key: storage.partition. Default: 24h.
 	LYNXDB_STORAGE_PARTITION = "LYNXDB_STORAGE_PARTITION"
 	// LYNXDB_STORAGE_SPILL_DIR sets the scratch directory for out-of-core spill files (empty = <data_dir>/spill).
 	// YAML key: storage.spill_dir. Default: "".
 	LYNXDB_STORAGE_SPILL_DIR = "LYNXDB_STORAGE_SPILL_DIR"
+	// LYNXDB_STORAGE_TIER_BANDWIDTH_LIMIT optionally caps partition move copy throughput in bytes/sec (0 = unlimited).
+	// YAML key: storage.tier_bandwidth_limit. Default: 0.
+	LYNXDB_STORAGE_TIER_BANDWIDTH_LIMIT = "LYNXDB_STORAGE_TIER_BANDWIDTH_LIMIT"
 	// LYNXDB_STORAGE_TIME_FIELDS is the comma-separated list of fields that set the event time, in order.
 	// YAML key: storage.time_fields. Default: _time,timestamp,@timestamp,time,ts.
 	LYNXDB_STORAGE_TIME_FIELDS = "LYNXDB_STORAGE_TIME_FIELDS"

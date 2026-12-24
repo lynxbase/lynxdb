@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -17,6 +18,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/colstore"
 	"github.com/lynxbase/lynxdb/pkg/colstore/manifest"
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
+	"github.com/lynxbase/lynxdb/pkg/colstore/tier"
 	"github.com/lynxbase/lynxdb/pkg/ir"
 )
 
@@ -27,6 +29,15 @@ type Config struct {
 	// Dir holds one directory per index; an empty Dir keeps the database in
 	// a temporary directory that Close removes.
 	Dir string
+	// ColdLocalDir is an optional second local volume storing moved cold
+	// partitions under <ColdLocalDir>/indexes/<index_id>. Empty disables it.
+	ColdLocalDir string
+	// ColdLocalOnMissing selects fail (default) or set_aside when ColdLocalDir
+	// is missing for LocationLocalCold manifest entries at startup.
+	ColdLocalOnMissing colstore.ColdVolumePolicy
+	// Logger optionally receives startup and operational diagnostics (e.g.
+	// explicit errors when an index entry is a symlink). Defaults to slog.Default().
+	Logger *slog.Logger
 	// Store configures the store of every index; its sort key, time fields,
 	// partition span and the dictionaries of its parts are the settings of
 	// an index created without its own.
@@ -158,9 +169,16 @@ func Open(cfg Config) (*DB, error) {
 	if err != nil {
 		return nil, err
 	}
+	var coldMissing []string
+	var coldMissingErr error
 	for _, e := range entries {
 		name := e.Name()
 		if !e.IsDir() {
+			if e.Type()&os.ModeSymlink != 0 && validIndex(name) {
+				db.logger().Error("symlinked index directory is not supported; use storage.cold_local_dir instead",
+					"index", name,
+					"path", filepath.Join(db.cfg.Dir, name))
+			}
 			continue
 		}
 		if hidden, ok := strings.CutPrefix(name, "."); ok {
@@ -178,6 +196,13 @@ func Open(cfg Config) (*DB, error) {
 			continue
 		}
 		s, settings, err := db.open(name)
+		if errors.Is(err, colstore.ErrColdVolumeUnavailable) {
+			coldMissing = append(coldMissing, name)
+			if coldMissingErr == nil {
+				coldMissingErr = err
+			}
+			continue
+		}
 		if cfg.OnDamagedIndex != nil && errors.Is(err, colstore.ErrManifest) {
 			db.unavailable[name] = fmt.Errorf("columnar: index %s is unavailable", name)
 			cfg.OnDamagedIndex(name, err)
@@ -187,10 +212,53 @@ func Open(cfg Config) (*DB, error) {
 			return nil, errors.Join(err, db.Close())
 		}
 		db.stores[name], db.settings[name] = s, settings
+		if settings.IndexID != "" {
+			db.indexIDs[name] = settings.IndexID
+		}
+	}
+	if len(coldMissing) > 0 {
+		sort.Strings(coldMissing)
+		return nil, errors.Join(
+			fmt.Errorf("%w: storage.cold_local_dir %q is unavailable for index(es) %s: %w",
+				colstore.ErrColdVolumeUnavailable, db.cfg.ColdLocalDir, strings.Join(coldMissing, ", "), coldMissingErr),
+			db.Close(),
+		)
 	}
 	db.refreshMaxTimeRangeLocked()
 
 	return db, nil
+}
+
+func (db *DB) logger() *slog.Logger {
+	if db.cfg.Logger != nil {
+		return db.cfg.Logger
+	}
+	return slog.Default()
+}
+
+// ColdLocalDir returns the configured second local volume path, or empty when disabled.
+func (db *DB) ColdLocalDir() string { return db.cfg.ColdLocalDir }
+
+// HasUnavailableColdVolume reports whether any open index has cold parts set
+// aside at startup because storage.cold_local_dir was missing or unmounted.
+func (db *DB) HasUnavailableColdVolume() bool {
+	for _, s := range db.all() {
+		if s.ColdUnavailable() {
+			return true
+		}
+	}
+	return false
+}
+
+// TierTargets returns all currently open indexes for background tier scheduling.
+func (db *DB) TierTargets() []tier.IndexTarget {
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+	out := make([]tier.IndexTarget, 0, len(db.stores))
+	for name, s := range db.stores {
+		out = append(out, tier.IndexTarget{Name: name, Store: s})
+	}
+	return out
 }
 
 // HasUnavailableIndexes reports whether Open set any indexes aside.
@@ -278,11 +346,42 @@ func (db *DB) IndexID(name string) (string, bool) {
 // dirNameLocked returns the on-disk directory name for index (its immutable
 // ULID index_id when Catalog is active, else the index name).
 func (db *DB) dirNameLocked(index string) string {
-	if id, ok := db.indexIDs[index]; ok && id != "" {
-		return id
+	if db.cfg.Catalog != nil {
+		if id, ok := db.indexIDs[index]; ok && id != "" {
+			return id
+		}
 	}
 
 	return index
+}
+
+// safeSubdir joins base and name only when name is a single local path
+// component contained strictly beneath base.
+func safeSubdir(base, name string) (string, error) {
+	if !filepath.IsLocal(name) || filepath.Base(name) != name || name == "." || name == ".." {
+		return "", fmt.Errorf("%w: %q", ErrIndexName, name)
+	}
+	cleanBase := filepath.Clean(base)
+	joined := filepath.Join(cleanBase, name)
+	prefix := cleanBase
+	if !strings.HasSuffix(prefix, string(filepath.Separator)) {
+		prefix += string(filepath.Separator)
+	}
+	if !strings.HasPrefix(joined, prefix) {
+		return "", fmt.Errorf("%w: %q", ErrIndexName, name)
+	}
+	return joined, nil
+}
+
+func (db *DB) coldIndexDir(indexID string) string {
+	if db.cfg.ColdLocalDir == "" || !manifest.IsValidULID(indexID) {
+		return ""
+	}
+	dir, err := safeSubdir(filepath.Join(db.cfg.ColdLocalDir, "indexes"), indexID)
+	if err != nil {
+		return ""
+	}
+	return dir
 }
 
 // open opens the store with the settings its directory holds.
@@ -291,13 +390,30 @@ func (db *DB) open(index string) (*colstore.Store, Settings, error) {
 }
 
 func (db *DB) openAt(index, dirName string) (*colstore.Store, Settings, error) {
-	dir := filepath.Join(db.cfg.Dir, dirName)
+	dir, err := safeSubdir(db.cfg.Dir, dirName)
+	if err != nil {
+		return nil, Settings{}, fmt.Errorf("columnar: index %s: %w", index, err)
+	}
 	settings, err := readSettings(dir)
 	if err != nil {
 		return nil, Settings{}, fmt.Errorf("columnar: index %s: %w", index, err)
 	}
+	if db.cfg.Catalog != nil && settings.IndexID == "" {
+		settings.IndexID = dirName
+	}
+	if db.cfg.ColdLocalDir != "" && settings.IndexID == "" {
+		settings.IndexID = manifest.NewULID()
+		if root, rerr := os.OpenRoot(db.cfg.Dir); rerr == nil {
+			_, _ = writeSettings(root, dirName, settings)
+			_ = root.Close()
+		}
+	}
 	opts := settings.options(db.cfg.Store)
 	opts.StoreID = index
+	if db.cfg.ColdLocalDir != "" {
+		opts.ColdDir = db.coldIndexDir(settings.IndexID)
+	}
+	opts.ColdOnMissing = db.cfg.ColdLocalOnMissing
 	s, err := colstore.OpenStore(dir, opts)
 	if err != nil {
 		return nil, Settings{}, fmt.Errorf("columnar: index %s: %w", index, err)
@@ -326,6 +442,10 @@ func (db *DB) create(index string, settings Settings, load func(string) (bool, e
 		}
 		dirName = entry.IndexID
 		catalogID = entry.IndexID
+		settings.IndexID = entry.IndexID
+	} else if db.cfg.ColdLocalDir != "" && settings.IndexID == "" {
+		settings.IndexID = manifest.NewULID()
+		catalogID = settings.IndexID
 	}
 
 	root, err := os.OpenRoot(db.cfg.Dir)
@@ -1027,8 +1147,10 @@ func (db *DB) Query(ctx context.Context, plan *ir.Plan, opts Options) (*Result, 
 // queryTables pins one version of each source for every scan of the query,
 // including later reads by joins, schema discovery and subqueries.
 type queryTables struct {
-	parts map[string]*colstore.Snapshot
-	names func() []string
+	parts       map[string]*colstore.Snapshot
+	missingCold map[string][]manifest.PartEntry
+	coldDir     string
+	names       func() []string
 }
 
 func (t queryTables) Names() []string { return t.names() }
@@ -1042,6 +1164,13 @@ func (t queryTables) Snapshot(name string) (*colstore.Snapshot, bool) {
 	return s.Narrow(colstore.KeyFilter{}), true
 }
 
+func (t queryTables) MissingCold(name string) ([]manifest.PartEntry, string) {
+	if len(t.missingCold) == 0 {
+		return nil, ""
+	}
+	return t.missingCold[name], t.coldDir
+}
+
 func (t queryTables) release() {
 	for _, s := range t.parts {
 		if s != nil {
@@ -1052,28 +1181,40 @@ func (t queryTables) release() {
 
 // Keep the catalog entry live until the snapshot owns its parts. After
 // that deletion can unlink them while the query continues reading.
-func (db *DB) pinSource(ctx context.Context, name string) (*colstore.Snapshot, error) {
+func (db *DB) pinSource(ctx context.Context, name string) (*colstore.Snapshot, []manifest.PartEntry, error) {
 	db.mu.RLock()
 	defer db.mu.RUnlock()
 	if db.closed {
-		return nil, ErrClosed
+		return nil, nil, ErrClosed
 	}
 	s := db.stores[name]
 	if s == nil {
-		return nil, db.unavailable[name]
+		return nil, nil, db.unavailable[name]
 	}
-	return s.ReadSnapshot(ctx)
+	snap, err := s.ReadSnapshot(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	var missing []manifest.PartEntry
+	if s.ColdUnavailable() {
+		missing = s.MissingColdParts()
+	}
+	return snap, missing, nil
 }
 
 func (db *DB) querySources(ctx context.Context, plan *ir.Plan, defaultSource string) (out queryTables, err error) {
-	tables := queryTables{parts: make(map[string]*colstore.Snapshot), names: sync.OnceValue(func() []string {
-		// A wildcard must not silently return incomplete results.
-		names := db.Names()
-		for name := range db.unavailable {
-			names = append(names, name)
-		}
-		return names
-	})}
+	tables := queryTables{
+		parts:   make(map[string]*colstore.Snapshot),
+		coldDir: db.cfg.ColdLocalDir,
+		names: sync.OnceValue(func() []string {
+			// A wildcard must not silently return incomplete results.
+			names := db.Names()
+			for name := range db.unavailable {
+				names = append(names, name)
+			}
+			return names
+		}),
+	}
 	// A panic while pinning a later source leaves no caller to release
 	// the snapshots already pinned.
 	defer func() {
@@ -1091,9 +1232,16 @@ func (db *DB) querySources(ctx context.Context, plan *ir.Plan, defaultSource str
 			if _, seen := tables.parts[name]; seen {
 				continue
 			}
-			tables.parts[name], pinErr = db.pinSource(ctx, name)
+			var missing []manifest.PartEntry
+			tables.parts[name], missing, pinErr = db.pinSource(ctx, name)
 			if pinErr != nil {
 				return
+			}
+			if len(missing) > 0 {
+				if tables.missingCold == nil {
+					tables.missingCold = make(map[string][]manifest.PartEntry)
+				}
+				tables.missingCold[name] = missing
 			}
 		}
 	}
@@ -1117,10 +1265,12 @@ func (db *DB) querySources(ctx context.Context, plan *ir.Plan, defaultSource str
 // IndexStats describes what an index holds.
 type IndexStats struct {
 	// Retention is the effective age limit, zero if disabled.
-	Retention time.Duration
-	Name      string
-	Rows      uint64
-	Bytes     int64
+	Retention      time.Duration
+	Name           string
+	Rows           uint64
+	Bytes          int64
+	LocalHotBytes  int64
+	LocalColdBytes int64
 	// BufferedBytes counts input bytes waiting for a committed flush.
 	BufferedBytes int64
 	Removed       colstore.RemovalTotals
@@ -1216,7 +1366,13 @@ func (db *DB) Index(name string) (IndexStats, bool) {
 			last = h.MaxTime
 		}
 		st.Rows += h.Rows
-		st.Bytes += int64(h.Size())
+		sz := int64(h.Size())
+		st.Bytes += sz
+		if h.Entry.Location == manifest.LocationLocalCold {
+			st.LocalColdBytes += sz
+		} else {
+			st.LocalHotBytes += sz
+		}
 		st.FilterBytes += h.FilterBytes()
 		st.NgramBytes += h.NgramBytes()
 		st.Parts++

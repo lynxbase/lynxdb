@@ -205,6 +205,64 @@ var envBindings = []envBinding{
 			return nil
 		},
 		func(c *Config) string { return c.Storage.MaxSpillBytes.String() }},
+	{LYNXDB_STORAGE_COLD_LOCAL_DIR, "storage.cold_local_dir",
+		func(c *Config, v string) error {
+			c.Storage.ColdLocalDir = v
+
+			return nil
+		},
+		func(c *Config) string { return c.Storage.ColdLocalDir }},
+	{LYNXDB_STORAGE_COLD_LOCAL_AFTER, "storage.cold_local_after",
+		func(c *Config, v string) error {
+			d, err := ParseDuration(v)
+			if err != nil {
+				return err
+			}
+			c.Storage.ColdLocalAfter = d
+
+			return nil
+		},
+		func(c *Config) string { return c.Storage.ColdLocalAfter.String() }},
+	{LYNXDB_STORAGE_COLD_LOCAL_ON_MISSING, "storage.cold_local_on_missing",
+		func(c *Config, v string) error {
+			c.Storage.ColdLocalOnMissing = v
+
+			return nil
+		},
+		func(c *Config) string { return c.Storage.ColdLocalOnMissing }},
+	{LYNXDB_STORAGE_HOT_MAX_BYTES, "storage.hot_max_bytes",
+		func(c *Config, v string) error {
+			b, err := ParseByteSize(v)
+			if err != nil {
+				return err
+			}
+			c.Storage.HotMaxBytes = b
+
+			return nil
+		},
+		func(c *Config) string { return c.Storage.HotMaxBytes.String() }},
+	{LYNXDB_STORAGE_MOVE_FACTOR, "storage.move_factor",
+		func(c *Config, v string) error {
+			f, err := strconv.ParseFloat(v, 64)
+			if err != nil {
+				return err
+			}
+			c.Storage.MoveFactor = f
+
+			return nil
+		},
+		func(c *Config) string { return strconv.FormatFloat(c.Storage.MoveFactor, 'f', -1, 64) }},
+	{LYNXDB_STORAGE_TIER_BANDWIDTH_LIMIT, "storage.tier_bandwidth_limit",
+		func(c *Config, v string) error {
+			b, err := ParseByteSize(v)
+			if err != nil {
+				return err
+			}
+			c.Storage.TierBandwidthLimit = b
+
+			return nil
+		},
+		func(c *Config) string { return c.Storage.TierBandwidthLimit.String() }},
 	{LYNXDB_STORAGE_PARTITION, "storage.partition",
 		func(c *Config, v string) error {
 			d, err := ParseDuration(v)

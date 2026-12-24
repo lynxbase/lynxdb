@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore"
+	"github.com/lynxbase/lynxdb/pkg/colstore/manifest"
 )
 
 func (db *DB) partitionStore(index string) (*colstore.Store, error) {
@@ -62,4 +63,14 @@ func (db *DB) AttachPartition(ctx context.Context, index, src string) (colstore.
 		return colstore.PartitionStats{}, err
 	}
 	return s.AttachPartition(ctx, src)
+}
+
+// MovePartition atomically moves the partition starting at start to target
+// (LocationLocal or LocationLocalCold) without blocking queries or ingest.
+func (db *DB) MovePartition(ctx context.Context, index string, start time.Time, target manifest.Location, opts ...colstore.MoveOptions) (colstore.PartitionStats, error) {
+	s, err := db.partitionStore(index)
+	if err != nil {
+		return colstore.PartitionStats{}, err
+	}
+	return s.MovePartition(ctx, start, target, opts...)
 }

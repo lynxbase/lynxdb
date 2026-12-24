@@ -35,6 +35,12 @@ type StoreOptions struct {
 	// DataDir is the server data directory, where partition archives cannot
 	// be written or read. An empty value protects the store directory.
 	DataDir string
+	// ColdDir is the per-index directory on the optional second local volume
+	// (<cold_local_dir>/indexes/<index_id>). Empty disables cold local tiering.
+	ColdDir string
+	// ColdOnMissing controls startup behavior when ColdDir is missing for
+	// LocationLocalCold entries: ColdOnMissingFail (default) or ColdOnMissingSetAside.
+	ColdOnMissing ColdVolumePolicy
 	// SortKey orders the rows of every run, rows equal in it by their
 	// time; empty orders them by time alone.
 	SortKey []string
@@ -327,7 +333,16 @@ func OpenStore(path string, opts StoreOptions) (*Store, error) {
 	if opts.TimeField != "" {
 		opts.Part.NoWords = append([]string{opts.TimeField}, opts.TimeFields...)
 	}
-	dir, err := OpenDir(path)
+	var dir *Dir
+	var err error
+	if opts.ColdDir != "" || opts.ColdOnMissing != ColdOnMissingFail {
+		dir, err = OpenDirWithOptions(path, DirOptions{
+			ColdDir:       opts.ColdDir,
+			ColdOnMissing: opts.ColdOnMissing,
+		})
+	} else {
+		dir, err = OpenDir(path)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -383,6 +398,18 @@ func OpenStore(path string, opts StoreOptions) (*Store, error) {
 
 // Table returns the table of live parts.
 func (s *Store) Table() *Table { return s.dir.Table() }
+
+// DirPath returns the store's primary (hot) directory path.
+func (s *Store) DirPath() string { return s.dir.Path() }
+
+// ColdDirPath returns the store's optional cold local directory path.
+func (s *Store) ColdDirPath() string { return s.dir.ColdPath() }
+
+// ColdUnavailable reports whether cold parts were set aside at startup.
+func (s *Store) ColdUnavailable() bool { return s.dir.ColdUnavailable() }
+
+// MissingColdParts returns the LocationLocalCold manifest entries set aside at startup.
+func (s *Store) MissingColdParts() []manifest.PartEntry { return s.dir.MissingColdParts() }
 
 // Lost is Dir.Lost for the store's directory.
 func (s *Store) Lost() []string { return s.dir.Lost() }
@@ -2213,12 +2240,17 @@ func (s *Store) mergeRuns(runs []sortedRun, intermediate, lone bool) (err error)
 	var srcs []*part.Part
 	var rows uint64
 	tier := 0
+	targetLoc := manifest.LocationLocal
+	canWriteCold := s.dir.ColdPath() != "" && !s.dir.ColdUnavailable()
 	for _, r := range runs {
 		tier = max(tier, r.tier)
 		for _, h := range r.parts {
 			inputs = append(inputs, h)
 			srcs = append(srcs, h.Part)
 			rows += h.Rows
+			if canWriteCold && h.Entry.Location == manifest.LocationLocalCold {
+				targetLoc = manifest.LocationLocalCold
+			}
 		}
 	}
 	coresLimit := runtime.GOMAXPROCS(0)
@@ -2228,7 +2260,7 @@ func (s *Store) mergeRuns(runs []sortedRun, intermediate, lone bool) (err error)
 		coresLimit = max(1, cap(s.opts.MergeWorkers))
 	}
 	n := mergeRangeCount(rows, coresLimit, len(runs), s.opts.BlockRows)
-	rm := &rangeMerges{s: s, srcs: srcs, runs: len(runs), opts: s.opts.Part, lone: lone, workerPool: s.workerPool}
+	rm := &rangeMerges{s: s, srcs: srcs, runs: len(runs), opts: s.opts.Part, lone: lone, workerPool: s.workerPool, targetLoc: targetLoc}
 	rm.opts.Intermediate = intermediate
 	if rm.opts.FilterGroupBlocks == 0 {
 		rm.opts.FilterGroupBlocks = part.CompactFilterGroupBlocks
@@ -2330,6 +2362,7 @@ type rangeMerges struct {
 	minPartRows int
 	opts        part.Options
 	meta        PartMeta
+	targetLoc   manifest.Location
 	// before, stop, onError and unparked customize staged load merges; zero
 	// values keep the background merger's giveWay and open-file defaults.
 	before      func() error
@@ -2518,7 +2551,7 @@ func (rm *rangeMerges) merge(r *mergeRange) error {
 	defer rm.s.opts.MergeBudget.Release(r.bytes)
 	// A thief may be waiting even if we never reach MergeBoundsLimit.
 	defer r.limit.End()
-	pf, err := rm.s.dir.Create()
+	pf, err := rm.s.dir.CreateAt(rm.targetLoc)
 	if err != nil {
 		return err
 	}

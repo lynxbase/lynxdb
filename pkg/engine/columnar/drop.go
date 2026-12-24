@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 )
@@ -51,6 +52,10 @@ func (db *DB) DeleteIndex(index string) (DeletedIndex, bool, error) {
 		return DeletedIndex{}, false, nil
 	}
 	dirName := db.dirNameLocked(index)
+	coldID := db.settings[index].IndexID
+	if coldID == "" {
+		coldID = db.indexIDs[index]
+	}
 	db.creating[index] = make(chan struct{})
 	db.mu.Unlock()
 	defer db.finishCreate(index, nil, Settings{}, "")
@@ -92,6 +97,12 @@ func (db *DB) DeleteIndex(index string) (DeletedIndex, bool, error) {
 	}
 	if removeErr := root.RemoveAll(aside); removeErr != nil {
 		return removed, true, errors.Join(err, removeErr)
+	}
+	if db.cfg.ColdLocalDir != "" && coldID != "" {
+		if coldRoot, cerr := os.OpenRoot(filepath.Join(db.cfg.ColdLocalDir, "indexes")); cerr == nil {
+			_ = coldRoot.RemoveAll(coldID)
+			_ = coldRoot.Close()
+		}
 	}
 	return removed, true, errors.Join(err, syncDir(root, "."))
 }

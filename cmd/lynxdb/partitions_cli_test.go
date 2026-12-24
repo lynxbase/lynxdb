@@ -4,13 +4,18 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/lynxbase/lynxdb/pkg/api/rest"
 	"github.com/lynxbase/lynxdb/pkg/client"
+	"github.com/lynxbase/lynxdb/pkg/config"
 )
 
 func TestPartitionsCLITransfer(t *testing.T) {
@@ -78,5 +83,84 @@ func TestPartitionsCLITimeout(t *testing.T) {
 	_, _, err := runCmd(t, "--server", srv.URL, "partitions", "list", "web", "--timeout", "20ms")
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("list: %v, want deadline exceeded", err)
+	}
+}
+
+func TestPartitionsCLIMove(t *testing.T) {
+	cfg := rest.Config{
+		Addr:    "127.0.0.1:0",
+		DataDir: t.TempDir(),
+		Logger:  slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Storage: config.StorageConfig{
+			ColdLocalDir: t.TempDir(),
+			Partition:    config.Duration(24 * time.Hour),
+		},
+	}
+	srv, err := rest.NewServer(cfg)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		err := srv.Start(ctx)
+		if ctx.Err() != nil {
+			err = nil
+		}
+		done <- err
+	}()
+	t.Cleanup(func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	})
+	srv.WaitReady()
+	baseURL := "http://" + srv.Addr()
+
+	resp, err := http.Post(baseURL+"/api/v1/ingest?index=main", "application/x-ndjson",
+		strings.NewReader("{\"_time\":\"2026-10-01T01:00:00Z\",\"msg\":\"move-me\"}\n"))
+	if err != nil {
+		t.Fatalf("ingest: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("ingest status: %d", resp.StatusCode)
+	}
+
+	stdout, _, err := runCmd(t, "--server", baseURL, "--format", "json", "partitions", "move", "main", "2026-10-01", "--to", "cold_local")
+	if err != nil {
+		t.Fatalf("partitions move -> cold_local: %v", err)
+	}
+	var p client.PartitionInfo
+	if err := json.Unmarshal([]byte(stdout), &p); err != nil {
+		t.Fatalf("unmarshal move output %q: %v", stdout, err)
+	}
+	if p.Tier != "cold_local" || p.Events != 1 || p.Bytes <= 0 {
+		t.Fatalf("unexpected partition after move: %+v", p)
+	}
+
+	stdout, _, err = runCmd(t, "--server", baseURL, "--format", "json", "partitions", "move", "main", "2026-10-01", "--to", "hot")
+	if err != nil {
+		t.Fatalf("partitions move -> hot: %v", err)
+	}
+	if err := json.Unmarshal([]byte(stdout), &p); err != nil {
+		t.Fatalf("unmarshal reverse move output %q: %v", stdout, err)
+	}
+	if p.Tier != "hot" {
+		t.Fatalf("expected tier hot after reverse move, got %+v", p)
+	}
+
+	// Verify lynxdb indexes reports local_hot_bytes and local_cold_bytes.
+	idxOut, _, err := runCmd(t, "--server", baseURL, "--format", "json", "indexes")
+	if err != nil {
+		t.Fatalf("indexes: %v", err)
+	}
+	var idx client.IndexInfo
+	if err := json.Unmarshal([]byte(idxOut), &idx); err != nil {
+		t.Fatalf("unmarshal indexes %q: %v", idxOut, err)
+	}
+	if idx.LocalHotBytes <= 0 || idx.LocalColdBytes != 0 {
+		t.Fatalf("unexpected index tier bytes: %+v", idx)
 	}
 }

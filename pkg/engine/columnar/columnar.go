@@ -86,12 +86,13 @@ type Result struct {
 	// error, such as a field that none of the indexes it reads holds.
 	Warnings []string
 
-	total    int
-	partial  bool
-	rows     []map[string]event.Value
-	rowBytes int64
-	table    *exec.Result
-	schema   ir.Schema
+	total      int
+	partial    bool
+	incomplete bool
+	rows       []map[string]event.Value
+	rowBytes   int64
+	table      *exec.Result
+	schema     ir.Schema
 }
 
 // pushedSource starts the name of the source that stands for a part of a
@@ -124,10 +125,12 @@ func Run(ctx context.Context, plan *ir.Plan, tables Tables, opts Options) (*Resu
 		return nil, budget.Check(err)
 	}
 	warnings = append(warnings, r.absentFields(root)...)
+	coldWarnings, coldIncomplete := r.missingColdWarnings(root)
+	warnings = append(warnings, coldWarnings...)
 	if root, err = r.push(prepareAggs(root), true); err != nil {
 		return nil, budget.Check(err)
 	}
-	out := &Result{Warnings: warnings}
+	out := &Result{Warnings: warnings, incomplete: coldIncomplete}
 	if schema := plan.Root.Schema(); !schema.Open {
 		out.Columns = schema.Names()
 	}

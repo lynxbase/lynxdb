@@ -5,6 +5,8 @@ import (
 	"time"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore"
+	"github.com/lynxbase/lynxdb/pkg/colstore/manifest"
+	"github.com/lynxbase/lynxdb/pkg/colstore/tier"
 )
 
 // ListPartitions describes the live partitions of an index in time order.
@@ -39,4 +41,62 @@ func (db *DB) AttachPartition(ctx context.Context, index, src string) (colstore.
 	}
 	stats, err := db.core.AttachPartition(ctx, index, src)
 	return stats, db.writeError(err)
+}
+
+// MovePartition atomically moves the partition starting at start between the
+// hot volume (LocationLocal) and cold_local_dir (LocationLocalCold).
+func (db *DB) MovePartition(ctx context.Context, index string, start time.Time, target manifest.Location) (colstore.PartitionStats, error) {
+	switch target {
+	case manifest.LocationLocalCold:
+		if db.cfg.ColdLocalDir == "" {
+			return colstore.PartitionStats{}, colstore.ErrColdVolumeNotConfigured
+		}
+		if db.core.HasUnavailableColdVolume() {
+			return colstore.PartitionStats{}, colstore.ErrColdVolumeUnavailable
+		}
+		if db.coldLowSpace.Load() {
+			return colstore.PartitionStats{}, ErrLowSpace
+		}
+	case manifest.LocationLocal:
+		if db.pressure.Load() != nil {
+			return colstore.PartitionStats{}, ErrLowSpace
+		}
+	default:
+		return colstore.PartitionStats{}, colstore.ErrInvalidTier
+	}
+
+	var opts []colstore.MoveOptions
+	if db.tierManager != nil {
+		opts = []colstore.MoveOptions{{CopyFile: db.tierManager.Budget().CopyFile}}
+	}
+	started := time.Now()
+	stats, err := db.core.MovePartition(ctx, index, start, target, opts...)
+	if db.cfg.TierObserver != nil {
+		dir := tier.DirectionHotToCold
+		if target == manifest.LocationLocal {
+			dir = tier.DirectionColdToHot
+		}
+		var movedBytes int64
+		if err == nil {
+			movedBytes = stats.Bytes
+		}
+		db.cfg.TierObserver.ObserveTierMove(dir, time.Since(started), movedBytes, err)
+	}
+	if target == manifest.LocationLocal {
+		return stats, db.writeError(err)
+	}
+	if colstore.IsDiskFull(err) {
+		db.coldLowSpace.Store(true)
+		return stats, ErrLowSpace
+	}
+	return stats, err
+}
+
+// RunTieringOnce triggers one synchronous evaluation of automatic tiering
+// policies across all indexes.
+func (db *DB) RunTieringOnce(ctx context.Context) ([]tier.MovedPartition, error) {
+	if db.tierManager == nil {
+		return nil, nil
+	}
+	return db.tierManager.RunOnce(ctx)
 }

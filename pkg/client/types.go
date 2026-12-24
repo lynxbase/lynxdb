@@ -320,6 +320,8 @@ type IndexInfo struct {
 	Name                 string `json:"name"`
 	Events               int64  `json:"events"`
 	Bytes                int64  `json:"bytes"`
+	LocalHotBytes        int64  `json:"local_hot_bytes"`
+	LocalColdBytes       int64  `json:"local_cold_bytes"`
 	Parts                int    `json:"parts"`
 	Retention            string `json:"retention,omitempty"`
 	RetentionOverride    string `json:"retention_override,omitempty"`

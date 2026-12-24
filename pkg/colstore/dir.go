@@ -56,14 +56,52 @@ var ErrClosed = errors.New("colstore: closed")
 // made durable nor taken back.
 var ErrFailed = errors.New("colstore: directory takes no changes after a failed manifest write")
 
-// Dir keeps a table's parts as files in one directory. A manifest, an
-// append-only log of part set changes, names the live files; a change is
-// visible to readers only after its record is on disk.
+// ErrColdVolumeUnavailable reports that the configured cold local volume is
+// missing, unmounted, or unreadable for parts stored with LocationLocalCold.
+var ErrColdVolumeUnavailable = errors.New("colstore: cold local volume unavailable")
+
+// ErrColdVolumeNotConfigured reports an operation targeting LocationLocalCold
+// when no cold local volume directory is configured.
+var ErrColdVolumeNotConfigured = errors.New("colstore: cold local volume is not configured")
+
+// ColdVolumePolicy controls how OpenDirWithOptions responds when cold_local_dir
+// is missing or unmounted for manifest entries stored at LocationLocalCold.
+type ColdVolumePolicy uint8
+
+const (
+	// ColdOnMissingFail refuses to open the directory if any LocationLocalCold
+	// part cannot be opened from the cold volume.
+	ColdOnMissingFail ColdVolumePolicy = iota
+	// ColdOnMissingSetAside opens hot LocationLocal parts and sets missing
+	// LocationLocalCold parts aside so the server can start degraded.
+	ColdOnMissingSetAside
+)
+
+// DirOptions configures OpenDirWithOptions.
+type DirOptions struct {
+	// ColdDir is the per-index directory on the second local volume
+	// (<cold_local_dir>/indexes/<index_id>). Empty disables cold local tiering.
+	ColdDir string
+	// ColdOnMissing selects fail (default) or set_aside when cold parts are missing.
+	ColdOnMissing ColdVolumePolicy
+}
+
+type retiredKey struct {
+	name string
+	loc  manifest.Location
+}
+
+// Dir keeps a table's parts as files across its primary directory and an
+// optional second local cold directory. A manifest, an append-only log of part
+// set changes, names the live files and their Location; a change is visible to
+// readers only after its record is on disk.
 type Dir struct {
-	path    string
-	table   *Table
-	nextID  atomic.Uint64
-	nextRun atomic.Uint64
+	path          string
+	coldPath      string
+	coldOnMissing ColdVolumePolicy
+	table         *Table
+	nextID        atomic.Uint64
+	nextRun       atomic.Uint64
 	// flushed and merged count the bytes of the part files committed
 	// without and with parts they replace.
 	flushed, merged atomic.Int64
@@ -79,15 +117,17 @@ type Dir struct {
 	size  int64
 	first uint32
 	// end holds the marks; slot is the one of the log in use.
-	end    *os.File
-	slot   int
-	lost   []string
-	live   map[*Handle]*partFileRef
-	mstore manifest.Store
+	end             *os.File
+	slot            int
+	lost            []string
+	live            map[*Handle]*partFileRef
+	mstore          manifest.Store
+	coldUnavailable atomic.Bool
+	missingCold     []manifest.PartEntry
 	// Retired parts can outlive the directory through a snapshot. Close
 	// unlinks those still pinned before a new directory can reuse their names.
 	retiredMu sync.Mutex
-	retired   map[string]struct{}
+	retired   map[retiredKey]struct{}
 	// failed, once set, is what every further change returns.
 	failed   atomic.Pointer[error] // read by health probes without waiting for a manifest sync
 	onRetire func(cacheID uint64)
@@ -98,6 +138,7 @@ type Dir struct {
 // partFileRef ties a live handle to its file.
 type partFileRef struct {
 	name string
+	loc  manifest.Location
 	meta PartMeta
 	// data maps the part file, and blocks maps it once more for the
 	// column chunks when they have advice of their own.
@@ -121,15 +162,23 @@ type PartMeta struct {
 // removed only under a mark that says the manifest has lost no record;
 // without one it is moved to the lost+found directory, see Lost.
 func OpenDir(path string) (*Dir, error) {
+	return OpenDirWithOptions(path, DirOptions{})
+}
+
+// OpenDirWithOptions opens the table stored in path with optional cold local
+// volume resolution for LocationLocalCold entries.
+func OpenDirWithOptions(path string, opts DirOptions) (*Dir, error) {
 	if err := os.MkdirAll(path, 0o755); err != nil {
 		return nil, err
 	}
 	d := &Dir{
-		path:     path,
-		table:    NewTable(),
-		writerID: manifest.NewUUIDv7(),
-		live:     map[*Handle]*partFileRef{},
-		retired:  map[string]struct{}{},
+		path:          path,
+		coldPath:      opts.ColdDir,
+		coldOnMissing: opts.ColdOnMissing,
+		table:         NewTable(),
+		writerID:      manifest.NewUUIDv7(),
+		live:          map[*Handle]*partFileRef{},
+		retired:       map[retiredKey]struct{}{},
 	}
 	// Run 0 is left to parts without a run.
 	d.nextRun.Store(1)
@@ -161,9 +210,27 @@ func OpenDir(path string) (*Dir, error) {
 		return nil, err
 	}
 
-	liveNames := make(map[string]struct{}, len(snap.Parts))
+	hasCold := false
 	for i := range snap.Parts {
-		liveNames[snap.Parts[i].Key] = struct{}{}
+		if snap.Parts[i].Location == manifest.LocationLocalCold {
+			hasCold = true
+			break
+		}
+	}
+
+	var liveNames map[string]struct{}
+	var liveLoc map[string]manifest.Location
+	if !hasCold && d.coldPath == "" {
+		liveNames = make(map[string]struct{}, len(snap.Parts))
+		for i := range snap.Parts {
+			liveNames[snap.Parts[i].Key] = struct{}{}
+		}
+	} else {
+		liveLoc = make(map[string]manifest.Location, len(snap.Parts))
+		for i := range snap.Parts {
+			pe := &snap.Parts[i]
+			liveLoc[pe.Key] = pe.Location
+		}
 	}
 
 	entries, err := os.ReadDir(path)
@@ -176,37 +243,112 @@ func OpenDir(path string) (*Dir, error) {
 		d.skipID(e.Name())
 	}
 	var unnamed []string
+	var staleHot []string
 	for _, e := range entries {
 		name := e.Name()
 		if !strings.HasSuffix(name, partSuffix) && !strings.HasSuffix(name, tmpSuffix) {
 			continue
 		}
 		d.skipID(name)
-		if _, ok := liveNames[name]; !ok {
+		if liveNames != nil {
+			if _, ok := liveNames[name]; !ok {
+				if missing && strings.HasSuffix(name, partSuffix) {
+					return nil, fmt.Errorf("%w: part %s has no manifest", ErrManifest, name)
+				}
+				unnamed = append(unnamed, name)
+			}
+			continue
+		}
+		loc, ok := liveLoc[name]
+		if !ok {
 			// A finished part is written after the manifest exists, so one
 			// without a manifest lost it and may be live.
 			if missing && strings.HasSuffix(name, partSuffix) {
 				return nil, fmt.Errorf("%w: part %s has no manifest", ErrManifest, name)
 			}
 			unnamed = append(unnamed, name)
+		} else if loc != manifest.LocationLocal {
+			// Part is live on another tier (e.g. crash after manifest commit
+			// before unlinking the hot copy). Clean once the live copy opens.
+			staleHot = append(staleHot, name)
+		}
+	}
+
+	var staleCold []string
+	var coldLost []string
+	coldDirMissing := false
+	if hasCold && d.coldPath == "" {
+		if opts.ColdOnMissing != ColdOnMissingSetAside {
+			return nil, fmt.Errorf("%w: manifest references cold parts but storage.cold_local_dir is not configured", ErrColdVolumeUnavailable)
+		}
+		coldDirMissing = true
+		d.coldUnavailable.Store(true)
+	} else if d.coldPath != "" {
+		coldEntries, cerr := readDirEntries(d.coldPath)
+		switch {
+		case cerr == nil:
+			for _, e := range coldEntries {
+				name := e.Name()
+				if !strings.HasSuffix(name, partSuffix) && !strings.HasSuffix(name, tmpSuffix) {
+					continue
+				}
+				d.skipID(name)
+				loc, ok := liveLoc[name]
+				if !ok {
+					if slot >= 0 || strings.HasSuffix(name, tmpSuffix) {
+						staleCold = append(staleCold, name)
+					} else {
+						coldLost = append(coldLost, name)
+					}
+				} else if loc != manifest.LocationLocalCold {
+					// Stale aborted move copy or un-unlinked reverse move copy.
+					staleCold = append(staleCold, name)
+				}
+			}
+		case errors.Is(cerr, os.ErrNotExist) && !hasCold:
+			// Fresh cold directory with no cold parts yet; created lazily on first move.
+		case hasCold:
+			if opts.ColdOnMissing != ColdOnMissingSetAside {
+				return nil, fmt.Errorf("%w: %s: %w", ErrColdVolumeUnavailable, d.coldPath, cerr)
+			}
+			coldDirMissing = true
+			d.coldUnavailable.Store(true)
 		}
 	}
 
 	// Restore the same part positions used by the live table before the restart.
-	ordered := make([]string, len(snap.Parts))
-	metas := make([]PartMeta, len(snap.Parts))
-	for i := range snap.Parts {
-		pe := &snap.Parts[i]
-		ordered[i] = pe.Key
-		meta := PartMeta{Run: pe.Run, Tier: pe.Tier, Partition: pe.Partition}
-		if meta.Run >= d.nextRun.Load() {
-			d.nextRun.Store(meta.Run + 1)
+	openParts := snap.Parts
+	if coldDirMissing {
+		openParts = make([]manifest.PartEntry, 0, len(snap.Parts))
+		for i := range snap.Parts {
+			pe := &snap.Parts[i]
+			if pe.Run >= d.nextRun.Load() {
+				d.nextRun.Store(pe.Run + 1)
+			}
+			if pe.Location == manifest.LocationLocalCold {
+				d.missingCold = append(d.missingCold, *pe)
+				continue
+			}
+			openParts = append(openParts, *pe)
 		}
-		metas[i] = meta
+	} else {
+		for i := range snap.Parts {
+			if run := snap.Parts[i].Run; run >= d.nextRun.Load() {
+				d.nextRun.Store(run + 1)
+			}
+		}
 	}
-	handles, refs, badIdx, err := d.openMany(ordered, metas)
+	handles, refs, missingEntries, badIdx, err := d.openManyEntries(openParts, opts.ColdOnMissing == ColdOnMissingSetAside)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %s: %w", ErrManifest, ordered[badIdx], err)
+		bad := &openParts[badIdx]
+		if bad.Location == manifest.LocationLocalCold && errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("%w: %s (%s): %w", ErrColdVolumeUnavailable, d.coldPath, bad.Key, err)
+		}
+		return nil, fmt.Errorf("%w: %s: %w", ErrManifest, bad.Key, err)
+	}
+	if len(missingEntries) > 0 {
+		d.coldUnavailable.Store(true)
+		d.missingCold = append(d.missingCold, missingEntries...)
 	}
 	for i, h := range handles {
 		d.live[h] = refs[i]
@@ -220,6 +362,26 @@ func OpenDir(path string) (*Dir, error) {
 		d.table.Close()
 
 		return nil, err
+	}
+	// Clean stale duplicates whose live copy on the other volume opened cleanly.
+	// If a cold part is set aside (missing), keep any stale hot copy untouched.
+	var missingKeys map[string]struct{}
+	if len(d.missingCold) > 0 {
+		missingKeys = make(map[string]struct{}, len(d.missingCold))
+		for i := range d.missingCold {
+			missingKeys[d.missingCold[i].Key] = struct{}{}
+		}
+	}
+	if len(staleHot) > 0 {
+		removeFilesInDir(path, staleHot, missingKeys)
+	}
+	if len(staleCold) > 0 {
+		removeFilesInDir(d.coldPath, staleCold, nil)
+	}
+	if len(coldLost) > 0 {
+		if lostCold, lerr := tidy(d.coldPath, coldLost, 0, 0, false); lerr == nil {
+			d.lost = append(d.lost, lostCold...)
+		}
 	}
 	if d.log, err = os.OpenFile(file, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o644); err != nil {
 		d.table.Close()
@@ -328,14 +490,14 @@ func partID(name string) (uint64, bool) {
 }
 
 // buildPartEntry constructs the self-describing LXMF v1 PartEntry for a local part.
-func buildPartEntry(name string, meta PartMeta, p *part.Part, size uint64) manifest.PartEntry {
+func buildPartEntry(name string, loc manifest.Location, meta PartMeta, p *part.Part, size uint64) manifest.PartEntry {
 	id, _ := partID(name)
 	th := p.TailHint()
 
 	return manifest.PartEntry{
 		PartID:    id,
 		Key:       name,
-		Location:  manifest.LocationLocal,
+		Location:  loc,
 		Size:      size,
 		Run:       meta.Run,
 		Tier:      meta.Tier,
@@ -351,6 +513,38 @@ func buildPartEntry(name string, meta PartMeta, p *part.Part, size uint64) manif
 			DirsLen:   p.DirsLen(),
 		},
 	}
+}
+
+func (d *Dir) dirForLocation(loc manifest.Location) string {
+	if loc == manifest.LocationLocalCold && d.coldPath != "" {
+		return d.coldPath
+	}
+	return d.path
+}
+
+func (d *Dir) partPath(name string, loc manifest.Location) string {
+	return filepath.Join(d.dirForLocation(loc), name)
+}
+
+// Path returns the primary (hot) directory path.
+func (d *Dir) Path() string { return d.path }
+
+// ColdPath returns the optional cold local directory path, or empty when unset.
+func (d *Dir) ColdPath() string { return d.coldPath }
+
+// ColdUnavailable reports whether cold parts were set aside at startup because
+// the cold local volume was missing or unmounted.
+func (d *Dir) ColdUnavailable() bool { return d.coldUnavailable.Load() }
+
+// MissingColdParts returns a copy of the LocationLocalCold manifest entries
+// that were set aside at startup under ColdOnMissingSetAside.
+func (d *Dir) MissingColdParts() []manifest.PartEntry {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if len(d.missingCold) == 0 {
+		return nil
+	}
+	return slices.Clone(d.missingCold)
 }
 
 // localMMapSource adapts a local memory-mapped part file to part.DirectPartSource.
@@ -412,15 +606,92 @@ func (s *localMMapSource) PrefetchRanges(_ context.Context, ranges []part.ByteRa
 
 func (s *localMMapSource) Close() error { return nil }
 
-// openMany opens names concurrently across up to GOMAXPROCS goroutines,
-// preserving manifest order and releasing every opened handle if any fails.
-func (d *Dir) openMany(names []string, metas []PartMeta) ([]*Handle, []*partFileRef, int, error) {
+// openManyEntries opens manifest PartEntries concurrently across up to
+// GOMAXPROCS goroutines without copying key/meta slices. When setAsideCold is
+// true, missing LocationLocalCold files are returned in missing instead of failing.
+func (d *Dir) openManyEntries(
+	entries []manifest.PartEntry,
+	setAsideCold bool,
+) ([]*Handle, []*partFileRef, []manifest.PartEntry, int, error) {
+	n := len(entries)
+	if n == 0 {
+		return nil, nil, nil, -1, nil
+	}
+	if n == 1 {
+		pe := &entries[0]
+		h, ref, err := d.openAt(pe.Key, pe.Location, PartMeta{Run: pe.Run, Tier: pe.Tier, Partition: pe.Partition})
+		if err != nil {
+			if setAsideCold && pe.Location == manifest.LocationLocalCold && errors.Is(err, os.ErrNotExist) {
+				return nil, nil, []manifest.PartEntry{*pe}, -1, nil
+			}
+			return nil, nil, nil, 0, err
+		}
+
+		return []*Handle{h}, []*partFileRef{ref}, nil, -1, nil
+	}
+	handles := make([]*Handle, n)
+	refs := make([]*partFileRef, n)
+	errs := make([]error, n)
+	workers := min(n, runtime.GOMAXPROCS(0))
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := int(next.Add(1)) - 1; i < n; i = int(next.Add(1)) - 1 {
+				pe := &entries[i]
+				handles[i], refs[i], errs[i] = d.openAt(pe.Key, pe.Location, PartMeta{Run: pe.Run, Tier: pe.Tier, Partition: pe.Partition})
+			}
+		}()
+	}
+	wg.Wait()
+	var missing []manifest.PartEntry
+	for i, err := range errs {
+		if err == nil {
+			continue
+		}
+		if setAsideCold && entries[i].Location == manifest.LocationLocalCold && errors.Is(err, os.ErrNotExist) {
+			missing = append(missing, entries[i])
+			continue
+		}
+		for _, h := range handles {
+			if h != nil {
+				h.release()
+			}
+		}
+
+		return nil, nil, nil, i, err
+	}
+	if len(missing) > 0 {
+		keptH := handles[:0]
+		keptR := refs[:0]
+		for i := range handles {
+			if handles[i] != nil {
+				keptH = append(keptH, handles[i])
+				keptR = append(keptR, refs[i])
+			}
+		}
+		handles, refs = keptH, keptR
+	}
+
+	return handles, refs, missing, -1, nil
+}
+
+// openManyAt opens names concurrently across up to GOMAXPROCS goroutines at
+// their respective Location directories, preserving order and releasing every
+// opened handle if any fails.
+func (d *Dir) openManyAt(
+	names []string,
+	locs []manifest.Location,
+	metas []PartMeta,
+) ([]*Handle, []*partFileRef, int, error) {
 	n := len(names)
 	if n == 0 {
 		return nil, nil, -1, nil
 	}
 	if n == 1 {
-		h, ref, err := d.open(names[0], metas[0])
+		h, ref, err := d.openAt(names[0], locs[0], metas[0])
 		if err != nil {
 			return nil, nil, 0, err
 		}
@@ -438,7 +709,7 @@ func (d *Dir) openMany(names []string, metas []PartMeta) ([]*Handle, []*partFile
 		go func() {
 			defer wg.Done()
 			for i := int(next.Add(1)) - 1; i < n; i = int(next.Add(1)) - 1 {
-				handles[i], refs[i], errs[i] = d.open(names[i], metas[i])
+				handles[i], refs[i], errs[i] = d.openAt(names[i], locs[i], metas[i])
 			}
 		}()
 	}
@@ -458,11 +729,16 @@ func (d *Dir) openMany(names []string, metas []PartMeta) ([]*Handle, []*partFile
 	return handles, refs, -1, nil
 }
 
-// open maps a part file and wraps it in a handle that unmaps it, and
-// deletes it once dead, when its last reader is gone. The part is live only
-// once a manifest record names it.
+// open maps a part file in the primary directory.
 func (d *Dir) open(name string, meta PartMeta) (*Handle, *partFileRef, error) {
-	file := filepath.Join(d.path, name)
+	return d.openAt(name, manifest.LocationLocal, meta)
+}
+
+// openAt maps a part file at loc (LocationLocal or LocationLocalCold) using
+// identical zero-copy mmap DirectPartSource and wraps it in a handle that
+// unmaps it, and deletes it once dead, when its last reader is gone.
+func (d *Dir) openAt(name string, loc manifest.Location, meta PartMeta) (*Handle, *partFileRef, error) {
+	file := d.partPath(name, loc)
 	f, err := os.Open(file)
 	if err != nil {
 		return nil, nil, err
@@ -520,8 +796,9 @@ func (d *Dir) open(name string, meta PartMeta) (*Handle, *partFileRef, error) {
 		p.Detach()
 		p.SetDirReadAhead(func(off, n int) { adviseWillNeed(data, off, n) })
 	}
-	entry := buildPartEntry(name, meta, p, uint64(len(data)))
-	ref := &partFileRef{name: name, meta: meta, data: data, blocks: blocks}
+	entry := buildPartEntry(name, loc, meta, p, uint64(len(data)))
+	ref := &partFileRef{name: name, loc: loc, meta: meta, data: data, blocks: blocks}
+	rk := retiredKey{name: name, loc: loc}
 	h := NewHandle(p, func() {
 		_ = data.Unmap()
 		if blocks != nil {
@@ -529,9 +806,9 @@ func (d *Dir) open(name string, meta PartMeta) (*Handle, *partFileRef, error) {
 		}
 		f.Close()
 		d.retiredMu.Lock()
-		if _, dead := d.retired[name]; dead {
+		if _, dead := d.retired[rk]; dead {
 			os.Remove(file)
-			delete(d.retired, name)
+			delete(d.retired, rk)
 		}
 		d.retiredMu.Unlock()
 	})
@@ -619,6 +896,7 @@ type PartFile struct {
 
 	f    *os.File
 	name string
+	loc  manifest.Location
 	tmp  string
 	size int64
 	// begun is how much of the file the device was asked to start on.
@@ -637,17 +915,35 @@ type PartFile struct {
 // the device to start on them.
 const writebackStep = 1 << 20
 
-// Create starts a part file that is a run of its own. Any number of them can
-// be written at once.
+// Create starts a part file in the primary directory that is a run of its own.
+// Any number of them can be written at once.
 func (d *Dir) Create() (*PartFile, error) {
+	return d.CreateAt(manifest.LocationLocal)
+}
+
+// CreateAt starts a part file at loc (LocationLocal or LocationLocalCold).
+func (d *Dir) CreateAt(loc manifest.Location) (*PartFile, error) {
+	targetDir := d.path
+	if loc == manifest.LocationLocalCold {
+		if d.coldPath == "" {
+			return nil, ErrColdVolumeNotConfigured
+		}
+		if d.coldUnavailable.Load() {
+			return nil, ErrColdVolumeUnavailable
+		}
+		if err := os.MkdirAll(d.coldPath, 0o755); err != nil {
+			return nil, err
+		}
+		targetDir = d.coldPath
+	}
 	name := fmt.Sprintf("%016x%s", d.nextID.Add(1)-1, partSuffix)
-	tmp := filepath.Join(d.path, name+tmpSuffix)
+	tmp := filepath.Join(targetDir, name+tmpSuffix)
 	f, err := os.OpenFile(tmp, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o644)
 	if err != nil {
 		return nil, err
 	}
 
-	return &PartFile{Meta: PartMeta{Run: d.NewRun()}, f: f, name: name, tmp: tmp}, nil
+	return &PartFile{Meta: PartMeta{Run: d.NewRun()}, f: f, name: name, loc: loc, tmp: tmp}, nil
 }
 
 // createStaged starts a disposable part file whose writes stay in the OS page
@@ -991,25 +1287,39 @@ func (d *Dir) commit(add []*PartFile, remove []*Handle, publish func(add, remove
 			}
 			if !recorded {
 				os.Remove(pf.tmp)
-				os.Remove(filepath.Join(d.path, pf.name))
+				removeFileInDir(d.dirForLocation(pf.loc), pf.name)
 			}
 		}
 	}()
 	defer recoverWrite(&err)
 	names := make([]string, len(add))
+	locs := make([]manifest.Location, len(add))
 	metas := make([]PartMeta, len(add))
+	hasHot, hasCold := false, false
 	for i, pf := range add {
-		names[i], metas[i] = pf.name, pf.Meta
+		names[i], locs[i], metas[i] = pf.name, pf.loc, pf.Meta
+		if pf.loc == manifest.LocationLocalCold {
+			hasCold = true
+		} else {
+			hasHot = true
+		}
 	}
 	if err := sideBySide(len(add), len(add), func(i int) error {
-		return add[i].seal(filepath.Join(d.path, names[i]))
+		return add[i].seal(d.partPath(names[i], locs[i]))
 	}); err != nil {
 		return nil, err
 	}
-	if err := syncDir(d.path); err != nil {
-		return nil, err
+	if hasHot || len(add) == 0 {
+		if err := syncDir(d.path); err != nil {
+			return nil, err
+		}
 	}
-	openedHandles, refs, _, err := d.openMany(names, metas)
+	if hasCold {
+		if err := syncDir(d.coldPath); err != nil {
+			return nil, err
+		}
+	}
+	openedHandles, refs, _, err := d.openManyAt(names, locs, metas)
 	if err != nil {
 		return nil, err
 	}
@@ -1102,7 +1412,8 @@ func (d *Dir) commit(add []*PartFile, remove []*Handle, publish func(add, remove
 	}
 	d.retiredMu.Lock()
 	for _, h := range remove {
-		d.retired[d.live[h].name] = struct{}{}
+		ref := d.live[h]
+		d.retired[retiredKey{name: ref.name, loc: ref.loc}] = struct{}{}
 		delete(d.live, h)
 	}
 	d.retiredMu.Unlock()
@@ -1129,6 +1440,140 @@ func (d *Dir) commit(add []*PartFile, remove []*Handle, publish func(add, remove
 	}
 
 	return handles, nil
+}
+
+// CommitLocationSwap atomically switches existing live parts to target
+// (LocationLocal or LocationLocalCold) after their destination files have been
+// written, verified, synced, renamed, and their destination directory synced.
+// Old source files are marked retired and unlinked once all snapshots release
+// their pinned mmap handles. committed reports whether the manifest may already
+// reference the destination files.
+func (d *Dir) CommitLocationSwap(old []*Handle, target manifest.Location, hooks *MoveTestHooks) (handles []*Handle, committed bool, err error) {
+	if len(old) == 0 {
+		return nil, false, nil
+	}
+	defer func() {
+		if err == nil {
+			return
+		}
+		for _, h := range handles {
+			h.release()
+		}
+		handles = nil
+	}()
+	defer recoverWrite(&err)
+
+	names := make([]string, len(old))
+	locs := make([]manifest.Location, len(old))
+	metas := make([]PartMeta, len(old))
+	for i, h := range old {
+		names[i] = h.Entry.Key
+		locs[i] = target
+		metas[i] = h.PartMeta
+	}
+	openedHandles, refs, _, err := d.openManyAt(names, locs, metas)
+	if err != nil {
+		return nil, false, err
+	}
+	handles = openedHandles
+
+	if hooks != nil && hooks.BeforeManifestCommit != nil {
+		if herr := hooks.BeforeManifestCommit(); herr != nil {
+			return handles, false, herr
+		}
+	}
+
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if failed := d.failed.Load(); failed != nil {
+		return handles, false, *failed
+	}
+	for i, h := range old {
+		if d.live[h] == nil || slices.Contains(old[:i], h) {
+			return handles, false, ErrUnknownPart
+		}
+	}
+
+	nowMs := time.Now().UTC().UnixMilli()
+	nextSeq := d.seq + 1
+	addEntries := make([]manifest.PartEntry, len(handles))
+	for i, h := range handles {
+		addEntries[i] = h.Entry
+	}
+
+	// Same-Key entries in Add atomically overwrite the previous Location in
+	// LXMF v1 (ParseLog, LocalStore, S3Store); do not list the same Key in
+	// Remove or replay would delete the newly moved part.
+	if d.mstore != nil {
+		seq, cerr := d.mstore.Commit(context.Background(), manifest.CommitDelta{
+			Add:       addEntries,
+			NextRunID: d.nextRun.Load(),
+		})
+		if cerr != nil {
+			if errors.Is(cerr, manifest.ErrFenced) {
+				d.failed.Store(&cerr)
+				if d.onFence != nil {
+					d.onFence(cerr)
+				}
+			}
+			return handles, d.failed.Load() != nil, cerr
+		}
+		d.seq = seq
+	} else {
+		rec := manifest.DeltaRecord{
+			Seq:           nextSeq,
+			ParentSeq:     d.seq,
+			WriterEpoch:   d.epoch,
+			WriterID:      d.writerID,
+			CommitNonce:   manifest.NewUUIDv7(),
+			CommittedAtMs: nowMs,
+			NextRunID:     d.nextRun.Load(),
+			Add:           addEntries,
+		}
+		encoded, encErr := manifest.EncodeRecord(nil, &rec, false)
+		if encErr != nil {
+			return handles, false, encErr
+		}
+		if err := d.appendLog(encoded); err != nil {
+			return handles, d.failed.Load() != nil, err
+		}
+		d.seq = nextSeq
+	}
+	committed = true
+
+	if hooks != nil && hooks.AfterManifestCommit != nil {
+		if herr := hooks.AfterManifestCommit(); herr != nil {
+			// Manifest already points to target; skip marking old files retired
+			// so tests can simulate a crash right after manifest commit before
+			// source unlinking.
+			return handles, true, herr
+		}
+	}
+
+	for i, h := range handles {
+		d.live[h] = refs[i]
+	}
+	d.retiredMu.Lock()
+	for _, h := range old {
+		ref := d.live[h]
+		d.retired[retiredKey{name: ref.name, loc: ref.loc}] = struct{}{}
+		delete(d.live, h)
+	}
+	d.retiredMu.Unlock()
+
+	if err := d.table.Apply(handles, old); err != nil {
+		failure := fmt.Errorf("%w: %w", ErrFailed, err)
+		d.failed.Store(&failure)
+		return nil, true, failure
+	}
+	if d.onRetire != nil {
+		for _, h := range old {
+			d.onRetire(h.CacheID())
+		}
+	}
+	d.trim()
+
+	return handles, true, nil
 }
 
 // Written returns the bytes of the part files committed so far: those that
@@ -1196,12 +1641,13 @@ func (d *Dir) rewrite() error {
 	if d.mstore != nil {
 		return nil
 	}
-	entries := make([]manifest.PartEntry, 0, len(d.live))
+	entries := make([]manifest.PartEntry, 0, len(d.live)+len(d.missingCold))
 	snap := d.table.Snapshot()
 	defer snap.Release()
 	for _, h := range snap.Parts() {
 		entries = append(entries, h.Entry)
 	}
+	entries = append(entries, d.missingCold...)
 	file := filepath.Join(d.path, manifestName)
 	tmp := file + tmpSuffix
 	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_APPEND|os.O_CREATE|os.O_TRUNC, 0o644)
@@ -1284,14 +1730,56 @@ func (d *Dir) Close() error {
 	}
 	d.table.Close()
 	d.retiredMu.Lock()
-	for name := range d.retired {
-		os.Remove(filepath.Join(d.path, name))
+	for rk := range d.retired {
+		removeFileInDir(d.dirForLocation(rk.loc), rk.name)
 	}
 	clear(d.retired)
 	d.retiredMu.Unlock()
 	d.end.Close()
 
 	return d.log.Close()
+}
+
+func readDirEntries(dir string) ([]os.DirEntry, error) {
+	root, err := os.OpenRoot(filepath.Clean(dir))
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	f, err := root.Open(".")
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return f.ReadDir(-1)
+}
+
+func removeFilesInDir(dir string, names []string, skip map[string]struct{}) {
+	root, err := os.OpenRoot(filepath.Clean(dir))
+	if err != nil {
+		return
+	}
+	defer root.Close()
+	for _, name := range names {
+		if _, omitted := skip[name]; omitted {
+			continue
+		}
+		if filepath.IsLocal(name) && filepath.Base(name) == name {
+			_ = root.Remove(name)
+		}
+	}
+}
+
+func removeFileInDir(dir, name string) {
+	if !filepath.IsLocal(name) || filepath.Base(name) != name {
+		return
+	}
+	root, err := os.OpenRoot(filepath.Clean(dir))
+	if err != nil {
+		return
+	}
+	defer root.Close()
+	_ = root.Remove(name)
 }
 
 // syncDir makes the directory's entries durable.

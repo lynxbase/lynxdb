@@ -52,6 +52,12 @@ var (
 	flagStorageMergeWorkers            int
 	flagStorageSpillDir                string
 	flagStorageMaxSpillBytes           string
+	flagStorageColdLocalDir            string
+	flagStorageColdLocalAfter          string
+	flagStorageColdLocalOnMissing      string
+	flagStorageHotMaxBytes             string
+	flagStorageMoveFactor              float64
+	flagStorageTierBandwidthLimit      string
 	flagQueryMaxMemory                 string
 	flagQueryMaxTotalMemory            string
 	flagQueryMaxWorkers                int
@@ -91,6 +97,12 @@ func init() {
 	serverCmd.Flags().IntVar(&flagStorageMergeWorkers, "storage-merge-workers", 0, "Server-wide concurrent merge worker cap (0 = auto)")
 	serverCmd.Flags().StringVar(&flagStorageSpillDir, "storage-spill-dir", "", "Scratch directory for out-of-core spill files (empty = <data_dir>/spill)")
 	serverCmd.Flags().StringVar(&flagStorageMaxSpillBytes, "storage-max-spill-bytes", "", "Max disk bytes for out-of-core spill files (0 = auto)")
+	serverCmd.Flags().StringVar(&flagStorageColdLocalDir, "storage-cold-local-dir", "", "Second local volume directory for older partitions (empty = disabled)")
+	serverCmd.Flags().StringVar(&flagStorageColdLocalAfter, "storage-cold-local-after", "", "Move closed partitions older than this to cold_local_dir (0 = disabled)")
+	serverCmd.Flags().StringVar(&flagStorageColdLocalOnMissing, "storage-cold-local-on-missing", "", "Behavior if cold_local_dir is missing at startup: fail or set_aside")
+	serverCmd.Flags().StringVar(&flagStorageHotMaxBytes, "storage-hot-max-bytes", "", "Trigger hot-to-cold offload above hot_max_bytes*(1-move_factor) (0 = disabled)")
+	serverCmd.Flags().Float64Var(&flagStorageMoveFactor, "storage-move-factor", 0.2, "Free-space headroom fraction for hot_max_bytes (0.0 <= move_factor < 1.0)")
+	serverCmd.Flags().StringVar(&flagStorageTierBandwidthLimit, "storage-tier-bandwidth-limit", "", "Optional copy throughput limit in bytes/sec during partition moves (0 = unlimited)")
 	serverCmd.Flags().StringVar(&flagQueryMaxMemory, "query-max-memory", "", "Max memory a single query may hold (0 = auto)")
 	serverCmd.Flags().StringVar(&flagQueryMaxTotalMemory, "query-max-total-memory", "", "Max memory all running queries may hold together (0 = auto)")
 	serverCmd.Flags().IntVar(&flagQueryMaxWorkers, "query-max-workers", 0, "Per-query scan worker cap (0 = auto)")

@@ -4,6 +4,8 @@ package database
 // or filesystem paths to unauthenticated probes.
 type Health struct {
 	LowSpace, SpaceUnknown bool
+	ColdVolumeLowSpace     bool
+	ColdVolumeUnavailable  bool
 	IndexUnavailable       bool
 	WriteFailed            bool
 	WriterFenced           bool
@@ -16,7 +18,9 @@ type Health struct {
 func (db *DB) Health() Health {
 	var h Health
 	h.LowSpace = db.pressure.Load() != nil
-	h.SpaceUnknown = db.spaceUnknown.Load()
+	h.SpaceUnknown = db.spaceUnknown.Load() || db.coldSpaceUnk.Load()
+	h.ColdVolumeLowSpace = db.coldLowSpace.Load()
+	h.ColdVolumeUnavailable = db.core.HasUnavailableColdVolume()
 	h.IndexUnavailable = db.core.HasUnavailableIndexes()
 	h.WriteFailed, h.MergesBehind = db.core.WriteHealth()
 	h.WriterFenced = db.core.WriterFenced()

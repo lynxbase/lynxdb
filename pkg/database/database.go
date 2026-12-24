@@ -18,6 +18,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/colstore/exec"
 	"github.com/lynxbase/lynxdb/pkg/colstore/manifest"
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
+	"github.com/lynxbase/lynxdb/pkg/colstore/tier"
 	"github.com/lynxbase/lynxdb/pkg/engine/columnar"
 	"github.com/lynxbase/lynxdb/pkg/ir"
 	"github.com/lynxbase/lynxdb/pkg/mem"
@@ -59,6 +60,20 @@ type Config struct {
 	// MaxSpillBytes caps disk bytes held by out-of-core spill files; zero auto-sizes to
 	// min(64 GiB, 50% of free space on SpillDir).
 	MaxSpillBytes int64
+	// ColdLocalDir is an optional second local volume for older partitions. Empty disables cold local tiering.
+	ColdLocalDir string
+	// ColdLocalAfter moves closed partitions older than this duration to ColdLocalDir (0 = disabled).
+	ColdLocalAfter time.Duration
+	// ColdLocalOnMissing selects fail (default) or set_aside when ColdLocalDir is missing at startup.
+	ColdLocalOnMissing colstore.ColdVolumePolicy
+	// HotMaxBytes triggers hot-to-cold offload above HotMaxBytes*(1-MoveFactor) (0 = disabled).
+	HotMaxBytes int64
+	// MoveFactor sets the headroom fraction on HotMaxBytes (0.0 <= MoveFactor < 1.0).
+	MoveFactor float64
+	// TierBandwidthLimit optionally caps partition copy throughput in bytes/sec (0 = unlimited).
+	TierBandwidthLimit int64
+	// TierObserver optionally receives partition tier move observations for Prometheus metrics.
+	TierObserver tier.TierObserver
 	// MergeMemory sets the byte budget shared by merges across all indexes. Zero selects it automatically.
 	MergeMemory int64
 	// MergeWorkers sets the explicit server-wide background merge worker cap
@@ -157,6 +172,7 @@ type DB struct {
 	mergeBudget     *colstore.MergeBudget
 	spillQuota      *spill.DiskQuota
 	spillStore      *spill.LocalStore
+	tierManager     *tier.TierManager
 	scheduler       AdmissionScheduler
 	fastScheduler   *FairQueueScheduler
 	resultCache     *exec.ResultCache
@@ -170,6 +186,9 @@ type DB struct {
 	retention       RetentionStats
 	pressure        atomic.Pointer[pressure]
 	spaceUnknown    atomic.Bool
+	coldLowSpace    atomic.Bool
+	coldSpaceUnk    atomic.Bool
+	freeSpaceFn     func(dir string) (uint64, error)
 	// expired counts the events refused for being older than the
 	// retention, and told how many of them the log has reported.
 	expired atomic.Int64
@@ -194,7 +213,7 @@ func Open(cfg Config) (*DB, error) {
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
-	db := &DB{cfg: cfg, log: cfg.Logger, stop: make(chan struct{})}
+	db := &DB{cfg: cfg, log: cfg.Logger, stop: make(chan struct{}), freeSpaceFn: freeSpace}
 	var cachePool *mem.BytePool
 	var ingestBudget *colstore.IngestBudget
 	var mergeBudget *colstore.MergeBudget
@@ -224,24 +243,36 @@ func Open(cfg Config) (*DB, error) {
 	if cachePool != nil {
 		cachePool.SetEvictor(mem.ChainEvictor(cachePool.Evictor(), db.resultCache))
 	}
-	core, err := columnar.Open(columnar.Config{Dir: cfg.Dir, Retention: cfg.Retention, MaxIndexes: cfg.MaxIndexes, MergeWorkers: cfg.MergeWorkers, MaxQueryWorkers: cfg.MaxQueryWorkers, Catalog: cfg.Catalog, OnDamagedIndex: func(name string, err error) {
-		cfg.Logger.Error("index unavailable at startup", "index", name, "error", err)
-	}, Store: colstore.StoreOptions{
-		WriteObserver: cfg.WriteObserver,
-		OnDiskFull:    db.noteFull,
-		OnPartRetire:  db.resultCache.InvalidatePart,
-		IngestBudget:  ingestBudget,
-		MergeBudget:   mergeBudget,
-		DataDir:       cfg.DataDir,
-		MergeMemory:   cfg.MergeMemory,
-		TimeFields:    cfg.TimeFields,
-		SortKey:       cfg.SortKey,
-		Partition:     cfg.Partition,
-		FlushInterval: cfg.FlushInterval,
-		// Merges rewrite flushed runs soon, at the level of merged parts.
-		FlushLevel: part.LevelFastest,
-		Part:       part.Options{Dictionary: cfg.PartDictionary, NoWordIndex: cfg.NoWordIndex, NoNgramFilter: cfg.NoNgramFilter},
-	}})
+	core, err := columnar.Open(columnar.Config{
+		Dir:                cfg.Dir,
+		ColdLocalDir:       cfg.ColdLocalDir,
+		ColdLocalOnMissing: cfg.ColdLocalOnMissing,
+		Retention:          cfg.Retention,
+		MaxIndexes:         cfg.MaxIndexes,
+		MergeWorkers:       cfg.MergeWorkers,
+		MaxQueryWorkers:    cfg.MaxQueryWorkers,
+		Catalog:            cfg.Catalog,
+		Logger:             cfg.Logger,
+		OnDamagedIndex: func(name string, err error) {
+			cfg.Logger.Error("index unavailable at startup", "index", name, "error", err)
+		},
+		Store: colstore.StoreOptions{
+			WriteObserver: cfg.WriteObserver,
+			OnDiskFull:    db.noteFull,
+			OnPartRetire:  db.resultCache.InvalidatePart,
+			IngestBudget:  ingestBudget,
+			MergeBudget:   mergeBudget,
+			DataDir:       cfg.DataDir,
+			MergeMemory:   cfg.MergeMemory,
+			TimeFields:    cfg.TimeFields,
+			SortKey:       cfg.SortKey,
+			Partition:     cfg.Partition,
+			FlushInterval: cfg.FlushInterval,
+			// Merges rewrite flushed runs soon, at the level of merged parts.
+			FlushLevel: part.LevelFastest,
+			Part:       part.Options{Dictionary: cfg.PartDictionary, NoWordIndex: cfg.NoWordIndex, NoNgramFilter: cfg.NoNgramFilter},
+		},
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -272,7 +303,32 @@ func Open(cfg Config) (*DB, error) {
 		db.log.Info("reclaimed orphaned spill files on startup",
 			"dir", db.spillStore.Dir(), "files", removed, "bytes", reclaimed)
 	}
+	if cfg.ColdLocalDir != "" {
+		var mergePool *mem.BytePool
+		if cfg.RootPool != nil {
+			mergePool = cfg.RootPool.Merge
+		}
+		ioBudget := tier.NewStorageIOBudget(tier.DefaultIOBudgetBytes, mergePool, cfg.TierBandwidthLimit)
+		db.tierManager = tier.NewTierManager(tier.LocalTierConfig{
+			Provider:       db.core,
+			HotDir:         db.core.Dir(),
+			ColdLocalDir:   cfg.ColdLocalDir,
+			ColdLocalAfter: cfg.ColdLocalAfter,
+			HotMaxBytes:    cfg.HotMaxBytes,
+			MoveFactor:     cfg.MoveFactor,
+			MinFreeSpace:   cfg.MinFreeSpace,
+			Budget:         ioBudget,
+			ColdPaused:     func() bool { return db.coldLowSpace.Load() || db.core.HasUnavailableColdVolume() },
+			HotLowSpace:    func() bool { return db.pressure.Load() != nil },
+			FreeSpace:      db.sampleFreeSpace,
+			Observer:       cfg.TierObserver,
+			Logger:         db.log,
+		})
+	}
 	db.checkSpace()
+	if db.tierManager != nil {
+		db.tierManager.Start()
+	}
 	db.maxMemory.Store(cfg.MaxMemory)
 	db.SetQueryTimeout(cfg.QueryTimeout)
 	db.SetMaxTimeRange(cfg.MaxTimeRange)
@@ -982,6 +1038,9 @@ func (db *DB) Close() error {
 	db.once.Do(func() {
 		close(db.stop)
 		db.wg.Wait()
+		if db.tierManager != nil {
+			db.tierManager.Close()
+		}
 		db.jobs.cancelAll()
 		if db.scheduler != nil {
 			db.scheduler.Close()

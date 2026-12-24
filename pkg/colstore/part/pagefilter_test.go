@@ -17,7 +17,6 @@ import (
 
 func TestPageFilterWidthsAndProbing(t *testing.T) {
 	t.Parallel()
-	rng := rand.New(rand.NewSource(7))
 	for _, tc := range []struct {
 		pages     int
 		wantWidth uint8
@@ -33,6 +32,7 @@ func TestPageFilterWidthsAndProbing(t *testing.T) {
 	} {
 		t.Run(fmt.Sprintf("pages_%d", tc.pages), func(t *testing.T) {
 			t.Parallel()
+			rng := rand.New(rand.NewSource(7 + int64(tc.pages)))
 			if got := pageFilterMaskBytes(tc.pages); got != tc.wantWidth {
 				t.Fatalf("pageFilterMaskBytes(%d) = %d, want %d", tc.pages, got, tc.wantWidth)
 			}
