@@ -277,3 +277,77 @@ func TestCachedPlanResolvesDifferentNowConcurrently(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestScanTimeRangeZeroAlloc(t *testing.T) {
+	now := time.Date(2026, 6, 15, 16, 0, 0, 0, time.UTC)
+	cases := []struct {
+		name         string
+		q            string
+		wantEarliest time.Time
+		wantLatest   time.Time
+		wantEmpty    bool
+	}{
+		{
+			name:         "earliest_and_latest",
+			q:            `source=logs earliest=-3h latest=now | stats count()`,
+			wantEarliest: now.Add(-3 * time.Hour),
+			wantLatest:   now,
+		},
+		{
+			name:         "now_sub_interval",
+			q:            `source=logs | where _time >= now() - interval 3 hour | stats count()`,
+			wantEarliest: now.Add(-3 * time.Hour),
+		},
+		{
+			name:         "now_window_and_extra_filter",
+			q:            `source=logs | where _time >= now() - interval 3 hour and _time < now() - interval 1 hour and level = "ERROR" | stats count()`,
+			wantEarliest: now.Add(-3 * time.Hour),
+			wantLatest:   now.Add(-1 * time.Hour),
+		},
+		{
+			name:      "inverted_window_empty",
+			q:         `source=logs | where _time >= now() - interval 1 hour and _time < now() - interval 3 hour | stats count()`,
+			wantEmpty: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c, err := query.Compile(tc.q)
+			if err != nil {
+				t.Fatalf("compile: %v", err)
+			}
+			var scan *ir.Scan
+			var cond ir.Expr
+			ir.WalkPlan(c.Plan.Root, func(n ir.Node) bool {
+				if f, ok := n.(*ir.Filter); ok {
+					if s, ok := f.Input.(*ir.Scan); ok {
+						scan, cond = s, f.Cond
+						return false
+					}
+				}
+				if s, ok := n.(*ir.Scan); ok && scan == nil {
+					scan = s
+					return false
+				}
+				return true
+			})
+			if scan == nil {
+				t.Fatalf("no scan found in plan for %q", tc.q)
+			}
+			earliest, latest, empty := irplan.ScanTimeRange(scan, cond, now)
+			if empty != tc.wantEmpty {
+				t.Fatalf("empty = %v, want %v", empty, tc.wantEmpty)
+			}
+			if !tc.wantEmpty {
+				if !earliest.Equal(tc.wantEarliest) || !latest.Equal(tc.wantLatest) {
+					t.Fatalf("got [%v, %v), want [%v, %v)", earliest, latest, tc.wantEarliest, tc.wantLatest)
+				}
+			}
+			if allocs := testing.AllocsPerRun(100, func() {
+				_, _, _ = irplan.ScanTimeRange(scan, cond, now)
+			}); allocs != 0 {
+				t.Errorf("ScanTimeRange allocated %.1f times/op, want 0", allocs)
+			}
+		})
+	}
+}

@@ -623,3 +623,58 @@ func TestReturnedSettingsCannotMutateRetention(t *testing.T) {
 		t.Fatalf("persisted settings: %+v %v", s, err)
 	}
 }
+
+func TestIndexMaxTimeRangeOverridePersistence(t *testing.T) {
+	cfg := testConfig(t.TempDir())
+	db, err := Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reopen := func() {
+		t.Helper()
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+		db, err = Open(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	defer func() { _ = db.Close() }()
+
+	if db.MaxTimeRangeSnapshot() != nil {
+		t.Fatalf("expected nil snapshot when no index has override")
+	}
+	limit := 90 * 24 * time.Hour
+	if _, _, err := db.Create("audit", Settings{MaxTimeRange: &limit}); err != nil {
+		t.Fatalf("Create audit: %v", err)
+	}
+	if snap := db.MaxTimeRangeSnapshot(); snap == nil || !snap.HasPositive || snap.Overrides["audit"] != limit {
+		t.Fatalf("unexpected snapshot after create: %+v", snap)
+	}
+	other := 30 * 24 * time.Hour
+	if _, _, err := db.Create("audit", Settings{MaxTimeRange: &other}); !errors.Is(err, ErrSettingsConflict) {
+		t.Fatalf("conflicting create: got %v, want ErrSettingsConflict", err)
+	}
+	reopen()
+	if snap := db.MaxTimeRangeSnapshot(); snap == nil || !snap.HasPositive || snap.Overrides["audit"] != limit {
+		t.Fatalf("unexpected snapshot after reopen: %+v", snap)
+	}
+	zero := time.Duration(0)
+	if ok, err := db.SetMaxTimeRange("audit", &zero); !ok || err != nil {
+		t.Fatalf("SetMaxTimeRange 0: ok=%v err=%v", ok, err)
+	}
+	if snap := db.MaxTimeRangeSnapshot(); snap == nil || snap.HasPositive || snap.Overrides["audit"] != 0 {
+		t.Fatalf("unexpected snapshot after 0 override: %+v", snap)
+	}
+	if ok, err := db.SetMaxTimeRange("audit", nil); !ok || err != nil {
+		t.Fatalf("SetMaxTimeRange nil: ok=%v err=%v", ok, err)
+	}
+	if db.MaxTimeRangeSnapshot() != nil {
+		t.Fatalf("expected nil snapshot after clearing override")
+	}
+	reopen()
+	if db.MaxTimeRangeSnapshot() != nil {
+		t.Fatalf("expected nil snapshot after reopen with cleared override")
+	}
+}
