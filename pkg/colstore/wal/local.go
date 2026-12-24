@@ -107,10 +107,19 @@ type LocalWAL struct {
 	activeFile *os.File
 	segOffset  int64
 
-	wakeCh chan struct{}
-	fullCh chan struct{}
-	stopCh chan struct{}
-	doneCh chan struct{}
+	// standbyMu guards one asynchronously pre-allocated next segment so
+	// rotateLocked swaps it in without blocking ioMu on fallocate + dir fsync.
+	standbyMu   sync.Mutex
+	standbyFile *os.File
+	standbyPath string
+	standbyID   uint64
+
+	preallocCh   chan uint64
+	preallocDone chan struct{}
+	wakeCh       chan struct{}
+	fullCh       chan struct{}
+	stopCh       chan struct{}
+	doneCh       chan struct{}
 }
 
 var (
@@ -172,6 +181,8 @@ func OpenLocal(cfg LocalConfig) (*LocalWAL, error) {
 		spareChunks:    make([]pendingChunk, 0, 64),
 		pendingEntries: make([]DurableEntry, 0, 128),
 		spareEntries:   make([]DurableEntry, 0, 128),
+		preallocCh:     make(chan uint64, 1),
+		preallocDone:   make(chan struct{}),
 		wakeCh:         make(chan struct{}, 1),
 		fullCh:         make(chan struct{}, 1),
 		stopCh:         make(chan struct{}),
@@ -188,6 +199,7 @@ func OpenLocal(cfg LocalConfig) (*LocalWAL, error) {
 		return nil, err
 	}
 
+	go w.preallocLoop()
 	go w.flushLoop()
 	return w, nil
 }
@@ -701,6 +713,52 @@ func (w *LocalWAL) writeAndSyncFrame(frame []byte, firstSeq, lastSeq uint64) err
 	return nil
 }
 
+func (w *LocalWAL) preallocLoop() {
+	defer close(w.preallocDone)
+	for {
+		select {
+		case <-w.stopCh:
+			return
+		case id := <-w.preallocCh:
+			if w.closed.Load() {
+				return
+			}
+			w.standbyMu.Lock()
+			already := w.standbyFile != nil
+			w.standbyMu.Unlock()
+			if already {
+				continue
+			}
+			path := filepath.Join(w.cfg.Dir, formatLocalSegmentName(id))
+			f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_EXCL, 0o644)
+			if err != nil {
+				continue
+			}
+			if err := preallocateFile(f, w.cfg.SegmentBytes); err != nil {
+				_ = f.Close()
+				_ = os.Remove(path)
+				continue
+			}
+			if err := syncDirPath(w.cfg.Dir); err != nil {
+				_ = f.Close()
+				_ = os.Remove(path)
+				continue
+			}
+			w.standbyMu.Lock()
+			if w.closed.Load() || w.standbyFile != nil {
+				w.standbyMu.Unlock()
+				_ = f.Close()
+				_ = os.Remove(path)
+				continue
+			}
+			w.standbyFile = f
+			w.standbyPath = path
+			w.standbyID = id
+			w.standbyMu.Unlock()
+		}
+	}
+}
+
 func (w *LocalWAL) rotateLocked() error {
 	if w.activeFile != nil {
 		err := w.activeFile.Close()
@@ -711,28 +769,57 @@ func (w *LocalWAL) rotateLocked() error {
 			return err
 		}
 	}
-	w.nextSegID++
-	id := w.nextSegID
-	path := filepath.Join(w.cfg.Dir, formatLocalSegmentName(id))
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_EXCL, 0o644)
-	if err != nil {
-		return err
+
+	var (
+		id   uint64
+		path string
+		f    *os.File
+	)
+	w.standbyMu.Lock()
+	if w.standbyFile != nil && w.standbyID > w.nextSegID {
+		f = w.standbyFile
+		path = w.standbyPath
+		id = w.standbyID
+		w.standbyFile = nil
+		w.standbyPath = ""
+		w.standbyID = 0
+		w.nextSegID = id
 	}
-	if err := preallocateFile(f, w.cfg.SegmentBytes); err != nil {
-		_ = f.Close()
-		_ = os.Remove(path)
-		return err
+	w.standbyMu.Unlock()
+
+	if f == nil {
+		w.nextSegID++
+		id = w.nextSegID
+		path = filepath.Join(w.cfg.Dir, formatLocalSegmentName(id))
+		var err error
+		f, err = os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_EXCL, 0o644)
+		if err != nil {
+			return err
+		}
+		if err := preallocateFile(f, w.cfg.SegmentBytes); err != nil {
+			_ = f.Close()
+			_ = os.Remove(path)
+			return err
+		}
+		if err := syncDirPath(w.cfg.Dir); err != nil {
+			_ = f.Close()
+			_ = os.Remove(path)
+			return err
+		}
 	}
-	if err := syncDirPath(w.cfg.Dir); err != nil {
-		_ = f.Close()
-		_ = os.Remove(path)
-		return err
-	}
+
 	seg := localSegment{id: id, path: path}
 	w.segments = append(w.segments, seg)
 	w.activeSeg = &w.segments[len(w.segments)-1]
 	w.activeFile = f
 	w.segOffset = 0
+
+	// Asynchronously preallocate the next segment so the following rotation
+	// does not block writeAndSyncFrame on fallocate + directory fsync.
+	select {
+	case w.preallocCh <- w.nextSegID + 1:
+	default:
+	}
 	return nil
 }
 
@@ -742,10 +829,8 @@ func (w *LocalWAL) TruncateBefore(_ context.Context, watermarkSeq uint64) error 
 		return nil
 	}
 	w.ioMu.Lock()
-	defer w.ioMu.Unlock()
-
 	var kept []localSegment
-	removed := 0
+	var toRemove []localSegment
 	for i := range w.segments {
 		seg := w.segments[i]
 		isActive := w.activeSeg != nil && seg.id == w.activeSeg.id
@@ -758,11 +843,7 @@ func (w *LocalWAL) TruncateBefore(_ context.Context, watermarkSeq uint64) error 
 				w.activeSeg = nil
 				w.segOffset = 0
 			}
-			if err := os.Remove(seg.path); err != nil && !errors.Is(err, os.ErrNotExist) {
-				kept = append(kept, seg)
-				continue
-			}
-			removed++
+			toRemove = append(toRemove, seg)
 			continue
 		}
 		kept = append(kept, seg)
@@ -770,6 +851,29 @@ func (w *LocalWAL) TruncateBefore(_ context.Context, watermarkSeq uint64) error 
 	w.segments = kept
 	if w.activeSeg != nil && len(w.segments) > 0 {
 		w.activeSeg = &w.segments[len(w.segments)-1]
+	}
+	w.ioMu.Unlock()
+
+	if len(toRemove) == 0 {
+		return nil
+	}
+	removed := 0
+	var failed []localSegment
+	for _, seg := range toRemove {
+		if err := os.Remove(seg.path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			failed = append(failed, seg)
+			continue
+		}
+		removed++
+	}
+	if len(failed) > 0 {
+		w.ioMu.Lock()
+		w.segments = append(failed, w.segments...)
+		sort.Slice(w.segments, func(i, j int) bool { return w.segments[i].id < w.segments[j].id })
+		if w.activeSeg != nil && len(w.segments) > 0 {
+			w.activeSeg = &w.segments[len(w.segments)-1]
+		}
+		w.ioMu.Unlock()
 	}
 	if removed > 0 {
 		_ = syncDirPath(w.cfg.Dir)
@@ -840,6 +944,17 @@ func (w *LocalWAL) Close() error {
 	}
 	close(w.stopCh)
 	<-w.doneCh
+	<-w.preallocDone
+
+	w.standbyMu.Lock()
+	if w.standbyFile != nil {
+		_ = w.standbyFile.Close()
+		_ = os.Remove(w.standbyPath)
+		w.standbyFile = nil
+		w.standbyPath = ""
+		w.standbyID = 0
+	}
+	w.standbyMu.Unlock()
 
 	w.ioMu.Lock()
 	var err error

@@ -535,7 +535,7 @@ func (db *DB) AppendWithDurability(
 			Since: since,
 			Lines: chunk,
 		}
-		if hasAsync && canPreShred && len(chunk) >= 8<<10 {
+		if dur == wal.DurabilityS3Durable && hasAsync && canPreShred && len(chunk) >= 8<<10 {
 			seq, waitDurable, werr := asyncWAL.Stage(ctx, rec)
 			if werr != nil {
 				total.Unprocessed += colstore.UnprocessedLines(rest)
