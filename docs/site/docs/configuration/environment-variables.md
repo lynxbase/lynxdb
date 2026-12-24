@@ -45,6 +45,9 @@ lynxdb query 'source=main level=ERROR | stats count() by host'
 | `LYNXDB_STORAGE_MAX_BYTES` | `storage.max_bytes` | `0` (unlimited) |
 | `LYNXDB_STORAGE_MIN_FREE_SPACE` | `storage.min_free_space` | `0` (disabled) |
 | `LYNXDB_STORAGE_MERGE_MEMORY` | [`storage.merge_memory`](./storage.md#merge-memory) | `0` (automatic) |
+| `LYNXDB_STORAGE_MERGE_WORKERS` | `storage.merge_workers` | `0` (automatic) |
+| `LYNXDB_STORAGE_SPILL_DIR` | `storage.spill_dir` | empty (`<data_dir>/spill`) |
+| `LYNXDB_STORAGE_MAX_SPILL_BYTES` | `storage.max_spill_bytes` | `0` (automatic) |
 | `LYNXDB_STORAGE_PARTITION` | `storage.partition` | `24h` |
 | `LYNXDB_STORAGE_FLUSH_INTERVAL` | `storage.flush_interval` | `0s` (one second) |
 | `LYNXDB_STORAGE_TIME_FIELDS` | `storage.time_fields` | `_time,timestamp,@timestamp,time,ts` |
@@ -68,6 +71,7 @@ lynxdb query 'source=main level=ERROR | stats count() by host'
 | `LYNXDB_QUERY_MAX_RESULT_LIMIT` | `query.max_result_limit` | `50000` |
 | `LYNXDB_QUERY_MAX_MEMORY` | `query.max_memory` | `0` (auto) |
 | `LYNXDB_QUERY_MAX_TOTAL_MEMORY` | `query.max_total_memory` | `0` (auto) |
+| `LYNXDB_QUERY_MAX_WORKERS` | `query.max_workers` | `0` (auto) |
 
 ### Ingest
 

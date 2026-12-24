@@ -102,10 +102,11 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 
 	adm := s.db.AdmissionStats()
 	queries := map[string]interface{}{
-		"active":     adm.Active,
-		"max_active": adm.MaxActive,
-		"queued":     adm.Queued,
-		"max_queued": adm.MaxQueued,
+		"active":      adm.Active,
+		"max_active":  adm.MaxActive,
+		"queued":      adm.Queued,
+		"max_queued":  adm.MaxQueued,
+		"workers_cap": s.db.QueryWorkersCap(),
 	}
 	if s.keyStore != nil {
 		if key := auth.KeyInfoFromContext(r.Context()); key != nil {
@@ -136,7 +137,12 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"health":         status,
 		"reasons":        reasons,
 		"storage": map[string]interface{}{
-			"used_bytes": totals.bytes,
+			"used_bytes":           totals.bytes,
+			"merge_workers_active": s.db.MergeWorkersActive(),
+			"merge_workers_limit":  s.db.MergeWorkersLimit(),
+			"merge_runs_backlog":   s.db.MergeRunsBacklog(),
+			"spill_used_bytes":     s.db.SpillQuota().Used(),
+			"spill_limit_bytes":    s.db.SpillQuota().Limit(),
 		},
 		"events": map[string]interface{}{
 			"total": totals.events,

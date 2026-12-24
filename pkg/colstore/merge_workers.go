@@ -1,0 +1,350 @@
+package colstore
+
+import (
+	"context"
+	"runtime"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// DefaultIngestPressureWindow is the trailing window after a committed flush
+// during which ingest is still treated as active for query and merge worker
+// pacing.
+const DefaultIngestPressureWindow = 2 * time.Second
+
+// DefaultMergeWorkers returns the automatic background merge worker budget
+// under contention for a host with cpus logical processors:
+//   - cpus <= 4: max(1, cpus/2)
+//   - cpus >= 5: max(2, cpus/4) (equals max(2, cpus/4) for >= 8 vCPUs)
+func DefaultMergeWorkers(cpus int) int {
+	if cpus <= 0 {
+		cpus = runtime.GOMAXPROCS(0)
+	}
+	if cpus <= 4 {
+		return max(1, cpus/2)
+	}
+	return max(2, cpus/4)
+}
+
+// DefaultQueryWorkersUnderPressure returns the automatic per-query scan worker
+// cap when ingest pressure is active, reserving at least 25% of CPUs for
+// ingest HTTP parsing, shredding, and disk flushes.
+func DefaultQueryWorkersUnderPressure(cpus int) int {
+	if cpus <= 0 {
+		cpus = runtime.GOMAXPROCS(0)
+	}
+	return max(1, (cpus*3)/4)
+}
+
+// DefaultBackgroundQueryWorkersUnderPressure returns the automatic per-query
+// scan worker cap for background query jobs under active ingest or interactive
+// query contention.
+func DefaultBackgroundQueryWorkersUnderPressure(cpus int) int {
+	if cpus <= 0 {
+		cpus = runtime.GOMAXPROCS(0)
+	}
+	return max(1, cpus/2)
+}
+
+// IngestActivity tracks server-wide active buffer flushes and the timestamp of
+// the most recent flush completion using lock-free atomics.
+type IngestActivity struct {
+	activeFlushes atomic.Int32
+	lastFlushUnix atomic.Int64 // unix nanos; 0 before first flush
+	now           func() time.Time
+}
+
+// BeginFlush marks the start of a buffer flush write.
+func (a *IngestActivity) BeginFlush() {
+	if a == nil {
+		return
+	}
+	a.activeFlushes.Add(1)
+}
+
+// EndFlush records flush completion before decrementing the active counter so
+// callers never observe a gap between an active flush and the trailing window.
+func (a *IngestActivity) EndFlush() {
+	if a == nil {
+		return
+	}
+	a.lastFlushUnix.Store(a.nowUnixNano())
+	a.activeFlushes.Add(-1)
+}
+
+// ActiveFlushes returns the number of buffer flushes currently writing.
+func (a *IngestActivity) ActiveFlushes() int {
+	if a == nil {
+		return 0
+	}
+	return int(a.activeFlushes.Load())
+}
+
+// Active reports whether a flush is running now or completed within window.
+// When no flush has ever occurred, it avoids calling time.Now.
+func (a *IngestActivity) Active(window time.Duration) bool {
+	if a == nil {
+		return false
+	}
+	if a.activeFlushes.Load() > 0 {
+		return true
+	}
+	last := a.lastFlushUnix.Load()
+	if last == 0 || window <= 0 {
+		return false
+	}
+	return a.nowUnixNano()-last < int64(window)
+}
+
+func (a *IngestActivity) nowUnixNano() int64 {
+	if a.now != nil {
+		return a.now().UnixNano()
+	}
+	return time.Now().UnixNano()
+}
+
+// MergeWorkerPool coordinates server-wide background merge worker permits
+// across all stores. When configured > 0, active merge workers are strictly
+// capped at configured. When configured == 0 (auto), merges use
+// DefaultMergeWorkers under contention, boost to GOMAXPROCS/2 when any index
+// crosses MergeBacklog/2, and use all GOMAXPROCS when the server is idle.
+type MergeWorkerPool struct {
+	ch      chan struct{} // capacity = maxCap; len(ch) reflects active permits
+	fixed   int           // > 0 when storage.merge_workers is explicitly set
+	base    int
+	boost   int
+	maxCap  int
+	isBusy  atomic.Pointer[func() bool]
+	hasDebt atomic.Pointer[func() bool]
+
+	active  atomic.Int32
+	waiters atomic.Int32
+
+	mu     sync.Mutex
+	wakeCh chan struct{}
+}
+
+// NewMergeWorkerPool creates a shared merge worker pool for a server.
+// configured <= 0 selects automatic adaptive sizing for runtime.GOMAXPROCS(0).
+func NewMergeWorkerPool(configured int) *MergeWorkerPool {
+	return newMergeWorkerPool(configured, runtime.GOMAXPROCS(0))
+}
+
+func newMergeWorkerPool(configured, cpus int) *MergeWorkerPool {
+	if cpus < 1 {
+		cpus = 1
+	}
+	var maxCap, fixed, base, boost int
+	if configured > 0 {
+		maxCap = configured
+		fixed = configured
+		base = configured
+		boost = configured
+	} else {
+		maxCap = cpus
+		base = DefaultMergeWorkers(cpus)
+		boost = max(base, max(1, cpus/2))
+	}
+	return &MergeWorkerPool{
+		ch:     make(chan struct{}, maxCap),
+		fixed:  fixed,
+		base:   base,
+		boost:  boost,
+		maxCap: maxCap,
+		wakeCh: make(chan struct{}),
+	}
+}
+
+// Channel returns the backing permit channel (capacity MaxCap()).
+func (p *MergeWorkerPool) Channel() chan struct{} {
+	if p == nil {
+		return nil
+	}
+	return p.ch
+}
+
+// Fixed returns the explicit storage.merge_workers cap, or 0 in auto mode.
+func (p *MergeWorkerPool) Fixed() int {
+	if p == nil {
+		return 0
+	}
+	return p.fixed
+}
+
+// MaxCap returns the maximum permit capacity of p.
+func (p *MergeWorkerPool) MaxCap() int {
+	if p == nil {
+		return runtime.GOMAXPROCS(0)
+	}
+	return p.maxCap
+}
+
+// Active returns the number of merge worker permits currently held.
+func (p *MergeWorkerPool) Active() int {
+	if p == nil {
+		return 0
+	}
+	return int(p.active.Load())
+}
+
+// SetProbes configures the server-wide contention (isBusy) and merge-debt
+// (hasDebt) probes used in auto mode.
+func (p *MergeWorkerPool) SetProbes(isBusy, hasDebt func() bool) {
+	if p == nil {
+		return
+	}
+	if isBusy == nil {
+		p.isBusy.Store(nil)
+	} else {
+		p.isBusy.Store(&isBusy)
+	}
+	if hasDebt == nil {
+		p.hasDebt.Store(nil)
+	} else {
+		p.hasDebt.Store(&hasDebt)
+	}
+}
+
+// Limit returns the current dynamic permit ceiling of p.
+func (p *MergeWorkerPool) Limit() int {
+	if p == nil {
+		return max(1, runtime.GOMAXPROCS(0))
+	}
+	if p.fixed > 0 {
+		return p.fixed
+	}
+	busyFn := p.isBusy.Load()
+	if busyFn == nil || !(*busyFn)() {
+		return p.maxCap
+	}
+	debtFn := p.hasDebt.Load()
+	if debtFn != nil && (*debtFn)() {
+		return p.boost
+	}
+	return p.base
+}
+
+// TryAcquire claims a merge worker permit without blocking if active permits
+// are below the current Limit().
+func (p *MergeWorkerPool) TryAcquire() bool {
+	if p == nil {
+		return true
+	}
+	lim := int32(p.Limit())
+	for {
+		cur := p.active.Load()
+		if cur >= lim {
+			return false
+		}
+		if p.active.CompareAndSwap(cur, cur+1) {
+			// Safe non-blocking send: Release drains p.ch before decrementing
+			// p.active, so len(p.ch) + inflight sends <= p.active <= p.maxCap.
+			p.ch <- struct{}{}
+			return true
+		}
+	}
+}
+
+// Acquire blocks until a merge worker permit is available or ctx is canceled.
+func (p *MergeWorkerPool) Acquire(ctx context.Context) error {
+	if p == nil || p.TryAcquire() {
+		return nil
+	}
+	return p.acquireSlow(ctx)
+}
+
+//go:noinline
+func (p *MergeWorkerPool) acquireSlow(ctx context.Context) error {
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
+	for {
+		p.mu.Lock()
+		p.waiters.Add(1)
+		ch := p.wakeCh
+		p.mu.Unlock()
+
+		if p.TryAcquire() {
+			p.waiters.Add(-1)
+			return nil
+		}
+
+		var tick <-chan time.Time
+		if p.fixed == 0 {
+			if timer == nil {
+				timer = time.NewTimer(20 * time.Millisecond)
+			} else {
+				timer.Reset(20 * time.Millisecond)
+			}
+			tick = timer.C
+		}
+
+		select {
+		case <-ch:
+			p.waiters.Add(-1)
+		case <-tick:
+			p.waiters.Add(-1)
+		case <-ctx.Done():
+			p.waiters.Add(-1)
+			return ctx.Err()
+		}
+	}
+}
+
+// Release returns a merge worker permit previously claimed by Acquire or
+// TryAcquire and wakes waiting callers.
+func (p *MergeWorkerPool) Release() {
+	if p == nil {
+		return
+	}
+	<-p.ch
+	p.active.Add(-1)
+	if p.waiters.Load() > 0 {
+		p.wakeWaiters()
+	}
+}
+
+// Notify wakes blocked Acquire callers after a backlog-boost or idle
+// transition raises Limit().
+func (p *MergeWorkerPool) Notify() {
+	if p != nil && p.waiters.Load() > 0 {
+		p.wakeWaiters()
+	}
+}
+
+//go:noinline
+func (p *MergeWorkerPool) wakeWaiters() {
+	p.mu.Lock()
+	close(p.wakeCh)
+	p.wakeCh = make(chan struct{})
+	p.mu.Unlock()
+}
+
+func (p *MergeWorkerPool) acquirer(budget *MergeBudget) func() (func(), bool) {
+	if p == nil {
+		return nil
+	}
+	release := func() {
+		if budget != nil {
+			budget.Release(parallelCoreReserve)
+		}
+		p.Release()
+	}
+	return func() (func(), bool) {
+		if !p.TryAcquire() {
+			return nil, false
+		}
+		if budget != nil && !budget.TryAcquire(parallelCoreReserve) {
+			p.Release()
+			return nil, false
+		}
+		return release, true
+	}
+}

@@ -49,8 +49,12 @@ var (
 	flagIngestMaxBufferBytes           string
 	flagIngestBufferWaitTimeout        string
 	flagIngestMaxIndexes               int
+	flagStorageMergeWorkers            int
+	flagStorageSpillDir                string
+	flagStorageMaxSpillBytes           string
 	flagQueryMaxMemory                 string
 	flagQueryMaxTotalMemory            string
+	flagQueryMaxWorkers                int
 )
 
 var serverCmd = &cobra.Command{
@@ -84,8 +88,12 @@ func init() {
 	serverCmd.Flags().StringVar(&flagIngestMaxBufferBytes, "ingest-max-buffer-bytes", "", "Max combined ingest buffer memory across all indexes (0 = auto 15% RAM)")
 	serverCmd.Flags().StringVar(&flagIngestBufferWaitTimeout, "ingest-buffer-wait-timeout", "", "Max wait for ingest buffer headroom before 429 (0 = reject immediately)")
 	serverCmd.Flags().IntVar(&flagIngestMaxIndexes, "ingest-max-indexes", 0, "Optional safety cap on total indexes (0 = unlimited)")
+	serverCmd.Flags().IntVar(&flagStorageMergeWorkers, "storage-merge-workers", 0, "Server-wide concurrent merge worker cap (0 = auto)")
+	serverCmd.Flags().StringVar(&flagStorageSpillDir, "storage-spill-dir", "", "Scratch directory for out-of-core spill files (empty = <data_dir>/spill)")
+	serverCmd.Flags().StringVar(&flagStorageMaxSpillBytes, "storage-max-spill-bytes", "", "Max disk bytes for out-of-core spill files (0 = auto)")
 	serverCmd.Flags().StringVar(&flagQueryMaxMemory, "query-max-memory", "", "Max memory a single query may hold (0 = auto)")
 	serverCmd.Flags().StringVar(&flagQueryMaxTotalMemory, "query-max-total-memory", "", "Max memory all running queries may hold together (0 = auto)")
+	serverCmd.Flags().IntVar(&flagQueryMaxWorkers, "query-max-workers", 0, "Per-query scan worker cap (0 = auto)")
 
 	rootCmd.AddCommand(serverCmd)
 }
@@ -151,12 +159,18 @@ func runServer(cmd *cobra.Command, args []string) error {
 	if err := cfg.Validate(); err != nil {
 		return err
 	}
+	for _, w := range cfg.ValidateWarnings(rootPool.EffectiveLimit) {
+		fmt.Fprintf(os.Stderr, "Warning: %s\n", w)
+	}
 
 	if cfg.Query.MaxTotalMemory > 0 {
 		rootPool.ConfigureQueryLimit(int64(cfg.Query.MaxTotalMemory))
 	}
 	if cfg.Ingest.MaxBufferBytes > 0 {
 		rootPool.ConfigureIngestLimit(int64(cfg.Ingest.MaxBufferBytes))
+	}
+	if cfg.Storage.MergeMemory > 0 {
+		rootPool.ConfigureMergeLimit(int64(cfg.Storage.MergeMemory))
 	}
 
 	if cmd.Flags().Changed("tls") {

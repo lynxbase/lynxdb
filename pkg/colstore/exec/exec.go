@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"math"
-	"runtime"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -20,6 +19,9 @@ import (
 type Options struct {
 	// Workers is the number of goroutines; zero means one per CPU.
 	Workers int
+	// MaxWorkers optionally caps the automatic worker count (when Workers <= 0).
+	// Zero leaves the ceiling at GOMAXPROCS.
+	MaxWorkers int
 	// PageRows is the visible prefix when the final event sort requests one
 	// more row to establish whether the page continues.
 	PageRows int
@@ -233,10 +235,8 @@ func Each(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options,
 	if q.agg != nil || len(q.order) != 0 {
 		return unsupported("rows are handed over as they are scanned: without an aggregate or a sort")
 	}
-	n := opts.Workers
-	if n <= 0 {
-		cpus := runtime.GOMAXPROCS(0)
-		n = max(1, min(cpus, 2*cpus/int(running.Add(1))))
+	n, tracked := resolveWorkers(opts.Workers, opts.MaxWorkers)
+	if tracked {
 		defer running.Add(-1)
 	}
 	budget := opts.Budget
@@ -310,13 +310,8 @@ func run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options, 
 	if !allowRowTop {
 		q.rowTop = nil
 	}
-	n := opts.Workers
-	if n <= 0 {
-		// Queries that run at once share the CPUs: each takes its part of
-		// twice their number, since goroutines beyond the CPUs only add
-		// switching and a query that finishes early leaves room.
-		cpus := runtime.GOMAXPROCS(0)
-		n = max(1, min(cpus, 2*cpus/int(running.Add(1))))
+	n, tracked := resolveWorkers(opts.Workers, opts.MaxWorkers)
+	if tracked {
 		defer running.Add(-1)
 	}
 	var recentSkipped int64

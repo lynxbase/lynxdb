@@ -13,10 +13,11 @@ import (
 
 // ValueSetOptions configures CollectValueSet and IntersectValueSet.
 type ValueSetOptions struct {
-	Workers   int
-	Forgetful bool
-	ScanText  bool
-	Budget    *mem.Budget
+	Workers    int
+	MaxWorkers int
+	Forgetful  bool
+	ScanText   bool
+	Budget     *mem.Budget
 	// MaxKeys caps distinct string keys before returning ErrValueSetTooLarge.
 	// Zero disables the cardinality cap.
 	MaxKeys int
@@ -33,14 +34,20 @@ type ValueSetOptions struct {
 	Filter *ValueSet
 }
 
-func valueSetWorkers(workers int) (int, func()) {
+// resolveWorkers computes the scan worker count without allocating a closure.
+// When tracked is true, the caller must defer running.Add(-1).
+func resolveWorkers(workers, maxWorkers int) (n int, tracked bool) {
 	if workers > 0 {
-		return workers, func() {}
+		if maxWorkers > 0 && workers > maxWorkers {
+			return maxWorkers, false
+		}
+		return workers, false
 	}
 	cpus := runtime.GOMAXPROCS(0)
-	n := max(1, min(cpus, 2*cpus/int(running.Add(1))))
-
-	return n, func() { running.Add(-1) }
+	if maxWorkers > 0 && maxWorkers < cpus {
+		cpus = maxWorkers
+	}
+	return max(1, min(cpus, 2*cpus/int(running.Add(1)))), true
 }
 
 func onlyStringInBlock(w *worker, path int, kind vec.Kind) bool {
@@ -67,8 +74,10 @@ func CollectValueSet(ctx context.Context, snap *colstore.Snapshot, plan Node, op
 	if q.agg != nil || len(q.order) != 0 || q.limit != 0 || q.rest || len(q.rowExprs) != 1 {
 		return nil, unsupported("value set requires a single-column scan projection")
 	}
-	n, done := valueSetWorkers(opts.Workers)
-	defer done()
+	n, tracked := resolveWorkers(opts.Workers, opts.MaxWorkers)
+	if tracked {
+		defer running.Add(-1)
+	}
 
 	budget := opts.Budget
 	if budget == nil {
@@ -510,8 +519,10 @@ func IntersectValueSet(ctx context.Context, snap *colstore.Snapshot, plan Node, 
 	if q.agg != nil || len(q.order) != 0 || q.limit != 0 || q.rest || len(q.rowExprs) != 1 {
 		return unsupported("semi-join probe requires a single-column scan projection")
 	}
-	n, done := valueSetWorkers(opts.Workers)
-	defer done()
+	n, tracked := resolveWorkers(opts.Workers, opts.MaxWorkers)
+	if tracked {
+		defer running.Add(-1)
+	}
 
 	budget := opts.Budget
 	if budget == nil {

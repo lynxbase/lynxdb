@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/lynxbase/lynxdb/pkg/spill"
 )
 
 func TestDiskFullStopsAllIndexesUntilWritesRecover(t *testing.T) {
@@ -80,5 +82,48 @@ func TestCloseCountsUnwrittenEvents(t *testing.T) {
 	}
 	if err := db.Close(); err == nil || !strings.Contains(err.Error(), "dropped 2 buffered events") {
 		t.Fatalf("close: %v", err)
+	}
+}
+
+func TestSpillAbortsBeforeDataDirCrossesMinFreeSpace(t *testing.T) {
+	dir := t.TempDir()
+	free, err := freeSpace(dir)
+	if err != nil {
+		t.Fatalf("freeSpace: %v", err)
+	}
+	// Configure min_free_space slightly below actual free space so ingest stays
+	// healthy while spill's same-volume safety margin sits above free space.
+	const headroom = 16 << 20
+	if free <= 2*headroom {
+		t.Skipf("volume free space %d too small for headroom test", free)
+	}
+	minFree := int64(free - headroom)
+	db := openTest(t, Config{
+		Dir:           dir,
+		DataDir:       dir,
+		MinFreeSpace:  minFree,
+		FlushInterval: time.Hour,
+	})
+	if db.Health().LowSpace {
+		t.Fatalf("expected healthy ingest with free=%d > min_free_space=%d", free, minFree)
+	}
+	q := db.SpillQuota()
+	if q == nil || !q.SharesDataVolume() {
+		t.Fatalf("expected SpillQuota sharing data volume, got %+v", q)
+	}
+	// Attempting to spill must fail with ErrSpillDiskFull well before data_dir
+	// crosses storage.min_free_space, leaving ingest uninterrupted.
+	if err := q.Reserve(4 << 20); !errors.Is(err, spill.ErrSpillDiskFull) {
+		t.Fatalf("SpillQuota.Reserve = %v, want ErrSpillDiskFull", err)
+	}
+	db.checkSpace()
+	if db.Health().LowSpace {
+		t.Fatal("ingest should remain healthy after spill aborted for headroom")
+	}
+	if _, err := db.AppendObjects("web", []byte(`{"msg":"ingest keeps moving"}`+"\n")); err != nil {
+		t.Fatalf("ingest failed after spill abort: %v", err)
+	}
+	if err := db.Sync(); err != nil {
+		t.Fatalf("Sync failed after spill abort: %v", err)
 	}
 }

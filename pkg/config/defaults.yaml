@@ -17,7 +17,10 @@
 # storage:
 #   max_bytes: 0                    # Drop oldest partitions above this combined size (0 = unlimited)
 #   min_free_space: 0               # Pause ingest below this much free space (0 = no threshold)
-#   merge_memory: 0                 # Memory for merges across all indexes (0 = automatic)
+#   merge_memory: 0                 # Memory for merges across all indexes (0 = auto: 20% of effective memory)
+#   merge_workers: 0                # Server-wide concurrent merge worker cap (0 = auto)
+#   spill_dir: ""                   # Scratch directory for out-of-core spill files (empty = <data_dir>/spill)
+#   max_spill_bytes: 0              # Max disk bytes for out-of-core spill files (0 = auto: min(64gb, 50% of free space))
 #   partition: 24h                   # Span of time whose events are kept apart
 #   flush_interval: 0s               # Longest wait before ingested events are written (0 = store default)
 #   time_fields: [_time, timestamp, "@timestamp", time, ts]  # Fields that set the event time, in order
@@ -55,6 +58,7 @@
 #   job_ttl: 5m                      # Completed job retention time
 #   max_concurrent: 32               # Max concurrent queries
 #   max_concurrent_per_key: 0        # Default per-key concurrent query soft cap (0 = max(4, max_concurrent/2) with auth, uncapped without)
+#   max_workers: 0                   # Per-query scan worker cap (0 = auto: GOMAXPROCS idle, 3/4 under ingest pressure)
 #   max_queued: 128                  # Max queued queries waiting for a slot (0 = reject immediately)
 #   queue_timeout: 10s               # Max time a query waits in queue (0 = reject immediately)
 #   default_result_limit: 1000       # Default result row limit

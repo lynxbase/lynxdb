@@ -13,7 +13,10 @@ The `storage` section sets defaults for new indexes and the flush interval for a
 | `retention` | `LYNXDB_RETENTION` | `7d` | Default age limit. `0` disables age retention for indexes that inherit it. |
 | `storage.min_free_space` | `LYNXDB_STORAGE_MIN_FREE_SPACE` | `0` | Pause ingest below this much free space on the index volume, for example `2gb`. Zero disables the threshold. A full disk still pauses ingest. |
 | `storage.max_bytes` | `LYNXDB_STORAGE_MAX_BYTES` | `0` | Remove the oldest partitions above this combined size of all indexes. Zero disables the limit. |
-| `storage.merge_memory` | `LYNXDB_STORAGE_MERGE_MEMORY` | `0` | [Memory for merges](#merge-memory) across all indexes, for example `16gb`. Zero selects the budget automatically. |
+| `storage.merge_memory` | `LYNXDB_STORAGE_MERGE_MEMORY` | `0` | [Memory for merges](#merge-memory) across all indexes, for example `16gb`. Zero auto-sizes to 20% of effective host or cgroup memory (`RootPool.Merge`). |
+| `storage.merge_workers` | `LYNXDB_STORAGE_MERGE_WORKERS` | `0` | Server-wide cap on concurrent background merge workers across all indexes. Zero enables automatic adaptive pacing (`max(2, GOMAXPROCS/4)` under contention, boosting to `GOMAXPROCS/2` under merge backlog, and using all `GOMAXPROCS` when idle). |
+| `storage.spill_dir` | `LYNXDB_STORAGE_SPILL_DIR` | `""` | Scratch directory for out-of-core spill files. Empty defaults to `<data_dir>/spill`. |
+| `storage.max_spill_bytes` | `LYNXDB_STORAGE_MAX_SPILL_BYTES` | `0` | Hard disk byte cap for out-of-core spill files. Zero auto-sizes to `min(64gb, 50% of free space on spill_dir)`. |
 | `storage.partition` | `LYNXDB_STORAGE_PARTITION` | `24h` (shown as `1d`) | Default partition width for a new index. `0` means `24h`. |
 | `storage.flush_interval` | `LYNXDB_STORAGE_FLUSH_INTERVAL` | `0s` | Age at which buffered input becomes eligible for a timed flush. `0` means one second. |
 | `storage.time_fields` | `LYNXDB_STORAGE_TIME_FIELDS` | `[_time, timestamp, "@timestamp", time, ts]` | Default timestamp field paths for new indexes, tried in this order. Use a comma-separated list in the environment variable. |
@@ -28,7 +31,7 @@ Changes to these server settings take effect on restart. Existing indexes reopen
 
 Set `storage.merge_memory` to limit the memory used by merges across all indexes. Merges during Parquet loads share the budget with background merges and explicit compactions.
 
-The default is a quarter of physical memory, capped at `GOMAXPROCS` × 1 GiB. On Linux the server also checks `memory.max` for its cgroup v2 and its ancestors under `/sys/fs/cgroup`, using the smaller of physical memory and the lowest limit it finds.
+The default is `20%` of effective process memory (`GOMEMLIMIT` when set, or `85%` of host or cgroup v2 `memory.max` RAM otherwise), unified with ingest, cache, and query pools under `RootPool`. Values exceeding the effective memory limit are clamped with a startup warning.
 
 The budget covers reservations for decoded blocks and the dictionaries that merges gather. Leave room for memory-mapped files, query results, ingest buffers and the Go runtime. The process's resident memory can exceed the merge budget.
 

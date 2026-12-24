@@ -124,6 +124,9 @@ func PrepareServer(cfg Config) (*Server, error) {
 		runtimeCfg.Storage.MaxBytes = cfg.Storage.MaxBytes
 		runtimeCfg.Storage.MinFreeSpace = cfg.Storage.MinFreeSpace
 		runtimeCfg.Storage.MergeMemory = cfg.Storage.MergeMemory
+		runtimeCfg.Storage.MergeWorkers = cfg.Storage.MergeWorkers
+		runtimeCfg.Storage.SpillDir = cfg.Storage.SpillDir
+		runtimeCfg.Storage.MaxSpillBytes = cfg.Storage.MaxSpillBytes
 		if cfg.Storage.Partition > 0 {
 			runtimeCfg.Storage = cfg.Storage
 		}
@@ -145,6 +148,9 @@ func PrepareServer(cfg Config) (*Server, error) {
 			}
 			if cfg.Query.MaxConcurrentPerKey > 0 {
 				runtimeCfg.Query.MaxConcurrentPerKey = cfg.Query.MaxConcurrentPerKey
+			}
+			if cfg.Query.MaxWorkers > 0 {
+				runtimeCfg.Query.MaxWorkers = cfg.Query.MaxWorkers
 			}
 			if cfg.Query.MaxQueued > 0 {
 				runtimeCfg.Query.MaxQueued = cfg.Query.MaxQueued
@@ -189,6 +195,13 @@ func PrepareServer(cfg Config) (*Server, error) {
 	if runtimeCfg.Ingest.MaxBufferBytes > 0 {
 		rootPool.ConfigureIngestLimit(int64(runtimeCfg.Ingest.MaxBufferBytes))
 	}
+	if runtimeCfg.Storage.MergeMemory > 0 {
+		if clamped := rootPool.ConfigureMergeLimit(int64(runtimeCfg.Storage.MergeMemory)); clamped && cfg.Logger != nil {
+			cfg.Logger.Warn("storage.merge_memory exceeds effective memory limit; clamping",
+				"configured_bytes", int64(runtimeCfg.Storage.MergeMemory),
+				"effective_limit_bytes", rootPool.EffectiveLimit)
+		}
+	}
 	ingestWaitTimeout := runtimeCfg.Ingest.BufferWaitTimeout.Duration()
 	if cfg.RuntimeConfig != nil && runtimeCfg.Ingest.BufferWaitTimeout == 0 {
 		// Explicit 0s in loaded config means reject immediately when full.
@@ -211,7 +224,11 @@ func PrepareServer(cfg Config) (*Server, error) {
 			Retention:               cfg.Retention,
 			MaxBytes:                cfg.Storage.MaxBytes.Int64(),
 			MinFreeSpace:            cfg.Storage.MinFreeSpace.Int64(),
+			SpillDir:                cfg.Storage.SpillDir,
+			MaxSpillBytes:           cfg.Storage.MaxSpillBytes.Int64(),
 			MergeMemory:             cfg.Storage.MergeMemory.Int64(),
+			MergeWorkers:            cfg.Storage.MergeWorkers,
+			MaxQueryWorkers:         runtimeCfg.Query.MaxWorkers,
 			Partition:               cfg.Storage.Partition.Duration(),
 			FlushInterval:           cfg.Storage.FlushInterval.Duration(),
 			TimeFields:              cfg.Storage.TimeFields,
@@ -543,6 +560,7 @@ func (s *Server) openDatabase() error {
 	s.dbCfg.MaxMemory = int64(s.queryCfg.MaxMemory)
 	s.dbCfg.ResultCacheBytes = int64(s.queryCfg.ResultCacheBytes)
 	s.dbCfg.QueryTimeout = s.queryCfg.Timeout.Duration()
+	s.dbCfg.MaxQueryWorkers = s.queryCfg.MaxWorkers
 	db, err := database.Open(s.dbCfg)
 	if err != nil {
 		return fmt.Errorf("open database: %w", err)

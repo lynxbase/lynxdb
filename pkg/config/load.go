@@ -176,6 +176,35 @@ var envBindings = []envBinding{
 			return nil
 		},
 		func(c *Config) string { return c.Storage.MergeMemory.String() }},
+	{LYNXDB_STORAGE_MERGE_WORKERS, "storage.merge_workers",
+		func(c *Config, v string) error {
+			n, err := strconv.Atoi(v)
+			if err != nil {
+				return err
+			}
+			c.Storage.MergeWorkers = n
+
+			return nil
+		},
+		func(c *Config) string { return strconv.Itoa(c.Storage.MergeWorkers) }},
+	{LYNXDB_STORAGE_SPILL_DIR, "storage.spill_dir",
+		func(c *Config, v string) error {
+			c.Storage.SpillDir = v
+
+			return nil
+		},
+		func(c *Config) string { return c.Storage.SpillDir }},
+	{LYNXDB_STORAGE_MAX_SPILL_BYTES, "storage.max_spill_bytes",
+		func(c *Config, v string) error {
+			b, err := ParseByteSize(v)
+			if err != nil {
+				return err
+			}
+			c.Storage.MaxSpillBytes = b
+
+			return nil
+		},
+		func(c *Config) string { return c.Storage.MaxSpillBytes.String() }},
 	{LYNXDB_STORAGE_PARTITION, "storage.partition",
 		func(c *Config, v string) error {
 			d, err := ParseDuration(v)
@@ -573,6 +602,17 @@ var envBindings = []envBinding{
 			return nil
 		},
 		func(c *Config) string { return c.Query.MaxTotalMemory.String() }},
+	{LYNXDB_QUERY_MAX_WORKERS, "query.max_workers",
+		func(c *Config, v string) error {
+			n, err := strconv.Atoi(v)
+			if err != nil {
+				return err
+			}
+			c.Query.MaxWorkers = n
+
+			return nil
+		},
+		func(c *Config) string { return strconv.Itoa(c.Query.MaxWorkers) }},
 	{LYNXDB_QUERY_RESULT_CACHE_BYTES, "query.result_cache_bytes",
 		func(c *Config, v string) error {
 			b, err := ParseByteSize(v)

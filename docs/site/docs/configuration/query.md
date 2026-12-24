@@ -11,6 +11,7 @@ Set `query.timeout` to stop long-running queries. The default of `5m` gives the 
 |-----|---------|---------|-------------|
 | `query.max_concurrent` | `LYNXDB_QUERY_MAX_CONCURRENT` | `32` | Queries running at once. Excess queries wait in the admission queue when `max_queued` and `queue_timeout` are positive, or fail with `429 TOO_MANY_REQUESTS`. Minimum `1`. Needs a restart. |
 | `query.max_concurrent_per_key` | `LYNXDB_QUERY_MAX_CONCURRENT_PER_KEY` | `0` | Default per-key concurrent query soft cap. `0` uses `max(4, max_concurrent/2)` when auth is enabled, uncapped otherwise. Needs a restart. |
+| `query.max_workers` | `LYNXDB_QUERY_MAX_WORKERS` | `0` | Per-query scan worker cap. `0` uses all `GOMAXPROCS` when idle and dynamically caps to `max(1, 3*GOMAXPROCS/4)` under active ingest or recent flush pressure. Reloadable. |
 | `query.max_queued` | `LYNXDB_QUERY_MAX_QUEUED` | `128` | Maximum queries waiting in the admission queue for a slot or memory headroom. `0` rejects immediately. Needs a restart. |
 | `query.queue_timeout` | `LYNXDB_QUERY_QUEUE_TIMEOUT` | `10s` | Maximum time a query waits in the admission queue before returning `429 TOO_MANY_REQUESTS` with `Retry-After`. `0` rejects immediately. Needs a restart. |
 | `query.timeout` | `LYNXDB_QUERY_TIMEOUT` | `5m` | Maximum execution time. `0` disables the server limit. Negative values are invalid. Reloads apply to new queries. |

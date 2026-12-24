@@ -251,6 +251,25 @@ func applyCLIOverrides(cmd *cobra.Command, cfg *config.Config) ([]config.CLIOver
 		cli = append(cli, config.CLIOverride{Key: "ingest.max_indexes", Value: strconv.Itoa(flagIngestMaxIndexes), Flag: "--ingest-max-indexes"})
 		flags = append(flags, "--ingest-max-indexes")
 	}
+	if cmd.Flags().Changed("storage-merge-workers") {
+		cfg.Storage.MergeWorkers = flagStorageMergeWorkers
+		cli = append(cli, config.CLIOverride{Key: "storage.merge_workers", Value: strconv.Itoa(flagStorageMergeWorkers), Flag: "--storage-merge-workers"})
+		flags = append(flags, "--storage-merge-workers")
+	}
+	if cmd.Flags().Changed("storage-spill-dir") {
+		cfg.Storage.SpillDir = flagStorageSpillDir
+		cli = append(cli, config.CLIOverride{Key: "storage.spill_dir", Value: flagStorageSpillDir, Flag: "--storage-spill-dir"})
+		flags = append(flags, "--storage-spill-dir")
+	}
+	if cmd.Flags().Changed("storage-max-spill-bytes") {
+		b, err := config.ParseByteSize(flagStorageMaxSpillBytes)
+		if err != nil {
+			return nil, nil, fmt.Errorf("invalid --storage-max-spill-bytes: %w", err)
+		}
+		cfg.Storage.MaxSpillBytes = b
+		cli = append(cli, config.CLIOverride{Key: "storage.max_spill_bytes", Value: b.String(), Flag: "--storage-max-spill-bytes"})
+		flags = append(flags, "--storage-max-spill-bytes")
+	}
 	if cmd.Flags().Changed("query-max-memory") {
 		b, err := config.ParseByteSize(flagQueryMaxMemory)
 		if err != nil {
@@ -268,6 +287,11 @@ func applyCLIOverrides(cmd *cobra.Command, cfg *config.Config) ([]config.CLIOver
 		cfg.Query.MaxTotalMemory = b
 		cli = append(cli, config.CLIOverride{Key: "query.max_total_memory", Value: b.String(), Flag: "--query-max-total-memory"})
 		flags = append(flags, "--query-max-total-memory")
+	}
+	if cmd.Flags().Changed("query-max-workers") {
+		cfg.Query.MaxWorkers = flagQueryMaxWorkers
+		cli = append(cli, config.CLIOverride{Key: "query.max_workers", Value: strconv.Itoa(flagQueryMaxWorkers), Flag: "--query-max-workers"})
+		flags = append(flags, "--query-max-workers")
 	}
 
 	return cli, flags, nil
@@ -332,7 +356,11 @@ func runConfigShow(cmd *cobra.Command, args []string) error {
 	if cfg.Ingest.MaxBufferBytes > 0 {
 		rootPool.ConfigureIngestLimit(int64(cfg.Ingest.MaxBufferBytes))
 	}
-	if rootPool.EffectiveLimit > 0 || rootPool.Query.Limit() > 0 || rootPool.Ingest.Limit() > 0 {
+	mergeClamped := false
+	if cfg.Storage.MergeMemory > 0 {
+		mergeClamped = rootPool.ConfigureMergeLimit(int64(cfg.Storage.MergeMemory))
+	}
+	if rootPool.EffectiveLimit > 0 || rootPool.Query.Limit() > 0 || rootPool.Ingest.Limit() > 0 || rootPool.Merge.Limit() > 0 {
 		if prevSection != "\x00" {
 			fmt.Println()
 		}
@@ -354,8 +382,17 @@ func runConfigShow(cmd *cobra.Command, args []string) error {
 		if rootPool.Ingest.Limit() > 0 {
 			printMemRow("memory.pool.ingest", formatBytes(rootPool.Ingest.Limit()), ingestPoolSrc)
 		}
+		mergePoolSrc := "20%"
+		if cfg.Storage.MergeMemory > 0 {
+			mergePoolSrc = "storage.merge_memory"
+			if mergeClamped {
+				mergePoolSrc = "clamped to effective memory"
+			}
+		}
+		if rootPool.Merge.Limit() > 0 {
+			printMemRow("memory.pool.merge", formatBytes(rootPool.Merge.Limit()), mergePoolSrc)
+		}
 		if rootPool.EffectiveLimit > 0 {
-			printMemRow("memory.pool.merge", formatBytes(rootPool.Merge.Limit()), "20%")
 			printMemRow("memory.pool.cache", formatBytes(rootPool.Cache.Limit()), "20%, 5% floor")
 		}
 		queryPoolSrc := "45%, elastic 60%"
@@ -438,6 +475,9 @@ func runConfigValidate(cmd *cobra.Command, args []string) error {
 		fmt.Fprintln(os.Stderr, config.FormatConfigError(err, path))
 
 		return err
+	}
+	for _, w := range cfg.ValidateWarnings(mem.EffectiveMemoryLimit()) {
+		printWarning("%s", w)
 	}
 
 	if path != "" {

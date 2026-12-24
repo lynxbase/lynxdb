@@ -50,6 +50,26 @@ func (pm *PrometheusMetrics) registerStorage(db *database.DB) {
 		}
 		return float64(free)
 	}))
+	pm.registry.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+		Name: "lynxdb_merge_workers_active",
+		Help: "Background merge workers currently holding a server-wide merge worker permit.",
+	}, func() float64 { return float64(db.MergeWorkersActive()) }))
+	pm.registry.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+		Name: "lynxdb_merge_runs_backlog",
+		Help: "Sorted runs waiting to merge across all open indexes.",
+	}, func() float64 { return float64(db.MergeRunsBacklog()) }))
+	pm.registry.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+		Name: "lynxdb_query_workers_cap",
+		Help: "Current effective per-query scan worker ceiling.",
+	}, func() float64 { return float64(db.QueryWorkersCap()) }))
+	pm.registry.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+		Name: "lynxdb_spill_disk_used_bytes",
+		Help: "Disk bytes currently reserved by out-of-core spill scratch files.",
+	}, func() float64 { return float64(db.SpillQuota().Used()) }))
+	pm.registry.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+		Name: "lynxdb_spill_disk_limit_bytes",
+		Help: "Effective disk byte quota for out-of-core spill scratch files.",
+	}, func() float64 { return float64(db.SpillQuota().Limit()) }))
 }
 
 var (
