@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -20,6 +21,7 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/prometheus/client_golang/prometheus/testutil/promlint"
 	dto "github.com/prometheus/client_model/go"
 
@@ -1051,6 +1053,7 @@ func BenchmarkMetricsScrapeUnder32ConcurrentQueries(b *testing.B) {
 			defer wg.Done()
 			ctx := objstore.WithIOStats(context.Background(), &objstore.IOStats{})
 			off := int64((id & 15) * (256 << 10))
+			iters := 0
 			for {
 				select {
 				case <-stopWorkers:
@@ -1061,6 +1064,10 @@ func BenchmarkMetricsScrapeUnder32ConcurrentQueries(b *testing.B) {
 				if perr == nil {
 					v.Release()
 				}
+				iters++
+				if iters&63 == 0 {
+					runtime.Gosched()
+				}
 			}
 		}(w)
 	}
@@ -1069,16 +1076,34 @@ func BenchmarkMetricsScrapeUnder32ConcurrentQueries(b *testing.B) {
 		wg.Wait()
 	}()
 
+	isolatedReg := prometheus.NewRegistry()
+	isolatedReg.MustRegister(
+		objstoreCollector{provider: faultStore},
+		cacheCollector{l1: l1, l2: l2},
+	)
+	isolatedHandler := promhttp.HandlerFor(isolatedReg, promhttp.HandlerOpts{})
+
 	req := httptest.NewRequest(http.MethodGet, "/metrics", http.NoBody)
-	b.ReportAllocs()
-	b.ResetTimer()
-	for b.Loop() {
-		rec := httptest.NewRecorder()
-		handler.ServeHTTP(rec, req)
-		if rec.Code != http.StatusOK {
-			b.Fatalf("status = %d", rec.Code)
+	b.Run("ObjStoreAndCacheHTTP", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			rec := httptest.NewRecorder()
+			isolatedHandler.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				b.Fatalf("status = %d", rec.Code)
+			}
 		}
-	}
+	})
+	b.Run("FullServerRegistryHTTP", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				b.Fatalf("status = %d", rec.Code)
+			}
+		}
+	})
 }
 
 func mustObjIDLo(meta objstore.ObjectMeta) uint64 {
