@@ -146,6 +146,7 @@ type Writer struct {
 	blockSharedWord     sharedWordLoc
 	hasGroupWordIndex   bool
 	hasSharedWordIndex  bool
+	hasWordSummaryExt   bool
 	hasPageFilter       bool
 	hasSharedResidual   bool
 	hasStringBounds     bool
@@ -555,6 +556,7 @@ func (w *Writer) Reset(out io.Writer, opts Options) {
 	w.sharedWords = w.sharedWords[:0]
 	w.hasGroupWordIndex = false
 	w.hasSharedWordIndex = false
+	w.hasWordSummaryExt = false
 	w.hasPageFilter = false
 	w.hasSharedResidual = false
 	w.hasStringBounds = false
@@ -2665,6 +2667,9 @@ func (w *Writer) Close() error {
 	}
 	if w.hasSharedWordIndex {
 		incompatFlags |= IncompatSharedWordIndex
+	}
+	if w.hasWordSummaryExt {
+		incompatFlags |= IncompatWordSummaryExt
 	}
 	if w.hasPageFilter {
 		incompatFlags |= IncompatPageFilter

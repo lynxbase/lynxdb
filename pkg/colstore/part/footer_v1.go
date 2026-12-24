@@ -55,8 +55,12 @@ const (
 	// co-located (noPath, 0) small-column WordIndex in GroupWordDirs /
 	// GroupWordLists, with per-block locators in SEC_SHARED_WORDS.
 	IncompatSharedWordIndex uint64 = 1 << 8
+	// IncompatWordSummaryExt marks parts whose incomplete WordIndex
+	// directories carry the 40-byte UnlistedSummary extension (lastChar +
+	// 256-bit 3-gram bloom, flagIndexSummaryExt).
+	IncompatWordSummaryExt uint64 = 1 << 9
 
-	supportedIncompatFlags = IncompatPartDict | IncompatZstdFooter | IncompatGroupWordIndex | IncompatPageFilter | IncompatSharedResidual | IncompatCompactDictExceptions | IncompatPackedExceptions | IncompatSharedWordIndex
+	supportedIncompatFlags = IncompatPartDict | IncompatZstdFooter | IncompatGroupWordIndex | IncompatPageFilter | IncompatSharedResidual | IncompatCompactDictExceptions | IncompatPackedExceptions | IncompatSharedWordIndex | IncompatWordSummaryExt
 )
 
 // Compatible feature flags stored in trailer bytes [24..32). Older v1 readers

@@ -57,6 +57,7 @@ func Glob(pattern string) (Pattern, error) {
 	case lower == "*"+literal:
 		t.ending = true
 	}
+	t.initWordPattern()
 
 	return Pattern{token: t}, nil
 }

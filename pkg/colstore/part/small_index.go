@@ -249,6 +249,11 @@ func (s *UnlistedSummary) orFrom(other *UnlistedSummary) {
 	s.prefix3[1] |= other.prefix3[1]
 	s.prefix4[0] |= other.prefix4[0]
 	s.prefix4[1] |= other.prefix4[1]
+	s.lastChar |= other.lastChar
+	s.trigram3[0] |= other.trigram3[0]
+	s.trigram3[1] |= other.trigram3[1]
+	s.trigram3[2] |= other.trigram3[2]
+	s.trigram3[3] |= other.trigram3[3]
 }
 
 // addSmallFromCollected transfers a small column's already-tokenized words and

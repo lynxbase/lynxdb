@@ -306,6 +306,21 @@ func estimateStrRows(w *worker, p *pred) float64 {
 
 			return min(float64(sum), float64(w.rows))
 		}
+		if x, _, ids, ok, err := w.listedWordPat(p); err == nil && ok {
+			if len(ids) == 0 {
+				return 0
+			}
+			var sum int
+			limit := min(len(ids), 64)
+			for _, id := range ids[:limit] {
+				sum += x.Rows(id)
+			}
+			if len(ids) > limit {
+				sum = int(float64(sum) * float64(len(ids)) / float64(limit))
+			}
+
+			return min(float64(sum), float64(w.rows))
+		}
 		if len(p.tokenWords) > 0 {
 			if x, _, err := w.columnWords(p); err == nil && x != nil && !x.Entries() {
 				var ids []int
