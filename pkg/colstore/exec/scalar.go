@@ -25,15 +25,17 @@ const (
 // unbounded when negative, and zero for an operation that is not one.
 func arity(op Op) (least, most int) {
 	switch op {
-	case OpHourOfDay, OpIsNull, OpIsMissing, OpNot, OpMatch, OpExtract, OpLength, OpByteLength, OpRegexpReplace, OpJSONExtract:
+	case OpHourOfDay, OpIsNull, OpIsMissing, OpNot, OpMatch, OpExtract, OpLength, OpByteLength, OpRegexpReplace, OpJSONExtract, OpLower, OpUpper:
 		return 1, 1
 	case OpAdd, OpSub, OpMul, OpDiv, OpMod, OpBin, OpEq, OpNe, OpLt, OpLe, OpGt, OpGe, OpIndexOf:
 		return 2, 2
+	case OpSubstr:
+		return 2, 3
 	case OpIf:
 		return 3, 3
 	case OpCase:
 		return 2, -1
-	case OpCoalesce, OpAnd, OpOr:
+	case OpCoalesce, OpAnd, OpOr, OpConcat:
 		return 1, -1
 	}
 
@@ -72,7 +74,7 @@ func resultKinds(op Op, args []*sexpr) uint8 {
 		return k
 	case OpHourOfDay, OpIndexOf, OpLength, OpByteLength:
 		return kindBit(vec.KindInt)
-	case OpExtract, OpRegexpReplace:
+	case OpExtract, OpRegexpReplace, OpConcat, OpLower, OpUpper, OpSubstr:
 		return kindBit(vec.KindString)
 	case OpIf:
 		return union(1, 1)
@@ -492,6 +494,12 @@ func (w *worker) evalOperand(e *sexpr, n int, idx []uint32) (operand, error) {
 		return w.evalLength(e, n, idx)
 	case e.op == OpRegexpReplace:
 		return w.evalRegexpReplace(e, n, idx)
+	case e.op == OpLower || e.op == OpUpper:
+		return w.evalCase(e, n, idx)
+	case e.op == OpSubstr:
+		return w.evalSubstr(e, n, idx)
+	case e.op == OpConcat:
+		return w.evalConcat(e, n, idx)
 	case e.op == OpMatch:
 		return w.evalMatch(e, n, idx)
 	case e.op == opShredJSON:

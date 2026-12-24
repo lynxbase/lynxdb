@@ -346,6 +346,10 @@ func TestNestedObjectPresenceAndScalars(t *testing.T) {
 			`source=logs | eval r = reply`,
 			`source=logs | eval s = tostring(reply)`,
 			`source=logs | eval c = coalesce(reply, 'none')`,
+			`source=logs | eval l = lower(reply)`,
+			`source=logs | eval u = upper(reply)`,
+			`source=logs | eval sb = substr(reply, 1, 4)`,
+			`source=logs | eval ct = concat(kind, ':', reply)`,
 			`source=logs | sort reply`,
 		} {
 			plan, err := pplPlan(unsupportedPPL, time.Time{})
@@ -357,5 +361,192 @@ func TestNestedObjectPresenceAndScalars(t *testing.T) {
 			}
 		}
 		snap.Release()
+	}
+}
+
+// TestNativeStringOpsParity compares native OpConcat, OpLower, OpUpper, and
+// OpSubstr against irfunc across ASCII, multi-byte UTF-8 (Turkish, Greek,
+// Cyrillic, emoji), NULL/missing, sparse validity, Const/Dict/Flat layouts,
+// dual/triple dictionaries, negative/OOB/overflow substr indices, and
+// post-aggregation / RowExpr / EvalConst contexts.
+func TestNativeStringOpsParity(t *testing.T) {
+	t.Parallel()
+	const rowsN = 1024
+	services := []string{"Api-GW", "Auth-Svc", "Billing", "Checkout", "Search", "Metrics"}
+	levels := []string{"INFO", "info", "WARN", "ERROR", "DEBUG"}
+	kinds := []string{"commit", "identity"}
+	ops := []string{"create", "update", "delete"}
+	colls := []string{"app.bsky.feed.post", "app.bsky.feed.like", "app.bsky.graph.follow", "app.bsky.actor.profile"}
+	utf8Msgs := []string{
+		"ASCII-Only-Log-Line-1234567890",
+		"İSTANBUL_NODE ıslak café",
+		"Ελληνικά ΣΟΦΟΣ ς",
+		"ОшибкаСервера Кириллица",
+		"Rocket 🚀🔥 Emoji Test!",
+		"",
+		"a",
+		"SHORT",
+	}
+
+	docs := make([][]byte, 0, rowsN)
+	for i := 0; i < rowsN; i++ {
+		svc := services[i%len(services)]
+		lvl := levels[(i/3)%len(levels)]
+		kind := kinds[(i/7)%len(kinds)]
+		op := ops[(i/11)%len(ops)]
+		coll := colls[(i/13)%len(colls)]
+		// High-cardinality flat string (distinct per row) + periodic UTF-8.
+		body := fmt.Sprintf("Req-%04d-%s-%s", i, svc, utf8Msgs[i%len(utf8Msgs)])
+		trace := fmt.Sprintf("TRACE-%08x-%08x", i*2654435761, i)
+		// Codes16-sized dictionary (300 distinct entries).
+		bigDict := fmt.Sprintf("Key-%03d-ABC", i%300)
+		// Mixed-type column for canonical text coercion.
+		var mix string
+		switch i % 6 {
+		case 0:
+			mix = fmt.Sprintf(`"mix":%d`, i-500)
+		case 1:
+			mix = `"mix":3.0`
+		case 2:
+			mix = `"mix":2.5`
+		case 3:
+			mix = `"mix":true`
+		case 4:
+			mix = `"mix":null`
+		default:
+			mix = `"mix":["a",1]`
+		}
+		// Sparse nullable columns.
+		sparse := ""
+		if i%5 == 0 {
+			sparse = fmt.Sprintf(`,"sparse_const":"CONST_VAL","sparse_dict":%q`, svc)
+		} else if i%5 == 1 {
+			sparse = `,"sparse_const":null,"sparse_dict":null`
+		}
+		docs = append(docs, []byte(fmt.Sprintf(
+			`{"id":%d,"svc":%q,"lvl":%q,"kind":%q,"op":%q,"coll":%q,"const_col":"FIXED_TAG","body":%q,"trace":%q,"big_dict":%q,"pos":%d,"ln":%d,%s%s}`,
+			i, svc, lvl, kind, op, coll, body, trace, bigDict, (i%11)-5, (i%7)-2, mix, sparse,
+		)))
+	}
+
+	refRows := referenceRows(t, docs, "")
+	layouts := []layout{
+		{name: "arrival", blockRows: 256, parts: 2},
+		{name: "sorted_const", blockRows: 256, parts: 1, sortKey: []string{"kind", "op", "coll"}},
+	}
+
+	pairs := []struct {
+		name   string
+		native *exec.Expr
+		legacy *exec.Expr
+	}{
+		{"lower/const", exec.Lower(anyOf("const_col")), fn("lower", anyOf("const_col"))},
+		{"upper/const", exec.Upper(anyOf("const_col")), fn("upper", anyOf("const_col"))},
+		{"lower/dict8_collide", exec.Lower(anyOf("lvl")), fn("lower", anyOf("lvl"))},
+		{"upper/dict8", exec.Upper(anyOf("svc")), fn("upper", anyOf("svc"))},
+		{"lower/dict16", exec.Lower(anyOf("big_dict")), fn("lower", anyOf("big_dict"))},
+		{"upper/dict16", exec.Upper(anyOf("big_dict")), fn("upper", anyOf("big_dict"))},
+		{"lower/flat_utf8", exec.Lower(anyOf("body")), fn("lower", anyOf("body"))},
+		{"upper/flat_utf8", exec.Upper(anyOf("body")), fn("upper", anyOf("body"))},
+		{"lower/flat_ascii", exec.Lower(anyOf("trace")), fn("lower", anyOf("trace"))},
+		{"lower/sparse_const", exec.Lower(anyOf("sparse_const")), fn("lower", anyOf("sparse_const"))},
+		{"lower/sparse_dict", exec.Lower(anyOf("sparse_dict")), fn("lower", anyOf("sparse_dict"))},
+		{"lower/mixed_types", exec.Lower(anyOf("mix")), fn("lower", anyOf("mix"))},
+		{"upper/mixed_types", exec.Upper(anyOf("mix")), fn("upper", anyOf("mix"))},
+		{"concat/all_const", exec.Concat(anyOf("const_col"), exec.Str(":"), exec.Str("tail")), fn("concat", anyOf("const_col"), exec.Str(":"), exec.Str("tail"))},
+		{"concat/single_dict", exec.Concat(exec.Str("svc="), anyOf("svc"), exec.Str("!")), fn("concat", exec.Str("svc="), anyOf("svc"), exec.Str("!"))},
+		{"concat/dual_dict_lower", exec.Concat(anyOf("svc"), exec.Str(":"), exec.Lower(anyOf("lvl"))), fn("concat", anyOf("svc"), exec.Str(":"), fn("lower", anyOf("lvl")))},
+		{"concat/triple_dict", exec.Concat(anyOf("kind"), exec.Str(":"), anyOf("op"), exec.Str(":"), anyOf("coll")), fn("concat", anyOf("kind"), exec.Str(":"), anyOf("op"), exec.Str(":"), anyOf("coll"))},
+		{"concat/sparse_dual", exec.Concat(anyOf("sparse_dict"), exec.Str("-"), anyOf("lvl")), fn("concat", anyOf("sparse_dict"), exec.Str("-"), anyOf("lvl"))},
+		{"concat/sparse_const_dict", exec.Concat(anyOf("sparse_const"), exec.Str("/"), anyOf("svc")), fn("concat", anyOf("sparse_const"), exec.Str("/"), anyOf("svc"))},
+		{"concat/flat_ascii", exec.Concat(anyOf("trace"), exec.Str(":"), anyOf("body")), fn("concat", anyOf("trace"), exec.Str(":"), anyOf("body"))},
+		{"concat/dict16_flat", exec.Concat(anyOf("big_dict"), exec.Str("|"), anyOf("trace")), fn("concat", anyOf("big_dict"), exec.Str("|"), anyOf("trace"))},
+		{"concat/mixed_types", exec.Concat(anyOf("svc"), exec.Str("="), anyOf("mix")), fn("concat", anyOf("svc"), exec.Str("="), anyOf("mix"))},
+		{"concat/1arg", exec.Concat(anyOf("mix")), fn("concat", anyOf("mix"))},
+		{"substr/flat_ascii_pos", exec.Substr(anyOf("trace"), exec.Int(1), exec.Int(8)), fn("substring", anyOf("trace"), exec.Int(1), exec.Int(8))},
+		{"substr/flat_utf8_pos", exec.Substr(anyOf("body"), exec.Int(2), exec.Int(12)), fn("substring", anyOf("body"), exec.Int(2), exec.Int(12))},
+		{"substr/flat_utf8_neg", exec.Substr(anyOf("body"), exec.Int(-6), exec.Int(4)), fn("substring", anyOf("body"), exec.Int(-6), exec.Int(4))},
+		{"substr/2arg_neg", exec.Substr(anyOf("body"), exec.Int(-5)), fn("substring", anyOf("body"), exec.Int(-5))},
+		{"substr/dict8", exec.Substr(anyOf("coll"), exec.Int(1), exec.Int(8)), fn("substring", anyOf("coll"), exec.Int(1), exec.Int(8))},
+		{"substr/dict16", exec.Substr(anyOf("big_dict"), exec.Int(5), exec.Int(3)), fn("substring", anyOf("big_dict"), exec.Int(5), exec.Int(3))},
+		{"substr/const", exec.Substr(anyOf("const_col"), exec.Int(2), exec.Int(4)), fn("substring", anyOf("const_col"), exec.Int(2), exec.Int(4))},
+		{"substr/start_zero", exec.Substr(anyOf("svc"), exec.Int(0), exec.Int(3)), fn("substring", anyOf("svc"), exec.Int(0), exec.Int(3))},
+		{"substr/neg_len", exec.Substr(anyOf("svc"), exec.Int(1), exec.Int(-2)), fn("substring", anyOf("svc"), exec.Int(1), exec.Int(-2))},
+		{"substr/oob_start", exec.Substr(anyOf("svc"), exec.Int(999), exec.Int(3)), fn("substring", anyOf("svc"), exec.Int(999), exec.Int(3))},
+		{"substr/overflow_len", exec.Substr(anyOf("svc"), exec.Int(2), exec.Int(1<<62+1<<61)), fn("substring", anyOf("svc"), exec.Int(2), exec.Int(1<<62+1<<61))},
+		{"substr/overflow_maxint", exec.Substr(anyOf("svc"), exec.Int(2), exec.Int(9223372036854775807)), fn("substring", anyOf("svc"), exec.Int(2), exec.Int(9223372036854775807))},
+		{"substr/dynamic_cols", exec.Substr(anyOf("body"), anyOf("pos"), anyOf("ln")), fn("substring", anyOf("body"), anyOf("pos"), anyOf("ln"))},
+		{"substr/sparse", exec.Substr(anyOf("sparse_dict"), exec.Int(1), exec.Int(4)), fn("substring", anyOf("sparse_dict"), exec.Int(1), exec.Int(4))},
+		{"substr/mixed_arg0", exec.Substr(anyOf("mix"), exec.Int(1), exec.Int(3)), fn("substring", anyOf("mix"), exec.Int(1), exec.Int(3))},
+		{"substr/bad_len_const", exec.Substr(anyOf("svc"), exec.Int(100), exec.Str("nope")), fn("substring", anyOf("svc"), exec.Int(100), exec.Str("nope"))},
+		{"substr/bad_len_const_inrange", exec.Substr(anyOf("svc"), exec.Int(1), exec.Str("nope")), fn("substring", anyOf("svc"), exec.Int(1), exec.Str("nope"))},
+	}
+
+	filter := exec.Gt(num("id"), exec.Int(300))
+	for _, l := range layouts {
+		tbl := buildTable(t, docs, "", l)
+		snap := tbl.Snapshot()
+		for _, tc := range pairs {
+			t.Run(l.name+"/"+tc.name, func(t *testing.T) {
+				rowPlan := func(e *exec.Expr, f *exec.Expr) exec.Node {
+					return &exec.Sort{
+						Input: &exec.Project{Input: &exec.Scan{Filter: f}, Exprs: []exec.Named{named("id", num("id")), named("v", e)}},
+						By:    []exec.Order{{Column: "id"}},
+					}
+				}
+				aggPlan := func(e *exec.Expr, f *exec.Expr) exec.Node {
+					return &exec.Aggregate{
+						Input: &exec.Scan{Filter: f},
+						Keys:  []exec.Named{named("v", e)},
+						Aggs:  []exec.Agg{{Name: "n", Func: exec.Count}},
+					}
+				}
+				for _, sub := range []struct {
+					label  string
+					nat    exec.Node
+					leg    exec.Node
+					sorted bool
+				}{
+					{"rows", rowPlan(tc.native, nil), rowPlan(tc.legacy, nil), true},
+					{"filtered_rows", rowPlan(tc.native, filter), rowPlan(tc.legacy, filter), true},
+					{"group_by", aggPlan(tc.native, nil), aggPlan(tc.legacy, nil), false},
+					{"filtered_group_by", aggPlan(tc.native, filter), aggPlan(tc.legacy, filter), false},
+				} {
+					gotNat := check(t, snap, refRows, sub.nat, sub.sorted, 2)
+					gotLeg, err := exec.Run(context.Background(), snap, sub.leg, exec.Options{Workers: 2})
+					if err != nil {
+						t.Fatalf("%s legacy err: %v", sub.label, err)
+					}
+					a, b := resultRows(gotNat), resultRows(gotLeg)
+					if !sub.sorted {
+						sort.Strings(a)
+						sort.Strings(b)
+					}
+					if fmt.Sprint(a) != fmt.Sprint(b) {
+						t.Fatalf("%s mismatch:\nnative: %v\nlegacy: %v", sub.label, a[:min(len(a), 10)], b[:min(len(b), 10)])
+					}
+				}
+			})
+		}
+		snap.Release()
+	}
+
+	// Verify EvalConst parity for all four native ops.
+	constCases := []struct {
+		nat *exec.Expr
+		leg *exec.Expr
+	}{
+		{exec.Lower(exec.Str("HeLLo İSTANBUL")), fn("lower", exec.Str("HeLLo İSTANBUL"))},
+		{exec.Upper(exec.Str("café 123")), fn("upper", exec.Str("café 123"))},
+		{exec.Concat(exec.Str("a"), exec.Int(42), exec.Float(3), exec.Bool(true)), fn("concat", exec.Str("a"), exec.Int(42), exec.Float(3), exec.Bool(true))},
+		{exec.Substr(exec.Str("héllo🚀world"), exec.Int(-5), exec.Int(3)), fn("substring", exec.Str("héllo🚀world"), exec.Int(-5), exec.Int(3))},
+		{exec.Substr(exec.Str("abc"), exec.Int(2), exec.Int(9223372036854775807)), fn("substring", exec.Str("abc"), exec.Int(2), exec.Int(9223372036854775807))},
+	}
+	for i, tc := range constCases {
+		vn, ok1 := exec.EvalConst(tc.nat)
+		vl, ok2 := exec.EvalConst(tc.leg)
+		if ok1 != ok2 || vn.Kind != vl.Kind || string(vn.Bytes) != string(vl.Bytes) {
+			t.Fatalf("EvalConst[%d]: native=(%v,%v) legacy=(%v,%v)", i, vn, ok1, vl, ok2)
+		}
 	}
 }

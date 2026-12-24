@@ -1222,7 +1222,7 @@ func (q *query) scanExpr(e *Expr, depth int, readsObject bool) (*sexpr, error) {
 		} else {
 			childReadsObject := false
 			switch e.Op {
-			case OpIsNull, OpIsMissing, OpLength, OpByteLength:
+			case OpIsNull, OpIsMissing, OpLength, OpByteLength, OpConcat, OpLower, OpUpper, OpSubstr:
 				childReadsObject = true
 			case OpIf:
 				childReadsObject = i > 0 && readsObject
@@ -2060,15 +2060,15 @@ func lowerColumnSubstring(e *Expr) (col *Expr, needle []byte, stringOnly, asciiS
 		i += sz
 	}
 	fn := e.Args[0]
-	if fn.Op != OpFunc || (fn.Name != "lower(string)" && fn.Name != "lower(any)") ||
-		len(fn.Args) != 1 || fn.Args[0] == nil || fn.Args[0].Op != OpColumn {
+	isLower := fn.Op == OpLower || (fn.Op == OpFunc && (fn.Name == "lower(string)" || fn.Name == "lower(any)"))
+	if !isLower || len(fn.Args) != 1 || fn.Args[0] == nil || fn.Args[0].Op != OpColumn {
 		return nil, nil, false, false, false
 	}
 	col = fn.Args[0]
 	if (col.Kind != vec.KindString && col.Kind != KindAny) || col.Path == part.TimePath {
 		return nil, nil, false, false, false
 	}
-	stringOnly = col.Kind == vec.KindString || fn.Name == "lower(string)"
+	stringOnly = col.Kind == vec.KindString || (fn.Op == OpFunc && fn.Name == "lower(string)")
 	if !stringOnly && canMatchScalarNonString(needle) {
 		return nil, nil, false, false, false
 	}

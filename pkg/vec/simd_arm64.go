@@ -539,3 +539,93 @@ func minMaxFloat64SIMD(src []float64) (lo, hi float64, consumed int) {
 
 	return lo, hi, len(src) - len(s)
 }
+
+func isASCIISIMD(src []byte) (int, bool) {
+	n := len(src)
+	base := unsafe.Pointer(unsafe.SliceData(src))
+	i := 0
+	for ; i+64 <= n; i += 64 {
+		p := unsafe.Add(base, i)
+		v0 := archsimd.LoadUint8x16Array((*[16]uint8)(p))
+		v1 := archsimd.LoadUint8x16Array((*[16]uint8)(unsafe.Add(p, 16)))
+		v2 := archsimd.LoadUint8x16Array((*[16]uint8)(unsafe.Add(p, 32)))
+		v3 := archsimd.LoadUint8x16Array((*[16]uint8)(unsafe.Add(p, 48)))
+		if v0.Or(v1).Or(v2.Or(v3)).ReduceMax() >= 0x80 {
+			return i, false
+		}
+	}
+	for ; i+16 <= n; i += 16 {
+		if archsimd.LoadUint8x16Array((*[16]uint8)(unsafe.Add(base, i))).ReduceMax() >= 0x80 {
+			return i, false
+		}
+	}
+
+	return i, true
+}
+
+func caseFoldASCIISIMD(dst, src []byte, lo byte) (int, bool) {
+	n := len(src)
+	sBase := unsafe.Pointer(unsafe.SliceData(src))
+	dBase := unsafe.Pointer(unsafe.SliceData(dst))
+	vLo := archsimd.BroadcastUint8x16(lo)
+	v25 := archsimd.BroadcastUint8x16(25)
+	v20 := archsimd.BroadcastUint8x16(0x20)
+	i := 0
+	for ; i+64 <= n; i += 64 {
+		sp := unsafe.Add(sBase, i)
+		v0 := archsimd.LoadUint8x16Array((*[16]uint8)(sp))
+		v1 := archsimd.LoadUint8x16Array((*[16]uint8)(unsafe.Add(sp, 16)))
+		v2 := archsimd.LoadUint8x16Array((*[16]uint8)(unsafe.Add(sp, 32)))
+		v3 := archsimd.LoadUint8x16Array((*[16]uint8)(unsafe.Add(sp, 48)))
+		if v0.Or(v1).Or(v2.Or(v3)).ReduceMax() >= 0x80 {
+			return i, false
+		}
+		m0 := v0.Sub(vLo).LessEqual(v25).ToInt8x16().ToBits()
+		m1 := v1.Sub(vLo).LessEqual(v25).ToInt8x16().ToBits()
+		m2 := v2.Sub(vLo).LessEqual(v25).ToInt8x16().ToBits()
+		m3 := v3.Sub(vLo).LessEqual(v25).ToInt8x16().ToBits()
+		dp := unsafe.Add(dBase, i)
+		v0.Xor(m0.And(v20)).StoreArray((*[16]uint8)(dp))
+		v1.Xor(m1.And(v20)).StoreArray((*[16]uint8)(unsafe.Add(dp, 16)))
+		v2.Xor(m2.And(v20)).StoreArray((*[16]uint8)(unsafe.Add(dp, 32)))
+		v3.Xor(m3.And(v20)).StoreArray((*[16]uint8)(unsafe.Add(dp, 48)))
+	}
+	for ; i+16 <= n; i += 16 {
+		v := archsimd.LoadUint8x16Array((*[16]uint8)(unsafe.Add(sBase, i)))
+		if v.ReduceMax() >= 0x80 {
+			return i, false
+		}
+		m := v.Sub(vLo).LessEqual(v25).ToInt8x16().ToBits()
+		v.Xor(m.And(v20)).StoreArray((*[16]uint8)(unsafe.Add(dBase, i)))
+	}
+
+	return i, true
+}
+
+func combineCodes8SIMD(dst, codes0, codes1 []uint8, stride uint8) int {
+	n := len(codes0)
+	b0 := unsafe.Pointer(unsafe.SliceData(codes0))
+	b1 := unsafe.Pointer(unsafe.SliceData(codes1))
+	bd := unsafe.Pointer(unsafe.SliceData(dst))
+	vStride := archsimd.BroadcastUint8x16(stride)
+	i := 0
+	for ; i+64 <= n; i += 64 {
+		p0 := unsafe.Add(b0, i)
+		p1 := unsafe.Add(b1, i)
+		pd := unsafe.Add(bd, i)
+		r0 := archsimd.LoadUint8x16Array((*[16]uint8)(p0)).MulAdd(vStride, archsimd.LoadUint8x16Array((*[16]uint8)(p1)))
+		r1 := archsimd.LoadUint8x16Array((*[16]uint8)(unsafe.Add(p0, 16))).MulAdd(vStride, archsimd.LoadUint8x16Array((*[16]uint8)(unsafe.Add(p1, 16))))
+		r2 := archsimd.LoadUint8x16Array((*[16]uint8)(unsafe.Add(p0, 32))).MulAdd(vStride, archsimd.LoadUint8x16Array((*[16]uint8)(unsafe.Add(p1, 32))))
+		r3 := archsimd.LoadUint8x16Array((*[16]uint8)(unsafe.Add(p0, 48))).MulAdd(vStride, archsimd.LoadUint8x16Array((*[16]uint8)(unsafe.Add(p1, 48))))
+		r0.StoreArray((*[16]uint8)(pd))
+		r1.StoreArray((*[16]uint8)(unsafe.Add(pd, 16)))
+		r2.StoreArray((*[16]uint8)(unsafe.Add(pd, 32)))
+		r3.StoreArray((*[16]uint8)(unsafe.Add(pd, 48)))
+	}
+	for ; i+16 <= n; i += 16 {
+		r := archsimd.LoadUint8x16Array((*[16]uint8)(unsafe.Add(b0, i))).MulAdd(vStride, archsimd.LoadUint8x16Array((*[16]uint8)(unsafe.Add(b1, i))))
+		r.StoreArray((*[16]uint8)(unsafe.Add(bd, i)))
+	}
+
+	return i
+}

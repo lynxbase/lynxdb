@@ -33,10 +33,6 @@ func TestExprStrictFlags(t *testing.T) {
 		ppl  string
 	}{
 		{"ascii", `source=logs | eval v = ascii(msg)`},
-		{"lower", `source=logs | eval v = lower(msg)`},
-		{"upper", `source=logs | eval v = upper(msg)`},
-		{"substring", `source=logs | eval v = substr(msg, 1, 4)`},
-		{"concat", `source=logs | eval v = concat(host, ':', msg)`},
 		{"abs", `source=logs | eval v = abs(status)`},
 		{"json_extract_dynamic", `source=logs | eval v = json_extract(msg, host)`},
 		{"json_delete", `source=logs | eval v = json_delete(msg, '$.a')`},
@@ -79,6 +75,49 @@ func TestExprStrictFlags(t *testing.T) {
 	}
 	if byteExpr := mustExpr(`source=logs | eval v = byte_length(msg)`); byteExpr.Op != exec.OpByteLength {
 		t.Fatalf("byte_length(msg): got op=%v, want OpByteLength", byteExpr.Op)
+	}
+	if lowExpr := mustExpr(`source=logs | eval v = lower(msg)`); lowExpr.Op != exec.OpLower {
+		t.Fatalf("lower(msg): got op=%v, want OpLower", lowExpr.Op)
+	}
+	if upExpr := mustExpr(`source=logs | eval v = upper(msg)`); upExpr.Op != exec.OpUpper {
+		t.Fatalf("upper(msg): got op=%v, want OpUpper", upExpr.Op)
+	}
+	if subExpr := mustExpr(`source=logs | eval v = substr(msg, 1, 4)`); subExpr.Op != exec.OpSubstr {
+		t.Fatalf("substr(msg, 1, 4): got op=%v, want OpSubstr", subExpr.Op)
+	}
+	if subExpr2 := mustExpr(`source=logs | eval v = substring(msg, 2)`); subExpr2.Op != exec.OpSubstr {
+		t.Fatalf("substring(msg, 2): got op=%v, want OpSubstr", subExpr2.Op)
+	}
+	if catExpr := mustExpr(`source=logs | eval v = concat(host, ':', msg)`); catExpr.Op != exec.OpConcat {
+		t.Fatalf("concat(host, ':', msg): got op=%v, want OpConcat", catExpr.Op)
+	}
+	for _, tc := range []struct {
+		name string
+		args func(ir.Type) []ir.Expr
+	}{
+		{"lower", func(typ ir.Type) []ir.Expr { return []ir.Expr{&ir.FieldRef{Name: "t", T: typ}} }},
+		{"upper", func(typ ir.Type) []ir.Expr { return []ir.Expr{&ir.FieldRef{Name: "t", T: typ}} }},
+		{"concat", func(typ ir.Type) []ir.Expr { return []ir.Expr{&ir.FieldRef{Name: "t", T: typ}, ir.StringLit("x")} }},
+		{"substring", func(typ ir.Type) []ir.Expr {
+			return []ir.Expr{&ir.FieldRef{Name: "t", T: typ}, ir.IntLit(1), ir.IntLit(4)}
+		}},
+		{"substring", func(typ ir.Type) []ir.Expr {
+			return []ir.Expr{&ir.FieldRef{Name: "s", T: ir.String}, &ir.FieldRef{Name: "t", T: typ}}
+		}},
+	} {
+		for _, typ := range []ir.Type{ir.Timestamp, ir.Duration} {
+			e, err := Expr(&ir.Call{
+				Func: ir.MustFunc(tc.name),
+				Args: tc.args(typ),
+				T:    ir.String,
+			}, Options{Now: testNow})
+			if err != nil {
+				t.Fatalf("%s(%s): %v", tc.name, typ, err)
+			}
+			if e.Op != exec.OpFunc || !e.Strict || e.Kind != vec.KindString {
+				t.Fatalf("%s(%s): got op=%v strict=%v kind=%v, want OpFunc strict=true KindString", tc.name, typ, e.Op, e.Strict, e.Kind)
+			}
+		}
 	}
 	for _, fnName := range []string{"length", "octet_length"} {
 		for _, typ := range []ir.Type{ir.Timestamp, ir.Duration} {
