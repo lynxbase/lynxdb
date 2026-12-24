@@ -4,9 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"hash/crc32"
+	"io"
 	"math"
+	"os"
 	"slices"
+	"sync"
 	"time"
+
+	"github.com/lynxbase/lynxdb/pkg/colstore/manifest"
 )
 
 // ErrPartitionNotFound reports a span with no events.
@@ -20,17 +26,35 @@ var ErrInvalidPartition = errors.New("colstore: invalid partition")
 
 // PartitionStats describes the parts in a half-open span of UTC event time.
 type PartitionStats struct {
-	Start  time.Time `json:"start"`
-	End    time.Time `json:"end"`
-	Events uint64    `json:"events"`
-	Bytes  int64     `json:"bytes"`
-	Parts  int       `json:"parts"`
+	Start          time.Time `json:"start"`
+	End            time.Time `json:"end"`
+	Events         uint64    `json:"events"`
+	Bytes          int64     `json:"bytes"`
+	LocalHotBytes  int64     `json:"local_hot_bytes"`
+	LocalColdBytes int64     `json:"local_cold_bytes"`
+	Parts          int       `json:"parts"`
+	Tier           string    `json:"tier"`
 }
 
 func (st *PartitionStats) add(h *Handle) {
-	st.Events += h.Rows
-	st.Bytes += int64(h.Size())
+	sz := int64(h.MetaSize())
+	st.Events += h.MetaRows()
+	st.Bytes += sz
 	st.Parts++
+	switch h.Entry.Location {
+	case manifest.LocationLocalCold:
+		st.LocalColdBytes += sz
+	default:
+		st.LocalHotBytes += sz
+	}
+	switch {
+	case st.LocalHotBytes > 0 && st.LocalColdBytes > 0:
+		st.Tier = "mixed"
+	case st.LocalColdBytes > 0:
+		st.Tier = "cold_local"
+	default:
+		st.Tier = "hot"
+	}
 }
 
 func partitionID(t int64, width time.Duration) int64 {
@@ -283,4 +307,235 @@ func (s *Store) hasPartition(id int64) bool {
 	snap := s.Table().Snapshot()
 	defer snap.Release()
 	return slices.ContainsFunc(snap.Parts(), func(h *Handle) bool { return h.Partition == id })
+}
+
+// ErrInvalidTier reports an unsupported partition storage tier target.
+var ErrInvalidTier = errors.New("colstore: invalid target tier")
+
+// MoveFileFunc streams srcPath into dst (an open staging .tmp file), verifies
+// that exactly expectedSize bytes were copied, and returns the Castagnoli
+// CRC32C checksum of the copied bytes.
+type MoveFileFunc func(ctx context.Context, dst *os.File, srcPath string, expectedSize int64) (uint32, error)
+
+// MoveTestHooks lets fault-injection tests interrupt MovePartition at exact
+// crash boundaries around the manifest commit.
+type MoveTestHooks struct {
+	BeforeManifestCommit    func() error
+	AfterManifestCommit     func() error
+	KeepStagedOnBeforeError bool
+}
+
+// MoveOptions customizes MovePartition I/O buffering/rate limiting and test hooks.
+type MoveOptions struct {
+	CopyFile MoveFileFunc
+	Hooks    *MoveTestHooks
+}
+
+const defaultMoveCopyBufSize = 4 << 20
+
+var (
+	moveCopyBufPool = sync.Pool{
+		New: func() any {
+			b := make([]byte, defaultMoveCopyBufSize)
+			return &b
+		},
+	}
+	moveCRCTable = crc32.MakeTable(crc32.Castagnoli)
+)
+
+// MovePartition atomically moves the committed parts of the partition starting
+// at start to target (LocationLocal or LocationLocalCold) without holding
+// appending or blocking concurrent queries.
+func (s *Store) MovePartition(ctx context.Context, start time.Time, target manifest.Location, opts ...MoveOptions) (PartitionStats, error) {
+	if target != manifest.LocationLocal && target != manifest.LocationLocalCold {
+		return PartitionStats{}, fmt.Errorf("%w: unsupported location %d", ErrInvalidTier, target)
+	}
+	s.dropping.Lock()
+	defer s.dropping.Unlock()
+	if err := s.checkPartitions(ctx); err != nil {
+		return PartitionStats{}, err
+	}
+	if target == manifest.LocationLocalCold && s.dir.ColdPath() == "" {
+		return PartitionStats{}, ErrColdVolumeNotConfigured
+	}
+	if s.dir.ColdUnavailable() {
+		return PartitionStats{}, ErrColdVolumeUnavailable
+	}
+
+	id := partitionID(start.UnixNano(), s.opts.Partition)
+	if start.Before(time.Unix(0, math.MinInt64)) {
+		id = partitionID(math.MinInt64, s.opts.Partition)
+	}
+	st := s.span(id)
+	if !st.Start.Equal(start) {
+		return PartitionStats{}, fmt.Errorf("%w: %s is not a partition start", ErrInvalidPartition, start.Format(time.RFC3339Nano))
+	}
+
+	var opt MoveOptions
+	if len(opts) > 0 {
+		opt = opts[0]
+	}
+	copyFn := opt.CopyFile
+	if copyFn == nil {
+		copyFn = defaultMoveCopyFile
+	}
+
+	// Pause merges only for this partition ID; do not hold s.appending so
+	// concurrent ingest and queries run uninterrupted.
+	resume := s.pauseMerges(ctx, func(p int64) bool { return p == id })
+	defer resume()
+	if err := ctx.Err(); err != nil {
+		return PartitionStats{}, err
+	}
+
+	snap := s.partitionSnapshot(id)
+	if len(snap.Parts()) == 0 {
+		snap.Release()
+		if err := s.Sync(); err != nil {
+			return PartitionStats{}, err
+		}
+		snap = s.partitionSnapshot(id)
+	}
+	defer snap.Release()
+	if len(snap.Parts()) == 0 {
+		return PartitionStats{}, ErrPartitionNotFound
+	}
+
+	var toMove []*Handle
+	for _, h := range snap.Parts() {
+		if h.Entry.Location != target {
+			toMove = append(toMove, h)
+		}
+	}
+	if len(toMove) == 0 {
+		for _, h := range snap.Parts() {
+			st.add(h)
+		}
+		return st, nil
+	}
+
+	destDir := s.dir.dirForLocation(target)
+	if err := os.MkdirAll(destDir, 0o755); err != nil {
+		return PartitionStats{}, err
+	}
+	destRoot, err := os.OpenRoot(destDir)
+	if err != nil {
+		return PartitionStats{}, err
+	}
+	defer destRoot.Close()
+
+	stagedNames := make([]string, 0, len(toMove))
+	committed := false
+	defer func() {
+		if committed {
+			return
+		}
+		for _, name := range stagedNames {
+			_ = destRoot.Remove(name)
+			_ = destRoot.Remove(name + tmpSuffix)
+		}
+	}()
+
+	for _, h := range toMove {
+		key := h.Entry.Key
+		tmpName := key + tmpSuffix
+		srcPath := s.dir.partPath(key, h.Entry.Location)
+		expectedSize := int64(h.MetaSize())
+
+		// Clear any leftover temp file from an earlier aborted move.
+		_ = destRoot.Remove(tmpName)
+		dstFile, oerr := destRoot.OpenFile(tmpName, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+		if oerr != nil {
+			return PartitionStats{}, oerr
+		}
+		_, cerr := copyFn(ctx, dstFile, srcPath, expectedSize)
+		if cerr == nil {
+			if fi, serr := dstFile.Stat(); serr != nil {
+				cerr = serr
+			} else if fi.Size() != expectedSize {
+				cerr = fmt.Errorf("colstore: move copy size mismatch for %s: got %d, want %d", key, fi.Size(), expectedSize)
+			}
+		}
+		if cerr == nil {
+			cerr = syncFile(dstFile)
+		}
+		if cerr = errors.Join(cerr, dstFile.Close()); cerr != nil {
+			_ = destRoot.Remove(tmpName)
+			return PartitionStats{}, cerr
+		}
+		if rerr := destRoot.Rename(tmpName, key); rerr != nil {
+			_ = destRoot.Remove(tmpName)
+			return PartitionStats{}, rerr
+		}
+		stagedNames = append(stagedNames, key)
+	}
+	if err := syncDir(destDir); err != nil {
+		return PartitionStats{}, err
+	}
+
+	var manifestCommitted bool
+	if _, manifestCommitted, err = s.dir.CommitLocationSwap(toMove, target, opt.Hooks); err != nil {
+		if manifestCommitted || (opt.Hooks != nil && opt.Hooks.KeepStagedOnBeforeError) {
+			committed = true
+		}
+		return PartitionStats{}, err
+	}
+	committed = true
+
+	updated := s.partitionSnapshot(id)
+	defer updated.Release()
+	for _, h := range updated.Parts() {
+		st.add(h)
+	}
+	return st, nil
+}
+
+func defaultMoveCopyFile(ctx context.Context, dst *os.File, srcPath string, expectedSize int64) (uint32, error) {
+	src, err := os.Open(srcPath)
+	if err != nil {
+		return 0, err
+	}
+	defer src.Close()
+
+	bufPtr := moveCopyBufPool.Get().(*[]byte)
+	buf := *bufPtr
+	defer moveCopyBufPool.Put(bufPtr)
+
+	var (
+		written int64
+		begun   int64
+		sum     uint32
+	)
+	for {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		n, rerr := src.Read(buf)
+		if n > 0 {
+			chunk := buf[:n]
+			sum = crc32.Update(sum, moveCRCTable, chunk)
+			nw, werr := dst.Write(chunk)
+			written += int64(nw)
+			if werr != nil {
+				return 0, werr
+			}
+			if nw != n {
+				return 0, io.ErrShortWrite
+			}
+			if written-begun >= defaultMoveCopyBufSize {
+				startWriteback(dst, begun, written-begun)
+				begun = written
+			}
+		}
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			return 0, rerr
+		}
+	}
+	if written != expectedSize {
+		return 0, fmt.Errorf("colstore: short copy for %s: copied %d bytes, want %d", srcPath, written, expectedSize)
+	}
+	return sum, nil
 }
