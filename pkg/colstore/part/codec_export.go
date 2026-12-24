@@ -6,10 +6,85 @@ import (
 	"encoding/binary"
 	"hash/crc32"
 	"math"
+	"math/bits"
 	"slices"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore/tokenfilter"
 )
+
+// Exported format constants shared between LXPT v1 (.part) and LXIX v1 (.lxidx).
+const (
+	FilterEntrySize          = filterEntrySize
+	FilterPageSize           = filterPage
+	FilterPageBlocks         = pageBlocks
+	FilterColumnBytes        = filterColumnBytes
+	DefaultFilterStripes     = filterStripes
+	MaxFilterStripes         = maxFilterStripes
+	DefaultFilterGroupBlocks = filterGroupBlocks
+	MaxColumnNgrams          = maxColumnNgrams
+	MaxNumFilterTokens       = maxNumFilterTokens
+	MaxNumRanges             = maxNumRanges
+	MaxCounted               = maxCounted
+	MaxCountedBytes          = maxCountedBytes
+	MaxWordBytes             = maxWordBytes
+	MaxSearchNumber          = maxSearchNumber
+	MaxFloatSearchNumber     = maxFloatSearchNumber
+	DenseRangeMin            = denseRangeMin
+)
+
+// FilterEntry is one decoded 16-byte entry from FilterGroupMeta.Entries.
+type FilterEntry struct {
+	ColumnID     uint32
+	Kind         uint8
+	CellsLog     uint8
+	Flags        uint8
+	Pieces       uint32
+	BeforeBlocks uint32
+}
+
+// DecodeFilterEntry decodes entry idx from flat 16-byte FilterGroupMeta.Entries.
+func DecodeFilterEntry(entries []byte, idx int) (FilterEntry, bool) {
+	if idx < 0 || len(entries)%filterEntrySize != 0 || (idx+1)*filterEntrySize > len(entries) {
+		return FilterEntry{}, false
+	}
+	e := entries[idx*filterEntrySize : (idx+1)*filterEntrySize]
+	if e[5] > 31 || e[7] != 0 {
+		return FilterEntry{}, false
+	}
+
+	return FilterEntry{
+		ColumnID:     binary.LittleEndian.Uint32(e[0:]),
+		Kind:         e[4],
+		CellsLog:     e[5],
+		Flags:        e[6],
+		Pieces:       binary.LittleEndian.Uint32(e[8:]),
+		BeforeBlocks: binary.LittleEndian.Uint32(e[12:]),
+	}, true
+}
+
+// FilterGroupEncodedSize returns the exact byte length of a 4 KiB CRC32C-framed
+// striped filter group with stripeBlocks blocks per stripe and stripes stripes.
+func FilterGroupEncodedSize(stripeBlocks, stripes uint64) (uint64, bool) {
+	return filterGroupEncodedSize(stripeBlocks, stripes)
+}
+
+// FilterStripeSpan returns the 4 KiB-aligned [off, end) byte span inside an
+// encoded filter group covering stripe [0..meta.Stripes).
+func FilterStripeSpan(meta FilterGroupMeta, groupSize uint64, stripe uint64) (off, end uint64, ok bool) {
+	stripes := uint64(meta.Stripes)
+	stripeBlocks := uint64(meta.StripeBlocks)
+	expectedSize, valid := filterGroupEncodedSize(stripeBlocks, stripes)
+	if !valid || groupSize != expectedSize || stripe >= stripes {
+		return 0, 0, false
+	}
+	firstPage := (stripe * stripeBlocks) / pageBlocks
+	lastBlock := (stripe+1)*stripeBlocks - 1
+	endPage := lastBlock/pageBlocks + 1
+	off = firstPage * filterPage
+	end = min(endPage*filterPage, groupSize)
+
+	return off, end, true
+}
 
 // FilterSpec describes one block/row-group filter inside a striped filter group.
 type FilterSpec struct {
@@ -233,7 +308,7 @@ type WordIndexSplitInput struct {
 	Codes    []uint32 // optional row->group codes when Groups > 0
 }
 
-// WordIndexScratch holds reusable buffers for EncodeWordIndexSplit.
+// WordIndexScratch holds reusable buffers for EncodeWordIndexSplit and EncodeWordIndexBudgeted.
 type WordIndexScratch struct {
 	blobs    blobCodec
 	zbuf     []byte
@@ -246,6 +321,24 @@ type WordIndexScratch struct {
 	lists    []byte
 	codesBuf []byte
 	buckets  []uint32
+
+	// Reusable scratch for EncodeWordIndexBudgeted / factorWordGroupsScratch.
+	ranked     []WordPosting
+	tryLists   []byte
+	tryDir     []byte
+	bestLists  []byte
+	bestDir    []byte
+	gLists     []byte
+	gDir       []byte
+	grpAt      []uint32
+	grpWords   []uint32
+	grpFill    []uint32
+	grpSlots   []int32
+	grpRep     []uint32
+	grpCodes   []uint32
+	grpListAt  []uint32
+	grpLists   []uint32
+	grpGrouped []WordPosting
 }
 
 // EncodeWordIndexSplit encodes a WordIndex into separate lists and directory byte slices
@@ -590,4 +683,575 @@ func DecodeTimeCounts(blockRecords []byte, granule int64, dst []TimeCount) ([]Ti
 // TimeCountsNoneWithin reports whether blockRecords proves zero rows exist inside [minT, maxT].
 func TimeCountsNoneWithin(blockRecords []byte, minT, maxT int64) bool {
 	return timeCountsNoneWithin(blockRecords, minT, maxT)
+}
+
+// AbsInt64 returns |v| as uint64 without overflowing on math.MinInt64.
+func AbsInt64(v int64) uint64 { return absInt64(v) }
+
+// IntAbsSpan returns the clamped [lo, hi] range of |v| <= MaxSearchNumber for
+// an integer column in [minI, maxI], or ok=false if no value can match.
+func IntAbsSpan(minI, maxI int64) (lo, hi uint64, ok bool) { return intAbsSpan(minI, maxI) }
+
+// FloatAbsSpan returns a conservative [lo, hi] range of trunc(|v|) <=
+// MaxFloatSearchNumber for a float column in [minF, maxF].
+func FloatAbsSpan(minF, maxF float64) (lo, hi uint64, ok bool) { return floatAbsSpan(minF, maxF) }
+
+// Groups returns the number of row groups used by x, or 0 when ungrouped.
+func (x *WordIndex) Groups() int { return x.groups }
+
+// WordSection returns the mini-section index [0..Sections()) holding word i.
+func (x *WordIndex) WordSection(i int) int {
+	if x.secCount == 0 {
+		return 0
+	}
+
+	return x.wordSection(i)
+}
+
+// IsInlineSingle reports whether word i stores its sole posting ID inline in
+// the directory and requires zero bytes from the lists region.
+func (x *WordIndex) IsInlineSingle(i int) bool {
+	if i < 0 || i >= x.n || x.groups != 0 {
+		return false
+	}
+
+	return binary.LittleEndian.Uint16(x.meta[i*wordEntry+2:])>>14 == listSingle
+}
+
+// HasListsLoaded reports whether the posting list section (and optional group
+// codes) required to decode word i is already decompressed in x.
+func (x *WordIndex) HasListsLoaded(i int) bool {
+	if i < 0 || i >= x.n {
+		return false
+	}
+	if x.secCount == 0 {
+		return x.read
+	}
+	if !x.offsReady {
+		return false
+	}
+	k := x.wordSection(i)
+	if x.secLoaded&(uint16(1)<<uint(k)) == 0 {
+		return false
+	}
+
+	return x.groups == 0 || x.codesLoaded
+}
+
+// ListSectionRange returns the [off, off+length) byte span relative to the
+// lists region for mini-section k (or the whole lists blob when single-section).
+func (x *WordIndex) ListSectionRange(k int) (off, length uint32, ok bool) {
+	if x.secCount == 0 {
+		if k != 0 || x.listsLen == 0 {
+			return 0, 0, false
+		}
+
+		return 0, x.listsLen, true
+	}
+	if k < 0 || k >= int(x.secCount) {
+		return 0, 0, false
+	}
+	d := &x.secDescs[k]
+
+	return d.off, d.storedLen, true
+}
+
+// CodesSectionRange returns the [off, off+length) byte span relative to the
+// lists region for the separate group-codes section when x is multi-section
+// and row-group factored.
+func (x *WordIndex) CodesSectionRange() (off, length uint32, ok bool) {
+	if !x.hasCodesSec {
+		return 0, 0, false
+	}
+	d := &x.secDescs[x.secCount]
+
+	return d.off, d.storedLen, true
+}
+
+// AppendListU16 appends the ascending posting IDs for word i directly into dst
+// as uint16 values (requiring x.Universe() <= 65536) with zero intermediate
+// uint32 allocations on the steady-state hot path.
+func (x *WordIndex) AppendListU16(i int, dst []uint16) ([]uint16, error) {
+	if i < 0 || i >= x.n || x.universe > 1<<16 {
+		return dst, ErrCorrupt
+	}
+	meta := binary.LittleEndian.Uint16(x.meta[i*wordEntry+2:])
+	if meta>>14 == listSingle {
+		if x.secCount > 0 && x.wordSection(i) >= int(x.secCount) {
+			return dst, ErrCorrupt
+		}
+		id := uint32(meta & maxListBytes)
+		if x.groups == 0 {
+			if int(id) >= x.universe {
+				return dst, ErrCorrupt
+			}
+
+			return append(dst, uint16(id)), nil
+		}
+		if int(id) >= x.groups {
+			return dst, ErrCorrupt
+		}
+		if x.secCount == 0 {
+			if err := x.loadLists(); err != nil {
+				return dst, err
+			}
+		} else if !x.codesLoaded {
+			if err := x.loadGroupCodes(); err != nil {
+				return dst, err
+			}
+		}
+		for r, k := range x.codes {
+			if k == id {
+				dst = append(dst, uint16(r))
+			}
+		}
+
+		return dst, nil
+	}
+	var list []byte
+	if x.secCount == 0 {
+		if err := x.loadLists(); err != nil {
+			return dst, err
+		}
+		list = x.decoded[x.offs[i] : x.offs[i]+uint32(meta&maxListBytes)]
+	} else {
+		if err := x.buildSectionOffs(); err != nil {
+			return dst, err
+		}
+		k := x.wordSection(i)
+		if err := x.loadListSection(k); err != nil {
+			return dst, err
+		}
+		if x.groups != 0 && !x.codesLoaded {
+			if err := x.loadGroupCodes(); err != nil {
+				return dst, err
+			}
+		}
+		list = x.secDecoded[k][x.offs[i] : x.offs[i]+uint32(meta&maxListBytes)]
+	}
+	if x.groups == 0 {
+		return readListU16(dst, list, uint16(meta>>14), x.universe)
+	}
+	var err error
+	if x.glist, err = readList(x.glist[:0], list, uint16(meta>>14), x.groups); err != nil {
+		return dst, err
+	}
+	member := grow(x.member, (x.groups+63)/64)
+	clear(member)
+	for _, k := range x.glist {
+		member[k>>6] |= 1 << (k & 63)
+	}
+	x.member = member
+	for r, k := range x.codes {
+		if member[k>>6]&(1<<(k&63)) != 0 {
+			dst = append(dst, uint16(r))
+		}
+	}
+
+	return dst, nil
+}
+
+func readListU16(dst []uint16, list []byte, form uint16, universe int) ([]uint16, error) {
+	switch form {
+	case listBitmap:
+		if len(list) != (universe+7)/8 || universe%8 != 0 && list[len(list)-1]>>(universe%8) != 0 {
+			return dst, ErrCorrupt
+		}
+		for b := 0; b+8 <= len(list); b += 8 {
+			for w := binary.LittleEndian.Uint64(list[b:]); w != 0; w &= w - 1 {
+				dst = append(dst, uint16(8*b+bits.TrailingZeros64(w)))
+			}
+		}
+		for b := len(list) &^ 7; b < len(list); b++ {
+			for w := list[b]; w != 0; w &= w - 1 {
+				dst = append(dst, uint16(8*b+bits.TrailingZeros8(w)))
+			}
+		}
+	case listRuns:
+		runs, n := binary.Uvarint(list)
+		if n <= 0 {
+			return dst, ErrCorrupt
+		}
+		list = list[n:]
+		end := uint64(0)
+		for ; runs > 0; runs-- {
+			gap, n := binary.Uvarint(list)
+			if n <= 0 {
+				return dst, ErrCorrupt
+			}
+			length, m := binary.Uvarint(list[n:])
+			if m <= 0 || gap >= uint64(universe) || length >= uint64(universe) || end+gap+length >= uint64(universe) {
+				return dst, ErrCorrupt
+			}
+			list = list[n+m:]
+			for v := end + gap; v <= end+gap+length; v++ {
+				dst = append(dst, uint16(v))
+			}
+			end += gap + length + 1
+		}
+	case listEF:
+		count, n := binary.Uvarint(list)
+		if n <= 0 || count > uint64(universe) {
+			return dst, ErrCorrupt
+		}
+		list = list[n:]
+		low := efLow(int(count), universe)
+		high := int(count) * int(low)
+		if len(list)*8 < high+int(count)+universe>>low+1 {
+			return dst, ErrCorrupt
+		}
+		i, bucket, last := 0, 0, int64(-1)
+		for at := high; i < int(count) && at < len(list)*8; at++ {
+			if list[at>>3]>>(at&7)&1 == 0 {
+				bucket++
+
+				continue
+			}
+			v := uint32(bucket) << low
+			for k := uint(0); k < low; k++ {
+				b := i*int(low) + int(k)
+				v |= uint32(list[b>>3]>>(b&7)&1) << k
+			}
+			if int(v) >= universe || int64(v) <= last {
+				return dst, ErrCorrupt
+			}
+			dst, last = append(dst, uint16(v)), int64(v)
+			i++
+		}
+		if i != int(count) {
+			return dst, ErrCorrupt
+		}
+	default:
+		return dst, ErrCorrupt
+	}
+
+	return dst, nil
+}
+
+// FactorWordGroups attempts to factor flat row postings over [0..universe)
+// into at most maxGroups distinct word-set row groups (identical to
+// part/groups.go). Returns ok=false if the distinct row groups exceed
+// maxGroups or if universe/postings are empty.
+func FactorWordGroups(universe int, postings []WordPosting, maxGroups int) (grouped []WordPosting, groups int, codes []uint32, ok bool) {
+	return factorWordGroupsScratch(universe, postings, maxGroups, &WordIndexScratch{})
+}
+
+func factorWordGroupsScratch(universe int, postings []WordPosting, maxGroups int, sc *WordIndexScratch) (grouped []WordPosting, groups int, codes []uint32, ok bool) {
+	if universe <= 0 || len(postings) == 0 || maxGroups < 2 {
+		return nil, 0, nil, false
+	}
+	at := grow(sc.grpAt, universe+1)
+	clear(at)
+	hasAllRows := false
+	for i := range postings {
+		ids := postings[i].IDs
+		if len(ids) == universe {
+			hasAllRows = true
+
+			continue
+		}
+		for _, r := range ids {
+			if int(r) >= universe {
+				sc.grpAt = at
+
+				return nil, 0, nil, false
+			}
+			at[r+1]++
+		}
+	}
+	for r := range universe {
+		at[r+1] += at[r]
+	}
+	words := grow(sc.grpWords, int(at[universe]))
+	fill := grow(sc.grpFill, universe)
+	copy(fill, at[:universe])
+	for j := range postings {
+		ids := postings[j].IDs
+		if len(ids) == universe {
+			continue
+		}
+		for _, r := range ids {
+			words[fill[r]] = uint32(j)
+			fill[r]++
+		}
+	}
+
+	size := 1 << bits.Len(uint(2*universe+1))
+	slots := grow(sc.grpSlots, size)
+	for i := range slots {
+		slots[i] = -1
+	}
+	mask := uint64(size - 1)
+	rep := append(sc.grpRep[:0], 0)
+	codes = grow(sc.grpCodes, universe)
+	var emptyGroup uint32
+	for r := range universe {
+		ws := words[at[r]:at[r+1]]
+		if len(ws) == 0 {
+			if !hasAllRows {
+				codes[r] = 0
+
+				continue
+			}
+			if emptyGroup == 0 {
+				if len(rep) == maxGroups {
+					sc.grpAt, sc.grpWords, sc.grpFill, sc.grpSlots, sc.grpRep, sc.grpCodes = at, words, fill, slots, rep, codes
+
+					return nil, 0, nil, false
+				}
+				emptyGroup = uint32(len(rep))
+				rep = append(rep, uint32(r))
+			}
+			codes[r] = emptyGroup
+
+			continue
+		}
+		h := uint64(len(ws))
+		for _, x := range ws {
+			h = (h ^ uint64(x)) * 0x9e3779b97f4a7c15
+			h ^= h >> 29
+		}
+		s := h & mask
+		for {
+			k := slots[s]
+			if k < 0 {
+				if len(rep) == maxGroups {
+					sc.grpAt, sc.grpWords, sc.grpFill, sc.grpSlots, sc.grpRep, sc.grpCodes = at, words, fill, slots, rep, codes
+
+					return nil, 0, nil, false
+				}
+				slots[s] = int32(len(rep))
+				codes[r] = uint32(len(rep))
+				rep = append(rep, uint32(r))
+
+				break
+			}
+			if pr := rep[k]; slices.Equal(words[at[pr]:at[pr+1]], ws) {
+				codes[r] = uint32(k)
+
+				break
+			}
+			s = (s + 1) & mask
+		}
+	}
+	sc.grpAt, sc.grpWords, sc.grpFill, sc.grpSlots, sc.grpRep, sc.grpCodes = at, words, fill, slots, rep, codes
+	groups = len(rep)
+	if groups <= 1 {
+		return nil, 0, nil, false
+	}
+
+	listAt := grow(sc.grpListAt, len(postings)+1)
+	clear(listAt)
+	for k := 1; k < groups; k++ {
+		r := rep[k]
+		for _, j := range words[at[r]:at[r+1]] {
+			listAt[j+1]++
+		}
+	}
+	if hasAllRows {
+		for j := range postings {
+			if len(postings[j].IDs) == universe {
+				listAt[j+1] = uint32(groups - 1)
+			}
+		}
+	}
+	for j := range postings {
+		listAt[j+1] += listAt[j]
+	}
+	glists := grow(sc.grpLists, int(listAt[len(postings)]))
+	gfill := grow(sc.grpFill, len(postings))
+	copy(gfill, listAt[:len(postings)])
+	for k := 1; k < groups; k++ {
+		r := rep[k]
+		for _, j := range words[at[r]:at[r+1]] {
+			glists[gfill[j]] = uint32(k)
+			gfill[j]++
+		}
+	}
+	if hasAllRows {
+		for j := range postings {
+			if len(postings[j].IDs) == universe {
+				dst := glists[gfill[j] : gfill[j]+uint32(groups-1)]
+				for k := range dst {
+					dst[k] = uint32(k + 1)
+				}
+				gfill[j] += uint32(groups - 1)
+			}
+		}
+	}
+	grouped = grow(sc.grpGrouped, len(postings))
+	for j := range postings {
+		grouped[j] = WordPosting{
+			Word: postings[j].Word,
+			IDs:  glists[listAt[j]:listAt[j+1]],
+			Rows: postings[j].Rows,
+		}
+	}
+	sc.grpListAt, sc.grpLists, sc.grpFill, sc.grpGrouped = listAt, glists, gfill, grouped
+
+	return grouped, groups, codes, true
+}
+
+// WordIndexBudgetInput configures EncodeWordIndexBudgeted for one column.
+type WordIndexBudgetInput struct {
+	Universe    int
+	Postings    []WordPosting   // distinct folded words (<= 255B) with sorted IDs
+	Overflow    UnlistedSummary // pre-excluded words (e.g. > 255B folded)
+	HasOverflow bool
+	Budget      int  // maximum combined len(lists) + len(dir) bytes
+	TryGroups   bool // attempt row-group factoring when smaller
+}
+
+// EncodeWordIndexBudgeted selects the largest frequency-ranked subset of
+// in.Postings whose split lists + directory bytes fit within in.Budget,
+// populates UnlistedSummary for omitted words, and optionally applies
+// row-group factoring when it reduces total bytes.
+func EncodeWordIndexBudgeted(listsDst, dirDst []byte, in WordIndexBudgetInput, scratch *WordIndexScratch) (lists, dir []byte, kept int, complete bool, err error) {
+	if in.Universe <= 0 || len(in.Postings) == 0 || in.Budget <= 0 {
+		return listsDst, dirDst, 0, false, nil
+	}
+	if scratch == nil {
+		scratch = &WordIndexScratch{}
+	}
+	// Rank by frequency descending, no-digit before digit, then word ascending.
+	ranked := grow(scratch.ranked, len(in.Postings))
+	copy(ranked, in.Postings)
+	scratch.ranked = ranked
+	slices.SortFunc(ranked, func(a, b WordPosting) int {
+		if r := cmp.Compare(b.Rows, a.Rows); r != 0 {
+			return r
+		}
+		da, db := wordHasDigit(a.Word), wordHasDigit(b.Word)
+		if da != db {
+			if !da {
+				return -1
+			}
+
+			return 1
+		}
+
+		return bytes.Compare(a.Word, b.Word)
+	})
+
+	bestKeep := 0
+	bestLists := scratch.bestLists[:0]
+	bestDir := scratch.bestDir[:0]
+
+	encodeKeep := func(k int, tryGroup bool) (int, bool, error) {
+		sum := in.Overflow
+		for i := k; i < len(ranked); i++ {
+			sum.Add(ranked[i].Word)
+		}
+		comp := !in.HasOverflow && k == len(ranked)
+		sub := ranked[:k]
+		var eerr error
+		scratch.tryLists, scratch.tryDir, eerr = EncodeWordIndexSplit(scratch.tryLists[:0], scratch.tryDir[:0], WordIndexSplitInput{
+			Universe: in.Universe,
+			Postings: sub,
+			Complete: comp,
+			Summary:  sum,
+		}, scratch)
+		if eerr != nil {
+			return 0, false, eerr
+		}
+		curLists, curDir := scratch.tryLists, scratch.tryDir
+		total := len(curLists) + len(curDir)
+		// Only attempt row-group factoring when requested and plausible (not on
+		// wildly oversized binary-search probes).
+		if tryGroup && in.TryGroups && in.Universe <= 1<<16 && total <= in.Budget*4 {
+			maxG := min(in.Universe/4, 4096)
+			if grouped, groups, codes, ok := factorWordGroupsScratch(in.Universe, sub, maxG, scratch); ok {
+				gLists, gDir, gerr := EncodeWordIndexSplit(scratch.gLists[:0], scratch.gDir[:0], WordIndexSplitInput{
+					Universe: in.Universe,
+					Postings: grouped,
+					Complete: comp,
+					Summary:  sum,
+					Groups:   groups,
+					Codes:    codes,
+				}, scratch)
+				scratch.gLists, scratch.gDir = gLists, gDir
+				if gerr == nil && len(gLists)+len(gDir) < total {
+					curLists, curDir = gLists, gDir
+					total = len(gLists) + len(gDir)
+				}
+			}
+		}
+		if total <= in.Budget {
+			bestKeep = k
+			bestLists = append(bestLists[:0], curLists...)
+			bestDir = append(bestDir[:0], curDir...)
+
+			return total, true, nil
+		}
+
+		return total, false, nil
+	}
+
+	// Fast path: try keeping all words first if rough upper estimate is plausible.
+	lo, hi := 0, len(ranked)
+	if len(ranked)*leastWordBytes <= in.Budget*2 {
+		total, ok, eerr := encodeKeep(len(ranked), true)
+		if eerr != nil {
+			scratch.bestLists, scratch.bestDir = bestLists, bestDir
+
+			return listsDst, dirDst, 0, false, eerr
+		}
+		if ok {
+			scratch.bestLists, scratch.bestDir = bestLists, bestDir
+
+			return append(listsDst, bestLists...), append(dirDst, bestDir...), bestKeep, !in.HasOverflow, nil
+		}
+		hi = len(ranked) - 1
+		if total > 0 {
+			est := int(int64(len(ranked)) * int64(in.Budget) / int64(total))
+			if est >= 1 && est <= hi {
+				_, ok2, eerr2 := encodeKeep(est, false)
+				if eerr2 != nil {
+					scratch.bestLists, scratch.bestDir = bestLists, bestDir
+
+					return listsDst, dirDst, 0, false, eerr2
+				}
+				if ok2 {
+					lo = est
+				} else {
+					hi = est - 1
+				}
+			}
+		}
+	}
+
+	// Binary search the largest keep in [lo, hi] within indexTries probes
+	// (deferring group-factoring until the winning keep is found).
+	for tries := 0; tries < indexTries && lo < hi; tries++ {
+		mid := lo + (hi-lo+1)/2
+		_, ok, eerr := encodeKeep(mid, false)
+		if eerr != nil {
+			scratch.bestLists, scratch.bestDir = bestLists, bestDir
+
+			return listsDst, dirDst, 0, false, eerr
+		}
+		if ok {
+			lo = mid
+		} else {
+			hi = mid - 1
+		}
+	}
+	if bestKeep == 0 && lo == 0 && hi >= 1 {
+		_, _, eerr := encodeKeep(1, true)
+		if eerr != nil {
+			scratch.bestLists, scratch.bestDir = bestLists, bestDir
+
+			return listsDst, dirDst, 0, false, eerr
+		}
+	} else if bestKeep > 0 && in.TryGroups && bestKeep < len(ranked) {
+		// One final check with row-group factoring on the winning keep to shrink
+		// emitted bytes further without paying FactorWordGroups per probe.
+		_, _, _ = encodeKeep(bestKeep, true)
+	}
+	scratch.bestLists, scratch.bestDir = bestLists, bestDir
+	if bestKeep == 0 {
+		return listsDst, dirDst, 0, false, nil
+	}
+
+	return append(listsDst, bestLists...), append(dirDst, bestDir...), bestKeep, !in.HasOverflow && bestKeep == len(ranked), nil
 }

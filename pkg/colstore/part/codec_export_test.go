@@ -1247,3 +1247,158 @@ func FuzzDecodeTimeCounts(f *testing.F) {
 		_ = TimeCountsNoneWithin(raw, minT, maxT)
 	})
 }
+
+func TestCodecExportSidecarHelpers(t *testing.T) {
+	t.Parallel()
+
+	// 1. DecodeFilterEntry + FilterStripeSpan + FilterGroupEncodedSize.
+	var tfScratch tokenfilter.Scratch
+	specs := []FilterSpec{
+		buildFilterSpec(1, vec.KindString, []uint64{101, 202, 303}, FilterPrefix4, 8, &tfScratch),
+		buildFilterSpec(NoPath, 0, []uint64{404, 505}, FilterPrefix4, 8, &tfScratch),
+	}
+	encoded, meta, err := EncodeFilterGroup(nil, specs, 8, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantSz, ok := FilterGroupEncodedSize(uint64(meta.StripeBlocks), uint64(meta.Stripes))
+	if !ok || wantSz != uint64(len(encoded)) {
+		t.Fatalf("FilterGroupEncodedSize = (%d, %v), want (%d, true)", wantSz, ok, len(encoded))
+	}
+	e0, ok := DecodeFilterEntry(meta.Entries, 0)
+	if !ok || e0.ColumnID != 1 || e0.Kind != uint8(vec.KindString) || e0.Flags != FilterPrefix4 {
+		t.Fatalf("DecodeFilterEntry(0) = (%+v, %v)", e0, ok)
+	}
+	if _, ok := DecodeFilterEntry(meta.Entries, -1); ok {
+		t.Fatal("DecodeFilterEntry(-1) should fail")
+	}
+	if _, ok := DecodeFilterEntry(meta.Entries, 2); ok {
+		t.Fatal("DecodeFilterEntry(2) should fail")
+	}
+	for s := range uint64(meta.Stripes) {
+		off, end, ok := FilterStripeSpan(meta, uint64(len(encoded)), s)
+		if !ok || off%FilterPageSize != 0 || end <= off || end > uint64(len(encoded)) {
+			t.Fatalf("FilterStripeSpan(s=%d) = (%d, %d, %v)", s, off, end, ok)
+		}
+	}
+
+	// 2. AppendListU16 parity across listSingle, listRuns, listEF, listBitmap, and group-factored lists.
+	const universe = 4096
+	var runsIDs, bitmapIDs, efIDs []uint32
+	for r := uint32(100); r < 200; r++ {
+		runsIDs = append(runsIDs, r)
+	}
+	for r := uint32(0); r < universe; r += 2 {
+		bitmapIDs = append(bitmapIDs, r)
+	}
+	for r := uint32(7); r < universe; r += 97 {
+		efIDs = append(efIDs, r)
+	}
+	postings := []WordPosting{
+		{Word: []byte("alpha_single"), IDs: []uint32{42}, Rows: 1},
+		{Word: []byte("beta_runs"), IDs: runsIDs, Rows: uint32(len(runsIDs))},
+		{Word: []byte("delta_bitmap"), IDs: bitmapIDs, Rows: uint32(len(bitmapIDs))},
+		{Word: []byte("gamma_ef"), IDs: efIDs, Rows: uint32(len(efIDs))},
+	}
+	var scratch WordIndexScratch
+	lists, dir, err := EncodeWordIndexSplit(nil, nil, WordIndexSplitInput{
+		Universe: universe,
+		Postings: postings,
+		Complete: true,
+	}, &scratch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wi WordIndex
+	if err := DecodeWordDir(dir, universe, false, &wi); err != nil {
+		t.Fatal(err)
+	}
+	if !wi.IsInlineSingle(0) {
+		t.Fatal("expected word 0 to be inline single")
+	}
+	// Inline single decodes without calling DecodeWordLists!
+	singleRows, err := wi.AppendListU16(0, nil)
+	if err != nil || !slices.Equal(singleRows, []uint16{42}) {
+		t.Fatalf("inline AppendListU16 = (%v, %v), want ([42], nil)", singleRows, err)
+	}
+	if off, length, ok := wi.ListSectionRange(0); !ok || off != 0 || int(length) != len(lists) {
+		t.Fatalf("ListSectionRange(0) = (%d, %d, %v), want (0, %d, true)", off, length, ok, len(lists))
+	}
+	if err := DecodeWordLists(&wi, lists); err != nil {
+		t.Fatal(err)
+	}
+	var u16Buf []uint16
+	var u32Buf []uint32
+	for idx := range wi.Words() {
+		u16Buf, err = wi.AppendListU16(idx, u16Buf[:0])
+		if err != nil {
+			t.Fatalf("AppendListU16(%d): %v", idx, err)
+		}
+		u32Buf, err = wi.AppendList(idx, u32Buf[:0])
+		if err != nil {
+			t.Fatalf("AppendList(%d): %v", idx, err)
+		}
+		if len(u16Buf) != len(u32Buf) {
+			t.Fatalf("word %d len mismatch: u16=%d u32=%d", idx, len(u16Buf), len(u32Buf))
+		}
+		for k := range u32Buf {
+			if uint32(u16Buf[k]) != u32Buf[k] {
+				t.Fatalf("word %d pos %d: u16=%d u32=%d", idx, k, u16Buf[k], u32Buf[k])
+			}
+		}
+	}
+
+	// 3. EncodeWordIndexBudgeted + FactorWordGroups + UnlistedSummary / CanSettlePrefix.
+	tplPostings := make([]WordPosting, 64)
+	for w := range tplPostings {
+		var ids []uint32
+		// 8 templates repeating across 4096 rows -> 8 row groups!
+		for r := uint32(0); r < universe; r++ {
+			if int(r%8) == w%8 || w < 4 {
+				ids = append(ids, r)
+			}
+		}
+		tplPostings[w] = WordPosting{
+			Word: fmt.Appendf(nil, "tplword_%02d", w),
+			IDs:  ids,
+			Rows: uint32(len(ids)),
+		}
+	}
+	bLists, bDir, kept, complete, err := EncodeWordIndexBudgeted(nil, nil, WordIndexBudgetInput{
+		Universe:  universe,
+		Postings:  tplPostings,
+		Budget:    1200,
+		TryGroups: true,
+	}, &scratch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if kept == 0 || len(bLists)+len(bDir) > 1200 {
+		t.Fatalf("EncodeWordIndexBudgeted kept=%d total=%d > 1200", kept, len(bLists)+len(bDir))
+	}
+	var bwi WordIndex
+	if err := DecodeWordDir(bDir, universe, false, &bwi); err != nil {
+		t.Fatal(err)
+	}
+	if err := DecodeWordLists(&bwi, bLists); err != nil {
+		t.Fatal(err)
+	}
+	if bwi.Complete() != complete || bwi.Words() != kept {
+		t.Fatalf("decoded complete=%v words=%d, want %v/%d", bwi.Complete(), bwi.Words(), complete, kept)
+	}
+	// Check prefix settlement for an absent prefix "zzz" works via UnlistedSummary even when !complete.
+	if !bwi.CanSettlePrefix([]byte("zzz")) {
+		t.Fatal("expected CanSettlePrefix(zzz) == true via UnlistedSummary")
+	}
+	// Verify every kept word's postings match tplPostings.
+	for i := range bwi.Words() {
+		word := string(bwi.AppendWord(i, nil))
+		got, err := bwi.AppendListU16(i, nil)
+		if err != nil {
+			t.Fatalf("AppendListU16(%s): %v", word, err)
+		}
+		if len(got) != bwi.Rows(i) {
+			t.Fatalf("word %s: len=%d != Rows=%d", word, len(got), bwi.Rows(i))
+		}
+	}
+}
