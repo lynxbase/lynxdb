@@ -247,7 +247,7 @@ func compilePlan(ctx context.Context, snap *colstore.Snapshot, plan Node, forEst
 			}
 		}
 	}
-	if q.hasColumn(shred.RestPath) {
+	if q.hasRest() {
 		q.restPath = q.path(shred.RestPath)
 	}
 	filter := q.rewriteShreddedFilter(scan.Filter)
@@ -693,6 +693,20 @@ func (q *query) hasObject(name string) bool {
 	}
 	for _, h := range q.snap.Parts() {
 		if h.HasObject(name) {
+			return true
+		}
+	}
+
+	return false
+}
+
+// hasRest reports whether any part of the snapshot carries a _rest column.
+func (q *query) hasRest() bool {
+	if q.snap == nil {
+		return false
+	}
+	for _, h := range q.snap.Parts() {
+		if h.HasRest() {
 			return true
 		}
 	}
@@ -1380,10 +1394,8 @@ type pred struct {
 	// strings that could fold U+0130/U+212A or invalid UTF-8 differently.
 	lowerFallback *pred
 	// restFallback holds the scalar predExpr fallback used only on blocks that
-	// carry a _rest overflow column; restTokens caches token hashes for pruning
-	// _rest on predStrEq.
-	restFallback *pred
-	restTokens   []uint64
+	// carry a _rest overflow column.
+	restFallback   *pred
 	lowerAnyKind   bool
 	lowerASCIISafe bool
 }
@@ -1557,8 +1569,8 @@ func (q *query) attachRestFallback(p *pred, e *Expr, depth int) {
 	if p.kind != predOr && (p.path == q.restPath || (p.path >= 0 && p.path < len(q.paths) && q.paths[p.path] == part.TimePath)) {
 		return
 	}
-	if p.kind == predStrEq && p.lit.Kind == vec.KindString && len(p.lit.Bytes) > 0 {
-		p.restTokens = tokenfilter.AppendHashesLongestFirst(nil, p.lit.Bytes)
+	if p.kind == predStrEq && p.lit.Kind == vec.KindString && len(p.lit.Bytes) > 0 && len(p.tokens) == 0 {
+		p.tokens = tokenfilter.AppendHashesLongestFirst(nil, p.lit.Bytes)
 	}
 	if fb, err := q.predExpr(e, depth); err == nil {
 		p.restFallback = fb

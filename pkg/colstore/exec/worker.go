@@ -239,9 +239,9 @@ type worker struct {
 	// of the open block, for plans that locate rows.
 	place int64
 	// blockHasRest is set while the open block holds a _rest overflow column.
-	// restHit marks plan paths that actually resolved values from _rest.
+	// restHit is allocated lazily only when a worker resolves a field from _rest.
 	blockHasRest bool
-	restHit      []bool
+	restHit      *[]bool
 
 	blocks, matched, undecoded int64
 	partialCount               bool
@@ -484,8 +484,10 @@ func (w *worker) held() int {
 	for i := range w.outs {
 		n += w.outs[i].held()
 	}
-	for i := range w.restCache {
-		n += w.restCache[i].held()
+	if len(w.restCache) > 0 {
+		for i := range w.restCache {
+			n += w.restCache[i].held()
+		}
 	}
 	for i := range w.sels {
 		n += used(w.sels[i].mask) + 4*used(w.sels[i].list) + 8*used(w.sels[i].bits)

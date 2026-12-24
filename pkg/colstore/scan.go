@@ -175,7 +175,7 @@ const restOnly = anyColumn - 3
 // row per block, which lies in most blocks. It reports whether the part may
 // hold matching rows.
 func decideCounted(ids []uint32, p *part.Part, sets []ColumnTokens) bool {
-	_, hasRest := p.PathID(shred.RestPath)
+	hasRest := p.HasRest()
 	for k := range sets {
 		if ids[k] >= restOnly {
 			continue
@@ -232,10 +232,7 @@ func resolveSetPath(p *part.Part, set *ColumnTokens) (uint32, bool) {
 		return anyColumn, true
 	}
 	if set.AnyKind {
-		if p.HasObject(set.Path) {
-			return unprobed, true
-		}
-		if _, hasRest := p.PathID(shred.RestPath); hasRest {
+		if p.HasObject(set.Path) || p.HasRest() {
 			return unprobed, true
 		}
 	}
@@ -243,10 +240,8 @@ func resolveSetPath(p *part.Part, set *ColumnTokens) (uint32, bool) {
 	if ok {
 		return id, true
 	}
-	if set.Path != shred.RestPath {
-		if _, hasRest := p.PathID(shred.RestPath); hasRest {
-			return restOnly, true
-		}
+	if set.Path != shred.RestPath && p.HasRest() {
+		return restOnly, true
 	}
 
 	return 0, false
@@ -294,7 +289,7 @@ func mayContainSet(ctx context.Context, fc *part.FilterCursor, p *part.Part, i i
 		return true, nil
 	}
 	if id == restOnly {
-		restID, ok := p.PathID(shred.RestPath)
+		restID, ok := p.RestPathID()
 		if !ok {
 			return false, nil
 		}
@@ -316,14 +311,12 @@ func mayContainSet(ctx context.Context, fc *part.FilterCursor, p *part.Part, i i
 			return fc.MayContainAnyToken(i, set.Hashes)
 		}
 		may, err := fc.MayContainAnyTokenIn(i, id, vec.KindString, set.Hashes)
-		if may || err != nil || set.Path == shred.RestPath {
+		if may || err != nil || !p.HasRest() || set.Path == shred.RestPath {
 			return may, err
 		}
-		if restID, hasRest := p.PathID(shred.RestPath); hasRest {
-			return mayContainRestSet(ctx, fc, p, i, restID, set)
-		}
+		restID, _ := p.RestPathID()
 
-		return false, nil
+		return mayContainRestSet(ctx, fc, p, i, restID, set)
 	}
 	fp := set.filterProbe()
 	if id == anyColumn {
@@ -340,10 +333,10 @@ func mayContainSet(ctx context.Context, fc *part.FilterCursor, p *part.Part, i i
 			}
 		}
 	}
-	if set.Path != shred.RestPath {
-		if restID, hasRest := p.PathID(shred.RestPath); hasRest {
-			return mayContainRestSet(ctx, fc, p, i, restID, set)
-		}
+	if p.HasRest() && set.Path != shred.RestPath {
+		restID, _ := p.RestPathID()
+
+		return mayContainRestSet(ctx, fc, p, i, restID, set)
 	}
 
 	return false, nil
@@ -1575,7 +1568,7 @@ type SampleStats struct {
 }
 
 func partCountedRowsCap(p *part.Part, sets []ColumnTokens) (uint64, bool) {
-	if _, hasRest := p.PathID(shred.RestPath); hasRest {
+	if p.HasRest() {
 		return 0, false
 	}
 	capRows := uint64(math.MaxUint64)

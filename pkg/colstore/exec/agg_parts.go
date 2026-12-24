@@ -3,7 +3,6 @@ package exec
 import (
 	"github.com/lynxbase/lynxdb/pkg/colstore"
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
-	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
 
@@ -40,7 +39,7 @@ func (x *execution) countParts(snap *colstore.Snapshot) *countedParts {
 		if h.Rows == 0 || h.MinTime < q.minT || h.MaxTime > q.maxT {
 			continue
 		}
-		if _, hasRest := h.PathID(shred.RestPath); hasRest {
+		if h.HasRest() {
 			continue
 		}
 		var counts *part.Counts

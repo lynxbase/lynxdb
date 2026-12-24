@@ -9,7 +9,6 @@ import (
 	"github.com/lynxbase/lynxdb/internal/querysort"
 	"github.com/lynxbase/lynxdb/pkg/colstore"
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
-	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
 	"github.com/lynxbase/lynxdb/pkg/colstore/variant"
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
@@ -191,7 +190,7 @@ func (r *resolver) fields(x *execution, parts []*colstore.Handle, names *fieldNa
 		r.spans = append(r.spans, fieldSpan{field: h.field, block: block, from: int32(from), to: int32(len(r.cells))})
 	}
 	if names.q.under != nil {
-		if restID, hasRest := p.PathID(shred.RestPath); hasRest {
+		if restID, hasRest := p.RestPathID(); hasRest {
 			if restRef, has := r.b.Column(restID, vec.KindVariant); has && restRef.Count > 0 {
 				if err := r.decode(restRef, picks); err != nil {
 					return err

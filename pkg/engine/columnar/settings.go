@@ -35,7 +35,7 @@ type Settings struct {
 	RetentionSize *int64
 	// MaxTimeRange overrides the server's query.max_time_range limit for scans
 	// reading this index. Nil inherits the server setting and zero disables it.
-	MaxTimeRange   *time.Duration
+	MaxTimeRange          *time.Duration
 	SortKey               []string
 	TimeFields            []string
 	Partition             time.Duration

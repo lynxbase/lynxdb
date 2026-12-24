@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
 	"github.com/lynxbase/lynxdb/pkg/colstore/tokenfilter"
 	"github.com/lynxbase/lynxdb/pkg/mem"
 	"github.com/lynxbase/lynxdb/pkg/vec"
@@ -42,6 +43,8 @@ type Part struct {
 	// the block is first opened: dirHeld has a bit per block that did,
 	// and dirMu guards appending into the current slab.
 	detached bool
+	hasRest  bool
+	restID   uint32
 	// counts holds, by path id, the rows of the values of counted paths.
 	counts map[uint32]*Counts
 	// dicts holds, by path id, the dictionary of every string column that
@@ -472,7 +475,12 @@ func openAt(buf []byte, baseOff, totalSize uint64, budget *mem.Budget) (*Part, e
 	p.ids = make(map[string]uint32, nPaths)
 	for i := uint64(0); i < nPaths; i++ {
 		name := string(pr.bytes(pr.uvarint()))
-		p.ids[name] = uint32(len(p.paths))
+		id := uint32(len(p.paths))
+		p.ids[name] = id
+		if name == shred.RestPath {
+			p.hasRest = true
+			p.restID = id
+		}
 		p.paths = append(p.paths, name)
 	}
 	p.noWords = make([]bool, len(p.paths))
@@ -1525,6 +1533,13 @@ func (p *Part) PathID(path string) (uint32, bool) {
 
 	return id, ok
 }
+
+// HasRest reports whether this part carries a _rest overflow column without
+// hashing into the path map.
+func (p *Part) HasRest() bool { return p.hasRest }
+
+// RestPathID returns the path id of the _rest overflow column if present.
+func (p *Part) RestPathID() (uint32, bool) { return p.restID, p.hasRest }
 
 // BlockStats returns the row count and time bounds of block i without
 // touching the block itself.

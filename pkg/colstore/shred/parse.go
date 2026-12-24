@@ -78,10 +78,6 @@ func (b *Batch) object(n *node, depth int) error {
 		b.pos++
 		var err error
 		var key []byte
-		var folded bool
-		var foldIdx int
-		var foldParent string
-		var foldPrefix, foldSuffix []byte
 		child := b.nextKey(n, &hint)
 		if child == nil {
 			var escaped bool
@@ -95,25 +91,14 @@ func (b *Batch) object(n *node, depth int) error {
 				key = b.scratch
 			}
 			if b.opts.FoldIndexedAttributes {
-				if n != b.root {
-					if idx, ok := IsCanonicalIndexBytes(key); ok {
-						folded, foldIdx, foldParent = true, idx, n.path
-					}
-				}
-				if !folded {
-					if prefix, idx, suffix, ok := SplitIndexedPathBytes(key); ok {
-						folded, foldIdx, foldParent = true, idx, n.path
-						b.foldKey = append(b.foldKey[:0], key...)
-						foldPrefix = b.foldKey[:len(prefix)]
-						if len(suffix) > 0 {
-							foldSuffix = b.foldKey[len(key)-len(suffix):]
-						}
-					}
+				var folded bool
+				if folded, err = b.tryFoldKey(n, key); err != nil {
+					return err
+				} else if folded {
+					goto afterValue
 				}
 			}
-			if !folded {
-				child = b.child(n, key, &hint)
-			}
+			child = b.child(n, key, &hint)
 		}
 		b.skipSpace()
 		if b.pos >= len(b.src) || b.src[b.pos] != ':' {
@@ -121,19 +106,7 @@ func (b *Batch) object(n *node, depth int) error {
 		}
 		b.pos++
 		b.skipSpace()
-		if folded {
-			b.foldVal, err = b.variantValue(b.foldVal[:0], 0)
-			if err == nil {
-				if b.folder == nil {
-					b.folder = &IndexedFolder{}
-				}
-				if len(foldPrefix) == 0 {
-					b.folder.Add(foldParent, foldIdx, "", b.foldVal)
-				} else {
-					b.folder.AddBytes(foldParent, foldPrefix, foldIdx, foldSuffix, b.foldVal)
-				}
-			}
-		} else if child == nil {
+		if child == nil {
 			err = b.overflow(n, key)
 		} else {
 			err = b.value(child, depth+1)
@@ -141,6 +114,7 @@ func (b *Batch) object(n *node, depth int) error {
 		if err != nil {
 			return err
 		}
+	afterValue:
 		b.skipSpace()
 		if b.pos >= len(b.src) {
 			return b.syntax("unterminated object")
@@ -157,6 +131,54 @@ func (b *Batch) object(n *node, depth int) error {
 			return b.syntax("expected ',' or '}'")
 		}
 	}
+}
+
+// tryFoldKey checks whether key under n is a numbered array segment or dotted
+// indexed path; when so, it consumes ':' and the JSON value into b.folder.
+//
+//go:noinline
+func (b *Batch) tryFoldKey(n *node, key []byte) (bool, error) {
+	var foldIdx int
+	var foldPrefix, foldSuffix []byte
+	matched := false
+	if n != b.root {
+		if idx, ok := IsCanonicalIndexBytes(key); ok {
+			matched, foldIdx = true, idx
+		}
+	}
+	if !matched {
+		prefix, idx, suffix, ok := SplitIndexedPathBytes(key)
+		if !ok {
+			return false, nil
+		}
+		foldIdx = idx
+		b.foldKey = append(b.foldKey[:0], key...)
+		foldPrefix = b.foldKey[:len(prefix)]
+		if len(suffix) > 0 {
+			foldSuffix = b.foldKey[len(key)-len(suffix):]
+		}
+	}
+	b.skipSpace()
+	if b.pos >= len(b.src) || b.src[b.pos] != ':' {
+		return false, b.syntax("expected ':' after an object key")
+	}
+	b.pos++
+	b.skipSpace()
+	var err error
+	b.foldVal, err = b.variantValue(b.foldVal[:0], 0)
+	if err != nil {
+		return false, err
+	}
+	if b.folder == nil {
+		b.folder = &IndexedFolder{}
+	}
+	if len(foldPrefix) == 0 {
+		b.folder.Add(n.path, foldIdx, "", b.foldVal)
+	} else {
+		b.folder.AddBytes(n.path, foldPrefix, foldIdx, foldSuffix, b.foldVal)
+	}
+
+	return true, nil
 }
 
 // overflow keeps a member that has no column in the row's rest object.

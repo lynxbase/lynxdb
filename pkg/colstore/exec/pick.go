@@ -160,7 +160,7 @@ func (r *resolver) read(x *execution, parts []*colstore.Handle, q *query, e *sex
 		}
 	}
 	if q.restPath >= 0 && targetPath != shred.RestPath && targetPath != part.TimePath {
-		if restID, hasRest := p.PathID(shred.RestPath); hasRest {
+		if restID, hasRest := p.RestPathID(); hasRest {
 			if ref, has := r.b.Column(restID, vec.KindVariant); has && ref.Count > 0 {
 				missing := false
 				for _, pk := range picks {

@@ -23,7 +23,8 @@ func FoldIndexedAttributes(
 		folder = &shred.IndexedFolder{}
 	}
 	folder.Reset()
-	var buf []byte
+	var stackBuf [256]byte
+	buf := stackBuf[:0]
 	var m batchMapper
 	for i, attr := range attrs {
 		if attr == nil {

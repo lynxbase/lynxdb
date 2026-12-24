@@ -432,12 +432,26 @@ func (b *Batch) rankBytes(c *Column, dst []uint32, base uint32) uint32 {
 	s.ids = s.ids[:0]
 	var prev []byte
 	id := uint32(0)
-	for i := 0; i < c.Count; i++ {
-		// Rows of few values often repeat the one before.
-		if v := c.Bytes(i); i == 0 || !bytes.Equal(v, prev) {
-			id, prev = uint32(table.ID(v)), v
+	if c.Ends64 == nil {
+		ends, data := c.Ends, c.Data
+		var lo uint32
+		for i := 0; i < c.Count; i++ {
+			hi := ends[i]
+			v := data[lo:hi]
+			lo = hi
+			if i == 0 || !bytes.Equal(v, prev) {
+				id, prev = uint32(table.ID(v)), v
+			}
+			s.ids = append(s.ids, id)
 		}
-		s.ids = append(s.ids, id)
+	} else {
+		for i := 0; i < c.Count; i++ {
+			// Rows of few values often repeat the one before.
+			if v := c.Bytes(i); i == 0 || !bytes.Equal(v, prev) {
+				id, prev = uint32(table.ID(v)), v
+			}
+			s.ids = append(s.ids, id)
+		}
 	}
 	distinct := table.Len()
 	// The values are ordered by the eight bytes after the prefix they all
@@ -672,17 +686,27 @@ func (b *Batch) permute() {
 		case vec.KindString, vec.KindVariant:
 			s.data = s.data[:0]
 			if c.Ends64 == nil {
+				ends, data := c.Ends, c.Data
 				s.ends = s.ends[:0]
 				for _, i := range s.order {
-					s.data = append(s.data, c.Bytes(int(i))...)
+					var lo uint32
+					if i > 0 {
+						lo = ends[i-1]
+					}
+					s.data = append(s.data, data[lo:ends[i]]...)
 					s.ends = append(s.ends, uint32(len(s.data)))
 				}
 				copy(c.Data, s.data)
 				copy(c.Ends, s.ends)
 			} else {
+				ends64, data := c.Ends64, c.Data
 				s.ends64 = s.ends64[:0]
 				for _, i := range s.order {
-					s.data = append(s.data, c.Bytes(int(i))...)
+					var lo uint64
+					if i > 0 {
+						lo = ends64[i-1]
+					}
+					s.data = append(s.data, data[lo:ends64[i]]...)
 					s.ends64 = append(s.ends64, uint64(len(s.data)))
 				}
 				copy(c.Data, s.data)

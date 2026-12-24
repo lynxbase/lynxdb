@@ -198,8 +198,7 @@ type execution struct {
 	others *otherGroups
 	// verdicts holds what the predicates of the filter give for the
 	// strings of part dictionaries.
-	restMu       sync.Mutex
-	restResolved map[string]struct{}
+	restState   *restExecState
 	verdictMu   sync.Mutex
 	verdicts    map[verdictKey]*verdicts
 	verdictAcct mem.Account
@@ -447,6 +446,9 @@ func run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options, 
 		partBits = spillPartitionBits(n)
 	}
 	x := &execution{limits: limits, ctx: ctx, budget: budget, spill: store, queryID: queryID, op: op, q: q, workers: make([]*worker, n), ords: ords, partBits: partBits}
+	if q.restPath >= 0 {
+		x.restState = &restExecState{}
+	}
 	if q.fusedDC != nil {
 		if x.fusedDC, err = newFusedDCState(q.fusedDC.vset, budget, op); err != nil {
 			return nil, err
@@ -554,7 +556,9 @@ func run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options, 
 		return nil, budget.Check(err)
 	}
 	res.HasMore = x.hasMore || x.pageRows > 0 && x.first != nil && !x.first.waitExtra
-	res.RestResolved = x.collectRestResolved(active)
+	if q.restPath >= 0 {
+		res.RestResolved = x.collectRestResolved(active)
+	}
 	res.Stats = Stats{
 		Blocks:         stats.Blocks,
 		SkippedByKey:   stats.SkippedByKey + x.skippedByKey.Load(),

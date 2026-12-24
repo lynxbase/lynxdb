@@ -2,10 +2,16 @@ package exec
 
 import (
 	"slices"
+	"sync"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
+
+type restExecState struct {
+	mu       sync.Mutex
+	resolved map[string]struct{}
+}
 
 // restCacheEntry holds the lazily projected columns for one plan path in the
 // currently open block when that block carries a _rest overflow column.
@@ -97,12 +103,15 @@ func (w *worker) ensureRestProjected(path int) error {
 	}
 
 	// Mark this path as resolved from _rest overflow for query warnings.
-	if len(w.restHit) <= path {
+	if w.restHit == nil {
+		hits := make([]bool, len(w.q.paths))
+		w.restHit = &hits
+	} else if len(*w.restHit) <= path {
 		next := make([]bool, len(w.q.paths))
-		copy(next, w.restHit)
-		w.restHit = next
+		copy(next, *w.restHit)
+		*w.restHit = next
 	}
-	w.restHit[path] = true
+	(*w.restHit)[path] = true
 
 	// Check whether any native column also holds values for path in this block
 	// (possible after compaction merges a wide block with a narrow block).
@@ -186,8 +195,8 @@ func (w *worker) restFilterRulesOut(p *pred) bool {
 	restID := w.pathID[w.q.restPath]
 	switch p.kind {
 	case predStrEq:
-		if p.lit.Kind == vec.KindString && len(p.restTokens) > 0 {
-			may, err := w.b.MayContainProbeIn(restID, vec.KindVariant, part.FilterProbe{Hashes: p.restTokens})
+		if p.lit.Kind == vec.KindString && len(p.tokens) > 0 {
+			may, err := w.b.MayContainProbeIn(restID, vec.KindVariant, part.FilterProbe{Hashes: p.tokens})
 			if err != nil {
 				w.fault = err
 
@@ -218,21 +227,24 @@ func (w *worker) restFilterRulesOut(p *pred) bool {
 }
 
 func (x *execution) markRestResolved(path string) {
-	x.restMu.Lock()
-	if x.restResolved == nil {
-		x.restResolved = make(map[string]struct{}, 4)
+	if x.restState == nil {
+		return
 	}
-	x.restResolved[path] = struct{}{}
-	x.restMu.Unlock()
+	x.restState.mu.Lock()
+	if x.restState.resolved == nil {
+		x.restState.resolved = make(map[string]struct{}, 4)
+	}
+	x.restState.resolved[path] = struct{}{}
+	x.restState.mu.Unlock()
 }
 
 func (x *execution) collectRestResolved(active []*worker) []string {
-	if x.q.restPath < 0 {
-		return nil
-	}
 	var seen map[string]struct{}
 	for _, w := range active {
-		for i, hit := range w.restHit {
+		if w.restHit == nil {
+			continue
+		}
+		for i, hit := range *w.restHit {
 			if !hit || i >= len(x.q.paths) {
 				continue
 			}
@@ -242,14 +254,16 @@ func (x *execution) collectRestResolved(active []*worker) []string {
 			seen[x.q.paths[i]] = struct{}{}
 		}
 	}
-	x.restMu.Lock()
-	for p := range x.restResolved {
-		if seen == nil {
-			seen = make(map[string]struct{}, len(x.restResolved))
+	if x.restState != nil {
+		x.restState.mu.Lock()
+		for p := range x.restState.resolved {
+			if seen == nil {
+				seen = make(map[string]struct{}, len(x.restState.resolved))
+			}
+			seen[p] = struct{}{}
 		}
-		seen[p] = struct{}{}
+		x.restState.mu.Unlock()
 	}
-	x.restMu.Unlock()
 	if len(seen) == 0 {
 		return nil
 	}
