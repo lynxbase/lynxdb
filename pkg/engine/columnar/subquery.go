@@ -623,7 +623,7 @@ func answered(r *run, sq *ir.Subquery, outer ir.Node) (ir.Expr, []string, error)
 	if expr, warnings, used, err := answeredValueSet(r, sq, outer); used || err != nil {
 		return expr, warnings, err
 	}
-	res, err := Run(r.ctx, &ir.Plan{Root: plan}, r.tables, r.opts)
+	res, err := runPlan(r.ctx, &ir.Plan{Root: plan}, r.tables, r.opts, r.ran)
 	if err != nil {
 		return nil, nil, fmt.Errorf("subquery: %w", r.budget.Check(err))
 	}

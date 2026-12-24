@@ -118,6 +118,10 @@ const defaultIndex = "main"
 
 // Run executes plan over tables and returns its rows.
 func Run(ctx context.Context, plan *ir.Plan, tables Tables, opts Options) (*Result, error) {
+	return runPlan(ctx, plan, tables, opts, nil)
+}
+
+func runPlan(ctx context.Context, plan *ir.Plan, tables Tables, opts Options, inheritedRan map[string]*pushed) (*Result, error) {
 	if opts.Now.IsZero() {
 		opts.Now = time.Now()
 	}
@@ -125,12 +129,18 @@ func Run(ctx context.Context, plan *ir.Plan, tables Tables, opts Options) (*Resu
 		ctx = colstore.WithSkippedS3Tracker(ctx, colstore.NewSkippedS3Tracker(colstore.OnUnavailablePartial))
 	}
 	budget := mem.BudgetFrom(ctx)
+	var ran map[string]*pushed
+	if len(inheritedRan) > 0 {
+		ran = make(map[string]*pushed, len(inheritedRan))
+		maps.Copy(ran, inheritedRan)
+	}
 	r := &run{
 		ctx:    ctx,
 		budget: budget,
 		acct:   mem.NewAccount(budget, "query"),
 		tables: tables,
 		opts:   opts,
+		ran:    ran,
 	}
 	defer r.release()
 	if fused, ok, err := tryFusedSemiJoinDC(r, plan.Root); err != nil {
