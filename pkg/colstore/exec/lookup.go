@@ -180,6 +180,30 @@ func (t *LookupTable) ColKinds(col int) uint8 {
 	return t.cols[col].kindsMask
 }
 
+// ColAlwaysPresent reports whether every entry in t holds a present value
+// (including explicit JSON null, excluding absent) at column col.
+func (t *LookupTable) ColAlwaysPresent(col int) bool {
+	if t == nil || t.Entries == 0 || col < 0 || col >= len(t.cols) {
+		return false
+	}
+	c := &t.cols[col]
+	if c.kind == vec.KindNull {
+		return c.explicitNull != nil && c.explicitNull.Count() == t.Entries
+	}
+	if c.valid == nil {
+		return true
+	}
+	if c.explicitNull == nil {
+		return false
+	}
+	present := 0
+	for i := range c.valid {
+		present += bits.OnesCount64(c.valid[i] | c.explicitNull[i])
+	}
+
+	return present == t.Entries
+}
+
 // probeString returns the row index matching b when t.keyMode == lookupKeyString,
 // or -1 on miss.
 func (t *LookupTable) probeString(b []byte) int {

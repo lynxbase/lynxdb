@@ -167,7 +167,7 @@ func TestRun(t *testing.T) {
 		{"a number and a word searched in every field", `source=logs 200 served NOT 500 | stats count() as n`, "n=2", true},
 		{"the default index before its first event", `source=main | stats count() as n`, "n=0", true},
 		{"a pattern of no table", "source=`nope*` | stats count() as n", "n=0", true},
-		{"a join of two tables", `source=logs | join left=l right=r ON l.host = r.host hosts | stats count() as n by dc | sort dc`, "dc=east n=3; dc=west n=2", false},
+		{"a join of two tables", `source=logs | join left=l right=r ON l.host = r.host hosts | stats count() as n by dc | sort dc`, "dc=east n=3; dc=west n=2", true},
 		{"a lookup in another table", `source=logs | lookup hosts host OUTPUT dc | stats count() as n by dc | sort dc`, "dc=east n=3; dc=west n=2", true},
 		{"a statistic of every event's group", `source=logs | eventstats avg(dur) as mean by host | where dur > mean | fields host, dur, mean`,
 			"dur=1.5 host=a mean=1; dur=2.5 host=b mean=1.375", false},
