@@ -10,6 +10,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/lynxbase/lynxdb/pkg/lake/parquetpage"
 )
 
 var timeFields = []string{"_time", "timestamp", "@timestamp", "time", "ts"}
@@ -176,7 +178,7 @@ func TestBinaryAsString(t *testing.T) {
 	if hexed[0]["date_string_col"] != "30312f30312f3039" || text[0]["date_string_col"] != "01/01/09" {
 		t.Fatalf("hex %v, text %v", hexed[0]["date_string_col"], text[0]["date_string_col"])
 	}
-	if got := string(appendValidUTF8(nil, []byte("ok\xffé\xc3"))); got != "ok�é�" {
+	if got := string(parquetpage.AppendValidUTF8(nil, []byte("ok\xffé\xc3"))); got != "ok�é�" {
 		t.Fatalf("invalid UTF-8 became %q", got)
 	}
 }
