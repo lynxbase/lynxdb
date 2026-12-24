@@ -175,6 +175,10 @@ func runPlan(ctx context.Context, plan *ir.Plan, tables Tables, opts Options, in
 	}
 	warnings = append(warnings, lookupWarnings...)
 	warnings = append(warnings, r.absentFields(root)...)
+	root, err = r.resolveWindows(root)
+	if err != nil {
+		return nil, budget.Check(err)
+	}
 	coldWarnings, coldIncomplete := r.missingColdWarnings(root)
 	unavailWarnings, unavailIncomplete := r.unavailableWarnings()
 	warnings = append(warnings, r.coldWarnings...)

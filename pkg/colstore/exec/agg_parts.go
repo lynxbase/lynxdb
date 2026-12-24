@@ -30,7 +30,7 @@ func (x *execution) countParts(snap *colstore.Snapshot) *countedParts {
 	var lt *LookupTable
 	lookupCol := 0
 	keyCol := e
-	if e.op == OpLookup && len(e.args) == 1 && e.lookup != nil && ap.chart == nil {
+	if e.op == OpLookup && len(e.args) == 1 && e.lookup != nil && !e.lookup.matchNull && ap.chart == nil {
 		lt = e.lookup
 		lookupCol = int(e.lookupCol)
 		keyCol = e.args[0]

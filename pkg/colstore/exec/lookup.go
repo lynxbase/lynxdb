@@ -43,11 +43,13 @@ type LookupTable struct {
 	ValueKinds []vec.Kind
 	Entries    int
 
-	id      uint64
-	numKeys int
-	keyMode lookupKeyMode
-	tags    []uint8  // (hash>>56)|1; 0 means empty slot
-	slots   []uint32 // dense row index 0..Entries-1
+	id        uint64
+	numKeys   int
+	keyMode   lookupKeyMode
+	matchNull bool
+	nullRow   int32 // dense row index for NULL single-key partition when matchNull is set; -1 if none
+	tags      []uint8  // (hash>>56)|1; 0 means empty slot
+	slots     []uint32 // dense row index 0..Entries-1
 
 	intKeys []int64  // populated when keyMode == lookupKeyInt
 	keyOffs []uint32 // populated when keyMode == lookupKeyString or lookupKeyEncoded
@@ -128,6 +130,12 @@ func (t *LookupTable) NumKeys() int {
 	}
 
 	return t.numKeys
+}
+
+// MatchNullKeys reports whether NULL keys group together and match entries
+// built with a NULL key (used by partitioned window lookups such as eventstats).
+func (t *LookupTable) MatchNullKeys() bool {
+	return t != nil && t.matchNull
 }
 
 // HeldBytes returns the exact byte size charged for t's backing storage.
@@ -392,6 +400,13 @@ func (t *LookupTable) probeValues(vals []Value) int {
 	switch t.keyMode {
 	case lookupKeyString:
 		v := vals[0]
+		if v.IsNull() {
+			if t.matchNull {
+				return int(t.nullRow)
+			}
+
+			return -1
+		}
 		if v.Kind != vec.KindString {
 			return -1
 		}
@@ -399,6 +414,13 @@ func (t *LookupTable) probeValues(vals []Value) int {
 		return t.probeString(v.Bytes)
 	case lookupKeyInt:
 		v := vals[0]
+		if v.IsNull() {
+			if t.matchNull {
+				return int(t.nullRow)
+			}
+
+			return -1
+		}
 		switch v.Kind {
 		case vec.KindInt:
 			return t.probeInt(v.Int)
@@ -414,7 +436,12 @@ func (t *LookupTable) probeValues(vals []Value) int {
 		key := stack[:0]
 		for _, v := range vals {
 			if v.IsNull() {
-				return -1
+				if !t.matchNull {
+					return -1
+				}
+				key = AppendKey(key, Value{})
+
+				continue
 			}
 			key = AppendKey(key, v)
 		}
@@ -451,39 +478,7 @@ func (t *LookupTable) EvalValue(col int, vals []Value, buf []byte) (Value, []byt
 	if t == nil || t.Entries == 0 || len(vals) != t.numKeys {
 		return Value{Kind: vec.KindNull}, buf
 	}
-	row := -1
-	switch t.keyMode {
-	case lookupKeyString:
-		v := vals[0]
-		if v.Kind != vec.KindString {
-			return Value{Kind: vec.KindNull}, buf
-		}
-		row = t.probeString(v.Bytes)
-	case lookupKeyInt:
-		v := vals[0]
-		switch v.Kind {
-		case vec.KindInt:
-			row = t.probeInt(v.Int)
-		case vec.KindFloat:
-			if iv, ok := whole(v.Float); ok {
-				row = t.probeInt(iv)
-			}
-		default:
-			return Value{Kind: vec.KindNull}, buf
-		}
-	case lookupKeyEncoded:
-		var stack [64]byte
-		key := stack[:0]
-		for _, v := range vals {
-			if v.IsNull() {
-				return Value{Kind: vec.KindNull}, buf
-			}
-			key = AppendKey(key, v)
-		}
-		row = t.probeEncoded(key)
-	default:
-		return Value{Kind: vec.KindNull}, buf
-	}
+	row := t.probeValues(vals)
 
 	return t.valueAt(col, row), buf
 }
@@ -497,6 +492,8 @@ type LookupBuilder struct {
 	numCols          int
 	maxRows          int
 	rejectDuplicates bool
+	matchNull        bool
+	nullRow          int32
 	entries          int
 
 	// Key tracking during build.
@@ -570,12 +567,19 @@ func NewLookupBuilderHint(budget *mem.Budget, numKeys, numCols int, rejectDuplic
 		numCols:          numCols,
 		maxRows:          maxRows,
 		rejectDuplicates: rejectDuplicates,
+		nullRow:          -1,
 		allStringKeys:    numKeys == 1,
 		allIntKeys:       numKeys == 1,
 		rawStrOffs:       rawStrOffs,
 		encOffs:          encOffs,
 		cols:             cols,
 	}
+}
+
+// SetMatchNullKeys configures b so rows with NULL keys are retained and probed
+// as a matching partition rather than skipped. Must be called before AddRow.
+func (b *LookupBuilder) SetMatchNullKeys(matchNull bool) {
+	b.matchNull = matchNull
 }
 
 // Close releases all memory held by an unfrozen builder.
@@ -647,14 +651,20 @@ func (b *LookupBuilder) growHash() error {
 	return b.acct.Set(b.heldBytes())
 }
 
-// AddRow inserts one right-side row. Rows with any null key are ignored.
-// Duplicate non-null keys either return ErrLookupDuplicateKey (when
-// rejectDuplicates is set) or are ignored (first row wins).
+// AddRow inserts one right-side row. Rows with any null key are ignored unless
+// SetMatchNullKeys(true) was set. Duplicate keys either return
+// ErrLookupDuplicateKey (when rejectDuplicates is set) or are ignored (first
+// row wins).
 func (b *LookupBuilder) AddRow(keys, vals []Value) error {
 	enc := b.encBuf[:0]
 	for _, k := range keys {
 		if k.IsNull() {
-			return nil
+			if !b.matchNull {
+				return nil
+			}
+			enc = AppendKey(enc, Value{})
+
+			continue
 		}
 		enc = AppendKey(enc, k)
 	}
@@ -704,35 +714,46 @@ func (b *LookupBuilder) AddRow(keys, vals []Value) error {
 
 	if b.numKeys == 1 {
 		k := keys[0]
-		if b.entries == 0 {
-			b.keyKindSeen = k.Kind
-		} else if b.keyKindSeen != k.Kind {
-			b.mixedKeyKinds = true
-		}
-		if b.allStringKeys {
-			if k.Kind == vec.KindString && uint64(len(b.rawStrData))+uint64(len(k.Bytes)) <= math.MaxUint32 {
-				b.rawStrData = append(b.rawStrData, k.Bytes...)
+		if k.IsNull() {
+			b.nullRow = int32(rowID)
+			if b.allStringKeys {
+				// Keep rawStrOffs dense with an empty placeholder at nullRow.
 				b.rawStrOffs = append(b.rawStrOffs, uint32(len(b.rawStrData)))
-			} else {
-				b.allStringKeys = false
-				b.rawStrData = nil
-				b.rawStrOffs = nil
 			}
-		}
-		if b.allIntKeys {
-			switch k.Kind {
-			case vec.KindInt:
-				b.rawIntKeys = append(b.rawIntKeys, k.Int)
-			case vec.KindFloat:
-				if iv, ok := whole(k.Float); ok {
-					b.rawIntKeys = append(b.rawIntKeys, iv)
+			if b.allIntKeys {
+				b.rawIntKeys = append(b.rawIntKeys, 0)
+			}
+		} else {
+			if b.keyKindSeen == KindAny {
+				b.keyKindSeen = k.Kind
+			} else if b.keyKindSeen != k.Kind {
+				b.mixedKeyKinds = true
+			}
+			if b.allStringKeys {
+				if k.Kind == vec.KindString && uint64(len(b.rawStrData))+uint64(len(k.Bytes)) <= math.MaxUint32 {
+					b.rawStrData = append(b.rawStrData, k.Bytes...)
+					b.rawStrOffs = append(b.rawStrOffs, uint32(len(b.rawStrData)))
 				} else {
+					b.allStringKeys = false
+					b.rawStrData = nil
+					b.rawStrOffs = nil
+				}
+			}
+			if b.allIntKeys {
+				switch k.Kind {
+				case vec.KindInt:
+					b.rawIntKeys = append(b.rawIntKeys, k.Int)
+				case vec.KindFloat:
+					if iv, ok := whole(k.Float); ok {
+						b.rawIntKeys = append(b.rawIntKeys, iv)
+					} else {
+						b.allIntKeys = false
+						b.rawIntKeys = nil
+					}
+				default:
 					b.allIntKeys = false
 					b.rawIntKeys = nil
 				}
-			default:
-				b.allIntKeys = false
-				b.rawIntKeys = nil
 			}
 		}
 	}
@@ -807,6 +828,8 @@ func (b *LookupBuilder) Freeze() (*LookupTable, error) {
 	lt := &LookupTable{
 		id:         nextLookupID.Add(1),
 		numKeys:    b.numKeys,
+		matchNull:  b.matchNull,
+		nullRow:    b.nullRow,
 		Entries:    b.entries,
 		ValueKinds: make([]vec.Kind, b.numCols),
 		cols:       make([]lookupCol, b.numCols),
@@ -832,13 +855,16 @@ func (b *LookupBuilder) Freeze() (*LookupTable, error) {
 	lt.slots = make([]uint32, htSize)
 
 	switch {
-	case b.allStringKeys:
+	case b.allStringKeys && b.keyKindSeen == vec.KindString:
 		lt.keyMode = lookupKeyString
 		lt.KeyKind = vec.KindString
 		lt.keyOffs = b.rawStrOffs
 		lt.keyData = b.rawStrData
 		b.rawStrOffs, b.rawStrData = nil, nil
 		for row := 0; row < b.entries; row++ {
+			if int32(row) == b.nullRow {
+				continue
+			}
 			k := lt.keyData[lt.keyOffs[row]:lt.keyOffs[row+1]]
 			h := vec.Hash(k)
 			tg := uint8(h>>56) | 1
@@ -851,12 +877,15 @@ func (b *LookupBuilder) Freeze() (*LookupTable, error) {
 				}
 			}
 		}
-	case b.allIntKeys:
+	case b.allIntKeys && (b.keyKindSeen == vec.KindInt || b.keyKindSeen == vec.KindFloat):
 		lt.keyMode = lookupKeyInt
 		lt.KeyKind = vec.KindInt
 		lt.intKeys = b.rawIntKeys
 		b.rawIntKeys = nil
 		for row := 0; row < b.entries; row++ {
+			if int32(row) == b.nullRow {
+				continue
+			}
 			h := vec.Mix64(uint64(lt.intKeys[row]))
 			tg := uint8(h>>56) | 1
 			for i := h & mask; ; i = (i + 1) & mask {
@@ -870,7 +899,7 @@ func (b *LookupBuilder) Freeze() (*LookupTable, error) {
 		}
 	default:
 		lt.keyMode = lookupKeyEncoded
-		if b.numKeys == 1 && !b.mixedKeyKinds {
+		if b.numKeys == 1 && !b.mixedKeyKinds && b.nullRow < 0 {
 			lt.KeyKind = b.keyKindSeen
 		}
 		lt.keyOffs = b.encOffs
@@ -1099,7 +1128,22 @@ func BuildLookupTableFromResult(
 	rejectDuplicates bool,
 	maxRows int,
 ) (*LookupTable, error) {
-	if res != nil && res.Rows > 0 && len(keyCols) == 1 && keyCols[0] >= 0 && keyCols[0] < len(res.Columns) &&
+	return BuildLookupTableFromResultWithNulls(ctx, budget, res, keyCols, valCols, rejectDuplicates, false, maxRows)
+}
+
+// BuildLookupTableFromResultWithNulls is BuildLookupTableFromResult with
+// optional NULL-key matching for partitioned window lookups (eventstats).
+func BuildLookupTableFromResultWithNulls(
+	ctx context.Context,
+	budget *mem.Budget,
+	res *Result,
+	keyCols []int,
+	valCols []int,
+	rejectDuplicates bool,
+	matchNull bool,
+	maxRows int,
+) (*LookupTable, error) {
+	if !matchNull && res != nil && res.Rows > 0 && len(keyCols) == 1 && keyCols[0] >= 0 && keyCols[0] < len(res.Columns) &&
 		res.Columns[keyCols[0]].Kind == vec.KindString {
 		if lt, ok, err := buildSingleStringLookupFromResult(ctx, budget, res, keyCols[0], valCols, rejectDuplicates, maxRows); ok || err != nil {
 			return lt, err
@@ -1111,6 +1155,7 @@ func BuildLookupTableFromResult(
 		hint = res.Rows
 	}
 	b := NewLookupBuilderHint(budget, len(keyCols), len(valCols), rejectDuplicates, maxRows, hint)
+	b.SetMatchNullKeys(matchNull)
 	defer b.Close()
 
 	if res == nil || res.Rows == 0 {
@@ -1188,6 +1233,7 @@ func buildSingleStringLookupFromResult(
 		KeyKind:    vec.KindString,
 		ValueKinds: make([]vec.Kind, len(valCols)),
 		keyMode:    lookupKeyString,
+		nullRow:    -1,
 		cols:       make([]lookupCol, len(valCols)),
 		acct:       mem.NewAccount(budget, "lookup"),
 	}
@@ -1571,9 +1617,24 @@ func (w *worker) evalLookup(e *sexpr, n int, idx []uint32) (operand, error) {
 			return operand{}, err
 		}
 		if keyOp.emptyNonNull() {
+			if lt.matchNull && lt.nullRow >= 0 {
+				o := w.constLookupOperand(&w.outs[e.slot], lt.valueAt(colIdx, int(lt.nullRow)), n, nil, true, n, nil)
+				o.computed = !e.lookupField
+
+				return o, nil
+			}
+			if lt.matchNull && lt.keyMode == lookupKeyEncoded {
+				if row := lt.probeValues([]Value{{}}); row >= 0 {
+					o := w.constLookupOperand(&w.outs[e.slot], lt.valueAt(colIdx, row), n, nil, true, n, nil)
+					o.computed = !e.lookupField
+
+					return o, nil
+				}
+			}
+
 			return operand{dense: true, computed: !e.lookupField}, nil
 		}
-		if only := keyOp.onlyNonNull(); only != nil {
+		if only := keyOp.onlyNonNull(); only != nil && (!lt.matchNull || only.Valid == nil) {
 			switch only.Kind {
 			case vec.KindString:
 				if lt.keyMode == lookupKeyInt {

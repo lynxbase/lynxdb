@@ -170,7 +170,7 @@ func TestRun(t *testing.T) {
 		{"a join of two tables", `source=logs | join left=l right=r ON l.host = r.host hosts | stats count() as n by dc | sort dc`, "dc=east n=3; dc=west n=2", true},
 		{"a lookup in another table", `source=logs | lookup hosts host OUTPUT dc | stats count() as n by dc | sort dc`, "dc=east n=3; dc=west n=2", true},
 		{"a statistic of every event's group", `source=logs | eventstats avg(dur) as mean by host | where dur > mean | fields host, dur, mean`,
-			"dur=1.5 host=a mean=1; dur=2.5 host=b mean=1.375", false},
+			"dur=1.5 host=a mean=1; dur=2.5 host=b mean=1.375", true},
 		{"a field taken out of text", `source=logs | rex field=msg "(?<first>\w+)" | stats count() as n by first | sort - n, first | head 2`,
 			"first=request n=2; first=Disk n=1", true},
 		{"the fields of a table", `describe hosts | fields COLUMN_NAME, TYPE_NAME, ORDINAL_POSITION`,

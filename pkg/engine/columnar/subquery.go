@@ -121,6 +121,10 @@ func resolveWith(r *run, w *ir.With) (ir.Node, []string, error) {
 		}
 		warnings = append(warnings, lw...)
 		warnings = append(warnings, r.absentFields(ctePlan)...)
+		ctePlan, err = r.resolveWindows(ctePlan)
+		if err != nil {
+			return nil, nil, err
+		}
 		r.recordColdWarnings(ctePlan)
 
 		pushedPlan, err := r.push(prepareAggs(ctePlan), false)

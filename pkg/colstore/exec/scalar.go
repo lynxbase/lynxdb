@@ -92,7 +92,7 @@ func resultKinds(op Op, args []*sexpr) uint8 {
 // has none.
 func strict(op Op) bool {
 	switch op {
-	case OpIf, OpCase, OpCoalesce, OpIsNull, OpIsMissing, OpAnd, OpOr, OpFunc, OpExtract:
+	case OpIf, OpCase, OpCoalesce, OpIsNull, OpIsMissing, OpAnd, OpOr, OpFunc, OpExtract, OpLookup:
 		return false
 	}
 

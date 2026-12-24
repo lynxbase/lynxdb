@@ -1200,7 +1200,7 @@ func (q *query) scanExpr(e *Expr, depth int, readsObject bool) (*sexpr, error) {
 			lookup:      e.Lookup,
 			lookupCol:   int32(e.LookupCol),
 			lookupField: e.LookupField,
-			strict:      true,
+			strict:      !e.Lookup.MatchNullKeys(),
 			depth:       depth,
 			slot:        q.slots,
 			kinds:       e.Lookup.ColKinds(e.LookupCol),
