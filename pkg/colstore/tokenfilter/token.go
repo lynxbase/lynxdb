@@ -331,7 +331,7 @@ func TokenRegexp(expr string) (Pattern, error) {
 		t.anchor = Substring(needle)
 	}
 	if !t.never {
-		t.reInfo = analyzeRegexp(tree)
+		t.reInfo = analyzeTokenRegexpInfo(tree)
 		t.reMeta = analyzeTokenRegexp(tree)
 	}
 	t.initWordPattern()

@@ -418,8 +418,8 @@ func extractTokenReBound(re *syntax.Regexp) tokenReBound {
 			lits:   [][]byte{buf},
 		}
 	case syntax.OpCharClass:
-		if r, ok := singleCanonCharClass(re.Rune); ok && r < utf8.RuneSelf && asciiFold[r] != 0 {
-			buf := []byte{asciiFold[r]}
+		if sym, ok := singleRegCharClass(re.Rune); ok && !sym.isSep && sym.canon < utf8.RuneSelf && asciiFold[sym.canon] != 0 {
+			buf := []byte{asciiFold[sym.canon]}
 
 			return tokenReBound{exact: true, minLen: 1, maxLen: 1, prefix: buf, suffix: buf, lits: [][]byte{buf}}
 		}

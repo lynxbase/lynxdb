@@ -26,6 +26,9 @@ func TestAutomatonAgreesWithTheLibrary(t *testing.T) {
 		`(ab|cd)+e`, `[^a-c]x`, `\p{Greek}+z`, `(?i)stra\x{df}e`, `(?i)k`, `(?i)s1`, `\x{e9}+a`, `a{2,4}b`, `(a|b)*abb`,
 		`[\x{4e00}-\x{9fff}]{2}`, `\x{fffd}`, `a|^b|c$`, `(^a|b)c`, `a(b$|c)`, `(?i)[k-s]+z`, `\w+@\w+\.com`, `\s\S\s`,
 		`^(a|b)$`, `(a$)|(^b)`, `(?U)a+b`, `a*?b`, `[[:upper:]][[:lower:]]+ `, `(|a)b`, `()`, `a()b`, `\Aab\z`, `$^`, `\z\A`, `(?:$|^)`,
+		`\b`, `\B`, `\babc\b`, `\ba\b`, `a\Bb`, `\Babc\B`, `\b(a|b|cd)\b`, `(?i)\b(abc|good|crypto)\b`, `\b[0-9]{4,6}\b`,
+		`(?m)^`, `(?m)$`, `(?m)^$`, `(?m)^abc`, `(?m)abc$`, `(?m)^abc$`, `(?m)^a\b`, `(?m)\ba$`, `\b(?m)^a`, `(?m)a$\b`,
+		`\b\A`, `\B\z`, `\A\b`, `a\b\z`, `(?i)(?:^|[^a-z0-9])abc[^a-z0-9]+d`, `(?i)\bk\b`, `(?i)\bs\b`,
 	}
 	pieces := []string{
 		"a", "b", "c", "d", "e", "x", "z", "G", "g", "K", "k", "K", "ß", "é", "É", "α", "Ω", "中", "文",
@@ -67,20 +70,32 @@ func TestAutomatonAgreesWithTheLibrary(t *testing.T) {
 	}
 }
 
-func TestAutomatonLeavesOtherAssertionsToTheLibrary(t *testing.T) {
+func TestAutomatonHandlesWordAndLineAssertions(t *testing.T) {
 	t.Parallel()
-	for _, expr := range []string{`\bfoo\b`, `(?m)^foo`, `(?m)foo$`, `a\Bb`} {
-		if automatonOf(t, expr) != nil {
-			t.Errorf("%s has an automaton", expr)
+	texts := []string{
+		"", "foo", "a foo b", "afoob", "x\nfoo\ny", "foo\n", "\nfoo", "\n", "\n\n",
+		"ab", "a b", " ", "a", "aa", "éfoo", "fooé", "foo_bar", "_foo_", "1234", "12345", "a1234b",
+	}
+	for _, expr := range []string{
+		`\bfoo\b`, `(?m)^foo`, `(?m)foo$`, `(?m)^foo$`, `(?m)^$`, `a\Bb`, `\b`, `\B`, `\b\d{4,6}\b`,
+	} {
+		a := automatonOf(t, expr)
+		if a == nil {
+			t.Fatalf("%s has no automaton", expr)
 		}
+		c := newStates(a)
 		p, err := Regexp(expr)
 		if err != nil {
 			t.Fatal(err)
 		}
 		re := regexp.MustCompile(expr)
-		for _, text := range []string{"foo", "a foo b", "afoob", "x\nfoo\ny", "ab", "a b", ""} {
-			if got, want := p.Match([]byte(text)), re.MatchString(text); got != want {
-				t.Errorf("%s on %q: %v, the library says %v", expr, text, got, want)
+		for _, text := range texts {
+			want := re.MatchString(text)
+			if got, decided := c.match([]byte(text)); !decided || got != want {
+				t.Errorf("%s automaton on %q: (%v, %v), want (%v, true)", expr, text, got, decided, want)
+			}
+			if got := p.Match([]byte(text)); got != want {
+				t.Errorf("%s pattern on %q: %v, want %v", expr, text, got, want)
 			}
 		}
 	}
@@ -165,8 +180,71 @@ func TestAutomatonBoundsItsTablesForManyClassesOfRunes(t *testing.T) {
 	if c.classes < 500 {
 		t.Fatalf("the expression tells only %d classes of runes apart", c.classes)
 	}
+	if c.wide != nil {
+		t.Fatal("wide table was allocated eagerly before any non-ASCII rune")
+	}
+	if bytes := 4 * c.limit * (1 << 7); c.limit < 8 || bytes > maxTableBytes {
+		t.Fatalf("ASCII-only budget: %d states may take %d bytes", c.limit, bytes)
+	}
+	// Pure ASCII input keeps wide nil.
+	if got, decided := c.match([]byte("plain ascii log line 12345")); !decided || got {
+		t.Fatalf("ASCII match = (%v, %v), want (false, true)", got, decided)
+	}
+	if c.wide != nil {
+		t.Fatal("wide table was allocated on pure-ASCII input")
+	}
+	// First non-ASCII rune allocates wide lazily and shrinks limit to fit budget.
+	if got, decided := c.match([]byte("αβγ中")); !decided || got {
+		t.Fatalf("non-ASCII match = (%v, %v), want (false, true)", got, decided)
+	}
+	if c.wide == nil {
+		t.Fatal("wide table was not allocated on non-ASCII input")
+	}
 	if bytes := 4 * c.limit * (1<<7 + c.classes); c.limit < 8 || bytes > maxTableBytes {
 		t.Fatalf("%d states of %d classes may take %d bytes", c.limit, c.classes, bytes)
+	}
+}
+
+func TestAutomatonLazyWideOverflowFallsBackCleanly(t *testing.T) {
+	t.Parallel()
+	// High ASCII state growth plus many non-ASCII classes: pure ASCII grows past
+	// the combined ASCII+wide limit, so a subsequent non-ASCII rune must fall back
+	// without allocating beyond maxTableBytes.
+	const expr = `(a|b)*a(a|b){10}(\p{L}|\p{N})\p{Greek}\p{Han}`
+	a := automatonOf(t, expr)
+	if a == nil {
+		t.Fatal("no automaton")
+	}
+	c := newStates(a)
+	wideLimit := max(8, min(maxStates, maxTableBytes/(4*(1<<7+c.classes))))
+	r := rand.New(rand.NewSource(5))
+	for range 2000 {
+		if len(c.sets) > wideLimit || len(c.sets) >= c.limit {
+			break
+		}
+		buf := make([]byte, 64)
+		for i := range buf {
+			buf[i] = "ab"[r.Intn(2)]
+		}
+		c.match(buf)
+	}
+	if len(c.sets) <= wideLimit {
+		t.Fatalf("only reached %d states, want > wideLimit=%d", len(c.sets), wideLimit)
+	}
+	if c.wide != nil {
+		t.Fatal("wide table allocated during ASCII-only warmup")
+	}
+	if len(c.sets) > wideLimit {
+		if _, decided := c.match([]byte("aaaaα中")); decided {
+			t.Fatal("expected stateFull fallback when len(sets) exceeds wideLimit")
+		}
+		if c.wide != nil {
+			t.Fatal("wide table allocated despite exceeding budget")
+		}
+	}
+	// Pure ASCII texts remain decidable even after wide fallback.
+	if got, decided := c.match([]byte("ababababab")); !decided || got {
+		t.Fatalf("ASCII match after wide fallback = (%v, %v), want (false, true)", got, decided)
 	}
 }
 
@@ -214,6 +292,75 @@ func FuzzRegexp(f *testing.F) {
 			for _, token := range p.Tokens(nil) {
 				if !slices.Contains(has, token) {
 					t.Fatalf("%q matches %q, which lacks a token the pattern requires (needle %q)", expr, text, p.needle)
+				}
+			}
+			hasPfx := AppendHashesWithPrefixes(nil, []byte(text))
+			for _, pfx := range p.PrefixHashes(nil) {
+				if !slices.Contains(hasPfx, pfx) {
+					t.Fatalf("%q matches %q, which lacks a prefix hash the pattern requires", expr, text)
+				}
+			}
+			var col NgramCollector
+			col.Reset(0)
+			col.AddText([]byte(text))
+			docNgrams := col.Keys()
+			docChars := col.Chars().AppendHashes(nil)
+			for _, h := range p.NgramHashes(nil) {
+				if !slices.Contains(docNgrams, h) {
+					t.Fatalf("%q matches %q, which lacks required n-gram %x", expr, text, h)
+				}
+			}
+			for _, ch := range p.CharHashes(nil) {
+				if !slices.Contains(docChars, ch) {
+					t.Fatalf("%q matches %q, which lacks required char %x", expr, text, ch)
+				}
+			}
+			if branches := p.Branches(); len(branches) > 0 {
+				anyBranch := false
+				for _, br := range branches {
+					ok := true
+					for _, h := range br.Hashes {
+						if !slices.Contains(has, h) {
+							ok = false
+
+							break
+						}
+					}
+					if ok {
+						for _, h := range br.Prefixes {
+							if !slices.Contains(hasPfx, h) {
+								ok = false
+
+								break
+							}
+						}
+					}
+					if ok {
+						for _, h := range br.Ngrams {
+							if !slices.Contains(docNgrams, h) {
+								ok = false
+
+								break
+							}
+						}
+					}
+					if ok {
+						for _, ch := range br.Chars {
+							if !slices.Contains(docChars, ch) {
+								ok = false
+
+								break
+							}
+						}
+					}
+					if ok {
+						anyBranch = true
+
+						break
+					}
+				}
+				if !anyBranch {
+					t.Fatalf("%q matches %q, but no ProbeBranch matched", expr, text)
 				}
 			}
 		}

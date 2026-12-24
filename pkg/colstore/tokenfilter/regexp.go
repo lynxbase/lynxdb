@@ -149,6 +149,19 @@ func (p Pattern) appendRegexpMatches(dst, offsets []uint32, data []byte) []uint3
 	c := p.states()
 	defer p.release(c)
 	if len(p.needle) == 0 {
+		if p.reInfo != nil && p.reInfo.altWords != nil {
+			base := len(dst)
+			dst = p.reInfo.altWords.AppendHolders(dst, offsets, data)
+			out := base
+			for _, row := range dst[base:] {
+				if p.matchRegexp(c, data[offsets[row]:offsets[row+1]]) {
+					dst[out] = row
+					out++
+				}
+			}
+
+			return dst[:out]
+		}
 		for i := 0; i < n; i++ {
 			if p.matchRegexp(c, data[offsets[i]:offsets[i+1]]) {
 				dst = append(dst, uint32(i))

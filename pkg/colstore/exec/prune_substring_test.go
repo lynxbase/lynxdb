@@ -61,10 +61,13 @@ func TestSubstringPruningEndToEnd(t *testing.T) {
 				body += " İSTANBUL_NODE to\u212aen_auth ma\u017fk-payload CAF\u00c9_LATTE ошибкаСервера"
 			case b == 4 && i == 99:
 				mixField = `"mix":987654`
+				body += " \u00e9error"
 			case b == 5 && i == 101:
 				mixField = `"mix":true`
+				body = "GET /v1/health ok"
 			case b == 6 && i == 120:
 				mixField = `"mix":[{"objkey_unique":1},"array_deadlock_item"]`
+				body = "ERROR\nsecond line"
 			}
 			docs = append(docs, []byte(fmt.Sprintf(
 				`{"id":%d,"ts":%d,"k":"b%d","trace_id":%q,"body":%q,"detail":%q,"svc":%q,%s}`,
@@ -108,46 +111,51 @@ func TestSubstringPruningEndToEnd(t *testing.T) {
 			defer snap.Release()
 
 			cases := []struct {
-				name        string
-				ppl         string
-				wantRows    int64
-				minSkipBlk  int64
-				minSkipCols int64
+				name            string
+				ppl             string
+				wantRows        int64
+				minSkipBlk      int64
+				minSkipCols     int64
+				allowNoNgramPrn bool
 			}{
 				// like and ilike
-				{"like_substring", `source=logs | where like(body, '%eadloc%') | stats count() as n`, 1, 6, 0},
-				{"like_case_mismatch", `source=logs | where like(body, '%EADLOC%') | stats count() as n`, 0, 6, 0},
-				{"ilike_substring", `source=logs | where ilike(body, '%EADLOC%') | stats count() as n`, 1, 6, 0},
-				{"like_multi_wildcard", `source=logs | where like(body, '%pool%exhaus%') | stats count() as n`, 1, 6, 0},
-				{"like_short_3char", `source=logs | where like(body, '%req%') | stats count() as n`, blockRows * numBlocks, 0, 0},
+				{"like_substring", `source=logs | where like(body, '%eadloc%') | stats count() as n`, 1, 6, 0, false},
+				{"like_case_mismatch", `source=logs | where like(body, '%EADLOC%') | stats count() as n`, 0, 6, 0, false},
+				{"ilike_substring", `source=logs | where ilike(body, '%EADLOC%') | stats count() as n`, 1, 6, 0, false},
+				{"like_multi_wildcard", `source=logs | where like(body, '%pool%exhaus%') | stats count() as n`, 1, 6, 0, false},
+				{"like_short_3char", `source=logs | where like(body, '%req%') | stats count() as n`, blockRows*numBlocks - 2, 0, 0, false},
 
 				// contains operator (case-insensitive via lower(col)) & mixed types
-				{"contains_op_ascii", `source=logs | where body contains 'EADLOC' | stats count() as n`, 1, 6, 0},
-				{"contains_op_exhaust", `source=logs | where body contains 'ExHaUsT' | stats count() as n`, 1, 6, 0},
-				{"contains_op_istanbul", `source=logs | where body contains 'istanbul' | stats count() as n`, 1, 6, 0},
-				{"contains_op_kelvin", `source=logs | where body contains 'token_auth' | stats count() as n`, 1, 6, 0},
-				{"contains_op_cafe", `source=logs | where body contains 'café_latte' | stats count() as n`, 1, 6, 0},
-				{"contains_op_cyrillic", `source=logs | where body contains 'ошибкасерв' | stats count() as n`, 1, 6, 0},
-				{"contains_op_shared_svc", `source=logs | where svc contains 'eckout' | stats count() as n`, 1, 6, 0},
-				{"contains_op_mixed_int", `source=logs | where mix contains '8765' | stats count() as n`, 1, 0, 0},
-				{"contains_op_mixed_bool", `source=logs | where mix contains 'true' | stats count() as n`, 1, 0, 0},
-				{"contains_op_mixed_variant_val", `source=logs | where mix contains 'array_deadlock' | stats count() as n`, 1, 5, 0},
-				{"contains_op_mixed_variant_key", `source=logs | where mix contains 'objkey_unique' | stats count() as n`, 1, 5, 0},
-				{"contains_op_cse_compaction", `source=logs | where body contains 'istanbul' | rex field=body "req-(?<rid>[0-9a-f]+)" | eval l1 = lower(body), l2 = lower(body) | where l1 = l2 and rid != "" | stats count() as n`, 1, 6, 0},
+				{"contains_op_ascii", `source=logs | where body contains 'EADLOC' | stats count() as n`, 1, 6, 0, false},
+				{"contains_op_exhaust", `source=logs | where body contains 'ExHaUsT' | stats count() as n`, 1, 6, 0, false},
+				{"contains_op_istanbul", `source=logs | where body contains 'istanbul' | stats count() as n`, 1, 6, 0, false},
+				{"contains_op_kelvin", `source=logs | where body contains 'token_auth' | stats count() as n`, 1, 6, 0, false},
+				{"contains_op_cafe", `source=logs | where body contains 'café_latte' | stats count() as n`, 1, 6, 0, false},
+				{"contains_op_cyrillic", `source=logs | where body contains 'ошибкасерв' | stats count() as n`, 1, 6, 0, false},
+				{"contains_op_shared_svc", `source=logs | where svc contains 'eckout' | stats count() as n`, 1, 6, 0, false},
+				{"contains_op_mixed_int", `source=logs | where mix contains '8765' | stats count() as n`, 1, 0, 0, false},
+				{"contains_op_mixed_bool", `source=logs | where mix contains 'true' | stats count() as n`, 1, 0, 0, false},
+				{"contains_op_mixed_variant_val", `source=logs | where mix contains 'array_deadlock' | stats count() as n`, 1, 5, 0, false},
+				{"contains_op_mixed_variant_key", `source=logs | where mix contains 'objkey_unique' | stats count() as n`, 1, 5, 0, false},
+				{"contains_op_cse_compaction", `source=logs | where body contains 'istanbul' | rex field=body "req-(?<rid>[0-9a-f]+)" | eval l1 = lower(body), l2 = lower(body) | where l1 = l2 and rid != "" | stats count() as n`, 1, 6, 0, false},
 
-				// regexp_match with literal runs, (?i), char classes, and alternations
-				{"regex_literal", `source=logs | where regexp_match(body, 'eadloc.*exhaus') | stats count() as n`, 1, 6, 0},
-				{"regex_icase_kelvin", `source=logs | where regexp_match(body, '(?i)token_auth') | stats count() as n`, 1, 6, 0},
-				{"regex_icase_long_s", `source=logs | where regexp_match(body, '(?i)mask-payload') | stats count() as n`, 1, 6, 0},
-				{"regex_charclass_alt", `source=logs | where regexp_match(detail, '[Gg]ood (morning|night)') | stats count() as n`, 1, 6, 0},
-				{"regex_pure_alt", `source=logs | where regexp_match(body, '(deadlock_detected|nonexistent_branch)') | stats count() as n`, 1, 6, 0},
+				// regexp_match with literal runs, (?i), char classes, word/line boundaries, and alternations
+				{"regex_literal", `source=logs | where regexp_match(body, 'eadloc.*exhaus') | stats count() as n`, 1, 6, 0, false},
+				{"regex_icase_kelvin", `source=logs | where regexp_match(body, '(?i)token_auth') | stats count() as n`, 1, 6, 0, true},
+				{"regex_icase_long_s", `source=logs | where regexp_match(body, '(?i)mask-payload') | stats count() as n`, 1, 6, 0, true},
+				{"regex_charclass_alt", `source=logs | where regexp_match(detail, '[Gg]ood (morning|night)') | stats count() as n`, 1, 6, 0, true},
+				{"regex_pure_alt", `source=logs | where regexp_match(body, '(deadlock_detected|nonexistent_branch)') | stats count() as n`, 1, 6, 0, true},
+				{"regex_bounded_short_alt", `source=logs | where regexp_match(body, '(?m)^(GET|POST|PUT) ') | stats count() as n`, 1, 6, 0, true},
+				{"regex_multiline_bol_alt", `source=logs | where regexp_match(body, '(?m)^(ERROR|WARN|FATAL)$') | stats count() as n`, 1, 6, 0, true},
+				{"regex_wb_unicode_alt", `source=logs | where regexp_match(body, '(?i)\b(error|warn|fatal)\b') | stats count() as n`, 2, 5, 0, false},
+				{"regex_wb_unicode_single", `source=logs | where regexp_match(body, '\berror\b') | stats count() as n`, 1, 6, 0, false},
 
 				// Free-text and field wildcard search (*text*, *tion, pre*mid*post)
-				{"freetext_mid_wildcard", `source=logs *eadloc* | stats count() as n`, 2, 5, 2},
-				{"freetext_suffix_wildcard", `source=logs *rialization_fail* | stats count() as n`, 1, 6, 1},
-				{"field_wildcard", `source=logs body=*exhaust* | stats count() as n`, 1, 6, 0},
-				{"not_substring_rules_out", `source=logs | where not like(body, '%eadloc%') | stats count() as n`, blockRows*numBlocks - 1, 0, 0},
-				{"or_substrings", `source=logs | where like(body, '%eadloc%') or like(detail, '%rializ%') | stats count() as n`, 2, 5, 0},
+				{"freetext_mid_wildcard", `source=logs *eadloc* | stats count() as n`, 2, 5, 2, false},
+				{"freetext_suffix_wildcard", `source=logs *rialization_fail* | stats count() as n`, 1, 6, 1, true},
+				{"field_wildcard", `source=logs body=*exhaust* | stats count() as n`, 1, 6, 0, false},
+				{"not_substring_rules_out", `source=logs | where not like(body, '%eadloc%') | stats count() as n`, blockRows*numBlocks - 1, 0, 0, false},
+				{"or_substrings", `source=logs | where like(body, '%eadloc%') or like(detail, '%rializ%') | stats count() as n`, 2, 5, 0, false},
 			}
 
 			for _, tc := range cases {
@@ -158,8 +166,11 @@ func TestSubstringPruningEndToEnd(t *testing.T) {
 						t.Errorf("RowsMatched = %d, want %d (stats=%+v)", st.RowsMatched, tc.wantRows, st)
 					}
 					if noNgram {
-						if st.SkippedByToken != 0 && !strings.Contains(tc.name, "shared_svc") {
+						if !tc.allowNoNgramPrn && st.SkippedByToken != 0 {
 							t.Errorf("NoNgramFilter unexpectedly skipped %d blocks on %s", st.SkippedByToken, tc.name)
+						}
+						if tc.allowNoNgramPrn && st.SkippedByToken < tc.minSkipBlk {
+							t.Errorf("NoNgramFilter SkippedByToken = %d, want >= %d on %s", st.SkippedByToken, tc.minSkipBlk, tc.name)
 						}
 
 						return
