@@ -340,6 +340,7 @@ func Open(cfg Config) (*DB, error) {
 		UploadFile:         uploadFileFn,
 		MinPendingWALSeq:   db.walTracker.MinPending,
 		IsPendingWALSeq:    db.walTracker.IsPending,
+		OnWALSeqBuffered:   db.walTracker.Complete,
 		Logger:             cfg.Logger,
 		OnDamagedIndex: func(name string, err error) {
 			cfg.Logger.Error("index unavailable at startup", "index", name, "error", err)

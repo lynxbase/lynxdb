@@ -84,6 +84,9 @@ type Config struct {
 	// IsPendingWALSeq, when set, reports whether seq for index is still in
 	// flight between WAL commit and shard append.
 	IsPendingWALSeq func(index string, seq uint64) bool
+	// OnWALSeqBuffered, when set, is called under the append shard lock once
+	// the final piece of seq is buffered in index's store.
+	OnWALSeqBuffered func(index string, seq uint64)
 }
 
 // ErrClosed reports the use of a database after Close.
@@ -479,6 +482,11 @@ func (db *DB) openAt(index, dirName string) (*colstore.Store, Settings, error) {
 		idxName := index
 		isFn := db.cfg.IsPendingWALSeq
 		opts.IsPendingWALSeq = func(seq uint64) bool { return isFn(idxName, seq) }
+	}
+	if db.cfg.OnWALSeqBuffered != nil {
+		idxName := index
+		bufFn := db.cfg.OnWALSeqBuffered
+		opts.OnWALSeqBuffered = func(seq uint64) { bufFn(idxName, seq) }
 	}
 	if db.cfg.ColdLocalDir != "" {
 		opts.ColdDir = db.coldIndexDir(settings.IndexID)

@@ -157,6 +157,10 @@ type StoreOptions struct {
 	// IsPendingWALSeq, when set, reports whether a specific WAL sequence number
 	// for this store is still in flight between WAL commit and shard append.
 	IsPendingWALSeq func(seq uint64) bool
+	// OnWALSeqBuffered, when set, is invoked under the append shard lock once
+	// the final piece of a WAL sequence has been buffered into the shard so the
+	// transition from pending-in-WAL to buffered-in-store is atomic with flush take.
+	OnWALSeqBuffered func(seq uint64)
 }
 
 const (
@@ -998,7 +1002,7 @@ func (s *Store) AppendBatchWithSeq(ctx context.Context, src *shred.Batch, since 
 				return done, err
 			}
 		}
-		taken := s.appendBatchPiece(src, pos, end, cutoff, pieceBytes, cost, walSeq)
+		taken := s.appendBatchPiece(src, pos, end, cutoff, pieceBytes, cost, walSeq, walSeq != 0 && end == rows)
 		done.Rows += taken.Rows
 		done.Expired += taken.Expired
 		pos = end
@@ -1046,7 +1050,7 @@ func effectiveBatchBytes(src *shred.Batch) int {
 	return max(src.Rows, est)
 }
 
-func (s *Store) appendBatchPiece(src *shred.Batch, from, to int, cutoff int64, pieceBytes int, cost int64, walSeq uint64) Appended {
+func (s *Store) appendBatchPiece(src *shred.Batch, from, to int, cutoff int64, pieceBytes int, cost int64, walSeq uint64, finalWALPiece bool) Appended {
 	sh := s.acquireShard()
 	defer sh.mu.Unlock()
 	if sh.batch == nil {
@@ -1104,6 +1108,9 @@ func (s *Store) appendBatchPiece(src *shred.Batch, from, to int, cutoff int64, p
 		s.appended.Add(1)
 	} else if cost > 0 {
 		s.opts.IngestBudget.Release(cost)
+	}
+	if finalWALPiece && s.opts.OnWALSeqBuffered != nil {
+		s.opts.OnWALSeqBuffered(walSeq)
 	}
 
 	return Appended{Rows: added, Expired: expired}
@@ -1186,7 +1193,7 @@ func (s *Store) AppendRowsWithSeq(ctx context.Context, lines []byte, at int64, i
 				return done, err
 			}
 		}
-		taken := s.appendPieceWithSeq(piece, at, how, cost, walSeq)
+		taken := s.appendPieceWithSeq(piece, at, how, cost, walSeq, walSeq != 0 && len(piece) == len(lines))
 		done.Rows += taken.Rows
 		done.Rejected += taken.Rejected
 		done.Expired += taken.Expired
@@ -1362,10 +1369,10 @@ func (s *Store) makeRoom(ctx context.Context) error {
 }
 
 func (s *Store) appendPiece(lines []byte, at int64, in shred.Intake, cost int64) Appended {
-	return s.appendPieceWithSeq(lines, at, in, cost, 0)
+	return s.appendPieceWithSeq(lines, at, in, cost, 0, false)
 }
 
-func (s *Store) appendPieceWithSeq(lines []byte, at int64, in shred.Intake, cost int64, walSeq uint64) Appended {
+func (s *Store) appendPieceWithSeq(lines []byte, at int64, in shred.Intake, cost int64, walSeq uint64, finalWALPiece bool) Appended {
 	sh := s.acquireShard()
 	defer sh.mu.Unlock()
 	if sh.batch == nil {
@@ -1402,6 +1409,9 @@ func (s *Store) appendPieceWithSeq(lines []byte, at int64, in shred.Intake, cost
 		}
 	} else if cost > 0 {
 		s.opts.IngestBudget.Release(cost)
+	}
+	if finalWALPiece && s.opts.OnWALSeqBuffered != nil {
+		s.opts.OnWALSeqBuffered(walSeq)
 	}
 	s.buffered.Add(int64(len(lines)))
 	s.appended.Add(1)
