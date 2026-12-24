@@ -1273,7 +1273,7 @@ func decodePayloadTail(r *payloadReader, arena *stringArena, rec *DeltaRecord) e
 				return fmt.Errorf("%w: truncated extension %d", ErrCorrupt, i)
 			}
 			switch tag {
-			case ExtTagLoadLedgerEntry, ExtTagDeleteMeta:
+			case ExtTagLoadLedgerEntry, ExtTagDeleteMeta, ExtTagWALCommittedSeqs:
 				cp := make([]byte, len(val))
 				copy(cp, val)
 				exts = append(exts, Extension{Tag: tag, Value: cp})
