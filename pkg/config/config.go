@@ -56,6 +56,12 @@ type TLSConfig struct {
 type AuthConfig struct {
 	// Enabled turns on API key authentication.
 	Enabled bool `yaml:"enabled" json:"enabled"`
+	// RootKey supplies the initial root API key directly instead of generating
+	// one on first start. Redacted by Config.Redacted() and config displays.
+	RootKey string `yaml:"root_key" json:"root_key,omitempty"`
+	// RootKeyFile is the path to a file containing the initial root API key
+	// (a single trailing newline is ignored). Mutually exclusive with RootKey.
+	RootKeyFile string `yaml:"root_key_file" json:"root_key_file,omitempty"`
 }
 
 // Profile holds connection parameters for a named server.
@@ -225,11 +231,16 @@ type ObjectStoreConfig struct {
 
 // Redacted returns a copy of c with non-empty secrets masked for CLI or REST output.
 func (c *Config) Redacted() *Config {
-	if c == nil || c.Storage.ObjectStore.SecretAccessKey == "" {
+	if c == nil || (c.Storage.ObjectStore.SecretAccessKey == "" && c.Auth.RootKey == "") {
 		return c
 	}
 	cp := *c
-	cp.Storage.ObjectStore.SecretAccessKey = RedactedSecret
+	if cp.Storage.ObjectStore.SecretAccessKey != "" {
+		cp.Storage.ObjectStore.SecretAccessKey = RedactedSecret
+	}
+	if cp.Auth.RootKey != "" {
+		cp.Auth.RootKey = RedactedSecret
+	}
 
 	return &cp
 }

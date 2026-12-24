@@ -1419,6 +1419,34 @@ var envBindings = []envBinding{
 			return nil
 		},
 		func(c *Config) string { return strconv.FormatBool(c.Auth.Enabled) }},
+	{LYNXDB_ROOT_KEY, "auth.root_key",
+		func(c *Config, v string) error {
+			c.Auth.RootKey = v
+
+			return nil
+		},
+		func(c *Config) string { return redactSecret(c.Auth.RootKey) }},
+	{LYNXDB_AUTH_ROOT_KEY, "auth.root_key",
+		func(c *Config, v string) error {
+			c.Auth.RootKey = v
+
+			return nil
+		},
+		func(c *Config) string { return redactSecret(c.Auth.RootKey) }},
+	{LYNXDB_ROOT_KEY_FILE, "auth.root_key_file",
+		func(c *Config, v string) error {
+			c.Auth.RootKeyFile = v
+
+			return nil
+		},
+		func(c *Config) string { return c.Auth.RootKeyFile }},
+	{LYNXDB_AUTH_ROOT_KEY_FILE, "auth.root_key_file",
+		func(c *Config, v string) error {
+			c.Auth.RootKeyFile = v
+
+			return nil
+		},
+		func(c *Config) string { return c.Auth.RootKeyFile }},
 }
 
 func applyEnvOverrides(cfg *Config) ([]Override, []string) {

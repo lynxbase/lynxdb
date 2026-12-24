@@ -6,6 +6,18 @@ const (
 	// LYNXDB_AUTH_ENABLED is the enable or disable API key authentication.
 	// YAML key: auth.enabled. Default: false.
 	LYNXDB_AUTH_ENABLED = "LYNXDB_AUTH_ENABLED"
+	// LYNXDB_AUTH_ROOT_KEY supplies the initial root API key directly.
+	// YAML key: auth.root_key. Default: "".
+	LYNXDB_AUTH_ROOT_KEY = "LYNXDB_AUTH_ROOT_KEY"
+	// LYNXDB_AUTH_ROOT_KEY_FILE is the path to a file containing the initial root API key.
+	// YAML key: auth.root_key_file. Default: "".
+	LYNXDB_AUTH_ROOT_KEY_FILE = "LYNXDB_AUTH_ROOT_KEY_FILE"
+	// LYNXDB_ROOT_KEY is a shorthand alias for LYNXDB_AUTH_ROOT_KEY.
+	// YAML key: auth.root_key. Default: "".
+	LYNXDB_ROOT_KEY = "LYNXDB_ROOT_KEY"
+	// LYNXDB_ROOT_KEY_FILE is a shorthand alias for LYNXDB_AUTH_ROOT_KEY_FILE.
+	// YAML key: auth.root_key_file. Default: "".
+	LYNXDB_ROOT_KEY_FILE = "LYNXDB_ROOT_KEY_FILE"
 	// LYNXDB_CONFIG is the path to the YAML config file (overrides auto-discovery).
 	LYNXDB_CONFIG = "LYNXDB_CONFIG"
 	// LYNXDB_DATA_DIR is the root data directory for persistent storage.
