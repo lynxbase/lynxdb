@@ -188,17 +188,20 @@ func (t *trackingObjStore) totals() (gets, bytesRead, puts, bytesWritten int64) 
 }
 
 func makeMetaHandle(key, firstKey, lastKey string, minT, maxT int64, run uint64, tier int, rows, size uint64) *Handle {
+	var kb *manifest.PartKeyBounds
+	if firstKey != "" || lastKey != "" {
+		kb = &manifest.PartKeyBounds{FirstKey: firstKey, LastKey: lastKey}
+	}
 	return NewLazyHandle(manifest.PartEntry{
-		Key:      key,
-		Location: manifest.LocationS3,
-		Run:      run,
-		Tier:     tier,
-		Rows:     rows,
-		Size:     size,
-		MinTime:  minT,
-		MaxTime:  maxT,
-		FirstKey: firstKey,
-		LastKey:  lastKey,
+		Key:       key,
+		Location:  manifest.LocationS3,
+		Run:       run,
+		Tier:      tier,
+		Rows:      rows,
+		Size:      size,
+		MinTime:   minT,
+		MaxTime:   maxT,
+		KeyBounds: kb,
 	}, nil, nil)
 }
 

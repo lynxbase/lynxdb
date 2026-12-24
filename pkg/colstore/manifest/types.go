@@ -59,14 +59,23 @@ type TailHint struct {
 // PartEntry so pathological multi-kilobyte keys never bloat manifest payloads.
 const MaxPartKeyBoundBytes = 1024
 
+// PartKeyBounds holds the optional encoded sort-key bounds of a part's first
+// and last rows (nil for time-ordered indexes).
+type PartKeyBounds struct {
+	FirstKey string
+	LastKey  string
+}
+
 // PartEntry stores self-describing metadata for one live immutable part so
 // cold nodes populate colstore.Table with 0 .part GETs.
+// Pointer-bearing fields (Key, ETag, KeyBounds) are grouped at the start of
+// the struct to minimize GC pointer-scan prefix (ptrdata).
 type PartEntry struct {
-	PartID    uint64
 	Key       string
 	ETag      string
+	KeyBounds *PartKeyBounds
+	PartID    uint64
 	SHA256    [32]byte
-	Location  Location
 	Size      uint64
 	Run       uint64
 	Tier      int
@@ -76,8 +85,16 @@ type PartEntry struct {
 	MinTime   int64
 	MaxTime   int64
 	Tail      TailHint
-	FirstKey  string
-	LastKey   string
+	Location  Location
+}
+
+// KeyRange returns the optional encoded (FirstKey, LastKey) bounds of e, or
+// empty strings for time-ordered or legacy parts without stored key bounds.
+func (e *PartEntry) KeyRange() (firstKey, lastKey string) {
+	if e.KeyBounds == nil {
+		return "", ""
+	}
+	return e.KeyBounds.FirstKey, e.KeyBounds.LastKey
 }
 
 // RetiredEntry tracks a part removed from the live table while waiting for

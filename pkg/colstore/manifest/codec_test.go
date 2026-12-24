@@ -325,8 +325,10 @@ func TestLXMFCodecPartKeyBoundsRoundTrip(t *testing.T) {
 			for i := range parts {
 				p := makeTestPartEntry(i)
 				if i%3 != 0 {
-					p.FirstKey = fmt.Sprintf("\x04svc-%03d\x00\x00", i)
-					p.LastKey = fmt.Sprintf("\x04svc-%03d-z\x00\x00", i)
+					p.KeyBounds = &PartKeyBounds{
+						FirstKey: fmt.Sprintf("\x04svc-%03d\x00\x00", i),
+						LastKey:  fmt.Sprintf("\x04svc-%03d-z\x00\x00", i),
+					}
 				}
 				parts[i] = p
 			}

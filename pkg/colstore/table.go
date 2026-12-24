@@ -24,6 +24,10 @@ type Handle struct {
 	PartMeta
 	// Entry holds self-describing LXMF v1 manifest metadata for this part.
 	Entry manifest.PartEntry
+	// firstKey and lastKey cache immutable sort-key bounds flat on Handle so
+	// MetaKeyBounds inlines without pointer indirection or allocations.
+	firstKey string
+	lastKey  string
 	// IndexName optionally identifies the owning index for multi-index degraded-read warnings.
 	IndexName string
 	// Transient marks an ephemeral in-memory part built from unflushed write
@@ -47,10 +51,10 @@ func NewHandle(p *part.Part, release func()) *Handle {
 		h.opened.Store(p)
 		fk, lk := p.KeyRange()
 		if len(fk) > 0 {
-			h.Entry.FirstKey = unsafe.String(unsafe.SliceData(fk), len(fk))
+			h.firstKey = unsafe.String(unsafe.SliceData(fk), len(fk))
 		}
 		if len(lk) > 0 {
-			h.Entry.LastKey = unsafe.String(unsafe.SliceData(lk), len(lk))
+			h.lastKey = unsafe.String(unsafe.SliceData(lk), len(lk))
 		}
 	}
 
@@ -61,6 +65,7 @@ func NewHandle(p *part.Part, release func()) *Handle {
 // metadata with 0 .part GETs at boot. openFn is invoked at most once when a
 // query actually selects this part and calls EnsureOpen.
 func NewLazyHandle(entry manifest.PartEntry, openFn func(ctx context.Context) (*part.Part, error), release func()) *Handle {
+	fk, lk := entry.KeyRange()
 	return &Handle{
 		PartMeta: PartMeta{
 			Run:       entry.Run,
@@ -68,6 +73,8 @@ func NewLazyHandle(entry manifest.PartEntry, openFn func(ctx context.Context) (*
 			Partition: entry.Partition,
 		},
 		Entry:    entry,
+		firstKey: fk,
+		lastKey:  lk,
 		lazyOpen: openFn,
 		release:  release,
 	}
@@ -132,7 +139,7 @@ func (h *Handle) MetaTimeBounds() (minTime, maxTime int64) {
 // MetaKeyBounds returns the encoded (FirstKey, LastKey) sort-key bounds from
 // immutable Handle metadata without triggering lazy remote I/O or allocating.
 func (h *Handle) MetaKeyBounds() (firstKey, lastKey string) {
-	return h.Entry.FirstKey, h.Entry.LastKey
+	return h.firstKey, h.lastKey
 }
 
 // MetaBounds returns the conservative inclusive (FirstBound, LastBound) of h
@@ -142,11 +149,11 @@ func (h *Handle) MetaBounds() (lo, hi part.Bound) {
 		return p.FirstBound(), p.LastBound()
 	}
 	var fk, lk []byte
-	if len(h.Entry.FirstKey) > 0 {
-		fk = []byte(h.Entry.FirstKey)
+	if len(h.firstKey) > 0 {
+		fk = []byte(h.firstKey)
 	}
-	if len(h.Entry.LastKey) > 0 {
-		lk = []byte(h.Entry.LastKey)
+	if len(h.lastKey) > 0 {
+		lk = []byte(h.lastKey)
 	}
 	return part.Bound{Key: fk, Time: h.Entry.MinTime, HasTime: true},
 		part.Bound{Key: lk, Time: h.Entry.MaxTime, HasTime: true}

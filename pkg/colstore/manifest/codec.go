@@ -248,7 +248,7 @@ func EncodeRecordWithPool(dst []byte, rec *DeltaRecord, compress bool, pool *mem
 		flags |= FlagColumnarPayload
 	}
 
-	estRaw := estimatePayloadSize(rec)
+	estRaw, hasKeyBounds, keyBoundsLen := estimatePayloadSize(rec)
 	if !compress {
 		start := len(dst)
 		need := start + HeaderSize + estRaw + TrailerSize
@@ -259,7 +259,7 @@ func EncodeRecordWithPool(dst []byte, rec *DeltaRecord, compress bool, pool *mem
 		}
 		dst = append(dst, make([]byte, HeaderSize)...)
 		payloadStart := len(dst)
-		dst = appendPayloadRowMajor(dst, rec)
+		dst = appendPayloadRowMajor(dst, rec, hasKeyBounds, keyBoundsLen)
 		payloadLen := len(dst) - payloadStart
 		if payloadLen > maxPayloadBytes {
 			return nil, fmt.Errorf("%w: payload length %d exceeds limit", ErrCorrupt, payloadLen)
@@ -285,9 +285,9 @@ func EncodeRecordWithPool(dst []byte, rec *DeltaRecord, compress bool, pool *mem
 		raw = make([]byte, 0, estRaw)
 	}
 	if columnar {
-		raw = appendPayloadColumnar(raw, rec)
+		raw = appendPayloadColumnar(raw, rec, hasKeyBounds, keyBoundsLen)
 	} else {
-		raw = appendPayloadRowMajor(raw, rec)
+		raw = appendPayloadRowMajor(raw, rec, hasKeyBounds, keyBoundsLen)
 	}
 	if len(raw) > maxPayloadBytes {
 		putScratch(rawHolder, raw)
@@ -327,13 +327,24 @@ func putScratch(holder *[]byte, buf []byte) {
 	}
 }
 
-func estimatePayloadSize(rec *DeltaRecord) int {
+func estimatePayloadSize(rec *DeltaRecord) (size int, hasKeyBounds bool, keyBoundsLen int) {
 	n := 32
 	for i := range rec.Add {
-		n += 76 + len(rec.Add[i].Key) + len(rec.Add[i].ETag)
-		if len(rec.Add[i].FirstKey) > 0 || len(rec.Add[i].LastKey) > 0 {
-			n += 8 + len(rec.Add[i].FirstKey) + len(rec.Add[i].LastKey)
+		p := &rec.Add[i]
+		n += 76 + len(p.Key) + len(p.ETag)
+		if kb := p.KeyBounds; kb != nil && (len(kb.FirstKey) > 0 || len(kb.LastKey) > 0) {
+			hasKeyBounds = true
 		}
+	}
+	if hasKeyBounds {
+		for i := range rec.Add {
+			var fkLen, lkLen int
+			if kb := rec.Add[i].KeyBounds; kb != nil {
+				fkLen, lkLen = len(kb.FirstKey), len(kb.LastKey)
+			}
+			keyBoundsLen += uvarintSize(uint64(fkLen)) + fkLen + uvarintSize(uint64(lkLen)) + lkLen
+		}
+		n += 12 + keyBoundsLen
 	}
 	for i := range rec.Remove {
 		n += 24 + len(rec.Remove[i].Key)
@@ -348,7 +359,7 @@ func estimatePayloadSize(rec *DeltaRecord) int {
 		n += 12 + len(rec.Extensions[i].Value)
 	}
 
-	return n
+	return n, hasKeyBounds, keyBoundsLen
 }
 
 func writeHeader(hdr []byte, rec *DeltaRecord, flags uint16, payloadLen uint32) {
@@ -369,7 +380,7 @@ func writeHeader(hdr []byte, rec *DeltaRecord, flags uint16, payloadLen uint32) 
 	binary.LittleEndian.PutUint32(hdr[offHeaderCRC:], crc32.Checksum(hdr[:offHeaderCRC], castagnoli))
 }
 
-func appendPayloadRowMajor(dst []byte, rec *DeltaRecord) []byte {
+func appendPayloadRowMajor(dst []byte, rec *DeltaRecord, hasKeyBounds bool, keyBoundsLen int) []byte {
 	dst = binary.AppendUvarint(dst, uint64(len(rec.Add)))
 	for i := range rec.Add {
 		p := &rec.Add[i]
@@ -394,13 +405,13 @@ func appendPayloadRowMajor(dst []byte, rec *DeltaRecord) []byte {
 		dst = binary.AppendUvarint(dst, p.Tail.DirsLen)
 	}
 
-	return appendPayloadTail(dst, rec)
+	return appendPayloadTail(dst, rec, hasKeyBounds, keyBoundsLen)
 }
 
 // appendPayloadColumnar encodes Add in field-grouped SoA order with common key
 // prefix factoring, compact SHA256 presence bitmap, and delta-encoded monotonic
 // integers so Zstd Huffman tables stay pure per field.
-func appendPayloadColumnar(dst []byte, rec *DeltaRecord) []byte {
+func appendPayloadColumnar(dst []byte, rec *DeltaRecord, hasKeyBounds bool, keyBoundsLen int) []byte {
 	parts := rec.Add
 	n := len(parts)
 	dst = binary.AppendUvarint(dst, uint64(n))
@@ -547,7 +558,7 @@ func appendPayloadColumnar(dst []byte, rec *DeltaRecord) []byte {
 		}
 	}
 
-	return appendPayloadTail(dst, rec)
+	return appendPayloadTail(dst, rec, hasKeyBounds, keyBoundsLen)
 }
 
 func commonKeyPrefix(parts []PartEntry) string {
@@ -569,7 +580,7 @@ func commonKeyPrefix(parts []PartEntry) string {
 	return prefix
 }
 
-func appendPayloadTail(dst []byte, rec *DeltaRecord) []byte {
+func appendPayloadTail(dst []byte, rec *DeltaRecord, hasKeyBounds bool, keyBoundsLen int) []byte {
 	dst = binary.AppendUvarint(dst, uint64(len(rec.Remove)))
 	for i := range rec.Remove {
 		dst = appendRetiredEntry(dst, &rec.Remove[i])
@@ -584,17 +595,6 @@ func appendPayloadTail(dst []byte, rec *DeltaRecord) []byte {
 	for _, k := range rec.PurgedGCKeys {
 		dst = binary.AppendUvarint(dst, uint64(len(k)))
 		dst = append(dst, k...)
-	}
-
-	hasKeyBounds := false
-	var keyBoundsLen int
-	for i := range rec.Add {
-		fkLen := len(rec.Add[i].FirstKey)
-		lkLen := len(rec.Add[i].LastKey)
-		if fkLen > 0 || lkLen > 0 {
-			hasKeyBounds = true
-		}
-		keyBoundsLen += uvarintSize(uint64(fkLen)) + fkLen + uvarintSize(uint64(lkLen)) + lkLen
 	}
 
 	extCount := len(rec.Extensions)
@@ -612,8 +612,10 @@ func appendPayloadTail(dst []byte, rec *DeltaRecord) []byte {
 		dst = binary.AppendUvarint(dst, ExtTagPartKeyBounds)
 		dst = binary.AppendUvarint(dst, uint64(keyBoundsLen))
 		for i := range rec.Add {
-			fk := rec.Add[i].FirstKey
-			lk := rec.Add[i].LastKey
+			var fk, lk string
+			if kb := rec.Add[i].KeyBounds; kb != nil {
+				fk, lk = kb.FirstKey, kb.LastKey
+			}
 			dst = binary.AppendUvarint(dst, uint64(len(fk)))
 			dst = append(dst, fk...)
 			dst = binary.AppendUvarint(dst, uint64(len(lk)))
@@ -1299,6 +1301,7 @@ func decodePayloadTail(r *payloadReader, arena *stringArena, rec *DeltaRecord) e
 
 func decodePartKeyBounds(val []byte, arena *stringArena, added []PartEntry) error {
 	kr := payloadReader{buf: val}
+	var slab []PartKeyBounds
 	for i := range added {
 		fkLen := kr.uvarint()
 		fk := kr.readBytes(fkLen)
@@ -1307,11 +1310,15 @@ func decodePartKeyBounds(val []byte, arena *stringArena, added []PartEntry) erro
 		if kr.bad {
 			return fmt.Errorf("%w: truncated part key bounds at %d", ErrCorrupt, i)
 		}
-		if len(fk) > 0 {
-			added[i].FirstKey = arena.clone(fk)
-		}
-		if len(lk) > 0 {
-			added[i].LastKey = arena.clone(lk)
+		if len(fk) > 0 || len(lk) > 0 {
+			if slab == nil {
+				slab = make([]PartKeyBounds, len(added))
+			}
+			slab[i] = PartKeyBounds{
+				FirstKey: arena.clone(fk),
+				LastKey:  arena.clone(lk),
+			}
+			added[i].KeyBounds = &slab[i]
 		}
 	}
 	if len(kr.buf) != 0 {

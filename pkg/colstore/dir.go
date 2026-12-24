@@ -873,11 +873,13 @@ func buildPartEntry(name string, loc manifest.Location, meta PartMeta, p *part.P
 	id, _ := partID(name)
 	th := p.TailHint()
 	firstKey, lastKey := p.KeyRange()
-	var fk, lk string
+	var kb *manifest.PartKeyBounds
 	if len(firstKey) > 0 && len(lastKey) > 0 &&
 		len(firstKey) <= manifest.MaxPartKeyBoundBytes && len(lastKey) <= manifest.MaxPartKeyBoundBytes {
-		fk = string(firstKey)
-		lk = string(lastKey)
+		kb = &manifest.PartKeyBounds{
+			FirstKey: string(firstKey),
+			LastKey:  string(lastKey),
+		}
 	}
 
 	return manifest.PartEntry{
@@ -898,8 +900,7 @@ func buildPartEntry(name string, loc manifest.Location, meta PartMeta, p *part.P
 			DirsOff:   p.DirsOff(),
 			DirsLen:   p.DirsLen(),
 		},
-		FirstKey: fk,
-		LastKey:  lk,
+		KeyBounds: kb,
 	}
 }
 
