@@ -38,6 +38,10 @@ var rules = [...]rule{
 	{"prune-scan", pruneScan},
 	{"time-range-to-scan", timeRangeToScan},
 	{"sort-limit-to-topn", sortLimitToTopN},
+	{"push-topn-below-union", pushTopNBelowUnion},
+	{"push-limit-below-union", pushLimitBelowUnion},
+	{"push-project-below-union", pushProjectBelowUnion},
+	{"push-agg-below-union", pushAggBelowUnion},
 	{"limit-into-scan", limitIntoScan},
 }
 
