@@ -98,6 +98,11 @@ type Server struct {
 	loadS3Factory          load.S3ClientFactory
 	beforeQuery            func(*query.Compiled) // tests can inject a fault into a private plan
 	beforeSubmit           func(*compiledQuery)  // tests can inspect or exercise per-query options
+
+	lakeJobsMu       sync.RWMutex
+	lakeJobs         map[string]*lakeIndexJob
+	lakeJobsWG       sync.WaitGroup
+	lakeStoreFactory func(ctx context.Context, req LakeIndexRequest) (sourceStore, indexStore objstore.Store, cleanup func(), err error)
 }
 
 // Config configures the API server.
@@ -340,6 +345,7 @@ func PrepareServerWithOptions(cfg Config, opts ...ServerOption) (*Server, error)
 		shutdownTimeout: defaultShutdownTimeout(cfg.HTTP.ShutdownTimeout),
 		tlsConfig:       cfg.TLSConfig,
 		splunkAckStore:  splunkhec.NewAckStore(10000),
+		lakeJobs:        make(map[string]*lakeIndexJob),
 		levelVar:        cfg.LevelVar,
 		logger:          cfg.Logger,
 	}
@@ -533,6 +539,9 @@ func PrepareServerWithOptions(cfg Config, opts ...ServerOption) (*Server, error)
 	mux.HandleFunc("GET /api/v1/query/jobs/{id}", s.handleGetJob)
 	mux.HandleFunc("DELETE /api/v1/query/jobs/{id}", s.handleCancelJob)
 	mux.HandleFunc("GET /api/v1/query/jobs", s.handleListJobs)
+
+	// External Parquet/Iceberg lake indexing.
+	mux.HandleFunc("POST /api/v1/lake/index", s.handleLakeIndex)
 
 	mux.HandleFunc("GET /api/v1/indexes", s.handleListIndexes)
 	mux.HandleFunc("GET /api/v1/indexes/{index}", s.handleGetIndex)
@@ -1063,6 +1072,7 @@ func (s *Server) shutdown() {
 	close(s.stopping)
 	s.requestMu.Unlock()
 	s.stopReceivers()
+	s.cancelLakeJobs()
 
 	timeout := s.currentShutdownTimeout()
 	s.logger.Info("shutting down: draining in-flight requests", "timeout", timeout)

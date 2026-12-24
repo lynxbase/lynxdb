@@ -67,7 +67,17 @@ func (s *Server) handleGetJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	job, ok := s.db.Job(jobID)
-	if !ok || job.PolicyID != requestPolicy(r).ID() {
+	if !ok {
+		if ljob, lok := s.getLakeJob(jobID); lok && ljob.policyID == requestPolicy(r).ID() {
+			s.respondLakeJob(w, ljob)
+
+			return
+		}
+		respondError(w, ErrCodeNotFound, http.StatusNotFound, "job not found")
+
+		return
+	}
+	if job.PolicyID != requestPolicy(r).ID() {
 		respondError(w, ErrCodeNotFound, http.StatusNotFound, "job not found")
 
 		return
@@ -126,6 +136,11 @@ func (s *Server) handleCancelJob(w http.ResponseWriter, r *http.Request) {
 	}
 	job, ok := s.db.Job(jobID)
 	if !ok {
+		if ljob, lok := s.getLakeJob(jobID); lok {
+			s.handleCancelLakeJob(w, r, ljob)
+
+			return
+		}
 		respondError(w, ErrCodeNotFound, http.StatusNotFound, "job not found")
 		return
 	}
@@ -195,5 +210,6 @@ func (s *Server) handleListJobs(w http.ResponseWriter, r *http.Request) {
 		}
 		entries = append(entries, entry)
 	}
+	entries = append(entries, s.listLakeJobEntries(policy.ID(), state)...)
 	respondData(w, http.StatusOK, map[string]interface{}{"jobs": entries})
 }

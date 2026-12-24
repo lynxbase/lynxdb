@@ -12,6 +12,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/buildinfo"
 	"github.com/lynxbase/lynxdb/pkg/colstore"
 	"github.com/lynxbase/lynxdb/pkg/database"
+	"github.com/lynxbase/lynxdb/pkg/lake/indexer"
 	"github.com/lynxbase/lynxdb/pkg/mem"
 	"github.com/lynxbase/lynxdb/pkg/panicerr"
 )
@@ -73,6 +74,11 @@ type PrometheusMetrics struct {
 	restoresTotal     *prometheus.CounterVec
 	restoreBytesTotal prometheus.Counter
 	restoreDuration   prometheus.Histogram
+
+	lakeIndexFilesTotal        *prometheus.CounterVec
+	lakeIndexSourceBytesTotal  prometheus.Counter
+	lakeIndexSidecarBytesTotal prometheus.Counter
+	lakeIndexDurationSeconds   prometheus.Histogram
 }
 
 // NewPrometheusMetrics creates and registers all LynxDB Prometheus metrics.
@@ -294,6 +300,23 @@ func NewPrometheusMetrics() *PrometheusMetrics {
 			Help:    "Wall time of online restore operations.",
 			Buckets: prometheus.ExponentialBuckets(0.05, 2, 16),
 		}),
+		lakeIndexFilesTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "lynxdb_lake_index_files_total",
+			Help: "Total external lake Parquet files processed by result.",
+		}, []string{"result"}),
+		lakeIndexSourceBytesTotal: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "lynxdb_lake_index_source_bytes_total",
+			Help: "Total source Parquet bytes indexed into .lxidx sidecars.",
+		}),
+		lakeIndexSidecarBytesTotal: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "lynxdb_lake_index_sidecar_bytes_total",
+			Help: "Total .lxidx sidecar bytes produced by lake indexing.",
+		}),
+		lakeIndexDurationSeconds: prometheus.NewHistogram(prometheus.HistogramOpts{
+			Name:    "lynxdb_lake_index_duration_seconds",
+			Help:    "Wall time to index one external lake Parquet file into a .lxidx sidecar.",
+			Buckets: prometheus.ExponentialBuckets(0.01, 2, 16),
+		}),
 	}
 
 	reg.MustRegister(
@@ -353,9 +376,31 @@ func NewPrometheusMetrics() *PrometheusMetrics {
 		pm.restoresTotal,
 		pm.restoreBytesTotal,
 		pm.restoreDuration,
+		pm.lakeIndexFilesTotal,
+		pm.lakeIndexSourceBytesTotal,
+		pm.lakeIndexSidecarBytesTotal,
+		pm.lakeIndexDurationSeconds,
 	)
 
 	return pm
+}
+
+// ObserveFile implements indexer.MetricsObserver to record per-file lake
+// indexing outcomes, bytes, and latency.
+func (pm *PrometheusMetrics) ObserveFile(result indexer.FileResult, sourceBytes, sidecarBytes int64, duration time.Duration) {
+	if pm == nil {
+		return
+	}
+	pm.lakeIndexFilesTotal.WithLabelValues(string(result)).Inc()
+	if result == indexer.ResultIndexed || result == indexer.ResultRaced412 {
+		if sourceBytes > 0 {
+			pm.lakeIndexSourceBytesTotal.Add(float64(sourceBytes))
+		}
+		if sidecarBytes > 0 {
+			pm.lakeIndexSidecarBytesTotal.Add(float64(sidecarBytes))
+		}
+		pm.lakeIndexDurationSeconds.Observe(duration.Seconds())
+	}
 }
 
 // ObserveFlush records a committed buffer flush.
