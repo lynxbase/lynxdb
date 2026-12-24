@@ -122,6 +122,16 @@ type StoreOptions struct {
 	// merged into one run, and again once rows that came later make up an
 	// eighth of it.
 	Partition time.Duration
+	// ColdRecompactRatio triggers range-scoped cold re-compaction when delta
+	// rows exceed this fraction of a cold base run's rows; zero means 0.125.
+	ColdRecompactRatio float64
+	// ColdRecompactMaxDeltas triggers range-scoped cold re-compaction when a
+	// cold partition accumulates more than this many delta runs; zero means 8.
+	ColdRecompactMaxDeltas int
+	// ColdRecompactAfter triggers range-scoped cold re-compaction after this
+	// much quiet time since the last arrival on a cold partition; zero means
+	// 24h, and a negative value disables the quiet-time trigger.
+	ColdRecompactAfter time.Duration
 	// Part sets how parts are encoded; its ordering fields are overridden.
 	// Text is stored at its smallest unless ValueSlack is set: on a volume
 	// bound by throughput the bytes decide how long a scan of cold text

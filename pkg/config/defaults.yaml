@@ -29,6 +29,9 @@
 #   move_factor: 0.2                # Free-space headroom fraction for hot_max_bytes (0.0 <= move_factor < 1.0)
 #   staging_max_bytes: 100gb        # Max local NVMe staging backlog during S3 outages in s3_primary mode
 #   tier_bandwidth_limit: 0         # Optional copy throughput limit in bytes/sec during partition moves (0 = unlimited)
+#   cold_recompact_ratio: 0.125     # Trigger cold range re-compaction when delta rows exceed this fraction of cold rows
+#   cold_recompact_max_deltas: 8    # Trigger cold range re-compaction above this many delta runs in a cold partition
+#   cold_recompact_after: 24h       # Coalesce late stragglers into cold partitions after this much quiet time
 #   partition: 24h                   # Span of time whose events are kept apart
 #   flush_interval: 0s               # Longest wait before ingested events are written (0 = store default)
 #   time_fields: [_time, timestamp, "@timestamp", time, ts]  # Fields that set the event time, in order

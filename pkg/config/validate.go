@@ -134,6 +134,15 @@ func (s *StorageConfig) validate(dataDir string, queryTimeout time.Duration) err
 	if s.TierBandwidthLimit < 0 {
 		return validationErr("storage", "tier_bandwidth_limit", s.TierBandwidthLimit.String(), "must not be negative")
 	}
+	if math.IsNaN(s.ColdRecompactRatio) || math.IsInf(s.ColdRecompactRatio, 0) || s.ColdRecompactRatio < 0 || s.ColdRecompactRatio > 1 {
+		return validationErr("storage", "cold_recompact_ratio", fmt.Sprintf("%g", s.ColdRecompactRatio), "must be >= 0 and <= 1")
+	}
+	if s.ColdRecompactMaxDeltas < 0 {
+		return validationErr("storage", "cold_recompact_max_deltas", fmt.Sprintf("%d", s.ColdRecompactMaxDeltas), "must not be negative")
+	}
+	if s.ColdRecompactAfter < 0 {
+		return validationErr("storage", "cold_recompact_after", s.ColdRecompactAfter.String(), "must not be negative")
+	}
 	if coldDir := strings.TrimSpace(s.ColdLocalDir); coldDir != "" && strings.TrimSpace(dataDir) != "" {
 		if pathsOverlap(dataDir, coldDir) {
 			return validationErr("storage", "cold_local_dir", s.ColdLocalDir, "must not overlap or nest with data_dir")

@@ -109,3 +109,51 @@ func TestColdLocalEnvLoading(t *testing.T) {
 		t.Fatalf("TierBandwidthLimit = %v, want 50mb", cfg.Storage.TierBandwidthLimit)
 	}
 }
+
+func TestColdRecompactConfigValidationAndEnv(t *testing.T) {
+	cfg := DefaultConfig()
+	if cfg.Storage.ColdRecompactRatio != 0.125 {
+		t.Fatalf("default ColdRecompactRatio = %g, want 0.125", cfg.Storage.ColdRecompactRatio)
+	}
+	if cfg.Storage.ColdRecompactMaxDeltas != 8 {
+		t.Fatalf("default ColdRecompactMaxDeltas = %d, want 8", cfg.Storage.ColdRecompactMaxDeltas)
+	}
+	if cfg.Storage.ColdRecompactAfter != Duration(24*time.Hour) {
+		t.Fatalf("default ColdRecompactAfter = %v, want 24h", cfg.Storage.ColdRecompactAfter)
+	}
+
+	for _, tc := range []struct {
+		name string
+		mut  func(c *Config)
+	}{
+		{"negative ratio", func(c *Config) { c.Storage.ColdRecompactRatio = -0.01 }},
+		{"ratio > 1", func(c *Config) { c.Storage.ColdRecompactRatio = 1.01 }},
+		{"negative max_deltas", func(c *Config) { c.Storage.ColdRecompactMaxDeltas = -1 }},
+		{"negative after", func(c *Config) { c.Storage.ColdRecompactAfter = Duration(-time.Second) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := DefaultConfig()
+			tc.mut(c)
+			if err := c.Validate(); err == nil {
+				t.Fatalf("expected validation error for %s", tc.name)
+			}
+		})
+	}
+
+	t.Setenv(LYNXDB_STORAGE_COLD_RECOMPACT_RATIO, "0.25")
+	t.Setenv(LYNXDB_STORAGE_COLD_RECOMPACT_MAX_DELTAS, "12")
+	t.Setenv(LYNXDB_STORAGE_COLD_RECOMPACT_AFTER, "6h")
+	loaded, _, err := Load("")
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if loaded.Storage.ColdRecompactRatio != 0.25 {
+		t.Fatalf("ColdRecompactRatio = %g, want 0.25", loaded.Storage.ColdRecompactRatio)
+	}
+	if loaded.Storage.ColdRecompactMaxDeltas != 12 {
+		t.Fatalf("ColdRecompactMaxDeltas = %d, want 12", loaded.Storage.ColdRecompactMaxDeltas)
+	}
+	if loaded.Storage.ColdRecompactAfter != Duration(6*time.Hour) {
+		t.Fatalf("ColdRecompactAfter = %v, want 6h", loaded.Storage.ColdRecompactAfter)
+	}
+}

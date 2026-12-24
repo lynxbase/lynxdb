@@ -263,6 +263,39 @@ var envBindings = []envBinding{
 			return nil
 		},
 		func(c *Config) string { return c.Storage.TierBandwidthLimit.String() }},
+	{LYNXDB_STORAGE_COLD_RECOMPACT_RATIO, "storage.cold_recompact_ratio",
+		func(c *Config, v string) error {
+			f, err := strconv.ParseFloat(v, 64)
+			if err != nil {
+				return err
+			}
+			c.Storage.ColdRecompactRatio = f
+
+			return nil
+		},
+		func(c *Config) string { return strconv.FormatFloat(c.Storage.ColdRecompactRatio, 'f', -1, 64) }},
+	{LYNXDB_STORAGE_COLD_RECOMPACT_MAX_DELTAS, "storage.cold_recompact_max_deltas",
+		func(c *Config, v string) error {
+			n, err := strconv.Atoi(v)
+			if err != nil {
+				return err
+			}
+			c.Storage.ColdRecompactMaxDeltas = n
+
+			return nil
+		},
+		func(c *Config) string { return strconv.Itoa(c.Storage.ColdRecompactMaxDeltas) }},
+	{LYNXDB_STORAGE_COLD_RECOMPACT_AFTER, "storage.cold_recompact_after",
+		func(c *Config, v string) error {
+			d, err := ParseDuration(v)
+			if err != nil {
+				return err
+			}
+			c.Storage.ColdRecompactAfter = d
+
+			return nil
+		},
+		func(c *Config) string { return c.Storage.ColdRecompactAfter.String() }},
 	{LYNXDB_STORAGE_PARTITION, "storage.partition",
 		func(c *Config, v string) error {
 			d, err := ParseDuration(v)

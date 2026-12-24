@@ -101,6 +101,15 @@ type Config struct {
 	StagingMaxBytes int64
 	// GCGracePeriod sets the S3 manifest deferred GC grace period (0 = default 1h).
 	GCGracePeriod time.Duration
+	// ColdRecompactRatio triggers range-scoped cold re-compaction when delta rows
+	// exceed this fraction of cold rows (0 = default 0.125).
+	ColdRecompactRatio float64
+	// ColdRecompactMaxDeltas triggers range-scoped cold re-compaction above this
+	// many delta runs in one cold partition (0 = default 8).
+	ColdRecompactMaxDeltas int
+	// ColdRecompactAfter triggers range-scoped cold re-compaction after this
+	// quiet duration on a cold partition (0 = default 24h, negative disables).
+	ColdRecompactAfter time.Duration
 	// StorageIOBudget optionally supplies a shared server-wide tier copy/upload budget.
 	StorageIOBudget *tier.StorageIOBudget
 	// MaxQueryWorkers caps per-query scan parallelism. Zero uses GOMAXPROCS
@@ -310,8 +319,11 @@ func Open(cfg Config) (*DB, error) {
 			MergeMemory:   cfg.MergeMemory,
 			TimeFields:    cfg.TimeFields,
 			SortKey:       cfg.SortKey,
-			Partition:     cfg.Partition,
-			FlushInterval: cfg.FlushInterval,
+			Partition:              cfg.Partition,
+			ColdRecompactRatio:     cfg.ColdRecompactRatio,
+			ColdRecompactMaxDeltas: cfg.ColdRecompactMaxDeltas,
+			ColdRecompactAfter:     cfg.ColdRecompactAfter,
+			FlushInterval:          cfg.FlushInterval,
 			// Merges rewrite flushed runs soon, at the level of merged parts.
 			FlushLevel: part.LevelFastest,
 			Part:       part.Options{Dictionary: cfg.PartDictionary, NoWordIndex: cfg.NoWordIndex, NoNgramFilter: cfg.NoNgramFilter},
