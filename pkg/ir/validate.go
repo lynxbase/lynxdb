@@ -27,6 +27,7 @@ func Validate(p *Plan) error {
 
 type validator struct {
 	errs []error
+	ctes map[string]Schema
 }
 
 func (v *validator) fail(n Node, format string, args ...any) {
@@ -36,6 +37,9 @@ func (v *validator) fail(n Node, format string, args ...any) {
 // node validates n and its inputs and returns the output schema of n; ok
 // is false when n has a nil input somewhere below it.
 func (v *validator) node(n Node) (out Schema, ok bool) {
+	if w, isWith := n.(*With); isWith {
+		return v.validateWith(w)
+	}
 	var nodeBuf [2]Node
 	ins := AppendInputs(nodeBuf[:0], n)
 	var schemaBuf [2]Schema
@@ -63,6 +67,43 @@ func (v *validator) node(n Node) (out Schema, ok bool) {
 	return DeriveSchema(n, schemas...), true
 }
 
+func (v *validator) validateWith(w *With) (Schema, bool) {
+	prev := v.ctes
+	scoped := make(map[string]Schema, len(prev)+len(w.CTEs))
+	for k, s := range prev {
+		scoped[k] = s
+	}
+	v.ctes = scoped
+	defer func() { v.ctes = prev }()
+
+	if len(w.CTEs) == 0 {
+		v.fail(w, "with without CTEs")
+	}
+	seen := make(map[string]bool, len(w.CTEs))
+	for _, cte := range w.CTEs {
+		if cte.Name == "" {
+			v.fail(w, "CTE without a name")
+		} else if seen[cte.Name] {
+			v.fail(w, "duplicate CTE %s", QuoteName(cte.Name))
+		} else {
+			seen[cte.Name] = true
+		}
+		if cte.Plan == nil {
+			v.fail(w, "CTE %s has nil plan", QuoteName(cte.Name))
+			continue
+		}
+		s, _ := v.node(cte.Plan)
+		if cte.Name != "" {
+			scoped[cte.Name] = s
+		}
+	}
+	if w.Body == nil {
+		v.fail(w, "nil input")
+		return Schema{}, false
+	}
+	return v.node(w.Body)
+}
+
 // check validates the operator n itself against its input schemas.
 func (v *validator) check(n Node, in Schema, inputs []Schema) {
 	scalarIn := func(e Expr) { v.expr(n, e, in, false, nil) }
@@ -73,8 +114,17 @@ func (v *validator) check(n Node, in Schema, inputs []Schema) {
 			v.fail(n, "%v", err)
 		}
 	case *Scan:
+		if x.TableFunc != nil && x.TableFunc.Name == "" {
+			v.fail(n, "table function without a name")
+		}
 		for _, e := range x.Prune {
 			v.expr(n, e, x.Out, false, nil)
+		}
+	case *CTERef:
+		if x.Name == "" {
+			v.fail(n, "CTE reference without a name")
+		} else if _, ok := v.ctes[x.Name]; !ok {
+			v.fail(n, "unknown CTE %s", QuoteName(x.Name))
 		}
 	case *Values:
 		for i, r := range x.Rows {
@@ -137,12 +187,33 @@ func (v *validator) check(n Node, in Schema, inputs []Schema) {
 		for _, g := range x.PartitionBy {
 			scalarIn(g.Expr)
 		}
+		for _, k := range x.OrderBy {
+			scalarIn(k.Expr)
+		}
 		names := map[string]bool{}
 		for _, f := range x.Funcs {
 			v.unique(n, names, f.Name)
 			v.agg(n, f.Agg, in, WindowFunc)
 		}
-		if x.Frame.Kind != FramePartition && x.Frame.Kind != FrameRunning {
+		switch x.Frame.Kind {
+		case FramePartition, FrameRunning:
+		case FrameBounds:
+			if x.Frame.Unit != FrameUnitRows && x.Frame.Unit != FrameUnitRange {
+				v.fail(n, "invalid frame unit")
+			}
+			if x.Frame.Start.Kind == BoundUnboundedFollowing {
+				v.fail(n, "frame start cannot be UNBOUNDED FOLLOWING")
+			}
+			if x.Frame.End.Kind == BoundUnboundedPreceding {
+				v.fail(n, "frame end cannot be UNBOUNDED PRECEDING")
+			}
+			if (x.Frame.Start.Kind == BoundPreceding || x.Frame.Start.Kind == BoundFollowing) && x.Frame.Start.Offset < 0 {
+				v.fail(n, "negative frame start offset %d", x.Frame.Start.Offset)
+			}
+			if (x.Frame.End.Kind == BoundPreceding || x.Frame.End.Kind == BoundFollowing) && x.Frame.End.Offset < 0 {
+				v.fail(n, "negative frame end offset %d", x.Frame.End.Offset)
+			}
+		default:
 			v.fail(n, "invalid frame kind")
 		}
 	case *Sort:
@@ -183,6 +254,18 @@ func (v *validator) check(n Node, in Schema, inputs []Schema) {
 		}
 		if x.Cond != nil {
 			both := UnionSchemas(ls, rs)
+			addQualified := func(q string, s Schema) {
+				if q == "" {
+					return
+				}
+				for _, c := range s.Columns {
+					cc := c
+					cc.Name = q + "." + c.Name
+					both.Columns = append(both.Columns, cc)
+				}
+			}
+			addQualified(x.LeftQualifier, ls)
+			addQualified(x.RightQualifier, rs)
 			v.expr(n, x.Cond, both, false, nil)
 			v.boolean(n, x.Cond)
 		}

@@ -227,7 +227,7 @@ func readFrom(in ir.Node, above []ir.Node) []string {
 // absentFrom returns the warnings for the fields of read that none of the
 // indexes of a scan holds, when they hold events.
 func (r *run) absentFrom(scan *ir.Scan, read []string) []string {
-	if len(read) == 0 || (len(scan.Sources) == 1 && strings.HasPrefix(scan.Sources[0].Name, pushedSource)) {
+	if scan.TableFunc != nil || len(read) == 0 || (len(scan.Sources) == 1 && strings.HasPrefix(scan.Sources[0].Name, pushedSource)) {
 		return nil
 	}
 	names, _ := r.sources(scan)
@@ -326,7 +326,7 @@ func (r *run) missingColdWarnings(n ir.Node) ([]string, bool) {
 	)
 	ir.WalkPlan(n, func(node ir.Node) bool {
 		scan, isScan := node.(*ir.Scan)
-		if !isScan || (len(scan.Sources) == 1 && strings.HasPrefix(scan.Sources[0].Name, pushedSource)) {
+		if !isScan || scan.TableFunc != nil || (len(scan.Sources) == 1 && strings.HasPrefix(scan.Sources[0].Name, pushedSource)) {
 			return true
 		}
 		earliest, latest := scan.Time.Resolve(r.opts.Now)

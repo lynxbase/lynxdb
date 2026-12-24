@@ -314,9 +314,47 @@ func registerAggregates() {
 	aggregate("values", 1, x, ArrayOfArg(0), MergeExact, "Array of the distinct non-NULL values in sort order, the first 100 of them.")
 }
 
+func lagLeadResult(args []Type) (Type, error) {
+	if len(args) >= 3 {
+		return Unify(args[0], args[2]), nil
+	}
+	if len(args) >= 1 && args[0].Kind != KindNull {
+		return args[0], nil
+	}
+	return Any, nil
+}
+
 func registerWindow() {
 	windowFn("moving_avg", []Param{p("x", Any)}, Returns(Float), "Mean of the frame's numeric values once the frame holds its full row count, else NULL.")
 	windowFn("weighted_moving_avg", []Param{p("x", Any)}, Returns(Float), "Linearly weighted mean of the frame's values, newest weighted highest, once the frame is full, else NULL.")
+	windowFn("row_number", nil, Returns(Int), "1-based sequential row number within the window partition.")
+	windowFn("rank", nil, Returns(Int), "1-based rank of the current row within the partition, with gaps for ties.")
+	windowFn("dense_rank", nil, Returns(Int), "1-based rank of the current row within the partition, without gaps for ties.")
+	windowFn("ntile", []Param{p("n", Int)}, Returns(Int), "1-based bucket number dividing the ordered partition into n roughly equal tiles.")
+	RegisterFunc(&Func{
+		Name: "lag", Kind: WindowFunc, Category: "window",
+		Params: []Param{p("x", Any), p("offset", Int), p("default", Any)}, MinArgs: 1,
+		Result: lagLeadResult, Nulls: NullAware, OrderSensitive: true,
+		Doc: "Value of x at offset rows (default 1) before the current row in the partition, or default (NULL).",
+	})
+	RegisterFunc(&Func{
+		Name: "lead", Kind: WindowFunc, Category: "window",
+		Params: []Param{p("x", Any), p("offset", Int), p("default", Any)}, MinArgs: 1,
+		Result: lagLeadResult, Nulls: NullAware, OrderSensitive: true,
+		Doc: "Value of x at offset rows (default 1) after the current row in the partition, or default (NULL).",
+	})
+	RegisterFunc(&Func{
+		Name: "first_value", Kind: WindowFunc, Category: "window",
+		Params: []Param{p("x", Any)}, MinArgs: 1,
+		Result: SameAs(0), Nulls: NullAware, OrderSensitive: true,
+		Doc: "Value of x at the first row of the window frame, or NULL when the frame is empty.",
+	})
+	RegisterFunc(&Func{
+		Name: "last_value", Kind: WindowFunc, Category: "window",
+		Params: []Param{p("x", Any)}, MinArgs: 1,
+		Result: SameAs(0), Nulls: NullAware, OrderSensitive: true,
+		Doc: "Value of x at the last row of the window frame, or NULL when the frame is empty.",
+	})
 }
 
 func registerInternal() {

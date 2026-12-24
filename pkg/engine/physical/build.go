@@ -61,6 +61,7 @@ func Build(plan *ir.Plan, opts Options) (pipeline.Iterator, error) {
 type builder struct {
 	opts  Options
 	temps int
+	ctes  map[string]*cteBuffer
 }
 
 func (b *builder) batchSize() int {
@@ -240,6 +241,10 @@ func (b *builder) node(n ir.Node) (pipeline.Iterator, error) {
 			return nil, err
 		}
 		return newBlockingIterator(child, b.batchSize(), combineRows(x.Field)), nil
+	case *ir.With:
+		return b.with(x)
+	case *ir.CTERef:
+		return b.cteRef(x)
 	}
 	return nil, fmt.Errorf("physical: unknown operator %T", n)
 }

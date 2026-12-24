@@ -29,7 +29,10 @@ type cachedPlan struct {
 }
 
 type planCache struct {
-	mu      sync.Mutex
+	mu sync.Mutex
+	// fast holds DefaultSource == "" entries partitioned by Dialect so common
+	// lookups hit runtime.mapaccess2_faststr without hashing a composite key.
+	fast    [3]map[string]*list.Element
 	entries map[planKey]*list.Element
 	// order holds *cachedPlan values, most recently used first.
 	order list.List
@@ -40,13 +43,23 @@ var plans = &planCache{entries: map[planKey]*list.Element{}, max: planCacheEntri
 
 func (c *planCache) get(key planKey) (*Compiled, bool) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	e, ok := c.entries[key]
+	var (
+		e  *list.Element
+		ok bool
+	)
+	if key.opts.DefaultSource == "" && key.opts.Dialect <= DialectAuto {
+		e, ok = c.fast[key.opts.Dialect][key.src]
+	} else {
+		e, ok = c.entries[key]
+	}
 	if !ok {
+		c.mu.Unlock()
 		return nil, false
 	}
 	c.order.MoveToFront(e)
-	return e.Value.(*cachedPlan).c, true
+	res := e.Value.(*cachedPlan).c
+	c.mu.Unlock()
+	return res, true
 }
 
 func (c *planCache) put(key planKey, compiled *Compiled) {
@@ -55,13 +68,32 @@ func (c *planCache) put(key planKey, compiled *Compiled) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if _, ok := c.entries[key]; ok {
-		return
+	useFast := key.opts.DefaultSource == "" && key.opts.Dialect <= DialectAuto
+	if useFast {
+		if _, ok := c.fast[key.opts.Dialect][key.src]; ok {
+			return
+		}
+		if c.fast[key.opts.Dialect] == nil {
+			c.fast[key.opts.Dialect] = map[string]*list.Element{}
+		}
+		c.fast[key.opts.Dialect][key.src] = c.order.PushFront(&cachedPlan{key: key, c: compiled})
+	} else {
+		if _, ok := c.entries[key]; ok {
+			return
+		}
+		if c.entries == nil {
+			c.entries = map[planKey]*list.Element{}
+		}
+		c.entries[key] = c.order.PushFront(&cachedPlan{key: key, c: compiled})
 	}
-	c.entries[key] = c.order.PushFront(&cachedPlan{key: key, c: compiled})
 	for c.order.Len() > c.max {
 		last := c.order.Back()
 		c.order.Remove(last)
-		delete(c.entries, last.Value.(*cachedPlan).key)
+		lk := last.Value.(*cachedPlan).key
+		if lk.opts.DefaultSource == "" && lk.opts.Dialect <= DialectAuto {
+			delete(c.fast[lk.opts.Dialect], lk.src)
+		} else {
+			delete(c.entries, lk)
+		}
 	}
 }

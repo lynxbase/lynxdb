@@ -1784,7 +1784,9 @@ func (db *DB) querySources(ctx context.Context, plan *ir.Plan, defaultSource str
 		}
 		switch x := n.(type) {
 		case *ir.Scan:
-			pin(x.Sources)
+			if x.TableFunc == nil {
+				pin(x.Sources)
+			}
 		case *ir.SourceSchema:
 			pin([]ir.Source{x.Source})
 		}

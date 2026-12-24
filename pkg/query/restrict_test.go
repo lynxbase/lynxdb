@@ -51,3 +51,58 @@ func TestHidePatterns(t *testing.T) {
 		}
 	}
 }
+
+func TestPolicyCompileWithSQL(t *testing.T) {
+	pol, err := (Policy{}).Narrow("tenant = 'acme'", []string{"secret", "pii.*"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	queries := []struct {
+		name      string
+		sql       string
+		wantHides int
+	}{
+		{"top_level_select", `SELECT * FROM logs LIMIT 10`, 1},
+		{"select_exclude", `SELECT * EXCLUDE (raw) FROM logs`, 1},
+		{"group_by_all", `SELECT host, count(*) FROM logs GROUP BY ALL`, 1},
+		{"order_by_all", `SELECT host, status FROM logs ORDER BY ALL DESC`, 1},
+		{"cte_inlined", `WITH c AS (SELECT host FROM logs) SELECT host FROM c`, 1},
+		{"cte_materialized", `WITH c AS (SELECT host FROM logs) SELECT a.host FROM c a JOIN c b ON a.host = b.host`, 1},
+		{"derived_table", `SELECT sub.host FROM (SELECT host FROM logs) sub`, 1},
+		{"union_all", `SELECT host FROM logs UNION ALL SELECT host FROM archive`, 2},
+		{"join", `SELECT a.host, b.role FROM logs a JOIN users b ON a.uid = b.id`, 2},
+		{"in_and_exists_subqueries", `SELECT host FROM logs WHERE uid IN (SELECT id FROM users) AND EXISTS (SELECT 1 FROM flags WHERE active = true)`, 3},
+		{"scalar_subquery", `SELECT host, (SELECT count(*) FROM audit) AS n FROM logs`, 2},
+	}
+
+	for _, tc := range queries {
+		t.Run(tc.name, func(t *testing.T) {
+			c, err := pol.CompileWith(tc.sql, Options{Dialect: DialectSQL})
+			if err != nil {
+				t.Fatalf("CompileWith(%q): %v", tc.sql, err)
+			}
+			if c.PolicyID != pol.ID() {
+				t.Fatalf("PolicyID mismatch")
+			}
+			for _, plan := range []*ir.Plan{c.Logical, c.Plan} {
+				rendered := ir.Render(plan)
+				if got := strings.Count(rendered, "Hide("); got != tc.wantHides {
+					t.Errorf("got %d Hide nodes, want %d:\n%s", got, tc.wantHides, rendered)
+				}
+			}
+			// Every Scan must carry Policy's filter above it, never bypass via Scan.Limit.
+			ir.WalkPlan(c.Plan.Root, func(n ir.Node) bool {
+				if s, ok := n.(*ir.Scan); ok {
+					if s.Limit != 0 {
+						t.Errorf("restricted scan must not carry user limit: %s", s.Label())
+					}
+					if slices.Contains(s.Columns, "secret") {
+						t.Errorf("hidden column leaked into scan columns: %s", s.Label())
+					}
+				}
+				return true
+			})
+		})
+	}
+}

@@ -136,6 +136,25 @@ func prune(n ir.Node, req colSet) ir.Node {
 			}
 			in = req
 		}
+	case *ir.Window:
+		// Prune columns through SQL ordered/bounded windows; leave legacy PPL
+		// eventstats/streamstats windows unpruned so existing PPL golden plans
+		// remain unchanged.
+		if !req.all() && (len(x.OrderBy) > 0 || x.Frame.Kind == ir.FrameBounds) {
+			for _, f := range x.Funcs {
+				delete(req, f.Name)
+			}
+			for _, p := range x.PartitionBy {
+				req = req.addCols(p.Expr)
+			}
+			for _, k := range x.OrderBy {
+				req = req.addCols(k.Expr)
+			}
+			for _, f := range x.Funcs {
+				req = req.addCols(f.Agg)
+			}
+			in = req
+		}
 	case *ir.Sort:
 		in = req
 		for _, k := range x.Keys {

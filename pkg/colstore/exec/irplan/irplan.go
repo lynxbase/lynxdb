@@ -427,7 +427,7 @@ func (t *translator) shown(name string) (*exec.Expr, error) {
 // total translates the sum of a column of an aggregate over all of its
 // groups, which every group then holds.
 func (t *translator) total(n *ir.Window) error {
-	if t.agg == nil || n.Frame.Kind != ir.FramePartition || len(n.PartitionBy) != 0 {
+	if t.agg == nil || n.Frame.Kind != ir.FramePartition || len(n.PartitionBy) != 0 || len(n.OrderBy) != 0 {
 		return unsupported("%s; a window gives the sum of a column of an aggregate over all of its groups", n.Label())
 	}
 	for _, f := range n.Funcs {
