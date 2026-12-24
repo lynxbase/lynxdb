@@ -5,7 +5,7 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/lynxbase/lynxdb/internal/panicerr"
+	"github.com/lynxbase/lynxdb/pkg/panicerr"
 )
 
 func TestParallelStepPanic(t *testing.T) {

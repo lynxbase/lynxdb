@@ -8,8 +8,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/lynxbase/lynxdb/internal/panicerr"
 	"github.com/lynxbase/lynxdb/pkg/config"
+	"github.com/lynxbase/lynxdb/pkg/panicerr"
 )
 
 func TestOTLPHTTPPanicFailsOnlyOneExport(t *testing.T) {

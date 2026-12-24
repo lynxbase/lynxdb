@@ -1,6 +1,6 @@
 package database
 
-import "github.com/lynxbase/lynxdb/internal/panicerr"
+import "github.com/lynxbase/lynxdb/pkg/panicerr"
 
 // QueryInternalError identifies a failed query without retaining its data or stack.
 type QueryInternalError struct {

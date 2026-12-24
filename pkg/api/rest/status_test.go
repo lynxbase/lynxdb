@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lynxbase/lynxdb/pkg/buildinfo"
 	"github.com/lynxbase/lynxdb/pkg/config"
 	"github.com/lynxbase/lynxdb/pkg/database"
 )
@@ -46,6 +47,9 @@ func TestStatus_Unified(t *testing.T) {
 
 	if data["version"] == nil {
 		t.Fatal("missing version")
+	}
+	if data["edition"] != buildinfo.Edition {
+		t.Fatalf("edition = %v, want %q", data["edition"], buildinfo.Edition)
 	}
 	if data["health"] != "healthy" {
 		t.Fatalf("health = %v, want healthy", data["health"])

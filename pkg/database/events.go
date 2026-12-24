@@ -4,12 +4,12 @@ import (
 	"context"
 	"errors"
 
-	"github.com/lynxbase/lynxdb/internal/panicerr"
 	"github.com/lynxbase/lynxdb/pkg/colstore"
 	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
 	"github.com/lynxbase/lynxdb/pkg/colstore/wal"
 	"github.com/lynxbase/lynxdb/pkg/event"
 	"github.com/lynxbase/lynxdb/pkg/ingest/ndjson"
+	"github.com/lynxbase/lynxdb/pkg/panicerr"
 )
 
 // AppendBatch adds the rows of b to index, creating the index only when at

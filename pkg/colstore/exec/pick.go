@@ -5,11 +5,11 @@ import (
 	"context"
 	"slices"
 
-	"github.com/lynxbase/lynxdb/internal/querysort"
 	"github.com/lynxbase/lynxdb/pkg/colstore"
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
 	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
 	"github.com/lynxbase/lynxdb/pkg/mem"
+	"github.com/lynxbase/lynxdb/pkg/querysort"
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
 
