@@ -726,6 +726,13 @@ func (c *Client) endOp(op objstore.StoreOp, sc objstore.SizeClass, start time.Ti
 	c.metrics.EndOp(op, sc, c.now().Sub(start).Nanoseconds())
 }
 
+func (c *Client) endOpWithWait(op objstore.StoreOp, sc objstore.SizeClass, start time.Time, waitNS int64) {
+	if waitNS < 0 {
+		waitNS = c.now().Sub(start).Nanoseconds()
+	}
+	c.metrics.EndOp(op, sc, waitNS)
+}
+
 // CoalescePolicy returns the active range-coalescing policy for class on c.
 func (c *Client) CoalescePolicy(class objstore.PriorityClass) objstore.CoalescePolicy {
 	gap := c.coalesceGapData
@@ -857,15 +864,25 @@ func (c *Client) GetRange(ctx context.Context, key string, r objstore.ByteRange,
 	waitStart := c.now()
 	sc := objstore.SizeClassForBytes(r.Length)
 	c.metrics.BeginOp(objstore.StoreOpGetRange)
-	defer c.endOp(objstore.StoreOpGetRange, sc, waitStart)
 
 	ql, err := c.sched.acquire(ctx)
 	if err != nil {
+		c.endOp(objstore.StoreOpGetRange, sc, waitStart)
+
 		return 0, err
 	}
-	defer c.sched.release(ql)
+	waitNS := int64(-1)
+	defer c.finishGetRange(ql, sc, waitStart, &waitNS)
 
-	return c.getRangeWithSlot(ctx, key, r, dst, opts, waitStart)
+	var n int
+	n, waitNS, err = c.getRangeWithSlot(ctx, key, r, dst, opts, waitStart)
+
+	return n, err
+}
+
+func (c *Client) finishGetRange(ql *objstore.QueryLimiter, sc objstore.SizeClass, start time.Time, waitNS *int64) {
+	c.sched.release(ql)
+	c.endOpWithWait(objstore.StoreOpGetRange, sc, start, *waitNS)
 }
 
 func (c *Client) getRangeWithSlot(
@@ -875,7 +892,7 @@ func (c *Client) getRangeWithSlot(
 	dst []byte,
 	opts objstore.GetOptions,
 	waitStart time.Time,
-) (int, error) {
+) (int, int64, error) {
 	rawUserKey := strings.TrimPrefix(key, "/")
 	ifMatchHdr := ""
 	if opts.IfMatchETag != "" {
@@ -894,10 +911,10 @@ func (c *Client) getRangeWithSlot(
 	)
 	for attempt := range c.sched.maxAttempts {
 		if err := ctx.Err(); err != nil {
-			return 0, err
+			return 0, -1, err
 		}
 		if c.closed.Load() {
-			return 0, objstore.ErrClosed
+			return 0, -1, objstore.ErrClosed
 		}
 		if attempt > 0 {
 			st.AddRetry()
@@ -908,32 +925,35 @@ func (c *Client) getRangeWithSlot(
 		if cerr != nil {
 			c.metrics.RecordGet(cls, objstore.GetStatusErr, 0)
 
-			return 0, fmt.Errorf("s3 get %s credentials: %w", key, cerr)
+			return 0, -1, fmt.Errorf("s3 get %s credentials: %w", key, cerr)
 		}
 
 		n, retryable, retryAfter, reason, rerr := c.doGetRangeAttempt(ctx, key, rawUserKey, r, dst[:r.Length], ifMatchHdr, payloadHash, creds, anon, cls)
 		if rerr == nil {
 			c.sched.onSuccess()
-			st.RecordGet(int64(n), c.now().Sub(waitStart).Nanoseconds())
+			ns := c.now().Sub(waitStart).Nanoseconds()
+			st.RecordGet(int64(n), ns)
 
-			return n, nil
+			return n, ns, nil
 		}
 
 		lastErr = rerr
 		prevReason = reason
 		if !retryable || attempt == c.sched.maxAttempts-1 {
-			st.AddWaitNS(c.now().Sub(waitStart).Nanoseconds())
+			ns := c.now().Sub(waitStart).Nanoseconds()
+			st.AddWaitNS(ns)
 
-			return n, lastErr
+			return n, ns, lastErr
 		}
 		if berr := c.sched.sleepBackoff(ctx, attempt, retryAfter); berr != nil {
-			st.AddWaitNS(c.now().Sub(waitStart).Nanoseconds())
+			ns := c.now().Sub(waitStart).Nanoseconds()
+			st.AddWaitNS(ns)
 
-			return 0, berr
+			return 0, ns, berr
 		}
 	}
 
-	return 0, lastErr
+	return 0, -1, lastErr
 }
 
 func (c *Client) doGetRangeAttempt(
@@ -1313,9 +1333,10 @@ func (c *Client) GetRangesCoalesced(
 
 			return budget.Check(err)
 		}
-		_, err = c.getRangeWithSlot(ctx, key, sp.Range, abuf.Bytes, opts, waitStart)
+		var waitNS int64
+		_, waitNS, err = c.getRangeWithSlot(ctx, key, sp.Range, abuf.Bytes, opts, waitStart)
 		c.sched.release(ql)
-		c.endOp(objstore.StoreOpGetRange, sc, waitStart)
+		c.endOpWithWait(objstore.StoreOpGetRange, sc, waitStart, waitNS)
 		if err != nil {
 			c.alignedPool.Put(abuf)
 
@@ -1413,9 +1434,10 @@ func (c *Client) getRangesCoalescedParallel(
 
 					return
 				}
-				_, err = c.getRangeWithSlot(spanCtx, key, sp.Range, abuf.Bytes, opts, waitStart)
+				var waitNS int64
+				_, waitNS, err = c.getRangeWithSlot(spanCtx, key, sp.Range, abuf.Bytes, opts, waitStart)
 				c.sched.release(ql)
-				c.endOp(objstore.StoreOpGetRange, sc, waitStart)
+				c.endOpWithWait(objstore.StoreOpGetRange, sc, waitStart, waitNS)
 				if err != nil {
 					c.alignedPool.Put(abuf)
 					setErr(err)
