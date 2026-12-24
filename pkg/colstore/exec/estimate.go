@@ -18,7 +18,7 @@ const estimateSampleBlocks = 32
 // KeyFilter, footer Counts) and up to 32 sampled block token/word-directory/
 // min-max checks without decoding full text columns.
 func EstimateRows(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options) (uint64, error) {
-	q, err := compileContext(ctx, snap, plan)
+	q, err := compilePlan(ctx, snap, plan, true)
 	if err != nil {
 		return 0, err
 	}
@@ -26,7 +26,6 @@ func EstimateRows(ctx context.Context, snap *colstore.Snapshot, plan Node, opts 
 	if opts.ScanText {
 		scanText(q, &scan)
 	}
-	scan.Condition = ""
 
 	if q.filter == nil {
 		st, err := snap.SampleBlocks(ctx, scan, 0, nil)
@@ -41,7 +40,8 @@ func EstimateRows(ctx context.Context, snap *colstore.Snapshot, plan Node, opts 
 		return est + st.UnopenRows, nil
 	}
 
-	x := &execution{ctx: ctx, q: q, scanText: opts.ScanText, workers: make([]*worker, 1)}
+	var workerSlot [1]*worker
+	x := execution{ctx: ctx, q: q, scanText: opts.ScanText, workers: workerSlot[:]}
 	defer x.release()
 	var w *worker
 	var sampledEst, sampledTotal float64
@@ -54,7 +54,7 @@ func EstimateRows(ctx context.Context, snap *colstore.Snapshot, plan Node, opts 
 			return nil
 		}
 		if w == nil {
-			w = newWorker(x)
+			w = newWorker(&x)
 			x.workers[0] = w
 		}
 		w.open(p, b)

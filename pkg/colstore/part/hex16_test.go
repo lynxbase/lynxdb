@@ -64,6 +64,27 @@ func TestParseFormatCompareHex32(t *testing.T) {
 			t.Fatalf("ParseHex32(%q) = true, want false", bad)
 		}
 	}
+
+	// Exhaustively verify every byte value 0..255 in every position 0..31.
+	var probe [32]byte
+	for pos := 0; pos < 32; pos++ {
+		for b := 0; b < 256; b++ {
+			for k := range probe {
+				probe[k] = '0'
+			}
+			probe[pos] = byte(b)
+			wantOK := (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+			lo, hi, gotOK := ParseHex32(probe[:])
+			if gotOK != wantOK {
+				t.Fatalf("ParseHex32(pos=%d, byte=0x%02x) ok=%v, want %v", pos, b, gotOK, wantOK)
+			}
+			if gotOK {
+				if got := string(FormatHex32(nil, lo, hi)); got != string(probe[:]) {
+					t.Fatalf("roundtrip pos=%d byte=0x%02x: got %q, want %q", pos, b, got, string(probe[:]))
+				}
+			}
+		}
+	}
 }
 
 func writeTestPartStrings(t *testing.T, vals []string, present []bool, opts Options) (*Part, *Block, *ColumnRef) {

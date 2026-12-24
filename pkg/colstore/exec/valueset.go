@@ -54,8 +54,22 @@ const (
 var ErrValueSetTooLarge = errors.New("exec: value set exceeds cardinality threshold")
 
 var (
-	valueSetSlots32   mem.Sized[uint32]
-	valueSetEntries64 mem.Sized[uint64]
+	valueSetSlots32    mem.Sized[uint32]
+	valueSetEntries64  mem.Sized[uint64]
+	valueSetWriterPool = mem.Pool[ValueSetWriter]{Reset: func(w *ValueSetWriter) bool {
+		w.s = nil
+		w.ctx = nil
+		w.maxKeys = 0
+		clear(w.hexCount[:])
+		clear(w.genCount[:])
+		w.genData = w.genData[:0]
+		w.genTotal = 0
+		w.hasNull = false
+		w.hasEmpty = false
+		w.hasNonNumeric = false
+
+		return true
+	}}
 )
 
 // ValueSet holds the distinct scalar values of an IN subquery in 64
@@ -116,6 +130,7 @@ type ValueSet struct {
 	minHex, maxHex    [2]uint64
 	minKey, maxKey    []byte
 	tokenHashes       []uint64
+	tokenBuilt        atomic.Bool
 
 	released atomic.Bool
 }
@@ -175,21 +190,15 @@ func hashHex16(lo, hi uint64) uint64 {
 	return c ^ d
 }
 
-// hexHasNonNumAlpha returns non-zero when any nibble of x is in
-// {'a','b','c','d','f'} (10, 11, 12, 13, 15).
-func hexHasNonNumAlpha(x uint64) uint64 {
-	const m = 0x8888888888888888
-	ge10 := x & ((x << 1) | (x << 2)) & m
-	isE := x & (x << 1) & (x << 2) & ((^x) << 3) & m
-
-	return ge10 &^ isE
-}
-
 // hexMayBeNumeric reports whether all 32 nibbles of (lo, hi) fall in
 // {'0'..'9', 'e'}, the only characters a 32-char lowercase hex string can
 // contain if it parses as a number via numberText.
 func hexMayBeNumeric(lo, hi uint64) bool {
-	return (hexHasNonNumAlpha(lo) | hexHasNonNumAlpha(hi)) == 0
+	const m = 0x8888888888888888
+	a := (lo & ((lo << 1) | (lo << 2)) & m) &^ (lo & (lo << 1) & (lo << 2) & ((^lo) << 3) & m)
+	b := (hi & ((hi << 1) | (hi << 2)) & m) &^ (hi & (hi << 1) & (hi << 2) & ((^hi) << 3) & m)
+
+	return (a | b) == 0
 }
 
 func setFlag(flag *atomic.Bool) {
@@ -728,6 +737,20 @@ type genItem struct {
 	hash uint64
 }
 
+// getPooledWriter borrows a reset ValueSetWriter from valueSetWriterPool.
+func (s *ValueSet) getPooledWriter(ctx context.Context, maxKeys int) *ValueSetWriter {
+	w := valueSetWriterPool.Get()
+	w.s, w.ctx, w.maxKeys = s, ctx, maxKeys
+
+	return w
+}
+
+func putPooledWriter(w *ValueSetWriter) {
+	if w != nil {
+		valueSetWriterPool.Put(w)
+	}
+}
+
 // NewWriter returns a per-goroutine batched writer targeting s. When maxKeys >
 // 0, flushes fail with ErrValueSetTooLarge once distinct string keys exceed
 // maxKeys. Call Flush before Freeze.
@@ -1107,10 +1130,13 @@ func (s *ValueSet) Freeze(ctx context.Context) error {
 	s.genCount = s.strCount - s.hexCount
 	s.minKey, s.maxKey = minKey, maxKey
 
-	if s.strCount > 0 && s.strCount <= maxTokenFilterKeys {
+	if s.strCount > 0 && s.strCount <= maxInSetTokenProbes {
 		if err := s.buildTokenHashes(ctx); err != nil {
 			return err
 		}
+		s.tokenBuilt.Store(true)
+	} else if s.strCount == 0 || s.strCount > maxTokenFilterKeys {
+		s.tokenBuilt.Store(true)
 	}
 	s.frozen = true
 
@@ -1132,11 +1158,10 @@ func (s *ValueSet) buildTokenHashes(ctx context.Context) error {
 			checked++
 			lo, hi := sh.keyAt(localID)
 			arr := part.FormatHex32Array(lo, hi)
-			hs := tokenfilter.AppendHashesLongestFirst(tmp[:0], arr[:])
-			if len(hs) == 0 {
-				return nil
-			}
-			hashes = append(hashes, hs[0])
+			// Every 32-char lowercase hex string is a single ASCII token; hash
+			// directly without splitting or escaping arr to the heap.
+			tokHash, _, _ := tokenfilter.HashSingleASCIIToken(arr[:])
+			hashes = append(hashes, tokHash)
 		}
 	}
 	if s.genShards != nil {
@@ -1182,12 +1207,12 @@ func (s *ValueSet) LookupHex16(lo, hi uint64) (uint32, bool) {
 	if len(slots) == 0 {
 		return 0, false
 	}
-	mask := uint64(len(slots) - 1)
+	mask := uint(len(slots) - 1)
 	fp := uint32(h>>56) << 24
-	idx := (h >> 6) & mask
+	idx := uint(h>>6) & mask
 	pages := sh.pages
 	for {
-		slot := slots[idx]
+		slot := slots[idx&mask]
 		if slot == 0 {
 			return 0, false
 		}
@@ -1195,11 +1220,12 @@ func (s *ValueSet) LookupHex16(lo, hi uint64) (uint32, bool) {
 			localID := (slot & slotIDMask) - 1
 			p := pages[localID>>hexPageShift]
 			off := (localID & hexPageMask) << 1
+			_ = p[off+1]
 			if p[off] == lo && p[off+1] == hi {
 				return sh.baseID + localID, true
 			}
 		}
-		idx = (idx + 1) & mask
+		idx++
 	}
 }
 
@@ -1211,12 +1237,12 @@ func (s *ValueSet) ContainsHex16(lo, hi uint64) bool {
 	if len(slots) == 0 {
 		return false
 	}
-	mask := uint64(len(slots) - 1)
+	mask := uint(len(slots) - 1)
 	fp := uint32(h>>56) << 24
-	idx := (h >> 6) & mask
+	idx := uint(h>>6) & mask
 	pages := sh.pages
 	for {
-		slot := slots[idx]
+		slot := slots[idx&mask]
 		if slot == 0 {
 			return false
 		}
@@ -1224,11 +1250,12 @@ func (s *ValueSet) ContainsHex16(lo, hi uint64) bool {
 			localID := (slot & slotIDMask) - 1
 			p := pages[localID>>hexPageShift]
 			off := (localID & hexPageMask) << 1
+			_ = p[off+1]
 			if p[off] == lo && p[off+1] == hi {
 				return true
 			}
 		}
-		idx = (idx + 1) & mask
+		idx++
 	}
 }
 
@@ -1526,9 +1553,18 @@ func (s *ValueSet) MaxHex() [2]uint64 {
 
 // TokenHashes returns the sorted, deduplicated longest-token hashes of all
 // string keys in s when StringLen() <= 65,536 and every key has a token.
+// Hashes for sets larger than maxInSetTokenProbes are computed lazily on demand.
 func (s *ValueSet) TokenHashes() []uint64 {
-	if s == nil {
+	if s == nil || !s.frozen || s.released.Load() {
 		return nil
+	}
+	if !s.tokenBuilt.Load() {
+		s.metaMu.Lock()
+		if !s.tokenBuilt.Load() && !s.released.Load() {
+			_ = s.buildTokenHashes(context.Background())
+			s.tokenBuilt.Store(true)
+		}
+		s.metaMu.Unlock()
 	}
 
 	return s.tokenHashes

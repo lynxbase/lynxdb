@@ -98,6 +98,11 @@ func CollectValueSet(ctx context.Context, snap *colstore.Snapshot, plan Node, op
 	defer x.release()
 
 	writers := make([]*ValueSetWriter, n)
+	defer func() {
+		for _, wr := range writers {
+			putPooledWriter(wr)
+		}
+	}()
 	hexBufs := make([][][2]uint64, n)
 	sawAny := make([]bool, n)
 	keyExpr := q.rowExprs[0]
@@ -255,7 +260,7 @@ func CollectValueSet(ctx context.Context, snap *colstore.Snapshot, plan Node, op
 		if w == nil {
 			w = newWorker(x)
 			x.workers[id] = w
-			writers[id] = vs.NewWriter(ctx, opts.MaxKeys)
+			writers[id] = vs.getPooledWriter(ctx, opts.MaxKeys)
 		}
 		wr := writers[id]
 		w.open(p, b)
@@ -606,6 +611,11 @@ func IntersectValueSet(ctx context.Context, snap *colstore.Snapshot, plan Node, 
 	defer x.release()
 
 	writers := make([]*ValueSetWriter, n)
+	defer func() {
+		for _, wr := range writers {
+			putPooledWriter(wr)
+		}
+	}()
 	hexBufs := make([][][2]uint64, n)
 	keyExpr := q.rowExprs[0]
 	sharded := shardEnd > 0
@@ -707,7 +717,7 @@ func IntersectValueSet(ctx context.Context, snap *colstore.Snapshot, plan Node, 
 		if w == nil {
 			w = newWorker(x)
 			x.workers[id] = w
-			writers[id] = dst.NewWriter(ctx, 0)
+			writers[id] = dst.getPooledWriter(ctx, 0)
 		}
 		wr := writers[id]
 		w.open(p, b)

@@ -822,10 +822,76 @@ func (w *worker) fusedMarkDecoded(c *vec.Column, havePre bool, sel *selection, v
 			}
 		}
 	default:
+		data, offs := c.Data, c.Offsets
+		if vs.HexOnly() {
+			if !havePre {
+				var prevLo, prevHi uint64
+				hasPrev := false
+				if c.Valid == nil {
+					for r := 0; r < w.rows; r++ {
+						start, end := offs[r], offs[r+1]
+						if end-start != 32 {
+							continue
+						}
+						lo, hi, ok := part.ParseHex32(data[start:end])
+						if !ok || (hasPrev && lo == prevLo && hi == prevHi) {
+							continue
+						}
+						prevLo, prevHi, hasPrev = lo, hi, true
+						if gid, hit := vs.LookupHex16(lo, hi); hit {
+							markFusedBit(matched, gid)
+						}
+					}
+
+					return
+				}
+				for r := 0; r < w.rows; r++ {
+					if !c.Valid.Get(r) {
+						continue
+					}
+					start, end := offs[r], offs[r+1]
+					if end-start != 32 {
+						continue
+					}
+					lo, hi, ok := part.ParseHex32(data[start:end])
+					if !ok || (hasPrev && lo == prevLo && hi == prevHi) {
+						continue
+					}
+					prevLo, prevHi, hasPrev = lo, hi, true
+					if gid, hit := vs.LookupHex16(lo, hi); hit {
+						markFusedBit(matched, gid)
+					}
+				}
+
+				return
+			}
+			idx := w.toIndexes(sel)
+			if c.Valid != nil {
+				idx = vec.IndexesAndBitmap(idx, c.Valid)
+			}
+			var prevLo, prevHi uint64
+			hasPrev := false
+			for _, r := range idx {
+				start, end := offs[r], offs[r+1]
+				if end-start != 32 {
+					continue
+				}
+				lo, hi, ok := part.ParseHex32(data[start:end])
+				if !ok || (hasPrev && lo == prevLo && hi == prevHi) {
+					continue
+				}
+				prevLo, prevHi, hasPrev = lo, hi, true
+				if gid, hit := vs.LookupHex16(lo, hi); hit {
+					markFusedBit(matched, gid)
+				}
+			}
+
+			return
+		}
 		if !havePre {
 			for r := 0; r < w.rows; r++ {
 				if c.IsValid(r) {
-					if gid, ok := vs.LookupBytes(c.Data[c.Offsets[r]:c.Offsets[r+1]]); ok {
+					if gid, ok := vs.LookupBytes(data[offs[r]:offs[r+1]]); ok {
 						markFusedBit(matched, gid)
 					}
 				}
@@ -837,7 +903,7 @@ func (w *worker) fusedMarkDecoded(c *vec.Column, havePre bool, sel *selection, v
 		for _, r := range idx {
 			ri := int(r)
 			if c.IsValid(ri) {
-				if gid, ok := vs.LookupBytes(c.Data[c.Offsets[ri]:c.Offsets[ri+1]]); ok {
+				if gid, ok := vs.LookupBytes(data[offs[ri]:offs[ri+1]]); ok {
 					markFusedBit(matched, gid)
 				}
 			}

@@ -1661,10 +1661,15 @@ func (s *Snapshot) SampleBlocks(ctx context.Context, opts ScanOptions, maxSample
 		return stats, nil
 	}
 
-	ctx, cancel := context.WithCancelCause(ctx)
-	defer cancel(nil)
-	r := &scanRun{
-		ctx: ctx, cancel: cancel, opts: &opts, parts: parts, units: units, ids: ids, empties: empties,
+	var sampleErr error
+	r := scanRun{
+		ctx: ctx,
+		cancel: func(err error) {
+			if sampleErr == nil {
+				sampleErr = err
+			}
+		},
+		opts: &opts, parts: parts, units: units, ids: ids, empties: empties,
 		minT: minT, maxT: maxT, workers: 1,
 	}
 	b := blockPool.Get()
@@ -1686,7 +1691,10 @@ func (s *Snapshot) SampleBlocks(ctx context.Context, opts ScanOptions, maxSample
 		p := parts[u.part].Part
 		rows, _, _ := p.BlockStats(int(u.block))
 		if !r.admit(&fc, u) {
-			if err := r.err(); err != nil {
+			if sampleErr != nil {
+				return stats, sampleErr
+			}
+			if err := ctx.Err(); err != nil {
 				return stats, err
 			}
 			if err := fn(p, nil, rows); err != nil {

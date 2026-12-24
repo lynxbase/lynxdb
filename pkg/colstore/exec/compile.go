@@ -202,6 +202,10 @@ func compile(snap *colstore.Snapshot, plan Node) (*query, error) {
 	return compileContext(context.Background(), snap, plan)
 }
 func compileContext(ctx context.Context, snap *colstore.Snapshot, plan Node) (*query, error) {
+	return compilePlan(ctx, snap, plan, false)
+}
+
+func compilePlan(ctx context.Context, snap *colstore.Snapshot, plan Node, forEstimate bool) (*query, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -251,10 +255,19 @@ func compileContext(ctx context.Context, snap *colstore.Snapshot, plan Node) (*q
 		}
 		q.filter, q.filtered = p, len(q.paths)
 		q.opts = pushdown(snap, filter)
-		// A filter with a long name costs more to look up than it saves.
-		if name, ok := condition(nil, filter); ok && len(scan.Hidden) == 0 && len(name) <= maxCondition {
-			q.opts.Condition = string(name)
+		if !forEstimate {
+			// A filter with a long name costs more to look up than it saves.
+			if name, ok := condition(nil, filter); ok && len(scan.Hidden) == 0 && len(name) <= maxCondition {
+				q.opts.Condition = string(name)
+			}
 		}
+	}
+	if forEstimate {
+		if agg == nil && prj == nil {
+			return nil, unsupported("a plan without an aggregate needs a projection")
+		}
+
+		return q, nil
 	}
 
 	switch {
@@ -2220,6 +2233,12 @@ func conjunctTokens(c *Expr, dst []colstore.ColumnTokens) []colstore.ColumnToken
 // subsearch gives up to 1,024 values, reads every block.
 const maxTestLeaves = 256
 
+// maxInSetTokenProbes bounds the number of ValueSet token hashes probed per
+// block via ScanOptions.Either (Any: true). Above 1,024 hashes, a per-block
+// bloom filter has >99.97% false-positive rate and cannot prune blocks while
+// spending O(len(hashes)) probes per block.
+const maxInSetTokenProbes = 1024
+
 // tokenTest returns the test of the token filters that every block holding
 // a row for which e is true passes, and whether e has one. An And needs its
 // arguments that have a test, an Or needs one of its arguments and has no
@@ -2269,8 +2288,9 @@ func tokenTest(e *Expr) (colstore.TokenTest, bool) {
 		return t, true
 	}
 	if e.Op == OpInSet && !e.Not && len(e.Args) == 1 && e.Args[0] != nil && e.Args[0].Op == OpColumn &&
-		(e.Args[0].Kind == vec.KindString || e.Args[0].Kind == KindAny) && e.ValueSet != nil {
-		if hashes := e.ValueSet.TokenHashes(); len(hashes) > 0 {
+		(e.Args[0].Kind == vec.KindString || e.Args[0].Kind == KindAny) && e.ValueSet != nil &&
+		e.ValueSet.StringLen() <= maxInSetTokenProbes {
+		if hashes := e.ValueSet.TokenHashes(); len(hashes) > 0 && len(hashes) <= maxInSetTokenProbes {
 			return colstore.TokenTest{Set: colstore.ColumnTokens{
 				Path:   e.Args[0].Path,
 				Hashes: hashes,
@@ -2569,7 +2589,7 @@ func pushdown(snap *colstore.Snapshot, filter *Expr) colstore.ScanOptions {
 		if c.Op == OpInSet && !c.Not && len(c.Args) == 1 && c.Args[0] != nil && c.Args[0].Op == OpColumn &&
 			(c.Args[0].Kind == vec.KindString || c.Args[0].Kind == KindAny) && c.ValueSet != nil && c.ValueSet.StringLen() > 0 {
 			path := c.Args[0].Path
-			if len(c.ValueSet.TokenHashes()) == 0 {
+			if c.ValueSet.StringLen() > maxInSetTokenProbes || len(c.ValueSet.TokenHashes()) == 0 {
 				opts.ColumnTokens = append(opts.ColumnTokens, colstore.ColumnTokens{
 					Path:  path,
 					Match: c.ValueSet.ContainsBytes,

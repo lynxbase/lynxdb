@@ -121,7 +121,8 @@ func matchSymmetricSemiJoinDC(agg *ir.Aggregate) (symmetricSemiJoinDC, bool) {
 	if !ok {
 		return zero, false
 	}
-	conjs := ir.AppendConjuncts(nil, outerFilter.Cond)
+	var conjBuf [8]ir.Expr
+	conjs := ir.AppendConjuncts(conjBuf[:0], outerFilter.Cond)
 	var sq *ir.Subquery
 	var keep []ir.Expr
 	for _, c := range conjs {
@@ -150,7 +151,7 @@ func matchSymmetricSemiJoinDC(agg *ir.Aggregate) (symmetricSemiJoinDC, bool) {
 		outerBase = &ir.Filter{Input: outerBase, Cond: ir.And(keep...)}
 	}
 	outerScan, ok := linearScanOf(outerBase)
-	if !ok || !isDirectScanColumn(outerBase, outerCol) || planHasSubquery(outerBase) {
+	if !ok || !isDirectScanColumn(outerBase, outerCol) {
 		return zero, false
 	}
 
@@ -164,7 +165,7 @@ func matchSymmetricSemiJoinDC(agg *ir.Aggregate) (symmetricSemiJoinDC, bool) {
 	}
 	innerCol := innerProj.Names[0]
 	innerBase := innerProj.Input
-	if !isDirectScanColumn(innerBase, innerCol) || planHasSubquery(innerBase) {
+	if !isDirectScanColumn(innerBase, innerCol) {
 		return zero, false
 	}
 
@@ -185,8 +186,17 @@ func isDirectScanColumn(n ir.Node, col string) bool {
 	for cur := n; cur != nil; {
 		switch x := cur.(type) {
 		case *ir.Scan:
+			for _, e := range x.Prune {
+				if hasSubquery(e) {
+					return false
+				}
+			}
+
 			return true
 		case *ir.Filter:
+			if hasSubquery(x.Cond) {
+				return false
+			}
 			cur = x.Input
 		case *ir.Project:
 			if x.Drop {
@@ -204,7 +214,7 @@ func isDirectScanColumn(n ir.Node, col string) bool {
 			cur = x.Input
 		case *ir.Compute:
 			for _, a := range x.Assigns {
-				if a.Name == col {
+				if a.Name == col || hasSubquery(a.Expr) {
 					return false
 				}
 			}
@@ -215,26 +225,6 @@ func isDirectScanColumn(n ir.Node, col string) bool {
 	}
 
 	return false
-}
-
-func planHasSubquery(n ir.Node) bool {
-	found := false
-	ir.WalkPlan(n, func(node ir.Node) bool {
-		if found {
-			return false
-		}
-		for _, e := range ir.NodeExprs(node) {
-			if hasSubquery(e) {
-				found = true
-
-				return false
-			}
-		}
-
-		return true
-	})
-
-	return found
 }
 
 // snapshotStringOnly reports whether every part in snap is open and holds only
@@ -314,11 +304,15 @@ func resolveSymmetricSemiJoinDC(r *run, agg *ir.Aggregate) (ir.Node, []string, b
 		return nil, nil, true, err
 	}
 	defer outerSnap.Release()
-	innerSnap, err := r.prepareScanSnapshot(m.innerScan)
-	if err != nil {
-		return nil, nil, true, fmt.Errorf("subquery: %w", err)
+	innerSnap := outerSnap
+	if !sameScanSnapshot(m.outerScan, m.innerScan) {
+		var err error
+		innerSnap, err = r.prepareScanSnapshot(m.innerScan)
+		if err != nil {
+			return nil, nil, true, fmt.Errorf("subquery: %w", err)
+		}
+		defer innerSnap.Release()
 	}
-	defer innerSnap.Release()
 
 	if !snapshotStringOnly(outerSnap, m.outerCol) || !snapshotStringOnly(innerSnap, m.innerCol) {
 		return nil, nil, false, nil
@@ -925,7 +919,36 @@ func (r *run) openSnapshot(scan *ir.Scan) (*colstore.Snapshot, error) {
 			return nil, fmt.Errorf("%w: %s", ErrNoIndex, name)
 		}
 	}
+	if len(snaps) == 1 {
+		out := snaps[0]
+		snaps = nil
+
+		return out, nil
+	}
+
 	return colstore.Union(snaps...), nil
+}
+
+func sameScanSnapshot(a, b *ir.Scan) bool {
+	if a == b {
+		return true
+	}
+	if a == nil || b == nil || len(a.Sources) != len(b.Sources) {
+		return false
+	}
+	for i := range a.Sources {
+		if a.Sources[i] != b.Sources[i] {
+			return false
+		}
+	}
+	if (a.Time == nil) != (b.Time == nil) {
+		return false
+	}
+	if a.Time != nil && *a.Time != *b.Time {
+		return false
+	}
+
+	return true
 }
 
 // estimateScanRows returns an upper bound on rows matching scan's time range

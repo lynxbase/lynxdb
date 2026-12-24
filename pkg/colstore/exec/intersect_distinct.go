@@ -169,13 +169,36 @@ type bucketWriter struct {
 	hasEmpty bool
 }
 
-func newBucketWriter(ctx context.Context, b *keyBuckets, shardStart, shardEnd int) *bucketWriter {
-	return &bucketWriter{
-		b:          b,
-		ctx:        ctx,
-		sharded:    shardEnd > 0 && (shardStart > 0 || shardEnd < partBucketCount),
-		shardStart: shardStart,
-		shardEnd:   shardEnd,
+var bucketWriterPool = mem.Pool[bucketWriter]{Reset: func(w *bucketWriter) bool {
+	w.b = nil
+	w.ctx = nil
+	w.sharded = false
+	w.shardStart, w.shardEnd = 0, 0
+	clear(w.hexCount[:])
+	clear(w.genCount[:])
+	for i := range w.genBuf {
+		w.genBuf[i] = w.genBuf[i][:0]
+	}
+	w.genBytes = 0
+	w.hasEmpty = false
+
+	return true
+}}
+
+func getBucketWriter(ctx context.Context, b *keyBuckets, shardStart, shardEnd int) *bucketWriter {
+	w := bucketWriterPool.Get()
+	w.b = b
+	w.ctx = ctx
+	w.sharded = shardEnd > 0 && (shardStart > 0 || shardEnd < partBucketCount)
+	w.shardStart = shardStart
+	w.shardEnd = shardEnd
+
+	return w
+}
+
+func putBucketWriter(w *bucketWriter) {
+	if w != nil {
+		bucketWriterPool.Put(w)
 	}
 }
 
@@ -313,6 +336,11 @@ func streamIntoBuckets(ctx context.Context, snap *colstore.Snapshot, plan Node, 
 	defer x.release()
 
 	writers := make([]*bucketWriter, n)
+	defer func() {
+		for _, wr := range writers {
+			putBucketWriter(wr)
+		}
+	}()
 	keyExpr := q.rowExprs[0]
 
 	scan := q.opts
@@ -336,7 +364,7 @@ func streamIntoBuckets(ctx context.Context, snap *colstore.Snapshot, plan Node, 
 		if w == nil {
 			w = newWorker(x)
 			x.workers[id] = w
-			writers[id] = newBucketWriter(ctx, buckets, shardStart, shardEnd)
+			writers[id] = getBucketWriter(ctx, buckets, shardStart, shardEnd)
 		}
 		wr := writers[id]
 		w.open(p, b)

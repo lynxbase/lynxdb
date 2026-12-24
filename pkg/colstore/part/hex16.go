@@ -36,22 +36,52 @@ func ParseHex32(b []byte) (lo, hi uint64, ok bool) {
 		return 0, 0, false
 	}
 	_ = b[31]
-	var bad uint8
-	for j := 0; j < 16; j++ {
-		d := hexDigitVal[b[j]]
-		bad |= d
-		lo |= uint64(d) << (4 * uint(j))
-	}
-	for j := 0; j < 16; j++ {
-		d := hexDigitVal[b[16+j]]
-		bad |= d
-		hi |= uint64(d) << (4 * uint(j))
-	}
-	if bad&0x80 != 0 {
+	w0 := binary.LittleEndian.Uint64(b[0:])
+	w1 := binary.LittleEndian.Uint64(b[8:])
+	w2 := binary.LittleEndian.Uint64(b[16:])
+	w3 := binary.LittleEndian.Uint64(b[24:])
+	const (
+		m80  = uint64(0x8080808080808080)
+		dLo  = uint64(0x5050505050505050)
+		dHi  = uint64(0x4646464646464646)
+		aLo  = uint64(0x1F1F1F1F1F1F1F1F)
+		aHi  = uint64(0x1919191919191919)
+		m0F  = uint64(0x0F0F0F0F0F0F0F0F)
+		m00F = uint64(0x00FF00FF00FF00FF)
+		m000 = uint64(0x0000FFFF0000FFFF)
+	)
+	if (w0|w1|w2|w3)&m80 != 0 {
 		return 0, 0, false
 	}
+	a0 := ((w0 + aLo) &^ (w0 + aHi)) & m80
+	a1 := ((w1 + aLo) &^ (w1 + aHi)) & m80
+	a2 := ((w2 + aLo) &^ (w2 + aHi)) & m80
+	a3 := ((w3 + aLo) &^ (w3 + aHi)) & m80
+	ok0 := (((w0 + dLo) &^ (w0 + dHi)) & m80) | a0
+	ok1 := (((w1 + dLo) &^ (w1 + dHi)) & m80) | a1
+	ok2 := (((w2 + dLo) &^ (w2 + dHi)) & m80) | a2
+	ok3 := (((w3 + dLo) &^ (w3 + dHi)) & m80) | a3
+	if (ok0 & ok1 & ok2 & ok3) != m80 {
+		return 0, 0, false
+	}
+	// Each valid byte in 'a'..'f' has a* bit 7 set; (a>>7)|(a>>4) adds 9 to
+	// its low nibble (0x01..0x06 -> 10..15) without multiplication.
+	v0 := (w0 & m0F) + ((a0 >> 7) | (a0 >> 4))
+	v0 = (v0 | (v0 >> 4)) & m00F
+	v0 = (v0 | (v0 >> 8)) & m000
+	v1 := (w1 & m0F) + ((a1 >> 7) | (a1 >> 4))
+	v1 = (v1 | (v1 >> 4)) & m00F
+	v1 = (v1 | (v1 >> 8)) & m000
+	v2 := (w2 & m0F) + ((a2 >> 7) | (a2 >> 4))
+	v2 = (v2 | (v2 >> 4)) & m00F
+	v2 = (v2 | (v2 >> 8)) & m000
+	v3 := (w3 & m0F) + ((a3 >> 7) | (a3 >> 4))
+	v3 = (v3 | (v3 >> 4)) & m00F
+	v3 = (v3 | (v3 >> 8)) & m000
 
-	return lo, hi, true
+	return uint64(uint32(v0|(v0>>16))) | uint64(uint32(v1|(v1>>16)))<<32,
+		uint64(uint32(v2|(v2>>16))) | uint64(uint32(v3|(v3>>16)))<<32,
+		true
 }
 
 // FormatHex32Array formats a canonical packed 16-byte hex value back into its
