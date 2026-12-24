@@ -274,8 +274,8 @@ func pushFilterBelowJoin(n ir.Node, _ *Options) (ir.Node, bool) {
 	conjs := ir.AppendConjuncts(buf[:0], f.Cond)
 
 	type classified struct {
-		orig    ir.Expr
-		side    joinSide
+		orig     ir.Expr
+		side     joinSide
 		remapped ir.Expr
 	}
 	items := make([]classified, len(conjs))

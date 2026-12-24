@@ -777,7 +777,7 @@ func TestWideParquetColumnPruningAcrossJoinUnionWindowCTE(t *testing.T) {
 			Status:  status,
 			Latency: int64(10 + i%100),
 			TS:      baseTS + int64(i)*1000,
-			P01: pad, P02: pad, P03: pad, P04: pad, P05: pad,
+			P01:     pad, P02: pad, P03: pad, P04: pad, P05: pad,
 			P06: pad, P07: pad, P08: pad, P09: pad, P10: pad,
 			P11: pad, P12: pad, P13: pad, P14: pad, P15: pad,
 			P16: pad, P17: pad, P18: pad, P19: pad, P20: pad,

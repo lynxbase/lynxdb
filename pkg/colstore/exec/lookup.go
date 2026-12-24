@@ -502,12 +502,12 @@ type lookupColBuilder struct {
 	hasExplicitNull bool
 	rowKinds        []vec.Kind
 	rowSlots        []uint32
-	ints      []int64
-	floats    []float64
-	bools     vec.Bitmap
-	boolCount int
-	offs      []uint32
-	data      []byte
+	ints            []int64
+	floats          []float64
+	bools           vec.Bitmap
+	boolCount       int
+	offs            []uint32
+	data            []byte
 }
 
 // NewLookupBuilder starts building a LookupTable with numKeys join keys and
