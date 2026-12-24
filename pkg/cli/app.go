@@ -124,6 +124,7 @@ func NewRootCmd(opts ...AppOption) *cobra.Command {
 
 	root.AddCommand(
 		newAuthCmd(),
+		newBackupCmd(),
 		newCompletionCmd(),
 		newConfigCmd(app),
 		newExplainCmd(),
@@ -137,6 +138,7 @@ func NewRootCmd(opts ...AppOption) *cobra.Command {
 		newLogoutCmd(),
 		newPartitionsCmd(),
 		newQueryCmd(),
+		newRestoreCmd(),
 		newServerCmd(app),
 		newStatusCmd(),
 		newVersionCmd(),
