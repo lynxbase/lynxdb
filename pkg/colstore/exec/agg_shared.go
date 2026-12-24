@@ -12,18 +12,20 @@ import (
 // sharedGroups assigns the same dense ID to every occurrence of a group,
 // including occurrences on different workers or on opposite sides of a spill.
 type sharedGroups struct {
-	count  atomic.Uint32
-	shards [64]groupShard
+	count     atomic.Uint32
+	heldBytes atomic.Int64
+	shards    [64]groupShard
 }
 
 const sharedGroupBytes = int64(unsafe.Sizeof(sharedGroups{}))
 
 type groupShard struct {
-	mu    sync.Mutex
-	arena *mem.Arena
-	table *vec.ByteTable
-	ids   []uint32
-	acct  mem.Account
+	mu       sync.Mutex
+	arena    *mem.Arena
+	table    *vec.ByteTable
+	ids      []uint32
+	acct     mem.Account
+	lastHeld int64
 	// Keep adjacent locks off the same cache line on ARM64.
 	_ [128]byte
 }
@@ -67,8 +69,14 @@ func (sh *groupShard) id(s *sharedGroups, w *worker, key []byte, hash uint64) ui
 		} else {
 			sh.ids = append(mem.Grow(sh.arena, sh.ids, 1), s.count.Add(1)-1)
 		}
-		if r := int64(sh.table.Retained()); r != sh.acct.Held() {
+		r := int64(sh.table.Retained())
+		if r != sh.acct.Held() {
 			_ = sh.acct.SetNow(r)
+		}
+		curHeld := r + int64(sh.arena.Size())
+		if delta := curHeld - sh.lastHeld; delta != 0 {
+			sh.lastHeld = curHeld
+			s.heldBytes.Add(delta)
 		}
 	}
 	return sh.global(local)
@@ -82,17 +90,9 @@ func (sh *groupShard) global(local int) uint32 {
 	return sh.ids[local]
 }
 
+// held returns a race-free snapshot of the bytes held across all shards.
 func (s *sharedGroups) held() int {
-	n := int(sharedGroupBytes)
-	for i := range s.shards {
-		if t := s.shards[i].table; t != nil {
-			n += t.Retained()
-		}
-		if a := s.shards[i].arena; a != nil {
-			n += a.Size()
-		}
-	}
-	return n
+	return int(sharedGroupBytes + s.heldBytes.Load())
 }
 
 func (s *sharedGroups) release() {
@@ -107,8 +107,10 @@ func (s *sharedGroups) release() {
 			sh.arena = nil
 		}
 		sh.ids = nil
+		sh.lastHeld = 0
 		sh.acct.ReleaseAll()
 	}
+	s.heldBytes.Store(0)
 }
 
 // sharedRunIDs groups the block's lookups by shard so one lock acquisition

@@ -337,6 +337,7 @@ func (a *aggWorker) spill() {
 		a.global = nil
 		a.groups = 0
 		if a.tableArena != nil {
+			a.heap.drop()
 			a.tableArena.Free()
 			a.heap.init(a.tableArena)
 		}

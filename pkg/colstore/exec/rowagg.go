@@ -111,6 +111,7 @@ func (a *Accumulator) Release() {
 // monotonic sequence counter, and observed float flags so the accumulator can
 // be reused across external spill flushes and partition merges.
 func (a *Accumulator) ResetAll() {
+	a.heap.drop()
 	a.arena.Free()
 	a.heap.init(a.arena)
 	a.words = nil

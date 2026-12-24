@@ -1426,7 +1426,7 @@ func (j *joinIterator) popAndPrepareNextTask(ctx context.Context, kind ir.JoinKi
 				j.partTable = nil
 				return j.startBNLFromBeginning(ctx)
 			}
-			j.bnlRightIdx = skewRefIdx
+			j.bnlRightIdx = skewRefIdx + 1
 			j.bnlRightBuf = append(j.bnlRightBuf[:0], buf...)
 			j.bnlRightAt = skewAt
 			j.initBNLLeftTrackers()

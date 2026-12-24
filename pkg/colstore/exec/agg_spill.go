@@ -788,6 +788,7 @@ func (x *execution) finishSpilledGroups(ws []*worker, floats []bool, distinct []
 
 func (m *merger) resetOwnForNextPartition(x *execution) {
 	m.own.release()
+	m.own.heap.drop()
 	m.arena.Free()
 	m.own.acct = mem.NewAccount(x.budget, x.op)
 	m.own.heap.init(m.arena)
@@ -1208,27 +1209,33 @@ func (x *execution) finishKeyEmbeddedAggregate(ws []*worker, floats []bool) erro
 	parts := 1 << x.partBits
 	st := x.ensureAggSpill()
 
-	// 1. Convert any pre-switch sharedGroups entries + pre-switch PairSize
-	// dlogs / spilled distDir into key-embedded kdistDir and groupDir (for
-	// sharedOnly keys), then immediately free x.shared and x.dparts.
-	if err := x.convertPreSwitchDistinct(ws, st); err != nil {
-		return err
-	}
-
-	// 2. Drain remaining worker tables, staged logs, and kdlogs onto disk.
+	// 1. Drain remaining worker tables, staged logs, and kdlogs onto disk
+	// BEFORE finishing worker spill files.
 	for _, w := range ws {
 		w.agg.spill()
 		w.agg.spillStagedToDisk()
 		for d := range w.agg.kdlogs {
 			w.agg.spillKdlogToDisk(d)
 		}
-		w.agg.freeWorkerAggRAM()
-		w.agg.freeWorkerDlogRAM()
 	}
 	if err := x.check(); err != nil {
 		return err
 	}
 	if err := st.finishAllFiles(); err != nil {
+		return err
+	}
+
+	// 2. Convert any pre-switch sharedGroups entries + pre-switch PairSize
+	// dlogs / spilled distDir into key-embedded kdistDir and groupDir (for
+	// sharedOnly keys), then immediately free x.shared, x.dparts, and worker RAM.
+	if err := x.convertPreSwitchDistinct(ws, st); err != nil {
+		return err
+	}
+	for _, w := range ws {
+		w.agg.freeWorkerAggRAM()
+		w.agg.freeWorkerDlogRAM()
+	}
+	if err := x.check(); err != nil {
 		return err
 	}
 
@@ -1583,6 +1590,7 @@ func (a *aggWorker) freeWorkerAggRAM() {
 	a.global = nil
 	a.groups = 0
 	if a.tableArena != nil {
+		a.heap.drop()
 		a.tableArena.Free()
 		a.heap.init(a.tableArena)
 	}
