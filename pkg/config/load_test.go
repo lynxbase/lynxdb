@@ -883,3 +883,44 @@ func TestQueryTimeout(t *testing.T) {
 		t.Fatalf("negative timeout: %v", err)
 	}
 }
+
+func TestQueryMaxTimeRange(t *testing.T) {
+	defaults := DefaultConfig()
+	if defaults.Query.MaxTimeRange.Duration() != 0 {
+		t.Fatalf("default query.max_time_range = %s", defaults.Query.MaxTimeRange)
+	}
+	t.Setenv(LYNXDB_QUERY_MAX_TIME_RANGE, "")
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	for value, want := range map[string]time.Duration{
+		"0": 0, `"0"`: 0, "0s": 0, `"7d"`: 7 * 24 * time.Hour, "24h": 24 * time.Hour, "30m": 30 * time.Minute,
+	} {
+		if err := os.WriteFile(path, []byte("query:\n  max_time_range: "+value+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, _, err := Load(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := cfg.Query.MaxTimeRange.Duration(); got != want {
+			t.Errorf("%s: got %s, want %s", value, got, want)
+		}
+	}
+	t.Setenv(LYNXDB_QUERY_MAX_TIME_RANGE, "7d")
+	for _, entry := range Entries(path) {
+		if entry.Key == "query.max_time_range" && (entry.Source != "env var" || entry.Value != "7d") {
+			t.Fatalf("max_time_range entry: %+v", entry)
+		}
+	}
+	cfg, _, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	applied, changes := Reload(defaults, cfg)
+	if applied.Query.MaxTimeRange.Duration() != 7*24*time.Hour || strings.Join(changes.HotReloaded, ",") != "query.max_time_range" {
+		t.Fatalf("max_time_range %s, changes %+v", applied.Query.MaxTimeRange, changes)
+	}
+	cfg.Query.MaxTimeRange = -1
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "must not be negative (0 = unlimited)") {
+		t.Fatalf("negative max_time_range: %v", err)
+	}
+}
