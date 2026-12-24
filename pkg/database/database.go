@@ -121,6 +121,9 @@ type Config struct {
 	ResultCacheBytes int64
 	// QueryTimeout limits execution after admission. Zero means unlimited.
 	QueryTimeout time.Duration
+	// MaxTimeRange limits the widest time range any scan of a query may cover.
+	// Zero disables the server-wide limit (per-index overrides still apply).
+	MaxTimeRange time.Duration
 	// JobTTL is how long a finished job stays; zero means five minutes.
 	JobTTL time.Duration
 	// RootPool anchors server-wide memory pools (Ingest, Merge, Cache,
@@ -150,20 +153,23 @@ type DB struct {
 	core *columnar.DB
 	log  *slog.Logger
 
-	ingestBudget  *colstore.IngestBudget
-	mergeBudget   *colstore.MergeBudget
-	spillQuota    *spill.DiskQuota
-	spillStore    *spill.LocalStore
-	scheduler     AdmissionScheduler
-	fastScheduler *FairQueueScheduler
-	resultCache   *exec.ResultCache
-	jobs          jobs
-	maxMemory     atomic.Int64
-	queryTimeout  atomic.Int64
-	retentionMu   sync.Mutex
-	retention     RetentionStats
-	pressure      atomic.Pointer[pressure]
-	spaceUnknown  atomic.Bool
+	ingestBudget    *colstore.IngestBudget
+	mergeBudget     *colstore.MergeBudget
+	spillQuota      *spill.DiskQuota
+	spillStore      *spill.LocalStore
+	scheduler       AdmissionScheduler
+	fastScheduler   *FairQueueScheduler
+	resultCache     *exec.ResultCache
+	jobs            jobs
+	maxMemory       atomic.Int64
+	queryTimeout    atomic.Int64
+	maxTimeRange    atomic.Int64
+	timeRangeActive atomic.Int64
+	timeRangeMu     sync.Mutex
+	retentionMu     sync.Mutex
+	retention       RetentionStats
+	pressure        atomic.Pointer[pressure]
+	spaceUnknown    atomic.Bool
 	// expired counts the events refused for being older than the
 	// retention, and told how many of them the log has reported.
 	expired atomic.Int64
@@ -269,6 +275,7 @@ func Open(cfg Config) (*DB, error) {
 	db.checkSpace()
 	db.maxMemory.Store(cfg.MaxMemory)
 	db.SetQueryTimeout(cfg.QueryTimeout)
+	db.SetMaxTimeRange(cfg.MaxTimeRange)
 	db.jobs.byID = map[string]*Job{}
 	if cfg.Scheduler != nil {
 		db.scheduler = cfg.Scheduler
@@ -463,6 +470,9 @@ func (db *DB) Index(name string) (columnar.IndexStats, bool) { return db.core.In
 // DeleteIndex removes the index and reports its events and committed bytes.
 func (db *DB) DeleteIndex(index string) (columnar.DeletedIndex, bool, error) {
 	removed, found, err := db.core.DeleteIndex(index)
+	if found {
+		db.refreshTimeRangeActive()
+	}
 	return removed, found, db.writeError(err)
 }
 
@@ -477,6 +487,9 @@ func (db *DB) SetRetention(index string, retention *time.Duration) (bool, error)
 // NoWordIndex.
 func (db *DB) CreateIndex(index string, want columnar.Settings) (columnar.Settings, bool, error) {
 	settings, created, err := db.core.Create(index, want)
+	if created {
+		db.refreshTimeRangeActive()
+	}
 	return settings, created, db.writeError(err)
 }
 
@@ -521,7 +534,13 @@ func (db *DB) Fields(index string) ([]string, bool) {
 func (db *DB) Snapshot(index string) (*colstore.Snapshot, bool) { return db.core.Snapshot(index) }
 
 // Drop removes an index and its events; it reports whether there was one.
-func (db *DB) Drop(index string) (bool, error) { return db.core.Drop(index) }
+func (db *DB) Drop(index string) (bool, error) {
+	dropped, err := db.core.Drop(index)
+	if dropped {
+		db.refreshTimeRangeActive()
+	}
+	return dropped, err
+}
 
 // Compact makes the events appended to an index durable and merges each of
 // its partitions into one sorted run, and returns once that is done; it
@@ -561,6 +580,11 @@ type QueryOptions struct {
 	// Timeout caps the database execution limit. Zero inherits it and a
 	// negative value exempts an internal caller from the limit.
 	Timeout time.Duration
+	// MaxTimeRange overrides the database's query.max_time_range limit for
+	// this query: > 0 sets the limit, < 0 disables it (exempting internal
+	// callers or configured exceptions), 0 uses the database default and
+	// per-index overrides.
+	MaxTimeRange time.Duration
 	// NoCache bypasses result reuse for this query execution.
 	NoCache bool
 	// IOStats optionally accumulates per-query object-store and tiered-cache
@@ -637,6 +661,11 @@ func (db *DB) Query(ctx context.Context, c *query.Compiled, opts QueryOptions) (
 // reservation stay held until consume returns, including during stream writes.
 // The execution deadline ends before consume starts.
 func (db *DB) QueryInto(ctx context.Context, c *query.Compiled, opts QueryOptions, consume func(*columnar.Result)) (err error) {
+	if db.timeRangeLimitActive(opts) {
+		if err := db.checkTimeRangeAdmission(c, &opts); err != nil {
+			return err
+		}
+	}
 	release, err := db.acquire(ctx, opts)
 	if err != nil {
 		return err
