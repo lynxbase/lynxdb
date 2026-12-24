@@ -1109,7 +1109,7 @@ func (sp *IndexedSplit) narrowMatchWordIndex(ctx context.Context, vbIdx int, col
 	}
 
 	// 2. Settled prefix.
-	if pfx, isPfx := pat.AppendPrefix(nil); isPfx && len(pfx) > 0 && !pat.PrefixHasIK() {
+	if pfx, isPfx := pat.AppendPrefix(nil); isPfx && len(pfx) > 0 {
 		hasDir, nextScratch, err := sp.ix.WordDirInto(dirCtx, vbIdx, colID, &sp.wordDir, sp.dirScratch)
 		sp.dirScratch = nextScratch
 		if err != nil || !hasDir {
@@ -1121,6 +1121,9 @@ func (sp *IndexedSplit) narrowMatchWordIndex(ctx context.Context, vbIdx int, col
 		lo, hi := sp.wordDir.FindPrefix(pfx)
 		if lo == hi {
 			return true, nil, nil
+		}
+		if pat.PrefixHasIK() && sp.wordDir.HasNonASCIIWord(lo, hi) {
+			return false, nil, nil
 		}
 		var union []uint16
 		for wi := lo; wi < hi; wi++ {

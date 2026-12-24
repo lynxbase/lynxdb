@@ -116,7 +116,7 @@ func runLake(ctx context.Context, src LakeSource, plan Node, opts Options) (*Res
 	if err != nil {
 		return nil, err
 	}
-	if q.located != nil || q.places || q.rest {
+	if q.located != nil || q.final != nil || q.rest {
 		return nil, unsupported("lake execution does not support part-placed row lookups")
 	}
 	// Disable part-level time-ordered dedup skip; sink handles Dedup over batches.
@@ -195,9 +195,9 @@ func runLake(ctx context.Context, src LakeSource, plan Node, opts Options) (*Res
 			if slot < 0 || slot >= len(x.workers) {
 				slot = 0
 			}
-			blocksTotal.Add(1)
+			seq := blocksTotal.Add(1)
 
-			return x.lakeBlock(slot, batch)
+			return x.lakeBlock(slot, seq, batch)
 		})
 		if scanErr != nil && !errors.Is(scanErr, errEnough) {
 			return nil, budget.Check(scanErr)
@@ -225,8 +225,8 @@ func runLake(ctx context.Context, src LakeSource, plan Node, opts Options) (*Res
 				if batch.Rows == 0 {
 					continue
 				}
-				blocksTotal.Add(1)
-				if berr := x.lakeBlock(0, &batch); berr != nil {
+				seq := blocksTotal.Add(1)
+				if berr := x.lakeBlock(0, seq, &batch); berr != nil {
 					if errors.Is(berr, errEnough) {
 						scanErr = errEnough
 
@@ -583,7 +583,7 @@ func (w *worker) openLakeBatch(batch *LakeBatch) {
 	}
 }
 
-func (x *execution) lakeBlock(slot int, batch *LakeBatch) error {
+func (x *execution) lakeBlock(slot int, blockSeq int64, batch *LakeBatch) error {
 	if err := x.check(); err != nil {
 		return err
 	}
@@ -595,6 +595,7 @@ func (x *execution) lakeBlock(slot int, batch *LakeBatch) error {
 		w = newWorker(x)
 		x.workers[slot] = w
 	}
+	w.place = blockSeq << 16
 	w.openLakeBatch(batch)
 	q := x.q
 

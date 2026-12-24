@@ -15,6 +15,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/colstore/tokenfilter"
 	"github.com/lynxbase/lynxdb/pkg/lake/catalog"
 	"github.com/lynxbase/lynxdb/pkg/lake/lxidx"
+	"github.com/lynxbase/lynxdb/pkg/vec"
 )
 
 const hourNanos = int64(time.Hour)
@@ -434,7 +435,7 @@ func extractDirWordPred(e *exec.Expr) (colName string, pat tokenfilter.Pattern, 
 	if w, isW := pat.AppendWord(nil); isW && len(w) > 0 {
 		return colName, pat, false, false, w, true
 	}
-	if pfx, isP := pat.AppendPrefix(nil); isP && len(pfx) > 0 && !pat.PrefixHasIK() {
+	if pfx, isP := pat.AppendPrefix(nil); isP && len(pfx) > 0 {
 		return colName, pat, false, true, pfx, true
 	}
 
@@ -651,6 +652,11 @@ func tryTier0SingleGroup(
 				continue
 			}
 			lo, hi := dir.FindPrefix(spec.foldedWord)
+			if lo != hi && spec.pat.PrefixHasIK() && dir.HasNonASCIIWord(lo, hi) {
+				out.remainingVBlocks = append(out.remainingVBlocks, vi)
+
+				continue
+			}
 			switch {
 			case lo == hi:
 				matchedLive = 0
@@ -788,15 +794,15 @@ func evalExprOnVBlockMeta(e *exec.Expr, ix *lxidx.Index, file catalog.LakeFile, 
 		return evalBytesCmp(st.ConstVal, lit, op)
 	}
 	// Check integer/float min/max bounds for definite exclusion or inclusion.
-	if st.Flags&lxidx.StatHasMinMaxInt != 0 && lit.Kind == 2 { // vec.KindInt
+	if st.Flags&lxidx.StatHasMinMaxInt != 0 && lit.Kind == vec.KindInt {
 		return evalRangeInt(st.MinInt, st.MaxInt, st.NullCount > 0, lit.Int, op)
 	}
 	if st.Flags&lxidx.StatHasMinMaxFloat != 0 && st.Flags&lxidx.StatNoNaN != 0 {
 		var fv float64
 		switch lit.Kind {
-		case 2: // KindInt
+		case vec.KindInt:
 			fv = float64(lit.Int)
-		case 3: // KindFloat
+		case vec.KindFloat:
 			fv = lit.Float
 		default:
 			return triUnknown
@@ -848,23 +854,23 @@ func evalScalarCmp(val any, lit exec.Value, op exec.Op) triState {
 	case string:
 		return evalBytesCmp([]byte(v), lit, op)
 	case int64:
-		if lit.Kind == 2 { // vec.KindInt
+		if lit.Kind == vec.KindInt {
 			return evalIntCmp(v, lit.Int, op)
 		}
 	case int32:
-		if lit.Kind == 2 {
+		if lit.Kind == vec.KindInt {
 			return evalIntCmp(int64(v), lit.Int, op)
 		}
 	case int:
-		if lit.Kind == 2 {
+		if lit.Kind == vec.KindInt {
 			return evalIntCmp(int64(v), lit.Int, op)
 		}
 	case float64:
-		if lit.Kind == 3 {
+		if lit.Kind == vec.KindFloat {
 			return evalFloatCmp(v, lit.Float, op)
 		}
 	case bool:
-		if lit.Kind == 1 {
+		if lit.Kind == vec.KindBool {
 			eq := v == lit.Bool
 			switch op {
 			case exec.OpEq:
@@ -879,7 +885,7 @@ func evalScalarCmp(val any, lit exec.Value, op exec.Op) triState {
 }
 
 func evalBytesCmp(val []byte, lit exec.Value, op exec.Op) triState {
-	if lit.Kind != 4 { // vec.KindString
+	if lit.Kind != vec.KindString {
 		return triUnknown
 	}
 	c := bytes.Compare(val, lit.Bytes)

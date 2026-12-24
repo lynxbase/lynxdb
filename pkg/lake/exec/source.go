@@ -721,10 +721,12 @@ func (s *LakeSource) openParquetPartSource(file catalog.LakeFile, defTier, defKi
 func (s *LakeSource) openSidecarPartSource(ref indexer.SidecarRef, defTier, defKind string) *cache.TieredReader {
 	key := s.resolveIndexKey(ref.SidecarURI)
 	ts := s.wrapStore(s.indexStore(), defTier, defKind)
+	// SidecarRef.SourceETag is the Parquet source object's ETag, not the
+	// .lxidx sidecar object's ETag; the sidecar key itself is content-addressed
+	// by (sha256_uri, source_size, source_etag), so leave ETag empty here.
 	tr := cache.NewTieredReader(ts, s.L1Cache, s.L2Cache, objstore.ObjectMeta{
 		Key:  key,
 		Size: ref.SidecarSize,
-		ETag: objstore.NormalizeETag(ref.SourceETag),
 	})
 
 	return tr
