@@ -541,23 +541,7 @@ func (x *execution) held() int64 {
 	}
 	for _, w := range x.workers {
 		if w != nil {
-			n += w.arena.Size() + w.held() + w.sink.held() + w.agg.coded.held()
-			if w.agg.tableArena != nil {
-				n += w.agg.tableArena.Size()
-			}
-			if w.agg.stageArena != nil {
-				n += w.agg.stageArena.Size()
-			}
-			for _, a := range w.agg.dlogArenas {
-				if a != nil {
-					n += a.Size()
-				}
-			}
-			for _, a := range w.agg.kdlogArenas {
-				if a != nil {
-					n += a.Size()
-				}
-			}
+			n += w.arena.Size() + w.held() + w.sink.held() + w.agg.coded.held() + w.agg.sp.held()
 			if w.agg.table != nil {
 				n += w.agg.table.Retained() + 8*cap(w.agg.words)
 			}

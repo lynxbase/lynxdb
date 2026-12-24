@@ -16,6 +16,69 @@ import (
 // sharedGroups.
 const keyEmbeddedGroupID uint32 = math.MaxUint32
 
+// aggWorkerSpill holds per-worker spill arenas, file handles, and scratch
+// buffers. Allocated only when x.spill != nil && x.budget != nil so in-RAM
+// queries incur zero struct bloat or GC pointer scan overhead on worker.
+type aggWorkerSpill struct {
+	tableArena   *mem.Arena
+	stageArena   *mem.Arena
+	dlogArenas   []*mem.Arena
+	kdlogArenas  []*mem.Arena
+	kdlogs       []*vec.KeyPartitions
+	groupSpill   spill.File
+	groupSpillID uint32
+	distSpill    spill.File
+	distSpillID  uint32
+	spillBuf     []byte
+	krec         []byte
+}
+
+func (sp *aggWorkerSpill) held() int {
+	if sp == nil {
+		return 0
+	}
+	n := 0
+	if sp.tableArena != nil {
+		n += sp.tableArena.Size()
+	}
+	if sp.stageArena != nil {
+		n += sp.stageArena.Size()
+	}
+	for _, a := range sp.dlogArenas {
+		if a != nil {
+			n += a.Size()
+		}
+	}
+	for _, a := range sp.kdlogArenas {
+		if a != nil {
+			n += a.Size()
+		}
+	}
+	return n
+}
+
+func (sp *aggWorkerSpill) releaseArenas() {
+	if sp == nil {
+		return
+	}
+	if sp.tableArena != nil {
+		sp.tableArena.Free()
+	}
+	if sp.stageArena != nil {
+		sp.stageArena.Free()
+	}
+	for _, a := range sp.dlogArenas {
+		if a != nil {
+			a.Free()
+		}
+	}
+	for _, a := range sp.kdlogArenas {
+		if a != nil {
+			a.Free()
+		}
+	}
+}
+
 // aggSpillState coordinates .lxsp spill files and compact per-partition chunk
 // directories across workers and mergers for one query execution.
 type aggSpillState struct {
@@ -285,8 +348,12 @@ func (a *aggWorker) spillStagedToDisk() {
 	if err := x.enterGroupSpill(); err != nil {
 		return
 	}
+	if a.sp == nil {
+		a.sp = &aggWorkerSpill{}
+	}
+	sp := a.sp
 	st := x.ensureAggSpill()
-	if a.groupSpill == nil {
+	if sp.groupSpill == nil {
 		f, err := x.spill.Create(x.queryID, spill.OpAgg)
 		if err != nil {
 			x.recordSpillErr(err)
@@ -302,8 +369,8 @@ func (a *aggWorker) spillStagedToDisk() {
 			x.recordSpillErr(err)
 			return
 		}
-		a.groupSpill = f
-		a.groupSpillID = st.addFile(f)
+		sp.groupSpill = f
+		sp.groupSpillID = st.addFile(f)
 		x.noteSpilled(spill.FileHeaderSize)
 	}
 
@@ -315,7 +382,7 @@ func (a *aggWorker) spillStagedToDisk() {
 		raw int64
 	}
 	var refs []pendingRef
-	buf := a.spillBuf[:0]
+	buf := sp.spillBuf[:0]
 	for p := range parts {
 		if a.staged.Len(p) == 0 {
 			continue
@@ -329,7 +396,7 @@ func (a *aggWorker) spillStagedToDisk() {
 			if len(buf) == 0 {
 				return true
 			}
-			off, frameBytes, err := a.groupSpill.WriteFrame(uint32(p), rows, buf)
+			off, frameBytes, err := sp.groupSpill.WriteFrame(uint32(p), rows, buf)
 			if err != nil {
 				x.recordSpillErr(err)
 				return false
@@ -337,7 +404,7 @@ func (a *aggWorker) spillStagedToDisk() {
 			x.noteSpilled(int64(frameBytes))
 			refs = append(refs, pendingRef{
 				p:   p,
-				ref: spill.ChunkRef{Offset: off, FileID: a.groupSpillID, RowCount: rows},
+				ref: spill.ChunkRef{Offset: off, FileID: sp.groupSpillID, RowCount: rows},
 				raw: int64(len(buf)),
 			})
 			buf = buf[:0]
@@ -362,7 +429,7 @@ func (a *aggWorker) spillStagedToDisk() {
 			flush()
 		}
 	}
-	a.spillBuf = buf[:0]
+	sp.spillBuf = buf[:0]
 
 	if len(refs) > 0 {
 		st.mu.Lock()
@@ -375,8 +442,8 @@ func (a *aggWorker) spillStagedToDisk() {
 
 	// Reclaim 100% of staged arena slabs immediately.
 	a.staged = nil
-	if a.stageArena != nil {
-		a.stageArena.Free()
+	if sp.stageArena != nil {
+		sp.stageArena.Free()
 	}
 }
 
@@ -484,8 +551,12 @@ func (x *execution) enterDistinctSpill() error {
 }
 
 func (a *aggWorker) ensureDistSpillFile(st *aggSpillState) (spill.File, uint32, bool) {
-	if a.distSpill != nil {
-		return a.distSpill, a.distSpillID, true
+	if a.sp == nil {
+		a.sp = &aggWorkerSpill{}
+	}
+	sp := a.sp
+	if sp.distSpill != nil {
+		return sp.distSpill, sp.distSpillID, true
 	}
 	x := a.w.x
 	f, err := x.spill.Create(x.queryID, spill.OpDistinct)
@@ -503,14 +574,14 @@ func (a *aggWorker) ensureDistSpillFile(st *aggSpillState) (spill.File, uint32, 
 		x.recordSpillErr(err)
 		return nil, 0, false
 	}
-	a.distSpill = f
-	a.distSpillID = st.addFile(f)
+	sp.distSpill = f
+	sp.distSpillID = st.addFile(f)
 	x.noteSpilled(spill.FileHeaderSize)
-	return f, a.distSpillID, true
+	return f, sp.distSpillID, true
 }
 
 // spillDlogToDisk drains a worker's PairSize dlogs[d] into its worker-local
-// distinct .lxsp file and frees a.dlogArenas[d] immediately.
+// distinct .lxsp file and frees a.sp.dlogArenas[d] immediately.
 func (a *aggWorker) spillDlogToDisk(d int) {
 	if d >= len(a.dlogs) || a.dlogs[d] == nil || a.dlogs[d].Size() == 0 {
 		return
@@ -524,6 +595,7 @@ func (a *aggWorker) spillDlogToDisk(d int) {
 	if !ok {
 		return
 	}
+	sp := a.sp
 	log := a.dlogs[d]
 	targetChunk := x.spillChunkTarget()
 	type pendingRef struct {
@@ -532,7 +604,7 @@ func (a *aggWorker) spillDlogToDisk(d int) {
 		raw int64
 	}
 	var refs []pendingRef
-	buf := a.spillBuf[:0]
+	buf := sp.spillBuf[:0]
 	for p := range log.Partitions() {
 		if log.Len(p) == 0 {
 			continue
@@ -578,7 +650,7 @@ func (a *aggWorker) spillDlogToDisk(d int) {
 			flush()
 		}
 	}
-	a.spillBuf = buf[:0]
+	sp.spillBuf = buf[:0]
 	if len(refs) > 0 {
 		st.mu.Lock()
 		for _, r := range refs {
@@ -587,9 +659,9 @@ func (a *aggWorker) spillDlogToDisk(d int) {
 		}
 		st.mu.Unlock()
 	}
-	if d < len(a.dlogArenas) && a.dlogArenas[d] != nil {
-		a.dlogArenas[d].Free()
-		a.dlogs[d] = vec.NewKeyPartitions(a.dlogArenas[d], partitionBits)
+	if d < len(sp.dlogArenas) && sp.dlogArenas[d] != nil {
+		sp.dlogArenas[d].Free()
+		a.dlogs[d] = vec.NewKeyPartitions(sp.dlogArenas[d], partitionBits)
 	}
 }
 
@@ -599,30 +671,34 @@ func (a *aggWorker) spillDlogToDisk(d int) {
 //	[8B keyHash][4B keyLen][keyBytes][8B valLo][8B valHi]
 func (a *aggWorker) addDistinctKey(d int, keyHash uint64, key []byte, lo, hi uint64) {
 	x := a.w.x
-	if a.kdlogs == nil {
-		a.kdlogs = make([]*vec.KeyPartitions, a.plan.distinct)
-		a.kdlogArenas = make([]*mem.Arena, a.plan.distinct)
+	if a.sp == nil {
+		a.sp = &aggWorkerSpill{}
 	}
-	if a.kdlogs[d] == nil {
-		a.kdlogArenas[d] = mem.NewArenaWithBudget(x.budget, x.op)
-		a.kdlogs[d] = vec.NewKeyPartitions(a.kdlogArenas[d], x.partBits)
+	sp := a.sp
+	if sp.kdlogs == nil {
+		sp.kdlogs = make([]*vec.KeyPartitions, a.plan.distinct)
+		sp.kdlogArenas = make([]*mem.Arena, a.plan.distinct)
 	}
-	rec := a.krec[:0]
+	if sp.kdlogs[d] == nil {
+		sp.kdlogArenas[d] = mem.NewArenaWithBudget(x.budget, x.op)
+		sp.kdlogs[d] = vec.NewKeyPartitions(sp.kdlogArenas[d], x.partBits)
+	}
+	rec := sp.krec[:0]
 	rec = binary.LittleEndian.AppendUint32(rec, uint32(len(key)))
 	rec = append(rec, key...)
 	rec = binary.LittleEndian.AppendUint64(rec, lo)
 	rec = binary.LittleEndian.AppendUint64(rec, hi)
-	a.krec = rec
-	a.kdlogs[d].Add(keyHash, rec)
+	sp.krec = rec
+	sp.kdlogs[d].Add(keyHash, rec)
 
 	share := max(64<<10, x.limits.StageBudget/len(x.workers))
-	if a.kdlogs[d].Size() > share || (a.kdlogs[d].Size() >= 128<<10 && x.shouldSpill()) {
+	if sp.kdlogs[d].Size() > share || (sp.kdlogs[d].Size() >= 128<<10 && x.shouldSpill()) {
 		a.spillKdlogToDisk(d)
 	}
 }
 
 func (a *aggWorker) spillKdlogToDisk(d int) {
-	if d >= len(a.kdlogs) || a.kdlogs[d] == nil || a.kdlogs[d].Size() == 0 {
+	if a.sp == nil || d >= len(a.sp.kdlogs) || a.sp.kdlogs[d] == nil || a.sp.kdlogs[d].Size() == 0 {
 		return
 	}
 	x := a.w.x
@@ -631,7 +707,8 @@ func (a *aggWorker) spillKdlogToDisk(d int) {
 	if !ok {
 		return
 	}
-	log := a.kdlogs[d]
+	sp := a.sp
+	log := sp.kdlogs[d]
 	parts := 1 << x.partBits
 	targetChunk := x.spillChunkTarget()
 	type pendingRef struct {
@@ -640,7 +717,7 @@ func (a *aggWorker) spillKdlogToDisk(d int) {
 		raw int64
 	}
 	var refs []pendingRef
-	buf := a.spillBuf[:0]
+	buf := sp.spillBuf[:0]
 	for p := range log.Partitions() {
 		if log.Len(p) == 0 {
 			continue
@@ -688,7 +765,7 @@ func (a *aggWorker) spillKdlogToDisk(d int) {
 			flush()
 		}
 	}
-	a.spillBuf = buf[:0]
+	sp.spillBuf = buf[:0]
 	if len(refs) > 0 {
 		st.mu.Lock()
 		for _, r := range refs {
@@ -697,9 +774,9 @@ func (a *aggWorker) spillKdlogToDisk(d int) {
 		}
 		st.mu.Unlock()
 	}
-	if d < len(a.kdlogArenas) && a.kdlogArenas[d] != nil {
-		a.kdlogArenas[d].Free()
-		a.kdlogs[d] = vec.NewKeyPartitions(a.kdlogArenas[d], x.partBits)
+	if d < len(sp.kdlogArenas) && sp.kdlogArenas[d] != nil {
+		sp.kdlogArenas[d].Free()
+		sp.kdlogs[d] = vec.NewKeyPartitions(sp.kdlogArenas[d], x.partBits)
 	}
 }
 
@@ -1214,8 +1291,10 @@ func (x *execution) finishKeyEmbeddedAggregate(ws []*worker, floats []bool) erro
 	for _, w := range ws {
 		w.agg.spill()
 		w.agg.spillStagedToDisk()
-		for d := range w.agg.kdlogs {
-			w.agg.spillKdlogToDisk(d)
+		if w.agg.sp != nil {
+			for d := range w.agg.sp.kdlogs {
+				w.agg.spillKdlogToDisk(d)
+			}
 		}
 	}
 	if err := x.check(); err != nil {
@@ -1589,16 +1668,18 @@ func (a *aggWorker) freeWorkerAggRAM() {
 	}
 	a.global = nil
 	a.groups = 0
-	if a.tableArena != nil {
-		a.heap.drop()
-		a.tableArena.Free()
-		a.heap.init(a.tableArena)
-	}
 	a.staged = nil
-	if a.stageArena != nil {
-		a.stageArena.Free()
+	if a.sp != nil {
+		if a.sp.tableArena != nil {
+			a.heap.drop()
+			a.sp.tableArena.Free()
+			a.heap.init(a.sp.tableArena)
+		}
+		if a.sp.stageArena != nil {
+			a.sp.stageArena.Free()
+		}
+		a.sp.spillBuf = nil
 	}
-	a.spillBuf = nil
 	_ = a.acct.SetNow(0)
 }
 
@@ -1606,17 +1687,20 @@ func (a *aggWorker) freeWorkerDlogRAM() {
 	for d := range a.dlogs {
 		a.dlogs[d] = nil
 	}
-	for d := range a.dlogArenas {
-		if a.dlogArenas[d] != nil {
-			a.dlogArenas[d].Free()
+	if a.sp == nil {
+		return
+	}
+	for d := range a.sp.dlogArenas {
+		if a.sp.dlogArenas[d] != nil {
+			a.sp.dlogArenas[d].Free()
 		}
 	}
-	for d := range a.kdlogs {
-		a.kdlogs[d] = nil
+	for d := range a.sp.kdlogs {
+		a.sp.kdlogs[d] = nil
 	}
-	for d := range a.kdlogArenas {
-		if a.kdlogArenas[d] != nil {
-			a.kdlogArenas[d].Free()
+	for d := range a.sp.kdlogArenas {
+		if a.sp.kdlogArenas[d] != nil {
+			a.sp.kdlogArenas[d].Free()
 		}
 	}
 }

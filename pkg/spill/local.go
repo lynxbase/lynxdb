@@ -296,12 +296,14 @@ func (s *LocalStore) Create(queryID, op string) (File, error) {
 			linkedPath = ""
 		}
 	}
+	bw := bufioWriterPool.Get().(*bufio.Writer)
+	bw.Reset(f)
 	return &localFile{
 		store:      s,
 		op:         op,
 		f:          f,
 		linkedPath: linkedPath,
-		bw:         bufio.NewWriterSize(f, DefaultBufioBytes),
+		bw:         bw,
 		compress:   s.compress,
 		cipher:     s.cipher,
 	}, nil
@@ -343,6 +345,7 @@ type localFile struct {
 	linkedPath string
 
 	bw          *bufio.Writer
+	hdrBuf      [FrameHeaderSize]byte
 	comp        lz4.Compressor
 	compBuf     []byte
 	encBuf      []byte
@@ -386,7 +389,11 @@ func (lf *localFile) releaseScratch() {
 		lf.acct.Release(lf.acctCharged)
 		lf.acctCharged = 0
 	}
-	lf.bw = nil
+	if lf.bw != nil {
+		lf.bw.Reset(nil)
+		bufioWriterPool.Put(lf.bw)
+		lf.bw = nil
+	}
 	lf.compBuf = nil
 	lf.encBuf = nil
 	lf.comp = lz4.Compressor{}
@@ -471,8 +478,7 @@ func (lf *localFile) WriteFrame(partitionID, rowCount uint32, payload []byte) (i
 		return 0, 0, err
 	}
 
-	var fh [FrameHeaderSize]byte
-	EncodeFrameHeader(fh[:], FrameHeader{
+	EncodeFrameHeader(lf.hdrBuf[:], FrameHeader{
 		PartitionID: partitionID,
 		RowCount:    rowCount,
 		RawLen:      uint32(len(payload)),
@@ -480,7 +486,7 @@ func (lf *localFile) WriteFrame(partitionID, rowCount uint32, payload []byte) (i
 		Flags:       flags,
 		CRC32C:      crc32.Checksum(stored, castagnoliTable),
 	})
-	if _, err := lf.bw.Write(fh[:]); err != nil {
+	if _, err := lf.bw.Write(lf.hdrBuf[:]); err != nil {
 		return 0, 0, lf.wrapWriteErr(err, int64(frameBytes))
 	}
 	if len(stored) > 0 {
@@ -600,10 +606,10 @@ func ReadFrameAtScratch(f File, offset int64, dst, storedBuf, scratchBuf []byte)
 	return fh, out, storedBuf, scratchBuf, nil
 }
 
-func readFullAt(r io.ReaderAt, buf []byte, off int64) (int, error) {
+func readFullAt(f *os.File, buf []byte, off int64) (int, error) {
 	total := 0
 	for total < len(buf) {
-		n, err := r.ReadAt(buf[total:], off+int64(total))
+		n, err := f.ReadAt(buf[total:], off+int64(total))
 		total += n
 		if err != nil {
 			if err == io.EOF && total == len(buf) {

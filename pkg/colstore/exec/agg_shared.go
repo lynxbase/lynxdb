@@ -38,7 +38,9 @@ func (s *sharedGroups) id(w *worker, key []byte, hash uint64) uint32 {
 		sh := &s.shards[0]
 		sh.use(w)
 		id := sh.id(s, w, key, hash)
-		w.x.checkKeyEmbedded()
+		if w.x.spill != nil && w.x.budget != nil {
+			w.x.checkKeyEmbedded()
+		}
 		return id
 	}
 	sh := &s.shards[hash>>58]
@@ -46,7 +48,7 @@ func (s *sharedGroups) id(w *worker, key []byte, hash uint64) uint32 {
 	sh.use(w)
 	id := sh.id(s, w, key, hash)
 	sh.mu.Unlock()
-	if id&127 == 0 {
+	if id&127 == 0 && w.x.spill != nil && w.x.budget != nil {
 		w.x.checkKeyEmbedded()
 	}
 	return id
@@ -54,9 +56,19 @@ func (s *sharedGroups) id(w *worker, key []byte, hash uint64) uint32 {
 
 func (sh *groupShard) use(w *worker) {
 	if sh.table == nil {
-		sh.arena = mem.NewArenaWithBudget(w.x.budget, w.x.op)
-		sh.table = vec.NewByteTable(sh.arena)
+		if w.x.spill != nil && w.x.budget != nil {
+			sh.arena = mem.NewArenaWithBudget(w.x.budget, w.x.op)
+			sh.table = vec.NewByteTable(sh.arena)
+		} else {
+			sh.table = vec.NewByteTable(w.arena)
+		}
 		sh.acct.Init(w.x.budget, w.x.op)
+		return
+	}
+	if sh.arena == nil {
+		// In-RAM fast path: borrow caller's arena (all worker arenas outlive
+		// the merge) so touching a shard never allocates a dedicated slab.
+		sh.table.SetArena(w.arena)
 	}
 }
 
@@ -64,16 +76,23 @@ func (sh *groupShard) id(s *sharedGroups, w *worker, key []byte, hash uint64) ui
 	before := sh.table.Len()
 	local := sh.table.IDHashed(key, hash)
 	if local == before {
+		arena := sh.arena
+		if arena == nil {
+			arena = w.arena
+		}
 		if len(w.x.workers) == 1 {
 			s.count.Store(uint32(local + 1))
 		} else {
-			sh.ids = append(mem.Grow(sh.arena, sh.ids, 1), s.count.Add(1)-1)
+			sh.ids = append(mem.Grow(arena, sh.ids, 1), s.count.Add(1)-1)
 		}
 		r := int64(sh.table.Retained())
 		if r != sh.acct.Held() {
 			_ = sh.acct.SetNow(r)
 		}
-		curHeld := r + int64(sh.arena.Size())
+		curHeld := r
+		if sh.arena != nil {
+			curHeld += int64(sh.arena.Size())
+		}
 		if delta := curHeld - sh.lastHeld; delta != 0 {
 			sh.lastHeld = curHeld
 			s.heldBytes.Add(delta)
@@ -132,11 +151,13 @@ func (a *aggWorker) sharedRunIDs(p *keyPart, inPlace bool) {
 				continue
 			}
 			s.lglobal[g] = sh.id(shared, a.w, a.localKey(p, inPlace, g), h)
-			if g&127 == 127 {
+			if g&127 == 127 && a.w.x.spill != nil && a.w.x.budget != nil {
 				a.w.x.checkKeyEmbedded()
 			}
 		}
-		a.w.x.checkKeyEmbedded()
+		if a.w.x.spill != nil && a.w.x.budget != nil {
+			a.w.x.checkKeyEmbedded()
+		}
 		return
 	}
 	// Before a run receives its ID, its slot links to the next run of
@@ -165,6 +186,8 @@ func (a *aggWorker) sharedRunIDs(p *keyPart, inPlace bool) {
 				s.lglobal[g] = sh.id(shared, a.w, a.localKey(p, inPlace, g), s.lhash[g])
 			}
 		}()
-		a.w.x.checkKeyEmbedded()
+		if a.w.x.spill != nil && a.w.x.budget != nil {
+			a.w.x.checkKeyEmbedded()
+		}
 	}
 }

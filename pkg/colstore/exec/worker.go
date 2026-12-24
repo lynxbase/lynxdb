@@ -342,22 +342,7 @@ func (w *worker) release() {
 		w.agg.table.Release()
 		wordPool.Put(w.agg.words)
 	}
-	if w.agg.tableArena != nil {
-		w.agg.tableArena.Free()
-	}
-	if w.agg.stageArena != nil {
-		w.agg.stageArena.Free()
-	}
-	for _, a := range w.agg.dlogArenas {
-		if a != nil {
-			a.Free()
-		}
-	}
-	for _, a := range w.agg.kdlogArenas {
-		if a != nil {
-			a.Free()
-		}
-	}
+	w.agg.sp.releaseArenas()
 	w.agg.coded.release()
 	w.agg.acct.ReleaseAll()
 	w.sink.release()

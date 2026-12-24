@@ -6,9 +6,18 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
+	"sync"
 
 	"github.com/pierrec/lz4/v4"
 )
+
+var bufioReaderPool = sync.Pool{
+	New: func() any { return bufio.NewReaderSize(nil, DefaultBufioBytes) },
+}
+
+var bufioWriterPool = sync.Pool{
+	New: func() any { return bufio.NewWriterSize(nil, DefaultBufioBytes) },
+}
 
 const (
 	// FileHeaderSize is the fixed 16-byte .lxsp file header size.
@@ -239,15 +248,21 @@ type FrameReader struct {
 }
 
 // NewFrameReader validates the 16-byte .lxsp header from r and returns a
-// sequential FrameReader.
+// sequential FrameReader. Call Close when finished to return the pooled
+// 256 KiB bufio.Reader.
 func NewFrameReader(r io.Reader, cipher Cipher) (*FrameReader, error) {
-	br := bufio.NewReaderSize(r, DefaultBufioBytes)
+	br := bufioReaderPool.Get().(*bufio.Reader)
+	br.Reset(r)
 	var hdrBuf [FileHeaderSize]byte
 	if _, err := io.ReadFull(br, hdrBuf[:]); err != nil {
+		br.Reset(nil)
+		bufioReaderPool.Put(br)
 		return nil, fmt.Errorf("%w: read file header: %v", ErrCorruptSpill, err)
 	}
 	fh, err := DecodeFileHeader(hdrBuf[:])
 	if err != nil {
+		br.Reset(nil)
+		bufioReaderPool.Put(br)
 		return nil, err
 	}
 	return &FrameReader{
@@ -256,6 +271,16 @@ func NewFrameReader(r io.Reader, cipher Cipher) (*FrameReader, error) {
 		header: fh,
 		offset: FileHeaderSize,
 	}, nil
+}
+
+// Close releases the pooled bufio.Reader owned by r. Safe to call multiple times.
+func (r *FrameReader) Close() {
+	if r == nil || r.br == nil {
+		return
+	}
+	r.br.Reset(nil)
+	bufioReaderPool.Put(r.br)
+	r.br = nil
 }
 
 // Header returns the decoded 16-byte .lxsp file header.

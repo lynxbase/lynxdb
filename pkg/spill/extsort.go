@@ -296,8 +296,12 @@ func (s *ExtSorter) Add(key, payload []byte) error {
 }
 
 // SpillRun sorts the buffered in-memory rows and writes them as one LZ4 .lxsp
-// KindSortRun file, then resets in-memory buffers to reclaim RAM immediately.
+// KindSortRun file, then resets in-memory buffers.
 func (s *ExtSorter) SpillRun() error {
+	return s.spillRun(true)
+}
+
+func (s *ExtSorter) spillRun(reuseBufs bool) error {
 	if len(s.entries) == 0 {
 		return nil
 	}
@@ -319,7 +323,6 @@ func (s *ExtSorter) SpillRun() error {
 		return err
 	}
 
-	// Target chunk size adapts under very tight budgets so merge buffers fit.
 	targetChunk := s.effectiveChunkBytes()
 	if err := s.writeSortedChunks(f, targetChunk); err != nil {
 		_ = f.Close()
@@ -334,13 +337,25 @@ func (s *ExtSorter) SpillRun() error {
 	}
 	s.runs = append(s.runs, f)
 
-	// Release backing slices immediately so RAM drops back to baseline.
-	s.entries = nil
-	s.radixBuf = nil
-	s.keyArena = nil
-	s.payloadOffs = []uint32{0}
-	s.payloadData = nil
-	s.chunkBuf = nil
+	// Under tight memory pressure or during Finish(), drop backing slices
+	// completely so RAM returns to baseline. Otherwise reuse slices across
+	// consecutive runs to avoid repeated multi-MiB reallocations.
+	if !reuseBufs || (s.budget != nil && s.budget.ShouldSpill()) {
+		s.entries = nil
+		s.radixBuf = nil
+		s.keyArena = nil
+		s.payloadOffs = []uint32{0}
+		s.payloadData = nil
+		s.chunkBuf = nil
+	} else {
+		s.entries = s.entries[:0]
+		s.radixBuf = s.radixBuf[:0]
+		s.keyArena = s.keyArena[:0]
+		s.payloadOffs = s.payloadOffs[:1]
+		s.payloadOffs[0] = 0
+		s.payloadData = s.payloadData[:0]
+		s.chunkBuf = s.chunkBuf[:0]
+	}
 	return s.acct.SetNow(s.heldBytes())
 }
 
@@ -465,12 +480,21 @@ func (s *ExtSorter) Finish(ctx context.Context) (*ExtSortReader, error) {
 		return r, nil
 	}
 
-	// External path: flush remaining buffered rows as a final run.
+	// External path: flush remaining buffered rows and drop all run buffers
+	// before opening K-way merge readers.
 	if len(s.entries) > 0 {
-		if err := s.SpillRun(); err != nil {
+		if err := s.spillRun(false); err != nil {
 			_ = s.Close()
 			return nil, err
 		}
+	} else {
+		s.entries = nil
+		s.radixBuf = nil
+		s.keyArena = nil
+		s.payloadOffs = nil
+		s.payloadData = nil
+		s.chunkBuf = nil
+		_ = s.acct.SetNow(0)
 	}
 	s.finished = true
 
@@ -860,12 +884,46 @@ func (t *loserTree) release(acct *mem.Account) {
 		acct.Release(t.charged)
 		t.charged = 0
 	}
+	for i := range t.cursors {
+		t.cursors[i].fr.Close()
+	}
 	t.cursors = nil
 	t.losers = nil
 }
 
-// less reports whether run a's current item strictly precedes run b's.
-func (t *loserTree) less(a, b int32) bool {
+// replay bubbles leaf idx up to the root, storing each defeated runner at its
+// internal node and the overall winner in losers[0]. Compares inline uint64
+// prefixes in registers directly before falling back to lessSlow on ties or
+// exhausted runs.
+func (t *loserTree) replay(idx int32) {
+	winner := idx
+	cursors := t.cursors
+	losers := t.losers
+	parent := (int(idx) + t.k) >> 1
+	for parent > 0 {
+		loser := losers[parent]
+		if loser < 0 {
+			losers[parent] = winner
+			return
+		}
+		cl := &cursors[loser]
+		cw := &cursors[winner]
+		var loserWins bool
+		if !cl.exhausted && !cw.exhausted && cl.curPrefix != cw.curPrefix {
+			loserWins = cl.curPrefix < cw.curPrefix
+		} else {
+			loserWins = t.lessSlow(loser, winner)
+		}
+		if loserWins {
+			losers[parent] = winner
+			winner = loser
+		}
+		parent >>= 1
+	}
+	losers[0] = winner
+}
+
+func (t *loserTree) lessSlow(a, b int32) bool {
 	ca := &t.cursors[a]
 	cb := &t.cursors[b]
 	if ca.exhausted != cb.exhausted {
@@ -874,33 +932,10 @@ func (t *loserTree) less(a, b int32) bool {
 	if ca.exhausted {
 		return a < b
 	}
-	if ca.curPrefix != cb.curPrefix {
-		return ca.curPrefix < cb.curPrefix
-	}
 	if c := bytes.Compare(ca.curKey, cb.curKey); c != 0 {
 		return c < 0
 	}
 	return a < b
-}
-
-// replay bubbles leaf idx up to the root, storing each defeated runner at its
-// internal node and the overall winner in losers[0].
-func (t *loserTree) replay(idx int32) {
-	winner := idx
-	parent := (int(idx) + t.k) >> 1
-	for parent > 0 {
-		loser := t.losers[parent]
-		if loser < 0 {
-			t.losers[parent] = winner
-			return
-		}
-		if t.less(loser, winner) {
-			t.losers[parent] = winner
-			winner = loser
-		}
-		parent >>= 1
-	}
-	t.losers[0] = winner
 }
 
 func (t *loserTree) next() (key, payload []byte, ok bool, err error) {

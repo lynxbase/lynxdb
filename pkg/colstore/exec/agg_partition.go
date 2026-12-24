@@ -278,10 +278,14 @@ func (a *aggWorker) stage(h uint64, tag byte, tagged bool, key []byte, words []i
 	}
 	x := a.w.x
 	if a.staged == nil {
-		if a.stageArena == nil {
-			a.stageArena = mem.NewArenaWithBudget(x.budget, x.op)
+		stageArena := a.w.arena
+		if a.sp != nil {
+			if a.sp.stageArena == nil {
+				a.sp.stageArena = mem.NewArenaWithBudget(x.budget, x.op)
+			}
+			stageArena = a.sp.stageArena
 		}
-		a.staged = vec.NewKeyPartitions(a.stageArena, x.partBits)
+		a.staged = vec.NewKeyPartitions(stageArena, x.partBits)
 	}
 	a.staged.AddKey(h, tag, tagged, key, words, tail)
 	// What the worker holds for the codes of a part is of its share too.
@@ -316,14 +320,18 @@ func (a *aggWorker) unstage() {
 			return
 		}
 		gp := x.partition(p)
-		if gp.arena == nil {
-			gp.arena = mem.NewArenaWithBudget(x.budget, x.op)
+		arena := a.w.arena
+		if x.spill != nil && x.budget != nil {
+			if gp.arena == nil {
+				gp.arena = mem.NewArenaWithBudget(x.budget, x.op)
+			}
+			arena = gp.arena
 		}
 		a.staged.Drain(p, func(chunk []byte) {
 			if x.check() != nil {
 				return
 			}
-			_ = gp.merge(a.plan, chunk, gp.arena, &a.s.lookup, true, x)
+			_ = gp.merge(a.plan, chunk, arena, &a.s.lookup, true, x)
 		})
 	})
 }

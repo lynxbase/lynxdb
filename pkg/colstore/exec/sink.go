@@ -18,6 +18,16 @@ import (
 
 // sink receives the rows a plan produces on one goroutine: it keeps the
 // best rows when the plan sorts with a limit and every row otherwise.
+type sinkSpill struct {
+	budget  *mem.Budget
+	store   spill.Store
+	queryID string
+	x       *execution
+	extSort *spill.ExtSorter
+	keyBuf  []byte
+	payBuf  []byte
+}
+
 type sink struct {
 	q    *query
 	cols []colVec
@@ -27,33 +37,36 @@ type sink struct {
 	first *firstTimes
 	// raw is set when the sink takes every group as the aggregate leaves
 	// it, for what the plan does above the aggregate to run afterwards.
-	raw     bool
-	acct    mem.Account
-	budget  *mem.Budget
-	spill   spill.Store
-	queryID string
-	x       *execution
-	extSort *spill.ExtSorter
-	keyBuf  []byte
-	payBuf  []byte
+	raw  bool
+	acct mem.Account
+	sp   *sinkSpill
 }
 
 func (s *sink) initBudget(b *mem.Budget, op string) {
-	s.budget = b
 	s.acct.Init(b, op)
 }
 
 func (s *sink) initSpill(store spill.Store, queryID string, x *execution) {
-	s.spill = store
-	s.queryID = queryID
-	s.x = x
+	if store == nil || x == nil || x.budget == nil {
+		return
+	}
+	if len(s.q.order) == 0 || s.q.limit > 0 {
+		return
+	}
+	s.sp = &sinkSpill{
+		budget:  x.budget,
+		store:   store,
+		queryID: queryID,
+		x:       x,
+	}
 }
 
 func (s *sink) release() {
-	if s.extSort != nil {
-		_ = s.extSort.Close()
-		s.extSort = nil
+	if s.sp != nil && s.sp.extSort != nil {
+		_ = s.sp.extSort.Close()
+		s.sp.extSort = nil
 	}
+	s.sp = nil
 	s.cols = nil
 	s.acct.ReleaseAll()
 }
@@ -116,8 +129,8 @@ func (s *sink) addBatch(batch []colVec, publishRowTop, leadNonNumStr bool) error
 			}
 		}
 	default:
-		if !s.raw && len(s.q.order) > 0 && s.q.limit == 0 && s.spill != nil && s.budget != nil &&
-			(s.extSort != nil || (len(s.cols) > 0 && s.cols[0].len() >= 1024 && s.budget.ShouldSpill())) {
+		if s.sp != nil && !s.raw &&
+			(s.sp.extSort != nil || (len(s.cols) > 0 && s.cols[0].len() >= 1024 && s.sp.budget.ShouldSpill())) {
 			if err := s.spillBatchToExtSort(batch, n); err != nil {
 				return err
 			}
@@ -132,19 +145,20 @@ func (s *sink) addBatch(batch []colVec, publishRowTop, leadNonNumStr bool) error
 }
 
 func (s *sink) spillBatchToExtSort(batch []colVec, n int) error {
-	if s.extSort == nil {
-		s.extSort = spill.NewExtSorter(spill.ExtSorterConfig{
-			Store:   s.spill,
-			QueryID: s.queryID,
-			Budget:  s.budget,
+	sp := s.sp
+	if sp.extSort == nil {
+		sp.extSort = spill.NewExtSorter(spill.ExtSorterConfig{
+			Store:   sp.store,
+			QueryID: sp.queryID,
+			Budget:  sp.budget,
 		})
-		// Move any rows already buffered in s.cols into s.extSort first.
+		// Move any rows already buffered in s.cols into sp.extSort first.
 		if len(s.cols) > 0 && s.cols[0].len() > 0 {
 			prevN := s.cols[0].len()
 			for i := range prevN {
-				s.keyBuf = appendOrderKey(s.keyBuf[:0], s.q, s.cols, i)
-				s.payBuf = encodeColVecRow(s.payBuf[:0], s.cols, i)
-				if err := s.extSort.Add(s.keyBuf, s.payBuf); err != nil {
+				sp.keyBuf = appendOrderKey(sp.keyBuf[:0], s.q, s.cols, i)
+				sp.payBuf = encodeColVecRow(sp.payBuf[:0], s.cols, i)
+				if err := sp.extSort.Add(sp.keyBuf, sp.payBuf); err != nil {
 					return err
 				}
 			}
@@ -155,9 +169,9 @@ func (s *sink) spillBatchToExtSort(batch []colVec, n int) error {
 		}
 	}
 	for i := range n {
-		s.keyBuf = appendOrderKey(s.keyBuf[:0], s.q, batch, i)
-		s.payBuf = encodeColVecRow(s.payBuf[:0], batch, i)
-		if err := s.extSort.Add(s.keyBuf, s.payBuf); err != nil {
+		sp.keyBuf = appendOrderKey(sp.keyBuf[:0], s.q, batch, i)
+		sp.payBuf = encodeColVecRow(sp.payBuf[:0], batch, i)
+		if err := sp.extSort.Add(sp.keyBuf, sp.payBuf); err != nil {
 			return err
 		}
 	}
@@ -763,13 +777,16 @@ func gather(ctx context.Context, q *query, sinks []*sink, budget *mem.Budget, op
 	queryID := "q"
 	var execRef *execution
 	for _, s := range sinks {
-		if s.extSort != nil {
+		if s.sp == nil {
+			continue
+		}
+		if s.sp.extSort != nil {
 			anyExtSort = true
 		}
-		if store == nil && s.spill != nil {
-			store = s.spill
-			queryID = s.queryID
-			execRef = s.x
+		if store == nil && s.sp.store != nil {
+			store = s.sp.store
+			queryID = s.sp.queryID
+			execRef = s.sp.x
 		}
 	}
 	if anyExtSort && len(q.order) > 0 && q.limit == 0 {
@@ -901,12 +918,12 @@ func gatherExtSort(ctx context.Context, q *query, sinks []*sink, budget *mem.Bud
 
 	var keyBuf, payBuf []byte
 	for _, s := range sinks {
-		if s.extSort != nil {
-			if err := merged.AdoptFrom(s.extSort); err != nil {
+		if s.sp != nil && s.sp.extSort != nil {
+			if err := merged.AdoptFrom(s.sp.extSort); err != nil {
 				return nil, err
 			}
-			_ = s.extSort.Close()
-			s.extSort = nil
+			_ = s.sp.extSort.Close()
+			s.sp.extSort = nil
 		}
 		if len(s.cols) > 0 && s.cols[0].len() > 0 {
 			n := s.cols[0].len()

@@ -293,9 +293,6 @@ func (t *joinHashTable) insert(row map[string]event.Value, key []byte, h uint64,
 }
 
 func (t *joinHashTable) probeFirst(key []byte, h uint64) int32 {
-	if t == nil || !t.indexed || t.keys == nil || t.keys.Len() == 0 {
-		return -1
-	}
 	kid, ok := t.keys.LookupHashed(key, h)
 	if !ok {
 		return -1

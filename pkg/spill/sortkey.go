@@ -84,15 +84,33 @@ func AppendSortKeyBool(dst []byte, v bool, desc bool) []byte {
 
 // AppendSortKeyInt appends a memcomparable int64 key component matching
 // exec.Compare (exact 64-bit integer order, unified with float64 and numeric
-// strings).
+// strings). Compact layout stays under the Go inline budget so hot sort-key
+// encoding loops avoid function-call overhead.
 func AppendSortKeyInt(dst []byte, v int64, desc bool) []byte {
-	start := len(dst)
-	dst = appendOrderedInt(dst, v)
-	dst = append(dst, sortNumNative)
-	if desc {
-		invertBytes(dst[start:])
+	var tag uint8
+	var bits uint64
+	if v >= minExactFloatInt && v <= maxExactFloatInt {
+		tag = sortTagNumExactF64
+		bits = orderedFloat64Bits(float64(v))
+	} else {
+		if v < minExactFloatInt {
+			tag = sortTagNumNegInt64
+		} else {
+			tag = sortTagNumPosInt64
+		}
+		bits = uint64(v) ^ (uint64(1) << 63)
 	}
-	return dst
+	var tail uint8 = sortNumNative
+	if desc {
+		tag = ^tag
+		bits = ^bits
+		tail = ^tail
+	}
+	var buf [10]byte
+	buf[0] = tag
+	binary.BigEndian.PutUint64(buf[1:9], bits)
+	buf[9] = tail
+	return append(dst, buf[:]...)
 }
 
 // AppendSortKeyFloat appends a memcomparable float64 key component matching
