@@ -464,13 +464,20 @@ func (w *worker) window(sb *colstore.SharedBlock, from, to int) {
 }
 
 // sharedColumn returns the rows of the open window that a column slot holds
-// in the block of a range scan.
+// in the block of a range scan, or from an open LakeBatch when ordered is nil.
 func (w *worker) sharedColumn(path int, kind vec.Kind) *vec.Column {
 	if w.ext != nil {
 		return w.extColumn(path, kind)
 	}
 	o := w.q.ordered
 	s := path*kindSlots + int(kind) - 1
+	if o == nil {
+		if w.state[s] == slotDecoded {
+			return &w.cols[s]
+		}
+
+		return nil
+	}
 	var c *vec.Column
 	if k := o.slotKey[s]; k >= 0 {
 		c = w.shared.Keys.Column(int(k), kind)

@@ -92,6 +92,7 @@ Ctrl+C and `SIGTERM` cancel a running query and exit with code 130. Both server 
 
 - **Server** (default): `POST /api/v1/query` to `--server`, whatever stdin is. A query the server promotes to an asynchronous job (HTTP 202) is polled until it finishes or `--timeout` expires (default 6 minutes). When the server is unreachable and stdin is not a terminal, the connection error suggests `--file -`.
 - **Local** (`--file <path|glob>`, `--file -` for stdin): the query is compiled first, then the input is loaded into the index `main` of a database the CLI opens in a temporary directory, the query runs in process, and the directory is removed. Each CSV or TSV data row, JSON object, JSON array element or text line is one event. Detection runs separately for each file. The CLI skips oversized records as described under [ingest](#ingest). A JSON object line is stored as it is; any other line keeps its text in `_raw`, its timestamp as the event time and its `key=value` pairs as fields. Up to 20 lines are checked for combined (Apache/Nginx) and syslog formats, whose fields are extracted while loading; `--raw` disables that detection. The fields `source` and `sourcetype` of a text line are the file path, `stdin` or `--source`, and `--sourcetype`. A Parquet file, told by its first bytes, loads as `POST /api/v1/ingest` loads one, reading only the columns the query uses. A local query that names no source reads `main`: `| where x > 1` and `where x > 1` run as `source=main | where x > 1`, and leading search terms, as in `error | stats count()`, run as `search source=main error | stats count()`. A leading word that is a misspelled command (`wher`) or an unsupported Splunk command (`tail`) fails with `unknown command`; use `search` or quotes to search for it. In every mode a leading `|` must be followed by a command.
+- **Lake** (`--lake <s3-prefix-or-iceberg-uri>`): executes directly against external S3 Apache Parquet prefixes or Apache Iceberg v2/v3 tables without rehydrating data into LynxDB `.part` files. Pass `--index-prefix <s3-uri>` to accelerate queries via `.lxidx` sidecars across Tier 0 (0-Parquet-GET metadata counts), Tier 1 (selective page fetch with two-stage late materialization and SIMD verification), and Tier 2 (automatic hybrid fallback to raw Parquet scanning). Pass `--lake-snapshot <id>` to pin an Iceberg snapshot or `--no-sidecar` for raw Tier 2 A/B comparison.
 - **Plan only** (`--explain`, or a local query that starts with `explain`): compiles in the CLI and prints the logical plan, optimized plan and optimizer rules. Reads no input, needs no server.
 
 | Flag | Short | Default | Description |
@@ -110,7 +111,20 @@ Ctrl+C and `SIGTERM` cancel a running query and exit with code 130. Both server 
 | `--explain` | | `false` | Print the compiled plans without running the query |
 | `--input-format` | | `auto` | Local input format, `auto`, `text`, `json`, `ndjson`, `csv`, `tsv` or `parquet` |
 | `--raw` | | `false` | Disable log format detection; local mode |
-| `--binary-as-string` | | `false` | Read binary Parquet columns without a string annotation as text, not hex; local mode |
+| `--binary-as-string` | | `false` | Read binary Parquet columns without a string annotation as text, not hex; local and lake modes |
+| `--lake` | | | External S3 Parquet prefix or Apache Iceberg table URI to query directly |
+| `--index-prefix` | | | Shadow S3 prefix holding `.lxidx` sidecars and manifest for `--lake` |
+| `--lake-snapshot` | | `0` | Apache Iceberg snapshot ID to query (`0` selects current snapshot) |
+| `--no-sidecar` | | `false` | Disable `.lxidx` sidecars and scan raw Parquet via Tier 2 for A/B comparison |
+| `--workers` | | `0` | Maximum concurrent lake query workers (`0` defaults to `GOMAXPROCS`) |
+| `--endpoint` | | | Custom S3 endpoint URL for `--lake` source bucket |
+| `--region` | | | AWS region for `--lake` source bucket |
+| `--index-endpoint` | | | Custom S3 endpoint URL for `--index-prefix` (defaults to `--endpoint`) |
+| `--index-region` | | | AWS region for `--index-prefix` (defaults to `--region`) |
+| `--force-path-style` | | `false` | Use path-style S3 URLs for `--lake` |
+| `--anonymous` | | `false` | Send unsigned S3 requests for `--lake` |
+| `--cache-dir` | | | Local NVMe L2 cache directory for `--lake` (empty disables disk cache) |
+| `--time-field` | | | Parquet column names to use as event timestamp for `--lake` |
 
 Time flags select events in `[from, to)` and take `now`, an offset back from now (`-15m`, `-1h`, `-7d`, `-2w`), a snap to the start of a unit in UTC, after an offset or alone (`-1d@d`, `@d`, `@w` for Monday), or a date or time (`2026-01-15`, `2026-01-15 08:00`, `2026-01-15T08:00:00Z`; UTC without a zone). `--since` with `--from` or `--to`, a value in no such form, `--from` after `--to`, and a start after now (`--since`, `--from` alone or `default_since`) are usage errors (exit 2) raised before any input loads or any request is sent. Relative times go to the server as text and resolve on its clock; a local query resolves them after its input loads.
 

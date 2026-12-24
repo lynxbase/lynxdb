@@ -232,7 +232,9 @@ type worker struct {
 	// ext holds external-scan state (batch, time wrapper, unsorted dict
 	// verdicts, per-RG dense code agg); nil on local mmap scans so worker
 	// stays in its original size class with zero GC scan overhead.
-	ext   *extWorkerState
+	ext *extWorkerState
+	// lake holds lake-scan state for RunLake; nil on local mmap scans.
+	lake  *lakeWorkerState
 	from  int
 	whole bool
 	// decoded records that the block had a column decoded.
@@ -393,6 +395,7 @@ func (w *worker) release() {
 		w.ext.release()
 		w.ext = nil
 	}
+	w.lake = nil
 	w.agg.acct.ReleaseAll()
 	w.sink.release()
 	w.releaseVerdictLUTs()
