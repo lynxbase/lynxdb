@@ -16,11 +16,12 @@ import (
 
 const (
 	// DefaultIndex is the destination index for OTLP log records.
-	DefaultIndex = "main"
+	DefaultIndex = DefaultLogsIndex
 
 	maxFlattenDepth       = 64
 	maxVariantDepth       = 256
 	maxPooledScratchBytes = 4 << 20
+	maxPooledExtraTargets = 16
 	smallAttrCap          = 16
 )
 
@@ -44,13 +45,28 @@ type SubmitBatchResult struct {
 // Callers retain ownership of b and return it to shred.Put after SubmitBatchFunc returns.
 type SubmitBatchFunc func(ctx context.Context, index string, b *shred.Batch) (SubmitBatchResult, error)
 
+// MapOptions configures OTLP batch mapping, index routing, and per-request bounds.
+type MapOptions struct {
+	Shred                shred.Options
+	Router               *Router
+	HeaderIndex          string
+	MaxIndexesPerRequest int
+	// AuthorizeIndex, when non-nil, checks whether the caller may write to a
+	// resolved destination index (extension hook for index-scoped API keys, #175).
+	// Unauthorized resources are rejected in PartialSuccess.
+	AuthorizeIndex func(index string) bool
+}
+
 // MapStats summarizes how MapLogsToBatches classified incoming OTLP records.
 type MapStats struct {
-	Accepted       int
-	Rejected       int
-	EmptyRecords   int
-	InvalidRecords int
-	ErrorMessage   string
+	Accepted            int
+	Rejected            int
+	EmptyRecords        int
+	InvalidRecords      int
+	InvalidIndexRecords int
+	IndexLimitRecords   int
+	UnauthorizedRecords int
+	ErrorMessage        string
 }
 
 // IndexBatch pairs a destination index with its pooled shredded batch.
@@ -110,8 +126,43 @@ type fieldHint struct {
 	field *shred.Field
 }
 
-type batchMapper struct {
+type batchTarget struct {
+	index      string
+	batch      *shred.Batch
 	times      []int64
+	row        int
+	totalBytes int
+}
+
+func (t *batchTarget) ensureBatch(opts shred.Options) *shred.Batch {
+	if t.batch == nil {
+		t.batch = shred.Get(opts)
+	}
+	return t.batch
+}
+
+func (t *batchTarget) reset(keepTimes bool) {
+	t.index = ""
+	t.batch = nil
+	t.row = 0
+	t.totalBytes = 0
+	if !keepTimes || cap(t.times) > maxPooledScratchBytes/8 {
+		t.times = nil
+	} else {
+		t.times = t.times[:0]
+	}
+}
+
+type batchMapper struct {
+	// Primary single-index fast path target lives inline to avoid map/slice
+	// allocations when a request targets one destination index.
+	primary     batchTarget
+	hasPrimary  bool
+	extra       []batchTarget
+	extraUsed   int
+	targetIdx   map[string]int
+	activeBatch *shred.Batch
+
 	variantBuf []byte
 	pathBuf    []byte
 	hexBuf     []byte
@@ -133,7 +184,7 @@ type batchMapper struct {
 var mapperPool = sync.Pool{
 	New: func() any {
 		return &batchMapper{
-			times:       make([]int64, 0, 64),
+			primary:     batchTarget{times: make([]int64, 0, 64)},
 			variantBuf:  make([]byte, 0, 1024),
 			pathBuf:     make([]byte, 0, 128),
 			hexBuf:      make([]byte, 0, 128),
@@ -153,6 +204,25 @@ func getMapper() *batchMapper {
 func putMapper(m *batchMapper) {
 	// Drop oversized buffers back to GC so a single multi-MiB record does not
 	// pin large backing arrays in the pool.
+	m.primary.reset(true)
+	m.hasPrimary = false
+	for i := 0; i < m.extraUsed; i++ {
+		m.extra[i].reset(i < maxPooledExtraTargets)
+	}
+	if len(m.extra) > maxPooledExtraTargets {
+		clear(m.extra[maxPooledExtraTargets:])
+		m.extra = m.extra[:maxPooledExtraTargets]
+	}
+	m.extraUsed = 0
+	if m.targetIdx != nil {
+		if len(m.targetIdx) > 128 {
+			m.targetIdx = nil
+		} else {
+			clear(m.targetIdx)
+		}
+	}
+	m.activeBatch = nil
+
 	if cap(m.variantBuf) > maxPooledScratchBytes {
 		m.variantBuf = nil
 	} else {
@@ -173,11 +243,6 @@ func putMapper(m *batchMapper) {
 	} else {
 		m.resBuf = m.resBuf[:0]
 	}
-	if cap(m.times) > maxPooledScratchBytes/8 {
-		m.times = nil
-	} else {
-		m.times = m.times[:0]
-	}
 	clear(m.attrSmall)
 	m.attrSmall = m.attrSmall[:0]
 	if m.attrMap != nil {
@@ -196,6 +261,84 @@ func putMapper(m *batchMapper) {
 	clear(m.resEntries)
 	m.resEntries = m.resEntries[:0]
 	mapperPool.Put(m)
+}
+
+func (m *batchMapper) canAcceptIndex(index string, maxIndexes int) bool {
+	if !m.hasPrimary || m.primary.index == index {
+		return maxIndexes > 0
+	}
+	if m.extraUsed > 0 {
+		if _, exists := m.targetIdx[index]; exists {
+			return true
+		}
+	}
+	return 1+m.extraUsed < maxIndexes
+}
+
+func (m *batchMapper) getTarget(index string, maxIndexes int) (*batchTarget, bool) {
+	if !m.hasPrimary {
+		if maxIndexes <= 0 {
+			return nil, false
+		}
+		m.hasPrimary = true
+		m.primary.index = index
+		return &m.primary, true
+	}
+	if m.primary.index == index {
+		return &m.primary, true
+	}
+	if m.extraUsed == 0 {
+		if maxIndexes <= 1 {
+			return nil, false
+		}
+		if m.targetIdx == nil {
+			m.targetIdx = make(map[string]int, 8)
+		}
+		m.targetIdx[m.primary.index] = 0
+	} else if slot, ok := m.targetIdx[index]; ok {
+		if slot == 0 {
+			return &m.primary, true
+		}
+		return &m.extra[slot-1], true
+	}
+	if 1+m.extraUsed >= maxIndexes {
+		return nil, false
+	}
+	slot := m.extraUsed
+	m.extraUsed++
+	if slot >= len(m.extra) {
+		m.extra = append(m.extra, batchTarget{times: make([]int64, 0, 16)})
+	}
+	t := &m.extra[slot]
+	t.index = index
+	m.targetIdx[index] = slot + 1
+	return t, true
+}
+
+func (m *batchMapper) switchBatch(batch *shred.Batch) {
+	if m.activeBatch == batch {
+		return
+	}
+	if m.activeBatch != nil {
+		clear(m.attrHints)
+		m.attrHints = m.attrHints[:0]
+		clear(m.nestedHints)
+		m.nestedHints = m.nestedHints[:0]
+	}
+	m.activeBatch = batch
+}
+
+func (m *batchMapper) releaseTargets() {
+	if m.primary.batch != nil {
+		shred.Put(m.primary.batch)
+		m.primary.batch = nil
+	}
+	for i := 0; i < m.extraUsed; i++ {
+		if m.extra[i].batch != nil {
+			shred.Put(m.extra[i].batch)
+			m.extra[i].batch = nil
+		}
+	}
 }
 
 func (m *batchMapper) fieldStrHint(b *shred.Batch, slot int, key string) *shred.Field {
@@ -318,47 +461,56 @@ func MapLogsToBatches(resourceLogs []*logspb.ResourceLogs, opts shred.Options) (
 // MapLogsToBatchesInto appends mapped batches to dst (allowing callers to
 // supply a stack-backed [1]IndexBatch slice for zero-allocation mapping).
 func MapLogsToBatchesInto(dst []IndexBatch, resourceLogs []*logspb.ResourceLogs, opts shred.Options) (batches []IndexBatch, stats MapStats) {
+	return MapLogsToBatchesWithOptions(dst, resourceLogs, MapOptions{Shred: opts})
+}
+
+// MapLogsToBatchesWithOptions partitions OTLP ResourceLogs by resolved
+// destination index into pooled typed shred.Batch buffers.
+// Callers must release returned batches via ReleaseBatches (or shred.Put).
+func MapLogsToBatchesWithOptions(dst []IndexBatch, resourceLogs []*logspb.ResourceLogs, opts MapOptions) (batches []IndexBatch, stats MapStats) {
 	if len(resourceLogs) == 0 {
 		return nil, MapStats{}
 	}
-	m := getMapper()
-	defer putMapper(m)
 
-	var b *shred.Batch
+	router := opts.Router
+	if router == nil {
+		router = defaultRouter
+	}
+	maxIndexes := opts.MaxIndexesPerRequest
+	if maxIndexes <= 0 {
+		maxIndexes = DefaultMaxIndexesPerRequest
+	}
+
+	// Level 1 header override applies uniformly to the entire request.
+	fixedHeaderIdx := opts.HeaderIndex
+	if fixedHeaderIdx != "" {
+		if !router.ValidateIndex(fixedHeaderIdx) {
+			n := CountLogRecords(resourceLogs)
+			stats.InvalidIndexRecords = n
+			stats.Rejected = n
+			stats.ErrorMessage = "rejected records with invalid destination index"
+			return nil, stats
+		}
+		if opts.AuthorizeIndex != nil && !opts.AuthorizeIndex(fixedHeaderIdx) {
+			n := CountLogRecords(resourceLogs)
+			stats.UnauthorizedRecords = n
+			stats.Rejected = n
+			stats.ErrorMessage = "unauthorized destination index"
+			return nil, stats
+		}
+	}
+
+	m := getMapper()
 	ok := false
 	defer func() {
-		if !ok && b != nil {
-			shred.Put(b)
+		if !ok {
+			m.releaseTargets()
 		}
+		putMapper(m)
 	}()
 
 	now := time.Now().UnixNano()
-	var (
-		fSource       *shred.Field
-		fSourceType   *shred.Field
-		fHost         *shred.Field
-		fScopeName    *shred.Field
-		fScopeVersion *shred.Field
-		fEventName    *shred.Field
-		fLevel        *shred.Field
-		fTraceID      *shred.Field
-		fSpanID       *shred.Field
-		fRaw          *shred.Field
-	)
-
-	ensureBatch := func() *shred.Batch {
-		if b == nil {
-			b = shred.Get(opts)
-			fSource = b.FieldOfString("source")
-			fSourceType = b.FieldOfString("sourcetype")
-		}
-		return b
-	}
-
-	row := 0
-	totalBytes := 0
-	var idBuf [64]byte
-	var sevBuf [32]byte
+	hasScopeRules := fixedHeaderIdx == "" && router.HasScopeRules(SignalLogs)
 
 	for _, rl := range resourceLogs {
 		if rl == nil {
@@ -369,7 +521,36 @@ func MapLogsToBatchesInto(dst []IndexBatch, resourceLogs []*logspb.ResourceLogs,
 			continue
 		}
 
-		resResolved := false
+		resAttrs := rl.GetResource().GetAttributes()
+		var resIndex string
+		if !hasScopeRules {
+			if fixedHeaderIdx != "" {
+				resIndex = fixedHeaderIdx
+			} else {
+				var err error
+				resIndex, err = router.Resolve(SignalLogs, "", resAttrs, "")
+				if err != nil {
+					n := countScopeLogRecords(scopeLogs)
+					stats.InvalidIndexRecords += n
+					stats.Rejected += n
+					continue
+				}
+			}
+			if fixedHeaderIdx == "" && opts.AuthorizeIndex != nil && !opts.AuthorizeIndex(resIndex) {
+				n := countScopeLogRecords(scopeLogs)
+				stats.UnauthorizedRecords += n
+				stats.Rejected += n
+				continue
+			}
+			if !m.canAcceptIndex(resIndex, maxIndexes) {
+				n := countScopeLogRecords(scopeLogs)
+				stats.IndexLimitRecords += n
+				stats.Rejected += n
+				continue
+			}
+		}
+
+		var resResolvedBatch *shred.Batch
 		var source, host string
 
 		for _, sl := range scopeLogs {
@@ -384,181 +565,302 @@ func MapLogsToBatchesInto(dst []IndexBatch, resourceLogs []*logspb.ResourceLogs,
 			scopeName := scope.GetName()
 			scopeVersion := scope.GetVersion()
 
-			for _, rec := range records {
-				if !isNonVacuous(rec) {
-					stats.EmptyRecords++
-					stats.Rejected++
-					continue
-				}
-
-				batch := ensureBatch()
-				if !resResolved {
-					source, host = m.resolveResource(batch, rl.GetResource().GetAttributes())
-					resResolved = true
-				}
-
-				batch.NextRow()
-				rowBytes := 16 // base envelope & timestamp accounting
-
-				body := rec.GetBody()
-				kvBody, isKvlistBody := kvlistOf(body)
-				trackAttrs := isKvlistBody && len(rec.Attributes) > 0
-				if trackAttrs {
-					m.resetAttrKeys()
-				}
-
+			targetIdx := resIndex
+			if hasScopeRules {
 				var err error
-				m.nestedIdx = 0
-				// 1. Emit LogRecord.Attributes first so explicit OTel attributes take
-				// precedence over KvlistValue body members sharing the same path.
-				for ai, attr := range rec.Attributes {
-					if attr == nil {
-						continue
-					}
-					var n int
-					n, err = m.emitTopAttr(batch, row, ai, attr.Key, attr.Value, trackAttrs)
-					if err != nil {
-						break
-					}
-					rowBytes += n
-				}
-
-				// 2. Emit LogRecord.Body (omitting _raw when body is nil, "", or KvlistValue).
-				if err == nil && body != nil && body.Value != nil {
-					if isKvlistBody {
-						var n int
-						n, err = m.emitBodyKvlist(batch, row, kvBody, trackAttrs)
-						rowBytes += n
-					} else {
-						var n int
-						n, err = m.emitBodyScalarOrArray(batch, row, &fRaw, body)
-						rowBytes += n
-					}
-				}
-
+				targetIdx, err = router.Resolve(SignalLogs, "", resAttrs, scopeName)
 				if err != nil {
-					batch.RollbackRow(row)
-					stats.InvalidRecords++
-					stats.Rejected++
+					stats.InvalidIndexRecords += len(records)
+					stats.Rejected += len(records)
 					continue
 				}
-
-				// 3. Emit envelope metadata and resource attributes (without clobbering
-				// or gathering onto explicit attributes/body fields).
-				if eventName := rec.GetEventName(); eventName != "" {
-					if fEventName == nil {
-						fEventName = batch.FieldOfString("event.name")
-					}
-					if fEventName != nil && !batch.Holds(fEventName, row) {
-						batch.PutStr(fEventName, row, eventName)
-						rowBytes += len("event.name") + len(eventName)
-					}
+				if opts.AuthorizeIndex != nil && !opts.AuthorizeIndex(targetIdx) {
+					stats.UnauthorizedRecords += len(records)
+					stats.Rejected += len(records)
+					continue
 				}
-
-				if sevNum, sevText := rec.GetSeverityNumber(), rec.GetSeverityText(); sevNum != 0 || sevText != "" {
-					if fLevel == nil {
-						fLevel = batch.FieldOfString("level")
-					}
-					if fLevel != nil && !batch.Holds(fLevel, row) {
-						rowBytes += m.putSeverity(batch, fLevel, row, sevNum, sevText, &sevBuf)
-					}
+				if !m.canAcceptIndex(targetIdx, maxIndexes) {
+					stats.IndexLimitRecords += len(records)
+					stats.Rejected += len(records)
+					continue
 				}
-
-				if tid := rec.GetTraceId(); len(tid) > 0 {
-					if fTraceID == nil {
-						fTraceID = batch.FieldOfString("trace_id")
-					}
-					if fTraceID != nil && !batch.Holds(fTraceID, row) {
-						hexBytes := m.encodeIDHex(tid, &idBuf)
-						batch.PutString(fTraceID, row, hexBytes)
-						rowBytes += len("trace_id") + len(hexBytes)
-					}
-				}
-
-				if sid := rec.GetSpanId(); len(sid) > 0 {
-					if fSpanID == nil {
-						fSpanID = batch.FieldOfString("span_id")
-					}
-					if fSpanID != nil && !batch.Holds(fSpanID, row) {
-						hexBytes := m.encodeIDHex(sid, &idBuf)
-						batch.PutString(fSpanID, row, hexBytes)
-						rowBytes += len("span_id") + len(hexBytes)
-					}
-				}
-
-				if scopeName != "" {
-					if fScopeName == nil {
-						fScopeName = batch.FieldOfString("scope.name")
-					}
-					if fScopeName != nil && !batch.Holds(fScopeName, row) {
-						batch.PutStr(fScopeName, row, scopeName)
-						rowBytes += len("scope.name") + len(scopeName)
-					}
-				}
-
-				if scopeVersion != "" {
-					if fScopeVersion == nil {
-						fScopeVersion = batch.FieldOfString("scope.version")
-					}
-					if fScopeVersion != nil && !batch.Holds(fScopeVersion, row) {
-						batch.PutStr(fScopeVersion, row, scopeVersion)
-						rowBytes += len("scope.version") + len(scopeVersion)
-					}
-				}
-
-				if fSource != nil && !batch.Holds(fSource, row) {
-					batch.PutStr(fSource, row, source)
-					rowBytes += len("source") + len(source)
-				}
-				if fSourceType != nil && !batch.Holds(fSourceType, row) {
-					batch.PutStr(fSourceType, row, "otlp")
-					rowBytes += len("sourcetype") + 4
-				}
-				if host != "" {
-					if fHost == nil {
-						fHost = batch.FieldOfString("host")
-					}
-					if fHost != nil && !batch.Holds(fHost, row) {
-						batch.PutStr(fHost, row, host)
-						rowBytes += len("host") + len(host)
-					}
-				}
-
-				rowBytes += m.emitResourceEntries(batch, row)
-
-				ts := now
-				if t := rec.GetTimeUnixNano(); t != 0 {
-					ts = int64(t)
-				} else if t := rec.GetObservedTimeUnixNano(); t != 0 {
-					ts = int64(t)
-				}
-				m.times = append(m.times, ts)
-				totalBytes += rowBytes
-				row++
-				stats.Accepted++
 			}
+
+			// Skip leading vacuous records before acquiring a batch target so
+			// empty-only resources do not consume pooled batches or index slots.
+			first := 0
+			for first < len(records) && !isNonVacuous(records[first]) {
+				stats.EmptyRecords++
+				stats.Rejected++
+				first++
+			}
+			if first == len(records) {
+				continue
+			}
+
+			t, accepted := m.getTarget(targetIdx, maxIndexes)
+			if !accepted {
+				rem := len(records) - first
+				stats.IndexLimitRecords += rem
+				stats.Rejected += rem
+				continue
+			}
+			batch := t.ensureBatch(opts.Shred)
+			m.switchBatch(batch)
+			if resResolvedBatch != batch {
+				source, host = m.resolveResource(batch, resAttrs)
+				resResolvedBatch = batch
+			}
+			m.appendScopeRecords(t, batch, records[first:], source, host, scopeName, scopeVersion, now, &stats)
 		}
 	}
 
+	var reason string
 	if stats.EmptyRecords > 0 && stats.InvalidRecords > 0 {
-		stats.ErrorMessage = "dropped empty and invalid log records"
+		reason = "dropped empty and invalid log records"
 	} else if stats.EmptyRecords > 0 {
-		stats.ErrorMessage = "dropped empty log records"
+		reason = "dropped empty log records"
 	} else if stats.InvalidRecords > 0 {
-		stats.ErrorMessage = "dropped invalid log records"
+		reason = "dropped invalid log records"
 	}
+	if stats.InvalidIndexRecords > 0 {
+		reason = JoinRejectionReason(reason, "rejected records with invalid destination index")
+	}
+	if stats.IndexLimitRecords > 0 {
+		reason = JoinRejectionReason(reason, "exceeded max indexes per request")
+	}
+	if stats.UnauthorizedRecords > 0 {
+		reason = JoinRejectionReason(reason, "unauthorized destination index")
+	}
+	stats.ErrorMessage = reason
 
-	if b != nil {
-		if row > 0 {
-			b.AppendRows(m.times, totalBytes)
-			batches = append(dst, IndexBatch{Index: DefaultIndex, Batch: b})
+	batches = dst
+	if m.hasPrimary && m.primary.batch != nil {
+		if m.primary.row > 0 {
+			m.primary.batch.AppendRows(m.primary.times, m.primary.totalBytes)
+			batches = append(batches, IndexBatch{Index: m.primary.index, Batch: m.primary.batch})
+			m.primary.batch = nil
 		} else {
-			shred.Put(b)
-			b = nil
+			shred.Put(m.primary.batch)
+			m.primary.batch = nil
+		}
+	}
+	for i := 0; i < m.extraUsed; i++ {
+		t := &m.extra[i]
+		if t.batch == nil {
+			continue
+		}
+		if t.row > 0 {
+			t.batch.AppendRows(t.times, t.totalBytes)
+			batches = append(batches, IndexBatch{Index: t.index, Batch: t.batch})
+			t.batch = nil
+		} else {
+			shred.Put(t.batch)
+			t.batch = nil
 		}
 	}
 	ok = true
 	return batches, stats
+}
+
+// lookupFieldCold keeps FieldOfString's slow allocation/map-insert codegen out
+// of the per-record hot loop so the loop stays compact in L1 I-cache.
+//
+//go:noinline
+func lookupFieldCold(b *shred.Batch, name string) *shred.Field {
+	return b.FieldOfString(name)
+}
+
+// appendScopeRecords encodes records into batch with all cached *shred.Field
+// pointers and counters held in local variables to keep the per-record loop
+// compact and register-resident.
+func (m *batchMapper) appendScopeRecords(t *batchTarget, batch *shred.Batch, records []*logspb.LogRecord, source, host, scopeName, scopeVersion string, now int64, stats *MapStats) {
+	var (
+		startRow      = t.row
+		row           = t.row
+		totalBytes    = t.totalBytes
+		times         = t.times
+		fSource       = lookupFieldCold(batch, "source")
+		fSourceType   = lookupFieldCold(batch, "sourcetype")
+		fHost         *shred.Field
+		fScopeName    *shred.Field
+		fScopeVersion *shred.Field
+		fEventName    *shred.Field
+		fLevel        *shred.Field
+		fTraceID      *shred.Field
+		fSpanID       *shred.Field
+		fRaw          *shred.Field
+		emptyCount    int
+		invalidCount  int
+		idBuf         [64]byte
+		sevBuf        [32]byte
+	)
+
+	for _, rec := range records {
+		if !isNonVacuous(rec) {
+			emptyCount++
+			continue
+		}
+
+		batch.NextRow()
+		rowBytes := 16 // base envelope & timestamp accounting
+
+		body := rec.GetBody()
+		kvBody, isKvlistBody := kvlistOf(body)
+		trackAttrs := isKvlistBody && len(rec.Attributes) > 0
+		if trackAttrs {
+			m.resetAttrKeys()
+		}
+
+		var err error
+		m.nestedIdx = 0
+		// 1. Emit LogRecord.Attributes first so explicit OTel attributes take
+		// precedence over KvlistValue body members sharing the same path.
+		for ai, attr := range rec.Attributes {
+			if attr == nil {
+				continue
+			}
+			var n int
+			n, err = m.emitTopAttr(batch, row, ai, attr.Key, attr.Value, trackAttrs)
+			if err != nil {
+				break
+			}
+			rowBytes += n
+		}
+
+		// 2. Emit LogRecord.Body (omitting _raw when body is nil, "", or KvlistValue).
+		if err == nil && body != nil && body.Value != nil {
+			if isKvlistBody {
+				var n int
+				n, err = m.emitBodyKvlist(batch, row, kvBody, trackAttrs)
+				rowBytes += n
+			} else {
+				var n int
+				n, err = m.emitBodyScalarOrArray(batch, row, &fRaw, body)
+				rowBytes += n
+			}
+		}
+
+		if err != nil {
+			batch.RollbackRow(row)
+			invalidCount++
+			continue
+		}
+
+		// 3. Emit envelope metadata and resource attributes (without clobbering
+		// or gathering onto explicit attributes/body fields).
+		if eventName := rec.GetEventName(); eventName != "" {
+			if fEventName == nil {
+				fEventName = lookupFieldCold(batch, "event.name")
+			}
+			if fEventName != nil && !batch.Holds(fEventName, row) {
+				batch.PutStr(fEventName, row, eventName)
+				rowBytes += len("event.name") + len(eventName)
+			}
+		}
+
+		if sevNum, sevText := rec.GetSeverityNumber(), rec.GetSeverityText(); sevNum != 0 || sevText != "" {
+			if fLevel == nil {
+				fLevel = lookupFieldCold(batch, "level")
+			}
+			if fLevel != nil && !batch.Holds(fLevel, row) {
+				rowBytes += m.putSeverity(batch, fLevel, row, sevNum, sevText, &sevBuf)
+			}
+		}
+
+		if tid := rec.GetTraceId(); len(tid) > 0 {
+			if fTraceID == nil {
+				fTraceID = lookupFieldCold(batch, "trace_id")
+			}
+			if fTraceID != nil && !batch.Holds(fTraceID, row) {
+				hexBytes := m.encodeIDHex(tid, &idBuf)
+				batch.PutString(fTraceID, row, hexBytes)
+				rowBytes += len("trace_id") + len(hexBytes)
+			}
+		}
+
+		if sid := rec.GetSpanId(); len(sid) > 0 {
+			if fSpanID == nil {
+				fSpanID = lookupFieldCold(batch, "span_id")
+			}
+			if fSpanID != nil && !batch.Holds(fSpanID, row) {
+				hexBytes := m.encodeIDHex(sid, &idBuf)
+				batch.PutString(fSpanID, row, hexBytes)
+				rowBytes += len("span_id") + len(hexBytes)
+			}
+		}
+
+		if scopeName != "" {
+			if fScopeName == nil {
+				fScopeName = lookupFieldCold(batch, "scope.name")
+			}
+			if fScopeName != nil && !batch.Holds(fScopeName, row) {
+				batch.PutStr(fScopeName, row, scopeName)
+				rowBytes += len("scope.name") + len(scopeName)
+			}
+		}
+
+		if scopeVersion != "" {
+			if fScopeVersion == nil {
+				fScopeVersion = lookupFieldCold(batch, "scope.version")
+			}
+			if fScopeVersion != nil && !batch.Holds(fScopeVersion, row) {
+				batch.PutStr(fScopeVersion, row, scopeVersion)
+				rowBytes += len("scope.version") + len(scopeVersion)
+			}
+		}
+
+		if fSource != nil && !batch.Holds(fSource, row) {
+			batch.PutStr(fSource, row, source)
+			rowBytes += len("source") + len(source)
+		}
+		if fSourceType != nil && !batch.Holds(fSourceType, row) {
+			batch.PutStr(fSourceType, row, "otlp")
+			rowBytes += len("sourcetype") + 4
+		}
+		if host != "" {
+			if fHost == nil {
+				fHost = lookupFieldCold(batch, "host")
+			}
+			if fHost != nil && !batch.Holds(fHost, row) {
+				batch.PutStr(fHost, row, host)
+				rowBytes += len("host") + len(host)
+			}
+		}
+
+		rowBytes += m.emitResourceEntries(batch, row)
+
+		ts := now
+		if tm := rec.GetTimeUnixNano(); tm != 0 {
+			ts = int64(tm)
+		} else if tm := rec.GetObservedTimeUnixNano(); tm != 0 {
+			ts = int64(tm)
+		}
+		times = append(times, ts)
+		totalBytes += rowBytes
+		row++
+	}
+
+	t.row = row
+	t.totalBytes = totalBytes
+	t.times = times
+	stats.Accepted += row - startRow
+	if emptyCount > 0 {
+		stats.EmptyRecords += emptyCount
+		stats.Rejected += emptyCount
+	}
+	if invalidCount > 0 {
+		stats.InvalidRecords += invalidCount
+		stats.Rejected += invalidCount
+	}
+}
+
+func countScopeLogRecords(scopeLogs []*logspb.ScopeLogs) int {
+	total := 0
+	for _, sl := range scopeLogs {
+		total += len(sl.GetLogRecords())
+	}
+	return total
 }
 
 func isNonVacuous(rec *logspb.LogRecord) bool {
