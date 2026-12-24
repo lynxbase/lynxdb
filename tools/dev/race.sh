@@ -10,8 +10,9 @@ if [ -n "${RACE_SHARD:-}" ]; then
     while IFS= read -r pkg; do
         case ${pkg#"$module"/} in
         pkg/colstore/exec) shard="exec" ;;
-        pkg/colstore | pkg/colstore/part | pkg/colstore/tokenfilter) shard=storage ;;
-        *) shard=rest ;;
+        pkg/colstore/part) shard="part" ;;
+        pkg/colstore | pkg/colstore/tokenfilter) shard="store" ;;
+        *) shard="rest" ;;
         esac
         if [ "$shard" = "$RACE_SHARD" ]; then
             set -- "$@" "$pkg"

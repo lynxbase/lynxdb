@@ -95,16 +95,27 @@ jobs:
       - uses: $/.github/actions/mise
       - run: mise run test
       - run: mise run test:simd-widths
-      - run: mise run test:nosimd
       - if: matrix.platform == 'linux amd64'
         run: mise run test:e2e
+
+  test-nosimd:
+    name: Test (nosimd)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: $/.github/actions/mise
+      - run: mise run test:nosimd
 
   race:
     name: Race detector (${{ matrix.shard }})
     strategy:
       fail-fast: false
       matrix:
-        shard: [exec, storage, rest]
+        shard: [exec, part, store, rest]
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -255,7 +266,7 @@ jobs:
   ci-ok:
     name: CI
     if: always()
-    needs: [lint, test, race, test-cli, test-compat, docs, dist, package, test-packages]
+    needs: [lint, test, test-nosimd, race, test-cli, test-compat, docs, dist, package, test-packages]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
