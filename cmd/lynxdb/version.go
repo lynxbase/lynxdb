@@ -6,7 +6,7 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/lynxbase/lynxdb/internal/buildinfo"
+	"github.com/lynxbase/lynxdb/pkg/buildinfo"
 	"github.com/lynxbase/lynxdb/internal/ui"
 )
 

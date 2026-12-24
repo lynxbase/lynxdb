@@ -9,7 +9,7 @@ import (
 	"github.com/lynxbase/parquet-go/encoding"
 	"github.com/lynxbase/parquet-go/format"
 
-	"github.com/lynxbase/lynxdb/internal/panicerr"
+	"github.com/lynxbase/lynxdb/pkg/panicerr"
 )
 
 // errCorrupt reports levels or values that do not agree with the schema.

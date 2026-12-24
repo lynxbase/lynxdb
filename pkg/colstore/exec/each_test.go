@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/lynxbase/lynxdb/internal/panicerr"
+	"github.com/lynxbase/lynxdb/pkg/panicerr"
 	"github.com/lynxbase/lynxdb/pkg/colstore"
 	"github.com/lynxbase/lynxdb/pkg/colstore/exec"
 )

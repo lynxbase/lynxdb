@@ -14,7 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/lynxbase/lynxdb/internal/panicerr"
+	"github.com/lynxbase/lynxdb/pkg/panicerr"
 	"github.com/lynxbase/lynxdb/pkg/colstore/manifest"
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
 	"github.com/lynxbase/lynxdb/pkg/colstore/shred"

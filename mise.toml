@@ -33,7 +33,7 @@ run = "go test -count=1 -timeout 600s ./..."
 
 [tasks."test:nosimd"]
 description = "Run the SIMD-guarded package tests without GOEXPERIMENT=simd"
-run = "GOEXPERIMENT= go test -count=1 -timeout 600s ./pkg/vec/... ./pkg/colstore/tokenfilter/... ./pkg/colstore/part/... ./pkg/colstore/exec/... ./internal/buildinfo/..."
+run = "GOEXPERIMENT= go test -count=1 -timeout 600s ./pkg/vec/... ./pkg/colstore/tokenfilter/... ./pkg/colstore/part/... ./pkg/colstore/exec/... ./pkg/buildinfo/..."
 
 [tasks."test:simd-widths"]
 description = "Run SIMD parity tests across every vector width supported on this host"

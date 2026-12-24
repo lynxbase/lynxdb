@@ -17,12 +17,15 @@ func TestDefaults(t *testing.T) {
 	if Date != "unknown" {
 		t.Errorf("default Date = %q, want %q", Date, "unknown")
 	}
+	if Edition != "oss" {
+		t.Errorf("default Edition = %q, want %q", Edition, "oss")
+	}
 }
 
 func TestInfo(t *testing.T) {
 	info := Info()
 
-	requiredKeys := []string{"version", "commit", "date", "go", "os", "arch", "simd", "isa", "pgo"}
+	requiredKeys := []string{"version", "commit", "date", "edition", "go", "os", "arch", "simd", "isa", "pgo"}
 	for _, key := range requiredKeys {
 		if _, ok := info[key]; !ok {
 			t.Errorf("Info() missing key %q", key)
@@ -31,6 +34,9 @@ func TestInfo(t *testing.T) {
 
 	if info["version"] != Version {
 		t.Errorf("Info()[version] = %q, want %q", info["version"], Version)
+	}
+	if info["edition"] != Edition {
+		t.Errorf("Info()[edition] = %q, want %q", info["edition"], Edition)
 	}
 	if info["go"] != runtime.Version() {
 		t.Errorf("Info()[go] = %q, want %q", info["go"], runtime.Version())

@@ -1,10 +1,11 @@
-// Package buildinfo exposes build-time metadata (version, commit, date)
+// Package buildinfo exposes build-time metadata (version, commit, date, edition)
 // injected via -ldflags at compile time. All other packages should import
 // this package instead of maintaining their own version variables.
 //
-//	go build -ldflags "-X github.com/lynxbase/lynxdb/internal/buildinfo.Version=26.11.1.80
-//	  -X github.com/lynxbase/lynxdb/internal/buildinfo.Commit=abc1234def56
-//	  -X github.com/lynxbase/lynxdb/internal/buildinfo.Date=2026-11-24T12:00:00Z"
+//	go build -ldflags "-X github.com/lynxbase/lynxdb/pkg/buildinfo.Version=26.11.1.80
+//	  -X github.com/lynxbase/lynxdb/pkg/buildinfo.Commit=abc1234def56
+//	  -X github.com/lynxbase/lynxdb/pkg/buildinfo.Date=2026-11-24T12:00:00Z
+//	  -X github.com/lynxbase/lynxdb/pkg/buildinfo.Edition=oss"
 //	  ./cmd/lynxdb/
 //
 // tools/dist/ldflags.sh prints these flags for the current tree. A version
@@ -18,12 +19,13 @@ import (
 	"runtime/debug"
 )
 
-// Version, Commit, and Date are set at build time via -ldflags.
+// Version, Commit, Date, and Edition are set at build time via -ldflags.
 // They default to safe values for development builds.
 var (
 	Version = "dev"
 	Commit  = "unknown"
 	Date    = "unknown"
+	Edition = "oss"
 )
 
 // Runtime returns Go version and platform info,
@@ -58,13 +60,14 @@ func pgoFromSettings(settings []debug.BuildSetting) string {
 }
 
 // Info returns a structured map of build information suitable for JSON
-// serialization. Keys: name, version, commit, date, go, os, arch, simd, isa, pgo.
+// serialization. Keys: name, version, commit, date, edition, go, os, arch, simd, isa, pgo.
 func Info() map[string]string {
 	return map[string]string{
 		"name":    "LynxDB",
 		"version": Version,
 		"commit":  Commit,
 		"date":    Date,
+		"edition": Edition,
 		"go":      runtime.Version(),
 		"os":      runtime.GOOS,
 		"arch":    runtime.GOARCH,

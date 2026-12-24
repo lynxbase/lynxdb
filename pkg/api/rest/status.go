@@ -4,7 +4,7 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/lynxbase/lynxdb/internal/buildinfo"
+	"github.com/lynxbase/lynxdb/pkg/buildinfo"
 	"github.com/lynxbase/lynxdb/pkg/auth"
 	"github.com/lynxbase/lynxdb/pkg/database"
 	"github.com/lynxbase/lynxdb/pkg/engine/columnar"
@@ -140,6 +140,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	data := map[string]interface{}{
 		"version":        buildinfo.Version,
+		"edition":        buildinfo.Edition,
 		"uptime_seconds": int(time.Since(s.started).Seconds()),
 		"health":         status,
 		"reasons":        reasons,

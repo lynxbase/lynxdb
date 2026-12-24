@@ -11,7 +11,7 @@ import (
 
 	dto "github.com/prometheus/client_model/go"
 
-	"github.com/lynxbase/lynxdb/internal/buildinfo"
+	"github.com/lynxbase/lynxdb/pkg/buildinfo"
 	"github.com/lynxbase/lynxdb/pkg/mem"
 )
 
@@ -54,6 +54,7 @@ func TestPrometheusMetrics_Handler(t *testing.T) {
 	pm.RecordQuery("events", 42*time.Millisecond, "")
 	pm.RecordIngest(3, 120)
 	assertGaugeVecValue(t, gatherMetrics(t, pm), "lynxdb_build_info", "version", buildinfo.Version, 1)
+	assertGaugeVecValue(t, gatherMetrics(t, pm), "lynxdb_build_info", "edition", buildinfo.Edition, 1)
 
 	w := httptest.NewRecorder()
 	r := httptest.NewRequest(http.MethodGet, "/metrics", http.NoBody)

@@ -9,8 +9,8 @@ import (
 	"github.com/prometheus/client_golang/prometheus/collectors"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
-	"github.com/lynxbase/lynxdb/internal/buildinfo"
-	"github.com/lynxbase/lynxdb/internal/panicerr"
+	"github.com/lynxbase/lynxdb/pkg/buildinfo"
+	"github.com/lynxbase/lynxdb/pkg/panicerr"
 	"github.com/lynxbase/lynxdb/pkg/colstore"
 	"github.com/lynxbase/lynxdb/pkg/database"
 	"github.com/lynxbase/lynxdb/pkg/mem"
@@ -262,7 +262,7 @@ func NewPrometheusMetrics() *PrometheusMetrics {
 		prometheus.NewGaugeFunc(prometheus.GaugeOpts{
 			Name:        "lynxdb_build_info",
 			Help:        "Running LynxDB version.",
-			ConstLabels: prometheus.Labels{"version": buildinfo.Version},
+			ConstLabels: prometheus.Labels{"version": buildinfo.Version, "edition": buildinfo.Edition},
 		}, func() float64 { return 1 }),
 		prometheus.NewCounterFunc(prometheus.CounterOpts{
 			Name: "lynxdb_panics_recovered_total",

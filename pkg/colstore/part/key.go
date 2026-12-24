@@ -13,8 +13,8 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/lynxbase/lynxdb/internal/panicerr"
-	"github.com/lynxbase/lynxdb/internal/querysort"
+	"github.com/lynxbase/lynxdb/pkg/panicerr"
+	"github.com/lynxbase/lynxdb/pkg/querysort"
 	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )

@@ -7,7 +7,7 @@ import (
 	"math"
 	"unsafe"
 
-	"github.com/lynxbase/lynxdb/internal/querysort"
+	"github.com/lynxbase/lynxdb/pkg/querysort"
 	"github.com/lynxbase/lynxdb/pkg/colstore/exec"
 	"github.com/lynxbase/lynxdb/pkg/event"
 	"github.com/lynxbase/lynxdb/pkg/ir"

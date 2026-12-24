@@ -5,7 +5,7 @@ import (
 	"context"
 	"slices"
 
-	"github.com/lynxbase/lynxdb/internal/querysort"
+	"github.com/lynxbase/lynxdb/pkg/querysort"
 )
 
 // unitRun is a stretch of the units of a scan, as they are listed, that are
