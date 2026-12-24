@@ -27,7 +27,10 @@ type Settings struct {
 	// Retention overrides the server's age limit. Nil inherits it and zero disables it.
 	Retention *time.Duration
 	// RetentionSize limits committed bytes. Nil leaves the setting unspecified.
-	RetentionSize  *int64
+	RetentionSize *int64
+	// MaxTimeRange overrides the server's query.max_time_range limit for scans
+	// reading this index. Nil inherits the server setting and zero disables it.
+	MaxTimeRange   *time.Duration
 	SortKey        []string
 	TimeFields     []string
 	Partition      time.Duration
@@ -43,6 +46,7 @@ func (s Settings) clone() Settings {
 	s.TimeFields = slices.Clone(s.TimeFields)
 	s.Retention = copySetting(s.Retention)
 	s.RetentionSize = copySetting(s.RetentionSize)
+	s.MaxTimeRange = copySetting(s.MaxTimeRange)
 	s.PartDictionary = copySetting(s.PartDictionary)
 	s.WordIndex = copySetting(s.WordIndex)
 	s.NgramFilter = copySetting(s.NgramFilter)
@@ -88,6 +92,9 @@ func (s Settings) Validate() error {
 	}
 	if s.RetentionSize != nil && *s.RetentionSize < 0 {
 		return fmt.Errorf("%w: retention_size must not be negative", ErrSettings)
+	}
+	if s.MaxTimeRange != nil && *s.MaxTimeRange < 0 {
+		return fmt.Errorf("%w: max_time_range must not be negative", ErrSettings)
 	}
 	for _, list := range []struct {
 		name  string
@@ -171,6 +178,8 @@ func (want Settings) conflict(has Settings) string {
 		return "a different retention policy"
 	case want.RetentionSize != nil && *want.RetentionSize != has.SizeLimit():
 		return fmt.Sprintf("retention_size %d, not %d", has.SizeLimit(), *want.RetentionSize)
+	case want.MaxTimeRange != nil && (has.MaxTimeRange == nil || *want.MaxTimeRange != *has.MaxTimeRange):
+		return "a different max_time_range policy"
 	case want.Partition != 0 && want.Partition != has.Partition:
 		return fmt.Sprintf("partition %s, not %s", has.Partition, want.Partition)
 	case want.PartDictionary != nil && *want.PartDictionary != has.partDictionary():
@@ -246,6 +255,7 @@ func (s Settings) options(base colstore.StoreOptions) colstore.StoreOptions {
 type settingsFile struct {
 	Retention      *string  `json:"retention,omitempty"`
 	RetentionSize  *int64   `json:"retention_size,omitempty"`
+	MaxTimeRange   *string  `json:"max_time_range,omitempty"`
 	SortKey        []string `json:"sort_key"`
 	TimeFields     []string `json:"time_fields"`
 	Partition      string   `json:"partition"`
@@ -277,6 +287,13 @@ func decodeSettingsJSON(data []byte) (Settings, error) {
 		}
 		s.Retention = &d
 	}
+	if f.MaxTimeRange != nil {
+		d, err := time.ParseDuration(*f.MaxTimeRange)
+		if err != nil || d < 0 {
+			return Settings{}, fmt.Errorf("%s: invalid max_time_range %q", settingsName, *f.MaxTimeRange)
+		}
+		s.MaxTimeRange = &d
+	}
 	if s.SortKey == nil {
 		s.SortKey = []string{}
 	}
@@ -298,6 +315,10 @@ func encodeSettingsJSON(s Settings) ([]byte, error) {
 	if s.Retention != nil {
 		span := s.Retention.String()
 		file.Retention = &span
+	}
+	if s.MaxTimeRange != nil {
+		span := s.MaxTimeRange.String()
+		file.MaxTimeRange = &span
 	}
 
 	return json.MarshalIndent(file, "", "  ")

@@ -117,7 +117,9 @@ func (s *Server) runQuery(ctx context.Context, c *query.Compiled, opts database.
 		s.beforeQuery(c)
 	}
 	res, err := s.db.Query(ctx, c, opts)
-	s.recordQuery(string(DetectResultType(c.Plan)), time.Since(start), err)
+	if !errors.Is(err, database.ErrTimeRangeTooWide) {
+		s.recordQuery(string(DetectResultType(c.Plan)), time.Since(start), err)
+	}
 	return res, err
 }
 
@@ -168,6 +170,8 @@ func queryErrorCode(err error) (ErrorCode, int) {
 		return ErrCodeUnsupportedFeature, http.StatusUnprocessableEntity
 	case errors.Is(err, database.ErrTooManyQueries):
 		return ErrCodeTooManyRequests, http.StatusTooManyRequests
+	case errors.Is(err, database.ErrTimeRangeTooWide):
+		return ErrCodeTimeRangeTooWide, http.StatusBadRequest
 	case errors.Is(err, columnar.ErrNoIndex):
 		return ErrCodeNotFound, http.StatusNotFound
 	}
@@ -215,6 +219,12 @@ func queryErrorMessage(code ErrorCode, err error, restricted bool) string {
 			return "restricted query exceeded query.max_memory"
 		case ErrCodeSpillDiskFull:
 			return "restricted query exceeded storage.max_spill_bytes"
+		case ErrCodeTimeRangeTooWide:
+			if tre, ok := errors.AsType[*database.TimeRangeError](err); ok && tre.Index != "" {
+				cp := *tre
+				cp.Index = ""
+				return cp.Error()
+			}
 		}
 	}
 	return err.Error()

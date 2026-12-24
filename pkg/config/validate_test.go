@@ -138,6 +138,7 @@ func TestValidateQuery(t *testing.T) {
 		{"negative max memory", func(q *QueryConfig) { q.MaxMemory = -1 }, "query.max_memory"},
 		{"negative max total memory", func(q *QueryConfig) { q.MaxTotalMemory = -1 }, "query.max_total_memory"},
 		{"negative result cache bytes", func(q *QueryConfig) { q.ResultCacheBytes = -1 }, "query.result_cache_bytes"},
+		{"negative max time range", func(q *QueryConfig) { q.MaxTimeRange = -1 }, "query.max_time_range"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

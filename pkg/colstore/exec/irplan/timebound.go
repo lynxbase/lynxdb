@@ -127,15 +127,44 @@ func exprHasSubquery(e ir.Expr) bool {
 	return false
 }
 
-// narrowScanFromFilter intersects scan.Time with any query-constant comparisons
-// against _time in cond, returning a shallow copy of scan when tightened.
-func narrowScanFromFilter(scan *ir.Scan, cond ir.Expr, now time.Time) (*ir.Scan, bool) {
-	var (
-		t            *translator
-		hasLo, hasHi bool
-		lo, hi       int64
-		empty        bool
-	)
+// ScanTimeRange returns the effective [earliest, latest) bounds for scan after
+// intersecting scan.Time with any query-constant _time comparisons in cond
+// (which may be nil when no filter sits directly above scan) at reference time
+// now. When empty is true, the combined time predicate is unsatisfiable and no
+// events can match. Zero earliest or latest indicates an open end.
+func ScanTimeRange(scan *ir.Scan, cond ir.Expr, now time.Time) (earliest, latest time.Time, empty bool) {
+	if scan != nil && scan.Time != nil {
+		earliest, latest = scan.Time.Resolve(now)
+	}
+	if cond != nil {
+		hasLo, lo, hasHi, hi, condEmpty := filterTimeBounds(cond, now)
+		if condEmpty {
+			return earliest, latest, true
+		}
+		if hasLo {
+			t := time.Unix(0, lo).UTC()
+			if earliest.IsZero() || t.After(earliest) {
+				earliest = t
+			}
+		}
+		if hasHi {
+			t := time.Unix(0, hi).UTC()
+			if latest.IsZero() || t.Before(latest) {
+				latest = t
+			}
+		}
+	}
+	if !earliest.IsZero() && !latest.IsZero() && !latest.After(earliest) {
+		return earliest, latest, true
+	}
+
+	return earliest, latest, false
+}
+
+// filterTimeBounds extracts tight [lo, hi) nanosecond bounds from any
+// query-constant _time conjuncts in cond at reference time now.
+func filterTimeBounds(cond ir.Expr, now time.Time) (hasLo bool, lo int64, hasHi bool, hi int64, empty bool) {
+	var t *translator
 	var buf [8]ir.Expr
 	for _, c := range ir.AppendConjuncts(buf[:0], cond) {
 		op, rhs, ok := timeFilterComparison(c)
@@ -178,6 +207,14 @@ func narrowScanFromFilter(scan *ir.Scan, cond ir.Expr, now time.Time) (*ir.Scan,
 			}
 		}
 	}
+
+	return hasLo, lo, hasHi, hi, empty
+}
+
+// narrowScanFromFilter intersects scan.Time with any query-constant comparisons
+// against _time in cond, returning a shallow copy of scan when tightened.
+func narrowScanFromFilter(scan *ir.Scan, cond ir.Expr, now time.Time) (*ir.Scan, bool) {
+	hasLo, lo, hasHi, hi, empty := filterTimeBounds(cond, now)
 	if !hasLo && !hasHi && !empty {
 		return scan, false
 	}

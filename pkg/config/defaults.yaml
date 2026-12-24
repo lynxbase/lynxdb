@@ -67,6 +67,7 @@
 #   max_memory: 0                    # Max memory one query may hold (0 = auto: min(32gb, 80% of query pool))
 #   max_total_memory: 0              # Max memory all running queries hold together (0 = auto: 45% of effective memory, elastic 60%)
 #   result_cache_bytes: 128mb        # Max memory reused query results may hold (0 = disabled)
+#   max_time_range: 0s               # Widest time range a query may cover (0 = unlimited)
 
 # Ingestion configuration.
 # ingest:

@@ -110,6 +110,9 @@ const (
 	// LYNXDB_QUERY_SYNC_TIMEOUT is the max wait for synchronous query completion.
 	// YAML key: query.sync_timeout. Default: 30s.
 	LYNXDB_QUERY_SYNC_TIMEOUT = "LYNXDB_QUERY_SYNC_TIMEOUT"
+	// LYNXDB_QUERY_MAX_TIME_RANGE limits the widest time range a query may cover (0 = unlimited).
+	// YAML key: query.max_time_range. Default: 0s.
+	LYNXDB_QUERY_MAX_TIME_RANGE = "LYNXDB_QUERY_MAX_TIME_RANGE"
 	// LYNXDB_QUERY_TIMEOUT limits query execution time (0 = unlimited).
 	// YAML key: query.timeout. Default: 5m.
 	LYNXDB_QUERY_TIMEOUT = "LYNXDB_QUERY_TIMEOUT"
