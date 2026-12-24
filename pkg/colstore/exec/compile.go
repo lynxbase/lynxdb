@@ -1324,13 +1324,15 @@ type pred struct {
 	// when prefixed is set, is the folded single-token prefix that a string
 	// holds when it matches; prefixIK marks an all-ASCII prefix containing
 	// 'i' or 'k', which falls back to text if matched words are non-ASCII.
-	word     []byte
-	exact    bool
-	prefix   []byte
-	prefixed bool
-	prefixIK bool
-	exactSub []byte
-	args     []*pred
+	word      []byte
+	exact     bool
+	prefix    []byte
+	prefixed  bool
+	prefixIK  bool
+	wordPat   bool
+	wordPatIK bool
+	exactSub  []byte
+	args      []*pred
 	// onInt and onFloat say which numeric columns a predNum reads; lo, hi
 	// and ne state the comparison for integers, and none that no integer
 	// satisfies it.
@@ -1608,15 +1610,24 @@ func (q *query) pred(e *Expr, depth int) (*pred, error) {
 		} else if pre, ok := e.Pattern.AppendPrefix(nil); ok {
 			p.prefix, p.prefixed, p.prefixIK = pre, true, e.Pattern.PrefixHasIK()
 			p.probe = q.newProbe()
-		} else if len(p.prefixes) != 0 || len(p.ngrams) != 0 {
-			p.probe = q.newProbe()
+		} else {
+			if len(p.prefixes) != 0 || len(p.ngrams) != 0 {
+				p.probe = q.newProbe()
+			}
+			if e.Pattern.IsWordPattern() {
+				p.wordPat = true
+				p.wordPatIK = e.Pattern.WordPatternHasIK()
+				if p.probe == 0 {
+					p.probe = q.newProbe()
+				}
+			}
 		}
-		// A whole word or single-token prefix is looked up in the lists;
-		// another match with tokens, as a phrase, narrows the values to test
-		// by their lists and reads text pages, so it stays costlier than a
-		// selective OpInSet.
+		// A whole word, single-token prefix, or single-token pattern is looked
+		// up in the lists; another match with tokens, as a phrase, narrows the
+		// values to test by their lists and reads text pages, so it stays
+		// costlier than a selective OpInSet.
 		switch {
-		case p.exact, p.prefixed:
+		case p.exact, p.prefixed, p.wordPat:
 			p.path = q.wordPath(col.Path)
 		case len(p.tokens) != 0:
 			p.path = q.path(col.Path)
@@ -1729,9 +1740,12 @@ func (q *query) pred(e *Expr, depth int) (*pred, error) {
 		if !p.exact {
 			if pre, ok := e.Pattern.AppendPrefix(nil); ok {
 				p.prefix, p.prefixed, p.prefixIK = pre, true, e.Pattern.PrefixHasIK()
+			} else if e.Pattern.IsWordPattern() {
+				p.wordPat = true
+				p.wordPatIK = e.Pattern.WordPatternHasIK()
 			}
 		}
-		if len(p.tokens) != 0 || len(p.prefixes) != 0 || len(p.ngrams) != 0 || p.numbered {
+		if len(p.tokens) != 0 || len(p.prefixes) != 0 || len(p.ngrams) != 0 || p.numbered || p.wordPat {
 			p.probe = q.newProbe()
 		}
 
@@ -2160,19 +2174,31 @@ func (q *query) lowerMatchPred(e *Expr, depth int) (*pred, bool, error) {
 			return nil, false, err
 		}
 	}
+	isWordPat := asciiSafe && foldPat.IsWordPattern()
+	pathIdx := q.path(col.Path)
+	cost := 28
+	if isWordPat {
+		if fallback == nil {
+			pathIdx = q.wordPath(col.Path)
+		} else {
+			q.wordPath(col.Path)
+		}
+		cost = 16
+	}
 	p := &pred{
 		kind:           predStr,
 		op:             OpMatch,
-		path:           q.path(col.Path),
+		path:           pathIdx,
 		pat:            foldPat,
 		ngrams:         foldPat.NgramHashes(nil),
 		chars:          foldPat.CharHashes(nil),
-		cost:           28,
+		wordPat:        isWordPat,
+		cost:           cost,
 		lowerFallback:  fallback,
 		lowerAnyKind:   !stringOnly,
 		lowerASCIISafe: asciiSafe,
 	}
-	if len(p.ngrams) != 0 {
+	if len(p.ngrams) != 0 || p.wordPat {
 		p.probe = q.newProbe()
 	}
 

@@ -49,6 +49,21 @@ const (
 	prefixRange
 )
 
+// patWordEntry caches the open block's WordIndex pattern match word IDs
+// (sliced from scratch.patIDs[from:to]) for one probe.
+type patWordEntry struct {
+	state uint8
+	from  int32
+	to    int32
+}
+
+const (
+	patUnknown uint8 = iota
+	patFallback
+	patEmpty
+	patMatched
+)
+
 // sharedWordEntry caches the open block's shared small-column WordIndex lookup
 // for one predAny probe.
 type sharedWordEntry struct {
@@ -63,6 +78,7 @@ const (
 	sharedAbsent
 	sharedAll
 	sharedRange
+	sharedWords
 )
 
 // scratch is the memory a worker keeps between queries.
@@ -77,6 +93,8 @@ type scratch struct {
 	probed   []uint8
 	wordAt   []int32
 	prefixAt []prefixEntry
+	patAt    []patWordEntry
+	patIDs   []int
 	sharedAt []sharedWordEntry
 	// entryCols holds, per path, the codes of the dictionary of the open
 	// block's string column there, read without its entries when
@@ -263,6 +281,8 @@ func newWorker(x *execution) *worker {
 	s.probed = fit(s.probed, q.probes+1)
 	s.wordAt = fit(s.wordAt, q.probes+1)
 	s.prefixAt = fit(s.prefixAt, q.probes+1)
+	s.patAt = fit(s.patAt, q.probes+1)
+	s.patIDs = s.patIDs[:0]
 	s.sharedAt = fit(s.sharedAt, q.probes+1)
 	s.anyProbe, s.anyMayOK = fit(s.anyProbe, q.probes+1), fit(s.anyMayOK, q.probes+1)
 	clear(s.anyMayOK)
@@ -470,7 +490,7 @@ func (w *worker) held() int {
 		n += 8*used(w.anyProbe[i].OwnMask) + int(unsafe.Sizeof((*part.ColumnRef)(nil)))*used(w.anyProbe[i].OwnRefs)
 	}
 	n += 8*used(w.partExcluded) + 4*used(w.excludedIDs)
-	n += 4*cap(w.cands) + 4*cap(w.other) + w.candText.Retained() + 4*used(w.dictRemap) + 4*used(w.dictHT) +
+	n += 4*cap(w.cands) + 4*cap(w.other) + int(unsafe.Sizeof(int(0)))*used(w.patIDs) + w.candText.Retained() + 4*used(w.dictRemap) + 4*used(w.dictHT) +
 		w.reState.HeldBytes() +
 		int(unsafe.Sizeof((*part.ColumnRef)(nil)))*used(w.anyRefs)
 
@@ -520,6 +540,8 @@ func (w *worker) open(p *part.Part, b *part.Block) {
 	clear(w.probed)
 	clear(w.wordAt)
 	clear(w.prefixAt)
+	clear(w.patAt)
+	w.patIDs = w.patIDs[:0]
 	clear(w.sharedAt)
 	clear(w.anyMayOK)
 	clear(w.entryColsOK)
@@ -1072,7 +1094,7 @@ func (w *worker) earlyWordMode(p *pred) earlyMode {
 			case none, all:
 				return earlySkip
 			}
-			if p.exact || p.prefixed {
+			if p.exact || p.prefixed || p.wordPat {
 				return earlyCounts
 			}
 
@@ -1100,7 +1122,7 @@ func countsWordsPred(p *pred) bool {
 	case predNot:
 		return countsWordsPred(p.args[0])
 	case predStr:
-		return p.exact || p.prefixed
+		return p.exact || p.prefixed || p.wordPat
 	case predAnd:
 		var word *pred
 		for _, a := range p.args {
@@ -1132,9 +1154,10 @@ func countsWordsPred(p *pred) bool {
 	return false
 }
 
-// looksUpWords reports whether p or a node under it looks up a word or prefix.
+// looksUpWords reports whether p or a node under it looks up a word, prefix, or
+// single-token word pattern.
 func looksUpWords(p *pred) bool {
-	if p.kind == predStr && (p.exact || p.prefixed) {
+	if p.kind == predStr && (p.exact || p.prefixed || p.wordPat) {
 		return true
 	}
 	for _, a := range p.args {

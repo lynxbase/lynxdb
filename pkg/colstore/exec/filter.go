@@ -480,7 +480,7 @@ func (w *worker) decide(p *pred) verdict {
 		if w.filtersRuleOut(p) {
 			return none
 		}
-		if !w.x.scanText && (p.exact || p.prefixed) && w.b.HasSharedWords() {
+		if !w.x.scanText && (p.exact || p.prefixed || p.wordPat) && w.b.HasSharedWords() {
 			sp, err := w.anySearchProbe(p)
 			if err != nil {
 				w.fault = err
@@ -798,13 +798,13 @@ func (w *worker) evalAny(p *pred, depth int) (verdict, error) {
 				if sp.Filtered {
 					w.unsearched += int64(w.b.CountSmallStringColumns(sp.OwnMask, excluded))
 				}
-			} else if w.b.HasSharedWords() && (p.exact || p.prefixed || len(p.tokenWords) > 0) {
+			} else if w.b.HasSharedWords() && (p.exact || p.prefixed || p.wordPat || len(p.tokenWords) > 0) {
 				smallExcluded := len(w.excludedIDs) > 0 && w.b.AnySmallExcluded(sp.OwnMask, w.excludedIDs)
 				sharedState, sx, sharedLo, sharedHi, err = w.probeSharedWords(p, smallExcluded)
 				if err != nil {
 					return none, err
 				}
-				if sharedState == sharedFallback && !p.exact && !p.prefixed && len(p.tokenWords) >= 2 && sx != nil {
+				if sharedState == sharedFallback && !p.exact && !p.prefixed && !p.wordPat && len(p.tokenWords) >= 2 && sx != nil {
 					empty, eerr := w.sharedPhraseEmpty(p, sx)
 					if eerr != nil {
 						return none, eerr
@@ -821,7 +821,7 @@ func (w *worker) evalAny(p *pred, depth int) (verdict, error) {
 				case sharedAbsent:
 					w.wordsByList++
 					useSmall = false
-				case sharedRange:
+				case sharedRange, sharedWords:
 					useSmall = false
 				}
 			}
@@ -913,11 +913,17 @@ func (w *worker) evalAny(p *pred, depth int) (verdict, error) {
 	}
 runCands:
 	w.anyRefs = cands
-	if sharedState == sharedRange && len(cands) == 0 && !p.numbered {
+	sharedMatched := sharedState == sharedRange || sharedState == sharedWords
+	if sharedMatched && len(cands) == 0 && !p.numbered {
 		w.b.AheadSharedWords(true)
 		s := &w.sels[depth]
 		var err error
-		if s.list, err = sx.AppendRange(sharedLo, sharedHi, s.list[:0]); err != nil {
+		if sharedState == sharedRange {
+			s.list, err = sx.AppendRange(sharedLo, sharedHi, s.list[:0])
+		} else {
+			s.list, err = sx.AppendWords(w.patIDs[sharedLo:sharedHi], s.list[:0])
+		}
+		if err != nil {
 			return none, err
 		}
 		w.wordsByList++
@@ -932,23 +938,28 @@ runCands:
 
 		return some, nil
 	}
-	if sharedState != sharedRange && len(cands) == 0 && !p.numbered {
+	if !sharedMatched && len(cands) == 0 && !p.numbered {
 		return none, nil
 	}
-	if sharedState == sharedRange {
+	if sharedMatched {
 		w.b.AheadSharedWords(true)
 	}
 	if len(cands) > 0 {
-		indexStrings := !w.x.scanText && (p.exact || p.prefixed || len(p.tokenWords) > 0)
-		indexVariants := !w.x.scanText && (p.exact || p.prefixed)
+		indexStrings := !w.x.scanText && (p.exact || p.prefixed || p.wordPat || len(p.tokenWords) > 0)
+		indexVariants := !w.x.scanText && (p.exact || p.prefixed || p.wordPat)
 		w.b.AheadSearch(cands, indexStrings, indexVariants)
 	}
 	m := w.mask(depth)
 	clear(m)
 	hit := false
-	if sharedState == sharedRange {
+	if sharedMatched {
 		var err error
-		if w.idx2, err = sx.AppendRange(sharedLo, sharedHi, w.idx2[:0]); err != nil {
+		if sharedState == sharedRange {
+			w.idx2, err = sx.AppendRange(sharedLo, sharedHi, w.idx2[:0])
+		} else {
+			w.idx2, err = sx.AppendWords(w.patIDs[sharedLo:sharedHi], w.idx2[:0])
+		}
+		if err != nil {
 			return none, err
 		}
 		w.wordsByList++

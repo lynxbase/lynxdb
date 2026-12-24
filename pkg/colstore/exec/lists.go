@@ -131,10 +131,90 @@ func (w *worker) listedWord(p *pred) (*part.WordIndex, int, bool, error) {
 	return x, i, true, nil
 }
 
+func patUseLists(x *part.WordIndex, ref *part.ColumnRef, ids []int) bool {
+	if len(ids) <= maxUnionLists {
+		return true
+	}
+	textBytes := ref.DataSize()
+
+	return textBytes > 0 && x.ListBytesIDs(ids)*4 < textBytes
+}
+
+// listedWordPat returns the WordIndex and matching word IDs for p when the
+// open block's directory can settle p's single-token pattern without reading
+// text. Results are cached per probe for the open block.
+func (w *worker) listedWordPat(p *pred) (*part.WordIndex, *part.ColumnRef, []int, bool, error) {
+	if !p.wordPat || p.kind != predStr || w.shared != nil || w.x.scanText {
+		return nil, nil, nil, false, nil
+	}
+	e := &w.patAt[p.probe]
+	if e.state == patFallback {
+		return nil, nil, nil, false, nil
+	}
+	if p.lowerFallback != nil && (!p.lowerASCIISafe || (p.lowerAnyKind && w.ref(p.path, vec.KindVariant) != nil)) {
+		e.state = patFallback
+
+		return nil, nil, nil, false, nil
+	}
+	ref := w.ref(p.path, vec.KindString)
+	if ref == nil {
+		e.state = patFallback
+
+		return nil, nil, nil, false, nil
+	}
+	x, err := w.b.Words(ref)
+	if err != nil || x == nil {
+		e.state = patFallback
+
+		return nil, nil, nil, false, err
+	}
+	switch e.state {
+	case patEmpty:
+		return x, ref, nil, true, nil
+	case patMatched:
+		return x, ref, w.patIDs[e.from:e.to], true, nil
+	}
+	if !x.CanSettlePattern(&p.pat) {
+		e.state = patFallback
+
+		return nil, nil, nil, false, nil
+	}
+	from := len(w.patIDs)
+	ids, sawNonASCII := x.AppendMatchingWordsChecked(w.patIDs, &p.pat)
+	w.patIDs = ids
+	matched := ids[from:]
+	if p.wordPatIK && sawNonASCII {
+		w.patIDs = w.patIDs[:from]
+		e.state = patFallback
+
+		return nil, nil, nil, false, nil
+	}
+	if len(matched) == 0 {
+		e.state = patEmpty
+		w.wordsByList++
+
+		return x, ref, nil, true, nil
+	}
+	if !patUseLists(x, ref, matched) {
+		w.patIDs = w.patIDs[:from]
+		e.state = patFallback
+
+		return nil, nil, nil, false, nil
+	}
+	e.state, e.from, e.to = patMatched, int32(from), int32(len(w.patIDs))
+
+	return x, ref, matched, true, nil
+}
+
 // isListed reports whether the open block's WordIndex settles p.
 func (w *worker) isListed(p *pred) (bool, error) {
 	if p.prefixed {
 		_, _, _, _, ok, err := w.listedPrefix(p)
+
+		return ok, err
+	}
+	if p.wordPat {
+		_, _, _, ok, err := w.listedWordPat(p)
 
 		return ok, err
 	}
@@ -144,8 +224,8 @@ func (w *worker) isListed(p *pred) (bool, error) {
 }
 
 // listedDecide settles p from its column's WordIndex directory alone: all for
-// a single word held by every row, none for a settled prefix with no matching
-// listed word, and some otherwise. Any error goes to w.fault.
+// a matching word held by every row, none for a settled pattern or prefix with
+// no matching listed word, and some otherwise. Any error goes to w.fault.
 func (w *worker) listedDecide(p *pred) verdict {
 	if p.exact {
 		x, i, ok, err := w.listedWord(p)
@@ -174,17 +254,38 @@ func (w *worker) listedDecide(p *pred) verdict {
 		if lo == hi {
 			return none
 		}
-		if hi-lo == 1 && x.Rows(lo) == w.rows {
-			return all
+		for i := lo; i < hi; i++ {
+			if x.Rows(i) == w.rows {
+				return all
+			}
+		}
+
+		return some
+	}
+	if p.wordPat {
+		x, _, ids, ok, err := w.listedWordPat(p)
+		if err != nil {
+			w.fault = err
+		}
+		if !ok {
+			return some
+		}
+		if len(ids) == 0 {
+			return none
+		}
+		for _, id := range ids {
+			if x.Rows(id) == w.rows {
+				return all
+			}
 		}
 	}
 
 	return some
 }
 
-// evalListed selects the rows that hold p, a whole word or settled prefix that
-// the open block's WordIndex answers, from its lists; it reports false for
-// another node.
+// evalListed selects the rows that hold p, a whole word, settled prefix, or
+// settled single-token pattern that the open block's WordIndex answers, from
+// its lists; it reports false for another node.
 func (w *worker) evalListed(p *pred, depth int) (verdict, bool, error) {
 	if p.prefixed {
 		x, _, lo, hi, ok, err := w.listedPrefix(p)
@@ -196,21 +297,39 @@ func (w *worker) evalListed(p *pred, depth int) (verdict, bool, error) {
 		}
 		w.wordsByList++
 		w.decoded = true
-		if hi-lo == 1 && x.Rows(lo) == w.rows {
-			return all, true, nil
-		}
-		if !x.Entries() {
-			s := &w.sels[depth]
-			if s.list, err = x.AppendRange(lo, hi, s.list[:0]); err != nil {
-				return none, true, err
-			}
-			if len(s.list) == 0 {
-				return none, true, nil
-			}
-			if len(s.list) == w.rows {
+		for i := lo; i < hi; i++ {
+			if x.Rows(i) == w.rows {
 				return all, true, nil
 			}
-			s.kind = selList
+		}
+		if !x.Entries() {
+			if hi-lo == 1 {
+				s := &w.sels[depth]
+				if s.list, err = x.AppendList(lo, s.list[:0]); err != nil {
+					return none, true, err
+				}
+				if len(s.list) == 0 {
+					return none, true, nil
+				}
+				if len(s.list) == w.rows {
+					return all, true, nil
+				}
+				s.kind = selList
+
+				return some, true, nil
+			}
+			dst := w.bits(depth)
+			clear(dst)
+			if err = x.OrRange(lo, hi, dst); err != nil {
+				return none, true, err
+			}
+			n := dst.Count()
+			if n == 0 {
+				return none, true, nil
+			}
+			if n == w.rows {
+				return all, true, nil
+			}
 
 			return some, true, nil
 		}
@@ -219,6 +338,62 @@ func (w *worker) evalListed(p *pred, depth int) (verdict, bool, error) {
 			return none, true, err
 		}
 		if w.idx, err = x.AppendRange(lo, hi, w.idx[:0]); err != nil {
+			return none, true, err
+		}
+
+		return w.entryRows(c, x.Universe(), w.idx, depth), true, nil
+	}
+	if p.wordPat {
+		x, _, ids, ok, err := w.listedWordPat(p)
+		if !ok || err != nil {
+			return none, false, err
+		}
+		if len(ids) == 0 {
+			return none, true, nil
+		}
+		w.wordsByList++
+		w.decoded = true
+		for _, id := range ids {
+			if x.Rows(id) == w.rows {
+				return all, true, nil
+			}
+		}
+		if !x.Entries() {
+			if len(ids) == 1 {
+				s := &w.sels[depth]
+				if s.list, err = x.AppendList(ids[0], s.list[:0]); err != nil {
+					return none, true, err
+				}
+				if len(s.list) == 0 {
+					return none, true, nil
+				}
+				if len(s.list) == w.rows {
+					return all, true, nil
+				}
+				s.kind = selList
+
+				return some, true, nil
+			}
+			dst := w.bits(depth)
+			clear(dst)
+			if err = x.OrWords(ids, dst); err != nil {
+				return none, true, err
+			}
+			n := dst.Count()
+			if n == 0 {
+				return none, true, nil
+			}
+			if n == w.rows {
+				return all, true, nil
+			}
+
+			return some, true, nil
+		}
+		c, err := w.entryCodes(p.path)
+		if err != nil {
+			return none, true, err
+		}
+		if w.idx, err = x.AppendWords(ids, w.idx[:0]); err != nil {
 			return none, true, err
 		}
 
@@ -353,11 +528,35 @@ func (w *worker) directoryCount(p *pred) (int, bool, error) {
 		case predStr:
 			if p.prefixed {
 				x, _, lo, hi, ok, err := w.listedPrefix(p)
-				if !ok || err != nil || hi-lo != 1 {
+				if !ok || err != nil || lo == hi {
 					return 0, false, err
 				}
+				if hi-lo == 1 {
+					return x.Rows(lo), true, nil
+				}
+				for i := lo; i < hi; i++ {
+					if x.Rows(i) == w.rows {
+						return w.rows, true, nil
+					}
+				}
 
-				return x.Rows(lo), true, nil
+				return 0, false, nil
+			}
+			if p.wordPat {
+				x, _, ids, ok, err := w.listedWordPat(p)
+				if !ok || err != nil || len(ids) == 0 {
+					return 0, false, err
+				}
+				if len(ids) == 1 {
+					return x.Rows(ids[0]), true, nil
+				}
+				for _, id := range ids {
+					if x.Rows(id) == w.rows {
+						return w.rows, true, nil
+					}
+				}
+
+				return 0, false, nil
 			}
 			x, i, ok, err := w.listedWord(p)
 			if !ok || err != nil {
@@ -570,10 +769,10 @@ func (w *worker) dictCountStr(p *pred) (int, bool, error) {
 func (w *worker) settledByDirectory(p *pred) bool {
 	switch p.kind {
 	case predStr:
-		if (!p.exact && !p.prefixed) || p.probe == 0 {
+		if (!p.exact && !p.prefixed && !p.wordPat) || p.probe == 0 {
 			return false
 		}
-		if w.wordAt[p.probe] <= 0 && w.prefixAt[p.probe].state != prefixRange {
+		if w.wordAt[p.probe] <= 0 && w.prefixAt[p.probe].state != prefixRange && w.patAt[p.probe].state != patMatched {
 			return false
 		}
 
@@ -817,6 +1016,18 @@ func (w *worker) narrowRows(p *pred, x *part.WordIndex, rows []uint32) ([]uint32
 			return intersectLists(rows, w.other), true, err
 		}
 	}
+	if p.wordPat {
+		if _, _, ids, ok, err := w.listedWordPat(p); err != nil {
+			return rows, false, err
+		} else if ok {
+			if len(ids) == 0 {
+				return rows[:0], true, nil
+			}
+			w.other, err = x.AppendWords(ids, w.other[:0])
+
+			return intersectLists(rows, w.other), true, err
+		}
+	}
 	for _, word := range p.tokenWords {
 		i, ok := x.Find(word)
 		if !ok {
@@ -858,7 +1069,7 @@ func intersectLists(a, b []uint32) []uint32 {
 // positive matches fall back to scanning non-excluded small columns while
 // directory-proved absence still skips all small columns.
 func (w *worker) probeSharedWords(p *pred, smallExcluded bool) (state uint8, sx *part.WordIndex, lo, hi int, err error) {
-	if w.shared != nil || w.x.scanText || (!p.exact && !p.prefixed && len(p.tokenWords) == 0) {
+	if w.shared != nil || w.x.scanText || (!p.exact && !p.prefixed && !p.wordPat && len(p.tokenWords) == 0) {
 		return sharedFallback, nil, 0, 0, nil
 	}
 	if p.probe > 0 {
@@ -923,6 +1134,34 @@ func (w *worker) probeSharedWords(p *pred, smallExcluded bool) (state uint8, sx 
 		}
 
 		return cache(sharedRange, lo, hi)
+	case p.wordPat:
+		if !sx.CanSettlePattern(&p.pat) {
+			return cache(sharedFallback, 0, 0)
+		}
+		from := len(w.patIDs)
+		ids, sawNonASCII := sx.AppendMatchingWordsChecked(w.patIDs, &p.pat)
+		w.patIDs = ids
+		matched := ids[from:]
+		if p.wordPatIK && sawNonASCII {
+			w.patIDs = w.patIDs[:from]
+
+			return cache(sharedFallback, 0, 0)
+		}
+		if len(matched) == 0 {
+			return cache(sharedAbsent, 0, 0)
+		}
+		if smallExcluded || (len(matched) > maxUnionLists && sx.ListBytesIDs(matched) > w.rows*8) {
+			w.patIDs = w.patIDs[:from]
+
+			return cache(sharedFallback, 0, 0)
+		}
+		for _, id := range matched {
+			if sx.Rows(id) == w.rows {
+				return cache(sharedAll, from, len(w.patIDs))
+			}
+		}
+
+		return cache(sharedWords, from, len(w.patIDs))
 	default:
 		for _, word := range p.tokenWords {
 			if _, ok := sx.Find(word); !ok && sx.CanSettlePrefix(word) {
@@ -997,7 +1236,7 @@ func (w *worker) sharedPhraseEmpty(p *pred, sx *part.WordIndex) (bool, error) {
 // (either the shared small-column WordIndex or a single own-filter indexed
 // column) survives token filters and no numeric column can match.
 func (w *worker) anyDirectoryCount(p *pred) (int, bool, error) {
-	if w.shared != nil || w.x.scanText || (!p.exact && !p.prefixed) {
+	if w.shared != nil || w.x.scanText || (!p.exact && !p.prefixed && !p.wordPat) {
 		return 0, false, nil
 	}
 	if w.filtersRuleOut(p) {
@@ -1079,6 +1318,11 @@ func (w *worker) anyDirectoryCount(p *pred) (int, bool, error) {
 
 			return sx.Rows(lo), true, nil
 		}
+		if ownCount == 0 && sharedState == sharedWords && hi-lo == 1 {
+			recordSkipped()
+
+			return sx.Rows(w.patIDs[lo]), true, nil
+		}
 
 		return 0, false, nil
 	}
@@ -1109,19 +1353,50 @@ func (w *worker) anyDirectoryCount(p *pred) (int, bool, error) {
 
 		return x.Rows(i), true, nil
 	}
-	if !x.CanSettlePrefix(p.prefix) {
+	if p.prefixed {
+		if !x.CanSettlePrefix(p.prefix) {
+			return 0, false, nil
+		}
+		lo, hi = x.FindPrefix(p.prefix)
+		if lo == hi {
+			recordSkipped()
+
+			return 0, true, nil
+		}
+		if hi-lo == 1 && !(p.prefixIK && x.HasNonASCIIWord(lo, hi)) {
+			recordSkipped()
+
+			return x.Rows(lo), true, nil
+		}
+
 		return 0, false, nil
 	}
-	lo, hi = x.FindPrefix(p.prefix)
-	if lo == hi {
+	if !x.CanSettlePattern(&p.pat) {
+		return 0, false, nil
+	}
+	from := len(w.patIDs)
+	ids, sawNonASCII := x.AppendMatchingWordsChecked(w.patIDs, &p.pat)
+	matched := ids[from:]
+	w.patIDs = ids[:from]
+	if p.wordPatIK && sawNonASCII {
+		return 0, false, nil
+	}
+	if len(matched) == 0 {
 		recordSkipped()
 
 		return 0, true, nil
 	}
-	if hi-lo == 1 && !(p.prefixIK && x.HasNonASCIIWord(lo, hi)) {
+	if len(matched) == 1 {
 		recordSkipped()
 
-		return x.Rows(lo), true, nil
+		return x.Rows(matched[0]), true, nil
+	}
+	for _, id := range matched {
+		if x.Rows(id) == w.rows {
+			recordSkipped()
+
+			return w.rows, true, nil
+		}
 	}
 
 	return 0, false, nil
@@ -1133,12 +1408,71 @@ func (w *worker) anyDirectoryCount(p *pred) (int, bool, error) {
 // with token words to a sparse set of candidates; it reports whether it
 // handled the column, whether any row matched, and whether every row did.
 func (w *worker) anyListed(p *pred, ref *part.ColumnRef, inside bool, m []uint8, depth int) (handled, found, every bool, err error) {
-	if w.x.scanText || (!p.exact && !p.prefixed && (inside || len(p.tokenWords) == 0)) {
+	if w.x.scanText || (!p.exact && !p.prefixed && !p.wordPat && (inside || len(p.tokenWords) == 0)) {
 		return false, false, false, nil
 	}
 	x, err := w.b.Words(ref)
 	if x == nil || err != nil {
 		return false, false, false, err
+	}
+	if p.wordPat {
+		if !x.CanSettlePattern(&p.pat) {
+			return false, false, false, nil
+		}
+		from := len(w.patIDs)
+		ids, sawNonASCII := x.AppendMatchingWordsChecked(w.patIDs, &p.pat)
+		w.patIDs = ids
+		matched := ids[from:]
+		if p.wordPatIK && sawNonASCII {
+			w.patIDs = w.patIDs[:from]
+
+			return false, false, false, nil
+		}
+		if len(matched) == 0 {
+			w.patIDs = w.patIDs[:from]
+			w.wordsByList++
+
+			return true, false, false, nil
+		}
+		if !patUseLists(x, ref, matched) {
+			w.patIDs = w.patIDs[:from]
+
+			return false, false, false, nil
+		}
+		w.wordsByList++
+		w.decoded = true
+		for _, id := range matched {
+			if x.Rows(id) == w.rows {
+				w.patIDs = w.patIDs[:from]
+
+				return true, true, true, nil
+			}
+		}
+		w.idx2, err = x.AppendWords(matched, w.idx2[:0])
+		w.patIDs = w.patIDs[:from]
+		if err != nil {
+			return true, false, false, err
+		}
+		if len(w.idx2) == 0 {
+			return true, false, false, nil
+		}
+		if !x.Entries() {
+			if len(w.idx2) == w.rows {
+				return true, true, true, nil
+			}
+			for _, r := range w.idx2 {
+				m[r] = 0xFF
+			}
+
+			return true, true, false, nil
+		}
+		c := &w.anyCode
+		if _, ok, err := w.b.DecodeCodes(ref, c); err != nil || !ok {
+			return true, false, false, cmp.Or(err, part.ErrCorrupt)
+		}
+		w.markEntryRows(c, x.Universe(), w.idx2, m, depth)
+
+		return true, true, false, nil
 	}
 	if p.exact || p.prefixed {
 		var lo, hi int
