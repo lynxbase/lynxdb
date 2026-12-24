@@ -202,12 +202,13 @@ func TestCountsByTimeAnswerAsTheTimesOfTheRowsDo(t *testing.T) {
 			if counted := got.Stats.CountedByTime; want.Stats.CountedByTime != 0 || (c.byTime == some && counted == 0) || (c.byTime == none && counted != 0) {
 				t.Fatalf("%d of %d blocks counted by time, of the reference %d", counted, got.Stats.BlocksMatched, want.Stats.CountedByTime)
 			}
-			// A block whose rows match is counted by time or counted row by
-			// row for a reason; a block that a range cuts can be counted by
-			// time and match no row.
-			st, by := got.Stats, got.Stats.CountedByTime+missed(got.Stats)
+			// A block whose rows match is counted by time (metadata-only or
+			// with a partial boundary _time read) or counted row by row for a
+			// reason; a block that a range cuts can be counted by time and
+			// match no row.
+			st, by := got.Stats, got.Stats.CountedByTime+got.Stats.CountedByTimePartial+missed(got.Stats)
 			if missed(want.Stats) != 0 || (by != 0 && by != st.BlocksMatched && (c.from.IsZero() || by < st.BlocksMatched)) {
-				t.Fatalf("of %d blocks matched, %d were counted by time and %d row by row", st.BlocksMatched, st.CountedByTime, missed(st))
+				t.Fatalf("of %d blocks matched, %d were counted by time (%d partial) and %d row by row", st.BlocksMatched, st.CountedByTime, st.CountedByTimePartial, missed(st))
 			}
 			if reason := why[c.name]; reason != nil && reason(st) == 0 {
 				t.Fatalf("blocks counted row by row for no reason given: %+v", st)

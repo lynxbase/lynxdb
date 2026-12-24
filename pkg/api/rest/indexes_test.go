@@ -575,3 +575,100 @@ func TestIndexRetentionSize(t *testing.T) {
 		t.Fatalf("conflict: %d %v", code, reply)
 	}
 }
+
+func TestPatchIndexWordIndex(t *testing.T) {
+	t.Parallel()
+	cfg := untimed
+	cfg.DataDir = t.TempDir()
+	srv, stop := startTestServerWithConfig(t, cfg)
+	root := "http://" + srv.Addr() + "/api/v1/"
+	base := root + "indexes/"
+
+	if code, reply := call(t, http.MethodPut, base+"logs", `{"word_index":false}`); code != http.StatusCreated {
+		t.Fatalf("create: %d %v", code, reply)
+	}
+	for _, bad := range []string{`{}`, `{"word_index":null}`, `{"word_index":"yes"}`, `{"word_index":1}`} {
+		if code, reply := call(t, http.MethodPatch, base+"logs", bad); code != http.StatusBadRequest {
+			t.Fatalf("patch %s: got %d %v, want 400", bad, code, reply)
+		}
+	}
+	if code, reply := call(t, http.MethodPatch, base+"missing", `{"word_index":true}`); code != http.StatusNotFound {
+		t.Fatalf("patch missing: got %d %v, want 404", code, reply)
+	}
+
+	// Ingest a batch while word_index=false, then compact into a tier-1 part without word lists.
+	makeBatch := func(start int) string {
+		var sb strings.Builder
+		terms := []string{"alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta"}
+		for i := range 2500 {
+			n := start + i
+			fmt.Fprintf(&sb, `{"ts":%d,"msg":"request %s %s trace-%06x-%06x user-%d payload %08x"}`+"\n",
+				1700000000+n, terms[n%len(terms)], terms[(n/7)%len(terms)], n*2654435761, n*40503, n%997, n*1597334677)
+		}
+		return sb.String()
+	}
+	ingestNDJSON(t, srv.Addr(), "logs", makeBatch(0))
+	if err := srv.db.SyncIndex("logs"); err != nil {
+		t.Fatal(err)
+	}
+	if code, reply := call(t, http.MethodPost, base+"logs/compact", ""); code != http.StatusOK {
+		t.Fatalf("compact off: %d %v", code, reply)
+	}
+
+	// Enable word_index via PATCH, ingest another batch (mixed parts), and verify queries match.
+	code, reply := call(t, http.MethodPatch, base+"logs", `{"word_index":true}`)
+	if code != http.StatusOK || reply["data"].(map[string]any)["word_index"] != true {
+		t.Fatalf("patch enable: %d %v", code, reply)
+	}
+	if code, reply := call(t, http.MethodPut, base+"logs", `{"word_index":true}`); code != http.StatusOK {
+		t.Fatalf("put matching updated word_index: %d %v", code, reply)
+	}
+	if code, reply := call(t, http.MethodPut, base+"logs", `{"word_index":false}`); code != http.StatusConflict {
+		t.Fatalf("put conflicting old word_index: %d %v", code, reply)
+	}
+
+	ingestNDJSON(t, srv.Addr(), "logs", makeBatch(10000))
+	if err := srv.db.SyncIndex("logs"); err != nil {
+		t.Fatal(err)
+	}
+
+	queryCount := func() float64 {
+		t.Helper()
+		raw, _ := json.Marshal(map[string]string{"q": `source=logs "alpha" | stats count() as n`})
+		code, reply := call(t, http.MethodPost, root+"query", string(raw))
+		if code != http.StatusOK {
+			t.Fatalf("query: %d %v", code, reply)
+		}
+		rows := reply["data"].(map[string]any)["rows"].([]any)
+		return rows[0].([]any)[0].(float64)
+	}
+	mixedCount := queryCount()
+	if mixedCount == 0 {
+		t.Fatal("expected non-zero matches across mixed parts")
+	}
+
+	// Explicit compact rebuilds parts with word lists, preserving exact results.
+	if code, reply := call(t, http.MethodPost, base+"logs/compact", ""); code != http.StatusOK {
+		t.Fatalf("compact on: %d %v", code, reply)
+	}
+	if got := queryCount(); got != mixedCount {
+		t.Fatalf("count after compact: got %v, want %v", got, mixedCount)
+	}
+
+	// Restart persists word_index=true, and combined PATCH updates retention + word_index.
+	stop()
+	srv, stop = startTestServerWithConfig(t, cfg)
+	defer stop()
+	root = "http://" + srv.Addr() + "/api/v1/"
+	base = root + "indexes/"
+	if code, reply := call(t, http.MethodGet, base+"logs", ""); code != http.StatusOK || reply["data"].(map[string]any)["word_index"] != true {
+		t.Fatalf("reopened word_index: %d %v", code, reply)
+	}
+	code, reply = call(t, http.MethodPatch, base+"logs", `{"retention":"24h","word_index":false}`)
+	if code != http.StatusOK || reply["data"].(map[string]any)["word_index"] != false || reply["data"].(map[string]any)["retention"] != "1d" {
+		t.Fatalf("combined patch: %d %v", code, reply)
+	}
+	if got := queryCount(); got != mixedCount {
+		t.Fatalf("count after disable: got %v, want %v", got, mixedCount)
+	}
+}

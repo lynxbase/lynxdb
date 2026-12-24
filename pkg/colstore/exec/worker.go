@@ -271,10 +271,12 @@ type worker struct {
 	verdictAcct             mem.Account
 	judgedColumns, ruledOut int64
 	// byTime counts the blocks whose rows were counted from their rows by
-	// bucket of time, and timeMissed by reason those of a count by buckets
-	// of time that were counted row by row.
-	byTime     int64
-	timeMissed [timeMisses]int64
+	// bucket of time without reading _time, byTimePartial those that read
+	// _time on a cut boundary bucket, and timeMissed by reason those of a
+	// count by buckets of time that were counted row by row.
+	byTime        int64
+	byTimePartial int64
+	timeMissed    [timeMisses]int64
 
 	agg  aggWorker
 	sink sink

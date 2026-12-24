@@ -224,7 +224,7 @@ func (s *Store) writeRunPart(p *runPart, staged bool) (out *PartFile, err error)
 	pf.Meta.Partition, pf.Meta.Run = p.partition, p.run
 	// A flushed run is merged before long, and its first merge encodes its
 	// blocks again: the lists of their words are built there, once.
-	flushed := s.opts.Part
+	flushed := s.partOptions()
 	flushed.Level, flushed.NoWordIndex = s.opts.FlushLevel, true
 	pw, _ := runWriters.Get().(*part.Writer)
 	if pw == nil {

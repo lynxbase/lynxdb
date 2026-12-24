@@ -155,6 +155,13 @@ type Part struct {
 	timeCounts       []byte
 	timeCountAt      []uint32
 	timeCountsErr    error
+	// SEC_TIME_SLICES stays compressed until the first time-window lookup.
+	timeSlicesOnce   sync.Once
+	timeSlicesRaw    []byte
+	timeSlicesRawLen uint32
+	timeSlicesZstd   bool
+	timeSlices       atomic.Pointer[timeSlicesDir]
+	timeSlicesErr    error
 
 	// cacheID uniquely identifies this immutable part within the process for
 	// result reuse; assigned monotonically on open.
@@ -243,6 +250,32 @@ func (p *Part) CacheID() uint64 { return p.cacheID }
 
 func (p *Part) hasGroupWordIndex() bool {
 	return p.incompatFlags&IncompatGroupWordIndex != 0
+}
+
+// HasWordIndex reports whether the part carries co-located word lists.
+func (p *Part) HasWordIndex() bool {
+	return p.hasGroupWordIndex()
+}
+
+// NoWordIndex reports whether the part was written with word lists disabled.
+func (p *Part) NoWordIndex() bool {
+	return p.compatFlags&(CompatNoWordIndex|CompatWordRows) != 0
+}
+
+// HasStringColumns reports whether the part contains any string or variant
+// columns according to SEC_COLUMN_KINDS (or true when SEC_COLUMN_KINDS is absent).
+func (p *Part) HasStringColumns() bool {
+	if len(p.footerKinds) == 0 {
+		return p.Rows > 0
+	}
+	const strMask = (1 << vec.KindString) | (1 << vec.KindVariant)
+	for _, k := range p.footerKinds {
+		if k&strMask != 0 {
+			return true
+		}
+	}
+
+	return false
 }
 
 // HasSharedWords reports whether block i carries a shared small-column WordIndex.
@@ -364,10 +397,10 @@ func openAt(buf []byte, baseOff, totalSize uint64, budget *mem.Budget) (*Part, e
 	if err != nil {
 		return nil, err
 	}
-	var sec [secSharedWords + 1]sectionDesc
-	var has [secSharedWords + 1]bool
+	var sec [secTimeSlices + 1]sectionDesc
+	var has [secTimeSlices + 1]bool
 	for _, d := range descs {
-		if d.id >= secPaths && d.id <= secSharedWords {
+		if d.id >= secPaths && d.id <= secTimeSlices {
 			sec[d.id] = d
 			has[d.id] = true
 		}
@@ -735,6 +768,14 @@ func openAt(buf []byte, baseOff, totalSize uint64, budget *mem.Budget) (*Part, e
 		p.timeCountsRaw = footer[tc.off : tc.off+tc.storedLen]
 		p.timeCountsRawLen = tc.rawLen
 		p.timeCountsZstd = tc.flags&secZstd != 0
+	}
+
+	// 7b. SEC_TIME_SLICES (optional; stays Zstd-compressed until first use).
+	if has[secTimeSlices] {
+		ts := sec[secTimeSlices]
+		p.timeSlicesRaw = footer[ts.off : ts.off+ts.storedLen]
+		p.timeSlicesRawLen = ts.rawLen
+		p.timeSlicesZstd = ts.flags&secZstd != 0
 	}
 
 	// 8. SEC_DICTIONARIES (required if IncompatPartDict, optional for tried).
@@ -1114,6 +1155,9 @@ func (p *Part) Detach() {
 	}
 	if p.timeCounts != nil {
 		p.timeCounts = bytes.Clone(p.timeCounts)
+	}
+	if p.timeSlicesRaw != nil {
+		p.timeSlicesRaw = bytes.Clone(p.timeSlicesRaw)
 	}
 	size := len(p.lastKey)
 	for _, k := range p.firstKeys {
@@ -3241,6 +3285,11 @@ func (p *Part) ForgetReadAhead() {
 	if p.recent != nil {
 		p.recent.advised.Store(false)
 	}
+	if d := p.timeSlices.Load(); d != nil {
+		for i := range d.advised {
+			d.advised[i].Store(0)
+		}
+	}
 	for i := range p.groups {
 		for j := range p.groups[i].advised {
 			p.groups[i].advised[j].Store(0)
@@ -3286,6 +3335,11 @@ func (p *Part) Recheck() {
 	if p.recent != nil {
 		if small := p.recent.part.Load(); small != nil {
 			small.Recheck()
+		}
+	}
+	if d := p.timeSlices.Load(); d != nil {
+		for i := range d.sound {
+			d.sound[i].Store(0)
 		}
 	}
 	for i := range p.sound {

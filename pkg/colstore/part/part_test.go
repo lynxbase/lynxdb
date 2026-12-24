@@ -2,6 +2,7 @@ package part
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
@@ -530,6 +531,14 @@ func corruptPartsFail(t *testing.T, opts Options) {
 			return true
 		}
 		var b Block
+		if p.HasTimeSlices() {
+			var wb WindowBlocksBuf
+			if _, err := p.WindowBlocks(context.Background(), p.MinTime, p.MaxTime, &wb); err == ErrCorrupt {
+				failed = true
+			} else if err != nil {
+				t.Fatalf("WindowBlocks: %v", err)
+			}
+		}
 		for i := 0; i < p.NumBlocks(); i++ {
 			if err := p.OpenBlock(i, &b); err != nil {
 				return true

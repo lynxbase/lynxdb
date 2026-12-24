@@ -80,7 +80,24 @@ func (db *DB) SetIndexMaxTimeRange(index string, limit *time.Duration) (bool, er
 // UpdateIndexPolicy atomically updates retention and/or max_time_range overrides
 // on an existing index.
 func (db *DB) UpdateIndexPolicy(index string, retention *time.Duration, setRetention bool, maxTimeRange *time.Duration, setMaxTimeRange bool) (bool, error) {
-	found, err := db.core.UpdatePolicy(index, retention, setRetention, maxTimeRange, setMaxTimeRange)
+	return db.UpdateIndexSettings(index, columnar.SettingsPatch{
+		SetRetention:    setRetention,
+		Retention:       retention,
+		SetMaxTimeRange: setMaxTimeRange,
+		MaxTimeRange:    maxTimeRange,
+	})
+}
+
+// SetIndexWordIndex changes whether subsequent merges and loads of an existing
+// index build word lists.
+func (db *DB) SetIndexWordIndex(index string, on bool) (bool, error) {
+	return db.UpdateIndexSettings(index, columnar.SettingsPatch{WordIndex: &on})
+}
+
+// UpdateIndexSettings atomically updates mutable settings (retention,
+// max_time_range, and/or word_index) on an existing index.
+func (db *DB) UpdateIndexSettings(index string, patch columnar.SettingsPatch) (bool, error) {
+	found, err := db.core.UpdateSettings(index, patch)
 	if found {
 		db.refreshTimeRangeActive()
 	}

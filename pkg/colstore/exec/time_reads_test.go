@@ -144,9 +144,9 @@ func TestCountsByTimeReadNoColumnOfTheBlocksTheyCount(t *testing.T) {
 		if rendered(got) != rendered(want) {
 			t.Fatal("the answer is not that of the rows")
 		}
-		// An opened block is counted by time, rejected from the column
-		// directory, or read.
-		if st.CountedByTime == 0 || int64(a.blocks()) > st.Blocks-st.CountedByTime-st.SkippedByStats {
+		// A block is counted by time (either without opening via time slices
+		// or after opening), rejected from the column directory, or read.
+		if st.CountedByTime == 0 || int64(a.blocks()) > max(int64(0), st.Blocks-st.CountedByTime-st.SkippedByStats) {
 			t.Fatalf("bytes asked of %d blocks; of %d opened, %d were counted by time and %d rejected from the directory",
 				a.blocks(), st.Blocks, st.CountedByTime, st.SkippedByStats)
 		}

@@ -459,6 +459,15 @@ func TestPartReadsChunksFromItsBlockData(t *testing.T) {
 			clear(rest[g.wordListsOff : g.wordListsOff+g.wordListsLen])
 		}
 	}
+	if whole.HasTimeSlices() {
+		if err := whole.ensureTimeSlices(); err != nil {
+			t.Fatal(err)
+		}
+		if d := whole.timeSlices.Load(); d != nil && d.bodyLen > 0 {
+			copy(chunks[d.bodyOff:d.bodyOff+d.bodyLen], rest[d.bodyOff:d.bodyOff+d.bodyLen])
+			clear(rest[d.bodyOff : d.bodyOff+d.bodyLen])
+		}
+	}
 	whole.SetBlockData(chunks[:len(chunks)-1])
 	if _, err := whole.MayContainToken(0, 1); err != nil {
 		t.Fatalf("block data of another length took the place of the part's: %v", err)

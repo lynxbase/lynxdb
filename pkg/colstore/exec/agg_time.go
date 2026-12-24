@@ -175,11 +175,15 @@ func (x *execution) cutByTime(w *worker, p *part.Part, b *part.Block) (timeMiss,
 			return missFilter, err
 		}
 	}
-	rows, miss, err := w.agg.byTime(p, b.Index(), cut.lo, cut.hi)
+	rows, miss, decodedTime, err := w.agg.byTime(p, b.Index(), cut.lo, cut.hi)
 	if miss != timeCounted || err != nil {
 		return miss, err
 	}
-	w.byTime++
+	if decodedTime {
+		w.byTimePartial++
+	} else {
+		w.byTime++
+	}
 	if rows == 0 {
 		x.empty(w)
 
@@ -194,22 +198,27 @@ func (x *execution) cutByTime(w *worker, p *part.Part, b *part.Block) (timeMiss,
 // byTime adds every row of the open block, block i of p, whose time is from
 // lo to hi to its group from the block's rows by bucket of time, and
 // returns their number; the row times are read only when the range cuts a
-// bucket. It returns timeCounted when it could, and why not otherwise: the
+// bucket. decodedTime reports whether timesWithin had to decode _time on any
+// cut bucket. It returns timeCounted when it could, and why not otherwise: the
 // block must count its rows in buckets that divide the granule of every
 // time key, and every column key must hold one value in every row of the
 // block, or none in any.
-func (a *aggWorker) byTime(p *part.Part, i int, lo, hi int64) (uint64, timeMiss, error) {
+func (a *aggWorker) byTime(p *part.Part, i int, lo, hi int64) (uint64, timeMiss, bool, error) {
 	s, ts := a.s, &a.s.time
+	granule := a.w.q.timeGranule
+	wantSliceWin := granule == 0 && (lo > math.MinInt64 || hi < math.MaxInt64) && p.HasTimeSlices()
 	var width int64
-	if granule := a.w.q.timeGranule; granule != 0 {
-		ts.counts, width = p.TimeCounts(i, granule, ts.counts[:0])
-	} else {
-		// No key depends on the bucket: the narrowest leave the fewest rows
-		// in the buckets that the range cuts.
-		ts.counts, width = p.NarrowTimeCounts(i, ts.counts[:0])
-	}
-	if width == 0 {
-		return 0, missRecord, nil
+	if !wantSliceWin {
+		if granule != 0 {
+			ts.counts, width = p.TimeCounts(i, granule, ts.counts[:0])
+		} else {
+			// No key depends on the bucket: the narrowest leave the fewest rows
+			// in the buckets that the range cuts.
+			ts.counts, width = p.NarrowTimeCounts(i, ts.counts[:0])
+		}
+		if width == 0 {
+			return 0, missRecord, false, nil
+		}
 	}
 	keys := a.w.q.timeKeys
 	for k, e := range a.plan.keys {
@@ -218,21 +227,60 @@ func (a *aggWorker) byTime(p *part.Part, i int, lo, hi int64) (uint64, timeMiss,
 		}
 		pt := &s.parts[k]
 		if err := a.classifyKey(e, pt, a.w.rows, nil, false); err != nil {
-			return 0, missKeys, err
+			return 0, missKeys, false, err
 		}
 		switch {
 		case pt.nullable:
-			return 0, missNulls, nil
+			return 0, missNulls, false, nil
 		case pt.mode == partNull, pt.mode == partConst, pt.mode == partInts && pt.one:
 		default:
-			return 0, missKeys, nil
+			return 0, missKeys, false, nil
+		}
+	}
+	if wantSliceWin {
+		if pw, ok := a.w.x.getPartTimeWindow(p, lo, hi); ok {
+			var total uint64
+			decodedTime := false
+			if pw.buf.Has(i) {
+				tb := pw.buf.At(i)
+				if tb.Exact {
+					total = uint64(tb.Rows)
+				} else {
+					var err error
+					total, err = a.w.timesWithin(lo, hi)
+					if err != nil {
+						return 0, missRecord, false, err
+					}
+					decodedTime = true
+				}
+			}
+			if cs := a.plan.chart; cs != nil && !cs.UseNull && keys[cs.SeriesKey].op == 0 && s.parts[cs.SeriesKey].mode == partNull {
+				return total, timeCounted, decodedTime, nil
+			}
+			switch {
+			case total == 0:
+			case len(keys) == 0:
+				a.words[a.plan.rows] += int64(total)
+			default:
+				a.addRows(a.timeKey(nil), total)
+			}
+			if a.groups > a.w.x.limits.TableGroups {
+				a.spill()
+			}
+
+			return total, timeCounted, decodedTime, nil
+		}
+		ts.counts, width = p.NarrowTimeCounts(i, ts.counts[:0])
+		if width == 0 {
+			return 0, missRecord, false, nil
 		}
 	}
 	if cs := a.plan.chart; cs != nil && !cs.UseNull && keys[cs.SeriesKey].op == 0 && s.parts[cs.SeriesKey].mode == partNull {
 		if lo == math.MinInt64 && hi == math.MaxInt64 {
-			return 0, timeCounted, nil
+			return 0, timeCounted, false, nil
 		}
 		var total uint64
+		decodedTime := false
 		for _, c := range ts.counts {
 			start, end := c.Bucket*width, c.Bucket*width+width-1
 			if end < lo {
@@ -243,20 +291,37 @@ func (a *aggWorker) byTime(p *part.Part, i int, lo, hi int64) (uint64, timeMiss,
 			}
 			n := uint64(c.Rows)
 			if start < lo || end > hi {
-				var err error
-				if n, err = a.w.timesWithin(max(lo, start), min(hi, end)); err != nil {
-					return 0, missRecord, err
+				subLo, subHi := max(lo, start), min(hi, end)
+				if spw, ok := a.w.x.getPartTimeWindow(p, subLo, subHi); ok {
+					if !spw.buf.Has(i) {
+						n = 0
+					} else if tb := spw.buf.At(i); tb.Exact {
+						n = uint64(tb.Rows)
+					} else {
+						var err error
+						if n, err = a.w.timesWithin(subLo, subHi); err != nil {
+							return 0, missRecord, false, err
+						}
+						decodedTime = true
+					}
+				} else {
+					var err error
+					if n, err = a.w.timesWithin(subLo, subHi); err != nil {
+						return 0, missRecord, false, err
+					}
+					decodedTime = true
 				}
 			}
 			total += n
 		}
 
-		return total, timeCounted, nil
+		return total, timeCounted, decodedTime, nil
 	}
 	// Buckets come in order, and those next to one another often give the
 	// time keys the same values, whose rows are added at once.
 	ts.prev, ts.cur = fit(ts.prev, len(keys)), fit(ts.cur, len(keys))
 	rows, total := uint64(0), uint64(0)
+	decodedTime := false
 	for _, c := range ts.counts {
 		start, end := c.Bucket*width, c.Bucket*width+width-1
 		if end < lo {
@@ -268,9 +333,26 @@ func (a *aggWorker) byTime(p *part.Part, i int, lo, hi int64) (uint64, timeMiss,
 		n := uint64(c.Rows)
 		if start < lo || end > hi {
 			// The rows of a bucket share their time keys, whatever their time.
-			var err error
-			if n, err = a.w.timesWithin(max(lo, start), min(hi, end)); err != nil {
-				return 0, missRecord, err
+			subLo, subHi := max(lo, start), min(hi, end)
+			if spw, ok := a.w.x.getPartTimeWindow(p, subLo, subHi); ok {
+				if !spw.buf.Has(i) {
+					continue
+				}
+				if tb := spw.buf.At(i); tb.Exact {
+					n = uint64(tb.Rows)
+				} else {
+					var err error
+					if n, err = a.w.timesWithin(subLo, subHi); err != nil {
+						return 0, missRecord, false, err
+					}
+					decodedTime = true
+				}
+			} else {
+				var err error
+				if n, err = a.w.timesWithin(subLo, subHi); err != nil {
+					return 0, missRecord, false, err
+				}
+				decodedTime = true
 			}
 			if n == 0 {
 				continue
@@ -309,7 +391,7 @@ func (a *aggWorker) byTime(p *part.Part, i int, lo, hi int64) (uint64, timeMiss,
 		a.spill()
 	}
 
-	return total, timeCounted, nil
+	return total, timeCounted, decodedTime, nil
 }
 
 // timeKey encodes the key of rows whose time keys take vals, the column
