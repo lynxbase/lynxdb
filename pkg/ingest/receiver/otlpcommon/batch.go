@@ -18,6 +18,10 @@ const (
 	// DefaultIndex is the destination index for OTLP log records.
 	DefaultIndex = DefaultLogsIndex
 
+	// DefaultMaxSpanBytes caps the payload size of a single OTLP trace span
+	// before copying into a shredded batch.
+	DefaultMaxSpanBytes = 16 << 20
+
 	maxFlattenDepth       = 64
 	maxVariantDepth       = 256
 	maxPooledScratchBytes = 4 << 20
@@ -45,12 +49,35 @@ type SubmitBatchResult struct {
 // Callers retain ownership of b and return it to shred.Put after SubmitBatchFunc returns.
 type SubmitBatchFunc func(ctx context.Context, index string, b *shred.Batch) (SubmitBatchResult, error)
 
+type signalContextKey struct{}
+
+// WithSignal attaches the OTLP signal name (SignalLogs or SignalTraces) to ctx.
+func WithSignal(ctx context.Context, signal string) context.Context {
+	if signal == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, signalContextKey{}, signal)
+}
+
+// SignalFromContext returns the OTLP signal attached to ctx, or "".
+func SignalFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	s, _ := ctx.Value(signalContextKey{}).(string)
+	return s
+}
+
 // MapOptions configures OTLP batch mapping, index routing, and per-request bounds.
 type MapOptions struct {
 	Shred                shred.Options
 	Router               *Router
 	HeaderIndex          string
 	MaxIndexesPerRequest int
+	// MaxSpanBytes caps a single trace span's payload size before copying into
+	// *shred.Batch. Zero uses DefaultMaxSpanBytes (16 MiB); negative disables
+	// the per-span size cap.
+	MaxSpanBytes int
 	// FoldIndexedAttributes folds flattened numbered-array attribute keys
 	// (such as OpenInference llm.input_messages.0.*) into KindVariant arrays.
 	FoldIndexedAttributes bool
@@ -60,12 +87,14 @@ type MapOptions struct {
 	AuthorizeIndex func(index string) bool
 }
 
-// MapStats summarizes how MapLogsToBatches classified incoming OTLP records.
+// MapStats summarizes how MapLogsToBatches or MapTracesToBatches classified
+// incoming OTLP records.
 type MapStats struct {
 	Accepted            int
 	Rejected            int
 	EmptyRecords        int
 	InvalidRecords      int
+	OversizedRecords    int
 	InvalidIndexRecords int
 	IndexLimitRecords   int
 	UnauthorizedRecords int
@@ -183,6 +212,11 @@ type batchMapper struct {
 	resEntries []resEntry
 	resBuf     []byte
 	folder     shred.IndexedFolder
+
+	// Cached canonical folded trace target fields for activeBatch.
+	fTraceInputMsgs  *shred.Field
+	fTraceOutputMsgs *shred.Field
+	fTraceToolDefs   *shred.Field
 }
 
 var mapperPool = sync.Pool{
@@ -226,6 +260,9 @@ func putMapper(m *batchMapper) {
 		}
 	}
 	m.activeBatch = nil
+	m.fTraceInputMsgs = nil
+	m.fTraceOutputMsgs = nil
+	m.fTraceToolDefs = nil
 
 	if cap(m.variantBuf) > maxPooledScratchBytes {
 		m.variantBuf = nil
@@ -333,6 +370,9 @@ func (m *batchMapper) switchBatch(batch *shred.Batch) {
 		m.attrHints = m.attrHints[:0]
 		clear(m.nestedHints)
 		m.nestedHints = m.nestedHints[:0]
+		m.fTraceInputMsgs = nil
+		m.fTraceOutputMsgs = nil
+		m.fTraceToolDefs = nil
 	}
 	m.activeBatch = batch
 }
@@ -617,7 +657,7 @@ func MapLogsToBatchesWithOptions(dst []IndexBatch, resourceLogs []*logspb.Resour
 			batch := t.ensureBatch(opts.Shred)
 			m.switchBatch(batch)
 			if resResolvedBatch != batch {
-				source, host = m.resolveResource(batch, resAttrs)
+				source, host, _ = m.resolveResource(batch, resAttrs)
 				resResolvedBatch = batch
 			}
 			m.appendScopeRecords(t, batch, records[first:], source, host, scopeName, scopeVersion, now, opts.FoldIndexedAttributes || opts.Shred.FoldIndexedAttributes, &stats)
@@ -695,6 +735,9 @@ func (m *batchMapper) appendScopeRecords(t *batchTarget, batch *shred.Batch, rec
 		fScopeName    *shred.Field
 		fScopeVersion *shred.Field
 		fEventName    *shred.Field
+		fRecordType   *shred.Field
+		fScoreName    *shred.Field
+		fScoreValue   *shred.Field
 		fLevel        *shred.Field
 		fTraceID      *shred.Field
 		fSpanID       *shred.Field
@@ -788,6 +831,16 @@ func (m *batchMapper) appendScopeRecords(t *batchTarget, batch *shred.Batch, rec
 			if fEventName != nil && !batch.Holds(fEventName, row) {
 				batch.PutStr(fEventName, row, eventName)
 				rowBytes += len("event.name") + len(eventName)
+			}
+			if eventName == "gen_ai.evaluation.result" {
+				if fRecordType == nil {
+					fRecordType = lookupFieldCold(batch, "record_type")
+				}
+				if fRecordType != nil && !batch.Holds(fRecordType, row) {
+					batch.PutStr(fRecordType, row, "score")
+					rowBytes += len("record_type") + len("score")
+				}
+				rowBytes += m.projectEvalLogAttributes(batch, row, rec.Attributes, &fScoreName, &fScoreValue)
 			}
 		}
 
@@ -1434,12 +1487,11 @@ func (m *batchMapper) appendVariantAnyValue(dst []byte, v *commonpb.AnyValue, de
 	}
 }
 
-func (m *batchMapper) resolveResource(b *shred.Batch, attrs []*commonpb.KeyValue) (source, host string) {
+func (m *batchMapper) resolveResource(b *shred.Batch, attrs []*commonpb.KeyValue) (source, host, serviceName string) {
 	clear(m.resEntries)
 	m.resEntries = m.resEntries[:0]
 	m.resBuf = m.resBuf[:0]
 
-	var serviceName string
 	for _, attr := range attrs {
 		if attr == nil {
 			continue
@@ -1454,7 +1506,7 @@ func (m *batchMapper) resolveResource(b *shred.Batch, attrs []*commonpb.KeyValue
 		m.collectResourceValue(b, attr.Value, 1)
 	}
 	source = firstNonEmpty(serviceName, host, "otlp")
-	return source, host
+	return source, host, serviceName
 }
 
 func (m *batchMapper) collectResourceValue(b *shred.Batch, val *commonpb.AnyValue, depth int) {
