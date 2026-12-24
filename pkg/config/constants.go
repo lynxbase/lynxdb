@@ -63,11 +63,14 @@ const (
 	// YAML key: ingest.otlp.grpc_listen. Default: "".
 	LYNXDB_INGEST_OTLP_GRPC_LISTEN = "LYNXDB_INGEST_OTLP_GRPC_LISTEN"
 	// LYNXDB_INGEST_OTLP_GRPC_MAX_RECV_BYTES is the OTLP/gRPC max receive message size.
-	// YAML key: ingest.otlp.grpc_max_recv_bytes. Default: 16mb.
+	// YAML key: ingest.otlp.grpc_max_recv_bytes. Default: 64mb.
 	LYNXDB_INGEST_OTLP_GRPC_MAX_RECV_BYTES = "LYNXDB_INGEST_OTLP_GRPC_MAX_RECV_BYTES"
 	// LYNXDB_INGEST_OTLP_HTTP_LISTEN is the OTLP/HTTP listen address (empty = disabled).
 	// YAML key: ingest.otlp.http_listen. Default: "".
 	LYNXDB_INGEST_OTLP_HTTP_LISTEN = "LYNXDB_INGEST_OTLP_HTTP_LISTEN"
+	// LYNXDB_INGEST_OTLP_MAX_SPAN_BYTES caps a single OTLP trace span payload size.
+	// YAML key: ingest.otlp.max_span_bytes. Default: 16mb.
+	LYNXDB_INGEST_OTLP_MAX_SPAN_BYTES = "LYNXDB_INGEST_OTLP_MAX_SPAN_BYTES"
 	// LYNXDB_INGEST_OTLP_ROUTING_ALLOW_ATTRIBUTE_ROUTING enables resource attribute OTLP routing.
 	// YAML key: ingest.otlp.routing.allow_attribute_routing. Default: true.
 	LYNXDB_INGEST_OTLP_ROUTING_ALLOW_ATTRIBUTE_ROUTING = "LYNXDB_INGEST_OTLP_ROUTING_ALLOW_ATTRIBUTE_ROUTING"

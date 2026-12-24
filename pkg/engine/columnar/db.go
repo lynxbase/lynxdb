@@ -87,6 +87,10 @@ type Config struct {
 	// OnWALSeqBuffered, when set, is called under the append shard lock once
 	// the final piece of seq is buffered in index's store.
 	OnWALSeqBuffered func(index string, seq uint64)
+	// DefaultPresetForIndex, when set, returns a named preset (such as
+	// PresetTraces) applied when an append auto-creates a missing index and
+	// the context does not already carry an explicit preset.
+	DefaultPresetForIndex func(index string) string
 }
 
 // ErrClosed reports the use of a database after Close.
@@ -1050,6 +1054,20 @@ func (db *DB) flushLargestStores(targetBytes int64) {
 	}
 }
 
+func (db *DB) autoCreateSettings(ctx context.Context, index string) Settings {
+	base := storeSettings(db.cfg.Store)
+	preset := autoCreatePresetFromContext(ctx)
+	if preset == "" && db.cfg.DefaultPresetForIndex != nil {
+		preset = db.cfg.DefaultPresetForIndex(index)
+	}
+	if preset != "" {
+		if applied, err := ApplyPreset(preset, Settings{}); err == nil {
+			return applied.fill(base)
+		}
+	}
+	return base
+}
+
 // AppendRows adds the events of lines, one per line, creating an index
 // with the first event kept. An event that carries no time gets the time
 // of the call. The events are durable after Sync or the flush interval of
@@ -1083,7 +1101,7 @@ func (db *DB) AppendRowsWithSeq(ctx context.Context, index string, lines []byte,
 		return done, err
 	}
 
-	settings := storeSettings(db.cfg.Store)
+	settings := db.autoCreateSettings(ctx, index)
 	var indexID string
 	defer func() { db.finishCreate(index, s, settings, indexID) }()
 	opts := settings.options(db.cfg.Store)
@@ -1131,7 +1149,7 @@ func (db *DB) AppendBatchWithSeq(ctx context.Context, index string, b *shred.Bat
 		return done, err
 	}
 
-	settings := storeSettings(db.cfg.Store)
+	settings := db.autoCreateSettings(ctx, index)
 	var indexID string
 	defer func() { db.finishCreate(index, s, settings, indexID) }()
 	opts := settings.options(db.cfg.Store)

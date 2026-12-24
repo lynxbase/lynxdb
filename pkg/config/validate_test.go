@@ -180,6 +180,12 @@ func TestValidateIngest(t *testing.T) {
 		{"small otlp grpc max recv", func(i *IngestConfig) {
 			i.OTLP.GRPCMaxRecvBytes = 512 * KB
 		}, "ingest.otlp.grpc_max_recv_bytes"},
+		{"negative otlp max span bytes", func(i *IngestConfig) {
+			i.OTLP.MaxSpanBytes = -1
+		}, "ingest.otlp.max_span_bytes"},
+		{"small otlp max span bytes", func(i *IngestConfig) {
+			i.OTLP.MaxSpanBytes = 512
+		}, "ingest.otlp.max_span_bytes"},
 		{"bad otlp routing default index", func(i *IngestConfig) {
 			i.OTLP.Routing.DefaultLogsIndex = "../etc"
 		}, "ingest.otlp.routing"},

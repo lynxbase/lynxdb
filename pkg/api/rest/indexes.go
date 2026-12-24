@@ -19,6 +19,7 @@ import (
 // indexSettingsRequest is the body of PUT /api/v1/indexes/{index}; a field
 // left out takes the server's storage setting.
 type indexSettingsRequest struct {
+	Preset                string           `json:"preset"`
 	Retention             json.RawMessage  `json:"retention"`
 	RetentionSize         *config.ByteSize `json:"retention_size"`
 	MaxTimeRange          json.RawMessage  `json:"max_time_range"`
@@ -115,6 +116,14 @@ func (s *Server) handleCreateIndex(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		want.Partition = span.Duration()
+	}
+	if req.Preset != "" {
+		var err error
+		want, err = columnar.ApplyPreset(req.Preset, want)
+		if err != nil {
+			s.respondIndexError(w, index, "create", err)
+			return
+		}
 	}
 	settings, created, err := s.db.CreateIndex(index, want)
 	if err != nil {

@@ -134,6 +134,7 @@ func TestLoadEnvOverrides(t *testing.T) {
 	t.Setenv("LYNXDB_INGEST_OTLP_HTTP_LISTEN", "127.0.0.1:18318")
 	t.Setenv("LYNXDB_INGEST_OTLP_GRPC_LISTEN", "127.0.0.1:18317")
 	t.Setenv("LYNXDB_INGEST_OTLP_GRPC_MAX_RECV_BYTES", "32mb")
+	t.Setenv("LYNXDB_INGEST_OTLP_MAX_SPAN_BYTES", "8mb")
 	t.Setenv("LYNXDB_INGEST_SPLUNK_HEC_ENABLED", "false")
 	t.Setenv("LYNXDB_INGEST_LIMITS_MAX_COMPRESSED_BODY_BYTES", "16mb")
 	t.Setenv("LYNXDB_INGEST_LIMITS_MAX_DECOMPRESSED_BODY_BYTES", "64mb")
@@ -195,6 +196,9 @@ func TestLoadEnvOverrides(t *testing.T) {
 	}
 	if cfg.Ingest.OTLP.GRPCMaxRecvBytes != 32*MB {
 		t.Errorf("OTLP.GRPCMaxRecvBytes: got %s", cfg.Ingest.OTLP.GRPCMaxRecvBytes)
+	}
+	if cfg.Ingest.OTLP.MaxSpanBytes != 8*MB {
+		t.Errorf("OTLP.MaxSpanBytes: got %s", cfg.Ingest.OTLP.MaxSpanBytes)
 	}
 	if cfg.Ingest.SplunkHEC.Enabled {
 		t.Error("SplunkHEC.Enabled: got true, want false")

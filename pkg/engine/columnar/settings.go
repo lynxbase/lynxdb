@@ -1,6 +1,7 @@
 package columnar
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -75,6 +76,55 @@ var ErrSettings = errors.New("columnar: invalid index settings")
 // ErrSettingsConflict reports a request for settings that an index that
 // exists does not have.
 var ErrSettingsConflict = errors.New("columnar: the index exists with other settings")
+
+// Named index presets expand into immutable Settings defaults. Explicit user
+// fields on Settings always take precedence over preset values.
+const (
+	PresetDefault = ""
+	PresetTraces  = "traces"
+)
+
+// ApplyPreset fills unset fields in s from the named preset. Explicit non-zero
+// / non-nil fields in s override preset defaults. Unknown presets return an
+// error wrapping ErrSettings.
+func ApplyPreset(preset string, s Settings) (Settings, error) {
+	switch preset {
+	case PresetDefault:
+		return s, nil
+	case PresetTraces:
+		on := true
+		defaults := Settings{
+			SortKey:               []string{"trace_id"},
+			Partition:             6 * time.Hour,
+			PartDictionary:        &on,
+			WordIndex:             &on,
+			NgramFilter:           &on,
+			FoldIndexedAttributes: &on,
+		}
+		return s.fill(defaults), nil
+	default:
+		return Settings{}, fmt.Errorf("%w: unknown preset %q", ErrSettings, preset)
+	}
+}
+
+type autoCreatePresetKey struct{}
+
+// WithAutoCreatePreset returns a context carrying a preset to apply if an
+// append auto-creates a missing index.
+func WithAutoCreatePreset(ctx context.Context, preset string) context.Context {
+	if preset == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, autoCreatePresetKey{}, preset)
+}
+
+func autoCreatePresetFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	v, _ := ctx.Value(autoCreatePresetKey{}).(string)
+	return v
+}
 
 const (
 	// settingsName is the file in the directory of an index that holds its

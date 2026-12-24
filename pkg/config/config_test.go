@@ -56,8 +56,11 @@ func TestDefaultConfig(t *testing.T) {
 	if cfg.Ingest.OTLP.GRPCListen != "" {
 		t.Errorf("expected OTLP gRPC listen empty by default, got %q", cfg.Ingest.OTLP.GRPCListen)
 	}
-	if cfg.Ingest.OTLP.GRPCMaxRecvBytes != 16*MB {
-		t.Errorf("expected OTLP gRPC max recv 16mb, got %s", cfg.Ingest.OTLP.GRPCMaxRecvBytes)
+	if cfg.Ingest.OTLP.GRPCMaxRecvBytes != 64*MB {
+		t.Errorf("expected OTLP gRPC max recv 64mb, got %s", cfg.Ingest.OTLP.GRPCMaxRecvBytes)
+	}
+	if cfg.Ingest.OTLP.MaxSpanBytes != 16*MB {
+		t.Errorf("expected OTLP max span bytes 16mb, got %s", cfg.Ingest.OTLP.MaxSpanBytes)
 	}
 	if !cfg.Ingest.SplunkHEC.Enabled {
 		t.Error("expected Splunk HEC enabled by default")

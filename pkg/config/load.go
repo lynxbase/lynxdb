@@ -1033,6 +1033,17 @@ var envBindings = []envBinding{
 			return nil
 		},
 		func(c *Config) string { return c.Ingest.OTLP.GRPCMaxRecvBytes.String() }},
+	{LYNXDB_INGEST_OTLP_MAX_SPAN_BYTES, "ingest.otlp.max_span_bytes",
+		func(c *Config, v string) error {
+			b, err := ParseByteSize(v)
+			if err != nil {
+				return err
+			}
+			c.Ingest.OTLP.MaxSpanBytes = b
+
+			return nil
+		},
+		func(c *Config) string { return c.Ingest.OTLP.MaxSpanBytes.String() }},
 	{LYNXDB_INGEST_OTLP_ROUTING_DEFAULT_LOGS_INDEX, "ingest.otlp.routing.default_logs_index",
 		func(c *Config, v string) error {
 			c.Ingest.OTLP.Routing.DefaultLogsIndex = v

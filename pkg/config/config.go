@@ -335,6 +335,7 @@ type OTLPConfig struct {
 	HTTPListen       string                   `yaml:"http_listen" json:"http_listen"`
 	GRPCListen       string                   `yaml:"grpc_listen" json:"grpc_listen"`
 	GRPCMaxRecvBytes ByteSize                 `yaml:"grpc_max_recv_bytes" json:"grpc_max_recv_bytes"`
+	MaxSpanBytes     ByteSize                 `yaml:"max_span_bytes" json:"max_span_bytes"`
 	Routing          otlpcommon.RoutingConfig `yaml:"routing" json:"routing"`
 }
 
@@ -456,7 +457,8 @@ func DefaultConfig() *Config {
 			OTLP: OTLPConfig{
 				HTTPListen:       "",
 				GRPCListen:       "",
-				GRPCMaxRecvBytes: 16 * MB,
+				GRPCMaxRecvBytes: 64 * MB,
+				MaxSpanBytes:     16 * MB,
 				Routing:          otlpcommon.DefaultRoutingConfig(),
 			},
 			SplunkHEC: SplunkHECConfig{
