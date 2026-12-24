@@ -68,11 +68,10 @@ func (s *Snapshot) PlanKeyRangesContext(ctx context.Context, key KeyFilter, grou
 		return nil, false
 	}
 	paths := append(append([]string(nil), key.Paths...), group...)
-	plan := &KeyPlan{ctx: ctx, prefix: key.prefix(), columns: len(paths)}
+	plan := &KeyPlan{ctx: ctx, prefix: key.prefix(), columns: len(paths), handles: s.v.parts}
 	type plannedPart struct {
-		part   *part.Part
-		handle *Handle
-		run    uint64
+		part *part.Part
+		run  uint64
 	}
 	var planned []plannedPart
 	for _, h := range s.v.parts {
@@ -105,7 +104,7 @@ func (s *Snapshot) PlanKeyRangesContext(ctx context.Context, key KeyFilter, grou
 			rows, _, _ := h.BlockStats(i)
 			plan.Rows += rows
 		}
-		planned = append(planned, plannedPart{part: h.Part, handle: h, run: h.Run})
+		planned = append(planned, plannedPart{part: h.Part, run: h.Run})
 		plan.spans = append(plan.spans, BlockSpan{Part: h.Part, First: first, End: end})
 	}
 	if querysort.Stable(ctx, planned, func(a, b plannedPart) int {
@@ -124,12 +123,10 @@ func (s *Snapshot) PlanKeyRangesContext(ctx context.Context, key KeyFilter, grou
 	// A part joins the first stream whose tail ends strictly below its first
 	// key, or at the same key in the same run or an earlier time span.
 	plan.parts = make([]*part.Part, len(planned))
-	plan.handles = make([]*Handle, len(planned))
 	var streamRuns []uint64
 	for idx, item := range planned {
 		p := item.part
 		plan.parts[idx] = p
-		plan.handles[idx] = item.handle
 		first, _ := p.KeyRange()
 		placed := false
 		for i, st := range plan.streams {
