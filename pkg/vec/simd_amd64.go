@@ -1320,7 +1320,7 @@ func combineCodes8AVX2(dst, codes0, codes1 []uint8, stride uint8) int {
 		c0 := archsimd.LoadUint8x32Array((*[32]uint8)(unsafe.Add(b0, i)))
 		c1 := archsimd.LoadUint8x32Array((*[32]uint8)(unsafe.Add(b1, i)))
 		lo := loTbl.PermuteOrZeroGrouped(c0.And(mask0F).BitsToInt8())
-		hiIdx := c0.AsUint16x16().ShiftAllRight(4).AsUint8x32().And(mask03)
+		hiIdx := c0.ReshapeToUint16s().ShiftAllRight(4).ReshapeToUint8s().And(mask03)
 		hi := hiTbl.PermuteOrZeroGrouped(hiIdx.BitsToInt8())
 		lo.Add(hi).Add(c1).StoreArray((*[32]uint8)(unsafe.Add(bd, i)))
 	}
