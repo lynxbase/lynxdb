@@ -98,6 +98,9 @@ const (
 	// LYNXDB_QUERY_MAX_TOTAL_MEMORY is the max memory all running queries hold together (0 = auto).
 	// YAML key: query.max_total_memory. Default: 0 (auto).
 	LYNXDB_QUERY_MAX_TOTAL_MEMORY = "LYNXDB_QUERY_MAX_TOTAL_MEMORY"
+	// LYNXDB_QUERY_MAX_WORKERS caps per-query scan parallelism (0 = auto).
+	// YAML key: query.max_workers. Default: 0 (auto).
+	LYNXDB_QUERY_MAX_WORKERS = "LYNXDB_QUERY_MAX_WORKERS"
 	// LYNXDB_QUERY_RESULT_CACHE_BYTES is the max memory reused query results may hold (0 = disabled).
 	// YAML key: query.result_cache_bytes. Default: 128mb.
 	LYNXDB_QUERY_RESULT_CACHE_BYTES = "LYNXDB_QUERY_RESULT_CACHE_BYTES"
@@ -137,15 +140,24 @@ const (
 	// LYNXDB_STORAGE_MAX_BYTES limits the combined size of committed index parts.
 	// YAML key: storage.max_bytes. Default: 0.
 	LYNXDB_STORAGE_MAX_BYTES = "LYNXDB_STORAGE_MAX_BYTES"
+	// LYNXDB_STORAGE_MAX_SPILL_BYTES caps disk bytes used by out-of-core spill files (0 = auto).
+	// YAML key: storage.max_spill_bytes. Default: 0 (automatic).
+	LYNXDB_STORAGE_MAX_SPILL_BYTES = "LYNXDB_STORAGE_MAX_SPILL_BYTES"
 	// LYNXDB_STORAGE_MERGE_MEMORY sets the byte budget shared by merges across all indexes.
 	// YAML key: storage.merge_memory. Default: 0 (automatic).
 	LYNXDB_STORAGE_MERGE_MEMORY = "LYNXDB_STORAGE_MERGE_MEMORY"
+	// LYNXDB_STORAGE_MERGE_WORKERS sets the server-wide concurrent merge worker cap (0 = auto).
+	// YAML key: storage.merge_workers. Default: 0 (automatic).
+	LYNXDB_STORAGE_MERGE_WORKERS = "LYNXDB_STORAGE_MERGE_WORKERS"
 	// LYNXDB_STORAGE_MIN_FREE_SPACE is the free space below which ingest pauses.
 	// YAML key: storage.min_free_space. Default: 0.
 	LYNXDB_STORAGE_MIN_FREE_SPACE = "LYNXDB_STORAGE_MIN_FREE_SPACE"
 	// LYNXDB_STORAGE_PARTITION is the span of time whose events are kept apart.
 	// YAML key: storage.partition. Default: 24h.
 	LYNXDB_STORAGE_PARTITION = "LYNXDB_STORAGE_PARTITION"
+	// LYNXDB_STORAGE_SPILL_DIR sets the scratch directory for out-of-core spill files (empty = <data_dir>/spill).
+	// YAML key: storage.spill_dir. Default: "".
+	LYNXDB_STORAGE_SPILL_DIR = "LYNXDB_STORAGE_SPILL_DIR"
 	// LYNXDB_STORAGE_TIME_FIELDS is the comma-separated list of fields that set the event time, in order.
 	// YAML key: storage.time_fields. Default: _time,timestamp,@timestamp,time,ts.
 	LYNXDB_STORAGE_TIME_FIELDS = "LYNXDB_STORAGE_TIME_FIELDS"

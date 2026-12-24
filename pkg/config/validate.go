@@ -78,6 +78,19 @@ func (c *Config) Validate() error {
 	return c.TLS.validate()
 }
 
+// ValidateWarnings returns non-fatal validation warnings against the host's
+// effective memory limit (such as storage.merge_memory exceeding it).
+func (c *Config) ValidateWarnings(effectiveMemory int64) []string {
+	var warnings []string
+	if effectiveMemory > 0 && c.Storage.MergeMemory > 0 && int64(c.Storage.MergeMemory) > effectiveMemory {
+		warnings = append(warnings, fmt.Sprintf(
+			"storage.merge_memory (%s) exceeds effective memory limit (%s); clamping to effective memory limit",
+			c.Storage.MergeMemory.String(), ByteSize(effectiveMemory).String(),
+		))
+	}
+	return warnings
+}
+
 func (s *StorageConfig) validate() error {
 	if s.MaxBytes < 0 {
 		return validationErr("storage", "max_bytes", s.MaxBytes.String(), "must not be negative")
@@ -87,6 +100,12 @@ func (s *StorageConfig) validate() error {
 	}
 	if s.MergeMemory < 0 {
 		return validationErr("storage", "merge_memory", s.MergeMemory.String(), "must not be negative")
+	}
+	if s.MergeWorkers < 0 {
+		return validationErr("storage", "merge_workers", fmt.Sprintf("%d", s.MergeWorkers), "must not be negative (0 = automatic)")
+	}
+	if s.MaxSpillBytes < 0 {
+		return validationErr("storage", "max_spill_bytes", s.MaxSpillBytes.String(), "must not be negative (0 = automatic)")
 	}
 	if s.Partition < 0 {
 		return validationErr("storage", "partition", s.Partition.String(), "must not be negative")
@@ -204,6 +223,9 @@ func (q *QueryConfig) validate() error {
 	}
 	if q.MaxConcurrentPerKey < 0 {
 		return validationErr("query", "max_concurrent_per_key", fmt.Sprintf("%d", q.MaxConcurrentPerKey), "must not be negative (0 = automatic)")
+	}
+	if q.MaxWorkers < 0 {
+		return validationErr("query", "max_workers", fmt.Sprintf("%d", q.MaxWorkers), "must not be negative (0 = automatic)")
 	}
 	if q.MaxQueued < 0 {
 		return validationErr("query", "max_queued", fmt.Sprintf("%d", q.MaxQueued), "must not be negative (0 = reject immediately)")

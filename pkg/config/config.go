@@ -69,6 +69,12 @@ type StorageConfig struct {
 	MinFreeSpace ByteSize `yaml:"min_free_space" json:"min_free_space"`
 	// MergeMemory sets the byte budget shared by merges across all indexes. Zero selects it automatically.
 	MergeMemory ByteSize `yaml:"merge_memory" json:"merge_memory"`
+	// MergeWorkers sets the server-wide concurrent merge worker cap across all indexes. Zero enables automatic adaptive pacing.
+	MergeWorkers int `yaml:"merge_workers" json:"merge_workers"`
+	// SpillDir holds out-of-core spill scratch files. Empty defaults to <data_dir>/spill.
+	SpillDir string `yaml:"spill_dir" json:"spill_dir"`
+	// MaxSpillBytes caps disk bytes used by out-of-core spill files. Zero auto-sizes to min(64gb, 50% of free space on spill_dir).
+	MaxSpillBytes ByteSize `yaml:"max_spill_bytes" json:"max_spill_bytes"`
 	// Partition is the span of time whose events are kept apart; retention drops whole spans.
 	Partition Duration `yaml:"partition" json:"partition"`
 	// FlushInterval bounds how long ingested events wait in memory; zero means the store's default.
@@ -151,7 +157,11 @@ type QueryConfig struct {
 	SyncTimeout         time.Duration `yaml:"sync_timeout"         json:"sync_timeout"`
 	JobTTL              time.Duration `yaml:"job_ttl"              json:"job_ttl"`
 	MaxConcurrent       int           `yaml:"max_concurrent"         json:"max_concurrent"`
-	MaxConcurrentPerKey int           `yaml:"max_concurrent_per_key" json:"max_concurrent_per_key"`
+	// MaxConcurrentPerKey sets the server-wide per-key concurrent query cap.
+	MaxConcurrentPerKey int `yaml:"max_concurrent_per_key" json:"max_concurrent_per_key"`
+	// MaxWorkers caps per-query scan worker parallelism. Set to 0 for automatic
+	// sizing (GOMAXPROCS when idle, 3/4 of GOMAXPROCS under active ingest pressure).
+	MaxWorkers int `yaml:"max_workers" json:"max_workers"`
 	MaxQueued           int           `yaml:"max_queued"             json:"max_queued"`
 	QueueTimeout        Duration      `yaml:"queue_timeout"        json:"queue_timeout"`
 	DefaultResultLimit  int           `yaml:"default_result_limit" json:"default_result_limit"`
