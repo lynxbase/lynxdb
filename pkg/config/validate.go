@@ -9,6 +9,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/lynxbase/lynxdb/pkg/ingest/receiver/otlpcommon"
 )
 
 // ValidationError describes a single config validation failure with context.
@@ -395,6 +397,9 @@ func (i *IngestConfig) validate() error {
 	}
 	if i.OTLP.GRPCMaxRecvBytes < 1*MB {
 		return validationErr("ingest", "otlp.grpc_max_recv_bytes", i.OTLP.GRPCMaxRecvBytes.String(), "must be at least 1mb")
+	}
+	if err := otlpcommon.ValidateRoutingConfig(i.OTLP.Routing); err != nil {
+		return validationErr("ingest", "otlp.routing", "", err.Error())
 	}
 
 	switch i.Mode {

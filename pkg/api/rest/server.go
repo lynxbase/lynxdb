@@ -208,6 +208,9 @@ func PrepareServer(cfg Config) (*Server, error) {
 			if cfg.Ingest.MaxIndexes > 0 {
 				runtimeCfg.Ingest.MaxIndexes = cfg.Ingest.MaxIndexes
 			}
+			if cfg.Ingest.OTLP.HTTPListen != "" || cfg.Ingest.OTLP.GRPCListen != "" {
+				runtimeCfg.Ingest.OTLP = cfg.Ingest.OTLP
+			}
 		}
 		if cfg.HTTP.IdleTimeout > 0 {
 			runtimeCfg.HTTP = cfg.HTTP
@@ -351,9 +354,11 @@ func PrepareServer(cfg Config) (*Server, error) {
 	}
 
 	if cfg.Ingest.OTLP.HTTPListen != "" {
+		routing := cfg.Ingest.OTLP.Routing
 		otlpCfg := otlphttp.Config{
 			RecordRefused: s.recordOTLPRefused,
 			Listen:        cfg.Ingest.OTLP.HTTPListen,
+			Routing:       &routing,
 			Limits: limits.Config{
 				MaxCompressedBytes:   int64(cfg.Ingest.Limits.MaxCompressedBodyBytes),
 				MaxDecompressedBytes: int64(cfg.Ingest.Limits.MaxDecompressedBodyBytes),
@@ -381,11 +386,13 @@ func PrepareServer(cfg Config) (*Server, error) {
 		if grpcMaxRecvBytes < 0 || grpcMaxRecvBytes > math.MaxInt32 {
 			return nil, fmt.Errorf("invalid ingest.otlp.grpc_max_recv_bytes %d: must be between 0 and %d", grpcMaxRecvBytes, math.MaxInt32)
 		}
+		routing := cfg.Ingest.OTLP.Routing
 		otlpCfg := otlpgrpc.Config{
 			RecordRefused: s.recordOTLPRefused,
 			ObserveExport: func(d time.Duration) { promMetrics.observeIngestDuration("otlp", d) },
 			Listen:        cfg.Ingest.OTLP.GRPCListen,
 			MaxRecvBytes:  int(grpcMaxRecvBytes),
+			Routing:       &routing,
 		}
 		if s.keyStore != nil {
 			otlpCfg.UnaryInterceptor = s.otlpGRPCAuth

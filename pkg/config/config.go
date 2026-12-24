@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/lynxbase/lynxdb/pkg/ingest/receiver/otlpcommon"
 )
 
 // defaultMaxConcurrent is the default ceiling on concurrent queries. It is a
@@ -310,9 +312,10 @@ type ESCompatConfig struct {
 }
 
 type OTLPConfig struct {
-	HTTPListen       string   `yaml:"http_listen" json:"http_listen"`
-	GRPCListen       string   `yaml:"grpc_listen" json:"grpc_listen"`
-	GRPCMaxRecvBytes ByteSize `yaml:"grpc_max_recv_bytes" json:"grpc_max_recv_bytes"`
+	HTTPListen       string                   `yaml:"http_listen" json:"http_listen"`
+	GRPCListen       string                   `yaml:"grpc_listen" json:"grpc_listen"`
+	GRPCMaxRecvBytes ByteSize                 `yaml:"grpc_max_recv_bytes" json:"grpc_max_recv_bytes"`
+	Routing          otlpcommon.RoutingConfig `yaml:"routing" json:"routing"`
 }
 
 type SplunkHECConfig struct {
@@ -429,6 +432,7 @@ func DefaultConfig() *Config {
 				HTTPListen:       "",
 				GRPCListen:       "",
 				GRPCMaxRecvBytes: 16 * MB,
+				Routing:          otlpcommon.DefaultRoutingConfig(),
 			},
 			SplunkHEC: SplunkHECConfig{
 				Enabled: true,

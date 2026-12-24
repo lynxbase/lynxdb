@@ -951,6 +951,45 @@ var envBindings = []envBinding{
 			return nil
 		},
 		func(c *Config) string { return c.Ingest.OTLP.GRPCMaxRecvBytes.String() }},
+	{LYNXDB_INGEST_OTLP_ROUTING_DEFAULT_LOGS_INDEX, "ingest.otlp.routing.default_logs_index",
+		func(c *Config, v string) error {
+			c.Ingest.OTLP.Routing.DefaultLogsIndex = v
+
+			return nil
+		},
+		func(c *Config) string { return c.Ingest.OTLP.Routing.DefaultLogsIndex }},
+	{LYNXDB_INGEST_OTLP_ROUTING_DEFAULT_TRACES_INDEX, "ingest.otlp.routing.default_traces_index",
+		func(c *Config, v string) error {
+			c.Ingest.OTLP.Routing.DefaultTracesIndex = v
+
+			return nil
+		},
+		func(c *Config) string { return c.Ingest.OTLP.Routing.DefaultTracesIndex }},
+	{LYNXDB_INGEST_OTLP_ROUTING_HEADER_NAME, "ingest.otlp.routing.header_name",
+		func(c *Config, v string) error {
+			c.Ingest.OTLP.Routing.HeaderName = v
+
+			return nil
+		},
+		func(c *Config) string { return c.Ingest.OTLP.Routing.HeaderName }},
+	{LYNXDB_INGEST_OTLP_ROUTING_ALLOW_ATTRIBUTE_ROUTING, "ingest.otlp.routing.allow_attribute_routing",
+		func(c *Config, v string) error {
+			b, err := strconv.ParseBool(v)
+			if err != nil {
+				return err
+			}
+			c.Ingest.OTLP.Routing.AllowAttributeRouting = b
+
+			return nil
+		},
+		func(c *Config) string { return strconv.FormatBool(c.Ingest.OTLP.Routing.AllowAttributeRouting) }},
+	{LYNXDB_INGEST_OTLP_ROUTING_RESOURCE_ATTR_KEY, "ingest.otlp.routing.resource_attr_key",
+		func(c *Config, v string) error {
+			c.Ingest.OTLP.Routing.ResourceAttrKey = v
+
+			return nil
+		},
+		func(c *Config) string { return c.Ingest.OTLP.Routing.ResourceAttrKey }},
 	{LYNXDB_INGEST_SPLUNK_HEC_ENABLED, "ingest.splunk_hec.enabled",
 		func(c *Config, v string) error {
 			b, err := strconv.ParseBool(v)

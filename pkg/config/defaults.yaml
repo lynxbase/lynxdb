@@ -107,6 +107,13 @@
 #     http_listen:                   # OTLP/HTTP listen address (empty = disabled)
 #     grpc_listen:                   # OTLP/gRPC listen address (empty = disabled)
 #     grpc_max_recv_bytes: 16mb      # OTLP/gRPC max receive message size
+#     routing:
+#       default_logs_index: main     # Fallback index for OTLP logs
+#       default_traces_index: traces # Fallback index for OTLP traces
+#       header_name: X-Lynx-Index    # HTTP header (lowercase for gRPC) for explicit index routing
+#       allow_attribute_routing: true # Route by resource attribute when no header or rule matches
+#       resource_attr_key: lynx.index # Resource attribute key carrying destination index
+#       # rules: ordered attribute/scope routing rules (attr_key, attr_value, index, optional signal)
 #   splunk_hec:
 #     enabled: true                  # Enable Splunk HEC-compatible routes
 #   limits:

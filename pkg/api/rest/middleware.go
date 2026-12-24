@@ -230,7 +230,7 @@ func (s *Server) otlpHTTPAuth(next http.Handler) http.Handler {
 
 			return
 		}
-		next.ServeHTTP(w, r)
+		next.ServeHTTP(w, r.WithContext(auth.WithKeyInfo(r.Context(), info)))
 	})
 }
 
@@ -251,7 +251,7 @@ func (s *Server) otlpGRPCAuth(ctx context.Context, req any, _ *grpc.UnaryServerI
 		return nil, status.Error(codes.PermissionDenied, "the API key lacks the ingest scope")
 	}
 
-	return handler(ctx, req)
+	return handler(auth.WithKeyInfo(ctx, info), req)
 }
 
 // extractToken parses the Authorization header and returns (keyID, token, ok).

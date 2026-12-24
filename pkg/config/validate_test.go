@@ -5,6 +5,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/lynxbase/lynxdb/pkg/ingest/receiver/otlpcommon"
 )
 
 func TestDefaultConfigValidates(t *testing.T) {
@@ -178,6 +180,12 @@ func TestValidateIngest(t *testing.T) {
 		{"small otlp grpc max recv", func(i *IngestConfig) {
 			i.OTLP.GRPCMaxRecvBytes = 512 * KB
 		}, "ingest.otlp.grpc_max_recv_bytes"},
+		{"bad otlp routing default index", func(i *IngestConfig) {
+			i.OTLP.Routing.DefaultLogsIndex = "../etc"
+		}, "ingest.otlp.routing"},
+		{"bad otlp routing rule target", func(i *IngestConfig) {
+			i.OTLP.Routing.Rules = []otlpcommon.RoutingRule{{AttrKey: "service.name", AttrValue: "api", Index: "BadUpper"}}
+		}, "ingest.otlp.routing"},
 		{"small compressed body limit", func(i *IngestConfig) {
 			i.Limits.MaxCompressedBodyBytes = 100
 		}, "ingest.limits.max_compressed_body_bytes"},

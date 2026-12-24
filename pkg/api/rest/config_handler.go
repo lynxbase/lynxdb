@@ -164,6 +164,16 @@ func (s *Server) ReloadConfig(updated *config.Config) ([]string, error) {
 			return nil, fmt.Errorf("reload syslog config: %w", err)
 		}
 	}
+	if s.otlpHTTPReceiver != nil {
+		if err := s.otlpHTTPReceiver.ReloadRouting(applied.Ingest.OTLP.Routing); err != nil {
+			return nil, fmt.Errorf("reload otlp http routing: %w", err)
+		}
+	}
+	if s.otlpGRPCReceiver != nil {
+		if err := s.otlpGRPCReceiver.ReloadRouting(applied.Ingest.OTLP.Routing); err != nil {
+			return nil, fmt.Errorf("reload otlp grpc routing: %w", err)
+		}
+	}
 	if s.logger != nil {
 		for _, field := range changes.RestartRequired {
 			s.logger.Warn("config changed but still requires restart", "field", field)

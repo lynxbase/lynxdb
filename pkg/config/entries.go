@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/lynxbase/lynxdb/pkg/ingest/receiver/otlpcommon"
 	"gopkg.in/yaml.v3"
 )
 
@@ -181,6 +182,12 @@ func EntriesWithCLI(configPath string, cli []CLIOverride) []Entry {
 	add("ingest.otlp.http_listen", cfg.Ingest.OTLP.HTTPListen, dflt.Ingest.OTLP.HTTPListen, fileCfg.Ingest.OTLP.HTTPListen, LYNXDB_INGEST_OTLP_HTTP_LISTEN)
 	add("ingest.otlp.grpc_listen", cfg.Ingest.OTLP.GRPCListen, dflt.Ingest.OTLP.GRPCListen, fileCfg.Ingest.OTLP.GRPCListen, LYNXDB_INGEST_OTLP_GRPC_LISTEN)
 	add("ingest.otlp.grpc_max_recv_bytes", cfg.Ingest.OTLP.GRPCMaxRecvBytes.String(), dflt.Ingest.OTLP.GRPCMaxRecvBytes.String(), fileCfg.Ingest.OTLP.GRPCMaxRecvBytes.String(), LYNXDB_INGEST_OTLP_GRPC_MAX_RECV_BYTES)
+	add("ingest.otlp.routing.default_logs_index", cfg.Ingest.OTLP.Routing.DefaultLogsIndex, dflt.Ingest.OTLP.Routing.DefaultLogsIndex, fileCfg.Ingest.OTLP.Routing.DefaultLogsIndex, LYNXDB_INGEST_OTLP_ROUTING_DEFAULT_LOGS_INDEX)
+	add("ingest.otlp.routing.default_traces_index", cfg.Ingest.OTLP.Routing.DefaultTracesIndex, dflt.Ingest.OTLP.Routing.DefaultTracesIndex, fileCfg.Ingest.OTLP.Routing.DefaultTracesIndex, LYNXDB_INGEST_OTLP_ROUTING_DEFAULT_TRACES_INDEX)
+	add("ingest.otlp.routing.header_name", cfg.Ingest.OTLP.Routing.HeaderName, dflt.Ingest.OTLP.Routing.HeaderName, fileCfg.Ingest.OTLP.Routing.HeaderName, LYNXDB_INGEST_OTLP_ROUTING_HEADER_NAME)
+	add("ingest.otlp.routing.allow_attribute_routing", strconv.FormatBool(cfg.Ingest.OTLP.Routing.AllowAttributeRouting), strconv.FormatBool(dflt.Ingest.OTLP.Routing.AllowAttributeRouting), strconv.FormatBool(fileCfg.Ingest.OTLP.Routing.AllowAttributeRouting), LYNXDB_INGEST_OTLP_ROUTING_ALLOW_ATTRIBUTE_ROUTING)
+	add("ingest.otlp.routing.resource_attr_key", cfg.Ingest.OTLP.Routing.ResourceAttrKey, dflt.Ingest.OTLP.Routing.ResourceAttrKey, fileCfg.Ingest.OTLP.Routing.ResourceAttrKey, LYNXDB_INGEST_OTLP_ROUTING_RESOURCE_ATTR_KEY)
+	add("ingest.otlp.routing.rules", formatOTLPRoutingRules(cfg.Ingest.OTLP.Routing.Rules), formatOTLPRoutingRules(dflt.Ingest.OTLP.Routing.Rules), formatOTLPRoutingRules(fileCfg.Ingest.OTLP.Routing.Rules), "")
 	add("ingest.splunk_hec.enabled", strconv.FormatBool(cfg.Ingest.SplunkHEC.Enabled), strconv.FormatBool(dflt.Ingest.SplunkHEC.Enabled), strconv.FormatBool(fileCfg.Ingest.SplunkHEC.Enabled), LYNXDB_INGEST_SPLUNK_HEC_ENABLED)
 	add("ingest.limits.max_compressed_body_bytes", cfg.Ingest.Limits.MaxCompressedBodyBytes.String(), dflt.Ingest.Limits.MaxCompressedBodyBytes.String(), fileCfg.Ingest.Limits.MaxCompressedBodyBytes.String(), LYNXDB_INGEST_LIMITS_MAX_COMPRESSED_BODY_BYTES)
 	add("ingest.limits.max_decompressed_body_bytes", cfg.Ingest.Limits.MaxDecompressedBodyBytes.String(), dflt.Ingest.Limits.MaxDecompressedBodyBytes.String(), fileCfg.Ingest.Limits.MaxDecompressedBodyBytes.String(), LYNXDB_INGEST_LIMITS_MAX_DECOMPRESSED_BODY_BYTES)
@@ -220,6 +227,21 @@ func EntriesWithCLI(configPath string, cli []CLIOverride) []Entry {
 	add("auth.enabled", strconv.FormatBool(cfg.Auth.Enabled), strconv.FormatBool(dflt.Auth.Enabled), strconv.FormatBool(fileCfg.Auth.Enabled), LYNXDB_AUTH_ENABLED)
 
 	return entries
+}
+
+func formatOTLPRoutingRules(rules []otlpcommon.RoutingRule) string {
+	if len(rules) == 0 {
+		return ""
+	}
+	parts := make([]string, len(rules))
+	for i, r := range rules {
+		if r.Signal != "" {
+			parts[i] = fmt.Sprintf("%s:%s=%s->%s", r.Signal, r.AttrKey, r.AttrValue, r.Index)
+		} else {
+			parts[i] = fmt.Sprintf("%s=%s->%s", r.AttrKey, r.AttrValue, r.Index)
+		}
+	}
+	return strings.Join(parts, ",")
 }
 
 func redactSecret(s string) string {

@@ -65,6 +65,21 @@ const (
 	// LYNXDB_INGEST_OTLP_HTTP_LISTEN is the OTLP/HTTP listen address (empty = disabled).
 	// YAML key: ingest.otlp.http_listen. Default: "".
 	LYNXDB_INGEST_OTLP_HTTP_LISTEN = "LYNXDB_INGEST_OTLP_HTTP_LISTEN"
+	// LYNXDB_INGEST_OTLP_ROUTING_ALLOW_ATTRIBUTE_ROUTING enables resource attribute OTLP routing.
+	// YAML key: ingest.otlp.routing.allow_attribute_routing. Default: true.
+	LYNXDB_INGEST_OTLP_ROUTING_ALLOW_ATTRIBUTE_ROUTING = "LYNXDB_INGEST_OTLP_ROUTING_ALLOW_ATTRIBUTE_ROUTING"
+	// LYNXDB_INGEST_OTLP_ROUTING_DEFAULT_LOGS_INDEX is the fallback index for OTLP logs.
+	// YAML key: ingest.otlp.routing.default_logs_index. Default: "main".
+	LYNXDB_INGEST_OTLP_ROUTING_DEFAULT_LOGS_INDEX = "LYNXDB_INGEST_OTLP_ROUTING_DEFAULT_LOGS_INDEX"
+	// LYNXDB_INGEST_OTLP_ROUTING_DEFAULT_TRACES_INDEX is the fallback index for OTLP traces.
+	// YAML key: ingest.otlp.routing.default_traces_index. Default: "traces".
+	LYNXDB_INGEST_OTLP_ROUTING_DEFAULT_TRACES_INDEX = "LYNXDB_INGEST_OTLP_ROUTING_DEFAULT_TRACES_INDEX"
+	// LYNXDB_INGEST_OTLP_ROUTING_HEADER_NAME is the OTLP routing header name.
+	// YAML key: ingest.otlp.routing.header_name. Default: "X-Lynx-Index".
+	LYNXDB_INGEST_OTLP_ROUTING_HEADER_NAME = "LYNXDB_INGEST_OTLP_ROUTING_HEADER_NAME"
+	// LYNXDB_INGEST_OTLP_ROUTING_RESOURCE_ATTR_KEY is the resource attribute key for OTLP routing.
+	// YAML key: ingest.otlp.routing.resource_attr_key. Default: "lynx.index".
+	LYNXDB_INGEST_OTLP_ROUTING_RESOURCE_ATTR_KEY = "LYNXDB_INGEST_OTLP_ROUTING_RESOURCE_ATTR_KEY"
 	// LYNXDB_INGEST_SPLUNK_HEC_ENABLED is the enable Splunk HEC-compatible routes.
 	// YAML key: ingest.splunk_hec.enabled. Default: true.
 	LYNXDB_INGEST_SPLUNK_HEC_ENABLED = "LYNXDB_INGEST_SPLUNK_HEC_ENABLED"
