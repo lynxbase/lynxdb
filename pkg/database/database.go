@@ -21,6 +21,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/ir"
 	"github.com/lynxbase/lynxdb/pkg/mem"
 	"github.com/lynxbase/lynxdb/pkg/query"
+	"github.com/lynxbase/lynxdb/pkg/spill"
 )
 
 // DefaultSource is the index that a query without a source reads and that
@@ -51,6 +52,11 @@ type Config struct {
 	MaxBytes int64
 	// MinFreeSpace pauses ingest below this many available bytes. Zero checks only after a full disk.
 	MinFreeSpace int64
+	// SpillDir holds out-of-core spill scratch chunks; empty defaults to <data_dir>/spill.
+	SpillDir string
+	// MaxSpillBytes caps disk bytes held by out-of-core spill files; zero auto-sizes to
+	// min(64 GiB, 50% of free space on SpillDir).
+	MaxSpillBytes int64
 	// MergeMemory sets the byte budget shared by merges across all indexes. Zero selects it automatically.
 	MergeMemory int64
 	// MergeWorkers sets the explicit server-wide background merge worker cap
@@ -141,6 +147,7 @@ type DB struct {
 
 	ingestBudget  *colstore.IngestBudget
 	mergeBudget   *colstore.MergeBudget
+	spillQuota    *spill.DiskQuota
 	scheduler     AdmissionScheduler
 	fastScheduler *FairQueueScheduler
 	resultCache   *exec.ResultCache
@@ -231,6 +238,16 @@ func Open(cfg Config) (*DB, error) {
 		return nil, errors.Join(err, core.Close())
 	}
 	db.core = core
+	spillDataDir := cfg.DataDir
+	if spillDataDir == "" {
+		spillDataDir = core.Dir()
+	}
+	db.spillQuota = spill.NewDiskQuota(spill.QuotaConfig{
+		SpillDir:      cfg.SpillDir,
+		DataDir:       spillDataDir,
+		MaxSpillBytes: cfg.MaxSpillBytes,
+		MinFreeSpace:  cfg.MinFreeSpace,
+	})
 	db.checkSpace()
 	db.maxMemory.Store(cfg.MaxMemory)
 	db.SetQueryTimeout(cfg.QueryTimeout)
@@ -317,6 +334,10 @@ func (db *DB) IngestBudget() *colstore.IngestBudget { return db.ingestBudget }
 // MergeBudget returns the shared merge memory budget backed by RootPool.Merge,
 // or nil when RootPool is not configured.
 func (db *DB) MergeBudget() *colstore.MergeBudget { return db.mergeBudget }
+
+// SpillQuota returns the shared NVMe spill disk quota and free-space headroom
+// guard coordinated with storage.min_free_space.
+func (db *DB) SpillQuota() *spill.DiskQuota { return db.spillQuota }
 
 // SetMaxQueryWorkers updates the explicit per-query scan worker cap; values
 // <= 0 restore automatic adaptive sizing.
