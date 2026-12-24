@@ -741,7 +741,14 @@ func (p Pattern) PrefixHashes(dst []uint64) []uint64 {
 
 		return dst
 	}
-	if p.re != nil || !p.endInToken || p.wordEnd || pieceAfter(p.needle) != 0 {
+	if p.re != nil {
+		if p.reInfo != nil && len(p.reInfo.prefixes) > 0 {
+			return append(dst, p.reInfo.prefixes...)
+		}
+
+		return dst
+	}
+	if !p.endInToken || p.wordEnd || pieceAfter(p.needle) != 0 {
 		return dst
 	}
 	tokens := splitTokens(nil, p.needle)
@@ -816,6 +823,9 @@ func (p Pattern) LongestToken() int {
 func (p Pattern) tokens() [][]byte {
 	if p.phrase != nil {
 		return p.phrase.tokens()
+	}
+	if p.re != nil && p.reInfo != nil && len(p.reInfo.tokens) > 0 {
+		return slices.Clone(p.reInfo.tokens)
 	}
 	tokens := splitTokens(nil, p.needle)
 	// A token at an end of the needle may be a piece of a longer one.

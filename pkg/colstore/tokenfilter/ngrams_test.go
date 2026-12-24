@@ -228,6 +228,8 @@ func TestPatternNgramsAndBranchesNeverProduceFalseNegatives(t *testing.T) {
 		col.AddText(text)
 		docNgrams := col.Keys()
 		docChars := col.Chars().AppendHashes(nil)
+		docHashes := AppendHashes(nil, text)
+		docPrefixes := AppendHashesWithPrefixes(nil, text)
 
 		for _, tc := range patterns {
 			if !tc.pat.Match(text) {
@@ -246,27 +248,44 @@ func TestPatternNgramsAndBranchesNeverProduceFalseNegatives(t *testing.T) {
 			if branches := tc.pat.Branches(); len(branches) > 0 {
 				anyBranch := false
 				for _, br := range branches {
-					okNgrams := true
-					for _, h := range br.Ngrams {
-						if !slices.Contains(docNgrams, h) {
-							okNgrams = false
+					ok := true
+					for _, h := range br.Hashes {
+						if !slices.Contains(docHashes, h) {
+							ok = false
 							break
 						}
 					}
-					okChars := true
-					for _, ch := range br.Chars {
-						if !slices.Contains(docChars, ch) {
-							okChars = false
-							break
+					if ok {
+						for _, h := range br.Prefixes {
+							if !slices.Contains(docPrefixes, h) {
+								ok = false
+								break
+							}
 						}
 					}
-					if okNgrams && okChars {
+					if ok {
+						for _, h := range br.Ngrams {
+							if !slices.Contains(docNgrams, h) {
+								ok = false
+								break
+							}
+						}
+					}
+					if ok {
+						for _, ch := range br.Chars {
+							if !slices.Contains(docChars, ch) {
+								ok = false
+								break
+							}
+						}
+					}
+					if ok {
 						anyBranch = true
 						break
 					}
 				}
 				if !anyBranch {
-					t.Fatalf("trial %d (%s): matched %q, but no regex branch passed n-gram/char check", trial, tc.name, text)
+					t.Fatalf("trial %d (%s): matched %q, but no regex branch passed probe check", trial, tc.name, text)
 				}
 			}
 		}

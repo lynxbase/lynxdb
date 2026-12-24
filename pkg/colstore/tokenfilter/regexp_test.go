@@ -3,9 +3,11 @@ package tokenfilter
 import (
 	"math/rand"
 	"regexp"
+	"regexp/syntax"
 	"slices"
 	"strings"
 	"testing"
+	"unicode"
 )
 
 func TestRegexpFindsTheLiteralEveryMatchHolds(t *testing.T) {
@@ -122,6 +124,12 @@ func TestRegexpRequiresTheWholeTokensOfItsLiteral(t *testing.T) {
 		{`(?i)Deadline Exceeded: `, []string{"exceeded"}},
 		{`(?i)Deadline Exceeded`, nil},
 		{`(?i)code: Deadline Exceeded: `, []string{"deadline", "exceeded"}},
+		{`^error$`, []string{"error"}},
+		{`(?m)^error$`, []string{"error"}},
+		{`\berror\b`, nil},
+		{`(?i)^token$`, nil},
+		{`^token$`, []string{"token"}},
+		{`^foo+$`, nil},
 		{`\d+`, nil},
 	} {
 		p, err := Regexp(c.expr)
@@ -134,6 +142,147 @@ func TestRegexpRequiresTheWholeTokensOfItsLiteral(t *testing.T) {
 		}
 		if got := p.Tokens(nil); !slices.Equal(got, want) {
 			t.Errorf("%s requires %d tokens, want %v", c.expr, len(got), c.tokens)
+		}
+	}
+}
+
+func TestRegexpBranchTokensAndBoundarySubtlety(t *testing.T) {
+	t.Parallel()
+	hashOf := func(s string) uint64 { return AppendHashes(nil, []byte(s))[0] }
+
+	// Bounded alternations with short and normal whole tokens extract per-branch Hashes.
+	for _, tc := range []struct {
+		expr       string
+		wantHashes [][]uint64
+	}{
+		{`(?m)^(GET|POST|PUT) `, [][]uint64{{hashOf("get")}, {hashOf("post")}, {hashOf("put")}}},
+		{`(?m)^(ERROR|WARN|FATAL)$`, [][]uint64{{hashOf("error")}, {hashOf("warn")}, {hashOf("fatal")}}},
+		{`(?i)(?:^|[^\pL\pN])(error|warn|fatal)(?:$|[^\pL\pN])`, [][]uint64{{hashOf("error")}, {hashOf("warn")}, {hashOf("fatal")}}},
+		{`(?i)(?:^|\s)(err|bug|bad)(?:$|\s)`, [][]uint64{{hashOf("err")}, {hashOf("bug")}, {hashOf("bad")}}},
+		{`(connection reset by peer|deadline exceeded timeout)`, [][]uint64{{hashOf("reset"), hashOf("by")}, {hashOf("exceeded")}}},
+		{`(?:^|\s)(POST|TOKEN)(?:$|\s)`, [][]uint64{{hashOf("post")}, {hashOf("token")}}},
+		{`a (foo|bar) b`, [][]uint64{{hashOf("foo")}, {hashOf("bar")}}},
+	} {
+		p, err := Regexp(tc.expr)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.expr, err)
+		}
+		branches := p.Branches()
+		if len(branches) != len(tc.wantHashes) {
+			t.Fatalf("%s: got %d branches, want %d", tc.expr, len(branches), len(tc.wantHashes))
+		}
+		for i, want := range tc.wantHashes {
+			if !slices.Equal(branches[i].Hashes, want) {
+				t.Errorf("%s branch %d: Hashes = %x, want %x", tc.expr, i, branches[i].Hashes, want)
+			}
+		}
+	}
+
+	// RE2 \b is ASCII-only ([0-9A-Za-z_]) and [^a-z0-9] matches Unicode letters
+	// like U+00E9 ('é'), so neither may emit whole-token Hashes; they must keep
+	// Ngrams and match "\u00e9error" without false negatives.
+	for _, tc := range []struct {
+		expr    string
+		sample  string
+		wantBra int
+	}{
+		{`\b(ERROR|WARN|FATAL)\b`, "\u00e9ERROR", 3},
+		{`(?i)\b(error|warn|fatal)\b`, "\u00e9error", 3},
+		{`(?i)(?:^|[^a-z0-9])(error|warn|fatal)(?:$|[^a-z0-9])`, "\u00e9error\u00e9", 3},
+		{`(?i)(?:^|\s)(post|token)(?:$|\s)`, "po\u017ft", 2},
+	} {
+		p, err := Regexp(tc.expr)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.expr, err)
+		}
+		if !p.Match([]byte(tc.sample)) {
+			t.Fatalf("%s did not match %q", tc.expr, tc.sample)
+		}
+		branches := p.Branches()
+		if len(branches) != tc.wantBra {
+			t.Fatalf("%s: got %d branches, want %d", tc.expr, len(branches), tc.wantBra)
+		}
+		for i, br := range branches {
+			if len(br.Hashes) != 0 {
+				t.Errorf("%s branch %d unexpectedly emitted whole-token Hashes %x", tc.expr, i, br.Hashes)
+			}
+			if len(br.Ngrams) == 0 {
+				t.Errorf("%s branch %d lost Ngrams", tc.expr, i)
+			}
+		}
+	}
+
+	// (?m)^error extracts a 4-byte prefix hash.
+	p, err := Regexp(`(?m)^error`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := p.PrefixHashes(nil), []uint64{PrefixHash([]byte("erro"))}; !slices.Equal(got, want) {
+		t.Errorf("(?m)^error PrefixHashes = %x, want %x", got, want)
+	}
+
+	// Repeating alternations do not falsely anchor branch edges.
+	rep, err := Regexp(`^(foo|bar)+$`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Tokens(nil)) != 0 || len(rep.Branches()) != 0 {
+		t.Errorf("^(foo|bar)+$ unexpectedly emitted tokens/branches: tokens=%x branches=%+v", rep.Tokens(nil), rep.Branches())
+	}
+
+	// >16 branches cap stays bounded.
+	many, err := Regexp(`(?m)^(a1|a2|a3|a4|a5|a6|a7|a8|a9|b1|b2|b3|b4|b5|b6|b7|b8)$`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(many.Branches()) != 0 {
+		t.Errorf("17-branch alternation should not emit Branches, got %d", len(many.Branches()))
+	}
+}
+
+func TestFoldHashSafeAndCharClassSeparators(t *testing.T) {
+	t.Parallel()
+	// Verify foldHashSafe across all Unicode code points: every safe rune's
+	// SimpleFold orbit must produce identical AppendHashes output.
+	for r := rune(0); r <= unicode.MaxRune; r++ {
+		if r >= 0xD800 && r <= 0xDFFF {
+			continue
+		}
+		if !foldHashSafe(r) {
+			continue
+		}
+		want := AppendHashes(nil, []byte(string(r)))
+		if len(want) != 1 {
+			t.Fatalf("foldHashSafe(U+%04X) = true, but AppendHashes produced %d hashes", r, len(want))
+		}
+		for f := unicode.SimpleFold(r); f != r; f = unicode.SimpleFold(f) {
+			got := AppendHashes(nil, []byte(string(f)))
+			if !slices.Equal(got, want) {
+				t.Fatalf("foldHashSafe(U+%04X) = true, but SimpleFold U+%04X hashes differently", r, f)
+			}
+		}
+	}
+
+	// Verify charClassAllSeparators against brute-force tokenRune checks.
+	for _, tc := range []struct {
+		expr string
+		want bool
+	}{
+		{`\s`, true},
+		{`[:/=_\-\., ]`, true},
+		{`[^\pL\pN]`, true},
+		{`[^a-z0-9]`, false},
+		{`\W`, false},
+		{`\D`, false},
+		{`\w`, false},
+		{`[0-9]`, false},
+	} {
+		re, err := syntax.Parse(tc.expr, syntax.Perl)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.expr, err)
+		}
+		if got := charClassAllSeparators(re.Rune); got != tc.want {
+			t.Errorf("charClassAllSeparators(%s) = %v, want %v", tc.expr, got, tc.want)
 		}
 	}
 }

@@ -796,56 +796,273 @@ func (c *NgramCollector) addCharsOnly(text []byte) {
 // ProbeBranch holds the filter hashes required by one alternative branch of a
 // regular expression.
 type ProbeBranch struct {
-	Ngrams []uint64
-	Chars  []uint64
+	Hashes   []uint64
+	Prefixes []uint64
+	Ngrams   []uint64
+	Chars    []uint64
 }
 
 const (
 	maxRegexpBranches  = 16
 	maxCharClassExpand = 16
+	maxAltWords        = 8
+	minAltWordLen      = 3
 )
 
 type regexpInfo struct {
+	tokens   [][]byte // folded whole tokens required by every branch, longest first
+	prefixes []uint64
 	ngrams   []uint64
 	chars    []uint64
 	branches []ProbeBranch
+	altWords *Words
 }
 
-type canonRun []rune
+type regSym struct {
+	r        rune // representative rune (used for AppendFolded when hashSafe and ASCII literal when asciiSub)
+	canon    rune // canonical folded rune for n-grams (0 when isSep)
+	isSep    bool // guaranteed !tokenRune for every rune this symbol matches
+	hashSafe bool // guaranteed single AppendHashes folding matching r
+	asciiSub bool // guaranteed ASCII byte matchable case-insensitively by Words
+}
+
+type regRun struct {
+	runes      []regSym
+	boundLeft  bool // guaranteed non-token boundary immediately before runes[0]
+	boundRight bool // guaranteed non-token boundary immediately after runes[len-1]
+}
 
 type regAlt struct {
-	runs       []canonRun
-	exactWhole bool
-	exactLeft  bool
-	exactRight bool
+	runs           []regRun
+	exactWhole     bool
+	exactLeft      bool
+	exactRight     bool
+	startsBoundary bool // guaranteed non-token boundary at the start of this alt
+	endsBoundary   bool // guaranteed non-token boundary at the end of this alt
+}
+
+func foldHashSafe(r rune) bool {
+	if r < utf8.RuneSelf {
+		if asciiFold[r] == 0 {
+			return false
+		}
+		lo := r | 0x20
+
+		return lo != 'k' && lo != 's'
+	}
+	if !tokenRune(r) || foldsToASCII(r) {
+		return false
+	}
+	lo := unicode.ToLower(r)
+	for f := unicode.SimpleFold(r); f != r; f = unicode.SimpleFold(f) {
+		if !tokenRune(f) || foldsToASCII(f) || unicode.ToLower(f) != lo {
+			return false
+		}
+	}
+
+	return true
+}
+
+func rangeHasTokenRune(lo, hi rune) bool {
+	if hi < utf8.RuneSelf {
+		for r := lo; r <= hi; r++ {
+			if asciiFold[r] != 0 {
+				return true
+			}
+		}
+
+		return false
+	}
+	if lo < utf8.RuneSelf {
+		for r := lo; r < utf8.RuneSelf; r++ {
+			if asciiFold[r] != 0 {
+				return true
+			}
+		}
+		lo = utf8.RuneSelf
+	}
+
+	return rangeOverlapsTable(lo, hi, unicode.Letter) || rangeOverlapsTable(lo, hi, unicode.Digit)
+}
+
+func rangeOverlapsTable(lo, hi rune, rt *unicode.RangeTable) bool {
+	if lo <= 0xFFFF {
+		lo16 := uint16(lo)
+		hi16 := uint16(min(hi, 0xFFFF))
+		r16 := rt.R16
+		i, j := 0, len(r16)
+		for i < j {
+			m := int(uint(i+j) >> 1)
+			if r16[m].Hi < lo16 {
+				i = m + 1
+			} else {
+				j = m
+			}
+		}
+		for ; i < len(r16) && r16[i].Lo <= hi16; i++ {
+			r := r16[i]
+			if r.Stride == 1 {
+				return true
+			}
+			first := r.Lo
+			if first < lo16 {
+				rem := (lo16 - first) % r.Stride
+				if rem == 0 {
+					first = lo16
+				} else if uint32(lo16)+uint32(r.Stride-rem) <= uint32(r.Hi) {
+					first = lo16 + (r.Stride - rem)
+				} else {
+					continue
+				}
+			}
+			if first <= hi16 && first <= r.Hi {
+				return true
+			}
+		}
+	}
+	if hi > 0xFFFF {
+		lo32 := uint32(max(lo, 0x10000))
+		hi32 := uint32(hi)
+		r32 := rt.R32
+		i, j := 0, len(r32)
+		for i < j {
+			m := int(uint(i+j) >> 1)
+			if r32[m].Hi < lo32 {
+				i = m + 1
+			} else {
+				j = m
+			}
+		}
+		for ; i < len(r32) && r32[i].Lo <= hi32; i++ {
+			r := r32[i]
+			if r.Stride == 1 {
+				return true
+			}
+			first := r.Lo
+			if first < lo32 {
+				rem := (lo32 - first) % r.Stride
+				if rem == 0 {
+					first = lo32
+				} else if uint64(lo32)+uint64(r.Stride-rem) <= uint64(r.Hi) {
+					first = lo32 + (r.Stride - rem)
+				} else {
+					continue
+				}
+			}
+			if first <= hi32 && first <= r.Hi {
+				return true
+			}
+		}
+	}
+
+	return false
+}
+
+func charClassAllSeparators(pairs []rune) bool {
+	if len(pairs) == 0 {
+		return false
+	}
+	for i := 0; i+1 < len(pairs); i += 2 {
+		lo, hi := pairs[i], pairs[i+1]
+		if hi < lo {
+			continue
+		}
+		if rangeHasTokenRune(lo, hi) {
+			return false
+		}
+	}
+
+	return true
 }
 
 func analyzeRegexp(tree *syntax.Regexp) *regexpInfo {
+	return analyzeRegexpOpts(tree, true)
+}
+
+func analyzeTokenRegexpInfo(tree *syntax.Regexp) *regexpInfo {
+	return analyzeRegexpOpts(tree, false)
+}
+
+func analyzeRegexpOpts(tree *syntax.Regexp, omitCoveredSingle bool) *regexpInfo {
 	alts := extractRegAlts(tree)
 	if len(alts) == 0 {
 		return nil
 	}
-	branches := make([]ProbeBranch, 0, len(alts))
-	for _, alt := range alts {
-		ngrams, mask := runsToNgrams(alt.runs)
-		if len(ngrams) == 0 {
-			// At least one branch has no >=4-byte canonical substring, so the
-			// alternation as a whole cannot prune blocks.
-			return nil
+
+	// Build optional multi-literal Slim Teddy prefilter for 2..maxAltWords
+	// alternations where every branch has a >=minAltWordLen ASCII literal.
+	var altWords *Words
+	if omitCoveredSingle && len(alts) >= 2 && len(alts) <= maxAltWords {
+		needles := make([]string, 0, len(alts))
+		allASCII := true
+		for _, alt := range alts {
+			lit := longestASCIISub(alt.runs)
+			if len(lit) < minAltWordLen {
+				allASCII = false
+
+				break
+			}
+			if !slices.Contains(needles, lit) {
+				needles = append(needles, lit)
+			}
 		}
+		if allASCII && len(needles) >= 1 {
+			altWords = NewSubstrings(needles)
+		}
+	}
+
+	branches := make([]ProbeBranch, 0, len(alts))
+	branchTokens := make([][][]byte, 0, len(alts))
+	allPrunable := true
+	omitCovered := omitCoveredSingle || len(alts) >= 2
+	for _, alt := range alts {
+		toks, hashes, prefixes, ngrams, mask := runsToProbes(alt.runs, omitCovered)
+		if len(hashes) == 0 && len(prefixes) == 0 && len(ngrams) == 0 {
+			allPrunable = false
+
+			break
+		}
+		var chars []uint64
+		if len(ngrams) > 0 {
+			chars = mask.AppendHashes(nil)
+		}
+		branchTokens = append(branchTokens, toks)
 		branches = append(branches, ProbeBranch{
-			Ngrams: ngrams,
-			Chars:  mask.AppendHashes(nil),
+			Hashes:   hashes,
+			Prefixes: prefixes,
+			Ngrams:   ngrams,
+			Chars:    chars,
 		})
+	}
+	if !allPrunable {
+		if altWords != nil {
+			return &regexpInfo{altWords: altWords}
+		}
+
+		return nil
 	}
 	if len(branches) == 1 {
 		return &regexpInfo{
-			ngrams: branches[0].Ngrams,
-			chars:  branches[0].Chars,
+			tokens:   branchTokens[0],
+			prefixes: branches[0].Prefixes,
+			ngrams:   branches[0].Ngrams,
+			chars:    branches[0].Chars,
 		}
 	}
-	// Any n-gram or character required by every branch is mandatory for the
-	// entire expression.
+
+	// Probes required by every branch are mandatory for the entire expression.
+	commonTokens := slices.Clone(branchTokens[0])
+	for _, bt := range branchTokens[1:] {
+		commonTokens = slices.DeleteFunc(commonTokens, func(tok []byte) bool {
+			return !slices.ContainsFunc(bt, func(other []byte) bool { return bytes.Equal(tok, other) })
+		})
+	}
+	commonPrefixes := slices.Clone(branches[0].Prefixes)
+	for _, b := range branches[1:] {
+		commonPrefixes = slices.DeleteFunc(commonPrefixes, func(h uint64) bool {
+			return !slices.Contains(b.Prefixes, h)
+		})
+	}
 	commonNgrams := slices.Clone(branches[0].Ngrams)
 	for _, b := range branches[1:] {
 		commonNgrams = slices.DeleteFunc(commonNgrams, func(h uint64) bool {
@@ -862,10 +1079,59 @@ func analyzeRegexp(tree *syntax.Regexp) *regexpInfo {
 		}
 	}
 
+	// If any branch adds nothing beyond the common probes, the OR of branches
+	// cannot prune any block beyond the common probes themselves.
+	if len(commonTokens) > 0 || len(commonPrefixes) > 0 || len(commonNgrams) > 0 {
+		commonHashes := make([]uint64, 0, len(commonTokens))
+		for _, tok := range commonTokens {
+			commonHashes = AppendHashes(commonHashes, tok)
+		}
+		redundant := false
+		for _, b := range branches {
+			extra := false
+			for _, h := range b.Hashes {
+				if !slices.Contains(commonHashes, h) {
+					extra = true
+
+					break
+				}
+			}
+			if !extra {
+				for _, h := range b.Prefixes {
+					if !slices.Contains(commonPrefixes, h) {
+						extra = true
+
+						break
+					}
+				}
+			}
+			if !extra {
+				for _, h := range b.Ngrams {
+					if !slices.Contains(commonNgrams, h) {
+						extra = true
+
+						break
+					}
+				}
+			}
+			if !extra {
+				redundant = true
+
+				break
+			}
+		}
+		if redundant {
+			branches = nil
+		}
+	}
+
 	return &regexpInfo{
+		tokens:   commonTokens,
+		prefixes: commonPrefixes,
 		ngrams:   commonNgrams,
 		chars:    commonChars,
 		branches: branches,
+		altWords: altWords,
 	}
 }
 
@@ -873,19 +1139,30 @@ func extractRegAlts(re *syntax.Regexp) []regAlt {
 	switch re.Op {
 	case syntax.OpNoMatch:
 		return nil
-	case syntax.OpEmptyMatch, syntax.OpBeginLine, syntax.OpEndLine,
-		syntax.OpBeginText, syntax.OpEndText, syntax.OpWordBoundary, syntax.OpNoWordBoundary:
+	case syntax.OpEmptyMatch, syntax.OpWordBoundary, syntax.OpNoWordBoundary:
+		// RE2 \b/\B is ASCII-only ([0-9A-Za-z_]), whereas tokenfilter defines
+		// tokens over Unicode letters and digits ("\u00e9error" matches \berror\b
+		// while tokenizing as "\u00e9error"), so \b is not a tokenfilter boundary.
 		return []regAlt{{exactWhole: true, exactLeft: true, exactRight: true}}
+	case syntax.OpBeginText, syntax.OpBeginLine:
+		return []regAlt{{exactWhole: true, exactLeft: true, exactRight: true, endsBoundary: true}}
+	case syntax.OpEndText, syntax.OpEndLine:
+		return []regAlt{{exactWhole: true, exactLeft: true, exactRight: true, startsBoundary: true}}
 	case syntax.OpLiteral:
 		return literalRegAlt(re.Rune, re.Flags&syntax.FoldCase != 0)
 	case syntax.OpCharClass:
-		if r, ok := singleCanonCharClass(re.Rune); ok {
+		if sym, ok := singleRegCharClass(re.Rune); ok {
 			return []regAlt{{
-				runs:       []canonRun{{r}},
-				exactWhole: true,
-				exactLeft:  true,
-				exactRight: true,
+				runs:           []regRun{{runes: []regSym{sym}}},
+				exactWhole:     true,
+				exactLeft:      true,
+				exactRight:     true,
+				startsBoundary: sym.isSep,
+				endsBoundary:   sym.isSep,
 			}}
+		}
+		if charClassAllSeparators(re.Rune) {
+			return []regAlt{{startsBoundary: true, endsBoundary: true}}
 		}
 
 		return []regAlt{{}}
@@ -907,8 +1184,8 @@ func extractRegAlts(re *syntax.Regexp) []regAlt {
 				return nil
 			}
 			if len(cur)*len(next) > maxRegexpBranches {
-				// Collapse the sub-alternation to its shared intersection (or an
-				// unconstrained gap) so surrounding literals remain intact.
+				// Collapse the sub-alternation to its shared boundary properties
+				// so surrounding literals and boundaries remain intact.
 				next = []regAlt{collapseRegAlts(next)}
 			}
 			merged := make([]regAlt, 0, len(cur)*len(next))
@@ -929,18 +1206,35 @@ func extractRegAlts(re *syntax.Regexp) []regAlt {
 				continue
 			}
 			if len(out)+len(alts) > maxRegexpBranches {
-				return []regAlt{{}}
+				return []regAlt{collapseRegAlts(append(out, alts...))}
 			}
 			out = append(out, alts...)
 		}
 		if len(out) == 0 {
 			return nil
 		}
+		if len(out) > 1 && allNonTokenAlts(out) {
+			return []regAlt{collapseRegAlts(out)}
+		}
 
 		return out
 	default:
 		return []regAlt{{}}
 	}
+}
+
+func allNonTokenAlts(alts []regAlt) bool {
+	for _, a := range alts {
+		for _, run := range a.runs {
+			for _, sym := range run.runes {
+				if !sym.isSep {
+					return false
+				}
+			}
+		}
+	}
+
+	return true
 }
 
 func literalRegAlt(runes []rune, fold bool) []regAlt {
@@ -950,7 +1244,7 @@ func literalRegAlt(runes []rune, fold bool) []regAlt {
 	isGap := func(r rune) bool {
 		return r == utf8.RuneError || (fold && foldCrossesSeparator(r))
 	}
-	var runs []canonRun
+	var runs []regRun
 	hasGap := false
 	for start := 0; start < len(runes); {
 		if isGap(runes[start]) {
@@ -963,50 +1257,72 @@ func literalRegAlt(runes []rune, fold bool) []regAlt {
 		for end < len(runes) && !isGap(runes[end]) {
 			end++
 		}
-		run := make(canonRun, end-start)
+		syms := make([]regSym, end-start)
 		for i, r := range runes[start:end] {
-			if tokenRune(r) {
-				run[i] = canonRune(r)
+			asciiSub := r < utf8.RuneSelf && (!fold || (r|0x20 != 'k' && r|0x20 != 's'))
+			if !tokenRune(r) {
+				syms[i] = regSym{r: r, isSep: true, asciiSub: asciiSub}
 			} else {
-				run[i] = r
+				hashSafe := !foldsToASCII(r)
+				if fold {
+					hashSafe = foldHashSafe(r)
+				}
+				syms[i] = regSym{
+					r:        r,
+					canon:    canonRune(r),
+					hashSafe: hashSafe,
+					asciiSub: asciiSub,
+				}
 			}
 		}
-		runs = append(runs, run)
+		runs = append(runs, regRun{runes: syms})
 		start = end
 	}
+	startBound := !isGap(runes[0]) && !tokenRune(runes[0])
+	endBound := !isGap(runes[len(runes)-1]) && !tokenRune(runes[len(runes)-1])
 	if !hasGap {
 		return []regAlt{{
-			runs:       runs,
-			exactWhole: true,
-			exactLeft:  true,
-			exactRight: true,
+			runs:           runs,
+			exactWhole:     true,
+			exactLeft:      true,
+			exactRight:     true,
+			startsBoundary: startBound,
+			endsBoundary:   endBound,
 		}}
 	}
 
 	return []regAlt{{
-		runs:       runs,
-		exactWhole: false,
-		exactLeft:  !isGap(runes[0]),
-		exactRight: !isGap(runes[len(runes)-1]),
+		runs:           runs,
+		exactWhole:     false,
+		exactLeft:      !isGap(runes[0]),
+		exactRight:     !isGap(runes[len(runes)-1]),
+		startsBoundary: startBound,
+		endsBoundary:   endBound,
 	}}
 }
 
-func singleCanonCharClass(pairs []rune) (rune, bool) {
+func singleRegCharClass(pairs []rune) (regSym, bool) {
 	if len(pairs) == 0 {
-		return 0, false
+		return regSym{}, false
 	}
 	total := 0
-	var want rune
-	var wantTok bool
-	have := false
+	var (
+		wantCanon rune
+		wantLower rune
+		wantASCII byte
+		wantTok   bool
+		hashSafe  = true
+		asciiSub  = true
+		have      bool
+	)
 	for i := 0; i+1 < len(pairs); i += 2 {
 		lo, hi := pairs[i], pairs[i+1]
 		if hi < lo || int(hi-lo)+1 > maxCharClassExpand-total {
-			return 0, false
+			return regSym{}, false
 		}
 		for r := lo; r <= hi; r++ {
 			if r == utf8.RuneError {
-				return 0, false
+				return regSym{}, false
 			}
 			total++
 			isTok := tokenRune(r)
@@ -1016,15 +1332,44 @@ func singleCanonCharClass(pairs []rune) (rune, bool) {
 			} else {
 				c = r
 			}
+			rl := unicode.ToLower(r)
+			var ab byte
+			if r < utf8.RuneSelf {
+				ab = byte(r)
+				if ab >= 'A' && ab <= 'Z' {
+					ab += 'a' - 'A'
+				}
+			}
 			if !have {
-				want, wantTok, have = c, isTok, true
-			} else if c != want || isTok != wantTok {
-				return 0, false
+				wantCanon, wantLower, wantASCII, wantTok, have = c, rl, ab, isTok, true
+				hashSafe = isTok && !foldsToASCII(r)
+				asciiSub = r < utf8.RuneSelf
+			} else {
+				if c != wantCanon || isTok != wantTok {
+					return regSym{}, false
+				}
+				if !isTok || foldsToASCII(r) || rl != wantLower {
+					hashSafe = false
+				}
+				if r >= utf8.RuneSelf || ab != wantASCII {
+					asciiSub = false
+				}
 			}
 		}
 	}
+	if !have {
+		return regSym{}, false
+	}
+	if !wantTok {
+		return regSym{r: wantCanon, isSep: true, asciiSub: asciiSub}, true
+	}
 
-	return want, have
+	return regSym{
+		r:        wantLower,
+		canon:    wantCanon,
+		hashSafe: hashSafe,
+		asciiSub: asciiSub,
+	}, true
 }
 
 func repeatRegAlts(alts []regAlt, minRep, maxRep int) []regAlt {
@@ -1034,42 +1379,73 @@ func repeatRegAlts(alts []regAlt, minRep, maxRep int) []regAlt {
 	if minRep == 1 && maxRep == 1 {
 		return alts
 	}
+	allStart, allEnd := true, true
+	for _, a := range alts {
+		allStart = allStart && a.startsBoundary
+		allEnd = allEnd && a.endsBoundary
+	}
 	if minRep >= 2 && len(alts) == 1 && alts[0].exactWhole && len(alts[0].runs) == 1 {
 		times := min(minRep, 8)
 		base := alts[0].runs[0]
-		rep := make(canonRun, 0, len(base)*times)
+		rep := make([]regSym, 0, len(base.runes)*times)
 		for range times {
-			rep = append(rep, base...)
+			rep = append(rep, base.runes...)
 		}
 		if maxRep == minRep && minRep <= 8 {
 			return []regAlt{{
-				runs:       []canonRun{rep},
-				exactWhole: true,
-				exactLeft:  true,
-				exactRight: true,
+				runs:           []regRun{{runes: rep, boundLeft: base.boundLeft, boundRight: base.boundRight}},
+				exactWhole:     true,
+				exactLeft:      true,
+				exactRight:     true,
+				startsBoundary: alts[0].startsBoundary,
+				endsBoundary:   alts[0].endsBoundary,
 			}}
 		}
+
 		return []regAlt{{
-			runs:       []canonRun{rep, slices.Clone(rep)},
-			exactWhole: false,
-			exactLeft:  true,
-			exactRight: true,
+			runs: []regRun{
+				{runes: rep, boundLeft: base.boundLeft},
+				{runes: slices.Clone(rep), boundRight: base.boundRight},
+			},
+			exactWhole:     false,
+			exactLeft:      true,
+			exactRight:     true,
+			startsBoundary: alts[0].startsBoundary,
+			endsBoundary:   alts[0].endsBoundary,
+		}}
+	}
+	if len(alts) == 1 {
+		a := alts[0]
+		runs := cloneRegRuns(a.runs)
+		if len(runs) == 1 {
+			first := runs[0]
+			last := regRun{runes: slices.Clone(first.runes), boundRight: first.boundRight}
+			first.boundRight = false
+			runs = []regRun{first, last}
+		} else if len(runs) > 1 {
+			runs[0].boundRight = false
+			runs[len(runs)-1].boundLeft = false
+		}
+
+		return []regAlt{{
+			runs:           runs,
+			exactWhole:     false,
+			exactLeft:      a.exactLeft,
+			exactRight:     a.exactRight,
+			startsBoundary: a.startsBoundary,
+			endsBoundary:   a.endsBoundary,
 		}}
 	}
 	out := make([]regAlt, len(alts))
 	for i, a := range alts {
-		runs := make([]canonRun, 0, len(a.runs)+1)
-		for _, r := range a.runs {
-			runs = append(runs, slices.Clone(r))
-		}
-		if len(runs) == 1 {
-			runs = append(runs, slices.Clone(runs[0]))
-		}
+		runs := cloneRegRuns(a.runs)
 		out[i] = regAlt{
-			runs:       runs,
-			exactWhole: false,
-			exactLeft:  a.exactLeft,
-			exactRight: a.exactRight,
+			runs:           runs,
+			exactWhole:     false,
+			exactLeft:      false,
+			exactRight:     false,
+			startsBoundary: allStart,
+			endsBoundary:   allEnd,
 		}
 	}
 
@@ -1077,91 +1453,275 @@ func repeatRegAlts(alts []regAlt, minRep, maxRep int) []regAlt {
 }
 
 func concatRegAlt(a, b regAlt) regAlt {
-	if len(a.runs) == 0 && a.exactWhole {
-		return b
-	}
-	if len(b.runs) == 0 && b.exactWhole {
-		return a
+	if len(a.runs) == 0 && len(b.runs) == 0 {
+		sb := a.startsBoundary
+		if a.exactWhole {
+			sb = sb || b.startsBoundary
+		}
+		eb := b.endsBoundary
+		if b.exactWhole {
+			eb = eb || a.endsBoundary
+		}
+		ew := a.exactWhole && b.exactWhole
+
+		return regAlt{
+			exactWhole:     ew,
+			exactLeft:      ew,
+			exactRight:     ew,
+			startsBoundary: sb,
+			endsBoundary:   eb,
+		}
 	}
 	if len(a.runs) == 0 {
+		runs := cloneRegRuns(b.runs)
+		if b.exactLeft && a.endsBoundary {
+			runs[0].boundLeft = true
+		}
+		sb := a.startsBoundary
+		if a.exactWhole {
+			sb = sb || b.startsBoundary
+		}
+
 		return regAlt{
-			runs:       cloneCanonRuns(b.runs),
-			exactWhole: false,
-			exactLeft:  false,
-			exactRight: b.exactRight,
+			runs:           runs,
+			exactWhole:     a.exactWhole && b.exactWhole,
+			exactLeft:      a.exactWhole && b.exactLeft,
+			exactRight:     b.exactRight,
+			startsBoundary: sb,
+			endsBoundary:   b.endsBoundary,
 		}
 	}
 	if len(b.runs) == 0 {
+		runs := cloneRegRuns(a.runs)
+		if a.exactRight && b.startsBoundary {
+			runs[len(runs)-1].boundRight = true
+		}
+		eb := b.endsBoundary
+		if b.exactWhole {
+			eb = eb || a.endsBoundary
+		}
+
 		return regAlt{
-			runs:       cloneCanonRuns(a.runs),
-			exactWhole: false,
-			exactLeft:  a.exactLeft,
-			exactRight: false,
+			runs:           runs,
+			exactWhole:     a.exactWhole && b.exactWhole,
+			exactLeft:      a.exactLeft,
+			exactRight:     a.exactRight && b.exactWhole,
+			startsBoundary: a.startsBoundary,
+			endsBoundary:   eb,
 		}
 	}
-	runs := cloneCanonRuns(a.runs)
+	runs := cloneRegRuns(a.runs)
 	if a.exactRight && b.exactLeft {
 		last := len(runs) - 1
-		runs[last] = append(runs[last], b.runs[0]...)
+		runs[last].runes = append(runs[last].runes, b.runs[0].runes...)
+		runs[last].boundRight = b.runs[0].boundRight
 		for _, r := range b.runs[1:] {
-			runs = append(runs, slices.Clone(r))
+			runs = append(runs, regRun{
+				runes:      slices.Clone(r.runes),
+				boundLeft:  r.boundLeft,
+				boundRight: r.boundRight,
+			})
 		}
 	} else {
-		for _, r := range b.runs {
-			runs = append(runs, slices.Clone(r))
+		if a.exactRight && b.startsBoundary {
+			runs[len(runs)-1].boundRight = true
+		}
+		for i, r := range b.runs {
+			nr := regRun{
+				runes:      slices.Clone(r.runes),
+				boundLeft:  r.boundLeft,
+				boundRight: r.boundRight,
+			}
+			if i == 0 && b.exactLeft && a.endsBoundary {
+				nr.boundLeft = true
+			}
+			runs = append(runs, nr)
 		}
 	}
 
 	return regAlt{
-		runs:       runs,
-		exactWhole: a.exactWhole && b.exactWhole,
-		exactLeft:  a.exactLeft,
-		exactRight: b.exactRight,
+		runs:           runs,
+		exactWhole:     a.exactWhole && b.exactWhole,
+		exactLeft:      a.exactLeft,
+		exactRight:     b.exactRight,
+		startsBoundary: a.startsBoundary,
+		endsBoundary:   b.endsBoundary,
 	}
 }
 
-func collapseRegAlts(_ []regAlt) regAlt {
-	return regAlt{}
+func collapseRegAlts(alts []regAlt) regAlt {
+	if len(alts) == 0 {
+		return regAlt{}
+	}
+	allStart, allEnd := true, true
+	for _, a := range alts {
+		allStart = allStart && a.startsBoundary
+		allEnd = allEnd && a.endsBoundary
+	}
+
+	return regAlt{
+		startsBoundary: allStart,
+		endsBoundary:   allEnd,
+	}
 }
 
-func cloneCanonRuns(runs []canonRun) []canonRun {
+func cloneRegRuns(runs []regRun) []regRun {
 	if len(runs) == 0 {
 		return nil
 	}
-	out := make([]canonRun, len(runs))
+	out := make([]regRun, len(runs))
 	for i, r := range runs {
-		out[i] = slices.Clone(r)
+		out[i] = regRun{
+			runes:      slices.Clone(r.runes),
+			boundLeft:  r.boundLeft,
+			boundRight: r.boundRight,
+		}
 	}
 
 	return out
 }
 
-func runsToNgrams(runs []canonRun) ([]uint64, ByteMask) {
-	var (
-		ngrams []uint64
-		mask   ByteMask
-		buf    []byte
-	)
+func longestASCIISub(runs []regRun) string {
+	var best []byte
+	var cur []byte
 	for _, run := range runs {
-		buf = buf[:0]
-		flush := func() {
-			if len(buf) >= MinNgramLen {
-				ngrams = appendDistinctNgrams(ngrams, buf, &mask, 0)
-			}
-			buf = buf[:0]
-		}
-		for _, r := range run {
-			if !tokenRune(r) || (r < 1<<16 && utf8.RuneLen(unicode.ToLower(r)) > 3) {
-				flush()
+		cur = cur[:0]
+		for _, sym := range run.runes {
+			if !sym.asciiSub {
+				if len(cur) > len(best) {
+					best = append(best[:0], cur...)
+				}
+				cur = cur[:0]
 
 				continue
 			}
-			buf = utf8.AppendRune(buf, canonRune(r))
+			b := byte(sym.r)
+			if b >= 'A' && b <= 'Z' {
+				b += 'a' - 'A'
+			}
+			cur = append(cur, b)
 		}
-		flush()
+		if len(cur) > len(best) {
+			best = append(best[:0], cur...)
+		}
 	}
 
-	return ngrams, mask
+	return string(best)
+}
+
+func runsToProbes(runs []regRun, omitCovered bool) (wholeToks [][]byte, hashes, prefixes, ngrams []uint64, mask ByteMask) {
+	var (
+		foldBuf  []byte
+		canonBuf []byte
+	)
+	for _, run := range runs {
+		for start := 0; start < len(run.runes); {
+			if run.runes[start].isSep {
+				start++
+
+				continue
+			}
+			end := start
+			for end < len(run.runes) && !run.runes[end].isSep {
+				end++
+			}
+			seg := run.runes[start:end]
+			leftOK := start > 0 || run.boundLeft
+			rightOK := end < len(run.runes) || run.boundRight
+
+			allHashSafe := true
+			for _, sym := range seg {
+				if !sym.hashSafe {
+					allHashSafe = false
+
+					break
+				}
+			}
+
+			if omitCovered && leftOK && rightOK && allHashSafe {
+				foldBuf = foldBuf[:0]
+				for _, sym := range seg {
+					foldBuf = utf8.AppendRune(foldBuf, unicode.ToLower(sym.r))
+				}
+				if len(foldBuf) > 0 && !slices.ContainsFunc(wholeToks, func(w []byte) bool { return bytes.Equal(w, foldBuf) }) {
+					wholeToks = append(wholeToks, slices.Clone(foldBuf))
+				}
+				start = end
+
+				continue
+			}
+
+			skipLeading := 0
+			if omitCovered && leftOK {
+				// Check whether the leading MinPrefixLen folded bytes are hashSafe.
+				foldBuf = foldBuf[:0]
+				prefixOK := true
+				for _, sym := range seg {
+					if !sym.hashSafe {
+						prefixOK = false
+
+						break
+					}
+					foldBuf = utf8.AppendRune(foldBuf, unicode.ToLower(sym.r))
+					if len(foldBuf) >= MinPrefixLen {
+						break
+					}
+				}
+				if prefixOK && len(foldBuf) >= MinPrefixLen {
+					ph := PrefixHash(foldBuf[:MinPrefixLen])
+					if ph != 0 && !slices.Contains(prefixes, ph) {
+						prefixes = append(prefixes, ph)
+					}
+					// If the first MinPrefixLen canonical bytes equal folded bytes,
+					// PrefixHash already covers the first 4-gram.
+					canonBuf = canonBuf[:0]
+					for _, sym := range seg {
+						canonBuf = utf8.AppendRune(canonBuf, sym.canon)
+						if len(canonBuf) >= MinPrefixLen {
+							break
+						}
+					}
+					if len(canonBuf) >= MinPrefixLen && bytes.Equal(canonBuf[:MinPrefixLen], foldBuf[:MinPrefixLen]) {
+						skipLeading = 1
+					}
+				}
+			}
+
+			// Extract canonical 4-grams from non-whole-token runs.
+			canonBuf = canonBuf[:0]
+			segSkip := skipLeading
+			flush := func() {
+				if len(canonBuf) >= MinNgramLen {
+					ngrams = appendDistinctNgrams(ngrams, canonBuf, &mask, segSkip)
+				}
+				canonBuf = canonBuf[:0]
+				segSkip = 0
+			}
+			for _, sym := range seg {
+				r := sym.canon
+				if !tokenRune(r) || (r < 1<<16 && utf8.RuneLen(unicode.ToLower(r)) > 3) {
+					flush()
+
+					continue
+				}
+				canonBuf = utf8.AppendRune(canonBuf, r)
+			}
+			flush()
+			start = end
+		}
+	}
+
+	if len(wholeToks) > 0 {
+		// Sort longest-first, matching Pattern.Tokens and AppendTokenWords order.
+		slices.SortStableFunc(wholeToks, func(a, b []byte) int {
+			return len(b) - len(a)
+		})
+		for _, tok := range wholeToks {
+			hashes = AppendHashes(hashes, tok)
+		}
+	}
+
+	return wholeToks, hashes, prefixes, ngrams, mask
 }
 
 // appendDistinctNgrams appends deduplicated 4-byte n-gram hashes from canonTok
@@ -1218,9 +1778,9 @@ func (p Pattern) CharHashes(dst []uint64) []uint64 {
 	return chars
 }
 
-// Branches returns the per-branch n-gram and character probes of a regular
-// expression with 2..maxRegexpBranches alternatives when every branch requires
-// at least one 4-byte canonical n-gram.
+// Branches returns the per-branch token, prefix, n-gram, and character probes
+// of a regular expression with 2..maxRegexpBranches alternatives when every
+// branch requires at least one filter probe beyond the shared common probes.
 func (p Pattern) Branches() []ProbeBranch {
 	if p.token != nil && p.token.reInfo != nil {
 		return p.token.reInfo.branches

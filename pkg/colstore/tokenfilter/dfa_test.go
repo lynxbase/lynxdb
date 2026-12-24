@@ -294,6 +294,75 @@ func FuzzRegexp(f *testing.F) {
 					t.Fatalf("%q matches %q, which lacks a token the pattern requires (needle %q)", expr, text, p.needle)
 				}
 			}
+			hasPfx := AppendHashesWithPrefixes(nil, []byte(text))
+			for _, pfx := range p.PrefixHashes(nil) {
+				if !slices.Contains(hasPfx, pfx) {
+					t.Fatalf("%q matches %q, which lacks a prefix hash the pattern requires", expr, text)
+				}
+			}
+			var col NgramCollector
+			col.Reset(0)
+			col.AddText([]byte(text))
+			docNgrams := col.Keys()
+			docChars := col.Chars().AppendHashes(nil)
+			for _, h := range p.NgramHashes(nil) {
+				if !slices.Contains(docNgrams, h) {
+					t.Fatalf("%q matches %q, which lacks required n-gram %x", expr, text, h)
+				}
+			}
+			for _, ch := range p.CharHashes(nil) {
+				if !slices.Contains(docChars, ch) {
+					t.Fatalf("%q matches %q, which lacks required char %x", expr, text, ch)
+				}
+			}
+			if branches := p.Branches(); len(branches) > 0 {
+				anyBranch := false
+				for _, br := range branches {
+					ok := true
+					for _, h := range br.Hashes {
+						if !slices.Contains(has, h) {
+							ok = false
+
+							break
+						}
+					}
+					if ok {
+						for _, h := range br.Prefixes {
+							if !slices.Contains(hasPfx, h) {
+								ok = false
+
+								break
+							}
+						}
+					}
+					if ok {
+						for _, h := range br.Ngrams {
+							if !slices.Contains(docNgrams, h) {
+								ok = false
+
+								break
+							}
+						}
+					}
+					if ok {
+						for _, ch := range br.Chars {
+							if !slices.Contains(docChars, ch) {
+								ok = false
+
+								break
+							}
+						}
+					}
+					if ok {
+						anyBranch = true
+
+						break
+					}
+				}
+				if !anyBranch {
+					t.Fatalf("%q matches %q, but no ProbeBranch matched", expr, text)
+				}
+			}
 		}
 	})
 }

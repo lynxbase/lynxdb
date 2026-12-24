@@ -2504,10 +2504,18 @@ func tokenTest(e *Expr) (colstore.TokenTest, bool) {
 		orTest := colstore.TokenTest{Or: true, Args: make([]colstore.TokenTest, len(branches))}
 		for i, br := range branches {
 			orTest.Args[i] = colstore.TokenTest{Set: colstore.ColumnTokens{
-				Path:   path,
-				Ngrams: br.Ngrams,
-				Chars:  br.Chars,
+				Path:     path,
+				Hashes:   br.Hashes,
+				Prefixes: br.Prefixes,
+				Ngrams:   br.Ngrams,
+				Chars:    br.Chars,
 			}}
+		}
+		if len(orTest.Args) >= 2 && len(orTest.Args) <= maxTestLeaves {
+			orTest.Args = collapseOrTokens(orTest.Args)
+			if len(orTest.Args) == 1 {
+				orTest = orTest.Args[0]
+			}
 		}
 		if len(sets) > 0 && (len(sets[0].Hashes) > 0 || len(sets[0].Prefixes) > 0 || len(sets[0].Ngrams) > 0 || sets[0].Numbered) {
 			return colstore.TokenTest{Args: []colstore.TokenTest{{Set: sets[0]}, orTest}}, true
