@@ -9,6 +9,7 @@ import (
 
 	"github.com/lynxbase/lynxdb/pkg/colstore/exec"
 	"github.com/lynxbase/lynxdb/pkg/ingest/limits"
+	"github.com/lynxbase/lynxdb/pkg/objstore"
 )
 
 // ErrorCode is a machine-readable SCREAMING_SNAKE error code.
@@ -92,12 +93,15 @@ type metaFields struct {
 	// Stats says what a query read; a query that the columnar executor ran
 	// only in part has none.
 	Stats *queryStats `json:"stats,omitempty"`
+	// IO holds per-query object-store and tiered-cache counters when remote
+	// storage I/O occurred; omitted in local-disk mode.
+	IO *objstore.IOStatsSnapshot `json:"io,omitempty"`
 	// Warnings tell what a query could not know to be an error.
 	Warnings []string `json:"warnings,omitempty"`
 }
 
 func (m metaFields) empty() bool {
-	return m.TookMS == nil && m.QueryID == "" && m.Rows == nil && m.Stats == nil && len(m.Warnings) == 0
+	return m.TookMS == nil && m.QueryID == "" && m.Rows == nil && m.Stats == nil && m.IO == nil && len(m.Warnings) == 0
 }
 
 // queryStats is exec.Stats as a reply shows it.
@@ -174,6 +178,17 @@ func WithRowCount(n int, partial bool) MetaOpt {
 func WithWarnings(warnings []string) MetaOpt {
 	return func(m *metaFields) {
 		m.Warnings = warnings
+	}
+}
+
+// WithIOStats adds object-store and tiered-cache I/O counters to the meta,
+// omitting meta.io when snap is empty so local-disk responses stay unchanged.
+func WithIOStats(snap objstore.IOStatsSnapshot) MetaOpt {
+	return func(m *metaFields) {
+		if !snap.Empty() {
+			cp := snap
+			m.IO = &cp
+		}
 	}
 }
 

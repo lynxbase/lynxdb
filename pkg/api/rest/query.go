@@ -229,6 +229,9 @@ func (s *Server) executeQuery(w http.ResponseWriter, r *http.Request, req QueryR
 	if stats, ok := res.Stats(); ok && cq.c.PolicyID == [32]byte{} {
 		meta = append(meta, WithStats(stats))
 	}
+	if ioSt := job.IOStats(); ioSt != nil && !ioSt.Empty() {
+		meta = append(meta, WithIOStats(ioSt.Snapshot()))
+	}
 	respondRawData(w, http.StatusOK,
 		appendResultData(nil, res, DetectResultType(cq.c.Plan), limit, req.Offset), meta...)
 }

@@ -78,6 +78,7 @@ type Server struct {
 	levelVar         *slog.LevelVar
 	logger           *slog.Logger
 	beforeQuery      func(*query.Compiled) // tests can inject a fault into a private plan
+	beforeSubmit     func(*compiledQuery)  // tests can inspect or exercise per-query options
 }
 
 // Config configures the API server.

@@ -108,6 +108,9 @@ func (s *Server) handleGetJob(w http.ResponseWriter, r *http.Request) {
 			data["results"] = json.RawMessage(appendResultData(nil, res, DetectResultType(job.Plan), s.jobResultLimit(), 0))
 			meta = append(meta, WithWarnings(res.Warnings))
 		}
+		if ioSt := job.IOStats(); ioSt != nil && !ioSt.Empty() {
+			meta = append(meta, WithIOStats(ioSt.Snapshot()))
+		}
 		respondData(w, http.StatusOK, data, meta...)
 	}
 }

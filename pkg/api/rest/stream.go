@@ -10,6 +10,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/api/apicontracts"
 	"github.com/lynxbase/lynxdb/pkg/auth"
 	"github.com/lynxbase/lynxdb/pkg/engine/columnar"
+	"github.com/lynxbase/lynxdb/pkg/objstore"
 	"github.com/lynxbase/lynxdb/pkg/query"
 )
 
@@ -117,8 +118,14 @@ func (s *Server) handleQueryStream(w http.ResponseWriter, r *http.Request) {
 	}
 	start := time.Now()
 	rt := string(DetectResultType(cq.c.Plan))
+	if s.remoteStorageActive() && cq.opts.IOStats == nil {
+		cq.opts.IOStats = &objstore.IOStats{}
+	}
 	if s.beforeQuery != nil {
 		s.beforeQuery(cq.c)
+	}
+	if s.beforeSubmit != nil {
+		s.beforeSubmit(cq)
 	}
 	var took time.Duration
 	var metaSent bool

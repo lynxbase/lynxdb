@@ -12,6 +12,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/engine/columnar"
 	"github.com/lynxbase/lynxdb/pkg/ir"
 	"github.com/lynxbase/lynxdb/pkg/mem"
+	"github.com/lynxbase/lynxdb/pkg/objstore"
 	"github.com/lynxbase/lynxdb/pkg/query"
 )
 
@@ -38,9 +39,10 @@ type Job struct {
 	Started  time.Time
 	limit    executionLimit
 
-	cancel context.CancelFunc
-	done   chan struct{}
-	budget *mem.Budget
+	cancel  context.CancelFunc
+	done    chan struct{}
+	budget  *mem.Budget
+	ioStats *objstore.IOStats
 
 	mu                     sync.Mutex
 	detached, pageAccepted bool
@@ -232,6 +234,15 @@ func (j *Job) MemoryPeak() int64 {
 	return b.Peak()
 }
 
+// IOStats returns the per-query object-store and cache I/O statistics
+// accumulated by the job, or nil when remote I/O tracking is inactive.
+func (j *Job) IOStats() *objstore.IOStats {
+	if j == nil {
+		return nil
+	}
+	return j.ioStats
+}
+
 func (j *Job) releaseResultLocked() {
 	if j.result != nil {
 		total, exact := j.result.Total()
@@ -347,6 +358,7 @@ func (db *DB) startAdmittedJob(
 		done:      make(chan struct{}),
 		state:     JobRunning,
 		budget:    budget,
+		ioStats:   opts.IOStats,
 		limit:     limit,
 	}
 	db.jobs.add(j)
@@ -389,6 +401,7 @@ func (db *DB) startQueuedJob(
 		cancel:   waitCancel,
 		done:     make(chan struct{}),
 		state:    JobQueued,
+		ioStats:  opts.IOStats,
 		limit:    limit,
 	}
 	db.jobs.add(j)

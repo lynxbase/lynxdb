@@ -3,6 +3,8 @@ package stats
 import (
 	"testing"
 	"time"
+
+	"github.com/lynxbase/lynxdb/pkg/objstore"
 )
 
 func TestScanRateRowsPerSec(t *testing.T) {
@@ -77,6 +79,40 @@ func TestFromMeta_DoesNotSetTotalDuration(t *testing.T) {
 	// so FromMeta should leave it at zero.
 	if st.TotalDuration != 0 {
 		t.Errorf("TotalDuration = %v, want 0 (caller sets it)", st.TotalDuration)
+	}
+}
+
+func TestFromMetaWithIO(t *testing.T) {
+	t.Parallel()
+
+	emptySnap := &objstore.IOStatsSnapshot{}
+	if st := FromMetaWithIO(12.0, 100, 5, emptySnap); st.IO != nil {
+		t.Fatalf("expected nil IO for empty snapshot, got %+v", st.IO)
+	}
+
+	in := &objstore.IOStatsSnapshot{
+		S3GetsTotal:               3,
+		S3BytesFetched:            786432,
+		CoalescedHoleBytes:        65536,
+		S3WaitMS:                  14.25,
+		S3RetriesTotal:            1,
+		S3HedgesWon:               1,
+		L1HitBytes:                262144,
+		L1HitBlocks:               4,
+		L1MissBlocks:              1,
+		NVMeCacheHitBytes:         65536,
+		NVMeCacheHitBlocks:        1,
+		NVMeCacheMissBlocks:       2,
+		NVMeWaitMS:                0.42,
+		SingleflightDedupedBlocks: 2,
+	}
+	st := FromMetaWithIO(12.0, 100, 5, in)
+	if st.IO == nil || *st.IO != *in {
+		t.Fatalf("FromMetaWithIO IO = %+v, want %+v", st.IO, in)
+	}
+	in.S3GetsTotal = 99
+	if st.IO.S3GetsTotal != 3 {
+		t.Fatal("FromMetaWithIO retained caller pointer without copying")
 	}
 }
 

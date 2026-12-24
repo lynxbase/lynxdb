@@ -3,6 +3,8 @@ package client
 import (
 	"encoding/json"
 	"time"
+
+	"github.com/lynxbase/lynxdb/pkg/objstore"
 )
 
 // Meta contains response metadata returned by the server.
@@ -12,6 +14,9 @@ type Meta struct {
 	// Rows is the number of rows a query returned.
 	Rows      int   `json:"rows,omitempty"`
 	RowsExact *bool `json:"rows_exact,omitempty"`
+	// IO carries per-query object-store and tiered-cache I/O counters when
+	// remote storage I/O occurred.
+	IO *objstore.IOStatsSnapshot `json:"io,omitempty"`
 	// Warnings tells what a query could not know to be an error, such as a
 	// field that none of the indexes it reads holds.
 	Warnings []string `json:"warnings,omitempty"`
