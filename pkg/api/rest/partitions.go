@@ -146,6 +146,9 @@ func (s *Server) partitionResponse(w http.ResponseWriter, data any, err error) {
 	case errors.Is(err, colstore.ErrS3Unavailable):
 		w.Header().Set("Retry-After", "1")
 		respondError(w, ErrCodeS3Unavailable, http.StatusServiceUnavailable, err.Error())
+	case errors.Is(err, columnar.ErrIndexUnavailable):
+		w.Header().Set("Retry-After", "5")
+		respondError(w, ErrCodeIndexUnavailable, http.StatusServiceUnavailable, err.Error())
 	case errors.Is(err, database.ErrLowSpace):
 		respondIngestError(w, err)
 		return

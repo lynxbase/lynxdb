@@ -65,6 +65,14 @@ type PrometheusMetrics struct {
 	walS3PutsTotal       prometheus.Counter
 	walErrorsTotal       *prometheus.CounterVec
 	walSegmentsTruncated *prometheus.CounterVec
+
+	backupsTotal      *prometheus.CounterVec
+	backupBytesCopied prometheus.Counter
+	backupBytesReused prometheus.Counter
+	backupDuration    prometheus.Histogram
+	restoresTotal     *prometheus.CounterVec
+	restoreBytesTotal prometheus.Counter
+	restoreDuration   prometheus.Histogram
 }
 
 // NewPrometheusMetrics creates and registers all LynxDB Prometheus metrics.
@@ -256,6 +264,36 @@ func NewPrometheusMetrics() *PrometheusMetrics {
 			Name: "lynxdb_wal_segments_truncated_total",
 			Help: "Total WAL segments deleted after watermark advancement by mode.",
 		}, []string{"mode"}),
+		backupsTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "lynxdb_backups_total",
+			Help: "Total completed or failed online backups.",
+		}, []string{"result"}),
+		backupBytesCopied: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "lynxdb_backup_bytes_copied_total",
+			Help: "Total part bytes copied by online backups.",
+		}),
+		backupBytesReused: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "lynxdb_backup_bytes_reused_total",
+			Help: "Total part bytes reused incrementally by online backups.",
+		}),
+		backupDuration: prometheus.NewHistogram(prometheus.HistogramOpts{
+			Name:    "lynxdb_backup_duration_seconds",
+			Help:    "Wall time of online backup operations.",
+			Buckets: prometheus.ExponentialBuckets(0.05, 2, 16),
+		}),
+		restoresTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "lynxdb_restores_total",
+			Help: "Total completed or failed online restores.",
+		}, []string{"result"}),
+		restoreBytesTotal: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "lynxdb_restore_bytes_total",
+			Help: "Total part bytes restored into live indexes.",
+		}),
+		restoreDuration: prometheus.NewHistogram(prometheus.HistogramOpts{
+			Name:    "lynxdb_restore_duration_seconds",
+			Help:    "Wall time of online restore operations.",
+			Buckets: prometheus.ExponentialBuckets(0.05, 2, 16),
+		}),
 	}
 
 	reg.MustRegister(
@@ -308,6 +346,13 @@ func NewPrometheusMetrics() *PrometheusMetrics {
 		pm.walS3PutsTotal,
 		pm.walErrorsTotal,
 		pm.walSegmentsTruncated,
+		pm.backupsTotal,
+		pm.backupBytesCopied,
+		pm.backupBytesReused,
+		pm.backupDuration,
+		pm.restoresTotal,
+		pm.restoreBytesTotal,
+		pm.restoreDuration,
 	)
 
 	return pm
@@ -395,6 +440,37 @@ func (pm *PrometheusMetrics) ObserveWALError(mode string) {
 func (pm *PrometheusMetrics) ObserveWALTruncate(mode string, segments int) {
 	if segments > 0 {
 		pm.walSegmentsTruncated.WithLabelValues(mode).Add(float64(segments))
+	}
+}
+
+// ObserveBackup records metrics for one completed or failed online backup.
+func (pm *PrometheusMetrics) ObserveBackup(elapsed time.Duration, copiedBytes, reusedBytes int64, err error) {
+	result := "ok"
+	if err != nil {
+		result = "error"
+	}
+	pm.backupsTotal.WithLabelValues(result).Inc()
+	pm.backupDuration.Observe(elapsed.Seconds())
+	if err == nil {
+		if copiedBytes > 0 {
+			pm.backupBytesCopied.Add(float64(copiedBytes))
+		}
+		if reusedBytes > 0 {
+			pm.backupBytesReused.Add(float64(reusedBytes))
+		}
+	}
+}
+
+// ObserveRestore records metrics for one completed or failed online restore.
+func (pm *PrometheusMetrics) ObserveRestore(elapsed time.Duration, restoredBytes int64, err error) {
+	result := "ok"
+	if err != nil {
+		result = "error"
+	}
+	pm.restoresTotal.WithLabelValues(result).Inc()
+	pm.restoreDuration.Observe(elapsed.Seconds())
+	if err == nil && restoredBytes > 0 {
+		pm.restoreBytesTotal.Add(float64(restoredBytes))
 	}
 }
 

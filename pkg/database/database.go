@@ -251,11 +251,13 @@ type DB struct {
 	spillQuota          *spill.DiskQuota
 	spillStore          *spill.LocalStore
 	tierManager         *tier.Manager
+	ioBudgetMu          sync.Mutex
 	storageIOBudget     *tier.StorageIOBudget
 	scheduler           AdmissionScheduler
 	fastScheduler       *FairQueueScheduler
 	resultCache         *exec.ResultCache
 	jobs                jobs
+	storageJobs         storageJobs
 	maxMemory           atomic.Int64
 	queryTimeout        atomic.Int64
 	maxTimeRange        atomic.Int64
@@ -670,6 +672,18 @@ func (db *DB) Stats() []columnar.IndexStats { return db.core.Stats() }
 
 // Index describes an index; it reports false when there is no such index.
 func (db *DB) Index(name string) (columnar.IndexStats, bool) { return db.core.Index(name) }
+
+// UnavailableIndexes returns indexes set aside at startup, sorted by name.
+func (db *DB) UnavailableIndexes() []columnar.UnavailableIndex { return db.core.UnavailableIndexes() }
+
+// UnavailableIndexCount returns how many indexes were set aside at startup.
+func (db *DB) UnavailableIndexCount() int { return db.core.UnavailableIndexCount() }
+
+// UnavailableIndexError returns the error for a set-aside index, or nil if open/missing.
+func (db *DB) UnavailableIndexError(name string) error { return db.core.UnavailableError(name) }
+
+// DamagedPartCount returns how many live parts failed to read at runtime.
+func (db *DB) DamagedPartCount() int { return db.core.DamagedPartCount() }
 
 // DeleteIndex removes the index and reports its events and committed bytes.
 func (db *DB) DeleteIndex(index string) (columnar.DeletedIndex, bool, error) {
@@ -1220,6 +1234,7 @@ func (db *DB) expire(now time.Time) {
 		db.log.Warn("retention removed partition", args...)
 	}
 	db.jobs.expire(now.Add(-db.cfg.JobTTL))
+	db.storageJobs.expire(now.Add(-db.cfg.JobTTL))
 }
 
 // Close cancels the running jobs, makes the appended events durable and
@@ -1232,6 +1247,7 @@ func (db *DB) Close() error {
 		if db.tierManager != nil {
 			db.tierManager.Close()
 		}
+		db.storageJobs.cancelAll()
 		db.jobs.cancelAll()
 		if db.scheduler != nil {
 			db.scheduler.Close()

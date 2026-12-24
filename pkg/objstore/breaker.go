@@ -507,6 +507,20 @@ func (s *CircuitBreakerStore) MetricsSnapshot() MetricsSnapshot {
 	return MetricsSnapshot{}
 }
 
+func (s *CircuitBreakerStore) CopyObject(ctx context.Context, srcBucket, srcFullKey, dstKey string, opts CopyOptions) (ObjectMeta, error) {
+	copier, ok := UnwrapStore(s.inner).(ObjectCopier)
+	if !ok {
+		return ObjectMeta{}, fmt.Errorf("objstore: server-side copy unsupported")
+	}
+	probe, err := s.breaker.Allow()
+	if err != nil {
+		return ObjectMeta{}, err
+	}
+	meta, err := copier.CopyObject(ctx, srcBucket, srcFullKey, dstKey, opts)
+	s.breaker.Record(probe, err)
+	return meta, s.wrapErr(err)
+}
+
 func (s *CircuitBreakerStore) Close() error {
 	return s.inner.Close()
 }

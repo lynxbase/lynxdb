@@ -113,6 +113,32 @@ func (b *StorageIOBudget) SetBandwidthLimit(bps int64) {
 	b.bandwidthBPS.Store(bps)
 }
 
+// AcquireBuf reserves a pooled CopyBufferSize (4 MiB) buffer bounded by b.
+func (b *StorageIOBudget) AcquireBuf(ctx context.Context) (*[]byte, error) {
+	return b.acquire(ctx)
+}
+
+// ReleaseBuf returns a pooled buffer previously acquired via AcquireBuf.
+func (b *StorageIOBudget) ReleaseBuf(bufPtr *[]byte) {
+	b.release(bufPtr)
+}
+
+// Pace throttles transfer of n bytes against b's bandwidth limit when set.
+func (b *StorageIOBudget) Pace(ctx context.Context, n int64) error {
+	if b == nil || b.bandwidthBPS.Load() <= 0 || n <= 0 {
+		return nil
+	}
+	return b.paceSlow(ctx, n)
+}
+
+// Pool returns the backing BytePool, if any.
+func (b *StorageIOBudget) Pool() *mem.BytePool {
+	if b == nil {
+		return nil
+	}
+	return b.pool
+}
+
 func (b *StorageIOBudget) acquire(ctx context.Context) (*[]byte, error) {
 	if b != nil {
 		select {

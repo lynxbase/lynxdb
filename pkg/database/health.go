@@ -9,6 +9,8 @@ type Health struct {
 	ColdVolumeLowSpace     bool
 	ColdVolumeUnavailable  bool
 	IndexUnavailable       bool
+	UnavailableIndexCount  int
+	PartDamaged            bool
 	WriteFailed            bool
 	WriterFenced           bool
 	RetentionFailed        bool
@@ -26,6 +28,8 @@ func (db *DB) Health() Health {
 	h.ColdVolumeLowSpace = db.coldLowSpace.Load()
 	h.ColdVolumeUnavailable = db.core.HasUnavailableColdVolume()
 	h.IndexUnavailable = db.core.HasUnavailableIndexes()
+	h.UnavailableIndexCount = db.core.UnavailableIndexCount()
+	h.PartDamaged = db.core.HasDamagedParts()
 	h.WriteFailed, h.MergesBehind = db.core.WriteHealth()
 	h.WriterFenced = db.core.WriterFenced()
 	if sw := db.s3WAL.Load(); sw != nil && sw.Fenced() {

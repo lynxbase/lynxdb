@@ -216,6 +216,13 @@ func (s *Server) handleDeleteIndex(w http.ResponseWriter, r *http.Request) {
 func (s *Server) respondIndex(w http.ResponseWriter, index string) {
 	stats, ok := s.db.Index(index)
 	if !ok {
+		if uerr := s.db.UnavailableIndexError(index); uerr != nil {
+			respondData(w, http.StatusOK, failedIndexEntry(columnar.UnavailableIndex{
+				Name:  index,
+				Error: unavailableCause(uerr),
+			}))
+			return
+		}
 		s.respondIndexError(w, index, "get", nil)
 		return
 	}
@@ -231,6 +238,11 @@ func (s *Server) respondIndexError(w http.ResponseWriter, index, op string, err 
 		respondError(w, ErrCodeValidationError, http.StatusBadRequest, err.Error())
 	case errors.Is(err, columnar.ErrSettingsConflict):
 		respondError(w, ErrCodeConflict, http.StatusConflict, err.Error(), WithSuggestion("Use PATCH to change retention or max_time_range. Other settings require a new index."))
+	case errors.Is(err, columnar.ErrIndexExists):
+		respondError(w, ErrCodeConflict, http.StatusConflict, err.Error())
+	case errors.Is(err, columnar.ErrIndexUnavailable):
+		w.Header().Set("Retry-After", "5")
+		respondError(w, ErrCodeIndexUnavailable, http.StatusServiceUnavailable, err.Error())
 	case errors.Is(err, database.ErrLowSpace), errors.Is(err, columnar.ErrMaxIndexes):
 		respondIngestError(w, err)
 	case errors.Is(err, columnar.ErrClosed), errors.Is(err, colstore.ErrClosed):

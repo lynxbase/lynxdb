@@ -233,6 +233,8 @@ func (db *DB) initAndReplayWAL() error {
 
 func (db *DB) replayWAL(ctx context.Context, w wal.WAL, mode string) error {
 	touched := make(map[string]struct{})
+	skippedUnavailable := make(map[string]struct{})
+	var earliestSkippedSeq uint64
 	var maxReplayedSeq uint64
 	var replayedRecords int
 	var replayedRows int64
@@ -245,6 +247,19 @@ func (db *DB) replayWAL(ctx context.Context, w wal.WAL, mode string) error {
 		index := rec.Index
 		if index == "" {
 			index = DefaultSource
+		}
+		if db.core.IsUnavailable(index) {
+			if _, logged := skippedUnavailable[index]; !logged {
+				skippedUnavailable[index] = struct{}{}
+				db.log.Error("skipping wal replay for unavailable index",
+					"mode", mode,
+					"index", index,
+					"error", db.core.UnavailableError(index))
+			}
+			if earliestSkippedSeq == 0 || seq < earliestSkippedSeq {
+				earliestSkippedSeq = seq
+			}
+			return nil
 		}
 		if db.core.IsWALSeqCommitted(index, seq) {
 			return nil
@@ -280,8 +295,13 @@ func (db *DB) replayWAL(ctx context.Context, w wal.WAL, mode string) error {
 			"elapsed", time.Since(started))
 	}
 
-	if maxReplayedSeq > 0 {
-		if err := w.TruncateBefore(ctx, maxReplayedSeq); err != nil {
+	truncateThrough := maxReplayedSeq
+	if earliestSkippedSeq > 0 {
+		// Retain WAL segments containing un-replayed records for set-aside indexes.
+		truncateThrough = earliestSkippedSeq - 1
+	}
+	if truncateThrough > 0 {
+		if err := w.TruncateBefore(ctx, truncateThrough); err != nil {
 			return fmt.Errorf("truncate replayed wal: %w", err)
 		}
 	}

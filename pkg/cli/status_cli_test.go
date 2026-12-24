@@ -77,6 +77,63 @@ func TestStatus_FailsWhenNotHealthy(t *testing.T) {
 	}
 }
 
+func TestIndexesAndStatusShowFailedIndexes(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/v1/indexes", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{
+			"indexes": []map[string]any{
+				{"name": "broken", "state": "failed", "error": "manifest is damaged", "events": 0, "bytes": 0, "parts": 0},
+				{"name": "good", "state": "active", "events": 42, "bytes": 1024, "parts": 1},
+			},
+		}})
+	})
+	mux.HandleFunc("GET /api/v1/stats", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{
+			"uptime_seconds":          10,
+			"total_events":            42,
+			"index_count":             1,
+			"unavailable_index_count": 1,
+			"indexes": []map[string]any{
+				{"name": "good", "state": "active", "events": 42},
+				{"name": "broken", "state": "failed", "error": "manifest is damaged"},
+			},
+		}})
+	})
+	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{
+			"status":  "degraded",
+			"reasons": []string{"index set aside at startup"},
+		}})
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	out, _, err := runCmd(t, "--server", srv.URL, "indexes", "--format", "table")
+	if err != nil {
+		t.Fatalf("indexes table: %v", err)
+	}
+	if !strings.Contains(out, "STATE") || !strings.Contains(out, "failed") || !strings.Contains(out, "ERROR") || !strings.Contains(out, "manifest") {
+		t.Fatalf("indexes table missing failed state/error:\n%s", out)
+	}
+
+	out, _, err = runCmd(t, "--server", srv.URL, "indexes", "--format", "json")
+	if err != nil {
+		t.Fatalf("indexes json: %v", err)
+	}
+	if !strings.Contains(out, `"state":"failed"`) || !strings.Contains(out, `"error":"manifest is damaged"`) {
+		t.Fatalf("indexes json missing failed state/error:\n%s", out)
+	}
+
+	out, _, err = runCmd(t, "--server", srv.URL, "status", "--format", "json")
+	if err == nil || !strings.Contains(err.Error(), "degraded") {
+		t.Fatalf("status with failed index: err=%v, want degraded", err)
+	}
+	var st statusJSON
+	if uerr := json.Unmarshal([]byte(out), &st); uerr != nil || st.UnavailableIndexCount != 1 {
+		t.Fatalf("status JSON = %q (err=%v), want unavailable_index_count=1", out, uerr)
+	}
+}
+
 // TestInspectionJSON pins that the inspection commands print JSON objects
 // keyed by lowercase snake_case names, never table headers, in json,
 // ndjson and non-terminal auto output.

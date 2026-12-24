@@ -314,6 +314,7 @@ type StatsResult struct {
 	S3Bytes               int64          `json:"s3_bytes"`
 	TotalEvents           int64          `json:"total_events"`
 	IndexCount            int            `json:"index_count"`
+	UnavailableIndexCount int            `json:"unavailable_index_count"`
 	PartCount             int            `json:"part_count"`
 	QueryMemoryUsedBytes  int64          `json:"query_memory_used_bytes,omitempty"`
 	QueryMemoryLimitBytes int64          `json:"query_memory_limit_bytes,omitempty"`
@@ -326,6 +327,8 @@ type StatsResult struct {
 // IndexInfo describes an index from the server.
 type IndexInfo struct {
 	Name                 string `json:"name"`
+	State                string `json:"state,omitempty"`
+	Error                string `json:"error,omitempty"`
 	Events               int64  `json:"events"`
 	Bytes                int64  `json:"bytes"`
 	LocalHotBytes        int64  `json:"local_hot_bytes"`

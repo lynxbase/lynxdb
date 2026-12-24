@@ -24,6 +24,7 @@ func healthChecks(h database.Health) []healthCheck {
 		{"cold_volume_low_space", "cold_volume_low_space", h.ColdVolumeLowSpace},
 		{"cold_volume_unavailable", "cold_volume_unavailable", h.ColdVolumeUnavailable},
 		{"index_unavailable", "index set aside at startup", h.IndexUnavailable},
+		{"part_damaged", "damaged part detected at runtime", h.PartDamaged},
 		{"write_failed", writeFailedReason, h.WriteFailed},
 		{"writer_fenced", writerFencedReason, h.WriterFenced},
 		{"retention_failed", "last retention pass failed", h.RetentionFailed},

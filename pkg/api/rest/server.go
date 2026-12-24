@@ -463,7 +463,8 @@ func PrepareServerWithOptions(cfg Config, opts ...ServerOption) (*Server, error)
 					errors.Is(err, wal.ErrFenced) ||
 					errors.Is(err, manifest.ErrFenced) ||
 					errors.Is(err, colstore.ErrS3Unavailable) ||
-					errors.Is(err, colstore.ErrStagingFull) {
+					errors.Is(err, colstore.ErrStagingFull) ||
+					errors.Is(err, columnar.ErrIndexUnavailable) {
 					return otlpcommon.SubmitBatchResult{}, status.Error(codes.Unavailable, err.Error())
 				}
 				if errors.Is(err, colstore.ErrIngestBufferFull) {
@@ -545,6 +546,13 @@ func PrepareServerWithOptions(cfg Config, opts ...ServerOption) (*Server, error)
 	mux.HandleFunc("POST /api/v1/indexes/{index}/partitions/{start}/detach", s.handleDetachPartition)
 	mux.HandleFunc("POST /api/v1/indexes/{index}/partitions/{start}/move", s.handleMovePartition)
 	mux.HandleFunc("POST /api/v1/indexes/{index}/partitions/attach", s.handleAttachPartition)
+
+	// Online backup and restore (admin scope).
+	mux.HandleFunc("POST /api/v1/backups", s.handleCreateBackup)
+	mux.HandleFunc("GET /api/v1/backups", s.handleListBackups)
+	mux.HandleFunc("GET /api/v1/backups/jobs/{id}", s.handleGetBackupJob)
+	mux.HandleFunc("DELETE /api/v1/backups/jobs/{id}", s.handleCancelBackupJob)
+	mux.HandleFunc("POST /api/v1/restore", s.handleRestore)
 
 	mux.HandleFunc("POST /api/v1/ingest", s.handleIngestEvents)
 	mux.HandleFunc("POST /api/v1/ingest/raw", s.handleIngestRaw)
