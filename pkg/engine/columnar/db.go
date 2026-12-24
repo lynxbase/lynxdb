@@ -32,10 +32,16 @@ type Config struct {
 	// OnDamagedIndex sets aside indexes with a damaged manifest at open
 	// and reports each one. With nil, Open returns the first error.
 	OnDamagedIndex func(name string, err error)
+	// MaxIndexes optionally caps the number of indexes in the database;
+	// zero leaves index count unlimited.
+	MaxIndexes int
 }
 
 // ErrClosed reports the use of a database after Close.
 var ErrClosed = errors.New("columnar: database is closed")
+
+// ErrMaxIndexes reports an attempt to create an index past Config.MaxIndexes.
+var ErrMaxIndexes = errors.New("columnar: maximum index count reached")
 
 // ErrIndexName reports an index name that cannot name a directory.
 var ErrIndexName = errors.New("columnar: index names hold letters, digits, dots, dashes and underscores and do not start with a dot")
@@ -47,6 +53,7 @@ type DB struct {
 	cfg          Config
 	temporary    bool
 	createFailed atomic.Pointer[error]
+	maxIndexes   atomic.Int64
 
 	retentionMu sync.RWMutex // retention passes exclude deletions and policy changes
 	mu          sync.RWMutex
@@ -66,6 +73,12 @@ func Open(cfg Config) (*DB, error) {
 	db := &DB{
 		cfg: cfg, stores: map[string]*colstore.Store{}, settings: map[string]Settings{},
 		creating: map[string]chan struct{}{}, unavailable: map[string]error{},
+	}
+	if cfg.MaxIndexes > 0 {
+		db.maxIndexes.Store(int64(cfg.MaxIndexes))
+	}
+	if cfg.Store.IngestBudget != nil {
+		cfg.Store.IngestBudget.SetOnPressure(db.flushLargestStores)
 	}
 	if cfg.Dir == "" {
 		dir, err := os.MkdirTemp("", "lynxdb-")
@@ -143,7 +156,9 @@ func (db *DB) open(index string) (*colstore.Store, Settings, error) {
 	if err != nil {
 		return nil, Settings{}, fmt.Errorf("columnar: index %s: %w", index, err)
 	}
-	s, err := colstore.OpenStore(dir, settings.options(db.cfg.Store))
+	opts := settings.options(db.cfg.Store)
+	opts.StoreID = index
+	s, err := colstore.OpenStore(dir, opts)
 	if err != nil {
 		return nil, Settings{}, fmt.Errorf("columnar: index %s: %w", index, err)
 	}
@@ -244,6 +259,9 @@ func (db *DB) forWrite(ctx context.Context, index string) (*colstore.Store, time
 	defer db.mu.Unlock()
 	s = db.stores[index]
 	if s == nil {
+		if limit := db.maxIndexes.Load(); limit > 0 && int64(len(db.stores)+len(db.creating)) >= limit {
+			return nil, 0, fmt.Errorf("%w (%d)", ErrMaxIndexes, limit)
+		}
 		db.creating[index] = make(chan struct{})
 	}
 
@@ -282,6 +300,9 @@ func (db *DB) Create(index string, want Settings) (Settings, bool, error) {
 
 		return has, false, nil
 	}
+	if limit := db.maxIndexes.Load(); limit > 0 && int64(len(db.stores)+len(db.creating)) >= limit {
+		return Settings{}, false, fmt.Errorf("%w (%d)", ErrMaxIndexes, limit)
+	}
 	s, settings, err := db.create(index, want.fill(storeSettings(db.cfg.Store)), nil)
 	if err != nil {
 		return Settings{}, false, err
@@ -302,12 +323,64 @@ func (db *DB) store(index string) (*colstore.Store, error) {
 	return db.stores[index], db.unavailable[index]
 }
 
+// SetMaxIndexes updates the maximum number of indexes allowed; values <= 0
+// disable the limit.
+func (db *DB) SetMaxIndexes(limit int) {
+	if limit < 0 {
+		limit = 0
+	}
+	db.maxIndexes.Store(int64(limit))
+}
+
+// flushLargestStores reclaims idle spare/cut batches first, then triggers
+// asynchronous flushes on the stores with the most buffered bytes until
+// projected reclaimable bytes cover targetBytes.
+func (db *DB) flushLargestStores(targetBytes int64) {
+	if targetBytes <= 0 {
+		return
+	}
+	stores := db.all()
+	var reclaimed int64
+	for _, s := range stores {
+		if s.SpareBytes() > 0 {
+			reclaimed += s.DropSpareNow()
+		}
+	}
+	if reclaimed >= targetBytes {
+		return
+	}
+	type candidate struct {
+		store    *colstore.Store
+		buffered int64
+	}
+	cands := make([]candidate, 0, len(stores))
+	for _, s := range stores {
+		if b := s.BufferedBytes(); b > 0 {
+			cands = append(cands, candidate{store: s, buffered: b})
+		}
+	}
+	sort.Slice(cands, func(i, j int) bool { return cands[i].buffered > cands[j].buffered })
+	for _, c := range cands {
+		c.store.AskFlush()
+		reclaimed += c.buffered * 2
+		if reclaimed >= targetBytes {
+			return
+		}
+	}
+}
+
 // AppendRows adds the events of lines, one per line, creating an index
 // with the first event kept. An event that carries no time gets the time
 // of the call. The events are durable after Sync or the flush interval of
 // the store.
 func (db *DB) AppendRows(index string, lines []byte, in colstore.Intake) (colstore.Appended, error) {
-	s, retention, err := db.forWrite(context.Background(), index)
+	return db.AppendRowsContext(context.Background(), index, lines, in)
+}
+
+// AppendRowsContext is AppendRows honoring ctx cancellation while waiting for
+// index creation or shared IngestBudget headroom.
+func (db *DB) AppendRowsContext(ctx context.Context, index string, lines []byte, in colstore.Intake) (colstore.Appended, error) {
+	s, retention, err := db.forWrite(ctx, index)
 	if err != nil {
 		return colstore.Appended{Unprocessed: colstore.UnprocessedLines(lines)}, err
 	}
@@ -316,7 +389,7 @@ func (db *DB) AppendRows(index string, lines []byte, in colstore.Intake) (colsto
 		in.Since = at - int64(retention)
 	}
 	if s != nil {
-		done, err := s.AppendRows(lines, at, in)
+		done, err := s.AppendRowsContext(ctx, lines, at, in)
 		s.RecordIngest(done.IngestTotals(len(lines)))
 		return done, err
 	}
@@ -332,7 +405,7 @@ func (db *DB) AppendRows(index string, lines []byte, in colstore.Intake) (colsto
 	if err != nil {
 		return colstore.Appended{Unprocessed: colstore.UnprocessedLines(lines)}, err
 	}
-	done, err := s.AppendRows(rest, at, in)
+	done, err := s.AppendRowsContext(ctx, rest, at, in)
 	done.Rejected += skipped.Rejected
 	done.Expired += skipped.Expired
 	s.RecordIngest(done.IngestTotals(len(lines)))
