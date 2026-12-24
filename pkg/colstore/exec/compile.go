@@ -188,12 +188,12 @@ type sexpr struct {
 	jsonOut   int
 	shred     *shredJSONPlan
 	// lookup, lookupCol, and lookupField configure an OpLookup node.
-	lookup      *LookupTable
-	lookupCol   int
-	lookupField bool
+	lookup *LookupTable
 	// Packed small fields to avoid alignment padding on every scalar node.
-	op   Op
-	kind vec.Kind
+	lookupCol   int32
+	lookupField bool
+	op          Op
+	kind        vec.Kind
 	// kinds is the set of kinds the expression can give, a bit per kind.
 	kinds uint8
 	// ints is set for a tree of integer columns, integer literals and
@@ -1195,7 +1195,7 @@ func (q *query) scanExpr(e *Expr, depth int, readsObject bool) (*sexpr, error) {
 		s := &sexpr{
 			op:          OpLookup,
 			lookup:      e.Lookup,
-			lookupCol:   e.LookupCol,
+			lookupCol:   int32(e.LookupCol),
 			lookupField: e.LookupField,
 			strict:      true,
 			depth:       depth,

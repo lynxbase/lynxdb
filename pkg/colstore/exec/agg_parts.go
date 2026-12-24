@@ -32,7 +32,7 @@ func (x *execution) countParts(snap *colstore.Snapshot) *countedParts {
 	keyCol := e
 	if e.op == OpLookup && len(e.args) == 1 && e.lookup != nil && ap.chart == nil {
 		lt = e.lookup
-		lookupCol = e.lookupCol
+		lookupCol = int(e.lookupCol)
 		keyCol = e.args[0]
 	}
 	if keyCol.op != OpColumn || (keyCol.kind != KindAny && keyCol.kind != vec.KindString) {

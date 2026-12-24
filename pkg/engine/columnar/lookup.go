@@ -25,12 +25,31 @@ const MaxLookupRows = 100_000
 // without building 100k-row fixtures.
 var maxLookupRows = MaxLookupRows
 
+// planHasJoin reports whether n or any descendant is an *ir.Join without
+// allocating. Single-table queries short-circuit resolveLookups via this check.
+func planHasJoin(n ir.Node) bool {
+	if n == nil {
+		return false
+	}
+	if _, ok := n.(*ir.Join); ok {
+		return true
+	}
+	var buf [2]ir.Node
+	for _, in := range ir.AppendInputs(buf[:0], n) {
+		if planHasJoin(in) {
+			return true
+		}
+	}
+
+	return false
+}
+
 // resolveLookups walks root top-down tracking required output columns and
 // rewrites eligible small left joins (both PPL lookup and unique-key SQL
 // LEFT JOIN) into vectorized Compute(ir.Lookup) nodes so the outer query runs
 // on the multi-core columnar executor.
 func (r *run) resolveLookups(n ir.Node, needed map[string]bool) (ir.Node, []string, error) {
-	if r.opts.rows || n == nil {
+	if r.opts.rows || n == nil || !planHasJoin(n) {
 		return n, nil, nil
 	}
 	if err := r.ctx.Err(); err != nil {

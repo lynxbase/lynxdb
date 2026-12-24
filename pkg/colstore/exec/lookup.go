@@ -1527,7 +1527,7 @@ func (w *worker) evalLookup(e *sexpr, n int, idx []uint32) (operand, error) {
 	if n == 0 || lt == nil || lt.Entries == 0 {
 		return operand{dense: true, computed: !e.lookupField}, nil
 	}
-	colIdx := e.lookupCol
+	colIdx := int(e.lookupCol)
 	if colIdx >= 0 && colIdx >= len(lt.cols) {
 		return operand{dense: true, computed: !e.lookupField}, nil
 	}
@@ -1652,7 +1652,7 @@ func (w *worker) evalLookupFieldWithNulls(e *sexpr, n int, idx []uint32) (operan
 	vbase := len(w.vals)
 	vals := w.values(len(args))
 	defer func() { w.vals = w.vals[:vbase] }()
-	lt, colIdx := e.lookup, e.lookupCol
+	lt, colIdx := e.lookup, int(e.lookupCol)
 	buf := s.buf
 	for j := 0; j < n; j++ {
 		if j&1023 == 0 {
@@ -1720,14 +1720,14 @@ func (w *worker) evalLookupConstString(e *sexpr, src *vec.Column, dense bool, n 
 	if src.DictLen() == 0 {
 		return operand{dense: true, computed: true}
 	}
-	v := e.lookup.LookupString(e.lookupCol, src.DictValue(0))
+	v := e.lookup.LookupString(int(e.lookupCol), src.DictValue(0))
 
 	return w.constLookupOperand(&w.outs[e.slot], v, src.Rows, src.Valid, dense, n, idx)
 }
 
 func (w *worker) evalLookupConstInt(e *sexpr, src *vec.Column, dense bool, n int, idx []uint32) operand {
 	row := e.lookup.probeInt(src.Ints[0])
-	v := e.lookup.valueAt(e.lookupCol, row)
+	v := e.lookup.valueAt(int(e.lookupCol), row)
 
 	return w.constLookupOperand(&w.outs[e.slot], v, src.Rows, src.Valid, dense, n, idx)
 }
@@ -1748,7 +1748,7 @@ func (t *LookupTable) probeStringAny(b []byte) int {
 // bitmaps with zero per-row hashing.
 func (w *worker) evalLookupDictString(e *sexpr, src *vec.Column, dense bool, n int, idx []uint32) (operand, bool, error) {
 	lt := e.lookup
-	colIdx := e.lookupCol
+	colIdx := int(e.lookupCol)
 	s := &w.outs[e.slot]
 	entries := src.DictLen()
 	srcValid := src.Valid != nil
@@ -2136,7 +2136,7 @@ func buildDictValidBitmap(s *scalarOut, src *vec.Column, table []byte, outRows i
 // per-row closure dispatch.
 func (w *worker) evalLookupFlatString(e *sexpr, src *vec.Column, dense bool, n int, idx []uint32) (operand, bool) {
 	lt := e.lookup
-	colIdx := e.lookupCol
+	colIdx := int(e.lookupCol)
 	s := &w.outs[e.slot]
 	srcValid := src.Valid != nil
 	gather := idx != nil && !dense
@@ -2361,7 +2361,7 @@ func (w *worker) evalLookupFlatString(e *sexpr, src *vec.Column, dense bool, n i
 // evalLookupFlatInt evaluates a single-key int64 lookup on Flat int64 inputs.
 func (w *worker) evalLookupFlatInt(e *sexpr, src *vec.Column, dense bool, n int, idx []uint32) (operand, bool) {
 	lt := e.lookup
-	colIdx := e.lookupCol
+	colIdx := int(e.lookupCol)
 	s := &w.outs[e.slot]
 	srcValid := src.Valid != nil
 	gather := idx != nil && !dense

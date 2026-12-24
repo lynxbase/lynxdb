@@ -1925,7 +1925,7 @@ func (w *worker) byRow(e *sexpr, args []operand, n int, idx []uint32, b *builder
 // row.
 func (w *worker) value(e *sexpr, vals []Value, buf []byte) (Value, []byte) {
 	if e.op == OpLookup {
-		return e.lookup.EvalValue(e.lookupCol, vals, buf)
+		return e.lookup.EvalValue(int(e.lookupCol), vals, buf)
 	}
 	if e.op != OpFunc {
 		return scalarValue(e.op, &e.pat, vals, buf)

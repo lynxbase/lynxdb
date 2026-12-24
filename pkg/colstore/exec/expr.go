@@ -199,12 +199,10 @@ func NewReplaceSpec(pattern, replacement string, firstOnly bool) (*ReplaceSpec, 
 
 // Expr is a node of an expression tree; which fields it uses depends on Op.
 type Expr struct {
-	Op Op
 	// Path and Kind name the column of an OpColumn node. On an OpFunc
 	// node, Kind narrows the result kind when non-zero (KindAny leaves it
 	// unconstrained).
 	Path string
-	Kind vec.Kind
 	// Value is the constant of an OpLiteral node.
 	Value Value
 	// Pattern is what an OpMatch node searches for in its argument.
@@ -217,9 +215,6 @@ type Expr struct {
 	// once the nodes of one name whose arguments are the same. A node
 	// without a name is computed on its own.
 	Name string
-	// Strict is set for an OpFunc node that gives no value when any argument
-	// has none, allowing the executor to skip absent and sparse rows.
-	Strict bool
 	// Set holds the strings of an OpIn node; nothing writes to it once the
 	// node is made.
 	Set map[string]struct{}
@@ -228,22 +223,28 @@ type Expr struct {
 	Nums *NumberSet
 	// ValueSet holds the immutable set of an OpInSet node.
 	ValueSet *ValueSet
-	// Not negates membership in OpInNum and OpInSet (for non-null values).
-	Not bool
 	// Regex, Group, EmptyOnMiss, and IRText configure an OpExtract node.
-	Regex       *RegexSpec
-	Group       int
-	EmptyOnMiss bool
-	IRText      bool
+	Regex *RegexSpec
+	Group int
 	// Replace configures an OpRegexpReplace node.
 	Replace *ReplaceSpec
 	// JSON configures an OpJSONExtract node.
 	JSON *JSONSpec
 	// Lookup, LookupCol, and LookupField configure an OpLookup node.
-	Lookup      *LookupTable
-	LookupCol   int
+	Lookup    *LookupTable
+	LookupCol int
+	Args      []*Expr
+	// Packed small fields to minimize per-Expr allocation size.
+	Op   Op
+	Kind vec.Kind
+	// Strict is set for an OpFunc node that gives no value when any argument
+	// has none, allowing the executor to skip absent and sparse rows.
+	Strict bool
+	// Not negates membership in OpInNum and OpInSet (for non-null values).
+	Not         bool
+	EmptyOnMiss bool
+	IRText      bool
 	LookupField bool
-	Args        []*Expr
 }
 
 // Func computes a value from the values of its arguments in one row; an

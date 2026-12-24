@@ -901,8 +901,9 @@ func (t *translator) plan() (exec.Node, error) {
 		// Whole events: what the sort reads and what the query computed,
 		// then every other field (or only scanCols when column pruning
 		// proved a finite set of scan columns suffices).
-		names := append([]string(nil), t.assigned...)
+		names := t.assigned
 		if t.scanCols != nil {
+			names = append([]string(nil), t.assigned...)
 			for _, name := range t.scanCols {
 				if t.hidden.Hides(name) || slices.ContainsFunc(t.gone, func(g string) bool { return name == g || hasObjectPrefix(name, g) }) {
 					continue
