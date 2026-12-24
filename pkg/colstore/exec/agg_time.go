@@ -394,6 +394,9 @@ func (a *aggWorker) constantGroup() (key []byte, ok, drop bool) {
 			continue
 		}
 		e := a.plan.keys[k]
+		if w.blockHasRest && e.path != w.q.restPath {
+			return nil, false, false
+		}
 		kind, found := e.kind, 0
 		if e.kind == KindAny {
 			for ck := vec.KindBool; ck <= vec.KindVariant; ck++ {

@@ -375,6 +375,28 @@ var envBindings = []envBinding{
 			return nil
 		},
 		func(c *Config) string { return strconv.FormatBool(c.Storage.NgramFilterOn()) }},
+	{LYNXDB_STORAGE_MAX_COLUMNS, "storage.max_columns",
+		func(c *Config, v string) error {
+			n, err := strconv.Atoi(v)
+			if err != nil {
+				return err
+			}
+			c.Storage.MaxColumns = n
+
+			return nil
+		},
+		func(c *Config) string { return strconv.Itoa(c.Storage.MaxColumns) }},
+	{LYNXDB_STORAGE_FOLD_INDEXED_ATTRIBUTES, "storage.fold_indexed_attributes",
+		func(c *Config, v string) error {
+			b, err := strconv.ParseBool(v)
+			if err != nil {
+				return err
+			}
+			c.Storage.FoldIndexedAttributes = b
+
+			return nil
+		},
+		func(c *Config) string { return strconv.FormatBool(c.Storage.FoldIndexedAttributes) }},
 	{LYNXDB_STORAGE_MODE, "storage.mode",
 		func(c *Config, v string) error {
 			c.Storage.Mode = v

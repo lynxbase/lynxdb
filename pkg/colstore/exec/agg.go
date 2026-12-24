@@ -482,6 +482,9 @@ func (a *aggWorker) skipNullSeries() bool {
 // block.
 func (a *aggWorker) columnAbsent(e *sexpr) bool {
 	w := a.w
+	if w.blockHasRest && e.path != w.q.restPath && w.q.paths[e.path] != part.TimePath {
+		return false
+	}
 	if e.kind == KindAny {
 		for k := vec.KindBool; k <= vec.KindVariant; k++ {
 			if w.ref(e.path, k) != nil {
@@ -543,7 +546,7 @@ func (a *aggWorker) classifyKey(e *sexpr, p *keyPart, n int, idx []uint32, onlyV
 	p.counts, p.codes, p.dict, p.wide = p.counts[:0], nil, nil, false
 	// Rows without a value, null or missing, have the null key.
 	p.step, p.stepMul, p.stepShift, p.stepFast, p.absent = 1, 0, 0, false, tagNull
-	if e.op != OpColumn {
+	if e.op != OpColumn || (w.blockHasRest && e.path != w.q.restPath && w.q.paths[e.path] != part.TimePath) {
 		return a.classifyComputed(e, p, n, idx)
 	}
 	kind, found := e.kind, 0
@@ -1463,7 +1466,14 @@ func (a *aggWorker) feedArg(i int, t *target, n int, idx []uint32) error {
 	w := a.w
 	arg := &a.plan.args[i]
 	if ((arg.expr.op == OpLength || arg.expr.op == OpByteLength) && !arg.expr.memoize && arg.expr.parentMemo == nil) ||
-		(arg.expr.op != OpColumn && !arg.expr.ints) {
+		(arg.expr.op != OpColumn && !arg.expr.ints) ||
+		(w.blockHasRest && arg.expr.op == OpColumn && arg.expr.path != w.q.restPath && w.q.paths[arg.expr.path] != part.TimePath) {
+		if arg.picks && a.plan.timePath >= 0 {
+			var err error
+			if a.times, err = w.column(a.plan.timePath, vec.KindInt); err != nil {
+				return err
+			}
+		}
 		o, err := w.operand(arg.expr, n, idx)
 		if err != nil {
 			return err

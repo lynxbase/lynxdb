@@ -39,6 +39,9 @@ func (x *execution) countParts(snap *colstore.Snapshot) *countedParts {
 		if h.Rows == 0 || h.MinTime < q.minT || h.MaxTime > q.maxT {
 			continue
 		}
+		if h.HasRest() {
+			continue
+		}
 		var counts *part.Counts
 		if id, ok := h.PathID(q.paths[e.path]); ok {
 			if counts, ok = h.Counts(id); !ok {

@@ -64,7 +64,7 @@ func (b *Batch) object(n *node, depth int) error {
 			if gathered {
 				closeArray(c)
 			} else {
-				c.Ends = append(c.Ends, uint32(len(c.Data)))
+				c.appendEnd(len(c.Data))
 			}
 		}
 
@@ -90,6 +90,14 @@ func (b *Batch) object(n *node, depth int) error {
 				}
 				key = b.scratch
 			}
+			if b.opts.FoldIndexedAttributes {
+				var folded bool
+				if folded, err = b.tryFoldKey(n, key); err != nil {
+					return err
+				} else if folded {
+					goto afterValue
+				}
+			}
 			child = b.child(n, key, &hint)
 		}
 		b.skipSpace()
@@ -106,6 +114,7 @@ func (b *Batch) object(n *node, depth int) error {
 		if err != nil {
 			return err
 		}
+	afterValue:
 		b.skipSpace()
 		if b.pos >= len(b.src) {
 			return b.syntax("unterminated object")
@@ -124,6 +133,54 @@ func (b *Batch) object(n *node, depth int) error {
 	}
 }
 
+// tryFoldKey checks whether key under n is a numbered array segment or dotted
+// indexed path; when so, it consumes ':' and the JSON value into b.folder.
+//
+//go:noinline
+func (b *Batch) tryFoldKey(n *node, key []byte) (bool, error) {
+	var foldIdx int
+	var foldPrefix, foldSuffix []byte
+	matched := false
+	if n != b.root {
+		if idx, ok := IsCanonicalIndexBytes(key); ok {
+			matched, foldIdx = true, idx
+		}
+	}
+	if !matched {
+		prefix, idx, suffix, ok := SplitIndexedPathBytes(key)
+		if !ok {
+			return false, nil
+		}
+		foldIdx = idx
+		b.foldKey = append(b.foldKey[:0], key...)
+		foldPrefix = b.foldKey[:len(prefix)]
+		if len(suffix) > 0 {
+			foldSuffix = b.foldKey[len(key)-len(suffix):]
+		}
+	}
+	b.skipSpace()
+	if b.pos >= len(b.src) || b.src[b.pos] != ':' {
+		return false, b.syntax("expected ':' after an object key")
+	}
+	b.pos++
+	b.skipSpace()
+	var err error
+	b.foldVal, err = b.variantValue(b.foldVal[:0], 0)
+	if err != nil {
+		return false, err
+	}
+	if b.folder == nil {
+		b.folder = &IndexedFolder{}
+	}
+	if len(foldPrefix) == 0 {
+		b.folder.Add(n.path, foldIdx, "", b.foldVal)
+	} else {
+		b.folder.AddBytes(n.path, foldPrefix, foldIdx, foldSuffix, b.foldVal)
+	}
+
+	return true, nil
+}
+
 // overflow keeps a member that has no column in the row's rest object.
 func (b *Batch) overflow(parent *node, key []byte) error {
 	if b.restMark == 0 {
@@ -138,6 +195,9 @@ func (b *Batch) overflow(parent *node, key []byte) error {
 	b.rest = variant.AppendKey(b.rest, path)
 	var err error
 	b.rest, err = b.variantValue(b.rest, 0)
+	if err == nil {
+		b.restSpilledRow++
+	}
 
 	return err
 }
@@ -170,14 +230,14 @@ func (b *Batch) value(n *node, depth int) error {
 		col := b.put(n.cols, vec.KindString)
 		if escaped {
 			if col.Data, err = unescape(col.Data, s); err != nil {
-				col.Ends = append(col.Ends, uint32(len(col.Data)))
+				col.appendEnd(len(col.Data))
 
 				return b.syntax(err.Error())
 			}
 		} else {
 			col.Data = append(col.Data, s...)
 		}
-		col.Ends = append(col.Ends, uint32(len(col.Data)))
+		col.appendEnd(len(col.Data))
 
 		return nil
 	case '{', '[':
@@ -214,7 +274,7 @@ func (b *Batch) value(n *node, depth int) error {
 		case num.digits != nil:
 			col := b.put(n.cols, vec.KindVariant)
 			col.Data = variant.AppendNumber(col.Data, num.digits)
-			col.Ends = append(col.Ends, uint32(len(col.Data)))
+			col.appendEnd(len(col.Data))
 		case num.isInt:
 			col := b.put(n.cols, vec.KindInt)
 			col.Ints = append(col.Ints, num.i)
@@ -231,7 +291,7 @@ func (b *Batch) variantInto(n *node) error {
 	col := b.put(n.cols, vec.KindVariant)
 	var err error
 	col.Data, err = b.variantValue(col.Data, 0)
-	col.Ends = append(col.Ends, uint32(len(col.Data)))
+	col.appendEnd(len(col.Data))
 
 	return err
 }

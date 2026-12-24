@@ -13,6 +13,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore"
+	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
 )
 
 // Settings holds the age policy and the fixed design of an index: the
@@ -34,13 +35,15 @@ type Settings struct {
 	RetentionSize *int64
 	// MaxTimeRange overrides the server's query.max_time_range limit for scans
 	// reading this index. Nil inherits the server setting and zero disables it.
-	MaxTimeRange   *time.Duration
-	SortKey        []string
-	TimeFields     []string
-	Partition      time.Duration
-	PartDictionary *bool
-	WordIndex      *bool
-	NgramFilter    *bool
+	MaxTimeRange          *time.Duration
+	SortKey               []string
+	TimeFields            []string
+	Partition             time.Duration
+	PartDictionary        *bool
+	WordIndex             *bool
+	NgramFilter           *bool
+	MaxColumns            *int
+	FoldIndexedAttributes *bool
 }
 
 // clone keeps caller changes out of both the running policy and the
@@ -54,6 +57,8 @@ func (s Settings) clone() Settings {
 	s.PartDictionary = copySetting(s.PartDictionary)
 	s.WordIndex = copySetting(s.WordIndex)
 	s.NgramFilter = copySetting(s.NgramFilter)
+	s.MaxColumns = copySetting(s.MaxColumns)
+	s.FoldIndexedAttributes = copySetting(s.FoldIndexedAttributes)
 	return s
 }
 
@@ -119,6 +124,9 @@ func (s Settings) Validate() error {
 	if s.Partition != 0 && (s.Partition < minPartition || s.Partition > maxPartition) {
 		return fmt.Errorf("%w: partition %s is not a span from 1m to 366d", ErrSettings, s.Partition)
 	}
+	if s.MaxColumns != nil && (*s.MaxColumns < shred.MinColumns || *s.MaxColumns > shred.MaxAllowedColumns) {
+		return fmt.Errorf("%w: max_columns %d must be between %d and %d", ErrSettings, *s.MaxColumns, shred.MinColumns, shred.MaxAllowedColumns)
+	}
 
 	return nil
 }
@@ -165,6 +173,12 @@ func (s Settings) fill(defaults Settings) Settings {
 	if s.NgramFilter == nil {
 		s.NgramFilter = defaults.NgramFilter
 	}
+	if s.MaxColumns == nil {
+		s.MaxColumns = defaults.MaxColumns
+	}
+	if s.FoldIndexedAttributes == nil {
+		s.FoldIndexedAttributes = defaults.FoldIndexedAttributes
+	}
 
 	return s
 }
@@ -192,6 +206,10 @@ func (want Settings) conflict(has Settings) string {
 		return fmt.Sprintf("word_index %t, not %t", has.wordIndex(), *want.WordIndex)
 	case want.NgramFilter != nil && *want.NgramFilter != has.ngramFilter():
 		return fmt.Sprintf("ngram_filter %t, not %t", has.ngramFilter(), *want.NgramFilter)
+	case want.MaxColumns != nil && *want.MaxColumns != has.EffectiveMaxColumns():
+		return fmt.Sprintf("max_columns %d, not %d", has.EffectiveMaxColumns(), *want.MaxColumns)
+	case want.FoldIndexedAttributes != nil && *want.FoldIndexedAttributes != has.foldIndexedAttributes():
+		return fmt.Sprintf("fold_indexed_attributes %t, not %t", has.foldIndexedAttributes(), *want.FoldIndexedAttributes)
 	}
 
 	return ""
@@ -224,12 +242,34 @@ func (s Settings) wordIndex() bool { return s.WordIndex == nil || *s.WordIndex }
 // settings that leave it unset do.
 func (s Settings) ngramFilter() bool { return s.NgramFilter == nil || *s.NgramFilter }
 
+// EffectiveMaxColumns returns the per-batch column limit of s, defaulting to
+// shred.DefaultMaxColumns when unset.
+func (s Settings) EffectiveMaxColumns() int {
+	if s.MaxColumns != nil && *s.MaxColumns > 0 {
+		return *s.MaxColumns
+	}
+
+	return shred.DefaultMaxColumns
+}
+
+func (s Settings) foldIndexedAttributes() bool {
+	return s.FoldIndexedAttributes != nil && *s.FoldIndexedAttributes
+}
+
 // storeSettings returns the settings that store options give an index.
 func storeSettings(o colstore.StoreOptions) Settings {
 	wordIndex := !o.Part.NoWordIndex
 	ngramFilter := !o.Part.NoNgramFilter
 	s := Settings{SortKey: slices.Clone(o.SortKey), Partition: max(o.Partition, 0), PartDictionary: &o.Part.Dictionary,
 		WordIndex: &wordIndex, NgramFilter: &ngramFilter}
+	if o.MaxColumns > 0 && o.MaxColumns != shred.DefaultMaxColumns {
+		mc := o.MaxColumns
+		s.MaxColumns = &mc
+	}
+	if o.FoldIndexedAttributes {
+		on := true
+		s.FoldIndexedAttributes = &on
+	}
 	if o.TimeField != "" {
 		s.TimeFields = append(s.TimeFields, o.TimeField)
 	}
@@ -248,6 +288,12 @@ func storeSettings(o colstore.StoreOptions) Settings {
 func (s Settings) options(base colstore.StoreOptions) colstore.StoreOptions {
 	base.SortKey, base.TimeField, base.TimeFields, base.Partition = s.SortKey, "", s.TimeFields, s.Partition
 	base.Part.Dictionary, base.Part.NoWordIndex, base.Part.NoNgramFilter = s.partDictionary(), !s.wordIndex(), !s.ngramFilter()
+	if s.MaxColumns != nil {
+		base.MaxColumns = *s.MaxColumns
+	}
+	if s.FoldIndexedAttributes != nil {
+		base.FoldIndexedAttributes = *s.FoldIndexedAttributes
+	}
 
 	return base
 }
@@ -257,16 +303,18 @@ func (s Settings) options(base colstore.StoreOptions) colstore.StoreOptions {
 // without word_index or ngram_filter that of an index with lists of words
 // and n-gram filters, as those made before the settings have.
 type settingsFile struct {
-	IndexID        string   `json:"index_id,omitempty"`
-	Retention      *string  `json:"retention,omitempty"`
-	RetentionSize  *int64   `json:"retention_size,omitempty"`
-	MaxTimeRange   *string  `json:"max_time_range,omitempty"`
-	SortKey        []string `json:"sort_key"`
-	TimeFields     []string `json:"time_fields"`
-	Partition      string   `json:"partition"`
-	PartDictionary bool     `json:"part_dictionary"`
-	WordIndex      *bool    `json:"word_index,omitempty"`
-	NgramFilter    *bool    `json:"ngram_filter,omitempty"`
+	IndexID               string   `json:"index_id,omitempty"`
+	Retention             *string  `json:"retention,omitempty"`
+	RetentionSize         *int64   `json:"retention_size,omitempty"`
+	MaxTimeRange          *string  `json:"max_time_range,omitempty"`
+	SortKey               []string `json:"sort_key"`
+	TimeFields            []string `json:"time_fields"`
+	Partition             string   `json:"partition"`
+	PartDictionary        bool     `json:"part_dictionary"`
+	WordIndex             *bool    `json:"word_index,omitempty"`
+	NgramFilter           *bool    `json:"ngram_filter,omitempty"`
+	MaxColumns            *int     `json:"max_columns,omitempty"`
+	FoldIndexedAttributes *bool    `json:"fold_indexed_attributes,omitempty"`
 }
 
 func decodeSettingsJSON(data []byte) (Settings, error) {
@@ -280,11 +328,14 @@ func decodeSettingsJSON(data []byte) (Settings, error) {
 	}
 	wordIndex := f.WordIndex == nil || *f.WordIndex
 	ngramFilter := f.NgramFilter == nil || *f.NgramFilter
+	if f.MaxColumns != nil && (*f.MaxColumns < shred.MinColumns || *f.MaxColumns > shred.MaxAllowedColumns) {
+		return Settings{}, fmt.Errorf("%s: invalid max_columns %d", settingsName, *f.MaxColumns)
+	}
 	if f.RetentionSize != nil && *f.RetentionSize < 0 {
 		return Settings{}, fmt.Errorf("%s: negative retention_size", settingsName)
 	}
 	s := Settings{IndexID: f.IndexID, RetentionSize: f.RetentionSize, SortKey: f.SortKey, TimeFields: f.TimeFields, Partition: partition, PartDictionary: &f.PartDictionary,
-		WordIndex: &wordIndex, NgramFilter: &ngramFilter}
+		WordIndex: &wordIndex, NgramFilter: &ngramFilter, MaxColumns: f.MaxColumns, FoldIndexedAttributes: f.FoldIndexedAttributes}
 	if f.Retention != nil {
 		d, err := time.ParseDuration(*f.Retention)
 		if err != nil || d < 0 {
@@ -317,6 +368,7 @@ func encodeSettingsJSON(s Settings) ([]byte, error) {
 		RetentionSize: s.RetentionSize,
 		SortKey:       s.SortKey, TimeFields: s.TimeFields, Partition: s.Partition.String(),
 		PartDictionary: s.partDictionary(), WordIndex: &wordIndex, NgramFilter: &ngramFilter,
+		MaxColumns: s.MaxColumns, FoldIndexedAttributes: s.FoldIndexedAttributes,
 	}
 	if s.Retention != nil {
 		span := s.Retention.String()

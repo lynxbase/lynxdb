@@ -6,6 +6,7 @@ import (
 	"math/bits"
 	"unsafe"
 
+	"github.com/lynxbase/lynxdb/pkg/colstore/part"
 	"github.com/lynxbase/lynxdb/pkg/vec"
 )
 
@@ -869,17 +870,25 @@ func (w *worker) kindOperand(e *sexpr) (operand, error) {
 	codes := s.codes
 	clear(codes)
 	mark := func(path int, kind, code uint8) error {
-		if !w.has(path, vec.Kind(kind)) {
-			return nil
-		}
 		var valid vec.Bitmap
-		switch {
-		case w.shared != nil:
-			valid = w.sharedColumn(path, vec.Kind(kind)).Valid
-		case w.ref(path, vec.Kind(kind)).Count < rows:
-			var err error
-			if valid, err = w.presence(path, vec.Kind(kind)); err != nil {
+		if w.blockHasRest && path != w.q.restPath && w.q.paths[path] != part.TimePath {
+			c, err := w.column(path, vec.Kind(kind))
+			if err != nil || c == nil {
 				return err
+			}
+			valid = c.Valid
+		} else {
+			if !w.has(path, vec.Kind(kind)) {
+				return nil
+			}
+			switch {
+			case w.shared != nil:
+				valid = w.sharedColumn(path, vec.Kind(kind)).Valid
+			case w.ref(path, vec.Kind(kind)).Count < rows:
+				var err error
+				if valid, err = w.presence(path, vec.Kind(kind)); err != nil {
+					return err
+				}
 			}
 		}
 		if valid == nil {

@@ -237,7 +237,7 @@ func (w *Writer) appendTimed(c *shred.Column, times []int64) bool {
 			s.self, s.allowed = i, w.timedRefs[i].parent
 		}
 	}
-	all, allBytes := n, c.Ends[n-1]
+	all, allBytes := n, c.End(n-1)
 	c = s.distinct(c)
 	s.values, n = c, c.Count
 	if !s.promising(c, times, w.timedRefs) {
@@ -291,8 +291,8 @@ func (w *Writer) appendTimed(c *shred.Column, times []int64) bool {
 		if _, ok := canonicalDigits(s.frac); ok {
 			// Canonical stamps differ in length; the reader takes the
 			// bytes of all values and of the kept ones from here.
-			w.block = binary.AppendUvarint(w.block, uint64(allBytes))
-			w.block = binary.AppendUvarint(w.block, uint64(c.Ends[n-1]))
+			w.block = binary.AppendUvarint(w.block, allBytes)
+			w.block = binary.AppendUvarint(w.block, c.End(n-1))
 		}
 	} else {
 		w.block = binary.AppendUvarint(w.block, uint64(s.stride))

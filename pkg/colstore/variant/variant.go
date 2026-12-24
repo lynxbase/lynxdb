@@ -10,6 +10,8 @@ import (
 	"math"
 	"strconv"
 	"unicode/utf8"
+
+	"github.com/lynxbase/lynxdb/pkg/vec"
 )
 
 const (
@@ -349,6 +351,128 @@ func forEachString(v []byte, fn func(s []byte), depth int) []byte {
 		}
 
 		return rest
+	}
+
+	return nil
+}
+
+// KindOfTag maps a binary variant value tag byte to its columnar vec.Kind.
+func KindOfTag(tag byte) vec.Kind {
+	switch tag {
+	case tagNull:
+		return vec.KindNull
+	case tagFalse, tagTrue:
+		return vec.KindBool
+	case tagInt:
+		return vec.KindInt
+	case tagFloat:
+		return vec.KindFloat
+	case tagString:
+		return vec.KindString
+	default:
+		return vec.KindVariant
+	}
+}
+
+// ForEachObjectKey calls fn for every member key of a top-level variant object
+// v, flattening nested variant objects with '.' separators (matching shred's
+// dotted path convention). Iteration stops early if fn returns false.
+func ForEachObjectKey(v []byte, fn func(path []byte, tag byte) bool) {
+	if len(v) < 5 || v[0] != tagObject {
+		return
+	}
+	var prefixBuf [256]byte
+	forEachObjectKey(v, prefixBuf[:0], fn, 0)
+}
+
+func forEachObjectKey(v []byte, prefix []byte, fn func(path []byte, tag byte) bool, depth int) bool {
+	if len(v) < 5 || v[0] != tagObject || depth > maxDepth {
+		return true
+	}
+	size := int(binary.LittleEndian.Uint32(v[1:5]))
+	if size > len(v)-5 {
+		return true
+	}
+	body := v[5 : 5+size]
+	for len(body) > 0 {
+		u, n := binary.Uvarint(body)
+		if n <= 0 || u > uint64(len(body)-n) {
+			return true
+		}
+		key := body[n : n+int(u)]
+		valStart := body[n+int(u):]
+		if len(valStart) == 0 {
+			return true
+		}
+		tag := valStart[0]
+		next := skipValue(valStart)
+		if next == nil {
+			return true
+		}
+		valSlice := valStart[:len(valStart)-len(next)]
+		var full []byte
+		if len(prefix) == 0 {
+			full = key
+		} else {
+			full = append(prefix, '.')
+			full = append(full, key...)
+		}
+		if tag == tagObject {
+			// Empty object is a leaf variant; non-empty nested object recurses.
+			if len(valSlice) >= 5 && binary.LittleEndian.Uint32(valSlice[1:5]) > 0 {
+				if !forEachObjectKey(valSlice, full, fn, depth+1) {
+					return false
+				}
+			} else if !fn(full, tag) {
+				return false
+			}
+		} else if !fn(full, tag) {
+			return false
+		}
+		body = next
+	}
+
+	return true
+}
+
+func skipValue(v []byte) []byte {
+	if len(v) == 0 {
+		return nil
+	}
+	tag, rest := v[0], v[1:]
+	switch tag {
+	case tagNull, tagFalse, tagTrue:
+		return rest
+	case tagInt:
+		_, n := binary.Uvarint(rest)
+		if n <= 0 {
+			return nil
+		}
+
+		return rest[n:]
+	case tagFloat:
+		if len(rest) < 8 {
+			return nil
+		}
+
+		return rest[8:]
+	case tagString, tagNumber:
+		u, n := binary.Uvarint(rest)
+		if n <= 0 || u > uint64(len(rest)-n) {
+			return nil
+		}
+
+		return rest[n+int(u):]
+	case tagArray, tagObject:
+		if len(rest) < 4 {
+			return nil
+		}
+		size := int(binary.LittleEndian.Uint32(rest))
+		if size > len(rest)-4 {
+			return nil
+		}
+
+		return rest[4+size:]
 	}
 
 	return nil

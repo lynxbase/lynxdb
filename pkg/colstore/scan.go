@@ -165,19 +165,24 @@ const unprobed = anyColumn - 1
 // holds, for want of its path or of its value.
 const unheld = anyColumn - 2
 
+// restOnly stands for a path absent from a part's native columns whose values
+// may still live in the part's _rest overflow variant column.
+const restOnly = anyColumn - 3
+
 // decideCounted settles the token sets of a part whose value the part
 // counts at the path: the part holds no matching row when it lacks the
 // value, and its filters are not probed for a value held by at least one
 // row per block, which lies in most blocks. It reports whether the part may
 // hold matching rows.
 func decideCounted(ids []uint32, p *part.Part, sets []ColumnTokens) bool {
+	hasRest := p.HasRest()
 	for k := range sets {
-		if ids[k] >= unheld {
+		if ids[k] >= restOnly {
 			continue
 		}
 		counts, ok := p.Counts(ids[k])
 		if !ok || (sets[k].Value == nil && sets[k].Match == nil) {
-			if !sets[k].hasProbe() {
+			if !sets[k].hasProbe() && !hasRest {
 				ids[k] = unprobed
 			}
 			continue
@@ -185,9 +190,12 @@ func decideCounted(ids []uint32, p *part.Part, sets []ColumnTokens) bool {
 		if sets[k].Value != nil {
 			i := slices.IndexFunc(counts.Values, func(v []byte) bool { return bytes.Equal(v, sets[k].Value) })
 			if i < 0 {
+				if hasRest {
+					continue
+				}
 				return false
 			}
-			if counts.Rows[i] >= uint64(p.NumBlocks()) {
+			if !hasRest && counts.Rows[i] >= uint64(p.NumBlocks()) {
 				ids[k] = unprobed
 			}
 			continue
@@ -200,9 +208,12 @@ func decideCounted(ids []uint32, p *part.Part, sets []ColumnTokens) bool {
 			}
 		}
 		if !matched {
+			if hasRest {
+				continue
+			}
 			return false
 		}
-		if !sets[k].hasProbe() {
+		if !sets[k].hasProbe() && !hasRest {
 			ids[k] = unprobed
 		}
 	}
@@ -214,23 +225,26 @@ func decideCounted(ids []uint32, p *part.Part, sets []ColumnTokens) bool {
 const anyColumn = ^uint32(0)
 
 // resolveSetPath returns the path id of set in p, unprobed when AnyKind must
-// leave p unpruned due to shredded sub-objects or _rest, or ok=false when p
-// lacks the required path.
+// leave p unpruned due to shredded sub-objects or _rest, restOnly when set.Path
+// is absent from p but p carries _rest, or ok=false when p lacks the path.
 func resolveSetPath(p *part.Part, set *ColumnTokens) (uint32, bool) {
 	if set.Path == "" {
 		return anyColumn, true
 	}
 	if set.AnyKind {
-		if p.HasObject(set.Path) {
-			return unprobed, true
-		}
-		if _, hasRest := p.PathID(shred.RestPath); hasRest {
+		if p.HasObject(set.Path) || p.HasRest() {
 			return unprobed, true
 		}
 	}
 	id, ok := p.PathID(set.Path)
+	if ok {
+		return id, true
+	}
+	if set.Path != shred.RestPath && p.HasRest() {
+		return restOnly, true
+	}
 
-	return id, ok
+	return 0, false
 }
 
 // resolveTokens appends the path id that each set has in p and reports
@@ -247,12 +261,40 @@ func resolveTokens(dst []uint32, p *part.Part, sets []ColumnTokens) ([]uint32, b
 	return dst, true
 }
 
+// mayContainRestSet probes block i's _rest (KindVariant) token/ngram filter so
+// blocks whose _rest values cannot satisfy set are still pruned.
+func mayContainRestSet(ctx context.Context, fc *part.FilterCursor, p *part.Part, i int, restID uint32, set *ColumnTokens) (bool, error) {
+	if set.Numbered {
+		return p.HasColumnKindContext(ctx, i, restID, vec.KindVariant)
+	}
+	if set.Any {
+		if len(set.Hashes) > 0 {
+			return fc.MayContainAnyTokenIn(i, restID, vec.KindVariant, set.Hashes)
+		}
+
+		return p.HasColumnKindContext(ctx, i, restID, vec.KindVariant)
+	}
+	if set.hasProbe() {
+		return fc.MayContainProbeIn(i, restID, vec.KindVariant, set.filterProbe())
+	}
+
+	return p.HasColumnKindContext(ctx, i, restID, vec.KindVariant)
+}
+
 // mayContainSet reports whether the strings of the column of block i of p
 // with the path id, or of any one column, may satisfy set (including numeric
 // columns when set.Numbered is set).
 func mayContainSet(ctx context.Context, fc *part.FilterCursor, p *part.Part, i int, id uint32, set *ColumnTokens) (bool, error) {
 	if id == unprobed {
 		return true, nil
+	}
+	if id == restOnly {
+		restID, ok := p.RestPathID()
+		if !ok {
+			return false, nil
+		}
+
+		return mayContainRestSet(ctx, fc, p, i, restID, set)
 	}
 	if set.Numbered {
 		if may, err := fc.MayContainNumber(i, set.Number); may || err != nil {
@@ -268,22 +310,36 @@ func mayContainSet(ctx context.Context, fc *part.FilterCursor, p *part.Part, i i
 		if id == anyColumn {
 			return fc.MayContainAnyToken(i, set.Hashes)
 		}
+		may, err := fc.MayContainAnyTokenIn(i, id, vec.KindString, set.Hashes)
+		if may || err != nil || !p.HasRest() || set.Path == shred.RestPath {
+			return may, err
+		}
+		restID, _ := p.RestPathID()
 
-		return fc.MayContainAnyTokenIn(i, id, vec.KindString, set.Hashes)
+		return mayContainRestSet(ctx, fc, p, i, restID, set)
 	}
 	fp := set.filterProbe()
 	if id == anyColumn {
 		return fc.MayContainProbe(i, fp)
 	}
 	may, err := fc.MayContainProbeIn(i, id, vec.KindString, fp)
-	if may || err != nil || !set.AnyKind {
+	if may || err != nil {
 		return may, err
 	}
-	if _, counted := p.Counts(id); counted {
-		return false, nil
+	if set.AnyKind {
+		if _, counted := p.Counts(id); !counted {
+			if may, err = p.HasColumnKindContext(ctx, i, id, vec.KindVariant); may || err != nil {
+				return may, err
+			}
+		}
+	}
+	if p.HasRest() && set.Path != shred.RestPath {
+		restID, _ := p.RestPathID()
+
+		return mayContainRestSet(ctx, fc, p, i, restID, set)
 	}
 
-	return p.HasColumnKindContext(ctx, i, id, vec.KindVariant)
+	return false, nil
 }
 
 // resolveTests appends the path id of every leaf of the tests, in the order
@@ -1512,6 +1568,9 @@ type SampleStats struct {
 }
 
 func partCountedRowsCap(p *part.Part, sets []ColumnTokens) (uint64, bool) {
+	if p.HasRest() {
+		return 0, false
+	}
 	capRows := uint64(math.MaxUint64)
 	bounded := false
 	for k := range sets {
