@@ -3,6 +3,7 @@ package database
 import (
 	"errors"
 	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore"
@@ -30,6 +31,9 @@ func (db *DB) noteFull(err error) {
 	if db.pressure.Swap(&pressure{writeFailed: true}) == nil {
 		db.log.Warn("ingest paused after disk full", "error", err)
 	}
+	if db.tierManager != nil && !db.coldLowSpace.Load() && !db.core.HasUnavailableColdVolume() {
+		db.tierManager.TriggerEmergencyOffload()
+	}
 }
 
 func (db *DB) watchSpace() {
@@ -46,18 +50,70 @@ func (db *DB) watchSpace() {
 	}
 }
 
+func (db *DB) sampleFreeSpace(dir string) (uint64, error) {
+	if db.freeSpaceFn != nil {
+		return db.freeSpaceFn(dir)
+	}
+	return freeSpace(dir)
+}
+
 // FreeSpace samples the bytes available to this process on the index volume.
 // A metrics scrape must not change the admission decision.
 func (db *DB) FreeSpace() (uint64, error) {
-	return freeSpace(db.core.Dir())
+	return db.sampleFreeSpace(db.core.Dir())
+}
+
+// ColdLocalDir returns the configured second local volume path, or empty when disabled.
+func (db *DB) ColdLocalDir() string {
+	return db.cfg.ColdLocalDir
+}
+
+// ColdFreeSpace samples the bytes available to this process on cold_local_dir.
+func (db *DB) ColdFreeSpace() (uint64, error) {
+	if db.cfg.ColdLocalDir == "" {
+		return 0, colstore.ErrColdVolumeNotConfigured
+	}
+	return db.sampleFreeSpace(nearestExistingDir(db.cfg.ColdLocalDir))
+}
+
+func nearestExistingDir(path string) string {
+	cur := filepath.Clean(path)
+	for {
+		if _, err := os.Stat(cur); err == nil {
+			return cur
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return path
+		}
+		cur = parent
+	}
 }
 
 // Admission and health probes never wait for a disk operation.
 // A concurrent failed write replaces p so a sample taken before the
 // failure cannot reopen admission.
 func (db *DB) checkSpace() {
-	p := db.pressure.Load()
 	minFree := db.cfg.MinFreeSpace
+	// Check cold volume first when configured so emergency offload knows
+	// whether cold_local_dir has headroom above min_free_space.
+	if db.cfg.ColdLocalDir != "" && (minFree > 0 || db.coldLowSpace.Load()) && !db.core.HasUnavailableColdVolume() {
+		coldFree, cerr := db.ColdFreeSpace()
+		db.coldSpaceUnk.Store(cerr != nil)
+		if cerr == nil {
+			if coldFree < uint64(minFree) || coldFree == 0 {
+				if db.coldLowSpace.CompareAndSwap(false, true) {
+					db.log.Warn("cold local volume low on disk space; pausing tiering moves",
+						"cold_local_dir", db.cfg.ColdLocalDir, "free_bytes", coldFree, "min_free_space", minFree)
+				}
+			} else if db.coldLowSpace.CompareAndSwap(true, false) {
+				db.log.Info("cold local volume space recovered; resuming tiering moves",
+					"cold_local_dir", db.cfg.ColdLocalDir, "free_bytes", coldFree)
+			}
+		}
+	}
+
+	p := db.pressure.Load()
 	if p == nil && minFree <= 0 {
 		return
 	}
@@ -69,6 +125,9 @@ func (db *DB) checkSpace() {
 	if free < uint64(minFree) || free == 0 {
 		if p == nil && db.pressure.CompareAndSwap(nil, &pressure{}) {
 			db.log.Warn("ingest paused for low disk space", "free_bytes", free, "min_free_space", minFree)
+		}
+		if db.tierManager != nil && !db.coldLowSpace.Load() && !db.core.HasUnavailableColdVolume() {
+			db.tierManager.TriggerEmergencyOffload()
 		}
 		return
 	}
