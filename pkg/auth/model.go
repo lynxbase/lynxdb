@@ -70,21 +70,24 @@ type APIKey struct {
 	// MaxConcurrent is an optional strict per-key concurrent query cap.
 	// Zero inherits the server default (query.max_concurrent_per_key).
 	MaxConcurrent int `json:"max_concurrent,omitempty"`
+	// Indexes optionally restricts which indexes this key may read and/or write.
+	Indexes IndexAccess `json:"indexes,omitempty"`
 }
 
 // KeyInfo is the public representation of an API key (no hash, no token).
 // Used in key listings and similar responses.
 type KeyInfo struct {
-	ID            string    `json:"id"`
-	Name          string    `json:"name"`
-	Prefix        string    `json:"prefix"`
-	Scope         Scope     `json:"scope"`
-	Description   string    `json:"description,omitempty"`
-	ExpiresAt     time.Time `json:"expires_at,omitempty"`
-	IsRoot        bool      `json:"is_root"`
-	MaxConcurrent int       `json:"max_concurrent,omitempty"`
-	CreatedAt     time.Time `json:"created_at"`
-	LastUsedAt    time.Time `json:"last_used_at,omitempty"`
+	ID            string      `json:"id"`
+	Name          string      `json:"name"`
+	Prefix        string      `json:"prefix"`
+	Scope         Scope       `json:"scope"`
+	Description   string      `json:"description,omitempty"`
+	ExpiresAt     time.Time   `json:"expires_at,omitempty"`
+	IsRoot        bool        `json:"is_root"`
+	MaxConcurrent int         `json:"max_concurrent,omitempty"`
+	Indexes       IndexAccess `json:"indexes,omitempty"`
+	CreatedAt     time.Time   `json:"created_at"`
+	LastUsedAt    time.Time   `json:"last_used_at,omitempty"`
 }
 
 // Allows reports whether the key may perform operations of the given scope.
@@ -111,6 +114,7 @@ type CreateKeyOpts struct {
 	Description   string
 	ExpiresAt     time.Time // Zero value means never expires.
 	MaxConcurrent int       // Zero inherits the server default.
+	Indexes       IndexAccess
 }
 
 // UpdateKeyOpts configures mutable API key fields. Nil fields are left unchanged.
@@ -129,6 +133,7 @@ func (k *APIKey) Info() KeyInfo {
 		ExpiresAt:     k.ExpiresAt,
 		IsRoot:        k.IsRoot,
 		MaxConcurrent: k.MaxConcurrent,
+		Indexes:       k.Indexes.Clone(),
 		CreatedAt:     k.CreatedAt,
 		LastUsedAt:    k.LastUsedAt,
 	}

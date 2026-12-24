@@ -50,12 +50,35 @@ type keyQuota struct {
 	name          string
 }
 
-// storedKey is a key with its digest decoded and its last use updated
-// without the write lock.
+// storedKey is a key with its digest decoded, its immutable Principal
+// pre-built with compiled index matchers, and its last use updated without the
+// write lock.
 type storedKey struct {
 	APIKey
-	digest   [sha256.Size]byte
-	lastUsed atomic.Int64 // Unix nanoseconds; zero means never used.
+	digest    [sha256.Size]byte
+	principal *Principal
+	lastUsed  atomic.Int64 // Unix nanoseconds; zero means never used.
+}
+
+func buildStoredPrincipal(rec *APIKey) *Principal {
+	p := &Principal{
+		ID:      rec.ID,
+		Subject: rec.Name,
+		Scopes:  []Scope{rec.Scope},
+		Indexes: rec.Indexes.Clone(),
+		IsRoot:  rec.IsRoot,
+		matcher: compileIndexAccess(rec.Indexes),
+	}
+	p.canReadFn = p.CanReadIndex
+	return p
+}
+
+// hashToken hashes a fixed-length API key token into a SHA-256 digest without
+// heap-allocating a []byte copy of the string.
+func hashToken(token string) [sha256.Size]byte {
+	var buf [tokenLen]byte
+	n := copy(buf[:], token)
+	return sha256.Sum256(buf[:n])
 }
 
 func (k *storedKey) info() KeyInfo {
@@ -136,6 +159,10 @@ func loadKey(rec APIKey) (*storedKey, error) {
 	if rec.MaxConcurrent < 0 {
 		return nil, fmt.Errorf("key %q: %w", rec.ID, ErrInvalidMaxConcurrent)
 	}
+	if err := ValidateIndexAccess(rec.Indexes); err != nil {
+		return nil, fmt.Errorf("key %q: %w", rec.ID, err)
+	}
+	rec.Indexes = rec.Indexes.Clone()
 	k := &storedKey{APIKey: rec}
 	if len(rec.SHA256) != hex.EncodedLen(sha256.Size) {
 		return nil, fmt.Errorf("key %q: invalid sha256 digest", rec.ID)
@@ -147,6 +174,7 @@ func loadKey(rec APIKey) (*storedKey, error) {
 		k.lastUsed.Store(rec.LastUsedAt.UnixNano())
 	}
 	k.LastUsedAt = time.Time{}
+	k.principal = buildStoredPrincipal(&k.APIKey)
 
 	return k, nil
 }
@@ -180,6 +208,9 @@ func (ks *KeyStore) CreateKeyWithOpts(opts CreateKeyOpts) (*CreatedKey, error) {
 	if opts.MaxConcurrent < 0 {
 		return nil, fmt.Errorf("auth.CreateKey: %w", ErrInvalidMaxConcurrent)
 	}
+	if err := ValidateIndexAccess(opts.Indexes); err != nil {
+		return nil, fmt.Errorf("auth.CreateKey: %w", err)
+	}
 	scope := opts.Scope
 	if scope == "" {
 		scope = ScopeFull
@@ -191,6 +222,8 @@ func (ks *KeyStore) CreateKeyWithOpts(opts CreateKeyOpts) (*CreatedKey, error) {
 	k.Description = opts.Description
 	k.ExpiresAt = opts.ExpiresAt
 	k.MaxConcurrent = opts.MaxConcurrent
+	k.Indexes = opts.Indexes.Clone()
+	k.principal = buildStoredPrincipal(&k.APIKey)
 
 	ks.mu.Lock()
 	defer ks.mu.Unlock()
@@ -207,6 +240,71 @@ func (ks *KeyStore) CreateKeyWithOpts(opts CreateKeyOpts) (*CreatedKey, error) {
 		Token:           token,
 		APIKeyComposite: k.ID + ":" + token,
 	}, nil
+}
+
+// ImportRootKey stores a pre-supplied root API key token (lynx_rk_...) as a
+// root key without generating a new one. If an identical key is already stored,
+// its KeyInfo is returned without rewriting keys.json. Returns ErrKeyIDConflict
+// when the token's key ID already exists with a different secret.
+func (ks *KeyStore) ImportRootKey(name, token string) (*KeyInfo, error) {
+	id, ok := ValidateRootToken(token)
+	if !ok {
+		return nil, fmt.Errorf("auth.ImportRootKey: %w", ErrInvalidRootKey)
+	}
+	if name == "" {
+		name = "root"
+	}
+	digest := hashToken(token)
+	k := &storedKey{
+		APIKey: APIKey{
+			ID:        id,
+			SHA256:    hex.EncodeToString(digest[:]),
+			Name:      name,
+			Scope:     ScopeFull,
+			CreatedAt: time.Now().UTC(),
+			IsRoot:    true,
+		},
+		digest: digest,
+	}
+	k.principal = buildStoredPrincipal(&k.APIKey)
+
+	ks.mu.Lock()
+	defer ks.mu.Unlock()
+
+	if existing := ks.byID[id]; existing != nil {
+		if subtle.ConstantTimeCompare(digest[:], existing.digest[:]) == 1 {
+			info := existing.info()
+			return &info, nil
+		}
+		return nil, fmt.Errorf("auth.ImportRootKey: %w", ErrKeyIDConflict)
+	}
+	if err := ks.replaceLocked(append(slices.Clip(ks.keys), k)); err != nil {
+		return nil, fmt.Errorf("auth.ImportRootKey: %w", err)
+	}
+	info := k.info()
+	return &info, nil
+}
+
+// MatchesToken reports whether token matches an already-stored key (matched)
+// or shares an ID with a stored key whose secret differs (idConflict).
+func (ks *KeyStore) MatchesToken(token string) (matched, idConflict bool) {
+	id, ok := KeyIDFromToken(token)
+	if !ok {
+		return false, false
+	}
+	digest := hashToken(token)
+
+	ks.mu.RLock()
+	defer ks.mu.RUnlock()
+
+	existing := ks.byID[id]
+	if existing == nil {
+		return false, false
+	}
+	if subtle.ConstantTimeCompare(digest[:], existing.digest[:]) == 1 {
+		return true, false
+	}
+	return false, true
 }
 
 // newKey generates a key and its token.
@@ -227,9 +325,10 @@ func newKey(name string, isRoot bool, scope Scope) (*storedKey, string, error) {
 			CreatedAt: time.Now().UTC(),
 			IsRoot:    isRoot,
 		},
-		digest: sha256.Sum256([]byte(token)),
+		digest: hashToken(token),
 	}
 	k.SHA256 = hex.EncodeToString(k.digest[:])
+	k.principal = buildStoredPrincipal(&k.APIKey)
 
 	return k, token, nil
 }
@@ -241,7 +340,7 @@ func (ks *KeyStore) Verify(token string) *KeyInfo {
 	if !ok {
 		return nil
 	}
-	digest := sha256.Sum256([]byte(token))
+	digest := hashToken(token)
 
 	ks.mu.RLock()
 	defer ks.mu.RUnlock()
@@ -261,6 +360,36 @@ func (ks *KeyStore) Verify(token string) *KeyInfo {
 	info := k.info()
 
 	return &info
+}
+
+// VerifyPrincipal verifies token and returns the key's immutable pre-built
+// Principal (including pre-compiled index matchers) without heap allocation.
+func (ks *KeyStore) VerifyPrincipal(token string) *Principal {
+	id, ok := KeyIDFromToken(token)
+	if !ok {
+		return nil
+	}
+	digest := hashToken(token)
+
+	ks.mu.RLock()
+	k := ks.byID[id]
+	if k == nil || subtle.ConstantTimeCompare(digest[:], k.digest[:]) != 1 {
+		ks.mu.RUnlock()
+		return nil
+	}
+	now := time.Now()
+	if !k.ExpiresAt.IsZero() && now.After(k.ExpiresAt) {
+		ks.mu.RUnlock()
+		return nil
+	}
+	k.lastUsed.Store(now.UnixNano())
+	if !ks.dirty.Swap(true) && !ks.closed {
+		time.AfterFunc(lastUsedFlushInterval, ks.flushLastUsed)
+	}
+	p := k.principal
+	ks.mu.RUnlock()
+
+	return p
 }
 
 // flushLastUsed writes the last use of the keys, unless the store is closed.
@@ -332,8 +461,9 @@ func (ks *KeyStore) UpdateKey(id string, opts UpdateKeyOpts) (*KeyInfo, error) {
 
 	old := ks.keys[idx]
 	updated := &storedKey{
-		APIKey: old.APIKey,
-		digest: old.digest,
+		APIKey:    old.APIKey,
+		digest:    old.digest,
+		principal: old.principal,
 	}
 	updated.lastUsed.Store(old.lastUsed.Load())
 	if opts.MaxConcurrent != nil {
@@ -482,6 +612,13 @@ func writeKeys(path string, keys []*storedKey) error {
 		_ = os.Remove(tmpName)
 
 		return fmt.Errorf("write temp: %w", err)
+	}
+
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+
+		return fmt.Errorf("sync temp: %w", err)
 	}
 
 	if err := tmp.Close(); err != nil {
