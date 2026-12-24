@@ -110,6 +110,15 @@
 #     s3_endpoint: ""                # Optional custom endpoint (e.g. S3 Express One Zone AZ endpoint)
 #     s3_region: ""                  # Optional AWS region for the WAL S3 bucket
 #     s3_prefix: ""                  # Optional key prefix ahead of _wal/
+#   load:
+#     allowed_s3_buckets: []         # Allowlisted S3 bucket/prefix globs (empty = deny all)
+#     allowed_local_paths: []        # Allowlisted local root directories (empty = deny all)
+#     allowed_http_prefixes: []      # Allowlisted HTTP(S) URL prefixes (empty = deny all)
+#     max_prefetch_bytes: 0          # Max remote Parquet prefetch buffer RAM (0 = auto: min(1.6gb, 20% GOMEMLIMIT))
+#     checkpoint_row_groups: 15      # Row groups per atomic checkpoint slice for >= 4 GiB Parquet files
+#     ledger_retention: 30d          # Retention period for committed LXMF v1 load ledger entries
+#     max_concurrent_jobs: 4         # Max concurrent server-side load jobs
+#     job_ttl: 24h                   # Retention period for completed load job status records
 #   es_compat:
 #     enabled: true                  # Enable drop-in Elasticsearch shipper endpoints
 #     advertised_version: 8.15.0     # Version shown to Filebeat/Fluent Bit/Vector

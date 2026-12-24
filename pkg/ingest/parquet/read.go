@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"runtime"
 	"slices"
 	"sort"
@@ -13,6 +14,7 @@ import (
 	"sync/atomic"
 
 	"github.com/lynxbase/parquet-go"
+	"github.com/lynxbase/parquet-go/format"
 
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
 	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
@@ -63,6 +65,15 @@ type Options struct {
 	Fields []string
 	// Workers bounds the row groups read at once; zero means one per CPU.
 	Workers int
+	// RGStart and RGEnd optionally restrict reading to the half-open row-group
+	// slice [RGStart, RGEnd). Zero RGEnd reads through the end of the file.
+	RGStart, RGEnd int
+	// OnRowGroupDone, when non-nil, is invoked after each row group finishes
+	// decoding with its index, compressed bytes, accepted rows, and expired rows.
+	OnRowGroupDone func(rgIndex int, compressedBytes int64, rows, expired int64)
+	// Prefetch configures remote range coalescing and memory-bounded prefetching
+	// when reading via ReadRemote.
+	Prefetch *PrefetchConfig
 }
 
 // Sink takes the batches that Read fills; both methods are called from many
@@ -114,6 +125,7 @@ func (e *RowGroupError) Unwrap() error { return e.Err }
 // file is an open Parquet file and how its columns become fields.
 type file struct {
 	pf     *parquet.File
+	osFile *os.File // non-nil on the local *os.File fast path for fadvise
 	schema *schema
 	opts   Options
 	// times are the leaves tried for the time of a row, in order; groups
@@ -122,6 +134,28 @@ type file struct {
 	groups [][]*source
 	leaves []*node // the leaves that groups read
 }
+
+// wantedColumnIndices returns the unique leaf column indices needed to decode
+// all wanted fields and time columns.
+func (f *file) wantedColumnIndices() []int {
+	seen := make([]bool, len(f.schema.columns))
+	out := make([]int, 0, len(f.leaves)+len(f.times))
+	for _, leaf := range f.leaves {
+		if !seen[leaf.column] {
+			seen[leaf.column] = true
+			out = append(out, leaf.column)
+		}
+	}
+	for _, leaf := range f.times {
+		if !seen[leaf.column] {
+			seen[leaf.column] = true
+			out = append(out, leaf.column)
+		}
+	}
+	return out
+}
+
+func panicerrNew(p any) error { return panicerr.New(p) }
 
 // Read reads the Parquet file of size bytes in r and puts its rows into
 // batches taken from sink, on up to opts.Workers goroutines.
@@ -135,6 +169,42 @@ func Read(ctx context.Context, r io.ReaderAt, size int64, opts Options, sink Sin
 	return f.read(ctx, sink)
 }
 
+// LocalFile is an opened local Parquet file that can be read whole or in
+// row-group slices [RGStart, RGEnd) without re-parsing its footer.
+type LocalFile struct {
+	f *file
+}
+
+// OpenLocal opens a Parquet file from r (such as an *os.File) once for
+// repeated sliced reads.
+func OpenLocal(r io.ReaderAt, size int64, opts Options) (*LocalFile, error) {
+	f, err := open(r, size, opts)
+	if err != nil {
+		return nil, err
+	}
+	return &LocalFile{f: f}, nil
+}
+
+// NumRowGroups returns the total number of row groups in lf.
+func (lf *LocalFile) NumRowGroups() int {
+	if lf == nil || lf.f == nil {
+		return 0
+	}
+	return len(lf.f.pf.RowGroups())
+}
+
+// ReadLocal reads row groups [opts.RGStart, opts.RGEnd) (or all row groups
+// when RGEnd <= RGStart) from lf into sink.
+func ReadLocal(ctx context.Context, lf *LocalFile, opts Options, sink Sink) (sum Summary, err error) {
+	defer panicerr.Recover(&err)
+	if lf == nil || lf.f == nil {
+		return Summary{}, ErrUnreadable
+	}
+	f := *lf.f
+	f.opts = opts
+	return f.read(ctx, sink)
+}
+
 // open reads the footer of a file. A damaged footer can make the library
 // panic; the file then fails to open.
 func open(r io.ReaderAt, size int64, opts Options) (f *file, err error) {
@@ -143,12 +213,30 @@ func open(r io.ReaderAt, size int64, opts Options) (f *file, err error) {
 			f, err = nil, fmt.Errorf("%w: %w", ErrUnreadable, panicerr.New(p))
 		}
 	}()
-	pf, err := parquet.OpenFile(r, size, parquet.SkipPageIndex(true), parquet.SkipBloomFilters(true))
+	fileOpts := []parquet.FileOption{
+		parquet.SkipPageIndex(true),
+		parquet.SkipBloomFilters(true),
+	}
+	osFile, isOSFile := r.(*os.File)
+	if isOSFile {
+		fileOpts = append(fileOpts,
+			parquet.OptimisticRead(true),
+			parquet.ReadBufferSize(localReadBufferSize),
+		)
+	}
+	pf, err := parquet.OpenFile(r, size, fileOpts...)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrUnreadable, err)
 	}
 
-	return prepare(pf, opts)
+	f, err = prepare(pf, opts)
+	if err != nil {
+		return nil, err
+	}
+	if isOSFile {
+		f.osFile = osFile
+	}
+	return f, nil
 }
 
 func prepare(pf *parquet.File, opts Options) (*file, error) {
@@ -201,12 +289,17 @@ func (f *file) read(ctx context.Context, sink Sink) (Summary, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	rowGroups := f.pf.RowGroups()
+	rgStart, rgEnd := clampRGRange(f.opts.RGStart, f.opts.RGEnd, len(rowGroups))
+	if rgStart >= rgEnd {
+		return Summary{}, nil
+	}
 	workers := f.opts.Workers
 	if workers <= 0 {
 		workers = runtime.GOMAXPROCS(0)
 	}
-	workers = min(workers, len(rowGroups))
+	workers = min(workers, rgEnd-rgStart)
 	var next atomic.Int64
+	next.Store(int64(rgStart))
 	var mu sync.Mutex
 	var failed *RowGroupError
 	var failedStopped bool
@@ -217,6 +310,7 @@ func (f *file) read(ctx context.Context, sink Sink) (Summary, error) {
 	var sum Summary
 	gathered := map[string]bool{}
 	folds := make([]fold, len(f.schema.columns))
+	metaRGs := f.pf.Metadata().RowGroups
 	fail := func(g int, err error) {
 		cancel()
 		mu.Lock()
@@ -248,12 +342,20 @@ func (f *file) read(ctx context.Context, sink Sink) (Summary, error) {
 			w := newWorker(f, sink)
 			for ctx.Err() == nil {
 				g := int(next.Add(1) - 1)
-				if g >= len(rowGroups) {
+				if g >= rgEnd {
 					break
 				}
-				if err := w.rowGroup(ctx, rowGroups[g], &panics, stop); err != nil {
+				var rgCompressed int64
+				if g < len(metaRGs) {
+					rgCompressed = rowGroupByteBounds(&metaRGs[g], f.osFile)
+				}
+				prevRows, prevExpired := w.rows, w.expired
+				if err := w.rowGroupWithReaders(ctx, rowGroups[g], nil, &panics, stop); err != nil {
 					fail(g, err)
 					break
+				}
+				if f.opts.OnRowGroupDone != nil {
+					f.opts.OnRowGroupDone(g, rgCompressed, w.rows-prevRows, w.expired-prevExpired)
 				}
 			}
 			mu.Lock()
@@ -349,9 +451,9 @@ func newWorker(f *file, sink Sink) *worker {
 // A malformed page can panic in the decoder. Only openColumns, window and
 // checkEnd turn such panics into file errors. The sink and cleanup are
 // covered separately so their failures never implicate the input.
-func (w *worker) rowGroup(ctx context.Context, rg parquet.RowGroup, panics *panicerr.Group, stop func(error)) error {
+func (w *worker) rowGroupWithReaders(ctx context.Context, rg parquet.RowGroup, readers []io.ReaderAt, panics *panicerr.Group, stop func(error)) error {
 	defer w.release(panics, stop)
-	rows, err := w.openColumns(rg)
+	rows, err := w.openColumns(rg, readers)
 	if err != nil {
 		return err
 	}
@@ -400,19 +502,52 @@ func (w *worker) release(panics *panicerr.Group, stop func(error)) {
 	}
 }
 
-func (w *worker) openColumns(rg parquet.RowGroup) (rows int, err error) {
+func (w *worker) openColumns(rg parquet.RowGroup, readers []io.ReaderAt) (rows int, err error) {
 	defer panicerr.Recover(&err)
 	chunks := rg.ColumnChunks()
 	if len(chunks) != len(w.f.schema.columns) {
 		return 0, fmt.Errorf("parquet: the row group has %d columns, the schema %d", len(chunks), len(w.f.schema.columns))
 	}
+	pagesFor := func(col int) parquet.Pages {
+		if readers != nil && col < len(readers) && readers[col] != nil {
+			if fcc, ok := chunks[col].(*parquet.FileColumnChunk); ok {
+				return fcc.PagesFrom(readers[col])
+			}
+		}
+		return chunks[col].Pages()
+	}
 	for _, leaf := range w.f.leaves {
-		w.cursors[leaf.column] = newCursor(leaf, chunks[leaf.column].Pages(), false)
+		w.cursors[leaf.column] = newCursor(leaf, pagesFor(leaf.column), false)
 	}
 	for _, leaf := range w.f.times {
-		w.timeCursors = append(w.timeCursors, newCursor(leaf, chunks[leaf.column].Pages(), true))
+		w.timeCursors = append(w.timeCursors, newCursor(leaf, pagesFor(leaf.column), true))
 	}
 	return int(rg.NumRows()), nil
+}
+
+// rowGroupByteBounds computes the compressed byte span of rgMeta and advises
+// the kernel (fadvise WILLNEED on Linux) when reading directly from an *os.File.
+func rowGroupByteBounds(rgMeta *format.RowGroup, f *os.File) int64 {
+	var minOff, maxEnd, total int64
+	first := true
+	for i := range rgMeta.Columns {
+		sp, ok := columnChunkSpan(rgMeta, i)
+		if !ok {
+			continue
+		}
+		total += sp.Length()
+		if first || sp.Start < minOff {
+			minOff = sp.Start
+		}
+		if first || sp.End > maxEnd {
+			maxEnd = sp.End
+		}
+		first = false
+	}
+	if !first && f != nil && maxEnd > minOff {
+		fadviseWillNeed(f, minOff, maxEnd-minOff)
+	}
+	return total
 }
 
 func (w *worker) checkEnd() (err error) {

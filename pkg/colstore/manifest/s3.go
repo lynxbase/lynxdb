@@ -506,7 +506,7 @@ func (s *S3Store) loadSnapshotLocked(snap Snapshot, ckptSeq uint64) {
 		for _, r := range snap.PendingGC {
 			s.pendingGC[r.Key] = r
 		}
-		s.extensions = slices.Clone(snap.Extensions)
+		s.extensions = compactExtensions(snap.Extensions)
 	}
 }
 
@@ -675,7 +675,7 @@ func (s *S3Store) applyCommittedLocked(rec *DeltaRecord) {
 		delete(s.pendingGC, k)
 	}
 	if len(rec.Extensions) > 0 {
-		s.extensions = append(s.extensions, rec.Extensions...)
+		s.extensions = compactExtensions(append(s.extensions, rec.Extensions...))
 	}
 }
 
@@ -708,6 +708,47 @@ func (s *S3Store) WriteCheckpoint(ctx context.Context) (uint64, error) {
 	}
 
 	return s.localSeq, nil
+}
+
+// PruneLoadLedger removes load ledger entries committed strictly before
+// cutoffUnixNS and writes a fresh checkpoint so subsequent opens observe the
+// pruned ledger.
+func (s *S3Store) PruneLoadLedger(ctx context.Context, cutoffUnixNS int64) (int, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	s.mu.Lock()
+	if s.closed.Load() {
+		s.mu.Unlock()
+		return 0, ErrClosed
+	}
+	if s.fenced.Load() {
+		s.mu.Unlock()
+		return 0, ErrFenced
+	}
+	entries, err := DecodeLoadLedgerEntries(s.extensions)
+	if err != nil {
+		s.mu.Unlock()
+		return 0, err
+	}
+	kept, removed := PruneLoadLedgerEntries(entries, cutoffUnixNS)
+	if removed == 0 {
+		s.mu.Unlock()
+		return 0, nil
+	}
+	s.extensions = ReplaceLoadLedgerExtensions(s.extensions, kept)
+	needSeqBump := s.localSeq == 0 || s.localSeq == s.lastCkptSeq
+	s.mu.Unlock()
+
+	if needSeqBump {
+		if _, err := s.Commit(ctx, CommitDelta{IsFenceOnly: true}); err != nil {
+			return 0, err
+		}
+	}
+	if _, err := s.WriteCheckpoint(ctx); err != nil {
+		return 0, err
+	}
+	return removed, nil
 }
 
 func (s *S3Store) writeCheckpointLocked(ctx context.Context) error {

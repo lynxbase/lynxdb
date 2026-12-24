@@ -132,6 +132,7 @@ func NewRootCmd(opts ...AppOption) *cobra.Command {
 		newIndexesCmd(),
 		newIngestCmd(),
 		newJobsCmd(),
+		newLoadCmd(),
 		newLoginCmd(),
 		newLogoutCmd(),
 		newPartitionsCmd(),

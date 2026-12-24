@@ -19,6 +19,7 @@ import (
 	"net/http/httputil"
 	"net/netip"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -725,13 +726,14 @@ func discoverBucketRegion(ctx context.Context, pool *dnsPool, tr *http.Transport
 
 func fallbackRegion(cfg Config, endpointHost string) string {
 	getenv := cfg.Getenv
-	if getenv != nil {
-		if r := strings.TrimSpace(getenv("AWS_REGION")); r != "" {
-			return r
-		}
-		if r := strings.TrimSpace(getenv("AWS_DEFAULT_REGION")); r != "" {
-			return r
-		}
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+	if r := strings.TrimSpace(getenv("AWS_REGION")); r != "" {
+		return r
+	}
+	if r := strings.TrimSpace(getenv("AWS_DEFAULT_REGION")); r != "" {
+		return r
 	}
 	if strings.HasSuffix(strings.ToLower(endpointHost), ".r2.cloudflarestorage.com") {
 		return "auto"
@@ -1901,6 +1903,63 @@ func (c *Client) Get(ctx context.Context, key string, opts objstore.GetOptions) 
 	meta := objstore.ObjectMeta{
 		Key:          key,
 		Size:         int64(len(body)),
+		ETag:         objstore.NormalizeETag(respHdr.Get("ETag")),
+		LastModified: parseS3Time(respHdr.Get("Last-Modified")),
+	}
+
+	return body, meta, nil
+}
+
+// GetTail fetches up to maxBytes from the end of key in a single suffix-range
+// GET (Range: bytes=-<maxBytes>), returning the tail bytes along with full
+// object Size (from Content-Range) and ETag with zero HEAD requests.
+func (c *Client) GetTail(ctx context.Context, key string, maxBytes int64, opts objstore.GetOptions) ([]byte, objstore.ObjectMeta, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, objstore.ObjectMeta{}, err
+	}
+	if c.closed.Load() {
+		return nil, objstore.ObjectMeta{}, objstore.ErrClosed
+	}
+	if maxBytes <= 0 {
+		return nil, objstore.ObjectMeta{}, objstore.ErrInvalidRange
+	}
+
+	fullKey := c.objectFullKey(key)
+	hdrs := http.Header{
+		"Range": []string{"bytes=-" + strconv.FormatInt(maxBytes, 10)},
+	}
+	if opts.IfMatchETag != "" {
+		hdrs.Set("If-Match", objstore.FormatETagHeader(opts.IfMatchETag))
+	}
+
+	waitStart := c.now()
+	c.metrics.BeginOp(objstore.StoreOpGetRange)
+
+	body, respHdr, err := c.doBufferedRequest(ctx, http.MethodGet, fullKey, "", hdrs, nil, c.emptyPayloadHash())
+	if err != nil {
+		c.endOp(objstore.StoreOpGetRange, objstore.SizeClassForBytes(maxBytes), waitStart)
+		c.metrics.RecordGet(opts.Class, getStatusForErr(err), 0)
+
+		return nil, objstore.ObjectMeta{}, fmt.Errorf("s3 get tail %s: %w", key, err)
+	}
+
+	totalSize := int64(len(body))
+	if cr := respHdr.Get("Content-Range"); cr != "" {
+		if _, _, total, ok := objstore.ParseContentRange(cr); ok {
+			totalSize = total
+		}
+	}
+
+	c.endOp(objstore.StoreOpGetRange, objstore.SizeClassForBytes(int64(len(body))), waitStart)
+	c.metrics.RecordGet(opts.Class, objstore.GetStatusOK, int64(len(body)))
+	objstore.IOStatsFrom(ctx).RecordGet(int64(len(body)), c.now().Sub(waitStart).Nanoseconds())
+
+	meta := objstore.ObjectMeta{
+		Key:          key,
+		Size:         totalSize,
 		ETag:         objstore.NormalizeETag(respHdr.Get("ETag")),
 		LastModified: parseS3Time(respHdr.Get("Last-Modified")),
 	}

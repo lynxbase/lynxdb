@@ -110,6 +110,30 @@ const (
 	// LYNXDB_INGEST_WAL_SEGMENT_BYTES sets the local WAL segment rotation size.
 	// YAML key: ingest.wal.segment_bytes. Default: 64mb.
 	LYNXDB_INGEST_WAL_SEGMENT_BYTES = "LYNXDB_INGEST_WAL_SEGMENT_BYTES"
+	// LYNXDB_INGEST_LOAD_ALLOWED_S3_BUCKETS sets comma-separated allowlisted S3 bucket/prefix patterns.
+	// YAML key: ingest.load.allowed_s3_buckets. Default: [].
+	LYNXDB_INGEST_LOAD_ALLOWED_S3_BUCKETS = "LYNXDB_INGEST_LOAD_ALLOWED_S3_BUCKETS"
+	// LYNXDB_INGEST_LOAD_ALLOWED_LOCAL_PATHS sets comma-separated allowlisted local directories.
+	// YAML key: ingest.load.allowed_local_paths. Default: [].
+	LYNXDB_INGEST_LOAD_ALLOWED_LOCAL_PATHS = "LYNXDB_INGEST_LOAD_ALLOWED_LOCAL_PATHS"
+	// LYNXDB_INGEST_LOAD_ALLOWED_HTTP_PREFIXES sets comma-separated allowlisted HTTP(S) URL prefixes.
+	// YAML key: ingest.load.allowed_http_prefixes. Default: [].
+	LYNXDB_INGEST_LOAD_ALLOWED_HTTP_PREFIXES = "LYNXDB_INGEST_LOAD_ALLOWED_HTTP_PREFIXES"
+	// LYNXDB_INGEST_LOAD_MAX_PREFETCH_BYTES caps remote Parquet prefetch memory (0 = auto).
+	// YAML key: ingest.load.max_prefetch_bytes. Default: 0.
+	LYNXDB_INGEST_LOAD_MAX_PREFETCH_BYTES = "LYNXDB_INGEST_LOAD_MAX_PREFETCH_BYTES"
+	// LYNXDB_INGEST_LOAD_CHECKPOINT_ROW_GROUPS sets row groups per checkpoint slice for >= 4 GiB Parquet files.
+	// YAML key: ingest.load.checkpoint_row_groups. Default: 15.
+	LYNXDB_INGEST_LOAD_CHECKPOINT_ROW_GROUPS = "LYNXDB_INGEST_LOAD_CHECKPOINT_ROW_GROUPS"
+	// LYNXDB_INGEST_LOAD_LEDGER_RETENTION sets retention duration for LXMF v1 load ledger entries.
+	// YAML key: ingest.load.ledger_retention. Default: 30d.
+	LYNXDB_INGEST_LOAD_LEDGER_RETENTION = "LYNXDB_INGEST_LOAD_LEDGER_RETENTION"
+	// LYNXDB_INGEST_LOAD_MAX_CONCURRENT_JOBS caps concurrent server-side load jobs.
+	// YAML key: ingest.load.max_concurrent_jobs. Default: 4.
+	LYNXDB_INGEST_LOAD_MAX_CONCURRENT_JOBS = "LYNXDB_INGEST_LOAD_MAX_CONCURRENT_JOBS"
+	// LYNXDB_INGEST_LOAD_JOB_TTL sets retention duration for completed load job status entries.
+	// YAML key: ingest.load.job_ttl. Default: 24h.
+	LYNXDB_INGEST_LOAD_JOB_TTL = "LYNXDB_INGEST_LOAD_JOB_TTL"
 	// LYNXDB_LISTEN is the listen address for the HTTP API server.
 	// YAML key: listen. Default: localhost:3100.
 	LYNXDB_LISTEN = "LYNXDB_LISTEN"

@@ -11,6 +11,7 @@ package objstore
 import (
 	"context"
 	"io"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -151,6 +152,72 @@ type PrefixLister interface {
 // batched multi-object deletion (S3 DeleteObjects, up to 1,000 keys/request).
 type BatchDeleter interface {
 	DeleteBatch(ctx context.Context, keys []string) error
+}
+
+// TailGetter is an optional extension implemented by stores that fetch up to
+// maxBytes from the end of an object in a single suffix-range GET (zero HEAD
+// requests), returning the tail slice along with total object Size and ETag.
+type TailGetter interface {
+	GetTail(ctx context.Context, key string, maxBytes int64, opts GetOptions) ([]byte, ObjectMeta, error)
+}
+
+// GetTail fetches up to maxBytes from the end of key. Stores implementing
+// TailGetter complete this in a single GET without HEAD; others fall back to
+// Head plus GetRange.
+func GetTail(ctx context.Context, store Store, key string, maxBytes int64, opts GetOptions) ([]byte, ObjectMeta, error) {
+	if maxBytes <= 0 {
+		return nil, ObjectMeta{}, ErrInvalidRange
+	}
+	if tg, ok := store.(TailGetter); ok {
+		return tg.GetTail(ctx, key, maxBytes, opts)
+	}
+	meta, err := store.Head(ctx, key)
+	if err != nil {
+		return nil, ObjectMeta{}, err
+	}
+	if meta.Size == 0 {
+		return nil, meta, nil
+	}
+	n := min(meta.Size, maxBytes)
+	off := meta.Size - n
+	buf := make([]byte, n)
+	got, err := store.GetRange(ctx, key, ByteRange{Offset: off, Length: n}, buf, opts)
+	if err != nil {
+		return nil, ObjectMeta{}, err
+	}
+	return buf[:got], meta, nil
+}
+
+// ParseContentRange parses an HTTP Content-Range header of the form
+// "bytes start-end/total" and returns inclusive start, inclusive end, and total.
+func ParseContentRange(hdr string) (start, end, total int64, ok bool) {
+	s := strings.TrimSpace(hdr)
+	if !strings.HasPrefix(s, "bytes ") {
+		return 0, 0, 0, false
+	}
+	s = strings.TrimSpace(s[len("bytes "):])
+	rangePart, totalPart, found := strings.Cut(s, "/")
+	if !found || totalPart == "*" || totalPart == "" {
+		return 0, 0, 0, false
+	}
+	startStr, endStr, found := strings.Cut(rangePart, "-")
+	if !found {
+		return 0, 0, 0, false
+	}
+	var err error
+	start, err = strconv.ParseInt(startStr, 10, 64)
+	if err != nil || start < 0 {
+		return 0, 0, 0, false
+	}
+	end, err = strconv.ParseInt(endStr, 10, 64)
+	if err != nil || end < start {
+		return 0, 0, 0, false
+	}
+	total, err = strconv.ParseInt(totalPart, 10, 64)
+	if err != nil || total <= end {
+		return 0, 0, 0, false
+	}
+	return start, end, total, true
 }
 
 // GetObject reads the entire object at key. Stores implementing ObjectGetter

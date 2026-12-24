@@ -108,7 +108,12 @@ type DirOptions struct {
 	UploadPool *mem.BytePool
 	// UploadFile optionally overrides the part upload function (e.g. paced StorageIOBudget).
 	UploadFile UploadFileFunc
+	// LedgerRetention controls how long committed LoadLedgerEntry records are
+	// retained across manifest compaction/rewrites (default 30 days).
+	LedgerRetention time.Duration
 }
+
+const defaultLedgerRetention = 30 * 24 * time.Hour
 
 type retiredKey struct {
 	name string
@@ -178,6 +183,11 @@ type Dir struct {
 	// exact-once with zero duplicates.
 	walWatermarkSeq   atomic.Uint64
 	walCommittedAbove map[uint64]struct{}
+
+	// loadLedger (guarded by mu) tracks committed server-side load source
+	// slices persisted atomically in LXMF v1 ExtTagLoadLedgerEntry extensions.
+	loadLedger      []manifest.LoadLedgerEntry
+	ledgerRetention time.Duration
 }
 
 // partFileRef ties a live handle to its file.
@@ -218,6 +228,10 @@ func OpenDirWithOptions(path string, opts DirOptions) (*Dir, error) {
 	if err := os.MkdirAll(path, 0o755); err != nil {
 		return nil, err
 	}
+	ledgerRetention := opts.LedgerRetention
+	if ledgerRetention <= 0 {
+		ledgerRetention = defaultLedgerRetention
+	}
 	d := &Dir{
 		path:             path,
 		coldPath:         opts.ColdDir,
@@ -231,6 +245,7 @@ func OpenDirWithOptions(path string, opts DirOptions) (*Dir, error) {
 		warmCache:        opts.WarmCache,
 		uploadPool:       opts.UploadPool,
 		uploadFileFn:     opts.UploadFile,
+		ledgerRetention:  ledgerRetention,
 		table:            NewTable(),
 		writerID:         manifest.NewUUIDv7(),
 		live:             map[*Handle]*partFileRef{},
@@ -258,6 +273,9 @@ func OpenDirWithOptions(path string, opts DirOptions) (*Dir, error) {
 	d.epoch = snap.WriterEpoch + 1
 	d.walWatermarkSeq.Store(snap.WALWatermarkSeq)
 	d.walCommittedAbove = manifest.DecodeWALCommittedSeqs(snap.Extensions, snap.WALWatermarkSeq)
+	if ledger, lerr := manifest.DecodeLoadLedgerEntries(snap.Extensions); lerr == nil && len(ledger) > 0 {
+		d.loadLedger = ledger
+	}
 	if s3Seq, ok := manifest.LatestS3SyncSeq(snap.Extensions); ok {
 		d.s3SyncSeq = s3Seq
 	}
@@ -301,6 +319,9 @@ func OpenDirWithOptions(path string, opts DirOptions) (*Dir, error) {
 					d.walCommittedAbove[seq] = struct{}{}
 				}
 			}
+		}
+		if s3Ledger, lerr := manifest.DecodeLoadLedgerEntries(s3Snap.Extensions); lerr == nil && len(s3Ledger) > 0 {
+			d.loadLedger = manifest.MergeLoadLedgerEntries(d.loadLedger, s3Ledger)
 		}
 		if s3Snap.Seq > d.s3SyncSeq || len(s3Snap.Parts) > 0 {
 			reconciledParts, addDiff, remDiff, changed := reconcileHybridManifest(snap.Parts, s3Snap.Parts)
@@ -548,6 +569,9 @@ func (d *Dir) openS3Primary(stagingMaxBytes int64) (*Dir, error) {
 	d.epoch = s3Snap.WriterEpoch
 	d.walWatermarkSeq.Store(s3Snap.WALWatermarkSeq)
 	d.walCommittedAbove = manifest.DecodeWALCommittedSeqs(s3Snap.Extensions, s3Snap.WALWatermarkSeq)
+	if s3Ledger, lerr := manifest.DecodeLoadLedgerEntries(s3Snap.Extensions); lerr == nil && len(s3Ledger) > 0 {
+		d.loadLedger = s3Ledger
+	}
 	if s3Snap.NextRunID > d.nextRun.Load() {
 		d.nextRun.Store(s3Snap.NextRunID)
 	}
@@ -1780,15 +1804,76 @@ func (d *Dir) Commit(add []*PartFile, remove []*Handle) ([]*Handle, error) {
 	return d.commit(add, remove, d.table.Apply)
 }
 
+// CommitWithLedger atomically commits added/removed parts together with one or
+// more LoadLedgerEntry records in a single LXMF v1 manifest record.
+func (d *Dir) CommitWithLedger(add []*PartFile, remove []*Handle, entries ...manifest.LoadLedgerEntry) ([]*Handle, error) {
+	return d.commitWithWALAndLedger(add, remove, nil, entries, d.table.Apply)
+}
+
+// LoadedEntries returns a snapshot of all LoadLedgerEntry records currently
+// tracked in this directory's manifest.
+func (d *Dir) LoadedEntries() []manifest.LoadLedgerEntry {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if len(d.loadLedger) == 0 {
+		return nil
+	}
+	out := make([]manifest.LoadLedgerEntry, len(d.loadLedger))
+	copy(out, d.loadLedger)
+	return out
+}
+
+// PruneLoadLedger removes LoadLedgerEntry records committed strictly before
+// cutoffUnixNS and persists a checkpoint rewrite so pruned entries stay removed
+// across restarts.
+func (d *Dir) PruneLoadLedger(cutoffUnixNS int64) (int, error) {
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		return 0, ErrClosed
+	}
+	if failed := d.failed.Load(); failed != nil {
+		d.mu.Unlock()
+		return 0, *failed
+	}
+	kept, removed := manifest.PruneLoadLedgerEntries(d.loadLedger, cutoffUnixNS)
+	if removed == 0 {
+		d.mu.Unlock()
+		return 0, nil
+	}
+	d.loadLedger = kept
+	s3Manifest := d.s3Manifest
+	isS3Primary := d.mode == StorageModeS3Primary
+	var rewriteErr error
+	if !isS3Primary {
+		rewriteErr = d.rewrite()
+	}
+	d.mu.Unlock()
+
+	if rewriteErr != nil {
+		return 0, rewriteErr
+	}
+	if s3Manifest != nil {
+		if _, err := s3Manifest.PruneLoadLedger(context.Background(), cutoffUnixNS); err != nil {
+			return 0, err
+		}
+	}
+	return removed, nil
+}
+
 func (d *Dir) commit(add []*PartFile, remove []*Handle, publish func(add, remove []*Handle) error) (handles []*Handle, err error) {
-	return d.commitWithWAL(add, remove, nil, publish)
+	return d.commitWithWALAndLedger(add, remove, nil, nil, publish)
 }
 
 type walWatermarkFunc func() (watermark uint64, committedAbove []uint64)
 
 func (d *Dir) commitWithWAL(add []*PartFile, remove []*Handle, walFn walWatermarkFunc, publish func(add, remove []*Handle) error) (handles []*Handle, err error) {
+	return d.commitWithWALAndLedger(add, remove, walFn, nil, publish)
+}
+
+func (d *Dir) commitWithWALAndLedger(add []*PartFile, remove []*Handle, walFn walWatermarkFunc, ledger []manifest.LoadLedgerEntry, publish func(add, remove []*Handle) error) (handles []*Handle, err error) {
 	if d.mode == StorageModeS3Primary || slices.ContainsFunc(add, func(pf *PartFile) bool { return pf.loc == manifest.LocationS3 }) {
-		return d.commitS3WithWAL(add, remove, walFn, publish)
+		return d.commitS3WithWALAndLedger(add, remove, walFn, ledger, publish)
 	}
 	// Files a record may name stay for the next open to judge.
 	recorded := false
@@ -1903,6 +1988,9 @@ func (d *Dir) commitWithWAL(add []*PartFile, remove []*Handle, walFn walWatermar
 		if len(walAbove) > 0 {
 			exts = append(exts, manifest.EncodeWALCommittedSeqs(walAbove))
 		}
+		if len(ledger) > 0 {
+			exts = append(exts, manifest.EncodeLoadLedgerEntries(ledger))
+		}
 		seq, cerr := d.mstore.Commit(context.Background(), manifest.CommitDelta{
 			Add:             addEntries,
 			Remove:          gone,
@@ -1954,6 +2042,9 @@ func (d *Dir) commitWithWAL(add []*PartFile, remove []*Handle, walFn walWatermar
 		if len(walAbove) > 0 {
 			exts = append(exts, manifest.EncodeWALCommittedSeqs(walAbove))
 		}
+		if len(ledger) > 0 {
+			exts = append(exts, manifest.EncodeLoadLedgerEntries(ledger))
+		}
 		rec := manifest.DeltaRecord{
 			Seq:             nextSeq,
 			ParentSeq:       d.seq,
@@ -1979,6 +2070,9 @@ func (d *Dir) commitWithWAL(add []*PartFile, remove []*Handle, walFn walWatermar
 		d.seq = nextSeq
 	}
 	d.applyWALStateLocked(walWM, walAbove)
+	if len(ledger) > 0 {
+		d.loadLedger = manifest.MergeLoadLedgerEntries(d.loadLedger, ledger)
+	}
 	for i, h := range handles {
 		d.live[h] = refs[i]
 	}
@@ -2433,6 +2527,15 @@ func (d *Dir) rewrite() error {
 	wm := d.walWatermarkSeq.Load()
 	if above := d.walCommittedAboveSliceLocked(wm); len(above) > 0 {
 		exts = append(exts, manifest.EncodeWALCommittedSeqs(above))
+	}
+	if len(d.loadLedger) > 0 {
+		if d.ledgerRetention > 0 {
+			cutoff := time.Now().Add(-d.ledgerRetention).UnixNano()
+			d.loadLedger, _ = manifest.PruneLoadLedgerEntries(d.loadLedger, cutoff)
+		}
+		if len(d.loadLedger) > 0 {
+			exts = append(exts, manifest.EncodeLoadLedgerEntries(d.loadLedger))
+		}
 	}
 	rec := manifest.DeltaRecord{
 		Seq:             d.seq,
