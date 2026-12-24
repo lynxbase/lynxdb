@@ -148,6 +148,82 @@ type Column struct {
 	Field bool
 }
 
+// Valid returns the validity bitmap of c, or nil when every row holds a value.
+func (c *Column) Valid() vec.Bitmap { return c.values.Valid }
+
+// Ints returns the flat integer backing slice of c.
+func (c *Column) Ints() []int64 { return c.values.Ints }
+
+// Floats returns the flat float64 backing slice of c.
+func (c *Column) Floats() []float64 { return c.values.Floats }
+
+// Bools returns the flat boolean bitmap of c.
+func (c *Column) Bools() vec.Bitmap { return c.values.Bools }
+
+// Bytes returns the string or variant bytes of row.
+func (c *Column) Bytes(row int) []byte {
+	if len(c.strs.wraps) == 0 {
+		return c.strs.data[c.strs.ends[row]:c.strs.ends[row+1]]
+	}
+
+	return c.strs.bytes(row)
+}
+
+// StringParts returns the flat offset and byte buffers of c when no 4 GiB wrap
+// is present, allowing direct bounds-checked indexing in serialization loops.
+func (c *Column) StringParts() (ends []uint32, data []byte, ok bool) {
+	if len(c.strs.wraps) != 0 {
+		return nil, nil, false
+	}
+
+	return c.strs.ends, c.strs.data, true
+}
+
+// HasValueInRange reports whether any row in [start, end) holds a non-missing
+// value (Kind != KindAny).
+func (c *Column) HasValueInRange(start, end int) bool {
+	if start >= end {
+		return false
+	}
+	if c.Kinds == nil {
+		if c.Kind == KindAny {
+			return false
+		}
+		if c.values.Valid == nil {
+			return true
+		}
+		for i := start; i < end; i++ {
+			if c.values.Valid.Get(i) {
+				return true
+			}
+		}
+
+		return false
+	}
+	valid := c.values.Valid
+	for i := start; i < end; i++ {
+		if (valid == nil || valid.Get(i)) && c.Kinds[i] != KindAny {
+			return true
+		}
+	}
+
+	return false
+}
+
+// NewColumn constructs a Result Column named name from values. When field is
+// true, KindAny entries represent absent event fields rather than explicit nulls.
+func NewColumn(name string, field bool, values []Value) Column {
+	var cv colVec
+	cv.reserve(len(values), 0)
+	for _, v := range values {
+		cv.appendValue(v)
+	}
+	col := cv.column(name)
+	col.Field = field
+
+	return col
+}
+
 // Result is the rows a query produced.
 type Result struct {
 	// HasMore records the qualifying row beyond a requested event page.

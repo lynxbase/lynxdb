@@ -24,6 +24,19 @@ func (r *Result) Len() int {
 	return len(r.rows)
 }
 
+// Table returns the columnar executor table and plan schema without
+// materializing row maps. The returned table is nil when the result came from
+// the row pipeline.
+func (r *Result) Table() (*exec.Result, ir.Schema) {
+	return r.table, r.schema
+}
+
+// RowsSlice returns the row-pipeline slice without triggering lazy row-map
+// materialization from a columnar table.
+func (r *Result) RowsSlice() []map[string]event.Value {
+	return r.rows
+}
+
 // RetainedBytes returns the approximate heap bytes held by the result's
 // columns and materialized row maps.
 func (r *Result) RetainedBytes() int64 {
