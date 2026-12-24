@@ -61,6 +61,14 @@ func AppendString(dst, s []byte) []byte {
 	return append(dst, s...)
 }
 
+// AppendStr appends a string without converting it to a byte slice.
+func AppendStr(dst []byte, s string) []byte {
+	dst = append(dst, tagString)
+	dst = binary.AppendUvarint(dst, uint64(len(s)))
+
+	return append(dst, s...)
+}
+
 // AppendNumber appends an integer too large for int64 as its decimal digits,
 // with an optional leading minus sign.
 func AppendNumber(dst, digits []byte) []byte {
@@ -102,6 +110,13 @@ func BeginObject(dst []byte) ([]byte, int) {
 
 // AppendKey appends an object key; the member value must follow.
 func AppendKey(dst, key []byte) []byte {
+	dst = binary.AppendUvarint(dst, uint64(len(key)))
+
+	return append(dst, key...)
+}
+
+// AppendKeyStr appends an object key without converting it to a byte slice.
+func AppendKeyStr(dst []byte, key string) []byte {
 	dst = binary.AppendUvarint(dst, uint64(len(key)))
 
 	return append(dst, key...)

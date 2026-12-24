@@ -18,6 +18,7 @@ import (
 	"github.com/lynxbase/lynxdb/pkg/colstore"
 	"github.com/lynxbase/lynxdb/pkg/colstore/manifest"
 	"github.com/lynxbase/lynxdb/pkg/colstore/part"
+	"github.com/lynxbase/lynxdb/pkg/colstore/shred"
 	"github.com/lynxbase/lynxdb/pkg/colstore/tier"
 	"github.com/lynxbase/lynxdb/pkg/ir"
 )
@@ -967,6 +968,45 @@ func (db *DB) AppendRowsContext(ctx context.Context, index string, lines []byte,
 	done.Rejected += skipped.Rejected
 	done.Expired += skipped.Expired
 	s.RecordIngest(done.IngestTotals(len(lines)))
+
+	return done, err
+}
+
+// AppendBatchContext adds the rows of b to index, creating the index only when
+// at least one row survives retention.
+func (db *DB) AppendBatchContext(ctx context.Context, index string, b *shred.Batch) (colstore.Appended, error) {
+	if b == nil || b.Rows == 0 {
+		return colstore.Appended{}, nil
+	}
+	s, retention, err := db.forWrite(ctx, index)
+	if err != nil {
+		return colstore.Appended{Unprocessed: int64(b.Rows)}, err
+	}
+	var since int64
+	if retention > 0 {
+		since = time.Now().UnixNano() - int64(retention)
+	}
+	if s != nil {
+		done, err := s.AppendBatchContext(ctx, b, since)
+		s.RecordIngest(done.IngestTotals(b.Bytes))
+		return done, err
+	}
+
+	settings := storeSettings(db.cfg.Store)
+	var indexID string
+	defer func() { db.finishCreate(index, s, settings, indexID) }()
+	opts := settings.options(db.cfg.Store)
+	rows := min(b.Rows, len(b.Times))
+	live, expired := opts.CountLiveRows(b.Times[:rows], since)
+	if live == 0 {
+		return colstore.Appended{Expired: expired}, nil
+	}
+	s, settings, indexID, err = db.create(index, settings, nil)
+	if err != nil {
+		return colstore.Appended{Unprocessed: int64(b.Rows)}, err
+	}
+	done, err := s.AppendBatchContext(ctx, b, since)
+	s.RecordIngest(done.IngestTotals(b.Bytes))
 
 	return done, err
 }
