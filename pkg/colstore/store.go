@@ -298,7 +298,10 @@ type Store struct {
 	running int
 	// arrived holds, by partition, when rows were last flushed to it.
 	arrived map[int64]int64
-	removed RemovalTotals
+	// coldQuietSince tracks first observation time for cold partitions that
+	// had pre-existing deltas on startup (when arrived[p] == 0).
+	coldQuietSince map[int64]int64
+	removed        RemovalTotals
 	// heldPartition selects the partitions a removal has reserved under
 	// dropping. The merger skips them until the removal ends.
 	heldPartition func(int64) bool
@@ -308,6 +311,10 @@ type Store struct {
 	// rewriteWaiter registers this store on MergeBudget when lone flushed-run
 	// rewrites wait for a concurrency slot.
 	rewriteWaiter rewriteWaiter
+	// Cumulative range-scoped cold compaction telemetry.
+	coldCompactions  atomic.Int64
+	coldPartsSkipped atomic.Int64
+	coldBytesRead    atomic.Int64
 }
 
 type blockedMerge struct {
@@ -1904,6 +1911,7 @@ func (s *Store) DropStoredBefore(cutoff time.Time) ([]PartitionStats, error) {
 	s.mu.Lock()
 	for _, h := range old {
 		delete(s.arrived, h.Partition)
+		delete(s.coldQuietSince, h.Partition)
 		s.removed.Events += h.MetaRows()
 		s.removed.Bytes += int64(h.MetaSize())
 	}
@@ -1974,13 +1982,44 @@ func (s *Store) MergeState() (running, due int) {
 			free = append(free, h)
 		}
 	}
+	now := timeNow().UnixNano()
+	var coldBase map[int64]uint64
+	var coldDue map[int64]int
+	var coldParts map[int64]bool
+	if s.mayHaveColdParts() {
+		coldBase = s.closedColdBaseRuns(free, now)
+		coldDue, coldParts = s.coldWholeDue(free, now)
+	}
+	nonColdBase := free
+	if len(coldBase) > 0 {
+		nonColdBase = make([]*Handle, 0, len(free))
+		for _, h := range free {
+			if baseRun, ok := coldBase[h.Partition]; ok && h.Run == baseRun {
+				continue
+			}
+			nonColdBase = append(nonColdBase, h)
+		}
+	}
 	whole, _ := s.wholeDue(free)
-	for _, set := range pickMerges(free, s.opts.MergeFanIn, false) {
-		if _, ok := whole[set[0].partition]; !ok {
+	for _, set := range pickMerges(nonColdBase, s.opts.MergeFanIn, false) {
+		p := set[0].partition
+		if coldParts[p] {
+			if _, ok := coldDue[p]; !ok {
+				due += len(set)
+			}
+			continue
+		}
+		if _, ok := whole[p]; !ok {
 			due += len(set)
 		}
 	}
-	for _, runs := range whole {
+	for p, runs := range whole {
+		if coldParts[p] {
+			continue
+		}
+		due += runs
+	}
+	for _, runs := range coldDue {
 		due += runs
 	}
 
@@ -2182,6 +2221,7 @@ func (s *Store) noteArrival(files []*PartFile) {
 	defer s.mu.Unlock()
 	for _, f := range files {
 		s.arrived[f.Meta.Partition] = now
+		delete(s.coldQuietSince, f.Meta.Partition)
 	}
 }
 
@@ -2252,7 +2292,7 @@ func wholeRuns(parts []*Handle) (map[partRun]bool, map[int64]bool) {
 // whole merge runs on fewer cores the more runs it reads, and runs stay
 // few while rows keep arriving. merging names the partitions that a merge
 // under way reads.
-func (s *Store) leaveToWhole(sets [][]sortedRun, parts []*Handle, merging map[int64]bool) [][]sortedRun {
+func (s *Store) leaveToWhole(sets [][]sortedRun, parts []*Handle, merging map[int64]bool, coldBase map[int64]uint64) [][]sortedRun {
 	due, settled := s.wholeDue(parts)
 	if len(due) == 0 {
 		return sets
@@ -2263,8 +2303,9 @@ func (s *Store) leaveToWhole(sets [][]sortedRun, parts []*Handle, merging map[in
 		p := set[0].partition
 		switch n, whole := due[p]; {
 		// The merge of a settled partition takes its flushed runs alone,
-		// whose merges by tier it does not repeat.
-		case !whole || settled[p]:
+		// whose merges by tier it does not repeat. Cold partitions also
+		// consolidate delta runs before touching cold base parts.
+		case !whole || settled[p] || coldBase[p] != 0:
 			out = append(out, set)
 		case n >= most && !kept[p] && !merging[p]:
 			kept[p] = true
@@ -2327,11 +2368,15 @@ func (s *Store) closedSet(free []*Handle, taken [][]sortedRun) [][]sortedRun {
 	return narrowed(pickMerges(open, s.opts.MergeFanIn, true), s.widest())
 }
 
-// ResumeMerges lets the merger retry after the volume has space again.
+// ResumeMerges lets the merger retry after the volume has space again or
+// after a transient object-store outage recovers.
 func (s *Store) ResumeMerges() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if IsDiskFull(s.err) {
+	if IsDiskFull(s.err) ||
+		errors.Is(s.err, ErrS3Unavailable) ||
+		objstore.IsUnavailable(s.err) ||
+		errors.Is(s.err, objstore.ErrPreconditionFailed) {
 		s.err = nil
 		s.kickLocked()
 	}
@@ -2389,6 +2434,7 @@ func (s *Store) startMerges(compact bool) (started, deferred bool) {
 	}
 	type mergeJob struct {
 		runs         []sortedRun
+		cold         *coldCompactJob
 		intermediate bool
 		lone         bool
 	}
@@ -2404,10 +2450,36 @@ func (s *Store) startMerges(compact bool) (started, deferred bool) {
 		}
 		jobs = append(jobs, mergeJob{runs: runs, intermediate: intermediate})
 	}
-	sets := pickMerges(free, s.opts.MergeFanIn, compact)
 	if compact {
-		for _, runs := range narrowed(sets, s.widest()) {
-			enqueue(runs, false)
+		if !s.mayHaveColdParts() {
+			sets := pickMerges(free, s.opts.MergeFanIn, true)
+			for _, runs := range narrowed(sets, s.widest()) {
+				enqueue(runs, false)
+			}
+		} else {
+			byPart := map[int64][]*Handle{}
+			var partitions []int64
+			for _, h := range free {
+				if _, seen := byPart[h.Partition]; !seen {
+					partitions = append(partitions, h.Partition)
+				}
+				byPart[h.Partition] = append(byPart[h.Partition], h)
+			}
+			slices.Sort(partitions)
+			for _, p := range partitions {
+				ph := byPart[p]
+				st := s.classifyColdPartition(p, ph)
+				if st.hasColdBase && len(st.allDeltas) > 0 {
+					if cj, ok := s.planColdCompact(&st); ok {
+						jobCopy := cj
+						jobs = append(jobs, mergeJob{cold: &jobCopy})
+						continue
+					}
+				}
+				for _, runs := range narrowed(pickMerges(ph, s.opts.MergeFanIn, true), s.widest()) {
+					enqueue(runs, false)
+				}
+			}
 		}
 	} else {
 		// A partition some of whose runs a merge reads waits for it.
@@ -2418,20 +2490,72 @@ func (s *Store) startMerges(compact bool) (started, deferred bool) {
 				partial[h.Partition] = true
 			}
 		}
-		sets = s.leaveToWhole(sets, snap.Parts(), partial)
+		now := timeNow().UnixNano()
+		var coldBase map[int64]uint64
+		nonColdBase := free
+		if s.mayHaveColdParts() {
+			coldBase = s.closedColdBaseRuns(snap.Parts(), now)
+			if len(coldBase) > 0 {
+				nonColdBase = make([]*Handle, 0, len(free))
+				for _, h := range free {
+					if baseRun, ok := coldBase[h.Partition]; ok && h.Run == baseRun {
+						continue
+					}
+					nonColdBase = append(nonColdBase, h)
+				}
+			}
+		}
+		sets := pickMerges(nonColdBase, s.opts.MergeFanIn, false)
+		sets = s.leaveToWhole(sets, snap.Parts(), partial, coldBase)
 		for _, runs := range sets {
 			enqueue(runs, true)
 		}
-		for _, h := range free {
-			if !partial[h.Partition] {
-				whole = append(whole, h)
+		if len(coldBase) == 0 {
+			for _, h := range free {
+				if !partial[h.Partition] {
+					whole = append(whole, h)
+				}
 			}
-		}
-		for _, runs := range s.closedSet(whole, sets) {
-			enqueue(runs, false)
+			for _, runs := range s.closedSet(whole, sets) {
+				enqueue(runs, false)
+			}
+		} else {
+			var coldWhole []*Handle
+			for _, h := range free {
+				if partial[h.Partition] {
+					continue
+				}
+				if _, isCold := coldBase[h.Partition]; isCold {
+					coldWhole = append(coldWhole, h)
+				} else {
+					whole = append(whole, h)
+				}
+			}
+			for _, runs := range s.closedSet(whole, sets) {
+				enqueue(runs, false)
+			}
+			skip := map[int64]bool{}
+			for _, set := range sets {
+				skip[set[0].partition] = true
+			}
+			coldNormal, coldJobs := s.coldClosedPlan(coldWhole, skip, now)
+			for _, runs := range coldNormal {
+				enqueue(runs, false)
+			}
+			for i := range coldJobs {
+				jobCopy := coldJobs[i]
+				jobs = append(jobs, mergeJob{cold: &jobCopy})
+			}
 		}
 	}
 	for _, job := range jobs {
+		if job.cold != nil {
+			s.busy[job.cold.baseRun] = job.cold.partition
+			for _, r := range job.cold.deltaRuns {
+				s.busy[r.id] = r.partition
+			}
+			continue
+		}
 		for _, r := range job.runs {
 			s.busy[r.id] = r.partition
 		}
@@ -2439,6 +2563,43 @@ func (s *Store) startMerges(compact bool) (started, deferred bool) {
 	s.running += len(jobs)
 	s.mu.Unlock()
 	for _, job := range jobs {
+		if job.cold != nil {
+			cj := *job.cold
+			kept := keep(cj.allInputs())
+			s.merges.Add(1)
+			go func() {
+				defer s.merges.Done()
+				defer s.kick()
+				err := s.mergeColdOverlap(cj)
+				kept.Release()
+				s.mu.Lock()
+				delete(s.busy, cj.baseRun)
+				for _, r := range cj.deltaRuns {
+					delete(s.busy, r.id)
+				}
+				s.running--
+				memory, tooLarge := errors.AsType[*MergeMemoryError](err)
+				_, panicked := errors.AsType[*panicerr.Error](err)
+				if tooLarge || panicked {
+					if s.blocked == nil {
+						s.blocked = make(map[int64]blockedMerge)
+					}
+					run := cj.baseRun
+					if tooLarge {
+						run = memory.run
+					}
+					s.blocked[cj.partition] = blockedMerge{run, err}
+				} else if err != nil && !errors.Is(err, errStopped) && s.err == nil {
+					s.err = err
+				}
+				s.idle.Broadcast()
+				s.mu.Unlock()
+				if err != nil && s.opts.OnDiskFull != nil && IsDiskFull(err) {
+					s.opts.OnDiskFull(err)
+				}
+			}()
+			continue
+		}
 		runs := job.runs
 		intermediate := job.intermediate
 		lone := job.lone
@@ -2985,8 +3146,23 @@ func (rm *rangeMerges) steal() *mergeRange {
 func (s *Store) countRuns() {
 	snap := s.dir.Table().Snapshot()
 	defer snap.Release()
+	parts := snap.Parts()
+	var coldBase map[int64]uint64
+	if s.mayHaveColdParts() {
+		now := timeNow().UnixNano()
+		if coldBase = s.closedColdBaseRuns(parts, now); len(coldBase) > 0 {
+			nonColdBase := make([]*Handle, 0, len(parts))
+			for _, h := range parts {
+				if baseRun, ok := coldBase[h.Partition]; ok && h.Run == baseRun {
+					continue
+				}
+				nonColdBase = append(nonColdBase, h)
+			}
+			parts = nonColdBase
+		}
+	}
 	due := 0
-	for _, set := range s.leaveToWhole(pickMerges(snap.Parts(), s.opts.MergeFanIn, false), snap.Parts(), nil) {
+	for _, set := range s.leaveToWhole(pickMerges(parts, s.opts.MergeFanIn, false), snap.Parts(), nil, coldBase) {
 		due += len(set)
 	}
 	s.due.Store(int32(due))
