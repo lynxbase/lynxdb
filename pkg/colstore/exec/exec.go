@@ -214,6 +214,7 @@ type execution struct {
 	// least holds the groups that a leastPlan found so far.
 	least        *leastScan
 	dedup        *dedupScan
+	fusedDC      *fusedDCState
 	skippedByKey atomic.Int64
 	// taken counts the rows that a plan with a limit and no order has
 	// produced.
@@ -444,6 +445,11 @@ func run(ctx context.Context, snap *colstore.Snapshot, plan Node, opts Options, 
 		partBits = spillPartitionBits(n)
 	}
 	x := &execution{limits: limits, ctx: ctx, budget: budget, spill: store, queryID: queryID, op: op, q: q, workers: make([]*worker, n), ords: ords, partBits: partBits}
+	if q.fusedDC != nil {
+		if x.fusedDC, err = newFusedDCState(q.fusedDC.vset, budget, op); err != nil {
+			return nil, err
+		}
+	}
 	if q.agg != nil && q.agg.group >= 0 {
 		if err := budget.Reserve(sharedGroupBytes, op); err != nil {
 			return nil, err
@@ -592,6 +598,9 @@ func (x *execution) held() int64 {
 	if x.dedup != nil {
 		n += x.dedup.held()
 	}
+	if x.fusedDC != nil {
+		n += x.fusedDC.held()
+	}
 	if x.shared != nil {
 		n += x.shared.held()
 	}
@@ -639,6 +648,9 @@ func (x *execution) release() {
 	}
 	if x.dedup != nil {
 		x.dedup.release()
+	}
+	if x.fusedDC != nil {
+		x.fusedDC.release()
 	}
 	if x.shared != nil {
 		x.shared.release()
@@ -705,6 +717,9 @@ func (x *execution) block(n int, p *part.Part, b *part.Block) error {
 		}
 	}
 	q := x.q
+	if q.fusedDC != nil {
+		return x.fusedDCBlock(w)
+	}
 	cut, miss := x.cuts(p, b), missFilter
 	if cut && q.timeKeys != nil {
 		var err error

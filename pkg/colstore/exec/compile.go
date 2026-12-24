@@ -132,6 +132,7 @@ type query struct {
 	least        *leastPlan
 	dedup        *dedupPlan
 	firstRowSkip *firstRowSkipPlan
+	fusedDC      *fusedDCPlan
 	// ranked is the order that a sort with a limit keeps its rows in: the
 	// sort's, then for an aggregate its other columns in turn, so that the
 	// groups kept do not depend on the order they are found in.
@@ -388,6 +389,11 @@ func compileContext(ctx context.Context, snap *colstore.Snapshot, plan Node) (*q
 	}
 	if q.agg != nil && q.agg.chart == nil && !q.agg.chartDrop {
 		q.firstRowSkip = q.planFirstRowSkip(scan.Filter)
+	}
+	if q.fusedDC = q.planFusedDC(); q.fusedDC != nil {
+		q.ordered = nil
+		q.timeKeys = nil
+		q.firstRowSkip = nil
 	}
 	q.optimizeScalars()
 	q.markScanAhead()

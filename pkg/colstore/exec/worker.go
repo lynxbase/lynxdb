@@ -148,6 +148,9 @@ type scratch struct {
 	anyCode      vec.Column
 	hexCol       part.Hex16Column
 	hexRows      part.Hex16Rows
+	hexVals      [][2]uint64
+	fusedRows    []uint32
+	fusedGids    []uint32
 	idx2         []uint32
 	anyProbe     []part.SearchProbe
 	anyMayOK     []bool
@@ -316,6 +319,7 @@ func newWorker(x *execution) *worker {
 		s.ints[i], s.valids[i] = s.ints[i][:0], s.valids[i][:0]
 	}
 	s.table, s.idx, s.entryBits, s.anyMask = s.table[:0], s.idx[:0], s.entryBits[:0], s.anyMask[:0]
+	s.hexVals, s.fusedRows, s.fusedGids = s.hexVals[:0], s.fusedRows[:0], s.fusedGids[:0]
 	s.agg.empty()
 	s.dedup.empty()
 	for i := range s.row.batch {
@@ -470,7 +474,7 @@ func (w *worker) held() int {
 		w.reState.HeldBytes() +
 		int(unsafe.Sizeof((*part.ColumnRef)(nil)))*used(w.anyRefs)
 
-	return n + used(w.table) + 4*used(w.idx) + 8*used(w.entryBits) + w.anyCol.Retained() + w.anyCode.Retained() + w.hexCol.Retained() + w.hexRows.Retained() + 4*cap(w.idx2) + 4*cap(w.anyRows) + w.jsonScratch.held() + w.scratch.agg.held() + w.row.held() + w.dedup.held()
+	return n + used(w.table) + 4*used(w.idx) + 8*used(w.entryBits) + w.anyCol.Retained() + w.anyCode.Retained() + w.hexCol.Retained() + w.hexRows.Retained() + 16*used(w.hexVals) + 4*(used(w.fusedRows)+used(w.fusedGids)) + 4*cap(w.idx2) + 4*cap(w.anyRows) + w.jsonScratch.held() + w.scratch.agg.held() + w.row.held() + w.dedup.held()
 }
 
 // open points the worker at a block.

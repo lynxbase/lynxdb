@@ -689,6 +689,191 @@ func TestOpInSetCostAndSelectedProbing(t *testing.T) {
 	}
 }
 
+func TestFusedDCValueSet(t *testing.T) {
+	t.Parallel()
+	rng := rand.New(rand.NewPCG(303, 404))
+	hexStrs, hexVals := makeHex32Strings(rng, 400)
+	numHex := "00000000000000000000000000000042"
+
+	vs := NewValueSet(nil, "test")
+	defer vs.Release()
+	w := vs.NewWriter(context.Background(), 0)
+	if err := w.AddHex16Batch(hexVals[:300]); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.AddBytes([]byte(numHex)); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.AddBytes(nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if err := vs.Freeze(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	const rows = 4096
+	var raw []byte
+	for i := 0; i < rows; i++ {
+		var body string
+		switch {
+		case i%17 == 0:
+			body = "checkout payment failed while authorizing card"
+		case i%7 == 0:
+			body = "checkout payment completed normally"
+		default:
+			body = "background metrics heartbeat ok"
+		}
+		var mixed string
+		switch {
+		case i%59 == 0:
+			mixed = `"t_mix":null`
+		case i%53 == 0:
+			mixed = `"t_mix":""`
+		case i%47 == 0:
+			mixed = fmt.Sprintf(`"t_mix":%q`, numHex)
+		case i%43 == 0:
+			mixed = `"t_mix":42`
+		case i%41 == 0:
+			mixed = `"t_mix":42.0`
+		case i%37 == 0:
+			mixed = `"t_mix":99`
+		default:
+			mixed = fmt.Sprintf(`"t_mix":%q`, hexStrs[i%len(hexStrs)])
+		}
+		doc := fmt.Sprintf(`{"ts":%d,"svc":%q,"body":%q,"t_flat":%q,"t_dict":%q,%s}`,
+			1_700_000_000+i, fmt.Sprintf("svc-%d", i%3), body, hexStrs[i%len(hexStrs)], hexStrs[i%60], mixed)
+		raw = append(raw, doc...)
+		raw = append(raw, '\n')
+	}
+
+	for _, partDict := range []bool{false, true} {
+		t.Run(fmt.Sprintf("partDict_%v", partDict), func(t *testing.T) {
+			store, err := colstore.OpenStore(t.TempDir(), colstore.StoreOptions{
+				SortKey:       []string{"svc"},
+				TimeFields:    []string{"ts"},
+				MergeFanIn:    -1,
+				FlushInterval: -1,
+				Part:          part.Options{Dictionary: partDict},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = store.Close() })
+			if _, err := store.Append(raw); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.Sync(); err != nil {
+				t.Fatal(err)
+			}
+			snap, err := store.ReadSnapshot(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer snap.Release()
+
+			body := Col("body", KindAny)
+			wordCond := Match(body, tokenfilter.Word("failed").IgnoreCase())
+			phraseCond := Match(body, tokenfilter.Phrase("payment failed", 0).IgnoreCase())
+			svcCond := Eq(Col("svc", KindAny), Str("svc-1"))
+
+			cases := []struct {
+				name   string
+				col    string
+				filter *Expr
+				refF   *Expr
+			}{
+				{
+					name:   "bare_flat",
+					col:    "t_flat",
+					filter: InSet(Col("t_flat", KindAny), vs),
+					refF:   Call(holdsFunc(vs), Col("t_flat", KindAny)),
+				},
+				{
+					name:   "pre_word_flat",
+					col:    "t_flat",
+					filter: And(wordCond, InSet(Col("t_flat", KindAny), vs)),
+					refF:   And(wordCond, Call(holdsFunc(vs), Col("t_flat", KindAny))),
+				},
+				{
+					name:   "post_phrase_flat",
+					col:    "t_flat",
+					filter: And(svcCond, phraseCond, InSet(Col("t_flat", KindAny), vs)),
+					refF:   And(svcCond, phraseCond, Call(holdsFunc(vs), Col("t_flat", KindAny))),
+				},
+				{
+					name:   "pre_word_dict",
+					col:    "t_dict",
+					filter: And(wordCond, InSet(Col("t_dict", KindAny), vs)),
+					refF:   And(wordCond, Call(holdsFunc(vs), Col("t_dict", KindAny))),
+				},
+				{
+					name:   "mixed_kind_string_in_filter",
+					col:    "t_mix",
+					filter: And(wordCond, StringInFilter(Col("t_mix", KindAny), InSet(Col("t_mix", KindAny), vs), vs.NumericTexts())),
+					refF:   And(wordCond, Call(holdsFunc(vs), Col("t_mix", KindAny))),
+				},
+				{
+					name:   "mixed_kind_with_post_phrase",
+					col:    "t_mix",
+					filter: And(phraseCond, StringInFilter(Col("t_mix", KindAny), InSet(Col("t_mix", KindAny), vs), vs.NumericTexts())),
+					refF:   And(phraseCond, Call(holdsFunc(vs), Col("t_mix", KindAny))),
+				},
+			}
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					plan := &Aggregate{
+						Input: &Scan{Filter: tc.filter},
+						Aggs:  []Agg{{Name: "d", Func: CountDistinct, Arg: Col(tc.col, KindAny)}},
+					}
+					q, err := compile(snap, plan)
+					if err != nil {
+						t.Fatalf("compile: %v", err)
+					}
+					if q.fusedDC == nil {
+						t.Fatalf("expected fusedDC to activate for %s", tc.name)
+					}
+					got, err := Run(context.Background(), snap, plan, Options{})
+					if err != nil {
+						t.Fatalf("Run: %v", err)
+					}
+					gotScanText, err := Run(context.Background(), snap, plan, Options{ScanText: true})
+					if err != nil {
+						t.Fatalf("Run ScanText: %v", err)
+					}
+					refPlan := &Aggregate{
+						Input: &Scan{Filter: tc.refF},
+						Aggs:  []Agg{{Name: "d", Func: CountDistinct, Arg: Col(tc.col, KindAny)}},
+					}
+					want, err := Run(context.Background(), snap, refPlan, Options{ScanText: true})
+					if err != nil {
+						t.Fatalf("ref Run: %v", err)
+					}
+					a, b, c := got.Value(0, 0).Int, gotScanText.Value(0, 0).Int, want.Value(0, 0).Int
+					if a != b || a != c {
+						t.Fatalf("dc mismatch: got=%d scanText=%d want=%d", a, b, c)
+					}
+				})
+			}
+		})
+	}
+}
+
+func holdsFunc(vs *ValueSet) func() Func {
+	return func() Func {
+		return func(args []Value, buf []byte) (Value, []byte) {
+			is, known := vs.Holds(args[0])
+			if !known {
+				return Value{Kind: vec.KindNull}, buf
+			}
+
+			return boolValue(is), buf
+		}
+	}
+}
+
 func BenchmarkValueSetBuildHex(b *testing.B) {
 	const n = 200_000
 	rng := rand.New(rand.NewPCG(1, 2))

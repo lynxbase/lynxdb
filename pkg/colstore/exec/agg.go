@@ -258,7 +258,7 @@ func (a *aggWorker) init(w *worker) {
 	if a.streaming {
 		a.counted = w.q.ordered.estimated
 	}
-	for i := 0; i < a.plan.distinct && !a.streaming; i++ {
+	for i := 0; i < a.plan.distinct && !a.streaming && w.q.fusedDC == nil; i++ {
 		da := w.arena
 		if a.sp != nil {
 			da = mem.NewArenaWithBudget(w.x.budget, w.x.op)
