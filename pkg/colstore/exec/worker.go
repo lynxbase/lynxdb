@@ -1334,6 +1334,21 @@ func (w *worker) evalInt(e *sexpr, n int, idx []uint32, depth int) (vals []int64
 			out[i] = hourOfDay(t)
 		}
 		valid = v
+	} else if e.op == OpBin && e.bin.d > 0 {
+		a, v, err := w.evalInt(e.args[0], n, idx, depth+1)
+		if err != nil {
+			return nil, nil, err
+		}
+		if e.memoize {
+			s := &w.outs[e.slot]
+			out = sized(s.ints[0], n)
+			s.ints[0] = out
+		} else {
+			out = sized(w.ints[depth], n)
+			w.ints[depth] = out
+		}
+		e.bin.floorSlice(out, a[:n])
+		valid = v
 	} else if e.op == OpLength || e.op == OpByteLength {
 		if e.memoize {
 			s := &w.outs[e.slot]
@@ -1392,6 +1407,8 @@ func (w *worker) evalInt(e *sexpr, n int, idx []uint32, depth int) (vals []int64
 			valid = w.divide(out, a, b, valid, depth, false)
 		case OpMod:
 			valid = w.divide(out, a, b, valid, depth, true)
+		case OpBin:
+			valid = w.binInts(out, a, b, valid, depth)
 		}
 	}
 	if e.memoize {
@@ -1509,6 +1526,35 @@ func (w *worker) divide(out, a, b []int64, valid []uint8, depth int, mod bool) [
 	for i := range own {
 		m := uint8(0xFF)
 		if b[i] == 0 || (valid != nil && valid[i] == 0) {
+			m = 0
+		}
+		own[i] = m
+	}
+
+	return own
+}
+
+// binInts stores floorTo(a[i], b[i]) into out and marks rows with b[i] <= 0
+// invalid in the returned mask.
+func (w *worker) binInts(out, a, b []int64, valid []uint8, depth int) []uint8 {
+	bad := false
+	for i := range out {
+		if d := b[i]; d > 0 {
+			out[i] = floorTo(a[i], d)
+		} else {
+			bad = true
+			out[i] = 0
+		}
+	}
+	if !bad {
+		return valid
+	}
+	n := len(out)
+	own := sized(w.valids[depth], n)
+	w.valids[depth] = own
+	for i := range own {
+		m := uint8(0xFF)
+		if b[i] <= 0 || (valid != nil && valid[i] == 0) {
 			m = 0
 		}
 		own[i] = m

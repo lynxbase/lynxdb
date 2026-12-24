@@ -157,9 +157,12 @@ type sexpr struct {
 	// kinds is the set of kinds the expression can give, a bit per kind.
 	kinds uint8
 	// ints is set for a tree of integer columns, integer literals and
-	// integer functions, which evalInt computes at depth.
+	// integer functions, which evalInt computes at depth. bin holds
+	// precomputed magic-multiply constants for OpBin with a constant positive
+	// integer width.
 	ints  bool
 	depth int
+	bin   binDiv
 	// slot numbers the buffers of a computed node or a literal.
 	slot int
 	// newFunc makes the function of an OpFunc node, which fn numbers among
@@ -1217,7 +1220,7 @@ func (q *query) scanExpr(e *Expr, depth int, readsObject bool) (*sexpr, error) {
 	s := &sexpr{op: e.Op, pat: e.Pattern, strict: strict(e.Op), depth: depth, slot: q.slots}
 	q.slots++
 	switch e.Op {
-	case OpHourOfDay, OpAdd, OpSub, OpMul, OpDiv, OpMod:
+	case OpHourOfDay, OpAdd, OpSub, OpMul, OpDiv, OpMod, OpBin:
 		s.ints = true
 	}
 	for i, a := range e.Args {
@@ -1259,6 +1262,9 @@ func (q *query) scanExpr(e *Expr, depth int, readsObject bool) (*sexpr, error) {
 		s.args = append(s.args, arg)
 	}
 	s.kinds = resultKinds(e.Op, s.args)
+	if e.Op == OpBin && len(s.args) == 2 && s.args[1].op == OpLiteral && s.args[1].lit.Kind == vec.KindInt && s.args[1].lit.Int > 0 {
+		s.bin = makeBinDiv(s.args[1].lit.Int)
+	}
 	if e.Op == OpLength || e.Op == OpByteLength {
 		a := s.args[0]
 		s.ints = a.op == OpColumn || a.op == OpLiteral || a.ints

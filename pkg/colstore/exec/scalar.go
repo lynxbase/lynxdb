@@ -2617,11 +2617,15 @@ func (w *worker) numeric(e *sexpr, args []operand, n int, idx []uint32) (o opera
 				}
 			}
 		default:
-			for i := range z {
-				if d := y[i]; d > 0 {
-					z[i] = floorTo(x[i], d)
-				} else {
-					z[i], own()[i] = 0, 0
+			if e.bin.d > 0 && b.valid == nil {
+				e.bin.floorSlice(z, x[:len(z)])
+			} else {
+				for i := range z {
+					if d := y[i]; d > 0 {
+						z[i] = floorTo(x[i], d)
+					} else {
+						z[i], own()[i] = 0, 0
+					}
 				}
 			}
 		}
