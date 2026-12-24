@@ -646,13 +646,10 @@ func (s *RangeScan) Run(ctx context.Context, workers int, fn func(worker int, r 
 			// which the recover below turns into a scan error.
 			debug.SetPanicOnFault(true)
 			defer panics.Recover(cancel)
-			b := blockPool.Get()
+			sw := blockPool.Get()
+			b := &sw.block
 			b.SetContext(ctx)
-			defer func() {
-				b.Release()
-				b.SetContext(context.Background())
-				blockPool.Put(b)
-			}()
+			defer blockPool.Put(sw)
 			for ctx.Err() == nil {
 				r := s.take()
 				if r == nil {
